@@ -1,6 +1,6 @@
 #!/bin/bash
-# fast_iso (strip + diag #25 cow.rs) + boot Bochs (yes c, sans breakpoint = rapide)
-# pour lire le frame physique (F') de la pile user d'init via les marqueurs <F25>.
+# fast_iso (strip + diag #25 cow.rs) + Bochs boot (yes c, no breakpoint = fast)
+# to read the physical frame (F') of init's user stack via <F25> markers.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 bash tools/fast_iso.sh || { echo "FAST_ISO FAIL"; exit 1; }

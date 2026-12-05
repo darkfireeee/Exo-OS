@@ -1,17 +1,17 @@
-//! # Behavioral Module — Analyse comportementale des processus
+//! # Behavioral Module — Process behavioral analysis
 //!
-//! Module principal pour l'analyse comportementale :
-//! - `anomaly` : détection d'anomalies avec baselines et scores de déviation
-//! - `heuristic` : analyse heuristique avec règles et scoring
-//! - `profiler` : profilage des processus (syscalls, mémoire, réseau, IPC)
-//! - `sequence` : analyse de séquences comportementales (machine à états)
+//! Main module for behavioral analysis:
+//! - `anomaly`: anomaly detection with baselines and deviation scores
+//! - `heuristic`: heuristic analysis with rules and scoring
+//! - `profiler`: process profiling (syscalls, memory, network, IPC)
+//! - `sequence`: behavioral sequence analysis (state machine)
 
 pub mod anomaly;
 pub mod heuristic;
 pub mod profiler;
 pub mod sequence;
 
-/// Initialise tous les sous-modules comportementaux.
+/// Initializes all behavioral submodules.
 pub fn behavioral_init() {
     anomaly::anomaly_init();
     heuristic::heuristic_init();

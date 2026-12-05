@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot-test long (150s, sans rebuild) : jusqu'où va le boot après les changements cap ?
+# Long boot-test (150s, no rebuild): how far does boot get after the cap changes?
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

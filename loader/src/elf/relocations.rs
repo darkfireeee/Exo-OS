@@ -43,14 +43,14 @@ impl SymbolResolver for NoSymbols {
     }
 }
 
-/// Applique une table RELA déjà mappée dans l'espace utilisateur courant.
+/// Applies a RELA table already mapped in the current user address space.
 ///
-/// `load_base` est ajouté aux offsets de relocation ET aux addends RELATIVE,
-/// conformément au modèle ELF ET_DYN x86_64.
+/// `load_base` is added to relocation offsets AND to RELATIVE addends,
+/// in accordance with the x86_64 ELF ET_DYN model.
 ///
 /// # Safety
-/// `rela_vaddr..rela_vaddr + rela_count * sizeof(RelaEntry)` et toutes les
-/// cibles de relocation doivent être mappées en écriture dans l'image courante.
+/// `rela_vaddr..rela_vaddr + rela_count * sizeof(RelaEntry)` and all
+/// relocation targets must be mapped as writable in the current image.
 pub unsafe fn apply_rela_table<R: SymbolResolver>(
     load_base: u64,
     rela_vaddr: u64,

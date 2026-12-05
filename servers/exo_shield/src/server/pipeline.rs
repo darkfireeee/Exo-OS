@@ -147,8 +147,8 @@ pub fn behaviour_data_for_event(
     data
 }
 
-/// Mappe un engine::EventType vers la catégorie behavioral Markov (0..8).
-/// Correspondance : behavioral::sequence::EventType (Syscall=0, MemAccess=1, …)
+/// Maps an engine::EventType to the behavioral Markov category (0..8).
+/// Mapping: behavioral::sequence::EventType (Syscall=0, MemAccess=1, …)
 pub fn engine_event_to_markov_cat(et: engine::EventType) -> u8 {
     match et {
         engine::EventType::Syscall    => 0, // behavioral::Syscall
@@ -161,8 +161,8 @@ pub fn engine_event_to_markov_cat(et: engine::EventType) -> u8 {
     }
 }
 
-/// Classifie un événement via l'ensemble ML persistant (MLP+IF+Markov).
-/// Remplace l'ancienne version qui recréait un modèle vierge à chaque appel.
+/// Classifies an event via the persistent ML ensemble (MLP+IF+Markov).
+/// Replaces the previous version that recreated a blank model on every call.
 pub fn classify_event_ml(
     event: &engine::MonitoredEvent,
     hook_result: &HookPipelineResult,

@@ -467,8 +467,8 @@ mod tests {
 
     #[test]
     fn anomaly_score_higher_with_suspicious() {
-        // Les valeurs doivent être des entiers bruts homogènes (pas Q16.16).
-        // cpu_usage = 25 (≈ 25 % en unités brutes) comme les autres champs.
+        // Values must be homogeneous raw integers (not Q16.16).
+        // cpu_usage = 25 (≈ 25% in raw units) like the other fields.
         let mut benign = ProcessBehaviourData::zero();
         benign.syscall_rate = 10;
         benign.cpu_usage = 25;

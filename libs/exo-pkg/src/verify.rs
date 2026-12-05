@@ -1,8 +1,8 @@
-//! verify.rs — Vérification de signature cryptographique Ed25519 d'un paquet Exo-OS
+//! verify.rs — Ed25519 cryptographic signature verification for an Exo-OS package
 //!
-//! Conforme à la règle SRV-04 / FIX-16 : délégation au `crypto_server` via le vrai
-//! protocole filaire `CryptoRequest` v3 (`ExoCapTokenWire` + endpoint réponse unique +
-//! flux `VERIFY_OP_BEGIN` -> `VERIFY_OP_UPDATE` -> `VERIFY_OP_FINAL` en `verify_strict`).
+//! Compliant with RULE SRV-04 / FIX-16: delegates to `crypto_server` over the real
+//! `CryptoRequest` v3 wire protocol (`ExoCapTokenWire` + unique reply endpoint +
+//! `VERIFY_OP_BEGIN` -> `VERIFY_OP_UPDATE` -> `VERIFY_OP_FINAL` flow using `verify_strict`).
 
 use crate::PkgError;
 use exo_abi as syscall;
@@ -94,11 +94,11 @@ fn send_crypto_verify_step(
     Ok(reply)
 }
 
-/// Vérifie la signature Ed25519 d'une archive de paquet auprès de `crypto_server`
-/// en utilisant le protocole v3 authentifié (`BEGIN` -> `UPDATE` -> `FINAL`).
+/// Verifies the Ed25519 signature of a package archive via `crypto_server`
+/// using the authenticated v3 protocol (`BEGIN` -> `UPDATE` -> `FINAL`).
 ///
-/// Fail-closed : retourne `Ok(false)` en cas de signature invalide (`CRYPTO_ERR_AUTH`)
-/// et `Err(...)` si `crypto_server` est indisponible ou retourne une erreur protocole.
+/// Fail-closed: returns `Ok(false)` on invalid signature (`CRYPTO_ERR_AUTH`)
+/// and `Err(...)` if `crypto_server` is unavailable or returns a protocol error.
 pub fn verify_package_signature(
     data_hash: &[u8; 32],
     public_key: &[u8; 32],

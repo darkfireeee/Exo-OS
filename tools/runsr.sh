@@ -1,5 +1,5 @@
 #!/bin/bash
-# Probe SR : où init se bloque entre la vague et service_ready (sr1/sr2/sr3).
+# Probe SR: where init blocks between the wave and service_ready (sr1/sr2/sr3).
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

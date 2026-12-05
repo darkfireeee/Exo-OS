@@ -1,7 +1,7 @@
 // drivers/fs/src/fat32/dir_entry.rs
 //
-// FAT32 — Entrées de répertoire (8.3 + LFN)  (exo-os-driver-fs)
-// RÈGLE FS-FAT32-04 : LFN en ordre inversé, UTF-16 → UTF-8.
+// FAT32 — Directory entries (8.3 + LFN)  (exo-os-driver-fs)
+// RULE FS-FAT32-04: LFN in reverse order, UTF-16 → UTF-8.
 
 extern crate alloc;
 
@@ -61,7 +61,7 @@ pub struct LfnEntry {
 
 const _: () = assert!(size_of::<LfnEntry>() == 32);
 
-/// Checksum du nom court 8.3 pour valider les entrées LFN.
+/// Checksum of the 8.3 short name to validate LFN entries.
 pub fn lfn_checksum(short_name: &[u8; 11]) -> u8 {
     let mut sum: u8 = 0;
     for &b in short_name {
@@ -94,8 +94,8 @@ fn utf16_to_utf8(src: &[u16]) -> String {
         .collect()
 }
 
-/// Parse toutes les entrées de répertoire depuis un tampon d'un cluster.
-/// RÈGLE FS-FAT32-04 : LFN reconstruits en ordre inversé.
+/// Parses all directory entries from a one-cluster buffer.
+/// RULE FS-FAT32-04: LFNs reconstructed in reverse order.
 pub fn parse_dir_cluster(buf: &[u8]) -> Vec<DirEntryParsed> {
     let mut out  = Vec::new();
     let mut lfns: Vec<(u8, [u16; 13], u8)> = Vec::new();

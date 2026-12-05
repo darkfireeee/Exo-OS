@@ -6,32 +6,32 @@
 
 //! # vfs_server — PID 3, Virtual File System namespace
 //!
-//! Responsabilités :
-//!   - Monter ExoFS (vraie FS) sur `/`
-//!   - Monter les pseudo-filesystems : `/proc`, `/sys`, `/dev`
-//!   - Résoudre les chemins en BlobId via SYS_EXOFS_PATH_RESOLVE (500)
-//!   - Servir les requêtes de montage/unmount depuis les autres servers
-//!   - Maintenir la table de montages globale (max 32 points)
+//! Responsibilities:
+//!   - Mount ExoFS (real FS) on `/`
+//!   - Mount pseudo-filesystems: `/proc`, `/sys`, `/dev`
+//!   - Resolve paths to BlobId via SYS_EXOFS_PATH_RESOLVE (500)
+//!   - Serve mount/unmount requests from other servers
+//!   - Maintain the global mount table (max 32 entries)
 //!
-//! ## Protocole IPC (msg_type)
-//! - VFS_MOUNT    (0) : monter un FS (device, mountpoint, fstype, flags)
-//! - VFS_UMOUNT   (1) : démonter un point de montage
-//! - VFS_RESOLVE  (2) : résoudre un chemin -> blob_id bas 64 bits
-//! - VFS_OPEN     (3) : ouvrir un chemin -> fd dans le namespace appelant
-//! - VFS_CLOSE..FSYNC (4..14) : opérations POSIX servies par `handle_request`
-//!   comme handlers IPC qui relaient vers les syscalls ExoFS du kernel.
+//! ## IPC Protocol (msg_type)
+//! - VFS_MOUNT    (0): mount a filesystem (device, mountpoint, fstype, flags)
+//! - VFS_UMOUNT   (1): unmount a mount point
+//! - VFS_RESOLVE  (2): resolve a path -> low 64 bits of blob_id
+//! - VFS_OPEN     (3): open a path -> fd in the caller namespace
+//! - VFS_CLOSE..FSYNC (4..14): POSIX operations served by `handle_request`
+//!   as IPC handlers forwarding to the kernel's ExoFS syscalls.
 //!
-//! ## Architecture hybride (Ring0 + Ring1) — VOULUE
-//! FIX-AUDIT-FS-F1 : l'ancien commentaire prétendait que les ops 4..14 étaient
-//! « déléguées au kernel » (sous-entendu : non implémentées ici). En réalité
-//! `handle_request` implémente bien ces ops comme front-end IPC. Le kernel
-//! (`syscall/fs_bridge.rs`) sert AUSSI ces opérations en direct pour le chemin
-//! rapide Ring0 — ExoFS tourne en Ring0 par conception (cf. spec §1.1 et
-//! AUDIT-EXOFS : « ExoOS est hybride volontairement »). vfs_server reste le
-//! point d'entrée IPC pour les clients qui passent par le namespace VFS et le
-//! détenteur de la table de montages ; ce n'est pas du code mort.
+//! ## Hybrid Architecture (Ring0 + Ring1) — INTENTIONAL
+//! FIX-AUDIT-FS-F1: the previous comment claimed that ops 4..14 were
+//! "delegated to the kernel" (implying: not implemented here). In reality,
+//! `handle_request` does implement these ops as an IPC frontend. The kernel
+//! (`syscall/fs_bridge.rs`) ALSO serves these operations directly on the
+//! Ring0 fast path — ExoFS runs in Ring0 by design (cf. spec §1.1 and
+//! AUDIT-EXOFS: "ExoOS is intentionally hybrid"). vfs_server remains the
+//! IPC entry point for clients going through the VFS namespace and the
+//! owner of the mount table; this is not dead code.
 //!
-//! ## Syscalls utilisés
+//! ## Syscalls Used
 //! - SYS_EXOFS_PATH_RESOLVE = 500 (path, len, flags, out, _, rights)
 //! - SYS_EXOFS_OPEN_BY_PATH = 519 (path, flags, mode, _, _, rights)
 //! - SYS_IPC_REGISTER = 304, SYS_IPC_RECV = 301, SYS_IPC_SEND = 300
@@ -49,7 +49,7 @@ use spin::Mutex as SpinMutex;
 
 static MOUNT_COUNT: AtomicU32 = AtomicU32::new(0);
 
-// FIX-VFS-MOUNT (ANALYSE_SERVERS_EXOOS §P2) : spin::Mutex enveloppant le tableau.
+// FIX-VFS-MOUNT (ANALYSE_SERVERS_EXOOS §P2): spin::Mutex wrapping the table.
 static MOUNTS: SpinMutex<[MountEntry; MAX_MOUNTS]> =
     SpinMutex::new([MountEntry::empty(); MAX_MOUNTS]);
 static IPC_RECV_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
@@ -93,7 +93,7 @@ const CROSS_PROCESS_CHUNK: usize = 4096;
 const LINUX_STAT_SIZE: usize = 144;
 const SERVER_ENDPOINT_ID: u64 = 3;
 
-// ── Messages IPC ─────────────────────────────────────────────────────────────
+// ── IPC Messages ─────────────────────────────────────────────────────────────
 
 const IPC_RECV_TIMEOUT_MS: u64 = 5_000;
 const IPC_FLAG_TIMEOUT: u64 = syscall::IPC_FLAG_TIMEOUT;
@@ -128,7 +128,7 @@ fn handle_mount(sender_pid: u32, payload: &[u8]) -> VfsReply {
     }
 
     // payload[0] = fstype u8, payload[1..5] = flags u32 LE,
-    // payload[5..13] = root_blob u64 LE, payload[13..] = chemin null-terminated
+    // payload[5..13] = root_blob u64 LE, payload[13..] = null-terminated path
     if payload.len() < 14 {
         return VfsReply {
             status: syscall::EINVAL,
@@ -149,7 +149,7 @@ fn handle_mount(sender_pid: u32, payload: &[u8]) -> VfsReply {
         payload[12],
     ]);
     let path = &payload[13..];
-    // Trouver le null terminator
+    // Find the null terminator
     let path_len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
     let path_hash = fnv32(&path[..path_len]);
 
@@ -268,8 +268,8 @@ fn handle_resolve(payload: &[u8]) -> VfsReply {
 }
 
 fn handle_open(sender_pid: u32, payload: &[u8]) -> VfsReply {
-    // Format préféré: payload[0..4] = flags u32 LE, payload[4..] = chemin C.
-    // Compatibilité: si payload[0] ressemble à un chemin, flags=O_RDONLY.
+    // Preferred format: payload[0..4] = flags u32 LE, payload[4..] = C-string path.
+    // Compatibility: if payload[0] looks like a path, flags=O_RDONLY.
     let (flags, path_payload) = match ops::open_payload_parts(payload) {
         Ok(parts) => parts,
         Err(status) => {
@@ -783,7 +783,7 @@ fn handle_request(req: &VfsRequest) -> VfsReply {
     }
 }
 
-/// Monte les pseudo-filesystems de base au démarrage.
+/// Mounts the base pseudo-filesystems at startup.
 fn mount_default_namespaces() {
     debug_assert!(compat::magic_values_are_layered());
     debug_assert!(translation_layer::translation_contract_is_sane());
@@ -810,10 +810,10 @@ fn mount_default_namespaces() {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // ── 1. Monter les pseudo-FS de base ───────────────────────────────────────
+    // ── 1. Mount base pseudo-filesystems ─────────────────────────────────────
     mount_default_namespaces();
 
-    // ── 2. S'enregistrer auprès de l'ipc_router ──────────────────────────────
+    // ── 2. Register with ipc_router ──────────────────────────────────────────
     let name = b"vfs_server";
     let register_rc = unsafe {
         syscall::syscall3(
@@ -829,7 +829,7 @@ pub extern "C" fn _start() -> ! {
     }
     syscall::boot_log(b"vfs_server: registered\n");
 
-    // ── 3. Boucle de service ──────────────────────────────────────────────────
+    // ── 3. Service loop ──────────────────────────────────────────────────────
     let mut req = VfsRequest {
         sender_pid: 0,
         msg_type: 0,

@@ -1,51 +1,51 @@
-//! # exo_os_drivers — Framework universel des pilotes Ring 3 d'Exo-OS
+//! # exo_os_drivers — Universal Ring 3 Driver Framework for Exo-OS
 //!
-//! Conforme aux spécifications formelles TLA+ :
-//! - S24 : Topologie PCI avant IRQ (`SYS_PCI_SET_TOPOLOGY` avant `SYS_IRQ_REGISTER`).
-//! - S19/S20 : Unicité atomique BDF/MMIO (`SYS_PCI_CLAIM`).
-//! - S39/S40 : Whitelist IOMMU immuable pour DMA.
-//! - S21-S23 : Teardown `do_exit` en 8 étapes avec link retraining.
-//! - SRV-02 : #![no_std] pur, arithmétique entière, aucun flottant ni SIMD.
+//! Compliant with TLA+ formal specifications:
+//! - S24: PCI topology before IRQ (`SYS_PCI_SET_TOPOLOGY` before `SYS_IRQ_REGISTER`).
+//! - S19/S20: Atomic BDF/MMIO uniqueness (`SYS_PCI_CLAIM`).
+//! - S39/S40: Immutable IOMMU whitelist for DMA.
+//! - S21-S23: 8-step `do_exit` teardown with link retraining.
+//! - SRV-02: Pure #![no_std], integer arithmetic, no floating-point or SIMD.
 
 #![no_std]
 #![allow(dead_code)]
 
 use exo_syscall_abi as syscall;
 
-/// Critères de correspondance de périphérique matériel (par ordre de priorité)
+/// Hardware device matching criteria (in priority order)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMatch {
-    /// Correspondance exacte Vendor ID / Device ID (Priorité 1)
+    /// Exact Vendor ID / Device ID match (Priority 1)
     Exact { vendor: u16, device: u16 },
-    /// Correspondance par classe et sous-classe PCI (Priorité 2)
+    /// PCI class and subclass match (Priority 2)
     ClassSub { class: u8, sub: u8 },
-    /// Correspondance par classe PCI seule (Priorité 3 - fallback)
+    /// PCI class-only match (Priority 3 - fallback)
     Class { class: u8 },
 }
 
-/// Résultat du sondage (probe) d'un périphérique
+/// Result of probing a device
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeResult {
-    /// Support garanti et optimal
+    /// Guaranteed optimal support
     Yes,
-    /// Support générique ou dégradé
+    /// Generic or degraded support
     Maybe,
-    /// Périphérique non pris en charge
+    /// Unsupported device
     No,
 }
 
-/// Résultat du traitement d'une interruption matérielle (IRQ)
+/// Result of handling a hardware interrupt (IRQ)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrqResult {
-    /// Interruption traitée avec succès par ce pilote
+    /// Interrupt successfully handled by this driver
     Handled,
-    /// Interruption non destinée à ce pilote (ligne partagée)
+    /// Interrupt not intended for this driver (shared line)
     NotMine,
-    /// Erreur matérielle ou protocolaire
+    /// Hardware or protocol error
     Error(DriverError),
 }
 
-/// Codes d'erreur standard des pilotes matériels Exo-OS
+/// Standard error codes for Exo-OS hardware drivers
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverError {
     DeviceNotFound,
@@ -60,7 +60,7 @@ pub enum DriverError {
     IoError(i64),
 }
 
-/// Description matérielle découverte via PCI ou table statique
+/// Hardware description discovered via PCI or static table
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceInfo {
     pub vendor_id: u16,
@@ -73,7 +73,7 @@ pub struct DeviceInfo {
     pub irq_line: u8,
 }
 
-/// Région MMIO mappée dans l'espace virtuel du pilote
+/// MMIO region mapped into the driver's virtual address space
 #[derive(Debug, Clone, Copy)]
 pub struct MmioRegion {
     pub phys_addr: u64,
@@ -139,7 +139,7 @@ impl MmioRegion {
     }
 }
 
-/// Handle de ligne d'interruption enregistrée
+/// Handle for a registered interrupt line
 #[derive(Debug, Clone, Copy)]
 pub struct IrqHandle {
     pub irq_line: u8,
@@ -156,7 +156,7 @@ impl IrqHandle {
         }
     }
 
-    /// Acquittement explicite de l'interruption conforme IrqRouting.tla
+    /// Explicit interrupt acknowledgment compliant with IrqRouting.tla
     pub fn ack(&self, wave_gen: u64, handled: bool) -> Result<(), DriverError> {
         let result_raw = if handled { 0 } else { 1 };
         let rc = unsafe {
@@ -177,7 +177,7 @@ impl IrqHandle {
     }
 }
 
-/// Handle de périphérique contenant toutes les ressources allouées
+/// Device handle containing all allocated resources
 pub struct DeviceHandle {
     pub info: DeviceInfo,
     pub mmio: MmioRegion,
@@ -186,14 +186,14 @@ pub struct DeviceHandle {
 }
 
 impl DeviceHandle {
-    /// Initialise et revendique un périphérique PCI en respectant les invariants TLA+
+    /// Initializes and claims a PCI device while upholding TLA+ invariants
     pub fn claim_and_map(info: DeviceInfo) -> Result<Self, DriverError> {
         let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
         if pid <= 0 {
             return Err(DriverError::ClaimFailed(syscall::EACCES));
         }
 
-        // 1. Revendication atomique BDF / MMIO (TLA+ S19, S20)
+        // 1. Atomic BDF / MMIO claim (TLA+ S19, S20)
         let claim = unsafe {
             syscall::syscall5(
                 syscall::SYS_PCI_CLAIM,
@@ -208,24 +208,24 @@ impl DeviceHandle {
             return Err(DriverError::ClaimFailed(claim));
         }
 
-        // 2. Mapping MMIO en mémoire virtuelle de l'espace utilisateur
+        // 2. Map MMIO into user-space virtual memory
         let mapped = unsafe { syscall::syscall2(syscall::SYS_MMIO_MAP, info.bar0_phys, info.bar0_size) };
         if mapped < 0 {
             return Err(DriverError::MmioMapFailed(mapped));
         }
 
-        // 3. Activation du PCI Bus Master
+        // 3. Enable PCI Bus Master
         let bm = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
         if bm < 0 {
             return Err(DriverError::BusMasterFailed(bm));
         }
 
-        // 4. Invariant TLA+ S24 : Définition de la topologie avant tout enregistrement d'IRQ
+        // 4. TLA+ S24 invariant: Set topology before any IRQ registration
         let topo = unsafe {
             syscall::syscall3(
                 syscall::SYS_PCI_SET_TOPOLOGY,
                 info.bdf_raw as u64,
-                0, // Root bridge direct
+                0, // Direct root bridge
                 1, // has_parent
             )
         };
@@ -245,7 +245,7 @@ impl DeviceHandle {
         })
     }
 
-    /// Enregistre le handler d'interruption pour ce périphérique
+    /// Registers the interrupt handler for this device
     pub fn register_irq(&mut self, endpoint_id: u64) -> Result<(), DriverError> {
         if self.info.irq_line == 0 || self.info.irq_line == u8::MAX {
             return Err(DriverError::InvalidConfiguration);
@@ -274,41 +274,41 @@ impl DeviceHandle {
     }
 }
 
-/// Trait universel pour les pilotes matériels en espace utilisateur (Ring 3)
+/// Universal trait for user-space (Ring 3) hardware drivers
 pub trait ExoDriver: Send + Sync {
-    /// Critères de correspondance supportés par ce pilote
+    /// Matching criteria supported by this driver
     fn supported_ids() -> &'static [DeviceMatch]
     where
         Self: Sized;
 
-    /// Teste si le périphérique est pris en charge
+    /// Tests whether the device is supported
     fn probe(&self, info: &DeviceInfo) -> ProbeResult;
 
-    /// Initialise et démarre le pilote sur le périphérique
+    /// Initializes and starts the driver on the device
     fn attach(&mut self, handle: DeviceHandle) -> Result<(), DriverError>;
 
-    /// Traitement d'interruption matérielle (DOIT retourner < 5ms)
+    /// Hardware interrupt handling (MUST return in < 5ms)
     fn handle_irq(&mut self, irq: u8) -> IrqResult;
 
-    /// Détache et désalloue les ressources du périphérique
+    /// Detaches and deallocates the device's resources
     fn detach(&mut self);
 
-    /// Mise en veille / gestion d'énergie
+    /// Suspend / power management
     fn suspend(&mut self) -> Result<(), DriverError> {
         Ok(())
     }
 
-    /// Sortie de veille
+    /// Resume from suspend
     fn resume(&mut self) -> Result<(), DriverError> {
         Ok(())
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Traits spécialisés par classe de périphérique
+// Specialized traits by device class
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Erreur d'accès aux unités de stockage par blocs
+/// Block storage device access error
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveError {
     IoError,
@@ -320,7 +320,7 @@ pub enum DriveError {
     UnsupportedOperation,
 }
 
-/// Interface d'accès par blocs pour les périphériques de stockage (NVMe, AHCI, VirtIO-Blk)
+/// Block access interface for storage devices (NVMe, AHCI, VirtIO-Blk)
 pub trait BlockDevice: Send + Sync {
     fn read_blocks(&self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), DriveError>;
     fn write_blocks(&self, lba: u64, data: &[u8]) -> Result<(), DriveError>;
@@ -329,7 +329,7 @@ pub trait BlockDevice: Send + Sync {
     fn flush(&self) -> Result<(), DriveError>;
 }
 
-/// Événement clavier / souris / tactile
+/// Keyboard / mouse / touch input event
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputEvent {
     pub timestamp_ms: u64,
@@ -338,7 +338,7 @@ pub struct InputEvent {
     pub value: i32,
 }
 
-/// Drapeaux de statut des LEDs clavier
+/// Keyboard LED status flags
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LedFlags(pub u8);
 
@@ -348,13 +348,13 @@ impl LedFlags {
     pub const CAPS_LOCK: Self = Self(1 << 2);
 }
 
-/// Interface pour les périphériques d'entrée (PS/2, USB HID)
+/// Interface for input devices (PS/2, USB HID)
 pub trait InputDevice: Send + Sync {
     fn poll_event(&self) -> Option<InputEvent>;
     fn set_led(&self, led: LedFlags);
 }
 
-/// Erreurs de périphériques audio
+/// Audio device errors
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioError {
     BufferFull,
@@ -363,13 +363,13 @@ pub enum AudioError {
     HwError,
 }
 
-/// Interface pour les périphériques de sortie audio (Intel HDA)
+/// Interface for audio output devices (Intel HDA)
 pub trait AudioDevice: Send + Sync {
     fn play_pcm(&self, data: &[i16], rate: u32, channels: u8) -> Result<(), AudioError>;
     fn stop(&self);
 }
 
-/// Erreurs réseau bas niveau
+/// Low-level network errors
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
     LinkDown,
@@ -379,14 +379,14 @@ pub enum NetError {
     IoError,
 }
 
-/// Interface générique pour contrôleurs de réseau (NICs)
+/// Generic interface for network interface controllers (NICs)
 pub trait NetDevice: Send + Sync {
     fn send(&self, frame: &[u8]) -> Result<(), NetError>;
     fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError>;
     fn mac_addr(&self) -> [u8; 6];
 }
 
-/// Classes de périphériques matériel pour hotplug et routage
+/// Hardware device classes for hotplug and routing
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceClass {
     Storage,
@@ -399,7 +399,7 @@ pub enum DeviceClass {
     Other(u8),
 }
 
-/// Événement de gestionnaire de périphériques (hotplug / unbind)
+/// Device manager event (hotplug / unbind)
 #[derive(Debug, Clone, Copy)]
 pub enum DeviceEvent {
     Attached {

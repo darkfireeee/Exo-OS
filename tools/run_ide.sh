@@ -1,8 +1,8 @@
 #!/bin/bash
-# fast_iso (strip, pas de rebuild ExoPhoenix) + boot QEMU `pc` (IDE legacy) :
-#   - ISO strippée en CD (boot)
-#   - rootfs ExoFS en -hda (IDE primaire maître 0x1F0, lu par ata_pio)
-# Teste le chemin ata_pio -> rootfs -> init -> #25 sur PC legacy (proxy Bochs).
+# fast_iso (strip, no ExoPhoenix rebuild) + QEMU `pc` boot (legacy IDE):
+#   - stripped ISO on CD (boot)
+#   - ExoFS rootfs on -hda (primary master IDE 0x1F0, read by ata_pio)
+# Tests the ata_pio -> rootfs -> init -> #25 path on legacy PC (Bochs proxy).
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 qemu-system-x86 2>/dev/null

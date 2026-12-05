@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-verify_patch_26e1b5ac.py — Vérification des patches du commit 26e1b5ac
+verify_patch_26e1b5ac.py — Verification of patches from commit 26e1b5ac
 ExoOS v0.2.0 — Strata
 
-Usage :
+Usage:
     python3 tools/verify_patch_26e1b5ac.py [--repo ROOT] [--verbose]
 
-    ROOT  : racine du dépôt ExoOS (défaut : répertoire courant)
-    Retourne exit code 0 si tous les checks passent, 1 sinon.
+    ROOT  : ExoOS repository root (default: current directory)
+    Returns exit code 0 if all checks pass, 1 otherwise.
 """
 
 import sys
@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Infrastructure de checks
+# Check infrastructure
 # ──────────────────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -39,7 +39,7 @@ def check(name: str, severity: str = "P1"):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Helpers lecture fichier
+# File reading helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
 def read(root: pathlib.Path, rel: str) -> str:
@@ -54,7 +54,7 @@ def file_exists(root: pathlib.Path, rel: str) -> bool:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# CHECKS — Sécurité (P0 / P1)
+# CHECKS — Security (P0 / P1)
 # ──────────────────────────────────────────────────────────────────────────────
 
 @check("SEC-01a : exo_shield dans DEPS_EXOSH", severity="P0")
@@ -64,7 +64,7 @@ def check_exosh_requires_shield(root: pathlib.Path) -> CheckResult:
         return CheckResult("SEC-01a", False,
                            "service_table.rs introuvable", "P0")
 
-    # DEPS_EXOSH doit contenir "exo_shield"
+    # DEPS_EXOSH must contain "exo_shield"
     deps_exosh_block = re.search(
         r'const DEPS_EXOSH\s*:[^=]+=\s*&\[([^\]]*)\]', src, re.DOTALL
     )
@@ -96,7 +96,7 @@ def check_shield_not_requires_exosh(root: pathlib.Path) -> CheckResult:
                            "Constante DEPS_EXO_SHIELD non trouvee", "P0")
 
     content = deps_shield_block.group(1)
-    # "exosh" ne doit PAS apparaître (hors commentaire)
+    # "exosh" must NOT appear (outside comments)
     lines = [l for l in content.splitlines() if not l.strip().startswith("//")]
     active = "\n".join(lines)
     if '"exosh"' not in active:
@@ -114,7 +114,7 @@ def check_canonical_order(root: pathlib.Path) -> CheckResult:
         return CheckResult("SEC-01c", False,
                            "service_table.rs introuvable", "P0")
 
-    # Trouver les positions des deux noms dans CANONICAL_SERVICES
+    # Find the positions of both names in CANONICAL_SERVICES
     canon_start = src.find("CANONICAL_SERVICES")
     if canon_start == -1:
         return CheckResult("SEC-01c", False, "CANONICAL_SERVICES non trouve", "P0")
@@ -153,8 +153,8 @@ def check_fb_info_guard(root: pathlib.Path) -> CheckResult:
         fn_block = _extract_fn_block(src, "sys_framebuffer_info")
         if fn_block and token in fn_block:
             continue
-        # Chercher dans tout le fichier (la static peut être déclarée juste avant)
-        # On cherche dans les 100 lignes précédant la fonction
+        # Search the entire file (the static may be declared just before)
+        # Search within the 100 lines preceding the function
         fn_pos = src.find("pub fn sys_framebuffer_info")
         context = src[max(0, fn_pos - 800):fn_pos + 1200] if fn_pos != -1 else ""
         if token not in context:
@@ -168,7 +168,7 @@ def _extract_fn_block(src: str, fn_name: str) -> str:
     """Extrait le corps d'une fonction Rust (heuristique brace counting).
     Gere les generiques: fn foo<T>(  et  fn foo(
     """
-    # Recherche souple : fn <name> suivi de < ou ( (generiques possibles)
+    # Loose match: fn <name> followed by < or ( (generics possible)
     m = re.search(r'\bfn \s*' + re.escape(fn_name) + r'[\s<(]', src)
     if not m:
         return ""
@@ -189,7 +189,7 @@ def _extract_fn_block(src: str, fn_name: str) -> str:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# CHECKS — Mémoire / Robustesse (P1)
+# CHECKS — Memory / Robustness (P1)
 # ──────────────────────────────────────────────────────────────────────────────
 
 @check("MEM-01 : map_page_unflushed — assert! dur (pas debug_assert!)", severity="P1")
@@ -226,18 +226,18 @@ def check_mpmc_doc(root: pathlib.Path) -> CheckResult:
     if not src:
         return CheckResult("IPC-01", False, "mpmc.rs introuvable", "P2")
 
-    # La ligne problématique contenait "4096 slots" dans un commentaire doc
+    # The problematic line contained "4096 slots" in a doc comment
     lines_with_4096 = [
         l.strip() for l in src.splitlines()
         if "4096" in l and "slot" in l.lower()
         and not l.strip().startswith("//") is False
     ]
-    # Plus précis : chercher une mention active (non-commentée) de 4096 slots
+    # More precise: search for an active (uncommented) mention of 4096 slots
     bad_lines = [
         l for l in src.splitlines()
         if "4096" in l
         and ("slot" in l.lower() or "capacit" in l.lower() or "RING_SIZE" in l)
-        and "PATCH" not in l        # ignorer nos propres notes de patch
+        and "PATCH" not in l        # ignore our own patch notes
         and "TODO" not in l
     ]
     if bad_lines:
@@ -282,7 +282,7 @@ def check_console_safety_doc(root: pathlib.Path) -> CheckResult:
         return CheckResult("FB-01", False,
                            "servers/fb_server/src/main.rs introuvable", "P2")
 
-    # Chercher un commentaire SAFETY ou INVARIANT a proximite de CONSOLE/UnsafeCell
+    # Look for a SAFETY or INVARIANT comment near CONSOLE/UnsafeCell
     console_pos = src.find("static CONSOLE")
     if console_pos == -1:
         return CheckResult("FB-01", False, "static CONSOLE non trouve", "P2")
@@ -353,7 +353,7 @@ def run_all(root: pathlib.Path, verbose: bool) -> int:
 
     for fn in ALL_CHECKS:
         r = fn(root)
-        # Injecter sévérité depuis décorateur si non définie par le check
+        # Inject severity from decorator if not set by the check
         if hasattr(fn, "_check_severity"):
             r.severity = fn._check_severity
         results.append(r)
@@ -385,7 +385,7 @@ def run_all(root: pathlib.Path, verbose: bool) -> int:
     else:
         print(f"{GREEN}Tous les checks passent. Prêt pour commit.{RESET}")
 
-    # Exit 1 si au moins un P0 ou P1 échoue
+    # Exit 1 if at least one P0 or P1 fails
     critical_fail = len(p0_fail) + len(p1_fail)
     return 0 if critical_fail == 0 else 1
 

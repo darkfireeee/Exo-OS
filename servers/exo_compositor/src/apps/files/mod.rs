@@ -1,4 +1,4 @@
-//! # Fichiers (ExoFS) — Explorateur modulaire conforme à la spécification §2.
+//! # Files (ExoFS) — Modular explorer conforming to specification §2.
 
 mod events;
 mod inspector;

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-check_ipc_policy_mirror.py — Vérifie que le DAG ExoCordon du routeur Ring 1
-est le miroir EXACT de la politique IPC du kernel.
+check_ipc_policy_mirror.py — Verifies that the Ring 1 router's ExoCordon DAG
+is the EXACT mirror of the kernel IPC policy.
 
-Sources comparées :
-  - kernel/src/security/ipc_policy.rs  : static POLICY (paires ServiceClass)
+Compared sources:
+  - kernel/src/security/ipc_policy.rs  : static POLICY (ServiceClass pairs)
   - servers/ipc_router/src/exocordon.rs : static AUTHORIZED_GRAPH (AuthEdge)
 
-Règle IPC-01 / FIX-EXOCORDON-02 : même ensemble de paires orientées, sinon le
-routeur (IpcBroker, wildcard kernel) blanchit des chemins refusés en direct ou
-bloque des chemins légitimes.
+RULE IPC-01 / FIX-EXOCORDON-02: identical set of directed pairs; otherwise the
+router (IpcBroker, kernel wildcard) launders paths denied directly or blocks
+legitimate paths.
 
-Usage : python3 tools/check_ipc_policy_mirror.py [--repo ROOT]
-Retourne 0 si miroir exact, 1 sinon.
+Usage: python3 tools/check_ipc_policy_mirror.py [--repo ROOT]
+Returns 0 if exact mirror, 1 otherwise.
 """
 
 import re
@@ -51,7 +51,7 @@ EDGE = re.compile(
 
 
 def extract_kernel_pairs(text: str):
-    # Limiter à la définition de POLICY pour ne pas attraper les tests
+    # Restrict to the POLICY definition so tests are not matched
     m = re.search(r"static POLICY[^=]*=\s*&\[(.*?)\];", text, re.DOTALL)
     if not m:
         return None
@@ -95,8 +95,8 @@ def main():
     print(f"kernel POLICY        : {len(kernel_pairs)} paires ({len(kernel_set)} uniques)")
     print(f"router AUTHORIZED_GRAPH : {len(router_edges)} arêtes ({len(router_set)} uniques)")
 
-    missing = kernel_set - router_set     # dans kernel, absent routeur
-    extra = router_set - kernel_set       # dans routeur, absent kernel
+    missing = kernel_set - router_set     # in kernel, missing from router
+    extra = router_set - kernel_set       # in router, missing from kernel
 
     ok = True
     if len(kernel_pairs) != len(kernel_set):

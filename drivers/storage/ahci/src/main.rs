@@ -1,10 +1,10 @@
-//! ahci_driver — Démon de stockage AHCI/SATA en espace utilisateur Ring 3
+//! ahci_driver — Ring 3 userspace AHCI/SATA storage daemon
 //!
-//! Respecte les invariants formels TLA+ :
-//! - S19/S20 : Revendication atomique BDF/MMIO (`SYS_PCI_CLAIM`).
-//! - S24 : Topologie PCI avant IRQ (`SYS_PCI_SET_TOPOLOGY`).
-//! - S31 : Acquittement synchrone FLUSH avant mise à jour de l'arbre VFS.
-//! - SRV-02 : #![no_std] strict, arithmétique entière pure.
+//! Enforces the formal TLA+ invariants:
+//! - S19/S20: Atomic BDF/MMIO claim (`SYS_PCI_CLAIM`).
+//! - S24: PCI topology registration before IRQ (`SYS_PCI_SET_TOPOLOGY`).
+//! - S31: Synchronous FLUSH acknowledgment before VFS tree updates.
+//! - SRV-02: Strict #![no_std], pure integer arithmetic.
 
 #![no_std]
 #![no_main]
@@ -32,7 +32,7 @@ pub extern "C" fn _start() -> ! {
     };
 
     if rc >= 0 {
-        // En AHCI standard, le registre de base (ABAR) réside dans le BAR 5
+        // In standard AHCI, the AHCI Base Address Register (ABAR) resides in BAR 5
         let (bar_phys, bar_size) = if pci_info.bars[5].phys != 0 && pci_info.bars[5].size != 0 {
             (pci_info.bars[5].phys, pci_info.bars[5].size)
         } else {
@@ -56,7 +56,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // Fallback passif si aucun matériel détecté ou échec d'initialisation
+    // Passive fallback if no hardware is detected or initialization fails
     passive_loop()
 }
 

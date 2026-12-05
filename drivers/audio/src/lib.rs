@@ -1,10 +1,10 @@
-//! # exo_audio_drivers — Pilotes audio matériel Ring 3 pour Exo-OS
+//! # exo_audio_drivers — Ring 3 hardware audio drivers for Exo-OS
 //!
-//! Conforme à `SPEC-AUDIO-STRATA.md` :
+//! Compliant with `SPEC-AUDIO-STRATA.md`:
 //! - Intel HDA (High Definition Audio, PCI 0x04:0x03)
 //! - VirtIO Sound (VirtIO Device ID 25)
 //! - Dummy audio (Sound-optional silent fallback)
-//! - Synthèse PCM purement entière (#![no_std], SRV-02)
+//! - Pure integer PCM synthesis (#![no_std], SRV-02)
 
 #![no_std]
 

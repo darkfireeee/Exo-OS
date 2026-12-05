@@ -9,7 +9,7 @@ use exo_tty::{LineDiscipline, LineEvent, Signal};
 
 const LINE_OUT_MAX: usize = syscall::TTY_LINE_MAX;
 const TTY_INPUT_STREAM_CHANNEL: u64 = 0x5454_5902;
-// Doit être PAIR car le bit 0 transporte IPC_FLAG_TIMEOUT (0x0001).
+// Must be EVEN because bit 0 carries IPC_FLAG_TIMEOUT (0x0001).
 const TTY_RECV_TIMEOUT_MS: u64 = 20;
 const INPUT_DRAIN_LIMIT: usize = 32;
 const FB_SEND_RETRY_LIMIT: usize = 256;
@@ -191,9 +191,9 @@ struct TtyState {
     line: LineDiscipline,
     ready: [u8; LINE_OUT_MAX],
     ready_len: usize,
-    // FIX-SRV-M4 (ANALYSE_SERVERS §M4) : queue de 4 lectures en attente
-    // (au lieu de 1) pour gérer les appels concurrent de exosh + scripts.
-    // Si la queue est pleine, EAGAIN est retourné immédiatement.
+    // FIX-SRV-M4 (ANALYSE_SERVERS §M4): queue of 4 pending reads
+    // (instead of 1) to handle concurrent calls from exosh + scripts.
+    // If the queue is full, EAGAIN is returned immediately.
     pending_reads: [Option<PendingRead>; 4],
     pending_reads_count: usize,
     foreground_pid: u32,
@@ -328,7 +328,7 @@ fn handle_input_event(event: syscall::InputEventWire) {
         let _ = handle_input(event.ascii);
         return;
     }
-    // Translation des touches non-ASCII (touches fléchées, navigation) en séquences ANSI
+    // Translate non-ASCII keys (arrow keys, navigation) into ANSI escape sequences
     match event.code {
         0x0052 => { // UP
             let _ = handle_input(0x1B);
@@ -370,7 +370,7 @@ fn handle_input_event(event: syscall::InputEventWire) {
     }
 }
 
-/// Lecture non-bloquante (`SYS_EXO_IPC_RECV_NB`) de la file d'événements clavier/souris.
+/// Non-blocking read (`SYS_EXO_IPC_RECV_NB`) from the keyboard/mouse event queue.
 fn recv_input_reply(endpoint: u64) -> Option<syscall::InputReply> {
     let mut reply = syscall::InputReply::default();
     let rc = unsafe {
@@ -427,7 +427,7 @@ fn take_ready_line() -> Option<syscall::TtyReply> {
 }
 
 fn complete_pending_read() {
-    // FIX-SRV-M4 : dépiler le premier reader en attente.
+    // FIX-SRV-M4: dequeue the first pending reader.
     let state = tty_mut();
     let pending = if state.pending_reads_count == 0 {
         return;
@@ -439,7 +439,7 @@ fn complete_pending_read() {
         p
     };
     let Some(response) = take_ready_line() else {
-        // FIX: pending_read renommé en pending_reads (queue de 4 slots)
+        // FIX: pending_read renamed to pending_reads (4-slot queue)
         let state = tty_mut();
         if state.pending_reads_count < 4 {
             state.pending_reads[state.pending_reads_count] = Some(pending);
@@ -666,7 +666,7 @@ fn dispatch_message(bytes: &[u8]) {
                 } else {
                     let state = tty_mut();
                     if state.line.is_canonical() && state.pending_reads_count < 4 {
-                        // FIX-SRV-M4 : enqueue dans la queue circulaire uniquement en mode canonique
+                        // FIX-SRV-M4: enqueue into the circular queue only in canonical mode
                         state.pending_reads[state.pending_reads_count] = Some(PendingRead {
                             header,
                             sender_pid: req.sender_pid,

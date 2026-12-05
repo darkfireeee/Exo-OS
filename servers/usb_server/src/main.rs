@@ -1,20 +1,20 @@
 #![no_std]
 #![no_main]
 
-//! # usb_server - Serveur USB xHCI / EHCI et Peripheriques Ring 1 (PID 10, Vague 4)
+//! # usb_server - Ring 1 xHCI / EHCI USB and Peripherals Server (PID 10, Wave 4)
 //!
-//! Specifications :
+//! Specifications:
 //! - xHCI 1.2 (Extensible Host Controller Interface) / PCI Class 0x0C, Subclass 0x03, ProgIF 0x30.
-//! - USB HID Boot Protocol (Clavier et Souris) -> Routage vers input_server via INPUT_MSG_PUSH.
-//! - USB Mass Storage (Bulk-Only Transport BBB et SCSI) -> Pipeline de transfert audite (/mnt/usb).
-//! - Fallback resilient : Fonctionne silencieusement sans panique si aucun controleur USB n'est detecte.
+//! - USB HID Boot Protocol (Keyboard and Mouse) -> Routed to input_server via INPUT_MSG_PUSH.
+//! - USB Mass Storage (Bulk-Only Transport BBB and SCSI) -> Audited transfer pipeline (/mnt/usb).
+//! - Resilient fallback: Operates silently without panicking if no USB controller is detected.
 
 use core::cell::UnsafeCell;
 use exo_os_drivers::{DeviceHandle, DeviceInfo};
 use exo_syscall_abi as syscall;
 use exo_usb_hid::{push_input_event, UsbHidKeyboard, UsbHidMouse};
 
-// -- Registres d'un controleur xHCI -------------------------------------------
+// -- xHCI controller registers ------------------------------------------------
 pub const XHCI_CAP_CAPLENGTH: usize = 0x00;
 pub const XHCI_CAP_HCSPARAMS1: usize = 0x04;
 pub const XHCI_CAP_HCSPARAMS2: usize = 0x08;
@@ -22,7 +22,7 @@ pub const XHCI_CAP_HCCPARAMS1: usize = 0x10;
 pub const XHCI_CAP_DBOFF: usize = 0x14;
 pub const XHCI_CAP_RTSOFF: usize = 0x18;
 
-// Operational Registers (relatifs a op_base)
+// Operational Registers (relative to op_base)
 pub const XHCI_OP_USBCMD: usize = 0x00;
 pub const XHCI_OP_USBSTS: usize = 0x04;
 pub const XHCI_OP_PAGESIZE: usize = 0x08;
@@ -106,11 +106,11 @@ fn boot_log(msg: &[u8]) {
     syscall::boot_log(msg);
 }
 
-/// Decouvre et initialise un controleur xHCI ou EHCI via l'interface PCI.
+/// Discovers and initializes an xHCI or EHCI controller via the PCI interface.
 fn probe_usb_controller() {
     let s = state_mut();
 
-    // 1. Recherche d'un controleur xHCI (PCI Class 0x0C, Subclass 0x03, ProgIF 0x30)
+    // 1. Probe for an xHCI controller (PCI Class 0x0C, Subclass 0x03, ProgIF 0x30)
     let mut dev_info = syscall::PciDeviceInfo::default();
     let rc = unsafe {
         syscall::syscall6(
@@ -150,7 +150,7 @@ fn probe_usb_controller() {
 
                 boot_log(b"usb_server: xHCI operational registers mapped\n");
 
-                // Reinitialisation du controleur (HCRST)
+                // Reset the controller (HCRST)
                 let op = s.op_offset;
                 handle.mmio.write32(op + XHCI_OP_USBCMD, XHCI_CMD_HCRST);
                 let mut timeout = 50_000usize;
@@ -159,7 +159,7 @@ fn probe_usb_controller() {
                     timeout -= 1;
                 }
 
-                // Demarrage de la boucle de transfert
+                // Start the transfer loop
                 handle.mmio.write32(op + XHCI_OP_CONFIG, s.max_slots as u32);
                 handle.mmio.write32(op + XHCI_OP_USBCMD, XHCI_CMD_RUN_STOP | XHCI_CMD_INTE);
 
@@ -173,7 +173,7 @@ fn probe_usb_controller() {
     boot_log(b"usb_server: no physical xHCI controller detected (USB-optional fallback)\n");
 }
 
-/// Simulation / traitement d'un rapport de paquet clavier recu
+/// Simulates / processes a received keyboard packet report
 pub fn handle_keyboard_report(report: &[u8; 8]) {
     let s = state_mut();
     s.keyboard.process_report(report, |event| {
@@ -181,7 +181,7 @@ pub fn handle_keyboard_report(report: &[u8; 8]) {
     });
 }
 
-/// Simulation / traitement d'un rapport de souris recu
+/// Simulates / processes a received mouse report
 pub fn handle_mouse_report(report: &[u8]) {
     let s = state_mut();
     s.mouse.process_report(report, |event| {
@@ -235,7 +235,7 @@ pub extern "C" fn _start() -> ! {
             }
             match msg_type {
                 0x01 => {
-                    // Simulation paquet HID clavier (8 octets a partir de l'offset 8)
+                    // Simulated HID keyboard packet (8 bytes starting at offset 8)
                     if rc >= 16 {
                         let mut report = [0u8; 8];
                         report.copy_from_slice(&buf[8..16]);
@@ -243,7 +243,7 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 0x02 => {
-                    // Simulation paquet HID souris (4 octets a partir de l'offset 8)
+                    // Simulated HID mouse packet (4 bytes starting at offset 8)
                     if rc >= 12 {
                         handle_mouse_report(&buf[8..12]);
                     }

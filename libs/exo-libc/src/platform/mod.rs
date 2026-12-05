@@ -1,5 +1,5 @@
-//! Traits de la Platform Abstraction Layer (`Pal`, `PalSignal`, `PalThread`, `PalSocket`)
-//! inspirés de `relibc` et adaptés aux invariants d'Exo-OS.
+//! Platform Abstraction Layer traits (`Pal`, `PalSignal`, `PalThread`, `PalSocket`)
+//! inspired by `relibc` and adapted to Exo-OS invariants.
 
 pub mod exo_os;
 

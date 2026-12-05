@@ -1,5 +1,5 @@
 #!/bin/bash
-# Vérif finale : compile propre après retrait de toutes les sondes #25 + baseline boot.
+# Final check: clean build after removing all #25 probes + baseline boot.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

@@ -37,12 +37,12 @@ const DEFAULT_RATE_LIMIT: u32 = 1000;
 const KERNEL_PID: u32 = 0;
 const INIT_SERVER_PID: u32 = 1;
 const IPC_ROUTER_PID: u32 = 2;
-// FIX-SHIELD-PID: EXO_SHIELD_PID était 12, soit la valeur de TTY_SERVER_ENDPOINT.
-// Les règles de filtrage IPC d'ExoShield étaient donc appliquées sur tty_server
-// au lieu d'exo_shield. Corrigé à 10 = valeur réelle de EXO_SHIELD_ENDPOINT.
-// Exporté (pub) pour que main.rs évalue la politique avec la même identité que
-// celle des règles installées par policy_init() — sinon le défaut Deny s'applique
-// à toutes les requêtes (dst ne matchant aucune règle).
+// FIX-SHIELD-PID: EXO_SHIELD_PID was 12, which is the value of TTY_SERVER_ENDPOINT.
+// ExoShield IPC filtering rules were therefore applied to tty_server
+// instead of exo_shield. Fixed to 10 = actual value of EXO_SHIELD_ENDPOINT.
+// Exported (pub) so that main.rs evaluates the policy with the same identity as
+// the rules installed by policy_init() — otherwise the default Deny applies
+// to all requests (since dst matches no rule).
 pub const EXO_SHIELD_PID: u32 = 10;
 
 const SCAN_REQUEST: u32 = 0;

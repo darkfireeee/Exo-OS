@@ -1,4 +1,4 @@
-//! # Éditeur de texte — Line numbers, Find bar (`Ctrl+F`), syntax tinting, System File Picker (Spec §4.1).
+//! # Text Editor — Line numbers, Find bar (`Ctrl+F`), syntax tinting, System File Picker (Spec §4.1).
 
 use crate::apps::files::{default_writable_dir, is_read_only_zone, USER_NOTES};
 use crate::apps::{ctx_cmd, draw_textfield, AppAction};

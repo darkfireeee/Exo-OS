@@ -1,7 +1,7 @@
 #!/bin/bash
-# #25 : retry QEMU+gdb (watchpoint sur Fa=0x5726000 armé au do_fork pour sauter le
-# churn de boot) jusqu'à un boot qui atteint init (SEGV) AVEC des hits sur Fa.
-# Dumpe alors l'écriture tardive qui corrompt la pile vivante d'init + sa chaîne.
+# #25: retry QEMU+gdb (watchpoint on Fa=0x5726000 armed at do_fork to skip
+# boot churn) until a boot reaches init (SEGV) WITH hits on Fa.
+# Then dump the late write that corrupts init's live stack + its chain.
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 N="${1:-6}"
 i=0

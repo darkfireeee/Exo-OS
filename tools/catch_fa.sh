@@ -1,7 +1,7 @@
 #!/bin/bash
-# #25 : boucle QEMU pc (SANS gdb, robuste au flake boot) jusqu'à capter une
-# corruption de Fa (pile vivante d'init) : <25ZEROFA> (zero_pages écrase Fa) ou
-# <25FREEF> (Fa libéré). Dumpe la chaîne d'appel (addresses code) du coupable.
+# #25: loop QEMU pc (NO gdb, resilient to boot flake) until catching a
+# corruption of Fa (live stack of init): <25ZEROFA> (zero_pages overwrites Fa) or
+# <25FREEF> (Fa freed). Dumps the call chain (code addresses) of the culprit.
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 N="${1:-10}"
 i=0

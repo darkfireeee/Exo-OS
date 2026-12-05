@@ -1,11 +1,11 @@
-//! manifest.rs — Parseur de manifeste de paquet natif Exo-OS (#![no_std])
+//! manifest.rs — Exo-OS native package manifest parser (#![no_std])
 //!
-//! Spécification: docs/Vision v0.2.0/SPEC-EXO-PKG-STRATA.md
-//! Déclare obligatoirement les Capabilities et les règles de Sandbox (pledge / exocage).
+//! Specification: docs/Vision v0.2.0/SPEC-EXO-PKG-STRATA.md
+//! Mandatorily declares Capabilities and Sandbox rules (pledge / exocage).
 
 use crate::PkgError;
 
-// Drapeaux de capacités (Capabilities) déclarées dans le manifeste
+// Capability flags declared in the manifest
 pub const PKG_CAP_NETWORK: u32 = 1 << 0;
 pub const PKG_CAP_STORAGE: u32 = 1 << 1;
 pub const PKG_CAP_IPC: u32 = 1 << 2;
@@ -13,7 +13,7 @@ pub const PKG_CAP_DISPLAY: u32 = 1 << 3;
 pub const PKG_CAP_RAW_IO: u32 = 1 << 4;
 pub const PKG_CAP_CRYPTO: u32 = 1 << 5;
 
-// Drapeaux de sandbox et confinement
+// Sandbox and confinement flags
 pub const PLEDGE_STDIO: u32 = 1 << 0;
 pub const PLEDGE_RPATH: u32 = 1 << 1;
 pub const PLEDGE_WPATH: u32 = 1 << 2;
@@ -22,7 +22,7 @@ pub const PLEDGE_INET: u32 = 1 << 4;
 pub const PLEDGE_UNIX: u32 = 1 << 5;
 pub const PLEDGE_EXEC: u32 = 1 << 6;
 
-/// Manifeste d'un paquet applicatif ou système Exo-OS
+/// Manifest of an Exo-OS application or system package
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PackageManifest {
     pub name: [u8; 32],
@@ -43,22 +43,22 @@ impl PackageManifest {
             version: (0, 0, 0),
             capabilities: 0,
             pledge_flags: 0,
-            exocage_enabled: true, // Fail-closed: sandbox active par défaut
+            exocage_enabled: true, // Fail-closed: sandbox enabled by default
             entrypoint: [0u8; 64],
             entrypoint_len: 0,
         }
     }
 
-    /// Analyse et valide un buffer de manifeste au format binaire ou clé-valeur
+    /// Parses and validates a manifest buffer in binary or key-value format
     pub fn parse(bytes: &[u8]) -> Result<Self, PkgError> {
-        // AUDIT-LIB2 : l'en-tête fixe nécessite au moins 20 octets (champs jusqu'à bytes[19])
+        // AUDIT-LIB2: fixed header requires at least 20 bytes (fields up to bytes[19])
         if bytes.len() < 20 {
             return Err(PkgError::ManifestTooShort);
         }
 
         let mut manifest = Self::empty();
 
-        // Format compact: [4B magic "EXPM"][2B major][2B minor][2B patch][4B caps][4B pledge][1B exocage][1B name_len][name..]
+        // Compact format: [4B magic "EXPM"][2B major][2B minor][2B patch][4B caps][4B pledge][1B exocage][1B name_len][name..]
         if bytes[0..4] != [b'E', b'X', b'P', b'M'] {
             return Err(PkgError::InvalidManifestMagic);
         }

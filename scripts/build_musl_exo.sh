@@ -25,7 +25,7 @@ find "${STAGE}" -type f \( -name '*.sh' -o -name 'configure' -o -name '*.mak' -o
 chmod +x "${STAGE}/configure"
 
 cd "${BUILD}"
-# NB: ne pas passer --target=x86_64 : configure en déduirait CROSS_COMPILE=x86_64- (x86_64-ar introuvable).
+# NB: do not pass --target=x86_64: configure would infer CROSS_COMPILE=x86_64- (x86_64-ar not found).
 CONF_STAMP="gcc=${MUSL_EXO_CC:-gcc};ar=${MUSL_EXO_AR:-ar}"
 if [[ ! -f config.mak || ! -f .conf-stamp || "$(cat .conf-stamp)" != "${CONF_STAMP}" || "${STAGE}/configure" -nt config.mak ]]; then
     CC="${MUSL_EXO_CC:-gcc}" AR="${MUSL_EXO_AR:-ar}" RANLIB="${MUSL_EXO_RANLIB:-ranlib}" "${STAGE}/configure" \

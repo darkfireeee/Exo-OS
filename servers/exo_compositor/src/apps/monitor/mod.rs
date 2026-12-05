@@ -1,4 +1,4 @@
-//! # Moniteur Système & ExoBench — Diagnostics multi-graphes et profilage complet.
+//! # System Monitor & ExoBench — Multi-graph diagnostics and full profiling.
 
 mod bench_view;
 mod overview;

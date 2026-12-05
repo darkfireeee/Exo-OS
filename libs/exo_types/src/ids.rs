@@ -1,136 +1,136 @@
-//! ids.rs — Newtypes stricts d'identifiants fondamentaux Exo-OS (#![no_std])
+//! ids.rs — Strict newtypes for fundamental Exo-OS identifiers (#![no_std])
 //!
-//! Garantit la séparation de types pour éviter la confusion entre PID, TID, BDF et EndpointId.
+//! Guarantees type separation to prevent confusion between PID, TID, BDF, and EndpointId.
 
-/// Identifiant de processus (PID)
+/// Process identifier (PID)
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Pid(pub u32);
 
 impl Pid {
-    /// PID inactif / init kernel idle
+    /// Idle PID / kernel idle init
     pub const IDLE: Self = Self(0);
-    /// Sentinelle d'erreur / PID invalide
+    /// Error sentinel / invalid PID
     pub const INVALID: Self = Self(u32::MAX);
 
-    /// Construit un nouveau `Pid`
+    /// Constructs a new `Pid`
     #[inline(always)]
     pub const fn new(id: u32) -> Self {
         Self(id)
     }
 
-    /// Vérifie si le PID est valide (différent de 0 et u32::MAX)
+    /// Checks whether the PID is valid (different from 0 and u32::MAX)
     #[inline(always)]
     pub const fn is_valid(self) -> bool {
         self.0 != u32::MAX && self.0 != 0
     }
 
-    /// Valeur brute u32
+    /// Raw u32 value
     #[inline(always)]
     pub const fn as_u32(self) -> u32 {
         self.0
     }
 }
 
-/// Identifiant de thread (TID)
+/// Thread identifier (TID)
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Tid(pub u32);
 
 impl Tid {
-    /// Sentinelle TID invalide
+    /// Invalid TID sentinel
     pub const INVALID: Self = Self(u32::MAX);
 
-    /// Construit un nouveau `Tid`
+    /// Constructs a new `Tid`
     #[inline(always)]
     pub const fn new(id: u32) -> Self {
         Self(id)
     }
 
-    /// Vérifie si le TID est valide
+    /// Checks whether the TID is valid
     #[inline(always)]
     pub const fn is_valid(self) -> bool {
         self.0 != u32::MAX
     }
 
-    /// Valeur brute u32
+    /// Raw u32 value
     #[inline(always)]
     pub const fn as_u32(self) -> u32 {
         self.0
     }
 }
 
-/// Adresse PCI Bus/Device/Function (BDF)
+/// PCI Bus/Device/Function (BDF) address
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Bdf(pub u32);
 
 impl Bdf {
-    /// Construit un nouveau `Bdf` à partir des composantes bus, device et function
+    /// Constructs a new `Bdf` from bus, device, and function components
     #[inline(always)]
     pub const fn new(bus: u8, dev: u8, func: u8) -> Self {
         Self(((bus as u32) << 8) | (((dev & 0x1F) as u32) << 3) | ((func & 0x07) as u32))
     }
 
-    /// Numéro de bus PCI
+    /// PCI bus number
     #[inline(always)]
     pub const fn bus(self) -> u8 {
         ((self.0 >> 8) & 0xFF) as u8
     }
 
-    /// Numéro de device PCI
+    /// PCI device number
     #[inline(always)]
     pub const fn device(self) -> u8 {
         ((self.0 >> 3) & 0x1F) as u8
     }
 
-    /// Numéro de fonction PCI
+    /// PCI function number
     #[inline(always)]
     pub const fn function(self) -> u8 {
         (self.0 & 0x07) as u8
     }
 
-    /// Valeur brute encodée
+    /// Raw encoded value
     #[inline(always)]
     pub const fn raw(self) -> u32 {
         self.0
     }
 }
 
-/// Identifiant d'endpoint de communication IPC (64 bits)
+/// IPC communication endpoint identifier (64-bit)
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct EndpointId(pub u64);
 
 impl EndpointId {
-    /// Sentinelle d'endpoint invalide
+    /// Invalid endpoint sentinel
     pub const INVALID: Self = Self(0);
 
-    /// Construit un nouveau `EndpointId` à partir d'une valeur u64 brute
+    /// Constructs a new `EndpointId` from a raw u64 value
     #[inline(always)]
     pub const fn new(val: u64) -> Self {
         Self(val)
     }
 
-    /// Construit un `EndpointId` canonique composé d'un PID et d'un canal
+    /// Constructs a canonical `EndpointId` composed of a PID and a channel
     #[inline(always)]
     pub const fn from_pid_channel(pid: u32, channel: u32) -> Self {
         Self(((pid as u64) << 32) | (channel as u64))
     }
 
-    /// PID du propriétaire de l'endpoint
+    /// PID of the endpoint owner
     #[inline(always)]
     pub const fn pid(self) -> u32 {
         (self.0 >> 32) as u32
     }
 
-    /// Canal de service associé
+    /// Associated service channel
     #[inline(always)]
     pub const fn channel(self) -> u32 {
         (self.0 & 0xFFFF_FFFF) as u32
     }
 
-    /// Valeur brute u64
+    /// Raw u64 value
     #[inline(always)]
     pub const fn as_u64(self) -> u64 {
         self.0

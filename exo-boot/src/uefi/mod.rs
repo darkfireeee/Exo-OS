@@ -1,16 +1,16 @@
-//! uefi/ — Chemin UEFI du bootloader Exo-OS.
+//! uefi/ — UEFI boot path of the Exo-OS bootloader.
 //!
-//! Ce module regroupe toutes les interactions avec le firmware UEFI :
-//! - Point d'entrée EFI (entry.rs)
-//! - Boot Services wrapper (services.rs)  
-//! - Vérification Secure Boot chaîne de confiance (secure_boot.rs)
-//! - ExitBootServices avec gestion du point de non-retour (exit.rs)
-//! - Protocoles UEFI utilisés (protocols/)
+//! This module groups all interactions with UEFI firmware:
+//! - EFI entry point (entry.rs)
+//! - Boot Services wrappers (services.rs)
+//! - Secure Boot chain-of-trust verification (secure_boot.rs)
+//! - ExitBootServices with point-of-no-return tracking (exit.rs)
+//! - UEFI protocols used (protocols/)
 //!
-//! RÈGLES ARCHITECTURALES (DOC10/BOOT-*) :
-//!   BOOT-01 : Exo-boot est un binaire séparé du kernel — zéro code partagé.
-//!   BOOT-02 : Signature Ed25519 vérifiée AVANT tout chargement kernel.
-//!   BOOT-06 : ExitBootServices = point de non-retour — aucun BS après.
+//! ARCHITECTURAL RULES (DOC10/BOOT-*):
+//!   BOOT-01: Exo-boot is a separate binary from the kernel — zero shared code.
+//!   BOOT-02: Ed25519 signature verified BEFORE any kernel loading.
+//!   BOOT-06: ExitBootServices = point of no return — no Boot Services afterward.
 
 pub mod entry;
 pub mod exit;

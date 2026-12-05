@@ -1,12 +1,12 @@
-//! # exo_shield::server — Sous-système serveur IPC et orchestration NGAV
+//! # exo_shield::server — IPC server subsystem and NGAV orchestration
 //!
-//! Organisation modulaire ségréguée :
-//! - `protocol`    : Constantes IPC, formats d'enveloppe, statistiques et compteurs globaux
-//! - `pipeline`    : Pipeline de traitement des hooks de sécurité, confinement et inférence ML
-//! - `gate`        : Porte d'autorisation IPC et vérification des capabilities
-//! - `handlers`    : Gestionnaires individuels de commandes IPC et table de dispatch
-//! - `feed`        : Dépilage du flux d'événements de sécurité du noyau (SYS_EXO_SHIELD_DRAIN)
-//! - `maintenance` : Tâches de maintenance périodique et planificateur de scans
+//! Segregated modular organization:
+//! - `protocol`    : IPC constants, envelope formats, statistics, and global counters
+//! - `pipeline`    : Security hook processing pipeline, containment, and ML inference
+//! - `gate`        : IPC authorization gate and capability verification
+//! - `handlers`    : Individual IPC command handlers and dispatch table
+//! - `feed`        : Kernel security event feed drainage (SYS_EXO_SHIELD_DRAIN)
+//! - `maintenance` : Periodic maintenance tasks and scan scheduler
 
 pub mod protocol;
 pub mod pipeline;

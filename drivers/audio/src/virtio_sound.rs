@@ -1,7 +1,7 @@
-//! Pilote VirtIO Sound (Device ID 25) Ring 3 pour Exo-OS
+//! Ring 3 VirtIO Sound (Device ID 25) driver for Exo-OS
 //!
-//! Spécification VirtIO v1.2 Sound Device.
-//! Supporte les virtqueues Control (0), Event (1), TX (2) pour le streaming PCM.
+//! VirtIO v1.2 Sound Device specification.
+//! Supports Control (0), Event (1), and TX (2) virtqueues for PCM streaming.
 
 use exo_os_drivers::{AudioDevice, AudioError, DeviceHandle, DeviceInfo, DeviceMatch, DriverError, ExoDriver, IrqResult, ProbeResult};
 use exo_syscall_abi as syscall;

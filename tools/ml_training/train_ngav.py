@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """
-train_ngav.py — Entraînement du NGAV ML d'ExoShield (premier jeu de poids RÉEL).
+train_ngav.py — Training script for ExoShield's ML NGAV (first REAL weight set).
 
-Produit des poids ENTRAÎNÉS pour :
-  • le MLP profond 32→128→64→4 (ml/mlp.rs)  — modèle dominant de l'ensemble
-  • les seuils de l'Isolation Forest 8×63   (ml/iforest.rs)
-  • les constantes de normalisation FEATURE_MAX (corrige le bug d'échelle F10)
+Produces TRAINED weights for:
+  • the deep MLP 32→128→64→4 (ml/mlp.rs)      — dominant model in the ensemble
+  • the Isolation Forest 8×63 thresholds       (ml/iforest.rs)
+  • the FEATURE_MAX normalization constants (fixes the F10 scaling bug)
 
-⚠️  DONNÉES SYNTHÉTIQUES. Ce script génère des événements bénins/malveillants
-    synthétiques calqués EXACTEMENT sur la distribution que le kernel fournit au
-    runtime (`behaviour_data_for_event` dans servers/exo_shield/src/main.rs :
-    features clampées à [0,99], vecteur creux par type d'événement).
-    Le modèle final DEVRA être ré-entraîné sur des traces RÉELLES Exo-OS
-    (profiler.rs sous QEMU : bénin vs malveillant simulé). Ce jeu n'est qu'un
-    PREMIER modèle fonctionnel, pas un détecteur de production.
+⚠️  SYNTHETIC DATA. This script generates synthetic benign/malicious events
+    modeled EXACTLY on the distribution the kernel supplies at runtime
+    (`behaviour_data_for_event` in servers/exo_shield/src/main.rs:
+    features clamped to [0,99], sparse vector per event type).
+    The final model MUST be retrained on REAL Exo-OS traces
+    (profiler.rs under QEMU: benign vs simulated malicious). This weight set is
+    only a FIRST functional model, not a production detector.
 
-Sortie : servers/exo_shield/src/ml/trained_weights.rs (constantes Q16.16).
+Output: servers/exo_shield/src/ml/trained_weights.rs (Q16.16 constants).
 
-Usage :
+Usage:
     ~/.venvs/exo_ml/bin/python tools/ml_training/train_ngav.py
 """
 
@@ -25,35 +25,35 @@ import os
 import struct
 import numpy as np
 
-# ── Constantes — DOIVENT matcher le kernel ──────────────────────────────────
+# ── Constants — MUST match the kernel ───────────────────────────────────────
 FEATURE_COUNT = 32
 H1, H2, OUT = 128, 64, 4
 Q16 = 65536
 LEAKY_SLOPE = 655 / 65536          # mlp.rs: (x*655)>>16
 SEED = 20260616
 
-# Index de features (features.rs)
+# Feature indices (features.rs)
 (F_SYSCALL_RATE, F_FILE_OPEN, F_FILE_WRITE, F_NET_CONNECT, F_NET_SENT, F_NET_RECV,
  F_CPU, F_MEM, F_FORK, F_EXEC, F_SIGNAL, F_IPC, F_PRIV_ESC, F_DENIED, F_PERM_CHG,
  F_SUSP_PATH, F_DNS_RATE, F_DNS_UNIQ, F_PORTSCAN, F_BIND, F_SHM, F_THREAD,
  F_SYS_DIV, F_FILE_DEL, F_PROC_DUR, F_RENICE, F_MODLOAD, F_RAWSOCK, F_CHROOT,
  F_CLONE_NS, F_PTRACE, F_ANOMALY_AVG) = range(32)
 
-# Classes de sortie (mlp.rs : OUT_MALICIOUS=2)
+# Output classes (mlp.rs: OUT_MALICIOUS=2)
 OUT_BENIGN, OUT_SUSPICIOUS, OUT_MALICIOUS, OUT_UNKNOWN = 0, 1, 2, 3
 
 rng = np.random.default_rng(SEED)
 
-# ── Bornes de features (max runtime observable) → normalisation ─────────────
-# Le runtime clampe presque tout à 99 ; quelques features vont plus haut.
+# ── Feature bounds (observable runtime max) → normalization ─────────────────
+# The runtime clamps almost everything to 99; a few features go higher.
 FEATURE_MAX = np.full(FEATURE_COUNT, 100.0)
 FEATURE_MAX[F_SYS_DIV] = 128.0       # opcode & 0x7F
-FEATURE_MAX[F_DENIED] = 120.0        # 99 + 10 (blocked) + marge
+FEATURE_MAX[F_DENIED] = 120.0        # 99 + 10 (blocked) + margin
 FEATURE_MAX[F_ANOMALY_AVG] = 200.0   # 99 + level*20
 FEATURE_MAX[F_PRIV_ESC] = 100.0
 
 
-# ── Génération synthétique calquée sur behaviour_data_for_event() ───────────
+# ── Synthetic generation modeled on behaviour_data_for_event() ──────────────
 def gen_event(kind, malice):
     """
     Génère un vecteur de 32 features (creux) pour un événement.
@@ -62,8 +62,8 @@ def gen_event(kind, malice):
     Reproduit la structure exacte de behaviour_data_for_event (main.rs).
     """
     v = np.zeros(FEATURE_COUNT)
-    lo = lambda hi: rng.integers(0, max(1, int(hi)))             # bénin
-    hi = lambda a, b: rng.integers(int(a), int(b))               # élevé
+    lo = lambda hi: rng.integers(0, max(1, int(hi)))             # benign
+    hi = lambda a, b: rng.integers(int(a), int(b))               # high
 
     if kind == "syscall":
         v[F_SYSCALL_RATE] = 1 + lo(99)
@@ -104,7 +104,7 @@ def gen_event(kind, malice):
         v[F_IPC] = 1 + sev
         v[F_PRIV_ESC] = sev
 
-    # Post-traitement commun (main.rs) : blocage + niveau de menace.
+    # Common post-processing (main.rs): blocking + threat level.
     blocked = malice > 0.5 and rng.random() < 0.7
     if blocked:
         v[F_DENIED] = min(FEATURE_MAX[F_DENIED], v[F_DENIED] + 10)
@@ -130,7 +130,7 @@ def make_dataset(n):
     X, Y, M = [], [], []
     for _ in range(n):
         kind = kinds[rng.integers(0, len(kinds))]
-        # 45% bénin, 20% gris (suspicious), 35% malveillant
+        # 45% benign, 20% gray (suspicious), 35% malicious
         r = rng.random()
         if r < 0.45:
             malice = rng.uniform(0.0, 0.30)
@@ -144,7 +144,7 @@ def make_dataset(n):
     return np.array(X), np.array(Y), np.array(M)
 
 
-# ── Activations — IDENTIQUES au kernel ──────────────────────────────────────
+# ── Activations — IDENTICAL to the kernel ───────────────────────────────────
 def leaky(x):
     return np.where(x >= 0, x, LEAKY_SLOPE * x)
 
@@ -152,17 +152,17 @@ def dleaky(x):
     return np.where(x >= 0, 1.0, LEAKY_SLOPE)
 
 def sig_lin(x):
-    # mlp.rs: clamp(0.5 + x/8, 0, 1) sur [-4,4]
+    # mlp.rs: clamp(0.5 + x/8, 0, 1) over [-4,4]
     return np.clip(0.5 + x / 8.0, 0.0, 1.0)
 
 def dsig_lin(x):
     return np.where((x > -4.0) & (x < 4.0), 1.0 / 8.0, 0.0)
 
 
-# ── MLP (forward/backward en float, normalisé [0,1]) ────────────────────────
+# ── MLP (float forward/backward, normalized [0,1]) ──────────────────────────
 class MLP:
     def __init__(self):
-        # Init Xavier
+        # Xavier init
         self.W1 = rng.normal(0, np.sqrt(1.0 / FEATURE_COUNT), (FEATURE_COUNT, H1))
         self.b1 = np.zeros(H1)
         self.W2 = rng.normal(0, np.sqrt(1.0 / H1), (H1, H2))
@@ -240,13 +240,13 @@ def confusion(net, X, Y):
     for t in range(3):
         row = [int(((true == t) & (pred == p)).sum()) for p in range(3)]
         print(f"      {names[t]:7s} {row}")
-    # Métrique clé sécurité : rappel sur Malicious
+    # Key security metric: Malicious recall
     mal_recall = ((pred == OUT_MALICIOUS) & (true == OUT_MALICIOUS)).sum() / max(1, (true == OUT_MALICIOUS).sum())
     mal_fp = ((pred == OUT_MALICIOUS) & (true == OUT_BENIGN)).sum() / max(1, (true == OUT_BENIGN).sum())
     print(f"    Rappel Malicious={mal_recall:.3f}  FP(benign→malic)={mal_fp:.3f}")
 
 
-# ── Isolation Forest — fit des seuils sur la distribution bénigne ───────────
+# ── Isolation Forest — fit thresholds on the benign distribution ────────────
 IF_TREES, IF_NODES = 8, 63
 DANGEROUS = [12, 18, 22, 26, 27, 28, 29, 30]   # iforest.rs
 
@@ -268,17 +268,17 @@ def fit_iforest(Xbenign):
                 feat = int(rng.integers(0, FEATURE_COUNT))
             col = Xbenign[:, feat]
             if feat in DANGEROUS:
-                # seuil bas : la moindre activité dangereuse isole
+                # low threshold: any dangerous activity isolates immediately
                 thr = max(1, int(np.percentile(col, 75)) + 1)
             else:
-                # seuil = médiane bénigne : split équilibré pour le normal
+                # threshold = benign median: balanced split for normal samples
                 thr = max(1, int(np.percentile(col, 50)) + 1)
             nodes.append((feat, min(thr, 65535)))
         trees.append(nodes)
     return trees
 
 
-# ── Quantification Q16.16 + export Rust ─────────────────────────────────────
+# ── Q16.16 quantization + Rust export ───────────────────────────────────────
 def q16(arr):
     return np.clip(np.round(np.asarray(arr) * Q16), -2_000_000_000, 2_000_000_000).astype(np.int64)
 
@@ -317,7 +317,7 @@ def export_rust(net, trees, path):
     cks = checksum_mlp(w1, b1, w2, b2, w3, b3, version)
     fmax = [int(x) for x in FEATURE_MAX]
 
-    # Aplatir l'IF : 8*63 paires (feature u8, threshold u16) -> 2 tableaux
+    # Flatten the IF: 8*63 (feature u8, threshold u16) pairs -> 2 arrays
     if_feat, if_thr = [], []
     for tr in trees:
         for (f, thr) in tr:
@@ -361,9 +361,9 @@ def main():
 
     net = train()
 
-    # IF : fit sur un échantillon purement bénin
+    # IF: fit on a purely benign sample
     Xb, _, _ = make_dataset(3000)
-    Xben = Xb  # majorité bénigne via le tirage; suffisant pour les percentiles
+    Xben = Xb  # benign majority from sampling; sufficient for percentiles
     trees = fit_iforest(Xben)
 
     export_rust(net, trees, out)

@@ -1,6 +1,6 @@
-//! Dépendances de démarrage Ring1 pour `init_server`.
+//! Ring1 startup dependencies for `init_server`.
 //!
-//! Source canonique :
+//! Canonical source:
 //! `ExoOS_Arborescence_V4(Phase server Et Lib).md`
 //! + `ExoOS_Architecture_v7.md`
 

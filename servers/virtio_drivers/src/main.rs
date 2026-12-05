@@ -1,12 +1,12 @@
 #![no_std]
 #![no_main]
 
-//! # `virtio_drivers` — Serveur Ring 1 VirtIO Control Plane & VirtIO-GPU (`0x1AF4:0x1050`)
+//! # `virtio_drivers` — Ring 1 VirtIO Control Plane & VirtIO-GPU Server (`0x1AF4:0x1050`)
 //!
-//! Expose :
-//! - `VIRTIO_MSG_HEARTBEAT` (`0`) & `VIRTIO_MSG_STATUS` (`1`) pour `init_server`
-//! - `VIRTIO_GPU_MSG_TRANSFER_FLUSH` (`2`) : `VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` sur `controlq`
-//! - `VIRTIO_GPU_MSG_MOVE_CURSOR` (`3`) : `VIRTIO_GPU_CMD_MOVE_CURSOR` sur `cursorq`
+//! Exposes:
+//! - `VIRTIO_MSG_HEARTBEAT` (`0`) & `VIRTIO_MSG_STATUS` (`1`) for `init_server`
+//! - `VIRTIO_GPU_MSG_TRANSFER_FLUSH` (`2`): `VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` on `controlq`
+//! - `VIRTIO_GPU_MSG_MOVE_CURSOR` (`3`): `VIRTIO_GPU_CMD_MOVE_CURSOR` on `cursorq`
 
 use exo_syscall_abi as syscall;
 use exo_virtio_gpu::VirtioGpuDevice;

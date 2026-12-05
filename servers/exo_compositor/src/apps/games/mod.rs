@@ -1,4 +1,4 @@
-//! # Jeux 2D légers — Snake (timers + clavier) & Démineur (souris + clic droit) (Spec §4.3).
+//! # Lightweight 2D Games — Snake (timers + keyboard) & Minesweeper (mouse + right-click) (Spec §4.3).
 
 mod minesweeper;
 mod snake;

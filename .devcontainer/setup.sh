@@ -1,11 +1,11 @@
 #!/bin/bash
-# Script de configuration pour Exo-OS Development Environment
+# Setup script for Exo-OS Development Environment
 set -e
 
-echo "🚀 Configuration de l'environnement Exo-OS..."
+echo "🚀 Setting up the Exo-OS development environment..."
 
-# Mise à jour des paquets
-echo "📦 Installation des dépendances système..."
+# Update packages
+echo "📦 Installing system dependencies..."
 sudo apt-get update
 sudo apt-get install -y \
     nasm \
@@ -17,21 +17,21 @@ sudo apt-get install -y \
     grub-pc-bin \
     mtools
 
-# Configuration de Rust
-echo "🦀 Configuration de Rust..."
+# Configure Rust
+echo "🦀 Configuring Rust..."
 source "$HOME/.cargo/env"
 
-# Ajout des composants Rust nécessaires
+# Add required Rust components
 rustup component add rust-src rustfmt clippy llvm-tools-preview
 rustup target add x86_64-unknown-none
 
-# Installation de bootimage
-echo "📀 Installation de bootimage..."
+# Install bootimage
+echo "📀 Installing bootimage..."
 cargo install bootimage
 
-# Vérification des installations
+# Verify installations
 echo ""
-echo "✅ Vérification des outils installés:"
+echo "✅ Verifying installed tools:"
 echo "   Rust: $(rustc --version)"
 echo "   Cargo: $(cargo --version)"
 echo "   NASM: $(nasm --version)"
@@ -40,9 +40,9 @@ echo "   LLD: $(ld.lld --version)"
 echo "   QEMU: $(qemu-system-x86_64 --version | head -1)"
 
 echo ""
-echo "🎉 Environnement Exo-OS prêt !"
+echo "🎉 Exo-OS environment ready!"
 echo ""
-echo "Commandes utiles:"
-echo "   make build    - Compiler le kernel"
-echo "   make qemu     - Lancer avec QEMU"
-echo "   make help     - Afficher l'aide"
+echo "Useful commands:"
+echo "   make build    - Build the kernel"
+echo "   make qemu     - Run with QEMU"
+echo "   make help     - Show help"

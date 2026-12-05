@@ -1,115 +1,115 @@
 // libs/exo-types/src/cap.rs
 //
-// Fichier : libs/exo_types/src/cap.rs
-// Rôle    : CapToken, CapabilityType, Rights, verify_cap_token() — GI-01 Étape 4.
+// File    : libs/exo_types/src/cap.rs
+// Role    : CapToken, CapabilityType, Rights, verify_cap_token() — GI-01 Step 4.
 //
-// INVARIANTS :
-//   - CAP-01 : verify_cap_token() doit être la première instruction de main.rs
-//              de chaque server Ring 1. panic! si token invalide.
-//   - CORR-05 : enum #[repr(u16)] — AUCUNE variante avec données inline
-//               (E0517 : illégal avec repr(C/u*)). Les paramètres (ex: BDF PCI)
-//               sont encodés dans CapToken.object_id.
-//   - CORR-52 : verify_cap_token() utilise subtle::ConstantTimeEq (constant-time).
-//   - B3      : verify_cap_token() partagé ici — évite divergence entre servers.
+// INVARIANTS:
+//   - CAP-01 : verify_cap_token() must be the first statement in main.rs
+//              of every Ring 1 server. panic! if token is invalid.
+//   - CORR-05: enum #[repr(u16)] — NO variants with inline data
+//              (E0517: illegal with repr(C/u*)). Parameters (e.g., PCI BDF)
+//              are encoded in CapToken.object_id.
+//   - CORR-52: verify_cap_token() uses subtle::ConstantTimeEq (constant-time).
+//   - B3     : verify_cap_token() shared here — prevents divergence between servers.
 //
-// SOURCE DE VÉRITÉ :
+// SOURCE OF TRUTH:
 //   ExoOS_Architecture_v7.md §1.3, ExoOS_Corrections_01 CORR-05,
 //   ExoOS_Corrections_06 CORR-17, GI-01_Types_TCB_SSR.md §9
 
 use crate::object_id::ObjectId;
 use subtle::ConstantTimeEq;
 
-// ─── Rights — Bitmask des droits accordés par un CapToken ────────────────────
+// ─── Rights — Bitmask of rights granted by a CapToken ───────────────────────
 
-/// Droits associés à un `CapToken`.
+/// Rights associated with a `CapToken`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(transparent)]
 pub struct Rights(pub u32);
 
 impl Rights {
-    /// Droit de lecture.
+    /// Read right.
     pub const READ: Self = Rights(0x01);
-    /// Droit d'écriture.
+    /// Write right.
     pub const WRITE: Self = Rights(0x02);
-    /// Droit d'exécution.
+    /// Execute right.
     pub const EXEC: Self = Rights(0x04);
-    /// Droit d'inspection (SYS_EXOFS_GET_CONTENT_HASH).
+    /// Inspect right (SYS_EXOFS_GET_CONTENT_HASH).
     pub const INSPECT: Self = Rights(0x08);
-    /// Droit de délégation — transmettre ce token à un autre processus.
+    /// Delegation right — transfer this token to another process.
     pub const GRANT: Self = Rights(0x10);
-    /// Tous les droits (READ | WRITE | EXEC | INSPECT | GRANT).
+    /// All rights (READ | WRITE | EXEC | INSPECT | GRANT).
     pub const ALL: Self = Rights(0x1F);
-    /// Aucun droit.
+    /// No rights.
     pub const NONE: Self = Rights(0x00);
 
-    /// `true` si lecture autorisée.
+    /// `true` if read is allowed.
     #[inline(always)]
     pub fn can_read(self) -> bool {
         self.0 & Self::READ.0 != 0
     }
-    /// `true` si écriture autorisée.
+    /// `true` if write is allowed.
     #[inline(always)]
     pub fn can_write(self) -> bool {
         self.0 & Self::WRITE.0 != 0
     }
-    /// `true` si exécution autorisée.
+    /// `true` if execution is allowed.
     #[inline(always)]
     pub fn can_exec(self) -> bool {
         self.0 & Self::EXEC.0 != 0
     }
-    /// `true` si inspection autorisée.
+    /// `true` if inspection is allowed.
     #[inline(always)]
     pub fn can_inspect(self) -> bool {
         self.0 & Self::INSPECT.0 != 0
     }
 
-    /// `true` si `self` contient tous les droits de `other`.
+    /// `true` if `self` contains all rights of `other`.
     #[inline(always)]
     pub fn contains(self, other: Rights) -> bool {
         self.0 & other.0 == other.0
     }
 }
 
-// ─── CapabilityType — Discriminant pur (CORR-05) ─────────────────────────────
+// ─── CapabilityType — Pure discriminant (CORR-05) ────────────────────────────
 
-/// Type de capability ExoOS.
+/// ExoOS capability type.
 ///
-/// **CORR-05** : `#[repr(u16)]` sans variantes à données.
-/// Les paramètres (ex: BDF PCI pour `DriverPci`) sont encodés dans
-/// `CapToken.object_id[0..3]` : `bus`, `device`, `function`.
+/// **CORR-05**: `#[repr(u16)]` without data-carrying variants.
+/// Parameters (e.g., PCI BDF for `DriverPci`) are encoded in
+/// `CapToken.object_id[0..3]`: `bus`, `device`, `function`.
 ///
-/// ❌ ILLÉGAL (E0517 Rust) :
+/// ❌ ILLEGAL (Rust E0517):
 /// ```ignore
 /// #[repr(C)]
 /// pub enum CapabilityType {
-///     Driver { pci_id: u16 },  // ← E0517 : variante avec données interdit avec repr(C)
+///     Driver { pci_id: u16 },  // ← E0517: variant with data is forbidden with repr(C)
 /// }
 /// ```
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityType {
-    /// Connexion au directory service IPC.
+    /// Connection to the IPC directory service.
     IpcBroker = 1,
-    /// Allocation mémoire via memory_server.
+    /// Memory allocation via memory_server.
     MemoryServer = 2,
-    /// Driver PCI Ring 1. BDF encodé dans `CapToken.object_id[0..3]`.
+    /// Ring 1 PCI driver. BDF encoded in `CapToken.object_id[0..3]`.
     DriverPci = 3,
-    /// Administration système (SYS_PCI_CLAIM, SYS_PCI_SET_TOPOLOGY...).
+    /// System administration (SYS_PCI_CLAIM, SYS_PCI_SET_TOPOLOGY...).
     SysDeviceAdmin = 4,
-    /// Accès ExoFS (read/write/stat...).
+    /// ExoFS access (read/write/stat...).
     ExoFsAccess = 5,
-    /// Communication avec crypto_server.
+    /// Communication with crypto_server.
     CryptoServer = 6,
-    /// Interface ExoPhoenix — exo_shield uniquement.
+    /// ExoPhoenix interface — exo_shield only.
     ExoPhoenix = 7,
-    /// Accès VFS (server vfs_server).
+    /// VFS access (vfs_server).
     VfsServer = 8,
-    /// Politique de scheduling (scheduller_server).
+    /// Scheduling policy (scheduller_server).
     SchedulerServer = 9,
 }
 
 impl CapabilityType {
-    /// Convertit depuis le discriminant u16 — retourne `None` si inconnu.
+    /// Converts from the u16 discriminant — returns `None` if unknown.
     pub fn from_u16(v: u16) -> Option<Self> {
         match v {
             1 => Some(Self::IpcBroker),
@@ -126,30 +126,30 @@ impl CapabilityType {
     }
 }
 
-// ─── CapToken — Token de capability ──────────────────────────────────────────
+// ─── CapToken — Capability token ─────────────────────────────────────────────
 
-/// Token de capability ExoOS.
+/// ExoOS capability token.
 ///
-/// **Vérification** : via `verify_cap_token()` (constant-time — CORR-52).
-/// **Révocation** : instantanée via incrément de `generation` (0 = révoqué).
+/// **Verification**: via `verify_cap_token()` (constant-time — CORR-52).
+/// **Revocation**: instantaneous via `generation` increment (0 = revoked).
 ///
-/// **Encodage BDF** (pour `CapabilityType::DriverPci`) :
+/// **BDF Encoding** (for `CapabilityType::DriverPci`):
 /// - `object_id.0[0]` = `bus`
 /// - `object_id.0[1]` = `device`
 /// - `object_id.0[2]` = `function`
-/// - `object_id.0[3..32]` = zéro
+/// - `object_id.0[3..32]` = zero
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CapToken {
-    /// Génération anti-replay — incrémentée à chaque émission. `0` = révoqué.
+    /// Anti-replay generation — incremented on each issuance. `0` = revoked.
     pub generation: u64,
-    /// Ressource cible. Pour `DriverPci` : bytes[0..3] = BDF compact.
+    /// Target resource. For `DriverPci`: bytes[0..3] = compact BDF.
     pub object_id: ObjectId,
-    /// Droits accordés sur la ressource.
+    /// Rights granted on the resource.
     pub rights: u32,
-    /// Discriminant du type (`CapabilityType as u16`).
+    /// Type discriminant (`CapabilityType as u16`).
     pub type_id: u16,
-    /// Padding alignement — RÉSERVÉ, doit être zéro.
+    /// Alignment padding — RESERVED, must be zero.
     pub _pad: [u8; 2],
 }
 
@@ -157,34 +157,34 @@ const _: () = assert!(core::mem::size_of::<CapToken>() == 48);
 
 // ─── verify_cap_token — CAP-01 + CORR-52 ─────────────────────────────────────
 
-/// Vérifie qu'un `CapToken` est valide et correspond au type attendu.
+/// Verifies that a `CapToken` is valid and matches the expected type.
 ///
-/// **CAP-01** : Doit être la **première instruction** de `main.rs` de chaque server.
-/// **CORR-52** : Implémentation constant-time via `subtle` (protection timing attack).
+/// **CAP-01**: Must be the **first statement** in `main.rs` of every server.
+/// **CORR-52**: Constant-time implementation via `subtle` (timing attack protection).
 ///
-/// # Comportement
-/// - Retourne `true` si le token est valide.
-/// - **`panic!`** si le token est invalide (CAP-01 : arrêt immédiat obligatoire).
+/// # Behavior
+/// - Returns `true` if the token is valid.
+/// - **`panic!`** if the token is invalid (CAP-01: mandatory immediate halt).
 ///
-/// ❌ ERREURS COMMUNES :
-/// 1. Comparer `token.type_id == expected as u16` directement →
-///    attaque de timing : branch dépend du secret.
-/// 2. Retourner `bool` sans paniquer → le server peut démarrer sans capacité valide.
-/// 3. Appeler APRÈS une opération → le token doit être vérifié EN PREMIER.
+/// ❌ COMMON MISTAKES:
+/// 1. Comparing `token.type_id == expected as u16` directly →
+///    timing attack: branch depends on the secret.
+/// 2. Returning `bool` without panicking → the server could start without a valid capability.
+/// 3. Calling AFTER an operation → the token must be verified FIRST.
 pub fn verify_cap_token(token: &CapToken, expected: CapabilityType) -> bool {
-    // Comparaison constant-time du type_id (CORR-52)
+    // Constant-time comparison of type_id (CORR-52)
     let type_match = token
         .type_id
         .to_le_bytes()
         .ct_eq(&(expected as u16).to_le_bytes());
 
-    // generation != 0 → token non révoqué
+    // generation != 0 → unrevoked token
     let gen_nonzero = !token.generation.to_le_bytes().ct_eq(&[0u8; 8]);
 
     let result = bool::from(type_match & gen_nonzero);
 
     if !result {
-        // CAP-01 : arrêt immédiat si token invalide — aucune exception
+        // CAP-01: immediate halt if token invalid — no exceptions
         panic!(
             "SECURITY: CapToken invalide (type={:#x}, gen={}) — arrêt immédiat",
             token.type_id, token.generation
@@ -194,9 +194,9 @@ pub fn verify_cap_token(token: &CapToken, expected: CapabilityType) -> bool {
     result
 }
 
-/// Construit un `CapToken` pour un driver PCI avec BDF encodé.
+/// Constructs a `CapToken` for a PCI driver with encoded BDF.
 ///
-/// Utilisé par le kernel lors de l'émission des capabilities aux drivers.
+/// Used by the kernel when issuing capabilities to drivers.
 pub fn make_driver_pci_cap(
     generation: u64,
     bus: u8,
@@ -249,7 +249,7 @@ mod tests {
     #[should_panic(expected = "SECURITY: CapToken invalide")]
     fn zero_generation_panics() {
         let mut token = make_valid_token(CapabilityType::IpcBroker);
-        token.generation = 0; // révoqué
+        token.generation = 0; // revoked
         verify_cap_token(&token, CapabilityType::IpcBroker);
     }
 

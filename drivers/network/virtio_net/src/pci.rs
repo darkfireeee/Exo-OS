@@ -129,7 +129,7 @@ fn find_one(device_id: u16) -> Result<PciDevice, i64> {
         return Err(syscall::ENODEV);
     }
 
-    // Invariant S24 TLA+ : SYS_PCI_SET_TOPOLOGY doit impérativement précéder SYS_IRQ_REGISTER
+    // TLA+ Invariant S24: SYS_PCI_SET_TOPOLOGY must strictly precede SYS_IRQ_REGISTER
     let _ = unsafe {
         syscall::syscall3(
             syscall::SYS_PCI_SET_TOPOLOGY,

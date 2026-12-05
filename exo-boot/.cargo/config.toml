@@ -1,29 +1,29 @@
 # exo-boot/.cargo/config.toml
-# Configuration de build pour le bootloader (UEFI + BIOS).
+# Build configuration for the bootloader (UEFI + BIOS).
 #
-# UEFI : x86_64-unknown-uefi — désactive AVX/AVX2/SSE4 pour éviter les erreurs
-#         LLVM "Do not know how to split the result of this operator!" avec les
-#         crates crypto (sha2 / curve25519-dalek) sur ce target non-OS.
-# BIOS : x86_64-unknown-none (cible bare-metal custom)
+# UEFI: x86_64-unknown-uefi — disables AVX/AVX2/SSE4 to avoid LLVM errors
+#       ("Do not know how to split the result of this operator!") with crypto
+#       crates (sha2 / curve25519-dalek) on this non-OS target.
+# BIOS: x86_64-unknown-none (custom bare-metal target)
 #
-# IMPORTANT (exo-verity / ed25519-dalek) : sur nightly 64-bit, curve25519-dalek
-# choisit AUTOMATIQUEMENT le backend `simd` (AVX2), incompatible avec nos cibles
-# sans AVX → erreur LLVM. On FORCE le backend `serial` (u64 pur), comme le kernel.
+# IMPORTANT (exo-verity / ed25519-dalek): on 64-bit nightly, curve25519-dalek
+# AUTOMATICALLY selects the `simd` backend (AVX2), incompatible with our
+# non-AVX targets → LLVM error. We FORCE the `serial` backend (pure u64), like the kernel.
 
 [target.x86_64-unknown-uefi]
 rustflags = [
-    # Désactive les extensions vectorielles avancées non supportées par le
-    # backend LLVM pour les cibles UEFI (sha2 / curve25519-dalek SIMD).
+    # Disable advanced vector extensions unsupported by the LLVM backend
+    # for UEFI targets (sha2 / curve25519-dalek SIMD).
     "-C", "target-feature=-avx2,-avx,-sse4.2,-sse4.1,-ssse3",
-    # Désactive la zone rouge pour les fonctions non-leaf (requis UEFI)
+    # Disable red zone for non-leaf functions (required by UEFI)
     "-C", "no-redzone=yes",
-    # Force le backend scalaire de curve25519-dalek (pas de SIMD/AVX2).
+    # Force the scalar backend for curve25519-dalek (no SIMD/AVX2).
     "--cfg", "curve25519_dalek_backend=\"serial\"",
 ]
 
 [target.x86_64-unknown-none]
 rustflags = [
-    # Mêmes contraintes pour le chemin BIOS (compile aussi ed25519/curve25519).
+    # Same constraints for the BIOS path (also compiles ed25519/curve25519).
     "-C", "target-feature=-avx2,-avx,-sse4.2,-sse4.1,-ssse3",
     "-C", "no-redzone=yes",
     "--cfg", "curve25519_dalek_backend=\"serial\"",

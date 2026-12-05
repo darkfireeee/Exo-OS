@@ -1,55 +1,55 @@
-//! # Pattern Matcher — Analyse de données contre la base de signatures
+//! # Pattern Matcher — Data Analysis Against the Signature Database
 //!
-//! Moteur de correspondance de patterns : exact, wildcard (*), fuzzy (seuil),
-//! et scan complet de buffer contre toutes les signatures actives.
+//! Pattern matching engine: exact, wildcard (*), fuzzy (threshold),
+//! and full buffer scan against all active signatures.
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin, pas de heap
-//! - Zéro stub, zéro TODO, zéro placeholder
+//! ## Rules
+//! - NS-01: core::sync::atomic + spin only, no heap
+//! - Zero stubs, zero TODOs, zero placeholders
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::database;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Score minimum pour une correspondance fuzzy (0..=100).
+/// Minimum score for a fuzzy match (0..=100).
 pub const DEFAULT_FUZZY_THRESHOLD: u8 = 80;
 
-/// Nombre maximum de résultats retournés par scan_buffer.
+/// Maximum number of results returned by scan_buffer.
 pub const MAX_SCAN_RESULTS: usize = 32;
 
-// ── Résultat de correspondance ───────────────────────────────────────────────
+// ── Match result ─────────────────────────────────────────────────────────────
 
-/// Type de correspondance trouvé.
+/// Type of match found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum MatchType {
-    /// Correspondance exacte byte-à-byte.
+    /// Exact byte-for-byte match.
     Exact = 0,
-    /// Correspondance avec joker (*).
+    /// Wildcard (*) match.
     Wildcard = 1,
-    /// Correspondance approximative (score ≥ seuil).
+    /// Approximate match (score ≥ threshold).
     Fuzzy = 2,
 }
 
-/// Résultat d'une correspondance de signature.
+/// Result of a signature match.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MatchResult {
-    /// ID de la signature correspondante.
+    /// ID of the matching signature.
     pub sig_id: u32,
-    /// Position dans le buffer où la correspondance a été trouvée.
+    /// Position in the buffer where the match was found.
     pub offset: usize,
-    /// Longueur de la correspondance dans le buffer.
+    /// Length of the match in the buffer.
     pub length: usize,
-    /// Score de la correspondance (100 = exact, 0 = aucune).
+    /// Match score (100 = exact, 0 = none).
     pub score: u8,
-    /// Type de correspondance.
+    /// Match type.
     pub match_type: MatchType,
-    /// Sévérité de la signature.
+    /// Signature severity.
     pub severity: database::Severity,
-    /// Catégorie de la signature.
+    /// Signature category.
     pub category: database::Category,
 }
 
@@ -71,20 +71,20 @@ impl MatchResult {
     }
 }
 
-// ── Compteurs de performance ─────────────────────────────────────────────────
+// ── Performance counters ─────────────────────────────────────────────────────
 
 static SCANS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static MATCHES_FOUND: AtomicU64 = AtomicU64::new(0);
 static BYTES_SCANNED: AtomicU64 = AtomicU64::new(0);
 
-// ── Correspondance exacte ────────────────────────────────────────────────────
+// ── Exact matching ───────────────────────────────────────────────────────────
 
-/// Correspondance exacte byte-à-byte entre un pattern et des données.
+/// Exact byte-for-byte match between a pattern and data.
 ///
-/// Recherche le pattern dans `data` à partir de `offset`.
+/// Searches for the pattern in `data` starting at `offset`.
 ///
-/// # Retour
-/// - La position de la première correspondance, ou `None` si non trouvée.
+/// # Returns
+/// - The position of the first match, or `None` if not found.
 pub fn match_exact(pattern: &[u8], data: &[u8], offset: usize) -> Option<usize> {
     if pattern.is_empty() || data.is_empty() || offset >= data.len() {
         return None;
@@ -95,18 +95,18 @@ pub fn match_exact(pattern: &[u8], data: &[u8], offset: usize) -> Option<usize> 
 
     let search_limit = data.len() - pattern.len() + 1;
 
-    // Algorithme de recherche naïf avec shortcut sur premier octet
+    // Naive search algorithm with first-byte shortcut
     let first_byte = pattern[0];
     let mut pos = offset;
 
     while pos < search_limit {
-        // Shortcut : vérifier le premier octet
+        // Shortcut: check the first byte
         if data[pos] != first_byte {
             pos += 1;
             continue;
         }
 
-        // Vérifier le reste du pattern
+        // Check the rest of the pattern
         let mut matched = true;
         for j in 1..pattern.len() {
             if data[pos + j] != pattern[j] {
@@ -124,23 +124,23 @@ pub fn match_exact(pattern: &[u8], data: &[u8], offset: usize) -> Option<usize> 
     None
 }
 
-// ── Correspondance avec joker ────────────────────────────────────────────────
+// ── Wildcard matching ────────────────────────────────────────────────────────
 
-/// Correspondance avec joker simple (*).
+/// Simple wildcard (*) matching.
 ///
-/// Le caractère `*` dans le pattern correspond à n'importe quelle séquence
-/// d'octets (y compris la séquence vide).
+/// The `*` character in the pattern matches any byte sequence
+/// (including the empty sequence).
 ///
-/// Exemple : `b"AB*CD"` correspond à `b"ABCD"`, `b"ABXXXCD"`, `b"AB12345CD"`.
+/// Example: `b"AB*CD"` matches `b"ABCD"`, `b"ABXXXCD"`, `b"AB12345CD"`.
 ///
-/// # Retour
-/// - La position de la première correspondance et sa longueur, ou `None`.
+/// # Returns
+/// - The position of the first match and its length, or `None`.
 pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usize, usize)> {
     if pattern.is_empty() || data.is_empty() || offset >= data.len() {
         return None;
     }
 
-    // Découper le pattern sur les '*'
+    // Split the pattern on '*'
     let mut segments: [&[u8]; 16] = [&[]; 16];
     let mut seg_count = 0usize;
     let mut seg_start = 0usize;
@@ -149,7 +149,7 @@ pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usi
         if pattern[i] == b'*' {
             if i > seg_start {
                 if seg_count >= 16 {
-                    return None; // Trop de segments
+                    return None; // Too many segments
                 }
                 segments[seg_count] = &pattern[seg_start..i];
                 seg_count += 1;
@@ -157,7 +157,7 @@ pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usi
             seg_start = i + 1;
         }
     }
-    // Dernier segment (après le dernier '*')
+    // Last segment (after the last '*')
     if seg_start < pattern.len() {
         if seg_count >= 16 {
             return None;
@@ -166,12 +166,12 @@ pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usi
         seg_count += 1;
     }
 
-    // Si pas de segments (pattern = "*" ou vide), tout correspond
+    // If no segments (pattern = "*" or empty), everything matches
     if seg_count == 0 {
         return Some((offset, data.len() - offset));
     }
 
-    // Correspondance séquentielle des segments dans les données
+    // Sequential matching of segments in the data
     let mut data_pos = offset;
 
     for seg_idx in 0..seg_count {
@@ -180,35 +180,35 @@ pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usi
             continue;
         }
 
-        // Chercher le segment à partir de data_pos
+        // Search for the segment starting from data_pos
         let found = match_exact(seg, data, data_pos);
         match found {
             Some(pos) => {
                 data_pos = pos + seg.len();
-                // Pour le dernier segment, si le pattern ne finit pas par *,
-                // il doit correspondre à la fin des données
+                // For the last segment, if the pattern does not end with *,
+                // it must match the end of the data
                 if seg_idx == seg_count - 1 && pattern.last() == Some(&b'*') {
-                    // Le dernier '*' peut matcher n'importe quoi — déjà OK
+                    // The trailing '*' can match anything — already OK
                 } else if seg_idx == seg_count - 1 && pattern.last() != Some(&b'*') {
-                    // Le dernier segment doit correspondre exactement à la fin
-                    // (pas de contrainte supplémentaire ici, on accepte)
+                    // The last segment must match right up to the end
+                    // (no extra constraint here, accepted as-is)
                 }
             }
             None => return None,
         }
     }
 
-    // Calculer la longueur de la correspondance
-    // Vérifier que le premier segment commence au bon endroit
-    // si le pattern ne commence pas par '*'
+    // Compute the match length
+    // Verify that the first segment starts at the right position
+    // if the pattern does not start with '*'
     let match_start = if pattern[0] == b'*' {
-        // Le premier '*' peut matcher n'importe quoi
+        // The leading '*' can match anything
         match match_exact(segments[0], data, offset) {
             Some(p) => p,
             None => return None,
         }
     } else {
-        // Le premier segment doit commencer à `offset`
+        // The first segment must start at `offset`
         if data.len() < offset + segments[0].len() {
             return None;
         }
@@ -229,15 +229,15 @@ pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usi
     Some((match_start, match_len))
 }
 
-// ── Correspondance floue (fuzzy) ─────────────────────────────────────────────
+// ── Fuzzy matching ───────────────────────────────────────────────────────────
 
-/// Calcul du score de similarité entre deux buffers.
+/// Computes the similarity score between two buffers.
 ///
-/// Utilise une métrique basée sur la distance de Hamming pondérée
-/// et la correspondance par sous-séquences.
+/// Uses a metric based on weighted Hamming distance
+/// and subsequence matching.
 ///
-/// # Retour
-/// Score de 0..=100 (100 = identique).
+/// # Returns
+/// Score from 0..=100 (100 = identical).
 pub fn fuzzy_score(pattern: &[u8], data: &[u8]) -> u8 {
     if pattern.is_empty() && data.is_empty() {
         return 100;
@@ -249,7 +249,7 @@ pub fn fuzzy_score(pattern: &[u8], data: &[u8]) -> u8 {
     let p_len = pattern.len();
     let d_len = data.len();
 
-    // Composante 1 : similarité par distance de Hamming (si même longueur)
+    // Component 1: Hamming distance similarity (if same length)
     let hamming_component = if p_len == d_len {
         let mut matching_bytes = 0usize;
         for i in 0..p_len {
@@ -259,17 +259,17 @@ pub fn fuzzy_score(pattern: &[u8], data: &[u8]) -> u8 {
         }
         (matching_bytes * 100) / p_len
     } else {
-        // Pénalité de longueur
+        // Length penalty
         let ratio = if p_len < d_len {
             p_len * 100 / d_len
         } else {
             d_len * 100 / p_len
         };
-        ratio / 2 // Pénalité pour longueur différente
+        ratio / 2 // Penalty for different length
     };
 
-    // Composante 2 : correspondance de sous-séquence (LCS simplifié)
-    // Compter combien d'octets du pattern apparaissent dans l'ordre dans data
+    // Component 2: subsequence matching (simplified LCS)
+    // Count how many bytes of the pattern appear in order in data
     let mut p_idx = 0usize;
     let mut d_idx = 0usize;
     let mut lcs_count = 0usize;
@@ -288,7 +288,7 @@ pub fn fuzzy_score(pattern: &[u8], data: &[u8]) -> u8 {
         0
     };
 
-    // Composante 3 : fréquence d'octets communs
+    // Component 3: common byte frequency
     let mut pat_freq = [0u32; 256];
     let mut dat_freq = [0u32; 256];
 
@@ -314,19 +314,19 @@ pub fn fuzzy_score(pattern: &[u8], data: &[u8]) -> u8 {
         0
     };
 
-    // Score combiné pondéré : 40% Hamming, 35% LCS, 25% fréquence
+    // Weighted combined score: 40% Hamming, 35% LCS, 25% frequency
     let score = (hamming_component * 40 + lcs_component * 35 + freq_component * 25) / 100;
 
     score.min(100) as u8
 }
 
-/// Correspondance floue avec seuil.
+/// Fuzzy match with threshold.
 ///
-/// Compare le pattern avec la portion de `data` commençant à `offset`
-/// et de même longueur que le pattern.
+/// Compares the pattern against the slice of `data` starting at `offset`
+/// with the same length as the pattern.
 ///
-/// # Retour
-/// - Le score si ≥ threshold, 0 sinon.
+/// # Returns
+/// - The score if ≥ threshold, 0 otherwise.
 pub fn match_threshold(pattern: &[u8], data: &[u8], offset: usize, threshold: u8) -> u8 {
     if pattern.is_empty() || data.is_empty() {
         return 0;
@@ -338,7 +338,7 @@ pub fn match_threshold(pattern: &[u8], data: &[u8], offset: usize, threshold: u8
         threshold
     };
 
-    // Essayer la correspondance à la position exacte
+    // Try matching at the exact position
     if offset + pattern.len() <= data.len() {
         let score = fuzzy_score(pattern, &data[offset..offset + pattern.len()]);
         if score >= effective_threshold {
@@ -346,7 +346,7 @@ pub fn match_threshold(pattern: &[u8], data: &[u8], offset: usize, threshold: u8
         }
     }
 
-    // Essayer une fenêtre glissante autour de l'offset (±16 octets)
+    // Try a sliding window around the offset (±16 bytes)
     let search_start = offset.saturating_sub(16);
     let search_end = (offset + 16).min(data.len());
 
@@ -371,17 +371,17 @@ pub fn match_threshold(pattern: &[u8], data: &[u8], offset: usize, threshold: u8
     }
 }
 
-// ── Scan complet ─────────────────────────────────────────────────────────────
+// ── Full scan ────────────────────────────────────────────────────────────────
 
-/// Résultat d'un scan de buffer complet.
+/// Result of a full buffer scan.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ScanResult {
-    /// Nombre de correspondances trouvées.
+    /// Number of matches found.
     pub match_count: usize,
-    /// Détail des correspondances (max MAX_SCAN_RESULTS).
+    /// Match details (max MAX_SCAN_RESULTS).
     pub results: [MatchResult; MAX_SCAN_RESULTS],
-    /// Score de menace global (0..=100).
+    /// Overall threat score (0..=100).
     pub threat_score: u8,
 }
 
@@ -395,11 +395,11 @@ impl ScanResult {
     }
 }
 
-/// Mode de scan.
+/// Scan mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum ScanMode {
-    /// Correspondance exacte uniquement.
+    /// Exact matching only.
     ExactOnly = 0,
     /// Exact + wildcard.
     WithWildcard = 1,
@@ -407,15 +407,15 @@ pub enum ScanMode {
     Full = 2,
 }
 
-/// Scanne un buffer complet contre toutes les signatures actives.
+/// Scans a full buffer against all active signatures.
 ///
 /// # Arguments
-/// - `buffer` : données à analyser.
-/// - `mode` : mode de scan (exact, wildcard, full).
-/// - `fuzzy_threshold` : seuil pour la correspondance fuzzy (0 = défaut 80).
+/// - `buffer`: data to analyze.
+/// - `mode`: scan mode (exact, wildcard, full).
+/// - `fuzzy_threshold`: threshold for fuzzy matching (0 = default 80).
 ///
-/// # Retour
-/// Un `ScanResult` avec toutes les correspondances trouvées.
+/// # Returns
+/// A `ScanResult` with all matches found.
 pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanResult {
     SCANS_TOTAL.fetch_add(1, Ordering::Relaxed);
     BYTES_SCANNED.fetch_add(buffer.len() as u64, Ordering::Relaxed);
@@ -429,12 +429,12 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
 
     database::iter_active(|_idx, entry| {
         if result.match_count >= MAX_SCAN_RESULTS {
-            return false; // Arrêter si le buffer de résultats est plein
+            return false; // Stop if the results buffer is full
         }
 
         let pattern = entry.pattern_slice();
 
-        // 1. Tentative de correspondance exacte
+        // 1. Attempt exact match
         if let Some(pos) = match_exact(pattern, buffer, 0) {
             result.results[result.match_count] = MatchResult {
                 sig_id: entry.id,
@@ -450,7 +450,7 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
             return result.match_count < MAX_SCAN_RESULTS;
         }
 
-        // 2. Tentative wildcard (si le pattern contient '*')
+        // 2. Attempt wildcard match (if the pattern contains '*')
         if mode == ScanMode::WithWildcard || mode == ScanMode::Full {
             let has_wildcard = {
                 let mut found = false;
@@ -481,14 +481,14 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
             }
         }
 
-        // 3. Tentative fuzzy (mode Full uniquement)
+        // 3. Attempt fuzzy match (Full mode only)
         if mode == ScanMode::Full {
-            // Scanner par fenêtres glissantes de la taille du pattern
+            // Scan using sliding windows of the pattern's length
             if !pattern.is_empty() && buffer.len() >= pattern.len() {
                 let mut best_score = 0u8;
                 let mut best_pos = 0usize;
 
-                // Fenêtre glissante avec un pas adaptatif
+                // Sliding window with an adaptive step
                 let step = if pattern.len() > 16 { 4 } else { 1 };
                 let mut pos = 0usize;
                 while pos + pattern.len() <= buffer.len() {
@@ -497,7 +497,7 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
                         best_score = score;
                         best_pos = pos;
                     }
-                    // Si on a déjà un score parfait, pas la peine de continuer
+                    // If we already have a perfect score, no need to continue
                     if best_score == 100 {
                         break;
                     }
@@ -521,10 +521,10 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
             }
         }
 
-        true // Continuer l'itération
+        true // Continue iteration
     });
 
-    // Calculer le score de menace global
+    // Compute overall threat score
     if result.match_count > 0 {
         let mut total_weight = 0u32;
         for i in 0..result.match_count {
@@ -534,7 +534,7 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
             total_weight += sev_weight * score_weight;
         }
 
-        // Normaliser : max théorique = 50 * 100 * match_count
+        // Normalize: theoretical max = 50 * 100 * match_count
         let max_possible = 5000 * result.match_count as u32;
         if max_possible > 0 {
             let normalized = (total_weight * 100) / max_possible;
@@ -545,10 +545,10 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
     result
 }
 
-/// Scanne un buffer avec une signature spécifique (par ID).
+/// Scans a buffer with a specific signature (by ID).
 ///
-/// # Retour
-/// - Un `MatchResult` si correspondance trouvée, ou `MatchResult::empty()`.
+/// # Returns
+/// - A `MatchResult` if a match was found, or `MatchResult::empty()`.
 pub fn scan_with_signature(
     buffer: &[u8],
     sig_id: u32,
@@ -630,9 +630,9 @@ pub fn scan_with_signature(
     MatchResult::empty()
 }
 
-// ── Statistiques du matcher ──────────────────────────────────────────────────
+// ── Matcher statistics ───────────────────────────────────────────────────────
 
-/// Statistiques de performance du matcher.
+/// Matcher performance statistics.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MatcherStats {
@@ -641,7 +641,7 @@ pub struct MatcherStats {
     pub bytes_scanned: u64,
 }
 
-/// Retourne les statistiques du matcher.
+/// Returns matcher statistics.
 pub fn get_matcher_stats() -> MatcherStats {
     MatcherStats {
         scans_total: SCANS_TOTAL.load(Ordering::Relaxed),
@@ -650,7 +650,7 @@ pub fn get_matcher_stats() -> MatcherStats {
     }
 }
 
-/// Réinitialise les compteurs du matcher.
+/// Resets matcher counters.
 pub fn reset_matcher_stats() {
     SCANS_TOTAL.store(0, Ordering::Relaxed);
     MATCHES_FOUND.store(0, Ordering::Relaxed);

@@ -129,7 +129,7 @@ impl DriverLink {
     }
 
     pub fn is_active_sender(&self, _pid: u32) -> bool {
-        // Autoriser les deux drivers matériels (virtio_net et e1000) à remonter les trames RX
+        // Allow both hardware drivers (virtio_net and e1000) to deliver RX frames upstream
         true
     }
 

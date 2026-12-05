@@ -86,7 +86,7 @@ pub fn runtime_stress_signature(iterations: u32) -> u64 {
     acc
 }
 
-/// Exécuteur / pool Ring 3 léger conforme `PhoenixSafe`.
+/// Lightweight Ring 3 executor / pool conforming to `PhoenixSafe`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExoRuntimeExecutor {
     pub worker_budget: u32,

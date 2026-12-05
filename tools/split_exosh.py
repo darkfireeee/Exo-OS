@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
 tools/split_exosh.py
-Découpe modulaire de servers/exosh/src/main.rs (4 201 lignes) en :
-  - types.rs     : constantes, structs, ShellState, ShellKey, DdIoBuffer
-  - util.rs      : parsing texte, chemins, syscall wrappers, formatage et sorties
-  - terminal.rs  : édition de ligne, historique, endpoints input/tty, lecture touches
+Modular split of servers/exosh/src/main.rs (4,201 lines) into:
+  - types.rs     : constants, structs, ShellState, ShellKey, DdIoBuffer
+  - util.rs      : text parsing, paths, syscall wrappers, formatting, and output
+  - terminal.rs  : line editing, history, input/tty endpoints, key reading
   - builtins/    : fs.rs, proc.rs, net.rs, bench.rs, mod.rs
-  - exec.rs      : parsing ligne de commande, run_commands, pipelines et spawn externe
-  - main.rs      : imports racine, point d'entrée _start() et panic handler
+  - exec.rs      : command-line parsing, run_commands, pipelines, and external spawn
+  - main.rs      : root imports, _start() entry point, and panic handler
 """
 
 import os
@@ -69,7 +69,7 @@ def main():
                     if m: return m.group(1)
         return 'UNKNOWN'
 
-    # Catégorisation
+    # Categorization
     TYPES_SYMS = {
         'STDIN', 'LinuxStat', 'LinuxSysInfo', 'LsOptions', 'RmOptions', 'ShellState', 'ShellKey'
     }
@@ -107,7 +107,7 @@ def main():
         'bench_crypto', 'bench_fs'
     }
 
-    # Le reste va dans util.rs
+    # The rest goes into util.rs
     targets = defaultdict(list)
     for start, end, chunk in items:
         sym = get_sym(chunk)
@@ -201,7 +201,7 @@ def main():
         lines.append("")
         return "\n".join(lines)
 
-    # Ecriture types.rs
+    # Write types.rs
     types_content = get_header_for('types') + "\n"
     for sym, chunk in targets['types']:
         types_content += make_pub_items(chunk) + "\n\n"
@@ -209,7 +209,7 @@ def main():
         f.write(types_content)
     print("Wrote types.rs")
 
-    # Ecriture util.rs
+    # Write util.rs
     util_content = get_header_for('util') + "\n"
     for sym, chunk in targets['util']:
         util_content += make_pub_items(chunk) + "\n\n"
@@ -217,7 +217,7 @@ def main():
         f.write(util_content)
     print("Wrote util.rs")
 
-    # Ecriture terminal.rs
+    # Write terminal.rs
     terminal_content = get_header_for('terminal') + "\n"
     for sym, chunk in targets['terminal']:
         terminal_content += make_pub_items(chunk) + "\n\n"
@@ -225,7 +225,7 @@ def main():
         f.write(terminal_content)
     print("Wrote terminal.rs")
 
-    # Ecriture builtins/
+    # Write builtins/
     builtins_dir = os.path.join(SRC_DIR, "builtins")
     os.makedirs(builtins_dir, exist_ok=True)
 
@@ -272,7 +272,7 @@ pub use bench::*;
         f.write(bmod_content)
     print("Wrote builtins/ modules")
 
-    # Ecriture exec.rs
+    # Write exec.rs
     exec_content = get_header_for('exec') + "\n"
     for sym, chunk in targets['exec']:
         exec_content += make_pub_items(chunk) + "\n\n"
@@ -280,7 +280,7 @@ pub use bench::*;
         f.write(exec_content)
     print("Wrote exec.rs")
 
-    # Ecriture main.rs
+    # Write main.rs
     main_content = """#![no_std]
 #![no_main]
 #![allow(dead_code, unused_imports)]

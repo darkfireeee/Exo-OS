@@ -1,20 +1,20 @@
-//! `exo-phoenix-ssr` — Shared Status Region (SSR) pour ExoPhoenix.
+//! `exo-phoenix-ssr` — Shared Status Region (SSR) for ExoPhoenix.
 //!
-//! La SSR est une région physique de 64 KiB à l'adresse `0x0100_0000`,
-//! partagée entre Kernel A et Kernel B pour les handoffs ExoPhoenix.
+//! The SSR is a 64 KiB physical region at address `0x0100_0000`,
+//! shared between Kernel A and Kernel B for ExoPhoenix handoffs.
 //!
-//! **CORR-02** : `SSR_MAX_CORES_LAYOUT = 256` (et non 64).
+//! **CORR-02**: `SSR_MAX_CORES_LAYOUT = 256` (not 64).
 //!
-//! # Layout simplifié
+//! # Simplified layout
 //! ```text
 //! [0x0000] Magic/version   u64
 //! [0x0008] handoff_flag    u64     ← Kernel B → A
-//! [0x0040] cmd_b2a         [u8;64] ← ring IPI B→A
-//! [0x0080] freeze_ack[]    u32×256 ← ACK isolation par cœur   (1 KiO)
-//! [0x4000] pmc_snapshot[]  [u8;64]×256 ← snapshots PMC        (16 KiO)
-//! [0x8000] log_audit       [u8;16384] ← journal audit          (16 KiO)
-//! [0xC000] metrics         [u8;16384] ← métriques agrégées     (16 KiO)
-//! [0x10000] --- fin SSR ---
+//! [0x0040] cmd_b2a         [u8;64] ← IPI ring B→A
+//! [0x0080] freeze_ack[]    u32×256 ← per-core isolation ACK    (1 KiB)
+//! [0x4000] pmc_snapshot[]  [u8;64]×256 ← PMC snapshots         (16 KiB)
+//! [0x8000] log_audit       [u8;16384] ← audit log              (16 KiB)
+//! [0xC000] metrics         [u8;16384] ← aggregated metrics     (16 KiB)
+//! [0x10000] --- end SSR ---
 //! ```
 
 #![no_std]
@@ -23,10 +23,10 @@ pub mod metrics;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-// ─── Contrat de sûreté pour bibliothèques à état ─────────────────────────────
+// ─── Safety contract for stateful libraries ──────────────────────────────────
 
-/// Erreur générique retournée lorsqu'une bibliothèque ne peut pas préparer ou
-/// restaurer son état autour d'une bascule ExoPhoenix.
+/// Generic error returned when a library cannot prepare or restore its state
+/// around an ExoPhoenix switch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PhoenixError {
     Busy,
@@ -34,16 +34,16 @@ pub enum PhoenixError {
     CorruptState,
 }
 
-/// Politique de récupération exigée pour un service ou une bibliothèque à état (ExoPhoenix 3 Strates O(1)).
+/// Recovery policy required for a stateful service or library (ExoPhoenix 3 Strata O(1)).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum PhoenixRecovery {
-    /// Strate 1 UNIQUEMENT (liste close : 6 serveurs critiques + fb_server).
-    /// Bloque PrepareIsolation et RESTORE_SEQUENCE.
+    /// Stratum 1 ONLY (closed list: 6 critical servers + fb_server).
+    /// Blocks PrepareIsolation and RESTORE_SEQUENCE.
     CriticalSync = 1,
-    /// Strate 2 (DÉFAUT OBLIGATOIRE pour tout nouveau module).
-    /// État transient (CORR-54) : exclu de PrepareIsolation, tué au gel et relancé
-    /// en parallèle par `init_server` après la fin du SLA 1 s.
+    /// Stratum 2 (MANDATORY DEFAULT for any new module).
+    /// Transient state (CORR-54): excluded from PrepareIsolation, killed on freeze,
+    /// and restarted in parallel by `init_server` after the 1 s SLA completes.
     TransientAsync = 2,
     Stateless = 3,
     Transactional = 4,
@@ -52,52 +52,52 @@ pub enum PhoenixRecovery {
     InvalidateBeforeSwitch = 7,
 }
 
-/// Contrat obligatoire pour toute bibliothèque ou service conservant un état inter-IPC.
+/// Mandatory contract for any library or service holding cross-IPC state.
 pub trait PhoenixSafe {
-    /// Par défaut, tout nouveau composant appartient à la Strate 2 (`TransientAsync`).
+    /// By default, any new component belongs to Stratum 2 (`TransientAsync`).
     const RECOVERY: PhoenixRecovery = PhoenixRecovery::TransientAsync;
 
-    /// Appelé avant la bascule A/B.
+    /// Called before the A/B switch.
     fn on_pre_switch(&self) -> Result<(), PhoenixError> {
         Ok(())
     }
 
-    /// Appelé après la bascule sur le kernel actif.
+    /// Called after the switch on the active kernel.
     fn on_post_switch(&self) -> Result<(), PhoenixError> {
         Ok(())
     }
 
-    /// Indique si la bibliothèque ne conserve aucun état à restaurer.
+    /// Indicates whether the library holds no state to restore.
     fn is_stateless(&self) -> bool {
         matches!(Self::RECOVERY, PhoenixRecovery::Stateless)
     }
 
-    /// Indique si le composant fait partie de la liste close Strate 1.
+    /// Indicates whether the component belongs to the closed Stratum 1 list.
     fn is_strate1_critical(&self) -> bool {
         matches!(Self::RECOVERY, PhoenixRecovery::CriticalSync)
     }
 }
 
-// ─── Adresse + taille ─────────────────────────────────────────────────────────
+// ─── Address + size ───────────────────────────────────────────────────────────
 
-/// Adresse physique de base de la SSR.
+/// SSR physical base address.
 pub const SSR_BASE_PHYS: u64 = 0x0100_0000;
 
-/// Taille de la SSR en octets (64 KiB).
+/// SSR size in bytes (64 KiB).
 pub const SSR_SIZE: usize = 0x1_0000;
 
 // ─── Magic / version v7 ─────────────────────────────────────────────────────
 
-/// Magic SSR ExoPhoenix (`EXPH` en ASCII).
+/// ExoPhoenix SSR magic (`EXPH` in ASCII).
 pub const SSR_MAGIC: u32 = 0x4558_5048;
 
-/// Version majeure du layout SSR. v7 est un changement incompatible avec v6.
+/// SSR layout major version. v7 is an incompatible change from v6.
 pub const SSR_LAYOUT_MAJOR: u16 = 7;
 
-/// Version mineure compatible du layout SSR.
+/// SSR layout compatible minor version.
 pub const SSR_LAYOUT_MINOR: u16 = 0;
 
-/// Mot de compatibilité stocké à `SSR_MAGIC_OFFSET`.
+/// Compatibility word stored at `SSR_MAGIC_OFFSET`.
 pub const SSR_MAGIC_VERSION: u64 =
     compose_magic_version(SSR_MAGIC, SSR_LAYOUT_MAJOR, SSR_LAYOUT_MINOR);
 
@@ -121,7 +121,7 @@ pub const fn minor_from_magic_version(value: u64) -> u16 {
     (value & 0xFFFF) as u16
 }
 
-/// Vérifie que le mot SSR lu au boot est compatible avec la lib compilée.
+/// Verifies that the SSR word read at boot is compatible with the compiled library.
 #[inline(always)]
 pub const fn is_compatible_magic_version(value: u64) -> bool {
     magic_from_magic_version(value) == SSR_MAGIC
@@ -129,74 +129,74 @@ pub const fn is_compatible_magic_version(value: u64) -> bool {
         && minor_from_magic_version(value) <= SSR_LAYOUT_MINOR
 }
 
-// ─── Constantes de layout (CORR-02) ──────────────────────────────────────────
+// ─── Layout constants (CORR-02) ──────────────────────────────────────────────
 
-/// Nombre maximal de cœurs supportés dans le layout SSR.
-/// **CORR-02** : doit être 256, pas 64.
+/// Maximum number of cores supported in the SSR layout.
+/// **CORR-02**: must be 256, not 64.
 pub const SSR_MAX_CORES_LAYOUT: usize = 256;
 
-/// APIC ID du cœur de contrôle Kernel B (ExoPhoenix).
+/// APIC ID of the Kernel B control core (ExoPhoenix).
 pub const KERNEL_B_APIC_ID: u32 = 0;
 
-/// Taille d'un snapshot PMC par cœur (octets).
+/// Size of a per-core PMC snapshot (bytes).
 pub const SSR_PMC_SNAPSHOT_SIZE: usize = 64;
-/// Taille de la zone journal audit.
+/// Size of the audit log region.
 pub const SSR_LOG_AUDIT_SIZE: usize = 16 * 1024;
-/// Taille de la zone métriques.
+/// Size of the metrics region.
 pub const SSR_METRICS_SIZE: usize = 16 * 1024;
 
-/// Offset physique contractuel dans l'image Kernel A pour le miroir de liveness.
+/// Contractual physical offset in the Kernel A image for the liveness mirror.
 ///
-/// Kernel A doit écrire le nonce lu dans `SSR_LIVENESS_NONCE` à
+/// Kernel A must write the nonce read from `SSR_LIVENESS_NONCE` to
 /// `KERNEL_LOAD_PHYS_ADDR + A_LIVENESS_MIRROR_OFFSET`.
 pub const A_LIVENESS_MIRROR_OFFSET: u64 = 0x0100;
 
-// ─── États du handoff ────────────────────────────────────────────────────────
+// ─── Handoff states ──────────────────────────────────────────────────────────
 
 pub const HANDOFF_NORMAL: u64 = 0;
 pub const HANDOFF_FREEZE_REQ: u64 = 1;
 pub const HANDOFF_FREEZE_ACK_ALL: u64 = 2;
 pub const HANDOFF_B_ACTIVE: u64 = 3;
-/// Crash d'urgence non coopératif (panic!() / exception fatale Ring 0 / ExoNmi).
+/// Non-cooperative emergency crash (panic!() / fatal Ring 0 exception / ExoNmi).
 pub const HANDOFF_EMERGENCY_CRASH: u64 = 4;
 
-/// Marqueur CORR-33 d'un AP non coopératif libéré après timeout 100 ms.
+/// CORR-33 marker for an uncooperative AP released after a 100 ms timeout.
 pub const FREEZE_ACK_DEAD: u32 = 0xDEAD_0001;
 
-// ─── Offsets SSR ─────────────────────────────────────────────────────────────
+// ─── SSR offsets ─────────────────────────────────────────────────────────────
 
-/// `[0x0000]` Magic / version SSR (u64).
+/// `[0x0000]` SSR magic / version (u64).
 pub const SSR_MAGIC_OFFSET: usize = 0x0000;
-/// `[0x0008]` Handoff flag Kernel B → A (u64 atomique).
+/// `[0x0008]` Kernel B → A handoff flag (atomic u64).
 pub const SSR_HANDOFF_FLAG_OFFSET: usize = 0x0008;
-/// `[0x0010]` Nonce de liveness Kernel B → A (u64 atomique).
+/// `[0x0010]` Kernel B → A liveness nonce (atomic u64).
 pub const SSR_LIVENESS_NONCE_OFFSET: usize = 0x0010;
-/// `[0x0018]` Seqlock SSR partagé entre noyaux (u64 atomique).
+/// `[0x0018]` Cross-kernel shared SSR seqlock (atomic u64).
 pub const SSR_SEQLOCK_OFFSET: usize = 0x0018;
-/// `[0x0020]` Heartbeat monotone Kernel A (u64 atomique, incrémenté toutes les 20 ms — P5.1).
+/// `[0x0020]` Kernel A monotonic heartbeat (atomic u64, incremented every 20 ms — P5.1).
 pub const SSR_KERNEL_A_HEARTBEAT_OFFSET: usize = 0x0020;
-/// `[0x0040]` Ring de commandes B → A (64 octets).
+/// `[0x0040]` B → A command ring (64 bytes).
 pub const SSR_CMD_B2A_OFFSET: usize = 0x0040;
-/// `[0x0080]` Freeze ACK par cœur — u32 × 256 = 1 KiO.
+/// `[0x0080]` Per-core freeze ACK — u32 × 256 = 1 KiB.
 pub const SSR_FREEZE_ACK_OFFSET: usize = 0x0080;
-/// `[0x0480]` Code de crash / panic Ring 0 (u64 atomique, no-alloc/no-lock — P5.2).
+/// `[0x0480]` Ring 0 crash / panic code (atomic u64, no-alloc/no-lock — P5.2).
 pub const SSR_CRASH_CODE_OFFSET: usize = 0x0480;
-/// `[0x0488]` RIP de la faute Ring 0 (u64 atomique — P5.2).
+/// `[0x0488]` Ring 0 fault RIP (atomic u64 — P5.2).
 pub const SSR_CRASH_RIP_OFFSET: usize = 0x0488;
-/// `[0x0490]` CR2 de la faute Ring 0 (u64 atomique — P5.2).
+/// `[0x0490]` Ring 0 fault CR2 (atomic u64 — P5.2).
 pub const SSR_CRASH_CR2_OFFSET: usize = 0x0490;
-/// `[0x0498]` CPU ID fautif Ring 0 (u64 atomique — P5.2).
+/// `[0x0498]` Faulting Ring 0 CPU ID (atomic u64 — P5.2).
 pub const SSR_CRASH_CPU_OFFSET: usize = 0x0498;
-/// `[0x04A0]` Compteur de strikes ExoNmi observés (u64 atomique — P5.1).
+/// `[0x04A0]` Observed ExoNmi strike counter (atomic u64 — P5.1).
 pub const SSR_NMI_STRIKES_OFFSET: usize = 0x04A0;
-/// `[0x4000]` Snapshots PMC par cœur — 64 B × 256 = 16 KiO.
+/// `[0x4000]` Per-core PMC snapshots — 64 B × 256 = 16 KiB.
 pub const SSR_PMC_OFFSET: usize = 0x4000;
-/// `[0x8000]` Journal d'audit (16 KiO).
+/// `[0x8000]` Audit log (16 KiB).
 pub const SSR_LOG_AUDIT_OFFSET: usize = 0x8000;
-/// `[0xC000]` Métriques agrégées (16 KiO).
+/// `[0xC000]` Aggregated metrics (16 KiB).
 pub const SSR_METRICS_OFFSET: usize = 0xC000;
 
-// ─── Assertions statiques (vérifiées à la compilation) ───────────────────────
+// ─── Static assertions (checked at compile time) ──────────────────────────────
 
 const _: () = assert!(
     SSR_SIZE == 0x1_0000,
@@ -233,19 +233,19 @@ const _: () = assert!(
     "SSR: zone métriques doit être dans la SSR"
 );
 
-// ─── Nombre de cœurs actifs au runtime ───────────────────────────────────────
+// ─── Active core count at runtime ────────────────────────────────────────────
 
-/// Nombre de cœurs logiques actifs au runtime (initialisé par stage0).
-/// Doit toujours être `≤ SSR_MAX_CORES_LAYOUT`.
+/// Number of active logical cores at runtime (initialized by stage0).
+/// Must always be `≤ SSR_MAX_CORES_LAYOUT`.
 pub static MAX_CORES_RUNTIME: AtomicU32 = AtomicU32::new(1);
 
-/// Lit le nombre de cœurs actifs (Relaxed — stable après init).
+/// Reads the active core count (Relaxed — stable after init).
 #[inline(always)]
 pub fn active_cores() -> u32 {
     MAX_CORES_RUNTIME.load(Ordering::Relaxed)
 }
 
-/// Initialise le nombre de cœurs (appelé UNE SEULE FOIS par stage0).
+/// Initializes the core count (called ONCE by stage0).
 #[inline(always)]
 pub fn init_core_count(n: u32) {
     debug_assert!(
@@ -255,20 +255,20 @@ pub fn init_core_count(n: u32) {
     MAX_CORES_RUNTIME.store(n, Ordering::Release);
 }
 
-// ─── Calcul d'offsets par cœur ───────────────────────────────────────────────
+// ─── Per-core offset calculation ─────────────────────────────────────────────
 
-/// Calcule l'offset SSR du freeze ACK pour le cœur `apic_id`.
+/// Computes the SSR offset of the freeze ACK for core `apic_id`.
 ///
-/// `freeze_ack[apic_id]` est un `u32` à l'adresse
+/// `freeze_ack[apic_id]` is a `u32` at address
 /// `SSR_BASE_PHYS + freeze_ack_offset(apic_id)`.
 #[inline(always)]
 pub const fn freeze_ack_offset(apic_id: u32) -> usize {
     SSR_FREEZE_ACK_OFFSET + apic_id as usize * 4
 }
 
-/// Calcule l'offset SSR du snapshot PMC pour le cœur `apic_id`.
+/// Computes the SSR offset of the PMC snapshot for core `apic_id`.
 ///
-/// Chaque snapshot fait `SSR_PMC_SNAPSHOT_SIZE` = 64 octets.
+/// Each snapshot is `SSR_PMC_SNAPSHOT_SIZE` = 64 bytes.
 #[inline(always)]
 pub const fn pmc_snapshot_offset(apic_id: u32) -> usize {
     SSR_PMC_OFFSET + apic_id as usize * SSR_PMC_SNAPSHOT_SIZE

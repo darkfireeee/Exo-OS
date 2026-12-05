@@ -30,14 +30,14 @@ const DEPS_PS2: &[&str] = &["ipc_router", "device_server", "input_server", "tty_
 const DEPS_AUDIO: &[&str] = &["ipc_router", "device_server"];
 const DEPS_USB: &[&str] = &["ipc_router", "device_server"];
 const DEPS_EXO_COMPOSITOR: &[&str] = &["ipc_router", "fb_server", "vfs_server"];
-// STRATA-SEC-01: exosh DOIT attendre exo_shield (vague 5 -> vague 6).
-// exosh ne peut pas etre interactif avant que la surveillance NGAV soit active.
+// STRATA-SEC-01: exosh MUST wait for exo_shield (wave 5 -> wave 6).
+// exosh cannot become interactive before NGAV monitoring is active.
 const DEPS_EXOSH: &[&str] = &[
     "ipc_router",
     "tty_server",
     "ps2_driver",
     "vfs_server",
-    "exo_shield", // REQUIS : exosh demarre apres SHIELD_READY (vague 6)
+    "exo_shield", // REQUIRED: exosh starts after SHIELD_READY (wave 6)
 ];
 const DEPS_EXO_SHIELD: &[&str] = &[
     "ipc_router",
@@ -49,7 +49,7 @@ const DEPS_EXO_SHIELD: &[&str] = &[
     "fb_server",
     "tty_server",
     "ps2_driver",
-    // "exosh" RETIRE: exo_shield precede exosh (invariant Strata vague 5)
+    // "exosh" REMOVED: exo_shield precedes exosh (Strata wave 5 invariant)
 ];
 const OPT_DEPS_EXO_SHIELD: &[&str] = &["virtio_drivers", "network_server", "scheduler_server"];
 
@@ -139,7 +139,7 @@ pub static CANONICAL_SERVICES: [ServiceMetadata; SERVICE_COUNT] = [
         ready_timeout_ms: 20_000,
         critical: true,
     },
-    // STRATA-SEC-01: vague 5 — dernier serveur Ring1, scan initial.
+    // STRATA-SEC-01: wave 5 — last Ring1 server, initial scan.
     ServiceMetadata {
         name: "exo_shield",
         bin_path: EXO_SHIELD_BIN,
@@ -220,7 +220,7 @@ pub static CANONICAL_SERVICES: [ServiceMetadata; SERVICE_COUNT] = [
         ready_timeout_ms: 20_000,
         critical: false,
     },
-    // S5B: Isolated Strate 2 Wayland compositor (std, zero MMIO, restartable independently of fb_server).
+    // S5B: Isolated Stratum 2 Wayland compositor (std, zero MMIO, restartable independently of fb_server).
     ServiceMetadata {
         name: "exo_compositor",
         bin_path: EXO_COMPOSITOR_BIN,
@@ -229,7 +229,7 @@ pub static CANONICAL_SERVICES: [ServiceMetadata; SERVICE_COUNT] = [
         ready_timeout_ms: 30_000,
         critical: false,
     },
-    // STRATA-SEC-01: vague 6 — shell apres SHIELD_READY.
+    // STRATA-SEC-01: wave 6 — shell after SHIELD_READY.
     ServiceMetadata {
         name: "exosh",
         bin_path: EXOSH_BIN,

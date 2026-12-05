@@ -1,47 +1,47 @@
-//! panic.rs — Handler de panique du bootloader Exo-OS.
+//! panic.rs — Panic handler for the Exo-OS bootloader.
 //!
-//! Contexte : Exo-boot est un binaire `no_std`. Un panic en bootloader est
-//! toujours fatal : il n'y a pas de système d'exploitation pour récupérer.
+//! Context: Exo-boot is a `no_std` binary. A panic in the bootloader is
+//! always fatal: there is no operating system to recover.
 //!
-//! Comportement :
-//!   UEFI  → Affiche le message via ConOut (EFI Simple Text Output Protocol),
-//!             puis appelle EFI RuntimeServices::ResetSystem(EfiResetShutdown).
-//!   BIOS  → Écrit en VGA 80×25, puis HLT en boucle.
+//! Behavior:
+//!   UEFI  → Prints the message via ConOut (EFI Simple Text Output Protocol),
+//!           then calls EFI RuntimeServices::ResetSystem(EfiResetShutdown).
+//!   BIOS  → Writes to VGA 80×25, then loops on HLT.
 //!
-//! RÈGLE ABSOLUTE (DOC10/BOOT-06) :
-//!   Après ExitBootServices, les boot services EFI ne sont plus disponibles.
-//!   Le handler utilise alors directement le framebuffer GOP pour afficher
-//!   l'erreur, sans passer par les boot services.
+//! ABSOLUTE RULE (DOC10/BOOT-06):
+//!   After ExitBootServices, EFI boot services are no longer available.
+//!   The handler then uses the GOP framebuffer directly to display
+//!   the error, without calling boot services.
 
 #[cfg(not(feature = "uefi-boot"))]
 use core::panic::PanicInfo;
 #[cfg(not(feature = "uefi-boot"))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Verrou pour éviter la récursion de panique (double-panic → halt immédiat).
+/// Lock to prevent panic recursion (double-panic → immediate halt).
 #[cfg(not(feature = "uefi-boot"))]
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
-/// Métrique : nombre de panics depuis le démarrage (pour les logs de diagnostic).
+/// Metric: panic count since boot (for diagnostic logs).
 #[cfg(not(feature = "uefi-boot"))]
 static PANIC_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-// ─── Point d'entrée du panic handler ──────────────────────────────────────────
+// ─── Panic handler entry point ────────────────────────────────────────────────
 
-// En mode UEFI, uefi_services fournit son propre #[panic_handler].
-// On ne définit le nôtre que pour le chemin BIOS (no_std sans uefi_services).
+// In UEFI mode, uefi_services provides its own #[panic_handler].
+// We only define ours for the BIOS path (no_std without uefi_services).
 #[cfg(not(feature = "uefi-boot"))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    // ── Protection récursion ───────────────────────────────────────────────────
+    // ── Recursion guard ────────────────────────────────────────────────────────
     if PANICKING.swap(true, Ordering::SeqCst) {
-        // Double-panic : arrêt immédiat sans tenter d'afficher quoi que ce soit.
+        // Double-panic: immediate halt without attempting to display anything.
         halt_forever();
     }
     PANIC_COUNT.fetch_add(1, Ordering::Relaxed);
 
-    // ── Affichage VGA 80×25 (BIOS legacy) ──────────────────────────────────────
-    // SAFETY : bootloader BIOS mono-cœur pré-kernel — aucun lock tenu, MMIO valide.
+    // ── VGA 80×25 display (legacy BIOS) ────────────────────────────────────────
+    // SAFETY: single-core pre-kernel BIOS bootloader — no locks held, valid MMIO.
     unsafe {
         try_display_panic_bios(info);
     }
@@ -49,15 +49,16 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     halt_forever()
 }
 
-// ─── Affichage BIOS ───────────────────────────────────────────────────────────
+// ─── BIOS display ────────────────────────────────────────────────────────────
 
-/// Affiche la panique via VGA 80×25 en mode texte (BIOS legacy).
+/// Displays the panic via VGA 80×25 in text mode (legacy BIOS).
 ///
-/// `PanicInfo` implémente `Display` (message + localisation), donc un seul
-/// `write!` suffit — pas besoin d'extraire `message()`/`location()` séparément
-/// (l'API `message()` ne renvoie plus `core::fmt::Arguments`).
+/// `PanicInfo` implements `Display` (message + location), so a single
+/// `write!` suffices — no need to extract `message()`/`location()` separately
+/// (the `message()` API no longer returns `core::fmt::Arguments`).
 ///
-/// SAFETY : Accès direct au framebuffer VGA texte (0xB8000) — Ring 0, mono-cœur.
+/// # Safety
+/// Direct access to the VGA text framebuffer (0xB8000) — Ring 0, single-core.
 #[cfg(not(feature = "uefi-boot"))]
 unsafe fn try_display_panic_bios(info: &PanicInfo<'_>) {
     use crate::bios::vga::{Color, VgaWriter};
@@ -68,7 +69,7 @@ unsafe fn try_display_panic_bios(info: &PanicInfo<'_>) {
     panic_format_footer(&mut vga);
 }
 
-// ─── Helpers formatage ────────────────────────────────────────────────────────
+// ─── Formatting helpers ──────────────────────────────────────────────────────
 
 #[cfg(not(feature = "uefi-boot"))]
 fn panic_format_header(w: &mut impl core::fmt::Write) {
@@ -87,13 +88,13 @@ fn panic_format_footer(w: &mut impl core::fmt::Write) {
     );
 }
 
-// ─── Arrêt définitif ──────────────────────────────────────────────────────────
+// ─── Permanent halt ──────────────────────────────────────────────────────────
 
-/// Arrêt permanent du CPU. Ne retourne jamais.
+/// Permanently halts the CPU. Never returns.
 ///
-/// Sur x86_64 : désactive les interruptions (`cli`) puis boucle sur `hlt`.
-/// La boucle est nécessaire car des NMI (Non-Maskable Interrupts) peuvent
-/// sortir d'un `hlt` même avec les interruptions masquées.
+/// On x86_64: disables interrupts (`cli`) then loops on `hlt`.
+/// The loop is necessary because NMIs (Non-Maskable Interrupts) can
+/// wake the CPU from `hlt` even with interrupts masked.
 #[cfg(not(feature = "uefi-boot"))]
 #[inline(never)]
 #[cold]

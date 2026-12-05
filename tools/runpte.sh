@@ -1,5 +1,5 @@
 #!/bin/bash
-# Probe PTE (anomalies) : faute read/exec d'init sur page présente — flags AS vs CR3 hw.
+# Probe PTE (anomalies): init read/exec fault on present page — AS flags vs hw CR3.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

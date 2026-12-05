@@ -1,19 +1,19 @@
 #![no_std]
 #![no_main]
 
-//! # init_server -- PID 1, Superviseur de services
+//! # init_server -- PID 1, Service Supervisor
 //!
-//! Rôle : processus racine de l'espace utilisateur.
-//!   1. Démarre ipc_router (PID 2) en premier.
-//!   2. Démarre ensuite la chaîne Ring1 canonique complète.
-//!   3. Stabilise les services de fond avant d'ouvrir le shell interactif.
-//!   4. Supervise tous les services : relance automatique si crash (SIGCHLD).
-//!   5. Gère l'arrêt propre du système (SIGTERM → arrêt ordonné).
+//! Role: root userspace process.
+//!   1. Starts ipc_router (PID 2) first.
+//!   2. Then starts the full canonical Ring1 chain.
+//!   3. Stabilizes background services before opening the interactive shell.
+//!   4. Supervises all services: automatic restart on crash (SIGCHLD).
+//!   5. Handles clean system shutdown (SIGTERM → ordered shutdown).
 //!
-//! ## Invariants importants
-//!   - Ne meurt jamais (boucle infinie de supervision).
-//!   - SIGKILL/SIGSTOP sont non-masquables (SIG-07 respecté par le kernel).
-//!   - Un service crashé est relancé avec un délai exponentiel (max 32s).
+//! ## Key Invariants
+//!   - Never exits (infinite supervision loop).
+//!   - SIGKILL/SIGSTOP are unmaskable (SIG-07 enforced by the kernel).
+//!   - A crashed service is restarted with exponential backoff (max 32s).
 
 use core::sync::atomic::Ordering;
 pub(crate) use exo_init_server::{dependency, service_manager, service_table, supervisor, Service};
@@ -55,7 +55,7 @@ fn monotonic_ms() -> u64 {
 
 type ServiceWatchdog = watchdog::InitWatchdog<{ service_table::SERVICE_COUNT }>;
 
-// Séquence Ring1 canonique issue des docs de création/correction.
+// Canonical Ring1 sequence from the creation/remediation docs.
 static SERVICES: [Service; service_table::SERVICE_COUNT] = [
     Service::new("ipc_router", service_table::IPC_ROUTER_BIN),
     Service::new("memory_server", service_table::MEMORY_SERVER_BIN),
@@ -86,13 +86,13 @@ fn halt_forever() -> ! {
     }
 }
 
-/// Attends tous les fils zombies (WNOHANG) et met à jour la table de services.
+/// Reaps all zombie children (WNOHANG) and updates the service table.
 unsafe fn reap_children(service_watchdog: &mut ServiceWatchdog) {
     loop {
         let mut wstatus: u32 = 0;
         let pid = syscall::syscall4(
             syscall::SYS_WAIT4,
-            u64::MAX, // -1 = tout enfant
+            u64::MAX, // -1 = any child
             &mut wstatus as *mut u32 as u64,
             syscall::WNOHANG,
             0,
@@ -100,9 +100,9 @@ unsafe fn reap_children(service_watchdog: &mut ServiceWatchdog) {
 
         if pid <= 0 {
             break;
-        } // plus de zombie
+        } // no more zombies
 
-        // Trouver quel service a crashé et le marquer mort
+        // Find which service crashed and mark it dead
         let dead_pid = pid as u32;
         if let Some(idx) = supervisor::note_child_exit(&SERVICES, dead_pid) {
             service_watchdog.observe_stop(idx);
@@ -291,7 +291,7 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
         "exo_compositor",
     ];
 
-    // 1. Destructive phase: real SIGKILL + reap of Strate 1 & Strate 2 targets.
+    // 1. Destructive phase: real SIGKILL + reap of Stratum 1 & Stratum 2 targets.
     let mut k = 0usize;
     while k < STRATE1_KILL_TARGETS.len() {
         if let Some(idx) =
@@ -607,13 +607,13 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
     }
 
     if async_strate2_after_reply {
-        // Relaunch Strate 2 asynchronously strictly AFTER replying (outside SLA window).
+        // Relaunch Stratum 2 asynchronously strictly AFTER replying (outside SLA window).
         spawn_strate2_async_after_reply(service_watchdog);
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Point d'entrée
+// Entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[no_mangle]
@@ -636,20 +636,20 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
         sigchld_handler::install_handlers();
     }
 
-    // ── 2. Démarrer tous les services dans l'ordre ────────────────────────
+    // ── 2. Start all services in order ────────────────────────────────────────
     log::line(b"init_server: starting service graph");
-    // FIX-SRV-M9 (ANALYSE_SERVERS §M9) : timeout global de boot.
-    // Chaque service a déjà son propre timeout (ready_timeout_ms).
-    // Ce compteur global garantit que l'OS entre en mode rescue si la somme
-    // des timeouts individuels dépasse 45 secondes -- signalant un blocage
-    // inattendu dans la résolution des dépendances.
+    // FIX-SRV-M9 (ANALYSE_SERVERS §M9): global boot timeout.
+    // Each service already has its own timeout (ready_timeout_ms).
+    // This global counter ensures the OS enters rescue mode if the sum
+    // of individual timeouts exceeds 45 seconds -- signaling an unexpected
+    // deadlock in dependency resolution.
     let boot_global_start_ms = boot_sequence::monotonic_ms();
-    const GLOBAL_BOOT_TIMEOUT_MS: u64 = 180_000; // 180s max pour les 17 services en émulation QEMU debug
+    const GLOBAL_BOOT_TIMEOUT_MS: u64 = 180_000; // 180s max for the 17 services under QEMU debug emulation
     let _ = unsafe { boot_sequence::boot_services(&SERVICES) };
     let boot_elapsed = boot_sequence::monotonic_ms().saturating_sub(boot_global_start_ms);
     if boot_elapsed > GLOBAL_BOOT_TIMEOUT_MS {
         log::line(b"init_server: BOOT GLOBAL TIMEOUT -- entering degraded supervision mode");
-        // Mode rescue : continuer la supervision mais logger le problème
+        // Rescue mode: continue supervision but log the issue
     }
     let mut idx = 0usize;
     while idx < SERVICES.len() {
@@ -660,14 +660,14 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
     }
     log::line(b"init_server: service graph booted");
 
-    // Émettre le carillon de démarrage (Chime Boot - SPEC-AUDIO-STRATA §6, fallback silencieux)
+    // Play the startup chime (Chime Boot - SPEC-AUDIO-STRATA §6, silent fallback)
     play_boot_chime();
 
-    // ── 3. Boucle de supervision ──────────────────────────────────────────
+    // ── 3. Supervision loop ──────────────────────────────────────────────────
     loop {
-        // Vérifier l'arrêt demandé
+        // Check if shutdown was requested
         if sigchld_handler::shutdown_requested() {
-            // Envoyer SIGTERM à tous les enfants
+            // Send SIGTERM to all children
             let mut i = 0usize;
             while i < SERVICES.len() {
                 let pid = SERVICES[i].current_pid();
@@ -679,7 +679,7 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
             break;
         }
 
-        // Si SIGCHLD reçu, recueillir les tombés
+        // If SIGCHLD was received, reap exited children
         if sigchld_handler::take_sigchld() {
             unsafe {
                 reap_children(&mut service_watchdog);
@@ -698,7 +698,7 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
             check_idx += 1;
         }
 
-        // Relancer les services morts
+        // Restart dead services
         let mut i = 0usize;
         while i < SERVICES.len() {
             if SERVICES[i].current_pid() == 0 {
@@ -710,12 +710,12 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
                     i += 1;
                     continue;
                 }
-                // Service mort : attendre le délai de backoff avant relance
+                // Dead service: wait for the backoff delay before restarting
                 let delay = SERVICES[i].restart_delay_ticks.load(Ordering::Relaxed);
                 if delay == 0 || delay == 1 {
                     let _ = start_service(i, &mut service_watchdog);
                 } else {
-                    // Décrémenter le compteur de délai
+                    // Decrement the delay counter
                     SERVICES[i]
                         .restart_delay_ticks
                         .fetch_sub(1, Ordering::Relaxed);
@@ -727,7 +727,7 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
         handle_control_plane(&mut service_watchdog);
     }
 
-    // Arrêt propre terminé : attendre les derniers zombies et halt
+    // Clean shutdown complete: reap remaining zombies and halt
     unsafe {
         reap_children(&mut service_watchdog);
     }

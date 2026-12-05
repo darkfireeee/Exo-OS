@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-verify_p0_fork_stubs.py — Vérification du PATCH-P0-FORK-STUB
-Vérifie que les stubs morts fork/execve dans table.rs sont documentés,
-et que dispatch.rs route correctement avant la table.
+verify_p0_fork_stubs.py — Verification of PATCH-P0-FORK-STUB
+Verifies that dead fork/execve stubs in table.rs are documented,
+and that dispatch.rs routes properly before reaching the table.
 """
 import sys, os, re
 
@@ -23,7 +23,7 @@ print("=" * 60)
 
 ok = True
 
-# --- Vérification table.rs ---
+# --- Check table.rs ---
 print("\n[1] table.rs — stubs documentés")
 src_table = load("kernel/src/syscall/table.rs")
 table_checks = [
@@ -40,7 +40,7 @@ for pattern, expected, msg in table_checks:
         ok = False
     print(f"  {status} {msg}")
 
-# --- Vérification dispatch.rs (dans le repo original) ---
+# --- Check dispatch.rs (in original repo) ---
 print("\n[2] dispatch.rs — routing actif (dans repo)")
 dispatch_path = os.path.join(REPO_ROOT, "kernel/src/syscall/dispatch.rs")
 if os.path.exists(dispatch_path):
@@ -62,7 +62,7 @@ if os.path.exists(dispatch_path):
 else:
     print("  ⚠ dispatch.rs non trouvé dans le repo (vérification skippée)")
 
-# --- Vérification fork.rs implémenté ---
+# --- Check implemented fork.rs ---
 print("\n[3] fork.rs — do_fork implémenté (dans repo)")
 fork_path = os.path.join(REPO_ROOT, "kernel/src/process/lifecycle/fork.rs")
 if os.path.exists(fork_path):

@@ -475,7 +475,7 @@ pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
             continue;
         }
         if let Some(sp) = star_pi {
-            // FIX-SHIELD-GLOB-01 : éviter la boucle infinie si star_ti dépasse text.len()
+            // FIX-SHIELD-GLOB-01: avoid infinite loop if star_ti exceeds text.len()
             if star_ti >= text.len() {
                 return false;
             }

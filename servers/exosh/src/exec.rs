@@ -60,7 +60,7 @@ pub fn run_pipeline(left: &[u8], right: &[u8], state: &mut ShellState) {
         unsafe {
             let _ = syscall::syscall1(syscall::SYS_CLOSE, p_read);
             let _ = syscall::syscall1(syscall::SYS_CLOSE, p_write);
-            // Tue et récolte child_left pour éviter qu'il ne reste bloqué sur le pipe orphelin
+            // Kill and reap child_left to prevent it from remaining blocked on the orphaned pipe
             let _ = syscall::syscall2(syscall::SYS_KILL, child_left as u64, 9);
             let mut status: i32 = 0;
             let _ = syscall::syscall4(
@@ -327,7 +327,7 @@ pub fn run_external_with_pledge(
             return Ok(());
         }
 
-        // Expansion de variables ($?, $PWD, $HOME)
+        // Variable expansion ($?, $PWD, $HOME)
         if bytes_eq(arg, b"$?") {
             let mut num_buf = [0u8; 16];
             let nlen = u64_to_str(state.last_status as u64, &mut num_buf);
@@ -401,7 +401,7 @@ pub fn run_external_with_pledge(
     }
     if child == 0 {
         restore_sigint();
-        // Appliquer redirections
+        // Apply redirections
         if has_stdin {
             let fd = unsafe {
                 syscall::syscall4(

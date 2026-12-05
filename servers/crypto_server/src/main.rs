@@ -1,21 +1,21 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
-//! # crypto_server — Service de cryptographie (SRV-04)
+//! # crypto_server — Cryptography Service (SRV-04)
 //!
-//! Seul service Ring 1 autorisé à exposer des primitives cryptographiques.
-//! Les autres serveurs délèguent ici les opérations de dérivation, chiffrement,
-//! signature, vérification et rotation/révocation des clés.
+//! Only Ring 1 service authorized to expose cryptographic primitives.
+//! Other servers delegate key derivation, encryption, signing, verification,
+//! and key rotation/revocation operations here.
 //!
-//! Découpé de manière modulaire :
-//! - `wire.rs` : Structures de requêtes/réponses et sérialisation.
-//! - `verify.rs` : Streaming et vérification Ed25519 stricte.
-//! - `tls_handler.rs` : Traitement des records et sessions TLS.
-//! - `dispatch.rs` : Aiguillage des opcodes et validation des capacités.
-//! - `keystore.rs` : Gestion sécurisée des clés en mémoire.
-//! - `pki.rs` : Arborescence de certificats et validation racine.
-//! - `tls.rs` : Implémentation du protocole TLS 1.3 / session.
-//! - `xchacha20.rs` : Chiffrement symétrique pur u32 (SRV-02).
+//! Modular layout:
+//! - `wire.rs`: Request/response structures and serialization.
+//! - `verify.rs`: Streaming and strict Ed25519 verification.
+//! - `tls_handler.rs`: TLS record and session handling.
+//! - `dispatch.rs`: Opcode dispatch and capability validation.
+//! - `keystore.rs`: Secure in-memory key management.
+//! - `pki.rs`: Certificate hierarchy and root validation.
+//! - `tls.rs`: TLS 1.3 / session protocol implementation.
+//! - `xchacha20.rs`: Pure u32 symmetric encryption (SRV-02).
 
 extern crate blake3;
 
@@ -45,8 +45,8 @@ fn halt_forever() -> ! {
     }
 }
 
-/// Entropie cryptographique RÉELLE via le CSPRNG kernel (`getrandom` → RNG durci
-/// RDSEED/RDRAND + conditionnement Blake3 + ChaCha20).
+/// REAL cryptographic entropy via the kernel CSPRNG (`getrandom` → hardened
+/// RDSEED/RDRAND RNG + Blake3 conditioning + ChaCha20).
 pub(crate) fn secure_random(buf: &mut [u8]) -> bool {
     let r = unsafe {
         syscall::syscall3(
@@ -59,10 +59,10 @@ pub(crate) fn secure_random(buf: &mut [u8]) -> bool {
     r >= 0 && (r as usize) == buf.len()
 }
 
-// FIX-SRV-M7 (ANALYSE_SERVERS §M7) : NOTE architecturale importante.
-// crypto_server s'enregistre avec ENDPOINT_ID=4 (SYS_IPC_CREATE) mais son PID
-// assigné par init_server est dynamique.
-// L'endpoint ID (4) est la constante d'interface publique ; le PID est interne.
+// FIX-SRV-M7 (ANALYSE_SERVERS §M7): Important architectural NOTE.
+// crypto_server registers with ENDPOINT_ID=4 (SYS_IPC_CREATE), while its PID
+// assigned by init_server is dynamic.
+// The endpoint ID (4) is the public interface constant; the PID is internal.
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     syscall::boot_log(b"crypto_server: boot\n");

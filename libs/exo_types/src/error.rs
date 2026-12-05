@@ -1,77 +1,77 @@
 // libs/exo-types/src/error.rs
 //
-// Fichier : libs/exo_types/src/error.rs
-// Rôle    : ExoError — codes d'erreur unifiés tous rings.
+// File    : libs/exo_types/src/error.rs
+// Role    : ExoError — unified error codes across all rings.
 //
-// SOURCE DE VÉRITÉ : ExoOS_Architecture_v7.md, ExoOS_Kernel_Types_v10.md
+// SOURCE OF TRUTH: ExoOS_Architecture_v7.md, ExoOS_Kernel_Types_v10.md
 
-/// Codes d'erreur unifiés ExoOS — valides Ring 0, Ring 1 et Ring 3.
+/// Unified ExoOS error codes — valid in Ring 0, Ring 1, and Ring 3.
 ///
-/// Compatible POSIX partiel : les codes ≥ 1024 sont des extensions ExoOS.
+/// Partially POSIX compatible: codes ≥ 1024 are ExoOS extensions.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExoError {
-    // ─── Succès ──────────────────────────────────────────────────────────
-    /// Pas d'erreur.
+    // ─── Success ──────────────────────────────────────────────────────────
+    /// No error.
     Ok = 0,
 
-    // ─── POSIX standard ──────────────────────────────────────────────────
-    /// Opération non permise.
+    // ─── Standard POSIX ───────────────────────────────────────────────────
+    /// Operation not permitted.
     PermissionDenied = 1, // EPERM
-    /// Fichier ou répertoire inexistant.
+    /// No such file or directory.
     NotFound = 2, // ENOENT
-    /// Entrée/sortie.
+    /// I/O error.
     Io = 5, // EIO
-    /// Argument invalide.
+    /// Invalid argument.
     InvalidArg = 22, // EINVAL
-    /// Espace disque épuisé.
+    /// No space left on device.
     NoSpace = 28, // ENOSPC
-    /// Dépassement d'intervalle.
+    /// Value out of range.
     Overflow = 75, // EOVERFLOW
-    /// Non implémenté.
+    /// Not implemented.
     NotImplemented = 38, // ENOSYS
-    /// Temporairement non disponible.
+    /// Resource temporarily unavailable.
     Again = 11, // EAGAIN
-    /// Mémoire insuffisante.
+    /// Out of memory.
     OutOfMemory = 12, // ENOMEM
-    /// Trop de fichiers ouverts.
+    /// Too many open files.
     TooManyFiles = 24, // EMFILE
-    /// Fichier trop grand.
+    /// File too large.
     FileTooLarge = 27, // EFBIG
-    /// Table de fichiers pleine.
+    /// File table overflow.
     TableFull = 23, // ENFILE
 
-    // ─── Extensions ExoOS (≥ 1024) ───────────────────────────────────────
-    /// CapToken invalide ou révoqué.
+    // ─── ExoOS Extensions (≥ 1024) ────────────────────────────────────────
+    /// Invalid or revoked CapToken.
     CapInvalid = 1024,
     /// CapToken type mismatch.
     CapTypeMismatch = 1025,
-    /// ObjectId inconnu dans ExoFS.
+    /// Unknown ObjectId in ExoFS.
     ObjectNotFound = 1026,
-    /// Syscall ExoFS inconnu (numéro hors plage 500-519).
+    /// Unknown ExoFS syscall (number out of 500-519 range).
     InvalidSyscall = 1027,
-    /// Offset en dehors des bornes de l'objet ExoFS.
+    /// Offset outside ExoFS object bounds.
     OffsetOverflow = 1028,
-    /// BDF PCI déjà claimé (CORR-32).
+    /// PCI BDF already claimed (CORR-32).
     AlreadyClaimed = 1029,
-    /// Region physique non dans la whitelist MMIO.
+    /// Physical region not in the MMIO whitelist.
     NotInHardwareRegion = 1030,
-    /// Adresse physique est de la RAM (interdit pour MMIO claim).
+    /// Physical address is RAM (forbidden for MMIO claim).
     PhysIsRam = 1031,
-    /// Table de claims drivers pleine.
+    /// Driver claim table full.
     ClaimTableFull = 1032,
-    /// Server Ring 1 non encore disponible (en cours de démarrage).
+    /// Ring 1 server not yet available (starting up).
     ServiceNotReady = 1033,
-    /// Timeout expiré (ExoPhoenix freeze timeout — CORR-37).
+    /// Timeout expired (ExoPhoenix freeze timeout — CORR-37).
     Timeout = 1034,
-    /// Quota dépassé (ExoFS — CORR-47).
+    /// Quota exceeded (ExoFS — CORR-47).
     QuotaExceeded = 1035,
-    /// ObjectId secret — opération get_content_hash refusée (S-09).
+    /// Secret ObjectId — get_content_hash operation denied (S-09).
     SecretObject = 1036,
 }
 
 impl ExoError {
-    /// Retourne `true` si c'est un succès.
+    /// Returns `true` if this is a success.
     #[inline(always)]
     pub fn is_ok(self) -> bool {
         self == ExoError::Ok

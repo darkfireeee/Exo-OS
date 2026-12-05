@@ -1,13 +1,13 @@
 #![no_std]
 #![no_main]
 
-//! # audio_server — Serveur Audio Système Ring 1 (PID 16, Vague 4)
+//! # audio_server — Ring 1 System Audio Server (PID 16, Wave 4)
 //!
-//! Conforme à `SPEC-AUDIO-STRATA.md` :
-//! - Chime de démarrage ("Je suis prêt.")
-//! - Terminal Bell ("Ce n'est pas valide.")
-//! - Alerte sécurité ("Je surveille, et quelque chose se passe.")
-//! - Fallback silencieux (sound-optional) si aucun contrôleur audio physique n'est détecté.
+//! Compliant with `SPEC-AUDIO-STRATA.md`:
+//! - Boot chime ("I am ready.")
+//! - Terminal bell ("That is not valid.")
+//! - Security alert ("I am watching, and something is happening.")
+//! - Silent fallback (sound-optional) if no physical audio controller is detected.
 
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
@@ -20,7 +20,7 @@ use exo_audio_drivers::{
 };
 use exo_syscall_abi as syscall;
 
-// Buffer de synthèse PCM (65536 échantillons = ~743 ms de stéréo 44.1 kHz)
+// PCM synthesis buffer (65536 samples = ~743 ms of 44.1 kHz stereo)
 const PCM_BUFFER_LEN: usize = 65536;
 
 struct AudioServerState {
@@ -58,11 +58,11 @@ fn boot_log(msg: &[u8]) {
     syscall::boot_log(msg);
 }
 
-/// Tente de détecter et d'attacher un périphérique audio PCI (Intel HDA ou VirtIO Sound).
+/// Attempts to probe and attach a PCI audio device (Intel HDA or VirtIO Sound).
 fn probe_audio_hardware() {
     let s = state_mut();
 
-    // 1. Recherche d'un contrôleur Intel HDA (Class 0x04, Subclass 0x03)
+    // 1. Probe for an Intel HDA controller (Class 0x04, Subclass 0x03)
     let mut dev_info = syscall::PciDeviceInfo::default();
     let rc = unsafe {
         syscall::syscall6(
@@ -101,7 +101,7 @@ fn probe_audio_hardware() {
         }
     }
 
-    // 2. Recherche VirtIO Sound (Device ID 0x1059)
+    // 2. Probe for VirtIO Sound (Device ID 0x1059)
     let mut virtio_info = syscall::PciDeviceInfo::default();
     let v_rc = unsafe {
         syscall::syscall6(
@@ -187,7 +187,7 @@ fn handle_stop() {
 pub extern "C" fn _start() -> ! {
     boot_log(b"audio_server: starting (Ring 1, Vague 4)\n");
 
-    // Enregistrement de l'endpoint public et du nom
+    // Register the public endpoint and service name
     let name = b"audio_server";
     let reg_rc = unsafe {
         syscall::syscall3(
@@ -213,7 +213,7 @@ pub extern "C" fn _start() -> ! {
                 syscall::AUDIO_SERVER_ENDPOINT,
                 &mut req as *mut syscall::AudioRequest as u64,
                 core::mem::size_of::<syscall::AudioRequest>() as u64,
-                0, // Bloquant
+                0, // Blocking
             )
         };
 

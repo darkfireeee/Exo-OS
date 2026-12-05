@@ -68,7 +68,7 @@ impl ThreadTable {
             .iter()
             .position(|record| record.active && record.tid == tid)
         {
-            // FIX-SCHEDSRV-TT-01 : empêcher un PID de détourner un TID appartenant à un autre PID.
+            // FIX-SCHEDSRV-TT-01: prevent a PID from hijacking a TID belonging to another PID.
             if self.records[idx].pid != pid {
                 return Err(syscall::EPERM);
             }

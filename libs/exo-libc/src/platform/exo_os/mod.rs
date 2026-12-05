@@ -1,10 +1,10 @@
-//! Implémentation de `Pal`, `PalSignal`, `PalThread`, `PalSocket` pour `ExoOs`.
+//! `Pal`, `PalSignal`, `PalThread`, and `PalSocket` implementation for `ExoOs`.
 //!
-//! Respecte :
-//! - `LIB-09` : Adaptation locale intégrée dans `libs/exo-libc` sans dépendance externe `relibc`.
-//! - `PROC-04` : `fflush_all()` appelé avant `exo_rt::fork()`.
-//! - `SIG-01..SIG-24` : `sigaction` et `sigprocmask` 0-syscall via `SignalTcb`.
-//! - `ExoFS 500..=520` : traduction des flags POSIX vers les primitives ExoFS natives.
+//! Complies with:
+//! - `LIB-09`: Local adaptation integrated in `libs/exo-libc` without external `relibc` dependency.
+//! - `PROC-04`: `fflush_all()` called before `exo_rt::fork()`.
+//! - `SIG-01..SIG-24`: 0-syscall `sigaction` and `sigprocmask` via `SignalTcb`.
+//! - `ExoFS 500..=520`: translation of POSIX flags to native ExoFS primitives.
 
 use crate::fflush_all;
 use crate::platform::{Pal, PalSignal, PalSocket, PalThread};
@@ -28,7 +28,7 @@ pub const O_TRUNC: i32 = 0o1000;
 pub const O_APPEND: i32 = 0o2000;
 pub const O_DIRECTORY: i32 = 0o200000;
 
-/// Traduit les flags d'ouverture POSIX en flags natifs `EXOFS_OPEN_*`.
+/// Translates POSIX open flags to native `EXOFS_OPEN_*` flags.
 #[inline]
 pub const fn posix_flags_to_exofs(posix: i32) -> u32 {
     let mut out = match posix & 0b11 {
@@ -65,8 +65,8 @@ impl Pal for ExoOs {
 
     #[inline]
     fn read(fd: i32, buf: &mut [u8]) -> SysResult<usize> {
-        // Les FDs stdio (0, 1, 2), pipes/PTYs ou sockets (>= 0x4000_0000) passent par SYS_READ (0),
-        // qui route automatiquement vers TTY, pipe, socket ou ExoFS dans le noyau.
+        // Stdio FDs (0, 1, 2), pipes/PTYs, or sockets (>= 0x4000_0000) go through SYS_READ (0),
+        // which automatically routes to TTY, pipe, socket, or ExoFS in the kernel.
         if fd <= 2 || (fd as u32 & 0x4000_0000) != 0 {
             exofs::read(fd, buf)
         } else {
@@ -155,7 +155,7 @@ impl Pal for ExoOs {
 
     #[inline]
     fn fork() -> SysResult<u32> {
-        // RÈGLE PROC-04 : vidage intégral des tampons stdio avant fork() pour éviter la duplication d'I/O.
+        // RULE PROC-04: full flush of stdio buffers before fork() to avoid I/O duplication.
         fflush_all();
         exo_rt::fork().map_err(SysError)
     }

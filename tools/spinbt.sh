@@ -1,7 +1,7 @@
 #!/bin/bash
-# Halte le CPU EN PLEIN SPIN (pas au 1er insert) et remonte la pile.
-# Objectif : trouver le VRAI appelant du BTreeMap::insert qui boucle,
-# que l'ICF masque au niveau symbole.
+# Halts the CPU MID-SPIN (not at the 1st insert) and unwinds the stack.
+# Goal: find the REAL caller of the looping BTreeMap::insert,
+# which ICF hides at the symbol level.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1
@@ -18,7 +18,7 @@ timeout 60 qemu-system-x86_64 \
   -device virtio-blk-pci,drive=exofs0,disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16 \
   -cdrom exo-os.iso -display none -s 2>/dev/null &
 QPID=$!
-# Laisser le système atteindre le spin
+# Let the system reach the spin
 sleep 28
 ELF=target/exophoenix/kernel-a-debug.elf
 cat > /tmp/gdbbt.txt <<'EOF'

@@ -1,9 +1,9 @@
-//! block_ipc.rs — Serveur IPC universel de périphérique bloc pour Exo-OS Ring 3
+//! block_ipc.rs — Universal Ring 3 block device IPC server for Exo-OS
 //!
-//! Conforme aux spécifications formelles TLA+ :
-//! - S31 : Invariant ACK FLUSH synchrone avant confirmation de synchronisation VfsTree.
-//! - S33 : Isolation ExoCordon sur les flux IPC de stockage.
-//! - SRV-02 : #![no_std], arithmétique entière pure, aucun flottant ni SIMD.
+//! Conforms to the formal TLA+ specifications:
+//! - S31: Synchronous FLUSH ACK invariant before VfsTree sync confirmation.
+//! - S33: ExoCordon isolation on storage IPC streams.
+//! - SRV-02: #![no_std], pure integer arithmetic, no floating-point or SIMD.
 
 use exo_syscall_abi as syscall;
 pub use syscall::{
@@ -11,7 +11,7 @@ pub use syscall::{
     BLOCK_OP_FLUSH, BLOCK_OP_GET_INFO, BLOCK_OP_READ, BLOCK_OP_WRITE,
 };
 
-/// Trait unifié de périphérique bloc abstrait pour les drivers Ring 3
+/// Unified abstract block device trait for Ring 3 drivers
 pub trait BlockDeviceOps {
     fn read_block(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64>;
     fn write_block(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64>;
@@ -20,13 +20,13 @@ pub trait BlockDeviceOps {
     fn block_size(&self) -> u32;
 }
 
-/// Boucle de service principale d'un démon de stockage
+/// Main service loop for a storage daemon
 pub fn run_block_server<D: BlockDeviceOps>(
     endpoint_id: u64,
     service_name: &[u8],
     dev: &mut D,
 ) -> ! {
-    // 1. Enregistrement du service auprès de l'IPC router
+    // 1. Register the service with the IPC router
     let _ = unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
@@ -46,7 +46,7 @@ pub fn run_block_server<D: BlockDeviceOps>(
                 endpoint_id,
                 request_raw.as_mut_ptr() as u64,
                 request_raw.len() as u64,
-                0, // Bloquant
+                0, // Blocking
             )
         };
 
@@ -63,7 +63,7 @@ pub fn run_block_server<D: BlockDeviceOps>(
             )
         };
 
-        // T12-001 : Validation stricte du tampon mémoire fourni pour le transfert
+        // T12-001: Strict validation of the memory buffer provided for the transfer
         const USER_SPACE_MAX: u64 = 0x0000_8000_0000_0000;
         let is_valid_dma_target = |addr: u64| -> bool {
             addr != 0
@@ -116,7 +116,7 @@ pub fn run_block_server<D: BlockDeviceOps>(
                 }
             }
             BLOCK_OP_FLUSH => {
-                // Invariant TLA+ S31 : flush synchrone garanti avant d'acquitter
+                // TLA+ S31 invariant: synchronous flush guaranteed before acknowledging
                 match dev.flush() {
                     Ok(()) => BlockReplyWire::ok(0, 0, dev.block_size(), dev.total_blocks()),
                     Err(err) => BlockReplyWire::error(err),
@@ -125,7 +125,7 @@ pub fn run_block_server<D: BlockDeviceOps>(
             _ => BlockReplyWire::error(syscall::EINVAL),
         };
 
-        // Envoi de la réponse à l'émetteur
+        // Send the reply back to the sender
         let mut reply_packet = [0u8; syscall::IPC_ENVELOPE_SIZE];
         reply_packet[0..4].copy_from_slice(&0u32.to_ne_bytes());
         reply_packet[4..8].copy_from_slice(&cmd.opcode.to_ne_bytes());

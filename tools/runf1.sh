@@ -1,5 +1,5 @@
 #!/bin/bash
-# Probe F1 : détecter boucle #PF d'init (pid1) + mismatch table CoW (as) vs CR3 (tk).
+# Probe F1: detect init (pid1) #PF loop + CoW table (as) vs CR3 (tk) mismatch.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

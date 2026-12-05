@@ -1,7 +1,7 @@
 #!/bin/bash
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 L=tools/e9d25b.txt
-# Séquence chronologique des marqueurs clés (DPM map, FREEAS, PTE re-fault, EXEC)
+# Chronological sequence of key markers (DPM map, FREEAS, PTE re-fault, EXEC)
 tr -cd '\11\12\15\40-\176' < "$L" \
   | grep -aoE '<DPM [^>]*>|<FREEAS root=[0-9a-f]+>|<PTE [^>]*>|<EXEC [^>]*>|<CRT [^>]*>' \
   | awk '

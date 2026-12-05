@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-verify_p2_boot.py — Vérification du PATCH-P2-BOOT
-Vérifie que le chemin Multiboot2 est correctement gated derrière
-le feature flag `multiboot2_compat`.
+verify_p2_boot.py — Verification of PATCH-P2-BOOT
+Verifies that the Multiboot2 path is properly gated behind
+the `multiboot2_compat` feature flag.
 """
 import sys, os, re
 

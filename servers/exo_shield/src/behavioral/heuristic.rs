@@ -1,64 +1,64 @@
-//! # Heuristic Analysis — Analyse heuristique avec règles de détection
+//! # Heuristic Analysis — Heuristic analysis with detection rules
 //!
-//! Système d'analyse heuristique basé sur des règles de détection
-//! avec un système de scoring pondéré. Chaque règle contribue à un
-//! score de menace global par processus.
+//! Heuristic analysis system based on detection rules with a
+//! weighted scoring system. Each rule contributes to an overall
+//! per-process threat score.
 //!
-//! ## Fonctionnalités
-//! - Règles heuristiques configurables (max 64)
-//! - Détection par patterns de comportement
-//! - Scoring pondéré par sévérité et confiance
-//! - Seuils d'alerte configurables
+//! ## Features
+//! - Configurable heuristic rules (max 64)
+//! - Detection by behavior patterns
+//! - Scoring weighted by severity and confidence
+//! - Configurable alert thresholds
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin, pas de heap
-//! - Zéro stub, zéro TODO, zéro placeholder
+//! ## Rules
+//! - NS-01: core::sync::atomic + spin only, no heap
+//! - Zero stubs, zero TODOs, zero placeholders
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Nombre maximum de règles heuristiques.
+/// Maximum number of heuristic rules.
 pub const MAX_HEURISTIC_RULES: usize = 64;
 
-/// Nombre maximum de scores de processus.
+/// Maximum number of process scores.
 pub const MAX_PROCESS_SCORES: usize = 32;
 
-/// Score maximum (plafond).
+/// Maximum score (cap).
 pub const MAX_HEURISTIC_SCORE: u32 = 1000;
 
-/// Taille max du nom de règle.
+/// Maximum rule name size.
 pub const RULE_NAME_SIZE: usize = 24;
 
-/// Taille max du pattern de comportement.
+/// Maximum behavior pattern size.
 pub const BEHAVIOR_PATTERN_SIZE: usize = 16;
 
-// ── Type de comportement ─────────────────────────────────────────────────────
+// ── Behavior type ────────────────────────────────────────────────────────────
 
-/// Type de comportement détectable par heuristique.
+/// Type of behavior detectable by heuristics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum BehaviorType {
-    /// Appel système inhabituel.
+    /// Unusual system call.
     SyscallAnomaly = 0,
-    /// Accès mémoire suspect.
+    /// Suspicious memory access.
     MemoryAnomaly = 1,
-    /// Activité réseau anormale.
+    /// Abnormal network activity.
     NetworkAnomaly = 2,
-    /// Schéma IPC suspect.
+    /// Suspicious IPC pattern.
     IpcAnomaly = 3,
-    /// Accès fichier suspect.
+    /// Suspicious file access.
     FileAccessAnomaly = 4,
-    /// escalation de privilèges.
+    /// Privilege escalation.
     PrivilegeEscalation = 5,
-    /// Exécution de code suspect.
+    /// Suspicious code execution.
     CodeExecution = 6,
-    /// Persistance (auto-start, etc.).
+    /// Persistence (auto-start, etc.).
     Persistence = 7,
-    /// Fuite de données.
+    /// Data exfiltration.
     DataExfiltration = 8,
-    /// Comportement personnalisé.
+    /// Custom behavior.
     Custom = 9,
 }
 
@@ -80,9 +80,9 @@ impl BehaviorType {
     }
 }
 
-// ── Opérateur de comparaison ─────────────────────────────────────────────────
+// ── Comparison operator ──────────────────────────────────────────────────────
 
-/// Opérateur de comparaison pour les conditions heuristiques.
+/// Comparison operator for heuristic conditions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum CompareOp {
@@ -109,7 +109,7 @@ impl CompareOp {
         }
     }
 
-    /// Évalue la comparaison.
+    /// Evaluates the comparison.
     pub fn evaluate(&self, value: u64, threshold: u64, upper: u64) -> bool {
         match self {
             CompareOp::Eq => value == threshold,
@@ -123,37 +123,37 @@ impl CompareOp {
     }
 }
 
-// ── Règle heuristique ────────────────────────────────────────────────────────
+// ── Heuristic rule ───────────────────────────────────────────────────────────
 
-/// Une règle heuristique de détection.
+/// A heuristic detection rule.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HeuristicRule {
-    /// Nom de la règle.
+    /// Rule name.
     pub name: [u8; RULE_NAME_SIZE],
-    /// Type de comportement.
+    /// Behavior type.
     pub behavior_type: BehaviorType,
-    /// Opérateur de comparaison.
+    /// Comparison operator.
     pub op: CompareOp,
-    /// Métrique à tester (index dans le profil du processus).
+    /// Metric to test (index into the process profile).
     pub metric_index: u8,
-    /// Seuil de déclenchement.
+    /// Trigger threshold.
     pub threshold: u64,
-    /// Borne supérieure (pour Between).
+    /// Upper bound (for Between).
     pub upper_bound: u64,
-    /// Poids de la règle dans le score (1..=100).
+    /// Rule weight in the score (1..=100).
     pub weight: u8,
-    /// Confiance de la règle (1..=100, 100 = certitude absolue).
+    /// Rule confidence (1..=100, 100 = absolute certainty).
     pub confidence: u8,
-    /// Score ajouté si la règle se déclenche (1..=100).
+    /// Score added when the rule triggers (1..=100).
     pub score_contribution: u8,
-    /// Pattern de comportement (octets à matcher).
+    /// Behavior pattern (bytes to match).
     pub pattern: [u8; BEHAVIOR_PATTERN_SIZE],
-    /// Longueur du pattern.
+    /// Pattern length.
     pub pattern_len: u8,
-    /// La règle est-elle active ?
+    /// Whether the rule is enabled.
     pub enabled: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 2],
 }
 
@@ -176,7 +176,7 @@ impl HeuristicRule {
         }
     }
 
-    /// Crée une nouvelle règle heuristique.
+    /// Creates a new heuristic rule.
     pub fn new(
         name: &[u8],
         behavior_type: BehaviorType,
@@ -207,20 +207,20 @@ impl HeuristicRule {
         }
     }
 
-    /// Définit le pattern de comportement.
+    /// Sets the behavior pattern.
     pub fn set_pattern(&mut self, pattern: &[u8]) {
         let len = pattern.len().min(BEHAVIOR_PATTERN_SIZE);
         self.pattern[..len].copy_from_slice(&pattern[..len]);
         self.pattern_len = len as u8;
     }
 
-    /// Définit la borne supérieure (pour Between).
+    /// Sets the upper bound (for Between).
     pub fn set_upper_bound(&mut self, upper: u64) {
         self.upper_bound = upper;
         self.op = CompareOp::Between;
     }
 
-    /// Évalue la règle contre une valeur de métrique.
+    /// Evaluates the rule against a metric value.
     pub fn evaluate_metric(&self, value: u64) -> bool {
         if !self.enabled {
             return false;
@@ -228,7 +228,7 @@ impl HeuristicRule {
         self.op.evaluate(value, self.threshold, self.upper_bound)
     }
 
-    /// Évalue la règle contre un buffer de données (pattern matching).
+    /// Evaluates the rule against a data buffer (pattern matching).
     pub fn evaluate_pattern(&self, data: &[u8]) -> bool {
         if !self.enabled || self.pattern_len == 0 {
             return false;
@@ -237,7 +237,7 @@ impl HeuristicRule {
         if plen > data.len() {
             return false;
         }
-        // Recherche de sous-séquence
+        // Subsequence search
         let search_limit = data.len() - plen + 1;
         for pos in 0..search_limit {
             let mut matched = true;
@@ -254,7 +254,7 @@ impl HeuristicRule {
         false
     }
 
-    /// Calcule le score pondéré si la règle se déclenche.
+    /// Computes the weighted score when the rule triggers.
     pub fn weighted_score(&self) -> u32 {
         let weight = self.weight as u32;
         let confidence = self.confidence as u32;
@@ -263,7 +263,7 @@ impl HeuristicRule {
         (contribution * weight * confidence) / 10000
     }
 
-    /// Retourne le nom comme slice.
+    /// Returns the name as a slice.
     pub fn name_slice(&self) -> &[u8] {
         let mut len = 0usize;
         while len < RULE_NAME_SIZE && self.name[len] != 0 {
@@ -273,25 +273,25 @@ impl HeuristicRule {
     }
 }
 
-// ── Score de processus ───────────────────────────────────────────────────────
+// ── Process score ────────────────────────────────────────────────────────────
 
-/// Score de menace d'un processus, accumulé par les règles heuristiques.
+/// Threat score of a process, accumulated by heuristic rules.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessScore {
-    /// PID du processus.
+    /// Process PID.
     pub pid: u32,
-    /// Score de menace cumulé.
+    /// Cumulative threat score.
     pub score: u32,
-    /// Nombre de règles déclenchées.
+    /// Number of triggered rules.
     pub rules_triggered: u32,
-    /// Horodatage du dernier déclenchement.
+    /// Timestamp of the last trigger.
     pub last_trigger_tsc: u64,
-    /// Types de comportement les plus fréquents (top 4).
+    /// Most frequent behavior types (top 4).
     pub top_behaviors: [BehaviorType; 4],
-    /// Compteur par type de comportement.
+    /// Counter per behavior type.
     pub behavior_counts: [u32; 10],
-    /// Le score est-il valide ?
+    /// Whether the score is valid.
     pub valid: bool,
 }
 
@@ -309,23 +309,23 @@ impl ProcessScore {
     }
 }
 
-// ── Résultat d'analyse heuristique ───────────────────────────────────────────
+// ── Heuristic analysis result ────────────────────────────────────────────────
 
-/// Résultat de l'analyse heuristique pour un processus.
+/// Result of heuristic analysis for a process.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct HeuristicResult {
-    /// PID du processus.
+    /// Process PID.
     pub pid: u32,
-    /// Score total.
+    /// Total score.
     pub total_score: u32,
-    /// Niveau de menace (0..=4).
+    /// Threat level (0..=4).
     pub threat_level: u8,
-    /// Nombre de règles déclenchées.
+    /// Number of triggered rules.
     pub triggered_count: u32,
-    /// Liste des index de règles déclenchées (max 16).
+    /// List of triggered rule indices (max 16).
     pub triggered_rules: [usize; 16],
-    /// Horodatage.
+    /// Timestamp.
     pub timestamp_tsc: u64,
 }
 
@@ -342,7 +342,7 @@ impl HeuristicResult {
     }
 }
 
-// ── Moteur heuristique ───────────────────────────────────────────────────────
+// ── Heuristic engine ─────────────────────────────────────────────────────────
 
 static HEURISTIC_ENGINE: Mutex<HeuristicEngineInner> = Mutex::new(HeuristicEngineInner::new());
 
@@ -368,7 +368,7 @@ impl HeuristicEngineInner {
     }
 }
 
-// ── Lecture TSC ──────────────────────────────────────────────────────────────
+// ── Read TSC ─────────────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -385,16 +385,16 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-// ── API publique ─────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Ajoute une règle heuristique au moteur.
+/// Adds a heuristic rule to the engine.
 ///
-/// # Retour
-/// - L'index de la règle si succès, ou MAX_HEURISTIC_RULES si plein.
+/// # Returns
+/// - The rule index on success, or MAX_HEURISTIC_RULES if full.
 pub fn add_rule(rule: &HeuristicRule) -> usize {
     let mut engine = HEURISTIC_ENGINE.lock();
 
-    // Chercher un slot libre
+    // Look for a free slot
     for i in 0..engine.rule_count {
         if !engine.rules[i].enabled {
             engine.rules[i] = *rule;
@@ -414,7 +414,7 @@ pub fn add_rule(rule: &HeuristicRule) -> usize {
     idx
 }
 
-/// Supprime une règle par index.
+/// Removes a rule by index.
 pub fn remove_rule(index: usize) -> bool {
     if index >= MAX_HEURISTIC_RULES {
         return false;
@@ -431,7 +431,7 @@ pub fn remove_rule(index: usize) -> bool {
     true
 }
 
-/// Active une règle par index.
+/// Enables a rule by index.
 pub fn enable_rule(index: usize) -> bool {
     let mut engine = HEURISTIC_ENGINE.lock();
     if index >= engine.rule_count {
@@ -442,7 +442,7 @@ pub fn enable_rule(index: usize) -> bool {
     true
 }
 
-/// Désactive une règle par index.
+/// Disables a rule by index.
 pub fn disable_rule(index: usize) -> bool {
     let mut engine = HEURISTIC_ENGINE.lock();
     if index >= engine.rule_count {
@@ -453,16 +453,16 @@ pub fn disable_rule(index: usize) -> bool {
     true
 }
 
-/// Trouve ou crée un slot de score pour un PID.
+/// Finds or creates a score slot for a PID.
 fn find_or_create_score(engine: &mut HeuristicEngineInner, pid: u32) -> Option<usize> {
-    // Chercher un slot existant
+    // Look for an existing slot
     for i in 0..engine.score_count {
         if engine.process_scores[i].valid && engine.process_scores[i].pid == pid {
             return Some(i);
         }
     }
 
-    // Chercher un slot libre
+    // Look for a free slot
     for i in 0..engine.score_count {
         if !engine.process_scores[i].valid {
             engine.process_scores[i] = ProcessScore {
@@ -474,7 +474,7 @@ fn find_or_create_score(engine: &mut HeuristicEngineInner, pid: u32) -> Option<u
         }
     }
 
-    // Créer un nouveau slot
+    // Create a new slot
     if engine.score_count < MAX_PROCESS_SCORES {
         let idx = engine.score_count;
         engine.process_scores[idx] = ProcessScore {
@@ -486,7 +486,7 @@ fn find_or_create_score(engine: &mut HeuristicEngineInner, pid: u32) -> Option<u
         return Some(idx);
     }
 
-    // Réutiliser le slot avec le score le plus bas
+    // Reuse the slot with the lowest score
     let mut min_score = u32::MAX;
     let mut min_idx = 0;
     for i in 0..engine.score_count {
@@ -503,15 +503,15 @@ fn find_or_create_score(engine: &mut HeuristicEngineInner, pid: u32) -> Option<u
     Some(min_idx)
 }
 
-/// Évalue les règles heuristiques pour un processus.
+/// Evaluates heuristic rules for a process.
 ///
 /// # Arguments
-/// - `pid` : PID du processus.
-/// - `metrics` : valeurs des métriques du processus (indexées par metric_index).
-/// - `data` : données brutes pour le pattern matching.
+/// - `pid`: process PID.
+/// - `metrics`: process metric values (indexed by metric_index).
+/// - `data`: raw data for pattern matching.
 ///
-/// # Retour
-/// Un `HeuristicResult` avec les règles déclenchées et le score.
+/// # Returns
+/// A `HeuristicResult` with triggered rules and score.
 pub fn evaluate(pid: u32, metrics: &[u64], data: &[u8]) -> HeuristicResult {
     let mut engine = HEURISTIC_ENGINE.lock();
     TOTAL_EVALUATIONS.fetch_add(1, Ordering::Relaxed);
@@ -531,13 +531,13 @@ pub fn evaluate(pid: u32, metrics: &[u64], data: &[u8]) -> HeuristicResult {
 
         let mut triggered = false;
 
-        // Évaluation par métrique
+        // Metric evaluation
         let metric_idx = rule.metric_index as usize;
         if metric_idx < metrics.len() {
             triggered = rule.evaluate_metric(metrics[metric_idx]);
         }
 
-        // Évaluation par pattern (si pas déjà déclenché par métrique)
+        // Pattern evaluation (if not already triggered by metric)
         if !triggered && rule.pattern_len > 0 && !data.is_empty() {
             triggered = rule.evaluate_pattern(data);
         }
@@ -551,20 +551,20 @@ pub fn evaluate(pid: u32, metrics: &[u64], data: &[u8]) -> HeuristicResult {
             }
             result.triggered_count += 1;
 
-            // Mettre à jour le score du processus
+            // Update process score
             if let Some(sidx) = score_idx {
                 let pscore = &mut engine.process_scores[sidx];
                 pscore.score = pscore.score.saturating_add(weighted);
                 pscore.rules_triggered += 1;
                 pscore.last_trigger_tsc = read_tsc();
 
-                // Compteur par type de comportement
+                // Counter per behavior type
                 let bt_idx = rule.behavior_type as usize;
                 if bt_idx < 10 {
                     pscore.behavior_counts[bt_idx] += 1;
                     let behavior_counts = pscore.behavior_counts;
 
-                    // Mettre à jour le top 4 (tri par compteur)
+                    // Update top 4 (sorted by count)
                     update_top_behaviors(&mut pscore.top_behaviors, &behavior_counts);
                 }
             }
@@ -573,24 +573,24 @@ pub fn evaluate(pid: u32, metrics: &[u64], data: &[u8]) -> HeuristicResult {
         }
     }
 
-    // Plafonner le score
+    // Cap the score
     total_score = total_score.min(MAX_HEURISTIC_SCORE);
     result.total_score = total_score;
 
-    // Déterminer le niveau de menace
+    // Determine threat level
     result.threat_level = if total_score >= 800 {
-        4 // Critique
+        4 // Critical
     } else if total_score >= 500 {
-        3 // Élevé
+        3 // High
     } else if total_score >= 200 {
-        2 // Moyen
+        2 // Medium
     } else if total_score >= 50 {
-        1 // Bas
+        1 // Low
     } else {
-        0 // Négligeable
+        0 // Negligible
     };
 
-    // Mettre à jour le score du processus avec le plafond
+    // Update process score with the cap
     if let Some(sidx) = score_idx {
         engine.process_scores[sidx].score =
             engine.process_scores[sidx].score.min(MAX_HEURISTIC_SCORE);
@@ -599,12 +599,12 @@ pub fn evaluate(pid: u32, metrics: &[u64], data: &[u8]) -> HeuristicResult {
     result
 }
 
-/// Met à jour le top 4 des types de comportement.
+/// Updates the top 4 behavior types.
 fn update_top_behaviors(top: &mut [BehaviorType; 4], counts: &[u32; 10]) {
-    // Tri par sélection simple (4 éléments seulement)
+    // Simple selection sort (4 elements only)
     let mut indices = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
-    // Tri à bulles partiel (top 4)
+    // Partial bubble sort (top 4)
     for i in 0..4 {
         for j in i + 1..10 {
             if counts[indices[j]] > counts[indices[i]] {
@@ -620,10 +620,10 @@ fn update_top_behaviors(top: &mut [BehaviorType; 4], counts: &[u32; 10]) {
     }
 }
 
-/// Évalue une seule règle contre une valeur.
+/// Evaluates a single rule against a value.
 ///
-/// # Retour
-/// - Le score pondéré si déclenché, 0 sinon.
+/// # Returns
+/// - The weighted score if triggered, 0 otherwise.
 pub fn evaluate_single_rule(rule_index: usize, value: u64, data: &[u8]) -> u32 {
     let engine = HEURISTIC_ENGINE.lock();
     if rule_index >= engine.rule_count {
@@ -647,7 +647,7 @@ pub fn evaluate_single_rule(rule_index: usize, value: u64, data: &[u8]) -> u32 {
     }
 }
 
-/// Retourne le score d'un processus.
+/// Returns the score of a process.
 pub fn get_process_score(pid: u32) -> Option<ProcessScore> {
     let engine = HEURISTIC_ENGINE.lock();
     for i in 0..engine.score_count {
@@ -658,7 +658,7 @@ pub fn get_process_score(pid: u32) -> Option<ProcessScore> {
     None
 }
 
-/// Réinitialise le score d'un processus.
+/// Resets the score of a process.
 pub fn reset_process_score(pid: u32) -> bool {
     let mut engine = HEURISTIC_ENGINE.lock();
     for i in 0..engine.score_count {
@@ -674,13 +674,13 @@ pub fn reset_process_score(pid: u32) -> bool {
     false
 }
 
-/// Décrémente le score d'un processus (déclin exponentiel temporel).
+/// Decays process scores (exponential time decay).
 ///
-/// Appelé périodiquement pour réduire les scores des processus
-/// dont le comportement est redevenu normal.
+/// Called periodically to reduce scores of processes
+/// whose behavior has returned to normal.
 pub fn decay_scores(decay_factor: u32) {
     let mut engine = HEURISTIC_ENGINE.lock();
-    // decay_factor est en ×0.001 (ex: 990 = 0.99, réduit de 1%)
+    // decay_factor is in ×0.001 (e.g., 990 = 0.99, reduces by 1%)
     for i in 0..engine.score_count {
         if !engine.process_scores[i].valid {
             continue;
@@ -694,7 +694,7 @@ pub fn decay_scores(decay_factor: u32) {
     }
 }
 
-/// Statistiques du moteur heuristique.
+/// Heuristic engine statistics.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct HeuristicStats {
@@ -704,7 +704,7 @@ pub struct HeuristicStats {
     pub total_triggers: u64,
 }
 
-/// Retourne les statistiques.
+/// Returns the statistics.
 pub fn get_heuristic_stats() -> HeuristicStats {
     let engine = HEURISTIC_ENGINE.lock();
     let mut tracked = 0u32;
@@ -721,7 +721,7 @@ pub fn get_heuristic_stats() -> HeuristicStats {
     }
 }
 
-/// Initialise le moteur heuristique.
+/// Initializes the heuristic engine.
 pub fn heuristic_init() {
     let mut engine = HEURISTIC_ENGINE.lock();
     for i in 0..MAX_HEURISTIC_RULES {

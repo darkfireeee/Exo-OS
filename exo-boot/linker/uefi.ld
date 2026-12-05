@@ -1,42 +1,42 @@
-/* linker/uefi.ld — Linker script UEFI PE32+ pour exo-boot
+/* linker/uefi.ld — UEFI PE32+ linker script for exo-boot
  *
- * Cible : x86_64-unknown-uefi
- * Linker : lld-link (LLD en mode PE/COFF)
+ * Target: x86_64-unknown-uefi
+ * Linker: lld-link (LLD in PE/COFF mode)
  *
- * Ce script est appliqué via `build.rs` qui passe :
+ * This script is referenced via `build.rs` passing:
  *   cargo:rustc-link-arg=-T<path>/linker/uefi.ld
  *
- * Pour la cible UEFI, lld-link gère automatiquement :
- *   - Le header PE32+ (MZ + PE signature)
- *   - Les sections .text, .data, .rdata, .bss dans le format COFF
- *   - Le sous-système EFI_APPLICATION (subsystem = 10)
+ * For the UEFI target, lld-link automatically handles:
+ *   - The PE32+ header (MZ + PE signature)
+ *   - The .text, .data, .rdata, .bss sections in COFF format
+ *   - The EFI_APPLICATION subsystem (subsystem = 10)
  *
- * NOTE : Contrairement à BIOS, la cible x86_64-unknown-uefi produit directement
- * un binaire PE32+ exécutable par le firmware UEFI. Pas besoin d'un linker
- * script GNU ld complet — les defaults de lld-link sont corrects.
+ * NOTE: Unlike BIOS, the x86_64-unknown-uefi target directly produces
+ * a PE32+ binary executable by UEFI firmware. No full GNU ld linker
+ * script is needed — lld-link defaults are correct.
  *
- * RÈGLES IMPORTANTES (DOC10/BOOT-02..07) :
- *   - Adresse de chargement : décidée par UEFI (AllocatePages) → pas fixée ici
- *   - KASLR : adresse du kernel randomisée par exo-boot, PAS le bootloader lui-même
- *   - ExitBootServices DOIT être appelé avant le handoff
+ * IMPORTANT RULES (DOC10/BOOT-02..07):
+ *   - Load address: decided by UEFI (AllocatePages) → not fixed here
+ *   - KASLR: kernel address randomized by exo-boot, NOT the bootloader itself
+ *   - ExitBootServices MUST be called before handoff
  *
- * Configuration d'entrée passée via build.rs (ou .cargo/config.toml) :
- *   /entry:efi_main             — point d'entrée UEFI standard
- *   /subsystem:efi_application  — type d'image EFI
+ * Entry configuration passed via build.rs (or .cargo/config.toml):
+ *   /entry:efi_main             — standard UEFI entry point
+ *   /subsystem:efi_application  — EFI image type
  *
- * Ordonnancement des sections optimisé pour minimiser TLB pressure au boot :
- *   .text    → code exécutable (R-X)
- *   .rdata   → données en lecture seule, tables GUID (R--)
- *   .data    → données initialisées mutables    (RW-)
- *   .bss     → BSS zéro-initialisé              (RW-)
- *   .reloc   → table de relocations PE (requise pour Secure Boot)
+ * Section ordering optimized to minimize TLB pressure at boot:
+ *   .text    → executable code (R-X)
+ *   .rdata   → read-only data, GUID tables (R--)
+ *   .data    → mutable initialized data   (RW-)
+ *   .bss     → zero-initialized BSS       (RW-)
+ *   .reloc   → PE relocation table (required for Secure Boot)
  */
 
-/* Pour lld-link en mode EFI, ce fichier sert principalement de documentation.
- * Les vrais arguments sont dans build.rs :
+/* For lld-link in EFI mode, this file serves primarily as documentation.
+ * The real arguments are in build.rs:
  *   cargo_link_arg("/entry:efi_main");
  *   cargo_link_arg("/subsystem:efi_application,1.0");
  *
- * IMPORTANT : La section .reloc DOIT être présente pour que Secure Boot
- * vérifie correctement la signature. lld la génère automatiquement pour PIE.
+ * IMPORTANT: The .reloc section MUST be present for Secure Boot to
+ * properly verify the signature. lld generates it automatically for PIE.
  */

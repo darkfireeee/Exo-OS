@@ -1,8 +1,8 @@
-//! grant_bridge.rs — Pont NetGrant V5 pour VirtIO-Net (Modern PCI)
+//! grant_bridge.rs — NetGrant V5 bridge for VirtIO-Net (Modern PCI)
 //!
-//! Assure l'adaptation entre les tampons des Virtqueues VirtIO (TX / RX)
-//! et le contrat zéro-copie NetGrant V5 (NetGrantDesc / NetGrantSlot).
-//! Respecte la politique de sécurité S39/S40 (IommuNicWhitelist).
+//! Adapts between VirtIO Virtqueue buffers (TX / RX)
+//! and the NetGrant V5 zero-copy contract (NetGrantDesc / NetGrantSlot).
+//! Enforces security policy S39/S40 (IommuNicWhitelist).
 
 use exo_network_common::netgrant::{
     NetGrantDesc, NetGrantRegion, NetGrantSlot, NETGRANT_F_COMPLETED, NETGRANT_F_DMA_LOCKED,
@@ -29,7 +29,7 @@ impl VirtioNetGrantBridge {
         }
     }
 
-    /// Attache la région NetGrant de réception (RX)
+    /// Attaches the receive (RX) NetGrant region
     pub fn attach_rx_region(&mut self, region: NetGrantRegion) {
         self.rx_region = Some(region);
         let mut i = 0usize;
@@ -48,7 +48,7 @@ impl VirtioNetGrantBridge {
         }
     }
 
-    /// Attache la région NetGrant d'émission (TX)
+    /// Attaches the transmit (TX) NetGrant region
     pub fn attach_tx_region(&mut self, region: NetGrantRegion) {
         self.tx_region = Some(region);
         let mut i = 0usize;
@@ -67,7 +67,7 @@ impl VirtioNetGrantBridge {
         }
     }
 
-    /// Adresse physique de l'en-tête VirtIO pour un slot RX
+    /// Physical address of the VirtIO header for an RX slot
     pub fn rx_slot_header_phys(&self, slot_id: u32) -> Option<u64> {
         let idx = slot_id as usize;
         if idx < NETGRANT_MAX_SLOTS && self.rx_slots[idx].phys_addr != 0 {
@@ -77,7 +77,7 @@ impl VirtioNetGrantBridge {
         }
     }
 
-    /// Adresse physique du payload (après hdr_size) pour un slot RX
+    /// Physical address of the payload (after hdr_size) for an RX slot
     pub fn rx_slot_payload_phys(&self, slot_id: u32) -> Option<u64> {
         let idx = slot_id as usize;
         if idx < NETGRANT_MAX_SLOTS && self.rx_slots[idx].phys_addr != 0 {
@@ -87,7 +87,7 @@ impl VirtioNetGrantBridge {
         }
     }
 
-    /// Finalise la réception d'un paquet VirtIO en descripteur NetGrantDesc
+    /// Finalizes reception of a VirtIO packet into a NetGrantDesc descriptor
     pub fn complete_rx_packet(&mut self, slot_id: u32, packet_len: u16) -> Option<NetGrantDesc> {
         let idx = slot_id as usize;
         if idx >= NETGRANT_MAX_SLOTS {
@@ -110,7 +110,7 @@ impl VirtioNetGrantBridge {
         Some(desc)
     }
 
-    /// Valide et prépare un paquet TX soumis via NetGrant
+    /// Validates and prepares a TX packet submitted via NetGrant
     pub fn prepare_tx_packet(&mut self, desc: &NetGrantDesc) -> Option<(u64, u16)> {
         if !desc.validate_bounds(NETGRANT_SLOT_SIZE) {
             return None;
@@ -128,7 +128,7 @@ impl VirtioNetGrantBridge {
         Some((target_phys, desc.len))
     }
 
-    /// Marque la complétion d'un envoi VirtIO TX
+    /// Marks completion of a VirtIO TX transmission
     pub fn complete_tx_packet(&mut self, slot_id: u32) {
         let idx = slot_id as usize;
         if idx < NETGRANT_MAX_SLOTS {

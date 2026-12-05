@@ -75,19 +75,19 @@ pub const MAINTENANCE_INTERVAL_MS: u64 = 200;
 pub const IPC_FLAG_TIMEOUT: u64 = syscall::IPC_FLAG_TIMEOUT;
 pub const ETIMEDOUT: i64 = syscall::ETIMEDOUT;
 pub const EXO_SHIELD_ENDPOINT: u64 = 10;
-// FIX-SHIELD-PID (exoos_ipc_incoherences.md §3) : l'identité de politique IPC
-// d'exo_shield est 10 (= EXO_SHIELD_ENDPOINT). L'ancienne valeur 12 entrait en
-// collision avec TTY_SERVER_ENDPOINT et, après la correction de policy.rs,
-// faisait tomber toutes les requêtes dans le défaut Deny (aucune règle dst=12).
-// La valeur est importée de ipc_gate::policy pour interdire toute divergence.
+// FIX-SHIELD-PID (exoos_ipc_incoherences.md §3): exo_shield's IPC policy identity
+// is 10 (= EXO_SHIELD_ENDPOINT). The old value 12 collided with
+// TTY_SERVER_ENDPOINT and, after the policy.rs fix, caused all requests
+// to fall through to the default Deny (no rule for dst=12).
+// Imported from ipc_gate::policy to prevent any divergence.
 pub const EXO_SHIELD_POLICY_ID: u32 = ipc_gate::policy::EXO_SHIELD_PID;
 const _: () = assert!(EXO_SHIELD_POLICY_ID as u64 == EXO_SHIELD_ENDPOINT);
 const _: () = assert!(syscall::EXO_CAP_TOKEN_WIRE_SIZE == ipc_gate::EXO_SHIELD_CAP_TOKEN_LEN);
 
-/// PID runtime réel d'exo_shield, lu via SYS_GETPID au boot.
-/// Requis par exo_cap_check : le kernel exige caller_pid == target_pid, donc la
-/// cible du contrôle de capability doit être notre PID effectif (pas un PID
-/// statique de convention qui peut diverger de l'ordre de spawn réel).
+/// Actual runtime PID of exo_shield, read via SYS_GETPID at boot.
+/// Required by exo_cap_check: the kernel requires caller_pid == target_pid, so the
+/// target of the capability check must be our effective PID (not a conventional
+/// static PID that could diverge from the actual spawn order).
 pub static RUNTIME_PID: AtomicU32 = AtomicU32::new(0);
 
 #[inline]

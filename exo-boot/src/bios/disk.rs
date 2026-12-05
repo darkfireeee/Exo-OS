@@ -1,67 +1,67 @@
-//! disk.rs — Lecture disque via BIOS INT 13h extension (LBA 48-bit).
+//! disk.rs — Disk reading via BIOS INT 13h extensions (48-bit LBA).
 //!
-//! Utilisé par le chemin BIOS pour lire le kernel ELF et la configuration
-//! depuis le premier disque dur (disque 0x80 selon la convention BIOS).
+//! Used by the BIOS path to read the ELF kernel and configuration
+//! from the first hard disk (drive 0x80 per BIOS convention).
 //!
-//! IMPORTANT : INT 13h n'est disponible qu'en mode réel (16-bit).
-//! Cette implémentation suppose que stage2.asm a lu les secteurs nécessaires
-//! en mémoire AVANT le passage en mode long 64-bit.
+//! IMPORTANT: INT 13h is only available in real mode (16-bit).
+//! This implementation assumes stage2.asm read the required sectors
+//! into memory BEFORE switching to 64-bit long mode.
 //!
-//! En mode long, la lecture de disque utilise :
-//!   - Les structures de données remplies par stage2 en mode réel
-//!   - Un "disk_buffer" statique positionné en mémoire basse (<0x100000)
-//!     pour l'accès DMA BIOS (INT 13h EDD requiert <0x10000 pour le buffer)
+//! In long mode, disk reading uses:
+//!   - The data structures populated by stage2 in real mode
+//!   - A static "disk_buffer" positioned in low memory (<0x100000)
+//!     for BIOS DMA access (INT 13h EDD requires <0x10000 for the buffer)
 //!
-//! Layout du disque Exo-OS (BIOS/GPT simplifié) :
-//!   Secteur 0        : MBR (stage 1)
-//!   Secteurs 1-3     : GPT header + partition table
-//!   Secteurs 64-127  : Stage 2 (4KB max)
-//!   Secteurs 128-..  : exo-boot.cfg + kernel.elf (partition dédiée)
+//! Exo-OS disk layout (simplified BIOS/GPT):
+//!   Sector 0        : MBR (stage 1)
+//!   Sectors 1-3     : GPT header + partition table
+//!   Sectors 64-127  : Stage 2 (4KB max)
+//!   Sectors 128-..  : exo-boot.cfg + kernel.elf (dedicated partition)
 
 
 
-// ─── Constantes ───────────────────────────────────────────────────────────────
+// ─── Constants ────────────────────────────────────────────────────────────────
 
-/// Numéro du premier disque dur selon la convention BIOS.
+/// Primary hard disk number per BIOS convention.
 pub const BIOS_PRIMARY_DISK: u8 = 0x80;
 
-/// Taille d'un secteur logique (512 bytes standard).
+/// Logical sector size (standard 512 bytes).
 pub const SECTOR_SIZE: usize = 512;
 
-/// Numéro de secteur LBA de début de la partition du kernel.
-/// Convention Exo-OS : partition kernel commence au secteur 2048 (1 MB offset).
+/// Starting LBA sector number of the kernel partition.
+/// Exo-OS convention: kernel partition starts at sector 2048 (1 MB offset).
 pub const KERNEL_PARTITION_LBA_START: u64 = 2048;
 
-/// Taille maximale du kernel en secteurs (64 MB / 512 = 131072 secteurs).
+/// Maximum kernel size in sectors (64 MB / 512 = 131072 sectors).
 pub const KERNEL_MAX_SECTORS: usize = 131072;
 
-// ─── Structures de transfert BIOS INT 13h EDD ─────────────────────────────────
+// ─── BIOS INT 13h EDD Transfer Structures ───────────────────────────────────
 
-/// Disk Address Packet (DAP) pour INT 13h AX=4200h (Extended Read)
-/// Chaque champ doit être dans l'ordre exact imposé par la spec BIOS EDD 3.0.
+/// Disk Address Packet (DAP) for INT 13h AX=4200h (Extended Read)
+/// Each field must be in the exact order required by the BIOS EDD 3.0 spec.
 ///
-/// DOIT être en mémoire basse (<64KB) pour l'accès BIOS en mode réel.
-/// En mode long, cette structure n'est plus utilisée directement
-/// (les lectures ont déjà été effectuées par stage2).
+/// MUST be in low memory (<64KB) for real-mode BIOS access.
+/// In long mode, this structure is no longer used directly
+/// (reads were already performed by stage2).
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct DiskAddressPacket {
-    /// Taille du packet (0x10 pour EDD 3.0).
+    /// Packet size (0x10 for EDD 3.0).
     pub size:           u8,
-    /// Réservé (toujours 0).
+    /// Reserved (always 0).
     pub reserved:       u8,
-    /// Nombre de secteurs à lire (max 127 selon certains BIOSes).
+    /// Number of sectors to read (max 127 on some BIOSes).
     pub sector_count:   u16,
-    /// Offset dans le segment du buffer de destination.
+    /// Destination buffer segment offset.
     pub buffer_offset:  u16,
-    /// Segment du buffer de destination (real-mode segment 16-bit).
+    /// Destination buffer segment (16-bit real-mode segment).
     pub buffer_segment: u16,
-    /// Numéro de secteur LBA 64-bit.
+    /// 64-bit LBA sector number.
     pub lba_start:      u64,
 }
 
 impl DiskAddressPacket {
-    /// Crée un DAP initialisé avec les paramètres de lecture.
+    /// Creates a DAP initialized with the read parameters.
     pub const fn new(lba: u64, count: u16, buf_phys: u32) -> Self {
         Self {
             size:           0x10,
@@ -76,37 +76,37 @@ impl DiskAddressPacket {
 
 // ─── BiosDisk ─────────────────────────────────────────────────────────────────
 
-/// Abstraction d'un disque BIOS.
+/// BIOS disk abstraction.
 ///
-/// NOTE : En mode long 64-bit (où ce code Rust s'exécute), les interruptions
-/// BIOS (INT 13h) ne sont plus disponibles directement. Ce struct encapsule
-/// l'accès aux données pré-chargées par stage2.asm en mémoire.
+/// NOTE: In 64-bit long mode (where this Rust code executes), BIOS
+/// interrupts (INT 13h) are no longer directly available. This struct encapsulates
+/// access to data preloaded into memory by stage2.asm.
 pub struct BiosDisk {
-    /// Numéro de disque BIOS (0x80 = hda, 0x81 = hdb, etc.)
+    /// BIOS disk number (0x80 = hda, 0x81 = hdb, etc.)
     #[allow(dead_code)]
     drive_number: u8,
 }
 
 impl BiosDisk {
-    /// Crée un handle vers le disque primaire (0x80).
+    /// Creates a handle to the primary disk (0x80).
     pub fn primary() -> Self {
         Self { drive_number: BIOS_PRIMARY_DISK }
     }
 
-    /// Crée un handle vers un disque spécifique.
+    /// Creates a handle to a specific disk.
     pub fn with_number(number: u8) -> Self {
         Self { drive_number: number }
     }
 
-    /// Lit `sector_count` secteurs à partir de `lba_start` vers `buf`.
+    /// Reads `sector_count` sectors starting at `lba_start` into `buf`.
     ///
-    /// En mode long post-stage2, cette fonction lit depuis le "disk shadow buffer"
-    /// rempli par stage2.asm(Voir documentation stage2.asm pour le layout mémoire).
+    /// In post-stage2 long mode, this function reads from the "disk shadow buffer"
+    /// populated by stage2.asm (see stage2.asm documentation for the memory layout).
     ///
-    /// Pour les lectures larges (kernel.elf), stage2 a copié l'intégralité
-    /// des secteurs kernel en mémoire avant le passage en mode long.
+    /// For large reads (kernel.elf), stage2 copied all kernel sectors
+    /// into memory before switching to long mode.
     ///
-    /// `buf` doit avoir une taille >= sector_count * SECTOR_SIZE.
+    /// `buf` must have a size >= sector_count * SECTOR_SIZE.
     pub fn read_sectors(
         &mut self,
         lba_start:    u64,
@@ -126,25 +126,25 @@ impl BiosDisk {
             });
         }
 
-        // En mode long 64-bit, lit depuis la mémoire shadow remplie par stage2.
-        // Le stage2 a mappé le contenu des secteurs à l'adresse :
+        // In 64-bit long mode, reads from shadow memory populated by stage2.
+        // stage2 mapped the sector contents at address:
         //   STAGE2_DISK_SHADOW_BASE + (lba - KERNEL_PARTITION_LBA_START) * SECTOR_SIZE
         self.read_from_shadow(lba_start, sector_count, buf)
     }
 
-    /// Lit depuis le "disk shadow" — mémoire pré-remplie par stage2.asm.
+    /// Reads from the "disk shadow" — memory pre-populated by stage2.asm.
     ///
-    /// stage2.asm copie les secteurs du kernel en mémoire AVANT le passage
-    /// en mode long, car INT 13h n'est plus utilisable après.
+    /// stage2.asm copies the kernel sectors into memory BEFORE switching
+    /// to long mode, as INT 13h is no longer usable afterward.
     fn read_from_shadow(
         &self,
         lba:          u64,
         sector_count: usize,
         buf:          &mut [u8],
     ) -> Result<(), DiskError> {
-        /// Base du disk shadow buffer. Doit correspondre à la constante
-        /// dans stage2.asm (KERNEL_SHADOW_BASE). Stage2 copie les secteurs ici.
-        const STAGE2_DISK_SHADOW_BASE: u64 = 0x200000; // 2 MB — en mémoire haute
+        /// Base of the disk shadow buffer. Must match the constant
+        /// in stage2.asm (KERNEL_SHADOW_BASE). Stage2 copies sectors here.
+        const STAGE2_DISK_SHADOW_BASE: u64 = 0x200000; // 2 MB — in high memory
         const SHADOW_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MB
 
         if lba < KERNEL_PARTITION_LBA_START {
@@ -164,8 +164,8 @@ impl BiosDisk {
 
         let src_ptr = (STAGE2_DISK_SHADOW_BASE as usize + offset) as *const u8;
 
-        // SAFETY : L'adresse shadow_base + offset est dans la zone de données pré-chargée
-        // par stage2.asm. La validité de cette zone dépend du contrat avec stage2.asm.
+        // SAFETY: The address shadow_base + offset is within the data region preloaded
+        // by stage2.asm. The validity of this region depends on the contract with stage2.asm.
         unsafe {
             core::ptr::copy_nonoverlapping(src_ptr, buf.as_mut_ptr(), byte_count);
         }
@@ -174,19 +174,19 @@ impl BiosDisk {
     }
 }
 
-// ─── Erreurs ──────────────────────────────────────────────────────────────────
+// ─── Errors ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
 pub enum DiskError {
-    /// Buffer de destination trop petit.
+    /// Destination buffer too small.
     BufferTooSmall { needed: usize, got: usize },
-    /// Nombre de secteurs demandé dépasse le maximum.
+    /// Requested sector count exceeds the maximum.
     TooManySectors { requested: usize, max: usize },
-    /// LBA avant le début de la partition kernel.
+    /// LBA is before the start of the kernel partition.
     LbaBeforeKernelPartition { lba: u64 },
-    /// Dépassement du disk shadow buffer.
+    /// Disk shadow buffer overflow.
     ShadowOverflow { offset: usize, count: usize, max: usize },
-    /// Erreur hardware BIOS (code AH de INT 13h).
+    /// BIOS hardware error (INT 13h AH return code).
     HardwareError { ah_code: u8 },
 }
 
@@ -207,44 +207,44 @@ impl core::fmt::Display for DiskError {
     }
 }
 
-// ─── Parsing GPT/MBR (chemin BIOS, sans allocateur) ───────────────────────────
+// ─── GPT/MBR Parsing (BIOS path, without allocator) ───────────────────────────
 //
-// Le chemin BIOS n'a pas de heap : on n'utilise donc PAS `exo_partition::scan`
-// (qui accumule des `Vec`), mais les **primitives** sans allocation
-// (`GptHeader::parse`, `GptPartitionEntry::parse`, `Mbr::parse`) — exactement les
-// mêmes structures que le kernel et le chemin UEFI (source unique exo-partition).
-// stage2.asm charge LBA 0..33 (MBR + GPT) dans GPT_SCRATCH_BASE avant le mode long.
+// The BIOS path has no heap: therefore we do NOT use `exo_partition::scan`
+// (which accumulates `Vec`s), but instead the allocation-free **primitives**
+// (`GptHeader::parse`, `GptPartitionEntry::parse`, `Mbr::parse`) — the exact
+// same structures as the kernel and the UEFI path (single source exo-partition).
+// stage2.asm loads LBA 0..33 (MBR + GPT) into GPT_SCRATCH_BASE before long mode.
 
-/// Base physique du scratch GPT/MBR rempli par stage2.asm (LBA 0..33).
-/// DOIT correspondre à `GPT_SCRATCH_BASE` dans stage2.asm.
+/// Physical base of the GPT/MBR scratch filled by stage2.asm (LBA 0..33).
+/// MUST match `GPT_SCRATCH_BASE` in stage2.asm.
 #[cfg(feature = "bios-boot")]
 pub const GPT_SCRATCH_BASE: usize = 0x0006_0000;
 
-/// Nombre de secteurs chargés dans le scratch (MBR + header GPT + 32 d'entrées).
+/// Number of sectors loaded into the scratch (MBR + GPT header + 32 entry sectors).
 #[cfg(feature = "bios-boot")]
 pub const GPT_SCRATCH_SECTORS: usize = 34;
 
-/// Disposition ExoFS découverte sur le disque de boot BIOS.
+/// ExoFS layout discovered on the BIOS boot disk.
 #[cfg(feature = "bios-boot")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BiosExofsLayout {
-    /// Vrai si un GPT valide (signature + CRC header + CRC table) a été trouvé.
+    /// True if a valid GPT (signature + header CRC + table CRC) was found.
     pub gpt_present: bool,
-    /// LBA de début de la partition ExoFS ROOT (si présente dans le GPT).
+    /// Starting LBA of the ExoFS ROOT partition (if present in the GPT).
     pub exofs_root_lba: Option<u64>,
-    /// Nombre de secteurs de la partition ExoFS ROOT.
+    /// Sector count of the ExoFS ROOT partition.
     pub exofs_root_sectors: u64,
 }
 
-/// Parse la table de partitions du disque de boot depuis le scratch chargé par
-/// stage2.asm — **réellement** (signature `EFI PART` + CRC header + CRC table
-/// validés), **sans allocation**. Retourne la partition ExoFS ROOT si le disque
-/// est GPT et la contient.
+/// Parses the partition table of the boot disk from the scratch loaded by
+/// stage2.asm — **for real** (`EFI PART` signature + header CRC + table CRC
+/// validated), **without allocation**. Returns the ExoFS ROOT partition if the disk
+/// is GPT and contains it.
 ///
-/// Sert à **valider la cohérence** du layout : la partition kernel/ExoFS ROOT doit
-/// commencer au LBA conventionnel [`KERNEL_PARTITION_LBA_START`]. Non fatal : un
-/// disque non-GPT, une signature absente ou un CRC invalide retourne simplement
-/// `gpt_present = false` (le boot continue via la convention stage2).
+/// Used to **validate layout consistency**: the kernel/ExoFS ROOT partition must
+/// start at the conventional LBA [`KERNEL_PARTITION_LBA_START`]. Non-fatal: a
+/// non-GPT disk, missing signature, or invalid CRC simply returns
+/// `gpt_present = false` (boot continues via the stage2 convention).
 #[cfg(feature = "bios-boot")]
 pub fn scan_partition_table_bios() -> BiosExofsLayout {
     use exo_partition::gpt::{GptHeader, GptPartitionEntry};
@@ -253,7 +253,7 @@ pub fn scan_partition_table_bios() -> BiosExofsLayout {
 
     let mut out = BiosExofsLayout::default();
 
-    // SAFETY : zone scratch remplie par stage2.asm (LBA 0..33) avant le mode long.
+    // SAFETY: scratch region populated by stage2.asm (LBA 0..33) before long mode.
     let scratch: &[u8] = unsafe {
         core::slice::from_raw_parts(
             GPT_SCRATCH_BASE as *const u8,
@@ -261,7 +261,7 @@ pub fn scan_partition_table_bios() -> BiosExofsLayout {
         )
     };
 
-    // LBA 0 : on exige un MBR protecteur GPT (type 0xEE) pour parser la GPT.
+    // LBA 0: require a protective GPT MBR (type 0xEE) to parse the GPT.
     let mbr = match Mbr::parse(&scratch[0..SECTOR_SIZE]) {
         Ok(m) => m,
         Err(_) => return out,
@@ -270,13 +270,13 @@ pub fn scan_partition_table_bios() -> BiosExofsLayout {
         return out;
     }
 
-    // LBA 1 : header GPT (signature + CRC header validés par parse()).
+    // LBA 1: GPT header (signature + header CRC validated by parse()).
     let header = match GptHeader::parse(&scratch[SECTOR_SIZE..2 * SECTOR_SIZE]) {
         Ok(h) => h,
         Err(_) => return out,
     };
 
-    // Table d'entrées : à partir de `partition_entry_lba` (typiquement LBA 2).
+    // Entry table: starting at `partition_entry_lba` (typically LBA 2).
     let entry_size = header.sizeof_partition_entry as usize;
     let num = header.num_partition_entries as usize;
     if entry_size < 128 || num == 0 || num > 256 {
@@ -286,17 +286,17 @@ pub fn scan_partition_table_bios() -> BiosExofsLayout {
     let table_len = num.saturating_mul(entry_size);
     let table_end = table_off.saturating_add(table_len);
     if table_end > scratch.len() {
-        return out; // table hors du scratch chargé → abandon prudent.
+        return out; // table outside loaded scratch → cautious abort.
     }
     let table = &scratch[table_off..table_end];
 
-    // Validation CRC RÉELLE de la table (intégrité, pas un checksum optimiste).
+    // REAL CRC validation of the table (integrity, not an optimistic checksum).
     if header.validate_table_crc(table).is_err() {
         return out;
     }
     out.gpt_present = true;
 
-    // Localise la partition ExoFS ROOT par type-GUID.
+    // Locate the ExoFS ROOT partition by type GUID.
     let mut idx = 0usize;
     while idx < num {
         let off = idx * entry_size;

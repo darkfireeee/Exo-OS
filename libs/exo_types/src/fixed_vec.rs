@@ -1,29 +1,29 @@
-//! fixed_vec.rs — Vecteur à capacité fixe sans allocation heap (#![no_std])
+//! fixed_vec.rs — Fixed-capacity vector without heap allocation (#![no_std])
 //!
-//! Conforme à la règle OOM-02 d'Exo-OS :
-//! Toute tentative d'insertion au-delà de la capacité échoue proprement
-//! (fail-closed) via `try_push()` en retournant la valeur intacte dans `Err(T)`.
+//! Compliant with Exo-OS rule OOM-02:
+//! Any attempt to insert beyond capacity fails cleanly (fail-closed)
+//! via `try_push()` returning the value intact in `Err(T)`.
 
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 
-/// Vecteur stocké en pile/inline de taille maximale `N`
+/// Stack/inline-stored vector of maximum size `N`
 pub struct FixedVec<T, const N: usize> {
     data: [MaybeUninit<T>; N],
     len: usize,
 }
 
 impl<T, const N: usize> FixedVec<T, N> {
-    /// Crée un nouveau `FixedVec` vide
+    /// Creates a new empty `FixedVec`
     pub const fn new() -> Self {
         Self {
-            // SAFETY: Un tableau de `MaybeUninit` non initialisé est valide.
+            // SAFETY: An uninitialized `MaybeUninit` array is valid.
             data: unsafe { MaybeUninit::uninit().assume_init() },
             len: 0,
         }
     }
 
-    /// Tente d'insérer un élément. Retourne `Err(value)` si la capacité `N` est atteinte.
+    /// Attempts to insert an element. Returns `Err(value)` if capacity `N` is reached.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<(), T> {
         if self.len >= N {
@@ -35,61 +35,61 @@ impl<T, const N: usize> FixedVec<T, N> {
         }
     }
 
-    /// Retire le dernier élément inséré, ou `None` si vide.
+    /// Removes the last inserted element, or `None` if empty.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
         if self.len == 0 {
             None
         } else {
             self.len -= 1;
-            // SAFETY: L'élément à `self.len` a été initialisé lors d'un `try_push`.
+            // SAFETY: The element at `self.len` was initialized during a `try_push`.
             unsafe { Some(self.data[self.len].assume_init_read()) }
         }
     }
 
-    /// Nombre d'éléments actuellement présents
+    /// Number of elements currently present
     #[inline(always)]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    /// Vrai si le vecteur ne contient aucun élément
+    /// True if the vector contains no elements
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Vrai si le vecteur a atteint sa capacité maximale `N`
+    /// True if the vector has reached its maximum capacity `N`
     #[inline(always)]
     pub const fn is_full(&self) -> bool {
         self.len >= N
     }
 
-    /// Capacité maximale allouée statiquement
+    /// Statically allocated maximum capacity
     #[inline(always)]
     pub const fn capacity(&self) -> usize {
         N
     }
 
-    /// Réinitialise la longueur à zéro en détruisant tous les éléments existants
+    /// Resets length to zero by dropping all existing elements
     pub fn clear(&mut self) {
         while self.pop().is_some() {}
     }
 
-    /// Vue sous forme de tranche immuable
+    /// View as an immutable slice
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: Les `self.len` premiers éléments sont initialisés.
+        // SAFETY: The first `self.len` elements are initialized.
         unsafe {
             let slice_ptr = self.data.as_ptr() as *const T;
             core::slice::from_raw_parts(slice_ptr, self.len)
         }
     }
 
-    /// Vue sous forme de tranche mutable
+    /// View as a mutable slice
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: Les `self.len` premiers éléments sont initialisés.
+        // SAFETY: The first `self.len` elements are initialized.
         unsafe {
             let slice_ptr = self.data.as_mut_ptr() as *mut T;
             core::slice::from_raw_parts_mut(slice_ptr, self.len)

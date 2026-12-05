@@ -5,24 +5,24 @@ edition = "2021"
 license.workspace = true
 publish.workspace = true
 
-# exo-verity — vérification de boot (verified boot) PARTAGÉE entre le bootloader
-# (exo-boot, no_std) et l'outil de signature (host, std). Source UNIQUE du format
-# de signature kernel et de la logique de vérification → impossible que le
-# signataire et le vérificateur divergent (la classe de bug « clé de test d'un
-# côté, vraie clé de l'autre » ne peut plus exister).
+# exo-verity — verified boot verification SHARED between the bootloader
+# (exo-boot, no_std) and the signing tool (host, std). SINGLE source of truth
+# for the kernel signature format and verification logic → signer and verifier
+# cannot diverge (the "test key on one side, real key on the other" bug class
+# can no longer exist).
 
 [lib]
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-# Ed25519 RFC 8032 (mêmes contraintes que le kernel : default-features=false,
-# backend serial via cfg du workspace consommateur pour les cibles sans AVX).
+# Ed25519 RFC 8032 (same constraints as the kernel: default-features=false,
+# serial backend via consumer workspace cfg for targets without AVX).
 ed25519-dalek = { version = "2", default-features = false }
-# SHA-512 logiciel (force-soft) : pas de SHA-NI sur x86_64-unknown-none/uefi.
+# Software SHA-512 (force-soft): no SHA-NI on x86_64-unknown-none/uefi.
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
 [features]
 default = []
-# `std` : signature + dérivation de clé publique (outil host de signature kernel).
+# `std`: signing + public key derivation (host kernel signing tool).
 std = ["ed25519-dalek/std", "sha2/std"]

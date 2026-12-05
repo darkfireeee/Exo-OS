@@ -1,6 +1,6 @@
 #!/bin/bash
-# Run-only (iso deja a jour). Capture le flux d'evenements dans un fichier
-# PERSISTANT (repo) et montre la fenetre autour de l'alloc SLUB + insert2.
+# Run-only (iso already up to date). Captures the event stream into a
+# PERSISTENT file (repo) and shows the window around SLUB alloc + insert2.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

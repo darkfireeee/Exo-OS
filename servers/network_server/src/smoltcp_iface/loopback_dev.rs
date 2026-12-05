@@ -57,7 +57,7 @@ pub(super) struct LoopbackStorage {
     pub(super) queue: UnsafeCell<LoopbackQueue>,
 }
 
-// SAFETY: uniquement emprunté sous NETWORK_SERVICE.
+// SAFETY: only borrowed under NETWORK_SERVICE.
 unsafe impl Sync for LoopbackStorage {}
 
 pub(super) static LOOPBACK_QUEUE: LoopbackStorage = LoopbackStorage {
@@ -87,7 +87,7 @@ impl TxToken for LoopbackTxToken {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        // SAFETY: accès sérialisé par NETWORK_SERVICE.
+        // SAFETY: access serialized by NETWORK_SERVICE.
         let q = unsafe { &mut *LOOPBACK_QUEUE.queue.get() };
         if let Some(slot) = q.push_frame(len) {
             f(slot)

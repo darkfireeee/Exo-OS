@@ -1,8 +1,8 @@
 // drivers/fs/src/ext4/superblock.rs
 //
-// EXT4 CLASSIQUE — Superblock on-disk  (exo-os-driver-fs)
+// CLASSIC EXT4 — On-disk superblock  (exo-os-driver-fs)
 //
-// RÈGLE FS-EXT4-01/02/03 : Vérification via compat::verify_before_mount().
+// RULE FS-EXT4-01/02/03: Verification via compat::verify_before_mount().
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::FsDriverError;
@@ -10,7 +10,7 @@ use super::compat::{verify_before_mount, Ext4MountMode};
 
 pub const EXT4_MAGIC: u16 = 0xEF53;
 
-/// Superblock ext4 on-disk (1024 octets, offset 1024 depuis début du volume).
+/// On-disk ext4 superblock (1024 bytes, offset 1024 from start of volume).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct Ext4SuperblockDisk {
@@ -29,7 +29,7 @@ pub struct Ext4SuperblockDisk {
     pub s_wtime:              u32,
     pub s_mnt_count:          u16,
     pub s_max_mnt_count:      u16,
-    pub s_magic:              u16,   // offset 56 — doit être EXT4_MAGIC = 0xEF53
+    pub s_magic:              u16,   // offset 56 — must be EXT4_MAGIC = 0xEF53
     pub s_state:              u16,
     pub s_errors:             u16,
     pub s_minor_rev_level:    u16,
@@ -39,7 +39,7 @@ pub struct Ext4SuperblockDisk {
     pub s_rev_level:          u32,
     pub s_def_resuid:         u16,
     pub s_def_resgid:         u16,
-    // Champs rev1+ (s_rev_level >= 1) :
+    // rev1+ fields (s_rev_level >= 1):
     pub s_first_ino:          u32,
     pub s_inode_size:         u16,
     pub s_block_group_nr:     u16,
@@ -114,13 +114,13 @@ pub struct Ext4SuperblockDisk {
     pub s_encoding:           u16,
     pub s_encoding_flags:     u16,
     pub s_orphan_file_inum:   u32,
-    /// Champ Exo-OS : non nul si ce disque est ext4plus (RÈGLE FS-EXT4-02).
+    /// Exo-OS field: non-zero if this disk is ext4plus (RULE FS-EXT4-02).
     pub s_exo_version:        u32,
     pub _padding:             [u8; 360],
     pub s_checksum:           u32,
 }
 
-/// Superblock ext4 analysé en mémoire.
+/// Parsed in-memory ext4 superblock.
 #[derive(Clone, Debug)]
 pub struct Ext4ParsedSb {
     pub inodes_count:    u32,
@@ -134,10 +134,10 @@ pub struct Ext4ParsedSb {
     pub needs_recovery:  bool,
 }
 
-/// Analyse le contenu brut d'un superblock ext4.
-/// `raw` : octets du superblock (au moins 1024 octets depuis offset 1024).
+/// Parses the raw contents of an ext4 superblock.
+/// `raw`: superblock bytes (at least 1024 bytes from offset 1024).
 pub fn parse_superblock(raw: &[u8; 1024]) -> Result<Ext4ParsedSb, FsDriverError> {
-    // SAFETY: raw a exactement 1024 octets, Ext4SuperblockDisk est repr(C,packed).
+    // SAFETY: raw has exactly 1024 bytes, Ext4SuperblockDisk is repr(C,packed).
     let disk: Ext4SuperblockDisk = unsafe {
         core::ptr::read_unaligned(raw.as_ptr() as *const Ext4SuperblockDisk)
     };

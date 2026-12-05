@@ -15,8 +15,8 @@ pub fn perform_maintenance() {
     MAINTENANCE_TICKS.fetch_add(1, Ordering::Relaxed);
     let tick = current_tick();
 
-    // TIER 3.1 : drainer le feed d'événements de sécurité du kernel et les
-    // injecter dans le moteur NGAV (le shield n'est plus aveugle).
+    // TIER 3.1: drain the kernel security event feed and inject events
+    // into the NGAV engine (shield is no longer blind).
     drain_shield_feed();
 
     // Run periodic scan scheduler — enqueue scans that are due

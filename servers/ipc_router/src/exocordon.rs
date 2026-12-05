@@ -9,12 +9,13 @@ pub enum IpcError {
     QuotaExhausted,
 }
 
-/// Identifiants de services Ring1.
+/// Ring 1 service identifiers.
 ///
-/// FIX-EXOCORDON-01 : ajout des services Input(11), Tty(12), Fb(13), Exosh(14),
-/// Ps2(15) absents du DAG initial. Sans ces ServiceId, tout IPC depuis/vers ces
-/// services retournait systématiquement `IpcError::UnknownService`, bloquant le
-/// pipeline d'affichage tty→fb, la chaîne d'entrée et l'interface shell.
+/// FIX-EXOCORDON-01: added Input(11), Tty(12), Fb(13), Exosh(14), and Ps2(15)
+/// services that were absent from the initial DAG. Without these ServiceIds,
+/// any IPC from/to these services systematically returned
+/// `IpcError::UnknownService`, blocking the tty→fb display pipeline, input
+/// chain, and shell interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ServiceId {
@@ -28,15 +29,15 @@ pub enum ServiceId {
     Scheduler      = 8,
     VirtioDrivers  = 9,
     ExoShield      = 10,
-    // ── Ajouts FIX-EXOCORDON-01 ──────────────────────────────────────────────
-    Input          = 11,  // input_server  — hub d'entrée PS/2 + USB HID
-    Tty            = 12,  // tty_server    — discipline de ligne, pty, vt100
-    Fb             = 13,  // fb_server     — framebuffer GOP Ring1
-    Exosh          = 14,  // exosh         — shell interactif
-    Ps2            = 15,  // ps2_driver    — driver clavier/souris PS/2
-    Audio          = 16,  // audio_server  — audio système Ring 1
-    Usb            = 17,  // usb_server    — contrôleur xHCI / périphériques USB
-    ExoCompositor  = 18,  // exo_compositor — compositeur Wayland isolé Strate 2
+    // ── FIX-EXOCORDON-01 additions ───────────────────────────────────────────
+    Input          = 11,  // input_server  — PS/2 + USB HID input hub
+    Tty            = 12,  // tty_server    — line discipline, pty, vt100
+    Fb             = 13,  // fb_server     — Ring 1 GOP framebuffer
+    Exosh          = 14,  // exosh         — interactive shell
+    Ps2            = 15,  // ps2_driver    — PS/2 keyboard/mouse driver
+    Audio          = 16,  // audio_server  — Ring 1 system audio
+    Usb            = 17,  // usb_server    — xHCI controller / USB devices
+    ExoCompositor  = 18,  // exo_compositor — isolated Stratum 2 Wayland compositor
 }
 
 impl ServiceId {
@@ -65,11 +66,11 @@ impl ServiceId {
     }
 }
 
-/// Résout un nom de service canonique vers son ServiceId.
+/// Resolves a canonical service name to its ServiceId.
 ///
-/// FIX-EXOCORDON-03 : même table que le kernel
-/// (`kernel/src/syscall/table.rs::service_class_for_endpoint_name`) pour que
-/// la classification routeur/kernel reste identique.
+/// FIX-EXOCORDON-03: same table as the kernel
+/// (`kernel/src/syscall/table.rs::service_class_for_endpoint_name`) so that
+/// router and kernel classification stay identical.
 pub fn service_id_for_name(name: &[u8]) -> Option<ServiceId> {
     match name {
         b"memory_server" => Some(ServiceId::Memory),
@@ -134,30 +135,29 @@ impl AuthEdge {
     }
 }
 
-/// DAG ExoCordon — miroir EXACT de `kernel/src/security/ipc_policy.rs::POLICY`.
+/// ExoCordon DAG — EXACT mirror of `kernel/src/security/ipc_policy.rs::POLICY`.
 ///
-/// FIX-EXOCORDON-01 : le DAG original ne contenait que 5 arêtes, bloquant
-/// silencieusement 46/51 chemins (pipeline affichage, chaîne d'entrée,
-/// exosh↔services).
+/// FIX-EXOCORDON-01: the original DAG only contained 5 edges, silently blocking
+/// 46/51 paths (display pipeline, input chain, exosh↔services).
 ///
 /// FIX-EXOCORDON-02 (exoos_ipc_incoherences.md §1, Security_Application_Audit
-/// GAP-03) : alignement strict sur les 51 paires de la politique kernel.
-/// Règle IPC-01 : le DAG est une SUR-COUCHE de la politique kernel, pas un
-/// remplacement — il ne doit ni ouvrir un chemin que le kernel refuse en direct
-/// (le routeur, étant IpcBroker, blanchirait le chemin), ni en fermer un que le
-/// kernel autorise. Les 9 arêtes hors-politique (Init→Network/Input/Tty/Fb/Exosh,
-/// ExoShield→Memory/Vfs/Device, Exosh→Vfs) ont été retirées et les 16 paires
-/// kernel manquantes ajoutées. L'arête IpcBroker→ExoShield (audit violations)
-/// est couverte par le wildcard src==IpcBroker de check_ipc(), identique au
-/// comportement kernel (check_direct_ipc).
+/// GAP-03): strict alignment with the 51 pairs of the kernel policy.
+/// RULE IPC-01: the DAG is an OVERLAY on the kernel policy, not a replacement
+/// — it must neither open a path that the kernel rejects directly (since the
+/// router, being IpcBroker, would launder the path), nor close a path that the
+/// kernel allows. The 9 out-of-policy edges (Init→Network/Input/Tty/Fb/Exosh,
+/// ExoShield→Memory/Vfs/Device, Exosh→Vfs) were removed and the 16 missing
+/// kernel pairs were added. The IpcBroker→ExoShield edge (violation auditing)
+/// is covered by the src==IpcBroker wildcard in check_ipc(), identical to
+/// kernel behavior (check_direct_ipc).
 ///
-/// Conventions quota (QoS local routeur, sans équivalent kernel) :
-///   10_000   — services critiques (init, sécurité)
-///   50_000   — services d'infrastructure (fs, crypto, réseau)
-///   100_000  — services d'affichage/entrée (tty, fb, input)
-///   500_000+ — drivers et shell (haut débit)
+/// Quota conventions (router-local QoS, no kernel equivalent):
+///   10_000   — critical services (init, security)
+///   50_000   — infrastructure services (fs, crypto, network)
+///   100_000  — display/input services (tty, fb, input)
+///   500_000+ — drivers and shell (high throughput)
 static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
-    // ── Init ↔ services de base (requêtes + réponses) ────────────────────────
+    // ── Init ↔ core services (requests + replies) ────────────────────────────
     AuthEdge::new(ServiceId::Init,      ServiceId::Memory,        4, 10_000),
     AuthEdge::new(ServiceId::Memory,    ServiceId::Init,          2, 50_000),
     AuthEdge::new(ServiceId::Init,      ServiceId::Vfs,           4, 10_000),
@@ -171,13 +171,13 @@ static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
     AuthEdge::new(ServiceId::Init,      ServiceId::ExoShield,     4, 10_000),
     AuthEdge::new(ServiceId::ExoShield, ServiceId::Init,          2, 10_000),
 
-    // ── Infrastructure fs/crypto/réseau ──────────────────────────────────────
+    // ── Infrastructure fs/crypto/network ─────────────────────────────────────
     AuthEdge::new(ServiceId::Vfs,       ServiceId::Crypto,        2, 50_000),
     AuthEdge::new(ServiceId::Crypto,    ServiceId::Vfs,           2, 50_000),
     AuthEdge::new(ServiceId::Vfs,       ServiceId::Network,       2, 50_000),
     AuthEdge::new(ServiceId::Network,   ServiceId::Vfs,           2, 100_000),
 
-    // ── Device ↔ drivers et périphériques ────────────────────────────────────
+    // ── Device ↔ drivers and peripherals ─────────────────────────────────────
     AuthEdge::new(ServiceId::Device,    ServiceId::VirtioDrivers, 1, 1_000_000),
     AuthEdge::new(ServiceId::VirtioDrivers, ServiceId::Device,    1, 1_000_000),
     AuthEdge::new(ServiceId::Device,    ServiceId::Input,         2, 100_000),
@@ -185,23 +185,23 @@ static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
     AuthEdge::new(ServiceId::Device,    ServiceId::Ps2,           2, 100_000),
     AuthEdge::new(ServiceId::Ps2,       ServiceId::Device,        2, 100_000),
 
-    // ── Chaîne d'entrée : Ps2 ↔ Input ↔ Tty ─────────────────────────────────
+    // ── Input chain: Ps2 ↔ Input ↔ Tty ───────────────────────────────────────
     AuthEdge::new(ServiceId::Ps2,       ServiceId::Input,         4, 500_000),
     AuthEdge::new(ServiceId::Input,     ServiceId::Ps2,           2, 100_000),
     AuthEdge::new(ServiceId::Input,     ServiceId::Tty,           4, 100_000),
     AuthEdge::new(ServiceId::Tty,       ServiceId::Input,         2, 100_000),
 
-    // ── Pipeline d'affichage : Tty ↔ Fb, Device ↔ Fb ─────────────────────────
+    // ── Display pipeline: Tty ↔ Fb, Device ↔ Fb ──────────────────────────────
     AuthEdge::new(ServiceId::Tty,       ServiceId::Fb,            4, 500_000),
     AuthEdge::new(ServiceId::Fb,        ServiceId::Tty,           2, 100_000),
     AuthEdge::new(ServiceId::Device,    ServiceId::Fb,            2, 100_000),
     AuthEdge::new(ServiceId::Fb,        ServiceId::Device,        2, 100_000),
 
-    // ── Tty ↔ Vfs (journal de session, périphériques fichiers) ──────────────
+    // ── Tty ↔ Vfs (session log, device files) ────────────────────────────────
     AuthEdge::new(ServiceId::Tty,       ServiceId::Vfs,           2, 100_000),
     AuthEdge::new(ServiceId::Vfs,       ServiceId::Tty,           2, 100_000),
 
-    // ── ExoShield ↔ services surveillés ──────────────────────────────────────
+    // ── ExoShield ↔ monitored services ───────────────────────────────────────
     AuthEdge::new(ServiceId::ExoShield, ServiceId::Crypto,        2, 50_000),
     AuthEdge::new(ServiceId::Crypto,    ServiceId::ExoShield,     2, 50_000),
     AuthEdge::new(ServiceId::ExoShield, ServiceId::Input,         2, 100_000),
@@ -209,7 +209,7 @@ static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
     AuthEdge::new(ServiceId::ExoShield, ServiceId::Tty,           2, 100_000),
     AuthEdge::new(ServiceId::Tty,       ServiceId::ExoShield,     2, 100_000),
 
-    // ── Shell exosh ↔ services autorisés ─────────────────────────────────────
+    // ── exosh shell ↔ authorized services ────────────────────────────────────
     AuthEdge::new(ServiceId::Exosh,     ServiceId::IpcBroker,     4, 500_000),
     AuthEdge::new(ServiceId::Exosh,     ServiceId::Crypto,        2, 100_000),
     AuthEdge::new(ServiceId::Crypto,    ServiceId::Exosh,         2, 100_000),
@@ -220,13 +220,13 @@ static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
     AuthEdge::new(ServiceId::Exosh,     ServiceId::ExoShield,     2, 50_000),
     AuthEdge::new(ServiceId::ExoShield, ServiceId::Exosh,         2, 50_000),
 
-    // ── Réseau ↔ device/drivers ──────────────────────────────────────────────
+    // ── Network ↔ device/drivers ─────────────────────────────────────────────
     AuthEdge::new(ServiceId::Network,   ServiceId::Device,        2, 100_000),
     AuthEdge::new(ServiceId::Device,    ServiceId::Network,       2, 100_000),
     AuthEdge::new(ServiceId::Network,   ServiceId::VirtioDrivers, 1, 1_000_000),
     AuthEdge::new(ServiceId::VirtioDrivers, ServiceId::Network,   1, 1_000_000),
 
-    // ── Audio ↔ services autorisés (SPEC-AUDIO-STRATA) ───────────────────────
+    // ── Audio ↔ authorized services (SPEC-AUDIO-STRATA) ──────────────────────
     AuthEdge::new(ServiceId::Init,      ServiceId::Audio,         2, 10_000),
     AuthEdge::new(ServiceId::Audio,     ServiceId::Init,          2, 10_000),
     AuthEdge::new(ServiceId::Tty,       ServiceId::Audio,         2, 100_000),
@@ -234,7 +234,7 @@ static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
     AuthEdge::new(ServiceId::ExoShield, ServiceId::Audio,         2, 50_000),
     AuthEdge::new(ServiceId::Audio,     ServiceId::ExoShield,     2, 50_000),
 
-    // ── USB ↔ services autorisés (SPEC-USB-STRATA) ───────────────────────────
+    // ── USB ↔ authorized services (SPEC-USB-STRATA) ──────────────────────────
     AuthEdge::new(ServiceId::Init,      ServiceId::Usb,           2, 10_000),
     AuthEdge::new(ServiceId::Usb,       ServiceId::Init,          2, 10_000),
     AuthEdge::new(ServiceId::Device,    ServiceId::Usb,           2, 100_000),
@@ -246,7 +246,7 @@ static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
     AuthEdge::new(ServiceId::ExoShield, ServiceId::Usb,           2, 50_000),
     AuthEdge::new(ServiceId::Usb,       ServiceId::ExoShield,     2, 50_000),
 
-    // ── Input <-> Fb (alignement exact avec ipc_policy.rs::POLICY) ───────────
+    // ── Input <-> Fb (exact alignment with ipc_policy.rs::POLICY) ────────────
     AuthEdge::new(ServiceId::Input,     ServiceId::Fb,            2, 100_000),
     AuthEdge::new(ServiceId::Fb,        ServiceId::Input,         2, 100_000),
 
@@ -312,9 +312,9 @@ const _: () = assert!(
     "ExoShield doit rester à l'identifiant 10 (invariant Strata vague 5)"
 );
 
-// FIX-EXOCORDON-02 : miroir strict — même cardinalité que la politique kernel.
-// kernel/src/security/ipc_policy.rs vérifie `POLICY.len() == 118` ; toute
-// évolution de la politique kernel doit être répercutée ici (et inversement).
+// FIX-EXOCORDON-02: strict mirror — same cardinality as the kernel policy.
+// kernel/src/security/ipc_policy.rs verifies `POLICY.len() == 118`; any
+// evolution of the kernel policy must be mirrored here (and vice versa).
 const _: () = assert!(
     AUTHORIZED_GRAPH.len() == 118,
     "DAG ExoCordon doit rester le miroir exact des 118 paires de ipc_policy.rs"
@@ -323,25 +323,25 @@ const _: () = assert!(
 static LAST_REFILL_TSC: AtomicU64 = AtomicU64::new(0);
 const REFILL_INTERVAL_TSC: u64 = 3_000_000_000;
 
-/// Table dynamique PID→ServiceId (FIX-EXOCORDON-03).
+/// Dynamic PID→ServiceId table (FIX-EXOCORDON-03).
 ///
-/// Les PIDs Ring1 sont assignés dynamiquement par init_server selon l'ordre
-/// réel des vagues Strata — la table statique ci-dessous ne peut donc pas
-/// classifier correctement un expéditeur runtime. Comme le kernel
-/// (SERVICE_REGISTRY peuplé à SYS_IPC_CREATE), le routeur enregistre le couple
-/// pid→service quand un service s'annonce via IPC_MSG_REGISTER (après
-/// validation contre le registre kernel, cf. FIX-REGISTRY-SYNC).
+/// Ring 1 PIDs are assigned dynamically by init_server according to the actual
+/// order of Strata waves — the static table below therefore cannot accurately
+/// classify a runtime sender. Like the kernel (SERVICE_REGISTRY populated at
+/// SYS_IPC_CREATE), the router records the pid→service mapping when a service
+/// announces itself via IPC_MSG_REGISTER (after validation against the kernel
+/// registry, see FIX-REGISTRY-SYNC).
 ///
-/// Encodage lock-free : slot AtomicU64 = pid (bits 0..32) | service_id (bits 32..40).
-/// 0 = slot libre.
+/// Lock-free encoding: AtomicU64 slot = pid (bits 0..32) | service_id (bits 32..40).
+/// 0 = free slot.
 const MAX_DYNAMIC_SERVICES: usize = 64;
 static DYNAMIC_PIDS: [AtomicU64; MAX_DYNAMIC_SERVICES] = {
     const Z: AtomicU64 = AtomicU64::new(0);
     [Z; MAX_DYNAMIC_SERVICES]
 };
 
-/// Associe un PID runtime à un ServiceId. Retourne false si la table est pleine,
-/// si le PID/classe est réservé, ou si une identité différente est déjà enregistrée.
+/// Associates a runtime PID with a ServiceId. Returns false if the table is full,
+/// if the PID/class is reserved, or if a different identity is already registered.
 pub fn register_pid(pid: Pid, id: ServiceId) -> bool {
     if pid <= 2 || id == ServiceId::Init || id == ServiceId::IpcBroker {
         return false;
@@ -356,7 +356,7 @@ pub fn register_pid(pid: Pid, id: ServiceId) -> bool {
                 return slot_id == id as u8;
             }
             if slot_id == id as u8 {
-                // Empêche un autre PID de détourner un ServiceId déjà attribué.
+                // Prevent another PID from hijacking an already assigned ServiceId.
                 return false;
             }
         }
@@ -394,12 +394,12 @@ pub fn live_pid_of(id: ServiceId) -> Pid {
     id as u32
 }
 
-/// Résout un PID (ou endpoint fixe) vers un ServiceId.
+/// Resolves a PID (or fixed endpoint) to a ServiceId.
 ///
-/// FIX-EXOCORDON-01 : ajout des mappings 11–15 (Input, Tty, Fb, Exosh, Ps2).
-/// FIX-EXOCORDON-03 : la table dynamique (peuplée par IPC_MSG_REGISTER) prime
-/// sur la convention statique ; ajout de l'endpoint fixe 20 (FB_SERVER_ENDPOINT)
-/// pour la résolution des destinations adressées par endpoint.
+/// FIX-EXOCORDON-01: added mappings 11–15 (Input, Tty, Fb, Exosh, Ps2).
+/// FIX-EXOCORDON-03: the dynamic table (populated by IPC_MSG_REGISTER) takes
+/// precedence over the static convention; added fixed endpoint 20
+/// (FB_SERVER_ENDPOINT) for resolving destinations addressed by endpoint.
 pub fn service_id_of(raw: Pid) -> Option<ServiceId> {
     if let Some(id) = dynamic_service_id_of(raw) {
         return Some(id);
@@ -437,7 +437,7 @@ pub fn find_edge(src: ServiceId, dst: ServiceId) -> Option<&'static AuthEdge> {
 pub fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: lecture TSC locale, sans effet de bord mémoire.
+    // SAFETY: local TSC read, with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",

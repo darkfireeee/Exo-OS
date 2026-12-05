@@ -1,14 +1,14 @@
-//! mod.rs — Module display : affichage framebuffer GOP + BIOS VGA.
+//! mod.rs — Display module: GOP framebuffer + BIOS VGA display.
 //!
-//! Ce module unifie l'accès graphique pendant le boot :
-//!   - Chemin UEFI : `init_uefi_framebuffer()` → GOP → `Framebuffer`
-//!   - Chemin BIOS : Mode texte VGA 80×25 via `crate::bios::vga`
+//! This module unifies graphics access during boot:
+//!   - UEFI path: `init_uefi_framebuffer()` → GOP → `Framebuffer`
+//!   - BIOS path: VGA 80×25 text mode via `crate::bios::vga`
 //!
-//! Après `init_uefi_framebuffer()`, les messages sont envoyés vers :
-//!   1. Le framebuffer GOP (via `BootWriter`)
-//!   2. Le ConOut UEFI si encore actif (avant ExitBootServices)
+//! After `init_uefi_framebuffer()`, messages are sent to:
+//!   1. The GOP framebuffer (via `BootWriter`)
+//!   2. UEFI ConOut if still active (before ExitBootServices)
 //!
-//! RÈGLE : Ce module n'alloue pas de heap.
+//! RULE: This module does not allocate on the heap.
 
 pub mod framebuffer;
 pub mod font;
@@ -21,10 +21,10 @@ pub use framebuffer::{
 
 use crate::kernel_loader::handoff::FramebufferInfo;
 
-// ─── Init UEFI ────────────────────────────────────────────────────────────────
+// ─── UEFI init ───────────────────────────────────────────────────────────────
 
-/// Retourne le `FramebufferInfo` pour intégration dans BootInfo.
-/// Doit être appelé après `init_uefi_framebuffer()`.
+/// Returns the `FramebufferInfo` for inclusion in BootInfo.
+/// Must be called after `init_uefi_framebuffer()`.
 pub fn get_boot_info_framebuffer() -> FramebufferInfo {
     match try_get_framebuffer() {
         Some(fb) => fb.to_info(),
@@ -32,10 +32,10 @@ pub fn get_boot_info_framebuffer() -> FramebufferInfo {
     }
 }
 
-/// Construit un `Framebuffer` depuis les données GOP préalablement collectées
-/// par `crate::uefi::protocols::graphics` et l'enregistre globalement.
+/// Builds a `Framebuffer` from GOP data previously collected
+/// by `crate::uefi::protocols::graphics` and registers it globally.
 ///
-/// À appeler depuis `efi_main()` après `init_gop()`.
+/// To be called from `efi_main()` after `init_gop()`.
 pub fn init_display_from_gop(
     phys_addr: u64,
     width:     u32,
@@ -50,34 +50,34 @@ pub fn init_display_from_gop(
     init_global_framebuffer(&fb);
 }
 
-// ─── Macros d'affichage ────────────────────────────────────────────────────────
+// ─── Display macros ──────────────────────────────────────────────────────────
 
-/// Affiche un message de boot sur le framebuffer + ConOut UEFI si actif.
+/// Displays a boot message on the framebuffer + UEFI ConOut if active.
 ///
-/// Usage : `boot_print!("Chargement kernel : {}", path);`
+/// Usage: `boot_print!("Loading kernel: {}", path);`
 #[macro_export]
 macro_rules! boot_print {
     ($($arg:tt)*) => {{
         use core::fmt::Write;
-        // Framebuffer GOP (toujours, si disponible)
+        // GOP framebuffer (always, if available)
         let _ = write!($crate::display::BootWriter, $($arg)*);
-        // Logger uefi-services (ConOut) — actif avant ExitBootServices
+        // uefi-services logger (ConOut) — active before ExitBootServices
         #[cfg(feature = "uefi-boot")]
         {
-            // uefi_services redirige déjà via logger — noop ici
+            // uefi_services already redirects via logger — no-op here
             let _ = format_args!($($arg)*);
         }
     }};
 }
 
-/// Affiche un message de boot avec saut de ligne.
+/// Displays a boot message with a newline.
 #[macro_export]
 macro_rules! boot_println {
     () => { $crate::boot_print!("\n") };
     ($($arg:tt)*) => { $crate::boot_print!("{}\n", format_args!($($arg)*)) };
 }
 
-/// Affiche un message de progression avec barre.
+/// Displays a progress message with a bar.
 pub fn update_progress(step: u8, total: u8, msg: &str) {
     use core::fmt::Write;
     let pct = if total > 0 { (step as u32 * 100 / total as u32) as u8 } else { 0 };
@@ -85,7 +85,7 @@ pub fn update_progress(step: u8, total: u8, msg: &str) {
     // Message
     let _ = write!(BootWriter, "[{:3}%] {}\n", pct, msg);
 
-    // Barre de progression
+    // Progress bar
     if let Some(fb) = try_get_framebuffer() {
         draw_progress_bar(&fb, pct);
     }

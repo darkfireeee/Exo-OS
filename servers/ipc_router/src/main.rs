@@ -3,23 +3,23 @@
 
 //! # ipc_router — PID 2, Directory Service
 //!
-//! Premier server Ring 1 à démarrer (après init PID 1).
-//! Responsabilités :
-//!   - Registre de nommage : nom → endpoint IPC
-//!   - Routing des messages entre servers
-//!   - Security gate : vérification capability avant forward
-//!   - Heartbeat : détecte les servers crash, notifie init
+//! First Ring 1 server to start (after init PID 1).
+//! Responsibilities:
+//!   - Naming registry: name → IPC endpoint
+//!   - Message routing between servers
+//!   - Security gate: capability check before forwarding
+//!   - Heartbeat: detects crashed servers, notifies init
 //!
-//! ## Protocole IPC (ring SPSC virtuel via mémoire partagée kernel)
-//! Chaque server ouvre un endpoint via SYS_IPC_REGISTER(name, cap).
-//! Les clients envoient SYS_IPC_SEND(dest_name, msg_ptr, len).
-//! L'ipc_router forwarder le message vers l'endpoint enregistré.
+//! ## IPC Protocol (virtual SPSC ring via kernel shared memory)
+//! Each server opens an endpoint via SYS_IPC_REGISTER(name, cap).
+//! Clients send via SYS_IPC_SEND(dest_name, msg_ptr, len).
+//! ipc_router forwards the message to the registered endpoint.
 //!
-//! ## Numéros de syscall utilisés
-//! - SYS_IPC_REGISTER  = 304 (enregistre cet endpoint)
-//! - SYS_IPC_RECV      = 301 (reçoit un message)
-//! - SYS_IPC_SEND      = 300 (envoie un message)
-//! - SYS_GETPID        = 39  (récupère notre PID)
+//! ## Syscall numbers used
+//! - SYS_IPC_REGISTER  = 304 (registers this endpoint)
+//! - SYS_IPC_RECV      = 301 (receives a message)
+//! - SYS_IPC_SEND      = 300 (sends a message)
+//! - SYS_GETPID        = 39  (retrieves our PID)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use exo_ipc_router::registry::Registry;
@@ -35,7 +35,7 @@ const ETIMEDOUT: i64 = syscall::ETIMEDOUT;
 const IPC_HEADER_SIZE: usize = syscall::IPC_HEADER_SIZE;
 const IPC_PAYLOAD_SIZE: usize = syscall::IPC_INLINE_PAYLOAD_SIZE;
 
-// --- Globals no_std (pas de heap) ---
+// --- no_std globals (no heap) ---
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static IPC_RECV_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
@@ -88,7 +88,7 @@ fn hash_payload(
     len: usize,
     payload_len: usize,
 ) -> Option<u64> {
-    // FIX-FNV64: retourne u64 avec FNV-64a (cohérent avec Registry::hash_name).
+    // FIX-FNV64: returns u64 with FNV-64a (consistent with Registry::hash_name).
     if start > payload_len || len > payload_len - start || payload_len > IPC_PAYLOAD_SIZE {
         return None;
     }
@@ -106,7 +106,7 @@ fn hash_payload(
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // ── 1. Se déclarer auprès du kernel comme IPC router ──────────────────
+    // ── 1. Register with the kernel as the IPC router ─────────────────────
     // SYS_IPC_REGISTER(b"ipc_router", endpoint_id=2)
     let name = b"ipc_router";
     debug_write(b"ipc_router: boot\n");
@@ -115,23 +115,23 @@ pub extern "C" fn _start() -> ! {
             syscall::SYS_IPC_REGISTER,
             name.as_ptr() as u64,
             name.len() as u64,
-            2u64, // endpoint_id = PID 2 par convention
+            2u64, // endpoint_id = PID 2 by convention
         )
     };
     debug_write(b"ipc_router: registered\n");
 
-    // FIX-ROUTER-02 : initialiser la porte de sécurité et la table de routage
-    // (modules désormais compilés — routes statiques Ring1 + compteurs à zéro).
+    // FIX-ROUTER-02: initialize the security gate and routing table
+    // (modules now compiled — static Ring 1 routes + zeroed counters).
     exo_ipc_router::security_gate::security_gate_init();
     exo_ipc_router::router::router_init();
 
-    // ── 2. Boucle principale : receive → dispatch ──────────────────────────
+    // ── 2. Main loop: receive → dispatch ──────────────────────────────────
     let mut registry = Registry::new();
 
     while RUNNING.load(Ordering::Relaxed) {
         let mut msg = syscall::IpcMessage::zeroed();
 
-        // Attendre le prochain message (bloquant).
+        // Wait for the next message (blocking).
         let r = unsafe {
             syscall::syscall4(
                 syscall::SYS_IPC_RECV,
@@ -149,7 +149,7 @@ pub extern "C" fn _start() -> ! {
         if r < 0 {
             debug_write(b"ipc_router: recv err\n");
             continue;
-        } // EINTR ou erreur temporaire
+        } // EINTR or transient error
 
         let received = r as usize;
         if received < IPC_HEADER_SIZE {
@@ -161,7 +161,7 @@ pub extern "C" fn _start() -> ! {
 
         match msg.msg_type {
             IPC_MSG_REGISTER => {
-                // payload[0..4] = endpoint_id (LE), payload[4..] = nom
+                // payload[0..4] = endpoint_id (LE), payload[4..] = name
                 if payload_len >= 5 {
                     let Some(ep) = read_payload_u32(&msg, 0, payload_len) else {
                         continue;
@@ -170,14 +170,14 @@ pub extern "C" fn _start() -> ! {
                     let name_len = (payload_byte(&msg, 4) as usize).min(max_name_len);
                     if name_len != 0 {
                         if let Some(name_hash) = hash_payload(&msg, 5, name_len, payload_len) {
-                            // FIX-REGISTRY-SYNC (exoos_ipc_incoherences.md §5) :
-                            // le registre kernel (SYS_IPC_LOOKUP) est la source de
-                            // vérité unique. Une registration locale n'est acceptée
-                            // que si le nom est déjà connu du kernel (enregistré via
-                            // SYS_IPC_CREATE), et c'est l'endpoint kernel qui est
-                            // stocké — pas celui fourni par le client. Élimine la
-                            // désynchronisation des deux registres et le hijack
-                            // d'endpoint par registration mensongère.
+                            // FIX-REGISTRY-SYNC (exoos_ipc_incoherences.md §5):
+                            // the kernel registry (SYS_IPC_LOOKUP) is the single
+                            // source of truth. A local registration is only accepted
+                            // if the name is already known to the kernel (registered
+                            // via SYS_IPC_CREATE), and it is the kernel endpoint
+                            // that is stored — not the one provided by the client.
+                            // Eliminates desynchronization between both registries
+                            // and endpoint hijacking via spoofed registration.
                             let mut name_buf = [0u8; 128];
                             let n = name_len.min(name_buf.len());
                             let mut i = 0usize;
@@ -193,8 +193,8 @@ pub extern "C" fn _start() -> ! {
                                     0,
                                 )
                             };
-                            // Endpoints > u32::MAX (éphémères pid<<32|tag) ne sont
-                            // pas routables par la table locale (slots u32) : ignorés.
+                            // Endpoints > u32::MAX (ephemeral pid<<32|tag) are not
+                            // routable by the local table (u32 slots): ignored.
                             if looked_up > 0 && looked_up <= u32::MAX as i64 {
                                 let kernel_ep = looked_up as u32;
                                 if kernel_ep != ep {
@@ -227,15 +227,15 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             IPC_MSG_ROUTE => {
-                // payload[0..4] = dest_endpoint, payload[4..] = données
-                // FIX-01: rejeter tout appelant non authentifié (sender_pid == 0)
-                // et réécrire inconditionnellement inner[0..4] avec msg.sender_pid.
+                // payload[0..4] = dest_endpoint, payload[4..] = data
+                // FIX-01: reject any unauthenticated caller (sender_pid == 0)
+                // and unconditionally overwrite inner[0..4] with msg.sender_pid.
                 if payload_len >= 4 && msg.sender_pid != 0 {
                     let Some(dest) = read_payload_u32(&msg, 0, payload_len) else {
                         continue;
                     };
                     let route_payload_len = payload_len - 4;
-                    // Vérification via security_gate (IPC-04 + ExoCordon + audit violations).
+                    // Check via security_gate (IPC-04 + ExoCordon + violation auditing).
                     let sg_verdict = security_gate::check_message(
                         msg.sender_pid,
                         dest,
@@ -243,9 +243,9 @@ pub extern "C" fn _start() -> ! {
                         route_payload_len,
                     );
                     if sg_verdict != security_gate::SecurityVerdict::Allow {
-                        // FIX-AUDIT-IPC (exoos_ipc_incoherences.md §7) : notifier
-                        // exo_shield de la violation (EVENT_REPORT non-bloquant).
-                        // check_message() a déjà comptabilisé localement.
+                        // FIX-AUDIT-IPC (exoos_ipc_incoherences.md §7): notify
+                        // exo_shield of the violation (non-blocking EVENT_REPORT).
+                        // check_message() has already recorded it locally.
                         let reason = match sg_verdict {
                             security_gate::SecurityVerdict::DenyPayloadTooLarge => {
                                 security_gate::DenyReason::PayloadTooLarge
@@ -277,11 +277,11 @@ pub extern "C" fn _start() -> ! {
                     ) else {
                         continue;
                     };
-                    // Résoudre le next-hop configuré (fallback sur dest si route directe).
+                    // Resolve the configured next-hop (fall back to dest for direct routes).
                     let target_ep = exo_ipc_router::router::resolve_route(dest)
                         .map(|(hop, _)| hop)
                         .unwrap_or(dest);
-                    // Forward via SYS_IPC_SEND vers l'endpoint de destination avec timeout de sécurité.
+                    // Forward via SYS_IPC_SEND to the destination endpoint with a safety timeout.
                     let _ = unsafe {
                         syscall::syscall6(
                             syscall::SYS_IPC_SEND,
@@ -296,9 +296,9 @@ pub extern "C" fn _start() -> ! {
                 }
             }
             IPC_MSG_HEARTBEAT => {
-                // Répondre avec notre propre PID pour confirmer que le router est vivant.
-                // FIX-01: valider que reply_endpoint appartient bien à msg.sender_pid
-                // (évite d'utiliser ipc_router comme réflecteur vers un endpoint tiers).
+                // Reply with our own PID to confirm the router is alive.
+                // FIX-01: validate that reply_endpoint actually belongs to msg.sender_pid
+                // (prevents using ipc_router as a reflector toward a third-party endpoint).
                 if msg.sender_pid == 0 {
                     continue;
                 }
@@ -326,11 +326,11 @@ pub extern "C" fn _start() -> ! {
                     )
                 };
             }
-            _ => {} // message inconnu — ignorer
+            _ => {} // unknown message — ignore
         }
     }
 
-    // Ne devrait jamais arriver — boucle infinie de sécurité.
+    // Should never be reached — safety infinite loop.
     unsafe {
         let _ = syscall::syscall1(syscall::SYS_EXIT, 1);
     }

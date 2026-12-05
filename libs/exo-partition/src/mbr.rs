@@ -1,9 +1,9 @@
-//! Parsing MBR (Master Boot Record) — table de partitions legacy + détection du
-//! MBR protecteur GPT (type 0xEE).
+//! MBR (Master Boot Record) parsing — legacy partition table + GPT protective
+//! MBR detection (type 0xEE).
 
-/// Type de partition "protective MBR" (indique un disque GPT).
+/// "Protective MBR" partition type (indicates a GPT disk).
 pub const MBR_TYPE_GPT_PROTECTIVE: u8 = 0xEE;
-/// Signature de fin de MBR.
+/// End-of-MBR signature.
 pub const MBR_SIGNATURE: u16 = 0xAA55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +17,7 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-/// Une entrée de partition MBR (16 octets).
+/// An MBR partition entry (16 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MbrPartitionEntry {
     pub bootable: bool,
@@ -33,14 +33,14 @@ impl MbrPartitionEntry {
     }
 }
 
-/// MBR décodé : 4 entrées primaires.
+/// Decoded MBR: 4 primary entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mbr {
     pub entries: [MbrPartitionEntry; 4],
 }
 
 impl Mbr {
-    /// Parse le bloc LBA 0 (≥ 512 octets). Vérifie la signature 0xAA55.
+    /// Parses LBA 0 block (≥ 512 bytes). Verifies the 0xAA55 signature.
     pub fn parse(block: &[u8]) -> Result<Self, MbrError> {
         if block.len() < 512 {
             return Err(MbrError::BufferTooSmall);
@@ -69,8 +69,8 @@ impl Mbr {
         Ok(Self { entries })
     }
 
-    /// Vrai si le MBR est un **MBR protecteur GPT** (une entrée de type 0xEE) :
-    /// dans ce cas il faut parser la GPT, pas les entrées MBR.
+    /// True if the MBR is a **GPT protective MBR** (an entry of type 0xEE):
+    /// in this case the GPT must be parsed, not the MBR entries.
     pub fn is_protective_gpt(&self) -> bool {
         self.entries.iter().any(|e| e.part_type == MBR_TYPE_GPT_PROTECTIVE)
     }
@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn parse_classic_mbr() {
         let mut blk = vec![0u8; 512];
-        // Entrée 0 : bootable, type 0x83 (Linux), start 2048, 1 MiB.
+        // Entry 0: bootable, type 0x83 (Linux), start 2048, 1 MiB.
         blk[446] = 0x80;
         blk[446 + 4] = 0x83;
         blk[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());

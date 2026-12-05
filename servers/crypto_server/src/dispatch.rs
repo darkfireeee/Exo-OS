@@ -1,4 +1,4 @@
-//! dispatch.rs — Autorisation des requêtes IPC et aiguillage des opérations cryptographiques
+//! dispatch.rs — IPC request authorization and cryptographic operation dispatch
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ed25519_dalek::{Signer, SigningKey};

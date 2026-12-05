@@ -6,13 +6,13 @@
 //! Monitors processes, detects anomalies, contains threats, and provides forensics.
 //! All other servers delegate security queries here.
 //!
-//! ## Architecture modulaire
-//! - `server::protocol`    — Enveloppes IPC, constantes wire et télémétrie
-//! - `server::pipeline`    — Pipeline NGAV, inférence ML, confinement automatique
-//! - `server::gate`        — Contrôle d'accès et vérification de capability IPC
-//! - `server::handlers`    — Dispatcher de commandes clientes
-//! - `server::feed`        — Dépilage du flux de sécurité Ring 0
-//! - `server::maintenance` — Planification de scans et maintenance périodique
+//! ## Modular architecture
+//! - `server::protocol`    — IPC envelopes, wire constants, and telemetry
+//! - `server::pipeline`    — NGAV pipeline, ML inference, and automatic containment
+//! - `server::gate`        — Access control and IPC capability verification
+//! - `server::handlers`    — Client command dispatcher
+//! - `server::feed`        — Ring 0 security feed drainage
+//! - `server::maintenance` — Scan scheduling and periodic maintenance
 
 mod server;
 
@@ -29,7 +29,7 @@ use server::*;
 pub extern "C" fn _start() -> ! {
     // ── 0. Initialize all engine sub-modules ────────────────────────────────
     boot_log(b"exo_shield: boot\n");
-    // PID runtime pour exo_cap_check (le kernel exige caller == target).
+    // Runtime PID for exo_cap_check (the kernel requires caller == target).
     let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
     if pid > 0 {
         RUNTIME_PID.store(pid as u32, Ordering::Relaxed);

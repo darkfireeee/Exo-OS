@@ -140,7 +140,7 @@ impl TextField {
         &self.text[s..e]
     }
 
-    /// `Ctrl+A` / Mouse Context Menu "Tout sélectionner"
+    /// `Ctrl+A` / Mouse Context Menu "Select All"
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();
@@ -184,7 +184,7 @@ impl TextField {
         self.dragging = false;
     }
 
-    /// `Ctrl+C` / Mouse "Copier"
+    /// `Ctrl+C` / Mouse "Copy"
     pub fn copy(&self, clip: &mut Clipboard) -> bool {
         if self.has_selection() {
             clip.set_text(self.selected_text());
@@ -197,7 +197,7 @@ impl TextField {
         }
     }
 
-    /// `Ctrl+X` / Mouse "Couper"
+    /// `Ctrl+X` / Mouse "Cut"
     pub fn cut(&mut self, clip: &mut Clipboard) -> bool {
         if !self.has_selection() {
             return false;
@@ -208,7 +208,7 @@ impl TextField {
         true
     }
 
-    /// `Ctrl+V` / Mouse "Coller"
+    /// `Ctrl+V` / Mouse "Paste"
     pub fn paste(&mut self, clip: &Clipboard) -> bool {
         if clip.text.is_empty() {
             return false;
@@ -217,7 +217,7 @@ impl TextField {
         true
     }
 
-    /// `Ctrl+Z` / Mouse "Annuler"
+    /// `Ctrl+Z` / Mouse "Undo"
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
@@ -233,7 +233,7 @@ impl TextField {
         true
     }
 
-    /// `Ctrl+Y` / `Ctrl+Shift+Z` / Mouse "Rétablir"
+    /// `Ctrl+Y` / `Ctrl+Shift+Z` / Mouse "Redo"
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo_stack.pop() else {
             return false;

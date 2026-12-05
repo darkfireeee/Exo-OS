@@ -1,6 +1,6 @@
 #!/bin/bash
-# DIAG #25 : build avec la sonde buddy + boot QEMU normal (sans gdb, pour que la
-# course se déclenche) + extraction des marqueurs <25A>/<25F> (alloc/free de F').
+# DIAG #25: build with buddy probe + normal QEMU boot (no gdb, so the
+# race triggers) + extraction of <25A>/<25F> markers (alloc/free of F').
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 qemu-system-x86 2>/dev/null; sleep 1

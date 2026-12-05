@@ -107,11 +107,11 @@ impl DynamicInfo {
     }
 }
 
-/// Parse la table `PT_DYNAMIC` déjà mappée dans l'espace utilisateur courant.
+/// Parses the `PT_DYNAMIC` table already mapped in the current user address space.
 ///
 /// # Safety
-/// `dynamic_vaddr` doit pointer vers au moins `max_entries` entrées lisibles,
-/// sauf si une entrée `DT_NULL` apparaît avant.
+/// `dynamic_vaddr` must point to at least `max_entries` readable entries,
+/// unless a `DT_NULL` entry appears earlier.
 pub unsafe fn parse_dynamic_table(
     dynamic_vaddr: u64,
     max_entries: usize,

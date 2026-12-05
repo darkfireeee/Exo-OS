@@ -34,7 +34,7 @@ fn default_now_ms() -> u64 {
     0
 }
 
-/// Descripteur d'un service supervisé par `init_server` (PID 1).
+/// Descriptor of a service supervised by `init_server` (PID 1).
 pub struct Service {
     #[allow(dead_code)]
     pub name: &'static str,

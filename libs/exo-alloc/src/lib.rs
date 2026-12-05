@@ -1,17 +1,17 @@
-//! `exo-alloc` — Allocateur mémoire universel Ring 3 Exo-OS (dlmalloc pur Rust).
+//! `exo-alloc` — Exo-OS Ring 3 universal memory allocator (pure-Rust dlmalloc).
 //!
-//! Zéro symbole `libc` (pas de `malloc`, `free`, `sbrk` externes).
-//! Allocation basée à 100% sur les appels système natifs `SYS_MMAP` (9),
-//! `SYS_MPROTECT` (10), `SYS_MUNMAP` (11) et `SYS_MREMAP` (25).
+//! Zero `libc` symbols (no external `malloc`, `free`, or `sbrk`).
+//! Allocation 100% based on native syscalls `SYS_MMAP` (9),
+//! `SYS_MPROTECT` (10), `SYS_MUNMAP` (11), and `SYS_MREMAP` (25).
 //!
-//! Architecture :
-//! - Petites allocations (`<= 2048` octets, alignement `<= 16`) : classes de tailles
-//!   ségréguées (16, 32, 64, 128, 256, 512, 1024, 2048 octets) découpées dans des
-//!   arènes `mmap` de 64 KiB avec listes libres intrusives O(1).
-//! - Allocations moyennes/grandes (`> 2048` octets ou alignement `> 16`) : pages
-//!   directes `SYS_MMAP` / `SYS_MREMAP` / `SYS_MUNMAP`.
-//! - Conforme au contrat formel `PhoenixSafe` (les pages `mmap` survivent à la
-//!   résurrection ExoPhoenix).
+//! Architecture:
+//! - Small allocations (`<= 2048` bytes, alignment `<= 16`): segregated size
+//!   classes (16, 32, 64, 128, 256, 512, 1024, 2048 bytes) carved from
+//!   64 KiB `mmap` arenas with O(1) intrusive free lists.
+//! - Medium/large allocations (`> 2048` bytes or alignment `> 16`): direct
+//!   `SYS_MMAP` / `SYS_MREMAP` / `SYS_MUNMAP` pages.
+//! - Conforms to the formal `PhoenixSafe` contract (`mmap` pages survive
+//!   ExoPhoenix resurrection).
 
 #![no_std]
 
@@ -36,7 +36,7 @@ pub const MREMAP_MAYMOVE: u64 = 1;
 pub use exo_abi::{SYS_MMAP, SYS_MPROTECT, SYS_MREMAP, SYS_MUNMAP};
 
 pub const PAGE_SIZE: usize = 4096;
-const ARENA_SIZE: usize = 16 * PAGE_SIZE; // 64 KiB par arène dlmalloc
+const ARENA_SIZE: usize = 16 * PAGE_SIZE; // 64 KiB per dlmalloc arena
 const NUM_BINS: usize = 8; // 16, 32, 64, 128, 256, 512, 1024, 2048
 const MAX_SMALL_SIZE: usize = 2048;
 
@@ -201,7 +201,7 @@ impl DlmallocState {
             return aligned_cur as *mut u8;
         }
 
-        // Allouer une nouvelle arène de 64 KiB via SYS_MMAP
+        // Allocate a new 64 KiB arena via SYS_MMAP
         let new_arena = unsafe {
             match sys_mmap(
                 0,
@@ -255,8 +255,8 @@ impl Drop for SpinGuard {
     }
 }
 
-/// Allocateur mémoire userland ExoOS universel (dlmalloc pur Rust sur mmap/mremap/munmap).
-/// Zéro dépendance libc, zéro symbole C `malloc`/`free`.
+/// Universal ExoOS userland memory allocator (pure-Rust dlmalloc over mmap/mremap/munmap).
+/// Zero libc dependencies, zero C `malloc`/`free` symbols.
 pub struct ExoAllocator;
 
 impl ExoAllocator {
@@ -374,10 +374,10 @@ impl PhoenixSafe for ExoAllocator {
     }
 }
 
-/// Marqueur de fournisseur de heap pour compatibilité dlmalloc.
+/// Heap provider marker for dlmalloc compatibility.
 pub enum Exo {}
 
-/// Façade pour compatibilité avec le contrat `DlmallocAllocator<Exo>`.
+/// Facade for compatibility with the `DlmallocAllocator<Exo>` contract.
 pub struct DlmallocAllocator<P> {
     start: AtomicUsize,
     end: AtomicUsize,

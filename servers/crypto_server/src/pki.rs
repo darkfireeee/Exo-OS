@@ -1,19 +1,19 @@
-//! # pki — Infrastructure à clé publique (PKI) pour Exo-OS
+//! # pki — Public Key Infrastructure (PKI) for Exo-OS
 //!
-//! Système PKI minimal pour l'authentification inter-serveurs.
-//! Utilise Ed25519 pour les signatures et une hiérarchie de certificats
-//! avec racine intégrée, CA intermédiaire, et certificats feuilles.
+//! Minimal PKI system for inter-server authentication.
+//! Uses Ed25519 for signatures and a certificate hierarchy
+//! with an embedded root, intermediate CA, and leaf certificates.
 //!
-//! ## Hiérarchie
-//! - Root CA : clé intégrée au binaire, signature hors-ligne uniquement
-//! - Intermediate CA : signée par Root, peut signer des certificats feuilles
-//! - Leaf : certificat de service (crypto_server, vfs_server, etc.)
+//! ## Hierarchy
+//! - Root CA: key embedded in the binary, offline signing only
+//! - Intermediate CA: signed by Root, can sign leaf certificates
+//! - Leaf: service certificate (crypto_server, vfs_server, etc.)
 //!
-//! ## Sécurité
+//! ## Security
 //! - Ed25519 signatures (RFC 8032)
-//! - Vérification de chaîne complète
-//! - CRL (Certificate Revocation List) statique
-//! - Expiration basée sur TSC
+//! - Full chain verification
+//! - Static CRL (Certificate Revocation List)
+//! - TSC-based expiration
 
 #![allow(dead_code)]
 
@@ -21,40 +21,40 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Taille d'une clé publique Ed25519 (256 bits).
+/// Size of an Ed25519 public key (256 bits).
 pub const PUBLIC_KEY_SIZE: usize = 32;
 
-/// Taille d'une signature Ed25519 (512 bits).
+/// Size of an Ed25519 signature (512 bits).
 pub const SIGNATURE_SIZE: usize = 64;
 
-/// Taille d'un identifiant de certificat.
+/// Size of a certificate identifier.
 pub const CERT_ID_SIZE: usize = 16;
 
-/// Nombre maximum de certificats dans la chaîne.
+/// Maximum number of certificates in the chain.
 const MAX_CHAIN_DEPTH: usize = 8;
 
-/// Nombre maximum d'entrées dans la CRL.
+/// Maximum number of entries in the CRL.
 const CRL_MAX_ENTRIES: usize = 64;
 
-/// Durée de validité d'un certificat feuille : ~30 jours en cycles TSC (à 3 GHz).
+/// Validity duration of a leaf certificate: ~30 days in TSC cycles (at 3 GHz).
 const LEAF_CERT_LIFETIME_TSC: u64 = 7_776_000_000_000_000;
 
-/// Durée de validité d'un certificat CA intermédiaire : ~1 an.
+/// Validity duration of an intermediate CA certificate: ~1 year.
 const INTERMEDIATE_CERT_LIFETIME_TSC: u64 = 94_608_000_000_000_000;
 
-// ── Types de certificats ─────────────────────────────────────────────────────
+// ── Certificate types ────────────────────────────────────────────────────────
 
-/// Type de certificat.
+/// Certificate type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CertificateType {
-    /// Certificat racine (hors-ligne, jamais utilisé pour signer en ligne).
+    /// Root certificate (offline, never used for online signing).
     Root = 0,
-    /// Certificat CA intermédiaire (peut signer des feuilles).
+    /// Intermediate CA certificate (can sign leaf certificates).
     Intermediate = 1,
-    /// Certificat de service (feuille).
+    /// Service certificate (leaf).
     Leaf = 2,
 }
 
@@ -69,7 +69,7 @@ impl CertificateType {
     }
 }
 
-/// Capabilités d'un certificat (bitmap).
+/// Certificate capabilities (bitmap).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Capabilities(u32);
@@ -103,36 +103,36 @@ impl Capabilities {
     }
 }
 
-// ── Certificat ───────────────────────────────────────────────────────────────
+// ── Certificate ──────────────────────────────────────────────────────────────
 
-/// Certificat PKI.
+/// PKI certificate.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Certificate {
-    /// Identifiant unique du certificat.
+    /// Unique certificate identifier.
     pub cert_id: [u8; CERT_ID_SIZE],
-    /// Identifiant de l'émetteur (0 pour Root).
+    /// Issuer identifier (0 for Root).
     pub issuer_id: [u8; CERT_ID_SIZE],
-    /// Identifiant du sujet.
+    /// Subject identifier.
     pub subject_id: [u8; CERT_ID_SIZE],
-    /// Clé publique du sujet.
+    /// Subject public key.
     pub public_key: [u8; PUBLIC_KEY_SIZE],
-    /// Signature Ed25519 de l'émetteur.
+    /// Issuer Ed25519 signature.
     pub signature: [u8; SIGNATURE_SIZE],
-    /// TSC de début de validité.
+    /// Validity start TSC.
     pub not_before_tsc: u64,
-    /// TSC de fin de validité.
+    /// Validity end TSC.
     pub not_after_tsc: u64,
-    /// Type de certificat.
+    /// Certificate type.
     pub cert_type: u8,
-    /// Capabilités du sujet.
+    /// Subject capabilities.
     pub capabilities: u32,
-    /// Numéro de série.
+    /// Serial number.
     pub serial: u32,
 }
 
 impl Certificate {
-    /// Crée un certificat vide.
+    /// Creates an empty certificate.
     pub const fn empty() -> Self {
         Self {
             cert_id: [0u8; CERT_ID_SIZE],
@@ -149,9 +149,9 @@ impl Certificate {
     }
 }
 
-// ── Chaîne de certificats ────────────────────────────────────────────────────
+// ── Certificate chain ────────────────────────────────────────────────────────
 
-/// Chaîne de certificats (max 8 certificats).
+/// Certificate chain (max 8 certificates).
 #[repr(C)]
 pub struct CertificateChain {
     pub certs: [Certificate; MAX_CHAIN_DEPTH],
@@ -221,7 +221,7 @@ impl<'a> Iterator for CertificateChainIter<'a> {
 
 // ── CRL (Certificate Revocation List) ────────────────────────────────────────
 
-/// Entrée de la liste de révocation.
+/// Revocation list entry.
 #[repr(C)]
 struct CrlEntry {
     serial: u32,
@@ -230,7 +230,7 @@ struct CrlEntry {
     active: u8,
 }
 
-/// Liste de révocation statique.
+/// Static revocation list.
 static CRL: spin::Mutex<[CrlEntry; CRL_MAX_ENTRIES]> = spin::Mutex::new([
     CrlEntry {
         serial: 0,
@@ -620,7 +620,7 @@ static CRL: spin::Mutex<[CrlEntry; CRL_MAX_ENTRIES]> = spin::Mutex::new([
 
 static CRL_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Raison de révocation.
+/// Revocation reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RevocationReason {
@@ -631,7 +631,7 @@ pub enum RevocationReason {
     PrivilegeWithdrawn = 4,
 }
 
-// ── Lecture TSC ──────────────────────────────────────────────────────────────
+// ── TSC reading ──────────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -648,25 +648,25 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-/// Certificat racine auto-signé.
+/// Self-signed root certificate.
 static ROOT_CERTIFICATE: spin::Once<Certificate> = spin::Once::new();
 
-/// Clé privée Root CA — générée par CSPRNG au boot, **jamais exportée** hors du
-/// crypto_server (réside en mémoire isolée du service). Sert à signer les certs
-/// intermédiaires. FIX-SEC-2C-PKI : remplace l'ancienne clé racine `[0u8;32]`
-/// (tout-zéros = reconstructible par quiconque → forge de tout certificat).
+/// Root CA private key — generated by CSPRNG at boot, **never exported** outside
+/// crypto_server (resides in isolated service memory). Used to sign intermediate
+/// certs. FIX-SEC-2C-PKI: replaces the old `[0u8;32]` root key
+/// (all-zeros = reconstructible by anyone → forgery of any certificate).
 static ROOT_PRIVATE_KEY: spin::Once<[u8; 32]> = spin::Once::new();
 
-/// Signe un message avec la clé privée Root CA (intermédiaires). Retourne `None`
-/// si la PKI n'est pas initialisée (clé racine absente).
+/// Signs a message with the Root CA private key (intermediates). Returns `None`
+/// if the PKI is not initialized (root key absent).
 pub fn root_sign(message: &[u8]) -> Option<[u8; SIGNATURE_SIZE]> {
     let key = ROOT_PRIVATE_KEY.get()?;
     Some(sign_data(key, message))
 }
 
-// ── Registre de certificats ──────────────────────────────────────────────────
+// ── Certificate registry ─────────────────────────────────────────────────────
 
-/// Registre de certificats validés (cache).
+/// Validated certificate registry (cache).
 static CERT_REGISTRY: spin::Mutex<[Option<Certificate>; 32]> = spin::Mutex::new([
     None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
     None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
@@ -675,9 +675,9 @@ static CERT_REGISTRY: spin::Mutex<[Option<Certificate>; 32]> = spin::Mutex::new(
 static CERT_REGISTRY_COUNT: AtomicU32 = AtomicU32::new(0);
 static PKI_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-// ── Signature Ed25519 ────────────────────────────────────────────────────────
+// ── Ed25519 signing ──────────────────────────────────────────────────────────
 
-/// Vérification de signature Ed25519 via ed25519-dalek.
+/// Ed25519 signature verification via ed25519-dalek.
 pub fn verify_signature(
     public_key: &[u8; PUBLIC_KEY_SIZE],
     message: &[u8],
@@ -687,14 +687,14 @@ pub fn verify_signature(
         return false;
     };
     let sig = Signature::from_bytes(signature);
-    // FIX-DEEP-CRYPTO : verify_strict — anti clé-faible + anti-malléabilité.
-    // Vérification de chaîne PKI : une malléabilité accepterait deux signatures
-    // distinctes pour un même certificat. Strict obligatoire.
+    // FIX-DEEP-CRYPTO: verify_strict — anti weak-key + anti-malleability.
+    // PKI chain verification: malleability would accept two distinct signatures
+    // for the same certificate. Strict mode is mandatory.
     vk.verify_strict(message, &sig).is_ok()
 }
 
-/// Signe un message avec Ed25519.
-/// Seul le CA intermédiaire peut signer (la clé root n'est jamais en ligne).
+/// Signs a message with Ed25519.
+/// Only the intermediate CA can sign (the root key is never online).
 pub fn sign_data(private_key: &[u8; 32], message: &[u8]) -> [u8; SIGNATURE_SIZE] {
     SigningKey::from_bytes(private_key).sign(message).to_bytes()
 }
@@ -722,21 +722,21 @@ fn certificate_message(cert: &Certificate, out: &mut [u8; 256]) -> usize {
     pos
 }
 
-// ── Vérification de certificat ───────────────────────────────────────────────
+// ── Certificate verification ──────────────────────────────────────────────────
 
-/// Vérifie un certificat individuel :
-/// 1. Vérifie que la signature est valide
-/// 2. Vérifie l'expiration (TSC)
-/// 3. Vérifie que le serial n'est pas dans la CRL
+/// Verifies an individual certificate:
+/// 1. Checks that the signature is valid
+/// 2. Checks expiration (TSC)
+/// 3. Checks that the serial is not in the CRL
 pub fn verify_certificate(cert: &Certificate) -> bool {
     let now = read_tsc();
 
-    // Vérifier l'expiration
+    // Check expiration
     if now < cert.not_before_tsc || now > cert.not_after_tsc {
         return false;
     }
 
-    // Vérifier la CRL
+    // Check CRL
     if is_revoked(cert.serial) {
         return false;
     }
@@ -744,11 +744,11 @@ pub fn verify_certificate(cert: &Certificate) -> bool {
     let mut msg = [0u8; 256];
     let pos = certificate_message(cert, &mut msg);
 
-    // Trouver la clé publique de l'émetteur
+    // Find the issuer's public key
     let issuer_pk = if cert.cert_type == CertificateType::Root as u8 {
         cert.public_key
     } else {
-        // Chercher dans le registre
+        // Search in the registry
         let registry = CERT_REGISTRY.lock();
         let mut found = None;
         for entry in registry.iter() {
@@ -761,36 +761,36 @@ pub fn verify_certificate(cert: &Certificate) -> bool {
         }
         match found {
             Some(pk) => pk,
-            None => return false, // Émetteur inconnu
+            None => return false, // Unknown issuer
         }
     };
 
     verify_signature(&issuer_pk, &msg[..pos], &cert.signature)
 }
 
-/// Valide une chaîne de certificats complète.
-/// Parcourt de la feuille vers la racine, vérifie chaque lien.
+/// Validates a complete certificate chain.
+/// Traverses from leaf to root, verifying each link.
 pub fn validate_chain(chain: &CertificateChain) -> bool {
     if chain.length == 0 {
         return false;
     }
 
-    // Vérifier chaque certificat de la chaîne
+    // Verify each certificate in the chain
     for i in 0..chain.length as usize {
         let cert = &chain.certs[i];
 
-        // Vérifier le certificat individuel
+        // Verify the individual certificate
         if !verify_certificate(cert) {
             return false;
         }
 
-        // Vérifier le lien d'émission (sauf pour la racine)
+        // Verify the issuance link (except for the root)
         if cert.cert_type != CertificateType::Root as u8 {
-            // Trouver le certificat de l'émetteur dans la chaîne
+            // Find the issuer's certificate in the chain
             let mut found_issuer = false;
             for j in 0..chain.length as usize {
                 if j != i && chain.certs[j].subject_id == cert.issuer_id {
-                    // Vérifier que l'émetteur peut signer des certificats
+                    // Verify that the issuer can sign certificates
                     let issuer_caps = Capabilities::new(chain.certs[j].capabilities);
                     if !issuer_caps.has(Capabilities::SIGN_CERTIFICATES) {
                         return false;
@@ -800,7 +800,7 @@ pub fn validate_chain(chain: &CertificateChain) -> bool {
                 }
             }
             if !found_issuer {
-                // L'émetteur pourrait être le certificat racine intégré
+                // The issuer might be the embedded root certificate
                 let mut is_root_issuer = true;
                 for i in 0..CERT_ID_SIZE {
                     if cert.issuer_id[i] != 0 {
@@ -814,14 +814,14 @@ pub fn validate_chain(chain: &CertificateChain) -> bool {
             }
         }
 
-        // Vérifier la hiérarchie : Root > Intermediate > Leaf
+        // Verify the hierarchy: Root > Intermediate > Leaf
         if i > 0 {
             let parent_type = CertificateType::from_u8(chain.certs[i].cert_type);
             let child_type = CertificateType::from_u8(chain.certs[i - 1].cert_type);
             match (parent_type, child_type) {
                 (Some(CertificateType::Root), Some(CertificateType::Intermediate)) => {}
                 (Some(CertificateType::Intermediate), Some(CertificateType::Leaf)) => {}
-                _ => return false, // Hiérarchie invalide
+                _ => return false, // Invalid hierarchy
             }
         }
     }
@@ -829,17 +829,17 @@ pub fn validate_chain(chain: &CertificateChain) -> bool {
     true
 }
 
-// ── Vérification d'expiration ────────────────────────────────────────────────
+// ── Expiration check ───────────────────────────────────────────────────────
 
-/// Vérifie si un certificat est expiré au TSC actuel.
+/// Checks certificate expiration at the current TSC.
 pub fn check_expiry(cert: &Certificate) -> bool {
     let now = read_tsc();
     now >= cert.not_before_tsc && now <= cert.not_after_tsc
 }
 
-// ── Vérification de capabilité ───────────────────────────────────────────────
+// ── Capability check ───────────────────────────────────────────────────────
 
-/// Vérifie si le certificat accorde la capabilité demandée.
+/// Checks whether the certificate grants the requested capability.
 pub fn check_capabilities(cert: &Certificate, required_cap: u32) -> bool {
     let caps = Capabilities::new(cert.capabilities);
     caps.has(required_cap)
@@ -847,23 +847,23 @@ pub fn check_capabilities(cert: &Certificate, required_cap: u32) -> bool {
 
 // ── CRL ──────────────────────────────────────────────────────────────────────
 
-/// Ajoute un serial à la CRL.
+/// Adds a serial number to the CRL.
 pub fn revoke_certificate(serial: u32, reason: RevocationReason) -> bool {
     let mut crl = CRL.lock();
     let count = CRL_COUNT.load(Ordering::Acquire) as usize;
 
-    // Vérifier si déjà révoqué
+    // Check if already revoked
     for i in 0..count.min(CRL_MAX_ENTRIES) {
         if crl[i].active != 0 && crl[i].serial == serial {
-            return false; // Déjà révoqué
+            return false; // Already revoked
         }
     }
 
-    // Chercher un slot libre
+    // Find a free slot
     let slot = if count < CRL_MAX_ENTRIES {
         count
     } else {
-        // Chercher un slot inactif
+        // Find an inactive slot
         let mut found = None;
         for i in 0..CRL_MAX_ENTRIES {
             if crl[i].active == 0 {
@@ -873,7 +873,7 @@ pub fn revoke_certificate(serial: u32, reason: RevocationReason) -> bool {
         }
         match found {
             Some(s) => s,
-            None => return false, // CRL pleine
+            None => return false, // CRL full
         }
     };
 
@@ -885,7 +885,7 @@ pub fn revoke_certificate(serial: u32, reason: RevocationReason) -> bool {
     true
 }
 
-/// Vérifie si un serial est dans la CRL.
+/// Checks whether a serial number is in the CRL.
 pub fn is_revoked(serial: u32) -> bool {
     let crl = CRL.lock();
     let count = CRL_COUNT.load(Ordering::Acquire) as usize;
@@ -897,7 +897,7 @@ pub fn is_revoked(serial: u32) -> bool {
     false
 }
 
-/// Retire un serial de la CRL (dérévocation — rare, usage administratif).
+/// Removes a serial number from the CRL (unrevocation — rare, administrative use).
 pub fn unrevoke_certificate(serial: u32) -> bool {
     let mut crl = CRL.lock();
     let count = CRL_COUNT.load(Ordering::Acquire) as usize;
@@ -911,9 +911,9 @@ pub fn unrevoke_certificate(serial: u32) -> bool {
     false
 }
 
-// ── Enregistrement de certificat ─────────────────────────────────────────────
+// ── Certificate registration ───────────────────────────────────────────────
 
-/// Enregistre un certificat dans le cache local.
+/// Registers a certificate in the local cache.
 pub fn register_certificate(cert: &Certificate) -> bool {
     if !verify_certificate(cert) {
         return false;
@@ -930,7 +930,7 @@ pub fn register_certificate(cert: &Certificate) -> bool {
 
     let count = CERT_REGISTRY_COUNT.load(Ordering::Acquire) as usize;
     if count >= 32 {
-        // Chercher un slot None
+        // Find a None slot
         for entry in registry.iter_mut() {
             if entry.is_none() {
                 *entry = Some(*cert);
@@ -949,30 +949,30 @@ pub fn register_certificate(cert: &Certificate) -> bool {
     false
 }
 
-/// Initialise la PKI : configure le certificat racine.
+/// Initializes the PKI: sets up the root certificate.
 pub fn pki_init() {
     if PKI_INITIALIZED.load(Ordering::Acquire) {
         return;
     }
 
-    // FIX-SEC-2C-PKI : clé privée racine = CSPRNG kernel (jamais [0u8;32]).
-    // Échec d'entropie → on N'INITIALISE PAS la PKI (fail-closed : toute
-    // vérification de cert d'émetteur non-root échouera, plutôt que d'établir
-    // une racine faible).
+    // FIX-SEC-2C-PKI: root private key = kernel CSPRNG (never [0u8;32]).
+    // Entropy failure → do NOT initialize the PKI (fail-closed: all
+    // non-root issuer cert verification will fail, rather than establishing
+    // a weak root).
     let mut root_priv = [0u8; 32];
     if !crate::secure_random(&mut root_priv) {
         return;
     }
     let root_signing_key = SigningKey::from_bytes(&root_priv);
 
-    // Créer le certificat racine auto-signé
+    // Create the self-signed root certificate
     let mut root_cert = Certificate::empty();
-    root_cert.cert_id = [0u8; CERT_ID_SIZE]; // ID zéro = Root
-    root_cert.issuer_id = [0u8; CERT_ID_SIZE]; // Auto-signé
+    root_cert.cert_id = [0u8; CERT_ID_SIZE]; // Zero ID = Root
+    root_cert.issuer_id = [0u8; CERT_ID_SIZE]; // Self-signed
     root_cert.subject_id = [0u8; CERT_ID_SIZE];
     root_cert.public_key = root_signing_key.verifying_key().to_bytes();
     root_cert.not_before_tsc = read_tsc();
-    root_cert.not_after_tsc = root_cert.not_before_tsc + INTERMEDIATE_CERT_LIFETIME_TSC * 12; // ~12 ans
+    root_cert.not_after_tsc = root_cert.not_before_tsc + INTERMEDIATE_CERT_LIFETIME_TSC * 12; // ~12 years
     root_cert.cert_type = CertificateType::Root as u8;
     root_cert.capabilities = Capabilities::SIGN_CERTIFICATES;
     root_cert.serial = 1;
@@ -981,8 +981,8 @@ pub fn pki_init() {
     let msg_len = certificate_message(&root_cert, &mut msg);
     root_cert.signature = sign_data(&root_priv, &msg[..msg_len]);
 
-    // Conserver la clé privée racine (mémoire isolée du service), puis effacer
-    // la copie locale sur la pile.
+    // Store the root private key (isolated service memory), then wipe
+    // the local stack copy.
     ROOT_PRIVATE_KEY.call_once(|| root_priv);
     for b in root_priv.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };

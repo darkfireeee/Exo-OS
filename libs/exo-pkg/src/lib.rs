@@ -1,14 +1,14 @@
-//! # exo-pkg — Format de paquet natif Exo-OS et vérification d'intégrité
+//! # exo-pkg — Exo-OS native package format and integrity verification
 //!
-//! Spécification: docs/Vision v0.2.0/SPEC-EXO-PKG-STRATA.md
+//! Specification: docs/Vision v0.2.0/SPEC-EXO-PKG-STRATA.md
 //!
-//! Les paquets Exo-OS reposent sur une archive signée contenant un manifeste
-//! déclaratif obligatoire (`PackageManifest`) et un ensemble de blobs ExoFS (`ExoAR`).
+//! Exo-OS packages are built on a signed archive containing a mandatory
+//! declarative manifest (`PackageManifest`) and a set of ExoFS blobs (`ExoAR`).
 //!
-//! Invariants respectés :
-//! - Sécurité fail-closed : rejet de tout paquet sans signature valide ou avec manifeste corrompu.
-//! - Règle SRV-04 : délégation des calculs de signature Ed25519 au `crypto_server`.
-//! - SRV-02 : #![no_std] strict, zéro allocation sauvage.
+//! Enforced invariants:
+//! - Fail-closed security: reject any package without a valid signature or with a corrupted manifest.
+//! - RULE SRV-04: delegate Ed25519 signature verification to `crypto_server`.
+//! - SRV-02: strict #![no_std], zero uncontrolled allocations.
 
 #![no_std]
 
@@ -22,11 +22,11 @@ pub use manifest::{
 };
 pub use verify::verify_package_signature;
 
-/// Magic d'en-tête de paquet Exo-OS ("EXOPKG_0" en little-endian)
+/// Exo-OS package header magic ("EXOPKG_0" in little-endian)
 pub const EXOPKG_MAGIC: u64 = 0x305F_474B_504F_5845;
 pub const EXOPKG_VERSION: u16 = 1;
 
-/// Erreurs de gestion des paquets Exo-OS
+/// Exo-OS package management errors
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PkgError {
     InvalidPackageMagic,
@@ -39,7 +39,7 @@ pub enum PkgError {
     CorruptArchive,
 }
 
-/// En-tête binaire d'un paquet natif Exo-OS (128 octets)
+/// Binary header of an Exo-OS native package (128 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PackageHeader {
@@ -69,7 +69,7 @@ impl PackageHeader {
         }
     }
 
-    /// Valide l'en-tête du paquet
+    /// Validates the package header
     pub fn validate(&self) -> Result<(), PkgError> {
         if self.magic != EXOPKG_MAGIC {
             return Err(PkgError::InvalidPackageMagic);

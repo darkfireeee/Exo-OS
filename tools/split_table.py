@@ -10,7 +10,7 @@ def run():
     with open(src_file, "r", encoding="utf-8") as f:
         lines = f.readlines()
 
-    # Index 0-based
+    # 0-based index
     # common:
     # 0..132 (headers, SyscallHandler, SYSCALL_STATS, syscall_table_stat, syscall_stats_for, stat_inc, sys_enosys)
     # + 3857..3884 (checked_u32_sysarg, checked_i32_sysarg, checked_usize_sysarg)
@@ -88,7 +88,7 @@ pub fn checked_usize_sysarg(value: u64) -> Result<usize, i64> {
     with open(os.path.join(out_dir, "common.rs"), "w", encoding="utf-8") as f:
         f.write(common_code)
 
-    # FS: lignes 132..2051 (0-indexed: 132..2051)
+    # FS: lines 132..2051 (0-indexed: 132..2051)
     fs_header = """//! # syscall/table/fs.rs — Handlers pour I/O, descripteurs de fichiers et ExoFS
 
 extern crate alloc;
@@ -106,7 +106,7 @@ use crate::fs::exofs::syscall::sys_exofs_object_set_meta;
     with open(os.path.join(out_dir, "fs.rs"), "w", encoding="utf-8") as f:
         f.write(fs_header + "\n" + fs_body)
 
-    # Memory: lignes 2057..2159
+    # Memory: lines 2057..2159
     mem_header = """//! # syscall/table/memory.rs — Handlers de gestion mémoire (mmap, brk, mprotect, madvise)
 
 use super::common::{checked_i32_sysarg, checked_u32_sysarg, checked_usize_sysarg, stat_inc};
@@ -118,7 +118,7 @@ use core::sync::atomic::Ordering;
     with open(os.path.join(out_dir, "memory.rs"), "w", encoding="utf-8") as f:
         f.write(mem_header + "\n" + mem_body)
 
-    # Process: lignes 2159..2490
+    # Process: lines 2159..2490
     proc_header = """//! # syscall/table/process.rs — Handlers cycle de vie des processus (fork, exec, wait, uid/gid)
 
 use super::common::{checked_i32_sysarg, checked_u32_sysarg, checked_usize_sysarg, stat_inc};
@@ -130,7 +130,7 @@ use crate::syscall::validation::{read_user_typed, write_user_typed};
     with open(os.path.join(out_dir, "process.rs"), "w", encoding="utf-8") as f:
         f.write(proc_header + "\n" + proc_body)
 
-    # Signal: lignes 2490..2549
+    # Signal: lines 2490..2549
     sig_header = """//! # syscall/table/signal.rs — Handlers des signaux POSIX (kill, sigaction, sigaltstack)
 
 use super::common::stat_inc;
@@ -141,7 +141,7 @@ use crate::syscall::numbers::*;
     with open(os.path.join(out_dir, "signal.rs"), "w", encoding="utf-8") as f:
         f.write(sig_header + "\n" + sig_body)
 
-    # Time: lignes 2051..2057 (sys_gettimeofday) + 2549..2754
+    # Time: lines 2051..2057 (sys_gettimeofday) + 2549..2754
     time_header = """//! # syscall/table/time.rs — Handlers temps, horloges, nanosleep et futex
 
 use super::common::{checked_i32_sysarg, checked_u32_sysarg, checked_usize_sysarg, stat_inc};
@@ -155,8 +155,8 @@ use crate::syscall::validation::{read_user_typed, write_user_typed};
     with open(os.path.join(out_dir, "time.rs"), "w", encoding="utf-8") as f:
         f.write(time_header + "\n" + time_gettimeofday + "\n" + time_rest)
 
-    # IPC & Security: lignes 2754..4306
-    # Note: dans ce bloc, supprimer les lignes 3857..3885 (déjà dans common.rs)
+    # IPC & Security: lines 2754..4306
+    # Note: in this block, remove lines 3857..3885 (already in common.rs)
     ipc_header = """//! # syscall/table/ipc.rs — Handlers IPC natifs, Capabilities, ExoCordon, ExoShield et ExoFS natif
 
 extern crate alloc;
@@ -187,7 +187,7 @@ use crate::process::core::registry::PROCESS_REGISTRY;
     with open(os.path.join(out_dir, "ipc.rs"), "w", encoding="utf-8") as f:
         f.write(ipc_header + "\n" + ipc_part1 + "\n" + ipc_part2)
 
-    # Drivers: lignes 4306..5025
+    # Drivers: lines 4306..5025
     drivers_header = """//! # syscall/table/drivers.rs — Handlers des pilotes matériels GI-03 (DMA, PCI, IRQ, MSI, MMIO)
 
 use super::common::{checked_i32_sysarg, checked_u32_sysarg, checked_usize_sysarg, stat_inc};
@@ -208,7 +208,7 @@ use pci_types::PciAddress;
     with open(os.path.join(out_dir, "drivers.rs"), "w", encoding="utf-8") as f:
         f.write(drivers_header + "\n" + drivers_body)
 
-    # mod.rs: index + get_handler (lignes 5025..5267)
+    # mod.rs: index + get_handler (lines 5025..5267)
     mod_header = """//! # syscall/table/mod.rs — Table de dispatch O(1) et orchestration des handlers syscall
 //!
 //! Ce module indexe et expose l'intégralité des handlers de syscalls d'Exo-OS,

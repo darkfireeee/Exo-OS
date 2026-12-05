@@ -1,9 +1,9 @@
-//! Pilote audio muet (Dummy / Sound-Optional Fallback)
+//! Silent audio driver (Dummy / Sound-Optional Fallback)
 //!
-//! Conforme à `SPEC-AUDIO-STRATA.md` §6 :
-//! "Si audio_server est absent ou en erreur, aucun composant ne panique.
-//!  Le système est sound-optional : il fonctionne silencieusement si aucun
-//!  hardware audio n'est détecté."
+//! Compliant with `SPEC-AUDIO-STRATA.md` §6:
+//! "If audio_server is absent or in error, no component panics.
+//!  The system is sound-optional: it operates silently if no
+//!  audio hardware is detected."
 
 use exo_os_drivers::{AudioDevice, AudioError};
 
@@ -17,7 +17,7 @@ impl DummyAudioDevice {
 
 impl AudioDevice for DummyAudioDevice {
     fn play_pcm(&self, _data: &[i16], _rate: u32, _channels: u8) -> Result<(), AudioError> {
-        // Fallback silencieux sans allocation ni erreur
+        // Silent fallback with no allocation and no error
         Ok(())
     }
 

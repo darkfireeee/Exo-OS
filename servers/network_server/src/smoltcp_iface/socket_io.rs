@@ -334,6 +334,6 @@ impl SmoltcpIface {
         _sockets: &mut SocketSet<'static>,
         _snapshot: &SocketSnapshot,
     ) {
-        // Le bind ICMP est effectué dans send_socket_data avec l'identifiant exact de l'en-tête ICMP.
+        // ICMP binding is performed in send_socket_data with the exact ICMP header identifier.
     }
 }

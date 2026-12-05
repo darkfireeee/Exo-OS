@@ -1,5 +1,5 @@
-//! `exo-libc` — Implémentation locale de la Platform Abstraction Layer (`Pal for ExoOs`)
-//! et primitives stdio / errno sans dépendance `relibc` externe (`LIB-09` / `O-10`).
+//! `exo-libc` — Local implementation of the Platform Abstraction Layer (`Pal for ExoOs`)
+//! and stdio / errno primitives without an external `relibc` dependency (`LIB-09` / `O-10`).
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -15,7 +15,7 @@ use exo_rt::ExoTcb;
 static EARLY_ERRNO: AtomicI32 = AtomicI32::new(0);
 static STDIO_FLUSH_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Retourne le pointeur vers le `errno` du thread courant (`%fs:0x34`).
+/// Returns the pointer to the current thread's `errno` (`%fs:0x34`).
 #[inline]
 pub fn errno_location() -> *mut i32 {
     let ptr = unsafe { ExoTcb::errno_ptr() };
@@ -26,7 +26,7 @@ pub fn errno_location() -> *mut i32 {
     }
 }
 
-/// Lit le `errno` courant (par thread via TCB `%fs:0x34`).
+/// Reads the current `errno` (per-thread via TCB `%fs:0x34`).
 #[inline]
 pub fn errno() -> i32 {
     let ptr = unsafe { ExoTcb::errno_ptr() };
@@ -37,7 +37,7 @@ pub fn errno() -> i32 {
     }
 }
 
-/// Met à jour le `errno` courant (par thread via TCB `%fs:0x34`).
+/// Updates the current `errno` (per-thread via TCB `%fs:0x34`).
 #[inline]
 pub fn set_errno(err: i32) {
     let ptr = unsafe { ExoTcb::errno_ptr() };
@@ -48,13 +48,13 @@ pub fn set_errno(err: i32) {
     }
 }
 
-/// Enregistre un hook de vidage des tampons stdio utilisateur (utilisé par `std::io::stdout`).
+/// Registers a user stdio buffer flush hook (used by `std::io::stdout`).
 #[inline]
 pub fn register_stdio_flush_hook(hook: fn()) {
     STDIO_FLUSH_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Vide tous les tampons stdio avant `fork()` ou `exit()` (`RÈGLE PROC-04`).
+/// Flushes all stdio buffers before `fork()` or `exit()` (`RULE PROC-04`).
 #[inline]
 pub fn fflush_all() {
     let hook_addr = STDIO_FLUSH_HOOK.load(Ordering::Acquire);

@@ -1,8 +1,8 @@
 // drivers/fs/src/fat32/alloc.rs
 //
-// FAT32 — Logique d'allocation  (exo-os-driver-fs)
-// RÈGLE FS-FAT32-05 : Les fonctions de cette couche indiquent QUELLE FAT écrire.
-//   L'I/O réelle doit écrire sur FAT1 ET FAT2 (appeler deux fois write_entry_to_buf).
+// FAT32 — Allocation logic  (exo-os-driver-fs)
+// RULE FS-FAT32-05: Functions in this layer indicate WHICH FAT to write.
+//   Actual I/O must write to both FAT1 AND FAT2 (call write_entry_to_buf twice).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use super::bpb::ParsedBpb;
@@ -10,15 +10,15 @@ use super::fat_table::is_free;
 
 static LAST_ALLOC_HINT: AtomicU32 = AtomicU32::new(2);
 
-/// Réinitialise le hint d'allocation (appeler à l'unmount).
+/// Resets the allocation hint (call on unmount).
 pub fn alloc_reset_hint() {
     LAST_ALLOC_HINT.store(2, Ordering::Relaxed);
 }
 
-/// Cherche le prochain cluster libre dans un tampon d'entrées FAT.
-/// `fat_entries` : tranche d'u32 représentant les entrées FAT (déjà masquées).
-/// `bpb` : BPB parsé (pour connaître cluster_count).
-/// Retourne le numéro du cluster libre, ou None si plus d'espace.
+/// Searches for the next free cluster in a FAT entry buffer.
+/// `fat_entries`: u32 slice representing FAT entries (already masked).
+/// `bpb`: parsed BPB (to know cluster_count).
+/// Returns the free cluster number, or None if no space remains.
 pub fn find_free_cluster(fat_entries: &[u32], bpb: &ParsedBpb) -> Option<u32> {
     let total = bpb.cluster_count as usize;
     let max_cluster = (total + 2).min(fat_entries.len());

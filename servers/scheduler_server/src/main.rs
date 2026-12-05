@@ -1,12 +1,12 @@
 #![no_std]
 #![no_main]
 
-//! # scheduler_server — politique scheduling Ring 1
+//! # scheduler_server — Ring 1 scheduling policy
 //!
-//! Ce serveur maintient l’état de politique demandé par les processus Ring 3 :
-//! - priorités / nice / classes de scheduling ;
-//! - budgets temps réel bornés ;
-//! - affinité CPU et métriques de yield.
+//! This server maintains the policy state requested by Ring 3 processes:
+//! - priorities / nice / scheduling classes;
+//! - bounded real-time budgets;
+//! - CPU affinity and yield metrics.
 
 
 use spin::Mutex;
@@ -485,7 +485,7 @@ fn dispatch(request: &SchedulerRequest) -> SchedulerReply {
 exo_syscall_abi::ring1_panic_exit_handler!(b"");
 
 fn apply_kernel_priority(tid: u32, nice: i8) -> Result<(), i64> {
-    // SAFETY: ABI POSIX standard `setpriority(PRIO_PROCESS=0, tid, nice)`.
+    // SAFETY: standard POSIX ABI `setpriority(PRIO_PROCESS=0, tid, nice)`.
     let rc = unsafe {
         exo_syscall_abi::syscall3(
             exo_syscall_abi::SYS_SETPRIORITY,
@@ -522,7 +522,7 @@ fn apply_kernel_policy(tid: u32, class: SchedulingClass, nice: i8) -> Result<(),
 
 fn apply_kernel_affinity(tid: u32, affinity_mask: u64) -> Result<(), i64> {
     let mask = affinity_mask;
-    // SAFETY: pointeur vers une valeur locale immuable valide pendant l’appel.
+    // SAFETY: pointer to an immutable local value valid for the duration of the call.
     let rc = unsafe {
         exo_syscall_abi::syscall3(
             exo_syscall_abi::SYS_SCHED_SETAFFINITY,

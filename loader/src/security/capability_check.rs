@@ -1,27 +1,27 @@
 // loader/src/security/capability_check.rs
 //
-// FIX-APP-09 (Security_Application_Audit §GAP-09) : remplace le stub 4 lignes
-// par une vérification réelle de la signature de module via detect_signature_note().
+// FIX-APP-09 (Security_Application_Audit §GAP-09): replaces the 4-line stub
+// with real module signature verification via detect_signature_note().
 //
-// En v0.2.0, le loader détecte la présence d'une note EXOSIG dans le binaire.
-// Un binaire non signé peut encore s'exécuter (flag ALLOW_UNSIGNED) mais génère
-// un log d'avertissement via le port de debug 0xE9.
-// En production, set LOADER_REQUIRE_SIGNATURE=1 dans exo-boot.cfg pour bloquer.
+// In v0.2.0, the loader detects the presence of an EXOSIG note in the binary.
+// An unsigned binary can still execute (ALLOW_UNSIGNED flag) but emits
+// a warning log via debug port 0xE9.
+// In production, set LOADER_REQUIRE_SIGNATURE=1 in exo-boot.cfg to block it.
 
 use super::verify_signature::{detect_signature_note, SignatureState};
 
 pub const CAP_EXEC: u64 = 1 << 0;
-pub const CAP_EXEC_SIGNED: u64 = 1 << 1; // binaire avec signature Ed25519 valide
-pub const CAP_EXEC_UNSIGNED: u64 = 1 << 2; // binaire autorisé sans signature (dev only)
+pub const CAP_EXEC_SIGNED: u64 = 1 << 1; // binary with valid Ed25519 signature
+pub const CAP_EXEC_UNSIGNED: u64 = 1 << 2; // binary allowed without signature (dev only)
 
-/// Résultat de la vérification d'exécution.
+/// Execution verification result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecCheckResult {
-    /// Binaire signé — exécution autorisée.
+    /// Signed binary — execution allowed.
     SignedOk,
-    /// Binaire non signé — autorisé en mode dev (avertissement émis).
+    /// Unsigned binary — allowed in dev mode (warning emitted).
     UnsignedAllowed,
-    /// Exécution refusée (mode production strict).
+    /// Execution denied (strict production mode).
     Denied,
 }
 
@@ -45,12 +45,12 @@ fn loader_log_byte(b: u8) {
     let _ = b;
 }
 
-/// Vérifie si un binaire ELF peut être exécuté.
+/// Checks whether an ELF binary can be executed.
 ///
-/// FIX-16: vérifie cryptographiquement la signature Ed25519 + BLAKE3 de la note EXOSIG.
+/// FIX-16: cryptographically verifies the Ed25519 + BLAKE3 signature of the EXOSIG note.
 /// - `SignatureState::Valid`   -> `SignedOk`
-/// - `SignatureState::Invalid` -> TOUJOURS `Denied` (même en mode dev : falsification détectée)
-/// - `SignatureState::Unsigned` -> `Denied` si `require_signature`, sinon `UnsignedAllowed`
+/// - `SignatureState::Invalid` -> ALWAYS `Denied` (even in dev mode: tampering detected)
+/// - `SignatureState::Unsigned` -> `Denied` if `require_signature`, otherwise `UnsignedAllowed`
 pub fn check_exec_permission(image: &[u8], require_signature: bool) -> ExecCheckResult {
     match detect_signature_note(image) {
         SignatureState::Valid => ExecCheckResult::SignedOk,
@@ -70,7 +70,7 @@ pub fn check_exec_permission(image: &[u8], require_signature: bool) -> ExecCheck
     }
 }
 
-/// Compatibilité avec l'ancienne API (utilisée par le linker ELF du loader).
+/// Compatibility with the legacy API (used by the loader's ELF linker).
 #[inline(always)]
 pub fn may_exec(mask: u64) -> bool {
     mask & CAP_EXEC != 0

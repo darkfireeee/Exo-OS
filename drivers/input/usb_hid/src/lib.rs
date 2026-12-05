@@ -1,15 +1,15 @@
-//! # exo-usb-hid - Decodeur HID Boot Protocol USB (Clavier et Souris) pour Exo-OS
+//! # exo-usb-hid - USB HID Boot Protocol Decoder (Keyboard and Mouse) for Exo-OS
 //!
-//! Specification USB Device Class Definition for Human Interface Devices (HID) v1.11.
-//! Decode les trames d'entree brutes et genere des structures InputEventWire
-//! transmises a input_server via INPUT_MSG_PUSH.
+//! USB Device Class Definition for Human Interface Devices (HID) v1.11 specification.
+//! Decodes raw input frames and generates InputEventWire structures
+//! sent to input_server via INPUT_MSG_PUSH.
 
 #![no_std]
 
-// Pas de dependance superflue
+// No unnecessary dependencies
 use exo_syscall_abi as syscall;
 
-// -- Modificateurs USB HID ----------------------------------------------------
+// -- USB HID Modifiers --------------------------------------------------------
 pub const HID_MOD_LCTRL: u8  = 1 << 0;
 pub const HID_MOD_LSHIFT: u8 = 1 << 1;
 pub const HID_MOD_LALT: u8   = 1 << 2;
@@ -19,7 +19,7 @@ pub const HID_MOD_RSHIFT: u8 = 1 << 5;
 pub const HID_MOD_RALT: u8   = 1 << 6;
 pub const HID_MOD_RMETA: u8  = 1 << 7;
 
-/// Decodeur pour clavier USB HID Boot Protocol (rapport de 8 octets)
+/// Decoder for USB HID Boot Protocol keyboard (8-byte report)
 pub struct UsbHidKeyboard {
     prev_report: [u8; 8],
 }
@@ -31,12 +31,12 @@ impl UsbHidKeyboard {
         }
     }
 
-    /// Analyse un rapport HID de 8 octets :
-    /// - byte 0 : modificateurs (Ctrl, Shift, Alt, Meta)
-    /// - byte 1 : reserve (0)
-    /// - bytes 2..8 : jusqu'a 6 touches actives simultanees (keycodes USB)
+    /// Parses an 8-byte HID report:
+    /// - byte 0: modifiers (Ctrl, Shift, Alt, Meta)
+    /// - byte 1: reserved (0)
+    /// - bytes 2..8: up to 6 simultaneously active keys (USB keycodes)
     ///
-    /// Invoque callback pour chaque touche pressee ou relachee.
+    /// Invokes callback for each pressed or released key.
     pub fn process_report<F>(&mut self, report: &[u8; 8], mut callback: F)
     where
         F: FnMut(syscall::InputEventWire),
@@ -53,7 +53,7 @@ impl UsbHidKeyboard {
         if alt   { mod_bits |= syscall::INPUT_MOD_ALT;   }
         if meta  { mod_bits |= syscall::INPUT_MOD_META;  }
 
-        // 1. Detecter les touches relachees (presentes dans prev, absentes du courant)
+        // 1. Detect released keys (present in prev, absent from current)
         for &prev_key in &self.prev_report[2..8] {
             if prev_key != 0 && !report[2..8].contains(&prev_key) {
                 let ascii = hid_to_ascii(prev_key, shift);
@@ -69,7 +69,7 @@ impl UsbHidKeyboard {
             }
         }
 
-        // 2. Detecter les nouvelles touches pressees (presentes dans courant, absentes de prev)
+        // 2. Detect newly pressed keys (present in current, absent from prev)
         for &curr_key in &report[2..8] {
             if curr_key != 0 && !self.prev_report[2..8].contains(&curr_key) {
                 let ascii = hid_to_ascii(curr_key, shift);
@@ -89,7 +89,7 @@ impl UsbHidKeyboard {
     }
 }
 
-/// Decodeur pour souris USB HID Boot Protocol (rapport de 3 ou 4 octets)
+/// Decoder for USB HID Boot Protocol mouse (3- or 4-byte report)
 pub struct UsbHidMouse {
     prev_buttons: u8,
 }
@@ -99,11 +99,11 @@ impl UsbHidMouse {
         Self { prev_buttons: 0 }
     }
 
-    /// Analyse un rapport souris :
-    /// - byte 0 : boutons (bit 0 = gauche, bit 1 = droite, bit 2 = milieu)
-    /// - byte 1 : deplacement X signe (i8)
-    /// - byte 2 : deplacement Y signe (i8)
-    /// - byte 3 (optionnel) : molette defilement (i8)
+    /// Parses a mouse report:
+    /// - byte 0: buttons (bit 0 = left, bit 1 = right, bit 2 = middle)
+    /// - byte 1: signed X displacement (i8)
+    /// - byte 2: signed Y displacement (i8)
+    /// - byte 3 (optional): scroll wheel (i8)
     pub fn process_report<F>(&mut self, report: &[u8], mut callback: F)
     where
         F: FnMut(syscall::InputEventWire),
@@ -116,14 +116,14 @@ impl UsbHidMouse {
         let dx = report[1] as i8;
         let dy = report[2] as i8;
 
-        // Bouton gauche
+        // Left button
         let left_pressed = (buttons & 1) != 0;
         let prev_left = (self.prev_buttons & 1) != 0;
         if left_pressed != prev_left {
             callback(syscall::InputEventWire {
                 device: syscall::INPUT_DEVICE_MOUSE,
                 state: if left_pressed { syscall::INPUT_KEY_PRESSED } else { syscall::INPUT_KEY_RELEASED },
-                code: 1, // Bouton 1 (Gauche)
+                code: 1, // Button 1 (Left)
                 value: if left_pressed { 1 } else { 0 },
                 ascii: 0,
                 modifiers: 0,
@@ -131,12 +131,12 @@ impl UsbHidMouse {
             });
         }
 
-        // Deplacement souris
+        // Mouse movement
         if dx != 0 || dy != 0 {
             callback(syscall::InputEventWire {
                 device: syscall::INPUT_DEVICE_MOUSE,
                 state: syscall::INPUT_KEY_PRESSED,
-                code: 0, // Mouvement
+                code: 0, // Movement
                 value: dx as i16,
                 ascii: dy as u8,
                 modifiers: 0,
@@ -148,7 +148,7 @@ impl UsbHidMouse {
     }
 }
 
-/// Envoie une structure InputEventWire a input_server via INPUT_MSG_PUSH.
+/// Sends an InputEventWire structure to input_server via INPUT_MSG_PUSH.
 pub fn push_input_event(event: syscall::InputEventWire) {
     let req = syscall::InputRequest {
         sender_pid: 0,
@@ -169,15 +169,15 @@ pub fn push_input_event(event: syscall::InputEventWire) {
     }
 }
 
-/// Conversion d'un usage code USB HID vers son caractere ASCII standard.
+/// Converts a USB HID usage code to its standard ASCII character.
 pub fn hid_to_ascii(usage: u8, shift: bool) -> u8 {
     match usage {
-        // Lettres a-z / A-Z
+        // Letters a-z / A-Z
         0x04..=0x1D => {
             let base = if shift { b'A' } else { b'a' };
             base + (usage - 0x04)
         }
-        // Chiffres 1-9
+        // Digits 1-9
         0x1E..=0x26 => {
             if shift {
                 match usage {
@@ -196,13 +196,13 @@ pub fn hid_to_ascii(usage: u8, shift: bool) -> u8 {
                 b'1' + (usage - 0x1E)
             }
         }
-        // Chiffre 0
+        // Digit 0
         0x27 => if shift { b')' } else { b'0' },
-        0x28 => b'\n',   // Entree
-        0x29 => 27,      // Echap
-        0x2A => 0x08,    // Retour arriere
-        0x2B => b'\t',   // Tabulation
-        0x2C => b' ',    // Espace
+        0x28 => b'\n',   // Enter
+        0x29 => 27,      // Escape
+        0x2A => 0x08,    // Backspace
+        0x2B => b'\t',   // Tab
+        0x2C => b' ',    // Space
         0x2D => if shift { b'_' } else { b'-' },
         0x2E => if shift { b'+' } else { b'=' },
         0x2F => if shift { b'{' } else { b'[' },

@@ -1,13 +1,12 @@
 //! NVMe controller register layout (NVM Express base spec 1.4, §3.1).
 //!
-//! Toutes les fonctions ici sont du **calcul de bits pur** (offsets, champs de
-//! CAP/CC/CSTS, formule de doorbell). Aucun effet de bord → entièrement
-//! testable unitairement, ce qui ferme la classe de bugs « décodage de registre
-//! erroné » (offset/largeur de champ faux) qui est une source fréquente de CVE
-//! dans les drivers de bas niveau.
+//! All functions here are **pure bit arithmetic** (offsets, CAP/CC/CSTS fields,
+//! doorbell formula). No side effects → fully unit-testable, which closes the
+//! "incorrect register decoding" bug class (wrong field offset/width) that is a
+//! frequent source of CVEs in low-level drivers.
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Offsets des registres contrôleur (dans le BAR0 MMIO)
+// Controller register offsets (within BAR0 MMIO)
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const REG_CAP: usize = 0x00; // Controller Capabilities (64-bit)
@@ -31,31 +30,31 @@ pub fn cap_mqes(cap: u64) -> u32 {
     (cap & 0xFFFF) as u32
 }
 
-/// Capacité max de file = MQES + 1 entrées (champ 0-based).
+/// Maximum queue capacity = MQES + 1 entries (0-based field).
 #[inline]
 pub fn cap_max_queue_entries(cap: u64) -> u32 {
     cap_mqes(cap).saturating_add(1)
 }
 
-/// DSTRD (Doorbell Stride), bits 35:32. Stride = 4 << DSTRD octets.
+/// DSTRD (Doorbell Stride), bits 35:32. Stride = 4 << DSTRD bytes.
 #[inline]
 pub fn cap_dstrd(cap: u64) -> u32 {
     ((cap >> 32) & 0xF) as u32
 }
 
-/// Stride de doorbell en octets = 4 << DSTRD.
+/// Doorbell stride in bytes = 4 << DSTRD.
 #[inline]
 pub fn cap_doorbell_stride(cap: u64) -> usize {
     4usize << cap_dstrd(cap)
 }
 
-/// TO (Timeout), bits 31:24 — en unités de 500 ms (worst-case CSTS.RDY).
+/// TO (Timeout), bits 31:24 — in 500 ms units (worst-case CSTS.RDY).
 #[inline]
 pub fn cap_timeout_500ms_units(cap: u64) -> u32 {
     ((cap >> 24) & 0xFF) as u32
 }
 
-/// MPSMIN (Memory Page Size Minimum), bits 51:48. Taille = 2^(12 + MPSMIN).
+/// MPSMIN (Memory Page Size Minimum), bits 51:48. Size = 2^(12 + MPSMIN).
 #[inline]
 pub fn cap_mpsmin_shift(cap: u64) -> u32 {
     12 + ((cap >> 48) & 0xF) as u32
@@ -67,21 +66,21 @@ pub fn cap_mpsmin_shift(cap: u64) -> u32 {
 
 pub const CC_EN: u32 = 1 << 0;
 
-/// Construit une valeur CC : EN + CSS=0 (NVM cmd set) + MPS + AMS=0 (RR) +
-/// IOSQES=6 (2^6=64 octets) + IOCQES=4 (2^4=16 octets).
+/// Builds a CC value: EN + CSS=0 (NVM cmd set) + MPS + AMS=0 (RR) +
+/// IOSQES=6 (2^6=64 bytes) + IOCQES=4 (2^4=16 bytes).
 ///
-/// `mps` = log2(page_size) - 12 (doit être >= CAP.MPSMIN).
+/// `mps` = log2(page_size) - 12 (must be >= CAP.MPSMIN).
 #[inline]
 pub fn cc_value(enable: bool, mps: u32) -> u32 {
     let mut cc = 0u32;
     if enable {
         cc |= CC_EN;
     }
-    // CSS (bits 6:4) = 0 : NVM command set.
+    // CSS (bits 6:4) = 0: NVM command set.
     cc |= (mps & 0xF) << 7; // MPS bits 10:7
-    // AMS (bits 13:11) = 0 : round-robin.
-    cc |= 6 << 16; // IOSQES bits 19:16 = 6  (entrée SQ = 64 octets)
-    cc |= 4 << 20; // IOCQES bits 23:20 = 4  (entrée CQ = 16 octets)
+    // AMS (bits 13:11) = 0: round-robin.
+    cc |= 6 << 16; // IOSQES bits 19:16 = 6  (SQ entry = 64 bytes)
+    cc |= 4 << 20; // IOCQES bits 23:20 = 4  (CQ entry = 16 bytes)
     cc
 }
 
@@ -107,7 +106,7 @@ pub fn csts_fatal(csts: u32) -> bool {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// AQA = ASQS (bits 11:0, 0-based) | ACQS (bits 27:16, 0-based).
-/// `entries` = nombre d'entrées de file (≥ 2, ≤ 4096).
+/// `entries` = number of queue entries (≥ 2, ≤ 4096).
 #[inline]
 pub fn aqa_value(sq_entries: u32, cq_entries: u32) -> u32 {
     let asqs = sq_entries.saturating_sub(1) & 0xFFF;
@@ -119,14 +118,14 @@ pub fn aqa_value(sq_entries: u32, cq_entries: u32) -> u32 {
 // Doorbells (NVMe base spec §3.1.24/25)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Offset du Submission Queue `qid` Tail Doorbell.
+/// Offset of the Submission Queue `qid` Tail Doorbell.
 /// `1000h + (2 * qid) * stride`.
 #[inline]
 pub fn sq_tail_doorbell(qid: u32, stride: usize) -> usize {
     REG_DOORBELL_BASE + (2 * qid as usize) * stride
 }
 
-/// Offset du Completion Queue `qid` Head Doorbell.
+/// Offset of the Completion Queue `qid` Head Doorbell.
 /// `1000h + (2 * qid + 1) * stride`.
 #[inline]
 pub fn cq_head_doorbell(qid: u32, stride: usize) -> usize {
@@ -161,7 +160,7 @@ mod tests {
 
     #[test]
     fn cap_fields_decode() {
-        // MQES=63 (64 entrées), DSTRD=0, TO=20 (10s), MPSMIN=0 (4KiB).
+        // MQES=63 (64 entries), DSTRD=0, TO=20 (10s), MPSMIN=0 (4KiB).
         let cap: u64 = 63 | (20u64 << 24);
         assert_eq!(cap_mqes(cap), 63);
         assert_eq!(cap_max_queue_entries(cap), 64);

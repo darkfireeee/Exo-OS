@@ -27,7 +27,7 @@ struct PersistentSocketStorage {
     initialized: UnsafeCell<bool>,
 }
 
-// SAFETY: network_server sérialise l'accès à SmoltcpIface sous NETWORK_SERVICE.
+// SAFETY: network_server serializes access to SmoltcpIface under NETWORK_SERVICE.
 unsafe impl Sync for PersistentSocketStorage {}
 
 static SOCKET_STORAGE: PersistentSocketStorage = PersistentSocketStorage {
@@ -58,7 +58,7 @@ struct IcmpBuffers {
     tx_payload: UnsafeCell<[[u8; ICMP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
 }
 
-// SAFETY: les buffers sont uniquement empruntés sous le mutex du service réseau.
+// SAFETY: buffers are only borrowed under the network service mutex.
 unsafe impl Sync for TcpBuffers {}
 unsafe impl Sync for UdpBuffers {}
 unsafe impl Sync for IcmpBuffers {}
@@ -96,7 +96,7 @@ static ICMP_BUFFERS: IcmpBuffers = IcmpBuffers {
 
 
 pub(super) fn socket_set() -> SocketSet<'static> {
-    // SAFETY: un seul thread de service utilise ce stockage, sous le mutex global.
+    // SAFETY: a single service thread uses this storage under the global mutex.
     unsafe {
         let slots = &mut *SOCKET_STORAGE.slots.get();
         if !*SOCKET_STORAGE.initialized.get() {
@@ -172,7 +172,7 @@ pub(super) fn ip_address_to_v4(addr: IpAddress) -> Option<u32> {
 }
 
 pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {
-    // SAFETY: chaque slot est alloué une seule fois tant que le socket est actif.
+    // SAFETY: each slot is allocated only once while the socket is active.
     unsafe {
         let rx: &'static mut [u8; TCP_BUFFER_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
         let tx: &'static mut [u8; TCP_BUFFER_SIZE] = &mut (*TCP_BUFFERS.tx.get())[slot];
@@ -184,7 +184,7 @@ pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {
 }
 
 pub(super) fn make_udp_socket(slot: usize) -> udp::Socket<'static> {
-    // SAFETY: chaque slot est alloué une seule fois tant que le socket est actif.
+    // SAFETY: each slot is allocated only once while the socket is active.
     unsafe {
         let rx_meta_slots = &mut (*UDP_BUFFERS.rx_meta.get())[slot];
         let tx_meta_slots = &mut (*UDP_BUFFERS.tx_meta.get())[slot];
@@ -212,7 +212,7 @@ pub(super) fn make_udp_socket(slot: usize) -> udp::Socket<'static> {
 }
 
 pub(super) fn make_icmp_socket(slot: usize) -> icmp::Socket<'static> {
-    // SAFETY: chaque slot est alloué une seule fois tant que le socket est actif.
+    // SAFETY: each slot is allocated only once while the socket is active.
     unsafe {
         let rx_meta: &'static mut [icmp::PacketMetadata; ICMP_PACKET_METADATA_LEN] =
             &mut (*ICMP_BUFFERS.rx_meta.get())[slot];

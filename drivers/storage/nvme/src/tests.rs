@@ -1,10 +1,10 @@
-//! Test d'intégration : un **contrôleur NVMe simulé** en mémoire valide le
-//! chemin complet du driver (reset → enable → create I/O queues → identify →
-//! read/write/flush). Prouve que `submit_and_poll`, la séquence d'init, le phase
-//! tag et l'encodage de commande fonctionnent ensemble — pas seulement isolément.
+//! Integration test: an in-memory **simulated NVMe controller** validates the
+//! full driver path (reset → enable → create I/O queues → identify →
+//! read/write/flush). Proves that `submit_and_poll`, the init sequence, phase
+//! tag, and command encoding work together — not just in isolation.
 //!
-//! Le mock pose `phys == virt` (un seul espace d'adressage en test) : il
-//! interprète les adresses physiques des files/PRP comme des pointeurs.
+//! The mock assumes `phys == virt` (single address space in tests): it
+//! interprets physical queue/PRP addresses directly as pointers.
 
 extern crate std;
 
@@ -15,13 +15,13 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 const MOCK_LBA_SIZE: u32 = 512;
-const MOCK_BLOCKS: u64 = 64; // 64 blocs ExoFS de 4096 o
+const MOCK_BLOCKS: u64 = 64; // 64 ExoFS blocks of 4096 bytes
 const MOCK_DISK_BYTES: usize = (MOCK_BLOCKS as usize) * EXOFS_BLOCK_SIZE;
 
 struct QueueDesc {
     base: u64,
     size: u16,
-    head: u16, // côté contrôleur (SQ : prochaine à traiter ; CQ : prochain slot à écrire)
+    head: u16, // controller side (SQ: next entry to process; CQ: next slot to write)
     phase: bool,
 }
 
@@ -67,13 +67,13 @@ impl Drop for MockNvme {
     fn drop(&mut self) {
         let inner = self.inner.borrow();
         for &(_, ptr, layout) in inner.allocs.iter() {
-            // SAFETY: chaque (ptr, layout) provient de dma_alloc ci-dessous.
+            // SAFETY: each (ptr, layout) came from dma_alloc below.
             unsafe { dealloc(ptr, layout) };
         }
     }
 }
 
-// ── Lecture/écriture mémoire « device » via phys==virt ──────────────────────
+// ── "Device" memory reads/writes via phys==virt ─────────────────────────────
 
 #[allow(dead_code)]
 unsafe fn rd32(phys: u64, dword_index: usize) -> u32 {
@@ -91,13 +91,13 @@ unsafe fn write_cqe(cq_base: u64, slot: u16, sq_head: u16, sqid: u16, cid: u16, 
     core::ptr::write_volatile(p, 0); // DW0 result
     core::ptr::write_volatile(p.add(1), 0); // DW1
     core::ptr::write_volatile(p.add(2), (sq_head as u32) | ((sqid as u32) << 16));
-    let dw3 = (cid as u32) | ((phase as u32) << 16); // status 0 = succès
+    let dw3 = (cid as u32) | ((phase as u32) << 16); // status 0 = success
     core::ptr::write_volatile(p.add(3), dw3);
 }
 
 impl MockInner {
     fn post_completion(cq: &mut QueueDesc, sq_head: u16, sqid: u16, cid: u16) {
-        // SAFETY: cq.base est une page DMA allouée ; slot < size.
+        // SAFETY: cq.base is an allocated DMA page; slot < size.
         unsafe { write_cqe(cq.base, cq.head, sq_head, sqid, cid, cq.phase) };
         cq.head += 1;
         if cq.head >= cq.size {
@@ -116,7 +116,7 @@ impl MockInner {
             if head == new_tail {
                 break;
             }
-            // SAFETY: head < size ; SQ allouée.
+            // SAFETY: head < size; SQ is allocated.
             let sqe = unsafe { read_sqe(sq_base, head) };
             let opcode = sqe.opcode();
             let cid = sqe.cid();
@@ -124,19 +124,19 @@ impl MockInner {
                 admin::IDENTIFY => {
                     let prp1 = (sqe.dword[6] as u64) | ((sqe.dword[7] as u64) << 32);
                     let cns_v = sqe.dword[10] & 0xFF;
-                    // SAFETY: prp1 = buffer DMA de 4096 o.
+                    // SAFETY: prp1 = 4096-byte DMA buffer.
                     unsafe {
                         let buf = prp1 as *mut u8;
                         core::ptr::write_bytes(buf, 0, 4096);
                         if cns_v == cns::NAMESPACE {
-                            // NSZE (octets 0-7) = capacité en LBA.
+                            // NSZE (bytes 0-7) = capacity in LBAs.
                             let nsze = (MOCK_DISK_BYTES as u64) / (MOCK_LBA_SIZE as u64);
                             for (i, b) in nsze.to_le_bytes().iter().enumerate() {
                                 core::ptr::write_volatile(buf.add(i), *b);
                             }
-                            // FLBAS (octet 26) = 0 → format 0.
+                            // FLBAS (byte 26) = 0 → format 0.
                             core::ptr::write_volatile(buf.add(26), 0);
-                            // LBAF0 (octet 128) : LBADS (bits 23:16) = log2(512)=9.
+                            // LBAF0 (byte 128): LBADS (bits 23:16) = log2(512)=9.
                             let lbaf: u32 = 9 << 16;
                             for (i, b) in lbaf.to_le_bytes().iter().enumerate() {
                                 core::ptr::write_volatile(buf.add(128 + i), *b);
@@ -166,7 +166,7 @@ impl MockInner {
                 }
                 _ => {}
             }
-            // Avancer le head SQ contrôleur.
+            // Advance the controller SQ head.
             let next = {
                 let sq = self.admin_sq.as_mut().unwrap();
                 sq.head += 1;
@@ -202,7 +202,7 @@ impl MockInner {
             match opcode {
                 nvm::READ => {
                     if byte_off + byte_len <= self.disk.len() {
-                        // SAFETY: prp1 = buffer DMA ≥ byte_len.
+                        // SAFETY: prp1 = DMA buffer ≥ byte_len.
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 self.disk.as_ptr().add(byte_off),
@@ -214,7 +214,7 @@ impl MockInner {
                 }
                 nvm::WRITE => {
                     if byte_off + byte_len <= self.disk.len() {
-                        // SAFETY: prp1 = buffer DMA ≥ byte_len.
+                        // SAFETY: prp1 = DMA buffer ≥ byte_len.
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 prp1 as *const u8,
@@ -244,12 +244,12 @@ impl MockInner {
 impl NvmeHal for MockNvme {
     fn dma_alloc(&self, pages: usize) -> Option<DmaRegion> {
         let layout = Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).ok()?;
-        // SAFETY: layout taille>0, alignement page valide.
+        // SAFETY: layout has size > 0 and valid page alignment.
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             return None;
         }
-        let phys = ptr as u64; // mock : phys == virt
+        let phys = ptr as u64; // mock: phys == virt
         self.inner.borrow_mut().allocs.push((phys, ptr, layout));
         Some(DmaRegion {
             phys,
@@ -259,7 +259,7 @@ impl NvmeHal for MockNvme {
     }
 
     unsafe fn dma_dealloc(&self, _region: DmaRegion) {
-        // Les allocations sont libérées en bloc au Drop du mock (simplicité test).
+        // Allocations are freed together when the mock is dropped (test simplicity).
     }
 
     fn mmio_read32(&self, off: usize) -> u32 {
@@ -280,7 +280,7 @@ impl NvmeHal for MockNvme {
 
     fn mmio_write32(&self, off: usize, val: u32) {
         let mut inner = self.inner.borrow_mut();
-        // Doorbells (stride 4) : SQ0=0x1000(admin), SQ1=0x1008(I/O).
+        // Doorbells (stride 4): SQ0=0x1000 (admin), SQ1=0x1008 (I/O).
         if off == regs::sq_tail_doorbell(0, 4) {
             drop(inner);
             self.inner.borrow_mut().process_admin(val as u16);
@@ -296,7 +296,7 @@ impl NvmeHal for MockNvme {
                 inner.cc = val;
                 inner.enabled = val & regs::CC_EN != 0;
                 if inner.enabled {
-                    // Fixer les files admin depuis AQA/ASQ/ACQ.
+                    // Set up admin queues from AQA/ASQ/ACQ.
                     let asqs = (inner.aqa & 0xFFF) as u16 + 1;
                     let acqs = ((inner.aqa >> 16) & 0xFFF) as u16 + 1;
                     let (asq, acq) = (inner.asq, inner.acq);
@@ -321,7 +321,7 @@ impl NvmeHal for MockNvme {
 
     fn mmio_read64(&self, off: usize) -> u64 {
         match off {
-            // CAP : MQES=63 (64 entrées), DSTRD=0, TO=1.
+            // CAP: MQES=63 (64 entries), DSTRD=0, TO=1.
             regs::REG_CAP => 63 | (1u64 << 24),
             _ => 0,
         }
@@ -407,9 +407,9 @@ fn flush_succeeds() {
 
 #[test]
 fn phase_tag_holds_across_many_commands() {
-    // Plus de commandes que la taille de file → force le wraparound CQ + le
-    // basculement de phase. Si la logique de phase était fausse, le poll
-    // bloquerait ou lirait une complétion périmée.
+    // More commands than the queue size → forces CQ wraparound + phase
+    // inversion. If the phase logic were wrong, polling would hang or read a
+    // stale completion.
     let mut dev = NvmeDevice::new(MockNvme::new()).expect("init");
     let buf = [0x33u8; EXOFS_BLOCK_SIZE];
     for _ in 0..200 {

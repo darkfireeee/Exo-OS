@@ -62,7 +62,7 @@ static __inline long __syscall6(long n, long a1, long a2, long a3, long a4, long
 }
 
 #define VDSO_USEFUL
-/* Exo-OS : symboles VDSO exportés par le kernel Exo-OS */
+/* Exo-OS: VDSO symbols exported by the Exo-OS kernel */
 #define VDSO_CGT_SYM "__exo_vdso_clock_gettime"
 #define VDSO_CGT_VER "EXO_OS_1.0"
 #define VDSO_GETCPU_SYM "__exo_vdso_getcpu"
@@ -70,22 +70,22 @@ static __inline long __syscall6(long n, long a1, long a2, long a3, long a4, long
 
 #define IPC_64 0
 
-/* ── Exo-OS : overrides des numéros syscall (LIB-01) ────────────────────────
- * Ces #undef/#define sont appliqués ICI, après que bits/syscall.h a défini
- * les numéros Linux standard. Seuls les syscalls incompatibles avec ExoFS
- * sont redirigés vers le handler Ring0 combine.
+/* ── Exo-OS: syscall number overrides (LIB-01) ─────────────────────────────
+ * These #undef/#define directives are applied HERE, after bits/syscall.h has
+ * defined the standard Linux numbers. Only syscalls incompatible with ExoFS
+ * are redirected to the combined Ring0 handler.
  *
- * BUG-01 fix : open()/openat() → SYS_EXOFS_OPEN_BY_PATH (519)
- *   musl envoie : syscall(519, path_ptr, flags, mode)
- *   kernel Ring0 : path_resolve() + object_open() atomiques
+ * BUG-01 fix: open()/openat() → SYS_EXOFS_OPEN_BY_PATH (519)
+ *   musl sends: syscall(519, path_ptr, flags, mode)
+ *   Ring0 kernel: atomic path_resolve() + object_open()
  *
- * BUG-02 fix : getdents/getdents64 → SYS_EXOFS_READDIR (520)
- *   Retourne : struct linux_dirent64 (compatible musl x86_64 64-bit)
+ * BUG-02 fix: getdents/getdents64 → SYS_EXOFS_READDIR (520)
+ *   Returns: struct linux_dirent64 (compatible with 64-bit musl x86_64)
  * ─────────────────────────────────────────────────────────────── */
 
-/* PHASE-3 FIX: les overrides 519/520 ont été retirés.
- *  - openat(dirfd, path, flags, mode) a 4 arguments ; SYS_EXOFS_OPEN_BY_PATH (519)
- *    n'en prend que 3 (path, flags, mode) et cassait tout appelant d'openat().
- *  - Le noyau route SYS_OPEN(2), SYS_CREAT(85), SYS_OPENAT(257), SYS_GETDENTS(78)
- *    et SYS_GETDENTS64(217) vers fs_bridge (struct linux_dirent64 standard).
- * musl utilise donc les vrais numéros Linux x86_64 (voir bits/syscall.h.in). */
+/* PHASE-3 FIX: the 519/520 overrides have been removed.
+ *  - openat(dirfd, path, flags, mode) takes 4 arguments; SYS_EXOFS_OPEN_BY_PATH (519)
+ *    only takes 3 (path, flags, mode) and broke all openat() callers.
+ *  - The kernel routes SYS_OPEN(2), SYS_CREAT(85), SYS_OPENAT(257), SYS_GETDENTS(78),
+ *    and SYS_GETDENTS64(217) to fs_bridge (standard struct linux_dirent64).
+ * musl therefore uses the real Linux x86_64 numbers (see bits/syscall.h.in). */

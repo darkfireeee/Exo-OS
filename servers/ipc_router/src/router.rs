@@ -1,44 +1,44 @@
-//! # router — Moteur de routage IPC avancé (ipc_router PID 2)
+//! # router — Advanced IPC Routing Engine (ipc_router PID 2)
 //!
-//! Système de routage avec priorités, statistiques, détection de routes mortes,
-//! et politiques de routage basées sur le DAG ExoCordon.
+//! Routing system with priorities, statistics, dead-route detection,
+//! and routing policies based on the ExoCordon DAG.
 //!
-//! ## Règles
-//! - IPC-01 : toutes les routes doivent respecter le DAG ExoCordon
-//! - IPC-04 : pas de payload inline > MAX_INLINE_PAYLOAD (utiliser SHM au delà)
-//! - NS-01 : uniquement core::sync::atomic + spin
+//! ## Rules
+//! - IPC-01: all routes must obey the ExoCordon DAG
+//! - IPC-04: no inline payload > MAX_INLINE_PAYLOAD (use SHM beyond that)
+//! - NS-01: only core::sync::atomic + spin
 //!
-//! ## Corrections
-//! - FIX-ROUTER-01 : le numéro de syscall était hardcodé à 302 (SYS_EXO_IPC_RECV_NB)
-//!   au lieu de SYS_IPC_SEND (300). Tous les forwards échouaient silencieusement.
+//! ## Fixes
+//! - FIX-ROUTER-01: the syscall number was hardcoded to 302 (SYS_EXO_IPC_RECV_NB)
+//!   instead of SYS_IPC_SEND (300). All forwards silently failed.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use exo_syscall_abi as syscall_abi;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Nombre maximum de routes dans la table.
+/// Maximum number of routes in the table.
 const MAX_ROUTES: usize = 128;
 
-/// Nombre de battements de cœur manqués avant de déclarer une route morte.
+/// Number of missed heartbeats before declaring a route dead.
 const DEAD_THRESHOLD: u32 = 3;
 
-/// Timeout d'un battement de cœur (en cycles TSC, ~5 secondes à 3 GHz).
+/// Heartbeat timeout (in TSC cycles, ~5 seconds at 3 GHz).
 const HEARTBEAT_TIMEOUT_TSC: u64 = 15_000_000_000;
 
-// ── Politique de routage ─────────────────────────────────────────────────────
+// ── Routing Policy ───────────────────────────────────────────────────────────
 
-/// Politique de routage pour un message.
+/// Routing policy for a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RoutePolicy {
-    /// Routage direct (même serveur).
+    /// Direct routing (same server).
     Direct = 0,
-    /// Routage via forward (serveur intermédiaire).
+    /// Forwarded routing (intermediate server).
     Forwarded = 1,
-    /// Broadcast à tous les services d'un type.
+    /// Broadcast to all services of a given type.
     Broadcast = 2,
-    /// Répartition de charge entre instances.
+    /// Load balancing across instances.
     LoadBalanced = 3,
 }
 
@@ -54,42 +54,42 @@ impl RoutePolicy {
     }
 }
 
-// ── Entrée de route ──────────────────────────────────────────────────────────
+// ── Route Entry ──────────────────────────────────────────────────────────────
 
-/// Entrée dans la table de routage.
+/// Entry in the routing table.
 #[repr(C)]
 struct RouteEntry {
-    /// PID du service de destination.
+    /// Destination service PID.
     dest_service_id: u32,
-    /// Priorité de la route (plus élevé = préféré).
+    /// Route priority (higher = preferred).
     priority: u8,
-    /// PID du prochain saut (0 = direct).
+    /// Next-hop PID (0 = direct).
     next_hop_pid: u32,
-    /// Métrique de coût (plus bas = meilleur).
+    /// Cost metric (lower = better).
     metric: u32,
-    /// Flags d'état.
+    /// Status flags.
     flags: AtomicU8,
-    /// Politique de routage.
+    /// Routing policy.
     policy: u8,
-    /// Compteur de battements de cœur manqués.
+    /// Missed heartbeat counter.
     missed_heartbeats: AtomicU32,
-    /// TSC du dernier battement de cœur réussi.
+    /// TSC of the last successful heartbeat.
     last_heartbeat_tsc: AtomicU64,
-    /// Statistiques.
+    /// Statistics.
     messages_routed: AtomicU64,
     messages_dropped: AtomicU64,
     bytes_forwarded: AtomicU64,
 }
 
-/// Flags d'état d'une route.
+/// Route status flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RouteFlags {
-    /// Route inactive.
+    /// Inactive route.
     Inactive = 0,
-    /// Route active.
+    /// Active route.
     Active = 1,
-    /// Route morte (trop de heartbeats manqués).
+    /// Dead route (too many missed heartbeats).
     Dead = 2,
 }
 
@@ -126,9 +126,9 @@ impl RouteEntry {
     }
 }
 
-// ── Table de routage ─────────────────────────────────────────────────────────
+// ── Routing Table ────────────────────────────────────────────────────────────
 
-/// Table de routage statique.
+/// Static routing table.
 static ROUTE_TABLE: spin::Mutex<[RouteEntry; MAX_ROUTES]> = spin::Mutex::new({
     const ENTRY: RouteEntry = RouteEntry::new();
     [ENTRY; MAX_ROUTES]
@@ -136,7 +136,7 @@ static ROUTE_TABLE: spin::Mutex<[RouteEntry; MAX_ROUTES]> = spin::Mutex::new({
 
 static ROUTE_COUNT: AtomicU32 = AtomicU32::new(0);
 
-// ── Lecture TSC ──────────────────────────────────────────────────────────────
+// ── TSC Read ─────────────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -153,9 +153,9 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-// ── API publique ─────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Ajoute une route à la table.
+/// Adds a route to the table.
 pub fn add_route(
     dest_service_id: u32,
     priority: u8,
@@ -166,10 +166,10 @@ pub fn add_route(
     let mut table = ROUTE_TABLE.lock();
     let count = ROUTE_COUNT.load(Ordering::Acquire) as usize;
 
-    // Vérifier si une route vers cette destination existe déjà
+    // Check if a route to this destination already exists
     for i in 0..count.min(MAX_ROUTES) {
         if table[i].dest_service_id == dest_service_id && table[i].is_active() {
-            // Mettre à jour la route existante si la nouvelle est meilleure
+            // Update the existing route if the new one is better
             if (priority as u32) > table[i].priority as u32 ||
                ((priority as u32) == table[i].priority as u32 && metric < table[i].metric) {
                 table[i].priority = priority;
@@ -182,12 +182,12 @@ pub fn add_route(
         }
     }
 
-    // Ajouter une nouvelle route
+    // Add a new route
     let appended = count < MAX_ROUTES;
     let slot = if appended {
         count
     } else {
-        // Chercher un slot inactif sans dépasser MAX_ROUTES
+        // Search for an inactive slot without exceeding MAX_ROUTES
         let mut found = None;
         for i in 0..MAX_ROUTES {
             if !table[i].is_active() {
@@ -219,7 +219,7 @@ pub fn add_route(
     true
 }
 
-/// Retire une route de la table avec compaction O(1) pour préserver la contiguïté.
+/// Removes a route from the table with O(1) compaction to preserve contiguity.
 pub fn remove_route(dest_service_id: u32) -> bool {
     let mut table = ROUTE_TABLE.lock();
     let count = (ROUTE_COUNT.load(Ordering::Acquire) as usize).min(MAX_ROUTES);
@@ -251,8 +251,8 @@ pub fn remove_route(dest_service_id: u32) -> bool {
     false
 }
 
-/// Résout la meilleure route pour une destination.
-/// Retourne (next_hop_pid, policy) si trouvé, None sinon.
+/// Resolves the best route for a destination.
+/// Returns (next_hop_pid, policy) if found, None otherwise.
 pub fn resolve_route(dest_service_id: u32) -> Option<(u32, RoutePolicy)> {
     let table = ROUTE_TABLE.lock();
     let count = ROUTE_COUNT.load(Ordering::Acquire) as usize;
@@ -287,20 +287,20 @@ pub fn resolve_route(dest_service_id: u32) -> Option<(u32, RoutePolicy)> {
     }
 }
 
-/// Détermine la politique de routage basée sur le DAG ExoCordon.
-/// Retourne `None` si la communication `src -> dst` est interdite.
+/// Determines the routing policy based on the ExoCordon DAG.
+/// Returns `None` if communication `src -> dst` is forbidden.
 pub fn apply_policy(src_pid: u32, dst_pid: u32) -> Option<RoutePolicy> {
-    // Vérifier d'abord ExoCordon
+    // Check ExoCordon first
     if crate::exocordon::check_ipc(src_pid, dst_pid).is_err() {
         return None;
     }
 
-    // Si la route existe, utiliser sa politique
+    // If a route exists, use its policy
     if let Some((_, policy)) = resolve_route(dst_pid) {
         return Some(policy);
     }
 
-    // Par défaut : routage direct
+    // Default: direct routing
     Some(RoutePolicy::Direct)
 }
 
@@ -337,9 +337,9 @@ fn record_route_stat(dst_pid: u32, ok: bool, payload_len: usize) {
     }
 }
 
-/// FIX-01 (Anti-spoofing): prépare le payload routé en écrasant
-/// inconditionnellement les 4 premiers octets (`sender_pid`) par le PID
-/// authentifié par le kernel (`msg.sender_pid`). Rejette tout `sender_pid == 0`.
+/// FIX-01 (Anti-spoofing): prepares the routed payload by unconditionally
+/// overwriting the first 4 bytes (`sender_pid`) with the kernel-authenticated
+/// PID (`msg.sender_pid`). Rejects any `sender_pid == 0`.
 pub fn stamp_routed_payload(
     authenticated_sender_pid: u32,
     src_payload: &[u8],
@@ -356,8 +356,8 @@ pub fn stamp_routed_payload(
     Some(len)
 }
 
-/// Transmet un message IPC selon la politique de routage.
-/// Retourne true si le message a été transmis avec succès.
+/// Forwards an IPC message according to the routing policy.
+/// Returns true if the message was transmitted successfully.
 pub fn forward_message(src_pid: u32, dst_pid: u32, payload: &[u8], payload_len: usize) -> bool {
     if src_pid == 0 || payload_len > payload.len() || payload_len > syscall_abi::IPC_INLINE_PAYLOAD_SIZE {
         return false;
@@ -379,7 +379,7 @@ pub fn forward_message(src_pid: u32, dst_pid: u32, payload: &[u8], payload_len: 
             result >= 0
         }
         RoutePolicy::Broadcast => {
-            // Collecter les destinations actives sans garder ROUTE_TABLE verrouillé pendant l'IPC.
+            // Collect active destinations without keeping ROUTE_TABLE locked during IPC.
             let mut targets = [0u32; MAX_ROUTES];
             let mut target_count = 0usize;
             {
@@ -421,7 +421,7 @@ pub fn forward_message(src_pid: u32, dst_pid: u32, payload: &[u8], payload_len: 
     }
 }
 
-/// Transmet un lot de messages efficacement.
+/// Forwards a batch of messages efficiently.
 pub fn batch_forward(messages: &[(u32, u32, &[u8])]) -> u32 {
     let mut sent = 0u32;
     for &(src_pid, dst_pid, payload) in messages {
@@ -432,7 +432,7 @@ pub fn batch_forward(messages: &[(u32, u32, &[u8])]) -> u32 {
     sent
 }
 
-/// Vérifie si une route est vivante.
+/// Checks whether a route is alive.
 pub fn is_route_alive(dest_service_id: u32) -> bool {
     let table = ROUTE_TABLE.lock();
     let count = ROUTE_COUNT.load(Ordering::Acquire) as usize;
@@ -445,7 +445,7 @@ pub fn is_route_alive(dest_service_id: u32) -> bool {
     false
 }
 
-/// Enregistre un battement de cœur réussi pour une route.
+/// Records a successful heartbeat for a route.
 pub fn record_heartbeat(service_id: u32) {
     let table = ROUTE_TABLE.lock();
     let count = ROUTE_COUNT.load(Ordering::Acquire) as usize;
@@ -454,7 +454,7 @@ pub fn record_heartbeat(service_id: u32) {
         if table[i].dest_service_id == service_id {
             table[i].missed_heartbeats.store(0, Ordering::Release);
             table[i].last_heartbeat_tsc.store(read_tsc(), Ordering::Release);
-            // Si la route était morte, la réactiver
+            // If the route was dead, reactivate it
             if table[i].flags.load(Ordering::Acquire) == RouteFlags::Dead as u8 {
                 table[i].flags.store(RouteFlags::Active as u8, Ordering::Release);
             }
@@ -463,7 +463,7 @@ pub fn record_heartbeat(service_id: u32) {
     }
 }
 
-/// Enregistre un battement de cœur manqué.
+/// Records a missed heartbeat.
 pub fn record_missed_heartbeat(service_id: u32) {
     let table = ROUTE_TABLE.lock();
     let count = ROUTE_COUNT.load(Ordering::Acquire) as usize;
@@ -479,8 +479,8 @@ pub fn record_missed_heartbeat(service_id: u32) {
     }
 }
 
-/// Vérifie les routes expirées (timeout heartbeat).
-/// Retourne le nombre de routes nouvellement déclarées mortes.
+/// Checks for expired routes (heartbeat timeout).
+/// Returns the number of routes newly declared dead.
 pub fn check_dead_routes() -> u32 {
     let now = read_tsc();
     let mut dead_count = 0u32;
@@ -504,7 +504,7 @@ pub fn check_dead_routes() -> u32 {
     dead_count
 }
 
-/// Statistiques de routage pour une destination.
+/// Routing statistics for a destination.
 #[repr(C)]
 pub struct RouteStats {
     pub messages_routed: u64,
@@ -514,7 +514,7 @@ pub struct RouteStats {
     pub is_alive: bool,
 }
 
-/// Retourne les statistiques d'une route.
+/// Returns statistics for a route.
 pub fn get_route_stats(dest_service_id: u32) -> Option<RouteStats> {
     let table = ROUTE_TABLE.lock();
     let count = ROUTE_COUNT.load(Ordering::Acquire) as usize;
@@ -533,15 +533,15 @@ pub fn get_route_stats(dest_service_id: u32) -> Option<RouteStats> {
     None
 }
 
-/// Initialise la table de routage avec les routes statiques par défaut.
+/// Initializes the routing table with the default static routes.
 pub fn router_init() {
     let mut table = ROUTE_TABLE.lock();
 
-    // Routes par défaut pour les services Ring 1
-    // (PID, priorité, next_hop, métrique, politique)
+    // Default routes for Ring 1 services
+    // (PID, priority, next_hop, metric, policy)
     let default_routes: [(u32, u8, u32, u32, RoutePolicy); 10] = [
         (1, 10, 0, 1, RoutePolicy::Direct),   // init_server
-        (2, 20, 0, 1, RoutePolicy::Direct),   // ipc_router (nous-mêmes)
+        (2, 20, 0, 1, RoutePolicy::Direct),   // ipc_router (self)
         (3, 10, 0, 1, RoutePolicy::Direct),   // memory_server
         (4, 10, 0, 1, RoutePolicy::Direct),   // vfs_server
         (5, 15, 0, 1, RoutePolicy::Direct),   // crypto_server

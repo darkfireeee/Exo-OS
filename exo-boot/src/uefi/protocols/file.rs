@@ -1,15 +1,15 @@
-//! file.rs — EFI_FILE_PROTOCOL — lecture FAT32/ESP.
+//! file.rs — EFI_FILE_PROTOCOL — FAT32/ESP file reading.
 //!
-//! Utilisé pour charger le kernel ELF et la configuration exo-boot.cfg
-//! depuis la partition ESP (EFI System Partition, FAT32).
+//! Used to load the ELF kernel and exo-boot.cfg configuration
+//! from the ESP (EFI System Partition, FAT32).
 //!
-//! Le chemin d'accès est relatif à la racine du volume EFI sur lequel
-//! exo-boot lui-même a été chargé (obtenu via EFI_LOADED_IMAGE_PROTOCOL).
+//! The file path is relative to the root of the EFI volume from which
+//! exo-boot itself was loaded (obtained via EFI_LOADED_IMAGE_PROTOCOL).
 //!
-//! Chemins par défaut (surchargeable via config) :
+//! Default paths (overridable via config):
 //!   - Kernel    : \EFI\EXOOS\kernel.elf
 //!   - Config    : \EFI\EXOOS\exo-boot.cfg
-//!   - Initrd    : \EFI\EXOOS\initrd.img (optionnel)
+//!   - Initrd    : \EFI\EXOOS\initrd.img (optional)
 
 use uefi::prelude::*;
 use uefi::proto::media::file::{
@@ -19,27 +19,27 @@ use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::CStr16;
 
-// ─── Constantes ───────────────────────────────────────────────────────────────
+// ─── Constants ────────────────────────────────────────────────────────────────
 
-/// Taille maximale d'un fichier chargeable par exo-boot.
-/// 64 MB — suffisant pour un kernel compressé, irréaliste pour un kernel non compressé
-/// sur systèmes avec peu de RAM. À ajuster si besoin.
+/// Maximum size of a file loadable by exo-boot.
+/// 64 MB — sufficient for a compressed kernel, unrealistic for an uncompressed kernel
+/// on low-RAM systems. Adjust if needed.
 const MAX_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Taille du buffer pour FileInfo (nom de fichier inclus).
+/// Buffer size for FileInfo (including filename).
 const FILE_INFO_BUFFER_SIZE: usize = 512;
 
-// ─── API publique ─────────────────────────────────────────────────────────────
+// ─── Public API ───────────────────────────────────────────────────────────────
 
-/// Charge un fichier depuis l'ESP et retourne son contenu dans un vecteur de bytes.
+/// Loads a file from the ESP and returns its contents in a byte buffer.
 ///
-/// `path` est un chemin au format UEFI (séparateurs `\`, ex: `\EFI\EXOOS\kernel.elf`).
+/// `path` is a UEFI-formatted path (separators `\`, e.g. `\EFI\EXOOS\kernel.elf`).
 ///
-/// La mémoire retournée est allouée dans le pool UEFI (LOADER_DATA).
-/// Elle sera réclamée par ExitBootServices si non explicitement libérée.
+/// Returned memory is allocated from the UEFI pool (LOADER_DATA).
+/// It will be reclaimed by ExitBootServices unless explicitly freed.
 ///
-/// RÈGLE BOOT-02 : Le contenu brut est retourné — la vérification de signature
-/// est effectuée par l'appelant via `kernel_loader/verify.rs`.
+/// RULE BOOT-02: Raw contents are returned — signature verification
+/// is performed by the caller via `kernel_loader/verify.rs`.
 pub fn load_file<'p>(
     bt:            &BootServices,
     image_handle:  Handle,
@@ -47,18 +47,18 @@ pub fn load_file<'p>(
 ) -> Result<FileBuffer, FileError<'p>> {
     crate::uefi::exit::assert_boot_services_active("load_file");
 
-    // ── Récupération du volume racine ─────────────────────────────────────────
+    // ── Retrieve root volume ──────────────────────────────────────────────────
     let root_dir = open_root_dir(bt, image_handle)?;
 
-    // ── Conversion du chemin UTF-8 → UCS-2 ───────────────────────────────────
+    // ── Convert path UTF-8 → UCS-2 ────────────────────────────────────────────
     let mut path_buf = [0u16; 512];
     let _path_u16_len = utf8_to_ucs2(path, &mut path_buf)
         .map_err(|_| FileError::PathTooLong { path, max_chars: 511 })?;
 
-    // ── Ouverture du fichier ──────────────────────────────────────────────────
+    // ── Open file ─────────────────────────────────────────────────────────────
     let mut root = root_dir;
-    // SAFETY : path_buf contient une chaîne UCS-2 null-terminée valide.
-    // path_buf est maintenant utilisé directement dans le même scope.
+    // SAFETY: path_buf contains a valid null-terminated UCS-2 string.
+    // path_buf is now used directly within the same scope.
     let file_handle = {
         let cpath = unsafe { CStr16::from_ptr(path_buf.as_ptr() as *const uefi::Char16) };
         root.open(cpath, FileMode::Read, FileAttribute::empty())
@@ -75,7 +75,7 @@ pub fn load_file<'p>(
         FileType::Dir(_)     => return Err(FileError::IsDirectory { path }),
     };
 
-    // ── Récupération de la taille du fichier ──────────────────────────────────
+    // ── Retrieve file size ────────────────────────────────────────────────────
     let mut info_buf = [0u8; FILE_INFO_BUFFER_SIZE];
     let file_info: &FileInfo = regular_file
         .get_info::<FileInfo>(&mut info_buf)
@@ -94,8 +94,8 @@ pub fn load_file<'p>(
         });
     }
 
-    // ── Allocation du buffer de lecture ──────────────────────────────────────
-    // On alloue via UEFI pool pour garantir l'alignement 8 bytes (ELF alignment).
+    // ── Allocate read buffer ──────────────────────────────────────────────────
+    // Allocate via UEFI pool to guarantee 8-byte alignment (ELF alignment).
     let buf_ptr = bt
         .allocate_pool(uefi::table::boot::MemoryType::LOADER_DATA, file_size as usize)
         .map_err(|e| FileError::AllocationFailed {
@@ -103,19 +103,19 @@ pub fn load_file<'p>(
             status: e.status(),
         })?;
 
-    // SAFETY : buf_ptr est valide, taille file_size, aligné UEFI.
+    // SAFETY: buf_ptr is valid, size file_size, UEFI-aligned.
     let buf = unsafe {
         core::slice::from_raw_parts_mut(buf_ptr, file_size as usize)
     };
 
-    // ── Lecture du fichier ────────────────────────────────────────────────────
+    // ── Read file ─────────────────────────────────────────────────────────────
     let bytes_read = regular_file
         .read(buf)
         .map_err(|e| FileError::ReadFailed { path, status: e.status() })?;
 
     if bytes_read != file_size as usize {
-        // Lecture partielle — libère le buffer et retourne une erreur
-        // SAFETY : buf_ptr valide, alloué par allocate_pool.
+        // Partial read — free buffer and return error
+        // SAFETY: buf_ptr is valid, allocated via allocate_pool.
         unsafe { let _ = bt.free_pool(buf_ptr); }
         return Err(FileError::PartialRead {
             path,
@@ -130,7 +130,7 @@ pub fn load_file<'p>(
     })
 }
 
-/// Vérifie l'existence d'un fichier sur l'ESP sans le charger.
+/// Checks whether a file exists on the ESP without loading it.
 pub fn file_exists(
     bt:           &BootServices,
     image_handle: Handle,
@@ -140,7 +140,7 @@ pub fn file_exists(
     let mut path_buf = [0u16; 512];
     let Ok(_) = utf8_to_ucs2(path, &mut path_buf) else { return false; };
     let mut dir = root;
-    // SAFETY : path_buf null-terminé valide, utilisé dans le même scope.
+    // SAFETY: path_buf is valid and null-terminated, used within the same scope.
     let result = {
         let cpath = unsafe { CStr16::from_ptr(path_buf.as_ptr() as *const uefi::Char16) };
         dir.open(cpath, FileMode::Read, FileAttribute::empty()).is_ok()
@@ -150,44 +150,44 @@ pub fn file_exists(
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Ouvre le répertoire racine du volume depuis lequel exo-boot a été chargé.
+/// Opens the root directory of the volume from which exo-boot was loaded.
 fn open_root_dir(
     bt:           &BootServices,
     image_handle: Handle,
 ) -> Result<uefi::proto::media::file::Directory, FileError<'static>> {
-    // ── Récupération du device handle via LoadedImage ─────────────────────────
+    // ── Retrieve device handle via LoadedImage ────────────────────────────────
     let loaded_image_scoped = bt
         .open_protocol_exclusive::<LoadedImage>(image_handle)
         .map_err(|_| FileError::LoadedImageProtocolNotFound)?;
     let loaded_image: &LoadedImage = &*loaded_image_scoped;
     let device_handle = loaded_image.device().ok_or(FileError::DeviceHandleNull)?;
 
-    // ── Ouverture du SimpleFileSystem sur ce device ───────────────────────────
+    // ── Open SimpleFileSystem on this device ──────────────────────────────────
     let mut fs_scoped = bt
         .open_protocol_exclusive::<SimpleFileSystem>(device_handle)
         .map_err(|e| FileError::SimpleFileSystemNotFound { status: e.status() })?;
     let fs: &mut SimpleFileSystem = &mut *fs_scoped;
 
-    // ── Ouverture du répertoire racine du volume ──────────────────────────────
+    // ── Open volume root directory ────────────────────────────────────────────
     fs.open_volume()
         .map_err(|e| FileError::RootDirNotFound { status: e.status() })
 }
 
-/// Convertit une chaîne UTF-8 en UCS-2 null-terminé dans un buffer prédéfini.
-/// Remplace `\` → `\` (les chemins UEFI utilisent `\` comme séparateur).
-/// Retourne le nombre de caractères écrits (sans le null-terminator).
+/// Converts a UTF-8 string to null-terminated UCS-2 in a pre-allocated buffer.
+/// Normalizes `/` → `\` (UEFI paths use `\` as separator).
+/// Returns the number of characters written (excluding the null terminator).
 fn utf8_to_ucs2(src: &str, dst: &mut [u16]) -> Result<usize, ()> {
-    let max_chars = dst.len().saturating_sub(1); // réserve pour \0
+    let max_chars = dst.len().saturating_sub(1); // reserve space for \0
     let mut idx = 0usize;
     for ch in src.chars() {
         if idx >= max_chars { return Err(()); }
-        // UCS-2 : seulement le BMP — les caractères hors BMP → '?'
+        // UCS-2: BMP only — characters outside BMP → '?'
         let c = if (ch as u32) < 0xD800 || ((ch as u32) > 0xDFFF && (ch as u32) < 0x10000) {
             ch as u16
         } else {
             b'?' as u16
         };
-        // Normalisation du séparateur : '/' → '\' pour UEFI
+        // Separator normalization: '/' → '\' for UEFI
         dst[idx] = if c == b'/' as u16 { b'\\' as u16 } else { c };
         idx += 1;
     }
@@ -195,43 +195,43 @@ fn utf8_to_ucs2(src: &str, dst: &mut [u16]) -> Result<usize, ()> {
     Ok(idx)
 }
 
-// ─── Buffer de fichier ────────────────────────────────────────────────────────
+// ─── File buffer ──────────────────────────────────────────────────────────────
 
-/// Buffer contenant les données d'un fichier chargé depuis l'ESP.
-/// La mémoire est allouée dans le pool UEFI (LOADER_DATA).
+/// Buffer containing the data of a file loaded from the ESP.
+/// Memory is allocated from the UEFI pool (LOADER_DATA).
 ///
-/// ATTENTION : Ne pas utiliser après ExitBootServices sans avoir copié
-/// les données dans une zone mémoire explicitement protégée (ex: pages LOADER_DATA).
+/// WARNING: Do not use after ExitBootServices without copying the data
+/// into an explicitly protected memory region (e.g. LOADER_DATA pages).
 pub struct FileBuffer {
     ptr:  *mut u8,
     size: usize,
 }
 
 impl FileBuffer {
-    /// Accès en lecture aux données du fichier.
+    /// Read-only access to the file data.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY : ptr et size sont cohérents et la mémoire est valide
-        // tant que les Boot Services sont actifs.
+        // SAFETY: ptr and size are consistent and the memory remains valid
+        // while Boot Services are active.
         unsafe { core::slice::from_raw_parts(self.ptr, self.size) }
     }
 
-    /// Adresse physique du buffer (identique au pointeur en UEFI flat memory model).
+    /// Physical address of the buffer (identical to pointer in the UEFI flat memory model).
     #[inline]
     pub fn phys_addr(&self) -> u64 {
         self.ptr as u64
     }
 
-    /// Taille du fichier en octets.
+    /// File size in bytes.
     #[inline]
     pub fn len(&self) -> usize { self.size }
 
-    /// `true` si le fichier est vide (ne devrait pas arriver — FileError::Empty).
+    /// `true` if the file is empty (should not happen — FileError::Empty).
     #[inline]
     pub fn is_empty(&self) -> bool { self.size == 0 }
 }
 
-// ─── Erreurs ──────────────────────────────────────────────────────────────────
+// ─── Errors ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum FileError<'p> {

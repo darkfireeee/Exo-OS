@@ -397,7 +397,7 @@ pub fn print_long_entry(path: &[u8; PATH_MAX], path_len: usize, name: &[u8], opt
     };
     push_bytes(&mut line, &mut len, &[obj_type, b' ', b' ']);
 
-    // 2. Rights (7 caractères)
+    // 2. Rights (7 characters)
     let rights: [u8; 7] = if is_dir {
         *b"rw-lk-d"
     } else if is_usb {
@@ -412,7 +412,7 @@ pub fn print_long_entry(path: &[u8; PATH_MAX], path_len: usize, name: &[u8], opt
     push_bytes(&mut line, &mut len, &rights);
     push_bytes(&mut line, &mut len, b"  ");
 
-    // 3. Flags (10 caractères)
+    // 3. Flags (10 characters)
     let flags_str: &[u8; 10] = if is_usb {
         b"[usb]     "
     } else if let Some(ref res) = resolved_opt {
@@ -454,7 +454,7 @@ pub fn print_long_entry(path: &[u8; PATH_MAX], path_len: usize, name: &[u8], opt
     }
     push_bytes(&mut line, &mut len, b"  ");
 
-    // 6. Size (8 colonnes min)
+    // 6. Size (8 columns min)
     let size_val = resolved_opt
         .map(|r| r.size_bytes as i64)
         .or_else(|| stat_opt.map(|s| s.st_size))

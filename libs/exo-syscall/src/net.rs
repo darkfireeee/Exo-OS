@@ -1,4 +1,4 @@
-//! Primitives réseau et multiplexage (`socket`, `connect`, `bind`, `listen`, `accept`, `epoll`).
+//! Network and multiplexing primitives (`socket`, `connect`, `bind`, `listen`, `accept`, `epoll`).
 
 use crate::{abi, decode_ret, EpollEvent, SysResult};
 

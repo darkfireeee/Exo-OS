@@ -1,14 +1,14 @@
-//! ring_channel.rs — Anneaux SPSC lock-free pour NetGrant ExoNet V5
+//! ring_channel.rs — Lock-free SPSC rings for ExoNet V5 NetGrant
 //!
-//! Fournit les anneaux d'échange lock-free Single-Producer Single-Consumer
-//! pour TxGrantRing et RxGrantRing entre network_server et les démons de pilotes réseau.
+//! Provides Single-Producer Single-Consumer lock-free exchange rings
+//! for TxGrantRing and RxGrantRing between network_server and network driver daemons.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::netgrant::NetGrantDesc;
 
 pub const GRANT_RING_DEFAULT_CAPACITY: usize = 128;
 
-/// Anneau circulaire lock-free SPSC borné pour NetGrantDesc
+/// Bounded lock-free SPSC circular ring for NetGrantDesc
 #[repr(C)]
 pub struct GrantRing<const CAP: usize> {
     head: AtomicU32,
@@ -58,8 +58,8 @@ impl<const CAP: usize> GrantRing<CAP> {
         tail.wrapping_sub(head) as usize
     }
 
-    /// Enfile un descripteur (côté producteur unique).
-    /// Retourne Ok(()) ou Err(desc) si l'anneau est saturé.
+    /// Enqueues a descriptor (single-producer side).
+    /// Returns Ok(()) or Err(desc) if the ring is full.
     pub fn push(&mut self, desc: NetGrantDesc) -> Result<(), NetGrantDesc> {
         let head = self.head.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Relaxed);
@@ -76,8 +76,8 @@ impl<const CAP: usize> GrantRing<CAP> {
         Ok(())
     }
 
-    /// Défile un descripteur (côté consommateur unique).
-    /// Retourne Some(desc) ou None si l'anneau est vide.
+    /// Dequeues a descriptor (single-consumer side).
+    /// Returns Some(desc) or None if the ring is empty.
     pub fn pop(&mut self) -> Option<NetGrantDesc> {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);

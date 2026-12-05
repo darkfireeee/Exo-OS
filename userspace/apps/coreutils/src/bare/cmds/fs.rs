@@ -412,7 +412,7 @@ use exo_syscall_abi as syscall;
             write_u64(STDOUT, res.size_bytes);
             write_all(STDOUT, b" bytes\nBLAKE3   : ");
             if obj_kind == 4 {
-                // Règle S-09 : interdiction de divulguer le hash d'un objet Secret
+                // RULE S-09: do not disclose the hash of a Secret object
                 write_all(STDOUT, b"[redacted - SecretObject S-09]\n");
             } else {
                 let mut b3_buf = [0u8; 64];

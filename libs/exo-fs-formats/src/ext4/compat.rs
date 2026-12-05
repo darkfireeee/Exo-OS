@@ -1,18 +1,18 @@
 // drivers/fs/src/ext4/compat.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// EXT4 CLASSIQUE — Vérification de compatibilité  (exo-os-driver-fs)
+// CLASSIC EXT4 — Compatibility verification  (exo-os-driver-fs)
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLE FS-EXT4-01 : Vérifier les flags INCOMPAT avant tout accès.
-// RÈGLE FS-EXT4-02 : Détecter un disque ext4plus (s_exo_version != 0) → refuser.
-// RÈGLE FS-EXT4-03 : Journal non propre → lecture seule uniquement.
-// RÈGLE FS-EXT4-04 : Jamais de Blake3 ou delayed alloc sur ext4 classique.
+// RULE FS-EXT4-01: Check INCOMPAT flags before any access.
+// RULE FS-EXT4-02: Detect an ext4plus disk (s_exo_version != 0) → reject.
+// RULE FS-EXT4-03: Dirty journal → read-only only.
+// RULE FS-EXT4-04: Never use Blake3 or delayed alloc on classic ext4.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::FsDriverError;
 
-// ── Flags INCOMPAT connus ────────────────────────────────────────────────────
+// ── Known INCOMPAT flags ─────────────────────────────────────────────────────
 
 pub const EXT4_INCOMPAT_FILETYPE:    u32 = 0x0002;
 pub const EXT4_INCOMPAT_RECOVER:     u32 = 0x0004;
@@ -44,38 +44,38 @@ pub const EXT4_KNOWN_RO_COMPAT_FLAGS: u32 =
     0x0200 | // BIGALLOC
     0x0400;  // METADATA_CSUM
 
-/// Mode de montage proposé.
+/// Proposed mount mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ext4MountMode {
     ReadWrite,
     ReadOnly { reason: &'static str },
 }
 
-/// Vérifie qu'un superblock ext4 classique est montable.
+/// Verifies that a classic ext4 superblock is mountable.
 ///
-/// # Règles appliquées
-/// - FS-EXT4-01 : flags INCOMPAT inconnus → refus
-/// - FS-EXT4-02 : s_exo_version != 0 → c'est ext4plus → refus
-/// - FS-EXT4-03 : journal non propre → read-only
+/// # Applied Rules
+/// - FS-EXT4-01: unknown INCOMPAT flags → reject
+/// - FS-EXT4-02: s_exo_version != 0 → this is ext4plus → reject
+/// - FS-EXT4-03: dirty journal → read-only
 pub fn verify_before_mount(
     s_feature_incompat: u32,
     s_exo_version:      u32,
     needs_recovery:     bool,
 ) -> Result<Ext4MountMode, FsDriverError> {
-    // ── FS-EXT4-02 : détecter ext4plus ----------
+    // ── FS-EXT4-02: detect ext4plus ----------
     if s_exo_version != 0 {
         COMPAT_STATS.rejected_ext4plus.fetch_add(1, Ordering::Relaxed);
         return Err(FsDriverError::IsExt4Plus);
     }
 
-    // ── FS-EXT4-01 : flags inconnus ----------
+    // ── FS-EXT4-01: unknown flags ----------
     let unknown = s_feature_incompat & !EXT4_KNOWN_INCOMPAT_FLAGS;
     if unknown != 0 {
         COMPAT_STATS.unknown_incompat.fetch_add(1, Ordering::Relaxed);
         return Err(FsDriverError::UnknownIncompatFlags { flags: unknown });
     }
 
-    // ── FS-EXT4-03 : journal non propre ----------
+    // ── FS-EXT4-03: dirty journal ----------
     if needs_recovery {
         COMPAT_STATS.journal_dirty_ro.fetch_add(1, Ordering::Relaxed);
         return Ok(Ext4MountMode::ReadOnly {

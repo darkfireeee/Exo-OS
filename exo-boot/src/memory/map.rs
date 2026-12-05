@@ -1,102 +1,102 @@
-//! map.rs — Consolidation E820 + UEFI Memory Map → format unifié BootInfo.
+//! map.rs — Consolidate E820 + UEFI Memory Map → unified BootInfo format.
 //!
-//! RÈGLE BOOT-04 (DOC10) :
-//!   "Mémoire identifiée au type EXACT avant handoff.
+//! RULE BOOT-04 (DOC10):
+//!   "Memory identified with EXACT type before handoff.
 //!    KernelCode ≠ KernelData ≠ Bootloader reclaimable."
 //!
-//! Ce module convertit deux sources de carte mémoire en un format unique :
-//!   - UEFI Memory Map (GetMemoryMap()) → utilisé sur x86_64-unknown-uefi
-//!   - E820 (INT 15h AX=E820h par stage2) → utilisé sur BIOS
+//! This module converts two memory map sources into a single format:
+//!   - UEFI Memory Map (GetMemoryMap()) → used on x86_64-unknown-uefi
+//!   - E820 (INT 15h AX=E820h by stage2) → used on BIOS
 //!
-//! Format final (MemoryRegion[]) transmis dans BootInfo.
-//! Le kernel (kernel/src/arch/x86_64/boot/early_init.rs) range ce tableau
-//! dans son buddy allocator.
+//! Final format (MemoryRegion[]) passed in BootInfo.
+//! The kernel (kernel/src/arch/x86_64/boot/early_init.rs) stores this array
+//! in its buddy allocator.
 //!
-//! CONTRAT handoff : Ce format est le contrat formel bootloader→kernel.
-//! Tout changement ici DOIT être synchronisé avec early_init.rs.
+//! HANDOFF CONTRACT: This format is the formal bootloader→kernel contract.
+//! Any change here MUST be synchronized with early_init.rs.
 
 use super::{MAX_MEMORY_REGIONS, PAGE_SIZE};
 use arrayvec::ArrayVec;
 
-// ─── Types de régions mémoire ─────────────────────────────────────────────────
+// ─── Memory Region Types ────────────────────────────────────────────────────
 
-/// Classification des régions de la carte mémoire.
+/// Memory map region classification.
 ///
-/// RÈGLE BOOT-04 : chaque type doit être distinct et non ambigu.
+/// RULE BOOT-04: each type must be distinct and unambiguous.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryKind {
-    /// Emplacement **vide / non initialisé** (discriminant 0). Présent pour que
-    /// le zéro-init de `BootInfo` (`new()` via `zeroed`, et la const `ZEROED`)
-    /// produise un `MemoryKind` **valide** — sans cette variante, un tag 0 est une
-    /// valeur d'enum invalide (UB au runtime, et erreur de const-eval E0080).
-    /// Jamais une région exploitable : le kernel ne lit que les
-    /// `memory_region_count` premières entrées, qui ne sont jamais `Empty`.
+    /// **Empty / uninitialized** slot (discriminant 0). Present so that
+    /// zero-initializing `BootInfo` (`new()` via `zeroed`, and the `ZEROED` const)
+    /// produces a **valid** `MemoryKind` — without this variant, a tag of 0 is an
+    /// invalid enum value (runtime UB, and const-eval error E0080).
+    /// Never a usable region: the kernel only reads the first
+    /// `memory_region_count` entries, which are never `Empty`.
     Empty           = 0,
-    /// RAM libre — donnée au buddy allocator du kernel.
+    /// Free RAM — given to the kernel's buddy allocator.
     Usable          = 1,
-    /// Code et données du kernel chargés par le bootloader.
+    /// Kernel code and data loaded by the bootloader.
     KernelCode      = 2,
-    /// Stack et tas initiaux du kernel.
+    /// Initial kernel stack and heap.
     KernelData      = 3,
-    /// Code du bootloader — peut être réclamé par le kernel après init.
-    /// Le kernel doit libérer ces pages après avoir traité BootInfo.
+    /// Bootloader code — can be reclaimed by the kernel after init.
+    /// The kernel should free these pages after processing BootInfo.
     BootloaderReclaimable = 4,
-    /// Tables de pages initiales (bootloader) — reclaimable après kernel init.
+    /// Initial page tables (bootloader) — reclaimable after kernel init.
     PageTables      = 5,
-    /// Données ACPI — le kernel peut les lire puis les libérer.
+    /// ACPI data — the kernel can read and then free it.
     AcpiReclaimable = 6,
-    /// Données ACPI non-volatiles (NVRAM) — préservées.
+    /// Non-volatile ACPI data (NVRAM) — preserved.
     AcpiNvs         = 7,
-    /// Région défectueuse ou réservée — NE PAS allouer.
+    /// Defective or reserved region — DO NOT allocate.
     Reserved        = 8,
-    /// Framebuffer GOP — mappé par kernel/fs/tty.
+    /// GOP framebuffer — mapped by kernel/fs/tty.
     Framebuffer     = 9,
-    /// Espace MMIO matériel — NE PAS allouer.
+    /// Hardware MMIO space — DO NOT allocate.
     Mmio            = 10,
-    /// Région inconnue ou firmware-spécifique — NE PAS allouer par précaution.
+    /// Unknown or firmware-specific region — DO NOT allocate as a precaution.
     Unknown         = 255,
 }
 
 impl MemoryKind {
-    /// Retourne `true` si cette région peut être allouée par le kernel.
+    /// Returns `true` if this region can be allocated by the kernel.
     #[inline]
     pub fn is_usable_by_kernel(self) -> bool {
         matches!(self, Self::Usable | Self::BootloaderReclaimable | Self::AcpiReclaimable)
     }
 
-    /// Retourne `true` si cette région doit être préservée (jamais écrasée).
+    /// Returns `true` if this region must be preserved (never overwritten).
     #[inline]
     pub fn must_preserve(self) -> bool {
         matches!(self, Self::AcpiNvs | Self::Reserved | Self::Mmio | Self::Framebuffer)
     }
 }
 
-// ─── Structure de région mémoire ─────────────────────────────────────────────
+// ─── Memory Region Structure ────────────────────────────────────────────────
 
-/// Région mémoire dans la carte du bootloader.
+/// Memory region in the bootloader's map.
 ///
-/// RÈGLE BOOT-03 : tous les champs initialisés (zéro-fill si non utilisé).
-/// `repr(C)` : layout ABI stable pour le passage au kernel.
+/// RULE BOOT-03: all fields initialized (zero-fill if unused).
+/// `repr(C)`: stable ABI layout for passing to the kernel.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryRegion {
-    /// Adresse physique de début (alignée page — RÈGLE : toujours multiple de PAGE_SIZE).
+    /// Start physical address (page-aligned — RULE: always a multiple of PAGE_SIZE).
     pub base:   u64,
-    /// Taille en octets (multiple de PAGE_SIZE).
+    /// Size in bytes (multiple of PAGE_SIZE).
     pub length: u64,
-    /// Type de région.
+    /// Region type.
     pub kind:   MemoryKind,
-    /// Padding pour aligner à 16 bytes (ABI stable).
+    /// Padding to align to 16 bytes (stable ABI).
     pub _pad:   u32,
 }
 
 const _: () = assert!(core::mem::size_of::<MemoryRegion>() == 24, "MemoryRegion doit faire 24 bytes");
 
 impl MemoryRegion {
-    /// Construit une `MemoryRegion` avec page-alignment.
+    /// Builds a page-aligned `MemoryRegion`.
     pub fn new(base: u64, length: u64, kind: MemoryKind) -> Self {
-        // Aligne la base au-dessus et la fin en-dessous
+        // Align base up and end down
         let aligned_base   = align_up(base, PAGE_SIZE as u64);
         let end            = base + length;
         let aligned_end    = align_down(end, PAGE_SIZE as u64);
@@ -110,17 +110,17 @@ impl MemoryRegion {
         }
     }
 
-    /// Adresse physique de fin de la région.
+    /// End physical address of the region.
     #[inline]
     pub fn end(&self) -> u64 { self.base + self.length }
 
-    /// `true` si cette région contient l'adresse physique `addr`.
+    /// `true` if this region contains the physical address `addr`.
     #[inline]
     pub fn contains(&self, addr: u64) -> bool {
         addr >= self.base && addr < self.end()
     }
 
-    /// `true` si la région est valide (base et length alignés, non nuls).
+    /// `true` if the region is valid (aligned base and length, non-zero).
     #[inline]
     pub fn is_valid(&self) -> bool {
         self.length > 0 && self.base % PAGE_SIZE as u64 == 0
@@ -129,13 +129,13 @@ impl MemoryRegion {
 
 // ─── MemoryMap ────────────────────────────────────────────────────────────────
 
-/// Carte mémoire consolidée du bootloader.
-/// Taille statique — aucune allocation heap nécessaire.
+/// Consolidated bootloader memory map.
+/// Static size — no heap allocation required.
 pub struct MemoryMap {
     regions: ArrayVec<MemoryRegion, MAX_MEMORY_REGIONS>,
-    /// RAM totale libre disponible pour le kernel (en octets).
+    /// Total free RAM available to the kernel (in bytes).
     total_usable: u64,
-    /// Nombre total d'octets répertoriés (tous types confondus).
+    /// Total number of listed bytes (all types combined).
     total_detected: u64,
 }
 
@@ -148,16 +148,16 @@ impl MemoryMap {
         }
     }
 
-    /// Ajoute une région en la fusionnant avec les régions adjacentes du même type si possible.
+    /// Adds a region, merging it with adjacent regions of the same type if possible.
     pub fn add_region(&mut self, region: MemoryRegion) -> Result<(), MemoryMapError> {
-        if !region.is_valid() { return Ok(()); } // Ignore les régions invalides
+        if !region.is_valid() { return Ok(()); } // Ignore invalid regions
         if region.length == 0 { return Ok(()); }
 
-        // Trie par adresse de base
+        // Sort by base address
         let insert_pos = self.regions.partition_point(|r| r.base < region.base);
 
         if self.regions.is_full() {
-            // Essaie de fusionner avec une région adjacente avant d'insérer
+            // Try to merge with an adjacent region before inserting
             if insert_pos > 0 {
                 let prev = &mut self.regions[insert_pos - 1];
                 if prev.kind == region.kind && prev.end() == region.base {
@@ -173,7 +173,7 @@ impl MemoryMap {
         }
 
         self.update_totals(&region);
-        // SAFETY : Vérifié non plein ci-dessus.
+        // SAFETY: Verified not full above.
         self.regions.insert(insert_pos, region);
         Ok(())
     }
@@ -185,34 +185,34 @@ impl MemoryMap {
         }
     }
 
-    /// Retourne le slice des régions pour BootInfo.
+    /// Returns the slice of regions for BootInfo.
     #[inline]
     pub fn regions_slice(&self) -> &[MemoryRegion] {
         self.regions.as_slice()
     }
 
-    /// RAM libre disponible pour le kernel (bytes).
+    /// Free RAM available to the kernel (bytes).
     #[inline]
     pub fn total_usable_bytes(&self) -> u64 { self.total_usable }
 
-    /// Nombre de régions dans la carte.
+    /// Number of regions in the map.
     #[inline]
     pub fn region_count(&self) -> usize { self.regions.len() }
 }
 
-// ─── Conversion UEFI Memory Map ───────────────────────────────────────────────
+// ─── UEFI Memory Map Conversion ──────────────────────────────────────────────
 
-/// Carte mémoire UEFI brute avant conversion.
+/// Raw UEFI memory map before conversion.
 #[cfg(feature = "uefi-boot")]
 pub struct RawUefiMemoryMap {
     pub entries: arrayvec::ArrayVec<crate::uefi::services::UefiMemoryDescriptorCompact, 1024>,
     pub key:     usize,
 }
 
-/// Convertit la carte mémoire UEFI brute en MemoryMap Exo-OS.
-/// Retourne le key UEFI (pour ExitBootServices) et la MemoryMap.
+/// Converts the raw UEFI memory map to an Exo-OS MemoryMap.
+/// Returns the UEFI key (for ExitBootServices) and the MemoryMap.
 ///
-/// RÈGLE BOOT-04 : Les types UEFI sont mappés vers les types Exo-OS EXACTEMENT.
+/// RULE BOOT-04: UEFI types are mapped to Exo-OS types EXACTLY.
 #[cfg(feature = "uefi-boot")]
 pub fn convert_uefi_memory_map(raw: RawUefiMemoryMap) -> (usize, MemoryMap) {
     let mut map = MemoryMap::new();
@@ -230,7 +230,7 @@ pub fn convert_uefi_memory_map(raw: RawUefiMemoryMap) -> (usize, MemoryMap) {
     (raw.key, map)
 }
 
-/// Collecte la UEFI memory map via GetMemoryMap().
+/// Collects the UEFI memory map via GetMemoryMap().
 #[cfg(feature = "uefi-boot")]
 pub fn collect_uefi_memory_map(
     bt: &uefi::table::boot::BootServices,
@@ -243,51 +243,51 @@ pub fn collect_uefi_memory_map(
     })
 }
 
-/// Mappe un type mémoire UEFI (EFI_MEMORY_TYPE) vers un MemoryKind Exo-OS.
-/// Basé sur la spec UEFI 2.10 § 7.2 Memory Allocation Services.
+/// Maps a UEFI memory type (EFI_MEMORY_TYPE) to an Exo-OS MemoryKind.
+/// Based on UEFI spec 2.10 § 7.2 Memory Allocation Services.
 #[cfg(feature = "uefi-boot")]
 fn uefi_type_to_exo_kind(uefi_type: u32) -> MemoryKind {
     match uefi_type {
         0  => MemoryKind::Reserved,          // EfiReservedMemoryType
-        1  => MemoryKind::BootloaderReclaimable, // EfiLoaderCode (bootloader lui-même)
+        1  => MemoryKind::BootloaderReclaimable, // EfiLoaderCode (bootloader itself)
         2  => MemoryKind::BootloaderReclaimable, // EfiLoaderData
         3  => MemoryKind::BootloaderReclaimable, // EfiBootServicesCode
         4  => MemoryKind::BootloaderReclaimable, // EfiBootServicesData
-        5  => MemoryKind::Reserved,          // EfiRuntimeServicesCode — préserver
-        6  => MemoryKind::Reserved,          // EfiRuntimeServicesData — préserver
-        7  => MemoryKind::Usable,            // EfiConventionalMemory — RAM libre
-        8  => MemoryKind::Reserved,          // EfiUnusableMemory — défectueuse
+        5  => MemoryKind::Reserved,          // EfiRuntimeServicesCode — preserve
+        6  => MemoryKind::Reserved,          // EfiRuntimeServicesData — preserve
+        7  => MemoryKind::Usable,            // EfiConventionalMemory — free RAM
+        8  => MemoryKind::Reserved,          // EfiUnusableMemory — defective
         9  => MemoryKind::AcpiReclaimable,   // EfiACPIReclaimMemory
         10 => MemoryKind::AcpiNvs,           // EfiACPIMemoryNVS
         11 => MemoryKind::Mmio,              // EfiMemoryMappedIO
         12 => MemoryKind::Mmio,              // EfiMemoryMappedIOPortSpace
         13 => MemoryKind::Reserved,          // EfiPalCode (Itanium PAL — x86 use)
-        14 => MemoryKind::Usable,            // EfiPersistentMemory (NVDIMM libre)
+        14 => MemoryKind::Usable,            // EfiPersistentMemory (free NVDIMM)
         _  => MemoryKind::Unknown,
     }
 }
 
-// ─── Conversion E820 (BIOS) ───────────────────────────────────────────────────
+// ─── E820 Conversion (BIOS) ──────────────────────────────────────────────────
 
-/// Structure d'une entrée E820 telle que remplie par stage2.asm.
-/// Doit correspondre EXACTEMENT au format utilisé dans detect_e820 (stage2.asm).
+/// Structure of an E820 entry as populated by stage2.asm.
+/// Must match EXACTLY the format used in detect_e820 (stage2.asm).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct E820Entry {
-    /// Adresse de base de la région.
+    /// Base address of the region.
     pub base:   u64,
-    /// Taille de la région en octets.
+    /// Size of the region in bytes.
     pub length: u64,
-    /// Type E820 (1=Usable, 2=Reserved, 3=ACPI Reclaimable, 4=ACPI NVS, 5=Bad).
+    /// E820 type (1=Usable, 2=Reserved, 3=ACPI Reclaimable, 4=ACPI NVS, 5=Bad).
     pub kind:   u32,
-    /// Extension ACPI 3.0 (bit 0 : ignore si 0, bit 1 : non volatile).
+    /// ACPI 3.0 extension (bit 0: ignore if 0, bit 1: non-volatile).
     pub acpi3_attrs: u32,
 }
 
-/// Construit une MemoryMap depuis le buffer E820 rempli par stage2.asm.
+/// Builds a MemoryMap from the E820 buffer populated by stage2.asm.
 ///
-/// SAFETY : `buffer_addr` doit pointer vers un tableau valide de `entry_count`
-/// structures `E820Entry`. Garantie par le contrat avec stage2.asm.
+/// SAFETY: `buffer_addr` must point to a valid array of `entry_count`
+/// `E820Entry` structures. Guaranteed by the contract with stage2.asm.
 pub fn collect_bios_memory_map(
     buffer_addr:  u64,
     entry_count:  u32,
@@ -304,7 +304,7 @@ pub fn collect_bios_memory_map(
         });
     }
 
-    // SAFETY : Garantie par le contrat avec stage2.asm — buffer valide et taille connue.
+    // SAFETY: Guaranteed by the contract with stage2.asm — valid buffer and known size.
     let entries = unsafe {
         core::slice::from_raw_parts(
             buffer_addr as *const E820Entry,
@@ -313,9 +313,9 @@ pub fn collect_bios_memory_map(
     };
 
     for entry in entries {
-        // Ignore les entrées avec ACPI3 Attribute Bit 0 = 0 (ignorer si absent)
-        // Bit 0 de acpi3_attrs = 0 ET l'entrée a des attrs → ignorer
-        // (Bit 0 = 1 ou pas d'attrs ACPI3 → traiter)
+        // Ignore entries with ACPI3 Attribute Bit 0 = 0 (ignore if absent)
+        // Bit 0 of acpi3_attrs = 0 AND entry has attrs → ignore
+        // (Bit 0 = 1 or no ACPI3 attrs → process)
         if entry.acpi3_attrs & 1 == 0 && entry.acpi3_attrs != 0 {
             continue;
         }
@@ -332,43 +332,43 @@ pub fn collect_bios_memory_map(
     Ok(map)
 }
 
-/// Mappe un type E820 vers un MemoryKind Exo-OS.
+/// Maps an E820 type to an Exo-OS MemoryKind.
 fn e820_type_to_exo_kind(e820_type: u32) -> MemoryKind {
     match e820_type {
         1 => MemoryKind::Usable,
         2 => MemoryKind::Reserved,
         3 => MemoryKind::AcpiReclaimable,
         4 => MemoryKind::AcpiNvs,
-        5 => MemoryKind::Reserved,       // E820_TYPE_UNUSABLE (défectueux)
+        5 => MemoryKind::Reserved,       // E820_TYPE_UNUSABLE (defective)
         _ => MemoryKind::Unknown,
     }
 }
 
-// ─── Helpers arithmétiques ─────────────────────────────────────────────────────
+// ─── Arithmetic Helpers ──────────────────────────────────────────────────────
 
-/// Aligne `val` vers le haut sur `align` (doit être une puissance de 2).
+/// Aligns `val` up to `align` (must be a power of 2).
 #[inline]
 pub fn align_up(val: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
     (val + align - 1) & !(align - 1)
 }
 
-/// Aligne `val` vers le bas sur `align` (doit être une puissance de 2).
+/// Aligns `val` down to `align` (must be a power of 2).
 #[inline]
 pub fn align_down(val: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
     val & !(align - 1)
 }
 
-// ─── Erreurs ──────────────────────────────────────────────────────────────────
+// ─── Errors ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum MemoryMapError {
-    /// Aucune entrée de mémoire (firmware ou buffer invalide).
+    /// No memory entries (invalid firmware or buffer).
     Empty,
-    /// Plus de MAX_MEMORY_REGIONS régions — configuration mémoire extrêmement fragmentée.
+    /// More than MAX_MEMORY_REGIONS regions — extremely fragmented memory configuration.
     TooManyRegions { count: usize, max: usize },
-    /// Erreur lors de la collecte depuis le firmware (UEFI GetMemoryMap failed).
+    /// Error during collection from firmware (UEFI GetMemoryMap failed).
     CollectFailed,
 }
 

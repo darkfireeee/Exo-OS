@@ -2,7 +2,7 @@
 target/
 Cargo.lock
 
-# Secrets — clés privées Ed25519 ExoSeal (dev). JAMAIS committer.
+# Secrets — Ed25519 ExoSeal private keys (dev). NEVER commit.
 .secrets/
 
 # OS artifacts

@@ -1,12 +1,11 @@
-//! services.rs — Boot Services UEFI — wrappers ergonomiques et sûrs.
+//! services.rs — UEFI Boot Services — safe, ergonomic wrappers.
 //!
-//! Ce module encapsule les Boot Services UEFI fréquemment utilisés dans
-//! exo-boot et ajoute :
-//!   - Des vérifications systématiques "boot services actifs" (RÈGLE BOOT-06)
-//!   - Des logs de diagnostic intégrés
-//!   - Des conversions vers les types internes d'exo-boot
+//! This module wraps frequently used UEFI Boot Services in exo-boot and adds:
+//!   - Systematic "boot services active" checks (RULE BOOT-06)
+//!   - Built-in diagnostic logging
+//!   - Conversions to internal exo-boot types
 //!
-//! RÈGLE BOOT-06 : tous les appels passent par `assert_boot_services_active()`.
+//! RULE BOOT-06: all calls go through `assert_boot_services_active()`.
 
 use uefi::prelude::*;
 use uefi::table::boot::{
@@ -16,18 +15,18 @@ use uefi::table::boot::{
 use uefi::proto::Protocol;
 use crate::uefi::exit::assert_boot_services_active;
 
-// ─── Allocation de pages physiques ────────────────────────────────────────────
+// ─── Physical page allocation ─────────────────────────────────────────────────
 
-/// Alloue `page_count` pages physiques consécutives.
+/// Allocates `page_count` consecutive physical pages.
 ///
-/// Type d'allocation :
-///   - `AllocateType::AnyPages` pour laisser UEFI choisir l'adresse
-///   - `AllocateType::Address(addr)` pour forcer une adresse (KASLR)
+/// Allocation type:
+///   - `AllocateType::AnyPages` to let UEFI choose the address
+///   - `AllocateType::Address(addr)` to force an address (KASLR)
 ///
-/// Mémoire allouée avec `MemoryType::LoaderData` — sera marquée
-/// `KernelCode` ou `KernelData` dans BootInfo selon l'usage.
+/// Memory allocated with `MemoryType::LoaderData` — will be marked
+/// `KernelCode` or `KernelData` in BootInfo depending on usage.
 ///
-/// RÈGLE BOOT-06 : panique si appelé après ExitBootServices.
+/// RULE BOOT-06: panics if called after ExitBootServices.
 pub fn allocate_pages(
     bt:             &BootServices,
     allocate_type:  AllocateType,
@@ -42,56 +41,58 @@ pub fn allocate_pages(
             status: e.status(),
         })?;
 
-    // SAFETY : UEFI garantit que cette adresse est une page valide et mappée.
+    // SAFETY: UEFI guarantees this address is a valid, mapped page.
     let ptr = phys_addr as *mut u8;
-    // Zéroïse la mémoire allouée — RÈGLE BOOT-03 (BootInfo sans champs non initialisés)
+    // Zero-initialize allocated memory — RULE BOOT-03 (BootInfo with no uninitialized fields)
     unsafe { core::ptr::write_bytes(ptr, 0, page_count * 4096) };
 
     Ok(ptr)
 }
 
-/// Libère des pages précédemment allouées via `allocate_pages`.
+/// Frees pages previously allocated via `allocate_pages`.
 ///
-/// SAFETY : `ptr` doit être une adresse retournée par `allocate_pages`,
-/// et `page_count` doit correspondre.
+/// # Safety
+///
+/// `ptr` must be an address returned by `allocate_pages`,
+/// and `page_count` must match.
 pub unsafe fn free_pages(
     bt:          &BootServices,
     ptr:         *mut u8,
     page_count:  usize,
 ) -> Result<(), UefiServiceError> {
     assert_boot_services_active("free_pages");
-    // SAFETY : ptr est une adresse valide retournée par allocate_pages.
+    // SAFETY: ptr is a valid address returned by allocate_pages.
     unsafe {
         bt.free_pages(ptr as u64, page_count)
             .map_err(|e| UefiServiceError::FreeFailed { status: e.status() })
     }
 }
 
-// ─── Récupération de la Memory Map ────────────────────────────────────────────
+// ─── Memory Map retrieval ─────────────────────────────────────────────────────
 
-/// Taille de la mémoire tampon pour la Memory Map UEFI.
-/// La spec recommande : GetMemoryMap() + extra pour tenir compte de l'allocation
-/// du buffer lui-même qui peut ajouter des entrées.
-const MEMORY_MAP_EXTRA_BYTES: usize = 8 * 1024; // 8 KB de marge
+/// Buffer size padding for the UEFI Memory Map.
+/// The spec recommends: GetMemoryMap() + extra space to account for the buffer
+/// allocation itself, which may add entries.
+const MEMORY_MAP_EXTRA_BYTES: usize = 8 * 1024; // 8 KB margin
 
-/// Récupère la Memory Map UEFI complète avec retry si le buffer est trop petit.
+/// Retrieves the complete UEFI Memory Map with retry if the buffer is too small.
 ///
-/// Retourne le buffer brut + le MemoryMapKey (nécessaire pour ExitBootServices).
+/// Returns the raw buffer + MemoryMapKey (required for ExitBootServices).
 ///
-/// IMPORTANT : Appeler cette fonction JUSTE AVANT ExitBootServices pour obtenir
-/// une clé à jour. Tout AllocatePages/FreePages entre cet appel et ExitBootServices
-/// invalide la clé et nécessite un nouvel appel.
+/// IMPORTANT: Call this function RIGHT BEFORE ExitBootServices to obtain an
+/// up-to-date key. Any AllocatePages/FreePages between this call and ExitBootServices
+/// invalidates the key and requires a new call.
 pub fn get_memory_map_raw(
     bt: &BootServices,
 ) -> Result<RawMemoryMapBuffer, UefiServiceError> {
     assert_boot_services_active("get_memory_map_raw");
 
-    // Récupère d'abord la taille nécessaire
+    // First retrieve the required size
     let map_size_hint = bt.memory_map_size();
     let buffer_size = map_size_hint.map_size + MEMORY_MAP_EXTRA_BYTES;
 
-    // Alloue le buffer (taille variable → pool UEFI)
-    // On utilise allocate_pool plutôt que allocate_pages pour les petites allocations
+    // Allocate the buffer (variable size → UEFI pool)
+    // Use allocate_pool rather than allocate_pages for small allocations
     let buffer_ptr = bt
         .allocate_pool(MemoryType::LOADER_DATA, buffer_size)
         .map_err(|e| UefiServiceError::AllocationFailed {
@@ -99,21 +100,21 @@ pub fn get_memory_map_raw(
             status:     e.status(),
         })?;
 
-    // SAFETY : buffer_ptr est valide, taille buffer_size, alloué par UEFI.
+    // SAFETY: buffer_ptr is valid, of size buffer_size, allocated by UEFI.
     let buffer = unsafe {
         core::slice::from_raw_parts_mut(buffer_ptr, buffer_size)
     };
 
-    // Remplit la Memory Map
+    // Populate the Memory Map
     let memory_map = bt
         .memory_map(buffer)
         .map_err(|e| UefiServiceError::MemoryMapFailed { status: e.status() })?;
 
     let key = memory_map.key();
 
-    // Collecte tous les descripteurs dans un tableau statique
-    // (on ne peut pas utiliser Vec — serait alloué dans le pool UEFI
-    //  qui sera libéré après ExitBootServices)
+    // Collect all descriptors into a static array
+    // (cannot use Vec — it would be allocated in the UEFI pool,
+    //  which is freed after ExitBootServices)
     let mut entries = arrayvec::ArrayVec::<UefiMemoryDescriptorCompact, 1024>::new();
     for desc in memory_map.entries() {
         if entries.is_full() {
@@ -125,29 +126,31 @@ pub fn get_memory_map_raw(
         entries.push(UefiMemoryDescriptorCompact::from(desc));
     }
 
-    // Libère le buffer pool UEFI (données déjà copiées dans `entries`)
-    // SAFETY : buffer_ptr valide et le buffer n'est plus utilisé.
+    // Free the UEFI pool buffer (data has already been copied into `entries`)
+    // SAFETY: buffer_ptr is valid and the buffer is no longer used.
     unsafe { bt.free_pool(buffer_ptr).ok(); }
 
     Ok(RawMemoryMapBuffer {
-        // SAFETY : MemoryMapKey est repr(C) wrapping usize — transmute est sound.
+        // SAFETY: MemoryMapKey is repr(C) wrapping usize — transmute is sound.
         key:     unsafe { core::mem::transmute::<uefi::table::boot::MemoryMapKey, usize>(key) },
         entries,
     })
 }
 
-// ─── Ouverture de protocoles ───────────────────────────────────────────────────
+// ─── Opening protocols ────────────────────────────────────────────────────────
 
-/// Ouvre un protocole UEFI de manière sûre.
+/// Safely opens a UEFI protocol.
 ///
-/// SAFETY : Le handle doit être valide pour le protocole demandé.
+/// # Safety
+///
+/// The handle must be valid for the requested protocol.
 pub unsafe fn open_protocol_safe<'bt, P: Protocol>(
     bt:           &'bt BootServices,
     handle:       Handle,
     agent:        Handle,
 ) -> Result<uefi::table::boot::ScopedProtocol<'bt, P>, UefiServiceError> {
     assert_boot_services_active("open_protocol");
-    // SAFETY : handle et agent sont valides pour le protocole demandé.
+    // SAFETY: handle and agent are valid for the requested protocol.
     unsafe {
         bt.open_protocol::<P>(
             OpenProtocolParams {
@@ -161,7 +164,7 @@ pub unsafe fn open_protocol_safe<'bt, P: Protocol>(
     }
 }
 
-/// Localise un protocole UEFI par GUID (recherche dans tous les handles).
+/// Locates a UEFI protocol by GUID (searches across all handles).
 pub fn locate_protocol<'bt, P: uefi::proto::ProtocolPointer + ?Sized>(
     bt: &'bt BootServices,
 ) -> Result<ScopedProtocol<'bt, P>, UefiServiceError> {
@@ -175,17 +178,17 @@ pub fn locate_protocol<'bt, P: uefi::proto::ProtocolPointer + ?Sized>(
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-/// Memory Map brute récupérée avant ExitBootServices.
-/// Survit à ExitBootServices car entièrement copiée sur pile/BSS.
+/// Raw Memory Map retrieved before ExitBootServices.
+/// Survives ExitBootServices because it is fully copied onto stack/BSS.
 pub struct RawMemoryMapBuffer {
-    /// Clé à passer à ExitBootServices.
+    /// Key to pass to ExitBootServices.
     pub key:     usize,
-    /// Entrées de la Memory Map (compactées pour économiser de la mémoire).
+    /// Memory Map entries (compacted to save memory).
     pub entries: arrayvec::ArrayVec<UefiMemoryDescriptorCompact, 1024>,
 }
 
-/// Version compacte d'un MemoryDescriptor UEFI.
-/// `MemoryDescriptor` UEFI fait 40 bytes — version compacte = 24 bytes.
+/// Compact version of a UEFI MemoryDescriptor.
+/// UEFI `MemoryDescriptor` is 40 bytes — compact version = 24 bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct UefiMemoryDescriptorCompact {
     pub memory_type:       u32,
@@ -205,7 +208,7 @@ impl From<&MemoryDescriptor> for UefiMemoryDescriptorCompact {
     }
 }
 
-/// Erreurs des Boot Services wrappers.
+/// Errors from Boot Services wrappers.
 #[derive(Debug)]
 pub enum UefiServiceError {
     AllocationFailed { page_count: usize, status: uefi::Status },

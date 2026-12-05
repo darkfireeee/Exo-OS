@@ -1,12 +1,12 @@
-//! parser.rs — Parseur de fichier de configuration `exo-boot.cfg`.
+//! parser.rs — Configuration file parser for `exo-boot.cfg`.
 //!
-//! Format : clé=valeur, une paire par ligne.
-//! Commentaires : lignes commençant par '#' ou ';'.
-//! Paires vides et whitespace ignorés.
+//! Format: key=value, one pair per line.
+//! Comments: lines starting with '#' or ';'.
+//! Empty pairs and whitespace ignored.
 //!
-//! Exemple de fichier :
+//! Example file:
 //! ```
-//! # Configuration Exo-OS bootloader
+//! # Exo-OS bootloader configuration
 //! kernel_path=/EFI/exo-os/kernel.elf
 //! kaslr=true
 //! secure_boot_required=false
@@ -14,18 +14,18 @@
 //! verbose=false
 //! ```
 //!
-//! RÈGLE : Aucune allocation heap — `no_std` pur.
-//! Le buffer de configuration est passé comme `&[u8]`.
+//! RULE: No heap allocation — pure `no_std`.
+//! The configuration buffer is passed as `&[u8]`.
 
 use super::defaults::{BootConfig, ConfigError};
 
-/// Nombre maximal de lignes dans le fichier de config.
+/// Maximum number of lines in the config file.
 const MAX_LINES: usize = 64;
 
-/// Parse un fichier de configuration `exo-boot.cfg` depuis un buffer `&[u8]`.
+/// Parses an `exo-boot.cfg` configuration file from a `&[u8]` buffer.
 ///
-/// Les clés inconnues sont silencieusement ignorées (forward compatibility).
-/// En cas d'erreur de parse, la valeur par défaut est conservée.
+/// Unknown keys are silently ignored (forward compatibility).
+/// On parse error, the default value is preserved.
 pub fn parse_config(data: &[u8], base: &mut BootConfig) -> Result<(), ConfigError> {
     let text = match core::str::from_utf8(data) {
         Ok(s)  => s,
@@ -40,33 +40,33 @@ pub fn parse_config(data: &[u8], base: &mut BootConfig) -> Result<(), ConfigErro
     for line in text.split('\n') {
         line_num += 1;
         if line_num > MAX_LINES as u32 {
-            break; // Sécurité — ignore les lignes en excès
+            break; // Safety — ignore excess lines
         }
 
         let line = line.trim();
 
-        // Ignore les lignes vides et les commentaires
+        // Ignore empty lines and comments
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
 
-        // Parse clé=valeur
+        // Parse key=value
         let (key, value) = match line.split_once('=') {
             Some(pair) => (pair.0.trim(), pair.1.trim()),
             None => {
-                // Ligne mal formée — ignore avec avertissement
+                // Malformed line — ignore with warning
                 continue;
             }
         };
 
-        // Applique la valeur
+        // Apply value
         parse_key_value(key, value, base, line_num)?;
     }
 
     Ok(())
 }
 
-/// Applique une paire clé=valeur à la configuration.
+/// Applies a key=value pair to the configuration.
 fn parse_key_value(
     key:      &str,
     value:    &str,
@@ -130,17 +130,17 @@ fn parse_key_value(
                 reason: "Valeur attendue : true/false/1/0",
             })?;
         }
-        // Clé inconnue — ignore silencieusement
+        // Unknown key — silently ignore
         _ => {}
     }
 
-    let _ = line; // Utilisé pour les messages d'erreur futurs
+    let _ = line; // Reserved for future error messages
     Ok(())
 }
 
-// ─── Fonctions de parsing scalaires ──────────────────────────────────────────
+// ─── Scalar parsing functions ────────────────────────────────────────────────
 
-/// Parse un booléen : "true", "1", "yes", "on" → true ; "false", "0", "no", "off" → false.
+/// Parses a boolean: "true", "1", "yes", "on" → true; "false", "0", "no", "off" → false.
 fn parse_bool(s: &str) -> Option<bool> {
     match s {
         "true" | "1" | "yes" | "on"  | "TRUE" | "YES" | "ON"  => Some(true),
@@ -149,16 +149,16 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-/// Parse un entier u32 décimal.
+/// Parses a decimal u32 integer.
 fn parse_u32(s: &str) -> Option<u32> {
     if s.is_empty() { return None; }
 
-    // Support hexadécimal (0x...)
+    // Hexadecimal support (0x...)
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u32::from_str_radix(hex, 16).ok();
     }
 
-    // Décimal
+    // Decimal
     let mut result: u32 = 0;
     for ch in s.bytes() {
         if ch < b'0' || ch > b'9' { return None; }

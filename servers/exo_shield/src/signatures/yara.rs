@@ -1,53 +1,53 @@
-//! # YARA-like Rule Engine — Évaluation de règles de détection
+//! # YARA-like Rule Engine — Detection Rule Evaluation
 //!
-//! Moteur de règles inspiré de YARA avec conditions simples :
-//! equals, contains, greater_than. Évaluation sur des buffers de données
-//! avec actions associées (alert, block, log).
+//! YARA-inspired rule engine with simple conditions:
+//! equals, contains, greater_than. Evaluates over data buffers
+//! with associated actions (alert, block, log).
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin, pas de heap
-//! - Zéro stub, zéro TODO, zéro placeholder
+//! ## Rules
+//! - NS-01: core::sync::atomic + spin only, no heap
+//! - Zero stubs, zero TODOs, zero placeholders
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Nombre maximum de règles dans le moteur.
+/// Maximum number of rules in the engine.
 pub const MAX_RULES: usize = 128;
 
-/// Taille max du nom de règle.
+/// Maximum rule name size.
 pub const RULE_NAME_SIZE: usize = 32;
 
-/// Nombre maximum de conditions par règle.
+/// Maximum number of conditions per rule.
 pub const MAX_CONDITIONS_PER_RULE: usize = 8;
 
-/// Nombre maximum de résultats d'évaluation.
+/// Maximum number of evaluation results.
 pub const MAX_EVAL_RESULTS: usize = 16;
 
-/// Taille maximale d'une valeur de condition YARA-like.
+/// Maximum size of a YARA-like condition value.
 pub const CONDITION_VALUE_SIZE: usize = 64;
 
-/// Taille du format binaire compact d'une condition.
+/// Size of a condition's compact binary format.
 const CONDITION_WIRE_SIZE: usize = 1 + 1 + 2 + 1 + CONDITION_VALUE_SIZE + 8 + 1;
 
-// ── Type de condition ────────────────────────────────────────────────────────
+// ── Condition type ───────────────────────────────────────────────────────────
 
-/// Type de condition dans une règle YARA-like.
+/// Condition type in a YARA-like rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum ConditionType {
-    /// Égalité exacte (field[offset..offset+len] == value).
+    /// Exact equality (field[offset..offset+len] == value).
     Equals = 0,
-    /// Contient (field contient value comme sous-séquence).
+    /// Contains (field contains value as a subsequence).
     Contains = 1,
-    /// Supérieur à (valeur numérique en little-endian > threshold).
+    /// Greater than (little-endian numeric value > threshold).
     GreaterThan = 2,
-    /// Inférieur à (valeur numérique en little-endian < threshold).
+    /// Less than (little-endian numeric value < threshold).
     LessThan = 3,
-    /// Non égal.
+    /// Not equal.
     NotEquals = 4,
-    /// Correspondance de bits (AND bit-à-bit).
+    /// Bit match (bitwise AND).
     BitwiseAnd = 5,
 }
 
@@ -65,21 +65,21 @@ impl ConditionType {
     }
 }
 
-// ── Champ de données ─────────────────────────────────────────────────────────
+// ── Data field ───────────────────────────────────────────────────────────────
 
-/// Champ de données sur lequel une condition s'applique.
+/// Data field to which a condition applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum FieldType {
-    /// Buffer de données brut.
+    /// Raw data buffer.
     RawData = 0,
-    /// En-tête réseau.
+    /// Network header.
     NetHeader = 1,
-    /// Charge utile (payload).
+    /// Payload.
     Payload = 2,
-    /// Métadonnées de fichier.
+    /// File metadata.
     FileMeta = 3,
-    /// Registre mémoire.
+    /// Memory register.
     Memory = 4,
 }
 
@@ -98,27 +98,27 @@ impl FieldType {
 
 // ── Condition ────────────────────────────────────────────────────────────────
 
-/// Une condition dans une règle YARA-like.
+/// A condition in a YARA-like rule.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Condition {
-    /// Type de condition.
+    /// Condition type.
     pub cond_type: ConditionType,
-    /// Champ de données à tester.
+    /// Data field to test.
     pub field: FieldType,
-    /// Décalage dans le champ (en octets).
+    /// Offset within the field (in bytes).
     pub offset: u16,
-    /// Longueur de la valeur à comparer (en octets, max 64).
+    /// Length of the value to compare (in bytes, max 64).
     pub length: u8,
-    /// Valeur de comparaison (jusqu'à 64 octets).
+    /// Comparison value (up to 64 bytes).
     pub value: [u8; CONDITION_VALUE_SIZE],
-    /// Seuil numérique pour GreaterThan/LessThan (little-endian u64).
+    /// Numeric threshold for GreaterThan/LessThan (little-endian u64).
     pub threshold: u64,
-    /// Opérateur logique avec la condition suivante (AND/OR).
+    /// Logical operator with the next condition (AND/OR).
     pub logic_op: LogicOp,
-    /// La condition est-elle active ?
+    /// Whether the condition is enabled.
     pub enabled: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 3],
 }
 
@@ -137,7 +137,7 @@ impl Condition {
         }
     }
 
-    /// Crée une condition d'égalité.
+    /// Creates an equality condition.
     pub fn equals(field: FieldType, offset: u16, value: &[u8]) -> Self {
         let len = value.len().min(CONDITION_VALUE_SIZE);
         let mut val = [0u8; CONDITION_VALUE_SIZE];
@@ -155,7 +155,7 @@ impl Condition {
         }
     }
 
-    /// Crée une condition "contient".
+    /// Creates a "contains" condition.
     pub fn contains(field: FieldType, value: &[u8]) -> Self {
         let len = value.len().min(CONDITION_VALUE_SIZE);
         let mut val = [0u8; CONDITION_VALUE_SIZE];
@@ -173,7 +173,7 @@ impl Condition {
         }
     }
 
-    /// Crée une condition "supérieur à".
+    /// Creates a "greater than" condition.
     pub fn greater_than(field: FieldType, offset: u16, threshold: u64) -> Self {
         let mut val = [0u8; CONDITION_VALUE_SIZE];
         val[..8].copy_from_slice(&threshold.to_le_bytes());
@@ -190,7 +190,7 @@ impl Condition {
         }
     }
 
-    /// Crée une condition "inférieur à".
+    /// Creates a "less than" condition.
     pub fn less_than(field: FieldType, offset: u16, threshold: u64) -> Self {
         let mut val = [0u8; CONDITION_VALUE_SIZE];
         val[..8].copy_from_slice(&threshold.to_le_bytes());
@@ -207,7 +207,7 @@ impl Condition {
         }
     }
 
-    /// Crée une condition "non égal".
+    /// Creates a "not equals" condition.
     pub fn not_equals(field: FieldType, offset: u16, value: &[u8]) -> Self {
         let len = value.len().min(CONDITION_VALUE_SIZE);
         let mut val = [0u8; CONDITION_VALUE_SIZE];
@@ -225,7 +225,7 @@ impl Condition {
         }
     }
 
-    /// Crée une condition "AND bit-à-bit".
+    /// Creates a "bitwise AND" condition.
     pub fn bitwise_and(field: FieldType, offset: u16, mask: u64) -> Self {
         let mut val = [0u8; CONDITION_VALUE_SIZE];
         val[..8].copy_from_slice(&mask.to_le_bytes());
@@ -243,15 +243,15 @@ impl Condition {
     }
 }
 
-// ── Opérateur logique ────────────────────────────────────────────────────────
+// ── Logical operator ─────────────────────────────────────────────────────────
 
-/// Opérateur logique entre conditions.
+/// Logical operator between conditions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum LogicOp {
-    /// ET logique (défaut).
+    /// Logical AND (default).
     And = 0,
-    /// OU logique.
+    /// Logical OR.
     Or = 1,
 }
 
@@ -267,19 +267,19 @@ impl LogicOp {
 
 // ── Action ───────────────────────────────────────────────────────────────────
 
-/// Action à entreprendre si la règle correspond.
+/// Action to take if the rule matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum RuleAction {
-    /// Alerte uniquement (journalisation).
+    /// Alert only (logging).
     Alert = 0,
-    /// Blocage de l'opération.
+    /// Block the operation.
     Block = 1,
-    /// Journalisation silencieuse.
+    /// Silent logging.
     Log = 2,
-    /// Quarantaine.
+    /// Quarantine.
     Quarantine = 3,
-    /// Terminer le processus.
+    /// Terminate the process.
     Kill = 4,
 }
 
@@ -296,27 +296,27 @@ impl RuleAction {
     }
 }
 
-// ── Règle YARA-like ──────────────────────────────────────────────────────────
+// ── YARA-like rule ───────────────────────────────────────────────────────────
 
-/// Une règle YARA-like avec nom, conditions et action.
+/// A YARA-like rule with name, conditions, and action.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Rule {
-    /// Nom de la règle (chaîne C, terminée par \0).
+    /// Rule name (C string, null-terminated with \0).
     pub name: [u8; RULE_NAME_SIZE],
-    /// Conditions de la règle.
+    /// Rule conditions.
     pub conditions: [Condition; MAX_CONDITIONS_PER_RULE],
-    /// Nombre de conditions actives.
+    /// Number of active conditions.
     pub condition_count: u8,
-    /// Action à entreprendre si correspondance.
+    /// Action to take on match.
     pub action: RuleAction,
-    /// La règle est-elle active ?
+    /// Whether the rule is enabled.
     pub enabled: bool,
-    /// Priorité de la règle (0 = basse, 255 = haute).
+    /// Rule priority (0 = low, 255 = high).
     pub priority: u8,
-    /// Sévérité (0..=3).
+    /// Severity (0..=3).
     pub severity: u8,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 1],
 }
 
@@ -334,7 +334,7 @@ impl Rule {
         }
     }
 
-    /// Crée une nouvelle règle avec un nom.
+    /// Creates a new rule with a name.
     pub fn new(name: &[u8], action: RuleAction, priority: u8, severity: u8) -> Self {
         let mut name_buf = [0u8; RULE_NAME_SIZE];
         let len = name.len().min(RULE_NAME_SIZE - 1);
@@ -351,7 +351,7 @@ impl Rule {
         }
     }
 
-    /// Ajoute une condition à la règle.
+    /// Adds a condition to the rule.
     pub fn add_condition(&mut self, cond: Condition) -> bool {
         if self.condition_count as usize >= MAX_CONDITIONS_PER_RULE {
             return false;
@@ -361,7 +361,7 @@ impl Rule {
         true
     }
 
-    /// Retourne le nom de la règle comme slice (sans le \0 final).
+    /// Returns the rule name as a slice (excluding the trailing \0).
     pub fn name_slice(&self) -> &[u8] {
         let mut len = 0usize;
         while len < RULE_NAME_SIZE && self.name[len] != 0 {
@@ -371,25 +371,25 @@ impl Rule {
     }
 }
 
-// ── Résultat d'évaluation ────────────────────────────────────────────────────
+// ── Evaluation result ────────────────────────────────────────────────────────
 
-/// Résultat de l'évaluation d'une règle.
+/// Result of evaluating a rule.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct EvalResult {
-    /// Index de la règle dans le moteur.
+    /// Index of the rule in the engine.
     pub rule_index: usize,
-    /// La règle a-t-elle correspondu ?
+    /// Whether the rule matched.
     pub matched: bool,
-    /// Action recommandée.
+    /// Recommended action.
     pub action: RuleAction,
-    /// Priorité de la règle.
+    /// Rule priority.
     pub priority: u8,
-    /// Sévérité.
+    /// Severity.
     pub severity: u8,
-    /// Nombre de conditions évaluées.
+    /// Number of conditions evaluated.
     pub conditions_evaluated: u8,
-    /// Nombre de conditions vraies.
+    /// Number of conditions that evaluated to true.
     pub conditions_matched: u8,
 }
 
@@ -407,19 +407,19 @@ impl EvalResult {
     }
 }
 
-/// Résultat complet de l'évaluation de toutes les règles.
+/// Complete result of evaluating all rules.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RuleEvalResult {
-    /// Nombre de résultats.
+    /// Number of results.
     pub count: usize,
-    /// Résultats individuels.
+    /// Individual results.
     pub results: [EvalResult; MAX_EVAL_RESULTS],
-    /// Nombre total de règles évaluées.
+    /// Total number of rules evaluated.
     pub rules_evaluated: usize,
-    /// Nombre de règles correspondantes.
+    /// Number of matching rules.
     pub rules_matched: usize,
-    /// Score de menace global (0..=100).
+    /// Overall threat score (0..=100).
     pub threat_score: u8,
 }
 
@@ -435,9 +435,9 @@ impl RuleEvalResult {
     }
 }
 
-// ── Moteur de règles ─────────────────────────────────────────────────────────
+// ── Rule engine ──────────────────────────────────────────────────────────────
 
-/// Moteur de règles YARA-like avec stockage statique.
+/// YARA-like rule engine with static storage.
 static RULE_ENGINE: Mutex<RuleEngineInner> = Mutex::new(RuleEngineInner::new());
 
 static RULE_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -458,9 +458,9 @@ impl RuleEngineInner {
     }
 }
 
-// ── Évaluation de condition ──────────────────────────────────────────────────
+// ── Condition evaluation ─────────────────────────────────────────────────────
 
-/// Extrait une valeur numérique d'un buffer à un offset donné.
+/// Extracts a numeric value from a buffer at a given offset.
 fn extract_u64(data: &[u8], offset: usize, len: u8) -> u64 {
     let l = len as usize;
     if l == 0 || offset + l > data.len() {
@@ -474,10 +474,10 @@ fn extract_u64(data: &[u8], offset: usize, len: u8) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-/// Évalue une condition sur un buffer de données.
+/// Evaluates a condition on a data buffer.
 ///
-/// # Retour
-/// - true si la condition est satisfaite, false sinon.
+/// # Returns
+/// - true if the condition is satisfied, false otherwise.
 pub fn evaluate_condition(cond: &Condition, data: &[u8]) -> bool {
     if !cond.enabled {
         return false;
@@ -506,7 +506,7 @@ pub fn evaluate_condition(cond: &Condition, data: &[u8]) -> bool {
 
         ConditionType::NotEquals => {
             if offset + len > data.len() {
-                return true; // Absence = non-égalité
+                return true; // Absence = not equal
             }
             let mut any_diff = false;
             for i in 0..len {
@@ -522,7 +522,7 @@ pub fn evaluate_condition(cond: &Condition, data: &[u8]) -> bool {
             if len > data.len() {
                 return false;
             }
-            // Recherche de sous-séquence
+            // Subsequence search
             let search_limit = data.len() - len + 1;
             let mut found = false;
             for pos in 0..search_limit {
@@ -558,21 +558,21 @@ pub fn evaluate_condition(cond: &Condition, data: &[u8]) -> bool {
     }
 }
 
-/// Évalue toutes les conditions d'une règle avec les opérateurs logiques.
+/// Evaluates all conditions of a rule using logical operators.
 ///
-/// Les conditions sont évaluées séquentiellement. La première condition
-/// n'a pas d'opérateur logique. Les conditions suivantes utilisent
-/// leur `logic_op` pour se combiner avec le résultat précédent.
+/// Conditions are evaluated sequentially. The first condition has no
+/// logical operator. Subsequent conditions use their `logic_op` to
+/// combine with the previous result.
 ///
-/// # Retour
-/// - (résultat final, nombre de conditions évaluées, nombre de conditions vraies).
+/// # Returns
+/// - (final result, number of conditions evaluated, number of true conditions).
 pub fn evaluate_rule(rule: &Rule, data: &[u8]) -> (bool, u8, u8) {
     if !rule.enabled || rule.condition_count == 0 {
         return (false, 0, 0);
     }
 
     let count = rule.condition_count as usize;
-    let mut result = true; // Pour AND initial, true est neutre
+    let mut result = true; // For initial AND, true is the identity element
     let mut first = true;
     let mut evaluated = 0u8;
     let mut matched = 0u8;
@@ -607,15 +607,15 @@ pub fn evaluate_rule(rule: &Rule, data: &[u8]) -> (bool, u8, u8) {
     (result, evaluated, matched)
 }
 
-// ── Parseur de condition simple ──────────────────────────────────────────────
+// ── Simple condition parser ──────────────────────────────────────────────────
 
-/// Parse une condition depuis un format binaire compact.
+/// Parses a condition from a compact binary format.
 ///
-/// Format : [cond_type:u8, field:u8, offset:u16, length:u8, value:64, threshold:8, logic_op:u8]
-/// Total : 78 octets.
+/// Format: [cond_type:u8, field:u8, offset:u16, length:u8, value:64, threshold:8, logic_op:u8]
+/// Total: 78 bytes.
 ///
-/// # Retour
-/// - La condition parsée, ou `Condition::empty()` si le format est invalide.
+/// # Returns
+/// - The parsed condition, or `Condition::empty()` if the format is invalid.
 pub fn parse_condition(data: &[u8]) -> Condition {
     if data.len() < CONDITION_WIRE_SIZE {
         return Condition::empty();
@@ -671,16 +671,16 @@ pub fn parse_condition(data: &[u8]) -> Condition {
     }
 }
 
-// ── API publique du moteur ───────────────────────────────────────────────────
+// ── Public engine API ────────────────────────────────────────────────────────
 
-/// Ajoute une règle au moteur.
+/// Adds a rule to the engine.
 ///
-/// # Retour
-/// - L'index de la règle si succès, ou `usize::MAX` si le moteur est plein.
+/// # Returns
+/// - The rule index on success, or `usize::MAX` if the engine is full.
 pub fn add_rule(rule: &Rule) -> usize {
     let mut engine = RULE_ENGINE.lock();
 
-    // Chercher un slot libre
+    // Look for a free slot
     for i in 0..engine.count {
         if !engine.rules[i].enabled {
             engine.rules[i] = *rule;
@@ -700,7 +700,7 @@ pub fn add_rule(rule: &Rule) -> usize {
     idx
 }
 
-/// Supprime une règle par index.
+/// Removes a rule by index.
 pub fn remove_rule(index: usize) -> bool {
     if index >= MAX_RULES {
         return false;
@@ -717,7 +717,7 @@ pub fn remove_rule(index: usize) -> bool {
     true
 }
 
-/// Active une règle par index.
+/// Enables a rule by index.
 pub fn enable_rule(index: usize) -> bool {
     if index >= MAX_RULES {
         return false;
@@ -730,7 +730,7 @@ pub fn enable_rule(index: usize) -> bool {
     true
 }
 
-/// Désactive une règle par index.
+/// Disables a rule by index.
 pub fn disable_rule(index: usize) -> bool {
     if index >= MAX_RULES {
         return false;
@@ -743,10 +743,10 @@ pub fn disable_rule(index: usize) -> bool {
     true
 }
 
-/// Évalue toutes les règles actives sur les données fournies.
+/// Evaluates all active rules on the provided data.
 ///
-/// # Retour
-/// Un `RuleEvalResult` avec les résultats de l'évaluation.
+/// # Returns
+/// A `RuleEvalResult` with the evaluation results.
 pub fn evaluate_all(data: &[u8]) -> RuleEvalResult {
     let engine = RULE_ENGINE.lock();
     let mut result = RuleEvalResult::empty();
@@ -781,7 +781,7 @@ pub fn evaluate_all(data: &[u8]) -> RuleEvalResult {
         }
     }
 
-    // Calculer le score de menace
+    // Compute threat score
     if result.rules_matched > 0 {
         let mut total_severity = 0u32;
         for i in 0..result.count {
@@ -797,10 +797,10 @@ pub fn evaluate_all(data: &[u8]) -> RuleEvalResult {
     result
 }
 
-/// Évalue une seule règle par index.
+/// Evaluates a single rule by index.
 ///
-/// # Retour
-/// - Un `EvalResult` avec le résultat.
+/// # Returns
+/// - An `EvalResult` with the result.
 pub fn evaluate_single(index: usize, data: &[u8]) -> EvalResult {
     let engine = RULE_ENGINE.lock();
     if index >= engine.count {
@@ -821,12 +821,12 @@ pub fn evaluate_single(index: usize, data: &[u8]) -> EvalResult {
     }
 }
 
-/// Retourne le nombre de règles actives.
+/// Returns the number of active rules.
 pub fn active_rule_count() -> u32 {
     RULE_COUNT.load(Ordering::Relaxed)
 }
 
-/// Statistiques du moteur de règles.
+/// Rule engine statistics.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RuleEngineStats {
@@ -835,7 +835,7 @@ pub struct RuleEngineStats {
     pub total_matched: u64,
 }
 
-/// Retourne les statistiques du moteur.
+/// Returns rule engine statistics.
 pub fn get_stats() -> RuleEngineStats {
     RuleEngineStats {
         active_rules: RULE_COUNT.load(Ordering::Relaxed),
@@ -844,13 +844,13 @@ pub fn get_stats() -> RuleEngineStats {
     }
 }
 
-/// Réinitialise les statistiques.
+/// Resets statistics.
 pub fn reset_stats() {
     RULES_EVALUATED.store(0, Ordering::Relaxed);
     RULES_MATCHED.store(0, Ordering::Relaxed);
 }
 
-/// Initialise le moteur de règles.
+/// Initializes the rule engine.
 pub fn yara_init() {
     let mut engine = RULE_ENGINE.lock();
     for i in 0..MAX_RULES {

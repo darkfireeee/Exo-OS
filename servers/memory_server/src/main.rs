@@ -1,13 +1,13 @@
 #![no_std]
 #![no_main]
 
-//! # memory_server — politique mémoire Ring 1
+//! # memory_server — Ring 1 memory policy
 //!
-//! Ce serveur expose un plan de contrôle mémoire cohérent avec GI-06 :
-//! - quotas par PID ;
-//! - régions anonymes backed localement par `mmap` ;
-//! - handles opaques plutôt que des adresses physiques ;
-//! - sous-service SHM de contrôle pour les régions partageables.
+//! This server exposes a memory control plane consistent with GI-06:
+//! - per-PID quotas;
+//! - anonymous regions locally backed by `mmap`;
+//! - opaque handles rather than physical addresses;
+//! - SHM control sub-service for shareable regions.
 
 use spin::Mutex;
 
@@ -53,8 +53,8 @@ fn dispatch(request: &MemoryRequest) -> MemoryReply {
 
     match request.msg_type {
         MEMORY_MSG_ALLOC => {
-            // FIX-APP-04 (Security_Application_Audit §GAP-04) : handle_alloc alloue
-            // exclusivement dans l'espace d'adressage de request.sender_pid.
+            // FIX-APP-04 (Security_Application_Audit §GAP-04): handle_alloc allocates
+            // exclusively in the address space of request.sender_pid.
             if request.sender_pid == 0 {
                 MemoryReply::error(exo_syscall_abi::EACCES)
             } else {
@@ -62,11 +62,11 @@ fn dispatch(request: &MemoryRequest) -> MemoryReply {
             }
         }
         MEMORY_MSG_FREE => {
-            // FIX-APP-04: free autorisé par le propriétaire ou init_server (PID 1).
+            // FIX-APP-04: free allowed by the owner or init_server (PID 1).
             service.handle_free(request.sender_pid, &request.payload)
         }
         MEMORY_MSG_PROTECT => {
-            // FIX-APP-04: mprotect cross-PID requiert PID 1 (init).
+            // FIX-APP-04: cross-PID mprotect requires PID 1 (init).
             service.handle_protect(request.sender_pid, &request.payload)
         }
         MEMORY_MSG_QUERY => service.handle_query(request.sender_pid, &request.payload),

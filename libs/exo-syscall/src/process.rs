@@ -1,4 +1,4 @@
-//! Primitives processus, threads, horloge, futex et pledge.
+//! Process, thread, clock, futex, and pledge primitives.
 
 use crate::{abi, decode_ret, SysError, SysResult};
 
@@ -93,7 +93,7 @@ pub unsafe fn execve(
     argv: *const *const u8,
     envp: *const *const u8,
 ) -> SysResult<()> {
-    // RÈGLE PROC-08 : argv ne doit jamais être NULL.
+    // RULE PROC-08: argv must never be NULL.
     if path_cstr.is_null() || argv.is_null() {
         return Err(SysError::EFAULT);
     }

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
 tools/split_exceptions.py
-Découpe modulaire de kernel/src/arch/x86_64/exceptions.rs (1 692 lignes) en :
-  - frame.rs       : ExceptionFrame, scheduler C-ABI bridges, retours user, panic, stats
-  - stubs.rs       : Macros ASM et déclarations global_asm! des vecteurs 0-255
-  - cpu_faults.rs  : Handlers CPU (divide error, GPF, double fault, invalid opcode, etc.)
-  - page_fault.rs  : Handler #PF complet (CoW, demand paging, KPTI sync, diagnostics)
-  - irq.rs         : IRQ matérielles (timer, spurious, générique) et IPI inter-CPU
-  - mod.rs         : Façade et réexports complets
+Modular split of kernel/src/arch/x86_64/exceptions.rs (1,692 lines) into:
+  - frame.rs       : ExceptionFrame, scheduler C-ABI bridges, user returns, panic, stats
+  - stubs.rs       : ASM macros and global_asm! declarations for vectors 0-255
+  - cpu_faults.rs  : CPU handlers (divide error, GPF, double fault, invalid opcode, etc.)
+  - page_fault.rs  : Full #PF handler (CoW, demand paging, KPTI sync, diagnostics)
+  - irq.rs         : Hardware IRQs (timer, spurious, generic) and inter-CPU IPIs
+  - mod.rs         : Facade and full re-exports
 """
 
 import subprocess
@@ -67,7 +67,7 @@ use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, r
     # 415..582 : queue_signal_for_current .. diag_user_exception_dump .. debug_read_cr3
     # 1623..1692: kernel_panic_exception .. instrumentation stats (exc_count...)
     frame_raw = slice_lines(22, 94) + "\n" + slice_lines(309, 373) + "\n" + slice_lines(415, 582) + "\n" + slice_lines(1623, 1692)
-    # Dans frame, déclarer les static EXC_COUNTERS etc. en pub
+    # In frame, declare static EXC_COUNTERS etc. as pub
     frame_raw = frame_raw.replace("static EXC_COUNTERS:", "pub static EXC_COUNTERS:")
     frame_raw = frame_raw.replace("static NMI_COUNT:", "pub static NMI_COUNT:")
     frame_raw = frame_raw.replace("static MC_COUNT:", "pub static MC_COUNT:")
@@ -75,7 +75,7 @@ use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, r
     frame_raw = frame_raw.replace("static TIMER_IRQ_COUNT:", "pub static TIMER_IRQ_COUNT:")
     frame_raw = frame_raw.replace("static SPURIOUS_IRQ_COUNT:", "pub static SPURIOUS_IRQ_COUNT:")
     frame_raw = frame_raw.replace("static FPU_DEVICE_NOT_AVAIL_COUNT:", "pub static FPU_DEVICE_NOT_AVAIL_COUNT:")
-    # Ajouter USER_PF_DEBUG_COUNT toujours disponible
+    # Add USER_PF_DEBUG_COUNT so it is always available
     frame_raw += "\npub static USER_PF_DEBUG_COUNT: AtomicU64 = AtomicU64::new(0);\n"
     frame_code = FRAME_HEADER + "\n" + fix_arch_refs(make_pub(frame_raw))
     with open(os.path.join(OUT_DIR, "frame.rs"), "w", encoding="utf-8") as f:

@@ -1,7 +1,7 @@
 #!/bin/bash
-# -d int sur le build courant (frame pointers) : trouve l'IP cpl=0 DOMINANT
-# (statistique, fiable) et le resout en source. Determine si le spin est dans
-# .text (code legitime qui boucle) ou .data (execution sauvage).
+# -d int on current build (frame pointers): finds the DOMINANT cpl=0 IP
+# (statistical, reliable) and resolves it to source. Determines if the spin is in
+# .text (legitimate looping code) or .data (wild execution).
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

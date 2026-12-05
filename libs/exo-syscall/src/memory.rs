@@ -1,4 +1,4 @@
-//! Primitives mémoire : `mmap` (9), `mprotect` (10), `munmap` (11), `mremap` (25).
+//! Memory primitives: `mmap` (9), `mprotect` (10), `munmap` (11), `mremap` (25).
 
 use crate::{abi, decode_ret, SysResult};
 

@@ -10,9 +10,9 @@ use super::*;
 
 // ── Kernel Security Feed (TIER 3.1) ─────────────────────────────────────────
 
-/// Miroir de `kernel::security::shield_feed::ShieldEvent` (40 octets, ABI stable
-/// du syscall `SYS_EXO_SHIELD_DRAIN`). Le kernel pousse les événements de sécurité
-/// (refus IPC/syscall, …) ici ; on les draine et on les injecte dans le moteur.
+/// Mirror of `kernel::security::shield_feed::ShieldEvent` (40 bytes, stable ABI
+/// of syscall `SYS_EXO_SHIELD_DRAIN`). The kernel pushes security events
+/// (IPC/syscall denials, etc.) here; we drain and inject them into the engine.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KShieldEvent {
@@ -45,8 +45,8 @@ impl KShieldEvent {
 
 pub const SHIELD_FEED_BATCH: usize = 64;
 
-/// Mappe la catégorie d'événement du feed kernel vers `engine::EventType`
-/// (valeurs différentes — cf. shield_feed::event_type côté kernel).
+/// Maps the kernel feed event category to `engine::EventType`
+/// (different values — see shield_feed::event_type on the kernel side).
 pub fn map_kernel_event_type(et: u8) -> engine::EventType {
     match et {
         0 => engine::EventType::Process,    // kernel PROCESS
@@ -59,9 +59,9 @@ pub fn map_kernel_event_type(et: u8) -> engine::EventType {
     }
 }
 
-/// Draine le feed d'événements de sécurité kernel→shield et injecte chaque
-/// événement dans le pipeline NGAV (hooks + moteur + confinement auto). C'est le
-/// FEED réel qui rend le NGAV non-aveugle (TIER 3.1).
+/// Drains the kernel→shield security event feed and injects each
+/// event into the NGAV pipeline (hooks + engine + auto-containment). This is the
+/// live FEED that prevents the NGAV from being blind (TIER 3.1).
 pub fn drain_shield_feed() {
     let mut buf = [KShieldEvent::zero(); SHIELD_FEED_BATCH];
     let empty_payload = [0u8; syscall::IPC_INLINE_PAYLOAD_SIZE];
@@ -95,7 +95,7 @@ pub fn drain_shield_feed() {
                 timestamp: tick,
                 severity: engine::ThreatLevel::from_u8(ev.severity),
             };
-            // Pipeline NGAV : hooks + ML ensemble + soumission moteur.
+            // NGAV pipeline: hooks + ML ensemble + engine submission.
             let hook_result = process_security_hooks(&event, &empty_payload);
             let data = behaviour_data_for_event(&event, &hook_result);
             let fv = ml::FeatureExtractor::extract(&data);

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot (iso deja construit avec frame pointers) + halt en plein spin + bt propre.
+# Boot (iso already built with frame pointers) + halt mid-spin + clean bt.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

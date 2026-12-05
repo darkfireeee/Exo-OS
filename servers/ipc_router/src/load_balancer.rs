@@ -1,51 +1,51 @@
-//! # load_balancer — Répartition de charge IPC (ipc_router PID 2)
+//! # load_balancer — IPC Load Balancing (ipc_router PID 2)
 //!
-//! Système de répartition de charge pour les services multi-instances.
-//! Supporte Round-Robin, LeastLoaded, WeightedRandom, et PriorityBased.
-//! Intègre un Circuit Breaker pour éviter les instances défaillantes.
+//! Load-balancing system for multi-instance services.
+//! Supports Round-Robin, LeastLoaded, WeightedRandom, and PriorityBased.
+//! Includes a Circuit Breaker to avoid failing instances.
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin
-//! - IPC-02 : pas de Vec/String/Box
+//! ## Rules
+//! - NS-01: only core::sync::atomic + spin
+//! - IPC-02: no Vec/String/Box
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Nombre maximum d'instances par service.
+/// Maximum number of instances per service.
 const MAX_INSTANCES: usize = 16;
 
-/// Nombre maximum de pools de services.
+/// Maximum number of service pools.
 const MAX_POOLS: usize = 10;
 
-/// Nombre maximum de circuits breakers.
+/// Maximum number of circuit breakers.
 const MAX_CIRCUITS: usize = 16;
 
-/// Seuil de pannes pour ouvrir un circuit breaker.
+/// Failure threshold to open a circuit breaker.
 const CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
 
-/// Durée du circuit breaker ouvert (en cycles TSC, ~30 secondes).
+/// Open circuit breaker duration (in TSC cycles, ~30 seconds).
 const CIRCUIT_OPEN_DURATION_TSC: u64 = 90_000_000_000;
 
-/// Durée du half-open (en cycles TSC, ~5 secondes).
+/// Half-open duration (in TSC cycles, ~5 seconds).
 const CIRCUIT_HALF_OPEN_DURATION_TSC: u64 = 15_000_000_000;
 
-/// Timeout de heartbeat (en cycles TSC, ~5 secondes).
+/// Heartbeat timeout (in TSC cycles, ~5 seconds).
 const HEARTBEAT_TIMEOUT_TSC: u64 = 15_000_000_000;
 
-// ── Stratégies de répartition ────────────────────────────────────────────────
+// ── Load-Balancing Strategies ────────────────────────────────────────────────
 
-/// Stratégie de sélection d'instance.
+/// Instance selection strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LoadStrategy {
-    /// Round-robin séquentiel.
+    /// Sequential round-robin.
     RoundRobin = 0,
-    /// Instance avec la charge la plus faible.
+    /// Instance with the lowest load.
     LeastLoaded = 1,
-    /// Random pondéré par le poids.
+    /// Weight-proportional random selection.
     WeightedRandom = 2,
-    /// Basé sur la priorité des instances.
+    /// Based on instance priority.
     PriorityBased = 3,
 }
 
@@ -61,17 +61,17 @@ impl LoadStrategy {
     }
 }
 
-// ── État du Circuit Breaker ──────────────────────────────────────────────────
+// ── Circuit Breaker State ────────────────────────────────────────────────────
 
-/// État d'un circuit breaker.
+/// State of a circuit breaker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CircuitState {
-    /// Circuit fermé : tout passe.
+    /// Circuit closed: all traffic passes.
     Closed = 0,
-    /// Circuit ouvert : tout est rejeté.
+    /// Circuit open: all traffic is rejected.
     Open = 1,
-    /// Circuit semi-ouvert : un essai est autorisé.
+    /// Circuit half-open: trial requests are allowed.
     HalfOpen = 2,
 }
 
@@ -86,30 +86,30 @@ impl CircuitState {
     }
 }
 
-// ── Instance de service ──────────────────────────────────────────────────────
+// ── Service Instance ─────────────────────────────────────────────────────────
 
-/// Représente une instance d'un service.
+/// Represents an instance of a service.
 #[repr(C)]
 struct ServiceInstance {
-    /// PID de l'instance.
+    /// Instance PID.
     pid: u32,
-    /// Score de charge (plus bas = moins chargé).
+    /// Load score (lower = less loaded).
     load_score: AtomicU32,
-    /// Poids pour la sélection (plus élevé = plus de trafic).
+    /// Selection weight (higher = more traffic).
     weight: u32,
-    /// Priorité (plus élevé = préféré).
+    /// Priority (higher = preferred).
     priority: u8,
-    /// Instance vivante ?
+    /// Whether the instance is alive.
     is_alive: AtomicU8,
-    /// TSC du dernier heartbeat.
+    /// TSC of the last heartbeat.
     last_heartbeat_tsc: AtomicU64,
-    /// Messages en attente.
+    /// Pending messages.
     pending_messages: AtomicU32,
-    /// Latence moyenne (en cycles TSC).
+    /// Average latency (in TSC cycles).
     avg_latency: AtomicU64,
-    /// Taux d'erreur (pourcentage × 100).
+    /// Error rate (percentage × 100).
     error_rate: AtomicU32,
-    /// État actif dans le pool.
+    /// Active flag within the pool.
     active: AtomicU8,
 }
 
@@ -130,22 +130,22 @@ impl ServiceInstance {
     }
 }
 
-// ── Pool de services ─────────────────────────────────────────────────────────
+// ── Service Pool ─────────────────────────────────────────────────────────────
 
-/// Pool d'instances pour un service.
+/// Instance pool for a service.
 #[repr(C)]
 struct ServicePool {
-    /// ID du service.
+    /// Service ID.
     service_id: u32,
-    /// Instances du pool.
+    /// Pool instances.
     instances: [ServiceInstance; MAX_INSTANCES],
-    /// Nombre d'instances.
+    /// Instance count.
     instance_count: AtomicU32,
-    /// Index du round-robin.
+    /// Round-robin index.
     round_robin_index: AtomicU32,
-    /// Stratégie de sélection.
+    /// Selection strategy.
     strategy: AtomicU8,
-    /// État actif.
+    /// Active flag.
     active: AtomicU8,
 }
 
@@ -169,20 +169,20 @@ impl ServicePool {
 
 // ── Circuit Breaker ──────────────────────────────────────────────────────────
 
-/// Circuit breaker pour une instance.
+/// Circuit breaker for an instance.
 #[repr(C)]
 struct CircuitBreaker {
-    /// PID de l'instance.
+    /// Instance PID.
     pid: u32,
-    /// Nombre de pannes consécutives.
+    /// Consecutive failure count.
     failure_count: AtomicU32,
-    /// TSC de la dernière panne.
+    /// TSC of the last failure.
     last_failure_tsc: AtomicU64,
-    /// État du circuit.
+    /// Circuit state.
     state: AtomicU8,
-    /// Nombre de succès en half-open.
+    /// Success count in half-open state.
     half_open_successes: AtomicU32,
-    /// État actif.
+    /// Active flag.
     active: AtomicU8,
 }
 
@@ -199,7 +199,7 @@ impl CircuitBreaker {
     }
 }
 
-// ── Stockage statique ────────────────────────────────────────────────────────
+// ── Static Storage ───────────────────────────────────────────────────────────
 
 static POOLS: spin::Mutex<[ServicePool; MAX_POOLS]> = spin::Mutex::new({
     const P: ServicePool = ServicePool::new();
@@ -213,7 +213,7 @@ static CIRCUITS: spin::Mutex<[CircuitBreaker; MAX_CIRCUITS]> = spin::Mutex::new(
     [C; MAX_CIRCUITS]
 });
 
-// ── Lecture TSC ──────────────────────────────────────────────────────────────
+// ── TSC Read ─────────────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -230,14 +230,14 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-// ── Sélection d'instance ─────────────────────────────────────────────────────
+// ── Instance Selection ───────────────────────────────────────────────────────
 
-/// Sélectionne la meilleure instance selon la stratégie configurée.
+/// Selects the best instance according to the configured strategy.
 pub fn select_instance(service_id: u32) -> Option<u32> {
     let pools = POOLS.lock();
     let pool_count = POOL_COUNT.load(Ordering::Acquire) as usize;
 
-    // Trouver le pool pour ce service
+    // Find the pool for this service
     let pool_idx = {
         let mut found = None;
         for i in 0..pool_count.min(MAX_POOLS) {
@@ -278,7 +278,7 @@ fn instance_selectable(inst: &ServiceInstance) -> bool {
         && check_circuit(inst.pid) != CircuitState::Open
 }
 
-/// Sélection Round-Robin : alterne cycliquement entre les instances.
+/// Round-Robin selection: cycles across instances.
 fn select_round_robin(pool: &ServicePool, count: usize) -> Option<u32> {
     let start = pool.round_robin_index.fetch_add(1, Ordering::AcqRel) as usize;
 
@@ -293,7 +293,7 @@ fn select_round_robin(pool: &ServicePool, count: usize) -> Option<u32> {
         }
     }
 
-    // Fallback : instance vivante en half-open (jamais CircuitState::Open).
+    // Fallback: live instance in half-open state (never CircuitState::Open).
     for offset in 0..count {
         let idx = (start + offset) % count;
         let inst = &pool.instances[idx];
@@ -305,7 +305,7 @@ fn select_round_robin(pool: &ServicePool, count: usize) -> Option<u32> {
     None
 }
 
-/// Sélection Least-Loaded : l'instance avec le moins de messages en attente.
+/// Least-Loaded selection: instance with the fewest pending messages.
 fn select_least_loaded(pool: &ServicePool, count: usize) -> Option<u32> {
     let mut best_idx: Option<usize> = None;
     let mut best_load = u32::MAX;
@@ -326,9 +326,9 @@ fn select_least_loaded(pool: &ServicePool, count: usize) -> Option<u32> {
     best_idx.map(|idx| pool.instances[idx].pid)
 }
 
-/// Sélection Weighted Random : probabiliste selon les poids.
+/// Weighted Random selection: probabilistic according to weights.
 fn select_weighted_random(pool: &ServicePool, count: usize) -> Option<u32> {
-    // Somme des poids des instances vivantes et éligibles.
+    // Sum of weights for live, eligible instances.
     let mut total_weight: u64 = 0;
     let mut weights = [0u64; MAX_INSTANCES];
 
@@ -344,7 +344,7 @@ fn select_weighted_random(pool: &ServicePool, count: usize) -> Option<u32> {
         return None;
     }
 
-    // Pseudo-aléatoire via TSC
+    // Pseudo-random via TSC
     let seed = read_tsc();
     let mut rng = seed;
     rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -366,7 +366,7 @@ fn select_weighted_random(pool: &ServicePool, count: usize) -> Option<u32> {
     None
 }
 
-/// Sélection Priority-Based : l'instance avec la plus haute priorité.
+/// Priority-Based selection: instance with the highest priority.
 fn select_priority_based(pool: &ServicePool, count: usize) -> Option<u32> {
     let mut best_idx: Option<usize> = None;
     let mut best_priority: u8 = 0;
@@ -388,7 +388,7 @@ fn select_priority_based(pool: &ServicePool, count: usize) -> Option<u32> {
 
 // ── Circuit Breaker ──────────────────────────────────────────────────────────
 
-/// Vérifie l'état du circuit breaker pour un PID.
+/// Checks the circuit breaker state for a PID.
 pub fn check_circuit(pid: u32) -> CircuitState {
     let now = read_tsc();
     let circuits = CIRCUITS.lock();
@@ -411,7 +411,7 @@ pub fn check_circuit(pid: u32) -> CircuitState {
                 CircuitState::HalfOpen => {
                     let last = circuit.last_failure_tsc.load(Ordering::Acquire);
                     if now.wrapping_sub(last) > CIRCUIT_HALF_OPEN_DURATION_TSC {
-                        // Expiration sans rétablissement → retour à Open.
+                        // Expired without recovery → transition back to Open.
                         drop(circuits);
                         set_circuit_state(pid, CircuitState::Open);
                         return CircuitState::Open;
@@ -425,11 +425,11 @@ pub fn check_circuit(pid: u32) -> CircuitState {
         }
     }
 
-    // Pas de circuit = fermé (tout passe)
+    // No circuit = closed (all traffic passes)
     CircuitState::Closed
 }
 
-/// Change l'état du circuit breaker.
+/// Updates the circuit breaker state.
 fn set_circuit_state(pid: u32, new_state: CircuitState) {
     let mut circuits = CIRCUITS.lock();
     let now = read_tsc();
@@ -447,7 +447,7 @@ fn set_circuit_state(pid: u32, new_state: CircuitState) {
         }
     }
 
-    // Créer un nouveau circuit si nécessaire
+    // Create a new circuit if needed
     if new_state == CircuitState::Open {
         for circuit in circuits.iter_mut() {
             if circuit.active.load(Ordering::Acquire) == 0 {
@@ -463,7 +463,7 @@ fn set_circuit_state(pid: u32, new_state: CircuitState) {
     }
 }
 
-/// Enregistre un échec pour une instance (circuit breaker).
+/// Records a failure for an instance (circuit breaker).
 pub fn record_failure(pid: u32) {
     let mut circuits = CIRCUITS.lock();
 
@@ -481,13 +481,13 @@ pub fn record_failure(pid: u32) {
                     }
                 }
                 CircuitState::HalfOpen => {
-                    // Échec en half-open → retour à open
+                    // Failure in half-open → transition back to open
                     circuit.state.store(CircuitState::Open as u8, Ordering::Release);
                     circuit.last_failure_tsc.store(read_tsc(), Ordering::Release);
                     circuit.half_open_successes.store(0, Ordering::Release);
                 }
                 CircuitState::Open => {
-                    // Déjà ouvert, juste mettre à jour le TSC
+                    // Already open, just update the TSC
                     circuit.last_failure_tsc.store(read_tsc(), Ordering::Release);
                 }
             }
@@ -495,7 +495,7 @@ pub fn record_failure(pid: u32) {
         }
     }
 
-    // Créer un circuit pour ce PID
+    // Create a circuit for this PID
     for circuit in circuits.iter_mut() {
         if circuit.active.load(Ordering::Acquire) == 0 {
             circuit.pid = pid;
@@ -508,7 +508,7 @@ pub fn record_failure(pid: u32) {
     }
 }
 
-/// Enregistre un succès pour une instance (circuit breaker).
+/// Records a success for an instance (circuit breaker).
 pub fn record_success(pid: u32) {
     let circuits = CIRCUITS.lock();
 
@@ -521,20 +521,20 @@ pub fn record_success(pid: u32) {
                 CircuitState::HalfOpen => {
                     let successes = circuit.half_open_successes.fetch_add(1, Ordering::AcqRel) + 1;
                     if successes >= 3 {
-                        // Assez de succès → fermer le circuit
+                        // Enough successes → close the circuit
                         circuit.state.store(CircuitState::Closed as u8, Ordering::Release);
                         circuit.failure_count.store(0, Ordering::Release);
                     }
                 }
                 CircuitState::Closed => {
-                    // Réduire le compteur de pannes
+                    // Decrement the failure counter
                     let current = circuit.failure_count.load(Ordering::Acquire);
                     if current > 0 {
                         circuit.failure_count.store(current - 1, Ordering::Release);
                     }
                 }
                 CircuitState::Open => {
-                    // Ignorer les succès quand le circuit est ouvert
+                    // Ignore successes while the circuit is open
                 }
             }
             return;
@@ -542,14 +542,14 @@ pub fn record_success(pid: u32) {
     }
 }
 
-// ── Gestion des pools ────────────────────────────────────────────────────────
+// ── Pool Management ──────────────────────────────────────────────────────────
 
-/// Enregistre une nouvelle instance dans un pool de service.
+/// Registers a new instance in a service pool.
 pub fn register_instance(service_id: u32, pid: u32, weight: u32, priority: u8) -> bool {
     let mut pools = POOLS.lock();
     let pool_count = POOL_COUNT.load(Ordering::Acquire) as usize;
 
-    // Trouver le pool existant ou en créer un
+    // Find the existing pool or create a new one
     let pool_idx = {
         let mut found = None;
         for i in 0..pool_count.min(MAX_POOLS) {
@@ -564,7 +564,7 @@ pub fn register_instance(service_id: u32, pid: u32, weight: u32, priority: u8) -
     let pool_idx = match pool_idx {
         Some(idx) => idx,
         None => {
-            // Créer un nouveau pool
+            // Create a new pool
             let mut new_idx = None;
             for i in 0..MAX_POOLS {
                 if pools[i].active.load(Ordering::Acquire) == 0 {
@@ -588,17 +588,17 @@ pub fn register_instance(service_id: u32, pid: u32, weight: u32, priority: u8) -
     let pool = &mut pools[pool_idx];
     let count = pool.instance_count.load(Ordering::Acquire) as usize;
 
-    // Vérifier si l'instance existe déjà
+    // Check if the instance already exists
     for i in 0..count.min(MAX_INSTANCES) {
         if pool.instances[i].active.load(Ordering::Acquire) != 0 && pool.instances[i].pid == pid {
-            // Mettre à jour le poids et la priorité
+            // Update weight and priority
             pool.instances[i].weight = weight;
             pool.instances[i].priority = priority;
             return true;
         }
     }
 
-    // Ajouter une nouvelle instance
+    // Add a new instance
     if count >= MAX_INSTANCES {
         return false;
     }
@@ -618,7 +618,7 @@ pub fn register_instance(service_id: u32, pid: u32, weight: u32, priority: u8) -
     true
 }
 
-/// Retire une instance d'un pool en compactant le tableau pour préserver [0..count).
+/// Removes an instance from a pool, compacting the array to preserve [0..count).
 pub fn unregister_instance(service_id: u32, pid: u32) -> bool {
     let mut pools = POOLS.lock();
 
@@ -673,7 +673,7 @@ pub fn unregister_instance(service_id: u32, pid: u32) -> bool {
     false
 }
 
-/// Met à jour la charge et rafraîchit le timestamp de heartbeat d'une instance.
+/// Updates an instance's load and refreshes its heartbeat timestamp.
 pub fn update_load(pid: u32, pending: u32, latency_tsc: u64) {
     let now = read_tsc();
     let pools = POOLS.lock();
@@ -694,7 +694,7 @@ pub fn update_load(pid: u32, pending: u32, latency_tsc: u64) {
     }
 }
 
-/// Vérifie la santé d'une instance via son heartbeat.
+/// Checks an instance's health via its heartbeat.
 pub fn check_health(pid: u32) -> bool {
     let now = read_tsc();
     let pools = POOLS.lock();
@@ -712,9 +712,9 @@ pub fn check_health(pid: u32) -> bool {
     false
 }
 
-/// Rééquilibre les instances quand une instance rejoint ou quitte.
+/// Rebalances instances when an instance joins or leaves.
 pub fn rebalance(service_id: u32) {
-    // Réinitialiser le round-robin pour une distribution équitable
+    // Reset round-robin for fair distribution
     let pools = POOLS.lock();
 
     for pool in pools.iter() {
@@ -725,8 +725,7 @@ pub fn rebalance(service_id: u32) {
     }
 }
 
-/// Initialise le load balancer.
+/// Initializes the load balancer.
 pub fn load_balancer_init() {
-    // Les pools seront créés dynamiquement au fur et à mesure
-    // que les services s'enregistrent via IPC
+    // Pools are created dynamically as services register via IPC.
 }

@@ -1,9 +1,9 @@
-//! Structures DMA AHCI : Command Header, PRDT entry, FIS Register H2D.
+//! AHCI DMA structures: Command Header, PRDT entry, FIS Register H2D.
 //!
-//! Encodage **pur** (pas de MMIO) → testable. C'est ici que vivent les bugs de
-//! driver classiques (DBC non 0-based, LBA48 mal empaqueté, CFL faux).
+//! **Pure** encoding (no MMIO) → testable. This is where classic driver bugs
+//! live (non-0-based DBC, mispacked LBA48, wrong CFL).
 
-// ── Commandes ATA ────────────────────────────────────────────────────────────
+// ── ATA commands ─────────────────────────────────────────────────────────────
 
 pub mod ata {
     pub const READ_DMA_EXT: u8 = 0x25;
@@ -12,33 +12,33 @@ pub mod ata {
     pub const FLUSH_CACHE_EXT: u8 = 0xEA;
 }
 
-/// Type de FIS Register Host-to-Device.
+/// Register Host-to-Device FIS type.
 pub const FIS_TYPE_REG_H2D: u8 = 0x27;
 
-// ── Command Header (32 octets ; 32 par liste, alignée 1 Kio) ─────────────────
+// ── Command Header (32 bytes; 32 per list, 1 KiB aligned) ────────────────────
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct CmdHeader {
-    /// DW0 bits 15:0 : CFL[4:0], A[5], W[6], P[7], R[8], B[9], C[10], PMP[15:12].
+    /// DW0 bits 15:0: CFL[4:0], A[5], W[6], P[7], R[8], B[9], C[10], PMP[15:12].
     pub flags: u16,
-    /// DW0 bits 31:16 : PRDTL (nombre d'entrées PRDT).
+    /// DW0 bits 31:16: PRDTL (number of PRDT entries).
     pub prdtl: u16,
-    /// DW1 : PRDBC (octets transférés ; écrit par le HBA).
+    /// DW1: PRDBC (bytes transferred; written by the HBA).
     pub prdbc: u32,
-    /// DW2 : CTBA (base de la command table, alignée 128 octets).
+    /// DW2: CTBA (command table base, 128-byte aligned).
     pub ctba: u32,
-    /// DW3 : CTBAU (base haute).
+    /// DW3: CTBAU (upper base address).
     pub ctbau: u32,
-    /// DW4-7 : réservé.
+    /// DW4-7: reserved.
     pub _rsv: [u32; 4],
 }
 
 const _: () = assert!(core::mem::size_of::<CmdHeader>() == 32);
 
 impl CmdHeader {
-    /// `cfl_dwords` = longueur du Command FIS en dwords (5 pour FIS_REG_H2D).
-    /// `write` → bit W. `prdtl` = nombre d'entrées PRDT. `ctba_phys` aligné 128.
+    /// `cfl_dwords` = Command FIS length in dwords (5 for FIS_REG_H2D).
+    /// `write` → W bit. `prdtl` = number of PRDT entries. `ctba_phys` 128-byte aligned.
     pub fn new(cfl_dwords: u8, write: bool, prdtl: u16, ctba_phys: u64) -> Self {
         let mut flags = (cfl_dwords as u16) & 0x1F;
         if write {
@@ -64,27 +64,27 @@ impl CmdHeader {
     }
 }
 
-// ── PRDT entry (16 octets) ───────────────────────────────────────────────────
+// ── PRDT entry (16 bytes) ────────────────────────────────────────────────────
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct PrdtEntry {
-    pub dba: u32,  // Data Base Address (bas)
-    pub dbau: u32, // Data Base Address (haut)
+    pub dba: u32,  // Data Base Address (low)
+    pub dbau: u32, // Data Base Address (high)
     pub _rsv: u32,
-    /// DBC[21:0] (octets - 1, 0-based, max 4 Mio), I[31] = interrupt.
+    /// DBC[21:0] (bytes - 1, 0-based, max 4 MiB), I[31] = interrupt.
     pub dbc: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<PrdtEntry>() == 16);
 
-/// Taille max d'un transfert par entrée PRDT : 4 Mio (DBC 22 bits, 0-based).
+/// Maximum transfer size per PRDT entry: 4 MiB (22-bit DBC, 0-based).
 pub const PRDT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 impl PrdtEntry {
-    /// `byte_count` = octets de la région (1..=4 Mio). `interrupt` → bit I.
-    /// Retourne `None` si la taille est nulle ou > 4 Mio (refus, pas d'encodage
-    /// silencieusement tronqué — anti-corruption).
+    /// `byte_count` = region byte count (1..=4 MiB). `interrupt` → I bit.
+    /// Returns `None` if size is zero or > 4 MiB (rejected rather than
+    /// silently truncated — anti-corruption).
     pub fn new(addr: u64, byte_count: usize, interrupt: bool) -> Option<Self> {
         if byte_count == 0 || byte_count > PRDT_MAX_BYTES {
             return None;
@@ -107,14 +107,14 @@ impl PrdtEntry {
     }
 }
 
-// ── FIS Register Host-to-Device (20 octets) ──────────────────────────────────
+// ── FIS Register Host-to-Device (20 bytes) ───────────────────────────────────
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FisRegH2D {
     pub fis_type: u8, // 0x27
-    pub pmport_c: u8, // bit 7 = C (1 = commande)
-    pub command: u8,  // commande ATA
+    pub pmport_c: u8, // bit 7 = C (1 = command)
+    pub command: u8,  // ATA command
     pub featurel: u8,
     pub lba0: u8, // LBA 7:0
     pub lba1: u8, // LBA 15:8
@@ -133,16 +133,16 @@ pub struct FisRegH2D {
 
 const _: () = assert!(core::mem::size_of::<FisRegH2D>() == 20);
 
-/// Longueur du FIS Register H2D en dwords (pour CFL).
+/// Length of Register H2D FIS in dwords (for CFL).
 pub const FIS_H2D_DWORDS: u8 = 5;
 
 impl FisRegH2D {
-    /// Construit un FIS READ/WRITE DMA EXT (LBA48). `lba` = LBA de départ
-    /// (48 bits utiles), `sectors` = nombre de secteurs.
+    /// Builds a READ/WRITE DMA EXT (LBA48) FIS. `lba` = starting LBA
+    /// (48 significant bits), `sectors` = sector count.
     pub fn read_write(write: bool, lba: u64, sectors: u16) -> Self {
         Self {
             fis_type: FIS_TYPE_REG_H2D,
-            pmport_c: 1 << 7, // C = 1 (commande)
+            pmport_c: 1 << 7, // C = 1 (command)
             command: if write {
                 ata::WRITE_DMA_EXT
             } else {
@@ -152,7 +152,7 @@ impl FisRegH2D {
             lba0: lba as u8,
             lba1: (lba >> 8) as u8,
             lba2: (lba >> 16) as u8,
-            device: 1 << 6, // mode LBA
+            device: 1 << 6, // LBA mode
             lba3: (lba >> 24) as u8,
             lba4: (lba >> 32) as u8,
             lba5: (lba >> 40) as u8,
@@ -165,7 +165,7 @@ impl FisRegH2D {
         }
     }
 
-    /// Construit un FIS IDENTIFY DEVICE (0xEC).
+    /// Builds an IDENTIFY DEVICE (0xEC) FIS.
     pub fn identify() -> Self {
         Self {
             fis_type: FIS_TYPE_REG_H2D,
@@ -176,7 +176,7 @@ impl FisRegH2D {
         }
     }
 
-    /// Construit un FIS FLUSH CACHE EXT (0xEA).
+    /// Builds a FLUSH CACHE EXT (0xEA) FIS.
     pub fn flush() -> Self {
         Self {
             fis_type: FIS_TYPE_REG_H2D,
@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn fis_packs_lba48_and_count() {
-        // LBA48 = 0x00AB_CDEF_1234, 8 secteurs, lecture.
+        // LBA48 = 0x00AB_CDEF_1234, 8 sectors, read.
         let f = FisRegH2D::read_write(false, 0x0000_ABCD_EF12_3456 & 0xFFFF_FFFF_FFFF, 8);
         assert_eq!(f.fis_type, FIS_TYPE_REG_H2D);
         assert_eq!(f.command, ata::READ_DMA_EXT);

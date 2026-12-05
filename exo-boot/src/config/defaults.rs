@@ -1,77 +1,77 @@
-//! defaults.rs — Configuration par défaut du bootloader.
+//! defaults.rs — Default bootloader configuration.
 //!
-//! `BootConfig` = structure de configuration parsée depuis `exo-boot.cfg`.
-//! Si le fichier est absent, les valeurs par défaut sont sûres et fonctionnelles.
+//! `BootConfig` = configuration struct parsed from `exo-boot.cfg`.
+//! If the file is missing, the default values are safe and functional.
 //!
-//! RÈGLE : Aucune allocation — toutes les chaînes utilisent `arrayvec`.
+//! RULE: No allocation — all strings use `arrayvec`.
 
 use arrayvec::ArrayString;
 
-/// Taille maximale d'un chemin de fichier.
+/// Maximum length of a file path.
 const MAX_PATH_LEN: usize = 256;
 
-/// Configuration du bootloader Exo-OS.
+/// Exo-OS bootloader configuration.
 ///
-/// Chargée depuis `/EFI/exo-os/exo-boot.cfg` (UEFI)
-/// ou depuis le secteur de configuration BIOS.
+/// Loaded from `/EFI/exo-os/exo-boot.cfg` (UEFI)
+/// or from the BIOS configuration sector.
 #[derive(Debug, Clone)]
 pub struct BootConfig {
-    /// Chemin vers le kernel ELF (relatif à la racine ESP ou au disque BIOS).
+    /// Path to the ELF kernel (relative to the ESP root or BIOS disk).
     pub kernel_path:           ArrayString<MAX_PATH_LEN>,
-    /// KASLR activé (recommandé en production, désactivable pour debug).
+    /// KASLR enabled (recommended in production, can be disabled for debugging).
     pub kaslr_enabled:         bool,
-    /// Secure Boot obligatoire (si `true` et pas de Secure Boot → panic).
+    /// Secure Boot required (if `true` and Secure Boot is absent → panic).
     pub secure_boot_required:  bool,
-    /// Délai avant chargement (en secondes, 0 = immédiat).
+    /// Delay before loading (in seconds, 0 = immediate).
     pub boot_delay_secs:       u32,
-    /// Délai d'affichage du splash screen (en millisecondes).
+    /// Splash screen display duration (in milliseconds).
     pub splash_delay_ms:       u32,
-    /// Résolution préférée : largeur (0 = auto).
+    /// Preferred resolution: width (0 = auto).
     pub preferred_width:       u32,
-    /// Résolution préférée : hauteur (0 = auto).
+    /// Preferred resolution: height (0 = auto).
     pub preferred_height:      u32,
-    /// Mode verbeux (log détaillé sur ConOut + framebuffer).
+    /// Verbose mode (detailed log on ConOut + framebuffer).
     pub verbose:               bool,
     /// Serial debug output (COM1 @ 115200 baud).
     pub serial_debug:          bool,
 }
 
 impl BootConfig {
-    /// Crée une configuration avec les valeurs par défaut sûres.
+    /// Creates a configuration with safe default values.
     pub fn default_config() -> Self {
         let mut kernel_path = ArrayString::new();
-        // Chemin par défaut du kernel sur l'ESP UEFI
+        // Default kernel path on the UEFI ESP
         let _ = kernel_path.try_push_str("/EFI/exo-os/kernel.elf");
 
         Self {
             kernel_path,
-            kaslr_enabled:         true,   // Activé par défaut (sécurité)
-            secure_boot_required:  false,  // Désactivé — pour compatibilité dev
-            boot_delay_secs:       0,      // Démarrage immédiat
-            splash_delay_ms:       1500,   // 1.5s de splash screen
-            preferred_width:       0,      // Auto (GOP choisit le mieux)
+            kaslr_enabled:         true,   // Enabled by default (security)
+            secure_boot_required:  false,  // Disabled — for dev compatibility
+            boot_delay_secs:       0,      // Immediate boot
+            splash_delay_ms:       1500,   // 1.5s splash screen
+            preferred_width:       0,      // Auto (GOP selects the best mode)
             preferred_height:      0,
             verbose:               false,
             serial_debug:          false,
         }
     }
 
-    /// Crée une configuration pour le chemin BIOS.
+    /// Creates a configuration for the BIOS path.
     pub fn default_config_bios() -> Self {
         let mut cfg = Self::default_config();
-        // En mode BIOS, le kernel est à un offset fixe sur le disque
+        // In BIOS mode, the kernel is at a fixed offset on disk
         cfg.kernel_path.clear();
         let _ = cfg.kernel_path.try_push_str("kernel.elf");
         cfg
     }
 
-    /// Retourne le chemin kernel comme `&str`.
+    /// Returns the kernel path as `&str`.
     pub fn kernel_path_str(&self) -> &str {
         self.kernel_path.as_str()
     }
 
-    /// Valide la cohérence de la configuration.
-    /// Retourne `Err` si des valeurs incohérentes sont détectées.
+    /// Validates configuration consistency.
+    /// Returns `Err` if inconsistent values are detected.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.kernel_path.is_empty() {
             return Err(ConfigError::MissingKernelPath);
@@ -86,7 +86,7 @@ impl BootConfig {
     }
 }
 
-// ─── Erreurs ──────────────────────────────────────────────────────────────────
+// ─── Errors ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum ConfigError {

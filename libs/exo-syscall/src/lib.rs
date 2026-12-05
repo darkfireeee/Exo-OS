@@ -1,7 +1,7 @@
-//! `exo-syscall` — Couche d'appels système typée et `#![no_std]` pour Exo-OS.
+//! `exo-syscall` — Typed `#![no_std]` syscall layer for Exo-OS.
 //!
-//! Fournit des primitives `Result<usize, SysError>` au-dessus de `exo_syscall_abi`,
-//! utilisées par `exo-alloc`, `exo-rt`, `exo-libc` et `std::sys::exo_os`.
+//! Provides `Result<usize, SysError>` primitives over `exo_syscall_abi`,
+//! used by `exo-alloc`, `exo-rt`, `exo-libc`, and `std::sys::exo_os`.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -15,7 +15,7 @@ pub mod net;
 pub mod phoenix;
 pub mod process;
 
-/// Code d'erreur système POSIX / Exo-OS positif (`1..=4095`).
+/// Positive POSIX / Exo-OS system error code (`1..=4095`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct SysError(pub i32);
@@ -77,7 +77,7 @@ impl SysError {
 
 pub type SysResult<T = usize> = Result<T, SysError>;
 
-/// Convertit un retour brut de syscall (`i64`) en `SysResult<usize>`.
+/// Converts a raw syscall return (`i64`) into `SysResult<usize>`.
 #[inline(always)]
 pub const fn decode_ret(ret: i64) -> SysResult<usize> {
     if ret < 0 && ret >= -4095 {

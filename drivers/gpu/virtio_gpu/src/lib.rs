@@ -1,11 +1,11 @@
 #![no_std]
 #![allow(dead_code)]
 
-//! # `exo_virtio_gpu` — Pilote matériel Ring 1 VirtIO-GPU 1.2 2D & Curseur (`0x1AF4:0x1050`)
+//! # `exo_virtio_gpu` — Ring 1 VirtIO-GPU 1.2 2D & Cursor hardware driver (`0x1AF4:0x1050`)
 //!
-//! Implémente le transport PCI Modern VirtIO 1.2 + files split-ring DMA `controlq` (0)
-//! et `cursorq` (1) :
-//! - Négociation VirtIO 1.2 (`COMMON_CFG`, `NOTIFY_CFG`, `VIRTIO_F_VERSION_1`)
+//! Implements VirtIO 1.2 Modern PCI transport + split-ring DMA queues `controlq` (0)
+//! and `cursorq` (1):
+//! - VirtIO 1.2 negotiation (`COMMON_CFG`, `NOTIFY_CFG`, `VIRTIO_F_VERSION_1`)
 //! - `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` (`0x0100`)
 //! - `VIRTIO_GPU_CMD_RESOURCE_CREATE_2D` (`0x0101`)
 //! - `VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING` (`0x0106`)
@@ -206,8 +206,8 @@ impl VirtioGpuDevice {
         }
     }
 
-    /// Sonde PCI `0x1AF4:0x1050`, initialise le transport VirtIO 1.2 (`controlq` + `cursorq`),
-    /// exécute `GET_DISPLAY_INFO` et prépare la ressource curseur matérielle 64x64.
+    /// Probes PCI `0x1AF4:0x1050`, initializes VirtIO 1.2 transport (`controlq` + `cursorq`),
+    /// executes `GET_DISPLAY_INFO`, and prepares the 64x64 hardware cursor resource.
     pub fn probe_and_init(&mut self) -> bool {
         let Ok(pci) = pci::discover_and_map() else {
             return false;
@@ -490,7 +490,7 @@ impl VirtioGpuDevice {
         }
     }
 
-    /// Exécute un transfert 2D + flush d'un `DamageRect` sur `controlq` si scanout GPU actif.
+    /// Executes a 2D transfer + flush of a `DamageRect` on `controlq` if GPU scanout is active.
     pub fn transfer_and_flush(&mut self, x: u32, y: u32, width: u32, height: u32) -> i64 {
         self.flushes = self.flushes.saturating_add(1);
         if self.hw_ready && self.scanout_active && width > 0 && height > 0 {
@@ -521,7 +521,7 @@ impl VirtioGpuDevice {
         0
     }
 
-    /// Met à jour la position du curseur matériel (`VIRTIO_GPU_CMD_MOVE_CURSOR` sur `cursorq`).
+    /// Updates the hardware cursor position (`VIRTIO_GPU_CMD_MOVE_CURSOR` on `cursorq`).
     pub fn move_cursor(&mut self, x: u32, y: u32) -> i64 {
         self.cursor_x = x;
         self.cursor_y = y;
@@ -558,7 +558,7 @@ impl VirtioGpuDevice {
     }
 }
 
-/// Génère une flèche de pointeur 64x64 ARGB8888 anti-aliasée avec ombre portée douce.
+/// Generates an anti-aliased 64x64 ARGB8888 pointer arrow with a soft drop shadow.
 pub fn generate_cursor_sprite_64x64(buf: &mut [u32]) {
     if buf.len() < 64 * 64 {
         return;

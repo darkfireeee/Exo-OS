@@ -1,17 +1,17 @@
 #![no_std]
-//! `exo-font` — Police bitmap PSF 8×16 partagée (`#![no_std]`, zéro dépendance)
-//! entre `exo-boot`, `kernel` (console early-boot) et `servers/fb_server`.
+//! `exo-font` — Shared 8×16 PSF bitmap font (`#![no_std]`, zero dependencies)
+//! between `exo-boot`, `kernel` (early-boot console), and `servers/fb_server`.
 
-/// Largeur d'un glyphe en pixels.
+/// Glyph width in pixels.
 pub const FONT_GLYPH_WIDTH: usize = 8;
-/// Hauteur d'un glyphe en pixels.
+/// Glyph height in pixels.
 pub const FONT_GLYPH_HEIGHT: usize = 16;
 
-/// Nombre de glyphes dans la police (ASCII 0x20 à 0x7E inclus + fallback).
+/// Number of glyphs in the font (ASCII 0x20 to 0x7E inclusive + fallback).
 pub const FONT_GLYPH_COUNT: usize = (0x7E - 0x20 + 1) + 1; // 95 chars + 1 fallback
 
-/// Retourne le glyphe bitmap pour le caractère ASCII `ch`.
-/// Si le caractère n'est pas dans la plage imprimable, retourne le glyphe fallback (`'?'`).
+/// Returns the bitmap glyph for the ASCII character `ch`.
+/// If the character is outside the printable range, returns the fallback glyph (`'?'`).
 #[inline]
 pub const fn glyph_for(ch: u8) -> &'static [u8; FONT_GLYPH_HEIGHT] {
     let idx = if ch >= 0x20 && ch <= 0x7E {

@@ -1,13 +1,13 @@
-//! Module machine-learning d'ExoShield — architecture NGAV hybride.
+//! ExoShield machine-learning module — hybrid NGAV architecture.
 //!
-//! Composants :
-//!   - `mlp`      : Deep MLP 32→128→64→4 (classifieur supervisé, Q16.16)
-//!   - `iforest`  : Isolation Forest 8 arbres (détection zero-day non-supervisée)
-//!   - `markov`   : Chaîne de Markov ordre-2 sur EventType (séquences anormales)
-//!   - `ensemble` : Fusion pondérée MLP(0.45)+IF(0.35)+Markov(0.20) → score+classe
+//! Components:
+//!   - `mlp`      : Deep MLP 32→128→64→4 (supervised classifier, Q16.16)
+//!   - `iforest`  : 8-tree Isolation Forest (unsupervised zero-day detection)
+//!   - `markov`   : Order-2 Markov chain over EventType (anomalous sequences)
+//!   - `ensemble` : Weighted fusion MLP(0.45)+IF(0.35)+Markov(0.20) → score+class
 //!
-//! Le perceptron original 32→16 et l'InferenceEngine sont conservés pour le
-//! protocole de mise à jour de modèle (ModelUpdateManager/rollback).
+//! The original 32→16 perceptron and InferenceEngine are preserved for the
+//! model update protocol (ModelUpdateManager/rollback).
 
 pub mod ensemble;
 pub mod features;
@@ -19,14 +19,14 @@ pub mod model;
 pub mod trained_weights;
 pub mod update;
 
-// ── Re-exports originaux (compatibilité) ──────────────────────────────────────
+// ── Original re-exports (compatibility) ───────────────────────────────────────
 
 pub use features::{FeatureExtractor, FeatureVector};
 pub use inference::{Classification, ConfidenceScore, InferenceEngine};
 pub use model::{ActivationFn, InferenceResult, ModelWeights, WeightMatrix};
 pub use update::{ModelUpdate, ModelUpdateManager, ModelVersion, UpdateStatus};
 
-// ── Re-exports ensemble (nouveau) ─────────────────────────────────────────────
+// ── Ensemble re-exports (new) ─────────────────────────────────────────────────
 
 pub use ensemble::{ensemble_classify, ensemble_init, ensemble_is_ready, EnsembleResult};
 pub use iforest::{

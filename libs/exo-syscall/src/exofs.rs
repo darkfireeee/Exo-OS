@@ -1,4 +1,4 @@
-//! Primitives ExoFS natives (`500..=520`) et I/O de descripteurs (`read`/`write`/`open`/`close`).
+//! Native ExoFS primitives (`500..=520`) and descriptor I/O (`read`/`write`/`open`/`close`).
 
 use crate::{abi, decode_ret, SysError, SysResult};
 
@@ -28,7 +28,7 @@ pub const EXOFS_MODE_FILE: u32 = 0o100644;
 pub const EXOFS_MODE_DIR: u32 = 0o040755;
 pub const EXOFS_MODE_SYMLINK: u32 = 0o120777;
 
-/// Statut d'objet ExoFS (104 octets — `EXOFS_STAT_LEN`).
+/// ExoFS object status (104 bytes — `EXOFS_STAT_LEN`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ExoFsFileStat {
@@ -59,7 +59,7 @@ impl Default for ExoFsFileStat {
     }
 }
 
-/// Entrée de répertoire ExoFS retournée par `SYS_EXOFS_READDIR (520)`.
+/// ExoFS directory entry returned by `SYS_EXOFS_READDIR (520)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ExoDirEntry {
@@ -177,7 +177,7 @@ pub fn exofs_open(path_cstr: &[u8], flags: u32, mode: u32) -> SysResult<i32> {
     if ret >= 0 {
         return Ok(ret as i32);
     }
-    // Fallback vers SYS_OPEN (2) qui dispatche vers le pont VFS/ExoFS du noyau
+    // Fallback to SYS_OPEN (2) which dispatches to the kernel VFS/ExoFS bridge
     let ret2 = unsafe {
         abi::syscall3(
             abi::SYS_OPEN,

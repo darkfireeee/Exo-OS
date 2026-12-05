@@ -1,41 +1,41 @@
-//! main.rs  Point d'entrée du bootloader Exo-OS.
+//! main.rs — Entry point for the Exo-OS bootloader.
 //!
-//! CE FICHIER est le pivot entre les deux chemins de démarrage :
-//!   - UEFI  (x86_64-unknown-uefi)   `efi_main()`  appelé par le firmware
-//!   - BIOS  (x86_64-unknown-none)   `exoboot_main_bios()` appelé par stage2.asm
+//! THIS FILE is the pivot between the two boot paths:
+//!   - UEFI  (x86_64-unknown-uefi)   `efi_main()` called by the firmware
+//!   - BIOS  (x86_64-unknown-none)   `exoboot_main_bios()` called by stage2.asm
 //!
-//! Séquence d'initialisation UEFI (DOC10/BOOT-*) :
-//!   1.  Initialise uefi-services (allocateur, logger minimal)
-//!   2.  Lit la config exo-boot.cfg via EFI_FILE_PROTOCOL (FAT32/ESP)
-//!   3.  Initialise le framebuffer GOP (affichage logo + barre de progression)
-//!   4.  Lit la carte mémoire UEFI pour préparer BootInfo
-//!   5.  Charge et vérifie la signature Ed25519 du kernel ELF
-//!   6.  Récupère 64 octets d'entropie via EFI_RNG_PROTOCOL (KASLR + CSPRNG)
-//!   7.  Parse l'ELF, alloue la mémoire kernel, charge les segments, applique PIE
-//!   8.  Alloue et construit les tables de pages initiales
-//!   9.  Construit BootInfo (contrat formel bootloaderkernel, RÈGLE BOOT-03)
-//!  10.  ExitBootServices  POINT DE NON-RETOUR (RÈGLE BOOT-06)
-//!  11.  Flush TLB, barrières mémoire
-//!  12.  Transfère le contrôle au kernel _start
+//! UEFI initialization sequence (DOC10/BOOT-*):
+//!   1.  Initialize uefi-services (allocator, minimal logger)
+//!   2.  Read exo-boot.cfg via EFI_FILE_PROTOCOL (FAT32/ESP)
+//!   3.  Initialize the GOP framebuffer (display logo + progress bar)
+//!   4.  Read the UEFI memory map to prepare BootInfo
+//!   5.  Load and verify the Ed25519 signature of the ELF kernel
+//!   6.  Collect 64 bytes of entropy via EFI_RNG_PROTOCOL (KASLR + CSPRNG)
+//!   7.  Parse the ELF, allocate kernel memory, load segments, apply PIE
+//!   8.  Allocate and construct initial page tables
+//!   9.  Construct BootInfo (formal bootloader-kernel contract, RULE BOOT-03)
+//!  10.  ExitBootServices — POINT OF NO RETURN (RULE BOOT-06)
+//!  11.  Flush TLB, memory barriers
+//!  12.  Transfer control to kernel _start
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::missing_safety_doc)]
 
-//  Modules 
+//  Modules
 
 pub mod bios;
 pub mod config;
 pub mod display;
-// Parsing GPT/MBR réel (parseur partagé `exo-partition`) — chemin UEFI uniquement
-// (Block I/O réel + allocateur). Localise les partitions ExoFS par type-GUID.
+// Real GPT/MBR parsing (shared parser `exo-partition`) — UEFI path only
+// (real Block I/O + allocator). Locates ExoFS partitions by type-GUID.
 #[cfg(feature = "uefi-boot")]
 pub mod disk;
 pub mod kernel_loader;
 pub mod memory;
-// Le panic handler : en mode UEFI, uefi_services le fournit.
-// Ce module est compilé dans les deux cas pour les fonctions utilitaires d'affichage.
+// Panic handler: in UEFI mode, uefi_services provides it.
+// This module is compiled in both cases for display utility functions.
 pub mod panic;
 
 #[cfg(feature = "uefi-boot")]
@@ -44,7 +44,7 @@ extern crate alloc;
 #[cfg(feature = "uefi-boot")]
 pub mod uefi;
 
-//  CHEMIN UEFI 
+//  UEFI PATH
 
 #[cfg(feature = "uefi-boot")]
 use ::uefi::entry;
@@ -53,22 +53,22 @@ use ::uefi::{Handle, Status};
 #[cfg(feature = "uefi-boot")]
 use ::uefi::table::{Boot, SystemTable};
 
-/// Point d'entrée UEFI — signature imposée par la spec UEFI 2.x.
+/// UEFI entry point — signature mandated by the UEFI 2.x spec.
 #[cfg(feature = "uefi-boot")]
 #[entry]
 fn efi_main(
     image_handle: Handle,
     mut system_table: SystemTable<Boot>,
 ) -> Status {
-    // Étape 1 : Initialisation uefi-services (allocateur global + logger ConOut)
+    // Step 1: Initialize uefi-services (global allocator + ConOut logger)
     uefi_services::init(&mut system_table).expect("uefi-services init impossible");
 
     let boot_services = system_table.boot_services();
 
-    // Étape 2 : Configuration
+    // Step 2: Configuration
     let cfg = config::load_config_uefi(boot_services, image_handle);
 
-    // Étape 3 : Framebuffer GOP
+    // Step 3: GOP Framebuffer
     let framebuffer = uefi::protocols::graphics::init_gop(boot_services)
         .unwrap_or_else(|_| display::framebuffer::Framebuffer::absent());
     display::init_display_from_gop(
@@ -77,9 +77,9 @@ fn efi_main(
     );
     boot_println!("Exo-Boot v0.1.0  UEFI {}x{}", framebuffer.width, framebuffer.height);
 
-    // Étape 3b : Diagnostic GPT (NON fatal). Localise les partitions ExoFS par
-    // type-GUID via le parseur PARTAGÉ `exo-partition` (même code que le kernel),
-    // sur EFI_BLOCK_IO en lecture seule.
+    // Step 3b: GPT diagnostic (NON-fatal). Locates ExoFS partitions by
+    // type-GUID via the SHARED `exo-partition` parser (same code as the kernel),
+    // over read-only EFI_BLOCK_IO.
     let discovered_layout = disk::gpt::scan_boot_disk(boot_services, image_handle);
     match discovered_layout {
         Some(layout) => boot_println!(
@@ -92,25 +92,25 @@ fn efi_main(
         None => boot_println!("GPT: pas de partition ExoFS reconnue (boot via ESP/FAT)"),
     }
 
-    // Étape 3c : Enregistrement NVRAM UEFI (BootXXXX + BootOrder)
+    // Step 3c: UEFI NVRAM registration (BootXXXX + BootOrder)
     uefi::nvram::register_boot_entry(&system_table);
 
-    // Étape 4 : Carte mémoire UEFI
+    // Step 4: UEFI memory map
     let uefi_memmap = memory::map::collect_uefi_memory_map(boot_services)
         .expect("Impossible de récupérer la carte mémoire UEFI");
     boot_println!("Carte mémoire: {} entrées", uefi_memmap.entries.len());
 
-    // Étape 5 : Chargement kernel + vérification signature (RÈGLE BOOT-02)
+    // Step 5: Load kernel + verify signature (RULE BOOT-02)
     let kernel_data = uefi::protocols::file::load_file(
         boot_services, image_handle, cfg.kernel_path.as_str(),
     ).expect("Impossible de charger le kernel depuis l'ESP");
     boot_println!("Kernel: {} bytes", kernel_data.len());
 
-    // RÈGLE BOOT-02 — vérification de signature kernel FAIL-CLOSED (exo-verity).
-    // Politique = secure_boot_required (config) OU UEFI Secure Boot enforcing.
-    //   Verified   → OK ; Tampered → refus TOUJOURS ; Unsigned/NoVerifierKey →
-    //   refus si strict, sinon avertissement (dev). La vérif crypto Ed25519 +
-    //   verify_strict tourne TOUJOURS (plus de stub fail-open).
+    // RULE BOOT-02 — FAIL-CLOSED kernel signature verification (exo-verity).
+    // Policy = secure_boot_required (config) OR UEFI Secure Boot enforcing.
+    //   Verified   → OK; Tampered → ALWAYS rejected; Unsigned/NoVerifierKey →
+    //   rejected if strict, otherwise warning (dev). Ed25519 crypto verification +
+    //   verify_strict ALWAYS runs (no more fail-open stub).
     {
         let uefi_sb_enforcing =
             uefi::secure_boot::query_secure_boot_status(&system_table).is_enforcing();
@@ -124,11 +124,11 @@ fn efi_main(
         }
     }
 
-    // Étape 6 : Entropie (RÈGLE BOOT-05 : 64 bytes)
+    // Step 6: Entropy (RULE BOOT-05: 64 bytes)
     let entropy = uefi::protocols::rng::collect_entropy(boot_services, 64)
         .expect("EFI_RNG_PROTOCOL indisponible");
 
-    // Étape 7 : Allocation + chargement ELF + relocations
+    // Step 7: Allocation + ELF loading + relocations
     let kernel_phys_dest = {
         use ::uefi::table::boot::{AllocateType, MemoryType};
         let elf = kernel_loader::elf::ElfKernel::parse(kernel_data.as_bytes())
@@ -160,7 +160,7 @@ fn efi_main(
         kaslr_enabled: cfg.kaslr_enabled,
         secure_boot:   cfg.secure_boot_required,
     };
-    // SAFETY : kernel_phys_dest est alloué, accessible et identité-mappé par UEFI.
+    // SAFETY: kernel_phys_dest is allocated, accessible, and identity-mapped by UEFI.
     let load_result = unsafe {
         kernel_loader::load_kernel(&params, kernel_phys_dest)
     }.expect("Erreur chargement kernel ELF");
@@ -171,20 +171,20 @@ fn efi_main(
         load_result.handoff64_phys
     );
 
-    // Étape 8 : Allocation du pool de tables de pages (AVANT ExitBootServices)
+    // Step 8: Allocate the page table pool (BEFORE ExitBootServices)
     let page_table_pool = memory::paging::allocate_page_table_pool(boot_services)
         .expect("Impossible d'allouer le pool de tables de pages");
 
-    // Étape 9 : Construction de BootInfo
+    // Step 9: Build BootInfo
     let (_mem_key, mem_map) = memory::map::convert_uefi_memory_map(uefi_memmap);
 
-    // Cherche le RSDP ACPI AVANT ExitBootServices (SystemTable encore valide)
+    // Find ACPI RSDP BEFORE ExitBootServices (SystemTable still valid)
     let acpi_rsdp_val = memory::regions::find_acpi_rsdp_uefi(&system_table).unwrap_or(0);
 
     static mut BOOT_INFO: core::mem::MaybeUninit<kernel_loader::handoff::BootInfo> =
         core::mem::MaybeUninit::uninit();
-    // SAFETY : bootloader single-threaded, BOOT_INFO initialisé ici uniquement.
-    // On écrit via le pointeur brut pour éviter &mut sur static mutable.
+    // SAFETY: single-threaded bootloader, BOOT_INFO is initialized here only.
+    // Write via raw pointer to avoid `&mut` to mutable static.
     let boot_info_ref = unsafe {
         let ptr = core::ptr::addr_of_mut!(BOOT_INFO);
         (*ptr).write(kernel_loader::handoff::BootInfo::new())
@@ -219,22 +219,22 @@ fn efi_main(
     boot_info_ref.record_tsc();
     boot_println!("BootInfo: {} régions mémoire", boot_info_ref.memory_region_count);
 
-    // Étape 10 : ExitBootServices  POINT DE NON-RETOUR (RÈGLE BOOT-06)
+    // Step 10: ExitBootServices — POINT OF NO RETURN (RULE BOOT-06)
     let (_runtime_st, _) = system_table.exit_boot_services(::uefi::table::boot::MemoryType::LOADER_DATA);
     crate::uefi::exit::mark_boot_services_exited();
 
-    // Étape 10b : Construction des tables de pages (APRÈS ExitBootServices)
-    // Utilise le pool pré-alloué  pas de BootServices nécessaires.
+    // Step 10b: Build page tables (AFTER ExitBootServices)
+    // Uses the pre-allocated pool — no BootServices needed.
     let page_tables = memory::paging::setup_kernel_page_tables(page_table_pool)
         .expect("Impossible de construire les tables de pages");
 
-    // Étape 11 : Flush TLB + barrières mémoire
+    // Step 11: Flush TLB + memory barriers
     unsafe {
         core::arch::asm!("mov rax, cr3", "mov cr3, rax", out("rax") _, options(nomem, nostack));
         core::arch::asm!("mfence", options(nomem, nostack));
     }
 
-    // Étape 12 : Handoff vers le kernel  ne retourne jamais
+    // Step 12: Handoff to kernel — never returns
     unsafe {
         kernel_loader::handoff::handoff_to_kernel(
             boot_info_ref as *const kernel_loader::handoff::BootInfo,
@@ -245,18 +245,19 @@ fn efi_main(
     }
 }
 
-//  CHEMIN BIOS 
+//  BIOS PATH
 
-/// Point d'entrée BIOS  appelé par stage2.asm après passage en mode long.
+/// BIOS entry point — called by stage2.asm after switching to long mode.
 ///
-/// SAFETY : La stack, GDT et mode d'exécution sont garantis par stage2.asm.
+/// # Safety
+/// Stack, GDT, and execution mode are guaranteed by stage2.asm.
 #[cfg(feature = "bios-boot")]
 #[no_mangle]
 pub unsafe extern "C" fn exoboot_main_bios(
     e820_buffer_addr: u64,
     e820_entry_count: u32,
 ) -> ! {
-    // `write_str` / `write!` sur VgaWriter requièrent le trait fmt::Write en scope.
+    // `write_str` / `write!` on VgaWriter require the `fmt::Write` trait in scope.
     use core::fmt::Write as _;
 
     let cfg = config::load_config_bios();
@@ -267,18 +268,18 @@ pub unsafe extern "C" fn exoboot_main_bios(
     let mem_map = memory::map::collect_bios_memory_map(e820_buffer_addr, e820_entry_count)
         .expect("Carte mémoire E820 invalide");
 
-    // Le kernel ELF a été chargé par stage2.asm en mémoire shadow à 2 MiB.
-    // On lit directement depuis cette zone physique.
+    // The ELF kernel was loaded by stage2.asm into shadow memory at 2 MiB.
+    // Read directly from this physical region.
     const STAGE2_DISK_SHADOW_BASE: u64 = 0x0020_0000; // 2 MiB
     const KERNEL_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-    // SAFETY : stage2.asm garantit que les données kernel sont présentes ici.
+    // SAFETY: stage2.asm guarantees that the kernel data is present here.
     let kernel_data: &[u8] = unsafe {
         core::slice::from_raw_parts(STAGE2_DISK_SHADOW_BASE as *const u8, KERNEL_MAX_BYTES)
     };
 
-    // RÈGLE BOOT-02 — vérification de signature kernel FAIL-CLOSED (exo-verity).
-    // Pas d'UEFI Secure Boot en BIOS → enforcing piloté par secure_boot_required.
-    // Tampered → refus TOUJOURS ; Unsigned → refus si requis, sinon avertissement.
+    // RULE BOOT-02 — FAIL-CLOSED kernel signature verification (exo-verity).
+    // No UEFI Secure Boot on BIOS → enforcing driven by secure_boot_required.
+    // Tampered → ALWAYS rejected; Unsigned → rejected if required, otherwise warning.
     match kernel_loader::verify::enforce_or_panic(kernel_data, cfg.secure_boot_required, false) {
         None => {
             let _ = vga.write_str("Signature kernel: verifiee (Ed25519)\n");
@@ -310,9 +311,9 @@ pub unsafe extern "C" fn exoboot_main_bios(
 
     static mut BOOT_INFO_BIOS: kernel_loader::handoff::BootInfo =
         kernel_loader::handoff::BootInfo::ZEROED;
-    // SAFETY : bootloader BIOS mono-cœur ; BOOT_INFO_BIOS n'est écrit qu'ici. On
-    // passe par un pointeur brut (addr_of_mut!) pour ne pas créer de référence
-    // `&mut` directement sur un `static mut` (lint static_mut_refs).
+    // SAFETY: single-core BIOS bootloader; BOOT_INFO_BIOS is written only here. We
+    // go through a raw pointer (addr_of_mut!) to avoid creating a `&mut` reference
+    // directly to a `static mut` (static_mut_refs lint).
     let boot_info_ref = unsafe {
         let ptr = core::ptr::addr_of_mut!(BOOT_INFO_BIOS);
         ptr.write(kernel_loader::handoff::BootInfo::new());
@@ -329,11 +330,11 @@ pub unsafe extern "C" fn exoboot_main_bios(
     boot_info_ref.boot_flags           = 0;
     boot_info_ref.record_tsc();
 
-    // Validation GPT (cohérence) : parse RÉELLEMENT la table de partitions du
-    // disque (scratch chargé par stage2.asm) avec le parseur PARTAGÉ exo-partition
-    // — mêmes structures que le kernel et le chemin UEFI. La partition ExoFS ROOT
-    // doit commencer au LBA conventionnel utilisé par stage2 pour charger le
-    // kernel. Non fatal : informe seulement.
+    // GPT validation (consistency): ACTUALLY parses the disk partition table
+    // (scratch loaded by stage2.asm) with the SHARED exo-partition parser
+    // — same structs as the kernel and UEFI path. The ExoFS ROOT partition
+    // must start at the conventional LBA used by stage2 to load the kernel.
+    // Non-fatal: informational only.
     {
         let layout = bios::disk::scan_partition_table_bios();
         if layout.gpt_present {

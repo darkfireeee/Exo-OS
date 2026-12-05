@@ -1,4 +1,4 @@
-//! Live bilingual internationalization (Français / English) per ExoOS UI Spec §0 & §1.14.
+//! Live bilingual internationalization (French / English) per ExoOS UI Spec §0 & §1.14.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {

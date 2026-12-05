@@ -66,13 +66,13 @@ struct Args {
     image: PathBuf,
     root: PathBuf,
     size: u64,
-    /// FIX-F1 : crée un volume CHIFFRÉ (blobs chiffrés + clé de volume wrappée
-    /// dans le superblock). Requiert `--passphrase`.
+    /// FIX-F1: creates an ENCRYPTED volume (encrypted blobs + wrapped volume key
+    /// in the superblock). Requires `--passphrase`.
     encrypt: bool,
     passphrase: Option<String>,
 }
 
-/// Flag incompat ENCRYPTION (doit matcher `incompat_flags::ENCRYPTION` du kernel).
+/// Incompat flag ENCRYPTION (must match kernel `incompat_flags::ENCRYPTION`).
 const INCOMPAT_ENCRYPTION: u64 = 1 << 2;
 
 fn main() {
@@ -104,8 +104,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut image = File::create(&args.image)?;
     image.set_len(args.size)?;
 
-    // FIX-F1 : volume chiffré → générer la clé de volume (VK) et la wrapper
-    // (Argon2id + AEAD via exo-fscrypt) pour stockage dans le superblock.
+    // FIX-F1: encrypted volume → generate the volume key (VK) and wrap it
+    // (Argon2id + AEAD via exo-fscrypt) for storage in the superblock.
     let mut wrapped_vk: Option<[u8; exo_fscrypt::WRAPPED_VK_LEN]> = None;
     let mut volume_key: Option<[u8; 32]> = None;
     if args.encrypt {
@@ -140,7 +140,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Lit `n` octets aléatoires depuis /dev/urandom (environnement de build Linux/WSL).
+/// Reads `n` random bytes from /dev/urandom (Linux/WSL build environment).
 fn random_bytes(n: usize) -> Result<Vec<u8>, Box<dyn Error>> {
     use std::io::Read;
     let mut f = File::open("/dev/urandom")?;
@@ -460,12 +460,12 @@ fn write_payload_blobs(
         let offset = next_lba
             .checked_mul(DEVICE_BLOCK_SIZE)
             .ok_or("byte offset overflow while writing rootfs")?;
-        // BlobId = blake3(chemin) — identique à la convention kernel.
+        // BlobId = blake3(path) — identical to the kernel convention.
         let blob_id = blake3_hash(payload.image_path.as_bytes());
 
         if let Some(vk) = enc_vk {
-            // FIX-F1 : chiffrer chaque bloc de 4096 à son offset logique, EXACTEMENT
-            // comme le chemin de lecture kernel (exo-fscrypt, cohérence garantie).
+            // FIX-F1: encrypt each 4096-byte block at its logical offset, EXACTLY
+            // like the kernel read path (exo-fscrypt, consistency guaranteed).
             let key = exo_fscrypt::blob_key(vk, &blob_id);
             let padded = (blocks * DEVICE_BLOCK_SIZE) as usize;
             let mut buf = vec![0u8; padded];
@@ -645,8 +645,8 @@ fn build_superblock(
     put_u64(&mut out, &mut off, 1);
     put_u64(&mut out, &mut off, 0);
     put_u64(&mut out, &mut off, now);
-    // FIX-F1 : _pad1[272] — les 110 premiers octets contiennent la clé de volume
-    // wrappée (format exo-fscrypt) si le volume est chiffré ; le reste est réservé.
+    // FIX-F1: _pad1[272] — the first 110 bytes contain the wrapped volume key
+    // (exo-fscrypt format) if the volume is encrypted; the remainder is reserved.
     let mut pad1 = [0u8; 272];
     if let Some(w) = wrapped_vk {
         pad1[..w.len()].copy_from_slice(w);

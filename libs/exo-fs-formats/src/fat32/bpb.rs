@@ -2,12 +2,12 @@
 //
 // FAT32 — BIOS Parameter Block  (exo-os-driver-fs)
 //
-// RÈGLE FS-FAT32-01 : Valider et rejeter FAT12/FAT16.
+// RULE FS-FAT32-01: Validate and reject FAT12/FAT16.
 
 use core::mem::size_of;
 use crate::FsDriverError;
 
-/// BPB FAT32 on-disk (512 octets — secteur de boot).
+/// On-disk FAT32 BPB (512 bytes — boot sector).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct BiosParameterBlock {
@@ -46,7 +46,7 @@ pub struct BiosParameterBlock {
 
 const _: () = assert!(size_of::<BiosParameterBlock>() == 512);
 
-/// BPB analysé et validé.
+/// Parsed and validated BPB.
 #[derive(Clone, Debug)]
 pub struct ParsedBpb {
     pub bytes_per_sec:     u32,
@@ -70,10 +70,10 @@ impl ParsedBpb {
     }
 }
 
-/// Parse un tampon de 512 octets comme un BPB FAT32.
-/// RÈGLE FS-FAT32-01 : rejet FAT12/FAT16.
+/// Parses a 512-byte buffer as a FAT32 BPB.
+/// RULE FS-FAT32-01: reject FAT12/FAT16.
 pub fn parse_bpb(raw: &[u8; 512]) -> Result<ParsedBpb, FsDriverError> {
-    // SAFETY: raw est de taille 512 = taille de BiosParameterBlock.
+    // SAFETY: raw has size 512 = size of BiosParameterBlock.
     let bpb: BiosParameterBlock = unsafe {
         core::ptr::read_unaligned(raw.as_ptr() as *const BiosParameterBlock)
     };
@@ -93,7 +93,7 @@ pub fn parse_bpb(raw: &[u8; 512]) -> Result<ParsedBpb, FsDriverError> {
     let fat_sz   = if bpb.bpb_fat_sz32 != 0 { bpb.bpb_fat_sz32 } else { bpb.bpb_fat_sz16 as u32 };
     let tot_sec  = if bpb.bpb_tot_sec32 != 0 { bpb.bpb_tot_sec32 as u64 } else { bpb.bpb_tot_sec16 as u64 };
 
-    // AUDIT-DRV2 : calcul u64 saturant pour éviter overflow u32 de data_start
+    // AUDIT-DRV2: saturating u64 calculation to avoid u32 overflow of data_start
     let data_start_64 = (resvd as u64).saturating_add((num_fats as u64).saturating_mul(fat_sz as u64));
     if data_start_64 >= tot_sec || data_start_64 > u32::MAX as u64 || bpb.bpb_root_clus < 2 {
         return Err(FsDriverError::InvalidParameter);
@@ -103,7 +103,7 @@ pub fn parse_bpb(raw: &[u8; 512]) -> Result<ParsedBpb, FsDriverError> {
     let cluster_count = if spc > 0 { (data_sectors / spc as u64) as u32 } else { 0 };
 
     if cluster_count < 65525 {
-        return Err(FsDriverError::WrongFsType); // FAT12 ou FAT16
+        return Err(FsDriverError::WrongFsType); // FAT12 or FAT16
     }
 
     Ok(ParsedBpb {

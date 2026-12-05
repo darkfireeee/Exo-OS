@@ -1,18 +1,18 @@
-# ─── Makefile Exo-OS ──────────────────────────────────────────────────────────
-# Usage : make <cible>
+# ─── Exo-OS Makefile ──────────────────────────────────────────────────────────
+# Usage: make <target>
 #
-# Flux de build complet :
-#   make build   → compile le kernel ELF (cargo, x86_64-unknown-none)
-#   make iso     → construit exo-os.iso (GRUB 2 Multiboot2, grub-mkrescue)
-#   make qemu    → lance QEMU depuis l'ISO (x86_64, 4Go RAM, sortie série stdio)
-#   make run     → alias de qemu
+# Full build workflow:
+#   make build   → compile the ELF kernel (cargo, x86_64-unknown-none)
+#   make iso     → build exo-os.iso (GRUB 2 Multiboot2, grub-mkrescue)
+#   make qemu    → launch QEMU from the ISO (x86_64, 4 GiB RAM, stdio serial output)
+#   make run     → alias for qemu
 
 .PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel sign-kernel verify-kernel _sign_kernel
 
-# ── Outils & Profils de Sécurité (S1 : 1 dépôt, 2 profils, 0 fork) ───────────
+# ── Tools & Security Profiles (S1: 1 repo, 2 profiles, 0 forks) ──────────────
 EXO_PROFILE ?= pure
 ifneq ($(filter pure compat,$(EXO_PROFILE)),$(EXO_PROFILE))
-$(error EXO_PROFILE doit valoir 'pure' (défaut) ou 'compat', reçu : '$(EXO_PROFILE)')
+$(error EXO_PROFILE must be 'pure' (default) or 'compat', got: '$(EXO_PROFILE)')
 endif
 
 CARGO          = cargo
@@ -49,12 +49,12 @@ CARGO_EXO_STD_FLAGS = --offline -Z build-std=core,alloc,std,panic_abort -Z build
 HOST_TEST_TARGET ?= x86_64-unknown-linux-gnu
 HOST_TEST_OVERRIDES = --target $(HOST_TEST_TARGET)
 
-# Signature kernel (verified boot exo-verity / exo-boot). La clé privée vit dans
-# .secrets/ (gitignored) ; la publique est embarquée dans le bootloader.
+# Kernel signature (verified boot exo-verity / exo-boot). Private key lives in
+# .secrets/ (gitignored); public key is embedded in the bootloader.
 KERNEL_SIGNER_SEED ?= .secrets/kernel_signing.seed
 KERNEL_SIGNER      = $(CARGO) run --locked -q -p exo-kernel-signer --
 
-# Kernel buildé par cargo (dans le workspace target/)
+# Kernel built by cargo (in workspace target/)
 KERNEL_BIN_DBG  = target/x86_64-unknown-none/debug/exo-os-kernel
 KERNEL_BIN_REL  = target/x86_64-unknown-none/release/exo-os-kernel
 KERNEL_A_DBG    = target/exophoenix/kernel-a-debug.elf
@@ -148,59 +148,59 @@ ROOTFS_BIN_BINS = \
 	whoami
 
 # ── QEMU ─────────────────────────────────────────────────────────────────────
-# Détection automatique de l'affichage graphique WSLg sous Windows 11
+# Automatic WSLg graphical display detection on Windows 11
 ifeq ($(DISPLAY),)
 ifneq ($(wildcard /tmp/.X11-unix/X0),)
 export DISPLAY := :0
 endif
 endif
-# FIX-WSLG-GTK : sous WSLg, le backend Wayland natif de GTK3 dans QEMU finit par figer
-# l'entrée/affichage puis planter avec "Gdk-Message: Error 71 (Protocol error) dispatching
-# to Wayland display". Forcer GDK_BACKEND=x11 route QEMU via XWayland (DISPLAY=:0) de
-# manière stable tout en conservant le curseur et la fenêtre interactive.
+# FIX-WSLG-GTK: under WSLg, GTK3's native Wayland backend in QEMU eventually freezes
+# input/display and crashes with "Gdk-Message: Error 71 (Protocol error) dispatching
+# to Wayland display". Forcing GDK_BACKEND=x11 routes QEMU via XWayland (DISPLAY=:0)
+# stably while preserving cursor and interactive window behavior.
 ifeq ($(GDK_BACKEND),)
 ifneq ($(wildcard /mnt/wslg/.),)
 export GDK_BACKEND := x11
 endif
 endif
 
-# Paramètres QEMU communs (machine Q35 moderne, 4 GiB, boot ISO)
+# Common QEMU parameters (modern Q35 machine, 4 GiB, ISO boot)
 QEMU = qemu-system-x86_64
-# Accélération KVM automatique avec IOAPIC split (requis pour IRQ1/IRQ12 PS/2) — override: QEMU_MACHINE_FLAGS="-machine q35"
+# Automatic KVM acceleration with split IOAPIC (required for PS/2 IRQ1/IRQ12) — override: QEMU_MACHINE_FLAGS="-machine q35"
 QEMU_MACHINE_FLAGS ?= $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-machine q35,accel=kvm,kernel-irqchip=split -cpu host -smp 2" || echo "-machine q35")
 QEMU_COMMON_FLAGS  = $(QEMU_MACHINE_FLAGS)
 QEMU_COMMON_FLAGS += -m 4G
 QEMU_COMMON_FLAGS += -boot d
-# Note : -no-reboot / -no-shutdown sont réservés aux profils headless/CI (QEMU_HEADLESS_SAFE_FLAGS)
-# afin que Arrêt (ACPI S5) et Redémarrage (0xCF9) fonctionnent réellement dans `make qemu`.
-# FIX-PERF : Ne pas tracer toutes les interruptions (-d int) en continu pour éviter
-# un ralentissement massif de l'émulation CPU QEMU sur disque sous WSL.
+# Note: -no-reboot / -no-shutdown are reserved for headless/CI profiles (QEMU_HEADLESS_SAFE_FLAGS)
+# so that Shutdown (ACPI S5) and Reboot (0xCF9) genuinely work in `make qemu`.
+# FIX-PERF: Do not trace all interrupts (-d int) continuously to avoid
+# massive slowdown of QEMU CPU emulation on disk under WSL.
 ifneq ($(QEMU_INT_TRACE),)
 QEMU_COMMON_FLAGS += -d int,cpu_reset -D /tmp/qemu-exoos.log
 endif
-# Sortie debug sur port 0xE9 → fichier /tmp/e9k.txt (debugcon QEMU)
+# Debug output on port 0xE9 → file /tmp/e9k.txt (QEMU debugcon)
 QEMU_COMMON_FLAGS += -debugcon file:/tmp/e9k.txt
-# isa-debug-exit : permet à l'OS de signaler le code de sortie à QEMU
+# isa-debug-exit: allows the OS to signal an exit code to QEMU
 QEMU_COMMON_FLAGS += -device isa-debug-exit,iobase=0xf4,iosize=0x04
-# QMP socket pour contrôle interactif et capture d'écran
+# QMP socket for interactive control and screenshots
 QEMU_COMMON_FLAGS += -qmp unix:/tmp/qmp-sock,server,nowait
 
-# Affichage interactif GTK (le curseur natif ExoOS est masqué/capturé proprement sans double curseur)
+# Interactive GTK display (native ExoOS cursor hidden/captured cleanly with no double cursor)
 ifneq ($(DISPLAY),)
 QEMU_DISPLAY_FLAGS ?= -display gtk
 else
 QEMU_DISPLAY_FLAGS ?=
 endif
 
-# Variante graphique interactive canonique (VirtIO-GPU PCI 1.2 + framebuffer VBE 1920x1080)
+# Canonical interactive graphical variant (VirtIO-GPU PCI 1.2 + 1920x1080 VBE framebuffer)
 QEMU_VGA_FLAGS ?= -device virtio-vga,xres=1920,yres=1080
 QEMU_FLAGS = $(QEMU_COMMON_FLAGS) $(QEMU_VGA_FLAGS) $(QEMU_DISPLAY_FLAGS) -serial stdio
 
-# Variante headless terminal (multiplexage automatique console/moniteur sur stdio)
+# Headless terminal variant (automatic console/monitor multiplexing on stdio)
 QEMU_NOGRAPHIC_FLAGS = $(QEMU_COMMON_FLAGS) -nographic
 
-# Variante headless "zéro surprise" : pas de stdio partagé.
-# Utiliser des fichiers de logs dédiés pour éviter le conflit
+# "Zero-surprise" headless variant: no shared stdio.
+# Uses dedicated log files to avoid the conflict
 # "cannot use stdio by multiple character devices".
 QEMU_SAFE_SERIAL_LOG ?= /tmp/exoos-serial.log
 QEMU_SAFE_INT_LOG    ?= /tmp/exoos-qemu-int.log
@@ -244,11 +244,11 @@ $(QEMU_EXOFS_DISK): rootfs-image
 
 $(QEMU_USB_DISK):
 	@mkdir -p target/qemu
-	@echo "$(BLUE)[usb] Creation de l'image cle USB virtuelle : $(QEMU_USB_DISK)...$(NC)"
+	@echo "$(BLUE)[usb] Creating virtual USB drive image: $(QEMU_USB_DISK)...$(NC)"
 	@dd if=/dev/zero of=$(QEMU_USB_DISK) bs=1M count=32 2>/dev/null || true
 	@mkfs.vfat -F 32 $(QEMU_USB_DISK) 2>/dev/null || mkfs.fat $(QEMU_USB_DISK) 2>/dev/null || true
 
-# Couleurs
+# Colors
 BLUE   = \033[0;34m
 GREEN  = \033[0;32m
 YELLOW = \033[0;33m
@@ -256,13 +256,13 @@ RED    = \033[0;31m
 CYAN   = \033[0;36m
 NC     = \033[0m
 
-# ── Cibles ───────────────────────────────────────────────────────────────────
+# ── Targets ──────────────────────────────────────────────────────────────────
 
 all: iso
 
-## 1a. Build des binaires Ring1 installes dans l'image ExoFS racine
+## 1a. Build Ring 1 binaries installed in the root ExoFS image
 build-rootfs-binaries:
-	@echo "$(BLUE)[rootfs] Compilation serveurs Ring1 pour /sbin, /bin et /lib...$(NC)"
+	@echo "$(BLUE)[rootfs] Building Ring 1 servers for /sbin, /bin, and /lib...$(NC)"
 	@bash scripts/prepare_exo_rust_src.sh "$(CURDIR)/target/exo-rust-src/library"
 	@$(CARGO) build --locked $(ROOTFS_SERVER_PACKAGES) $(ROOTFS_SERVER_FEATURES) --target $(USERSPACE_TARGET_JSON) $(CARGO_USERSPACE_FLAGS)
 	@__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked -p exo-exosh -p exo-compositor --target $(EXO_STD_TARGET_JSON) $(CARGO_EXO_STD_FLAGS)
@@ -281,7 +281,7 @@ build-rootfs-binaries:
 		cp "$(ROOTFS_RAW_DIR)/$$bin" "$(ROOTFS_STAGING_DIR)/sbin/$$bin"; \
 		if [ "$(STRIP_TOOL)" != ":" ]; then "$(STRIP_TOOL)" --strip-all "$(ROOTFS_STAGING_DIR)/sbin/$$bin" 2>/dev/null || true; fi; \
 	done
-	@# S5B: Stage isolated Strate 2 Wayland compositor (`exo-compositor`, std, zero MMIO)
+	@# S5B: Stage isolated Stratum 2 Wayland compositor (`exo-compositor`, std, zero MMIO)
 	@cp "$(ROOTFS_STD_RAW_DIR)/exo-compositor" "$(ROOTFS_STAGING_DIR)/sbin/exo-compositor"
 	@if [ "$(STRIP_TOOL)" != ":" ]; then "$(STRIP_TOOL)" --strip-all "$(ROOTFS_STAGING_DIR)/sbin/exo-compositor"; fi
 	@if command -v llvm-strip >/dev/null 2>&1; then \
@@ -310,12 +310,12 @@ build-rootfs-binaries:
 		printf "# ExoShield default confinement policy for exo compat run\npromises=0x1e45f\npledge = stdio,rpath,wpath,cpath,tmppath,unix,exec,shm,signal,tty,futex\nforbid_inet = true\nforbid_abstract_unix = true\nforbid_ring1_critical_ipc = true\nforbid_endpoints = device_server,crypto_server,memory_server,init_server\n" > "$(ROOTFS_STAGING_DIR)/etc/exoshield/compat_default.policy"; \
 	fi
 	@if [ "$(EXO_PROFILE)" = "compat" ] && [ -z "$(P3_PROBE)$(COMPLIANCE_PROBE)" ]; then \
-		echo "$(BLUE)[rootfs] EXO_PROFILE=compat : compilation musl-exo (/lib/libc.a + /lib/ld-exo.so)$(NC)"; \
+		echo "$(BLUE)[rootfs] EXO_PROFILE=compat: building musl-exo (/lib/libc.a + /lib/ld-exo.so)$(NC)"; \
 		bash scripts/build_musl_exo.sh && \
 		if [ -f target/musl-exo/sysroot/lib/libc.so ]; then cp target/musl-exo/sysroot/lib/libc.so "$(ROOTFS_STAGING_DIR)/lib/"; fi; \
 	fi
 	@if [ -n "$(P3_PROBE)$(COMPLIANCE_PROBE)" ]; then \
-		echo "$(BLUE)[rootfs] P3_PROBE=1 : sondes Phase 3 (ld-exo.so + musl-exo) dans /bin et /lib$(NC)"; \
+		echo "$(BLUE)[rootfs] P3_PROBE=1: Phase 3 probes (ld-exo.so + musl-exo) in /bin and /lib$(NC)"; \
 		bash scripts/build_musl_exo.sh && bash scripts/build_p3_probe.sh && \
 		cp target/p3-probe/p3dyn target/p3-probe/p3musl "$(ROOTFS_STAGING_DIR)/bin/" && \
 		cp target/p3-probe/libp3a.so target/p3-probe/libp3b.so target/p3-probe/libp3c.so "$(ROOTFS_STAGING_DIR)/lib/"; \
@@ -325,7 +325,7 @@ build-rootfs-binaries:
 		rm -rf target/rootfs-pure-staging && cp -a "$(ROOTFS_STAGING_DIR)" target/rootfs-pure-staging; \
 	fi
 	@if [ -n "$(COMPLIANCE_PROBE)" ]; then \
-		echo "$(BLUE)[rootfs] COMPLIANCE_PROBE=1 : compilation /bin/exo-compliance-runner + /bin/exo-compliance-pie$(NC)"; \
+		echo "$(BLUE)[rootfs] COMPLIANCE_PROBE=1: building /bin/exo-compliance-runner + /bin/exo-compliance-pie$(NC)"; \
 		__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked --manifest-path $(COMPLIANCE_MANIFEST) --bins --target-dir target --target $(EXO_STD_TARGET_JSON) $(CARGO_EXO_STD_FLAGS) && \
 		cp "$(ROOTFS_STD_RAW_DIR)/exo-compliance-runner" "$(ROOTFS_STAGING_DIR)/bin/exo-compliance-runner" && \
 		__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked --manifest-path $(COMPLIANCE_MANIFEST) --bins --target-dir target --target $(EXO_STD_PIE_TARGET_JSON) $(CARGO_EXO_STD_FLAGS) && \
@@ -339,100 +339,100 @@ build-rootfs-binaries:
 			fi; \
 		done; \
 	fi
-	@echo "$(GREEN)[OK] Rootfs staging pret : $(ROOTFS_STAGING_DIR)$(NC)"
+	@echo "$(GREEN)[OK] Rootfs staging ready: $(ROOTFS_STAGING_DIR)$(NC)"
 
 build-musl-exo:
-	@echo "$(BLUE)[musl-exo] Compilation sysroot C (libc.a + crt1/Scrt1/rcrt1)...$(NC)"
+	@echo "$(BLUE)[musl-exo] Building C sysroot (libc.a + crt1/Scrt1/rcrt1)...$(NC)"
 	@bash scripts/build_musl_exo.sh
 
 rootfs-image: build-rootfs-binaries
-	@echo "$(BLUE)[rootfs] Creation image ExoFS : $(QEMU_EXOFS_DISK) ($(QEMU_EXOFS_DISK_SIZE))$(NC)"
+	@echo "$(BLUE)[rootfs] Creating ExoFS image: $(QEMU_EXOFS_DISK) ($(QEMU_EXOFS_DISK_SIZE))$(NC)"
 	@mkdir -p $(dir $(QEMU_EXOFS_DISK))
 	@$(CARGO) run --locked -p exofs-mkroot -- --image "$(QEMU_EXOFS_DISK)" --size "$(QEMU_EXOFS_DISK_SIZE)" --root "$(ROOTFS_STAGING_DIR)"
 
-## 1. Build debug du kernel (rapide, symboles complets)
+## 1. Debug kernel build (fast, full symbols)
 build:
-	@echo "$(BLUE)[1/2] Compilation Kernel A propre ExoPhoenix (release, profil=$(EXO_PROFILE))...$(NC)"
+	@echo "$(BLUE)[1/2] Building clean ExoPhoenix Kernel A (release, profile=$(EXO_PROFILE))...$(NC)"
 	@mkdir -p target/exophoenix
 	@cd $(KERNEL_DIR) && EXOPHOENIX_BUILD_ROLE=A $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
 	@cmp -s $(KERNEL_BIN_REL) $(KERNEL_A_DBG) || cp $(KERNEL_BIN_REL) $(KERNEL_A_DBG)
-	@echo "$(BLUE)[2/2] Compilation Kernel B avec image Kernel A injectée (debug, profil=$(EXO_PROFILE))...$(NC)"
+	@echo "$(BLUE)[2/2] Building Kernel B with embedded Kernel A image (debug, profile=$(EXO_PROFILE))...$(NC)"
 	@cd $(KERNEL_DIR) && KERNEL_A_IMAGE_PATH="$(abspath $(KERNEL_A_DBG))" EXOPHOENIX_RESCUE_TEST="$(EXOPHOENIX_RESCUE_TEST)" $(CARGO) build --locked --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
-	@echo "$(GREEN)[OK] Kernel compilé : $(KERNEL_BIN_DBG)$(NC)"
+	@echo "$(GREEN)[OK] Kernel built: $(KERNEL_BIN_DBG)$(NC)"
 	@$(MAKE) --no-print-directory _sign_kernel KERNEL_BIN=$(KERNEL_BIN_DBG)
 
-## 2. Build release du kernel (optimisé, LTO, plus petit)
+## 2. Release kernel build (optimized, LTO, smaller)
 release:
-	@echo "$(BLUE)[1/2] Compilation Kernel A propre ExoPhoenix (release, profil=$(EXO_PROFILE))...$(NC)"
+	@echo "$(BLUE)[1/2] Building clean ExoPhoenix Kernel A (release, profile=$(EXO_PROFILE))...$(NC)"
 	@mkdir -p target/exophoenix
 	@cd $(KERNEL_DIR) && EXOPHOENIX_BUILD_ROLE=A $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
 	@cp $(KERNEL_BIN_REL) $(KERNEL_A_REL)
-	@echo "$(BLUE)[2/2] Compilation Kernel B avec image Kernel A injectée (release, profil=$(EXO_PROFILE))...$(NC)"
+	@echo "$(BLUE)[2/2] Building Kernel B with embedded Kernel A image (release, profile=$(EXO_PROFILE))...$(NC)"
 	@cd $(KERNEL_DIR) && KERNEL_A_IMAGE_PATH="$(abspath $(KERNEL_A_REL))" EXOPHOENIX_RESCUE_TEST="$(EXOPHOENIX_RESCUE_TEST)" $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
-	@echo "$(GREEN)[OK] Kernel compilé : $(KERNEL_BIN_REL)$(NC)"
+	@echo "$(GREEN)[OK] Kernel built: $(KERNEL_BIN_REL)$(NC)"
 	@$(MAKE) --no-print-directory _sign_kernel KERNEL_BIN=$(KERNEL_BIN_REL)
 
-# ── Signature kernel (verified boot — exo-verity / exo-boot) ──────────────────
-## Génère la paire de clés de signature kernel (privée → .secrets/, gitignored).
+# ── Kernel signature (verified boot — exo-verity / exo-boot) ──────────────────
+## Generate the kernel signing keypair (private → .secrets/, gitignored).
 keygen-kernel:
 	@$(KERNEL_SIGNER) keygen
 
-## Signe l'ELF kernel debug existant (footer EXOSIG01 = Ed25519 sur SHA-512).
+## Sign the existing debug kernel ELF (EXOSIG01 footer = Ed25519 over SHA-512).
 sign-kernel:
 	@$(MAKE) --no-print-directory _sign_kernel KERNEL_BIN=$(KERNEL_BIN_DBG)
 
-## Vérifie la signature de l'ELF kernel debug (retour ≠ 0 si pas Verified).
+## Verify the debug kernel ELF signature (exit ≠ 0 if not Verified).
 verify-kernel:
 	@$(KERNEL_SIGNER) verify $(KERNEL_BIN_DBG)
 
-# Interne : signe $(KERNEL_BIN) si la clé privée existe, sinon avertit (dev permissif).
+# Internal: signs $(KERNEL_BIN) if the private key exists, otherwise warns (permissive dev mode).
 _sign_kernel:
 	@if [ -f "$(KERNEL_SIGNER_SEED)" ]; then \
-		echo "$(BLUE)[sign] Signature Ed25519 du kernel : $(KERNEL_BIN)$(NC)"; \
+		echo "$(BLUE)[sign] Ed25519 signing kernel: $(KERNEL_BIN)$(NC)"; \
 		$(KERNEL_SIGNER) sign "$(KERNEL_BIN)" || exit 1; \
 	else \
-		echo "$(YELLOW)[sign] Clé absente ($(KERNEL_SIGNER_SEED)) — kernel NON signé (dev permissif).$(NC)"; \
-		echo "$(YELLOW)        Générez-la : make keygen-kernel$(NC)"; \
+		echo "$(YELLOW)[sign] Key missing ($(KERNEL_SIGNER_SEED)) — kernel UNSIGNED (permissive dev mode).$(NC)"; \
+		echo "$(YELLOW)        Generate it: make keygen-kernel$(NC)"; \
 	fi
 
-# ── Cible ISO (debug) ─────────────────────────────────────────────────────────
-## 3. Construire l'image ISO bootable avec GRUB 2 (Multiboot2)
+# ── ISO target (debug) ────────────────────────────────────────────────────────
+## 3. Build bootable ISO image with GRUB 2 (Multiboot2)
 iso: build rootfs-image
-	@echo "$(BLUE)[2/2] Construction ISO GRUB 2 (Multiboot2)...$(NC)"
+	@echo "$(BLUE)[2/2] Building GRUB 2 ISO (Multiboot2)...$(NC)"
 	@$(MAKE) --no-print-directory _make_iso KERNEL_BIN=$(KERNEL_BIN_DBG)
-	@echo "$(GREEN)[OK] ISO créée : $(ISO_OUTPUT)$(NC)"
+	@echo "$(GREEN)[OK] ISO created: $(ISO_OUTPUT)$(NC)"
 	@ls -lh $(ISO_OUTPUT)
 
-## 3b. Construire l'image ISO en mode release
+## 3b. Build release ISO image
 iso-release: release rootfs-image
-	@echo "$(BLUE)[2/2] Construction ISO release...$(NC)"
+	@echo "$(BLUE)[2/2] Building release ISO...$(NC)"
 	@$(MAKE) --no-print-directory _make_iso KERNEL_BIN=$(KERNEL_BIN_REL)
-	@echo "$(GREEN)[OK] ISO release créée : $(ISO_OUTPUT)$(NC)"
+	@echo "$(GREEN)[OK] Release ISO created: $(ISO_OUTPUT)$(NC)"
 	@ls -lh $(ISO_OUTPUT)
 
-## 3c. ISO debug avec autodestruction/résurrection ExoPhoenix activée
+## 3c. Debug ISO with ExoPhoenix self-destruct/resurrection enabled
 iso-phoenix-resurrection:
 	@$(MAKE) --no-print-directory iso EXOPHOENIX_RESCUE_TEST=1 KERNEL_EXTRA_FEATURES=qemu-compliance-exit ISO_OUTPUT=exo-os-phoenix.iso
 
-## 3d. ISO release avec autodestruction/résurrection ExoPhoenix activée
+## 3d. Release ISO with ExoPhoenix self-destruct/resurrection enabled
 iso-release-phoenix-resurrection:
 	@$(MAKE) --no-print-directory iso-release EXOPHOENIX_RESCUE_TEST=1 KERNEL_EXTRA_FEATURES=qemu-compliance-exit ISO_OUTPUT=exo-os-phoenix-release.iso
 
-# Sous-cible interne : assemble l'ISO depuis le KERNEL_BIN fourni en paramètre.
+# Internal sub-target: assembles the ISO from the provided KERNEL_BIN parameter.
 _make_iso:
 	@rm -rf $(ISO_WORKDIR)
 	@mkdir -p $(ISO_WORKDIR)/boot/grub
 	@cp $(KERNEL_BIN) $(ISO_WORKDIR)/boot/exo-os-kernel
-	@# FIX-BOOT-LEGACY : strip le kernel embarqué dans l'ISO. Le kernel debug (~53 Mo,
-	@# dont ~38 Mo de sections .debug non-allouables) repousse les segments de
-	@# programme à des offsets fichier élevés ; le BIOS legacy (SeaBIOS IDE, Bochs)
-	@# échoue à les lire via INT 13h → reset en phase BIOS, kernel jamais chargé
-	@# (q35/AHCI y arrivait, masquant le bug). Le strip (~allocatable seul) ramène les
-	@# segments en début de fichier → bootable sur PC legacy. Les symboles restent
-	@# dans $(KERNEL_BIN) (target/, NON strippé) pour gdb (mêmes adresses).
+	@# FIX-BOOT-LEGACY: strip the kernel embedded in the ISO. The debug kernel (~53 MiB,
+	@# including ~38 MiB of non-allocatable .debug sections) pushes program segments
+	@# to high file offsets; legacy BIOS (SeaBIOS IDE, Bochs) fails to read them via
+	@# INT 13h → reset during BIOS phase, kernel never loaded (q35/AHCI succeeded,
+	@# masking the bug). Stripping (allocatable sections only) moves segments back to
+	@# the start of the file → bootable on legacy PCs. Symbols remain in $(KERNEL_BIN)
+	@# (target/, NOT stripped) for gdb (same addresses).
 	@$(STRIP_TOOL) --strip-all $(ISO_WORKDIR)/boot/exo-os-kernel 2>/dev/null || true
 	@cp bootloader/grub.cfg $(ISO_WORKDIR)/boot/grub/grub.cfg
-	@echo "$(BLUE)[rootfs] Creation image ExoFS ramdisk pour ISO : $(ISO_EXOFS_DISK) ($(ISO_EXOFS_DISK_SIZE))$(NC)"
+	@echo "$(BLUE)[rootfs] Creating ExoFS ramdisk image for ISO: $(ISO_EXOFS_DISK) ($(ISO_EXOFS_DISK_SIZE))$(NC)"
 	@mkdir -p target/iso
 	@$(CARGO) run --locked -p exofs-mkroot -- --image "$(ISO_EXOFS_DISK)" --size "$(ISO_EXOFS_DISK_SIZE)" --root "$(ROOTFS_STAGING_DIR)"
 	@cp "$(ISO_EXOFS_DISK)" "$(ISO_WORKDIR)/boot/exofs-root.img"
@@ -440,35 +440,35 @@ _make_iso:
 	    --compress=xz 2>&1 | grep -v "^$$" || true
 	@rm -rf $(ISO_WORKDIR)
 
-# ── Lancement QEMU ────────────────────────────────────────────────────────────
-## 4. Lancer Exo-OS dans QEMU (depuis l'ISO debug)
+# ── QEMU Launch ───────────────────────────────────────────────────────────────
+## 4. Launch Exo-OS in QEMU (from debug ISO)
 qemu: iso $(QEMU_EXOFS_DISK) $(QEMU_USB_DISK)
-	@echo "$(CYAN)Lancement QEMU canonique (ExoFS persistant + VirtIO-net + e1000 + Intel-HDA + xHCI USB) — Ctrl+C pour quitter$(NC)"
-	@echo "$(YELLOW)Log interruptions : /tmp/qemu-exoos.log$(NC)"
-	@echo "$(BLUE)Net flags : $(QEMU_NET_FLAGS)$(NC)"
+	@echo "$(CYAN)Launching canonical QEMU (persistent ExoFS + VirtIO-net + e1000 + Intel-HDA + xHCI USB) — Ctrl+C to quit$(NC)"
+	@echo "$(YELLOW)Interrupt log: /tmp/qemu-exoos.log$(NC)"
+	@echo "$(BLUE)Net flags: $(QEMU_NET_FLAGS)$(NC)"
 	PULSE_SERVER=$(PULSE_SERVER) $(QEMU) $(QEMU_FLAGS) $(QEMU_EXOFS_DRIVE_FLAGS) $(QEMU_NET_FLAGS) $(QEMU_AUDIO_FLAGS) $(QEMU_USB_FLAGS) -cdrom $(ISO_OUTPUT)
 
-## 4a. Lancer QEMU avec le transport reseau Intel e1000
+## 4a. Launch QEMU with Intel e1000 network transport
 qemu-e1000: qemu
 
-## 4a. Lancer QEMU avec le transport reseau VirtIO PCI
+## 4a. Launch QEMU with VirtIO PCI network transport
 qemu-virtio-net: qemu
 
-## 4b. Lancer en mode release
+## 4b. Launch in release mode
 qemu-release: iso-release $(QEMU_EXOFS_DISK) $(QEMU_USB_DISK)
-	@echo "$(CYAN)Lancement QEMU (release)$(NC)"
+	@echo "$(CYAN)Launching QEMU (release)$(NC)"
 	PULSE_SERVER=$(PULSE_SERVER) $(QEMU) $(QEMU_FLAGS) $(QEMU_EXOFS_DRIVE_FLAGS) $(QEMU_NET_FLAGS) $(QEMU_AUDIO_FLAGS) $(QEMU_USB_FLAGS) -cdrom $(ISO_OUTPUT)
 
-## 4c. Lancer QEMU sans fenêtre graphique (serveur headless, multiplexé sur stdio)
+## 4c. Launch QEMU without graphical window (headless server, multiplexed on stdio)
 qemu-nographic: iso $(QEMU_EXOFS_DISK) $(QEMU_USB_DISK)
-	@echo "$(CYAN)Lancement QEMU headless (sortie texte multiplexée sur stdio)$(NC)"
+	@echo "$(CYAN)Launching headless QEMU (text output multiplexed on stdio)$(NC)"
 	$(QEMU) $(QEMU_NOGRAPHIC_FLAGS) $(QEMU_EXOFS_DRIVE_FLAGS) $(QEMU_NET_FLAGS) $(QEMU_AUDIO_FLAGS) $(QEMU_USB_FLAGS) -cdrom $(ISO_OUTPUT)
 
 qemu-nographic-virtio-net: qemu-nographic
 
-## 4d. Lancer QEMU headless "zéro surprise" (logs fichiers dédiés)
+## 4d. Launch "zero-surprise" headless QEMU (dedicated log files)
 qemu-headless-safe: iso $(QEMU_EXOFS_DISK) $(QEMU_USB_DISK)
-	@echo "$(CYAN)Lancement QEMU headless sûr (logs fichiers, sans stdio partagé)$(NC)"
+	@echo "$(CYAN)Launching safe headless QEMU (file logs, no shared stdio)$(NC)"
 	@echo "$(YELLOW)Serial  : $(QEMU_SAFE_SERIAL_LOG)$(NC)"
 	@echo "$(YELLOW)INT log : $(QEMU_SAFE_INT_LOG)$(NC)"
 	@echo "$(YELLOW)E9 log  : $(QEMU_SAFE_E9_LOG)$(NC)"
@@ -476,17 +476,17 @@ qemu-headless-safe: iso $(QEMU_EXOFS_DISK) $(QEMU_USB_DISK)
 
 qemu-headless-safe-virtio-net: qemu-headless-safe
 
-## 4e. Lancer le test de résurrection ExoPhoenix en QEMU headless
+## 4e. Run the ExoPhoenix resurrection test in headless QEMU
 qemu-phoenix-resurrection: iso-phoenix-resurrection $(QEMU_EXOFS_DISK)
-	@echo "$(CYAN)Lancement QEMU test ExoPhoenix résurrection$(NC)"
+	@echo "$(CYAN)Launching QEMU ExoPhoenix resurrection test$(NC)"
 	@echo "$(YELLOW)Serial  : $(QEMU_SAFE_SERIAL_LOG)$(NC)"
 	@echo "$(YELLOW)INT log : $(QEMU_SAFE_INT_LOG)$(NC)"
 	@echo "$(YELLOW)E9 log  : $(QEMU_SAFE_E9_LOG)$(NC)"
 	$(QEMU) $(QEMU_HEADLESS_SAFE_FLAGS) $(QEMU_EXOFS_DRIVE_FLAGS) $(QEMU_NET_FLAGS) -cdrom exo-os-phoenix.iso -display none
 
-## 4f. Lancer le test de résurrection ExoPhoenix en release headless
+## 4f. Run the ExoPhoenix resurrection test in release headless mode
 qemu-release-phoenix-resurrection: iso-release-phoenix-resurrection $(QEMU_EXOFS_DISK)
-	@echo "$(CYAN)Lancement QEMU test ExoPhoenix résurrection (release)$(NC)"
+	@echo "$(CYAN)Launching QEMU ExoPhoenix resurrection test (release)$(NC)"
 	@echo "$(YELLOW)Serial  : $(QEMU_SAFE_SERIAL_LOG)$(NC)"
 	@echo "$(YELLOW)INT log : $(QEMU_SAFE_INT_LOG)$(NC)"
 	@echo "$(YELLOW)E9 log  : $(QEMU_SAFE_E9_LOG)$(NC)"
@@ -494,59 +494,59 @@ qemu-release-phoenix-resurrection: iso-release-phoenix-resurrection $(QEMU_EXOFS
 
 run: qemu
 
-# ── Tests & qualité ──────────────────────────────────────────────────────────
-## Vérifier (clippy)
+# ── Tests & Quality ───────────────────────────────────────────────────────────
+## Lint check (clippy)
 check:
-	@echo "$(BLUE)Vérification clippy...$(NC)"
+	@echo "$(BLUE)Running clippy check...$(NC)"
 	@cd $(KERNEL_DIR) && EXOPHOENIX_BUILD_ROLE=A $(CARGO) clippy --locked --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS)
 	@echo "$(GREEN)[OK]$(NC)"
 
-## Formatter le code
+## Format code
 fmt:
-	@echo "$(BLUE)Formatage...$(NC)"
+	@echo "$(BLUE)Formatting...$(NC)"
 	@cd $(KERNEL_DIR) && $(CARGO) fmt
 	@echo "$(GREEN)[OK]$(NC)"
 
-## Tests unitaires (host, pas bare-metal)
+## Unit tests (host, not bare-metal)
 test:
-	@echo "$(BLUE)Verification invariances (audit_constants, service_order, phoenix_strata)...$(NC)"
+	@echo "$(BLUE)Checking invariants (audit_constants, service_order, phoenix_strata)...$(NC)"
 	@python3 tools/audit_constants.py --fail-on-warn
 	@python3 tools/check_service_order.py
 	@python3 tools/check_phoenix_strata.py
-	@echo "$(BLUE)Tests unitaires...$(NC)"
+	@echo "$(BLUE)Running unit tests...$(NC)"
 	@cd $(KERNEL_DIR) && EXOPHOENIX_BUILD_ROLE=A $(CARGO) test --locked --lib $(CARGO_TEST_FLAGS) $(HOST_TEST_OVERRIDES)
 
-## Tests ExoFS ciblés (corrige duplicate-core via panic-abort-tests)
+## Targeted ExoFS tests (fixes duplicate-core via panic-abort-tests)
 test-exofs:
-	@echo "$(BLUE)Tests ExoFS (filtre fs::exofs::)...$(NC)"
+	@echo "$(BLUE)Running ExoFS tests (filter fs::exofs::)...$(NC)"
 	@cd $(KERNEL_DIR) && EXOPHOENIX_BUILD_ROLE=A $(CARGO) test --locked --lib $(CARGO_TEST_FLAGS) $(HOST_TEST_OVERRIDES) fs::exofs::
 
 test-drivers:
-	@echo "$(BLUE)Tests drivers shell/QEMU...$(NC)"
+	@echo "$(BLUE)Running shell/QEMU driver tests...$(NC)"
 	@$(CARGO) test --locked --manifest-path drivers/input/ps2/Cargo.toml
 	@$(CARGO) test --locked --manifest-path drivers/tty/Cargo.toml
 	@$(CARGO) test --locked --manifest-path drivers/display/vga/Cargo.toml
 	@$(CARGO) test --locked --manifest-path drivers/storage/virtio_blk/Cargo.toml
 
 test-loader:
-	@echo "$(BLUE)Tests loader ELF...$(NC)"
+	@echo "$(BLUE)Running ELF loader tests...$(NC)"
 	@$(CARGO) test --locked --manifest-path loader/Cargo.toml
 
 test-userspace:
-	@echo "$(BLUE)Tests userspace shell/coreutils...$(NC)"
+	@echo "$(BLUE)Running userspace shell/coreutils tests...$(NC)"
 	@cd userspace && $(CARGO) test --locked --workspace
 
 qemu-shell-smoke: iso $(QEMU_EXOFS_DISK)
-	@echo "$(CYAN)Smoke QEMU shell avec disque virtio persistant$(NC)"
+	@echo "$(CYAN)QEMU shell smoke test with persistent virtio disk$(NC)"
 	@bash scripts/qemu/shell_smoke_qmp.sh "$(QEMU_EXOFS_DISK)"
 
 qemu-compliance:
-	@echo "$(CYAN)Matrice de conformite QEMU automatisee (T0 -> T6, profil compat + qemu-compliance-exit)$(NC)"
+	@echo "$(CYAN)Automated QEMU compliance matrix (T0 -> T6, compat profile + qemu-compliance-exit)$(NC)"
 	@$(MAKE) --no-print-directory iso EXO_PROFILE=compat COMPLIANCE_PROBE=1 P3_PROBE=1 KERNEL_EXTRA_FEATURES=qemu-compliance-exit
 	@python3 scripts/qemu/run_compliance_matrix.py "$(QEMU_EXOFS_DISK)"
 
 qemu-security-audit:
-	@echo "$(CYAN)Audit de securite adversarial automatise (S0 pure hygiene -> S1..S6 + VAR-01..VAR-18 live QEMU)$(NC)"
+	@echo "$(CYAN)Automated adversarial security audit (S0 pure hygiene -> S1..S6 + VAR-01..VAR-18 live QEMU)$(NC)"
 	@$(MAKE) --no-print-directory release rootfs-image EXO_PROFILE=pure COMPLIANCE_PROBE= P3_PROBE= KERNEL_EXTRA_FEATURES=
 	@mkdir -p target/exophoenix && cp $(KERNEL_BIN_REL) target/exophoenix/pure-release-kernel.elf
 	@python3 scripts/qemu/run_security_audit.py --s0-only --pure-kernel target/exophoenix/pure-release-kernel.elf
@@ -554,34 +554,34 @@ qemu-security-audit:
 	@python3 scripts/qemu/run_security_audit.py --skip-s0 --disk "$(QEMU_EXOFS_DISK)" --iso "$(ISO_OUTPUT)"
 
 qemu-phoenix-bench:
-	@echo "$(CYAN)Benchmark ExoPhoenix 3-Strates O(1) & SLA <= 1s (Cas A vs Cas B)$(NC)"
+	@echo "$(CYAN)ExoPhoenix 3-Strata O(1) & SLA <= 1s benchmark (Case A vs Case B)$(NC)"
 	@$(MAKE) --no-print-directory iso-release EXO_PROFILE=compat COMPLIANCE_PROBE=1 P3_PROBE=1 KERNEL_EXTRA_FEATURES=qemu-compliance-exit
 	@python3 scripts/qemu/run_phoenix_bench.py --release --disk "$(QEMU_EXOFS_DISK)" --iso "$(ISO_OUTPUT)"
 
 iso-phoenix-fault-test:
-	@echo "$(CYAN)Construction ISO de qualification ExoPhoenix (--release + phoenix-fault-injection + qemu-compliance-exit)$(NC)"
+	@echo "$(CYAN)Building ExoPhoenix qualification ISO (--release + phoenix-fault-injection + qemu-compliance-exit)$(NC)"
 	@mkdir -p target/qemu
 	@$(MAKE) --no-print-directory iso-release EXO_PROFILE=compat COMPLIANCE_PROBE=1 P3_PROBE=1 KERNEL_EXTRA_FEATURES="qemu-compliance-exit phoenix-fault-injection" ISO_OUTPUT=target/qemu/exo-os-fault-test.iso
 
 qemu-phoenix-faults: iso-phoenix-fault-test
-	@echo "$(CYAN)Qualification ExoPhoenix Sprint A : F0 (hygiene pure) + F1 (panic, deadlock ExoNmi IST, auto-guerison .text)$(NC)"
+	@echo "$(CYAN)ExoPhoenix Qualification Sprint A: F0 (pure hygiene) + F1 (panic, ExoNmi IST deadlock, .text self-healing)$(NC)"
 	@python3 scripts/qemu/run_phoenix_qualification.py --suite faults --accel auto --smp 4 --disk "$(QEMU_EXOFS_DISK)" --iso target/qemu/exo-os-fault-test.iso
 
 qemu-phoenix-smp-cold: iso-phoenix-fault-test
-	@echo "$(CYAN)Qualification ExoPhoenix Sprint B : F2 (SMP -smp 4 + CORR-33) + F3 (Cold Respawn R0->R1->R2 + TCP/Wayland)$(NC)"
+	@echo "$(CYAN)ExoPhoenix Qualification Sprint B: F2 (SMP -smp 4 + CORR-33) + F3 (Cold Respawn R0->R1->R2 + TCP/Wayland)$(NC)"
 	@python3 scripts/qemu/run_phoenix_qualification.py --suite smp-cold --accel auto --smp 4 --disk "$(QEMU_EXOFS_DISK)" --iso target/qemu/exo-os-fault-test.iso
 
 qemu-phoenix-gi05: iso-phoenix-fault-test
-	@echo "$(CYAN)Qualification ExoPhoenix Sprint C : F4..F9 (FPU/SSE, ExoFS mid-Epoch, Crypto T20-001, DMA/IOMMU, Watchdog 10s, ExoVeil/P0/50 cycles)$(NC)"
+	@echo "$(CYAN)ExoPhoenix Qualification Sprint C: F4..F9 (FPU/SSE, mid-Epoch ExoFS, Crypto T20-001, DMA/IOMMU, Watchdog 10s, ExoVeil/P0/50 cycles)$(NC)"
 	@python3 scripts/qemu/run_phoenix_qualification.py --suite gi05 --accel auto --smp 4 --disk "$(QEMU_EXOFS_DISK)" --iso target/qemu/exo-os-fault-test.iso
 
 qemu-phoenix-kvm: iso-phoenix-fault-test
-	@echo "$(CYAN)Qualification ExoPhoenix Palier 2 : F0..F9 sous QEMU KVM + Intel VT-d (-smp 4, --release)$(NC)"
+	@echo "$(CYAN)ExoPhoenix Tier 2 Qualification: F0..F9 under QEMU KVM + Intel VT-d (-smp 4, --release)$(NC)"
 	@python3 scripts/qemu/run_phoenix_qualification.py --suite all --accel kvm --smp 4 --disk "$(QEMU_EXOFS_DISK)" --iso target/qemu/exo-os-fault-test.iso --log-out target/qemu/phoenix-kvm-vtd.log
 
-# ── Nettoyage ─────────────────────────────────────────────────────────────────
+# ── Cleanup ───────────────────────────────────────────────────────────────────
 clean:
-	@echo "$(YELLOW)Nettoyage...$(NC)"
+	@echo "$(YELLOW)Cleaning...$(NC)"
 	@cd $(KERNEL_DIR) && $(CARGO) clean
 	@rm -rf $(ISO_WORKDIR) $(ISO_OUTPUT) /tmp/qemu-exoos.log $(QEMU_SAFE_SERIAL_LOG) $(QEMU_SAFE_INT_LOG) $(QEMU_SAFE_E9_LOG)
 	@echo "$(GREEN)[OK]$(NC)"
@@ -595,52 +595,52 @@ info:
 	@echo " |  _| >  < (_) |___| |_| |___) |"
 	@echo " |___//_/\\_\\___/     \\___/|____/ "
 	@echo "$(NC)"
-	@echo "$(BLUE)Exo-OS — Informations de build$(NC)"
+	@echo "$(BLUE)Exo-OS — Build Information$(NC)"
 	@echo "  Kernel dir : $(KERNEL_DIR)"
 	@echo "  Target     : x86_64-unknown-none"
 	@echo "  ISO        : $(ISO_OUTPUT)"
 	@echo ""
-	@echo "$(BLUE)Taille kernel debug :$(NC)"
-	@ls -lh $(KERNEL_BIN_DBG) 2>/dev/null || echo "  (pas encore compilé)"
-	@echo "$(BLUE)Taille kernel release :$(NC)"
-	@ls -lh $(KERNEL_BIN_REL) 2>/dev/null || echo "  (pas encore compilé)"
+	@echo "$(BLUE)Debug kernel size:$(NC)"
+	@ls -lh $(KERNEL_BIN_DBG) 2>/dev/null || echo "  (not built yet)"
+	@echo "$(BLUE)Release kernel size:$(NC)"
+	@ls -lh $(KERNEL_BIN_REL) 2>/dev/null || echo "  (not built yet)"
 	@echo ""
-	@echo "$(BLUE)GRUB : $(shell grub-mkrescue --version 2>/dev/null || echo non installé)$(NC)"
-	@echo "$(BLUE)QEMU : $(shell qemu-system-x86_64 --version 2>/dev/null | head -1 || echo non installé)$(NC)"
+	@echo "$(BLUE)GRUB : $(shell grub-mkrescue --version 2>/dev/null || echo not installed)$(NC)"
+	@echo "$(BLUE)QEMU : $(shell qemu-system-x86_64 --version 2>/dev/null | head -1 || echo not installed)$(NC)"
 
 help:
-	@echo "$(CYAN)Exo-OS — Cibles Makefile$(NC)"
+	@echo "$(CYAN)Exo-OS — Makefile Targets$(NC)"
 	@echo ""
-	@echo "$(GREEN)  make build$(NC)         Compiler le kernel (debug)"
-	@echo "$(GREEN)  make release$(NC)       Compiler le kernel (release optimisé)"
-	@echo "$(GREEN)  make iso$(NC)           Construire exo-os.iso (debug)"
-	@echo "$(GREEN)  make iso-release$(NC)   Construire exo-os.iso (release)"
-	@echo "$(GREEN)  make qemu$(NC)          Lancer Exo-OS avec ExoFS persistant + VirtIO-net + e1000"
-	@echo "$(GREEN)  make qemu-e1000$(NC)    Alias compatibilité vers make qemu"
-	@echo "$(GREEN)  make qemu-virtio-net$(NC) Alias compatibilité vers make qemu"
-	@echo "$(GREEN)  make qemu-release$(NC)  Lancer Exo-OS dans QEMU (release)"
-	@echo "$(GREEN)  make qemu-nographic$(NC)Lancer sans interface graphique"
-	@echo "$(GREEN)  make qemu-headless-safe$(NC) Lancer headless avec logs dédiés"
-	@echo "$(GREEN)  make clean$(NC)         Nettoyer les artefacts"
-	@echo "$(GREEN)  make check$(NC)         Vérification clippy"
-	@echo "$(GREEN)  make test$(NC)          Tests unitaires kernel (panic-abort-tests)"
-	@echo "$(GREEN)  make test-exofs$(NC)    Tests ExoFS filtrés"
-	@echo "$(GREEN)  make info$(NC)          Informations sur le build"
+	@echo "$(GREEN)  make build$(NC)         Build the kernel (debug)"
+	@echo "$(GREEN)  make release$(NC)       Build the kernel (optimized release)"
+	@echo "$(GREEN)  make iso$(NC)           Build exo-os.iso (debug)"
+	@echo "$(GREEN)  make iso-release$(NC)   Build exo-os.iso (release)"
+	@echo "$(GREEN)  make qemu$(NC)          Launch Exo-OS with persistent ExoFS + VirtIO-net + e1000"
+	@echo "$(GREEN)  make qemu-e1000$(NC)    Compatibility alias to make qemu"
+	@echo "$(GREEN)  make qemu-virtio-net$(NC) Compatibility alias to make qemu"
+	@echo "$(GREEN)  make qemu-release$(NC)  Launch Exo-OS in QEMU (release)"
+	@echo "$(GREEN)  make qemu-nographic$(NC)Launch without graphical window"
+	@echo "$(GREEN)  make qemu-headless-safe$(NC) Launch headless with dedicated logs"
+	@echo "$(GREEN)  make clean$(NC)         Clean build artifacts"
+	@echo "$(GREEN)  make check$(NC)         Run clippy check"
+	@echo "$(GREEN)  make test$(NC)          Run kernel unit tests (panic-abort-tests)"
+	@echo "$(GREEN)  make test-exofs$(NC)    Run filtered ExoFS tests"
+	@echo "$(GREEN)  make info$(NC)          Show build information"
 	@echo ""
 	@echo "$(GREEN)Testing:$(NC)"
-	@echo "  make bootimage  - Créer une image bootable"
-	@echo "  make qemu       - Lancer avec disque ExoFS persistant + réseau canonique"
-	@echo "  make test-ps    - Test avec PowerShell script"
+	@echo "  make bootimage  - Create a bootable image"
+	@echo "  make qemu       - Launch with persistent ExoFS disk + canonical network"
+	@echo "  make test-ps    - Test with PowerShell script"
 	@echo ""
-	@echo "$(GREEN)Qualité du code:$(NC)"
-	@echo "  make check      - Vérifier (clippy + format)"
-	@echo "  make fmt        - Formatter le code"
-	@echo "  make warnings   - Voir les warnings"
+	@echo "$(GREEN)Code Quality:$(NC)"
+	@echo "  make check      - Run checks (clippy + format)"
+	@echo "  make fmt        - Format code"
+	@echo "  make warnings   - Show warnings"
 	@echo ""
-	@echo "$(GREEN)Utilitaires:$(NC)"
-	@echo "  make info       - Infos sur le build"
-	@echo "  make help       - Afficher cette aide"
+	@echo "$(GREEN)Utilities:$(NC)"
+	@echo "  make info       - Show build info"
+	@echo "  make help       - Show this help"
 	@echo ""
-	@echo "$(YELLOW)Note:$(NC) Certaines commandes nécessitent:"
+	@echo "$(YELLOW)Note:$(NC) Some commands require:"
 	@echo "  - bootimage: $(YELLOW)cargo install bootimage$(NC)"
 	@echo "  - QEMU: $(YELLOW)https://qemu.org$(NC)"

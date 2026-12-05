@@ -1,8 +1,8 @@
-//! grant_adapter.rs — Adaptateur NetGrant V5 pour Intel e1000 (82540EM)
+//! grant_adapter.rs — NetGrant V5 adapter for Intel e1000 (82540EM)
 //!
-//! Assure la conversion bidirectionnelle entre les descripteurs matériels e1000
-//! (RxDesc / TxDesc) et l'ABI NetGrant V5 (NetGrantDesc / NetGrantSlot).
-//! Conforme TLA+ S39/S40 : tampons pré-épinglés dans IommuNicWhitelist.
+//! Handles bidirectional conversion between e1000 hardware descriptors
+//! (RxDesc / TxDesc) and the NetGrant V5 ABI (NetGrantDesc / NetGrantSlot).
+//! Compliant with TLA+ S39/S40: pre-pinned buffers in IommuNicWhitelist.
 
 use exo_network_common::netgrant::{
     NetGrantDesc, NetGrantRegion, NetGrantSlot, NETGRANT_F_COMPLETED, NETGRANT_F_DMA_LOCKED,
@@ -27,7 +27,7 @@ impl E1000GrantAdapter {
         }
     }
 
-    /// Attache la région NetGrant de réception (RX) allouée et verrouillée IOMMU
+    /// Attaches the allocated and IOMMU-locked receive (RX) NetGrant region
     pub fn attach_rx_region(&mut self, region: NetGrantRegion) {
         self.rx_region = Some(region);
         let mut i = 0usize;
@@ -46,7 +46,7 @@ impl E1000GrantAdapter {
         }
     }
 
-    /// Attache la région NetGrant d'émission (TX)
+    /// Attaches the transmit (TX) NetGrant region
     pub fn attach_tx_region(&mut self, region: NetGrantRegion) {
         self.tx_region = Some(region);
         let mut i = 0usize;
@@ -65,7 +65,7 @@ impl E1000GrantAdapter {
         }
     }
 
-    /// Obtient l'adresse physique matérielle pour un slot RX donné
+    /// Returns the hardware physical address for a given RX slot
     pub fn rx_slot_phys_addr(&self, slot_id: u32) -> Option<u64> {
         let idx = slot_id as usize;
         if idx < NETGRANT_MAX_SLOTS && self.rx_slots[idx].phys_addr != 0 {
@@ -75,7 +75,7 @@ impl E1000GrantAdapter {
         }
     }
 
-    /// Convertit une complétion RX matérielle en descripteur NetGrantDesc
+    /// Converts a hardware RX completion into a NetGrantDesc descriptor
     pub fn complete_rx_packet(&mut self, slot_id: u32, packet_len: u16) -> Option<NetGrantDesc> {
         let idx = slot_id as usize;
         if idx >= NETGRANT_MAX_SLOTS {
@@ -94,12 +94,12 @@ impl E1000GrantAdapter {
             NETGRANT_F_RX | NETGRANT_F_COMPLETED,
         );
 
-        // Incrémente la génération anti-TOCTOU pour le prochain cycle
+        // Increment anti-TOCTOU generation for the next cycle
         slot.generation = slot.generation.wrapping_add(1);
         Some(desc)
     }
 
-    /// Prépare une émission TX matérielle à partir d'un descripteur NetGrantDesc reçu
+    /// Prepares a hardware TX transmission from a received NetGrantDesc descriptor
     pub fn prepare_tx_packet(&mut self, desc: &NetGrantDesc) -> Option<(u64, u16)> {
         if !desc.validate_bounds(NETGRANT_SLOT_SIZE) {
             return None;
@@ -117,7 +117,7 @@ impl E1000GrantAdapter {
         Some((target_phys, desc.len))
     }
 
-    /// Acquitte la complétion d'un slot TX transmis par le matériel
+    /// Acknowledges completion of a TX slot transmitted by hardware
     pub fn complete_tx_packet(&mut self, slot_id: u32) {
         let idx = slot_id as usize;
         if idx < NETGRANT_MAX_SLOTS {

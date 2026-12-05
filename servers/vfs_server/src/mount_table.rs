@@ -5,7 +5,7 @@ use exo_syscall_abi as syscall;
 
 pub const MAX_MOUNTS: usize = 32;
 
-/// Types de pseudo-FS supportés.
+/// Supported pseudo-FS types.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FsType {
@@ -28,13 +28,13 @@ impl FsType {
     }
 }
 
-/// Entrée de la table de montages.
+/// Mount table entry.
 #[derive(Copy, Clone, Debug)]
 pub struct MountEntry {
     pub fs_type: FsType,
-    /// Hash FNV-32 du chemin de montage (ex : hash("/proc")).
+    /// FNV-32 hash of the mount path (e.g., hash("/proc")).
     pub path_hash: u32,
-    /// BlobId du répertoire racine ExoFS (0 pour pseudo-FS).
+    /// BlobId of the ExoFS root directory (0 for pseudo-FS).
     pub root_blob: u64,
     pub active: bool,
 }

@@ -1,22 +1,22 @@
 #![no_std]
-//! exo-partition — parsing GPT/MBR **réel** pour Exo-OS (équivalent de
+//! exo-partition — **real** GPT/MBR parsing for Exo-OS (equivalent to
 //! redox-os/partitionlib).
 //!
-//! Source UNIQUE partagée entre le bootloader (`exo-boot`) et le kernel/runtime :
-//! plus de LBA codé en dur — on lit la vraie table de partitions, on valide les
-//! CRC, et on résout les type-GUID dynamiquement (ESP / ExoFS ROOT / ExoFS DATA).
+//! SINGLE source shared between the bootloader (`exo-boot`) and the kernel/runtime:
+//! no more hardcoded LBAs — reads the real partition table, validates CRCs,
+//! and dynamically resolves type-GUIDs (ESP / ExoFS ROOT / ExoFS DATA).
 //!
-//! Flux : `scan(reader)` lit LBA 0 → si MBR protecteur GPT, parse la GPT (header
-//! primaire, fallback header de **backup** en cas de corruption) ; sinon parse la
-//! table MBR legacy.
+//! Flow: `scan(reader)` reads LBA 0 → if GPT protective MBR, parses GPT (primary
+//! header, fallback to **backup** header on corruption); otherwise parses the
+//! legacy MBR table.
 //!
-//! ## Feature `alloc` (activée par défaut)
-//! Les **primitives** de parsing (`crc32`, `guid`, `gpt::GptHeader`/
-//! `GptPartitionEntry`, `mbr::Mbr`) sont **sans allocation** et toujours
-//! disponibles — utilisables dans un contexte no_std **sans allocateur** (ex.
-//! bootloader BIOS). L'**orchestrateur** `scan()` + le trait `BlockReader` +
-//! `PartitionTable` accumulent des `Vec` et sont donc derrière la feature
-//! `alloc` (activée par le kernel et le chemin UEFI). Même parseur partout.
+//! ## `alloc` feature (enabled by default)
+//! The parsing **primitives** (`crc32`, `guid`, `gpt::GptHeader`/
+//! `GptPartitionEntry`, `mbr::Mbr`) are **allocation-free** and always
+//! available — usable in a no_std context **without an allocator** (e.g.,
+//! BIOS bootloader). The `scan()` **orchestrator** + `BlockReader` trait +
+//! `PartitionTable` accumulate `Vec`s and are therefore gated behind the
+//! `alloc` feature (enabled by the kernel and UEFI path). Same parser everywhere.
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -39,8 +39,8 @@ use mbr::{Mbr, MbrError};
 
 pub use guid::{GUID_ESP, GUID_EXOOS_DATA, GUID_EXOOS_ROOT};
 
-/// Nombre maximal d'entrées GPT qu'on accepte de lire (garde-fou anti-OOM sur un
-/// header corrompu annonçant des millions d'entrées).
+/// Maximum number of GPT entries we accept to read (anti-OOM safeguard against
+/// a corrupted header claiming millions of entries).
 #[cfg(feature = "alloc")]
 const MAX_GPT_ENTRIES: u32 = 256;
 
@@ -60,19 +60,19 @@ impl From<GptError> for PartError {
     }
 }
 
-/// Lecteur de blocs abstrait : le bootloader l'implémente sur INT 13h / EFI
-/// BlockIo, le kernel sur le driver block (virtio/NVMe/AHCI).
+/// Abstract block reader: the bootloader implements it over INT 13h / EFI
+/// BlockIo, and the kernel over the block driver (virtio/NVMe/AHCI).
 #[cfg(feature = "alloc")]
 pub trait BlockReader {
-    /// Taille d'un secteur logique (512 ou 4096).
+    /// Logical sector size (512 or 4096).
     fn block_size(&self) -> usize;
-    /// Nombre total de blocs (pour localiser le GPT de backup en fin de disque).
+    /// Total number of blocks (to locate the backup GPT at the end of the disk).
     fn num_blocks(&self) -> u64;
-    /// Lit `buf.len()` octets à partir du secteur `lba`.
+    /// Reads `buf.len()` bytes starting at sector `lba`.
     fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), PartError>;
 }
 
-/// Schéma de partitionnement détecté.
+/// Detected partitioning scheme.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
@@ -80,35 +80,35 @@ pub enum Scheme {
     Mbr,
 }
 
-/// Une partition résolue (unifie GPT et MBR).
+/// A resolved partition (unifies GPT and MBR).
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy, Debug)]
 pub struct Partition {
     pub index: usize,
     pub start_lba: u64,
     pub sectors: u64,
-    /// Type-GUID (GPT) ou `None` (MBR).
+    /// Type-GUID (GPT) or `None` (MBR).
     pub type_guid: Option<Guid>,
-    /// Octet de type (MBR) ou `None` (GPT).
+    /// Type byte (MBR) or `None` (GPT).
     pub mbr_type: Option<u8>,
 }
 
 #[cfg(feature = "alloc")]
 impl Partition {
-    /// Catégorie ExoOS résolue (GPT uniquement).
+    /// Resolved ExoOS category (GPT only).
     pub fn part_type(&self) -> PartitionType {
         match self.type_guid {
             Some(g) => g.partition_type(),
             None => PartitionType::Other,
         }
     }
-    /// Dernier LBA inclus.
+    /// Last LBA inclusive.
     pub fn end_lba(&self) -> u64 {
         self.start_lba.saturating_add(self.sectors).saturating_sub(1)
     }
 }
 
-/// Résultat d'un scan : schéma + partitions utilisées.
+/// Scan result: scheme + used partitions.
 #[cfg(feature = "alloc")]
 pub struct PartitionTable {
     pub scheme: Scheme,
@@ -118,7 +118,7 @@ pub struct PartitionTable {
 
 #[cfg(feature = "alloc")]
 impl PartitionTable {
-    /// Première partition d'une catégorie ExoOS donnée.
+    /// First partition of a given ExoOS category.
     pub fn find(&self, ty: PartitionType) -> Option<&Partition> {
         self.partitions.iter().find(|p| p.part_type() == ty)
     }
@@ -133,7 +133,7 @@ impl PartitionTable {
     }
 }
 
-/// Lit + valide un header GPT à un LBA donné.
+/// Reads + validates a GPT header at a given LBA.
 #[cfg(feature = "alloc")]
 fn read_gpt_header<R: BlockReader>(r: &mut R, lba: u64, bs: usize) -> Result<GptHeader, PartError> {
     let mut block = vec![0u8; bs];
@@ -141,7 +141,7 @@ fn read_gpt_header<R: BlockReader>(r: &mut R, lba: u64, bs: usize) -> Result<Gpt
     Ok(GptHeader::parse(&block)?)
 }
 
-/// Lit la table d'entrées + valide son CRC + parse les entrées utilisées.
+/// Reads the entry table + validates its CRC + parses used entries.
 #[cfg(feature = "alloc")]
 fn read_gpt_entries<R: BlockReader>(
     r: &mut R,
@@ -187,7 +187,7 @@ fn read_gpt_entries<R: BlockReader>(
     Ok(out)
 }
 
-/// Scanne la table de partitions. GPT (avec fallback backup) sinon MBR legacy.
+/// Scans the partition table. GPT (with backup fallback) otherwise legacy MBR.
 #[cfg(feature = "alloc")]
 pub fn scan<R: BlockReader>(r: &mut R) -> Result<PartitionTable, PartError> {
     let bs = r.block_size();
@@ -195,7 +195,7 @@ pub fn scan<R: BlockReader>(r: &mut R) -> Result<PartitionTable, PartError> {
         return Err(PartError::NoPartitionTable);
     }
 
-    // LBA 0 : MBR (protecteur GPT ou legacy).
+    // LBA 0: MBR (GPT protective or legacy).
     let mut lba0 = vec![0u8; bs];
     r.read_lba(0, &mut lba0)?;
     let mbr = match Mbr::parse(&lba0) {
@@ -205,7 +205,7 @@ pub fn scan<R: BlockReader>(r: &mut R) -> Result<PartitionTable, PartError> {
     };
 
     if mbr.is_protective_gpt() {
-        // GPT : header primaire (LBA 1), fallback header de backup (dernier LBA).
+        // GPT: primary header (LBA 1), fallback to backup header (last LBA).
         let header = match read_gpt_header(r, 1, bs) {
             Ok(h) => h,
             Err(_) => {
@@ -221,7 +221,7 @@ pub fn scan<R: BlockReader>(r: &mut R) -> Result<PartitionTable, PartError> {
         });
     }
 
-    // MBR legacy.
+    // Legacy MBR.
     let mut partitions = Vec::new();
     for (i, e) in mbr.entries.iter().enumerate() {
         if e.is_used() {
@@ -244,7 +244,7 @@ pub fn scan<R: BlockReader>(r: &mut R) -> Result<PartitionTable, PartError> {
     })
 }
 
-// Tests d'intégration du scanner (utilisent `scan`/`Vec`) → requièrent `alloc`.
+// Scanner integration tests (use `scan`/`Vec`) → require `alloc`.
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
@@ -254,7 +254,7 @@ mod tests {
 
     const BS: usize = 512;
 
-    /// Disque synthétique en mémoire implémentant BlockReader.
+    /// Synthetic in-memory disk implementing BlockReader.
     struct MemDisk {
         data: Vec<u8>,
     }
@@ -286,16 +286,16 @@ mod tests {
         }
     }
 
-    /// Construit un disque GPT complet : MBR protecteur + header + table (ESP,
-    /// ROOT, DATA), avec CRC corrects.
+    /// Builds a complete GPT disk: protective MBR + header + table (ESP,
+    /// ROOT, DATA), with valid CRCs.
     fn build_gpt_disk() -> MemDisk {
         let mut disk = MemDisk::new(128);
-        // MBR protecteur (LBA 0).
+        // Protective MBR (LBA 0).
         disk.put(0, 446 + 4, &[MBR_TYPE_GPT_PROTECTIVE]);
         disk.put(0, 446 + 12, &0xFFFF_FFFFu32.to_le_bytes());
         disk.put(0, 510, &MBR_SIGNATURE.to_le_bytes());
 
-        // Table de partitions (LBA 2..), 4 entrées de 128 o.
+        // Partition table (LBA 2..), 4 entries of 128 B.
         let entry_size = 128usize;
         let num_entries = 4u32;
         let mut table = vec![0u8; entry_size * num_entries as usize];
@@ -329,7 +329,7 @@ mod tests {
         hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
 
         disk.put(1, 0, &hdr);
-        // Table sur LBA 2.. (32 blocs pour 4×128=512 o → 1 bloc suffit ici).
+        // Table at LBA 2.. (32 blocks for 4×128=512 B → 1 block is sufficient here).
         disk.put(2, 0, &table);
         disk
     }
@@ -356,12 +356,12 @@ mod tests {
     #[test]
     fn scan_corrupt_primary_header_falls_back_to_backup() {
         let mut disk = build_gpt_disk();
-        // Recopier le header valide au dernier LBA (backup), puis corrompre le primaire.
+        // Copy the valid header to the last LBA (backup), then corrupt the primary.
         let last = disk.num_blocks() - 1;
         let mut hdr = vec![0u8; BS];
         disk.read_lba(1, &mut hdr).unwrap();
         disk.put(last, 0, &hdr[..92]);
-        disk.put(1, 0, &[0xFF; 8]); // casse la signature primaire
+        disk.put(1, 0, &[0xFF; 8]); // break primary signature
 
         let table = scan(&mut disk).expect("fallback backup GPT");
         assert_eq!(table.partitions.len(), 3);
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn scan_no_table() {
-        let mut disk = MemDisk::new(16); // tout à zéro → pas de signature
+        let mut disk = MemDisk::new(16); // all zeros → no signature
         assert_eq!(scan(&mut disk).err(), Some(PartError::NoPartitionTable));
     }
 }

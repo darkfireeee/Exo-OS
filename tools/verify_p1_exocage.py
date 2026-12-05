@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-verify_p1_exocage.py — Vérification du PATCH-P1-DEBUG
-Vérifie que les debug_assert! sur les bornes TCB ont été promus en assert!
+verify_p1_exocage.py — Verification of PATCH-P1-DEBUG
+Verifies that debug_assert! checks on TCB bounds have been promoted to assert!
 """
 import sys, os, re
 
@@ -23,22 +23,22 @@ print("=" * 60)
 src = load("kernel/src/security/exocage.rs")
 ok = True
 
-# Vérifier que les 4 debug_assert! TCB bounds ont été promus
+# Verify that the 4 TCB-bounds debug_assert! checks were promoted
 checks = [
-    # Aucun debug_assert sur TCB bounds ne doit rester
+    # No debug_assert on TCB bounds may remain
     ("debug_assert!(offset + 8 <= 88",   False,
      "debug_assert! offset+8 ≤ 88 supprimé (write u64)"),
     ("debug_assert!(offset < 88",         False,
      "debug_assert! offset < 88 supprimé (write/read u8)"),
-    # Les assert! correspondants doivent exister
+    # Corresponding assert! checks must exist
     (r'assert!\(offset \+ 8 <= 88',       True,
      "assert! offset+8 ≤ 88 présent (release-visible)"),
     (r'assert!\(offset < 88',             True,
      "assert! offset < 88 présent (release-visible)"),
-    # Le commentaire de patch
+    # The patch comment
     ("PATCH-P1-DEBUG",                    True,
      "Commentaire PATCH-P1-DEBUG présent"),
-    # Le debug_assert threat_score doit encore exister (protégé par .min(100))
+    # The threat_score debug_assert must still exist (guarded by .min(100))
     ('debug_assert!(score <= 100',        True,
      "debug_assert! threat_score conservé (clamp .min(100) présent)"),
 ]
@@ -53,7 +53,7 @@ for pattern, expected, msg in checks:
         ok = False
     print(f"  {status} {msg}")
 
-# Compter les assert! pour bornes TCB (doit être exactement 4)
+# Count assert! statements for TCB bounds (must be exactly 4)
 count_assert = len(re.findall(r'assert!\(offset', src))
 count_debug = len(re.findall(r'debug_assert!\(offset', src))
 print(f"  {'✓' if count_assert == 4 else '✗'} Exactement 4 assert! offset présents (trouvé: {count_assert})")

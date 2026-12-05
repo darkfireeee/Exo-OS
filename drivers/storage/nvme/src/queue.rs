@@ -1,10 +1,10 @@
-//! Gestion des anneaux de file NVMe (indices tail/head + phase tag).
+//! NVMe queue ring management (tail/head indices + phase tag).
 //!
-//! Logique **pure** (pas de MMIO) → testable. Le wraparound d'index et le
-//! basculement du phase tag sont une source classique de bugs (lecture d'une
-//! complétion périmée, doorbell hors borne). On les isole et on les teste.
+//! **Pure** logic (no MMIO) → testable. Index wraparound and phase tag
+//! inversion are a classic source of bugs (reading a stale completion,
+//! out-of-bounds doorbell). We isolate and test them here.
 
-/// État d'une Submission Queue : anneau de `size` entrées.
+/// Submission Queue state: ring of `size` entries.
 #[derive(Clone, Copy, Debug)]
 pub struct SqRing {
     pub size: u16,
@@ -16,14 +16,14 @@ impl SqRing {
         Self { size, tail: 0 }
     }
 
-    /// Index où écrire la prochaine entrée (= tail courant).
+    /// Index where the next entry should be written (= current tail).
     #[inline]
     pub fn tail(&self) -> u16 {
         self.tail
     }
 
-    /// Y a-t-il de la place ? (le tail ne doit pas rattraper le head côté
-    /// contrôleur ; ici on borne au pire à `size-1` entrées en vol).
+    /// Is there room? (the tail must not catch up to the controller-side head;
+    /// here we bound to at most `size-1` in-flight entries).
     #[inline]
     pub fn next_tail(&self) -> u16 {
         if self.tail + 1 >= self.size {
@@ -33,8 +33,8 @@ impl SqRing {
         }
     }
 
-    /// Avance le tail après soumission ; retourne la nouvelle valeur de tail à
-    /// écrire dans le doorbell.
+    /// Advances the tail after submission; returns the new tail value to write
+    /// to the doorbell.
     #[inline]
     pub fn advance(&mut self) -> u16 {
         self.tail = self.next_tail();
@@ -42,13 +42,13 @@ impl SqRing {
     }
 }
 
-/// État d'une Completion Queue : anneau + phase tag attendu.
+/// Completion Queue state: ring + expected phase tag.
 #[derive(Clone, Copy, Debug)]
 pub struct CqRing {
     pub size: u16,
     pub head: u16,
-    /// Phase attendue pour une entrée *nouvelle*. Démarre à `true` (1) car la
-    /// CQ est initialisée à zéro et le contrôleur écrit P=1 au premier tour.
+    /// Expected phase for a *new* entry. Starts at `true` (1) because the CQ
+    /// is zero-initialized and the controller writes P=1 on the first pass.
     pub phase: bool,
 }
 
@@ -66,20 +66,20 @@ impl CqRing {
         self.head
     }
 
-    /// Une entrée dont le bit de phase vaut `entry_phase` est-elle une
-    /// complétion *neuve* (vs. résidu du tour précédent) ?
+    /// Returns whether an entry whose phase bit is `entry_phase` is a *new*
+    /// completion (vs. a leftover from the previous pass).
     #[inline]
     pub fn entry_is_new(&self, entry_phase: bool) -> bool {
         entry_phase == self.phase
     }
 
-    /// Consomme l'entrée courante : avance le head et bascule la phase au
-    /// wraparound. Retourne la nouvelle valeur de head (pour le doorbell).
+    /// Consumes the current entry: advances head and flips the phase on
+    /// wraparound. Returns the new head value (for the doorbell).
     #[inline]
     pub fn advance(&mut self) -> u16 {
         if self.head + 1 >= self.size {
             self.head = 0;
-            self.phase = !self.phase; // nouveau tour → phase inversée
+            self.phase = !self.phase; // new pass → inverted phase
         } else {
             self.head += 1;
         }
@@ -105,15 +105,15 @@ mod tests {
     fn cq_phase_flips_on_wrap() {
         let mut cq = CqRing::new(2);
         assert!(cq.phase, "phase initiale = 1");
-        // Une entrée neuve a phase==1 au premier tour.
+        // A new entry has phase==1 on the first pass.
         assert!(cq.entry_is_new(true));
         assert!(!cq.entry_is_new(false));
         cq.advance(); // head 0→1
         assert!(cq.phase);
-        cq.advance(); // head 1→0, wrap → phase bascule
+        cq.advance(); // head 1→0, wrap → phase flips
         assert_eq!(cq.head, 0);
         assert!(!cq.phase, "après un tour, phase attendue = 0");
-        // Maintenant une entrée neuve a phase==0.
+        // Now a new entry has phase==0.
         assert!(cq.entry_is_new(false));
         assert!(!cq.entry_is_new(true));
     }
@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn sq_size_one_always_zero() {
-        // Cas dégénéré : taille 1 → tail reste 0.
+        // Degenerate case: size 1 → tail stays 0.
         let mut sq = SqRing::new(1);
         assert_eq!(sq.advance(), 0);
         assert_eq!(sq.advance(), 0);

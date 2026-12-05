@@ -1,13 +1,13 @@
 #![no_std]
 #![no_main]
 
-//! # device_server — plan de contrôle GI-03
+//! # device_server — GI-03 control plane
 //!
-//! Ce serveur coordonne le cycle de vie des drivers Ring 1 :
-//! - registre PCI/topologie ;
-//! - validation et émission des claims vers le noyau ;
-//! - politiques power/reset ;
-//! - journalisation hotplug et IOMMU côté userspace.
+//! This server coordinates the lifecycle of Ring 1 drivers:
+//! - PCI registry/topology;
+//! - validation and issuance of claims to the kernel;
+//! - power/reset policies;
+//! - userspace-side hotplug and IOMMU logging.
 
 
 use spin::Mutex;
@@ -82,7 +82,7 @@ impl DeviceService {
         };
 
         if flags & 0x1 != 0 {
-            // SAFETY: appel admin GI-03 vers le noyau avec BDFs encodés.
+            // SAFETY: GI-03 admin call to the kernel with encoded BDFs.
             let rc = unsafe {
                 exo_syscall_abi::syscall3(
                     exo_syscall_abi::SYS_PCI_SET_TOPOLOGY,
@@ -154,7 +154,7 @@ impl DeviceService {
             return DeviceReply::error(err);
         }
 
-        // SAFETY: l'appelant est l'admin Ring 1 ; le noyau attribue le claim au driver cible.
+        // SAFETY: caller is the Ring 1 admin; the kernel assigns the claim to the target driver.
         let rc = unsafe {
             exo_syscall_abi::syscall5(
                 exo_syscall_abi::SYS_PCI_CLAIM,
@@ -205,7 +205,7 @@ impl DeviceService {
             Err(err) => return DeviceReply::error(err),
         };
 
-        // SAFETY: envoi d'un signal standard au process driver pour déclencher le cleanup kernel.
+        // SAFETY: sending a standard signal to the driver process to trigger kernel cleanup.
         let rc = unsafe {
             exo_syscall_abi::syscall2(exo_syscall_abi::SYS_KILL, driver_pid as u64, signal as u64)
         };

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot-test (sans rebuild) : l'enforcement capability TIER 0 casse-t-il le boot ?
+# Boot-test (no rebuild): does TIER 0 capability enforcement break boot?
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

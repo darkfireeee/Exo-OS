@@ -39,7 +39,7 @@ pub struct Ext4InodeDisk {
     pub i_crtime_extra: u32,
     pub i_version_hi:  u32,
     pub i_projid:      u32,
-    // Rembourrage jusqu'à 256 octets (160 + 96 = 256).
+    // Padding up to 256 bytes (160 + 96 = 256).
     pub _pad:          [u8; 96],
 }
 

@@ -1,9 +1,9 @@
-# Workspace Rust userspace Exo-OS — Applications Ring3
+# Exo-OS Userspace Rust Workspace — Ring3 Applications
 # ──────────────────────────────────────────────────────────────────────────────
-# Applications utilisateur : shell, coreutils, net_tools, compositor, etc.
-# Les bibliothèques système (exo-libc, exo-rt, exo-alloc, musl-exo) sont dans libs/
+# User applications: shell, coreutils, net_tools, compositor, etc.
+# System libraries (exo-libc, exo-rt, exo-alloc, musl-exo) are in libs/
 #
-# Pour compiler :
+# To build:
 #   cd userspace && cargo build --target x86_64-unknown-linux-musl
 # ──────────────────────────────────────────────────────────────────────────────
 

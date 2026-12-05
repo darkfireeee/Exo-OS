@@ -1,4 +1,4 @@
-// drivers/fs/src/ext4/xattr.rs — Attributs étendus ext4  (exo-os-driver-fs)
+// drivers/fs/src/ext4/xattr.rs — ext4 extended attributes  (exo-os-driver-fs)
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -28,7 +28,7 @@ pub struct Ext4XattrEntry {
     pub e_value_inum:  u32,
     pub e_value_size:  u32,
     pub e_hash:        u32,
-    // e_name : e_name_len octets
+    // e_name: e_name_len bytes
 }
 
 #[derive(Debug, Clone)]
@@ -38,7 +38,7 @@ pub struct XattrItem {
     pub value: alloc::vec::Vec<u8>,
 }
 
-/// Parse les xattrs depuis un bloc de 4096 octets.
+/// Parses xattrs from a 4096-byte block.
 pub fn parse_xattrs(block: &[u8]) -> Vec<XattrItem> {
     let mut result = Vec::new();
     if block.len() < 32 {
@@ -69,7 +69,7 @@ pub fn parse_xattrs(block: &[u8]) -> Vec<XattrItem> {
         };
         result.push(XattrItem { index: entry.e_name_index, name, value });
         offset += 16 + name_len;
-        // Alignement sur 4 octets.
+        // 4-byte alignment.
         offset = (offset + 3) & !3;
     }
     result

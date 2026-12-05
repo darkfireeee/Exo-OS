@@ -1,4 +1,4 @@
-// drivers/fs/src/ext4/dir.rs — Répertoires ext4  (exo-os-driver-fs)
+// drivers/fs/src/ext4/dir.rs — ext4 directories  (exo-os-driver-fs)
 
 pub const DT_UNKNOWN: u8 = 0;
 pub const DT_REG:  u8 = 1;
@@ -12,17 +12,17 @@ pub struct Ext4DirEntry2 {
     pub rec_len:   u16,
     pub name_len:  u8,
     pub file_type: u8,
-    // name suit immédiatement (de longueur name_len)
+    // name follows immediately (of length name_len)
 }
 
-/// Résultat d'une recherche dans un bloc de répertoire.
+/// Result of a lookup within a directory block.
 #[derive(Debug, Clone)]
 pub struct DirLookupResult {
     pub inode:     u32,
     pub file_type: u8,
 }
 
-/// Cherche `target` dans un bloc de 4096 octets de répertoire.
+/// Searches for `target` in a 4096-byte directory block.
 pub fn lookup_in_block(block: &[u8], target: &[u8]) -> Option<DirLookupResult> {
     let mut offset = 0usize;
     while offset + 8 <= block.len() {

@@ -2,16 +2,16 @@
 #![cfg_attr(target_os = "none", no_main)]
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 
-//! # `fb_server` — Strate 1 Framebuffer MMIO Guardian & Emergency Display Server (S5B)
+//! # `fb_server` — Stratum 1 Framebuffer MMIO Guardian & Emergency Display Server (S5B)
 //!
-//! Modular Strate 1 layout:
+//! Modular Stratum 1 layout:
 //! - `framebuffer.rs`: MMIO + shadow RAM backbuffer + damage flush + VirtIO-GPU bridge.
 //! - `vt_console.rs`: ANSI VT100 emergency/boot terminal console.
 //! - `cursor.rs`: 12x18 cursor sprite & pointer interaction state.
 //! - `surface_table.rs`: Typed `SurfaceGrant` / `DamageRect` scanout table.
-//! - `desktop.rs`: Strate 1 fallback desktop shell & RTC/telemetry HUD.
+//! - `desktop.rs`: Stratum 1 fallback desktop shell & RTC/telemetry HUD.
 //!
-//! Full Wayland wire & `/run/wayland-0` socket serving live exclusively in Strate 2
+//! Full Wayland wire & `/run/wayland-0` socket serving live exclusively in Stratum 2
 //! (`servers/exo_compositor`).
 
 #[cfg(target_os = "none")]
@@ -44,7 +44,7 @@ use surface_table::{surface_table_mut, UiAction};
 #[cfg(target_os = "none")]
 use vt_console::console_mut;
 
-// Doit rester PAIR car bit 0 = IPC_FLAG_TIMEOUT (0x0001).
+// Must remain EVEN because bit 0 = IPC_FLAG_TIMEOUT (0x0001).
 #[cfg(target_os = "none")]
 const RECV_TIMEOUT_MS: u64 = 16;
 #[cfg(target_os = "none")]
@@ -338,7 +338,7 @@ fn handle_in_batch(req: &syscall::FbRequest) -> syscall::FbReply {
                     _pad: 0,
                 };
             }
-            // When Strate 2 root compositor owns the seat, DISPLAY_OP_MOVE_WINDOW syncs
+            // When Stratum 2 root compositor owns the seat, DISPLAY_OP_MOVE_WINDOW syncs
             // the hardware/sprite cursor to the compositor's authoritative (x, y) position.
             syscall::FbReply::default()
         }
@@ -558,7 +558,7 @@ fn drain_mouse_events(endpoint: u64, mouse: &mut MouseState, fb: Framebuffer) {
         }
         if reply.status == 0 && reply.event.device == syscall::INPUT_DEVICE_MOUSE {
             if surface_table_mut().has_active_root_compositor() {
-                // Strate 2 root compositor is the single authoritative owner of cursor (x, y)
+                // Stratum 2 root compositor is the single authoritative owner of cursor (x, y)
                 // via DISPLAY_OP_MOVE_WINDOW; drain silently to prevent zero-sync drift.
                 drained += 1;
                 continue;

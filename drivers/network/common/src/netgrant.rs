@@ -1,15 +1,15 @@
-//! netgrant.rs — ABI et contrats NetGrant ExoNet V5
+//! netgrant.rs — ExoNet V5 NetGrant ABI and contracts
 //!
-//! Spécification: docs/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md
-//! Fournit les structures zéro-copie bornées pour le partage de tampons DMA
-//! entre network_server et les pilotes matériels réseau (e1000, virtio_net, loopback).
+//! Specification: docs/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md
+//! Provides bounded zero-copy structures for sharing DMA buffers
+//! between network_server and hardware network drivers (e1000, virtio_net, loopback).
 
 
 pub const NETGRANT_VERSION: u16 = 1;
 pub const NETGRANT_SLOT_SIZE: usize = 2048;
 pub const NETGRANT_MAX_SLOTS: usize = 256;
 
-// Drapeaux NetGrant
+// NetGrant flags
 pub const NETGRANT_F_READ: u32 = 1 << 0;
 pub const NETGRANT_F_WRITE: u32 = 1 << 1;
 pub const NETGRANT_F_DMA_LOCKED: u32 = 1 << 2;
@@ -18,7 +18,7 @@ pub const NETGRANT_F_RX: u32 = 1 << 4;
 pub const NETGRANT_F_COMPLETED: u32 = 1 << 5;
 pub const NETGRANT_F_ERROR: u32 = 1 << 6;
 
-/// Identifiant unique d'un NetGrant (combinaison slot_id et génération)
+/// Unique identifier for a NetGrant (combination of slot_id and generation)
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct NetGrantId(pub u32);
@@ -37,22 +37,22 @@ impl NetGrantId {
     }
 }
 
-/// Descripteur de transfert NetGrant (16 à 24 octets en repr(C))
-/// Échangé dans les anneaux SPSC entre network_server et les drivers réseau.
+/// NetGrant transfer descriptor (16 to 24 bytes in repr(C))
+/// Exchanged in SPSC rings between network_server and network drivers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NetGrantDesc {
-    /// Index du slot dans la région NetGrant
+    /// Slot index within the NetGrant region
     pub slot_id: u32,
-    /// Numéro de génération pour prévenir les Use-After-Free / TOCTOU
+    /// Generation number to prevent Use-After-Free / TOCTOU
     pub generation_id: u32,
-    /// Décalage effectif de charge utile dans le slot
+    /// Effective payload offset within the slot
     pub offset: u16,
-    /// Longueur de charge utile en octets (bornée par NETGRANT_SLOT_SIZE)
+    /// Payload length in bytes (bounded by NETGRANT_SLOT_SIZE)
     pub len: u16,
-    /// Drapeaux de statut (NETGRANT_F_*)
+    /// Status flags (NETGRANT_F_*)
     pub flags: u32,
-    /// Réservé pour alignement 64-bit et extensions futures
+    /// Reserved for 64-bit alignment and future extensions
     pub _reserved: u32,
 }
 
@@ -69,7 +69,7 @@ impl NetGrantDesc {
         }
     }
 
-    /// Validation anti-TOCTOU des bornes dans un slot donné
+    /// Anti-TOCTOU bounds validation within a given slot
     #[inline]
     pub fn validate_bounds(&self, max_slot_size: usize) -> bool {
         let off = self.offset as usize;
@@ -86,7 +86,7 @@ impl NetGrantDesc {
     }
 }
 
-/// Description d'un slot individuel au sein du pool
+/// Description of an individual slot within the pool
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NetGrantSlot {
@@ -109,7 +109,7 @@ impl NetGrantSlot {
     }
 }
 
-/// Région mémoire de pool NetGrant enregistrée dans l'IOMMU
+/// NetGrant pool memory region registered in the IOMMU
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NetGrantRegion {

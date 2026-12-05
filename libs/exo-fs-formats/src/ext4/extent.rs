@@ -1,6 +1,6 @@
 // drivers/fs/src/ext4/extent.rs — Extent tree ext4  (exo-os-driver-fs)
 //
-// RÈGLE FS-EXT4-04 : AUCUN reflink, AUCUN CoW ici (ext4 classique uniquement).
+// RULE FS-EXT4-04: NO reflink, NO CoW here (classic ext4 only).
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
@@ -8,7 +8,7 @@ pub struct Ext4ExtentHeader {
     pub eh_magic:  u16,  // 0xF30A
     pub eh_entries: u16,
     pub eh_max:    u16,
-    pub eh_depth:  u16,  // 0 = feuille
+    pub eh_depth:  u16,  // 0 = leaf
     pub eh_generation: u32,
 }
 
@@ -26,10 +26,10 @@ pub struct Ext4ExtentIdx {
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug)]
 pub struct Ext4Extent {
-    pub ee_block:   u32,   // premier bloc logique
-    pub ee_len:     u16,   // nb de blocs (bit 15 = préalloué)
-    pub ee_start_hi: u16,  // 32..47 bits du bloc physique
-    pub ee_start_lo: u32,  // 0..31 bits du bloc physique
+    pub ee_block:   u32,   // first logical block
+    pub ee_len:     u16,   // number of blocks (bit 15 = preallocated)
+    pub ee_start_hi: u16,  // bits 32..47 of the physical block
+    pub ee_start_lo: u32,  // bits 0..31 of the physical block
 }
 
 impl Ext4Extent {
@@ -42,9 +42,9 @@ impl Ext4Extent {
     }
 }
 
-/// Cherche l'extent couvrant `logical_block` dans le tampon d'un inode.
-/// `iblock` : les 15 u32 du champ i_block de l'inode.
-/// Retourne (physical_block, nb_blocs_couverts) ou None.
+/// Searches for the extent covering `logical_block` in an inode buffer.
+/// `iblock`: the 15 u32 values of the inode i_block field.
+/// Returns (physical_block, covered_block_count) or None.
 pub fn find_extent(iblock: &[u32; 15], logical_block: u32) -> Option<(u64, u16)> {
     let hdr = unsafe { &*(iblock.as_ptr() as *const Ext4ExtentHeader) };
     if hdr.eh_magic != EXT4_EXT_MAGIC {
@@ -59,7 +59,7 @@ fn search_level(base: *const u8, logical: u32, depth: u16) -> Option<(u64, u16)>
         return None;
     }
     if depth == 0 {
-        // Feuille : liste d'Ext4Extent (au maximum 4 dans les 60 octets d'i_block)
+        // Leaf: list of Ext4Extent (at most 4 in the 60 bytes of i_block)
         let entries = base.wrapping_add(12) as *const Ext4Extent;
         let max_entries = (hdr.eh_max as usize).min(4);
         let count = (hdr.eh_entries as usize).min(max_entries);
@@ -76,7 +76,7 @@ fn search_level(base: *const u8, logical: u32, depth: u16) -> Option<(u64, u16)>
         }
         None
     } else {
-        // Nœud interne : liste d'Ext4ExtentIdx (on ne parcourt pas le disque ici)
+        // Internal node: list of Ext4ExtentIdx (disk traversal is not performed here)
         None
     }
 }

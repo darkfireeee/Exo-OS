@@ -1,4 +1,4 @@
-//! # `ExoBench` — Outil de mesure de performances multi-modules d'ExoOS.
+//! # `ExoBench` — Multi-module performance benchmarking tool for ExoOS.
 
 mod kernel_ipc;
 mod memory_cpu;

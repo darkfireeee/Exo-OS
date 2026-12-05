@@ -1,21 +1,21 @@
-//! # xchacha20 — XChaCha20-Poly1305 AEAD pour crypto_server (SRV-04)
+//! # xchacha20 — XChaCha20-Poly1305 AEAD for crypto_server (SRV-04)
 //!
-//! Wrapper autour de la crate `chacha20poly1305` (RustCrypto, validée IETF).
+//! Wrapper around the `chacha20poly1305` crate (RustCrypto, IETF-validated).
 //!
-//! ## Règle SRV-CRYPTO-01
-//! Aucune implémentation cryptographique from-scratch dans les serveurs Ring 1.
-//! Toutes les primitives sont déléguées aux crates RustCrypto validées.
+//! ## Rule SRV-CRYPTO-01
+//! No from-scratch cryptographic implementations in Ring 1 servers.
+//! All primitives are delegated to validated RustCrypto crates.
 //!
-//! ## Format AEAD : XChaCha20-Poly1305 (RFC 8439 + extension nonce 192 bits)
+//! ## AEAD Format: XChaCha20-Poly1305 (RFC 8439 + 192-bit nonce extension)
 //! `encrypt(key[32], nonce[24], plaintext, aad) → ciphertext || tag[16]`
 //! `decrypt(key[32], nonce[24], ciphertext || tag[16], aad) → plaintext | Err`
 //!
-//! ## Gestion du nonce
-//! Un compteur AtomicU64 est incrémenté à chaque chiffrement.
-//! Les 8 premiers octets du nonce[24] proviennent de ce compteur (LE),
-//! les 8 suivants d'un sel aléatoire fixé à l'init (via SYS_GETRANDOM),
-//! les 8 derniers sont à zéro.
-//! Cette construction garantit l'unicité des nonces par session.
+//! ## Nonce Management
+//! An AtomicU64 counter is incremented on every encryption.
+//! The first 8 bytes of nonce[24] come from this counter (LE),
+//! the next 8 bytes come from a random salt fixed at init (via SYS_GETRANDOM),
+//! and the last 8 bytes are zero.
+//! This construction guarantees nonce uniqueness per session.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -25,36 +25,36 @@ use chacha20poly1305::{
 };
 use exo_syscall_abi as syscall;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Taille de la clé XChaCha20-Poly1305 (256 bits).
+/// XChaCha20-Poly1305 key size (256 bits).
 pub const KEY_SIZE: usize = 32;
-/// Taille du nonce XChaCha20 (192 bits).
+/// XChaCha20 nonce size (192 bits).
 pub const NONCE_SIZE: usize = 24;
-/// Taille du tag d'authentification Poly1305 (128 bits).
+/// Poly1305 authentication tag size (128 bits).
 pub const TAG_SIZE: usize = 16;
 
 // ── Nonce counter ─────────────────────────────────────────────────────────────
 
-/// Compteur monotone de nonce (8 premiers octets du nonce[24]).
-/// Chaque appel à `xchacha20_seal` l'incrémente atomiquement.
+/// Monotonic nonce counter (first 8 bytes of nonce[24]).
+/// Each call to `xchacha20_seal` increments it atomically.
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Sel fixé à l'init (octets [8..16] du nonce[24]).
-/// Initialisé via SYS_GETRANDOM au démarrage. Zéro avant init.
+/// Salt fixed at init (bytes [8..16] of nonce[24]).
+/// Initialized via SYS_GETRANDOM at startup. Zero before init.
 static NONCE_SALT_LO: AtomicU64 = AtomicU64::new(0);
 static NONCE_SALT_HI: AtomicU64 = AtomicU64::new(0);
 static XCHACHA_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Lit 8 octets aléatoires via SYS_GETRANDOM (CSPRNG de l'OS — source primaire).
+/// Reads 8 random bytes via SYS_GETRANDOM (OS CSPRNG — primary source).
 ///
-/// SÉCURITÉ : SYS_GETRANDOM est réessayé (échec transitoire rare) AVANT toute
-/// dégradation. Le repli n'est PAS une « source aléatoire » présentée comme telle
-/// (ce serait de la fausse sécurité) : c'est un mélange dégradé explicite de
-/// plusieurs lectures TSC espacées + adresse de pile, utilisé uniquement comme
-/// **sel de nonce**. L'unicité des nonces INTRA-session est de toute façon garantie
-/// par le compteur monotone `NONCE_COUNTER` (ce sel n'ajoute que de l'unicité
-/// inter-sessions). Aucune clé/secret n'est dérivé de cette valeur.
+/// SECURITY: SYS_GETRANDOM is retried (rare transient failure) BEFORE any
+/// fallback degradation. The fallback is NOT a "random source" presented as such
+/// (that would be security theater): it is an explicit degraded mixing of
+/// multiple spaced TSC reads + stack address, used solely as a **nonce salt**.
+/// INTRA-session nonce uniqueness is guaranteed regardless by the monotonic
+/// `NONCE_COUNTER` (this salt only adds inter-session uniqueness). No key or
+/// secret is derived from this value.
 fn getrandom_u64() -> u64 {
     for _ in 0..16 {
         let mut buf = [0u8; 8];
@@ -76,8 +76,8 @@ fn getrandom_u64() -> u64 {
         }
     }
 
-    // Repli DÉGRADÉ (ne devrait jamais arriver) : plusieurs lectures TSC espacées
-    // par PAUSE (jitter d'horloge) mixées + adresse de pile.
+    // DEGRADED fallback (should never happen): multiple TSC reads spaced by
+    // PAUSE (clock jitter) mixed together + stack address.
     let mut acc: u64 = 0;
     let mut probe = [0u8; 8];
     for _ in 0..8 {
@@ -92,10 +92,10 @@ fn getrandom_u64() -> u64 {
     acc ^ ((&mut probe as *mut [u8; 8] as usize) as u64).rotate_left(17)
 }
 
-/// Initialise le sous-système XChaCha20-Poly1305.
-/// Doit être appelé une fois depuis `_start()`.
+/// Initializes the XChaCha20-Poly1305 subsystem.
+/// Must be called once from `_start()`.
 pub fn xchacha20_init() {
-    // Charger le sel depuis RDRAND via SYS_GETRANDOM
+    // Load the salt from RDRAND via SYS_GETRANDOM
     let salt_lo = getrandom_u64();
     let salt_hi = getrandom_u64();
     NONCE_SALT_LO.store(salt_lo, Ordering::Release);
@@ -103,8 +103,8 @@ pub fn xchacha20_init() {
     XCHACHA_INITIALIZED.store(true, Ordering::Release);
 }
 
-/// Reseed post-Phoenix : mélange une nouvelle entropie dans le sel des nonces
-/// sans jamais réutiliser un espace de compteur déjà exposé.
+/// Post-Phoenix reseed: mixes fresh entropy into the nonce salt without ever
+/// reusing an already-exposed counter space.
 pub fn xchacha20_reseed(entropy: u64) {
     if !XCHACHA_INITIALIZED.load(Ordering::Acquire) {
         xchacha20_init();
@@ -122,7 +122,7 @@ pub fn xchacha20_reseed(entropy: u64) {
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
-/// Construit le nonce[24] à partir du compteur et du sel.
+/// Builds nonce[24] from the counter and salt.
 fn build_nonce() -> [u8; NONCE_SIZE] {
     let counter = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let salt_lo = NONCE_SALT_LO.load(Ordering::Relaxed);
@@ -135,19 +135,19 @@ fn build_nonce() -> [u8; NONCE_SIZE] {
     nonce
 }
 
-// ── API publique ──────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Chiffre `plaintext` avec XChaCha20-Poly1305.
+/// Encrypts `plaintext` with XChaCha20-Poly1305.
 ///
 /// # Arguments
-/// * `key`       — Clé de chiffrement 32 octets.
-/// * `plaintext` — Données à chiffrer.
-/// * `aad`       — Additional Authenticated Data (peut être vide).
-/// * `out_nonce` — Buffer [24] pour recevoir le nonce utilisé.
-/// * `out_buf`   — Buffer de sortie pour `ciphertext || tag` (taille ≥ plaintext.len() + 16).
+/// * `key`       — 32-byte encryption key.
+/// * `plaintext` — Data to encrypt.
+/// * `aad`       — Additional Authenticated Data (may be empty).
+/// * `out_nonce` — Buffer [24] to receive the nonce used.
+/// * `out_buf`   — Output buffer for `ciphertext || tag` (size ≥ plaintext.len() + 16).
 ///
-/// # Retourne
-/// Longueur du buffer chiffré (plaintext.len() + TAG_SIZE), ou 0 en cas d'erreur.
+/// # Returns
+/// Length of the encrypted buffer (plaintext.len() + TAG_SIZE), or 0 on error.
 pub fn xchacha20_seal(
     key: &[u8; KEY_SIZE],
     plaintext: &[u8],
@@ -168,7 +168,7 @@ pub fn xchacha20_seal(
     let nonce_bytes = build_nonce();
     *out_nonce = nonce_bytes;
 
-    // Copier le plaintext dans le buffer de sortie
+    // Copy plaintext into the output buffer
     out_buf[..plaintext.len()].copy_from_slice(plaintext);
 
     let nonce = chacha20poly1305::XNonce::from_slice(&nonce_bytes);
@@ -181,17 +181,17 @@ pub fn xchacha20_seal(
     }
 }
 
-/// Déchiffre `ciphertext || tag` avec XChaCha20-Poly1305.
+/// Decrypts `ciphertext || tag` with XChaCha20-Poly1305.
 ///
 /// # Arguments
-/// * `key`        — Clé de déchiffrement 32 octets.
-/// * `nonce`      — Nonce 24 octets (reçu avec le message).
-/// * `ciphertext` — Buffer `ciphertext || tag[16]` (taille ≥ TAG_SIZE).
-/// * `aad`        — Additional Authenticated Data (doit correspondre à l'AAD du seal).
-/// * `out_buf`    — Buffer de sortie pour le plaintext (taille ≥ ciphertext.len() - TAG_SIZE).
+/// * `key`        — 32-byte decryption key.
+/// * `nonce`      — 24-byte nonce (received with the message).
+/// * `ciphertext` — Buffer `ciphertext || tag[16]` (size ≥ TAG_SIZE).
+/// * `aad`        — Additional Authenticated Data (must match the seal's AAD).
+/// * `out_buf`    — Output buffer for plaintext (size ≥ ciphertext.len() - TAG_SIZE).
 ///
-/// # Retourne
-/// Longueur du plaintext, ou 0 si l'authentification échoue.
+/// # Returns
+/// Length of plaintext, or 0 if authentication fails.
 pub fn xchacha20_open(
     key: &[u8; KEY_SIZE],
     nonce: &[u8; NONCE_SIZE],
@@ -212,7 +212,7 @@ pub fn xchacha20_open(
         Err(_) => return 0,
     };
 
-    // Copier ciphertext (sans tag) dans le buffer de sortie
+    // Copy ciphertext (without tag) into the output buffer
     out_buf[..pt_len].copy_from_slice(&ciphertext[..pt_len]);
 
     let tag = chacha20poly1305::Tag::from_slice(&ciphertext[pt_len..]);
@@ -221,7 +221,7 @@ pub fn xchacha20_open(
     match cipher.decrypt_in_place_detached(nonce_obj, aad, &mut out_buf[..pt_len], tag) {
         Ok(()) => pt_len,
         Err(_) => {
-            // Effacer le buffer en cas d'échec d'authentification (défense en profondeur)
+            // Clear the buffer on authentication failure (defense in depth)
             out_buf[..pt_len].fill(0);
             0
         }

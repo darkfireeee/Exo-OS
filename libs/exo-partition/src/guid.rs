@@ -1,18 +1,18 @@
 //! GUID (mixed-endian "on-disk" GPT layout).
 //!
-//! Sur disque, un GUID GPT est stocké en **mixed-endian** (RFC 4122 / Microsoft) :
+//! On disk, a GPT GUID is stored in **mixed-endian** (RFC 4122 / Microsoft):
 //! - data1 (u32) little-endian,
 //! - data2 (u16) little-endian,
 //! - data3 (u16) little-endian,
-//! - data4 (8 octets) tels quels.
+//! - data4 (8 bytes) as-is.
 //!
-//! On stocke donc les 16 octets **tels qu'ils apparaissent sur le disque** et on
-//! compare octet à octet. `parse_str` convertit la forme canonique
-//! `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` vers cette disposition on-disk.
+//! Therefore, the 16 bytes are stored **as they appear on disk** and
+//! compared byte-for-byte. `parse_str` converts the canonical form
+//! `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` into this on-disk layout.
 
 use core::fmt;
 
-/// GUID 16 octets dans la disposition **on-disk** (mixed-endian GPT).
+/// 16-byte GUID in **on-disk** layout (mixed-endian GPT).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Guid(pub [u8; 16]);
 
@@ -31,14 +31,14 @@ const fn hex(b: u8) -> u8 {
 impl Guid {
     pub const NIL: Self = Self([0u8; 16]);
 
-    /// Vrai si tous les octets sont nuls (entrée de partition vide).
+    /// True if all bytes are zero (empty partition entry).
     #[inline]
     pub fn is_nil(&self) -> bool {
         self.0 == [0u8; 16]
     }
 
-    /// Parse une forme canonique `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` vers la
-    /// disposition **on-disk** (data1/2/3 little-endian, data4 brut). `const`.
+    /// Parses a canonical form `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` into the
+    /// **on-disk** layout (data1/2/3 little-endian, raw data4). `const`.
     pub const fn parse_str(s: &str) -> Self {
         let b = s.as_bytes();
         if b.len() != HYPHENATED_LEN {
@@ -47,10 +47,10 @@ impl Guid {
         if b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
             panic!("format de GUID invalide");
         }
-        // Décode les 32 chiffres hex en 16 octets "big-endian canonique".
+        // Decode the 32 hex digits into 16 "canonical big-endian" bytes.
         let mut raw = [0u8; 16];
-        let mut i = 0; // index dans la chaîne
-        let mut j = 0; // index octet
+        let mut i = 0; // index in string
+        let mut j = 0; // byte index
         while i < HYPHENATED_LEN {
             if b[i] == b'-' {
                 i += 1;
@@ -60,9 +60,9 @@ impl Guid {
             i += 2;
             j += 1;
         }
-        // Réordonne vers la disposition on-disk :
+        // Reorder into on-disk layout:
         // data1 (raw[0..4]) -> LE, data2 (raw[4..6]) -> LE, data3 (raw[6..8]) -> LE,
-        // data4 (raw[8..16]) -> brut.
+        // data4 (raw[8..16]) -> raw.
         let out = [
             raw[3], raw[2], raw[1], raw[0], // data1 LE
             raw[5], raw[4], // data2 LE
@@ -79,7 +79,7 @@ impl fmt::Display for Guid {
         write!(
             f,
             "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-            // data1 : octets on-disk LE → affiché big-endian (inversé)
+            // data1: on-disk LE bytes → displayed big-endian (reversed)
             d[3], d[2], d[1], d[0],
             d[5], d[4],
             d[7], d[6],
@@ -96,35 +96,35 @@ impl fmt::Debug for Guid {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Type-GUIDs connus
+// Known type-GUIDs
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// EFI System Partition (standard UEFI).
+/// EFI System Partition (UEFI standard).
 pub const GUID_ESP: Guid = Guid::parse_str("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
 
-/// Partition ExoFS ROOT (type custom ExoOS — cf. SPEC-BOOTLOADER-GPT-STRATA).
-/// Octets on-disk fixés par le schéma ExoOS Strata.
+/// ExoFS ROOT partition (custom ExoOS type — cf. SPEC-BOOTLOADER-GPT-STRATA).
+/// On-disk bytes fixed by the ExoOS Strata schema.
 pub const GUID_EXOOS_ROOT: Guid = Guid([
     0x52, 0x4F, 0x58, 0x45, 0x4F, 0x4F, 0x00, 0x53, 0x52, 0x4F, 0x4F, 0x54, 0x00, 0x00, 0x00, 0x02,
 ]);
 
-/// Partition ExoFS DATA (type custom ExoOS).
+/// ExoFS DATA partition (custom ExoOS type).
 pub const GUID_EXOOS_DATA: Guid = Guid([
     0x52, 0x4F, 0x58, 0x45, 0x4F, 0x4F, 0x00, 0x53, 0x44, 0x41, 0x54, 0x41, 0x00, 0x00, 0x00, 0x03,
 ]);
 
-/// Catégorie de partition reconnue (type-GUID résolu).
+/// Recognized partition category (resolved type-GUID).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionType {
     Esp,
     ExoFsRoot,
     ExoFsData,
-    /// Type GUID non reconnu (conservé pour inspection).
+    /// Unrecognized type GUID (kept for inspection).
     Other,
 }
 
 impl Guid {
-    /// Résout le type-GUID en catégorie ExoOS connue.
+    /// Resolves the type-GUID into a known ExoOS category.
     pub fn partition_type(&self) -> PartitionType {
         if *self == GUID_ESP {
             PartitionType::Esp
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn parse_str_produces_ondisk_layout() {
-        // ESP canonique → octets on-disk corrects (data1 LE = 28 73 2A C1).
+        // Canonical ESP → correct on-disk bytes (data1 LE = 28 73 2A C1).
         let esp = Guid::parse_str("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
         assert_eq!(
             esp.0,
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn display_roundtrips_canonical() {
         let esp = GUID_ESP;
-        // Display ressort la forme canonique.
+        // Display outputs the canonical form.
         extern crate std;
         assert_eq!(std::format!("{esp}"), "C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
     }

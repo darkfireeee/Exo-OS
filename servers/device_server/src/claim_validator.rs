@@ -1,10 +1,10 @@
 // servers/device_server/src/claim_validator.rs
 //
-// FIX-APP-10 (Security_Application_Audit §GAP-10) : ajout d'une vérification
-// de privilege avant le claim d'un périphérique PCI.
+// FIX-APP-10 (Security_Application_Audit §GAP-10): add a privilege check
+// before claiming a PCI device.
 //
-// Sans cette garde, tout processus Ring1 pouvant envoyer un message au
-// device_server pouvait réclamer n'importe quel périphérique PCI libre.
+// Without this guard, any Ring 1 process able to send a message to
+// device_server could claim any free PCI device.
 
 use exo_syscall_abi as syscall;
 use crate::registry::PciRegistry;

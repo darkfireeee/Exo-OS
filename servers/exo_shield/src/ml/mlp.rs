@@ -1,13 +1,13 @@
-//! Deep MLP 32→128→64→4 pour le NGAV ExoShield.
+//! Deep MLP 32→128→64→4 for ExoShield NGAV.
 //!
-//! Architecture : Input[32] → Dense[128] → LeakyReLU
-//!                           → Dense[64]  → LeakyReLU
-//!                           → Dense[4]   → Sigmoid
+//! Architecture: Input[32] → Dense[128] → LeakyReLU
+//!                          → Dense[64]  → LeakyReLU
+//!                          → Dense[4]   → Sigmoid
 //!
-//! Toute l'arithmétique est en Q16.16 (1.0 = 65536).
-//! Les poids (~51 KB) sont en BSS statique via `spin::Mutex<MlpWeights>`.
-//! L'init est domain-informed : les features dangereuses (ptrace, raw_socket…)
-//! ont un biais positif vers out[2] (P(Malicious)).
+//! All arithmetic is in Q16.16 (1.0 = 65536).
+//! Weights (~51 KB) live in static BSS via `spin::Mutex<MlpWeights>`.
+//! Init is domain-informed: dangerous features (ptrace, raw_socket…)
+//! have a positive bias towards out[2] (P(Malicious)).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
@@ -21,20 +21,20 @@ pub const MLP_H1: usize = 128;
 pub const MLP_H2: usize = 64;
 pub const MLP_OUT: usize = 4;
 
-/// Index de sortie pour P(Malicious)
+/// Output index for P(Malicious)
 pub const OUT_MALICIOUS: usize = 2;
 
-/// Seuil de classification Malicious (0.5 en Q16.16)
+/// Malicious classification threshold (0.5 in Q16.16)
 pub const MLP_DEFAULT_THRESHOLD: i32 = 32_768;
 
-// ── Activations Q16.16 ────────────────────────────────────────────────────────
+// ── Q16.16 activations ────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn leaky_relu(x: i32) -> i32 {
     if x >= 0 { x } else { ((x as i64 * 655) >> 16) as i32 }
 }
 
-/// Approximation linéaire par morceaux de sigmoid, clamped sur [-4, 4].
+/// Piecewise linear approximation of sigmoid, clamped to [-4, 4].
 #[inline(always)]
 fn sigmoid(x: i32) -> i32 {
     const FP_ONE: i32 = 1 << 16;
@@ -52,24 +52,24 @@ fn lcg_next(state: &mut u32) -> u32 {
     *state
 }
 
-// ── Poids ─────────────────────────────────────────────────────────────────────
+// ── Weights ───────────────────────────────────────────────────────────────────
 
-/// Poids complets du MLP 32→128→64→4. ~51 KB, destiné au BSS statique.
+/// Full weights for the 32→128→64→4 MLP. ~51 KB, intended for static BSS.
 pub struct MlpWeights {
-    /// Layer 1 : FEATURE_COUNT×MLP_H1, row-major
+    /// Layer 1: FEATURE_COUNT×MLP_H1, row-major
     pub w1: [i32; FEATURE_COUNT * MLP_H1],
     pub b1: [i32; MLP_H1],
-    /// Layer 2 : MLP_H1×MLP_H2, row-major
+    /// Layer 2: MLP_H1×MLP_H2, row-major
     pub w2: [i32; MLP_H1 * MLP_H2],
     pub b2: [i32; MLP_H2],
-    /// Layer 3 : MLP_H2×MLP_OUT, row-major
+    /// Layer 3: MLP_H2×MLP_OUT, row-major
     pub w3: [i32; MLP_H2 * MLP_OUT],
     pub b3: [i32; MLP_OUT],
     pub version: u32,
 }
 
 impl MlpWeights {
-    /// Zéro-init pour placement BSS. Appeler `init_domain_seeded()` avant usage.
+    /// Zero-init for BSS placement. Call `init_domain_seeded()` before use.
     pub const fn zero() -> Self {
         Self {
             w1: [0i32; FEATURE_COUNT * MLP_H1],
@@ -82,54 +82,54 @@ impl MlpWeights {
         }
     }
 
-    /// Initialisation domain-informed via LCG.
+    /// Domain-informed initialisation via LCG.
     ///
-    /// W1, W2 : petites valeurs Xavier-like aléatoires.
-    /// W3 (couche finale) : biais pour que les neurones H2 associés aux features
-    /// dangereuses poussent vers out[2] (Malicious) et loin de out[0] (Benign).
+    /// W1, W2: small random Xavier-like values.
+    /// W3 (final layer): biased so that H2 neurons associated with dangerous
+    /// features push towards out[2] (Malicious) and away from out[0] (Benign).
     pub fn init_domain_seeded(&mut self, seed: u32) {
         let mut state = seed;
 
-        // Layer 1 : σ Xavier ≈ 1/√32 ≈ 0.177 → 11600 en Q16.16
+        // Layer 1: Xavier σ ≈ 1/√32 ≈ 0.177 → 11600 in Q16.16
         for v in self.w1.iter_mut() {
             let r = lcg_next(&mut state);
             *v = ((r >> 16) as i32 % 11_600) - 5_800;
         }
         for v in self.b1.iter_mut() { *v = 0; }
 
-        // Layer 2 : σ ≈ 1/√128 ≈ 0.088 → 5800 en Q16.16
+        // Layer 2: σ ≈ 1/√128 ≈ 0.088 → 5800 in Q16.16
         for v in self.w2.iter_mut() {
             let r = lcg_next(&mut state);
             *v = ((r >> 16) as i32 % 5_800) - 2_900;
         }
         for v in self.b2.iter_mut() { *v = 0; }
 
-        // Layer 3 : 64→4, avec biais domain (neurones H2[0..16] → Malicious)
+        // Layer 3: 64→4, with domain bias (neurons H2[0..16] → Malicious)
         for j in 0..MLP_OUT {
             for i in 0..MLP_H2 {
                 let r = lcg_next(&mut state);
                 let base = ((r >> 16) as i32 % 4_000) - 2_000;
                 let domain = if j == OUT_MALICIOUS && i < 16 {
-                    2_000i32  // fort biais positif vers Malicious
+                    2_000i32  // strong positive bias towards Malicious
                 } else if j == 0 && i < 16 {
-                    -1_000i32 // biais négatif vers Benign pour neurones dangereux
+                    -1_000i32 // negative bias towards Benign for dangerous neurons
                 } else if j == 0 && i >= 48 {
-                    1_500i32  // biais positif vers Benign pour neurones "sûrs"
+                    1_500i32  // positive bias towards Benign for "safe" neurons
                 } else {
                     0i32
                 };
                 self.w3[i * MLP_OUT + j] = base.saturating_add(domain);
             }
         }
-        // Léger biais de base : la plupart des processus sont bénins
+        // Slight base bias: most processes are benign
         self.b3[0] = 3_276;   // +0.05 Benign
         self.b3[2] = -3_276;  // -0.05 Malicious
         self.version = 1;
     }
 
-    /// Forward pass : input[32] → output[4] en Q16.16.
+    /// Forward pass: input[32] → output[4] in Q16.16.
     pub fn forward(&self, input: &FeatureVector) -> [i32; MLP_OUT] {
-        // Layer 1 : 32 → 128
+        // Layer 1: 32 → 128
         let mut h1 = [0i32; MLP_H1];
         for j in 0..MLP_H1 {
             let mut acc: i64 = self.b1[j] as i64;
@@ -139,7 +139,7 @@ impl MlpWeights {
             h1[j] = leaky_relu(acc.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         }
 
-        // Layer 2 : 128 → 64
+        // Layer 2: 128 → 64
         let mut h2 = [0i32; MLP_H2];
         for j in 0..MLP_H2 {
             let mut acc: i64 = self.b2[j] as i64;
@@ -149,7 +149,7 @@ impl MlpWeights {
             h2[j] = leaky_relu(acc.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         }
 
-        // Layer 3 : 64 → 4, Sigmoid
+        // Layer 3: 64 → 4, Sigmoid
         let mut out = [0i32; MLP_OUT];
         for j in 0..MLP_OUT {
             let mut acc: i64 = self.b3[j] as i64;
@@ -161,13 +161,13 @@ impl MlpWeights {
         out
     }
 
-    /// P(Malicious) = out[2], en Q16.16 [0, 65536].
+    /// P(Malicious) = out[2], in Q16.16 [0, 65536].
     #[inline]
     pub fn malicious_prob(out: &[i32; MLP_OUT]) -> i32 {
         out[OUT_MALICIOUS]
     }
 
-    /// Classification basée sur les sorties et le seuil.
+    /// Classification based on outputs and threshold.
     pub fn classify_output(out: &[i32; MLP_OUT], threshold: i32) -> Classification {
         let p_mal = out[OUT_MALICIOUS];
         let p_sus = out[1];
@@ -184,7 +184,7 @@ impl MlpWeights {
         }
     }
 
-    /// Convertit P(Malicious) Q16.16 en score 0..1000.
+    /// Converts Q16.16 P(Malicious) into a 0..1000 score.
     #[inline]
     pub fn prob_to_score(prob_q16: i32) -> u32 {
         ((prob_q16.max(0) as u64 * 1_000) >> 16) as u32
@@ -196,13 +196,13 @@ impl MlpWeights {
 static MLP_MODEL: Mutex<MlpWeights> = Mutex::new(MlpWeights::zero());
 static MLP_READY: AtomicBool = AtomicBool::new(false);
 
-/// Initialise le MLP global avec des poids domain-informed.
+/// Initialises the global MLP with domain-informed weights.
 pub fn mlp_init(seed: u32) {
     MLP_MODEL.lock().init_domain_seeded(seed);
     MLP_READY.store(true, Ordering::Release);
 }
 
-/// Inférence sur un feature vector. Retourne (P(Malicious) Q16.16, Classification).
+/// Inference on a feature vector. Returns (P(Malicious) Q16.16, Classification).
 pub fn mlp_infer(fv: &FeatureVector) -> (i32, Classification) {
     let model = MLP_MODEL.lock();
     let out = model.forward(fv);
@@ -211,7 +211,7 @@ pub fn mlp_infer(fv: &FeatureVector) -> (i32, Classification) {
     (prob, cls)
 }
 
-/// Remplace les poids courants (ex : depuis une mise à jour entraînée).
+/// Replaces current weights (e.g., from a trained update).
 pub fn mlp_update_weights(w: &MlpWeights) {
     let mut model = MLP_MODEL.lock();
     model.w1.copy_from_slice(&w.w1);
@@ -223,8 +223,8 @@ pub fn mlp_update_weights(w: &MlpWeights) {
     model.version = w.version;
 }
 
-/// FIX-F3 : checksum FNV-1a 64-bit sur les poids aplatis.
-/// DOIT matcher `checksum_mlp()` de tools/ml_training/train_ngav.py.
+/// FIX-F3: 64-bit FNV-1a checksum over the flattened weights.
+/// MUST match `checksum_mlp()` in tools/ml_training/train_ngav.py.
 fn mlp_checksum_parts(
     w1: &[i32], b1: &[i32], w2: &[i32], b2: &[i32], w3: &[i32], b3: &[i32], version: u32,
 ) -> u64 {
@@ -238,10 +238,10 @@ fn mlp_checksum_parts(
     h ^ (version as u64)
 }
 
-/// FIX-F3/F4 : charge les poids ENTRAÎNÉS (`trained_weights.rs`) via un chemin
-/// AUTHENTIFIÉ — vérifie le checksum d'intégrité ET la monotonie de version.
-/// Retourne `false` (en gardant les poids seedés) si la vérification échoue :
-/// pas d'écrasement silencieux possible du modèle phare du NGAV.
+/// FIX-F3/F4: loads TRAINED weights (`trained_weights.rs`) via an AUTHENTICATED
+/// path — verifies both the integrity checksum AND version monotonicity.
+/// Returns `false` (keeping the seeded weights) if verification fails:
+/// prevents silent overwriting of the flagship NGAV model.
 pub fn mlp_load_trained() -> bool {
     use super::trained_weights as tw;
     let cks = mlp_checksum_parts(
@@ -249,11 +249,11 @@ pub fn mlp_load_trained() -> bool {
         tw::TRAINED_MLP_VERSION,
     );
     if cks != tw::TRAINED_MLP_CHECKSUM {
-        return false; // intégrité KO
+        return false; // integrity check failed
     }
     let mut model = MLP_MODEL.lock();
     if tw::TRAINED_MLP_VERSION <= model.version {
-        return false; // anti-régression de version
+        return false; // version regression check
     }
     model.w1.copy_from_slice(&tw::MLP_W1);
     model.b1.copy_from_slice(&tw::MLP_B1);
@@ -323,19 +323,19 @@ mod tests {
 
     #[test]
     fn mlp_classify_malicious_threshold() {
-        // Au-dessus du seuil → Malicious
+        // Above threshold → Malicious
         let out = [0i32, 0, 40_000, 0];
         assert_eq!(
             MlpWeights::classify_output(&out, MLP_DEFAULT_THRESHOLD),
             Classification::Malicious
         );
-        // Mi-chemin → Suspicious
+        // Mid-way → Suspicious
         let out2 = [0i32, 0, 20_000, 0];
         assert_eq!(
             MlpWeights::classify_output(&out2, MLP_DEFAULT_THRESHOLD),
             Classification::Suspicious
         );
-        // Faible, Benign gagne
+        // Low, Benign wins
         let out3 = [50_000i32, 0, 1_000, 0];
         assert_eq!(
             MlpWeights::classify_output(&out3, MLP_DEFAULT_THRESHOLD),

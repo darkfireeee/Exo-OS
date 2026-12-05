@@ -1,6 +1,6 @@
-//! arp.rs — Parsing et sérialisation des paquets ARP (RFC 826) sans allocation
+//! arp.rs — Allocation-free ARP packet parsing and serialization (RFC 826)
 //!
-//! Spécification ExoNet V4/V1.2 / V5 pour Ethernet + IPv4.
+//! ExoNet V4/V1.2 / V5 specification for Ethernet + IPv4.
 
 pub const ARP_HTYPE_ETHERNET: u16 = 1;
 pub const ARP_PTYPE_IPV4: u16 = 0x0800;
@@ -12,7 +12,7 @@ pub const ARP_OP_REPLY: u16 = 2;
 
 pub const ARP_PACKET_LEN: usize = 28;
 
-/// Paquet ARP Ethernet/IPv4 de 28 octets
+/// 28-byte Ethernet/IPv4 ARP packet
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ArpPacket {
@@ -95,7 +95,7 @@ impl ArpPacket {
         out[6..8].copy_from_slice(&oper);
         out[8..14].copy_from_slice(sender_mac);
         out[14..18].copy_from_slice(sender_ip);
-        out[18..24].copy_from_slice(&[0u8; 6]); // Inconnu dans la requête
+        out[18..24].copy_from_slice(&[0u8; 6]); // Unknown in request
         out[24..28].copy_from_slice(target_ip);
         true
     }

@@ -1,27 +1,27 @@
-//! # Signature Database — Stockage statique des signatures de menaces
+//! # Signature Database — Static Threat Signature Storage
 //!
-//! Base de données no_std avec tableau statique de 256 entrées max.
-//! Opérations : ajout, recherche par pattern, activation/désactivation, statistiques.
+//! no_std database with a static array of up to 256 entries.
+//! Operations: add, pattern lookup, enable/disable, statistics.
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin, pas de heap
-//! - CAP-01 : vérification de capacité avant toute modification
-//! - Zéro stub, zéro TODO, zéro placeholder
+//! ## Rules
+//! - NS-01: core::sync::atomic + spin only, no heap
+//! - CAP-01: capacity check before any modification
+//! - Zero stubs, zero TODOs, zero placeholders
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Nombre maximum de signatures dans la base.
+/// Maximum number of signatures in the database.
 pub const MAX_SIGNATURES: usize = 256;
 
-/// Taille maximale d'un pattern en octets.
+/// Maximum pattern size in bytes.
 pub const PATTERN_SIZE: usize = 32;
 
-// ── Sévérité ─────────────────────────────────────────────────────────────────
+// ── Severity ─────────────────────────────────────────────────────────────────
 
-/// Niveau de sévérité d'une signature.
+/// Severity level of a signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum Severity {
@@ -56,9 +56,9 @@ impl Severity {
     }
 }
 
-// ── Catégorie ────────────────────────────────────────────────────────────────
+// ── Category ─────────────────────────────────────────────────────────────────
 
-/// Catégorie de menace associée à une signature.
+/// Threat category associated with a signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum Category {
@@ -96,33 +96,33 @@ impl Category {
     }
 }
 
-/// Nombre de catégories distinctes.
+/// Number of distinct categories.
 pub const CATEGORY_COUNT: usize = 10;
 
-// ── Entrée de signature ──────────────────────────────────────────────────────
+// ── Signature entry ──────────────────────────────────────────────────────────
 
-/// Une signature dans la base de données.
+/// A signature in the database.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SignatureEntry {
-    /// Identifiant unique de la signature.
+    /// Unique signature identifier.
     pub id: u32,
-    /// Pattern binaire de la signature (rempli de zéros au-delà de pattern_len).
+    /// Binary signature pattern (zero-padded beyond pattern_len).
     pub pattern: [u8; PATTERN_SIZE],
-    /// Longueur réelle du pattern (1..=32).
+    /// Actual pattern length (1..=32).
     pub pattern_len: u8,
-    /// Niveau de sévérité.
+    /// Severity level.
     pub severity: Severity,
-    /// Catégorie de menace.
+    /// Threat category.
     pub category: Category,
-    /// La signature est-elle active ?
+    /// Whether the signature is enabled.
     pub enabled: bool,
-    /// Réservé pour alignement.
+    /// Reserved for alignment.
     _reserved: [u8; 2],
 }
 
 impl SignatureEntry {
-    /// Crée une entrée vide (désactivée, pattern nul).
+    /// Creates an empty entry (disabled, null pattern).
     pub const fn empty() -> Self {
         Self {
             id: 0,
@@ -135,7 +135,7 @@ impl SignatureEntry {
         }
     }
 
-    /// Crée une nouvelle entrée avec les paramètres donnés.
+    /// Creates a new entry with the given parameters.
     pub fn new(id: u32, pattern: &[u8], severity: Severity, category: Category) -> Self {
         let len = pattern.len().min(PATTERN_SIZE);
         let mut pat = [0u8; PATTERN_SIZE];
@@ -151,7 +151,7 @@ impl SignatureEntry {
         }
     }
 
-    /// Retourne le slice du pattern réel.
+    /// Returns the slice of the actual pattern.
     pub fn pattern_slice(&self) -> &[u8] {
         let len = self.pattern_len as usize;
         if len == 0 || len > PATTERN_SIZE {
@@ -161,25 +161,25 @@ impl SignatureEntry {
         }
     }
 
-    /// Vérifie si l'entrée est valide (pattern_len > 0 et id != 0).
+    /// Checks whether the entry is valid (pattern_len > 0 and id != 0).
     pub fn is_valid(&self) -> bool {
         self.id != 0 && self.pattern_len > 0 && (self.pattern_len as usize) <= PATTERN_SIZE
     }
 }
 
-// ── Statistiques ─────────────────────────────────────────────────────────────
+// ── Statistics ───────────────────────────────────────────────────────────────
 
-/// Statistiques sur la base de signatures.
+/// Statistics for the signature database.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SignatureStats {
-    /// Nombre total de signatures (valides).
+    /// Total number of (valid) signatures.
     pub total: usize,
-    /// Nombre de signatures actives (valides + enabled).
+    /// Number of active signatures (valid + enabled).
     pub active: usize,
-    /// Répartition par sévérité (index = Severity as usize).
+    /// Distribution by severity (index = Severity as usize).
     pub by_severity: [usize; 4],
-    /// Répartition par catégorie (index = Category as usize).
+    /// Distribution by category (index = Category as usize).
     pub by_category: [usize; CATEGORY_COUNT],
 }
 
@@ -194,18 +194,18 @@ impl SignatureStats {
     }
 }
 
-// ── Base de données ──────────────────────────────────────────────────────────
+// ── Database ─────────────────────────────────────────────────────────────────
 
-/// Base de données de signatures, stockée dans un tableau statique protégé par Mutex.
+/// Signature database stored in a Mutex-protected static array.
 static SIG_DB: Mutex<SignatureDatabaseInner> = Mutex::new(SignatureDatabaseInner::new());
 
-/// Compteur pour le prochain ID de signature.
+/// Counter for the next signature ID.
 static NEXT_SIG_ID: AtomicU32 = AtomicU32::new(1);
 
-/// Nombre de signatures actives (cache atomique).
+/// Number of active signatures (atomic cache).
 static ACTIVE_SIG_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Base de données interne (sans Mutex, pour accès via SIG_DB).
+/// Internal database (without Mutex, accessed via SIG_DB).
 #[repr(C)]
 struct SignatureDatabaseInner {
     entries: [SignatureEntry; MAX_SIGNATURES],
@@ -221,13 +221,13 @@ impl SignatureDatabaseInner {
     }
 }
 
-// ── API publique ─────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Ajoute une signature à la base de données.
+/// Adds a signature to the database.
 ///
-/// # Retour
-/// - L'ID de la signature si succès (non-zéro).
-/// - 0 si la base est pleine ou le pattern est vide.
+/// # Returns
+/// - The signature ID on success (non-zero).
+/// - 0 if the database is full or the pattern is empty.
 pub fn add_signature(pattern: &[u8], severity: Severity, category: Category) -> u32 {
     if pattern.is_empty() || pattern.len() > PATTERN_SIZE {
         return 0;
@@ -235,7 +235,7 @@ pub fn add_signature(pattern: &[u8], severity: Severity, category: Category) -> 
 
     let mut db = SIG_DB.lock();
 
-    // Vérifier si le pattern existe déjà (doublon)
+    // Check if the pattern already exists (duplicate)
     let plen = pattern.len();
     for i in 0..db.count {
         let entry = &db.entries[i];
@@ -248,14 +248,14 @@ pub fn add_signature(pattern: &[u8], severity: Severity, category: Category) -> 
                 }
             }
             if match_found {
-                return 0; // Doublon refusé
+                return 0; // Duplicate rejected
             }
         }
     }
 
-    // Vérifier la capacité
+    // Check capacity
     if db.count >= MAX_SIGNATURES {
-        // Chercher un slot libéré (entrées avec id == 0)
+        // Look for a freed slot (entries with id == 0)
         for i in 0..MAX_SIGNATURES {
             if db.entries[i].id == 0 {
                 let id = NEXT_SIG_ID.fetch_add(1, Ordering::AcqRel);
@@ -264,7 +264,7 @@ pub fn add_signature(pattern: &[u8], severity: Severity, category: Category) -> 
                 return id;
             }
         }
-        return 0; // Vraiment plein
+        return 0; // Truly full
     }
 
     let id = NEXT_SIG_ID.fetch_add(1, Ordering::AcqRel);
@@ -275,10 +275,10 @@ pub fn add_signature(pattern: &[u8], severity: Severity, category: Category) -> 
     id
 }
 
-/// Ajoute une signature avec un ID spécifié (pour restauration/rollback).
+/// Adds a signature with a specified ID (for restore/rollback).
 ///
-/// # Retour
-/// - L'ID si succès, 0 si échec.
+/// # Returns
+/// - The ID on success, 0 on failure.
 pub fn add_signature_with_id(
     id: u32,
     pattern: &[u8],
@@ -292,11 +292,11 @@ pub fn add_signature_with_id(
 
     let mut db = SIG_DB.lock();
 
-    // Chercher un slot libre
+    // Look for a free slot
     let slot = if db.count < MAX_SIGNATURES {
         db.count
     } else {
-        // Chercher un slot avec id == 0
+        // Look for a slot with id == 0
         let mut found = None;
         for i in 0..MAX_SIGNATURES {
             if db.entries[i].id == 0 {
@@ -318,7 +318,7 @@ pub fn add_signature_with_id(
     }
     ACTIVE_SIG_COUNT.fetch_add(1, Ordering::Relaxed);
 
-    // Ajuster le compteur NEXT_SIG_ID si nécessaire
+    // Adjust the NEXT_SIG_ID counter if necessary
     loop {
         let current = NEXT_SIG_ID.load(Ordering::Acquire);
         if id >= current {
@@ -336,10 +336,10 @@ pub fn add_signature_with_id(
     id
 }
 
-/// Recherche une signature par pattern exact.
+/// Searches for a signature by exact pattern.
 ///
-/// # Retour
-/// - L'ID de la signature si trouvée, 0 sinon.
+/// # Returns
+/// - The signature ID if found, 0 otherwise.
 pub fn find_by_pattern(pattern: &[u8]) -> u32 {
     if pattern.is_empty() {
         return 0;
@@ -371,10 +371,10 @@ pub fn find_by_pattern(pattern: &[u8]) -> u32 {
     0
 }
 
-/// Recherche une signature par son ID.
+/// Searches for a signature by its ID.
 ///
-/// # Retour
-/// - Some(SignatureEntry) si trouvée, None sinon.
+/// # Returns
+/// - Some(SignatureEntry) if found, None otherwise.
 pub fn get_by_id(id: u32) -> Option<SignatureEntry> {
     if id == 0 {
         return None;
@@ -389,10 +389,10 @@ pub fn get_by_id(id: u32) -> Option<SignatureEntry> {
     None
 }
 
-/// Active une signature par son ID.
+/// Enables a signature by its ID.
 ///
-/// # Retour
-/// - true si la signature a été activée, false si non trouvée.
+/// # Returns
+/// - true if the signature was enabled, false if not found.
 pub fn enable(id: u32) -> bool {
     let mut db = SIG_DB.lock();
     for i in 0..db.count {
@@ -407,10 +407,10 @@ pub fn enable(id: u32) -> bool {
     false
 }
 
-/// Désactive une signature par son ID.
+/// Disables a signature by its ID.
 ///
-/// # Retour
-/// - true si la signature a été désactivée, false si non trouvée.
+/// # Returns
+/// - true if the signature was disabled, false if not found.
 pub fn disable(id: u32) -> bool {
     let mut db = SIG_DB.lock();
     for i in 0..db.count {
@@ -425,10 +425,10 @@ pub fn disable(id: u32) -> bool {
     false
 }
 
-/// Supprime une signature par son ID (la marque comme vide).
+/// Removes a signature by its ID (marks it as empty).
 ///
-/// # Retour
-/// - true si la signature a été supprimée, false si non trouvée.
+/// # Returns
+/// - true if the signature was removed, false if not found.
 pub fn remove_signature(id: u32) -> bool {
     let mut db = SIG_DB.lock();
     for i in 0..db.count {
@@ -443,7 +443,7 @@ pub fn remove_signature(id: u32) -> bool {
     false
 }
 
-/// Retourne les statistiques de la base de signatures.
+/// Returns the signature database statistics.
 pub fn get_stats() -> SignatureStats {
     let db = SIG_DB.lock();
     let mut stats = SignatureStats::empty();
@@ -470,15 +470,15 @@ pub fn get_stats() -> SignatureStats {
     stats
 }
 
-/// Retourne le nombre de signatures actives.
+/// Returns the number of active signatures.
 pub fn active_count() -> u32 {
     ACTIVE_SIG_COUNT.load(Ordering::Relaxed)
 }
 
-/// Parcourt toutes les signatures actives et applique la fonction de rappel.
+/// Iterates over all active signatures and applies the callback function.
 ///
-/// Le callback reçoit (index, &SignatureEntry). Si le callback retourne false,
-/// l'itération s'arrête.
+/// The callback receives (index, &SignatureEntry). If the callback returns false,
+/// iteration stops.
 pub fn iter_active<F>(mut f: F)
 where
     F: FnMut(usize, &SignatureEntry) -> bool,
@@ -497,7 +497,7 @@ where
     let _ = visited;
 }
 
-/// Parcourt TOUTES les signatures (actives ou non) et applique la fonction de rappel.
+/// Iterates over ALL signatures (active or not) and applies the callback function.
 pub fn iter_all<F>(mut f: F)
 where
     F: FnMut(usize, &SignatureEntry) -> bool,
@@ -513,14 +513,14 @@ where
     }
 }
 
-/// Capture un instantané de toutes les signatures (pour rollback).
+/// Captures a snapshot of all signatures (for rollback).
 ///
 /// # Arguments
-/// - `buffer` : tableau de destination (doit faire au moins MAX_SIGNATURES).
-/// - `max_out` : nombre maximum de signatures à copier.
+/// - `buffer`: destination array (must be at least MAX_SIGNATURES in size).
+/// - `max_out`: maximum number of signatures to copy.
 ///
-/// # Retour
-/// Le nombre de signatures copiées.
+/// # Returns
+/// The number of signatures copied.
 pub fn snapshot(buffer: &mut [SignatureEntry], max_out: usize) -> usize {
     let db = SIG_DB.lock();
     let limit = max_out.min(buffer.len()).min(db.count);
@@ -537,14 +537,14 @@ pub fn snapshot(buffer: &mut [SignatureEntry], max_out: usize) -> usize {
     copied
 }
 
-/// Restaure un instantané (remplace toute la base).
+/// Restores a snapshot (replaces the entire database).
 ///
-/// # Retour
-/// Le nombre de signatures restaurées.
+/// # Returns
+/// The number of signatures restored.
 pub fn restore(entries: &[SignatureEntry]) -> usize {
     let mut db = SIG_DB.lock();
 
-    // Vider la base
+    // Clear the database
     for i in 0..MAX_SIGNATURES {
         db.entries[i] = SignatureEntry::empty();
     }
@@ -568,7 +568,7 @@ pub fn restore(entries: &[SignatureEntry]) -> usize {
     restored
 }
 
-/// Initialise la base de signatures (appelé au démarrage).
+/// Initializes the signature database (called at startup).
 pub fn database_init() {
     let mut db = SIG_DB.lock();
     for i in 0..MAX_SIGNATURES {

@@ -125,7 +125,7 @@ pub fn crypto_stress_signature(iterations: u32) -> u64 {
     acc
 }
 
-/// Contexte cryptographique Ring 3 (`PhoenixSafe` stateless, zéro secret persistant hors `crypto_server`).
+/// Ring 3 cryptographic context (`PhoenixSafe` stateless, zero persistent secrets outside `crypto_server`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExoCryptoContext {
     pub epoch: u64,

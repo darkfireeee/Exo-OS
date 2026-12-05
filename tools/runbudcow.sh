@@ -1,5 +1,5 @@
 #!/bin/bash
-# Probe BUDCOW : le buddy rend-il une frame encore CoW-mappée (= collision) ?
+# Probe BUDCOW: does the buddy allocator return a frame that is still CoW-mapped (= collision)?
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

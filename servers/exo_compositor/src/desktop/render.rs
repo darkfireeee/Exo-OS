@@ -578,7 +578,7 @@ mod tests {
         desk.on_input_event(mouse_ev(0x0100, 0));
         assert!(!desk.windows.iter().find(|w| w.id == fid).unwrap().maximized, "dragging maximized window must restore it");
 
-        // 3. Right-click inside Files -> "Ouvrir Terminal ici" spawns a Terminal window
+        // 3. Right-click inside Files -> "Open Terminal here" spawns a Terminal window
         let frect = desk.windows.iter().find(|w| w.id == fid).unwrap().body_rect();
         desk.mouse_x = frect.x + 280;
         desk.mouse_y = frect.y + 220;

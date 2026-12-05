@@ -2,7 +2,7 @@
 #![no_main]
 #![allow(dead_code)]
 
-//! network_server V5 -- serveur reseau ExoNet IPC + fenêtre 16 Kio + loopback 127.0.0.1 + DHCP.
+//! network_server V5 -- ExoNet IPC network server + 16 KiB window + 127.0.0.1 loopback + DHCP.
 
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;

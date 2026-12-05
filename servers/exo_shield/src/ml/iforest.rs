@@ -1,40 +1,40 @@
-//! Isolation Forest — détection d'anomalies non-supervisée pour ExoShield.
+//! Isolation Forest — unsupervised anomaly detection for ExoShield.
 //!
-//! 8 arbres de profondeur max 5 (63 nœuds/arbre en layout binaire complet).
-//! Nœud i → enfant gauche 2i+1, droit 2i+2. Feuille si 2i+1 >= 63.
+//! 8 trees of max depth 5 (63 nodes/tree in complete binary tree layout).
+//! Node i → left child 2i+1, right child 2i+2. Leaf if 2i+1 >= 63.
 //!
-//! Features dangereuses (ptrace, raw_socket, priv_escalation…) ont des seuils
-//! bas → les anomalies sur ces features s'isolent en moins de pas.
+//! Dangerous features (ptrace, raw_socket, priv_escalation…) have low
+//! thresholds → anomalies on these features isolate in fewer steps.
 //!
-//! Score Q16.16 : 0 = normal (chemin profond), 65536 = très anomal (isolé tôt).
-//! Calibration EMA en ligne : s'améliore à mesure que le système observe du normal.
+//! Score Q16.16: 0 = normal (deep path), 65536 = highly anomalous (isolated early).
+//! Online EMA calibration: improves as the system observes normal behaviour.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use super::features::{FeatureVector, FEATURE_COUNT};
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ─────────────────────────────────────────────────────────────────
 
 pub const IF_TREES: usize = 8;
 pub const IF_MAX_DEPTH: usize = 5;
-/// Nœuds par arbre en arbre binaire complet : 2^6 - 1 = 63
+/// Nodes per tree in a complete binary tree: 2^6 - 1 = 63
 pub const IF_TREE_NODES: usize = 63;
 
-/// Features considérées dangereuses → seuils très bas
+/// Features considered dangerous → very low thresholds
 const DANGEROUS: [usize; 8] = [12, 18, 22, 26, 27, 28, 29, 30];
 
-/// Profondeur normale initiale en Q8.8 : IF_MAX_DEPTH/2 * 256 = 640
+/// Initial normal depth in Q8.8: IF_MAX_DEPTH/2 * 256 = 640
 const INIT_NORMAL_DEPTH_Q8: u32 = (IF_MAX_DEPTH as u32 / 2) * 256;
 
-// ── Nœud ─────────────────────────────────────────────────────────────────────
+// ── Node ──────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SplitNode {
     pub feature: u8,
     pub _pad: u8,
-    /// Seuil de split (valeur brute, pas Q16.16)
+    /// Split threshold (raw value, not Q16.16)
     pub threshold: u16,
 }
 
@@ -48,7 +48,7 @@ impl SplitNode {
         let r2 = lcg_next(state);
 
         let feature = if bias_dangerous && (r1 >> 31) != 0 {
-            // 50 % de chance de viser une feature dangereuse
+            // 50% chance to target a dangerous feature
             DANGEROUS[((r1 >> 16) as usize) % DANGEROUS.len()] as u8
         } else {
             ((r1 >> 16) as usize % FEATURE_COUNT) as u8
@@ -56,9 +56,9 @@ impl SplitNode {
 
         let is_dangerous = DANGEROUS.contains(&(feature as usize));
         let threshold = if is_dangerous {
-            ((r2 >> 16) % 5) as u16   // 0..4 : isole dès la moindre activité
+            ((r2 >> 16) % 5) as u16   // 0..4: isolates on the slightest activity
         } else {
-            ((r2 >> 16) % 200) as u16 // 0..199 : variation normale
+            ((r2 >> 16) % 200) as u16 // 0..199: normal variation
         };
 
         Self { feature, _pad: 0, threshold }
@@ -71,17 +71,17 @@ fn lcg_next(state: &mut u32) -> u32 {
     *state
 }
 
-// ── Forêt ─────────────────────────────────────────────────────────────────────
+// ── Forest ────────────────────────────────────────────────────────────────────
 
 pub struct IsolationForest {
     trees: [[SplitNode; IF_TREE_NODES]; IF_TREES],
-    /// EMA de profondeur des samples "normaux", Q8.8
+    /// Depth EMA of "normal" samples, Q8.8
     normal_depth_ema_q8: u32,
     cal_count: u32,
 }
 
 impl IsolationForest {
-    /// Zéro-init pour BSS. Appeler `initialize()` avant tout usage.
+    /// Zero-init for BSS. Call `initialize()` before any use.
     pub const fn uninit() -> Self {
         Self {
             trees: [[SplitNode::zero(); IF_TREE_NODES]; IF_TREES],
@@ -93,7 +93,7 @@ impl IsolationForest {
     pub fn initialize(&mut self, seed: u32) {
         let mut state = seed;
         for t in 0..IF_TREES {
-            let bias = t < IF_TREES / 2; // premiers arbres : biais dangerous
+            let bias = t < IF_TREES / 2; // first trees: bias towards dangerous features
             for i in 0..IF_TREE_NODES {
                 self.trees[t][i] = SplitNode::random(&mut state, bias);
             }
@@ -118,15 +118,15 @@ impl IsolationForest {
         depth
     }
 
-    /// Score d'anomalie en Q16.16 [0, 65536].
-    /// 0 = normal (même profondeur que les samples normaux).
-    /// 65536 = très anomal (isolé en haut de l'arbre).
+    /// Anomaly score in Q16.16 [0, 65536].
+    /// 0 = normal (same depth as normal samples).
+    /// 65536 = highly anomalous (isolated near the root of the tree).
     pub fn score(&self, fv: &FeatureVector) -> i32 {
         let mut sum = 0u32;
         for t in 0..IF_TREES {
             sum += self.path_length(t, fv) as u32;
         }
-        // avg_depth en Q8.8
+        // avg_depth in Q8.8
         let avg_q8 = (sum * 256) / (IF_TREES as u32);
         let normal = self.normal_depth_ema_q8.max(1);
 
@@ -137,8 +137,8 @@ impl IsolationForest {
         }
     }
 
-    /// Observe un vecteur comme "normal" pour calibrer l'EMA.
-    /// Appeler quand un processus est connu bénin (pas d'alerte depuis N ticks).
+    /// Observe a vector as "normal" to calibrate the EMA.
+    /// Call when a process is known to be benign (no alerts for N ticks).
     pub fn observe_normal(&mut self, fv: &FeatureVector) {
         let mut sum = 0u32;
         for t in 0..IF_TREES {
@@ -166,13 +166,13 @@ pub fn iforest_init(seed: u32) {
     IF_READY.store(true, Ordering::Release);
 }
 
-/// Score d'anomalie Q16.16 [0, 65536].
+/// Anomaly score in Q16.16 [0, 65536].
 pub fn iforest_score(fv: &FeatureVector) -> i32 {
     if !IF_READY.load(Ordering::Acquire) { return 0; }
     IFOREST.lock().score(fv)
 }
 
-/// Calibration : observe fv comme normal.
+/// Calibration: observe fv as normal.
 pub fn iforest_observe_normal(fv: &FeatureVector) {
     if !IF_READY.load(Ordering::Acquire) { return; }
     IFOREST.lock().observe_normal(fv);
@@ -182,9 +182,9 @@ pub fn iforest_calibration_count() -> u32 {
     IFOREST.lock().calibration_count()
 }
 
-/// FIX-F4 : charge les seuils d'Isolation Forest ENTRAÎNÉS (`trained_weights.rs`).
-/// Remplace l'init seedée par les splits fittés sur la distribution bénigne.
-/// Retourne `false` si les tableaux n'ont pas la taille attendue (8×63).
+/// FIX-F4: loads TRAINED Isolation Forest thresholds (`trained_weights.rs`).
+/// Replaces the seeded init with splits fitted on the benign distribution.
+/// Returns `false` if the arrays do not have the expected size (8×63).
 pub fn iforest_load_trained() -> bool {
     use super::trained_weights as tw;
     if tw::IF_NODE_FEATURE.len() != IF_TREES * IF_TREE_NODES
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn if_dangerous_features_score_gte_normal() {
         let mut f = make_forest(7);
-        // Calibrer avec des samples normaux
+        // Calibrate with normal samples
         for _ in 0..50 {
             f.observe_normal(&FeatureVector::from_raw([10i32; FEATURE_COUNT]));
         }
@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn if_uninit_score_bounded() {
-        // Uninit (seuils tous 0) doit quand même retourner valeur bornée
+        // Uninit (all thresholds 0) must still return a bounded value
         let f = IsolationForest::uninit();
         let s = f.score(&FeatureVector::from_raw([5i32; FEATURE_COUNT]));
         assert!(s >= 0 && s <= 1 << 16);
@@ -287,7 +287,7 @@ mod tests {
         let f1 = make_forest(10);
         let f2 = make_forest(20);
         let fv = FeatureVector::from_raw([100i32; FEATURE_COUNT]);
-        // Scores peuvent être identiques si hasard, mais aucun ne doit paniquer
+        // Scores may be identical by chance, but neither must panic
         let _s1 = f1.score(&fv);
         let _s2 = f2.score(&fv);
     }

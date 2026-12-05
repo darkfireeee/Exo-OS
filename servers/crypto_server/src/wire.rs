@@ -1,4 +1,4 @@
-//! wire.rs — Format des requêtes/réponses IPC et utilitaires de sérialisation
+//! wire.rs — IPC request/response format and serialization utilities
 
 #![allow(dead_code)]
 

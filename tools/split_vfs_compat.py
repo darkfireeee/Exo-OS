@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 tools/split_vfs_compat.py
-Découpe modulaire de kernel/src/fs/exofs/posix_bridge/vfs_compat.rs (1 508 lignes) en :
+Modular split of kernel/src/fs/exofs/posix_bridge/vfs_compat.rs (1,508 lines) into:
   kernel/src/fs/exofs/posix_bridge/vfs_compat/
-    - types.rs     : Constantes, file_mode, open_flags, structures VfsInode, VfsDirent, VfsFd
-    - fd_table.rs  : OpenFdTable, allocation/gestion des descripteurs VFS et vérification des PIDs
-    - directory.rs : DirRecord, DirectoryRegistry (arborescence répertoires en mémoire)
-    - persist.rs   : Sérialisation, persistance et chargement de l'arborescence VFS sur disque ExoFS
-    - ops.rs       : Fonctions d'accès VFS (lookup, create, open, read, write, getattr, readdir, ...)
-    - helpers.rs   : Helpers internes (blob_id_for_object, resize_inode_data, entry_to_vfs_inode, validate_name, hash_name)
-    - tests.rs     : Tests unitaires de conformité VFS
-    - mod.rs       : Façade et réexports complets
+    - types.rs     : Constants, file_mode, open_flags, VfsInode, VfsDirent, VfsFd structs
+    - fd_table.rs  : OpenFdTable, VFS descriptor allocation/management, and PID verification
+    - directory.rs : DirRecord, DirectoryRegistry (in-memory directory hierarchy)
+    - persist.rs   : Serialization, persistence, and loading of the VFS tree on ExoFS disk
+    - ops.rs       : VFS access functions (lookup, create, open, read, write, getattr, readdir, ...)
+    - helpers.rs   : Internal helpers (blob_id_for_object, resize_inode_data, entry_to_vfs_inode, validate_name, hash_name)
+    - tests.rs     : VFS conformance unit tests
+    - mod.rs       : Facade and full re-exports
 """
 
 import os
@@ -131,7 +131,7 @@ use crate::fs::exofs::posix_bridge::inode_emulation::ObjectIno;
         f.write(tests_code)
     print("Wrote tests.rs")
 
-    # 8. MOD.RS : Façade et réexports
+    # 8. MOD.RS : Facade and re-exports
     mod_code = """//! # kernel::fs::exofs::posix_bridge::vfs_compat — Couche de compatibilité VFS
 //!
 //! Organisation modulaire ségréguée :
@@ -163,7 +163,7 @@ pub use helpers::*;
         f.write(mod_code)
     print("Wrote mod.rs")
 
-    # Supprimer l'ancien vfs_compat.rs s'il existe
+    # Remove old vfs_compat.rs if it exists
     if os.path.isfile(SRC_PATH):
         os.remove(SRC_PATH)
         print("Removed monolithic vfs_compat.rs")

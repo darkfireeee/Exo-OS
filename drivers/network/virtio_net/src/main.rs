@@ -239,7 +239,7 @@ impl VirtioHardware {
         if init.opcode != net::NET_CTRL_DRIVER_INIT {
             return;
         }
-        // T12-002 : Validation des adresses IOVA fournies
+        // T12-002: Validation of provided IOVA addresses
         if init.rx_base_iova == 0 || init.tx_base_iova == 0
             || init.rx_base_iova % PAGE_SIZE as u64 != 0
             || init.tx_base_iova % PAGE_SIZE as u64 != 0

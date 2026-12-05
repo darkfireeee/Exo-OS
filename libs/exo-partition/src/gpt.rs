@@ -1,12 +1,12 @@
-//! Parsing de la table GPT (GUID Partition Table) — header + entrées, avec
-//! validation **réelle** de la signature et des CRC-32 (header + table).
+//! GPT (GUID Partition Table) parsing — header + entries, with **real**
+//! validation of the signature and CRC-32 checksums (header + table).
 
 use crate::crc32::crc32;
 use crate::guid::Guid;
 
-/// Signature du header GPT.
+/// GPT header signature.
 pub const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
-/// Taille minimale d'un header GPT (rev 1.0).
+/// Minimum GPT header size (rev 1.0).
 pub const GPT_HEADER_MIN_SIZE: usize = 92;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Header GPT décodé (champs utiles).
+/// Decoded GPT header (relevant fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GptHeader {
     pub revision: u32,
@@ -48,8 +48,8 @@ pub struct GptHeader {
 }
 
 impl GptHeader {
-    /// Parse + valide la signature et le **CRC du header**. `block` doit contenir
-    /// le bloc LBA 1 (≥ header_size octets).
+    /// Parses + validates the signature and **header CRC**. `block` must contain
+    /// LBA 1 (≥ header_size bytes).
     pub fn parse(block: &[u8]) -> Result<Self, GptError> {
         if block.len() < GPT_HEADER_MIN_SIZE {
             return Err(GptError::BufferTooSmall);
@@ -63,7 +63,7 @@ impl GptHeader {
         }
         let stored_crc = rd_u32(block, 16);
 
-        // CRC du header : champ header_crc32 (offset 16..20) mis à zéro.
+        // Header CRC: header_crc32 field (offset 16..20) zeroed out.
         let mut hdr = [0u8; 512];
         if header_size > hdr.len() {
             return Err(GptError::BadHeaderSize);
@@ -96,7 +96,7 @@ impl GptHeader {
         })
     }
 
-    /// Valide le CRC de la table de partitions (octets bruts du tableau d'entrées).
+    /// Validates the partition table CRC (raw bytes of the entry array).
     pub fn validate_table_crc(&self, table: &[u8]) -> Result<(), GptError> {
         let needed = (self.num_partition_entries as usize)
             .checked_mul(self.sizeof_partition_entry as usize)
@@ -111,7 +111,7 @@ impl GptHeader {
     }
 }
 
-/// Entrée de partition GPT décodée.
+/// Decoded GPT partition entry.
 #[derive(Clone, Copy, Debug)]
 pub struct GptPartitionEntry {
     pub type_guid: Guid,
@@ -122,8 +122,8 @@ pub struct GptPartitionEntry {
 }
 
 impl GptPartitionEntry {
-    /// Parse une entrée depuis ses octets (≥ 128). Une entrée dont le type-GUID
-    /// est nul est une entrée **vide**.
+    /// Parses an entry from its bytes (≥ 128). An entry whose type-GUID
+    /// is zero is an **empty** entry.
     pub fn parse(b: &[u8]) -> Result<Self, GptError> {
         if b.len() < 128 {
             return Err(GptError::BufferTooSmall);
@@ -146,7 +146,7 @@ impl GptPartitionEntry {
         !self.type_guid.is_nil()
     }
 
-    /// Nombre de secteurs (end inclus).
+    /// Number of sectors (end inclusive).
     #[inline]
     pub fn sectors(&self) -> u64 {
         self.end_lba.saturating_sub(self.start_lba).saturating_add(1)
@@ -161,9 +161,9 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    /// Construit un header GPT valide (CRC corrects) + une table d'1 entrée ESP.
+    /// Builds a valid GPT header (valid CRCs) + a 1-ESP-entry table.
     fn build_gpt() -> (Vec<u8>, Vec<u8>) {
-        // Table : 1 entrée ESP de 128 o (le reste à 0, ici 4 entrées pour réalisme).
+        // Table: 1 ESP entry of 128 B (rest zeroed, 4 entries here for realism).
         let entry_size = 128usize;
         let num_entries = 4u32;
         let mut table = vec![0u8; entry_size * num_entries as usize];
@@ -178,7 +178,7 @@ mod tests {
         hdr[0..8].copy_from_slice(GPT_SIGNATURE);
         hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // rev 1.0
         hdr[12..16].copy_from_slice(&92u32.to_le_bytes()); // header_size
-        // header_crc32 (16..20) = 0 pour le calcul
+        // header_crc32 (16..20) = 0 for computation
         hdr[24..32].copy_from_slice(&1u64.to_le_bytes()); // my_lba
         hdr[32..40].copy_from_slice(&0xFFFFu64.to_le_bytes()); // alternate
         hdr[40..48].copy_from_slice(&34u64.to_le_bytes()); // first usable
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(e0.type_guid, GUID_ESP);
         assert_eq!(e0.start_lba, 2048);
         assert_eq!(e0.sectors(), 2048);
-        // Entrée 1 vide.
+        // Entry 1 empty.
         let e1 = GptPartitionEntry::parse(&table[128..256]).unwrap();
         assert!(!e1.is_used());
     }
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn corrupt_header_crc_rejected() {
         let (mut hdr, _) = build_gpt();
-        hdr[24] ^= 0xFF; // altère my_lba sans recalculer le CRC
+        hdr[24] ^= 0xFF; // corrupt my_lba without recomputing CRC
         assert_eq!(GptHeader::parse(&hdr), Err(GptError::HeaderCrcMismatch));
     }
 
@@ -230,7 +230,7 @@ mod tests {
     fn corrupt_table_crc_rejected() {
         let (hdr, mut table) = build_gpt();
         let h = GptHeader::parse(&hdr).unwrap();
-        table[33] ^= 0xFF; // altère une entrée
+        table[33] ^= 0xFF; // corrupt an entry
         assert_eq!(h.validate_table_crc(&table), Err(GptError::TableCrcMismatch));
     }
 }

@@ -1,4 +1,4 @@
-//! # Paramètres — Centre de réglages modulaire conforme à la spécification ExoOS v0 (§1).
+//! # Settings — Modular settings center conforming to ExoOS v0 specification (§1).
 
 mod appearance;
 mod input_locale;

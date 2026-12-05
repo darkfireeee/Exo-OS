@@ -1,10 +1,10 @@
-//! virtio_blk_driver — Démon de stockage VirtIO-Block en espace utilisateur Ring 3
+//! virtio_blk_driver — Ring 3 userspace VirtIO-Block storage daemon
 //!
-//! Respecte les invariants formels TLA+ :
-//! - S31 : Invariant ACK FLUSH synchrone avant confirmation de synchronisation VfsTree.
-//! - S19/S20 : Revendication atomique BDF/MMIO (`SYS_PCI_CLAIM`).
-//! - S24 : Topologie PCI avant IRQ (`SYS_PCI_SET_TOPOLOGY`).
-//! - SRV-02 : #![no_std] strict, arithmétique entière pure.
+//! Enforces the formal TLA+ invariants:
+//! - S31: Synchronous FLUSH ACK invariant before VfsTree sync confirmation.
+//! - S19/S20: Atomic BDF/MMIO claim (`SYS_PCI_CLAIM`).
+//! - S24: PCI topology registration before IRQ (`SYS_PCI_SET_TOPOLOGY`).
+//! - SRV-02: Strict #![no_std], pure integer arithmetic.
 
 #![no_std]
 #![no_main]
@@ -19,7 +19,7 @@ const SERVICE_NAME: &[u8] = b"virtio_blk_driver";
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut pci_info = syscall::PciDeviceInfo::default();
-    // Recherche périphérique VirtIO-Block Legacy (0x1AF4, 0x1001) ou Modern (0x1042)
+    // Search for VirtIO-Block Legacy (0x1AF4, 0x1001) or Modern (0x1042) device
     let rc = unsafe {
         syscall::syscall6(
             syscall::SYS_PCI_FIND_DEVICE,
@@ -33,11 +33,11 @@ pub extern "C" fn _start() -> ! {
     };
 
     if rc >= 0 {
-        // En VirtIO Legacy, BAR0 est typiquement une région I/O port
+        // In Legacy VirtIO, BAR0 is typically an I/O port region
         let io_base = if pci_info.bar0_phys != 0 {
             pci_info.bar0_phys as u16
         } else {
-            0xC000 // Port I/O standard VirtIO QEMU fallback
+            0xC000 // Standard QEMU VirtIO fallback I/O port
         };
 
         if let Ok(mut dev) = ExoVirtioBlkDevice::new_legacy_pci(io_base) {
@@ -49,7 +49,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // Fallback passif si aucun matériel détecté ou échec d'initialisation
+    // Passive fallback if no hardware is detected or initialization fails
     passive_loop()
 }
 

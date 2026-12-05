@@ -1,41 +1,41 @@
-//! # Process Profiler — Profilage comportemental des processus
+//! # Process Profiler — Behavioral process profiling
 //!
-//! Suit le comportement de chaque processus par PID (max 32 profils) :
-//! - Fréquence des appels système (256 entrées)
-//! - Patrons d'accès mémoire
-//! - Activité réseau
-//! - Graphe d'appels IPC
+//! Tracks each process's behavior by PID (max 32 profiles):
+//! - System call frequency (256 entries)
+//! - Memory access patterns
+//! - Network activity
+//! - IPC call graph
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin, pas de heap
-//! - Zéro stub, zéro TODO, zéro placeholder
+//! ## Rules
+//! - NS-01: core::sync::atomic + spin only, no heap
+//! - Zero stubs, zero TODOs, zero placeholders
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Nombre maximum de profils de processus.
+/// Maximum number of process profiles.
 pub const MAX_PROFILES: usize = 32;
 
-/// Nombre d'entrées dans le tableau de fréquence des syscalls.
+/// Number of entries in the syscall frequency table.
 pub const SYSCALL_FREQ_SIZE: usize = 256;
 
-/// Nombre maximum de régions mémoire trackées par profil.
+/// Maximum number of tracked memory regions per profile.
 pub const MAX_MEMORY_REGIONS: usize = 8;
 
-/// Nombre maximum de connexions réseau trackées par profil.
+/// Maximum number of tracked network connections per profile.
 pub const MAX_NETWORK_ENTRIES: usize = 8;
 
-/// Nombre maximum de nœuds dans le graphe IPC.
+/// Maximum number of nodes in the IPC graph.
 pub const MAX_IPC_NODES: usize = 16;
 
-/// Nombre maximum d'arêtes dans le graphe IPC.
+/// Maximum number of edges in the IPC graph.
 pub const MAX_IPC_EDGES: usize = 32;
 
-// ── Types de syscall ─────────────────────────────────────────────────────────
+// ── Syscall types ────────────────────────────────────────────────────────────
 
-/// Catégorie d'appel système.
+/// System call category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum SyscallCategory {
@@ -50,7 +50,7 @@ pub enum SyscallCategory {
 }
 
 impl SyscallCategory {
-    /// Classifie un numéro de syscall dans sa catégorie (FIX-24 : aligné sur l'ABI Exo-OS / x86_64).
+    /// Classifies a syscall number into its category (FIX-24: aligned with the Exo-OS / x86_64 ABI).
     pub fn from_syscall_nr(nr: u64) -> SyscallCategory {
         match nr {
             // File I/O: read(0), write(1), open(2), close(3), stat..lseek(4..8), pread/pwrite/readv/writev(17..22), openat..statx(257..332)
@@ -72,27 +72,27 @@ impl SyscallCategory {
     }
 }
 
-// ── Région mémoire ───────────────────────────────────────────────────────────
+// ── Memory region ────────────────────────────────────────────────────────────
 
-/// Région mémoire accédée par un processus.
+/// Memory region accessed by a process.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryRegion {
-    /// Adresse de début.
+    /// Start address.
     pub start_addr: u64,
-    /// Taille en octets.
+    /// Size in bytes.
     pub size: u64,
-    /// Nombre d'accès en lecture.
+    /// Number of read accesses.
     pub read_count: u64,
-    /// Nombre d'accès en écriture.
+    /// Number of write accesses.
     pub write_count: u64,
-    /// Nombre d'accès en exécution.
+    /// Number of execute accesses.
     pub exec_count: u64,
-    /// Flags de protection (rwx).
+    /// Protection flags (rwx).
     pub protection: u8,
-    /// La région est-elle valide ?
+    /// Whether the region is valid.
     pub valid: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 2],
 }
 
@@ -110,25 +110,25 @@ impl MemoryRegion {
         }
     }
 
-    /// Calcule le score de suspicion de cette région.
-    /// Une région avec beaucoup d'écritures+exécutions est suspecte.
+    /// Computes the suspicion score for this region.
+    /// A region with many write+execute accesses is suspicious.
     pub fn suspicion_score(&self) -> u32 {
         if !self.valid {
             return 0;
         }
         let mut score = 0u32;
 
-        // Écriture + exécution = très suspect (shellcode possible)
+        // Write + execute = very suspicious (possible shellcode)
         if self.write_count > 0 && self.exec_count > 0 {
             score += 100;
         }
 
-        // Beaucoup d'exécutions depuis une région RW
+        // Many executions from an RW region
         if self.protection & 0x7 == 0x7 && self.exec_count > 10 {
             score += 50;
         }
 
-        // Taille inhabituelle (< 256 octets avec beaucoup d'accès)
+        // Unusual size (< 256 bytes with many accesses)
         if self.size < 256 && (self.read_count + self.write_count) > 1000 {
             score += 30;
         }
@@ -137,29 +137,29 @@ impl MemoryRegion {
     }
 }
 
-// ── Entrée réseau ────────────────────────────────────────────────────────────
+// ── Network entry ────────────────────────────────────────────────────────────
 
-/// Activité réseau d'un processus.
+/// Network activity of a process.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NetworkEntry {
-    /// Adresse IP distante (format réseau, big-endian).
+    /// Remote IP address (network byte order, big-endian).
     pub remote_ip: [u8; 4],
-    /// Port distant.
+    /// Remote port.
     pub remote_port: u16,
-    /// Port local.
+    /// Local port.
     pub local_port: u16,
-    /// Protocole (6 = TCP, 17 = UDP).
+    /// Protocol (6 = TCP, 17 = UDP).
     pub protocol: u8,
-    /// Octets envoyés.
+    /// Bytes sent.
     pub bytes_sent: u64,
-    /// Octets reçus.
+    /// Bytes received.
     pub bytes_received: u64,
-    /// Nombre de connexions.
+    /// Number of connections.
     pub connection_count: u32,
-    /// La connexion est-elle active ?
+    /// Whether the connection is active.
     pub active: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 3],
 }
 
@@ -178,21 +178,21 @@ impl NetworkEntry {
         }
     }
 
-    /// Calcule le score de suspicion de cette activité réseau.
+    /// Computes the suspicion score for this network activity.
     pub fn suspicion_score(&self) -> u32 {
         if !self.active {
             return 0;
         }
         let mut score = 0u32;
 
-        // Beaucoup de données envoyées (possible exfiltration)
+        // Large amount of data sent (possible exfiltration)
         if self.bytes_sent > 10_000_000 {
             score += 50;
         } else if self.bytes_sent > 1_000_000 {
             score += 20;
         }
 
-        // Ratio sent/received suspect
+        // Suspicious sent/received ratio
         if self.bytes_received > 0 {
             let ratio = self.bytes_sent / self.bytes_received.max(1);
             if ratio > 100 {
@@ -200,12 +200,12 @@ impl NetworkEntry {
             }
         }
 
-        // Connexions multiples vers le même hôte
+        // Multiple connections to the same host
         if self.connection_count > 100 {
             score += 30;
         }
 
-        // Port inhabituel (< 1024 ou > 49152 avec beaucoup d'activité)
+        // Unusual port (< 1024 or > 49152 with high activity)
         if self.remote_port > 49152 && self.bytes_sent > 1_000_000 {
             score += 20;
         }
@@ -214,23 +214,23 @@ impl NetworkEntry {
     }
 }
 
-// ── Nœud du graphe IPC ───────────────────────────────────────────────────────
+// ── IPC graph node ───────────────────────────────────────────────────────────
 
-/// Nœud du graphe d'appels IPC.
+/// IPC call graph node.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct IpcNode {
-    /// PID du processus cible.
+    /// Target process PID.
     pub target_pid: u32,
-    /// Nombre de messages envoyés.
+    /// Number of messages sent.
     pub msg_sent: u32,
-    /// Nombre de messages reçus.
+    /// Number of messages received.
     pub msg_received: u32,
-    /// Octets totaux transférés.
+    /// Total bytes transferred.
     pub bytes_transferred: u64,
-    /// Le nœud est-il valide ?
+    /// Whether the node is valid.
     pub valid: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 3],
 }
 
@@ -247,21 +247,21 @@ impl IpcNode {
     }
 }
 
-/// Arête du graphe IPC (connexion entre deux PIDs).
+/// IPC graph edge (connection between two PIDs).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct IpcEdge {
-    /// PID source.
+    /// Source PID.
     pub from_pid: u32,
-    /// PID destination.
+    /// Destination PID.
     pub to_pid: u32,
-    /// Fréquence d'appel (par seconde, moyennée).
+    /// Call frequency (per second, averaged).
     pub frequency: u32,
-    /// Type de message IPC.
+    /// IPC message type.
     pub msg_type: u8,
-    /// L'arête est-elle valide ?
+    /// Whether the edge is valid.
     pub valid: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 2],
 }
 
@@ -278,41 +278,41 @@ impl IpcEdge {
     }
 }
 
-// ── Profil de processus ──────────────────────────────────────────────────────
+// ── Process profile ──────────────────────────────────────────────────────────
 
-/// Profil complet d'un processus.
+/// Complete profile of a process.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ProcessProfile {
-    /// PID du processus.
+    /// Process PID.
     pub pid: u32,
-    /// Fréquence des appels système (indexé par numéro de syscall).
+    /// System call frequency (indexed by syscall number).
     pub syscall_frequency: [u64; SYSCALL_FREQ_SIZE],
-    /// Régions mémoire accédées.
+    /// Accessed memory regions.
     pub memory_access_pattern: [MemoryRegion; MAX_MEMORY_REGIONS],
-    /// Activité réseau.
+    /// Network activity.
     pub network_activity: [NetworkEntry; MAX_NETWORK_ENTRIES],
-    /// Nœuds du graphe IPC.
+    /// IPC graph nodes.
     pub ipc_nodes: [IpcNode; MAX_IPC_NODES],
-    /// Arêtes du graphe IPC.
+    /// IPC graph edges.
     pub ipc_edges: [IpcEdge; MAX_IPC_EDGES],
-    /// Nombre total de syscalls.
+    /// Total number of syscalls.
     pub total_syscalls: u64,
-    /// Nombre d'entrées mémoire valides.
+    /// Number of valid memory entries.
     pub memory_region_count: u8,
-    /// Nombre d'entrées réseau valides.
+    /// Number of valid network entries.
     pub network_entry_count: u8,
-    /// Nombre de nœuds IPC valides.
+    /// Number of valid IPC nodes.
     pub ipc_node_count: u8,
-    /// Nombre d'arêtes IPC valides.
+    /// Number of valid IPC edges.
     pub ipc_edge_count: u8,
-    /// Horodatage de création du profil.
+    /// Profile creation timestamp.
     pub created_tsc: u64,
-    /// Horodatage de dernière activité.
+    /// Last activity timestamp.
     pub last_activity_tsc: u64,
-    /// Le profil est-il valide ?
+    /// Whether the profile is valid.
     pub valid: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 3],
 }
 
@@ -337,7 +337,7 @@ impl ProcessProfile {
         }
     }
 
-    /// Calcule un résumé des fréquences de syscall par catégorie.
+    /// Computes a summary of syscall frequencies by category.
     pub fn syscall_category_summary(&self) -> [u64; 8] {
         let mut summary = [0u64; 8];
         for i in 0..SYSCALL_FREQ_SIZE {
@@ -347,35 +347,35 @@ impl ProcessProfile {
         summary
     }
 
-    /// Calcule le score de suspicion global du profil.
+    /// Computes the overall suspicion score of the profile.
     pub fn suspicion_score(&self) -> u32 {
         let mut score = 0u32;
 
-        // Score mémoire
+        // Memory score
         for i in 0..MAX_MEMORY_REGIONS {
             score = score.saturating_add(self.memory_access_pattern[i].suspicion_score());
         }
 
-        // Score réseau
+        // Network score
         for i in 0..MAX_NETWORK_ENTRIES {
             score = score.saturating_add(self.network_activity[i].suspicion_score());
         }
 
-        // Score IPC : beaucoup de connexions vers des PIDs différents
+        // IPC score: many connections to different PIDs
         if self.ipc_node_count > 10 {
             score = score.saturating_add(30);
         }
 
-        // Score syscall : distribution inhabituelle
+        // Syscall score: unusual distribution
         let cat_summary = self.syscall_category_summary();
         let total = cat_summary.iter().sum::<u64>();
         if total > 0 {
-            // Beaucoup d'appels réseau par rapport au total
+            // High proportion of network calls relative to total
             let net_ratio = (cat_summary[2] * 100) / total.max(1);
             if net_ratio > 80 {
                 score = score.saturating_add(40);
             }
-            // Beaucoup d'appels IPC
+            // High proportion of IPC calls
             let ipc_ratio = (cat_summary[5] * 100) / total.max(1);
             if ipc_ratio > 60 {
                 score = score.saturating_add(20);
@@ -386,7 +386,7 @@ impl ProcessProfile {
     }
 }
 
-// ── Profileur ────────────────────────────────────────────────────────────────
+// ── Profiler ─────────────────────────────────────────────────────────────────
 
 static PROFILER: Mutex<ProfilerInner> = Mutex::new(ProfilerInner::new());
 
@@ -408,7 +408,7 @@ impl ProfilerInner {
     }
 }
 
-// ── Lecture TSC ──────────────────────────────────────────────────────────────
+// ── Read TSC ─────────────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -425,23 +425,23 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-// ── API publique ─────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Crée ou récupère un profil pour un PID.
+/// Creates or retrieves a profile for a PID.
 ///
-/// # Retour
-/// - L'index du profil, ou MAX_PROFILES si plein.
+/// # Returns
+/// - The profile index, or MAX_PROFILES if full.
 pub fn get_or_create_profile(pid: u32) -> usize {
     let mut profiler = PROFILER.lock();
 
-    // Chercher un profil existant
+    // Look for an existing profile
     for i in 0..profiler.profile_count {
         if profiler.profiles[i].valid && profiler.profiles[i].pid == pid {
             return i;
         }
     }
 
-    // Chercher un slot libre
+    // Look for a free slot
     for i in 0..profiler.profile_count {
         if !profiler.profiles[i].valid {
             profiler.profiles[i] = ProcessProfile {
@@ -456,7 +456,7 @@ pub fn get_or_create_profile(pid: u32) -> usize {
         }
     }
 
-    // Créer un nouveau slot
+    // Create a new slot
     if profiler.profile_count < MAX_PROFILES {
         let idx = profiler.profile_count;
         profiler.profiles[idx] = ProcessProfile {
@@ -471,7 +471,7 @@ pub fn get_or_create_profile(pid: u32) -> usize {
         return idx;
     }
 
-    // Réutiliser le profil le moins récemment actif
+    // Reuse the least recently active profile
     let mut oldest_tsc = u64::MAX;
     let mut oldest_idx = 0;
     for i in 0..profiler.profile_count {
@@ -491,7 +491,7 @@ pub fn get_or_create_profile(pid: u32) -> usize {
     oldest_idx
 }
 
-/// Enregistre un appel système pour un processus.
+/// Records a system call for a process.
 pub fn record_syscall(pid: u32, syscall_nr: u64) {
     let idx = get_or_create_profile(pid);
     if idx >= MAX_PROFILES {
@@ -511,7 +511,7 @@ pub fn record_syscall(pid: u32, syscall_nr: u64) {
     TOTAL_SYSCALLS_TRACKED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Enregistre un accès mémoire pour un processus.
+/// Records a memory access for a process.
 pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, protection: u8) {
     let idx = get_or_create_profile(pid);
     if idx >= MAX_PROFILES {
@@ -522,14 +522,14 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
     let profile = &mut profiler.profiles[idx];
     profile.last_activity_tsc = read_tsc();
 
-    // Chercher une région existante qui chevauche
-    let region_start = addr & !0xFFF; // Alignement page
+    // Look for an overlapping existing region
+    let region_start = addr & !0xFFF; // Page alignment
     let region_end = (addr + size + 0xFFF) & !0xFFF;
 
     for i in 0..MAX_MEMORY_REGIONS {
         let region = &mut profile.memory_access_pattern[i];
         if !region.valid {
-            // Nouvelle région
+            // New region
             region.start_addr = region_start;
             region.size = region_end - region_start;
             region.protection = protection;
@@ -547,17 +547,17 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
             return;
         }
 
-        // Vérifier le chevauchement
+        // Check for overlap
         let existing_end = region.start_addr + region.size;
         if region_start < existing_end && region_end > region.start_addr {
-            // Chevauchement : mettre à jour les compteurs
+            // Overlap: update counters
             match access_type {
                 0 => region.read_count += 1,
                 1 => region.write_count += 1,
                 2 => region.exec_count += 1,
                 _ => region.read_count += 1,
             }
-            // Étendre la région si nécessaire
+            // Extend region if needed
             if region_start < region.start_addr {
                 region.size += region.start_addr - region_start;
                 region.start_addr = region_start;
@@ -569,7 +569,7 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
         }
     }
 
-    // Pas de slot libre : remplacer la région la moins accédée
+    // No free slot: replace the least accessed region
     let mut min_access = u64::MAX;
     let mut min_idx = 0;
     for i in 0..MAX_MEMORY_REGIONS {
@@ -595,7 +595,7 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
     }
 }
 
-/// Enregistre une activité réseau pour un processus.
+/// Records network activity for a process.
 pub fn record_network_activity(
     pid: u32,
     remote_ip: [u8; 4],
@@ -614,11 +614,11 @@ pub fn record_network_activity(
     let profile = &mut profiler.profiles[idx];
     profile.last_activity_tsc = read_tsc();
 
-    // Chercher une entrée existante pour cette connexion
+    // Look for an existing entry for this connection
     for i in 0..MAX_NETWORK_ENTRIES {
         let entry = &mut profile.network_activity[i];
         if !entry.active {
-            // Nouvelle entrée
+            // New entry
             entry.remote_ip = remote_ip;
             entry.remote_port = remote_port;
             entry.local_port = local_port;
@@ -635,7 +635,7 @@ pub fn record_network_activity(
             return;
         }
 
-        // Vérifier si c'est la même connexion
+        // Check if it is the same connection
         if entry.remote_port == remote_port
             && entry.local_port == local_port
             && entry.protocol == protocol
@@ -649,7 +649,7 @@ pub fn record_network_activity(
         }
     }
 
-    // Pas de slot libre : remplacer l'entrée la moins active
+    // No free slot: replace the least active entry
     let mut min_bytes = u64::MAX;
     let mut min_idx = 0;
     for i in 0..MAX_NETWORK_ENTRIES {
@@ -674,7 +674,7 @@ pub fn record_network_activity(
     TOTAL_NETWORK_EVENTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Enregistre un appel IPC pour un processus.
+/// Records an IPC call for a process.
 pub fn record_ipc_call(pid: u32, target_pid: u32, msg_type: u8, bytes: u64) {
     let idx = get_or_create_profile(pid);
     if idx >= MAX_PROFILES {
@@ -685,7 +685,7 @@ pub fn record_ipc_call(pid: u32, target_pid: u32, msg_type: u8, bytes: u64) {
     let profile = &mut profiler.profiles[idx];
     profile.last_activity_tsc = read_tsc();
 
-    // Mettre à jour les nœuds IPC
+    // Update IPC nodes
     let mut node_found = false;
     for i in 0..MAX_IPC_NODES {
         let node = &mut profile.ipc_nodes[i];
@@ -710,7 +710,7 @@ pub fn record_ipc_call(pid: u32, target_pid: u32, msg_type: u8, bytes: u64) {
     }
 
     if !node_found {
-        // Remplacer le nœud le moins actif
+        // Replace the least active node
         let mut min_sent = u32::MAX;
         let mut min_idx = 0;
         for i in 0..MAX_IPC_NODES {
@@ -729,7 +729,7 @@ pub fn record_ipc_call(pid: u32, target_pid: u32, msg_type: u8, bytes: u64) {
         };
     }
 
-    // Mettre à jour les arêtes IPC
+    // Update IPC edges
     let mut edge_found = false;
     for i in 0..MAX_IPC_EDGES {
         let edge = &mut profile.ipc_edges[i];
@@ -773,7 +773,7 @@ pub fn record_ipc_call(pid: u32, target_pid: u32, msg_type: u8, bytes: u64) {
     }
 }
 
-/// Supprime le profil d'un processus.
+/// Removes a process profile.
 pub fn remove_profile(pid: u32) -> bool {
     let mut profiler = PROFILER.lock();
     for i in 0..profiler.profile_count {
@@ -785,7 +785,7 @@ pub fn remove_profile(pid: u32) -> bool {
     false
 }
 
-/// Récupère une copie du profil d'un processus.
+/// Retrieves a copy of a process profile.
 pub fn get_profile(pid: u32) -> Option<ProcessProfile> {
     let profiler = PROFILER.lock();
     for i in 0..profiler.profile_count {
@@ -796,7 +796,7 @@ pub fn get_profile(pid: u32) -> Option<ProcessProfile> {
     None
 }
 
-/// Récupère les fréquences de syscall pour un processus.
+/// Retrieves syscall frequencies for a process.
 pub fn get_syscall_frequency(pid: u32) -> Option<[u64; SYSCALL_FREQ_SIZE]> {
     let profiler = PROFILER.lock();
     for i in 0..profiler.profile_count {
@@ -807,7 +807,7 @@ pub fn get_syscall_frequency(pid: u32) -> Option<[u64; SYSCALL_FREQ_SIZE]> {
     None
 }
 
-/// Récupère le résumé par catégorie de syscall pour un PID.
+/// Retrieves the syscall category summary for a PID.
 pub fn get_syscall_category_summary(pid: u32) -> Option<[u64; 8]> {
     let profiler = PROFILER.lock();
     for i in 0..profiler.profile_count {
@@ -818,7 +818,7 @@ pub fn get_syscall_category_summary(pid: u32) -> Option<[u64; 8]> {
     None
 }
 
-/// Calcule le score de suspicion d'un processus.
+/// Computes the suspicion score of a process.
 pub fn get_suspicion_score(pid: u32) -> u32 {
     let profiler = PROFILER.lock();
     for i in 0..profiler.profile_count {
@@ -829,7 +829,7 @@ pub fn get_suspicion_score(pid: u32) -> u32 {
     0
 }
 
-/// Statistiques du profileur.
+/// Profiler statistics.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ProfilerStats {
@@ -839,7 +839,7 @@ pub struct ProfilerStats {
     pub total_network_events: u64,
 }
 
-/// Retourne les statistiques du profileur.
+/// Returns the profiler statistics.
 pub fn get_profiler_stats() -> ProfilerStats {
     let profiler = PROFILER.lock();
     let mut active = 0u32;
@@ -856,7 +856,7 @@ pub fn get_profiler_stats() -> ProfilerStats {
     }
 }
 
-/// Initialise le profileur.
+/// Initializes the profiler.
 pub fn profiler_init() {
     let mut profiler = PROFILER.lock();
     for i in 0..MAX_PROFILES {

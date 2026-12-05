@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
 tools/split_coreutils.py
-Découpe modulaire de userspace/apps/coreutils/src/lib.rs (2 212 lignes) en :
+Modular split of userspace/apps/coreutils/src/lib.rs (2,212 lines) into:
   src/
-    - host.rs           : Module hôte (tests/bancs avec std)
+    - host.rs           : Host module (tests/benchmarks with std)
     - bare/
-        - types.rs      : Constantes ABI, structures LinuxStat/SysInfo/Utsname, Args, exit, panic
-        - util.rs       : Helpers d'E/S, parsing, normalisation de chemins, formatage, dev_*
+        - types.rs      : ABI constants, LinuxStat/SysInfo/Utsname structs, Args, exit, panic
+        - util.rs       : I/O helpers, parsing, path normalization, formatting, dev_*
         - cmds/
-            - fs.rs     : Commandes système de fichiers (ls, cat, echo, mkdir, touch, rm, rmdir, pwd, stat, cp, mv, tree, sync, dd, basename, dirname)
-            - system.rs : Commandes processus/système (sleep, meminfo, syscall_stat, ipc_stat, ps, top, kill, uptime, whoami, uname, clear, true, false)
-            - text.rs   : Commandes d'analyse textuelle (wc, grep)
-            - mod.rs    : Façade réexportant les commandes
-        - mod.rs        : Façade du module bare réexportant types, util et cmds
-    - lib.rs            : Macro exo_command!, réexports et tests
+            - fs.rs     : Filesystem commands (ls, cat, echo, mkdir, touch, rm, rmdir, pwd, stat, cp, mv, tree, sync, dd, basename, dirname)
+            - system.rs : Process/system commands (sleep, meminfo, syscall_stat, ipc_stat, ps, top, kill, uptime, whoami, uname, clear, true, false)
+            - text.rs   : Text analysis commands (wc, grep)
+            - mod.rs    : Facade re-exporting commands
+        - mod.rs        : Bare module facade re-exporting types, util, and cmds
+    - lib.rs            : exo_command! macro, re-exports, and tests
 """
 
 import os
@@ -70,7 +70,7 @@ def main():
             let _ = syscall::syscall3(syscall::SYS_WRITE, STDERR, msg.as_ptr() as u64, msg.len() as u64);
         }'''
     )
-    # Rendre les champs de LinuxTimespec, LinuxStat, LinuxSysInfo, LinuxUtsname pub
+    # Make fields of LinuxTimespec, LinuxStat, LinuxSysInfo, LinuxUtsname pub
     def make_struct_fields_pub(code):
         out = []
         in_struct = False
@@ -140,8 +140,8 @@ use exo_syscall_abi as syscall;
     # 6. BARE/CMDS/TEXT.RS :
     # L1915..L2156: count_wc_fd, cmd_wc, cmd_grep
     text_raw = slice_lines(1915, 2156)
-    # L'accolade fermante du module bare était à la fin de text_raw (L2156)
-    # Nettoyons cette accolade fermante orpheline
+    # The closing brace of the bare module was at the end of text_raw (L2156)
+    # Remove this orphaned closing brace
     lines_text = text_raw.splitlines()
     if lines_text and lines_text[-1].strip() == "}":
         lines_text.pop()

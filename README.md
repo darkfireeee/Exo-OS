@@ -32,13 +32,13 @@
 
 ExoOS is a from-scratch Rust microkernel featuring a dual-kernel fault-tolerant architecture (**ExoPhoenix**), hardware-enforced containment and Next-Gen Antivirus (**ExoShield**), a full native port of the official Rust Standard Library (`library/std` for `target_os = "exo"`), and a complete formal verification corpus of 12 TLA+ modules covering 60 safety and liveness properties.
 
-> **Status (v0.2.0 "Strata"):** Full consolidation of the 7 core system organs, native Rust `std` integration (`x86_64-unknown-exo.json`), and a **Strate 2 isolated 60 Hz Desktop Environment** (`exo_compositor` + `exo-ui` + VirtIO-GPU 1.2 / double-buffered scanout). Verified QEMU+KVM boot from Multiboot2 through 19 supervised Ring 1 services to the live graphical desktop (English primary / French secondary UI, ExoFS `/home/user` workspace, ExoBench, live ExoNet networking, animated ACPI S5 shutdown/reboot), alongside the `exosh` shell and 35 `std`-powered `coreutils`.
+> **Status (v0.2.0 "Strata"):** Full consolidation of the 7 core system organs, native Rust `std` integration (`x86_64-unknown-exo.json`), and a **Stratum 2 isolated 60 Hz Desktop Environment** (`exo_compositor` + `exo-ui` + VirtIO-GPU 1.2 / double-buffered scanout). Verified QEMU+KVM boot from Multiboot2 through 19 supervised Ring 1 services to the live graphical desktop (English primary / French secondary UI, ExoFS `/home/user` workspace, ExoBench, live ExoNet networking, animated ACPI S5 shutdown/reboot), alongside the `exosh` shell and 35 `std`-powered `coreutils`.
 
 ---
 
 ## Desktop Environment & Graphical Interfaces
 
-ExoOS boots into a modern, hardware-segregated **Strate 2 Desktop** (`servers/exo_compositor`, zero direct MMIO, double-buffered synchronized damage commits over `fb_server` + VirtIO-GPU) written 100% in Rust (`exo-ui`). English is the default primary language, with live runtime switching to French in Settings.
+ExoOS boots into a modern, hardware-segregated **Stratum 2 Desktop** (`servers/exo_compositor`, zero direct MMIO, double-buffered synchronized damage commits over `fb_server` + VirtIO-GPU) written 100% in Rust (`exo-ui`). English is the default primary language, with live runtime switching to French in Settings.
 
 <div align="center">
   <img src="docs/screenshots/desktop_launcher.png" width="48%" alt="ExoOS Desktop & Application Launcher — Silk Harmony wallpaper, centered dock with crystal hexagon Start button, and default user profile">
@@ -169,7 +169,7 @@ In ExoOS v0.2.0, service orchestration is managed by `init_server` (PID 1) accor
 | **7** | `scheduler_server` | Ring 1 cooperative scheduling service |
 | **8** | `crypto_server` | Cryptographic primitives (XChaCha20, Ed25519, TLS, BLAKE3) |
 | **9** | `input_server` | Keyboard and mouse event multiplexer |
-| **10** | `fb_server` | Strate 1 framebuffer MMIO guardian, `SurfaceGrant` scanout & emergency console |
+| **10** | `fb_server` | Stratum 1 framebuffer MMIO guardian, `SurfaceGrant` scanout & emergency console |
 | **11** | `virtio_drivers` | VirtIO Control Plane & VirtIO-GPU scanout/flush (endpoint 13) |
 | **12** | `e1000_driver` | Intel Gigabit Ethernet network card driver |
 | **13** | `virtio_net_driver` | High-performance VirtIO PCI network driver |
@@ -179,7 +179,7 @@ In ExoOS v0.2.0, service orchestration is managed by `init_server` (PID 1) accor
 | **17** | `tty_server` | Virtual terminal manager and ANSI emulation |
 | **18** | `ps2_driver` | PS/2 keyboard & mouse driver (i8042 Scan Code Set 2) |
 | **19** | `exo_shield` | NGAV module, AI containment, anomaly detection & forensics |
-| **20** | `exo_compositor` | Strate 2 isolated Wayland compositor (`/run/wayland-0`, zero MMIO, Rust `std`) |
+| **20** | `exo_compositor` | Stratum 2 isolated Wayland compositor (`/run/wayland-0`, zero MMIO, Rust `std`) |
 | **21** | `exosh` | Interactive user console and root shell (compiled with Rust `std`) |
 
 ---
@@ -266,7 +266,7 @@ Exo-OS/
 │   ├── usb_server/             # PID 16 — xHCI USB host controller server
 │   ├── tty_server/             # PID 17 — TTY server and console emulation
 │   ├── exo_shield/             # PID 19 — NGAV, AI containment, anomaly detection & forensics
-│   ├── exo_compositor/         # PID 20 — Strate 2 isolated 60 Hz Desktop & Wayland compositor (Rust std)
+│   ├── exo_compositor/         # PID 20 — Stratum 2 isolated 60 Hz Desktop & Wayland compositor (Rust std)
 │   └── exosh/                  # PID 21 — Interactive shell compiled with Rust std
 ├── drivers/                    # Ring 1 drivers (PS/2, VirtIO-Net, e1000, Loopback, VirtIO-GPU, VirtIO-Blk)
 ├── libs/                       # Runtime & UI crates (exo-ui, exo-abi, exo-wire, exo-srv-rt, wayland-rs...)

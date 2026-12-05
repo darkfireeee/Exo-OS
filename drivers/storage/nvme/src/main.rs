@@ -1,10 +1,10 @@
-//! nvme_driver — Démon de stockage NVMe en espace utilisateur Ring 3
+//! nvme_driver — Ring 3 userspace NVMe storage daemon
 //!
-//! Respecte les invariants formels TLA+ :
-//! - S19/S20 : Revendication atomique BDF/MMIO (`SYS_PCI_CLAIM`).
-//! - S24 : Topologie PCI avant IRQ (`SYS_PCI_SET_TOPOLOGY`).
-//! - S31 : Acquittement synchrone FLUSH avant mise à jour de l'arbre VFS.
-//! - SRV-02 : #![no_std] strict, arithmétique entière pure.
+//! Upholds formal TLA+ invariants:
+//! - S19/S20: Atomic BDF/MMIO claim (`SYS_PCI_CLAIM`).
+//! - S24: PCI topology configured before IRQ (`SYS_PCI_SET_TOPOLOGY`).
+//! - S31: Synchronous FLUSH acknowledgment before updating the VFS tree.
+//! - SRV-02: Strict #![no_std], pure integer arithmetic.
 
 #![no_std]
 #![no_main]
@@ -50,7 +50,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // Fallback passif si aucun matériel détecté ou échec d'initialisation
+    // Passive fallback if no hardware is detected or initialization fails
     passive_loop()
 }
 

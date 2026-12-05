@@ -5,10 +5,10 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* Le kernel commence à 1 MB (adresse physique standard multiboot) */
+    /* The kernel starts at 1 MB (standard multiboot physical address) */
     . = 1M;
 
-    /* ── Multiboot2 header (doit être dans les 32 premiers KiB) ── */
+    /* ── Multiboot2 header (must be within the first 32 KiB) ── */
     .boot :
     {
         KEEP(*(.multiboot2))
@@ -16,7 +16,7 @@ SECTIONS
         KEEP(*(.text.boot))
     }
 
-    /* ── Trampoline SMP : copié à 0x6000 pour les APs ── */
+    /* ── SMP trampoline: copied to 0x6000 for APs ── */
     . = ALIGN(4K);
     .trampoline ALIGN(4K) :
     {
@@ -25,7 +25,7 @@ SECTIONS
         __trampoline_end = .;
     }
 
-    /* ── Section texte executable ── */
+    /* ── Executable text section ── */
     . = ALIGN(4K);
     __text_start = .;
     _text_start = .;
@@ -36,7 +36,7 @@ SECTIONS
     __text_end = .;
     _text_end = .;
 
-    /* ── Données en lecture seule ── */
+    /* ── Read-only data ── */
     . = ALIGN(4K);
     __rodata_start = .;
     _rodata_start = .;
@@ -47,7 +47,7 @@ SECTIONS
     __rodata_end = .;
     _rodata_end = .;
 
-    /* ── Données initialisées ── */
+    /* ── Initialized data ── */
     . = ALIGN(4K);
     __data_start = .;
     _data_start = .;
@@ -60,13 +60,13 @@ SECTIONS
     __data_end = .;
     _data_end = .;
 
-    /* ── Fenêtre physique SSR v7 réservée à 0x0100_0000..0x0101_0000 (64 KiB) ──
-     * Garantit qu'aucune section .rodata, .data ou .bss du noyau ne chevauche
+    /* ── Reserved SSR v7 physical window at 0x0100_0000..0x0101_0000 (64 KiB) ──
+     * Ensures no kernel .rodata, .data, or .bss section overlaps
      * SSR_PHYS_BASE (0x0100_0000).
      */
     . = 0x01010000;
 
-    /* Payloads Ring1 / Kernel A embarqués: chargés après SSR (exclus du hash .rodata). */
+    /* Embedded Ring1 / Kernel A payloads: loaded after SSR (excluded from .rodata hash). */
     . = ALIGN(4K);
     __boot_payloads_start = .;
     .boot_payloads :
@@ -75,7 +75,7 @@ SECTIONS
     }
     __boot_payloads_end = .;
 
-    /* ── Données non initialisées ── */
+    /* ── Uninitialized data ── */
     . = ALIGN(4K);
     __bss_start = .;
     _bss_start = .;
@@ -87,18 +87,18 @@ SECTIONS
     __bss_end = .;
     _bss_end = .;
 
-    /* ── Pile de boot/idle BSP — doit rester couverte par __kernel_end ── */
+    /* ── BSP boot/idle stack — must remain covered by __kernel_end ── */
     . = ALIGN(4K);
     .boot_stack :
     {
         KEEP(*(.boot_stack .boot_stack.*))
     }
 
-    /* ── Fin du kernel ── */
+    /* ── Kernel end ── */
     . = ALIGN(4K);
     __kernel_end = .;
 
-    /* ── Déchets ── */
+    /* ── Discarded sections ── */
     /DISCARD/ :
     {
         *(.comment)

@@ -7,7 +7,7 @@ use super::path_fs::{is_dir_mode, path_len, stat_path};
 use crate::bare::types::*;
 use exo_syscall_abi as syscall;
 
-    /// Résout un chemin via SYS_EXOFS_PATH_RESOLVE (500).
+    /// Resolves a path via SYS_EXOFS_PATH_RESOLVE (500).
     pub fn resolve_exofs_path(path: &[u8; PATH_MAX]) -> Option<syscall::ExofsPathResolveResult> {
         let plen = path_len(path);
         if plen == 0 {
@@ -30,7 +30,7 @@ use exo_syscall_abi as syscall;
         }
     }
 
-    /// Formate une entrée selon SPEC-EXO-DISPLAY-PROTOCOL-STRATA.md :
+    /// Formats an entry according to SPEC-EXO-DISPLAY-PROTOCOL-STRATA.md:
     /// `<type>  <rights:rwxlksd>  <flags:<10>  @<token:04x>  ep:<epoch:04>  <size>  <hash:8>  <name>`
     pub fn print_long_entry(
         path: &[u8; PATH_MAX],
@@ -56,13 +56,13 @@ use exo_syscall_abi as syscall;
         let is_dir = stat_opt.map(|s| is_dir_mode(s.st_mode)).unwrap_or(append_slash);
         let is_exec = stat_opt.map(|s| (s.st_mode & 0o111) != 0).unwrap_or(false) && !is_usb;
 
-        // 1. Type d'objet ExoFS : d | b | r | s | x | c
+        // 1. ExoFS object type: d | b | r | s | x | c
         let obj_type = if is_dir {
             b'd'
         } else if let Some(ref res) = resolved_opt {
             match res.object_kind {
                 1 => b'd', // Directory
-                2 => b'x', // Code exécutable
+                2 => b'x', // Executable code
                 3 => b'r', // Relation
                 4 => b's', // Secret
                 5 => b'c', // Config
@@ -75,11 +75,11 @@ use exo_syscall_abi as syscall;
         };
         push_bytes(&mut line, &mut len, &[obj_type, b' ', b' ']);
 
-        // 2. Rights (7 caractères : rwxlksd)
+        // 2. Rights (7 characters: rwxlksd)
         let rights: [u8; 7] = if is_dir {
             *b"rw-lk-d"
         } else if is_usb {
-            // FS-FAT32-03 : noexec forcé sur USB
+            // FS-FAT32-03: noexec enforced on USB
             *b"rw----d"
         } else if obj_type == b'x' {
             *b"r-x---d"
@@ -91,7 +91,7 @@ use exo_syscall_abi as syscall;
         push_bytes(&mut line, &mut len, &rights);
         push_bytes(&mut line, &mut len, b"  ");
 
-        // 3. Flags sur 10 colonnes
+        // 3. Flags (10 columns)
         let flags_str: &[u8; 10] = if is_usb {
             b"[usb]     "
         } else if let Some(ref res) = resolved_opt {
@@ -110,7 +110,7 @@ use exo_syscall_abi as syscall;
         push_bytes(&mut line, &mut len, flags_str);
         push_bytes(&mut line, &mut len, b"  @");
 
-        // 4. Jeton Capability (@<token:04x>)
+        // 4. Capability token (@<token:04x>)
         let token_u16 = if let Some(ref res) = resolved_opt {
             u16::from_le_bytes([res.object_id[0], res.object_id[1]])
         } else if let Some(ref st) = stat_opt {
@@ -120,7 +120,7 @@ use exo_syscall_abi as syscall;
         };
         push_hex_u16(&mut line, &mut len, token_u16);
 
-        // 5. Epoch (ep:<epoch:04> ou ep:---- sur FAT32/pseudo-FS)
+        // 5. Epoch (ep:<epoch:04> or ep:---- on FAT32/pseudo-FS)
         push_bytes(&mut line, &mut len, b"  ep:");
         if let Some(ref res) = resolved_opt {
             if !is_usb {
@@ -133,7 +133,7 @@ use exo_syscall_abi as syscall;
         }
         push_bytes(&mut line, &mut len, b"  ");
 
-        // 6. Taille
+        // 6. Size
         let size_val = resolved_opt
             .map(|r| r.size_bytes as i64)
             .or_else(|| stat_opt.map(|s| s.st_size))
@@ -152,7 +152,7 @@ use exo_syscall_abi as syscall;
         }
         push_bytes(&mut line, &mut len, b"  ");
 
-        // 7. Content Hash BLAKE3 tronqué à 8 hex (-------- pour répertoire ou Secret S-09)
+        // 7. BLAKE3 content hash truncated to 8 hex chars (-------- for directory or Secret S-09)
         if obj_type == b'd' || obj_type == b's' {
             push_bytes(&mut line, &mut len, b"--------");
         } else if let Some(ref res) = resolved_opt {
@@ -166,7 +166,7 @@ use exo_syscall_abi as syscall;
         }
         push_bytes(&mut line, &mut len, b"  ");
 
-        // 8. Nom coloré
+        // 8. Colored name
         let color_mode = if is_dir {
             S_IFDIR | 0o755
         } else if obj_type == b'x' {

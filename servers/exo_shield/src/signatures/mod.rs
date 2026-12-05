@@ -1,17 +1,17 @@
-//! # Signatures Module — Base de signatures et moteurs de détection
+//! # Signatures Module — Signature Database and Detection Engines
 //!
-//! Module principal pour la gestion des signatures de sécurité :
-//! - `database` : stockage statique des signatures (max 256)
-//! - `matcher` : correspondance de patterns (exact, wildcard, fuzzy)
-//! - `yara` : moteur de règles YARA-like
-//! - `update` : mise à jour signée Ed25519 avec rollback
+//! Main module for security signature management:
+//! - `database`: static signature storage (max 256)
+//! - `matcher`: pattern matching (exact, wildcard, fuzzy)
+//! - `yara`: YARA-like rule engine
+//! - `update`: signed Ed25519 updates with rollback
 
 pub mod database;
 pub mod matcher;
 pub mod update;
 pub mod yara;
 
-/// Initialise tous les sous-modules de signatures.
+/// Initializes all signature sub-modules.
 pub fn signatures_init() {
     database::database_init();
     yara::yara_init();

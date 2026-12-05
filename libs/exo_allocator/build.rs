@@ -1,3 +1,3 @@
 fn main() {
-    // Allocateur 100% Rust (exo-alloc dlmalloc) — aucun symbole C compilé.
+    // 100% Rust allocator (exo-alloc dlmalloc) — no C symbols compiled.
 }

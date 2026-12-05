@@ -1,7 +1,7 @@
-//! grant_loop.rs — Support NetGrant V5 pour l'interface de boucle locale (loopback)
+//! grant_loop.rs — NetGrant V5 support for the loopback interface
 //!
-//! Permet l'échange de paquets réseau zéro-copie par rotation de slots NetGrant
-//! sans copie mémoire entre network_server et le pilote de boucle locale.
+//! Enables zero-copy network packet exchange via NetGrant slot rotation
+//! without memory copies between network_server and the loopback driver.
 
 use exo_network_common::netgrant::{
     NetGrantDesc, NetGrantRegion, NetGrantSlot, NETGRANT_F_COMPLETED,
@@ -64,7 +64,7 @@ impl LoopbackGrantEngine {
         }
     }
 
-    /// Réfracte un paquet émis (TX) vers un slot de réception (RX) disponible
+    /// Loops back a transmitted (TX) packet into an available receive (RX) slot
     pub fn loop_packet(
         &mut self,
         tx_desc: &NetGrantDesc,
@@ -88,7 +88,7 @@ impl LoopbackGrantEngine {
                 let dst_ptr = rx_slot.virt_addr as *mut u8;
                 core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, tx_desc.len as usize);
 
-                // Inverse adresses IP source / destination si IPv4
+                // Swap source/destination IP addresses if IPv4
                 let buf = core::slice::from_raw_parts_mut(dst_ptr, tx_desc.len as usize);
                 let _ = crate::echo::swap_ipv4_endpoints(buf);
             }

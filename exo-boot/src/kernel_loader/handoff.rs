@@ -1,82 +1,82 @@
-//! handoff.rs — Structure BootInfo + transfert de contrôle au kernel.
+//! handoff.rs — BootInfo structure + control transfer to the kernel.
 //!
-//! RÈGLE BOOT-03 (DOC10) :
-//!   "BootInfo = contrat formel bootloader→kernel.
-//!    Tous champs initialisés, zero-fill reserved."
+//! RULE BOOT-03 (DOC10):
+//!   "BootInfo = formal bootloader→kernel contract.
+//!    All fields initialized, zero-fill reserved."
 //!
-//! RÈGLE BOOT-06 :
-//!   "ExitBootServices = point of no-return. Passé ce point,
-//!    le bootloader ne peut plus appeler de services UEFI."
+//! RULE BOOT-06:
+//!   "ExitBootServices = point of no return. Past this point,
+//!    the bootloader can no longer call UEFI services."
 //!
-//! RÈGLE BOOT-07 :
-//!   "KASLR : le kernel est chargé à une adresse aléatoire.
-//!    exo-boot calcule kaslr_base, apply relocations, puis jump."
+//! RULE BOOT-07:
+//!   "KASLR: the kernel is loaded at a randomized address.
+//!    exo-boot computes kaslr_base, applies relocations, then jumps."
 //!
-//! Le kernel récupère `BootInfo` via son premier argument (registre RDI en SysV ABI).
-//! La structure doit être en mémoire physique accessible (identité-mappée).
+//! The kernel receives `BootInfo` via its first argument (RDI register in SysV ABI).
+//! The structure must reside in accessible physical memory (identity-mapped).
 //!
-//! CONTRAT : Ce fichier est la source de vérité du format BootInfo.
-//!  Tout changement doit être synchronisé avec :
+//! CONTRACT: This file is the source of truth for the BootInfo format.
+//!  Any change must be synchronized with:
 //!    kernel/src/arch/x86_64/boot/early_init.rs
-//!    (notamment avec BOOT_INFO_MAGIC et la disposition des champs)
+//!    (notably with BOOT_INFO_MAGIC and the field layout)
 
 use crate::memory::map::MemoryRegion;
 use crate::memory::MAX_MEMORY_REGIONS;
 use crate::memory::paging::PageTablesSetup;
 
-// ─── Magic & version ──────────────────────────────────────────────────────────
+// ─── Magic & Version ──────────────────────────────────────────────────────────
 
-/// Magic number BootInfo — "EXOOS_BO" en ASCII little-endian.
-/// Vérifié par le kernel au démarrage.
+/// BootInfo magic number — "EXOOS_BO" in little-endian ASCII.
+/// Verified by the kernel at startup.
 pub const BOOT_INFO_MAGIC: u64 = 0x4F42_5F53_4F4F_5845; // "EXOOS_BO"
 
-/// Magic 32-bit transmis dans EAX → RDI pour que le kernel détecte exo-boot.
-/// = premiers 4 octets de BOOT_INFO_MAGIC ("EXOO" LE).
-/// Synchronisé avec kernel/src/arch/x86_64/boot/memory_map.rs::EXOBOOT_MAGIC_U32.
+/// 32-bit magic passed in EAX → RDI so the kernel detects exo-boot.
+/// = first 4 bytes of BOOT_INFO_MAGIC ("EXOO" LE).
+/// Synchronized with kernel/src/arch/x86_64/boot/memory_map.rs::EXOBOOT_MAGIC_U32.
 pub const EXOBOOT_MAGIC_U32: u32 = 0x4F4F_5845; // "EXOO"
 
-/// Version du format BootInfo. Incrémentée si structure change.
+/// BootInfo format version. Incremented if the structure changes.
 pub const BOOT_INFO_VERSION: u32 = 2;
 
 // ─── FramebufferInfo ─────────────────────────────────────────────────────────
 
-/// Format des pixels du framebuffer.
+/// Framebuffer pixel format.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
-    /// R8G8B8X8 (octet inutilisé en fin).
+    /// R8G8B8X8 (unused trailing byte).
     Rgbx = 0,
-    /// B8G8R8X8 (octet inutilisé en fin).
+    /// B8G8R8X8 (unused trailing byte).
     Bgrx = 1,
-    /// Masques custom (rare — certains firmware exotiques).
+    /// Custom masks (rare — some exotic firmware).
     Custom = 2,
-    /// Pas de framebuffer linéaire disponible.
+    /// No linear framebuffer available.
     None = 0xFFFF_FFFF,
 }
 
-/// Informations sur le framebuffer transmises au kernel.
-/// Permet au kernel de dessiner à l'écran sans appels firmware.
+/// Framebuffer information passed to the kernel.
+/// Allows the kernel to draw to the screen without firmware calls.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FramebufferInfo {
-    /// Adresse physique du début du framebuffer (linéaire).
+    /// Physical start address of the framebuffer (linear).
     pub phys_addr:  u64,
-    /// Largeur en pixels.
+    /// Width in pixels.
     pub width:      u32,
-    /// Hauteur en pixels.
+    /// Height in pixels.
     pub height:     u32,
-    /// Stride en pixels (peut être > width si padding de ligne).
+    /// Stride in pixels (may be > width if line padding is present).
     pub stride:     u32,
-    /// Profondeur en bits par pixel (généralement 32).
+    /// Depth in bits per pixel (typically 32).
     pub bpp:        u32,
-    /// Format des pixels.
+    /// Pixel format.
     pub format:     PixelFormat,
-    /// Taille totale du framebuffer en bytes.
+    /// Total size of the framebuffer in bytes.
     pub size_bytes: u64,
 }
 
 impl FramebufferInfo {
-    /// Construit un FramebufferInfo "absent" (None format).
+    /// Builds an "absent" FramebufferInfo (None format).
     pub const fn absent() -> Self {
         Self {
             phys_addr:  0,
@@ -89,12 +89,12 @@ impl FramebufferInfo {
         }
     }
 
-    /// Retourne `true` si un framebuffer valide est présent.
+    /// Returns `true` if a valid framebuffer is present.
     pub fn is_present(&self) -> bool {
         self.format != PixelFormat::None && self.phys_addr != 0 && self.size_bytes > 0
     }
 
-    /// Octets par ligne (stride × bpp/8).
+    /// Bytes per line (stride × bpp/8).
     pub fn bytes_per_line(&self) -> u32 {
         self.stride * (self.bpp / 8)
     }
@@ -102,52 +102,52 @@ impl FramebufferInfo {
 
 // ─── BootInfo ────────────────────────────────────────────────────────────────
 
-/// Structure de transfert bootloader → kernel.
+/// Bootloader → kernel handoff structure.
 ///
-/// `repr(C)` obligatoire — layout ABI stable, vérifié par le kernel.
-/// Taille totale : environ 8 KiB (dominée par le tableau memory_regions).
+/// `repr(C)` required — stable ABI layout, verified by the kernel.
+/// Total size: approximately 8 KiB (dominated by the memory_regions array).
 ///
-/// RÈGLE BOOT-03 : Tous les champs DOIVENT être initialisés.
-///   Utiliser `BootInfo::new()` puis remplir les champs.
+/// RULE BOOT-03: All fields MUST be initialized.
+///   Use `BootInfo::new()` then populate the fields.
 #[repr(C, align(4096))]
 pub struct BootInfo {
-    // ── En-tête ──────────────────────────────────────────────────────────
+    // ── Header ───────────────────────────────────────────────────────────
     /// Magic number — BOOT_INFO_MAGIC.
-    /// Premier champ vérifié par le kernel — offset 0.
+    /// First field checked by the kernel — offset 0.
     pub magic:               u64,
-    /// Version du format — BOOT_INFO_VERSION.
+    /// Format version — BOOT_INFO_VERSION.
     pub version:             u32,
-    /// Nombre d'entrées valides dans `memory_regions`.
+    /// Number of valid entries in `memory_regions`.
     pub memory_region_count: u32,
-    // ── Carte mémoire ───────────────────────────────────────────────────
-    /// Régions mémoire. Seules les `memory_region_count` premières sont valides.
+    // ── Memory map ──────────────────────────────────────────────────────
+    /// Memory regions. Only the first `memory_region_count` entries are valid.
     pub memory_regions:      [MemoryRegion; MAX_MEMORY_REGIONS],
     // ── Framebuffer ─────────────────────────────────────────────────────
-    /// Informations framebuffer (ou `absent()` si pas de GOP).
+    /// Framebuffer information (or `absent()` if no GOP).
     pub framebuffer:         FramebufferInfo,
     // ── ACPI ────────────────────────────────────────────────────────────
-    /// Adresse physique de l'ACPI RSDP, ou 0 si non trouvé.
+    /// Physical address of the ACPI RSDP, or 0 if not found.
     pub acpi_rsdp:           u64,
-    // ── Entropie ────────────────────────────────────────────────────────
-    /// 64 bytes d'entropie hardware (EFI_RNG + RDRAND/RDSEED + TSC mixés).
-    /// Utilisés par le kernel pour son PRNG interne.
-    /// RÈGLE BOOT-07 : Collectés AVANT kaslr (non contaminés).
+    // ── Entropy ─────────────────────────────────────────────────────────
+    /// 64 bytes of hardware entropy (EFI_RNG + RDRAND/RDSEED + TSC mixed).
+    /// Used by the kernel for its internal PRNG.
+    /// RULE BOOT-07: Collected BEFORE kaslr (uncontaminated).
     pub entropy:             [u8; 64],
     // ── Kernel load info ─────────────────────────────────────────────────
-    /// Adresse physique de base de chargement du kernel (après KASLR).
+    /// Physical base address where the kernel is loaded (after KASLR).
     pub kernel_physical_base: u64,
-    /// Offset de l'entry point depuis `kernel_physical_base`.
+    /// Offset of the entry point from `kernel_physical_base`.
     pub kernel_entry_offset:  u64,
-    /// Adresse physique de l'image ELF d'origine (avant relocation).
+    /// Physical address of the original ELF image (before relocation).
     pub kernel_elf_phys:      u64,
-    /// Taille de l'image ELF en bytes.
+    /// Size of the ELF image in bytes.
     pub kernel_elf_size:      u64,
-    // ── Configuration boot ───────────────────────────────────────────────
-    /// Flags de boot (bit 0 : KASLR actif, bit 1 : Secure Boot actif).
+    // ── Boot configuration ───────────────────────────────────────────────
+    /// Boot flags (bit 0: KASLR active, bit 1: Secure Boot active).
     pub boot_flags:           u64,
-    /// Timestamp TSC au moment de la collecte (utile pour profiling).
+    /// TSC timestamp at collection time (useful for profiling).
     pub boot_tsc:             u64,
-    // ── Disposition disques & ExoFS (BootInfo v2) ────────────────────────
+    // ── Disk layout & ExoFS (BootInfo v2) ────────────────────────────────
     pub exofs_root_phys:      u64,
     pub exofs_root_lba:       u64,
     pub exofs_root_sectors:   u64,
@@ -160,45 +160,45 @@ pub struct BootInfo {
     pub _pad_v2:              [u8; 7],
     pub nvme_controller_phys: u64,
     pub ahci_controller_phys: u64,
-    // ── Réservé ──────────────────────────────────────────────────────────
-    /// Champs réservés — DOIVENT être à zéro (RÈGLE BOOT-03).
+    // ── Reserved ─────────────────────────────────────────────────────────
+    /// Reserved fields — MUST be zero (RULE BOOT-03).
     pub _reserved:            [u64; 16],
 }
 
-/// Flags de BootInfo.boot_flags
+/// BootInfo.boot_flags flags
 pub mod boot_flags {
-    /// KASLR actif (kernel chargé à adresse aléatoire).
+    /// KASLR active (kernel loaded at a randomized address).
     pub const KASLR_ENABLED:       u64 = 1 << 0;
-    /// Secure Boot vérifié et activé.
+    /// Secure Boot verified and enabled.
     pub const SECURE_BOOT_ACTIVE:  u64 = 1 << 1;
-    /// Chemin UEFI (vs BIOS).
+    /// UEFI path (vs BIOS).
     pub const UEFI_BOOT:           u64 = 1 << 2;
-    /// ACPI 2.0+ RSDP trouvé (vs 1.0 ou absent).
+    /// ACPI 2.0+ RSDP found (vs 1.0 or absent).
     pub const ACPI2_PRESENT:       u64 = 1 << 3;
-    /// Framebuffer GOP disponible.
+    /// GOP framebuffer available.
     pub const FRAMEBUFFER_PRESENT: u64 = 1 << 4;
 }
 
 impl BootInfo {
-    /// Construit un BootInfo entièrement zéro-initialisé avec magic/version corrects.
+    /// Builds a fully zero-initialized BootInfo with valid magic/version.
     ///
-    /// RÈGLE BOOT-03 : Tous les champs réservés sont à 0 par défaut.
+    /// RULE BOOT-03: All reserved fields are 0 by default.
     pub fn new() -> Self {
-        // SAFETY : BootInfo est repr(C) et tous les champs numériques — zéro est valide.
+        // SAFETY: BootInfo is repr(C) and all fields are numeric — zero is valid.
         let mut bi: Self = unsafe { core::mem::zeroed() };
         bi.magic   = BOOT_INFO_MAGIC;
         bi.version = BOOT_INFO_VERSION;
         bi
     }
 
-    /// Constante de zéro-initialisation pour les statics.
-    /// Utilisée pour initialiser un static mut BootInfo sans appel de fonction.
+    /// Zero-initialization constant for statics.
+    /// Used to initialize a static mut BootInfo without a function call.
     ///
-    /// ATTENTION : `magic` et `version` sont à 0 — appeler `new()` pour les corriger.
+    /// WARNING: `magic` and `version` are 0 — call `new()` to fix them.
     pub const ZEROED: Self = unsafe { core::mem::transmute([0u8; core::mem::size_of::<Self>()]) };
 
-    /// Copie les régions mémoire depuis un slice dans BootInfo.
-    /// Retourne le nombre de régions copiées.
+    /// Copies memory regions from a slice into BootInfo.
+    /// Returns the number of copied regions.
     pub fn set_memory_regions(&mut self, regions: &[MemoryRegion]) -> usize {
         let count = regions.len().min(MAX_MEMORY_REGIONS);
         self.memory_regions[..count].copy_from_slice(&regions[..count]);
@@ -206,12 +206,12 @@ impl BootInfo {
         count
     }
 
-    /// Lit le timestamp TSC actuel et le stocke dans boot_tsc.
+    /// Reads the current TSC timestamp and stores it in boot_tsc.
     pub fn record_tsc(&mut self) {
         self.boot_tsc = rdtsc();
     }
 
-    /// Vérifie l'intégrité basique de la structure (magic + version).
+    /// Verifies basic structure integrity (magic + version).
     pub fn is_valid(&self) -> bool {
         self.magic == BOOT_INFO_MAGIC && self.version == BOOT_INFO_VERSION
     }
@@ -221,46 +221,46 @@ impl Default for BootInfo {
     fn default() -> Self { Self::new() }
 }
 
-// Taille statique vérifiée à la compilation (orientatif — ne pas dépasser 64 KiB)
+// Static size checked at compile time (advisory — must not exceed 64 KiB)
 const _BOOT_INFO_SIZE_OK: () = assert!(core::mem::size_of::<BootInfo>() <= 65536,
     "BootInfo dépasse 64 KiB — réduire MAX_MEMORY_REGIONS ou _reserved");
 
-// ─── Handoff vers le kernel ───────────────────────────────────────────────────
+// ─── Handoff to Kernel ──────────────────────────────────────────────────────
 
-/// Transfère le contrôle au kernel.
+/// Transfers control to the kernel.
 ///
-/// Cette fonction est le POINT DE NON-RETOUR final du bootloader.
+/// This function is the final POINT OF NO RETURN of the bootloader.
 ///
-/// PRÉCONDITIONS (vérifiées par l'appelant) :
-///   1. `crate::uefi::exit::boot_services_active()` == false (RÈGLE BOOT-06)
-///   2. CR3 = page_tables.pml4_phys (identité [0-4GiB] + higher-half PML4[511])
-///   3. GDT 64-bit chargée (CS = 0x08, DS/SS = 0x10)
-///   4. Interruptions désactivées (IF = 0)
-///   5. `boot_info` accessible en mémoire physique (identité-mappé, < 4 GiB)
+/// PRECONDITIONS (verified by the caller):
+///   1. `crate::uefi::exit::boot_services_active()` == false (RULE BOOT-06)
+///   2. CR3 = page_tables.pml4_phys (identity [0-4GiB] + higher-half PML4[511])
+///   3. 64-bit GDT loaded (CS = 0x08, DS/SS = 0x10)
+///   4. Interrupts disabled (IF = 0)
+///   5. `boot_info` accessible in physical memory (identity-mapped, < 4 GiB)
 ///
-/// PARAMÈTRES :
-///   - `boot_info`   : Référence à la structure BootInfo allouée statiquement.
-///   - `entry_point` : Adresse physique (identité-mappée) de `_start_uefi`.
-///   - `_kaslr_base` : Réservé  / compatibilité appelants (non utilisé dans l'ASM).
-///   - `page_tables` : Tables de pages finales (pml4_phys pour CR3).
+/// PARAMETERS:
+///   - `boot_info`   : Reference to the statically allocated BootInfo structure.
+///   - `entry_point` : Physical address (identity-mapped) of `_start_uefi`.
+///   - `_kaslr_base` : Reserved / caller compatibility (unused in ASM).
+///   - `page_tables` : Final page tables (pml4_phys for CR3).
 ///
-/// CONVENTION D'APPEL (correspond à `_start_uefi` du kernel, kernel/src/main.rs) :
+/// CALLING CONVENTION (matches kernel `_start_uefi`, kernel/src/main.rs):
 ///   EAX = EXOBOOT_MAGIC_U32
-///   RBX = adresse physique BootInfo
-///   `_start_uefi` sauvegarde ces valeurs puis rejoint `_start64`, qui appelle
+///   RBX = BootInfo physical address
+///   `_start_uefi` saves these values then joins `_start64`, which calls
 ///   kernel_main(mb2_magic, mb2_info, rsdp_phys=0).
 ///
 /// # Safety
-/// Toutes les préconditions DOIVENT être satisfaites avant l'appel.
-/// Comportement indéfini si le kernel n'est pas correctement mappé.
+/// All preconditions MUST be satisfied before the call.
+/// Undefined behavior if the kernel is not properly mapped.
 pub unsafe fn handoff_to_kernel(
     boot_info:    *const BootInfo,
     entry_point:  u64,
-    _kaslr_base:  u64,   // Conservé pour compatibilité des appelants
+    _kaslr_base:  u64,   // Kept for caller compatibility
     page_tables:  &PageTablesSetup,
 ) -> ! {
-    // Charge les tables de pages finales (identité [0-4GiB] + higher-half PML4[511])
-    // SAFETY : pml4_phys est une table PML4 valide pré-construite.
+    // Load final page tables (identity [0-4GiB] + higher-half PML4[511])
+    // SAFETY: pml4_phys is a valid pre-built PML4 table.
     unsafe {
         core::arch::asm!(
             "mov cr3, {pml4}",
@@ -269,12 +269,12 @@ pub unsafe fn handoff_to_kernel(
         );
     }
 
-    // Convention d'appel correspondant à `_start_uefi` du kernel :
-    //   EAX = EXOBOOT_MAGIC_U32, RBX = BootInfo physique. Le stub 64-bit
-    //   rejoint ensuite `_start64` pour installer la pile et appeler kernel_main.
+    // Calling convention matching kernel `_start_uefi`:
+    //   EAX = EXOBOOT_MAGIC_U32, RBX = physical BootInfo. The 64-bit stub
+    //   then joins `_start64` to set up the stack and call kernel_main.
     //
-    // RÈGLE BOOT-06 : point de non-retour — `jmp`, pas `call`.
-    // SAFETY : entry_point est l'adresse validée du kernel, boot_info est initialisé.
+    // RULE BOOT-06: point of no return — `jmp`, not `call`.
+    // SAFETY: entry_point is the validated kernel address, boot_info is initialized.
     unsafe {
         core::arch::asm!(
             "cli",
@@ -290,14 +290,14 @@ pub unsafe fn handoff_to_kernel(
     }
 }
 
-// ─── Utilitaires ─────────────────────────────────────────────────────────────
+// ─── Utilities ───────────────────────────────────────────────────────────────
 
-/// Lit le Time Stamp Counter (TSC).
+/// Reads the Time Stamp Counter (TSC).
 #[inline]
 pub fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY : RDTSC est disponible sur tout x86_64 post-Pentium.
+    // SAFETY: RDTSC is available on all post-Pentium x86_64 CPUs.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -309,7 +309,7 @@ pub fn rdtsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-/// Construit l'adresse virtuelle higher-half d'un kernel chargé à `phys_base`.
+/// Computes the higher-half virtual address of a kernel loaded at `phys_base`.
 #[inline]
 pub fn kernel_virtual_base(phys_base: u64) -> u64 {
     phys_base + crate::memory::KERNEL_HIGHER_HALF_BASE

@@ -1,8 +1,8 @@
-//! exo-observability — Primitives d'observabilité, traçage et télémétrie Exo-OS
+//! exo-observability — Exo-OS observability, tracing, and telemetry primitives
 //!
-//! Spécification: docs/Vision v0.2.0/SPEC-EXO-OBSERVABILITY.md
-//! Fournit un traçage lock-free, des histogrammes de latence (log2) et
-//! la sortie de diagnostic immédiate sur le port QEMU 0xE9.
+//! Specification: docs/Vision v0.2.0/SPEC-EXO-OBSERVABILITY.md
+//! Provides lock-free tracing, latency histograms (log2), and
+//! immediate diagnostic output on QEMU port 0xE9.
 
 #![no_std]
 
@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub use e9_log::{write_byte_e9, write_bytes_e9, write_str_e9};
 use log::Level;
 
-/// Enregistrement d'événement de trace léger (24 octets)
+/// Lightweight trace event record (24 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TraceEvent {
@@ -22,7 +22,7 @@ pub struct TraceEvent {
     pub payload: u64,
 }
 
-/// Tampon circulaire de traces sans verrou (lock-free) à capacité fixe N (puissance de 2)
+/// Lock-free trace ring buffer with fixed capacity N (power of 2)
 pub struct TraceRingBuffer<const N: usize> {
     head: AtomicUsize,
     buffer: [TraceEvent; N],
@@ -42,14 +42,14 @@ impl<const N: usize> TraceRingBuffer<N> {
         }
     }
 
-    /// Enregistre un événement de manière concurrente sans blocage
+    /// Records an event concurrently without blocking
     #[inline]
     pub fn record(&mut self, event: TraceEvent) {
         let idx = self.head.fetch_add(1, Ordering::Relaxed) & (N - 1);
         self.buffer[idx] = event;
     }
 
-    /// Récupère le dernier événement enregistré
+    /// Retrieves the last recorded event
     #[inline]
     pub fn last_event(&self) -> Option<TraceEvent> {
         let cur = self.head.load(Ordering::Relaxed);
@@ -61,29 +61,29 @@ impl<const N: usize> TraceRingBuffer<N> {
         }
     }
 
-    /// Nombre total d'événements enregistrés depuis le démarrage
+    /// Total number of events recorded since startup
     #[inline(always)]
     pub fn total_recorded(&self) -> usize {
         self.head.load(Ordering::Relaxed)
     }
 }
 
-/// Histogramme de latence sans allocation avec granularité logarithmique (log2)
+/// Allocation-free latency histogram with logarithmic granularity (log2)
 pub struct LatencyHistogram {
-    /// 64 seaux (buckets) correspondant à log2(nanosecondes)
+    /// 64 buckets corresponding to log2(nanoseconds)
     buckets: [AtomicU64; 64],
 }
 
 impl LatencyHistogram {
     pub const fn new() -> Self {
-        // Initialisation statique sans macro const incompatible
+        // Static initialization without incompatible const macro
         const ZERO: AtomicU64 = AtomicU64::new(0);
         Self {
             buckets: [ZERO; 64],
         }
     }
 
-    /// Enregistre une mesure de latence en nanosecondes
+    /// Records a latency measurement in nanoseconds
     #[inline]
     pub fn observe_ns(&self, duration_ns: u64) {
         let bucket = if duration_ns == 0 {
@@ -94,7 +94,7 @@ impl LatencyHistogram {
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Compte d'occurrences pour un seau log2 spécifique
+    /// Occurrence count for a specific log2 bucket
     #[inline]
     pub fn count_at_bucket(&self, bucket: usize) -> u64 {
         if bucket < 64 {
@@ -111,7 +111,7 @@ impl Default for LatencyHistogram {
     }
 }
 
-/// Compteurs de performance atomiques de base
+/// Core atomic performance counters
 #[derive(Default)]
 pub struct PerfCounters {
     pub syscalls: AtomicU64,
@@ -136,7 +136,7 @@ impl PerfCounters {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Compatibilité API existante
+// Existing API compatibility
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

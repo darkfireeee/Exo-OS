@@ -1,14 +1,14 @@
-//! # Signature Update System — Mise à jour, vérification Ed25519, rollback
+//! # Signature Update System — Updates, Ed25519 Verification, Rollback
 //!
-//! Système de mise à jour des signatures avec :
-//! - Suivi de version
-//! - Vérification Ed25519 déléguée au `crypto_server`
-//! - Rollback (pile de 8 snapshots)
-//! - Planification via TSC
+//! Signature update system with:
+//! - Version tracking
+//! - Ed25519 verification delegated to `crypto_server`
+//! - Rollback (stack of 8 snapshots)
+//! - Scheduling via TSC
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin, pas de heap
-//! - Zéro stub, zéro TODO, zéro placeholder
+//! ## Rules
+//! - NS-01: core::sync::atomic + spin only, no heap
+//! - Zero stubs, zero TODOs, zero placeholders
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use exo_syscall_abi as syscall;
@@ -16,18 +16,18 @@ use spin::Mutex;
 
 use super::database;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Profondeur maximale de rollback.
+/// Maximum rollback depth.
 const MAX_ROLLBACK_DEPTH: usize = 8;
 
-/// Taille d'une clé publique Ed25519 (32 octets).
+/// Size of an Ed25519 public key (32 bytes).
 pub const ED25519_PUBLIC_KEY_SIZE: usize = 32;
 
-/// Taille d'une signature Ed25519 (64 octets).
+/// Size of an Ed25519 signature (64 bytes).
 pub const ED25519_SIGNATURE_SIZE: usize = 64;
 
-/// Taille d'un bloc de mise à jour.
+/// Size of an update block.
 const MAX_UPDATE_PAYLOAD: usize = 4096;
 const CRYPTO_SERVER_ENDPOINT: u64 = 4;
 const CRYPTO_SERVER_PID: u32 = 5;
@@ -44,7 +44,7 @@ const CRYPTO_OK: u32 = 0;
 const IPC_RECV_TIMEOUT_MS: u64 = 5_000;
 const IPC_FLAG_TIMEOUT: u64 = syscall::IPC_FLAG_TIMEOUT;
 
-// ── Lecture TSC ──────────────────────────────────────────────────────────────
+// ── TSC reading ──────────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -273,21 +273,21 @@ fn crypto_verify_ed25519(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// VÉRIFICATION ED25519
+// ED25519 VERIFICATION
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// Vérifie une signature Ed25519 via le crypto_server centralisé.
+/// Verifies an Ed25519 signature via the centralized crypto_server.
 ///
-/// SRV-02 interdit les primitives cryptographiques locales dans exo_shield;
-/// cette API publique reste disponible mais délègue toujours au serveur crypto.
+/// SRV-02 forbids local cryptographic primitives in exo_shield;
+/// this public API remains available but always delegates to the crypto server.
 pub fn verify_ed25519(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     crypto_verify_ed25519(public_key, message, signature)
 }
 // ═══════════════════════════════════════════════════════════════════════════════
-// VERSION ET MISE À JOUR
+// VERSION AND UPDATE
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// Version de la base de signatures.
+/// Signature database version.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpdateVersion {
@@ -316,7 +316,7 @@ impl UpdateVersion {
         }
     }
 
-    /// Encode en u64 pour comparaison.
+    /// Encodes as u64 for comparison.
     pub fn to_u64(&self) -> u64 {
         ((self.major as u64) << 48)
             | ((self.minor as u64) << 32)
@@ -329,7 +329,7 @@ impl UpdateVersion {
     }
 }
 
-/// Statut de mise à jour.
+/// Update status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum UpdateStatus {
@@ -342,9 +342,9 @@ pub enum UpdateStatus {
     RolledBack = 6,
 }
 
-// ── Snapshot pour rollback ───────────────────────────────────────────────────
+// ── Rollback snapshot ────────────────────────────────────────────────────────
 
-/// Snapshot de la base de signatures pour rollback.
+/// Signature database snapshot for rollback.
 #[derive(Clone, Copy)]
 struct RollbackSnapshot {
     entries: [database::SignatureEntry; database::MAX_SIGNATURES],
@@ -376,27 +376,27 @@ impl RollbackSnapshot {
     }
 }
 
-// ── Mise à jour signée ───────────────────────────────────────────────────────
+// ── Signed update ────────────────────────────────────────────────────────────
 
-/// En-tête de mise à jour de signatures.
+/// Signature update header.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SignatureUpdateHeader {
-    /// Version de la mise à jour.
+    /// Update version.
     pub version: UpdateVersion,
-    /// Nombre de signatures dans cette mise à jour.
+    /// Number of signatures in this update.
     pub signature_count: u32,
-    /// Taille totale du payload (en octets).
+    /// Total payload size (in bytes).
     pub payload_size: u32,
-    /// Clé publique Ed25519 de l'éditeur (32 octets).
+    /// Publisher Ed25519 public key (32 bytes).
     pub publisher_key: [u8; ED25519_PUBLIC_KEY_SIZE],
-    /// Signature Ed25519 du payload (64 octets).
+    /// Ed25519 signature of the payload (64 bytes).
     pub signature: [u8; ED25519_SIGNATURE_SIZE],
-    /// Horodatage TSC de la création.
+    /// TSC timestamp of creation.
     pub created_tsc: u64,
-    /// Checksum CRC32 du payload.
+    /// CRC32 checksum of the payload.
     pub checksum: u32,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 4],
 }
 
@@ -430,9 +430,9 @@ const _: () = assert!(
     "SignatureUpdateHeader layout inattendu"
 );
 
-// ── Entrée de signature encodée pour mise à jour ─────────────────────────────
+// ── Encoded signature entry for update ───────────────────────────────────────
 
-/// Signature encodée dans un payload de mise à jour.
+/// Signature encoded in an update payload.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EncodedSignature {
@@ -470,9 +470,9 @@ impl EncodedSignature {
     }
 }
 
-// ── Calcul CRC32 ─────────────────────────────────────────────────────────────
+// ── CRC32 computation ────────────────────────────────────────────────────────
 
-/// Table CRC32 (IEEE 802.3).
+/// CRC32 table (IEEE 802.3).
 static CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0u32;
@@ -493,7 +493,7 @@ static CRC32_TABLE: [u32; 256] = {
     table
 };
 
-/// Calcule le CRC32 d'un buffer.
+/// Computes the CRC32 of a buffer.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffffffffu32;
     for &byte in data.iter() {
@@ -503,7 +503,7 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc ^ 0xffffffff
 }
 
-// ── Gestionnaire de mise à jour ──────────────────────────────────────────────
+// ── Update manager ───────────────────────────────────────────────────────────
 
 static UPDATE_MANAGER: Mutex<UpdateManagerInner> = Mutex::new(UpdateManagerInner::new());
 
@@ -543,23 +543,23 @@ impl UpdateManagerInner {
     }
 }
 
-// ── API publique ─────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Ajoute une clé publique de confiance pour la vérification des mises à jour.
+/// Adds a trusted public key for update verification.
 pub fn add_trusted_key(key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {
     let mut mgr = UPDATE_MANAGER.lock();
     if mgr.trusted_key_count >= 4 {
         return false;
     }
 
-    // Vérifier si la clé existe déjà
+    // Check if the key already exists
     for i in 0..mgr.trusted_key_count {
         let mut diff = 0u8;
         for j in 0..ED25519_PUBLIC_KEY_SIZE {
             diff |= mgr.trusted_keys[i][j] ^ key[j];
         }
         if diff == 0 {
-            return true; // Déjà présente
+            return true; // Already present
         }
     }
 
@@ -569,7 +569,7 @@ pub fn add_trusted_key(key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {
     true
 }
 
-/// Retire une clé publique de confiance.
+/// Removes a trusted public key.
 pub fn remove_trusted_key(key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {
     let mut mgr = UPDATE_MANAGER.lock();
     for i in 0..mgr.trusted_key_count {
@@ -578,7 +578,7 @@ pub fn remove_trusted_key(key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {
             diff |= mgr.trusted_keys[i][j] ^ key[j];
         }
         if diff == 0 {
-            // Décaler les clés suivantes
+            // Shift subsequent keys
             for k in i..mgr.trusted_key_count - 1 {
                 mgr.trusted_keys[k] = mgr.trusted_keys[k + 1];
             }
@@ -591,7 +591,7 @@ pub fn remove_trusted_key(key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {
     false
 }
 
-/// Vérifie la signature Ed25519 d'une mise à jour avec les clés de confiance.
+/// Verifies the Ed25519 signature of an update against trusted keys.
 fn verify_update_signature(header: &SignatureUpdateHeader, payload: &[u8]) -> bool {
     let mut trusted_keys = [[0u8; ED25519_PUBLIC_KEY_SIZE]; 4];
     let trusted_key_count = {
@@ -617,7 +617,7 @@ fn verify_update_signature(header: &SignatureUpdateHeader, payload: &[u8]) -> bo
         return false;
     }
 
-    // Construire le message à vérifier : header (sans signature) || payload
+    // Build the message to verify: header (without signature) || payload
     let header_size = core::mem::size_of::<SignatureUpdateHeader>();
     let msg_len = header_size + payload.len();
     if msg_len > MAX_UPDATE_PAYLOAD {
@@ -625,7 +625,7 @@ fn verify_update_signature(header: &SignatureUpdateHeader, payload: &[u8]) -> bo
     }
 
     let mut msg = [0u8; MAX_UPDATE_PAYLOAD];
-    // Copier le header en mettant la signature à zéro
+    // Copy the header with the signature zeroed out
     let header_bytes = unsafe {
         core::slice::from_raw_parts(
             header as *const SignatureUpdateHeader as *const u8,
@@ -643,18 +643,18 @@ fn verify_update_signature(header: &SignatureUpdateHeader, payload: &[u8]) -> bo
     crypto_verify_ed25519(&header.publisher_key, &msg[..msg_len], &header.signature)
 }
 
-/// Vérifie le CRC32 du payload.
+/// Verifies the payload CRC32.
 fn verify_update_checksum(header: &SignatureUpdateHeader, payload: &[u8]) -> bool {
     let computed = crc32(payload);
     computed == header.checksum
 }
 
-/// Crée un snapshot de la base actuelle pour rollback.
+/// Creates a snapshot of the current database for rollback.
 fn create_snapshot(version: UpdateVersion) -> bool {
     let mut mgr = UPDATE_MANAGER.lock();
 
     if mgr.rollback_depth >= MAX_ROLLBACK_DEPTH {
-        // Décaler la pile (FIFO : supprimer le plus ancien).
+        // Shift the stack (FIFO: discard the oldest).
         mgr.rollback_stack.copy_within(1..MAX_ROLLBACK_DEPTH, 0);
         mgr.rollback_stack[MAX_ROLLBACK_DEPTH - 1].reset();
         mgr.rollback_depth = MAX_ROLLBACK_DEPTH - 1;
@@ -673,20 +673,20 @@ fn create_snapshot(version: UpdateVersion) -> bool {
     true
 }
 
-/// Applique une mise à jour de signatures.
+/// Applies a signature update.
 ///
 /// # Arguments
-/// - `header` : en-tête de la mise à jour (avec signature).
-/// - `payload` : données de la mise à jour (séquence d'EncodedSignature).
-/// - `merge` : si true, fusionne avec les signatures existantes ; si false, remplace.
+/// - `header`: update header (with signature).
+/// - `payload`: update data (sequence of EncodedSignature).
+/// - `merge`: if true, merges with existing signatures; if false, replaces.
 ///
-/// # Retour
-/// - UpdateStatus::Applied si succès.
-/// - UpdateStatus::Failed si échec.
+/// # Returns
+/// - UpdateStatus::Applied on success.
+/// - UpdateStatus::Failed on failure.
 pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool) -> UpdateStatus {
     UPDATE_STATUS.store(UpdateStatus::Verifying as u8, Ordering::Release);
 
-    // 1. Vérifier que la version est plus récente
+    // 1. Check that the version is newer
     let mgr = UPDATE_MANAGER.lock();
     let current_ver = mgr.current_version;
     drop(mgr);
@@ -697,21 +697,21 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
         return UpdateStatus::Failed;
     }
 
-    // 2. Vérifier le CRC32
+    // 2. Verify CRC32
     if !verify_update_checksum(header, payload) {
         UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
         TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
         return UpdateStatus::Failed;
     }
 
-    // 3. Vérifier la signature Ed25519
+    // 3. Verify Ed25519 signature
     if !verify_update_signature(header, payload) {
         UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
         TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
         return UpdateStatus::Failed;
     }
 
-    // 4. Créer un snapshot pour rollback
+    // 4. Create a snapshot for rollback
     if !create_snapshot(current_ver) {
         UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
         TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
@@ -720,12 +720,12 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
 
     UPDATE_STATUS.store(UpdateStatus::Applying as u8, Ordering::Release);
 
-    // 5. Décoder et appliquer les signatures
+    // 5. Decode and apply signatures
     let sig_size = core::mem::size_of::<EncodedSignature>();
     let expected_size = header.signature_count as usize * sig_size;
 
     if payload.len() < expected_size {
-        // Rollback immédiat
+        // Immediate rollback
         let _ = rollback();
         UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
         TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
@@ -733,7 +733,7 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
     }
 
     if !merge {
-        // Remplacement complet : vider la base puis ajouter
+        // Full replacement: clear the database then add
         database::database_init();
     }
 
@@ -744,7 +744,7 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
             break;
         }
 
-        // Décoder l'EncodedSignature
+        // Decode the EncodedSignature
         let encoded: EncodedSignature =
             unsafe { core::ptr::read(payload[offset..].as_ptr() as *const EncodedSignature) };
 
@@ -773,7 +773,7 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
         return UpdateStatus::Failed;
     }
 
-    // 6. Mettre à jour la version
+    // 6. Update the version
     let mut mgr = UPDATE_MANAGER.lock();
     mgr.current_version = header.version;
     drop(mgr);
@@ -786,10 +786,10 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
     UpdateStatus::Applied
 }
 
-/// Effectue un rollback vers la version précédente.
+/// Performs a rollback to the previous version.
 ///
-/// # Retour
-/// - true si le rollback a réussi, false si pas de snapshot disponible.
+/// # Returns
+/// - true if rollback succeeded, false if no snapshot is available.
 pub fn rollback() -> bool {
     let mut mgr = UPDATE_MANAGER.lock();
 
@@ -805,12 +805,12 @@ pub fn rollback() -> bool {
         return false;
     }
 
-    // Restaurer les signatures
+    // Restore signatures
     let restored = database::restore(&snapshot.entries[..snapshot.count]);
     let snapshot_version = snapshot.version;
     mgr.current_version = snapshot_version;
 
-    // Invalider le snapshot
+    // Invalidate the snapshot
     mgr.rollback_stack[snapshot_idx].valid = false;
 
     CURRENT_VERSION.store(snapshot_version.to_u64(), Ordering::Release);
@@ -821,15 +821,15 @@ pub fn rollback() -> bool {
     true
 }
 
-/// Planifie une vérification de mise à jour à un TSC futur.
+/// Schedules an update check at a future TSC.
 pub fn schedule_update_check(tsc_deadline: u64) {
     NEXT_SCHEDULED_TSC.store(tsc_deadline, Ordering::Release);
 }
 
-/// Vérifie si une mise à jour est due (à appeler périodiquement).
+/// Checks whether an update is due (to be called periodically).
 ///
-/// # Retour
-/// - true si une vérification est due, false sinon.
+/// # Returns
+/// - true if a check is due, false otherwise.
 pub fn is_update_due() -> bool {
     let deadline = NEXT_SCHEDULED_TSC.load(Ordering::Acquire);
     if deadline == 0 {
@@ -839,13 +839,13 @@ pub fn is_update_due() -> bool {
     now >= deadline
 }
 
-/// Retourne la version actuelle.
+/// Returns the current version.
 pub fn get_current_version() -> UpdateVersion {
     let mgr = UPDATE_MANAGER.lock();
     mgr.current_version
 }
 
-/// Retourne le statut actuel.
+/// Returns the current status.
 pub fn get_update_status() -> UpdateStatus {
     match UPDATE_STATUS.load(Ordering::Acquire) {
         0 => UpdateStatus::Idle,
@@ -859,7 +859,7 @@ pub fn get_update_status() -> UpdateStatus {
     }
 }
 
-/// Statistiques de mise à jour.
+/// Update statistics.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct UpdateStats {
@@ -872,7 +872,7 @@ pub struct UpdateStats {
     pub next_scheduled_tsc: u64,
 }
 
-/// Retourne les statistiques de mise à jour.
+/// Returns update statistics.
 pub fn get_update_stats() -> UpdateStats {
     let mgr = UPDATE_MANAGER.lock();
     UpdateStats {
@@ -886,7 +886,7 @@ pub fn get_update_stats() -> UpdateStats {
     }
 }
 
-/// Initialise le gestionnaire de mise à jour.
+/// Initializes the update manager.
 pub fn update_init() {
     if let Some(reply_endpoint) = crypto_reply_endpoint() {
         let _ = register_crypto_reply_endpoint(reply_endpoint);

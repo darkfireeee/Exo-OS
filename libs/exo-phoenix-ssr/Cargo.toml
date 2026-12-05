@@ -8,5 +8,5 @@ license.workspace = true
 [lib]
 name = "exo_phoenix_ssr"
 
-# Pas de dépendances externes : crate kernel-space no_std autonome.
+# No external dependencies: standalone kernel-space no_std crate.
 [dependencies]

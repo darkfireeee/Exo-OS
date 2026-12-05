@@ -1,7 +1,7 @@
 #!/bin/bash
-# Watchpoint sur node[0] (0xffff80000ff33040). A chaque ecriture: valeur+PC+pile.
-# La pile (x/8a $rsp) contient l'adresse de retour vers le VRAI appelant (memset
-# /memcpy n'ont pas de frame pointer). On resout ensuite l'ecriture corruptrice.
+# Watchpoint on node[0] (0xffff80000ff33040). On each write: value+PC+stack.
+# The stack (x/8a $rsp) contains the return address to the REAL caller (memset
+# /memcpy have no frame pointer). We then resolve the corrupting write.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

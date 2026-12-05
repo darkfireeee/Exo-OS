@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-scan_unsafe_patterns.py — Scan unwrap/panic/debug_assert en production
+scan_unsafe_patterns.py — Scans for unwrap/panic/debug_assert in production code
 ExoOS v0.2.0 — Strata
 
-Détecte dans le code Rust (hors tests) :
-  - unwrap()  en dehors de blocs #[cfg(test)] / mod tests
-  - expect()  idem
-  - panic!()  idem (sauf les boot-panics documentés)
-  - debug_assert! dans des chemins critiques connus
+Detects in Rust code (excluding tests):
+  - unwrap()  outside #[cfg(test)] / mod tests blocks
+  - expect()  ditto
+  - panic!()  ditto (except documented boot panics)
+  - debug_assert! on known critical paths
 
-Usage :
+Usage:
     python3 tools/scan_unsafe_patterns.py [--repo ROOT] [--dir kernel|servers|all]
                                           [--severity P0|P1|P2|all]
 
-Retourne 0 si aucun P0/P1 trouvé, 1 sinon.
+Returns 0 if no P0/P1 findings, 1 otherwise.
 """
 
 import sys
@@ -25,7 +25,7 @@ from typing import List, Optional
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Modèle
+# Model
 # ──────────────────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -40,21 +40,21 @@ class Finding:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Exceptions connues (patterns dont on accepte la présence)
+# Known exceptions (patterns whose presence is accepted)
 # ──────────────────────────────────────────────────────────────────────────────
 
 KNOWN_OK_PATTERNS = [
-    # Boot panics documentés — légitimes (OOM = arrêt irrécupérable)
+    # Documented boot panics — legitimate (OOM = unrecoverable halt)
     re.compile(r'panic!\("ipc shm pool allocation failed'),
     re.compile(r'panic!\("Emergency pool'),
     re.compile(r'panic!\("Cannot boot'),
-    # unwrap() dans les macros de génération de table (statique, pas runtime)
+    # unwrap() in table-generation macros (static, not runtime)
     re.compile(r'const.*=.*unwrap\(\)'),
-    # expect dans les tests d'intégration nommés
+    # expect in named integration tests
     re.compile(r'#\[test\]'),
 ]
 
-# Répertoires et fichiers à exclure entièrement
+# Directories and files to exclude entirely
 EXCLUDE_DIRS = {
     "tests", "test", "benches", "bench", "examples"
 }
@@ -64,7 +64,7 @@ EXCLUDE_FILE_SUFFIXES = [
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Détection de blocs test
+# Test block detection
 # ──────────────────────────────────────────────────────────────────────────────
 
 def is_in_test_block(lines: List[str], line_idx: int) -> bool:
@@ -85,7 +85,7 @@ def is_in_test_block(lines: List[str], line_idx: int) -> bool:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Scan d'un fichier
+# File scanning
 # ──────────────────────────────────────────────────────────────────────────────
 
 PATTERNS = [
@@ -96,7 +96,7 @@ PATTERNS = [
     (re.compile(r'\bdebug_assert!\s*\('), "P2", "debug_assert!"),
 ]
 
-# Patterns P0 : unwrap dans du code particulièrement critique
+# P0 patterns: unwrap in particularly critical code
 P0_PATHS = [
     "kernel/src/memory",
     "kernel/src/security",
@@ -109,10 +109,10 @@ P0_PATHS = [
 def scan_file(path: pathlib.Path, repo_root: pathlib.Path) -> List[Finding]:
     rel = str(path.relative_to(repo_root))
 
-    # Exclure par suffixe
+    # Exclude by suffix
     if any(path.name.endswith(s) for s in EXCLUDE_FILE_SUFFIXES):
         return []
-    # Exclure par répertoire
+    # Exclude by directory
     parts = set(path.parts)
     if parts & EXCLUDE_DIRS:
         return []
@@ -128,7 +128,7 @@ def scan_file(path: pathlib.Path, repo_root: pathlib.Path) -> List[Finding]:
     for line_idx, line in enumerate(lines):
         stripped = line.strip()
 
-        # Ignorer les lignes de commentaire pures
+        # Ignore pure comment lines
         if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
             continue
 
@@ -136,14 +136,14 @@ def scan_file(path: pathlib.Path, repo_root: pathlib.Path) -> List[Finding]:
             if not pattern.search(line):
                 continue
 
-            # Skip si dans un bloc test
+            # Skip if inside a test block
             if is_in_test_block(lines, line_idx):
                 continue
 
-            # Vérifier si c'est un known_ok
+            # Check if this matches known_ok
             known = any(ok.search(line) for ok in KNOWN_OK_PATTERNS)
 
-            # Escalader à P0 pour les modules très critiques
+            # Escalate to P0 for highly critical modules
             severity = base_severity
             if not known and label in ("unwrap()", "panic!"):
                 if any(rel.startswith(p) for p in P0_PATHS):
@@ -212,14 +212,14 @@ def main():
             all_findings.extend(findings)
             files_scanned += 1
 
-    # Filtrer
+    # Filter
     visible = [
         f for f in all_findings
         if sev_threshold[f.severity] <= show_up_to
         and (args.show_known_ok or not f.known_ok)
     ]
 
-    # Trier : P0 d'abord, puis P1, P2 ; puis par fichier
+    # Sort: P0 first, then P1, P2; then by file
     visible.sort(key=lambda f: (sev_threshold[f.severity], f.file, f.line))
 
     print(f"\n{BOLD}ExoOS — scan_unsafe_patterns{RESET}")

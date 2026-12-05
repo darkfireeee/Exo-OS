@@ -1,12 +1,12 @@
-//! exo-storage-common-hal — Implémentation concrète des traits HAL pour l'espace utilisateur Exo-OS
+//! exo-storage-common-hal — Concrete HAL trait implementation for Exo-OS userspace
 //!
-//! Fournit les primitives matérielles nécessaires à l'exécution en Ring 3 des
-//! pilotes de stockage (AHCI, NVMe, VirtIO-Blk) conformément aux invariants formels TLA+ :
-//! - S19/S20 : Revendication atomique BDF/MMIO (`SYS_PCI_CLAIM`).
-//! - S24 : Topologie PCI avant IRQ (`SYS_PCI_SET_TOPOLOGY`).
-//! - S39/S40 : Allocation DMA contiguë verrouillée dans les domaines IOMMU (`SYS_DMA_ALLOC`/`SYS_DMA_FREE`).
-//! - S31 : Acquittement synchrone FLUSH avant mise à jour de l'arbre VFS.
-//! - SRV-02 : #![no_std] strict, arithmétique entière pure.
+//! Provides the hardware primitives required for Ring 3 execution of storage
+//! drivers (AHCI, NVMe, VirtIO-Blk) in compliance with the formal TLA+ invariants:
+//! - S19/S20: Atomic BDF/MMIO claim (`SYS_PCI_CLAIM`).
+//! - S24: PCI topology registration before IRQ (`SYS_PCI_SET_TOPOLOGY`).
+//! - S39/S40: Contiguous DMA allocation pinned in IOMMU domains (`SYS_DMA_ALLOC`/`SYS_DMA_FREE`).
+//! - S31: Synchronous FLUSH acknowledgment before VFS tree updates.
+//! - SRV-02: Strict #![no_std], pure integer arithmetic.
 
 #![no_std]
 
@@ -15,7 +15,7 @@ pub mod block_ipc;
 use exo_syscall_abi as syscall;
 pub use block_ipc::{BlockCmdWire, BlockDeviceOps, BlockIpcReply, BlockIpcRequest, BlockReplyWire, run_block_server};
 
-/// Abstraction matérielle pour les pilotes de stockage en espace utilisateur
+/// Hardware abstraction for userspace storage drivers
 #[derive(Clone, Copy, Debug)]
 pub struct ExoUserspaceStorageHal {
     pub mmio_base: *mut u8,
@@ -37,14 +37,14 @@ impl ExoUserspaceStorageHal {
         }
     }
 
-    /// Revendique et mappe les ressources PCI nécessaires au contrôleur
+    /// Claims and maps the PCI resources required by the controller
     pub fn claim_and_map_pci(bar_phys: u64, bar_size: u64, bdf: u32) -> Result<Self, i64> {
         let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
         if pid <= 0 {
             return Err(syscall::EACCES);
         }
 
-        // 1. Revendication atomique BDF / MMIO (TLA+ S19, S20)
+        // 1. Atomic BDF / MMIO claim (TLA+ S19, S20)
         let claim = unsafe {
             syscall::syscall5(
                 syscall::SYS_PCI_CLAIM,
@@ -59,24 +59,24 @@ impl ExoUserspaceStorageHal {
             return Err(claim);
         }
 
-        // 2. Mapping MMIO en espace virtuel utilisateur
+        // 2. Map MMIO into user virtual address space
         let mapped = unsafe { syscall::syscall2(syscall::SYS_MMIO_MAP, bar_phys, bar_size) };
         if mapped < 0 {
             return Err(mapped);
         }
 
-        // 3. Activation du PCI Bus Master
+        // 3. Enable PCI Bus Master
         let bm = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
         if bm < 0 {
             return Err(bm);
         }
 
-        // 4. Invariant TLA+ S24 : Définition de la topologie avant tout enregistrement d'IRQ
+        // 4. TLA+ S24 invariant: Set topology before any IRQ registration
         let topo = unsafe {
             syscall::syscall3(
                 syscall::SYS_PCI_SET_TOPOLOGY,
                 bdf as u64,
-                0, // Root bridge direct
+                0, // Direct root bridge
                 1, // has_parent
             )
         };
@@ -92,7 +92,7 @@ impl ExoUserspaceStorageHal {
         })
     }
 
-    /// Allocation DMA contiguë via syscall SYS_DMA_ALLOC (TLA+ S39/S40)
+    /// Contiguous DMA allocation via SYS_DMA_ALLOC syscall (TLA+ S39/S40)
     pub fn dma_alloc(&self, pages: usize) -> Option<(u64, *mut u8)> {
         let size = pages.checked_mul(4096)?;
         let mut virt: u64 = 0;
@@ -100,7 +100,7 @@ impl ExoUserspaceStorageHal {
             syscall::syscall6(
                 syscall::SYS_DMA_ALLOC,
                 size as u64,
-                0, // Bidirectionnel
+                0, // Bidirectional
                 &mut virt as *mut u64 as u64,
                 0,
                 0,
@@ -114,11 +114,11 @@ impl ExoUserspaceStorageHal {
         }
     }
 
-    /// Libération DMA contiguë via syscall SYS_DMA_FREE
+    /// Contiguous DMA deallocation via SYS_DMA_FREE syscall
     ///
     /// # Safety
-    /// L'appelant doit s'assurer que `phys` correspond à une allocation DMA valide de `pages` pages
-    /// et qu'aucun périphérique n'accède encore à cette région.
+    /// The caller must ensure that `phys` corresponds to a valid DMA allocation of `pages` pages
+    /// and that no device is still accessing this region.
     pub unsafe fn dma_dealloc(&self, phys: u64, pages: usize) {
         if let Some(size) = pages.checked_mul(4096) {
             let _ = syscall::syscall6(

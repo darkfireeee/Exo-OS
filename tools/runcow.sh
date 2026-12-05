@@ -1,6 +1,6 @@
 #!/bin/bash
-# Option A : sites d'écriture (ELF segment fill + tampon DMA lecture) visent-ils une
-# frame d'init (CoW-tracked) ? ELFCOW / DMACOW = collision confirmée.
+# Option A: do write sites (ELF segment fill + DMA read buffer) target an
+# init frame (CoW-tracked)? ELFCOW / DMACOW = confirmed collision.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

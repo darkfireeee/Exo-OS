@@ -7,12 +7,12 @@ description = "Bootloader Exo-OS — UEFI/BIOS — no_std"
 license     = "GPL-3.0"
 build       = "build.rs"
 
-# ─── PROFIL RELEASE ───────────────────────────────────────────────────────────
+# ─── RELEASE PROFILE ──────────────────────────────────────────────────────────
 [profile.release]
-opt-level     = "s"      # Optimise pour la taille (bootloader)
+opt-level     = "s"      # Optimize for size (bootloader)
 lto           = true
 codegen-units = 1
-panic         = "abort"  # Pas de stack unwinding en boot
+panic         = "abort"  # No stack unwinding during boot
 
 [profile.dev]
 panic         = "abort"
@@ -20,53 +20,53 @@ panic         = "abort"
 # ─── FEATURES ─────────────────────────────────────────────────────────────────
 [features]
 default      = ["uefi-boot"]
-# Le parseur GPT/MBR partagé (exo-partition) est TOUJOURS lié : ses primitives
-# (crc32/guid/gpt/mbr) sont sans allocateur → utilisables sur le chemin BIOS
-# (no_std sans heap). uefi-boot active en plus `exo-partition/alloc` (scan() +
-# BlockReader), car le chemin UEFI a un allocateur (uefi-services) + Block I/O.
+# The shared GPT/MBR parser (exo-partition) is ALWAYS linked: its primitives
+# (crc32/guid/gpt/mbr) require no allocator → usable on the BIOS path
+# (no_std without heap). uefi-boot additionally enables `exo-partition/alloc`
+# (scan() + BlockReader), since the UEFI path has an allocator (uefi-services) + Block I/O.
 uefi-boot    = ["exo-partition/alloc"]
 bios-boot    = []
-kaslr        = []        # Active KASLR (randomisation adresse kernel)
-# NOTE : il n'y a PLUS de feature `secure-boot`/`dev-skip-sig`. La vérification
-# Ed25519+SHA-512 (exo-verity) est TOUJOURS compilée et exécutée — elle ne peut
-# pas être « éteinte ». Seule la POLITIQUE (refuser vs avertir un kernel non
-# signé) est configurable, via `secure_boot_required` (exo-boot.cfg) et l'état
-# UEFI Secure Boot. Une image ALTÉRÉE est refusée dans tous les cas.
+kaslr        = []        # Enable KASLR (kernel address randomization)
+# NOTE: there is NO LONGER a `secure-boot`/`dev-skip-sig` feature. The
+# Ed25519+SHA-512 (exo-verity) verification is ALWAYS compiled and executed — it
+# cannot be "turned off". Only the POLICY (reject vs warn on an unsigned kernel)
+# is configurable, via `secure_boot_required` (exo-boot.cfg) and the UEFI
+# Secure Boot state. A TAMPERED image is rejected in all cases.
 
-# ─── DÉPENDANCES UEFI ─────────────────────────────────────────────────────────
+# ─── UEFI DEPENDENCIES ────────────────────────────────────────────────────────
 [dependencies]
-# UEFI runtime — fourni les types et protocoles UEFI standardisés
+# UEFI runtime — provides standardized UEFI types and protocols
 uefi = { version = "0.26", features = ["alloc"] }
 
-# Fournit le #[entry] macro et l'allocateur UEFI
+# Provides the #[entry] macro and the UEFI allocator
 uefi-services = "0.23"
 
-# Types x86_64 (PhysAddr, VirtAddr, page tables)
+# x86_64 types (PhysAddr, VirtAddr, page tables)
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 
-# Spinlock no_std pour les sections critiques
+# no_std spinlock for critical sections
 spinning_top = { version = "0.3", default-features = false }
 
-# Vérification de boot Ed25519+SHA-512 PARTAGÉE avec l'outil de signature
-# (tools/kernel_signer) — source UNIQUE du format + de la logique. TOUJOURS liée :
-# la crypto de secure-boot n'est plus optionnelle (fini la « fausse sécurité »).
+# Ed25519+SHA-512 boot verification SHARED with the signing tool
+# (tools/kernel_signer) — SINGLE source of format + logic. ALWAYS linked:
+# secure-boot cryptography is no longer optional (no more "false security").
 exo-verity = { path = "../libs/exo-verity", default-features = false }
 
-# Police bitmap PSF 8x16 partagée (zéro dépendance)
+# Shared 8x16 PSF bitmap font (zero dependencies)
 exo-font = { path = "../libs/exo-font" }
 
-# Configuration formatage minimal sans std
+# Minimal formatting configuration without std
 arrayvec = { version = "0.7", default-features = false }
 
-# Parseur GPT/MBR réel PARTAGÉ avec le kernel (source unique, équiv. redox
-# partitionlib). no_std, aucune dépendance externe. Primitives sans allocateur
-# (BIOS) ; `alloc` (scan/BlockReader) activé via la feature uefi-boot.
+# Real GPT/MBR parser SHARED with the kernel (single source, equiv. redox
+# partitionlib). no_std, no external dependencies. Allocator-free primitives
+# (BIOS); `alloc` (scan/BlockReader) enabled via the uefi-boot feature.
 exo-partition = { path = "../libs/exo-partition", default-features = false }
 
-# ─── DÉPENDANCES BUILD ────────────────────────────────────────────────────────
+# ─── BUILD DEPENDENCIES ───────────────────────────────────────────────────────
 [build-dependencies]
-# Récupère le chemin de la cible pour sélectionner le bon linker script
+# Retrieves the target path to select the right linker script
 # ─── WORKSPACE ────────────────────────────────────────────────────────────────
-# exo-boot est un workspace séparé (target UEFI/BIOS ≠ target kernel).
-# Empêche Cargo de le rattacher au workspace racine Exo-OS.
+# exo-boot is a separate workspace (UEFI/BIOS target ≠ kernel target).
+# Prevents Cargo from attaching it to the root Exo-OS workspace.
 [workspace]

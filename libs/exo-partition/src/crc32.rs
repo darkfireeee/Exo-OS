@@ -1,15 +1,15 @@
-//! CRC-32 (IEEE 802.3, réfléchi, poly 0xEDB88320) — utilisé pour valider le
-//! header GPT et la table de partitions. C'est un **checksum**, pas de la crypto.
+//! CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) — used to validate the
+//! GPT header and partition table. This is a **checksum**, not cryptography.
 
-/// CRC-32 standard (init 0xFFFFFFFF, XOR final 0xFFFFFFFF). Implémentation
-/// bit-à-bit (pas de table → aucune donnée statique, déterministe).
+/// Standard CRC-32 (init 0xFFFFFFFF, final XOR 0xFFFFFFFF). Bit-by-bit
+/// implementation (tableless → no static data, deterministic).
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
         crc ^= byte as u32;
         let mut bit = 0;
         while bit < 8 {
-            let mask = (crc & 1).wrapping_neg(); // 0xFFFFFFFF si bit bas = 1
+            let mask = (crc & 1).wrapping_neg(); // 0xFFFFFFFF if low bit = 1
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
             bit += 1;
         }
@@ -23,7 +23,7 @@ mod tests {
 
     #[test]
     fn crc32_check_value() {
-        // Vecteur de référence : CRC-32 de "123456789" == 0xCBF43926.
+        // Reference vector: CRC-32 of "123456789" == 0xCBF43926.
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 

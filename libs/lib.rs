@@ -1,8 +1,8 @@
 // libs/lib.rs
-// Point d'entrée pour les bibliothèques partagées entre kernel et userland
+// Entry point for libraries shared between kernel and userland
 #![no_std]
 
-// Réexportations des bibliothèques principales
+// Re-exports of the core libraries
 pub use exo_crypto::ChaCha20;
 pub use exo_ipc::{Channel, Message};
 pub use exo_types::{Capability, ExoError, PhysAddr, Result, VirtAddr};

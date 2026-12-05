@@ -126,7 +126,7 @@ impl SettingsApp {
         cv.draw_text(&fonts.lg_bold, c.x + 24, c.y + 18, lang.pick("Date, heure et langue", "Date, Time & Language"), pal.text_primary);
         cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, &format!("{}  •  {}", t.clock.format_date(lang), t.clock.format_time(cfg.use_24h)), pal.accent);
 
-        // 1. Live Language switch (English default primary / Français secondary)
+        // 1. Live Language switch (English default primary / French secondary)
         let lcard = Rect::new(c.x + 24, c.y + 74, c.w - 48, 86);
         cv.fill_rounded_rect(lcard, 12, pal.card_bg);
         cv.stroke_rounded_rect(lcard, 12, pal.border_subtle);

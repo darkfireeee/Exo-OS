@@ -1,19 +1,19 @@
-//! elf.rs — Parseur ELF64 et chargeur de segments kernel.
+//! elf.rs — ELF64 parser and kernel segment loader.
 //!
-//! RÈGLE BOOT-07 (DOC10) :
-//!   "Le kernel est compilé en PIE. Le bootloader charge les PT_LOAD à
-//!    l'adresse physique randomisée kaslr_base + offset.
-//!    Les relocations R_X86_64_RELATIVE sont appliquées ensuite."
+//! RULE BOOT-07 (DOC10):
+//!   "The kernel is compiled as PIE. The bootloader loads PT_LOAD segments at
+//!    the randomized physical address kaslr_base + offset.
+//!    R_X86_64_RELATIVE relocations are applied afterwards."
 //!
-//! Ce module :
-//!   1. Valide le header ELF64 (magic, architecture, type)
-//!   2. Parse les Program Headers (PT_LOAD)
-//!   3. Mappe les segments en mémoire physique allouée
-//!   4. Expose l'entry point et la taille totale
+//! This module:
+//!   1. Validates the ELF64 header (magic, architecture, type)
+//!   2. Parses the Program Headers (PT_LOAD)
+//!   3. Maps segments into allocated physical memory
+//!   4. Exposes the entry point and total size
 //!
-//! Référence : System V ABI AMD64 Supplement + ELF Specification 1.2
+//! Reference: System V ABI AMD64 Supplement + ELF Specification 1.2
 
-// ─── Constantes ELF ──────────────────────────────────────────────────────────
+// ─── ELF Constants ───────────────────────────────────────────────────────────
 
 const ELF_MAGIC:    [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64:   u8      = 2;
@@ -28,7 +28,7 @@ const PT_GNU_RELRO: u32     = 0x6474_E552;
 const SHT_SYMTAB:   u32     = 2;
 const SHT_DYNSYM:   u32     = 11;
 
-// Flags de segment ELF
+// ELF segment flags
 #[allow(dead_code)]
 const PF_X: u32 = 1;    // Execute
 #[allow(dead_code)]
@@ -36,9 +36,9 @@ const PF_W: u32 = 2;    // Write
 #[allow(dead_code)]
 const PF_R: u32 = 4;    // Read
 
-// ─── Structures ELF64 ────────────────────────────────────────────────────────
+// ─── ELF64 Structures ────────────────────────────────────────────────────────
 
-/// Header ELF64.
+/// ELF64 header.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Elf64Header {
@@ -46,19 +46,19 @@ struct Elf64Header {
     e_type:         u16,
     e_machine:      u16,
     e_version:      u32,
-    e_entry:        u64,    // Entry point (adresse virtuelle dans l'ELF)
-    e_phoff:        u64,    // Offset du Program Header Table
-    e_shoff:        u64,    // Offset du Section Header Table
+    e_entry:        u64,    // Entry point (virtual address in the ELF)
+    e_phoff:        u64,    // Program Header Table offset
+    e_shoff:        u64,    // Section Header Table offset
     e_flags:        u32,
     e_ehsize:       u16,
-    e_phentsize:    u16,    // Taille d'un Program Header Entry
-    e_phnum:        u16,    // Nombre de Program Headers
+    e_phentsize:    u16,    // Size of a Program Header Entry
+    e_phnum:        u16,    // Number of Program Headers
     e_shentsize:    u16,
     e_shnum:        u16,
     e_shstrndx:     u16,
 }
 
-/// Section Header ELF64.
+/// ELF64 Section Header.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Elf64SectionHeader {
@@ -74,7 +74,7 @@ struct Elf64SectionHeader {
     sh_entsize:   u64,
 }
 
-/// Symbole ELF64.
+/// ELF64 Symbol.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Elf64Symbol {
@@ -86,52 +86,52 @@ struct Elf64Symbol {
     st_size:  u64,
 }
 
-/// Program Header ELF64.
+/// ELF64 Program Header.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Elf64ProgramHeader {
-    pub(crate) p_type:   u32,  // Type du segment (PT_*)
+    pub(crate) p_type:   u32,  // Segment type (PT_*)
     pub(crate) p_flags:  u32,  // Flags (PF_R | PF_W | PF_X)
-    pub(crate) p_offset: u64,  // Offset dans le fichier
-    pub(crate) p_vaddr:  u64,  // Adresse virtuelle dans le processus
-    pub(crate) p_paddr:  u64,  // Adresse physique (ignorée en userland, utilisée ici)
-    pub(crate) p_filesz: u64,  // Taille dans le fichier
-    pub(crate) p_memsz:  u64,  // Taille en mémoire (≥ filesz — reste à zéro)
-    pub(crate) p_align:  u64,  // Alignement (puissance de 2)
+    pub(crate) p_offset: u64,  // Offset in file
+    pub(crate) p_vaddr:  u64,  // Virtual address in the process
+    pub(crate) p_paddr:  u64,  // Physical address (ignored in userland, used here)
+    pub(crate) p_filesz: u64,  // Size in file
+    pub(crate) p_memsz:  u64,  // Size in memory (≥ filesz — zero-filled remainder)
+    pub(crate) p_align:  u64,  // Alignment (power of 2)
 }
 
-// ─── Interface publique ──────────────────────────────────────────────────────
+// ─── Public Interface ────────────────────────────────────────────────────────
 
-/// Kernel ELF parsé, prêt à être chargé.
+/// Parsed ELF kernel, ready to be loaded.
 pub struct ElfKernel<'a> {
-    /// Données brutes de l'image ELF.
+    /// Raw ELF image data.
     data:           &'a [u8],
-    /// Header ELF parsé.
+    /// Parsed ELF header.
     header:         Elf64Header,
-    /// Adresse virtuelle minimale des segments PT_LOAD.
+    /// Minimum virtual address of PT_LOAD segments.
     virt_base:      u64,
-    /// Adresse virtuelle maximale de fin des segments PT_LOAD.
+    /// Maximum end virtual address of PT_LOAD segments.
     virt_end:       u64,
-    /// Entry point virtuel (relatif à virt_base pour PIE).
+    /// Virtual entry point (relative to virt_base for PIE).
     entry_virt:     u64,
-    /// `true` si le kernel est PIE (ET_DYN).
+    /// `true` if the kernel is PIE (ET_DYN).
     pub is_pie:     bool,
 }
 
 impl<'a> ElfKernel<'a> {
-    /// Parse un buffer contenant une image ELF64.
-    /// Retourne `Err` si le format est invalide ou non supporté.
+    /// Parses a buffer containing an ELF64 image.
+    /// Returns `Err` if the format is invalid or unsupported.
     pub fn parse(data: &'a [u8]) -> Result<Self, ElfError> {
         if data.len() < core::mem::size_of::<Elf64Header>() {
             return Err(ElfError::TooSmall { size: data.len() });
         }
 
-        // Lire le header de façon alignment-safe
+        // Read header in an alignment-safe manner
         let header: Elf64Header = unsafe {
             core::ptr::read_unaligned(data.as_ptr() as *const Elf64Header)
         };
 
-        // 1. Valide le magic
+        // 1. Validate magic
         if &header.e_ident[0..4] != &ELF_MAGIC {
             return Err(ElfError::InvalidMagic { got: [
                 header.e_ident[0], header.e_ident[1],
@@ -139,7 +139,7 @@ impl<'a> ElfKernel<'a> {
             ]});
         }
 
-        // 2. Vérifie class + endianness
+        // 2. Check class + endianness
         if header.e_ident[4] != ELFCLASS64 {
             return Err(ElfError::WrongClass { class: header.e_ident[4] });
         }
@@ -147,23 +147,23 @@ impl<'a> ElfKernel<'a> {
             return Err(ElfError::WrongEndianness);
         }
 
-        // 3. Vérifie le type (exécutable ou PIE)
+        // 3. Check type (executable or PIE)
         let is_pie = match header.e_type {
             ET_EXEC => false,
             ET_DYN  => true,
             other   => return Err(ElfError::WrongType { got: other }),
         };
 
-        // 4. Vérifie l'architecture
+        // 4. Check architecture
         if header.e_machine != EM_X86_64 {
             return Err(ElfError::WrongArch { machine: header.e_machine });
         }
 
-        // 5. Vérifie la cohérence des offsets
+        // 5. Check offset consistency
         if header.e_phentsize as usize != core::mem::size_of::<Elf64ProgramHeader>() {
             return Err(ElfError::InvalidPhentsize { size: header.e_phentsize });
         }
-        // AUDIT-BOOT2 : arithmétique checked pour éviter le wrap sur ELF corrompu
+        // AUDIT-BOOT2: checked arithmetic to avoid wrapping on a corrupted ELF
         let ph_size = (header.e_phnum as usize)
             .checked_mul(core::mem::size_of::<Elf64ProgramHeader>())
             .ok_or(ElfError::ProgramHeaderOutOfBounds {
@@ -183,7 +183,7 @@ impl<'a> ElfKernel<'a> {
             });
         }
 
-        // 6. Calcule les bornes virtuelles des segments PT_LOAD
+        // 6. Compute virtual bounds of PT_LOAD segments
         let (virt_base, virt_end) = compute_virt_bounds(&header, data)?;
 
         Ok(Self {
@@ -196,23 +196,23 @@ impl<'a> ElfKernel<'a> {
         })
     }
 
-    /// Taille totale de l'image en mémoire (virt_end - virt_base), alignée page.
+    /// Total size of the image in memory (virt_end - virt_base), page-aligned.
     pub fn load_size(&self) -> u64 {
         let raw_size = self.virt_end.saturating_sub(self.virt_base);
         super::super::memory::map::align_up(raw_size, crate::memory::PAGE_SIZE as u64)
     }
 
-    /// Offset de l'entry point depuis virt_base.
-    /// Pour un kernel PIE : kernel_load_addr + entry_offset = adresse d'exécution.
+    /// Offset of the entry point from virt_base.
+    /// For a PIE kernel: kernel_load_addr + entry_offset = execution address.
     pub fn entry_offset(&self) -> u64 {
         self.entry_virt.saturating_sub(self.virt_base)
     }
 
-    /// Cherche un symbole ELF et retourne son offset depuis `virt_base`.
+    /// Searches for an ELF symbol and returns its offset from `virt_base`.
     ///
-    /// Utilise `.symtab` si present, sinon `.dynsym`. Le bootloader en a besoin
-    /// pour sauter sur `_start_uefi`, entree 64-bit distincte du point d'entree
-    /// Multiboot2 `_start` qui reste en `.code32`.
+    /// Uses `.symtab` if present, otherwise `.dynsym`. The bootloader needs this
+    /// to jump to `_start_uefi`, a 64-bit entry point distinct from the Multiboot2
+    /// entry point `_start` which remains in `.code32`.
     pub fn symbol_offset(&self, name: &[u8]) -> Result<Option<u64>, ElfError> {
         let shs = self.section_headers()?;
         for sh in shs {
@@ -242,7 +242,7 @@ impl<'a> ElfKernel<'a> {
                         table_size: symbols.len(),
                     });
                 }
-                // SAFETY : bornes verifiees ci-dessus, lecture non-alignee OK.
+                // SAFETY: bounds verified above, unaligned read OK.
                 let sym = unsafe {
                     core::ptr::read_unaligned(symbols.as_ptr().add(off) as *const Elf64Symbol)
                 };
@@ -265,23 +265,23 @@ impl<'a> ElfKernel<'a> {
         Ok(None)
     }
 
-    /// Adresse physique préférée pour le chargement (segment 0 p_paddr).
-    /// Pertinent uniquement pour les kernels non-PIE.
+    /// Preferred physical load address (segment 0 p_paddr).
+    /// Relevant only for non-PIE kernels.
     pub fn preferred_load_address(&self) -> u64 {
         self.virt_base
     }
 
-    /// Charge tous les segments PT_LOAD à `phys_load_base`.
+    /// Loads all PT_LOAD segments at `phys_load_base`.
     ///
-    /// Le kernel est copié depuis les données ELF vers la mémoire physique.
-    /// Les bytes `filesz..memsz` sont mis à zéro (BSS).
+    /// The kernel is copied from the ELF data to physical memory.
+    /// Bytes `filesz..memsz` are zero-filled (BSS).
     ///
-    /// `phys_load_base` : adresse physique cible (après KASLR pour PIE,
-    ///                    ou adresse fixe pour exécutables).
+    /// `phys_load_base`: target physical address (after KASLR for PIE,
+    ///                   or fixed address for executables).
     ///
     /// # Safety
-    /// `phys_load_base` doit pointer vers de la mémoire physique accessible
-    /// et de taille ≥ `load_size()`.
+    /// `phys_load_base` must point to accessible physical memory
+    /// of size ≥ `load_size()`.
     pub unsafe fn load_segments(&self, phys_load_base: u64) -> Result<(), ElfError> {
         let phs = self.program_headers();
 
@@ -293,7 +293,7 @@ impl<'a> ElfKernel<'a> {
                 continue;
             }
 
-            // Offset de ce segment par rapport à virt_base
+            // Offset of this segment relative to virt_base
             let seg_offset = ph.p_vaddr.saturating_sub(self.virt_base);
             let dest_phys  = phys_load_base + seg_offset;
 
@@ -305,7 +305,7 @@ impl<'a> ElfKernel<'a> {
                 });
             }
 
-            // Valide que le segment est dans le fichier ELF
+            // Validate that the segment is within the ELF file
             let src_end = (ph.p_offset as usize)
                 .checked_add(ph.p_filesz as usize)
                 .ok_or(ElfError::SegmentOutOfFile {
@@ -321,10 +321,10 @@ impl<'a> ElfKernel<'a> {
                 });
             }
 
-            // Copie les données du fichier vers la mémoire physique
+            // Copy data from file to physical memory
             if ph.p_filesz > 0 {
-                // SAFETY : src dans les bornes data (vérifié src_end <= data.len()),
-                //          dst est la mémoire physique allouée par l'appelant.
+                // SAFETY: src within data bounds (verified src_end <= data.len()),
+                //         dst is physical memory allocated by the caller.
                 unsafe {
                     let src = self.data.as_ptr().add(ph.p_offset as usize);
                     let dst = dest_phys as *mut u8;
@@ -332,11 +332,11 @@ impl<'a> ElfKernel<'a> {
                 }
             }
 
-            // Zéro-fill la partie BSS (memsz > filesz)
+            // Zero-fill the BSS portion (memsz > filesz)
             if ph.p_memsz > ph.p_filesz {
                 let bss_start = dest_phys + ph.p_filesz;
                 let bss_size  = ph.p_memsz - ph.p_filesz;
-                // SAFETY : bss_start est dans la mémoire allouée, après la partie copiée.
+                // SAFETY: bss_start is within allocated memory, after the copied part.
                 unsafe {
                     core::ptr::write_bytes(bss_start as *mut u8, 0, bss_size as usize);
                 }
@@ -346,11 +346,11 @@ impl<'a> ElfKernel<'a> {
         Ok(())
     }
 
-    /// Retourne le slice des Program Headers.
+    /// Returns the slice of Program Headers.
     fn program_headers(&self) -> &[Elf64ProgramHeader] {
         let offset = self.header.e_phoff as usize;
         let count  = self.header.e_phnum as usize;
-        // SAFETY : Validé dans parse() — dans les bounds du fichier.
+        // SAFETY: Validated in parse() — within file bounds.
         unsafe {
             core::slice::from_raw_parts(
                 self.data.as_ptr().add(offset) as *const Elf64ProgramHeader,
@@ -383,7 +383,7 @@ impl<'a> ElfKernel<'a> {
                 file_size: self.data.len(),
             });
         }
-        // SAFETY : taille et bornes validees ci-dessus.
+        // SAFETY: size and bounds validated above.
         Ok(unsafe {
             core::slice::from_raw_parts(
                 self.data.as_ptr().add(self.header.e_shoff as usize)
@@ -410,8 +410,8 @@ impl<'a> ElfKernel<'a> {
         Ok(&self.data[start..end])
     }
 
-    /// Retourne le segment `.dynamic` (PT_DYNAMIC) si présent.
-    /// Utilisé par `relocations.rs` pour trouver la table de relocations.
+    /// Returns the `.dynamic` segment (PT_DYNAMIC) if present.
+    /// Used by `relocations.rs` to find the relocation table.
     pub(crate) fn dynamic_segment(&self) -> Option<Elf64ProgramHeader> {
         self.program_headers()
             .iter()
@@ -419,15 +419,15 @@ impl<'a> ElfKernel<'a> {
             .copied()
     }
 
-    /// Retourne les données brutes de l'image ELF.
+    /// Returns the raw ELF image data.
     #[inline]
     pub fn raw_data(&self) -> &[u8] { self.data }
 
-    /// Retourne virt_base (pour calcul des offsets de relocation).
+    /// Returns virt_base (for computing relocation offsets).
     #[inline]
     pub fn virt_base(&self) -> u64 { self.virt_base }
 
-    /// Retourne virt_end (borne haute de l'image ELF pour validation des relocations).
+    /// Returns virt_end (upper bound of the ELF image for relocation validation).
     #[inline]
     pub fn virt_end(&self) -> u64 { self.virt_end }
 }
@@ -443,7 +443,7 @@ fn cstr_eq(raw: &[u8], expected: &[u8]) -> bool {
     i == expected.len()
 }
 
-// ─── Calcul bornes virtuelles ─────────────────────────────────────────────────
+// ─── Virtual Bounds Computation ──────────────────────────────────────────────
 
 fn compute_virt_bounds(
     header: &Elf64Header,
@@ -474,7 +474,7 @@ fn compute_virt_bounds(
     Ok((virt_base, virt_end))
 }
 
-// ─── Erreurs ──────────────────────────────────────────────────────────────────
+// ─── Errors ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum ElfError {

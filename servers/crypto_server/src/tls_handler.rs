@@ -1,4 +1,4 @@
-//! tls_handler.rs — Traitement des messages TLS (init, handshake, encrypt, decrypt, close)
+//! tls_handler.rs — TLS message handling (init, handshake, encrypt, decrypt, close)
 
 use crate::tls;
 use crate::wire::{
@@ -35,7 +35,7 @@ pub fn tls_handshake_reply(payload: &[u8], caller_principal: u64, reply: &mut Cr
 
     let caller_pid = caller_peer_pid(caller_principal);
 
-    // Compatibilité simple: un ClientHello brut peut être envoyé directement.
+    // Simple compatibility: a raw ClientHello can be sent directly.
     if payload[0] == 1 && payload.len() >= 67 {
         let (session_handle, server_hello) =
             tls::tls_handshake_respond(&payload[..67], caller_pid, caller_pid);

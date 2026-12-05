@@ -1,20 +1,20 @@
-//! kernel-signer — génération de clé + signature de l'ELF kernel Exo-OS.
+//! kernel-signer — key generation + signing for the Exo-OS kernel ELF.
 //!
-//! Sous-commandes :
+//! Subcommands:
 //!   keygen [--force] [--seed P] [--pubkey-rs P]
-//!       Génère une paire Ed25519. Privée → `.secrets/kernel_signing.seed`
-//!       (0600, gitignored). Publique → fichier Rust embarqué par le bootloader.
-//!       Refuse d'écraser une graine existante sans `--force`.
+//!       Generates an Ed25519 keypair. Private → `.secrets/kernel_signing.seed`
+//!       (0600, gitignored). Public → Rust file embedded by the bootloader.
+//!       Refuses to overwrite an existing seed without `--force`.
 //!   sign <kernel.elf> [--seed P]
-//!       Signe l'ELF (footer EXOSIG01 = Ed25519 sur SHA-512 du corps). Idempotent
-//!       (retire un footer existant avant de re-signer).
+//!       Signs the ELF (EXOSIG01 footer = Ed25519 over SHA-512 of the body). Idempotent
+//!       (strips any existing footer before re-signing).
 //!   verify <kernel.elf> [--seed P]
-//!       Vérifie l'ELF avec la clé dérivée de la graine. Code retour ≠ 0 si pas
-//!       `Verified` (utile en CI).
+//!       Verifies the ELF using the key derived from the seed. Exit code ≠ 0 if not
+//!       `Verified` (useful in CI).
 //!
-//! Tout passe par la crate PARTAGÉE `exo-verity` → le signataire et le
-//! vérificateur (bootloader) utilisent EXACTEMENT le même format et la même
-//! logique : pas de divergence possible.
+//! Everything goes through the SHARED `exo-verity` crate → the signer and
+//! verifier (bootloader) use the EXACT same format and logic: no divergence
+//! possible.
 
 use std::fs;
 use std::path::Path;
@@ -55,7 +55,7 @@ fn usage() {
     );
 }
 
-/// Récupère la valeur d'une option `--name value` dans `args`.
+/// Retrieves the value of a `--name value` option from `args`.
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == name)
@@ -67,7 +67,7 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-/// Premier argument positionnel (qui ne commence pas par `--` et n'est pas une valeur d'option).
+/// First positional argument (neither starting with `--` nor an option value).
 fn positional(args: &[String]) -> Option<&str> {
     let mut skip_next = false;
     for a in args {
@@ -76,7 +76,7 @@ fn positional(args: &[String]) -> Option<&str> {
             continue;
         }
         if a.starts_with("--") {
-            // les options de cet outil prennent toutes une valeur (sauf --force)
+            // all options in this tool take a value (except --force)
             if a != "--force" {
                 skip_next = true;
             }
@@ -103,8 +103,8 @@ fn cmd_keygen(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Génère une graine exploitable (boucle de sûreté — collision avec un vecteur
-    // de test est astronomiquement improbable, mais on garantit l'invariant).
+    // Generate a usable seed (safety loop — collision with a test vector
+    // is astronomically unlikely, yet we guarantee the invariant).
     let mut seed = [0u8; 32];
     loop {
         if let Err(e) = getrandom::getrandom(&mut seed) {
@@ -117,7 +117,7 @@ fn cmd_keygen(args: &[String]) -> i32 {
     }
     let pubkey = public_key_from_seed(&seed);
 
-    // Écrit la graine privée (création du dossier parent, perms 0600).
+    // Write the private seed (create parent directory, permissions 0600).
     if let Some(parent) = Path::new(seed_path).parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             eprintln!("création de '{}' impossible : {e}", parent.display());
@@ -130,7 +130,7 @@ fn cmd_keygen(args: &[String]) -> i32 {
     }
     restrict_permissions(seed_path);
 
-    // Écrit le fichier Rust de clé publique embarqué par le bootloader.
+    // Write the public key Rust file embedded by the bootloader.
     let rs = render_pubkey_rs(&pubkey);
     if let Err(e) = fs::write(pubkey_rs, rs) {
         eprintln!("écriture de la clé publique '{}' impossible : {e}", pubkey_rs);
@@ -188,7 +188,7 @@ fn cmd_sign(args: &[String]) -> i32 {
         }
     };
 
-    // Idempotence : retire un footer EXOSIG01 existant avant de re-signer.
+    // Idempotency: strip any existing EXOSIG01 footer before re-signing.
     let body = strip_existing_footer(&elf);
 
     match sign_image(body, &seed) {
@@ -288,5 +288,5 @@ fn restrict_permissions(path: &str) {
 
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &str) {
-    // Hôte non-Unix : pas de chmod POSIX. La protection repose sur .gitignore.
+    // Non-Unix host: no POSIX chmod. Protection relies on .gitignore.
 }

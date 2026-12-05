@@ -60,15 +60,15 @@ unsafe impl Sync for QueueCell {}
 static QUEUE: QueueCell = QueueCell(UnsafeCell::new(InputQueue::new()));
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
 
-// FIX-INPUT-MULTI (ANALYSE_SERVERS_EXOOS §R4) : l'ancienne implémentation
-// n'utilisait qu'un seul AtomicU64 SUBSCRIBER_ENDPOINT. Si tty_server et
-// exosh s'attachaient tous les deux, le second écrasait le premier silencieusement.
-// Multi-applications clavier (ex: futur Wayland) impossible.
+// FIX-INPUT-MULTI (ANALYSE_SERVERS_EXOOS §R4): the previous implementation
+// used only a single AtomicU64 SUBSCRIBER_ENDPOINT. If both tty_server and
+// exosh attached, the second one silently overwrote the first.
+// Multi-application keyboard sharing (e.g., future Wayland) was impossible.
 //
-// Correction : table statique de MAX_SUBSCRIBERS abonnés.
-// Chaque slot est un AtomicU64 (0 = slot vide).
-// INPUT_MSG_ATTACH enregistre dans le premier slot libre.
-// deliver_to_subscribers diffuse à tous les slots actifs.
+// Fix: static table of MAX_SUBSCRIBERS subscribers.
+// Each slot is an AtomicU64 (0 = empty slot).
+// INPUT_MSG_ATTACH registers into the first free slot.
+// deliver_to_subscribers broadcasts to all active slots.
 const MAX_SUBSCRIBERS: usize = 8;
 struct SubscriberTable {
     endpoints: [AtomicU64; MAX_SUBSCRIBERS],
@@ -92,13 +92,13 @@ impl SubscriberTable {
         if endpoint == 0 {
             return false;
         }
-        // 1. Vérifier si l'endpoint est déjà abonné pour éviter les doublons
+        // 1. Check whether the endpoint is already subscribed to avoid duplicates
         for slot in &self.endpoints {
             if slot.load(Ordering::Acquire) == endpoint {
                 return true;
             }
         }
-        // 2. Allouer le premier slot libre
+        // 2. Allocate the first free slot
         for slot in &self.endpoints {
             if slot.load(Ordering::Acquire) == 0 {
                 if slot.compare_exchange(0, endpoint, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -106,7 +106,7 @@ impl SubscriberTable {
                 }
             }
         }
-        false // table pleine
+        false // table full
     }
     fn detach(&self, endpoint: u64) {
         for slot in &self.endpoints {
@@ -179,8 +179,8 @@ impl SubscriberTable {
             if rc >= 0 {
                 delivered = true;
             } else if rc == syscall::ESRCH || rc == syscall::ENOENT || rc == syscall::EBADF {
-                // Détacher UNIQUEMENT si l'endpoint est mort (ESRCH / ENOENT / EBADF)
-                // Ne JAMAIS détacher sur tampon plein ou indisponibilité temporaire (EAGAIN, ENOBUFS)
+                // Detach ONLY if the endpoint is dead (ESRCH / ENOENT / EBADF)
+                // NEVER detach on buffer full or temporary unavailability (EAGAIN, ENOBUFS)
                 let _ = slot.compare_exchange(ep, 0, Ordering::AcqRel, Ordering::Acquire);
                 let _ = KBD_FOCUS_ENDPOINT.compare_exchange(ep, 0, Ordering::AcqRel, Ordering::Acquire);
             }
@@ -208,7 +208,7 @@ fn exit_failed() -> ! {
 }
 
 fn deliver_to_subscriber(event: syscall::InputEventWire, queue_depth: u32) -> bool {
-    // FIX-INPUT-MULTI: diffusion à tous les abonnés enregistrés.
+    // FIX-INPUT-MULTI: broadcast to all registered subscribers.
     SUBSCRIBERS.deliver_all(event, queue_depth)
 }
 

@@ -1,9 +1,9 @@
-//! exo-tty — Démon pilote TTY / discipline de ligne en espace utilisateur
+//! exo-tty — Userspace TTY driver / line discipline daemon
 //!
-//! Assure le pont IPC complet entre :
-//! - `input_server` (événements clavier bruts)
-//! - `tty_server` / descripteurs d'`exosh` (mode canonique / raw, bufferisation de ligne)
-//! - `fb_server` / console VGA (écho visuel à l'écran)
+//! Provides the full IPC bridge between:
+//! - `input_server` (raw keyboard events)
+//! - `tty_server` / `exosh` descriptors (canonical / raw mode, line buffering)
+//! - `fb_server` / VGA console (visual screen echo)
 
 #![no_std]
 #![no_main]
@@ -16,7 +16,7 @@ const SERVICE_NAME: &[u8] = b"tty_driver";
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // 1. Enregistrement du service auprès d'ipc_router
+    // 1. Register service with ipc_router
     let _ = unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
@@ -37,7 +37,7 @@ pub extern "C" fn _start() -> ! {
                 TTY_DRIVER_ENDPOINT,
                 msg_buf.as_mut_ptr() as u64,
                 msg_buf.len() as u64,
-                0, // Bloquant
+                0, // Blocking
             )
         };
 
@@ -53,7 +53,7 @@ pub extern "C" fn _start() -> ! {
             if let Some(event) = ldisc.input_byte(byte) {
                 match event {
                     LineEvent::Echo(ch) => {
-                        // Écho vers fb_server ou console VGA
+                        // Echo to fb_server or VGA console
                         send_echo(&[ch]);
                     }
                     LineEvent::Backspace => {
@@ -67,7 +67,7 @@ pub extern "C" fn _start() -> ! {
                         send_line_to_client(sender_pid, line);
                     }
                     LineEvent::Signal(Signal::Interrupt) => {
-                        // Signal SIGINT (2) envoyé au processus client (uniquement si applicatif > 19)
+                        // SIGINT (2) signal sent to client process (only if application PID > 19)
                         if sender_pid > 19 {
                             unsafe {
                                 let _ = syscall::syscall2(syscall::SYS_KILL, sender_pid as u64, 2);
@@ -85,7 +85,7 @@ fn send_echo(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    // Tenter l'envoi vers fb_server, fallback sur SYS_EXO_LOG / VGA
+    // Attempt send to fb_server, fallback to SYS_EXO_LOG / VGA
     let mut echo_packet = [0u8; syscall::IPC_ENVELOPE_SIZE];
     let len = bytes.len().min(syscall::IPC_INLINE_PAYLOAD_SIZE);
     echo_packet[syscall::IPC_HEADER_SIZE..syscall::IPC_HEADER_SIZE + len].copy_from_slice(&bytes[..len]);

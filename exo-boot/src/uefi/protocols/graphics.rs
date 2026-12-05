@@ -1,38 +1,37 @@
-//! graphics.rs — GOP (Graphics Output Protocol) — framebuffer UEFI.
+//! graphics.rs — GOP (Graphics Output Protocol) — UEFI framebuffer.
 //!
-//! Le GOP (GUID : 9042a9de-23dc-4a38-96fb-7aded080516a) fournit un accès
-//! direct au framebuffer linéaire de l'écran, indépendamment des drivers
-//! vidéo BIOS/VGA.
+//! GOP (GUID: 9042a9de-23dc-4a38-96fb-7aded080516a) provides direct access
+//! to the screen's linear framebuffer, independent of BIOS/VGA video drivers.
 //!
-//! Exo-boot utilise GOP pour :
-//!   - Afficher le logo et la barre de progression au démarrage
-//!   - Passer FramebufferInfo au kernel via BootInfo (kernel/tty l'utilise)
+//! Exo-boot uses GOP to:
+//!   - Display the logo and progress bar during boot
+//!   - Pass FramebufferInfo to the kernel via BootInfo (used by kernel/tty)
 //!
-//! RÈGLE BOOT-06 : L'adresse du framebuffer physique est dans BootInfo.
-//! Le kernel mappe ce framebuffer dans son espace virtuel au démarrage.
-//! Contrairement aux Boot Services, le framebuffer physique RESTE VALIDE
-//! après ExitBootServices.
+//! RULE BOOT-06: The physical framebuffer address is stored in BootInfo.
+//! The kernel maps this framebuffer into its virtual address space at startup.
+//! Unlike Boot Services, the physical framebuffer REMAINS VALID
+//! after ExitBootServices.
 
 use uefi::proto::console::gop::{GraphicsOutput, Mode, PixelFormat};
 use uefi::prelude::*;
 use crate::display::framebuffer::{Framebuffer, FramebufferFormat};
 
-// ─── Point d'entrée principal ─────────────────────────────────────────────────
+// ─── Main entry point ─────────────────────────────────────────────────────────
 
-/// Initialise le GOP et retourne une structure `Framebuffer` utilisable.
+/// Initializes GOP and returns a usable `Framebuffer` structure.
 ///
-/// Sélectionne automatiquement la résolution optimale parmi celles disponibles :
-///   - Préférence 1920×1080 (1080p) si disponible
-///   - Sinon : résolution maximale ≤ 4K (évite les FB > 64 MB)
-///   - Sinon : mode courant sans modification
+/// Automatically selects the optimal resolution among available modes:
+///   - Prefers 1920×1080 (1080p) if available
+///   - Otherwise: maximum resolution ≤ 4K (avoids framebuffers > 64 MB)
+///   - Otherwise: current mode unchanged
 ///
 /// # Errors
-/// - `GopError::ProtocolNotFound` : Aucun GOP disponible sur ce système.
-/// - `GopError::NoSuitableMode`   : GOP présent mais aucun mode utilisable.
+/// - `GopError::ProtocolNotFound`: No GOP available on this system.
+/// - `GopError::NoSuitableMode`  : GOP present but no usable mode found.
 pub fn init_gop(bt: &BootServices) -> Result<Framebuffer, GopError> {
     crate::uefi::exit::assert_boot_services_active("GOP init");
 
-    // Trouve le handle du GOP, puis ouvre le protocole en mode exclusif.
+    // Find the GOP handle, then open the protocol in exclusive mode.
     let gop_handle = bt
         .get_handle_for_protocol::<GraphicsOutput>()
         .map_err(|_| GopError::ProtocolNotFound)?;
@@ -43,14 +42,14 @@ pub fn init_gop(bt: &BootServices) -> Result<Framebuffer, GopError> {
 
     let gop: &mut GraphicsOutput = &mut *gop_scoped;
 
-    // ── Sélection du mode optimal ─────────────────────────────────────────────
+    // ── Select optimal mode ───────────────────────────────────────────────────
     let selected_mode = select_optimal_mode(gop, bt)?;
 
-    // ── Application du mode ───────────────────────────────────────────────────
+    // ── Apply mode ────────────────────────────────────────────────────────────
     gop.set_mode(&selected_mode)
         .map_err(|e| GopError::SetModeFailed { status: e.status() })?;
 
-    // ── Récupération des informations framebuffer ─────────────────────────────
+    // ── Retrieve framebuffer information ──────────────────────────────────────
     let current_mode  = gop.current_mode_info();
     let (width, height) = current_mode.resolution();
     let stride_pixels   = current_mode.stride();
@@ -72,9 +71,9 @@ pub fn init_gop(bt: &BootServices) -> Result<Framebuffer, GopError> {
     Ok(framebuffer)
 }
 
-// ─── Sélection du mode optimal ────────────────────────────────────────────────
+// ─── Optimal mode selection ───────────────────────────────────────────────────
 
-/// Sélectionne le mode GOP optimal selon les critères de préférence.
+/// Selects the optimal GOP mode according to preference criteria.
 fn select_optimal_mode(gop: &mut GraphicsOutput, bt: &BootServices) -> Result<Mode, GopError> {
     let mut best_mode:     Option<Mode>  = None;
     let mut best_score:    i64           = -1;
@@ -85,12 +84,12 @@ fn select_optimal_mode(gop: &mut GraphicsOutput, bt: &BootServices) -> Result<Mo
         let info = mode.info();
         let (w, h) = info.resolution();
 
-        // Exclure les modes avec PixelFormat::BltOnly (pas de framebuffer linéaire)
+        // Exclude modes with PixelFormat::BltOnly (no linear framebuffer)
         if info.pixel_format() == PixelFormat::BltOnly {
             continue;
         }
 
-        // Exclure les résolutions supérieures à 4K (framebuffer > 64MB non souhaitable)
+        // Exclude resolutions above 4K (framebuffer > 64 MB undesirable)
         if w > 3840 || h > 2160 {
             continue;
         }
@@ -111,35 +110,35 @@ fn select_optimal_mode(gop: &mut GraphicsOutput, bt: &BootServices) -> Result<Mo
     })
 }
 
-/// Calcule un score pour un mode GOP.
-/// Objectif : préférer 1920×1080, puis maximiser la résolution dans la limite 4K.
+/// Computes a score for a GOP mode.
+/// Goal: prefer 1920×1080, then maximize resolution within the 4K limit.
 fn score_mode(width: u32, height: u32) -> i64 {
-    // Bonus maximal pour exactement 1080p
+    // Maximum bonus for exact 1080p
     if width == 1920 && height == 1080 {
         return i64::MAX / 2;
     }
-    // Bonus pour 720p si 1080p absent
+    // Bonus for 720p if 1080p is unavailable
     if width == 1280 && height == 720 {
         return i64::MAX / 4;
     }
-    // Score général : pixels totaux (favorise les hautes résolutions)
+    // General score: total pixels (favors higher resolutions)
     (width as i64).saturating_mul(height as i64)
 }
 
-// ─── Conversion PixelFormat ────────────────────────────────────────────────────
+// ─── PixelFormat conversion ───────────────────────────────────────────────────
 
-/// Convertit un `PixelFormat` UEFI GOP en `FramebufferFormat` interne.
+/// Converts a UEFI GOP `PixelFormat` into an internal `FramebufferFormat`.
 fn pixel_format_to_exo(pf: PixelFormat) -> Result<FramebufferFormat, GopError> {
     match pf {
         PixelFormat::Rgb  => Ok(FramebufferFormat::Rgbx),
         PixelFormat::Bgr  => Ok(FramebufferFormat::Bgrx),
         PixelFormat::Bitmask => {
-            // Pixel Bitmask — exo-boot ne gère pas les formats custom
-            // (très rare sur matériel réel, courant sur certaines VMs)
+            // Pixel Bitmask — exo-boot does not handle custom formats
+            // (very rare on real hardware, common on some VMs)
             Err(GopError::UnsupportedPixelFormat { format: pf })
         }
         PixelFormat::BltOnly => {
-            // BltOnly signifie pas de framebuffer linéaire — ne devrait pas arriver ici
+            // BltOnly means no linear framebuffer — should not reach here
             Err(GopError::UnsupportedPixelFormat { format: pf })
         }
     }
@@ -147,16 +146,16 @@ fn pixel_format_to_exo(pf: PixelFormat) -> Result<FramebufferFormat, GopError> {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-/// Erreurs GOP.
+/// GOP errors.
 #[derive(Debug)]
 pub enum GopError {
-    /// GOP absent sur ce système (headless, pas d'affichage).
+    /// GOP absent on this system (headless, no display).
     ProtocolNotFound,
-    /// Aucun mode vidéo utilisable.
+    /// No usable video mode.
     NoSuitableMode { reason: &'static str },
-    /// Échec de l'application d'un mode vidéo.
+    /// Failed to apply a video mode.
     SetModeFailed { status: uefi::Status },
-    /// Format de pixels non supporté.
+    /// Unsupported pixel format.
     UnsupportedPixelFormat { format: PixelFormat },
 }
 

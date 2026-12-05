@@ -98,7 +98,7 @@ impl FilesApp {
         }
         cv.clip = prev_c;
 
-        // Action buttons: +Dossier, +Fichier, Vue, Tri
+        // Action buttons: +Folder, +File, View, Sort
         let mut qx = crumb_r.right() + 8;
         let sort_lbl = match self.sort_by {
             SortBy::Name => lang.pick("Tri:Nom", "Sort:Name"),

@@ -1,4 +1,4 @@
-//! verify.rs — Contexte et streaming de vérification Ed25519 en verify_strict
+//! verify.rs — Ed25519 verification context and streaming with verify_strict
 
 use ed25519_dalek::{Signature, VerifyingKey};
 
@@ -122,8 +122,8 @@ pub fn finalize_verify_context(ctx_handle: u32, owner_principal: u64) -> Option<
         .ok()
         .map(|vk| {
             let sig = Signature::from_bytes(&ctx.signature);
-            // FIX-DEEP-CRYPTO : verify_strict (PAS verify) — rejette les clés
-            // faibles (low-order) et la malléabilité de signature.
+            // FIX-DEEP-CRYPTO: verify_strict (NOT verify) — rejects weak
+            // (low-order) keys and signature malleability.
             vk.verify_strict(&ctx.message[..ctx.total_len as usize], &sig)
                 .is_ok()
         })

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
 tools/split_exo_shield.py
-Découpe modulaire de servers/exo_shield/src/main.rs (1 611 lignes) en :
+Modular split of servers/exo_shield/src/main.rs (1,611 lines) into:
   servers/exo_shield/src/server/
-    - protocol.rs     : Constantes IPC, structures ShieldRequest/ShieldReply, ticks, stats, helpers
-    - pipeline.rs     : HookPipelineResult, analyse comportementale, classification ML, confinement, process_security_hooks
-    - gate.rs         : Vérification des capabilities, extraction de tokens, audit IPC (authorize_request)
-    - handlers.rs     : Handlers des requêtes IPC (scan, event, quarantine, threat, policy, heartbeat, pmc) et dispatch
-    - feed.rs         : KShieldEvent, drain du feed de sécurité kernel (SYS_EXO_SHIELD_DRAIN)
-    - maintenance.rs  : Maintenance périodique sur timeout IPC (scan scheduler, auto-containment)
-    - mod.rs          : Façade réexportant les sous-modules
+    - protocol.rs     : IPC constants, ShieldRequest/ShieldReply structs, ticks, stats, helpers
+    - pipeline.rs     : HookPipelineResult, behavioral analysis, ML classification, containment, process_security_hooks
+    - gate.rs         : Capability verification, token extraction, IPC audit (authorize_request)
+    - handlers.rs     : IPC request handlers (scan, event, quarantine, threat, policy, heartbeat, pmc) and dispatch
+    - feed.rs         : KShieldEvent, kernel security feed drain (SYS_EXO_SHIELD_DRAIN)
+    - maintenance.rs  : Periodic maintenance on IPC timeout (scan scheduler, auto-containment)
+    - mod.rs          : Facade re-exporting submodules
   servers/exo_shield/src/main.rs
-    - Point d'entrée _start(), initialisation ordonnée des organes et boucle de réception IPC
+    - Entry point _start(), ordered subsystem initialization, and IPC receive loop
 """
 
 import os
@@ -69,7 +69,7 @@ use super::*;
 """
 
     # 1. PROTOCOL.RS : L39..L204
-    # Constantes, structures, helpers read_u32_le / read_u64_le
+    # Constants, structs, read_u32_le / read_u64_le helpers
     protocol_raw = slice_lines(39, 204)
     protocol_code = """#![allow(unused_imports, dead_code)]
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -121,7 +121,7 @@ use exo_syscall_abi as syscall;
         f.write(maintenance_code)
     print("Wrote maintenance.rs")
 
-    # 7. MOD.RS : Réexport
+    # 7. MOD.RS : Re-export
     mod_code = """//! # exo_shield::server — Sous-système serveur IPC et orchestration NGAV
 //!
 //! Organisation modulaire ségréguée :
@@ -150,7 +150,7 @@ pub use maintenance::*;
         f.write(mod_code)
     print("Wrote mod.rs")
 
-    # 8. MAIN.RS : Point d'entrée léger
+    # 8. MAIN.RS : Lightweight entry point
     main_code = """#![no_std]
 #![no_main]
 

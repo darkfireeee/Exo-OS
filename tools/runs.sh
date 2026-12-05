@@ -1,5 +1,5 @@
 #!/bin/bash
-# Probe S : pattern de scheduling APRÈS que ipc_router (pid2) ait tourné.
+# Probe S: scheduling pattern AFTER ipc_router (pid2) has run.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

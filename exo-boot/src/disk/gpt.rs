@@ -1,39 +1,39 @@
-//! disk/gpt.rs — Parsing GPT/MBR **réel** côté bootloader (chemin UEFI).
+//! disk/gpt.rs — **Real** GPT/MBR parsing on the bootloader side (UEFI path).
 //!
-//! Ce module comble le trou historique : avant, le bootloader n'avait AUCUN
-//! parseur de table de partitions (le kernel supposait un LBA codé en dur). Il
-//! réutilise désormais le **même** parseur que le kernel — la crate partagée
-//! `exo-partition` (équivalent de `redox-os/drivers/storage/partitionlib`) — via
-//! un adaptateur sur `EFI_BLOCK_IO_PROTOCOL`. Une seule source de vérité GPT/MBR
-//! pour tout Exo-OS (bootloader + kernel), donc zéro divergence possible.
+//! This module fills a historical gap: previously, the bootloader had NO
+//! partition table parser (the kernel assumed a hardcoded LBA). It now reuses
+//! the **same** parser as the kernel — the shared crate `exo-partition`
+//! (equivalent to `redox-os/drivers/storage/partitionlib`) — via an adapter on
+//! `EFI_BLOCK_IO_PROTOCOL`. A single source of truth for GPT/MBR across all of
+//! Exo-OS (bootloader + kernel), ensuring zero divergence.
 //!
 //! ## Usage
-//! Le chemin UEFI charge le kernel par le protocole fichier FAT de l'ESP (le
-//! firmware gère déjà le partitionnement pour CE besoin). Ce module sert à
-//! **localiser les partitions ExoFS (ROOT/DATA) par leur type-GUID** afin de
-//! transmettre leurs LBA au kernel (BootInfo) — le kernel n'a alors plus à
-//! deviner où se trouve son volume. Additif : si rien n'est trouvé, le boot
-//! continue normalement (le kernel re-scanne lui-même via `partition_scan`).
+//! The UEFI path loads the kernel via the ESP's FAT file protocol (the firmware
+//! already handles partitioning for THIS need). This module serves to **locate
+//! the ExoFS partitions (ROOT/DATA) by their type-GUID** in order to pass their
+//! LBAs to the kernel (BootInfo) — the kernel no longer needs to guess where its
+//! volume resides. Additive: if nothing is found, boot continues normally (the
+//! kernel re-scans itself via `partition_scan`).
 //!
-//! ## Sécurité
-//! Lecture seule (`GetProtocol`, jamais exclusif → pas de conflit avec le driver
-//! FAT du firmware). Toute erreur (pas de Block I/O, CRC invalide, pas d'ExoFS)
-//! est non fatale et traitée comme « disque non reconnu ».
+//! ## Safety
+//! Read-only (`GetProtocol`, never exclusive → no conflict with the firmware FAT
+//! driver). Any error (no Block I/O, invalid CRC, no ExoFS) is non-fatal and
+//! treated as "unrecognized disk".
 
 use uefi::prelude::*;
 use uefi::proto::media::block::BlockIO;
 use uefi::table::boot::{OpenProtocolAttributes, OpenProtocolParams, SearchType};
-use uefi::Identify; // apporte `BlockIO::GUID` (trait Identify) dans le scope
+use uefi::Identify; // brings `BlockIO::GUID` (Identify trait) into scope
 
-// Re-export du parseur partagé : le bootloader et le kernel manipulent EXACTEMENT
-// les mêmes structures GPT/MBR (Guid, PartitionType, scan, …).
+// Re-export of the shared parser: bootloader and kernel manipulate EXACTLY
+// the same GPT/MBR structures (Guid, PartitionType, scan, …).
 pub use exo_partition::guid::{PartitionType, GUID_ESP, GUID_EXOOS_DATA, GUID_EXOOS_ROOT};
 pub use exo_partition::{BlockReader, PartError, Partition, PartitionTable, Scheme};
 
-/// Nombre maximal de handles Block I/O qu'on inspecte (garde-fou).
+/// Maximum number of Block I/O handles to inspect (guardrail).
 const MAX_BLOCK_HANDLES: usize = 64;
 
-/// Adaptateur : expose un `EFI_BLOCK_IO_PROTOCOL` au parseur `exo-partition`.
+/// Adapter: exposes an `EFI_BLOCK_IO_PROTOCOL` to the `exo-partition` parser.
 pub struct BlockIoReader<'a> {
     io: &'a BlockIO,
     media_id: u32,
@@ -42,13 +42,13 @@ pub struct BlockIoReader<'a> {
 }
 
 impl<'a> BlockIoReader<'a> {
-    /// Construit l'adaptateur à partir d'un protocole Block I/O ouvert.
+    /// Builds the adapter from an open Block I/O protocol.
     pub fn new(io: &'a BlockIO) -> Self {
         let media = io.media();
         Self {
             media_id: media.media_id(),
             block_size: media.block_size() as usize,
-            // `last_block` est l'index du dernier LBA → +1 pour le nombre de blocs.
+            // `last_block` is the index of the last LBA → +1 for block count.
             num_blocks: media.last_block().saturating_add(1),
             io,
         }
@@ -69,7 +69,7 @@ impl<'a> BlockReader for BlockIoReader<'a> {
     }
 }
 
-/// Disposition ExoOS découverte sur le disque de boot (LBA absolus disque).
+/// ExoOS layout discovered on the boot disk (absolute disk LBAs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredLayout {
     pub esp_lba: Option<u64>,
@@ -100,17 +100,17 @@ impl DiscoveredLayout {
         out
     }
 
-    /// Vrai si une partition ExoFS ROOT a été localisée.
+    /// True if an ExoFS ROOT partition was located.
     pub fn has_exofs_root(&self) -> bool {
         self.root_lba.is_some()
     }
 }
 
-/// Scanne les disques physiques (Block I/O non-partition) et retourne la
-/// disposition ExoOS du **premier disque GPT contenant une partition ExoFS
-/// ROOT**. `None` si aucun (le boot continue alors normalement).
+/// Scans physical disks (non-partition Block I/O) and returns the ExoOS
+/// layout of the **first GPT disk containing an ExoFS ROOT partition**.
+/// `None` if none is found (boot then continues normally).
 ///
-/// Lecture seule, non exclusive → ne perturbe pas le driver FAT du firmware.
+/// Read-only, non-exclusive → does not disrupt the firmware FAT driver.
 pub fn scan_boot_disk(bt: &BootServices, image_handle: Handle) -> Option<DiscoveredLayout> {
     let handles = bt
         .locate_handle_buffer(SearchType::ByProtocol(&BlockIO::GUID))
@@ -120,9 +120,9 @@ pub fn scan_boot_disk(bt: &BootServices, image_handle: Handle) -> Option<Discove
         if i >= MAX_BLOCK_HANDLES {
             break;
         }
-        // Ouverture NON exclusive (GetProtocol) : inspection en lecture seule.
-        // SAFETY : on n'installe rien, on ne garde pas le protocole au-delà du
-        // scope, agent = image_handle (notre propre image).
+        // NON-exclusive open (GetProtocol): read-only inspection.
+        // SAFETY: we install nothing, do not retain the protocol beyond this
+        // scope, and agent = image_handle (our own image).
         let params = OpenProtocolParams {
             handle,
             agent: image_handle,
@@ -135,8 +135,8 @@ pub fn scan_boot_disk(bt: &BootServices, image_handle: Handle) -> Option<Discove
         };
 
         let media = bio.media();
-        // On ne scanne QUE les disques physiques entiers — pas les partitions
-        // logiques (où le GPT du disque n'est pas visible) ni les médias absents.
+        // We scan ONLY whole physical disks — not logical partitions
+        // (where the disk's GPT is not visible) nor absent media.
         if media.is_logical_partition() || !media.is_media_present() {
             continue;
         }

@@ -1,12 +1,12 @@
-//! exo-audio-drivers — Synthèse PCM purement entière (#![no_std], SRV-02)
+//! exo-audio-drivers — Pure integer PCM synthesis (#![no_std], SRV-02)
 //!
-//! Spécification conforme à `SPEC-AUDIO-STRATA.md` :
-//! - Format : PCM 44100 Hz, 16-bit signé, Stéréo (2 canaux L+R).
-//! - Aucune instruction flottante ni SIMD : arithmétique entière et table sinus 256 points.
+//! Specification compliant with `SPEC-AUDIO-STRATA.md`:
+//! - Format: PCM 44100 Hz, signed 16-bit, Stereo (2 channels L+R).
+//! - No floating-point or SIMD instructions: integer arithmetic and 256-point sine table.
 
 pub const SAMPLE_RATE: u32 = 44100;
 
-/// Table pré-calculée d'un cycle sinus complet (256 points, amplitude nominale 14000).
+/// Precomputed full sine cycle lookup table (256 points, nominal amplitude 14000).
 pub const SINE_TABLE_256: [i16; 256] = [
     0, 343, 686, 1029, 1372, 1713, 2054, 2393, 2731, 3067, 3401, 3733, 4063, 4391, 4716, 5038,
     5357, 5673, 5985, 6294, 6599, 6900, 7197, 7489, 7777, 8061, 8339, 8613, 8881, 9144, 9401, 9653,
@@ -29,16 +29,16 @@ pub const SINE_TABLE_256: [i16; 256] = [
     -1713, -1372, -1029, -686, -343,
 ];
 
-/// Échantillonne le sinus par interpolation entière directe (phase u32 : [0..2^32 - 1]).
+/// Samples the sine wave via direct integer interpolation (u32 phase: [0..2^32 - 1]).
 #[inline(always)]
 pub fn sample_sine(phase: u32) -> i16 {
     let idx = (phase >> 24) as usize;
     SINE_TABLE_256[idx & 0xFF]
 }
 
-/// Synthétise un son Beep (Terminal Bell) avec enveloppe anti-click (fade-in 5 ms, fade-out 20 ms).
+/// Synthesizes a Beep sound (Terminal Bell) with an anti-click envelope (5 ms fade-in, 20 ms fade-out).
 ///
-/// Retourne le nombre total d'échantillons `i16` écrits (frames × 2 canaux).
+/// Returns the total number of `i16` samples written (frames × 2 channels).
 pub fn synthesize_beep(freq_hz: u32, dur_ms: u32, out: &mut [i16]) -> usize {
     let n_frames = ((SAMPLE_RATE as u64 * dur_ms as u64) / 1000) as usize;
     let _total_samples = n_frames.saturating_mul(2);
@@ -58,7 +58,7 @@ pub fn synthesize_beep(freq_hz: u32, dur_ms: u32, out: &mut [i16]) -> usize {
         let raw = sample_sine(phase) as i32;
         phase = phase.wrapping_add(phase_step);
 
-        // Facteur d'enveloppe entière Q15 (0..32768)
+        // Q15 integer envelope factor (0..32768)
         let env_in = if i < fade_in_frames && fade_in_frames > 0 {
             ((i as u64 * 32768) / fade_in_frames as u64) as i32
         } else {
@@ -82,10 +82,10 @@ pub fn synthesize_beep(freq_hz: u32, dur_ms: u32, out: &mut [i16]) -> usize {
     frames * 2
 }
 
-/// Synthétise le carillon de démarrage (Boot Chime) :
-/// - G4 (392 Hz) pendant 200 ms (fade-in 10ms, fade-out 190ms)
-/// - Silence 50 ms
-/// - C5 (523 Hz) pendant 300 ms (fade-out quadratique)
+/// Synthesizes the boot chime:
+/// - G4 (392 Hz) for 200 ms (10ms fade-in, 190ms fade-out)
+/// - 50 ms silence
+/// - C5 (523 Hz) for 300 ms (quadratic fade-out)
 pub fn synthesize_boot_chime(out: &mut [i16]) -> usize {
     let g4_frames = ((SAMPLE_RATE as u64 * 200) / 1000) as usize; // 8820 frames
     let silence_frames = ((SAMPLE_RATE as u64 * 50) / 1000) as usize; // 2205 frames
@@ -132,7 +132,7 @@ pub fn synthesize_boot_chime(out: &mut [i16]) -> usize {
         cursor += 1;
     }
 
-    // 3. Note C5 (523 Hz, 300 ms avec fade-out quadratique)
+    // 3. Note C5 (523 Hz, 300 ms with quadratic fade-out)
     let c5_phase_step = (((523u64) << 32) / SAMPLE_RATE as u64) as u32;
     phase = 0;
     let c5_limit = (g4_frames + silence_frames + c5_frames).min(frames);
@@ -142,7 +142,7 @@ pub fn synthesize_boot_chime(out: &mut [i16]) -> usize {
         let raw = sample_sine(phase) as i32;
         phase = phase.wrapping_add(c5_phase_step);
 
-        // Fade-out quadratique en Q15 : env = 1.0 - (i/N)^2
+        // Quadratic fade-out in Q15: env = 1.0 - (i/N)^2
         // frac_q15 = (i * 32768) / N
         // env_q15 = 32768 - (frac_q15 * frac_q15 >> 15)
         let frac_q15 = if c5_count > 0 {
@@ -163,8 +163,8 @@ pub fn synthesize_boot_chime(out: &mut [i16]) -> usize {
     cursor * 2
 }
 
-/// Synthétise l'alerte de sécurité (Security Alert) :
-/// - 200 Hz pendant 1000 ms avec saturation harmonique contrôlée (soft clipping à 12000).
+/// Synthesizes the security alert:
+/// - 200 Hz for 1000 ms with controlled harmonic saturation (soft clipping at 12000).
 pub fn synthesize_security_alert(out: &mut [i16]) -> usize {
     let n_frames = ((SAMPLE_RATE as u64 * 1000) / 1000) as usize; // 44100 frames
     let max_frames = out.len() / 2;
@@ -177,7 +177,7 @@ pub fn synthesize_security_alert(out: &mut [i16]) -> usize {
         let raw = sample_sine(phase) as i32;
         phase = phase.wrapping_add(phase_step);
 
-        // Saturation légère : amplification x 1.4 puis clamp à 12000
+        // Mild saturation: 1.4x amplification then clamp to 12000
         let amplified = (raw * 14) / 10;
         let clamped = amplified.clamp(-12000, 12000) as i16;
 

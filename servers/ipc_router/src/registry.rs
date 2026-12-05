@@ -18,7 +18,7 @@ pub const fn fnv64a(name: &[u8]) -> u64 {
     h
 }
 
-/// Registre d'endpoints : max 64 services simultanés (FNV-64a).
+/// Endpoint registry: up to 64 concurrent services (FNV-64a).
 pub struct Registry {
     names: [u64; MAX_SERVICES],
     endpoints: [u32; MAX_SERVICES],
@@ -42,7 +42,7 @@ impl Registry {
         (self.count.load(Ordering::Acquire) as usize).min(MAX_SERVICES)
     }
 
-    /// Enregistre ou met à jour un endpoint de manière idempotente. Retourne `false` si la table est pleine.
+    /// Idempotently registers or updates an endpoint. Returns `false` if the table is full.
     pub fn register_hash(&mut self, h: u64, endpoint: u32) -> bool {
         let n = (self.count.load(Ordering::Relaxed) as usize).min(MAX_SERVICES);
         for i in 0..n {

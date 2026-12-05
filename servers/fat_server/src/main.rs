@@ -1,11 +1,11 @@
 #![no_std]
 #![no_main]
 
-// fat_server : Serveur Ring 1 pour systemes de fichiers FAT32
+// fat_server: Ring 1 server for FAT32 filesystems
 //
-// Execute le pilote FAT32 en espace utilisateur (#![no_std]),
-// ecoute sur l'endpoint IPC b"fat_server", et fournit les operations
-// de lecture/ecriture/exploration pour les disques FAT32 (ex: cles USB).
+// Runs the FAT32 driver in userspace (#![no_std]),
+// listens on IPC endpoint b"fat_server", and provides read/write/browsing
+// operations for FAT32 disks (e.g., USB drives).
 
 use core::panic::PanicInfo;
 use exo_syscall_abi as syscall;

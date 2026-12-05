@@ -1,10 +1,10 @@
-//! entry.rs — EFI_MAIN_ENTRY — signature UEFI obligatoire.
+//! entry.rs — EFI_MAIN_ENTRY — mandatory UEFI signature.
 //!
-//! Ce module documente et valide la signature de l'entrée EFI.
-//! Le point d'entrée réel `efi_main` est dans `src/main.rs` pour permettre
-//! la conditionnalité `#[cfg(feature = "uefi-boot")]`.
+//! This module documents and validates the EFI entry point signature.
+//! The actual `efi_main` entry point is in `src/main.rs` to allow
+//! `#[cfg(feature = "uefi-boot")]` conditional compilation.
 //!
-//! Spec UEFI 2.10 § 7.1 : EFI_IMAGE_ENTRY_POINT
+//! UEFI Spec 2.10 § 7.1: EFI_IMAGE_ENTRY_POINT
 //! ```c
 //! typedef EFI_STATUS (EFIAPI *EFI_IMAGE_ENTRY_POINT)(
 //!     IN EFI_HANDLE       ImageHandle,
@@ -12,38 +12,38 @@
 //! );
 //! ```
 //!
-//! Signature Rust équivalente avec le crate `uefi` :
+//! Equivalent Rust signature with the `uefi` crate:
 //! ```rust
 //! #[uefi::entry]
 //! fn efi_main(handle: Handle, mut st: SystemTable<Boot>) -> Status
 //! ```
 //!
-//! EXIGENCES UEFI POUR LE BOOTLOADER :
-//!   - L'image doit être PE32+ (x86_64-unknown-uefi produit ça automatiquement)
-//!   - Le subsystem doit être EFI_APPLICATION (10) ou EFI_BOOT_SERVICE_DRIVER (11)
-//!   - Le PE doit avoir une table de relocations (.reloc) — requis pour Secure Boot
-//!   - L'image doit être signée si Secure Boot est activé dans le firmware
+//! UEFI REQUIREMENTS FOR THE BOOTLOADER:
+//!   - Image must be PE32+ (x86_64-unknown-uefi produces this automatically)
+//!   - Subsystem must be EFI_APPLICATION (10) or EFI_BOOT_SERVICE_DRIVER (11)
+//!   - PE must have a relocation table (.reloc) — required for Secure Boot
+//!   - Image must be signed if Secure Boot is enabled in firmware
 
 use uefi::Handle;
 use uefi::table::{Boot, SystemTable};
 
-/// Valide les préconditions de l'entrée UEFI.
+/// Validates UEFI entry preconditions.
 ///
-/// Appelé en premier dans `efi_main()` pour vérifier que le contexte
-/// d'exécution est cohérent avec nos attentes.
+/// Called first in `efi_main()` to verify that the execution context
+/// matches our expectations.
 ///
-/// Retourne `Err` si une condition critique n'est pas remplie, avec un
-/// message explicatif. Des conditions non critiques produisent des warnings.
+/// Returns `Err` if a critical condition is not met, with an explanatory
+/// message. Non-critical conditions produce warnings.
 pub fn validate_uefi_entry_preconditions(
     _image_handle: Handle,
     st: &SystemTable<Boot>,
 ) -> Result<EntryDiagnostics, EntryError> {
     let mut diag = EntryDiagnostics::default();
 
-    // ── Vérification version UEFI ──────────────────────────────────────────────
+    // ── UEFI version check ────────────────────────────────────────────────────
     let revision = st.uefi_revision();
 
-    // On requiert UEFI 2.0 minimum pour GOP + RNG_PROTOCOL
+    // Require UEFI 2.0 minimum for GOP + RNG_PROTOCOL
     if revision.major() < 2 {
         return Err(EntryError::UefiVersionTooOld {
             found_major:    revision.major() as u32,
@@ -56,7 +56,7 @@ pub fn validate_uefi_entry_preconditions(
     diag.uefi_major = revision.major() as u32;
     diag.uefi_minor = revision.minor() as u32;
 
-    // UEFI 2.3+ : EFI_RNG_PROTOCOL disponible (entropie KASLR)
+    // UEFI 2.3+: EFI_RNG_PROTOCOL available (KASLR entropy)
     if revision.major() < 2 || (revision.major() == 2 && revision.minor() < 3) {
         diag.rng_protocol_available = false;
         diag.warnings.push(EntryWarning::RngProtocolMayBeUnavailable);
@@ -64,26 +64,26 @@ pub fn validate_uefi_entry_preconditions(
         diag.rng_protocol_available = true;
     }
 
-    // ── Vérification ConOut ────────────────────────────────────────────────────
-    // ConOut peut être null sur certains firmware headless — non bloquant.
-    // On peut toujours utiliser le framebuffer GOP directement.
-    // Simplement noter l'absence dans les diagnostics.
-    diag.conout_available = true; // uefi crate abstrait ce check
+    // ── ConOut check ──────────────────────────────────────────────────────────
+    // ConOut may be null on some headless firmware — non-blocking.
+    // We can always use the GOP framebuffer directly.
+    // Simply record the absence in diagnostics.
+    diag.conout_available = true; // uefi crate abstracts this check
 
-    // ── Vérification Secure Boot ──────────────────────────────────────────────
+    // ── Secure Boot check ─────────────────────────────────────────────────────
     let sb_status = crate::uefi::secure_boot::query_secure_boot_status(st);
     diag.secure_boot_enabled = sb_status.enabled;
     diag.secure_boot_setup_mode = sb_status.setup_mode;
 
     if sb_status.enabled && sb_status.setup_mode {
-        // Setup Mode + Secure Boot enabled = état incohérent
+        // Setup Mode + Secure Boot enabled = inconsistent state
         diag.warnings.push(EntryWarning::SecureBootSetupModeInconsistent);
     }
 
     Ok(diag)
 }
 
-/// Diagnostics collectés à l'entrée UEFI.
+/// Diagnostics collected at UEFI entry.
 #[derive(Default, Debug)]
 pub struct EntryDiagnostics {
     pub uefi_major:              u32,
@@ -95,21 +95,21 @@ pub struct EntryDiagnostics {
     pub warnings:                arrayvec::ArrayVec<EntryWarning, 8>,
 }
 
-/// Avertissements non bloquants détectés à l'entrée.
+/// Non-blocking warnings detected at entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryWarning {
-    /// EFI_RNG_PROTOCOL peut être indisponible sur ce firmware (UEFI < 2.3).
+    /// EFI_RNG_PROTOCOL may be unavailable on this firmware (UEFI < 2.3).
     RngProtocolMayBeUnavailable,
-    /// Secure Boot activé ET Setup Mode activé simultanément — état incohérent.
+    /// Both Secure Boot and Setup Mode enabled simultaneously — inconsistent state.
     SecureBootSetupModeInconsistent,
-    /// ConOut null — affichage uniquement via framebuffer GOP.
+    /// ConOut is null — display output via GOP framebuffer only.
     ConOutUnavailable,
 }
 
-/// Erreurs bloquantes à l'entrée UEFI.
+/// Fatal errors at UEFI entry.
 #[derive(Debug)]
 pub enum EntryError {
-    /// Version UEFI trop ancienne pour exo-boot.
+    /// UEFI version too old for exo-boot.
     UefiVersionTooOld {
         found_major:    u32,
         found_minor:    u32,

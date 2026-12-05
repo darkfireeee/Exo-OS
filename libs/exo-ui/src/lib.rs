@@ -1,14 +1,14 @@
 #![no_std]
-//! # `exo-ui` — Moteur d'interface graphique 2D d'ExoOS
+//! # `exo-ui` — ExoOS 2D Graphics UI Engine
 //!
-//! Pure-Rust (`#![no_std]` + `alloc`), zéro dépendance externe, conçu pour le
-//! repli logiciel comme pour les backends matériels (virtio-gpu / GPU natif) :
-//! - [`color`] : palettes neutres Clair/Sombre, accents harmonisés et transitions fluides.
-//! - [`canvas`] : primitives vectorielles anti-aliasées, flou, ombres et fonds harmonieux.
-//! - [`font`] : polices anti-aliasées 8 bits (`.exofont`) UTF-8.
-//! - [`charts`] : jauges radiales, courbes temporelles, barres SLA et radar 6 axes.
-//! - [`text_edit`] : presse-papiers global, sélection souris/clavier, `Ctrl+A/C/X/V/Z/Y`.
-//! - [`widgets`] : géométrie, contrôles natifs, états d'option et menus contextuels.
+//! Pure-Rust (`#![no_std]` + `alloc`), zero external dependencies, designed for both
+//! software fallback and hardware backends (virtio-gpu / native GPU):
+//! - [`color`]: Light/Dark neutral palettes, harmonized accents, and smooth transitions.
+//! - [`canvas`]: anti-aliased vector primitives, blur, shadows, and harmonious backgrounds.
+//! - [`font`]: 8-bit anti-aliased UTF-8 fonts (`.exofont`).
+//! - [`charts`]: radial gauges, time-series curves, SLA bars, and 6-axis radar.
+//! - [`text_edit`]: global clipboard, mouse/keyboard selection, `Ctrl+A/C/X/V/Z/Y`.
+//! - [`widgets`]: geometry, native controls, option states, and context menus.
 
 extern crate alloc;
 

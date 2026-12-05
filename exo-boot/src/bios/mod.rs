@@ -1,62 +1,62 @@
-//! bios/ — Chemin BIOS legacy pour exo-boot.
+//! bios/ — Legacy BIOS path for exo-boot.
 //!
-//! Ce module gère le démarrage sur machines sans UEFI (legacy BIOS, VMs legacy).
+//! This module handles booting on machines without UEFI (legacy BIOS, legacy VMs).
 //!
-//! Architecture du démarrage BIOS (voir aussi linker/bios.ld) :
+//! BIOS boot architecture (see also linker/bios.ld):
 //!
 //!   [BIOS]
 //!     └─→ MBR @ 0x7C00 (mbr.asm, 512 bytes, 16-bit real mode)
 //!           └─→ Stage 2 @ 0x1000 (stage2.asm, 32-bit → 64-bit)
-//!                 └─→ exoboot_main_bios() dans Rust (main.rs)
+//!                 └─→ exoboot_main_bios() in Rust (main.rs)
 //!
-//! Modules :
-//!   - `vga`  : Sortie texte VGA 80×25 (debug, affichage progression)
-//!   - `disk` : Lecture disque via BIOS INT 13h ext. (LBA 48-bit)
-//!   - `mbr`  : MBR 512 bytes (stage 1, assembleur pur)
-//!   - `stage2`: Stage 2 transitions real→protected→long mode
+//! Modules:
+//!   - `vga`  : 80×25 VGA text output (debug, progress display)
+//!   - `disk` : Disk reading via BIOS INT 13h ext. (48-bit LBA)
+//!   - `mbr`  : 512-byte MBR (stage 1, pure assembly)
+//!   - `stage2`: Stage 2 real→protected→long mode transitions
 
 pub mod disk;
 pub mod vga;
 
-// MBR et Stage2 sont des fichiers assembleur (mbr.asm, stage2.asm)
-// intégrés à la build via le processus de compilation assembleur.
-// Ils ne sont pas des modules Rust mais leur présence est documentée ici.
+// MBR and Stage2 are assembly files (mbr.asm, stage2.asm)
+// integrated into the build via the assembler compilation process.
+// They are not Rust modules, but their presence is documented here.
 
-// ─── Re-export des types fréquemment utilisés ─────────────────────────────────
+// ─── Re-export of frequently used types ───────────────────────────────────────
 pub use vga::{Color, VgaWriter};
 pub use disk::BiosDisk;
 
-// ─── Entropie BIOS ────────────────────────────────────────────────────────────
+// ─── BIOS Entropy ─────────────────────────────────────────────────────────────
 
-/// Collecte 64 octets d'entropie en mode BIOS.
+/// Collects 64 bytes of entropy in BIOS mode.
 ///
-/// Ordre de préférence :
-///   1. RDSEED (entropie hardware, disponible Haswell+/Excavator+)
-///   2. RDRAND (PRNG hardware, disponible Sandy Bridge+/Bulldozer+)
-///   3. TSC + diversification heuristique (fallback faible)
+/// Preference order:
+///   1. RDSEED (hardware entropy, available Haswell+/Excavator+)
+///   2. RDRAND (hardware PRNG, available Sandy Bridge+/Bulldozer+)
+///   3. TSC + heuristic diversification (weak fallback)
 ///
-/// AVERTISSEMENT : Le fallback TSC produit une entropie INSUFFISANTE
-/// pour KASLR efficace sur des adversaires contrôlant le timing de démarrage.
-/// Il est utilisé uniquement en dernier recours.
+/// WARNING: The TSC fallback produces INSUFFICIENT entropy
+/// for effective KASLR against adversaries controlling boot timing.
+/// It is used only as a last resort.
 pub fn collect_entropy_bios() -> [u8; 64] {
-    // Essaie RDSEED en premier (meilleure source d'entropie hardware)
+    // Try RDSEED first (best hardware entropy source)
     if let Some(buf) = collect_via_rdseed(64) {
         return buf;
     }
-    // Fallback RDRAND
+    // Fallback to RDRAND
     if let Some(buf) = collect_via_rdrand_bios(64) {
         return buf;
     }
-    // Dernier recours : TSC
+    // Last resort: TSC
     collect_via_tsc_bios(64)
 }
 
-/// Collecte l'entropie via RDSEED (True Random Number Generator x86).
+/// Collects entropy via RDSEED (x86 True Random Number Generator).
 ///
-/// RDSEED extrait directement depuis la source d'entropie hardware
-/// (contrairement à RDRAND qui est un CSPRNG seedé depuis la source HW).
+/// RDSEED extracts directly from the hardware entropy source
+/// (unlike RDRAND which is a CSPRNG seeded from the HW source).
 ///
-/// La disponibilité de RDSEED est vérifiée via CPUID.
+/// RDSEED availability is checked via CPUID.
 fn collect_via_rdseed(count: usize) -> Option<[u8; 64]> {
     if !cpu_has_rdseed() { return None; }
 
@@ -77,10 +77,10 @@ fn collect_via_rdseed(count: usize) -> Option<[u8; 64]> {
 }
 
 fn rdseed_u64() -> Option<u64> {
-    // RDSEED peut être "busy" — on réessaie jusqu'à 512 fois selon la doc Intel
+    // RDSEED may be "busy" — retry up to 512 times per Intel documentation
     for _ in 0..512 {
         let (val, carry): (u64, u8);
-        // SAFETY : RDSEED disponible si cpu_has_rdseed() == true.
+        // SAFETY: RDSEED is available if cpu_has_rdseed() == true.
         unsafe {
             core::arch::asm!(
                 "rdseed {val}",
@@ -99,8 +99,8 @@ fn rdseed_u64() -> Option<u64> {
 fn cpu_has_rdseed() -> bool {
     // CPUID Leaf 7, Sub-leaf 0, EBX[18] = RDSEED
     let ebx: u32;
-    // SAFETY : CPUID est toujours sûr en mode long x86_64.
-    // On doit passer par push/pop rbx car LLVM réserve ce registre.
+    // SAFETY: CPUID is always safe in x86_64 long mode.
+    // Must save/restore rbx via push/pop because LLVM reserves this register.
     unsafe {
         core::arch::asm!(
             "push rbx",
@@ -118,9 +118,9 @@ fn cpu_has_rdseed() -> bool {
 }
 
 fn collect_via_rdrand_bios(count: usize) -> Option<[u8; 64]> {
-    // Vérifie RDRAND via CPUID ECX[30]
+    // Check RDRAND via CPUID ECX[30]
     let ecx: u32;
-    // SAFETY : CPUID sûr.
+    // SAFETY: CPUID is safe.
     unsafe {
         core::arch::asm!(
             "push rbx",
@@ -140,7 +140,7 @@ fn collect_via_rdrand_bios(count: usize) -> Option<[u8; 64]> {
         let (mut val, mut carry): (u64, u8) = (0, 0);
         let mut ok = false;
         for _ in 0..10 {
-            // SAFETY : RDRAND disponible si CPUID ECX[30] = 1.
+            // SAFETY: RDRAND is available if CPUID ECX[30] = 1.
             unsafe {
                 core::arch::asm!(
                     "rdrand {0}",
@@ -166,9 +166,9 @@ fn collect_via_tsc_bios(count: usize) -> [u8; 64] {
     let mut offset = 0usize;
     for chunk_idx in 0..8usize {
         let tsc: u64;
-        // SAFETY : RDTSC disponible en mode long x86_64.
+        // SAFETY: RDTSC is available in x86_64 long mode.
         unsafe {
-            // cpuid(0) sérialise le pipeline avant rdtsc
+            // cpuid(0) serializes the pipeline before rdtsc
             core::arch::asm!(
                 "push rbx",
                 "cpuid",
@@ -195,7 +195,7 @@ fn collect_via_tsc_bios(count: usize) -> [u8; 64] {
         buf[offset..offset + to_copy].copy_from_slice(&bytes[..to_copy]);
         offset += to_copy;
         for _ in 0..(chunk_idx + 1) * 200 {
-            // SAFETY : pause sûre.
+            // SAFETY: pause is safe.
             unsafe { core::arch::asm!("pause", options(nomem, nostack)); }
         }
     }

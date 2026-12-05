@@ -5,7 +5,7 @@ const BOOT_PHASE_TIMEOUT_MS: u64 = 300_000;
 const READY_TIMEOUT_GRACE_MS: u64 = 5_000;
 const CLOCK_MONOTONIC: u64 = 1;
 
-/// Sealed boot-time BLAKE3 digest table for Strate 1 binaries (`PHX-03`).
+/// Sealed boot-time BLAKE3 digest table for Stratum 1 binaries (`PHX-03`).
 const PHX03_SLOTS: usize = 8;
 static PHX03_MANIFEST_LOCK: spin::Mutex<Phx03Manifest> = spin::Mutex::new(Phx03Manifest::empty());
 
@@ -213,11 +213,11 @@ fn wait_for_late_ipc_ready(service_name: &str, pid: u32) -> bool {
     })
 }
 
-/// Demande l'arrêt d'un service dont la readiness a expiré.
+/// Requests termination of a service whose readiness has timed out.
 ///
-/// Le PID reste supervisé tant que l'arrêt n'est pas réellement observable.
-/// Sans cette barrière, un endpoint enregistré tardivement peut coexister avec
-/// un respawn immédiat du même service.
+/// The PID remains supervised until termination is actually observable.
+/// Without this barrier, a late-registered endpoint could coexist with
+/// an immediate respawn of the same service.
 pub unsafe fn terminate_timed_out_pid(pid: u32) -> bool {
     let _ = syscall::syscall2(syscall::SYS_KILL, pid as u64, 9); // SIGKILL
     let mut wstatus = 0u32;
@@ -243,7 +243,7 @@ pub unsafe fn terminate_timed_out_pid(pid: u32) -> bool {
         service_poll_delay();
         waited = waited.saturating_add(POLL_INTERVAL_MS);
     }
-    true // S'assure que le service est marqué dead pour sortir de la boucle
+    true // Ensures the service is marked dead to exit the loop
 }
 
 #[inline]
@@ -256,14 +256,14 @@ fn should_quiet_console_after_ready(service_name: &str) -> bool {
     service_name == "tty_server" || owns_interactive_console(service_name)
 }
 
-/// Démarre un serveur Ring1 via vfork + execve.
+/// Starts a Ring1 server via vfork + execve.
 ///
-/// Le noyau implémente `vfork` comme un clone CoW séparé et bloque le parent
-/// jusqu'à la publication de `EXEC_DONE` par l'enfant.
-/// Contrat respecté : l'enfant ne fait que setpgid + execve (ou _exit) et ne
-/// retourne jamais de cette fonction.
+/// The kernel implements `vfork` as a separate CoW clone and blocks the parent
+/// until the child publishes `EXEC_DONE`.
+/// Contract upheld: the child only executes setpgid + execve (or _exit) and
+/// never returns from this function.
 ///
-/// Retourne le PID du fils, ou `0` si le lancement échoue.
+/// Returns the child PID, or `0` if launch fails.
 pub unsafe fn spawn_service(service_name: &str, bin_path: &[u8]) -> u32 {
     log::service_status(b"init: start ", service_name, b"\n");
     let child_pid = syscall::syscall0(syscall::SYS_VFORK);
@@ -274,9 +274,9 @@ pub unsafe fn spawn_service(service_name: &str, bin_path: &[u8]) -> u32 {
 
     if child_pid == 0 {
         let _ = syscall::syscall2(syscall::SYS_SETPGID, 0, 0);
-        // Les services Ring1 ne consomment pas argv/envp. Passer NULL évite
-        // une lecture de la pile utilisateur CoW héritée de PID 1 avant que
-        // execve() ne remplace l'espace d'adressage de l'enfant.
+        // Ring1 services do not consume argv/envp. Passing NULL avoids
+        // reading from the CoW user stack inherited from PID 1 before
+        // execve() replaces the child's address space.
         let rc = syscall::syscall3(
             syscall::SYS_EXECVE,
             bin_path.as_ptr() as u64,
@@ -300,11 +300,11 @@ pub unsafe fn spawn_service(service_name: &str, bin_path: &[u8]) -> u32 {
     child_pid as u32
 }
 
-/// Attend qu'un serveur soit prêt à participer à la chaîne IPC.
+/// Waits until a server is ready to participate in the IPC chain.
 ///
-/// La barrière de readiness est :
-/// 1. le processus existe toujours (`kill(pid, 0)`);
-/// 2. son endpoint IPC est bien visible dans le registre kernel.
+/// The readiness barrier is:
+/// 1. the process still exists (`kill(pid, 0)`);
+/// 2. its IPC endpoint is visible in the kernel registry.
 pub unsafe fn wait_for_ipc_ready(service_name: &str, pid: u32, timeout_ms: u64) -> bool {
     let start_ms = monotonic_ms();
     let mut waited_ms = 0u64;
@@ -413,11 +413,11 @@ fn note_graph_progress(last_progress_ms: &mut u64) {
     }
 }
 
-/// Démarre la chaîne Ring1 canonique V4 par vagues de dépendances.
+/// Starts the canonical V4 Ring1 chain in dependency waves.
 ///
-/// Tous les services dont les dépendances déjà prêtes sont satisfaites sont
-/// lancés ensemble. La readiness de la vague est ensuite pollée en groupe afin
-/// d'éviter de payer un timeout séquentiel par service.
+/// All services whose already-ready dependencies are satisfied are launched
+/// together. Wave readiness is then polled as a group to avoid paying a
+/// sequential timeout per service.
 pub unsafe fn boot_services(services: &[Service]) -> usize {
     let mut last_progress_ms = monotonic_ms();
     let mut ready_mask = 0u64;

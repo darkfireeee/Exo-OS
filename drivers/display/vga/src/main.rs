@@ -1,8 +1,8 @@
-//! exo-vga-text — Démon d'affichage texte VGA fallback en espace utilisateur
+//! exo-vga-text — User-space VGA fallback text display daemon
 //!
-//! Mappe la mémoire vidéo texte 80x25 standard (0xB8000) via SYS_MMIO_MAP
-//! et sert de console de secours (fallback) lorsque le GOP / Framebuffer haute
-//! résolution n'est pas actif.
+//! Maps standard 80x25 VGA text video memory (0xB8000) via SYS_MMIO_MAP
+//! and serves as a fallback console when the high-resolution GOP / Framebuffer
+//! is not active.
 
 #![no_std]
 #![no_main]
@@ -15,7 +15,7 @@ const SERVICE_NAME: &[u8] = b"vga_text";
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // 1. Mapper la région VGA texte 0xB8000 (1 page 4K)
+    // 1. Map the VGA text region 0xB8000 (1 4K page)
     let mapped = unsafe {
         syscall::syscall2(
             syscall::SYS_MMIO_MAP,
@@ -33,7 +33,7 @@ pub extern "C" fn _start() -> ! {
         vga.write_all(b"[Exo-OS VGA Text Console Ready]\n");
         vga.set_color(ColorCode::LIGHT_GREY_ON_BLACK);
 
-        // 2. Enregistrer l'endpoint IPC auprès d'ipc_router
+        // 2. Register the IPC endpoint with ipc_router
         let _ = unsafe {
             syscall::syscall3(
                 syscall::SYS_IPC_REGISTER,
@@ -43,7 +43,7 @@ pub extern "C" fn _start() -> ! {
             )
         };
 
-        // 3. Boucle d'écoute des requêtes texte de la console
+        // 3. Listen loop for console text requests
         let mut msg_buf = [0u8; syscall::IPC_ENVELOPE_SIZE];
         loop {
             let rc = unsafe {

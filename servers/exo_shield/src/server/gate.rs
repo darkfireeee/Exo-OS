@@ -39,8 +39,8 @@ pub fn authorize_request(req: &ShieldRequest) -> Result<(), ShieldReply> {
         &req.payload,
         |raw_bytes| {
             let token = syscall::ExoCapTokenWire { bytes: *raw_bytes };
-            // exo_cap_check exige target_pid == PID de l'appelant (nous-mêmes) :
-            // on passe donc notre PID runtime, pas une constante de convention.
+            // exo_cap_check requires target_pid == caller PID (ourselves):
+            // so pass our runtime PID, not a conventional constant.
             !token.is_empty()
                 && unsafe {
                     syscall::exo_cap_check(

@@ -1,18 +1,18 @@
 // drivers/fs/src/fat32/compat.rs
 //
-// FAT32 — Vérification compatibilité  (exo-os-driver-fs)
-// RÈGLE FS-FAT32-01 : Valider BPB + cluster_count.
-// RÈGLE FS-FAT32-03 : noexec forcé — jamais exécuter depuis FAT32.
+// FAT32 — Compatibility verification  (exo-os-driver-fs)
+// RULE FS-FAT32-01: Validate BPB + cluster_count.
+// RULE FS-FAT32-03: noexec enforced — never execute from FAT32.
 
 use crate::FsDriverError;
 use super::bpb::ParsedBpb;
 
-/// Options de montage FAT32.
-/// RÈGLE FS-FAT32-03 : `noexec` est toujours `true`, jamais débrayable.
+/// FAT32 mount options.
+/// RULE FS-FAT32-03: `noexec` is always `true`, never disableable.
 #[derive(Clone, Debug)]
 pub struct Fat32MountOptions {
     pub read_only: bool,
-    /// TOUJOURS true — RÈGLE FS-FAT32-03 (MS_NOEXEC immuable).
+    /// ALWAYS true — RULE FS-FAT32-03 (immutable MS_NOEXEC).
     pub noexec:    bool,
 }
 
@@ -22,7 +22,7 @@ impl Fat32MountOptions {
     }
 }
 
-/// Vérifie qu'un volume FAT32 est montable.
+/// Checks that a FAT32 volume is mountable.
 pub fn fat32_verify(bpb: &ParsedBpb, opts: &mut Fat32MountOptions) -> Result<(), FsDriverError> {
     if bpb.cluster_count < 65525 {
         return Err(FsDriverError::WrongFsType);
@@ -30,7 +30,7 @@ pub fn fat32_verify(bpb: &ParsedBpb, opts: &mut Fat32MountOptions) -> Result<(),
     if bpb.sec_per_cluster == 0 || bpb.num_fats == 0 {
         return Err(FsDriverError::InvalidParameter);
     }
-    // RÈGLE FS-FAT32-03 : noexec immuable.
+    // RULE FS-FAT32-03: immutable noexec.
     opts.noexec = true;
     Ok(())
 }

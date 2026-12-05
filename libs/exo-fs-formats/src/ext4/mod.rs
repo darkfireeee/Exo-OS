@@ -1,12 +1,12 @@
 // drivers/fs/src/ext4/mod.rs
 //
-// EXT4 CLASSIQUE — Point d'entrée  (exo-os-driver-fs)
+// CLASSIC EXT4 — Entry point  (exo-os-driver-fs)
 //
-// RÈGLES APPLIQUÉES :
-//   FS-EXT4-01 : Flags INCOMPAT inconnus → refus
-//   FS-EXT4-02 : Disque ext4plus → refus + message
-//   FS-EXT4-03 : Journal non propre → read-only
-//   FS-EXT4-04 : Zéro Blake3, zéro delayed alloc
+// APPLIED RULES:
+//   FS-EXT4-01: Unknown INCOMPAT flags → reject
+//   FS-EXT4-02: ext4plus disk → reject + message
+//   FS-EXT4-03: Dirty journal → read-only
+//   FS-EXT4-04: Zero Blake3, zero delayed alloc
 
 pub mod compat;
 pub mod superblock;

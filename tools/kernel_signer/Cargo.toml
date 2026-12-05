@@ -5,11 +5,11 @@ edition = "2021"
 license.workspace = true
 publish = false
 
-# Outil host de signature kernel Exo-OS. Génère la paire Ed25519 de signature
-# (privée → .secrets/, gitignorée ; publique → fichier Rust embarqué par le
-# bootloader) et signe l'ELF kernel (footer EXOSIG01) via la crate PARTAGÉE
-# exo-verity — donc le signataire et le vérificateur (bootloader) ne peuvent pas
-# diverger.
+# Host kernel signing tool for Exo-OS. Generates the Ed25519 signing keypair
+# (private → .secrets/, gitignored; public → Rust file embedded by the
+# bootloader) and signs the kernel ELF (EXOSIG01 footer) via the SHARED
+# exo-verity crate — so the signer and verifier (bootloader) cannot
+# diverge.
 
 [[bin]]
 name = "kernel-signer"

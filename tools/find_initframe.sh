@@ -1,7 +1,7 @@
 #!/bin/bash
-# #25 : lance QEMU pc jusqu'à un run qui atteint init (SEGV pid=1), puis dumpe
-# les <F25 ... cr3=> (cassures CoW pile user, avec cr3) + <25VF pcr3/ccr3> pour
-# identifier le frame de pile d'init (le <F25> dont cr3 == pcr3) = cible watchpoint.
+# #25: run QEMU pc until a run reaches init (SEGV pid=1), then dump
+# the <F25 ... cr3=> (user stack CoW breaks, with cr3) + <25VF pcr3/ccr3> to
+# identify init's stack frame (the <F25> where cr3 == pcr3) = watchpoint target.
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 N="${1:-8}"
 i=0

@@ -1,26 +1,26 @@
-//! # tls — TLS 1.3 minimal pour communication inter-serveurs Exo-OS
+//! # tls — Minimal TLS 1.3 for Exo-OS inter-server communication
 //!
-//! Implémentation minimale de TLS 1.3 pour les communications sécurisées
-//! entre les serveurs Ring 1. Utilise XChaCha20-BLAKE3 comme unique suite
-//! cryptographique (AES-GCM indisponible en no_std bare-metal).
+//! Minimal TLS 1.3 implementation for secure communications
+//! between Ring 1 servers. Uses XChaCha20-BLAKE3 as the sole cipher
+//! suite (AES-GCM unavailable in bare-metal no_std).
 //!
-//! ## Suite cryptographique
-//! - Échange de clés : X25519 ECDHE
-//! - Dérivation : HKDF-Blake3
-//! - Chiffrement : XChaCha20-BLAKE3 AEAD
-//! - Signature : Ed25519
+//! ## Cipher Suite
+//! - Key exchange: X25519 ECDHE
+//! - Derivation: HKDF-Blake3
+//! - Encryption: XChaCha20-BLAKE3 AEAD
+//! - Signature: Ed25519
 //!
 //! ## Limitations (v1)
-//! - Pas de re-négociation
-//! - Pas de 0-RTT
-//! - Pas de compression
-//! - Suite unique (pas de négociation)
+//! - No renegotiation
+//! - No 0-RTT
+//! - No compression
+//! - Single cipher suite (no negotiation)
 //!
-//! ## Sécurité
-//! - Forward secrecy via X25519 éphémère
-//! - Toutes les clés sont shreddées à la fermeture de session
-//! - Counter-based nonce (jamais de réutilisation)
-//! - Vérification de certificat via PKI
+//! ## Security
+//! - Forward secrecy via ephemeral X25519
+//! - All keys are shredded on session close
+//! - Counter-based nonce (never reused)
+//! - Certificate verification via PKI
 
 #![allow(dead_code)]
 
@@ -28,29 +28,29 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use x25519_dalek::{PublicKey, StaticSecret};
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Taille du random client/serveur.
+/// Size of the client/server random.
 const RANDOM_SIZE: usize = 32;
 
-/// Taille de la clé partagée X25519.
+/// Size of the X25519 shared secret.
 const SHARED_SECRET_SIZE: usize = 32;
 
-/// Taille de la clé de chiffrement.
+/// Size of the encryption key.
 const KEY_SIZE: usize = 32;
 
-/// Taille du IV (nonce de 12 octets pour le compteur).
+/// Size of the IV (12-byte nonce for the counter).
 const IV_SIZE: usize = 12;
 
-/// Nombre maximum de sessions simultanées.
+/// Maximum number of concurrent sessions.
 const MAX_SESSIONS: usize = 16;
 
-/// Taille maximale d'un enregistrement TLS.
+/// Maximum size of a TLS record.
 #[allow(dead_code)]
 const MAX_RECORD_SIZE: usize = 1024;
 const TLS_ROLE_SERVER: u32 = 1 << 0;
 
-// ── Lecture TSC et RDRAND ────────────────────────────────────────────────────
+// ── TSC and RDRAND reading ───────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -67,25 +67,25 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-/// Remplit `buf` avec de l'entropie cryptographique RÉELLE via le CSPRNG kernel
-/// (syscall `getrandom` → RNG durci RDSEED/RDRAND + conditionnement Blake3 +
-/// ChaCha20). Retourne `false` en cas d'échec — l'appelant DOIT alors abandonner
-/// (jamais de clé dérivée d'une source faible).
+/// Fills `buf` with REAL cryptographic entropy via the kernel CSPRNG
+/// (`getrandom` syscall → hardened RDSEED/RDRAND RNG + Blake3 conditioning +
+/// ChaCha20). Returns `false` on failure — the caller MUST abort
+/// (never derive a key from a weak source).
 ///
-/// FIX-SEC-2C-TLS : remplace l'ancien `rdrand_u64()` (lecture RDRAND SANS contrôle
-/// du CF → pouvait renvoyer 0/garbage) + LCG de génération de clé X25519 (clé de
-/// 256 bits réduite à ≤64 bits d'entropie, LCG inversible → forward secrecy nulle).
+/// FIX-SEC-2C-TLS: replaces the old `rdrand_u64()` (RDRAND read WITHOUT CF
+/// check → could return 0/garbage) + LCG X25519 key generation (256-bit key
+/// reduced to ≤64 bits of entropy, invertible LCG → zero forward secrecy).
 fn fill_random(buf: &mut [u8]) -> bool {
     crate::secure_random(buf)
 }
 
-// ── Suite cryptographique ────────────────────────────────────────────────────
+// ── Cipher suite ─────────────────────────────────────────────────────────────
 
-/// Suite cryptographique TLS 1.3 unique.
+/// Sole TLS 1.3 cipher suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum CipherSuite {
-    /// XChaCha20-BLAKE3 : 0xEx01 (valeur ExoOS personnalisée)
+    /// XChaCha20-BLAKE3: 0xEx01 (custom ExoOS value)
     XChaCha20Blake3 = 0xE701,
 }
 
@@ -98,21 +98,21 @@ impl CipherSuite {
     }
 }
 
-// ── État de la session TLS ───────────────────────────────────────────────────
+// ── TLS session state ──────────────────────────────────────────────────────
 
-/// État d'une session TLS 1.3.
+/// State of a TLS 1.3 session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TlsState {
-    /// Session fermée / non initialisée.
+    /// Session closed / uninitialized.
     Closed = 0,
-    /// Handshake en cours (ClientHello envoyé).
+    /// Handshake in progress (ClientHello sent).
     HandshakePending = 1,
-    /// Échange de clés en cours (ServerHello reçu/envoyé).
+    /// Key exchange in progress (ServerHello received/sent).
     KeyExchange = 2,
-    /// Session établie et vérifiée.
+    /// Session established and verified.
     Verified = 3,
-    /// Session en erreur.
+    /// Session in error state.
     Error = 4,
 }
 
@@ -129,9 +129,9 @@ impl TlsState {
     }
 }
 
-// ── Types d'enregistrement TLS ───────────────────────────────────────────────
+// ── TLS record types ───────────────────────────────────────────────────────
 
-/// Types d'enregistrement TLS 1.3.
+/// TLS 1.3 record types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ContentType {
@@ -152,49 +152,49 @@ impl ContentType {
     }
 }
 
-// ── Session TLS ──────────────────────────────────────────────────────────────
+// ── TLS session ──────────────────────────────────────────────────────────────
 
-/// Session TLS 1.3 complète.
+/// Complete TLS 1.3 session.
 #[repr(C)]
 pub struct TlsSession {
-    /// État actuel de la session.
+    /// Current session state.
     pub state: u8,
-    /// Suite cryptographique négociée.
+    /// Negotiated cipher suite.
     pub cipher_suite: u16,
-    /// Random du client (32 octets).
+    /// Client random (32 bytes).
     pub client_random: [u8; RANDOM_SIZE],
-    /// Random du serveur (32 octets).
+    /// Server random (32 bytes).
     pub server_random: [u8; RANDOM_SIZE],
-    /// Secret partagé X25519 (32 octets).
+    /// X25519 shared secret (32 bytes).
     pub shared_secret: [u8; SHARED_SECRET_SIZE],
-    /// Hash du handshake (32 octets, cumulatif).
+    /// Handshake hash (32 bytes, cumulative).
     pub handshake_hash: [u8; 32],
-    /// Clé de chiffrement client→serveur.
+    /// Client→server encryption key.
     pub client_write_key: [u8; KEY_SIZE],
-    /// Clé de chiffrement serveur→client.
+    /// Server→client encryption key.
     pub server_write_key: [u8; KEY_SIZE],
-    /// IV client (12 octets).
+    /// Client IV (12 bytes).
     pub client_write_iv: [u8; IV_SIZE],
-    /// IV serveur (12 octets).
+    /// Server IV (12 bytes).
     pub server_write_iv: [u8; IV_SIZE],
-    /// Compteur de records envoyés.
+    /// Counter of sent records.
     pub send_counter: AtomicU64,
-    /// Compteur de records reçus.
+    /// Counter of received records.
     pub recv_counter: AtomicU64,
-    /// PID du propriétaire de la session (0 = non assigné).
+    /// Owner PID of the session (0 = unassigned).
     pub owner_pid: u32,
-    /// PID du pair (0 = non connecté).
+    /// Peer PID (0 = not connected).
     pub peer_pid: u32,
-    /// Handle de la clé dans le keystore (0 = pas de clé).
+    /// Key handle in the keystore (0 = no key).
     pub key_handle: u32,
-    /// TSC de la dernière activité.
+    /// TSC of last activity.
     pub last_activity_tsc: AtomicU64,
-    /// Flags de session.
+    /// Session flags.
     pub flags: u32,
 }
 
 impl TlsSession {
-    /// Crée une session vide (état Closed).
+    /// Creates an empty session (Closed state).
     pub const fn new() -> Self {
         Self {
             state: TlsState::Closed as u8,
@@ -217,12 +217,12 @@ impl TlsSession {
         }
     }
 
-    /// Retourne true si la session est dans l'état Verified.
+    /// Returns true if the session is in the Verified state.
     pub fn is_active(&self) -> bool {
         self.state == TlsState::Verified as u8
     }
 
-    /// Shred toutes les clés de la session.
+    /// Shreds all session keys.
     fn shred_keys(&mut self) {
         for b in self.shared_secret.iter_mut() {
             unsafe { core::ptr::write_volatile(b, 0) };
@@ -249,9 +249,9 @@ impl TlsSession {
     }
 }
 
-// ── Pool de sessions ─────────────────────────────────────────────────────────
+// ── Session pool ─────────────────────────────────────────────────────────────
 
-/// Pool de sessions TLS statique.
+/// Static TLS session pool.
 static SESSION_POOL: spin::Mutex<[TlsSession; MAX_SESSIONS]> = spin::Mutex::new([
     TlsSession::new(),
     TlsSession::new(),
@@ -273,9 +273,9 @@ static SESSION_POOL: spin::Mutex<[TlsSession; MAX_SESSIONS]> = spin::Mutex::new(
 
 static ACTIVE_SESSION_COUNT: AtomicU32 = AtomicU32::new(0);
 
-// ── Dérivation BLAKE3 keyed ──────────────────────────────────────────────────
+// ── Keyed BLAKE3 derivation ──────────────────────────────────────────────────
 
-/// Dérivation de clé extensible basée sur BLAKE3 keyed hashing.
+/// Extensible key derivation based on BLAKE3 keyed hashing.
 fn hkdf_expand(secret: &[u8], label: &[u8], context: &[u8], output: &mut [u8]) {
     let salt = [0u8; 32];
     let prk = blake3::keyed_hash(&salt, secret);
@@ -287,8 +287,8 @@ fn hkdf_expand(secret: &[u8], label: &[u8], context: &[u8], output: &mut [u8]) {
     reader.fill(output);
 }
 
-/// Dérive les clés de trafic à partir du secret partagé.
-/// TLS 1.3 key schedule :
+/// Derives traffic keys from the shared secret.
+/// TLS 1.3 key schedule:
 ///   derived_secret = HKDF-Expand(shared_secret, "derived", HashLen)
 ///   client_write_key = HKDF-Expand(derived_secret, "c ws", key_len)
 ///   server_write_key = HKDF-Expand(derived_secret, "s ws", key_len)
@@ -297,7 +297,7 @@ fn hkdf_expand(secret: &[u8], label: &[u8], context: &[u8], output: &mut [u8]) {
 fn derive_traffic_keys(session: &mut TlsSession) {
     let mut derived_secret = [0u8; 32];
 
-    // Dérivation intermédiaire
+    // Intermediate derivation
     let mut full_context = [0u8; 64];
     full_context[..32].copy_from_slice(&session.client_random);
     full_context[32..64].copy_from_slice(&session.server_random);
@@ -309,7 +309,7 @@ fn derive_traffic_keys(session: &mut TlsSession) {
         &mut derived_secret,
     );
 
-    // Dérivation des clés
+    // Key derivation
     hkdf_expand(
         &derived_secret,
         b"c ws",
@@ -323,7 +323,7 @@ fn derive_traffic_keys(session: &mut TlsSession) {
         &mut session.server_write_key,
     );
 
-    // Dérivation des IVs
+    // IV derivation
     let mut client_iv_buf = [0u8; IV_SIZE];
     let mut server_iv_buf = [0u8; IV_SIZE];
     hkdf_expand(&derived_secret, b"c wi", &full_context, &mut client_iv_buf);
@@ -331,7 +331,7 @@ fn derive_traffic_keys(session: &mut TlsSession) {
     session.client_write_iv.copy_from_slice(&client_iv_buf);
     session.server_write_iv.copy_from_slice(&server_iv_buf);
 
-    // Shred le secret intermédiaire
+    // Shred the intermediate secret
     for b in derived_secret.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
     }
@@ -339,10 +339,10 @@ fn derive_traffic_keys(session: &mut TlsSession) {
 
 // ── X25519 ───────────────────────────────────────────────────────────────────
 
-/// Échange de clés X25519 via x25519-dalek.
+/// X25519 key exchange via x25519-dalek.
 ///
-/// Retourne `None` si le secret partagé est tout-à-zéro (point à l'infini / RFC 7748 §6),
-/// indiquant une clé publique invalide ou un twist attack.
+/// Returns `None` if the shared secret is all-zeros (point at infinity / RFC 7748 §6),
+/// indicating an invalid public key or a twist attack.
 fn x25519_dh(private_key: &[u8; 32], public_key: &[u8; 32]) -> Option<[u8; 32]> {
     let secret = StaticSecret::from(*private_key);
     let public = PublicKey::from(*public_key);
@@ -356,11 +356,11 @@ fn x25519_dh(private_key: &[u8; 32], public_key: &[u8; 32]) -> Option<[u8; 32]> 
     }
 }
 
-/// Génère une paire de clés X25519 éphémère à partir du CSPRNG kernel.
+/// Generates an ephemeral X25519 key pair from the kernel CSPRNG.
 ///
-/// Retourne `None` si l'entropie n'a pas pu être obtenue — l'appelant DOIT
-/// abandonner le handshake (jamais de clé éphémère faible). Le clamping X25519
-/// est appliqué par `StaticSecret::from` (x25519-dalek).
+/// Returns `None` if entropy could not be obtained — the caller MUST
+/// abort the handshake (never use a weak ephemeral key). X25519 clamping
+/// is applied by `StaticSecret::from` (x25519-dalek).
 fn generate_x25519_keypair() -> Option<([u8; 32], [u8; 32])> {
     let mut private = [0u8; 32];
     if !fill_random(&mut private) {
@@ -371,24 +371,24 @@ fn generate_x25519_keypair() -> Option<([u8; 32], [u8; 32])> {
     Some((private, public))
 }
 
-// ── API publique ─────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Initie un handshake TLS 1.3 (côté client).
+/// Initiates a TLS 1.3 handshake (client side).
 ///
-/// ## Paramètres
-/// - `owner_pid` : PID du propriétaire créant la session
-/// - `peer_pid` : PID du pair visé
+/// ## Parameters
+/// - `owner_pid`: PID of the owner creating the session
+/// - `peer_pid`: PID of the target peer
 ///
-/// ## Retour
-/// - `session_handle` : identifiant de session (non-zéro si succès)
-/// - `client_hello` : message ClientHello à envoyer au serveur
+/// ## Return
+/// - `session_handle`: session identifier (non-zero on success)
+/// - `client_hello`: ClientHello message to send to the server
 ///
-/// ## Format ClientHello (simplifié)
+/// ## ClientHello Format (simplified)
 /// `msg_type=1 || suite[2] || client_random[32] || client_public_key[32]`
 pub fn tls_handshake_initiate(owner_pid: u32, peer_pid: u32) -> (u32, [u8; 67]) {
     let mut hello = [0u8; 67];
 
-    // Allouer une session
+    // Allocate a session
     let mut pool = SESSION_POOL.lock();
     let mut session_handle = 0u32;
 
@@ -396,9 +396,9 @@ pub fn tls_handshake_initiate(owner_pid: u32, peer_pid: u32) -> (u32, [u8; 67]) 
         if session.state == TlsState::Closed as u8 {
             session_handle = (idx + 1) as u32;
 
-            // client_random + paire X25519 éphémère via le CSPRNG kernel.
-            // Échec d'entropie → abandon (la session reste Closed, handle = 0 ;
-            // ACTIVE_SESSION_COUNT pas encore incrémenté à ce point).
+            // client_random + ephemeral X25519 key pair via the kernel CSPRNG.
+            // Entropy failure → abort (session stays Closed, handle = 0;
+            // ACTIVE_SESSION_COUNT not yet incremented at this point).
             if !fill_random(&mut session.client_random) {
                 return (0, hello);
             }
@@ -407,11 +407,11 @@ pub fn tls_handshake_initiate(owner_pid: u32, peer_pid: u32) -> (u32, [u8; 67]) 
                 None => return (0, hello),
             };
 
-            // Stocker la clé privée temporairement dans server_random (sera écrasé)
-            // Note : en production, ceci sera dans un slot sécurisé du keystore
+            // Temporarily store the private key in server_random (will be overwritten)
+            // Note: in production, this will live in a secure keystore slot
             session.server_random[..32].copy_from_slice(&private_key);
 
-            // Construire le ClientHello
+            // Build the ClientHello
             hello[0] = 1; // msg_type = ClientHello
             hello[1..3].copy_from_slice(&(CipherSuite::XChaCha20Blake3 as u16).to_le_bytes());
             hello[3..35].copy_from_slice(&session.client_random);
@@ -435,13 +435,13 @@ pub fn tls_handshake_initiate(owner_pid: u32, peer_pid: u32) -> (u32, [u8; 67]) 
     (session_handle, hello)
 }
 
-/// Traite un ServerHello et complète le handshake (côté client).
+/// Processes a ServerHello and completes the handshake (client side).
 ///
-/// ## Format ServerHello (simplifié)
+/// ## ServerHello Format (simplified)
 /// `msg_type=2 || suite[2] || server_random[32] || server_public_key[32]`
 ///
-/// ## Retour
-/// - `true` si le handshake est complété avec succès
+/// ## Return
+/// - `true` if the handshake completed successfully
 pub fn tls_handshake_complete_client(
     session_handle: u32,
     caller_pid: u32,
@@ -467,38 +467,38 @@ pub fn tls_handshake_complete_client(
         return false;
     }
 
-    // Récupérer notre clé privée avant d'écraser le stockage temporaire par
-    // le vrai server_random reçu.
+    // Retrieve our private key before overwriting the temporary storage with
+    // the actual received server_random.
     let mut private_key: [u8; 32] = {
         let mut pk = [0u8; 32];
         pk.copy_from_slice(&session.server_random[..32]);
         pk
     };
 
-    // Vérifier le msg_type
+    // Check msg_type
     if server_hello[0] != 2 {
         session.state = TlsState::Error as u8;
         return false;
     }
 
-    // Vérifier la suite
+    // Check cipher suite
     let suite = u16::from_le_bytes([server_hello[1], server_hello[2]]);
     if suite != CipherSuite::XChaCha20Blake3 as u16 {
         session.state = TlsState::Error as u8;
         return false;
     }
 
-    // Extraire server_random
+    // Extract server_random
     session.server_random.copy_from_slice(&server_hello[3..35]);
 
-    // Extraire la clé publique du serveur
+    // Extract the server's public key
     let server_public: [u8; 32] = {
         let mut pk = [0u8; 32];
         pk.copy_from_slice(&server_hello[35..67]);
         pk
     };
 
-    // Calculer le secret partagé (rejet point tout-à-zéro RFC 7748 §6)
+    // Compute the shared secret (reject all-zeros point per RFC 7748 §6)
     let shared = match x25519_dh(&private_key, &server_public) {
         Some(s) => s,
         None => {
@@ -516,10 +516,10 @@ pub fn tls_handshake_complete_client(
     }
     core::sync::atomic::fence(Ordering::SeqCst);
 
-    // Dériver les clés de trafic
+    // Derive traffic keys
     derive_traffic_keys(session);
 
-    // Mettre à jour l'état
+    // Update state
     session.state = TlsState::Verified as u8;
     session.recv_counter.store(1, Ordering::Release);
     session
@@ -529,11 +529,11 @@ pub fn tls_handshake_complete_client(
     true
 }
 
-/// Traite un ClientHello et répond avec un ServerHello (côté serveur).
+/// Processes a ClientHello and responds with a ServerHello (server side).
 ///
-/// ## Retour
-/// - `session_handle` : identifiant de session (non-zéro si succès)
-/// - `server_hello` : message ServerHello à renvoyer au client
+/// ## Return
+/// - `session_handle`: session identifier (non-zero on success)
+/// - `server_hello`: ServerHello message to send back to the client
 pub fn tls_handshake_respond(
     client_hello: &[u8],
     owner_pid: u32,
@@ -546,31 +546,31 @@ pub fn tls_handshake_respond(
         return (0, server_hello);
     }
 
-    // Vérifier la suite
+    // Check cipher suite
     let suite = u16::from_le_bytes([client_hello[1], client_hello[2]]);
     if suite != CipherSuite::XChaCha20Blake3 as u16 {
         return (0, server_hello);
     }
 
-    // Allouer une session
+    // Allocate a session
     let mut pool = SESSION_POOL.lock();
 
     for (idx, session) in pool.iter_mut().enumerate() {
         if session.state == TlsState::Closed as u8 {
             session_handle = (idx + 1) as u32;
 
-            // Copier le client_random
+            // Copy client_random
             session.client_random.copy_from_slice(&client_hello[3..35]);
 
-            // Extraire la clé publique du client
+            // Extract the client's public key
             let client_public: [u8; 32] = {
                 let mut pk = [0u8; 32];
                 pk.copy_from_slice(&client_hello[35..67]);
                 pk
             };
 
-            // server_random + paire X25519 éphémère via le CSPRNG kernel.
-            // Échec d'entropie → abandon (session reste Closed, handle = 0).
+            // server_random + ephemeral X25519 key pair via the kernel CSPRNG.
+            // Entropy failure → abort (session stays Closed, handle = 0).
             if !fill_random(&mut session.server_random) {
                 return (0, server_hello);
             }
@@ -579,7 +579,7 @@ pub fn tls_handshake_respond(
                 None => return (0, server_hello),
             };
 
-            // Calculer le secret partagé (rejet point neutre)
+            // Compute the shared secret (reject neutral point)
             let shared = match x25519_dh(&private_key, &client_public) {
                 Some(s) => s,
                 None => {
@@ -596,10 +596,10 @@ pub fn tls_handshake_respond(
             }
             core::sync::atomic::fence(Ordering::SeqCst);
 
-            // Dériver les clés de trafic
+            // Derive traffic keys
             derive_traffic_keys(session);
 
-            // Construire le ServerHello
+            // Build the ServerHello
             server_hello[0] = 2; // msg_type = ServerHello
             server_hello[1..3]
                 .copy_from_slice(&(CipherSuite::XChaCha20Blake3 as u16).to_le_bytes());
@@ -625,7 +625,7 @@ pub fn tls_handshake_respond(
     (session_handle, server_hello)
 }
 
-/// Chiffre un enregistrement d'application TLS.
+/// Encrypts a TLS application record.
 ///
 /// ## Format
 /// `content_type[1] || counter[8] || encrypted_payload[N] || tag[32]`
@@ -653,7 +653,7 @@ pub fn tls_encrypt_record(
     } else {
         session.client_write_key
     };
-    drop(pool); // Libérer le lock avant l'opération lourde
+    drop(pool); // Release the lock before the heavy operation
 
     if output.len() < 24 + data.len() + crate::xchacha20::TAG_SIZE {
         return false;
@@ -668,7 +668,7 @@ pub fn tls_encrypt_record(
     true
 }
 
-/// Déchiffre un enregistrement d'application TLS.
+/// Decrypts a TLS application record.
 pub fn tls_decrypt_record(
     session_handle: u32,
     caller_pid: u32,
@@ -703,8 +703,8 @@ pub fn tls_decrypt_record(
     crate::xchacha20::xchacha20_open(&key, &nonce, &input[24..], &aad, plaintext) != 0
 }
 
-/// Ferme une session TLS de manière sécurisée.
-/// Toutes les clés sont shreddées, la session est remise à Closed.
+/// Securely closes a TLS session.
+/// All keys are shredded and the session is reset to Closed.
 pub fn tls_close(session_handle: u32, caller_pid: u32) -> bool {
     if session_handle == 0 || session_handle as usize > MAX_SESSIONS {
         return false;
@@ -722,10 +722,10 @@ pub fn tls_close(session_handle: u32, caller_pid: u32) -> bool {
         return false;
     }
 
-    // Shredder toutes les clés
+    // Shred all keys
     session.shred_keys();
 
-    // Réinitialiser la session
+    // Reset the session
     session.state = TlsState::Closed as u8;
     session.owner_pid = 0;
     session.peer_pid = 0;
@@ -738,18 +738,18 @@ pub fn tls_close(session_handle: u32, caller_pid: u32) -> bool {
     true
 }
 
-/// Vérifie le certificat d'un pair via la PKI.
+/// Verifies a peer certificate via the PKI.
 pub fn tls_verify_certificate(cert: &crate::pki::Certificate) -> bool {
     crate::pki::pki_init();
     crate::pki::verify_certificate(cert)
 }
 
-/// Retourne le nombre de sessions actives.
+/// Returns the number of active sessions.
 pub fn active_session_count() -> u32 {
     ACTIVE_SESSION_COUNT.load(Ordering::Relaxed)
 }
 
-/// Retourne l'état d'une session.
+/// Returns the state of a session.
 pub fn session_state(session_handle: u32) -> Option<TlsState> {
     if session_handle == 0 || session_handle as usize > MAX_SESSIONS {
         return None;
@@ -759,11 +759,11 @@ pub fn session_state(session_handle: u32) -> Option<TlsState> {
     TlsState::from_u8(pool[idx].state)
 }
 
-/// Nettoie les sessions expirées (timeout = 60 secondes).
-/// Retourne le nombre de sessions fermées.
+/// Cleans up expired sessions (timeout = 60 seconds).
+/// Returns the number of closed sessions.
 pub fn cleanup_expired_sessions() -> u32 {
     let now = read_tsc();
-    let timeout_tsc: u64 = 180_000_000_000; // ~60 secondes à 3 GHz
+    let timeout_tsc: u64 = 180_000_000_000; // ~60 seconds at 3 GHz
     let mut closed = 0u32;
 
     let mut pool = SESSION_POOL.lock();
@@ -791,7 +791,7 @@ pub fn cleanup_expired_sessions() -> u32 {
     closed
 }
 
-/// Initialise le module TLS.
+/// Initializes the TLS module.
 pub fn tls_init() {
     let mut pool = SESSION_POOL.lock();
     for session in pool.iter_mut() {

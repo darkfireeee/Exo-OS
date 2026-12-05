@@ -1,7 +1,7 @@
-//! checksum.rs — Calcul de checksums réseau logiciels et drapeaux d'offload
+//! checksum.rs — Software network checksum computation and offload flags
 //!
-//! Conforme RFC 1071, RFC 793 (TCP), RFC 768 (UDP).
-//! Règle SRV-02 : arithmétique entière pure (u32/u16) sans flottant ni SIMD.
+//! Compliant with RFC 1071, RFC 793 (TCP), RFC 768 (UDP).
+//! RULE SRV-02: pure integer arithmetic (u32/u16) with no floating-point or SIMD.
 
 pub const VIRTIO_NET_F_CSUM: u64 = 1 << 0;
 pub const VIRTIO_NET_F_GUEST_CSUM: u64 = 1 << 1;
@@ -11,7 +11,7 @@ pub const NET_CSUM_OFFLOAD_TCP: u32 = 1 << 0;
 pub const NET_CSUM_OFFLOAD_UDP: u32 = 1 << 1;
 pub const NET_CSUM_OFFLOAD_IP: u32 = 1 << 2;
 
-/// Somme RFC 1071 sur un slice d'octets avec accumulation 16-bit
+/// RFC 1071 checksum over a byte slice using 16-bit accumulation
 pub fn rfc1071_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut chunks = data.chunks_exact(2);
@@ -33,7 +33,7 @@ pub fn rfc1071_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// Calcule la somme du pseudo-header IPv4 pour TCP ou UDP
+/// Computes the IPv4 pseudo-header sum for TCP or UDP
 pub fn ipv4_pseudo_header_sum(src_ip: &[u8; 4], dst_ip: &[u8; 4], protocol: u8, length: u16) -> u32 {
     let mut sum: u32 = 0;
 
@@ -52,7 +52,7 @@ pub fn ipv4_pseudo_header_sum(src_ip: &[u8; 4], dst_ip: &[u8; 4], protocol: u8, 
     sum
 }
 
-/// Calcule le checksum TCP complet (pseudo-header + payload TCP)
+/// Computes the complete TCP checksum (pseudo-header + TCP payload)
 pub fn tcp_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_segment: &[u8]) -> u16 {
     let mut sum = ipv4_pseudo_header_sum(src_ip, dst_ip, 6, tcp_segment.len() as u16);
 
@@ -74,7 +74,7 @@ pub fn tcp_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_segment: &[u8]) -> u
     !(sum as u16)
 }
 
-/// Calcule le checksum UDP complet (pseudo-header + datagramme UDP)
+/// Computes the complete UDP checksum (pseudo-header + UDP datagram)
 pub fn udp_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], udp_datagram: &[u8]) -> u16 {
     let mut sum = ipv4_pseudo_header_sum(src_ip, dst_ip, 17, udp_datagram.len() as u16);
 
@@ -94,7 +94,7 @@ pub fn udp_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], udp_datagram: &[u8]) -> 
     }
 
     let csum = !(sum as u16);
-    // En UDP, si le checksum calculé vaut 0, on transmet 0xFFFF (0 signifie pas de checksum)
+    // In UDP, if the computed checksum is 0, transmit 0xFFFF (0 means no checksum)
     if csum == 0 {
         0xffff
     } else {

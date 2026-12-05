@@ -171,7 +171,7 @@ pub fn compute_threat_score(
     let rec_c = recency.min(1000);
 
     // Weighted sum with overflow-safe arithmetic
-    // FIX-SHIELD-SCORE-01 : ordre correct (c * w) / 1000 pour éviter la division à 0
+    // FIX-SHIELD-SCORE-01: correct order (c * w) / 1000 to avoid truncating to 0
     fn weighted(c: u32, w: u32) -> u32 {
         ((c as u64 * w as u64) / 1000) as u32
     }

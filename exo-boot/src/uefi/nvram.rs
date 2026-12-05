@@ -1,13 +1,13 @@
-//! uefi/nvram.rs — Gestion des variables NVRAM UEFI (BootXXXX et BootOrder).
+//! uefi/nvram.rs — UEFI NVRAM variable management (BootXXXX and BootOrder).
 //!
-//! Permet au bootloader Exo-OS d'enregistrer son entrée de boot UEFI
-//! ("ExoOS v0.2.0 — Strata") dans la NVRAM du firmware et d'ajuster BootOrder
-//! si nécessaire.
+//! Allows the Exo-OS bootloader to register its UEFI boot entry
+//! ("ExoOS v0.2.0 — Strata") in firmware NVRAM and adjust BootOrder
+//! if necessary.
 //!
-//! RÈGLES ARCHITECTURALES :
-//! - Fail-safe : toute erreur NVRAM (accès restreint, firmware en lecture seule)
-//!   est silencieusement ignorée ou loggée en avertissement non bloquant.
-//! - Non-destructif : ne supprime jamais les entrées existantes d'autres OS.
+//! ARCHITECTURAL RULES:
+//! - Fail-safe: any NVRAM error (restricted access, read-only firmware)
+//!   is silently ignored or logged as a non-blocking warning.
+//! - Non-destructive: never deletes existing entries of other OSes.
 
 use alloc::vec::Vec;
 use uefi::cstr16;
@@ -16,18 +16,18 @@ use uefi::table::{Boot, SystemTable};
 
 pub const LOAD_OPTION_ACTIVE: u32 = 0x0000_0001;
 
-/// Enregistre ou met à jour l'entrée de boot NVRAM pour Exo-OS.
+/// Registers or updates the NVRAM boot entry for Exo-OS.
 ///
-/// Crée l'entrée `Boot0001` (ou premier ID libre) pointant vers `\EFI\EXOOS\BOOTX64.EFI`
-/// et l'insère en tête de `BootOrder` si elle n'est pas déjà présente.
+/// Creates the `Boot0001` entry (or first free ID) pointing to `\EFI\EXOOS\BOOTX64.EFI`
+/// and prepends it to `BootOrder` if not already present.
 pub fn register_boot_entry(st: &SystemTable<Boot>) {
     let rt = st.runtime_services();
 
-    // 1. Déterminer un index de boot (ex: Boot0001)
+    // 1. Determine a boot index (e.g., Boot0001)
     let boot_index: u16 = 0x0001;
     let var_name = cstr16!("Boot0001");
 
-    // Description UTF-16 terminée par 0
+    // Null-terminated UTF-16 description
     let desc: &[u16] = &[
         'E' as u16, 'x' as u16, 'o' as u16, 'O' as u16, 'S' as u16,
         ' ' as u16, 'v' as u16, '0' as u16, '.' as u16, '2' as u16, '.' as u16, '0' as u16,
@@ -36,7 +36,7 @@ pub fn register_boot_entry(st: &SystemTable<Boot>) {
         0,
     ];
 
-    // Chemin du fichier en UTF-16
+    // File path in UTF-16
     let path_str: &[u16] = &[
         '\\' as u16, 'E' as u16, 'F' as u16, 'I' as u16,
         '\\' as u16, 'E' as u16, 'X' as u16, 'O' as u16, 'O' as u16, 'S' as u16,
@@ -44,8 +44,8 @@ pub fn register_boot_entry(st: &SystemTable<Boot>) {
         0,
     ];
 
-    // Construit le Device Path pour un File Path Node (Type 0x04, SubType 0x04)
-    // Longueur = 4 octets d'en-tête + taille de path_str en octets (avec le 0)
+    // Build the Device Path for a File Path Node (Type 0x04, SubType 0x04)
+    // Length = 4-byte header + byte size of path_str (including null terminator)
     let file_path_len = (path_str.len() * 2) as u16;
     let node_length = 4u16 + file_path_len;
     let mut file_path_node = Vec::new();
@@ -60,7 +60,7 @@ pub fn register_boot_entry(st: &SystemTable<Boot>) {
 
     let file_path_list_length = file_path_node.len() as u16;
 
-    // Structure EFI_LOAD_OPTION
+    // EFI_LOAD_OPTION structure
     let mut payload = Vec::new();
     payload.extend_from_slice(&LOAD_OPTION_ACTIVE.to_le_bytes());
     payload.extend_from_slice(&file_path_list_length.to_le_bytes());
@@ -73,10 +73,10 @@ pub fn register_boot_entry(st: &SystemTable<Boot>) {
         | VariableAttributes::BOOTSERVICE_ACCESS
         | VariableAttributes::RUNTIME_ACCESS;
 
-    // Enregistrer Boot0001
+    // Register Boot0001
     let _ = rt.set_variable(var_name, &VariableVendor::GLOBAL_VARIABLE, attrs, &payload);
 
-    // 2. Mettre à jour BootOrder
+    // 2. Update BootOrder
     let mut order_buf = [0u8; 128];
     let order_var = cstr16!("BootOrder");
     if let Ok((data, _)) = rt.get_variable(order_var, &VariableVendor::GLOBAL_VARIABLE, &mut order_buf) {
@@ -106,7 +106,7 @@ pub fn register_boot_entry(st: &SystemTable<Boot>) {
             );
         }
     } else {
-        // Pas de BootOrder trouvé : créer un BootOrder avec notre entrée
+        // No BootOrder found: create a BootOrder with our entry
         let new_order_bytes = boot_index.to_le_bytes();
         let _ = rt.set_variable(
             order_var,

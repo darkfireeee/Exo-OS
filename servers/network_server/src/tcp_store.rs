@@ -48,7 +48,7 @@ const _: () = assert!(core::mem::size_of::<TcpSocketState>() == TCP_SOCKET_STATE
 
 struct TcpStateSlots(UnsafeCell<[TcpSocketState; MAX_SOCKETS]>);
 
-// SAFETY: network_server manipule l'état Phoenix sous son mutex global.
+// SAFETY: network_server manipulates Phoenix state under its global mutex.
 unsafe impl Sync for TcpStateSlots {}
 
 static TCP_STATE_SLOTS: TcpStateSlots =
@@ -80,7 +80,7 @@ impl TcpStateStore {
         if slot >= MAX_SOCKETS {
             return false;
         }
-        // SAFETY: le serveur réseau sérialise l'accès au store pendant le drain.
+        // SAFETY: the network server serializes store access during drain.
         unsafe {
             (*TCP_STATE_SLOTS.0.get())[slot] = state;
         }
@@ -95,7 +95,7 @@ impl TcpStateStore {
         if slot >= MAX_SOCKETS || !self.occupied[slot] {
             return None;
         }
-        // SAFETY: la lecture est sérialisée par le même mutex du service.
+        // SAFETY: reads are serialized by the same service mutex.
         Some(unsafe { (*TCP_STATE_SLOTS.0.get())[slot] })
     }
 }

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-verify_patch_fcacb38d.py — Vérification du patch ExoOS commit fcacb38d
+verify_patch_fcacb38d.py — Verification of ExoOS patch commit fcacb38d
 =======================================================================
-Vérifie que toutes les corrections ont été appliquées correctement.
+Verifies that all fixes have been properly applied.
 
 Usage:
     python3 tools/verify_patch_fcacb38d.py [--repo-root /path/to/Exo-OS]
 
-Retourne 0 si tous les checks passent, 1 sinon.
+Returns 0 if all checks pass, 1 otherwise.
 """
 
 import re
@@ -16,7 +16,7 @@ import os
 import argparse
 from pathlib import Path
 
-# ─── Couleurs console ───────────────────────────────────────────────────────
+# ─── Console colors ─────────────────────────────────────────────────────────
 RED   = "\033[1;31m"
 GREEN = "\033[1;32m"
 YELL  = "\033[1;33m"
@@ -53,7 +53,7 @@ def run_check(label: str, condition: bool, detail: str = "") -> None:
     results.append(check(label, condition, detail))
 
 
-# ─── Vérifications ──────────────────────────────────────────────────────────
+# ─── Checks ─────────────────────────────────────────────────────────────────
 
 def check_router(root: Path) -> None:
     print(f"\n{BLUE}=== FIX-ROUTER-01 : syscall 302 → SYS_IPC_SEND ==={RESET}")
@@ -95,7 +95,7 @@ def check_security_gate(root: Path) -> None:
         "IPC_INLINE_PAYLOAD_SIZE" in src,
         "MAX_INLINE_PAYLOAD ne pointe pas vers IPC_INLINE_PAYLOAD_SIZE"
     )
-    # Valeur numérique attendue : vérification cohérence via syscall_abi
+    # Expected numeric value: consistency check via syscall_abi
     abi_src = read(root / "servers/syscall_abi/src/lib.rs")
     if abi_src:
         match = re.search(r"IPC_INLINE_PAYLOAD_SIZE:\s*usize\s*=\s*(\d+)", abi_src)
@@ -116,7 +116,7 @@ def check_exocordon(root: Path) -> None:
     print(f"\n{BLUE}=== FIX-EXOCORDON-01 : DAG étendu + nouveaux ServiceId ==={RESET}")
     src = read(root / "servers/ipc_router/src/exocordon.rs")
 
-    # ServiceIds ajoutés
+    # Added ServiceIds
     for sid, name in [(11, "Input"), (12, "Tty"), (13, "Fb"), (14, "Exosh"), (15, "Ps2")]:
         run_check(
             f"ServiceId::{name} = {sid} présent",
@@ -124,7 +124,7 @@ def check_exocordon(root: Path) -> None:
             f"ServiceId::{name} absent de l'enum"
         )
 
-    # Mappings dans service_id_of()
+    # Mappings in service_id_of()
     for pid, name in [(11, "Input"), (12, "Tty"), (13, "Fb"), (14, "Exosh"), (15, "Ps2")]:
         run_check(
             f"service_id_of({pid}) → ServiceId::{name}",
@@ -132,7 +132,7 @@ def check_exocordon(root: Path) -> None:
             f"Mapping PID {pid} → {name} absent de service_id_of()"
         )
 
-    # Arêtes critiques du pipeline d'affichage
+    # Critical edges of the display pipeline
     for src_sid, dst_sid in [("Input", "Tty"), ("Tty", "Fb"), ("Exosh", "Tty"),
                                ("ExoShield", "Tty"), ("IpcBroker", "ExoShield")]:
         run_check(
@@ -141,7 +141,7 @@ def check_exocordon(root: Path) -> None:
             f"Arête {src_sid}→{dst_sid} absente du DAG"
         )
 
-    # L'ancien DAG avait 5 arêtes — le nouveau doit en avoir plus
+    # The old DAG had 5 edges — the new one must have more
     edge_count = src.count("AuthEdge::new(")
     run_check(
         f"DAG contient ≥ 20 arêtes (actuel: {edge_count})",
@@ -149,7 +149,7 @@ def check_exocordon(root: Path) -> None:
         f"DAG contient seulement {edge_count} arêtes, minimum 20 attendu"
     )
 
-    # Invariant : ExoShield = 10
+    # Invariant: ExoShield = 10
     run_check(
         "Invariant ExoShield = 10 préservé",
         "ExoShield as u8 == 10" in src,
@@ -172,7 +172,7 @@ def check_shield_pid(root: Path) -> None:
         "EXO_SHIELD_PID n'est pas à 10"
     )
 
-    # Vérification cohérence avec main.rs exo_shield
+    # Consistency check with exo_shield main.rs
     shield_main = read(root / "servers/exo_shield/src/main.rs")
     if shield_main:
         match = re.search(r"EXO_SHIELD_ENDPOINT[^=]*=\s*(\d+)", shield_main)
@@ -255,7 +255,7 @@ def check_ipc_constants(root: Path) -> None:
         "IPC_MAX_PROCESSES ne re-exporte pas arch::constants::MAX_PROCESSES"
     )
 
-    # Cohérence : MAX_PROCESSES dans arch/constants.rs
+    # Consistency: MAX_PROCESSES in arch/constants.rs
     arch_src = read(root / "kernel/src/arch/constants.rs")
     if arch_src:
         match = re.search(r"MAX_PROCESSES:\s*usize\s*=\s*([\d_]+)", arch_src)
@@ -306,7 +306,7 @@ def check_no_regressions(root: Path) -> None:
     """Vérifications de non-régression : invariants critiques qui ne doivent pas changer."""
     print(f"\n{BLUE}=== NON-RÉGRESSION : invariants critiques ==={RESET}")
 
-    # service_table.rs — exo_shield dans les deps d'exosh
+    # service_table.rs — exo_shield in exosh deps
     st_src = read(root / "servers/init_server/src/service_table.rs")
     run_check(
         "DEPS_EXOSH contient exo_shield (ordre boot Strata)",
@@ -314,7 +314,7 @@ def check_no_regressions(root: Path) -> None:
         "exo_shield absent de DEPS_EXOSH — régression de l'ordre boot"
     )
 
-    # map_page_unflushed — assert! dur
+    # map_page_unflushed — hard assert!
     mem_src = read(root / "kernel/src/memory/virtual/address_space/user.rs")
     run_check(
         "map_page_unflushed utilise assert! (pas debug_assert!)",
@@ -330,7 +330,7 @@ def check_no_regressions(root: Path) -> None:
         "L'assertion SSR bitmask 256-core a disparu"
     )
 
-    # ipc_router/lib.rs — exo_syscall_abi disponible
+    # ipc_router/lib.rs — exo_syscall_abi available
     lib_toml = read(root / "servers/ipc_router/Cargo.toml")
     run_check(
         "exo-syscall-abi dans les dépendances de ipc_router",
@@ -343,7 +343,7 @@ def check_syscall_numbers(root: Path) -> None:
     """Détecte les numéros de syscall hardcodés dans les serveurs Ring1."""
     print(f"\n{BLUE}=== AUDIT : numéros de syscall hardcodés dans les serveurs ==={RESET}")
 
-    # Numéros connus qui ne doivent pas apparaître en dur
+    # Known numbers that must not be hardcoded
     forbidden = {
         300: "SYS_EXO_IPC_SEND",
         301: "SYS_EXO_IPC_RECV",
@@ -358,7 +358,7 @@ def check_syscall_numbers(root: Path) -> None:
     for rs_file in servers_dir.rglob("*.rs"):
         content = rs_file.read_text(encoding="utf-8", errors="ignore")
         for num, name in forbidden.items():
-            # Cherche le numéro comme argument de syscall (précédé par ( ou ,)
+            # Look for the number as a syscall argument (preceded by ( or ,)
             pattern = rf'syscall\w*\s*\(\s*{num}\b'
             if re.search(pattern, content):
                 violations.append((str(rs_file.relative_to(root)), num, name))
@@ -381,7 +381,7 @@ def check_syscall_numbers(root: Path) -> None:
 def check_exocordon_lib_rs(root: Path) -> None:
     """Vérifie que lib.rs exporte bien exo_syscall_abi pour security_gate."""
     print(f"\n{BLUE}=== DÉPENDANCE : exo_syscall_abi accessible depuis security_gate ==={RESET}")
-    # security_gate est dans la lib crate, qui partage les deps du crate
+    # security_gate is in the lib crate, which shares the crate's deps
     lib_toml = read(root / "servers/ipc_router/Cargo.toml")
     run_check(
         "exo-syscall-abi dans [dependencies] de ipc_router",

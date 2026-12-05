@@ -1,20 +1,21 @@
 #![no_std]
-//! exo-nvme — Driver NVMe (SSD) userspace pour Exo-OS.
+//! exo-nvme — Userspace NVMe (SSD) driver for Exo-OS.
 //!
-//! Driver **réel** conforme NVM Express base spec 1.4, écrit pour le microkernel
-//! Exo-OS (les drivers tournent en Ring 3 ; le kernel fournit DMA + mapping MMIO
-//! via [`NvmeHal`]). Présente la même interface bloc que `exo-virtio-blk`
-//! (`read_block`/`write_block`/`flush` sur des blocs ExoFS de 4096 octets).
+//! **Real** driver compliant with NVM Express base spec 1.4, written for the
+//! Exo-OS microkernel (drivers run in Ring 3; the kernel provides DMA + MMIO
+//! mapping via [`NvmeHal`]). Exposes the same block interface as
+//! `exo-virtio-blk` (`read_block`/`write_block`/`flush` on 4096-byte ExoFS
+//! blocks).
 //!
-//! ## Sûreté / anti-CVE
-//! - I/O **synchrone** une-commande-à-la-fois : pas de course sur les anneaux.
-//! - Indices d'anneau, phase tag, encodage de commande et bornes PRP isolés
-//!   dans [`regs`], [`cmd`], [`queue`] et testés exhaustivement.
-//! - Transferts bornés à 1 page (= 1 bloc ExoFS) → un seul PRP, jamais de PRP
-//!   list mal formée.
-//! - Toute attente matérielle est **bornée** (compteur de spins) → pas de hang.
-//! - `dma_alloc` échoue proprement (fail-closed) plutôt que de fabriquer une
-//!   adresse physique fictive.
+//! ## Safety / anti-CVE
+//! - **Synchronous** one-command-at-a-time I/O: no races on the rings.
+//! - Ring indices, phase tag, command encoding, and PRP bounds are isolated in
+//!   [`regs`], [`cmd`], [`queue`] and exhaustively tested.
+//! - Transfers are bounded to 1 page (= 1 ExoFS block) → single PRP, never a
+//!   malformed PRP list.
+//! - All hardware waits are **bounded** (spin counter) → no hangs.
+//! - `dma_alloc` fails cleanly (fail-closed) rather than fabricating a dummy
+//!   physical address.
 
 #[cfg(test)]
 extern crate alloc;
@@ -26,21 +27,21 @@ pub mod regs;
 use cmd::{cns, Completion, Sqe};
 use queue::{CqRing, SqRing};
 
-/// Taille de bloc ExoFS présentée en surface.
+/// Exposed ExoFS block size.
 pub const EXOFS_BLOCK_SIZE: usize = 4096;
-/// Taille des files I/O (entrées). Conservateur : tient en une page.
+/// I/O queue size (entries). Conservative: fits within a single page.
 const IO_QUEUE_ENTRIES: u16 = 64;
 const ADMIN_QUEUE_ENTRIES: u16 = 64;
 const PAGE_SIZE: usize = 4096;
 const IO_QID: u16 = 1;
-/// Borne d'attente (spins) pour CSTS.RDY et complétions — anti-hang.
+/// Spin wait bound for CSTS.RDY and completions — anti-hang.
 const SPIN_LIMIT: u32 = 50_000_000;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HAL — primitives fournies par le kernel (ou un mock en test)
+// HAL — primitives provided by the kernel (or a test mock)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Région DMA contiguë : adresse physique (vue device) + virtuelle (vue driver).
+/// Contiguous DMA region: physical address (device view) + virtual address (driver view).
 #[derive(Clone, Copy, Debug)]
 pub struct DmaRegion {
     pub phys: u64,
@@ -48,13 +49,12 @@ pub struct DmaRegion {
     pub pages: usize,
 }
 
-/// Abstraction matérielle injectée par l'appelant. Le kernel l'implémente
-/// au-dessus de son allocateur DMA et du mapping MMIO du BAR0 ; les tests
-/// l'implémentent au-dessus du tas.
+/// Hardware abstraction injected by the caller. The kernel implements it on top
+/// of its DMA allocator and BAR0 MMIO mapping; tests implement it on the heap.
 pub trait NvmeHal {
     fn dma_alloc(&self, pages: usize) -> Option<DmaRegion>;
     /// # Safety
-    /// `region` doit provenir de `dma_alloc` et ne plus être référencée.
+    /// `region` must have been returned by `dma_alloc` and must no longer be referenced.
     unsafe fn dma_dealloc(&self, region: DmaRegion);
     fn mmio_read32(&self, off: usize) -> u32;
     fn mmio_write32(&self, off: usize, val: u32);
@@ -87,7 +87,7 @@ pub struct NvmeDevice<H: NvmeHal> {
     acq: DmaRegion,
     iosq: DmaRegion,
     iocq: DmaRegion,
-    data: DmaRegion, // buffer rebond 1 page pour les transferts bloc
+    data: DmaRegion, // 1-page bounce buffer for block transfers
     admin_sq: SqRing,
     admin_cq: CqRing,
     io_sq: SqRing,
@@ -99,12 +99,12 @@ pub struct NvmeDevice<H: NvmeHal> {
 }
 
 impl<H: NvmeHal> NvmeDevice<H> {
-    /// Initialise le contrôleur : reset, files admin, enable, files I/O, identify.
+    /// Initializes the controller: reset, admin queues, enable, I/O queues, identify.
     pub fn new(hal: H) -> Result<Self, NvmeError> {
         let cap = hal.mmio_read64(regs::REG_CAP);
         let stride = regs::cap_doorbell_stride(cap);
 
-        // Limiter la taille de file à ce que le contrôleur supporte ET à une page.
+        // Cap queue size to what the controller supports AND to a single page.
         let max_entries = regs::cap_max_queue_entries(cap).min(IO_QUEUE_ENTRIES as u32) as u16;
         let q_entries = max_entries.max(2);
 
@@ -139,11 +139,11 @@ impl<H: NvmeHal> NvmeDevice<H> {
     }
 
     fn reset_and_enable(&mut self, cap: u64) -> Result<(), NvmeError> {
-        // 1. Désactiver le contrôleur (CC.EN=0) et attendre CSTS.RDY=0.
+        // 1. Disable the controller (CC.EN=0) and wait for CSTS.RDY=0.
         self.hal.mmio_write32(regs::REG_CC, 0);
         self.wait_ready(false)?;
 
-        // 2. Programmer AQA / ASQ / ACQ.
+        // 2. Program AQA / ASQ / ACQ.
         self.hal.mmio_write32(
             regs::REG_AQA,
             regs::aqa_value(self.admin_sq.size as u32, self.admin_cq.size as u32),
@@ -151,13 +151,13 @@ impl<H: NvmeHal> NvmeDevice<H> {
         self.hal.mmio_write64(regs::REG_ASQ, self.asq.phys);
         self.hal.mmio_write64(regs::REG_ACQ, self.acq.phys);
 
-        // 3. MPS = page 4 KiB (doit être >= CAP.MPSMIN). Activer.
+        // 3. MPS = 4 KiB page (must be >= CAP.MPSMIN). Enable.
         let mps = 0u32; // 2^(12+0) = 4096
         debug_assert!(regs::cap_mpsmin_shift(cap) <= 12 + mps);
         self.hal
             .mmio_write32(regs::REG_CC, regs::cc_value(true, mps));
 
-        // 4. Attendre CSTS.RDY=1.
+        // 4. Wait for CSTS.RDY=1.
         self.wait_ready(true)
     }
 
@@ -182,7 +182,7 @@ impl<H: NvmeHal> NvmeDevice<H> {
     fn alloc_cid(&mut self) -> u16 {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1);
-        // CID 0 réservé conventionnellement ; éviter de le réutiliser.
+        // CID 0 is conventionally reserved; avoid reusing it.
         if self.next_cid == 0 {
             self.next_cid = 1;
         }
@@ -190,7 +190,7 @@ impl<H: NvmeHal> NvmeDevice<H> {
     }
 
     fn create_io_queues(&mut self) -> Result<(), NvmeError> {
-        // L'ordre impose : la CQ AVANT la SQ qui la référence.
+        // Required ordering: create the CQ BEFORE the SQ that references it.
         let cid = self.alloc_cid();
         let cqe = Sqe::create_io_cq(cid, IO_QID, self.io_cq.size, self.iocq.phys, false);
         self.submit_admin(cqe, cid)?;
@@ -206,14 +206,14 @@ impl<H: NvmeHal> NvmeDevice<H> {
         let sqe = Sqe::identify(cid, self.nsid, cns::NAMESPACE, self.data.phys);
         self.submit_admin(sqe, cid)?;
 
-        // Lire NSZE (octets 0-7) et FLBAS (octet 26) + LBAF.
-        // SAFETY: `data` est une page DMA valide remplie par le contrôleur.
+        // Read NSZE (bytes 0-7) and FLBAS (byte 26) + LBAF.
+        // SAFETY: `data` is a valid DMA page populated by the controller.
         let base = self.data.virt;
         let nsze = unsafe { read_u64(base, 0) };
         let flbas = unsafe { core::ptr::read_volatile(base.add(26)) } & 0x0F;
         let lbaf_off = 128 + (flbas as usize) * 4;
         let lbaf = unsafe { read_u32(base, lbaf_off) };
-        let lbads = (lbaf >> 16) & 0xFF; // log2(taille LBA)
+        let lbads = (lbaf >> 16) & 0xFF; // log2(LBA size)
         let lba_size = 1u32 << lbads;
         if lba_size == 0 || EXOFS_BLOCK_SIZE % (lba_size as usize) != 0 {
             return Err(NvmeError::UnsupportedLbaSize(lba_size));
@@ -223,7 +223,7 @@ impl<H: NvmeHal> NvmeDevice<H> {
         Ok(())
     }
 
-    /// Soumet une commande admin et attend (poll) sa complétion.
+    /// Submits an admin command and polls for its completion.
     fn submit_admin(&mut self, sqe: Sqe, expected_cid: u16) -> Result<Completion, NvmeError> {
         submit_and_poll(
             &self.hal,
@@ -239,7 +239,7 @@ impl<H: NvmeHal> NvmeDevice<H> {
         .map_err(|status| NvmeError::AdminCommandFailed(status))
     }
 
-    /// Soumet une commande I/O et attend sa complétion.
+    /// Submits an I/O command and waits for its completion.
     fn submit_io(&mut self, sqe: Sqe, expected_cid: u16) -> Result<Completion, NvmeError> {
         submit_and_poll(
             &self.hal,
@@ -255,7 +255,7 @@ impl<H: NvmeHal> NvmeDevice<H> {
         .map_err(|status| NvmeError::IoCommandFailed(status))
     }
 
-    // ── Surface bloc ─────────────────────────────────────────────────────────
+    // ── Block interface ──────────────────────────────────────────────────────
 
     pub fn block_size(&self) -> u32 {
         EXOFS_BLOCK_SIZE as u32
@@ -282,7 +282,7 @@ impl<H: NvmeHal> NvmeDevice<H> {
         let slba = block_id
             .checked_mul(spb)
             .ok_or(NvmeError::OutOfBounds)?;
-        let nlb_zero_based = (spb - 1) as u16; // spb ∈ {1..8}, tient en u16
+        let nlb_zero_based = (spb - 1) as u16; // spb ∈ {1..8}, fits in u16
         Ok((slba, nlb_zero_based))
     }
 
@@ -296,8 +296,8 @@ impl<H: NvmeHal> NvmeDevice<H> {
         let cid = self.alloc_cid();
         let sqe = Sqe::read_write(false, cid, self.nsid, slba, nlb, prp1, prp2);
         self.submit_io(sqe, cid)?;
-        // Copier le buffer rebond DMA vers l'appelant.
-        // SAFETY: `data` est une page DMA valide de 4096 octets remplie par le read.
+        // Copy from the DMA bounce buffer to the caller.
+        // SAFETY: `data` is a valid 4096-byte DMA page populated by the read.
         unsafe {
             core::ptr::copy_nonoverlapping(self.data.virt, buf.as_mut_ptr(), EXOFS_BLOCK_SIZE);
         }
@@ -309,8 +309,8 @@ impl<H: NvmeHal> NvmeDevice<H> {
             return Err(NvmeError::InvalidBuffer);
         }
         let (slba, nlb) = self.block_to_slba(block_id)?;
-        // Copier l'appelant vers le buffer rebond DMA.
-        // SAFETY: `data` est une page DMA valide de 4096 octets.
+        // Copy from the caller to the DMA bounce buffer.
+        // SAFETY: `data` is a valid 4096-byte DMA page.
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), self.data.virt, EXOFS_BLOCK_SIZE);
         }
@@ -334,9 +334,9 @@ impl<H: NvmeHal> NvmeDevice<H> {
 
 impl<H: NvmeHal> Drop for NvmeDevice<H> {
     fn drop(&mut self) {
-        // Désactiver le contrôleur pour stopper tout accès DMA en vol.
+        // Disable the controller to stop any in-flight DMA accesses.
         self.hal.mmio_write32(regs::REG_CC, 0);
-        // SAFETY: les régions proviennent de dma_alloc et ne sont plus utilisées.
+        // SAFETY: these regions came from dma_alloc and are no longer in use.
         unsafe {
             self.hal.dma_dealloc(self.asq);
             self.hal.dma_dealloc(self.acq);
@@ -353,7 +353,7 @@ impl<H: NvmeHal> Drop for NvmeDevice<H> {
 
 fn alloc_zeroed<H: NvmeHal>(hal: &H, pages: usize) -> Result<DmaRegion, NvmeError> {
     let region = hal.dma_alloc(pages).ok_or(NvmeError::DmaExhausted)?;
-    // SAFETY: dma_alloc garantit `pages * PAGE_SIZE` octets valides à `virt`.
+    // SAFETY: dma_alloc guarantees `pages * PAGE_SIZE` valid bytes at `virt`.
     unsafe {
         core::ptr::write_bytes(region.virt, 0, pages * PAGE_SIZE);
     }
@@ -378,8 +378,8 @@ unsafe fn read_u64(base: *const u8, off: usize) -> u64 {
     u64::from_le_bytes(v)
 }
 
-/// Écrit `sqe` dans la SQ au tail courant, sonne le doorbell, puis poll la CQ
-/// jusqu'à la complétion du `expected_cid`. Retourne `Err(status)` si échec.
+/// Writes `sqe` to the SQ at the current tail, rings the doorbell, then polls
+/// the CQ until completion of `expected_cid`. Returns `Err(status)` on failure.
 #[allow(clippy::too_many_arguments)]
 fn submit_and_poll<H: NvmeHal>(
     hal: &H,
@@ -392,25 +392,25 @@ fn submit_and_poll<H: NvmeHal>(
     sqe: Sqe,
     expected_cid: u16,
 ) -> Result<Completion, u16> {
-    // 1. Écrire l'entrée à l'index tail.
+    // 1. Write the entry at the tail index.
     let slot = sq_ring.tail() as usize;
-    // SAFETY: `slot < sq.size` (anneau) et la SQ fait au moins size*64 octets.
+    // SAFETY: `slot < sq.size` (ring) and the SQ is at least size*64 bytes.
     unsafe {
         let dst = (sq.virt as *mut Sqe).add(slot);
         core::ptr::write_volatile(dst, sqe);
     }
-    // 2. Avancer le tail + sonner le SQ tail doorbell.
+    // 2. Advance tail + ring the SQ tail doorbell.
     let new_tail = sq_ring.advance();
     hal.mmio_write32(
         regs::sq_tail_doorbell(qid as u32, stride),
         new_tail as u32,
     );
 
-    // 3. Poll la CQ à head jusqu'à une entrée neuve (phase tag).
+    // 3. Poll the CQ at head until a new entry arrives (phase tag).
     let mut spins = 0u32;
     loop {
         let head = cq_ring.head() as usize;
-        // SAFETY: head < cq.size ; chaque entrée fait 16 octets.
+        // SAFETY: head < cq.size; each entry is 16 bytes.
         let dw = unsafe {
             let p = (cq.virt as *const u32).add(head * 4);
             [
@@ -422,15 +422,15 @@ fn submit_and_poll<H: NvmeHal>(
         };
         let c = Completion::from_dwords(dw);
         if cq_ring.entry_is_new(c.phase) {
-            // Consommer : avancer head + sonner CQ head doorbell.
+            // Consume: advance head + ring the CQ head doorbell.
             let new_head = cq_ring.advance();
             hal.mmio_write32(
                 regs::cq_head_doorbell(qid as u32, stride),
                 new_head as u32,
             );
             if c.cid != expected_cid {
-                // Complétion d'une autre commande : en I/O synchrone, ne devrait
-                // pas arriver. On la traite comme une erreur de protocole.
+                // Completion for another command: should not happen with
+                // synchronous I/O. Treat it as a protocol error.
                 return Err(0xFFFF);
             }
             if c.is_success() {
@@ -447,7 +447,7 @@ fn submit_and_poll<H: NvmeHal>(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Implémentations pour ExoUserspaceStorageHal
+// Implementations for ExoUserspaceStorageHal
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl NvmeHal for exo_storage_common_hal::ExoUserspaceStorageHal {

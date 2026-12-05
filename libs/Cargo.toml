@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    # Contrats feuilles ABI, Wire, Font & bibliothèques de formats purs (Vague W0)
+    # Leaf contracts ABI, Wire, Font & pure format libraries (Wave W0)
     "exo-abi",
     "exo-wire",
     "exo-srv-rt",
@@ -10,22 +10,22 @@ members = [
     "exo-partition",
     "exo-fscrypt",
     "exo-fs-formats",
-    # Bibliothèques kernel-space internes présentes dans ce dépôt
+    # Internal kernel-space libraries present in this repository
     "exo_types",
     "exo_allocator",
     "exo_text",
     "exo-observability",
     "exo-service-catalog",
-    # Bibliothèque SSR ExoPhoenix (GI-01 Étape 10)
+    # ExoPhoenix SSR library (GI-01 Step 10)
     "exo-phoenix-ssr",
-    # Bibliothèques Ring3 — runtime userspace
+    # Ring3 libraries — userspace runtime
     "exo-alloc",
     "exo-syscall",
     "exo-rt",
     "exo-libc",
     "generic-rt",
     "exo-pkg",
-    # musl-exo exclu : projet C (pas Cargo)
+    # musl-exo excluded: C project (not Cargo)
 ]
 exclude = [
     "musl-exo",

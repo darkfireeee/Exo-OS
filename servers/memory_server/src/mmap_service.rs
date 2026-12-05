@@ -143,8 +143,8 @@ impl MemoryService {
             RegionKind::Shared => syscall::MAP_SHARED | syscall::MAP_ANONYMOUS,
         } | extra_flags as u64;
 
-        // SAFETY: syscall réservé au memory_server ; le kernel mappe la VMA
-        // dans l'espace d'adressage du PID propriétaire.
+        // SAFETY: syscall reserved for memory_server; the kernel maps the VMA
+        // into the owning PID's address space.
         let base = unsafe {
             syscall::syscall5(
                 syscall::SYS_EXO_MEM_MAP_PID,
@@ -244,8 +244,8 @@ impl MemoryService {
     }
 
     fn unmap_attachment(pid: u32, addr: u64, length: u64) -> i64 {
-        // SAFETY: syscall réservé au memory_server ; le kernel démappe la VMA
-        // dans l'espace d'adressage du PID concerné.
+        // SAFETY: syscall reserved for memory_server; the kernel unmaps the VMA
+        // from the target PID's address space.
         unsafe {
             syscall::syscall3(
                 syscall::SYS_EXO_MEM_MUNMAP_PID,
@@ -330,8 +330,8 @@ impl MemoryService {
             return MemoryReply::error(syscall::EACCES);
         }
 
-        // SAFETY: syscall réservé au memory_server ; le kernel applique la
-        // protection sur l'espace d'adressage du propriétaire.
+        // SAFETY: syscall reserved for memory_server; the kernel applies the
+        // protection to the owner's address space.
         let rc = unsafe {
             syscall::syscall4(
                 syscall::SYS_EXO_MEM_MPROTECT_PID,
@@ -492,8 +492,8 @@ impl MemoryService {
             .map(|att| (att.pid, att.mapped_addr))
             .unwrap_or((region.owner_pid, region.base_addr));
 
-        // SAFETY: syscall réservé au memory_server ; partage zéro-copie de la VMA
-        // source vers l'espace d'adressage de sender_pid.
+        // SAFETY: syscall reserved for memory_server; zero-copy sharing of the
+        // source VMA into sender_pid's address space.
         let mapped_addr = unsafe {
             syscall::syscall6(
                 syscall::SYS_EXO_MEM_SHARE,

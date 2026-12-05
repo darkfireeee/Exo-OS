@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """
-scan_unsafe_contracts.py — Détecte les blocs `unsafe {` sans contrat `// SAFETY:`
-ExoOS — RÈGLE CONTRAT UNSAFE (regle_bonus.md)
+scan_unsafe_contracts.py — Detects `unsafe {` blocks missing a `// SAFETY:` contract
+ExoOS — UNSAFE CONTRACT RULE (regle_bonus.md)
 
-Pour chaque occurrence de `unsafe` ouvrant un bloc (hors `unsafe fn`/`unsafe trait`/
-`unsafe impl`), on exige un commentaire `// SAFETY:` dans les `--window` lignes
-précédentes (défaut 4). Les blocs en #[cfg(test)] sont ignorés.
+For every `unsafe` block opening (excluding `unsafe fn`/`unsafe trait`/
+`unsafe impl`), a `// SAFETY:` comment is required within the preceding
+`--window` lines (default 4). Blocks inside #[cfg(test)] are ignored.
 
-Usage :
+Usage:
     python3 tools/scan_unsafe_contracts.py [--repo ROOT] [--dir kernel|servers|all]
                                            [--window N] [--list] [--by-file]
-Retourne le nombre de blocs non documentés (0 = tout est documenté).
+Returns the number of undocumented blocks (0 = all blocks are documented).
 """
 
 import sys, re, pathlib, argparse
 from collections import Counter
 
-# `unsafe {` ou `unsafe {` en fin de ligne, mais PAS `unsafe fn/trait/impl`
+# `unsafe {` or trailing `unsafe {`, but NOT `unsafe fn/trait/impl`
 UNSAFE_BLOCK = re.compile(r'(^|[^\w])unsafe\s*\{')
 UNSAFE_DECL  = re.compile(r'\bunsafe\s+(fn|trait|impl)\b')
 SAFETY_RE    = re.compile(r'(//|/\*|\*)\s*SAFETY', re.IGNORECASE)
@@ -54,7 +54,7 @@ def scan_file(path, repo, window):
             continue
         if is_in_test_block(lines, i):
             continue
-        # Chercher un // SAFETY: dans la fenêtre précédente (ou sur la ligne)
+        # Look for a // SAFETY: comment in the preceding window (or on the same line)
         ctx = lines[max(0, i - window):i + 1]
         if any(SAFETY_RE.search(c) for c in ctx):
             continue

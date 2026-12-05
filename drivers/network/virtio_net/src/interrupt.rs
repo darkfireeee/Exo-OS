@@ -29,7 +29,7 @@ pub fn register_irq(irq_line: u8, endpoint_id: u64, bdf_raw: u32) -> Result<u64,
     }
 }
 
-/// Acquittement explicite de l'IRQ conforme au modèle TLA+ IrqRouting.tla
+/// Explicit IRQ acknowledgment compliant with the TLA+ IrqRouting.tla model
 pub fn ack_irq(irq_line: u8, reg_id: u64, handler_gen: u64, wave_gen: u64, handled: bool) -> Result<(), i64> {
     let result_raw = if handled { 0 } else { 1 };
     let rc = unsafe {

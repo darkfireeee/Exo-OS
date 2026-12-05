@@ -1,39 +1,39 @@
-/* linker/bios.ld — Linker script BIOS MBR/GPT pour exo-boot
+/* linker/bios.ld — BIOS MBR/GPT linker script for exo-boot
  *
- * Cible : x86_64-unknown-none (ou i686-unknown-none pour stage1 16-bit)
- * Linker : ld.lld (LLD en mode ELF) ou GNU ld
+ * Target: x86_64-unknown-none (or i686-unknown-none for 16-bit stage 1)
+ * Linker: ld.lld (LLD in ELF mode) or GNU ld
  *
- * Architecture du chargement BIOS :
+ * BIOS loading architecture:
  *
  *  [BIOS POST]
- *      │ Lit 512 octets (MBR) depuis le premier secteur du disque
+ *      │ Reads 512 bytes (MBR) from the first disk sector
  *      ↓
- *  [STAGE 1 — mbr.asm @ 0x7C00]  (max 440 bytes utiles, 16-bit)
- *      │ Configure A20, cherche stage 2 sur le disque, passe en mode protégé 32-bit
+ *  [STAGE 1 — mbr.asm @ 0x7C00]  (max 440 usable bytes, 16-bit)
+ *      │ Configures A20, locates stage 2 on disk, switches to 32-bit protected mode
  *      ↓
  *  [STAGE 2 — stage2.asm @ 0x1000]  (16-bit → 32-bit → 64-bit)
- *      │ Configure GDT, IDT minimale, passe en mode long 64-bit
- *      │ Charge le binaire Rust de exo-boot en mémoire haute
+ *      │ Sets up GDT, minimal IDT, switches to 64-bit long mode
+ *      │ Loads the exo-boot Rust binary into high memory
  *      ↓
- *  [EXOBOOT 64-bit Rust @ 0x100000]  (ce fichier contrôle ce mapping)
- *      │ Setup paging identité + higher-half
- *      │ Lit la carte mémoire E820
- *      │ Charge le kernel ELF depuis le disque
+ *  [EXOBOOT 64-bit Rust @ 0x100000]  (this file controls this mapping)
+ *      │ Sets up identity + higher-half paging
+ *      │ Reads the E820 memory map
+ *      │ Loads the ELF kernel from disk
  *      ↓
- *  [KERNEL @ adresse KASLR-randomisée]
+ *  [KERNEL @ KASLR-randomized address]
  *
- * Layout mémoire physique au moment du handoff exo-boot → kernel :
+ * Physical memory layout at exo-boot → kernel handoff time:
  *
- *  0x000000 – 0x0003FF  : Real Mode IVT (préservé par BIOS)
+ *  0x000000 – 0x0003FF  : Real Mode IVT (preserved by BIOS)
  *  0x000400 – 0x0004FF  : BIOS Data Area
- *  0x000500 – 0x007BFF  : Libre (stack stage 1)
+ *  0x000500 – 0x007BFF  : Free (stage 1 stack)
  *  0x007C00 – 0x007DFF  : MBR stage 1 (512 bytes)
- *  0x007E00 – 0x00FFFF  : Libre (utilisé par stage 2 pour buffers)
+ *  0x007E00 – 0x00FFFF  : Free (used by stage 2 for buffers)
  *  0x001000 – 0x0017FF  : Stage 2 (approx 2KB)
- *  0x080000 – 0x09FFFF  : EBDA (Extended BIOS Data Area) — NE PAS ÉCRASER
+ *  0x080000 – 0x09FFFF  : EBDA (Extended BIOS Data Area) — DO NOT OVERWRITE
  *  0x0A0000 – 0x0BFFFF  : VGA framebuffer (MMIO)
- *  0x0C0000 – 0x0FFFFF  : ROM BIOS + Option ROMs
- *  0x100000 – ...        : RAM haute — exo-boot Rust + stack + données
+ *  0x0C0000 – 0x0FFFFF  : BIOS ROM + Option ROMs
+ *  0x100000 – ...        : High RAM — exo-boot Rust + stack + data
  */
 
 OUTPUT_FORMAT("elf64-x86-64")
@@ -41,18 +41,18 @@ OUTPUT_ARCH(i386:x86-64)
 
 ENTRY(_start)
 
-/* Adresse de chargement de la partie Rust de exo-boot en mémoire haute.
- * Le stage 2 charge le binaire ELF à cette adresse avant de sauter dedans. */
+/* Load address for the Rust part of exo-boot in high memory.
+ * Stage 2 loads the ELF binary at this address before jumping into it. */
 LOAD_ADDRESS = 0x100000;
 
 SECTIONS
 {
-    /* ── Code et données de démarrage ────────────────────────────────────── */
+    /* ── Boot code and data ──────────────────────────────────────────────── */
     . = LOAD_ADDRESS;
 
     .text ALIGN(4096) :
     {
-        /* Section de démarrage — doit être en premier pour _start */
+        /* Boot section — must be first for _start */
         KEEP(*(.text.boot))
         KEEP(*(.text.entry))
         *(.text .text.*)
@@ -61,20 +61,20 @@ SECTIONS
     .rodata ALIGN(4096) :
     {
         *(.rodata .rodata.*)
-        /* Tables de polices embedded (font.rs) */
+        /* Embedded font tables (font.rs) */
         *(.rodata.font)
-        /* Clé publique Ed25519 embedded (verify.rs) */
+        /* Embedded Ed25519 public key (verify.rs) */
         KEEP(*(.rodata.ed25519_pubkey))
     }
 
     .data ALIGN(4096) :
     {
         *(.data .data.*)
-        /* Données initialisées du config parser */
+        /* Initialized data for the config parser */
         *(.data.config)
     }
 
-    /* Section BSS — zéro-initialisée par le runtime de démarrage */
+    /* BSS section — zero-initialized by the boot runtime */
     .bss ALIGN(4096) :
     {
         __bss_start = .;
@@ -83,7 +83,7 @@ SECTIONS
         __bss_end = .;
     }
 
-    /* Stack initiale pour exo-boot (avant kernel) — 16 KB */
+    /* Initial stack for exo-boot (before kernel) — 16 KB */
     .boot_stack ALIGN(4096) (NOLOAD) :
     {
         __stack_bottom = .;
@@ -91,12 +91,12 @@ SECTIONS
         __stack_top = .;
     }
 
-    /* ── Symboles exportés pour le code Rust ───────────────────────────── */
+    /* ── Symbols exported for Rust code ──────────────────────────────────── */
     __exoboot_start  = ADDR(.text);
     __exoboot_end    = .;
     __exoboot_size   = __exoboot_end - __exoboot_start;
 
-    /* ── Sections à supprimer ────────────────────────────────────────────── */
+    /* ── Sections to discard ─────────────────────────────────────────────── */
     /DISCARD/ :
     {
         *(.comment)
@@ -107,7 +107,7 @@ SECTIONS
     }
 }
 
-/* Assertions de sécurité : le bootloader doit tenir sous 1 MB à partir de 0x100000
- * pour éviter de déborder dans la zone EBDA lors du démarrage. */
+/* Safety assertions: the bootloader must fit within 1 MB starting at 0x100000
+ * to avoid overflowing into the EBDA region during boot. */
 ASSERT(. < 0x200000, "exo-boot dépasse 1MB — réduire la taille ou ajuster LOAD_ADDRESS");
 ASSERT(__stack_top <= 0x300000, "Stack déborde au-delà de 3MB — impossible");

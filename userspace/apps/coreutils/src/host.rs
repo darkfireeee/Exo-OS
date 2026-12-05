@@ -1,4 +1,4 @@
-//! Implémentations compatibles environnement hôte (avec std)
+//! Host-environment compatible implementations (with std)
 
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};

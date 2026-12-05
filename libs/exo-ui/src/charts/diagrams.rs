@@ -70,7 +70,7 @@ pub fn draw_hexagon_radar(
     }
 }
 
-/// Clean 3-tier system health diagram (Noyau, Services, Interface).
+/// Clean 3-tier system health diagram (Kernel, Services, Interface).
 pub fn draw_module_map(
     cv: &mut Canvas<'_>,
     rect: Rect,

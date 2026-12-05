@@ -1,5 +1,5 @@
 #!/bin/bash
-# Probe MD : metadata() itère-t-il CANONICAL_SERVICES, et où ça bloque.
+# Probe MD: whether metadata() iterates CANONICAL_SERVICES, and where it blocks.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

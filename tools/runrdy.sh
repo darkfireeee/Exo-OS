@@ -1,5 +1,5 @@
 #!/bin/bash
-# Probe RDY2 : pour ipc_router, quel check de readiness échoue (alive vs endpoint).
+# Probe RDY2: for ipc_router, which readiness check fails (alive vs endpoint).
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

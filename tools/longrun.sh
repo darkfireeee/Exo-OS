@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run-only, 60s, montre TOUS les marqueurs de progression dans l'ordre.
+# Run-only, 60s, shows ALL progress markers in order.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

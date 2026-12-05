@@ -1,7 +1,7 @@
-//! Test d'intégration : **HBA AHCI simulé** en mémoire. Valide le chemin complet
-//! du driver (enable AHCI → détection port SATA → rebase → IDENTIFY → read/write/
-//! flush) en exécutant réellement les Command Headers / FIS / PRDT que le driver
-//! produit. `phys == virt` (un seul espace d'adressage en test).
+//! Integration test: **simulated in-memory AHCI HBA**. Validates the full
+//! driver path (enable AHCI → SATA port detection → rebase → IDENTIFY → read/write/
+//! flush) by actually executing the Command Headers / FIS / PRDT produced by
+//! the driver. `phys == virt` (single address space in tests).
 
 extern crate std;
 
@@ -46,7 +46,7 @@ impl MockAhci {
 impl Drop for MockAhci {
     fn drop(&mut self) {
         for &(ptr, layout) in self.inner.borrow().allocs.iter() {
-            // SAFETY: (ptr, layout) issu de dma_alloc.
+            // SAFETY: (ptr, layout) originated from dma_alloc.
             unsafe { dealloc(ptr, layout) };
         }
     }
@@ -57,13 +57,13 @@ unsafe fn read_struct<T: Copy>(phys: u64, byte_off: usize) -> T {
 }
 
 impl MockInner {
-    /// Exécute la commande présente au slot 0 de la command list.
+    /// Executes the command in slot 0 of the command list.
     fn process_slot(&mut self, slot: u32) {
         let header: CmdHeader =
-            // SAFETY: clb pointe sur une page DMA ; slot < 32.
+            // SAFETY: clb points to a DMA page; slot < 32.
             unsafe { read_struct(self.clb, (slot as usize) * 32) };
         let ctba = (header.ctba as u64) | ((header.ctbau as u64) << 32);
-        // SAFETY: ctba = command table allouée par le driver.
+        // SAFETY: ctba = command table allocated by the driver.
         let fis: FisRegH2D = unsafe { read_struct(ctba, CTBL_FIS_OFFSET) };
         let prdt: PrdtEntry = unsafe { read_struct(ctba, CTBL_PRDT_OFFSET) };
         let dba = (prdt.dba as u64) | ((prdt.dbau as u64) << 32);
@@ -80,18 +80,18 @@ impl MockInner {
 
         match fis.command {
             ata::IDENTIFY_DEVICE => {
-                // SAFETY: dba = buffer DMA ≥ 512 octets.
+                // SAFETY: dba = DMA buffer ≥ 512 bytes.
                 unsafe {
                     let buf = dba as *mut u8;
                     core::ptr::write_bytes(buf, 0, 512);
-                    // words 100-103 : total secteurs LBA48.
+                    // words 100-103: total LBA48 sectors.
                     let total = (MOCK_DISK_BYTES / MOCK_SECTOR) as u64;
                     for i in 0..4 {
                         let w = ((total >> (16 * i)) & 0xFFFF) as u16;
                         core::ptr::write_volatile(buf.add((100 + i) * 2), w as u8);
                         core::ptr::write_volatile(buf.add((100 + i) * 2 + 1), (w >> 8) as u8);
                     }
-                    // word 106 = 0 → secteurs de 512 octets.
+                    // word 106 = 0 → 512-byte sectors.
                 }
             }
             ata::READ_DMA_EXT => {
@@ -126,7 +126,7 @@ impl MockInner {
 impl AhciHal for MockAhci {
     fn dma_alloc(&self, pages: usize) -> Option<DmaRegion> {
         let layout = Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).ok()?;
-        // SAFETY: layout valide.
+        // SAFETY: layout is valid.
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             return None;
@@ -140,16 +140,16 @@ impl AhciHal for MockAhci {
     }
 
     unsafe fn dma_dealloc(&self, _region: DmaRegion) {
-        // Libérées en bloc au Drop (simplicité test).
+        // Freed all at once on Drop (test simplicity).
     }
 
     fn mmio_read32(&self, off: usize) -> u32 {
         let inner = self.inner.borrow();
-        // Globaux.
+        // Global registers.
         match off {
             regs::HBA_CAP => return (31 << 8) | 0, // NCS=32, NP=1 port
             regs::HBA_GHC => return inner.ghc,
-            regs::HBA_PI => return 0x1, // port 0 implémenté
+            regs::HBA_PI => return 0x1, // port 0 implemented
             regs::HBA_VS => return 0x0001_0301,
             _ => {}
         }
@@ -158,11 +158,11 @@ impl AhciHal for MockAhci {
         match off.checked_sub(base) {
             Some(regs::PORT_SSTS) => 0x113, // DET=3, IPM=1
             Some(regs::PORT_SIG) => regs::SIG_SATA,
-            // CR/FR toujours 0 (pas de moteur réellement en marche dans le mock).
+            // CR/FR always 0 (no command engine actually running in the mock).
             Some(regs::PORT_CMD) => inner.cmd & !(regs::CMD_CR | regs::CMD_FR),
-            Some(regs::PORT_TFD) => 0, // jamais busy
-            Some(regs::PORT_CI) => 0,  // commandes traitées synchrones → toujours 0
-            Some(regs::PORT_IS) => 0,  // pas d'erreur
+            Some(regs::PORT_TFD) => 0, // never busy
+            Some(regs::PORT_CI) => 0,  // commands handled synchronously → always 0
+            Some(regs::PORT_IS) => 0,  // no error
             _ => 0,
         }
     }
@@ -181,7 +181,7 @@ impl AhciHal for MockAhci {
             Some(regs::PORT_FBU) => inner.fb = (inner.fb & 0xFFFF_FFFF) | ((val as u64) << 32),
             Some(regs::PORT_CMD) => inner.cmd = val,
             Some(regs::PORT_CI) => {
-                // Émission : traiter chaque slot demandé puis « compléter ».
+                // Issue: process each requested slot and then "complete".
                 let mut slot = 0u32;
                 while slot < 32 {
                     if val & (1 << slot) != 0 {

@@ -1,24 +1,24 @@
 #![no_std]
-//! exo-fscrypt — Crypto de chiffrement-at-rest ExoFS, **source unique de vérité**
-//! partagée entre le kernel (no_std) et l'outil `exofs-mkroot` (std).
+//! exo-fscrypt — ExoFS at-rest encryption crypto, **single source of truth**
+//! shared between the kernel (no_std) and the `exofs-mkroot` tool (std).
 //!
-//! Objectif : éliminer toute **divergence** entre le code qui *écrit* un volume
-//! chiffré (mkfs) et celui qui le *lit* (kernel). Les deux appellent ces mêmes
-//! fonctions → cohérence par construction.
+//! Goal: eliminate any **divergence** between the code that *writes* an
+//! encrypted volume (mkfs) and the code that *reads* it (kernel). Both call
+//! these same functions → consistency by construction.
 //!
-//! ## Primitives (identiques au primitif kernel `security::crypto::xchacha20_poly1305`)
-//! - **XChaCha20** : RFC 8439 ChaCha20 + HChaCha20, arithmétique u32 pure (pas de
-//!   crate `chacha20` : incompatible `x86_64-unknown-none`, LLVM split 128-bit).
-//!   Compteur initial = 1 (compat avec le primitif kernel).
-//! - **AEAD** : XChaCha20 (flux) + MAC BLAKE3 keyé (contexte
-//!   `ExoOS-Kernel-XChaCha20-BLAKE3-MAC-v1`), tag tronqué 16 octets.
-//! - **KEK** : Argon2id (m=65536, t=3, p=4, 32 o) — identique à
+//! ## Primitives (identical to the kernel primitive `security::crypto::xchacha20_poly1305`)
+//! - **XChaCha20**: RFC 8439 ChaCha20 + HChaCha20, pure u32 arithmetic (no
+//!   `chacha20` crate: incompatible with `x86_64-unknown-none`, LLVM 128-bit split).
+//!   Initial counter = 1 (compatible with the kernel primitive).
+//! - **AEAD**: XChaCha20 (stream) + keyed BLAKE3 MAC (context
+//!   `ExoOS-Kernel-XChaCha20-BLAKE3-MAC-v1`), 16-byte truncated tag.
+//! - **KEK**: Argon2id (m=65536, t=3, p=4, 32 B) — identical to
 //!   `KeyDerivation::derive_from_passphrase_default`.
-//! - **Clé de blob** : `blake3::derive_key("exofs-atrest-key-v1", volume_key || blob_id)`.
-//! - **Nonce de bloc** : `blake3::hash(blob_id || offset_le)[..24]`.
+//! - **Blob key**: `blake3::derive_key("exofs-atrest-key-v1", volume_key || blob_id)`.
+//! - **Block nonce**: `blake3::hash(blob_id || offset_le)[..24]`.
 //!
-//! Un test kernel (`fs::exofs::crypto::at_rest`) vérifie l'**équivalence
-//! byte-à-byte** entre l'AEAD d'ici et le primitif audité du kernel.
+//! A kernel test (`fs::exofs::crypto::at_rest`) verifies **byte-for-byte
+//! equivalence** between the AEAD here and the audited kernel primitive.
 
 extern crate alloc;
 
@@ -31,7 +31,7 @@ const CHACHA20_BLOCK: usize = 64;
 const MAC_CONTEXT: &str = "ExoOS-Kernel-XChaCha20-BLAKE3-MAC-v1";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// XChaCha20 (u32 pur, RFC 8439) — copié du primitif kernel pour partage portable
+// XChaCha20 (pure u32, RFC 8439) — copied from kernel primitive for portable sharing
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[inline(always)]
@@ -112,8 +112,8 @@ fn hchacha20(key: &[u8; KEY_LEN], nonce: &[u8; 16]) -> [u8; KEY_LEN] {
     out
 }
 
-/// Chiffrement de flux XChaCha20 (XOR keystream), longueur-préservant.
-/// `encrypt == decrypt`. Compteur initial = 1 (compat primitif kernel).
+/// Length-preserving XChaCha20 stream cipher (XOR keystream).
+/// `encrypt == decrypt`. Initial counter = 1 (kernel primitive compatible).
 pub fn xchacha20_xor(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
     let subkey = hchacha20(key, nonce[..16].try_into().unwrap());
     let mut chacha_nonce = [0u8; 12];
@@ -132,7 +132,7 @@ pub fn xchacha20_xor(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], data: &mut [u
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AEAD : XChaCha20 + MAC BLAKE3 keyé (identique à compute_tag du kernel)
+// AEAD: XChaCha20 + keyed BLAKE3 MAC (identical to kernel compute_tag)
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn compute_tag(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], ct: &[u8]) -> [u8; TAG_LEN] {
@@ -152,7 +152,7 @@ fn compute_tag(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], ct: &[u
     tag
 }
 
-/// Scelle `plaintext` (chiffré en place via XOR) et retourne le tag.
+/// Seals `plaintext` (encrypted in place via XOR) and returns the tag.
 pub fn aead_seal(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -163,8 +163,8 @@ pub fn aead_seal(
     compute_tag(key, nonce, aad, buf)
 }
 
-/// Vérifie le tag (temps constant via BLAKE3) puis déchiffre en place.
-/// Retourne `false` si l'authentification échoue (buffer laissé tel quel).
+/// Verifies the tag (constant time via BLAKE3) then decrypts in place.
+/// Returns `false` if authentication fails (buffer left untouched).
 #[must_use]
 pub fn aead_open(
     key: &[u8; KEY_LEN],
@@ -174,7 +174,7 @@ pub fn aead_open(
     tag: &[u8; TAG_LEN],
 ) -> bool {
     let expected = compute_tag(key, nonce, aad, buf);
-    // Comparaison constant-time.
+    // Constant-time comparison.
     let mut diff = 0u8;
     for i in 0..TAG_LEN {
         diff |= expected[i] ^ tag[i];
@@ -187,7 +187,7 @@ pub fn aead_open(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KEK (Argon2id) — paramètres identiques à derive_from_passphrase_default
+// KEK (Argon2id) — parameters identical to derive_from_passphrase_default
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +198,7 @@ pub enum FsCryptError {
     AuthFailed,
 }
 
-/// Dérive la KEK 32 octets : Argon2id(m=65536, t=3, p=4) sur (passphrase, salt).
+/// Derives the 32-byte KEK: Argon2id(m=65536, t=3, p=4) over (passphrase, salt).
 pub fn derive_kek(passphrase: &[u8], salt: &[u8; 32]) -> Result<[u8; 32], FsCryptError> {
     if passphrase.is_empty() {
         return Err(FsCryptError::EmptyPassphrase);
@@ -217,7 +217,7 @@ pub fn derive_kek(passphrase: &[u8], salt: &[u8; 32]) -> Result<[u8; 32], FsCryp
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Wrap / unwrap de la clé de volume (format superblock, 110 octets)
+// Volume key wrap / unwrap (superblock format, 110 bytes)
 // ─────────────────────────────────────────────────────────────────────────────
 
 const VK_WRAP_MAGIC: [u8; 4] = *b"EXVK";
@@ -225,12 +225,12 @@ const VK_WRAP_VERSION: u8 = 1;
 const VK_SOURCE_PASSPHRASE: u8 = 0;
 const VK_WRAP_AAD: &[u8] = b"exofs-volume-key-wrap-v1";
 
-/// Taille de la clé de volume wrappée : magic(4)+ver(1)+source(1)+salt(32)+
+/// Wrapped volume key size: magic(4)+ver(1)+source(1)+salt(32)+
 /// nonce(24)+ct(32)+tag(16) = 110.
 pub const WRAPPED_VK_LEN: usize = 4 + 1 + 1 + 32 + 24 + 32 + 16;
 
-/// Wrappe `vk` avec une KEK passphrase. `salt`/`nonce` fournis par l'appelant
-/// (entropie kernel ou OsRng selon le contexte) → fonction pure et testable.
+/// Wraps `vk` with a passphrase KEK. `salt`/`nonce` provided by caller
+/// (kernel entropy or OsRng depending on context) → pure and testable function.
 pub fn wrap_volume_key(
     vk: &[u8; 32],
     passphrase: &[u8],
@@ -252,8 +252,8 @@ pub fn wrap_volume_key(
     Ok(out)
 }
 
-/// Déwrappe une clé de volume. Échoue (`AuthFailed`) si passphrase fausse ou
-/// données altérées.
+/// Unwraps a volume key. Fails (`AuthFailed`) on wrong passphrase or tampered
+/// data.
 pub fn unwrap_volume_key(wrapped: &[u8], passphrase: &[u8]) -> Result<[u8; 32], FsCryptError> {
     if wrapped.len() < WRAPPED_VK_LEN
         || wrapped[0..4] != VK_WRAP_MAGIC
@@ -278,10 +278,10 @@ pub fn unwrap_volume_key(wrapped: &[u8], passphrase: &[u8]) -> Result<[u8; 32], 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Chiffrement de blob (identique à at_rest.rs)
+// Blob encryption (identical to at_rest.rs)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Clé de chiffrement d'un blob : `blake3::derive_key("exofs-atrest-key-v1",
+/// Blob encryption key: `blake3::derive_key("exofs-atrest-key-v1",
 /// volume_key || blob_id)`.
 pub fn blob_key(volume_key: &[u8; 32], blob_id: &[u8; 32]) -> [u8; 32] {
     let mut material = [0u8; 64];
@@ -290,7 +290,7 @@ pub fn blob_key(volume_key: &[u8; 32], blob_id: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("exofs-atrest-key-v1", &material)
 }
 
-/// Nonce déterministe par (blob, offset disque).
+/// Deterministic nonce per (blob, disk offset).
 pub fn block_nonce(blob_id: &[u8; 32], disk_offset: u64) -> [u8; 24] {
     let mut material = [0u8; 40];
     material[..32].copy_from_slice(blob_id);
@@ -301,7 +301,7 @@ pub fn block_nonce(blob_id: &[u8; 32], disk_offset: u64) -> [u8; 24] {
     nonce
 }
 
-/// Chiffre/déchiffre un bloc de blob en place (involution).
+/// Encrypts/decrypts a blob block in place (involution).
 pub fn xor_block(key: &[u8; 32], blob_id: &[u8; 32], disk_offset: u64, buf: &mut [u8]) {
     let nonce = block_nonce(blob_id, disk_offset);
     xchacha20_xor(key, &nonce, buf);
@@ -311,8 +311,8 @@ pub fn xor_block(key: &[u8; 32], blob_id: &[u8; 32], disk_offset: u64, buf: &mut
 mod tests {
     use super::*;
 
-    /// Vecteur RFC 8439 §2.3.2 : prouve que ChaCha20 est conforme (et donc
-    /// équivalent au primitif kernel, lui aussi conforme RFC).
+    /// RFC 8439 §2.3.2 test vector: proves ChaCha20 is compliant (and thus
+    /// equivalent to the kernel primitive, which is also RFC-compliant).
     #[test]
     fn chacha20_block_matches_rfc8439() {
         let mut key = [0u8; 32];
@@ -323,7 +323,7 @@ mod tests {
             0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
         ];
         let block = chacha20_block(&key, &nonce, 1);
-        // Premiers octets du keystream RFC 8439 §2.3.2.
+        // First bytes of RFC 8439 §2.3.2 keystream.
         assert_eq!(block[0], 0x10);
         assert_eq!(block[1], 0xf1);
         assert_eq!(block[2], 0xe7);
@@ -351,11 +351,11 @@ mod tests {
         let orig = buf;
         let tag = aead_seal(&key, &nonce, aad, &mut buf);
         assert_ne!(buf, orig);
-        // Tamper → auth échoue.
+        // Tamper → auth fails.
         let mut bad = buf;
         bad[0] ^= 1;
         assert!(!aead_open(&key, &nonce, aad, &mut bad, &tag));
-        // Bon → restaure.
+        // Valid → restores.
         assert!(aead_open(&key, &nonce, aad, &mut buf, &tag));
         assert_eq!(buf, orig);
     }
@@ -388,7 +388,7 @@ mod tests {
         assert_ne!(a, plain);
         xor_block(&ka, &bid_a, 0, &mut a);
         assert_eq!(a, plain, "roundtrip");
-        // Offsets distincts → keystream distinct.
+        // Distinct offsets → distinct keystream.
         let mut o0 = plain;
         let mut o1 = plain;
         xor_block(&ka, &bid_a, 0, &mut o0);

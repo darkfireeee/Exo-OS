@@ -1,6 +1,6 @@
 #!/bin/bash
-# Breakpoint EXACT sur ptr::copy::<MaybeUninit<BlobId>> (0x1476c3) + bt profond
-# (frame pointers actifs) => revele le site d'appel exact qui corrompt/spin.
+# EXACT breakpoint on ptr::copy::<MaybeUninit<BlobId>> (0x1476c3) + deep bt
+# (frame pointers enabled) => reveals the exact call site that corrupts/spins.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

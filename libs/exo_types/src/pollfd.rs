@@ -1,40 +1,40 @@
 // libs/exo-types/src/pollfd.rs
 //
-// Fichier : libs/exo_types/src/pollfd.rs
-// Rôle    : PollFd — ABI Linux pour poll(2) — GI-01 Étape 7.
+// File    : libs/exo_types/src/pollfd.rs
+// Role    : PollFd — Linux ABI for poll(2) — GI-01 Step 7.
 //
-// SOURCE DE VÉRITÉ : ExoFS_Translation_Layer_v5_FINAL.md §1.1
+// SOURCE OF TRUTH: ExoFS_Translation_Layer_v5_FINAL.md §1.1
 
-/// Descripteur pour `poll(2)` — ABI Linux exacte (8 bytes).
+/// Descriptor for `poll(2)` — exact Linux ABI (8 bytes).
 ///
-/// `events` et `revents` utilisent les constantes POLL* standard.
+/// `events` and `revents` use the standard POLL* constants.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PollFd {
-    /// Descripteur de fichier à surveiller.
+    /// File descriptor to monitor.
     pub fd: u32,
-    /// Événements demandés (IN, OUT, ERR...).
+    /// Requested events (IN, OUT, ERR...).
     pub events: u16,
-    /// Événements retournés par le kernel (renseigné en retour de poll).
+    /// Events returned by the kernel (populated on return from poll).
     pub revents: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<PollFd>() == 8);
 
-// ─── Constantes événements poll standard ─────────────────────────────────────
+// ─── Standard poll event constants ────────────────────────────────────────────
 impl PollFd {
-    /// Donnée disponible en lecture.
+    /// Data available for reading.
     pub const POLLIN: u16 = 0x0001;
-    /// Donnée urgente disponible (OOB).
+    /// Urgent data available (OOB).
     pub const POLLPRI: u16 = 0x0002;
-    /// Prêt à l'écriture.
+    /// Ready for writing.
     pub const POLLOUT: u16 = 0x0004;
-    /// Condition d'erreur.
+    /// Error condition.
     pub const POLLERR: u16 = 0x0008;
-    /// Connexion fermée.
+    /// Connection closed.
     pub const POLLHUP: u16 = 0x0010;
-    /// Descripteur invalide.
+    /// Invalid descriptor.
     pub const POLLNVAL: u16 = 0x0020;
-    /// Pair a fermé le socket (lecture seule).
+    /// Peer closed the socket (read-only).
     pub const POLLRDHUP: u16 = 0x2000;
 }

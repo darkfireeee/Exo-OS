@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
 tools/split_fs_bridge.py
-Découpe automatique, robuste et vérifiée par AST/items de kernel/src/syscall/fs_bridge.rs
-en 8 sous-modules spécialisés + mod.rs dans kernel/src/syscall/fs_bridge/ :
-  - mod.rs       : Façade publique, état FS_READY, fs_bridge_init, is_fs_ready
-  - types.rs     : FsBridgeError, structures ABI POSIX, conversions, modes, inodes
+Automatic, robust, AST/item-verified split of kernel/src/syscall/fs_bridge.rs
+into 8 specialized submodules + mod.rs in kernel/src/syscall/fs_bridge/:
+  - mod.rs       : Public facade, FS_READY state, fs_bridge_init, is_fs_ready
+  - types.rs     : FsBridgeError, POSIX ABI structs, conversions, modes, inodes
   - cwd.rs       : CWD_MAP, cwd_release_pid, chdir, getcwd, umask, rlimit
-  - fd.rs        : Résolution et gestion des FDs (resolve_fd, install_fd, close, dup, fcntl, flock)
+  - fd.rs        : FD resolution and management (resolve_fd, install_fd, close, dup, fcntl, flock)
   - special.rs   : TTY, pseudo-blobs (pipe, socket, eventfd), splice, tee, vmsplice
-  - file_ops.rs  : Primitives de blobs, read, write, lseek, truncate, fsync, fallocate, ioctl
-  - path_ops.rs  : Chemins, résolutions d'index, symlinks, open, mkdir, unlink, rename, stat...
+  - file_ops.rs  : Blob primitives, read, write, lseek, truncate, fsync, fallocate, ioctl
+  - path_ops.rs  : Paths, index resolution, symlinks, open, mkdir, unlink, rename, stat...
   - poll.rs      : Poll, select, epoll, inotify
-  - tests.rs     : Tests unitaires (mod tests)
+  - tests.rs     : Unit tests (mod tests)
 """
 
 import subprocess
@@ -97,14 +97,14 @@ def get_symbol_name(chunk):
     return 'UNKNOWN'
 
 def adjust_item_visibility(chunk, target_name):
-    # Rendre les éléments racine pub ou pub(crate) pour visibilité inter-modules
+    # Make root items pub or pub(crate) for cross-module visibility
     adjusted = []
     in_struct = False
     for line in chunk:
         stripped = line.strip()
         indent = line[:len(line) - len(line.lstrip())]
 
-        # Détection début de struct
+        # Detect struct start
         if re.match(r'^(?:pub\s+)?struct\s+[A-Za-z0-9_]+', stripped) and '{' in stripped:
             in_struct = True
             if stripped.startswith('struct '):
@@ -116,15 +116,15 @@ def adjust_item_visibility(chunk, target_name):
                 in_struct = False
                 adjusted.append(line)
                 continue
-            # rendre les champs de struct publics s'ils ne le sont pas déjà et ne commencent pas par un attribut ou commentaire
+            # make struct fields public if not already public and not starting with an attribute or comment
             if not stripped.startswith('//') and not stripped.startswith('#[') and not stripped.startswith('pub '):
-                # c'est un champ comme "name: Type,"
+                # this is a field like "name: Type,"
                 if ':' in stripped:
                     line = indent + 'pub ' + stripped
             adjusted.append(line)
             continue
 
-        # Hors struct: fonctions, statics, consts, enums
+        # Outside struct: functions, statics, consts, enums
         if stripped.startswith('fn '):
             line = indent + 'pub ' + stripped
         elif stripped.startswith('unsafe fn '):
@@ -178,7 +178,7 @@ def main():
 
     os.makedirs(OUT_DIR, exist_ok=True)
 
-    # Ecriture mod.rs
+    # Write mod.rs
     mod_code = """//! # syscall/fs_bridge — Pont VFS / POSIX d'Exo-OS
 //!
 //! Ce module ségrègue les fonctionnalités du pont FS en sous-modules spécialisés :
@@ -234,7 +234,7 @@ pub fn is_fs_ready() -> bool {
     with open(os.path.join(OUT_DIR, "mod.rs"), "w", encoding="utf-8") as f:
         f.write(mod_code)
 
-    # Ecriture des sous-modules
+    # Write submodules
     modules = ['types', 'cwd', 'fd', 'special', 'file_ops', 'path_ops', 'poll']
     for m in modules:
         content = f"//! # syscall/fs_bridge/{m}.rs\n\n" + COMMON_IMPORTS + "\n"
@@ -244,11 +244,11 @@ pub fn is_fs_ready() -> bool {
             f.write(content)
         print(f"Wrote {m}.rs ({len(targets[m])} items)")
 
-    # Ecriture tests.rs
+    # Write tests.rs
     tests_content = "//! Tests unitaires du pont FS\nuse super::*;\n\n"
     for sym, chunk in targets['tests']:
         # chunk contains `#[cfg(test)] mod tests { ... }`
-        # On extrait juste le corps ou on met tel quel
+        # Extract just the body or insert as-is
         tests_content += '\n'.join(chunk) + "\n"
     with open(os.path.join(OUT_DIR, "tests.rs"), "w", encoding="utf-8") as f:
         f.write(tests_content)

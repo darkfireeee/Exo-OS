@@ -1,13 +1,13 @@
-//! protocols/ — Protocoles UEFI utilisés par exo-boot.
+//! protocols/ — UEFI protocols used by exo-boot.
 //!
-//! Chaque sous-module encapsule un protocole UEFI avec des wrappers
-//! ergonomiques, des logs de diagnostic et des vérifications d'erreur.
+//! Each submodule encapsulates a UEFI protocol with ergonomic wrappers,
+//! diagnostic logging, and error checking.
 //!
-//! Protocoles implémentés :
+//! Implemented protocols:
 //!   - `graphics`      : GOP — Graphics Output Protocol (framebuffer)
-//!   - `file`          : EFI_FILE_PROTOCOL — lecture FAT32/ESP
-//!   - `loaded_image`  : EFI_LOADED_IMAGE — infos sur le bootloader lui-même
-//!   - `rng`           : EFI_RNG_PROTOCOL — entropy initiale (KASLR + CSPRNG)
+//!   - `file`          : EFI_FILE_PROTOCOL — FAT32/ESP file reading
+//!   - `loaded_image`  : EFI_LOADED_IMAGE — information about the bootloader itself
+//!   - `rng`           : EFI_RNG_PROTOCOL — initial entropy (KASLR + CSPRNG)
 
 pub mod file;
 pub mod graphics;

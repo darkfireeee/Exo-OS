@@ -1,11 +1,11 @@
 #![no_std]
 #![no_main]
 
-// ext_server : Serveur Ring 1 pour systemes de fichiers ext4
+// ext_server: Ring 1 server for ext4 filesystems
 //
-// Execute le pilote ext4 en espace utilisateur (#![no_std]),
-// ecoute sur l'endpoint IPC b"ext_server", et fournit les operations
-// de lecture/ecriture/exploration pour les disques Linux ext4.
+// Runs the ext4 driver in userspace (#![no_std]),
+// listens on IPC endpoint b"ext_server", and provides read/write/browsing
+// operations for Linux ext4 disks.
 
 use core::panic::PanicInfo;
 use exo_syscall_abi as syscall;

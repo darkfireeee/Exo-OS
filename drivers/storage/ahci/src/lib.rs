@@ -1,17 +1,17 @@
 #![no_std]
-//! exo-ahci — Driver AHCI / SATA (HDD & SSD SATA) userspace pour Exo-OS.
+//! exo-ahci — Userspace AHCI / SATA (SATA HDD & SSD) driver for Exo-OS.
 //!
-//! Driver **réel** conforme Serial ATA AHCI 1.3.1. Présente la même interface
-//! bloc que `exo-virtio-blk` / `exo-nvme` (`read_block`/`write_block`/`flush`
-//! sur blocs ExoFS de 4096 octets). Le kernel fournit DMA + MMIO via [`AhciHal`].
+//! **Real** driver compliant with Serial ATA AHCI 1.3.1. Exposes the same block
+//! interface as `exo-virtio-blk` / `exo-nvme` (`read_block`/`write_block`/`flush`
+//! on 4096-byte ExoFS blocks). The kernel provides DMA + MMIO via [`AhciHal`].
 //!
-//! ## Sûreté / anti-CVE
-//! - I/O **synchrone** une-commande-à-la-fois → pas de course sur les slots.
-//! - Une **seule** entrée PRDT par transfert, taille bornée (≤ 4 Mio, ici 4 Kio).
-//! - Toutes les attentes matérielles sont **bornées** (anti-hang) : reset du
-//!   moteur de commandes, BSY/DRQ, et CI.
-//! - Encodage FIS/PRDT/Command-Header isolé dans [`structures`] et testé.
-//! - `dma_alloc` fail-closed.
+//! ## Safety / anti-CVE
+//! - **Synchronous** one-command-at-a-time I/O → no slot races.
+//! - A **single** PRDT entry per transfer, bounded size (≤ 4 MiB, here 4 KiB).
+//! - All hardware waits are **bounded** (anti-hang): command engine reset,
+//!   BSY/DRQ, and CI.
+//! - FIS/PRDT/Command-Header encoding isolated in [`structures`] and tested.
+//! - Fail-closed `dma_alloc`.
 
 #[cfg(test)]
 extern crate alloc;
@@ -23,7 +23,7 @@ use structures::{CmdHeader, FisRegH2D, PrdtEntry, FIS_H2D_DWORDS};
 
 pub const EXOFS_BLOCK_SIZE: usize = 4096;
 const PAGE_SIZE: usize = 4096;
-const CMD_LIST_BYTES: usize = 32 * 32; // 32 headers × 32 octets
+const CMD_LIST_BYTES: usize = 32 * 32; // 32 headers × 32 bytes
 const CTBL_FIS_OFFSET: usize = 0x00;
 const CTBL_PRDT_OFFSET: usize = 0x80;
 const SPIN_LIMIT: u32 = 50_000_000;
@@ -35,11 +35,11 @@ pub struct DmaRegion {
     pub pages: usize,
 }
 
-/// Primitives matérielles injectées par le kernel (ou un mock en test).
+/// Hardware primitives injected by the kernel (or a mock in tests).
 pub trait AhciHal {
     fn dma_alloc(&self, pages: usize) -> Option<DmaRegion>;
     /// # Safety
-    /// `region` doit provenir de `dma_alloc` et ne plus être référencée.
+    /// `region` must originate from `dma_alloc` and no longer be referenced.
     unsafe fn dma_dealloc(&self, region: DmaRegion);
     fn mmio_read32(&self, off: usize) -> u32;
     fn mmio_write32(&self, off: usize, val: u32);
@@ -61,20 +61,20 @@ pub enum AhciError {
 pub struct AhciDevice<H: AhciHal> {
     hal: H,
     port: u32,
-    clb: DmaRegion,   // command list (1 Kio utilisé)
-    fb: DmaRegion,    // received FIS (256 octets utilisés)
+    clb: DmaRegion,   // command list (1 KiB used)
+    fb: DmaRegion,    // received FIS (256 bytes used)
     ctbl: DmaRegion,  // command table (FIS + PRDT)
-    data: DmaRegion,  // buffer rebond 1 page
-    ncs: u32,         // nombre de slots de commande
-    sector_size: u32, // octets par secteur logique (512 ou 4096)
+    data: DmaRegion,  // 1-page bounce buffer
+    ncs: u32,         // number of command slots
+    sector_size: u32, // bytes per logical sector (512 or 4096)
     capacity_sectors: u64,
 }
 
 impl<H: AhciHal> AhciDevice<H> {
-    /// Initialise le HBA, détecte le premier disque SATA, le configure et fait
-    /// un IDENTIFY DEVICE.
+    /// Initializes the HBA, detects the first SATA drive, configures it, and
+    /// issues IDENTIFY DEVICE.
     pub fn new(hal: H) -> Result<Self, AhciError> {
-        // 1. Activer le mode AHCI.
+        // 1. Enable AHCI mode.
         let ghc = hal.mmio_read32(regs::HBA_GHC);
         hal.mmio_write32(regs::HBA_GHC, ghc | regs::GHC_AE);
 
@@ -83,7 +83,7 @@ impl<H: AhciHal> AhciDevice<H> {
         let pi = hal.mmio_read32(regs::HBA_PI);
         let np = regs::cap_np(cap);
 
-        // 2. Trouver le premier port avec un disque SATA.
+        // 2. Find the first port with a SATA drive.
         let mut found: Option<u32> = None;
         let mut n = 0u32;
         while n < np.min(32) {
@@ -101,7 +101,7 @@ impl<H: AhciHal> AhciDevice<H> {
         }
         let port = found.ok_or(AhciError::NoSataDevice)?;
 
-        // 3. Allouer les régions DMA du port.
+        // 3. Allocate the port's DMA regions.
         let clb = alloc_zeroed(&hal, 1)?;
         let fb = alloc_zeroed(&hal, 1)?;
         let ctbl = alloc_zeroed(&hal, 1)?;
@@ -124,18 +124,18 @@ impl<H: AhciHal> AhciDevice<H> {
         Ok(dev)
     }
 
-    /// Arrête le moteur de commandes, programme CLB/FB, démarre le moteur.
+    /// Stops the command engine, programs CLB/FB, and restarts the engine.
     fn rebase(&mut self) -> Result<(), AhciError> {
         self.stop_cmd()?;
 
-        // Command List Base (1 Kio aligné — page alignée le garantit).
+        // Command List Base (1 KiB aligned — guaranteed by page alignment).
         self.write_port(regs::PORT_CLB, self.clb.phys as u32);
         self.write_port(regs::PORT_CLBU, (self.clb.phys >> 32) as u32);
-        // FIS Base (256 aligné).
+        // FIS Base (256-byte aligned).
         self.write_port(regs::PORT_FB, self.fb.phys as u32);
         self.write_port(regs::PORT_FBU, (self.fb.phys >> 32) as u32);
 
-        // Effacer SERR.
+        // Clear SERR.
         self.write_port(regs::PORT_SERR, 0xFFFF_FFFF);
 
         self.start_cmd()?;
@@ -147,7 +147,7 @@ impl<H: AhciHal> AhciDevice<H> {
         cmd &= !regs::CMD_ST;
         cmd &= !regs::CMD_FRE;
         self.write_port(regs::PORT_CMD, cmd);
-        // Attendre CR et FR à 0 (bornée).
+        // Wait for CR and FR to clear (bounded).
         let mut spins = 0u32;
         loop {
             let c = self.read_port(regs::PORT_CMD);
@@ -163,7 +163,7 @@ impl<H: AhciHal> AhciDevice<H> {
     }
 
     fn start_cmd(&self) -> Result<(), AhciError> {
-        // Attendre CR=0 avant de (re)démarrer.
+        // Wait for CR=0 before (re)starting.
         let mut spins = 0u32;
         while self.read_port(regs::PORT_CMD) & regs::CMD_CR != 0 {
             spins += 1;
@@ -181,21 +181,21 @@ impl<H: AhciHal> AhciDevice<H> {
 
     fn identify(&mut self) -> Result<(), AhciError> {
         let fis = FisRegH2D::identify();
-        // IDENTIFY renvoie 512 octets dans le buffer data.
+        // IDENTIFY returns 512 bytes in the data buffer.
         self.issue_command(fis, false, 512)
             .map_err(|_| AhciError::IdentifyFailed)?;
 
-        // SAFETY: data est une page DMA valide remplie par IDENTIFY (512 octets).
+        // SAFETY: data is a valid DMA page populated by IDENTIFY (512 bytes).
         let base = self.data.virt;
         let word = |w: usize| unsafe { read_u16(base, w * 2) };
 
-        // Total secteurs LBA48 : words 100-103.
+        // Total LBA48 sectors: words 100-103.
         let total = (word(100) as u64)
             | ((word(101) as u64) << 16)
             | ((word(102) as u64) << 32)
             | ((word(103) as u64) << 48);
 
-        // Taille de secteur logique : word 106 bits 14 & 12.
+        // Logical sector size: word 106 bits 14 & 12.
         let w106 = word(106);
         let sector_size = if (w106 & (1 << 14)) != 0 && (w106 & (1 << 12)) != 0 {
             let words_per_sector = (word(117) as u32) | ((word(118) as u32) << 16);
@@ -212,7 +212,7 @@ impl<H: AhciHal> AhciDevice<H> {
         Ok(())
     }
 
-    /// Trouve un slot de commande libre (CI et SACT à 0).
+    /// Finds a free command slot (CI and SACT both 0).
     fn find_free_slot(&self) -> Option<u32> {
         let used = self.read_port(regs::PORT_CI) | self.read_port(regs::PORT_SACT);
         let mut slot = 0u32;
@@ -225,7 +225,7 @@ impl<H: AhciHal> AhciDevice<H> {
         None
     }
 
-    /// Construit la commande dans un slot, l'émet, attend sa complétion.
+    /// Builds the command in a slot, issues it, and waits for completion.
     fn issue_command(
         &mut self,
         fis: FisRegH2D,
@@ -234,12 +234,12 @@ impl<H: AhciHal> AhciDevice<H> {
     ) -> Result<(), AhciError> {
         let slot = self.find_free_slot().ok_or(AhciError::PortTimeout)?;
 
-        // 1. PRDT : 0 entrée pour une commande sans données (ex. FLUSH), sinon 1
-        //    entrée vers le buffer data.
+        // 1. PRDT: 0 entries for a data-less command (e.g. FLUSH), otherwise 1
+        //    entry pointing to the data buffer.
         let prdtl: u16 = if byte_count == 0 { 0 } else { 1 };
-        // SAFETY: ctbl est une page DMA ; offsets dans la page.
+        // SAFETY: ctbl is a DMA page; offsets are within the page.
         unsafe {
-            // FIS dans la command table.
+            // FIS in the command table.
             core::ptr::write_volatile(self.ctbl.virt.add(CTBL_FIS_OFFSET) as *mut FisRegH2D, fis);
             if prdtl == 1 {
                 let prdt =
@@ -251,9 +251,9 @@ impl<H: AhciHal> AhciDevice<H> {
             }
         }
 
-        // 2. Command header[slot] : CFL=5, W, PRDTL, CTBA=ctbl.
+        // 2. Command header[slot]: CFL=5, W, PRDTL, CTBA=ctbl.
         let header = CmdHeader::new(FIS_H2D_DWORDS, write, prdtl, self.ctbl.phys);
-        // SAFETY: clb est une page DMA ; slot < 32.
+        // SAFETY: clb is a DMA page; slot < 32.
         unsafe {
             core::ptr::write_volatile(
                 (self.clb.virt as *mut CmdHeader).add(slot as usize),
@@ -261,14 +261,14 @@ impl<H: AhciHal> AhciDevice<H> {
             );
         }
 
-        // 3. Effacer les interruptions du port et attendre que le device soit prêt.
+        // 3. Clear port interrupts and wait for the device to be ready.
         self.write_port(regs::PORT_IS, 0xFFFF_FFFF);
         self.wait_not_busy()?;
 
-        // 4. Émettre la commande.
+        // 4. Issue the command.
         self.write_port(regs::PORT_CI, 1 << slot);
 
-        // 5. Attendre la complétion (CI bit cleared) + vérifier l'erreur.
+        // 5. Wait for completion (CI bit cleared) and check for errors.
         let mut spins = 0u32;
         loop {
             if self.read_port(regs::PORT_CI) & (1 << slot) == 0 {
@@ -301,7 +301,7 @@ impl<H: AhciHal> AhciDevice<H> {
         Ok(())
     }
 
-    // ── Surface bloc ─────────────────────────────────────────────────────────
+    // ── Block interface ──────────────────────────────────────────────────────
 
     pub fn block_size(&self) -> u32 {
         EXOFS_BLOCK_SIZE as u32
@@ -336,7 +336,7 @@ impl<H: AhciHal> AhciDevice<H> {
         let (lba, sectors) = self.block_to_lba(block_id)?;
         let fis = FisRegH2D::read_write(false, lba, sectors);
         self.issue_command(fis, false, EXOFS_BLOCK_SIZE)?;
-        // SAFETY: data est une page DMA de 4096 octets remplie par le read.
+        // SAFETY: data is a 4096-byte DMA page populated by the read.
         unsafe {
             core::ptr::copy_nonoverlapping(self.data.virt, buf.as_mut_ptr(), EXOFS_BLOCK_SIZE);
         }
@@ -348,7 +348,7 @@ impl<H: AhciHal> AhciDevice<H> {
             return Err(AhciError::InvalidBuffer);
         }
         let (lba, sectors) = self.block_to_lba(block_id)?;
-        // SAFETY: data est une page DMA de 4096 octets.
+        // SAFETY: data is a 4096-byte DMA page.
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), self.data.virt, EXOFS_BLOCK_SIZE);
         }
@@ -358,11 +358,11 @@ impl<H: AhciHal> AhciDevice<H> {
 
     pub fn flush(&mut self) -> Result<(), AhciError> {
         let fis = FisRegH2D::flush();
-        // FLUSH ne transfère pas de données → PRDTL=0 (byte_count=0).
+        // FLUSH transfers no data → PRDTL=0 (byte_count=0).
         self.issue_command(fis, false, 0)
     }
 
-    // ── Accès registres port ─────────────────────────────────────────────────
+    // ── Port register access ─────────────────────────────────────────────────
 
     #[inline]
     fn read_port(&self, reg: usize) -> u32 {
@@ -377,7 +377,7 @@ impl<H: AhciHal> AhciDevice<H> {
 impl<H: AhciHal> Drop for AhciDevice<H> {
     fn drop(&mut self) {
         let _ = self.stop_cmd();
-        // SAFETY: les régions proviennent de dma_alloc et ne sont plus utilisées.
+        // SAFETY: the regions originate from dma_alloc and are no longer in use.
         unsafe {
             self.hal.dma_dealloc(self.clb);
             self.hal.dma_dealloc(self.fb);
@@ -393,8 +393,8 @@ impl<H: AhciHal> Drop for AhciDevice<H> {
 
 fn alloc_zeroed<H: AhciHal>(hal: &H, pages: usize) -> Result<DmaRegion, AhciError> {
     let region = hal.dma_alloc(pages).ok_or(AhciError::DmaExhausted)?;
-    let _ = CMD_LIST_BYTES; // documente la taille de la liste de commandes
-    // SAFETY: dma_alloc garantit pages*PAGE_SIZE octets valides à virt.
+    let _ = CMD_LIST_BYTES; // documents the command list size
+    // SAFETY: dma_alloc guarantees pages*PAGE_SIZE valid bytes at virt.
     unsafe {
         core::ptr::write_bytes(region.virt, 0, pages * PAGE_SIZE);
     }
@@ -409,7 +409,7 @@ unsafe fn read_u16(base: *const u8, off: usize) -> u16 {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Implémentations pour ExoUserspaceStorageHal
+// Implementations for ExoUserspaceStorageHal
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl AhciHal for exo_storage_common_hal::ExoUserspaceStorageHal {

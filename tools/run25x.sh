@@ -1,6 +1,6 @@
 #!/bin/bash
-# Boucle #25 : lance QEMU pc N fois, rapporte SEGV / TDCF / progression.
-# Sert à mesurer l'intermittence de #25 (timing-roulette) + corréler TDCF.
+# Loop #25: run QEMU pc N times, report SEGV / TDCF / progress.
+# Used to measure intermittency of #25 (timing-roulette) + correlate TDCF.
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 N="${1:-4}"
 i=0

@@ -1,7 +1,7 @@
 #!/bin/bash
-# Attache TOT, casse a BlobCache::insert, dump l'etat du BTreeMap a chaque insert
-# AVANT que le memmove geant (0x80000000 elts) ne detruise la memoire.
-# Compare insert#1 (map vide) et insert#2 (1 entree -> celui qui spin).
+# Attach EARLY, break at BlobCache::insert, dump BTreeMap state on each insert
+# BEFORE the giant memmove (0x80000000 elems) destroys memory.
+# Compare insert#1 (empty map) and insert#2 (1 entry -> the one that spins).
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

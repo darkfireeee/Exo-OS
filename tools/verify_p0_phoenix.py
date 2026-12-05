@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-verify_p0_phoenix.py — Vérification du PATCH-P0-PHOENIX
-Vérifie que la récupération ExoPhoenix fonctionne en production
-sans dépendre de TEST_ARMED.
+verify_p0_phoenix.py — Verification of PATCH-P0-PHOENIX
+Verifies that ExoPhoenix recovery works in production
+without depending on TEST_ARMED.
 """
 import sys, os, re
 
@@ -34,22 +34,22 @@ print("=" * 60)
 
 path = "kernel/src/exophoenix/resurrection.rs"
 checks = [
-    # La nouvelle logique phoenix_ready doit être présente
+    # The new phoenix_ready logic must be present
     (r'let phoenix_ready\s*=\s*PHOENIX_STATE\.load\(Ordering::Acquire\)', True,
      "phoenix_ready vérifie PHOENIX_STATE.load()"),
-    # test_triggered doit remplacer le swap direct
+    # test_triggered must replace the direct swap
     (r'let test_triggered\s*=\s*TEST_ARMED\.swap\(false,\s*Ordering::AcqRel\)', True,
      "test_triggered = TEST_ARMED.swap(false, ...)"),
-    # La condition combinée doit utiliser les deux variables
+    # The combined condition must use both variables
     (r'if !phoenix_ready && !test_triggered', True,
      "Condition combinée !phoenix_ready && !test_triggered"),
-    # L'ancien guard direct ne doit plus exister (ligne seule avec TEST_ARMED gate)
+    # The old direct guard must no longer exist (standalone line with TEST_ARMED gate)
     (r'^\s+if !TEST_ARMED\.swap\(false,\s*Ordering::AcqRel\)\s*\{\s*\n\s+return false;\s*\n\s+\}',
      False, "Ancien guard TEST_ARMED direct supprimé"),
-    # Appel final à recover_kernel_a toujours présent
+    # Final call to recover_kernel_a still present
     (r'recover_kernel_a\(reason,\s*frame\)', True,
      "recover_kernel_a() toujours appelé en sortie"),
-    # Commentaire PATCH présent
+    # PATCH comment present
     (r'PATCH-P0-PHOENIX', True,
      "Commentaire PATCH-P0-PHOENIX présent"),
 ]

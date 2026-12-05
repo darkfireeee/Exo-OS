@@ -71,7 +71,7 @@ impl MemoryReply {
 
 pub fn register_endpoint() {
     let name = b"memory_server";
-    // SAFETY: buffer statique valide et endpoint fixe du serveur Ring 1.
+    // SAFETY: valid static buffer and fixed Ring 1 server endpoint.
     unsafe {
         let _ = syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
@@ -83,7 +83,7 @@ pub fn register_endpoint() {
 }
 
 pub fn recv_request(request: &mut MemoryRequest) -> Result<bool, i64> {
-    // SAFETY: le noyau écrit dans `request`, taille bornée à la struct ABI.
+    // SAFETY: the kernel writes into `request`, size bounded to the ABI struct.
     let rc = unsafe {
         syscall::syscall4(
             syscall::SYS_IPC_RECV,
@@ -108,7 +108,7 @@ pub fn send_reply(destination_pid: u32, reply: &MemoryReply) -> i64 {
 }
 
 pub fn send_heartbeat() -> MemoryReply {
-    // SAFETY: lecture simple du PID courant via syscall sans effet de bord.
+    // SAFETY: simple read of the current PID via syscall with no side effects.
     let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
     if pid < 0 {
         MemoryReply::error(pid)

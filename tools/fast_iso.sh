@@ -1,7 +1,7 @@
 #!/bin/bash
-# Build ISO RAPIDE pour itération : NE recompile PAS Kernel A (ExoPhoenix release+LTO,
-# ~10 min). Réutilise l'image kernel-a-debug.elf existante et ne reconstruit que le
-# Kernel B (debug). Rootfs réutilisé tel quel (passer REBUILD_ROOTFS=1 pour le refaire).
+# FAST ISO build for iteration: does NOT recompile Kernel A (ExoPhoenix release+LTO,
+# ~10 min). Reuses the existing kernel-a-debug.elf image and only rebuilds
+# Kernel B (debug). Rootfs reused as-is (pass REBUILD_ROOTFS=1 to rebuild it).
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 KA="$(pwd)/target/exophoenix/kernel-a-debug.elf"
@@ -13,7 +13,7 @@ if [ "$REBUILD_ROOTFS" = "1" ]; then echo "=== rootfs ==="; make rootfs-image >/
 echo "=== ISO ==="
 rm -rf iso_build; mkdir -p iso_build/boot/grub
 cp target/x86_64-unknown-none/debug/exo-os-kernel iso_build/boot/exo-os-kernel
-# FIX-BOOT-LEGACY : strip pour rendre le kernel bootable sur BIOS legacy (cf Makefile _make_iso).
+# FIX-BOOT-LEGACY: strip to make the kernel bootable on legacy BIOS (see Makefile _make_iso).
 strip --strip-all iso_build/boot/exo-os-kernel 2>/dev/null || objcopy --strip-all iso_build/boot/exo-os-kernel 2>/dev/null || true
 cp bootloader/grub.cfg iso_build/boot/grub/grub.cfg
 grub-mkrescue -o exo-os.iso iso_build --compress=xz 2>&1 | grep -iE "error|produced|completed" | tail -1

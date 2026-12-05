@@ -1,10 +1,10 @@
 #!/bin/bash
-# Run propre post-nettoyage : build + QEMU 150s + observation des logs init/serveurs
-# permanents (les marqueurs E9 temporaires ont été retirés). Timer obligatoire.
+# Clean post-cleanup run: build + QEMU 150s + observation of init/permanent server
+# logs (temporary E9 markers have been removed). Timer required.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1
-# Touch tous les fichiers édités (mtime Windows->WSL) pour forcer la recompilation.
+# Touch all edited files (Windows->WSL mtime) to force recompilation.
 touch kernel/src/arch/x86_64/exceptions.rs kernel/src/arch/x86_64/syscall.rs \
   kernel/src/scheduler/core/switch.rs kernel/src/syscall/fast_path.rs \
   kernel/src/fs/exofs/storage/virtio_adapter.rs servers/init_server/src/*.rs

@@ -1,20 +1,20 @@
 // drivers/fs/src/lib.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// exo-os-driver-fs — Pilotes FS tiers  (Exo-OS · crate séparé)
+// exo-os-driver-fs — Third-party FS drivers  (Exo-OS · separate crate)
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Ce crate contient les pilotes pour les systèmes de fichiers TIERS :
-//   • ext4  — lecture/écriture de disques Linux ext4 standard
-//   • fat32 — lecture/écriture de clés USB FAT32
+// This crate contains drivers for THIRD-PARTY filesystems:
+//   • ext4  — read/write access for standard Linux ext4 disks
+//   • fat32 — read/write access for FAT32 USB drives
 //
-// ISOLATION :
-//   Ce crate est TOTALEMENT INDÉPENDANT du kernel.
-//   Il ne dépend pas de crate::fs::*, crate::memory::*, etc.
-//   Il définit ses propres types d'erreur et structures de données.
-//   Le kernel l'appelle via le registre VFS (FsTypeRegistry).
+// ISOLATION:
+//   This crate is COMPLETELY INDEPENDENT from the kernel.
+//   It does not depend on crate::fs::*, crate::memory::*, etc.
+//   It defines its own error types and data structures.
+//   The kernel invokes it via the VFS registry (FsTypeRegistry).
 //
-// DOC6 FS/ v2 — règles FS-EXT4-01..04 et FS-FAT32-01..05.
+// DOC6 FS/ v2 — rules FS-EXT4-01..04 and FS-FAT32-01..05.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 #![no_std]
@@ -22,37 +22,37 @@
 
 extern crate alloc;
 
-/// Pilote ext4 classique (format Linux standard — pas ext4plus).
+/// Classic ext4 driver (standard Linux format — not ext4plus).
 pub mod ext4;
 
-/// Pilote FAT32 (clés USB, échange universel Windows/Linux/Mac).
+/// FAT32 driver (USB drives, universal Windows/Linux/Mac exchange).
 pub mod fat32;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Types d'erreur partagés
+// Shared error types
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsDriverError {
-    /// Mauvaise signature de format (magic invalide).
+    /// Invalid format signature (invalid magic).
     BadSignature,
-    /// Ce n'est pas le bon type de FS (FAT12/FAT16 au lieu de FAT32, etc.).
+    /// Wrong filesystem type (FAT12/FAT16 instead of FAT32, etc.).
     WrongFsType,
-    /// Ce disque est ext4plus — utiliser le driver ext4plus du kernel.
+    /// This disk is ext4plus — use the kernel ext4plus driver.
     IsExt4Plus,
-    /// Flags INCOMPAT inconnus — refus de monter pour protéger les données.
+    /// Unknown INCOMPAT flags — refusing to mount to protect data.
     UnknownIncompatFlags { flags: u32 },
-    /// Journal non propre — monter en lecture seule seulement.
+    /// Dirty journal — mount read-only only.
     JournalNeedsRecovery,
-    /// Erreur I/O lors de la lecture.
+    /// I/O error during read.
     IoError,
-    /// Paramètre invalide (BPB corrompu, offset hors limites, etc.).
+    /// Invalid parameter (corrupted BPB, out-of-bounds offset, etc.).
     InvalidParameter,
-    /// Plus d'espace disponible.
+    /// No space left.
     NoSpace,
-    /// Pas de mémoire disponible.
+    /// Out of memory.
     OutOfMemory,
-    /// Fichier/répertoire non trouvé.
+    /// File/directory not found.
     NotFound,
 }
 

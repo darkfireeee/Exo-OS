@@ -1,13 +1,13 @@
 // drivers/fs/src/fat32/mod.rs
 //
-// FAT32 — Point d'entrée  (exo-os-driver-fs)
+// FAT32 — Entry point  (exo-os-driver-fs)
 //
-// RÈGLES APPLIQUÉES :
-//   FS-FAT32-01 : cluster_count >= 65525 → sinon refus (WrongFsType)
-//   FS-FAT32-02 : permissions 0o777 — FAT32 n'a pas d'owner UNIX
-//   FS-FAT32-03 : noexec immuable — jamais exécuter depuis FAT32
-//   FS-FAT32-04 : LFN reconstruits en ordre inverse (dir_entry.rs)
-//   FS-FAT32-05 : FAT1 + FAT2 toujours écrites ensemble (fat_table.rs)
+// APPLIED RULES:
+//   FS-FAT32-01: cluster_count >= 65525 → otherwise reject (WrongFsType)
+//   FS-FAT32-02: permissions 0o777 — FAT32 has no UNIX owner
+//   FS-FAT32-03: immutable noexec — never execute from FAT32
+//   FS-FAT32-04: LFNs reconstructed in reverse order (dir_entry.rs)
+//   FS-FAT32-05: FAT1 + FAT2 always written together (fat_table.rs)
 
 pub mod bpb;
 pub mod compat;
@@ -24,12 +24,12 @@ pub use dir_entry::{Fat32DirEntry, DirEntryParsed, parse_dir_cluster, lfn_checks
 pub use cluster::{cluster_to_sector, cluster_is_valid};
 pub use alloc::{find_free_cluster, alloc_reset_hint};
 
-// ── permissions FAT32 ────────────────────────────────────────────────────────
+// ── FAT32 permissions ────────────────────────────────────────────────────────
 
-/// RÈGLE FS-FAT32-02 : permissions 0o777 pour tous les fichiers FAT32.
-/// FAT32 n'a pas de notion de propriétaire UNIX.
+/// RULE FS-FAT32-02: permissions 0o777 for all FAT32 files.
+/// FAT32 has no concept of UNIX ownership.
 pub const FAT32_DEFAULT_PERMISSIONS: u16 = 0o777;
 
-/// RÈGLE FS-FAT32-03 : montage toujours avec MS_NOEXEC.
-/// Jamais exécuter un binaire ELF depuis une partition FAT32.
+/// RULE FS-FAT32-03: always mount with MS_NOEXEC.
+/// Never execute an ELF binary from a FAT32 partition.
 pub const FAT32_MOUNT_NOEXEC: bool = true;

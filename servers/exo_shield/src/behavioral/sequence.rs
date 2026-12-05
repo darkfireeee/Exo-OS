@@ -1,65 +1,65 @@
-//! # Sequence Analysis — Détection de séquences comportementales
+//! # Sequence Analysis — Behavioral sequence detection
 //!
-//! Analyse de séquences ordonnées de comportements via machines à états.
-//! Détecte les patterns d'attaque qui ne sont visibles que dans l'ordre
-//! chronologique des événements (ex : open → write → exec = shellcode).
+//! Ordered behavioral sequence analysis via state machines.
+//! Detects attack patterns that are only visible in the chronological
+//! order of events (e.g., open → write → exec = shellcode).
 //!
-//! ## Fonctionnalités
-//! - Détection de séquences ordonnées (max 16 séquences simultanées)
-//! - Machine à états par séquence (max 8 états par séquence)
-//! - Timeout TSC par étape
-//! - Génération d'alertes quand une séquence complète est détectée
+//! ## Features
+//! - Ordered sequence detection (max 16 simultaneous sequences)
+//! - Per-sequence state machine (max 8 states per sequence)
+//! - Per-step TSC timeout
+//! - Alert generation when a complete sequence is detected
 //!
-//! ## Règles
-//! - NS-01 : uniquement core::sync::atomic + spin, pas de heap
-//! - Zéro stub, zéro TODO, zéro placeholder
+//! ## Rules
+//! - NS-01: core::sync::atomic + spin only, no heap
+//! - Zero stubs, zero TODOs, zero placeholders
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Nombre maximum de séquences détectées simultanément.
+/// Maximum number of simultaneously detected sequences.
 pub const MAX_SEQUENCES: usize = 16;
 
-/// Nombre maximum d'états par séquence.
+/// Maximum number of states per sequence.
 pub const MAX_SEQUENCE_STEPS: usize = 8;
 
-/// Taille max du nom de séquence.
+/// Maximum sequence name size.
 pub const SEQUENCE_NAME_SIZE: usize = 24;
 
-/// Nombre maximum d'alertes de séquence.
+/// Maximum number of sequence alerts.
 pub const MAX_SEQUENCE_ALERTS: usize = 16;
 
-/// Timeout par défaut pour une étape (en cycles TSC, ~1 seconde à 3 GHz).
+/// Default timeout for a step (in TSC cycles, ~1 second at 3 GHz).
 pub const DEFAULT_STEP_TIMEOUT_TSC: u64 = 3_000_000_000;
 
-/// Timeout global pour une séquence complète.
+/// Global timeout for a complete sequence.
 pub const DEFAULT_SEQUENCE_TIMEOUT_TSC: u64 = 30_000_000_000;
 
-// ── Type d'événement ─────────────────────────────────────────────────────────
+// ── Event type ───────────────────────────────────────────────────────────────
 
-/// Type d'événement comportemental.
+/// Behavioral event type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum EventType {
-    /// Appel système.
+    /// System call.
     Syscall = 0,
-    /// Accès mémoire.
+    /// Memory access.
     MemAccess = 1,
-    /// Activité réseau.
+    /// Network activity.
     NetConnect = 2,
-    /// Appel IPC.
+    /// IPC call.
     IpcCall = 3,
-    /// Accès fichier.
+    /// File access.
     FileAccess = 4,
-    /// Changement de privilège.
+    /// Privilege change.
     PrivChange = 5,
-    /// Création de processus.
+    /// Process creation.
     ProcessCreate = 6,
     /// Signal.
     Signal = 7,
-    /// Personnalisé.
+    /// Custom.
     Custom = 8,
 }
 
@@ -80,21 +80,21 @@ impl EventType {
     }
 }
 
-// ── Événement ────────────────────────────────────────────────────────────────
+// ── Event ────────────────────────────────────────────────────────────────────
 
-/// Un événement comportemental observé.
+/// An observed behavioral event.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BehaviorEvent {
-    /// Type d'événement.
+    /// Event type.
     pub event_type: EventType,
-    /// PID du processus source.
+    /// Source process PID.
     pub pid: u32,
-    /// Code de l'événement (numéro de syscall, type d'accès, etc.).
+    /// Event code (syscall number, access type, etc.).
     pub event_code: u64,
-    /// Paramètre additionnel (adresse, port, etc.).
+    /// Additional parameter (address, port, etc.).
     pub param: u64,
-    /// Horodatage TSC.
+    /// TSC timestamp.
     pub timestamp_tsc: u64,
 }
 
@@ -130,21 +130,21 @@ impl BehaviorEvent {
     }
 }
 
-// ── Condition de transition ──────────────────────────────────────────────────
+// ── Transition condition ─────────────────────────────────────────────────────
 
-/// Condition de transition entre deux états d'une séquence.
+/// Transition condition between two states of a sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub enum TransitionCondition {
-    /// Événement exact (type + code).
+    /// Exact event (type + code).
     ExactMatch = 0,
-    /// Type d'événement uniquement.
+    /// Event type only.
     TypeMatch = 1,
-    /// Plage de codes (min..=max).
+    /// Code range (min..=max).
     CodeRange = 2,
-    /// Paramètre dans une plage.
+    /// Parameter within a range.
     ParamRange = 3,
-    /// N'importe quel événement (toujours vrai).
+    /// Any event (always true).
     Any = 4,
 }
 
@@ -161,31 +161,31 @@ impl TransitionCondition {
     }
 }
 
-// ── Étape de séquence ────────────────────────────────────────────────────────
+// ── Sequence step ────────────────────────────────────────────────────────────
 
-/// Une étape (transition) dans une séquence comportementale.
+/// A step (transition) in a behavioral sequence.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SequenceStep {
-    /// Type d'événement attendu.
+    /// Expected event type.
     pub expected_type: EventType,
-    /// Condition de transition.
+    /// Transition condition.
     pub condition: TransitionCondition,
-    /// Code d'événement attendu (pour ExactMatch).
+    /// Expected event code (for ExactMatch).
     pub expected_code: u64,
-    /// Borne inférieure du code (pour CodeRange).
+    /// Code lower bound (for CodeRange).
     pub code_min: u64,
-    /// Borne supérieure du code (pour CodeRange).
+    /// Code upper bound (for CodeRange).
     pub code_max: u64,
-    /// Paramètre minimum (pour ParamRange).
+    /// Minimum parameter (for ParamRange).
     pub param_min: u64,
-    /// Paramètre maximum (pour ParamRange).
+    /// Maximum parameter (for ParamRange).
     pub param_max: u64,
-    /// Timeout pour cette étape (en cycles TSC).
+    /// Timeout for this step (in TSC cycles).
     pub timeout_tsc: u64,
-    /// La transition doit-elle venir du même PID ?
+    /// Whether the transition must come from the same PID.
     pub same_pid: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 7],
 }
 
@@ -205,7 +205,7 @@ impl SequenceStep {
         }
     }
 
-    /// Crée une étape avec correspondance exacte.
+    /// Creates a step with an exact match.
     pub fn exact(event_type: EventType, code: u64) -> Self {
         Self {
             expected_type: event_type,
@@ -217,7 +217,7 @@ impl SequenceStep {
         }
     }
 
-    /// Crée une étape avec correspondance de type uniquement.
+    /// Creates a step with a type-only match.
     pub fn type_only(event_type: EventType) -> Self {
         Self {
             expected_type: event_type,
@@ -228,7 +228,7 @@ impl SequenceStep {
         }
     }
 
-    /// Crée une étape avec plage de codes.
+    /// Creates a step with a code range.
     pub fn code_range(event_type: EventType, min: u64, max: u64) -> Self {
         Self {
             expected_type: event_type,
@@ -241,7 +241,7 @@ impl SequenceStep {
         }
     }
 
-    /// Crée une étape "n'importe quel événement".
+    /// Creates an "any event" step.
     pub fn any_event() -> Self {
         Self {
             condition: TransitionCondition::Any,
@@ -251,21 +251,21 @@ impl SequenceStep {
         }
     }
 
-    /// Définit le timeout de cette étape.
+    /// Sets the timeout for this step.
     pub fn with_timeout(mut self, timeout_tsc: u64) -> Self {
         self.timeout_tsc = timeout_tsc;
         self
     }
 
-    /// Autorise les événements d'autres PIDs.
+    /// Allows events from other PIDs.
     pub fn allow_cross_pid(mut self) -> Self {
         self.same_pid = false;
         self
     }
 
-    /// Vérifie si un événement satisfait la condition de cette étape.
+    /// Checks whether an event satisfies this step's condition.
     pub fn matches(&self, event: &BehaviorEvent, last_pid: u32) -> bool {
-        // Vérifier le PID si nécessaire
+        // Check PID if required
         if self.same_pid && event.pid != last_pid && last_pid != 0 {
             return false;
         }
@@ -290,25 +290,25 @@ impl SequenceStep {
     }
 }
 
-// ── Définition de séquence ───────────────────────────────────────────────────
+// ── Sequence definition ──────────────────────────────────────────────────────
 
-/// Définition d'une séquence comportementale à détecter.
+/// Definition of a behavioral sequence to detect.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SequenceDefinition {
-    /// Nom de la séquence.
+    /// Sequence name.
     pub name: [u8; SEQUENCE_NAME_SIZE],
-    /// Étapes de la séquence.
+    /// Sequence steps.
     pub steps: [SequenceStep; MAX_SEQUENCE_STEPS],
-    /// Nombre d'étapes actives.
+    /// Number of active steps.
     pub step_count: u8,
-    /// Sévérité de la séquence (0..=3).
+    /// Sequence severity (0..=3).
     pub severity: u8,
-    /// Timeout global de la séquence (en cycles TSC).
+    /// Global sequence timeout (in TSC cycles).
     pub global_timeout_tsc: u64,
-    /// La séquence est-elle active ?
+    /// Whether the sequence is enabled.
     pub enabled: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 2],
 }
 
@@ -325,7 +325,7 @@ impl SequenceDefinition {
         }
     }
 
-    /// Crée une nouvelle définition de séquence.
+    /// Creates a new sequence definition.
     pub fn new(name: &[u8], severity: u8) -> Self {
         let mut name_buf = [0u8; SEQUENCE_NAME_SIZE];
         let len = name.len().min(SEQUENCE_NAME_SIZE - 1);
@@ -341,7 +341,7 @@ impl SequenceDefinition {
         }
     }
 
-    /// Ajoute une étape à la séquence.
+    /// Adds a step to the sequence.
     pub fn add_step(&mut self, step: SequenceStep) -> bool {
         if self.step_count as usize >= MAX_SEQUENCE_STEPS {
             return false;
@@ -351,7 +351,7 @@ impl SequenceDefinition {
         true
     }
 
-    /// Retourne le nom comme slice.
+    /// Returns the name as a slice.
     pub fn name_slice(&self) -> &[u8] {
         let mut len = 0usize;
         while len < SEQUENCE_NAME_SIZE && self.name[len] != 0 {
@@ -361,31 +361,31 @@ impl SequenceDefinition {
     }
 }
 
-// ── État d'une séquence en cours ─────────────────────────────────────────────
+// ── Active sequence state ────────────────────────────────────────────────────
 
-/// État d'une séquence en cours de détection.
+/// State of a sequence currently being detected.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SequenceState {
-    /// Index de la définition de séquence.
+    /// Index of the sequence definition.
     pub def_index: usize,
-    /// PID associé (premier événement).
+    /// Associated PID (first event).
     pub pid: u32,
-    /// Étape actuelle (0 = en attente du premier événement).
+    /// Current step (0 = waiting for the first event).
     pub current_step: u8,
-    /// Nombre total d'étapes.
+    /// Total number of steps.
     pub total_steps: u8,
-    /// Horodatage TSC du début de la séquence.
+    /// TSC timestamp of the sequence start.
     pub start_tsc: u64,
-    /// Horodatage TSC du dernier événement correspondant.
+    /// TSC timestamp of the last matching event.
     pub last_event_tsc: u64,
-    /// PID du dernier événement.
+    /// PID of the last event.
     pub last_pid: u32,
-    /// L'état est-il actif ?
+    /// Whether the state is active.
     pub active: bool,
-    /// Nombre de fois que cette séquence a été complétée.
+    /// Number of times this sequence has been completed.
     pub completion_count: u32,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 3],
 }
 
@@ -405,12 +405,12 @@ impl SequenceState {
         }
     }
 
-    /// Vérifie si la séquence est complète.
+    /// Checks whether the sequence is complete.
     pub fn is_complete(&self) -> bool {
         self.active && self.current_step >= self.total_steps
     }
 
-    /// Vérifie si la séquence a expiré.
+    /// Checks whether the sequence has timed out.
     pub fn is_timed_out(&self, now_tsc: u64, global_timeout: u64) -> bool {
         if !self.active {
             return false;
@@ -419,27 +419,27 @@ impl SequenceState {
     }
 }
 
-// ── Alerte de séquence ───────────────────────────────────────────────────────
+// ── Sequence alert ───────────────────────────────────────────────────────────
 
-/// Alerte générée quand une séquence est détectée.
+/// Alert generated when a sequence is detected.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SequenceAlert {
-    /// Index de la définition de séquence.
+    /// Index of the sequence definition.
     pub def_index: usize,
-    /// PID du processus.
+    /// Process PID.
     pub pid: u32,
-    /// Sévérité.
+    /// Severity.
     pub severity: u8,
-    /// Durée totale de la séquence (en cycles TSC).
+    /// Total duration of the sequence (in TSC cycles).
     pub duration_tsc: u64,
-    /// Horodatage de la détection.
+    /// Detection timestamp.
     pub timestamp_tsc: u64,
-    /// Nombre de fois que cette séquence a été vue.
+    /// Number of times this sequence has been seen.
     pub occurrence: u32,
-    /// L'alerte est-elle valide ?
+    /// Whether the alert is valid.
     pub valid: bool,
-    /// Réservé.
+    /// Reserved.
     _reserved: [u8; 3],
 }
 
@@ -458,7 +458,7 @@ impl SequenceAlert {
     }
 }
 
-// ── Détecteur de séquences ───────────────────────────────────────────────────
+// ── Sequence detector ────────────────────────────────────────────────────────
 
 static SEQUENCE_DETECTOR: Mutex<SequenceDetectorInner> = Mutex::new(SequenceDetectorInner::new());
 
@@ -490,7 +490,7 @@ impl SequenceDetectorInner {
     }
 }
 
-// ── Lecture TSC ──────────────────────────────────────────────────────────────
+// ── Read TSC ─────────────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_tsc() -> u64 {
@@ -507,12 +507,12 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-// ── API publique ─────────────────────────────────────────────────────────────
+// ── Public API ───────────────────────────────────────────────────────────────
 
-/// Ajoute une définition de séquence.
+/// Adds a sequence definition.
 ///
-/// # Retour
-/// - L'index de la définition si succès, ou MAX_SEQUENCES si plein.
+/// # Returns
+/// - The definition index on success, or MAX_SEQUENCES if full.
 pub fn add_sequence(def: &SequenceDefinition) -> usize {
     let mut det = SEQUENCE_DETECTOR.lock();
 
@@ -526,7 +526,7 @@ pub fn add_sequence(def: &SequenceDefinition) -> usize {
     idx
 }
 
-/// Supprime une définition de séquence.
+/// Removes a sequence definition.
 pub fn remove_sequence(index: usize) -> bool {
     let mut det = SEQUENCE_DETECTOR.lock();
     if index >= det.def_count {
@@ -534,7 +534,7 @@ pub fn remove_sequence(index: usize) -> bool {
     }
     det.definitions[index].enabled = false;
 
-    // Supprimer aussi les états actifs associés
+    // Also remove associated active states
     for i in 0..det.state_count {
         if det.active_states[i].active && det.active_states[i].def_index == index {
             det.active_states[i].active = false;
@@ -543,7 +543,7 @@ pub fn remove_sequence(index: usize) -> bool {
     true
 }
 
-/// Active une définition de séquence.
+/// Enables a sequence definition.
 pub fn enable_sequence(index: usize) -> bool {
     let mut det = SEQUENCE_DETECTOR.lock();
     if index >= det.def_count {
@@ -553,7 +553,7 @@ pub fn enable_sequence(index: usize) -> bool {
     true
 }
 
-/// Désactive une définition de séquence.
+/// Disables a sequence definition.
 pub fn disable_sequence(index: usize) -> bool {
     let mut det = SEQUENCE_DETECTOR.lock();
     if index >= det.def_count {
@@ -561,7 +561,7 @@ pub fn disable_sequence(index: usize) -> bool {
     }
     det.definitions[index].enabled = false;
 
-    // Supprimer les états actifs associés
+    // Remove associated active states
     for i in 0..det.state_count {
         if det.active_states[i].active && det.active_states[i].def_index == index {
             det.active_states[i].active = false;
@@ -570,14 +570,14 @@ pub fn disable_sequence(index: usize) -> bool {
     true
 }
 
-/// Trouve ou crée un slot d'état pour une séquence.
+/// Finds or creates a state slot for a sequence.
 fn find_or_create_state(
     det: &mut SequenceDetectorInner,
     def_index: usize,
     pid: u32,
     now_tsc: u64,
 ) -> Option<usize> {
-    // Chercher un état existant pour cette définition et ce PID
+    // Look for an existing state for this definition and PID
     for i in 0..det.state_count {
         if det.active_states[i].active
             && det.active_states[i].def_index == def_index
@@ -587,7 +587,7 @@ fn find_or_create_state(
         }
     }
 
-    // Chercher un slot libre
+    // Look for a free slot
     for i in 0..det.state_count {
         if !det.active_states[i].active {
             det.active_states[i] = SequenceState {
@@ -606,7 +606,7 @@ fn find_or_create_state(
         }
     }
 
-    // Créer un nouveau slot
+    // Create a new slot
     if det.state_count < MAX_SEQUENCES {
         let idx = det.state_count;
         det.active_states[idx] = SequenceState {
@@ -625,7 +625,7 @@ fn find_or_create_state(
         return Some(idx);
     }
 
-    // Réutiliser le slot le plus ancien
+    // Reuse the oldest slot
     let mut oldest_tsc = u64::MAX;
     let mut oldest_idx = 0;
     for i in 0..det.state_count {
@@ -649,13 +649,13 @@ fn find_or_create_state(
     Some(oldest_idx)
 }
 
-/// Soumet un événement au détecteur de séquences.
+/// Submits an event to the sequence detector.
 ///
-/// L'événement est comparé contre toutes les séquences actives.
-/// Si une séquence est complétée, une alerte est générée.
+/// The event is checked against all active sequences.
+/// If a sequence completes, an alert is generated.
 ///
-/// # Retour
-/// - Le nombre de séquences qui ont progressé.
+/// # Returns
+/// - The number of sequences that progressed.
 pub fn submit_event(event: &BehaviorEvent) -> usize {
     let mut det = SEQUENCE_DETECTOR.lock();
     let now_tsc = event.timestamp_tsc;
@@ -663,7 +663,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
 
     TOTAL_EVENTS_PROCESSED.fetch_add(1, Ordering::Relaxed);
 
-    // 1. Vérifier les timeouts des séquences actives
+    // 1. Check timeouts of active sequences
     for i in 0..det.state_count {
         let mut state = det.active_states[i];
         if !state.active {
@@ -677,7 +677,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
             continue;
         }
 
-        // Vérifier le timeout de l'étape actuelle
+        // Check current step timeout
         if state.current_step > 0 && state.current_step < state.total_steps {
             let step = &def.steps[state.current_step as usize];
             if now_tsc.wrapping_sub(state.last_event_tsc) > step.timeout_tsc {
@@ -691,7 +691,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
         det.active_states[i] = state;
     }
 
-    // 2. Essayer de faire progresser les séquences actives
+    // 2. Try to advance active sequences
     for i in 0..det.state_count {
         let mut state = det.active_states[i];
         if !state.active {
@@ -704,7 +704,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
         }
 
         if state.current_step >= state.total_steps {
-            continue; // Séquence déjà complète
+            continue; // Sequence already complete
         }
 
         let step = &def.steps[state.current_step as usize];
@@ -714,7 +714,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
             state.last_pid = event.pid;
             progressed += 1;
 
-            // Vérifier si la séquence est complète
+            // Check if the sequence is complete
             if state.current_step >= state.total_steps {
                 let duration = now_tsc.wrapping_sub(state.start_tsc);
                 let def_index = state.def_index;
@@ -722,7 +722,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
                 let severity = def.severity;
                 let completion_count = state.completion_count + 1;
 
-                // Générer une alerte
+                // Generate an alert
                 let alert = SequenceAlert {
                     def_index,
                     pid,
@@ -741,7 +741,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
                     det.alert_count += 1;
                 }
 
-                // Réinitialiser l'état pour les occurrences futures
+                // Reset state for future occurrences
                 state.completion_count = completion_count;
                 state.current_step = 0;
                 state.start_tsc = now_tsc;
@@ -753,14 +753,14 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
         }
     }
 
-    // 3. Essayer de démarrer de nouvelles séquences avec cet événement
+    // 3. Try to start new sequences with this event
     for def_idx in 0..det.def_count {
         let def = det.definitions[def_idx];
         if !def.enabled || def.step_count == 0 {
             continue;
         }
 
-        // Vérifier si on a déjà un état actif pour cette définition et ce PID
+        // Check if we already have an active state for this definition and PID
         let mut already_active = false;
         for i in 0..det.state_count {
             if det.active_states[i].active
@@ -775,7 +775,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
             continue;
         }
 
-        // Vérifier si le premier step correspond
+        // Check if the first step matches
         let first_step = &def.steps[0];
         if first_step.matches(event, event.pid) {
             if let Some(state_idx) = find_or_create_state(&mut det, def_idx, event.pid, now_tsc) {
@@ -785,7 +785,7 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
                 state.last_pid = event.pid;
                 progressed += 1;
 
-                // Vérifier si la séquence est déjà complète (1 seul step)
+                // Check if the sequence is already complete (single step)
                 if state.current_step >= state.total_steps {
                     let duration = now_tsc.wrapping_sub(state.start_tsc);
                     let alert = SequenceAlert {
@@ -821,10 +821,10 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
     progressed
 }
 
-/// Récupère les alertes de séquence récentes.
+/// Retrieves recent sequence alerts.
 ///
-/// # Retour
-/// Le nombre d'alertes copiées.
+/// # Returns
+/// The number of alerts copied.
 pub fn get_alerts(buffer: &mut [SequenceAlert], max_count: usize) -> usize {
     let det = SEQUENCE_DETECTOR.lock();
     let limit = max_count.min(buffer.len()).min(det.alert_count);
@@ -848,10 +848,10 @@ pub fn get_alerts(buffer: &mut [SequenceAlert], max_count: usize) -> usize {
     copied
 }
 
-/// Retourne les états actifs des séquences.
+/// Returns active sequence states.
 ///
-/// # Retour
-/// Le nombre d'états copiés.
+/// # Returns
+/// The number of states copied.
 pub fn get_active_states(buffer: &mut [SequenceState], max_count: usize) -> usize {
     let det = SEQUENCE_DETECTOR.lock();
     let limit = max_count.min(buffer.len());
@@ -867,7 +867,7 @@ pub fn get_active_states(buffer: &mut [SequenceState], max_count: usize) -> usiz
     copied
 }
 
-/// Réinitialise toutes les séquences actives.
+/// Resets all active sequences.
 pub fn reset_active_sequences() {
     let mut det = SEQUENCE_DETECTOR.lock();
     for i in 0..det.state_count {
@@ -875,7 +875,7 @@ pub fn reset_active_sequences() {
     }
 }
 
-/// Nettoie les séquences expirées (à appeler périodiquement).
+/// Cleans up expired sequences (to be called periodically).
 pub fn cleanup_expired() -> u32 {
     let mut det = SEQUENCE_DETECTOR.lock();
     let now_tsc = read_tsc();
@@ -911,7 +911,7 @@ pub fn cleanup_expired() -> u32 {
     cleaned
 }
 
-/// Statistiques du détecteur de séquences.
+/// Sequence detector statistics.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SequenceStats {
@@ -923,7 +923,7 @@ pub struct SequenceStats {
     pub alert_count: usize,
 }
 
-/// Retourne les statistiques du détecteur.
+/// Returns the detector statistics.
 pub fn get_sequence_stats() -> SequenceStats {
     let det = SEQUENCE_DETECTOR.lock();
     let mut active = 0usize;
@@ -942,7 +942,7 @@ pub fn get_sequence_stats() -> SequenceStats {
     }
 }
 
-/// Initialise le détecteur de séquences.
+/// Initializes the sequence detector.
 pub fn sequence_init() {
     let mut det = SEQUENCE_DETECTOR.lock();
     for i in 0..MAX_SEQUENCES {

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Rebuild forcé (touch kernel) + test q35 (régression) ET pc+IDE (legacy PC + pilote ATA).
+# Forced rebuild (touch kernel) + q35 (regression) AND pc+IDE (legacy PC + ATA driver) test.
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 qemu-system-x86 2>/dev/null; sleep 1

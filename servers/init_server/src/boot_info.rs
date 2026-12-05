@@ -1,7 +1,7 @@
-//! BootInfo userspace pour `init_server`.
+//! Userspace BootInfo for `init_server`.
 //!
-//! Le kernel doit mapper cette structure en lecture seule dans la VMA de PID 1
-//! et passer son adresse virtuelle en premier argument de `_start()`.
+//! The kernel must map this structure read-only into PID 1's VMA
+//! and pass its virtual address as the first argument to `_start()`.
 
 use core::mem::size_of;
 use exo_phoenix_ssr::{PhoenixError, PhoenixRecovery, PhoenixSafe};
@@ -90,8 +90,8 @@ impl BootInfo {
             return None;
         }
 
-        // SAFETY: l'appelant garantit que `boot_info_virt` pointe une page
-        // `BootInfo` mappée en lecture seule dans l'espace d'adressage de PID 1.
+        // SAFETY: the caller guarantees that `boot_info_virt` points to a
+        // read-only mapped `BootInfo` page in PID 1's address space.
         Some(&*(boot_info_virt as *const Self))
     }
 }

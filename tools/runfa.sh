@@ -1,6 +1,6 @@
 #!/bin/bash
-# Probe FA : toutes les fautes Ring3 d'init. Adresse répétée = boucle #PF ;
-# adresses variées = progression (lente). Init est propre (aucune instrumentation).
+# Probe FA: all Ring3 faults of init. Repeated address = #PF loop;
+# varied addresses = (slow) progress. Init is clean (no instrumentation).
 source ~/.profile 2>/dev/null; export PATH="$HOME/.cargo/bin:$PATH"
 cd /mnt/c/Users/xavie/Desktop/Exo-OS || exit 1
 pkill -9 -f qemu-system 2>/dev/null; sleep 1

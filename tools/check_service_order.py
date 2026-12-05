@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-check_service_order.py — Validation topologique du service_table Ring1
+check_service_order.py — Topological validation of the Ring 1 service_table
 ExoOS v0.2.0 — Strata
 
-Vérifie :
-  1. Cohérence graphe de dépendances (pas de cycle, deps déclarées existent)
-  2. Invariant Strata : exo_shield avant exosh
-  3. Invariant Strata : exosh ne peut démarrer sans exo_shield
-  4. Tous les services critiques sont présents
-  5. Résolution topologique (ordre de boot possible)
+Checks:
+  1. Dependency graph consistency (acyclic, declared deps exist)
+  2. Strata invariant: exo_shield before exosh
+  3. Strata invariant: exosh cannot start without exo_shield
+  4. All critical services are present
+  5. Topological resolution (valid boot order exists)
 
-Usage :
+Usage:
     python3 tools/check_service_order.py [--repo ROOT]
 """
 
@@ -34,7 +34,7 @@ def load_service_table(root: pathlib.Path) -> Tuple[Dict, List[str]]:
         sys.exit(2)
     src = path.read_text()
 
-    # ─── 1. Extraire les constantes DEPS_* ────────────────────────────────────
+    # ─── 1. Extract DEPS_* constants ──────────────────────────────────────────
     deps_map: Dict[str, List[str]] = {}
     for m in re.finditer(
         r'const (DEPS_\w+)\s*:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]',
@@ -42,7 +42,7 @@ def load_service_table(root: pathlib.Path) -> Tuple[Dict, List[str]]:
     ):
         const_name = m.group(1)
         items_raw  = m.group(2)
-        # Retirer les lignes de commentaire avant de parser les strings
+        # Strip comment lines before parsing string literals
         items_raw_clean = "\n".join(
             l for l in items_raw.splitlines()
             if not l.strip().startswith("//")
@@ -50,7 +50,7 @@ def load_service_table(root: pathlib.Path) -> Tuple[Dict, List[str]]:
         items = re.findall(r'"([^"]+)"', items_raw_clean)
         deps_map[const_name] = items
 
-    # ─── 2. Extraire les ServiceMetadata dans CANONICAL_SERVICES ─────────────
+    # ─── 2. Extract ServiceMetadata entries in CANONICAL_SERVICES ────────────
     services: Dict[str, dict] = {}
     order: List[str] = []
 
@@ -117,7 +117,7 @@ def topological_sort(services: Dict[str, dict]) -> Optional[List[str]]:
                 queue.append(child)
 
     if len(result) != len(all_names):
-        return None   # cycle détecté
+        return None   # cycle detected
     return result
 
 
@@ -135,7 +135,7 @@ def run_checks(root: pathlib.Path) -> int:
     print(f"  Services déclarés : {len(services)}")
     print(f"  Ordre déclaration : {' → '.join(decl_order)}\n")
 
-    # ── Check 1 : services critiques obligatoires ─────────────────────────────
+    # ── Check 1: mandatory critical services ──────────────────────────────────
     REQUIRED = {
         "ipc_router", "memory_server", "vfs_server", "device_server",
         "tty_server", "fb_server", "input_server", "ps2_driver",
@@ -148,7 +148,7 @@ def run_checks(root: pathlib.Path) -> int:
     else:
         print(f"{OK} CHECK 1 : Tous les services critiques présents")
 
-    # ── Check 2 : toutes les dépendances existent ─────────────────────────────
+    # ── Check 2: all dependencies exist ───────────────────────────────────────
     dangling = []
     for svc, meta in services.items():
         for dep in meta["requires"]:
@@ -162,7 +162,7 @@ def run_checks(root: pathlib.Path) -> int:
     else:
         print(f"{OK} CHECK 2 : Toutes les dépendances existent")
 
-    # ── Check 3 : pas de cycle ────────────────────────────────────────────────
+    # ── Check 3: no cycles ────────────────────────────────────────────────────
     boot_order = topological_sort(services)
     if boot_order is None:
         print(f"{FAIL} CHECK 3 : CYCLE DÉTECTÉ dans le graphe de dépendances !")
@@ -171,7 +171,7 @@ def run_checks(root: pathlib.Path) -> int:
         print(f"{OK} CHECK 3 : Graphe acyclique — ordre valide trouvé")
         print(f"         Boot order : {' → '.join(boot_order)}")
 
-    # ── Check 4 [P0] : exo_shield dans DEPS_EXOSH ────────────────────────────
+    # ── Check 4 [P0]: exo_shield in DEPS_EXOSH ────────────────────────────────
     if "exo_shield" in services.get("exosh", {}).get("requires", []):
         print(f"{OK} CHECK 4 : exosh requires exo_shield [STRATA-SEC-01]")
     else:
@@ -179,14 +179,14 @@ def run_checks(root: pathlib.Path) -> int:
         print(f"         exosh.requires = {services.get('exosh', {}).get('requires')}")
         all_errors += 1
 
-    # ── Check 5 [P0] : exo_shield ne dépend pas d'exosh ─────────────────────
+    # ── Check 5 [P0]: exo_shield does not depend on exosh ─────────────────────
     if "exosh" not in services.get("exo_shield", {}).get("requires", []):
         print(f"{OK} CHECK 5 : exo_shield ne dépend pas d'exosh [STRATA-SEC-01]")
     else:
         print(f"{FAIL} CHECK 5 [P0] : exo_shield REQUIERT exosh (inversion !)") 
         all_errors += 1
 
-    # ── Check 6 [P0] : exo_shield avant exosh dans l'ordre topologique ───────
+    # ── Check 6 [P0]: exo_shield before exosh in topological order ────────────
     if boot_order:
         try:
             idx_shield = boot_order.index("exo_shield")
@@ -201,7 +201,7 @@ def run_checks(root: pathlib.Path) -> int:
         except ValueError as e:
             print(f"{WARN} CHECK 6 : {e}")
 
-    # ── Check 7 : timeout raisonnables ────────────────────────────────────────
+    # ── Check 7: reasonable timeouts ──────────────────────────────────────────
     bad_timeouts = [
         (svc, m["timeout_ms"])
         for svc, m in services.items()
@@ -213,7 +213,7 @@ def run_checks(root: pathlib.Path) -> int:
     else:
         print(f"{OK} CHECK 7 : Tous les timeouts > 0")
 
-    # ── Résumé ────────────────────────────────────────────────────────────────
+    # ── Summary ───────────────────────────────────────────────────────────────
     print(f"\n{'─'*65}")
     if all_errors == 0:
         print("  RÉSULTAT : ✓ Tous les checks passent")

@@ -1,25 +1,25 @@
 // libs/exo-types/src/fixed_string.rs
 //
-// Fichier : libs/exo_types/src/fixed_string.rs
-// Rôle    : FixedString<N>, ServiceName, PathBuf — GI-01 Étape 6.
+// File    : libs/exo_types/src/fixed_string.rs
+// Role    : FixedString<N>, ServiceName, PathBuf — GI-01 Step 6.
 //
-// INVARIANTS :
-//   - IPC-02 : Taille fixe, Sized, Copy — utilisable dans protocol.rs Ring 1.
-//   - CORR-30 : len stocké en u32 (pas usize) pour ABI stable cross-arch.
-//   - FixedString<N> remplace tous les &str / String dans les messages IPC.
+// INVARIANTS:
+//   - IPC-02 : Fixed size, Sized, Copy — usable in Ring 1 protocol.rs.
+//   - CORR-30: len stored as u32 (not usize) for stable cross-arch ABI.
+//   - FixedString<N> replaces all &str / String in IPC messages.
 //
-// SOURCE DE VÉRITÉ :
+// SOURCE OF TRUTH:
 //   ExoOS_Arborescence_V3.md §2 (libs/exo-types/), GI-01_Types_TCB_SSR.md §6,
 //   ExoOS_Corrections_01 CORR-30
 
-/// Chaîne UTF-8 de longueur fixe — `no_std` safe, `Copy`, `Sized`.
+/// Fixed-length UTF-8 string — `no_std` safe, `Copy`, `Sized`.
 ///
-/// **N** = capacité maximale en bytes.
+/// **N** = maximum capacity in bytes.
 ///
-/// **CORR-30** : `len` est un `u32` (pas `usize`) pour ABI stable.
-/// La taille totale de la structure est `N + 4` bytes arrondis à l'alignement.
+/// **CORR-30**: `len` is a `u32` (not `usize`) for stable ABI.
+/// Total struct size is `N + 4` bytes rounded up to alignment.
 ///
-/// # Utilisation dans les protocoles IPC
+/// # Usage in IPC protocols
 /// ```ignore
 /// pub struct OpenRequest {
 ///     pub path:  PathBuf,    // FixedString<512>
@@ -27,27 +27,27 @@
 /// }
 /// ```
 ///
-/// ❌ INTERDIT dans les `protocol.rs` Ring 1 :
+/// ❌ FORBIDDEN in Ring 1 `protocol.rs`:
 ///   `&str`, `String`, `Vec<u8>`, `Box<str>`
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FixedString<const N: usize> {
-    /// Données UTF-8 — seuls `bytes[0..len]` sont valides.
+    /// UTF-8 data — only `bytes[0..len]` are valid.
     pub bytes: [u8; N],
-    /// Longueur en bytes (u32 pour ABI stable — CORR-30).
+    /// Length in bytes (u32 for stable ABI — CORR-30).
     pub len: u32,
 }
 
 impl<const N: usize> FixedString<N> {
-    /// Chaîne vide.
+    /// Empty string.
     pub const EMPTY: Self = Self {
         bytes: [0u8; N],
         len: 0,
     };
 
-    /// Construit depuis un slice de bytes UTF-8.
+    /// Constructs from a UTF-8 byte slice.
     ///
-    /// Tronque silencieusement si `data.len() > N`.
+    /// Silently truncates if `data.len() > N`.
     pub fn from_bytes(data: &[u8]) -> Self {
         let copy_len = data.len().min(N);
         let mut s = Self::EMPTY;
@@ -56,42 +56,42 @@ impl<const N: usize> FixedString<N> {
         s
     }
 
-    /// Construit depuis un literal `&str` (compile-time si possible).
+    /// Constructs from a `&str` literal (compile-time if possible).
     pub fn from_str(s: &str) -> Self {
         Self::from_bytes(s.as_bytes())
     }
 
-    /// Retourne le slice de bytes valides (borné à N pour résister aux payloads IPC forgés).
+    /// Returns the valid byte slice (bounded to N to resist forged IPC payloads).
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         let valid_len = (self.len as usize).min(N);
         &self.bytes[..valid_len]
     }
 
-    /// Tente de convertir en `&str` UTF-8.
+    /// Attempts to convert to a UTF-8 `&str`.
     pub fn as_str(&self) -> Result<&str, core::str::Utf8Error> {
         core::str::from_utf8(self.as_bytes())
     }
 
-    /// Longueur en bytes (bornée à N).
+    /// Length in bytes (bounded to N).
     #[inline(always)]
     pub fn len(&self) -> usize {
         (self.len as usize).min(N)
     }
 
-    /// Vrai si la chaîne est vide.
+    /// True if the string is empty.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Capacité maximale.
+    /// Maximum capacity.
     #[inline(always)]
     pub const fn capacity() -> usize {
         N
     }
 
-    /// Égalité avec un slice de bytes.
+    /// Equality with a byte slice.
     pub fn eq_bytes(&self, other: &[u8]) -> bool {
         self.as_bytes() == other
     }
@@ -113,16 +113,16 @@ impl<const N: usize> Default for FixedString<N> {
     }
 }
 
-// ─── Alias canoniques ─────────────────────────────────────────────────────────
+// ─── Canonical aliases ────────────────────────────────────────────────────────
 
-/// Nom de service IPC — 64 bytes + 4B len = 68B total.
+/// IPC service name — 64 bytes + 4B len = 68B total.
 ///
-/// Utilisé dans `Register { name: ServiceName, cap: CapToken }`.
+/// Used in `Register { name: ServiceName, cap: CapToken }`.
 pub type ServiceName = FixedString<{ crate::constants::SERVICE_NAME_LEN }>;
 
-/// Chemin de fichier VFS — 512 bytes + 4B len = 516B total.
+/// VFS file path — 512 bytes + 4B len = 516B total.
 ///
-/// Utilisé dans `Open { path: PathBuf, flags: u32 }`.
+/// Used in `Open { path: PathBuf, flags: u32 }`.
 pub type PathBuf = FixedString<{ crate::constants::PATH_BUF_LEN }>;
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn service_name_size() {
-        // ServiceName doit être Sized et sans alloc
+        // ServiceName must be Sized and allocation-free
         let name = ServiceName::from_str("vfs_server");
         assert_eq!(name.as_str().unwrap(), "vfs_server");
     }

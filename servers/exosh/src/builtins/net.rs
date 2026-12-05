@@ -116,8 +116,8 @@ pub fn cmd_ping(rest: &[u8]) {
                 interrupted = true;
                 break;
             }
-            // Au premier paquet (seq == 0), smoltcp émet d'abord une requête ARP et jette le paquet ICMP.
-            // On ré-émet le paquet ICMP après 20 ms une fois l'ARP Reply reçu par network_server.
+            // On the first packet (seq == 0), smoltcp first emits an ARP request and drops the ICMP packet.
+            // Re-transmit the ICMP packet after 20 ms once the ARP Reply is received by network_server.
             if (attempts == 2 || attempts == 10) && seq == 0 {
                 let _ = unsafe {
                     syscall::syscall6(
@@ -138,7 +138,7 @@ pub fn cmd_ping(rest: &[u8]) {
                     fd as u64,
                     recv_buf.as_mut_ptr() as u64,
                     recv_buf.len() as u64,
-                    0x40, // MSG_DONTWAIT pour garder la boucle réactive à Ctrl+C
+                    0x40, // MSG_DONTWAIT to keep the loop responsive to Ctrl+C
                     from.as_mut_ptr() as u64,
                     &mut from_len as *mut u32 as u64,
                 )
