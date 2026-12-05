@@ -1,43 +1,43 @@
-//! SimilarityDetector — détection de similarité entre blobs (no_std).
+//! SimilarityDetector — similarity detection between blobs (no_std).
 //!
-//! Utilise le min-hashing sur des shingles (n-grammes d'octets) pour
-//! estimer la similarité Jaccard entre deux blobs.
+//! Uses min-hashing on shingles (byte n-grams) to estimate
+//! Jaccard similarity between two blobs.
 //!
-//! RECUR-01 : aucune récursion — boucles for/while.
-//! OOM-02   : try_reserve.
-//! ARITH-02 : saturating / checked / wrapping.
+//! RECUR-01: no recursion — for/while loops.
+//! OOM-02  : try_reserve.
+//! ARITH-02: saturating / checked / wrapping.
 
 use super::chunk_fingerprint::fnv1a64;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub const SHINGLE_SIZE: usize = 4; // Taille d'un shingle (n-gramme).
-pub const MIN_HASH_COUNT: usize = 64; // Nombre de min-hashes par signature.
-pub const SIMILARITY_THRESHOLD_PCT: u8 = 80; // Seuil par défaut.
+pub const SHINGLE_SIZE: usize = 4; // Shingle (n-gram) size.
+pub const MIN_HASH_COUNT: usize = 64; // Number of min-hashes per signature.
+pub const SIMILARITY_THRESHOLD_PCT: u8 = 80; // Default threshold.
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonctions utilitaires
+// Utility functions
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Hash d'une fenêtre de `SHINGLE_SIZE` octets avec une graine de permutation.
+/// Hashes a window of `SHINGLE_SIZE` bytes with a permutation seed.
 ///
-/// ARITH-02 : wrapping_mul / XOR.
+/// ARITH-02: wrapping_mul / XOR.
 fn hash_shingle(window: &[u8], seed: u64) -> u64 {
     let h = fnv1a64(window);
     h ^ seed.wrapping_mul(0x9e3779b97f4a7c15)
 }
 
-/// Calcule la signature min-hash d'un tampon de données.
+/// Computes the min-hash signature of a data buffer.
 ///
-/// RECUR-01 : boucle for.
-/// OOM-02   : try_reserve.
+/// RECUR-01: for loop.
+/// OOM-02  : try_reserve.
 fn compute_minhash(data: &[u8], n_hashes: usize) -> ExofsResult<Vec<u64>> {
     if data.len() < SHINGLE_SIZE {
-        // Données trop courtes : signature dégénérée.
+        // Data too short: degenerate signature.
         let mut sig: Vec<u64> = Vec::new();
         sig.try_reserve(n_hashes)
             .map_err(|_| ExofsError::NoMemory)?;
@@ -66,9 +66,9 @@ fn compute_minhash(data: &[u8], n_hashes: usize) -> ExofsResult<Vec<u64>> {
     Ok(sig)
 }
 
-/// Estime la similarité Jaccard en pourcentage à partir de deux signatures.
+/// Estimates Jaccard similarity in percent from two signatures.
 ///
-/// ARITH-02 : division guardée.
+/// ARITH-02: guarded division.
 fn jaccard_pct(sig_a: &[u64], sig_b: &[u64]) -> u8 {
     let len = sig_a.len().min(sig_b.len());
     if len == 0 {
@@ -84,10 +84,10 @@ fn jaccard_pct(sig_a: &[u64], sig_b: &[u64]) -> u8 {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BlobSignature — empreinte min-hash d'un blob
+// BlobSignature — min-hash fingerprint of a blob
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Signature min-hash associée à un blob.
+/// Min-hash signature associated with a blob.
 #[derive(Clone, Debug)]
 pub struct BlobSignature {
     pub blob_id: BlobId,
@@ -96,9 +96,9 @@ pub struct BlobSignature {
 }
 
 impl BlobSignature {
-    /// Calcule la signature d'un blob depuis ses données brutes.
+    /// Computes the signature of a blob from its raw data.
     ///
-    /// OOM-02 : try_reserve dans compute_minhash.
+    /// OOM-02: try_reserve in compute_minhash.
     pub fn compute(blob_id: BlobId, data: &[u8]) -> ExofsResult<Self> {
         let minhash = compute_minhash(data, MIN_HASH_COUNT)?;
         Ok(Self {
@@ -108,7 +108,7 @@ impl BlobSignature {
         })
     }
 
-    /// Crée une signature depuis une liste de chunks (mode sans données brutes).
+    /// Creates a signature from a list of chunks (raw-data-free mode).
     pub fn from_chunk_hashes(blob_id: BlobId, chunk_hashes: &[[u8; 32]]) -> ExofsResult<Self> {
         if chunk_hashes.is_empty() {
             let mut sig: Vec<u64> = Vec::new();
@@ -123,7 +123,7 @@ impl BlobSignature {
                 data_len: 0,
             });
         }
-        // Construire un pseudo-buffer depuis les hashes de chunks.
+        // Build a pseudo-buffer from chunk hashes.
         let mut buf: Vec<u8> = Vec::new();
         buf.try_reserve(chunk_hashes.len() * 8)
             .map_err(|_| ExofsError::NoMemory)?;
@@ -139,17 +139,17 @@ impl BlobSignature {
         })
     }
 
-    /// Estime la similarité Jaccard entre cette signature et une autre.
+    /// Estimates Jaccard similarity between this signature and another.
     pub fn similarity_pct(&self, other: &BlobSignature) -> u8 {
         jaccard_pct(&self.minhash, &other.minhash)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SimilarityMatch — paire de blobs similaires
+// SimilarityMatch — pair of similar blobs
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'une détection de similarité.
+/// Result of similarity detection.
 #[derive(Debug, Clone)]
 pub struct SimilarityMatch {
     pub blob_id_a: BlobId,
@@ -164,10 +164,10 @@ impl SimilarityMatch {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SimilarityDetector — moteur de détection
+// SimilarityDetector — detection engine
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Détecteur de similarité entre blobs.
+/// Similarity detector between blobs.
 pub struct SimilarityDetector {
     pub threshold_pct: u8,
 }
@@ -186,7 +186,7 @@ impl SimilarityDetector {
         }
     }
 
-    /// Compare deux blobs et retourne un `SimilarityMatch` si similaires.
+    /// Compares two blobs and returns a `SimilarityMatch` if similar.
     pub fn compare(&self, sig_a: &BlobSignature, sig_b: &BlobSignature) -> Option<SimilarityMatch> {
         let pct = sig_a.similarity_pct(sig_b);
         if pct >= self.threshold_pct {
@@ -200,11 +200,11 @@ impl SimilarityDetector {
         }
     }
 
-    /// Cherche tous les blobs similaires dans un ensemble de signatures.
+    /// Finds all similar blobs in a set of signatures.
     ///
-    /// Complexité O(n²) — acceptable pour de petits ensembles.
-    /// RECUR-01 : boucles imbriquées — pas de récursion.
-    /// OOM-02   : try_reserve.
+    /// Complexity O(n²) — acceptable for small sets.
+    /// RECUR-01: nested loops — no recursion.
+    /// OOM-02  : try_reserve.
     pub fn find_similar_pairs(
         &self,
         signatures: &[BlobSignature],
@@ -222,9 +222,9 @@ impl SimilarityDetector {
         Ok(results)
     }
 
-    /// Trouve tous les blobs similaires à une signature de référence.
+    /// Finds all blobs similar to a reference signature.
     ///
-    /// RECUR-01 : boucle for.
+    /// RECUR-01: for loop.
     pub fn find_similar_to(
         &self,
         reference: &BlobSignature,
@@ -243,12 +243,12 @@ impl SimilarityDetector {
         Ok(results)
     }
 
-    /// Retourne les paires trié par similarité décroissante.
+    /// Returns pairs sorted by descending similarity.
     ///
-    /// RECUR-01 : sort sans récursion (tri par insertion).
+    /// RECUR-01: sort without recursion (insertion sort).
     pub fn find_and_rank(&self, signatures: &[BlobSignature]) -> ExofsResult<Vec<SimilarityMatch>> {
         let mut pairs = self.find_similar_pairs(signatures)?;
-        // Tri par insertion (pas de récursion, RECUR-01).
+        // Insertion sort (no recursion, RECUR-01).
         for i in 1..pairs.len() {
             let mut j = i;
             while j > 0 && pairs[j - 1].similarity_pct < pairs[j].similarity_pct {
@@ -295,11 +295,11 @@ mod tests {
     fn test_similar_data_above_threshold() {
         let mut d1 = alloc::vec![0u8; 2048];
         let d2 = d1.clone();
-        d1[0] = 0xFF; // légère différence
+        d1[0] = 0xFF; // slight difference
         let s1 = BlobSignature::compute(blob(1), &d1).test_unwrap();
         let s2 = BlobSignature::compute(blob(2), &d2).test_unwrap();
         let pct = s1.similarity_pct(&s2);
-        assert!(pct > 50); // majoritairement similaires
+        assert!(pct > 50); // mostly similar
     }
 
     #[test]
@@ -335,13 +335,13 @@ mod tests {
     fn test_find_and_rank_sorted() {
         let d1 = &[0x00u8; 2048];
         let d2: Vec<u8> = (0..2048).map(|i| i as u8).collect();
-        let d3 = &[0x00u8; 2048]; // identique à d1
+        let d3 = &[0x00u8; 2048]; // identical to d1
         let s1 = BlobSignature::compute(blob(1), d1).test_unwrap();
         let s2 = BlobSignature::compute(blob(2), &d2).test_unwrap();
         let s3 = BlobSignature::compute(blob(3), d3).test_unwrap();
-        let det = SimilarityDetector::new(0).test_unwrap(); // seuil à 0 pour tout capturer.
+        let det = SimilarityDetector::new(0).test_unwrap(); // threshold at 0 to capture everything.
         let ranked = det.find_and_rank(&[s1, s2, s3]).test_unwrap();
-        // La paire (1,3) doit être en premier (100%).
+        // Pair (1,3) must be first (100%).
         if !ranked.is_empty() {
             assert!(ranked[0].similarity_pct >= ranked[ranked.len() - 1].similarity_pct);
         }
@@ -349,10 +349,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SignatureStore — registre local de signatures pour comparaisons ultérieures
+// SignatureStore — local signature registry for later comparisons
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Stockage local de signatures (pour comparaison différée).
+/// Local signature storage (for deferred comparison).
 pub struct SignatureStore {
     signatures: Vec<BlobSignature>,
     capacity: usize,
@@ -371,9 +371,9 @@ impl SignatureStore {
         })
     }
 
-    /// Insère une signature.
+    /// Inserts a signature.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn insert(&mut self, sig: BlobSignature) -> ExofsResult<()> {
         if self.signatures.len() >= self.capacity {
             return Err(ExofsError::NoMemory);
@@ -392,7 +392,7 @@ impl SignatureStore {
         self.signatures.is_empty()
     }
 
-    /// Recherche tous les blobs similaires à une référence.
+    /// Searches for all blobs similar to a reference.
     pub fn query(
         &self,
         reference: &BlobSignature,
@@ -401,7 +401,7 @@ impl SignatureStore {
         detector.find_similar_to(reference, &self.signatures)
     }
 
-    /// Retourne toutes les paires similaires du store.
+    /// Returns all similar pairs from the store.
     pub fn all_similar_pairs(
         &self,
         detector: &SimilarityDetector,
@@ -415,7 +415,7 @@ impl SignatureStore {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

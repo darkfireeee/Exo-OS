@@ -1,17 +1,17 @@
 // kernel/src/fs/exofs/gc/gc_tuning.rs
 //
 // ==============================================================================
-// Auto-tuning du Garbage Collector ExoFS
+// ExoFS Garbage Collector Auto-tuning
 // Ring 0 . no_std . Exo-OS
 //
-// Ajuste automatiquement les seuils GC selon la charge systeme :
-//   - Pression memoire / disque : abaisse les seuils de declenchement
-//   - Charge CPU faible         : augmente la frequence GC
-//   - GC lag important          : force une passe immediate
+// Automatically adjusts GC thresholds according to system load:
+//   - Memory / disk pressure : lowers trigger thresholds
+//   - Low CPU load           : increases GC frequency
+//   - High GC lag            : forces an immediate pass
 //
-// Conformite :
-//   GC-05 : tuning ne bloque jamais dans le chemin critique d'ecriture
-//   ARITH-02 : saturation sur tous les calculs
+// Compliance:
+//   GC-05 : tuning never blocks on the write critical path
+//   ARITH-02 : saturating arithmetic on all calculations
 // ==============================================================================
 
 use core::fmt;
@@ -21,53 +21,53 @@ use crate::fs::exofs::gc::gc_metrics::GcMetricsSnapshot;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes par defaut
+// Default constants
 // ==============================================================================
 
-/// Seuil d'espace libre en dessous duquel le GC se declenche (%).
+/// Free space threshold below which GC triggers (%).
 pub const GC_FREE_SPACE_THRESHOLD_DEFAULT: u32 = 20;
 
-/// Intervalle de timer GC en ticks logiques.
+/// GC timer interval in logical ticks.
 pub const GC_TIMER_INTERVAL_DEFAULT_TICKS: u64 = 60_000;
 
-/// Coefficient d'aggressivite minimum (0..=100).
+/// Minimum aggressiveness coefficient (0..=100).
 pub const GC_AGGRESSIVENESS_MIN: u32 = 10;
 
-/// Coefficient d'aggressivite maximum (0..=100).
+/// Maximum aggressiveness coefficient (0..=100).
 pub const GC_AGGRESSIVENESS_MAX: u32 = 100;
 
-/// Aggressivite par defaut.
+/// Default aggressiveness.
 pub const GC_AGGRESSIVENESS_DEFAULT: u32 = 50;
 
-/// Lag maximum acceptable en epochs avant forcer une passe.
+/// Maximum acceptable lag in epochs before forcing a pass.
 pub const GC_MAX_LAG_EPOCHS: u64 = 8;
 
-/// Seuil de ratio de collecte en dessous duquel on reduit l'aggressivite.
-/// Si < 5% des blobs scannes sont collectes, le GC est inutilement agressif.
+/// Collection ratio threshold below which aggressiveness is reduced.
+/// If < 5% of scanned blobs are collected, GC is needlessly aggressive.
 pub const GC_MIN_USEFUL_COLLECT_RATIO: u32 = 5;
 
-/// Nombre maximum de passes consecutives en mode urgent.
+/// Maximum number of consecutive passes in urgent mode.
 pub const GC_URGENT_MAX_PASSES: u32 = 16;
 
 // ==============================================================================
-// GcTriggerReason — raison du declenchement
+// GcTriggerReason — trigger reason
 // ==============================================================================
 
-/// Raison du declenchement d'une passe GC.
+/// Reason for triggering a GC pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GcTriggerReason {
-    /// Espace libre trop bas.
+    /// Free space too low.
     LowFreeSpace = 0,
-    /// Timer periodique.
+    /// Periodic timer.
     PeriodicTimer = 1,
-    /// GC lag trop eleve.
+    /// GC lag too high.
     HighLag = 2,
-    /// Demande explicite (syscall SYS_EXOFS_GC_TRIGGER = 514).
+    /// Explicit request (syscall SYS_EXOFS_GC_TRIGGER = 514).
     UserRequest = 3,
-    /// Demarrage initial.
+    /// Initial bootstrap.
     Bootstrap = 4,
-    /// Pression memoire kernel.
+    /// Kernel memory pressure.
     MemoryPressure = 5,
 }
 
@@ -83,7 +83,7 @@ impl GcTriggerReason {
         }
     }
 
-    /// Priorite : higher = plus urgent.
+    /// Priority: higher = more urgent.
     pub fn priority(self) -> u32 {
         match self {
             GcTriggerReason::MemoryPressure => 5,
@@ -103,23 +103,23 @@ impl fmt::Display for GcTriggerReason {
 }
 
 // ==============================================================================
-// GcTuningParams — parametres ajustables
+// GcTuningParams — tunable parameters
 // ==============================================================================
 
-/// Parametres de tuning du GC, ajustables dynamiquement.
+/// GC tuning parameters, dynamically adjustable.
 #[derive(Debug, Clone)]
 pub struct GcTuningParams {
-    /// Seuil espace libre (%) pour declenchement.
+    /// Free space threshold (%) to trigger GC.
     pub free_space_threshold: u32,
-    /// Intervalle timer en ticks logiques.
+    /// Timer interval in logical ticks.
     pub timer_interval_ticks: u64,
-    /// Aggressivite (0..=100) : influence la profondeur de scan.
+    /// Aggressiveness (0..=100): influences scan depth.
     pub aggressiveness: u32,
-    /// Lag max acceptable en epochs.
+    /// Maximum acceptable lag in epochs.
     pub max_lag_epochs: u64,
-    /// Max passes consecutives en mode urgent.
+    /// Max consecutive passes in urgent mode.
     pub urgent_max_passes: u32,
-    /// true : mode urgence actif (espace critique).
+    /// true: urgent mode active (critical space).
     pub urgent_mode: bool,
 }
 
@@ -137,7 +137,7 @@ impl Default for GcTuningParams {
 }
 
 impl GcTuningParams {
-    /// Valide que les parametres sont dans des plages acceptables.
+    /// Validates that parameters are within acceptable ranges.
     pub fn validate(&self) -> bool {
         self.free_space_threshold <= 100
             && self.aggressiveness >= GC_AGGRESSIVENESS_MIN
@@ -148,36 +148,36 @@ impl GcTuningParams {
 }
 
 // ==============================================================================
-// GcSystemState — etat systeme observe par le tuner
+// GcSystemState — system state observed by the tuner
 // ==============================================================================
 
-/// Etat systeme utilise par l'auto-tuner pour ajuster les parametres.
+/// System state used by the auto-tuner to adjust parameters.
 #[derive(Debug, Clone, Default)]
 pub struct GcSystemState {
-    /// Pourcentage d'espace disque libre (0..=100).
+    /// Free disk space percentage (0..=100).
     pub free_space_pct: u32,
-    /// Lag GC en epochs (current_epoch - oldest_uncollected).
+    /// GC lag in epochs (current_epoch - oldest_uncollected).
     pub gc_lag_epochs: u64,
-    /// Charge CPU en pourcent (0..=100).
+    /// CPU load in percent (0..=100).
     pub cpu_load_pct: u32,
-    /// Pression memoire : true si l'allocateur signale une pression elevee.
+    /// Memory pressure: true if the allocator signals high pressure.
     pub memory_pressure: bool,
-    /// Ticks logiques depuis la derniere passe GC.
+    /// Logical ticks since the last GC pass.
     pub ticks_since_pass: u64,
 }
 
 // ==============================================================================
-// GcAutoTuner — moteur d'auto-tuning
+// GcAutoTuner — auto-tuning engine
 // ==============================================================================
 
-/// Auto-tuner du GC — ajuste les parametres selon l'etat systeme.
+/// GC auto-tuner — adjusts parameters according to system state.
 pub struct GcAutoTuner {
     inner: SpinLock<GcAutoTunerInner>,
-    /// Compteur de declenchements urgents consecutifs.
+    /// Counter of consecutive urgent triggers.
     urgent_passes: AtomicU32,
-    /// Tick du dernier ajustement.
+    /// Tick of the last adjustment.
     last_tune_tick: AtomicU64,
-    /// Force un declenchement immediat.
+    /// Forces an immediate trigger.
     force_trigger: AtomicBool,
 }
 
@@ -208,34 +208,34 @@ impl GcAutoTuner {
         }
     }
 
-    // ── Parametres courants ──────────────────────────────────────────────────
+    // ── Current parameters ───────────────────────────────────────────────────
 
-    /// Retourne une copie des parametres courants.
+    /// Returns a copy of the current parameters.
     pub fn params(&self) -> GcTuningParams {
         self.inner.lock().params.clone()
     }
 
-    // ── Ajustement automatique ───────────────────────────────────────────────
+    // ── Automatic adjustment ─────────────────────────────────────────────────
 
-    /// Met a jour les parametres selon l'etat systeme observe.
+    /// Updates parameters according to the observed system state.
     ///
-    /// GC-05 : cette methode ne bloque jamais dans le chemin critique d'ecriture.
+    /// GC-05: this method never blocks on the write critical path.
     pub fn tune(&self, state: &GcSystemState, metrics: &GcMetricsSnapshot, tick: u64) {
         let mut g = self.inner.lock();
         g.tune_count = g.tune_count.saturating_add(1);
         self.last_tune_tick.store(tick, Ordering::Relaxed);
 
-        // ── Mode urgence ─────────────────────────────────────────────────────
+        // ── Urgent mode ──────────────────────────────────────────────────────
         let urgent = state.free_space_pct < 10 || state.memory_pressure;
         g.params.urgent_mode = urgent;
 
         if urgent {
-            // Mode urgence : aggressivite maximale, seuil abaisse.
+            // Urgent mode: maximum aggressiveness, lowered threshold.
             g.params.aggressiveness = GC_AGGRESSIVENESS_MAX;
             g.params.free_space_threshold = 40;
             g.params.timer_interval_ticks = GC_TIMER_INTERVAL_DEFAULT_TICKS / 4;
         } else if state.free_space_pct < g.params.free_space_threshold {
-            // Espace faible mais pas critique.
+            // Low space, but not critical.
             g.params.aggressiveness = g
                 .params
                 .aggressiveness
@@ -243,10 +243,10 @@ impl GcAutoTuner {
                 .min(GC_AGGRESSIVENESS_MAX);
             g.params.timer_interval_ticks = GC_TIMER_INTERVAL_DEFAULT_TICKS / 2;
         } else {
-            // Etat normal : potentiellement reduire l'aggressivite.
+            // Normal state: potentially reduce aggressiveness.
             let ratio = metrics.collect_ratio_x100();
             if ratio < GC_MIN_USEFUL_COLLECT_RATIO as u64 {
-                // GC peu utile : espacer les passes.
+                // GC not very useful: space out passes.
                 g.params.aggressiveness = g
                     .params
                     .aggressiveness
@@ -258,7 +258,7 @@ impl GcAutoTuner {
                     .saturating_add(GC_TIMER_INTERVAL_DEFAULT_TICKS / 4)
                     .min(GC_TIMER_INTERVAL_DEFAULT_TICKS * 4);
             } else {
-                // Restaurer les valeurs par defaut progressivement.
+                // Gradually restore default values.
                 g.params.aggressiveness = GC_AGGRESSIVENESS_DEFAULT;
                 g.params.timer_interval_ticks = GC_TIMER_INTERVAL_DEFAULT_TICKS;
                 g.params.free_space_threshold = GC_FREE_SPACE_THRESHOLD_DEFAULT;
@@ -266,17 +266,17 @@ impl GcAutoTuner {
         }
     }
 
-    // ── Decisions de declenchement ───────────────────────────────────────────
+    // ── Trigger decisions ────────────────────────────────────────────────────
 
-    /// Determine si une passe GC doit etre declenchee.
+    /// Determines whether a GC pass should be triggered.
     ///
-    /// GC-05 : non bloquant, lecture atomique des parametres.
+    /// GC-05: non-blocking, atomic read of parameters.
     pub fn should_trigger(
         &self,
         state: &GcSystemState,
         current_tick: u64,
     ) -> Option<GcTriggerReason> {
-        // Declenchement force explicite.
+        // Explicit forced trigger.
         if self.force_trigger.swap(false, Ordering::AcqRel) {
             return Some(GcTriggerReason::UserRequest);
         }
@@ -284,22 +284,22 @@ impl GcAutoTuner {
         let g = self.inner.lock();
         let params = &g.params;
 
-        // Pression memoire.
+        // Memory pressure.
         if state.memory_pressure {
             return Some(GcTriggerReason::MemoryPressure);
         }
 
-        // Espace libre trop bas.
+        // Free space too low.
         if state.free_space_pct < params.free_space_threshold {
             return Some(GcTriggerReason::LowFreeSpace);
         }
 
-        // GC lag trop eleve.
+        // GC lag too high.
         if state.gc_lag_epochs > params.max_lag_epochs {
             return Some(GcTriggerReason::HighLag);
         }
 
-        // Timer periodique.
+        // Periodic timer.
         let last = self.last_tune_tick.load(Ordering::Relaxed);
         let elapsed = current_tick.saturating_sub(last);
         if elapsed >= params.timer_interval_ticks {
@@ -309,42 +309,42 @@ impl GcAutoTuner {
         None
     }
 
-    /// Force le declenchement d'une passe GC au prochain cycle.
+    /// Forces triggering a GC pass on the next cycle.
     pub fn force_trigger(&self) {
         self.force_trigger.store(true, Ordering::Release);
     }
 
-    /// Enregistre qu'une passe urgente s'est terminee.
+    /// Records that an urgent pass has completed.
     pub fn record_urgent_pass(&self) {
         self.urgent_passes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Nombre de passes urgentes consecutives.
+    /// Number of consecutive urgent passes.
     pub fn urgent_pass_count(&self) -> u32 {
         self.urgent_passes.load(Ordering::Relaxed)
     }
 
-    /// Reinitialise le compteur urgent.
+    /// Resets the urgent counter.
     pub fn reset_urgent_count(&self) {
         self.urgent_passes.store(0, Ordering::Relaxed);
     }
 
-    /// Retourne la derniere raison de declenchement.
+    /// Returns the last trigger reason.
     pub fn last_reason(&self) -> Option<GcTriggerReason> {
         self.inner.lock().last_reason
     }
 
-    /// Enregistre la raison courante.
+    /// Records the current reason.
     pub fn record_trigger_reason(&self, reason: GcTriggerReason) {
         self.inner.lock().last_reason = Some(reason);
     }
 
-    /// Nombre total d'ajustements effectues.
+    /// Total number of adjustments performed.
     pub fn tune_count(&self) -> u64 {
         self.inner.lock().tune_count
     }
 
-    /// Valide les paramètres actuels.
+    /// Validates the current parameters.
     pub fn validate_params(&self) -> Result<(), ()> {
         if self.inner.lock().params.validate() {
             Ok(())
@@ -353,17 +353,17 @@ impl GcAutoTuner {
         }
     }
 
-    /// Intervalle du timer en ticks.
+    /// Timer interval in ticks.
     pub fn timer_interval_ticks(&self) -> u64 {
         self.inner.lock().params.timer_interval_ticks
     }
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Auto-tuner GC global.
+/// Global GC auto-tuner.
 pub static GC_TUNER: GcAutoTuner = GcAutoTuner::new();
 
 // ==============================================================================
@@ -403,7 +403,7 @@ mod tests {
     fn test_trigger_low_free_space() {
         let tuner = GcAutoTuner::new();
         let mut state = default_state();
-        state.free_space_pct = 10; // < 20 (seuil default)
+        state.free_space_pct = 10; // < 20 (default threshold)
         let r = tuner.should_trigger(&state, 0);
         assert_eq!(r, Some(GcTriggerReason::LowFreeSpace));
     }
@@ -421,7 +421,7 @@ mod tests {
     fn test_trigger_high_lag() {
         let tuner = GcAutoTuner::new();
         let mut state = default_state();
-        state.gc_lag_epochs = 10; // > 8 (seuil default)
+        state.gc_lag_epochs = 10; // > 8 (default threshold)
         let r = tuner.should_trigger(&state, 0);
         assert_eq!(r, Some(GcTriggerReason::HighLag));
     }
@@ -433,7 +433,7 @@ mod tests {
         tuner.force_trigger();
         let r = tuner.should_trigger(&state, 0);
         assert_eq!(r, Some(GcTriggerReason::UserRequest));
-        // Deuxieme appel : plus de force_trigger
+        // Second call: no more force_trigger
         let r2 = tuner.should_trigger(&state, 0);
         assert_ne!(r2, Some(GcTriggerReason::UserRequest));
     }

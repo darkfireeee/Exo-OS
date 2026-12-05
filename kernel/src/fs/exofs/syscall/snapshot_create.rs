@@ -1,7 +1,7 @@
 //! snapshot_create.rs — SYS_EXOFS_SNAPSHOT_CREATE (509)
 //!
-//! Création d'un snapshot (point de sauvegarde figé) d'un blob ExoFS.
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! Creates a snapshot (frozen savepoint) of an ExoFS blob.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
 use super::validation::{
@@ -14,7 +14,7 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const SNAPSHOT_NAME_MAX: usize = 128;
@@ -34,7 +34,7 @@ pub mod snap_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Arguments étendus
+// Extended arguments
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -51,7 +51,7 @@ pub struct SnapshotCreateArgs {
 const _: () = assert!(core::mem::size_of::<SnapshotCreateArgs>() == 64);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Résultat
+// Result
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -68,10 +68,10 @@ pub struct SnapshotCreateResult {
 const _: () = assert!(core::mem::size_of::<SnapshotCreateResult>() == 88);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Clé du snapshot dans le cache
+// Snapshot cache key
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Dérive un SnapshotId = Blake3(source_blob_id || epoch_id_le || b"\xAA\xBB")
+/// Derives a SnapshotId = Blake3(source_blob_id || epoch_id_le || b"\xAA\xBB")
 fn snapshot_id(source: BlobId, epoch_id: u64, name: &[u8]) -> BlobId {
     let mut buf: [u8; 8 + 32 + SNAPSHOT_NAME_MAX + 2] = [0u8; 8 + 32 + SNAPSHOT_NAME_MAX + 2];
     let sb = source.as_bytes();
@@ -98,11 +98,11 @@ fn snapshot_id(source: BlobId, epoch_id: u64, name: &[u8]) -> BlobId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Format du blob snapshot
+// Snapshot blob format
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// Header : magic(4) + version(1) + flags(1) + _pad(2) + epoch(8) + size(8) + name_len(2) + name
-// Puis le contenu copié du source.
+// Header: magic(4) + version(1) + flags(1) + _pad(2) + epoch(8) + size(8) + name_len(2) + name
+// Followed by the content copied from the source.
 
 fn build_snapshot_blob(
     source_data: &[u8],
@@ -149,7 +149,7 @@ fn build_snapshot_blob(
         buf.push(name[m]);
         m = m.wrapping_add(1);
     }
-    // contenu
+    // content
     let mut n = 0usize;
     while n < source_data.len() {
         buf.push(source_data[n]);
@@ -159,7 +159,7 @@ fn build_snapshot_blob(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique principale
+// Main logic
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub(crate) fn create_snapshot(
@@ -198,7 +198,7 @@ pub(crate) fn create_snapshot(
 // Handler SYS_EXOFS_SNAPSHOT_CREATE (509)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_snapshot_create(fd, out_ptr, args_ptr, _, _, _) → 0 ou errno`
+/// `exofs_snapshot_create(fd, out_ptr, args_ptr, _, _, _) -> 0 or errno`
 pub fn sys_exofs_snapshot_create(
     fd: u64,
     out_ptr: u64,
@@ -213,7 +213,7 @@ pub fn sys_exofs_snapshot_create(
     };
 
     let args = if args_ptr != 0 {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         match unsafe { super::validation::copy_struct_from_user::<SnapshotCreateArgs>(args_ptr) } {
             Ok(a) => a,
             Err(_) => return EFAULT,
@@ -239,7 +239,7 @@ pub fn sys_exofs_snapshot_create(
         if name_buf.try_reserve(nl).is_err() {
             return exofs_err_to_errno(ExofsError::NoMemory);
         }
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         unsafe {
             let src = args.name_ptr as *const u8;
             let mut i = 0usize;
@@ -250,7 +250,7 @@ pub fn sys_exofs_snapshot_create(
         }
     }
 
-    // FIX-SEC-T0.4 : op globale → cap SNAPSHOT_CREATE sur l'objet racine FS.
+    // FIX-SEC-T0.4: global op -> SNAPSHOT_CREATE cap on the FS root object.
     let _ = cap_rights;
     if let Err(e) = super::captable::check_root(CapabilityType::ExoFsSnapshotCreate) {
         return e;
@@ -270,15 +270,15 @@ pub fn sys_exofs_snapshot_create(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule le SnapshotId sans créer de blob.
+/// Computes the SnapshotId without creating a blob.
 pub fn compute_snapshot_id(source: BlobId, epoch_id: u64, name: &[u8]) -> BlobId {
     snapshot_id(source, epoch_id, name)
 }
 
-/// Retourne `true` si un snapshot avec ce nom/epoch existe.
+/// Returns `true` if a snapshot with this name/epoch exists.
 pub fn snapshot_exists(source: BlobId, epoch_id: u64, name: &[u8]) -> bool {
     let sid = snapshot_id(source, epoch_id, name);
     BLOB_CACHE.get(&sid).is_some()
@@ -380,7 +380,7 @@ mod tests {
         let r = create_snapshot(src_id, 7, 0, b"").test_unwrap();
         let sid = BlobId(r.snapshot_id);
         let data = BLOB_CACHE.get(&sid).test_unwrap();
-        assert!(data.len() > 24); // plus grand que le header
+        assert!(data.len() > 24); // larger than the header
     }
 
     #[test]
@@ -395,10 +395,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Registre minimaliste de snapshots (liste chaînée par epoch)
+// Minimalist snapshot registry (linked list by epoch)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant compact d'un snapshot pour le registre.
+/// Compact identifier of a snapshot for the registry.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SnapshotRef {
@@ -411,8 +411,8 @@ pub struct SnapshotRef {
 const _: () = assert!(core::mem::size_of::<SnapshotRef>() == 80);
 const SNAPSHOT_REF_SIZE: usize = 80;
 
-/// Sérialise une liste de SnapshotRef en octets bruts.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Serializes a list of SnapshotRefs into raw bytes.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn encode_snapshot_refs(refs: &[SnapshotRef]) -> ExofsResult<Vec<u8>> {
     let entry_size = SNAPSHOT_REF_SIZE;
     let total = refs.len().saturating_mul(entry_size);
@@ -431,7 +431,7 @@ pub fn encode_snapshot_refs(refs: &[SnapshotRef]) -> ExofsResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// Désérialise une liste de SnapshotRef depuis des octets.
+/// Deserializes a list of SnapshotRefs from bytes.
 pub fn decode_snapshot_refs(data: &[u8]) -> ExofsResult<Vec<SnapshotRef>> {
     let entry_size = SNAPSHOT_REF_SIZE;
     if data.len() % entry_size != 0 {
@@ -451,12 +451,12 @@ pub fn decode_snapshot_refs(data: &[u8]) -> ExofsResult<Vec<SnapshotRef>> {
     Ok(out)
 }
 
-/// Taille du header d'un blob snapshot.
+/// Header size of a snapshot blob.
 pub fn snapshot_header_size(name_len: usize) -> usize {
     4 + 1 + 1 + 2 + 8 + 8 + 2 + name_len
 }
 
-/// Extrait l'epoch_id depuis le blob snapshot (bytes 8..16 après magic+version+flags+pad).
+/// Extracts the epoch_id from the snapshot blob (bytes 8..16 after magic+version+flags+pad).
 pub fn snapshot_epoch_from_blob(data: &[u8]) -> ExofsResult<u64> {
     if data.len() < 16 {
         return Err(ExofsError::CorruptedStructure);
@@ -467,7 +467,7 @@ pub fn snapshot_epoch_from_blob(data: &[u8]) -> ExofsResult<u64> {
     Ok(ep)
 }
 
-/// Extrait la taille de la source depuis le blob snapshot (bytes 16..24).
+/// Extracts the source size from the snapshot blob (bytes 16..24).
 pub fn snapshot_source_size_from_blob(data: &[u8]) -> ExofsResult<u64> {
     if data.len() < 24 {
         return Err(ExofsError::CorruptedStructure);
@@ -478,7 +478,7 @@ pub fn snapshot_source_size_from_blob(data: &[u8]) -> ExofsResult<u64> {
     Ok(sz)
 }
 
-/// Vérifie le magic header d'un blob snapshot.
+/// Verifies the magic header of a snapshot blob.
 pub fn check_snapshot_magic(data: &[u8]) -> bool {
     if data.len() < 4 {
         return false;

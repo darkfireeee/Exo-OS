@@ -1,6 +1,6 @@
-//! object_stat.rs — SYS_EXOFS_OBJECT_STAT (506) — statistiques d'un objet ExoFS.
+//! object_stat.rs — SYS_EXOFS_OBJECT_STAT (506) — ExoFS object statistics.
 //!
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
 use super::object_store;
@@ -14,7 +14,7 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Flags stat
+// Stat flags
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod stat_flags {
@@ -26,34 +26,34 @@ pub mod stat_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structure ObjectStat
+// ObjectStat struct
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Rapport complet sur un objet ExoFS — compatible ABI C.
+/// Full report on an ExoFS object — C ABI compatible.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ObjectStat {
-    /// Identifiant blob (clés du cache).
+    /// Blob identifier (cache keys).
     pub blob_id: [u8; 32],
-    /// Identifiant objet (Blake3 XOR 0x5A).
+    /// Object identifier (Blake3 XOR 0x5A).
     pub object_id: [u8; 32],
-    /// Taille en octets du contenu.
+    /// Content size in bytes.
     pub size: u64,
-    /// Numéro d'époch courant.
+    /// Current epoch number.
     pub epoch_id: u64,
-    /// Nombre de références (hard links).
+    /// Reference count (hard links).
     pub link_count: u32,
-    /// Flags d'accès (open_flags).
+    /// Access flags (open_flags).
     pub access_flags: u32,
-    /// Type d'objet : 0=fichier, 1=répertoire, 2=lien, 3=snapshot.
+    /// Object type: 0=file, 1=directory, 2=link, 3=snapshot.
     pub kind: u8,
-    /// Alignement.
+    /// Alignment.
     pub _pad: [u8; 7],
-    /// Hash du contenu (Blake3, 32 octets) — rempli si INCLUDE_HASH.
+    /// Content hash (Blake3, 32 bytes) — filled if INCLUDE_HASH is set.
     pub content_hash: [u8; 32],
-    /// UID propriétaire.
+    /// Owner UID.
     pub owner_uid: u64,
-    /// Réservé pour extensions ABI futures.
+    /// Reserved for future ABI extensions.
     pub _reserved: [u8; 40],
 }
 
@@ -82,7 +82,7 @@ impl Default for ObjectStat {
 }
 
 impl ObjectStat {
-    /// Construit un stat depuis un BlobId + données du cache.
+    /// Builds a stat from a BlobId + cache data.
     fn from_blob(blob_id: BlobId, data: &[u8], epoch_id: u64, kind: u8) -> Self {
         let bid = blob_id.as_bytes();
         let obj_id = object_id_from_blob_id(&blob_id);
@@ -108,7 +108,7 @@ impl ObjectStat {
         s
     }
 
-    /// Remplit le champ content_hash avec le Blake3 du contenu.
+    /// Fills the content_hash field with the Blake3 hash of the content.
     fn fill_hash(&mut self, data: &[u8]) {
         let h = BlobId::from_bytes_blake3(data);
         let hb = h.as_bytes();
@@ -121,7 +121,7 @@ impl ObjectStat {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stat par BlobId
+// Stat by BlobId
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn stat_blob(blob_id: BlobId, flags: u32) -> ExofsResult<ObjectStat> {
@@ -143,7 +143,7 @@ fn stat_blob(blob_id: BlobId, flags: u32) -> ExofsResult<ObjectStat> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stat par fd
+// Stat by fd
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn stat_by_fd(fd: u32, flags: u32) -> ExofsResult<ObjectStat> {
@@ -160,7 +160,7 @@ fn stat_by_fd(fd: u32, flags: u32) -> ExofsResult<ObjectStat> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stat par chemin
+// Stat by path
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn stat_by_path(path_bytes: &[u8], path_len: usize, flags: u32) -> ExofsResult<ObjectStat> {
@@ -172,10 +172,10 @@ fn stat_by_path(path_bytes: &[u8], path_len: usize, flags: u32) -> ExofsResult<O
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Format compact ExoFsFileStat (104 octets — ABI Rust library/std & libs/exo-syscall)
+// Compact ExoFsFileStat format (104 bytes — Rust library/std & libs/exo-syscall ABI)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Format compact 104 octets ExoFsFileStat attendu par `library/std` et `libs/exo-syscall`.
+/// Compact 104-byte ExoFsFileStat format expected by `library/std` and `libs/exo-syscall`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExoFsFileStat {
@@ -198,10 +198,10 @@ const _: () = assert!(
 // Handler SYS_EXOFS_OBJECT_STAT (506)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_object_stat(fd_or_path, is_fd_or_path_len, flags, out_ptr, _, _) → 0 ou errno`
+/// `exofs_object_stat(fd_or_path, is_fd_or_path_len, flags, out_ptr, _, _) -> 0 or errno`
 ///
-/// Si `flags & USE_FD` : `fd_or_path` est un u32 fd.
-/// Sinon : `fd_or_path` est un pointeur userspace vers une chaîne de chemin.
+/// If `flags & USE_FD`: `fd_or_path` is a u32 fd.
+/// Otherwise: `fd_or_path` is a userspace pointer to a path string.
 pub fn sys_exofs_object_stat(
     fd_or_path: u64,
     _length: u64,
@@ -225,11 +225,11 @@ pub fn sys_exofs_object_stat(
         return EINVAL;
     }
 
-    // FIX-SEC-T0.4 : l'arg `cap_rights` bidon est ignoré ; l'autorité vient de la cap.
+    // FIX-SEC-T0.4: the bogus `cap_rights` arg is ignored; authority comes from the cap.
     let _ = cap_rights;
     let result = if f & stat_flags::USE_FD != 0 {
         let fd = fd_or_path as u32;
-        // cap STAT requise sur l'objet du fd (toujours présente après un open).
+        // STAT cap required on the fd's object (always present after an open).
         if let Err(e) = super::captable::check_fd(fd, CapabilityType::ExoFsObjectStat) {
             return e;
         }
@@ -246,8 +246,8 @@ pub fn sys_exofs_object_stat(
             Ok(l) => l,
             Err(e) => return e,
         };
-        // FIX-SEC-T0.4 : stat-par-chemin = query métadonnée, permissif en TIER 0
-        // (durci en TIER 1 : politique « qui peut stat quel chemin »).
+        // FIX-SEC-T0.4: stat-by-path = metadata query, permissive in TIER 0
+        // (hardened in TIER 1: policy "who can stat which path").
         match stat_by_path(&path_buf, actual_len, f) {
             Ok(s) => s,
             Err(e) => return exofs_err_to_errno(e),
@@ -286,10 +286,10 @@ pub fn sys_exofs_object_stat(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne la taille logique d'un objet (0 si absent).
+/// Returns the logical size of an object (0 if absent).
 pub fn object_size(blob_id: &BlobId) -> u64 {
     BLOB_CACHE
         .len(blob_id)
@@ -298,12 +298,12 @@ pub fn object_size(blob_id: &BlobId) -> u64 {
         .unwrap_or(0)
 }
 
-/// Retourne le temps de dernière modification simulé (epoch_id fourni, 0 sinon).
+/// Returns the simulated last modification time (provided epoch_id, 0 otherwise).
 pub fn object_epoch(blob_id: &BlobId) -> u64 {
     BLOB_CACHE.get(blob_id).map(|_| 0u64).unwrap_or(0)
 }
 
-/// Retourne vrai si l'objet est un répertoire (magic header).
+/// Returns true if the object is a directory (magic header).
 pub fn is_directory(blob_id: &BlobId) -> bool {
     let data = match BLOB_CACHE.get(blob_id) {
         Some(d) => d,
@@ -315,8 +315,8 @@ pub fn is_directory(blob_id: &BlobId) -> bool {
     data[0] == 0xCA && data[1] == 0xFE && data[2] == 0xD0 && data[3] == 0xD1
 }
 
-/// Construit un bloc compact de stats pour plusieurs blobs.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Builds a compact stats block for multiple blobs.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn stat_batch(blob_ids: &[BlobId], flags: u32) -> ExofsResult<Vec<ObjectStat>> {
     let mut out: Vec<ObjectStat> = Vec::new();
     out.try_reserve(blob_ids.len())
@@ -441,17 +441,17 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires avancés : export/diff de stats
+// Advanced utilities: stats export/diff
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Différence de taille entre deux versions du même objet.
-/// ARITH-02 : saturating_sub.
+/// Size difference between two versions of the same object.
+/// ARITH-02: saturating_sub.
 pub fn size_delta(old: &ObjectStat, new_size: u64) -> i64 {
     let diff = new_size.saturating_sub(old.size);
     diff as i64
 }
 
-/// Retourne vrai si les deux stats font référence au même objet (blob_id identique).
+/// Returns true if both stats refer to the same object (identical blob_id).
 pub fn same_object(a: &ObjectStat, b: &ObjectStat) -> bool {
     let mut eq = true;
     let mut i = 0usize;
@@ -465,8 +465,8 @@ pub fn same_object(a: &ObjectStat, b: &ObjectStat) -> bool {
     eq
 }
 
-/// Sérialise un `ObjectStat` en octets bruts.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Serializes an `ObjectStat` into raw bytes.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn serialize_stat(s: &ObjectStat) -> ExofsResult<Vec<u8>> {
     let size = OBJECT_STAT_SIZE;
     let mut buf: Vec<u8> = Vec::new();
@@ -480,7 +480,7 @@ pub fn serialize_stat(s: &ObjectStat) -> ExofsResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// Désérialise un `ObjectStat` depuis un slice d'octets.
+/// Deserializes an `ObjectStat` from a byte slice.
 pub fn deserialize_stat(bytes: &[u8]) -> ExofsResult<ObjectStat> {
     let size = OBJECT_STAT_SIZE;
     if bytes.len() < size {
@@ -491,8 +491,8 @@ pub fn deserialize_stat(bytes: &[u8]) -> ExofsResult<ObjectStat> {
     Ok(s)
 }
 
-/// Compare le hash de contenu de deux stats.
-/// Retourne `true` si identiques (contenu inchangé).
+/// Compares the content hash of two stats.
+/// Returns `true` if identical (content unchanged).
 pub fn same_content(a: &ObjectStat, b: &ObjectStat) -> bool {
     let mut eq = true;
     let mut i = 0usize;
@@ -506,7 +506,7 @@ pub fn same_content(a: &ObjectStat, b: &ObjectStat) -> bool {
     eq
 }
 
-/// Retourne vrai si le stat indique que l'objet a été modifié (hash non nul).
+/// Returns true if the stat indicates the object was modified (non-zero hash).
 pub fn is_content_known(s: &ObjectStat) -> bool {
     let mut nonzero = false;
     let mut i = 0usize;
@@ -521,10 +521,10 @@ pub fn is_content_known(s: &ObjectStat) -> bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stat compact pour journalisation
+// Compact stat for logging
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Version compacte d'ObjectStat pour le journal d'audit.
+/// Compact version of ObjectStat for the audit log.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompactStat {
@@ -579,7 +579,7 @@ mod advanced_tests {
             size: 200,
             ..ObjectStat::default()
         };
-        // saturating_sub clamp à 0 donc delta = 0
+        // saturating_sub clamps to 0 so delta = 0
         assert_eq!(size_delta(&s, 50), 0);
     }
 

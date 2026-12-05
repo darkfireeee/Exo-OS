@@ -1,65 +1,65 @@
-//! Lecteur de secrets chiffrés — déchiffrement de blobs XChaCha20-Poly1305.
+//! Encrypted secret reader — XChaCha20-Poly1305 blob decryption.
 //!
-//! FORMAT DU PAYLOAD CHIFFRÉ :
-//!   [magic: 4 octets][nonce: 24 octets][tag: 16 octets][longueur_clair: 8 octets][ciphertext: N octets]
-//!   → Header total = 52 octets
+//! ENCRYPTED PAYLOAD FORMAT:
+//!   [magic: 4 bytes][nonce: 24 bytes][tag: 16 bytes][plaintext_len: 8 bytes][ciphertext: N bytes]
+//!   → Total header = 52 bytes
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::xchacha20::{Nonce, Tag, XChaCha20Key, XChaCha20Poly1305};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Magic identifiant un payload ExoFS chiffré.
+/// Magic identifying an encrypted ExoFS payload.
 pub const SECRET_MAGIC: [u8; 4] = [0xEF, 0x5E, 0x52, 0x44]; // "ExoRD"
 
-/// Taille du header: magic(4) + nonce(24) + tag(16) + len(8)
+/// Header size: magic(4) + nonce(24) + tag(16) + len(8)
 pub const SECRET_HEADER_SIZE: usize = 52;
 
-/// Taille minimale d'un payload valide (header + au moins 1 octet).
+/// Minimum valid payload size (header + at least 1 byte).
 pub const SECRET_MIN_PAYLOAD: usize = SECRET_HEADER_SIZE.saturating_add(1);
 
-/// Version actuelle du format.
+/// Current format version.
 pub const SECRET_FORMAT_VERSION: u8 = 1;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Header
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// En-tête d'un secret chiffré.
+/// Header of an encrypted secret.
 #[derive(Debug, Clone)]
 pub struct SecretHeader {
-    /// Nonce utilisé pour le chiffrement.
+    /// Nonce used for encryption.
     pub nonce: Nonce,
-    /// Tag d'authentification Poly1305.
+    /// Poly1305 authentication tag.
     pub tag: Tag,
-    /// Longueur des données en clair (pré-vérification).
+    /// Plaintext data length (pre-check).
     pub plaintext_len: u64,
 }
 
 impl SecretHeader {
-    /// Parse un header depuis les 52 premiers octets du payload.
+    /// Parses a header from the first 52 bytes of the payload.
     ///
     /// ARITH-02.
     pub fn parse(payload: &[u8]) -> ExofsResult<Self> {
         if payload.len() < SECRET_HEADER_SIZE {
             return Err(ExofsError::CorruptedStructure);
         }
-        // Vérification du magic.
+        // Magic verification.
         if payload[0..4] != SECRET_MAGIC {
             return Err(ExofsError::InvalidMagic);
         }
-        // Nonce : octets 4..28
+        // Nonce: bytes 4..28
         let mut nonce_bytes = [0u8; 24];
         nonce_bytes.copy_from_slice(&payload[4..28]);
-        // Tag : octets 28..44
+        // Tag: bytes 28..44
         let mut tag_bytes = [0u8; 16];
         tag_bytes.copy_from_slice(&payload[28..44]);
-        // Longueur clair : octets 44..52 (little-endian)
+        // Plaintext length: bytes 44..52 (little-endian)
         let mut len_bytes = [0u8; 8];
         len_bytes.copy_from_slice(&payload[44..52]);
         let plaintext_len = u64::from_le_bytes(len_bytes);
@@ -70,9 +70,9 @@ impl SecretHeader {
         })
     }
 
-    /// Retourne `true` si la longueur déclarée est cohérente avec la taille du payload.
+    /// Returns `true` if the declared length is consistent with the payload size.
     ///
-    /// ARITH-02 : checked_add.
+    /// ARITH-02: checked_add.
     pub fn len_is_coherent(&self, payload_len: usize) -> bool {
         let expected = SECRET_HEADER_SIZE.checked_add(self.plaintext_len as usize);
         expected.map(|e| e == payload_len).unwrap_or(false)
@@ -83,24 +83,24 @@ impl SecretHeader {
 // SecretReader
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lecteur de secrets déchiffrant des payloads XChaCha20-Poly1305.
+/// Secret reader decrypting XChaCha20-Poly1305 payloads.
 pub struct SecretReader {
     key: XChaCha20Key,
 }
 
 impl SecretReader {
-    /// Construit un reader à partir d'une clé brute 32 octets.
+    /// Builds a reader from a raw 32-byte key.
     pub fn new(raw_key: &[u8; 32]) -> Self {
         Self {
             key: XChaCha20Key(*raw_key),
         }
     }
 
-    /// Déchiffre un payload complet.
+    /// Decrypts a complete payload.
     ///
-    /// Structure attendue : `[magic:4][nonce:24][tag:16][len:8][ciphertext:len]`
+    /// Expected structure: `[magic:4][nonce:24][tag:16][len:8][ciphertext:len]`
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn decrypt(&self, payload: &[u8]) -> ExofsResult<Vec<u8>> {
         let header = SecretHeader::parse(payload)?;
         let ct_off = SECRET_HEADER_SIZE;
@@ -108,27 +108,27 @@ impl SecretReader {
             .len()
             .checked_sub(ct_off)
             .ok_or(ExofsError::CorruptedStructure)?;
-        // Cohérence taille.
+        // Size consistency.
         if ct_len as u64 != header.plaintext_len {
             return Err(ExofsError::CorruptedStructure);
         }
         let ciphertext = &payload[ct_off..];
-        // Buffer de sortie.
+        // Output buffer.
         let mut plaintext: Vec<u8> = Vec::new();
         plaintext
             .try_reserve(ct_len)
             .map_err(|_| ExofsError::NoMemory)?;
         plaintext.extend_from_slice(ciphertext);
-        // Déchiffrement XChaCha20-Poly1305.
+        // XChaCha20-Poly1305 decryption.
         let plaintext =
             XChaCha20Poly1305::decrypt(&self.key, &header.nonce, &[], &plaintext, &header.tag)?;
         Ok(plaintext)
     }
 
-    /// Déchiffre en vérifiant également des données additionnelles (AAD).
+    /// Decrypts while also verifying additional authenticated data (AAD).
     ///
-    /// Les données additionnelles ne font pas partie du payload, elles sont
-    /// vérifiées via le tag d'authentification.
+    /// Additional data is not part of the payload; it is verified via the
+    /// authentication tag.
     pub fn decrypt_with_aad(&self, payload: &[u8], aad: &[u8]) -> ExofsResult<Vec<u8>> {
         let header = SecretHeader::parse(payload)?;
         let ct_off = SECRET_HEADER_SIZE;
@@ -150,7 +150,7 @@ impl SecretReader {
         Ok(plaintext)
     }
 
-    /// Valide uniquement le header (magic + longueur), sans déchiffrer.
+    /// Validates only the header (magic + length), without decrypting.
     pub fn validate_header(payload: &[u8]) -> ExofsResult<SecretHeader> {
         let h = SecretHeader::parse(payload)?;
         if !h.len_is_coherent(payload.len()) {
@@ -159,9 +159,9 @@ impl SecretReader {
         Ok(h)
     }
 
-    /// Déchiffre un batch de payloads.
+    /// Decrypts a batch of payloads.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn decrypt_batch(&self, payloads: &[&[u8]]) -> ExofsResult<Vec<Vec<u8>>> {
         let mut results: Vec<Vec<u8>> = Vec::new();
         results
@@ -173,18 +173,18 @@ impl SecretReader {
         Ok(results)
     }
 
-    /// Retourne la taille des données en clair depuis le header (sans déchiffrer).
+    /// Returns the plaintext data size from the header (without decrypting).
     pub fn peek_plaintext_len(payload: &[u8]) -> ExofsResult<u64> {
         let h = SecretHeader::parse(payload)?;
         Ok(h.plaintext_len)
     }
 
-    /// Vérifie que le payload a un magic valide sans parser entièrement.
+    /// Checks that the payload has a valid magic without fully parsing.
     pub fn has_valid_magic(payload: &[u8]) -> bool {
         payload.len() >= 4 && payload[0..4] == SECRET_MAGIC
     }
 
-    /// Retourne la clé brute (pour inspection de sécurité interne uniquement).
+    /// Returns the raw key (for internal security inspection only).
     #[allow(dead_code)]
     pub(crate) fn raw_key(&self) -> &[u8; 32] {
         &self.key.0
@@ -195,19 +195,19 @@ impl SecretReader {
 // ReadResult
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat enrichi d'un déchiffrement.
+/// Enriched decryption result.
 #[derive(Debug)]
 pub struct ReadResult {
-    /// Données en clair.
+    /// Plaintext data.
     pub plaintext: Vec<u8>,
-    /// Nonce utilisé.
+    /// Nonce used.
     pub nonce: Nonce,
-    /// Longueur des données déchiffrées.
+    /// Length of decrypted data.
     pub plaintext_len: usize,
 }
 
 impl ReadResult {
-    /// Construit depuis un vecteur et un header.
+    /// Builds from a vector and a header.
     pub fn from_parts(plaintext: Vec<u8>, header: SecretHeader) -> Self {
         let len = plaintext.len();
         Self {
@@ -218,7 +218,7 @@ impl ReadResult {
     }
 }
 
-/// Lecteur avec résultat enrichi.
+/// Reader with enriched result.
 pub struct VerboseSecretReader {
     inner: SecretReader,
 }
@@ -230,7 +230,7 @@ impl VerboseSecretReader {
         }
     }
 
-    /// Déchiffre et retourne un `ReadResult` avec métadonnées.
+    /// Decrypts and returns a `ReadResult` with metadata.
     pub fn decrypt_verbose(&self, payload: &[u8]) -> ExofsResult<ReadResult> {
         let header = SecretHeader::parse(payload)?;
         let plaintext = self.inner.decrypt(payload)?;
@@ -239,19 +239,19 @@ impl VerboseSecretReader {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires
+// Utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne la taille attendue d'un payload en fonction de la longueur du clair.
+/// Returns the expected size of a payload based on the plaintext length.
 ///
-/// ARITH-02 : checked_add.
+/// ARITH-02: checked_add.
 pub fn expected_payload_size(plaintext_len: usize) -> ExofsResult<usize> {
     SECRET_HEADER_SIZE
         .checked_add(plaintext_len)
         .ok_or(ExofsError::OffsetOverflow)
 }
 
-/// Vérifie que le magic est présent et conforme.
+/// Verifies that the magic is present and valid.
 pub fn check_magic(buf: &[u8]) -> ExofsResult<()> {
     if buf.len() < 4 || buf[0..4] != SECRET_MAGIC {
         Err(ExofsError::InvalidMagic)
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn test_invalid_magic() {
         let mut payload = writer().encrypt(b"test data").test_unwrap();
-        payload[0] = 0x00; // corrompt le magic
+        payload[0] = 0x00; // corrupts the magic
         assert_eq!(
             reader().decrypt(&payload).unwrap_err(),
             ExofsError::InvalidMagic
@@ -389,20 +389,20 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CachingSecretReader — lecteur avec cache de résultats déchiffrés
+// CachingSecretReader — reader with decrypted results cache
 // ─────────────────────────────────────────────────────────────────────────────
 
 use alloc::collections::BTreeMap;
 
-/// Entrée du cache de déchiffrement.
+/// Decryption cache entry.
 struct CacheEntry {
     #[allow(dead_code)]
     payload_hash: u64,
     plaintext: Vec<u8>,
 }
 
-/// Lecteur avec cache MRU (Most Recently Used) pour éviter de redéchiffrer
-/// plusieurs fois le même payload.
+/// Reader with an MRU (Most Recently Used) cache to avoid re-decrypting
+/// the same payload multiple times.
 pub struct CachingSecretReader {
     inner: SecretReader,
     cache: BTreeMap<u64, CacheEntry>,
@@ -412,7 +412,7 @@ pub struct CachingSecretReader {
 }
 
 impl CachingSecretReader {
-    /// Crée un lecteur avec cache de capacité donnée.
+    /// Creates a reader with a cache of the given capacity.
     pub fn new(raw_key: &[u8; 32], capacity: usize) -> Self {
         Self {
             inner: SecretReader::new(raw_key),
@@ -423,9 +423,9 @@ impl CachingSecretReader {
         }
     }
 
-    /// Hash de payload léger (FNV-1a 64 bits).
+    /// Lightweight payload hash (FNV-1a 64-bit).
     ///
-    /// ARITH-02 : wrapping_mul / wrapping_add.
+    /// ARITH-02: wrapping_mul / wrapping_add.
     fn hash_payload(data: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in data {
@@ -435,18 +435,18 @@ impl CachingSecretReader {
         h
     }
 
-    /// Déchiffre avec cache.
+    /// Decrypts with cache.
     ///
-    /// OOM-02 : try_reserve avant insertion.
+    /// OOM-02: try_reserve before insertion.
     pub fn decrypt_cached(&mut self, payload: &[u8]) -> ExofsResult<&[u8]> {
         let key = Self::hash_payload(payload);
         if self.cache.contains_key(&key) {
             self.hits = self.hits.saturating_add(1);
-            // SAFETY: borrow checker contournement via re-lookup.
+            // SAFETY: borrow checker workaround via re-lookup.
             return Ok(&self.cache[&key].plaintext);
         }
         self.misses = self.misses.saturating_add(1);
-        // Éviction si plein.
+        // Eviction if full.
         if self.cache.len() >= self.capacity {
             if let Some(&oldest_key) = self.cache.keys().next() {
                 self.cache.remove(&oldest_key);
@@ -465,19 +465,19 @@ impl CachingSecretReader {
         Ok(&self.cache[&key].plaintext)
     }
 
-    /// Vide le cache.
+    /// Clears the cache.
     pub fn clear_cache(&mut self) {
         self.cache.clear();
     }
 
-    /// Statistiques du cache.
+    /// Cache statistics.
     pub fn stats(&self) -> (u64, u64) {
         (self.hits, self.misses)
     }
 
-    /// Hit rate en pourcentage (0..=100).
+    /// Hit rate as a percentage (0..=100).
     ///
-    /// ARITH-02 : checked_add / saturating_div.
+    /// ARITH-02: checked_add / saturating_div.
     pub fn hit_rate_pct(&self) -> u64 {
         let total = self.hits.saturating_add(self.misses);
         if total == 0 {
@@ -487,7 +487,7 @@ impl CachingSecretReader {
     }
 }
 
-// BTreeMap n'a pas try_insert en no_std, on implémente un helper.
+// BTreeMap does not have try_insert in no_std, so we implement a helper.
 trait BTreeMapExt<K: Ord, V> {
     fn try_insert_compat(&mut self, k: K, v: V) -> ExofsResult<()>;
 }
@@ -500,23 +500,23 @@ impl<K: Ord, V> BTreeMapExt<K, V> for BTreeMap<K, V> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StreamingSecretReader — déchiffrement ligne-par-ligne de chunks
+// StreamingSecretReader — chunk-by-chunk streaming decryption
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// État de la lecture en streaming.
+/// Streaming read state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
-    /// Prêt à lire un nouveau payload.
+    /// Ready to read a new payload.
     Ready,
-    /// Header validé, en attente du ciphertext.
+    /// Header validated, waiting for ciphertext.
     HeaderParsed,
-    /// Déchiffrement terminé.
+    /// Decryption complete.
     Done,
-    /// Erreur non récupérable.
+    /// Unrecoverable error.
     Error,
 }
 
-/// Lecteur en mode streaming pour déchiffrer des payloads fragmentés.
+/// Streaming reader for decrypting fragmented payloads.
 pub struct StreamingSecretReader {
     key: XChaCha20Key,
     buffer: Vec<u8>,
@@ -526,7 +526,7 @@ pub struct StreamingSecretReader {
 }
 
 impl StreamingSecretReader {
-    /// Crée un reader streaming avec taille maximale de buffer.
+    /// Creates a streaming reader with a maximum buffer size.
     pub fn new(raw_key: &[u8; 32], max_size: usize) -> Self {
         Self {
             key: XChaCha20Key(*raw_key),
@@ -537,9 +537,9 @@ impl StreamingSecretReader {
         }
     }
 
-    /// Pousse un chunk de données dans le buffer.
+    /// Pushes a data chunk into the buffer.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> ExofsResult<()> {
         let new_len = self
             .buffer
@@ -554,12 +554,12 @@ impl StreamingSecretReader {
             .try_reserve(chunk.len())
             .map_err(|_| ExofsError::NoMemory)?;
         self.buffer.extend_from_slice(chunk);
-        // Tentative de progression.
+        // Attempt progression.
         self.try_advance()?;
         Ok(())
     }
 
-    /// Tente de faire avancer l'état de déchiffrement.
+    /// Attempts to advance the decryption state.
     fn try_advance(&mut self) -> ExofsResult<()> {
         if self.state == StreamState::Ready && self.buffer.len() >= SECRET_HEADER_SIZE {
             let h = SecretHeader::parse(&self.buffer)?;
@@ -579,14 +579,14 @@ impl StreamingSecretReader {
         Ok(())
     }
 
-    /// Retourne `true` si le payload est complet et prêt à être déchiffré.
+    /// Returns `true` if the payload is complete and ready to be decrypted.
     pub fn is_ready(&self) -> bool {
         self.state == StreamState::Done
     }
 
-    /// Finalize le déchiffrement (nécessite `is_ready() == true`).
+    /// Finalizes decryption (requires `is_ready() == true`).
     ///
-    /// OOM-02 : try_reserve dans decrypt.
+    /// OOM-02: try_reserve inside decrypt.
     pub fn finalize(&self) -> ExofsResult<Vec<u8>> {
         if self.state != StreamState::Done {
             return Err(ExofsError::InvalidArgument);
@@ -597,21 +597,21 @@ impl StreamingSecretReader {
         reader.decrypt(&self.buffer)
     }
 
-    /// Réinitialise le reader pour un nouveau payload.
+    /// Resets the reader for a new payload.
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.state = StreamState::Ready;
         self.header = None;
     }
 
-    /// Retourne l'état courant.
+    /// Returns the current state.
     pub fn state(&self) -> StreamState {
         self.state
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

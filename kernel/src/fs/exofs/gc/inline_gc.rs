@@ -1,22 +1,22 @@
 // kernel/src/fs/exofs/gc/inline_gc.rs
 //
 // ==============================================================================
-// GC pour les Objets Inline (données < 512 octets stockées dans l'ObjectTable)
+// GC for Inline Objects (data < 512 bytes stored in the ObjectTable)
 // Ring 0 . no_std . Exo-OS
 //
-// Les LogicalObjects dont les données ne dépassent pas INLINE_DATA_THRESHOLD
-// ne créent pas de Blob physique : leurs données sont stockées directement dans
-// l'entrée de la table d'objets (inline storage).
+// LogicalObjects whose data does not exceed INLINE_DATA_THRESHOLD
+// do not create a physical Blob: their data is stored directly inside
+// the object table entry (inline storage).
 //
-// Ce module collecte les objets inline orphelins — ceux dont le ref_count est 0
-// et qui ne sont plus référencés par aucun EpochRoot valide.
+// This module collects orphaned inline objects — those whose ref_count is 0
+// and that are no longer referenced by any valid EpochRoot.
 //
-// Conformite :
-//   GC-07 : jamais collecter un objet EPOCH_PINNED
-//   RECUR-01 : traversee iterative
-//   OOM-02 : try_reserve avant push
+// Compliance:
+//   GC-07 : never collect an EPOCH_PINNED object
+//   RECUR-01 : iterative traversal
+//   OOM-02 : try_reserve before push
 //   ARITH-02 : saturating_*
-//   DAG-01 : pas d'import de ipc/, process/, arch/
+//   DAG-01 : no imports from ipc/, process/, arch/
 // ==============================================================================
 
 use alloc::collections::BTreeMap;
@@ -32,37 +32,37 @@ use crate::fs::exofs::gc::gc_state::GC_STATE;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Taille maximale des données inline (octets).
+/// Maximum inline data size (bytes).
 pub const INLINE_DATA_THRESHOLD: usize = 512;
 
-/// Nombre maximum d'objets inline traites par passe.
+/// Maximum number of inline objects processed per pass.
 pub const MAX_INLINE_PER_PASS: usize = 65536;
 
-/// Taille de batch pour le traitement inline.
+/// Batch size for inline processing.
 pub const INLINE_BATCH_SIZE: usize = 256;
 
 // ==============================================================================
-// InlineObjectEntry — entrée d'un objet inline dans le registre
+// InlineObjectEntry — entry for an inline object in the registry
 // ==============================================================================
 
-/// Entrée représentant un objet avec stockage inline.
+/// Entry representing an object with inline storage.
 #[derive(Debug, Clone)]
 pub struct InlineObjectEntry {
-    /// Identifiant de l'objet.
+    /// Object identifier.
     pub object_id: ObjectId,
-    /// Taille des données inline (en octets, <= INLINE_DATA_THRESHOLD).
+    /// Inline data size (in bytes, <= INLINE_DATA_THRESHOLD).
     pub data_size: u32,
-    /// Epoch de création.
+    /// Creation epoch.
     pub create_epoch: EpochId,
-    /// Ref_count atomique de cet objet inline.
-    ref_count: u32, // Simplifié : u32 (pas atomique dans la struct).
+    /// Reference count of this inline object.
+    ref_count: u32, // Simplified: u32 (not atomic inside the struct).
 }
 
 impl InlineObjectEntry {
-    /// Crée une nouvelle entrée inline.
+    /// Creates a new inline entry.
     pub fn new(object_id: ObjectId, data_size: u32, create_epoch: EpochId) -> Self {
         assert!(
             data_size as usize <= INLINE_DATA_THRESHOLD,
@@ -78,37 +78,37 @@ impl InlineObjectEntry {
         }
     }
 
-    /// Ref_count courant.
+    /// Current ref_count.
     pub fn ref_count(&self) -> u32 {
         self.ref_count
     }
 
-    /// Est-ce que cet objet est collectible (ref_count = 0) ?
+    /// Is this object collectible (ref_count = 0)?
     pub fn is_collectible(&self) -> bool {
         self.ref_count == 0
     }
 }
 
 // ==============================================================================
-// InlineGcStats — statistiques
+// InlineGcStats — statistics
 // ==============================================================================
 
-/// Statistiques du GC inline.
+/// Inline GC statistics.
 #[derive(Debug, Default, Clone)]
 pub struct InlineGcStats {
-    /// Objets inline enregistres.
+    /// Registered inline objects.
     pub registered: u64,
-    /// Objets inline supprimes.
+    /// Removed inline objects.
     pub collected: u64,
-    /// Octets liberes.
+    /// Bytes freed.
     pub bytes_freed: u64,
-    /// Objets sautes car EPOCH_PINNED (GC-07).
+    /// Objects skipped because EPOCH_PINNED (GC-07).
     pub pinned_skipped: u64,
-    /// Objets sautes car encore references.
+    /// Objects skipped because still referenced.
     pub refcount_skipped: u64,
-    /// Passes effectuees.
+    /// Passes performed.
     pub passes: u64,
-    /// Nombre courant d'objets inline.
+    /// Current number of inline objects.
     pub current_count: u64,
 }
 
@@ -128,21 +128,21 @@ impl fmt::Display for InlineGcStats {
 }
 
 // ==============================================================================
-// InlineGcResult — résultat d'une passe
+// InlineGcResult — pass result
 // ==============================================================================
 
-/// Résultat d'une passe du GC inline.
+/// Result of an inline GC pass.
 #[derive(Debug, Default, Clone)]
 pub struct InlineGcResult {
-    /// Objets analyses.
+    /// Objects analyzed.
     pub analyzed: u64,
-    /// Objets collectes (ref_count = 0 + non pinned).
+    /// Objects collected (ref_count = 0 + not pinned).
     pub collected: u64,
-    /// Octets liberes.
+    /// Bytes freed.
     pub bytes_freed: u64,
-    /// Objets sautes EPOCH_PINNED.
+    /// Objects skipped because EPOCH_PINNED.
     pub pinned_skipped: u64,
-    /// Objets sautes car ref_count > 0.
+    /// Objects skipped because ref_count > 0.
     pub refcount_skipped: u64,
     /// Phase complete.
     pub phase_complete: bool,
@@ -159,21 +159,21 @@ impl fmt::Display for InlineGcResult {
 }
 
 // ==============================================================================
-// InlineGcInner — état interne
+// InlineGcInner — internal state
 // ==============================================================================
 
 struct InlineGcInner {
-    /// Registre des objets inline connus.
+    /// Registry of known inline objects.
     registry: BTreeMap<ObjectId, InlineObjectEntry>,
-    /// Stats cumulees.
+    /// Cumulative stats.
     stats: InlineGcStats,
 }
 
 // ==============================================================================
-// InlineGc — facade thread-safe
+// InlineGc — thread-safe facade
 // ==============================================================================
 
-/// Gestionnaire GC pour les objets inline.
+/// GC manager for inline objects.
 pub struct InlineGc {
     inner: SpinLock<InlineGcInner>,
 }
@@ -196,12 +196,12 @@ impl InlineGc {
         }
     }
 
-    // ── Gestion du registre ──────────────────────────────────────────────────
+    // ── Registry management ──────────────────────────────────────────────────
 
-    /// Enregistre un objet inline.
+    /// Registers an inline object.
     ///
-    /// OOM-02 : try_reserve implicite via BTreeMap (pas de try_reserve disponible,
-    /// mais on borne la taille du registre).
+    /// OOM-02: implicit try_reserve via BTreeMap (no try_reserve available,
+    /// but the registry size is bounded).
     pub fn register(&self, entry: InlineObjectEntry) -> ExofsResult<()> {
         let mut g = self.inner.lock();
 
@@ -217,7 +217,7 @@ impl InlineGc {
         Ok(())
     }
 
-    /// Incrémente le ref_count d'un objet inline.
+    /// Increments the ref_count of an inline object.
     pub fn inc_ref(&self, oid: &ObjectId) -> ExofsResult<()> {
         let mut g = self.inner.lock();
         match g.registry.get_mut(oid) {
@@ -232,7 +232,7 @@ impl InlineGc {
         }
     }
 
-    /// Décrémente le ref_count d'un objet inline.
+    /// Decrements the ref_count of an inline object.
     pub fn dec_ref(&self, oid: &ObjectId) -> ExofsResult<bool> {
         let mut g = self.inner.lock();
         match g.registry.get_mut(oid) {
@@ -247,23 +247,23 @@ impl InlineGc {
         }
     }
 
-    /// Retire un objet inline du registre.
+    /// Removes an inline object from the registry.
     pub fn remove(&self, oid: &ObjectId) {
         let mut g = self.inner.lock();
         g.registry.remove(oid);
         g.stats.current_count = g.registry.len() as u64;
     }
 
-    // ── Phase de collecte ────────────────────────────────────────────────────
+    // ── Collection phase ─────────────────────────────────────────────────────
 
-    /// Lance une passe de GC sur les objets inline.
+    /// Runs a GC pass over inline objects.
     ///
-    /// Collecte tous les objets inline avec ref_count = 0 qui ne sont plus
-    /// references dans le snapshot de scan des EpochRoots.
+    /// Collects all inline objects with ref_count = 0 that are no longer
+    /// referenced in the EpochRoots scan snapshot.
     ///
-    /// GC-07 : sauter les objets dont l'epoch est pinnee.
+    /// GC-07: skip objects whose epoch is pinned.
     pub fn collect(&self, scan_snapshot: &EpochScanSnapshot) -> ExofsResult<InlineGcResult> {
-        // Ensemble des ObjectIds vivants (depuis les EpochRoots).
+        // Set of live ObjectIds (from EpochRoots).
         let reachable: BTreeSet<ObjectId> = scan_snapshot
             .live_objects()
             .map(|ro| ro.object_id)
@@ -282,9 +282,9 @@ impl InlineGc {
         let mut result = InlineGcResult::default();
         result.analyzed = to_collect.len() as u64;
 
-        // RECUR-01 : parcours iteratif.
+        // RECUR-01: iterative traversal.
         for (oid, data_size, create_epoch) in to_collect {
-            // Verifier le ref_count en live.
+            // Check live ref_count.
             let rc = {
                 let g = self.inner.lock();
                 g.registry.get(&oid).map(|e| e.ref_count).unwrap_or(1)
@@ -295,13 +295,13 @@ impl InlineGc {
                 continue;
             }
 
-            // GC-07 : verifier si l'epoch est pinnee.
+            // GC-07: check if epoch is pinned.
             if is_epoch_pinned(create_epoch) {
                 result.pinned_skipped = result.pinned_skipped.saturating_add(1);
                 continue;
             }
 
-            // Supprimer l'objet inline.
+            // Remove the inline object.
             {
                 let mut g = self.inner.lock();
                 g.registry.remove(&oid);
@@ -316,12 +316,12 @@ impl InlineGc {
 
         result.phase_complete = true;
 
-        // Metriques globales.
+        // Global metrics.
         GC_METRICS.add_blobs_collected(result.collected);
         GC_METRICS.add_bytes_freed(result.bytes_freed);
         GC_STATE.record_inline_gc(result.collected);
 
-        // Stats internes.
+        // Internal stats.
         {
             let mut g = self.inner.lock();
             g.stats.passes = g.stats.passes.saturating_add(1);
@@ -335,14 +335,14 @@ impl InlineGc {
         Ok(result)
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
-    /// Nombre d'objets inline connus.
+    /// Number of known inline objects.
     pub fn count(&self) -> usize {
         self.inner.lock().registry.len()
     }
 
-    /// Stats cumulees.
+    /// Cumulative stats.
     pub fn stats(&self) -> InlineGcStats {
         let g = self.inner.lock();
         let mut s = g.stats.clone();
@@ -350,12 +350,12 @@ impl InlineGc {
         s
     }
 
-    /// Ref_count courant d'un objet.
+    /// Current ref_count of an object.
     pub fn ref_count_of(&self, oid: &ObjectId) -> Option<u32> {
         self.inner.lock().registry.get(oid).map(|e| e.ref_count)
     }
 
-    /// Reset complet (nouvelle passe GC).
+    /// Full reset (new GC pass).
     pub fn clear(&self) {
         let mut g = self.inner.lock();
         g.registry.clear();
@@ -364,10 +364,10 @@ impl InlineGc {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// GC inline global.
+/// Global inline GC.
 pub static INLINE_GC: InlineGc = InlineGc::new();
 
 // ==============================================================================
@@ -390,7 +390,7 @@ mod tests {
 
     fn entry(b: u8, size: u32) -> InlineObjectEntry {
         let mut e = InlineObjectEntry::new(oid(b), size, EpochId(0));
-        e.ref_count = 0; // Orphelin dès le départ pour les tests.
+        e.ref_count = 0; // Orphaned from the start for testing.
         e
     }
 
@@ -405,12 +405,12 @@ mod tests {
     #[test]
     fn test_collect_orphan() {
         let gc = InlineGc::new();
-        // Objet inline avec ref_count = 0.
+        // Inline object with ref_count = 0.
         gc.register(entry(1, 128)).test_unwrap();
 
         let snap = EpochScanSnapshot::empty();
         let result = gc.collect(&snap).test_unwrap();
-        // ref_count=0 et non atteignable -> collecte.
+        // ref_count=0 and unreachable -> collected.
         assert_eq!(result.collected, 1);
         assert_eq!(result.bytes_freed, 128);
         assert_eq!(gc.count(), 0);
@@ -423,7 +423,7 @@ mod tests {
         e.ref_count = 0;
         gc.register(e).test_unwrap();
 
-        // L'objet oid(2) est dans le scan snapshot (reachable).
+        // Object oid(2) is in the scan snapshot (reachable).
         let mut snap = EpochScanSnapshot::empty();
         use crate::fs::exofs::core::DiskOffset;
         use crate::fs::exofs::epoch::epoch_slots::EpochSlot;
@@ -437,7 +437,7 @@ mod tests {
         });
 
         let result = gc.collect(&snap).test_unwrap();
-        // Reachable => saute.
+        // Reachable => skipped.
         assert_eq!(result.collected, 0);
         assert_eq!(gc.count(), 1);
     }
@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn test_data_size_threshold() {
-        // size = 512 est OK.
+        // size = 512 is OK.
         let e = InlineObjectEntry::new(oid(5), 512, EpochId(0));
         assert_eq!(e.data_size, 512);
     }

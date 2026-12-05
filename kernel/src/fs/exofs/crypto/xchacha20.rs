@@ -1,27 +1,27 @@
-//! XChaCha20-Poly1305 AEAD ExoFS — Wrapper sur `crate::security::crypto`
+//! ExoFS XChaCha20-Poly1305 AEAD — Wrapper over `crate::security::crypto`
 //!
-//! Ce module expose la même API publique qu'auparavant (`XChaCha20Key`,
-//! `Nonce`, `Tag`, `XChaCha20Poly1305`) mais délègue **toutes les opérations
-//! cryptographiques** à `crate::security::crypto::xchacha20_poly1305`.
+//! This module exposes the same public API as before (`XChaCha20Key`,
+//! `Nonce`, `Tag`, `XChaCha20Poly1305`) but delegates **all cryptographic
+//! operations** to `crate::security::crypto::xchacha20_poly1305`.
 //!
-//! ## Règle architecturale (docs/recast/ExoOS_Architecture_v7.md §S-06)
+//! ## Architectural rule (docs/recast/ExoOS_Architecture_v7.md §S-06)
 //!
-//! `security::crypto::xchacha20_poly1305` est la primitive AEAD kernel unique.
-//! ExoFS ne doit pas la dupliquer — un seul site d'implémentation = un seul
-//! site d'audit et de correction.
+//! `security::crypto::xchacha20_poly1305` is the sole kernel AEAD primitive.
+//! ExoFS must not duplicate it — one implementation site = one audit and
+//! fix site.
 //!
-//! ## Construction AEAD (inchangée)
+//! ## AEAD construction (unchanged)
 //!
 //! ```text
 //! ct || tag = XChaCha20(key, nonce, plaintext) + BLAKE3-MAC
 //! ```
 //!
-//! Nonces : générés via `entropy::ENTROPY_POOL.nonce_for_object_id()` (S-06 / LAC-04).
+//! Nonces: generated via `entropy::ENTROPY_POOL.nonce_for_object_id()` (S-06 / LAC-04).
 //!
-//! ## Règles locales
-//! - OOM-02  : `try_reserve` avant toute allocation Vec.
-//! - ARITH-02: arithmétique saturating/checked.
-//! - RECUR-01: aucune récursivité.
+//! ## Local rules
+//! - OOM-02  : `try_reserve` before any Vec allocation.
+//! - ARITH-02: saturating/checked arithmetic.
+//! - RECUR-01: no recursion.
 
 use super::entropy::ENTROPY_POOL;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Délégation au module security::crypto
+// Delegation to security::crypto module
 // ─────────────────────────────────────────────────────────────────────────────
 
 use crate::security::crypto::xchacha20_poly1305::AeadError;
@@ -39,32 +39,32 @@ use crate::security::crypto::{
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Compteur global de nonces (S-06 / LAC-04)
+// Global nonce counter (S-06 / LAC-04)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compteur monotone global pour la génération de nonces XChaCha20.
-/// Incrémenté à chaque `next_nonce()`, garantit la non-réutilisation.
+/// Global monotonic counter for XChaCha20 nonce generation.
+/// Incremented on each `next_nonce()`, guarantees non-reuse.
 static GLOBAL_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Types publics (API inchangée)
+// Public types (API unchanged)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Nonce XChaCha20 (24 octets = 192 bits).
+/// XChaCha20 nonce (24 bytes = 192 bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Nonce(pub [u8; 24]);
 
-/// Tag d'authentification (16 octets — truncated BLAKE3 MAC).
+/// Authentication tag (16 bytes — truncated BLAKE3 MAC).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tag(pub [u8; 16]);
 
-/// Clé XChaCha20 (32 octets = 256 bits).
-/// Zéroïsée automatiquement à la destruction (CRYPTO-03).
+/// XChaCha20 key (32 bytes = 256 bits).
+/// Automatically zeroized on drop (CRYPTO-03).
 pub struct XChaCha20Key(pub [u8; 32]);
 
 impl Drop for XChaCha20Key {
     fn drop(&mut self) {
-        // Zéroïsation garantie (CRYPTO-03)
+        // Guaranteed zeroization (CRYPTO-03)
         for b in self.0.iter_mut() {
             unsafe {
                 core::ptr::write_volatile(b, 0u8);
@@ -75,7 +75,7 @@ impl Drop for XChaCha20Key {
 }
 
 impl Nonce {
-    /// Construit un nonce depuis un slice de 24 octets.
+    /// Builds a nonce from a 24-byte slice.
     pub fn from_slice(s: &[u8]) -> Option<Self> {
         if s.len() == 24 {
             let mut arr = [0u8; 24];
@@ -88,20 +88,20 @@ impl Nonce {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// XChaCha20Poly1305 — opérations AEAD (API inchangée, implémentation déléguée)
+// XChaCha20Poly1305 — AEAD operations (API unchanged, delegated implementation)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Opérations AEAD XChaCha20-Poly1305.
+/// XChaCha20-Poly1305 AEAD operations.
 ///
-/// Délègue à `crate::security::crypto::xchacha20_poly1305_seal/open`.
+/// Delegates to `crate::security::crypto::xchacha20_poly1305_seal/open`.
 pub struct XChaCha20Poly1305;
 
 impl XChaCha20Poly1305 {
-    /// Chiffre `plaintext` avec AEAD XChaCha20-Poly1305.
+    /// Encrypts `plaintext` with AEAD XChaCha20-Poly1305.
     ///
-    /// Retourne `(ciphertext, tag)`.
+    /// Returns `(ciphertext, tag)`.
     ///
-    /// OOM-02 : allocation via `try_reserve`.
+    /// OOM-02: allocation via `try_reserve`.
     pub fn encrypt(
         key: &XChaCha20Key,
         nonce: &Nonce,
@@ -121,10 +121,10 @@ impl XChaCha20Poly1305 {
         Ok((ciphertext, Tag(tag)))
     }
 
-    /// Déchiffre et vérifie `ciphertext` avec tag d'authentification.
+    /// Decrypts and verifies `ciphertext` with authentication tag.
     ///
-    /// Retourne le plaintext si l'authentification réussit.
-    /// OOM-02 : allocation via `try_reserve`.
+    /// Returns plaintext if authentication succeeds.
+    /// OOM-02: allocation via `try_reserve`.
     pub fn decrypt(
         key: &XChaCha20Key,
         nonce: &Nonce,
@@ -164,33 +164,33 @@ fn map_decrypt_error(err: AeadError) -> ExofsError {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AeadContext — gestion de nonces par contexte (API inchangée)
+// AeadContext — per-context nonce management (API unchanged)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Contexte AEAD par objet ExoFS avec génération de nonce sécurisée.
+/// Per-object ExoFS AEAD context with secure nonce generation.
 ///
-/// Garantit que chaque chiffrement utilise un nonce unique (S-06 / LAC-04).
+/// Guarantees each encryption uses a unique nonce (S-06 / LAC-04).
 pub struct AeadContext {
     key: XChaCha20Key,
 }
 
 impl AeadContext {
-    /// Crée un contexte AEAD pour une clé donnée.
+    /// Creates an AEAD context for a given key.
     pub fn new(key: [u8; 32]) -> Self {
         Self {
             key: XChaCha20Key(key),
         }
     }
 
-    /// Génère un nonce unique via KDF : compteur global + entropie + object_id.
+    /// Generates a unique nonce via KDF: global counter + entropy + object_id.
     ///
-    /// Construction (S-06) :
+    /// Construction (S-06):
     /// - ikm  = counter || object_id || entropy
     /// - salt = random_32()
     /// - okm  = HKDF(ikm, salt, "ExoFS-XChaCha20-Nonce-v1")
     ///
-    /// Fallback best-effort : réutilise la composition directe si le KDF échoue,
-    /// afin de conserver l'unicité même en cas de panne interne du sous-système.
+    /// Best-effort fallback: falls back to direct composition if KDF fails,
+    /// preserving uniqueness even during internal subsystem failure.
     pub fn next_nonce(&self, object_id: u64) -> Nonce {
         let counter = GLOBAL_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let entropy = ENTROPY_POOL.random_u64();
@@ -207,7 +207,7 @@ impl AeadContext {
         Nonce(nonce)
     }
 
-    /// Chiffre `plaintext` avec un nonce lié à `object_id`.
+    /// Encrypts `plaintext` with a nonce bound to `object_id`.
     pub fn encrypt_for_object(
         &self,
         object_id: u64,
@@ -219,7 +219,7 @@ impl AeadContext {
         Ok((ct, nonce, tag))
     }
 
-    /// Déchiffre `ciphertext` avec le nonce et tag fournis.
+    /// Decrypts `ciphertext` with the provided nonce and tag.
     pub fn decrypt_for_object(
         &self,
         nonce: &Nonce,
@@ -271,7 +271,7 @@ mod tests {
         let n = test_nonce();
         let plain = b"ExoFS auth test";
         let (ct, mut tag) = XChaCha20Poly1305::encrypt(&k, &n, &[], plain).test_unwrap();
-        tag.0[0] ^= 0xFF; // Corrompre le tag
+        tag.0[0] ^= 0xFF; // Corrupt tag
         assert!(XChaCha20Poly1305::decrypt(&k, &n, &[], &ct, &tag).is_err());
     }
 
@@ -304,7 +304,7 @@ mod tests {
         init_crypto_test_env();
         let k = XChaCha20Key([0xFFu8; 32]);
         drop(k);
-        // Pas de panique = zeroize OK
+        // No panic = zeroize OK
     }
 
     #[test]
@@ -315,10 +315,10 @@ mod tests {
         let plain = b"secret data";
         let aad = b"authenticated header";
         let (ct, tag) = XChaCha20Poly1305::encrypt(&k, &n, aad, plain).test_unwrap();
-        // Décryptage réussit avec le bon AAD
+        // Decryption succeeds with the right AAD
         let dec = XChaCha20Poly1305::decrypt(&k, &n, aad, &ct, &tag).test_unwrap();
         assert_eq!(&dec, plain);
-        // Décryptage échoue avec un AAD différent
+        // Decryption fails with a different AAD
         assert!(XChaCha20Poly1305::decrypt(&k, &n, b"wrong aad", &ct, &tag).is_err());
     }
 }

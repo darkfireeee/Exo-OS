@@ -141,7 +141,7 @@ pub enum CapObjectType {
 }
 
 impl CapObjectType {
-    /// Reconvertit depuis u16 — retourne Invalid si inconnu.
+    /// Converts back from u16 — returns Invalid if unknown.
     #[inline(always)]
     pub fn from_u16(v: u16) -> Self {
         match v {
@@ -325,10 +325,10 @@ impl Default for CapToken {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Statistiques globales — instrumentation
+// Global statistics — instrumentation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Snapshot de statistiques de tokens.
+/// Snapshot of token statistics.
 #[derive(Debug, Clone, Copy)]
 pub struct TokenStats {
     pub issued: u64,

@@ -1,16 +1,16 @@
-//! zero_copy.rs — Lecture/écriture zéro-copie sur tranches mémoire (no_std).
+//! zero_copy.rs — Zero-copy read/write over memory slices (no_std).
 //!
-//! Fournit :
-//!  - `ZeroCopySlice<'a>`  : vue empruntée et positionnée sur une région mémoire.
-//!  - `ZeroCopyWindow`     : sous-vue sans copie.
-//!  - `ZeroCopyReader`     : lecteur séquentiel.
-//!  - `ZeroCopyWriter`     : écrivain séquentiel sur tranche mutable.
-//!  - `ZeroCopyPipe`       : chaîne logique de deux tranches de lecture.
-//!  - `ZeroCopyStats`      : compteurs d'opérations.
+//! Provides:
+//!  - `ZeroCopySlice<'a>`  : borrowed, positioned view over a memory region.
+//!  - `ZeroCopyWindow`     : zero-copy sub-view.
+//!  - `ZeroCopyReader`     : sequential reader.
+//!  - `ZeroCopyWriter`     : sequential writer over mutable slice.
+//!  - `ZeroCopyPipe`       : logical chain of two read slices.
+//!  - `ZeroCopyStats`      : operation counters.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 // ─── ZeroCopySlice ────────────────────────────────────────────────────────────
 
-/// Vue immuable et positionnée sur une tranche `&[u8]`.
+/// Immutable positioned view over a `&[u8]` slice.
 pub struct ZeroCopySlice<'a> {
     data: &'a [u8],
     offset: usize,
@@ -57,7 +57,7 @@ impl<'a> ZeroCopySlice<'a> {
         Ok(&self.data[self.offset..end])
     }
 
-    /// Copie jusqu'à `dst.len()` bytes, avance le curseur.
+    /// Copies up to `dst.len()` bytes, advances cursor.
     pub fn read_into(&mut self, dst: &mut [u8]) -> ExofsResult<usize> {
         let n = dst.len();
         let to_copy = n.min(self.remaining());
@@ -65,7 +65,7 @@ impl<'a> ZeroCopySlice<'a> {
             return Ok(0);
         }
         let src = &self.data[self.offset..self.offset.saturating_add(to_copy)];
-        // RECUR-01 : while
+        // RECUR-01: while
         let mut i = 0usize;
         while i < to_copy {
             dst[i] = src[i];
@@ -91,7 +91,7 @@ impl<'a> ZeroCopySlice<'a> {
         &self.data[self.offset..]
     }
 
-    /// Copie l'intégralité du contenu restant dans un `Vec` (OOM-02).
+    /// Copies the entire remaining content into a `Vec` (OOM-02).
     pub fn drain_to_vec(&mut self) -> ExofsResult<Vec<u8>> {
         let rem = self.remaining();
         let mut v: Vec<u8> = Vec::new();
@@ -108,7 +108,7 @@ impl<'a> ZeroCopySlice<'a> {
 
 // ─── ZeroCopyWindow ───────────────────────────────────────────────────────────
 
-/// Sous-vue (fenêtre) sur une `ZeroCopySlice` — aucune copie.
+/// Sub-view (window) over a `ZeroCopySlice` — zero copy.
 pub struct ZeroCopyWindow<'a> {
     data: &'a [u8],
     start: usize,
@@ -160,7 +160,7 @@ impl<'a> ZeroCopyWindow<'a> {
         })
     }
 
-    /// Copie la fenêtre dans un Vec (OOM-02).
+    /// Copies the window into a Vec (OOM-02).
     pub fn to_vec(&self) -> ExofsResult<Vec<u8>> {
         let len = self.len();
         let mut v: Vec<u8> = Vec::new();
@@ -176,7 +176,7 @@ impl<'a> ZeroCopyWindow<'a> {
 
 // ─── ZeroCopyReader ───────────────────────────────────────────────────────────
 
-/// Lecteur séquentiel sur une `ZeroCopySlice`.
+/// Sequential reader over a `ZeroCopySlice`.
 pub struct ZeroCopyReader<'a> {
     slice: ZeroCopySlice<'a>,
     stats: ZeroCopyStats,
@@ -190,7 +190,7 @@ impl<'a> ZeroCopyReader<'a> {
         }
     }
 
-    /// Lit exactement `dst.len()` bytes.
+    /// Reads exactly `dst.len()` bytes.
     pub fn read_exact(&mut self, dst: &mut [u8]) -> ExofsResult<()> {
         if self.slice.remaining() < dst.len() {
             return Err(ExofsError::IoError);
@@ -201,7 +201,7 @@ impl<'a> ZeroCopyReader<'a> {
         Ok(())
     }
 
-    /// Lit au plus `dst.len()` bytes.
+    /// Reads at most `dst.len()` bytes.
     pub fn read_partial(&mut self, dst: &mut [u8]) -> ExofsResult<usize> {
         let n = self.slice.read_into(dst)?;
         self.stats.bytes_read = self.stats.bytes_read.saturating_add(n as u64);
@@ -228,28 +228,28 @@ impl<'a> ZeroCopyReader<'a> {
         self.slice.peek_slice(n)
     }
 
-    /// Lit une valeur u8.
+    /// Reads a u8 value.
     pub fn read_u8(&mut self) -> ExofsResult<u8> {
         let mut buf = [0u8; 1];
         self.read_exact(&mut buf)?;
         Ok(buf[0])
     }
 
-    /// Lit une valeur u16 big-endian.
+    /// Reads a big-endian u16 value.
     pub fn read_u16_be(&mut self) -> ExofsResult<u16> {
         let mut buf = [0u8; 2];
         self.read_exact(&mut buf)?;
         Ok(u16::from_be_bytes(buf))
     }
 
-    /// Lit une valeur u32 big-endian.
+    /// Reads a big-endian u32 value.
     pub fn read_u32_be(&mut self) -> ExofsResult<u32> {
         let mut buf = [0u8; 4];
         self.read_exact(&mut buf)?;
         Ok(u32::from_be_bytes(buf))
     }
 
-    /// Lit une valeur u64 big-endian.
+    /// Reads a big-endian u64 value.
     pub fn read_u64_be(&mut self) -> ExofsResult<u64> {
         let mut buf = [0u8; 8];
         self.read_exact(&mut buf)?;
@@ -259,7 +259,7 @@ impl<'a> ZeroCopyReader<'a> {
 
 // ─── ZeroCopyWriter ───────────────────────────────────────────────────────────
 
-/// Écrivain séquentiel sur une tranche mutable (aucune allocation).
+/// Sequential writer over a mutable slice (zero allocation).
 pub struct ZeroCopyWriter<'a> {
     buf: &'a mut [u8],
     offset: usize,
@@ -288,7 +288,7 @@ impl<'a> ZeroCopyWriter<'a> {
             return Err(ExofsError::NoSpace);
         }
         let start = self.offset;
-        // RECUR-01 : while
+        // RECUR-01: while
         let mut i = 0usize;
         while i < n {
             self.buf[start.wrapping_add(i)] = src[i];
@@ -341,7 +341,7 @@ impl<'a> ZeroCopyWriter<'a> {
 
 // ─── ZeroCopyPipe ─────────────────────────────────────────────────────────────
 
-/// Chaîne logique de deux tranches de lecture (sans allocation).
+/// Logical chain of two read slices (zero allocation).
 pub struct ZeroCopyPipe<'a> {
     first: ZeroCopySlice<'a>,
     second: ZeroCopySlice<'a>,
@@ -363,7 +363,7 @@ impl<'a> ZeroCopyPipe<'a> {
             .saturating_add(self.second.remaining())
     }
 
-    /// Lit jusqu'à `dst.len()` bytes en consommant first puis second.
+    /// Reads up to `dst.len()` bytes, consuming first then second.
     pub fn read(&mut self, dst: &mut [u8]) -> ExofsResult<usize> {
         let mut total = 0usize;
         if !self.first.is_exhausted() {

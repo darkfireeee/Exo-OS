@@ -1,15 +1,15 @@
-//! slot_recovery.rs — Sélection et validation du slot A/B/C ExoFS (no_std).
+//! slot_recovery.rs — ExoFS A/B/C slot selection and validation (no_std).
 //!
-//! ExoFS maintient 3 copies redondantes de l'en-tête de volume (slots A, B, C)
-//! à des positions LBA fixes. La récupération sélectionne le slot avec le
-//! max(epoch_id) valide.
+//! ExoFS maintains 3 redundant copies of the volume header (slots A, B, C)
+//! at fixed LBA positions. Recovery selects the slot with the highest valid
+//! `epoch_id`.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : magic vérifié EN PREMIER, puis checksum Blake3 sur l'en-tête.
-//! - **ONDISK-03** : pas d'`AtomicU64` dans `SlotHeaderDisk` (repr C).
-//! - **OOM-02** : `try_reserve(1)` avant tout `Vec::push`.
-//! - **ARITH-02** : `checked_add` pour les calculs d'offset.
-//! - **WRITE-02** : vérification `bytes_written == 128` après écriture slot.
+//! # Applied spec rules
+//! - **HDR-03**: magic verified FIRST, then Blake3 checksum over the header.
+//! - **ONDISK-03**: no `AtomicU64` in `SlotHeaderDisk` (repr C).
+//! - **OOM-02**: `try_reserve(1)` before every `Vec::push`.
+//! - **ARITH-02**: `checked_add` for offset calculations.
+//! - **WRITE-02**: `bytes_written == 128` verification after slot write.
 
 extern crate alloc;
 use super::block_io::{read_array, write_array};
@@ -22,26 +22,26 @@ use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{EpochId, ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Magic d'un slot ExoFS : "EXOF_SLT" en little-endian.
+/// Magic of an ExoFS slot: "EXOF_SLT" in little-endian.
 pub const SLOT_MAGIC: u64 = 0x544C535F464F5845; // "EXOF_SLT"
 
-/// Version du format de slot on-disk.
+/// On-disk slot format version.
 pub const SLOT_FORMAT_VERSION: u8 = 1;
 
-/// Taille de l'en-tête de slot on-disk.
+/// Size of the on-disk slot header.
 pub const SLOT_HEADER_SIZE: usize = 128;
 
-/// Nombre de slots redondants.
+/// Number of redundant slots.
 pub const SLOT_COUNT: usize = 3;
 
-/// LBA de départ de chaque slot (alignés sur EPOCH_SLOT_A_OFFSET 4K et EPOCH_SLOT_B_OFFSET 8K).
+/// Starting LBA of each slot (aligned on EPOCH_SLOT_A_OFFSET 4K and EPOCH_SLOT_B_OFFSET 8K).
 pub const SLOT_DEFAULT_LBAS: [u64; SLOT_COUNT] = [8, 16, 24];
 
-// ── Identifiant de slot ───────────────────────────────────────────────────────
+// ── Slot identifier ──────────────────────────────────────────────────────────
 
-/// Identifiant de slot (0 = A, 1 = B, 2 = C).
+/// Slot identifier (0 = A, 1 = B, 2 = C).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SlotId(pub u8);
 
@@ -50,7 +50,7 @@ pub const SLOT_B: SlotId = SlotId(1);
 pub const SLOT_C: SlotId = SlotId(2);
 
 impl SlotId {
-    /// Retourne le nom lisible du slot.
+    /// Returns the human-readable slot name.
     pub fn name(self) -> &'static str {
         match self.0 {
             0 => "A",
@@ -60,24 +60,24 @@ impl SlotId {
         }
     }
 
-    /// Retourne le LBA par défaut de ce slot.
+    /// Returns the default LBA for this slot.
     pub fn default_lba(self) -> u64 {
         SLOT_DEFAULT_LBAS.get(self.0 as usize).copied().unwrap_or(0)
     }
 
-    /// `true` si l'ID est dans la plage valide [0, SLOT_COUNT).
+    /// `true` if the ID is in the valid range [0, SLOT_COUNT).
     #[inline]
     pub fn is_valid(self) -> bool {
         (self.0 as usize) < SLOT_COUNT
     }
 }
 
-// ── En-tête on-disk du slot ───────────────────────────────────────────────────
+// ── On-disk slot header ──────────────────────────────────────────────────────
 
-/// En-tête on-disk d'un slot A/B/C — `repr(C)`, 128 octets.
+/// On-disk header for an A/B/C slot — `repr(C)`, 128 bytes.
 ///
 /// # ONDISK-03
-/// Pas d'`AtomicU64` : champs primitifs uniquement.
+/// No `AtomicU64`: primitive fields only.
 ///
 /// # Layout
 /// ```text
@@ -101,29 +101,29 @@ impl SlotId {
 pub struct SlotHeaderDisk {
     /// Magic "EXOF_SLT".
     pub magic: u64,
-    /// Version du format.
+    /// Format version.
     pub version: u8,
     /// Slot ID (0/1/2).
     pub slot_id: u8,
     /// Flags.
     pub flags: u16,
-    /// Rembourrage.
+    /// Padding.
     pub _pad0: u32,
-    /// Epoch courante.
+    /// Current epoch.
     pub epoch_id: u64,
-    /// Epoch précédente (pour rollback).
+    /// Previous epoch (for rollback).
     pub prev_epoch_id: u64,
-    /// Blob ID de la racine du volume.
+    /// Volume root Blob ID.
     pub root_blob_id: [u8; 32],
-    /// LBA du superbloc.
+    /// Superblock LBA.
     pub superblock_lba: u64,
-    /// LBA du journal d'epoch.
+    /// Epoch journal LBA.
     pub journal_lba: u64,
-    /// Nombre total de blobs alloués.
+    /// Total number of allocated blobs.
     pub total_blobs: u64,
-    /// Nombre de blobs libres.
+    /// Number of free blobs.
     pub free_blobs: u64,
-    /// Blake3 des octets [0..96).
+    /// Blake3 of bytes [0..96).
     pub header_hash: [u8; 32],
 }
 
@@ -133,19 +133,19 @@ const _: () = assert!(
 );
 
 impl SlotHeaderDisk {
-    /// Sérialise en buffer de 128 octets.
+    /// Serializes into a 128-byte buffer.
     pub fn to_bytes(&self) -> [u8; SLOT_HEADER_SIZE] {
         write_pod::<Self, SLOT_HEADER_SIZE>(self)
     }
 
-    /// Désérialise depuis 128 octets.
+    /// Deserializes from 128 bytes.
     ///
-    /// # HDR-03 — Ordre strict :
+    /// # HDR-03 — Strict order:
     /// 1. magic == SLOT_MAGIC
     /// 2. version == SLOT_FORMAT_VERSION
     /// 3. header_hash == Blake3(buf[0..96])
     pub fn from_bytes(buf: &[u8; SLOT_HEADER_SIZE]) -> ExofsResult<Self> {
-        // 1. Magic EN PREMIER.
+        // 1. Magic FIRST.
         let magic = u64::from_le_bytes(buf[0..8].try_into().map_err(|_| ExofsError::InvalidMagic)?);
         if magic != SLOT_MAGIC {
             return Err(ExofsError::InvalidMagic);
@@ -156,7 +156,7 @@ impl SlotHeaderDisk {
             return Err(ExofsError::InvalidMagic);
         }
 
-        // 3. Checksum Blake3 sur bytes[0..96].
+        // 3. Blake3 checksum over bytes[0..96].
         let computed: [u8; 32] = blake3_hash(
             buf[0..96]
                 .try_into()
@@ -172,51 +172,51 @@ impl SlotHeaderDisk {
         read_pod(buf)
     }
 
-    /// Calcule et écrit le hash dans le champ `header_hash` (HDR-03).
+    /// Computes and writes the hash into the `header_hash` field (HDR-03).
     pub fn finalize_hash(&mut self) {
         let raw = prefix_bytes::<Self, 96>(self);
         self.header_hash = blake3_hash(&raw);
     }
 
-    /// `true` si le dirty flag est positionné.
+    /// `true` if the dirty flag is set.
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.flags & 0x01 != 0
     }
 
-    /// `true` si le flag "committing" est positionné.
+    /// `true` if the "committing" flag is set.
     #[inline]
     pub fn is_committing(&self) -> bool {
         self.flags & 0x02 != 0
     }
 }
 
-// ── Résultat de sélection ─────────────────────────────────────────────────────
+// ── Selection result ─────────────────────────────────────────────────────────
 
-/// Résultat de la sélection du meilleur slot.
+/// Result of selecting the best slot.
 #[derive(Clone, Debug)]
 pub struct SlotRecoveryResult {
-    /// Slot sélectionné.
+    /// Selected slot.
     pub selected_slot: SlotId,
-    /// EpochId du slot sélectionné.
+    /// EpochId of the selected slot.
     pub epoch_id: EpochId,
-    /// EpochId précédente (pour rollback possible).
+    /// Previous EpochId (for possible rollback).
     pub prev_epoch_id: EpochId,
-    /// `true` si le dirty flag était positionné.
+    /// `true` if the dirty flag was set.
     pub dirty_flag: bool,
-    /// `true` si un replay est nécessaire.
+    /// `true` if replay is required.
     pub needs_replay: bool,
-    /// Blob ID racine du slot sélectionné.
+    /// Root Blob ID of the selected slot.
     pub root_blob_id: [u8; 32],
-    /// LBA du journal d'epoch.
+    /// Epoch journal LBA.
     pub journal_lba: u64,
-    /// LBA du superbloc.
+    /// Superblock LBA.
     pub superblock_lba: u64,
-    /// Slots validés avec succès.
+    /// Successfully validated slots.
     pub valid_slots: u8,
 }
 
-// ── Entrée de candidat (sélection interne) ────────────────────────────────────
+// ── Candidate entry (internal selection) ─────────────────────────────────────
 
 #[derive(Clone, Copy)]
 struct SlotCandidate {
@@ -254,19 +254,19 @@ impl SlotCandidate {
 
 // ── SlotRecovery ──────────────────────────────────────────────────────────────
 
-/// Utilitaire de sélection et validation des slots.
+/// Slot selection and validation utility.
 pub struct SlotRecovery;
 
 impl SlotRecovery {
-    /// Lit les 3 slots, valide chacun (HDR-03), retourne le meilleur.
+    /// Reads all 3 slots, validates each (HDR-03), and returns the best one.
     ///
-    /// # Algorithme
-    /// - Lire chaque slot à son LBA fixe.
-    /// - HDR-03 : magic EN PREMIER, puis Blake3.
-    /// - Sélectionner le slot avec le plus grand `epoch_id` valide.
+    /// # Algorithm
+    /// - Read each slot at its fixed LBA.
+    /// - HDR-03: magic FIRST, then Blake3.
+    /// - Select the slot with the highest valid `epoch_id`.
     ///
-    /// # Erreurs
-    /// - `ExofsError::InvalidMagic` si aucun slot valide trouvé.
+    /// # Errors
+    /// - `ExofsError::InvalidMagic` if no valid slot is found.
     pub fn select_best(device: &dyn BlockDevice) -> ExofsResult<SlotRecoveryResult> {
         let mut candidates: [SlotCandidate; SLOT_COUNT] = [
             SlotCandidate::invalid(),
@@ -279,7 +279,7 @@ impl SlotRecovery {
             let slot_id = SlotId(i as u8);
             let lba = SLOT_DEFAULT_LBAS[i];
 
-            // Lecture — erreur I/O → slot invalide, on continue.
+            // Read — I/O error → invalid slot, continue.
             match read_array::<SLOT_HEADER_SIZE>(device, lba)
                 .and_then(|buf| SlotHeaderDisk::from_bytes(&buf))
             {
@@ -302,7 +302,7 @@ impl SlotRecovery {
             }
         }
 
-        // Sélectionner le candidat avec le max epoch_id.
+        // Select the candidate with the max epoch_id.
         let best = candidates
             .iter()
             .filter(|c| c.valid)
@@ -328,10 +328,10 @@ impl SlotRecovery {
         })
     }
 
-    /// Lit un slot identifié et retourne l'en-tête validé.
+    /// Reads an identified slot and returns the validated header.
     ///
     /// # HDR-03
-    /// magic + Blake3 vérifiés dans `SlotHeaderDisk::from_bytes`.
+    /// magic + Blake3 verified in `SlotHeaderDisk::from_bytes`.
     pub fn read_slot(device: &dyn BlockDevice, slot_id: SlotId) -> ExofsResult<SlotHeaderDisk> {
         if !slot_id.is_valid() {
             return Err(ExofsError::InvalidArgument);
@@ -341,13 +341,13 @@ impl SlotRecovery {
         SlotHeaderDisk::from_bytes(&buf)
     }
 
-    /// Écrit un slot sur disque après calcul du hash.
+    /// Writes a slot to disk after computing the hash.
     ///
     /// # WRITE-02
-    /// Vérifie que le buffer sérialisé fait bien 128 octets.
+    /// Verifies that the serialized buffer is 128 bytes.
     ///
     /// # HDR-03
-    /// `finalize_hash` appelé avant l'écriture.
+    /// `finalize_hash` called before writing.
     pub fn write_slot(
         device: &mut dyn BlockDevice,
         slot_id: SlotId,
@@ -357,31 +357,31 @@ impl SlotRecovery {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // HDR-03 : recalculer le hash avant l'écriture.
+        // HDR-03: recompute hash before writing.
         header.finalize_hash();
 
         let buf = header.to_bytes();
-        // WRITE-02 : vérifier la taille.
+        // WRITE-02: check size.
         if buf.len() != SLOT_HEADER_SIZE {
             return Err(ExofsError::PartialWrite);
         }
 
         let lba = SLOT_DEFAULT_LBAS[slot_id.0 as usize];
 
-        // Barrière avant écriture (RÈGLE 7).
+        // Barrier before write (RULE 7).
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         write_array(device, lba, &buf)?;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
-        // Flush NVMe.
+        // NVMe flush.
         device.flush()?;
 
         Ok(())
     }
 
-    /// Invalide un slot en écrasant son magic.
+    /// Invalidates a slot by overwriting its magic.
     ///
-    /// Utilisé lors de la promotion après commit pour invalider les anciens slots.
+    /// Used during post-commit promotion to invalidate old slots.
     pub fn invalidate_slot(device: &mut dyn BlockDevice, slot_id: SlotId) -> ExofsResult<()> {
         if !slot_id.is_valid() {
             return Err(ExofsError::InvalidArgument);
@@ -393,10 +393,10 @@ impl SlotRecovery {
         device.flush()
     }
 
-    /// Retourne les statistiques de validation des 3 slots.
+    /// Returns validation statistics for all 3 slots.
     ///
     /// # OOM-02
-    /// `try_reserve(SLOT_COUNT)` avant les pushes.
+    /// `try_reserve(SLOT_COUNT)` before pushes.
     pub fn validate_all(device: &dyn BlockDevice) -> ExofsResult<Vec<SlotValidationInfo>> {
         let mut out = Vec::new();
         out.try_reserve(SLOT_COUNT)
@@ -435,17 +435,17 @@ impl SlotRecovery {
                 }
             };
 
-            // OOM-02 : try_reserve déjà fait avant la boucle.
+            // OOM-02: try_reserve already done before the loop.
             out.push(info);
         }
 
         Ok(out)
     }
 
-    /// Promeut un slot comme slot principal (met à jour l'epoch_id + dirty=false).
+    /// Promotes a slot as the primary slot (updates epoch_id + dirty=false).
     ///
     /// # WRITE-02
-    /// Flush après l'écriture.
+    /// Flush after writing.
     pub fn promote_slot(
         device: &mut dyn BlockDevice,
         slot_id: SlotId,
@@ -455,18 +455,18 @@ impl SlotRecovery {
         let mut hdr = Self::read_slot(device, slot_id)?;
         hdr.epoch_id = epoch_id.0;
         hdr.root_blob_id = *root_blob_id;
-        hdr.flags = hdr.flags & !0x01; // Effacer dirty flag.
+        hdr.flags = hdr.flags & !0x01; // Clear dirty flag.
         Self::write_slot(device, slot_id, &mut hdr)
     }
 
-    /// Marque un slot comme dirty (avant le début d'une transaction).
+    /// Marks a slot as dirty (before starting a transaction).
     pub fn mark_dirty(device: &mut dyn BlockDevice, slot_id: SlotId) -> ExofsResult<()> {
         let mut hdr = Self::read_slot(device, slot_id)?;
         hdr.flags |= 0x01;
         Self::write_slot(device, slot_id, &mut hdr)
     }
 
-    /// Efface le dirty flag d'un slot (après commit réussi).
+    /// Clears the dirty flag of a slot (after successful commit).
     pub fn clear_dirty(device: &mut dyn BlockDevice, slot_id: SlotId) -> ExofsResult<()> {
         let mut hdr = Self::read_slot(device, slot_id)?;
         hdr.flags &= !0x01;
@@ -474,26 +474,26 @@ impl SlotRecovery {
     }
 }
 
-// ── Info de validation ────────────────────────────────────────────────────────
+// ── Validation info ──────────────────────────────────────────────────────────
 
-/// Informations de validation d'un slot individuel.
+/// Validation information for an individual slot.
 #[derive(Clone, Copy, Debug)]
 pub struct SlotValidationInfo {
-    /// SlotId contrôlé.
+    /// Checked SlotId.
     pub slot_id: SlotId,
-    /// LBA de lecture.
+    /// Read LBA.
     pub lba: u64,
-    /// `true` si la lecture + validation HDR-03 ont réussi.
+    /// `true` if read + HDR-03 validation succeeded.
     pub valid: bool,
-    /// EpochId lue (0 si invalide).
+    /// EpochId read (0 if invalid).
     pub epoch_id: u64,
-    /// `true` si le dirty flag est positionné.
+    /// `true` if the dirty flag is set.
     pub dirty: bool,
-    /// `true` si une erreur I/O est survenue.
+    /// `true` if an I/O error occurred.
     pub io_error: bool,
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;

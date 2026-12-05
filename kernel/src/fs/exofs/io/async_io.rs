@@ -1,15 +1,15 @@
-//! async_io.rs — File d'opérations IO asynchrones (no_std, sans executor).
+//! async_io.rs — Asynchronous IO operation queue (no_std, executor-free).
 //!
-//! Ce module fournit :
+//! This module provides:
 //!  - `AsyncOpKind`    : Read / Write / Flush / Discard / Sync.
-//!  - `AsyncState`     : état d'une opération (Pending/Running/Completed/Failed).
-//!  - `AsyncIoHandle`  : handle thread-safe sur une op async (AtomicU8/U64).
-//!  - `AsyncIoQueue`   : ring de handles avec spinlock AtomicU64.
-//!  - `ASYNC_IO_QUEUE` : singleton global.
+//!  - `AsyncState`     : operation state (Pending/Running/Completed/Failed).
+//!  - `AsyncIoHandle`  : thread-safe handle to an async op (AtomicU8/U64).
+//!  - `AsyncIoQueue`   : handle ring with AtomicU64 spinlock.
+//!  - `ASYNC_IO_QUEUE` : global singleton.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicI32, AtomicU64, AtomicU8, Ordering};
 
 // ─── AsyncOpKind ─────────────────────────────────────────────────────────────
 
-/// Genre d'opération IO asynchrone.
+/// Asynchronous IO operation kind.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum AsyncOpKind {
@@ -61,7 +61,7 @@ impl AsyncOpKind {
 
 // ─── AsyncState ───────────────────────────────────────────────────────────────
 
-/// État d'avancement d'une opération async.
+/// Progress state of an async operation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum AsyncState {
@@ -98,9 +98,9 @@ impl AsyncState {
 
 // ─── AsyncIoHandle ────────────────────────────────────────────────────────────
 
-/// Handle thread-safe sur une opération IO asynchrone.
+/// Thread-safe handle to an asynchronous IO operation.
 ///
-/// Tous les champs sont atomiques — pas d'UnsafeCell nécessaire.
+/// All fields are atomic — no UnsafeCell needed.
 pub struct AsyncIoHandle {
     pub op_id: u64,
     kind_raw: u8, // AsyncOpKind
@@ -110,7 +110,7 @@ pub struct AsyncIoHandle {
     blob_id: [u8; 32],
 }
 
-// SAFETY: AtomicU8/AtomicU64/AtomicI32 sont Send+Sync ; blob_id est un tableau.
+// SAFETY: AtomicU8/AtomicU64/AtomicI32 are Send+Sync; blob_id is an array.
 unsafe impl Send for AsyncIoHandle {}
 unsafe impl Sync for AsyncIoHandle {}
 
@@ -150,7 +150,7 @@ impl AsyncIoHandle {
         self.state().is_ok()
     }
 
-    /// Transition vers Running.
+    /// Transition to Running.
     pub fn mark_running(&self) -> ExofsResult<()> {
         let prev = self
             .state
@@ -165,7 +165,7 @@ impl AsyncIoHandle {
         Ok(())
     }
 
-    /// Marque l'opération comme terminée avec succès.
+    /// Marks the operation as completed successfully.
     pub fn complete(&self, bytes: u64) {
         self.bytes_done.store(bytes, Ordering::Release);
         self.result_code.store(0, Ordering::Release);
@@ -173,14 +173,14 @@ impl AsyncIoHandle {
             .store(AsyncState::Completed as u8, Ordering::Release);
     }
 
-    /// Marque l'opération comme échouée.
+    /// Marks the operation as failed.
     pub fn fail(&self, code: i32) {
         self.result_code.store(code, Ordering::Release);
         self.state
             .store(AsyncState::Failed as u8, Ordering::Release);
     }
 
-    /// Annule l'opération (si encore Pending).
+    /// Cancels the operation (if still Pending).
     pub fn cancel(&self) {
         let _ = self.state.compare_exchange(
             AsyncState::Pending as u8,
@@ -191,13 +191,13 @@ impl AsyncIoHandle {
     }
 }
 
-// ─── Constante de profondeur de queue ────────────────────────────────────────
+// ─── Queue depth constant ────────────────────────────────────────────────────
 
 pub const ASYNC_IO_QUEUE_DEPTH: usize = 256;
 
-// ─── AsyncIoSlot (slot interne) ────────────────────────────────────────────────
+// ─── AsyncIoSlot (internal slot) ──────────────────────────────────────────────
 
-/// Slot interne de la queue async.
+/// Internal slot of the async queue.
 #[derive(Clone, Copy)]
 struct AsyncIoSlot {
     op_id: u64,
@@ -225,16 +225,16 @@ impl AsyncIoSlot {
 
 // ─── AsyncIoQueue ─────────────────────────────────────────────────────────────
 
-/// Queue async à ring de 256 slots, protégée par un spinlock AtomicU64.
+/// 256-slot ring async queue, protected by an AtomicU64 spinlock.
 ///
-/// RECUR-01 : toutes les boucles while, aucune récursion.
+/// RECUR-01: all while loops, no recursion.
 pub struct AsyncIoQueue {
     slots: UnsafeCell<[AsyncIoSlot; ASYNC_IO_QUEUE_DEPTH]>,
-    head: AtomicU64,    // index de lecture (pop)
-    tail: AtomicU64,    // index d'écriture (push)
-    count: AtomicU64,   // nombre de slots occupés
-    lock: AtomicU64,    // spinlock : 0=libre, 1=pris
-    next_id: AtomicU64, // compteur monotone d'op_id
+    head: AtomicU64,    // read index (pop)
+    tail: AtomicU64,    // write index (push)
+    count: AtomicU64,   // number of occupied slots
+    lock: AtomicU64,    // spinlock: 0=free, 1=taken
+    next_id: AtomicU64, // monotonic op_id counter
     // stats
     submitted: AtomicU64,
     completed: AtomicU64,
@@ -242,7 +242,7 @@ pub struct AsyncIoQueue {
     cancelled: AtomicU64,
 }
 
-// SAFETY: accès sous spinlock exclusif.
+// SAFETY: exclusive access under spinlock.
 unsafe impl Sync for AsyncIoQueue {}
 unsafe impl Send for AsyncIoQueue {}
 
@@ -282,7 +282,7 @@ impl AsyncIoQueue {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Soumet une opération dans la queue. Retourne l'op_id.
+    /// Submits an operation to the queue. Returns the op_id.
     pub fn submit(&self, kind: AsyncOpKind, blob_id: [u8; 32]) -> ExofsResult<u64> {
         self.acquire();
         let result = (|| {
@@ -291,7 +291,7 @@ impl AsyncIoQueue {
             }
             let op_id = self.alloc_id();
             let tail = self.tail.load(Ordering::Relaxed) as usize % ASYNC_IO_QUEUE_DEPTH;
-            // SAFETY: accès sous spinlock exclusif, tail en range.
+            // SAFETY: exclusive spinlock access, tail in range.
             unsafe {
                 let slots = &mut *self.slots.get();
                 slots[tail] = AsyncIoSlot {
@@ -312,7 +312,7 @@ impl AsyncIoQueue {
         result
     }
 
-    /// Marque une op comme Running (RECUR-01 : while).
+    /// Marks an op as Running (RECUR-01: while).
     pub fn mark_running(&self, op_id: u64) -> ExofsResult<()> {
         self.acquire();
         let result = (|| {
@@ -321,7 +321,7 @@ impl AsyncIoQueue {
             let mut i = 0usize;
             while i < count {
                 let idx = head.wrapping_add(i) % ASYNC_IO_QUEUE_DEPTH;
-                // SAFETY: sous spinlock, idx en range.
+                // SAFETY: under spinlock, idx in range.
                 unsafe {
                     let slots = &mut *self.slots.get();
                     if slots[idx].op_id == op_id {
@@ -337,7 +337,7 @@ impl AsyncIoQueue {
         result
     }
 
-    /// Complète une op (RECUR-01 : while).
+    /// Completes an op (RECUR-01: while).
     pub fn complete(&self, op_id: u64, bytes: u64) -> ExofsResult<()> {
         self.acquire();
         let result = (|| {
@@ -346,7 +346,7 @@ impl AsyncIoQueue {
             let mut i = 0usize;
             while i < count {
                 let idx = head.wrapping_add(i) % ASYNC_IO_QUEUE_DEPTH;
-                // SAFETY: sous spinlock, idx en range.
+                // SAFETY: under spinlock, idx in range.
                 unsafe {
                     let slots = &mut *self.slots.get();
                     if slots[idx].op_id == op_id {
@@ -364,7 +364,7 @@ impl AsyncIoQueue {
         result
     }
 
-    /// Marque une op comme Failed (RECUR-01 : while).
+    /// Marks an op as Failed (RECUR-01: while).
     pub fn fail(&self, op_id: u64, code: i32) -> ExofsResult<()> {
         self.acquire();
         let result = (|| {
@@ -373,7 +373,7 @@ impl AsyncIoQueue {
             let mut i = 0usize;
             while i < count {
                 let idx = head.wrapping_add(i) % ASYNC_IO_QUEUE_DEPTH;
-                // SAFETY: sous spinlock, idx en range.
+                // SAFETY: under spinlock, idx in range.
                 unsafe {
                     let slots = &mut *self.slots.get();
                     if slots[idx].op_id == op_id {
@@ -391,7 +391,7 @@ impl AsyncIoQueue {
         result
     }
 
-    /// Annule une op Pending (RECUR-01 : while).
+    /// Cancels a Pending op (RECUR-01: while).
     pub fn cancel(&self, op_id: u64) -> ExofsResult<()> {
         self.acquire();
         let result = (|| {
@@ -400,7 +400,7 @@ impl AsyncIoQueue {
             let mut i = 0usize;
             while i < count {
                 let idx = head.wrapping_add(i) % ASYNC_IO_QUEUE_DEPTH;
-                // SAFETY: sous spinlock, idx en range.
+                // SAFETY: under spinlock, idx in range.
                 unsafe {
                     let slots = &mut *self.slots.get();
                     if slots[idx].op_id == op_id && slots[idx].state == AsyncState::Pending as u8 {
@@ -417,7 +417,7 @@ impl AsyncIoQueue {
         result
     }
 
-    /// Dépile la prochaine op terminée (RECUR-01 : while).
+    /// Pops the next finished op (RECUR-01: while).
     pub fn pop_done(&self) -> Option<(u64, AsyncState, u64)> {
         self.acquire();
         let result = (|| {
@@ -426,7 +426,7 @@ impl AsyncIoQueue {
             let mut i = 0usize;
             while i < count {
                 let idx = head.wrapping_add(i) % ASYNC_IO_QUEUE_DEPTH;
-                // SAFETY: sous spinlock, idx en range.
+                // SAFETY: under spinlock, idx in range.
                 let (op_id, state, bytes) = unsafe {
                     let slots = &*self.slots.get();
                     (
@@ -436,7 +436,7 @@ impl AsyncIoQueue {
                     )
                 };
                 if state.is_done() {
-                    // Déplacer le head si c'est le premier slot
+                    // Advance head if it is the first slot
                     if i == 0 {
                         self.head.fetch_add(1, Ordering::Relaxed);
                         self.count.fetch_sub(1, Ordering::Relaxed);
@@ -475,7 +475,7 @@ impl AsyncIoQueue {
     }
 }
 
-/// Singleton global de la queue async io.
+/// Global singleton for the async IO queue.
 pub static ASYNC_IO_QUEUE: AsyncIoQueue = AsyncIoQueue::new_const();
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

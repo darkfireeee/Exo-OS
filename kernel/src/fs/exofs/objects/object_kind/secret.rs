@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_kind/secret.rs
-// SecretDescriptor — objets chiffrés à accès contrôlé.
+// SecretDescriptor — access-controlled encrypted objects.
 //
-// Règles :
-//   SEC-03 : BlobId d'un Secret = Blake3(plaintext) AVANT chiffrement
-//   SEC-04 : contenu jamais loggué, jamais dans les stats
+// Rules:
+//   SEC-03 : BlobId of a Secret = Blake3(plaintext) BEFORE encryption
+//   SEC-04 : content never logged, never in stats
 //   ONDISK-01 : SecretDescriptorDisk #[repr(C, packed)]
-//   ARITH-02  : checked_add / saturating_* partout
+//   ARITH-02  : checked_add / saturating_* everywhere
 
 use core::fmt;
 use core::mem;
@@ -16,29 +16,29 @@ use crate::fs::exofs::core::{
     blake3_hash, compute_blob_id, BlobId, DiskOffset, EpochId, ExofsError, ExofsResult, ObjectId,
 };
 
-// ── Constantes ──────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────────
 
-/// Magic d'un SecretDescriptorDisk.
+/// Magic of a SecretDescriptorDisk.
 pub const SECRET_DESCRIPTOR_MAGIC: u32 = 0x5EC4_E700;
 
-/// Version du format SecretDescriptorDisk.
+/// Format version of SecretDescriptorDisk.
 pub const SECRET_DESCRIPTOR_VERSION: u8 = 1;
 
-/// Taille maximale d'un objet Secret (16 Mio) — assez pour des clés et certificats.
+/// Maximum size of a Secret object (16 MiB) — enough for keys and certificates.
 pub const SECRET_MAX_SIZE: u64 = 16 * 1024 * 1024;
 
-/// Longueur d'une nonce pour AES-256-GCM.
+/// Nonce length for AES-256-GCM.
 pub const SECRET_NONCE_LEN: usize = 12;
 
-/// Longueur d'un tag d'authentification GCM.
+/// Length of a GCM authentication tag.
 pub const SECRET_AUTH_TAG_LEN: usize = 16;
 
-/// Longueur d'une clé dérivée (KEK hash).
+/// Length of a derived key (KEK hash).
 pub const SECRET_KEY_ID_LEN: usize = 32;
 
-// ── Algorithmes de chiffrement ─────────────────────────────────────────────────
+// ── Encryption algorithms ──────────────────────────────────────────────────────
 
-/// Algorithme de chiffrement supporté.
+/// Supported encryption algorithm.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SecretCipher {
@@ -71,31 +71,31 @@ impl fmt::Display for SecretCipher {
 
 // ── SecretDescriptorDisk ───────────────────────────────────────────────────────
 
-/// Représentation on-disk d'un descripteur Secret (192 octets, ONDISK-01).
+/// On-disk representation of a Secret descriptor (192 bytes, ONDISK-01).
 ///
-/// Layout :
+/// Layout:
 /// ```text
 ///   0..  3  magic           u32
 ///   4.. 35  plaintext_bid   [u8;32]  — Blake3(plaintext) = BlobId SEC-03
 ///  36.. 67  object_id       [u8;32]
-///  68.. 75  disk_offset     u64      — offset du payload chiffré
-///  76.. 83  ciphertext_size u64      — taille du payload chiffré
-///  84.. 91  plaintext_size  u64      — taille originale (AVANT chiffrement)
-///  92..103  nonce           [u8;12]  — nonce AEAD
-/// 104..119  auth_tag        [u8;16]  — tag AEAD
-/// 120..151  key_id          [u8;32]  — hash de la KEK utilisée
+///  68.. 75  disk_offset     u64      — offset of encrypted payload
+///  76.. 83  ciphertext_size u64      — size of encrypted payload
+///  84.. 91  plaintext_size  u64      — original size (BEFORE encryption)
+///  92..103  nonce           [u8;12]  — AEAD nonce
+/// 104..119  auth_tag        [u8;16]  — AEAD tag
+/// 120..151  key_id          [u8;32]  — hash of the KEK used
 /// 152..159  epoch_create    u64
 /// 160..161  flags           u16
 /// 162       cipher          u8
 /// 163       version         u8
 /// 164..175  _pad            [u8;12]
-/// 176..191  checksum        [u8;16]  — Blake3(176 premiers octets), tronqué
+/// 176..191  checksum        [u8;16]  — truncated Blake3(first 176 bytes)
 /// ```
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub struct SecretDescriptorDisk {
     pub magic: u32,
-    pub plaintext_bid: [u8; 32], // BlobId du plaintext (SEC-03)
+    pub plaintext_bid: [u8; 32], // BlobId of plaintext (SEC-03)
     pub object_id: [u8; 32],
     pub disk_offset: u64,
     pub ciphertext_size: u64,
@@ -119,7 +119,7 @@ const _: () = assert!(
 impl SecretDescriptorDisk {
     pub fn compute_checksum(&self) -> [u8; 16] {
         let raw: &[u8; 192] =
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer derived from a slice whose length was verified.
             unsafe { &*(self as *const SecretDescriptorDisk as *const [u8; 192]) };
         let full = blake3_hash(&raw[..176]);
         let mut out = [0u8; 16];
@@ -147,7 +147,7 @@ impl SecretDescriptorDisk {
 
 impl fmt::Debug for SecretDescriptorDisk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SEC-04 : ne jamais loguer le contenu, nonce ou auth_tag.
+        // SEC-04: never log content, nonce, or auth_tag.
         write!(
             f,
             "SecretDescriptorDisk {{ cipher: {}, flags: {:#x} }}",
@@ -159,18 +159,18 @@ impl fmt::Debug for SecretDescriptorDisk {
 
 // ── SecretAccessRecord ──────────────────────────────────────────────────────────
 
-/// Enregistrement d'un accès à un Secret (audit trail minimal, SEC-04).
+/// Record of an access to a Secret (minimal audit trail, SEC-04).
 ///
-/// Ne stocke JAMAIS le contenu, ni la clé, seulement les IDs et epochs.
+/// NEVER stores the content or key — only IDs and epochs.
 #[derive(Copy, Clone, Debug)]
 pub struct SecretAccessRecord {
-    /// ID de l'objet Secret accédé.
+    /// ID of the accessed Secret object.
     pub object_id: ObjectId,
-    /// Epoch de l'accès.
+    /// Access epoch.
     pub epoch_access: EpochId,
-    /// Hash de l'identité du demandeur (capability hash).
+    /// Hash of the requester's identity (capability hash).
     pub accessor_hash: [u8; 32],
-    /// Vrai si la lecture a réussi.
+    /// True if the read succeeded.
     pub success: bool,
 }
 
@@ -192,7 +192,7 @@ impl SecretAccessRecord {
 
 impl fmt::Display for SecretAccessRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SEC-04 : ne pas loguer accessor_hash en clair.
+        // SEC-04: do not log accessor_hash in plaintext.
         write!(
             f,
             "SecretAccess {{ object: {:02x?}, epoch: {}, ok: {} }}",
@@ -203,46 +203,46 @@ impl fmt::Display for SecretAccessRecord {
     }
 }
 
-// ── SecretDescriptor in-memory ─────────────────────────────────────────────────
+// ── In-memory SecretDescriptor ─────────────────────────────────────────────────
 
-/// Descripteur in-memory d'un objet Secret ExoFS.
+/// In-memory descriptor of an ExoFS Secret object.
 ///
-/// Le contenu chiffré reste sur disque ; ici on garde uniquement les métadonnées.
-/// SEC-04 : aucun champ ne contient le plaintext ou la clé de chiffrement.
+/// Encrypted content stays on disk; only metadata is kept here.
+/// SEC-04: no field holds the plaintext or the encryption key.
 pub struct SecretDescriptor {
-    /// BlobId du plaintext (AVANT chiffrement), SEC-03.
+    /// BlobId of the plaintext (BEFORE encryption), SEC-03.
     pub plaintext_bid: BlobId,
-    /// Objet propriétaire.
+    /// Owning object.
     pub object_id: ObjectId,
-    /// Offset disque du payload chiffré.
+    /// Disk offset of the encrypted payload.
     pub disk_offset: DiskOffset,
-    /// Taille du ciphertext (stocké sur disque).
+    /// Size of the ciphertext (stored on disk).
     pub ciphertext_size: u64,
-    /// Taille du plaintext original.
+    /// Size of the original plaintext.
     pub plaintext_size: u64,
-    /// Nonce AEAD (12 octets pour AES-256-GCM).
+    /// AEAD nonce (12 bytes for AES-256-GCM).
     pub nonce: [u8; SECRET_NONCE_LEN],
-    /// Tag d'authentification AEAD.
+    /// AEAD authentication tag.
     pub auth_tag: [u8; SECRET_AUTH_TAG_LEN],
-    /// ID de la KEK (Key Encryption Key) utilisée.
+    /// ID of the KEK (Key Encryption Key) used.
     pub key_id: [u8; SECRET_KEY_ID_LEN],
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch_create: EpochId,
-    /// Flags de l'objet (doit inclure ENCRYPTED).
+    /// Object flags (must include ENCRYPTED).
     pub flags: u16,
-    /// Algorithme de chiffrement.
+    /// Encryption algorithm.
     pub cipher: SecretCipher,
 }
 
 impl SecretDescriptor {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
-    /// Crée un descripteur Secret.
+    /// Creates a Secret descriptor.
     ///
-    /// `plaintext_bid` doit être calculé par l'appelant sur le texte clair
-    /// AVANT chiffrement (SEC-03).
+    /// `plaintext_bid` must be computed by the caller on the plaintext
+    /// BEFORE encryption (SEC-03).
     ///
-    /// Le ciphertext est déjà chiffré et positionné sur disque par l'appelant.
+    /// The ciphertext is already encrypted and placed on disk by the caller.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         plaintext_bid: BlobId,
@@ -277,7 +277,7 @@ impl SecretDescriptor {
         })
     }
 
-    /// Reconstruit depuis on-disk (HDR-03 : verify() en premier).
+    /// Reconstructs from on-disk (HDR-03: verify() first).
     pub fn from_disk(d: &SecretDescriptorDisk) -> ExofsResult<Self> {
         d.verify()?;
         let cipher = SecretCipher::from_u8(d.cipher);
@@ -296,7 +296,7 @@ impl SecretDescriptor {
         })
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
     pub fn to_disk(&self) -> SecretDescriptorDisk {
         let mut d = SecretDescriptorDisk {
@@ -320,11 +320,11 @@ impl SecretDescriptor {
         d
     }
 
-    // ── SEC-03 : vérification du BlobId sur plaintext ──────────────────────────
+    // ── SEC-03: BlobId verification on plaintext ──────────────────────────────
 
-    /// Vérifie que `plaintext` correspond au BlobId enregistré (SEC-03).
+    /// Verifies that `plaintext` matches the recorded BlobId (SEC-03).
     ///
-    /// SEC-04 : le plaintext n'est jamais loggué.
+    /// SEC-04: plaintext is never logged.
     pub fn verify_plaintext_id(&self, plaintext: &[u8]) -> ExofsResult<()> {
         let computed = compute_blob_id(plaintext);
         if computed != self.plaintext_bid {
@@ -333,7 +333,7 @@ impl SecretDescriptor {
         Ok(())
     }
 
-    /// Vrai si l'objet a le flag ENCRYPTED (doit toujours être vrai).
+    /// True if the object has the ENCRYPTED flag (must always be true).
     #[inline]
     pub fn is_encrypted(&self) -> bool {
         self.flags & ObjectFlags::ENCRYPTED.0 != 0
@@ -343,7 +343,7 @@ impl SecretDescriptor {
 
     pub fn validate(&self) -> ExofsResult<()> {
         if !self.is_encrypted() {
-            // Un Secret sans flag ENCRYPTED est incohérent.
+            // A Secret without the ENCRYPTED flag is inconsistent.
             return Err(ExofsError::Corrupt);
         }
         if self.plaintext_size > SECRET_MAX_SIZE {
@@ -356,7 +356,7 @@ impl SecretDescriptor {
     }
 }
 
-// SEC-04 : Display ne montre jamais le contenu, nonce, ni la clé.
+// SEC-04: Display never shows content, nonce, or key.
 impl fmt::Display for SecretDescriptor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -375,33 +375,33 @@ impl fmt::Debug for SecretDescriptor {
     }
 }
 
-// ── Fonctions utilitaires publiques ────────────────────────────────────────────
+// ── Public utility functions ───────────────────────────────────────────────────
 
-/// Vérifie que les flags d'un objet sont cohérents avec un objet Secret.
+/// Verifies that an object's flags are consistent with a Secret object.
 ///
-/// DOIT inclure ENCRYPTED.
+/// MUST include ENCRYPTED.
 pub fn secret_flags_valid(flags: ObjectFlags) -> bool {
     flags.contains(ObjectFlags::ENCRYPTED)
 }
 
-/// Calcule le BlobId du plaintext (SEC-03 : AVANT chiffrement).
+/// Computes the BlobId of the plaintext (SEC-03: BEFORE encryption).
 ///
-/// SEC-04 : données JAMAIS loguées.
+/// SEC-04: data NEVER logged.
 pub fn secret_compute_plaintext_id(plaintext: &[u8]) -> BlobId {
     compute_blob_id(plaintext)
 }
 
 // ── SecretStats ──────────────────────────────────────────────────────────────────
 
-/// Statistiques agrégées des objets Secret.
+/// Aggregated statistics for Secret objects.
 ///
-/// SEC-04 : aucune statistique de contenu.
+/// SEC-04: no content statistics.
 #[derive(Default, Debug)]
 pub struct SecretStats {
     pub total: u64,
     pub aes256gcm_count: u64,
     pub chacha20poly_count: u64,
-    pub total_cipher_bytes: u64, // taille aggregate du ciphertext
+    pub total_cipher_bytes: u64, // aggregate ciphertext size
     pub access_deny_count: u64,
     pub access_grant_count: u64,
 }

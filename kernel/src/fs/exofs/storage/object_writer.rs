@@ -1,17 +1,17 @@
-//! object_writer.rs — Écriture d'objets ExoFS
+//! object_writer.rs — ExoFS object writing
 //!
-//! Un objet ExoFS est une entité nommée (ObjectId) composée d'un ou plusieurs blobs.
-//! L'ObjectHeader (128 octets) précède le contenu sur disque.
+//! An ExoFS object is a named entity (ObjectId) composed of one or more blobs.
+//! The ObjectHeader (128 bytes) precedes the content on disk.
 //!
-//! Pipeline d'écriture :
-//!   données → découpage en blobs → écriture blobs → écriture ObjectHeader → écriture ExtentMap
+//! Write pipeline:
+//!   data -> split into blobs -> write blobs -> write ObjectHeader -> write ExtentMap
 //!
-//! Règles spec :
-//!   WRITE-02 : vérification bytes_written == expected après chaque write
-//!   HDR-03   : ObjectHeader avec magic + checksum AVANT payload
-//!   ONDISK-03: aucun AtomicXxx dans les structs #[repr(C)]
-//!   ARITH-02 : checked_add / checked_mul systématiques
-//!   OOM-02   : try_reserve avant tout Vec::push
+//! Spec rules:
+//!   WRITE-02 : verify bytes_written == expected after each write
+//!   HDR-03   : ObjectHeader with magic + checksum BEFORE payload
+//!   ONDISK-03: no AtomicXxx in #[repr(C)] structs
+//!   ARITH-02 : systematic checked_add / checked_mul
+//!   OOM-02   : try_reserve before every Vec::push
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -25,37 +25,37 @@ use crate::fs::exofs::storage::layout::{align_up, BLOCK_SIZE};
 use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 
 // ─────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────
 
-/// Magic de l'en-tête objet : "EXOB"
+/// Object header magic: "EXOB"
 pub const OBJECT_HEADER_MAGIC: u32 = 0x4558_4F42;
 
-/// Taille fixe de l'en-tête objet (128 octets — ONDISK-03)
+/// Fixed object header size (128 bytes — ONDISK-03)
 pub const OBJECT_HEADER_SIZE: usize = 128;
 
-/// Version du format objet
+/// Object format version
 pub const OBJECT_FORMAT_VERSION: u8 = 1;
 
-/// Taille maximale d'un objet inline (données stockées directement dans l'objet)
+/// Maximum size of an inline object (data stored directly inside the object)
 pub const OBJECT_INLINE_MAX: usize = 4096 - OBJECT_HEADER_SIZE;
 
-/// Taille de découpage en blobs (512 KiB)
+/// Blob chunking size (512 KiB)
 pub const OBJECT_BLOB_CHUNK: usize = 512 * 1024;
 
-/// Taille maximale d'un objet (4 GiB)  
+/// Maximum object size (4 GiB)
 pub const OBJECT_MAX_SIZE: usize = 4 * 1024 * 1024 * 1024;
 
-/// Nombre maximal de blobs par objet
+/// Maximum number of blobs per object
 pub const OBJECT_MAX_BLOBS: usize = 65536;
-/// Taille disque d'une référence de blob dans l'ExtentMap.
+/// On-disk size of a blob reference in the ExtentMap.
 const OBJECT_BLOB_REF_DISK_SIZE: usize = 44;
 
 // ─────────────────────────────────────────────────────────────
-// Structures disque (repr C — ONDISK-03)
+// On-disk structures (repr C — ONDISK-03)
 // ─────────────────────────────────────────────────────────────
 
-/// Type d'objet
+/// Object type
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectType {
@@ -66,38 +66,38 @@ pub enum ObjectType {
     Metadata = 4,
 }
 
-/// En-tête objet sur disque (OBJECT_HEADER_SIZE = 128 octets)
+/// On-disk object header (OBJECT_HEADER_SIZE = 128 bytes)
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ObjectHeaderDisk {
     /// Magic "EXOB"
     pub magic: u32,
-    /// Version format
+    /// Format version
     pub version: u8,
-    /// Type d'objet (ObjectType)
+    /// Object type (ObjectType)
     pub object_type: u8,
     /// Flags (bit0=single-blob direct, bit1=multi-blob, bit2=encrypted)
     pub flags: u8,
-    /// Réservé
+    /// Reserved
     pub _reserved0: u8,
-    /// Nombre de blobs
+    /// Blob count
     pub blob_count: u32,
-    /// Taille totale du contenu (logique, avant fragmentation)
+    /// Total content size (logical, before chunking)
     pub content_size: u64,
     /// ObjectId
     pub object_id: [u8; 32],
-    /// Époque de création
+    /// Creation epoch
     pub epoch: u64,
-    /// Offset de localisation des données:
-    /// - premier blob pour les objets mono-blob
-    /// - ExtentMap pour les objets multi-blobs
-    /// - 0 si objet vide
+    /// Data location offset:
+    /// - first blob for single-blob objects
+    /// - ExtentMap for multi-blob objects
+    /// - 0 if empty object
     pub extent_map_offset: u64,
-    /// Checksum Blake3 du contenu complet (blake3 sur données brutes)
+    /// Blake3 checksum of full content (blake3 over raw data)
     pub content_hash: [u8; 32],
-    /// Checksum de cet en-tête (4 premiers octets de blake3 sur les 124 premiers bytes)
+    /// Checksum of this header (first 4 bytes of blake3 over the first 124 bytes)
     pub header_checksum: [u8; 4],
-    /// Padding explicite pour conserver un format disque stable à 128 octets.
+    /// Explicit padding to maintain a stable 128-byte on-disk format.
     pub _pad1: [u8; 20],
 }
 
@@ -107,13 +107,13 @@ const _: () = assert!(
 );
 
 impl ObjectHeaderDisk {
-    /// Calcule le checksum de l'en-tête (sur les 124 premiers octets)
+    /// Computes the header checksum (over the first 124 bytes)
     pub fn compute_checksum(raw124: &[u8; 124]) -> [u8; 4] {
         let h = blake3_hash(raw124);
         [h[0], h[1], h[2], h[3]]
     }
 
-    /// Vérifie le checksum de cet en-tête (HDR-03)
+    /// Verifies the checksum of this header (HDR-03)
     pub fn verify_checksum(&self) -> bool {
         let mut raw = self.as_bytes();
         raw[104..108].fill(0);
@@ -123,7 +123,7 @@ impl ObjectHeaderDisk {
         self.header_checksum == expected
     }
 
-    /// Retourne les octets bruts
+    /// Returns the raw bytes
     pub fn as_bytes(&self) -> [u8; OBJECT_HEADER_SIZE] {
         let mut raw = [0u8; OBJECT_HEADER_SIZE];
         raw[0..4].copy_from_slice(&self.magic.to_le_bytes());
@@ -195,19 +195,19 @@ impl ObjectHeaderDisk {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Référence à un blob dans un objet
+// Reference to a blob in an object
 // ─────────────────────────────────────────────────────────────
 
-/// Référence à un blob (stockée dans l'ExtentMap ou inline)
+/// Reference to a blob (stored in the ExtentMap or inline)
 #[derive(Debug, Clone)]
 pub struct BlobRef {
-    /// Identifiant du blob
+    /// Blob identifier
     pub blob_id: BlobId,
-    /// Offset disque du blob
+    /// Disk offset of the blob
     pub offset: DiskOffset,
-    /// Taille originale du blob
+    /// Original size of the blob
     pub size: u32,
-    /// Index du chunk dans l'objet
+    /// Chunk index in the object
     pub chunk_index: u32,
 }
 
@@ -215,7 +215,7 @@ pub struct BlobRef {
 // Configuration
 // ─────────────────────────────────────────────────────────────
 
-/// Configuration pour écriture d'un objet
+/// Configuration for writing an object
 #[derive(Clone)]
 pub struct ObjectWriterConfig {
     pub object_type: ObjectType,
@@ -269,10 +269,10 @@ impl ObjectWriterConfig {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Résultat d'écriture
+// Write result
 // ─────────────────────────────────────────────────────────────
 
-/// Résultat de l'écriture d'un objet
+/// Result of writing an object
 #[derive(Debug, Clone)]
 pub struct ObjectWriteResult {
     pub object_id: ObjectId,
@@ -287,14 +287,14 @@ pub struct ObjectWriteResult {
 }
 
 impl ObjectWriteResult {
-    /// Octets économisés par la compression/dédup
+    /// Bytes saved by compression/dedup
     pub fn savings_bytes(&self, original_stored: u64) -> u64 {
         self.content_size.saturating_sub(original_stored)
     }
 }
 
 // ─────────────────────────────────────────────────────────────
-// Statistiques globales
+// Global statistics
 // ─────────────────────────────────────────────────────────────
 
 pub struct ObjectWriterStats {
@@ -339,28 +339,28 @@ pub struct ObjectWriterStatsSnapshot {
 }
 
 // ─────────────────────────────────────────────────────────────
-// ObjectWriter principal
+// Main ObjectWriter
 // ─────────────────────────────────────────────────────────────
 
-/// Writer d'objets ExoFS
+/// ExoFS object writer
 pub struct ObjectWriter;
 
 impl ObjectWriter {
-    /// Écrit un objet complet sur disque.
+    /// Writes a complete object to disk.
     ///
-    /// Pipeline :
+    /// Pipeline:
     /// 1. Validation
-    /// 2. Calcul du content_hash (Blake3 sur toutes les données)
-    /// 3. Découpage en chunks → écriture de blobs
-    /// 4. Écriture de l'ObjectHeader (HDR-03 + WRITE-02)
+    /// 2. Compute content_hash (Blake3 over all data)
+    /// 3. Split into chunks -> write blobs
+    /// 4. Write ObjectHeader (HDR-03 + WRITE-02)
     ///
-    /// # Paramètres
-    /// - `object_id`  : identifiant de l'objet
-    /// - `data`       : contenu complet
-    /// - `config`     : configuration d'écriture
-    /// - `alloc_fn`   : allocation disque (n_blocks) → DiskOffset
-    /// - `write_fn`   : écriture physique (offset, données) → bytes_written
-    /// - `dedup_check`: déduplication blob (BlobId) → Option<DiskOffset>
+    /// # Parameters
+    /// - `object_id`  : object identifier
+    /// - `data`       : full content
+    /// - `config`     : write configuration
+    /// - `alloc_fn`   : disk allocation (n_blocks) -> DiskOffset
+    /// - `write_fn`   : physical write (offset, data) -> bytes_written
+    /// - `dedup_check`: blob deduplication (BlobId) -> Option<DiskOffset>
     pub fn write_object<AllocFn, WriteFn, DedupFn>(
         object_id: ObjectId,
         data: &[u8],
@@ -379,10 +379,10 @@ impl ObjectWriter {
             return Err(ExofsError::InvalidSize);
         }
 
-        // ── 2. Content hash (Blake3 sur données complètes) ────────────
+        // ── 2. Content hash (Blake3 over full data) ───────────────────
         let content_hash = blake3_hash(data);
 
-        // ── 3. Découpage en blobs ─────────────────────────────────────
+        // ── 3. Split into blobs ───────────────────────────────────────
         let (blobs, mut disk_size) =
             Self::write_blobs(data, config, &mut alloc_fn, &mut write_fn, dedup_check)?;
 
@@ -398,7 +398,7 @@ impl ObjectWriter {
             blobs.first().map(|b| b.offset).unwrap_or(DiskOffset(0))
         };
 
-        // ── 4. Construction de l'ObjectWriteResult ────────────────────
+        // ── 4. Build ObjectWriteResult ────────────────────────────────
         OBJECT_WRITER_STATS
             .total_objects
             .fetch_add(1, Ordering::Relaxed);
@@ -415,7 +415,7 @@ impl ObjectWriter {
         }
         STORAGE_STATS.add_write(disk_size);
 
-        // L'ObjectHeader sera écrit séparément via write_header()
+        // ObjectHeader will be written separately via write_header()
         Ok(ObjectWriteResult {
             object_id,
             header_offset: DiskOffset(0),
@@ -429,10 +429,10 @@ impl ObjectWriter {
         })
     }
 
-    /// Écrit l'ObjectHeader sur disque (séparé pour permettre l'écriture des blobs d'abord)
+    /// Writes the ObjectHeader to disk (separate so blobs can be written first)
     ///
-    /// HDR-03 : magic + checksum AVANT le payload
-    /// WRITE-02 : vérification bytes_written
+    /// HDR-03: magic + checksum BEFORE payload
+    /// WRITE-02: bytes_written verification
     pub fn write_header<AllocFn, WriteFn>(
         result: &ObjectWriteResult,
         config: &ObjectWriterConfig,
@@ -470,7 +470,7 @@ impl ObjectWriter {
             _pad1: [0u8; 20],
         };
 
-        // Calcul du checksum (HDR-03)
+        // Checksum calculation (HDR-03)
         let raw: [u8; OBJECT_HEADER_SIZE] = hdr.as_bytes();
         let mut raw124 = [0u8; 124];
         raw124.copy_from_slice(&raw[..124]);
@@ -478,7 +478,7 @@ impl ObjectWriter {
 
         let hdr_bytes = hdr.as_bytes();
 
-        // Écriture (WRITE-02)
+        // Write (WRITE-02)
         let written = write_fn(offset, &hdr_bytes)?;
         if written != OBJECT_HEADER_SIZE {
             OBJECT_WRITER_STATS
@@ -494,7 +494,7 @@ impl ObjectWriter {
         Ok(offset)
     }
 
-    /// Écrit l'ExtentMap d'un objet multi-blob sur disque
+    /// Writes the ExtentMap of a multi-blob object to disk
     pub fn write_extent_map<AllocFn, WriteFn>(
         blobs: &[BlobRef],
         alloc_fn: AllocFn,
@@ -508,7 +508,7 @@ impl ObjectWriter {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Format : [count: u32 LE][blob_ref: 44B each]
+        // Format: [count: u32 LE][blob_ref: 44B each]
         // blob_ref = [blob_id: 32B][offset: 8B][size: 4B]
         let count = blobs.len();
         let map_size = 4usize
@@ -535,11 +535,11 @@ impl ObjectWriter {
             buf.extend_from_slice(&bref.size.to_le_bytes());
         }
 
-        // Pad à la taille alignée
+        // Pad to aligned size
         let aligned = align_up(DiskOffset(buf.len() as u64), BLOCK_SIZE as u64)?.0 as usize;
         buf.resize(aligned, 0u8);
 
-        // Écriture (WRITE-02)
+        // Write (WRITE-02)
         let written = write_fn(offset, &buf)?;
         if written != buf.len() {
             STORAGE_STATS.inc_io_error();
@@ -549,7 +549,7 @@ impl ObjectWriter {
         Ok(offset)
     }
 
-    // ── Découpage et écriture des blobs ─────────────────────────────
+    // ── Splitting and writing blobs ──────────────────────────────────
 
     fn write_blobs<AllocFn, WriteFn, DedupFn>(
         data: &[u8],
@@ -632,19 +632,19 @@ impl ObjectWriter {
 }
 
 // ─────────────────────────────────────────────────────────────
-// UpdateObjectWriter — mise à jour partielle
+// UpdateObjectWriter — partial update
 // ─────────────────────────────────────────────────────────────
 
-/// Décrit une modification partielle d'un objet
+/// Describes a partial modification of an object
 #[derive(Debug)]
 pub struct ObjectPatch {
-    /// Offset dans l'objet (logique, en octets)
+    /// Offset in the object (logical, in bytes)
     pub logical_offset: u64,
-    /// Nouvelles données
+    /// New data
     pub data: Vec<u8>,
 }
 
-/// Résultat d'une mise à jour partielle
+/// Result of a partial update
 #[derive(Debug)]
 pub struct ObjectPatchResult {
     pub new_content_hash: [u8; 32],
@@ -652,11 +652,11 @@ pub struct ObjectPatchResult {
     pub bytes_changed: u64,
 }
 
-/// Applique des patches sur les chunks d'un objet existant
+/// Applies patches to the chunks of an existing object
 pub struct UpdateObjectWriter;
 
 impl UpdateObjectWriter {
-    /// Réécrit les chunks affectés par un patch
+    /// Rewrites chunks affected by a patch
     pub fn apply_patch<RewriteFn>(
         patch: &ObjectPatch,
         _old_blobs: &[BlobRef],
@@ -683,10 +683,10 @@ impl UpdateObjectWriter {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Appliquer le patch en mémoire
+        // Apply the patch in memory
         full_data[patch.logical_offset as usize..patch_end].copy_from_slice(&patch.data);
 
-        // Identifier les chunks affectés
+        // Identify affected chunks
         let first_chunk = patch.logical_offset as usize / chunk_size;
         let last_chunk = (patch_end - 1) / chunk_size;
 
@@ -712,10 +712,10 @@ impl UpdateObjectWriter {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Vérification pré-écriture
+// Pre-write verification
 // ─────────────────────────────────────────────────────────────
 
-/// Valide la configuration avant d'écrire un objet
+/// Validates configuration before writing an object
 pub fn validate_object_write(data_len: usize, config: &ObjectWriterConfig) -> ExofsResult<()> {
     if data_len == 0 {
         return Err(ExofsError::InvalidArgument);
@@ -734,7 +734,7 @@ pub fn validate_object_write(data_len: usize, config: &ObjectWriterConfig) -> Ex
 }
 
 // ─────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -902,9 +902,9 @@ mod tests {
         )
         .test_unwrap();
 
-        // Vérification en-tête sur disque
+        // Verify on-disk header
         let raw = &disk[hdr_offset.0 as usize..hdr_offset.0 as usize + OBJECT_HEADER_SIZE];
-        // SAFETY: validité des données vérifiée par les gardes ci-dessus.
+        // SAFETY: data validity verified by the guards above.
         let hdr = ObjectHeaderDisk::from_bytes(raw).test_unwrap();
         assert_eq!(hdr.magic, OBJECT_HEADER_MAGIC);
         assert!(hdr.verify_checksum());

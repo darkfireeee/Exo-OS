@@ -1,16 +1,16 @@
-//! writer.rs — Écriture de blobs ExoFS dans le BlobStore (no_std).
+//! writer.rs — Writing ExoFS blobs to BlobStore (no_std).
 //!
-//! Ce module fournit :
-//!  - `BlobStoreWrite`  : trait d'écriture dans le store de blobs.
-//!  - `BlobWriter`      : écrivain avec buffer de pending + stats.
-//!  - `WriteConfig`     : configuration de la session d'écriture.
-//!  - `WriteEntry`      : entrée de l'écriture planifiée.
-//!  - `PendingWriteBuffer`: file d'attente des écritures non encore flushées.
-//!  - `VecStoreMut`     : implémentation mutable de BlobStoreWrite (tests).
+//! This module provides:
+//!  - `BlobStoreWrite`  : blob store write trait.
+//!  - `BlobWriter`      : writer with pending buffer + stats.
+//!  - `WriteConfig`     : write session configuration.
+//!  - `WriteEntry`      : scheduled write entry.
+//!  - `PendingWriteBuffer`: queue of unflushed writes.
+//!  - `VecStoreMut`     : mutable BlobStoreWrite implementation (tests).
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add.
 
 extern crate alloc;
 use super::io_stats::IO_STATS;
@@ -18,39 +18,39 @@ use super::reader::inline_blake3;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
-// ─── Trait d'écriture dans le store ──────────────────────────────────────────
+// ─── Store write trait ───────────────────────────────────────────────────────
 
-/// Abstraction du store de blobs pour la couche d'écriture.
+/// Blob store abstraction for the write layer.
 pub trait BlobStoreWrite {
-    /// Écrit un blob. Retourne `Err(ObjectAlreadyExists)` si déjà présent.
+    /// Writes a blob. Returns `Err(ObjectAlreadyExists)` if already present.
     fn write_blob(&mut self, blob_id: &[u8; 32], data: &[u8]) -> ExofsResult<()>;
 
-    /// Supprime un blob. Retourne `Err(BlobNotFound)` si absent.
+    /// Deletes a blob. Returns `Err(BlobNotFound)` if absent.
     fn delete_blob(&mut self, blob_id: &[u8; 32]) -> ExofsResult<()>;
 
-    /// Effectue un flush des données (équivalent fsync).
+    /// Flushes data (fsync equivalent).
     fn flush(&mut self) -> ExofsResult<()>;
 
-    /// Retourne vrai si le blob est présent.
+    /// Returns true if the blob is present.
     fn contains(&self, blob_id: &[u8; 32]) -> bool;
 }
 
-// ─── Configuration d'écriture ─────────────────────────────────────────────────
+// ─── Write configuration ─────────────────────────────────────────────────────
 
-/// Configuration d'une session d'écriture.
+/// Write session configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteConfig {
-    /// Vérifier l'intégrité (blake3) après l'écriture.
+    /// Verify integrity (blake3) after write.
     pub verify_after_write: bool,
-    /// Appeler flush() automatiquement après chaque write_blob.
+    /// Automatically call flush() after each write_blob.
     pub auto_flush: bool,
-    /// Nombre max d'entrées en attente (0 = illimité).
+    /// Max number of pending entries (0 = unlimited).
     pub max_pending: u32,
-    /// Taille max d'un blob en bytes (0 = illimité).
+    /// Max size of a blob in bytes (0 = unlimited).
     pub max_blob_size: u64,
-    /// Enregistrer dans IO_STATS.
+    /// Record in IO_STATS.
     pub record_stats: bool,
-    /// Écrase silencieusement un blob déjà existant.
+    /// Silently overwrite an existing blob.
     pub overwrite: bool,
 }
 
@@ -96,9 +96,9 @@ impl WriteConfig {
     }
 }
 
-// ─── Entrée de pending write ──────────────────────────────────────────────────
+// ─── Pending write entry ─────────────────────────────────────────────────────
 
-/// Entrée planifiée dans le buffer de pending writes.
+/// Entry scheduled in the pending writes buffer.
 #[derive(Clone, Debug)]
 pub struct WriteEntry {
     pub blob_id: [u8; 32],
@@ -131,9 +131,9 @@ impl WriteEntry {
     }
 }
 
-// ─── Buffer de pending writes ─────────────────────────────────────────────────
+// ─── Pending writes buffer ───────────────────────────────────────────────────
 
-/// Buffer de writes en attente de flush (RECUR-01 : while).
+/// Buffer of writes awaiting flush (RECUR-01: while).
 pub struct PendingWriteBuffer {
     entries: Vec<WriteEntry>,
     max_pending: u32,
@@ -149,7 +149,7 @@ impl PendingWriteBuffer {
         }
     }
 
-    /// Ajoute une entrée d'écriture (OOM-02).
+    /// Adds a write entry (OOM-02).
     pub fn add(&mut self, entry: WriteEntry) -> ExofsResult<()> {
         if self.max_pending > 0 && self.entries.len() as u32 >= self.max_pending {
             return Err(ExofsError::Resource);
@@ -173,26 +173,26 @@ impl PendingWriteBuffer {
         self.total_bytes_pending
     }
 
-    /// Extrait toutes les entrées et les retourne (RECUR-01 : while).
+    /// Drains all entries and returns them (RECUR-01: while).
     pub fn drain_all(&mut self) -> Vec<WriteEntry> {
-        // FIX-EXOFS-ROB-3 : l'allocation `Vec::with_capacity(len)` était aussitôt
-        // écrasée par `mem::swap` ci-dessous — allocation infaillible gaspillée
-        // (OOM-04). `Vec::new()` ne réserve rien ; le swap transfère le buffer
-        // existant de `self.entries` sans nouvelle allocation.
+        // FIX-EXOFS-ROB-3: the allocation `Vec::with_capacity(len)` was immediately
+        // overwritten by `mem::swap` below — wasted infallible allocation
+        // (OOM-04). `Vec::new()` reserves nothing; swap transfers the existing
+        // buffer of `self.entries` without any new allocation.
         let mut out = Vec::new();
         core::mem::swap(&mut out, &mut self.entries);
         self.total_bytes_pending = 0;
         out
     }
 
-    /// Vide le buffer sans exécuter les writes.
+    /// Clears the buffer without executing writes.
     pub fn discard_all(&mut self) {
         self.entries.clear();
         self.total_bytes_pending = 0;
     }
 
-    /// Flush toutes les entrées vers le store (RECUR-01 : while).
-    /// En cas d'erreur sur l'entrée `i`, restaure les entrées non flushées dans le buffer.
+    /// Flushes all entries to the store (RECUR-01: while).
+    /// On error at entry `i`, restores unflushed entries into the buffer.
     pub fn flush_to<S: BlobStoreWrite>(&mut self, store: &mut S) -> ExofsResult<u32> {
         let mut done = 0u32;
         let entries = self.drain_all();
@@ -217,7 +217,7 @@ impl PendingWriteBuffer {
             }
         }
         if let Some(err) = flush_err {
-            // Restaurer les entrées non flushées pour éviter la perte de données
+            // Restore unflushed entries to avoid data loss
             for remaining_entry in entries.into_iter().skip(i) {
                 self.total_bytes_pending = self
                     .total_bytes_pending
@@ -230,9 +230,9 @@ impl PendingWriteBuffer {
     }
 }
 
-// ─── Statistiques d'écriture ──────────────────────────────────────────────────
+// ─── Write statistics ────────────────────────────────────────────────────────
 
-/// Statistiques de la session BlobWriter.
+/// BlobWriter session statistics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WriterStats {
     pub blobs_written: u64,
@@ -255,11 +255,11 @@ impl WriterStats {
     }
 }
 
-// ─── Écrivain de blobs ────────────────────────────────────────────────────────
+// ─── Blob writer ─────────────────────────────────────────────────────────────
 
-/// Écrivain de blobs ExoFS avec buffer de pending writes.
+/// ExoFS blob writer with pending writes buffer.
 ///
-/// RECUR-01 : toutes les boucles sont des `while`.
+/// RECUR-01: all loops are `while` loops.
 pub struct BlobWriter {
     config: WriteConfig,
     stats: WriterStats,
@@ -286,26 +286,26 @@ impl BlobWriter {
         }
     }
 
-    /// Écrit un blob dans le store, avec vérification optionnelle.
+    /// Writes a blob to the store, with optional verification.
     pub fn write<S: BlobStoreWrite>(
         &mut self,
         store: &mut S,
         blob_id: [u8; 32],
         data: &[u8],
     ) -> ExofsResult<()> {
-        // Vérification taille (ARITH-02)
+        // Size check (ARITH-02)
         if self.config.max_blob_size > 0 && data.len() as u64 > self.config.max_blob_size {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Copie des données dans un Vec (OOM-02)
+        // Copy data into a Vec (OOM-02)
         let mut buf = Vec::new();
         buf.try_reserve(data.len())
             .map_err(|_| ExofsError::NoMemory)?;
         buf.extend_from_slice(data);
 
         if self.config.auto_flush {
-            // Écriture directe
+            // Direct write
             let result = store.write_blob(&blob_id, &buf);
             match result {
                 Ok(()) => {
@@ -324,7 +324,7 @@ impl BlobWriter {
                     return Err(e);
                 }
             }
-            // Vérification post-écriture
+            // Post-write verification
             if self.config.verify_after_write {
                 let computed = inline_blake3(data);
                 if computed != blob_id {
@@ -337,14 +337,14 @@ impl BlobWriter {
                 self.stats.flushes = self.stats.flushes.saturating_add(1);
             }
         } else {
-            // Enqueue dans le buffer
+            // Enqueue in buffer
             let entry = WriteEntry::write_entry(blob_id, buf, 0);
             self.pending.add(entry)?;
         }
         Ok(())
     }
 
-    /// Marque un blob pour suppression (buffered).
+    /// Marks a blob for deletion (buffered).
     pub fn delete<S: BlobStoreWrite>(
         &mut self,
         store: &mut S,
@@ -360,7 +360,7 @@ impl BlobWriter {
         Ok(())
     }
 
-    /// Flush toutes les entrées pending vers le store (RECUR-01 : while).
+    /// Flushes all pending entries to the store (RECUR-01: while).
     pub fn flush<S: BlobStoreWrite>(&mut self, store: &mut S) -> ExofsResult<u32> {
         let count = self.pending.flush_to(store)?;
         self.stats.blobs_written = self.stats.blobs_written.saturating_add(count as u64);
@@ -372,7 +372,7 @@ impl BlobWriter {
         Ok(count)
     }
 
-    /// Abandonner toutes les ecritures en pending.
+    /// Discard all pending writes.
     pub fn discard(&mut self) {
         self.pending.discard_all();
     }
@@ -391,9 +391,9 @@ impl BlobWriter {
     }
 }
 
-// ─── VecStoreMut : implémentation mutable pour les tests ─────────────────────
+// ─── VecStoreMut: mutable implementation for tests ───────────────────────────
 
-/// Implémentation mutable de `BlobStoreWrite` + `BlobStoreRead` pour les tests.
+/// Mutable implementation of `BlobStoreWrite` + `BlobStoreRead` for tests.
 pub struct VecStoreMut {
     blobs: Vec<([u8; 32], Vec<u8>)>,
     flush_count: u32,
@@ -427,7 +427,7 @@ impl VecStoreMut {
 
 impl BlobStoreWrite for VecStoreMut {
     fn write_blob(&mut self, blob_id: &[u8; 32], data: &[u8]) -> ExofsResult<()> {
-        // Gestion overwrite (chercher existant)
+        // Overwrite handling (search existing)
         let mut i = 0usize;
         while i < self.blobs.len() {
             if self.blobs[i].0 == *blob_id {
@@ -548,7 +548,7 @@ mod tests {
         let mut writer = ok(BlobWriter::new(cfg));
         ok(writer.write(&mut store, make_id(1), b"a"));
         ok(writer.write(&mut store, make_id(2), b"b"));
-        // La 3e entrée doit produire une erreur Resource
+        // The 3rd entry must produce a Resource error
         assert!(writer.write(&mut store, make_id(3), b"c").is_err());
     }
 
@@ -620,7 +620,7 @@ mod tests {
         };
         let mut store = VecStoreMut::new();
         let mut writer = ok(BlobWriter::new(cfg));
-        // Suppression d'un blob inexistant
+        // Deleting a non-existent blob
         assert!(writer.delete(&mut store, make_id(0xFF)).is_err());
     }
 

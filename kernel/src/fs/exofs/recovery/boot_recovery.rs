@@ -1,14 +1,14 @@
-//! boot_recovery.rs — Séquence de récupération au démarrage ExoFS (no_std).
+//! boot_recovery.rs — ExoFS boot recovery sequence (no_std).
 //!
-//! Orchestre la récupération complète lors du montage du système de fichiers :
-//! sélection du meilleur slot A/B/C, replay de l'epoch incomplète, fsck conditionnel.
+//! Orchestrates full recovery during filesystem mount:
+//! best A/B/C slot selection, incomplete epoch replay, conditional fsck.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : magic vérifié EN PREMIER sur tous les en-têtes (délégué aux sous-modules).
-//! - **HASH-02** : `verify_blob_id` sur les données rejouées (délégué à `epoch_replay`).
-//! - **OOM-02** : `try_reserve(1)` avant tout `Vec::push`.
-//! - **ARITH-02** : `checked_add` pour les compteurs.
-//! - **WRITE-02** : vérification des écritures dans les sous-modules.
+//! # Applied spec rules
+//! - **HDR-03**: magic verified FIRST on all headers (delegated to submodules).
+//! - **HASH-02**: `verify_blob_id` on replayed data (delegated to `epoch_replay`).
+//! - **OOM-02**: `try_reserve(1)` before every `Vec::push`.
+//! - **ARITH-02**: `checked_add` for counters.
+//! - **WRITE-02**: write verification in submodules.
 
 extern crate alloc;
 use super::checkpoint::{RecoveryPhase, CHECKPOINT_STORE};
@@ -20,48 +20,48 @@ use crate::fs::exofs::storage::virtio_adapter;
 use crate::fs::exofs::syscall::{epoch_commit, object_store};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-// ── Trait périphérique bloc ───────────────────────────────────────────────────
+// ── Block device trait ───────────────────────────────────────────────────────
 
-/// Abstraction d'un périphérique bloc pour les opérations de récupération.
+/// Block device abstraction for recovery operations.
 ///
-/// Implémenté par le sous-système storage pour passer le handle device
-/// aux modules de récupération (slot_recovery, epoch_replay, fsck, …).
+/// Implemented by the storage subsystem to pass the device handle
+/// to recovery modules (slot_recovery, epoch_replay, fsck, …).
 pub trait BlockDevice: Send + Sync {
-    /// Lit un bloc de taille `device.block_size()` depuis le LBA donné.
+    /// Reads a block of size `device.block_size()` from the given LBA.
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()>;
 
-    /// Écrit un bloc de taille `device.block_size()` au LBA donné.
+    /// Writes a block of size `device.block_size()` to the given LBA.
     ///
     /// # WRITE-02
-    /// Les implémentations doivent garantir que `buf.len() == block_size()`.
+    /// Implementations must guarantee that `buf.len() == block_size()`.
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()>;
 
-    /// Retourne la taille d'un bloc en octets (ex. 512, 4096).
+    /// Returns the size of a block in bytes (e.g., 512, 4096).
     fn block_size(&self) -> u32;
 
-    /// Retourne la taille totale du périphérique en blocs.
+    /// Returns the total device size in blocks.
     fn total_blocks(&self) -> u64;
 
-    /// Flush / barrière mémoire NVMe (équivalent FLUSH+FUA).
+    /// NVMe flush / memory barrier (FLUSH+FUA equivalent).
     ///
-    /// Doit être appelé entre les phases data → root → record (RÈGLE 7).
+    /// Must be called between the data → root → record phases (RULE 7).
     fn flush(&self) -> ExofsResult<()>;
 }
 
-// ── Options de récupération ───────────────────────────────────────────────────
+// ── Recovery options ─────────────────────────────────────────────────────────
 
-/// Options configurant la séquence de boot recovery.
+/// Options configuring the boot recovery sequence.
 #[derive(Clone, Copy, Debug)]
 pub struct BootRecoveryOptions {
-    /// Forcer le fsck même si le dirty flag est absent.
+    /// Force fsck even if the dirty flag is absent.
     pub force_fsck: bool,
-    /// Mode dry-run : aucune écriture sur disque.
+    /// Dry-run mode: no writes to disk.
     pub dry_run: bool,
-    /// Nombre maximal d'erreurs avant abandon du fsck.
+    /// Maximum number of errors before aborting fsck.
     pub max_fsck_errors: u32,
-    /// Activer le replay d'epoch même si `dirty_flag` est faux.
+    /// Enable epoch replay even if `dirty_flag` is false.
     pub force_replay: bool,
-    /// Timeout de récupération en millisecondes (0 = pas de timeout).
+    /// Recovery timeout in milliseconds (0 = no timeout).
     pub timeout_ms: u64,
 }
 
@@ -77,50 +77,50 @@ impl Default for BootRecoveryOptions {
     }
 }
 
-// ── Résultat de récupération ──────────────────────────────────────────────────
+// ── Recovery result ──────────────────────────────────────────────────────────
 
-/// Résultat de la séquence complète de boot recovery.
+/// Result of the complete boot recovery sequence.
 #[derive(Clone, Debug)]
 pub struct BootRecoveryResult {
-    /// Slot sélectionné (0=A, 1=B, 2=C).
+    /// Selected slot (0=A, 1=B, 2=C).
     pub selected_slot: u8,
-    /// EpochId récupérée depuis le slot sélectionné.
+    /// EpochId recovered from the selected slot.
     pub recovered_epoch: EpochId,
-    /// `true` si un replay d'epoch a été effectué.
+    /// `true` if an epoch replay was performed.
     pub replayed: bool,
-    /// Nombre de blocs rejoués.
+    /// Number of blocks replayed.
     pub n_replayed: u32,
-    /// `true` si un fsck a été requis.
+    /// `true` if fsck was required.
     pub fsck_needed: bool,
-    /// `true` si un fsck a été effectivement exécuté.
+    /// `true` if fsck was actually executed.
     pub fsck_done: bool,
-    /// Nombre total d'erreurs détectées.
+    /// Total number of errors detected.
     pub total_errors: u32,
-    /// Nombre total de réparations appliquées.
+    /// Total number of repairs applied.
     pub total_repairs: u32,
-    /// Phases fsck complétées (bitmask : bit N = phase N+1 terminée).
+    /// Completed fsck phases (bitmask: bit N = phase N+1 completed).
     pub phases_completed: u8,
-    /// ID du checkpoint final sauvegardé.
+    /// ID of the final saved checkpoint.
     pub final_checkpoint_id: u64,
 }
 
 impl BootRecoveryResult {
-    /// `true` si la récupération s'est terminée sans erreur.
+    /// `true` if recovery completed without errors.
     #[inline]
     pub fn is_clean(&self) -> bool {
         self.total_errors == 0
     }
 
-    /// `true` si des réparations ont été nécessaires.
+    /// `true` if repairs were necessary.
     #[inline]
     pub fn had_repairs(&self) -> bool {
         self.total_repairs > 0
     }
 }
 
-// ── Étapes internes ───────────────────────────────────────────────────────────
+// ── Internal steps ───────────────────────────────────────────────────────────
 
-/// Avancement interne de la séquence boot recovery (pour checkpoints progressifs).
+/// Internal progress of the boot recovery sequence (for progressive checkpoints).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 enum BootStep {
@@ -132,37 +132,37 @@ enum BootStep {
     Complete,
 }
 
-// ── Récupération en cours (guard atomique) ─────────────────────────────────────
+// ── Recovery in progress (atomic guard) ──────────────────────────────────────
 
-/// `true` si une séquence de boot recovery est en cours.
+/// `true` if a boot recovery sequence is in progress.
 static RECOVERY_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-// ── Implémentation principale ─────────────────────────────────────────────────
+// ── Main implementation ──────────────────────────────────────────────────────
 
-/// Exécuteur de la séquence de boot recovery.
+/// Executor for the boot recovery sequence.
 pub struct BootRecovery;
 
 impl BootRecovery {
-    /// Exécute la séquence complète de boot recovery.
+    /// Executes the complete boot recovery sequence.
     ///
-    /// # Séquence
+    /// # Sequence
     /// 1. Log `BootStart` + audit `RecoveryStarted`.
-    /// 2. Lire et valider les 3 slots (HDR-03 dans `slot_recovery`).
-    /// 3. Sélectionner le slot avec `max(epoch_id)` valide.
-    /// 4. Si `dirty_flag` || `force_replay` → replay epoch (HASH-02 dans `epoch_replay`).
-    /// 5. Sauvegarder un checkpoint intermédiaire.
-    /// 6. Si `dirty_flag` || `force_fsck` → déclencher fsck (phases 1→4).
-    /// 7. Sauvegarder un checkpoint final.
+    /// 2. Read and validate the 3 slots (HDR-03 in `slot_recovery`).
+    /// 3. Select the slot with valid `max(epoch_id)`.
+    /// 4. If `dirty_flag` || `force_replay` → epoch replay (HASH-02 in `epoch_replay`).
+    /// 5. Save an intermediate checkpoint.
+    /// 6. If `dirty_flag` || `force_fsck` → trigger fsck (phases 1→4).
+    /// 7. Save a final checkpoint.
     /// 8. Log `BootDone` + audit `RecoveryCompleted`.
     ///
-    /// # Erreurs
-    /// - `ExofsError::InvalidState` : une récupération est déjà en cours.
-    /// - Toute erreur remontée par `slot_recovery`, `epoch_replay` ou `fsck`.
+    /// # Errors
+    /// - `ExofsError::InvalidState`: a recovery is already in progress.
+    /// - Any error propagated from `slot_recovery`, `epoch_replay`, or `fsck`.
     pub fn run(
         device: &mut dyn BlockDevice,
         options: &BootRecoveryOptions,
     ) -> ExofsResult<BootRecoveryResult> {
-        // Guard : une seule récupération à la fois.
+        // Guard: only one recovery at a time.
         if RECOVERY_IN_PROGRESS.swap(true, Ordering::SeqCst) {
             return Err(ExofsError::CommitInProgress);
         }
@@ -177,7 +177,7 @@ impl BootRecovery {
         device: &mut dyn BlockDevice,
         options: &BootRecoveryOptions,
     ) -> ExofsResult<BootRecoveryResult> {
-        // ── Initialisation ──────────────────────────────────────────────────
+        // ── Initialization ──────────────────────────────────────────────────
         RECOVERY_LOG.log_boot_start();
         RECOVERY_AUDIT.record_recovery_started(EpochId(0));
 
@@ -185,11 +185,11 @@ impl BootRecovery {
         let mut total_repairs: u32 = 0;
         let mut phases_completed: u8 = 0;
 
-        // ── Étape 1 : sélection du slot ────────────────────────────────────
+        // ── Step 1: slot selection ─────────────────────────────────────────
         let slot_result = super::slot_recovery::SlotRecovery::select_best(device).map_err(|e| {
             RECOVERY_LOG.log_error(0x01, 0);
-            // Convertir l'erreur ExofsError en code errno POSIX (négatif),
-            // puis passer la valeur errno positive (u32) à l'audit pour lisibilité.
+            // Convert ExofsError to POSIX errno code (negative),
+            // then pass the positive errno value (u32) to the audit for readability.
             RECOVERY_AUDIT.record_recovery_failed(
                 EpochId(0),
                 (-crate::syscall::errno::exofs_err_to_errno(e)) as u32,
@@ -200,7 +200,7 @@ impl BootRecovery {
         RECOVERY_LOG.log_slot_selected(slot_result.selected_slot.0);
         RECOVERY_AUDIT.record_slot_selected(slot_result.selected_slot.0, slot_result.epoch_id.0);
 
-        // Checkpoint après sélection de slot.
+        // Checkpoint after slot selection.
         let _cp1 = CHECKPOINT_STORE.save(
             RecoveryPhase::SlotRead,
             slot_result.epoch_id,
@@ -208,7 +208,7 @@ impl BootRecovery {
             total_repairs,
         );
 
-        // ── Étape 2 : vérification epoch ───────────────────────────────────
+        // ── Step 2: epoch verification ─────────────────────────────────────
         let epoch_id = slot_result.epoch_id;
 
         let _cp2 = CHECKPOINT_STORE.save(
@@ -218,7 +218,7 @@ impl BootRecovery {
             total_repairs,
         );
 
-        // ── Étape 3 : replay si nécessaire ─────────────────────────────────
+        // ── Step 3: replay if needed ───────────────────────────────────────
         let needs_replay = slot_result.needs_replay || options.force_replay;
         let mut n_replayed = 0u32;
         let mut replayed = false;
@@ -239,7 +239,7 @@ impl BootRecovery {
             RECOVERY_AUDIT.record_epoch_replayed(epoch_id, n_replayed);
 
             if replay_result.n_skipped > 0 {
-                // ARITH-02 : checked_add pour le compteur d'erreurs.
+                // ARITH-02: checked_add for the error counter.
                 total_errors = total_errors
                     .checked_add(replay_result.n_skipped)
                     .unwrap_or(u32::MAX);
@@ -253,13 +253,13 @@ impl BootRecovery {
             );
         }
 
-        // ── Étape 4 : fsck conditionnel ────────────────────────────────────
+        // ── Step 4: conditional fsck ───────────────────────────────────────
         let fsck_needed = slot_result.dirty_flag || options.force_fsck;
         let mut fsck_done = false;
 
         if fsck_needed {
             RECOVERY_LOG.log_fsck_started();
-            RECOVERY_AUDIT.record_phase_started(0); // Phase globale.
+            RECOVERY_AUDIT.record_phase_started(0); // Global phase.
 
             let fsck_opts = super::fsck::FsckOptions {
                 run_phase1: true,
@@ -277,7 +277,7 @@ impl BootRecovery {
                     e
                 })?;
 
-            // ARITH-02 : checked_add pour cumuler les compteurs.
+            // ARITH-02: checked_add to accumulate counters.
             total_errors = total_errors
                 .checked_add(fsck_result.total_errors)
                 .unwrap_or(u32::MAX);
@@ -291,7 +291,7 @@ impl BootRecovery {
             RECOVERY_LOG.log_fsck_done(total_errors);
             RECOVERY_AUDIT.record_phase_done(0, total_errors);
 
-            // Checkpoints après chaque phase.
+            // Checkpoints after each phase.
             if fsck_result.phases_completed & 0x01 != 0 {
                 let _ = CHECKPOINT_STORE.save(
                     RecoveryPhase::Phase1Done,
@@ -326,7 +326,7 @@ impl BootRecovery {
             }
         }
 
-        // ── Étape 5 : checkpoint final ─────────────────────────────────────
+        // ── Step 5: final checkpoint ───────────────────────────────────────
         let final_cp_id = CHECKPOINT_STORE
             .save(
                 RecoveryPhase::Complete,
@@ -355,14 +355,14 @@ impl BootRecovery {
         })
     }
 
-    /// Retourne `true` si une récupération est actuellement en cours.
+    /// Returns `true` if a recovery is currently in progress.
     #[inline]
     pub fn is_running() -> bool {
         RECOVERY_IN_PROGRESS.load(Ordering::SeqCst)
     }
 }
 
-// ── Point d'entrée simplifié (init ExoFS) ─────────────────────────────────────
+// ── Simplified entry point (ExoFS init) ──────────────────────────────────────
 
 struct SharedBlockDevice<'a> {
     inner: &'a dyn BlockDevice,
@@ -397,15 +397,15 @@ fn minimal_recovery_log(epoch: EpochId) {
     RECOVERY_AUDIT.record_recovery_completed(epoch, 0);
 }
 
-/// Point d'entrée appelé par `exofs/mod.rs` lors de l'init.
+/// Entry point called by `exofs/mod.rs` during init.
 ///
-/// Si un block device global est disponible, exécute la récupération complète
-/// (sélection slot, replay, fsck conditionnel). Sans disque ou sur disque vierge,
-/// garde le chemin minimal afin de ne pas casser le premier formatage.
+/// If a global block device is available, executes full recovery
+/// (slot selection, replay, conditional fsck). Without a disk or on a blank disk,
+/// keeps the minimal path so as not to break the initial formatting.
 pub fn boot_recovery_sequence(disk_size_bytes: u64) -> ExofsResult<()> {
-    // DIAGNOSTIC-BOOT-FS (temporaire) : bypass des lectures disque de recovery
-    // pour isoler le triple fault dans le read bloc virtio. À retirer une fois la
-    // cause virtio identifiée. FS démarre alors en mode vierge (sans recovery).
+    // DIAGNOSTIC-BOOT-FS (temporary): bypass recovery disk reads
+    // to isolate the triple fault in the virtio block read. Remove once the
+    // virtio cause is identified. FS then starts in blank mode (without recovery).
     if option_env!("EXO_SKIP_RECOVERY").is_some() {
         minimal_recovery_log(EpochId(0));
         return Ok(());
@@ -437,25 +437,25 @@ pub fn boot_recovery_sequence(disk_size_bytes: u64) -> ExofsResult<()> {
     }
 }
 
-// ── Rapport de santé ──────────────────────────────────────────────────────────
+// ── Health report ────────────────────────────────────────────────────────────
 
-/// Rapport de santé du sous-système de boot recovery.
+/// Health report for the boot recovery subsystem.
 #[derive(Clone, Copy, Debug)]
 pub struct BootRecoveryHealth {
-    /// `true` si aucune récupération n'est en cours.
+    /// `true` if no recovery is in progress.
     pub idle: bool,
-    /// Nombre de checkpoints en mémoire.
+    /// Number of checkpoints in memory.
     pub checkpoint_count: usize,
-    /// Phase la plus avancée vue.
+    /// Furthest phase seen.
     pub furthest_phase: RecoveryPhase,
-    /// Erreurs dans le journal de récupération.
+    /// Errors in the recovery log.
     pub log_error_count: usize,
-    /// Violations d'intégrité dans l'audit.
+    /// Integrity violations in the audit.
     pub audit_violation_count: usize,
 }
 
 impl BootRecovery {
-    /// Construit un rapport de santé du sous-système.
+    /// Builds a subsystem health report.
     pub fn health() -> BootRecoveryHealth {
         let cp_diag = CHECKPOINT_STORE.diagnostic();
         let log_diag = RECOVERY_LOG.diagnostic();
@@ -470,7 +470,7 @@ impl BootRecovery {
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

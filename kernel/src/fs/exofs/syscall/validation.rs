@@ -1,10 +1,10 @@
-//! validation.rs — Helpers userspace↔kernel pour syscalls ExoFS (no_std).
+//! validation.rs — Userspace<->kernel helpers for ExoFS syscalls (no_std).
 //!
-//! RÈGLE 9  : copy_from_user() pour TOUT pointeur userspace entrant.
-//! RÈGLE 10 : buffers PATH_MAX alloués sur le tas (Vec), jamais sur la stack.
-//! RECUR-01 : zéro boucle `for`, uniquement `while`.
-//! OOM-02   : try_reserve() avant tout push().
-//! ARITH-02 : saturating_*/checked_div/wrapping_* uniquement.
+//! RULE 9  : copy_from_user() for EVERY incoming userspace pointer.
+//! RULE 10 : PATH_MAX buffers allocated on the heap (Vec), never on the stack.
+//! RECUR-01: zero `for` loops, `while` only.
+//! OOM-02  : try_reserve() before every push().
+//! ARITH-02: saturating_*/checked_div/wrapping_* only.
 
 #![allow(clippy::let_and_return)]
 
@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::mem::{self, MaybeUninit};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes de bornage
+// Bounds constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const EXOFS_PATH_MAX: usize = 4_096;
@@ -33,7 +33,7 @@ pub const EXOFS_FD_MIN: u32 = 4;
 pub const EXOFS_FD_MAX: u32 = 65_535;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Codes errno POSIX
+// POSIX errno codes
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const EPERM: i64 = -1;
@@ -61,11 +61,11 @@ pub const EQUOTA: i64 = -132;
 pub const EEPOCHFULL: i64 = -133;
 pub const ECOMMIT: i64 = -134;
 
-/// Vérifie la politique Zero-Trust MLS d'accès fichier pour le processus courant.
+/// Checks the Zero-Trust MLS file access policy for the current process.
 pub(crate) fn check_exofs_zt_access(check_read: bool, check_write: bool) -> Result<(), i64> {
     let tcb = crate::scheduler::core::switch::current_thread_raw();
     let pid = if !tcb.is_null() {
-        // SAFETY: current_thread_raw() retourne le TCB actif sur ce CPU pendant le syscall.
+        // SAFETY: current_thread_raw() returns the active TCB on this CPU during the syscall.
         unsafe { (*tcb).pid.0 }
     } else {
         0u32
@@ -85,7 +85,7 @@ pub(crate) fn check_exofs_zt_access(check_read: bool, check_write: bool) -> Resu
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExofsError → errno POSIX
+// ExofsError -> POSIX errno
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[inline]
@@ -130,7 +130,7 @@ pub fn exofs_err_to_errno(e: ExofsError) -> i64 {
 // Capability checks (Phase 2)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Type de capability attendu par un handler ExoFS.
+/// Capability type expected by an ExoFS handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityType {
     ExoFsPathResolve,
@@ -189,10 +189,10 @@ pub const fn required_right_for(cap: CapabilityType) -> u32 {
     }
 }
 
-/// Vérifie les droits capability ExoFS.
+/// Checks ExoFS capability rights.
 ///
-/// `cap_rights_raw` est interprété comme un bitmask de droits ExoFS (u32).
-/// Retourne `EPERM` si le droit requis est absent.
+/// `cap_rights_raw` is interpreted as an ExoFS rights bitmask (u32).
+/// Returns `EPERM` if the required right is missing.
 #[inline]
 pub fn verify_cap(cap_rights_raw: u64, cap: CapabilityType) -> Result<(), i64> {
     let effective = (cap_rights_raw as u32) & ALL_RIGHTS;
@@ -208,11 +208,11 @@ pub fn verify_cap(cap_rights_raw: u64, cap: CapabilityType) -> Result<(), i64> {
 // copy_from_user / copy_to_user
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Copie `len` octets depuis userspace (`src`) vers le buffer noyau `dst`.
+/// Copies `len` bytes from userspace (`src`) into kernel buffer `dst`.
 ///
 /// # Safety
-/// `dst` doit être un buffer noyau valide ≥ `len` octets.
-/// `src` est une adresse userspace non nulle (vérifiée par l'appelant).
+/// `dst` must be a valid kernel buffer >= `len` bytes.
+/// `src` is a non-null userspace address (verified by the caller).
 #[inline]
 pub unsafe fn copy_from_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsResult<()> {
     if src.is_null() || dst.is_null() {
@@ -233,11 +233,11 @@ pub unsafe fn copy_from_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsR
     Ok(())
 }
 
-/// Copie `len` octets depuis le buffer noyau `src` vers userspace `dst`.
+/// Copies `len` bytes from kernel buffer `src` to userspace `dst`.
 ///
 /// # Safety
-/// `src` doit être un buffer noyau valide ≥ `len` octets.
-/// `dst` est une adresse userspace non nulle (vérifiée par l'appelant).
+/// `src` must be a valid kernel buffer >= `len` bytes.
+/// `dst` is a non-null userspace address (verified by the caller).
 #[inline]
 pub unsafe fn copy_to_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsResult<()> {
     if dst.is_null() || src.is_null() {
@@ -258,11 +258,11 @@ pub unsafe fn copy_to_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsRes
     Ok(())
 }
 
-/// Copie une structure `T` depuis userspace.
+/// Copies a struct `T` from userspace.
 ///
 /// # Safety
-/// `ptr` doit être aligné sur `align_of::<T>()` et pointer vers au moins
-/// `size_of::<T>()` octets valides en userspace.
+/// `ptr` must be aligned to `align_of::<T>()` and point to at least
+/// `size_of::<T>()` valid bytes in userspace.
 #[inline]
 pub unsafe fn copy_struct_from_user<T: Copy>(ptr: u64) -> ExofsResult<T> {
     if ptr == 0 {
@@ -280,10 +280,10 @@ pub unsafe fn copy_struct_from_user<T: Copy>(ptr: u64) -> ExofsResult<T> {
     Ok(val.assume_init())
 }
 
-/// Écrit une structure `T` vers userspace.
+/// Writes a struct `T` to userspace.
 ///
 /// # Safety
-/// `ptr` doit pointer vers un buffer userspace aligné.
+/// `ptr` must point to an aligned userspace buffer.
 #[inline]
 pub unsafe fn copy_struct_to_user<T: Copy>(ptr: u64, val: &T) -> ExofsResult<()> {
     if ptr == 0 {
@@ -299,18 +299,18 @@ pub unsafe fn copy_struct_to_user<T: Copy>(ptr: u64, val: &T) -> ExofsResult<()>
     )
 }
 
-/// Écrit une structure `T` vers userspace et convertit l'erreur en errno.
+/// Writes a struct `T` to userspace and converts the error to errno.
 #[inline]
 pub fn write_user_struct<T: Copy>(dst: u64, val: &T) -> Result<(), i64> {
     if dst == 0 {
         return Err(EFAULT);
     }
-    // SAFETY: `copy_struct_to_user` valide l'alignement et copie exactement
-    // `size_of::<T>()` octets depuis une référence noyau valide.
+    // SAFETY: `copy_struct_to_user` validates alignment and copies exactly
+    // `size_of::<T>()` bytes from a valid kernel reference.
     unsafe { copy_struct_to_user::<T>(dst, val).map_err(|_| EFAULT) }
 }
 
-/// Copie une structure POD depuis un slice noyau.
+/// Copies a POD struct from a kernel slice.
 #[inline]
 pub fn read_kernel_struct_from_bytes<T: Copy>(src: &[u8]) -> ExofsResult<T> {
     let size = mem::size_of::<T>();
@@ -318,38 +318,38 @@ pub fn read_kernel_struct_from_bytes<T: Copy>(src: &[u8]) -> ExofsResult<T> {
         return Err(ExofsError::CorruptedStructure);
     }
     let mut out = MaybeUninit::<T>::uninit();
-    // SAFETY: `src` est borné à au moins `size_of::<T>()`; `out` pointe vers
-    // une zone non initialisée de même taille et ne recouvre pas `src`.
+    // SAFETY: `src` is bounded to at least `size_of::<T>()`; `out` points to
+    // an uninitialized region of the same size and does not overlap `src`.
     unsafe {
         core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, size);
         Ok(out.assume_init())
     }
 }
 
-/// Copie un slice noyau dans une structure POD existante.
+/// Copies a kernel slice into an existing POD struct.
 #[inline]
 pub fn copy_kernel_bytes_to_struct<T: Copy>(dst: &mut T, src: &[u8]) -> ExofsResult<()> {
     let size = mem::size_of::<T>();
     if src.len() < size {
         return Err(ExofsError::CorruptedStructure);
     }
-    // SAFETY: `dst` est une référence noyau valide de `size_of::<T>()` octets,
-    // et `src` a été borné à au moins cette taille.
+    // SAFETY: `dst` is a valid kernel reference of `size_of::<T>()` bytes,
+    // and `src` has been bounded to at least that size.
     unsafe {
         core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut T as *mut u8, size);
     }
     Ok(())
 }
 
-/// Sérialise une structure POD dans un tableau d'octets.
+/// Serializes a POD struct into a byte array.
 #[inline]
 pub fn kernel_struct_to_bytes<T: Copy, const N: usize>(val: &T) -> [u8; N] {
     let mut out = [0u8; N];
     if mem::size_of::<T>() != N {
         return out;
     }
-    // SAFETY: `out` a exactement la taille de `T`; lecture byte-à-byte sans
-    // créer de référence typée aliasée.
+    // SAFETY: `out` has the exact size of `T`; byte-by-byte read without
+    // creating an aliased typed reference.
     unsafe {
         core::ptr::copy_nonoverlapping(val as *const T as *const u8, out.as_mut_ptr(), N);
     }
@@ -357,11 +357,11 @@ pub fn kernel_struct_to_bytes<T: Copy, const N: usize>(val: &T) -> [u8; N] {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers heap-allocated (RÈGLE 10)
+// Heap-allocated helpers (RULE 10)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lit un chemin C-string depuis userspace dans un `Vec` alloué sur le tas.
-/// Retourne la longueur (sans NUL).
+/// Reads a C-string path from userspace into a heap-allocated `Vec`.
+/// Returns the length (excluding NUL).
 pub fn read_user_path_heap(ptr: u64, out: &mut Vec<u8>) -> Result<usize, i64> {
     if ptr == 0 {
         return Err(EFAULT);
@@ -369,11 +369,11 @@ pub fn read_user_path_heap(ptr: u64, out: &mut Vec<u8>) -> Result<usize, i64> {
     out.clear();
     out.try_reserve(EXOFS_PATH_MAX).map_err(|_| ENOMEM)?;
     out.resize(EXOFS_PATH_MAX, 0u8);
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     unsafe {
         copy_from_user(out.as_mut_ptr(), ptr as *const u8, EXOFS_PATH_MAX).map_err(|_| EFAULT)?;
     }
-    // RECUR-01 : while.
+    // RECUR-01: while.
     let mut i = 0usize;
     while i < EXOFS_PATH_MAX {
         if out[i] == 0 {
@@ -390,7 +390,7 @@ pub fn read_user_path_heap(ptr: u64, out: &mut Vec<u8>) -> Result<usize, i64> {
     Ok(i)
 }
 
-/// Lit un nom court (≤ `max`, ≤ EXOFS_NAME_MAX) depuis userspace.
+/// Reads a short name (<= `max`, <= EXOFS_NAME_MAX) from userspace.
 pub fn read_user_name_heap(ptr: u64, max: usize, out: &mut Vec<u8>) -> Result<usize, i64> {
     if ptr == 0 {
         return Err(EFAULT);
@@ -399,7 +399,7 @@ pub fn read_user_name_heap(ptr: u64, max: usize, out: &mut Vec<u8>) -> Result<us
     out.clear();
     out.try_reserve(cap).map_err(|_| ENOMEM)?;
     out.resize(cap, 0u8);
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     unsafe {
         copy_from_user(out.as_mut_ptr(), ptr as *const u8, cap).map_err(|_| EFAULT)?;
     }
@@ -416,7 +416,7 @@ pub fn read_user_name_heap(ptr: u64, max: usize, out: &mut Vec<u8>) -> Result<us
     Ok(i)
 }
 
-/// Lit un buffer binaire borné depuis userspace.
+/// Reads a bounded binary buffer from userspace.
 pub fn read_user_buf(ptr: u64, len: u64, out: &mut Vec<u8>) -> Result<(), i64> {
     let len = len as usize;
     if ptr == 0 {
@@ -431,14 +431,14 @@ pub fn read_user_buf(ptr: u64, len: u64, out: &mut Vec<u8>) -> Result<(), i64> {
     out.clear();
     out.try_reserve(len).map_err(|_| ENOMEM)?;
     out.resize(len, 0u8);
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     unsafe {
         copy_from_user(out.as_mut_ptr(), ptr as *const u8, len).map_err(|_| EFAULT)?;
     }
     Ok(())
 }
 
-/// Écrit un buffer noyau vers userspace.
+/// Writes a kernel buffer to userspace.
 pub fn write_user_buf(dst: u64, src: &[u8]) -> Result<(), i64> {
     if dst == 0 {
         return Err(EFAULT);
@@ -446,14 +446,14 @@ pub fn write_user_buf(dst: u64, src: &[u8]) -> Result<(), i64> {
     if src.is_empty() {
         return Ok(());
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     unsafe {
         copy_to_user(dst as *mut u8, src.as_ptr(), src.len()).map_err(|_| EFAULT)?;
     }
     Ok(())
 }
 
-/// Écrit un u64 optionnel vers userspace (ignore si pointeur nul).
+/// Writes an optional u64 to userspace (no-op if null pointer).
 #[inline]
 pub fn write_user_u64_opt(dst: u64, val: u64) -> Result<(), i64> {
     if dst == 0 {
@@ -462,7 +462,7 @@ pub fn write_user_u64_opt(dst: u64, val: u64) -> Result<(), i64> {
     write_user_buf(dst, &val.to_le_bytes())
 }
 
-/// Écrit un u32 optionnel vers userspace.
+/// Writes an optional u32 to userspace.
 #[inline]
 pub fn write_user_u32_opt(dst: u64, val: u32) -> Result<(), i64> {
     if dst == 0 {
@@ -471,7 +471,7 @@ pub fn write_user_u32_opt(dst: u64, val: u32) -> Result<(), i64> {
     write_user_buf(dst, &val.to_le_bytes())
 }
 
-/// Écrit un i64 optionnel vers userspace.
+/// Writes an optional i64 to userspace.
 #[inline]
 pub fn write_user_i64_opt(dst: u64, val: i64) -> Result<(), i64> {
     if dst == 0 {
@@ -481,10 +481,10 @@ pub fn write_user_i64_opt(dst: u64, val: i64) -> Result<(), i64> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Validateurs d'arguments syscall
+// Syscall argument validators
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Valide un numéro de fd ExoFS (4 ≤ fd ≤ 65535).
+/// Validates an ExoFS fd number (4 <= fd <= 65535).
 #[inline]
 pub fn validate_fd(fd: u64) -> Result<u32, i64> {
     if fd < EXOFS_FD_MIN as u64 || fd > EXOFS_FD_MAX as u64 {
@@ -493,7 +493,7 @@ pub fn validate_fd(fd: u64) -> Result<u32, i64> {
     Ok(fd as u32)
 }
 
-/// Valide un count de transfert (1 ≤ count ≤ EXOFS_BLOB_MAX).
+/// Validates a transfer count (1 <= count <= EXOFS_BLOB_MAX).
 #[inline]
 pub fn validate_count(count: u64) -> Result<usize, i64> {
     if count == 0 {
@@ -505,7 +505,7 @@ pub fn validate_count(count: u64) -> Result<usize, i64> {
     Ok(count as usize)
 }
 
-/// Valide un offset disque (≤ 2^48 − 1).
+/// Validates a disk offset (<= 2^48 - 1).
 #[inline]
 pub fn validate_offset(offset: u64) -> Result<u64, i64> {
     const MAX_OFFSET: u64 = (1u64 << 48).wrapping_sub(1);
@@ -515,7 +515,7 @@ pub fn validate_offset(offset: u64) -> Result<u64, i64> {
     Ok(offset)
 }
 
-/// Valide des flags d'ouverture ExoFS.
+/// Validates ExoFS open flags.
 #[inline]
 pub fn validate_open_flags(flags: u64) -> Result<u32, i64> {
     const VALID_FLAGS: u32 = 0x0000_07FF;
@@ -526,7 +526,7 @@ pub fn validate_open_flags(flags: u64) -> Result<u32, i64> {
     Ok(f)
 }
 
-/// Valide un pointeur userspace non nul et aligné sur `align`.
+/// Validates a non-null userspace pointer aligned to `align`.
 #[inline]
 pub fn validate_user_ptr(ptr: u64, align: usize) -> Result<(), i64> {
     if ptr == 0 {
@@ -538,7 +538,7 @@ pub fn validate_user_ptr(ptr: u64, align: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// Valide qu'un identifiant 32 octets est ni tout-FF ni tout-zéro.
+/// Validates that a 32-byte identifier is neither all-FF nor all-zero.
 #[inline]
 pub fn validate_id32(bytes: &[u8; 32]) -> Result<(), i64> {
     let mut all_ff = true;
@@ -559,7 +559,7 @@ pub fn validate_id32(bytes: &[u8; 32]) -> Result<(), i64> {
     Ok(())
 }
 
-/// Valide une longueur de métadonnée (1 ≤ len ≤ EXOFS_META_MAX).
+/// Validates a metadata length (1 <= len <= EXOFS_META_MAX).
 #[inline]
 pub fn validate_meta_len(len: u64) -> Result<usize, i64> {
     if len == 0 {
@@ -575,7 +575,7 @@ pub fn validate_meta_len(len: u64) -> Result<usize, i64> {
 // UserPtr<T>
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Wrapper sémantique pour un pointeur userspace typé.
+/// Semantic wrapper for a typed userspace pointer.
 #[derive(Copy, Clone, Debug)]
 pub struct UserPtr<T> {
     addr: u64,
@@ -601,12 +601,12 @@ impl<T: Copy> UserPtr<T> {
         self.addr == 0
     }
 
-    /// # Safety — adresse userspace valide de taille `size_of::<T>()`.
+    /// # Safety — valid userspace address of size `size_of::<T>()`.
     pub unsafe fn read(self) -> ExofsResult<T> {
         copy_struct_from_user::<T>(self.addr)
     }
 
-    /// # Safety — adresse userspace valide de taille `size_of::<T>()`.
+    /// # Safety — valid userspace address of size `size_of::<T>()`.
     pub unsafe fn write(self, val: &T) -> ExofsResult<()> {
         copy_struct_to_user::<T>(self.addr, val)
     }
@@ -616,10 +616,10 @@ unsafe impl<T> Send for UserPtr<T> {}
 unsafe impl<T> Sync for UserPtr<T> {}
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers retour syscall
+// Syscall return helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne la valeur syscall depuis un Result<i64, i64>.
+/// Returns the syscall value from a Result<i64, i64>.
 #[inline]
 pub fn syscall_ret(r: Result<i64, i64>) -> i64 {
     match r {
@@ -628,7 +628,7 @@ pub fn syscall_ret(r: Result<i64, i64>) -> i64 {
     }
 }
 
-/// Convertit un ExofsResult<i64> en code de retour syscall.
+/// Converts an ExofsResult<i64> into a syscall return code.
 #[inline]
 pub fn exofs_ret(r: ExofsResult<i64>) -> i64 {
     match r {

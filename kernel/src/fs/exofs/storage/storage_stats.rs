@@ -1,127 +1,126 @@
 // kernel/src/fs/exofs/storage/storage_stats.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Statistiques de stockage ExoFS — agrégation des métriques I/O
+// ExoFS Storage Statistics — I/O metrics aggregation
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Ce module expose un singleton global `STORAGE_STATS` qui collecte en temps
-// réel toutes les métriques du sous-système de stockage.
+// This module exposes a global `STORAGE_STATS` singleton that collects
+// all storage subsystem metrics in real time.
 //
-// Règles respectées :
-// - ARITH-02 : saturating_add pour les compteurs (jamais d'overflow silencieux).
-// - LOCK-04  : pas de SpinLock sur le chemin critique, uniquement AtomicU64.
-// - ONDISK-03 : ce module est purement RAM — aucun type on-disk ici.
+// Rules enforced:
+// - ARITH-02  : saturating_add for counters (never silent overflow).
+// - LOCK-04   : no SpinLock on the critical path, only AtomicU64.
+// - ONDISK-03 : this module is strictly RAM-only — no on-disk types here.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StorageStats — agrégat de compteurs atomiques
+// StorageStats — aggregate of atomic counters
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Statistiques globales du sous-système de stockage ExoFS.
+/// Global statistics for the ExoFS storage subsystem.
 ///
-/// Tous les compteurs utilisent `AtomicU64` avec `Ordering::Relaxed` pour les
-/// incréments (pas de synchronisation requise entre CPUs — les valeurs sont
-/// approximatives par construction).
+/// All counters use `AtomicU64` with `Ordering::Relaxed` for increments
+/// (no cross-CPU synchronization required — values are approximate by design).
 pub struct StorageStats {
-    // ── I/O physique ──────────────────────────────────────────────────────
-    /// Octets physiquement écrits sur le périphérique bloc.
+    // ── Physical I/O ──────────────────────────────────────────────────────
+    /// Bytes physically written to the block device.
     pub bytes_written: AtomicU64,
-    /// Octets physiquement lus depuis le périphérique bloc.
+    /// Bytes physically read from the block device.
     pub bytes_read: AtomicU64,
-    /// Nombre d'opérations d'écriture physique.
+    /// Number of physical write operations.
     pub write_ops: AtomicU64,
-    /// Nombre d'opérations de lecture physique.
+    /// Number of physical read operations.
     pub read_ops: AtomicU64,
-    /// Nombre d'erreurs I/O (lecture + écriture).
+    /// Number of I/O errors (read + write).
     pub io_errors: AtomicU64,
-    /// Nombre de ré-essais I/O.
+    /// Number of I/O retries.
     pub io_retries: AtomicU64,
 
     // ── Blobs ─────────────────────────────────────────────────────────────
-    /// Blobs créés depuis le montage.
+    /// Blobs created since mount.
     pub blobs_created: AtomicU64,
-    /// Blobs supprimés (ref_count tombé à 0).
+    /// Blobs deleted (ref_count dropped to 0).
     pub blobs_deleted: AtomicU64,
-    /// Hits de déduplication (blob existant réutilisé).
+    /// Deduplication hits (existing blob reused).
     pub dedup_hits: AtomicU64,
-    /// Misses de déduplication (blob nouveau écrit).
+    /// Deduplication misses (new blob written).
     pub dedup_misses: AtomicU64,
-    /// Octets économisés par déduplication.
+    /// Bytes saved by deduplication.
     pub dedup_bytes_saved: AtomicU64,
 
-    // ── Objets ────────────────────────────────────────────────────────────
-    /// Objets écrits.
+    // ── Objects ───────────────────────────────────────────────────────────
+    /// Objects written.
     pub objects_written: AtomicU64,
-    /// Objets lus.
+    /// Objects read.
     pub objects_read: AtomicU64,
-    /// Objets supprimés.
+    /// Objects deleted.
     pub objects_deleted: AtomicU64,
-    /// Erreurs de checksum d'objet.
+    /// Object checksum errors.
     pub object_checksum_errors: AtomicU64,
 
     // ── Compression ───────────────────────────────────────────────────────
-    /// Octets avant compression (données brutes).
+    /// Bytes before compression (raw data).
     pub compress_bytes_in: AtomicU64,
-    /// Octets après compression (données compressées).
+    /// Bytes after compression (compressed data).
     pub compress_bytes_out: AtomicU64,
-    /// Nombre de compressions effectuées.
+    /// Number of compressions performed.
     pub compress_ops: AtomicU64,
-    /// Nombre de décompressions effectuées.
+    /// Number of decompressions performed.
     pub decompress_ops: AtomicU64,
-    /// Échecs de compression.
+    /// Compression failures.
     pub compress_errors: AtomicU64,
 
-    // ── Heap et allocation ────────────────────────────────────────────────
-    /// Allocations heap réussies.
+    // ── Heap and allocation ───────────────────────────────────────────────
+    /// Successful heap allocations.
     pub heap_allocs: AtomicU64,
-    /// Libérations heap.
+    /// Heap frees.
     pub heap_frees: AtomicU64,
-    /// Échecs d'allocation (espace insuffisant).
+    /// Allocation failures (insufficient space).
     pub heap_alloc_failures: AtomicU64,
-    /// Octets alloués dans le heap (approximatif).
+    /// Bytes allocated in the heap (approximate).
     pub heap_bytes_used: AtomicU64,
-    /// Passes de coalescence exécutées.
+    /// Coalescing passes executed.
     pub heap_coalesce_runs: AtomicU64,
 
     // ── Block cache ───────────────────────────────────────────────────────
-    /// Hits block cache (lecture servie depuis RAM).
+    /// Block cache hits (read served from RAM).
     pub cache_hits: AtomicU64,
-    /// Misses block cache (lecture physique nécessaire).
+    /// Block cache misses (physical read required).
     pub cache_misses: AtomicU64,
-    /// Evictions de blocs du cache.
+    /// Block evictions from cache.
     pub cache_evictions: AtomicU64,
-    /// Blocs dirty flushés vers le disque.
+    /// Dirty blocks flushed to disk.
     pub cache_flushes: AtomicU64,
 
     // ── Superblock ────────────────────────────────────────────────────────
-    /// Nombre de commits superblock réussis.
+    /// Number of successful superblock commits.
     pub sb_commits: AtomicU64,
-    /// Nombre d'échecs de commit superblock.
+    /// Number of failed superblock commits.
     pub sb_commit_errors: AtomicU64,
-    /// Restaurations depuis un miroir.
+    /// Restores from a mirror.
     pub sb_mirror_restores: AtomicU64,
 
     // ── Checksum ─────────────────────────────────────────────────────────
-    /// Vérifications checksum réussies.
+    /// Successful checksum verifications.
     pub checksum_ok: AtomicU64,
-    /// Vérifications checksum échouées.
+    /// Failed checksum verifications.
     pub checksum_errors: AtomicU64,
 
     // ── IO batch ─────────────────────────────────────────────────────────
-    /// Batches I/O soumis.
+    /// I/O batches submitted.
     pub io_batches_submitted: AtomicU64,
-    /// Batches I/O complétés.
+    /// I/O batches completed.
     pub io_batches_completed: AtomicU64,
-    /// Batches I/O en erreur.
+    /// I/O batches in error.
     pub io_batches_errors: AtomicU64,
-    /// Ops fusionnées par le moteur de batch.
+    /// Ops merged by the batch engine.
     pub io_ops_merged: AtomicU64,
 }
 
 impl StorageStats {
-    /// Construit un agrégat zeroisé.
+    /// Builds a zeroed aggregate.
     pub const fn new() -> Self {
         macro_rules! z {
             () => {
@@ -222,7 +221,7 @@ impl StorageStats {
         self.dedup_misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    // ── Objets ────────────────────────────────────────────────────────────
+    // ── Objects ───────────────────────────────────────────────────────────
 
     #[inline]
     pub fn inc_object_written(&self) {
@@ -277,8 +276,8 @@ impl StorageStats {
         self.compress_bytes_out.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Ratio de compression en millièmes (1000 = aucune compression).
-    /// > 1000 → données plus grandes après compression (expansion).
+    /// Compression ratio in permille (1000 = no compression).
+    /// > 1000 -> data larger after compression (expansion).
     pub fn compression_ratio_milli(&self) -> u64 {
         let bytes_in = self.compress_bytes_in.load(Ordering::Relaxed);
         let bytes_out = self.compress_bytes_out.load(Ordering::Relaxed);
@@ -337,7 +336,7 @@ impl StorageStats {
         self.cache_flushes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Ratio de hit cache en pourcentage (0..=100).
+    /// Cache hit rate percentage (0..=100).
     pub fn cache_hit_rate_pct(&self) -> u64 {
         let hits = self.cache_hits.load(Ordering::Relaxed);
         let misses = self.cache_misses.load(Ordering::Relaxed);
@@ -401,7 +400,7 @@ impl StorageStats {
 
     // ── Snapshot ─────────────────────────────────────────────────────────
 
-    /// Prend un snapshot cohérent (valeurs approximatives — pas de verrou global).
+    /// Takes a consistent snapshot (approximate values — no global lock).
     pub fn snapshot(&self) -> StorageStatsSnapshot {
         StorageStatsSnapshot {
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
@@ -445,7 +444,7 @@ impl StorageStats {
         }
     }
 
-    /// Remet tous les compteurs à zéro (usage : tests, maintenance).
+    /// Resets all counters to zero (usage: tests, maintenance).
     pub fn reset(&self) {
         macro_rules! zero {
             ($field:expr) => {
@@ -494,10 +493,10 @@ impl StorageStats {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StorageStatsSnapshot — instantané pour reporting
+// StorageStatsSnapshot — snapshot for reporting
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Valeurs instantanées de tous les compteurs (copiées depuis StorageStats).
+/// Instantaneous values of all counters (copied from StorageStats).
 #[derive(Clone, Debug, Default)]
 pub struct StorageStatsSnapshot {
     pub bytes_written: u64,
@@ -541,7 +540,7 @@ pub struct StorageStatsSnapshot {
 }
 
 impl StorageStatsSnapshot {
-    /// Ratio de déduplication (0..=100).
+    /// Deduplication ratio (0..=100).
     pub fn dedup_rate_pct(&self) -> u64 {
         let total = self.dedup_hits.saturating_add(self.dedup_misses);
         if total == 0 {
@@ -550,7 +549,7 @@ impl StorageStatsSnapshot {
         (self.dedup_hits as u128 * 100 / total as u128) as u64
     }
 
-    /// Ratio cache hits (0..=100).
+    /// Cache hit ratio (0..=100).
     pub fn cache_hit_rate_pct(&self) -> u64 {
         let total = self.cache_hits.saturating_add(self.cache_misses);
         if total == 0 {
@@ -559,7 +558,7 @@ impl StorageStatsSnapshot {
         (self.cache_hits as u128 * 100 / total as u128) as u64
     }
 
-    /// Ratio de compression en millièmes (1000 = aucun gain).
+    /// Compression ratio in permille (1000 = no gain).
     pub fn compression_ratio_milli(&self) -> u64 {
         if self.compress_bytes_in == 0 {
             return 1000;
@@ -567,7 +566,7 @@ impl StorageStatsSnapshot {
         (self.compress_bytes_out as u128 * 1000 / self.compress_bytes_in as u128) as u64
     }
 
-    /// Taux d'erreur I/O en millièmes (0 = parfait).
+    /// I/O error rate in permille (0 = perfect).
     pub fn io_error_rate_milli(&self) -> u64 {
         let total = self.write_ops.saturating_add(self.read_ops);
         if total == 0 {
@@ -576,7 +575,7 @@ impl StorageStatsSnapshot {
         (self.io_errors as u128 * 1000 / total as u128) as u64
     }
 
-    /// Delta entre deux snapshots (utile pour les intervalles de reporting).
+    /// Delta between two snapshots (useful for reporting intervals).
     pub fn delta(&self, prev: &StorageStatsSnapshot) -> StorageStatsSnapshot {
         macro_rules! diff {
             ($f:ident) => {
@@ -627,8 +626,8 @@ impl StorageStatsSnapshot {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Singleton global
+// Global singleton
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Singleton de statistiques de stockage.
+/// Storage statistics singleton.
 pub static STORAGE_STATS: StorageStats = StorageStats::new();

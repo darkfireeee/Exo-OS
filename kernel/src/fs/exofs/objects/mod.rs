@@ -1,4 +1,4 @@
-//! Module objects/ — Objets logiques et physiques ExoFS (façade de câblage).
+//! Module objects/ — Logical and physical ExoFS objects (wiring facade).
 
 pub mod extent;
 pub mod extent_tree;

@@ -1,17 +1,17 @@
 // kernel/src/fs/exofs/core/object_kind.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// ObjectKind — type sémantique, matrice de permissions, contraintes de classe
+// ObjectKind — semantic type, permission matrix, class constraints
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLES :
-//   KIND-01 : PathIndex est TOUJOURS Class2, jamais Class1.
-//   KIND-02 : Secret → BlobId JAMAIS exposé (règle SEC-07).
-//   KIND-03 : Code → validation ELF obligatoire avant exec.
-//   KIND-04 : Config → validation de schéma obligatoire avant rechargement.
-//   KIND-05 : Relation → toujours Class1 (immuable une fois créée).
-//   ONDISK-01 : #[repr(u8)] pour layout disque déterministe.
+// RULES:
+//   KIND-01: PathIndex is ALWAYS Class2, never Class1.
+//   KIND-02: Secret -> BlobId NEVER exposed (rule SEC-07).
+//   KIND-03: Code -> mandatory ELF validation before exec.
+//   KIND-04: Config -> mandatory schema validation before reload.
+//   KIND-05: Relation -> always Class1 (immutable once created).
+//   ONDISK-01: #[repr(u8)] for deterministic disk layout.
 
 use crate::fs::exofs::core::error::ExofsError;
 use crate::fs::exofs::core::object_class::ObjectClass;
@@ -20,24 +20,24 @@ use crate::fs::exofs::core::object_class::ObjectClass;
 // ObjectKind
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Type sémantique d'un objet logique ExoFS.
+/// Semantic type of an ExoFS logical object.
 ///
-/// Stocké sur 1 octet dans l'ObjectHeader on-disk.
-/// Détermine les règles de validation, permissions et visibilité du BlobId.
+/// Stored as 1 byte in the on-disk ObjectHeader.
+/// Determines validation rules, permissions, and BlobId visibility.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ObjectKind {
-    /// Données génériques (fichier binaire ou texte).
+    /// Generic data (binary or text file).
     Blob = 0,
-    /// Code exécutable — validation ELF obligatoire avant exec (règle KIND-03).
+    /// Executable code — mandatory ELF validation before exec (rule KIND-03).
     Code = 1,
-    /// Configuration structurée — validation schéma obligatoire (règle KIND-04).
+    /// Structured configuration — mandatory schema validation (rule KIND-04).
     Config = 2,
-    /// Secret chiffré — BlobId JAMAIS exposé (règle KIND-02 / SEC-07).
+    /// Encrypted secret — BlobId NEVER exposed (rule KIND-02 / SEC-07).
     Secret = 3,
-    /// Répertoire (PathIndex) — toujours Class2, mutation atomique CoW.
+    /// Directory (PathIndex) — always Class2, atomic CoW mutation.
     PathIndex = 4,
-    /// Lien typé entre deux objets — toujours Class1 (règle KIND-05).
+    /// Typed link between two objects — always Class1 (rule KIND-05).
     Relation = 5,
 }
 
@@ -46,7 +46,7 @@ impl ObjectKind {
     // Classification
     // ────────────────────────────────────────────────────────────────────────────
 
-    /// Construction depuis octet on-disk. None si variante inconnue.
+    /// Constructs from on-disk byte. None if unknown variant.
     #[inline]
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -60,60 +60,60 @@ impl ObjectKind {
         }
     }
 
-    /// Sérialisation on-disk.
+    /// On-disk serialization.
     #[inline]
     pub fn as_u8(self) -> u8 {
         self as u8
     }
 
-    /// Retourne vrai si cet objet est un répertoire (PathIndex).
+    /// Returns true if this object is a directory (PathIndex).
     #[inline]
     pub fn is_directory(self) -> bool {
         matches!(self, Self::PathIndex)
     }
 
-    /// Retourne vrai si le BlobId ne doit JAMAIS être exposé (règle SEC-07).
+    /// Returns true if the BlobId must NEVER be exposed (rule SEC-07).
     #[inline]
     pub fn is_secret(self) -> bool {
         matches!(self, Self::Secret)
     }
 
-    /// Retourne vrai si l'objet exige une validation avant exécution.
+    /// Returns true if the object requires validation before execution.
     #[inline]
     pub fn requires_exec_validation(self) -> bool {
         matches!(self, Self::Code)
     }
 
-    /// Retourne vrai si l'objet exige une validation de schéma avant rechargement.
+    /// Returns true if the object requires schema validation before reload.
     #[inline]
     pub fn requires_schema_validation(self) -> bool {
         matches!(self, Self::Config)
     }
 
-    /// Retourne vrai si l'objet est une relation (immuable).
+    /// Returns true if the object is a relation (immutable).
     #[inline]
     pub fn is_relation(self) -> bool {
         matches!(self, Self::Relation)
     }
 
-    /// Retourne vrai si ce kind accepte les données inline.
+    /// Returns true if this kind accepts inline data.
     ///
-    /// PathIndex et Relation n'ont pas de données inline utilisateur.
+    /// PathIndex and Relation have no user inline data.
     #[inline]
     pub fn supports_inline_data(self) -> bool {
         matches!(self, Self::Blob | Self::Config | Self::Code | Self::Secret)
     }
 
     // ────────────────────────────────────────────────────────────────────────────
-    // Classe par défaut
+    // Default class
     // ────────────────────────────────────────────────────────────────────────────
 
-    /// Classe par défaut pour ce kind.
+    /// Default class for this kind.
     ///
-    /// PathIndex → Class2 (règle KIND-01).
-    /// Relation  → Class1 (règle KIND-05).
-    /// Secret    → Class1 (règle CLASS-04).
-    /// Autres    → Class1 (content-addressed par défaut).
+    /// PathIndex -> Class2 (rule KIND-01).
+    /// Relation  -> Class1 (rule KIND-05).
+    /// Secret    -> Class1 (rule CLASS-04).
+    /// Others    -> Class1 (content-addressed by default).
     #[inline]
     pub fn default_class(self) -> ObjectClass {
         match self {
@@ -122,40 +122,40 @@ impl ObjectKind {
         }
     }
 
-    /// Vrai si la classe proposée est valide pour ce kind.
+    /// True if the proposed class is valid for this kind.
     pub fn class_allowed(self, class: ObjectClass) -> bool {
         match self {
             Self::PathIndex => class == ObjectClass::Class2,
-            _ => true, // Tous les autres kinds acceptent les deux classes.
+            _ => true, // All other kinds accept both classes.
         }
     }
 
     // ────────────────────────────────────────────────────────────────────────────
-    // Matrice de permissions par opération
+    // Permission matrix per operation
     // ────────────────────────────────────────────────────────────────────────────
 
-    /// Vérifie si cette opération est sémantiquement valide pour ce kind.
+    /// Checks whether this operation is semantically valid for this kind.
     ///
-    /// Exemples :
-    /// - Exec sur un non-Code → WrongObjectKind
-    /// - List sur un non-PathIndex → WrongObjectKind
+    /// Examples:
+    /// - Exec on a non-Code -> WrongObjectKind
+    /// - List on a non-PathIndex -> WrongObjectKind
     pub fn check_kind_operation(self, op: KindOperation) -> Result<(), ExofsError> {
         let ok = match (self, op) {
-            // Exec uniquement sur Code.
+            // Exec only on Code.
             (Self::Code, KindOperation::Exec) => true,
             (_, KindOperation::Exec) => false,
-            // List uniquement sur PathIndex.
+            // List only on PathIndex.
             (Self::PathIndex, KindOperation::List) => true,
             (_, KindOperation::List) => false,
-            // AddChild / RemoveChild uniquement sur PathIndex.
+            // AddChild / RemoveChild only on PathIndex.
             (Self::PathIndex, KindOperation::AddChild) => true,
             (Self::PathIndex, KindOperation::RemoveChild) => true,
             (_, KindOperation::AddChild) => false,
             (_, KindOperation::RemoveChild) => false,
-            // Snapshot compatible avec tous les kinds sauf Relation.
+            // Snapshot compatible with all kinds except Relation.
             (Self::Relation, KindOperation::Snapshot) => false,
             (_, KindOperation::Snapshot) => true,
-            // Lecture/écriture générique autorisée sur tous les kinds.
+            // Generic read/write allowed on all kinds.
             _ => true,
         };
         if ok {
@@ -166,33 +166,33 @@ impl ObjectKind {
     }
 
     // ────────────────────────────────────────────────────────────────────────────
-    // Propriétés de stockage
-    // ────────────────────────────────────────────────────────────════════════════
+    // Storage properties
+    // ────────────────────────────────────────────────────────────────────────────
 
-    /// Vrai si la déduplication est applicable par défaut pour ce kind.
+    /// True if deduplication is applicable by default for this kind.
     ///
-    /// Les Secrets ne sont jamais dédupliqués (le blob chiffré inclut un nonce).
+    /// Secrets are never deduplicated (the encrypted blob includes a nonce).
     #[inline]
     pub fn dedup_applicable(self) -> bool {
         !matches!(self, Self::Secret | Self::Relation)
     }
 
-    /// Vrai si la compression est applicable pour ce kind.
+    /// True if compression is applicable for this kind.
     ///
-    /// Code et Config bénéficient généralement de la compression.
-    /// Secrets : déjà chiffrés (AES-GCM) → entropie élevée, pas de gain.
+    /// Code and Config generally benefit from compression.
+    /// Secrets: already encrypted (AES-GCM) -> high entropy, no gain.
     #[inline]
     pub fn compression_applicable(self) -> bool {
         !matches!(self, Self::Secret)
     }
 
-    /// Vrai si ce kind doit être inclus dans les snapshots permanents.
+    /// True if this kind should be included in permanent snapshots.
     #[inline]
     pub fn included_in_snapshot(self) -> bool {
-        true // Tous les kinds sont snapshotables.
+        true // All kinds are snapshotable.
     }
 
-    /// Préfixe de chemin logique utilisé dans les journaux de diagnostic.
+    /// Logical path prefix used in diagnostic logs.
     pub fn log_prefix(self) -> &'static str {
         match self {
             Self::Blob => "blob",
@@ -219,47 +219,47 @@ impl core::fmt::Display for ObjectKind {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KindOperation — opérations dont la validité dépend du kind
+// KindOperation — operations whose validity depends on kind
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Opérations dont la validité sémantique dépend du kind d'objet.
+/// Operations whose semantic validity depends on the object kind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KindOperation {
-    /// Exécution (appel système exec, uniquement Code).
+    /// Execution (exec syscall, Code only).
     Exec,
-    /// Liste des entrées (uniquement PathIndex).
+    /// Directory entry listing (PathIndex only).
     List,
-    /// Ajout d'une entrée enfant (uniquement PathIndex).
+    /// Adding a child entry (PathIndex only).
     AddChild,
-    /// Suppression d'une entrée enfant (uniquement PathIndex).
+    /// Removing a child entry (PathIndex only).
     RemoveChild,
-    /// Création d'un snapshot de l'objet.
+    /// Creating an object snapshot.
     Snapshot,
-    /// Lecture du contenu brut.
+    /// Reading raw content.
     Read,
-    /// Écriture du contenu.
+    /// Writing content.
     Write,
-    /// Suppression de l'objet.
+    /// Deleting the object.
     Delete,
-    /// Lecture des métadonnées.
+    /// Reading metadata.
     Stat,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires de validation on-disk
+// On-disk validation utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie qu'un octet on-disk correspond à un ObjectKind valide.
+/// Checks that an on-disk byte corresponds to a valid ObjectKind.
 ///
-/// Appelé lors du parsing d'ObjectHeader pour détecter la corruption.
+/// Called when parsing ObjectHeader to detect corruption.
 #[inline]
 pub fn validate_kind_byte(v: u8) -> Result<ObjectKind, ExofsError> {
     ObjectKind::from_u8(v).ok_or(ExofsError::CorruptedStructure)
 }
 
-/// Vérifie la cohérence kind + class lors de la désérialisation on-disk.
+/// Checks kind + class consistency during on-disk deserialization.
 ///
-/// Retourne ExofsError::CorruptedStructure si combinaison invalide.
+/// Returns ExofsError::CorruptedStructure if invalid combination.
 pub fn validate_kind_class(kind: ObjectKind, class: ObjectClass) -> Result<(), ExofsError> {
     if !kind.class_allowed(class) {
         return Err(ExofsError::CorruptedStructure);
@@ -268,35 +268,35 @@ pub fn validate_kind_class(kind: ObjectKind, class: ObjectClass) -> Result<(), E
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KindConstraints — limites structurelles par kind
+// KindConstraints — structural limits per kind
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Contraintes structurelles d'un ObjectKind.
+/// Structural constraints of an ObjectKind.
 ///
-/// Ces données sont statiques et déterminées à la compilation.
-/// Consultées lors de la validation des opérations et de l'allocation.
+/// This data is static and determined at compile time.
+/// Consulted during operation validation and allocation.
 #[derive(Copy, Clone, Debug)]
 pub struct KindConstraints {
-    /// Taille maximale du contenu brut (octets).
+    /// Maximum raw content size (bytes).
     pub max_content_bytes: u64,
-    /// Taille minimale du contenu brut (octets). 0 = vide autorisé.
+    /// Minimum raw content size (bytes). 0 = empty allowed.
     pub min_content_bytes: u64,
-    /// Nombre maximal d'extents par objet.
+    /// Maximum number of extents per object.
     pub max_extents: u32,
-    /// Niveau de stockage préféré (0 = hot, 1 = warm, 2 = cold).
+    /// Preferred storage tier (0 = hot, 1 = warm, 2 = cold).
     pub preferred_tier: u8,
-    /// Durée de rétention minimale en epochs (0 = pas de rétention).
+    /// Minimum retention duration in epochs (0 = no retention).
     pub min_retention_epochs: u32,
-    /// Le kind peut être inline dans l'ObjectHeader.
+    /// Whether the kind can be inline in ObjectHeader.
     pub inline_allowed: bool,
-    /// Le kind requiert une validation de structure lors du read.
+    /// Whether the kind requires structural validation on read.
     pub requires_struct_check: bool,
-    /// Overhead CoW estimé (pourcentage × 10, ex. 15 = 1.5%).
+    /// Estimated CoW overhead (percentage × 10, e.g., 15 = 1.5%).
     pub cow_overhead_pct10: u16,
 }
 
 impl KindConstraints {
-    /// Retourne les contraintes pour un kind donné.
+    /// Returns the constraints for a given kind.
     pub const fn for_kind(kind: ObjectKind) -> &'static KindConstraints {
         match kind {
             ObjectKind::Blob => &KIND_CONSTRAINTS_BLOB,
@@ -309,9 +309,9 @@ impl KindConstraints {
     }
 }
 
-/// Contraintes pour Blob : contenu arbitraire, très grande taille admise.
+/// Constraints for Blob: arbitrary content, very large size allowed.
 static KIND_CONSTRAINTS_BLOB: KindConstraints = KindConstraints {
-    max_content_bytes: 256 * 1024 * 1024 * 1024, // 256 Gio
+    max_content_bytes: 256 * 1024 * 1024 * 1024, // 256 GiB
     min_content_bytes: 0,
     max_extents: 65536,
     preferred_tier: 1, // warm
@@ -321,57 +321,57 @@ static KIND_CONSTRAINTS_BLOB: KindConstraints = KindConstraints {
     cow_overhead_pct10: 15, // 1.5%
 };
 
-/// Contraintes pour Code : ELF ou bytecode, taille limitée.
+/// Constraints for Code: ELF or bytecode, bounded size.
 static KIND_CONSTRAINTS_CODE: KindConstraints = KindConstraints {
-    max_content_bytes: 256 * 1024 * 1024, // 256 Mio
-    min_content_bytes: 64,                // header ELF minimal
+    max_content_bytes: 256 * 1024 * 1024, // 256 MiB
+    min_content_bytes: 64,                // minimal ELF header
     max_extents: 4096,
-    preferred_tier: 0,       // hot (fréquemment exécuté)
-    min_retention_epochs: 2, // conservé au moins 2 époques
+    preferred_tier: 0,       // hot (frequently executed)
+    min_retention_epochs: 2, // retained for at least 2 epochs
     inline_allowed: false,
-    requires_struct_check: true, // validation ELF
+    requires_struct_check: true, // ELF validation
     cow_overhead_pct10: 25,      // 2.5%
 };
 
-/// Contraintes pour Config : petits fichiers structurés.
+/// Constraints for Config: small structured files.
 static KIND_CONSTRAINTS_CONFIG: KindConstraints = KindConstraints {
-    max_content_bytes: 4 * 1024 * 1024, // 4 Mio
+    max_content_bytes: 4 * 1024 * 1024, // 4 MiB
     min_content_bytes: 0,
     max_extents: 64,
     preferred_tier: 0, // hot
     min_retention_epochs: 1,
     inline_allowed: true,
-    requires_struct_check: true, // validation schéma
+    requires_struct_check: true, // schema validation
     cow_overhead_pct10: 10,
 };
 
-/// Contraintes pour Secret : chiffré, taille limitée, isolation maximale.
+/// Constraints for Secret: encrypted, bounded size, maximum isolation.
 static KIND_CONSTRAINTS_SECRET: KindConstraints = KindConstraints {
-    max_content_bytes: 64 * 1024, // 64 Kio
+    max_content_bytes: 64 * 1024, // 64 KiB
     min_content_bytes: 1,
     max_extents: 4,
-    preferred_tier: 2,       // cold (rotation lente)
-    min_retention_epochs: 4, // conservé longtemps
-    inline_allowed: false,   // jamais inline (SEC-03)
+    preferred_tier: 2,       // cold (slow rotation)
+    min_retention_epochs: 4, // retained long-term
+    inline_allowed: false,   // never inline (SEC-03)
     requires_struct_check: false,
-    cow_overhead_pct10: 50, // 5% (padding cryptographique)
+    cow_overhead_pct10: 50, // 5% (cryptographic padding)
 };
 
-/// Contraintes pour PathIndex : grand arbre mutable, CoW fréquent.
+/// Constraints for PathIndex: large mutable tree, frequent CoW.
 static KIND_CONSTRAINTS_PATHINDEX: KindConstraints = KindConstraints {
-    max_content_bytes: 64 * 1024 * 1024, // 64 Mio
+    max_content_bytes: 64 * 1024 * 1024, // 64 MiB
     min_content_bytes: 0,
     max_extents: 8192,
-    preferred_tier: 0, // hot (accès fréquent)
+    preferred_tier: 0, // hot (frequent access)
     min_retention_epochs: 0,
     inline_allowed: true,
     requires_struct_check: false,
-    cow_overhead_pct10: 30, // 3% (CoW fréquent)
+    cow_overhead_pct10: 30, // 3% (frequent CoW)
 };
 
-/// Contraintes pour Relation : triplette fixe, très petit.
+/// Constraints for Relation: fixed triplet, very small.
 static KIND_CONSTRAINTS_RELATION: KindConstraints = KindConstraints {
-    max_content_bytes: 4096, // 4 Kio — a triplet
+    max_content_bytes: 4096, // 4 KiB — a triplet
     min_content_bytes: 64,
     max_extents: 2,
     preferred_tier: 1, // warm
@@ -382,24 +382,24 @@ static KIND_CONSTRAINTS_RELATION: KindConstraints = KindConstraints {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KindRetentionPolicy — politique de rétention par kind
+// KindRetentionPolicy — retention policy per kind
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Politique de rétention d'un objet après suppression logique.
+/// Retention policy of an object after logical deletion.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KindRetentionPolicy {
-    /// Suppression immédiate au GC (aucune rétention post-delete).
+    /// Immediate deletion on GC (no post-delete retention).
     Immediate,
-    /// Rétention d'un epoch complet avant GC autorisé.
+    /// One full epoch retention before GC is allowed.
     OneEpoch,
-    /// Rétention de deux epochs avant GC (volatile + stable).
+    /// Two epochs retention before GC (volatile + stable).
     TwoEpochs,
-    /// Rétention configurée — consultez min_retention_epochs.
+    /// Configured retention — check min_retention_epochs.
     Configured,
 }
 
 impl ObjectKind {
-    /// Retourne la politique de rétention de ce kind.
+    /// Returns the retention policy of this kind.
     pub fn retention_policy(self) -> KindRetentionPolicy {
         match self {
             ObjectKind::Blob => KindRetentionPolicy::OneEpoch,
@@ -411,39 +411,39 @@ impl ObjectKind {
         }
     }
 
-    /// Retourne la taille maximale de contenu brut admise pour ce kind.
+    /// Returns the maximum allowed raw content size for this kind.
     pub fn max_content_bytes(self) -> u64 {
         KindConstraints::for_kind(self).max_content_bytes
     }
 
-    /// Retourne le niveau de stockage préféré (tier).
+    /// Returns the preferred storage tier.
     ///
-    /// 0 = hot (SSD NVMe), 1 = warm (SSD SATA), 2 = cold (HDD).
+    /// 0 = hot (NVMe SSD), 1 = warm (SATA SSD), 2 = cold (HDD).
     pub fn preferred_storage_tier(self) -> u8 {
         KindConstraints::for_kind(self).preferred_tier
     }
 
-    /// Vrai si ce kind requiert une vérification de structure supplémentaire.
+    /// True if this kind requires an additional structure check.
     ///
-    /// Code → vérification du magic ELF.
-    /// Config → vérification du schéma de configuration.
+    /// Code -> ELF magic check.
+    /// Config -> configuration schema check.
     pub fn requires_struct_check(self) -> bool {
         KindConstraints::for_kind(self).requires_struct_check
     }
 
-    /// Overhead CoW estimé en pourcent × 10 (ex. 15 = 1.5%).
+    /// Estimated CoW overhead in percent × 10 (e.g., 15 = 1.5%).
     ///
-    /// Utilisé par l'estimateur de capacité lors des commits d'epoch.
+    /// Used by the capacity estimator during epoch commits.
     pub fn cow_overhead_pct10(self) -> u16 {
         KindConstraints::for_kind(self).cow_overhead_pct10
     }
 
-    /// Vrai si une mise à jour vers un kind cible est compatible.
+    /// True if an upgrade to a target kind is compatible.
     ///
-    /// Transitions autorisées :
-    ///   - Blob    → Config (si le contenu est validé comme schéma).
-    ///   - Config  → Blob   (dégradation vers binaire arbitraire).
-    ///   - Autres  → immutables (le kind ne change jamais).
+    /// Allowed transitions:
+    ///   - Blob    -> Config (if content is validated as schema).
+    ///   - Config  -> Blob   (downgrade to arbitrary binary).
+    ///   - Others  -> immutable (kind never changes).
     pub fn can_upgrade_to(self, target: Self) -> bool {
         matches!(
             (self, target),
@@ -451,21 +451,21 @@ impl ObjectKind {
         )
     }
 
-    /// Mappage POSIX st_mode type (bits 0170000).
+    /// POSIX st_mode type mapping (bits 0170000).
     ///
-    /// Utilisé lors de l'export POSIX d'un filesystem ExoFS.
+    /// Used during POSIX export of an ExoFS filesystem.
     pub fn posix_type_bits(self) -> u32 {
         match self {
             ObjectKind::Blob => 0o100000,      // regular file
-            ObjectKind::Code => 0o100000,      // regular file (exécutable)
+            ObjectKind::Code => 0o100000,      // regular file (executable)
             ObjectKind::Config => 0o100000,    // regular file
             ObjectKind::Secret => 0o100000,    // regular file
             ObjectKind::PathIndex => 0o040000, // directory
-            ObjectKind::Relation => 0o120000,  // symlink (sémantique proche)
+            ObjectKind::Relation => 0o120000,  // symlink (close semantics)
         }
     }
 
-    /// Description textuelle du kind (pour interface utilisateur).
+    /// Textual description of the kind (for user interface).
     pub fn description(self) -> &'static str {
         match self {
             ObjectKind::Blob => "Binary large object",
@@ -477,7 +477,7 @@ impl ObjectKind {
         }
     }
 
-    /// Préfixe MIME pour ce kind (approximatif, pour l'export).
+    /// MIME prefix for this kind (approximate, for export).
     pub fn mime_type_hint(self) -> &'static str {
         match self {
             ObjectKind::Blob => "application/octet-stream",
@@ -489,23 +489,23 @@ impl ObjectKind {
         }
     }
 
-    /// Vrai si ce kind est compatible avec l'export vers le VFS POSIX.
+    /// True if this kind is compatible with export to POSIX VFS.
     pub fn posix_exportable(self) -> bool {
         !matches!(self, ObjectKind::Secret | ObjectKind::Relation)
     }
 
-    /// Vrai si des données inline (InlineData) peuvent être stockées directement
-    /// dans l'ObjectHeader pour ce kind (optimisation lecture).
+    /// True if inline data (InlineData) can be stored directly
+    /// in ObjectHeader for this kind (read optimization).
     pub fn allows_inline_data(self) -> bool {
         KindConstraints::for_kind(self).inline_allowed
     }
 
-    /// Vrai si ce kind peut avoir des relations entrantes.
+    /// True if this kind can have incoming relations.
     pub fn accepts_incoming_relations(self) -> bool {
         !matches!(self, ObjectKind::Relation)
     }
 
-    /// Vérifie que la taille de contenu respecte les bornes du kind.
+    /// Checks that content size respects the kind's bounds.
     pub fn validate_content_size(self, size_bytes: u64) -> Result<(), ExofsError> {
         let c = KindConstraints::for_kind(self);
         if size_bytes < c.min_content_bytes {
@@ -517,7 +517,7 @@ impl ObjectKind {
         Ok(())
     }
 
-    /// Vérifie qu'un nombre d'extents respecte le maximum du kind.
+    /// Checks that an extent count respects the kind's maximum.
     pub fn validate_extent_count(self, count: u32) -> Result<(), ExofsError> {
         if count > KindConstraints::for_kind(self).max_extents {
             return Err(ExofsError::ObjectTooLarge);
@@ -527,26 +527,26 @@ impl ObjectKind {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KindOperation — implémentation supplémentaire
+// KindOperation — additional implementation
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl KindOperation {
-    /// Vrai si cette opération nécessite les droits EXEC.
+    /// True if this operation requires EXEC rights.
     pub fn requires_exec_right(self) -> bool {
         matches!(self, Self::Exec)
     }
 
-    /// Vrai si cette opération modifie la structure du namespace.
+    /// True if this operation modifies the namespace structure.
     pub fn modifies_namespace(self) -> bool {
         matches!(self, Self::AddChild | Self::RemoveChild)
     }
 
-    /// Vrai si cette opération est en lecture seule.
+    /// True if this operation is read-only.
     pub fn is_read_only(self) -> bool {
         matches!(self, Self::Read | Self::Stat | Self::List | Self::Exec)
     }
 
-    /// Description textuelle de l'opération.
+    /// Textual description of the operation.
     pub fn name(self) -> &'static str {
         match self {
             Self::Exec => "exec",
@@ -561,20 +561,20 @@ impl KindOperation {
         }
     }
 
-    /// Vrai si l'opération crée une dépendance entre deux objets.
+    /// True if the operation creates a dependency between two objects.
     pub fn creates_dependency(self) -> bool {
         matches!(self, Self::AddChild | Self::Snapshot)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Matrice de droits minimaux requis par (kind, operation)
+// Matrix of minimum required rights per (kind, operation)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne les droits minimaux requis pour une opération sur un kind.
+/// Returns the minimum rights required for an operation on a kind.
 ///
-/// Utilisé par le layer de vérification de sécurité pour éviter
-/// les erreurs d'embarquement de rights incorrects.
+/// Used by the security verification layer to avoid
+/// errors from bundling incorrect rights.
 pub fn minimum_rights_for_kind_op(kind: ObjectKind, op: KindOperation) -> u32 {
     use crate::fs::exofs::core::rights::{
         RIGHT_CREATE, RIGHT_DELETE, RIGHT_EXEC, RIGHT_LIST, RIGHT_READ, RIGHT_SNAPSHOT_CREATE,
@@ -594,17 +594,17 @@ pub fn minimum_rights_for_kind_op(kind: ObjectKind, op: KindOperation) -> u32 {
     }
 }
 
-/// Vérifie qu'une opération est cohérente avec le kind et les droits fournis.
+/// Checks that an operation is consistent with the kind and provided rights.
 ///
-/// Point d'entrée centralisé combinant la matrice kind × op et les droits.
+/// Centralized entry point combining the kind × op matrix and rights.
 pub fn check_kind_op_rights(
     kind: ObjectKind,
     op: KindOperation,
     rights: u32,
 ) -> Result<(), ExofsError> {
-    // 1. Vérification kind × op (sémantique).
+    // 1. Check kind × op (semantics).
     kind.check_kind_operation(op)?;
-    // 2. Vérification des droits minimaux.
+    // 2. Check minimum rights.
     let required = minimum_rights_for_kind_op(kind, op);
     if rights & required != required {
         return Err(ExofsError::PermissionDenied);

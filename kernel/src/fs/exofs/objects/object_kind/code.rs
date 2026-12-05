@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_kind/code.rs
-// CodeDescriptor — objets exécutables (ELF vérifiés par BlobId + signature).
+// CodeDescriptor — executable objects (ELFs verified by BlobId + signature).
 //
-// Règles :
-//   HASH-01  : BlobId = Blake3(données brutes)
-//   SEC-04   : contenu jamais loggué
+// Rules:
+//   HASH-01  : BlobId = Blake3(raw data)
+//   SEC-04   : content never logged
 //   ONDISK-01: CodeDescriptorDisk #[repr(C, packed)]
-//   ARITH-02 : checked_add / saturating_* partout
+//   ARITH-02 : checked_add / saturating_* everywhere
 
 use core::fmt;
 use core::mem;
@@ -15,39 +15,39 @@ use crate::fs::exofs::core::{
     blake3_hash, compute_blob_id, BlobId, DiskOffset, EpochId, ExofsError, ExofsResult, ObjectId,
 };
 
-// ── Constantes ──────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────────
 
-/// Magic ELF (\x7fELF).
+/// ELF magic (\x7fELF).
 pub const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 
-/// Magic d'un CodeDescriptorDisk.
+/// Magic of a CodeDescriptorDisk.
 pub const CODE_DESCRIPTOR_MAGIC: u32 = 0xC0DE_0100;
 
-/// Version du format CodeDescriptorDisk.
+/// Format version of CodeDescriptorDisk.
 pub const CODE_DESCRIPTOR_VERSION: u8 = 1;
 
-/// Taille maximale d'un exécutable (256 Mio).
+/// Maximum size of an executable (256 MiB).
 pub const CODE_MAX_SIZE: u64 = 256 * 1024 * 1024;
 
-/// Longueur de la signature de code (Ed25519 = 64 octets, slot max).
+/// Length of code signature (Ed25519 = 64 bytes, max slot).
 pub const CODE_SIGNATURE_LEN: usize = 64;
 
-/// Longueur de la clé publique stockée.
+/// Length of stored public key.
 pub const CODE_PUBKEY_LEN: usize = 32;
 
-// ── Flags Code ─────────────────────────────────────────────────────────────────
+// ── Code Flags ─────────────────────────────────────────────────────────────────
 
-pub const CODE_FLAG_ELF_VERIFIED: u16 = 1 << 0; // Headers ELF vérifiés
-pub const CODE_FLAG_SIGNATURE_VALID: u16 = 1 << 1; // Signature Ed25519 vérifiée
-pub const CODE_FLAG_PRIVILEGED: u16 = 1 << 2; // Peut s'exécuter en Ring 0
-pub const CODE_FLAG_STRIPPED: u16 = 1 << 3; // Sections debug retirées
+pub const CODE_FLAG_ELF_VERIFIED: u16 = 1 << 0; // ELF headers verified
+pub const CODE_FLAG_SIGNATURE_VALID: u16 = 1 << 1; // Ed25519 signature verified
+pub const CODE_FLAG_PRIVILEGED: u16 = 1 << 2; // Can execute in Ring 0
+pub const CODE_FLAG_STRIPPED: u16 = 1 << 3; // Debug sections stripped
 pub const CODE_FLAG_PIE: u16 = 1 << 4; // Position-Independent Exec
-pub const CODE_FLAG_SEALED: u16 = 1 << 5; // Immuable, jamais recompilé
-pub const CODE_FLAG_TRUSTED: u16 = 1 << 6; // Approuvé par la Trusted CA
+pub const CODE_FLAG_SEALED: u16 = 1 << 5; // Immutable, never recompiled
+pub const CODE_FLAG_TRUSTED: u16 = 1 << 6; // Approved by Trusted CA
 
 // ── ELF class & machine ────────────────────────────────────────────────────────
 
-/// Classe ELF (EI_CLASS).
+/// ELF class (EI_CLASS).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ElfClass {
@@ -66,7 +66,7 @@ impl ElfClass {
     }
 }
 
-/// Architecture machine ELF (e_machine, 16 bits).
+/// ELF machine architecture (e_machine, 16-bit).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum ElfMachine {
@@ -93,9 +93,9 @@ impl ElfMachine {
 
 // ── CodeDescriptorDisk ─────────────────────────────────────────────────────────
 
-/// Représentation on-disk d'un descripteur de code exécutable (160 octets).
+/// On-disk representation of an executable code descriptor (192 bytes).
 ///
-/// Layout :
+/// Layout:
 /// ```text
 ///   0..  3  magic        u32
 ///   4.. 35  blob_id      [u8;32]
@@ -108,10 +108,10 @@ impl ElfMachine {
 ///  95       version      u8
 ///  96.. 97  elf_machine  u16
 ///  98.. 99  _pad0        [u8;2]
-/// 100..131  signature    [u8;32]  (Blake3 de la clé publique Ed25519)
-/// 132..163  pubkey_hash  [u8;32]  (Blake3 de la clé publique)
+/// 100..131  signature    [u8;32]  (Ed25519 signature hash)
+/// 132..163  pubkey_hash  [u8;32]  (Blake3 of public key)
 /// 164..175  _pad1        [u8;12]
-/// 176..191  checksum     [u8;16]  (Blake3 des 176 premiers octets, tronqué)
+/// 176..191  checksum     [u8;16]  (truncated Blake3 of the first 176 bytes)
 /// ```
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
@@ -127,7 +127,7 @@ pub struct CodeDescriptorDisk {
     pub version: u8,
     pub elf_machine: u16,
     pub _pad0: [u8; 2],
-    pub signature: [u8; 32], // hash de la signature Ed25519
+    pub signature: [u8; 32], // hash of Ed25519 signature
     pub pubkey_hash: [u8; 32],
     pub _pad1: [u8; 12],
     pub checksum: [u8; 16],
@@ -141,7 +141,7 @@ const _: () = assert!(
 impl CodeDescriptorDisk {
     pub fn compute_checksum(&self) -> [u8; 16] {
         let raw: &[u8; 192] =
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer derived from a slice whose length was verified.
             unsafe { &*(self as *const CodeDescriptorDisk as *const [u8; 192]) };
         let full = blake3_hash(&raw[..176]);
         let mut out = [0u8; 16];
@@ -178,24 +178,24 @@ impl fmt::Debug for CodeDescriptorDisk {
 
 // ── CodeValidationResult ───────────────────────────────────────────────────────
 
-/// Résultat de la validation d'un objet Code.
+/// Result of validating a Code object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeValidationResult {
-    /// Validation complète réussie.
+    /// Full validation succeeded.
     Valid,
-    /// Magic ELF absent ou incorrect.
+    /// Missing or invalid ELF magic.
     BadElfMagic,
-    /// Classe ELF non supportée.
+    /// Unsupported ELF class.
     UnsupportedElfClass,
-    /// Architecture machine non reconnue.
+    /// Unrecognized machine architecture.
     UnknownMachine,
-    /// Trop grand (> CODE_MAX_SIZE).
+    /// Too large (> CODE_MAX_SIZE).
     TooLarge,
-    /// BlobId ne correspond pas aux données.
+    /// BlobId does not match data.
     BlobIdMismatch,
-    /// Signature invalide ou absente.
+    /// Invalid or missing signature.
     SignatureInvalid,
-    /// Objet marqué comme partiel (upload incomplet).
+    /// Object marked as partial (incomplete upload).
     Partial,
 }
 
@@ -214,38 +214,38 @@ impl fmt::Display for CodeValidationResult {
     }
 }
 
-// ── CodeDescriptor in-memory ───────────────────────────────────────────────────
+// ── In-memory CodeDescriptor ───────────────────────────────────────────────────
 
-/// Descripteur in-memory d'un objet Code ExoFS.
+/// In-memory descriptor of an ExoFS Code object.
 pub struct CodeDescriptor {
-    /// BlobId du code (Blake3 brut).
+    /// BlobId of the code (raw Blake3).
     pub blob_id: BlobId,
-    /// Objet propriétaire.
+    /// Owning object.
     pub object_id: ObjectId,
-    /// Offset disque du payload.
+    /// Payload disk offset.
     pub disk_offset: DiskOffset,
-    /// Taille en octets.
+    /// Size in bytes.
     pub size: u64,
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch_create: EpochId,
     /// Flags (CODE_FLAG_*).
     pub flags: u16,
-    /// Classe ELF.
+    /// ELF class.
     pub elf_class: ElfClass,
-    /// Architecture machine.
+    /// Machine architecture.
     pub elf_machine: ElfMachine,
-    /// Hash de la clé publique de signature.
+    /// Hash of signing public key.
     pub pubkey_hash: [u8; 32],
-    /// Hash de la signature Ed25519.
+    /// Hash of Ed25519 signature.
     pub signature: [u8; 32],
 }
 
 impl CodeDescriptor {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
-    /// Crée un nouveau CodeDescriptor après validation ELF de base.
+    /// Creates a new CodeDescriptor after basic ELF validation.
     ///
-    /// Ne fait PAS la vérification de signature (doit être faite séparément).
+    /// Does NOT verify the signature (must be done separately).
     pub fn new(
         data: &[u8],
         object_id: ObjectId,
@@ -255,12 +255,12 @@ impl CodeDescriptor {
         if data.len() as u64 > CODE_MAX_SIZE {
             return Err(ExofsError::Overflow);
         }
-        // Validation ELF minimale.
+        // Minimal ELF validation.
         let vr = validate_elf_header(data);
         if vr != CodeValidationResult::Valid {
             return Err(ExofsError::InvalidArgument);
         }
-        // HASH-01 : BlobId sur données brutes.
+        // HASH-01: BlobId on raw data.
         let blob_id = compute_blob_id(data);
         let elf_class = if data.len() > 4 {
             ElfClass::from_u8(data[4])
@@ -287,7 +287,7 @@ impl CodeDescriptor {
         })
     }
 
-    /// Reconstruit depuis on-disk (HDR-03 : verify() en premier).
+    /// Reconstructs from on-disk (HDR-03: verify() first).
     pub fn from_disk(d: &CodeDescriptorDisk) -> ExofsResult<Self> {
         d.verify()?;
         Ok(Self {
@@ -304,7 +304,7 @@ impl CodeDescriptor {
         })
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
     pub fn to_disk(&self) -> CodeDescriptorDisk {
         let mut d = CodeDescriptorDisk {
@@ -328,11 +328,11 @@ impl CodeDescriptor {
         d
     }
 
-    // ── Vérification ──────────────────────────────────────────────────────────
+    // ── Verification ──────────────────────────────────────────────────────────
 
-    /// Vérifie que `data` correspond au BlobId et valide les headers ELF.
+    /// Verifies that `data` matches the BlobId and validates ELF headers.
     ///
-    /// SEC-04 : les données ne sont pas loguées en cas d'erreur.
+    /// SEC-04: data is not logged on error.
     pub fn verify_content(&self, data: &[u8]) -> ExofsResult<CodeValidationResult> {
         if data.len() as u64 > CODE_MAX_SIZE {
             return Ok(CodeValidationResult::TooLarge);
@@ -348,28 +348,28 @@ impl CodeDescriptor {
         Ok(CodeValidationResult::Valid)
     }
 
-    /// Enregistre un hash de clé publique et le hash de signature Ed25519.
+    /// Records a public key hash and Ed25519 signature hash.
     ///
-    /// La vérification Ed25519 est effectuée AVANT cet appel par le
-    /// scheduler/security, ici on stocke seulement les hashes.
+    /// Ed25519 verification is performed BEFORE this call by
+    /// scheduler/security; here we only store the hashes.
     pub fn record_signature(&mut self, pubkey_hash: [u8; 32], sig_hash: [u8; 32]) {
         self.pubkey_hash = pubkey_hash;
         self.signature = sig_hash;
         self.flags |= CODE_FLAG_SIGNATURE_VALID;
     }
 
-    /// Marque ce code comme approuvé (CODE_FLAG_TRUSTED).
+    /// Marks this code as approved (CODE_FLAG_TRUSTED).
     pub fn mark_trusted(&mut self) {
         self.flags |= CODE_FLAG_TRUSTED;
     }
 
-    /// Vrai si la signature est marquée valide.
+    /// True if the signature is marked valid.
     #[inline]
     pub fn has_valid_signature(&self) -> bool {
         self.flags & CODE_FLAG_SIGNATURE_VALID != 0
     }
 
-    /// Vrai si ce code peut s'exécuter en Ring 0 (noyau).
+    /// True if this code can execute in Ring 0 (kernel).
     #[inline]
     pub fn is_privileged(&self) -> bool {
         self.flags & CODE_FLAG_PRIVILEGED != 0
@@ -409,11 +409,11 @@ impl fmt::Debug for CodeDescriptor {
     }
 }
 
-// ── Fonctions utilitaires ELF ──────────────────────────────────────────────────
+// ── ELF utility functions ──────────────────────────────────────────────────────
 
-/// Valide les headers ELF minimaux d'un buffer.
+/// Validates the minimal ELF headers of a buffer.
 ///
-/// Retourne `CodeValidationResult::Valid` si OK, sinon la raison du rejet.
+/// Returns `CodeValidationResult::Valid` if OK, otherwise the rejection reason.
 pub fn validate_elf_header(data: &[u8]) -> CodeValidationResult {
     if data.len() < 64 {
         return CodeValidationResult::BadElfMagic;
@@ -431,10 +431,10 @@ pub fn validate_elf_header(data: &[u8]) -> CodeValidationResult {
     CodeValidationResult::Valid
 }
 
-/// Vérifie que `data` est un ELF valide et correspond au `blob_id`.
+/// Verifies that `data` is a valid ELF and matches `blob_id`.
 ///
-/// Utilisé par l'object_loader avant mapping mémoire.
-/// SEC-04 : données non loguées.
+/// Used by object_loader before memory mapping.
+/// SEC-04: data is not logged.
 pub fn code_is_valid(data: &[u8], blob_id: &BlobId) -> bool {
     if validate_elf_header(data) != CodeValidationResult::Valid {
         return false;
@@ -445,7 +445,7 @@ pub fn code_is_valid(data: &[u8], blob_id: &BlobId) -> bool {
 
 // ── CodeStats ──────────────────────────────────────────────────────────────────
 
-/// Statistiques agrégées des objets Code.
+/// Aggregated statistics for Code objects.
 #[derive(Default, Debug)]
 pub struct CodeStats {
     pub total: u64,

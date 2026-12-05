@@ -1,10 +1,10 @@
-//! Clé de volume ExoFS — chiffrement de la hiérarchie de fichiers.
+//! ExoFS Volume Key — encryption of the file hierarchy.
 //!
-//! Chaque volume possède sa propre `VolumeKey` dérivée de la `MasterKey`.
-//! Elle est utilisée pour dériver les clés d'objets individuels.
-//! En transit, elle est encapsulée dans une `WrappedVolumeKey`.
+//! Each volume has its own `VolumeKey` derived from the `MasterKey`.
+//! It is used to derive individual object keys.
+//! In transit, it is wrapped in a `WrappedVolumeKey`.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::entropy::ENTROPY_POOL;
 use super::key_derivation::KeyDerivation;
@@ -14,21 +14,21 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Magic d'identification des enveloppes de clé de volume.
+/// Identification magic for volume key wrappers.
 pub const VOLUME_KEY_MAGIC: u32 = 0xEF_56_4B_59; // "EFVKY"
-/// Taille d'une clé de volume en octets.
+/// Volume key size in bytes.
 pub const VOLUME_KEY_LEN: usize = 32;
-/// Taille sérialisée d'une `WrappedVolumeKey`.
+/// Serialized size of a `WrappedVolumeKey`.
 pub const WRAPPED_VK_SIZE: usize = 4 + 8 + 32 + 24 + 32 + 16; // magic+vol_id+salt+nonce+ct+tag
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant de volume.
+/// Volume identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VolumeId(pub u64);
 
@@ -38,11 +38,11 @@ impl VolumeId {
     }
 }
 
-/// Clé de volume (zeroize on drop).
+/// Volume key (zeroize on drop).
 pub struct VolumeKey {
-    /// Matériel de clé.
+    /// Key material.
     key: [u8; VOLUME_KEY_LEN],
-    /// Identifiant du volume associé.
+    /// Identifier of the associated volume.
     volume_id: VolumeId,
 }
 
@@ -62,25 +62,25 @@ impl Drop for VolumeKey {
     }
 }
 
-/// Clé de volume encapsulée.
+/// Wrapped volume key.
 #[derive(Debug, Clone)]
 pub struct WrappedVolumeKey {
-    /// Magic d'identification.
+    /// Identification magic.
     pub magic: u32,
-    /// ID du volume.
+    /// Volume ID.
     pub volume_id: VolumeId,
-    /// Sel de dérivation du KEK.
+    /// KEK derivation salt.
     pub salt: [u8; 32],
-    /// Nonce XChaCha20 (192 bits), aléatoire par wrap.
+    /// XChaCha20 nonce (192 bits), random per wrap.
     pub nonce: [u8; 24],
-    /// Texte chiffré par XChaCha20-Poly1305 (AEAD).
+    /// Ciphertext encrypted with XChaCha20-Poly1305 (AEAD).
     pub ct: [u8; VOLUME_KEY_LEN],
-    /// Tag d'authentification AEAD (128 bits).
+    /// AEAD authentication tag (128 bits).
     pub tag: [u8; 16],
 }
 
 impl WrappedVolumeKey {
-    /// Sérialise en tableau d'octets plat.
+    /// Serializes to a flat byte array.
     pub fn to_bytes(&self) -> [u8; WRAPPED_VK_SIZE] {
         let mut out = [0u8; WRAPPED_VK_SIZE];
         out[..4].copy_from_slice(&self.magic.to_le_bytes());
@@ -92,7 +92,7 @@ impl WrappedVolumeKey {
         out
     }
 
-    /// Désérialise depuis des octets bruts.
+    /// Deserializes from raw bytes.
     pub fn from_bytes(bytes: &[u8; WRAPPED_VK_SIZE]) -> ExofsResult<Self> {
         let magic = u32::from_le_bytes(
             bytes[..4]
@@ -127,9 +127,9 @@ impl WrappedVolumeKey {
 }
 
 impl VolumeKey {
-    // ── Constructeurs ─────────────────────────────────────────────────────────
+    // ── Constructors ──────────────────────────────────────────────────────────
 
-    /// Génère une nouvelle clé de volume aléatoire.
+    /// Generates a new random volume key.
     pub fn generate(volume_id: VolumeId) -> ExofsResult<Self> {
         let raw = ENTROPY_POOL.random_bytes(VOLUME_KEY_LEN)?;
         let mut key = [0u8; VOLUME_KEY_LEN];
@@ -137,7 +137,7 @@ impl VolumeKey {
         Ok(Self { key, volume_id })
     }
 
-    /// Dérive depuis une clé maître et un identifiant de volume.
+    /// Derives from a master key and a volume identifier.
     pub fn derive_from_master(master: &MasterKey, volume_id: VolumeId) -> ExofsResult<Self> {
         let raw = master.derive_volume_key(volume_id.0)?;
         Ok(Self {
@@ -146,7 +146,7 @@ impl VolumeKey {
         })
     }
 
-    /// Construit depuis des bytes bruts (import).
+    /// Builds from raw bytes (import).
     pub fn from_bytes(bytes: [u8; VOLUME_KEY_LEN], volume_id: VolumeId) -> Self {
         Self {
             key: bytes,
@@ -154,7 +154,7 @@ impl VolumeKey {
         }
     }
 
-    // ── Accesseurs ────────────────────────────────────────────────────────────
+    // ── Accessors ─────────────────────────────────────────────────────────────
 
     pub fn volume_id(&self) -> VolumeId {
         self.volume_id
@@ -163,15 +163,15 @@ impl VolumeKey {
         &self.key
     }
 
-    // ── Dérivation objet ──────────────────────────────────────────────────────
+    // ── Object derivation ─────────────────────────────────────────────────────
 
-    /// Dérive la clé d'un blob depuis cette clé de volume.
+    /// Derives a blob key from this volume key.
     pub fn derive_object_key(&self, blob_id: u64) -> ExofsResult<[u8; 32]> {
         let dk = KeyDerivation::derive_object_key(&self.key, blob_id)?;
         Ok(*dk.as_bytes())
     }
 
-    /// Dérive plusieurs clés d'objets en une passe.
+    /// Derives multiple object keys in one pass.
     ///
     /// OOM-02.
     pub fn derive_object_keys_batch(&self, blob_ids: &[u64]) -> ExofsResult<Vec<([u8; 32], u64)>> {
@@ -187,9 +187,9 @@ impl VolumeKey {
 
     // ── Wrapping ──────────────────────────────────────────────────────────────
 
-    /// Encapsule la clé de volume avec la clé maître.
+    /// Wraps the volume key with the master key.
     ///
-    /// La KEK est dérivée via HKDF depuis la clé maître.
+    /// The KEK is derived via HKDF from the master key.
     pub fn wrap(&self, master: &MasterKey) -> ExofsResult<WrappedVolumeKey> {
         let salt_raw = ENTROPY_POOL.random_bytes(32)?;
         let mut salt = [0u8; 32];
@@ -198,8 +198,8 @@ impl VolumeKey {
         let mut nonce = [0u8; 24];
         nonce.copy_from_slice(&nonce_raw);
 
-        // FIX-F7 : KEK = HKDF-BLAKE3(master_key, salt) ; chiffrement AEAD
-        // XChaCha20-Poly1305 (site crypto unique audité) — remplace XOR + HMAC.
+        // FIX-F7: KEK = HKDF-BLAKE3(master_key, salt); AEAD encryption
+        // XChaCha20-Poly1305 (single audited crypto site) — replaces XOR + HMAC.
         let kek_dk = KeyDerivation::derive_key(master.raw_bytes(), &salt, b"exofs-wrap-vk")?;
         let key = XChaCha20Key(*kek_dk.as_bytes());
         let aad = vk_aad(VOLUME_KEY_MAGIC, self.volume_id);
@@ -219,7 +219,7 @@ impl VolumeKey {
         })
     }
 
-    /// Déencapsule une clé de volume avec la clé maître.
+    /// Unwraps a volume key with the master key.
     pub fn unwrap(wrapped: &WrappedVolumeKey, master: &MasterKey) -> ExofsResult<Self> {
         if wrapped.magic != VOLUME_KEY_MAGIC {
             return Err(ExofsError::InvalidMagic);
@@ -252,8 +252,8 @@ impl VolumeKey {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// AAD du wrap : magic (4) || volume_id (8). Lie les métadonnées publiques au
-/// chiffré (empêche le rejeu/échange d'enveloppes).
+/// Wrap AAD: magic (4) || volume_id (8). Binds public metadata to
+/// ciphertext (prevents replay/swapping of wrappers).
 fn vk_aad(magic: u32, vid: VolumeId) -> [u8; 12] {
     let mut aad = [0u8; 12];
     aad[..4].copy_from_slice(&magic.to_le_bytes());
@@ -261,9 +261,9 @@ fn vk_aad(magic: u32, vid: VolumeId) -> [u8; 12] {
     aad
 }
 
-// FIX-F7 : SHA-256 + HMAC bespoke supprimés — le wrap utilise désormais l'AEAD
-// XChaCha20-Poly1305 du site crypto unique (security::crypto). Plus aucune
-// primitive cryptographique réimplémentée à la main dans ce module.
+// FIX-F7: bespoke SHA-256 + HMAC removed — wrapping now uses AEAD
+// XChaCha20-Poly1305 from the single crypto site (security::crypto). No
+// handwritten cryptographic primitive remains in this module.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -375,25 +375,25 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Cache de clés d'objets (LRU simple)
+// Object key cache (simple LRU)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée dans le cache de clés d'objets.
+/// Entry in the object key cache.
 struct CacheEntry {
     blob_id: u64,
     key: [u8; 32],
 }
 
-/// Cache LRU compact de clés d'objets.
+/// Compact LRU cache of object keys.
 ///
-/// Évite de recalculer `derive_object_key` à chaque accès.
+/// Avoids recomputing `derive_object_key` on every access.
 pub struct ObjectKeyCache {
     entries: Vec<CacheEntry>,
     capacity: usize,
 }
 
 impl ObjectKeyCache {
-    /// Crée un cache de capacité `cap` (0 = cache désactivé).
+    /// Creates a cache of capacity `cap` (0 = cache disabled).
     pub fn new(cap: usize) -> ExofsResult<Self> {
         let mut v: Vec<CacheEntry> = Vec::new();
         if cap > 0 {
@@ -405,19 +405,19 @@ impl ObjectKeyCache {
         })
     }
 
-    /// Cherche une clé en cache ou la dérive et la met en cache.
+    /// Looks up a key in the cache or derives and caches it.
     pub fn get_or_derive(&mut self, vk: &VolumeKey, blob_id: u64) -> ExofsResult<[u8; 32]> {
-        // Recherche linéaire (petite capacité).
+        // Linear search (small capacity).
         for e in &self.entries {
             if e.blob_id == blob_id {
                 return Ok(e.key);
             }
         }
-        // Dérivation.
+        // Derivation.
         let key = vk.derive_object_key(blob_id)?;
         if self.capacity > 0 {
             if self.entries.len() >= self.capacity {
-                // Éviction LRU : retire le premier.
+                // LRU eviction: remove the first entry.
                 self.entries.remove(0);
             }
             self.entries.push(CacheEntry { blob_id, key });
@@ -425,22 +425,22 @@ impl ObjectKeyCache {
         Ok(key)
     }
 
-    /// Invalide une entrée du cache.
+    /// Invalidates a cache entry.
     pub fn invalidate(&mut self, blob_id: u64) {
         self.entries.retain(|e| e.blob_id != blob_id);
     }
 
-    /// Vide entièrement le cache.
+    /// Clears the entire cache.
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    /// Retourne le nombre d'entrées actuellement en cache.
+    /// Returns the number of entries currently cached.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Retourne `true` si le cache est vide.
+    /// Returns `true` if the cache is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -463,7 +463,7 @@ mod cache_tests {
         let vk = ok(VolumeKey::generate(VolumeId(1)));
         let mut c = ok(ObjectKeyCache::new(4));
         let k1 = ok(c.get_or_derive(&vk, 10));
-        let k2 = ok(c.get_or_derive(&vk, 10)); // depuis cache
+        let k2 = ok(c.get_or_derive(&vk, 10)); // from cache
         assert_eq!(k1, k2);
         assert_eq!(c.len(), 1);
     }
@@ -474,7 +474,7 @@ mod cache_tests {
         let mut c = ok(ObjectKeyCache::new(2));
         ok(c.get_or_derive(&vk, 1));
         ok(c.get_or_derive(&vk, 2));
-        ok(c.get_or_derive(&vk, 3)); // éviction de 1
+        ok(c.get_or_derive(&vk, 3)); // evicts 1
         assert_eq!(c.len(), 2);
     }
 
@@ -502,6 +502,6 @@ mod cache_tests {
         let vk = ok(VolumeKey::generate(VolumeId(1)));
         let mut c = ok(ObjectKeyCache::new(0));
         ok(c.get_or_derive(&vk, 1));
-        assert!(c.is_empty()); // pas de mise en cache
+        assert!(c.is_empty()); // no caching
     }
 }

@@ -1,16 +1,16 @@
 // kernel/src/fs/exofs/storage/checksum_reader.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Lecture et vérification de checksum Blake3 — ExoFS
+// Blake3 Checksum Reading and Verification — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// ChecksumReader lit un buffer trame `data || ChecksumTag`, vérifie l'intégrité
-// via Blake3 et expose la tranche de données nette si le hash est valide.
+// ChecksumReader reads a framed buffer `data || ChecksumTag`, verifies integrity
+// via Blake3, and exposes the clean data slice if the hash is valid.
 //
-// Règles ExoFS :
-// - HDR-03  : magic + checksum vérifiés AVANT tout accès au payload.
-// - HASH-02 : la vérification porte sur les données BRUTES (non compressées).
+// ExoFS rules:
+// - HDR-03  : magic + checksum verified BEFORE any payload access.
+// - HASH-02 : verification covers RAW (uncompressed) data.
 
 use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -20,18 +20,18 @@ use crate::fs::exofs::storage::checksum_writer::{
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VerifyResult — résultat de la vérification
+// VerifyResult — verification result
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
 pub struct VerifyResult {
-    /// Données brutes vérifiées.
+    /// Verified raw data.
     pub data: Vec<u8>,
-    /// Hash Blake3 extrait de la balise.
+    /// Blake3 hash extracted from the tag.
     pub stored_hash: [u8; 32],
-    /// Hash recalculé sur les données.
+    /// Recomputed hash over the data.
     pub computed_hash: [u8; 32],
-    /// Nombre d'octets de données (hors balise).
+    /// Number of data bytes (excluding tag).
     pub data_bytes: u64,
 }
 
@@ -45,21 +45,21 @@ impl VerifyResult {
 // ChecksumReader
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lit et vérifie un buffer trame `data || ChecksumTag`.
+/// Reads and verifies a framed buffer `data || ChecksumTag`.
 ///
-/// HDR-03 : avant tout accès au payload, `magic` et `hash` sont validés.
+/// HDR-03: before any payload access, `magic` and `hash` are validated.
 pub struct ChecksumReader<'a> {
     framed: &'a [u8],
 }
 
 impl<'a> ChecksumReader<'a> {
-    /// Crée un lecteur sur un buffer trame.
-    /// HDR-03 : le magic est immédiatement vérifié.
+    /// Creates a reader over a framed buffer.
+    /// HDR-03: magic is verified immediately.
     pub fn new(framed: &'a [u8]) -> ExofsResult<Self> {
         if framed.len() < CHECKSUM_TAG_LEN {
             return Err(ExofsError::InvalidSize);
         }
-        // HDR-03 : lire le magic AVANT de toucher aux données.
+        // HDR-03: read magic BEFORE touching data.
         let tag_start = framed.len() - CHECKSUM_TAG_LEN;
         let magic = u32::from_le_bytes([
             framed[tag_start],
@@ -73,13 +73,13 @@ impl<'a> ChecksumReader<'a> {
         Ok(Self { framed })
     }
 
-    // ── Accès aux données vérifiées ──────────────────────────────────────────
+    // ── Verified data access ─────────────────────────────────────────────────
 
-    /// Slice sur les données (sans balise).
-    /// Renvoie une erreur si le checksum ne correspond pas.
+    /// Slice over the data (excluding tag).
+    /// Returns an error if the checksum does not match.
     ///
-    /// # Règle HDR-03 : cette fonction vérifie d'abord le hash avant de
-    /// retourner la slice de données.
+    /// # Rule HDR-03: this function verifies the hash first before
+    /// returning the data slice.
     pub fn data_verified(&self) -> ExofsResult<&[u8]> {
         let (data, tag) = split_framed(self.framed)?;
         let computed = blake3_hash(data);
@@ -89,7 +89,7 @@ impl<'a> ChecksumReader<'a> {
         Ok(data)
     }
 
-    /// Retourne un VerifyResult complet.
+    /// Returns a full VerifyResult.
     pub fn verify(&self) -> ExofsResult<VerifyResult> {
         let (data_slice, tag) = split_framed(self.framed)?;
         let computed = blake3_hash(data_slice);
@@ -107,14 +107,14 @@ impl<'a> ChecksumReader<'a> {
         })
     }
 
-    /// Slice sur les données SANS vérifier le checksum.
-    /// À utiliser uniquement si on a déjà appelé `data_verified()`.
+    /// Slice over the data WITHOUT verifying the checksum.
+    /// Use only if `data_verified()` has already been called.
     pub fn data_unchecked(&self) -> &[u8] {
         let tag_start = self.framed.len() - CHECKSUM_TAG_LEN;
         &self.framed[..tag_start]
     }
 
-    /// Extrait la balise.
+    /// Extracts the tag.
     pub fn tag(&self) -> ExofsResult<ChecksumTag> {
         let tag_start = self.framed.len() - CHECKSUM_TAG_LEN;
         ChecksumTag::from_bytes(&self.framed[tag_start..])
@@ -129,13 +129,13 @@ impl<'a> ChecksumReader<'a> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChecksumStreamVerifier — vérification sur un flux de chunks
+// ChecksumStreamVerifier — verification over a chunk stream
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie un flux de chunks par rapport à un hash Blake3 attendu.
+/// Verifies a stream of chunks against an expected Blake3 hash.
 ///
-/// Utile pour vérifier une lecture en plusieurs passes sans assembler le
-/// buffer complet en mémoire.
+/// Useful for verifying a multi-pass read without assembling the
+/// full buffer in memory.
 pub struct ChecksumStreamVerifier {
     accumulator: Vec<u8>,
     expected: [u8; 32],
@@ -151,7 +151,7 @@ impl ChecksumStreamVerifier {
         }
     }
 
-    /// Ajoute un chunk de données au flux.
+    /// Appends a data chunk to the stream.
     pub fn feed(&mut self, data: &[u8]) -> ExofsResult<()> {
         if self.finalized {
             return Err(ExofsError::InvalidState);
@@ -163,8 +163,8 @@ impl ChecksumStreamVerifier {
         Ok(())
     }
 
-    /// Finalise la vérification.
-    /// Renvoie `true` si le hash recalculé correspond à `expected`.
+    /// Finalizes verification.
+    /// Returns `true` if the recomputed hash matches `expected`.
     pub fn finalize(&mut self) -> ExofsResult<bool> {
         if self.finalized {
             return Err(ExofsError::InvalidState);
@@ -186,13 +186,13 @@ impl ChecksumStreamVerifier {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonctions utilitaires (ré-exportées pour la commodité)
+// Utility functions (re-exported for convenience)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lit un buffer trame et renvoie seulement les données si valides.
+/// Reads a framed buffer and returns only the data if valid.
 ///
-/// Combine `ChecksumReader::new()` + `data_verified()`.
-/// HDR-03 : magic puis hash vérifiés avant de retourner.
+/// Combines `ChecksumReader::new()` + `data_verified()`.
+/// HDR-03: magic then hash verified before returning.
 pub fn read_and_verify(framed: &[u8]) -> ExofsResult<Vec<u8>> {
     let reader = ChecksumReader::new(framed)?;
     let data = reader.data_verified()?;
@@ -203,7 +203,7 @@ pub fn read_and_verify(framed: &[u8]) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Vérifie un buffer trame : retourne `true` si intact, `false` si corrompu.
+/// Verifies a framed buffer: returns `true` if intact, `false` if corrupted.
 pub fn is_integrity_ok(framed: &[u8]) -> bool {
     match ChecksumReader::new(framed) {
         Ok(reader) => reader.data_verified().is_ok(),
@@ -211,19 +211,19 @@ pub fn is_integrity_ok(framed: &[u8]) -> bool {
     }
 }
 
-/// Extrait le hash stocké dans une trame sans vérifier les données.
+/// Extracts the hash stored in a frame without verifying data.
 pub fn extract_hash(framed: &[u8]) -> ExofsResult<[u8; 32]> {
     let reader = ChecksumReader::new(framed)?;
     let tag = reader.tag()?;
     Ok(tag.hash)
 }
 
-/// Vérifie qu'un `data` brut correspond à un `stored_hash` connu.
+/// Verifies that raw `data` matches a known `stored_hash`.
 pub fn verify_raw(data: &[u8], stored_hash: &[u8; 32]) -> bool {
     verify_checksum(data, stored_hash)
 }
 
-/// Vérifie que les deux tranches ont le même Blake3.
+/// Verifies that both slices have the same Blake3 hash.
 pub fn hashes_match(a: &[u8], b: &[u8]) -> bool {
     blake3_hash(a) == blake3_hash(b)
 }
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn test_reader_corrupted_magic() {
         let mut framed = make_framed(b"hello");
-        // Corrompre le magic.
+        // Corrupt the magic.
         let tag_pos = framed.len() - CHECKSUM_TAG_LEN;
         framed[tag_pos] ^= 0xFF;
         assert!(ChecksumReader::new(&framed).is_err());
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn test_reader_corrupted_data() {
         let mut framed = make_framed(b"hello world");
-        framed[0] ^= 0x01; // Corruption dans le payload.
+        framed[0] ^= 0x01; // Corruption in the payload.
         let reader = ChecksumReader::new(&framed).test_unwrap();
         assert!(reader.data_verified().is_err());
     }
@@ -308,7 +308,7 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChecksumValidationReport — rapport de validation multi-blocs
+// ChecksumValidationReport — multi-block validation report
 // ─────────────────────────────────────────────────────────────────────────────
 use crate::fs::exofs::core::DiskOffset;
 
@@ -378,10 +378,10 @@ impl ChecksumValidationReport {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BatchFrameVerifier — vérifie un lot de trames en une passe
+// BatchFrameVerifier — verifies a batch of frames in one pass
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie un lot de buffers tramés `(offset, framed_data)`.
+/// Verifies a batch of framed buffers `(offset, framed_data)`.
 pub struct BatchFrameVerifier;
 
 impl BatchFrameVerifier {
@@ -408,18 +408,18 @@ impl BatchFrameVerifier {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ReaderMode — mode de lecture strict vs permissif
+// ReaderMode — strict vs permissive read mode
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VerifyMode {
-    /// Erreur si checksum invalide.
+    /// Error if checksum is invalid.
     Strict,
-    /// Retourne les données même si checksum invalide (mode forensique).
+    /// Returns data even if checksum is invalid (forensic mode).
     Permissive,
 }
 
-/// Lit et retourne les données selon le mode de vérification.
+/// Reads and returns data according to the verification mode.
 pub fn read_with_mode(framed: &[u8], mode: VerifyMode) -> ExofsResult<(Vec<u8>, bool)> {
     if framed.len() < CHECKSUM_TAG_LEN {
         return Err(ExofsError::InvalidSize);
@@ -455,7 +455,7 @@ pub fn read_with_mode(framed: &[u8], mode: VerifyMode) -> ExofsResult<(Vec<u8>, 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

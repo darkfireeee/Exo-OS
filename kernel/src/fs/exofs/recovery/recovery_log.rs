@@ -1,76 +1,76 @@
-//! recovery_log.rs — Journal circulaire des événements de récupération ExoFS (no_std).
+//! recovery_log.rs — Circular event log for ExoFS recovery (no_std).
 //!
-//! Implémente un anneau lock-free de `RECOVERY_LOG_CAPACITY` entrées à accès
-//! atomique. Aucune allocation dynamique : toutes les entrées sont stockées dans
-//! un tableau statique de taille fixe.
+//! Implements a lock-free ring buffer of `RECOVERY_LOG_CAPACITY` entries with
+//! atomic access. No dynamic allocation: all entries are stored in a
+//! fixed-size static array.
 //!
-//! # Règles spec appliquées
-//! - **OOM-02** : aucune allocation heap ; ring buffer statique.
-//! - **ARITH-02** : `checked_add` / `wrapping_add` pour les index.
-//! - **ONDISK-03** : pas d'`AtomicU64` dans les structs `repr(C)`.
+//! # Applied spec rules
+//! - **OOM-02**: no heap allocation; static ring buffer.
+//! - **ARITH-02**: `checked_add` / `wrapping_add` for indices.
+//! - **ONDISK-03**: no `AtomicU64` in `repr(C)` structs.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Capacité du buffer circulaire (puissance de 2 pour masque rapide).
+/// Capacity of the circular buffer (power of 2 for fast masking).
 pub const RECOVERY_LOG_CAPACITY: usize = 2048;
 const CAPACITY_MASK: usize = RECOVERY_LOG_CAPACITY - 1;
 
-// Vérification statique que la capacité est bien une puissance de 2.
+// Static check that capacity is a power of 2.
 const _: () = assert!(
     RECOVERY_LOG_CAPACITY.is_power_of_two(),
     "RECOVERY_LOG_CAPACITY doit être une puissance de 2"
 );
 
-// ── Singleton global ──────────────────────────────────────────────────────────
+// ── Global singleton ─────────────────────────────────────────────────────────
 
-/// Journal global de récupération, initialisé statiquement.
+/// Global recovery log, statically initialized.
 pub static RECOVERY_LOG: RecoveryLog = RecoveryLog::new_const();
 
-// ── Catégories d'événements ───────────────────────────────────────────────────
+// ── Event categories ─────────────────────────────────────────────────────────
 
-/// Catégorie principale d'un événement de récupération.
+/// Primary category of a recovery event.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryLogCategory {
-    /// Démarrage de la séquence de boot recovery.
+    /// Start of the boot recovery sequence.
     BootStart = 0x01,
-    /// Sélection du meilleur slot A/B/C.
+    /// Selection of the best A/B/C slot.
     SlotSelected = 0x02,
-    /// Début du replay d'epoch.
+    /// Start of epoch replay.
     ReplayStart = 0x03,
-    /// Fin du replay d'epoch.
+    /// End of epoch replay.
     ReplayDone = 0x04,
-    /// Séquence de boot recovery terminée.
+    /// Boot recovery sequence finished.
     BootDone = 0x05,
-    /// Lancement d'un fsck.
+    /// Fsck started.
     FsckStarted = 0x06,
-    /// Fin d'un fsck (succès ou partiel).
+    /// Fsck finished (complete or partial).
     FsckDone = 0x07,
-    /// Une action de réparation a été appliquée.
+    /// A repair action was applied.
     RepairApplied = 0x08,
-    /// Début d'une phase fsck numérotée.
+    /// Start of a numbered fsck phase.
     PhaseStart = 0x09,
-    /// Fin d'une phase fsck numérotée.
+    /// End of a numbered fsck phase.
     PhaseDone = 0x0A,
-    /// Checkpoint enregistré.
+    /// Checkpoint saved.
     CheckpointSaved = 0x0B,
-    /// Erreur détectée (non fatale).
+    /// Error detected (non-fatal).
     ErrorDetected = 0x0C,
-    /// Avertissement (état dégradé mais récupérable).
+    /// Warning (degraded state, but recoverable).
     Warning = 0x0D,
-    /// Entrée d'audit externe intégrée.
+    /// External audit entry integrated.
     AuditIntegration = 0x0E,
-    /// Catégorie personnalisée / extension future.
+    /// Custom category / future extension.
     Custom = 0xFF,
 }
 
 impl RecoveryLogCategory {
-    /// Convertit un octet raw en catégorie connue (fallback = `Custom`).
+    /// Converts a raw byte into a known category (fallback = `Custom`).
     pub fn from_u8(v: u8) -> Self {
         match v {
             0x01 => Self::BootStart,
@@ -91,42 +91,42 @@ impl RecoveryLogCategory {
         }
     }
 
-    /// Retourne `true` si la catégorie indique une anomalie.
+    /// Returns `true` if the category indicates an anomaly.
     #[inline]
     pub fn is_error(&self) -> bool {
         matches!(self, Self::ErrorDetected)
     }
 
-    /// Retourne `true` si la catégorie indique un avertissement ou une erreur.
+    /// Returns `true` if the category indicates a warning or error.
     #[inline]
     pub fn is_notable(&self) -> bool {
         matches!(self, Self::ErrorDetected | Self::Warning)
     }
 }
 
-// ── Entrée de journal ─────────────────────────────────────────────────────────
+// ── Log entry ────────────────────────────────────────────────────────────────
 
-/// Une entrée immuable dans le journal circulaire.
+/// An immutable entry in the circular log.
 ///
-/// Taille fixe : 32 octets (pas de `repr(C)` on-disk — usage runtime uniquement).
+/// Fixed size: 32 bytes (not on-disk `repr(C)` — runtime use only).
 #[derive(Clone, Copy, Debug)]
 pub struct RecoveryLogEntry {
-    /// Horodatage TSC (CPU ticks) de l'événement.
+    /// TSC timestamp (CPU ticks) of the event.
     pub tick: u64,
-    /// Catégorie de l'événement.
+    /// Event category.
     pub category: RecoveryLogCategory,
-    /// Sous-code numérique (interprétation dépend de `category`).
+    /// Numeric sub-code (interpretation depends on `category`).
     pub code: u8,
-    /// Rembourrage explicite pour alignement.
+    /// Explicit padding for alignment.
     pub _pad: [u8; 6],
-    /// Donnée u64 associée (slot_id, epoch_id, count, etc.).
+    /// Associated u64 payload (slot_id, epoch_id, count, etc.).
     pub data: u64,
-    /// Données optionnelles complémentaires (ex. blob_id partiel).
+    /// Optional extra data (e.g. partial blob_id).
     pub extra: [u8; 8],
 }
 
 impl RecoveryLogEntry {
-    /// Entrée nulle (valeur d'initialisation dans le ring buffer).
+    /// Zeroed entry (initialization value in the ring buffer).
     pub const fn zeroed() -> Self {
         Self {
             tick: 0,
@@ -138,7 +138,7 @@ impl RecoveryLogEntry {
         }
     }
 
-    /// Construit une entrée simple sans données extra.
+    /// Builds a simple entry without extra data.
     pub fn new(tick: u64, category: RecoveryLogCategory, data: u64) -> Self {
         Self {
             tick,
@@ -150,7 +150,7 @@ impl RecoveryLogEntry {
         }
     }
 
-    /// Construit une entrée avec sous-code et extra.
+    /// Builds an entry with sub-code and extra data.
     pub fn with_extra(
         tick: u64,
         category: RecoveryLogCategory,
@@ -169,9 +169,9 @@ impl RecoveryLogEntry {
     }
 }
 
-// ── Slot de ring buffer (UnsafeCell pour mutation statique) ──────────────────
+// ── Ring buffer slot (UnsafeCell for static mutation) ────────────────────────
 
-/// Cellule unitaire du ring buffer.
+/// Single cell of the ring buffer.
 struct LogSlot(core::cell::UnsafeCell<RecoveryLogEntry>);
 
 impl LogSlot {
@@ -179,47 +179,47 @@ impl LogSlot {
         Self(core::cell::UnsafeCell::new(RecoveryLogEntry::zeroed()))
     }
 
-    /// Écriture atomique (le séquencement est assuré par `head` fetch_add).
+    /// Atomic write (sequencing is ensured by `head` fetch_add).
     ///
     /// # Safety
-    /// L'appelant doit avoir réservé le slot via `head.fetch_add`.
+    /// Caller must have reserved the slot via `head.fetch_add`.
     unsafe fn write(&self, entry: RecoveryLogEntry) {
         self.0.get().write(entry);
     }
 
-    /// Lecture diagnostique (pas de garantie de cohérence totale en SMP).
+    /// Diagnostic read (no full SMP consistency guarantee).
     unsafe fn read(&self) -> RecoveryLogEntry {
         self.0.get().read()
     }
 }
 
-// SAFETY: accès contrôlé par l'index atomique `head` (séquence monotone).
+// SAFETY: access controlled by the atomic index `head` (monotonic sequence).
 unsafe impl Sync for LogSlot {}
 
-// ── Structure principale ──────────────────────────────────────────────────────
+// ── Main structure ───────────────────────────────────────────────────────────
 
-/// Journal circulaire lock-free des événements de récupération.
+/// Lock-free circular log of recovery events.
 ///
-/// - Capacité fixe : `RECOVERY_LOG_CAPACITY` entrées.
-/// - Écriture lock-free via `head.fetch_add`.
-/// - Lecture diagnostique sans verrouillage.
+/// - Fixed capacity: `RECOVERY_LOG_CAPACITY` entries.
+/// - Lock-free write via `head.fetch_add`.
+/// - Lock-free diagnostic read.
 pub struct RecoveryLog {
-    /// Tableau statique de slots.
+    /// Static slot array.
     ring: [LogSlot; RECOVERY_LOG_CAPACITY],
-    /// Index d'écriture qui avance monotoniquement.
+    /// Monotonically advancing write index.
     head: AtomicU64,
-    /// Compteur total d'entrées écrites (saturations incluses).
+    /// Total number of entries written (wraps included).
     total: AtomicU64,
-    /// Compteur d'entrées de catégorie `ErrorDetected`.
+    /// Count of `ErrorDetected` entries.
     error_count: AtomicUsize,
-    /// Compteur d'entrées notables (erreurs + avertissements).
+    /// Count of notable entries (errors + warnings).
     notable_count: AtomicUsize,
 }
 
 impl RecoveryLog {
-    /// Construit un journal vide (utilisable dans un `static`).
+    /// Builds an empty log (usable in a `static`).
     pub const fn new_const() -> Self {
-        // Initialise le tableau de slots à zéro.
+        // Zero-initialize the slot array.
         const SLOT: LogSlot = LogSlot::new();
         Self {
             ring: [SLOT; RECOVERY_LOG_CAPACITY],
@@ -230,17 +230,17 @@ impl RecoveryLog {
         }
     }
 
-    // ── Écriture ──────────────────────────────────────────────────────────────
+    // ── Write ────────────────────────────────────────────────────────────────
 
-    /// Écrit une entrée dans le journal circulaire.
+    /// Writes an entry into the circular log.
     ///
-    /// Thread-safe, lock-free. L'entrée la plus ancienne est écrasée si le
-    /// buffer est plein (comportement anneau).
+    /// Thread-safe, lock-free. The oldest entry is overwritten when the
+    /// buffer is full (ring behavior).
     pub fn push(&self, entry: RecoveryLogEntry) {
-        // Réserver un slot via l'index monotone.
+        // Reserve a slot via the monotonic index.
         let idx = self.head.fetch_add(1, Ordering::Relaxed) as usize & CAPACITY_MASK;
 
-        // SAFETY: idx est dans [0, CAPACITY_MASK] par masquage.
+        // SAFETY: idx is in [0, CAPACITY_MASK] due to masking.
         unsafe {
             self.ring[idx].write(entry);
         }
@@ -255,53 +255,53 @@ impl RecoveryLog {
         }
     }
 
-    /// Raccourci : enregistre un événement simple avec tick courant.
+    /// Shortcut: logs a simple event with the current tick.
     pub fn log(&self, category: RecoveryLogCategory, data: u64) {
         let tick = crate::arch::time::read_ticks();
         self.push(RecoveryLogEntry::new(tick, category, data));
     }
 
-    /// Raccourci : enregistre boot start.
+    /// Shortcut: logs boot start.
     pub fn log_boot_start(&self) {
         self.log(RecoveryLogCategory::BootStart, 0);
     }
 
-    /// Raccourci : enregistre boot done.
+    /// Shortcut: logs boot done.
     pub fn log_boot_done(&self) {
         self.log(RecoveryLogCategory::BootDone, 0);
     }
 
-    /// Raccourci : enregistre la sélection d'un slot.
+    /// Shortcut: logs slot selection.
     pub fn log_slot_selected(&self, slot_id: u8) {
         self.log(RecoveryLogCategory::SlotSelected, slot_id as u64);
     }
 
-    /// Raccourci : enregistre le début d'un replay.
+    /// Shortcut: logs replay start.
     pub fn log_replay_start(&self, epoch_id: u64) {
         self.log(RecoveryLogCategory::ReplayStart, epoch_id);
     }
 
-    /// Raccourci : enregistre la fin d'un replay.
+    /// Shortcut: logs replay completion.
     pub fn log_replay_done(&self, n_replayed: u32) {
         self.log(RecoveryLogCategory::ReplayDone, n_replayed as u64);
     }
 
-    /// Raccourci : enregistre le lancement d'un fsck.
+    /// Shortcut: logs fsck start.
     pub fn log_fsck_started(&self) {
         self.log(RecoveryLogCategory::FsckStarted, 0);
     }
 
-    /// Raccourci : enregistre la fin d'un fsck.
+    /// Shortcut: logs fsck completion.
     pub fn log_fsck_done(&self, total_errors: u32) {
         self.log(RecoveryLogCategory::FsckDone, total_errors as u64);
     }
 
-    /// Raccourci : enregistre le début d'une phase fsck.
+    /// Shortcut: logs the start of an fsck phase.
     pub fn log_phase_start(&self, phase: u8) {
         self.log(RecoveryLogCategory::PhaseStart, phase as u64);
     }
 
-    /// Raccourci : enregistre la fin d'une phase fsck.
+    /// Shortcut: logs the completion of an fsck phase.
     pub fn log_phase_done(&self, phase: u8, errors: u32) {
         let tick = crate::arch::time::read_ticks();
         let entry = RecoveryLogEntry::with_extra(
@@ -314,7 +314,7 @@ impl RecoveryLog {
         self.push(entry);
     }
 
-    /// Raccourci : enregistre une réparation appliquée.
+    /// Shortcut: logs an applied repair.
     pub fn log_repair_applied(&self, repair_code: u32, target_id: u64) {
         let tick = crate::arch::time::read_ticks();
         let entry =
@@ -326,7 +326,7 @@ impl RecoveryLog {
         self.push(entry);
     }
 
-    /// Raccourci : enregistre une erreur détectée.
+    /// Shortcut: logs a detected error.
     pub fn log_error(&self, error_code: u8, context: u64) {
         let tick = crate::arch::time::read_ticks();
         let entry = RecoveryLogEntry::with_extra(
@@ -339,7 +339,7 @@ impl RecoveryLog {
         self.push(entry);
     }
 
-    /// Raccourci : enregistre un avertissement.
+    /// Shortcut: logs a warning.
     pub fn log_warning(&self, code: u8, context: u64) {
         let tick = crate::arch::time::read_ticks();
         let entry =
@@ -347,52 +347,52 @@ impl RecoveryLog {
         self.push(entry);
     }
 
-    /// Raccourci : enregistre la sauvegarde d'un checkpoint.
+    /// Shortcut: logs saving a checkpoint.
     pub fn log_checkpoint_saved(&self, checkpoint_id: u64) {
         self.log(RecoveryLogCategory::CheckpointSaved, checkpoint_id);
     }
 
-    // ── Lecture ───────────────────────────────────────────────────────────────
+    // ── Read ─────────────────────────────────────────────────────────────────
 
-    /// Retourne le nombre total d'entrées écrites (peut dépasser la capacité).
+    /// Returns the total number of entries written (may exceed capacity).
     #[inline]
     pub fn total_written(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
     }
 
-    /// Retourne le nombre d'entrées actuellement dans le ring (≤ capacité).
+    /// Returns the number of entries currently in the ring (≤ capacity).
     #[inline]
     pub fn len(&self) -> usize {
         let t = self.total.load(Ordering::Relaxed) as usize;
         t.min(RECOVERY_LOG_CAPACITY)
     }
 
-    /// Retourne `true` si aucune entrée n'a été écrite.
+    /// Returns `true` if no entries have been written.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.total.load(Ordering::Relaxed) == 0
     }
 
-    /// Nombre d'entrées `ErrorDetected` enregistrées.
+    /// Number of recorded `ErrorDetected` entries.
     #[inline]
     pub fn error_count(&self) -> usize {
         self.error_count.load(Ordering::Relaxed)
     }
 
-    /// Nombre d'entrées notables (erreurs + avertissements).
+    /// Number of notable entries (errors + warnings).
     #[inline]
     pub fn notable_count(&self) -> usize {
         self.notable_count.load(Ordering::Relaxed)
     }
 
-    /// Lit les `n` entrées les plus récentes.
+    /// Reads the `n` most recent entries.
     ///
-    /// # Règle OOM-02
-    /// `try_reserve` avant chaque push dans le `Vec` résultat.
+    /// # Rule OOM-02
+    /// `try_reserve` before every push into the result `Vec`.
     ///
-    /// # Retourne
-    /// `Vec` d'entrées du plus ancien au plus récent parmi les `n` dernières.
-    /// Retourne `ExofsError::NoMemory` si l'allocation échoue.
+    /// # Returns
+    /// `Vec` of entries from oldest to newest among the last `n`.
+    /// Returns `ExofsError::NoMemory` if allocation fails.
     pub fn read_recent(&self, n: usize) -> ExofsResult<Vec<RecoveryLogEntry>> {
         let n = n.min(RECOVERY_LOG_CAPACITY);
         let total = self.total.load(Ordering::Relaxed) as usize;
@@ -404,9 +404,9 @@ impl RecoveryLog {
         let head = self.head.load(Ordering::Relaxed) as usize;
 
         for i in 0..n {
-            // Index du slot : on remonte depuis head - n + i.
+            // Slot index: walk backward from head - n + i.
             let slot_idx = head.wrapping_sub(n).wrapping_add(i) & CAPACITY_MASK;
-            // SAFETY: slot_idx est dans [0, CAPACITY_MASK].
+            // SAFETY: slot_idx is in [0, CAPACITY_MASK].
             let entry = unsafe { self.ring[slot_idx].read() };
             out.push(entry);
         }
@@ -414,16 +414,16 @@ impl RecoveryLog {
         Ok(out)
     }
 
-    /// Lit toutes les entrées présentes dans le ring (contiguïté pas garantie).
+    /// Reads all entries present in the ring (contiguity not guaranteed).
     ///
-    /// Retourne `ExofsError::NoMemory` si l'allocation échoue.
+    /// Returns `ExofsError::NoMemory` if allocation fails.
     pub fn read_all(&self) -> ExofsResult<Vec<RecoveryLogEntry>> {
         self.read_recent(RECOVERY_LOG_CAPACITY)
     }
 
-    /// Lit les entrées de la catégorie spécifiée parmi les `n` dernières.
+    /// Reads entries of the specified category among the last `n`.
     ///
-    /// Retourne `ExofsError::NoMemory` si l'allocation échoue.
+    /// Returns `ExofsError::NoMemory` if allocation fails.
     pub fn read_by_category(
         &self,
         category: RecoveryLogCategory,
@@ -440,9 +440,9 @@ impl RecoveryLog {
         Ok(filtered)
     }
 
-    /// Lit les `n` dernières entrées notables (erreurs + avertissements).
+    /// Reads the last `n` notable entries (errors + warnings).
     ///
-    /// Retourne `ExofsError::NoMemory` si l'allocation échoue.
+    /// Returns `ExofsError::NoMemory` if allocation fails.
     pub fn read_notable(&self, n: usize) -> ExofsResult<Vec<RecoveryLogEntry>> {
         let all = self.read_recent(n.min(RECOVERY_LOG_CAPACITY))?;
         let mut notable = Vec::new();
@@ -455,13 +455,13 @@ impl RecoveryLog {
         Ok(notable)
     }
 
-    // ── Remise à zéro ─────────────────────────────────────────────────────────
+    // ── Reset ────────────────────────────────────────────────────────────────
 
-    /// Remet le journal à zéro (efface les compteurs ; les données du ring
-    /// restent en mémoire mais ne seront plus accessibles via `read_recent`).
+    /// Resets the log to zero (clears counters; ring data remains in memory
+    /// but will no longer be accessible via `read_recent`).
     ///
     /// # Safety
-    /// Doit être appelé uniquement pendant une phase d'init exclusive.
+    /// Must only be called during an exclusive init phase.
     pub fn clear(&self) {
         self.head.store(0, Ordering::SeqCst);
         self.total.store(0, Ordering::SeqCst);
@@ -469,9 +469,9 @@ impl RecoveryLog {
         self.notable_count.store(0, Ordering::SeqCst);
     }
 
-    // ── Diagnostic ────────────────────────────────────────────────────────────
+    // ── Diagnostics ──────────────────────────────────────────────────────────
 
-    /// Retourne un snapshot diagnostique du journal.
+    /// Returns a diagnostic snapshot of the log.
     pub fn diagnostic(&self) -> RecoveryLogDiagnostic {
         RecoveryLogDiagnostic {
             capacity: RECOVERY_LOG_CAPACITY,
@@ -483,26 +483,26 @@ impl RecoveryLog {
     }
 }
 
-// ── Snapshot diagnostique ─────────────────────────────────────────────────────
+// ── Diagnostic snapshot ──────────────────────────────────────────────────────
 
-/// Vue diagnostique du journal de récupération.
+/// Diagnostic view of the recovery log.
 #[derive(Clone, Copy, Debug)]
 pub struct RecoveryLogDiagnostic {
-    /// Capacité maximale du ring buffer.
+    /// Maximum capacity of the ring buffer.
     pub capacity: usize,
-    /// Nombre total d'entrées écrites (peut dépasser `capacity`).
+    /// Total number of entries written (may exceed `capacity`).
     pub total_written: u64,
-    /// Nombre d'entrées actuellement accessibles dans le ring.
+    /// Number of entries currently accessible in the ring.
     pub current_len: usize,
-    /// Nombre d'entrées de catégorie `ErrorDetected`.
+    /// Number of `ErrorDetected` entries.
     pub error_count: usize,
-    /// Nombre d'entrées notables (erreurs + warnings).
+    /// Number of notable entries (errors + warnings).
     pub notable_count: usize,
 }
 
-// ── Compat : wrapper legacy log_event ─────────────────────────────────────────
+// ── Compat: legacy log_event wrapper ─────────────────────────────────────────
 
-/// Événements legacy utilisés par boot_recovery (compatibilité).
+/// Legacy events used by boot_recovery (compatibility).
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryEvent {
     BootStart,
@@ -519,7 +519,7 @@ pub enum RecoveryEvent {
 }
 
 impl RecoveryLog {
-    /// Compatibilité legacy : traduit `RecoveryEvent` en entrée structurée.
+    /// Legacy compatibility: translates `RecoveryEvent` into a structured entry.
     pub fn log_event(&self, event: RecoveryEvent) {
         match event {
             RecoveryEvent::BootStart => self.log_boot_start(),
@@ -537,7 +537,7 @@ impl RecoveryLog {
     }
 }
 
-// ── Tests unitaires (cfg(test)) ───────────────────────────────────────────────
+// ── Unit tests (cfg(test)) ───────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;

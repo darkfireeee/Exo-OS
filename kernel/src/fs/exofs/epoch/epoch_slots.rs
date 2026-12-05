@@ -1,18 +1,18 @@
 // kernel/src/fs/exofs/epoch/epoch_slots.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Gestion des 3 slots d'EpochRecord (A, B, C) sur disque
+// Management of the 3 on-disk EpochRecord slots (A, B, C)
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Structure disque :
+// Disk layout:
 //   Slot A : offset 4 KB  (EPOCH_SLOT_A)
 //   Slot B : offset 8 KB  (EPOCH_SLOT_B)
-//   Slot C : disk_size - 8 KB (EPOCH_SLOT_C dynamique)
+//   Slot C : disk_size - 8 MB (dynamic EPOCH_SLOT_C)
 //
-// Rotation anti-usure : on écrit toujours dans le slot le plus ancien.
-// Le slot C est le slot de secours en cas de corruption des deux premiers.
-// RÈGLE EPOCH-04 : les 3 slots valides = fichier sain ; 2/3 = récupérable.
+// Wear-leveling rotation: always writes to the oldest slot.
+// Slot C acts as a backup slot if the first two are corrupted.
+// RULE EPOCH-04: all 3 slots valid = healthy; 2/3 = recoverable.
 
 use core::fmt;
 
@@ -20,27 +20,27 @@ use crate::fs::exofs::core::{DiskOffset, EpochId, ExofsError, ExofsResult};
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 
 // =============================================================================
-// Offsets disque des slots — RÈGLE SLOT-01 : offsets FIXES et immuables
+// Slot disk offsets — RULE SLOT-01: FIXED and immutable offsets
 // =============================================================================
 
-/// Offset du Slot A : 4 KB depuis le début du volume.
+/// Offset of Slot A: 4 KB from volume start.
 pub const EPOCH_SLOT_A_OFFSET: u64 = 4 * 1024;
 
-/// Offset du Slot B : 8 KB depuis le début du volume.
+/// Offset of Slot B: 8 KB from volume start.
 pub const EPOCH_SLOT_B_OFFSET: u64 = 8 * 1024;
 
-/// Distance du Slot C depuis la FIN du volume : 8 MB.
+/// Distance of Slot C from the END of the volume: 8 MB.
 const EPOCH_SLOT_C_FROM_END: u64 = 8 * 1024 * 1024;
 
-/// Calcule l'offset du Slot C à partir de la taille du volume.
+/// Computes the offset of Slot C from the volume size.
 ///
-/// RÈGLE ARITH-02 : utilisation de checked_sub pour éviter l'underflow.
-/// RÈGLE SLOT-02 : le slot C est toujours dans la moitié supérieure du volume.
+/// RULE ARITH-02 : uses checked_sub to avoid underflow.
+/// RULE SLOT-02  : slot C is always in the upper half of the volume.
 pub fn epoch_slot_c_offset(disk_size: u64) -> ExofsResult<DiskOffset> {
     let offset = disk_size
         .checked_sub(EPOCH_SLOT_C_FROM_END)
         .ok_or(ExofsError::OffsetOverflow)?;
-    // Vérification de cohérence : le slot C doit être après le slot B.
+    // Consistency check: slot C must be after slot B.
     if offset <= EPOCH_SLOT_B_OFFSET {
         return Err(ExofsError::OffsetOverflow);
     }
@@ -48,28 +48,28 @@ pub fn epoch_slot_c_offset(disk_size: u64) -> ExofsResult<DiskOffset> {
 }
 
 // =============================================================================
-// EpochSlot — identifiant des 3 slots
+// EpochSlot — identifier for the 3 slots
 // =============================================================================
 
-/// Les 3 slots d'EpochRecord.
+/// The 3 EpochRecord slots.
 ///
-/// Chaque slot contient exactement 104 octets (un EpochRecord).
-/// Les 3 slots sont en rotation pour minimiser l'usure du SSD.
+/// Each slot holds exactly 104 bytes (one EpochRecord).
+/// The 3 slots rotate to minimize SSD wear.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum EpochSlot {
-    /// Slot A : offset fixe 4 KB.
+    /// Slot A: fixed offset 4 KB.
     A = 0,
-    /// Slot B : offset fixe 8 KB.
+    /// Slot B: fixed offset 8 KB.
     B = 1,
-    /// Slot C : offset variable (disk_size - 8 MB).
+    /// Slot C: variable offset (disk_size - 8 MB).
     C = 2,
 }
 
 impl EpochSlot {
-    /// Retourne l'offset disque du slot pour une taille de volume donnée.
+    /// Returns the disk offset of the slot for a given volume size.
     ///
-    /// RÈGLE ARITH-02 : checked_sub pour le slot C.
+    /// RULE ARITH-02: checked_sub for slot C.
     pub fn disk_offset(self, disk_size: DiskOffset) -> ExofsResult<DiskOffset> {
         match self {
             EpochSlot::A => Ok(DiskOffset(EPOCH_SLOT_A_OFFSET)),
@@ -78,7 +78,7 @@ impl EpochSlot {
         }
     }
 
-    /// Nom lisible du slot.
+    /// Human-readable slot name.
     pub fn name(self) -> &'static str {
         match self {
             EpochSlot::A => "SlotA",
@@ -87,12 +87,12 @@ impl EpochSlot {
         }
     }
 
-    /// Retourne les 3 slots sous forme de tableau (ordre A, B, C).
+    /// Returns the 3 slots as an array (order A, B, C).
     pub fn all() -> [EpochSlot; 3] {
         [EpochSlot::A, EpochSlot::B, EpochSlot::C]
     }
 
-    /// Index numérique du slot (0, 1, 2).
+    /// Numeric index of the slot (0, 1, 2).
     #[inline]
     pub fn index(self) -> usize {
         self as usize
@@ -106,32 +106,32 @@ impl fmt::Display for EpochSlot {
 }
 
 // =============================================================================
-// SlotState — état d'un slot après lecture disque
+// SlotState — state of a slot after disk read
 // =============================================================================
 
-/// État connu d'un slot après tentative de lecture.
+/// Known state of a slot after a read attempt.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SlotReadResult {
-    /// Slot valide avec un EpochRecord vérifié.
+    /// Valid slot with a verified EpochRecord.
     Valid(EpochId),
-    /// Slot vide (magic = 0x00000000 ou 0xFFFFFFFF — volume neuf).
+    /// Empty slot (magic = 0x00000000 or 0xFFFFFFFF — fresh volume).
     Empty,
-    /// Slot dont le magic est invalide (corrompu ou non-ExoFS).
+    /// Slot whose magic is invalid (corrupted or non-ExoFS).
     InvalidMagic,
-    /// Slot dont le checksum échoue (contenu altéré).
+    /// Slot whose checksum fails (corrupted contents).
     BadChecksum,
-    /// Erreur I/O lors de la lecture.
+    /// I/O error during read.
     IoError,
 }
 
 impl SlotReadResult {
-    /// Vrai si le slot est valide (contient un EpochRecord vérifié).
+    /// True if the slot is valid (contains a verified EpochRecord).
     #[inline]
     pub fn is_valid(self) -> bool {
         matches!(self, SlotReadResult::Valid(_))
     }
 
-    /// Retourne l'EpochId si valide.
+    /// Returns the EpochId if valid.
     #[inline]
     pub fn epoch_id(self) -> Option<EpochId> {
         match self {
@@ -140,7 +140,7 @@ impl SlotReadResult {
         }
     }
 
-    /// Vrai si le slot peut être utilisé pour le recovery (pas une erreur I/O).
+    /// True if the slot can be used for recovery (not an I/O error).
     #[inline]
     pub fn is_readable(self) -> bool {
         matches!(self, SlotReadResult::Valid(_) | SlotReadResult::Empty)
@@ -148,22 +148,22 @@ impl SlotReadResult {
 }
 
 // =============================================================================
-// SlotStatus — état agrégé d'un slot
+// SlotStatus — aggregated state of a slot
 // =============================================================================
 
-/// État complet d'un slot après vérification.
+/// Complete state of a slot after verification.
 #[derive(Copy, Clone, Debug)]
 pub struct SlotStatus {
-    /// Identifiant du slot.
+    /// Slot identifier.
     pub slot: EpochSlot,
-    /// Résultat de la lecture.
+    /// Read result.
     pub result: SlotReadResult,
-    /// Offset disque du slot.
+    /// Slot disk offset.
     pub offset: DiskOffset,
 }
 
 impl SlotStatus {
-    /// Crée un SlotStatus "invalide" (pour initialisation).
+    /// Creates an "invalid" SlotStatus (for initialization).
     pub fn invalid(slot: EpochSlot, offset: DiskOffset) -> Self {
         SlotStatus {
             slot,
@@ -172,7 +172,7 @@ impl SlotStatus {
         }
     }
 
-    /// Vrai si le slot contient un EpochRecord valide.
+    /// True if the slot contains a valid EpochRecord.
     #[inline]
     pub fn is_valid(&self) -> bool {
         self.result.is_valid()
@@ -192,22 +192,22 @@ impl fmt::Display for SlotStatus {
 }
 
 // =============================================================================
-// EpochSlotSelector — sélection du slot d'écriture (rotation anti-usure)
+// EpochSlotSelector — write slot selection (wear-leveling rotation)
 // =============================================================================
 
-/// Sélecteur du slot cible pour la prochaine écriture d'EpochRecord.
+/// Target slot selector for the next EpochRecord write.
 ///
-/// # Stratégie de rotation
-/// 1. Priorité aux slots invalides/vides (à remplir en premier).
-/// 2. Parmi les slots valides, sélectionne celui avec le plus PETIT epoch_id
-///    (le plus ancien = à recycler en priorité pour la rotation anti-usure).
+/// # Rotation strategy
+/// 1. Priority to invalid/empty slots (to be filled first).
+/// 2. Among valid slots, selects the one with the SMALLEST epoch_id
+///    (the oldest = priority to recycle for wear leveling).
 ///
-/// Cette stratégie distribue équitablement les écritures sur les 3 slots
-/// et minimise l'usure différentielle du SSD.
+/// This strategy distributes writes evenly across the 3 slots
+/// and minimizes differential SSD wear.
 pub struct EpochSlotSelector {
-    /// État des 3 slots après la phase de lecture initiale.
+    /// State of the 3 slots after the initial read phase.
     slot_states: [SlotState; 3],
-    /// Taille du disque (pour calculer l'offset du slot C).
+    /// Disk size (for computing slot C offset).
     disk_size: DiskOffset,
 }
 
@@ -222,16 +222,16 @@ impl core::fmt::Debug for EpochSlotSelector {
 
 #[derive(Copy, Clone, Debug)]
 struct SlotState {
-    /// Vrai si le slot contient un EpochRecord valide.
+    /// True if the slot contains a valid EpochRecord.
     valid: bool,
-    /// EpochId du record dans ce slot (0 si invalide).
+    /// EpochId of the record in this slot (0 if invalid).
     epoch_id: u64,
-    /// Offset du slot sur disque.
+    /// Slot offset on disk.
     offset: DiskOffset,
 }
 
 impl EpochSlotSelector {
-    /// Crée un sélecteur avec tous les slots marqués invalides.
+    /// Creates a selector with all slots marked invalid.
     pub fn new(disk_size: DiskOffset) -> Self {
         let _slots = EpochSlot::all();
         let slot_states = [
@@ -245,7 +245,7 @@ impl EpochSlotSelector {
                 epoch_id: 0,
                 offset: DiskOffset(EPOCH_SLOT_B_OFFSET),
             },
-            // Slot C : offset calculé si possible, sinon 0 (sera recalculé).
+            // Slot C: offset computed if possible, otherwise 0 (will be recomputed).
             SlotState {
                 valid: false,
                 epoch_id: 0,
@@ -258,27 +258,27 @@ impl EpochSlotSelector {
         }
     }
 
-    /// Met à jour l'état d'un slot après lecture pendant le recovery.
+    /// Updates a slot's state after reading during recovery.
     ///
-    /// # Paramètres
-    /// - `slot`     : slot mis à jour.
-    /// - `valid`    : vrai si le record est valide (magic + checksum).
-    /// - `epoch_id` : EpochId du record (0 si invalide).
+    /// # Parameters
+    /// - `slot`     : updated slot.
+    /// - `valid`    : true if the record is valid (magic + checksum).
+    /// - `epoch_id` : EpochId of the record (0 if invalid).
     pub fn update_slot(&mut self, slot: EpochSlot, valid: bool, epoch_id: u64) {
         let s = &mut self.slot_states[slot.index()];
         s.valid = valid;
         s.epoch_id = epoch_id;
     }
 
-    /// Sélectionne le slot cible pour la prochaine écriture.
+    /// Selects the target slot for the next write.
     ///
-    /// Retourne `(EpochSlot, DiskOffset)` du slot choisi.
+    /// Returns `(EpochSlot, DiskOffset)` of the chosen slot.
     ///
-    /// # Ordre de priorité
-    /// 1. Slot invalide (empty/corrompu) → à remplir en premier.
-    /// 2. Slot valide avec le plus petit epoch_id → â recycler.
+    /// # Priority order
+    /// 1. Invalid slot (empty/corrupted) → fill first.
+    /// 2. Valid slot with the smallest epoch_id → recycle.
     pub fn select_write_slot(&self) -> ExofsResult<(EpochSlot, DiskOffset)> {
-        // Priorité 1 : slot invalide.
+        // Priority 1: invalid slot.
         for slot in EpochSlot::all() {
             let s = &self.slot_states[slot.index()];
             if !s.valid {
@@ -287,7 +287,7 @@ impl EpochSlotSelector {
             }
         }
 
-        // Priorité 2 : slot valide le plus ancien.
+        // Priority 2: oldest valid slot.
         let oldest = EpochSlot::all()
             .iter()
             .copied()
@@ -298,9 +298,9 @@ impl EpochSlotSelector {
         Ok((oldest, offset))
     }
 
-    /// Retourne le slot contenant le plus grand epoch_id valide (slot actif).
+    /// Returns the slot containing the largest valid epoch_id (active slot).
     ///
-    /// Utilisé par epoch_recovery pour déterminer l'epoch actif.
+    /// Used by epoch_recovery to determine the active epoch.
     pub fn find_latest_valid_slot(&self) -> Option<(EpochSlot, u64)> {
         EpochSlot::all()
             .iter()
@@ -310,17 +310,17 @@ impl EpochSlotSelector {
             .map(|s| (s, self.slot_states[s.index()].epoch_id))
     }
 
-    /// Nombre de slots actuellement valides (0 à 3).
+    /// Number of currently valid slots (0 to 3).
     pub fn valid_count(&self) -> u8 {
         self.slot_states.iter().filter(|s| s.valid).count() as u8
     }
 
-    /// Retourne true si tous les 3 slots sont valides (santé maximale).
+    /// Returns true if all 3 slots are valid (maximum health).
     pub fn all_slots_valid(&self) -> bool {
         self.valid_count() == 3
     }
 
-    /// Retourne un rapport d'état des 3 slots.
+    /// Returns a status report for all 3 slots.
     pub fn status_report(&self) -> [SlotStatusReport; 3] {
         let slots = EpochSlot::all();
         [
@@ -346,7 +346,7 @@ impl EpochSlotSelector {
     }
 }
 
-/// Rapport d'état d'un slot individuel.
+/// Status report of an individual slot.
 #[derive(Copy, Clone, Debug)]
 pub struct SlotStatusReport {
     pub slot: EpochSlot,
@@ -369,29 +369,29 @@ impl fmt::Display for SlotStatusReport {
 }
 
 // =============================================================================
-// parse_slot_data — lecture et validation d'un slot depuis 104 octets bruts
+// parse_slot_data — reading and validating a slot from 104 raw bytes
 // =============================================================================
 
-/// Parse et valide un EpochRecord depuis 104 octets bruts.
+/// Parses and validates an EpochRecord from 104 raw bytes.
 ///
-/// # Ordre de vérification (RÈGLE V-08 / CHAIN-01)
-/// 1. Lecture du magic en premier (4 octets LE).
-/// 2. Détection slot vide (0x00000000 ou 0xFFFFFFFF).
-/// 3. Vérification magic EXOFS.
-/// 4. Construction du record et vérification du checksum.
+/// # Verification order (RULE V-08 / CHAIN-01)
+/// 1. Read magic first (4 LE bytes).
+/// 2. Detect empty slot (0x00000000 or 0xFFFFFFFF).
+/// 3. Verify EXOFS magic.
+/// 4. Construct record and verify checksum.
 ///
-/// # Retour
-/// - `Ok(None)` : slot vide (volume neuf ou effacé).
-/// - `Ok(Some(record))` : record valide.
-/// - `Err(InvalidMagic)` : magic inconnu (slot corrompu).
-/// - `Err(ChecksumMismatch)` : contenu altéré.
+/// # Returns
+/// - `Ok(None)`: empty slot (fresh or erased volume).
+/// - `Ok(Some(record))`: valid record.
+/// - `Err(InvalidMagic)`: unknown magic (corrupted slot).
+/// - `Err(ChecksumMismatch)`: altered contents.
 pub fn parse_slot_data(data: &[u8; 104]) -> ExofsResult<Option<EpochRecord>> {
     EpochRecord::from_bytes(data)
 }
 
-/// Lit un slot et analyse son état de manière complète.
+/// Reads a slot and classifies its full state.
 ///
-/// Combine la lecture brute avec le résultat typé `SlotReadResult`.
+/// Combines raw reading with the typed `SlotReadResult`.
 pub fn read_and_classify_slot(data: &[u8; 104]) -> SlotReadResult {
     match EpochRecord::from_bytes(data) {
         Ok(None) => SlotReadResult::Empty,
@@ -403,33 +403,33 @@ pub fn read_and_classify_slot(data: &[u8; 104]) -> SlotReadResult {
 }
 
 // =============================================================================
-// Sélection du prochain slot en mode recovery (après réparation partielle)
+// Next slot selection in recovery mode (after partial repair)
 // =============================================================================
 
-/// Détermine le slot à utiliser après une recovery partielle (2/3 slots valides).
+/// Determines the slot to use after partial recovery (2/3 valid slots).
 ///
-/// En mode dégradé (un slot corrompu), on assure que les deux prochains commits
-/// vont réécrire le slot corrompu ET maintenir la rotation normale.
+/// In degraded mode (one corrupted slot), ensures the next two commits
+/// rewrite the corrupted slot AND maintain normal rotation.
 ///
-/// # Paramètre
-/// - `selector` : sélecteur avec l'état lu au recovery.
-/// - `reason`   : raison de la dégradation (log seulement).
+/// # Parameters
+/// - `selector` : selector with state read during recovery.
+/// - `reason`   : degradation reason (logging only).
 pub fn recovery_write_slot(
     selector: &EpochSlotSelector,
     _reason: RecoverySlotReason,
 ) -> ExofsResult<(EpochSlot, DiskOffset)> {
-    // En recovery, on priorise toujours le slot invalide.
+    // During recovery, always prioritize the invalid slot.
     selector.select_write_slot()
 }
 
-/// Raison du choix du slot en recovery (pour les logs).
+/// Reason for slot choice during recovery (for logging).
 #[derive(Copy, Clone, Debug)]
 pub enum RecoverySlotReason {
-    /// Un slot était corrompu.
+    /// A slot was corrupted.
     CorruptedSlot,
-    /// Crash pendant un commit précédent.
+    /// Crash during a previous commit.
     IncompleteCommit,
-    /// Volume neuf (premier montage).
+    /// Fresh volume (first mount).
     FreshVolume,
 }
 

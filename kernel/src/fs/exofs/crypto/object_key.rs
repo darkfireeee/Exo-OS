@@ -1,10 +1,10 @@
-//! Clé d'objet ExoFS — chiffrement individuel de chaque blob.
+//! ExoFS Object Key — individual encryption of each blob.
 //!
-//! Chaque blob possède sa propre clé dérivée depuis la clé de volume.
-//! Cette architecture permet de révoquer un objet (crypto-shredding) sans
-//! avoir à déchiffrer / rechiffrer l'ensemble du volume.
+//! Each blob has its own key derived from the volume key.
+//! This architecture allows revoking an object (crypto-shredding) without
+//! having to decrypt / re-encrypt the entire volume.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::entropy::ENTROPY_POOL;
 use super::key_derivation::KeyDerivation;
@@ -13,19 +13,19 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille d'une clé d'objet.
+/// Size of an object key.
 pub const OBJECT_KEY_LEN: usize = 32;
-/// Durée de vie maximale suggérée (nombre d'utilisations).
+/// Suggested maximum lifetime (number of uses).
 pub const OBJECT_KEY_MAX_USES: u64 = 1_000_000;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Identifiant de blob
+// Blob identifier
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant unique d'un blob ExoFS.
+/// Unique identifier of an ExoFS blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlobKeyId(pub u64);
 
@@ -45,15 +45,15 @@ impl core::fmt::Display for BlobKeyId {
 // ObjectKey
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Clé d'objet (zeroize on drop).
+/// Object key (zeroize on drop).
 pub struct ObjectKey {
-    /// Matériel de clé (256 bits).
+    /// Key material (256 bits).
     key: [u8; OBJECT_KEY_LEN],
-    /// Identifiant du blob associé.
+    /// Identifier of the associated blob.
     blob_id: BlobKeyId,
-    /// Compteur d'utilisations pour la politique de rotation.
+    /// Usage counter for rotation policy.
     use_count: u64,
-    /// Indique si la clé a été révoquée.
+    /// Indicates whether the key has been revoked.
     revoked: bool,
 }
 
@@ -74,16 +74,16 @@ impl Drop for ObjectKey {
     }
 }
 
-/// Tweak pour séparer les usages d'une même clé d'objet.
+/// Tweak to separate usages of the same object key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKeyTweak {
-    /// Chiffrement des données.
+    /// Data encryption.
     DataPlane,
-    /// Chiffrement des métadonnées.
+    /// Metadata encryption.
     Metadata,
-    /// Chiffrement de l'en-tête.
+    /// Header encryption.
     Header,
-    /// MAC d'intégrité.
+    /// Integrity MAC.
     Integrity,
 }
 
@@ -99,9 +99,9 @@ impl ObjectKeyTweak {
 }
 
 impl ObjectKey {
-    // ── Constructeurs ─────────────────────────────────────────────────────────
+    // ── Constructors ──────────────────────────────────────────────────────────
 
-    /// Dérive une clé d'objet depuis la clé de volume.
+    /// Derives an object key from the volume key.
     pub fn derive(vk: &VolumeKey, blob_id: BlobKeyId) -> ExofsResult<Self> {
         let raw = vk.derive_object_key(blob_id.0)?;
         Ok(Self {
@@ -112,7 +112,7 @@ impl ObjectKey {
         })
     }
 
-    /// Génère une clé d'objet aléatoire (non liée à une VolumeKey — usage exceptionnel).
+    /// Generates a random object key (not bound to a VolumeKey — exceptional use).
     pub fn generate_ephemeral(blob_id: BlobKeyId) -> ExofsResult<Self> {
         let raw_vec = ENTROPY_POOL.random_bytes(OBJECT_KEY_LEN)?;
         let mut key = [0u8; OBJECT_KEY_LEN];
@@ -125,7 +125,7 @@ impl ObjectKey {
         })
     }
 
-    /// Construit depuis des bytes bruts (import sécurisé).
+    /// Builds from raw bytes (secure import).
     pub fn from_bytes(bytes: [u8; OBJECT_KEY_LEN], blob_id: BlobKeyId) -> Self {
         Self {
             key: bytes,
@@ -135,7 +135,7 @@ impl ObjectKey {
         }
     }
 
-    // ── Accesseurs ────────────────────────────────────────────────────────────
+    // ── Accessors ─────────────────────────────────────────────────────────────
 
     pub fn blob_id(&self) -> BlobKeyId {
         self.blob_id
@@ -147,16 +147,16 @@ impl ObjectKey {
         self.revoked
     }
 
-    /// Retourne les bytes bruts (durée de vie très courte — ne pas stocker).
+    /// Returns the raw bytes (very short lifetime — do not store).
     pub fn raw_bytes(&self) -> &[u8; OBJECT_KEY_LEN] {
         &self.key
     }
 
-    // ── Utilisation ───────────────────────────────────────────────────────────
+    // ── Usage ─────────────────────────────────────────────────────────────────
 
-    /// Incrémente le compteur d'utilisation.
+    /// Increments the usage counter.
     ///
-    /// ARITH-02 : `saturating_add`.
+    /// ARITH-02: `saturating_add`.
     pub fn record_use(&mut self) -> ExofsResult<()> {
         if self.revoked {
             return Err(ExofsError::InternalError);
@@ -165,24 +165,24 @@ impl ObjectKey {
         Ok(())
     }
 
-    /// Retourne `true` si la clé a dépassé le nombre recommandé d'utilisations.
+    /// Returns `true` if the key has exceeded the recommended number of uses.
     pub fn requires_rotation(&self) -> bool {
         self.use_count >= OBJECT_KEY_MAX_USES
     }
 
-    /// Révoque la clé (zeroize immédiat, use_count remis à zéro).
+    /// Revokes the key (immediate zeroize, use_count reset to zero).
     pub fn revoke(&mut self) {
         self.key.iter_mut().for_each(|b| *b = 0);
         self.use_count = 0;
         self.revoked = true;
     }
 
-    // ── Dérivation de sous-clés ───────────────────────────────────────────────
+    // ── Subkey derivation ─────────────────────────────────────────────────────
 
-    /// Dérive une sous-clé pour un usage spécifique (tweak).
+    /// Derives a subkey for a specific usage (tweak).
     ///
-    /// Permet d'utiliser une seule clé de base pour chiffrement + intégrité
-    /// avec séparation cryptographique garantie.
+    /// Allows using a single base key for encryption + integrity
+    /// with guaranteed cryptographic separation.
     pub fn derive_subkey(&self, tweak: ObjectKeyTweak) -> ExofsResult<[u8; 32]> {
         if self.revoked {
             return Err(ExofsError::InternalError);
@@ -196,33 +196,33 @@ impl ObjectKey {
         Ok(*dk.as_bytes())
     }
 
-    /// Dérive la sous-clé de chiffrement données.
+    /// Derives the data encryption subkey.
     pub fn data_key(&self) -> ExofsResult<[u8; 32]> {
         self.derive_subkey(ObjectKeyTweak::DataPlane)
     }
 
-    /// Dérive la sous-clé d'intégrité.
+    /// Derives the integrity subkey.
     pub fn integrity_key(&self) -> ExofsResult<[u8; 32]> {
         self.derive_subkey(ObjectKeyTweak::Integrity)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Pool de clés d'objets
+// Object key pool
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Gestionnaire de clés d'objets pour un volume.
+/// Object key manager for a volume.
 ///
-/// Maintient un ensemble de clés actives et révoquées.
+/// Maintains a set of active and revoked keys.
 pub struct ObjectKeyPool {
-    /// Clés actives.
+    /// Active keys.
     active: Vec<ObjectKey>,
-    /// Identifiants révoqués.
+    /// Revoked identifiers.
     revoked: Vec<BlobKeyId>,
 }
 
 impl ObjectKeyPool {
-    /// Crée un pool vide.
+    /// Creates an empty pool.
     pub fn new() -> Self {
         Self {
             active: Vec::new(),
@@ -230,12 +230,12 @@ impl ObjectKeyPool {
         }
     }
 
-    /// Retourne `true` si un blob_id est révoqué.
+    /// Returns `true` if a blob_id is revoked.
     pub fn is_revoked(&self, blob_id: BlobKeyId) -> bool {
         self.revoked.contains(&blob_id)
     }
 
-    /// Ajoute une clé active.
+    /// Adds an active key.
     ///
     /// OOM-02.
     pub fn insert(&mut self, key: ObjectKey) -> ExofsResult<()> {
@@ -246,11 +246,11 @@ impl ObjectKeyPool {
         Ok(())
     }
 
-    /// Révoque un blob_id (ajoute à la liste de révocation).
+    /// Revokes a blob_id (adds to the revocation list).
     ///
     /// OOM-02.
     pub fn revoke(&mut self, blob_id: BlobKeyId) -> ExofsResult<()> {
-        // Zeroize et retire la clé active.
+        // Zeroize and remove the active key.
         if let Some(pos) = self.active.iter().position(|k| k.blob_id() == blob_id) {
             self.active[pos].revoke();
             self.active.remove(pos);
@@ -264,11 +264,11 @@ impl ObjectKeyPool {
         Ok(())
     }
 
-    /// Nombre de clés actives.
+    /// Number of active keys.
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
-    /// Nombre de révocations enregistrées.
+    /// Number of recorded revocations.
     pub fn revoked_count(&self) -> usize {
         self.revoked.len()
     }
@@ -387,22 +387,22 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Politique de rotation des clés d'objets
+// Object key rotation policy
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Politique de rotation automatique.
+/// Automatic rotation policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotationPolicy {
-    /// Jamais (clé permanente).
+    /// Never (permanent key).
     Never,
-    /// Après N utilisations.
+    /// After N uses.
     AfterNUses(u64),
-    /// Toujours (une seule utilisation).
+    /// Always (single use).
     Once,
 }
 
 impl RotationPolicy {
-    /// Détermine si une clé doit être renouvelée selon la politique.
+    /// Determines whether a key should be renewed according to the policy.
     pub fn should_rotate(self, key: &ObjectKey) -> bool {
         match self {
             Self::Never => false,
@@ -412,7 +412,7 @@ impl RotationPolicy {
     }
 }
 
-/// Gestionnaire de rotation automatique pour un ensemble de clés d'objets.
+/// Automatic rotation manager for a set of object keys.
 pub struct ObjectKeyRotator {
     policy: RotationPolicy,
     rotated: Vec<BlobKeyId>,
@@ -420,7 +420,7 @@ pub struct ObjectKeyRotator {
 }
 
 impl ObjectKeyRotator {
-    /// Crée un rotateur avec la politique spécifiée.
+    /// Creates a rotator with the specified policy.
     pub fn new(policy: RotationPolicy) -> Self {
         Self {
             policy,
@@ -429,7 +429,7 @@ impl ObjectKeyRotator {
         }
     }
 
-    /// Évalue si la clé doit être tournée, et l'enregistre si nécessaire.
+    /// Evaluates whether the key should be rotated, and records it if needed.
     ///
     /// OOM-02.
     pub fn evaluate(&mut self, key: &ObjectKey) -> ExofsResult<bool> {
@@ -445,7 +445,7 @@ impl ObjectKeyRotator {
         Ok(false)
     }
 
-    /// Marque un blob_id comme ayant été tourné.
+    /// Marks a blob_id as having been rotated.
     pub fn mark_rotated(&mut self, blob_id: BlobKeyId) -> ExofsResult<()> {
         self.pending.retain(|&x| x != blob_id);
         if !self.rotated.contains(&blob_id) {
@@ -457,15 +457,15 @@ impl ObjectKeyRotator {
         Ok(())
     }
 
-    /// Liste des blob_ids en attente de rotation.
+    /// List of blob_ids pending rotation.
     pub fn pending_rotation(&self) -> &[BlobKeyId] {
         &self.pending
     }
-    /// Liste des blob_ids déjà tournés.
+    /// List of already rotated blob_ids.
     pub fn rotated_ids(&self) -> &[BlobKeyId] {
         &self.rotated
     }
-    /// Nombre de rotations en attente.
+    /// Number of pending rotations.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }

@@ -1,20 +1,20 @@
 // kernel/src/fs/exofs/core/stats.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Stats globales ExoFS — compteurs AtomicU64 (JAMAIS dans structs on-disk)
+// Global ExoFS stats — AtomicU64 counters (NEVER in on-disk structs)
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLE ONDISK-03 : AtomicU64 INTERDIT dans les structs on-disk.
-// Ces compteurs sont en RAM uniquement, réinitialisés au montage.
+// RULE ONDISK-03: AtomicU64 FORBIDDEN in on-disk structs.
+// These counters are RAM-only, reset on mount.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Compteurs globaux de performance et de santé ExoFS.
+/// Global ExoFS performance and health counters.
 ///
-/// Lus par l'interface d'observabilité et le health check.
+/// Read by the observability interface and health check.
 pub struct ExofsStats {
-    // ── Accès objets ─────────────────────────────────────────────────────────
+    // ── Object access ────────────────────────────────────────────────────────
     pub objects_created: AtomicU64,
     pub objects_deleted: AtomicU64,
     pub objects_read: AtomicU64,
@@ -27,9 +27,9 @@ pub struct ExofsStats {
 
     // ── Epochs ───────────────────────────────────────────────────────────────
     pub epochs_committed: AtomicU64,
-    pub epoch_commit_ns_total: AtomicU64, // nanosecondes cumulées
+    pub epoch_commit_ns_total: AtomicU64, // cumulative nanoseconds
 
-    // ── Chemins ──────────────────────────────────────────────────────────────
+    // ── Paths ────────────────────────────────────────────────────────────────
     pub path_lookups: AtomicU64,
     pub path_cache_hits: AtomicU64,
     pub path_cache_misses: AtomicU64,
@@ -45,13 +45,13 @@ pub struct ExofsStats {
     pub io_write_bytes: AtomicU64,
     pub io_errors: AtomicU64,
 
-    // ── Sécurité ─────────────────────────────────────────────────────────────
+    // ── Security ─────────────────────────────────────────────────────────────
     pub cap_denials: AtomicU64,
     pub quota_exceeded: AtomicU64,
 }
 
 impl ExofsStats {
-    /// Crée les compteurs initialisés à zéro.
+    /// Creates counters initialized to zero.
     pub const fn new() -> Self {
         Self {
             objects_created: AtomicU64::new(0),
@@ -162,7 +162,7 @@ impl ExofsStats {
     pub fn inc_quota_exceeded(&self) {
         self.quota_exceeded.fetch_add(1, Ordering::Relaxed);
     }
-    // ── Récupération / intégrité ─────────────────────────────────────────────
+    // ── Recovery / integrity ─────────────────────────────────────────────────
     #[inline]
     pub fn inc_slot_magic_errors(&self) {
         self.io_errors.fetch_add(1, Ordering::Relaxed);
@@ -180,7 +180,7 @@ impl ExofsStats {
         self.io_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Snapshot des compteurs pour observabilité (valeurs approximatives).
+    /// Snapshot of counters for observability (approximate values).
     pub fn snapshot(&self) -> ExofsStatsSnapshot {
         ExofsStatsSnapshot {
             objects_created: self.objects_created.load(Ordering::Relaxed),
@@ -203,7 +203,7 @@ impl ExofsStats {
     }
 }
 
-/// Snapshot immuable des stats pour lecture lock-free.
+/// Immutable stats snapshot for lock-free reading.
 #[derive(Debug, Clone, Copy)]
 pub struct ExofsStatsSnapshot {
     pub objects_created: u64,
@@ -224,17 +224,17 @@ pub struct ExofsStatsSnapshot {
     pub cap_denials: u64,
 }
 
-/// Instance globale des stats ExoFS — initialisée au montage.
+/// Global ExoFS stats instance — initialized at mount time.
 pub static EXOFS_STATS: ExofsStats = ExofsStats::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stats dérivées sur le snapshot
+// Derived stats on snapshot
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl ExofsStatsSnapshot {
-    /// Taux de hit du cache de chemins en pourcent (entier 0-100).
+    /// Path cache hit rate in percent (integer 0-100).
     ///
-    /// Retourne 0 si aucune recherche n'a été effectuée.
+    /// Returns 0 if no lookups have been performed.
     pub fn path_cache_hit_rate_pct(&self) -> u64 {
         let total = self.path_lookups;
         if total == 0 {
@@ -243,16 +243,16 @@ impl ExofsStatsSnapshot {
         (self.path_cache_hits * 100) / total
     }
 
-    /// Durée moyenne d'un commit epoch en nanosecondes.
+    /// Average epoch commit duration in nanoseconds.
     ///
-    /// Retourne 0 si aucun commit n'a eu lieu.
+    /// Returns 0 if no commit has occurred.
     pub fn avg_epoch_commit_ns(&self) -> u64 {
-        // Note : epoch_commit_ns_total n'est pas dans le snapshot.
-        // Utilisez ExofsStats::avg_epoch_commit_ns() directement.
+        // Note: epoch_commit_ns_total is not in the snapshot.
+        // Use ExofsStats::avg_epoch_commit_ns() directly.
         0
     }
 
-    /// Taux de déduplication en pourcent (blobs économisés / blobs créés × 100).
+    /// Deduplication ratio in percent (saved blobs / created blobs × 100).
     pub fn dedup_ratio_pct(&self) -> u64 {
         let total = self.blobs_created;
         if total == 0 {
@@ -261,12 +261,12 @@ impl ExofsStatsSnapshot {
         (self.blobs_deduped * 100) / total
     }
 
-    /// Total d'objets vivants (créés - supprimés).
+    /// Total live objects (created - deleted).
     pub fn objects_alive(&self) -> u64 {
         self.objects_created.saturating_sub(self.objects_deleted)
     }
 
-    /// Taille moyenne lue par opération (octets, entier).
+    /// Average bytes read per operation (bytes, integer).
     pub fn avg_read_bytes_per_op(&self) -> u64 {
         if self.objects_read == 0 {
             return 0;
@@ -274,7 +274,7 @@ impl ExofsStatsSnapshot {
         self.io_read_bytes / self.objects_read
     }
 
-    /// Taille moyenne écrite par opération (octets, entier).
+    /// Average bytes written per operation (bytes, integer).
     pub fn avg_write_bytes_per_op(&self) -> u64 {
         if self.objects_written == 0 {
             return 0;
@@ -282,7 +282,7 @@ impl ExofsStatsSnapshot {
         self.io_write_bytes / self.objects_written
     }
 
-    /// Efficacité GC : pourcent d'objets créés collectés.
+    /// GC efficiency: percent of created objects collected.
     pub fn gc_efficiency_pct(&self) -> u64 {
         if self.objects_created == 0 {
             return 0;
@@ -290,7 +290,7 @@ impl ExofsStatsSnapshot {
         (self.gc_objects_freed * 100) / self.objects_created
     }
 
-    /// Taux d'erreurs I/O pour 1000 ops (read + write).
+    /// I/O error rate per 1000 ops (read + write).
     pub fn io_error_rate_per_1k(&self) -> u64 {
         let total_ops = self.objects_read + self.objects_written;
         if total_ops == 0 {
@@ -301,7 +301,7 @@ impl ExofsStatsSnapshot {
 }
 
 impl ExofsStats {
-    /// Durée moyenne d'un commit epoch en nanosecondes.
+    /// Average epoch commit duration in nanoseconds.
     pub fn avg_epoch_commit_ns(&self) -> u64 {
         let n = self.epochs_committed.load(Ordering::Relaxed);
         if n == 0 {
@@ -310,10 +310,10 @@ impl ExofsStats {
         self.epoch_commit_ns_total.load(Ordering::Relaxed) / n
     }
 
-    /// Remet tous les compteurs à zéro (pour les tests ou les resets de stats).
+    /// Resets all counters to zero (for tests or stats resets).
     ///
-    /// ATTENTION : opération non atomique — les compteurs peuvent être incohérents
-    /// pendant la remise à zéro. Ne pas utiliser en production sans barrière.
+    /// WARNING: non-atomic operation — counters may be inconsistent
+    /// during reset. Do not use in production without a barrier.
     pub fn reset(&self) {
         self.objects_created.store(0, Ordering::Relaxed);
         self.objects_deleted.store(0, Ordering::Relaxed);
@@ -338,7 +338,7 @@ impl ExofsStats {
         self.quota_exceeded.store(0, Ordering::Relaxed);
     }
 
-    /// Snapshot étendu incluant les stats dérivées.
+    /// Extended snapshot including derived stats.
     pub fn snapshot_extended(&self) -> ExofsStatsExtended {
         let s = self.snapshot();
         let avg_commit_ns = self.avg_epoch_commit_ns();
@@ -360,29 +360,29 @@ impl ExofsStats {
     }
 }
 
-/// Snapshot étendu avec stats dérivées précalculées.
+/// Extended snapshot with precomputed derived stats.
 #[derive(Debug, Clone, Copy)]
 pub struct ExofsStatsExtended {
     pub base: ExofsStatsSnapshot,
-    /// Durée moyenne d'un commit en nanosecondes.
+    /// Average commit duration in nanoseconds.
     pub avg_commit_ns: u64,
-    /// Taux de déduplication en pourcent (blobs_deduped * 100 / blobs_created).
+    /// Deduplication ratio in percent (blobs_deduped * 100 / blobs_created).
     pub dedup_ratio_pct: u64,
-    /// Taux de hit du cache de chemin en pourcent.
+    /// Path cache hit rate in percent.
     pub path_hit_pct: u64,
-    /// Nombre d'objets vivants (créés - supprimés).
+    /// Number of live objects (created - deleted).
     pub objects_alive: u64,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExofsStatsPerKind — compteurs d'accès par ObjectKind (6 variants)
+// ExofsStatsPerKind — access counters per ObjectKind (6 variants)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Nombre de variants dans ObjectKind.
+/// Number of variants in ObjectKind.
 const KIND_COUNT: usize = 6;
 
-/// Indices des variants ObjectKind dans les tableaux de stats.
-/// Doit rester synchronisé avec `ObjectKind` dans object_kind.rs.
+/// ObjectKind variant indices in stats arrays.
+/// Must stay synchronized with `ObjectKind` in object_kind.rs.
 pub mod kind_idx {
     pub const BLOB: usize = 0;
     pub const CODE: usize = 1;
@@ -392,27 +392,27 @@ pub mod kind_idx {
     pub const RELATION: usize = 5;
 }
 
-/// Compteurs d'accès séparés par `ObjectKind`.
+/// Access counters separated by `ObjectKind`.
 ///
-/// Le tableau `[AtomicU64; KIND_COUNT]` permet des mises à jour sans contention
-/// entre les threads traitant des kinds différents.
+/// The `[AtomicU64; KIND_COUNT]` array allows contention-free updates
+/// across threads processing different kinds.
 pub struct ExofsStatsPerKind {
-    /// Lectures par kind (opérations get_blob / read_content).
+    /// Reads per kind (get_blob / read_content operations).
     pub reads: [AtomicU64; KIND_COUNT],
-    /// Écritures par kind (commit_write / cow_commit).
+    /// Writes per kind (commit_write / cow_commit).
     pub writes: [AtomicU64; KIND_COUNT],
-    /// Créations d'objets par kind.
+    /// Object creations per kind.
     pub creates: [AtomicU64; KIND_COUNT],
-    /// Suppressions d'objets par kind.
+    /// Object deletions per kind.
     pub deletes: [AtomicU64; KIND_COUNT],
-    /// Octets lus par kind (cumul depuis montage).
+    /// Bytes read per kind (cumulative since mount).
     pub bytes_read: [AtomicU64; KIND_COUNT],
-    /// Octets écrits par kind (cumul depuis montage).
+    /// Bytes written per kind (cumulative since mount).
     pub bytes_written: [AtomicU64; KIND_COUNT],
 }
 
 impl ExofsStatsPerKind {
-    /// Crée des compteurs à zéro.
+    /// Creates zero-initialized counters.
     pub const fn new() -> Self {
         const Z: AtomicU64 = AtomicU64::new(0);
         Self {
@@ -425,7 +425,7 @@ impl ExofsStatsPerKind {
         }
     }
 
-    /// Incrémente le compteur de lectures pour un kind donné (index 0..5).
+    /// Increments the read counter for a given kind (index 0..5).
     #[inline]
     pub fn inc_read(&self, kind_index: usize) {
         if kind_index < KIND_COUNT {
@@ -433,7 +433,7 @@ impl ExofsStatsPerKind {
         }
     }
 
-    /// Incrémente le compteur d'écritures pour un kind donné.
+    /// Increments the write counter for a given kind.
     #[inline]
     pub fn inc_write(&self, kind_index: usize) {
         if kind_index < KIND_COUNT {
@@ -441,7 +441,7 @@ impl ExofsStatsPerKind {
         }
     }
 
-    /// Incrémente le compteur de créations.
+    /// Increments the creation counter.
     #[inline]
     pub fn inc_create(&self, kind_index: usize) {
         if kind_index < KIND_COUNT {
@@ -449,7 +449,7 @@ impl ExofsStatsPerKind {
         }
     }
 
-    /// Incrémente le compteur de suppressions.
+    /// Increments the deletion counter.
     #[inline]
     pub fn inc_delete(&self, kind_index: usize) {
         if kind_index < KIND_COUNT {
@@ -457,7 +457,7 @@ impl ExofsStatsPerKind {
         }
     }
 
-    /// Ajoute des octets lus.
+    /// Adds read bytes.
     #[inline]
     pub fn add_bytes_read(&self, kind_index: usize, bytes: u64) {
         if kind_index < KIND_COUNT {
@@ -465,7 +465,7 @@ impl ExofsStatsPerKind {
         }
     }
 
-    /// Ajoute des octets écrits.
+    /// Adds written bytes.
     #[inline]
     pub fn add_bytes_written(&self, kind_index: usize, bytes: u64) {
         if kind_index < KIND_COUNT {
@@ -473,17 +473,17 @@ impl ExofsStatsPerKind {
         }
     }
 
-    /// Retourne le total des lectures.
+    /// Returns total reads.
     pub fn total_reads(&self) -> u64 {
         self.reads.iter().map(|a| a.load(Ordering::Relaxed)).sum()
     }
 
-    /// Retourne le total des écritures.
+    /// Returns total writes.
     pub fn total_writes(&self) -> u64 {
         self.writes.iter().map(|a| a.load(Ordering::Relaxed)).sum()
     }
 
-    /// Retourne le total des octets lus.
+    /// Returns total bytes read.
     pub fn total_bytes_read(&self) -> u64 {
         self.bytes_read
             .iter()
@@ -491,7 +491,7 @@ impl ExofsStatsPerKind {
             .sum()
     }
 
-    /// Remet tous les compteurs à zéro.
+    /// Resets all counters to zero.
     pub fn reset(&self) {
         for i in 0..KIND_COUNT {
             self.reads[i].store(0, Ordering::Relaxed);
@@ -505,21 +505,21 @@ impl ExofsStatsPerKind {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExofsStatsTier — activation I/O par tier de stockage
+// ExofsStatsTier — I/O activity per storage tier
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Nombre de tiers de stockage (HOT=0, WARM=1, COLD=2).
+/// Number of storage tiers (HOT=0, WARM=1, COLD=2).
 const TIER_COUNT: usize = 3;
 
-/// Statistiques d'accès par tier de stockage.
+/// Access statistics per storage tier.
 pub struct ExofsStatsTier {
-    /// Octets lus par tier.
+    /// Bytes read per tier.
     pub bytes_read: [AtomicU64; TIER_COUNT],
-    /// Octets écrits par tier.
+    /// Bytes written per tier.
     pub bytes_written: [AtomicU64; TIER_COUNT],
-    /// Nombre d'opérations de migration vers ce tier.
+    /// Number of migration operations into this tier.
     pub migrations_in: [AtomicU64; TIER_COUNT],
-    /// Nombre d'opérations de migration hors de ce tier.
+    /// Number of migration operations out of this tier.
     pub migrations_out: [AtomicU64; TIER_COUNT],
 }
 
@@ -562,7 +562,7 @@ impl ExofsStatsTier {
         }
     }
 
-    /// Octets totaux lus sur tous les tiers.
+    /// Total bytes read across all tiers.
     pub fn total_bytes_read(&self) -> u64 {
         self.bytes_read
             .iter()
@@ -572,19 +572,19 @@ impl ExofsStatsTier {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GcPressureGauge — jauge de pression GC
+// GcPressureGauge — GC pressure gauge
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Jauge de pression du GC, combinant blobs et epochs en attente.
+/// GC pressure gauge, combining pending blobs and epochs.
 ///
-/// Le niveau de pression est utilisé par le scheduler GC pour décider
-/// si une passe forcée est nécessaire.
+/// The pressure level is used by the GC scheduler to decide
+/// whether a forced pass is needed.
 pub struct GcPressureGauge {
-    /// Nombre de blobs en attente de collection.
+    /// Number of blobs pending collection.
     pub pending_blobs: AtomicU64,
-    /// Nombre d'epochs en attente de collection.
+    /// Number of epochs pending collection.
     pub pending_epochs: AtomicU64,
-    /// Nombre d'octets associés aux blobs pendants.
+    /// Number of bytes associated with pending blobs.
     pub pending_bytes: AtomicU64,
 }
 
@@ -631,13 +631,13 @@ impl GcPressureGauge {
             });
     }
 
-    /// Retourne le niveau de pression GC sur 4 niveaux (0=low, 1=medium, 2=high, 3=critical).
+    /// Returns the GC pressure level across 4 levels (0=low, 1=medium, 2=high, 3=critical).
     ///
-    /// Le calcul est basé sur le nombre de blobs pendants :
-    /// - 0..25 blobs  → low
-    /// - 25..100      → medium
-    /// - 100..500     → high
-    /// - ≥500         → critical
+    /// Calculation is based on the number of pending blobs:
+    /// - 0..25 blobs  -> low
+    /// - 25..100      -> medium
+    /// - 100..500     -> high
+    /// - >=500        -> critical
     pub fn pressure_level(&self) -> u8 {
         let blobs = self.pending_blobs.load(Ordering::Relaxed);
         if blobs < 25 {
@@ -651,18 +651,18 @@ impl GcPressureGauge {
         }
     }
 
-    /// Retourne `true` si le GC doit être déclenché immédiatement.
+    /// Returns `true` if GC must be triggered immediately.
     #[inline]
     pub fn requires_immediate_gc(&self) -> bool {
         self.pressure_level() >= 3
     }
 }
 
-/// Statistiques globales par kind — instance statique.
+/// Global per-kind statistics — static instance.
 pub static EXOFS_STATS_PER_KIND: ExofsStatsPerKind = ExofsStatsPerKind::new();
 
-/// Statistiques par tier — instance statique.
+/// Per-tier statistics — static instance.
 pub static EXOFS_STATS_TIER: ExofsStatsTier = ExofsStatsTier::new();
 
-/// Jauge GC globale — instance statique.
+/// Global GC gauge — static instance.
 pub static GC_PRESSURE: GcPressureGauge = GcPressureGauge::new();

@@ -1,8 +1,8 @@
 //! snapshot_list.rs — SYS_EXOFS_SNAPSHOT_LIST (510)
 //!
-//! Listage des snapshots associés à un blob source. ExoFS maintient un index
-//! des snapshots dans un blob de registre dédié.
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! Lists snapshots associated with a source blob. ExoFS maintains a snapshot
+//! index in a dedicated registry blob.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
 use super::snapshot_create::{
@@ -15,10 +15,10 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maximum de snapshots retournés en une requête.
+/// Maximum snapshots returned in a single query.
 pub const SNAPSHOT_LIST_MAX: usize = 64;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -54,11 +54,11 @@ pub struct SnapshotListResult {
 const _: () = assert!(core::mem::size_of::<SnapshotListResult>() == 16);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Registre de snapshots
+// Snapshot registry
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// BlobId du registre d'index de snapshots pour un blob source donné.
-/// Clé = Blake3(source_id || b"\x53\x4C\x49\x53")  ("SLIS")
+/// BlobId of the snapshot index registry for a given source blob.
+/// Key = Blake3(source_id || b"\x53\x4C\x49\x53")  ("SLIS")
 fn registry_id(source: BlobId) -> BlobId {
     let mut buf = [0u8; 36];
     let sb = source.as_bytes();
@@ -74,13 +74,13 @@ fn registry_id(source: BlobId) -> BlobId {
     BlobId::from_bytes_blake3(&buf)
 }
 
-/// Structure interne d'un registre de snapshots en cache.
-/// Format : magic(4) + count(4) + [snapshot_id[32]]*count
+/// Internal structure of a cached snapshot registry.
+/// Format: magic(4) + count(4) + [snapshot_id[32]]*count
 const REGISTRY_MAGIC: u32 = 0x534C4953; // "SLIS"
 const REGISTRY_HEADER: usize = 8;
 
-/// Charge la liste des SnapshotId connus pour un source.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Loads the list of known SnapshotIds for a source.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn load_registry(reg_id: BlobId) -> ExofsResult<Vec<[u8; 32]>> {
     let data = match BLOB_CACHE.get(&reg_id) {
         Some(d) => d,
@@ -113,8 +113,8 @@ fn load_registry(reg_id: BlobId) -> ExofsResult<Vec<[u8; 32]>> {
     Ok(ids)
 }
 
-/// Sauvegarde le registre dans le cache.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Saves the registry into the cache.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn save_registry(reg_id: BlobId, ids: &[[u8; 32]]) -> ExofsResult<()> {
     let total = REGISTRY_HEADER.saturating_add(ids.len().saturating_mul(32));
     let mut buf: Vec<u8> = Vec::new();
@@ -143,7 +143,7 @@ fn save_registry(reg_id: BlobId, ids: &[[u8; 32]]) -> ExofsResult<()> {
     BLOB_CACHE.insert(reg_id, buf.to_vec())
 }
 
-/// Enregistre un nouveau SnapshotId dans le registre du source.
+/// Registers a new SnapshotId in the source's registry.
 pub fn register_snapshot(source: BlobId, snap_id: &[u8; 32]) -> ExofsResult<()> {
     let reg_id = registry_id(source);
     let mut ids = load_registry(reg_id)?;
@@ -156,11 +156,11 @@ pub fn register_snapshot(source: BlobId, snap_id: &[u8; 32]) -> ExofsResult<()> 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Listage
+// Listing
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Liste les snapshots d'un source, filtrés et limités selon args.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Lists snapshots of a source, filtered and limited according to args.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn list_snapshots(source: BlobId, args: &SnapshotListArgs) -> ExofsResult<Vec<SnapshotRef>> {
     let reg_id = registry_id(source);
     let ids = load_registry(reg_id)?;
@@ -211,7 +211,7 @@ fn list_snapshots(source: BlobId, args: &SnapshotListArgs) -> ExofsResult<Vec<Sn
     Ok(results)
 }
 
-/// Tri par epoch ascendant (insertion sort, RECUR-01 : while, sans récursion).
+/// Sort by ascending epoch (insertion sort, RECUR-01: while, no recursion).
 fn sort_by_epoch(v: &mut Vec<SnapshotRef>) {
     let n = v.len();
     let mut i = 1usize;
@@ -229,7 +229,7 @@ fn sort_by_epoch(v: &mut Vec<SnapshotRef>) {
 // Handler SYS_EXOFS_SNAPSHOT_LIST (510)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_snapshot_list(fd, out_buf_ptr, out_count_ptr, args_ptr, _, _) → 0 ou errno`
+/// `exofs_snapshot_list(fd, out_buf_ptr, out_count_ptr, args_ptr, _, _) -> 0 or errno`
 pub fn sys_exofs_snapshot_list(
     fd: u64,
     out_buf_ptr: u64,
@@ -244,7 +244,7 @@ pub fn sys_exofs_snapshot_list(
     };
 
     let args = if args_ptr != 0 {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         match unsafe { super::validation::copy_struct_from_user::<SnapshotListArgs>(args_ptr) } {
             Ok(a) => a,
             Err(_) => return EFAULT,
@@ -262,7 +262,7 @@ pub fn sys_exofs_snapshot_list(
         return EINVAL;
     }
 
-    // FIX-SEC-T0.4 : op globale → cap SNAPSHOT_LIST sur l'objet racine FS.
+    // FIX-SEC-T0.4: global op -> SNAPSHOT_LIST cap on the FS root object.
     let _ = cap_rights;
     if let Err(e) = super::captable::check_root(CapabilityType::ExoFsSnapshotList) {
         return e;
@@ -294,10 +294,10 @@ pub fn sys_exofs_snapshot_list(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne le nombre de snapshots enregistrés pour un source.
+/// Returns the number of snapshots registered for a source.
 pub fn snapshot_count(source: BlobId) -> usize {
     let reg_id = registry_id(source);
     load_registry(reg_id).map(|v| v.len()).unwrap_or(0)
@@ -322,7 +322,7 @@ mod tests {
 
     fn create_and_register(source: BlobId, epoch: u64, name: &[u8]) {
         let sid = super::super::snapshot_create::compute_snapshot_id(source, epoch, name);
-        // Créer un blob vide avec magic pour la liste
+        // Create an empty blob with magic for the list
         let mut data = [0u8; 24];
         let mag = SNAPSHOT_MAGIC.to_le_bytes();
         data[0] = mag[0];
@@ -383,7 +383,7 @@ mod tests {
             epoch_max: 100,
         };
         let v = list_snapshots(s, &args).test_unwrap();
-        // Seul epoch=50 passe le filtre
+        // Only epoch=50 passes the filter
         let mut i = 0usize;
         while i < v.len() {
             assert!(v[i].epoch_id >= 10);
@@ -432,14 +432,14 @@ mod tests {
     #[test]
     fn test_sys_bad_flags() {
         let _ = OBJECT_TABLE.open(BlobId::from_bytes_blake3(b"/list/flag"), 0, 0, 0, 0);
-        // flags invalides
-        assert_eq!(sys_exofs_snapshot_list(4, 0, 0, 0, 0, 0xDEAD), 0); // fd invalide → err
+        // invalid flags
+        assert_eq!(sys_exofs_snapshot_list(4, 0, 0, 0, 0, 0xDEAD), 0); // invalid fd -> err
     }
 
     #[test]
     fn test_sort_empty() {
         let mut v: Vec<SnapshotRef> = Vec::new();
-        sort_by_epoch(&mut v); // ne doit pas paniquer
+        sort_by_epoch(&mut v); // must not panic
     }
 
     #[test]
@@ -465,17 +465,17 @@ mod tests {
             }
             i = i.wrapping_add(1);
         }
-        // La prochaine insertion doit échouer
+        // Next insertion must fail
         assert!(register_snapshot(s, &[0xFF; 32]).is_err());
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires complémentaires
+// Additional utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Supprime une entrée du registre par son snapshot_id.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Removes an entry from the registry by its snapshot_id.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn unregister_snapshot(source: BlobId, snap_id: &[u8; 32]) -> ExofsResult<()> {
     let reg_id = registry_id(source);
     let ids = load_registry(reg_id)?;
@@ -502,7 +502,7 @@ pub fn unregister_snapshot(source: BlobId, snap_id: &[u8; 32]) -> ExofsResult<()
     save_registry(reg_id, &new_ids)
 }
 
-/// Retourne le snapshot le plus récent (epoch la plus haute) ou None.
+/// Returns the most recent snapshot (highest epoch) or None.
 pub fn latest_snapshot(source: BlobId) -> ExofsResult<Option<SnapshotRef>> {
     let args = SnapshotListArgs {
         flags: list_flags::SORT_EPOCH,

@@ -1,69 +1,69 @@
 // kernel/src/fs/exofs/core/config.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Config — paramètres boot-time ExoFS (tailles caches, seuils GC, profils)
+// Config — ExoFS boot-time parameters (cache sizes, GC thresholds, profiles)
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Cette structure est initialisée au montage depuis les options de montage
-// et les constantes par défaut. Elle est ensuite immuable.
+// This structure is initialized at mount time from mount options
+// and default constants. It is immutable afterwards.
 
 use crate::fs::exofs::core::error::ExofsError;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Configuration runtime ExoFS — fixée au montage, immuable après.
+/// ExoFS runtime configuration — set at mount time, immutable afterwards.
 pub struct ExofsConfig {
     // ── Caches ───────────────────────────────────────────────────────────────
-    /// Taille du cache d'objets logiques (en nombre d'entrées).
+    /// Logical object cache size (in number of entries).
     pub object_cache_size: AtomicUsize,
-    /// Taille du cache de blobs physiques (en nombre d'entrées).
+    /// Physical blob cache size (in number of entries).
     pub blob_cache_size: AtomicUsize,
-    /// Taille du cache de chemins dentry (en nombre d'entrées).
+    /// Dentry path cache size (in number of entries).
     pub path_cache_size: AtomicUsize,
-    /// Taille du cache d'extents (en nombre d'entrées).
+    /// Extent cache size (in number of entries).
     pub extent_cache_size: AtomicUsize,
 
     // ── GC ───────────────────────────────────────────────────────────────────
-    /// Seuil espace libre GC en % (déclenche GC si free < threshold).
+    /// GC free space threshold in % (triggers GC if free < threshold).
     pub gc_free_threshold_pct: AtomicU64,
-    /// Intervalle du timer GC en secondes.
+    /// GC timer interval in seconds.
     pub gc_timer_secs: AtomicU64,
-    /// Délai minimum entre déduplication et GC en epochs.
+    /// Minimum delay between deduplication and GC in epochs.
     pub gc_min_epoch_delay: AtomicU64,
-    /// Nombre maximum d'objets GC par cycle (évite les latences).
+    /// Maximum number of GC objects per cycle (avoids latency spikes).
     pub gc_max_objects_per_cycle: AtomicU64,
 
     // ── Writeback ────────────────────────────────────────────────────────────
-    /// Intervalle writeback en millisecondes.
+    /// Writeback interval in milliseconds.
     pub writeback_interval_ms: AtomicU64,
-    /// Nombre maximum d'objets dirty avant writeback forcé.
+    /// Maximum number of dirty objects before forced writeback.
     pub writeback_dirty_max: AtomicUsize,
 
     // ── Compression ──────────────────────────────────────────────────────────
-    /// Taille minimale pour activer la compression (en octets).
+    /// Minimum size to enable compression (in bytes).
     pub compress_min_size: AtomicUsize,
-    /// Niveau de compression (1 = rapide, 9 = meilleur ratio).
+    /// Compression level (1 = fast, 9 = best ratio).
     pub compress_level: AtomicUsize,
 
-    // ── Déduplication ────────────────────────────────────────────────────────
-    /// Taille minimale pour la déduplication (en octets).
+    // ── Deduplication ────────────────────────────────────────────────────────
+    /// Minimum size for deduplication (in bytes).
     pub dedup_min_size: AtomicUsize,
 
     // ── I/O ──────────────────────────────────────────────────────────────────
-    /// Profondeur de la file de requêtes I/O.
+    /// I/O request queue depth.
     pub io_queue_depth: AtomicUsize,
-    /// Taille du buffer de lecture préventive (octets, 0 = désactivé).
+    /// Readahead buffer size (bytes, 0 = disabled).
     pub readahead_size: AtomicU64,
 
-    // ── Sécurité ─────────────────────────────────────────────────────────────
-    /// Vrai si les checksums sont vérifiés systématiquement en lecture.
+    // ── Security ─────────────────────────────────────────────────────────────
+    /// True if checksums are systematically verified on read.
     pub verify_checksums_on_read: AtomicUsize, // 0 = false, 1 = true
-    /// Vrai si le chiffrement est requis pour les blobs Secret.
+    /// True if encryption is required for Secret blobs.
     pub require_encryption_for_secrets: AtomicUsize,
 }
 
 impl ExofsConfig {
-    /// Crée une configuration avec les valeurs par défaut équilibrées.
+    /// Creates a configuration with balanced default values.
     pub const fn default_config() -> Self {
         Self {
             object_cache_size: AtomicUsize::new(4096),
@@ -86,7 +86,7 @@ impl ExofsConfig {
         }
     }
 
-    // ── Accesseurs ────────────────────────────────────────────────────────────
+    // ── Accessors ─────────────────────────────────────────────────────────────
 
     #[inline]
     pub fn object_cache_size(&self) -> usize {
@@ -184,7 +184,7 @@ impl ExofsConfig {
         self.readahead_size.store(n, Ordering::Relaxed);
     }
 
-    /// Valide la configuration — retourne une erreur si un paramètre est hors limites.
+    /// Validates the configuration — returns an error if any parameter is out of bounds.
     pub fn validate(&self) -> Result<(), ExofsError> {
         let gc_pct = self.gc_free_threshold_pct();
         if gc_pct == 0 || gc_pct >= 100 {
@@ -203,28 +203,28 @@ impl ExofsConfig {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Profils de configuration
+// Configuration profiles
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Profil de configuration ExoFS.
+/// ExoFS configuration profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigProfile {
-    /// Profil équilibré — défaut.
+    /// Balanced profile — default.
     Balanced,
-    /// Profil performance — caches grands, GC moins fréquent, pas de vérif.
+    /// Performance profile — large caches, less frequent GC, no checksum verification.
     Performance,
-    /// Profil sécurité — checksum systématique, encryption requise, GC agressif.
+    /// Safety profile — systematic checksums, encryption required, aggressive GC.
     Safety,
-    /// Profil dev/test — GC désactivé, caches petits.
+    /// Dev/test profile — GC disabled, small caches.
     Development,
 }
 
 impl ConfigProfile {
-    /// Applique le profil à la configuration.
+    /// Applies the profile to the configuration.
     pub fn apply(&self, cfg: &ExofsConfig) {
         match self {
             ConfigProfile::Balanced => {
-                // Déjà les valeurs par défaut.
+                // Already uses default values.
             }
             ConfigProfile::Performance => {
                 cfg.set_object_cache_size(16_384);
@@ -253,7 +253,7 @@ impl ConfigProfile {
                 cfg.set_path_cache_size(1000);
                 cfg.set_gc_timer_secs(3600);
                 cfg.set_gc_free_threshold_pct(5);
-                cfg.set_readahead_size(0); // pas de readahead
+                cfg.set_readahead_size(0); // no readahead
                 cfg.verify_checksums_on_read.store(1, Ordering::Relaxed);
             }
         }
@@ -261,34 +261,34 @@ impl ConfigProfile {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MountOptions — options de montage parsées
+// MountOptions — parsed mount options
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Options de montage ExoFS (parsées depuis la ligne de commande kernel).
+/// ExoFS mount options (parsed from kernel command line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MountOptions {
-    /// Montage en lecture seule.
+    /// Read-only mount.
     pub read_only: bool,
-    /// Mode dégradé (montage malgré corruption mineure).
+    /// Degraded mode (mount despite minor corruption).
     pub degraded: bool,
-    /// Profil de configuration à appliquer.
+    /// Configuration profile to apply.
     pub profile: Option<ConfigProfile>,
-    /// Désactive le GC automatique.
+    /// Disables automatic GC.
     pub no_gc: bool,
-    /// Désactive la déduplication.
+    /// Disables deduplication.
     pub no_dedup: bool,
-    /// Désactive la compression.
+    /// Disables compression.
     pub no_compress: bool,
-    /// Active le mode debug.
+    /// Enables debug mode.
     pub debug: bool,
-    /// Taille de cache d'objets override (0 = utiliser le profil).
+    /// Object cache size override (0 = use profile).
     pub object_cache_override: usize,
-    /// Taille du readahead override en octets (0 = profil).
+    /// Readahead size override in bytes (0 = profile).
     pub readahead_override: u64,
 }
 
 impl MountOptions {
-    /// Options de montage par défaut (read-write, profil balanced).
+    /// Default mount options (read-write, balanced profile).
     pub const DEFAULT: Self = Self {
         read_only: false,
         degraded: false,
@@ -301,19 +301,19 @@ impl MountOptions {
         readahead_override: 0,
     };
 
-    /// Options de montage lecture seule.
+    /// Read-only mount options.
     pub const READ_ONLY: Self = Self {
         read_only: true,
         ..Self::DEFAULT
     };
 
-    /// Applique ces options à la configuration globale.
+    /// Applies these options to the global configuration.
     pub fn apply(&self, cfg: &ExofsConfig) {
-        // Profil en premier (définit les valeurs de base).
+        // Profile first (sets base values).
         if let Some(profile) = self.profile {
             profile.apply(cfg);
         }
-        // Overrides spécifiques.
+        // Specific overrides.
         if self.object_cache_override > 0 {
             cfg.set_object_cache_size(self.object_cache_override);
         }
@@ -325,25 +325,25 @@ impl MountOptions {
         }
     }
 
-    /// Retourne une erreur si les options sont incohérentes.
+    /// Returns an error if options are inconsistent.
     pub fn validate(&self) -> Result<(), ExofsError> {
-        // En mode read-only, les options d'écriture sont non pertinentes
-        // mais pas invalides — on les ignore silencieusement.
+        // In read-only mode, write options are irrelevant
+        // but not invalid — ignore them silently.
         Ok(())
     }
 }
 
-/// Configuration globale ExoFS — initialisée au montage.
+/// Global ExoFS configuration — initialized at mount time.
 pub static EXOFS_CONFIG: ExofsConfig = ExofsConfig::default_config();
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ConfigUpdate — delta de configuration pour hot-reload
+// ConfigUpdate — configuration delta for hot-reload
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Champs modifiables via hot-reload (sans démontage).
+/// Fields modifiable via hot-reload (without unmounting).
 ///
-/// Chaque variant correspond à un paramètre de `ExofsConfig` qui peut être
-/// mis à jour à chaud sans impact sur l'intégrité du volume monté.
+/// Each variant corresponds to an `ExofsConfig` parameter that can be
+/// updated live without impacting the integrity of the mounted volume.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConfigUpdate {
     ObjectCacheSize(usize),
@@ -358,10 +358,10 @@ pub enum ConfigUpdate {
 }
 
 impl ExofsConfig {
-    /// Applique un `ConfigUpdate` à chaud (atomic store Relaxed → Release pour visibilité).
+    /// Applies a `ConfigUpdate` live (atomic store Relaxed -> Release for visibility).
     ///
-    /// Les mises à jour sont atomiques : aucune fenêtre d'inconsistance entre
-    /// le lecteur et l'écrivain.
+    /// Updates are atomic: no inconsistency window between
+    /// reader and writer.
     pub fn apply_update(&self, update: ConfigUpdate) {
         match update {
             ConfigUpdate::ObjectCacheSize(v) => self.object_cache_size.store(v, Ordering::Release),
@@ -380,11 +380,11 @@ impl ExofsConfig {
         }
     }
 
-    /// Applique un batch de mises à jour.
+    /// Applies a batch of updates.
     ///
-    /// Toutes les mises à jour sont appliquées séquentiellement.
-    /// Si la validation d'une entrée échoue, les entrées déjà appliquées
-    /// sont conservées (pas de rollback) — l'appelant doit valider en amont.
+    /// All updates are applied sequentially.
+    /// If validation of an entry fails, already-applied entries
+    /// are kept (no rollback) — caller must validate beforehand.
     pub fn apply_updates(&self, updates: &[ConfigUpdate]) {
         for &u in updates {
             self.apply_update(u);
@@ -393,14 +393,14 @@ impl ExofsConfig {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ConfigBuilder — construction fluente d'une configuration de montage
+// ConfigBuilder — fluent construction of a mount configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// État intermédiaire pour construire une configuration avant montage.
+/// Intermediate state to build a configuration before mounting.
 ///
-/// Contrairement à `ExofsConfig` (atomique, statique), `ConfigBuilder` est
-/// entièrement sur la pile et sans synchronisation. On l'utilise avant montage,
-/// puis on l'applique à `EXOFS_CONFIG` via `ConfigBuilder::apply_to()`.
+/// Unlike `ExofsConfig` (atomic, static), `ConfigBuilder` is
+/// entirely stack-allocated and lock-free. It is used before mounting,
+/// then applied to `EXOFS_CONFIG` via `ConfigBuilder::apply_to()`.
 #[derive(Copy, Clone, Debug)]
 pub struct ConfigBuilder {
     object_cache_size: usize,
@@ -467,10 +467,10 @@ impl ConfigBuilder {
         self
     }
 
-    /// Valide la cohérence interne.
+    /// Validates internal consistency.
     ///
-    /// Retourne `Ok(())` si tous les paramètres sont dans des plages acceptables,
-    /// ou une description d'erreur en cas de problème.
+    /// Returns `Ok(())` if all parameters are within acceptable ranges,
+    /// or an error description if there is an issue.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.object_cache_size == 0 {
             return Err("object_cache_size ne peut pas être nul");
@@ -490,7 +490,7 @@ impl ConfigBuilder {
         Ok(())
     }
 
-    /// Applique la configuration vers un `ExofsConfig` existant.
+    /// Applies the configuration to an existing `ExofsConfig`.
     pub fn apply_to(&self, cfg: &ExofsConfig) {
         cfg.apply_updates(&[
             ConfigUpdate::ObjectCacheSize(self.object_cache_size),
@@ -513,15 +513,15 @@ impl Default for ConfigBuilder {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ConfigSnapshot — capture instantanée non-atomique de la configuration
+// ConfigSnapshot — non-atomic snapshot of the configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Capture à un instant T de tous les paramètres de `ExofsConfig`.
+/// Point-in-time snapshot of all `ExofsConfig` parameters.
 ///
-/// La capture est effectuée avec `Ordering::Acquire` afin de garantir que
-/// toutes les mises à jour antérieures utilisant `Ordering::Release` soient
-/// visibles. Utile pour passer la config à du code qui travaille sur une vue
-/// cohérente (ex. lors d'un montage ou d'un export de configuration).
+/// The snapshot is taken with `Ordering::Acquire` to ensure that
+/// all prior updates using `Ordering::Release` are visible.
+/// Useful for passing configuration to code that operates on a consistent
+/// view (e.g., during a mount or configuration export).
 #[derive(Copy, Clone, Debug)]
 pub struct ConfigSnapshot {
     pub object_cache_size: usize,
@@ -536,7 +536,7 @@ pub struct ConfigSnapshot {
 }
 
 impl ExofsConfig {
-    /// Prend un instantané cohérent de la configuration avec `Ordering::Acquire`.
+    /// Takes a consistent snapshot of the configuration with `Ordering::Acquire`.
     pub fn snapshot(&self) -> ConfigSnapshot {
         use core::sync::atomic::Ordering::Acquire;
         ConfigSnapshot {
@@ -554,9 +554,9 @@ impl ExofsConfig {
 }
 
 impl ConfigSnapshot {
-    /// Retourne un `ConfigBuilder` initialisé depuis ce snapshot.
+    /// Returns a `ConfigBuilder` initialized from this snapshot.
     ///
-    /// Permet de modifier légèrement la config et de réappliquer :
+    /// Allows slightly modifying the config and reapplying:
     /// ```rust
     /// let snap = EXOFS_CONFIG.snapshot();
     /// snap.to_builder().gc_timer_secs(60).apply_to(&EXOFS_CONFIG);

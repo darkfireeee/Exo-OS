@@ -1,30 +1,30 @@
 // kernel/src/fs/exofs/core/epoch_id.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// EpochId — compteur monotone, machine d'états, arithmétique d'epoch
+// EpochId — monotonic counter, state machine, epoch arithmetic
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLES :
-//   EPOCH-01 : EpochId monotone croissant, jamais décroissant.
-//   EPOCH-02 : Valeur 0 = invalide. Le premier epoch valide = 1.
-//   EPOCH-03 : Overflow u64 → erreur explicite (jamais silencieux, wrap interdit).
-//   EPOCH-04 : Transitions d'état strictement séquentielles.
-//   EPOCH-05 : GC ne peut collecter qu'un epoch dans état GcEligible.
+// RULES:
+//   EPOCH-01: Monotonically increasing EpochId, never decreasing.
+//   EPOCH-02: Value 0 = invalid. First valid epoch = 1.
+//   EPOCH-03: u64 overflow -> explicit error (never silent, wrapping forbidden).
+//   EPOCH-04: Strictly sequential state transitions.
+//   EPOCH-05: GC can only collect an epoch in GcEligible state.
 
 use crate::fs::exofs::core::error::{ExofsError, ExofsResult};
 use crate::fs::exofs::core::types::EpochId;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Compteur global monotone des epochs
+// Global monotonic epoch counter
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compteur global du prochain EpochId à allouer.
-/// Initialisé à 1 (0 = invalide, règle EPOCH-02).
+/// Global counter for the next EpochId to allocate.
+/// Initialized to 1 (0 = invalid, rule EPOCH-02).
 static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Tente d'allouer le prochain EpochId valide (incrémente atomiquement).
+/// Attempts to allocate the next valid EpochId (atomically increments).
 #[inline]
 pub fn try_next_epoch_id() -> ExofsResult<EpochId> {
     let prev = EPOCH_COUNTER.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
@@ -37,16 +37,16 @@ pub fn try_next_epoch_id() -> ExofsResult<EpochId> {
     Ok(EpochId(prev))
 }
 
-/// Alloue et retourne le prochain EpochId valide.
+/// Allocates and returns the next valid EpochId.
 ///
-/// Compatibilité avec les anciens appelants : en cas d'overflow, retourne la
-/// sentinelle `EpochId(u64::MAX)` sans avancer le compteur.
+/// Compatibility with legacy callers: on overflow, returns the
+/// sentinel `EpochId(u64::MAX)` without advancing the counter.
 #[inline]
 pub fn next_epoch_id() -> EpochId {
     try_next_epoch_id().unwrap_or(EpochId(u64::MAX))
 }
 
-/// Retourne l'EpochId courant sans l'incrémenter.
+/// Returns the current EpochId without incrementing it.
 #[inline]
 pub fn current_epoch_id() -> EpochId {
     EpochId(
@@ -57,14 +57,14 @@ pub fn current_epoch_id() -> EpochId {
     )
 }
 
-/// Restaure le compteur d'epoch au boot depuis la valeur persistée sur disque.
+/// Restores the epoch counter at boot from the persisted on-disk value.
 ///
 /// # Safety
-/// Doit être appelé UNE SEULE FOIS pendant le montage, avant toute allocation.
-/// Aucun thread ne doit allouer des EpochIds en parallèle.
+/// Must be called ONCE ONLY during mount, before any allocation.
+/// No thread may allocate EpochIds concurrently.
 pub fn restore_epoch_counter(last_committed: EpochId) {
     let next = last_committed.0.saturating_add(1);
-    // Ne jamais régresser sous la valeur courante (sécurité).
+    // Never regress below the current value (safety).
     let cur = EPOCH_COUNTER.load(Ordering::Relaxed);
     if next > cur {
         EPOCH_COUNTER.store(next, Ordering::SeqCst);
@@ -72,35 +72,35 @@ pub fn restore_epoch_counter(last_committed: EpochId) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochState — machine d'états du cycle de vie d'un epoch
+// EpochState — epoch lifecycle state machine
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// État du cycle de vie d'un Epoch.
+/// Lifecycle state of an Epoch.
 ///
-/// Transitions autorisées :
-///   Open → Committing → Committed → GcEligible → GcPending → Collected
-///   Open → Aborted
+/// Allowed transitions:
+///   Open -> Committing -> Committed -> GcEligible -> GcPending -> Collected
+///   Open -> Aborted
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EpochState {
-    /// Epoch ouvert : transactions en cours d'accumulation.
+    /// Open epoch: transactions currently accumulating.
     Open = 0,
-    /// Commit en cours (3 barrières NVMe en vol) — écriture EPOCH_LOCK.
+    /// Commit in progress (3 NVMe barriers in flight) — EPOCH_LOCK write.
     Committing = 1,
-    /// Epoch durci sur disque avec les 3 barrières NVMe.
+    /// Epoch hardened on disk with the 3 NVMe barriers.
     Committed = 2,
-    /// Délai GC ecoulé (>= GC_MIN_EPOCH_DELAY epochs plus récents existent).
+    /// GC delay elapsed (>= GC_MIN_EPOCH_DELAY newer epochs exist).
     GcEligible = 3,
-    /// GC a marqué l'epoch pour collecte — work item en file.
+    /// GC has marked the epoch for collection — work item queued.
     GcPending = 4,
-    /// Tous les P-Blobs de l'epoch ont été libérés.
+    /// All P-Blobs in the epoch have been freed.
     Collected = 5,
-    /// Commit annulé (panique, perte de courant pendant Committing).
+    /// Commit aborted (panic, power loss during Committing).
     Aborted = 6,
 }
 
 impl EpochState {
-    /// Convertit depuis la valeur on-disk (u8).
+    /// Converts from the on-disk value (u8).
     #[inline]
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -115,37 +115,37 @@ impl EpochState {
         }
     }
 
-    /// Sérialisation on-disk.
+    /// On-disk serialization.
     #[inline]
     pub fn as_u8(self) -> u8 {
         self as u8
     }
 
-    /// Retourne vrai si l'epoch est dans un état terminal (Collected ou Aborted).
+    /// Returns true if the epoch is in a terminal state (Collected or Aborted).
     #[inline]
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Collected | Self::Aborted)
     }
 
-    /// Retourne vrai si l'epoch est lisible (committed ou plus récent).
+    /// Returns true if the epoch is readable (committed or newer).
     #[inline]
     pub fn is_readable(self) -> bool {
         matches!(self, Self::Committed | Self::GcEligible | Self::GcPending)
     }
 
-    /// Retourne vrai si l'epoch peut être commité.
+    /// Returns true if the epoch can be committed.
     #[inline]
     pub fn can_commit(self) -> bool {
         matches!(self, Self::Open)
     }
 
-    /// Retourne vrai si le GC peut collecter cet epoch.
+    /// Returns true if GC can collect this epoch.
     #[inline]
     pub fn is_gc_eligible(self) -> bool {
         matches!(self, Self::GcEligible | Self::GcPending)
     }
 
-    /// Applique la transition demandée. Retourne Err si illégale.
+    /// Applies the requested transition. Returns Err if illegal.
     pub fn transition(self, to: Self) -> Result<Self, &'static str> {
         let ok = match (self, to) {
             (Self::Open, Self::Committing) => true,
@@ -180,34 +180,34 @@ impl core::fmt::Display for EpochState {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochStats — statistiques d'un epoch individuel
+// EpochStats — statistics for an individual epoch
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Statistiques collectées pendant la vie d'un epoch.
+/// Statistics collected during an epoch's lifetime.
 ///
-/// Stockées en RAM uniquement — jamais persistées on-disk directement.
-/// Le résumé est inclus dans l'EpochRecord lors du commit.
+/// Stored in RAM only — never persisted directly on-disk.
+/// The summary is included in the EpochRecord on commit.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EpochStats {
-    /// Nombre d'objets créés dans cet epoch.
+    /// Number of objects created in this epoch.
     pub objects_created: u32,
-    /// Nombre d'objets supprimés (soft-delete) dans cet epoch.
+    /// Number of objects deleted (soft-delete) in this epoch.
     pub objects_deleted: u32,
-    /// Nombre de blobs alloués dans cet epoch.
+    /// Number of blobs allocated in this epoch.
     pub blobs_allocated: u32,
-    /// Nombre de blobs libérés (décréments ref → 0) dans cet epoch.
+    /// Number of blobs freed (ref decrements -> 0) in this epoch.
     pub blobs_freed: u32,
-    /// Octets écrits dans cet epoch (données brutes).
+    /// Bytes written in this epoch (raw data).
     pub bytes_written: u64,
-    /// Nombre de relations créées dans cet epoch.
+    /// Number of relations created in this epoch.
     pub relations_created: u32,
-    /// Nombre de snapshots créés dans cet epoch.
+    /// Number of snapshots created in this epoch.
     pub snapshots_created: u16,
-    /// Nombre de paths modifiés dans cet epoch.
+    /// Number of paths modified in this epoch.
     pub paths_modified: u32,
-    /// Tick kernel au début de l'epoch (pour durée commit).
+    /// Kernel tick at epoch start (for commit duration).
     pub open_tick: u64,
-    /// Tick kernel à la fin du commit.
+    /// Kernel tick at commit end.
     pub commit_tick: u64,
 }
 
@@ -232,13 +232,13 @@ impl EpochStats {
         s
     }
 
-    /// Durée du commit en ticks.
+    /// Commit duration in ticks.
     #[inline]
     pub fn commit_duration_ticks(&self) -> u64 {
         self.commit_tick.saturating_sub(self.open_tick)
     }
 
-    /// Vrai si aucune modification n'a eu lieu (epoch vide).
+    /// True if no modifications occurred (empty epoch).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.objects_created == 0
@@ -249,13 +249,13 @@ impl EpochStats {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochRange — itérateur d'intervals d'epochs
+// EpochRange — epoch interval iterator
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Intervalle inclusif d'EpochIds [start, end].
+/// Inclusive interval of EpochIds [start, end].
 ///
-/// Utilisé par le GC, le recovery et les snapshots pour itérer
-/// sur des plages d'epochs sans collection.
+/// Used by GC, recovery, and snapshots to iterate
+/// over epoch ranges without allocation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EpochRange {
     pub start: EpochId,
@@ -263,41 +263,41 @@ pub struct EpochRange {
 }
 
 impl EpochRange {
-    /// Crée un EpochRange [start, end] (inclusif des deux bornes).
+    /// Creates an EpochRange [start, end] (inclusive of both bounds).
     ///
     /// # Panics
-    /// Panique si start > end (intervalle inversé = bug).
+    /// Panics if start > end (inverted interval = bug).
     #[inline]
     pub fn new(start: EpochId, end: EpochId) -> Self {
         assert!(start.0 <= end.0, "EpochRange: start > end");
         Self { start, end }
     }
 
-    /// Crée une plage d'un seul epoch.
+    /// Creates a range of a single epoch.
     #[inline]
     pub fn single(id: EpochId) -> Self {
         Self { start: id, end: id }
     }
 
-    /// Nombre d'epochs dans la plage (peut dépasser usize sur archs 32 bits).
+    /// Number of epochs in the range (may exceed usize on 32-bit archs).
     #[inline]
     pub fn count(&self) -> u64 {
         self.end.0.saturating_sub(self.start.0).saturating_add(1)
     }
 
-    /// Vrai si l'epoch est dans la plage.
+    /// True if the epoch is in the range.
     #[inline]
     pub fn contains(&self, id: EpochId) -> bool {
         id.0 >= self.start.0 && id.0 <= self.end.0
     }
 
-    /// Vrai si les deux plages se chevauchent.
+    /// True if the two ranges overlap.
     #[inline]
     pub fn overlaps(&self, other: &Self) -> bool {
         self.start.0 <= other.end.0 && other.start.0 <= self.end.0
     }
 
-    /// Intersection de deux plages. None si disjointes.
+    /// Intersection of two ranges. None if disjoint.
     #[inline]
     pub fn intersection(&self, other: &Self) -> Option<Self> {
         let s = self.start.0.max(other.start.0);
@@ -312,7 +312,7 @@ impl EpochRange {
         }
     }
 
-    /// Étend la plage pour inclure `id`.
+    /// Extends the range to include `id`.
     #[inline]
     pub fn extend_to(&mut self, id: EpochId) {
         if id.0 < self.start.0 {
@@ -323,7 +323,7 @@ impl EpochRange {
         }
     }
 
-    /// Itérateur simple (retourne tous les EpochIds comme u64).
+    /// Simple iterator (returns all EpochIds as u64).
     pub fn iter_u64(&self) -> impl Iterator<Item = u64> {
         self.start.0..=self.end.0
     }
@@ -336,10 +336,10 @@ impl core::fmt::Display for EpochRange {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonctions utilitaires d'EpochId
+// EpochId utility functions
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Comparateur d'epochs : retourne l'epoch la plus récente.
+/// Epoch comparator: returns the newer epoch.
 #[inline]
 pub fn max_epoch(a: EpochId, b: EpochId) -> EpochId {
     if a.0 >= b.0 {
@@ -349,7 +349,7 @@ pub fn max_epoch(a: EpochId, b: EpochId) -> EpochId {
     }
 }
 
-/// Comparateur d'epochs : retourne l'epoch la plus ancienne.
+/// Epoch comparator: returns the older epoch.
 #[inline]
 pub fn min_epoch(a: EpochId, b: EpochId) -> EpochId {
     if a.0 <= b.0 {
@@ -359,9 +359,9 @@ pub fn min_epoch(a: EpochId, b: EpochId) -> EpochId {
     }
 }
 
-/// Vérifie si deux epochs peuvent coexister sans risque de wrap u64.
+/// Checks whether two epochs can coexist without u64 wrap risk.
 ///
-/// Distance > u64::MAX/2 → probable wrap ou données corrompues (règle EPOCH-03).
+/// Distance > u64::MAX/2 -> likely wrap or corrupted data (rule EPOCH-03).
 #[inline]
 pub fn epoch_distance_sane(old: EpochId, new: EpochId) -> bool {
     if new.0 < old.0 {
@@ -370,15 +370,15 @@ pub fn epoch_distance_sane(old: EpochId, new: EpochId) -> bool {
     new.0 - old.0 < (u64::MAX / 2)
 }
 
-/// Retourne vrai si l'epoch `query` est dans la fenêtre [base, base+window).
+/// Returns true if epoch `query` is within the window [base, base+window).
 #[inline]
 pub fn epoch_in_window(base: EpochId, window: u64, query: EpochId) -> bool {
     query.0 >= base.0 && query.0 < base.0.saturating_add(window)
 }
 
-/// Retourne le nombre d'epochs entre `old` et `new` (signe positif = avance).
+/// Returns the number of epochs between `old` and `new` (positive sign = forward).
 ///
-/// Retourne None si la distance dépasse u64::MAX/2 (probable corruption).
+/// Returns None if the distance exceeds u64::MAX/2 (likely corruption).
 #[inline]
 pub fn epoch_distance(old: EpochId, new: EpochId) -> Option<u64> {
     if new.0 < old.0 {
@@ -392,15 +392,15 @@ pub fn epoch_distance(old: EpochId, new: EpochId) -> Option<u64> {
     }
 }
 
-/// Vrai si `candidate` est au moins `min_delay` epochs après `reference`.
+/// True if `candidate` is at least `min_delay` epochs after `reference`.
 ///
-/// Utilisé par le GC pour vérifier la règle GC_MIN_EPOCH_DELAY (RÈGLE GC-02).
+/// Used by GC to verify the GC_MIN_EPOCH_DELAY rule (RULE GC-02).
 #[inline]
 pub fn epoch_gc_eligible(reference: EpochId, candidate: EpochId, min_delay: u64) -> bool {
     candidate.0 >= reference.0.saturating_add(min_delay)
 }
 
-/// Retourne l'EpochId précédent, ou INVALID si déjà à 1.
+/// Returns the previous EpochId, or INVALID if already at 1.
 #[inline]
 pub fn epoch_prev(id: EpochId) -> EpochId {
     if id.0 <= 1 {
@@ -410,7 +410,7 @@ pub fn epoch_prev(id: EpochId) -> EpochId {
     }
 }
 
-/// Clamp un EpochId entre two bornes (utile pour le parcours de journaux).
+/// Clamps an EpochId between two bounds (useful for journal traversal).
 #[inline]
 pub fn epoch_clamp(id: EpochId, lo: EpochId, hi: EpochId) -> EpochId {
     if id.0 < lo.0 {
@@ -423,18 +423,18 @@ pub fn epoch_clamp(id: EpochId, lo: EpochId, hi: EpochId) -> EpochId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochCommitSummary — résumé compact pour persistance
+// EpochCommitSummary — compact summary for persistence
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résumé compact d'un epoch committé — inclus dans l'EpochRecord on-disk.
+/// Compact summary of a committed epoch — included in the on-disk EpochRecord.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EpochCommitSummary {
     pub epoch_id: u64,
     pub bytes_written: u64,
-    pub objects_delta: i32, // = created - deleted (peut être négatif)
+    pub objects_delta: i32, // = created - deleted (may be negative)
     pub blobs_freed: u32,
-    pub commit_duration: u32, // ticks (saturé à u32::MAX)
+    pub commit_duration: u32, // ticks (saturated at u32::MAX)
     pub state: u8,            // EpochState as u8
     pub flags: u8,            // EpochFlags
     pub _pad: [u8; 2],
@@ -462,13 +462,13 @@ impl EpochCommitSummary {
         }
     }
 
-    /// Retourne l'EpochId encapsulé.
+    /// Returns the encapsulated EpochId.
     #[inline]
     pub fn epoch_id(&self) -> EpochId {
         EpochId(self.epoch_id)
     }
 
-    /// Retourne l'état de l'epoch depuis le résumé.
+    /// Returns the epoch state from the summary.
     #[inline]
     pub fn state(&self) -> Option<EpochState> {
         EpochState::from_u8(self.state)
@@ -476,25 +476,25 @@ impl EpochCommitSummary {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochWindow — fenêtre glissante sur les epochs actifs
+// EpochWindow — sliding window over active epochs
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Fenêtre glissante sur les N derniers epochs (pour le GC et la rétention).
+/// Sliding window over the last N epochs (for GC and retention).
 ///
-/// Maintient [oldest_pinned .. current] comme la fenêtre des epochs actifs.
-/// Tout epoch en dehors de cette fenêtre est candidat au GC.
+/// Maintains [oldest_pinned .. current] as the active epoch window.
+/// Any epoch outside this window is a GC candidate.
 #[derive(Copy, Clone, Debug)]
 pub struct EpochWindow {
-    /// Premier epoch encore référencé (ancré par un snapshot ou un lecteur actif).
+    /// First epoch still referenced (pinned by a snapshot or an active reader).
     pub oldest_pinned: u64,
-    /// Epoch actuel (epoch en cours de construction).
+    /// Current epoch (epoch currently under construction).
     pub current: u64,
-    /// Taille maximale admise de la fenêtre (configuration).
+    /// Maximum allowed window size (configuration).
     pub max_window: u32,
 }
 
 impl EpochWindow {
-    /// Crée une fenêtre initiale avec un seul epoch (boot).
+    /// Creates an initial window with a single epoch (boot).
     pub fn new(initial_epoch: u64, max_window: u32) -> Self {
         Self {
             oldest_pinned: initial_epoch,
@@ -503,43 +503,43 @@ impl EpochWindow {
         }
     }
 
-    /// Avance la fenêtre vers un nouvel epoch courant.
+    /// Advances the window to a new current epoch.
     pub fn advance(&mut self, new_current: u64) {
         if new_current > self.current {
             self.current = new_current;
         }
-        // Nettoie oldest_pinned si la fenêtre devient trop grande.
+        // Trim oldest_pinned if the window grows too large.
         let window_size = self.current.saturating_sub(self.oldest_pinned);
         if window_size > self.max_window as u64 {
             self.oldest_pinned = self.current.saturating_sub(self.max_window as u64);
         }
     }
 
-    /// Épingle un epoch (l'empêche d'être collecté).
+    /// Pins an epoch (prevents it from being collected).
     ///
-    /// Si `epoch` est plus ancien que oldest_pinned, met à jour oldest_pinned.
+    /// If `epoch` is older than oldest_pinned, updates oldest_pinned.
     pub fn pin(&mut self, epoch: u64) {
         if epoch < self.oldest_pinned {
             self.oldest_pinned = epoch;
         }
     }
 
-    /// Retourne la taille de la fenêtre actuelle en epochs.
+    /// Returns the current window size in epochs.
     pub fn size(&self) -> u64 {
         self.current.saturating_sub(self.oldest_pinned)
     }
 
-    /// Vrai si un epoch est dans la fenêtre active (non candidat GC).
+    /// True if an epoch is inside the active window (not a GC candidate).
     pub fn is_active(&self, epoch: u64) -> bool {
         epoch >= self.oldest_pinned && epoch <= self.current
     }
 
-    /// Vrai si un epoch est candidat au GC (en dehors de la fenêtre).
+    /// True if an epoch is a GC candidate (outside the window).
     pub fn is_gc_candidate(&self, epoch: u64) -> bool {
         epoch < self.oldest_pinned
     }
 
-    /// Vrai si la fenêtre est à sa capacité maximale.
+    /// True if the window is at maximum capacity.
     pub fn is_full(&self) -> bool {
         self.size() >= self.max_window as u64
     }

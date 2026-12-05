@@ -1,38 +1,38 @@
 // kernel/src/fs/exofs/storage/heap_free_map.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Carte de blocs libres du heap ExoFS — bitmap par tranches de 64 blocs
+// ExoFS Heap Free-Block Map — bitmap in chunks of 64 blocks
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Chaque bit de la bitmap représente un bloc de 4 KB dans le heap.
-// Convention : 0 = libre, 1 = occupé (cohérent avec les allocateurs standard).
+// Each bit of the bitmap represents a 4 KB block in the heap.
+// Convention: 0 = free, 1 = occupied (consistent with standard allocators).
 //
-// Règles respectées :
-// - OOM-02   : try_reserve(n) avant tout push/resize sur Vec.
-// - ARITH-02 : checked_add pour les index de blocs.
-// - LOCK-04  : la carte est protégée par SpinLock à l'extérieur (dans HeapAllocator).
+// Rules enforced:
+// - OOM-02   : try_reserve(n) before every push/resize on Vec.
+// - ARITH-02 : checked_add for block indices.
+// - LOCK-04  : the map is protected externally by a SpinLock (in HeapAllocator).
 
 use crate::fs::exofs::core::ExofsError;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Nombre de blocs par mot bitmap (u64 = 64 bits).
+/// Number of blocks per bitmap word (u64 = 64 bits).
 const BLOCKS_PER_WORD: u64 = 64;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FreeRun — séquence de blocs libres contigus
+// FreeRun — contiguous sequence of free blocks
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Description d'une séquence de blocs libres contigus.
+/// Description of a contiguous sequence of free blocks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FreeRun {
-    /// Index du premier bloc (inclusif).
+    /// Index of the first block (inclusive).
     pub start: u64,
-    /// Nombre de blocs dans le run.
+    /// Number of blocks in the run.
     pub len: u64,
 }
 
@@ -40,30 +40,30 @@ pub struct FreeRun {
 // HeapFreeMap
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Carte de bits décrivant l'état libre/occupé de chaque bloc du heap.
+/// Bitmap describing the free/occupied state of each block in the heap.
 ///
-/// Convention : bit à 0 → bloc libre, bit à 1 → bloc occupé.
+/// Convention: bit 0 -> free block, bit 1 -> occupied block.
 ///
-/// La taille est fixée à la création (`total_blocks`).
-/// Les bits au-delà de `total_blocks` dans le dernier mot sont toujours à 1
-/// pour ne jamais être sélectionnés comme libres.
+/// Size is fixed at creation (`total_blocks`).
+/// Bits beyond `total_blocks` in the last word are always set to 1
+/// so they are never selected as free.
 pub struct HeapFreeMap {
-    /// Tableau de mots bitmap (u64 → 64 blocs).
+    /// Array of bitmap words (u64 -> 64 blocks).
     bits: Vec<u64>,
-    /// Nombre total de blocs représentés.
+    /// Total number of blocks represented.
     total_blocks: u64,
-    /// Nombre de blocs libres (mise à jour à chaque mark_used/mark_free).
+    /// Number of free blocks (updated on each mark_used/mark_free).
     free_count: u64,
-    /// Plus haut bloc utilisé connu (approximatif — optimisation du scan).
+    /// Highest known used block (approximate — scan optimization).
     high_water: u64,
 }
 
 impl HeapFreeMap {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Crée une carte où tous les blocs sont libres.
+    /// Creates a map where all blocks are free.
     ///
-    /// # Règle OOM-02 : try_reserve avant resize.
+    /// # Rule OOM-02: try_reserve before resize.
     pub fn new(total_blocks: u64) -> Result<Self, ExofsError> {
         if total_blocks == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -74,11 +74,11 @@ impl HeapFreeMap {
             .map_err(|_| ExofsError::NoMemory)?;
         bits.resize(n_words, 0u64);
 
-        // Masquer les bits au-delà de total_blocks dans le dernier mot.
+        // Mask bits beyond total_blocks in the last word.
         let rem = total_blocks % BLOCKS_PER_WORD;
         if rem != 0 && n_words > 0 {
             let last_valid_mask = (1u64 << rem) - 1;
-            bits[n_words - 1] = !last_valid_mask; // bits au-delà = 1 (occupé)
+            bits[n_words - 1] = !last_valid_mask; // bits beyond = 1 (occupied)
         }
 
         Ok(Self {
@@ -89,9 +89,9 @@ impl HeapFreeMap {
         })
     }
 
-    /// Crée une carte où tous les blocs sont occupés.
+    /// Creates a map where all blocks are occupied.
     ///
-    /// Utilisé pour initialiser avant de marquer les blocs libres.
+    /// Used to initialize before marking free blocks.
     pub fn new_full(total_blocks: u64) -> Result<Self, ExofsError> {
         if total_blocks == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -100,7 +100,7 @@ impl HeapFreeMap {
         let mut bits: Vec<u64> = Vec::new();
         bits.try_reserve(n_words)
             .map_err(|_| ExofsError::NoMemory)?;
-        bits.resize(n_words, u64::MAX); // tous occupés
+        bits.resize(n_words, u64::MAX); // all occupied
 
         Ok(Self {
             bits,
@@ -110,9 +110,9 @@ impl HeapFreeMap {
         })
     }
 
-    // ── Requêtes ─────────────────────────────────────────────────────────────
+    // ── Queries ──────────────────────────────────────────────────────────────
 
-    /// Retourne `true` si le bloc `block` est libre.
+    /// Returns `true` if `block` is free.
     #[inline]
     pub fn is_free(&self, block: u64) -> bool {
         if block >= self.total_blocks {
@@ -122,31 +122,31 @@ impl HeapFreeMap {
         (self.bits[word] >> bit) & 1 == 0
     }
 
-    /// Retourne `true` si le bloc `block` est occupé.
+    /// Returns `true` if `block` is occupied.
     #[inline]
     pub fn is_used(&self, block: u64) -> bool {
         !self.is_free(block)
     }
 
-    /// Nombre de blocs libres.
+    /// Number of free blocks.
     #[inline]
     pub fn free_blocks(&self) -> u64 {
         self.free_count
     }
 
-    /// Nombre de blocs occupés.
+    /// Number of occupied blocks.
     #[inline]
     pub fn used_blocks(&self) -> u64 {
         self.total_blocks.saturating_sub(self.free_count)
     }
 
-    /// Nombre total de blocs.
+    /// Total number of blocks.
     #[inline]
     pub fn total_blocks(&self) -> u64 {
         self.total_blocks
     }
 
-    /// Ratio d'utilisation en pourcentage (0..=100).
+    /// Usage ratio as a percentage (0..=100).
     pub fn used_pct(&self) -> u64 {
         if self.total_blocks == 0 {
             return 0;
@@ -154,13 +154,13 @@ impl HeapFreeMap {
         (self.used_blocks() as u128 * 100 / self.total_blocks as u128) as u64
     }
 
-    // ── Allocation (recherche) ────────────────────────────────────────────────
+    // ── Allocation (search) ───────────────────────────────────────────────────
 
-    /// Cherche un run de `n` blocs libres contigus — algorithme first-fit.
+    /// Searches for a run of `n` contiguous free blocks — first-fit algorithm.
     ///
-    /// Retourne l'index du premier bloc du run, ou `None`.
+    /// Returns the index of the first block in the run, or `None`.
     ///
-    /// # Règle ARITH-02 : checked_add pour run_len.
+    /// # Rule ARITH-02: checked_add for run_len.
     pub fn find_free_run(&self, n: u64) -> Option<u64> {
         if n == 0 || n > self.free_count {
             return None;
@@ -175,14 +175,14 @@ impl HeapFreeMap {
         while word_idx < n_words {
             let word = self.bits[word_idx];
 
-            // Optimisation : si le mot entier est plein, saute-le.
+            // Optimization: if the whole word is full, skip it.
             if word == u64::MAX {
                 run_len = 0;
                 word_idx += 1;
                 continue;
             }
 
-            // Analyse bit par bit dans ce mot.
+            // Bit-by-bit scan in this word.
             for bit in 0u64..BLOCKS_PER_WORD {
                 let block = (word_idx as u64)
                     .checked_mul(BLOCKS_PER_WORD)
@@ -193,7 +193,7 @@ impl HeapFreeMap {
                 }
 
                 if (word >> bit) & 1 == 0 {
-                    // Bloc libre.
+                    // Free block.
                     if run_len == 0 {
                         run_start = block;
                     }
@@ -202,7 +202,7 @@ impl HeapFreeMap {
                         return Some(run_start);
                     }
                 } else {
-                    // Bloc occupé — réinitialise le run.
+                    // Occupied block — reset the run.
                     run_len = 0;
                 }
             }
@@ -211,15 +211,15 @@ impl HeapFreeMap {
         None
     }
 
-    /// Cherche un run de `n` blocs libres contigus en partant de `hint`.
+    /// Searches for a run of `n` contiguous free blocks starting from `hint`.
     ///
-    /// Essaie d'abord depuis `hint`, puis depuis le début si non trouvé.
+    /// Tries from `hint` first, then from the beginning if not found.
     pub fn find_free_run_hint(&self, n: u64, hint: u64) -> Option<u64> {
-        // Chercher depuis hint.
+        // Search from hint.
         if let Some(r) = self.find_free_run_from(n, hint) {
             return Some(r);
         }
-        // Fallback depuis le début.
+        // Fallback from the beginning.
         if hint > 0 {
             self.find_free_run_from(n, 0)
         } else {
@@ -227,7 +227,7 @@ impl HeapFreeMap {
         }
     }
 
-    /// Cherche un run de `n` blocs libres en partant de `start_block`.
+    /// Searches for a run of `n` free blocks starting from `start_block`.
     fn find_free_run_from(&self, n: u64, start_block: u64) -> Option<u64> {
         let mut run_start = 0u64;
         let mut run_len = 0u64;
@@ -250,9 +250,9 @@ impl HeapFreeMap {
 
     // ── Modification ──────────────────────────────────────────────────────────
 
-    /// Marque `n` blocs à partir de `start` comme occupés.
+    /// Marks `n` blocks starting at `start` as occupied.
     ///
-    /// Retourne le nombre de blocs réellement marqués (peut être < n si débordement).
+    /// Returns the number of blocks actually marked (may be < n on bounds clamp).
     pub fn mark_used(&mut self, start: u64, n: u64) -> u64 {
         let mut marked = 0u64;
         let end = start.saturating_add(n).min(self.total_blocks);
@@ -260,13 +260,13 @@ impl HeapFreeMap {
         for block in start..end {
             let (word, bit) = word_bit(block);
             if self.bits[word] & (1 << bit) == 0 {
-                // Était libre → marquer occupé.
+                // Was free -> mark occupied.
                 self.bits[word] |= 1 << bit;
                 self.free_count = self.free_count.saturating_sub(1);
             }
             marked = marked.saturating_add(1);
 
-            // Mise à jour high_water.
+            // Update high_water.
             if block > self.high_water {
                 self.high_water = block;
             }
@@ -274,9 +274,9 @@ impl HeapFreeMap {
         marked
     }
 
-    /// Marque `n` blocs à partir de `start` comme libres.
+    /// Marks `n` blocks starting at `start` as free.
     ///
-    /// Retourne le nombre de blocs réellement libérés.
+    /// Returns the number of blocks actually freed.
     pub fn mark_free(&mut self, start: u64, n: u64) -> u64 {
         let mut freed = 0u64;
         let end = start.saturating_add(n).min(self.total_blocks);
@@ -284,7 +284,7 @@ impl HeapFreeMap {
         for block in start..end {
             let (word, bit) = word_bit(block);
             if self.bits[word] & (1 << bit) != 0 {
-                // Était occupé → marquer libre.
+                // Was occupied -> mark free.
                 self.bits[word] &= !(1 << bit);
                 self.free_count = self.free_count.saturating_add(1);
             }
@@ -293,21 +293,21 @@ impl HeapFreeMap {
         freed
     }
 
-    /// Marque un seul bloc comme occupé.
+    /// Marks a single block as occupied.
     #[inline]
     pub fn mark_one_used(&mut self, block: u64) {
         self.mark_used(block, 1);
     }
 
-    /// Marque un seul bloc comme libre.
+    /// Marks a single block as free.
     #[inline]
     pub fn mark_one_free(&mut self, block: u64) {
         self.mark_free(block, 1);
     }
 
-    // ── Analyse ───────────────────────────────────────────────────────────────
+    // ── Analysis ──────────────────────────────────────────────────────────────
 
-    /// Construit la liste des runs libres (OOM-02 : try_reserve).
+    /// Builds the list of free runs (OOM-02: try_reserve).
     pub fn free_runs(&self) -> Result<Vec<FreeRun>, ExofsError> {
         let mut runs: Vec<FreeRun> = Vec::new();
         let mut run_start = 0u64;
@@ -330,7 +330,7 @@ impl HeapFreeMap {
             }
         }
 
-        // Dernier run en cours.
+        // Last active run.
         if in_run {
             runs.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
             runs.push(FreeRun {
@@ -341,7 +341,7 @@ impl HeapFreeMap {
         Ok(runs)
     }
 
-    /// Nombre de runs libres (utile pour mesurer la fragmentation).
+    /// Number of free runs (useful for measuring fragmentation).
     pub fn free_run_count(&self) -> u64 {
         let mut count = 0u64;
         let mut in_run = false;
@@ -359,7 +359,7 @@ impl HeapFreeMap {
         count
     }
 
-    /// Longueur du plus grand run libre.
+    /// Length of the largest free run.
     pub fn largest_free_run(&self) -> u64 {
         let mut max_len = 0u64;
         let mut run_len = 0u64;
@@ -377,7 +377,7 @@ impl HeapFreeMap {
         max_len
     }
 
-    /// Taux de fragmentation : 0 = compact, 100 = très fragmenté.
+    /// Fragmentation rate: 0 = compact, 100 = heavily fragmented.
     pub fn fragmentation_pct(&self) -> u8 {
         if self.free_count == 0 {
             return 0;
@@ -386,21 +386,21 @@ impl HeapFreeMap {
         if runs <= 1 {
             return 0;
         }
-        // Fragmentation = (runs - 1) / free_count × 100.
+        // Fragmentation = (runs - 1) / free_count * 100.
         (((runs.saturating_sub(1)) as u128 * 100) / self.free_count as u128).min(100) as u8
     }
 
-    /// Retourne le high-water mark (plus haut bloc alloué connu).
+    /// Returns the high-water mark (highest known allocated block).
     #[inline]
     pub fn high_water(&self) -> u64 {
         self.high_water
     }
 
-    // ── Persistance ───────────────────────────────────────────────────────────
+    // ── Persistence ───────────────────────────────────────────────────────────
 
-    /// Retourne une référence sur le slice de mots bitmap.
+    /// Returns a reference to the bitmap words slice.
     ///
-    /// Utilisé pour la persistance de la carte de bits sur disque.
+    /// Used for persisting the bitmap to disk.
     #[inline]
     pub fn bitmap_words(&self) -> &[u64] {
         &self.bits
@@ -408,23 +408,23 @@ impl HeapFreeMap {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires internes
+// Internal utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule le nombre de mots u64 nécessaires pour `n` blocs.
+/// Computes the number of u64 words required for `n` blocks.
 #[inline]
 fn words_for_blocks(n: u64) -> usize {
     ((n.saturating_add(BLOCKS_PER_WORD - 1)) / BLOCKS_PER_WORD) as usize
 }
 
-/// Retourne (index_mot, index_bit) pour un numéro de bloc.
+/// Returns (word_index, bit_index) for a block number.
 #[inline]
 fn word_bit(block: u64) -> (usize, u64) {
     ((block / BLOCKS_PER_WORD) as usize, block % BLOCKS_PER_WORD)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -473,29 +473,29 @@ mod tests {
     #[test]
     fn test_fragmentation_pct() {
         let mut m = HeapFreeMap::new(10).test_unwrap();
-        // Pattern: libre, occupé, libre, occupé, libre → 3 runs libres.
+        // Pattern: free, occupied, free, occupied, free -> 3 free runs.
         m.mark_used(1, 1);
         m.mark_used(3, 1);
         m.mark_used(5, 1);
-        // Fragmentation = (3-1) / 7 × 100 ≈ 28%.
+        // Fragmentation = (3-1) / 7 * 100 ~= 28%.
         assert!(m.fragmentation_pct() > 0);
     }
 
     #[test]
     fn test_full_boundary_bits() {
-        // Vérifie que les blocs extra au-delà de total_blocks sont bien à "occupé".
+        // Verifies that extra blocks beyond total_blocks are marked "occupied".
         let m = HeapFreeMap::new(65).test_unwrap();
-        // total_blocks = 65 → 2 mots (128 bits) → bits 65..127 = 1 (occupé).
+        // total_blocks = 65 -> 2 words (128 bits) -> bits 65..127 = 1 (occupied).
         assert!(m.is_free(0));
         assert!(m.is_free(64));
-        assert!(!m.is_free(65)); // hors bornes → false
+        assert!(!m.is_free(65)); // out of bounds -> false
     }
 
     #[test]
     fn test_largest_free_run() {
         let mut m = HeapFreeMap::new(20).test_unwrap();
-        m.mark_used(5, 5); // blocs 5..9 occupés
-                           // Deux runs libres : [0..4] (5 blocs) et [10..19] (10 blocs).
+        m.mark_used(5, 5); // blocks 5..9 occupied
+                           // Two free runs: [0..4] (5 blocks) and [10..19] (10 blocks).
         assert_eq!(m.largest_free_run(), 10);
     }
 }

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_loader.rs
-// ObjectLoader — reconstruction d'un LogicalObject depuis disque.
+// ObjectLoader — reconstruction of a LogicalObject from disk.
 //
-// Règles :
-//   HDR-03   : LogicalObjectDisk.verify() AVANT toute utilisation
-//   DAG-01   : PAS d'import storage/, ipc/, process/, arch/ — lecture injectée
-//   ARITH-02 : checked_add / saturating_* partout
-//   OOM-02   : try_reserve partout
+// Rules:
+//   HDR-03   : LogicalObjectDisk.verify() BEFORE any use
+//   DAG-01   : NO imports from storage/, ipc/, process/, arch/ — injected read
+//   ARITH-02 : checked_add / saturating_* everywhere
+//   OOM-02   : try_reserve everywhere
 
 use alloc::sync::Arc;
 use core::fmt;
@@ -19,23 +19,23 @@ use crate::fs::exofs::objects::logical_object::{
 };
 use crate::scheduler::sync::rwlock::RwLock;
 
-// ── Type de fonction de lecture (DAG-01 : injection) ──────────────────────────
+// ── Read function type (DAG-01: injection) ────────────────────────────────────
 
-/// Type de la fonction de lecture disque injectée (DAG-01 : ni storage ni ipc).
+/// Type of the injected disk read function (DAG-01: neither storage nor ipc).
 ///
 /// `fn(offset, buf) -> ExofsResult<()>`
-/// Lit exactement `buf.len()` octets depuis `offset` sur disque.
+/// Reads exactly `buf.len()` bytes from `offset` on disk.
 pub type ReadFn = fn(DiskOffset, &mut [u8]) -> ExofsResult<()>;
 
-// ── Paramètres de chargement ───────────────────────────────────────────────────
+// ── Load parameters ────────────────────────────────────────────────────────────
 
-/// Paramètres pour le chargement d'un LogicalObject.
+/// Parameters for loading a LogicalObject.
 pub struct LoadParams {
-    /// Offset disque du LogicalObjectDisk.
+    /// Disk offset of the LogicalObjectDisk.
     pub disk_offset: DiskOffset,
-    /// Vrai si les données inline doivent être vérifiées contre le BlobId.
+    /// True if inline data must be verified against the BlobId.
     pub verify_content: bool,
-    /// Fonction de lecture injectée (DAG-01).
+    /// Injected read function (DAG-01).
     pub read_fn: ReadFn,
 }
 
@@ -49,31 +49,31 @@ impl LoadParams {
     }
 }
 
-// ── Résultat de chargement ─────────────────────────────────────────────────────
+// ── Load result ────────────────────────────────────────────────────────────────
 
-/// Résultat d'un chargement réussi.
+/// Result of a successful load.
 pub struct LoadResult {
-    /// Référence à l'objet chargé.
+    /// Reference to the loaded object.
     pub object: LogicalObjectRef,
-    /// Offset disque depuis lequel il a été lu.
+    /// Disk offset from which it was read.
     pub disk_offset: DiskOffset,
-    /// Taille effective lue (LogicalObjectDisk = 256 B minimum).
+    /// Effective bytes read (LogicalObjectDisk = 256 B minimum).
     pub bytes_read: usize,
 }
 
 // ── ObjectLoader ───────────────────────────────────────────────────────────────
 
-/// Charge et reconstruit un `LogicalObject` depuis la représentation on-disk.
+/// Loads and reconstructs a `LogicalObject` from its on-disk representation.
 ///
-/// DAG-01 : la lecture physique est fournie par l'appelant via `LoadParams.read_fn`.
-/// HDR-03 : `LogicalObjectDisk.verify()` est appelé en premier sur le buffer.
+/// DAG-01: physical read is provided by the caller via `LoadParams.read_fn`.
+/// HDR-03: `LogicalObjectDisk.verify()` is called first on the buffer.
 pub struct ObjectLoader;
 
 impl ObjectLoader {
     fn disk_to_bytes(disk: &LogicalObjectDisk) -> [u8; 256] {
         let mut out = [0u8; 256];
-        // SAFETY: LogicalObjectDisk est #[repr(C)] et les appels sont protégés
-        // par les assertions de taille du module logical_object.
+        // SAFETY: LogicalObjectDisk is #[repr(C)] and callers are guarded
+        // by the size assertions in the logical_object module.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 disk as *const LogicalObjectDisk as *const u8,
@@ -84,36 +84,36 @@ impl ObjectLoader {
         out
     }
 
-    // ── Chargement principal ───────────────────────────────────────────────────
+    // ── Primary load ───────────────────────────────────────────────────────────
 
-    /// Charge un `LogicalObject` depuis son offset disque.
+    /// Loads a `LogicalObject` from its disk offset.
     ///
-    /// Protocole :
-    /// 1. Lire 256 octets (= `size_of::<LogicalObjectDisk>()`) via `read_fn`.
-    /// 2. Vérifier le checksum et la version (HDR-03).
-    /// 3. Reconstruire le `LogicalObject` in-memory.
-    /// 4. Si inline + verify_content, vérifier le BlobId du payload.
+    /// Protocol:
+    /// 1. Read 256 bytes (= `size_of::<LogicalObjectDisk>()`) via `read_fn`.
+    /// 2. Verify checksum and version (HDR-03).
+    /// 3. Reconstruct the in-memory `LogicalObject`.
+    /// 4. If inline + verify_content, verify the payload BlobId.
     pub fn load(params: &LoadParams) -> ExofsResult<LoadResult> {
         let disk_size = mem::size_of::<LogicalObjectDisk>();
 
-        // Buffer on-stack, initialisation explicite.
+        // On-stack buffer, explicit initialization.
         let mut buf = [0u8; mem::size_of::<LogicalObjectDisk>()];
         assert_eq!(buf.len(), 256, "LogicalObjectDisk doit être 256 octets");
 
-        // Lecture via la fonction injectée (DAG-01).
+        // Read via the injected function (DAG-01).
         (params.read_fn)(params.disk_offset, &mut buf)?;
 
-        // SAFETY: LogicalObjectDisk est #[repr(C, packed)], buf est aligné.
+        // SAFETY: LogicalObjectDisk is #[repr(C, packed)], buf is aligned.
         let lod: LogicalObjectDisk =
             unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const LogicalObjectDisk) };
 
-        // HDR-03 : vérifie checksum et version AVANT toute utilisation.
+        // HDR-03: verify checksum and version BEFORE any use.
         lod.verify()?;
 
-        // Reconstruction de l'objet in-memory.
+        // Reconstruct in-memory object.
         let obj = LogicalObject::from_disk(&lod)?;
 
-        // Vérification optionnelle du contenu inline.
+        // Optional inline content verification.
         if params.verify_content && obj.is_inline() {
             Self::verify_inline_content(&obj)?;
         }
@@ -128,16 +128,16 @@ impl ObjectLoader {
         })
     }
 
-    /// Charge un `LogicalObject` avec un buffer pré-rempli (évite une lecture
-    /// disque si le buffer est déjà en cache).
+    /// Loads a `LogicalObject` from a pre-filled buffer (avoids a disk read
+    /// if the buffer is already cached).
     ///
-    /// HDR-03 : `verify()` est appelé en premier sur le buffer.
+    /// HDR-03: `verify()` is called first on the buffer.
     pub fn load_from_buf(
         buf: &[u8; 256],
         _disk_offset: DiskOffset,
         verify_content: bool,
     ) -> ExofsResult<LogicalObjectRef> {
-        // SAFETY: LogicalObjectDisk est #[repr(C, packed)], même taille.
+        // SAFETY: LogicalObjectDisk is #[repr(C, packed)], same size.
         let lod: LogicalObjectDisk =
             unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const LogicalObjectDisk) };
         lod.verify()?;
@@ -151,10 +151,10 @@ impl ObjectLoader {
         Ok(Arc::new(RwLock::new(obj)))
     }
 
-    /// Charge en batch plusieurs objets contigus sur disque.
+    /// Batch-loads multiple contiguous objects on disk.
     ///
-    /// OOM-02 : alloue le vecteur en une opération.
-    /// DAG-01 : toujours via `read_fn`.
+    /// OOM-02: allocates the vector in one operation.
+    /// DAG-01: always via `read_fn`.
     pub fn load_batch(
         base_offset: DiskOffset,
         count: usize,
@@ -184,11 +184,11 @@ impl ObjectLoader {
         Ok(results)
     }
 
-    // ── Vérification de contenu inline ────────────────────────────────────────
+    // ── Inline content verification ───────────────────────────────────────────
 
-    /// Vérifie que les données inline correspondent au BlobId de l'objet.
+    /// Verifies that inline data matches the object's BlobId.
     ///
-    /// HDR-03 / HASH-01 : recalcule Blake3 et compare.
+    /// HDR-03 / HASH-01: recomputes Blake3 and compares.
     fn verify_inline_content(obj: &LogicalObject) -> ExofsResult<()> {
         if let Some(inline) = obj.physical_ref.as_inline() {
             inline.validate()?;
@@ -200,11 +200,11 @@ impl ObjectLoader {
         Ok(())
     }
 
-    // ── Sérialisation ─────────────────────────────────────────────────────────
+    // ── Serialization ─────────────────────────────────────────────────────────
 
-    /// Sérialise un `LogicalObject` vers son buffer on-disk pour écriture.
+    /// Serializes a `LogicalObject` to its on-disk buffer for writing.
     ///
-    /// Retourne les 256 octets avec le checksum calculé.
+    /// Returns the 256 bytes with the computed checksum.
     pub fn serialize(obj_ref: &LogicalObjectRef) -> [u8; 256] {
         let obj = obj_ref.read();
         let disk = obj.to_disk();
@@ -214,7 +214,7 @@ impl ObjectLoader {
 
 // ── LoaderStats ────────────────────────────────────────────────────────────────
 
-/// Statistiques du loader.
+/// Loader statistics.
 #[derive(Default, Debug)]
 pub struct LoaderStats {
     pub total_reads: u64,
@@ -312,7 +312,7 @@ mod tests {
         let buf = make_disk();
         let obj_ref = ObjectLoader::load_from_buf(&buf, DiskOffset(0), false).test_unwrap();
         let out = ObjectLoader::serialize(&obj_ref);
-        // Le checksum doit être cohérent.
+        // Checksum must remain consistent.
         let obj2 = ObjectLoader::load_from_buf(&out, DiskOffset(0), false).test_unwrap();
         let o1 = obj_ref.read();
         let o2 = obj2.read();

@@ -1,11 +1,11 @@
-//! FixedChunker — découpage à taille fixe pour la déduplication (no_std).
+//! FixedChunker — fixed-size chunking for deduplication (no_std).
 //!
-//! Divise un flux de données en chunks de taille constante, avec gestion
-//! du dernier chunk (potentiellement plus petit).
+//! Splits a data stream into fixed-size chunks, handling
+//! the last chunk (potentially smaller).
 //!
-//! RECUR-01 : aucune récursion — boucle while.
-//! OOM-02   : try_reserve sur tous les Vec.
-//! ARITH-02 : checked / saturating / wrapping sur toutes les arithmétiques.
+//! RECUR-01: no recursion — while loop.
+//! OOM-02  : try_reserve on all Vecs.
+//! ARITH-02: checked / saturating / wrapping on all arithmetic.
 
 use super::chunk_fingerprint::{blake3_hash, fnv1a64, ChunkFingerprint};
 use super::chunking::{ChunkBoundary, ChunkStats, Chunker, DedupChunk, CHUNK_MAX_PER_BLOB};
@@ -13,35 +13,35 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille de chunk par défaut pour le chunker fixe (4 KiB).
+/// Default chunk size for the fixed chunker (4 KiB).
 pub const FIXED_DEFAULT_CHUNK_SIZE: usize = 4096;
-/// Taille minimale acceptée.
+/// Minimum accepted size.
 pub const FIXED_MIN_CHUNK_SIZE: usize = 1;
-/// Taille maximale acceptée (64 KiB).
+/// Maximum accepted size (64 KiB).
 pub const FIXED_MAX_CHUNK_SIZE: usize = 65536;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FixedChunkerConfig
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Configuration du chunker fixe.
+/// Fixed chunker configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct FixedChunkerConfig {
-    /// Taille de chunk en octets.
+    /// Chunk size in bytes.
     pub chunk_size: usize,
-    /// Inclure les données dans chaque DedupChunk.
+    /// Include data in each DedupChunk.
     pub include_data: bool,
-    /// Aligner les chunks sur `chunk_size` (padding du dernier avec 0).
+    /// Align chunks to `chunk_size` (pad the last one with 0).
     pub pad_last_chunk: bool,
-    /// Calculer le fast_hash (FNV-1a) en supplément du blake3.
+    /// Compute fast_hash (FNV-1a) in addition to blake3.
     pub compute_fast_hash: bool,
 }
 
 impl FixedChunkerConfig {
-    /// Configuration par défaut (4 KiB, avec données, sans padding).
+    /// Default configuration (4 KiB, with data, without padding).
     pub fn default() -> Self {
         Self {
             chunk_size: FIXED_DEFAULT_CHUNK_SIZE,
@@ -51,7 +51,7 @@ impl FixedChunkerConfig {
         }
     }
 
-    /// Valide la configuration.
+    /// Validates the configuration.
     pub fn validate(&self) -> ExofsResult<()> {
         if self.chunk_size < FIXED_MIN_CHUNK_SIZE || self.chunk_size > FIXED_MAX_CHUNK_SIZE {
             return Err(ExofsError::InvalidArgument);
@@ -64,13 +64,13 @@ impl FixedChunkerConfig {
 // FixedChunker
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Découpeur à taille fixe.
+/// Fixed-size chunker.
 pub struct FixedChunker {
     config: FixedChunkerConfig,
 }
 
 impl FixedChunker {
-    /// Crée un chunker avec la taille spécifiée.
+    /// Creates a chunker with the specified size.
     pub fn new(chunk_size: usize) -> ExofsResult<Self> {
         let config = FixedChunkerConfig {
             chunk_size,
@@ -80,27 +80,27 @@ impl FixedChunker {
         Ok(Self { config })
     }
 
-    /// Crée un chunker avec configuration complète.
+    /// Creates a chunker with full configuration.
     pub fn with_config(config: FixedChunkerConfig) -> ExofsResult<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// Crée un chunker par défaut (4 KiB).
+    /// Creates a default chunker (4 KiB).
     pub fn default_chunker() -> Self {
         Self {
             config: FixedChunkerConfig::default(),
         }
     }
 
-    /// Retourne la taille de chunk configurée.
+    /// Returns the configured chunk size.
     pub fn chunk_size(&self) -> usize {
         self.config.chunk_size
     }
 
-    /// Calcule le nombre de chunks pour `data_len` octets.
+    /// Computes the number of chunks for `data_len` bytes.
     ///
-    /// ARITH-02 : checked_add pour éviter débordement.
+    /// ARITH-02: checked_add to prevent overflow.
     pub fn chunk_count_for(&self, data_len: usize) -> ExofsResult<usize> {
         if data_len == 0 {
             return Ok(0);
@@ -117,9 +117,9 @@ impl FixedChunker {
         Ok(count)
     }
 
-    /// Construit le buffer paddé du dernier chunk.
+    /// Builds the padded buffer of the last chunk.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     fn pad_chunk(&self, data: &[u8]) -> ExofsResult<Vec<u8>> {
         let cs = self.config.chunk_size;
         let mut buf: Vec<u8> = Vec::new();
@@ -129,9 +129,9 @@ impl FixedChunker {
         Ok(buf)
     }
 
-    /// Découpe `data` en frontières (pas de calcul d'empreinte).
+    /// Splits `data` into boundaries (no fingerprint computation).
     ///
-    /// RECUR-01 : boucle while.
+    /// RECUR-01: while loop.
     pub fn compute_boundaries_only(&self, data: &[u8]) -> ExofsResult<Vec<ChunkBoundary>> {
         let total = data.len();
         if total == 0 {
@@ -155,10 +155,10 @@ impl FixedChunker {
 }
 
 impl Chunker for FixedChunker {
-    /// Découpe `data` en chunks.
+    /// Splits `data` into chunks.
     ///
-    /// RECUR-01 : boucle while.
-    /// OOM-02   : try_reserve.
+    /// RECUR-01: while loop.
+    /// OOM-02  : try_reserve.
     fn chunk(&self, data: &[u8]) -> ExofsResult<Vec<DedupChunk>> {
         let total = data.len();
         if total == 0 {
@@ -211,10 +211,10 @@ impl Chunker for FixedChunker {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BatchFixedChunker — chunker batch sur plusieurs blobs
+// BatchFixedChunker — batch chunker across multiple blobs
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat du découpage d'un blob.
+/// Result of chunking a blob.
 #[derive(Debug)]
 pub struct FixedChunkResult {
     pub blob_idx: usize,
@@ -222,7 +222,7 @@ pub struct FixedChunkResult {
     pub stats: ChunkStats,
 }
 
-/// Chunker batch permettant de traiter plusieurs blobs d'un coup.
+/// Batch chunker allowing multiple blobs to be processed at once.
 pub struct BatchFixedChunker {
     inner: FixedChunker,
 }
@@ -234,9 +234,9 @@ impl BatchFixedChunker {
         })
     }
 
-    /// Découpe un batch de blobs.
+    /// Chunks a batch of blobs.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn chunk_batch(&self, blobs: &[&[u8]]) -> ExofsResult<Vec<FixedChunkResult>> {
         let mut results: Vec<FixedChunkResult> = Vec::new();
         results
@@ -254,9 +254,9 @@ impl BatchFixedChunker {
         Ok(results)
     }
 
-    /// Retourne les empreintes de tous les chunks de tous les blobs.
+    /// Returns the fingerprints of all chunks from all blobs.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn all_fingerprints(&self, blobs: &[&[u8]]) -> ExofsResult<Vec<ChunkFingerprint>> {
         let mut fps: Vec<ChunkFingerprint> = Vec::new();
         for &blob in blobs {
@@ -385,20 +385,20 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SlidingWindowChunker — chunker fixe avec fenêtre glissante de détection
+// SlidingWindowChunker — fixed chunker with sliding window detection
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Chunker fixe avec fenêtre glissante pour détecter les duplicata partiels.
+/// Fixed chunker with sliding window to detect partial duplicates.
 ///
-/// Produit des chunks chevauchants (overlap) pour améliorer la détection
-/// de similarité dans les blobs légèrement modifiés.
+/// Produces overlapping chunks to improve similarity detection
+/// in slightly modified blobs.
 pub struct SlidingWindowChunker {
     chunk_size: usize,
-    step: usize, // < chunk_size pour le chevauchement
+    step: usize, // < chunk_size for overlap
 }
 
 impl SlidingWindowChunker {
-    /// Crée un chunker avec chevauchement. `step` doit être < `chunk_size`.
+    /// Creates an overlapping chunker. `step` must be < `chunk_size`.
     pub fn new(chunk_size: usize, step: usize) -> ExofsResult<Self> {
         if chunk_size < FIXED_MIN_CHUNK_SIZE || chunk_size > FIXED_MAX_CHUNK_SIZE {
             return Err(ExofsError::InvalidArgument);
@@ -409,10 +409,10 @@ impl SlidingWindowChunker {
         Ok(Self { chunk_size, step })
     }
 
-    /// Produit les empreintes des fenêtres glissantes.
+    /// Produces fingerprints for the sliding windows.
     ///
-    /// OOM-02 : try_reserve.
-    /// RECUR-01 : boucle while.
+    /// OOM-02: try_reserve.
+    /// RECUR-01: while loop.
     pub fn slide_fingerprints(&self, data: &[u8]) -> ExofsResult<Vec<ChunkFingerprint>> {
         let total = data.len();
         if total < self.chunk_size {
@@ -432,7 +432,7 @@ impl SlidingWindowChunker {
             fps.push(ChunkFingerprint::compute(window));
             pos = pos.saturating_add(self.step);
         }
-        // Dernier morceau si données restantes.
+        // Last piece if remaining data.
         if pos < total {
             fps.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
             fps.push(ChunkFingerprint::compute(&data[pos..]));
@@ -440,7 +440,7 @@ impl SlidingWindowChunker {
         Ok(fps)
     }
 
-    /// Retourne le nombre de fenêtres pour une taille donnée.
+    /// Returns the number of windows for a given size.
     pub fn window_count(&self, data_len: usize) -> usize {
         if data_len < self.chunk_size {
             return 1;
@@ -450,25 +450,25 @@ impl SlidingWindowChunker {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AlignedFixedChunker — chunker aligné sur secteur
+// AlignedFixedChunker — sector-aligned chunker
 // ─────────────────────────────────────────────────────────────────────────────
 
 use super::chunking::align_up;
 
-/// Chunker fixe avec alignement de secteur (512 B ou multiple).
+/// Fixed chunker with sector alignment (512 B or multiple).
 pub struct AlignedFixedChunker {
     chunk_size: usize,
     alignment: usize,
 }
 
 impl AlignedFixedChunker {
-    /// Crée un chunker avec alignement (doit être puissance de 2).
+    /// Creates an aligned chunker (must be a power of 2).
     pub fn new(chunk_size: usize, alignment: usize) -> ExofsResult<Self> {
         if chunk_size < FIXED_MIN_CHUNK_SIZE {
             return Err(ExofsError::InvalidArgument);
         }
         if alignment == 0 || (alignment & alignment.wrapping_sub(1)) != 0 {
-            return Err(ExofsError::InvalidArgument); // pas une puissance de 2
+            return Err(ExofsError::InvalidArgument); // not a power of 2
         }
         Ok(Self {
             chunk_size,
@@ -476,17 +476,17 @@ impl AlignedFixedChunker {
         })
     }
 
-    /// Retourne la taille de chunk alignée (arrondie au-dessus).
+    /// Returns the aligned chunk size (rounded up).
     ///
-    /// ARITH-02 : via align_up.
+    /// ARITH-02: via align_up.
     pub fn aligned_chunk_size(&self) -> ExofsResult<usize> {
         align_up(self.chunk_size, self.alignment)
     }
 
-    /// Découpe `data` en chunks alignés.
+    /// Splits `data` into aligned chunks.
     ///
-    /// RECUR-01 : boucle while.
-    /// OOM-02 : try_reserve.
+    /// RECUR-01: while loop.
+    /// OOM-02: try_reserve.
     pub fn chunk_aligned(&self, data: &[u8]) -> ExofsResult<Vec<DedupChunk>> {
         let total = data.len();
         if total == 0 {
@@ -514,7 +514,7 @@ impl AlignedFixedChunker {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -550,7 +550,7 @@ mod tests_extended {
     #[test]
     fn test_aligned_chunker_power2() {
         assert!(AlignedFixedChunker::new(4096, 512).is_ok());
-        assert!(AlignedFixedChunker::new(4096, 300).is_err()); // pas puissance de 2
+        assert!(AlignedFixedChunker::new(4096, 300).is_err()); // not a power of 2
     }
 
     #[test]
@@ -565,7 +565,7 @@ mod tests_extended {
     fn test_aligned_chunk_size() {
         let ac = AlignedFixedChunker::new(1000, 512).test_unwrap();
         let s = ac.aligned_chunk_size().test_unwrap();
-        assert_eq!(s, 1024); // arrondi à 512
+        assert_eq!(s, 1024); // rounded up to 512
     }
 
     #[test]

@@ -1,20 +1,20 @@
 // kernel/src/fs/exofs/gc/blob_refcount.rs
 //
 // ==============================================================================
-// Table de comptage de references pour les P-Blobs
+// Reference counting table for P-Blobs
 // Ring 0 . no_std . Exo-OS
 //
-// Chaque P-Blob (Physical Blob) possede un ref_count u32 atomique.
-// Cette table centralise tous ces compteurs pour le GC.
+// Each P-Blob (Physical Blob) has an atomic u32 ref_count.
+// This table centralizes all these counters for the GC.
 //
-// Conformite :
-//   REFCNT-01 : compare_exchange loop, PANIC sur underflow
-//   GC-01     : DeferredDeleteQueue avec delai minimum 2 Epochs
-//   GC-08     : Creation atomique — alloc + ref_count.store(1) + insert indivisible
-//   GC-09     : INTERDIT creer P-Blob sans ref_count=1 immediat
+// Compliance:
+//   REFCNT-01 : compare_exchange loop, PANIC on underflow
+//   GC-01     : DeferredDeleteQueue with minimum 2-Epoch delay
+//   GC-08     : Atomic creation — indivisible alloc + ref_count.store(1) + insert
+//   GC-09     : FORBIDDEN to create a P-Blob without immediate ref_count=1
 //   RACE-01   : store(ref_count=1) -> barrier -> insert(table)
-//   OOM-02    : try_reserve avant chaque insertion
-//   ARITH-02  : checked_add / saturating_* partout
+//   OOM-02    : try_reserve before every insertion
+//   ARITH-02  : checked_add / saturating_* everywhere
 // ==============================================================================
 
 use alloc::collections::BTreeMap;
@@ -26,36 +26,36 @@ use crate::fs::exofs::core::{BlobId, EpochId, ExofsError, ExofsResult};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Delai minimum en nombre d'epochs avant suppression effective (GC-01).
+/// Minimum delay in epochs before actual deletion (GC-01).
 pub const GC_MIN_DEFERRED_EPOCHS: u64 = 2;
 
-/// Capacite initiale de la DeferredDeleteQueue.
+/// Initial capacity of the DeferredDeleteQueue.
 pub const DEFERRED_QUEUE_INITIAL_CAP: usize = 256;
 
-/// Nombre maximum d'entrees dans la DeferredDeleteQueue.
+/// Maximum number of entries in the DeferredDeleteQueue.
 pub const DEFERRED_QUEUE_MAX: usize = 4096;
 
 // ==============================================================================
-// RefEntry — entree par P-Blob
+// RefEntry — per-P-Blob entry
 // ==============================================================================
 
-/// Entree de comptage pour un P-Blob.
+/// Reference count entry for a P-Blob.
 ///
-/// Separe les donnees atomiques des meta-donnees protegees par verrou.
+/// Separates atomic data from lock-protected metadata.
 struct RefEntry {
-    /// Compteur de references live (REFCNT-01 : atomique + check).
+    /// Live reference counter (REFCNT-01: atomic + check).
     count: AtomicU32,
-    /// Taille physique du blob en octets.
+    /// Physical size of the blob in bytes.
     phys_size: u64,
-    /// Epoch de creation du blob.
+    /// Creation epoch of the blob.
     create_epoch: u64,
 }
 
 impl RefEntry {
-    /// Cree une entree avec ref_count initial (GC-08 : toujours >= 1).
+    /// Creates an entry with an initial ref_count (GC-08: always >= 1).
     fn new(initial: u32, phys_size: u64, create_epoch: u64) -> Self {
         debug_assert!(
             initial >= 1,
@@ -75,41 +75,41 @@ impl RefEntry {
 }
 
 // ==============================================================================
-// DeferredDeleteEntry — element de la queue de suppression differee
+// DeferredDeleteEntry — item in the deferred delete queue
 // ==============================================================================
 
-/// Entree dans la file de suppression differee (GC-01).
+/// Entry in the deferred delete queue (GC-01).
 #[derive(Debug, Clone)]
 pub struct DeferredDeleteEntry {
-    /// Blob a supprimer.
+    /// Blob to delete.
     pub blob_id: BlobId,
-    /// Taille physique pour les metriques.
+    /// Physical size for metrics.
     pub phys_size: u64,
-    /// Epoch a partir de laquelle la suppression peut s'effectuer.
+    /// Epoch from which deletion may occur.
     /// = epoch_queued + GC_MIN_DEFERRED_EPOCHS.
     pub min_epoch: u64,
 }
 
 // ==============================================================================
-// RefcountStats — metriques de la table
+// RefcountStats — table metrics
 // ==============================================================================
 
-/// Statistiques de la table de references.
+/// Reference table statistics.
 #[derive(Debug, Default, Clone)]
 pub struct RefcountStats {
-    /// Nombre de blobs enregistres.
+    /// Number of registered blobs.
     pub blobs_registered: u64,
-    /// Nombre de blobs deregistres.
+    /// Number of deregistered blobs.
     pub blobs_removed: u64,
-    /// Nombre total d'increments.
+    /// Total number of increments.
     pub inc_total: u64,
-    /// Nombre total de decrements.
+    /// Total number of decrements.
     pub dec_total: u64,
-    /// Nombre de blobs passes a 0 (candidats GC).
+    /// Number of blobs that reached 0 (GC candidates).
     pub zeroed_count: u64,
-    /// Entrees dans la DeferredDeleteQueue.
+    /// Entries queued into DeferredDeleteQueue.
     pub deferred_queued: u64,
-    /// Entrees effectivement supprimees depuis la DeferredDeleteQueue.
+    /// Entries actually removed from DeferredDeleteQueue.
     pub deferred_flushed: u64,
 }
 
@@ -131,15 +131,15 @@ impl fmt::Display for RefcountStats {
 }
 
 // ==============================================================================
-// BlobRefcountInner — donnees protegees par SpinLock
+// BlobRefcountInner — SpinLock-protected data
 // ==============================================================================
 
 struct BlobRefcountInner {
-    /// Table principale BlobId -> RefEntry.
+    /// Main table BlobId -> RefEntry.
     map: BTreeMap<BlobId, RefEntry>,
-    /// File de suppression differee (GC-01).
+    /// Deferred delete queue (GC-01).
     deferred: Vec<DeferredDeleteEntry>,
-    /// Statistiques.
+    /// Statistics.
     stats: RefcountStats,
 }
 
@@ -162,17 +162,17 @@ impl BlobRefcountInner {
 }
 
 // ==============================================================================
-// BlobRefcount — facade thread-safe
+// BlobRefcount — thread-safe facade
 // ==============================================================================
 
-/// Table globale des compteurs de references P-Blob.
+/// Global reference counting table for P-Blobs.
 ///
-/// Thread-safe via SpinLock sur les mutations structurelles.
-/// Les operations atomiques sur count n'ont pas besoin du verrou
-/// mais le verrou est pris pour garantir la coherence map/deferred.
+/// Thread-safe via SpinLock on structural mutations.
+/// Atomic operations on count do not need the lock,
+/// but the lock is acquired to ensure consistency between map and deferred.
 pub struct BlobRefcount {
     inner: SpinLock<BlobRefcountInner>,
-    /// Compteur global d'octets de ref_count sum (pour metriques rapides).
+    /// Global sum of physical bytes (for fast metrics).
     total_phys_bytes: AtomicU64,
 }
 
@@ -184,14 +184,14 @@ impl BlobRefcount {
         }
     }
 
-    // ── Enregistrement ───────────────────────────────────────────────────────
+    // ── Registration ─────────────────────────────────────────────────────────
 
-    /// Enregistre un nouveau P-Blob.
+    /// Registers a new P-Blob.
     ///
-    /// GC-08 : `initial` DOIT etre 1.
-    /// GC-09 : panicke si initial == 0.
-    /// RACE-01 : l'appelant doit appeler cette methode IMMEDIATEMENT apres
-    ///           avoir alloue le blob, avant toute autre utilisation.
+    /// GC-08: `initial` MUST be 1.
+    /// GC-09: panics if initial == 0.
+    /// RACE-01: the caller must call this method IMMEDIATELY after
+    ///          allocating the blob, before any other use.
     pub fn register(&self, id: BlobId, phys_size: u64, create_epoch: EpochId) -> ExofsResult<()> {
         let mut g = self.inner.lock();
 
@@ -199,15 +199,15 @@ impl BlobRefcount {
             return Err(ExofsError::ObjectAlreadyExists);
         }
 
-        // OOM-02 : BTreeMap n'a pas de try_reserve standard ; on alloue
-        // une entree avec valeur initiale 1 (GC-08/09).
+        // OOM-02: BTreeMap has no standard try_reserve; allocate
+        // an entry with initial value 1 (GC-08/09).
         let entry = RefEntry::new(1, phys_size, create_epoch.0);
 
-        // NOTE : try_reserve non disponible sur BTreeMap en no_std.
-        // L'allocateur kernel panique sur OOM — comportement voulu Ring 0.
+        // NOTE: try_reserve unavailable on BTreeMap in no_std.
+        // The kernel allocator panics on OOM — intended Ring 0 behavior.
         g.map.insert(id, entry);
 
-        // Mise a jour atomique des bytes physiques.
+        // Atomic update of physical bytes.
         self.total_phys_bytes
             .fetch_add(phys_size, Ordering::Relaxed);
 
@@ -217,16 +217,16 @@ impl BlobRefcount {
 
     // ── Increment ────────────────────────────────────────────────────────────
 
-    /// Incremente le ref_count d'un blob.
+    /// Increments the ref_count of a blob.
     ///
-    /// ARITH-02 : checked_add — retourne Err(Overflow) si saturation.
-    /// Retourne le nouveau compteur.
+    /// ARITH-02: checked_add — returns Err(Overflow) on saturation.
+    /// Returns the new count.
     pub fn inc(&self, id: &BlobId) -> ExofsResult<u32> {
         let g = self.inner.lock();
         match g.map.get(id) {
             None => Err(ExofsError::BlobNotFound),
             Some(entry) => {
-                // Boucle compare_exchange (REFCNT-01).
+                // compare_exchange loop (REFCNT-01).
                 loop {
                     let current = entry.count.load(Ordering::Acquire);
                     let next = current.checked_add(1).ok_or(ExofsError::InternalError)?;
@@ -238,8 +238,8 @@ impl BlobRefcount {
                     ) {
                         Ok(_) => {
                             drop(g);
-                            // Mise a jour stats sans tenir le verrou interne.
-                            // (On reprend le verrou pour stats — acceptable car rare.)
+                            // Update stats without holding the internal lock across the CAS.
+                            // (Re-acquire the lock for stats — acceptable since rare.)
                             let mut g2 = self.inner.lock();
                             g2.stats.inc_total = g2.stats.inc_total.saturating_add(1);
                             return Ok(next);
@@ -253,23 +253,23 @@ impl BlobRefcount {
 
     // ── Decrement ────────────────────────────────────────────────────────────
 
-    /// Decremente le ref_count d'un blob.
+    /// Decrements the ref_count of a blob.
     ///
-    /// REFCNT-01 : retourne `RefCountUnderflow` si underflow (current == 0).
-    /// Retourne `(nouveau_count, phys_size)`.
-    /// Si nouveau_count == 0 : le blob est candidat a la DeferredDeleteQueue.
+    /// REFCNT-01: returns `RefCountUnderflow` on underflow (current == 0).
+    /// Returns `(new_count, phys_size)`.
+    /// If new_count == 0: the blob is a candidate for the DeferredDeleteQueue.
     pub fn dec(&self, id: &BlobId, current_epoch: EpochId) -> ExofsResult<(u32, u64)> {
         let mut g = self.inner.lock();
         match g.map.get(id) {
             None => Err(ExofsError::BlobNotFound),
             Some(entry) => {
-                // Boucle compare_exchange (REFCNT-01).
+                // compare_exchange loop (REFCNT-01).
                 loop {
                     let current = entry.count.load(Ordering::Acquire);
                     if current == 0 {
                         return Err(ExofsError::RefCountUnderflow);
                     }
-                    let next = current - 1; // Safe : current > 0
+                    let next = current - 1; // Safe: current > 0
                     match entry.count.compare_exchange_weak(
                         current,
                         next,
@@ -281,11 +281,11 @@ impl BlobRefcount {
                             g.stats.dec_total = g.stats.dec_total.saturating_add(1);
 
                             if next == 0 {
-                                // Candidat GC — ajouter a la DeferredDeleteQueue (GC-01).
+                                // GC candidate — add to DeferredDeleteQueue (GC-01).
                                 g.stats.zeroed_count = g.stats.zeroed_count.saturating_add(1);
                                 let min_epoch =
                                     current_epoch.0.saturating_add(GC_MIN_DEFERRED_EPOCHS);
-                                // Verifier que la queue n'est pas pleine.
+                                // Check that the queue is not full.
                                 if g.deferred.len() < DEFERRED_QUEUE_MAX {
                                     // OOM-02.
                                     if g.deferred.try_reserve(1).is_ok() {
@@ -308,9 +308,9 @@ impl BlobRefcount {
         }
     }
 
-    /// Ajoute explicitement un blob deja a ref_count 0 dans la file differee.
+    /// Explicitly adds a blob already at ref_count 0 to the deferred queue.
     ///
-    /// Utilise par les passes de GC qui tombent sur un blob deja orphelin.
+    /// Used by GC passes that encounter an already-orphaned blob.
     pub fn queue_zero(&self, id: &BlobId, current_epoch: EpochId) -> ExofsResult<u64> {
         let mut g = self.inner.lock();
         match g.map.get(id) {
@@ -341,27 +341,27 @@ impl BlobRefcount {
         }
     }
 
-    // ── Lecture ──────────────────────────────────────────────────────────────
+    // ── Read ─────────────────────────────────────────────────────────────────
 
-    /// Retourne le ref_count courant (None si inconnu).
+    /// Returns the current ref_count (None if unknown).
     pub fn get(&self, id: &BlobId) -> Option<u32> {
         let g = self.inner.lock();
         g.map.get(id).map(|e| e.count.load(Ordering::Acquire))
     }
 
-    /// Retourne le ref_count courant, ou 0 si le blob est inconnu.
+    /// Returns the current ref_count, or 0 if the blob is unknown.
     pub fn get_count(&self, id: &BlobId) -> u32 {
         self.get(id).unwrap_or(0)
     }
 
-    /// Retourne la taille physique d'un blob (None si inconnu).
+    /// Returns the physical size of a blob (None if unknown).
     pub fn phys_size(&self, id: &BlobId) -> Option<u64> {
         let g = self.inner.lock();
         g.map.get(id).map(|e| e.phys_size)
     }
 
-    /// Retourne l'epoch de création et la taille physique du blob.
-    /// Retourne (EpochId::INVALID, 0) si le blob est inconnu.
+    /// Returns the creation epoch and physical size of the blob.
+    /// Returns (EpochId::INVALID, 0) if the blob is unknown.
     pub fn get_epoch_and_size(&self, id: &BlobId) -> (EpochId, u64) {
         let g = self.inner.lock();
         g.map
@@ -370,21 +370,21 @@ impl BlobRefcount {
             .unwrap_or((EpochId::INVALID, 0))
     }
 
-    /// Nombre total de blobs suivis.
+    /// Total number of tracked blobs.
     pub fn blob_count(&self) -> usize {
         self.inner.lock().map.len()
     }
 
-    /// Total des octets physiques des blobs suivis.
+    /// Total physical bytes of tracked blobs.
     pub fn total_phys_bytes(&self) -> u64 {
         self.total_phys_bytes.load(Ordering::Relaxed)
     }
 
-    // ── Suppression ──────────────────────────────────────────────────────────
+    // ── Deletion ─────────────────────────────────────────────────────────────
 
-    /// Supprime un blob dont le ref_count est 0.
+    /// Removes a blob whose ref_count is 0.
     ///
-    /// Retourne `ExofsError::Logic` si ref_count != 0.
+    /// Returns `ExofsError::Logic` if ref_count != 0.
     pub fn remove_zero(&self, id: &BlobId) -> ExofsResult<u64> {
         let mut g = self.inner.lock();
         match g.map.get(id) {
@@ -402,15 +402,15 @@ impl BlobRefcount {
 
     // ── DeferredDeleteQueue ───────────────────────────────────────────────────
 
-    /// Extrait les entrees de la DeferredDeleteQueue dont le delai est echu.
+    /// Extracts entries from the DeferredDeleteQueue whose delay has elapsed.
     ///
-    /// GC-01 : seules les entrees avec min_epoch <= current_epoch sont extraites.
-    /// Retourne la liste des blobs a supprimer.
+    /// GC-01: only entries with min_epoch <= current_epoch are extracted.
+    /// Returns the list of blobs to delete.
     pub fn flush_deferred(&self, current_epoch: EpochId) -> Vec<DeferredDeleteEntry> {
         let mut g = self.inner.lock();
         let current = current_epoch.0;
 
-        // Partition : ready = min_epoch <= current, reste = les autres.
+        // Partition: ready = min_epoch <= current, remain = the rest.
         let mut ready = Vec::new();
         let mut remain = Vec::new();
 
@@ -422,27 +422,27 @@ impl BlobRefcount {
             }
         }
 
-        // OOM-02 : try_reserve pour le remain temporaire.
+        // OOM-02: try_reserve for the temporary remain.
         if g.deferred.try_reserve_exact(remain.len()).is_ok() {
             g.deferred.extend(remain);
         }
-        // Sinon : on perd les entrees non-matures — elles seront re-queues au prochain dec().
+        // Otherwise: immature entries are dropped — they will be re-queued on the next dec().
 
         g.stats.deferred_flushed = g.stats.deferred_flushed.saturating_add(ready.len() as u64);
         ready
     }
 
-    /// Longueur courante de la DeferredDeleteQueue.
+    /// Current length of the DeferredDeleteQueue.
     pub fn deferred_len(&self) -> usize {
         self.inner.lock().deferred.len()
     }
 
-    // ── Iteration pour le GC ─────────────────────────────────────────────────
+    // ── GC iteration ─────────────────────────────────────────────────────────
 
-    /// Collecte tous les blobs avec ref_count == 0 (candidats immediats).
+    /// Collects all blobs with ref_count == 0 (immediate candidates).
     ///
-    /// Utilisé par le sweeper pour identifier les blobs a supprimer.
-    /// Ne modifie pas la table.
+    /// Used by the sweeper to identify blobs to delete.
+    /// Does not modify the table.
     pub fn collect_zero_refs(&self) -> Vec<(BlobId, u64)> {
         let g = self.inner.lock();
         let mut result = Vec::new();
@@ -454,17 +454,17 @@ impl BlobRefcount {
         result
     }
 
-    /// Retourne un snapshot des statistiques.
+    /// Returns a snapshot of the statistics.
     pub fn stats(&self) -> RefcountStats {
         self.inner.lock().stats.clone()
     }
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Table de comptage de references globale pour tous les P-Blobs.
+/// Global reference counting table for all P-Blobs.
 pub static BLOB_REFCOUNT: BlobRefcount = BlobRefcount::new();
 
 // ==============================================================================
@@ -540,10 +540,10 @@ mod tests {
         let id = make_blob_id(5);
         table.register(id, 1024, epoch(1)).test_unwrap();
         table.dec(&id, epoch(3)).test_unwrap(); // min_epoch = 3 + 2 = 5
-                                                // Epoch 4 : pas encore pret.
+                                                // Epoch 4: not ready yet.
         let ready = table.flush_deferred(epoch(4));
         assert!(ready.is_empty());
-        // Epoch 5 : pret.
+        // Epoch 5: ready.
         let ready = table.flush_deferred(epoch(5));
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].blob_id, id);
@@ -599,7 +599,7 @@ mod tests {
         let table = BlobRefcount::new();
         let id = make_blob_id(7);
         table.register(id, 1024, epoch(1)).test_unwrap();
-        // ref_count = 1, pas 0
+        // ref_count = 1, not 0
         let r = table.remove_zero(&id);
         assert!(r.is_err());
     }

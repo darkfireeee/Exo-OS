@@ -1,39 +1,39 @@
 // kernel/src/fs/exofs/storage/checksum_writer.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Écriture avec somme de contrôle Blake3 — ExoFS
+// Blake3 Checksum Writing — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// ChecksumWriter enveloppe un tampon d'écriture et accumule un hash Blake3
-// en flux sur les données brutes. Quand toutes les données ont été fournies,
-// `finalize()` renvoie la paire `(data, [u8;32])` prête à persister.
+// ChecksumWriter wraps a write buffer and accumulates a streaming Blake3 hash
+// over raw data. Once all data has been fed, `finalize()` returns the
+// `(data, [u8;32])` pair ready to persist.
 //
-// Usage typique :
+// Typical usage:
 //   let mut w = ChecksumWriter::new();
 //   w.write(chunk1)?;
 //   w.write(chunk2)?;
 //   let (payload, checksum) = w.finalize()?;
 //
-// Règles ExoFS :
-// - HASH-02  : le checksum porte sur les données BRUTES avant compression.
-// - OOM-02   : try_reserve avant tout push.
-// - ARITH-02 : checked_add pour byte_count.
+// ExoFS rules:
+// - HASH-02  : checksum covers RAW data before compression.
+// - OOM-02   : try_reserve before every push.
+// - ARITH-02 : checked_add for byte_count.
 
 use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Blake3State — accumulation incrémentale du hash
+// Blake3State — incremental hash accumulation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Accumulateur incremental Blake3.
+/// Incremental Blake3 accumulator.
 ///
-/// Comme `no_std` ne permet pas d'utiliser directement la crate blake3,
-/// nous tamponnons tous les chunks et calculons le hash sur le buffer complet
-/// à la finalisation. Cette approche est correcte car nous contrôlons la
-/// taille maximale d'un blob.
+/// Since `no_std` prevents using the blake3 crate streaming API directly,
+/// we buffer all chunks and compute the hash over the complete buffer
+/// at finalization. This approach is sound because we control the
+/// maximum size of a blob.
 struct Blake3State {
     buf: Vec<u8>,
 }
@@ -61,16 +61,16 @@ impl Blake3State {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChecksumTag — format de la balise stockée après les données
+// ChecksumTag — format of the tag stored after the data
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille de la balise de checksum.
+/// Size of the checksum tag.
 pub const CHECKSUM_TAG_LEN: usize = 36; // 4 magic + 32 hash
 
-/// Magic identifiant la balise de checksum Blake3.
+/// Magic identifying the Blake3 checksum tag.
 pub const CHECKSUM_MAGIC: u32 = 0x4348_5333; // "CHS3"
 
-/// Balise de checksum à stocker juste après les données d'un blob/objet.
+/// Checksum tag stored immediately after a blob/object's data.
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct ChecksumTag {
@@ -121,9 +121,9 @@ pub enum WriterState {
 // ChecksumWriter
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Écrit des données en accumulant un checksum Blake3.
+/// Writes data while accumulating a Blake3 checksum.
 ///
-/// # Exemple
+/// # Example
 /// ```
 /// let mut w = ChecksumWriter::new();
 /// w.write(b"hello")?;
@@ -137,20 +137,20 @@ pub struct ChecksumWriter {
     status: WriterState,
 }
 
-/// Résultat de la finalisation.
+/// Finalization result.
 pub struct ChecksumResult {
-    /// Données fournies (sans la balise).
+    /// Provided data (without the tag).
     pub data: Vec<u8>,
-    /// Balise de checksum.
+    /// Checksum tag.
     pub tag: ChecksumTag,
-    /// Hash brut (copie de tag.hash).
+    /// Raw hash (copy of tag.hash).
     pub hash: [u8; 32],
-    /// Octets totaux écrits (hors balise).
+    /// Total bytes written (excluding tag).
     pub bytes: u64,
 }
 
 impl ChecksumResult {
-    /// Sérialise `data || tag` en un seul vecteur prêt à persister.
+    /// Serializes `data || tag` into a single vector ready to persist.
     pub fn framed(&self) -> ExofsResult<Vec<u8>> {
         let total = self
             .data
@@ -173,7 +173,7 @@ impl ChecksumWriter {
         }
     }
 
-    /// Crée un writer avec pré-allocation de `capacity` octets.
+    /// Creates a writer with pre-allocation of `capacity` bytes.
     pub fn with_capacity(capacity: usize) -> ExofsResult<Self> {
         let mut state = Blake3State::new();
         state
@@ -186,9 +186,9 @@ impl ChecksumWriter {
         })
     }
 
-    /// Ajoute des données au flux.
+    /// Appends data to the stream.
     ///
-    /// # Règle HASH-02 : ces données doivent être **brutes** (non compressées).
+    /// # Rule HASH-02: this data must be **raw** (uncompressed).
     pub fn write(&mut self, data: &[u8]) -> ExofsResult<usize> {
         if self.status == WriterState::Finalized {
             return Err(ExofsError::InvalidState);
@@ -197,7 +197,7 @@ impl ChecksumWriter {
         Ok(data.len())
     }
 
-    /// Ajoute plusieurs morceaux en séquence.
+    /// Appends multiple chunks sequentially.
     pub fn write_all(&mut self, chunks: &[&[u8]]) -> ExofsResult<u64> {
         let mut total = 0u64;
         for chunk in chunks {
@@ -207,7 +207,7 @@ impl ChecksumWriter {
         Ok(total)
     }
 
-    /// Finalise le flux et retourne les données avec la balise de checksum.
+    /// Finalizes the stream and returns the data with the checksum tag.
     pub fn finalize(mut self) -> ExofsResult<ChecksumResult> {
         if self.status == WriterState::Finalized {
             return Err(ExofsError::InvalidState);
@@ -225,7 +225,7 @@ impl ChecksumWriter {
         })
     }
 
-    /// Nombre d'octets reçus jusqu'à présent.
+    /// Number of bytes received so far.
     pub fn byte_count(&self) -> u64 {
         self.state.len() as u64
     }
@@ -242,12 +242,12 @@ impl Default for ChecksumWriter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChecksumAppender — ajoute la balise à un buffer existant en place
+// ChecksumAppender — appends the tag to an existing buffer in place
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule et appende la balise de checksum à un `Vec<u8>` existant.
+/// Computes and appends the checksum tag to an existing `Vec<u8>`.
 ///
-/// # Règle HASH-02 : `buf` doit contenir les données BRUTES avant compression.
+/// # Rule HASH-02: `buf` must contain RAW data before compression.
 pub fn append_checksum(buf: &mut Vec<u8>) -> ExofsResult<[u8; 32]> {
     let hash = blake3_hash(buf);
     let tag = ChecksumTag::new(hash);
@@ -258,19 +258,19 @@ pub fn append_checksum(buf: &mut Vec<u8>) -> ExofsResult<[u8; 32]> {
     Ok(hash)
 }
 
-/// Calcule le checksum de `data` sans modifier le vecteur.
+/// Computes the checksum of `data` without modifying the vector.
 pub fn compute_checksum(data: &[u8]) -> [u8; 32] {
     blake3_hash(data)
 }
 
-/// Vérifie que `data` (sans balise) correspond au hash `expected`.
+/// Verifies that `data` (without tag) matches the `expected` hash.
 pub fn verify_checksum(data: &[u8], expected: &[u8; 32]) -> bool {
     let got = blake3_hash(data);
     got == *expected
 }
 
-/// Séparateur : décompose `framed = data || tag`.
-/// Renvoie `(data_slice, tag)`.
+/// Splitter: decomposes `framed = data || tag`.
+/// Returns `(data_slice, tag)`.
 pub fn split_framed(framed: &[u8]) -> ExofsResult<(&[u8], ChecksumTag)> {
     if framed.len() < CHECKSUM_TAG_LEN {
         return Err(ExofsError::InvalidSize);
@@ -280,7 +280,7 @@ pub fn split_framed(framed: &[u8]) -> ExofsResult<(&[u8], ChecksumTag)> {
     Ok((&framed[..data_end], tag))
 }
 
-/// Vérifie un buffer trame complet (`data || tag`).
+/// Verifies a complete framed buffer (`data || tag`).
 pub fn verify_framed(framed: &[u8]) -> ExofsResult<bool> {
     let (data, tag) = split_framed(framed)?;
     Ok(verify_checksum(data, &tag.hash))
@@ -353,8 +353,8 @@ mod tests {
     fn test_double_finalize_fails() {
         let w = ChecksumWriter::new();
         let _r = w.finalize().test_unwrap();
-        // La seconde finalisation doit échouer (moved).
-        // (Rust guarantit ceci par le système de move, pas besoin d'assertion.)
+        // Second finalization must fail (moved).
+        // (Rust guarantees this via the move system, no assertion needed.)
     }
 
     #[test]
@@ -369,11 +369,11 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BlockChecksumMap — table de checksums par bloc disque
+// BlockChecksumMap — per-disk-block checksum table
 // ─────────────────────────────────────────────────────────────────────────────
 use crate::fs::exofs::core::DiskOffset;
 
-/// Entrée dans la table de checksums par bloc.
+/// Entry in the per-block checksum table.
 #[derive(Clone, Debug)]
 pub struct BlockChecksumEntry {
     pub offset: DiskOffset,
@@ -381,9 +381,9 @@ pub struct BlockChecksumEntry {
     pub valid: bool,
 }
 
-/// Table non-ordonnée de checksums par offset disque.
-/// Permet de vérifier l'intégrité de n'importe quel bloc sans le lire
-/// depuis l'autre extrémité de la pipeline.
+/// Unordered table of checksums keyed by disk offset.
+/// Allows verifying the integrity of any block without reading it
+/// from the other end of the pipeline.
 pub struct BlockChecksumMap {
     entries: Vec<BlockChecksumEntry>,
 }
@@ -401,13 +401,13 @@ impl BlockChecksumMap {
         Ok(Self { entries: e })
     }
 
-    /// Enregistre le checksum d'un bloc.
+    /// Records a block's checksum.
     pub fn record(&mut self, offset: DiskOffset, data: &[u8]) -> ExofsResult<[u8; 32]> {
         let hash = blake3_hash(data);
         self.entries
             .try_reserve(1)
             .map_err(|_| ExofsError::NoMemory)?;
-        // Mise à jour si déjà présent.
+        // Update if already present.
         for e in &mut self.entries {
             if e.offset == offset {
                 e.hash = hash;
@@ -423,7 +423,7 @@ impl BlockChecksumMap {
         Ok(hash)
     }
 
-    /// Vérifie un bloc contre le hash enregistré.
+    /// Verifies a block against the recorded hash.
     pub fn verify(&self, offset: DiskOffset, data: &[u8]) -> ExofsResult<bool> {
         for e in &self.entries {
             if e.offset == offset {
@@ -436,7 +436,7 @@ impl BlockChecksumMap {
         Err(ExofsError::NotFound)
     }
 
-    /// Invalide un bloc (ex: après écriture).
+    /// Invalidates a block (e.g., after write).
     pub fn invalidate(&mut self, offset: DiskOffset) {
         for e in &mut self.entries {
             if e.offset == offset {
@@ -458,7 +458,7 @@ impl BlockChecksumMap {
         self.entries.iter().any(|e| e.offset == off)
     }
 
-    /// Liste des blocs invalides.
+    /// List of invalid blocks.
     pub fn invalid_offsets(&self) -> Vec<DiskOffset> {
         self.entries
             .iter()
@@ -469,21 +469,21 @@ impl BlockChecksumMap {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChecksumChainer — chaîne de checksums pour les blobs multi-segments
+// ChecksumChainer — checksum chain for multi-segment blobs
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Chaîne un hash courant avec la donnée suivante pour créer une chaîne
-/// d'intégrité : `hash[n] = Blake3(hash[n-1] || data[n])`.
+/// Chains the current hash with the next data to create an integrity
+/// chain: `hash[n] = Blake3(hash[n-1] || data[n])`.
 ///
-/// Utile pour les blobs écrits en plusieurs segments : chaque segment
-/// authentifie tous les précédents.
+/// Useful for blobs written in multiple segments: each segment
+/// authenticates all preceding ones.
 pub struct ChecksumChainer {
     chain_hash: [u8; 32],
     segment: u32,
 }
 
 impl ChecksumChainer {
-    /// Initialise avec un IV (ex : BlobId du blob en cours).
+    /// Initializes with an IV (e.g., BlobId of the current blob).
     pub fn new(iv: [u8; 32]) -> Self {
         Self {
             chain_hash: iv,
@@ -491,7 +491,7 @@ impl ChecksumChainer {
         }
     }
 
-    /// Chaîne un nouveau segment.
+    /// Chains a new segment.
     pub fn feed_segment(&mut self, data: &[u8]) -> ExofsResult<[u8; 32]> {
         let mut buf: Vec<u8> = Vec::new();
         buf.try_reserve(32 + data.len())

@@ -1,7 +1,7 @@
 //! relation_query.rs — SYS_EXOFS_RELATION_QUERY (513)
 //!
-//! Interroge le graphe de relations ExoFS : voisins, types, filtres.
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! Queries the ExoFS relation graph: neighbors, types, filters.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::relation_create::{encode_relations, Relation, RELATION_MAGIC, RELATION_MAX};
 use super::validation::{copy_kernel_bytes_to_struct, exofs_err_to_errno, write_user_buf, EFAULT};
@@ -11,13 +11,13 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const QUERY_MAX_RESULTS: usize = 128;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Flags et filtres
+// Flags and filters
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod query_flags {
@@ -29,7 +29,7 @@ pub mod query_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Arguments de requête
+// Query arguments
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -60,10 +60,10 @@ pub struct RelationQueryResult {
 const _: () = assert!(core::mem::size_of::<RelationQueryResult>() == 16);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Interne : index inversé (incoming relations)
+// Internal: inverted index (incoming relations)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Clé du registre inversé (incoming) pour `target`.
+/// Key of the inverted (incoming) registry for `target`.
 fn inv_registry_id(target: &[u8; 32]) -> BlobId {
     let mut buf = [0u8; 34];
     let mut i = 0usize;
@@ -76,7 +76,7 @@ fn inv_registry_id(target: &[u8; 32]) -> BlobId {
     BlobId::from_bytes_blake3(&buf)
 }
 
-/// Clé du registre outgoing (même formule que relation_create).
+/// Key of the outgoing registry (same formula as relation_create).
 fn out_registry_id(source: &[u8; 32]) -> BlobId {
     let mut buf = [0u8; 34];
     let mut i = 0usize;
@@ -92,8 +92,8 @@ fn out_registry_id(source: &[u8; 32]) -> BlobId {
 const REL_HDR: usize = 8;
 const REL_ENTRY: usize = core::mem::size_of::<Relation>();
 
-/// Charge les relations depuis un blob de registre.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Loads relations from a registry blob.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn load_registry(reg_id: BlobId) -> ExofsResult<Vec<Relation>> {
     let data = match BLOB_CACHE.get(&reg_id) {
         Some(d) => d,
@@ -123,11 +123,11 @@ fn load_registry(reg_id: BlobId) -> ExofsResult<Vec<Relation>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Requête principale
+// Main query
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne la liste des relations matching les critères.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Returns the list of relations matching the criteria.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn query_relations(args: &RelationQueryArgs) -> ExofsResult<Vec<Relation>> {
     if args.flags & !query_flags::VALID_MASK != 0 {
         return Err(ExofsError::InvalidArgument);
@@ -170,8 +170,8 @@ fn query_relations(args: &RelationQueryArgs) -> ExofsResult<Vec<Relation>> {
     Ok(results)
 }
 
-/// Tri insertion par nom (lexicographique).
-/// RECUR-01 : while, pas de récursion.
+/// Insertion sort by name (lexicographical).
+/// RECUR-01: while, no recursion.
 fn sort_by_name(v: &mut Vec<Relation>) {
     let n = v.len();
     let mut i = 1usize;
@@ -190,7 +190,7 @@ fn sort_by_name(v: &mut Vec<Relation>) {
     }
 }
 
-/// Comparaison lexicographique de deux tranches.
+/// Lexicographical comparison of two slices.
 fn name_lt(a: &[u8], b: &[u8]) -> bool {
     let n = a.len().min(b.len());
     let mut i = 0usize;
@@ -210,7 +210,7 @@ fn name_lt(a: &[u8], b: &[u8]) -> bool {
 // Handler SYS_EXOFS_RELATION_QUERY (513)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_relation_query(args_ptr, out_buf_ptr, out_count_ptr, _, _, _) → 0 ou errno`
+/// `exofs_relation_query(args_ptr, out_buf_ptr, out_count_ptr, _, _, _) -> 0 or errno`
 pub fn sys_exofs_relation_query(
     args_ptr: u64,
     out_buf_ptr: u64,
@@ -222,14 +222,14 @@ pub fn sys_exofs_relation_query(
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args =
         match unsafe { super::validation::copy_struct_from_user::<RelationQueryArgs>(args_ptr) } {
             Ok(a) => a,
             Err(_) => return EFAULT,
         };
 
-    // FIX-SEC-T0.4 : faux verify_cap retiré ; query relation, gatée en TIER 1.
+    // FIX-SEC-T0.4: fake verify_cap removed; relation query, gated in TIER 1.
     let _ = cap_rights;
 
     let rels = match query_relations(&args) {
@@ -257,11 +257,11 @@ pub fn sys_exofs_relation_query(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne uniquement les IDs cibles des relations sortantes.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Returns only the target IDs of outgoing relations.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn outgoing_targets(source: &[u8; 32]) -> ExofsResult<Vec<[u8; 32]>> {
     let args = RelationQueryArgs {
         source_id: *source,
@@ -284,7 +284,7 @@ pub fn outgoing_targets(source: &[u8; 32]) -> ExofsResult<Vec<[u8; 32]>> {
     Ok(out)
 }
 
-/// Retourne les relations d'un kind précis.
+/// Returns relations of a specific kind.
 pub fn relations_of_kind(source: &[u8; 32], kind: u8) -> ExofsResult<Vec<Relation>> {
     let args = RelationQueryArgs {
         source_id: *source,
@@ -439,12 +439,12 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires (BFS transitif)
+// Additional helpers (transitive BFS)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne vrai si `source` peut atteindre `target` via des arcs CHILD.
-/// RECUR-01 : BFS itératif avec while, pas de récursion.
-/// OOM-02 : try_reserve avant push.
+/// Returns true if `source` can reach `target` via CHILD edges.
+/// RECUR-01: iterative BFS with while, no recursion.
+/// OOM-02: try_reserve before push.
 pub fn can_reach(source: &[u8; 32], target: &[u8; 32], max_depth: usize) -> ExofsResult<bool> {
     let mut frontier: Vec<[u8; 32]> = Vec::new();
     frontier
@@ -498,13 +498,13 @@ pub fn can_reach(source: &[u8; 32], target: &[u8; 32], max_depth: usize) -> Exof
     Ok(false)
 }
 
-/// Retourne le nombre de relations sortantes pour un objet.
+/// Returns the number of outgoing relations for an object.
 pub fn outgoing_count(source: &[u8; 32]) -> ExofsResult<usize> {
     let targets = outgoing_targets(source)?;
     Ok(targets.len())
 }
 
-/// Retourne les IDs sources qui pointent vers `target` (liens entrants).
+/// Returns the source IDs pointing to `target` (incoming links).
 /// OOM-02/RECUR-01.
 pub fn incoming_sources(target: &[u8; 32]) -> ExofsResult<Vec<[u8; 32]>> {
     let args = RelationQueryArgs {

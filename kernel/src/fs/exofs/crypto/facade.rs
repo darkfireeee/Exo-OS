@@ -11,7 +11,7 @@ use super::{
 };
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
-/// Configuration du module de cryptographie.
+/// Cryptography module configuration.
 #[derive(Debug, Clone)]
 pub struct CryptoConfig {
     pub key_cache_size: usize,
@@ -58,7 +58,7 @@ impl CryptoConfig {
     }
 }
 
-/// Orchestrateur du module de cryptographie ExoFS.
+/// ExoFS cryptography module orchestrator.
 pub struct CryptoModule {
     config: CryptoConfig,
     shredder: CryptoShredder,
@@ -147,7 +147,7 @@ pub fn derive_key_simple(secret: &[u8], salt: &[u8; 32]) -> ExofsResult<[u8; 32]
     Ok(*dk.as_bytes())
 }
 
-/// Compteurs atomiques des opérations cryptographiques.
+/// Atomic counters for cryptographic operations.
 pub struct CryptoStats {
     encrypt_ops: AtomicU64,
     decrypt_ops: AtomicU64,

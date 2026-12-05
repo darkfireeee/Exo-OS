@@ -1,8 +1,8 @@
 //! snapshot_mount.rs — SYS_EXOFS_SNAPSHOT_MOUNT (511)
 //!
-//! Monte un snapshot comme vue lecture-seule d'un blob. Ouvre un fd pointant
-//! sur le contenu figé du snapshot.
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! Mounts a snapshot as a read-only view of a blob. Opens an fd pointing
+//! to the snapshot's frozen content.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::{open_flags, OBJECT_TABLE};
 use super::snapshot_create::{
@@ -17,7 +17,7 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod mount_flags {
@@ -28,7 +28,7 @@ pub mod mount_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Arguments et résultat
+// Arguments and result
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -58,12 +58,12 @@ const _: () = assert!(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Extraction du contenu d'un snapshot
+// Snapshot content extraction
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// Format blob snapshot : magic(4)+version(1)+flags(1)+pad(2)+epoch(8)+size(8)+name_len(2)+name+content
+// Snapshot blob format: magic(4)+version(1)+flags(1)+pad(2)+epoch(8)+size(8)+name_len(2)+name+content
 
-/// Retourne l'offset de début du contenu dans le blob snapshot.
+/// Returns the start offset of the content inside the snapshot blob.
 fn content_offset(data: &[u8]) -> usize {
     if data.len() < 26 {
         return data.len();
@@ -72,8 +72,8 @@ fn content_offset(data: &[u8]) -> usize {
     26usize.saturating_add(name_len)
 }
 
-/// Extrait le contenu du snapshot (la portion après le header).
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Extracts the snapshot content (the portion after the header).
+/// OOM-02: try_reserve. RECUR-01: while.
 fn extract_snapshot_content(snap_data: &[u8]) -> ExofsResult<Vec<u8>> {
     if !check_snapshot_magic(snap_data) {
         return Err(ExofsError::InvalidMagic);
@@ -95,13 +95,13 @@ fn extract_snapshot_content(snap_data: &[u8]) -> ExofsResult<Vec<u8>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Montage principal
+// Main mount
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Monte un snapshot identifié par `snap_blob_id`.
-/// - Valide le magic.
-/// - Extrait le contenu (ou crée un blob CoW).
-/// - Ouvre un fd en lecture seule (ou RDWR si COPY_ON_USE).
+/// Mounts a snapshot identified by `snap_blob_id`.
+/// - Validates the magic.
+/// - Extracts the content (or creates a CoW blob).
+/// - Opens a read-only fd (or RDWR if COPY_ON_USE).
 fn mount_snapshot(
     snap_blob_id: BlobId,
     args: &SnapshotMountArgs,
@@ -123,9 +123,9 @@ fn mount_snapshot(
 
     let size_src = snapshot_source_size_from_blob(&snap_data)?;
 
-    // Déterminer le BlobId cible pour le fd.
+    // Determine the target BlobId for the fd.
     let target_blob_id = if args.flags & mount_flags::COPY_ON_USE != 0 {
-        // Cloner le contenu dans un nouveau blob.
+        // Clone the content into a new blob.
         let content = extract_snapshot_content(&snap_data)?;
         let cow_key = {
             let mut buf = [0u8; 34];
@@ -168,7 +168,7 @@ fn mount_snapshot(
 // Handler SYS_EXOFS_SNAPSHOT_MOUNT (511)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_snapshot_mount(snap_blob_id_ptr, out_ptr, args_ptr, _, _, _) → fd ou errno`
+/// `exofs_snapshot_mount(snap_blob_id_ptr, out_ptr, args_ptr, _, _, _) -> fd or errno`
 pub fn sys_exofs_snapshot_mount(
     snap_id_ptr: u64,
     out_ptr: u64,
@@ -181,9 +181,9 @@ pub fn sys_exofs_snapshot_mount(
         return EFAULT;
     }
 
-    // Lire le snapshot_id[32] depuis userspace.
+    // Read snapshot_id[32] from userspace.
     let mut raw_id = [0u8; 32];
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     unsafe {
         let src = snap_id_ptr as *const u8;
         let mut i = 0usize;
@@ -195,7 +195,7 @@ pub fn sys_exofs_snapshot_mount(
     let snap_blob_id = BlobId(raw_id);
 
     let args = if args_ptr != 0 {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         match unsafe { super::validation::copy_struct_from_user::<SnapshotMountArgs>(args_ptr) } {
             Ok(a) => a,
             Err(_) => return EFAULT,
@@ -208,7 +208,7 @@ pub fn sys_exofs_snapshot_mount(
         }
     };
 
-    // FIX-SEC-T0.4 : op globale → cap SNAPSHOT_MOUNT sur l'objet racine FS.
+    // FIX-SEC-T0.4: global op -> SNAPSHOT_MOUNT cap on the FS root object.
     let _ = cap_rights;
     if let Err(e) = super::captable::check_root(CapabilityType::ExoFsSnapshotMount) {
         return e;
@@ -229,10 +229,10 @@ pub fn sys_exofs_snapshot_mount(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie qu'un BlobId est bien un snapshot valide.
+/// Verifies that a BlobId is a valid snapshot.
 pub fn is_valid_snapshot(snap_id: BlobId) -> bool {
     BLOB_CACHE
         .get(&snap_id)
@@ -240,13 +240,13 @@ pub fn is_valid_snapshot(snap_id: BlobId) -> bool {
         .unwrap_or(false)
 }
 
-/// Extrait l'epoch d'un snapshot depuis le cache.
+/// Extracts a snapshot's epoch from the cache.
 pub fn snapshot_epoch(snap_id: BlobId) -> Option<u64> {
     let data = BLOB_CACHE.get(&snap_id)?;
     snapshot_epoch_from_blob(&data).ok()
 }
 
-/// Démonte un snapshot fd (ferme le fd).
+/// Unmounts a snapshot fd (closes the fd).
 pub fn unmount_snapshot(fd: u32) {
     OBJECT_TABLE.close(fd);
 }
@@ -354,7 +354,7 @@ mod tests {
             epoch_id: 0,
         };
         let r = mount_snapshot(sid, &args).test_unwrap();
-        unmount_snapshot(r.fd); // ne doit pas paniquer
+        unmount_snapshot(r.fd); // must not panic
     }
 
     #[test]
@@ -396,10 +396,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Gestion avancée : table de montages actifs
+// Advanced management: active mounts table
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée de la table de montages.
+/// Mount table entry.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MountEntry {
@@ -418,16 +418,16 @@ const _: () = assert!(
 );
 const MOUNT_ENTRY_SIZE: usize = 64;
 
-/// Nombre maximum de montages simultanés.
+/// Maximum number of concurrent mounts.
 pub const MAX_MOUNTS: usize = 64;
 
-/// Table plate de montages actifs (kernel-side bookkeeping).
-/// Les entrées avec fd==0 sont libres.
+/// Flat table of active mounts (kernel-side bookkeeping).
+/// Entries with fd==0 are free.
 #[allow(dead_code)]
 static MOUNT_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Sérialise une liste de MountEntry vers userspace.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Serializes a list of MountEntries to userspace.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn encode_mount_entries(entries: &[MountEntry]) -> ExofsResult<Vec<u8>> {
     let esz = MOUNT_ENTRY_SIZE;
     let total = entries.len().saturating_mul(esz);
@@ -446,7 +446,7 @@ pub fn encode_mount_entries(entries: &[MountEntry]) -> ExofsResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// Construit un `MountEntry` depuis le résultat du montage.
+/// Builds a `MountEntry` from the mount result.
 pub fn make_mount_entry(r: &SnapshotMountResult, flags: u32) -> MountEntry {
     let mut e = MountEntry {
         fd: r.fd,
@@ -462,13 +462,13 @@ pub fn make_mount_entry(r: &SnapshotMountResult, flags: u32) -> MountEntry {
     e
 }
 
-/// Retourne `true` si un fd donné correspond à un montage actif.
+/// Returns `true` if a given fd corresponds to an active mount.
 pub fn is_snapshot_fd(fd: u32) -> bool {
-    // Un snapshot fd a été ouvert avec O_RDONLY exclusivement — heuristique.
+    // A snapshot fd was opened exclusively with O_RDONLY — heuristic.
     OBJECT_TABLE.check_readable(fd).is_ok()
 }
 
-/// Calcule la taille des données extraites, sans allouer le contenu.
+/// Computes the size of extracted data without allocating the content.
 pub fn snapshot_content_size(snap_id: BlobId) -> usize {
     let data = match BLOB_CACHE.get(&snap_id) {
         Some(d) => d,
@@ -481,8 +481,8 @@ pub fn snapshot_content_size(snap_id: BlobId) -> usize {
     data.len().saturating_sub(off)
 }
 
-/// Compte le nombre de snapshots montés dans l'OBJECT_TABLE.
-/// Note : approximation heuristique car l'API ne distingue pas les fd snapshot.
+/// Counts the number of mounted snapshots in OBJECT_TABLE.
+/// Note: heuristic approximation because the API does not distinguish snapshot fds.
 pub fn active_mount_count() -> usize {
     OBJECT_TABLE.open_count() as usize
 }

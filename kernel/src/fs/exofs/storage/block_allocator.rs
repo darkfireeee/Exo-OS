@@ -1,20 +1,20 @@
 // kernel/src/fs/exofs/storage/block_allocator.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Allocateur de blocs ExoFS — interface de bas niveau pour l'objet/blob writer
+// ExoFS Block Allocator — low-level interface for the object/blob writer
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Le BlockAllocator est la couche de bas niveau utilisée par object_writer et
-// blob_writer pour obtenir des extents disque contiguement alloués avant l'écriture.
+// BlockAllocator is the low-level layer used by object_writer and
+// blob_writer to obtain contiguously allocated disk extents before writing.
 //
-// Il s'appuie sur le ExofsHeap mais expose une interface simplifiée centrée
-// sur les extents et leur cycle de vie (alloc → write → commit).
+// It relies on ExofsHeap but exposes a simplified interface centered
+// on extents and their lifecycle (alloc -> write -> commit).
 //
-// Règles :
-// - ARITH-02 : checked_add/mul pour TOUS les calculs d'offset.
-// - LOCK-04  : SpinLock uniquement pour les listes partagées.
-// - WRITE-02 : la vérification bytes_written est la responsabilité du caller.
+// Rules:
+// - ARITH-02 : checked_add/mul for ALL offset calculations.
+// - LOCK-04  : SpinLock only for shared lists.
+// - WRITE-02 : bytes_written verification is the caller's responsibility.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::heap_allocator::{AllocationPolicy, Extent, HeapAllocator};
@@ -24,26 +24,26 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExtentHandle — extent avec état de cycle de vie
+// ExtentHandle — extent with lifecycle state
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// État d'un extent alloué.
+/// State of an allocated extent.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExtentState {
-    /// Alloué, pas encore écrit.
+    /// Allocated, not yet written.
     Reserved,
-    /// Écrit avec succès, données persistées.
+    /// Successfully written, data persisted.
     Committed,
-    /// Libéré (sera récupéré par le GC).
+    /// Freed (will be reclaimed by GC).
     Freed,
 }
 
-/// Extent avec suivi de l'état.
+/// Extent with state tracking.
 #[derive(Clone, Debug)]
 pub struct ExtentHandle {
     pub extent: Extent,
     pub state: ExtentState,
-    /// Nombre d'octets effectivement écrits dans cet extent.
+    /// Number of bytes actually written in this extent.
     pub written: u64,
 }
 
@@ -56,20 +56,20 @@ impl ExtentHandle {
         }
     }
 
-    /// Marque l'extent comme commité.
+    /// Marks the extent as committed.
     #[inline]
     pub fn commit(&mut self, bytes_written: u64) {
         self.written = bytes_written;
         self.state = ExtentState::Committed;
     }
 
-    /// Marque l'extent comme libéré.
+    /// Marks the extent as freed.
     #[inline]
     pub fn free_it(&mut self) {
         self.state = ExtentState::Freed;
     }
 
-    /// Taux d'utilisation de l'extent (0..=100).
+    /// Extent utilization rate (0..=100).
     pub fn fill_pct(&self) -> u64 {
         if self.extent.size == 0 {
             return 0;
@@ -79,17 +79,17 @@ impl ExtentHandle {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BlockAllocRequest — paramètres d'une demande d'allocation
+// BlockAllocRequest — parameters of an allocation request
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Paramètres d'une allocation de blocs.
+/// Parameters of a block allocation.
 #[derive(Clone, Debug)]
 pub struct BlockAllocRequest {
-    /// Taille demandée en octets (arrondie automatiquement à BLOCK_SIZE).
+    /// Requested size in bytes (automatically rounded up to BLOCK_SIZE).
     pub size: u64,
-    /// Politique d'allocation.
+    /// Allocation policy.
     pub policy: AllocationPolicy,
-    /// Forcer l'alignement sur cette puissance de 2 (0 = pas d'alignement spécial).
+    /// Force alignment to this power of 2 (0 = no special alignment).
     pub align: u64,
 }
 
@@ -113,11 +113,11 @@ impl BlockAllocRequest {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BlockAllocatorState — état interne protégé par SpinLock
+// BlockAllocatorState — internal state protected by SpinLock
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct BlockAllocatorState {
-    /// Liste des extents en cours (Reserved ou Committed).
+    /// List of active extents (Reserved or Committed).
     handles: Vec<ExtentHandle>,
 }
 
@@ -128,7 +128,7 @@ impl BlockAllocatorState {
         }
     }
 
-    /// Ajoute un handle (OOM-02 : try_reserve).
+    /// Appends a handle (OOM-02: try_reserve).
     fn push(&mut self, handle: ExtentHandle) -> ExofsResult<()> {
         self.handles
             .try_reserve(1)
@@ -137,7 +137,7 @@ impl BlockAllocatorState {
         Ok(())
     }
 
-    /// Retire et retourne les handles dont l'état est `Freed`.
+    /// Removes and returns handles whose state is `Freed`.
     fn drain_freed(&mut self) -> Vec<Extent> {
         let mut freed = Vec::new();
         let mut i = 0;
@@ -156,13 +156,13 @@ impl BlockAllocatorState {
 // BlockAllocator
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Allocateur de blocs ExoFS.
+/// ExoFS block allocator.
 ///
-/// Interface de bas niveau pour object_writer et blob_writer.
+/// Low-level interface for object_writer and blob_writer.
 pub struct BlockAllocator {
     heap: HeapAllocator,
     state: SpinLock<BlockAllocatorState>,
-    // ── Statistiques ───────────────────────────────────────────────────────
+    // ── Statistics ─────────────────────────────────────────────────────────
     n_allocs: AtomicU64,
     n_commits: AtomicU64,
     n_rollbacks: AtomicU64,
@@ -170,9 +170,9 @@ pub struct BlockAllocator {
 }
 
 impl BlockAllocator {
-    // ── Constructeur ─────────────────────────────────────────────────────────
+    // ── Constructor ──────────────────────────────────────────────────────────
 
-    /// Crée un allocateur de blocs.
+    /// Creates a block allocator.
     pub fn new(heap_start: u64, total_blocks: u64) -> ExofsResult<Self> {
         let heap = HeapAllocator::new(heap_start, total_blocks)?;
         Ok(Self {
@@ -187,22 +187,22 @@ impl BlockAllocator {
 
     // ── Allocation ────────────────────────────────────────────────────────────
 
-    /// Alloue un extent et retourne un `ExtentHandle` en état `Reserved`.
+    /// Allocates an extent and returns an `ExtentHandle` in `Reserved` state.
     pub fn alloc_extent(&self, size: u64) -> ExofsResult<Extent> {
         let req = BlockAllocRequest::of_size(size);
         self.alloc_with_request(&req)
     }
 
-    /// Alloue via une requête explicite.
+    /// Allocates using an explicit request.
     pub fn alloc_with_request(&self, req: &BlockAllocRequest) -> ExofsResult<Extent> {
         if req.size == 0 {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Allouer dans le heap.
+        // Allocate from the heap.
         let extent = self.heap.alloc_with_policy(req.size, req.policy)?;
 
-        // Tracker dans la liste.
+        // Track in the list.
         let handle = ExtentHandle::new(extent);
         {
             let mut st = self.state.lock();
@@ -217,7 +217,7 @@ impl BlockAllocator {
 
     // ── Commit ────────────────────────────────────────────────────────────────
 
-    /// Marque un extent comme commité (données écrites avec succès).
+    /// Marks an extent as committed (data written successfully).
     pub fn commit_extent(&self, offset: DiskOffset, bytes_written: u64) -> ExofsResult<()> {
         let mut st = self.state.lock();
         for h in st.handles.iter_mut() {
@@ -238,7 +238,7 @@ impl BlockAllocator {
 
     // ── Rollback ─────────────────────────────────────────────────────────────
 
-    /// Annule une allocation (libère le bloc sans commit).
+    /// Rolls back an allocation (frees the block without committing).
     pub fn rollback_extent(&self, offset: DiskOffset) -> ExofsResult<()> {
         let mut st = self.state.lock();
         let mut found_extent: Option<Extent> = None;
@@ -263,9 +263,9 @@ impl BlockAllocator {
         }
     }
 
-    // ── Libération ────────────────────────────────────────────────────────────
+    // ── Freeing ───────────────────────────────────────────────────────────────
 
-    /// Libère un extent commité (lors de la suppression d'un blob/objet).
+    /// Frees a committed extent (when deleting a blob/object).
     pub fn free_committed(&self, offset: DiskOffset) -> ExofsResult<()> {
         let mut st = self.state.lock();
         let mut found: Option<Extent> = None;
@@ -278,7 +278,7 @@ impl BlockAllocator {
             }
         }
 
-        // Nettoyage des handles freed.
+        // Clean up freed handles.
         let freed = st.drain_freed();
         drop(st);
 
@@ -293,9 +293,9 @@ impl BlockAllocator {
         }
     }
 
-    // ── Nettoyage périodique ──────────────────────────────────────────────────
+    // ── Periodic cleanup ──────────────────────────────────────────────────────
 
-    /// Nettoie les handles freed accumulés.
+    /// Cleans up accumulated freed handles.
     pub fn gc_freed_handles(&self) -> ExofsResult<u64> {
         let freed = {
             let mut st = self.state.lock();
@@ -309,15 +309,15 @@ impl BlockAllocator {
         Ok(count)
     }
 
-    // ── Requêtes ─────────────────────────────────────────────────────────────
+    // ── Queries ──────────────────────────────────────────────────────────────
 
-    /// Octets libres dans le heap.
+    /// Free bytes in the heap.
     #[inline]
     pub fn free_bytes(&self) -> u64 {
         self.heap.free_bytes()
     }
 
-    /// Nombre total de blocs.
+    /// Total number of blocks.
     #[inline]
     pub fn total_blocks(&self) -> u64 {
         self.heap.total_blocks()
@@ -336,31 +336,31 @@ impl BlockAllocator {
         self.bytes_commit.load(Ordering::Relaxed)
     }
 
-    /// Nombre d'handles actifs (Reserved ou Committed).
+    /// Number of active handles (Reserved or Committed).
     pub fn active_handles(&self) -> usize {
         self.state.lock().handles.len()
     }
 
-    /// Fragmentation du heap.
+    /// Heap fragmentation.
     pub fn fragmentation_pct(&self) -> u8 {
         self.heap.fragmentation_pct()
     }
 
-    /// Usage du heap en pourcentage.
+    /// Heap usage percentage.
     pub fn usage_pct(&self) -> u64 {
         self.heap.usage_pct()
     }
 
-    // ── Coalescence ───────────────────────────────────────────────────────────
+    // ── Coalescing ────────────────────────────────────────────────────────────
 
-    /// Force une passe de coalescence.
+    /// Forces a coalescing pass.
     pub fn coalesce(&self) -> ExofsResult<()> {
         self.heap.coalesce()
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -420,6 +420,6 @@ mod tests {
         a.commit_extent(ext.offset, 4096).test_unwrap();
         a.free_committed(ext.offset).test_unwrap();
         let freed = a.gc_freed_handles().test_unwrap();
-        assert_eq!(freed, 0); // déjà drainé lors du free
+        assert_eq!(freed, 0); // already drained during free
     }
 }

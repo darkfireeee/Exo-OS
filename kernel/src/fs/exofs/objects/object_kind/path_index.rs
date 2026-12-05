@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_kind/path_index.rs
-// PathIndex — page d'index de chemins (nœuds de l'arbre de noms ExoFS).
+// PathIndex — path index page (nodes of the ExoFS name tree).
 //
-// Règles :
-//   LOBJ-01  : un PathIndex est TOUJOURS Class2 (mutable, partagé)
+// Rules:
+//   LOBJ-01  : a PathIndex is ALWAYS Class2 (mutable, shared)
 //   ONDISK-01: PathIndexEntryDisk #[repr(C, packed)]
-//   OOM-02   : try_reserve avant chaque push
-//   ARITH-02 : checked_add / saturating_* partout
-//   RECUR-01 : itératif seulement (recherche binaire en boucle)
+//   OOM-02   : try_reserve before every push
+//   ARITH-02 : checked_add / saturating_* everywhere
+//   RECUR-01 : iterative only (loop-based binary search)
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -16,39 +16,39 @@ use core::mem;
 use crate::fs::exofs::core::object_kind::ObjectKind;
 use crate::fs::exofs::core::{blake3_hash, EpochId, ExofsError, ExofsResult, ObjectId};
 
-// ── Constantes ──────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────────
 
-/// Taille d'une page PathIndex (4096 octets, aligné sur la mémoire virtuelle).
+/// Size of a PathIndex page (4096 bytes, aligned to virtual memory).
 pub const PATH_INDEX_PAGE_SIZE: usize = 4096;
 
-/// Magic d'une page PathIndex : "PIDX".
+/// Magic of a PathIndex page: "PIDX".
 pub const PATH_INDEX_MAGIC: u32 = 0x50494458;
 
-/// Version du format PathIndexPageDisk.
+/// Format version of PathIndexPageDisk.
 pub const PATH_INDEX_VERSION: u8 = 1;
 
-/// Longueur maximale d'un nom de composant de chemin.
+/// Maximum length of a path component name.
 pub const PATH_NAME_MAX: usize = 255;
 
-/// Longueur maximale stockée dans PathIndexEntryDisk (tronquée pour le packed).
+/// Maximum length stored in PathIndexEntryDisk (truncated for packed layout).
 pub const PATH_NAME_STORE_LEN: usize = 128;
 
-/// Nombre maximal d'entrées par page PathIndex.
+/// Maximum number of entries per PathIndex page.
 pub const PATH_INDEX_MAX_ENTRIES: usize = 64;
 
 // ── PathIndexEntryDisk ──────────────────────────────────────────────────────────
 
-/// Représentation on-disk d'une entrée de PathIndex (192 octets, ONDISK-01).
+/// On-disk representation of a PathIndex entry (192 bytes, ONDISK-01).
 ///
-/// Layout :
+/// Layout:
 /// ```text
-///   0..  7  hash         u64      — FNV-1a 64 bits du nom (tri rapide)
-///   8.. 39  object_id    [u8;32]  — ObjectId cible
-///  40.. 55  parent_id    [u8;16]  — ObjectId parent (16 B, tronqué)
-///  56.. 57  name_len     u16      — longueur réelle du nom (≤ PATH_NAME_MAX)
-///  58       kind         u8       — ObjectKind de la cible
-///  59       flags        u8       — flags de l'entrée
-///  60..187  name         [u8;128] — composant de chemin UTF-8 tronqué
+///   0..  7  hash         u64      — 64-bit FNV-1a of the name (fast sort)
+///   8.. 39  object_id    [u8;32]  — target ObjectId
+///  40.. 55  parent_id    [u8;16]  — parent ObjectId (16 B, truncated)
+///  56.. 57  name_len     u16      — actual name length (≤ PATH_NAME_MAX)
+///  58       kind         u8       — target ObjectKind
+///  59       flags        u8       — entry flags
+///  60..187  name         [u8;128] — truncated UTF-8 path component
 /// 188..191  _pad         [u8;4]
 /// ```
 #[repr(C, packed)]
@@ -69,39 +69,39 @@ const _: () = assert!(
     "PathIndexEntryDisk doit être 192 octets (ONDISK-01)"
 );
 
-// ── Flags des entrées ──────────────────────────────────────────────────────────
+// ── Entry flags ────────────────────────────────────────────────────────────────
 
 pub const PATH_ENTRY_FLAG_DELETED: u8 = 1 << 0; // Tombstone
-pub const PATH_ENTRY_FLAG_OVERFLOW: u8 = 1 << 1; // Nom > PATH_NAME_STORE_LEN
-pub const PATH_ENTRY_FLAG_SYMLINK: u8 = 1 << 2; // Lien symbolique
-pub const PATH_ENTRY_FLAG_MOUNT: u8 = 1 << 3; // Point de montage
+pub const PATH_ENTRY_FLAG_OVERFLOW: u8 = 1 << 1; // Name > PATH_NAME_STORE_LEN
+pub const PATH_ENTRY_FLAG_SYMLINK: u8 = 1 << 2; // Symbolic link
+pub const PATH_ENTRY_FLAG_MOUNT: u8 = 1 << 3; // Mount point
 
 // ── PathIndexPageDisk ────────────────────────────────────────────────────────────
 
-/// En-tête on-disk d'une page PathIndex (64 octets).
+/// On-disk header of a PathIndex page (64 bytes).
 ///
-/// Une page = 1 en-tête + N entrées, jusqu'à PATH_INDEX_PAGE_SIZE.
-/// Les entrées commencent à l'octet 64.
+/// One page = 1 header + N entries, up to PATH_INDEX_PAGE_SIZE.
+/// Entries start at byte 64.
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub struct PathIndexPageHeader {
     /// Magic "PIDX".
     pub magic: u32,
-    /// Version du format.
+    /// Format version.
     pub version: u8,
-    /// Nombre d'entrées valides dans cette page.
+    /// Number of valid entries in this page.
     pub entry_count: u8,
-    /// Flags de page.
+    /// Page flags.
     pub flags: u16,
-    /// ObjectId de la page (LogicalObject qui détient ce PathIndex).
+    /// ObjectId of the page (LogicalObject owning this PathIndex).
     pub page_id: [u8; 32],
-    /// Epoch de dernière modification.
+    /// Last modification epoch.
     pub epoch_modify: u64,
-    /// Numéro de page (pour les PathIndex multi-page).
+    /// Page number (for multi-page PathIndex).
     pub page_no: u32,
-    /// Padding explicite pour conserver un en-tête de 64 octets.
+    /// Explicit padding to keep a 64-byte header.
     pub _pad: [u8; 4],
-    /// Checksum Blake3 des 56 premiers octets, tronqué à 8 octets.
+    /// Blake3 checksum of the first 56 bytes, truncated to 8 bytes.
     pub checksum: [u8; 8],
 }
 
@@ -113,7 +113,7 @@ const _: () = assert!(
 impl PathIndexPageHeader {
     pub fn compute_checksum(&self) -> [u8; 8] {
         let raw: &[u8; 64] =
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer derived from a slice whose length was verified.
             unsafe { &*(self as *const PathIndexPageHeader as *const [u8; 64]) };
         let full = blake3_hash(&raw[..56]);
         let mut out = [0u8; 8];
@@ -136,28 +136,28 @@ impl PathIndexPageHeader {
     }
 }
 
-// ── PathIndexEntry in-memory ───────────────────────────────────────────────────
+// ── In-memory PathIndexEntry ───────────────────────────────────────────────────
 
-/// Entrée de PathIndex in-memory.
+/// In-memory PathIndex entry.
 #[derive(Clone, Debug)]
 pub struct PathIndexEntry {
-    /// Hash FNV-1a 64 bits du nom (cache pour tri rapide).
+    /// 64-bit FNV-1a hash of the name (cache for fast sorting).
     pub hash: u64,
-    /// ObjectId de la cible.
+    /// Target ObjectId.
     pub object_id: ObjectId,
-    /// ObjectId du répertoire parent (premiers 16 octets).
+    /// Parent directory ObjectId (first 16 bytes).
     pub parent_id: [u8; 16],
-    /// Kind de la cible.
+    /// Target kind.
     pub kind: ObjectKind,
-    /// Nom du composant (UTF-8, ≤ PATH_NAME_MAX).
+    /// Component name (UTF-8, ≤ PATH_NAME_MAX).
     pub name: [u8; PATH_NAME_STORE_LEN],
     pub name_len: u16,
-    /// Flags de l'entrée.
+    /// Entry flags.
     pub flags: u8,
 }
 
 impl PathIndexEntry {
-    // ── Constructeur ──────────────────────────────────────────────────────────
+    // ── Constructor ───────────────────────────────────────────────────────────
 
     pub fn new(
         name: &[u8],
@@ -188,7 +188,7 @@ impl PathIndexEntry {
         })
     }
 
-    /// Reconstruit depuis on-disk.
+    /// Reconstructs from on-disk.
     pub fn from_disk(d: &PathIndexEntryDisk) -> ExofsResult<Self> {
         let kind = ObjectKind::from_u8(d.kind).ok_or(ExofsError::InvalidObjectKind)?;
         if d.name_len == 0 || d.name_len as usize > PATH_NAME_STORE_LEN {
@@ -205,7 +205,7 @@ impl PathIndexEntry {
         })
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
     pub fn to_disk(&self) -> PathIndexEntryDisk {
         PathIndexEntryDisk {
@@ -220,7 +220,7 @@ impl PathIndexEntry {
         }
     }
 
-    // ── Requêtes ───────────────────────────────────────────────────────────────
+    // ── Queries ────────────────────────────────────────────────────────────────
 
     #[inline]
     pub fn name_bytes(&self) -> &[u8] {
@@ -233,13 +233,13 @@ impl PathIndexEntry {
         self.flags & PATH_ENTRY_FLAG_DELETED != 0
     }
 
-    /// Vrai si cette entrée est un point de montage.
+    /// True if this entry is a mount point.
     #[inline]
     pub fn is_mount(&self) -> bool {
         self.flags & PATH_ENTRY_FLAG_MOUNT != 0
     }
 
-    /// Comparaison par hash pour la recherche binaire.
+    /// Hash comparison for binary search.
     #[inline]
     pub fn hash_cmp(&self, name: &[u8]) -> core::cmp::Ordering {
         let h = fnv1a_hash_u64(name);
@@ -259,26 +259,26 @@ impl fmt::Display for PathIndexEntry {
     }
 }
 
-// ── PathIndexPage in-memory ────────────────────────────────────────────────────
+// ── In-memory PathIndexPage ────────────────────────────────────────────────────
 
-/// Page d'index de chemins in-memory.
+/// In-memory path index page.
 ///
-/// LOBJ-01 : toujours associée à un LogicalObject de Class2.
+/// LOBJ-01: always associated with a Class2 LogicalObject.
 pub struct PathIndexPage {
-    /// ObjectId de la page.
+    /// ObjectId of the page.
     pub page_id: ObjectId,
-    /// Epoch de dernière modification.
+    /// Last modification epoch.
     pub epoch_modify: EpochId,
-    /// Numéro de page.
+    /// Page number.
     pub page_no: u32,
-    /// Entrées (triées par hash pour la recherche binaire).
+    /// Entries (sorted by hash for binary search).
     entries: Vec<PathIndexEntry>,
-    /// Nombre d'insertions depuis la dernière compaction.
+    /// Number of insertions since the last compaction.
     dirty_count: u32,
 }
 
 impl PathIndexPage {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
     pub fn new(page_id: ObjectId, page_no: u32, epoch: EpochId) -> Self {
         Self {
@@ -290,7 +290,7 @@ impl PathIndexPage {
         }
     }
 
-    /// Reconstruit depuis un en-tête + slice d'entrées on-disk.
+    /// Reconstructs from an on-disk header + entry slice.
     pub fn from_disk(
         header: &PathIndexPageHeader,
         entries: &[PathIndexEntryDisk],
@@ -318,7 +318,7 @@ impl PathIndexPage {
         Ok(page)
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
     pub fn to_disk_header(&self) -> PathIndexPageHeader {
         let active = self.entries.iter().filter(|e| !e.is_deleted()).count();
@@ -349,9 +349,9 @@ impl PathIndexPage {
         Ok(out)
     }
 
-    // ── Opérations ────────────────────────────────────────────────────────────
+    // ── Operations ────────────────────────────────────────────────────────────
 
-    /// Insère une nouvelle entrée (maintient l'ordre par hash, OOM-02).
+    /// Inserts a new entry (maintains hash order, OOM-02).
     pub fn insert(&mut self, entry: PathIndexEntry, now: EpochId) -> ExofsResult<()> {
         let active = self.entries.iter().filter(|e| !e.is_deleted()).count();
         if active >= PATH_INDEX_MAX_ENTRIES {
@@ -361,29 +361,29 @@ impl PathIndexPage {
             .try_reserve(1)
             .map_err(|_| ExofsError::NoMemory)?;
         self.entries.push(entry);
-        // Tri itératif par hash (RECUR-01).
+        // Iterative sort by hash (RECUR-01).
         self.entries.sort_unstable_by_key(|e| e.hash);
         self.epoch_modify = now;
         self.dirty_count = self.dirty_count.saturating_add(1);
         Ok(())
     }
 
-    /// Recherche une entrée par nom exact (recherche binaire sur hash, RECUR-01).
+    /// Looks up an entry by exact name (binary search on hash, RECUR-01).
     pub fn lookup(&self, name: &[u8]) -> Option<&PathIndexEntry> {
         let target_hash = fnv1a_hash_u64(name);
-        // Recherche binaire sur hash (itérative).
+        // Binary search on hash (iterative).
         let mut lo = 0usize;
         let mut hi = self.entries.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             match self.entries[mid].hash.cmp(&target_hash) {
                 core::cmp::Ordering::Equal => {
-                    // Collision possible → vérification du nom exact.
+                    // Possible collision → check exact name.
                     let e = &self.entries[mid];
                     if !e.is_deleted() && e.name_bytes() == name {
                         return Some(e);
                     }
-                    // Scan linéaire local pour les collisions (RECUR-01).
+                    // Local linear scan for hash collisions (RECUR-01).
                     let mut i = mid;
                     while i > 0 && self.entries[i - 1].hash == target_hash {
                         i -= 1;
@@ -404,7 +404,7 @@ impl PathIndexPage {
         None
     }
 
-    /// Supprime une entrée par nom (tombstone).
+    /// Removes an entry by name (tombstone).
     pub fn remove(&mut self, name: &[u8], now: EpochId) -> ExofsResult<()> {
         let target_hash = fnv1a_hash_u64(name);
         for entry in self.entries.iter_mut() {
@@ -418,7 +418,7 @@ impl PathIndexPage {
         Err(ExofsError::NotFound)
     }
 
-    /// Nombre d'entrées actives.
+    /// Number of active entries.
     pub fn len(&self) -> usize {
         self.entries.iter().filter(|e| !e.is_deleted()).count()
     }
@@ -460,18 +460,18 @@ impl fmt::Debug for PathIndexPage {
     }
 }
 
-// ── FNV-1a 64 bits ────────────────────────────────────────────────────────────
+// ── 64-bit FNV-1a ─────────────────────────────────────────────────────────────
 
-/// Hash FNV-1a 64 bits d'un nom de composant (rapide, pas cryptographique).
+/// 64-bit FNV-1a hash of a component name (fast, non-cryptographic).
 ///
-/// Utilisé UNIQUEMENT pour le tri et la recherche rapide.
-/// La vérification d'identité utilise ObjectId (cryptographique).
+/// Used ONLY for sorting and fast lookup.
+/// Identity verification uses ObjectId (cryptographic).
 #[inline]
 pub fn fnv1a_hash_u64(data: &[u8]) -> u64 {
     const FNV_OFFSET: u64 = 14695981039346656037;
     const FNV_PRIME: u64 = 1099511628211;
     let mut h = FNV_OFFSET;
-    // RECUR-01 : boucle, pas récursif.
+    // RECUR-01: loop, not recursive.
     for &b in data.iter() {
         h ^= b as u64;
         h = h.wrapping_mul(FNV_PRIME);
@@ -481,7 +481,7 @@ pub fn fnv1a_hash_u64(data: &[u8]) -> u64 {
 
 // ── PathIndexStats ─────────────────────────────────────────────────────────────
 
-/// Statistiques des pages PathIndex.
+/// Statistics for PathIndex pages.
 #[derive(Default, Debug)]
 pub struct PathIndexStats {
     pub total_pages: u64,

@@ -1,24 +1,24 @@
 // kernel/src/fs/exofs/storage/superblock_backup.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Gestion des miroirs du superblock ExoFS — écriture, lecture, récupération
+// ExoFS Superblock Mirror Management — write, read, recovery
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// ExoFS maintient 3 copies du superblock pour résistance aux pannes :
-//   1. Offset 0            → SuperBlock primaire (SB_PRIMARY_OFFSET)
-//   2. Offset 12 KB        → SuperBlock miroir (SB_MIRROR_12K_OFFSET)
-//   3. disk_size - 4 KB    → SuperBlock miroir final
+// ExoFS maintains 3 copies of the superblock for fault tolerance:
+//   1. Offset 0            -> Primary SuperBlock (SB_PRIMARY_OFFSET)
+//   2. Offset 12 KB        -> Mirror SuperBlock (SB_MIRROR_12K_OFFSET)
+//   3. disk_size - 4 KB    -> Final Mirror SuperBlock
 //
-// Protocole de robustesse :
-// - BACKUP-01 : les 3 copies sont écrites à chaque commit superblock.
-// - BACKUP-02 : la récupération lit les 3 miroirs, prend le plus récent valide.
-// - BACKUP-03 : si au moins 1 miroir est valide, le montage réussit.
+// Robustness protocol:
+// - BACKUP-01 : all 3 copies are written on each superblock commit.
+// - BACKUP-02 : recovery reads all 3 mirrors, picks the most recent valid one.
+// - BACKUP-03 : if at least 1 mirror is valid, mount succeeds.
 //
-// Règles respectées :
-// - ARITH-01 : checked_add/sub pour les offsets.
-// - WRITE-02 : vérification bytes_written après chaque écriture.
-// - HDR-03   : verify() avant d'accéder aux données d'un superblock lu.
+// Rules enforced:
+// - ARITH-01 : checked_add/sub for offsets.
+// - WRITE-02 : bytes_written verification after each write.
+// - HDR-03   : verify() before accessing fields of a read superblock.
 
 use core::mem::{size_of, MaybeUninit};
 
@@ -30,10 +30,10 @@ use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 use crate::fs::exofs::storage::superblock::{ExoSuperblockDisk, SUPERBLOCK_DISK_SIZE};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MirrorIndex — identifiant d'un miroir
+// MirrorIndex — identifier of a mirror
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant d'un des 3 miroirs du superblock.
+/// Identifier of one of the 3 superblock mirrors.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MirrorIndex {
     Primary = 0,
@@ -42,7 +42,7 @@ pub enum MirrorIndex {
 }
 
 impl MirrorIndex {
-    /// Nom lisible pour les journaux.
+    /// Human-readable name for logs.
     pub fn name(self) -> &'static str {
         match self {
             MirrorIndex::Primary => "primary@0",
@@ -51,7 +51,7 @@ impl MirrorIndex {
         }
     }
 
-    /// Les 3 miroirs sous forme de tableau.
+    /// All 3 mirrors as an array.
     pub fn all() -> [MirrorIndex; 3] {
         [
             MirrorIndex::Primary,
@@ -62,21 +62,21 @@ impl MirrorIndex {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MirrorStatus — état d'un miroir après lecture/vérification
+// MirrorStatus — state of a mirror after read/verification
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat de la vérification d'un miroir superblock.
+/// Verification result for a superblock mirror.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MirrorStatus {
-    /// Miroir valide (magic + checksum OK).
+    /// Valid mirror (magic + checksum OK).
     Valid,
-    /// Magic invalide.
+    /// Invalid magic.
     BadMagic,
-    /// Checksum incorrect.
+    /// Incorrect checksum.
     BadChecksum,
-    /// Erreur I/O lors de la lecture.
+    /// I/O error during read.
     IoError,
-    /// Version du format incompatible.
+    /// Incompatible format version.
     IncompatibleVersion,
 }
 
@@ -88,33 +88,33 @@ impl MirrorStatus {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MirrorReadResult — résultat de lecture d'un miroir
+// MirrorReadResult — result of reading a mirror
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat de la lecture d'un miroir SuperBlock.
+/// Result of reading a SuperBlock mirror.
 #[derive(Clone)]
 pub struct MirrorReadResult {
     pub index: MirrorIndex,
     pub offset: DiskOffset,
     pub status: MirrorStatus,
-    /// Contenu du superblock (valide uniquement si status == Valid).
+    /// Superblock contents (valid only if status == Valid).
     pub data: ExoSuperblockDisk,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Écriture des miroirs
+// Writing mirrors
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Écrit le superblock aux 3 offsets miroirs.
+/// Writes the superblock to all 3 mirror offsets.
 ///
-/// # Protocole BACKUP-01
-/// - Les 3 miroirs sont écrits dans l'ordre : primaire → 12KB → fin.
-/// - Si une écriture miroir échoue, l'opération continue.
-/// - Retourne `Ok(())` si au moins 1 miroir a été écrit avec succès.
-/// - Retourne `Err(IoError)` uniquement si les 3 miroirs ont échoué.
+/// # Protocol BACKUP-01
+/// - All 3 mirrors are written in order: primary -> 12KB -> end.
+/// - If a mirror write fails, the operation continues.
+/// - Returns `Ok(())` if at least 1 mirror was written successfully.
+/// - Returns `Err(IoError)` only if all 3 mirrors failed.
 ///
-/// # Règle WRITE-02
-/// Vérifie que bytes_written == size_of::<ExoSuperblockDisk>() après chaque écriture.
+/// # Rule WRITE-02
+/// Verifies that bytes_written == size_of::<ExoSuperblockDisk>() after each write.
 pub fn write_superblock_mirrors(
     sb: &ExoSuperblockDisk,
     disk_size: u64,
@@ -133,7 +133,7 @@ pub fn write_superblock_mirrors(
                 STORAGE_STATS.inc_sb_commit();
             }
             Ok(n) => {
-                // RÈGLE WRITE-02 : écriture partielle = erreur.
+                // RULE WRITE-02: partial write = error.
                 let _ = n; // partial write
                 STORAGE_STATS.inc_sb_commit_error();
                 STORAGE_STATS.inc_io_error();
@@ -143,7 +143,7 @@ pub fn write_superblock_mirrors(
                 STORAGE_STATS.inc_io_error();
             }
         }
-        let _ = idx; // pour les logs futurs
+        let _ = idx; // for future logging
     }
 
     if ok_count == 0 {
@@ -153,9 +153,9 @@ pub fn write_superblock_mirrors(
     }
 }
 
-/// Écrit uniquement le miroir primaire (offset 0).
+/// Writes only the primary mirror (offset 0).
 ///
-/// Utilisé lors d'un commit rapide où seul le primaire est mis à jour.
+/// Used during a fast commit where only the primary is updated.
 pub fn write_primary_superblock(
     sb: &ExoSuperblockDisk,
     write_fn: &dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
@@ -170,9 +170,9 @@ pub fn write_primary_superblock(
     Ok(())
 }
 
-/// Synchronise uniquement les miroirs secondaires depuis le primaire.
+/// Synchronizes only the secondary mirrors from the primary.
 ///
-/// Utilisé après une récupération ou un fsck.
+/// Used after a recovery or fsck.
 pub fn sync_secondary_mirrors(
     sb: &ExoSuperblockDisk,
     disk_size: u64,
@@ -200,13 +200,13 @@ pub fn sync_secondary_mirrors(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Lecture et vérification des miroirs
+// Reading and verifying mirrors
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lit un seul miroir superblock depuis le disque.
+/// Reads a single superblock mirror from disk.
 ///
-/// # Règle HDR-03
-/// verify() est appelé avant tout accès aux champs du superblock.
+/// # Rule HDR-03
+/// verify() is called before any access to superblock fields.
 pub fn read_superblock_mirror(
     index: MirrorIndex,
     offset: DiskOffset,
@@ -215,7 +215,7 @@ pub fn read_superblock_mirror(
     let sb_size = size_of::<ExoSuperblockDisk>();
     let mut buf = [0u8; SUPERBLOCK_DISK_SIZE];
 
-    // Lire depuis le disque.
+    // Read from disk.
     let n = match read_fn(offset, &mut buf[..sb_size]) {
         Ok(n) => n,
         Err(_) => {
@@ -239,12 +239,12 @@ pub fn read_superblock_mirror(
         };
     }
 
-    // Parser le superblock depuis le buffer.
-    // SAFETY: buf est aligné et suffisamment grand.
+    // Parse superblock from buffer.
+    // SAFETY: buf is aligned and sufficiently large.
     let sb: ExoSuperblockDisk =
         unsafe { core::ptr::read(buf.as_ptr() as *const ExoSuperblockDisk) };
 
-    // RÈGLE HDR-03 : vérification avant accès aux champs.
+    // RULE HDR-03: verify before accessing fields.
     let status = match sb.verify() {
         Ok(()) => {
             STORAGE_STATS.inc_checksum_ok();
@@ -272,7 +272,7 @@ pub fn read_superblock_mirror(
     }
 }
 
-/// Lit les 3 miroirs et retourne leurs résultats.
+/// Reads all 3 mirrors and returns their results.
 pub fn read_all_mirrors(
     disk_size: u64,
     read_fn: &dyn Fn(DiskOffset, &mut [u8]) -> ExofsResult<usize>,
@@ -287,26 +287,26 @@ pub fn read_all_mirrors(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Récupération — choisir le meilleur miroir
+// Recovery — choose the best mirror
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat de la sélection du meilleur miroir.
+/// Result of selecting the best mirror.
 pub struct MirrorRecoveryResult {
-    /// Index du miroir sélectionné (le plus récent valide).
+    /// Index of the selected mirror (most recent valid).
     pub selected: MirrorIndex,
-    /// Superblock récupéré.
+    /// Recovered superblock.
     pub superblock: ExoSuperblockDisk,
-    /// Nombre de miroirs valides.
+    /// Number of valid mirrors.
     pub valid_count: u8,
-    /// Nombre de miroirs corrompus.
+    /// Number of corrupted mirrors.
     pub corrupt_count: u8,
 }
 
-/// Sélectionne le meilleur miroir parmi les 3 résultats.
+/// Selects the best mirror among the 3 results.
 ///
-/// Stratégie (BACKUP-02) :
-/// - Parmi les miroirs valides, choisit celui avec `epoch_current` le plus élevé.
-/// - Si aucun miroir n'est valide, retourne `Err(CorruptedFilesystem)`.
+/// Strategy (BACKUP-02):
+/// - Among valid mirrors, chooses the one with the highest `epoch_current`.
+/// - If no mirror is valid, returns `Err(CorruptFilesystem)`.
 pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<MirrorRecoveryResult> {
     let mut valid_count: u8 = 0;
     let mut corrupt_count: u8 = 0;
@@ -315,7 +315,7 @@ pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<Mirror
     for (i, r) in results.iter().enumerate() {
         if r.status.is_valid() {
             valid_count += 1;
-            // Prend le miroir avec la plus haute epoch.
+            // Pick the mirror with the highest epoch.
             match best {
                 None => {
                     best = Some(i);
@@ -347,9 +347,9 @@ pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<Mirror
     }
 }
 
-/// Lit tous les miroirs et retourne le meilleur superblock.
+/// Reads all mirrors and returns the best superblock.
 ///
-/// Combine `read_all_mirrors` + `select_best_mirror` en une seule opération.
+/// Combines `read_all_mirrors` + `select_best_mirror` in a single operation.
 pub fn recover_superblock(
     disk_size: u64,
     read_fn: &dyn Fn(DiskOffset, &mut [u8]) -> ExofsResult<usize>,
@@ -359,21 +359,21 @@ pub fn recover_superblock(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Validation croisée des miroirs
+// Cross-validation of mirrors
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie que les 3 miroirs valides sont cohérents entre eux.
+/// Checks that the 3 valid mirrors are consistent with each other.
 ///
-/// Deux superblocks sont cohérents si :
-/// - Leur `uuid` est identique.
-/// - Leur `disk_size_bytes` est identique.
-/// - Leur `heap_start` est identique.
+/// Two superblocks are consistent if:
+/// - Their `uuid` is identical.
+/// - Their `disk_size_bytes` is identical.
+/// - Their `heap_start` is identical.
 pub fn cross_validate_mirrors(results: &[MirrorReadResult; 3]) -> bool {
     let valid: alloc::vec::Vec<&MirrorReadResult> =
         results.iter().filter(|r| r.status.is_valid()).collect();
 
     if valid.len() < 2 {
-        return true; // Pas assez de miroirs pour comparer — accepté.
+        return true; // Not enough mirrors to compare — accepted.
     }
 
     let ref0 = valid[0];
@@ -391,19 +391,19 @@ pub fn cross_validate_mirrors(results: &[MirrorReadResult; 3]) -> bool {
     true
 }
 
-/// Retourne le nombre de miroirs valides parmi les 3.
+/// Returns the number of valid mirrors among the 3.
 pub fn count_valid_mirrors(results: &[MirrorReadResult; 3]) -> u8 {
     results.iter().filter(|r| r.status.is_valid()).count() as u8
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires internes
+// Internal utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne un ExoSuperblockDisk zeroisé (utilisé pour les erreurs I/O).
+/// Returns a zeroed ExoSuperblockDisk (used for I/O errors).
 fn zeroed_superblock_disk() -> ExoSuperblockDisk {
     let mut sb = MaybeUninit::<ExoSuperblockDisk>::uninit();
-    // SAFETY: ExoSuperblockDisk est un type plain (#[repr(C)], pas de Drop).
+    // SAFETY: ExoSuperblockDisk is a plain type (#[repr(C)], no Drop).
     unsafe {
         core::ptr::write_bytes(
             sb.as_mut_ptr() as *mut u8,
@@ -415,7 +415,7 @@ fn zeroed_superblock_disk() -> ExoSuperblockDisk {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -426,8 +426,8 @@ mod tests {
     #[allow(dead_code)]
     fn make_valid_sb(epoch: u64) -> ExoSuperblockDisk {
         ExoSuperblockDisk::new_volume(64 * 1024 * 1024, b"test", [1u8; 16], 1000 + epoch)
-        // Note: epoch n'est pas dans new_volume, on l'override ici.
-        // En pratique on utiliserait un setter.
+        // Note: epoch is not in new_volume, overridden here.
+        // In practice a setter would be used.
     }
 
     #[test]

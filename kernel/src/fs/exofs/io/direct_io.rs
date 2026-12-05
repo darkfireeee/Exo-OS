@@ -1,23 +1,23 @@
-//! direct_io.rs — IO directs (bypass cache) alignés sur 512 / 4096 (no_std).
+//! direct_io.rs — Direct IO (cache bypass) aligned to 512 / 4096 (no_std).
 //!
-//! Ce module fournit :
-//!  - `DirectIoConfig`   : configuration des IO directs.
-//!  - `DirectIoBuffer`   : buffer aligné sur la taille de bloc.
-//!  - `DirectIo`         : API de lecture/écriture directe (DMA-style).
-//!  - `AlignedBlock`     : bloc aligné 512 octets.
-//!  - `DirectIoStats`    : statistiques des opérations directes.
+//! This module provides:
+//!  - `DirectIoConfig`   : Direct IO configuration.
+//!  - `DirectIoBuffer`   : buffer aligned to block size.
+//!  - `DirectIo`         : direct read/write API (DMA-style).
+//!  - `AlignedBlock`     : 512-byte aligned block.
+//!  - `DirectIoStats`    : direct operations statistics.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
-// ─── Taille de bloc valide ────────────────────────────────────────────────────
+// ─── Valid block size ────────────────────────────────────────────────────────
 
-/// Tailles de bloc autorisées pour les IO directs.
+/// Allowed block sizes for Direct IO.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u32)]
 pub enum BlockSize {
@@ -41,12 +41,12 @@ impl BlockSize {
         }
     }
 
-    /// Vérifie qu'un offset est aligné sur cette taille de bloc (ARITH-02).
+    /// Checks that an offset is aligned to this block size (ARITH-02).
     pub fn is_aligned(self, offset: u64) -> bool {
         offset % (self as u64) == 0
     }
 
-    /// Retourne le nombre de blocs nécessaires pour `bytes` octets (ARITH-02).
+    /// Returns the number of blocks needed for `bytes` bytes (ARITH-02).
     pub fn blocks_for(self, bytes: u64) -> u64 {
         bytes
             .checked_add(self as u64 - 1)
@@ -55,9 +55,9 @@ impl BlockSize {
     }
 }
 
-// ─── Configuration des IO directs ─────────────────────────────────────────────
+// ─── Direct IO configuration ─────────────────────────────────────────────────
 
-/// Configuration d'une session de Direct IO.
+/// Configuration of a Direct IO session.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectIoConfig {
     pub block_size: BlockSize,
@@ -93,9 +93,9 @@ impl DirectIoConfig {
     }
 }
 
-// ─── Bloc aligné 512 ─────────────────────────────────────────────────────────
+// ─── 512-byte aligned block ──────────────────────────────────────────────────
 
-/// Un bloc de 512 octets représentant un secteur physique.
+/// A 512-byte block representing a physical sector.
 #[derive(Clone, Copy)]
 #[repr(C, align(512))]
 pub struct AlignedBlock512 {
@@ -117,7 +117,7 @@ impl AlignedBlock512 {
 
 // ─── DirectIoBuffer ───────────────────────────────────────────────────────────
 
-/// Buffer de Direct IO contenant un vecteur de blocs alignés.
+/// Direct IO buffer containing a vector of aligned blocks.
 pub struct DirectIoBuffer {
     blocks: Vec<AlignedBlock512>,
     block_size: BlockSize,
@@ -125,7 +125,7 @@ pub struct DirectIoBuffer {
 }
 
 impl DirectIoBuffer {
-    /// Crée un buffer de `n_blocks` blocs (OOM-02).
+    /// Creates a buffer of `n_blocks` blocks (OOM-02).
     pub fn new(n_blocks: u32, block_size: BlockSize) -> ExofsResult<Self> {
         if n_blocks == 0 || block_size != BlockSize::B512 {
             return Err(ExofsError::InvalidArgument);
@@ -157,7 +157,7 @@ impl DirectIoBuffer {
         (self.n_blocks as u64).saturating_mul(self.block_size.as_u32() as u64)
     }
 
-    /// Retourne le bloc `idx` (ARITH-02).
+    /// Returns block `idx` (ARITH-02).
     pub fn block(&self, idx: u32) -> ExofsResult<&AlignedBlock512> {
         if idx >= self.n_blocks {
             return Err(ExofsError::OffsetOverflow);
@@ -172,7 +172,7 @@ impl DirectIoBuffer {
         Ok(&mut self.blocks[idx as usize])
     }
 
-    /// Copie les données d'un slice dans les blocs (RECUR-01 : while).
+    /// Copies slice data into the blocks (RECUR-01: while).
     pub fn write_from_slice(&mut self, data: &[u8]) -> ExofsResult<()> {
         let max_bytes = self.total_bytes() as usize;
         if data.len() > max_bytes {
@@ -192,7 +192,7 @@ impl DirectIoBuffer {
         Ok(())
     }
 
-    /// Lit les données des blocs dans un slice (RECUR-01 : while).
+    /// Reads block data into a slice (RECUR-01: while).
     pub fn read_to_slice(&self, out: &mut [u8]) -> ExofsResult<usize> {
         let max_bytes = self.total_bytes() as usize;
         let n = out.len().min(max_bytes);
@@ -211,9 +211,9 @@ impl DirectIoBuffer {
     }
 }
 
-// ─── Statistiques Direct IO ───────────────────────────────────────────────────
+// ─── Direct IO statistics ────────────────────────────────────────────────────
 
-/// Statistiques des opérations de Direct IO.
+/// Statistics for Direct IO operations.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirectIoStats {
     pub reads_ok: u64,
@@ -241,7 +241,7 @@ impl DirectIoStats {
 
 // ─── DirectIo ─────────────────────────────────────────────────────────────────
 
-/// Moteur de Direct IO (sans cache).
+/// Direct IO engine (cacheless).
 pub struct DirectIo {
     config: DirectIoConfig,
     stats: DirectIoStats,
@@ -264,7 +264,7 @@ impl DirectIo {
         }
     }
 
-    /// Valide un accès LBA → vérifier l'alignement et la limite.
+    /// Validates an LBA access -> verify alignment and limit.
     fn validate_access(&self, lba: u64, n_blocks: u32) -> ExofsResult<()> {
         if n_blocks == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -272,16 +272,16 @@ impl DirectIo {
         if n_blocks > self.config.max_blocks_per_op {
             return Err(ExofsError::InvalidArgument);
         }
-        // Vérifier absence de dépassement arithmétique (ARITH-02)
+        // Check for absence of arithmetic overflow (ARITH-02)
         let _ = lba
             .checked_add(n_blocks as u64)
             .ok_or(ExofsError::OffsetOverflow)?;
         Ok(())
     }
 
-    /// Lecture directe depuis une source mémoire (simulate DMA read).
+    /// Direct read from a memory source (simulate DMA read).
     ///
-    /// `device_data` : vue flat du "disque" (slice contiguë en RAM).
+    /// `device_data`: flat view of the "disk" (contiguous slice in RAM).
     pub fn read_aligned(
         &mut self,
         device_data: &[u8],
@@ -318,7 +318,7 @@ impl DirectIo {
         Ok(buf.n_blocks())
     }
 
-    /// Écriture directe vers une destination mémoire (simulate DMA write).
+    /// Direct write to a memory destination (simulate DMA write).
     pub fn write_aligned(
         &mut self,
         device_data: &mut [u8],
@@ -399,7 +399,7 @@ mod tests {
     fn test_direct_io_buffer_write_read() {
         let mut buf = DirectIoBuffer::new(2, BlockSize::B512).test_expect("ok");
         let _data = b"hello_direct_io_test_data_here____________padding_to_1024__";
-        // on écrit exactement 512 bytes
+        // write exactly 512 bytes
         let mut src = [0x55u8; 512];
         src[..5].copy_from_slice(b"hello");
         buf.write_from_slice(&src).test_expect("ok");
@@ -433,7 +433,7 @@ mod tests {
     fn test_direct_io_out_of_bounds() {
         let device = [0u8; 512];
         let mut dio = DirectIo::default_512();
-        let mut buf = DirectIoBuffer::new(2, BlockSize::B512).test_expect("ok"); // 2 blocs = 1024 bytes
+        let mut buf = DirectIoBuffer::new(2, BlockSize::B512).test_expect("ok"); // 2 blocks = 1024 bytes
         assert!(dio.read_aligned(&device, 0, &mut buf).is_err());
         assert_eq!(dio.stats().reads_err, 1);
     }

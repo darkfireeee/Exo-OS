@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_kind/mod.rs
-// Sous-types spécifiques selon le kind d'objet ExoFS.
+// Subtypes specific to the ExoFS object kind.
 
 pub mod blob;
 pub mod code;

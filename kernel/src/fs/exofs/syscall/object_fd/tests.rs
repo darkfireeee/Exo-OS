@@ -1,4 +1,4 @@
-//! # fs/exofs/syscall/object_fd/tests.rs — Tests unitaires de la table de descripteurs
+//! # fs/exofs/syscall/object_fd/tests.rs — Descriptor table unit tests
 
 use super::*;
 use crate::fs::exofs::core::types::BlobId;

@@ -1,21 +1,21 @@
 // kernel/src/fs/exofs/gc/cycle_detector.rs
 //
 // ==============================================================================
-// Détecteur de Cycles dans le Graphe de Blobs ExoFS
+// Cycle Detector in the ExoFS Blob Graph
 // Ring 0 . no_std . Exo-OS
 //
-// Ce module implémente la détection de cycles dans le graphe de références
-// de blobs (blob -> sous-blobs), en utilisant un DFS iteratif coloré.
+// This module implements cycle detection in the blob reference graph
+// (blob -> sub-blobs), using a colored iterative DFS.
 //
-// Pour chaque sobblob, on explore ses enfants. Une arête de retour vers un
-// noeud en cours de visite (DFS_GREY) indique un cycle.
+// For each sub-blob, its children are explored. A back-edge to a node
+// currently being visited (DFS_GREY) indicates a cycle.
 //
-// Conformite :
-//   GC-02 : les cycles de blobs reliés par des Relations sont détectés
-//   RECUR-01 : DFS iteratif uniquement, pile heap-allouee
-//   OOM-02 : try_reserve avant chaque push
+// Compliance:
+//   GC-02 : blob cycles linked by Relations are detected
+//   RECUR-01 : iterative DFS only, heap-allocated stack
+//   OOM-02 : try_reserve before every push
 //   ARITH-02 : checked_add / saturating_*
-//   DAG-01 : pas d'import de ipc/, process/, arch/
+//   DAG-01 : no imports from ipc/, process/, arch/
 // ==============================================================================
 
 use alloc::collections::BTreeMap;
@@ -28,56 +28,56 @@ use crate::fs::exofs::gc::reference_tracker::REFERENCE_TRACKER;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Limite maximale de noeuds dans un cycle detecte.
+/// Maximum limit of nodes in a detected cycle.
 pub const MAX_CYCLE_MEMBERS: usize = 4096;
 
-/// Limite de cycles a retourner par passe.
+/// Limit of cycles to return per pass.
 pub const MAX_CYCLES_PER_PASS: usize = 256;
 
-/// Profondeur maximale de la pile DFS.
+/// Maximum depth of the DFS stack.
 pub const MAX_DFS_STACK_DEPTH: usize = 65536;
 
 // ==============================================================================
-// DfsColor — couleur DFS (différente de TriColor)
+// DfsColor — DFS color (distinct from TriColor)
 // ==============================================================================
 
-/// Couleur utilisée pour le DFS de detection de cycles.
+/// Color used for cycle-detection DFS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DfsColor {
-    /// Non visite.
+    /// Unvisited.
     White,
-    /// En cours de visite (sur la pile DFS).
+    /// Currently visiting (on the DFS stack).
     Grey,
-    /// Visite complet.
+    /// Fully visited.
     Black,
 }
 
 // ==============================================================================
-// DetectedCycle — un cycle détecté
+// DetectedCycle — a detected cycle
 // ==============================================================================
 
-/// Un cycle détecté dans le graphe de blobs.
+/// A cycle detected in the blob graph.
 #[derive(Debug, Clone)]
 pub struct DetectedCycle {
-    /// Membres du cycle (dans l'ordre de détection).
+    /// Cycle members (in detection order).
     pub members: Vec<BlobId>,
-    /// Noeud d'entrée du cycle (le blob qui ferme la boucle).
+    /// Cycle entry node (the blob that closes the loop).
     pub entry: BlobId,
-    /// Taille totale en octets des blobs dans le cycle
-    /// (approximation — somme des tailles si connues).
+    /// Total size in bytes of blobs in the cycle
+    /// (approximation — sum of sizes if known).
     pub total_size_hint: u64,
 }
 
 impl DetectedCycle {
-    /// Longueur du cycle.
+    /// Cycle length.
     pub fn len(&self) -> usize {
         self.members.len()
     }
 
-    /// Contient un blob donné ?
+    /// Contains a given blob?
     pub fn contains(&self, blob_id: &BlobId) -> bool {
         self.members.contains(blob_id)
     }
@@ -96,25 +96,25 @@ impl fmt::Display for DetectedCycle {
 }
 
 // ==============================================================================
-// CycleDetectStats — statistiques
+// CycleDetectStats — statistics
 // ==============================================================================
 
-/// Statistiques de détection de cycles.
+/// Cycle detection statistics.
 #[derive(Debug, Default, Clone)]
 pub struct CycleDetectStats {
-    /// Noeuds visités.
+    /// Visited nodes.
     pub nodes_visited: u64,
-    /// Arêtes traversées.
+    /// Traversed edges.
     pub edges_traversed: u64,
-    /// Cycles détectés.
+    /// Detected cycles.
     pub cycles_found: u64,
-    /// Total de membres de cycles.
+    /// Total cycle members.
     pub total_cycle_nodes: u64,
-    /// Passes de détection.
+    /// Detection passes.
     pub passes: u64,
-    /// Erreurs OOM (try_reserve).
+    /// OOM errors (try_reserve).
     pub oom_errors: u64,
-    /// Noeuds depasses (profondeur stack max).
+    /// Overflowed nodes (max stack depth).
     pub stack_overflows: u64,
 }
 
@@ -133,34 +133,34 @@ impl fmt::Display for CycleDetectStats {
 }
 
 // ==============================================================================
-// DfsFrame — element de la pile DFS
+// DfsFrame — DFS stack element
 // ==============================================================================
 
-/// Entree sur la pile DFS iterative.
+/// Entry on the iterative DFS stack.
 #[derive(Debug, Clone)]
 struct DfsFrame {
-    /// BlobId en cours.
+    /// Current BlobId.
     blob_id: BlobId,
-    /// Index dans la liste des enfants (pour reentrée).
+    /// Index into the children list (for re-entry).
     child_index: usize,
 }
 
 // ==============================================================================
-// CycleDetectorInner — état interne
+// CycleDetectorInner — internal state
 // ==============================================================================
 
 struct CycleDetectorInner {
     total_stats: CycleDetectStats,
     pass_count: u64,
-    /// Derniers cycles détectés.
+    /// Last detected cycles.
     last_cycles: Vec<DetectedCycle>,
 }
 
 // ==============================================================================
-// CycleDetector — facade thread-safe
+// CycleDetector — thread-safe facade
 // ==============================================================================
 
-/// Détecteur de cycles dans le graphe de blobs.
+/// Cycle detector in the blob graph.
 pub struct CycleDetector {
     inner: SpinLock<CycleDetectorInner>,
 }
@@ -184,30 +184,30 @@ impl CycleDetector {
         }
     }
 
-    // ── Détection principale ─────────────────────────────────────────────────
+    // ── Main detection ───────────────────────────────────────────────────────
 
-    /// Detecte les cycles dans le graphe de blobs fourni en parametre.
+    /// Detects cycles in the blob graph passed as a parameter.
     ///
-    /// RECUR-01 : DFS iteratif avec pile heap-allouee.
+    /// RECUR-01: iterative DFS with heap-allocated stack.
     ///
     /// # Arguments
-    /// - `blob_ids` : ensemble de tous les BlobIds connus.
+    /// - `blob_ids`: set of all known BlobIds.
     ///
     /// # Returns
-    /// Vecteur de cycles détectés (au max `MAX_CYCLES_PER_PASS`).
+    /// Vector of detected cycles (at most `MAX_CYCLES_PER_PASS`).
     pub fn detect_cycles(&self, blob_ids: &[BlobId]) -> ExofsResult<Vec<DetectedCycle>> {
         let mut colors: BTreeMap<BlobId, DfsColor> = BTreeMap::new();
         let mut parent: BTreeMap<BlobId, BlobId> = BTreeMap::new();
         let mut cycles: Vec<DetectedCycle> = Vec::new();
         let mut stats = CycleDetectStats::default();
 
-        // Initialiser toutes les couleurs a Blanc.
+        // Initialize all colors to White.
         for &bid in blob_ids {
             colors.insert(bid, DfsColor::White);
         }
 
-        // Lancer un DFS depuis chaque noeud non visite.
-        // RECUR-01 : iteration sur la liste des noeuds.
+        // Launch a DFS from each unvisited node.
+        // RECUR-01: iterate over the list of nodes.
         for &start in blob_ids {
             if cycles.len() >= MAX_CYCLES_PER_PASS {
                 break;
@@ -217,13 +217,13 @@ impl CycleDetector {
                 continue;
             }
 
-            // DFS iteratif depuis `start`.
+            // Iterative DFS from `start`.
             self.dfs_iterative(start, &mut colors, &mut parent, &mut cycles, &mut stats)?;
         }
 
         stats.passes = 1;
 
-        // Mise a jour des stats internes.
+        // Update internal stats.
         {
             let mut g = self.inner.lock();
             g.pass_count = g.pass_count.saturating_add(1);
@@ -243,9 +243,9 @@ impl CycleDetector {
         Ok(cycles)
     }
 
-    /// DFS iteratif depuis un noeud source.
+    /// Iterative DFS from a source node.
     ///
-    /// Utilise une pile explicite (RECUR-01) — jamais recursive.
+    /// Uses an explicit stack (RECUR-01) — never recursive.
     fn dfs_iterative(
         &self,
         start: BlobId,
@@ -254,14 +254,14 @@ impl CycleDetector {
         cycles: &mut Vec<DetectedCycle>,
         stats: &mut CycleDetectStats,
     ) -> ExofsResult<()> {
-        // Pile DFS.
+        // DFS stack.
         let mut stack: Vec<DfsFrame> = Vec::new();
         stack.try_reserve(64).map_err(|_| ExofsError::NoMemory)?;
 
-        // Precharger les enfants de `start`.
+        // Preload children of `start`.
         let children_start = REFERENCE_TRACKER.get_refs(&start);
 
-        // Griser le noeud de depart.
+        // Grey the starting node.
         colors.insert(start, DfsColor::Grey);
         stats.nodes_visited = stats.nodes_visited.saturating_add(1);
 
@@ -270,11 +270,11 @@ impl CycleDetector {
             child_index: 0,
         });
 
-        // RECUR-01 : boucle iterative.
+        // RECUR-01: iterative loop.
         while !stack.is_empty() {
             if stack.len() > MAX_DFS_STACK_DEPTH {
                 stats.stack_overflows = stats.stack_overflows.saturating_add(1);
-                // Retailer la pile pour eviter le depassement.
+                // Trim the stack to prevent overflow.
                 stack.pop();
                 continue;
             }
@@ -285,22 +285,22 @@ impl CycleDetector {
 
             let current = frame.blob_id;
 
-            // Obtenir les enfants du noeud courant.
+            // Obtain the children of the current node.
             let children = REFERENCE_TRACKER.get_refs(&current);
             let child_idx = frame.child_index;
 
             if child_idx >= children.len() {
-                // Tous les enfants traites : noircir ce noeud et depiler.
+                // All children processed: blacken this node and pop.
                 colors.insert(current, DfsColor::Black);
                 stack.pop();
                 continue;
             }
 
-            // Avancer l'index enfant.
-            // NB: on doit reemprunter `stack.last_mut()` apres la borrow
-            // — on change l'index independamment.
+            // Advance the child index.
+            // Note: we must re-borrow `stack.last_mut()` after the borrow
+            // — update the index independently.
             let child = children[child_idx];
-            // Incrementer l'index de l'enfant courant.
+            // Increment the current child index.
             if let Some(f) = stack.last_mut() {
                 f.child_index = f.child_index.saturating_add(1);
             }
@@ -309,7 +309,7 @@ impl CycleDetector {
 
             match colors.get(&child).copied().unwrap_or(DfsColor::White) {
                 DfsColor::White => {
-                    // Noeud non visite : continuer le DFS.
+                    // Unvisited node: continue the DFS.
                     colors.insert(child, DfsColor::Grey);
                     stats.nodes_visited = stats.nodes_visited.saturating_add(1);
                     parent.insert(child, current);
@@ -323,7 +323,7 @@ impl CycleDetector {
                     }
                 }
                 DfsColor::Grey => {
-                    // Arête de retour -> CYCLE détecté !
+                    // Back edge -> CYCLE detected!
                     if cycles.len() < MAX_CYCLES_PER_PASS {
                         let cycle = self.extract_cycle(child, current, parent)?;
                         cycles.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -331,20 +331,20 @@ impl CycleDetector {
                     }
                 }
                 DfsColor::Black => {
-                    // Noeud deja completement visite : pas de cycle ici.
+                    // Already completely visited node: no cycle here.
                 }
             }
 
-            // Eviter les borrow doubles — les `children` sont re-fetches a chaque tour.
+            // Avoid double borrows — `children` are re-fetched on each iteration.
             let _ = children_start.len(); // Silence unused warning.
         }
 
         Ok(())
     }
 
-    /// Extrait les membres d'un cycle detecte depuis le graphe des parents.
+    /// Extracts the members of a detected cycle from the parent graph.
     ///
-    /// RECUR-01 : remontee iterative du parent chain.
+    /// RECUR-01: iterative walk up the parent chain.
     fn extract_cycle(
         &self,
         cycle_entry: BlobId,
@@ -354,14 +354,14 @@ impl CycleDetector {
         let mut members: Vec<BlobId> = Vec::new();
         let mut visited: BTreeSet<BlobId> = BTreeSet::new();
 
-        // Remonter depuis cycle_close jusqu'a retrouver cycle_entry.
+        // Walk up from cycle_close until finding cycle_entry.
         let mut current = cycle_close;
         loop {
             if members.len() >= MAX_CYCLE_MEMBERS {
                 break;
             }
             if !visited.insert(current) {
-                break; // Boucle détectée dans la remontée.
+                break; // Loop detected while walking up.
             }
             members.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
             members.push(current);
@@ -380,14 +380,14 @@ impl CycleDetector {
 
         Ok(DetectedCycle {
             entry: cycle_entry,
-            total_size_hint: 0, // A remplir si les tailles sont connues.
+            total_size_hint: 0, // To be filled if sizes are known.
             members,
         })
     }
 
-    // ── Blobs membres de cycles ─────────────────────────────────────────────
+    // ── Cycle member blobs ──────────────────────────────────────────────────
 
-    /// Collecte tous les BlobIds qui sont dans au moins un cycle.
+    /// Collects all BlobIds that belong to at least one cycle.
     pub fn all_cycle_members(&self, cycles: &[DetectedCycle]) -> BTreeSet<BlobId> {
         let mut set = BTreeSet::new();
         for cycle in cycles {
@@ -398,29 +398,29 @@ impl CycleDetector {
         set
     }
 
-    /// Vérifie si un BlobId est membre d'un cycle connu.
+    /// Checks whether a BlobId is a member of a known cycle.
     pub fn is_in_cycle(&self, blob_id: &BlobId, cycles: &[DetectedCycle]) -> bool {
         cycles.iter().any(|c| c.contains(blob_id))
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
-    /// Stats cumulees.
+    /// Cumulative stats.
     pub fn total_stats(&self) -> CycleDetectStats {
         self.inner.lock().total_stats.clone()
     }
 
-    /// Derniers cycles detectes.
+    /// Last detected cycles.
     pub fn last_cycles(&self) -> Vec<DetectedCycle> {
         self.inner.lock().last_cycles.clone()
     }
 
-    /// Nombre de passes.
+    /// Number of passes.
     pub fn pass_count(&self) -> u64 {
         self.inner.lock().pass_count
     }
 
-    /// Reset des stats.
+    /// Reset stats.
     pub fn reset_stats(&self) {
         let mut g = self.inner.lock();
         g.total_stats = CycleDetectStats::default();
@@ -430,10 +430,10 @@ impl CycleDetector {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Détecteur de cycles GC global.
+/// Global GC cycle detector.
 pub static CYCLE_DETECTOR: CycleDetector = CycleDetector::new();
 
 // ==============================================================================
@@ -464,7 +464,7 @@ mod tests {
     fn test_single_node_no_cycle() {
         let detector = CycleDetector::new();
         let cycles = detector.detect_cycles(&[bid(1)]).test_unwrap();
-        // Pas d'aretes = pas de cycle.
+        // No edges = no cycle.
         assert!(cycles.is_empty());
     }
 

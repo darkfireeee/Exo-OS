@@ -1,14 +1,14 @@
-//! fsck_phase2.rs — Phase 2 du fsck : parcours de l'arbre de blobs et comptage de références.
+//! fsck_phase2.rs — Fsck phase 2: blob tree traversal and reference counting.
 //!
-//! Lit la table d'allocation des blobs, parcourt chaque blob référencé depuis
-//! la racine, et construit une table de comptage de références. Les blobs
-//! avec un compte de références anormal sont signalés.
+//! Reads the blob allocation table, traverses each blob referenced from
+//! the root, and builds a reference count table. Blobs with an abnormal
+//! reference count are reported.
 //!
-//! # Règles spec appliquées
-//! - **HASH-02** : `verify_blob_id` sur chaque blob lu (données RAW).
-//! - **OOM-02** : `try_reserve(1)` avant tout `BTreeMap::insert` et `Vec::push`.
-//! - **HDR-03** : magic de chaque en-tête de blob vérifié EN PREMIER.
-//! - **ARITH-02** : `checked_add` pour les offsets et compteurs.
+//! # Applied spec rules
+//! - **HASH-02**: `verify_blob_id` on each blob read (RAW data).
+//! - **OOM-02**: `try_reserve(1)` before every `BTreeMap::insert` and `Vec::push`.
+//! - **HDR-03**: magic of each blob header verified FIRST.
+//! - **ARITH-02**: `checked_add` for offsets and counters.
 
 extern crate alloc;
 use super::block_io::{read_array, read_bytes};
@@ -24,26 +24,26 @@ use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Magic d'un en-tête de blob on-disk : "EXOBLHDR".
+/// Magic of an on-disk blob header: "EXOBLHDR".
 pub const BLOB_HEADER_MAGIC: u64 = 0x5244484C424F5845; // "EXOBLHDR"
 
-/// Taille de l'en-tête de blob on-disk.
+/// Size of the on-disk blob header.
 pub const BLOB_HEADER_SIZE: usize = 96;
 
-/// Magic de la table de références : "EXOREFTB".
+/// Magic of the reference table: "EXOREFTB".
 pub const REF_TABLE_MAGIC: u64 = 0x4254_4645_5246_4F45; // not needed on-disk
 
-/// Nombre maximal de blobs attendus dans le walk (protection contre boucles).
+/// Maximum number of blobs expected in the walk (loop protection).
 pub const PHASE2_MAX_BLOBS: usize = 1_048_576;
 
-// ── En-tête de blob on-disk ───────────────────────────────────────────────────
+// ── On-disk blob header ──────────────────────────────────────────────────────
 
-/// En-tête on-disk d'un blob — `repr(C)`, 96 octets.
+/// On-disk header of a blob — `repr(C)`, 96 bytes.
 ///
 /// # ONDISK-03
-/// Pas d'`AtomicU64`.
+/// No `AtomicU64`.
 ///
 /// # Layout
 /// ```text
@@ -52,10 +52,10 @@ pub const PHASE2_MAX_BLOBS: usize = 1_048_576;
 /// off  9 : flags      u8     1B   — bit0=deleted, bit1=compressed
 /// off 10 : _pad0      u16    2B
 /// off 12 : ref_count  u32    4B
-/// off 16 : blob_id    [u8;32] 32B — BlobId (Blake3 des données raw)
+/// off 16 : blob_id    [u8;32] 32B — BlobId (Blake3 of raw data)
 /// off 48 : data_len   u64    8B
 /// off 56 : data_lba   u64    8B
-/// off 64 : parent_id  [u8;32] 32B — BlobId du parent (ou zéros)
+/// off 64 : parent_id  [u8;32] 32B — parent BlobId (or zeros)
 /// total  : 96B
 /// ```
 #[repr(C)]
@@ -78,9 +78,9 @@ const _: () = assert!(
 );
 
 impl BlobHeaderDisk {
-    /// Désérialise depuis un buffer de 96 octets.
+    /// Deserializes from a 96-byte buffer.
     ///
-    /// # HDR-03 — magic EN PREMIER.
+    /// # HDR-03 — magic FIRST.
     pub fn from_bytes(buf: &[u8; BLOB_HEADER_SIZE]) -> ExofsResult<Self> {
         let magic = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
         if magic != BLOB_HEADER_MAGIC {
@@ -92,25 +92,25 @@ impl BlobHeaderDisk {
         read_pod(buf)
     }
 
-    /// `true` si ce blob est marqué supprimé.
+    /// `true` if this blob is marked deleted.
     #[inline]
     pub fn is_deleted(&self) -> bool {
         self.flags & 0x01 != 0
     }
 
-    /// `true` si ce blob est compressé.
+    /// `true` if this blob is compressed.
     #[inline]
     pub fn is_compressed(&self) -> bool {
         self.flags & 0x02 != 0
     }
 
-    /// Retourne le `BlobId`.
+    /// Returns the `BlobId`.
     #[inline]
     pub fn blob_id(&self) -> BlobId {
         BlobId(self.blob_id)
     }
 
-    /// Retourne le `BlobId` parent (tous-zéros = pas de parent).
+    /// Returns the parent `BlobId` (all-zeros = no parent).
     #[inline]
     pub fn parent_blob_id(&self) -> Option<BlobId> {
         if self.parent_id == [0u8; 32] {
@@ -121,35 +121,35 @@ impl BlobHeaderDisk {
     }
 }
 
-// ── Erreur de phase 2 ─────────────────────────────────────────────────────────
+// ── Phase 2 error ────────────────────────────────────────────────────────────
 
-/// Type d'anomalie détectée en phase 2.
+/// Anomaly type detected in phase 2.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase2ErrorKind {
-    /// BlobId calculé ≠ BlobId stocké (HASH-02).
+    /// Computed BlobId ≠ stored BlobId (HASH-02).
     BlobIdMismatch = 0x01,
-    /// Checksum des données invalide.
+    /// Invalid data checksum.
     DataChecksumInvalid = 0x02,
-    /// Magic de l'en-tête blob invalide.
+    /// Invalid blob header magic.
     BlobHeaderBadMagic = 0x03,
-    /// Compteur de référence incohérent.
+    /// Inconsistent reference count.
     RefCountMismatch = 0x04,
-    /// Blob parent introuvable.
+    /// Parent blob not found.
     ParentNotFound = 0x05,
-    /// Cycle détecté dans la chaîne de blobs.
+    /// Cycle detected in the blob chain.
     CycleDetected = 0x06,
-    /// Données du blob illisibles (erreur I/O).
+    /// Blob data unreadable (I/O error).
     IoError = 0xFE,
-    /// Hash des données invalide (alias de DataChecksumInvalid).
+    /// Invalid data hash (alias of DataChecksumInvalid).
     DataHashMismatch = 0x10,
-    /// Checksum de l'en-tête invalide.
+    /// Invalid header checksum.
     HeaderBadChecksum = 0x11,
-    /// Magic de l'en-tête invalide (alias de BlobHeaderBadMagic).
+    /// Invalid header magic (alias of BlobHeaderBadMagic).
     HeaderBadMagic = 0x12,
 }
 
-/// Une entrée d'erreur de la phase 2.
+/// A phase 2 error entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Phase2Error {
     pub kind: Phase2ErrorKind,
@@ -158,29 +158,29 @@ pub struct Phase2Error {
     pub detail: u64,
 }
 
-// ── Compteur de références ────────────────────────────────────────────────────
+// ── Reference counter ────────────────────────────────────────────────────────
 
-/// Table de comptage de références blob : `BlobId → count`.
+/// Blob reference counting table: `BlobId → count`.
 #[derive(Clone, Debug)]
 pub struct BlobRefCounter {
     map: BTreeMap<[u8; 32], u32>,
 }
 
 impl BlobRefCounter {
-    /// Construit un compteur vide.
+    /// Constructs an empty counter.
     pub fn new() -> Self {
         Self {
             map: BTreeMap::new(),
         }
     }
 
-    /// Incrémente le compteur pour un `BlobId`.
+    /// Increments the counter for a `BlobId`.
     ///
     /// # OOM-02
-    /// `try_reserve(1)` avant `insert`.
+    /// `try_reserve(1)` before `insert`.
     ///
     /// # ARITH-02
-    /// `checked_add` pour éviter le débordement.
+    /// `checked_add` to prevent overflow.
     pub fn increment(&mut self, id: &[u8; 32]) -> ExofsResult<()> {
         if let Some(count) = self.map.get_mut(id) {
             *count = count.checked_add(1).unwrap_or(u32::MAX);
@@ -190,22 +190,22 @@ impl BlobRefCounter {
         Ok(())
     }
 
-    /// Retourne le compteur pour un `BlobId` (0 si inconnu).
+    /// Returns the count for a `BlobId` (0 if unknown).
     #[inline]
     pub fn count(&self, id: &[u8; 32]) -> u32 {
         self.map.get(id).copied().unwrap_or(0)
     }
 
-    /// Nombre de blobs uniques référencés.
+    /// Number of unique referenced blobs.
     #[inline]
     pub fn unique_count(&self) -> usize {
         self.map.len()
     }
 
-    /// Retourne la liste des blobs avec un référencement anormal (count > max_ref).
+    /// Returns the list of blobs with an abnormal reference count (count > max_ref).
     ///
     /// # OOM-02
-    /// `try_reserve(1)` avant chaque `push`.
+    /// `try_reserve(1)` before each `push`.
     pub fn unreferenced_blobs(&self, max_ref: u32) -> ExofsResult<Vec<[u8; 32]>> {
         let mut out = Vec::new();
         for (id, &count) in &self.map {
@@ -218,83 +218,83 @@ impl BlobRefCounter {
     }
 }
 
-// ── Rapport de phase 2 ────────────────────────────────────────────────────────
+// ── Phase 2 report ───────────────────────────────────────────────────────────
 
-/// Rapport complet de la phase 2 du fsck.
+/// Complete report for fsck phase 2.
 #[derive(Clone, Debug)]
 pub struct Phase2Report {
-    /// Erreurs détectées.
+    /// Detected errors.
     pub errors: Vec<Phase2Error>,
-    /// Nombre de blobs parcourus.
+    /// Number of blobs walked.
     pub blobs_walked: u64,
-    /// Nombre de blobs avec hash valide.
+    /// Number of blobs with valid hash.
     pub blobs_ok: u64,
-    /// Nombre de blobs avec hash invalide.
+    /// Number of blobs with invalid hash.
     pub blobs_hash_err: u64,
-    /// Nombre de blobs orphans détectés.
+    /// Number of orphan blobs detected.
     pub orphans: u64,
-    /// Table de comptage de référence construite.
+    /// Built reference counting table.
     pub ref_counter: BlobRefCounter,
-    /// Entrées d'allocation validées pendant le scan.
+    /// Allocation entries validated during the scan.
     pub alloc_entries: Vec<AllocEntry>,
 }
 
 impl Phase2Report {
-    /// `true` si aucune erreur.
+    /// `true` if no errors.
     #[inline]
     pub fn is_clean(&self) -> bool {
         self.errors.is_empty()
     }
 
-    /// Nombre d'erreurs.
+    /// Number of errors.
     #[inline]
     pub fn error_count(&self) -> usize {
         self.errors.len()
     }
 
-    /// Itère sur les entrées de la table d'allocation validées.
+    /// Iterates over validated allocation table entries.
     pub fn alloc_entries_iter(&self) -> core::slice::Iter<'_, AllocEntry> {
         self.alloc_entries.iter()
     }
 }
 
-// ── Entrée de la table d'allocation ──────────────────────────────────────────
+// ── Allocation table entry ───────────────────────────────────────────────────
 
-/// Un enregistrement de la table d'allocation (position d'un blob sur disque).
+/// An allocation table record (position of a blob on disk).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AllocEntry {
     /// BlobId.
     pub blob_id: [u8; 32],
-    /// LBA de l'en-tête de blob.
+    /// Blob header LBA.
     pub hdr_lba: u64,
-    /// LBA des données.
+    /// Data LBA.
     pub data_lba: u64,
-    /// Longueur des données.
+    /// Data length.
     pub data_len: u64,
 }
 
-/// Taille d'un `AllocEntry` on-disk.
+/// Size of an on-disk `AllocEntry`.
 pub const ALLOC_ENTRY_SIZE: usize = core::mem::size_of::<AllocEntry>();
 
-// ── Options de configuration ─────────────────────────────────────────────────────
+// ── Configuration options ────────────────────────────────────────────────────
 
-/// Options de configuration de la Phase 2 du fsck.
+/// Configuration options for fsck Phase 2.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Phase2Options {
-    /// Nombre maximal d'erreurs avant abandon (0 = pas de limite).
+    /// Maximum number of errors before aborting (0 = unlimited).
     pub max_errors: usize,
-    /// Reconstruire la table de références si incohérente.
+    /// Rebuild reference table if inconsistent.
     pub rebuild_ref_table: bool,
 }
 
-// ── Exécuteur de la phase 2 ─────────────────────────────────────────────
+// ── Phase 2 executor ─────────────────────────────────────────────────────────
 
-/// Exécuteur de la phase 2 du fsck.
+/// Executor for fsck phase 2.
 pub struct FsckPhase2;
 
 impl FsckPhase2 {
-    /// Exécute la phase 2 avec options (exécute la phase 1 en interne pour obtenir le superbloc).
+    /// Executes phase 2 with options (runs phase 1 internally to obtain the superblock).
     pub fn run_with_options(
         device: &dyn BlockDevice,
         opts: &Phase2Options,
@@ -309,9 +309,9 @@ impl FsckPhase2 {
         Self::run(device, &phase1, max_blobs)
     }
 
-    /// Exécute la phase 2 : lit la table d'allocation et valide chaque blob.
+    /// Executes phase 2: reads the allocation table and validates each blob.
     ///
-    /// Requiert le rapport de la phase 1 pour obtenir le superbloc.
+    /// Requires the phase 1 report to obtain the superblock.
     pub fn run(
         device: &dyn BlockDevice,
         phase1: &Phase1Report,
@@ -322,7 +322,7 @@ impl FsckPhase2 {
         let sb = match &phase1.superblock {
             Some(s) => *s,
             None => {
-                // Pas de superbloc = impossible de lire les blobs.
+                // No superblock = cannot read blobs.
                 let report = Phase2Report {
                     errors: Vec::new(),
                     blobs_walked: 0,
@@ -348,7 +348,7 @@ impl FsckPhase2 {
         let mut alloc_entries: Vec<AllocEntry> = Vec::new();
         let mut parents: BTreeMap<[u8; 32], Option<[u8; 32]>> = BTreeMap::new();
 
-        // Parcourir la table d'allocation bloc par bloc.
+        // Walk the allocation table block by block.
         let entries_per_block = (device.block_size() as usize)
             .checked_div(ALLOC_ENTRY_SIZE)
             .unwrap_or(1)
@@ -368,7 +368,7 @@ impl FsckPhase2 {
                     break 'outer;
                 }
 
-                // ARITH-02 : checked mul pour l'offset.
+                // ARITH-02: checked mul for the offset.
                 let off = i.checked_mul(ALLOC_ENTRY_SIZE).unwrap_or(usize::MAX);
                 if off.checked_add(ALLOC_ENTRY_SIZE).unwrap_or(usize::MAX) > block_buf.len() {
                     break 'outer;
@@ -380,14 +380,14 @@ impl FsckPhase2 {
                         Err(_) => break 'outer,
                     };
 
-                // Vérifier si l'entrée est vide (BlobId nul = fin de table).
+                // Check if the entry is empty (null BlobId = end of table).
                 if entry_bytes.iter().all(|&b| b == 0) {
                     break 'outer;
                 }
 
                 let entry: AllocEntry = read_pod(entry_bytes)?;
 
-                // Lire l'en-tête du blob.
+                // Read the blob header.
                 let hdr_buf = match read_array::<BLOB_HEADER_SIZE>(device, entry.hdr_lba) {
                     Ok(buf) => buf,
                     Err(_) => {
@@ -403,7 +403,7 @@ impl FsckPhase2 {
                     }
                 };
 
-                // HDR-03 : magic EN PREMIER.
+                // HDR-03: magic FIRST.
                 let hdr = match BlobHeaderDisk::from_bytes(&hdr_buf) {
                     Ok(h) => h,
                     Err(ExofsError::InvalidMagic) => {
@@ -438,12 +438,12 @@ impl FsckPhase2 {
                 alloc_entries.push(alloc_entry);
                 parents.insert(hdr.blob_id, hdr.parent_blob_id().map(|parent| parent.0));
 
-                // Lire les données pour HASH-02.
+                // Read data for HASH-02.
                 let data_len = hdr.data_len as usize;
                 if data_len > 0 && data_len <= 64 * 1024 * 1024 {
                     let mut data_buf = alloc::vec![0u8; data_len];
                     if read_bytes(device, hdr.data_lba, &mut data_buf).is_ok() {
-                        // HASH-02 : verify_blob_id sur données RAW.
+                        // HASH-02: verify_blob_id on RAW data.
                         let blob_id = hdr.blob_id();
                         if verify_blob_id(&blob_id, &data_buf) {
                             blobs_ok = blobs_ok.checked_add(1).unwrap_or(u64::MAX);
@@ -464,13 +464,13 @@ impl FsckPhase2 {
                 total_read += 1;
             }
 
-            // Avancer au bloc suivant de la table.
+            // Advance to the next block in the table.
             lba = match lba.checked_add(1) {
                 Some(l) => l,
                 None => break,
             };
 
-            // Limiter le parcours.
+            // Limit traversal.
             if total_read >= max_blobs {
                 break;
             }
@@ -561,7 +561,7 @@ impl FsckPhase2 {
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;

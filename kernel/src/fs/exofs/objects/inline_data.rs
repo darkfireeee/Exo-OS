@@ -1,84 +1,83 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — inline_data.rs
-// Données embarquées directement dans le LogicalObject (< INLINE_DATA_MAX octets).
-// Règles :
-//   ARITH-02  : checked_add / saturating_* pour tout calcul d'offset
-//   ONDISK-01 : InlineDataDisk → #[repr(C, packed)], types plain uniquement
-//   HASH-01   : BlobId calculé sur données brutes (méthode seal())
+// Data embedded directly in the LogicalObject (< INLINE_DATA_MAX bytes).
+// Rules:
+//   ARITH-02  : checked_add / saturating_* for all offset arithmetic
+//   ONDISK-01 : InlineDataDisk → #[repr(C, packed)], plain types only
+//   HASH-01   : BlobId computed on raw data (seal() method)
 
 use crate::fs::exofs::core::{blake3_hash, BlobId, ExofsError, ExofsResult, INLINE_DATA_MAX};
 use crate::fs::exofs::objects::object_meta::crc32_compute;
 use core::fmt;
 use core::mem;
 
-// ── Constantes ─────────────────────────────────────────────────────────────────
+// ── Constants ──────────────────────────────────────────────────────────────────
 
-/// Taille maximale des données inline (512 octets).
+/// Maximum inline data size (512 bytes).
 const INLINE_BUF_SIZE: usize = INLINE_DATA_MAX; // 512
 
-/// Taille on-disk d'`InlineDataDisk`.
+/// On-disk size of `InlineDataDisk`.
 pub const INLINE_DATA_DISK_SIZE: usize = mem::size_of::<InlineDataDisk>();
 
-// ── Représentation on-disk ─────────────────────────────────────────────────────
+// ── On-disk representation ─────────────────────────────────────────────────────
 
-/// Données inline persistées sur disque.
+/// Inline data persisted on disk.
 ///
-/// Règle ONDISK-01 : `#[repr(C, packed)]`, types plain uniquement.
+/// Rule ONDISK-01: `#[repr(C, packed)]`, plain types only.
 ///
-/// Layout (568 octets) :
+/// Layout (568 bytes):
 /// ```text
-///   0..  1   len          u16  — longueur réelle des données
+///   0..  1   len          u16  — actual data length
 ///   2..  3   _pad0        [u8;2]
-///   4..  7   checksum     u32  — CRC32 du buffer [buf, len]
+///   4..  7   checksum     u32  — CRC32 of buffer [buf, len]
 ///   8..519   buf          [u8;512]
-/// 520..551   content_hash [u8;32] — Blake3 du contenu brut (HASH-01)
+/// 520..551   content_hash [u8;32] — Blake3 of raw content (HASH-01)
 /// 552..567   _pad1        [u8;16]
 /// ```
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct InlineDataDisk {
-    /// Longueur réelle des données (≤ 512).
+    /// Actual data length (≤ 512).
     pub len: u16,
     pub _pad0: [u8; 2],
-    /// CRC32 du buffer.
+    /// CRC32 of the buffer.
     pub checksum: u32,
-    /// Données inline (zéro-padées après `len` octets).
+    /// Inline data (zero-padded after `len` bytes).
     pub buf: [u8; INLINE_BUF_SIZE],
-    /// Hash Blake3 du contenu brut (HASH-01, calculé avant compression).
+    /// Blake3 hash of raw content (HASH-01, computed before compression).
     pub content_hash: [u8; 32],
     pub _pad1: [u8; 16],
 }
 
-// Vérification de taille en compile-time.
+// Compile-time size check.
 const _: () = assert!(
     mem::size_of::<InlineDataDisk>() == 568,
     "InlineDataDisk doit faire 568 octets (ONDISK-01)"
 );
 
-// ── InlineData in-memory ───────────────────────────────────────────────────────
+// ── In-memory InlineData ───────────────────────────────────────────────────────
 
-/// Données inlinées dans un `LogicalObject` (< 512 octets).
+/// Data inlined inside a `LogicalObject` (< 512 bytes).
 ///
-/// Quand la taille d'un objet est inférieure à `INLINE_DATA_MAX`,
-/// ses données sont stockées directement dans ce tampon plutôt que
-/// dans un P-Blob externe. Cela évite toute allocation disque pour
-/// les petits objets (configurations, identifiants, …).
+/// When an object's size is less than `INLINE_DATA_MAX`, its data is stored
+/// directly in this buffer rather than in an external P-Blob. This avoids
+/// any disk allocation for small objects (configs, identifiers, ...).
 #[derive(Clone)]
 pub struct InlineData {
-    /// Buffer de données brutes.
+    /// Raw data buffer.
     buf: [u8; INLINE_BUF_SIZE],
-    /// Longueur réelle du contenu (≤ INLINE_BUF_SIZE).
+    /// Actual content length (≤ INLINE_BUF_SIZE).
     len: usize,
-    /// Hash Blake3 du contenu (HASH-01 : calculé avant compression).
+    /// Blake3 hash of the content (HASH-01: computed before compression).
     content_hash: Option<BlobId>,
-    /// Indique si le hash est à jour par rapport au buffer.
+    /// Indicates whether the hash is up to date with the buffer.
     hash_valid: bool,
 }
 
 impl InlineData {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Crée un `InlineData` vide.
+    /// Creates an empty `InlineData`.
     pub const fn empty() -> Self {
         Self {
             buf: [0u8; INLINE_BUF_SIZE],
@@ -88,9 +87,9 @@ impl InlineData {
         }
     }
 
-    /// Crée un `InlineData` depuis une slice.
+    /// Creates an `InlineData` from a slice.
     ///
-    /// Retourne `ExofsError::InlineTooLarge` si `data.len() > INLINE_DATA_MAX`.
+    /// Returns `ExofsError::InlineTooLarge` if `data.len() > INLINE_DATA_MAX`.
     pub fn from_slice(data: &[u8]) -> ExofsResult<Self> {
         if data.len() > INLINE_DATA_MAX {
             return Err(ExofsError::InlineTooLarge);
@@ -105,9 +104,9 @@ impl InlineData {
         })
     }
 
-    /// Reconstruit depuis la représentation disque après vérification CRC32.
+    /// Reconstructs from the on-disk representation after CRC32 verification.
     pub fn from_disk(d: &InlineDataDisk) -> ExofsResult<Self> {
-        // Vérification CRC32 du buffer (HDR-03 analogue pour inline).
+        // Buffer CRC32 verification (HDR-03 equivalent for inline).
         let stored = d.checksum;
         let computed = inline_crc32(d);
         if stored != computed {
@@ -127,12 +126,12 @@ impl InlineData {
         })
     }
 
-    // ── Sérialisation ─────────────────────────────────────────────────────────
+    // ── Serialization ─────────────────────────────────────────────────────────
 
-    /// Sérialise vers la représentation disque.
+    /// Serializes to the on-disk representation.
     ///
-    /// Calcule automatiquement le hash Blake3 si `hash_valid` est faux
-    /// (règle HASH-01 : le hash est calculé sur les données brutes).
+    /// Automatically computes the Blake3 hash if `hash_valid` is false
+    /// (rule HASH-01: the hash is computed on raw data).
     pub fn to_disk(&mut self) -> InlineDataDisk {
         if !self.hash_valid {
             self.compute_hash();
@@ -151,37 +150,37 @@ impl InlineData {
         d
     }
 
-    // ── Accès lectures ────────────────────────────────────────────────────────
+    // ── Read accessors ────────────────────────────────────────────────────────
 
-    /// Retourne la tranche des données réelles (sans le padding nul).
+    /// Returns the slice of actual data (without zero padding).
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 
-    /// Retourne la longueur réelle du contenu.
+    /// Returns the actual content length.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Vrai si les données inline sont vides (longueur 0).
+    /// True if the inline data is empty (length 0).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Retourne la capacité maximale (= `INLINE_DATA_MAX`).
+    /// Returns the maximum capacity (= `INLINE_DATA_MAX`).
     #[inline]
     pub fn capacity() -> usize {
         INLINE_BUF_SIZE
     }
 
-    // ── Hash Blake3 (HASH-01) ─────────────────────────────────────────────────
+    // ── Blake3 Hash (HASH-01) ─────────────────────────────────────────────────
 
-    /// Calcule et met en cache le hash Blake3 du contenu brut.
+    /// Computes and caches the Blake3 hash of the raw content.
     ///
-    /// Règle HASH-01 : calculé sur les données **avant** compression.
+    /// Rule HASH-01: computed on data **before** compression.
     pub fn compute_hash(&mut self) -> BlobId {
         let hash = blake3_hash(&self.buf[..self.len]);
         let id = BlobId(hash);
@@ -190,7 +189,7 @@ impl InlineData {
         id
     }
 
-    /// Retourne le hash du contenu, en le calculant si nécessaire.
+    /// Returns the content hash, computing it if necessary.
     pub fn get_or_compute_hash(&mut self) -> BlobId {
         if !self.hash_valid {
             self.compute_hash()
@@ -199,7 +198,7 @@ impl InlineData {
         }
     }
 
-    /// Vérifie que le hash stocké correspond au contenu courant.
+    /// Verifies that the stored hash matches the current content.
     pub fn verify_hash(&self) -> bool {
         match &self.content_hash {
             Some(stored) => {
@@ -212,14 +211,14 @@ impl InlineData {
 
     // ── Modifications ─────────────────────────────────────────────────────────
 
-    /// Remplace intégralement le contenu inline.
+    /// Replaces the entire inline content.
     ///
-    /// Invalide le hash (sera recalculé au prochain `to_disk()` ou `compute_hash()`).
+    /// Invalidates the hash (will be recomputed on next `to_disk()` or `compute_hash()`).
     pub fn update(&mut self, data: &[u8]) -> ExofsResult<()> {
         if data.len() > INLINE_BUF_SIZE {
             return Err(ExofsError::InlineTooLarge);
         }
-        // Efface d'abord l'ancienne zone pour ne pas laisser de données résiduelles.
+        // Clear the old region first so no residual data remains.
         self.buf[..self.len].fill(0);
         self.buf[..data.len()].copy_from_slice(data);
         self.len = data.len();
@@ -228,10 +227,10 @@ impl InlineData {
         Ok(())
     }
 
-    /// Écrit `src` à l'offset logique `offset` à l'intérieur du buffer inline.
+    /// Writes `src` at logical offset `offset` inside the inline buffer.
     ///
-    /// Étend automatiquement `len` si nécessaire. Retourne une erreur si
-    /// `offset + src.len()` dépasserait `INLINE_BUF_SIZE`.
+    /// Automatically extends `len` if needed. Returns an error if
+    /// `offset + src.len()` would exceed `INLINE_BUF_SIZE`.
     pub fn write_at(&mut self, offset: usize, src: &[u8]) -> ExofsResult<()> {
         let end = offset.checked_add(src.len()).ok_or(ExofsError::Overflow)?;
         if end > INLINE_BUF_SIZE {
@@ -246,12 +245,12 @@ impl InlineData {
         Ok(())
     }
 
-    /// Lit `len` octets depuis l'offset logique `offset` vers `dst`.
+    /// Reads `len` bytes from logical offset `offset` into `dst`.
     ///
-    /// Retourne `ExofsError::OutOfRange` si la plage dépasse le contenu.
+    /// Returns `ExofsError::OutOfRange` if the range exceeds the content.
     pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> ExofsResult<usize> {
         if offset >= self.len {
-            return Ok(0); // Lecture au-delà de la fin : retourne 0 octet lu.
+            return Ok(0); // Read past end: return 0 bytes read.
         }
         let available = self.len - offset;
         let to_copy = dst.len().min(available);
@@ -259,9 +258,9 @@ impl InlineData {
         Ok(to_copy)
     }
 
-    /// Ajoute des données à la fin du buffer inline.
+    /// Appends data to the end of the inline buffer.
     ///
-    /// Retourne `ExofsError::InlineTooLarge` si la capacité serait dépassée.
+    /// Returns `ExofsError::InlineTooLarge` if capacity would be exceeded.
     pub fn append(&mut self, data: &[u8]) -> ExofsResult<()> {
         let new_len = self
             .len
@@ -277,9 +276,9 @@ impl InlineData {
         Ok(())
     }
 
-    /// Tronque le contenu à `new_len` octets.
+    /// Truncates content to `new_len` bytes.
     ///
-    /// Les octets supprimés sont écrasés par des zéros.
+    /// Removed bytes are overwritten with zeros.
     pub fn truncate(&mut self, new_len: usize) -> ExofsResult<()> {
         if new_len > self.len {
             return Err(ExofsError::InvalidArgument);
@@ -291,17 +290,17 @@ impl InlineData {
         Ok(())
     }
 
-    /// Copie tout le contenu vers `dst`.
+    /// Copies all content into `dst`.
     ///
-    /// Retourne le nombre d'octets copiés.
+    /// Returns the number of bytes copied.
     pub fn copy_to(&self, dst: &mut [u8]) -> usize {
         let n = dst.len().min(self.len);
         dst[..n].copy_from_slice(&self.buf[..n]);
         n
     }
 
-    /// Compare le contenu avec une slice externe (comparaison en temps constant
-    /// pour éviter les timing attacks).
+    /// Compares content with an external slice (constant-time comparison
+    /// to prevent timing attacks).
     pub fn ct_eq(&self, other: &[u8]) -> bool {
         if self.len != other.len() {
             return false;
@@ -313,7 +312,7 @@ impl InlineData {
         diff == 0
     }
 
-    /// Effacement sécurisé du buffer (zéro-remplissage).
+    /// Securely wipes the buffer (zero-fill).
     pub fn zeroize(&mut self) {
         self.buf.fill(0);
         self.len = 0;
@@ -323,12 +322,12 @@ impl InlineData {
 
     // ── Validation ────────────────────────────────────────────────────────────
 
-    /// Valide la cohérence interne de l'`InlineData`.
+    /// Validates the internal consistency of `InlineData`.
     pub fn validate(&self) -> ExofsResult<()> {
         if self.len > INLINE_BUF_SIZE {
             return Err(ExofsError::Corrupt);
         }
-        // Les octets au-delà de `len` doivent être zéro.
+        // Bytes past `len` must be zero.
         for &b in &self.buf[self.len..] {
             if b != 0 {
                 return Err(ExofsError::Corrupt);
@@ -358,24 +357,24 @@ impl fmt::Debug for InlineData {
 
 // ── InlineDataStats ────────────────────────────────────────────────────────────
 
-/// Statistiques sur les opérations sur données inline.
+/// Statistics for inline data operations.
 #[derive(Default, Debug, Clone)]
 pub struct InlineDataStats {
-    /// Nombre de sérialisations vers disque.
+    /// Number of serializations to disk.
     pub to_disk_count: u64,
-    /// Nombre de lectures depuis disque.
+    /// Number of reads from disk.
     pub from_disk_count: u64,
-    /// Nombre d'erreurs CRC32.
+    /// Number of CRC32 errors.
     pub checksum_errors: u64,
-    /// Nombre de calculs de hash Blake3.
+    /// Number of Blake3 hash computations.
     pub hash_computations: u64,
-    /// Nombre d'opérations write_at.
+    /// Number of write_at operations.
     pub write_at_count: u64,
-    /// Nombre d'opérations read_at.
+    /// Number of read_at operations.
     pub read_at_count: u64,
-    /// Nombre d'appels append.
+    /// Number of append calls.
     pub append_count: u64,
-    /// Nombre d'appels truncate.
+    /// Number of truncate calls.
     pub truncate_count: u64,
 }
 
@@ -412,25 +411,24 @@ impl fmt::Display for InlineDataStats {
     }
 }
 
-// ── Helpers internes ───────────────────────────────────────────────────────────
+// ── Internal helpers ───────────────────────────────────────────────────────────
 
-/// Calcule le CRC32 d'un `InlineDataDisk` (bytes [0..564], hors champ checksum).
-/// Le champ `checksum` est aux bytes 4..8, donc on calcule sur [0..4] ++ [8..568].
+/// Computes the CRC32 of an `InlineDataDisk` (bytes [0..564], excluding the checksum field).
+/// The `checksum` field is at bytes 4..8, so we compute over [0..4] ++ [8..568].
 fn inline_crc32(d: &InlineDataDisk) -> u32 {
     let bytes: &[u8; 568] =
-        // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+        // SAFETY: pointer derived from a slice whose length was verified.
         unsafe { &*(d as *const InlineDataDisk as *const [u8; 568]) };
-    // On exclut les 4 octets du checksum (offset 4..8).
+    // Exclude the 4 checksum bytes (offset 4..8).
     let mut crc = crc32_compute(&bytes[0..4]);
-    // Pour simplifier le chaînage on refait le calcul complet en excluant le champ.
-    // Implémentation correcte : on skeep bytes[4..8] et on continue sur [8..568].
+    // Skip bytes[4..8] and continue over [8..568].
     crc = crc32_continue(crc, &bytes[8..568]);
     crc
 }
 
-/// Continue un calcul CRC32 (state passé en entrée).
+/// Continues a CRC32 computation (state passed as input).
 fn crc32_continue(mut crc: u32, data: &[u8]) -> u32 {
-    crc ^= 0xFFFF_FFFF; // Dé-finaliser.
+    crc ^= 0xFFFF_FFFF; // Undo finalization.
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
@@ -506,6 +504,6 @@ mod tests {
         let mut d = InlineData::empty();
         let big = [0u8; INLINE_DATA_MAX];
         d.update(&big).test_unwrap();
-        assert!(d.append(b"x").is_err()); // Dépasse capacité.
+        assert!(d.append(b"x").is_err()); // Exceeds capacity.
     }
 }

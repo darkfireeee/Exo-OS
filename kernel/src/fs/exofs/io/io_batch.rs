@@ -1,14 +1,14 @@
-//! io_batch.rs — Traitement par lots d'opérations IO (no_std).
+//! io_batch.rs — Batch processing of IO operations (no_std).
 //!
-//! Ce module fournit :
-//!  - `IoBatchEntry`   : entrée d'un lot (blob_id + opération + range).
-//!  - `IoBatch`        : lot d'opérations avec add_read/add_write/execute.
-//!  - `BatchResult`    : résultat de l'exécution d'un lot.
-//!  - `BatchStats`     : statistiques cumulées de plusieurs lots.
+//! This module provides:
+//!  - `IoBatchEntry`   : batch entry (blob_id + operation + range).
+//!  - `IoBatch`        : operation batch with add_read/add_write/execute.
+//!  - `BatchResult`    : batch execution result.
+//!  - `BatchStats`     : cumulative statistics across multiple batches.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use super::io_stats::IoOpKind;
@@ -17,13 +17,13 @@ use alloc::vec::Vec;
 
 // ─── IoBatchEntry ─────────────────────────────────────────────────────────────
 
-/// Une entrée dans un lot d'opérations IO.
+/// An entry in an IO operation batch.
 #[derive(Clone, Debug)]
 pub struct IoBatchEntry {
     pub blob_id: [u8; 32],
     pub op: IoOpKind,
-    pub buf_offset: u32, // offset dans l'entrée (lecture partielle)
-    pub buf_len: u32,    // nombre d'octets à traiter (0 = tout)
+    pub buf_offset: u32, // offset in entry (partial read)
+    pub buf_len: u32,    // number of bytes to process (0 = all)
     pub priority: u8,    // 0 = normal, 255 = urgent
 }
 
@@ -73,14 +73,14 @@ impl IoBatchEntry {
 
 // ─── BatchResult ─────────────────────────────────────────────────────────────
 
-/// Résultat de l'exécution d'un lot.
+/// Batch execution result.
 #[derive(Clone, Debug, Default)]
 pub struct BatchResult {
     pub entries_ok: u32,
     pub entries_err: u32,
     pub bytes_total: u64,
     pub errors: Vec<(usize, ExofsError)>, // (index, err)
-    pub read_data: Vec<(usize, Vec<u8>)>, // (index, données lues)
+    pub read_data: Vec<(usize, Vec<u8>)>, // (index, read data)
 }
 
 impl BatchResult {
@@ -133,7 +133,7 @@ impl BatchResult {
 
 // ─── BatchStats ──────────────────────────────────────────────────────────────
 
-/// Statistiques cumulées de plusieurs lots.
+/// Cumulative statistics across multiple batches.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BatchStats {
     pub batches_executed: u64,
@@ -166,9 +166,9 @@ impl BatchStats {
     }
 }
 
-// ─── Store trait pour les tests de IoBatch ────────────────────────────────────
+// ─── Store trait for IoBatch tests ────────────────────────────────────────────
 
-/// Trait d'accès minimal au store utilisé par IoBatch.
+/// Minimal store access trait used by IoBatch.
 pub trait BatchStore {
     fn read(&self, blob_id: &[u8; 32], offset: u32, len: u32) -> ExofsResult<(Vec<u8>, u64)>;
     fn write(&mut self, blob_id: &[u8; 32], data: &[u8]) -> ExofsResult<u64>;
@@ -176,7 +176,7 @@ pub trait BatchStore {
 
 // ─── VecBatchStore (tests) ────────────────────────────────────────────────────
 
-/// Implémentation BatchStore sur Vec pour les tests.
+/// BatchStore implementation over Vec for tests.
 pub struct VecBatchStore {
     blobs: Vec<([u8; 32], Vec<u8>)>,
 }
@@ -250,14 +250,14 @@ impl BatchStore for VecBatchStore {
 
 // ─── IoBatch ─────────────────────────────────────────────────────────────────
 
-/// Lot d'opérations IO à exécuter collectivement.
+/// Batch of IO operations to execute collectively.
 ///
-/// RECUR-01 : toutes les boucles while.
+/// RECUR-01: all while loops.
 pub struct IoBatch {
     entries: Vec<IoBatchEntry>,
     max_entries: u32,
     stats: BatchStats,
-    write_data: Vec<Vec<u8>>, // données associées aux writes
+    write_data: Vec<Vec<u8>>, // data associated with writes
 }
 
 impl IoBatch {
@@ -284,7 +284,7 @@ impl IoBatch {
         &self.stats
     }
 
-    /// Ajoute une lecture (OOM-02).
+    /// Adds a read (OOM-02).
     pub fn add_read(&mut self, blob_id: [u8; 32]) -> ExofsResult<()> {
         self.check_capacity()?;
         self.entries
@@ -298,7 +298,7 @@ impl IoBatch {
         Ok(())
     }
 
-    /// Ajoute une écriture avec données (OOM-02).
+    /// Adds a write with data (OOM-02).
     pub fn add_write(&mut self, blob_id: [u8; 32], data: &[u8]) -> ExofsResult<()> {
         self.check_capacity()?;
         let mut v = Vec::new();
@@ -324,7 +324,7 @@ impl IoBatch {
         Ok(())
     }
 
-    /// Exécute toutes les entrées du lot (RECUR-01 : while).
+    /// Executes all entries in the batch (RECUR-01: while).
     pub fn execute<S: BatchStore>(&mut self, store: &mut S) -> ExofsResult<BatchResult> {
         let mut result = BatchResult::new();
         let mut i = 0usize;
@@ -349,7 +349,7 @@ impl IoBatch {
         Ok(result)
     }
 
-    /// Vide le lot (sans réinitialiser les stats).
+    /// Clears the batch (without resetting stats).
     pub fn clear(&mut self) {
         self.entries.clear();
         self.write_data.clear();
@@ -499,9 +499,9 @@ mod tests {
     }
 }
 
-// ─── Utilitaires complémentaires ─────────────────────────────────────────────
+// ─── Additional utilities ────────────────────────────────────────────────────
 
-/// Retourne le nombre d'octets estimé pour un lot de lectures (heuristique).
+/// Returns the estimated number of bytes for a batch of reads (heuristic).
 pub fn estimate_batch_bytes(entries: &[IoBatchEntry], avg_blob_size: u32) -> u64 {
     let mut total = 0u64;
     let mut i = 0usize;

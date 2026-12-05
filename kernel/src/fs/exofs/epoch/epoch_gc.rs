@@ -1,18 +1,18 @@
 // kernel/src/fs/exofs/epoch/epoch_gc.rs
 //
 // =============================================================================
-// Interface GC → Epoch : calcul de la fenêtre de collection + file différée
+// GC → Epoch interface: collection window calculation + deferred queue
 // Ring 0 · no_std · Exo-OS
 // =============================================================================
 //
-// Ce module répond à la question clé du GC :
-// "Jusqu'à quel epoch puis-je collecter en toute sécurité ?"
+// This module answers the key GC question:
+// "Up to which epoch can I safely collect?"
 //
-// RÈGLE DEAD-01 : Ce module NE JAMAIS acquiert EPOCH_COMMIT_LOCK.
-//                 Il lit uniquement des atomiques et la table des pins.
-// RÈGLE GC-04   : On ne collecte jamais un epoch épinglé par un snapshot.
-// RÈGLE ARITH-02: checked_add/saturating_sub pour toute arithmétique.
-// RÈGLE OOM-02  : try_reserve(1)? avant push().
+// RULE DEAD-01 : This module NEVER acquires EPOCH_COMMIT_LOCK.
+//                It only reads atomics and the pin table.
+// RULE GC-04   : Never collect an epoch pinned by a snapshot.
+// RULE ARITH-02: checked_add/saturating_sub for all arithmetic.
+// RULE OOM-02  : try_reserve(1)? before push().
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -23,32 +23,32 @@ use crate::fs::exofs::core::{DiskOffset, EpochId, ExofsError, ExofsResult, Objec
 use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
 // =============================================================================
-// Constantes
+// Constants
 // =============================================================================
 
-/// Nombre maximum d'entrées dans la DeferredDeleteQueue.
+/// Maximum number of entries in DeferredDeleteQueue.
 pub const GC_DEFERRED_QUEUE_MAX: usize = 4096;
 
-/// Grace period par défaut (epochs à conserver avant collecte).
+/// Default grace period (epochs to keep before collection).
 pub const GC_DEFAULT_GRACE_EPOCHS: u64 = 4;
 
 // =============================================================================
-// GcEpochWindow — fenêtre de collection sûre
+// GcEpochWindow — safe collection window
 // =============================================================================
 
-/// Fenêtre d'epochs collectables calculée par le planificateur GC.
+/// Window of collectable epochs computed by the GC scheduler.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GcEpochWindow {
-    /// Premier epoch collectable (inclus).
+    /// First collectable epoch (inclusive).
     pub from_epoch: EpochId,
-    /// Dernier epoch collectable (exclus).
+    /// Last collectable epoch (exclusive).
     pub until_epoch: EpochId,
-    /// Nombre d'epochs dans la fenêtre.
+    /// Number of epochs in the window.
     pub count: u64,
 }
 
 impl GcEpochWindow {
-    /// Fenêtre vide (rien à collecter).
+    /// Empty window (nothing to collect).
     pub const fn empty() -> Self {
         Self {
             from_epoch: EpochId(0),
@@ -57,13 +57,13 @@ impl GcEpochWindow {
         }
     }
 
-    /// Vrai si la fenêtre est vide (count == 0).
+    /// True if the window is empty (count == 0).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    /// Vrai si l'epoch donné est dans la fenêtre de collection.
+    /// True if the given epoch is inside the collection window.
     #[inline]
     pub fn contains(&self, epoch: EpochId) -> bool {
         !self.is_empty() && epoch.0 >= self.from_epoch.0 && epoch.0 < self.until_epoch.0
@@ -81,25 +81,25 @@ impl fmt::Display for GcEpochWindow {
 }
 
 // =============================================================================
-// compute_gc_window — calcul de la fenêtre sûre
+// compute_gc_window — safe window computation
 // =============================================================================
 
-/// Calcule la fenêtre d'epochs sûrs à collecter.
+/// Computes the window of epochs safe to collect.
 ///
-/// # Paramètres
-/// - `current_epoch`   : epoch courant (sera EXCLU de la fenêtre).
-/// - `oldest_pinned`   : epoch le plus ancien épinglé par un snapshot (si existant).
-/// - `grace_epochs`    : nombre minimal d'epochs à conserver (tampon de sécurité).
+/// # Parameters
+/// - `current_epoch`   : current epoch (will be EXCLUDED from the window).
+/// - `oldest_pinned`   : oldest epoch pinned by a snapshot (if any).
+/// - `grace_epochs`    : minimum number of epochs to retain (safety buffer).
 ///
-/// # Algorithme
+/// # Algorithm
 /// ```text
 /// soft_limit = current_epoch - grace_epochs
-/// hard_limit = oldest_pinned (si pin actif)
+/// hard_limit = oldest_pinned (if pin active)
 /// until_exclusive = min(soft_limit, hard_limit)
 /// ```
 ///
-/// RÈGLE DEAD-01 : Ne jamais acquérir EPOCH_COMMIT_LOCK ici.
-/// RÈGLE ARITH-02: saturating_sub pour éviter underflow.
+/// RULE DEAD-01 : Never acquire EPOCH_COMMIT_LOCK here.
+/// RULE ARITH-02: saturating_sub to avoid underflow.
 pub fn compute_gc_window(
     current_epoch: EpochId,
     oldest_pinned: Option<EpochId>,
@@ -107,10 +107,10 @@ pub fn compute_gc_window(
 ) -> GcEpochWindow {
     let current_val = current_epoch.0;
 
-    // Limite basse : grace period.
+    // Lower bound: grace period.
     let soft_limit = current_val.saturating_sub(grace_epochs);
 
-    // Limite haute : contrainte de pin.
+    // Upper bound: pin constraint.
     let upper = match oldest_pinned {
         Some(pinned) if pinned.0 < soft_limit => pinned.0,
         _ => soft_limit,
@@ -127,55 +127,55 @@ pub fn compute_gc_window(
     }
 }
 
-/// Vrai si l'epoch donné est dans la fenêtre de collection.
+/// True if the given epoch is inside the collection window.
 #[inline]
 pub fn epoch_is_collectable(epoch: EpochId, window: &GcEpochWindow) -> bool {
     window.contains(epoch)
 }
 
-/// Calcule le lag entre l'epoch courant et l'epoch le plus ancien non collecté.
+/// Computes the lag between the current epoch and the oldest uncollected epoch.
 ///
-/// Un lag élevé indique que le GC est en retard.
+/// High lag indicates that GC is falling behind.
 #[inline]
 pub fn gc_epoch_lag(current_epoch: EpochId, oldest_uncollected: EpochId) -> u64 {
     current_epoch.0.saturating_sub(oldest_uncollected.0)
 }
 
 // =============================================================================
-// DeferredDeleteEntry — une suppression différée
+// DeferredDeleteEntry — a deferred deletion
 // =============================================================================
 
-/// Raison pour laquelle la suppression a été différée.
+/// Reason why the deletion was deferred.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DeferReason {
-    /// Epoch encore épinglé par un snapshot.
+    /// Epoch still pinned by a snapshot.
     PinnedSnapshot = 0,
-    /// Epoch dans la grace period.
+    /// Epoch within the grace period.
     GracePeriod = 1,
-    /// File GC pleine (backpressure).
+    /// GC queue full (backpressure).
     QueueFull = 2,
-    /// Epoch courant (jamais collectable).
+    /// Current epoch (never collectable).
     CurrentEpoch = 3,
 }
 
-/// Une entrée dans la file de suppressions différées.
+/// An entry in the deferred deletions queue.
 #[derive(Copy, Clone, Debug)]
 pub struct DeferredDeleteEntry {
-    /// Identifiant de l'objet à supprimer.
+    /// Identifier of the object to delete.
     pub object_id: ObjectId,
-    /// Epoch dans lequel la suppression a été enregistrée.
+    /// Epoch in which the deletion was recorded.
     pub del_epoch: EpochId,
-    /// Offset disque du bloc de données à libérer.
+    /// Disk offset of the data block to free.
     pub data_offset: DiskOffset,
-    /// Taille du bloc en octets.
+    /// Block size in bytes.
     pub size_bytes: u64,
-    /// Raison du différé.
+    /// Deferral reason.
     pub reason: DeferReason,
 }
 
 impl DeferredDeleteEntry {
-    /// Crée une entrée de suppression différée.
+    /// Creates a deferred deletion entry.
     pub fn new(
         object_id: ObjectId,
         del_epoch: EpochId,
@@ -194,13 +194,13 @@ impl DeferredDeleteEntry {
 }
 
 // =============================================================================
-// DeferredDeleteQueue — file d'attente des suppressions différées
+// DeferredDeleteQueue — deferred deletions queue
 // =============================================================================
 
-/// File FIFO des suppressions différées par le GC.
+/// FIFO queue of deletions deferred by GC.
 ///
-/// RÈGLE DEAD-01 : Cette structure N'EST PAS protégée par EPOCH_COMMIT_LOCK.
-///                 Elle a son propre SpinLock (intégré par l'appelant).
+/// RULE DEAD-01 : This structure IS NOT protected by EPOCH_COMMIT_LOCK.
+///                It has its own SpinLock (provided by the caller).
 pub struct DeferredDeleteQueue {
     entries: Vec<DeferredDeleteEntry>,
     max_size: usize,
@@ -209,7 +209,7 @@ pub struct DeferredDeleteQueue {
 }
 
 impl DeferredDeleteQueue {
-    /// Crée une file vide avec taille maximale.
+    /// Creates an empty queue with a maximum size.
     pub fn new(max_size: usize) -> Self {
         Self {
             entries: Vec::new(),
@@ -219,34 +219,34 @@ impl DeferredDeleteQueue {
         }
     }
 
-    /// Retourne la taille maximale de la file.
+    /// Returns the maximum size of the queue.
     #[inline]
     pub fn max_size(&self) -> usize {
         self.max_size
     }
 
-    /// Retourne le nombre d'entrées actuelles.
+    /// Returns the current number of entries.
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Vrai si la file est vide.
+    /// True if the queue is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Vrai si la file est pleine.
+    /// True if the queue is full.
     #[inline]
     pub fn is_full(&self) -> bool {
         self.entries.len() >= self.max_size
     }
 
-    /// Ajoute une entrée dans la file.
+    /// Adds an entry to the queue.
     ///
-    /// RÈGLE OOM-02 : try_reserve(1)? avant push().
-    /// Retourne Err(NoMemory) si OOM, Err(EpochFull) si backpressure.
+    /// RULE OOM-02: try_reserve(1)? before push().
+    /// Returns Err(NoMemory) if OOM, Err(EpochFull) on backpressure.
     pub fn push(&mut self, entry: DeferredDeleteEntry) -> ExofsResult<()> {
         if self.entries.len() >= self.max_size {
             return Err(ExofsError::EpochFull);
@@ -259,13 +259,13 @@ impl DeferredDeleteQueue {
         Ok(())
     }
 
-    /// Draine toutes les entrées collectables selon la fenêtre.
+    /// Drains all collectable entries according to the window.
     ///
-    /// Retourne les entrées dont l'epoch est dans la fenêtre.
-    /// Conserve les autres.
+    /// Returns entries whose epoch falls within the window.
+    /// Keeps the remaining ones.
     ///
-    /// RÈGLE RECUR-01 : itément itératif (pas de récursion).
-    /// RÈGLE OOM-02 : try_reserve pour la Vec résultante.
+    /// RULE RECUR-01: iterative traversal (no recursion).
+    /// RULE OOM-02: try_reserve for the resulting Vec.
     pub fn drain_collectable(
         &mut self,
         window: &GcEpochWindow,
@@ -280,7 +280,7 @@ impl DeferredDeleteQueue {
             .try_reserve(n)
             .map_err(|_| ExofsError::NoMemory)?;
         remaining.try_reserve(n).map_err(|_| ExofsError::NoMemory)?;
-        // RÈGLE RECUR-01 : boucle itérative.
+        // RULE RECUR-01: iterative loop.
         for entry in self.entries.drain(..) {
             if window.contains(entry.del_epoch) {
                 collectables.push(entry);
@@ -293,7 +293,7 @@ impl DeferredDeleteQueue {
         Ok(collectables)
     }
 
-    /// Snapshot des métriques de la file.
+    /// Snapshot of queue metrics.
     pub fn stats_snapshot(&self) -> DeferredQueueStats {
         DeferredQueueStats {
             current_len: self.entries.len() as u64,
@@ -304,7 +304,7 @@ impl DeferredDeleteQueue {
     }
 }
 
-/// Métriques de la file différée (snapshot atomique).
+/// Deferred queue metrics (atomic snapshot).
 #[derive(Copy, Clone, Debug)]
 pub struct DeferredQueueStats {
     pub current_len: u64,
@@ -314,49 +314,49 @@ pub struct DeferredQueueStats {
 }
 
 // =============================================================================
-// GcSafetyCheck — validation avant collection
+// GcSafetyCheck — validation before collection
 
-/// Jeton de validation sécurité avant déclenchement d'un cycle de GC.
-/// Produit par `gc_safety_check()` — doit être passé à `run_gc_cycle()`.
+/// Safety validation token before triggering a GC cycle.
+/// Produced by `gc_safety_check()` — must be passed to `run_gc_cycle()`.
 pub struct GcSafetyCheck {
-    /// true si le GC peut procéder sans risque d'écraser des données actives.
+    /// true if GC can proceed without risk of overwriting active data.
     pub safe: bool,
 }
 // =============================================================================
 
-/// Résultat d'une vérification de sécurité GC.
+/// Result of a GC safety check.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GcCheckResult {
-    /// Collection autorisée.
+    /// Collection allowed.
     Safe,
-    /// Collection bloquée (raison fournie).
+    /// Collection blocked (reason provided).
     Blocked(GcBlockReason),
 }
 
-/// Raison de blocage de la collection GC.
+/// Reason why GC collection is blocked.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GcBlockReason {
-    /// Commit en cours (RÈGLE DEAD-01 inverse — commit bloque GC).
+    /// Commit in progress (inverse RULE DEAD-01 — commit blocks GC).
     CommitInProgress,
-    /// Fenêtre vide (rien à collecter).
+    /// Empty window (nothing to collect).
     EmptyWindow,
-    /// Epoch dans la grace period.
+    /// Epoch within the grace period.
     GracePeriod,
-    /// Epoch épinglé par un snapshot.
+    /// Epoch pinned by a snapshot.
     PinnedBySnapshot,
 }
 
-/// Vérifie si la collection est sûre pour un epoch donné.
+/// Checks whether collection is safe for a given epoch.
 ///
-/// RÈGLE DEAD-01 : Ne PAS acquérir EPOCH_COMMIT_LOCK ici.
-/// Cette fonction est non-bloquante.
+/// RULE DEAD-01: Do NOT acquire EPOCH_COMMIT_LOCK here.
+/// This function is non-blocking.
 pub fn gc_safety_check(
     epoch: EpochId,
     window: &GcEpochWindow,
     commit_in_prog: bool,
 ) -> GcCheckResult {
     if commit_in_prog {
-        // Un commit est en cours : ne pas collecter pour éviter race.
+        // A commit is in progress: do not collect to avoid a race.
         return GcCheckResult::Blocked(GcBlockReason::CommitInProgress);
     }
     if window.is_empty() {
@@ -369,22 +369,22 @@ pub fn gc_safety_check(
 }
 
 // =============================================================================
-// GcStats — compteurs atomiques du GC
+// GcStats — atomic GC counters
 // =============================================================================
 
-/// Compteurs atomiques du garbage collector.
+/// Atomic garbage collector counters.
 pub struct GcStats {
-    /// Nombre de cycles GC déclenchés.
+    /// Number of triggered GC cycles.
     pub cycles: AtomicU64,
-    /// Epochs effectivement collectés.
+    /// Actually collected epochs.
     pub epochs_freed: AtomicU64,
-    /// Objets / blocs effectivement supprimés.
+    /// Actually deleted objects / blocks.
     pub objects_freed: AtomicU64,
-    /// Entrées différées drainées.
+    /// Drained deferred entries.
     pub entries_drained: AtomicU64,
-    /// Cycles bloqués (commit en cours).
+    /// Blocked cycles (commit in progress).
     pub cycles_blocked: AtomicU64,
-    /// Total d'octets libérés.
+    /// Total freed bytes.
     pub bytes_freed: AtomicU64,
 }
 
@@ -442,7 +442,7 @@ impl GcStats {
     }
 }
 
-/// Snapshot non-atomique des compteurs GC.
+/// Non-atomic snapshot of GC counters.
 #[derive(Copy, Clone, Debug)]
 pub struct GcStatsSnapshot {
     pub cycles: u64,
@@ -467,36 +467,36 @@ impl fmt::Display for GcStatsSnapshot {
     }
 }
 
-/// Singleton global des statistiques GC.
+/// Global GC statistics singleton.
 pub static GC_STATS: GcStats = GcStats::new();
 
 // =============================================================================
-// GcCollectionResult — résultat d'un cycle de collection
+// GcCollectionResult — result of a collection cycle
 // =============================================================================
 
-/// Résultat d'un cycle GC.
+/// Result of a GC cycle.
 #[derive(Debug)]
 pub struct GcCollectionResult {
-    /// Nombre d'entrées traitées.
+    /// Number of processed entries.
     pub processed: u64,
-    /// Nombre d'entrées effectivement supprimées.
+    /// Number of actually freed entries.
     pub freed: u64,
-    /// Nombre d'octets libérés.
+    /// Number of freed bytes.
     pub bytes_freed: u64,
-    /// Fenêtre utilisée.
+    /// Window used.
     pub window_used: GcEpochWindow,
 }
 
-/// Exécute un cycle GC sur la file différée.
+/// Executes a GC cycle on the deferred queue.
 ///
-/// # Paramètres
-/// - `queue`          : file de suppressions différées.
-/// - `window`         : fenêtre de collecte calculée par `compute_gc_window`.
-/// - `commit_in_prog` : vrai si un commit est en cours.
-/// - `free_fn`        : fonction de libération physique de blocs.
+/// # Parameters
+/// - `queue`          : deferred deletions queue.
+/// - `window`         : collection window computed by `compute_gc_window`.
+/// - `commit_in_prog` : true if a commit is in progress.
+/// - `free_fn`        : physical block freeing function.
 ///
-/// RÈGLE DEAD-01 : Cette fonction NE TIENT JAMAIS EPOCH_COMMIT_LOCK.
-/// RÈGLE RECUR-01: itération strictement itérative.
+/// RULE DEAD-01 : This function NEVER holds EPOCH_COMMIT_LOCK.
+/// RULE RECUR-01: strictly iterative loop.
 pub fn run_gc_cycle(
     queue: &mut DeferredDeleteQueue,
     window: &GcEpochWindow,
@@ -521,7 +521,7 @@ pub fn run_gc_cycle(
     let mut freed = 0u64;
     let mut bytes = 0u64;
 
-    // RÈGLE RECUR-01 : boucle itérative.
+    // RULE RECUR-01: iterative loop.
     for entry in &collectables {
         match free_fn(entry.data_offset, entry.size_bytes) {
             Ok(()) => {
@@ -529,7 +529,7 @@ pub fn run_gc_cycle(
                 bytes = bytes.saturating_add(entry.size_bytes);
             }
             Err(_) => {
-                // Échec de libération : pas fatal, on continue.
+                // Free failure: non-fatal, continue.
             }
         }
     }

@@ -1,27 +1,27 @@
 // kernel/src/fs/exofs/gc/blob_gc.rs
 //
 // ==============================================================================
-// Orchestrateur Principal du GC ExoFS (Blob GC)
+// ExoFS GC Main Orchestrator (Blob GC)
 // Ring 0 . no_std . Exo-OS
 //
-// Ce module orchestre la passe GC complète :
-//   Phase 1 — SCAN    : lire les EpochRoots A/B/C, construire le grey set
-//   Phase 2 — MARK    : propager les couleurs via la file grise
-//   Phase 3 — SWEEP   : collecter les blobs blancs (orphelins)
-//   Phase 4 — ORPHAN  : collecter les objets non atteignables
-//   Phase 5 — INLINE  : collecter les objets inline orphelins
-//   Phase 6 — FINALIZE: vider la file de suppression differee
+// This module orchestrates the full GC pass:
+//   Phase 1 — SCAN    : read EpochRoots A/B/C, build the grey set
+//   Phase 2 — MARK    : propagate colors via the grey queue
+//   Phase 3 — SWEEP   : collect white blobs (orphans)
+//   Phase 4 — ORPHAN  : collect unreachable objects
+//   Phase 5 — INLINE  : collect orphaned inline objects
+//   Phase 6 — FINALIZE: flush the deferred delete queue
 //
-// Conformite :
+// Compliance:
 //   GC-01 : DeferredDeleteQueue (via BLOB_REFCOUNT / SWEEPER)
-//   GC-02 : traversee des Relations (RELATION_WALKER dans MARKER)
-//   GC-03 : file grise bornee (TricolorWorkspace)
-//   GC-04 : try_reserve obligatoire (TricolorWorkspace)
-//   GC-05 : GC toujours en background, jamais bloquant
-//   GC-06 : racines GC = EpochRoots A/B/C (EPOCH_SCANNER)
-//   GC-07 : jamais collecter un blob EPOCH_PINNED
-//   DEAD-01 : jamais acquerir EPOCH_COMMIT_LOCK ici
-//   DAG-01 : PAS d'import de arch/, ipc/, process/
+//   GC-02 : Relation traversal (RELATION_WALKER in MARKER)
+//   GC-03 : bounded grey queue (TricolorWorkspace)
+//   GC-04 : try_reserve mandatory (TricolorWorkspace)
+//   GC-05 : GC always runs in background, never blocking
+//   GC-06 : GC roots = EpochRoots A/B/C (EPOCH_SCANNER)
+//   GC-07 : never collect an EPOCH_PINNED blob
+//   DEAD-01 : never acquire EPOCH_COMMIT_LOCK here
+//   DAG-01 : NO imports from arch/, ipc/, process/
 // ==============================================================================
 
 use core::fmt;
@@ -44,17 +44,17 @@ use crate::fs::exofs::gc::tricolor::TricolorWorkspace;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Nombre maximal de BlobNodes charges dans le workspace au debut d'une passe.
+/// Maximum number of BlobNodes loaded into the workspace at the start of a pass.
 pub const MAX_WORKSPACE_NODES: usize = 1_000_000;
 
 // ==============================================================================
-// GcPassResult — résultat complet d'une passe GC
+// GcPassResult — full result of a GC pass
 // ==============================================================================
 
-/// Résultat d'une passe GC complète.
+/// Result of a complete GC pass.
 #[derive(Debug, Default, Clone)]
 pub struct GcPassResult {
     // ── Phase SCAN ──────────────────────────────────────────────────────────
@@ -85,7 +85,7 @@ pub struct GcPassResult {
     // ── Phase FINALIZE ─────────────────────────────────────────────────────
     pub finalize_flushed: u64,
 
-    // ── Statut global ───────────────────────────────────────────────────────
+    // ── Global status ───────────────────────────────────────────────────────
     pub cycles_detected: u64,
     pub tick_start: u64,
     pub tick_end: u64,
@@ -94,19 +94,19 @@ pub struct GcPassResult {
 }
 
 impl GcPassResult {
-    /// Duree en ticks logiques.
+    /// Duration in logical ticks.
     pub fn tick_duration(&self) -> u64 {
         self.tick_end.saturating_sub(self.tick_start)
     }
 
-    /// Total de blobs collectes toutes phases confondues.
+    /// Total blobs collected across all phases.
     pub fn total_collected(&self) -> u64 {
         self.sweep_deferred
             .saturating_add(self.orphan_blobs)
             .saturating_add(self.inline_collected)
     }
 
-    /// Total d'octets liberes.
+    /// Total bytes freed.
     pub fn total_bytes(&self) -> u64 {
         self.sweep_bytes.saturating_add(self.inline_bytes)
     }
@@ -132,21 +132,21 @@ impl fmt::Display for GcPassResult {
 }
 
 // ==============================================================================
-// BlobGcConfig — configuration de l'orchestrateur
+// BlobGcConfig — orchestrator configuration
 // ==============================================================================
 
-/// Configuration de l'orchestrateur GC.
+/// GC orchestrator configuration.
 #[derive(Debug, Clone)]
 pub struct BlobGcConfig {
-    /// Activer la detection de cycles.
+    /// Enable cycle detection.
     pub detect_cycles: bool,
-    /// Activer la collecte d'orphelins.
+    /// Enable orphan collection.
     pub collect_orphans: bool,
-    /// Activer le GC inline.
+    /// Enable inline GC.
     pub collect_inline: bool,
-    /// Vider la file differee en fin de passe.
+    /// Flush the deferred queue at the end of a pass.
     pub flush_deferred: bool,
-    /// Epoch courante (pour la file differee).
+    /// Current epoch (for the deferred queue).
     pub current_epoch: EpochId,
 }
 
@@ -163,7 +163,7 @@ impl Default for BlobGcConfig {
 }
 
 // ==============================================================================
-// BlobGcInner — état interne
+// BlobGcInner — internal state
 // ==============================================================================
 
 struct BlobGcInner {
@@ -173,10 +173,10 @@ struct BlobGcInner {
 }
 
 // ==============================================================================
-// BlobGc — orchestrateur principal
+// BlobGc — main orchestrator
 // ==============================================================================
 
-/// Orchestrateur du GC ExoFS.
+/// ExoFS GC orchestrator.
 pub struct BlobGc {
     inner: SpinLock<BlobGcInner>,
 }
@@ -208,17 +208,17 @@ impl BlobGc {
         self.inner.lock().config.current_epoch = epoch;
     }
 
-    // ── Passe GC principale ─────────────────────────────────────────────────
+    // ── Main GC pass ────────────────────────────────────────────────────────
 
-    /// Lance une passe GC complete avec les EpochRoots fournis.
+    /// Runs a complete GC pass with the provided EpochRoots.
     ///
     /// # Arguments
     /// - `epoch_roots` : slice `[Option<&EpochRootInMemory>; 3]`
-    ///   correspondant aux slots A, B, C (dans l'ordre de `EpochSlot::all()`).
-    ///   `None` si le slot n'est pas disponible.
+    ///   corresponding to slots A, B, C (in `EpochSlot::all()` order).
+    ///   `None` if the slot is unavailable.
     ///
-    /// Retourne un `GcPassResult` indépendamment du succès partiel.
-    /// En cas d'erreur critique, la passe est abandonnée (GcPhase::Aborted).
+    /// Returns a `GcPassResult` regardless of partial success.
+    /// On critical error, the pass is aborted (GcPhase::Aborted).
     pub fn run_pass(&self, epoch_roots: &[Option<&EpochRootInMemory>]) -> GcPassResult {
         let (config, _pass_num) = {
             let mut g = self.inner.lock();
@@ -232,7 +232,7 @@ impl BlobGc {
             ..GcPassResult::default()
         };
 
-        // Initier la passe GC (Idle -> Scanning).
+        // Initiate the GC pass (Idle -> Scanning).
         if GC_STATE.begin_pass(config.current_epoch).is_err() {
             result.abort_reason = Some("begin_pass_failed");
             result.success = false;
@@ -273,7 +273,7 @@ impl BlobGc {
             }
         };
 
-        // Collecter les stats de marquage.
+        // Collect marking stats.
         let mark_total = MARKER.total_result();
         result.mark_nodes_black = mark_total.nodes_blackened;
         result.mark_blobs_greyed = mark_total.blobs_greyed;
@@ -292,11 +292,11 @@ impl BlobGc {
                 result.sweep_pinned_skip = sw.pinned_skipped;
             }
             Err(_) => {
-                // Erreur non fatale : on continue.
+                // Non-fatal error: continue.
             }
         }
 
-        // ── PHASE 4 : ORPHAN (optionnel) ────────────────────────────────────
+        // ── PHASE 4 : ORPHAN (optional) ─────────────────────────────────────
         if config.collect_orphans {
             match ORPHAN_COLLECTOR.collect_orphans(&scan_snapshot, config.current_epoch) {
                 Ok(orp) => {
@@ -307,7 +307,7 @@ impl BlobGc {
             }
         }
 
-        // ── PHASE 5 : INLINE (optionnel) ────────────────────────────────────
+        // ── PHASE 5 : INLINE (optional) ─────────────────────────────────────
         if config.collect_inline {
             match INLINE_GC.collect(&scan_snapshot) {
                 Ok(inl) => {
@@ -318,7 +318,7 @@ impl BlobGc {
             }
         }
 
-        // ── Détection de cycles (optionnel) ─────────────────────────────────
+        // ── Cycle detection (optional) ──────────────────────────────────────
         if config.detect_cycles {
             let all_blobs = REFERENCE_TRACKER.all_blobs();
             match CYCLE_DETECTOR.detect_cycles(&all_blobs) {
@@ -343,15 +343,15 @@ impl BlobGc {
             }
         }
 
-        // ── Clôture de la passe ─────────────────────────────────────────────
+        // ── Pass finalization ───────────────────────────────────────────────
         result.tick_end = GC_STATE.advance_tick();
         result.success = true;
 
-        // Creer un GcPassStats a partir du resultat pour end_pass.
+        // Build a GcPassStats from the result for end_pass.
         let pass_stats = build_pass_stats(&result);
         GC_STATE.end_pass(pass_stats.blobs_swept, pass_stats.bytes_freed);
 
-        // Metriques globales.
+        // Global metrics.
         GC_METRICS.inc_passes_completed();
 
         {
@@ -362,9 +362,9 @@ impl BlobGc {
         result
     }
 
-    // ── Phases internes ─────────────────────────────────────────────────────
+    // ── Internal phases ─────────────────────────────────────────────────────
 
-    /// Phase SCAN : retourne le snapshot des EpochRoots.
+    /// SCAN phase: returns the EpochRoots snapshot.
     fn run_scan_phase<'a>(
         &self,
         epoch_roots: &[Option<&'a EpochRootInMemory>],
@@ -373,7 +373,7 @@ impl BlobGc {
         EPOCH_SCANNER.scan(epoch_roots)
     }
 
-    /// Phase MARK : construit le workspace tricolore et lance le marquage.
+    /// MARK phase: builds the tricolor workspace and runs marking.
     fn run_mark_phase<L: BlobLookup>(
         &self,
         snapshot: &EpochScanSnapshot,
@@ -381,7 +381,7 @@ impl BlobGc {
     ) -> ExofsResult<TricolorWorkspace> {
         let mut workspace = TricolorWorkspace::new()?;
 
-        // Charger les BlobNodes depuis REFERENCE_TRACKER dans le workspace.
+        // Load BlobNodes from REFERENCE_TRACKER into the workspace.
         let all_blobs = REFERENCE_TRACKER.all_blobs();
         for blob_id in all_blobs.iter().take(MAX_WORKSPACE_NODES) {
             let (create_epoch, phys_size) = BLOB_REFCOUNT.get_epoch_and_size(blob_id);
@@ -397,16 +397,16 @@ impl BlobGc {
             workspace.insert_node(node);
         }
 
-        // Construire le grey set initial depuis le scan snapshot.
+        // Build the initial grey set from the scan snapshot.
         let _greyed = EPOCH_SCANNER.build_grey_set(snapshot, &mut workspace, lookup)?;
 
-        // Lancer le marquage.
+        // Run marking.
         MARKER.run_mark_phase(&mut workspace)?;
 
         Ok(workspace)
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
     pub fn pass_count(&self) -> u64 {
         self.inner.lock().pass_count
@@ -422,7 +422,7 @@ impl BlobGc {
 }
 
 // ==============================================================================
-// Helper — construire GcPassStats depuis GcPassResult
+// Helper — build GcPassStats from GcPassResult
 // ==============================================================================
 
 fn build_pass_stats(r: &GcPassResult) -> crate::fs::exofs::gc::gc_state::GcPassStats {
@@ -443,10 +443,10 @@ fn build_pass_stats(r: &GcPassResult) -> crate::fs::exofs::gc::gc_state::GcPassS
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Orchestrateur GC global.
+/// Global GC orchestrator.
 pub static BLOB_GC: BlobGc = BlobGc::new();
 
 // ==============================================================================
@@ -461,11 +461,11 @@ mod tests {
     #[test]
     fn test_pass_empty_roots() {
         let gc = BlobGc::new();
-        // Passe avec aucune EpochRoot -> doit reussir sans crasher.
+        // Pass with no EpochRoot -> must succeed without crashing.
         let result = gc.run_pass(&[None, None, None]);
-        // Le scan reussit même avec des slots vides.
-        // begin_pass peut échouer si GC_STATE est déjà actif dans un autre test,
-        // donc on vérifie juste que la fonction retourne.
+        // Scan succeeds even with empty slots.
+        // begin_pass may fail if GC_STATE is already active in another test,
+        // so we just verify that the function returns.
         let _ = result;
     }
 
@@ -473,7 +473,7 @@ mod tests {
     fn test_pass_count_increments() {
         let gc = BlobGc::new();
         let _ = gc.run_pass(&[None, None, None]);
-        // pass_count est incrémenté avant begin_pass.
+        // pass_count is incremented before begin_pass.
         assert_eq!(gc.pass_count(), 1);
     }
 

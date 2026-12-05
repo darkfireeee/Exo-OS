@@ -1,26 +1,26 @@
 // kernel/src/fs/exofs/epoch/epoch_checksum.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Calcul et vérification des checksums structurels de l'epoch manager
+// Structural checksum calculation and verification for the epoch manager
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Centralise les appels à blake3_hash pour les structures epoch.
-// Chaque utilisation documente PRÉCISÉMENT quels octets sont hachés.
+// Centralizes blake3_hash calls for epoch structures.
+// Each usage documents PRECISELY which bytes are hashed.
 
 use crate::fs::exofs::core::{blake3_hash, ExofsError, ExofsResult, EPOCH_ROOT_MAGIC, EXOFS_MAGIC};
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 
 // =============================================================================
-// Checksum d'un EpochRecord (104 octets, body = 72 B, checksum = 32 B)
+// EpochRecord checksum (104 bytes, body = 72 B, checksum = 32 B)
 // =============================================================================
 
-/// Calcule le checksum Blake3 du corps d'un EpochRecord.
+/// Computes the Blake3 checksum of an EpochRecord's body.
 ///
-/// Le corps (body) est constitué des 72 premiers octets du record.
-/// Les 32 derniers octets sont réservés au stockage du checksum calculé ici.
+/// The body consists of the first 72 bytes of the record.
+/// The last 32 bytes are reserved for storing the checksum computed here.
 ///
-/// # Layout EpochRecord (104 octets)
+/// # EpochRecord Layout (104 bytes)
 /// ```text
 /// [0..4]   magic          u32
 /// [4..6]   version        u16
@@ -30,22 +30,22 @@ use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 /// [24..56] root_oid       [u8;32]
 /// [56..64] root_offset    u64
 /// [64..72] prev_slot      u64
-/// [72..76] object_count   u32     ← dans le body (72 octets)
-/// [76..80] _pad           [u8;4]  ← dans le body
-/// [80..104] checksum      [u8;32] ← NON inclus dans le hash (auto-référentiel)
-/// ATTENTION : body = [0..72] seulement (pas les 4 bytes object_count/pad
-///             qui sont aux offsets 72-80). Voir spec section 2.4.
+/// [72..76] object_count   u32     ← in the body (72 bytes)
+/// [76..80] _pad           [u8;4]  ← in the body
+/// [80..104] checksum      [u8;32] ← NOT included in the hash (self-referential)
+/// WARNING: body = [0..72] only (not the 4 object_count/pad bytes
+///          at offsets 72-80). See spec section 2.4.
 /// ```
 pub const EPOCH_RECORD_BODY_LEN: usize = 72;
 
-/// Corps de l'EpochRecord utilisé pour le checksum.
+/// EpochRecord body used for checksum computation.
 ///
-/// Retourne les 72 premiers octets sous forme de tableau.
+/// Returns the first 72 bytes as an array.
 fn epoch_record_body(record: &EpochRecord) -> [u8; EPOCH_RECORD_BODY_LEN] {
     let mut body = [0u8; EPOCH_RECORD_BODY_LEN];
-    // SAFETY: EpochRecord est #[repr(C, packed)], Copy, taille 104 octets.
-    // La copie des 72 premiers octets lit magic..prev_slot.
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: EpochRecord is #[repr(C, packed)], Copy, size 104 bytes.
+    // Copying the first 72 bytes reads magic..prev_slot.
+    // SAFETY: safety invariant verified by the caller's preconditions.
     unsafe {
         core::ptr::copy_nonoverlapping(
             record as *const EpochRecord as *const u8,
@@ -56,28 +56,28 @@ fn epoch_record_body(record: &EpochRecord) -> [u8; EPOCH_RECORD_BODY_LEN] {
     body
 }
 
-/// Calcule le checksum Blake3 d'un EpochRecord.
+/// Computes the Blake3 checksum of an EpochRecord.
 ///
-/// Seuls les `EPOCH_RECORD_BODY_LEN` (72) premiers octets sont hachés.
+/// Only the first `EPOCH_RECORD_BODY_LEN` (72) bytes are hashed.
 pub fn compute_epoch_record_checksum(record: &EpochRecord) -> [u8; 32] {
     let body = epoch_record_body(record);
     blake3_hash(&body)
 }
 
-/// Vérifie le checksum Blake3 d'un EpochRecord (temps constant).
+/// Verifies the Blake3 checksum of an EpochRecord (constant-time).
 ///
-/// # Règles
-/// - `V-13 / SEC-08` : comparaison en temps constant (XOR fold).
-/// - `HDR-03` : appelé APRÈS vérification du magic.
+/// # Rules
+/// - `V-13 / SEC-08`: constant-time comparison (XOR fold).
+/// - `HDR-03`: called AFTER verifying the magic.
 ///
-/// # Retour
-/// - `Ok(())` si le checksum est valide.
-/// - `Err(ChecksumMismatch)` si altéré.
+/// # Returns
+/// - `Ok(())` if the checksum is valid.
+/// - `Err(ChecksumMismatch)` if tampered/corrupted.
 pub fn verify_epoch_record_checksum(record: &EpochRecord) -> ExofsResult<()> {
     let expected = compute_epoch_record_checksum(record);
-    // Lecture du checksum stocké (octets 72..104 du record).
+    // Read stored checksum (bytes 72..104 of the record).
     let ptr = record as *const EpochRecord as *const u8;
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: safety invariant verified by the caller's preconditions.
     let stored: [u8; 32] = unsafe {
         let mut arr = [0u8; 32];
         core::ptr::copy_nonoverlapping(ptr.add(EPOCH_RECORD_BODY_LEN), arr.as_mut_ptr(), 32);
@@ -90,17 +90,17 @@ pub fn verify_epoch_record_checksum(record: &EpochRecord) -> ExofsResult<()> {
 }
 
 // =============================================================================
-// Checksum d'une page EpochRoot (layout : body_len - 32 B + checksum 32 B)
+// EpochRoot page checksum (layout: body_len - 32 B + 32 B checksum)
 // =============================================================================
 
-/// Calcule le checksum Blake3 du corps d'une page EpochRoot.
+/// Computes the Blake3 checksum of an EpochRoot page body.
 ///
-/// La page a le format : [body: page.len()-32 octets][checksum: 32 octets].
-/// Le checksum couvre TOUS les octets du corps, y compris le champ `next_page`
-/// de l'en-tête (RÈGLE CHAIN-01 : next_page inclus dans le checksum).
+/// The page has the format: [body: page.len()-32 bytes][checksum: 32 bytes].
+/// The checksum covers ALL bytes of the body, including the `next_page` header
+/// field (RULE CHAIN-01: next_page included in checksum).
 ///
-/// # Erreurs
-/// - `CorruptedStructure` si la page est trop courte (<= 32 octets).
+/// # Errors
+/// - `CorruptedStructure` if the page is too short (<= 32 bytes).
 pub fn compute_epoch_root_page_checksum(page_data: &[u8]) -> ExofsResult<[u8; 32]> {
     let body_len = page_data
         .len()
@@ -112,13 +112,13 @@ pub fn compute_epoch_root_page_checksum(page_data: &[u8]) -> ExofsResult<[u8; 32
     Ok(blake3_hash(&page_data[..body_len]))
 }
 
-/// Scelle une page EpochRoot en écrivant le checksum Blake3 dans les 32 derniers octets.
+/// Seals an EpochRoot page by writing the Blake3 checksum into the last 32 bytes.
 ///
-/// Doit être appelé après que toutes les entrées ont été écrites dans la page,
-/// et APRÈS avoir fixé le champ `next_page` (RÈGLE CHAIN-01).
+/// Must be called after all entries have been written into the page,
+/// and AFTER setting the `next_page` field (RULE CHAIN-01).
 ///
-/// # Erreurs
-/// - `CorruptedStructure` si `page_data.len() <= 32`.
+/// # Errors
+/// - `CorruptedStructure` if `page_data.len() <= 32`.
 pub fn seal_epoch_root_page(page_data: &mut [u8]) -> ExofsResult<()> {
     let body_len = page_data
         .len()
@@ -132,9 +132,9 @@ pub fn seal_epoch_root_page(page_data: &mut [u8]) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Vérifie le checksum d'une page EpochRoot lue depuis disque.
+/// Verifies the checksum of an EpochRoot page read from disk.
 ///
-/// Retourne `Ok(())` si valide, `Err(ChecksumMismatch)` sinon.
+/// Returns `Ok(())` if valid, `Err(ChecksumMismatch)` otherwise.
 pub fn verify_epoch_root_page_checksum(page_data: &[u8]) -> ExofsResult<()> {
     let body_len = page_data
         .len()
@@ -157,72 +157,72 @@ pub fn verify_epoch_root_page_checksum(page_data: &[u8]) -> ExofsResult<()> {
 }
 
 // =============================================================================
-// Vérification combinée magic + checksum (generic)
+// Combined magic + checksum verification (generic)
 // =============================================================================
 
-/// Vérifie magic puis checksum d'une page quelconque.
+/// Verifies magic then checksum of an arbitrary page.
 ///
-/// Ordre de vérification (RÈGLE V-13 / CHAIN-01) :
-/// 1. Magic EN PREMIER (4 octets LE à l'offset 0).
-/// 2. Checksum Blake3 si magic valide.
+/// Verification order (RULE V-13 / CHAIN-01):
+/// 1. Magic FIRST (4 LE bytes at offset 0).
+/// 2. Blake3 checksum if magic is valid.
 ///
-/// # Paramètres
-/// - `page_data`      : contenu brut de la page (body + checksum final 32 B).
-/// - `magic_expected` : valeur attendue aux octets 0..4 (little-endian).
+/// # Parameters
+/// - `page_data`      : raw page contents (body + trailing 32 B checksum).
+/// - `magic_expected` : expected value at bytes 0..4 (little-endian).
 ///
-/// # Erreurs
-/// - `CorruptedStructure` : page trop courte.
-/// - `InvalidMagic`       : magic incorrect.
-/// - `ChecksumMismatch`   : contenu altéré.
+/// # Errors
+/// - `CorruptedStructure` : page too short.
+/// - `InvalidMagic`       : incorrect magic.
+/// - `ChecksumMismatch`   : corrupted contents.
 pub fn verify_page_integrity(page_data: &[u8], magic_expected: u32) -> ExofsResult<()> {
     if page_data.len() < 36 {
         return Err(ExofsError::CorruptedStructure);
     }
-    // RÈGLE V-13 : magic EN PREMIER.
+    // RULE V-13: magic FIRST.
     let magic = u32::from_le_bytes([page_data[0], page_data[1], page_data[2], page_data[3]]);
     if magic != magic_expected {
         return Err(ExofsError::InvalidMagic);
     }
-    // Checksum sur le corps (tout sauf les 32 derniers octets).
+    // Checksum over the body (everything except the last 32 bytes).
     verify_epoch_root_page_checksum(page_data)
 }
 
-/// Variante pour les EpochRootPages (magic = EPOCH_ROOT_MAGIC).
+/// Variant for EpochRootPages (magic = EPOCH_ROOT_MAGIC).
 #[inline]
 pub fn verify_epoch_root_page_integrity(page_data: &[u8]) -> ExofsResult<()> {
     verify_page_integrity(page_data, EPOCH_ROOT_MAGIC)
 }
 
-/// Variante pour les pages superblock (magic = EXOFS_MAGIC).
+/// Variant for superblock pages (magic = EXOFS_MAGIC).
 #[inline]
 pub fn verify_superblock_page_integrity(page_data: &[u8]) -> ExofsResult<()> {
     verify_page_integrity(page_data, EXOFS_MAGIC)
 }
 
 // =============================================================================
-// Checksum incrémental (accumulateur Blake3 simplifié)
+// Incremental checksum (simplified Blake3 accumulator)
 // =============================================================================
 
-/// Contexte de checksum incrémental pour les structures variables.
+/// Incremental checksum context for variable-size structures.
 ///
-/// Permet de calculer un Blake3 sur plusieurs slices discontiguës
-/// sans copie intermédiaire.
+/// Computes a Blake3 hash across multiple non-contiguous slices
+/// without intermediate copying.
 ///
-/// Implémentation : accumulation dans un buffer de 4 KB, puis hash final.
-/// Pour les structures > 4 KB, le hash est chaîné (hash des hashes).
+/// Implementation: accumulates into a 4 KB buffer, then final hash.
+/// For structures > 4 KB, hashes are chained (hash of hashes).
 pub struct IncrementalChecksum {
-    /// Buffer d'accumulation.
+    /// Accumulation buffer.
     buf: [u8; 4096],
-    /// Nombre d'octets accumulés dans `buf`.
+    /// Number of bytes accumulated in `buf`.
     buf_pos: usize,
-    /// Hash intermédiaire si le buffer a déjà été flushed.
+    /// Intermediate hash if the buffer has already been flushed.
     intermediate: Option<[u8; 32]>,
-    /// Total d'octets traités.
+    /// Total bytes processed.
     total_bytes: u64,
 }
 
 impl IncrementalChecksum {
-    /// Crée un nouveau contexte de checksum incrémental.
+    /// Creates a new incremental checksum context.
     pub fn new() -> Self {
         IncrementalChecksum {
             buf: [0u8; 4096],
@@ -232,7 +232,7 @@ impl IncrementalChecksum {
         }
     }
 
-    /// Ajoute des données au contexte.
+    /// Appends data to the context.
     pub fn update(&mut self, data: &[u8]) {
         let mut remaining = data;
         while !remaining.is_empty() {
@@ -249,25 +249,25 @@ impl IncrementalChecksum {
         }
     }
 
-    /// Ajoute un u32 LE au contexte.
+    /// Appends a LE u32 to the context.
     pub fn update_u32(&mut self, val: u32) {
         self.update(&val.to_le_bytes());
     }
 
-    /// Ajoute un u64 LE au contexte.
+    /// Appends a LE u64 to the context.
     pub fn update_u64(&mut self, val: u64) {
         self.update(&val.to_le_bytes());
     }
 
-    /// Finalise le calcul et retourne le hash Blake3 de 32 octets.
+    /// Finalizes the computation and returns the 32-byte Blake3 hash.
     pub fn finalize(self) -> [u8; 32] {
         match self.intermediate {
             None => {
-                // Tout tient dans le buffer.
+                // Everything fits in the buffer.
                 blake3_hash(&self.buf[..self.buf_pos])
             }
             Some(prev_hash) => {
-                // Chaînage : hash(prev_hash || buf_tail).
+                // Chaining: hash(prev_hash || buf_tail).
                 let mut combined = [0u8; 32 + 4096];
                 combined[..32].copy_from_slice(&prev_hash);
                 combined[32..32 + self.buf_pos].copy_from_slice(&self.buf[..self.buf_pos]);
@@ -276,7 +276,7 @@ impl IncrementalChecksum {
         }
     }
 
-    /// Flush le buffer interne et met à jour le hash intermédiaire.
+    /// Flushes the internal buffer and updates the intermediate hash.
     fn flush_buffer(&mut self) {
         let hash = blake3_hash(&self.buf[..self.buf_pos]);
         self.intermediate = Some(match self.intermediate {
@@ -293,13 +293,13 @@ impl IncrementalChecksum {
 }
 
 // =============================================================================
-// Utilitaires de comparaison temps constant
+// Constant-time comparison utilities
 // =============================================================================
 
-/// Comparaison en temps constant de deux tableaux de 32 octets.
+/// Constant-time comparison of two 32-byte arrays.
 ///
-/// RÈGLE SEC-08 : jamais de short-circuit sur les checksums.
-/// Retourne `true` si les tableaux sont identiques.
+/// RULE SEC-08: never short-circuit on checksums.
+/// Returns `true` if the arrays are identical.
 #[inline]
 pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut acc: u8 = 0;
@@ -309,10 +309,10 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     acc == 0
 }
 
-/// Comparaison en temps constant de deux slices quelconques.
+/// Constant-time comparison of two arbitrary slices.
 ///
-/// Retourne `false` immédiatement si les longueurs diffèrent (OK car la
-/// longueur n'est pas secrète).
+/// Returns `false` immediately if lengths differ (OK because length is
+/// not secret).
 #[inline]
 pub fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -326,22 +326,22 @@ pub fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
 }
 
 // =============================================================================
-// Checksum d'un objet arbitraire (pour les structures on-disk)
+// Checksum of an arbitrary object (for on-disk structures)
 // =============================================================================
 
-/// Calcule le checksum Blake3 du contenu brut d'un objet on-disk.
+/// Computes the Blake3 checksum of an on-disk object's raw contents.
 ///
-/// `data` : slice des octets de l'objet AVANT le champ checksum.
-/// Retourne le hash 32 octets à écrire dans le champ checksum de l'objet.
+/// `data`: slice of the object's bytes BEFORE the checksum field.
+/// Returns the 32-byte hash to write into the object's checksum field.
 #[inline]
 pub fn compute_struct_checksum(data: &[u8]) -> [u8; 32] {
     blake3_hash(data)
 }
 
-/// Vérifie le checksum d'une structure on-disk de format générique.
+/// Verifies the checksum of a generic-format on-disk structure.
 ///
-/// `data` : slice contenant le corps + les 32 derniers octets de checksum.
-/// `body_len` : nombre d'octets du corps (doit être `data.len() - 32`).
+/// `data`: slice containing the body + the trailing 32 checksum bytes.
+/// `body_len`: number of body bytes (must equal `data.len() - 32`).
 pub fn verify_struct_checksum(data: &[u8], body_len: usize) -> ExofsResult<()> {
     if data.len() != body_len.saturating_add(32) {
         return Err(ExofsError::CorruptedStructure);

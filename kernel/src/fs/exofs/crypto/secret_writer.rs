@@ -1,10 +1,10 @@
-//! Écrivain de secrets chiffrés — chiffrement de blobs XChaCha20-Poly1305.
+//! Encrypted secret writer — XChaCha20-Poly1305 blob encryption.
 //!
-//! FORMAT DU PAYLOAD GÉNÉRÉ :
-//!   [magic: 4 octets][nonce: 24 octets][tag: 16 octets][longueur_clair: 8 octets][ciphertext: N octets]
-//!   → Header total = 52 octets.
+//! GENERATED PAYLOAD FORMAT:
+//!   [magic: 4 bytes][nonce: 24 bytes][tag: 16 bytes][plaintext_len: 8 bytes][ciphertext: N bytes]
+//!   → Total header = 52 bytes.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::entropy::ENTROPY_POOL;
 use super::key_derivation::KeyDerivation;
@@ -16,12 +16,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use super::secret_reader::SECRET_HEADER_SIZE;
 
-/// Compteur monotone global des nonces `SecretWriter` (CRYPTO-03 / S-06).
+/// Global monotonic nonce counter for `SecretWriter` (CRYPTO-03 / S-06).
 static SECRET_WRITER_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Dérive un nonce XChaCha20 (24B) via HKDF-SHA256 à partir d'un compteur atomique.
+/// Derives an XChaCha20 nonce (24B) via HKDF-SHA256 from an atomic counter.
 ///
-/// Construction :
+/// Construction:
 /// - `ikm = counter_le64`
 /// - `salt = entropy_pool.random_32()`
 /// - `info = "ExoFS-SecretWriter-Nonce-v1"`
@@ -54,58 +54,57 @@ fn derive_nonce_hkdf() -> ExofsResult<Nonce> {
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'une écriture chiffrée.
+/// Result of an encrypted write.
 #[derive(Debug)]
 pub struct SecretWriteResult {
-    /// Payload prêt à persister.
+    /// Payload ready to persist.
     pub payload: Vec<u8>,
-    /// Nonce utilisé.
+    /// Nonce used.
     pub nonce: Nonce,
-    /// Tag d'authentification.
+    /// Authentication tag.
     pub tag: Tag,
-    /// Longueur du plaintext original.
+    /// Length of the original plaintext.
     pub plain_len: usize,
 }
 
-/// Blob chiffré avec accès structuré aux composants.
+/// Encrypted blob with structured access to components.
 #[derive(Debug, Clone)]
 pub struct EncryptedBlob {
-    /// Payload complet (header + ciphertext).
+    /// Complete payload (header + ciphertext).
     pub raw: Vec<u8>,
-    /// Identifiant interne (assigné par l'appelant).
+    /// Internal identifier (assigned by caller).
     pub blob_id: u64,
-    /// Longueur des données en clair.
+    /// Plaintext data length.
     pub plain_len: u64,
 }
 
 impl EncryptedBlob {
-    /// Retourne une référence sur les bytes du payload.
+    /// Returns a reference to the payload bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.raw
     }
 
-    /// Taille totale du payload.
+    /// Total payload size.
     pub fn payload_len(&self) -> usize {
         self.raw.len()
     }
 
-    /// Retourne la taille du ciphertext (sans header).
+    /// Returns the ciphertext size (excluding header).
     ///
-    /// ARITH-02 : saturating_sub.
+    /// ARITH-02: saturating_sub.
     pub fn ciphertext_len(&self) -> usize {
         self.raw.len().saturating_sub(SECRET_HEADER_SIZE)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constructeur de payload — fonction publique utilitaire
+// Payload builder — public utility function
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Construit un payload chiffré à partir d'une clé, d'un nonce, d'un tag et
-/// du ciphertext.
+/// Builds an encrypted payload from a key, nonce, tag, and ciphertext.
 ///
-/// OOM-02 : try_reserve.
-/// ARITH-02 : checked_add.
+/// OOM-02: try_reserve.
+/// ARITH-02: checked_add.
 pub fn build_payload(nonce: &Nonce, tag: &Tag, ciphertext: &[u8]) -> ExofsResult<Vec<u8>> {
     let total = SECRET_HEADER_SIZE
         .checked_add(ciphertext.len())
@@ -120,7 +119,7 @@ pub fn build_payload(nonce: &Nonce, tag: &Tag, ciphertext: &[u8]) -> ExofsResult
     payload.extend_from_slice(&nonce.0);
     // Tag (16)
     payload.extend_from_slice(&tag.0);
-    // Longueur clair (8 LE)
+    // Plaintext length (8-byte little-endian)
     payload.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
     // Ciphertext
     payload.extend_from_slice(ciphertext);
@@ -131,29 +130,29 @@ pub fn build_payload(nonce: &Nonce, tag: &Tag, ciphertext: &[u8]) -> ExofsResult
 // SecretWriter
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Écrivain de secrets chiffrant des données claires vers le format ExoFS.
+/// Secret writer encrypting plaintext data into the ExoFS format.
 pub struct SecretWriter {
     key: XChaCha20Key,
 }
 
 impl SecretWriter {
-    /// Construit un writer à partir d'une clé brute 32 octets.
+    /// Builds a writer from a raw 32-byte key.
     pub fn new(raw_key: &[u8; 32]) -> Self {
         Self {
             key: XChaCha20Key(*raw_key),
         }
     }
 
-    /// Chiffre des données et retourne le payload prêt à persister.
+    /// Encrypts data and returns the payload ready to persist.
     ///
-    /// Génère un nonce aléatoire via `ENTROPY_POOL`.  
-    /// OOM-02 : try_reserve.
+    /// Generates a random nonce via `ENTROPY_POOL`.
+    /// OOM-02: try_reserve.
     pub fn encrypt(&self, plaintext: &[u8]) -> ExofsResult<Vec<u8>> {
         if plaintext.is_empty() {
             return Err(ExofsError::InvalidArgument);
         }
         let nonce = derive_nonce_hkdf()?;
-        // Buffer de travail (copie du plaintext pour chiffrement en place).
+        // Working buffer (copy of plaintext for in-place encryption).
         let mut buf: Vec<u8> = Vec::new();
         buf.try_reserve(plaintext.len())
             .map_err(|_| ExofsError::NoMemory)?;
@@ -162,9 +161,9 @@ impl SecretWriter {
         build_payload(&nonce, &tag, &ciphertext)
     }
 
-    /// Chiffre avec données additionnelles authentifiées (AAD).
+    /// Encrypts with additional authenticated data (AAD).
     ///
-    /// Les AAD sont intégrées dans le tag mais pas dans le payload.
+    /// AAD is authenticated by the tag but not included in the payload.
     pub fn encrypt_with_aad(&self, plaintext: &[u8], aad: &[u8]) -> ExofsResult<Vec<u8>> {
         if plaintext.is_empty() {
             return Err(ExofsError::InvalidArgument);
@@ -178,7 +177,7 @@ impl SecretWriter {
         build_payload(&nonce, &tag, &ciphertext)
     }
 
-    /// Chiffre et retourne un `SecretWriteResult` avec métadonnées.
+    /// Encrypts and returns a `SecretWriteResult` with metadata.
     pub fn encrypt_verbose(&self, plaintext: &[u8]) -> ExofsResult<SecretWriteResult> {
         if plaintext.is_empty() {
             return Err(ExofsError::InvalidArgument);
@@ -199,7 +198,7 @@ impl SecretWriter {
         })
     }
 
-    /// Chiffre un vecteur de données et construit un `EncryptedBlob`.
+    /// Encrypts a data slice and builds an `EncryptedBlob`.
     pub fn encrypt_as_blob(&self, plaintext: &[u8], blob_id: u64) -> ExofsResult<EncryptedBlob> {
         let plain_len = plaintext.len() as u64;
         let raw = self.encrypt(plaintext)?;
@@ -210,9 +209,9 @@ impl SecretWriter {
         })
     }
 
-    /// Chiffre un batch de données.
+    /// Encrypts a batch of data.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn encrypt_batch(&self, items: &[&[u8]]) -> ExofsResult<Vec<Vec<u8>>> {
         let mut results: Vec<Vec<u8>> = Vec::new();
         results
@@ -224,7 +223,7 @@ impl SecretWriter {
         Ok(results)
     }
 
-    /// Retourne la clé brute (pour audit de sécurité interne uniquement).
+    /// Returns the raw key (for internal security audit only).
     #[allow(dead_code)]
     pub(crate) fn raw_key(&self) -> &[u8; 32] {
         &self.key.0
@@ -232,16 +231,16 @@ impl SecretWriter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SecretWriterPool — pool de writers réutilisables
+// SecretWriterPool — pool of reusable writers
 // ─────────────────────────────────────────────────────────────────────────────
 
 use alloc::collections::BTreeMap;
 
-/// Identifiant d'un writer dans le pool.
+/// Identifier of a writer in the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WriterId(pub u64);
 
-/// Pool de writers indéxés par ID.
+/// Pool of writers indexed by ID.
 pub struct SecretWriterPool {
     writers: BTreeMap<WriterId, SecretWriter>,
     next_id: u64,
@@ -249,7 +248,7 @@ pub struct SecretWriterPool {
 }
 
 impl SecretWriterPool {
-    /// Crée un pool de capacité maximale.
+    /// Creates a pool with maximum capacity.
     pub fn new(capacity: usize) -> Self {
         Self {
             writers: BTreeMap::new(),
@@ -258,9 +257,9 @@ impl SecretWriterPool {
         }
     }
 
-    /// Ajoute un writer et retourne son ID.
+    /// Adds a writer and returns its ID.
     ///
-    /// OOM-02 : vérification de capacité.
+    /// OOM-02: capacity check.
     pub fn add_writer(&mut self, raw_key: &[u8; 32]) -> ExofsResult<WriterId> {
         if self.writers.len() >= self.capacity {
             return Err(ExofsError::NoMemory);
@@ -271,46 +270,46 @@ impl SecretWriterPool {
         Ok(id)
     }
 
-    /// Retourne une référence vers un writer.
+    /// Returns a reference to a writer.
     pub fn get(&self, id: WriterId) -> ExofsResult<&SecretWriter> {
         self.writers.get(&id).ok_or(ExofsError::ObjectNotFound)
     }
 
-    /// Chiffre via un writer du pool.
+    /// Encrypts via a writer from the pool.
     pub fn encrypt_with(&self, id: WriterId, plain: &[u8]) -> ExofsResult<Vec<u8>> {
         self.get(id)?.encrypt(plain)
     }
 
-    /// Supprime un writer du pool.
+    /// Removes a writer from the pool.
     pub fn remove(&mut self, id: WriterId) {
         self.writers.remove(&id);
     }
 
-    /// Nombre de writers actifs.
+    /// Number of active writers.
     pub fn len(&self) -> usize {
         self.writers.len()
     }
 
-    /// Retourne `true` si le pool est vide.
+    /// Returns `true` if the pool is empty.
     pub fn is_empty(&self) -> bool {
         self.writers.is_empty()
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires
+// Utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule la taille d'un payload chiffré à partir de la taille des données claires.
+/// Computes the size of an encrypted payload from the plaintext data size.
 ///
-/// ARITH-02 : checked_add.
+/// ARITH-02: checked_add.
 pub fn payload_size_for(plaintext_len: usize) -> ExofsResult<usize> {
     SECRET_HEADER_SIZE
         .checked_add(plaintext_len)
         .ok_or(ExofsError::OffsetOverflow)
 }
 
-/// Vérifie qu'une taille de payload est valide (header + au moins 1 octet).
+/// Checks that a payload size is valid (header + at least 1 byte).
 pub fn is_valid_payload_size(size: usize) -> bool {
     size > SECRET_HEADER_SIZE
 }
@@ -454,13 +453,13 @@ mod tests {
     fn test_different_plaintexts_different_pay() {
         let p1 = writer().encrypt(b"aaa").test_unwrap();
         let p2 = writer().encrypt(b"bbb").test_unwrap();
-        // Les payloads sont différents (données différentes).
+        // The payloads are different (different data).
         assert_ne!(p1[SECRET_HEADER_SIZE..], p2[SECRET_HEADER_SIZE..]);
     }
 
     #[test]
     fn test_nonce_freshness() {
-        // Deux chiffrements du même plaintext génèrent des nonces différents.
+        // Two encryptions of the same plaintext generate different nonces.
         let p1 = writer().encrypt(b"same").test_unwrap();
         let p2 = writer().encrypt(b"same").test_unwrap();
         assert_ne!(&p1[4..28], &p2[4..28]);
@@ -468,45 +467,45 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SealedEnvelope — enveloppe chiffrée avec métadonnées
+// SealedEnvelope — encrypted envelope with metadata
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Enveloppe chiffrée représentant une unité atomique de données secrètes.
+/// Encrypted envelope representing an atomic unit of secret data.
 #[derive(Debug, Clone)]
 pub struct SealedEnvelope {
-    /// Identifiant unique de l'enveloppe (assigné par le créateur).
+    /// Unique identifier of the envelope (assigned by the creator).
     pub envelope_id: u64,
-    /// Étiquette applicative (ex : "user.password", "token.api").
+    /// Application label (e.g., "user.password", "token.api").
     pub label: [u8; 32],
-    /// Payload chiffré (header ExoFS + ciphertext).
+    /// Encrypted payload (ExoFS header + ciphertext).
     pub payload: Vec<u8>,
-    /// Taille des données en clair (pour allocation future côté reader).
+    /// Plaintext data size (for future allocation on the reader side).
     pub plain_len: u64,
-    /// Tick de création (fourni par l'appelant).
+    /// Creation tick (provided by caller).
     pub created_tick: u64,
 }
 
 impl SealedEnvelope {
-    /// Retourne la taille complète du payload.
+    /// Returns the full payload size.
     pub fn payload_len(&self) -> usize {
         self.payload.len()
     }
 
-    /// Retourne l'étiquette sous forme de slice jusqu'au premier 0.
+    /// Returns the label as a slice up to the first 0 byte.
     pub fn label_str(&self) -> &[u8] {
         let end = self.label.iter().position(|&b| b == 0).unwrap_or(32);
         &self.label[..end]
     }
 }
 
-/// Constructeur d'enveloppes.
+/// Envelope builder.
 pub struct EnvelopeWriter {
     writer: SecretWriter,
     next_env: u64,
 }
 
 impl EnvelopeWriter {
-    /// Crée un constructeur avec la clé donnée.
+    /// Creates a builder with the given key.
     pub fn new(raw_key: &[u8; 32]) -> Self {
         Self {
             writer: SecretWriter::new(raw_key),
@@ -514,10 +513,10 @@ impl EnvelopeWriter {
         }
     }
 
-    /// Scelle des données dans une enveloppe.
+    /// Seals data into an envelope.
     ///
-    /// `label` doit tenir en 32 octets (tronqué sinon).
-    /// OOM-02 : délégué à `encrypt`.
+    /// `label` must fit in 32 bytes (truncated otherwise).
+    /// OOM-02: delegated to `encrypt`.
     pub fn seal(
         &mut self,
         plaintext: &[u8],
@@ -540,9 +539,9 @@ impl EnvelopeWriter {
         })
     }
 
-    /// Scelle un batch d'enveloppes.
+    /// Seals a batch of envelopes.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn seal_batch(
         &mut self,
         items: &[(&[u8], &[u8])], // (plaintext, label)
@@ -558,14 +557,14 @@ impl EnvelopeWriter {
         Ok(results)
     }
 
-    /// Identifiant de la prochaine enveloppe.
+    /// Identifier of the next envelope.
     pub fn next_envelope_id(&self) -> u64 {
         self.next_env
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

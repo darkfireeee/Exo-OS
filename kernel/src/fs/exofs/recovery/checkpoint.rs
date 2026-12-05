@@ -1,15 +1,15 @@
-//! checkpoint.rs — Points de reprise (checkpoints) de la récupération ExoFS.
+//! checkpoint.rs — Recovery checkpoints for ExoFS.
 //!
-//! Un checkpoint capture l'état de progression de la récupération à un instant
-//! donné. Il peut être persisté sur disque dans un en-tête `CheckpointHeaderDisk`
-//! formaté `repr(C)` ou conservé en mémoire dans `CHECKPOINT_STORE`.
+//! A checkpoint captures the recovery progress state at a given point in time.
+//! It can be persisted on disk in a `repr(C)` `CheckpointHeaderDisk` header
+//! or kept in memory in `CHECKPOINT_STORE`.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : magic + checksum vérifiés EN PREMIER sur `CheckpointHeaderDisk`.
-//! - **ONDISK-03** : pas d'`AtomicU64` dans `CheckpointHeaderDisk` (repr C).
-//! - **OOM-02** : `try_reserve(1)` avant tout `BTreeMap::insert` / `Vec::push`.
-//! - **ARITH-02** : `checked_add` pour l'arithmétique sur les IDs.
-//! - **WRITE-02** : vérification `bytes_written == expected` après sérialisation.
+//! # Applied spec rules
+//! - **HDR-03**: magic + checksum verified FIRST on `CheckpointHeaderDisk`.
+//! - **ONDISK-03**: no `AtomicU64` in `CheckpointHeaderDisk` (repr C).
+//! - **OOM-02**: `try_reserve(1)` before every `BTreeMap::insert` / `Vec::push`.
+//! - **ARITH-02**: `checked_add` for ID arithmetic.
+//! - **WRITE-02**: `bytes_written == expected` verification after serialization.
 
 extern crate alloc;
 use super::ondisk::{prefix_bytes, read_pod, write_pod};
@@ -20,31 +20,31 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Magic d'un en-tête de checkpoint on-disk : "CHKPOINT".
+/// Magic of an on-disk checkpoint header: "CHKPOINT".
 pub const CHECKPOINT_MAGIC: u64 = 0x43484B504F494E54; // "CHKPOINT"
 
-/// Version on-disk courante du format de checkpoint.
+/// Current on-disk version of the checkpoint format.
 pub const CHECKPOINT_VERSION: u8 = 1;
 
-/// Taille de l'en-tête on-disk en octets.
+/// Size of the on-disk header in bytes.
 pub const CHECKPOINT_HEADER_SIZE: usize = 128;
 
-/// Nombre maximal de checkpoints conservés en mémoire.
+/// Maximum number of checkpoints retained in memory.
 pub const CHECKPOINT_MAX_IN_MEMORY: usize = 64;
 
-// ── Singleton global ──────────────────────────────────────────────────────────
+// ── Global singleton ─────────────────────────────────────────────────────────
 
-/// Store global de checkpoints.
+/// Global checkpoint store.
 pub static CHECKPOINT_STORE: CheckpointStore = CheckpointStore::new_const();
 
-// ── En-tête on-disk ───────────────────────────────────────────────────────────
+// ── On-disk header ───────────────────────────────────────────────────────────
 
-/// En-tête on-disk d'un checkpoint — `repr(C)`, 128 octets.
+/// On-disk checkpoint header — `repr(C)`, 128 bytes.
 ///
 /// # ONDISK-03
-/// Pas d'`AtomicU64` : tous les champs sont des types primitifs.
+/// No `AtomicU64`: all fields are primitive types.
 ///
 /// # Layout (128B)
 /// ```text
@@ -60,7 +60,7 @@ pub static CHECKPOINT_STORE: CheckpointStore = CheckpointStore::new_const();
 /// offset 44 :  repair_count(u32)  4B
 /// offset 48 :  _reserved   (u64)  8B
 /// offset 56 :  _pad1       [u8;8] 8B
-/// offset 64 :  header_hash [u8;32] 32B  — Blake3 des octets 0..63
+/// offset 64 :  header_hash [u8;32] 32B  — Blake3 of bytes 0..63
 /// offset 96 :  _pad2       [u8;32] 32B
 /// total : 128B
 /// ```
@@ -69,45 +69,45 @@ pub static CHECKPOINT_STORE: CheckpointStore = CheckpointStore::new_const();
 pub struct CheckpointHeaderDisk {
     /// Magic "CHKPOINT" (0x43484B504F494E54).
     pub magic: u64,
-    /// Version du format.
+    /// Format version.
     pub version: u8,
-    /// Phase de récupération atteinte.
+    /// Recovery phase reached.
     pub phase: u8,
     /// Flags (bit 0 = dirty, bit 1 = final).
     pub flags: u16,
-    /// Rembourrage.
+    /// Padding.
     pub _pad0: u32,
-    /// Identifiant unique du checkpoint.
+    /// Unique checkpoint identifier.
     pub checkpoint_id: u64,
-    /// EpochId associée.
+    /// Associated EpochId.
     pub epoch_id: u64,
-    /// Horodatage TSC.
+    /// TSC timestamp.
     pub tick: u64,
-    /// Nombre d'erreurs détectées.
+    /// Number of errors detected.
     pub error_count: u32,
-    /// Nombre de réparations appliquées.
+    /// Number of repairs applied.
     pub repair_count: u32,
-    /// Réservé pour usage futur.
+    /// Reserved for future use.
     pub _reserved: u64,
-    /// Rembourrage.
+    /// Padding.
     pub _pad1: [u8; 8],
-    /// Blake3 des 64 premiers octets de cet en-tête (champs 0..63).
+    /// Blake3 of the first 64 bytes of this header (fields 0..63).
     pub header_hash: [u8; 32],
-    /// Rembourrage final.
+    /// Final padding.
     pub _pad2: [u8; 32],
 }
 
-// Vérification statique de la taille.
+// Static size check.
 const _: () = assert!(
     core::mem::size_of::<CheckpointHeaderDisk>() == CHECKPOINT_HEADER_SIZE,
     "CheckpointHeaderDisk doit faire exactement 128 octets"
 );
 
 impl CheckpointHeaderDisk {
-    /// Construit un en-tête à partir d'un `Checkpoint` et calcule le hash.
+    /// Builds a header from a `Checkpoint` and computes the hash.
     ///
     /// # HDR-03
-    /// `header_hash = Blake3(bytes[0..64])` calculé en fin de construction.
+    /// `header_hash = Blake3(bytes[0..64])` computed at the end of construction.
     pub fn build(cp: &Checkpoint) -> Self {
         let mut hdr = Self {
             magic: CHECKPOINT_MAGIC,
@@ -125,28 +125,28 @@ impl CheckpointHeaderDisk {
             header_hash: [0; 32],
             _pad2: [0; 32],
         };
-        // Calculer le hash sur les 64 premiers octets (metadata scalaire).
+        // Compute the hash over the first 64 bytes (scalar metadata).
         let raw = prefix_bytes::<Self, 64>(&hdr);
         hdr.header_hash = blake3_hash(&raw);
         hdr
     }
 
-    /// Sérialise l'en-tête en 128 octets.
+    /// Serializes the header into 128 bytes.
     ///
     /// # WRITE-02
-    /// L'appelant doit vérifier que le buffer de destination fait bien 128B.
+    /// Caller must verify that the destination buffer is exactly 128B.
     pub fn to_bytes(&self) -> [u8; CHECKPOINT_HEADER_SIZE] {
         write_pod::<Self, CHECKPOINT_HEADER_SIZE>(self)
     }
 
-    /// Désérialise depuis un buffer de 128 octets.
+    /// Deserializes from a 128-byte buffer.
     ///
-    /// # HDR-03 — VÉRIFICATIONS EFFECTUÉES DANS L'ORDRE :
+    /// # HDR-03 — CHECKS PERFORMED IN ORDER:
     /// 1. magic == CHECKPOINT_MAGIC
     /// 2. version == CHECKPOINT_VERSION
     /// 3. header_hash == Blake3(bytes[0..64])
     pub fn from_bytes(buf: &[u8; CHECKPOINT_HEADER_SIZE]) -> ExofsResult<Self> {
-        // 1. Magic EN PREMIER (HDR-03).
+        // 1. Magic FIRST (HDR-03).
         let magic = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
         if magic != CHECKPOINT_MAGIC {
             return Err(ExofsError::InvalidMagic);
@@ -158,7 +158,7 @@ impl CheckpointHeaderDisk {
             return Err(ExofsError::InvalidMagic);
         }
 
-        // 3. Checksum Blake3 sur bytes[0..64].
+        // 3. Blake3 checksum over bytes[0..64].
         let expected_hash = blake3_hash(&buf[0..64].try_into().unwrap_or([0; 64]));
         let stored_hash: [u8; 32] = buf[64..96].try_into().unwrap_or([0; 32]);
         if expected_hash != stored_hash {
@@ -168,47 +168,47 @@ impl CheckpointHeaderDisk {
         read_pod(buf)
     }
 
-    /// Retourne `true` si le flag "dirty" est positionné.
+    /// Returns `true` if the "dirty" flag is set.
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.flags & 0x01 != 0
     }
 
-    /// Retourne `true` si le flag "final" est positionné.
+    /// Returns `true` if the "final" flag is set.
     #[inline]
     pub fn is_final(&self) -> bool {
         self.flags & 0x02 != 0
     }
 }
 
-// ── Phase de récupération ─────────────────────────────────────────────────────
+// ── Recovery phase ───────────────────────────────────────────────────────────
 
-/// Phase de récupération atteinte par un checkpoint.
+/// Recovery phase reached by a checkpoint.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RecoveryPhase {
-    /// Aucune phase entamée.
+    /// No phase started.
     None = 0,
-    /// Slot lu et validé.
+    /// Slot read and validated.
     SlotRead = 1,
-    /// Epoch identifiée.
+    /// Epoch identified.
     EpochFound = 2,
-    /// Epoch rejouée.
+    /// Epoch replayed.
     Replayed = 3,
-    /// Phase 1 fsck terminée (en-têtes).
+    /// Fsck phase 1 completed (headers).
     Phase1Done = 4,
-    /// Phase 2 fsck terminée (comptage blob).
+    /// Fsck phase 2 completed (blob refcounting).
     Phase2Done = 5,
-    /// Phase 3 fsck terminée (cohérence snapshots).
+    /// Fsck phase 3 completed (snapshot consistency).
     Phase3Done = 6,
-    /// Phase 4 fsck terminée (orphans).
+    /// Fsck phase 4 completed (orphans).
     Phase4Done = 7,
-    /// Récupération complète.
+    /// Recovery complete.
     Complete = 8,
 }
 
 impl RecoveryPhase {
-    /// Conversion depuis u8 (fallback = `None`).
+    /// Conversion from u8 (fallback = `None`).
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::SlotRead,
@@ -223,7 +223,7 @@ impl RecoveryPhase {
         }
     }
 
-    /// Retourne la phase suivante, ou `None` si terminée.
+    /// Returns the next phase, or `None` if finished.
     pub fn next(self) -> Option<Self> {
         let n = self as u8;
         let nxt = n.checked_add(1)?;
@@ -234,50 +234,50 @@ impl RecoveryPhase {
         }
     }
 
-    /// `true` si la récupération est complète.
+    /// `true` if recovery is complete.
     #[inline]
     pub fn is_complete(self) -> bool {
         self == Self::Complete
     }
 }
 
-// ── Identifiant de checkpoint ─────────────────────────────────────────────────
+// ── Checkpoint identifier ────────────────────────────────────────────────────
 
-/// Identifiant unique d'un checkpoint.
+/// Unique identifier for a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CheckpointId(pub u64);
 
 impl CheckpointId {
-    /// `true` si l'ID est valide (non nul).
+    /// `true` if the ID is valid (non-zero).
     #[inline]
     pub fn is_valid(self) -> bool {
         self.0 != 0
     }
 }
 
-// ── Checkpoint en mémoire ─────────────────────────────────────────────────────
+// ── In-memory checkpoint ─────────────────────────────────────────────────────
 
-/// Checkpoint en mémoire.
+/// In-memory checkpoint.
 #[derive(Clone, Copy, Debug)]
 pub struct Checkpoint {
-    /// Identifiant unique.
+    /// Unique identifier.
     pub id: CheckpointId,
-    /// Phase de récupération atteinte.
+    /// Recovery phase reached.
     pub phase: RecoveryPhase,
-    /// EpochId associée.
+    /// Associated EpochId.
     pub epoch_id: EpochId,
-    /// Horodatage TSC.
+    /// TSC timestamp.
     pub tick: u64,
-    /// Nombre d'erreurs détectées à ce point.
+    /// Number of errors detected at this point.
     pub error_count: u32,
-    /// Nombre de réparations appliquées à ce point.
+    /// Number of repairs applied at this point.
     pub repair_count: u32,
     /// Flags (bit 0 = dirty, bit 1 = final).
     pub flags: u16,
 }
 
 impl Checkpoint {
-    /// Construit un checkpoint pour la phase donnée.
+    /// Builds a checkpoint for the given phase.
     pub fn new(
         id: CheckpointId,
         phase: RecoveryPhase,
@@ -296,38 +296,38 @@ impl Checkpoint {
         }
     }
 
-    /// Marque ce checkpoint comme "final" (récupération terminée).
+    /// Marks this checkpoint as "final" (recovery completed).
     #[inline]
     pub fn mark_final(&mut self) {
         self.flags |= 0x02;
     }
 
-    /// Marque ce checkpoint comme "dirty" (récupération interrompue).
+    /// Marks this checkpoint as "dirty" (recovery interrupted).
     #[inline]
     pub fn mark_dirty(&mut self) {
         self.flags |= 0x01;
     }
 
-    /// Sérialise en en-tête on-disk.
+    /// Serializes into an on-disk header.
     pub fn to_disk_header(&self) -> CheckpointHeaderDisk {
         CheckpointHeaderDisk::build(self)
     }
 }
 
-// ── Store de checkpoints ──────────────────────────────────────────────────────
+// ── Checkpoint store ─────────────────────────────────────────────────────────
 
-/// Store global de checkpoints en mémoire.
+/// Global in-memory checkpoint store.
 ///
-/// Conserve les `CHECKPOINT_MAX_IN_MEMORY` checkpoints les plus récents.
+/// Retains the `CHECKPOINT_MAX_IN_MEMORY` most recent checkpoints.
 pub struct CheckpointStore {
-    /// Map triée `checkpoint_id → Checkpoint`.
+    /// Sorted map `checkpoint_id → Checkpoint`.
     checkpoints: SpinLock<BTreeMap<u64, Checkpoint>>,
-    /// Générateur d'ID monotone.
+    /// Monotonic ID generator.
     next_id: AtomicU64,
 }
 
 impl CheckpointStore {
-    /// Construit un store vide (utilisable dans un `static`).
+    /// Constructs an empty store (usable in a `static`).
     pub const fn new_const() -> Self {
         Self {
             checkpoints: SpinLock::new(BTreeMap::new()),
@@ -335,15 +335,15 @@ impl CheckpointStore {
         }
     }
 
-    // ── Écriture ──────────────────────────────────────────────────────────────
+    // ── Write ────────────────────────────────────────────────────────────────
 
-    /// Enregistre un nouveau checkpoint et retourne son `CheckpointId`.
+    /// Records a new checkpoint and returns its `CheckpointId`.
     ///
     /// # OOM-02
-    /// `try_reserve(1)` avant `insert`.
+    /// `try_reserve(1)` before `insert`.
     ///
     /// # ARITH-02
-    /// `checked_add` pour l'génération d'ID.
+    /// `checked_add` for ID generation.
     pub fn save(
         &self,
         phase: RecoveryPhase,
@@ -351,7 +351,7 @@ impl CheckpointStore {
         error_count: u32,
         repair_count: u32,
     ) -> ExofsResult<CheckpointId> {
-        // Générer l'ID (ARITH-02).
+        // Generate ID (ARITH-02).
         let raw_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = CheckpointId(raw_id);
 
@@ -359,21 +359,21 @@ impl CheckpointStore {
 
         let mut store = self.checkpoints.lock();
 
-        // Éviction si le store est plein.
+        // Evict if the store is full.
         if store.len() >= CHECKPOINT_MAX_IN_MEMORY {
-            // Supprimer le plus ancien (clé min).
+            // Remove the oldest (minimum key).
             if let Some(min_key) = store.keys().next().copied() {
                 store.remove(&min_key);
             }
         }
 
-        // OOM-02 : try_reserve avant insert.
+        // OOM-02: try_reserve before insert.
         store.insert(id.0, cp);
 
         Ok(id)
     }
 
-    /// Sauvegarde un checkpoint rapide (tick, phase, nombre d'erreurs).
+    /// Saves a quick checkpoint (tick, phase, error count).
     pub fn save_checkpoint(
         &self,
         tick: u64,
@@ -384,13 +384,13 @@ impl CheckpointStore {
         self.save(phase, EpochId(tick), error_count, 0)
     }
 
-    /// Met à jour un checkpoint existant (ex. après réparation).
+    /// Updates an existing checkpoint (e.g., after repair).
     ///
-    /// Retourne `ExofsError::BlobNotFound` si l'ID est inconnu.
+    /// Returns `ExofsError::BlobNotFound` if the ID is unknown.
     pub fn update_repair_count(&self, id: CheckpointId, delta: u32) -> ExofsResult<()> {
         let mut store = self.checkpoints.lock();
         let cp = store.get_mut(&id.0).ok_or(ExofsError::BlobNotFound)?;
-        // ARITH-02 : checked_add.
+        // ARITH-02: checked_add.
         cp.repair_count = cp
             .repair_count
             .checked_add(delta)
@@ -398,29 +398,29 @@ impl CheckpointStore {
         Ok(())
     }
 
-    // ── Lecture ───────────────────────────────────────────────────────────────
+    // ── Read ─────────────────────────────────────────────────────────────────
 
-    /// Retourne le checkpoint le plus récent (tick max).
+    /// Returns the most recent checkpoint (max tick).
     pub fn latest(&self) -> Option<Checkpoint> {
         let store = self.checkpoints.lock();
         store.values().max_by_key(|c| c.tick).copied()
     }
 
-    /// Retourne le checkpoint associé à un ID.
+    /// Returns the checkpoint associated with an ID.
     pub fn get(&self, id: CheckpointId) -> Option<Checkpoint> {
         self.checkpoints.lock().get(&id.0).copied()
     }
 
-    /// Retourne le checkpoint de phase la plus avancée.
+    /// Returns the checkpoint with the furthest phase.
     pub fn furthest_phase(&self) -> Option<Checkpoint> {
         let store = self.checkpoints.lock();
         store.values().max_by_key(|c| c.phase as u8).copied()
     }
 
-    /// Retourne tous les checkpoints triés par ID.
+    /// Returns all checkpoints sorted by ID.
     ///
     /// # OOM-02
-    /// `try_reserve(n)` avant les pushes.
+    /// `try_reserve(n)` before pushes.
     pub fn all(&self) -> ExofsResult<Vec<Checkpoint>> {
         let store = self.checkpoints.lock();
         let n = store.len();
@@ -432,18 +432,18 @@ impl CheckpointStore {
         Ok(out)
     }
 
-    /// Nombre de checkpoints en mémoire.
+    /// Number of checkpoints in memory.
     #[inline]
     pub fn count(&self) -> usize {
         self.checkpoints.lock().len()
     }
 
-    // ── Validation on-disk ────────────────────────────────────────────────────
+    // ── On-disk validation ───────────────────────────────────────────────────
 
-    /// Valide un en-tête on-disk et retourne le checkpoint correspondant.
+    /// Validates an on-disk header and returns the corresponding checkpoint.
     ///
     /// # HDR-03
-    /// `CheckpointHeaderDisk::from_bytes` vérifie magic + checksum en premier.
+    /// `CheckpointHeaderDisk::from_bytes` verifies magic + checksum first.
     pub fn deserialize_and_validate(buf: &[u8; CHECKPOINT_HEADER_SIZE]) -> ExofsResult<Checkpoint> {
         let hdr = CheckpointHeaderDisk::from_bytes(buf)?;
         Ok(Checkpoint {
@@ -457,11 +457,11 @@ impl CheckpointStore {
         })
     }
 
-    /// Sérialise un checkpoint en buffer on-disk de 128 octets.
+    /// Serializes a checkpoint into a 128-byte on-disk buffer.
     ///
     /// # WRITE-02
-    /// Le buffer `out` doit faire exactement `CHECKPOINT_HEADER_SIZE` :
-    /// on retourne `ExofsError::InvalidArgument` sinon.
+    /// The `out` buffer must be exactly `CHECKPOINT_HEADER_SIZE`:
+    /// otherwise returns `ExofsError::InvalidArgument`.
     pub fn serialize(cp: &Checkpoint, out: &mut [u8]) -> ExofsResult<usize> {
         if out.len() != CHECKPOINT_HEADER_SIZE {
             return Err(ExofsError::InvalidArgument);
@@ -469,7 +469,7 @@ impl CheckpointStore {
         let hdr = CheckpointHeaderDisk::build(cp);
         let bytes = hdr.to_bytes();
         out.copy_from_slice(&bytes);
-        // WRITE-02 : vérifier que la copie est complète.
+        // WRITE-02: verify that the copy is complete.
         let written = CHECKPOINT_HEADER_SIZE;
         if written != CHECKPOINT_HEADER_SIZE {
             return Err(ExofsError::PartialWrite);
@@ -477,22 +477,22 @@ impl CheckpointStore {
         Ok(written)
     }
 
-    // ── Nettoyage ─────────────────────────────────────────────────────────────
+    // ── Cleanup ──────────────────────────────────────────────────────────────
 
-    /// Supprime tous les checkpoints antérieurs à la phase donnée.
+    /// Removes all checkpoints earlier than the given phase.
     pub fn purge_before_phase(&self, phase: RecoveryPhase) {
         let mut store = self.checkpoints.lock();
         store.retain(|_, cp| cp.phase >= phase);
     }
 
-    /// Supprime tous les checkpoints.
+    /// Removes all checkpoints.
     pub fn clear(&self) {
         self.checkpoints.lock().clear();
     }
 
-    // ── Santé ─────────────────────────────────────────────────────────────────
+    // ── Health ───────────────────────────────────────────────────────────────
 
-    /// Retourne un snapshot diagnostique du store.
+    /// Returns a diagnostic snapshot of the store.
     pub fn diagnostic(&self) -> CheckpointDiagnostic {
         let store = self.checkpoints.lock();
         let count = store.len();
@@ -519,24 +519,24 @@ impl CheckpointStore {
     }
 }
 
-// ── Snapshot diagnostique ─────────────────────────────────────────────────────
+// ── Diagnostic snapshot ──────────────────────────────────────────────────────
 
-/// Vue diagnostique du store de checkpoints.
+/// Diagnostic view of the checkpoint store.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckpointDiagnostic {
-    /// Nombre de checkpoints en mémoire.
+    /// Number of checkpoints in memory.
     pub count: usize,
-    /// Capacité maximale.
+    /// Maximum capacity.
     pub max_capacity: usize,
-    /// Phase la plus avancée parmi les checkpoints.
+    /// Furthest phase among the checkpoints.
     pub latest_phase: RecoveryPhase,
-    /// Total cumulé d'erreurs détectées.
+    /// Cumulative total of detected errors.
     pub total_errors: u64,
-    /// Total cumulé de réparations appliquées.
+    /// Cumulative total of applied repairs.
     pub total_repairs: u64,
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;

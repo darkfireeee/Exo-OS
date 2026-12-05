@@ -1,7 +1,7 @@
 //! epoch_commit.rs — SYS_EXOFS_EPOCH_COMMIT (518)
 //!
-//! Valide une epoch ExoFS : scelle le journal, avance le compteur,
-//! invalide les entrées obsolètes du cache.
+//! Commits an ExoFS epoch: seals the journal, advances the counter,
+//! invalidates stale cache entries.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
 use super::validation::{
@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const EPOCH_MAGIC: u32 = 0x45_50_4F_43; // "EPOC"
@@ -32,7 +32,7 @@ pub const EPOCH_MAX_ENTRIES: usize = 1024;
 pub const EPOCH_JOURNAL_KEY: &[u8] = b"EPOCH_JOURNAL";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// État global de l'epoch courante
+// Global state of the current epoch
 // ─────────────────────────────────────────────────────────────────────────────
 
 static CURRENT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -42,18 +42,18 @@ static LAST_COMMITTED_SLOT: AtomicU64 = AtomicU64::new(0);
 const STATE_IDLE: u32 = 0;
 const STATE_IN_PROGRESS: u32 = 1;
 
-/// Retourne l'epoch courante.
+/// Returns the current epoch.
 pub fn current_epoch() -> u64 {
     CURRENT_EPOCH.load(Ordering::Acquire)
 }
 
-/// Restaure l'epoch courante depuis le recovery ou un superblock validé.
+/// Restores the current epoch from recovery or a validated superblock.
 pub fn set_current_epoch(epoch: u64) {
     let normalized = if epoch == 0 { 1 } else { epoch };
     CURRENT_EPOCH.store(normalized, Ordering::Release);
 }
 
-/// Retourne vrai si un commit est en cours.
+/// Returns true if a commit is in progress.
 pub fn commit_in_progress() -> bool {
     COMMIT_STATE.load(Ordering::Relaxed) == STATE_IN_PROGRESS
 }
@@ -71,7 +71,7 @@ pub mod epoch_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structures
+// Structs
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -99,7 +99,7 @@ pub struct EpochCommitResult {
 
 const _: () = assert!(core::mem::size_of::<EpochCommitResult>() == 40);
 
-/// En-tête du journal d'epoch (40 octets).
+/// Epoch journal header (40 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EpochJournalHeader {
@@ -115,7 +115,7 @@ pub struct EpochJournalHeader {
 
 const _: () = assert!(core::mem::size_of::<EpochJournalHeader>() == EPOCH_HDR_SIZE);
 
-/// Entrée de journal (40 octets) : blob scellé.
+/// Journal entry (40 bytes): sealed blob.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EpochJournalEntry {
@@ -126,10 +126,10 @@ pub struct EpochJournalEntry {
 const EPOCH_ENTRY_SIZE: usize = core::mem::size_of::<EpochJournalEntry>();
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Journal d'epoch
+// Epoch journal
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Dérive la clé du blob journal pour une epoch donnée.
+/// Derives the journal blob key for a given epoch.
 fn journal_blob_id(epoch_id: u64) -> BlobId {
     let mut buf = [0u8; 21];
     let ep = epoch_id.to_le_bytes();
@@ -154,8 +154,8 @@ fn journal_blob_id(epoch_id: u64) -> BlobId {
     BlobId::from_bytes_blake3(&buf)
 }
 
-/// Calcule un checksum simple (XOR des tailles + epoch).
-/// ARITH-02 : wrapping_add.
+/// Computes a simple checksum (XOR of sizes + epoch).
+/// ARITH-02: wrapping_add.
 fn compute_checksum(entries: &[EpochJournalEntry], epoch_id: u64) -> u64 {
     let mut cs = epoch_id;
     let mut i = 0usize;
@@ -166,7 +166,7 @@ fn compute_checksum(entries: &[EpochJournalEntry], epoch_id: u64) -> u64 {
     cs
 }
 
-/// Charge le journal d'une epoch depuis le cache.
+/// Loads an epoch journal from the cache.
 /// OOM-02 / RECUR-01.
 fn load_journal(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
     let jid = journal_blob_id(epoch_id);
@@ -197,7 +197,7 @@ fn load_journal(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
     Ok(out)
 }
 
-/// Sérialise et sauvegarde le journal.
+/// Serializes and saves the journal.
 /// OOM-02 / RECUR-01.
 fn save_journal(epoch_id: u64, entries: &[EpochJournalEntry], flags: u8) -> ExofsResult<BlobId> {
     let n = entries.len().min(EPOCH_MAX_ENTRIES);
@@ -259,10 +259,10 @@ fn save_journal(epoch_id: u64, entries: &[EpochJournalEntry], flags: u8) -> Exof
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique de commit
+// Commit logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Collecte tous les blobs appartenant à l'epoch `epoch_id`.
+/// Collects all blobs belonging to epoch `epoch_id`.
 /// OOM-02 / RECUR-01.
 fn collect_epoch_blobs(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
     let all = BLOB_CACHE.dirty_ids();
@@ -292,7 +292,7 @@ fn collect_epoch_blobs(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
     Ok(out)
 }
 
-/// Invalide les blobs marqués dirty après commit.
+/// Invalidates blobs marked dirty after commit.
 fn flush_dirty_blobs(entries: &[EpochJournalEntry]) -> ExofsResult<()> {
     let mut wrote_any = false;
     let mut i = 0usize;
@@ -458,12 +458,12 @@ fn commit_durable_epoch_if_disk(
     if !virtio_adapter::has_global_disk() || flags & epoch_flags::NO_ADVANCE != 0 {
         return Ok(None);
     }
-    // FIX-EXOFS-ROB-1 (AUDIT-EXOFS §3) : EPOCH-02 — un commit durable sans hook
-    // de flush NVMe enregistré exécuterait ses 3 barrières en no-op (fausse
-    // durabilité, corruption certaine au prochain crash). Un disque est présent
-    // (has_global_disk) mais le block layer n'a pas enregistré son flush : on
-    // refuse le commit au lieu de prétendre l'avoir durabilisé. Le chemin
-    // dev-sans-disque est déjà court-circuité ci-dessus (has_global_disk()==false).
+    // FIX-EXOFS-ROB-1 (AUDIT-EXOFS §3): EPOCH-02 — a durable commit without a
+    // registered NVMe flush hook would execute its 3 barriers as no-ops (false
+    // durability, certain corruption on the next crash). A disk is present
+    // (has_global_disk) but the block layer has not registered its flush: we
+    // reject the commit instead of pretending it was made durable. The
+    // dev-without-disk path is already short-circuited above (has_global_disk()==false).
     if !crate::fs::exofs::epoch::epoch_barriers::is_nvme_flush_registered() {
         return Err(ExofsError::NvmeFlushFailed);
     }
@@ -498,7 +498,7 @@ fn commit_durable_epoch_if_disk(
     Ok(Some(result.epoch_id.0))
 }
 
-/// Exécute le commit d'une epoch.
+/// Executes the commit of an epoch.
 fn do_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult> {
     if args.flags & !epoch_flags::VALID_MASK != 0 {
         return Err(ExofsError::InvalidArgument);
@@ -587,33 +587,33 @@ fn do_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// API interne — utilisée par exofs_shutdown() (pas de validation userspace)
+// Internal API — used by exofs_shutdown() (no userspace validation)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Commit synchrone de l'epoch courante venant du kernel (shutdown path).
+/// Synchronous commit of the current epoch from the kernel (shutdown path).
 ///
-/// Évite le copy_from_user / write_user_buf — appelé directement depuis
-/// `exofs_shutdown()` sans frame syscall.
+/// Skips copy_from_user / write_user_buf — called directly from
+/// `exofs_shutdown()` without a syscall frame.
 pub fn do_shutdown_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult> {
     do_commit(args)
 }
 
-/// Commit kernel-internal de l'epoch courante (chemin chaud writeback/fsync/sync).
+/// Kernel-internal commit of the current epoch (writeback/fsync/sync hot path).
 ///
-/// FIX-EXOFS-CORE-1 (AUDIT-EXOFS §2) : `commit_epoch` n'était déclenché qu'au
-/// démontage ⇒ les écritures atteignaient le disque en blobs bruts isolés, sans
-/// EpochRecord pour les valider/annuler (pas d'atomicité, recovery sans objet).
-/// Ce point d'entrée déclenche le commit transactionnel complet (flush des blobs
-/// dirty → journal → EpochRoot → EpochRecord + 3 barrières NVMe) via le même
-/// `do_commit` que le shutdown, sur le chemin chaud.
+/// FIX-EXOFS-CORE-1 (AUDIT-EXOFS §2): `commit_epoch` was only triggered on
+/// unmount ⇒ writes reached disk as isolated raw blobs, without an
+/// EpochRecord to validate/roll them back (no atomicity, recovery pointless).
+/// This entry point triggers the full transactional commit (flush dirty
+/// blobs -> journal -> EpochRoot -> EpochRecord + 3 NVMe barriers) via the
+/// same `do_commit` as shutdown, on the hot path.
 ///
-/// `CommitInProgress` est renvoyé si un commit concourant est déjà en cours :
-/// l'appelant (writeback périodique / sync) peut l'ignorer, le travail sera fait.
+/// `CommitInProgress` is returned if a concurrent commit is already running:
+/// the caller (periodic writeback / sync) can ignore it, the work will be done.
 pub fn commit_current_epoch() -> ExofsResult<EpochCommitResult> {
     let args = EpochCommitArgs {
-        flags: 0, // commit normal de l'epoch courante (pas de FORCE)
+        flags: 0, // normal commit of the current epoch (no FORCE)
         _pad: 0,
-        epoch_id: 0, // 0 = epoch courante
+        epoch_id: 0, // 0 = current epoch
         checksum: 0,
         hints: 0,
     };
@@ -635,13 +635,13 @@ pub fn sys_exofs_epoch_commit(
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args = match unsafe { copy_struct_from_user::<EpochCommitArgs>(args_ptr) } {
         Ok(a) => a,
         Err(_) => return EFAULT,
     };
-    // FIX-SEC-T0.4 : commit d'epoch = op FS globale → cap EPOCH_COMMIT sur l'objet
-    // racine FS (cap admin d'init, héritée par les serveurs).
+    // FIX-SEC-T0.4: epoch commit = global FS op -> EPOCH_COMMIT cap on the FS
+    // root object (init admin cap, inherited by servers).
     let _ = cap_rights;
     if let Err(e) = super::captable::check_root(CapabilityType::ExoFsEpochCommit) {
         return e;
@@ -659,21 +659,21 @@ pub fn sys_exofs_epoch_commit(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires
+// Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne le journal scellé d'une epoch antérieure (lecture seule).
+/// Returns the sealed journal of a previous epoch (read-only).
 pub fn read_sealed_journal(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
     load_journal(epoch_id)
 }
 
-/// Compte les blobs scellés dans une epoch.
+/// Counts the sealed blobs in an epoch.
 pub fn sealed_blob_count(epoch_id: u64) -> ExofsResult<usize> {
     let entries = load_journal(epoch_id)?;
     Ok(entries.len())
 }
 
-/// Retourne les octets totaux scellés dans une epoch.
+/// Returns the total sealed bytes in an epoch.
 pub fn sealed_bytes(epoch_id: u64) -> ExofsResult<u64> {
     let entries = load_journal(epoch_id)?;
     let mut total = 0u64;
@@ -685,25 +685,25 @@ pub fn sealed_bytes(epoch_id: u64) -> ExofsResult<u64> {
     Ok(total)
 }
 
-/// Force l'avance de l'epoch sans commit complet (unsafe admin).
+/// Forces advancing the epoch without a full commit (unsafe admin).
 pub fn force_advance_epoch() -> u64 {
     let cur = CURRENT_EPOCH.fetch_add(1, Ordering::Release);
     cur.wrapping_add(1)
 }
 
-/// Réinitialise l'epoch à 1 (utile en test).
+/// Resets the epoch to 1 (useful in tests).
 pub fn reset_epoch_counter() {
     CURRENT_EPOCH.store(1, Ordering::Release);
     COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
     LAST_COMMITTED_SLOT.store(0, Ordering::Release);
 }
 
-/// Retourne vrai si le journal d'une epoch est présent dans le cache.
+/// Returns true if an epoch journal is present in the cache.
 pub fn epoch_journal_exists(epoch_id: u64) -> bool {
     BLOB_CACHE.get(&journal_blob_id(epoch_id)).is_some()
 }
 
-/// Retourne le checksum enregistré dans le journal d'une epoch.
+/// Returns the checksum recorded in an epoch journal.
 pub fn sealed_checksum(epoch_id: u64) -> ExofsResult<u64> {
     let jid = journal_blob_id(epoch_id);
     let data = BLOB_CACHE.get(&jid).ok_or(ExofsError::BlobNotFound)?;
@@ -715,7 +715,7 @@ pub fn sealed_checksum(epoch_id: u64) -> ExofsResult<u64> {
     ]))
 }
 
-/// Vérifie la cohérence du journal d'une epoch (magic + checksum recalculé).
+/// Verifies the consistency of an epoch journal (magic + recomputed checksum).
 pub fn verify_epoch_journal(epoch_id: u64) -> ExofsResult<bool> {
     let jid = journal_blob_id(epoch_id);
     let data = BLOB_CACHE.get(&jid).ok_or(ExofsError::BlobNotFound)?;

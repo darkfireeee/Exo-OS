@@ -71,7 +71,7 @@ impl core::fmt::Display for AesGcmError {
 // AES S-Box (for AES-NI path key expansion)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// S-Box AES standard (FIPS 197).
+/// Standard AES S-Box (FIPS 197).
 const AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
@@ -148,7 +148,7 @@ fn aes256_expand_key(key: &[u8; 32]) -> Aes256RoundKeys {
         w[i] = w[i - 8] ^ temp;
     }
 
-    // Convertir les mots en round keys
+    // Convert words into round keys
     let mut keys = [[0u8; 16]; 15];
     for i in 0..15 {
         for j in 0..4 {
@@ -245,7 +245,7 @@ fn aes_mix_columns(state: &mut [u8; 16]) {
     }
 }
 
-/// Chiffre un bloc 16 octets via le chemin software pure-Rust.
+/// Encrypts a 16-byte block via the pure-Rust software path.
 fn aes256_encrypt_block_sw(round_keys: &Aes256RoundKeys, block: &mut [u8; 16]) {
     aes_add_round_key(block, &round_keys.keys[0]);
     for round in 1..14 {
@@ -563,7 +563,7 @@ pub fn aes_gcm_open(
 // GCM Tag Computation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule le tag GCM selon NIST SP 800-38D §7.1.
+/// Computes the GCM tag according to NIST SP 800-38D §7.1.
 ///
 /// Tag = GHASH(H, A || C || len(A) || len(C)) ⊕ AES_K(J0)
 fn compute_gcm_tag(
@@ -577,7 +577,7 @@ fn compute_gcm_tag(
     ghash_update(&mut y, h, aad);
     ghash_update(&mut y, h, ciphertext);
 
-    // Traiter le bloc de longueurs : len(A) en bits (64-bit BE) || len(C) en bits (64-bit BE)
+    // Process the length block: len(A) in bits (64-bit BE) || len(C) in bits (64-bit BE)
     let mut len_block = [0u8; BLOCK_SIZE];
     let aad_bits = (aad.len() as u64) * 8;
     let ct_bits = (ciphertext.len() as u64) * 8;
@@ -589,7 +589,7 @@ fn compute_gcm_tag(
     y[1] ^= x[1];
     y = gf128_mul(y, h);
 
-    // Convertir Y en bytes
+    // Convert Y into bytes
     let ghash_result = gf_to_bytes(y);
 
     // Tag = GHASH_result ⊕ AES_K(J0)

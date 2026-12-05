@@ -1,7 +1,7 @@
-//! # fs/exofs/syscall/object_fd/flags.rs — Drapeaux d'ouverture de descripteur d'objet
+//! # fs/exofs/syscall/object_fd/flags.rs — Object descriptor open flags
 //!
-//! Définit les constantes POSIX-compatibles pour `open` (O_RDONLY, O_WRONLY, O_RDWR, etc.)
-//! et les méthodes d'analyse et de validation.
+//! Defines POSIX-compatible constants for `open` (O_RDONLY, O_WRONLY, O_RDWR, etc.)
+//! along with parsing and validation methods.
 
 pub const O_RDONLY: u32 = 0x0000;
 pub const O_WRONLY: u32 = 0x0001;
@@ -23,24 +23,24 @@ pub const O_SYNC: u32 = 0x0010_1000;
 pub const O_PATH: u32 = 0x0020_0000;
 pub const O_TMPFILE: u32 = 0x0040_0000;
 
-/// Masque des drapeaux valides reconnus par ExoFS (aligné sur Linux / POSIX)
+/// Mask of valid flags recognized by ExoFS (aligned with Linux / POSIX).
 pub const VALID_FLAGS: u32 = 0x007F_FFFF;
 
-/// Retourne true si les flags autorisent la lecture.
+/// Returns true if the flags allow reading.
 #[inline]
 pub fn can_read(flags: u32) -> bool {
     let rw = flags & 0x0003;
     rw == O_RDONLY || rw == O_RDWR
 }
 
-/// Retourne true si les flags autorisent l'écriture.
+/// Returns true if the flags allow writing.
 #[inline]
 pub fn can_write(flags: u32) -> bool {
     let rw = flags & 0x0003;
     rw == O_WRONLY || rw == O_RDWR
 }
 
-/// Valide les flags d'ouverture (seuls les bits connus sont acceptés).
+/// Validates open flags (only known bits are accepted).
 #[inline]
 pub fn validate(flags: u32) -> bool {
     flags & !VALID_FLAGS == 0

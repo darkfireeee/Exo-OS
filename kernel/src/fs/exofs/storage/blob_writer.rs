@@ -1,13 +1,13 @@
-//! blob_writer.rs — Pipeline complet d'écriture de blobs ExoFS
+//! blob_writer.rs — Complete ExoFS blob writing pipeline
 //!
-//! Pipeline : raw_data → BlobId(Blake3) → dédup → compression → chiffrement(XChaCha20) → checksum → disque
+//! Pipeline: raw_data -> BlobId(Blake3) -> dedup -> compression -> encryption(XChaCha20) -> checksum -> disk
 //!
-//! Règles spec :
-//!   HASH-02 : BlobId calculé sur données RAW, AVANT toute compression
-//!   WRITE-02 : vérification bytes_written == expected après chaque écriture
-//!   HDR-03   : en-tête BlobHeader avec magic + checksum AVANT payload
-//!   OOM-02   : try_reserve(1) avant chaque Vec::push
-//!   ARITH-02 : checked_add/mul pour toute arithmétique
+//! Spec rules:
+//!   HASH-02  : BlobId computed on RAW data, BEFORE any compression
+//!   WRITE-02 : verify bytes_written == expected after each write
+//!   HDR-03   : BlobHeader header with magic + checksum BEFORE payload
+//!   OOM-02   : try_reserve(1) before every Vec::push
+//!   ARITH-02 : checked_add/mul for all arithmetic
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -25,56 +25,56 @@ use crate::fs::exofs::storage::layout::{align_up, BLOCK_SIZE};
 use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 
 // ─────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────
 
-/// Magic number de l'en-tête blob sur disque : "EXBL"
+/// On-disk blob header magic number: "EXBL"
 pub const BLOB_HEADER_MAGIC: u32 = 0x4558_424C;
 
-/// Taille fixe de l'en-tête blob : 64 octets (aligné sur 8B)
+/// Fixed size of the blob header: 64 bytes (8-byte aligned)
 pub const BLOB_HEADER_SIZE: usize = 64;
 
-/// Version courante du format
+/// Current format version
 pub const BLOB_FORMAT_VERSION: u8 = 1;
 
-/// Taille minimale pour déclencher la compression
+/// Minimum size to trigger compression
 const COMPRESS_MIN_BYTES: usize = 256;
 
-/// Taille maximale d'un blob (512 MiB)
+/// Maximum size of a blob (512 MiB)
 pub const BLOB_MAX_SIZE: usize = 512 * 1024 * 1024;
 
-/// Flag header : payload chiffré.
+/// Header flag: encrypted payload.
 const BLOB_FLAG_ENCRYPTED: u8 = 0b0000_0100;
 
 // ─────────────────────────────────────────────────────────────
-// Structures disque (repr C, pas d'AtomicXxx — ONDISK-03)
+// On-disk structures (repr C, no AtomicXxx — ONDISK-03)
 // ─────────────────────────────────────────────────────────────
 
-/// En-tête blob stocké sur disque (BLOB_HEADER_SIZE = 64B)
+/// Blob header stored on disk (BLOB_HEADER_SIZE = 64B)
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlobHeaderDisk {
     /// Magic "EXBL"
     pub magic: u32,
-    /// Version format
+    /// Format version
     pub version: u8,
-    /// Algorithme de compression (0=None, 1=Lz4, 2=Zstd)
+    /// Compression algorithm (0=None, 1=Lz4, 2=Zstd)
     pub compression_algo: u8,
-    /// Flags (bit0 = dédup_hit, bit1 = checksum présent)
+    /// Flags (bit0 = dedup_hit, bit1 = checksum present)
     pub flags: u8,
-    /// Réservé
+    /// Reserved
     pub _reserved0: u8,
-    /// Taille originale (avant compression)
+    /// Original size (before compression)
     pub original_size: u32,
-    /// Taille stockée (après compression)
+    /// Stored size (after compression)
     pub stored_size: u32,
-    /// Époque de création
+    /// Creation epoch
     pub epoch: u64,
-    /// BlobId (Blake3 sur données RAW — HASH-02)
+    /// BlobId (Blake3 over RAW data — HASH-02)
     pub blob_id: [u8; 32],
-    /// Checksum de CET en-tête (Blake3 sur les 56 premiers octets)
+    /// Checksum of THIS header (Blake3 over the first 56 bytes)
     pub header_checksum: [u8; 4],
-    /// Réservé pour garder un format disque déterministe sur 64 octets.
+    /// Reserved to keep a deterministic 64-byte on-disk format.
     pub _reserved1: [u8; 4],
 }
 
@@ -84,24 +84,24 @@ const _: () = assert!(
 );
 
 impl BlobHeaderDisk {
-    /// Vérifie le checksum d'en-tête (HDR-03)
+    /// Verifies the header checksum (HDR-03)
     pub fn verify_header_checksum(&self) -> bool {
         let raw = self.as_bytes();
         let mut raw60 = [0u8; 60];
         raw60.copy_from_slice(&raw[..60]);
         raw60[56..60].fill(0);
-        // Checksum = 4 premiers octets du Blake3 sur les 60 premiers bytes
+        // Checksum = first 4 bytes of Blake3 over the first 60 bytes
         let h = crate::fs::exofs::core::blob_id::blake3_hash(&raw60);
         self.header_checksum == [h[0], h[1], h[2], h[3]]
     }
 
-    /// Construit le checksum d'en-tête
+    /// Computes the header checksum
     pub fn compute_header_checksum(raw60: &[u8; 60]) -> [u8; 4] {
         let h = crate::fs::exofs::core::blob_id::blake3_hash(raw60);
         [h[0], h[1], h[2], h[3]]
     }
 
-    /// Sérialise l'en-tête dans sa forme disque canonique.
+    /// Serializes the header into its canonical on-disk representation.
     fn as_bytes(&self) -> [u8; BLOB_HEADER_SIZE] {
         let mut raw = [0u8; BLOB_HEADER_SIZE];
         raw[0..4].copy_from_slice(&self.magic.to_le_bytes());
@@ -118,7 +118,7 @@ impl BlobHeaderDisk {
         raw
     }
 
-    /// Désérialise un en-tête blob depuis sa représentation disque.
+    /// Deserializes a blob header from its on-disk representation.
     pub fn from_bytes(raw: &[u8]) -> ExofsResult<Self> {
         if raw.len() < BLOB_HEADER_SIZE {
             return Err(ExofsError::InvalidSize);
@@ -164,21 +164,21 @@ impl BlobHeaderDisk {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Configuration du writer
+// Writer configuration
 // ─────────────────────────────────────────────────────────────
 
-/// Configuration pour écriture d'un blob
+/// Configuration for writing a blob
 #[derive(Clone)]
 pub struct BlobWriterConfig {
-    /// Algorithme de compression forcé (None = auto-detect)
+    /// Forced compression algorithm (None = auto-detect)
     pub forced_algo: Option<CompressionType>,
-    /// Indice de contenu pour l'auto-détection
+    /// Content hint for auto-detection
     pub hint: ContentHint,
-    /// Activer la déduplication
+    /// Enable deduplication
     pub dedup_enabled: bool,
-    /// Vérifier l'intégrité après écriture (read-back)
+    /// Verify integrity after write (read-back)
     pub verify_after_write: bool,
-    /// Époque courante
+    /// Current epoch
     pub epoch: EpochId,
 }
 
@@ -224,34 +224,34 @@ impl BlobWriterConfig {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Résultat d'écriture
+// Write result
 // ─────────────────────────────────────────────────────────────
 
-/// Résultat d'une écriture de blob
+/// Result of a blob write
 #[derive(Debug, Clone)]
 pub struct BlobWriteResult {
-    /// Identifiant calculé sur données RAW (HASH-02)
+    /// Identifier computed over RAW data (HASH-02)
     pub blob_id: BlobId,
-    /// Offset disque où le blob est stocké
+    /// Disk offset where the blob is stored
     pub offset: DiskOffset,
-    /// Taille totale occupée sur disque (header + payload)
+    /// Total size occupied on disk (header + payload)
     pub disk_size: u64,
-    /// Taille originale (avant compression)
+    /// Original size (before compression)
     pub original_size: u64,
-    /// Taille stockée (après compression)
+    /// Stored size (after compression)
     pub stored_size: u64,
-    /// Algorithme de compression effectivement utilisé
+    /// Compression algorithm actually used
     pub algo: CompressionType,
-    /// Vrai si un blob identique existait déjà (dédup)
+    /// True if an identical blob already existed (dedup)
     pub dedup_hit: bool,
-    /// Époque d'écriture
+    /// Write epoch
     pub epoch: EpochId,
-    /// Nombre de blocs physiques occupés
+    /// Number of physical blocks occupied
     pub blocks_used: u64,
 }
 
 impl BlobWriteResult {
-    /// Ratio de compression (0.0 = pas de compression, 1.0 = tout compressé)
+    /// Compression ratio (0.0 = no compression, 1.0 = fully compressed)
     pub fn compression_ratio(&self) -> f32 {
         if self.original_size == 0 {
             return 0.0;
@@ -259,7 +259,7 @@ impl BlobWriteResult {
         1.0 - (self.stored_size as f32 / self.original_size as f32)
     }
 
-    /// Efficacité de stockage en pourcentage
+    /// Storage efficiency percentage
     pub fn storage_efficiency_pct(&self) -> u64 {
         if self.original_size == 0 {
             return 0;
@@ -270,10 +270,10 @@ impl BlobWriteResult {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Contexte d'écriture interne
+// Internal write context
 // ─────────────────────────────────────────────────────────────
 
-/// Contexte intermédiaire après compression
+/// Intermediate context after compression
 struct WriteContext {
     #[allow(dead_code)]
     blob_id: BlobId,
@@ -285,10 +285,10 @@ struct WriteContext {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Statistiques globales du writer
+// Global writer statistics
 // ─────────────────────────────────────────────────────────────
 
-/// Compteurs internes du BlobWriter (thread-safe)
+/// Internal counters for BlobWriter (thread-safe)
 pub struct BlobWriterStats {
     pub total_writes: AtomicU64,
     pub total_bytes_raw: AtomicU64,
@@ -299,7 +299,7 @@ pub struct BlobWriterStats {
     pub header_writes: AtomicU64,
 }
 
-/// Instance globale
+/// Global instance
 pub static BLOB_WRITER_STATS: BlobWriterStats = BlobWriterStats {
     total_writes: AtomicU64::new(0),
     total_bytes_raw: AtomicU64::new(0),
@@ -336,35 +336,35 @@ pub struct BlobWriterStatsSnapshot {
 }
 
 // ─────────────────────────────────────────────────────────────
-// BlobWriter principal
+// Main BlobWriter
 // ─────────────────────────────────────────────────────────────
 
-/// Writer de blobs ExoFS — pipeline complet
+/// ExoFS blob writer — complete pipeline
 ///
-/// Utilisation :
+/// Usage:
 /// ```no_run
 /// let result = BlobWriter::write_blob(data, &config, alloc_fn, write_fn)?;
 /// ```
 pub struct BlobWriter;
 
 impl BlobWriter {
-    /// Point d'entrée principal : écrit un blob complet sur disque.
+    /// Main entry point: writes a complete blob to disk.
     ///
-    /// Pipeline (dans l'ordre) :
-    /// 1. Validation des entrées
-    /// 2. Calcul BlobId sur données RAW (HASH-02)
-    /// 3. Vérification déduplication  
-    /// 4. Sélection et application de la compression
-    /// 5. Construction et écriture de l'en-tête (HDR-03)
-    /// 6. Écriture du payload compressé (WRITE-02)
-    /// 7. Mise à jour des statistiques
+    /// Pipeline (in order):
+    /// 1. Input validation
+    /// 2. BlobId computation on RAW data (HASH-02)
+    /// 3. Deduplication check
+    /// 4. Compression selection and application
+    /// 5. Header construction and write (HDR-03)
+    /// 6. Compressed payload write (WRITE-02)
+    /// 7. Statistics update
     ///
-    /// # Paramètres
-    /// - `data` : données brutes du blob
-    /// - `config` : configuration d'écriture
-    /// - `alloc_fn` : function d'allocation → (`offset`, `size_in_blocks`)
-    /// - `write_fn` : function d'écriture physique → `bytes_written`
-    /// - `dedup_check` : vérifie si BlobId déjà présent → Option<DiskOffset>
+    /// # Parameters
+    /// - `data`: raw blob data
+    /// - `config`: write configuration
+    /// - `alloc_fn`: allocation function -> (`offset`, `size_in_blocks`)
+    /// - `write_fn`: physical write function -> `bytes_written`
+    /// - `dedup_check`: checks whether BlobId is already present -> Option<DiskOffset>
     pub fn write_blob<AllocFn, WriteFn, DedupFn>(
         data: &[u8],
         config: &BlobWriterConfig,
@@ -387,10 +387,10 @@ impl BlobWriter {
             return Err(ExofsError::InvalidSize);
         }
 
-        // ── 2. BlobId sur données RAW — HASH-02 ───────────────────────
+        // ── 2. BlobId over RAW data — HASH-02 ─────────────────────────
         let blob_id = compute_blob_id(data);
 
-        // ── 3. Déduplication ──────────────────────────────────────────
+        // ── 3. Deduplication ──────────────────────────────────────────
         if config.dedup_enabled {
             if let Some(existing_offset) = dedup_check(&blob_id) {
                 BLOB_WRITER_STATS.dedup_hits.fetch_add(1, Ordering::Relaxed);
@@ -418,10 +418,10 @@ impl BlobWriter {
         // ── 4. Compression ────────────────────────────────────────────
         let ctx = Self::compress_data(data, config)?;
 
-        // ── 5 + 6. Allocation + écriture ──────────────────────────────
+        // ── 5 + 6. Allocation + write ─────────────────────────────────
         let result = Self::write_to_disk(ctx, blob_id, config, alloc_fn, write_fn)?;
 
-        // ── 7. Statistiques ───────────────────────────────────────────
+        // ── 7. Statistics ─────────────────────────────────────────────
         BLOB_WRITER_STATS
             .total_writes
             .fetch_add(1, Ordering::Relaxed);
@@ -437,14 +437,14 @@ impl BlobWriter {
         Ok(result)
     }
 
-    // ── Étape compression ───────────────────────────────────────────────
+    // ── Compression step ────────────────────────────────────────────────
 
     fn compress_data(data: &[u8], config: &BlobWriterConfig) -> ExofsResult<WriteContext> {
-        // Calcul BlobId AVANT compression (HASH-02)
+        // Compute BlobId BEFORE compression (HASH-02)
         let blob_id = compute_blob_id(data);
         let original_size = data.len() as u32;
 
-        // Sélection de l'algorithme
+        // Algorithm selection
         let algo = if let Some(forced) = config.forced_algo {
             forced
         } else if data.len() < COMPRESS_MIN_BYTES {
@@ -454,7 +454,7 @@ impl BlobWriter {
         };
 
         let (payload, effective_algo) = if algo == CompressionType::None {
-            // Pas de compression : copie directe
+            // No compression: direct copy
             let mut v = Vec::new();
             v.try_reserve(data.len())
                 .map_err(|_| ExofsError::NoMemory)?;
@@ -470,12 +470,12 @@ impl BlobWriter {
 
             let compressed = CompressWriter::new(algo).compress(data)?;
 
-            // N'utiliser la compression que si elle réduit la taille
+            // Use compression only if it reduces size
             if compressed.len() < data.len() {
                 STORAGE_STATS.add_compress_bytes_out(compressed.len() as u64);
                 (compressed.data, algo)
             } else {
-                // Compression inefficace → stocker brut
+                // Ineffective compression -> store raw
                 let mut v = Vec::new();
                 v.try_reserve(data.len())
                     .map_err(|_| ExofsError::NoMemory)?;
@@ -485,9 +485,9 @@ impl BlobWriter {
             }
         };
 
-        // CRYPTO-02 : chiffrement APRÈS compression, AVANT écriture disque
-        // si une clé de volume est installée. En l'absence de clé de volume
-        // (disque non chiffré), le blob est stocké en clair avec encrypted = false.
+        // CRYPTO-02: encrypt AFTER compression, BEFORE disk write
+        // if a volume key is installed. Without a volume key
+        // (unencrypted disk), the blob is stored in plaintext with encrypted = false.
         let (encrypted_payload, is_encrypted) =
             if crate::fs::exofs::crypto::volume_secret::volume_key().is_some() {
                 (Self::encrypt_payload(&blob_id, &payload)?, true)
@@ -507,15 +507,15 @@ impl BlobWriter {
     }
 
     fn derive_blob_payload_key(blob_id: &BlobId) -> ExofsResult<[u8; 32]> {
-        // FIX-F2 : la clé DOIT incorporer un secret de volume PERSISTANT, pas
-        // seulement le BlobId public (sinon la clé est calculable par quiconque
-        // connaît le contenu/chemin). Sans clé de volume installée, on REFUSE de
-        // chiffrer — pas de fausse sécurité.
+        // FIX-F2: the key MUST incorporate a PERSISTENT volume secret, not
+        // just the public BlobId (otherwise the key can be computed by anyone
+        // knowing the content/path). Without an installed volume key, we REFUSE
+        // to encrypt — no false security.
         let vk = crate::fs::exofs::crypto::volume_secret::volume_key()
             .ok_or(ExofsError::PermissionDenied)?;
-        // HKDF-BLAKE3 : ikm = clé de volume (secret), salt = blob_id (unicité par
-        // blob), contexte = domain separation. L'attaquant sans `vk` ne peut pas
-        // reconstruire la clé même en connaissant le BlobId.
+        // HKDF-BLAKE3: ikm = volume key (secret), salt = blob_id (per-blob
+        // uniqueness), context = domain separation. An attacker without `vk`
+        // cannot reconstruct the key even knowing the BlobId.
         let dk = KeyDerivation::derive_key(&vk, &blob_id.0, b"exofs-blob-payload-key-v2")?;
         Ok(*dk.as_bytes())
     }
@@ -525,14 +525,14 @@ impl BlobWriter {
         SecretWriter::new(&key).encrypt(payload)
     }
 
-    /// Dérive la clé utilisée pour chiffrer le payload d'un blob.
+    /// Derives the key used to encrypt a blob's payload.
     ///
-    /// Exposée pour la symétrie avec le pipeline de lecture (`BlobReader`).
+    /// Exposed for symmetry with the read pipeline (`BlobReader`).
     pub(crate) fn payload_key_for(blob_id: &BlobId) -> ExofsResult<[u8; 32]> {
         Self::derive_blob_payload_key(blob_id)
     }
 
-    // ── Étape écriture disque ───────────────────────────────────────────
+    // ── Disk write step ─────────────────────────────────────────────────
 
     fn write_to_disk<AllocFn, WriteFn>(
         ctx: WriteContext,
@@ -545,7 +545,7 @@ impl BlobWriter {
         AllocFn: FnOnce(u64) -> ExofsResult<DiskOffset>,
         WriteFn: FnMut(DiskOffset, &[u8]) -> ExofsResult<usize>,
     {
-        // Taille totale à allouer (header + payload aligné sur BLOCK_SIZE)
+        // Total size to allocate (header + payload aligned to BLOCK_SIZE)
         let total_raw = BLOB_HEADER_SIZE
             .checked_add(ctx.payload.len())
             .ok_or(ExofsError::Overflow)?;
@@ -555,11 +555,11 @@ impl BlobWriter {
         // Allocation
         let base_offset = alloc_fn(n_blocks)?;
 
-        // Construction de l'en-tête (HDR-03)
+        // Build header (HDR-03)
         let header = Self::build_header(&ctx, blob_id, config)?;
         let hdr_bytes = header.as_bytes();
 
-        // Écriture de l'en-tête (WRITE-02)
+        // Write header (WRITE-02)
         let written_hdr = write_fn(base_offset, &hdr_bytes)?;
         if written_hdr != BLOB_HEADER_SIZE {
             BLOB_WRITER_STATS
@@ -572,7 +572,7 @@ impl BlobWriter {
             .header_writes
             .fetch_add(1, Ordering::Relaxed);
 
-        // Offset du payload = base + BLOB_HEADER_SIZE
+        // Payload offset = base + BLOB_HEADER_SIZE
         let payload_offset = DiskOffset(
             base_offset
                 .0
@@ -580,7 +580,7 @@ impl BlobWriter {
                 .ok_or(ExofsError::Overflow)?,
         );
 
-        // Écriture du payload (WRITE-02)
+        // Write payload (WRITE-02)
         let written_payload = write_fn(payload_offset, &ctx.payload)?;
         if written_payload != ctx.payload.len() {
             BLOB_WRITER_STATS
@@ -608,7 +608,7 @@ impl BlobWriter {
         })
     }
 
-    // ── Construction de l'en-tête (HDR-03) ─────────────────────────────
+    // ── Header construction (HDR-03) ───────────────────────────────────
 
     fn build_header(
         ctx: &WriteContext,
@@ -621,13 +621,13 @@ impl BlobWriter {
             CompressionType::Zstd => 2,
         };
 
-        let mut flags: u8 = 0b0000_0011; // checksum présent, dédup possible
+        let mut flags: u8 = 0b0000_0011; // checksum present, dedup possible
         if ctx.encrypted {
             flags |= BLOB_FLAG_ENCRYPTED;
         }
         let epoch = config.epoch.0;
 
-        // Construit les 60 premiers octets pour le checksum d'en-tête
+        // Build the first 60 bytes for the header checksum
         let mut hdr = BlobHeaderDisk {
             magic: BLOB_HEADER_MAGIC,
             version: BLOB_FORMAT_VERSION,
@@ -642,7 +642,7 @@ impl BlobWriter {
             _reserved1: [0u8; 4],
         };
 
-        // Calcul du checksum sur les 60 premiers octets (avant injection)
+        // Compute checksum over the first 60 bytes (before injection)
         let raw = hdr.as_bytes();
         let mut raw60 = [0u8; 60];
         raw60.copy_from_slice(&raw[..60]);
@@ -652,16 +652,16 @@ impl BlobWriter {
         Ok(hdr)
     }
 
-    // ── Utilitaires ─────────────────────────────────────────────────────
+    // ── Utilities ───────────────────────────────────────────────────────
 
-    /// Convertit une taille en nombre de blocs (arrondi supérieur)
+    /// Converts a size into a number of blocks (rounded up)
     #[inline]
     pub fn size_to_blocks(size: u64) -> u64 {
         let bs = BLOCK_SIZE as u64;
         size.checked_add(bs - 1).unwrap_or(u64::MAX) / bs
     }
 
-    /// Taille totale d'un blob sur disque donnée une taille originale
+    /// Total size of a blob on disk given an original size
     pub fn disk_size_for(original_size: usize) -> u64 {
         let total = BLOB_HEADER_SIZE.saturating_add(original_size);
         align_up(DiskOffset(total as u64), BLOCK_SIZE as u64)
@@ -671,17 +671,17 @@ impl BlobWriter {
 }
 
 // ─────────────────────────────────────────────────────────────
-// BatchBlobWriter — écriture multiple optimisée
+// BatchBlobWriter — optimized multiple write
 // ─────────────────────────────────────────────────────────────
 
-/// Résultat pour un blob dans un batch
+/// Result for a blob in a batch
 #[derive(Debug)]
 pub struct BatchBlobResult {
     pub index: usize,
     pub result: ExofsResult<BlobWriteResult>,
 }
 
-/// Writer de blobs en batch (pour réduire les allers-retours disque)
+/// Batch blob writer (to reduce disk round-trips)
 pub struct BatchBlobWriter {
     config: BlobWriterConfig,
     pending: Vec<(usize, Vec<u8>)>,
@@ -697,7 +697,7 @@ impl BatchBlobWriter {
         }
     }
 
-    /// Ajoute un blob au batch
+    /// Adds a blob to the batch
     pub fn add(&mut self, index: usize, data: &[u8]) -> ExofsResult<()> {
         if data.len() > BLOB_MAX_SIZE {
             return Err(ExofsError::InvalidSize);
@@ -713,7 +713,7 @@ impl BatchBlobWriter {
         Ok(())
     }
 
-    /// Soumet tous les blobs en attente
+    /// Submits all pending blobs
     pub fn flush<AllocFn, WriteFn, DedupFn>(
         &mut self,
         mut alloc_fn: AllocFn,
@@ -749,29 +749,29 @@ impl BatchBlobWriter {
         Ok(&self.results)
     }
 
-    /// Nombre de blobs en attente
+    /// Number of pending blobs
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
 
-    /// Octets totaux en attente
+    /// Total pending bytes
     pub fn pending_bytes(&self) -> u64 {
         self.pending
             .iter()
             .fold(0u64, |acc, (_, d)| acc.saturating_add(d.len() as u64))
     }
 
-    /// Vide le batch sans écrire
+    /// Clears the batch without writing
     pub fn clear(&mut self) {
         self.pending.clear();
     }
 }
 
 // ─────────────────────────────────────────────────────────────
-// Utilitaires d'écriture bas niveau
+// Low-level write utilities
 // ─────────────────────────────────────────────────────────────
 
-/// Écrit un tampon padé à la taille d'un multiple de BLOCK_SIZE (WRITE-02)
+/// Writes a buffer padded to a multiple of BLOCK_SIZE (WRITE-02)
 pub fn write_padded<WriteFn>(
     mut write_fn: WriteFn,
     offset: DiskOffset,
@@ -782,7 +782,7 @@ where
 {
     let aligned = align_up(DiskOffset(data.len() as u64), BLOCK_SIZE as u64)?.0 as usize;
     if aligned == data.len() {
-        // Déjà aligné
+        // Already aligned
         let n = write_fn(offset, data)?;
         if n != data.len() {
             return Err(ExofsError::ShortWrite);
@@ -790,7 +790,7 @@ where
         return Ok(n);
     }
 
-    // Pad avec des zéros
+    // Pad with zeros
     let mut padded = Vec::new();
     padded
         .try_reserve(aligned)
@@ -802,10 +802,10 @@ where
     if n != padded.len() {
         return Err(ExofsError::ShortWrite);
     }
-    Ok(data.len()) // retourne la taille des données utiles
+    Ok(data.len()) // returns the useful data size
 }
 
-/// Vérifie l'en-tête d'un blob lu (HDR-03)
+/// Verifies a read blob header (HDR-03)
 pub fn verify_blob_header(raw: &[u8]) -> ExofsResult<BlobHeaderDisk> {
     if raw.len() < BLOB_HEADER_SIZE {
         return Err(ExofsError::InvalidSize);
@@ -820,7 +820,7 @@ pub fn verify_blob_header(raw: &[u8]) -> ExofsResult<BlobHeaderDisk> {
     Ok(hdr)
 }
 
-/// Taille totale sur disque pour un blob connaissant stored_size
+/// Total size on disk for a blob given stored_size
 pub fn blob_total_disk_size(stored_size: u32) -> u64 {
     let raw = (BLOB_HEADER_SIZE as u64).saturating_add(stored_size as u64);
     align_up(DiskOffset(raw), BLOCK_SIZE as u64)
@@ -829,7 +829,7 @@ pub fn blob_total_disk_size(stored_size: u32) -> u64 {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]

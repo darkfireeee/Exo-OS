@@ -1,6 +1,6 @@
 //! gc_trigger.rs — SYS_EXOFS_GC_TRIGGER (514)
 //!
-//! Déclenche le GC ExoFS : identifie les blobs orphelins, libère l'espace.
+//! Triggers the ExoFS GC: identifies orphan blobs, frees space.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
@@ -15,7 +15,7 @@ use crate::fs::exofs::path::path_index::PathIndex;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const GC_MAX_BLOBS_PER_RUN: usize = 4096;
@@ -26,7 +26,7 @@ const GC_QUEUE_FLAG_RUNNING: u32 = 0x0001;
 const GC_QUEUE_FLAG_DRY: u32 = 0x0002;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structures publiques
+// Public structs
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod gc_flags {
@@ -61,7 +61,7 @@ pub struct GcResult {
 const _: () = assert!(core::mem::size_of::<GcResult>() == 32);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GC Queue globale (protégée par un spinlock atomique)
+// Global GC Queue (protected by an atomic spinlock)
 // ─────────────────────────────────────────────────────────────────────────────
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -83,15 +83,14 @@ fn gc_lock_release() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers internes
+// Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Décide si un blob est orphelin sans perdre la racine ExoFS.
+/// Decides whether a blob is an orphan without losing the ExoFS root.
 ///
-/// L'ancienne heuristique "aucun fd ouvert == orphelin" supprimait les
-/// répertoires et fichiers atteignables depuis `/`, car les entrées de
-/// PathIndex ne tiennent pas de fd ouvert. Le GC ne collecte maintenant que les
-/// candidats explicitement marqués tombstone et non atteignables.
+/// The old heuristic "no open fd == orphan" deleted directories and files
+/// reachable from `/`, because PathIndex entries do not hold an open fd.
+/// The GC now collects only candidates explicitly marked tombstone and unreachable.
 fn is_orphan(blob_id: &BlobId) -> bool {
     let reachable = match collect_reachable_path_blobs() {
         Ok(v) => v,
@@ -169,12 +168,12 @@ fn reachable_contains(haystack: &[BlobId], needle: &BlobId) -> bool {
     haystack.iter().any(|id| id == needle)
 }
 
-/// Retourne la taille d'un blob tel que stocké dans le cache.
+/// Returns the size of a blob as stored in the cache.
 fn blob_size(blob_id: &BlobId) -> u64 {
     BLOB_CACHE.get(blob_id).map(|d| d.len() as u64).unwrap_or(0)
 }
 
-/// Vérifie que l'epoch d'un blob dépasse le seuil.
+/// Checks whether a blob's epoch exceeds the threshold.
 fn blob_epoch(blob_id: &BlobId) -> u64 {
     OBJECT_TABLE
         .entry_for_blob(blob_id)
@@ -182,14 +181,14 @@ fn blob_epoch(blob_id: &BlobId) -> u64 {
         .unwrap_or(0)
 }
 
-/// Supprime un blob du cache, libère son mapping disque et l'invalide.
+/// Deletes a blob from the cache, releases its disk mapping, and invalidates it.
 fn delete_blob(blob_id: &BlobId) -> ExofsResult<()> {
     let _ = object_store::free_blob_mapping(blob_id)?;
     BLOB_CACHE.invalidate(blob_id);
     Ok(())
 }
 
-/// Collecte tous les BlobIds candidats au GC depuis le cache.
+/// Collects all GC candidate BlobIds from the cache.
 /// OOM-02 / RECUR-01.
 fn collect_candidates(max: usize) -> ExofsResult<Vec<BlobId>> {
     let all = BLOB_CACHE
@@ -207,11 +206,11 @@ fn collect_candidates(max: usize) -> ExofsResult<Vec<BlobId>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonction principale du GC
+// Main GC function
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lance le ramasse-miettes.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Runs the garbage collector.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn run_gc(args: &GcArgs) -> ExofsResult<GcResult> {
     if args.flags & !gc_flags::VALID_MASK != 0 {
         return Err(ExofsError::InvalidArgument);
@@ -282,13 +281,13 @@ pub fn sys_exofs_gc_trigger(
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args = match unsafe { copy_struct_from_user::<GcArgs>(args_ptr) } {
         Ok(a) => a,
         Err(_) => return EFAULT,
     };
-    // FIX-SEC-T0.4 : op globale → cap GC_TRIGGER sur l'objet racine FS (cap admin
-    // détenue par init, héritée par les serveurs). Remplace le faux verify_cap.
+    // FIX-SEC-T0.4: global op -> GC_TRIGGER cap on the FS root object (admin cap
+    // held by init, inherited by servers). Replaces the fake verify_cap.
     let _ = cap_rights;
     if let Err(e) = super::captable::check_root(CapabilityType::ExoFsGcTrigger) {
         return e;
@@ -306,10 +305,10 @@ pub fn sys_exofs_gc_trigger(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires
+// Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compte les blobs en cache (hors fds ouverts).
+/// Counts blobs in the cache (excluding open fds).
 pub fn count_orphans() -> ExofsResult<usize> {
     let all = BLOB_CACHE
         .list_keys()
@@ -326,7 +325,7 @@ pub fn count_orphans() -> ExofsResult<usize> {
     Ok(count)
 }
 
-/// Estimation du total d'octets libérables.
+/// Estimates total reclaimable bytes.
 pub fn estimate_reclaimable() -> ExofsResult<u64> {
     let all = BLOB_CACHE
         .list_keys()
@@ -343,12 +342,12 @@ pub fn estimate_reclaimable() -> ExofsResult<u64> {
     Ok(total)
 }
 
-/// Retourne vrai si le GC est actuellement en cours.
+/// Returns true if the GC is currently running.
 pub fn gc_running() -> bool {
     GC_LOCK.load(Ordering::Relaxed) != 0
 }
 
-/// Collecte forcée d'un blob précis (si orphelin).
+/// Forces collection of a specific blob (if orphan).
 pub fn collect_one(blob_id: &BlobId) -> ExofsResult<bool> {
     if !is_orphan(blob_id) {
         return Ok(false);
@@ -361,7 +360,7 @@ pub fn collect_one(blob_id: &BlobId) -> ExofsResult<bool> {
     Ok(true)
 }
 
-/// Purge tous les blobs dont l'époque est strictement inférieure à `min_epoch`.
+/// Purges all blobs whose epoch is strictly less than `min_epoch`.
 /// RECUR-01 / OOM-02.
 pub fn purge_old_epochs(min_epoch: u64) -> ExofsResult<u64> {
     if !gc_lock_acquire() {
@@ -395,7 +394,7 @@ pub fn purge_old_epochs(min_epoch: u64) -> ExofsResult<u64> {
     Ok(freed)
 }
 
-/// Retourne la taille totale du cache courant.
+/// Returns the current total cache size.
 pub fn cache_total_size() -> ExofsResult<u64> {
     let all = BLOB_CACHE
         .list_keys()
@@ -439,7 +438,7 @@ mod tests {
             _pad2: 0,
         };
         let res = run_gc(&args);
-        // peut échouer si GcQueueFull (autre test) mais sinon Ok
+        // may fail if GcQueueFull (another test), otherwise Ok
         match res {
             Ok(_) | Err(ExofsError::GcQueueFull) => {}
             Err(e) => panic!("unexpected {:?}", e),
@@ -553,10 +552,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Rapport de GC étendu
+// Extended GC report
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Encode un GcResult en octets pour transmission userspace (16 octets).
+/// Encodes a GcResult into bytes for userspace transfer (16 bytes).
 pub fn encode_gc_result(r: &GcResult) -> [u8; 32] {
     let mut buf = [0u8; 32];
     let a = r.orphans_found.to_le_bytes();
@@ -586,7 +585,7 @@ pub fn encode_gc_result(r: &GcResult) -> [u8; 32] {
     buf
 }
 
-/// Décode un GcResult depuis un buffer de 32 octets.
+/// Decodes a GcResult from a 32-byte buffer.
 pub fn decode_gc_result(buf: &[u8]) -> Option<GcResult> {
     if buf.len() < 32 {
         return None;
@@ -606,7 +605,7 @@ pub fn decode_gc_result(buf: &[u8]) -> Option<GcResult> {
     })
 }
 
-/// Retourne la liste des BlobIds orphelins (hors dry-run).
+/// Returns the list of orphan BlobIds (non-dry-run).
 /// OOM-02 / RECUR-01.
 pub fn list_orphans() -> ExofsResult<Vec<BlobId>> {
     let all = BLOB_CACHE
@@ -626,8 +625,8 @@ pub fn list_orphans() -> ExofsResult<Vec<BlobId>> {
     Ok(out)
 }
 
-/// Exécute le GC de manière sécurisée (dry-run puis effective).
-/// Phase 1 détecte, phase 2 supprime.
+/// Runs the GC safely (dry-run then effective).
+/// Phase 1 detects, phase 2 deletes.
 pub fn run_gc_two_phase(epoch_threshold: u64) -> ExofsResult<GcResult> {
     let dry_args = GcArgs {
         flags: gc_flags::DRY_RUN,
@@ -650,7 +649,7 @@ pub fn run_gc_two_phase(epoch_threshold: u64) -> ExofsResult<GcResult> {
     run_gc(&live_args)
 }
 
-/// Calcule le ratio d'utilisation du cache (0..=100).
+/// Computes the cache usage ratio (0..=100).
 pub fn cache_usage_percent(max_bytes: u64) -> ExofsResult<u32> {
     if max_bytes == 0 {
         return Ok(0);
@@ -663,7 +662,7 @@ pub fn cache_usage_percent(max_bytes: u64) -> ExofsResult<u32> {
     Ok(pct.min(100) as u32)
 }
 
-/// Supprime jusqu'à `n` orphelins, retourne les BlobIds supprimés.
+/// Deletes up to `n` orphans, returns the deleted BlobIds.
 /// OOM-02 / RECUR-01.
 pub fn collect_n_orphans(n: usize) -> ExofsResult<Vec<BlobId>> {
     let orphans = list_orphans()?;
@@ -685,7 +684,7 @@ pub fn collect_n_orphans(n: usize) -> ExofsResult<Vec<BlobId>> {
     Ok(removed)
 }
 
-/// Vérifie que le GC n'est pas actif avant de tenter une allocation critique.
+/// Checks that the GC is not active before attempting a critical allocation.
 pub fn assert_gc_idle() -> ExofsResult<()> {
     if gc_running() {
         Err(ExofsError::GcQueueFull)
@@ -694,7 +693,7 @@ pub fn assert_gc_idle() -> ExofsResult<()> {
     }
 }
 
-/// Marqueur : retourne vrai si le blob est un tombstone.
+/// Marker: returns true if the blob is a tombstone.
 pub fn is_tombstone(blob_id: &BlobId) -> bool {
     match BLOB_CACHE.get(blob_id) {
         Some(d) if d.len() >= 4 => {
@@ -705,7 +704,7 @@ pub fn is_tombstone(blob_id: &BlobId) -> bool {
     }
 }
 
-/// Supprime tous les tombstones (sauf si flag TOMBSTONE_KEEP).
+/// Deletes all tombstones (unless the TOMBSTONE_KEEP flag is set).
 pub fn purge_tombstones() -> ExofsResult<usize> {
     let all = BLOB_CACHE
         .list_keys()

@@ -1,15 +1,15 @@
-//! fsck_phase4.rs — Phase 4 du fsck ExoFS : récupération des blobs orphelins.
+//! fsck_phase4.rs — ExoFS fsck phase 4: orphan blob recovery.
 //!
-//! Identifie les blobs dont le compteur de références est nul (selon la table
-//! construite en phase 2) et les déplace vers une région "lost+found" pour
-//! permettre une récupération manuelle ou un effacement sécurisé.
+//! Identifies blobs with a zero reference count (according to the table
+//! built in phase 2) and moves them to a "lost+found" region to
+//! allow manual recovery or secure erasure.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : re-lecture et re-validation des en-têtes blob avant déplacement.
-//! - **HASH-02** : `verify_blob_id` sur les données avant toute écriture.
-//! - **OOM-02** : `try_reserve(1)` avant tout `Vec::push` et `BTreeMap::insert`.
-//! - **ARITH-02** : `checked_add` / `checked_mul` sur tous les calculs d offset.
-//! - **WRITE-02** : vérification que `bytes_written == expected` après chaque écriture.
+//! # Applied spec rules
+//! - **HDR-03**: re-reading and re-validating blob headers before moving.
+//! - **HASH-02**: `verify_blob_id` on data before any write.
+//! - **OOM-02**: `try_reserve(1)` before every `Vec::push` and `BTreeMap::insert`.
+//! - **ARITH-02**: `checked_add` / `checked_mul` on all offset calculations.
+//! - **WRITE-02**: verifying that `bytes_written == expected` after each write.
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -23,24 +23,24 @@ use super::recovery_log::RECOVERY_LOG;
 use crate::fs::exofs::core::blob_id::{blake3_hash, verify_blob_id};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Magic identifiant la région lost+found on-disk.
+/// Magic identifying the on-disk lost+found region.
 pub const LOST_FOUND_MAGIC: u64 = 0x444E4F464C544650; // "PFTLFOND"
-/// Version du format de la région lost+found.
+/// Format version of the lost+found region.
 pub const LOST_FOUND_VERSION: u8 = 1;
-/// Taille de l en-tête on-disk de la région lost+found.
+/// Size of the on-disk lost+found region header.
 pub const LOST_FOUND_HDR_SIZE: usize = 64;
-/// LBA par défaut de la région lost+found.
+/// Default LBA of the lost+found region.
 pub const LOST_FOUND_REGION_LBA: u64 = 0x8000;
-/// Capacité maximale de la région lost+found (en entrées).
+/// Maximum capacity of the lost+found region (in entries).
 pub const LOST_FOUND_CAPACITY: usize = 65536;
-/// Taille d une entrée dans la table lost+found (on-disk).
+/// Size of an entry in the lost+found table (on-disk).
 pub const LOST_FOUND_ENTRY_SIZE: usize = 48;
 
-// ── En-tête de la région lost+found ──────────────────────────────────────────
+// ── Lost+found region header ─────────────────────────────────────────────────
 
-/// En-tête on-disk de la région lost+found — `repr(C)`, 64 octets, ONDISK-03.
+/// On-disk header of the lost+found region — `repr(C)`, 64 bytes, ONDISK-03.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LostFoundHeaderDisk {
@@ -52,7 +52,7 @@ pub struct LostFoundHeaderDisk {
     pub region_lba: u64,
     pub created_tick: u64,
     pub _reserved: [u8; 16],
-    pub hdr_hash: [u8; 8], // CRC simple sur [0..56].
+    pub hdr_hash: [u8; 8], // Simple CRC over [0..56].
 }
 
 const _CHECK_LF_HDR: () = assert!(
@@ -62,7 +62,7 @@ const _CHECK_LF_HDR: () = assert!(
 
 impl LostFoundHeaderDisk {
     pub fn from_bytes(buf: &[u8; LOST_FOUND_HDR_SIZE]) -> ExofsResult<Self> {
-        // HDR-03 : magic EN PREMIER.
+        // HDR-03: magic FIRST.
         let magic = u64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
@@ -72,11 +72,11 @@ impl LostFoundHeaderDisk {
         if buf[8] != LOST_FOUND_VERSION {
             return Err(ExofsError::InvalidMagic);
         }
-        // Checksum basique : Blake3(buf[0..56])[0..8].
+        // Basic checksum: Blake3(buf[0..56])[0..8].
         let body: &[u8; 56] = buf[0..56]
             .try_into()
             .map_err(|_| ExofsError::CorruptedStructure)?;
-        // Utiliser le hash Blake3 en tronquant à 8 octets.
+        // Use the Blake3 hash truncated to 8 bytes.
         let full_hash = {
             let padded = {
                 let mut p = [0u8; 224];
@@ -116,17 +116,17 @@ impl LostFoundHeaderDisk {
     }
 }
 
-// ── Entrée lost+found ─────────────────────────────────────────────────────────
+// ── Lost+found entry ─────────────────────────────────────────────────────────
 
-/// Entrée on-disk dans la table lost+found — `repr(C)`, 48 octets, ONDISK-03.
+/// On-disk entry in the lost+found table — `repr(C)`, 48 bytes, ONDISK-03.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LostFoundEntry {
-    /// BlobId du blob orphelin.
+    /// Orphan blob's BlobId.
     pub blob_id: [u8; 32],
-    /// LBA d origine (où le blob a été trouvé).
+    /// Origin LBA (where the blob was found).
     pub origin_lba: u64,
-    /// Taille des données en octets.
+    /// Data size in bytes.
     pub data_len: u64,
 }
 
@@ -135,54 +135,54 @@ const _CHECK_LF_ENTRY: () = assert!(
     "LostFoundEntry doit faire 48 octets"
 );
 
-// ── Erreurs de phase 4 ────────────────────────────────────────────────────────
+// ── Phase 4 errors ───────────────────────────────────────────────────────────
 
-/// Classification des erreurs détectées lors de la phase 4.
+/// Classification of errors detected during phase 4.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase4ErrorKind {
-    /// Erreur I/O lors de la lecture du blob.
+    /// I/O error when reading the blob.
     ReadIoError = 0x01,
-    /// Erreur I/O lors de l écriture dans lost+found.
+    /// I/O error when writing to lost+found.
     WriteIoError = 0x02,
-    /// La vérification HASH-02 a échoué sur les données.
+    /// HASH-02 verification failed on data.
     HashMismatch = 0x03,
-    /// La région lost+found est pleine.
+    /// The lost+found region is full.
     LostFoundFull = 0x04,
-    /// Overflow arithmétique lors du calcul d offset.
+    /// Arithmetic overflow during offset calculation.
     ArithOverflow = 0x05,
-    /// Echec de la mise à jour de la table d allocation.
+    /// Failed to update the allocation table.
     AllocUpdateFailed = 0x06,
-    /// Ecriture partielle (WRITE-02).
+    /// Partial write (WRITE-02).
     PartialWrite = 0x07,
 }
 
-/// Erreur individuelle relevée lors de la phase 4.
+/// Individual error recorded during phase 4.
 #[derive(Clone, Copy, Debug)]
 pub struct Phase4Error {
     pub kind: Phase4ErrorKind,
     pub blob_id: [u8; 32],
-    /// LBA source du blob.
+    /// Source LBA of the blob.
     pub lba: u64,
     pub detail: u64,
 }
 
-// ── Options de la phase 4 ─────────────────────────────────────────────────────
+// ── Phase 4 options ──────────────────────────────────────────────────────────
 
-/// Options configurables pour la phase 4.
+/// Configurable options for phase 4.
 #[derive(Clone, Copy, Debug)]
 pub struct Phase4Options {
-    /// LBA de départ de la région lost+found.
+    /// Starting LBA of the lost+found region.
     pub lost_found_lba: u64,
-    /// Capacité de la région (nombre d entrées).
+    /// Region capacity (number of entries).
     pub capacity: usize,
-    /// Si `true`, simule les actions sans écrire sur le disque.
+    /// If `true`, simulates actions without writing to disk.
     pub dry_run: bool,
-    /// Nombre maximal d erreurs avant abandon.
+    /// Maximum number of errors before aborting.
     pub max_errors: u32,
-    /// Si `true`, stoppe à la première erreur I/O.
+    /// If `true`, stops on the first I/O error.
     pub stop_on_io_err: bool,
-    /// Si `true`, vérifie les données via HASH-02 avant déplacement.
+    /// If `true`, verifies data via HASH-02 before moving.
     pub verify_data: bool,
 }
 
@@ -199,24 +199,24 @@ impl Default for Phase4Options {
     }
 }
 
-// ── Rapport de phase 4 ────────────────────────────────────────────────────────
+// ── Phase 4 report ───────────────────────────────────────────────────────────
 
-/// Résumé de l exécution de la phase 4.
+/// Summary of phase 4 execution.
 #[derive(Clone, Debug)]
 pub struct Phase4Report {
-    /// Erreurs individuelles relevées.
+    /// Individual errors recorded.
     pub errors: Vec<Phase4Error>,
-    /// Blobs orphelins trouvés (ref_count == 0).
+    /// Orphan blobs found (ref_count == 0).
     pub orphans_found: u64,
-    /// Blobs orphelins déplacés dans lost+found.
+    /// Orphan blobs moved to lost+found.
     pub orphans_recovered: u64,
-    /// Blobs orphelins non récupérables.
+    /// Unrecoverable orphan blobs.
     pub orphans_abandoned: u64,
-    /// Taux de récupération en pourcentage.
+    /// Recovery rate percentage.
     pub recovery_rate_pct: u64,
-    /// Octets totaux récupérés.
+    /// Total bytes recovered.
     pub bytes_recovered: u64,
-    /// Mode dry-run actif.
+    /// Dry-run mode active.
     pub dry_run: bool,
 }
 
@@ -229,9 +229,9 @@ impl Phase4Report {
     }
 }
 
-// ── Table lost+found en mémoire ───────────────────────────────────────────────
+// ── In-memory lost+found table ───────────────────────────────────────────────
 
-/// Table lost+found maintenue en mémoire pendant la phase 4.
+/// Lost+found table maintained in memory during phase 4.
 struct LostFoundTable {
     entries: Vec<LostFoundEntry>,
     capacity: usize,
@@ -247,7 +247,7 @@ impl LostFoundTable {
         }
     }
 
-    /// Ajoute une entrée — OOM-02.
+    /// Adds an entry — OOM-02.
     fn add(&mut self, entry: LostFoundEntry) -> ExofsResult<()> {
         if self.entries.len() >= self.capacity {
             return Err(ExofsError::NoSpace);
@@ -259,9 +259,9 @@ impl LostFoundTable {
         Ok(())
     }
 
-    /// Retourne le LBA de l entrée i dans la région lost+found.
+    /// Returns the LBA of entry `i` in the lost+found region.
     ///
-    /// Layout : `[HDR (1 bloc)][entry0][entry1]...`
+    /// Layout: `[HDR (1 block)][entry0][entry1]...`
     fn entry_lba(&self, idx: usize, block_size: u64) -> ExofsResult<u64> {
         let entry_blocks = (LOST_FOUND_ENTRY_SIZE as u64)
             .checked_add(block_size.saturating_sub(1))
@@ -277,7 +277,7 @@ impl LostFoundTable {
         Ok(offset)
     }
 
-    /// Persiste l entrée i sur le device — WRITE-02.
+    /// Persists entry `i` onto the device — WRITE-02.
     fn write_entry(&self, idx: usize, device: &mut dyn BlockDevice) -> ExofsResult<()> {
         if idx >= self.entries.len() {
             return Err(ExofsError::InvalidArgument);
@@ -285,19 +285,19 @@ impl LostFoundTable {
         let block_size = device.block_size() as u64;
         let lba = self.entry_lba(idx, block_size)?;
         let entry = &self.entries[idx];
-        // Sérialiser dans un buffer de taille = un bloc.
+        // Serialize into a buffer of size = one block.
         let mut buf = alloc::vec![0u8; block_size as usize];
         if buf.len() < LOST_FOUND_ENTRY_SIZE {
             return Err(ExofsError::InvalidArgument);
         }
         let raw = write_pod::<_, LOST_FOUND_ENTRY_SIZE>(entry);
         buf[..LOST_FOUND_ENTRY_SIZE].copy_from_slice(&raw);
-        // WRITE-02 : écriture bloc-safe même si l'entrée est plus petite qu'un bloc.
+        // WRITE-02: block-safe write even if the entry is smaller than one block.
         write_bytes(device, lba, &buf)?;
         Ok(())
     }
 
-    /// Persiste l en-tête de la région lost+found — WRITE-02.
+    /// Persists the lost+found region header — WRITE-02.
     fn write_header(&self, device: &mut dyn BlockDevice, tick: u64) -> ExofsResult<()> {
         let block_size = device.block_size() as u64;
         let hdr = LostFoundHeaderDisk::build(
@@ -314,27 +314,27 @@ impl LostFoundTable {
     }
 }
 
-// ── Exécuteur de la phase 4 ───────────────────────────────────────────────────
+// ── Phase 4 executor ─────────────────────────────────────────────────────────
 
-/// Exécuteur de la phase 4 du fsck.
+/// Executor for fsck phase 4.
 pub struct FsckPhase4;
 
 impl FsckPhase4 {
-    /// Lance la phase 4 avec les options par défaut.
+    /// Runs phase 4 with default options.
     pub fn run(device: &mut dyn BlockDevice, phase2: &Phase2Report) -> ExofsResult<Phase4Report> {
         Self::run_with_options(device, phase2, &Phase4Options::default())
     }
 
-    /// Lance la phase 4 avec des options personnalisées.
+    /// Runs phase 4 with custom options.
     ///
     /// # Algorithm
-    /// 1. Itère sur toutes les entrées de la table d allocation phase 2.
-    /// 2. Pour chaque blob dont `ref_count == 0` :
-    ///    a. Relit l en-tête blob + données.
-    ///    b. HASH-02 : `verify_blob_id` sur les données brutes.
-    ///    c. Déplace le blob dans la table lost+found.
-    ///    d. WRITE-02 : vérifie que l écriture a réussi.
-    /// 3. Flush + écriture de l en-tête lost+found.
+    /// 1. Iterate over all entries of the phase 2 allocation table.
+    /// 2. For each blob where `ref_count == 0`:
+    ///    a. Re-read blob header + data.
+    ///    b. HASH-02: `verify_blob_id` on raw data.
+    ///    c. Move blob into the lost+found table.
+    ///    d. WRITE-02: verify that the write succeeded.
+    /// 3. Flush + write the lost+found header.
     pub fn run_with_options(
         device: &mut dyn BlockDevice,
         phase2: &Phase2Report,
@@ -352,22 +352,22 @@ impl FsckPhase4 {
         let mut lf_table = LostFoundTable::new(opts.capacity, opts.lost_found_lba);
         let block_size = device.block_size() as u64;
 
-        // Itérer sur les entrées d allocation.
+        // Iterate over allocation entries.
         for entry in phase2.alloc_entries_iter() {
-            // Seulement les blobs orphelins.
+            // Only orphan blobs.
             if phase2.ref_counter.count(&entry.blob_id) != 0 {
                 continue;
             }
 
             orphans_found = orphans_found.checked_add(1).unwrap_or(u64::MAX);
 
-            // Calculer le nombre de blocs à lire pour les données.
+            // Compute number of blocks to read for the data.
             let data_blocks = Self::data_blocks(entry.data_len, block_size)?;
             let read_len = data_blocks
                 .checked_mul(block_size)
                 .ok_or(ExofsError::OffsetOverflow)?;
 
-            // Lire les données du blob pour vérification HASH-02.
+            // Read blob data for HASH-02 verification.
             let mut data_buf = alloc::vec![0u8; read_len as usize];
             if opts.verify_data {
                 match read_bytes(device, entry.data_lba, &mut data_buf) {
@@ -389,7 +389,7 @@ impl FsckPhase4 {
                         continue;
                     }
                 }
-                // HASH-02 : vérifier l intégrité des données.
+                // HASH-02: verify data integrity.
                 let relevant = &data_buf[..entry.data_len as usize];
                 if !verify_blob_id(
                     &crate::fs::exofs::core::types::BlobId(entry.blob_id),
@@ -409,7 +409,7 @@ impl FsckPhase4 {
                 }
             }
 
-            // Ajouter dans la table lost+found.
+            // Add to the lost+found table.
             let lf_entry = LostFoundEntry {
                 blob_id: entry.blob_id,
                 origin_lba: entry.data_lba,
@@ -460,7 +460,7 @@ impl FsckPhase4 {
                     .checked_add(entry.data_len)
                     .unwrap_or(u64::MAX);
             } else {
-                // Dry-run : comptabiliser sans écrire.
+                // Dry-run: count without writing.
                 bytes_recovered = bytes_recovered
                     .checked_add(entry.data_len)
                     .unwrap_or(u64::MAX);
@@ -470,7 +470,7 @@ impl FsckPhase4 {
             RECOVERY_AUDIT.record_phase_done(4, 0);
         }
 
-        // Flush et en-tête lost+found.
+        // Flush and lost+found header.
         if !opts.dry_run && orphans_recovered > 0 {
             let _ = lf_table.write_header(device, tick);
             let _ = device.flush();
@@ -500,7 +500,7 @@ impl FsckPhase4 {
         })
     }
 
-    /// Calcule le nombre de blocs nécessaires pour `data_len` octets.
+    /// Computes the number of blocks needed for `data_len` bytes.
     fn data_blocks(data_len: u64, block_size: u64) -> ExofsResult<u64> {
         if block_size == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -511,7 +511,7 @@ impl FsckPhase4 {
             .ok_or(ExofsError::OffsetOverflow)
     }
 
-    /// OOM-02 : `try_reserve(1)` puis `push`.
+    /// OOM-02: `try_reserve(1)` then `push`.
     #[inline]
     fn push_err(v: &mut Vec<Phase4Error>, e: Phase4Error) -> ExofsResult<()> {
         v.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -520,7 +520,7 @@ impl FsckPhase4 {
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;
@@ -611,7 +611,7 @@ mod tests {
         };
         assert!(table.add(e).is_ok());
         assert!(table.add(e).is_ok());
-        // Troisième ajout → NoSpace.
+        // Third addition → NoSpace.
         assert!(matches!(table.add(e), Err(ExofsError::NoSpace)));
     }
 

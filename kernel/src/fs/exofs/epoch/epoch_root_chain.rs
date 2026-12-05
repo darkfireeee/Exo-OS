@@ -1,21 +1,21 @@
 // kernel/src/fs/exofs/epoch/epoch_root_chain.rs
 //
 // =============================================================================
-// Sérialisation/désérialisation de l'EpochRoot en chaîne de pages disque
+// Serialization/deserialization of EpochRoot as a chain of disk pages
 // Ring 0 · no_std · Exo-OS
 // =============================================================================
 //
-// Quand le nombre d'entrées dépasse ce qu'une seule page peut tenir,
-// l'EpochRoot est fragmenté en une chaîne de pages.
+// When the number of entries exceeds what a single page can hold,
+// EpochRoot is split into a chain of pages.
 //
-// Structure de chaque page :
+// Structure of each page:
 //   [EpochRootPageHeader (64B)] [N × EpochRootEntry (48B each)] [padding] [checksum (32B)]
 //
-// RÈGLE CHAIN-01 : next_page EST INCLUS dans le checksum de la page courante.
-// RÈGLE EPOCH-07 : magic 0x45504F43 dans chaque page.
-// RÈGLE OOM-02   : try_reserve avant push.
-// RÈGLE RECUR-01 : itération itérative, jamais récursive.
-// RÈGLE ARITH-02 : saturating_add/div_ceil pour toute arithmétique.
+// RULE CHAIN-01 : next_page IS INCLUDED in the checksum of the current page.
+// RULE EPOCH-07 : magic 0x45504F43 in every page.
+// RULE OOM-02   : try_reserve before push.
+// RULE RECUR-01 : iterative traversal, never recursive.
+// RULE ARITH-02 : saturating_add/div_ceil for all arithmetic.
 
 use core::fmt;
 use core::mem::size_of;
@@ -30,45 +30,45 @@ use crate::fs::exofs::epoch::epoch_root::{
 use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
 // =============================================================================
-// Constantes de layout de page
+// Page layout constants
 // =============================================================================
 
-/// Taille d'une page EpochRoot (1 bloc de 4096 octets).
+/// Size of an EpochRoot page (1 block of 4096 bytes).
 pub const EPOCH_ROOT_PAGE_SIZE: usize = 4096;
 
-/// Taille de l'en-tête + du checksum final dans une page.
+/// Combined size of the header + trailing checksum in a page.
 const OVERHEAD: usize = size_of::<EpochRootPageHeader>() + 32;
 
-/// Nombre maximum d'EpochRootEntry par page.
+/// Maximum number of EpochRootEntry per page.
 pub const ENTRIES_PER_PAGE: usize = (EPOCH_ROOT_PAGE_SIZE - OVERHEAD) / size_of::<EpochRootEntry>();
 
-/// Offset du checksum dans une page (les 32 derniers octets).
+/// Offset of the checksum within a page (the last 32 bytes).
 const CHECKSUM_OFFSET: usize = EPOCH_ROOT_PAGE_SIZE - 32;
 
 // =============================================================================
-// PageStats — statistiques d'une page sérialisée
+// PageStats — statistics of a serialized page
 // =============================================================================
 
-/// Statistiques d'une page EpochRoot sérialisée.
+/// Statistics of a serialized EpochRoot page.
 #[derive(Copy, Clone, Debug)]
 pub struct PageStats {
-    /// Index de cette page dans la chaîne.
+    /// Index of this page in the chain.
     pub page_index: u32,
-    /// Nombre d'entrées dans cette page.
+    /// Number of entries in this page.
     pub entry_count: u32,
-    /// Offset disque de cette page (0 si non encore alloué).
+    /// Disk offset of this page (0 if not yet allocated).
     pub disk_offset: DiskOffset,
-    /// Vrai si c'est la dernière page de la chaîne (next_page == 0).
+    /// True if this is the last page in the chain (next_page == 0).
     pub is_last: bool,
-    /// Taille utilisée (header + entries) en octets.
+    /// Used size (header + entries) in bytes.
     pub used_bytes: usize,
 }
 
 // =============================================================================
-// ChainStats — statistiques de la chaîne complète
+// ChainStats — statistics of the full chain
 // =============================================================================
 
-/// Statistiques de la chaîne de pages EpochRoot.
+/// Statistics of the EpochRoot page chain.
 #[derive(Clone, Debug)]
 pub struct ChainStats {
     pub epoch_id: EpochId,
@@ -91,12 +91,12 @@ impl fmt::Display for ChainStats {
 }
 
 // =============================================================================
-// count_pages_needed — calcul du nombre de pages
+// count_pages_needed — page count calculation
 // =============================================================================
 
-/// Calcule le nombre de pages nécessaires pour `total_entries` entrées.
+/// Computes the number of pages needed for `total_entries` entries.
 ///
-/// RÈGLE ARITH-02 : division correcte (div_ceil).
+/// RULE ARITH-02: proper ceiling division (div_ceil).
 pub fn count_pages_needed(total_entries: usize) -> usize {
     if total_entries == 0 {
         return 1;
@@ -106,19 +106,19 @@ pub fn count_pages_needed(total_entries: usize) -> usize {
 }
 
 // =============================================================================
-// Sérialisation de la chaîne
+// Chain serialization
 // =============================================================================
 
-/// Sérialise un EpochRootInMemory en une liste de pages de 4096 octets.
+/// Serializes an EpochRootInMemory into a list of 4096-byte pages.
 ///
-/// Chaque page est autonome (magic + entries + checksum).
-/// La dernière page a next_page = 0.
-/// Le champ `next_page` des pages intermédiaires est initialisé à
-/// `EPOCH_CHAIN_NEXT_PLACEHOLDER` (sera mis à jour après allocation disque).
+/// Each page is self-contained (magic + entries + checksum).
+/// The last page has next_page = 0.
+/// The `next_page` field of intermediate pages is initialized to
+/// `EPOCH_CHAIN_NEXT_PLACEHOLDER` (updated after disk allocation).
 ///
-/// RÈGLE CHAIN-01 : next_page calculé et inclus AVANT le checksum.
-/// RÈGLE OOM-02   : try_reserve(EPOCH_ROOT_PAGE_SIZE)? avant push.
-/// RÈGLE RECUR-01 : boucle itérative.
+/// RULE CHAIN-01 : next_page computed and included BEFORE checksum.
+/// RULE OOM-02   : try_reserve(EPOCH_ROOT_PAGE_SIZE)? before push.
+/// RULE RECUR-01 : iterative loop.
 pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<Vec<u8>>> {
     let total_modified = root.modified_objects.len();
     let total_entries = root.total_entries();
@@ -140,11 +140,11 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
         let entry_end = (entry_start.saturating_add(ENTRIES_PER_PAGE)).min(total_entries);
         let page_entry_count = entry_end.saturating_sub(entry_start);
 
-        // Placeholder pour next_page : l'appelant le remplaçe après allocation.
+        // Placeholder for next_page: caller replaces it after allocation.
         let next_page: u64 = if page_idx + 1 < page_count {
             EPOCH_CHAIN_NEXT_PLACEHOLDER
         } else {
-            0 // Dernière page.
+            0 // Last page.
         };
 
         let hdr = EpochRootPageHeader {
@@ -158,10 +158,10 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
             checksum: [0u8; 32],
         };
 
-        // Sérialiser l'en-tête.
+        // Serialize the header.
         let hdr_size = size_of::<EpochRootPageHeader>();
-        // SAFETY: EpochRootPageHeader est POD, #[repr(C, packed)], et `page`
-        // contient au moins `hdr_size` octets.
+        // SAFETY: EpochRootPageHeader is POD, #[repr(C, packed)], and `page`
+        // contains at least `hdr_size` bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 &hdr as *const EpochRootPageHeader as *const u8,
@@ -170,7 +170,7 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
             );
         }
 
-        // Sérialiser les entrées de cette page.
+        // Serialize this page's entries.
         let entry_size = size_of::<EpochRootEntry>();
         let mut offset = hdr_size;
         for i in entry_start..entry_end {
@@ -181,8 +181,8 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
             };
             if let Some(e) = entry {
                 if offset + entry_size <= CHECKSUM_OFFSET {
-                    // SAFETY: EpochRootEntry est POD, #[repr(C, packed)], et
-                    // l'intervalle destination a été borné par CHECKSUM_OFFSET.
+                    // SAFETY: EpochRootEntry is POD, #[repr(C, packed)], and
+                    // the destination range is bounded by CHECKSUM_OFFSET.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             e as *const EpochRootEntry as *const u8,
@@ -195,12 +195,12 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
             }
         }
 
-        // Sceller la page (checksum Blake3 dans les 32 derniers octets).
+        // Seal the page (Blake3 checksum in the last 32 bytes).
         seal_epoch_root_page(&mut page)?;
         pages.push(page);
     }
 
-    // Statistiques.
+    // Statistics.
     if page_count > 1 {
         EPOCH_STATS.inc_chained_root_pages();
     }
@@ -208,22 +208,22 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
     Ok(pages)
 }
 
-/// Valeur de remplacement pour `next_page` avant allocation disque.
-/// L'appelant doit remplacer toutes les occurrences par l'offset réel.
+/// Placeholder value for `next_page` before disk allocation.
+/// The caller must replace all occurrences with the actual offset.
 pub const EPOCH_CHAIN_NEXT_PLACEHOLDER: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
 // =============================================================================
-// rebuild_chain_offsets — mise à jour des next_page après allocation disque
+// rebuild_chain_offsets — updating next_page after disk allocation
 // =============================================================================
 
-/// Met à jour les offsets `next_page` dans la chaîne sérialisée.
+/// Updates `next_page` offsets in the serialized chain.
 ///
-/// # Paramètres
-/// - `pages`         : liste de pages sérialisées (sortie de serialize_epoch_root_chain).
-/// - `disk_offsets`  : offsets disque correspondants (len == pages.len()).
+/// # Parameters
+/// - `pages`         : list of serialized pages (output of serialize_epoch_root_chain).
+/// - `disk_offsets`  : corresponding disk offsets (len == pages.len()).
 ///
-/// RÈGLE CHAIN-01 : next_page est inclus dans le checksum → scellement re-nécessaire.
-/// RÈGLE ARITH-02 : bornes vérifiées avant tout accès.
+/// RULE CHAIN-01 : next_page is included in the checksum → re-sealing required.
+/// RULE ARITH-02 : bounds checked before any access.
 pub fn rebuild_chain_offsets(
     pages: &mut [Vec<u8>],
     disk_offsets: &[DiskOffset],
@@ -232,36 +232,36 @@ pub fn rebuild_chain_offsets(
         return Err(ExofsError::CorruptedStructure);
     }
     let n = pages.len();
-    // RÈGLE RECUR-01 : boucle.
+    // RULE RECUR-01: loop.
     for i in 0..n {
         if pages[i].len() < EPOCH_ROOT_PAGE_SIZE {
             return Err(ExofsError::CorruptedStructure);
         }
-        // Calcule l'offset next_page pour cette page.
+        // Compute next_page offset for this page.
         let next: u64 = if i + 1 < n {
             disk_offsets[i + 1].0
         } else {
-            0 // Dernière page.
+            0 // Last page.
         };
-        // Écrit next_page dans l'en-tête à l'offset correct.
-        // Layout de EpochRootPageHeader : magic(4)+version(2)+flags(2)+epoch(8)+count(4)+idx(4)+next(8) = offset 24.
+        // Write next_page into the header at the correct offset.
+        // EpochRootPageHeader layout: magic(4)+version(2)+flags(2)+epoch(8)+count(4)+idx(4)+next(8) = offset 24.
         let next_offset = 4 + 2 + 2 + 8 + 4 + 4; // = 24.
         let next_bytes = next.to_le_bytes();
         pages[i][next_offset..next_offset + 8].copy_from_slice(&next_bytes);
-        // Re-sceller (checksum inclut next_page).
+        // Re-seal (checksum includes next_page).
         seal_epoch_root_page(&mut pages[i])?;
     }
     Ok(())
 }
 
 // =============================================================================
-// Désérialisation d'une chaîne de pages
+// Deserializing a page chain
 // =============================================================================
 
-/// Désérialise une chaîne de pages EpochRoot en liste d'EpochRootEntry.
+/// Deserializes an EpochRoot page chain into a list of EpochRootEntry.
 ///
-/// RÈGLE CHAIN-01 : chaque page est vérifiée (magic + checksum) avant lecture.
-/// RÈGLE RECUR-01 : boucle itérative.
+/// RULE CHAIN-01: every page is verified (magic + checksum) before reading.
+/// RULE RECUR-01: iterative loop.
 pub fn deserialize_epoch_root_chain(pages: &[Vec<u8>]) -> ExofsResult<Vec<EpochRootEntry>> {
     let capacity = pages.len() * ENTRIES_PER_PAGE;
     let mut result: Vec<EpochRootEntry> = Vec::new();
@@ -272,17 +272,17 @@ pub fn deserialize_epoch_root_chain(pages: &[Vec<u8>]) -> ExofsResult<Vec<EpochR
     let hdr_size = size_of::<EpochRootPageHeader>();
     let entry_size = size_of::<EpochRootEntry>();
 
-    // RÈGLE RECUR-01 : boucle itérative.
+    // RULE RECUR-01: iterative loop.
     for page in pages {
-        // RÈGLE CHAIN-01 : vérification avant lecture.
+        // RULE CHAIN-01: verify before reading.
         verify_epoch_root_page(page)?;
 
         if page.len() < hdr_size.saturating_add(32) {
             return Err(ExofsError::CorruptedStructure);
         }
 
-        // Lecture de l'en-tête.
-        // SAFETY: page.as_ptr est aligné, hdr_size = 64, EpochRootPageHeader #[repr(C, packed)].
+        // Read header.
+        // SAFETY: page.as_ptr is aligned, hdr_size = 64, EpochRootPageHeader #[repr(C, packed)].
         let hdr: EpochRootPageHeader =
             unsafe { core::ptr::read_unaligned(page.as_ptr() as *const EpochRootPageHeader) };
 
@@ -302,7 +302,7 @@ pub fn deserialize_epoch_root_chain(pages: &[Vec<u8>]) -> ExofsResult<Vec<EpochR
             if offset + entry_size > CHECKSUM_OFFSET {
                 return Err(ExofsError::CorruptedStructure);
             }
-            // SAFETY: EpochRootEntry est #[repr(C, packed)], taille 48, Copy.
+            // SAFETY: EpochRootEntry is #[repr(C, packed)], size 48, Copy.
             let entry: EpochRootEntry = unsafe {
                 core::ptr::read_unaligned(page[offset..].as_ptr() as *const EpochRootEntry)
             };
@@ -315,19 +315,19 @@ pub fn deserialize_epoch_root_chain(pages: &[Vec<u8>]) -> ExofsResult<Vec<EpochR
 }
 
 // =============================================================================
-// validate_chain_integrity — validation d'une chaîne complète
+// validate_chain_integrity — full chain validation
 // =============================================================================
 
-/// Valide l'intégrité d'une chaîne de pages EpochRoot.
+/// Validates the integrity of an EpochRoot page chain.
 ///
-/// Vérifie :
-/// 1. Chaque page a un magic valide (CHAIN-01).
-/// 2. Chaque page a un checksum valide (CHAIN-01).
-/// 3. Les page_index sont consécutifs.
-/// 4. La dernière page a next_page == 0.
-/// 5. Toutes les pages partagent le même epoch_id.
+/// Checks:
+/// 1. Each page has a valid magic (CHAIN-01).
+/// 2. Each page has a valid checksum (CHAIN-01).
+/// 3. page_index values are consecutive.
+/// 4. The last page has next_page == 0.
+/// 5. All pages share the same epoch_id.
 ///
-/// RÈGLE RECUR-01 : boucle itérative.
+/// RULE RECUR-01: iterative loop.
 pub fn validate_chain_integrity(pages: &[Vec<u8>]) -> ExofsResult<ChainStats> {
     if pages.is_empty() {
         return Err(ExofsError::CorruptedStructure);
@@ -341,15 +341,15 @@ pub fn validate_chain_integrity(pages: &[Vec<u8>]) -> ExofsResult<ChainStats> {
     let mut partial_pages: u32 = 0;
 
     for (idx, page) in pages.iter().enumerate() {
-        // RÈGLE CHAIN-01.
+        // RULE CHAIN-01.
         verify_epoch_root_page(page)?;
         if page.len() < hdr_size {
             return Err(ExofsError::CorruptedStructure);
         }
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: safety invariant verified by the caller's preconditions.
         let hdr: EpochRootPageHeader =
             unsafe { core::ptr::read_unaligned(page.as_ptr() as *const EpochRootPageHeader) };
-        // Vérifie l'epoch_id cohérent.
+        // Verify consistent epoch_id.
         match first_epoch_id {
             None => {
                 first_epoch_id = Some(hdr.epoch_id);
@@ -360,11 +360,11 @@ pub fn validate_chain_integrity(pages: &[Vec<u8>]) -> ExofsResult<ChainStats> {
                 }
             }
         }
-        // Vérifie l'index consécutif.
+        // Verify consecutive index.
         if hdr.page_index as usize != idx {
             return Err(ExofsError::CorruptedStructure);
         }
-        // Vérifie que la dernière page a next_page == 0.
+        // Verify the last page has next_page == 0.
         if idx == pages.len() - 1 && hdr.next_page != 0 {
             return Err(ExofsError::CorruptedStructure);
         }

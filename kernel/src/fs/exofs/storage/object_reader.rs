@@ -1,13 +1,13 @@
-//! object_reader.rs — Lecture et vérification d'objets ExoFS
+//! object_reader.rs — Reading and verification of ExoFS objects
 //!
-//! Pipeline de lecture :
-//!   disque → vérif ObjectHeader (HDR-03) → lecture blobs → assemblage → vérif content_hash
+//! Read pipeline:
+//!   disk -> verify ObjectHeader (HDR-03) -> read blobs -> assemble -> verify content_hash
 //!
-//! Règles spec :
-//!   HDR-03  : vérifier magic + checksum de l'ObjectHeader AVANT tout accès au payload
-//!   HASH-02 : vérifier content_hash (Blake3) sur données assemblées
-//!   OOM-02  : try_reserve avant tout Vec::push / extend
-//!   ARITH-02: checked_add systématique sur offsets
+//! Spec rules:
+//!   HDR-03  : verify ObjectHeader magic + checksum BEFORE any payload access
+//!   HASH-02 : verify content_hash (Blake3) over assembled data
+//!   OOM-02  : try_reserve before every Vec::push / extend
+//!   ARITH-02: systematic checked_add on offsets
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -22,17 +22,17 @@ use crate::fs::exofs::storage::object_writer::{
 use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 
 // ─────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────
 
-/// Taille maximale du contenu assemblé (4 GiB)
+/// Maximum size of assembled content (4 GiB)
 const MAX_OBJECT_SIZE: usize = 4 * 1024 * 1024 * 1024;
 
-/// Taille d'une entrée dans l'ExtentMap sur disque : blob_id(32) + offset(8) + size(4) = 44
+/// Size of an entry in the on-disk ExtentMap: blob_id(32) + offset(8) + size(4) = 44
 const BLOB_REF_DISK_SIZE: usize = 44;
 
 // ─────────────────────────────────────────────────────────────
-// Statistiques
+// Statistics
 // ─────────────────────────────────────────────────────────────
 
 pub struct ObjectReaderStats {
@@ -89,10 +89,10 @@ pub struct ObjectReaderStatsSnapshot {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Résultat de lecture
+// Read result
 // ─────────────────────────────────────────────────────────────
 
-/// Métadonnées extraites de l'ObjectHeader
+/// Metadata extracted from ObjectHeader
 #[derive(Debug, Clone)]
 pub struct ObjectMeta {
     pub object_id: ObjectId,
@@ -106,64 +106,64 @@ pub struct ObjectMeta {
 }
 
 impl ObjectMeta {
-    /// Vrai si l'objet est inline (un seul blob, pas d'ExtentMap)
+    /// True if the object is inline (single blob, no ExtentMap)
     pub fn is_inline(&self) -> bool {
         self.flags & 0b0000_0001 != 0
     }
 
-    /// Vrai si l'objet a une ExtentMap
+    /// True if the object has an ExtentMap
     pub fn has_extent_map(&self) -> bool {
         self.flags & 0b0000_0010 != 0
     }
 }
 
-/// Résultat complet de lecture d'un objet
+/// Complete read result for an object
 #[derive(Debug)]
 pub struct ObjectReadResult {
     pub meta: ObjectMeta,
-    /// Données assemblées (contenu complet de l'objet)
+    /// Assembled data (full object content)
     pub data: Vec<u8>,
-    /// Références blobs lues
+    /// Blob references read
     pub blobs: Vec<BlobRef>,
-    /// Vrai si le content_hash a été vérifié et correspond
+    /// True if content_hash was verified and matches
     pub hash_verified: bool,
-    /// Octets totaux lus sur disque
+    /// Total bytes read from disk
     pub disk_bytes_read: u64,
 }
 
 // ─────────────────────────────────────────────────────────────
-// Mode de vérification
+// Verification mode
 // ─────────────────────────────────────────────────────────────
 
-/// Niveau de vérification à la lecture d'un objet
+/// Verification level when reading an object
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectVerifyMode {
-    /// Vérification complète : en-tête + blobs + content_hash
+    /// Full verification: header + blobs + content_hash
     Full,
-    /// En-tête + blobs uniquement (sans content_hash final)
+    /// Header + blobs only (without final content_hash)
     HeaderAndBlobs,
-    /// En-tête uniquement
+    /// Header only
     HeaderOnly,
-    /// Aucune vérification (recovery/scrub)
+    /// No verification (recovery/scrub)
     None,
 }
 
 // ─────────────────────────────────────────────────────────────
-// ObjectReader principal
+// Main ObjectReader
 // ─────────────────────────────────────────────────────────────
 
-/// Lecteur d'objets ExoFS
+/// ExoFS object reader
 pub struct ObjectReader;
 
 impl ObjectReader {
-    /// Lit un objet complet depuis son offset d'en-tête.
+    /// Reads a complete object starting from its header offset.
     ///
-    /// Pipeline :
-    /// 1. Lecture + vérification ObjectHeader (HDR-03)
-    /// 2. Lecture ExtentMap si multi-blob
-    /// 3. Lecture et décompression de chaque blob
-    /// 4. Assemblage des chunks dans l'ordre
-    /// 5. Vérification content_hash (HASH-02)
+    /// Pipeline:
+    /// 1. Read + verify ObjectHeader (HDR-03)
+    /// 2. Read ExtentMap if multi-blob
+    /// 3. Read and decompress each blob
+    /// 4. Assemble chunks in order
+    /// 5. Verify content_hash (HASH-02)
     pub fn read_object<ReadFn>(
         header_offset: DiskOffset,
         read_fn: ReadFn,
@@ -172,10 +172,10 @@ impl ObjectReader {
     where
         ReadFn: Fn(DiskOffset, usize) -> ExofsResult<Vec<u8>>,
     {
-        // ── 1. Lecture + vérif en-tête ────────────────────────────
+        // ── 1. Read + verify header ───────────────────────────────
         let (meta, _disk_hdr) = Self::read_header(header_offset, &read_fn, mode)?;
 
-        // Garde-fous de cohérence structurelle.
+        // Structural consistency guards.
         if meta.content_size > MAX_OBJECT_SIZE as u64 {
             return Err(ExofsError::InvalidSize);
         }
@@ -196,7 +196,7 @@ impl ObjectReader {
             });
         }
 
-        // ── 2. Lecture ExtentMap ou offset direct ─────────────────
+        // ── 2. Read ExtentMap or direct offset ────────────────────
         let blob_refs = if meta.blob_count == 0 {
             Vec::new()
         } else if meta.has_extent_map() {
@@ -206,8 +206,8 @@ impl ObjectReader {
                 &read_fn,
             )?
         } else {
-            // Objet mono-blob: le flag bit0 signale qu`extent_map_offset` pointe
-            // directement vers le blob, même si cet offset vaut 0.
+            // Single-blob object: bit0 flag signals that `extent_map_offset` points
+            // directly to the blob, even if that offset is 0.
             let blob_off = if meta.is_inline() {
                 meta.extent_map_offset
             } else {
@@ -226,7 +226,7 @@ impl ObjectReader {
             }]
         };
 
-        // ── 3 + 4. Lecture et assemblage des blobs ────────────────
+        // ── 3 + 4. Read and assemble blobs ────────────────────────
         let blob_verify = match mode {
             ObjectVerifyMode::Full | ObjectVerifyMode::HeaderAndBlobs => {
                 if meta.has_extent_map() {
@@ -245,7 +245,7 @@ impl ObjectReader {
             meta.content_size as usize,
         )?;
 
-        // ── 5. Vérification content_hash ──────────────────────────
+        // ── 5. Verify content_hash ────────────────────────────────
         let hash_verified = if mode == ObjectVerifyMode::Full {
             let computed = blake3_hash(&data);
             if computed != meta.content_hash {
@@ -263,7 +263,7 @@ impl ObjectReader {
             false
         };
 
-        // ── Statistiques ──────────────────────────────────────────
+        // ── Statistics ────────────────────────────────────────────
         let total_disk = (OBJECT_HEADER_SIZE as u64).saturating_add(disk_payload);
         OBJECT_READER_STATS
             .total_reads
@@ -282,7 +282,7 @@ impl ObjectReader {
         })
     }
 
-    /// Lit uniquement les métadonnées (en-tête)
+    /// Reads only metadata (header)
     pub fn read_meta<ReadFn>(header_offset: DiskOffset, read_fn: ReadFn) -> ExofsResult<ObjectMeta>
     where
         ReadFn: Fn(DiskOffset, usize) -> ExofsResult<Vec<u8>>,
@@ -291,7 +291,7 @@ impl ObjectReader {
         Ok(meta)
     }
 
-    // ── Lecture de l'en-tête ─────────────────────────────────────────
+    // ── Header read ──────────────────────────────────────────────────
 
     fn read_header<ReadFn>(
         offset: DiskOffset,
@@ -357,7 +357,7 @@ impl ObjectReader {
         Ok((meta, raw_bytes))
     }
 
-    // ── Lecture de l'ExtentMap ───────────────────────────────────────
+    // ── ExtentMap read ───────────────────────────────────────────────
 
     fn read_extent_map<ReadFn>(
         offset: DiskOffset,
@@ -367,7 +367,7 @@ impl ObjectReader {
     where
         ReadFn: Fn(DiskOffset, usize) -> ExofsResult<Vec<u8>>,
     {
-        // Taille : 4 (count) + count * 44
+        // Size: 4 (count) + count * 44
         let map_size = 4usize
             .checked_add(
                 count
@@ -427,7 +427,7 @@ impl ObjectReader {
         Ok(refs)
     }
 
-    // ── Lecture et assemblage ────────────────────────────────────────
+    // ── Read and assembly ────────────────────────────────────────────
 
     fn read_and_assemble<ReadFn>(
         blob_refs: &[BlobRef],
@@ -460,11 +460,11 @@ impl ObjectReader {
             .try_reserve(blob_refs.len())
             .map_err(|_| ExofsError::NoMemory)?;
 
-        // Trier par chunk_index pour assembler dans le bon ordre
+        // Sort by chunk_index to assemble in the right order
         let mut sorted: Vec<&BlobRef> = blob_refs.iter().collect();
         sorted.sort_by_key(|b| b.chunk_index);
 
-        // Détecter gaps/duplicates de chunks (ordre attendu: 0..N-1).
+        // Detect chunk gaps/duplicates (expected order: 0..N-1).
         let mut expected_chunk_index = 0u32;
         for bref in &sorted {
             if bref.chunk_index != expected_chunk_index {
@@ -484,7 +484,7 @@ impl ObjectReader {
 
             total_disk = total_disk.saturating_add(res.disk_bytes_read);
 
-            // Vérifier la cohérence taille
+            // Verify size consistency
             if res.data.len() != bref.size as usize && bref.size != 0 {
                 return Err(ExofsError::InvalidSize);
             }
@@ -503,12 +503,12 @@ impl ObjectReader {
             });
         }
 
-        // Tronquer à la taille attendue si nécessaire (alignement blocs)
+        // Truncate to expected size if needed (block alignment)
         if assembled.len() > expected_size {
             assembled.truncate(expected_size);
         }
 
-        // Refuser une reconstruction incomplète silencieuse.
+        // Reject silent incomplete reconstruction.
         if assembled.len() < expected_size {
             return Err(ExofsError::InvalidSize);
         }
@@ -529,23 +529,23 @@ impl ObjectReader {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Lecture partielle d'un objet (range read)
+// Partial object read (range read)
 // ─────────────────────────────────────────────────────────────
 
-/// Paramètre de lecture partielle
+/// Partial read parameter
 #[derive(Debug, Clone)]
 pub struct ObjectRangeRead {
     pub logical_offset: u64,
     pub length: usize,
 }
 
-/// Lecteur partiel d'objet
+/// Partial object reader
 pub struct ObjectRangeReader;
 
 impl ObjectRangeReader {
-    /// Lit un sous-ensemble d'un objet (range read).
+    /// Reads a subset of an object (range read).
     ///
-    /// N'assemblé que les chunks nécessaires.
+    /// Assembles only the required chunks.
     pub fn read_range<ReadFn>(
         header_offset: DiskOffset,
         range: &ObjectRangeRead,
@@ -564,7 +564,7 @@ impl ObjectRangeReader {
 
         let meta = ObjectReader::read_meta(header_offset, |o, sz| read_fn(o, sz))?;
 
-        // Vérification des bornes
+        // Bounds check
         let end = range
             .logical_offset
             .checked_add(range.length as u64)
@@ -573,7 +573,7 @@ impl ObjectRangeReader {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Récupérer les refs blobs
+        // Retrieve blob refs
         let blob_refs = if meta.has_extent_map() {
             ObjectReader::read_extent_map(
                 meta.extent_map_offset,
@@ -603,11 +603,11 @@ impl ObjectRangeReader {
             return Err(ExofsError::InvalidSize);
         }
 
-        // Assembler en ordre de chunk_index de manière déterministe.
+        // Assemble deterministically in chunk_index order.
         let mut sorted_refs: Vec<&BlobRef> = blob_refs.iter().collect();
         sorted_refs.sort_by_key(|b| b.chunk_index);
 
-        // Identifier les chunks couvrant le range
+        // Identify chunks covering the range
         let first_chunk = range.logical_offset as usize / chunk_size;
         let last_chunk = ((end as usize) - 1) / chunk_size;
 
@@ -629,7 +629,7 @@ impl ObjectRangeReader {
 
             let blob_res = BlobReader::read_blob(bref.offset, |o, sz| read_fn(o, sz), blob_verify)?;
 
-            // Calculer l'offset dans ce chunk
+            // Compute offset within this chunk
             let chunk_start_logical = ci * chunk_size;
             let in_chunk_start = if ci == first_chunk {
                 (range.logical_offset as usize).saturating_sub(chunk_start_logical)
@@ -650,7 +650,7 @@ impl ObjectRangeReader {
             }
         }
 
-        // Évite un succès silencieux partiel sur metadata incohérente.
+        // Prevent silent partial success on inconsistent metadata.
         if result.len() != range.length {
             return Err(ExofsError::InvalidSize);
         }
@@ -660,10 +660,10 @@ impl ObjectRangeReader {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Scanner d'objets
+// Object scanner
 // ─────────────────────────────────────────────────────────────
 
-/// Scanner séquentiel de métadonnées d'objets
+/// Sequential object metadata scanner
 pub struct ObjectScanner {
     offsets: Vec<DiskOffset>,
     pos: usize,
@@ -674,7 +674,7 @@ impl ObjectScanner {
         Self { offsets, pos: 0 }
     }
 
-    /// Lit la prochaine entrée de métadonnées
+    /// Reads the next metadata entry
     pub fn next_meta<ReadFn>(
         &mut self,
         read_fn: &ReadFn,
@@ -696,10 +696,10 @@ impl ObjectScanner {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Vérification d'intégrité
+// Integrity verification
 // ─────────────────────────────────────────────────────────────
 
-/// Rapport de vérification d'objets
+/// Object verification report
 #[derive(Debug, Default)]
 pub struct ObjectIntegrityReport {
     pub checked: u64,
@@ -718,7 +718,7 @@ impl ObjectIntegrityReport {
     }
 }
 
-/// Vérifie une liste d'objets par leur offset de header
+/// Verifies a list of objects by their header offset
 pub fn verify_objects<ReadFn>(
     header_offsets: &[DiskOffset],
     read_fn: &ReadFn,
@@ -731,7 +731,7 @@ where
     for &off in header_offsets {
         report.checked = report.checked.saturating_add(1);
 
-        // 1) Valider d'abord strictement l'en-tête pour classifier les erreurs.
+        // 1) Strictly validate the header first to classify errors.
         match ObjectReader::read_meta(off, |o, sz| read_fn(o, sz)) {
             Ok(_) => {}
             Err(ExofsError::BadMagic) | Err(ExofsError::ChecksumMismatch) => {
@@ -744,7 +744,7 @@ where
             }
         }
 
-        // 2) Vérification complète (inclut content_hash).
+        // 2) Full verification (includes content_hash).
         match ObjectReader::read_object(off, |o, sz| read_fn(o, sz), ObjectVerifyMode::Full) {
             Ok(_) => {
                 report.ok = report.ok.saturating_add(1);
@@ -765,7 +765,7 @@ where
 }
 
 // ─────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -808,7 +808,7 @@ mod tests {
         )
         .test_unwrap();
 
-        // Écrire l'en-tête
+        // Write the header
         let mut off2 = off;
         let hdr_off = ObjectWriter::write_header(
             &result,
@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn bad_magic_detected_on_object() {
         let mut disk = vec![0u8; 65536];
-        // Magic invalide
+        // Invalid magic
         disk[0] = 0xFF;
         disk[1] = 0xFF;
         disk[2] = 0xFF;
@@ -881,7 +881,7 @@ mod tests {
         let r =
             ObjectReader::read_object(hdr_off, read_fn, ObjectVerifyMode::HeaderOnly).test_unwrap();
         assert!(r.data.is_empty());
-        // N'a dû lire qu'une fois (juste l'en-tête)
+        // Should have read only once (just the header)
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 

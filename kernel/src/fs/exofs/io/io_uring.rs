@@ -1,16 +1,16 @@
-//! io_uring.rs — Ring de soumission/complétion io_uring-style (no_std).
+//! io_uring.rs — io_uring-style submission/completion ring (no_std).
 //!
-//! Ce module fournit :
-//!  - `SqeOpcode`     : opcode de Submission Queue Entry.
-//!  - `IoUringSqe`    : entrée SQ (128 bytes, repr C).
-//!  - `IoUringCqe`    : entrée CQ (16 bytes, repr C).
-//!  - `IoUringSq`     : ring de soumissions (spinlock).
-//!  - `IoUringCq`     : ring de complétions (spinlock).
-//!  - `IoUringQueue`  : paire SQ+CQ + submit / reap.
+//! This module provides:
+//!  - `SqeOpcode`     : Submission Queue Entry opcode.
+//!  - `IoUringSqe`    : SQ entry (128 bytes, repr C).
+//!  - `IoUringCqe`    : CQ entry (16 bytes, repr C).
+//!  - `IoUringSq`     : submission ring (spinlock).
+//!  - `IoUringCq`     : completion ring (spinlock).
+//!  - `IoUringQueue`  : SQ+CQ pair + submit / reap.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─── SqeOpcode ────────────────────────────────────────────────────────────────
 
-/// Opcode d'une Submission Queue Entry.
+/// Opcode of a Submission Queue Entry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum SqeOpcode {
@@ -84,7 +84,7 @@ pub struct IoUringSqe {
     pub op_flags: u32,
     pub user_data: u64,
     pub blob_id: [u8; 32],
-    pub pad: [u64; 6], // padding jusqu'à 128 bytes
+    pub pad: [u64; 6], // padding up to 128 bytes
 }
 
 impl IoUringSqe {
@@ -148,7 +148,7 @@ impl IoUringSqe {
 #[repr(C)]
 pub struct IoUringCqe {
     pub user_data: u64,
-    pub result: i32, // bytes transférés (>0) ou -errno (<0)
+    pub result: i32, // transferred bytes (>0) or -errno (<0)
     pub flags: u32,
 }
 
@@ -184,7 +184,7 @@ impl IoUringCqe {
 
 // ─── IoUringSq ────────────────────────────────────────────────────────────────
 
-/// Ring de soumission (SQ) avec spinlock AtomicU64.
+/// Submission ring (SQ) with AtomicU64 spinlock.
 pub struct IoUringSq {
     ring: UnsafeCell<Vec<IoUringSqe>>,
     head: AtomicU64,
@@ -194,11 +194,11 @@ pub struct IoUringSq {
     submitted: AtomicU64,
 }
 
-// SAFETY: tous les accès au `Vec` interne passent par le spinlock `lock`,
-// et aucune référence vers le contenu de `ring` ne s'échappe hors des sections critiques.
+// SAFETY: all accesses to internal `Vec` go through spinlock `lock`,
+// and no reference into `ring` escapes critical sections.
 unsafe impl Sync for IoUringSq {}
-// SAFETY: la structure ne contient pas de pointeurs auto-référentiels et reste
-// sûre à déplacer entre threads sous les mêmes invariants de verrouillage.
+// SAFETY: the struct contains no self-referential pointers and remains
+// safe to move between threads under the same locking invariants.
 unsafe impl Send for IoUringSq {}
 
 impl IoUringSq {
@@ -257,7 +257,7 @@ impl IoUringSq {
         self.submitted.load(Ordering::Relaxed)
     }
 
-    /// Soumet un SQE dans le ring.
+    /// Submits an SQE into the ring.
     pub fn push_sqe(&self, sqe: IoUringSqe) -> ExofsResult<()> {
         if !sqe.is_valid() {
             return Err(ExofsError::InvalidArgument);
@@ -268,7 +268,7 @@ impl IoUringSq {
                 return Err(ExofsError::Resource);
             }
             let tail = self.tail.load(Ordering::Relaxed) as usize % self.depth;
-            // SAFETY: tail < depth, accès sous spinlock.
+            // SAFETY: tail < depth, access under spinlock.
             unsafe {
                 (&mut *self.ring.get())[tail] = sqe;
             }
@@ -280,14 +280,14 @@ impl IoUringSq {
         result
     }
 
-    /// Dépile le prochain SQE (RECUR-01 : while).
+    /// Pops the next SQE (RECUR-01: while).
     pub fn pop_sqe(&self) -> Option<IoUringSqe> {
         self.acquire();
         let result = if self.is_empty() {
             None
         } else {
             let head = self.head.load(Ordering::Relaxed) as usize % self.depth;
-            // SAFETY: head < depth, accès sous spinlock.
+            // SAFETY: head < depth, access under spinlock.
             let sqe = unsafe { (&*self.ring.get())[head] };
             self.head.fetch_add(1, Ordering::Relaxed);
             Some(sqe)
@@ -299,7 +299,7 @@ impl IoUringSq {
 
 // ─── IoUringCq ────────────────────────────────────────────────────────────────
 
-/// Ring de complétion (CQ).
+/// Completion ring (CQ).
 pub struct IoUringCq {
     ring: UnsafeCell<Vec<IoUringCqe>>,
     head: AtomicU64,
@@ -310,8 +310,8 @@ pub struct IoUringCq {
 }
 
 unsafe impl Sync for IoUringCq {}
-// SAFETY: la file de complétion partage le même modèle d'exclusion mutuelle
-// que la SQ et ne publie que des copies d'entrées.
+// SAFETY: the completion queue shares the same mutual exclusion model
+// as the SQ and only publishes entry copies.
 unsafe impl Send for IoUringCq {}
 
 impl IoUringCq {
@@ -365,7 +365,7 @@ impl IoUringCq {
         self.depth.saturating_sub(len as usize)
     }
 
-    /// Publie un CQE dans le ring.
+    /// Publishes a CQE into the ring.
     pub fn push_cqe(&self, cqe: IoUringCqe) -> ExofsResult<()> {
         self.acquire();
         let result = (|| {
@@ -384,7 +384,7 @@ impl IoUringCq {
         result
     }
 
-    /// Dépile le prochain CQE (RECUR-01 : while).
+    /// Pops the next CQE (RECUR-01: while).
     pub fn pop_cqe(&self) -> Option<IoUringCqe> {
         self.acquire();
         let result = if !self.has_pending() {
@@ -408,7 +408,7 @@ impl IoUringCq {
 
 // ─── IoUringQueue ─────────────────────────────────────────────────────────────
 
-/// Paire SQ + CQ avec submit_read/submit_write/reap_completions.
+/// SQ + CQ pair with submit_read/submit_write/reap_completions.
 pub struct IoUringQueue {
     pub sq: IoUringSq,
     pub cq: IoUringCq,
@@ -428,7 +428,7 @@ impl IoUringQueue {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Soumet une lecture.
+    /// Submits a read.
     pub fn submit_read(&self, blob_id: [u8; 32], off: u64, len: u32) -> ExofsResult<u64> {
         let id = self.alloc_id();
         let sqe = IoUringSqe::new_read(blob_id, off, len, id);
@@ -436,7 +436,7 @@ impl IoUringQueue {
         Ok(id)
     }
 
-    /// Soumet une écriture.
+    /// Submits a write.
     pub fn submit_write(&self, blob_id: [u8; 32], off: u64, len: u32) -> ExofsResult<u64> {
         let id = self.alloc_id();
         let sqe = IoUringSqe::new_write(blob_id, off, len, id);
@@ -444,7 +444,7 @@ impl IoUringQueue {
         Ok(id)
     }
 
-    /// Soumet un flush.
+    /// Submits a flush.
     pub fn submit_flush(&self) -> ExofsResult<u64> {
         let id = self.alloc_id();
         let sqe = IoUringSqe::new_flush(id);
@@ -452,7 +452,7 @@ impl IoUringQueue {
         Ok(id)
     }
 
-    /// Consomme les SQE en attente et remplit les CQE (simulation, RECUR-01 : while).
+    /// Consumes pending SQEs and fills CQEs (simulation, RECUR-01: while).
     pub fn process_submissions(&self) -> ExofsResult<u32> {
         let mut processed = 0u32;
         while let Some(sqe) = self.sq.pop_sqe() {
@@ -463,7 +463,7 @@ impl IoUringQueue {
         Ok(processed)
     }
 
-    /// Récolte toutes les complétions disponibles (RECUR-01 : while).
+    /// Reaps all available completions (RECUR-01: while).
     pub fn reap_completions(&self, out: &mut Vec<IoUringCqe>) -> ExofsResult<u32> {
         let mut reaped = 0u32;
         while let Some(cqe) = self.cq.pop_cqe() {

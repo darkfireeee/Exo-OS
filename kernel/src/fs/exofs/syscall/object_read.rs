@@ -1,10 +1,10 @@
-//! object_read.rs — SYS_EXOFS_OBJECT_READ (502) — lecture d'un objet ExoFS.
+//! object_read.rs — SYS_EXOFS_OBJECT_READ (502) — ExoFS object read.
 //!
-//! RÈGLE 9  : copy_to_user() pour écriture vers userspace.
-//! RÈGLE 10 : buffer de lecture sur le tas.
-//! RECUR-01 : while, pas de for.
-//! OOM-02   : try_reserve avant toute allocation.
-//! ARITH-02 : saturating_*/checked_div pour calculs d'offset.
+//! RULE 9  : copy_to_user() for writing to userspace.
+//! RULE 10 : read buffer on the heap.
+//! RECUR-01: while, no for.
+//! OOM-02  : try_reserve before any allocation.
+//! ARITH-02: saturating_*/checked_div for offset calculations.
 
 use super::object_fd::OBJECT_TABLE;
 use super::object_store;
@@ -19,29 +19,29 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille maximale d'un seul appel exofs_object_read().
+/// Maximum size of a single exofs_object_read() call.
 pub const READ_MAX_BYTES: usize = 8 * 1_024 * 1_024; // 8 MiB.
-/// Taille du buffer de lecture alloué par défaut sur le tas.
-pub const READ_BUF_DEFAULT: usize = 4_096; // 4 KiB, pour les petits reads.
+/// Default heap-allocated read buffer size.
+pub const READ_BUF_DEFAULT: usize = 4_096; // 4 KiB, for small reads.
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Arguments étendus optionnels
+// Optional extended arguments
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Arguments étendus de lecture passés optionnellement via `args_ptr`.
+/// Extended read arguments optionally passed via `args_ptr`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ReadArgs {
-    /// Offset de lecture dans le blob. Si `use_cursor != 0`, ignoré.
+    /// Read offset in the blob. Ignored if `use_cursor != 0`.
     pub offset: u64,
-    /// Nombre d'octets maximal à lire.
+    /// Maximum number of bytes to read.
     pub count: u64,
-    /// Si non-zéro, utilise et avance le curseur du fd.
+    /// If non-zero, uses and advances the fd cursor.
     pub use_cursor: u32,
-    /// Flags optionnels (0 = défaut).
+    /// Optional flags (0 = default).
     pub flags: u32,
 }
 
@@ -60,21 +60,21 @@ impl ReadArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Résultat de lecture
+// Read result
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'une opération de lecture.
+/// Result of a read operation.
 pub struct ReadResult {
-    /// Nombre d'octets effectivement lus.
+    /// Number of bytes actually read.
     pub bytes_read: usize,
-    /// Nouvel offset après la lecture.
+    /// New offset after the read.
     pub new_offset: u64,
-    /// True si l'EOF a été atteint.
+    /// True if EOF was reached.
     pub eof: bool,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique de lecture
+// Read logic
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn resolve_blob_data(blob_id: BlobId) -> ExofsResult<Arc<[u8]>> {
@@ -95,19 +95,19 @@ fn resolve_blob_data(blob_id: BlobId) -> ExofsResult<Arc<[u8]>> {
     Err(ExofsError::BlobNotFound)
 }
 
-/// Lit `count` octets depuis le blob `blob_id` à partir de `offset`.
+/// Reads `count` bytes from blob `blob_id` starting at `offset`.
 ///
-/// Remplit `buf` et retourne le nombre d'octets lus.
-/// Si `offset >= blob_size`, retourne Ok(0) (EOF).
+/// Fills `buf` and returns the number of bytes read.
+/// If `offset >= blob_size`, returns Ok(0) (EOF).
 ///
-/// OOM-02 : le buffer est fourni par l'appelant (alloué via try_reserve).
+/// OOM-02: the buffer is provided by the caller (allocated via try_reserve).
 fn read_blob(
     blob_id: BlobId,
     offset: u64,
     count: usize,
     buf: &mut [u8],
 ) -> ExofsResult<ReadResult> {
-    // Récupérer le blob depuis le cache.
+    // Fetch the blob from the cache.
     let data = resolve_blob_data(blob_id)?;
     let blob_size = data.len();
 
@@ -120,14 +120,14 @@ fn read_blob(
     }
 
     let start = offset as usize;
-    // ARITH-02 : checked_add pour éviter overflow.
+    // ARITH-02: checked_add to avoid overflow.
     let end = start
         .checked_add(count)
         .map(|e| e.min(blob_size))
         .unwrap_or(blob_size);
     let n = end.saturating_sub(start);
 
-    // Copier dans buf (RECUR-01 : while).
+    // Copy into buf (RECUR-01: while).
     let mut i = 0usize;
     while i < n {
         buf[i] = data[start.wrapping_add(i)];
@@ -142,9 +142,9 @@ fn read_blob(
     })
 }
 
-/// Effectue une lecture complète depuis un fd.
+/// Performs a full read from an fd.
 ///
-/// Si `use_cursor`, l'offset courant du fd est utilisé et le curseur avancé.
+/// If `use_cursor`, the current fd offset is used and the cursor is advanced.
 fn read_fd(
     fd: u32,
     offset: u64,
@@ -152,27 +152,27 @@ fn read_fd(
     use_cursor: bool,
     buf: &mut Vec<u8>,
 ) -> ExofsResult<ReadResult> {
-    // Vérification des droits.
+    // Check rights.
     OBJECT_TABLE.check_readable(fd)?;
 
-    // Récupérer le blob_id.
+    // Fetch the blob_id.
     let entry = OBJECT_TABLE.get(fd)?;
     let blob_id = entry.blob_id;
 
-    // Déterminer l'offset effectif.
+    // Determine the effective offset.
     let effective_offset = if use_cursor { entry.cursor } else { offset };
 
-    // S'assurer que le buffer est suffisant (OOM-02).
+    // Ensure the buffer is large enough (OOM-02).
     if buf.len() < count {
         buf.try_reserve(count.saturating_sub(buf.len()))
             .map_err(|_| ExofsError::NoMemory)?;
         buf.resize(count, 0u8);
     }
 
-    // Lire le blob.
+    // Read the blob.
     let result = read_blob(blob_id, effective_offset, count, &mut buf[..count])?;
 
-    // Avancer le curseur si demandé.
+    // Advance the cursor if requested.
     if use_cursor && result.bytes_read > 0 {
         OBJECT_TABLE.set_cursor(fd, result.new_offset)?;
     }
@@ -184,13 +184,13 @@ fn read_fd(
 // Handler syscall SYS_EXOFS_OBJECT_READ (502)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_object_read(fd, buf_ptr, count, offset, args_ptr, _) → bytes_read ou errno`
+/// `exofs_object_read(fd, buf_ptr, count, offset, args_ptr, _) -> bytes_read or errno`
 ///
-/// - `fd`       : descripteur de fichier ExoFS (≥ 4).
-/// - `buf_ptr`  : pointeur userspace vers le buffer de destination.
-/// - `count`    : nombre d'octets à lire.
-/// - `offset`   : offset dans le blob (ignoré si ReadArgs.use_cursor != 0).
-/// - `args_ptr` : pointeur optionnel vers `ReadArgs`.
+/// - `fd`       : ExoFS file descriptor (>= 4).
+/// - `buf_ptr`  : userspace pointer to destination buffer.
+/// - `count`    : number of bytes to read.
+/// - `offset`   : offset in the blob (ignored if ReadArgs.use_cursor != 0).
+/// - `args_ptr` : optional pointer to `ReadArgs`.
 pub fn sys_exofs_object_read(
     fd: u64,
     buf_ptr: u64,
@@ -199,7 +199,7 @@ pub fn sys_exofs_object_read(
     args_ptr: u64,
     cap_rights: u64,
 ) -> i64 {
-    // 1. Valider les arguments de base.
+    // 1. Validate basic arguments.
     let fd_u32 = match validate_fd(fd) {
         Ok(f) => f,
         Err(e) => return e,
@@ -216,9 +216,9 @@ pub fn sys_exofs_object_read(
         Err(e) => return e,
     };
 
-    // 2. Lire les ReadArgs optionnels.
+    // 2. Read optional ReadArgs.
     let (effective_offset, effective_count, use_cursor) = if args_ptr != 0 {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         match unsafe { super::validation::copy_struct_from_user::<ReadArgs>(args_ptr) } {
             Ok(a) => {
                 let off = if a.use_cursor != 0 {
@@ -239,14 +239,14 @@ pub fn sys_exofs_object_read(
         return 0;
     }
 
-    // FIX-SEC-T0.4 : vérif capability RÉELLE (le process doit détenir une cap READ sur
-    // l'objet du fd — obtenue à l'open). Remplace le faux verify_cap (bitmask).
+    // FIX-SEC-T0.4: REAL capability check (the process must hold a READ cap on
+    // the fd's object — obtained on open). Replaces the fake verify_cap (bitmask).
     let _ = cap_rights;
     if let Err(e) = super::captable::check_fd(fd_u32, CapabilityType::ExoFsObjectRead) {
         return e;
     }
 
-    // Zero-Trust : vérification MLS par processus (labels + trust state).
+    // Zero-Trust: per-process MLS check (labels + trust state).
     {
         let tcb = crate::scheduler::core::switch::current_thread_raw();
         let pid = if !tcb.is_null() {
@@ -266,14 +266,14 @@ pub fn sys_exofs_object_read(
         }
     }
 
-    // 3. Allouer le buffer de lecture sur le tas (RÈGLE 10, OOM-02).
+    // 3. Allocate the read buffer on the heap (RULE 10, OOM-02).
     let mut read_buf: Vec<u8> = Vec::new();
     read_buf
         .try_reserve(effective_count)
         .map_err(|_| ENOMEM as i64)
         .and_then(|_| {
             read_buf.resize(effective_count, 0u8);
-            // 4. Lire depuis le fd.
+            // 4. Read from the fd.
             read_fd(
                 fd_u32,
                 effective_offset,
@@ -286,7 +286,7 @@ pub fn sys_exofs_object_read(
                 if result.bytes_read == 0 {
                     return Ok(0i64); // EOF
                 }
-                // 5. Copier vers userspace (RÈGLE 9 : copy_to_user).
+                // 5. Copy to userspace (RULE 9: copy_to_user).
                 write_user_buf(buf_ptr, &read_buf[..result.bytes_read])?;
                 Ok(result.bytes_read as i64)
             })
@@ -295,18 +295,18 @@ pub fn sys_exofs_object_read(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers utilitaires
+// Utility helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule le nombre d'octets restants dans un blob à partir d'un offset.
-/// ARITH-02 : saturating_sub.
+/// Computes the number of bytes remaining in a blob from an offset.
+/// ARITH-02: saturating_sub.
 #[inline]
 pub fn bytes_remaining(blob_size: u64, offset: u64) -> u64 {
     blob_size.saturating_sub(offset)
 }
 
-/// Calcule le nombre de pages complètes contenues dans `bytes`.
-/// ARITH-02 : checked_div.
+/// Computes the number of full pages contained in `bytes`.
+/// ARITH-02: checked_div.
 #[inline]
 pub fn pages_in(bytes: u64, page_size: u64) -> u64 {
     if page_size == 0 {
@@ -315,8 +315,8 @@ pub fn pages_in(bytes: u64, page_size: u64) -> u64 {
     bytes.checked_div(page_size).unwrap_or(0)
 }
 
-/// Aligne un offset vers le haut sur `align` (puissance de 2).
-/// ARITH-02 : checked_add + wrapping_sub + masque.
+/// Aligns an offset up to `align` (power of 2).
+/// ARITH-02: checked_add + wrapping_sub + mask.
 #[inline]
 pub fn align_up(offset: u64, align: u64) -> Option<u64> {
     if align == 0 {
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn test_pages_in_zero_page_size() {
-        assert_eq!(pages_in(4096, 0), 0); // checked_div evite division par zéro.
+        assert_eq!(pages_in(4096, 0), 0); // checked_div avoids division by zero.
     }
 
     #[test]
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_sys_read_null_buf() {
-        // buf_ptr == 0 → EFAULT
+        // buf_ptr == 0 -> EFAULT
         assert_eq!(sys_exofs_object_read(4, 0, 100, 0, 0, 0), EFAULT);
     }
 
@@ -414,41 +414,41 @@ mod tests {
 
     #[test]
     fn test_read_blob_eof() {
-        // Créer un BlobId inexistant dans le cache → BlobNotFound.
+        // Create a BlobId not present in the cache -> BlobNotFound.
         let blob = BlobId([0xABu8; 32]);
         let mut buf = [0u8; 64];
         let r = read_blob(blob, 0, 64, &mut buf);
-        // BlobNotFound car pas dans le cache (non fatal, comportement attendu).
+        // BlobNotFound because not in cache (non-fatal, expected behavior).
         assert!(r.is_err());
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Scatter-read : lecture en plusieurs segments
+// Scatter-read: multi-segment read
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Un segment de scatter-read : offset + longueur dans le blob.
+/// A scatter-read segment: offset + length in the blob.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReadSegment {
-    /// Offset dans le blob.
+    /// Offset in the blob.
     pub offset: u64,
-    /// Nombre d'octets à lire.
+    /// Number of bytes to read.
     pub count: u64,
-    /// Pointeur userspace vers le buffer de destination.
+    /// Userspace pointer to destination buffer.
     pub buf_ptr: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<ReadSegment>() == 24);
 
-/// Nombre maximum de segments de scatter-read dans un seul appel.
+/// Maximum number of scatter-read segments in a single call.
 pub const MAX_SCATTER_SEGMENTS: usize = 16;
 
-/// Effectue un scatter-read sur un seul BlobId : plusieurs segments disjoints.
+/// Performs a scatter-read on a single BlobId: multiple disjoint segments.
 ///
-/// Retourne le nombre total d'octets lus.
-/// RECUR-01 : while.
-/// OOM-02 : try_reserve pour le buffer temporaire.
+/// Returns the total number of bytes read.
+/// RECUR-01: while.
+/// OOM-02: try_reserve for the temporary buffer.
 pub fn scatter_read(blob_id: BlobId, segments: &[ReadSegment]) -> ExofsResult<u64> {
     let n_segs = segments.len().min(MAX_SCATTER_SEGMENTS);
     let mut total: u64 = 0u64;
@@ -462,15 +462,15 @@ pub fn scatter_read(blob_id: BlobId, segments: &[ReadSegment]) -> ExofsResult<u6
         }
         let count = (seg.count as usize).min(READ_MAX_BYTES);
 
-        // Buffer temporaire sur le tas (OOM-02).
+        // Temporary buffer on the heap (OOM-02).
         let mut tmp: Vec<u8> = Vec::new();
         tmp.try_reserve(count).map_err(|_| ExofsError::NoMemory)?;
         tmp.resize(count, 0u8);
 
         let result = read_blob(blob_id, seg.offset, count, &mut tmp)?;
         if result.bytes_read > 0 {
-            // Copier vers userspace (RÈGLE 9).
-            // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+            // Copy to userspace (RULE 9).
+            // SAFETY: security invariant verified by the calling function's preconditions.
             unsafe {
                 super::validation::copy_to_user(
                     seg.buf_ptr as *mut u8,
@@ -486,8 +486,8 @@ pub fn scatter_read(blob_id: BlobId, segments: &[ReadSegment]) -> ExofsResult<u6
     Ok(total)
 }
 
-/// Calcule combien d'octets peuvent être lus sans dépasser la fin du blob.
-/// ARITH-02 : checked_add, saturating_sub.
+/// Computes how many bytes can be read without exceeding the end of the blob.
+/// ARITH-02: checked_add, saturating_sub.
 #[inline]
 pub fn clamp_read_count(offset: u64, count: usize, blob_size: u64) -> usize {
     if offset >= blob_size {
@@ -497,8 +497,8 @@ pub fn clamp_read_count(offset: u64, count: usize, blob_size: u64) -> usize {
     count.min(remaining as usize)
 }
 
-/// Vérifie si un offset+count est valide pour un blob de taille donnée.
-/// ARITH-02 : checked_add.
+/// Checks whether an offset+count is valid for a blob of a given size.
+/// ARITH-02: checked_add.
 #[inline]
 pub fn is_range_valid(offset: u64, count: u64, blob_size: u64) -> bool {
     if count == 0 {
@@ -547,7 +547,7 @@ mod tests_extended {
 
     #[test]
     fn test_is_range_valid_zero_count() {
-        assert!(is_range_valid(9999, 0, 100)); // Zero count toujours valide.
+        assert!(is_range_valid(9999, 0, 100)); // Zero count always valid.
     }
 
     #[test]

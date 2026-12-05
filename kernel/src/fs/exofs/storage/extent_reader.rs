@@ -1,17 +1,17 @@
 // kernel/src/fs/exofs/storage/extent_reader.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Lecture d'extensions (extents) disque — ExoFS
+// Disk Extent Reading — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// ExtentReader lit un extent (plage de blocs contigus) depuis le disque,
-// optionnellement via le cache de blocs.
+// ExtentReader reads an extent (contiguous block range) from disk,
+// optionally via the block cache.
 //
-// Règles ExoFS :
-// - HDR-03   : vérifier l'étendue avant lecture.
-// - ARITH-02 : checked_add pour les offsets.
-// - OOM-02   : try_reserve avant allocations.
+// ExoFS rules:
+// - HDR-03   : verify extent bounds before reading.
+// - ARITH-02 : checked_add for offsets.
+// - OOM-02   : try_reserve before allocations.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::block_cache::BlockCache;
@@ -54,7 +54,7 @@ impl ExtentReader {
         }
     }
 
-    /// Lit `size` octets depuis `offset`.
+    /// Reads `size` bytes starting at `offset`.
     pub fn read(
         &self,
         offset: DiskOffset,
@@ -87,7 +87,7 @@ impl ExtentReader {
         })
     }
 
-    /// Lit un extent en découpant par blocs.
+    /// Reads an extent block by block.
     pub fn read_blocks(
         &self,
         offset: DiskOffset,
@@ -127,7 +127,7 @@ impl ExtentReader {
 
             if n == 0 {
                 break;
-            } // EOF prématuré.
+            } // Premature EOF.
         }
 
         let bytes_read = out.len() as u64;
@@ -145,7 +145,7 @@ impl ExtentReader {
         })
     }
 
-    /// Lit un bloc via le cache.
+    /// Reads a block via the cache.
     pub fn read_cached(
         &self,
         offset: DiskOffset,
@@ -171,7 +171,7 @@ impl ExtentReader {
         })
     }
 
-    /// Lit un extent multi-blocs via le cache (bloc par bloc).
+    /// Reads a multi-block extent via the cache (block by block).
     pub fn read_cached_blocks(
         &self,
         offset: DiskOffset,
@@ -237,7 +237,7 @@ impl Default for ExtentReader {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// scatter_read — lecture dispersée sur plusieurs extents
+// scatter_read — scattered read across multiple extents
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct ScatterReadItem {
@@ -338,11 +338,11 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GatherReadItem — lecture sur liste d'extents vers un seul buffer
+// GatherReadItem — read across a list of extents into a single buffer
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl ExtentReader {
-    /// Lit une liste d'extents et concatène les données dans un seul Vec.
+    /// Reads a list of extents and concatenates the data into a single Vec.
     pub fn gather_read(
         &self,
         extents: &[Extent],
@@ -362,7 +362,7 @@ impl ExtentReader {
         Ok(out)
     }
 
-    /// Lit une portion d'un extent (read partiel).
+    /// Reads a portion of an extent (partial read).
     pub fn read_partial(
         &self,
         extent: &Extent,
@@ -402,7 +402,7 @@ pub struct ExtentReaderStats {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExtentIterator — itère sur un extent bloc par bloc
+// ExtentIterator — iterates over an extent block by block
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct ExtentBlockIterator {
@@ -441,7 +441,7 @@ impl ExtentBlockIterator {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

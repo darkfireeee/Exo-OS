@@ -1,9 +1,9 @@
-//! Journal d'audit cryptographique ExoFS.
+//! ExoFS cryptographic audit log.
 //!
-//! Enregistre toutes les opérations sensibles (génération, rotation, révocation,
-//! chiffrement, déchiffrement) dans un ring buffer protégé par spinlock.
+//! Records all sensitive operations (generation, rotation, revocation,
+//! encryption, decryption) in a spinlock-protected ring buffer.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::key_storage::KeySlotId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -11,40 +11,40 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Capacité du ring buffer d'audit.
+/// Audit ring buffer capacity.
 pub const AUDIT_RING_SIZE: usize = 256;
-/// Longueur maximale du champ de détail.
+/// Maximum length of the detail field.
 pub const AUDIT_DETAIL_LEN: usize = 48;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AuditKind
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Type d'événement cryptographique.
+/// Cryptographic event type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditKind {
-    /// Génération d'une nouvelle clé.
+    /// Generation of a new key.
     KeyGenerated,
-    /// Chargement d'une clé.
+    /// Loading of a key.
     KeyLoaded,
-    /// Révocation d'une clé.
+    /// Revocation of a key.
     KeyRevoked,
-    /// Rotation d'une clé.
+    /// Rotation of a key.
     KeyRotated,
-    /// Chiffrement d'un blob.
+    /// Encryption of a blob.
     BlobEncrypted,
-    /// Déchiffrement d'un blob.
+    /// Decryption of a blob.
     BlobDecrypted,
-    /// Échec d'authentification.
+    /// Authentication failure.
     AuthFailure,
-    /// Shredding cryptographique.
+    /// Cryptographic shredding.
     BlobShredded,
-    /// Wrapping d'une clé.
+    /// Key wrapping.
     KeyWrapped,
-    /// Unwrapping d'une clé.
+    /// Key unwrapping.
     KeyUnwrapped,
 }
 
@@ -69,25 +69,25 @@ impl core::fmt::Display for AuditKind {
 // AuditEntry
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée d'audit (taille fixe pour le ring buffer).
+/// Audit entry (fixed size for the ring buffer).
 #[derive(Debug, Clone, Copy)]
 pub struct AuditEntry {
-    /// Numéro de séquence monotone.
+    /// Monotonic sequence number.
     pub seq: u64,
-    /// Horodatage (TSC ou compteur).
+    /// Timestamp (TSC or counter).
     pub ts: u64,
-    /// Type d'événement.
+    /// Event type.
     pub kind: AuditKind,
-    /// Slot de clé concerné (optionnel).
+    /// Affected key slot (optional).
     pub slot_id: Option<KeySlotId>,
-    /// Code de résultat : 0 = succès, 1 = erreur.
+    /// Result code: 0 = success, 1 = error.
     pub result: u8,
-    /// Détail court (texte encodé UTF-8, longueur fixe).
+    /// Short detail (UTF-8 encoded text, fixed length).
     pub detail: [u8; AUDIT_DETAIL_LEN],
 }
 
 impl AuditEntry {
-    /// Crée une entrée de succès.
+    /// Creates a success entry.
     pub fn success(seq: u64, ts: u64, kind: AuditKind, slot_id: Option<KeySlotId>) -> Self {
         Self {
             seq,
@@ -99,7 +99,7 @@ impl AuditEntry {
         }
     }
 
-    /// Crée une entrée d'erreur avec un message court.
+    /// Creates an error entry with a short message.
     pub fn error(
         seq: u64,
         ts: u64,
@@ -120,12 +120,12 @@ impl AuditEntry {
         }
     }
 
-    /// Retourne `true` si l'entrée représente un succès.
+    /// Returns `true` if the entry represents a success.
     pub fn is_success(&self) -> bool {
         self.result == 0
     }
 
-    /// Message de détail décodé.
+    /// Decoded detail message.
     pub fn detail_str(&self) -> &[u8] {
         let end = self
             .detail
@@ -140,9 +140,9 @@ impl AuditEntry {
 // CryptoAuditLog
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Journal d'audit cryptographique ring buffer.
+/// Ring buffer cryptographic audit log.
 ///
-/// Thread-safe via combinaison atomics + UnsafeCell (spinlock implicite sur `write_pos`).
+/// Thread-safe via combination of atomics + UnsafeCell (implicit spinlock on `write_pos`).
 pub struct CryptoAuditLog {
     buf: [core::cell::UnsafeCell<AuditEntry>; AUDIT_RING_SIZE],
     write_pos: AtomicUsize,
@@ -150,15 +150,15 @@ pub struct CryptoAuditLog {
     lock: AtomicU64,
 }
 
-// SAFETY: protégé par spinlock atomique.
+// SAFETY: protected by atomic spinlock.
 unsafe impl Sync for CryptoAuditLog {}
 unsafe impl Send for CryptoAuditLog {}
 
-/// Instance globale.
+/// Global instance.
 pub static AUDIT_LOG: CryptoAuditLog = CryptoAuditLog::new_const();
 
 impl CryptoAuditLog {
-    /// Constructeur const.
+    /// Const constructor.
     pub const fn new_const() -> Self {
         const ZERO_ENTRY: core::cell::UnsafeCell<AuditEntry> =
             core::cell::UnsafeCell::new(AuditEntry {
@@ -190,7 +190,7 @@ impl CryptoAuditLog {
         self.lock.store(0, Ordering::Release);
     }
 
-    /// Enregistre une entrée.
+    /// Records an entry.
     pub fn record(&self, kind: AuditKind, slot_id: Option<KeySlotId>, ts: u64, ok: bool) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let entry = if ok {
@@ -200,14 +200,14 @@ impl CryptoAuditLog {
         };
         self.acquire();
         let pos = self.write_pos.fetch_add(1, Ordering::Relaxed) % AUDIT_RING_SIZE;
-        // SAFETY: lock pris.
+        // SAFETY: lock held.
         unsafe {
             (*self.buf[pos].get()) = entry;
         }
         self.release();
     }
 
-    /// Retourne les N dernières entrées.
+    /// Returns the last N entries.
     ///
     /// OOM-02.
     pub fn tail(&self, n: usize) -> ExofsResult<Vec<AuditEntry>> {
@@ -219,14 +219,14 @@ impl CryptoAuditLog {
         let write_pos = self.write_pos.load(Ordering::Relaxed);
         for i in 0..n {
             let idx = write_pos.wrapping_sub(1).wrapping_sub(i) % AUDIT_RING_SIZE;
-            // SAFETY: lock pris.
+            // SAFETY: lock held.
             out.push(unsafe { *self.buf[idx].get() });
         }
         self.release();
         Ok(out)
     }
 
-    /// Filtre les entrées par type.
+    /// Filters entries by type.
     ///
     /// OOM-02.
     pub fn filter_by_kind(&self, kind: AuditKind) -> ExofsResult<Vec<AuditEntry>> {
@@ -241,7 +241,7 @@ impl CryptoAuditLog {
         Ok(out)
     }
 
-    /// Filtre les entrées en erreur.
+    /// Filters error entries.
     ///
     /// OOM-02.
     pub fn filter_errors(&self) -> ExofsResult<Vec<AuditEntry>> {
@@ -256,14 +256,14 @@ impl CryptoAuditLog {
         Ok(out)
     }
 
-    /// Nombre total d'entrées écrites (peut dépasser AUDIT_RING_SIZE).
+    /// Total number of entries written (may exceed AUDIT_RING_SIZE).
     pub fn total_written(&self) -> u64 {
         self.seq.load(Ordering::Relaxed)
     }
 
-    /// Efface le journal (réinitialise le pointeur d'écriture).
+    /// Clears the log (resets the write pointer).
     ///
-    /// SECURITY : n'efface pas le contenu des entrées — utiliser `clear_secure` si nécessaire.
+    /// SECURITY: does not erase entry contents — use `clear_secure` if needed.
     pub fn clear(&self) {
         self.acquire();
         self.write_pos.store(0, Ordering::Relaxed);
@@ -366,10 +366,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Rapport d'audit
+// Audit report
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résumé statistique du journal d'audit.
+/// Statistical summary of the audit log.
 #[derive(Debug, Clone)]
 pub struct AuditSummary {
     pub total_events: u64,
@@ -380,7 +380,7 @@ pub struct AuditSummary {
 }
 
 impl CryptoAuditLog {
-    /// Calcule un résumé statistique des événements.
+    /// Computes a statistical summary of events.
     pub fn summary(&self) -> ExofsResult<AuditSummary> {
         let entries = self.tail(AUDIT_RING_SIZE)?;
         let mut s = AuditSummary {
@@ -411,7 +411,7 @@ impl CryptoAuditLog {
         Ok(s)
     }
 
-    /// Retourne toutes les entrées liées à un slot particulier.
+    /// Returns all entries linked to a specific slot.
     ///
     /// OOM-02.
     pub fn filter_by_slot(&self, slot: KeySlotId) -> ExofsResult<Vec<AuditEntry>> {
@@ -426,7 +426,7 @@ impl CryptoAuditLog {
         Ok(out)
     }
 
-    /// Retourne toutes les entrées dans un intervalle de séquences.
+    /// Returns all entries within a sequence range.
     ///
     /// OOM-02.
     pub fn range(&self, from_seq: u64, to_seq: u64) -> ExofsResult<Vec<AuditEntry>> {

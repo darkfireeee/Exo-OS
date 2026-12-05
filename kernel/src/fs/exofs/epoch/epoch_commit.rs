@@ -1,24 +1,24 @@
 // kernel/src/fs/exofs/epoch/epoch_commit.rs
 //
 // =============================================================================
-// Protocole de commit Epoch — 3 barrières NVMe OBLIGATOIRES
+// Epoch commit protocol — 3 MANDATORY NVMe barriers
 // Ring 0 · no_std · Exo-OS
 // =============================================================================
 //
-// RÈGLE EPOCH-01 (CRITIQUE) : ordre des écritures INVIOLABLE :
-//   Phase 1 : write(payload) → nvme_flush()          ← BARRIÈRE 1
-//   Phase 2 : write(EpochRoot) → nvme_flush()        ← BARRIÈRE 2
-//   Phase 3 : write(EpochRecord→slot) → nvme_flush() ← BARRIÈRE 3
+// RULE EPOCH-01 (CRITICAL): INVIOLABLE write ordering:
+//   Phase 1: write(payload) → nvme_flush()          ← BARRIER 1
+//   Phase 2: write(EpochRoot) → nvme_flush()        ← BARRIER 2
+//   Phase 3: write(EpochRecord→slot) → nvme_flush() ← BARRIER 3
 //
-// Inverser cet ordre = corruption garantie au prochain reboot.
+// Inverting this order = guaranteed corruption on next reboot.
 //
-// RÈGLE DEAD-01  : EPOCH_COMMIT_LOCK jamais acquis par le GC.
-// RÈGLE EPOCH-03 : EPOCH_COMMIT_LOCK — un seul commit à la fois.
-// RÈGLE EPOCH-05 : commit anticipé si EpochRoot > 500 objets.
-// RÈGLE DAG-01   : epoch/ ne doit PAS importer storage/ directement.
-//                  Les dépendances envers le superblock sont injectées via callbacks.
-// RÈGLE ARITH-02 : checked_add/saturating_* pour toute arithmétique.
-// RÈGLE OOM-02   : try_reserve avant push.
+// RULE DEAD-01  : EPOCH_COMMIT_LOCK is never acquired by GC.
+// RULE EPOCH-03 : EPOCH_COMMIT_LOCK — only one commit at a time.
+// RULE EPOCH-05 : early commit if EpochRoot > 500 objects.
+// RULE DAG-01   : epoch/ must NOT import storage/ directly.
+//                 Dependencies on the superblock are injected via callbacks.
+// RULE ARITH-02 : checked_add/saturating_* for all arithmetic.
+// RULE OOM-02   : try_reserve before push.
 
 use core::fmt;
 
@@ -33,38 +33,38 @@ use crate::fs::exofs::epoch::epoch_root::EpochRootInMemory;
 use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
 // =============================================================================
-// CommitCallbacks — injection de dépendances (pas d'import storage/)
+// CommitCallbacks — dependency injection (no storage/ import)
 // =============================================================================
 
-/// Callbacks injectés par la couche storage pour le commit.
+/// Callbacks injected by the storage layer for the commit.
 ///
-/// RÈGLE DAG-01 : epoch/ n'importe PAS storage/. Les dépendances sont
-/// passées par pointeurs de fonctions en `const fn`-compatible.
+/// RULE DAG-01: epoch/ does NOT import storage/. Dependencies are
+/// passed via `const fn`-compatible function pointers.
 pub struct CommitCallbacks<'a> {
-    /// Lit l'EpochId courant du superblock.
+    /// Reads the current EpochId from the superblock.
     pub get_current_epoch: &'a dyn Fn() -> EpochId,
-    /// Avance l'EpochId du superblock après commit réussi.
+    /// Advances the superblock EpochId after a successful commit.
     pub advance_epoch: &'a dyn Fn(EpochId) -> ExofsResult<()>,
-    /// Horodatage TSC.
+    /// TSC timestamp.
     pub get_tsc: &'a dyn Fn() -> u64,
-    /// Écrit `data` à l'`offset` disque ; retourne bytes_written.
+    /// Writes `data` at disk `offset`; returns bytes_written.
     pub write_fn: &'a dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
 }
 
 // =============================================================================
-// CommitResult — résultat d'un commit Epoch réussi
+// CommitResult — result of a successful Epoch commit
 // =============================================================================
 
-/// Résultat d'un commit Epoch réussi.
+/// Result of a successful Epoch commit.
 #[derive(Debug)]
 pub struct CommitResult {
-    /// Identifiant du nouvel epoch committé.
+    /// Identifier of the newly committed epoch.
     pub epoch_id: EpochId,
-    /// Offset disque du slot écrit.
+    /// Disk offset of the written slot.
     pub slot_offset: DiskOffset,
-    /// Nombre d'objets committés (total modified + deleted).
+    /// Number of committed objects (total modified + deleted).
     pub object_count: u32,
-    /// Durée du commit en cycles TSC.
+    /// Commit duration in TSC cycles.
     pub duration_cycles: u64,
 }
 
@@ -79,44 +79,44 @@ impl fmt::Display for CommitResult {
 }
 
 // =============================================================================
-// CommitInput — paramètres d'un commit
+// CommitInput — parameters for a commit
 // =============================================================================
 
-/// Paramètres d'entrée pour le protocole de commit Epoch.
+/// Input parameters for the Epoch commit protocol.
 pub struct CommitInput<'a> {
-    /// EpochRoot contenant les modifications.
+    /// EpochRoot containing the modifications.
     pub root: &'a EpochRootInMemory,
-    /// Callbacks vers la couche storage (RÈGLE DAG-01).
+    /// Callbacks to the storage layer (RULE DAG-01).
     pub callbacks: CommitCallbacks<'a>,
-    /// Offset disque où l'EpochRoot sérialisé a été écrit (après Phase 2).
+    /// Disk offset where the serialized EpochRoot was written (after Phase 2).
     pub root_disk_offset: DiskOffset,
-    /// Offset disque du slot cible pour l'EpochRecord (A, B ou C).
+    /// Disk offset of the target slot for the EpochRecord (A, B, or C).
     pub slot_offset: DiskOffset,
-    /// Offset disque du slot précédent validé (0 si aucun).
+    /// Disk offset of the previously validated slot (0 if none).
     pub prev_slot_offset: DiskOffset,
-    /// Flags additionnels à fusionner dans l'EpochRecord.
+    /// Additional flags to merge into the EpochRecord.
     pub extra_flags: EpochFlags,
 }
 
 // =============================================================================
-// Protocole de commit — 3 phases + 3 barrières
+// Commit protocol — 3 phases + 3 barriers
 // =============================================================================
 
-/// Exécute le protocole de commit Epoch complet avec les 3 barrières NVMe.
+/// Executes the full Epoch commit protocol with all 3 NVMe barriers.
 ///
-/// # Invariant de sécurité
-/// Cette fonction est la SEULE à pouvoir avancer l'EpochId du superblock.
-/// Elle est protégée par EPOCH_COMMIT_LOCK (règle EPOCH-03).
+/// # Safety invariant
+/// This function is the ONLY one allowed to advance the superblock EpochId.
+/// It is protected by EPOCH_COMMIT_LOCK (rule EPOCH-03).
 ///
-/// # Ordre des opérations (INVIOLABLE — règle EPOCH-01)
-/// 1. Écriture payload (déjà faite par l'appelant) + BARRIÈRE 1.
-/// 2. Écriture EpochRoot (déjà faite par l'appelant) + BARRIÈRE 2.
-/// 3. Écriture EpochRecord dans slot + BARRIÈRE 3.
+/// # Operation order (INVIOLABLE — rule EPOCH-01)
+/// 1. Payload write (already done by caller) + BARRIER 1.
+/// 2. EpochRoot write (already done by caller) + BARRIER 2.
+/// 3. EpochRecord write into slot + BARRIER 3.
 ///
-/// # Retour
-/// - `Ok(CommitResult)` : epoch committé, superblock mis à jour.
-/// - `Err(ExofsError::CommitInProgress)` : lock déjà tenu.
-/// - Autres erreurs : I/O failure, overflow, OOM, etc.
+/// # Returns
+/// - `Ok(CommitResult)`: epoch committed, superblock updated.
+/// - `Err(ExofsError::CommitInProgress)`: lock already held.
+/// - Other errors: I/O failure, overflow, OOM, etc.
 fn record_commit_abort() {
     let mut lock = EPOCH_COMMIT_LOCK.lock();
     lock.aborted_commits = lock.aborted_commits.saturating_add(1);
@@ -134,16 +134,16 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
         lock.commit_seq = lock.commit_seq.wrapping_add(1);
     }
 
-    // Calcul du prochain EpochId.
+    // Compute the next EpochId.
     let current_epoch = (input.callbacks.get_current_epoch)();
     let next_epoch = current_epoch.next().ok_or_else(|| {
         record_commit_abort();
         ExofsError::OffsetOverflow
     })?;
 
-    // ── Phase 1 : BARRIÈRE après payload ───────────────────────────────────
-    // Le payload a été écrit par l'appelant AVANT cet appel.
-    // RÈGLE EPOCH-01 Phase 1 : nvme_flush() ← OBLIGATOIRE.
+    // ── Phase 1: BARRIER after payload ─────────────────────────────────────
+    // The payload was written by the caller BEFORE this call.
+    // RULE EPOCH-01 Phase 1: nvme_flush() ← MANDATORY.
     if let Err(e) = nvme_barrier_after_data() {
         record_commit_abort();
         EPOCH_STATS.inc_barrier_failures();
@@ -152,9 +152,9 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     EPOCH_STATS.inc_barriers_data();
     crate::scheduler::core::switch::maybe_yield_kthread();
 
-    // ── Phase 2 : BARRIÈRE après EpochRoot ─────────────────────────────────
-    // L'EpochRoot a été sérialisé et écrit AVANT cet appel.
-    // RÈGLE EPOCH-01 Phase 2 : nvme_flush() ← OBLIGATOIRE.
+    // ── Phase 2: BARRIER after EpochRoot ───────────────────────────────────
+    // The EpochRoot was serialized and written BEFORE this call.
+    // RULE EPOCH-01 Phase 2: nvme_flush() ← MANDATORY.
     if let Err(e) = nvme_barrier_after_root() {
         record_commit_abort();
         EPOCH_STATS.inc_barrier_failures();
@@ -163,13 +163,13 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     EPOCH_STATS.inc_barriers_root();
     crate::scheduler::core::switch::maybe_yield_kthread();
 
-    // ── Phase 3 : Écriture de l'EpochRecord dans le slot ──────────────────
+    // ── Phase 3: Write EpochRecord into slot ───────────────────────────────
     let object_count = input.root.total_entries() as u32;
     let mut flags = input.root.flags;
     flags.set(EpochFlags::COMMITTED);
     flags.merge(input.extra_flags);
 
-    // Sélectionne un ObjectId représentatif (premier objet modifié, sinon zéro).
+    // Select a representative ObjectId (first modified object, otherwise zero).
     let root_oid = input
         .root
         .modified_objects
@@ -177,7 +177,7 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
         .map(|e| ObjectId(e.object_id))
         .unwrap_or(ObjectId([0u8; 32]));
 
-    // Création de l'EpochRecord (104 octets, sans object_count).
+    // Create EpochRecord (104 bytes, without object_count).
     let tsc_now = (input.callbacks.get_tsc)();
     let record = EpochRecord::new(
         next_epoch,
@@ -188,10 +188,10 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
         input.prev_slot_offset,
     );
 
-    // Sérialise l'EpochRecord en tableau de 104 octets.
+    // Serialize EpochRecord into a 104-byte array.
     let record_bytes = record.to_bytes();
 
-    // Écriture physique dans le slot.
+    // Physical write into the slot.
     let bytes_written =
         (input.callbacks.write_fn)(&record_bytes, input.slot_offset).map_err(|e| {
             record_commit_abort();
@@ -199,17 +199,17 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
         })?;
     crate::scheduler::core::switch::maybe_yield_kthread();
 
-    // Vérification bytes_written (RÈGLE WRITE-01).
+    // Check bytes_written (RULE WRITE-01).
     if bytes_written != 104 {
         record_commit_abort();
         EPOCH_STATS.inc_partial_commits();
         return Err(ExofsError::PartialWrite);
     }
 
-    // RÈGLE EPOCH-01 Phase 3 : barrière finale OBLIGATOIRE.
+    // RULE EPOCH-01 Phase 3: MANDATORY final barrier.
     if let Err(e) = nvme_barrier_after_record() {
-        // Le record est écrit mais la barrière a échoué : état ambigu.
-        // Le commit est considéré comme avorté.
+        // The record is written but the barrier failed: ambiguous state.
+        // The commit is considered aborted.
         record_commit_abort();
         EPOCH_STATS.inc_barrier_failures();
         return Err(e);
@@ -217,14 +217,14 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     EPOCH_STATS.inc_barriers_record();
     crate::scheduler::core::switch::maybe_yield_kthread();
 
-    // ── Avancement du superblock ────────────────────────────────────────────
-    // Injecté via callback — RÈGLE DAG-01.
+    // ── Advance superblock ─────────────────────────────────────────────────
+    // Injected via callback — RULE DAG-01.
     (input.callbacks.advance_epoch)(next_epoch).map_err(|e| {
         record_commit_abort();
         e
     })?;
 
-    // ── Statistiques ────────────────────────────────────────────────────────
+    // ── Statistics ─────────────────────────────────────────────────────────
     let t_end = (input.callbacks.get_tsc)();
     let duration = t_end.saturating_sub(t_start);
     EPOCH_STATS.inc_commits_ok();
@@ -247,32 +247,32 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
 }
 
 // =============================================================================
-// CommitPhase — phase actuelle du protocole (pour diagnostics)
+// CommitPhase — current protocol phase (for diagnostics)
 // =============================================================================
 
-/// Phase du protocole de commit (pour les logs d'abort).
+/// Commit protocol phase (for abort logs).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CommitPhase {
-    /// Pas encore commencé.
+    /// Not started yet.
     Idle = 0,
-    /// Phase 1 : écriture payload.
+    /// Phase 1: payload write.
     Payload = 1,
-    /// Barrière 1 en cours.
+    /// Barrier 1 in progress.
     Barrier1 = 2,
-    /// Phase 2 : écriture EpochRoot.
+    /// Phase 2: EpochRoot write.
     EpochRoot = 3,
-    /// Barrière 2 en cours.
+    /// Barrier 2 in progress.
     Barrier2 = 4,
-    /// Phase 3 : écriture EpochRecord.
+    /// Phase 3: EpochRecord write.
     EpochRecord = 5,
-    /// Barrière 3 en cours.
+    /// Barrier 3 in progress.
     Barrier3 = 6,
-    /// Avancement du superblock.
+    /// Advancing the superblock.
     AdvanceSuperblock = 7,
-    /// Commit terminé avec succès.
+    /// Commit completed successfully.
     Done = 8,
-    /// Commit avorté.
+    /// Commit aborted.
     Aborted = 255,
 }
 
@@ -294,25 +294,25 @@ impl fmt::Display for CommitPhase {
 }
 
 // =============================================================================
-// AbortReason — raison d'un abort de commit
+// AbortReason — reason for a commit abort
 // =============================================================================
 
-/// Raison de l'abandon d'un commit.
+/// Reason why a commit was aborted.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AbortReason {
-    /// Barrière NVMe Phase 1 échouée.
+    /// NVMe Phase 1 barrier failed.
     Barrier1Failed,
-    /// Barrière NVMe Phase 2 échouée.
+    /// NVMe Phase 2 barrier failed.
     Barrier2Failed,
-    /// Barrière NVMe Phase 3 échouée.
+    /// NVMe Phase 3 barrier failed.
     Barrier3Failed,
     /// EpochId overflow.
     EpochIdOverflow,
-    /// Écriture partielle du slot EpochRecord.
+    /// Partial write of the EpochRecord slot.
     PartialWrite,
-    /// Superblock advance a échoué.
+    /// Superblock advance failed.
     SuperblockAdvanceFailed,
-    /// Lock déjà tenu (commit concurrent).
+    /// Lock already held (concurrent commit).
     LockContention,
 }
 
@@ -331,19 +331,19 @@ impl fmt::Display for AbortReason {
 }
 
 // =============================================================================
-// Force-commit helper — commit forcé pour pression capacité
+// Force-commit helper — forced commit under capacity pressure
 // =============================================================================
 
-/// Vérifie si un commit forcé est nécessaire (règle EPOCH-05).
+/// Checks whether a forced commit is required (rule EPOCH-05).
 ///
-/// Retourne `true` si le delta est plein (>= EPOCH_MAX_OBJECTS) ou si
-/// l'EpochRoot est plein.
+/// Returns `true` if the delta is full (>= EPOCH_MAX_OBJECTS) or if
+/// the EpochRoot is full.
 #[inline]
 pub fn should_force_commit(root: &EpochRootInMemory) -> bool {
     root.is_full()
 }
 
-/// Construit les flags appropriés pour un commit forcé.
+/// Builds the appropriate flags for a forced commit.
 pub fn forced_commit_flags(base: EpochFlags) -> EpochFlags {
     let mut f = base;
     f.set(EpochFlags::FORCE_COMMITTED);

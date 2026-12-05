@@ -1,27 +1,27 @@
 // kernel/src/fs/exofs/gc/marker.rs
 //
 // ==============================================================================
-// Phase de Marquage Tricolore (Marking Phase) pour le GC
+// Tricolor Marking Phase for the GC
 // Ring 0 . no_std . Exo-OS
 //
-// Ce module implemente la phase de marquage du GC tricolore :
-//   1. Pop les noeuds gris de la file
-//   2. Pour chaque noeud gris :
-//      a. Verifier qu'il n'est pas EPOCH_PINNED (GC-07)
-//      b. Obtenir ses sous-blobs via REFERENCE_TRACKER
-//      c. Griser les sous-blobs non encore visites (GC-02/GC-03/GC-04)
-//      d. Blacken le noeud gris courant
-//   3. Repeter par batches jusqu'a epuisement de la file ou limite atteinte
+// This module implements the marking phase of the tricolor GC:
+//   1. Pop grey nodes from the queue
+//   2. For each grey node:
+//      a. Verify it is not EPOCH_PINNED (GC-07)
+//      b. Obtain its sub-blobs via REFERENCE_TRACKER
+//      c. Grey unvisited sub-blobs (GC-02/GC-03/GC-04)
+//      d. Blacken the current grey node
+//   3. Repeat in batches until the queue is empty or the limit is reached
 //
-// Conformite :
-//   GC-02 : traversee de la relation/reference walk incluse
-//   GC-03 : file grise bornee (max 1_000_000)
-//   GC-04 : try_reserve avant chaque push dans le workspace grey
-//   GC-05 : marquage non-bloquant — traitement par batch
-//   GC-07 : jamais marquer comme collectible un blob EPOCH_PINNED
-//   RECUR-01 : traitement iteratif par batch
-//   OOM-02 : try_reserve avant chaque allocation
-//   DAG-01 : pas d'import de ipc/, process/, arch/
+// Compliance:
+//   GC-02 : relation/reference walk traversal included
+//   GC-03 : bounded grey queue (max 1_000_000)
+//   GC-04 : try_reserve before every push to the grey workspace
+//   GC-05 : non-blocking marking — batch processing
+//   GC-07 : never mark an EPOCH_PINNED blob as collectible
+//   RECUR-01 : iterative batch processing
+//   OOM-02 : try_reserve before every allocation
+//   DAG-01 : no imports from ipc/, process/, arch/
 // ==============================================================================
 
 use alloc::vec::Vec;
@@ -36,37 +36,37 @@ use crate::fs::exofs::gc::tricolor::{TricolorWorkspace, GC_MARK_BATCH_SIZE};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Nombre maximum de batches de marquage par passe.
+/// Maximum number of marking batches per pass.
 pub const MAX_MARK_BATCHES: u64 = 16_384;
 
-/// Taille d'un batch de marquage (heritee du workspace tricolore).
+/// Marking batch size (inherited from the tricolor workspace).
 pub const MARKER_BATCH_SIZE: usize = GC_MARK_BATCH_SIZE;
 
 // ==============================================================================
-// MarkingResult — resultat d'une passe de marquage
+// MarkingResult — result of a marking pass
 // ==============================================================================
 
-/// Resultat d'une phase de marquage complete.
+/// Result of a complete marking phase.
 #[derive(Debug, Default, Clone)]
 pub struct MarkingResult {
-    /// Noeuds gris depiles et traites.
+    /// Grey nodes popped and processed.
     pub nodes_processed: u64,
-    /// Sous-blobs grises durant cette passe.
+    /// Sub-blobs greyed during this pass.
     pub blobs_greyed: u64,
-    /// Noeuds blackenes (marquage complet).
+    /// Blackened nodes (marking complete).
     pub nodes_blackened: u64,
-    /// Noeuds sautes car EPOCH_PINNED (GC-07).
+    /// Nodes skipped because EPOCH_PINNED (GC-07).
     pub pinned_skipped: u64,
-    /// Debordements de file (GC-03).
+    /// Queue overflows (GC-03).
     pub queue_full_errors: u64,
-    /// Batches traites.
+    /// Batches processed.
     pub batches_processed: u64,
-    /// La passe est terminee (file vide).
+    /// Pass is finished (queue empty).
     pub phase_complete: bool,
-    /// La passe a ete interrompue (limite de batches atteinte).
+    /// Pass was interrupted (batch limit reached).
     pub interrupted: bool,
 }
 
@@ -93,17 +93,17 @@ impl fmt::Display for MarkingResult {
 }
 
 // ==============================================================================
-// MarkerConfig — configuration du marqueur
+// MarkerConfig — marker configuration
 // ==============================================================================
 
-/// Configuration de la phase de marquage.
+/// Marking phase configuration.
 #[derive(Debug, Clone)]
 pub struct MarkerConfig {
-    /// Taille d'un batch de marquage.
+    /// Size of a marking batch.
     pub batch_size: usize,
-    /// Nombre maximum de batches avant interruption (GC-05 : non bloquant).
+    /// Maximum number of batches before interruption (GC-05: non-blocking).
     pub max_batches: u64,
-    /// Activer la traversee des relations (GC-02).
+    /// Enable relation traversal (GC-02).
     pub walk_relations: bool,
 }
 
@@ -118,10 +118,10 @@ impl Default for MarkerConfig {
 }
 
 // ==============================================================================
-// MarkBatch — traitement d'un batch de noeuds gris
+// MarkBatch — processing a batch of grey nodes
 // ==============================================================================
 
-/// Resultat du traitement d'un seul batch.
+/// Result of processing a single batch.
 #[derive(Debug, Default, Clone)]
 struct BatchResult {
     processed: usize,
@@ -129,27 +129,27 @@ struct BatchResult {
     greyed: usize,
     pinned_skip: usize,
     queue_full: usize,
-    empty: bool, // La file etait vide avant ce batch.
+    empty: bool, // Queue was empty before this batch.
 }
 
 // ==============================================================================
-// MarkerInner — etat interne
+// MarkerInner — internal state
 // ==============================================================================
 
 struct MarkerInner {
-    /// Configuration courante.
+    /// Current configuration.
     config: MarkerConfig,
-    /// Stats cumulees de toutes les passes.
+    /// Cumulative stats across all passes.
     total_result: MarkingResult,
-    /// Nombre de passes lancees.
+    /// Number of launched passes.
     pass_count: u64,
 }
 
 // ==============================================================================
-// Marker — facade thread-safe
+// Marker — thread-safe facade
 // ==============================================================================
 
-/// Marqueur tricolore : phase de marquage du GC.
+/// Tricolor marker: GC marking phase.
 pub struct Marker {
     inner: SpinLock<MarkerInner>,
 }
@@ -188,14 +188,14 @@ impl Marker {
         self.inner.lock().config.clone()
     }
 
-    // ── Phase de marquage ───────────────────────────────────────────────────
+    // ── Marking phase ───────────────────────────────────────────────────────
 
-    /// Lance une phase de marquage complete sur `workspace`.
+    /// Runs a complete marking phase on `workspace`.
     ///
-    /// GC-05 : traitement par batches — retourne `interrupted=true` si
-    /// `max_batches` est atteint avant la fin.
+    /// GC-05: batch processing — returns `interrupted=true` if
+    /// `max_batches` is reached before completion.
     ///
-    /// GC-07 : les blobs EPOCH_PINNED ne sont jamais grises/noircis.
+    /// GC-07: EPOCH_PINNED blobs are never greyed/blackened.
     pub fn run_mark_phase(&self, workspace: &mut TricolorWorkspace) -> ExofsResult<MarkingResult> {
         let (batch_size, max_batches, walk_relations) = {
             let g = self.inner.lock();
@@ -208,7 +208,7 @@ impl Marker {
 
         let mut result = MarkingResult::default();
 
-        // RECUR-01 : boucle iterative par batches.
+        // RECUR-01: iterative batch loop.
         for _batch_idx in 0..max_batches {
             let batch_r = self.process_batch(workspace, batch_size, walk_relations)?;
 
@@ -237,14 +237,14 @@ impl Marker {
             result.interrupted = true;
         }
 
-        // Mise a jour des stats GC.
+        // Update GC stats.
         GC_METRICS.add_blobs_marked_live(result.nodes_blackened);
         GC_METRICS.add_grey_queue_overflows(result.queue_full_errors);
 
-        // Enregistrement dans l'etat global.
+        // Record in global state.
         GC_STATE.record_marked(result.nodes_blackened);
 
-        // Mise a jour des stats internes.
+        // Update internal stats.
         {
             let mut g = self.inner.lock();
             g.pass_count = g.pass_count.saturating_add(1);
@@ -260,7 +260,7 @@ impl Marker {
         Ok(result)
     }
 
-    /// Traite un batch de noeuds gris.
+    /// Processes a batch of grey nodes.
     fn process_batch(
         &self,
         workspace: &mut TricolorWorkspace,
@@ -269,7 +269,7 @@ impl Marker {
     ) -> ExofsResult<BatchResult> {
         let mut br = BatchResult::default();
 
-        // Collecter un batch de BlobIds gris.
+        // Collect a batch of grey BlobIds.
         let mut batch: Vec<BlobId> = Vec::new();
         batch
             .try_reserve(batch_size)
@@ -290,17 +290,17 @@ impl Marker {
             return Ok(br);
         }
 
-        // Traiter chaque noeud du batch.
+        // Process each node in the batch.
         for blob_id in batch {
             br.processed = br.processed.saturating_add(1);
 
-            // Obtenir l'epoch de creation du blob pour verif pinned (GC-07).
+            // Obtain blob creation epoch for pinned check (GC-07).
             let create_epoch = workspace.node_epoch(&blob_id).unwrap_or(0);
 
-            // GC-07 : Ne pas marquer si EPOCH_PINNED est actif.
+            // GC-07: Do not mark if EPOCH_PINNED is active.
             if is_epoch_pinned(EpochId(create_epoch)) {
                 br.pinned_skip = br.pinned_skip.saturating_add(1);
-                // Remettre en gris pour la prochaine passe.
+                // Re-grey for the next pass.
                 match workspace.grey(blob_id) {
                     Ok(()) => {}
                     Err(_) => {}
@@ -308,7 +308,7 @@ impl Marker {
                 continue;
             }
 
-            // Griser les sous-blobs (via REFERENCE_TRACKER).
+            // Grey sub-blobs (via REFERENCE_TRACKER).
             let sub_blobs = REFERENCE_TRACKER.get_refs(&blob_id);
             for &sub in &sub_blobs {
                 match workspace.grey(sub) {
@@ -322,15 +322,15 @@ impl Marker {
                 }
             }
 
-            // GC-02 : si la traversee des relations est activee,
-            // les ObjectId sources/cibles du blob sont aussi grises
-            // via RELATION_WALKER (ici on ne peut pas griser des ObjectId
-            // directement — on grise leurs blobs associes via le walker).
-            // Note: walk_and_grey est appellee depuis epoch_scanner pour les roots;
-            // ici on grise les sous-aretes au niveau Blob directement.
-            let _ = walk_relations; // flag deja applique lors du scan
+            // GC-02: if relation traversal is enabled,
+            // the blob's source/target ObjectIds are also greyed
+            // via RELATION_WALKER (here we cannot grey ObjectIds
+            // directly — their associated blobs are greyed via the walker).
+            // Note: walk_and_grey is called from epoch_scanner for roots;
+            // here we grey sub-edges directly at the Blob level.
+            let _ = walk_relations; // flag already applied during scan
 
-            // Blackener le noeud (marquage complet).
+            // Blacken the node (marking complete).
             workspace.blacken(&blob_id);
             br.blackened = br.blackened.saturating_add(1);
         }
@@ -338,19 +338,19 @@ impl Marker {
         Ok(br)
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
-    /// Stats cumulees.
+    /// Cumulative stats.
     pub fn total_result(&self) -> MarkingResult {
         self.inner.lock().total_result.clone()
     }
 
-    /// Nombre de passes.
+    /// Number of passes.
     pub fn pass_count(&self) -> u64 {
         self.inner.lock().pass_count
     }
 
-    /// Reset des stats.
+    /// Reset stats.
     pub fn reset_stats(&self) {
         let mut g = self.inner.lock();
         g.total_result = MarkingResult::default();
@@ -359,10 +359,10 @@ impl Marker {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Marqueur GC global.
+/// Global GC marker.
 pub static MARKER: Marker = Marker::new();
 
 // ==============================================================================
@@ -403,7 +403,7 @@ mod tests {
     fn test_mark_phase_complete_on_empty_queue() {
         let marker = Marker::new();
         let mut ws = TricolorWorkspace::new().test_unwrap();
-        // File vide -> phase complete immediatement.
+        // Empty queue -> phase completes immediately.
         let result = marker.run_mark_phase(&mut ws).test_unwrap();
         assert!(result.phase_complete);
         assert_eq!(result.nodes_processed, 0);
@@ -429,11 +429,11 @@ mod tests {
         let marker = Marker::new();
         marker.set_config(MarkerConfig {
             batch_size: 1,
-            max_batches: 2, // Forcer interruption.
+            max_batches: 2, // Force interruption.
             walk_relations: false,
         });
         let mut ws = TricolorWorkspace::new().test_unwrap();
-        // 5 noeuds, max 2 batches de taille 1 -> interrompu.
+        // 5 nodes, max 2 batches of size 1 -> interrupted.
         for i in 1u8..=5 {
             ws.insert_node(node(i, 0));
             ws.grey(bid(i)).test_unwrap();
@@ -442,18 +442,18 @@ mod tests {
         let result = marker.run_mark_phase(&mut ws).test_unwrap();
         assert!(result.interrupted);
         assert!(!result.phase_complete);
-        // 2 batches de 1 = 2 noeuds traites.
+        // 2 batches of 1 = 2 nodes processed.
         assert_eq!(result.nodes_blackened, 2);
     }
 
     #[test]
     fn test_mark_pinned_blob_skipped() {
-        // Impossible de tester is_epoch_pinned directement en no_std test,
-        // mais on peut s'assurer que le code compiles et fonctionne pour
-        // des blobs non pines (create_epoch = 0).
+        // Cannot test is_epoch_pinned directly in a no_std test,
+        // but we can ensure the code compiles and works for
+        // unpinned blobs (create_epoch = 0).
         let marker = Marker::new();
         let mut ws = TricolorWorkspace::new().test_unwrap();
-        ws.insert_node(BlobNode::new(bid(1), 512, 0, 0, 0, false)); // epoch=0, non pine
+        ws.insert_node(BlobNode::new(bid(1), 512, 0, 0, 0, false)); // epoch=0, unpinned
         ws.grey(bid(1)).test_unwrap();
         let result = marker.run_mark_phase(&mut ws).test_unwrap();
         assert_eq!(result.nodes_blackened, 1);

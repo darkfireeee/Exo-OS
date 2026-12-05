@@ -1,6 +1,6 @@
-//! object_create.rs — SYS_EXOFS_OBJECT_CREATE (504) — création d'un objet ExoFS.
+//! object_create.rs — SYS_EXOFS_OBJECT_CREATE (504) — ExoFS object creation.
 //!
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::quota_query::{check_quota, quota_add_usage};
@@ -13,10 +13,10 @@ use crate::fs::exofs::path::path_index::PathIndex;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Types d'objet
+// Object types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Catégorie de l'objet à créer.
+/// Category of the object to create.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectKind {
@@ -48,10 +48,10 @@ impl ObjectKind {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Arguments étendus
+// Extended arguments
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Arguments étendus pour SYS_EXOFS_OBJECT_CREATE.
+/// Extended arguments for SYS_EXOFS_OBJECT_CREATE.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CreateArgs {
@@ -81,10 +81,10 @@ impl CreateArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Résultat de création
+// Creation result
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'une création d'objet.
+/// Result of an object creation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CreateResult {
@@ -102,13 +102,13 @@ const _: () = assert!(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique de création
+// Creation logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Crée un nouvel objet ExoFS identifié par son chemin.
+/// Creates a new ExoFS object identified by its path.
 ///
-/// Si l'objet existe déjà ET que O_EXCL est positionné → ObjectAlreadyExists.
-/// OOM-02 : try_reserve pour le buffer initial.
+/// If the object already exists AND O_EXCL is set -> ObjectAlreadyExists.
+/// OOM-02: try_reserve for the initial buffer.
 fn create_object(
     path_bytes: &[u8],
     path_len: usize,
@@ -120,7 +120,7 @@ fn create_object(
     }
     let kind = ObjectKind::from_u8(args.kind).ok_or(ExofsError::InvalidArgument)?;
 
-    // Dériver le BlobId du chemin.
+    // Derive the BlobId from the path.
     let blob_id = BlobId::from_bytes_blake3(&path_bytes[..path_len]);
     if args.initial_size > super::object_write::WRITE_MAX_BYTES as u64 {
         return Err(ExofsError::NoSpace);
@@ -130,12 +130,12 @@ fn create_object(
         check_quota(args.owner_uid, args.initial_size, 1)?;
     }
 
-    // Répercuter la création dans le répertoire parent pour que readdir
-    // puisse lister les enfants. Les répertoires eux-mêmes reçoivent aussi
-    // leur propre PathIndex vide plus bas.
+    // Propagate creation into the parent directory so readdir can list
+    // children. Directories themselves also receive their own empty
+    // PathIndex below.
     update_parent_directory_index(path_bytes, path_len, kind, blob_id)?;
 
-    // Vérifier l'exclusivité si O_EXCL.
+    // Check exclusivity if O_EXCL.
     if args.flags & super::object_fd::open_flags::O_EXCL != 0 {
         if BLOB_CACHE.contains(&blob_id) {
             return Err(ExofsError::ObjectAlreadyExists);
@@ -145,7 +145,7 @@ fn create_object(
     let mut actual_size = BLOB_CACHE.len(&blob_id).unwrap_or(0) as u64;
     let mut quota_object_added = false;
 
-    // O_TRUNC : vider le contenu existant.
+    // O_TRUNC: empty existing content.
     if args.flags & super::object_fd::open_flags::O_TRUNC != 0 {
         if kind == ObjectKind::Directory {
             let dir_index = PathIndex::new(ObjectId([0u8; 32]));
@@ -164,7 +164,7 @@ fn create_object(
         }
         quota_object_added = !existed_before;
     } else if !BLOB_CACHE.contains(&blob_id) {
-        // Créer un payload initial uniquement s'il n'existe pas.
+        // Create an initial payload only if it does not exist.
         if kind == ObjectKind::Directory {
             let dir_index = PathIndex::new(ObjectId([0u8; 32]));
             let bytes = dir_index.serialize()?;
@@ -187,7 +187,7 @@ fn create_object(
         quota_object_added = true;
     }
 
-    // Ouvrir un fd.
+    // Open an fd.
     let fd = OBJECT_TABLE.open(
         blob_id,
         args.flags & 0x0003,
@@ -285,7 +285,7 @@ fn update_parent_directory_index(
 // Handler syscall SYS_EXOFS_OBJECT_CREATE (504)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_object_create(path_ptr, path_len, flags, out_ptr, args_ptr, _) → fd ou errno`
+/// `exofs_object_create(path_ptr, path_len, flags, out_ptr, args_ptr, _) -> fd or errno`
 pub fn sys_exofs_object_create(
     path_ptr: u64,
     _path_len: u64,
@@ -305,7 +305,7 @@ pub fn sys_exofs_object_create(
     };
 
     let create_args = if args_ptr != 0 {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         match unsafe { super::validation::copy_struct_from_user::<CreateArgs>(args_ptr) } {
             Ok(a) => a,
             Err(_) => return EFAULT,
@@ -316,14 +316,14 @@ pub fn sys_exofs_object_create(
         a
     };
 
-    // Zero-Trust MLS : vérification d'écriture avant création.
+    // Zero-Trust MLS: write check before creation.
     if let Err(errno) = super::validation::check_exofs_zt_access(false, true) {
         return errno;
     }
 
-    // FIX-SEC-T0.3 : l'arg `cap_rights` bidon est ignoré. Politique TIER 0 permissive
-    // à la création (durcie en TIER 1) ; le MÉCANISME est réel : le créateur reçoit
-    // ci-dessous une capability RÉELLE sur le nouvel objet.
+    // FIX-SEC-T0.3: the bogus `cap_rights` arg is ignored. Permissive TIER 0
+    // policy on creation (hardened in TIER 1); the MECHANISM is real: the creator
+    // receives a REAL capability on the new object below.
     let _ = cap_rights;
 
     let result = match create_object(&path_buf, actual_len, &create_args) {
@@ -331,8 +331,8 @@ pub fn sys_exofs_object_create(
         Err(e) => return exofs_err_to_errno(e),
     };
 
-    // FIX-SEC-T0.3 : le créateur obtient une cap pleine (owner) sur le nouvel objet —
-    // lecture/écriture/suppression/méta. object_read/write/… la vérifieront ensuite.
+    // FIX-SEC-T0.3: the creator gets a full (owner) cap on the new object —
+    // read/write/delete/meta. object_read/write/... will verify it afterwards.
     if let Ok(bid) = OBJECT_TABLE.blob_id_of(result.fd) {
         use crate::fs::exofs::core::rights::{
             RIGHT_CREATE, RIGHT_DELETE, RIGHT_INSPECT_CONTENT, RIGHT_LIST, RIGHT_READ,
@@ -350,7 +350,7 @@ pub fn sys_exofs_object_create(
         let _ = super::captable::grant_object_cap(oid, owner);
     }
 
-    // Écrire le résultat vers userspace si demandé.
+    // Write the result to userspace if requested.
     if out_ptr != 0 {
         if let Err(e) = write_user_struct(out_ptr, &result) {
             OBJECT_TABLE.close(result.fd);
@@ -365,7 +365,7 @@ pub fn sys_exofs_object_create(
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie qu'un chemin de création est valide (composants et longueur).
+/// Validates that a creation path is valid (components and length).
 pub fn validate_create_path(path: &[u8], len: usize) -> ExofsResult<()> {
     if len == 0 || len > super::validation::EXOFS_PATH_MAX {
         return Err(ExofsError::PathTooLong);
@@ -418,7 +418,7 @@ mod tests {
         let p = path("/excl/unique/obj");
         let r = create_object(&p, p.len(), &args).test_unwrap();
         OBJECT_TABLE.close(r.fd);
-        // Deuxième création avec O_EXCL → erreur.
+        // Second creation with O_EXCL -> error.
         assert!(create_object(&p, p.len(), &args).is_err());
     }
 
@@ -498,10 +498,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires avancés de création
+// Advanced creation utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Recrée un objet existant en vidant son contenu : équivalent O_TRUNC.
+/// Recreates an existing object by emptying its content: equivalent to O_TRUNC.
 pub fn recreate_object(blob_id: BlobId) -> ExofsResult<()> {
     let empty: [u8; 0] = [];
     BLOB_CACHE.insert(blob_id, empty.to_vec())?;
@@ -509,8 +509,8 @@ pub fn recreate_object(blob_id: BlobId) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Préalloue un objet avec une taille initiale fixe.
-/// OOM-02 : try_reserve avant le remplissage.
+/// Preallocates an object with a fixed initial size.
+/// OOM-02: try_reserve before filling.
 pub fn preallocate_object(blob_id: BlobId, size: usize) -> ExofsResult<()> {
     let capped = size.min(super::object_write::WRITE_MAX_BYTES);
     let mut buf: Vec<u8> = Vec::new();
@@ -519,16 +519,16 @@ pub fn preallocate_object(blob_id: BlobId, size: usize) -> ExofsResult<()> {
     BLOB_CACHE.insert(blob_id, buf.to_vec())
 }
 
-/// Crée un objet répertoire (kind == Directory) en insérant un en-tête vide
-/// qui matérialise l'entrée dans le cache.
+/// Creates a directory object (kind == Directory) by inserting an empty header
+/// that materializes the entry in the cache.
 pub fn create_directory_object(blob_id: BlobId) -> ExofsResult<()> {
     let idx = PathIndex::new(ObjectId([0u8; 32]));
     let bytes = idx.serialize()?;
     BLOB_CACHE.insert(blob_id, bytes)
 }
 
-/// Crée un objet lien symbolique avec sa cible.
-/// OOM-02 respecté pour le buffer cible.
+/// Creates a symlink object with its target.
+/// OOM-02 respected for the target buffer.
 pub fn create_symlink_object(blob_id: BlobId, target: &[u8]) -> ExofsResult<()> {
     if target.is_empty() {
         return Err(ExofsError::InvalidArgument);
@@ -547,25 +547,25 @@ pub fn create_symlink_object(blob_id: BlobId, target: &[u8]) -> ExofsResult<()> 
     BLOB_CACHE.insert(blob_id, buf.to_vec())
 }
 
-/// Calcule le nombre de pages nécessaires pour une taille donnée (page = 4096).
+/// Computes the number of pages needed for a given size (page = 4096).
 #[inline(always)]
 pub fn pages_required(size: usize) -> usize {
     size.saturating_add(4095) / 4096
 }
 
-/// Arrondit une taille au multiple supérieur de 4096.
+/// Rounds a size up to the next multiple of 4096.
 #[inline(always)]
 pub fn align_to_page(size: usize) -> usize {
     size.saturating_add(4095) & !4095
 }
 
-/// Fusionne les flags passés par l'appelant avec les flags par défaut.
+/// Merges caller-passed flags with the default flags.
 #[inline(always)]
 pub fn merge_flags(user_flags: u32, default_flags: u32) -> u32 {
     user_flags | default_flags
 }
 
-/// Retourne `true` si les flags impliquent une création exclusive.
+/// Returns `true` if the flags imply exclusive creation.
 #[inline(always)]
 pub fn is_exclusive(flags: u32) -> bool {
     (flags & super::object_fd::open_flags::O_EXCL) != 0

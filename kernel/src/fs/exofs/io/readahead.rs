@@ -1,15 +1,15 @@
-//! readahead.rs — Fenêtre de lecture avancée adaptative (no_std).
+//! readahead.rs — Adaptive advanced read-ahead window (no_std).
 //!
-//! Ce module fournit :
+//! This module provides:
 //!  - `ReadaheadPolicy`  : Disabled / Fixed / Adaptive.
-//!  - `ReadaheadWindow`  : fenêtre démarrée en bloc + longueur + score.
-//!  - `ReadaheadEngine`  : moteur avec hint_access + adjustment.
-//!  - `ReadaheadStats`   : statistiques.
-//!  - `BlockAccessLog`   : journal circulaire d'accès pour la détection séq.
+//!  - `ReadaheadWindow`  : window started at block + length + score.
+//!  - `ReadaheadEngine`  : engine with hint_access + adjustment.
+//!  - `ReadaheadStats`   : statistics.
+//!  - `BlockAccessLog`   : circular access log for sequential detection.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 // ─── ReadaheadPolicy ─────────────────────────────────────────────────────────
 
-/// Politique de read-ahead.
+/// Read-ahead policy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum ReadaheadPolicy {
@@ -41,13 +41,13 @@ impl ReadaheadPolicy {
 
 // ─── ReadaheadWindow ─────────────────────────────────────────────────────────
 
-/// Fenêtre de read-ahead.
+/// Read-ahead window.
 #[derive(Clone, Debug)]
 pub struct ReadaheadWindow {
     pub start_block: u64,
-    pub length: u32,     // nombre de blocs pré-chargés
-    pub hit_count: u32,  // accès dans la fenêtre
-    pub miss_count: u32, // miss dans la fenêtre
+    pub length: u32,     // number of prefetched blocks
+    pub hit_count: u32,  // hits inside the window
+    pub miss_count: u32, // misses in the window
     pub active: bool,
 }
 
@@ -88,7 +88,7 @@ impl ReadaheadWindow {
             .unwrap_or(0)
     }
 
-    /// Avance la fenêtre au-delà du bloc courant.
+    /// Advances the window beyond the current block.
     pub fn advance(&mut self, current_block: u64, distance: u32) {
         self.start_block = current_block.saturating_add(1);
         self.length = distance;
@@ -97,11 +97,11 @@ impl ReadaheadWindow {
     }
 }
 
-// ─── BlockAccessLog (ring circulaire) ────────────────────────────────────────
+// ─── BlockAccessLog (circular ring) ──────────────────────────────────────────
 
 const ACCESS_LOG_SIZE: usize = 32;
 
-/// Journal circulaire des N derniers accès (pour détecter les accès séquentiels).
+/// Circular log of the last N accesses (to detect sequential accesses).
 pub struct BlockAccessLog {
     log: [u64; ACCESS_LOG_SIZE],
     head: usize,
@@ -123,7 +123,7 @@ impl BlockAccessLog {
         self.count = self.count.saturating_add(1).min(ACCESS_LOG_SIZE);
     }
 
-    /// Détecte si les derniers accès sont séquentiels (RECUR-01 : while).
+    /// Detects whether recent accesses are sequential (RECUR-01: while).
     pub fn is_sequential(&self, window: u32) -> bool {
         if self.count < 2 {
             return false;
@@ -154,7 +154,7 @@ impl BlockAccessLog {
 
 // ─── ReadaheadStats ───────────────────────────────────────────────────────────
 
-/// Statistiques du read-ahead.
+/// Read-ahead statistics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReadaheadStats {
     pub windows_created: u64,
@@ -162,7 +162,7 @@ pub struct ReadaheadStats {
     pub hits: u64,
     pub misses: u64,
     pub window_advances: u64,
-    pub policy_upgrades: u64, // Disabled→Fixed→Adaptive
+    pub policy_upgrades: u64, // Disabled->Fixed->Adaptive
 }
 
 impl ReadaheadStats {
@@ -171,7 +171,7 @@ impl ReadaheadStats {
     }
     pub fn is_clean(&self) -> bool {
         true
-    } // le readahead ne génère pas d'erreurs dures
+    } // readahead does not generate hard errors
 
     pub fn hit_ratio_pct10(&self) -> u32 {
         let total = self.hits.saturating_add(self.misses);
@@ -191,9 +191,9 @@ impl ReadaheadStats {
 
 // ─── ReadaheadEngine ─────────────────────────────────────────────────────────
 
-/// Moteur de read-ahead avec fenêtre adaptative.
+/// Read-ahead engine with adaptive window.
 ///
-/// RECUR-01 : toutes les boucles while.
+/// RECUR-01: all while loops.
 pub struct ReadaheadEngine {
     policy: ReadaheadPolicy,
     window: ReadaheadWindow,
@@ -201,7 +201,7 @@ pub struct ReadaheadEngine {
     stats: ReadaheadStats,
     fixed_distance: u32,
     adaptive_distance: u32,
-    seq_threshold: u32, // accès séquentiels consécutifs pour passer en Adaptive
+    seq_threshold: u32, // consecutive sequential accesses to switch to Adaptive
 }
 
 impl ReadaheadEngine {
@@ -221,7 +221,7 @@ impl ReadaheadEngine {
         self.policy
     }
 
-    /// Signale un accès à un bloc et met à jour la fenêtre.
+    /// Signals a block access and updates the window.
     pub fn hint_access(&mut self, block: u64) {
         self.log.push(block);
 
@@ -237,14 +237,14 @@ impl ReadaheadEngine {
             self.stats.misses = self.stats.misses.saturating_add(1);
         }
 
-        // Passage Adaptive si accès séquentiels
+        // Switch to Adaptive on sequential accesses
         if self.policy == ReadaheadPolicy::Fixed && self.log.is_sequential(self.seq_threshold) {
             self.policy = ReadaheadPolicy::Adaptive;
             self.stats.policy_upgrades = self.stats.policy_upgrades.saturating_add(1);
         }
     }
 
-    /// Retourne les prochains blocs à pré-charger (RECUR-01 : while).
+    /// Returns the next blocks to prefetch (RECUR-01: while).
     pub fn next_blocks_to_prefetch(&self) -> Vec<u64> {
         if !self.policy.is_active() {
             return Vec::new();
@@ -264,7 +264,7 @@ impl ReadaheadEngine {
         out
     }
 
-    /// Avance la fenêtre selon le résultat des derniers accès.
+    /// Advances the window according to the result of recent accesses.
     pub fn adjust_window(&mut self, block: u64) {
         let distance = match self.policy {
             ReadaheadPolicy::Adaptive => self.adaptive_distance,
@@ -405,14 +405,14 @@ mod tests {
 
 // ─── ReadaheadScheduler ───────────────────────────────────────────────────────
 
-/// Planificateur multi-flux de read-ahead (plusieurs fenêtres en parallèle).
+/// Multi-stream read-ahead scheduler (multiple parallel windows).
 pub struct ReadaheadScheduler {
     engines: Vec<ReadaheadEngine>,
     max_streams: usize,
 }
 
 impl ReadaheadScheduler {
-    /// Crée un planificateur avec `max_streams` flux (OOM-02).
+    /// Creates a scheduler with `max_streams` streams (OOM-02).
     pub fn new(max_streams: usize, policy: ReadaheadPolicy) -> ExofsResult<Self> {
         if max_streams == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -432,7 +432,7 @@ impl ReadaheadScheduler {
         })
     }
 
-    /// Donne un accès au flux `stream_id` (RECUR-01 : pas de récursion).
+    /// Hints an access to stream `stream_id` (RECUR-01: no recursion).
     pub fn hint_access(&mut self, stream_id: usize, block: u64) -> ExofsResult<()> {
         if stream_id >= self.max_streams {
             return Err(ExofsError::InvalidArgument);
@@ -441,7 +441,7 @@ impl ReadaheadScheduler {
         Ok(())
     }
 
-    /// Retourne les blocs à pré-charger pour le flux `stream_id`.
+    /// Returns the blocks to prefetch for stream `stream_id`.
     pub fn next_blocks(&self, stream_id: usize) -> ExofsResult<Vec<u64>> {
         if stream_id >= self.max_streams {
             return Err(ExofsError::InvalidArgument);
@@ -449,7 +449,7 @@ impl ReadaheadScheduler {
         Ok(self.engines[stream_id].next_blocks_to_prefetch())
     }
 
-    /// Ajuste la fenêtre du flux `stream_id`.
+    /// Adjusts the window of stream `stream_id`.
     pub fn adjust_window(&mut self, stream_id: usize, block: u64) -> ExofsResult<()> {
         if stream_id >= self.max_streams {
             return Err(ExofsError::InvalidArgument);
@@ -458,7 +458,7 @@ impl ReadaheadScheduler {
         Ok(())
     }
 
-    /// Statistiques agrégées de tous les flux (RECUR-01 : while).
+    /// Aggregated statistics across all streams (RECUR-01: while).
     pub fn aggregate_stats(&self) -> ReadaheadStats {
         let mut s = ReadaheadStats::new();
         let mut i = 0usize;
@@ -479,7 +479,7 @@ impl ReadaheadScheduler {
         self.engines.len()
     }
 
-    /// Réinitialise toutes les stats (RECUR-01 : while).
+    /// Resets all stats (RECUR-01: while).
     pub fn reset_all_stats(&mut self) {
         let mut i = 0usize;
         while i < self.engines.len() {
@@ -520,7 +520,7 @@ mod tests_scheduler {
         s.hint_access(0, 1).test_expect("ok");
         s.hint_access(0, 2).test_expect("ok");
         let agg = s.aggregate_stats();
-        // au moins une fenêtre créée
+        // at least one window created
         assert_eq!(agg.windows_created, 1);
     }
 

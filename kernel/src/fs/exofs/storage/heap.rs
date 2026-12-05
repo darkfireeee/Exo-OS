@@ -1,22 +1,22 @@
 // kernel/src/fs/exofs/storage/heap.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Heap ExoFS — façade unifiée pour l'allocation physique dans le heap disque
+// ExoFS Heap — unified facade for physical allocation in the disk heap
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Le heap est la zone de données du volume : [HEAP_START, heap_end).
-// Il contient les blobs et objets ExoFS sous forme d'extents contigus.
+// The heap is the volume's data region: [HEAP_START, heap_end).
+// It holds ExoFS blobs and objects as contiguous extents.
 //
-// Architecture :
+// Architecture:
 //   ExofsHeap
-//   ├── HeapAllocator      ← gestion des extents libres/alloués
-//   └── HeapCoalescer      ← fusion des zones libres (appelé périodiquement)
+//   ├── HeapAllocator      <- manages free/allocated extents
+//   └── HeapCoalescer      <- merges free regions (called periodically)
 //
-// Règles respectées :
-// - ARITH-02 : checked_add pour TOUS les calculs d'offset.
-// - LOCK-04  : SpinLock uniquement quand nécessaire, pas d'I/O sous verrou.
-// - ONDISK-03 : ce module est purement RAM.
+// Rules enforced:
+// - ARITH-02  : checked_add for ALL offset calculations.
+// - LOCK-04   : SpinLock only when needed, no I/O under lock.
+// - ONDISK-03 : this module is strictly RAM-only.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::heap_allocator::{AllocationPolicy, Extent, HeapAllocator};
@@ -24,26 +24,26 @@ use crate::fs::exofs::storage::layout::{blocks_for_bytes, LayoutMap, BLOCK_SIZE}
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HeapConfig — configuration du heap
+// HeapConfig — heap configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Configuration initiale du heap ExoFS.
+/// Initial configuration of the ExoFS heap.
 #[derive(Clone, Debug)]
 pub struct HeapConfig {
-    /// Offset de début du heap (octet).
+    /// Heap start offset (bytes).
     pub heap_start_offset: u64,
-    /// Offset de fin du heap (octet, exclusif).
+    /// Heap end offset (bytes, exclusive).
     pub heap_end_offset: u64,
-    /// Taille d'un bloc en octets (toujours BLOCK_SIZE = 4096).
+    /// Block size in bytes (always BLOCK_SIZE = 4096).
     pub block_size: u64,
-    /// Politique d'allocation par défaut.
+    /// Default allocation policy.
     pub policy: AllocationPolicy,
-    /// Seuil de fragmentation pour déclencher la coalescence automatique (%).
+    /// Fragmentation threshold to trigger automatic coalescing (%).
     pub auto_coalesce_threshold: u8,
 }
 
 impl HeapConfig {
-    /// Construit la configuration depuis le LayoutMap.
+    /// Builds configuration from the LayoutMap.
     pub fn from_layout(lm: &LayoutMap) -> ExofsResult<Self> {
         let heap_end = lm
             .heap_start
@@ -59,13 +59,13 @@ impl HeapConfig {
         })
     }
 
-    /// Construit la configuration depuis la taille du disque.
+    /// Builds configuration from the disk size.
     pub fn from_disk_size(disk_size_bytes: u64) -> ExofsResult<Self> {
         let lm = LayoutMap::new(disk_size_bytes)?;
         Self::from_layout(&lm)
     }
 
-    /// Nombre de blocs dans le heap.
+    /// Number of blocks in the heap.
     pub fn total_blocks(&self) -> ExofsResult<u64> {
         let heap_len = self
             .heap_end_offset
@@ -76,10 +76,10 @@ impl HeapConfig {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HeapStats — statistiques du heap
+// HeapStats — heap statistics
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Snapshot des statistiques du heap.
+/// Snapshot of heap statistics.
 #[derive(Clone, Debug, Default)]
 pub struct HeapStats {
     pub total_bytes: u64,
@@ -97,33 +97,33 @@ pub struct HeapStats {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExofsHeap — façade principale
+// ExofsHeap — main facade
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Gestionnaire de heap disque ExoFS.
+/// ExoFS disk heap manager.
 ///
-/// Fournit les opérations d'allocation/libération d'extents physiques.
+/// Provides physical extent allocation and freeing operations.
 pub struct ExofsHeap {
     allocator: HeapAllocator,
     config: HeapConfig,
-    /// Coalescence automatique activée.
+    /// Automatic coalescing enabled.
     auto_coalesce: AtomicBool,
-    /// Nombre de libérations depuis la dernière coalescence.
+    /// Number of frees since the last coalescing pass.
     frees_since_gc: AtomicU64,
-    /// Seuil pour déclencher la coalescence automatique.
+    /// Threshold to trigger automatic coalescing.
     coalesce_threshold: u64,
 }
 
 impl ExofsHeap {
-    // ── Constructeurs ─────────────────────────────────────────────────────────
+    // ── Constructors ──────────────────────────────────────────────────────────
 
-    /// Crée un heap depuis la taille du disque.
+    /// Creates a heap from the disk size.
     pub fn new(disk_size_bytes: u64) -> ExofsResult<Self> {
         let config = HeapConfig::from_disk_size(disk_size_bytes)?;
         Self::from_config(config)
     }
 
-    /// Crée un heap depuis une configuration explicite.
+    /// Creates a heap from an explicit configuration.
     pub fn from_config(config: HeapConfig) -> ExofsResult<Self> {
         let total_blocks = config.total_blocks()?;
         let allocator =
@@ -133,29 +133,29 @@ impl ExofsHeap {
             config,
             auto_coalesce: AtomicBool::new(true),
             frees_since_gc: AtomicU64::new(0),
-            coalesce_threshold: 64, // déclencher après 64 libérations
+            coalesce_threshold: 64, // trigger after 64 frees
         })
     }
 
     // ── Allocation ────────────────────────────────────────────────────────────
 
-    /// Alloue `size` octets dans le heap (arrondit à BLOCK_SIZE).
+    /// Allocates `size` bytes in the heap (rounded up to BLOCK_SIZE).
     ///
-    /// # Règle ARITH-02 : délégué à HeapAllocator.
+    /// # Rule ARITH-02: delegated to HeapAllocator.
     #[inline]
     pub fn alloc(&self, size: u64) -> ExofsResult<Extent> {
         self.allocator.alloc(size)
     }
 
-    /// Alloue avec une politique explicite.
+    /// Allocates using an explicit policy.
     #[inline]
     pub fn alloc_with_policy(&self, size: u64, policy: AllocationPolicy) -> ExofsResult<Extent> {
         self.allocator.alloc_with_policy(size, policy)
     }
 
-    /// Alloue un nombre de blocs fixes.
+    /// Allocates a fixed number of blocks.
     ///
-    /// # Règle ARITH-02 : checked_mul pour n_blocks × BLOCK_SIZE.
+    /// # Rule ARITH-02: checked_mul for n_blocks * BLOCK_SIZE.
     pub fn alloc_blocks(&self, n_blocks: u64) -> ExofsResult<Extent> {
         let size = n_blocks
             .checked_mul(BLOCK_SIZE)
@@ -163,12 +163,12 @@ impl ExofsHeap {
         self.allocator.alloc(size)
     }
 
-    // ── Libération ────────────────────────────────────────────────────────────
+    // ── Freeing ───────────────────────────────────────────────────────────────
 
-    /// Libère un extent.
+    /// Frees an extent.
     pub fn free(&self, extent: Extent) -> ExofsResult<()> {
         self.allocator.free_extent(extent)?;
-        // Compteur pour coalescence automatique.
+        // Counter for automatic coalescing.
         let frees = self.frees_since_gc.fetch_add(1, Ordering::Relaxed) + 1;
         if self.auto_coalesce.load(Ordering::Relaxed) && frees >= self.coalesce_threshold {
             self.frees_since_gc.store(0, Ordering::Relaxed);
@@ -177,34 +177,34 @@ impl ExofsHeap {
         Ok(())
     }
 
-    // ── Coalescence ───────────────────────────────────────────────────────────
+    // ── Coalescing ────────────────────────────────────────────────────────────
 
-    /// Déclenche une passe de coalescence manuelle.
+    /// Triggers a manual coalescing pass.
     pub fn coalesce(&self) -> ExofsResult<()> {
         self.allocator.coalesce()
     }
 
-    /// Active ou désactive la coalescence automatique.
+    /// Enables or disables automatic coalescing.
     #[inline]
     pub fn set_auto_coalesce(&self, enabled: bool) {
         self.auto_coalesce.store(enabled, Ordering::Relaxed);
     }
 
-    // ── Requêtes ─────────────────────────────────────────────────────────────
+    // ── Queries ──────────────────────────────────────────────────────────────
 
-    /// Octets libres dans le heap.
+    /// Free bytes in the heap.
     #[inline]
     pub fn free_bytes(&self) -> u64 {
         self.allocator.free_bytes()
     }
 
-    /// Octets alloués dans le heap.
+    /// Allocated bytes in the heap.
     #[inline]
     pub fn allocated_bytes(&self) -> u64 {
         self.allocator.allocated_bytes()
     }
 
-    /// Taille totale du heap en octets.
+    /// Total heap size in bytes.
     pub fn total_bytes(&self) -> u64 {
         self.config
             .total_blocks()
@@ -212,34 +212,34 @@ impl ExofsHeap {
             .unwrap_or(0)
     }
 
-    /// Nombre total de blocs.
+    /// Total number of blocks.
     #[inline]
     pub fn total_blocks(&self) -> u64 {
         self.allocator.total_blocks()
     }
 
-    /// Offset de début du heap.
+    /// Heap start offset.
     #[inline]
     pub fn heap_start(&self) -> DiskOffset {
         DiskOffset(self.config.heap_start_offset)
     }
 
-    /// Taux d'utilisation en pourcentage (0..=100).
+    /// Usage percentage (0..=100).
     pub fn usage_pct(&self) -> u64 {
         self.allocator.usage_pct()
     }
 
-    /// Taux de fragmentation en pourcentage (0..=100).
+    /// Fragmentation percentage (0..=100).
     pub fn fragmentation_pct(&self) -> u8 {
         self.allocator.fragmentation_pct()
     }
 
-    /// Plus grand extent libre disponible, en octets.
+    /// Largest available free extent, in bytes.
     pub fn largest_free_extent(&self) -> u64 {
         self.allocator.largest_free_extent()
     }
 
-    /// Retourne les statistiques complètes du heap.
+    /// Returns complete heap statistics.
     pub fn stats(&self) -> HeapStats {
         let total_blocks = self.total_blocks();
         let free_bytes = self.free_bytes();
@@ -265,9 +265,9 @@ impl ExofsHeap {
         }
     }
 
-    // ── Validation d'un extent ────────────────────────────────────────────────
+    // ── Extent validation ─────────────────────────────────────────────────────
 
-    /// Vérifie qu'un extent est dans les bornes du heap.
+    /// Verifies that an extent is within the heap bounds.
     pub fn extent_in_bounds(&self, extent: &Extent) -> bool {
         let start = extent.offset.0;
         let end = match start.checked_add(extent.size) {
@@ -277,18 +277,18 @@ impl ExofsHeap {
         start >= self.config.heap_start_offset && end <= self.config.heap_end_offset
     }
 
-    // ── Formatage ─────────────────────────────────────────────────────────────
+    // ── Formatting ────────────────────────────────────────────────────────────
 
-    /// Remet tous les blocs comme libres (formatage).
+    /// Resets all blocks to free (formatting).
     pub fn format(&self) -> ExofsResult<()> {
         self.allocator.reset_all_free()?;
         self.frees_since_gc.store(0, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Réserve une plage de blocs (métadonnées fixes).
+    /// Reserves a block range (fixed metadata).
     ///
-    /// # Règle ARITH-02 : checked_sub pour calculer le numéro de bloc.
+    /// # Rule ARITH-02: checked_sub to compute the block number.
     pub fn reserve_range(&self, start_offset: DiskOffset, size: u64) -> ExofsResult<()> {
         if start_offset.0 < self.config.heap_start_offset {
             return Err(ExofsError::InvalidArgument);
@@ -305,18 +305,18 @@ impl ExofsHeap {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonctions utilitaires de haut niveau
+// High-level utility functions
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule la taille minimale requise pour stocker `n_blobs` blobs de `blob_size` octets chacun.
+/// Computes the minimum size required to store `n_blobs` blobs of `blob_size` bytes each.
 ///
-/// # Règle ARITH-02 : checked_mul + checked_add.
+/// # Rule ARITH-02: checked_mul + checked_add.
 pub fn required_heap_size(n_blobs: u64, blob_size: u64, overhead_pct: u64) -> ExofsResult<u64> {
     let data_size = n_blobs
         .checked_mul(blob_size)
         .ok_or(ExofsError::OffsetOverflow)?;
 
-    // Overhead = data × overhead_pct / 100.
+    // Overhead = data * overhead_pct / 100.
     let overhead = (data_size as u128 * overhead_pct as u128 / 100) as u64;
 
     data_size
@@ -324,9 +324,9 @@ pub fn required_heap_size(n_blobs: u64, blob_size: u64, overhead_pct: u64) -> Ex
         .ok_or(ExofsError::OffsetOverflow)
 }
 
-/// Vérifie que l'heap a assez d'espace pour `size` octets.
+/// Checks whether the heap has enough space for `size` bytes.
 ///
-/// Retourne `Ok(())` si l'espace est suffisant, `Err(NoSpace)` sinon.
+/// Returns `Ok(())` if space is sufficient, `Err(NoSpace)` otherwise.
 #[inline]
 pub fn check_heap_space(heap: &ExofsHeap, size: u64) -> ExofsResult<()> {
     if heap.free_bytes() >= size {
@@ -337,7 +337,7 @@ pub fn check_heap_space(heap: &ExofsHeap, size: u64) -> ExofsResult<()> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

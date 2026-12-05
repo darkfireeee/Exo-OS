@@ -1,17 +1,17 @@
-//! scatter_gather.rs — Listes Scatter-Gather pour DMA (no_std).
+//! scatter_gather.rs — Scatter-Gather lists for DMA (no_std).
 //!
-//! Ce module fournit :
-//!  - `SgFragment`      : segment virtuel (ptr + len) pour Scatter-Gather.
-//!  - `SgList`          : liste de fragments, gather_read / scatter_write.
-//!  - `PhysSegment`     : segment physique (DMA bus address).
-//!  - `PhysSgList`      : liste de segments physiques.
-//!  - `SgStats`         : statistiques des opérations SG.
-//!  - `SgBuffer`        : pool de fragments alloués (fallback).
+//! This module provides:
+//!  - `SgFragment`      : virtual segment (ptr + len) for Scatter-Gather.
+//!  - `SgList`          : fragment list, gather_read / scatter_write.
+//!  - `PhysSegment`     : physical segment (DMA bus address).
+//!  - `PhysSgList`      : list of physical segments.
+//!  - `SgStats`         : SG operation statistics.
+//!  - `SgBuffer`        : allocated fragment pool (fallback).
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
-//! SAFETY   : chaque bloc `unsafe` est documenté avec sa justification.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
+//! SAFETY  : every `unsafe` block is documented with its justification.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -19,25 +19,25 @@ use alloc::vec::Vec;
 
 // ─── SgFragment ───────────────────────────────────────────────────────────────
 
-/// Un segment virtuel pour Scatter-Gather.
+/// A virtual segment for Scatter-Gather.
 ///
-/// SAFETY: `ptr` doit pointer vers une mémoire valide pendant toute
-/// la durée de vie de `SgFragment`.
+/// SAFETY: `ptr` must point to valid memory for the entire
+/// lifetime of `SgFragment`.
 #[derive(Debug, Clone, Copy)]
 pub struct SgFragment {
     pub ptr: *mut u8,
     pub len: usize,
 }
 
-// SAFETY: les pointeurs SgFragment sont transmis entre threads sous
-// contrôle exclusif du moteur DMA — aucun accès concurrent.
+// SAFETY: SgFragment pointers are passed between threads under
+// exclusive control of the DMA engine — no concurrent access.
 unsafe impl Send for SgFragment {}
 unsafe impl Sync for SgFragment {}
 
 impl SgFragment {
-    /// Crée un fragment à partir d'un slice mutable.
+    /// Creates a fragment from a mutable slice.
     ///
-    /// SAFETY: le slice doit rester valide aussi longtemps que ce fragment.
+    /// SAFETY: the slice must remain valid for as long as this fragment.
     pub fn from_slice(s: &mut [u8]) -> Self {
         Self {
             ptr: s.as_mut_ptr(),
@@ -45,11 +45,11 @@ impl SgFragment {
         }
     }
 
-    /// Crée un fragment en lecture seule (ptr const casté en mut).
+    /// Creates a read-only fragment (const ptr cast to mut).
     ///
-    /// SAFETY: ce fragment ne doit pas être utilisé pour scatter_write.
+    /// SAFETY: this fragment must not be used for scatter_write.
     pub fn from_const_slice(s: &[u8]) -> Self {
-        // SAFETY: utilisé uniquement en lecture — jamais écrit via ce ptr.
+        // SAFETY: used only for reading — never written via this ptr.
         Self {
             ptr: s.as_ptr() as *mut u8,
             len: s.len(),
@@ -60,30 +60,30 @@ impl SgFragment {
         self.len == 0
     }
 
-    /// Lit `buf.len()` octets depuis ce fragment.
+    /// Reads `buf.len()` bytes from this fragment.
     ///
-    /// SAFETY: `ptr` doit pointer vers au moins `self.len` octets valides.
+    /// SAFETY: `ptr` must point to at least `self.len` valid bytes.
     pub fn read_into(&self, buf: &mut [u8]) -> ExofsResult<usize> {
         let n = buf.len().min(self.len);
         if n == 0 {
             return Ok(0);
         }
-        // SAFETY: n ≤ self.len, la mémoire est valide par invariant de struct.
+        // SAFETY: n <= self.len, memory is valid per struct invariant.
         unsafe {
             core::ptr::copy_nonoverlapping(self.ptr, buf.as_mut_ptr(), n);
         }
         Ok(n)
     }
 
-    /// Écrit `src` dans ce fragment.
+    /// Writes `src` into this fragment.
     ///
-    /// SAFETY: même invariant que `read_into`.
+    /// SAFETY: same invariant as `read_into`.
     pub fn write_from(&self, src: &[u8]) -> ExofsResult<usize> {
         let n = src.len().min(self.len);
         if n == 0 {
             return Ok(0);
         }
-        // SAFETY: n ≤ self.len.
+        // SAFETY: n <= self.len.
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, n);
         }
@@ -93,7 +93,7 @@ impl SgFragment {
 
 // ─── SgList ───────────────────────────────────────────────────────────────────
 
-/// Liste de fragments Scatter-Gather.
+/// List of Scatter-Gather fragments.
 pub struct SgList {
     fragments: Vec<SgFragment>,
     total_bytes: u64,
@@ -107,7 +107,7 @@ impl SgList {
         }
     }
 
-    /// Ajoute un fragment (OOM-02).
+    /// Adds a fragment (OOM-02).
     pub fn add(&mut self, frag: SgFragment) -> ExofsResult<()> {
         self.fragments
             .try_reserve(1)
@@ -127,9 +127,9 @@ impl SgList {
         self.fragments.is_empty()
     }
 
-    /// Gather : lit toutes les données des fragments vers `sink` (RECUR-01 : while).
+    /// Gather: reads all fragment data into `sink` (RECUR-01: while).
     ///
-    /// SAFETY: chaque fragment doit pointer vers une mémoire valide.
+    /// SAFETY: each fragment must point to valid memory.
     pub fn gather_read(&self, sink: &mut Vec<u8>) -> ExofsResult<u64> {
         sink.try_reserve(self.total_bytes as usize)
             .map_err(|_| ExofsError::NoMemory)?;
@@ -138,7 +138,7 @@ impl SgList {
         while i < self.fragments.len() {
             let frag = &self.fragments[i];
             let start = sink.len();
-            // OOM-02: réserve faite au-dessus, len suffisante
+            // OOM-02: reserved above, sufficient len
             let old_len = sink.len();
             sink.resize(old_len.saturating_add(frag.len), 0u8);
             let n = frag.read_into(&mut sink[old_len..])?;
@@ -150,9 +150,9 @@ impl SgList {
         Ok(copied)
     }
 
-    /// Scatter : écrit `src` dans les fragments (RECUR-01 : while).
+    /// Scatter: writes `src` across fragments (RECUR-01: while).
     ///
-    /// SAFETY: chaque fragment doit pointer vers une mémoire valide.
+    /// SAFETY: each fragment must point to valid memory.
     pub fn scatter_write(&self, src: &[u8]) -> ExofsResult<u64> {
         if src.len() as u64 > self.total_bytes {
             return Err(ExofsError::InvalidArgument);
@@ -178,7 +178,7 @@ impl SgList {
 
 // ─── PhysSegment ─────────────────────────────────────────────────────────────
 
-/// Segment DMA physique (bus address).
+/// Physical DMA segment (bus address).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct PhysSegment {
@@ -214,7 +214,7 @@ impl PhysSegment {
         self.flags & Self::FLAG_WRITE != 0
     }
 
-    /// Vérifie que ce segment ne déborde pas (ARITH-02).
+    /// Checks that this segment does not overflow (ARITH-02).
     pub fn end_addr(&self) -> Option<u64> {
         self.phys_addr.checked_add(self.len as u64)
     }
@@ -222,7 +222,7 @@ impl PhysSegment {
 
 // ─── PhysSgList ──────────────────────────────────────────────────────────────
 
-/// Liste de segments physiques pour DMA.
+/// List of physical segments for DMA.
 pub struct PhysSgList {
     segs: Vec<PhysSegment>,
     total_bytes: u64,
@@ -236,9 +236,9 @@ impl PhysSgList {
         }
     }
 
-    /// Ajoute un segment (OOM-02).
+    /// Adds a segment (OOM-02).
     pub fn add(&mut self, seg: PhysSegment) -> ExofsResult<()> {
-        // Vérifier absence d'overflow sur l'adresse de fin (ARITH-02)
+        // Check absence of overflow on end address (ARITH-02)
         seg.end_addr().ok_or(ExofsError::OffsetOverflow)?;
         self.segs.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
         self.total_bytes = self.total_bytes.saturating_add(seg.len as u64);
@@ -256,13 +256,13 @@ impl PhysSgList {
         self.segs.get(idx).ok_or(ExofsError::InvalidArgument)
     }
 
-    /// Vérifie l'absence d'overlap entre segments (RECUR-01 : while).
+    /// Checks for no overlap between segments (RECUR-01: while).
     pub fn validate_no_overlap(&self) -> ExofsResult<()> {
         let n = self.segs.len();
         if n < 2 {
             return Ok(());
         }
-        // On fait un check simplifié (O(n²) acceptable pour petites listes DMA)
+        // Perform simplified check (O(n²) acceptable for small DMA lists)
         let mut i = 0usize;
         while i < n {
             let a = &self.segs[i];
@@ -271,7 +271,7 @@ impl PhysSgList {
             while j < n {
                 let b = &self.segs[j];
                 let b_end = b.end_addr().ok_or(ExofsError::OffsetOverflow)?;
-                // overlap si a.start < b.end && b.start < a.end
+                // overlap if a.start < b.end && b.start < a.end
                 if a.phys_addr < b_end && b.phys_addr < a_end {
                     return Err(ExofsError::InvalidArgument);
                 }
@@ -290,7 +290,7 @@ impl PhysSgList {
 
 // ─── SgStats ─────────────────────────────────────────────────────────────────
 
-/// Statistiques des opérations Scatter-Gather.
+/// Scatter-Gather operation statistics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SgStats {
     pub gather_ops: u64,
@@ -314,7 +314,7 @@ impl SgStats {
 
 // ─── SgEngine ─────────────────────────────────────────────────────────────────
 
-/// Moteur Scatter-Gather avec statistiques.
+/// Scatter-Gather engine with statistics.
 pub struct SgEngine {
     stats: SgStats,
 }
@@ -326,7 +326,7 @@ impl SgEngine {
         }
     }
 
-    /// Gather : lit tous les fragments d'une SgList vers un Vec.
+    /// Gather: reads all fragments of an SgList into a Vec.
     pub fn gather(&mut self, list: &SgList, sink: &mut Vec<u8>) -> ExofsResult<u64> {
         match list.gather_read(sink) {
             Ok(n) => {
@@ -341,7 +341,7 @@ impl SgEngine {
         }
     }
 
-    /// Scatter : écrit `data` dans les fragments d'une SgList.
+    /// Scatter: writes `data` into the fragments of an SgList.
     pub fn scatter(&mut self, list: &SgList, data: &[u8]) -> ExofsResult<u64> {
         match list.scatter_write(data) {
             Ok(n) => {

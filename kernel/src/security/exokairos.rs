@@ -52,7 +52,7 @@ use crate::security::capability::token::CapToken;
 use crate::security::exoveil::{self, PksDomain, PksPermission};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes ExoKairos
+// ExoKairos Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// TTL (Time-To-Live) per right in seconds.
@@ -88,7 +88,7 @@ const _: () = assert!(
 const DEADLINE_TABLE_SIZE: usize = 256;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CapError — Erreurs de capability temporelle
+// CapError — Temporal capability errors
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Possible errors during temporal capability verification.
@@ -115,19 +115,19 @@ pub enum CapError {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TemporalCap — Capability temporelle
+// TemporalCap — Temporal capability
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Temporal capability with atomic budget and hidden deadline.
 ///
 /// # Layout (repr(C))
 ///
-/// | Champ          | Type       | Taille | Description                           |
-/// |----------------|------------|--------|---------------------------------------|
-/// | base           | CapToken   | 24     | Token de capability standard          |
+/// | Field          | Type      | Size   | Description                           |
+/// |----------------|-----------|--------|---------------------------------------|
+/// | base           | CapToken  | 24     | Standard capability token             |
 /// | deadline_mac   | [u8; 16]  | 16     | HMAC-Blake3(oid\|\|deadline\|\|SECRET)|
-/// | calls_left     | AtomicU32 | 4      | Budget d'appels restant              |
-/// | bytes_left     | AtomicU64 | 8      | Volume restant (octets)              |
+/// | calls_left     | AtomicU32 | 4      | Remaining call budget                 |
+/// | bytes_left     | AtomicU64 | 8      | Remaining volume (bytes)              |
 /// | window_start_ns| AtomicU64 | 8      | Current window start                  |
 /// | window budgets | u32/u64   | 12     | Budget per window                     |
 /// | window used    | Atomic*   | 16     | Window consumption                    |
@@ -471,7 +471,7 @@ impl TemporalCap {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cap_deadline_table — Stockage deadline TSC (Ring 0 only, PKS Credentials)
+// cap_deadline_table — TSC deadline storage (Ring 0 only, PKS Credentials)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Module storing TSC deadlines.
@@ -626,7 +626,7 @@ pub mod cap_deadline_table {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonctions constant-time
+// Constant-time functions
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Constant-time comparison of two u64.

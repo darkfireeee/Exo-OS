@@ -11,49 +11,49 @@ use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Macro helper pour bitflags no_std
+// Helper macro for no_std bitflags
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Macro interne pour générer les méthodes communes sur les bitfields.
+/// Internal macro to generate common methods on bitfields.
 macro_rules! impl_flags_common {
     ($T:ty, $Inner:ty) => {
         impl $T {
-            /// Vrai si tous les bits de `flag` sont présents.
+            /// True if all bits of `flag` are set.
             #[inline]
             pub fn contains(self, flag: Self) -> bool {
                 self.0 & flag.0 == flag.0
             }
-            /// Vrai si au moins un bit de `flag` est présent.
+            /// True if at least one bit of `flag` is set.
             #[inline]
             pub fn contains_any(self, flag: Self) -> bool {
                 self.0 & flag.0 != 0
             }
-            /// Active les bits de `flag`.
+            /// Sets the bits of `flag`.
             #[inline]
             pub fn set(&mut self, flag: Self) {
                 self.0 |= flag.0;
             }
-            /// Désactive les bits de `flag`.
+            /// Clears the bits of `flag`.
             #[inline]
             pub fn clear(&mut self, flag: Self) {
                 self.0 &= !flag.0;
             }
-            /// Bascule les bits de `flag`.
+            /// Toggles the bits of `flag`.
             #[inline]
             pub fn toggle(&mut self, flag: Self) {
                 self.0 ^= flag.0;
             }
-            /// Vrai si aucun bit n'est positionné.
+            /// True if no bit is set.
             #[inline]
             pub fn is_empty(self) -> bool {
                 self.0 == 0
             }
-            /// Retourne les bits bruts.
+            /// Returns the raw bits.
             #[inline]
             pub fn bits(self) -> $Inner {
                 self.0
             }
-            /// Crée depuis bits bruts (pas de validation).
+            /// Creates from raw bits (no validation).
             #[inline]
             pub fn from_bits_unchecked(bits: $Inner) -> Self {
                 Self(bits)
@@ -63,52 +63,52 @@ macro_rules! impl_flags_common {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ObjectFlags — attributs d'un LogicalObject
+// ObjectFlags — attributes of a LogicalObject
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flags d'un LogicalObject (u16, stocké on-disk en plain u16).
+/// Flags of a LogicalObject (u16, stored on-disk as plain u16).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct ObjectFlags(pub u16);
 
 impl ObjectFlags {
-    /// L'objet est marqué pour suppression différée par le GC.
+    /// Object is marked for deferred deletion by GC.
     pub const DELETED: Self = Self(1 << 0);
-    /// L'objet contient des données inline (< 512 B) — pas de blob externe.
+    /// Object contains inline data (< 512 B) — no external blob.
     pub const INLINE_DATA: Self = Self(1 << 1);
-    /// L'objet est chiffré (Secret).
+    /// Object is encrypted (Secret).
     pub const ENCRYPTED: Self = Self(1 << 2);
-    /// L'objet est compressé.
+    /// Object is compressed.
     pub const COMPRESSED: Self = Self(1 << 3);
-    /// L'objet est dédupliqué (P-Blob partagé).
+    /// Object is deduplicated (shared P-Blob).
     pub const DEDUPED: Self = Self(1 << 4);
-    /// L'objet est un snapshot permanent (epoch pinné).
+    /// Object is a permanent snapshot (pinned epoch).
     pub const SNAPSHOT: Self = Self(1 << 5);
-    /// L'objet nécessite une synchronisation avant utilisation.
+    /// Object requires synchronization before use.
     pub const NEEDS_SYNC: Self = Self(1 << 6);
-    /// Écriture CoW en cours (objet Class1 → Class2 en promotion).
+    /// CoW write in progress (Class1 -> Class2 object promotion).
     pub const COW_PENDING: Self = Self(1 << 7);
-    /// L'objet est en cours de migration vers un tier de stockage différent.
+    /// Object is being migrated to a different storage tier.
     pub const MIGRATING: Self = Self(1 << 8);
-    /// L'objet est verrouillé (accès exclusif par une transaction).
+    /// Object is locked (exclusive access by a transaction).
     pub const LOCKED: Self = Self(1 << 9);
-    /// L'objet est immuable (jamais modifiable après création).
+    /// Object is immutable (never modifiable after creation).
     pub const IMMUTABLE: Self = Self(1 << 10);
-    /// L'objet appartient à un bundle (groupe d'objets liés).
+    /// Object belongs to a bundle (group of related objects).
     pub const BUNDLED: Self = Self(1 << 11);
-    /// Les métadonnées sont en cache dirty.
+    /// Metadata is dirty in cache.
     pub const META_DIRTY: Self = Self(1 << 12);
-    /// L'objet a été vérifié par le vérificateur d'intégrité en ligne.
+    /// Object has been verified by the online integrity verifier.
     pub const VERIFIED: Self = Self(1 << 13);
-    // Bits 14-15 : réservés pour usage futur.
+    // Bits 14-15: reserved for future use.
 
-    /// Masque de tous les bits connus.
+    /// Mask of all known bits.
     pub const ALL_KNOWN: Self = Self(0x3FFF);
 
-    /// Aucun flag positionné.
+    /// No flag set.
     pub const NONE: Self = Self(0);
 
-    /// Retourne None si des bits inconnus sont positionnés (règle ONDISK-01).
+    /// Returns Err if unknown bits are set (rule ONDISK-01).
     pub fn from_bits_validated(bits: u16) -> Result<Self, ExofsError> {
         if bits & !Self::ALL_KNOWN.0 != 0 {
             return Err(ExofsError::InvalidArgument);
@@ -116,12 +116,12 @@ impl ObjectFlags {
         Ok(Self(bits))
     }
 
-    /// Vrai si l'objet peut être lu (pas de dépendance non résolue).
+    /// True if the object can be read (no unresolved dependency).
     pub fn is_readable(self) -> bool {
         !self.contains(Self::LOCKED) && !self.contains(Self::DELETED)
     }
 
-    /// Vrai si l'objet peut être écrit.
+    /// True if the object can be written.
     pub fn is_writable(self) -> bool {
         !self.contains(Self::LOCKED)
             && !self.contains(Self::DELETED)
@@ -129,17 +129,17 @@ impl ObjectFlags {
             && !self.contains(Self::SNAPSHOT)
     }
 
-    /// Vrai si la combinaison de flags est cohérente (ex: pas INLINE_DATA + DEDUPED).
+    /// True if the flag combination is consistent (e.g., not INLINE_DATA + DEDUPED).
     pub fn is_valid_combination(self) -> bool {
-        // INLINE_DATA incompatible avec DEDUPED (pas de blob externe)
+        // INLINE_DATA incompatible with DEDUPED (no external blob)
         if self.contains(Self::INLINE_DATA) && self.contains(Self::DEDUPED) {
             return false;
         }
-        // IMMUTABLE incompatible avec COW_PENDING
+        // IMMUTABLE incompatible with COW_PENDING
         if self.contains(Self::IMMUTABLE) && self.contains(Self::COW_PENDING) {
             return false;
         }
-        // SNAPSHOT incompatible avec DELETED
+        // SNAPSHOT incompatible with DELETED
         if self.contains(Self::SNAPSHOT) && self.contains(Self::DELETED) {
             return false;
         }
@@ -221,7 +221,7 @@ impl fmt::Display for ObjectFlags {
 // ObjectFlags builder
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Constructeur fluide pour `ObjectFlags`.
+/// Fluent builder for `ObjectFlags`.
 #[derive(Default)]
 pub struct ObjectFlagsBuilder(ObjectFlags);
 
@@ -262,7 +262,7 @@ impl ObjectFlagsBuilder {
         self
     }
 
-    /// Construit et valide. Retourne une erreur si la combinaison est invalide.
+    /// Builds and validates. Returns an error if the combination is invalid.
     pub fn build(self) -> Result<ObjectFlags, ExofsError> {
         if !self.0.is_valid_combination() {
             return Err(ExofsError::InvalidArgument);
@@ -270,35 +270,35 @@ impl ObjectFlagsBuilder {
         Ok(self.0)
     }
 
-    /// Construit sans validation (debug uniquement).
+    /// Builds without validation (debug only).
     pub fn build_unchecked(self) -> ObjectFlags {
         self.0
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExtentFlags — attributs d'un Extent
+// ExtentFlags — attributes of an Extent
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flags d'un Extent (u8).
+/// Flags of an Extent (u8).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct ExtentFlags(pub u8);
 
 impl ExtentFlags {
-    /// L'extent est sparse (trou de fichier, zéros logiques).
+    /// Extent is sparse (file hole, logical zeros).
     pub const SPARSE: Self = Self(1 << 0);
-    /// L'extent est compressé inline.
+    /// Extent is compressed inline.
     pub const COMPRESSED: Self = Self(1 << 1);
-    /// L'extent appartient à un snapshot (lecture seule).
+    /// Extent belongs to a snapshot (read-only).
     pub const SNAPSHOT_RO: Self = Self(1 << 2);
-    /// L'extent est un bloc de données chiffrées.
+    /// Extent is an encrypted data block.
     pub const ENCRYPTED: Self = Self(1 << 3);
-    /// L'extent est partagé par CoW (ref_count > 1).
+    /// Extent is shared by CoW (ref_count > 1).
     pub const SHARED_COW: Self = Self(1 << 4);
-    /// L'extent est aligné sur 4 KiB (optimisation NVMe).
+    /// Extent is 4 KiB-aligned (NVMe optimization).
     pub const ALIGNED_4K: Self = Self(1 << 5);
-    // Bits 6-7 : réservés.
+    // Bits 6-7: reserved.
 
     pub const ALL_KNOWN: Self = Self(0x3F);
 
@@ -309,7 +309,7 @@ impl ExtentFlags {
         Ok(Self(bits))
     }
 
-    /// Vrai si cet extent n'a pas de données physiques (zero range).
+    /// True if this extent has no physical data (zero range).
     #[inline]
     pub fn is_virtual(self) -> bool {
         self.contains(Self::SPARSE)
@@ -333,39 +333,39 @@ impl BitAnd for ExtentFlags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochFlags — attributs d'un EpochRecord ou EpochRoot
+// EpochFlags — attributes of an EpochRecord or EpochRoot
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flags d'un Epoch (u16, dans EpochRecord on-disk).
+/// Flags of an Epoch (u16, in on-disk EpochRecord).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct EpochFlags(pub u16);
 
 impl EpochFlags {
-    /// L'epoch est un snapshot permanent (jamais collecté par le GC).
+    /// Epoch is a permanent snapshot (never collected by GC).
     pub const SNAPSHOT: Self = Self(1 << 0);
-    /// L'epoch a été committé avec les 3 barrières NVMe complètes.
+    /// Epoch was committed with all 3 full NVMe barriers.
     pub const COMMITTED: Self = Self(1 << 1);
-    /// L'epoch est en recovery (rejoué au boot).
+    /// Epoch is in recovery (replayed at boot).
     pub const RECOVERING: Self = Self(1 << 2);
-    /// L'epoch contient des opérations de suppression.
+    /// Epoch contains deletion operations.
     pub const HAS_DELETIONS: Self = Self(1 << 3);
-    /// L'epoch contient des créations de relation.
+    /// Epoch contains relation creations.
     pub const HAS_RELATIONS: Self = Self(1 << 4);
-    /// L'epoch contient des opérations de migration de tier.
+    /// Epoch contains tier migration operations.
     pub const HAS_MIGRATIONS: Self = Self(1 << 5);
-    /// L'epoch résulte d'une opération de déduplication.
+    /// Epoch results from a deduplication operation.
     pub const DEDUP_EPOCH: Self = Self(1 << 6);
-    /// L'epoch est marqué à vérifier par fsck.
+    /// Epoch is marked to be checked by fsck.
     pub const FSCK_PENDING: Self = Self(1 << 7);
-    /// L'epoch contient des mises à jour de quotas.
+    /// Epoch contains quota updates.
     pub const HAS_QUOTA_OPS: Self = Self(1 << 8);
-    /// L'epoch a été vérifié par le vérificateur en ligne.
+    /// Epoch has been verified by the online verifier.
     pub const VERIFIED: Self = Self(1 << 9);
-    // Bits 10-15 : réservés.
+    // Bits 10-15: reserved.
 
     pub const ALL_KNOWN: Self = Self(0x03FF);
-    /// Epoch commité de force (e.g., lors d'une urgence).
+    /// Force-committed epoch (e.g., during an emergency).
     pub const FORCE_COMMITTED: Self = Self(1 << 10);
 
     pub fn from_bits_validated(bits: u16) -> Result<Self, ExofsError> {
@@ -375,19 +375,19 @@ impl EpochFlags {
         Ok(Self(bits))
     }
 
-    /// Vrai si l'epoch ne doit jamais être collecté par le GC.
+    /// True if the epoch must never be collected by GC.
     #[inline]
     pub fn is_permanent(self) -> bool {
         self.contains(Self::SNAPSHOT)
     }
 
-    /// Vrai si l'epoch est stable (committé et non en recovery).
+    /// True if the epoch is stable (committed and not in recovery).
     #[inline]
     pub fn is_stable(self) -> bool {
         self.contains(Self::COMMITTED) && !self.contains(Self::RECOVERING)
     }
 
-    /// Fusionne deux sets de flags (union).
+    /// Merges two flag sets (union).
     pub fn merge(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -416,32 +416,32 @@ impl BitOrAssign for EpochFlags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SnapshotFlags — attributs spécifiques aux snapshots
+// SnapshotFlags — snapshot-specific attributes
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flags d'un Snapshot ExoFS (u16).
+/// Flags of an ExoFS Snapshot (u16).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct SnapshotFlags(pub u16);
 
 impl SnapshotFlags {
-    /// Snapshot automatique (créé par le GC scheduler).
+    /// Automatic snapshot (created by the GC scheduler).
     pub const AUTO: Self = Self(1 << 0);
-    /// Snapshot créé par l'utilisateur (tag explicite).
+    /// User-created snapshot (explicit tag).
     pub const USER: Self = Self(1 << 1);
-    /// Snapshot vérifié (tous les blobs accessibles et cohérents).
+    /// Verified snapshot (all blobs accessible and consistent).
     pub const VERIFIED: Self = Self(1 << 2);
-    /// Snapshot en cours de vérification.
+    /// Snapshot currently being verified.
     pub const VERIFYING: Self = Self(1 << 3);
-    /// Snapshot exporté vers un archive off-site.
+    /// Snapshot exported to an off-site archive.
     pub const EXPORTED: Self = Self(1 << 4);
-    /// Snapshot marqué pour suppression différée.
+    /// Snapshot marked for deferred deletion.
     pub const PENDING_DELETE: Self = Self(1 << 5);
-    /// Snapshot basé sur un snapshot parent (snapshot incrémental).
+    /// Snapshot based on a parent snapshot (incremental snapshot).
     pub const INCREMENTAL: Self = Self(1 << 6);
-    /// Snapshot complet (toutes les données, pas de dépendance parent).
+    /// Full snapshot (all data, no parent dependency).
     pub const FULL: Self = Self(1 << 7);
-    // Bits 8-15 : réservés.
+    // Bits 8-15: reserved.
 
     pub const ALL_KNOWN: Self = Self(0x00FF);
 
@@ -449,7 +449,7 @@ impl SnapshotFlags {
         if bits & !Self::ALL_KNOWN.0 != 0 {
             return Err(ExofsError::InvalidArgument);
         }
-        // FULL et INCREMENTAL sont mutuellement exclusifs.
+        // FULL and INCREMENTAL are mutually exclusive.
         let s = Self(bits);
         if s.contains(Self::FULL) && s.contains(Self::INCREMENTAL) {
             return Err(ExofsError::InvalidArgument);
@@ -468,28 +468,28 @@ impl BitOr for SnapshotFlags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MigrationFlags — opérations de migration inter-tiers
+// MigrationFlags — inter-tier migration operations
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flags d'une opération de migration de tier (u8).
+/// Flags of a tier migration operation (u8).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct MigrationFlags(pub u8);
 
 impl MigrationFlags {
-    /// Migration vers tier chaud (SSD/NVMe).
+    /// Migration toward hot tier (SSD/NVMe).
     pub const TO_HOT: Self = Self(1 << 0);
-    /// Migration vers tier froid (HDD/Archive).
+    /// Migration toward cold tier (HDD/Archive).
     pub const TO_COLD: Self = Self(1 << 1);
-    /// Migration déclenchée manuellement.
+    /// Manually triggered migration.
     pub const MANUAL: Self = Self(1 << 2);
-    /// Migration planifiée par le scheduler de tiers.
+    /// Migration scheduled by the tier scheduler.
     pub const SCHEDULED: Self = Self(1 << 3);
-    /// Migration en cours.
+    /// Migration in progress.
     pub const IN_PROGRESS: Self = Self(1 << 4);
-    /// Migration terminée avec succès.
+    /// Migration completed successfully.
     pub const COMPLETED: Self = Self(1 << 5);
-    /// Migration abandonnée (espace cible insuffisant).
+    /// Migration aborted (insufficient target space).
     pub const ABORTED: Self = Self(1 << 6);
 
     pub const ALL_KNOWN: Self = Self(0x7F);
@@ -505,34 +505,34 @@ impl MigrationFlags {
 impl_flags_common!(MigrationFlags, u8);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MountFlags — options de montage runtime
+// MountFlags — runtime mount options
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flags de montage ExoFS (u32).
+/// ExoFS mount flags (u32).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct MountFlags(pub u32);
 
 impl MountFlags {
-    /// Montage en lecture seule.
+    /// Read-only mount.
     pub const READ_ONLY: Self = Self(1 << 0);
-    /// Désactive le writeback journal.
+    /// Disables the writeback journal.
     pub const NO_JOURNAL: Self = Self(1 << 1);
-    /// Mode dégradé — montage malgré corruption mineure.
+    /// Degraded mode — mount despite minor corruption.
     pub const DEGRADED: Self = Self(1 << 2);
-    /// Désactive la déduplication au montage.
+    /// Disables deduplication at mount time.
     pub const NO_DEDUP: Self = Self(1 << 3);
-    /// Désactive la compression au montage.
+    /// Disables compression at mount time.
     pub const NO_COMPRESS: Self = Self(1 << 4);
-    /// Vérifie tous les checksums en lecture (mode paranoïde).
+    /// Verifies all checksums on read (paranoid mode).
     pub const VERIFY_ALL: Self = Self(1 << 5);
-    /// Active le mode debug (logs verbeux).
+    /// Enables debug mode (verbose logs).
     pub const DEBUG: Self = Self(1 << 6);
-    /// Désactive le GC automatique.
+    /// Disables automatic GC.
     pub const NO_GC: Self = Self(1 << 7);
-    /// Montage depuis un snapshot (lecture seule forcée).
+    /// Mount from a snapshot (forced read-only).
     pub const SNAPSHOT_MOUNT: Self = Self(1 << 8);
-    /// Désactive le cache de chemins (pour tests).
+    /// Disables the path cache (for tests).
     pub const NO_PATH_CACHE: Self = Self(1 << 9);
 
     pub const ALL_KNOWN: Self = Self(0x03FF);
@@ -544,16 +544,16 @@ impl MountFlags {
         Ok(Self(bits))
     }
 
-    /// Vrai si le système peut être monté en écriture.
+    /// True if the filesystem can be mounted writable.
     #[inline]
     pub fn is_writable(self) -> bool {
         !self.contains(Self::READ_ONLY) && !self.contains(Self::SNAPSHOT_MOUNT)
     }
 
-    /// Profil "performance" : désactive les vérifications non critiques.
+    /// "Performance" profile: disables non-critical checks.
     pub const PERFORMANCE: Self = Self(Self::NO_JOURNAL.0 | Self::NO_GC.0 | Self::NO_PATH_CACHE.0);
 
-    /// Profil "sécurité" : active toutes les vérifications.
+    /// "Safety" profile: enables all checks.
     pub const SAFETY: Self = Self(Self::VERIFY_ALL.0);
 }
 
@@ -573,20 +573,20 @@ impl BitOrAssign for MountFlags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires de validation de flags combinés
+// Combined flags validation utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie que la combinaison ObjectFlags + EpochFlags est cohérente.
+/// Checks that the ObjectFlags + EpochFlags combination is consistent.
 ///
-/// Règle : IMMUTABLE + COW_PENDING sont mutuellement exclusifs.
-/// Règle : VERIFIED + FSCK_PENDING sont mutuellement exclusifs.
+/// Rule: IMMUTABLE + COW_PENDING are mutually exclusive.
+/// Rule: VERIFIED + FSCK_PENDING are mutually exclusive.
 pub fn validate_object_epoch_flags(obj_flags: ObjectFlags, epoch_flags: EpochFlags) -> bool {
-    // Un objet immuable ne peut pas avoir un CoW en attente.
+    // An immutable object cannot have a pending CoW.
     if obj_flags.0 & ObjectFlags::IMMUTABLE.0 != 0 && obj_flags.0 & ObjectFlags::COW_PENDING.0 != 0
     {
         return false;
     }
-    // VERIFIED et FSCK_PENDING sont mutuellement exclusifs.
+    // VERIFIED and FSCK_PENDING are mutually exclusive.
     let verified = EpochFlags::VERIFIED.0;
     let fsck_pend = EpochFlags::FSCK_PENDING.0;
     if epoch_flags.0 & (verified | fsck_pend) == (verified | fsck_pend) {
@@ -595,17 +595,17 @@ pub fn validate_object_epoch_flags(obj_flags: ObjectFlags, epoch_flags: EpochFla
     true
 }
 
-/// Crée des ObjectFlags de départ pour un objet Class1 fraîchement créé.
+/// Creates initial ObjectFlags for a newly created Class1 object.
 pub fn initial_class1_flags() -> ObjectFlags {
     ObjectFlags::VERIFIED | ObjectFlags::IMMUTABLE
 }
 
-/// Crée des ObjectFlags de départ pour un objet Class2 fraîchement créé.
+/// Creates initial ObjectFlags for a newly created Class2 object.
 pub fn initial_class2_flags() -> ObjectFlags {
     ObjectFlags::NEEDS_SYNC
 }
 
-/// Retourne vrai si un objet peut être inclus dans un snapshot.
+/// Returns true if an object can be included in a snapshot.
 pub fn snapshot_eligible(obj: ObjectFlags, snap: SnapshotFlags) -> bool {
     obj.0 & ObjectFlags::DELETED.0 == 0 && snap.0 & SnapshotFlags::PENDING_DELETE.0 == 0
 }

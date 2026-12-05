@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_kind/relation.rs
-// RelationDescriptor — arêtes typées du graphe d'objets ExoFS.
+// RelationDescriptor — typed edges of the ExoFS object graph.
 //
-// Règles :
+// Rules:
 //   ONDISK-01 : RelationEntryDisk #[repr(C, packed)]
-//   OOM-02    : try_reserve avant chaque push
-//   ARITH-02  : checked_add / saturating_* partout
-//   RECUR-01  : détection de cycle itérative (DFS itératif)
+//   OOM-02    : try_reserve before every push
+//   ARITH-02  : checked_add / saturating_* everywhere
+//   RECUR-01  : iterative cycle detection (iterative DFS)
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -14,41 +14,41 @@ use core::mem;
 
 use crate::fs::exofs::core::{blake3_hash, EpochId, ExofsError, ExofsResult, ObjectId};
 
-// ── Constantes ──────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────────
 
-/// Magic d'un RelationTableDisk.
+/// Magic of a RelationTableDisk.
 pub const RELATION_TABLE_MAGIC: u32 = 0x4552_4C54; // "ERLT"
 
-/// Version du format RelationTableDisk.
+/// Format version of RelationTableDisk.
 pub const RELATION_TABLE_VERSION: u8 = 1;
 
-/// Nombre maximal de relations dans une table.
+/// Maximum number of relations in a table.
 pub const RELATION_MAX_COUNT: usize = 256;
 
-/// Longueur maximale d'un label de relation.
+/// Maximum length of a relation label.
 pub const RELATION_LABEL_LEN: usize = 32;
 
 // ── RelationKind ───────────────────────────────────────────────────────────────
 
-/// Type d'une relation entre deux objets ExoFS.
+/// Kind of relation between two ExoFS objects.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RelationKind {
-    /// Contient (répertoire → entrée).
+    /// Contains (directory → entry).
     Parent = 0x01,
-    /// Dépendance (A dépend de B pour s'exécuter).
+    /// Dependency (A depends on B to execute).
     DependsOn = 0x02,
-    /// Alias (A est interchangeable avec B).
+    /// Alias (A is interchangeable with B).
     Alias = 0x03,
-    /// Symlink ResolveTo (A est un symlink pointant vers B).
+    /// Symlink ResolveTo (A is a symlink pointing to B).
     Symlink = 0x04,
-    /// Dérivé de (B est une version ultérieure de A).
+    /// Derived from (B is a later version of A).
     DerivedFrom = 0x05,
-    /// Référence faible (A mentionne B sans dépendance forte).
+    /// Weak reference (A mentions B without a strong dependency).
     WeakRef = 0x06,
-    /// Appartenance (A est le propriétaire de B).
+    /// Ownership (A owns B).
     Owns = 0x07,
-    /// Inconnu (valeur de sécurité).
+    /// Unknown (safety sentinel value).
     Unknown = 0xFF,
 }
 
@@ -66,7 +66,7 @@ impl RelationKind {
         }
     }
 
-    /// Vrai si ce type de relation peut créer un cycle (exclure Alias, WeakRef).
+    /// True if this relation kind can form a cycle (excludes Alias, WeakRef).
     pub fn can_form_cycle(&self) -> bool {
         matches!(
             self,
@@ -92,20 +92,20 @@ impl fmt::Display for RelationKind {
 
 // ── RelationFlags ──────────────────────────────────────────────────────────────
 
-/// Flags d'une relation.
+/// Relation flags.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RelationFlags(pub u16);
 
 impl RelationFlags {
-    /// Relation supprimée (tombstone).
+    /// Deleted relation (tombstone).
     pub const DELETED: Self = Self(1 << 0);
-    /// Relation obligatoire (l'objet source ne peut exister sans la cible).
+    /// Required relation (source object cannot exist without target).
     pub const REQUIRED: Self = Self(1 << 1);
-    /// Relation en attente de confirmation (lazy).
+    /// Relation pending confirmation (lazy).
     pub const PENDING: Self = Self(1 << 2);
-    /// Relation cassée (la cible n'existe plus).
+    /// Broken relation (target no longer exists).
     pub const BROKEN: Self = Self(1 << 3);
-    /// Relation héritée d'un snapshot parent.
+    /// Relation inherited from a parent snapshot.
     pub const INHERITED: Self = Self(1 << 4);
 
     pub fn contains(&self, other: Self) -> bool {
@@ -119,19 +119,19 @@ impl RelationFlags {
 
 // ── RelationEntryDisk ──────────────────────────────────────────────────────────
 
-/// Représentation on-disk d'une relation entre deux objets (128 octets).
+/// On-disk representation of a relation between two objects (128 bytes).
 ///
-/// Layout :
+/// Layout:
 /// ```text
-///   0.. 31  src_id       [u8;32]  — objet source
-///  32.. 63  dst_id       [u8;32]  — objet destination
+///   0.. 31  src_id       [u8;32]  — source object
+///  32.. 63  dst_id       [u8;32]  — destination object
 ///  64.. 71  epoch_create u64
 ///  72.. 73  flags        u16
 ///  74       kind         u8
 ///  75       label_len    u8
-///  76..107  label        [u8;32]  — étiquette optionnelle
-/// 108..111  weight       u32      — poids/priorité (0 = non défini)
-/// 112..127  checksum     [u8;16]  — Blake3(premières 112 B), tronqué
+///  76..107  label        [u8;32]  — optional label
+/// 108..111  weight       u32      — weight/priority (0 = unset)
+/// 112..127  checksum     [u8;16]  — truncated Blake3(first 112 B)
 /// ```
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
@@ -155,7 +155,7 @@ const _: () = assert!(
 impl RelationEntryDisk {
     pub fn compute_checksum(&self) -> [u8; 16] {
         let raw: &[u8; 128] =
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer derived from a slice whose length was verified.
             unsafe { &*(self as *const RelationEntryDisk as *const [u8; 128]) };
         let full = blake3_hash(&raw[..112]);
         let mut out = [0u8; 16];
@@ -189,30 +189,30 @@ impl fmt::Debug for RelationEntryDisk {
     }
 }
 
-// ── RelationDescriptor in-memory ─────────────────────────────────────────────
+// ── In-memory RelationDescriptor ─────────────────────────────────────────────
 
-/// Descripteur in-memory d'une relation entre deux objets ExoFS.
+/// In-memory descriptor of a relation between two ExoFS objects.
 #[derive(Clone, Debug)]
 pub struct RelationDescriptor {
-    /// Objet source.
+    /// Source object.
     pub src: ObjectId,
-    /// Objet destination.
+    /// Destination object.
     pub dst: ObjectId,
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch_create: EpochId,
-    /// Type de relation.
+    /// Relation kind.
     pub kind: RelationKind,
     /// Flags.
     pub flags: RelationFlags,
-    /// Étiquette optionnelle (max 32 octets, UTF-8).
+    /// Optional label (max 32 bytes, UTF-8).
     pub label: [u8; RELATION_LABEL_LEN],
     pub label_len: u8,
-    /// Poids de la relation (0 = non défini).
+    /// Relation weight (0 = unset).
     pub weight: u32,
 }
 
 impl RelationDescriptor {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
     pub fn new(src: ObjectId, dst: ObjectId, kind: RelationKind, epoch: EpochId) -> Self {
         Self {
@@ -227,7 +227,7 @@ impl RelationDescriptor {
         }
     }
 
-    /// Ajoute une étiquette.
+    /// Adds a label.
     pub fn with_label(mut self, label: &[u8]) -> ExofsResult<Self> {
         if label.len() > RELATION_LABEL_LEN {
             return Err(ExofsError::Overflow);
@@ -237,19 +237,19 @@ impl RelationDescriptor {
         Ok(self)
     }
 
-    /// Définit le poids.
+    /// Sets the weight.
     pub fn with_weight(mut self, w: u32) -> Self {
         self.weight = w;
         self
     }
 
-    /// Marque une relation obligatoire.
+    /// Marks a relation as required.
     pub fn required(mut self) -> Self {
         self.flags = RelationFlags(self.flags.0 | RelationFlags::REQUIRED.0);
         self
     }
 
-    /// Reconstruit depuis on-disk (HDR-03 : verify() en premier).
+    /// Reconstructs from on-disk (HDR-03: verify() first).
     pub fn from_disk(d: &RelationEntryDisk) -> ExofsResult<Self> {
         d.verify()?;
         if d.label_len as usize > RELATION_LABEL_LEN {
@@ -268,7 +268,7 @@ impl RelationDescriptor {
         })
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
     pub fn to_disk(&self) -> RelationEntryDisk {
         let mut d = RelationEntryDisk {
@@ -286,7 +286,7 @@ impl RelationDescriptor {
         d
     }
 
-    // ── Requêtes ───────────────────────────────────────────────────────────────
+    // ── Queries ────────────────────────────────────────────────────────────────
 
     #[inline]
     pub fn is_deleted(&self) -> bool {
@@ -333,18 +333,18 @@ impl fmt::Display for RelationDescriptor {
 
 // ── RelationTable ─────────────────────────────────────────────────────────────
 
-/// Table de relations in-memory pour un objet ExoFS.
+/// In-memory relation table for an ExoFS object.
 pub struct RelationTable {
-    /// ObjectId de l'objet propriétaire.
+    /// ObjectId of the owning object.
     pub owner: ObjectId,
-    /// Epoch de dernière modification.
+    /// Last modification epoch.
     pub epoch_modify: EpochId,
-    /// Liste de relations.
+    /// List of relations.
     relations: Vec<RelationDescriptor>,
 }
 
 impl RelationTable {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
     pub fn new(owner: ObjectId, epoch: EpochId) -> Self {
         Self {
@@ -354,15 +354,15 @@ impl RelationTable {
         }
     }
 
-    // ── Opérations ────────────────────────────────────────────────────────────
+    // ── Operations ────────────────────────────────────────────────────────────
 
-    /// Insère une relation (OOM-02 : try_reserve).
+    /// Inserts a relation (OOM-02: try_reserve).
     pub fn add(&mut self, rel: RelationDescriptor, now: EpochId) -> ExofsResult<()> {
         let active = self.relations.iter().filter(|r| !r.is_deleted()).count();
         if active >= RELATION_MAX_COUNT {
             return Err(ExofsError::NoSpace);
         }
-        // Détection de doublon (src + dst + kind).
+        // Duplicate detection (src + dst + kind).
         for r in self.relations.iter() {
             if !r.is_deleted() && r.src == rel.src && r.dst == rel.dst && r.kind == rel.kind {
                 return Err(ExofsError::InvalidArgument);
@@ -376,7 +376,7 @@ impl RelationTable {
         Ok(())
     }
 
-    /// Supprime une relation (tombstone).
+    /// Removes a relation (tombstone).
     pub fn remove(
         &mut self,
         src: &ObjectId,
@@ -394,7 +394,7 @@ impl RelationTable {
         Err(ExofsError::NotFound)
     }
 
-    /// Retourne toutes les relations actives vers une destination.
+    /// Returns all active relations targeting a destination.
     pub fn find_by_dst(&self, dst: &ObjectId) -> Vec<&RelationDescriptor> {
         let mut out = Vec::new();
         for r in self.relations.iter() {
@@ -406,7 +406,7 @@ impl RelationTable {
         out
     }
 
-    /// Retourne toutes les relations actives d'un type donné.
+    /// Returns all active relations of a given kind.
     pub fn find_by_kind(&self, kind: RelationKind) -> Vec<&RelationDescriptor> {
         let mut out = Vec::new();
         for r in self.relations.iter() {
@@ -418,7 +418,7 @@ impl RelationTable {
         out
     }
 
-    /// Nombre de relations actives.
+    /// Number of active relations.
     pub fn len(&self) -> usize {
         self.relations.iter().filter(|r| !r.is_deleted()).count()
     }
@@ -427,16 +427,16 @@ impl RelationTable {
         self.len() == 0
     }
 
-    // ── Détection de cycle (DFS itératif, RECUR-01) ────────────────────────────
+    // ── Cycle detection (iterative DFS, RECUR-01) ─────────────────────────────
 
-    /// Vrai si l'ajout de la relation `src → dst` de type `kind` créerait un cycle.
+    /// True if adding the relation `src → dst` of kind `kind` would create a cycle.
     ///
-    /// Implémenté en DFS itératif (RECUR-01 : jamais récursif).
+    /// Implemented with iterative DFS (RECUR-01: never recursive).
     pub fn would_create_cycle(&self, src: &ObjectId, dst: &ObjectId, kind: RelationKind) -> bool {
         if !kind.can_form_cycle() {
             return false;
         }
-        // DFS itératif depuis `dst` : cherche si on peut atteindre `src`.
+        // Iterative DFS from `dst`: check whether `src` is reachable.
         let mut stack: Vec<ObjectId> = Vec::new();
         let mut visited: Vec<ObjectId> = Vec::new();
         let _ = stack.try_reserve(16);
@@ -446,15 +446,15 @@ impl RelationTable {
 
         while let Some(node) = stack.pop() {
             if node == *src {
-                return true; // Cycle détecté.
+                return true; // Cycle detected.
             }
-            // Éviter les revisites.
+            // Avoid revisiting nodes.
             if visited.contains(&node) {
                 continue;
             }
             let _ = visited.try_reserve(1);
             visited.push(node);
-            // Pousser les successeurs dans la pile.
+            // Push successors onto the stack.
             for r in self.relations.iter() {
                 if !r.is_deleted() && r.src == node && r.kind == kind {
                     let _ = stack.try_reserve(1);
@@ -465,7 +465,7 @@ impl RelationTable {
         false
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
     pub fn to_disk_vec(&self) -> ExofsResult<Vec<RelationEntryDisk>> {
         let active: Vec<&RelationDescriptor> =
@@ -531,14 +531,14 @@ impl fmt::Debug for RelationTable {
 
 // ── RelationStats ──────────────────────────────────────────────────────────────
 
-/// Statistiques agrégées des tables de relations.
+/// Aggregated statistics for relation tables.
 #[derive(Default, Debug)]
 pub struct RelationStats {
     pub total_tables: u64,
     pub total_relations: u64,
     pub tombstone_count: u64,
     pub broken_count: u64,
-    pub by_kind: [u64; 8], // indexé par RelationKind as u8
+    pub by_kind: [u64; 8], // indexed by RelationKind as u8
 }
 
 impl RelationStats {
@@ -620,7 +620,7 @@ mod tests {
                 EpochId(1),
             )
             .test_unwrap();
-        // c → a serait un cycle
+        // c → a would form a cycle
         assert!(table.would_create_cycle(&c, &a, RelationKind::Parent));
         assert!(!table.would_create_cycle(&c, &ObjectId([99; 32]), RelationKind::Parent));
     }

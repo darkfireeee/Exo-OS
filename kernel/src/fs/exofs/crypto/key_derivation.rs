@@ -1,24 +1,24 @@
-//! Dérivation de clés ExoFS — Wrapper sur `crate::security::crypto::kdf`
+//! ExoFS Key Derivation — Wrapper over `crate::security::crypto::kdf`
 //!
-//! Ce module expose la même API publique qu'auparavant (`KeyDerivation`,
-//! `DerivedKey`, `KeyPurpose`) mais délègue **toutes les opérations HKDF**
-//! à `crate::security::crypto::kdf` (HKDF-BLAKE3), qui remplace
-//! l'ancienne implémentation HKDF-SHA256 from-scratch.
+//! This module exposes the same public API as before (`KeyDerivation`,
+//! `DerivedKey`, `KeyPurpose`) but delegates **all HKDF operations**
+//! to `crate::security::crypto::kdf` (HKDF-BLAKE3), which replaces
+//! the former from-scratch HKDF-SHA256 implementation.
 //!
-//! ## Règle architecturale (docs/recast/ExoOS_Architecture_v7.md §S-08)
+//! ## Architectural rule (docs/recast/ExoOS_Architecture_v7.md §S-08)
 //!
-//! ExoOS utilise **BLAKE3** comme fonction de hachage de référence partout.
-//! SHA-256 n'est PAS utilisé dans le kernel ExoOS (nécessiterait `sha2` crate
-//! avec `force-soft` feature = overhead). HKDF-BLAKE3 est le seul KDF autorisé.
+//! ExoOS uses **BLAKE3** as the reference hash function everywhere.
+//! SHA-256 is NOT used in the ExoOS kernel (would require `sha2` crate
+//! with `force-soft` feature = overhead). HKDF-BLAKE3 is the only allowed KDF.
 //!
-//! Pour l'étirement de passphrases (Argon2id), la crate `argon2` (déjà
-//! dans workspace) est utilisée — les paramètres respectent la règle S-16
-//! (m=65536, t=3, p=4, sel 128 bits).
+//! For passphrase stretching (Argon2id), the `argon2` crate (already
+//! in the workspace) is used — parameters follow rule S-16
+//! (m=65536, t=3, p=4, 128-bit salt).
 //!
-//! ## Règles locales
-//! - OOM-02  : `try_reserve` avant toute allocation Vec.
-//! - ARITH-02: arithmétique saturating/checked.
-//! - RECUR-01: aucune récursivité.
+//! ## Local rules
+//! - OOM-02  : `try_reserve` before any Vec allocation.
+//! - ARITH-02: saturating/checked arithmetic.
+//! - RECUR-01: no recursion.
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
@@ -26,7 +26,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Délégation au module security::crypto::kdf
+// Delegation to the security::crypto::kdf module
 // ─────────────────────────────────────────────────────────────────────────────
 
 use crate::security::crypto::{
@@ -36,44 +36,44 @@ use crate::security::crypto::{
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille d'une clé dérivée standard (256 bits).
+/// Standard derived key size (256 bits).
 pub const DERIVED_KEY_LEN: usize = 32;
-/// Longueur maximale de sortie HKDF = 255 × 32 (BLAKE3 output size).
+/// Maximum HKDF output length = 255 × 32 (BLAKE3 output size).
 pub const HKDF_MAX_OUTPUT: usize = 255 * 32;
-/// Nombre d'itérations minimum pour l'étirement de passphrase (Argon2id).
+/// Minimum iteration count for passphrase stretching (Argon2id).
 pub const KDF_MIN_ITERS: u8 = 3;
-/// Nombre d'itérations recommandé (Argon2id time_cost=3, cf. S-16).
+/// Recommended iteration count (Argon2id time_cost=3, see S-16).
 pub const KDF_DEFAULT_ITERS: u8 = 3;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KeyPurpose — domaine de séparation par type de clé
+// KeyPurpose — domain separation by key type
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Domaine de séparation par type de clé.
+/// Domain separation by key type.
 ///
-/// Garantit que deux clés dérivées du même matériel pour des usages différents
-/// sont cryptographiquement distinctes (domain separation BLAKE3).
+/// Guarantees that two keys derived from the same material for different purposes
+/// are cryptographically distinct (BLAKE3 domain separation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyPurpose {
-    /// Clé de chiffrement de données.
+    /// Data encryption key.
     DataEncryption,
-    /// Clé d'intégrité (MAC).
+    /// Integrity key (MAC).
     Authentication,
-    /// Clé de session (éphémère).
+    /// Session key (ephemeral).
     Session,
-    /// Clé d'enveloppe (wrapping).
+    /// Wrapping key (KEK).
     Wrapping,
-    /// Clé d'objet BlobFS.
+    /// BlobFS object key.
     BlobObject,
-    /// Dérivation personnalisée.
+    /// Custom derivation.
     Custom(&'static str),
 }
 
 impl KeyPurpose {
-    /// Retourne le contexte de domaine pour BLAKE3 KDF.
+    /// Returns the domain context for BLAKE3 KDF.
     pub fn as_context(&self) -> &'static [u8] {
         match self {
             Self::DataEncryption => b"ExoFS-DataEncryption-v1",
@@ -87,27 +87,27 @@ impl KeyPurpose {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DerivedKey — clé dérivée avec zeroïsation automatique
+// DerivedKey — derived key with automatic zeroization
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Clé dérivée de 32 octets avec zeroïsation à la destruction (CRYPTO-03).
+/// 32-byte derived key with zeroization on drop (CRYPTO-03).
 #[derive(Clone, Debug)]
 pub struct DerivedKey {
     bytes: [u8; DERIVED_KEY_LEN],
 }
 
 impl DerivedKey {
-    /// Construit depuis un tableau de bytes.
+    /// Builds from a byte array.
     pub fn from_bytes(b: [u8; DERIVED_KEY_LEN]) -> Self {
         Self { bytes: b }
     }
 
-    /// Retourne une référence aux bytes de la clé.
+    /// Returns a reference to the key bytes.
     pub fn as_bytes(&self) -> &[u8; DERIVED_KEY_LEN] {
         &self.bytes
     }
 
-    /// Copie les bytes dans un tableau destination.
+    /// Copies the bytes into a destination array.
     pub fn copy_to(&self, dst: &mut [u8; DERIVED_KEY_LEN]) {
         *dst = self.bytes;
     }
@@ -125,29 +125,29 @@ impl Drop for DerivedKey {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KeyDerivation — opérations de dérivation (API inchangée, implémentation BLAKE3)
+// KeyDerivation — key derivation operations (unchanged API, BLAKE3 implementation)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Opérations de dérivation de clés.
+/// Key derivation operations.
 ///
-/// Délègue à `crate::security::crypto::kdf` (HKDF-BLAKE3).
-/// Remplace l'ancienne implémentation HKDF-SHA256 from-scratch.
+/// Delegates to `crate::security::crypto::kdf` (HKDF-BLAKE3).
+/// Replaces the former from-scratch HKDF-SHA256 implementation.
 pub struct KeyDerivation;
 
 impl KeyDerivation {
     // ── HKDF primitives ────────────────────────────────────────────────────
 
-    /// HKDF-Extract : retourne la pseudo-random key (PRK).
+    /// HKDF-Extract: returns the pseudo-random key (PRK).
     ///
-    /// Délègue à `security::crypto::kdf::hkdf_extract` (BLAKE3).
+    /// Delegates to `security::crypto::kdf::hkdf_extract` (BLAKE3).
     pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
         let (prk, _) = security_hkdf_extract(Some(salt), ikm);
         *prk.as_bytes()
     }
 
-    /// HKDF-Expand : étend la PRK en `length` octets.
+    /// HKDF-Expand: expands the PRK into `length` bytes.
     ///
-    /// OOM-02 : utilise `try_reserve`.
+    /// OOM-02: uses `try_reserve`.
     pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], length: usize) -> ExofsResult<Vec<u8>> {
         if length == 0 {
             return Ok(Vec::new());
@@ -166,21 +166,21 @@ impl KeyDerivation {
         Ok(out)
     }
 
-    /// HKDF complet : Extract + Expand.
+    /// Full HKDF: Extract + Expand.
     ///
-    /// OOM-02 : utilise `try_reserve`.
+    /// OOM-02: uses `try_reserve`.
     pub fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], length: usize) -> ExofsResult<Vec<u8>> {
         let prk = Self::hkdf_extract(salt, ikm);
         Self::hkdf_expand(&prk, info, length)
     }
 
-    // ── Dérivation de clé standard ──────────────────────────────────────────
+    // ── Standard key derivation ───────────────────────────────────────────
 
-    /// Dérive une clé de 32 octets depuis `secret`, `salt` et `context`.
+    /// Derives a 32-byte key from `secret`, `salt`, and `context`.
     ///
-    /// Utilise BLAKE3-KDF (Domain separation via context string).
+    /// Uses BLAKE3-KDF (domain separation via context string).
     pub fn derive_key(secret: &[u8], salt: &[u8], context: &[u8]) -> ExofsResult<DerivedKey> {
-        // Matériel = secret || salt
+        // Material = secret || salt
         let mut material = Vec::new();
         material
             .try_reserve(secret.len() + salt.len())
@@ -188,12 +188,12 @@ impl KeyDerivation {
         material.extend_from_slice(secret);
         material.extend_from_slice(salt);
 
-        // BLAKE3 KDF avec context string
+        // BLAKE3 KDF with context string
         let dk = blake3_kdf(context, &material);
         Ok(DerivedKey::from_bytes(*dk.as_bytes()))
     }
 
-    /// Dérive une clé pour un usage (KeyPurpose) spécifique.
+    /// Derives a key for a specific usage (KeyPurpose).
     pub fn derive_for_purpose(
         secret: &[u8],
         salt: &[u8],
@@ -202,9 +202,9 @@ impl KeyDerivation {
         Self::derive_key(secret, salt, purpose.as_context())
     }
 
-    /// Dérive plusieurs clés en batch depuis le même matériel.
+    /// Derives multiple keys in batch from the same material.
     ///
-    /// OOM-02 : pré-alloue le vecteur résultat.
+    /// OOM-02: pre-allocates the result vector.
     pub fn derive_batch(
         secret: &[u8],
         salt: &[u8],
@@ -220,14 +220,14 @@ impl KeyDerivation {
         Ok(result)
     }
 
-    // ── Étirement de passphrase (Argon2id — S-16) ─────────────────────────
+    // ── Passphrase stretching (Argon2id — S-16) ───────────────────────────
 
-    /// Étire une passphrase avec Argon2id.
+    /// Stretches a passphrase with Argon2id.
     ///
     /// `iterations` = Argon2id time_cost (minimum KDF_MIN_ITERS = 3).
-    /// Paramètres fixes : m=65536 (64 MiB), p=4 (S-16).
+    /// Fixed parameters: m=65536 (64 MiB), p=4 (S-16).
     ///
-    /// Retourne une erreur si `passphrase` est vide ou si `iterations` < KDF_MIN_ITERS.
+    /// Returns an error if `passphrase` is empty or `iterations` < KDF_MIN_ITERS.
     pub fn derive_from_passphrase(
         passphrase: &[u8],
         salt: &[u8; 32],
@@ -266,7 +266,7 @@ impl KeyDerivation {
         Ok(DerivedKey::from_bytes(output))
     }
 
-    /// Étirement avec les paramètres par défaut (S-16 : m=65536, t=3, p=4).
+    /// Stretching with default parameters (S-16: m=65536, t=3, p=4).
     pub fn derive_from_passphrase_default(
         passphrase: &[u8],
         salt: &[u8; 32],
@@ -274,9 +274,9 @@ impl KeyDerivation {
         Self::derive_from_passphrase(passphrase, salt, KDF_DEFAULT_ITERS)
     }
 
-    /// Dérive une clé depuis une passphrase avec Argon2id (alias explicite).
+    /// Derives a key from a passphrase with Argon2id (explicit alias).
     ///
-    /// Identique à `derive_from_passphrase_default` pour compatibilité.
+    /// Identical to `derive_from_passphrase_default` for compatibility.
     pub fn derive_from_passphrase_argon2(
         passphrase: &[u8],
         salt: &[u8; 32],
@@ -285,18 +285,18 @@ impl KeyDerivation {
         Ok(*dk.as_bytes())
     }
 
-    // ── Dérivations ExoFS spécifiques ─────────────────────────────────────
+    // ── ExoFS-specific derivations ─────────────────────────────────────────
 
-    /// Dérive une clé d'objet depuis une clé de volume et un blob_id.
+    /// Derives an object key from a volume key and a blob_id.
     ///
-    /// Utilise `security::crypto::kdf::derive_fs_block_key` avec blob_id comme index.
+    /// Uses `security::crypto::kdf::derive_fs_block_key` with blob_id as index.
     pub fn derive_object_key(volume_key: &[u8; 32], blob_id: u64) -> ExofsResult<DerivedKey> {
         let dk =
             derive_fs_block_key(volume_key, blob_id).map_err(|_| ExofsError::InvalidArgument)?;
         Ok(DerivedKey::from_bytes(*dk.as_bytes()))
     }
 
-    /// Dérive une clé de volume depuis une clé maître et un volume_id.
+    /// Derives a volume key from a master key and a volume_id.
     pub fn derive_volume_key(master_key: &[u8; 32], volume_id: u64) -> ExofsResult<DerivedKey> {
         let ctx = b"ExoFS-VolumeKey-v1";
         let mut material = [0u8; 40]; // master_key(32) + volume_id(8)
@@ -306,7 +306,7 @@ impl KeyDerivation {
         Ok(DerivedKey::from_bytes(*dk.as_bytes()))
     }
 
-    /// Dérive une clé d'index B-tree depuis une clé maître et un tree_id.
+    /// Derives a B-tree index key from a master key and a tree_id.
     pub fn derive_index_key(master_key: &[u8; 32], tree_id: u32) -> ExofsResult<DerivedKey> {
         let ctx = b"ExoFS-IndexKey-v1";
         let mut material = [0u8; 36]; // master_key(32) + tree_id(4)
@@ -316,9 +316,9 @@ impl KeyDerivation {
         Ok(DerivedKey::from_bytes(*dk.as_bytes()))
     }
 
-    /// Vérifie qu'une clé dérivée correspond aux paramètres donnés.
+    /// Verifies that a derived key matches the given parameters.
     ///
-    /// Comparaison constant-time via `subtle::ConstantTimeEq`.
+    /// Constant-time comparison via `subtle::ConstantTimeEq`.
     pub fn verify_derived_key(
         dk: &DerivedKey,
         secret: &[u8],
@@ -426,7 +426,7 @@ mod tests {
         let infos: &[&[u8]] = &[b"a", b"b", b"c"];
         let keys = KeyDerivation::derive_batch(b"sec", b"s", infos).test_unwrap();
         assert_eq!(keys.len(), 3);
-        // Toutes différentes
+        // All distinct
         assert_ne!(keys[0].as_bytes(), keys[1].as_bytes());
         assert_ne!(keys[1].as_bytes(), keys[2].as_bytes());
     }

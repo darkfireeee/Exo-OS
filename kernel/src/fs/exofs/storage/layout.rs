@@ -1,107 +1,107 @@
 // kernel/src/fs/exofs/storage/layout.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Layout disque ExoFS — offsets fixes, calculs de zones, validation
+// ExoFS Disk Layout — fixed offsets, zone calculations, validation
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLE ARITH-01 : checked_add/checked_sub OBLIGATOIRES pour tous les offsets.
-// Violation = overflow silencieux → écriture à l'offset 0 → superblock écrasé.
+// RULE ARITH-01: checked_add/checked_sub REQUIRED for all offsets.
+// Violation = silent overflow -> write at offset 0 -> superblock overwritten.
 //
-// Layout physique du disque :
-//   Offset   0       : SuperBlock primaire (4 KB)
+// Physical disk layout:
+//   Offset   0       : Primary SuperBlock (4 KB)
 //   Offset   4 KB    : EpochSlot A
 //   Offset   8 KB    : EpochSlot B
-//   Offset  12 KB    : SuperBlock miroir
-//   Offset   1 MB    : Heap général (blobs, objets)
+//   Offset  12 KB    : Mirror SuperBlock
+//   Offset   1 MB    : General heap (blobs, objects)
 //   Offset size-8KB  : EpochSlot C
-//   Offset size-4KB  : SuperBlock miroir final
+//   Offset size-4KB  : Final mirror SuperBlock
 //
-// Taille minimale d'un volume ExoFS valide : 2 MB (contrainte hard codée).
+// Minimum size of a valid ExoFS volume: 2 MB (hardcoded constraint).
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes du layout
+// Layout constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Magic ExoFS : "EXOF".
+/// ExoFS Magic: "EXOF".
 pub const EXOFS_MAGIC: u32 = 0x4558_4F46;
 
-/// Taille d'un bloc ExoFS en octets (4 KB).
+/// Size of an ExoFS block in bytes (4 KB).
 pub const BLOCK_SIZE: u64 = 4096;
 
-/// Offset du SuperBlock primaire (début du disque).
+/// Offset of the primary SuperBlock (start of disk).
 pub const SB_PRIMARY_OFFSET: u64 = 0;
 
-/// Offset du SuperBlock primaire en octets (alias).
+/// Offset/size of the primary SuperBlock in bytes (alias).
 pub const SUPERBLOCK_SIZE: u64 = 4096;
 
-/// Offset du Slot Epoch A.
+/// Offset of Epoch Slot A.
 pub const EPOCH_SLOT_A_OFFSET: u64 = 4 * 1024; // 4 KB
 
-/// Offset du Slot Epoch B.
+/// Offset of Epoch Slot B.
 pub const EPOCH_SLOT_B_OFFSET: u64 = 8 * 1024; // 8 KB
 
-/// Offset du SuperBlock miroir à 12 KB.
+/// Offset of the mirror SuperBlock at 12 KB.
 pub const SB_MIRROR_12K_OFFSET: u64 = 12 * 1024; // 12 KB
 
-/// Début du heap général (1 MB).
+/// Start of the general heap (1 MB).
 pub const HEAP_START_OFFSET: u64 = 1024 * 1024; // 1 MB
 
-/// Décalage depuis la fin du disque pour l'Epoch Slot C (8 KB avant la fin).
-pub const EPOCH_SLOT_C_FROM_END: u64 = 8 * 1024; // 8 KB depuis la fin
+/// Offset from disk end for Epoch Slot C (8 KB from end).
+pub const EPOCH_SLOT_C_FROM_END: u64 = 8 * 1024; // 8 KB from end
 
-/// Décalage depuis la fin du disque pour le SuperBlock miroir final (4 KB avant la fin).
-pub const SB_MIRROR_END_FROM_END: u64 = 4 * 1024; // 4 KB depuis la fin
+/// Offset from disk end for the final mirror SuperBlock (4 KB from end).
+pub const SB_MIRROR_END_FROM_END: u64 = 4 * 1024; // 4 KB from end
 
-/// Taille d'un Epoch Slot en octets (4 KB).
+/// Size of an Epoch Slot in bytes (4 KB).
 pub const EPOCH_SLOT_SIZE: u64 = 4096;
 
-/// Taille minimale d'un volume ExoFS valide.
+/// Minimum size of a valid ExoFS volume.
 pub const MIN_DISK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB
 
-/// Nombre de miroirs du superblock (primaire + 12KB + fin).
+/// Number of superblock mirrors (primary + 12KB + end).
 pub const SB_MIRROR_COUNT: usize = 3;
 
-/// Alignement des allocations heap (blocs de 4 KB).
+/// Alignment of heap allocations (4 KB blocks).
 pub const HEAP_ALLOC_ALIGN: u64 = BLOCK_SIZE;
 
-/// Nombre d'ordres buddy (2^0 × BLOCK_SIZE .. 2^MAX_BUDDY_ORDER × BLOCK_SIZE).
-pub const MAX_BUDDY_ORDER: u32 = 14; // 2^14 × 4KB = 64 MB max
+/// Number of buddy orders (2^0 * BLOCK_SIZE .. 2^MAX_BUDDY_ORDER * BLOCK_SIZE).
+pub const MAX_BUDDY_ORDER: u32 = 14; // 2^14 * 4KB = 64 MB max
 
-/// Taille maximale d'un extent alloué.
+/// Maximum size of an allocated extent.
 pub const MAX_EXTENT_SIZE: u64 = BLOCK_SIZE << MAX_BUDDY_ORDER; // 64 MB
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DiskZone — description d'une plage disque
+// DiskZone — description of a disk range
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Représente une zone contiguë sur le disque.
+/// Represents a contiguous region on disk.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DiskZone {
-    /// Offset de début (inclusif).
+    /// Start offset (inclusive).
     pub start: DiskOffset,
-    /// Longueur en octets.
+    /// Length in bytes.
     pub len: u64,
 }
 
 impl DiskZone {
-    /// Constructeur vérifié.
+    /// Checked constructor.
     ///
-    /// RÈGLE ARITH-01 : calcul de `end` via checked_add.
+    /// RULE ARITH-01: `end` computation via checked_add.
     pub fn new(start: DiskOffset, len: u64) -> ExofsResult<Self> {
         if len == 0 {
             return Err(ExofsError::InvalidArgument);
         }
-        // Vérifie que start + len ne déborde pas.
+        // Check that start + len does not overflow.
         start.0.checked_add(len).ok_or(ExofsError::OffsetOverflow)?;
         Ok(Self { start, len })
     }
 
-    /// Offset de fin (exclusif).
+    /// End offset (exclusive).
     ///
-    /// RÈGLE ARITH-01 : checked_add.
+    /// RULE ARITH-01: checked_add.
     #[inline]
     pub fn end(&self) -> ExofsResult<DiskOffset> {
         self.start
@@ -111,36 +111,36 @@ impl DiskZone {
             .map(DiskOffset)
     }
 
-    /// Vérifie si un offset se trouve dans cette zone.
+    /// Checks whether an offset falls within this zone.
     #[inline]
     pub fn contains(&self, offset: DiskOffset) -> bool {
         offset.0 >= self.start.0 && offset.0 < self.start.0.saturating_add(self.len)
     }
 
-    /// Vérifie si deux zones se chevauchent.
+    /// Checks whether two zones overlap.
     pub fn overlaps(&self, other: &DiskZone) -> bool {
         let self_end = self.start.0.saturating_add(self.len);
         let other_end = other.start.0.saturating_add(other.len);
         self.start.0 < other_end && other.start.0 < self_end
     }
 
-    /// Nombre de blocs de 4 KB couverts par cette zone (arrondi au-dessus).
+    /// Number of 4 KB blocks covered by this zone (rounded up).
     pub fn blocks_4k(&self) -> u64 {
         self.len.saturating_add(BLOCK_SIZE - 1) / BLOCK_SIZE
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Offsets statiques (indépendants de la taille du disque)
+// Static offsets (independent of disk size)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne l'offset du SuperBlock primaire.
+/// Returns the offset of the primary SuperBlock.
 #[inline]
 pub fn superblock_primary() -> DiskOffset {
     DiskOffset(SB_PRIMARY_OFFSET)
 }
 
-/// Retourne la zone du SuperBlock primaire.
+/// Returns the zone of the primary SuperBlock.
 #[inline]
 pub fn superblock_primary_zone() -> DiskZone {
     DiskZone {
@@ -149,13 +149,13 @@ pub fn superblock_primary_zone() -> DiskZone {
     }
 }
 
-/// Retourne l'offset du Slot Epoch A (fixe : 4 KB).
+/// Returns the offset of Epoch Slot A (fixed: 4 KB).
 #[inline]
 pub fn epoch_slot_a() -> DiskOffset {
     DiskOffset(EPOCH_SLOT_A_OFFSET)
 }
 
-/// Retourne la zone du Slot Epoch A.
+/// Returns the zone of Epoch Slot A.
 #[inline]
 pub fn epoch_slot_a_zone() -> DiskZone {
     DiskZone {
@@ -164,13 +164,13 @@ pub fn epoch_slot_a_zone() -> DiskZone {
     }
 }
 
-/// Retourne l'offset du Slot Epoch B (fixe : 8 KB).
+/// Returns the offset of Epoch Slot B (fixed: 8 KB).
 #[inline]
 pub fn epoch_slot_b() -> DiskOffset {
     DiskOffset(EPOCH_SLOT_B_OFFSET)
 }
 
-/// Retourne la zone du Slot Epoch B.
+/// Returns the zone of Epoch Slot B.
 #[inline]
 pub fn epoch_slot_b_zone() -> DiskZone {
     DiskZone {
@@ -179,13 +179,13 @@ pub fn epoch_slot_b_zone() -> DiskZone {
     }
 }
 
-/// Retourne l'offset du SuperBlock miroir à 12 KB.
+/// Returns the offset of the mirror SuperBlock at 12 KB.
 #[inline]
 pub fn superblock_mirror_12k() -> DiskOffset {
     DiskOffset(SB_MIRROR_12K_OFFSET)
 }
 
-/// Retourne la zone du SuperBlock miroir à 12 KB.
+/// Returns the zone of the mirror SuperBlock at 12 KB.
 #[inline]
 pub fn superblock_mirror_12k_zone() -> DiskZone {
     DiskZone {
@@ -194,20 +194,20 @@ pub fn superblock_mirror_12k_zone() -> DiskZone {
     }
 }
 
-/// Retourne l'offset du début du heap général (1 MB).
+/// Returns the start offset of the general heap (1 MB).
 #[inline]
 pub fn heap_start() -> DiskOffset {
     DiskOffset(HEAP_START_OFFSET)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Offsets dépendants de la taille du disque
+// Offsets dependent on disk size
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne l'offset du Slot Epoch C (disk_size - 8 KB).
+/// Returns the offset of Epoch Slot C (disk_size - 8 KB).
 ///
-/// # Règle ARITH-01
-/// Utilise checked_sub pour éviter l'underflow.
+/// # Rule ARITH-01
+/// Uses checked_sub to prevent underflow.
 #[inline]
 pub fn epoch_slot_c(disk_size_bytes: u64) -> ExofsResult<DiskOffset> {
     disk_size_bytes
@@ -216,7 +216,7 @@ pub fn epoch_slot_c(disk_size_bytes: u64) -> ExofsResult<DiskOffset> {
         .map(DiskOffset)
 }
 
-/// Retourne la zone du Slot Epoch C.
+/// Returns the zone of Epoch Slot C.
 pub fn epoch_slot_c_zone(disk_size_bytes: u64) -> ExofsResult<DiskZone> {
     let start = epoch_slot_c(disk_size_bytes)?;
     Ok(DiskZone {
@@ -225,9 +225,9 @@ pub fn epoch_slot_c_zone(disk_size_bytes: u64) -> ExofsResult<DiskZone> {
     })
 }
 
-/// Retourne l'offset du SuperBlock miroir final (disk_size - 4 KB).
+/// Returns the offset of the final mirror SuperBlock (disk_size - 4 KB).
 ///
-/// # Règle ARITH-01
+/// # Rule ARITH-01
 #[inline]
 pub fn superblock_mirror_end(disk_size_bytes: u64) -> ExofsResult<DiskOffset> {
     disk_size_bytes
@@ -236,7 +236,7 @@ pub fn superblock_mirror_end(disk_size_bytes: u64) -> ExofsResult<DiskOffset> {
         .map(DiskOffset)
 }
 
-/// Retourne la zone du SuperBlock miroir final.
+/// Returns the zone of the final mirror SuperBlock.
 pub fn superblock_mirror_end_zone(disk_size_bytes: u64) -> ExofsResult<DiskZone> {
     let start = superblock_mirror_end(disk_size_bytes)?;
     Ok(DiskZone {
@@ -245,7 +245,7 @@ pub fn superblock_mirror_end_zone(disk_size_bytes: u64) -> ExofsResult<DiskZone>
     })
 }
 
-/// Retourne la zone heap [HEAP_START, epoch_slot_c).
+/// Returns the heap zone [HEAP_START, epoch_slot_c).
 pub fn heap_zone(disk_size_bytes: u64) -> ExofsResult<DiskZone> {
     let start = heap_start();
     let end = epoch_slot_c(disk_size_bytes)?;
@@ -256,7 +256,7 @@ pub fn heap_zone(disk_size_bytes: u64) -> ExofsResult<DiskZone> {
     Ok(DiskZone { start, len })
 }
 
-/// Retourne les 3 offsets miroirs du SuperBlock pour un disque de taille donnée.
+/// Returns the 3 SuperBlock mirror offsets for a disk of the given size.
 pub fn superblock_mirror_offsets(disk_size_bytes: u64) -> ExofsResult<[DiskOffset; 3]> {
     let mirror_end = superblock_mirror_end(disk_size_bytes)?;
     Ok([
@@ -267,16 +267,16 @@ pub fn superblock_mirror_offsets(disk_size_bytes: u64) -> ExofsResult<[DiskOffse
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Conversions secteur / octet / bloc
+// Sector / byte / block conversions
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Convertit un offset en numéro de secteur 512 octets (arrondi bas).
+/// Converts an offset into a 512-byte sector number (rounded down).
 #[inline]
 pub fn offset_to_sector_512(offset: DiskOffset) -> u64 {
     offset.0 / 512
 }
 
-/// Convertit un numéro de secteur 512 octets en offset.
+/// Converts a 512-byte sector number into an offset.
 #[inline]
 pub fn sector_512_to_offset(sector: u64) -> ExofsResult<DiskOffset> {
     sector
@@ -285,13 +285,13 @@ pub fn sector_512_to_offset(sector: u64) -> ExofsResult<DiskOffset> {
         .map(DiskOffset)
 }
 
-/// Convertit un offset en numéro de bloc 4 KB (arrondi bas).
+/// Converts an offset into a 4 KB block number (rounded down).
 #[inline]
 pub fn offset_to_block_4k(offset: DiskOffset) -> u64 {
     offset.0 / BLOCK_SIZE
 }
 
-/// Convertit un numéro de bloc 4 KB en offset.
+/// Converts a 4 KB block number into an offset.
 #[inline]
 pub fn block_4k_to_offset(block: u64) -> ExofsResult<DiskOffset> {
     block
@@ -300,9 +300,9 @@ pub fn block_4k_to_offset(block: u64) -> ExofsResult<DiskOffset> {
         .map(DiskOffset)
 }
 
-/// Calcule l'offset de fin d'une zone {start, len} avec overflow check.
+/// Computes the end offset of a {start, len} zone with overflow check.
 ///
-/// # Règle ARITH-01
+/// # Rule ARITH-01
 #[inline]
 pub fn zone_end(start: DiskOffset, len: u64) -> ExofsResult<DiskOffset> {
     start
@@ -312,9 +312,9 @@ pub fn zone_end(start: DiskOffset, len: u64) -> ExofsResult<DiskOffset> {
         .map(DiskOffset)
 }
 
-/// Vérifie qu'un {offset, len} est compris dans un disque de `disk_size` octets.
+/// Verifies that {offset, len} fits within a disk of `disk_size` bytes.
 ///
-/// # Règle ARITH-01
+/// # Rule ARITH-01
 pub fn check_bounds(offset: DiskOffset, len: u64, disk_size: u64) -> ExofsResult<()> {
     let end = offset
         .0
@@ -326,9 +326,9 @@ pub fn check_bounds(offset: DiskOffset, len: u64, disk_size: u64) -> ExofsResult
     Ok(())
 }
 
-/// Calcule l'offset `n` blocs après un offset de base.
+/// Computes the offset `n` blocks after a base offset.
 ///
-/// # Règle ARITH-01
+/// # Rule ARITH-01
 #[inline]
 pub fn blocks_to_offset(base: DiskOffset, n_blocks: u64) -> ExofsResult<DiskOffset> {
     n_blocks
@@ -338,9 +338,9 @@ pub fn blocks_to_offset(base: DiskOffset, n_blocks: u64) -> ExofsResult<DiskOffs
         .map(DiskOffset)
 }
 
-/// Aligne un offset vers le haut sur `align` (doit être puissance de 2).
+/// Aligns an offset up to `align` (must be a power of 2).
 ///
-/// # Règle ARITH-01
+/// # Rule ARITH-01
 #[inline]
 pub fn align_up(offset: DiskOffset, align: u64) -> ExofsResult<DiskOffset> {
     debug_assert!(align.is_power_of_two(), "align must be power of 2");
@@ -353,7 +353,7 @@ pub fn align_up(offset: DiskOffset, align: u64) -> ExofsResult<DiskOffset> {
     Ok(DiskOffset(aligned))
 }
 
-/// Aligne un offset vers le bas sur `align`.
+/// Aligns an offset down to `align`.
 #[inline]
 pub fn align_down(offset: DiskOffset, align: u64) -> ExofsResult<DiskOffset> {
     debug_assert!(align.is_power_of_two(), "align must be power of 2");
@@ -361,9 +361,9 @@ pub fn align_down(offset: DiskOffset, align: u64) -> ExofsResult<DiskOffset> {
     Ok(DiskOffset(offset.0 & !mask))
 }
 
-/// Arrondit `size` au prochain multiple de BLOCK_SIZE (4 KB).
+/// Rounds `size` up to the next multiple of BLOCK_SIZE (4 KB).
 ///
-/// # Règle ARITH-01 : checked_add.
+/// # Rule ARITH-01: checked_add.
 #[inline]
 pub fn round_up_block_size(size: u64) -> ExofsResult<u64> {
     let mask = BLOCK_SIZE
@@ -374,29 +374,29 @@ pub fn round_up_block_size(size: u64) -> ExofsResult<u64> {
         .map(|v| v & !mask)
 }
 
-/// Nombre de blocs de 4 KB nécessaires pour contenir `size` octets.
+/// Number of 4 KB blocks needed to hold `size` bytes.
 #[inline]
 pub fn blocks_for_bytes(size: u64) -> ExofsResult<u64> {
     round_up_block_size(size).map(|rounded| rounded / BLOCK_SIZE)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Validation du layout
+// Layout validation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Valide qu'un volume de `disk_size_bytes` a un layout ExoFS cohérent.
+/// Validates that a volume of `disk_size_bytes` has a consistent ExoFS layout.
 ///
-/// Vérifie :
-/// - Taille minimale (2 MB)
-/// - Les zones de métadonnées ne se chevauchent pas
-/// - Le heap est d'au moins 1 bloc
+/// Verifies:
+/// - Minimum size (2 MB)
+/// - Metadata zones do not overlap
+/// - Heap is at least 1 block
 pub fn validate_disk_layout(disk_size_bytes: u64) -> ExofsResult<()> {
-    // Taille minimale.
+    // Minimum size.
     if disk_size_bytes < MIN_DISK_SIZE {
         return Err(ExofsError::InvalidArgument);
     }
 
-    // L'offset de fin du miroir final doit être ≤ disk_size.
+    // Final mirror end offset must be <= disk_size.
     let mirror_end_off = superblock_mirror_end(disk_size_bytes)?;
     let mirror_end = mirror_end_off
         .0
@@ -406,19 +406,19 @@ pub fn validate_disk_layout(disk_size_bytes: u64) -> ExofsResult<()> {
         return Err(ExofsError::OffsetOverflow);
     }
 
-    // L'Epoch Slot C doit venir avant le SuperBlock miroir final.
+    // Epoch Slot C must come before the final mirror SuperBlock.
     let slot_c = epoch_slot_c(disk_size_bytes)?;
     if slot_c.0 >= mirror_end_off.0 {
         return Err(ExofsError::OffsetOverflow);
     }
 
-    // Le heap doit avoir au moins 1 bloc.
+    // Heap must have at least 1 block.
     let hz = heap_zone(disk_size_bytes)?;
     if hz.len < BLOCK_SIZE {
         return Err(ExofsError::InvalidArgument);
     }
 
-    // Le heap ne doit pas chevaucher les métadonnées initiales.
+    // Heap must not overlap initial metadata.
     let meta_end = SB_MIRROR_12K_OFFSET
         .checked_add(SUPERBLOCK_SIZE)
         .ok_or(ExofsError::OffsetOverflow)?;
@@ -429,16 +429,16 @@ pub fn validate_disk_layout(disk_size_bytes: u64) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Retourne le nombre de blocs de 4 KB disponibles dans le heap.
+/// Returns the number of 4 KB blocks available in the heap.
 pub fn heap_blocks(disk_size_bytes: u64) -> ExofsResult<u64> {
     heap_zone(disk_size_bytes).and_then(|z| blocks_for_bytes(z.len))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// LayoutMap — résumé du layout pour un volume donné
+// LayoutMap — layout summary for a given volume
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résumé calculé une fois au montage du volume.
+/// Summary computed once when mounting the volume.
 #[derive(Copy, Clone, Debug)]
 pub struct LayoutMap {
     pub disk_size: u64,
@@ -455,9 +455,9 @@ pub struct LayoutMap {
 }
 
 impl LayoutMap {
-    /// Construit le LayoutMap depuis la taille du disque.
+    /// Builds the LayoutMap from the disk size.
     ///
-    /// Retourne une erreur si le layout est invalide.
+    /// Returns an error if the layout is invalid.
     pub fn new(disk_size_bytes: u64) -> ExofsResult<Self> {
         validate_disk_layout(disk_size_bytes)?;
 
@@ -481,27 +481,27 @@ impl LayoutMap {
         })
     }
 
-    /// Les 3 offsets miroirs du SuperBlock.
+    /// The 3 SuperBlock mirror offsets.
     pub fn superblock_mirrors(&self) -> [DiskOffset; 3] {
         [self.sb_primary, self.sb_mirror_12k, self.sb_mirror_end]
     }
 
-    /// Retourne le pourcentage d'espace de métadonnées par rapport à la taille totale.
+    /// Returns the percentage of metadata space relative to total size.
     pub fn metadata_overhead_pct(&self) -> u64 {
-        let meta = HEAP_START_OFFSET; // tout ce qui est avant le heap
+        let meta = HEAP_START_OFFSET; // everything before the heap
         if self.disk_size == 0 {
             return 0;
         }
         (meta as u128 * 100 / self.disk_size as u128) as u64
     }
 
-    /// Vérifie qu'un offset est dans la zone heap.
+    /// Checks whether an offset is in the heap region.
     #[inline]
     pub fn is_in_heap(&self, offset: DiskOffset) -> bool {
         offset.0 >= self.heap_start.0 && offset.0 < self.heap_end.0
     }
 
-    /// Vérifie qu'une zone {offset, len} est entièrement dans le heap.
+    /// Checks whether a {offset, len} zone is completely within the heap.
     pub fn zone_in_heap(&self, offset: DiskOffset, len: u64) -> bool {
         let end = match offset.0.checked_add(len) {
             Some(e) => e,
@@ -512,7 +512,7 @@ impl LayoutMap {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests unitaires (cfg(test) — compilés seulement si `--test`)
+// Unit tests (cfg(test) — compiled only with `--test`)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -536,7 +536,7 @@ mod tests {
         let disk = 64 * 1024 * 1024u64;
         let hz = heap_zone(disk).test_unwrap();
         assert_eq!(hz.start.0, HEAP_START_OFFSET);
-        // La fin doit être à disk - 8 KB (epoch_slot_c).
+        // The end must be at disk - 8 KB (epoch_slot_c).
         assert_eq!(hz.start.0 + hz.len, disk - EPOCH_SLOT_C_FROM_END);
     }
 

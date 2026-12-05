@@ -1,37 +1,37 @@
 // kernel/src/fs/exofs/storage/compression_choice.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Sélection de l'algorithme de compression — ExoFS
+// Compression Algorithm Selection — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Stratégie de compression selon le spec ExoFS :
-//   text    → Zstd
-//   media   → None  (déjà compressé)
-//   binary/data → Lz4
-//   small (<512B) → None (overhead > gain)
+// Compression strategy per ExoFS spec:
+//   text    -> Zstd
+//   media   -> None  (already compressed)
+//   binary/data -> Lz4
+//   small (<512B) -> None (overhead > gain)
 //
-// Ce module ne compresse PAS — il décide de l'algorithme.
-// La compression elle-même est déléguée à compression_writer.rs.
+// This module does NOT compress — it selects the algorithm.
+// Compression itself is delegated to compression_writer.rs.
 //
-// Règle HASH-02 : BlobId calculé AVANT compression → ce module est
-// appelé après compute_blob_id(), jamais avant.
+// Rule HASH-02: BlobId computed BEFORE compression -> this module is
+// called after compute_blob_id(), never before.
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CompressionType — algorithme choisi
+// CompressionType — selected algorithm
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Algorithme de compression.
+/// Compression algorithm.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CompressionType {
-    /// Pas de compression.
+    /// No compression.
     None = 0,
-    /// LZ4 — rapide, bonne compression pour les données binaires.
+    /// LZ4 — fast, good compression for binary data.
     Lz4 = 1,
-    /// Zstd — meilleure compression, adapté au texte (source code, JSON...).
+    /// Zstd — better compression, suited for text (source code, JSON...).
     Zstd = 2,
 }
 
@@ -63,34 +63,34 @@ impl CompressionType {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ContentHint — indicateur du type de contenu
+// ContentHint — content type hint
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Indice fourni par l'appelant sur la nature du contenu.
-/// Aide le sélecteur à choisir l'algorithme optimal.
+/// Caller-provided hint about the nature of the content.
+/// Helps the selector choose the optimal algorithm.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ContentHint {
-    /// Contenu inconnu.
+    /// Unknown content.
     Unknown,
-    /// Texte (UTF-8, JSON, code source, XML...).
+    /// Text (UTF-8, JSON, source code, XML...).
     Text,
-    /// Données structurées (sérialisation, tables...).
+    /// Structured data (serialization, tables...).
     StructuredData,
-    /// Contenu binaire arbitraire (exécutables, archives...).
+    /// Arbitrary binary content (executables, archives...).
     Binary,
-    /// Média (images, audio, vidéo) — déjà compressé.
+    /// Media (images, audio, video) — already compressed.
     Media,
-    /// Métadonnées système (petits objets).
+    /// System metadata (small objects).
     Metadata,
-    /// Données déjà compressées (zip, xz...).
+    /// Already compressed data (zip, xz...).
     AlreadyCompressed,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CompressionDecision — résultat de la sélection
+// CompressionDecision — selection result
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Décision de compression + justification.
+/// Compression decision + rationale.
 #[derive(Clone, Debug)]
 pub struct CompressionDecision {
     pub algorithm: CompressionType,
@@ -127,31 +127,31 @@ impl CompressionDecision {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Seuils de sélection
+// Selection thresholds
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// En dessous de ce seuil, la compression est ignorée (overhead > gain).
+/// Below this threshold, compression is skipped (overhead > gain).
 pub const MIN_COMPRESSIBLE_BYTES: u64 = 512;
 
-/// En dessous de ce seuil pour Zstd (lourd) : on préfère Lz4.
+/// Below this threshold for Zstd (heavyweight): prefer Lz4.
 pub const ZSTD_MIN_BYTES: u64 = 2048;
 
-/// Ratio d'entropie en permille au-dessus duquel on considère les données
-/// incompressibles (heuristique rapide sur les 256 premiers octets).
+/// Entropy ratio in permille above which data is considered
+/// incompressible (fast heuristic on the first 256 bytes).
 pub const MAX_ENTROPY_PERMILLE: u32 = 980;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// choose_compression — sélecteur principal
+// choose_compression — main selector
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Sélectionne l'algorithme optimal selon l'indice de contenu et la taille.
+/// Selects the optimal algorithm based on content hint and size.
 ///
-/// # Règle HASH-02
-/// Doit être appelée APRÈS `compute_blob_id()` — jamais avant.
+/// # Rule HASH-02
+/// Must be called AFTER `compute_blob_id()` — never before.
 pub fn choose_compression(data: &[u8], hint: ContentHint) -> CompressionDecision {
     let size = data.len() as u64;
 
-    // Trop petit → pas de compression.
+    // Too small -> no compression.
     if size < MIN_COMPRESSIBLE_BYTES {
         return CompressionDecision::none("too_small", hint, size);
     }
@@ -172,7 +172,7 @@ pub fn choose_compression(data: &[u8], hint: ContentHint) -> CompressionDecision
         ContentHint::StructuredData => CompressionDecision::zstd("structured_data", hint, size),
 
         ContentHint::Binary | ContentHint::Unknown => {
-            // Heuristique d'entropie rapide sur un échantillon.
+            // Fast entropy heuristic on a sample.
             let entropy = sample_entropy(data);
             if entropy > MAX_ENTROPY_PERMILLE {
                 CompressionDecision::none("high_entropy", hint, size)
@@ -183,7 +183,7 @@ pub fn choose_compression(data: &[u8], hint: ContentHint) -> CompressionDecision
     }
 }
 
-/// Sélectionne sans inspecter le contenu (basé uniquement sur l'indice).
+/// Selects without inspecting content (based solely on the hint).
 pub fn choose_compression_hint_only(hint: ContentHint, size: u64) -> CompressionDecision {
     if size < MIN_COMPRESSIBLE_BYTES {
         return CompressionDecision::none("too_small", hint, size);
@@ -201,14 +201,14 @@ pub fn choose_compression_hint_only(hint: ContentHint, size: u64) -> Compression
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// sample_entropy — heuristique d'entropie rapide
+// sample_entropy — fast entropy heuristic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule une approximation d'entropie sur les 256 premiers octets (ou moins).
-/// Retourne une valeur en permille (0 = très compressible, 1000 = aléatoire).
+/// Computes an entropy approximation over the first 256 bytes (or fewer).
+/// Returns a value in permille (0 = highly compressible, 1000 = random).
 ///
-/// Méthode : comptage des valeurs distinctes dans un histogramme 256 cases.
-/// Ratio = (valeurs_distinctes * 1000) / 256.
+/// Method: count distinct values in a 256-bucket histogram.
+/// Ratio = (distinct_values * 1000) / 256.
 pub fn sample_entropy(data: &[u8]) -> u32 {
     let sample_len = data.len().min(256);
     let sample = &data[..sample_len];
@@ -222,7 +222,7 @@ pub fn sample_entropy(data: &[u8]) -> u32 {
     (distinct * 1000) / 256
 }
 
-/// Version améliorée : histogramme complet sur un échantillon plus large (512 B).
+/// Improved version: full histogram over a larger sample (512 B).
 pub fn sample_entropy_full(data: &[u8]) -> u32 {
     const SAMPLE: usize = 512;
     let sample_len = data.len().min(SAMPLE);
@@ -233,11 +233,11 @@ pub fn sample_entropy_full(data: &[u8]) -> u32 {
         hist[b as usize] = hist[b as usize].saturating_add(1);
     }
 
-    // Approximation de l'entropie de Shannon (évite log2 en no_std).
+    // Shannon entropy approximation (avoids log2 in no_std).
     let non_zero = hist.iter().filter(|&&c| c > 0).count() as u32;
     let frac_non_zero = (non_zero * 1000) / 256;
 
-    // Bonus si distribution uniforme.
+    // Bonus for uniform distribution.
     let max_count = hist.iter().copied().max().unwrap_or(1).max(1);
     let uniformity = (sample_len as u32 * 1000) / (max_count * 256).max(1);
 
@@ -245,18 +245,18 @@ pub fn sample_entropy_full(data: &[u8]) -> u32 {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CompressionPolicy — politique globale (peut être coercée)
+// CompressionPolicy — global policy (can be overridden)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CompressionPolicy {
-    /// Laisser le sélecteur décider.
+    /// Let the selector decide.
     Auto,
-    /// Toujours None.
+    /// Always None.
     ForceNone,
-    /// Toujours Lz4.
+    /// Always Lz4.
     ForceLz4,
-    /// Toujours Zstd.
+    /// Always Zstd.
     ForceZstd,
 }
 
@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn test_high_entropy_gives_none() {
-        // Données très aléatoires → pas de compression.
+        // Highly random data -> no compression.
         let d = make_random_bytes(4096);
         let ent = sample_entropy(&d);
         if ent > MAX_ENTROPY_PERMILLE {
@@ -355,11 +355,11 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CompressionRegistry — statistiques globales de compression
+// CompressionRegistry — global compression statistics
 // ─────────────────────────────────────────────────────────────────────────────
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Compteurs globaux par algorithme.
+/// Global counters per algorithm.
 pub struct CompressionRegistry {
     pub none_decisions: AtomicU64,
     pub lz4_decisions: AtomicU64,
@@ -422,11 +422,11 @@ impl CompressionRegistry {
 pub static COMPRESSION_REGISTRY: CompressionRegistry = CompressionRegistry::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
-// is_likely_text — heuristique rapide
+// is_likely_text — fast heuristic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Détermine si les données ressemblent à du texte ASCII/UTF-8.
-/// Vérifie un échantillon de 128 octets.
+/// Determines whether data looks like ASCII/UTF-8 text.
+/// Inspects a 128-byte sample.
 pub fn is_likely_text(data: &[u8]) -> bool {
     let sample = &data[..data.len().min(128)];
     let text_chars = sample
@@ -436,7 +436,7 @@ pub fn is_likely_text(data: &[u8]) -> bool {
     sample.is_empty() || (text_chars * 100 / sample.len()) >= 85
 }
 
-/// Détermine si le contenu ressemble à un fichier média (header magic connu).
+/// Determines whether content looks like a media file (known magic header).
 pub fn is_known_media_magic(data: &[u8]) -> bool {
     if data.len() < 4 {
         return false;
@@ -451,14 +451,14 @@ pub fn is_known_media_magic(data: &[u8]) -> bool {
         | [0x52, 0x49, 0x46, 0x46]
         // MP3 / MPEG
         | [0xFF, 0xFB, _, _]
-        // ZIP / JAR / ODT (déjà compressé)
+        // ZIP / JAR / ODT (already compressed)
         | [0x50, 0x4B, 0x03, 0x04]
         // GZip
         | [0x1F, 0x8B, _, _]
     )
 }
 
-/// Déduit automatiquement un `ContentHint` à partir de l'inspection du contenu.
+/// Automatically infers a `ContentHint` by inspecting the content.
 pub fn auto_detect_hint(data: &[u8]) -> ContentHint {
     if data.len() < 4 {
         return ContentHint::Unknown;
@@ -472,7 +472,7 @@ pub fn auto_detect_hint(data: &[u8]) -> ContentHint {
     ContentHint::Binary
 }
 
-/// Sélecteur complet avec détection automatique du contenu.
+/// Complete selector with automatic content detection.
 pub fn choose_compression_auto(data: &[u8]) -> CompressionDecision {
     let hint = auto_detect_hint(data);
     choose_compression(data, hint)

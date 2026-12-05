@@ -1,4 +1,4 @@
-//! Module de cryptographie ExoFS (façade de câblage).
+//! ExoFS cryptography module (wiring facade).
 
 pub mod at_rest;
 pub mod crypto_audit;

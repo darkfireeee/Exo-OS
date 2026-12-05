@@ -1,17 +1,17 @@
 // kernel/src/fs/exofs/storage/dedup_reader.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Déduplication à la lecture — ExoFS
+// Deduplication on Read — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// DedupReader résout un BlobId vers son offset disque pour permettre la
-// lecture d'un blob dédupliqué. Il maintient un cache de résolutions récentes
-// pour éviter de consulter à chaque fois l'index principal.
+// DedupReader resolves a BlobId to its disk offset to enable reading
+// a deduplicated blob. It maintains a cache of recent resolutions
+// to avoid querying the main index every time.
 //
-// Règles :
-// - HDR-03   : le BlobId est vérifié avant toute lecture.
-// - OOM-02   : try_reserve avant toute allocation.
+// Rules:
+// - HDR-03   : BlobId is verified before any read.
+// - OOM-02   : try_reserve before every allocation.
 
 use crate::fs::exofs::core::blob_id::verify_blob_id;
 use crate::fs::exofs::core::{BlobId, DiskOffset, ExofsError, ExofsResult};
@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ResolveResult — résultat de la résolution d'un BlobId
+// ResolveResult — result of resolving a BlobId
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -33,7 +33,7 @@ pub struct ResolveResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ResolutionCache — cache LRU léger de résolutions BlobId→offset
+// ResolutionCache — lightweight LRU cache of BlobId->offset resolutions
 // ─────────────────────────────────────────────────────────────────────────────
 
 const RESOLVE_CACHE_CAP: usize = 64;
@@ -81,7 +81,7 @@ impl ResolutionCache {
 
     fn insert(&mut self, id: BlobId, offset: DiskOffset, size: u64) -> ExofsResult<()> {
         let tick = self.next_tick();
-        // Éviction LRU si plein.
+        // LRU eviction if full.
         if self.entries.len() >= RESOLVE_CACHE_CAP {
             if let Some(lru_idx) = self
                 .entries
@@ -142,9 +142,9 @@ impl DedupReader {
         }
     }
 
-    /// Résout un BlobId vers son offset via l'index DedupWriter.
+    /// Resolves a BlobId to its offset via the DedupWriter index.
     pub fn resolve(&self, blob_id: &BlobId, index: &DedupWriter) -> ExofsResult<ResolveResult> {
-        // 1. Vérifier le cache.
+        // 1. Check the cache.
         {
             let mut cache = self.cache.lock();
             if let Some(r) = cache.lookup(blob_id) {
@@ -154,7 +154,7 @@ impl DedupReader {
             }
         }
 
-        // 2. Consulter l'index.
+        // 2. Query the index.
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
         let entry = index.lookup_by_id(blob_id).ok_or(ExofsError::NotFound)?;
         let result = ResolveResult {
@@ -168,7 +168,7 @@ impl DedupReader {
         Ok(result)
     }
 
-    /// Résout depuis une entrée connue (après lecture du superblock ou de l'arbre).
+    /// Resolves from a known entry (after reading the superblock or tree).
     pub fn resolve_from_entry(&self, entry: &DedupEntry) -> ExofsResult<ResolveResult> {
         let r = ResolveResult {
             blob_id: entry.blob_id,
@@ -176,15 +176,15 @@ impl DedupReader {
             size: entry.size,
             cached: false,
         };
-        // Mettre en cache.
+        // Store in cache.
         let mut cache = self.cache.lock();
         let _ = cache.insert(entry.blob_id, entry.offset, entry.size);
         Ok(r)
     }
 
-    /// Lit un blob dédupliqué et vérifie son intégrité.
+    /// Reads a deduplicated blob and verifies its integrity.
     ///
-    /// HDR-03 : le BlobId est vérifié APRÈS la lecture.
+    /// HDR-03: BlobId is verified AFTER reading.
     pub fn read_and_verify(
         &self,
         blob_id: &BlobId,
@@ -200,7 +200,7 @@ impl DedupReader {
         let n = read_fn(offset, &mut buf)?;
         STORAGE_STATS.add_read(n as u64);
 
-        // HDR-03 : vérifier l'intégrité via le BlobId.
+        // HDR-03: verify integrity via BlobId.
         if !verify_blob_id(blob_id, &buf[..n]) {
             self.verify_errors.fetch_add(1, Ordering::Relaxed);
             STORAGE_STATS.inc_io_error();
@@ -211,7 +211,7 @@ impl DedupReader {
         Ok(buf)
     }
 
-    /// Invalide une entrée du cache de résolution.
+    /// Invalidates an entry from the resolution cache.
     pub fn invalidate(&self, blob_id: &BlobId) {
         self.cache.lock().invalidate(blob_id);
     }
@@ -252,7 +252,7 @@ impl Default for DedupReader {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupReadPipeline — pipeline complet de lecture avec déduplication
+// DedupReadPipeline — complete read pipeline with deduplication
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct DedupReadPipeline<'a> {
@@ -266,7 +266,7 @@ impl<'a> DedupReadPipeline<'a> {
         Self { reader, writer }
     }
 
-    /// Lit un blob par BlobId. Consulte l'index puis lit depuis le disque.
+    /// Reads a blob by BlobId. Queries the index then reads from disk.
     pub fn read_blob(
         &self,
         blob_id: &BlobId,
@@ -375,7 +375,7 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupReadStats — rapport de lecture global
+// DedupReadStats — global read report
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -415,21 +415,21 @@ impl DedupReader {
             cache_hits: self.cache_hit_count(),
             cache_misses: self.cache_miss_count(),
             verify_errors: self.verify_error_count(),
-            bytes_served: 0, // Mis à jour seulement avec des compteurs supplémentaires.
+            bytes_served: 0, // Updated only with additional counters.
         }
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// verify_blob_integrity — vérification indépendante d'un blob
+// verify_blob_integrity — independent verification of a blob
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie l'intégrité d'un blob en mémoire par rapport à son BlobId.
+/// Verifies the integrity of an in-memory blob against its BlobId.
 pub fn verify_blob_integrity(data: &[u8], blob_id: &BlobId) -> bool {
     verify_blob_id(blob_id, data)
 }
 
-/// Résout et lit un blob en un seul appel.
+/// Resolves and reads a blob in a single call.
 pub fn resolve_and_read(
     blob_id: &BlobId,
     entry: &crate::fs::exofs::storage::dedup_writer::DedupEntry,
@@ -440,7 +440,7 @@ pub fn resolve_and_read(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MultiDedupReader — lit plusieurs blobs dédupliqués en lot
+// MultiDedupReader — reads multiple deduplicated blobs in batch
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct MultiDedupRead {

@@ -1,25 +1,25 @@
 // kernel/src/fs/exofs/epoch/epoch_snapshot.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Snapshots basés sur les Epochs — points de restauration immuables
+// Epoch-based Snapshots — immutable restore points
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Un snapshot ExoFS est un EpochPin sur un epoch passé associé à un
-// descripteur de métadonnées. La lecture d'un snapshot utilise l'EpochRecord
-// de l'epoch snapshotté pour retrouver l'EpochRoot correspondant.
+// An ExoFS snapshot is an EpochPin on a past epoch paired with a
+// metadata descriptor. Reading a snapshot uses the snapshotted epoch's
+// EpochRecord to locate the corresponding EpochRoot.
 //
-// RÈGLE EPOCH-07 : le snapshot est read-only — aucun commit possible dessus.
-// RÈGLE DAG-01   : pas d'import storage/ — callbacks injectés.
-// RÈGLE OOM-02   : try_reserve avant push.
-// RÈGLE ARITH-02 : checked_add / saturating_* pour toute arithmétique.
-// RÈGLE RECUR-01 : pas de récursion.
+// RULE EPOCH-07 : snapshots are read-only — no commit possible onto them.
+// RULE DAG-01   : no storage/ import — callbacks injected.
+// RULE OOM-02   : try_reserve before push.
+// RULE ARITH-02 : checked_add / saturating_* for all arithmetic.
+// RULE RECUR-01 : no recursion.
 //
-// Design :
-//   - SnapshotRegistry est un registre global protégé par SpinLock.
-//   - Capacité maximale : MAX_SNAPSHOTS = 64.
-//   - Chaque snapshot maintient un EpochPin RAII.
-//   - Les droits sont vérifiés via un bitmask u64 (rights_bits).
+// Design:
+//   - SnapshotRegistry is a global registry protected by a SpinLock.
+//   - Maximum capacity: MAX_SNAPSHOTS = 64.
+//   - Each snapshot holds an RAII EpochPin.
+//   - Permissions are checked via a u64 bitmask (rights_bits).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -30,51 +30,51 @@ use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // =============================================================================
-// Droits de snapshot (bitmask interne, DAG-01 compliant)
+// Snapshot rights (internal bitmask, DAG-01 compliant)
 // =============================================================================
 
-/// Bit droit : création de snapshot autorisée.
+/// Right bit: snapshot creation allowed.
 pub const RIGHT_SNAPSHOT_CREATE: u64 = 1 << 0;
-/// Bit droit : suppression de snapshot autorisée.
+/// Right bit: snapshot deletion allowed.
 pub const RIGHT_SNAPSHOT_DELETE: u64 = 1 << 1;
-/// Bit droit : listage des snapshots autorisé.
+/// Right bit: snapshot listing allowed.
 pub const RIGHT_SNAPSHOT_LIST: u64 = 1 << 2;
-/// Bit droit : lecture depuis un snapshot autorisée.
+/// Right bit: reading from a snapshot allowed.
 pub const RIGHT_SNAPSHOT_READ: u64 = 1 << 3;
 
-/// Vérifie si le bitmask de droits autorise la création de snapshot.
+/// Checks whether the rights bitmask allows snapshot creation.
 #[inline]
 pub fn has_snapshot_create(rights_bits: u64) -> bool {
     rights_bits & RIGHT_SNAPSHOT_CREATE != 0
 }
 
-/// Vérifie si le bitmask de droits autorise la suppression de snapshot.
+/// Checks whether the rights bitmask allows snapshot deletion.
 #[inline]
 pub fn has_snapshot_delete(rights_bits: u64) -> bool {
     rights_bits & RIGHT_SNAPSHOT_DELETE != 0
 }
 
-/// Vérifie si le bitmask de droits autorise le listage des snapshots.
+/// Checks whether the rights bitmask allows snapshot listing.
 #[inline]
 pub fn has_snapshot_list(rights_bits: u64) -> bool {
     rights_bits & RIGHT_SNAPSHOT_LIST != 0
 }
 
 // =============================================================================
-// Nom de snapshot
+// Snapshot name
 // =============================================================================
 
-/// Nom du snapshot — wraps [u8; 64] pour éviter heap allocation.
+/// Snapshot name — wraps [u8; 64] to avoid heap allocation.
 #[derive(Copy, Clone)]
 pub struct SnapshotName([u8; 64]);
 
 impl SnapshotName {
-    /// Crée un nom vide (zéros).
+    /// Creates an empty name (zeros).
     pub const fn empty() -> Self {
         Self([0u8; 64])
     }
 
-    /// Crée un nom depuis une slice UTF-8/bytes. Tronque à 64 octets.
+    /// Creates a name from a UTF-8/byte slice. Truncates to 64 bytes.
     pub fn from_bytes(src: &[u8]) -> Self {
         let mut buf = [0u8; 64];
         let len = src.len().min(64);
@@ -82,18 +82,18 @@ impl SnapshotName {
         Self(buf)
     }
 
-    /// Retourne le nom comme slice d'octets (jusqu'au premier nul ou 64).
+    /// Returns the name as a byte slice (up to first null or 64).
     pub fn as_bytes(&self) -> &[u8] {
         let end = self.0.iter().position(|&b| b == 0).unwrap_or(64);
         &self.0[..end]
     }
 
-    /// Longueur effective du nom (octets avant le premier nul).
+    /// Effective name length (bytes before the first null).
     pub fn len(&self) -> usize {
         self.as_bytes().len()
     }
 
-    /// Retourne `true` si le nom est vide.
+    /// Returns `true` if the name is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -101,7 +101,7 @@ impl SnapshotName {
 
 impl fmt::Debug for SnapshotName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Affiche la partie ASCII valide ou les octets bruts si non-ASCII.
+        // Prints the valid ASCII part or raw bytes if non-ASCII.
         let bytes = self.as_bytes();
         if core::str::from_utf8(bytes).is_ok() {
             write!(
@@ -126,42 +126,42 @@ impl fmt::Display for SnapshotName {
 }
 
 // =============================================================================
-// Descripteur de snapshot
+// Snapshot descriptor
 // =============================================================================
 
-/// Métadonnées in-memory d'un snapshot.
+/// In-memory snapshot metadata.
 pub struct SnapshotDescriptor {
-    /// SnapshotId unique (alloué par le registre).
+    /// Unique SnapshotId (allocated by the registry).
     pub snapshot_id: u64,
-    /// Epoch épinglé par ce snapshot.
+    /// Epoch pinned by this snapshot.
     pub epoch_id: EpochId,
-    /// Nom du snapshot (max 64 octets).
+    /// Snapshot name (max 64 bytes).
     pub name: SnapshotName,
-    /// Timestamp de création (TSC cycles).
+    /// Creation timestamp (TSC cycles).
     pub created_at: u64,
-    /// Timestamp d'expiration (0 = pas d'expiration).
+    /// Expiration timestamp (0 = no expiration).
     pub expires_at: u64,
-    /// ObjectId de l'objet racine snapshotté.
+    /// ObjectId of the snapshotted root object.
     pub root_object_id: ObjectId,
-    /// Pin RAII — maintient l'epoch vivant tant que le snapshot existe.
+    /// RAII pin — keeps the epoch alive as long as the snapshot exists.
     #[allow(dead_code)]
     pin: EpochPin,
 }
 
 impl SnapshotDescriptor {
-    /// Retourne l'epoch_id épinglé par ce snapshot.
+    /// Returns the epoch_id pinned by this snapshot.
     #[inline]
     pub fn pinned_epoch(&self) -> EpochId {
         self.epoch_id
     }
 
-    /// Retourne `true` si le snapshot a expiré (expires_at != 0 et tsc_now >= expires_at).
+    /// Returns `true` if the snapshot has expired (expires_at != 0 and tsc_now >= expires_at).
     #[inline]
     pub fn is_expired(&self, tsc_now: u64) -> bool {
         self.expires_at != 0 && tsc_now >= self.expires_at
     }
 
-    /// Retourne `true` si ce snapshot est permanent (pas d'expiration).
+    /// Returns `true` if this snapshot is permanent (no expiration).
     #[inline]
     pub fn is_permanent(&self) -> bool {
         self.expires_at == 0
@@ -181,21 +181,21 @@ impl fmt::Debug for SnapshotDescriptor {
 }
 
 // =============================================================================
-// Registre de snapshots
+// Snapshot registry
 // =============================================================================
 
-/// Capacité maximale du registre de snapshots.
+/// Maximum capacity of the snapshot registry.
 pub const MAX_SNAPSHOTS: usize = 64;
 
-/// État interne du registre de snapshots.
+/// Internal state of the snapshot registry.
 struct SnapshotRegistryInner {
-    /// Liste des snapshots actifs.
+    /// List of active snapshots.
     snapshots: Vec<SnapshotDescriptor>,
-    /// Compteur d'allocation d'IDs (jamais réutilisé).
+    /// ID allocation counter (never reused).
     next_id: u64,
-    /// Nombre total de snapshots créés (statistique).
+    /// Total number of snapshots created (statistic).
     total_created: u64,
-    /// Nombre total de snapshots supprimés (statistique).
+    /// Total number of snapshots deleted (statistic).
     total_deleted: u64,
 }
 
@@ -210,33 +210,33 @@ impl SnapshotRegistryInner {
     }
 }
 
-/// Registre global des snapshots, protégé par SpinLock.
+/// Global snapshot registry, protected by SpinLock.
 pub struct SnapshotRegistry {
     inner: SpinLock<SnapshotRegistryInner>,
 }
 
 impl SnapshotRegistry {
-    /// Crée un registre vide.
+    /// Creates an empty registry.
     pub const fn new() -> Self {
         Self {
             inner: SpinLock::new(SnapshotRegistryInner::new_uninit()),
         }
     }
 
-    /// Crée un snapshot et l'enregistre.
+    /// Creates a snapshot and registers it.
     ///
-    /// # Paramètres
-    /// - `rights_bits`    : bitmask de droits du demandeur.
-    /// - `epoch_id`       : epoch à épingler.
-    /// - `root_object_id` : objet racine snapshotté.
-    /// - `name`           : nom du snapshot (tronqué à 64 octets).
-    /// - `timestamp`      : horodatage TSC fourni par l'appelant.
-    /// - `expires_at`     : TSC d'expiration (0 = permanent).
+    /// # Parameters
+    /// - `rights_bits`    : requester's rights bitmask.
+    /// - `epoch_id`       : epoch to pin.
+    /// - `root_object_id` : snapshotted root object.
+    /// - `name`           : snapshot name (truncated to 64 bytes).
+    /// - `timestamp`      : TSC timestamp provided by caller.
+    /// - `expires_at`     : expiration TSC (0 = permanent).
     ///
-    /// # Retour
-    /// - `Ok(snapshot_id)` : ID unique du nouveau snapshot.
-    /// - `Err(ExofsError::PermissionDenied)` : droit manquant.
-    /// - `Err(ExofsError::QuotaExceeded)` : MAX_SNAPSHOTS atteint.
+    /// # Returns
+    /// - `Ok(snapshot_id)` : unique ID of the new snapshot.
+    /// - `Err(ExofsError::PermissionDenied)` : missing right.
+    /// - `Err(ExofsError::QuotaExceeded)` : MAX_SNAPSHOTS reached.
     pub fn create(
         &self,
         rights_bits: u64,
@@ -256,15 +256,15 @@ impl SnapshotRegistry {
             return Err(ExofsError::QuotaExceeded);
         }
 
-        // Alloue un ID.
+        // Allocate an ID.
         let snapshot_id = inner.next_id;
         inner.next_id = inner.next_id.saturating_add(1);
 
-        // Crée le pin RAII (propriétaire = snapshot_id tronqué sur 32 bits).
+        // Create RAII pin (owner = snapshot_id truncated to 32 bits).
         let pin =
             EpochPin::acquire_with_reason(epoch_id, snapshot_id as u32, PinReason::Snapshot, 0)?;
 
-        // Pré-réserve pour éviter panic OOM (OOM-02).
+        // Pre-reserve to avoid OOM panic (OOM-02).
         inner
             .snapshots
             .try_reserve(1)
@@ -286,16 +286,16 @@ impl SnapshotRegistry {
         Ok(snapshot_id)
     }
 
-    /// Supprime un snapshot par ID.
+    /// Deletes a snapshot by ID.
     ///
-    /// # Paramètres
-    /// - `rights_bits`  : bitmask de droits du demandeur.
-    /// - `snapshot_id`  : ID du snapshot à supprimer.
+    /// # Parameters
+    /// - `rights_bits`  : requester's rights bitmask.
+    /// - `snapshot_id`  : ID of the snapshot to delete.
     ///
-    /// # Retour
-    /// - `Ok(())` : snapshot supprimé.
-    /// - `Err(ExofsError::PermissionDenied)` : droit manquant.
-    /// - `Err(ExofsError::NotFound)` : snapshot introuvable.
+    /// # Returns
+    /// - `Ok(())` : snapshot deleted.
+    /// - `Err(ExofsError::PermissionDenied)` : missing right.
+    /// - `Err(ExofsError::NotFound)` : snapshot not found.
     pub fn delete(&self, rights_bits: u64, snapshot_id: u64) -> ExofsResult<()> {
         if !has_snapshot_delete(rights_bits) {
             return Err(ExofsError::PermissionDenied);
@@ -308,7 +308,7 @@ impl SnapshotRegistry {
             .position(|s| s.snapshot_id == snapshot_id)
             .ok_or(ExofsError::NotFound)?;
 
-        // Le drop du SnapshotDescriptor libère l'EpochPin (RAII).
+        // Dropping SnapshotDescriptor releases the EpochPin (RAII).
         inner.snapshots.swap_remove(pos);
         inner.total_deleted = inner.total_deleted.saturating_add(1);
         EPOCH_STATS.inc_snapshots_deleted();
@@ -316,10 +316,10 @@ impl SnapshotRegistry {
         Ok(())
     }
 
-    /// Recherche un snapshot par ID.
+    /// Finds a snapshot by ID.
     ///
-    /// Exécute `f` avec une référence au descripteur si trouvé.
-    /// Retourne `None` si absent.
+    /// Executes `f` with a reference to the descriptor if found.
+    /// Returns `None` if absent.
     pub fn with_snapshot<R, F>(&self, snapshot_id: u64, f: F) -> Option<R>
     where
         F: FnOnce(&SnapshotDescriptor) -> R,
@@ -332,9 +332,9 @@ impl SnapshotRegistry {
             .map(f)
     }
 
-    /// Recherche un snapshot par epoch_id.
+    /// Finds a snapshot by epoch_id.
     ///
-    /// Retourne le snapshot_id du premier snapshot épinglant cet epoch.
+    /// Returns the snapshot_id of the first snapshot pinning this epoch.
     pub fn find_by_epoch(&self, epoch_id: EpochId) -> Option<u64> {
         let inner = self.inner.lock();
         inner
@@ -344,35 +344,35 @@ impl SnapshotRegistry {
             .map(|s| s.snapshot_id)
     }
 
-    /// Retourne le nombre de snapshots actuellement actifs.
+    /// Returns the number of currently active snapshots.
     pub fn active_count(&self) -> usize {
         self.inner.lock().snapshots.len()
     }
 
-    /// Retourne `true` si le registre est plein.
+    /// Returns `true` if the registry is full.
     pub fn is_full(&self) -> bool {
         self.inner.lock().snapshots.len() >= MAX_SNAPSHOTS
     }
 
-    /// Expire et supprime les snapshots dont `expires_at <= tsc_now`.
+    /// Expires and deletes snapshots whose `expires_at <= tsc_now`.
     ///
-    /// Retourne le nombre de snapshots expirés supprimés.
-    /// RECUR-01 : itération linéaire, pas de récursion.
+    /// Returns the number of expired snapshots removed.
+    /// RECUR-01: linear iteration, no recursion.
     pub fn expire_snapshots(&self, tsc_now: u64) -> usize {
         let mut inner = self.inner.lock();
         let before = inner.snapshots.len();
 
-        // Collecte les indices à supprimer (ordre décroissant pour swap_remove stable).
+        // Collect indices to delete (descending order for stable swap_remove).
         let mut to_remove: Vec<usize> = Vec::new();
         for (i, s) in inner.snapshots.iter().enumerate() {
             if s.is_expired(tsc_now) {
-                // try_reserve non requis : len <= MAX_SNAPSHOTS = 64.
+                // try_reserve not required: len <= MAX_SNAPSHOTS = 64.
                 let _ = to_remove.try_reserve(1);
                 to_remove.push(i);
             }
         }
 
-        // Suppression en ordre décroissant (swap_remove préserve les autres indices).
+        // Delete in descending order (swap_remove preserves lower indices).
         for &idx in to_remove.iter().rev() {
             inner.snapshots.swap_remove(idx);
             inner.total_deleted = inner.total_deleted.saturating_add(1);
@@ -382,7 +382,7 @@ impl SnapshotRegistry {
         removed
     }
 
-    /// Collecte un snapshot des statistiques du registre.
+    /// Collects a snapshot of registry statistics.
     pub fn stats(&self) -> SnapshotRegistryStats {
         let inner = self.inner.lock();
         SnapshotRegistryStats {
@@ -393,11 +393,11 @@ impl SnapshotRegistry {
         }
     }
 
-    /// Liste tous les snapshot_id actifs dans le Vec fourni.
+    /// Lists all active snapshot_ids into the provided Vec.
     ///
-    /// # Paramètres
-    /// - `out`  : Vec de sortie (pré-alloué par l'appelant).
-    /// - `rights_bits` : doit avoir RIGHT_SNAPSHOT_LIST.
+    /// # Parameters
+    /// - `out`         : output Vec (pre-allocated by caller).
+    /// - `rights_bits` : must have RIGHT_SNAPSHOT_LIST.
     pub fn list_ids(&self, out: &mut Vec<u64>, rights_bits: u64) -> ExofsResult<()> {
         if !has_snapshot_list(rights_bits) {
             return Err(ExofsError::PermissionDenied);
@@ -412,23 +412,23 @@ impl SnapshotRegistry {
     }
 }
 
-/// Registre global des snapshots.
+/// Global snapshot registry.
 pub static SNAPSHOT_REGISTRY: SnapshotRegistry = SnapshotRegistry::new();
 
 // =============================================================================
-// Statistiques du registre
+// Registry statistics
 // =============================================================================
 
-/// Snapshot immutable des statistiques du registre de snapshots.
+/// Immutable snapshot of snapshot registry statistics.
 #[derive(Debug, Copy, Clone)]
 pub struct SnapshotRegistryStats {
-    /// Nombre de snapshots actuellement actifs.
+    /// Number of currently active snapshots.
     pub active_count: u32,
-    /// Total des snapshots créés depuis le démarrage.
+    /// Total snapshots created since startup.
     pub total_created: u64,
-    /// Total des snapshots supprimés (ou expirés) depuis le démarrage.
+    /// Total snapshots deleted (or expired) since startup.
     pub total_deleted: u64,
-    /// Epoch le plus ancien épinglé par un snapshot (None si aucun).
+    /// Oldest epoch pinned by a snapshot (None if none).
     pub oldest_epoch: Option<EpochId>,
 }
 
@@ -446,12 +446,12 @@ impl fmt::Display for SnapshotRegistryStats {
 }
 
 // =============================================================================
-// API de convenance (fonctions libres)
+// Convenience API (free functions)
 // =============================================================================
 
-/// Crée un snapshot dans le registre global.
+/// Creates a snapshot in the global registry.
 ///
-/// Voir `SnapshotRegistry::create` pour la documentation complète.
+/// See `SnapshotRegistry::create` for full documentation.
 pub fn create_snapshot(
     rights_bits: u64,
     epoch_id: EpochId,
@@ -462,7 +462,7 @@ pub fn create_snapshot(
     SNAPSHOT_REGISTRY.create(rights_bits, epoch_id, root_object_id, name, timestamp, 0)
 }
 
-/// Crée un snapshot avec expiration dans le registre global.
+/// Creates a snapshot with expiration in the global registry.
 pub fn create_snapshot_with_expiry(
     rights_bits: u64,
     epoch_id: EpochId,
@@ -481,31 +481,31 @@ pub fn create_snapshot_with_expiry(
     )
 }
 
-/// Supprime un snapshot du registre global.
+/// Deletes a snapshot from the global registry.
 pub fn delete_snapshot(rights_bits: u64, snapshot_id: u64) -> ExofsResult<()> {
     SNAPSHOT_REGISTRY.delete(rights_bits, snapshot_id)
 }
 
-/// Retourne l'epoch_id épinglé par un snapshot donné.
+/// Returns the epoch_id pinned by a given snapshot.
 ///
-/// Retourne `None` si le snapshot n'existe pas.
+/// Returns `None` if the snapshot does not exist.
 pub fn snapshot_epoch_id(snapshot_id: u64) -> Option<EpochId> {
     SNAPSHOT_REGISTRY.with_snapshot(snapshot_id, |s| s.epoch_id)
 }
 
-/// Retourne `true` si l'epoch donné est encore référencé par un snapshot.
+/// Returns `true` if the given epoch is still referenced by a snapshot.
 pub fn epoch_has_snapshot(epoch_id: EpochId) -> bool {
     SNAPSHOT_REGISTRY.find_by_epoch(epoch_id).is_some()
 }
 
-/// Collecte les statistiques du registre global.
+/// Collects global registry statistics.
 pub fn snapshot_registry_stats() -> SnapshotRegistryStats {
     SNAPSHOT_REGISTRY.stats()
 }
 
-/// Expire les snapshots dont le TSC a dépassé expires_at.
+/// Expires snapshots whose TSC has exceeded expires_at.
 ///
-/// Retourne le nombre de snapshots supprimés.
+/// Returns the number of snapshots deleted.
 pub fn expire_snapshots(tsc_now: u64) -> usize {
     SNAPSHOT_REGISTRY.expire_snapshots(tsc_now)
 }

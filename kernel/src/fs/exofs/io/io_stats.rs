@@ -1,28 +1,28 @@
-//! io_stats.rs — Statistiques et compteurs IO ExoFS (no_std, thread-safe).
+//! io_stats.rs — ExoFS IO statistics and counters (no_std, thread-safe).
 //!
-//! Ce module fournit :
-//!  - `IoStats`           : compteurs atomiques globaux des opérations IO.
-//!  - `IoStatsSnapshot`   : snapshot non-atomique des compteurs (pour affichage).
-//!  - `IoLatencyBucket`   : histogramme de latences IO (8 buckets log2).
-//!  - `IoOpRecord`        : enregistrement d'une opération IO (audit circulaire).
-//!  - `IoOpKind`          : type d'opération (Read/Write/Flush/Discard).
-//!  - `IO_STATS`          : instance statique globale.
+//! This module provides:
+//!  - `IoStats`           : global atomic counters of IO operations.
+//!  - `IoStatsSnapshot`   : non-atomic counter snapshot (for display).
+//!  - `IoLatencyBucket`   : IO latency histogram (8 log2 buckets).
+//!  - `IoOpRecord`        : IO operation record (circular audit).
+//!  - `IoOpKind`          : operation type (Read/Write/Flush/Discard).
+//!  - `IO_STATS`          : global static instance.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-// ─── Instance statique globale ────────────────────────────────────────────────
+// ─── Global static instance ──────────────────────────────────────────────────
 
-/// Instance globale des statistiques IO ExoFS.
+/// Global instance of ExoFS IO statistics.
 pub static IO_STATS: IoStats = IoStats::new_const();
 
-// ─── Type d'opération IO ──────────────────────────────────────────────────────
+// ─── IO operation type ───────────────────────────────────────────────────────
 
-/// Type d'une opération IO.
+/// Type of an IO operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum IoOpKind {
@@ -74,23 +74,23 @@ impl IoOpKind {
     }
 }
 
-// ─── Enregistrement d'une opération ──────────────────────────────────────────
+// ─── Operation record ────────────────────────────────────────────────────────
 
-/// Enregistrement d'une opération IO (64 bytes, repr C).
+/// IO operation record (48 bytes, repr C).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct IoOpRecord {
-    /// Timestamp (cycles CPU ou tick kernel).
+    /// Timestamp (CPU cycles or kernel tick).
     pub timestamp: u64,
-    /// BlobId partiel (premiers 16 bytes).
+    /// Partial BlobId (first 16 bytes).
     pub blob_id_partial: [u8; 16],
-    /// Taille en bytes.
+    /// Size in bytes.
     pub size: u64,
-    /// Durée en µs (saturating).
+    /// Duration in µs (saturating).
     pub latency_us: u32,
-    /// Type d'opération.
+    /// Operation type.
     pub kind: u8,
-    /// Résultat : 0 = succès, 1 = erreur.
+    /// Result: 0 = success, 1 = error.
     pub result: u8,
     /// Padding.
     pub _pad: [u8; 10],
@@ -115,7 +115,7 @@ impl IoOpRecord {
         let mut partial = [0u8; 16];
         partial.copy_from_slice(&blob_id[..16]);
         Self {
-            timestamp: 0, // sera rempli par l'appelant
+            timestamp: 0, // will be filled by caller
             blob_id_partial: partial,
             size,
             latency_us,
@@ -133,18 +133,18 @@ impl IoOpRecord {
     }
 }
 
-// ─── Histogramme de latences ──────────────────────────────────────────────────
+// ─── Latency histogram ───────────────────────────────────────────────────────
 
-/// Nombre de buckets dans l'histogramme.
+/// Number of buckets in the histogram.
 pub const LATENCY_BUCKETS: usize = 8;
 
-/// Histogramme de latences IO (buckets log2 en µs).
-/// Bucket i contient les ops dont la latence ∈ [2^i µs, 2^(i+1) µs[.
-/// - Bucket 0 : < 1 µs
-/// - Bucket 1 : 1–2 µs
-/// - Bucket 2 : 2–4 µs
+/// IO latency histogram (log2 buckets in µs).
+/// Bucket i contains ops with latency in [2^i µs, 2^(i+1) µs).
+/// - Bucket 0: < 1 µs
+/// - Bucket 1: 1–2 µs
+/// - Bucket 2: 2–4 µs
 /// - ...
-/// - Bucket 7 : ≥ 128 µs
+/// - Bucket 7: >= 128 µs
 pub struct IoLatencyBucket {
     counts: [AtomicU64; LATENCY_BUCKETS],
     total_us: AtomicU64,
@@ -169,7 +169,7 @@ impl IoLatencyBucket {
         }
     }
 
-    /// Enregistre une latence en µs dans le bucket approprié.
+    /// Records a latency in µs in the appropriate bucket.
     pub fn record(&self, latency_us: u32) {
         // Bucket = floor(log2(latency_us + 1)).min(7)
         let bucket = if latency_us == 0 {
@@ -184,7 +184,7 @@ impl IoLatencyBucket {
         self.total_ops.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Bucket count (RECUR-01 safe — pas de récursion).
+    /// Bucket count (RECUR-01 safe — no recursion).
     pub fn bucket_count(&self, i: usize) -> u64 {
         if i >= LATENCY_BUCKETS {
             return 0;
@@ -192,14 +192,14 @@ impl IoLatencyBucket {
         self.counts[i].load(Ordering::Relaxed)
     }
 
-    /// Latence moyenne en µs × 10 (sans float) — ARITH-02 : checked_div.
+    /// Average latency in µs * 10 (no float) — ARITH-02: checked_div.
     pub fn avg_us_pct10(&self) -> u64 {
         let total = self.total_ops.load(Ordering::Relaxed);
         let sum = self.total_us.load(Ordering::Relaxed);
         sum.saturating_mul(10).checked_div(total).unwrap_or(0)
     }
 
-    /// Latence totale cumulée en µs.
+    /// Total cumulative latency in µs.
     pub fn total_us(&self) -> u64 {
         self.total_us.load(Ordering::Relaxed)
     }
@@ -207,7 +207,7 @@ impl IoLatencyBucket {
         self.total_ops.load(Ordering::Relaxed)
     }
 
-    /// Remet tous les buckets à zéro.
+    /// Resets all buckets to zero.
     pub fn reset(&self) {
         let mut i = 0usize;
         while i < LATENCY_BUCKETS {
@@ -219,16 +219,16 @@ impl IoLatencyBucket {
     }
 }
 
-// ─── Journal circulaire IO ────────────────────────────────────────────────────
+// ─── Circular IO log ─────────────────────────────────────────────────────────
 
-/// Taille du journal circulaire d'opérations IO.
+/// Size of the circular IO operation log.
 pub const IO_OP_RING_SIZE: usize = 256;
 const IO_OP_RING_MASK: usize = IO_OP_RING_SIZE - 1;
 
-/// Journal circulaire des dernières opérations IO (thread-safe via spinlock).
+/// Circular log of the latest IO operations (thread-safe via spinlock).
 pub struct IoOpRing {
     entries: UnsafeCell<[IoOpRecord; IO_OP_RING_SIZE]>,
-    head: AtomicU64,  // prochain index à écrire
+    head: AtomicU64,  // next index to write
     _lock: AtomicU64, // spinlock
 }
 
@@ -258,13 +258,13 @@ impl IoOpRing {
         self._lock.store(0, Ordering::Release);
     }
 
-    /// Enregistre une opération IO.
+    /// Records an IO operation.
     pub fn push(&self, mut rec: IoOpRecord, ts: u64) {
         rec.timestamp = ts;
         self.acquire();
         let head = self.head.load(Ordering::Relaxed) as usize;
         let idx = head & IO_OP_RING_MASK;
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
         unsafe {
             (*self.entries.get())[idx] = rec;
         }
@@ -273,20 +273,20 @@ impl IoOpRing {
         self.release();
     }
 
-    /// Retourne les N dernières entrées (RECUR‑01 : boucle while).
+    /// Returns the last N entries (RECUR-01: while loop).
     pub fn last_n(&self, n: usize) -> [IoOpRecord; IO_OP_RING_SIZE] {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
         let snapshot = unsafe { *self.entries.get() };
         self.release();
-        let _ = n; // Pour usage futur (filtre)
+        let _ = n; // For future use (filter)
         snapshot
     }
 
-    /// Compte les erreurs dans les N dernières entrées (RECUR-01 : boucle while).
+    /// Counts errors in the last N entries (RECUR-01: while loop).
     pub fn error_count_last_n(&self, n: usize) -> u32 {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
         let snapshot = unsafe { *self.entries.get() };
         self.release();
         let head = self.head.load(Ordering::Relaxed) as usize;
@@ -304,16 +304,16 @@ impl IoOpRing {
     }
 }
 
-// ─── Compteurs IO principaux ──────────────────────────────────────────────────
+// ─── Main IO counters ────────────────────────────────────────────────────────
 
-/// Compteurs atomiques des opérations IO ExoFS.
+/// Atomic counters for ExoFS IO operations.
 pub struct IoStats {
-    // ── Lectures ─────────────────────────────────────────────────────────────
+    // ── Reads ────────────────────────────────────────────────────────────────
     pub reads_ok: AtomicU64,
     pub reads_err: AtomicU64,
     pub bytes_read: AtomicU64,
 
-    // ── Écritures ────────────────────────────────────────────────────────────
+    // ── Writes ───────────────────────────────────────────────────────────────
     pub writes_ok: AtomicU64,
     pub writes_err: AtomicU64,
     pub bytes_written: AtomicU64,
@@ -338,14 +338,14 @@ pub struct IoStats {
     pub async_ops: AtomicU64,
     pub async_errors: AtomicU64,
 
-    // ── Histogramme de latences ───────────────────────────────────────────────
+    // ── Latency histogram ────────────────────────────────────────────────────
     pub read_latency: IoLatencyBucket,
     pub write_latency: IoLatencyBucket,
 
-    // ── Journal ───────────────────────────────────────────────────────────────
+    // ── Log ──────────────────────────────────────────────────────────────────
     pub ring: IoOpRing,
 
-    // ── Epoch de reset ───────────────────────────────────────────────────────
+    // ── Reset epoch ──────────────────────────────────────────────────────────
     pub reset_count: AtomicU64,
 }
 
@@ -380,53 +380,53 @@ impl IoStats {
         }
     }
 
-    // ── Enregistreurs de bas niveau ───────────────────────────────────────────
+    // ── Low-level recorders ──────────────────────────────────────────────────
 
-    /// Enregistre une lecture OK.
+    /// Records a successful read.
     pub fn record_read_ok(&self, bytes: u64, latency_us: u32) {
         self.reads_ok.fetch_add(1, Ordering::Relaxed);
         self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
         self.read_latency.record(latency_us);
     }
 
-    /// Enregistre une lecture échouée.
+    /// Records a failed read.
     pub fn record_read_err(&self) {
         self.reads_err.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Enregistre une écriture OK.
+    /// Records a successful write.
     pub fn record_write_ok(&self, bytes: u64, latency_us: u32) {
         self.writes_ok.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(bytes, Ordering::Relaxed);
         self.write_latency.record(latency_us);
     }
 
-    /// Enregistre une écriture échouée.
+    /// Records a failed write.
     pub fn record_write_err(&self) {
         self.writes_err.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Enregistre un flush.
+    /// Records a flush.
     pub fn record_flush(&self) {
         self.flushes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Enregistre un sync.
+    /// Records a sync.
     pub fn record_sync(&self) {
         self.syncs.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Enregistre un hit cache.
+    /// Records a cache hit.
     pub fn record_cache_hit(&self) {
         self.cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Enregistre un miss cache.
+    /// Records a cache miss.
     pub fn record_cache_miss(&self) {
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    // ── Accesseurs ────────────────────────────────────────────────────────────
+    // ── Accessors ────────────────────────────────────────────────────────────
 
     pub fn total_reads(&self) -> u64 {
         self.reads_ok
@@ -440,14 +440,14 @@ impl IoStats {
             .saturating_add(self.writes_err.load(Ordering::Relaxed))
     }
 
-    /// Ratio de succès des lectures × 1000 (sans float) — ARITH-02 : checked_div.
+    /// Read success ratio * 1000 (no float) — ARITH-02: checked_div.
     pub fn read_success_pct10(&self) -> u64 {
         let ok = self.reads_ok.load(Ordering::Relaxed);
         let total = self.total_reads();
         ok.saturating_mul(1000).checked_div(total).unwrap_or(1000)
     }
 
-    /// Ratio hit/miss cache × 1000 — ARITH-02 : checked_div.
+    /// Cache hit/miss ratio * 1000 — ARITH-02: checked_div.
     pub fn cache_hit_ratio_pct10(&self) -> u64 {
         let hits = self.cache_hits.load(Ordering::Relaxed);
         let total = hits.saturating_add(self.cache_misses.load(Ordering::Relaxed));
@@ -460,7 +460,7 @@ impl IoStats {
             && self.async_errors.load(Ordering::Relaxed) == 0
     }
 
-    /// Remet tous les compteurs à zéro.
+    /// Resets all counters to zero.
     pub fn reset(&self) {
         self.reads_ok.store(0, Ordering::Relaxed);
         self.reads_err.store(0, Ordering::Relaxed);
@@ -485,7 +485,7 @@ impl IoStats {
         self.reset_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Prend un snapshot non-atomique (usage debug/sysfs).
+    /// Takes a non-atomic snapshot (for debug/sysfs usage).
     pub fn snapshot(&self) -> IoStatsSnapshot {
         IoStatsSnapshot {
             reads_ok: self.reads_ok.load(Ordering::Relaxed),
@@ -513,9 +513,9 @@ impl IoStats {
     }
 }
 
-// ─── Snapshot des statistiques ────────────────────────────────────────────────
+// ─── Statistics snapshot ─────────────────────────────────────────────────────
 
-/// Snapshot non-atomique des statistiques IO (pour affichage).
+/// Non-atomic snapshot of IO statistics (for display).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IoStatsSnapshot {
     pub reads_ok: u64,

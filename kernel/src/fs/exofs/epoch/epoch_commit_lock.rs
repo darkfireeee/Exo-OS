@@ -1,13 +1,13 @@
 // kernel/src/fs/exofs/epoch/epoch_commit_lock.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// EPOCH_COMMIT_LOCK — verrou unique pour sérialiser les commits d'epoch
+// EPOCH_COMMIT_LOCK — single lock serializing epoch commits
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLE EPOCH-03 : EPOCH_COMMIT_LOCK = SpinLock obligatoire — un seul commit à la fois.
-// RÈGLE DEAD-01  : GC n'acquiert JAMAIS ce lock — deadlock garanti sinon.
-// RÈGLE LOCK-07  : Ce lock est au niveau le plus élevé de la hiérarchie fs/.
+// RULE EPOCH-03 : EPOCH_COMMIT_LOCK = mandatory SpinLock — only one commit at a time.
+// RULE DEAD-01  : GC NEVER acquires this lock — guaranteed deadlock otherwise.
+// RULE LOCK-07  : This lock sits at the highest level of the fs/ hierarchy.
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,40 +16,40 @@ use crate::fs::exofs::core::{EpochId, ExofsError, ExofsResult};
 use crate::scheduler::sync::spinlock::{SpinLock, SpinLockGuard};
 
 // =============================================================================
-// Constantes
+// Constants
 // =============================================================================
 
-/// Taille de l'historique circulaire des derniers commits.
+/// Size of the circular history of recent commits.
 const COMMIT_HISTORY_SIZE: usize = 32;
 
 // =============================================================================
-// EpochCommitState — état interne protégé par EPOCH_COMMIT_LOCK
+// EpochCommitState — internal state protected by EPOCH_COMMIT_LOCK
 // =============================================================================
 
-/// Statut d'un commit dans l'historique.
+/// Status of a commit in history.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CommitStatus {
-    /// Commit réussi.
+    /// Commit succeeded.
     Success = 0,
-    /// Commit avorté (erreur I/O ou lock déjà tenu).
+    /// Commit aborted (I/O error or lock already held).
     Aborted = 1,
-    /// Commit partiel (barrière manquante — CRITIQUE).
+    /// Partial commit (missing barrier — CRITICAL).
     Partial = 2,
 }
 
-/// Entrée dans l'historique des commits.
+/// Entry in the commit history.
 #[derive(Copy, Clone, Debug)]
 pub struct CommitHistoryEntry {
-    /// Epoch commité.
+    /// Committed epoch.
     pub epoch_id: EpochId,
-    /// Timestamp TSC du début du commit.
+    /// TSC timestamp of commit start.
     pub started_at: u64,
-    /// Durée du commit en cycles TSC.
+    /// Commit duration in TSC cycles.
     pub duration_cyc: u64,
-    /// Nombre d'objets commités.
+    /// Number of committed objects.
     pub object_count: u32,
-    /// Statut du commit.
+    /// Commit status.
     pub status: CommitStatus,
 }
 
@@ -65,23 +65,23 @@ impl CommitHistoryEntry {
     }
 }
 
-/// État interne du protocole de commit, protégé par EPOCH_COMMIT_LOCK.
+/// Internal state of the commit protocol, protected by EPOCH_COMMIT_LOCK.
 pub struct EpochCommitState {
-    /// Numéro de séquence du commit courant (incrémenté à chaque acquisition).
+    /// Current commit sequence number (incremented on each acquisition).
     pub commit_seq: u64,
-    /// Total de commits réussis.
+    /// Total successful commits.
     pub total_commits: u64,
-    /// Total de commits avortés.
+    /// Total aborted commits.
     pub aborted_commits: u64,
-    /// Total de commits partiels (CRITIQUE — doit rester à 0 en prod).
+    /// Total partial commits (CRITICAL — must stay 0 in production).
     pub partial_commits: u64,
-    /// EpochId du dernier commit réussi.
+    /// EpochId of the last successful commit.
     pub last_epoch: EpochId,
-    /// TSC du dernier commit réussi.
+    /// TSC of the last successful commit.
     pub last_commit_tsc: u64,
-    /// Historique circulaire des derniers commits.
+    /// Circular history of recent commits.
     history: [CommitHistoryEntry; COMMIT_HISTORY_SIZE],
-    /// Index d'écriture dans l'historique.
+    /// Write index into the history buffer.
     history_head: usize,
 }
 
@@ -99,7 +99,7 @@ impl EpochCommitState {
         }
     }
 
-    /// Enregistre un commit dans l'historique circulaire.
+    /// Records a commit in the circular history.
     pub fn record_commit(&mut self, entry: CommitHistoryEntry) {
         let idx = self.history_head % COMMIT_HISTORY_SIZE;
         self.history[idx] = entry;
@@ -119,28 +119,28 @@ impl EpochCommitState {
         }
     }
 
-    /// Retourne les N derniers commits dans l'ordre chronologique inverse.
+    /// Returns the last N commits in reverse chronological order.
     pub fn recent_commits(&self, n: usize) -> impl Iterator<Item = &CommitHistoryEntry> {
         let n = n.min(COMMIT_HISTORY_SIZE);
         let head = self.history_head;
-        // Itération sur les n derniers slots en ordre décroissant.
+        // Iterate over the last n slots in descending order.
         (0..n).map(move |i| {
             let idx = head.wrapping_sub(1).wrapping_sub(i) % COMMIT_HISTORY_SIZE;
             &self.history[idx]
         })
     }
 
-    /// Vrai si le dernier commit a réussi (sanity check).
+    /// True if the last commit succeeded (sanity check).
     #[inline]
     pub fn last_commit_ok(&self) -> bool {
         if self.history_head == 0 {
-            return true; // Aucun commit encore.
+            return true; // No commit yet.
         }
         let last_idx = self.history_head.wrapping_sub(1) % COMMIT_HISTORY_SIZE;
         self.history[last_idx].status == CommitStatus::Success
     }
 
-    /// Retourne le nombre de commits consécutifs avortés.
+    /// Returns the number of consecutive aborted commits.
     pub fn consecutive_aborts(&self) -> usize {
         let mut count = 0usize;
         for entry in self.recent_commits(COMMIT_HISTORY_SIZE) {
@@ -158,66 +158,66 @@ impl EpochCommitState {
 }
 
 // =============================================================================
-// Lock global de commit Epoch
+// Global Epoch commit lock
 // =============================================================================
 
-/// Lock global sérialisant les commits d'epoch.
+/// Global lock serializing epoch commits.
 ///
-/// # RÈGLE EPOCH-03
-/// Un seul commit Epoch à la fois. Ce lock est tenu uniquement
-/// pendant les 3 phases du protocole de commit.
+/// # RULE EPOCH-03
+/// Only one Epoch commit at a time. This lock is held solely
+/// during the 3 phases of the commit protocol.
 ///
-/// # RÈGLE DEAD-01
-/// INTERDIT d'acquérir depuis le GC thread — deadlock garanti.
+/// # RULE DEAD-01
+/// FORBIDDEN to acquire from the GC thread — guaranteed deadlock.
 ///
-/// # RÈGLE LOCK-07
-/// Ce lock est au niveau le PLUS ÉLEVÉ de la hiérarchie fs/.
-/// Jamais acquis sous un autre lock fs/ plus fin.
+/// # RULE LOCK-07
+/// This lock sits at the HIGHEST level of the fs/ hierarchy.
+/// Never acquired under any finer-grained fs/ lock.
 pub static EPOCH_COMMIT_LOCK: SpinLock<EpochCommitState> = SpinLock::new(EpochCommitState::new());
 
-/// Indicateur rapide (atomique) qu'un commit est en cours.
+/// Fast (atomic) indicator that a commit is in progress.
 ///
-/// Permet au GC de détecter un commit en cours SANS acquérir le lock
-/// (lecture seule, lecture-après-écriture sécurisée par le SpinLock).
+/// Allows GC to detect an ongoing commit WITHOUT acquiring the lock
+/// (read-only, read-after-write synchronized by the SpinLock).
 static COMMIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// Nombre de tentatives d'acquisition du lock refusées (contention monitoring).
+/// Number of rejected lock acquisition attempts (contention monitoring).
 static LOCK_CONTENTION_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // =============================================================================
-// API publique du lock
+// Public lock API
 // =============================================================================
 
-/// Tente d'acquérir le lock de commit.
+/// Attempts to acquire the commit lock.
 ///
-/// Retourne `Ok(guard)` si le lock est disponible, `Err(CommitInProgress)` sinon.
+/// Returns `Ok(guard)` if the lock is available, `Err(CommitInProgress)` otherwise.
 ///
-/// # Utilisation
+/// # Usage
 /// ```rust
 /// let mut guard = try_acquire_commit_lock()?;
-/// guard.commit_seq += 1; // Début du commit.
-/// // ... 3 phases du commit ...
+/// guard.commit_seq += 1; // Start of commit.
+/// // ... 3 commit phases ...
 /// guard.record_commit(CommitHistoryEntry { ... });
-/// // drop(guard) libère le lock automatiquement.
+/// // drop(guard) releases the lock automatically.
 /// ```
 ///
-/// # RÈGLE DEAD-01 : NE PAS appeler depuis le GC thread.
+/// # RULE DEAD-01: DO NOT call from the GC thread.
 pub fn try_acquire_commit_lock() -> ExofsResult<SpinLockGuard<'static, EpochCommitState>> {
-    // Vérification rapide sans contention avant le try_lock.
+    // Fast contention-free check before try_lock.
     if COMMIT_IN_PROGRESS.load(Ordering::Acquire) {
         LOCK_CONTENTION_COUNT.fetch_add(1, Ordering::Relaxed);
         return Err(ExofsError::CommitInProgress);
     }
-    // Acquisition bloquante (SpinLock).
+    // Blocking acquisition (SpinLock).
     let guard = EPOCH_COMMIT_LOCK.lock();
     COMMIT_IN_PROGRESS.store(true, Ordering::Release);
     Ok(guard)
 }
 
-/// Marque la fin d'un commit (à appeler après drop du guard).
+/// Marks the end of a commit (to be called after dropping the guard).
 ///
-/// Remet COMMIT_IN_PROGRESS à false.
-/// Doit être appelé exactement une fois par `try_acquire_commit_lock()` réussi.
+/// Resets COMMIT_IN_PROGRESS to false.
+/// Must be called exactly once per successful `try_acquire_commit_lock()`.
 pub fn release_commit_lock() {
     COMMIT_IN_PROGRESS.store(false, Ordering::Release);
 }
@@ -247,50 +247,50 @@ impl Drop for CommitActiveGuard {
     }
 }
 
-/// Vrai si un commit est actuellement en cours.
+/// True if a commit is currently in progress.
 ///
-/// Lecture sans lock — fiable pour le GC qui doit respecter DEAD-01.
+/// Lock-free read — safe for GC which must obey DEAD-01.
 #[inline]
 pub fn is_commit_in_progress() -> bool {
     COMMIT_IN_PROGRESS.load(Ordering::Acquire)
 }
 
-/// Nombre de tentatives d'acquisition du lock refusées (contention).
+/// Number of rejected lock acquisition attempts (contention).
 #[inline]
 pub fn lock_contention_count() -> u64 {
     LOCK_CONTENTION_COUNT.load(Ordering::Relaxed)
 }
 
 // =============================================================================
-// Snapshot d'état du lock (observabilité)
+// Lock state snapshot (observability)
 // =============================================================================
 
-/// Snapshot de l'état du lock de commit.
+/// Snapshot of the commit lock state.
 #[derive(Debug)]
 pub struct CommitLockSnapshot {
-    /// Vrai si un commit est en cours.
+    /// True if a commit is in progress.
     pub in_progress: bool,
-    /// Nombre total de commits réussis.
+    /// Total number of successful commits.
     pub total_commits: u64,
-    /// Nombre total d'aborts.
+    /// Total number of aborts.
     pub aborted_commits: u64,
-    /// Nombre de commits partiels (doit être 0).
+    /// Number of partial commits (must be 0).
     pub partial_commits: u64,
-    /// EpochId du dernier commit réussi.
+    /// EpochId of the last successful commit.
     pub last_epoch: EpochId,
-    /// Contention (acquisitions refusées).
+    /// Contention (rejected acquisitions).
     pub contention: u64,
 }
 
 impl CommitLockSnapshot {
-    /// Prend un instantané de l'état courant.
+    /// Takes a snapshot of the current state.
     pub fn take() -> Self {
         let in_progress = COMMIT_IN_PROGRESS.load(Ordering::Acquire);
         let contention = LOCK_CONTENTION_COUNT.load(Ordering::Relaxed);
-        // Lecture de l'état interne sans lock si non critique pour diagnostics.
-        // Note : en production, utiliser try_lock si cohérence stricte nécessaire.
+        // Lock-free read of internal state when non-critical for diagnostics.
+        // Note: in production, use try_lock if strict consistency is required.
         let (total_commits, aborted_commits, partial_commits, last_epoch) = {
-            (0u64, 0u64, 0u64, EpochId(0)) // Valeurs neutres sans acquérir le lock.
+            (0u64, 0u64, 0u64, EpochId(0)) // Neutral values without acquiring the lock.
         };
         CommitLockSnapshot {
             in_progress,

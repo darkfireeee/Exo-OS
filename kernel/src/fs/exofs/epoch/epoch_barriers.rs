@@ -1,12 +1,12 @@
 // kernel/src/fs/exofs/epoch/epoch_barriers.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Barrières NVMe — wrappeurs mockables pour les nvme_flush() du commit Epoch
+// NVMe barriers — mockable wrappers for Epoch commit nvme_flush() calls
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLE EPOCH-02 : INTERDIT d'omettre une barrière NVMe — reordering = corruption.
-// Les 3 barrières correspondent aux 3 phases du protocole de commit.
+// RULE EPOCH-02: FORBIDDEN to omit an NVMe barrier — reordering = corruption.
+// The 3 barriers correspond to the 3 phases of the commit protocol.
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,88 +15,88 @@ use spin::Mutex;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
 // =============================================================================
-// Type de la fonction de flush NVMe (injectée par le block layer au boot)
+// NVMe flush function type (injected by the block layer at boot)
 // =============================================================================
 
-/// Signature de la fonction de flush NVMe.
+/// Signature of the NVMe flush function.
 ///
-/// Injectée par le block layer au boot via `register_nvme_flush_fn()`.
-/// En l'absence d'enregistrement, le flush est un no-op (dangereux en prod).
-/// RÈGLE EPOCH-02 : omettre un flush = corruption certaine au prochain crash.
+/// Injected by the block layer at boot via `register_nvme_flush_fn()`.
+/// Without registration, flush is a no-op (dangerous in production).
+/// RULE EPOCH-02: omitting a flush = certain corruption on the next crash.
 type NvmeFlushFn = fn() -> ExofsResult<()>;
 
-/// Hook de flush enregistré.
+/// Registered flush hook.
 ///
-/// Initialisé à `default_flush_stub` (no-op + log) jusqu'à l'enregistrement.
+/// Initialized to `default_flush_stub` (no-op + counter) until registered.
 static FLUSH_HOOK: Mutex<NvmeFlushFn> = Mutex::new(default_flush_stub);
 static FLUSH_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// Stub par défaut : retourne immédiatement OK mais signale l'absence d'hook.
+/// Default stub: returns OK immediately while recording the missing hook.
 ///
-/// En production : si appelé, cela indique un boot incomplet (block layer
-/// non initialisé). Les écritures sont en mémoire volatile — pas de durabilité.
+/// In production: if called, this indicates an incomplete boot (block layer
+/// not initialized). Writes remain in volatile memory — no durability.
 fn default_flush_stub() -> ExofsResult<()> {
-    // Compteur d'appels non-hookés (diagnostics).
+    // Unhooked call counter (diagnostics).
     UNHOOK_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
-    // On retourne Ok() pour ne pas bloquer le boot, mais la durabilité
-    // n'est pas garantie. En prod, le WatchDog NVMe détectera l'absence
-    // de flush via SMART ou via les stats EPOCH_STATS.
+    // Return Ok() to avoid blocking boot, though durability is not
+    // guaranteed. In production, the NVMe WatchDog will detect the lack
+    // of flushes via SMART or via EPOCH_STATS.
     Ok(())
 }
 
-/// Nombre de flushes appelés sans hook enregistré (doit rester 0 en production).
+/// Number of flushes called without a registered hook (must stay 0 in production).
 static UNHOOK_FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // =============================================================================
-// Enregistrement du hook NVMe
+// NVMe hook registration
 // =============================================================================
 
-/// Enregistre la fonction de flush NVMe fournie par le block layer.
+/// Registers the NVMe flush function provided by the block layer.
 ///
-/// # Sécurité
-/// Doit être appelé une seule fois, pendant la phase d'init du block layer,
-/// AVANT le premier montage ExoFS. Les appels ultérieurs sont ignorés si
-/// le hook est déjà non-default (protection contre une double initialisation).
+/// # Safety
+/// Must be called once, during block layer initialization,
+/// BEFORE the first ExoFS mount. Subsequent calls are ignored if
+/// the hook is already non-default (protection against double initialization).
 ///
-/// # Paramètre
-/// `flush_fn` : fonction bloquante qui soumet un Flush FUA au périphérique
-///              NVMe sous-jacent et attend sa complétion.
+/// # Parameter
+/// `flush_fn`: blocking function that submits an FUA Flush to the underlying
+///             NVMe device and waits for completion.
 pub fn register_nvme_flush_fn(flush_fn: NvmeFlushFn) {
-    // Mis à jour sous verrou — si plusieurs appels concurrents, le dernier gagne.
-    // En pratique, appel uniquement depuis le thread d'init (single-path).
+    // Updated under lock — if concurrent calls occur, the last one wins.
+    // In practice, called only from the init thread (single-path).
     *FLUSH_HOOK.lock() = flush_fn;
     FLUSH_REGISTERED.store(true, Ordering::Release);
-    // Réinitialise le compteur de flushes non-hookés (on est maintenant hookés).
+    // Reset the unhooked flush counter (we are now hooked).
     UNHOOK_FLUSH_COUNT.store(0, Ordering::Relaxed);
 }
 
-/// Retourne vrai si un hook NVMe a été enregistré (différent du stub).
+/// Returns true if an NVMe hook has been registered (different from the stub).
 #[inline]
 pub fn is_nvme_flush_registered() -> bool {
     FLUSH_REGISTERED.load(Ordering::Acquire)
 }
 
 // =============================================================================
-// Compteurs diagnostics des barrières
+// Barrier diagnostic counters
 // =============================================================================
 
-/// Nombre de barrières émises par phase (indexé 0=data, 1=root, 2=record).
+/// Number of barriers issued per phase (indexed 0=data, 1=root, 2=record).
 static BARRIERS_ISSUED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Total de barrières ayant échoué par phase.
+/// Total number of failed barriers per phase.
 static BARRIERS_FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Temps cumulé (en cycles TSC) des 3 phases de barrier (pour la latence).
+/// Cumulative time (in TSC cycles) across the 3 barrier phases (for latency).
 static BARRIER_CYCLES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 // =============================================================================
-// Exécution effective du flush NVMe
+// Actual NVMe flush execution
 // =============================================================================
 
-/// Appelle le hook de flush NVMe enregistré.
+/// Calls the registered NVMe flush hook.
 ///
-/// Ce chemin critique doit rester inlined — éviter tout indirection
-/// non-nécessaire sur le hot path du commit.
+/// This critical path must remain inlined — avoid any unnecessary
+/// indirection on the commit hot path.
 #[inline(always)]
 fn nvme_flush_impl(phase_idx: usize) -> ExofsResult<()> {
     let flush: NvmeFlushFn = *FLUSH_HOOK.lock();
@@ -115,13 +115,13 @@ fn nvme_flush_impl(phase_idx: usize) -> ExofsResult<()> {
     result
 }
 
-/// Lit le TSC x86 pour la mesure de latence (ou 0 sur architectures non-x86).
+/// Reads the x86 TSC for latency measurement (or 0 on non-x86 architectures).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn read_tsc() -> u64 {
-    // SAFETY: instruction rdtsc disponible sur tous les x86_64 modernes.
-    // Aucune dépendance mémoire nécessaire ici (mesure de temps, pas de barrière).
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: rdtsc instruction is available on all modern x86_64 CPUs.
+    // No memory dependency needed here (time measurement, not a barrier).
+    // SAFETY: safety invariant verified by the caller's preconditions.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
@@ -132,77 +132,77 @@ fn read_tsc() -> u64 {
 }
 
 // =============================================================================
-// Les 3 barrières NVMe du protocole de commit (RÈGLE EPOCH-01)
+// The 3 NVMe barriers of the commit protocol (RULE EPOCH-01)
 // =============================================================================
 
-/// Barrière NVMe Phase 1 : après écriture des données payload (P-Blobs, L-Objs).
+/// NVMe Barrier Phase 1: after writing payload data (P-Blobs, L-Objs).
 ///
-/// Garantit que toutes les données de l'epoch sont persistées sur le média NVMe
-/// AVANT l'écriture de l'EpochRoot. Si cette barrière est omise, un crash après
-/// Phase 2 mais avant Phase 1 laisserait un EpochRoot pointant vers des données
-/// non persistées — corruption des données.
+/// Guarantees that all epoch data is persisted to NVMe media
+/// BEFORE writing the EpochRoot. If this barrier is omitted, a crash after
+/// Phase 2 but before Phase 1 would leave an EpochRoot pointing to unpersisted
+/// data — data corruption.
 ///
-/// # RÈGLE EPOCH-01 Phase 1 — INVIOLABLE
+/// # RULE EPOCH-01 Phase 1 — INVIOLABLE
 /// `write(payload)` → `nvme_barrier_after_data()` → Phase 2.
 #[inline]
 pub fn nvme_barrier_after_data() -> ExofsResult<()> {
     nvme_flush_impl(0).map_err(|_| ExofsError::NvmeFlushFailed)
 }
 
-/// Barrière NVMe Phase 2 : après écriture de l'EpochRoot.
+/// NVMe Barrier Phase 2: after writing the EpochRoot.
 ///
-/// Garantit que l'EpochRoot (liste des objets modifiés) est persisté AVANT
-/// l'EpochRecord dans le slot. Si omise, le slot pourrait pointer vers un
-/// EpochRoot invalide ou partiellement écrit.
+/// Guarantees that the EpochRoot (list of modified objects) is persisted BEFORE
+/// the EpochRecord in the slot. If omitted, the slot could point to an
+/// invalid or partially written EpochRoot.
 ///
-/// # RÈGLE EPOCH-01 Phase 2 — INVIOLABLE
+/// # RULE EPOCH-01 Phase 2 — INVIOLABLE
 /// `write(EpochRoot)` → `nvme_barrier_after_root()` → Phase 3.
 #[inline]
 pub fn nvme_barrier_after_root() -> ExofsResult<()> {
     nvme_flush_impl(1).map_err(|_| ExofsError::NvmeFlushFailed)
 }
 
-/// Barrière NVMe Phase 3 : après écriture de l'EpochRecord dans le slot.
+/// NVMe Barrier Phase 3: after writing the EpochRecord into the slot.
 ///
-/// Après cette barrière, l'Epoch est définitivement committé et visible au
-/// recovery. C'est le point de non-retour : si le système crash après cette
-/// barrière, le recovery retrouvera l'epoch.
+/// After this barrier, the Epoch is definitively committed and visible to
+/// recovery. This is the point of no return: if the system crashes after this
+/// barrier, recovery will find the epoch.
 ///
-/// # RÈGLE EPOCH-01 Phase 3 — INVIOLABLE
-/// `write(EpochRecord→slot)` → `nvme_barrier_after_record()` → commit terminé.
+/// # RULE EPOCH-01 Phase 3 — INVIOLABLE
+/// `write(EpochRecord→slot)` → `nvme_barrier_after_record()` → commit complete.
 #[inline]
 pub fn nvme_barrier_after_record() -> ExofsResult<()> {
     nvme_flush_impl(2).map_err(|_| ExofsError::NvmeFlushFailed)
 }
 
 // =============================================================================
-// Barrière de lecture (pour la cohérence du recovery)
+// Read barrier (for recovery consistency)
 // =============================================================================
 
-/// Barrière en lecture : garantit que les lectures suivantes voient les
-/// écritures précédentes persistées.
+/// Read barrier: guarantees that subsequent reads observe prior
+/// persisted writes.
 ///
-/// Utilisée lors du recovery avant de lire les slots pour s'assurer que
-/// les écritures préalables au crash sont bien visibles.
+/// Used during recovery before reading slots to ensure that
+/// writes prior to the crash are visible.
 #[inline]
 pub fn nvme_read_barrier() -> ExofsResult<()> {
-    // Sur NVMe, un flush FUA garantit aussi la cohérence en lecture.
-    // En l'absence d'un hook spécifique, utilise le même hook que le write flush.
+    // On NVMe, an FUA flush also guarantees read consistency.
+    // Without a dedicated hook, uses the same hook as the write flush.
     nvme_flush_impl(0).map_err(|_| ExofsError::NvmeFlushFailed)
 }
 
 // =============================================================================
-// Exécution du protocole 3 barrières (utilitaire de haut niveau)
+// 3-barrier protocol execution (high-level utility)
 // =============================================================================
 
-/// Résultat de l'exécution des 3 barrières.
+/// Result of executing the 3 barriers.
 #[derive(Debug)]
 pub struct ThreePhaseBarrierResult {
-    /// Vrai si toutes les barrières ont réussi.
+    /// True if all barriers succeeded.
     pub success: bool,
-    /// Phase où l'erreur s'est produite (1, 2, ou 3), 0 si OK.
+    /// Phase where the error occurred (1, 2, or 3), 0 if OK.
     pub failed_phase: u8,
-    /// Cycles TSC consommés par chaque phase.
+    /// TSC cycles consumed by each phase.
     pub phase_cycles: [u64; 3],
 }
 
@@ -223,10 +223,10 @@ impl ThreePhaseBarrierResult {
     }
 }
 
-/// Exécute les barrières après_data, après_root et après_record en séquence.
+/// Executes the after_data, after_root, and after_record barriers in sequence.
 ///
-/// Retourne `ThreePhaseBarrierResult` pour permettre le diagnostic en cas d'erreur.
-/// En production, chaque phase DOIT réussir — toute erreur arrête le commit.
+/// Returns `ThreePhaseBarrierResult` to allow diagnostics on error.
+/// In production, every phase MUST succeed — any error aborts the commit.
 pub fn execute_three_phase_barriers() -> ThreePhaseBarrierResult {
     let mut cycles = [0u64; 3];
 
@@ -255,26 +255,26 @@ pub fn execute_three_phase_barriers() -> ThreePhaseBarrierResult {
 }
 
 // =============================================================================
-// Diagnostics et statistiques des barrières
+// Barrier diagnostics and statistics
 // =============================================================================
 
-/// Snapshot des statistiques de toutes les barrières.
+/// Snapshot of statistics for all barriers.
 #[derive(Copy, Clone, Debug)]
 pub struct BarrierStats {
-    /// Nombre de barrières émises par phase [data, root, record].
+    /// Number of barriers issued per phase [data, root, record].
     pub issued: [u64; 3],
-    /// Nombre de barrières ayant échoué par phase.
+    /// Number of failed barriers per phase.
     pub failed: [u64; 3],
-    /// Cycles cumulés par phase.
+    /// Cumulative cycles per phase.
     pub total_cycles: [u64; 3],
-    /// Nombre de flushes sans hook enregistré.
+    /// Number of flushes without a registered hook.
     pub unhook_count: u64,
-    /// Vrai si un hook NVMe est actif.
+    /// True if an NVMe hook is active.
     pub hook_active: bool,
 }
 
 impl BarrierStats {
-    /// Retourne les cycles moyens par barrière pour une phase donnée (0..2).
+    /// Returns the average cycles per barrier for a given phase (0..2).
     pub fn avg_cycles_per_barrier(&self, phase: usize) -> u64 {
         if phase >= 3 || self.issued[phase] == 0 {
             return 0;
@@ -282,7 +282,7 @@ impl BarrierStats {
         self.total_cycles[phase] / self.issued[phase]
     }
 
-    /// Taux d'échec pour une phase (en millièmes de pourcent, 0..100000).
+    /// Failure rate for a phase (in parts per hundred thousand, 0..100000).
     pub fn failure_rate_ppm(&self, phase: usize) -> u64 {
         if phase >= 3 || self.issued[phase] == 0 {
             return 0;
@@ -307,7 +307,7 @@ impl fmt::Display for BarrierStats {
     }
 }
 
-/// Prend un instantané des statistiques de barrières.
+/// Takes a snapshot of barrier statistics.
 pub fn barrier_stats_snapshot() -> BarrierStats {
     BarrierStats {
         issued: [
@@ -330,7 +330,7 @@ pub fn barrier_stats_snapshot() -> BarrierStats {
     }
 }
 
-/// Retourne le nombre total de barrières émises (diagnostics globaux).
+/// Returns the total number of barriers issued (global diagnostics).
 pub fn total_barriers_issued() -> u64 {
     BARRIERS_ISSUED[0]
         .load(Ordering::Relaxed)
@@ -338,7 +338,7 @@ pub fn total_barriers_issued() -> u64 {
         .saturating_add(BARRIERS_ISSUED[2].load(Ordering::Relaxed))
 }
 
-/// Retourne le nombre total de barrières ayant échoué.
+/// Returns the total number of failed barriers.
 pub fn total_barriers_failed() -> u64 {
     BARRIERS_FAILED[0]
         .load(Ordering::Relaxed)
@@ -347,28 +347,28 @@ pub fn total_barriers_failed() -> u64 {
 }
 
 // =============================================================================
-// Santé du sous-système barrières
+// Barrier subsystem health
 // =============================================================================
 
-/// Niveau de santé des barrières NVMe.
+/// Health level of the NVMe barriers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BarrierHealth {
-    /// Tout est nominal.
+    /// Everything is nominal.
     Healthy,
-    /// Hook non enregistré — durabilité non garantie.
+    /// Hook not registered — durability not guaranteed.
     Degraded,
-    /// Taux d'échec élevé — problème matériel ou I/O.
+    /// High failure rate — hardware or I/O issue.
     Critical,
 }
 
-/// Évalue la santé du sous-système barrières.
+/// Evaluates the health of the barrier subsystem.
 pub fn barrier_health() -> BarrierHealth {
     if !is_nvme_flush_registered() {
         return BarrierHealth::Degraded;
     }
     let stats = barrier_stats_snapshot();
     for phase in 0..3 {
-        // Plus de 1 ppm d'échec = situation critique.
+        // More than 1 ppm failure rate = critical situation.
         if stats.failure_rate_ppm(phase) > 1 {
             return BarrierHealth::Critical;
         }
@@ -377,12 +377,12 @@ pub fn barrier_health() -> BarrierHealth {
 }
 
 // =============================================================================
-// Reset pour les tests
+// Reset for tests
 // =============================================================================
 
-/// Réinitialise tous les compteurs de barrières (utilisation tests uniquement).
+/// Resets all barrier counters (for tests only).
 ///
-/// En production : ne pas appeler (données de diagnostics critiques).
+/// In production: do not call (critical diagnostic data).
 #[cfg(test)]
 pub fn reset_barrier_stats() {
     for i in 0..3 {

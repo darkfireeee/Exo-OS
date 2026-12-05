@@ -1,19 +1,19 @@
 //! readdir.rs — SYS_EXOFS_READDIR (520)
 //!
-//! **FIX BUG-02** — getdents64 ExoFS.
+//! **FIX BUG-02** — ExoFS getdents64.
 //!
-//! ## Problème (BUG-02)
-//! SYS_EXOFS_READDIR était absent de la liste 500-518.
-//! Sans ce syscall, `ls`, `find`, `opendir()` sont impossibles.
+//! ## Problem (BUG-02)
+//! SYS_EXOFS_READDIR was missing from the 500-518 list.
+//! Without this syscall, `ls`, `find`, `opendir()` are impossible.
 //!
 //! ## Solution
-//! SYS_EXOFS_READDIR (520) liste le contenu d'un répertoire ExoFS via un fd.
-//! Retourne des entrées au format `linux_dirent64` pour compatibilité POSIX.
+//! SYS_EXOFS_READDIR (520) lists the contents of an ExoFS directory via an fd.
+//! Returns entries in `linux_dirent64` format for POSIX compatibility.
 //!
-//! RÈGLE 9  : copy_from_user() pour TOUT pointeur userspace entrant.
-//! RÈGLE 10 : buffer de sortie alloué sur le tas.
-//! SYS-01   : Valider buf_ptr avant write_user_buf.
-//! RECUR-01 : while, pas de for.
+//! RULE 9  : copy_from_user() for EVERY incoming userspace pointer.
+//! RULE 10 : output buffer allocated on the heap.
+//! SYS-01  : Validate buf_ptr before write_user_buf.
+//! RECUR-01: while, no for.
 
 use super::object_fd::OBJECT_TABLE;
 use super::object_store;
@@ -28,31 +28,31 @@ use crate::fs::exofs::path::path_index::PathIndex;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structures de sortie (linux_dirent64 — compatible POSIX)
+// Output structs (linux_dirent64 — POSIX compatible)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée de répertoire au format linux_dirent64.
+/// Directory entry in linux_dirent64 format.
 ///
-/// `#[repr(C)]` garantit le layout binaire stable attendu par glibc/musl.
-/// Le nom est variable : il suit immédiatement cette structure en mémoire.
+/// `#[repr(C)]` guarantees the stable binary layout expected by glibc/musl.
+/// The name is variable-length: it immediately follows this struct in memory.
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub struct LinuxDirent64 {
-    /// Numéro d'inode (ObjectId tronqué sur 64 bits pour compat POSIX).
+    /// Inode number (ObjectId truncated to 64 bits for POSIX compat).
     pub d_ino: u64,
-    /// Offset vers la prochaine entrée (ou 0 pour la dernière).
+    /// Offset to the next entry (or 0 for the last one).
     pub d_off: i64,
-    /// Taille de cette entrée (header + nom + padding).
+    /// Size of this entry (header + name + padding).
     pub d_reclen: u16,
-    /// Type de fichier : DT_REG=8, DT_DIR=4, DT_LNK=10, DT_UNKNOWN=0.
+    /// File type: DT_REG=8, DT_DIR=4, DT_LNK=10, DT_UNKNOWN=0.
     pub d_type: u8,
-    // Le nom suit immédiatement (null-terminated, longueur variable).
+    // The name immediately follows (null-terminated, variable length).
 }
 
 pub const HEADER_SIZE: usize = core::mem::size_of::<LinuxDirent64>();
 const _: () = assert!(HEADER_SIZE == 19);
 
-// Types d_type (compatibles linux)
+// d_type types (linux compatible)
 pub const DT_UNKNOWN: u8 = 0;
 pub const DT_FIFO: u8 = 1;
 pub const DT_CHR: u8 = 2;
@@ -63,33 +63,33 @@ pub const DT_LNK: u8 = 10;
 pub const DT_SOCK: u8 = 12;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Résultat d'une entrée listée par le backend ExoFS
+// Result of an entry listed by the ExoFS backend
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée de répertoire retournée par la couche ExoFS core.
+/// Directory entry returned by the ExoFS core layer.
 #[derive(Clone)]
 pub struct ExofsDirEntry {
-    /// ObjectId (32 octets) tronqué pour ino.
+    /// ObjectId (32 bytes) truncated for ino.
     pub ino: u64,
-    /// Type d'objet (fichier, dossier, lien).
+    /// Object type (file, directory, link).
     pub kind: u8,
-    /// Nom de l'entrée (UTF-8, sans null terminal ici).
+    /// Entry name (UTF-8, without trailing null here).
     pub name_vec: Vec<u8>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique interne readdir
+// Internal readdir logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Liste les entrées d'un répertoire ExoFS via son fd.
+/// Lists entries of an ExoFS directory via its fd.
 ///
-/// Charge le blob depuis le cache, le décode comme PathIndex, puis retourne
-/// jusqu'à `max_entries` entrées converties en ExofsDirEntry.
+/// Loads the blob from cache, decodes it as a PathIndex, then returns
+/// up to `max_entries` entries converted to ExofsDirEntry.
 fn list_dir_entries(fd: u32, max_entries: usize) -> ExofsResult<Vec<ExofsDirEntry>> {
-    // Récupérer le BlobId du répertoire depuis la table de fds
+    // Retrieve the directory's BlobId from the fd table
     let blob_id = OBJECT_TABLE.blob_id_of(fd)?;
     let data = load_directory_blob(&blob_id)?;
-    // Désérialiser en PathIndex
+    // Deserialize as PathIndex
     let idx = PathIndex::from_bytes(&data).map_err(|_| ExofsError::CorruptedStructure)?;
     let all_entries = idx.entries();
     let count = all_entries.len().min(max_entries);
@@ -97,7 +97,7 @@ fn list_dir_entries(fd: u32, max_entries: usize) -> ExofsResult<Vec<ExofsDirEntr
     result
         .try_reserve(count)
         .map_err(|_| ExofsError::NoMemory)?;
-    // RECUR-01 : while
+    // RECUR-01: while
     let mut i = 0usize;
     while i < count {
         let e = &all_entries[i];
@@ -111,7 +111,7 @@ fn list_dir_entries(fd: u32, max_entries: usize) -> ExofsResult<Vec<ExofsDirEntr
             name_vec.push(name_bytes[j]);
             j = j.saturating_add(1);
         }
-        // Tronquer l'ObjectId (32 bytes) en u64 pour d_ino.
+        // Truncate the ObjectId (32 bytes) to u64 for d_ino.
         let mut ino_bytes = [0u8; 8];
         ino_bytes.copy_from_slice(&e.oid.0[..8]);
         let ino = u64::from_le_bytes(ino_bytes);
@@ -144,12 +144,12 @@ fn load_directory_blob(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Serialisation vers linux_dirent64
+// Serialization to linux_dirent64
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Sérialise les entrées ExoFS en format linux_dirent64 dans un Vec<u8>.
+/// Serializes ExoFS entries into linux_dirent64 format in a Vec<u8>.
 ///
-/// RECUR-01 : while, pas de for.
+/// RECUR-01: while, no for.
 fn serialize_dirents(entries: &[ExofsDirEntry], buf_len: usize) -> ExofsResult<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve(buf_len.min(EXOFS_LIST_MAX))
@@ -158,13 +158,13 @@ fn serialize_dirents(entries: &[ExofsDirEntry], buf_len: usize) -> ExofsResult<V
     while i < entries.len() {
         let entry = &entries[i];
         let name_len = entry.name_vec.len().min(EXOFS_NAME_MAX);
-        // reclen = header + nom + null byte, aligné sur 8 bytes
+        // reclen = header + name + null byte, 8-byte aligned
         let raw_size = HEADER_SIZE.saturating_add(name_len).saturating_add(1);
         let reclen = (raw_size.saturating_add(7)) & !7usize;
         if out.len().saturating_add(reclen) > buf_len {
             break;
         }
-        // Écrire le header
+        // Write header
         let hdr = LinuxDirent64 {
             d_ino: entry.ino,
             d_off: (i.saturating_add(1)) as i64,
@@ -178,7 +178,7 @@ fn serialize_dirents(entries: &[ExofsDirEntry], buf_len: usize) -> ExofsResult<V
             out.push(hdr_bytes[j]);
             j = j.saturating_add(1);
         }
-        // Écrire le nom
+        // Write name
         let mut k = 0usize;
         while k < name_len {
             out.push(entry.name_vec[k]);
@@ -186,7 +186,7 @@ fn serialize_dirents(entries: &[ExofsDirEntry], buf_len: usize) -> ExofsResult<V
         }
         // Null byte
         out.push(0u8);
-        // Padding pour alignement
+        // Padding for alignment
         let padding = reclen
             .saturating_sub(HEADER_SIZE)
             .saturating_sub(name_len)
@@ -205,14 +205,14 @@ fn serialize_dirents(entries: &[ExofsDirEntry], buf_len: usize) -> ExofsResult<V
 // Handler syscall (SYS_EXOFS_READDIR = 520)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Handler de SYS_EXOFS_READDIR (520).
+/// Handler for SYS_EXOFS_READDIR (520).
 ///
-/// Signature : `(fd: u64, buf_ptr: u64, buf_len: u64) → octets remplis ou errno`
+/// Signature: `(fd: u64, buf_ptr: u64, buf_len: u64) -> filled bytes or errno`
 ///
-/// Utilisé par `sys_getdents64()` dans handlers/fs_posix.rs.
+/// Used by `sys_getdents64()` in handlers/fs_posix.rs.
 ///
-/// SYS-01 : buf_ptr validé avant copy_to_user.
-/// SYS-05 : buf_len=0 → EINVAL, buf_len>EXOFS_LIST_MAX → tronqué.
+/// SYS-01: buf_ptr validated before copy_to_user.
+/// SYS-05: buf_len=0 -> EINVAL, buf_len>EXOFS_LIST_MAX -> truncated.
 pub fn sys_exofs_readdir(
     fd: u64,
     buf_ptr: u64,
@@ -221,29 +221,29 @@ pub fn sys_exofs_readdir(
     _a5: u64,
     cap_rights: u64,
 ) -> i64 {
-    // SYS-05 : valider longueur AVANT toute opération
+    // SYS-05: validate length BEFORE any operation
     if buf_len == 0 {
         return EINVAL;
     }
-    // SYS-01 : valider le pointeur de destination
+    // SYS-01: validate the destination pointer
     if let Err(e) = validate_user_ptr(buf_ptr, core::mem::align_of::<LinuxDirent64>()) {
         return e;
     }
-    // Valider le fd
+    // Validate fd
     let fd32 = match validate_fd(fd) {
         Ok(f) => f,
         Err(e) => return e,
     };
 
-    // FIX-SEC-T0.4 : faux verify_cap conditionnel retiré (bypassable avec cap_rights=0) ;
-    // listing de répertoire, gaté en TIER 1 (politique default-deny).
+    // FIX-SEC-T0.4: fake conditional verify_cap removed (bypassable with cap_rights=0);
+    // directory listing, gated in TIER 1 (default-deny policy).
     let _ = cap_rights;
 
-    // Calculer le nombre max d'entrées (borné par EXOFS_LIST_MAX)
+    // Compute max number of entries (bounded by EXOFS_LIST_MAX)
     let buf_limit = (buf_len as usize).min(EXOFS_LIST_MAX);
-    let max_entries = buf_limit / (HEADER_SIZE.saturating_add(2)); // estimation minimale
+    let max_entries = buf_limit / (HEADER_SIZE.saturating_add(2)); // minimum estimate
     let max_entries = if max_entries == 0 { 1 } else { max_entries };
-    // Lister les entrées du répertoire
+    // List directory entries
     let entries = match list_dir_entries(fd32, max_entries) {
         Ok(e) => e,
         Err(e) => return exofs_err_to_errno(e),
@@ -251,7 +251,7 @@ pub fn sys_exofs_readdir(
     if entries.is_empty() {
         return 0;
     }
-    // Sérialiser en format linux_dirent64
+    // Serialize in linux_dirent64 format
     let serialized = match serialize_dirents(&entries, buf_limit) {
         Ok(s) => s,
         Err(e) => return exofs_err_to_errno(e),
@@ -260,7 +260,7 @@ pub fn sys_exofs_readdir(
     if bytes_written == 0 {
         return 0;
     }
-    // SYS-01 : copy_to_user (write_user_buf valide buf_ptr en interne)
+    // SYS-01: copy_to_user (write_user_buf validates buf_ptr internally)
     match write_user_buf(buf_ptr, &serialized) {
         Ok(_) => bytes_written as i64,
         Err(e) => e,

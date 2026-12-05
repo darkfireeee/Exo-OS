@@ -1,12 +1,12 @@
-//! path_resolve.rs — SYS_EXOFS_PATH_RESOLVE (500) — résolution de chemin ExoFS.
+//! path_resolve.rs — SYS_EXOFS_PATH_RESOLVE (500) — ExoFS path resolution.
 //!
-//! Convertit un chemin UTF-8 userspace en BlobId (32 octets) et ObjectId (32
-//! octets) en parcourant l'arbre de noms ExoFS.
+//! Converts a userspace UTF-8 path into a BlobId (32 bytes) and ObjectId (32
+//! bytes) by traversing the ExoFS name tree.
 //!
-//! RÈGLE 9  : copy_from_user() pour tout pointeur userspace.
-//! RÈGLE 10 : buffer chemin sur le tas.
-//! RECUR-01 : résolution de chemin itérative (while), pas de récursion.
-//! ARITH-02 : saturating_*/wrapping_* pour tous les calculs d'index.
+//! RULE 9  : copy_from_user() for every userspace pointer.
+//! RULE 10 : path buffer on the heap.
+//! RECUR-01: iterative path resolution (while), no recursion.
+//! ARITH-02: saturating_*/wrapping_* for all index calculations.
 
 use super::validation::{
     exofs_err_to_errno, read_user_path_heap, write_user_struct, EFAULT, ERANGE, EXOFS_NAME_MAX,
@@ -19,32 +19,32 @@ use crate::fs::exofs::path::path_index::PATH_INDEX_MAGIC;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structure de résultat renvoyée vers userspace
+// Result struct returned to userspace
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat de résolution renvoyé vers userspace via le pointeur `out_ptr`.
+/// Resolution result returned to userspace via `out_ptr`.
 ///
-/// `#[repr(C)]` garantit un layout binaire stable.
+/// `#[repr(C)]` guarantees a stable binary layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PathResolveResult {
-    /// BlobId (32 octets) du blob de données principal.
+    /// BlobId (32 bytes) of the primary data blob.
     pub blob_id: [u8; 32],
-    /// ObjectId (32 octets) de l'objet logique.
+    /// ObjectId (32 bytes) of the logical object.
     pub object_id: [u8; 32],
-    /// Type d'objet : 0=fichier, 1=répertoire, 2=lien, 3=snapshot.
+    /// Object type: 0=file, 1=directory, 2=link, 3=snapshot.
     pub object_kind: u8,
-    /// Padding pour alignement 8.
+    /// Padding for 8-byte alignment.
     pub _pad: [u8; 7],
-    /// Taille en octets du contenu (0 pour répertoires).
+    /// Content size in bytes (0 for directories).
     pub size_bytes: u64,
-    /// Epoch de dernière modification.
+    /// Last modification epoch.
     pub epoch_id: u64,
-    /// Nombre de liens durs.
+    /// Hard link count.
     pub link_count: u32,
-    /// Flags de l'objet.
+    /// Object flags.
     pub flags: u32,
-    /// Réservé pour extensions ABI futures.
+    /// Reserved for future ABI extensions.
     pub _reserved: [u8; 8],
 }
 
@@ -71,22 +71,22 @@ impl PathResolveResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Résolution de chemin (logique interne)
+// Path resolution (internal logic)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Drapeaux de résolution.
+/// Resolution flags.
 pub mod resolve_flags {
-    /// Suivre les liens symboliques (défaut).
+    /// Follow symbolic links (default).
     pub const FOLLOW_SYMLINKS: u32 = 0x0001;
-    /// Ne pas traverser les points de montage.
+    /// Do not cross mount points.
     pub const NO_XDEV: u32 = 0x0002;
-    /// Créer le chemin s'il n'existe pas.
+    /// Create the path if it does not exist.
     pub const CREATE_IF_ABSENT: u32 = 0x0004;
-    /// Résolution en lecture seule — ne mettre à jour ni atime ni mtime.
+    /// Read-only resolution — do not update atime or mtime.
     pub const READ_ONLY: u32 = 0x0008;
 }
 
-/// Composants d'un chemin décomposé.
+/// Components of a parsed path.
 struct PathComponents<'a> {
     parts: [&'a [u8]; 64],
     count: usize,
@@ -94,8 +94,8 @@ struct PathComponents<'a> {
 }
 
 impl<'a> PathComponents<'a> {
-    /// Décompose `path` en composants séparés par `/`.
-    /// RECUR-01 : while uniquement.
+    /// Splits `path` into `/`-separated components.
+    /// RECUR-01: while only.
     fn parse(path: &'a [u8]) -> ExofsResult<Self> {
         if path.is_empty() {
             return Err(ExofsError::InvalidPathComponent);
@@ -108,7 +108,7 @@ impl<'a> PathComponents<'a> {
         let len = path.len();
 
         while start < len {
-            // Sauter les slashes consécutifs.
+            // Skip consecutive slashes.
             while start < len && path[start] == b'/' {
                 start = start.wrapping_add(1);
             }
@@ -145,11 +145,11 @@ impl<'a> PathComponents<'a> {
     }
 }
 
-/// Résout un chemin en BlobId via un hash déterministe des composants.
+/// Resolves a path to a BlobId via a deterministic hash of its components.
 ///
-/// Logique : BlobId = Blake3(chemin canonique normalisé en bytes).
-/// En production, cette fonction interroge l'arbre de noms ExoFS.
-/// Ici elle produit un BlobId cohérent à partir du chemin.
+/// Logic: BlobId = Blake3(normalized canonical path in bytes).
+/// In production, this function queries the ExoFS name tree.
+/// Here it produces a consistent BlobId from the path.
 pub(crate) fn resolve_path_to_blob(
     path_bytes: &[u8],
     flags: u32,
@@ -159,10 +159,10 @@ pub(crate) fn resolve_path_to_blob(
         return Err(ExofsError::InvalidPathComponent);
     }
 
-    // Construction du chemin canonique normalisé (sans double-slash).
-    // RECUR-01 : while. RÈGLE 10 : le buffer de chemin reste sur le tas; cette
-    // fonction est aussi appelée depuis execve(), donc la pile noyau ne doit pas
-    // porter PATH_MAX à chaque résolution.
+    // Build the normalized canonical path (without double slashes).
+    // RECUR-01: while. RULE 10: the path buffer stays on the heap; this
+    // function is also called from execve(), so the kernel stack must not
+    // carry PATH_MAX on every resolution.
     let mut canonical: Vec<u8> = Vec::new();
     canonical
         .try_reserve(EXOFS_PATH_MAX)
@@ -175,7 +175,7 @@ pub(crate) fn resolve_path_to_blob(
     let mut ci = 0usize;
     while ci < comps.count {
         let part = comps.parts[ci];
-        // Vérification: composant `..` — on ne remonte pas (sécurité).
+        // Check: `..` component — do not traverse upward (security).
         if part == b".." {
             return Err(ExofsError::InvalidPathComponent);
         }
@@ -183,7 +183,7 @@ pub(crate) fn resolve_path_to_blob(
         if canonical.len().saturating_add(plen).saturating_add(1) >= EXOFS_PATH_MAX {
             return Err(ExofsError::PathTooLong);
         }
-        // Copier le composant (RECUR-01 : while).
+        // Copy the component (RECUR-01: while).
         let mut pi = 0usize;
         while pi < plen {
             canonical.push(part[pi]);
@@ -195,7 +195,7 @@ pub(crate) fn resolve_path_to_blob(
         ci = ci.wrapping_add(1);
     }
 
-    // BlobId = Blake3(chemin canonique) — utilise l'implémentation kernel.
+    // BlobId = Blake3(canonical path) — uses the kernel implementation.
     let blob_id = BlobId::from_bytes_blake3(&canonical);
     let object_id = object_id_from_blob_id(&blob_id);
     let bid_bytes = blob_id.as_bytes();
@@ -204,8 +204,8 @@ pub(crate) fn resolve_path_to_blob(
     let entry = super::object_fd::OBJECT_TABLE.entry_for_blob(&blob_id);
     let exists = cached_len.is_some() || persisted_len.is_some() || entry.is_some();
     if !exists && flags & resolve_flags::CREATE_IF_ABSENT == 0 {
-        // Le resolve reste déterministe pour les chemins inconnus, mais expose
-        // link_count=0 au lieu d'inventer une métadonnée de fichier existant.
+        // Resolve remains deterministic for unknown paths, but exposes
+        // link_count=0 instead of fabricating existing file metadata.
     }
     let size_bytes = cached_len
         .or(persisted_len)
@@ -245,12 +245,12 @@ pub(crate) fn resolve_path_to_blob(
 // Handler syscall SYS_EXOFS_PATH_RESOLVE (500)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_path_resolve(path_ptr, path_len, flags, out_ptr, _, _) → 0 ou errno`
+/// `exofs_path_resolve(path_ptr, path_len, flags, out_ptr, _, _) -> 0 or errno`
 ///
-/// - `path_ptr` : pointeur userspace vers la chaîne chemin (UTF-8, NUL-terminée).
-/// - `path_len` : longueur maximale à lire (hint, borné à PATH_MAX).
-/// - `flags`    : drapeaux de résolution (`resolve_flags::*`).
-/// - `out_ptr`  : pointeur userspace vers `PathResolveResult` (104 octets).
+/// - `path_ptr` : userspace pointer to the path string (UTF-8, NUL-terminated).
+/// - `path_len` : maximum length to read (hint, bounded by PATH_MAX).
+/// - `flags`    : resolution flags (`resolve_flags::*`).
+/// - `out_ptr`  : userspace pointer to `PathResolveResult` (104 bytes).
 pub fn sys_exofs_path_resolve(
     path_ptr: u64,
     path_len: u64,
@@ -259,7 +259,7 @@ pub fn sys_exofs_path_resolve(
     _a5: u64,
     cap_rights: u64,
 ) -> i64 {
-    // 1. Valider les arguments.
+    // 1. Validate arguments.
     if path_ptr == 0 {
         return EFAULT;
     }
@@ -270,23 +270,23 @@ pub fn sys_exofs_path_resolve(
         return ERANGE;
     }
 
-    // 2. Lire le chemin depuis userspace (heap, RÈGLE 10).
+    // 2. Read the path from userspace (heap, RULE 10).
     let mut path_buf: Vec<u8> = Vec::new();
     let path_len_actual = match read_user_path_heap(path_ptr, &mut path_buf) {
         Ok(l) => l,
         Err(e) => return e,
     };
 
-    // FIX-SEC-T0.4 : faux verify_cap retiré ; résolution de chemin, gatée en TIER 1.
+    // FIX-SEC-T0.4: fake verify_cap removed; path resolution, gated in TIER 1.
     let _ = cap_rights;
 
-    // 3. Résoudre le chemin.
+    // 3. Resolve the path.
     let result = match resolve_path_to_blob(&path_buf[..path_len_actual], flags as u32) {
         Ok(r) => r,
         Err(e) => return exofs_err_to_errno(e),
     };
 
-    // 4. Écrire le résultat vers userspace.
+    // 4. Write the result to userspace.
     match write_user_struct(out_ptr, &result) {
         Ok(()) => 0,
         Err(e) => e,
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn test_resolve_simple_path() {
         let r = resolve_path_to_blob(b"/data/myfile", 0).test_unwrap();
-        // BlobId non-nul.
+        // Non-null BlobId.
         let all_zero = r.blob_id.iter().all(|&b| b == 0);
         assert!(!all_zero);
     }
@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn test_name_too_long_rejected() {
-        // Composant de 256 octets → PathTooLong.
+        // 256-byte component -> PathTooLong.
         let long_component = [b'a'; 256];
         let mut path: Vec<u8> = Vec::new();
         path.try_reserve(260).test_unwrap();
@@ -416,12 +416,12 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires
+// Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie qu'un composant de chemin n'utilise que des caractères valides.
-/// Sont rejetés : caractères de contrôle (< 0x20), `\0`, `\\`.
-/// RECUR-01 : while.
+/// Checks that a path component uses only valid characters.
+/// Rejected: control characters (< 0x20), `\0`, `\\`.
+/// RECUR-01: while.
 pub fn validate_path_component(comp: &[u8]) -> bool {
     if comp.is_empty() || comp.len() > EXOFS_NAME_MAX {
         return false;
@@ -437,8 +437,8 @@ pub fn validate_path_component(comp: &[u8]) -> bool {
     true
 }
 
-/// Retourne la longueur sans le NUL terminal d'une tranche de bytes.
-/// RECUR-01 : while.
+/// Returns the length without the trailing NUL of a byte slice.
+/// RECUR-01: while.
 pub fn cstrlen(bytes: &[u8]) -> usize {
     let mut i = 0usize;
     while i < bytes.len() {
@@ -450,8 +450,8 @@ pub fn cstrlen(bytes: &[u8]) -> usize {
     i
 }
 
-/// Compare deux chemins octets-par-octets — résistance aux timing attacks
-/// inutile ici mais cohérence avec le reste du code.
+/// Compares two paths byte-by-byte — timing-attack resistance
+/// unnecessary here, kept for consistency with the rest of the code.
 pub fn paths_equal(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -465,14 +465,14 @@ pub fn paths_equal(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
-/// Extrait le nom de fichier (dernier composant) d'un chemin.
-/// Retourne un slice vide si le chemin se termine par `/`.
+/// Extracts the filename (last component) from a path.
+/// Returns an empty slice if the path ends with `/`.
 pub fn path_basename(path: &[u8]) -> &[u8] {
     let len = path.len();
     if len == 0 {
         return b"";
     }
-    // Trouver le dernier `/`.
+    // Find the last `/`.
     let mut i = len.wrapping_sub(1);
     loop {
         if path[i] == b'/' {
@@ -487,7 +487,7 @@ pub fn path_basename(path: &[u8]) -> &[u8] {
     path
 }
 
-/// Extrait le répertoire parent (tout sauf le dernier composant).
+/// Extracts the parent directory (everything except the last component).
 pub fn path_dirname(path: &[u8]) -> &[u8] {
     let len = path.len();
     if len == 0 {

@@ -142,7 +142,7 @@ pub fn map_stack_pages<A: FrameAllocatorForWalk>(
     Ok(frames)
 }
 
-/// Alloue et mappe `n_pages` pages utilisateur anonymes ZEROED (`USER_DATA`) de taille arbitraire.
+/// Allocates and maps `n_pages` arbitrary-sized ZEROED anonymous user pages (`USER_DATA`).
 pub fn map_anon_pages<A: FrameAllocatorForWalk>(
     builder: &mut PageTableBuilder<A>,
     _alloc: &A,

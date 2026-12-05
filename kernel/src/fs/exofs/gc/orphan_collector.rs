@@ -1,27 +1,27 @@
 // kernel/src/fs/exofs/gc/orphan_collector.rs
 //
 // ==============================================================================
-// Collecteur d'Objets et Blobs Orphelins ExoFS
+// ExoFS Orphan Objects and Blobs Collector
 // Ring 0 . no_std . Exo-OS
 //
-// Ce module identifie les objets et blobs qui ne sont plus accessibles
-// depuis aucune EpochRoot valide (slots A/B/C).
+// This module identifies objects and blobs that are no longer reachable
+// from any valid EpochRoot (slots A/B/C).
 //
-// Algorithm :
-//   1. Parcourir les objets connus dans REFERENCE_TRACKER
-//   2. Marquer comme atteignables tous les objets presents dans au moins
-//      un EpochRoot valide (reachable set = epoch_scanner snapshot)
-//   3. Les objets non marques = orphelins
-//   4. Resoudre leurs BlobIds via REFERENCE_TRACKER
-//   5. Envoyer les blobs orphelins en suppression differee
+// Algorithm:
+//   1. Traverse known objects in REFERENCE_TRACKER
+//   2. Mark as reachable all objects present in at least one valid
+//      EpochRoot (reachable set = epoch_scanner snapshot)
+//   3. Unmarked objects = orphans
+//   4. Resolve their BlobIds via REFERENCE_TRACKER
+//   5. Send orphaned blobs to deferred deletion
 //
-// Conformite :
-//   GC-01 : suppression differee (via BLOB_REFCOUNT)
-//   GC-07 : jamais supprimer un blob EPOCH_PINNED
-//   RECUR-01 : traversee iterative BFS
-//   OOM-02 : try_reserve avant push
+// Compliance:
+//   GC-01 : deferred deletion (via BLOB_REFCOUNT)
+//   GC-07 : never delete an EPOCH_PINNED blob
+//   RECUR-01 : iterative BFS traversal
+//   OOM-02 : try_reserve before push
 //   ARITH-02 : saturating_*
-//   DAG-01 : pas d'import de ipc/, process/, arch/
+//   DAG-01 : no imports from ipc/, process/, arch/
 // ==============================================================================
 
 use alloc::collections::BTreeSet;
@@ -38,37 +38,37 @@ use crate::fs::exofs::gc::reference_tracker::REFERENCE_TRACKER;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Nombre maximum d'orphelins traites par passe.
+/// Maximum number of orphans processed per pass.
 pub const MAX_ORPHANS_PER_PASS: usize = 65536;
 
-/// Taille d'un batch de traitement d'orphelins.
+/// Batch size for orphan processing.
 pub const ORPHAN_BATCH_SIZE: usize = 256;
 
 // ==============================================================================
-// OrphanResult — résultat de la collecte d'orphelins
+// OrphanResult — orphan collection result
 // ==============================================================================
 
-/// Résultat d'une passe de collecte d'orphelins.
+/// Result of an orphan collection pass.
 #[derive(Debug, Default, Clone)]
 pub struct OrphanResult {
-    /// Objets totaux analyses.
+    /// Total objects analyzed.
     pub objects_analyzed: u64,
-    /// Objets atteignables depuis les EpochRoots.
+    /// Objects reachable from EpochRoots.
     pub objects_reachable: u64,
-    /// Objets orphelins detectes.
+    /// Orphaned objects detected.
     pub objects_orphaned: u64,
-    /// Blobs orphelins detectes.
+    /// Orphaned blobs detected.
     pub blobs_orphaned: u64,
-    /// Blobs envoyes en suppression differee.
+    /// Blobs sent to deferred deletion.
     pub blobs_deferred: u64,
-    /// Blobs sautes car EPOCH_PINNED (GC-07).
+    /// Blobs skipped because EPOCH_PINNED (GC-07).
     pub pinned_skipped: u64,
-    /// Octets liberes (differes).
+    /// Bytes freed (deferred).
     pub bytes_deferred: u64,
-    /// Erreurs de file pleine.
+    /// Queue-full errors.
     pub deferred_full_errs: u64,
     /// Phase complete.
     pub phase_complete: bool,
@@ -100,10 +100,10 @@ struct OrphanCollectorInner {
 }
 
 // ==============================================================================
-// OrphanCollector — facade thread-safe
+// OrphanCollector — thread-safe facade
 // ==============================================================================
 
-/// Collecteur d'objets et blobs orphelins.
+/// Collector of orphaned objects and blobs.
 pub struct OrphanCollector {
     inner: SpinLock<OrphanCollectorInner>,
 }
@@ -128,44 +128,44 @@ impl OrphanCollector {
         }
     }
 
-    // ── Phase principale ─────────────────────────────────────────────────────
+    // ── Main phase ───────────────────────────────────────────────────────────
 
-    /// Collecte les objets et blobs orphelins en utilisant le snapshot
-    /// de scan des EpochRoots comme ensemble de racines atteignables.
+    /// Collects orphaned objects and blobs using the EpochRoots scan
+    /// snapshot as the set of reachable roots.
     ///
     /// # Arguments
-    /// - `scan_snapshot` : le snapshot produit par EpochScanner::scan()
-    /// - `current_epoch` : epoch courante pour la file differee
+    /// - `scan_snapshot`: the snapshot produced by EpochScanner::scan()
+    /// - `current_epoch`: current epoch for the deferred queue
     pub fn collect_orphans(
         &self,
         scan_snapshot: &EpochScanSnapshot,
         current_epoch: EpochId,
     ) -> ExofsResult<OrphanResult> {
-        // Ensemble des ObjectIds atteignables depuis les EpochRoots.
+        // Set of ObjectIds reachable from EpochRoots.
         let reachable: BTreeSet<ObjectId> = scan_snapshot
             .live_objects()
             .map(|ro| ro.object_id)
             .collect();
 
-        // Ensemble des ObjectIds supprimes.
+        // Set of deleted ObjectIds.
         let deleted: &BTreeSet<ObjectId> = &scan_snapshot.deleted_set;
 
-        // Tous les objets connus dans le reference tracker.
+        // All objects known in the reference tracker.
         let all_objects: Vec<ObjectId> = REFERENCE_TRACKER.all_objects();
 
         let mut result = OrphanResult::default();
         result.objects_analyzed = all_objects.len() as u64;
         result.objects_reachable = reachable.len() as u64;
 
-        // T17-002 : Si aucune racine n'est atteignable alors que le tracker contient
-        // des objets vivants, le snapshot est incomplet ou les racines ne sont pas prêtes.
-        // Interrompre la passe pour éviter la suppression erronée de toutes les données vivantes.
+        // T17-002: If no roots are reachable while the tracker contains
+        // live objects, the snapshot is incomplete or roots are not ready.
+        // Abort the pass to prevent erroneous deletion of all live data.
         if reachable.is_empty() && !all_objects.is_empty() {
             return Ok(result);
         }
 
-        // Identifier les orphelins : non atteignable et non dans deleted
-        // (les deleted sont traites par le sweeper).
+        // Identify orphans: unreachable and not in deleted
+        // (deleted objects are handled by the sweeper).
         let mut orphan_blobs: BTreeSet<BlobId> = BTreeSet::new();
 
         for &oid in &all_objects {
@@ -173,16 +173,16 @@ impl OrphanCollector {
                 continue;
             }
 
-            // Cet objet est orphelin.
+            // This object is orphaned.
             result.objects_orphaned = result.objects_orphaned.saturating_add(1);
 
-            // Resoudre ses blobs.
+            // Resolve its blobs.
             let blobs = REFERENCE_TRACKER.get_obj_refs(&oid);
             for &bid in &blobs {
                 orphan_blobs.insert(bid);
             }
 
-            // Aussi les blobs atteignables via cet objet (sous-blobs).
+            // Also blobs reachable via this object (sub-blobs).
             if let Ok(reachable_blobs) = REFERENCE_TRACKER.all_reachable_blobs(&oid) {
                 for bid in reachable_blobs {
                     orphan_blobs.insert(bid);
@@ -192,7 +192,7 @@ impl OrphanCollector {
 
         result.blobs_orphaned = orphan_blobs.len() as u64;
 
-        // Traiter les blobs orphelins par batches.
+        // Process orphaned blobs in batches.
         let orphan_vec: Vec<BlobId> = orphan_blobs.into_iter().collect();
         let mut processed = 0usize;
 
@@ -211,14 +211,14 @@ impl OrphanCollector {
 
                 let (create_epoch, phys_size) = BLOB_REFCOUNT.get_epoch_and_size(&blob_id);
 
-                // GC-07 : ne pas supprimer si epoch pinnee.
+                // GC-07: do not delete if epoch is pinned.
                 if is_epoch_pinned(create_epoch) {
                     result.pinned_skipped = result.pinned_skipped.saturating_add(1);
                     processed = processed.saturating_add(1);
                     continue;
                 }
 
-                // Decrementer et differer via BLOB_REFCOUNT (GC-01).
+                // Decrement and defer via BLOB_REFCOUNT (GC-01).
                 match BLOB_REFCOUNT.dec(&blob_id, current_epoch) {
                     Ok(deferred) => {
                         if deferred.0 == 0 {
@@ -240,16 +240,16 @@ impl OrphanCollector {
 
         result.phase_complete = processed < MAX_ORPHANS_PER_PASS;
 
-        // Mise a jour des metriques.
+        // Update metrics.
         GC_METRICS.add_blobs_collected(result.blobs_deferred);
         GC_METRICS.add_bytes_freed(result.bytes_deferred);
         GC_METRICS.add_orphans_collected(result.objects_orphaned);
         GC_METRICS.add_pinned_skipped(result.pinned_skipped);
 
-        // Enregistrement dans l'etat GC.
+        // Record in GC state.
         GC_STATE.record_orphans(result.objects_orphaned);
 
-        // Stats internes.
+        // Internal stats.
         {
             let mut g = self.inner.lock();
             g.pass_count = g.pass_count.saturating_add(1);
@@ -269,11 +269,11 @@ impl OrphanCollector {
         Ok(result)
     }
 
-    // ── Collecte des blobs orphelins seuls ───────────────────────────────────
+    // ── Orphaned blobs-only collection ───────────────────────────────────────
 
-    /// Identifie les BlobIds non referencies par aucun objet ni sous-blob connu.
+    /// Identifies BlobIds not referenced by any known object or sub-blob.
     ///
-    /// Utile pour nettoyer les blobs qui ont ete desattaches de tous leurs objets.
+    /// Useful for cleaning up blobs detached from all their objects.
     pub fn find_unreferenced_blobs(&self, current_epoch: EpochId) -> ExofsResult<u64> {
         let all_blobs: Vec<BlobId> = REFERENCE_TRACKER.all_blobs();
         let mut freed: u64 = 0;
@@ -301,7 +301,7 @@ impl OrphanCollector {
         Ok(freed)
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
     pub fn total_result(&self) -> OrphanResult {
         self.inner.lock().total_result.clone()
@@ -319,10 +319,10 @@ impl OrphanCollector {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Collecteur d'orphelins GC global.
+/// Global GC orphan collector.
 pub static ORPHAN_COLLECTOR: OrphanCollector = OrphanCollector::new();
 
 // ==============================================================================
@@ -388,8 +388,8 @@ mod tests {
     #[test]
     fn test_reset_stats() {
         let collector = OrphanCollector::new();
-        // On ne peut pas vraiment incrementer les stats en test unitaire sans
-        // REFERENCE_TRACKER global initialisé, donc on verifie juste le reset.
+        // Cannot really increment stats in a unit test without an initialized
+        // global REFERENCE_TRACKER, so we just verify reset.
         collector.reset_stats();
         assert_eq!(collector.pass_count(), 0);
     }

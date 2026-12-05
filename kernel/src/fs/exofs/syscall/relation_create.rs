@@ -1,8 +1,8 @@
 //! relation_create.rs — SYS_EXOFS_RELATION_CREATE (512)
 //!
-//! Crée une relation (arc orienté) entre deux objets ExoFS.
-//! Les relations sont stockées dans un blob de registre dédié.
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! Creates a relation (directed edge) between two ExoFS objects.
+//! Relations are stored in a dedicated registry blob.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::validation::{
     copy_kernel_bytes_to_struct, exofs_err_to_errno, kernel_struct_to_bytes, write_user_struct,
@@ -14,7 +14,7 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const RELATION_MAGIC: u32 = 0x52454C41; // "RELA"
@@ -22,7 +22,7 @@ pub const RELATION_MAX: usize = 128;
 pub const RELATION_NAME_MAX: usize = 64;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Types de relation
+// Relation types
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod rel_kind {
@@ -43,10 +43,10 @@ pub mod rel_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structures
+// Structs
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Un arc dans le graphe des relations.
+/// An edge in the relation graph.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Relation {
@@ -143,14 +143,14 @@ impl Relation {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stockage : blob registre de relations
-// Format : magic(4) + count(4) + [Relation]*count
+// Storage: relation registry blob
+// Format: magic(4) + count(4) + [Relation]*count
 // ─────────────────────────────────────────────────────────────────────────────
 
 const REL_HDR: usize = 8;
 const REL_ENTRY: usize = core::mem::size_of::<Relation>();
 
-/// Clé du registre de relations pour une source.
+/// Key of the relation registry for a source.
 fn rel_registry_id(source: &[u8; 32]) -> BlobId {
     let mut buf = [0u8; 34];
     let mut i = 0usize;
@@ -163,8 +163,8 @@ fn rel_registry_id(source: &[u8; 32]) -> BlobId {
     BlobId::from_bytes_blake3(&buf)
 }
 
-/// Charge les relations depuis le cache.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Loads relations from the cache.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn load_relations(reg_id: BlobId) -> ExofsResult<Vec<Relation>> {
     let data = match BLOB_CACHE.get(&reg_id) {
         Some(d) => d,
@@ -193,8 +193,8 @@ fn load_relations(reg_id: BlobId) -> ExofsResult<Vec<Relation>> {
     Ok(rels)
 }
 
-/// Sauvegarde les relations dans le cache.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Saves relations into the cache.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn save_relations(reg_id: BlobId, rels: &[Relation]) -> ExofsResult<()> {
     let total = REL_HDR.saturating_add(rels.len().saturating_mul(REL_ENTRY));
     let mut buf: Vec<u8> = Vec::new();
@@ -225,10 +225,10 @@ fn save_relations(reg_id: BlobId, rels: &[Relation]) -> ExofsResult<()> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Opérations principales
+// Main operations
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Crée une relation entre source et target.
+/// Creates a relation between source and target.
 pub fn create_relation(
     src: &[u8; 32],
     tgt: &[u8; 32],
@@ -291,7 +291,7 @@ const _: () = assert!(
     "RelationCreateArgs ABI size changed — verifier syscall relation_create"
 );
 
-/// `exofs_relation_create(args_ptr, out_ptr, _, _, _, _) → 0 ou errno`
+/// `exofs_relation_create(args_ptr, out_ptr, _, _, _, _) -> 0 or errno`
 pub fn sys_exofs_relation_create(
     args_ptr: u64,
     out_ptr: u64,
@@ -303,7 +303,7 @@ pub fn sys_exofs_relation_create(
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args =
         match unsafe { super::validation::copy_struct_from_user::<RelationCreateArgs>(args_ptr) } {
             Ok(a) => a,
@@ -313,7 +313,7 @@ pub fn sys_exofs_relation_create(
     if args.name_ptr != 0 && args.name_len > 0 {
         let nl = (args.name_len as usize).min(RELATION_NAME_MAX);
         name_buf.try_reserve(nl).unwrap_or(());
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         unsafe {
             let src = args.name_ptr as *const u8;
             let mut i = 0usize;
@@ -323,7 +323,7 @@ pub fn sys_exofs_relation_create(
             }
         }
     }
-    // FIX-SEC-T0.4 : faux verify_cap retiré ; relation par chemin, gatée en TIER 1.
+    // FIX-SEC-T0.4: fake verify_cap removed; relation by path, gated in TIER 1.
     let _ = cap_rights;
     let rel = match create_relation(
         &args.source_id,
@@ -344,10 +344,10 @@ pub fn sys_exofs_relation_create(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne le nombre de relations sortantes d'un objet.
+/// Returns the number of outgoing relations of an object.
 pub fn relation_count(source: &[u8; 32]) -> usize {
     let reg_id = rel_registry_id(source);
     load_relations(reg_id).map(|v| v.len()).unwrap_or(0)
@@ -437,11 +437,11 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Gestion avancée : suppression et vérification
+// Advanced management: deletion and verification
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Supprime une relation entre source et target par kind.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Deletes a relation between source and target by kind.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn delete_relation(src: &[u8; 32], tgt: &[u8; 32], kind: u8) -> ExofsResult<()> {
     let reg_id = rel_registry_id(src);
     let rels = load_relations(reg_id)?;
@@ -459,7 +459,7 @@ pub fn delete_relation(src: &[u8; 32], tgt: &[u8; 32], kind: u8) -> ExofsResult<
     save_relations(reg_id, &new_rels)
 }
 
-/// Retourne `true` si une relation exacte existe.
+/// Returns `true` if an exact relation exists.
 pub fn relation_exists(src: &[u8; 32], tgt: &[u8; 32], kind: u8) -> bool {
     let reg_id = rel_registry_id(src);
     let rels = match load_relations(reg_id) {
@@ -476,15 +476,15 @@ pub fn relation_exists(src: &[u8; 32], tgt: &[u8; 32], kind: u8) -> bool {
     false
 }
 
-/// Supprime toutes les relations sortantes d'un objet.
+/// Deletes all outgoing relations of an object.
 pub fn clear_relations(src: &[u8; 32]) -> ExofsResult<()> {
     let reg_id = rel_registry_id(src);
     BLOB_CACHE.invalidate(&reg_id);
     Ok(())
 }
 
-/// Sérialise une liste de `Relation` en octets.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Serializes a list of `Relation`s into bytes.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn encode_relations(rels: &[Relation]) -> ExofsResult<Vec<u8>> {
     let total = rels.len().saturating_mul(REL_ENTRY);
     let mut buf: Vec<u8> = Vec::new();

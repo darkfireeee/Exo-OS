@@ -1,9 +1,9 @@
-//! ContentHash — calcul et registre d'empreintes de contenu (no_std).
+//! ContentHash — content fingerprint computation and registry (no_std).
 //!
-//! RÈGLE 11 : le BlobId d'un objet = Blake3(données AVANT compression/chiffrement).
-//! Le ContentHash est identique au BlobId pour les données brutes.
+//! RULE 11: the BlobId of an object = Blake3(data BEFORE compression/encryption).
+//! ContentHash is identical to BlobId for raw data.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::chunk_fingerprint::{blake3_hash, fnv1a64, xxhash64};
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
@@ -12,37 +12,37 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Capacité maximale du cache interne de hashes.
+/// Maximum capacity of the internal hash cache.
 pub const CONTENT_HASH_CACHE_CAPACITY: usize = 8192;
-/// Seuil de données à partir duquel on utilise un double hash.
+/// Data size threshold above which a double hash is used.
 pub const DOUBLE_HASH_THRESHOLD: usize = 4096;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Algorithme de hachage de contenu
+// Content hashing algorithm
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Algorithme de hachage de contenu sélectionné.
+/// Selected content hashing algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum HashAlgorithm {
-    /// Blake3 seul (cryptographique, 256 bits).
+    /// Blake3 only (cryptographic, 256 bits).
     Blake3 = 0,
-    /// XxHash64 (rapide, non-cryptographique).
+    /// XxHash64 (fast, non-cryptographic).
     XxHash64 = 1,
-    /// Double : FNV-1a (rapide) + Blake3 (validation).
+    /// Double: FNV-1a (fast) + Blake3 (validation).
     Double = 2,
 }
 
 impl HashAlgorithm {
-    /// Retourne `true` si l'algorithme est adapté à la déduplication sécurisée.
+    /// Returns `true` if the algorithm is suitable for secure deduplication.
     pub fn is_secure(self) -> bool {
         !matches!(self, Self::XxHash64)
     }
 
-    /// Nom lisible.
+    /// Readable name.
     pub fn name(self) -> &'static str {
         match self {
             Self::Blake3 => "blake3",
@@ -56,21 +56,21 @@ impl HashAlgorithm {
 // ContentHashResult
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat du calcul d'empreinte de contenu.
+/// Result of content fingerprint computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentHashResult {
-    /// Empreinte Blake3 (256 bits).
+    /// Blake3 fingerprint (256 bits).
     pub blake3: [u8; 32],
-    /// Hash rapide XxHash64.
+    /// Fast XxHash64 hash.
     pub xxhash: u64,
-    /// Hash FNV-1a 64 bits.
+    /// 64-bit FNV-1a hash.
     pub fnv: u64,
-    /// Algorithme utilisé pour le calcul.
+    /// Algorithm used for computation.
     pub algorithm: HashAlgorithm,
 }
 
 impl ContentHashResult {
-    /// Calcule les deux empreintes depuis des données brutes.
+    /// Computes both fingerprints from raw data.
     pub fn compute(data: &[u8]) -> Self {
         let blake3 = blake3_hash(data);
         let xxhash = xxhash64(data, 0);
@@ -88,19 +88,19 @@ impl ContentHashResult {
         }
     }
 
-    /// Retourne le BlobId correspondant (RÈGLE 11).
+    /// Returns the corresponding BlobId (RULE 11).
     pub fn blob_id(&self) -> BlobId {
         BlobId::from_raw(self.blake3)
     }
 
-    /// Retourne `true` si le fast_hash correspond (filtrage préliminaire rapide).
+    /// Returns `true` if the fast_hash matches (fast preliminary filtering).
     pub fn fast_hash_matches(&self, other: &Self) -> bool {
         self.xxhash == other.xxhash && self.fnv == other.fnv
     }
 
-    /// Comparaison à temps constant sur le blake3.
+    /// Constant-time comparison on blake3.
     ///
-    /// ARITH-02 : XOR accumulé.
+    /// ARITH-02: accumulated XOR.
     pub fn constant_time_eq(&self, other: &Self) -> bool {
         let mut d: u8 = 0;
         for (a, b) in self.blake3.iter().zip(other.blake3.iter()) {
@@ -109,7 +109,7 @@ impl ContentHashResult {
         d == 0
     }
 
-    /// Retourne les 8 premiers octets du blake3 comme u64 (index de shard).
+    /// Returns the first 8 bytes of blake3 as u64 (shard index).
     pub fn shard_key(&self) -> u64 {
         let mut b = [0u8; 8];
         b.copy_from_slice(&self.blake3[..8]);
@@ -118,7 +118,7 @@ impl ContentHashResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HashCacheEntry — entrée du cache
+// HashCacheEntry — cache entry
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -130,14 +130,14 @@ struct HashCacheEntry {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ContentHash — registre global (spinlock-free via UnsafeCell)
+// ContentHash — global registry (spinlock-protected via UnsafeCell)
 // ─────────────────────────────────────────────────────────────────────────────
 
 use core::cell::UnsafeCell;
 
-/// Registre global de hashes de contenu.
+/// Global content hash registry.
 ///
-/// Thread-safe via spinlock AtomicU64.
+/// Thread-safe via AtomicU64 spinlock.
 pub struct ContentHash {
     cache: UnsafeCell<BTreeMap<[u8; 32], HashCacheEntry>>,
     lock: AtomicU64,
@@ -152,7 +152,7 @@ unsafe impl Sync for ContentHash {}
 unsafe impl Send for ContentHash {}
 
 impl ContentHash {
-    /// Constructeur `const` pour static.
+    /// `const` constructor for static.
     pub const fn new_const() -> Self {
         Self {
             cache: UnsafeCell::new(BTreeMap::new()),
@@ -180,13 +180,13 @@ impl ContentHash {
         self.lock.store(0, Ordering::Release);
     }
 
-    /// Calcule ou retrouve l'empreinte d'un bloc de données.
+    /// Computes or retrieves the fingerprint of a data block.
     ///
-    /// OOM-02 : éviction si cache plein avant insertion.
+    /// OOM-02: evicts if cache is full before insertion.
     pub fn hash_data(&self, data: &[u8]) -> ExofsResult<ContentHashResult> {
         let result = ContentHashResult::compute(data);
         self.acquire();
-        // SAFETY: accès exclusif sous spinlock.
+        // SAFETY: exclusive access under spinlock.
         let cache = unsafe { &mut *self.cache.get() };
         if let Some(entry) = cache.get_mut(&result.blake3) {
             entry.accesses = entry.accesses.saturating_add(1);
@@ -196,7 +196,7 @@ impl ContentHash {
             return Ok(r);
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
-        // Éviction LRU simplifiée (supprime la première entrée).
+        // Simplified LRU eviction (removes the first entry).
         if cache.len() >= CONTENT_HASH_CACHE_CAPACITY {
             if let Some(&oldest) = cache.keys().next() {
                 cache.remove(&oldest);
@@ -218,46 +218,46 @@ impl ContentHash {
         Ok(result)
     }
 
-    /// Calcule le BlobId d'un blob (RÈGLE 11).
+    /// Computes the BlobId of a blob (RULE 11).
     pub fn compute_blob_id(&self, data: &[u8]) -> ExofsResult<BlobId> {
         Ok(self.hash_data(data)?.blob_id())
     }
 
-    /// Recherche par blake3 sans recalcul.
+    /// Looks up by blake3 without recomputing.
     pub fn lookup_by_blake3(&self, blake3: &[u8; 32]) -> Option<ContentHashResult> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
         let cache = unsafe { &*self.cache.get() };
         let r = cache.get(blake3).map(|e| e.result);
         self.release();
         r
     }
 
-    /// Vérifie si un blob avec ce blake3 est déjà connu.
+    /// Checks whether a blob with this blake3 is already known.
     pub fn is_known(&self, blake3: &[u8; 32]) -> bool {
         self.lookup_by_blake3(blake3).is_some()
     }
 
-    /// Supprime une entrée du cache.
+    /// Removes an entry from the cache.
     pub fn evict(&self, blake3: &[u8; 32]) {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
         let cache = unsafe { &mut *self.cache.get() };
         cache.remove(blake3);
         self.release();
         self.evictions.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Vide entièrement le cache.
+    /// Completely clears the cache.
     pub fn clear(&self) {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
         let cache = unsafe { &mut *self.cache.get() };
         cache.clear();
         self.release();
     }
 
-    // Compteurs.
+    // Counters.
     pub fn computation_count(&self) -> u64 {
         self.computations.load(Ordering::Relaxed)
     }
@@ -274,16 +274,16 @@ impl ContentHash {
         self.total_bytes.load(Ordering::Relaxed)
     }
 
-    /// Taille actuelle du cache.
+    /// Current cache size.
     pub fn cache_len(&self) -> usize {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
         let l = unsafe { (*self.cache.get()).len() };
         self.release();
         l
     }
 
-    /// Taux de hit (0..=100).
+    /// Hit rate (0..=100).
     pub fn hit_rate_pct(&self) -> u64 {
         let hits = self.cache_hit_count();
         let misses = self.cache_miss_count();
@@ -295,10 +295,10 @@ impl ContentHash {
         }
     }
 
-    /// Vérifie l'intégrité d'un bloc en recalculant son empreinte.
+    /// Verifies block integrity by recomputing its fingerprint.
     pub fn verify_integrity(&self, data: &[u8], expected_blake3: &[u8; 32]) -> bool {
         let computed = blake3_hash(data);
-        // Comparaison à temps constant.
+        // Constant-time comparison.
         let mut diff: u8 = 0;
         for (a, b) in computed.iter().zip(expected_blake3.iter()) {
             diff |= a ^ b;
@@ -306,9 +306,9 @@ impl ContentHash {
         diff == 0
     }
 
-    /// Calcule les empreintes pour un batch de blocs.
+    /// Computes fingerprints for a batch of blocks.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn hash_batch(&self, items: &[&[u8]]) -> ExofsResult<Vec<ContentHashResult>> {
         let mut out: Vec<ContentHashResult> = Vec::new();
         out.try_reserve(items.len())
@@ -319,10 +319,10 @@ impl ContentHash {
         Ok(out)
     }
 
-    /// Détecte les doublons dans un batch (retourne les indices des doublons).
+    /// Detects duplicates in a batch (returns duplicate index pairs).
     ///
-    /// OOM-02 : try_reserve.
-    /// RECUR-01 : O(n²) itératif.
+    /// OOM-02: try_reserve.
+    /// RECUR-01: iterative O(n²).
     pub fn find_duplicates_in_batch(&self, items: &[&[u8]]) -> ExofsResult<Vec<(usize, usize)>> {
         let hashes = self.hash_batch(items)?;
         let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -341,14 +341,14 @@ impl ContentHash {
     }
 }
 
-/// Instance globale.
+/// Global instance.
 pub static CONTENT_HASH: ContentHash = ContentHash::new_const();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HashSummary
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résumé des statistiques du registre.
+/// Registry statistics summary.
 #[derive(Debug, Clone, Copy)]
 pub struct HashSummary {
     pub computations: u64,
@@ -361,7 +361,7 @@ pub struct HashSummary {
 }
 
 impl ContentHash {
-    /// Produit un résumé statistique.
+    /// Produces a statistical summary.
     pub fn summary(&self) -> HashSummary {
         HashSummary {
             computations: self.computation_count(),

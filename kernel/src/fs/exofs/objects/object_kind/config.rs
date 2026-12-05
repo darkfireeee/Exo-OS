@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_kind/config.rs
-// ConfigStore — paires clé/valeur pour les objets de configuration ExoFS.
+// ConfigStore — key/value pairs for ExoFS configuration objects.
 //
-// Règles :
+// Rules:
 //   ONDISK-01 : ConfigEntryDisk #[repr(C, packed)]
-//   OOM-02    : try_reserve avant chaque push
-//   ARITH-02  : checked_add / saturating_* partout
-//   RECUR-01  : itératif seulement
+//   OOM-02    : try_reserve before every push
+//   ARITH-02  : checked_add / saturating_* everywhere
+//   RECUR-01  : iterative only
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -14,51 +14,51 @@ use core::mem;
 
 use crate::fs::exofs::core::{blake3_hash, EpochId, ExofsError, ExofsResult, ObjectId};
 
-// ── Constantes ──────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────────
 
-/// Taille maximale d'un objet Config (64 Kio).
+/// Maximum size of a Config object (64 KiB).
 pub const CONFIG_MAX_SIZE: usize = 64 * 1024;
 
-/// Longueur maximale d'une clé de configuration.
+/// Maximum length of a configuration key.
 pub const CONFIG_KEY_LEN: usize = 64;
 
-/// Longueur maximale d'une valeur de configuration.
+/// Maximum length of a configuration value.
 pub const CONFIG_VALUE_LEN: usize = 256;
 
-/// Nombre maximal d'entrées dans un ConfigStore inline.
+/// Maximum number of entries in an inline ConfigStore.
 pub const CONFIG_MAX_ENTRIES: usize = 128;
 
-/// Magic d'un ConfigStoreDisk.
+/// Magic of a ConfigStoreDisk.
 pub const CONFIG_STORE_MAGIC: u32 = 0xC0_F1_6E_00;
 
-/// Version du format ConfigStoreDisk.
+/// Format version of ConfigStoreDisk.
 pub const CONFIG_STORE_VERSION: u8 = 1;
 
-/// Magic d'une entrée de configuration valide.
+/// Magic of a valid configuration entry.
 pub const CONFIG_ENTRY_MAGIC: u16 = 0xCEA1;
 
-// ── Flags d'entrée ─────────────────────────────────────────────────────────────
+// ── Entry flags ────────────────────────────────────────────────────────────────
 
-pub const CONFIG_ENTRY_FLAG_REQUIRED: u8 = 1 << 0; // Entrée obligatoire
-pub const CONFIG_ENTRY_FLAG_READONLY: u8 = 1 << 1; // Ne peut pas être écrasée
-pub const CONFIG_ENTRY_FLAG_DELETED: u8 = 1 << 2; // Marquée supprimée (tombstone)
-pub const CONFIG_ENTRY_FLAG_SECRET: u8 = 1 << 3; // Valeur opaque (chiffrée)
+pub const CONFIG_ENTRY_FLAG_REQUIRED: u8 = 1 << 0; // Required entry
+pub const CONFIG_ENTRY_FLAG_READONLY: u8 = 1 << 1; // Cannot be overwritten
+pub const CONFIG_ENTRY_FLAG_DELETED: u8 = 1 << 2; // Marked deleted (tombstone)
+pub const CONFIG_ENTRY_FLAG_SECRET: u8 = 1 << 3; // Opaque value (encrypted)
 
 // ── ConfigEntryDisk ─────────────────────────────────────────────────────────────
 
-/// Représentation on-disk d'une entrée clé/valeur (352 octets).
+/// On-disk representation of a key/value entry (360 bytes).
 ///
-/// Layout :
+/// Layout:
 /// ```text
 ///   0..  1  magic         u16
 ///   2..  3  flags         u8 + _pad u8
 ///   4       key_len       u8
-///   5       val_len_hi    u8   (octet de poids fort de val_len)
+///   5       val_len_hi    u8   (high byte of val_len)
 ///   6       val_len_lo    u8
 ///   7       _pad          u8
 ///   8.. 71  key           [u8;64]
 ///  72..327  value         [u8;256]
-/// 328..359  checksum      [u8;32]  (Blake3 des 328 premiers octets)
+/// 328..359  checksum      [u8;32]  (Blake3 of the first 328 bytes)
 /// ```
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
@@ -83,7 +83,7 @@ const _: () = assert!(
 impl ConfigEntryDisk {
     pub fn compute_checksum(&self) -> [u8; 32] {
         let raw: &[u8; 360] =
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer derived from a slice whose length was verified.
             unsafe { &*(self as *const ConfigEntryDisk as *const [u8; 360]) };
         blake3_hash(&raw[..328])
     }
@@ -116,15 +116,15 @@ impl fmt::Debug for ConfigEntryDisk {
     }
 }
 
-// ── ConfigEntry in-memory ──────────────────────────────────────────────────────
+// ── In-memory ConfigEntry ──────────────────────────────────────────────────────
 
-/// Entrée clé/valeur in-memory d'un objet Config.
+/// In-memory key/value entry of a Config object.
 #[derive(Clone)]
 pub struct ConfigEntry {
-    /// Clé ASCII (longueur variée ≤ CONFIG_KEY_LEN).
+    /// ASCII key (variable length ≤ CONFIG_KEY_LEN).
     pub key: [u8; CONFIG_KEY_LEN],
     pub key_len: u8,
-    /// Valeur (longueur variée ≤ CONFIG_VALUE_LEN).
+    /// Value (variable length ≤ CONFIG_VALUE_LEN).
     pub value: [u8; CONFIG_VALUE_LEN],
     pub val_len: u16,
     /// Flags (CONFIG_ENTRY_FLAG_*).
@@ -132,9 +132,9 @@ pub struct ConfigEntry {
 }
 
 impl ConfigEntry {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
-    /// Crée une entrée vide.
+    /// Creates an empty entry.
     pub fn empty() -> Self {
         Self {
             key: [0u8; CONFIG_KEY_LEN],
@@ -145,7 +145,7 @@ impl ConfigEntry {
         }
     }
 
-    /// Crée une entrée depuis des slices.
+    /// Creates an entry from slices.
     pub fn from_slices(key: &[u8], value: &[u8]) -> ExofsResult<Self> {
         if key.is_empty() || key.len() > CONFIG_KEY_LEN {
             return Err(ExofsError::InvalidArgument);
@@ -161,7 +161,7 @@ impl ConfigEntry {
         Ok(entry)
     }
 
-    /// Reconstruit depuis on-disk (HDR-03 : d.verify() en premier).
+    /// Reconstructs from on-disk (HDR-03: d.verify() first).
     pub fn from_disk(d: &ConfigEntryDisk) -> ExofsResult<Self> {
         d.verify()?;
         let val_len = (({ d.val_len_hi } as u16) << 8) | { d.val_len_lo } as u16;
@@ -177,7 +177,7 @@ impl ConfigEntry {
         })
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
     pub fn to_disk(&self) -> ConfigEntryDisk {
         let mut d = ConfigEntryDisk {
@@ -196,26 +196,26 @@ impl ConfigEntry {
         d
     }
 
-    // ── Requêtes ───────────────────────────────────────────────────────────────
+    // ── Queries ────────────────────────────────────────────────────────────────
 
-    /// Retourne la clé comme slice.
+    /// Returns the key as a slice.
     #[inline]
     pub fn key_bytes(&self) -> &[u8] {
         &self.key[..self.key_len as usize]
     }
 
-    /// Retourne la valeur comme slice.
+    /// Returns the value as a slice.
     #[inline]
     pub fn value_bytes(&self) -> &[u8] {
         &self.value[..self.val_len as usize]
     }
 
-    /// Vrai si la clé correspond (comparaison en temps constant).
+    /// True if the key matches (constant-time comparison).
     pub fn key_matches(&self, k: &[u8]) -> bool {
         if k.len() != self.key_len as usize {
             return false;
         }
-        // Comparaison en temps constant : pas de early exit.
+        // Constant-time comparison: no early exit.
         let mut diff = 0u8;
         for (a, b) in self.key[..k.len()].iter().zip(k.iter()) {
             diff |= a ^ b;
@@ -223,13 +223,13 @@ impl ConfigEntry {
         diff == 0
     }
 
-    /// Vrai si l'entrée est marquée supprimée.
+    /// True if the entry is marked deleted.
     #[inline]
     pub fn is_deleted(&self) -> bool {
         self.flags & CONFIG_ENTRY_FLAG_DELETED != 0
     }
 
-    /// Vrai si l'entrée est en lecture seule.
+    /// True if the entry is read-only.
     #[inline]
     pub fn is_readonly(&self) -> bool {
         self.flags & CONFIG_ENTRY_FLAG_READONLY != 0
@@ -238,7 +238,7 @@ impl ConfigEntry {
 
 impl fmt::Display for ConfigEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SEC-04 : ne pas loguer les valeurs marquées SECRET.
+        // SEC-04: do not log values marked SECRET.
         if self.flags & CONFIG_ENTRY_FLAG_SECRET != 0 {
             write!(
                 f,
@@ -264,22 +264,22 @@ impl fmt::Debug for ConfigEntry {
 
 // ── ConfigStore ────────────────────────────────────────────────────────────────
 
-/// Magasin de configuration exo-FS in-memory.
+/// In-memory ExoFS configuration store.
 ///
-/// Garde un vecteur trié par clé pour la recherche binaire (RECUR-01 : itératif).
+/// Keeps a key-sorted vector for binary search (RECUR-01: iterative).
 pub struct ConfigStore {
-    /// Objet propriétaire.
+    /// Owning object.
     pub object_id: ObjectId,
-    /// Epoch de dernière modification.
+    /// Last modification epoch.
     pub epoch_modify: EpochId,
-    /// Entrées, triées par clé.
+    /// Entries, sorted by key.
     entries: Vec<ConfigEntry>,
-    /// Version (incrémentée à chaque modification).
+    /// Version (incremented on each modification).
     pub version: u64,
 }
 
 impl ConfigStore {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
     pub fn new(object_id: ObjectId, epoch: EpochId) -> Self {
         Self {
@@ -292,7 +292,7 @@ impl ConfigStore {
 
     // ── CRUD ───────────────────────────────────────────────────────────────────
 
-    /// Insère ou met à jour une entrée (OOM-02 : try_reserve).
+    /// Inserts or updates an entry (OOM-02: try_reserve).
     pub fn set(&mut self, key: &[u8], value: &[u8], now: EpochId) -> ExofsResult<()> {
         if key.is_empty() || key.len() > CONFIG_KEY_LEN {
             return Err(ExofsError::InvalidArgument);
@@ -300,7 +300,7 @@ impl ConfigStore {
         if value.len() > CONFIG_VALUE_LEN {
             return Err(ExofsError::Overflow);
         }
-        // Mise à jour si existe (prioritaire : ne consomme pas de nouveau slot).
+        // Update if it exists (priority: does not consume a new slot).
         for entry in self.entries.iter_mut() {
             if entry.key_matches(key) && !entry.is_deleted() {
                 if entry.is_readonly() {
@@ -315,7 +315,7 @@ impl ConfigStore {
             }
         }
         if self.entries.len() >= CONFIG_MAX_ENTRIES {
-            // Cherche d'abord un tombstone à réutiliser.
+            // Look for a tombstone to reuse first.
             let tombstone = self.entries.iter_mut().find(|e| e.is_deleted());
             if let Some(slot) = tombstone {
                 let new = ConfigEntry::from_slices(key, value)?;
@@ -337,7 +337,7 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Retourne la valeur associée à `key`, ou `None`.
+    /// Returns the value associated with `key`, or `None`.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         for entry in self.entries.iter() {
             if entry.key_matches(key) && !entry.is_deleted() {
@@ -347,7 +347,7 @@ impl ConfigStore {
         None
     }
 
-    /// Supprime l'entrée associée à `key` (tombstone).
+    /// Deletes the entry associated with `key` (tombstone).
     pub fn remove(&mut self, key: &[u8], now: EpochId) -> ExofsResult<()> {
         for entry in self.entries.iter_mut() {
             if entry.key_matches(key) && !entry.is_deleted() {
@@ -363,7 +363,7 @@ impl ConfigStore {
         Err(ExofsError::NotFound)
     }
 
-    /// Liste toutes les clés actives.
+    /// Lists all active keys.
     pub fn list_keys(&self) -> Vec<&[u8]> {
         let mut keys = Vec::new();
         for entry in self.entries.iter() {
@@ -375,19 +375,19 @@ impl ConfigStore {
         keys
     }
 
-    /// Nombre d'entrées actives.
+    /// Number of active entries.
     pub fn len(&self) -> usize {
         self.entries.iter().filter(|e| !e.is_deleted()).count()
     }
 
-    /// Vrai si le store est vide.
+    /// True if the store is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
-    /// Sérialise toutes les entrées non-supprimées.
+    /// Serializes all non-deleted entries.
     pub fn to_disk_vec(&self) -> ExofsResult<Vec<ConfigEntryDisk>> {
         let active: Vec<&ConfigEntry> = self.entries.iter().filter(|e| !e.is_deleted()).collect();
         let mut out = Vec::new();
@@ -399,7 +399,7 @@ impl ConfigStore {
         Ok(out)
     }
 
-    /// Reconstruit depuis une slice d'entrées on-disk (RECUR-01 : itératif).
+    /// Reconstructs from a slice of on-disk entries (RECUR-01: iterative).
     pub fn from_disk_slice(
         entries: &[ConfigEntryDisk],
         object_id: ObjectId,
@@ -420,9 +420,9 @@ impl ConfigStore {
         Ok(store)
     }
 
-    // ── Validation de schéma ───────────────────────────────────────────────────
+    // ── Schema validation ──────────────────────────────────────────────────────
 
-    /// Valide que toutes les entrées obligatoires (`required_keys`) sont présentes.
+    /// Validates that all required entries (`required_keys`) are present.
     pub fn validate_schema(&self, required_keys: &[&[u8]]) -> ExofsResult<()> {
         for &key in required_keys.iter() {
             if self.get(key).is_none() {
@@ -432,7 +432,7 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Valide la cohérence interne (clés uniques, longueurs).
+    /// Validates internal consistency (unique keys, lengths).
     pub fn validate(&self) -> ExofsResult<()> {
         for (i, a) in self.entries.iter().enumerate() {
             if a.is_deleted() {
@@ -444,7 +444,7 @@ impl ConfigStore {
             if a.val_len as usize > CONFIG_VALUE_LEN {
                 return Err(ExofsError::Corrupt);
             }
-            // Vérification de doublon (RECUR-01 : boucle imbriquée, pas récursif).
+            // Duplicate check (RECUR-01: nested loop, not recursive).
             for (j, b) in self.entries.iter().enumerate() {
                 if i != j && !b.is_deleted() && a.key_matches(b.key_bytes()) {
                     return Err(ExofsError::Corrupt);
@@ -476,7 +476,7 @@ impl fmt::Debug for ConfigStore {
 
 // ── ConfigStats ────────────────────────────────────────────────────────────────
 
-/// Statistiques des objets Config.
+/// Statistics for Config objects.
 #[derive(Default, Debug)]
 pub struct ConfigStats {
     pub total_stores: u64,

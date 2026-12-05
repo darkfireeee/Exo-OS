@@ -1,17 +1,17 @@
-//! # fs/exofs/syscall/object_fd/entry.rs — Entrée de descripteur d'objet ExoFS
+//! # fs/exofs/syscall/object_fd/entry.rs — ExoFS object descriptor entry
 //!
-//! Représentation d'un slot ouvert dans la table plate sans allocation.
+//! Representation of an open slot in the flat allocation-free table.
 
 use crate::fs::exofs::core::types::BlobId;
 use super::flags as open_flags;
 
-/// Fd réservés : 0 (stdin), 1 (stdout), 2 (stderr), 3 (exofs-ctrl).
+/// Reserved fds: 0 (stdin), 1 (stdout), 2 (stderr), 3 (exofs-ctrl).
 pub const FD_RESERVED: u32 = 4;
-/// Nombre de slots réellement alloués dans la table statique.
+/// Number of slots actually allocated in the static table.
 pub const MAX_FDS: usize = 4096;
-/// Fd maximum inclusif.
+/// Maximum inclusive fd.
 pub const FD_MAX: u32 = FD_RESERVED + MAX_FDS as u32 - 1;
-/// Marqueur de slot libre.
+/// Free slot marker.
 pub const SLOT_FREE: u32 = u32::MAX;
 
 #[inline]
@@ -38,26 +38,26 @@ pub fn owner_matches(entry: ObjectFdEntry, owner_pid: u64) -> bool {
     }
 }
 
-/// Un descripteur de fichier ExoFS ouvert.
+/// An open ExoFS file descriptor.
 #[derive(Clone, Copy)]
 pub struct ObjectFdEntry {
-    /// Numéro de fd (= index + FD_RESERVED).
+    /// Fd number (= index + FD_RESERVED).
     pub fd: u32,
-    /// fd canonique qui porte l'état partagé de l'open-file-description.
+    /// Canonical fd holding the shared open-file-description state.
     pub shared_fd: u32,
-    /// BlobId du blob associé.
+    /// BlobId of the associated blob.
     pub blob_id: BlobId,
-    /// Flags d'ouverture (O_RDONLY, O_WRONLY, O_RDWR, …).
+    /// Open flags (O_RDONLY, O_WRONLY, O_RDWR, ...).
     pub flags: u32,
-    /// Curseur de lecture/écriture courant.
+    /// Current read/write cursor.
     pub cursor: u64,
-    /// Taille connue du blob en octets (0 = inconnue).
+    /// Known blob size in bytes (0 = unknown).
     pub size: u64,
-    /// Compteur de références (fork/dup).
+    /// Reference count (fork/dup).
     pub ref_count: u32,
-    /// Epoch au moment de l'ouverture.
+    /// Epoch at open time.
     pub epoch_id: u64,
-    /// Uid de l'appelant (pour vérification de droits ultérieure).
+    /// Caller uid (for subsequent permission checks).
     pub owner_uid: u64,
 }
 
@@ -96,7 +96,7 @@ impl ObjectFdEntry {
         self.fd == self.shared_fd
     }
 
-    /// Avance le curseur de `n` octets (saturating).
+    /// Advances the cursor by `n` bytes (saturating).
     #[inline]
     pub fn advance_cursor(&mut self, n: u64) {
         self.cursor = self.cursor.saturating_add(n);

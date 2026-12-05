@@ -1,12 +1,12 @@
-//! blob_reader.rs — Pipeline complet de lecture de blobs ExoFS
+//! blob_reader.rs — Complete ExoFS blob reading pipeline
 //!
-//! Pipeline : disque → vérif en-tête (HDR-03) → décompression → verify_blob_id (HASH-02)
+//! Pipeline: disk -> header verification (HDR-03) -> decompression -> verify_blob_id (HASH-02)
 //!
-//! Règles spec :
-//!   HDR-03   : vérifier magic + checksum d'en-tête AVANT d'accéder au payload
-//!   HASH-02  : vérifier BlobId (Blake3 sur données décompressées) en fin de lecture
-//!   OOM-02   : try_reserve avant tout Vec::push / resize
-//!   ARITH-02 : checked_add pour toute arithmétique sur offsets
+//! Spec rules:
+//!   HDR-03   : verify magic + header checksum BEFORE accessing the payload
+//!   HASH-02  : verify BlobId (Blake3 on decompressed data) at the end of reading
+//!   OOM-02   : try_reserve before any Vec::push / resize
+//!   ARITH-02 : checked_add for all offset arithmetic
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -25,24 +25,24 @@ use crate::fs::exofs::storage::layout::BLOCK_SIZE;
 use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 
 // ─────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────
 
-/// Taille maximale autorisée pour un payload décompressé (512 MiB)
+/// Maximum allowed size for a decompressed payload (512 MiB)
 const MAX_DECOMPRESSED_SIZE: usize = 512 * 1024 * 1024;
 
-/// Flag header : payload chiffré.
+/// Header flag: encrypted payload.
 const BLOB_FLAG_ENCRYPTED: u8 = 0b0000_0100;
 
-/// Taille minimale d'un blob valide sur disque
+/// Minimum size of a valid blob on disk
 #[allow(dead_code)]
 const MIN_BLOB_DISK_SIZE: usize = BLOB_HEADER_SIZE;
 
 // ─────────────────────────────────────────────────────────────
-// Statistiques
+// Statistics
 // ─────────────────────────────────────────────────────────────
 
-/// Compteurs globaux pour le lecteur de blobs
+/// Global counters for the blob reader
 pub struct BlobReaderStats {
     pub total_reads: AtomicU64,
     pub total_bytes_read: AtomicU64,
@@ -101,64 +101,64 @@ pub struct BlobReaderStatsSnapshot {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Mode de vérification
+// Verification mode
 // ─────────────────────────────────────────────────────────────
 
-/// Contrôle quelles vérifications effectuer à la lecture
+/// Controls which checks to perform when reading
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobVerifyMode {
-    /// Vérification complète : en-tête + BlobId (recommandé)
+    /// Full verification: header + BlobId (recommended)
     Full,
-    /// En-tête seulement (plus rapide, moins sûr)
+    /// Header only (faster, less safe)
     HeaderOnly,
-    /// Aucune vérification (mode scrub/recovery)
+    /// No verification (scrub/recovery mode)
     None,
 }
 
 // ─────────────────────────────────────────────────────────────
-// Résultat de lecture
+// Read result
 // ─────────────────────────────────────────────────────────────
 
-/// Résultat d'une lecture de blob
+/// Result of a blob read
 #[derive(Debug)]
 pub struct BlobReadResult {
-    /// BlobId extrait de l'en-tête
+    /// BlobId extracted from the header
     pub blob_id: BlobId,
-    /// Données décompressées (données RAW originales)
+    /// Decompressed data (original RAW data)
     pub data: Vec<u8>,
-    /// Taille originale (depuis l'en-tête)
+    /// Original size (from header)
     pub original_size: u32,
-    /// Taille stockée (depuis l'en-tête)
+    /// Stored size (from header)
     pub stored_size: u32,
-    /// Algorithme de compression appliqué
+    /// Applied compression algorithm
     pub algo: CompressionType,
-    /// Taille totale lue sur disque (header + payload)
+    /// Total size read from disk (header + payload)
     pub disk_bytes_read: u64,
-    /// Vérification BlobId réussie
+    /// BlobId verification succeeded
     pub id_verified: bool,
 }
 
 // ─────────────────────────────────────────────────────────────
-// BlobReader principal
+// Main BlobReader
 // ─────────────────────────────────────────────────────────────
 
-/// Lecteur de blobs ExoFS — pipeline complet
+/// ExoFS blob reader — complete pipeline
 pub struct BlobReader;
 
 impl BlobReader {
-    /// Lit et vérifie un blob à partir d'un offset disque.
+    /// Reads and verifies a blob starting from a disk offset.
     ///
-    /// Pipeline :
-    /// 1. Lecture de l'en-tête (BLOB_HEADER_SIZE octets)
-    /// 2. Vérification magic + checksum (HDR-03)
-    /// 3. Lecture du payload (stored_size octets)
-    /// 4. Décompression si nécessaire
-    /// 5. Vérification BlobId sur données décompressées (HASH-02)
+    /// Pipeline:
+    /// 1. Read header (BLOB_HEADER_SIZE bytes)
+    /// 2. Verify magic + checksum (HDR-03)
+    /// 3. Read payload (stored_size bytes)
+    /// 4. Decompress if needed
+    /// 5. Verify BlobId on decompressed data (HASH-02)
     ///
-    /// # Paramètres
-    /// - `offset` : offset disque du début du blob (header inclus)
-    /// - `read_fn` : fonction de lecture physique → (offset, taille) → vec d'octets lus
-    /// - `mode` : niveau de vérification
+    /// # Parameters
+    /// - `offset`: disk offset of the start of the blob (including header)
+    /// - `read_fn`: physical read function -> (offset, size) -> vec of read bytes
+    /// - `mode`: verification level
     pub fn read_blob<ReadFn>(
         offset: DiskOffset,
         read_fn: ReadFn,
@@ -167,7 +167,7 @@ impl BlobReader {
     where
         ReadFn: Fn(DiskOffset, usize) -> ExofsResult<Vec<u8>>,
     {
-        // ── 1. Lecture de l'en-tête ────────────────────────────────
+        // ── 1. Read header ──────────────────────────────────────────
         let hdr_raw = read_fn(offset, BLOB_HEADER_SIZE).map_err(|e| {
             BLOB_READER_STATS
                 .read_errors
@@ -182,7 +182,7 @@ impl BlobReader {
             return Err(ExofsError::InvalidSize);
         }
 
-        // ── 2. Vérification en-tête (HDR-03) ──────────────────────
+        // ── 2. Header verification (HDR-03) ─────────────────────────
         let hdr = match mode {
             BlobVerifyMode::None => BlobHeaderDisk::from_bytes(&hdr_raw[..BLOB_HEADER_SIZE])?,
             _ => match verify_blob_header(&hdr_raw) {
@@ -211,7 +211,7 @@ impl BlobReader {
             },
         };
 
-        // Extraction des champs
+        // Field extraction
         let magic = hdr.magic;
         if mode != BlobVerifyMode::None && magic != BLOB_HEADER_MAGIC {
             return Err(ExofsError::BadMagic);
@@ -222,7 +222,7 @@ impl BlobReader {
         let algo = Self::algo_from_byte(hdr.compression_algo)?;
         let blob_id = BlobId(hdr.blob_id);
 
-        // Sanity checks sur les tailles
+        // Size sanity checks
         if stored_size == 0 {
             return Err(ExofsError::InvalidSize);
         }
@@ -233,7 +233,7 @@ impl BlobReader {
             return Err(ExofsError::InvalidSize);
         }
 
-        // ── 3. Lecture du payload ──────────────────────────────────
+        // ── 3. Read payload ─────────────────────────────────────────
         let payload_offset = DiskOffset(
             offset
                 .0
@@ -259,7 +259,7 @@ impl BlobReader {
             .checked_add(stored_size as usize)
             .ok_or(ExofsError::Overflow)? as u64;
 
-        // ── 4. Déchiffrement (si activé) puis décompression ───────
+        // ── 4. Decryption (if enabled) then decompression ──────────
         let mut clear_payload: Vec<u8> = Vec::new();
         let payload_slice = &payload[..stored_size as usize];
         if (hdr.flags & BLOB_FLAG_ENCRYPTED) != 0 {
@@ -274,7 +274,7 @@ impl BlobReader {
 
         let data = Self::decompress_payload(&clear_payload, algo, original_size)?;
 
-        // ── 5. Vérification BlobId (HASH-02) ──────────────────────
+        // ── 5. BlobId verification (HASH-02) ──────────────────────
         let id_verified = if mode == BlobVerifyMode::Full {
             if verify_blob_id(&blob_id, &data) {
                 BLOB_READER_STATS.blob_id_ok.fetch_add(1, Ordering::Relaxed);
@@ -290,7 +290,7 @@ impl BlobReader {
             false
         };
 
-        // ── Statistiques ───────────────────────────────────────────
+        // ── Statistics ─────────────────────────────────────────────
         BLOB_READER_STATS
             .total_reads
             .fetch_add(1, Ordering::Relaxed);
@@ -313,7 +313,7 @@ impl BlobReader {
         })
     }
 
-    /// Lit uniquement l'en-tête sans charger le payload
+    /// Reads only the header without loading the payload
     pub fn read_header<ReadFn>(offset: DiskOffset, read_fn: ReadFn) -> ExofsResult<BlobHeaderInfo>
     where
         ReadFn: Fn(DiskOffset, usize) -> ExofsResult<Vec<u8>>,
@@ -329,7 +329,7 @@ impl BlobReader {
         })
     }
 
-    // ── Décompression interne ───────────────────────────────────────
+    // ── Internal decompression ──────────────────────────────────────
 
     fn decompress_payload(
         payload: &[u8],
@@ -338,7 +338,7 @@ impl BlobReader {
     ) -> ExofsResult<Vec<u8>> {
         match algo {
             CompressionType::None => {
-                // Pas de compression : copie directe
+                // No compression: direct copy
                 let mut data = Vec::new();
                 data.try_reserve(payload.len())
                     .map_err(|_| ExofsError::NoMemory)?;
@@ -373,10 +373,10 @@ impl BlobReader {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Informations d'en-tête (sans payload)
+// Header information (without payload)
 // ─────────────────────────────────────────────────────────────
 
-/// Informations extraites de l'en-tête d'un blob
+/// Information extracted from a blob header
 #[derive(Debug, Clone)]
 pub struct BlobHeaderInfo {
     pub blob_id: BlobId,
@@ -387,12 +387,12 @@ pub struct BlobHeaderInfo {
 }
 
 impl BlobHeaderInfo {
-    /// Taille totale sur disque (header + payload aligné)
+    /// Total size on disk (header + aligned payload)
     pub fn disk_size(&self) -> u64 {
         blob_total_disk_size(self.stored_size)
     }
 
-    /// Offset du bloc suivant
+    /// Offset of the next block
     pub fn next_offset(&self, current: DiskOffset) -> ExofsResult<DiskOffset> {
         let ds = self.disk_size();
         let next = current.0.checked_add(ds).ok_or(ExofsError::Overflow)?;
@@ -401,10 +401,10 @@ impl BlobHeaderInfo {
 }
 
 // ─────────────────────────────────────────────────────────────
-// BatchBlobReader — lecture multiple
+// BatchBlobReader — batch reading
 // ─────────────────────────────────────────────────────────────
 
-/// Requête de lecture batch
+/// Batch read request
 #[derive(Debug, Clone)]
 pub struct BlobReadRequest {
     pub index: usize,
@@ -412,18 +412,18 @@ pub struct BlobReadRequest {
     pub mode: BlobVerifyMode,
 }
 
-/// Résultat batch
+/// Batch result
 #[derive(Debug)]
 pub struct BatchBlobReadResult {
     pub index: usize,
     pub result: ExofsResult<BlobReadResult>,
 }
 
-/// Reader de blobs en batch
+/// Batch blob reader
 pub struct BatchBlobReader;
 
 impl BatchBlobReader {
-    /// Lit plusieurs blobs en séquence
+    /// Reads multiple blobs sequentially
     pub fn read_all<ReadFn>(
         requests: &[BlobReadRequest],
         read_fn: &ReadFn,
@@ -447,7 +447,7 @@ impl BatchBlobReader {
         Ok(results)
     }
 
-    /// Lit uniquement les en-têtes (scan de métadonnées)
+    /// Reads only headers (metadata scan)
     pub fn scan_headers<ReadFn>(
         offsets: &[DiskOffset],
         read_fn: &ReadFn,
@@ -469,10 +469,10 @@ impl BatchBlobReader {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Scanner séquentiel de blobs
+// Sequential blob scanner
 // ─────────────────────────────────────────────────────────────
 
-/// Parcourt les blobs d'une zone séquentiellement
+/// Sequentially traverses blobs in a region
 pub struct BlobScanner {
     current_offset: DiskOffset,
     end_offset: DiskOffset,
@@ -490,7 +490,7 @@ impl BlobScanner {
         }
     }
 
-    /// Scanne le prochain blob (lecture d'en-tête uniquement)
+    /// Scans the next blob (header read only)
     pub fn next_header<ReadFn>(
         &mut self,
         read_fn: &ReadFn,
@@ -501,7 +501,7 @@ impl BlobScanner {
         if self.current_offset.0 >= self.end_offset.0 {
             return None;
         }
-        // Doit avoir assez de place pour un en-tête
+        // Must have enough space for a header
         let remaining = self.end_offset.0.saturating_sub(self.current_offset.0);
         if remaining < BLOB_HEADER_SIZE as u64 {
             return None;
@@ -523,7 +523,7 @@ impl BlobScanner {
             }
             Err(e) => {
                 self.errors = self.errors.saturating_add(1);
-                // Avance d'un bloc pour tenter de récupérer
+                // Advance by one block to attempt recovery
                 self.current_offset =
                     DiskOffset(self.current_offset.0.saturating_add(BLOCK_SIZE as u64));
                 Some(Err(e))
@@ -531,7 +531,7 @@ impl BlobScanner {
         }
     }
 
-    /// Scanne un blob complet
+    /// Scans a full blob
     pub fn next_blob<ReadFn>(
         &mut self,
         read_fn: &ReadFn,
@@ -561,22 +561,22 @@ impl BlobScanner {
         }
     }
 
-    /// Offset courant
+    /// Current offset
     pub fn current_offset(&self) -> DiskOffset {
         self.current_offset
     }
 
-    /// Nombre de blobs scannés avec succès
+    /// Number of successfully scanned blobs
     pub fn scanned_count(&self) -> u64 {
         self.scanned
     }
 
-    /// Nombre d'erreurs rencontrées
+    /// Number of encountered errors
     pub fn error_count(&self) -> u64 {
         self.errors
     }
 
-    /// Progression (0–100)
+    /// Progress (0-100)
     pub fn progress_pct(&self) -> u64 {
         let total = self.end_offset.0.saturating_sub(self.current_offset.0);
         let done = self.current_offset.0;
@@ -588,10 +588,10 @@ impl BlobScanner {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Vérificateur d'intégrité
+// Integrity verifier
 // ─────────────────────────────────────────────────────────────
 
-/// Rapport de vérification d'intégrité
+/// Integrity verification report
 #[derive(Debug, Default)]
 pub struct IntegrityReport {
     pub checked: u64,
@@ -604,7 +604,7 @@ pub struct IntegrityReport {
 }
 
 impl IntegrityReport {
-    /// Taux de succès en pourcentage
+    /// Success rate as a percentage
     pub fn success_rate_pct(&self) -> u64 {
         if self.checked == 0 {
             return 100;
@@ -612,7 +612,7 @@ impl IntegrityReport {
         self.ok.saturating_mul(100) / self.checked
     }
 
-    /// Nombre total d'erreurs
+    /// Total number of errors
     pub fn total_errors(&self) -> u64 {
         self.bad_magic
             .saturating_add(self.bad_header_checksum)
@@ -622,7 +622,7 @@ impl IntegrityReport {
     }
 }
 
-/// Vérifie l'intégrité de tous les blobs dans une plage d'offsets
+/// Verifies the integrity of all blobs within an offset range
 pub fn verify_blob_range<ReadFn>(
     start: DiskOffset,
     end: DiskOffset,
@@ -659,7 +659,7 @@ where
 }
 
 // ─────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -721,7 +721,7 @@ mod tests {
     #[test]
     fn bad_magic_detected() {
         let mut disk = make_disk(8192);
-        // Écrire un magic invalide
+        // Write an invalid magic
         disk[0] = 0xFF;
         disk[1] = 0xFF;
         disk[2] = 0xFF;

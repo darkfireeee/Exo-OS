@@ -1,17 +1,17 @@
-//! Clé maître ExoFS — racine de la hiérarchie cryptographique.
+//! ExoFS Master Key — root of the cryptographic hierarchy.
 //!
-//! La `MasterKey` est la clé racine depuis laquelle toutes les autres clés
-//! (volume, objet, session) sont dérivées. Elle doit être protégée avec
-//! le niveau de sécurité le plus élevé et ne jamais être stockée en clair.
+//! The `MasterKey` is the root key from which all other keys
+//! (volume, object, session) are derived. It must be protected with
+//! the highest security level and never stored in plaintext.
 //!
-//! # Cycle de vie
-//! 1. Générer via `MasterKey::generate()` (entropie matérielle).
-//! 2. Protéger via `MasterKey::wrap_with_passphrase()`.
-//! 3. Restaurer via `MasterKey::unwrap_from_passphrase()`.
-//! 4. Utiliser via `MasterKey::derive_*()`.
-//! 5. Zeroize automatique au drop.
+//! # Lifecycle
+//! 1. Generate via `MasterKey::generate()` (hardware entropy).
+//! 2. Protect via `MasterKey::wrap_with_passphrase()`.
+//! 3. Restore via `MasterKey::unwrap_from_passphrase()`.
+//! 4. Use via `MasterKey::derive_*()`.
+//! 5. Automatic zeroize on drop.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::entropy::ENTROPY_POOL;
 use super::key_derivation::KeyDerivation;
@@ -19,34 +19,34 @@ use super::xchacha20::{Nonce, Tag, XChaCha20Key, XChaCha20Poly1305};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Magic ExoFS pour les enveloppes de clé maître.
+/// ExoFS magic for master key wrappers.
 pub const MASTER_KEY_MAGIC: u32 = 0xEF_4B_4D_53; // "EFKMS"
-/// Taille d'une clé maître (256 bits).
+/// Size of a master key (256 bits).
 pub const MASTER_KEY_LEN: usize = 32;
-/// Taille de la structure WrappedMasterKey sérialisée.
+/// Serialized size of the WrappedMasterKey structure.
 pub const WRAPPED_MASTER_KEY_SIZE: usize = 4   // magic
   + 8   // key_id
-  + 32  // sel (Argon2id)
-  + 24  // nonce XChaCha20
+  + 32  // salt (Argon2id)
+  + 24  // XChaCha20 nonce
   + 32  // ciphertext (XChaCha20-Poly1305)
-  + 16; // tag AEAD (128 bits)
+  + 16; // AEAD tag (128 bits)
 
-/// Version du protocole d'enveloppe.
+/// Wrapper protocol version.
 pub const WRAPPING_VERSION: u8 = 1;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant unique d'une clé maître.
+/// Unique identifier of a master key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MasterKeyId(pub u64);
 
 impl MasterKeyId {
-    /// Génère un identifiant depuis l'entropie du système.
+    /// Generates an identifier from system entropy.
     pub fn generate() -> Self {
         Self(ENTROPY_POOL.random_u64())
     }
@@ -58,14 +58,14 @@ impl core::fmt::Display for MasterKeyId {
     }
 }
 
-/// Clé maître (zeroize on drop).
+/// Master key (zeroize on drop).
 ///
-/// 256 bits d'entropie identifiés par un `MasterKeyId`.
-/// Toutes les dérivations de clés doivent utiliser cette clé comme IKM.
+/// 256 bits of entropy identified by a `MasterKeyId`.
+/// All key derivations must use this key as IKM.
 pub struct MasterKey {
-    /// Matériel de clé (zeroize on drop).
+    /// Key material (zeroize on drop).
     key: [u8; MASTER_KEY_LEN],
-    /// Identifiant stable.
+    /// Stable identifier.
     id: MasterKeyId,
 }
 
@@ -81,24 +81,24 @@ impl Drop for MasterKey {
     }
 }
 
-/// Clé maître encapsulée (en clair = forme transportable chiffrée).
+/// Wrapped master key (serialized encrypted transportable form).
 #[derive(Debug, Clone)]
 pub struct WrappedMasterKey {
-    /// Magic d'identification.
+    /// Identification magic.
     pub magic: u32,
-    /// Identifiant de la clé emballée.
+    /// Identifier of the wrapped key.
     pub key_id: MasterKeyId,
-    /// Sel aléatoire pour la dérivation Argon2id de la KEK.
+    /// Random salt for Argon2id KEK derivation.
     pub salt: [u8; 32],
-    /// Nonce XChaCha20 (192 bits), aléatoire par wrap.
+    /// XChaCha20 nonce (192 bits), random per wrap.
     pub nonce: [u8; 24],
-    /// Texte chiffré par XChaCha20-Poly1305 (AEAD).
+    /// Ciphertext encrypted with XChaCha20-Poly1305 (AEAD).
     pub ciphertext: [u8; MASTER_KEY_LEN],
-    /// Tag d'authentification AEAD (128 bits) sur magic||key_id (AAD) + ct.
+    /// AEAD authentication tag (128 bits) over magic||key_id (AAD) + ct.
     pub tag: [u8; 16],
 }
 
-/// Métadonnées publiques d'une clé maître (sans le matériel secret).
+/// Public metadata of a master key (without secret material).
 #[derive(Debug, Clone)]
 pub struct MasterKeyMetadata {
     pub id: MasterKeyId,
@@ -107,9 +107,9 @@ pub struct MasterKeyMetadata {
 }
 
 impl MasterKey {
-    // ── Constructeurs ─────────────────────────────────────────────────────────
+    // ── Constructors ──────────────────────────────────────────────────────────
 
-    /// Génère une nouvelle clé maître depuis l'entropie matérielle.
+    /// Generates a new master key from hardware entropy.
     pub fn generate() -> ExofsResult<Self> {
         let raw = ENTROPY_POOL.random_bytes(MASTER_KEY_LEN)?;
         let mut key = [0u8; MASTER_KEY_LEN];
@@ -120,7 +120,7 @@ impl MasterKey {
         })
     }
 
-    /// Génère depuis un identifiant fourni (pour restauration).
+    /// Generates from a provided identifier (for restoration).
     pub fn generate_with_id(id: MasterKeyId) -> ExofsResult<Self> {
         let raw = ENTROPY_POOL.random_bytes(MASTER_KEY_LEN)?;
         let mut key = [0u8; MASTER_KEY_LEN];
@@ -128,14 +128,14 @@ impl MasterKey {
         Ok(Self { key, id })
     }
 
-    /// Construit depuis des bytes existants (import de clé).
+    /// Builds from existing bytes (key import).
     ///
-    /// SECURITY: Le matériel entrant doit provenir d'une source de confiance.
+    /// SECURITY: Incoming material must come from a trusted source.
     pub fn from_bytes(key_bytes: [u8; MASTER_KEY_LEN], id: MasterKeyId) -> Self {
         Self { key: key_bytes, id }
     }
 
-    /// Dérive depuis une passphrase + sel (enrôlement initial).
+    /// Derives from a passphrase + salt (initial enrollment).
     pub fn derive_from_passphrase(passphrase: &[u8], salt: &[u8; 32]) -> ExofsResult<Self> {
         let dk = KeyDerivation::derive_from_passphrase_default(passphrase, salt)?;
         let mut key = [0u8; MASTER_KEY_LEN];
@@ -146,19 +146,19 @@ impl MasterKey {
         })
     }
 
-    // ── Accesseurs ────────────────────────────────────────────────────────────
+    // ── Accessors ─────────────────────────────────────────────────────────────
 
-    /// Retourne l'identifiant.
+    /// Returns the identifier.
     pub fn id(&self) -> MasterKeyId {
         self.id
     }
 
-    /// Expose le matériel brut pour la dérivation (référence courte durée).
+    /// Exposes raw material for derivation (short-lived reference).
     pub fn raw_bytes(&self) -> &[u8; MASTER_KEY_LEN] {
         &self.key
     }
 
-    /// Métadonnées publiques.
+    /// Public metadata.
     pub fn metadata(&self) -> MasterKeyMetadata {
         MasterKeyMetadata {
             id: self.id,
@@ -167,21 +167,21 @@ impl MasterKey {
         }
     }
 
-    // ── Dérivation ───────────────────────────────────────────────────────────
+    // ── Derivation ────────────────────────────────────────────────────────────
 
-    /// Dérive une clé de volume depuis cette clé maître et un identifiant de volume.
+    /// Derives a volume key from this master key and a volume identifier.
     pub fn derive_volume_key(&self, volume_id: u64) -> ExofsResult<[u8; 32]> {
         let dk = KeyDerivation::derive_volume_key(&self.key, volume_id)?;
         Ok(*dk.as_bytes())
     }
 
-    /// Dérive une clé d'index.
+    /// Derives an index key.
     pub fn derive_index_key(&self, tree_id: u32) -> ExofsResult<[u8; 32]> {
         let dk = KeyDerivation::derive_index_key(&self.key, tree_id)?;
         Ok(*dk.as_bytes())
     }
 
-    /// Dérive une clé générique avec un contexte.
+    /// Derives a generic key with a context.
     pub fn derive_key_for_context(&self, context: &[u8]) -> ExofsResult<[u8; 32]> {
         let dk = KeyDerivation::derive_key(&self.key, b"", context)?;
         Ok(*dk.as_bytes())
@@ -189,11 +189,11 @@ impl MasterKey {
 
     // ── Wrapping / Unwrapping ─────────────────────────────────────────────────
 
-    /// Enveloppe la clé maître avec une passphrase.
+    /// Wraps the master key with a passphrase.
     ///
-    /// FIX-F7 : KEK = Argon2id(passphrase, salt) ; chiffrement **AEAD
-    /// XChaCha20-Poly1305** (site crypto unique audité) — remplace l'ancien
-    /// XOR+HMAC bespoke. AAD = magic || key_id (lie les métadonnées au chiffré).
+    /// FIX-F7: KEK = Argon2id(passphrase, salt); **AEAD XChaCha20-Poly1305**
+    /// encryption (single audited crypto site) — replaces the former bespoke
+    /// XOR+HMAC. AAD = magic || key_id (binds metadata to ciphertext).
     pub fn wrap_with_passphrase(&self, passphrase: &[u8]) -> ExofsResult<WrappedMasterKey> {
         if passphrase.is_empty() {
             return Err(ExofsError::InvalidArgument);
@@ -225,10 +225,10 @@ impl MasterKey {
         })
     }
 
-    /// Déenveloppe une clé maître depuis une passphrase.
+    /// Unwraps a master key from a passphrase.
     ///
-    /// L'authentification AEAD échoue (`CorruptedStructure`) si la passphrase est
-    /// fausse ou si l'enveloppe a été altérée.
+    /// AEAD authentication fails (`CorruptedStructure`) if the passphrase is
+    /// wrong or if the wrapper has been tampered with.
     pub fn unwrap_from_passphrase(
         wrapped: &WrappedMasterKey,
         passphrase: &[u8],
@@ -260,11 +260,11 @@ impl MasterKey {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers internes
+// Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// AAD du wrap : magic (4) || key_id (8). Lie les métadonnées publiques au
-/// chiffré (empêche le rejeu/échange d'enveloppes).
+/// Wrap AAD: magic (4) || key_id (8). Binds public metadata to the ciphertext
+/// (prevents replay/swapping of wrappers).
 fn wrap_aad(magic: u32, key_id: MasterKeyId) -> [u8; 12] {
     let mut aad = [0u8; 12];
     aad[..4].copy_from_slice(&magic.to_le_bytes());
@@ -318,8 +318,8 @@ mod tests {
 
     #[test]
     fn test_wrap_uses_fresh_salt_and_nonce_per_call() {
-        // FIX-F7 : chaque wrap tire un salt + nonce aléatoires → deux wraps de la
-        // MÊME clé produisent des enveloppes différentes (pas de réutilisation).
+        // FIX-F7: each wrap draws a random salt + nonce → two wraps of the
+        // SAME key produce different wrappers (no nonce reuse).
         let mk = MasterKey::generate().test_unwrap();
         let w1 = mk.wrap_with_passphrase(b"pw").test_unwrap();
         let w2 = mk.wrap_with_passphrase(b"pw").test_unwrap();

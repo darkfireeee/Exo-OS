@@ -1,4 +1,4 @@
-//! Module GC ExoFS — Garbage Collector Tricolore (façade de câblage).
+//! ExoFS GC Module — Tricolor Garbage Collector (wiring facade).
 
 pub mod blob_gc;
 pub mod blob_refcount;

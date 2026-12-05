@@ -157,8 +157,8 @@ fn msi_error_to_errno(err: MsiError) -> i64 {
     }
 }
 
-/// ABI GI-03 canonique.
-/// Encodage registre noyau :
+/// Canonical GI-03 ABI.
+/// Kernel register encoding:
 /// `sys_irq_register(irq, endpoint_lo, endpoint_hi, source_kind, bdf_raw, has_bdf)`.
 /// `endpoint_lo = pid | (chan_idx << 32)`, `endpoint_hi = generation | (_pad << 32)`.
 pub fn sys_irq_register(
@@ -213,7 +213,7 @@ pub fn sys_irq_register(
     }
 }
 
-/// ABI GI-03 canonique :
+/// Canonical GI-03 ABI:
 /// `sys_irq_ack(irq, reg_id, handler_gen, wave_gen, result)`.
 pub fn sys_irq_ack(
     irq: u64,
@@ -662,7 +662,7 @@ pub fn sys_msi_free(handle: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
     }
 }
 
-/// ABI GI-03 canonique : `sys_pci_set_topology(child_bdf_raw, parent_bdf_raw)`.
+/// Canonical GI-03 ABI: `sys_pci_set_topology(child_bdf_raw, parent_bdf_raw)`.
 pub fn sys_pci_set_topology(
     bdf_raw: u64,
     parent_bdf_raw: u64,

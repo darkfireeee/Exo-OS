@@ -1,16 +1,16 @@
-//! writeback.rs — File de writeback asynchrone (pages sales) (no_std).
+//! writeback.rs — Asynchronous writeback queue (dirty pages) (no_std).
 //!
-//! Ce module fournit :
-//!  - `WritebackEntry`  : entrée modifiée à écrire (blob_id + métadonnées).
+//! This module provides:
+//!  - `WritebackEntry`  : modified entry to write (blob_id + metadata).
 //!  - `WritebackConfig` : configuration (max_queue, retries, age_threshold).
-//!  - `WritebackQueue`  : ring circulaire thread-safe (spinlock).
-//!  - `WritebackWorker` : traitement des entrées depuis la queue.
-//!  - `WritebackStats`  : statistiques cumulées.
-//!  - `WRITEBACK_QUEUE` : singleton global.
+//!  - `WritebackQueue`  : thread-safe circular ring (spinlock).
+//!  - `WritebackWorker` : processes entries from the queue.
+//!  - `WritebackStats`  : cumulative statistics.
+//!  - `WRITEBACK_QUEUE` : global singleton.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -20,14 +20,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─── WritebackEntry ───────────────────────────────────────────────────────────
 
-/// Entrée sale en attente d'écriture différée.
+/// Dirty entry pending deferred write.
 #[derive(Clone, Copy, Debug)]
 pub struct WritebackEntry {
     pub blob_id: [u8; 32],
-    pub dirty_since: u64, // tick au moment du marquage sale
+    pub dirty_since: u64, // tick when marked dirty
     pub retries: u8,
     pub priority: u8,
-    pub size: u32, // taille en bytes
+    pub size: u32, // size in bytes
     pub in_progress: bool,
 }
 
@@ -71,12 +71,12 @@ impl WritebackEntry {
 
 // ─── WritebackConfig ─────────────────────────────────────────────────────────
 
-/// Configuration de la queue de writeback.
+/// Writeback queue configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct WritebackConfig {
     pub max_queue_depth: u32,
     pub max_retries: u8,
-    pub dirty_age_us_threshold: u64, // entrée "urgente" après ce délai en µs
+    pub dirty_age_us_threshold: u64, // "urgent" entry after this delay in µs
     pub flush_batch_size: u32,
     pub enable_priority_sort: bool,
 }
@@ -114,7 +114,7 @@ impl WritebackConfig {
 
 pub const WRITEBACK_QUEUE_DEPTH: usize = 256;
 
-/// Queue ring circulaire de writeback (spinlock AtomicU64).
+/// Circular writeback ring queue (AtomicU64 spinlock).
 pub struct WritebackQueue {
     slots: UnsafeCell<[WritebackEntry; WRITEBACK_QUEUE_DEPTH]>,
     head: AtomicU64,
@@ -123,7 +123,7 @@ pub struct WritebackQueue {
     pending: AtomicU64,
 }
 
-// SAFETY: accès sous spinlock exclusif.
+// SAFETY: exclusive access under spinlock.
 unsafe impl Sync for WritebackQueue {}
 unsafe impl Send for WritebackQueue {}
 
@@ -170,7 +170,7 @@ impl WritebackQueue {
         self.pending.load(Ordering::Relaxed) >= WRITEBACK_QUEUE_DEPTH as u64
     }
 
-    /// Ajoute une entrée sale (OOM-02 : capacity check).
+    /// Enqueues a dirty entry (OOM-02: capacity check).
     pub fn enqueue(&self, entry: WritebackEntry) -> ExofsResult<()> {
         self.acquire();
         let result = (|| {
@@ -178,7 +178,7 @@ impl WritebackQueue {
                 return Err(ExofsError::Resource);
             }
             let tail = self.tail.load(Ordering::Relaxed) as usize % WRITEBACK_QUEUE_DEPTH;
-            // SAFETY: tail < WRITEBACK_QUEUE_DEPTH, sous spinlock.
+            // SAFETY: tail < WRITEBACK_QUEUE_DEPTH, under spinlock.
             unsafe {
                 (*self.slots.get())[tail] = entry;
             }
@@ -190,14 +190,14 @@ impl WritebackQueue {
         result
     }
 
-    /// Dépile la prochaine entrée (RECUR-01 : while).
+    /// Dequeues the next entry (RECUR-01: while).
     pub fn dequeue(&self) -> Option<WritebackEntry> {
         self.acquire();
         let result = if self.is_empty() {
             None
         } else {
             let head = self.head.load(Ordering::Relaxed) as usize % WRITEBACK_QUEUE_DEPTH;
-            // SAFETY: head < WRITEBACK_QUEUE_DEPTH, sous spinlock.
+            // SAFETY: head < WRITEBACK_QUEUE_DEPTH, under spinlock.
             let e = unsafe { (*self.slots.get())[head] };
             self.head.fetch_add(1, Ordering::Relaxed);
             self.pending.fetch_sub(1, Ordering::Relaxed);
@@ -207,14 +207,14 @@ impl WritebackQueue {
         result
     }
 
-    /// Peek sans consommer (RECUR-01 : while).
+    /// Peeks without consuming (RECUR-01: while).
     pub fn peek_next(&self) -> Option<WritebackEntry> {
         self.acquire();
         let result = if self.is_empty() {
             None
         } else {
             let head = self.head.load(Ordering::Relaxed) as usize % WRITEBACK_QUEUE_DEPTH;
-            // SAFETY: head < WRITEBACK_QUEUE_DEPTH, sous spinlock.
+            // SAFETY: head < WRITEBACK_QUEUE_DEPTH, under spinlock.
             let e = unsafe { (*self.slots.get())[head] };
             Some(e)
         };
@@ -222,7 +222,7 @@ impl WritebackQueue {
         result
     }
 
-    /// Retourne les entrées dont l'âge > threshold (copie, RECUR-01 : while).
+    /// Returns entries whose age > threshold (copy, RECUR-01: while).
     pub fn collect_urgent(
         &self,
         now: u64,
@@ -237,7 +237,7 @@ impl WritebackQueue {
             let mut i = 0usize;
             while i < count {
                 let idx = head.wrapping_add(i) % WRITEBACK_QUEUE_DEPTH;
-                // SAFETY: idx en range, sous spinlock.
+                // SAFETY: idx in range, under spinlock.
                 let e = unsafe { (*self.slots.get())[idx] };
                 if e.age_ticks(now) > threshold_us {
                     out.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -253,12 +253,12 @@ impl WritebackQueue {
     }
 }
 
-/// Singleton global de la queue de writeback.
+/// Global singleton for the writeback queue.
 pub static WRITEBACK_QUEUE: WritebackQueue = WritebackQueue::new_const();
 
 // ─── WritebackStats ───────────────────────────────────────────────────────────
 
-/// Statistiques du processus de writeback.
+/// Writeback process statistics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WritebackStats {
     pub entries_processed: u64,
@@ -282,9 +282,9 @@ impl WritebackStats {
 
 // ─── WritebackWorker ─────────────────────────────────────────────────────────
 
-/// Travailleur de writeback : consume la queue + appelle un sink.
+/// Writeback worker: consumes the queue and calls a sink.
 ///
-/// RECUR-01 : toutes les boucles while.
+/// RECUR-01: all while loops.
 pub struct WritebackWorker {
     config: WritebackConfig,
     stats: WritebackStats,
@@ -299,22 +299,22 @@ impl WritebackWorker {
         })
     }
 
-    /// Traite une entrée depuis la queue.
+    /// Processes one entry from the queue.
     ///
-    /// V-28 / LOCK-05 : `dequeue()` libère le spinlock FS (N4) avant de retourner ;
-    /// `write_fn` est donc appelée sans aucun lock FS tenu → aucun risque
-    /// d'inversion N4→N3 lors d'une éventuelle allocation de frames physiques.
+    /// V-28 / LOCK-05: `dequeue()` releases the FS spinlock (N4) before returning;
+    /// `write_fn` is therefore called without holding any FS lock -> no risk
+    /// of N4->N3 inversion during physical frame allocation.
     pub fn process_one(
         &mut self,
         queue: &WritebackQueue,
         write_fn: &mut dyn FnMut(&[u8; 32], u32) -> ExofsResult<u64>,
     ) -> ExofsResult<bool> {
-        // V-28 / LOCK-05 : déqueue hors lock, puis appel write_fn hors lock FS.
+        // V-28 / LOCK-05: dequeue outside lock, then call write_fn outside FS lock.
         let entry = match queue.dequeue() {
             Some(e) => e,
             None => return Ok(false),
         };
-        // Aucun lock FS n'est tenu à partir d'ici — conforme LOCK-05 / FS-PREALLOC.
+        // No FS lock held from here on — compliant with LOCK-05 / FS-PREALLOC.
         self.stats.entries_processed = self.stats.entries_processed.saturating_add(1);
         match write_fn(&entry.blob_id, entry.size) {
             Ok(bytes) => {
@@ -324,7 +324,7 @@ impl WritebackWorker {
             }
             Err(_) => {
                 self.stats.entries_failed = self.stats.entries_failed.saturating_add(1);
-                // Si max_retries non atteint, réenqueue
+                // If max_retries not reached, re-enqueue
                 if entry.retries < self.config.max_retries {
                     let mut retry = entry;
                     retry.inc_retries();
@@ -336,12 +336,12 @@ impl WritebackWorker {
         }
     }
 
-    /// Flush un lot complet (RECUR-01 : while).
+    /// Flushes a full batch (RECUR-01: while).
     ///
-    /// V-28 / LOCK-05 / FS-PREALLOC : aucun lock FS n'est acquis dans cette
-    /// fonction avant les appels `write_fn`; la queue spinlock est obtenu et
-    /// relâché uniquement le temps de `dequeue()`. La politique est donc :
-    /// "pré-libération du lock FS avant toute allocation de frames physiques".
+    /// V-28 / LOCK-05 / FS-PREALLOC: no FS lock is acquired in this
+    /// function before calling `write_fn`; the queue spinlock is acquired and
+    /// released only for the duration of `dequeue()`. The policy is therefore:
+    /// "pre-release FS lock before any physical frame allocation".
     pub fn flush_batch(
         &mut self,
         queue: &WritebackQueue,
@@ -395,7 +395,7 @@ mod tests {
             .test_expect("ok");
         let peek = q.peek_next().test_expect("some");
         assert_eq!(peek.blob_id[0], 2);
-        assert_eq!(q.pending_count(), 1); // pas consommé
+        assert_eq!(q.pending_count(), 1); // not consumed
     }
 
     #[test]
@@ -444,7 +444,7 @@ mod tests {
         worker.process_one(&q, &mut write_fn).test_expect("ok");
         assert_eq!(worker.stats().entries_failed, 1);
         assert_eq!(worker.stats().retries_total, 1);
-        assert_eq!(q.pending_count(), 1); // réenqueué
+        assert_eq!(q.pending_count(), 1); // re-enqueued
     }
 
     #[test]
@@ -488,9 +488,9 @@ mod tests {
     }
 }
 
-// ─── Helpers de writeback ───────────────────────────────────────────────────
+// ─── Writeback helpers ───────────────────────────────────────────────────────
 
-/// Calcule les bytes sales totaux dans un vecteur d'entrées.
+/// Computes total dirty bytes in an entry vector.
 pub fn total_dirty_bytes(entries: &[WritebackEntry]) -> u64 {
     let mut total = 0u64;
     let mut i = 0usize;
@@ -501,7 +501,7 @@ pub fn total_dirty_bytes(entries: &[WritebackEntry]) -> u64 {
     total
 }
 
-/// Trie un vecteur d'entrées par priorité décroissante (bubble sort; RECUR-01).
+/// Sorts an entry vector by descending priority (bubble sort; RECUR-01).
 pub fn sort_by_priority(entries: &mut [WritebackEntry]) {
     let n = entries.len();
     if n < 2 {
@@ -521,7 +521,7 @@ pub fn sort_by_priority(entries: &mut [WritebackEntry]) {
     }
 }
 
-/// Deduplique les entrées par blob_id (conserve la plus récente).
+/// Deduplicates entries by blob_id (keeps the most recent).
 pub fn dedup_entries(entries: &mut Vec<WritebackEntry>) -> ExofsResult<()> {
     let mut result: Vec<WritebackEntry> = Vec::new();
     let mut i = 0usize;
@@ -549,7 +549,7 @@ pub fn dedup_entries(entries: &mut Vec<WritebackEntry>) -> ExofsResult<()> {
     Ok(())
 }
 
-// ─── Tests helpers ──────────────────────────────────────────────────────────
+// ─── Test helpers ────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests_helpers {
     use super::*;
@@ -586,7 +586,7 @@ mod tests_helpers {
     fn test_dedup_entries() {
         let mut entries = Vec::new();
         entries.push(WritebackEntry::new(make_id(1), 10, 32, 0));
-        entries.push(WritebackEntry::new(make_id(1), 20, 64, 0)); // plus récent
+        entries.push(WritebackEntry::new(make_id(1), 20, 64, 0)); // most recent
         entries.push(WritebackEntry::new(make_id(2), 5, 128, 0));
         dedup_entries(&mut entries).test_expect("ok");
         assert_eq!(entries.len(), 2);

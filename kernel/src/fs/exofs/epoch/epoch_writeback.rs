@@ -1,22 +1,22 @@
 // kernel/src/fs/exofs/epoch/epoch_writeback.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Writeback périodique des epochs — flush automatique et group commit
+// Periodic epoch writeback — automatic flush and group commit
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Ce module gère la politique de commit automatique :
-//   - Commit si delta > EPOCH_MAX_OBJECTS / 2 (mode préemptif, EPOCH-05).
-//   - Commit périodique toutes les N TSC-ticks (configurable).
-//   - Commit forcé sur fsync() depuis posix_bridge.
-//   - Group commit : coalescence des commits proches dans une fenêtre.
-//   - Backpressure : ralentissement des writers si le delta est saturé.
+// This module manages the automatic commit policy:
+//   - Commit if delta > EPOCH_MAX_OBJECTS / 2 (preemptive mode, EPOCH-05).
+//   - Periodic commit every N TSC-ticks (configurable).
+//   - Forced commit on fsync() from posix_bridge.
+//   - Group commit: coalescing nearby commits within a window.
+//   - Backpressure: throttling writers when the delta is saturated.
 //
-// RÈGLE EPOCH-05 : commit anticipé si EpochRoot > 500 objets.
-// RÈGLE EPOCH-03 : acquire EPOCH_COMMIT_LOCK avant chaque commit.
-// RÈGLE DAG-01   : pas d'import storage/ ni core/config/.
-// RÈGLE ARITH-02 : checked_add / saturating_* pour toute arithmétique.
-// RÈGLE OOM-02   : try_reserve avant push.
+// RULE EPOCH-05 : early commit if EpochRoot > 500 objects.
+// RULE EPOCH-03 : acquire EPOCH_COMMIT_LOCK before each commit.
+// RULE DAG-01   : no storage/ or core/config/ import.
+// RULE ARITH-02 : checked_add / saturating_* for all arithmetic.
+// RULE OOM-02   : try_reserve before push.
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -26,23 +26,23 @@ use crate::fs::exofs::epoch::epoch_delta::EpochDelta;
 use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
 // =============================================================================
-// Raisons de flush
+// Flush reasons
 // =============================================================================
 
-/// Raison déclenchant un flush de l'epoch courant.
+/// Reason triggering a flush of the current epoch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FlushReason {
-    /// Flush périodique automatique (timer TSC écoulé).
+    /// Automatic periodic flush (TSC timer elapsed).
     Periodic,
-    /// Delta saturé (>= EPOCH_MAX_OBJECTS / 2).
+    /// Delta saturated (>= EPOCH_MAX_OBJECTS / 2).
     DeltaFull,
-    /// fsync() explicite depuis userspace.
+    /// Explicit fsync() from userspace.
     Explicit,
-    /// Démontage du volume (flush final).
+    /// Volume unmount (final flush).
     Umount,
-    /// Mémoire sous pression — flush préventif.
+    /// Memory under pressure — preemptive flush.
     MemoryPressure,
-    /// Forçage externe via `force_commit()`.
+    /// External forcing via `force_commit()`.
     Forced,
 }
 
@@ -60,30 +60,30 @@ impl fmt::Display for FlushReason {
 }
 
 // =============================================================================
-// Décision de writeback
+// Writeback decision
 // =============================================================================
 
-/// Décision rendue par l'algorithme de scheduling du writeback.
+/// Decision returned by the writeback scheduling algorithm.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WritebackDecision {
-    /// Aucune action requise — attendre le prochain tick.
+    /// No action required — wait for the next tick.
     Hold,
-    /// Commit périodique requis (timer expiré).
+    /// Periodic commit required (timer expired).
     CommitPeriodic,
-    /// Commit immédiat requis (delta saturé).
+    /// Immediate commit required (delta saturated).
     CommitImmediate { reason: FlushReason },
-    /// Commit forcé (fsync, umount, pression mémoire).
+    /// Forced commit (fsync, umount, memory pressure).
     CommitForced { reason: FlushReason },
 }
 
 impl WritebackDecision {
-    /// Retourne `true` si la décision implique un commit.
+    /// Returns `true` if the decision implies a commit.
     #[inline]
     pub fn requires_commit(&self) -> bool {
         !matches!(self, WritebackDecision::Hold)
     }
 
-    /// Retourne la raison du flush si applicable.
+    /// Returns the flush reason if applicable.
     pub fn flush_reason(&self) -> Option<FlushReason> {
         match self {
             WritebackDecision::Hold => None,
@@ -110,27 +110,27 @@ impl fmt::Display for WritebackDecision {
 }
 
 // =============================================================================
-// Politique de backpressure
+// Backpressure policy
 // =============================================================================
 
-/// Politique de backpressure appliquée aux writers.
+/// Backpressure policy applied to writers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BackpressurePolicy {
-    /// Aucune restriction — delta < 25% de EPOCH_MAX_OBJECTS.
+    /// No restriction — delta < 25% of EPOCH_MAX_OBJECTS.
     None,
-    /// Avertissement — delta >= 25%.
+    /// Warning — delta >= 25%.
     Warn,
-    /// Ralentissement — delta >= 50%.
+    /// Throttling — delta >= 50%.
     Throttle,
-    /// Blocage total — delta >= 90%.
+    /// Full blocking — delta >= 90%.
     Block,
 }
 
 impl BackpressurePolicy {
-    /// Détermine la politique à partir du nombre d'entrées dans le delta.
+    /// Determines the policy from the number of entries in the delta.
     pub fn from_delta_len(len: usize) -> Self {
         let cap = EPOCH_MAX_OBJECTS;
-        // Utilise des divisions entières pour éviter fp arithmetic.
+        // Uses integer division to avoid fp arithmetic.
         if len >= cap.saturating_mul(9) / 10 {
             BackpressurePolicy::Block
         } else if len >= cap / 2 {
@@ -142,13 +142,13 @@ impl BackpressurePolicy {
         }
     }
 
-    /// Retourne `true` si les writers doivent être bloqués.
+    /// Returns `true` if writers must be blocked.
     #[inline]
     pub fn should_block(&self) -> bool {
         matches!(self, BackpressurePolicy::Block)
     }
 
-    /// Retourne `true` si les writers doivent être ralentis.
+    /// Returns `true` if writers must be throttled.
     #[inline]
     pub fn should_throttle(&self) -> bool {
         matches!(
@@ -170,26 +170,26 @@ impl fmt::Display for BackpressurePolicy {
 }
 
 // =============================================================================
-// Résultat d'un cycle de writeback
+// Writeback cycle result
 // =============================================================================
 
-/// Résultat d'un cycle de writeback exécuté.
+/// Result of an executed writeback cycle.
 #[derive(Copy, Clone, Debug)]
 pub struct WritebackCycleResult {
-    /// Epoch committé (None si aucun commit effectué).
+    /// Committed epoch (None if no commit was performed).
     pub committed_epoch: Option<EpochId>,
-    /// Nombre d'objets commités.
+    /// Number of committed objects.
     pub object_count: u32,
-    /// Durée du cycle en cycles TSC.
+    /// Cycle duration in TSC cycles.
     pub duration_cycles: u64,
-    /// Décision qui a déclenché ce cycle.
+    /// Decision that triggered this cycle.
     pub decision: WritebackDecision,
-    /// Politique de backpressure au moment du cycle.
+    /// Backpressure policy at the time of the cycle.
     pub backpressure: BackpressurePolicy,
 }
 
 impl WritebackCycleResult {
-    /// Résultat no-op (aucun commit).
+    /// No-op result (no commit).
     pub const fn noop() -> Self {
         Self {
             committed_epoch: None,
@@ -202,24 +202,24 @@ impl WritebackCycleResult {
 }
 
 // =============================================================================
-// Planificateur de flush
+// Flush scheduler
 // =============================================================================
 
-/// Planificateur de flush — decide quand déclencher un commit.
+/// Flush scheduler — decides when to trigger a commit.
 pub struct FlushSchedule {
-    /// Intervalle minimum entre deux commits périodiques (TSC ticks).
-    /// Défaut : ~10ms à 1 GHz (10 000 000 ticks).
+    /// Minimum interval between two periodic commits (TSC ticks).
+    /// Default: ~10ms at 1 GHz (10,000,000 ticks).
     min_interval_ticks: AtomicU64,
-    /// Fenêtre de coalescence de commits (TSC ticks).
-    /// Pendant cette fenêtre, un seul commit est déclenché.
+    /// Commit coalescing window (TSC ticks).
+    /// During this window, only one commit is triggered.
     coalesce_window_ticks: AtomicU64,
-    /// Seuil en % de EPOCH_MAX_OBJECTS déclenchant un commit immédiat.
-    /// Stocké comme numérateur pour (num / 100) * EPOCH_MAX_OBJECTS.
+    /// Threshold in % of EPOCH_MAX_OBJECTS triggering an immediate commit.
+    /// Stored as numerator for (num / 100) * EPOCH_MAX_OBJECTS.
     preempt_threshold_pct: AtomicU32,
 }
 
 impl FlushSchedule {
-    /// Crée un planificateur avec les valeurs par défaut.
+    /// Creates a scheduler with default values.
     pub const fn new() -> Self {
         Self {
             min_interval_ticks: AtomicU64::new(10_000_000),
@@ -228,71 +228,71 @@ impl FlushSchedule {
         }
     }
 
-    /// Définit l'intervalle minimum entre commits périodiques.
+    /// Sets the minimum interval between periodic commits.
     pub fn set_interval(&self, ticks: u64) {
         self.min_interval_ticks
             .store(ticks.max(1), Ordering::Relaxed);
     }
 
-    /// Définit la fenêtre de coalescence.
+    /// Sets the coalescing window.
     pub fn set_coalesce_window(&self, ticks: u64) {
         self.coalesce_window_ticks.store(ticks, Ordering::Relaxed);
     }
 
-    /// Définit le seuil de préemption (0–100%).
+    /// Sets the preemption threshold (0–100%).
     pub fn set_preempt_threshold_pct(&self, pct: u32) {
         let clamped = pct.min(100);
         self.preempt_threshold_pct.store(clamped, Ordering::Relaxed);
     }
 
-    /// Calcule le seuil absolu de préemption (nombre d'entrées).
+    /// Computes the absolute preemption threshold (number of entries).
     pub fn preempt_threshold(&self) -> usize {
         let pct = self.preempt_threshold_pct.load(Ordering::Relaxed) as usize;
         EPOCH_MAX_OBJECTS.saturating_mul(pct) / 100
     }
 
-    /// Retourne l'intervalle minimum en TSC ticks.
+    /// Returns the minimum interval in TSC ticks.
     pub fn interval_ticks(&self) -> u64 {
         self.min_interval_ticks.load(Ordering::Relaxed)
     }
 
-    /// Retourne la fenêtre de coalescence en TSC ticks.
+    /// Returns the coalescing window in TSC ticks.
     pub fn coalesce_window_ticks(&self) -> u64 {
         self.coalesce_window_ticks.load(Ordering::Relaxed)
     }
 }
 
-/// Planificateur de flush global.
+/// Global flush scheduler.
 pub static FLUSH_SCHEDULE: FlushSchedule = FlushSchedule::new();
 
 // =============================================================================
-// Contrôleur du writeback
+// Writeback controller
 // =============================================================================
 
-/// Contrôleur du thread de writeback — état atomique partagé.
+/// Writeback thread controller — shared atomic state.
 pub struct WritebackController {
-    /// Vrai si le thread de writeback est actif.
+    /// True if the writeback thread is active.
     running: AtomicBool,
-    /// TSC du dernier commit effectué.
+    /// TSC of the last completed commit.
     last_commit_tsc: AtomicU64,
-    /// Nombre de commits périodiques depuis le démarrage.
+    /// Number of periodic commits since startup.
     periodic_commits: AtomicU64,
-    /// Nombre de commits immédiats (delta saturé) depuis le démarrage.
+    /// Number of immediate commits (delta saturated) since startup.
     immediate_commits: AtomicU64,
-    /// Nombre de commits forcés (fsync, umount) depuis le démarrage.
+    /// Number of forced commits (fsync, umount) since startup.
     forced_commits: AtomicU64,
-    /// Nombre d'épisodes de backpressure (throttle ou block).
+    /// Number of backpressure episodes (throttle or block).
     backpressure_episodes: AtomicU64,
-    /// Nombre total d'objets commités.
+    /// Total number of committed objects.
     total_objects_committed: AtomicU64,
-    /// Vrai si un commit forcé est en attente.
+    /// True if a forced commit is pending.
     force_pending: AtomicBool,
-    /// Raison du commit forcé en attente (encodée comme u32).
+    /// Reason for pending forced commit (encoded as u32).
     force_reason_raw: AtomicU32,
 }
 
 impl WritebackController {
-    /// Crée un contrôleur initial.
+    /// Creates an initial controller.
     pub const fn new() -> Self {
         Self {
             running: AtomicBool::new(false),
@@ -307,23 +307,23 @@ impl WritebackController {
         }
     }
 
-    /// Lance le thread de writeback (appel unique au montage).
+    /// Starts the writeback thread (single call on mount).
     pub fn start(&self) {
         self.running.store(true, Ordering::SeqCst);
     }
 
-    /// Arrête le thread de writeback (appel au démontage).
+    /// Stops the writeback thread (call on unmount).
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    /// Retourne `true` si le thread est actif.
+    /// Returns `true` if the thread is active.
     #[inline]
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
     }
 
-    /// Enregistre un commit effectué (met à jour les compteurs et TSC).
+    /// Records a completed commit (updates counters and TSC).
     pub fn record_commit(&self, reason: FlushReason, tsc_now: u64, object_count: u32) {
         self.last_commit_tsc.store(tsc_now, Ordering::Relaxed);
         self.total_objects_committed
@@ -344,7 +344,7 @@ impl WritebackController {
 
         EPOCH_STATS.add_objects_committed(object_count as u64);
 
-        // Annule le force_pending si c'était un commit forcé.
+        // Clear force_pending if this was a forced commit.
         if matches!(
             reason,
             FlushReason::Forced | FlushReason::Explicit | FlushReason::Umount
@@ -353,7 +353,7 @@ impl WritebackController {
         }
     }
 
-    /// Retourne `true` si un flush périodique est dû (TSC dépassé).
+    /// Returns `true` if a periodic flush is due (TSC elapsed).
     #[inline]
     pub fn needs_periodic_flush(&self, tsc_now: u64) -> bool {
         let last = self.last_commit_tsc.load(Ordering::Relaxed);
@@ -361,7 +361,7 @@ impl WritebackController {
         tsc_now.saturating_sub(last) >= interval
     }
 
-    /// Force un commit au prochain tick du writeback.
+    /// Forces a commit on the next writeback tick.
     pub fn request_force_commit(&self, reason: FlushReason) {
         let raw = match reason {
             FlushReason::Explicit => 1u32,
@@ -374,7 +374,7 @@ impl WritebackController {
         self.force_pending.store(true, Ordering::Release);
     }
 
-    /// Retourne le commit forcé en attente (s'il y en a un).
+    /// Returns the pending forced commit (if any).
     pub fn take_force_pending(&self) -> Option<FlushReason> {
         if !self.force_pending.load(Ordering::Acquire) {
             return None;
@@ -389,13 +389,13 @@ impl WritebackController {
         Some(reason)
     }
 
-    /// Enregistre un épisode de backpressure.
+    /// Records a backpressure episode.
     #[inline]
     pub fn record_backpressure(&self) {
         self.backpressure_episodes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Collecte un snapshot des statistiques du contrôleur.
+    /// Collects a snapshot of controller statistics.
     pub fn stats(&self) -> WritebackStats {
         WritebackStats {
             running: self.running.load(Ordering::Relaxed),
@@ -409,34 +409,34 @@ impl WritebackController {
     }
 }
 
-/// Contrôleur global du writeback.
+/// Global writeback controller.
 pub static WRITEBACK_CTL: WritebackController = WritebackController::new();
 
 // =============================================================================
-// Statistiques de writeback
+// Writeback statistics
 // =============================================================================
 
-/// Snapshot immutable des statistiques du writeback.
+/// Immutable snapshot of writeback statistics.
 #[derive(Debug, Copy, Clone)]
 pub struct WritebackStats {
-    /// Vrai si le thread de writeback est actif.
+    /// True if the writeback thread is active.
     pub running: bool,
-    /// Commits périodiques effectués.
+    /// Periodic commits performed.
     pub periodic_commits: u64,
-    /// Commits immédiats (delta saturé).
+    /// Immediate commits (delta saturated).
     pub immediate_commits: u64,
-    /// Commits forcés (fsync, umount, etc.).
+    /// Forced commits (fsync, umount, etc.).
     pub forced_commits: u64,
-    /// Épisodes de backpressure (throttle + block).
+    /// Backpressure episodes (throttle + block).
     pub backpressure_episodes: u64,
-    /// Total des objets commités.
+    /// Total committed objects.
     pub total_objects_committed: u64,
-    /// TSC du dernier commit.
+    /// TSC of the last commit.
     pub last_commit_tsc: u64,
 }
 
 impl WritebackStats {
-    /// Nombre total de commits (tous types confondus).
+    /// Total number of commits (all types combined).
     #[inline]
     pub fn total_commits(&self) -> u64 {
         self.periodic_commits
@@ -465,24 +465,24 @@ impl fmt::Display for WritebackStats {
 }
 
 // =============================================================================
-// Algorithmes de décision
+// Decision algorithms
 // =============================================================================
 
-/// Détermine si un flush doit être déclenché à l'instant `tsc_now`.
+/// Determines whether a flush should be triggered at `tsc_now`.
 ///
-/// # Priorités (ordre décroissant)
-/// 1. Commit forcé en attente (force_pending).
-/// 2. Delta >= threshold (commit immédiat).
-/// 3. Timer périodique expiré.
+/// # Priorities (descending order)
+/// 1. Pending forced commit (force_pending).
+/// 2. Delta >= threshold (immediate commit).
+/// 3. Periodic timer expired.
 ///
-/// RÈGLE EPOCH-05 : flush si delta.len() >= EPOCH_MAX_OBJECTS / 2.
+/// RULE EPOCH-05: flush if delta.len() >= EPOCH_MAX_OBJECTS / 2.
 pub fn should_flush_now(delta: &EpochDelta, tsc_now: u64) -> WritebackDecision {
-    // 1. Commit forcé en attente ?
+    // 1. Pending forced commit?
     if let Some(reason) = WRITEBACK_CTL.take_force_pending() {
         return WritebackDecision::CommitForced { reason };
     }
 
-    // 2. Delta saturé ?
+    // 2. Delta saturated?
     let threshold = FLUSH_SCHEDULE.preempt_threshold();
     if delta.len() >= threshold {
         let bp = BackpressurePolicy::from_delta_len(delta.len());
@@ -494,7 +494,7 @@ pub fn should_flush_now(delta: &EpochDelta, tsc_now: u64) -> WritebackDecision {
         };
     }
 
-    // 3. Timer périodique ?
+    // 3. Periodic timer?
     if WRITEBACK_CTL.needs_periodic_flush(tsc_now) {
         return WritebackDecision::CommitPeriodic;
     }
@@ -502,75 +502,75 @@ pub fn should_flush_now(delta: &EpochDelta, tsc_now: u64) -> WritebackDecision {
     WritebackDecision::Hold
 }
 
-/// Décision simplifiée retournant `Option<FlushReason>` (compat. legacy).
+/// Simplified decision returning `Option<FlushReason>` (legacy compat.).
 ///
-/// Retourne `Some(FlushReason)` si un flush est requis, `None` sinon.
+/// Returns `Some(FlushReason)` if a flush is required, `None` otherwise.
 #[inline]
 pub fn should_flush_now_simple(delta: &EpochDelta, tsc_now: u64) -> Option<FlushReason> {
     should_flush_now(delta, tsc_now).flush_reason()
 }
 
-/// Enregistre le résultat d'un flush et met à jour les statistiques.
+/// Records the result of a flush and updates statistics.
 pub fn record_flush(reason: FlushReason, tsc_now: u64, object_count: u32) {
     WRITEBACK_CTL.record_commit(reason, tsc_now, object_count);
 }
 
-/// Retourne la politique de backpressure courante pour un delta donné.
+/// Returns the current backpressure policy for a given delta.
 #[inline]
 pub fn current_backpressure(delta: &EpochDelta) -> BackpressurePolicy {
     BackpressurePolicy::from_delta_len(delta.len())
 }
 
-/// Demande un commit forcé au prochain tick du writeback.
+/// Requests a forced commit on the next writeback tick.
 ///
-/// Thread-safe — peut être appelé depuis n'importe quel contexte.
+/// Thread-safe — can be called from any context.
 #[inline]
 pub fn request_force_commit(reason: FlushReason) {
     WRITEBACK_CTL.request_force_commit(reason);
 }
 
-/// Collecte les statistiques globales du writeback.
+/// Collects global writeback statistics.
 #[inline]
 pub fn writeback_stats() -> WritebackStats {
     WRITEBACK_CTL.stats()
 }
 
 // =============================================================================
-// Buffer de group commit
+// Group commit buffer
 // =============================================================================
 
-/// Entrée dans le buffer de group commit.
+/// Entry in the group commit buffer.
 #[derive(Copy, Clone, Debug)]
 pub struct GroupCommitEntry {
-    /// TSC du moment où l'écriture a été soumise.
+    /// TSC when the write was submitted.
     pub submitted_at: u64,
-    /// Nombre d'objets dans cette écriture.
+    /// Number of objects in this write.
     pub object_count: u32,
-    /// Vrai si c'est un fsync (commit forcé).
+    /// True if this is an fsync (forced commit).
     pub is_sync: bool,
 }
 
-/// Capacité maximale du buffer de group commit.
+/// Maximum capacity of the group commit buffer.
 pub const GROUP_COMMIT_CAPACITY: usize = 32;
 
-/// Buffer de group commit — coalescence des commits proches.
+/// Group commit buffer — coalesces nearby commits.
 ///
-/// Protégé par le EPOCH_COMMIT_LOCK externe, donc pas de SpinLock interne.
+/// Protected by the external EPOCH_COMMIT_LOCK, so no internal SpinLock.
 pub struct GroupCommitBuffer {
-    /// Entrées en attente de commit.
+    /// Entries pending commit.
     entries: [GroupCommitEntry; GROUP_COMMIT_CAPACITY],
-    /// Nombre d'entrées valides.
+    /// Number of valid entries.
     count: usize,
-    /// TSC de la première entrée ajoutée dans la fenêtre courante.
+    /// TSC of the first entry added in the current window.
     window_start_tsc: u64,
-    /// Nombre total de flushes effectués.
+    /// Total number of flushes performed.
     total_flushes: u64,
-    /// Nombre total d'entrées coalesçées.
+    /// Total number of coalesced entries.
     total_coalesced: u64,
 }
 
 impl GroupCommitBuffer {
-    /// Crée un buffer vide.
+    /// Creates an empty buffer.
     pub const fn new() -> Self {
         const EMPTY_ENTRY: GroupCommitEntry = GroupCommitEntry {
             submitted_at: 0,
@@ -586,9 +586,9 @@ impl GroupCommitBuffer {
         }
     }
 
-    /// Ajoute une entrée au buffer.
+    /// Adds an entry to the buffer.
     ///
-    /// Retourne `Err(ExofsError::QuotaExceeded)` si le buffer est plein.
+    /// Returns `Err(ExofsError::QuotaExceeded)` if the buffer is full.
     pub fn push(&mut self, entry: GroupCommitEntry) -> ExofsResult<()> {
         use crate::fs::exofs::core::ExofsError;
         if self.count >= GROUP_COMMIT_CAPACITY {
@@ -602,9 +602,9 @@ impl GroupCommitBuffer {
         Ok(())
     }
 
-    /// Vide le buffer et retourne le nombre d'objets total.
+    /// Drains the buffer and returns the total object count.
     ///
-    /// Appelé après chaque commit réussi.
+    /// Called after each successful commit.
     pub fn drain(&mut self) -> GroupCommitSummary {
         let mut total_objects: u32 = 0;
         let mut has_sync = false;
@@ -626,7 +626,7 @@ impl GroupCommitBuffer {
         }
     }
 
-    /// Retourne `true` si la fenêtre de coalescence est expirée.
+    /// Returns `true` if the coalescing window has expired.
     pub fn is_window_expired(&self, tsc_now: u64) -> bool {
         if self.count == 0 {
             return false;
@@ -635,25 +635,25 @@ impl GroupCommitBuffer {
         tsc_now.saturating_sub(self.window_start_tsc) >= window
     }
 
-    /// Retourne le nombre d'entrées en attente.
+    /// Returns the number of pending entries.
     #[inline]
     pub fn pending_count(&self) -> usize {
         self.count
     }
 
-    /// Retourne `true` si le buffer est vide.
+    /// Returns `true` if the buffer is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    /// Retourne `true` si le buffer est plein.
+    /// Returns `true` if the buffer is full.
     #[inline]
     pub fn is_full(&self) -> bool {
         self.count >= GROUP_COMMIT_CAPACITY
     }
 
-    /// Statistiques du buffer de group commit.
+    /// Group commit buffer statistics.
     pub fn stats(&self) -> GroupCommitStats {
         GroupCommitStats {
             pending: self.count as u32,
@@ -663,25 +663,25 @@ impl GroupCommitBuffer {
     }
 }
 
-/// Résumé d'un group commit drainé.
+/// Summary of a drained group commit.
 #[derive(Debug, Copy, Clone)]
 pub struct GroupCommitSummary {
-    /// Nombre d'entrées coalesçées dans ce flush.
+    /// Number of entries coalesced into this flush.
     pub entries_coalesced: u32,
-    /// Nombre total d'objets.
+    /// Total number of objects.
     pub total_objects: u32,
-    /// Vrai si au moins un fsync était en attente.
+    /// True if at least one fsync was pending.
     pub has_sync: bool,
 }
 
-/// Statistiques du GroupCommitBuffer.
+/// Statistics of the GroupCommitBuffer.
 #[derive(Debug, Copy, Clone)]
 pub struct GroupCommitStats {
-    /// Entrées actuellement en attente.
+    /// Currently pending entries.
     pub pending: u32,
-    /// Nombre de flushes effectués.
+    /// Number of flushes performed.
     pub total_flushes: u64,
-    /// Nombre total d'entrées coalesçées.
+    /// Total number of coalesced entries.
     pub total_coalesced: u64,
 }
 

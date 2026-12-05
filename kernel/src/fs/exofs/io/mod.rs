@@ -1,4 +1,4 @@
-//! mod.rs — Module IO ExoFS (façade de câblage).
+//! mod.rs — ExoFS IO module (wiring facade).
 
 pub mod async_io;
 pub mod buffered_io;

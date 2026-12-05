@@ -1,21 +1,21 @@
 // kernel/src/fs/exofs/gc/sweeper.rs
 //
 // ==============================================================================
-// Phase de Balayage (Sweep Phase) pour le GC tricolore
+// Sweep Phase for the Tricolor GC
 // Ring 0 . no_std . Exo-OS
 //
-// Ce module implemente la phase de balayage du GC tricolore :
-//   Apres le marquage, les blobs restes BLANCS sont orphelins.
-//   Le sweeper les collecte et les place dans la file de suppression differee.
+// This module implements the sweep phase of the tricolor GC:
+//   After marking, blobs that remain WHITE are orphans.
+//   The sweeper collects them and places them into the deferred delete queue.
 //
-// Conformite :
-//   GC-01 : suppression differee via BLOB_REFCOUNT (min 2 epochs)
-//   GC-07 : jamais supprimer un blob EPOCH_PINNED
-//   DEAD-01 : jamais acquerir EPOCH_COMMIT_LOCK
-//   RECUR-01 : traitement iteratif
+// Compliance:
+//   GC-01 : deferred deletion via BLOB_REFCOUNT (min 2 epochs)
+//   GC-07 : never delete an EPOCH_PINNED blob
+//   DEAD-01 : never acquire EPOCH_COMMIT_LOCK
+//   RECUR-01 : iterative processing
 //   ARITH-02 : checked_add / saturating_*
-//   OOM-02 : try_reserve avant push
-//   DAG-01 : pas d'import de ipc/, process/, arch/
+//   OOM-02 : try_reserve before push
+//   DAG-01 : no imports from ipc/, process/, arch/
 // ==============================================================================
 
 use alloc::vec::Vec;
@@ -31,13 +31,13 @@ use crate::scheduler::sync::spinlock::SpinLock;
 use alloc::vec::Vec as AllocVec;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Nombre maximal de blobs balayés par passe.
+/// Maximum number of blobs swept per pass.
 pub const MAX_SWEEP_PER_PASS: usize = 131_072;
 
-/// Taille d'un batch de balayage (GC-05 : non bloquant).
+/// Sweep batch size (GC-05: non-blocking).
 pub const SWEEP_BATCH_SIZE: usize = 512;
 
 const IMMUTABLE_META_KEY: &[u8] = b"immutable";
@@ -60,27 +60,27 @@ fn is_immutable_blob(blob_id: BlobId) -> ExofsResult<bool> {
 }
 
 // ==============================================================================
-// SweeperResult — resultat complet de la phase de balayage
+// SweeperResult — full result of the sweep phase
 // ==============================================================================
 
-/// Résultat d'une phase de balayage.
+/// Result of a sweep phase.
 #[derive(Debug, Default, Clone)]
 pub struct SweeperResult {
-    /// Blobs blancs trouves apres le marquage.
+    /// White blobs found after marking.
     pub white_blobs_found: u64,
-    /// Blobs effectivement envoyes en suppression differee (GC-01).
+    /// Blobs actually sent to deferred deletion (GC-01).
     pub blobs_deferred: u64,
-    /// Blobs sautes car EPOCH_PINNED (GC-07).
+    /// Blobs skipped because EPOCH_PINNED (GC-07).
     pub pinned_skipped: u64,
-    /// Blobs sautes car ref_count > 0 (encore references).
+    /// Blobs skipped because ref_count > 0 (still referenced).
     pub refcount_skipped: u64,
-    /// Octets liberes (suppression differee programmee).
+    /// Bytes freed (deferred deletion scheduled).
     pub bytes_deferred: u64,
-    /// Erreurs de file pleine.
+    /// Queue-full errors.
     pub deferred_full_errs: u64,
-    /// Batches de balayage executes.
+    /// Sweep batches executed.
     pub batches_executed: u64,
-    /// Phase complete (tous les blobs blancs traites).
+    /// Phase complete (all white blobs processed).
     pub phase_complete: bool,
 }
 
@@ -101,17 +101,17 @@ impl fmt::Display for SweeperResult {
 }
 
 // ==============================================================================
-// SweepConfig — configuration du sweeper
+// SweepConfig — sweeper configuration
 // ==============================================================================
 
-/// Configuration de la phase de balayage.
+/// Sweep phase configuration.
 #[derive(Debug, Clone)]
 pub struct SweepConfig {
-    /// Taille d'un batch de balayage.
+    /// Size of a sweep batch.
     pub batch_size: usize,
-    /// Nombre maximal de blobs par passe.
+    /// Maximum number of blobs per pass.
     pub max_per_pass: usize,
-    /// Epoch courante pour la file de suppression differee.
+    /// Current epoch for the deferred delete queue.
     pub current_epoch: EpochId,
 }
 
@@ -126,7 +126,7 @@ impl Default for SweepConfig {
 }
 
 // ==============================================================================
-// SweeperInner — etat interne
+// SweeperInner — internal state
 // ==============================================================================
 
 struct SweeperInner {
@@ -136,10 +136,10 @@ struct SweeperInner {
 }
 
 // ==============================================================================
-// Sweeper — facade thread-safe
+// Sweeper — thread-safe facade
 // ==============================================================================
 
-/// Balayeur GC : collecte les blobs blancs apres la phase de marquage.
+/// GC sweeper: collects white blobs after the marking phase.
 pub struct Sweeper {
     inner: SpinLock<SweeperInner>,
 }
@@ -182,15 +182,15 @@ impl Sweeper {
         self.inner.lock().config.current_epoch = epoch;
     }
 
-    // ── Phase de balayage principale ────────────────────────────────────────
+    // ── Main sweep phase ─────────────────────────────────────────────────────
 
-    /// Lance la phase de balayage sur `workspace`.
+    /// Runs the sweep phase on `workspace`.
     ///
-    /// Extrait tous les blobs BLANCS restants apres le marquage,
-    /// et les defere pour suppression via BLOB_REFCOUNT (GC-01).
+    /// Extracts all remaining WHITE blobs after marking,
+    /// and defers them for deletion via BLOB_REFCOUNT (GC-01).
     ///
-    /// GC-07 : les blobs EPOCH_PINNED sont skipes.
-    /// GC-05 : traitement par batches pour eviter le blocage.
+    /// GC-07: EPOCH_PINNED blobs are skipped.
+    /// GC-05: batch processing to avoid blocking.
     pub fn run_sweep_phase(&self, workspace: &mut TricolorWorkspace) -> ExofsResult<SweeperResult> {
         let (batch_size, max_per_pass, current_epoch) = {
             let g = self.inner.lock();
@@ -201,17 +201,17 @@ impl Sweeper {
             )
         };
 
-        // Recuperer tous les blobs blancs du workspace.
-        // collect_white() retourne Vec<(BlobId, phys_size)>.
+        // Retrieve all white blobs from the workspace.
+        // collect_white() returns Vec<(BlobId, phys_size)>.
         let white_pairs: Vec<(BlobId, u64)> = workspace.collect_white();
-        // On extrait seulement les BlobIds pour le traitement par batch.
+        // Extract only BlobIds for batch processing.
         let white_blobs: Vec<BlobId> = white_pairs.iter().map(|(b, _)| *b).collect();
         let total_white = white_blobs.len();
 
         let mut result = SweeperResult::default();
         result.white_blobs_found = total_white as u64;
 
-        // Traitement par batches (RECUR-01, GC-05).
+        // Batch processing (RECUR-01, GC-05).
         let mut processed = 0usize;
         let mut batch_start = 0usize;
 
@@ -241,16 +241,16 @@ impl Sweeper {
             result.phase_complete = true;
         }
 
-        // Mise a jour des metriques globales.
+        // Update global metrics.
         GC_METRICS.add_blobs_collected(result.blobs_deferred);
         GC_METRICS.add_bytes_freed(result.bytes_deferred);
         GC_METRICS.add_deferred_flushed(result.blobs_deferred);
         GC_METRICS.add_pinned_skipped(result.pinned_skipped);
 
-        // Enregistrement dans l'etat GC.
+        // Record in GC state.
         GC_STATE.record_scanned(result.blobs_deferred);
 
-        // Mise a jour des stats internes.
+        // Update internal stats.
         {
             let mut g = self.inner.lock();
             g.pass_count = g.pass_count.saturating_add(1);
@@ -269,7 +269,7 @@ impl Sweeper {
         Ok(result)
     }
 
-    /// Traite un batch de blobs blancs.
+    /// Processes a batch of white blobs.
     fn sweep_batch(
         &self,
         batch: &[BlobId],
@@ -278,10 +278,10 @@ impl Sweeper {
         let mut br = BatchSweepResult::default();
 
         for &blob_id in batch {
-            // Recuperer l'epoch de creation du blob depuis BLOB_REFCOUNT.
+            // Retrieve blob creation epoch from BLOB_REFCOUNT.
             let (create_epoch, phys_size) = BLOB_REFCOUNT.get_epoch_and_size(&blob_id);
 
-            // GC-07 : ne pas supprimer si epoch pinnee.
+            // GC-07: do not delete if epoch is pinned.
             if is_epoch_pinned(create_epoch) {
                 br.pinned_skipped = br.pinned_skipped.saturating_add(1);
                 continue;
@@ -291,23 +291,23 @@ impl Sweeper {
                 continue;
             }
 
-            // Verifier le ref_count avant de decrements (securite).
+            // Verify ref_count before decrementing (safety).
             let rc = BLOB_REFCOUNT.get_count(&blob_id);
             if rc > 0 {
-                // Encore reference — ne pas supprimer.
+                // Still referenced — do not delete.
                 br.refcount_skipped = br.refcount_skipped.saturating_add(1);
                 continue;
             }
 
-            // Le blob est deja a zero : l'ajouter dans la file differee sans
-            // sous-decrementer le compteur.
+            // Blob is already at zero: add to the deferred queue without
+            // underflowing the counter.
             match BLOB_REFCOUNT.queue_zero(&blob_id, current_epoch) {
                 Ok(_) => {
                     br.blobs_deferred = br.blobs_deferred.saturating_add(1);
                     br.bytes_deferred = br.bytes_deferred.saturating_add(phys_size);
                 }
                 Err(ExofsError::Resource) => {
-                    // File de suppression differee pleine.
+                    // Deferred delete queue is full.
                     br.deferred_full_errs = br.deferred_full_errs.saturating_add(1);
                 }
                 Err(_) => {
@@ -319,11 +319,11 @@ impl Sweeper {
         Ok(br)
     }
 
-    // ── Duree de vie de la file differee ─────────────────────────────────────
+    // ── Deferred queue lifetime ──────────────────────────────────────────────
 
-    /// Vide la file de suppression differee pour les blobs eligibles.
+    /// Flushes the deferred delete queue for eligible blobs.
     ///
-    /// GC-01 : seuls les blobs avec `min_epoch <= current_epoch` sont liberes.
+    /// GC-01: only blobs with `min_epoch <= current_epoch` are freed.
     pub fn flush_deferred(&self, current_epoch: EpochId) -> ExofsResult<u64> {
         let deferred_entries = BLOB_REFCOUNT.flush_deferred(current_epoch);
         let mut bytes_freed: u64 = 0;
@@ -345,19 +345,19 @@ impl Sweeper {
         Ok(flushed)
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
-    /// Stats cumulees.
+    /// Cumulative stats.
     pub fn total_result(&self) -> SweeperResult {
         self.inner.lock().total_result.clone()
     }
 
-    /// Nombre de passes.
+    /// Number of passes.
     pub fn pass_count(&self) -> u64 {
         self.inner.lock().pass_count
     }
 
-    /// Reset des stats.
+    /// Reset stats.
     pub fn reset_stats(&self) {
         let mut g = self.inner.lock();
         g.total_result = SweeperResult::default();
@@ -366,7 +366,7 @@ impl Sweeper {
 }
 
 // ==============================================================================
-// BatchSweepResult — interne
+// BatchSweepResult — internal
 // ==============================================================================
 
 #[derive(Default)]
@@ -379,10 +379,10 @@ struct BatchSweepResult {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Balayeur GC global.
+/// Global GC sweeper.
 pub static SWEEPER: Sweeper = Sweeper::new();
 
 // ==============================================================================
@@ -404,7 +404,7 @@ mod tests {
     }
 
     fn white_node(b: u8) -> BlobNode {
-        // ref_count = 0, non pine, epoch = 0
+        // ref_count = 0, unpinned, epoch = 0
         BlobNode::new(bid(b), 512, 0, 0, 0, false)
     }
 
@@ -421,11 +421,11 @@ mod tests {
     fn test_sweep_finds_white_blobs() {
         let sweeper = Sweeper::new();
         let mut ws = TricolorWorkspace::new().test_unwrap();
-        // Inserer 3 noeuds blancs (non grises, non noircis).
+        // Insert 3 white nodes (neither greyed nor blackened).
         ws.insert_node(white_node(1));
         ws.insert_node(white_node(2));
         ws.insert_node(white_node(3));
-        // Tous sont blancs.
+        // All are white.
         let result = sweeper.run_sweep_phase(&mut ws).test_unwrap();
         assert_eq!(result.white_blobs_found, 3);
     }
@@ -434,14 +434,14 @@ mod tests {
     fn test_sweep_black_nodes_not_sweeped() {
         let sweeper = Sweeper::new();
         let mut ws = TricolorWorkspace::new().test_unwrap();
-        // Noeud grey -> black (marque vivant)
+        // Node grey -> black (marked live)
         ws.insert_node(white_node(1));
         ws.grey(bid(1)).test_unwrap();
         ws.blacken(&bid(1));
-        // Noeud blanc
+        // White node
         ws.insert_node(white_node(2));
         let result = sweeper.run_sweep_phase(&mut ws).test_unwrap();
-        // Seul le noeud blanc est trouve.
+        // Only the white node is found.
         assert_eq!(result.white_blobs_found, 1);
     }
 

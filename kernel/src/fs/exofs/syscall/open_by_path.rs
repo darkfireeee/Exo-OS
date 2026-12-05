@@ -1,27 +1,27 @@
 //! open_by_path.rs — SYS_EXOFS_OPEN_BY_PATH (519)
 //!
-//! **FIX BUG-01** — open() POSIX combiné Ring0.
+//! **FIX BUG-01** — Ring0 combined POSIX open().
 //!
-//! ## Problème (BUG-01)
-//! musl génère `syscall(500, path, flags)` en UN seul appel pour open().
-//! Mais ExoFS nécessite DEUX appels : PATH_RESOLVE puis OBJECT_OPEN.
-//! Impossible à mapper sur un seul syscall 500.
+//! ## Problem (BUG-01)
+//! musl generates `syscall(500, path, flags)` in ONE call for open().
+//! However, ExoFS requires TWO calls: PATH_RESOLVE then OBJECT_OPEN.
+//! Impossible to map onto a single syscall 500.
 //!
 //! ## Solution
-//! SYS_EXOFS_OPEN_BY_PATH (519) enchaîne `path_resolve()` + `object_open()`
-//! **atomiquement en Ring0**. musl-exo : `#define __NR_open 519`.
+//! SYS_EXOFS_OPEN_BY_PATH (519) chains `path_resolve()` + `object_open()`
+//! **atomically in Ring0**. musl-exo: `#define __NR_open 519`.
 //!
-//! RÈGLE 9  : copy_from_user() pour TOUT pointeur userspace entrant.
-//! RÈGLE 10 : buffer chemin sur le tas.
-//! RECUR-01 : zéro boucle for.
-//! OOM-02   : try_reserve() avant push().
+//! RULE 9  : copy_from_user() for EVERY incoming userspace pointer.
+//! RULE 10 : path buffer on the heap.
+//! RECUR-01: zero for-loops.
+//! OOM-02  : try_reserve() before push().
 
 use super::validation::{exofs_err_to_errno, read_user_path_heap, CapabilityType, EFAULT, ENOENT};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes flags open()
+// open() flag constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[allow(dead_code)]
@@ -44,17 +44,17 @@ const O_NONBLOCK: u32 = 0x0800;
 const O_CLOEXEC: u32 = 0x0008_0000;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique combinée path_resolve + object_open
+// Combined path_resolve + object_open logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Ouvre un objet ExoFS directement depuis son chemin.
+/// Opens an ExoFS object directly from its path.
 ///
-/// Exécute atomiquement en Ring0 :
-///   1. Résolution du chemin → BlobId (hash)
-///   2. Ouverture de l'objet → fd
+/// Executes atomically in Ring0:
+///   1. Path resolution -> BlobId (hash)
+///   2. Object opening -> fd
 ///
-/// La résolution et l'ouverture sont atomiques par rapport aux autres syscalls
-/// du même processus (aucune race entre les deux étapes).
+/// Resolution and opening are atomic with respect to other syscalls
+/// from the same process (no race between the two steps).
 fn open_by_path_inner(
     path_bytes: &[u8],
     path_len: usize,
@@ -79,7 +79,7 @@ fn open_by_path_inner(
     let open_args = crate::fs::exofs::syscall::object_open::OpenArgs {
         flags: flags,
         mode: mode,
-        epoch_id: 0, // epoch courante
+        epoch_id: 0, // current epoch
         owner_uid: 0,
         size_hint: 0,
         _reserved: [0u64; 2],
@@ -91,30 +91,30 @@ fn open_by_path_inner(
 // Handler syscall (SYS_EXOFS_OPEN_BY_PATH = 519)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Handler de SYS_EXOFS_OPEN_BY_PATH (519).
+/// Handler for SYS_EXOFS_OPEN_BY_PATH (519).
 ///
-/// ## ABI musl-exo (LIB-01 / BUG-01)
-/// musl appelle `syscall(519, path_ptr, flags, mode)` — PAS de path_len séparé.
-/// Le chemin est null-terminated (lu via `read_user_path_heap`).
+/// ## musl-exo ABI (LIB-01 / BUG-01)
+/// musl calls `syscall(519, path_ptr, flags, mode)` — NO separate path_len.
+/// The path is null-terminated (read via `read_user_path_heap`).
 ///
-/// Signature : `(path_ptr: u64, flags: u64, mode: u64) → fd ou -errno`
+/// Signature: `(path_ptr: u64, flags: u64, mode: u64) -> fd or -errno`
 ///
-/// RÈGLE 9 : copy_from_user via read_user_path_heap (null-terminated, heap).
-/// SYS-05  : Refuse ptr null. La longueur est inférée depuis le null-terminator.
+/// RULE 9: copy_from_user via read_user_path_heap (null-terminated, heap).
+/// SYS-05: Reject null ptr. Length is inferred from the null-terminator.
 pub fn sys_exofs_open_by_path(
     path_ptr: u64,
-    flags: u64, // arg1 : musl envoie flags ici (pas path_len)
-    mode: u64,  // arg2 : musl envoie mode ici
+    flags: u64, // arg1: musl passes flags here (not path_len)
+    mode: u64,  // arg2: musl passes mode here
     _a4: u64,
     _a5: u64,
     cap_rights: u64,
 ) -> i64 {
-    // SYS-05 : Refuser pointeur null
+    // SYS-05: Reject null pointer
     if path_ptr == 0 {
         return EFAULT;
     }
 
-    // SYS-01 : copy_from_user — lit le chemin null-terminated sur le tas
+    // SYS-01: copy_from_user — reads the null-terminated path onto the heap
     let mut path_bytes = Vec::new();
     let actual_len = match read_user_path_heap(path_ptr, &mut path_bytes) {
         Ok(n) => n,
@@ -137,8 +137,8 @@ pub fn sys_exofs_open_by_path(
     } else {
         CapabilityType::ExoFsOpenByPathRead
     };
-    // FIX-SEC-T0.3 : open permissif (durci TIER 1) ; la cap RÉELLE est mintée après
-    // ouverture (le faux verify_cap conditionnel était bypassable avec cap_rights=0).
+    // FIX-SEC-T0.3: permissive open (hardened TIER 1); REAL cap is minted after
+    // opening (the fake conditional verify_cap was bypassable with cap_rights=0).
     let _ = cap_rights;
     let _ = cap;
 

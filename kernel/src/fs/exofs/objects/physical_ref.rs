@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — physical_ref.rs
-// Référence typée à la ressource physique d'un LogicalObject.
-// Règles :
-//   REFCNT-01 : le ref-count est dans PhysicalBlobInMemory, pas ici
-//   SEC-04    : jamais de contenu secret dans les logs/stats
+// Typed reference to the physical resource of a LogicalObject.
+// Rules:
+//   REFCNT-01 : the ref-count lives in PhysicalBlobInMemory, not here
+//   SEC-04    : never include secret content in logs/stats
 //   ARITH-02  : checked_add / saturating_*
 
 use alloc::sync::Arc;
@@ -15,56 +15,56 @@ use crate::fs::exofs::objects::physical_blob::PhysicalBlobInMemory;
 
 // ── PhysicalRef ────────────────────────────────────────────────────────────────
 
-/// Référence à la ressource physique d'un `LogicalObject`.
+/// Reference to the physical resource of a `LogicalObject`.
 ///
-/// Un `LogicalObject` peut stocker ses données de trois façons :
-/// - **Blob** : pointeur vers un `PhysicalBlobInMemory` partagé (dédupliqué).
-/// - **Inline** : données embarquées directement dans l'objet (< 512 B).
-/// - **Empty** : aucune donnée (objet de métadonnées pur, répertoire vide, …).
+/// A `LogicalObject` can store its data in three ways:
+/// - **Blob**: pointer to a shared (deduplicated) `PhysicalBlobInMemory`.
+/// - **Inline**: data embedded directly inside the object (< 512 B).
+/// - **Empty**: no data (pure metadata object, empty directory, ...).
 ///
-/// La variante `Blob` tient un `Arc<PhysicalBlobInMemory>` ; la durée
-/// de vie du P-Blob est donc liée à celle de ce `PhysicalRef`.
+/// The `Blob` variant holds an `Arc<PhysicalBlobInMemory>`; the P-Blob's
+/// lifetime is therefore tied to this `PhysicalRef`.
 #[derive(Clone)]
 pub enum PhysicalRef {
-    /// Données persistées dans un P-Blob externe (dédupliqué ou non).
+    /// Data persisted in an external P-Blob (deduplicated or not).
     ///
-    /// Selon la spec 2.2, la variante `Unique` ou `Shared` est indiquée
-    /// via les flags du `LogicalObject`. Ici on unifie les deux dans `Blob`.
+    /// Per spec 2.2, `Unique` vs `Shared` is indicated via the
+    /// `LogicalObject` flags. Both are unified into `Blob` here.
     Blob(Arc<PhysicalBlobInMemory>),
 
-    /// Données embarquées dans le `LogicalObject` (< `INLINE_DATA_MAX`).
+    /// Data embedded in the `LogicalObject` (< `INLINE_DATA_MAX`).
     Inline(InlineData),
 
-    /// Objet sans données (métadonnées pures, répertoire vide, compteur, …).
+    /// Object without data (pure metadata, empty directory, counter, ...).
     Empty,
 }
 
 impl PhysicalRef {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Crée un `PhysicalRef` pointant vers un P-Blob.
+    /// Creates a `PhysicalRef` pointing to a P-Blob.
     #[inline]
     pub fn from_blob(blob: Arc<PhysicalBlobInMemory>) -> Self {
         Self::Blob(blob)
     }
 
-    /// Crée un `PhysicalRef` inline depuis des données brutes.
+    /// Creates an inline `PhysicalRef` from raw data.
     ///
-    /// Retourne `ExofsError::InlineTooLarge` si `data` dépasse 512 octets.
+    /// Returns `ExofsError::InlineTooLarge` if `data` exceeds 512 bytes.
     pub fn from_inline_data(data: &[u8]) -> ExofsResult<Self> {
         let id = InlineData::from_slice(data)?;
         Ok(Self::Inline(id))
     }
 
-    /// Crée un `PhysicalRef` vide.
+    /// Creates an empty `PhysicalRef`.
     #[inline]
     pub fn empty() -> Self {
         Self::Empty
     }
 
-    // ── Requêtes ──────────────────────────────────────────────────────────────
+    // ── Queries ───────────────────────────────────────────────────────────────
 
-    /// Retourne le `BlobId` si la référence est un P-Blob.
+    /// Returns the `BlobId` if the reference is a P-Blob.
     pub fn blob_id(&self) -> Option<BlobId> {
         match self {
             Self::Blob(b) => Some(b.blob_id),
@@ -72,7 +72,7 @@ impl PhysicalRef {
         }
     }
 
-    /// Retourne l'offset disque si la référence est un P-Blob.
+    /// Returns the disk offset if the reference is a P-Blob.
     pub fn disk_offset(&self) -> Option<DiskOffset> {
         match self {
             Self::Blob(b) => Some(b.data_offset),
@@ -80,10 +80,10 @@ impl PhysicalRef {
         }
     }
 
-    /// Retourne la taille logique des données (en octets).
+    /// Returns the logical data size (in bytes).
     ///
-    /// - Blob   → `data_size` (données sur disque).
-    /// - Inline → longueur des données inline.
+    /// - Blob   → `data_size` (data on disk).
+    /// - Inline → length of inline data.
     /// - Empty  → 0.
     pub fn size(&self) -> u64 {
         match self {
@@ -93,7 +93,7 @@ impl PhysicalRef {
         }
     }
 
-    /// Retourne la taille originale (avant compression).
+    /// Returns the original size (before compression).
     pub fn original_size(&self) -> u64 {
         match self {
             Self::Blob(b) => b.original_size,
@@ -102,25 +102,25 @@ impl PhysicalRef {
         }
     }
 
-    /// Retourne `true` si la référence est un P-Blob.
+    /// Returns `true` if the reference is a P-Blob.
     #[inline]
     pub fn is_blob(&self) -> bool {
         matches!(self, Self::Blob(_))
     }
 
-    /// Retourne `true` si les données sont inline.
+    /// Returns `true` if the data is inline.
     #[inline]
     pub fn is_inline(&self) -> bool {
         matches!(self, Self::Inline(_))
     }
 
-    /// Retourne `true` si l'objet n'a pas de données.
+    /// Returns `true` if the object has no data.
     #[inline]
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
 
-    /// Retourne le P-Blob sous-jacent, si présent.
+    /// Returns the underlying P-Blob, if present.
     pub fn as_blob(&self) -> Option<&Arc<PhysicalBlobInMemory>> {
         match self {
             Self::Blob(b) => Some(b),
@@ -128,7 +128,7 @@ impl PhysicalRef {
         }
     }
 
-    /// Retourne les données inline, si présentes.
+    /// Returns the inline data, if present.
     pub fn as_inline(&self) -> Option<&InlineData> {
         match self {
             Self::Inline(d) => Some(d),
@@ -136,7 +136,7 @@ impl PhysicalRef {
         }
     }
 
-    /// Retourne les données inline mutables, si présentes.
+    /// Returns mutable inline data, if present.
     pub fn as_inline_mut(&mut self) -> Option<&mut InlineData> {
         match self {
             Self::Inline(d) => Some(d),
@@ -144,16 +144,16 @@ impl PhysicalRef {
         }
     }
 
-    // ── Opérations de ref-count (délégation) ─────────────────────────────────
+    // ── Ref-count operations (delegation) ────────────────────────────────────
 
-    /// Incrémente le ref-count du P-Blob, si applicable.
+    /// Increments the P-Blob ref-count, if applicable.
     pub fn inc_ref(&self) {
         if let Self::Blob(b) = self {
             b.inc_ref();
         }
     }
 
-    /// Décrémente le ref-count du P-Blob, si applicable.
+    /// Decrements the P-Blob ref-count, if applicable.
     ///
     pub fn dec_ref(&self) -> ExofsResult<u32> {
         match self {
@@ -162,7 +162,7 @@ impl PhysicalRef {
         }
     }
 
-    /// Retourne le ref-count courant.
+    /// Returns the current ref-count.
     pub fn ref_count(&self) -> u32 {
         match self {
             Self::Blob(b) => b.ref_count(),
@@ -170,11 +170,11 @@ impl PhysicalRef {
         }
     }
 
-    // ── Vérification ──────────────────────────────────────────────────────────
+    // ── Verification ──────────────────────────────────────────────────────────
 
-    /// Vérifie que le contenu `data` correspond au `blob_id` (HASH-01).
+    /// Verifies that content `data` matches `blob_id` (HASH-01).
     ///
-    /// Pour les variants non-Blob, retourne toujours `true` (rien à vérifier).
+    /// For non-Blob variants, checks inline match or emptiness.
     pub fn verify_content(&self, data: &[u8]) -> bool {
         match self {
             Self::Blob(b) => b.verify_content(data),
@@ -185,7 +185,7 @@ impl PhysicalRef {
 
     // ── Validation ────────────────────────────────────────────────────────────
 
-    /// Valide la cohérence de la référence physique.
+    /// Validates the consistency of the physical reference.
     pub fn validate(&self) -> ExofsResult<()> {
         match self {
             Self::Blob(b) => {
@@ -201,8 +201,8 @@ impl PhysicalRef {
 
     // ── Conversion ────────────────────────────────────────────────────────────
 
-    /// Tente de convertir un `Inline` vers un `Blob` en fournissant
-    /// le blob pré-alloué. Retourne `Err` si la référence n'est pas `Inline`.
+    /// Attempts to convert an `Inline` to a `Blob` by providing the
+    /// pre-allocated blob. Returns `Err` if the reference is not `Inline`.
     pub fn promote_to_blob(&mut self, blob: Arc<PhysicalBlobInMemory>) -> ExofsResult<()> {
         if !self.is_inline() {
             return Err(ExofsError::InvalidArgument);
@@ -211,7 +211,7 @@ impl PhysicalRef {
         Ok(())
     }
 
-    /// Retourne une description textuelle du type de référence.
+    /// Returns a text description of the reference kind.
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::Blob(_) => "blob",
@@ -227,7 +227,7 @@ impl fmt::Display for PhysicalRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Blob(b) => {
-                // SEC-04 : on affiche l'offset et la taille, pas le contenu.
+                // SEC-04: display offset and size, never content.
                 write!(
                     f,
                     "PhysicalRef::Blob {{ offset: {:#x}, size: {}, refs: {} }}",
@@ -252,22 +252,22 @@ impl fmt::Debug for PhysicalRef {
 
 // ── PhysicalRefStats ───────────────────────────────────────────────────────────
 
-/// Statistiques sur les transitions de `PhysicalRef`.
+/// Statistics for `PhysicalRef` transitions.
 #[derive(Default, Debug, Clone)]
 pub struct PhysicalRefStats {
-    /// Nombre de refs créées (all variants).
+    /// Number of refs created (all variants).
     pub created: u64,
-    /// Nombre de refs Blob créées.
+    /// Number of Blob refs created.
     pub blob_refs: u64,
-    /// Nombre de refs Inline créées.
+    /// Number of Inline refs created.
     pub inline_refs: u64,
-    /// Nombre de promotions inline→blob.
+    /// Number of inline→blob promotions.
     pub promotions: u64,
-    /// Nombre d'erreurs de validation.
+    /// Number of validation errors.
     pub validate_errors: u64,
-    /// Nombre de vérifications de contenu réussies.
+    /// Number of successful content verifications.
     pub verify_ok: u64,
-    /// Nombre d'erreurs de vérification.
+    /// Number of verification errors.
     pub verify_errors: u64,
 }
 

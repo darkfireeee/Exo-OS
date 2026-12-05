@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — physical_blob.rs
-// P-Blob (Physical Blob) : contenu immuable dédupliqué d'un objet.
-// Règles :
-//   REFCNT-01 : compare_exchange + panic sur underflow
-//   ONDISK-01 : PhysicalBlobDisk → #[repr(C, packed)], types plain uniquement
-//   HASH-01   : BlobId calculé sur données brutes avant compression
-//   ARITH-02  : checked_add pour tout calcul d'offset
-//   SEC-04    : jamais de contenu de blob Secret dans les stats/logs
+// P-Blob (Physical Blob): deduplicated immutable content of an object.
+// Rules:
+//   REFCNT-01 : compare_exchange + panic on underflow
+//   ONDISK-01 : PhysicalBlobDisk → #[repr(C, packed)], plain types only
+//   HASH-01   : BlobId computed on raw data before compression
+//   ARITH-02  : checked_add for all offset arithmetic
+//   SEC-04    : never include Secret blob content in stats/logs
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -17,39 +17,39 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::fs::exofs::core::{blake3_hash, BlobId, DiskOffset, EpochId, ExofsError, ExofsResult};
 use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
-// ── Constantes ─────────────────────────────────────────────────────────────────
+// ── Constants ──────────────────────────────────────────────────────────────────
 
-/// Taille on-disk de `PhysicalBlobDisk` (120 octets).
+/// On-disk size of `PhysicalBlobDisk` (120 bytes).
 pub const PHYSICAL_BLOB_DISK_SIZE: usize = mem::size_of::<PhysicalBlobDisk>();
 
-/// Ref-count initial lors de l'insertion d'un nouveau blob.
+/// Initial ref-count when inserting a new blob.
 pub const BLOB_INITIAL_REF_COUNT: u32 = 1;
 
-/// Délai minimum (en epochs) avant collecte d'un blob orphelin.
+/// Minimum delay (in epochs) before collecting an orphan blob.
 pub const BLOB_GC_EPOCH_DELAY: u64 = 2;
 
-// ── Type de compression ────────────────────────────────────────────────────────
+// ── Compression type ───────────────────────────────────────────────────────────
 
-/// Algorithme de compression utilisé pour stocker le blob.
+/// Compression algorithm used to store the blob.
 ///
-/// Conforme à la spec section 2.8 : `#[repr(u8)]`.
+/// Conforms to spec section 2.8: `#[repr(u8)]`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CompressionType {
-    /// Aucune compression.
+    /// No compression.
     None = 0,
-    /// LZ4 (compression rapide).
+    /// LZ4 (fast compression).
     Lz4 = 1,
-    /// Zstd niveau standard.
+    /// Zstd standard level.
     Zstd = 2,
-    /// Zstd niveau maximal.
+    /// Zstd maximum level.
     ZstdMax = 3,
 }
 
 impl CompressionType {
-    /// Convertit un octet vers un `CompressionType`.
+    /// Converts a byte to a `CompressionType`.
     ///
-    /// Retourne `None` si la valeur est inconnue.
+    /// Returns `None` if the value is unknown.
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::None),
@@ -60,7 +60,7 @@ impl CompressionType {
         }
     }
 
-    /// Retourne l'octet encodé.
+    /// Returns the encoded byte.
     #[inline]
     pub fn as_u8(self) -> u8 {
         self as u8
@@ -79,70 +79,70 @@ impl fmt::Display for CompressionType {
     }
 }
 
-// ── Représentation on-disk ─────────────────────────────────────────────────────
+// ── On-disk representation ─────────────────────────────────────────────────────
 
-/// Entrée on-disk d'un P-Blob dans la table de blobs.
+/// On-disk entry of a P-Blob in the blob table.
 ///
-/// Règle ONDISK-01 : `#[repr(C, packed)]`, types plain uniquement.
+/// Rule ONDISK-01: `#[repr(C, packed)]`, plain types only.
 ///
-/// Layout (120 octets) :
+/// Layout (120 bytes):
 /// ```text
-///   0.. 31  blob_id       [u8;32]  — identifiant du blob (Blake3)
-///  32.. 39  data_offset   u64      — offset disque du contenu
-///  40.. 47  data_size     u64      — taille des données en octets
-///  48.. 51  ref_count     u32      — ref count au dernier commit
+///   0.. 31  blob_id       [u8;32]  — blob identifier (Blake3)
+///  32.. 39  data_offset   u64      — disk offset of the content
+///  40.. 47  data_size     u64      — data size in bytes
+///  48.. 51  ref_count     u32      — ref count at last commit
 ///  52       compress_type u8       — CompressionType
 ///  53.. 55  _pad          [u8;3]
-///  56.. 63  epoch_create  u64      — epoch de création
-///  64.. 71  epoch_del     u64      — epoch de suppression (0 = vivant)
-///  72.. 79  original_size u64      — taille avant compression
-///  80..111  checksum      [u8;32] — Blake3 du champ data (contenu brut)
+///  56.. 63  epoch_create  u64      — creation epoch
+///  64.. 71  epoch_del     u64      — deletion epoch (0 = live)
+///  72.. 79  original_size u64      — size before compression
+///  80..111  checksum      [u8;32]  — Blake3 of data (raw content)
 /// 112..119  _pad2         [u8;8]
 /// ```
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct PhysicalBlobDisk {
-    /// Identifiant du blob (Blake3 du contenu brut, HASH-01).
+    /// Blob identifier (Blake3 of raw content, HASH-01).
     pub blob_id: [u8; 32],
-    /// Offset disque du premier octet du contenu.
+    /// Disk offset of the first byte of content.
     pub data_offset: u64,
-    /// Taille des données sur disque (compressées si applicable).
+    /// Size of data on disk (compressed if applicable).
     pub data_size: u64,
-    /// Compteur de références au dernier commit (u32 plain — ONDISK-01).
+    /// Reference count at last commit (plain u32 — ONDISK-01).
     pub ref_count: u32,
-    /// Type de compression (0 = aucun).
+    /// Compression type (0 = none).
     pub compress_type: u8,
     /// Padding.
     pub _pad: [u8; 3],
-    /// Epoch de création du blob.
+    /// Blob creation epoch.
     pub epoch_create: u64,
-    /// Epoch de suppression logique (0 = blob vivant).
+    /// Logical deletion epoch (0 = live blob).
     pub epoch_del: u64,
-    /// Taille d'origine avant compression (= data_size si non compressé).
+    /// Original size before compression (= data_size if uncompressed).
     pub original_size: u64,
-    /// Hash Blake3 du contenu brut (vérifié à la lecture).
+    /// Blake3 hash of raw content (verified on read).
     pub checksum: [u8; 32],
-    /// Padding pour arrondir à 120 octets.
+    /// Padding to round up to 120 bytes.
     pub _pad2: [u8; 8],
 }
 
-// Validation de taille en compile-time.
+// Compile-time size check.
 const _: () = assert!(
     mem::size_of::<PhysicalBlobDisk>() == 120,
     "PhysicalBlobDisk doit être exactement 120 octets (ONDISK-01)"
 );
 
 impl PhysicalBlobDisk {
-    /// Retourne le `BlobId` depuis le champ on-disk.
+    /// Returns the `BlobId` from the on-disk field.
     #[inline]
     pub fn get_blob_id(&self) -> BlobId {
         BlobId(self.blob_id)
     }
 
-    /// Retourne `true` si le blob est logiquement supprimé.
+    /// Returns `true` if the blob is logically deleted.
     #[inline]
     pub fn is_deleted(&self) -> bool {
-        // SAFETY: epoch_del est u64 (Copy) — accès direct au champ packed sûr
+        // SAFETY: epoch_del is u64 (Copy) — direct read of packed field is safe
         let epoch_del = unsafe { core::ptr::read(core::ptr::addr_of!(self.epoch_del)) };
         epoch_del != 0
     }
@@ -164,35 +164,35 @@ impl fmt::Debug for PhysicalBlobDisk {
 
 // ── PhysicalBlobInMemory ───────────────────────────────────────────────────────
 
-/// P-Blob en mémoire avec compteur de références atomique.
+/// In-memory P-Blob with atomic reference counter.
 ///
-/// Plusieurs `LogicalObject` peuvent partager un même `PhysicalBlobInMemory`
-/// via `Arc<PhysicalBlobInMemory>` lorsque la déduplication est active.
+/// Multiple `LogicalObject` instances can share the same `PhysicalBlobInMemory`
+/// via `Arc<PhysicalBlobInMemory>` when deduplication is active.
 pub struct PhysicalBlobInMemory {
-    /// Identifiant du blob (immuable après création).
+    /// Blob identifier (immutable after creation).
     pub blob_id: BlobId,
-    /// Offset disque du contenu.
+    /// Disk offset of the content.
     pub data_offset: DiskOffset,
-    /// Taille des données sur disque.
+    /// Size of data on disk.
     pub data_size: u64,
-    /// Taille originale avant compression.
+    /// Original size before compression.
     pub original_size: u64,
-    /// Compteur de références atomique (REFCNT-01).
+    /// Atomic reference counter (REFCNT-01).
     pub ref_count: AtomicU32,
-    /// Type de compression du contenu.
+    /// Compression type of the content.
     pub compress_type: CompressionType,
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch_create: EpochId,
-    /// Epoch de suppression logique (0 = vivant).
+    /// Logical deletion epoch (0 = live).
     pub epoch_del: u64,
-    /// Indique si le hash a été vérifié contre le contenu disque.
+    /// Indicates whether the hash has been verified against disk content.
     pub hash_verified: bool,
 }
 
 impl PhysicalBlobInMemory {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Reconstruit depuis la représentation on-disk.
+    /// Reconstructs from the on-disk representation.
     pub fn from_disk(d: &PhysicalBlobDisk) -> ExofsResult<Self> {
         let compress_type = CompressionType::from_u8(d.compress_type).ok_or(ExofsError::Corrupt)?;
 
@@ -209,9 +209,9 @@ impl PhysicalBlobInMemory {
         })
     }
 
-    /// Crée un nouveau P-Blob pour un contenu donné.
+    /// Creates a new P-Blob for given content.
     ///
-    /// Le `blob_id` est calculé ici sur les données brutes (HASH-01).
+    /// The `blob_id` is computed here on the raw data (HASH-01).
     pub fn new(
         data_offset: DiskOffset,
         data: &[u8],
@@ -219,7 +219,7 @@ impl PhysicalBlobInMemory {
         compress_type: CompressionType,
         epoch_create: EpochId,
     ) -> Self {
-        // HASH-01 : BlobId calculé sur les données BRUTES avant compression.
+        // HASH-01: BlobId computed on RAW data before compression.
         let hash = blake3_hash(data);
         let blob_id = BlobId(hash);
 
@@ -236,9 +236,9 @@ impl PhysicalBlobInMemory {
         }
     }
 
-    // ── Sérialisation ─────────────────────────────────────────────────────────
+    // ── Serialization ─────────────────────────────────────────────────────────
 
-    /// Sérialise vers la représentation on-disk.
+    /// Serializes to the on-disk representation.
     pub fn to_disk(&self) -> PhysicalBlobDisk {
         PhysicalBlobDisk {
             blob_id: self.blob_id.0,
@@ -250,22 +250,22 @@ impl PhysicalBlobInMemory {
             epoch_create: self.epoch_create.0,
             epoch_del: self.epoch_del,
             original_size: self.original_size,
-            checksum: self.blob_id.0, // Le BlobId IS le hash du contenu.
+            checksum: self.blob_id.0, // The BlobId IS the content hash.
             _pad2: [0u8; 8],
         }
     }
 
-    // ── Gestion du ref-count (REFCNT-01) ──────────────────────────────────────
+    // ── Ref-count management (REFCNT-01) ──────────────────────────────────────
 
-    /// Incrémente le compteur de références.
+    /// Increments the reference count.
     #[inline]
     pub fn inc_ref(&self) {
         self.ref_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Décrémente le compteur de références.
+    /// Decrements the reference count.
     ///
-    /// Retourne la **nouvelle** valeur du compteur (0 = orphelin).
+    /// Returns the **new** counter value (0 = orphan).
     #[inline]
     pub fn dec_ref(&self) -> ExofsResult<u32> {
         loop {
@@ -282,73 +282,73 @@ impl PhysicalBlobInMemory {
                 Ok(_) => {
                     let new_val = cur - 1;
                     if new_val == 0 {
-                        // Le blob est devenu orphelin — notifier les stats.
-                        // SEC-04 : on ne logue pas le contenu, seulement le fait
-                        //          qu'un blob est devenu éligible au GC.
+                        // Blob became orphan — notify stats.
+                        // SEC-04: do not log content, only the fact that a blob
+                        //         became eligible for GC.
                         EPOCH_STATS.inc_blobs_gc_eligible();
                     }
                     return Ok(new_val);
                 }
-                Err(_) => continue, // Retry ABA-safe.
+                Err(_) => continue, // ABA-safe retry.
             }
         }
     }
 
-    /// Retourne le compteur de références courant.
+    /// Returns the current reference count.
     #[inline]
     pub fn ref_count(&self) -> u32 {
         self.ref_count.load(Ordering::Acquire)
     }
 
-    // ── Requêtes ──────────────────────────────────────────────────────────────
+    // ── Queries ───────────────────────────────────────────────────────────────
 
-    /// Vrai si le blob n'est plus référencé (candidat GC).
+    /// True if the blob is no longer referenced (GC candidate).
     #[inline]
     pub fn is_orphan(&self) -> bool {
         self.ref_count.load(Ordering::Acquire) == 0
     }
 
-    /// Vrai si le blob est logiquement supprimé.
+    /// True if the blob is logically deleted.
     #[inline]
     pub fn is_deleted(&self) -> bool {
         self.epoch_del != 0
     }
 
-    /// Retourne le ratio de compression (1.0 = non compressé).
+    /// Returns the compression ratio (1.0 = uncompressed).
     ///
-    /// Retourne 0.0 si `data_size == 0`.
+    /// Returns 0.0 if `data_size == 0`.
     pub fn compression_ratio_x100(&self) -> u64 {
         if self.data_size == 0 {
             return 0;
         }
-        // Ratio × 100 pour éviter float (original / compressed × 100).
+        // Ratio × 100 to avoid floats (original / compressed × 100).
         self.original_size
             .saturating_mul(100)
             .checked_div(self.data_size)
             .unwrap_or(0)
     }
 
-    // ── Vérification de contenu ───────────────────────────────────────────────
+    // ── Content verification ──────────────────────────────────────────────────
 
-    /// Vérifie que le contenu `data` correspond au `blob_id` (HASH-01).
+    /// Verifies that content `data` matches `blob_id` (HASH-01).
     ///
-    /// Règle HASH-01 : le BlobId est le Blake3 des données brutes (originales,
-    /// avant compression). Donc `data` doit être les données **décompressées**.
+    /// Rule HASH-01: BlobId is the Blake3 hash of the raw (original,
+    /// pre-compression) data. Therefore `data` must be **decompressed** data.
     pub fn verify_content(&self, data: &[u8]) -> bool {
         let computed = blake3_hash(data);
         computed == self.blob_id.0
     }
 
-    // ── Suppression logique ───────────────────────────────────────────────────
+    // ── Logical deletion ──────────────────────────────────────────────────────
 
-    /// Marque le blob comme supprimé à l'epoch `del_epoch`.
+    /// Marks the blob as deleted at epoch `del_epoch`.
     pub fn mark_deleted(&mut self, del_epoch: EpochId) {
         self.epoch_del = del_epoch.0;
     }
 
-    /// Retourne `true` si le blob peut être collecté par le GC.
+    /// Returns `true` if the blob can be collected by GC.
     ///
-    /// Conditions : orphelin ET supprimé ET `current_epoch >= epoch_del + GC_DELAY`.
+    /// Conditions: orphan AND deleted AND `current_epoch >= epoch_del + GC_DELAY`.
     pub fn is_gc_eligible(&self, current_epoch: EpochId) -> bool {
         if !self.is_orphan() {
             return false;
@@ -362,7 +362,7 @@ impl PhysicalBlobInMemory {
 
 impl fmt::Display for PhysicalBlobInMemory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SEC-04 : on ne logue jamais le contenu.
+        // SEC-04: never log the content.
         write!(
             f,
             "PhysicalBlob {{ offset: {:#x}, size: {}, orig: {}, \
@@ -383,27 +383,27 @@ impl fmt::Debug for PhysicalBlobInMemory {
     }
 }
 
-/// Type de référence partagée vers un P-Blob.
+/// Shared reference type to a P-Blob.
 pub type PhysicalBlobRef = Arc<PhysicalBlobInMemory>;
 
 // ── BlobStats ──────────────────────────────────────────────────────────────────
 
-/// Statistiques sur les opérations de blobs.
+/// Statistics for blob operations.
 #[derive(Default, Debug, Clone)]
 pub struct BlobStats {
-    /// Nombre de blobs créés.
+    /// Number of blobs created.
     pub created: u64,
-    /// Nombre de blobs détruits (GC).
+    /// Number of blobs destroyed (GC).
     pub gc_collected: u64,
-    /// Nombre de vérifications de contenu.
+    /// Number of content verifications.
     pub verify_calls: u64,
-    /// Nombre d'erreurs de vérification.
+    /// Number of verification errors.
     pub verify_errors: u64,
-    /// Nombre de reconstructions depuis disque.
+    /// Number of reconstructions from disk.
     pub from_disk_count: u64,
-    /// Nombre d'erreurs de désérialisation.
+    /// Number of deserialization errors.
     pub from_disk_errors: u64,
-    /// Nombre total de bytes référencés.
+    /// Total bytes referenced.
     pub total_bytes: u64,
 }
 
@@ -439,20 +439,20 @@ impl fmt::Display for BlobStats {
 
 // ── PhysicalBlobTable ──────────────────────────────────────────────────────────
 
-/// Table in-memory des P-Blobs connus.
+/// In-memory table of known P-Blobs.
 ///
-/// Utilisée pour la déduplication et le GC. Stockée dans un `Vec` trié par
-/// `BlobId` pour la recherche O(log n). La table est protégée par un
-/// `SpinLock` au niveau appelant (LOCK-04 : pas d'I/O sous le lock).
+/// Used for deduplication and GC. Stored in a `Vec` sorted by `BlobId` for
+/// O(log n) lookup. The table is protected by a `SpinLock` at the caller
+/// level (LOCK-04: no I/O under the lock).
 pub struct PhysicalBlobTable {
-    /// Entrées triées par BlobId.
+    /// Entries sorted by BlobId.
     entries: Vec<PhysicalBlobRef>,
-    /// Statistiques.
+    /// Statistics.
     pub stats: BlobStats,
 }
 
 impl PhysicalBlobTable {
-    /// Crée une table vide.
+    /// Creates an empty table.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -460,12 +460,12 @@ impl PhysicalBlobTable {
         }
     }
 
-    /// Recherche un blob par son `BlobId`.
+    /// Looks up a blob by its `BlobId`.
     ///
-    /// Retourne `Some(&ref)` si trouvé, `None` sinon.
+    /// Returns `Some(&ref)` if found, `None` otherwise.
     pub fn lookup(&self, blob_id: &BlobId) -> Option<&PhysicalBlobRef> {
-        // Recherche linéaire (la table est généralement petite en mémoire).
-        // Pour de très grandes tables, un B-Tree serait préférable.
+        // Linear search (the table is generally small in memory).
+        // For very large tables, a B-Tree would be preferable.
         for entry in &self.entries {
             if entry.blob_id.0 == blob_id.0 {
                 return Some(entry);
@@ -474,14 +474,14 @@ impl PhysicalBlobTable {
         None
     }
 
-    /// Insère un nouveau blob dans la table.
+    /// Inserts a new blob into the table.
     ///
-    /// Si un blob avec le même `BlobId` existe déjà, incrémente son ref_count
-    /// et retourne une référence vers ce blob (déduplication).
+    /// If a blob with the same `BlobId` already exists, increments its ref_count
+    /// and returns a reference to that blob (deduplication).
     ///
-    /// Règle OOM-02 : `try_reserve(1)` avant `push`.
+    /// Rule OOM-02: `try_reserve(1)` before `push`.
     pub fn insert_or_dedup(&mut self, blob: PhysicalBlobRef) -> ExofsResult<PhysicalBlobRef> {
-        // Vérifier si le BlobId existe déjà (déduplication).
+        // Check if BlobId already exists (deduplication).
         for entry in &self.entries {
             if entry.blob_id.0 == blob.blob_id.0 {
                 entry.inc_ref();
@@ -489,7 +489,7 @@ impl PhysicalBlobTable {
                 return Ok(Arc::clone(entry));
             }
         }
-        // Nouveau blob — insérer.
+        // New blob — insert.
         self.entries
             .try_reserve(1)
             .map_err(|_| ExofsError::NoMemory)?;
@@ -500,9 +500,9 @@ impl PhysicalBlobTable {
         Ok(new_ref)
     }
 
-    /// Supprime les blobs orphelins éligibles au GC.
+    /// Removes orphan blobs eligible for GC.
     ///
-    /// Retourne le nombre de blobs supprimés.
+    /// Returns the number of blobs removed.
     pub fn drain_gc_eligible(&mut self, current_epoch: EpochId) -> usize {
         let before = self.entries.len();
         self.entries.retain(|b| !b.is_gc_eligible(current_epoch));
@@ -511,13 +511,13 @@ impl PhysicalBlobTable {
         removed
     }
 
-    /// Nombre d'entrées dans la table.
+    /// Number of entries in the table.
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Vrai si la table est vide.
+    /// True if the table is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -588,10 +588,10 @@ mod tests {
     fn test_table_dedup() {
         let mut table = PhysicalBlobTable::new();
         let b1 = make_blob(0, b"same content");
-        let b2 = make_blob(0, b"same content"); // même BlobId
+        let b2 = make_blob(0, b"same content"); // same BlobId
         table.insert_or_dedup(b1).test_unwrap();
         table.insert_or_dedup(b2).test_unwrap();
-        // Ne doit avoir qu'une seule entrée.
+        // Must have only one entry.
         assert_eq!(table.len(), 1);
     }
 

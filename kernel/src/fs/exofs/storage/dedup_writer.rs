@@ -1,18 +1,18 @@
 // kernel/src/fs/exofs/storage/dedup_writer.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Déduplication à l'écriture — ExoFS
+// Deduplication on Write — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// DedupWriter consulte un index de BlobId avant chaque écriture.
-// Si le blob est déjà présent, l'écriture est supprimée et le BlobId existant
-// est retourné (dedup hit). Sinon, le blob est écrit et indexé.
+// DedupWriter queries a BlobId index before each write.
+// If the blob is already present, the write is skipped and the existing BlobId
+// is returned (dedup hit). Otherwise, the blob is written and indexed.
 //
-// Règles ExoFS :
-// - HASH-02  : BlobId = Blake3 sur données BRUTES (avant compression).
-// - OOM-02   : try_reserve avant toute insertion.
-// - ARITH-02 : checked_add pour l'offset disque.
+// ExoFS rules:
+// - HASH-02  : BlobId = Blake3 over RAW data (before compression).
+// - OOM-02   : try_reserve before every insertion.
+// - ARITH-02 : checked_add for disk offset.
 
 use crate::fs::exofs::core::blob_id::compute_blob_id;
 use crate::fs::exofs::core::{BlobId, DiskOffset, ExofsError, ExofsResult};
@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupEntry — entrée dans l'index de déduplication
+// DedupEntry — entry in the deduplication index
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -54,18 +54,18 @@ impl DedupEntry {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupDecision — résultat de la consultation de l'index
+// DedupDecision — result of index lookup
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum DedupDecision {
-    /// Blob déjà présent — écriture inutile.
+    /// Blob already present — write unnecessary.
     Hit {
         blob_id: BlobId,
         offset: DiskOffset,
         saved: u64,
     },
-    /// Blob nouveau — doit être écrit.
+    /// New blob — must be written.
     Miss { blob_id: BlobId },
 }
 
@@ -86,7 +86,7 @@ impl DedupDecision {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupIndex — table de hachage légère indexée par BlobId
+// DedupIndex — lightweight hash table indexed by BlobId
 // ─────────────────────────────────────────────────────────────────────────────
 
 const DEDUP_BUCKETS: usize = 256;
@@ -139,7 +139,7 @@ struct DedupIndexInner {
 
 impl DedupIndexInner {
     fn new() -> Self {
-        // Initialiser les 256 buckets.
+        // Initialize the 256 buckets.
         const EMPTY: DedupBucket = DedupBucket {
             entries: Vec::new(),
         };
@@ -227,9 +227,9 @@ impl DedupWriter {
         }
     }
 
-    /// Consulte l'index pour des données brutes.
+    /// Queries the index for raw data.
     ///
-    /// # Règle HASH-02 : `raw_data` est le contenu AVANT compression.
+    /// # Rule HASH-02: `raw_data` is the content BEFORE compression.
     pub fn check(&self, raw_data: &[u8]) -> DedupDecision {
         let blob_id = compute_blob_id(raw_data);
         let guard = self.index.lock();
@@ -254,11 +254,11 @@ impl DedupWriter {
         }
     }
 
-    /// Enregistre un blob nouvellement écrit dans l'index.
+    /// Registers a newly written blob in the index.
     pub fn register(&self, blob_id: BlobId, offset: DiskOffset, size: u64) -> ExofsResult<()> {
         let entry = DedupEntry::new(blob_id, offset, size);
         let mut g = self.index.lock();
-        // Vérifier que le blob n'existe pas déjà (double registration).
+        // Verify that the blob does not already exist (double registration).
         if g.lookup(&blob_id).is_some() {
             g.inc_ref(&blob_id);
             return Ok(());
@@ -266,18 +266,18 @@ impl DedupWriter {
         g.insert(entry)
     }
 
-    /// Incrémente le compteur de références d'un blob.
+    /// Increments a blob's reference count.
     pub fn inc_ref(&self, blob_id: &BlobId) -> bool {
         self.index.lock().inc_ref(blob_id)
     }
 
-    /// Décrémente le compteur de références.
-    /// Retourne `Some(remaining)` ou `None` si non trouvé.
+    /// Decrements the reference count.
+    /// Returns `Some(remaining)` or `None` if not found.
     pub fn dec_ref(&self, blob_id: &BlobId) -> Option<u32> {
         self.index.lock().dec_ref(blob_id)
     }
 
-    /// Supprime un blob de l'index (gc).
+    /// Removes a blob from the index (gc).
     pub fn unregister(&self, blob_id: &BlobId) -> Option<DedupEntry> {
         self.index.lock().remove(blob_id)
     }
@@ -382,7 +382,7 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupGarbageCollector — purge des entrées sans référence
+// DedupGarbageCollector — purge of unreferenced entries
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct GcReport {
@@ -392,7 +392,7 @@ pub struct GcReport {
 }
 
 impl DedupWriter {
-    /// Retire toutes les entrées dont le ref_count est 0.
+    /// Removes all entries whose ref_count is 0.
     pub fn gc(&self) -> ExofsResult<GcReport> {
         let mut idx = self.index.lock();
         let mut removed = 0u64;
@@ -423,7 +423,7 @@ impl DedupWriter {
         })
     }
 
-    /// Liste tous les blobs dont le ref_count est exactement 1 (candidats GC).
+    /// Lists all blobs whose ref_count is exactly 1 (GC candidates).
     pub fn orphans(&self) -> Vec<BlobId> {
         let idx = self.index.lock();
         let mut result = Vec::new();
@@ -438,7 +438,7 @@ impl DedupWriter {
         result
     }
 
-    /// Exporte une snapshot de toutes les entrées pour sérialisation.
+    /// Exports a snapshot of all entries for serialization.
     pub fn snapshot(&self) -> ExofsResult<Vec<DedupEntry>> {
         let idx = self.index.lock();
         let total = idx.total;
@@ -453,7 +453,7 @@ impl DedupWriter {
         Ok(snap)
     }
 
-    /// Restaure l'index depuis un snapshot.
+    /// Restores the index from a snapshot.
     pub fn restore_snapshot(&self, snap: &[DedupEntry]) -> ExofsResult<()> {
         let mut idx = self.index.lock();
         for entry in snap {
@@ -477,7 +477,7 @@ mod tests_extra {
         let id = *dec.blob_id();
         w.register(id, DiskOffset(0), data.len() as u64)
             .test_unwrap();
-        // Décrémente à 0.
+        // Decrement to 0.
         w.dec_ref(&id);
         let report = w.gc().test_unwrap();
         assert_eq!(report.entries_removed, 1);

@@ -1,10 +1,10 @@
-//! block_io.rs — Helpers de lecture/écriture pour `BlockDevice`.
+//! block_io.rs — Read/write helpers for `BlockDevice`.
 //!
-//! Le contrat `BlockDevice` est bloc-orienté : `read_block` et `write_block`
-//! attendent des buffers de taille exacte `block_size()`. Les phases de
-//! recovery lisent cependant aussi des structures plus petites (64/96/128/256
-//! octets) et des payloads de taille variable. Ce module encapsule le
-//! read/modify/write nécessaire pour rester cohérent avec ce contrat.
+//! The `BlockDevice` contract is block-oriented: `read_block` and `write_block`
+//! expect buffers of exact size `block_size()`. However, recovery phases also
+//! read smaller structures (64/96/128/256 bytes) and variable-size payloads.
+//! This module encapsulates the read/modify/write needed to stay consistent
+//! with that contract.
 
 extern crate alloc;
 
@@ -27,7 +27,7 @@ fn block_geometry(device: &dyn BlockDevice, byte_offset: usize) -> ExofsResult<(
     Ok((byte_offset / block_size, byte_offset % block_size))
 }
 
-/// Lit `out.len()` octets à partir de `base_lba + byte_offset`.
+/// Reads `out.len()` bytes starting at `base_lba + byte_offset`.
 pub fn read_bytes_at(
     device: &dyn BlockDevice,
     base_lba: u64,
@@ -70,23 +70,23 @@ pub fn read_bytes_at(
     Ok(())
 }
 
-/// Lit `out.len()` octets à partir du début de `base_lba`.
+/// Reads `out.len()` bytes starting from the beginning of `base_lba`.
 #[inline]
 pub fn read_bytes(device: &dyn BlockDevice, base_lba: u64, out: &mut [u8]) -> ExofsResult<()> {
     read_bytes_at(device, base_lba, 0, out)
 }
 
-/// Lit un tableau de taille fixe à partir du début de `base_lba`.
+/// Reads a fixed-size array starting from the beginning of `base_lba`.
 pub fn read_array<const N: usize>(device: &dyn BlockDevice, base_lba: u64) -> ExofsResult<[u8; N]> {
     let mut out = [0u8; N];
     read_bytes(device, base_lba, &mut out)?;
     Ok(out)
 }
 
-/// Écrit `data.len()` octets à partir de `base_lba + byte_offset`.
+/// Writes `data.len()` bytes starting at `base_lba + byte_offset`.
 ///
-/// Les blocs partiels utilisent un read/modify/write pour préserver les octets
-/// hors plage ciblée.
+/// Partial blocks use a read/modify/write to preserve bytes outside
+/// the targeted range.
 pub fn write_bytes_at(
     device: &mut dyn BlockDevice,
     base_lba: u64,
@@ -132,13 +132,13 @@ pub fn write_bytes_at(
     Ok(())
 }
 
-/// Écrit `data.len()` octets à partir du début de `base_lba`.
+/// Writes `data.len()` bytes starting from the beginning of `base_lba`.
 #[inline]
 pub fn write_bytes(device: &mut dyn BlockDevice, base_lba: u64, data: &[u8]) -> ExofsResult<()> {
     write_bytes_at(device, base_lba, 0, data)
 }
 
-/// Écrit un tableau de taille fixe à partir du début de `base_lba`.
+/// Writes a fixed-size array starting from the beginning of `base_lba`.
 #[inline]
 pub fn write_array<const N: usize>(
     device: &mut dyn BlockDevice,

@@ -1,43 +1,43 @@
 // kernel/src/fs/exofs/storage/compression_writer.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Compression des données — ExoFS
+// Data Compression — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// CompressWriter prend des données BRUTES (après calcul du BlobId) et les
-// compresse selon l'algorithme choisi par compression_choice.
+// CompressWriter takes RAW data (after BlobId computation) and compresses it
+// according to the algorithm chosen by compression_choice.
 //
-// Règle HASH-02 : la compression s'effectue APRES le calcul du BlobId.
-//   raw_data → Blake3(BlobId) → COMPRESSION → encryption → disk
+// Rule HASH-02: compression happens AFTER BlobId computation.
+//   raw_data -> Blake3(BlobId) -> COMPRESSION -> encryption -> disk
 //
-// En no_std ring 0, nous n'avons pas accès aux crates lz4/zstd standards.
-// L'implémentation fournit :
-//   - None → copie directe.
-//   - Lz4  → LZ4 block format simplifié (compatible lz4 block spec).
-//   - Zstd → table zstd simple (stub documenté, à remplacer par la crate
-//              zstd-sys quand disponible dans le noyau).
+// In no_std ring 0, we do not have access to standard lz4/zstd crates.
+// The implementation provides:
+//   - None -> direct copy.
+//   - Lz4  -> simplified LZ4 block format (compatible with lz4 block spec).
+//   - Zstd -> simple zstd frame (documented stub, to be replaced by the
+//             zstd-sys crate when available in the kernel).
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::storage::compression_choice::CompressionType;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Magic d'un bloc compressé (4 octets de prologue).
+/// Magic of a compressed block (4-byte prologue).
 pub const COMPRESSED_BLOCK_MAGIC: u32 = 0x455F_434F; // "E_CO"
-/// Taille maximale d'entrée pour un seul appel compress() (16 MB).
+/// Maximum input size for a single compress() call (16 MB).
 pub const MAX_COMPRESS_INPUT: usize = 16 * 1024 * 1024;
-/// Overhead de l'en-tête de bloc compressé.
+/// Overhead of the compressed block header.
 pub const COMPRESS_HEADER_SIZE: usize = 16;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CompressedBlock — en-tête + payload compressé
+// CompressedBlock — header + compressed payload
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// En-tête d'un bloc compressé sur disque.
+/// Header of a compressed block on disk.
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct CompressedBlockHeader {
@@ -95,13 +95,13 @@ impl CompressedBlockHeader {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct CompressResult {
-    /// Données compressées (avec en-tête intégré).
+    /// Compressed data (with embedded header).
     pub data: Vec<u8>,
-    /// Algorithme utilisé.
+    /// Algorithm used.
     pub algo: CompressionType,
-    /// Taille originale.
+    /// Original size.
     pub original_size: u32,
-    /// Ratio en permille (1000 = pas de compression).
+    /// Ratio in permille (1000 = no compression).
     pub ratio_milli: u32,
 }
 
@@ -111,10 +111,10 @@ impl CompressResult {
     }
 
     pub fn is_effective(&self) -> bool {
-        self.ratio_milli < 900 // ≥ 10% de gain
+        self.ratio_milli < 900 // >= 10% gain
     }
 
-    /// Taille des données compressées.
+    /// Size of compressed data.
     pub fn len(&self) -> usize {
         self.data.len()
     }
@@ -127,10 +127,10 @@ impl CompressResult {
 // CompressWriter
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compresse des données selon l'algorithme demandé.
+/// Compresses data using the requested algorithm.
 ///
-/// # Règle HASH-02 : cette struct reçoit les données BRUTES dont le BlobId
-/// a déjà été calculé.
+/// # Rule HASH-02: this struct receives RAW data whose BlobId
+/// has already been computed.
 pub struct CompressWriter {
     algo: CompressionType,
 }
@@ -155,7 +155,7 @@ impl CompressWriter {
         }
     }
 
-    /// Compresse `data` et retourne un `CompressResult`.
+    /// Compresses `data` and returns a `CompressResult`.
     pub fn compress(&self, data: &[u8]) -> ExofsResult<CompressResult> {
         if data.len() > MAX_COMPRESS_INPUT {
             return Err(ExofsError::InvalidSize);
@@ -166,7 +166,7 @@ impl CompressWriter {
             CompressionType::None => (data.to_vec_safe()?, CompressionType::None),
             CompressionType::Lz4 => {
                 let c = lz4_compress(data)?;
-                // Si la compression augmente la taille, stocker sans compression.
+                // If compression increases size, store uncompressed.
                 if c.len() >= data.len() {
                     (data.to_vec_safe()?, CompressionType::None)
                 } else {
@@ -215,7 +215,7 @@ impl CompressWriter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Trait helper : Vec<u8> safe allocation
+// Helper trait: safe Vec<u8> allocation
 // ─────────────────────────────────────────────────────────────────────────────
 
 trait ToVecSafe {
@@ -233,17 +233,17 @@ impl ToVecSafe for [u8] {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// LZ4 block format — implémentation simplifiée
+// LZ4 block format — simplified implementation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compresse via LZ4 block format (séquences de literals + matchs).
+/// Compresses via LZ4 block format (literal + match sequences).
 ///
-/// Implémentation légère adaptée au no_std noyau.
-/// Format respecte le LZ4 block spec rev. 1.8 pour les séquences literals-only
-/// (pas de matchs → identique à la sortie de lz4 -B0).
+/// Lightweight implementation suited for no_std kernel.
+/// Format complies with LZ4 block spec rev. 1.8 for literals-only sequences
+/// (no matches -> identical to lz4 -B0 output).
 fn lz4_compress(input: &[u8]) -> ExofsResult<Vec<u8>> {
-    // Implémentation LZ4 literals-only pour la compatibilité minimale.
-    // Une implémentation complète avec hash chain est substituable ici.
+    // Literals-only LZ4 implementation for minimal compatibility.
+    // A full implementation with hash chain can be substituted here.
     let mut out: Vec<u8> = Vec::new();
     let max_out = input.len().saturating_add(input.len() / 255 + 16);
     out.try_reserve(max_out).map_err(|_| ExofsError::NoMemory)?;
@@ -272,7 +272,7 @@ fn lz4_compress(input: &[u8]) -> ExofsResult<Vec<u8>> {
         pos = pos.checked_add(literal_run).ok_or(ExofsError::Overflow)?;
     }
 
-    // End mark : 4 octets zéro (offset fictif).
+    // End mark: 4 zero bytes (dummy offset).
     out.try_reserve(4).map_err(|_| ExofsError::NoMemory)?;
     out.extend_from_slice(&[0u8; 4]);
 
@@ -280,15 +280,15 @@ fn lz4_compress(input: &[u8]) -> ExofsResult<Vec<u8>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Zstd — implémentation ring-0 minimale (frame header + literals)
+// Zstd — minimal ring-0 implementation (frame header + literals)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Zstd minimal : frame header valide + block literals non compressés.
+/// Minimal Zstd: valid frame header + uncompressed literals block.
 ///
-/// Produit un stream Zstd valide que tout décompresseur Zstd standard peut lire.
-/// Pour une vraie compression Zstd, remplacer par la crate `ruzstd` ou équivalent.
+/// Produces a valid Zstd stream that any standard Zstd decompressor can read.
+/// For real Zstd compression, replace with the `ruzstd` crate or equivalent.
 fn zstd_compress(input: &[u8]) -> ExofsResult<Vec<u8>> {
-    // Magic Zstd frame.
+    // Zstd frame magic.
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
     let mut out: Vec<u8> = Vec::new();
@@ -298,9 +298,9 @@ fn zstd_compress(input: &[u8]) -> ExofsResult<Vec<u8>> {
 
     // Frame header.
     out.extend_from_slice(&ZSTD_MAGIC);
-    // FHD : single segment, no checksum, no dict ID.
+    // FHD: single segment, no checksum, no dict ID.
     out.push(0x60u8);
-    // Frame content size (1 byte = ≤255, 2 bytes = ≤65535, 4 bytes = ≤ 4GB).
+    // Frame content size (1 byte = <=255, 2 bytes = <=65535, 4 bytes = <= 4GB).
     if input.len() <= 0xFF {
         out.push(input.len() as u8);
     } else if input.len() <= 0xFFFF {
@@ -311,7 +311,7 @@ fn zstd_compress(input: &[u8]) -> ExofsResult<Vec<u8>> {
         out.extend_from_slice(&s);
     }
 
-    // Block header : type = Raw_Block (literals).
+    // Block header: type = Raw_Block (literals).
     let block_size = input.len() as u32;
     let bh_val = (block_size << 3) | 0x01; // type=1 (raw), last_block=1
     out.extend_from_slice(&bh_val.to_le_bytes());
@@ -319,7 +319,7 @@ fn zstd_compress(input: &[u8]) -> ExofsResult<Vec<u8>> {
         .map_err(|_| ExofsError::NoMemory)?;
     out.extend_from_slice(input);
 
-    // Content checksum (optionnel, on l'omet).
+    // Content checksum (optional, omitted).
     Ok(out)
 }
 
@@ -342,7 +342,7 @@ mod tests {
         let w = CompressWriter::none();
         let d = make_data(1024, 0xAB);
         let r = w.compress(&d).test_unwrap();
-        // En mode None, les données doivent être intactes (headers mis à part).
+        // In None mode, data must be intact (aside from headers).
         let hdr = CompressedBlockHeader::from_bytes(&r.data).test_unwrap();
         assert_eq!(hdr.original_size as usize, d.len());
         assert_eq!(r.algo, CompressionType::None);

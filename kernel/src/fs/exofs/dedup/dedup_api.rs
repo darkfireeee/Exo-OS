@@ -1,17 +1,17 @@
-//! DedupApi — API publique haut niveau du moteur de déduplication (no_std).
+//! DedupApi — high-level public API of the deduplication engine (no_std).
 //!
-//! Orchestre l'ensemble du pipeline de déduplication :
-//!  1. Vérification de la politique (DedupPolicy).
-//!  2. Calcul du BlobId = blake3(données brutes) — RÈGLE 11.
-//!  3. Découpage en chunks (CdcChunker).
-//!  4. Fingerprinting de chaque chunk (ChunkFingerprint).
-//!  5. Enregistrement dans l'index (ChunkIndex) et le registre (BlobRegistry).
-//!  6. Suivi du partage (BlobSharing).
-//!  7. Mise à jour des statistiques (DedupStats).
+//! Orchestrates the entire deduplication pipeline:
+//!  1. Policy verification (DedupPolicy).
+//!  2. BlobId computation = blake3(raw data) — RULE 11.
+//!  3. Chunk splitting (CdcChunker).
+//!  4. Fingerprinting of each chunk (ChunkFingerprint).
+//!  5. Registration in the index (ChunkIndex) and registry (BlobRegistry).
+//!  6. Sharing tracking (BlobSharing).
+//!  7. Statistics update (DedupStats).
 //!
-//! RECUR-01 : aucune récursion.
-//! OOM-02   : try_reserve.
-//! ARITH-02 : saturating / checked / wrapping.
+//! RECUR-01: no recursion.
+//! OOM-02  : try_reserve.
+//! ARITH-02: saturating / checked / wrapping.
 
 use super::blob_registry::BLOB_REGISTRY;
 use super::blob_sharing::BLOB_SHARING;
@@ -26,20 +26,20 @@ use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupResult — résultat d'une opération de déduplication
+// DedupResult — result of a deduplication operation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat complet d'une déduplication de blob.
+/// Complete result of a blob deduplication.
 #[derive(Debug, Clone)]
 pub struct DedupResult {
     pub blob_id: BlobId,
-    pub is_new: bool, // Blob jamais vu auparavant.
+    pub is_new: bool, // Blob never seen before.
     pub n_chunks: u32,
-    pub new_chunks: u32,     // Chunks réellement écrits.
-    pub deduped_chunks: u32, // Chunks déjà connus.
-    pub logical_bytes: u64,  // Taille brute du blob.
-    pub physical_bytes: u64, // Octets réellement stockés.
-    pub saved_bytes: u64,    // Économies réalisées.
+    pub new_chunks: u32,     // Actually written chunks.
+    pub deduped_chunks: u32, // Already known chunks.
+    pub logical_bytes: u64,  // Raw blob size.
+    pub physical_bytes: u64, // Bytes actually stored.
+    pub saved_bytes: u64,    // Savings achieved.
     pub dedup_ratio_pct: u8,
 }
 
@@ -77,7 +77,7 @@ impl DedupResult {
 // DedupApi
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Moteur de déduplication à politique configurable.
+/// Deduplication engine with configurable policy.
 pub struct DedupApi {
     pub policy: DedupPolicy,
     chunker: CdcChunker,
@@ -94,19 +94,19 @@ impl DedupApi {
         Self::new(DedupPolicy::default())
     }
 
-    // ── Pipeline principal ────────────────────────────────────────────────────
+    // ── Main pipeline ───────────────────────────────────────────────────────
 
-    /// Déduplique un blob (données brutes).
+    /// Deduplicates a blob (raw data).
     ///
-    /// RÈGLE 11 : BlobId = blake3(données avant compression/chiffrement).
-    /// RECUR-01 : boucle for — pas de récursion.
-    /// OOM-02   : try_reserve dans les sous-fonctions.
+    /// RULE 11: BlobId = blake3(data before compression/encryption).
+    /// RECUR-01: for loop — no recursion.
+    /// OOM-02  : try_reserve in helper functions.
     pub fn dedup_blob(&self, data: &[u8]) -> ExofsResult<DedupResult> {
         let logical_bytes = data.len() as u64;
 
-        // 1. Vérification de la politique.
+        // 1. Policy verification.
         if !self.policy.should_dedup(logical_bytes) {
-            // Blob trop petit ou politique désactivée → pas de dédup.
+            // Blob too small or policy disabled -> no dedup.
             let blob_id = CONTENT_HASH.compute_blob_id(data)?;
             return Ok(DedupResult::new(
                 blob_id,
@@ -118,10 +118,10 @@ impl DedupApi {
             ));
         }
 
-        // 2. Calcul du BlobId (RÈGLE 11 : avant compression/chiffrement).
+        // 2. BlobId computation (RULE 11: before compression/encryption).
         let blob_id = CONTENT_HASH.compute_blob_id(data)?;
 
-        // 3. Vérifier si le blob est déjà connu.
+        // 3. Check if the blob is already known.
         if BLOB_REGISTRY.contains(&blob_id) {
             BLOB_REGISTRY.register(blob_id.clone(), logical_bytes, Vec::new())?;
             let entry = BLOB_REGISTRY.lookup(&blob_id);
@@ -137,11 +137,11 @@ impl DedupApi {
             ));
         }
 
-        // 4. Découpage en chunks CDC.
+        // 4. Split into CDC chunks.
         let chunks = self.chunker.chunk(data)?;
         let n_total = chunks.len() as u32;
 
-        // 5. Enregistrement dans l'index et le registre de partage.
+        // 5. Register in index and sharing registry.
         let mut new_chunks = 0u32;
         let mut phys_bytes = 0u64;
         let mut chunk_keys: Vec<[u8; 32]> = Vec::new();
@@ -161,10 +161,10 @@ impl DedupApi {
             BLOB_SHARING.add_ref(key, blob_id.clone())?;
         }
 
-        // 6. Enregistrement dans le registre de blobs.
+        // 6. Register in blob registry.
         BLOB_REGISTRY.register(blob_id.clone(), logical_bytes, chunk_keys)?;
 
-        // 7. Mise à jour des statistiques.
+        // 7. Update statistics.
         let deduped_n = n_total.saturating_sub(new_chunks);
         DEDUP_STATS.record_blob(
             deduped_n > 0,
@@ -184,10 +184,10 @@ impl DedupApi {
         ))
     }
 
-    /// Déduplique un lot de blobs.
+    /// Deduplicates a batch of blobs.
     ///
-    /// RECUR-01 : boucle for.
-    /// OOM-02   : try_reserve.
+    /// RECUR-01: for loop.
+    /// OOM-02  : try_reserve.
     pub fn dedup_batch(&self, blobs: &[&[u8]]) -> ExofsResult<Vec<DedupResult>> {
         let mut results: Vec<DedupResult> = Vec::new();
         results
@@ -200,15 +200,15 @@ impl DedupApi {
         Ok(results)
     }
 
-    /// Supprime un blob et libère les chunks orphelins.
+    /// Deletes a blob and frees orphaned chunks.
     ///
-    /// RECUR-01 : boucle for.
+    /// RECUR-01: for loop.
     pub fn delete_blob(&self, blob_id: &BlobId) -> ExofsResult<u32> {
         let entry = BLOB_REGISTRY
             .lookup(blob_id)
             .ok_or(ExofsError::ObjectNotFound)?;
         let keys = entry.chunk_keys.clone();
-        // Décrémente les refs de chunks.
+        // Decrement chunk refs.
         let mut freed = 0u32;
         for key in &keys {
             BLOB_SHARING.remove_ref(key, blob_id);
@@ -220,17 +220,17 @@ impl DedupApi {
         Ok(freed)
     }
 
-    /// Vérifie si un blob est présent dans le registre.
+    /// Checks whether a blob is present in the registry.
     pub fn is_known(&self, blob_id: &BlobId) -> bool {
         BLOB_REGISTRY.contains(blob_id)
     }
 
-    /// Calcule le ratio de déduplication global actuel.
+    /// Computes the current global deduplication ratio.
     pub fn dedup_ratio_pct(&self) -> u8 {
         DEDUP_STATS.dedup_ratio_pct()
     }
 
-    /// Vérifie l'intégrité du sous-système de déduplication.
+    /// Verifies the integrity of the deduplication subsystem.
     pub fn verify_integrity(&self) -> ExofsResult<()> {
         BLOB_REGISTRY.verify_integrity()?;
         BLOB_SHARING.verify_integrity()?;
@@ -240,7 +240,7 @@ impl DedupApi {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupBatchReport — rapport sur un lot de déduplications
+// DedupBatchReport — report on a deduplication batch
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
@@ -257,9 +257,9 @@ pub struct DedupBatchReport {
 }
 
 impl DedupBatchReport {
-    /// Agrège les résultats d'un lot.
+    /// Aggregates batch results.
     ///
-    /// ARITH-02 : saturating_add.
+    /// ARITH-02: saturating_add.
     pub fn from_results(results: &[DedupResult]) -> Self {
         let mut new_blobs = 0u32;
         let mut dedup_b = 0u32;
@@ -328,7 +328,7 @@ mod tests {
         let api = api();
         let data = &[0u8; 100]; // < POLICY_DEFAULT_MIN_BLOB_SIZE
         let r = api.dedup_blob(data).test_unwrap();
-        assert_eq!(r.n_chunks, 0); // aucun chunk → skipped
+        assert_eq!(r.n_chunks, 0); // no chunk -> skipped
     }
 
     #[test]
@@ -385,10 +385,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupHealthCheck — contrôle de santé du moteur de déduplication
+// DedupHealthCheck — health check for the deduplication engine
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'un contrôle de santé.
+/// Result of a health check.
 #[derive(Debug, Clone)]
 pub struct DedupHealthStatus {
     pub registry_ok: bool,
@@ -411,7 +411,7 @@ impl DedupHealthStatus {
 }
 
 impl DedupApi {
-    /// Contrôle de santé complet.
+    /// Complete health check.
     pub fn health_check(&self) -> DedupHealthStatus {
         let registry_ok = BLOB_REGISTRY.verify_integrity().is_ok();
         let sharing_ok = BLOB_SHARING.verify_integrity().is_ok();
@@ -428,7 +428,7 @@ impl DedupApi {
         }
     }
 
-    /// Retourne un rapport synthétique de l'état du moteur.
+    /// Returns a summary report of the engine state.
     pub fn summary(&self) -> DedupApiSummary {
         let stats = DEDUP_STATS.snapshot();
         let reg_s = BLOB_REGISTRY.stats();
@@ -443,7 +443,7 @@ impl DedupApi {
     }
 }
 
-/// Résumé de l'état du moteur.
+/// Summary of engine state.
 #[derive(Debug, Clone, Copy)]
 pub struct DedupApiSummary {
     pub total_blobs: u64,

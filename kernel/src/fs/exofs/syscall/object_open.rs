@@ -1,9 +1,9 @@
-//! object_open.rs — SYS_EXOFS_OBJECT_OPEN (501) — ouverture d'un objet ExoFS.
+//! object_open.rs — SYS_EXOFS_OBJECT_OPEN (501) — ExoFS object opening.
 //!
-//! RÈGLE 9  : copy_from_user() obligatoire.
-//! RÈGLE 10 : buffer chemin sur le tas.
-//! RECUR-01 : while, pas de for.
-//! OOM-02   : try_reserve avant push.
+//! RULE 9 : mandatory copy_from_user().
+//! RULE 10: path buffer on the heap.
+//! RECUR-01: while, no for.
+//! OOM-02  : try_reserve before push.
 
 use super::object_fd::{open_flags, OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::object_store;
@@ -16,26 +16,26 @@ use crate::fs::exofs::path::path_index::PathIndex;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Arguments userspace
+// Userspace arguments
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Arguments étendus optionnels passés via `args_ptr`.
+/// Optional extended arguments passed via `args_ptr`.
 ///
-/// Si `args_ptr == 0`, les valeurs par défaut s'appliquent.
+/// If `args_ptr == 0`, default values apply.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct OpenArgs {
-    /// Flags d'ouverture (O_RDONLY, O_RDWR, O_CREAT, …).
+    /// Open flags (O_RDONLY, O_RDWR, O_CREAT, ...).
     pub flags: u32,
-    /// Permissions POSIX de création (si O_CREAT actif).
+    /// POSIX creation permissions (if O_CREAT is active).
     pub mode: u32,
-    /// Epoch explicite à ouvrir (0 = epoch courante).
+    /// Explicit epoch to open (0 = current epoch).
     pub epoch_id: u64,
-    /// Owner UID de l'appelant.
+    /// Caller's owner UID.
     pub owner_uid: u64,
-    /// Taille attendue (hint au kernel, 0 = inconnue).
+    /// Expected size (hint to the kernel, 0 = unknown).
     pub size_hint: u64,
-    /// Réservé pour extensions futures.
+    /// Reserved for future extensions.
     pub _reserved: [u64; 2],
 }
 
@@ -55,15 +55,15 @@ impl OpenArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique d'ouverture
+// Open logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Ouvre un objet ExoFS identifié par son chemin.
+/// Opens an ExoFS object identified by its path.
 ///
-/// Retourne le fd (u32) ou une ExofsError.
+/// Returns the fd (u32) or an ExofsError.
 pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -> ExofsResult<u32> {
     let _lifecycle = OBJECT_LIFECYCLE_LOCK.lock();
-    // Valider les flags.
+    // Validate flags.
     if args.flags & !0x07FF != 0 {
         return Err(ExofsError::InvalidArgument);
     }
@@ -90,7 +90,7 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
             .unwrap_or(0)
     };
 
-    // Ouvrir via la table de fd.
+    // Open via the fd table.
     let fd = OBJECT_TABLE.open(
         blob_id,
         args.flags,
@@ -166,7 +166,7 @@ fn ensure_parent_directory_index(
     Ok(())
 }
 
-/// Lit les OpenArgs depuis userspace (ou retourne les valeurs par défaut si
+/// Reads OpenArgs from userspace (or returns default values if
 /// `args_ptr == 0`).
 fn read_open_args(args_ptr: u64, flags_fallback: u32) -> Result<OpenArgs, i64> {
     if args_ptr == 0 {
@@ -174,9 +174,9 @@ fn read_open_args(args_ptr: u64, flags_fallback: u32) -> Result<OpenArgs, i64> {
         a.flags = flags_fallback;
         return Ok(a);
     }
-    // RÈGLE 9 : copy_from_user pour structure userspace.
+    // RULE 9: copy_from_user for userspace struct.
     let _a = OpenArgs::defaults();
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     unsafe { super::validation::copy_struct_from_user::<OpenArgs>(args_ptr).map_err(|_| EFAULT) }
 }
 
@@ -184,14 +184,14 @@ fn read_open_args(args_ptr: u64, flags_fallback: u32) -> Result<OpenArgs, i64> {
 // Handler syscall SYS_EXOFS_OBJECT_OPEN (501)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_object_open(path_ptr, path_len, flags, out_fd_ptr, args_ptr, _) → fd ou errno`
+/// `exofs_object_open(path_ptr, path_len, flags, out_fd_ptr, args_ptr, _) -> fd or errno`
 ///
-/// - `path_ptr`   : pointeur userspace chemin NUL-terminé (UTF-8).
-/// - `path_len`   : longueur maximale du chemin (hint ≤ PATH_MAX).
+/// - `path_ptr`   : userspace pointer to NUL-terminated path (UTF-8).
+/// - `path_len`   : maximum path length (hint <= PATH_MAX).
 /// - `flags`      : O_RDONLY/O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_EXCL.
-/// - `out_fd_ptr` : pointeur optionnel vers u32 userspace pour stocker le fd.
-/// - `args_ptr`   : pointeur optionnel vers `OpenArgs` (0 = valeurs par défaut).
-/// - Retourne     : fd (≥ 4) en cas de succès, errno négatif sinon.
+/// - `out_fd_ptr` : optional pointer to userspace u32 to store the fd.
+/// - `args_ptr`   : optional pointer to `OpenArgs` (0 = default values).
+/// - Returns    : fd (>= 4) on success, negative errno otherwise.
 pub fn sys_exofs_object_open(
     path_ptr: u64,
     _path_len: u64,
@@ -200,30 +200,30 @@ pub fn sys_exofs_object_open(
     args_ptr: u64,
     cap_rights: u64,
 ) -> i64 {
-    // 1. Validation de base.
+    // 1. Basic validation.
     if path_ptr == 0 {
         return EFAULT;
     }
 
-    // 2. Lire le chemin (heap, RÈGLE 10).
+    // 2. Read the path (heap, RULE 10).
     let mut path_buf: Vec<u8> = Vec::new();
     let actual_len = match read_user_path_heap(path_ptr, &mut path_buf) {
         Ok(l) => l,
         Err(e) => return e,
     };
 
-    // 3. Lire les OpenArgs.
+    // 3. Read OpenArgs.
     let open_args = match read_open_args(args_ptr, flags as u32) {
         Ok(a) => a,
         Err(e) => return e,
     };
 
-    // 4. Valider les flags.
+    // 4. Validate flags.
     if let Err(e) = validate_open_flags(open_args.flags as u64) {
         return e;
     }
 
-    // Zero-Trust MLS : vérification de politique d'accès par processus (POLICY-007).
+    // Zero-Trust MLS: per-process access policy check (POLICY-007).
     if let Err(errno) = super::validation::check_exofs_zt_access(
         open_flags::can_read(open_args.flags),
         open_flags::can_write(open_args.flags),
@@ -231,20 +231,20 @@ pub fn sys_exofs_object_open(
         return errno;
     }
 
-    // FIX-SEC-T0.3 : l'arg `cap_rights` (bitmask auto-déclaré) n'est plus une preuve
-    // d'autorité — on l'ignore. L'autorité réelle = la capability MINTÉE ci-dessous,
-    // stockée dans la cap_table du process et vérifiée à chaque opération suivante.
+    // FIX-SEC-T0.3: the `cap_rights` arg (self-declared bitmask) is no longer proof
+    // of authority — ignore it. Real authority = the capability MINTED below,
+    // stored in the process's cap_table and checked on every subsequent operation.
     let _ = cap_rights;
 
-    // 5. Ouvrir l'objet.
+    // 5. Open the object.
     let fd = match open_object(&path_buf, actual_len, &open_args) {
         Ok(fd) => fd,
         Err(e) => return exofs_err_to_errno(e),
     };
 
-    // FIX-SEC-T0.3 : mint d'une capability RÉELLE sur l'objet ouvert, droits dérivés
-    // des flags (RDONLY→READ|STAT|LIST ; RDWR→+WRITE|CREATE|DELETE|SETMETA). Le process
-    // détiendra cette cap ; object_read/write/stat/… la vérifieront via check_object_cap.
+    // FIX-SEC-T0.3: mint a REAL capability on the opened object, rights derived
+    // from flags (RDONLY->READ|STAT|LIST; RDWR->+WRITE|CREATE|DELETE|SETMETA). The process
+    // will hold this cap; object_read/write/stat/... will check it via check_object_cap.
     if let Ok(bid) = OBJECT_TABLE.blob_id_of(fd) {
         let oid = super::captable::object_id_of_blob(&bid);
         if let Err(e) = super::captable::grant_object_cap(
@@ -256,10 +256,10 @@ pub fn sys_exofs_object_open(
         }
     }
 
-    // 6. Écrire le fd vers userspace si demandé.
+    // 6. Write the fd to userspace if requested.
     if out_fd_ptr != 0 {
         if let Err(e) = super::validation::write_user_buf(out_fd_ptr, &fd.to_le_bytes()) {
-            // Fermer le fd avant de retourner l'erreur.
+            // Close the fd before returning the error.
             OBJECT_TABLE.close(fd);
             return e;
         }
@@ -275,7 +275,7 @@ pub fn sys_exofs_object_open(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes de flags (ré-exportées pour les syscalls utilisateurs)
+// Flag constants (re-exported for user syscalls)
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub use super::object_fd::open_flags as flags;
@@ -441,28 +441,28 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires d'ouverture
+// Additional open helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat détaillé d'une ouverture, renvoyé optionnellement vers userspace.
+/// Detailed result of an open operation, optionally returned to userspace.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct OpenResult {
-    /// Numéro de fd attribué.
+    /// Assigned fd number.
     pub fd: u32,
     /// Padding.
     pub _pad: u32,
-    /// BlobId de l'objet (32 octets).
+    /// Object BlobId (32 bytes).
     pub blob_id: [u8; 32],
-    /// Taille actuelle de l'objet en octets.
+    /// Current size of the object in bytes.
     pub size: u64,
-    /// Epoch au moment de l'ouverture.
+    /// Epoch at open time.
     pub epoch_id: u64,
-    /// Flags effectivement appliqués.
+    /// Effectively applied flags.
     pub flags: u32,
     /// Padding.
     pub _pad2: u32,
-    /// Réservé pour extensions ABI futures.
+    /// Reserved for future ABI extensions.
     pub _reserved: [u8; 8],
 }
 
@@ -471,7 +471,7 @@ const _: () = assert!(
     "OpenResult ABI size changed — verifier syscall object_open"
 );
 
-/// Ouvre un fd et remplit un `OpenResult`.
+/// Opens an fd and populates an `OpenResult`.
 pub fn open_object_full(
     path_bytes: &[u8],
     path_len: usize,
@@ -491,9 +491,9 @@ pub fn open_object_full(
     })
 }
 
-/// Vérifie la compatibilité des flags avec un accès specifique.
+/// Checks compatibility of flags with a specific access mode.
 ///
-/// `access` : 0 = lecture, 1 = écriture, 2 = les deux.
+/// `access`: 0 = read, 1 = write, 2 = both.
 pub fn check_access_flags(flags: u32, access: u8) -> ExofsResult<()> {
     match access {
         0 => {
@@ -521,9 +521,9 @@ pub fn check_access_flags(flags: u32, access: u8) -> ExofsResult<()> {
     }
 }
 
-/// Valide une combinaison de flags pour la cohérence.
+/// Validates a flag combination for consistency.
 ///
-/// Ex : O_RDONLY + O_TRUNC est invalide (on ne peut pas tronquer en lecture).
+/// E.g.: O_RDONLY + O_TRUNC is invalid (cannot truncate when reading).
 pub fn validate_flags_combination(flags: u32) -> ExofsResult<()> {
     let rw = flags & 0x0003;
     if rw == open_flags::O_RDONLY && (flags & open_flags::O_TRUNC != 0) {

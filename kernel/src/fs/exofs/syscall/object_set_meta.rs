@@ -1,7 +1,7 @@
 //! object_set_meta.rs — SYS_EXOFS_OBJECT_SET_META (507)
 //!
-//! Gestion des métadonnées key/value attachées à un blob ExoFS.
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! Management of key/value metadata attached to an ExoFS blob.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
 use super::validation::{
@@ -13,20 +13,20 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille maximale d'une clé de métadonnée (octets).
+/// Maximum size of a metadata key (bytes).
 pub const META_KEY_MAX: usize = 128;
-/// Taille maximale d'une valeur de métadonnée (octets).
+/// Maximum size of a metadata value (bytes).
 pub const META_VALUE_MAX: usize = EXOFS_META_MAX;
-/// Nombre maximum d'entrées dans un bloc de métadonnées.
+/// Maximum number of entries in a metadata block.
 pub const META_ENTRIES_MAX: usize = 32;
-/// Magic header d'un bloc de métadonnées ExoFS.
+/// Magic header of an ExoFS metadata block.
 pub const META_MAGIC: u32 = 0xEF05_4D45; // "EF05ME"
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Flags de métadonnées
+// Metadata flags
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod meta_flags {
@@ -52,10 +52,10 @@ pub struct SetMetaArgs {
 const _: () = assert!(core::mem::size_of::<SetMetaArgs>() == 48);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Struct d'une entrée de métadonnées (format en-mémoire)
+// Metadata entry struct (in-memory format)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée de métadonnées : clé + valeur, longueurs variables.
+/// Metadata entry: key + value, variable lengths.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MetaEntry {
@@ -119,13 +119,13 @@ impl MetaEntry {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Bloc de métadonnées sérialisé dans le cache
+// Metadata block serialized in the cache
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// Format binaire : magic(4) + count(4) + [MetaRaw]*count
-// MetaRaw : key_len(2) + val_len(2) + key + value
+// Binary format: magic(4) + count(4) + [MetaRaw]*count
+// MetaRaw: key_len(2) + val_len(2) + key + value
 
-/// En-tête sérialisée d'un bloc de métadonnées.
+/// Serialized header of a metadata block.
 #[allow(dead_code)]
 struct MetaBlockHeader {
     magic: u32,
@@ -134,7 +134,7 @@ struct MetaBlockHeader {
 
 const RAW_HEADER_SIZE: usize = 8;
 
-/// Clé interne du cache pour les métadonnées : Blake3(blob_id || b"\xFE\xED")
+/// Internal cache key for metadata: Blake3(blob_id || b"\xFE\xED")
 fn meta_blob_id(blob_id: BlobId) -> BlobId {
     let mut buf = [0u8; 34];
     let raw = blob_id.as_bytes();
@@ -148,8 +148,8 @@ fn meta_blob_id(blob_id: BlobId) -> BlobId {
     BlobId::from_bytes_blake3(&buf)
 }
 
-/// Désérialise les entrées depuis les octets du cache.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Deserializes entries from cache bytes.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn deserialize_entries(raw: &[u8]) -> ExofsResult<Vec<MetaEntry>> {
     if raw.len() < RAW_HEADER_SIZE {
         return Err(ExofsError::CorruptedStructure);
@@ -192,8 +192,8 @@ fn deserialize_entries(raw: &[u8]) -> ExofsResult<Vec<MetaEntry>> {
     Ok(entries)
 }
 
-/// Sérialise les entrées vers un Vec<u8>.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Serializes entries into a Vec<u8>.
+/// OOM-02: try_reserve. RECUR-01: while.
 fn serialize_entries(entries: &[MetaEntry]) -> ExofsResult<Vec<u8>> {
     let mut total = RAW_HEADER_SIZE;
     let mut i = 0usize;
@@ -242,7 +242,7 @@ fn serialize_entries(entries: &[MetaEntry]) -> ExofsResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// Charge les entrées du cache ou retourne un Vec vide.
+/// Loads entries from the cache or returns an empty Vec.
 fn load_entries(meta_id: BlobId) -> ExofsResult<Vec<MetaEntry>> {
     match BLOB_CACHE.get(&meta_id) {
         Some(data) => deserialize_entries(&data),
@@ -250,20 +250,20 @@ fn load_entries(meta_id: BlobId) -> ExofsResult<Vec<MetaEntry>> {
     }
 }
 
-/// Enregistre les entrées dans le cache.
+/// Saves entries into the cache.
 fn save_entries(meta_id: BlobId, entries: &[MetaEntry]) -> ExofsResult<()> {
     let buf = serialize_entries(entries)?;
     BLOB_CACHE.insert(meta_id, buf.to_vec())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Opérations de métadonnées
+// Metadata operations
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub fn meta_set(blob_id: BlobId, key: &[u8], value: &[u8]) -> ExofsResult<()> {
     let meta_id = meta_blob_id(blob_id);
     let mut entries = load_entries(meta_id)?;
-    // Chercher et remplacer.
+    // Search and replace.
     let mut found = false;
     let mut i = 0usize;
     while i < entries.len() {
@@ -331,12 +331,12 @@ pub fn meta_clear(blob_id: BlobId) -> ExofsResult<()> {
 // Handler SYS_EXOFS_OBJECT_SET_META (507)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_object_set_meta(args_ptr, cap_token) → 0 ou errno`
+/// `exofs_object_set_meta(args_ptr, cap_token) -> 0 or errno`
 pub fn sys_exofs_object_set_meta(args_ptr: u64, cap_token: u64) -> i64 {
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args = match unsafe { copy_struct_from_user::<SetMetaArgs>(args_ptr) } {
         Ok(a) => a,
         Err(_) => return EFAULT,
@@ -360,8 +360,8 @@ pub fn sys_exofs_object_set_meta(args_ptr: u64, cap_token: u64) -> i64 {
         Err(e) => return exofs_err_to_errno(e),
     };
 
-    // FIX-SEC-T0.4 : faux verify_cap retiré (théâtre) ; set_meta sera gaté par la
-    // politique default-deny du TIER 1 (cap SETMETA, clé cohérente via blob_id résolu).
+    // FIX-SEC-T0.4: fake verify_cap removed (theater); set_meta will be gated by the
+    // TIER 1 default-deny policy (SETMETA cap, consistent key via resolved blob_id).
     let _ = cap_token;
     if f & meta_flags::CLEAR_ALL != 0 {
         return match meta_clear(blob_id) {
@@ -384,7 +384,7 @@ pub fn sys_exofs_object_set_meta(args_ptr: u64, cap_token: u64) -> i64 {
         }
         let mut kbuf: Vec<u8> = Vec::new();
         kbuf.try_reserve(kl).map_err(|_| -12i64).unwrap_or_default();
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         unsafe {
             let src = key_ptr as *const u8;
             let mut i = 0usize;
@@ -396,7 +396,7 @@ pub fn sys_exofs_object_set_meta(args_ptr: u64, cap_token: u64) -> i64 {
         let mut vbuf: Vec<u8> = Vec::new();
         if vl > 0 && val_ptr != 0 {
             vbuf.try_reserve(vl).map_err(|_| -12i64).unwrap_or_default();
-            // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+            // SAFETY: security invariant verified by the calling function's preconditions.
             unsafe {
                 let src = val_ptr as *const u8;
                 let mut i = 0usize;

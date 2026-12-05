@@ -1,22 +1,22 @@
-//! recovery_audit.rs — Trail d'audit structuré pour les opérations de récupération ExoFS.
+//! recovery_audit.rs — Structured audit trail for ExoFS recovery operations.
 //!
-//! Enregistre des événements d'audit détaillés (début/fin de phase, réparations,
-//! violations d'intégrité) dans un anneau statique. Distinct de `recovery_log`
-//! qui est orienté performance ; `recovery_audit` est orienté conformité et trace.
+//! Records detailed audit events (phase start/end, repairs,
+//! integrity violations) in a static ring buffer. Distinct from `recovery_log`
+//! which is performance-oriented; `recovery_audit` is compliance- and trace-oriented.
 //!
-//! # Règles spec appliquées
-//! - **OOM-02** : `try_reserve(1)` avant tout `Vec::push()`.
-//! - **ARITH-02** : `checked_add` / `wrapping_add` pour les index.
-//! - **ONDISK-03** : pas d'`AtomicU64` dans les structs `repr(C)`.
+//! # Applied spec rules
+//! - **OOM-02**: `try_reserve(1)` before every `Vec::push()`.
+//! - **ARITH-02**: `checked_add` / `wrapping_add` for indices.
+//! - **ONDISK-03**: no `AtomicU64` in `repr(C)` structs.
 
 extern crate alloc;
 use crate::fs::exofs::core::{EpochId, ExofsError, ExofsResult};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-// ── Constantes ───────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Capacité du ring buffer d'audit (puissance de 2).
+/// Capacity of the audit ring buffer (power of 2).
 pub const AUDIT_RING_CAPACITY: usize = 512;
 const AUDIT_MASK: usize = AUDIT_RING_CAPACITY - 1;
 
@@ -25,59 +25,59 @@ const _: () = assert!(
     "AUDIT_RING_CAPACITY doit être une puissance de 2"
 );
 
-// ── Singleton global ──────────────────────────────────────────────────────────
+// ── Global singleton ─────────────────────────────────────────────────────────
 
-/// Trail d'audit global de récupération.
+/// Global recovery audit trail.
 pub static RECOVERY_AUDIT: RecoveryAudit = RecoveryAudit::new_const();
 
-// ── Types d'événements d'audit ────────────────────────────────────────────────
+// ── Audit event kinds ────────────────────────────────────────────────────────
 
-/// Type d'un événement d'audit de récupération.
+/// Kind of recovery audit event.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditEventKind {
-    /// Début de la séquence de récupération.
+    /// Start of the recovery sequence.
     RecoveryStarted = 0x01,
-    /// Fin de la séquence de récupération (succès).
+    /// End of the recovery sequence (success).
     RecoveryCompleted = 0x02,
-    /// Fin de la séquence de récupération (échec).
+    /// End of the recovery sequence (failure).
     RecoveryFailed = 0x03,
-    /// Début d'une phase fsck.
+    /// Start of an fsck phase.
     FsckPhaseStarted = 0x10,
-    /// Fin d'une phase fsck sans erreurs.
+    /// End of an fsck phase without errors.
     FsckPhaseClean = 0x11,
-    /// Fin d'une phase fsck avec erreurs.
+    /// End of an fsck phase with errors.
     FsckPhaseErrors = 0x12,
-    /// Réparation de métadonnées appliquée.
+    /// Metadata repair applied.
     MetadataRepaired = 0x20,
-    /// Blob orphan récupéré vers lost+found.
+    /// Orphan blob recovered to lost+found.
     OrphanRecovered = 0x21,
-    /// Entrée journal corrompue ignorée.
+    /// Corrupt journal entry skipped.
     CorruptJournalSkipped = 0x22,
-    /// Slot sélectionné lors du boot.
+    /// Slot selected at boot.
     SlotSelected = 0x30,
-    /// Epoch rejoué lors du boot.
+    /// Epoch replayed at boot.
     EpochReplayed = 0x31,
-    /// Checkpoint sauvegardé.
+    /// Checkpoint saved.
     CheckpointSaved = 0x40,
-    /// Checkpoint restauré.
+    /// Checkpoint restored.
     CheckpointRestored = 0x41,
-    /// Magic invalide détecté sur en-tête.
+    /// Invalid magic detected on header.
     InvalidMagicDetected = 0x50,
-    /// Checksum invalide détecté.
+    /// Invalid checksum detected.
     ChecksumInvalid = 0x51,
-    /// Violation d'intégrité structurelle.
+    /// Structural integrity violation.
     StructureCorrupted = 0x52,
-    /// Accès hors-borne ou offset invalide.
+    /// Out-of-bounds access or invalid offset.
     OffsetOutOfBounds = 0x53,
-    /// Réparation annulée (mode dry-run).
+    /// Repair skipped (dry-run mode).
     RepairSkippedDryRun = 0x60,
-    /// Évènement personnalisé / extension.
+    /// Custom / extension event.
     Custom = 0xFF,
 }
 
 impl AuditEventKind {
-    /// `true` si l'évènement indique une anomalie d'intégrité.
+    /// `true` if the event indicates an integrity anomaly.
     #[inline]
     pub fn is_integrity_violation(&self) -> bool {
         matches!(
@@ -89,7 +89,7 @@ impl AuditEventKind {
         )
     }
 
-    /// `true` si l'évènement indique une réparation effectuée.
+    /// `true` if the event indicates a performed repair.
     #[inline]
     pub fn is_repair(&self) -> bool {
         matches!(
@@ -98,13 +98,13 @@ impl AuditEventKind {
         )
     }
 
-    /// `true` si l'évènement clos la séquence de récupération.
+    /// `true` if the event closes the recovery sequence.
     #[inline]
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::RecoveryCompleted | Self::RecoveryFailed)
     }
 
-    /// Conversion depuis u8 (fallback = `Custom`).
+    /// Conversion from u8 (fallback = `Custom`).
     pub fn from_u8(v: u8) -> Self {
         match v {
             0x01 => Self::RecoveryStarted,
@@ -130,24 +130,24 @@ impl AuditEventKind {
     }
 }
 
-// ── Niveau de sévérité ────────────────────────────────────────────────────────
+// ── Severity level ───────────────────────────────────────────────────────────
 
-/// Niveau de sévérité d'un événement d'audit.
+/// Severity level of an audit event.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuditSeverity {
-    /// Information banale.
+    /// Routine information.
     Info = 0,
-    /// Avertissement : état dégradé mais récupérable.
+    /// Warning: degraded state, but recoverable.
     Warning = 1,
-    /// Erreur : anomalie corrigée ou ignorée.
+    /// Error: anomaly corrected or ignored.
     Error = 2,
-    /// Critique : données potentiellement perdues.
+    /// Critical: potential data loss.
     Critical = 3,
 }
 
 impl AuditSeverity {
-    /// Conversion depuis u8 (fallback = `Info`).
+    /// Conversion from u8 (fallback = `Info`).
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Warning,
@@ -158,35 +158,35 @@ impl AuditSeverity {
     }
 }
 
-// ── Entrée d'audit ─────────────────────────────────────────────────────────────
+// ── Audit entry ──────────────────────────────────────────────────────────────
 
-/// Un événement d'audit de récupération.
+/// A recovery audit event.
 ///
-/// Taille fixe : 64 octets.
+/// Fixed size: 64 bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct AuditEntry {
-    /// Horodatage TSC.
+    /// TSC timestamp.
     pub tick: u64,
-    /// Type de l'événement.
+    /// Event kind.
     pub kind: AuditEventKind,
-    /// Niveau de sévérité.
+    /// Severity level.
     pub severity: AuditSeverity,
-    /// Rembourrage.
+    /// Padding.
     pub _pad: [u8; 6],
-    /// EpochId associée (0 si N/A).
+    /// Associated EpochId (0 if N/A).
     pub epoch_id: u64,
-    /// Identifiant secondaire (slot_id, phase, checkpoint_id, etc.).
+    /// Secondary identifier (slot_id, phase, checkpoint_id, etc.).
     pub target: u64,
-    /// Nombre d'occurrences ou d'erreurs rattachées.
+    /// Number of occurrences or attached errors.
     pub count: u32,
-    /// Code erreur ExofsError (0 = aucun).
+    /// ExofsError code (0 = none).
     pub err_code: u32,
-    /// Informations complémentaires sur 16 octets.
+    /// Additional 16-byte details.
     pub detail: [u8; 16],
 }
 
 impl AuditEntry {
-    /// Entrée nulle (valeur d'initialisation).
+    /// Zeroed entry (initialization value).
     pub const fn zeroed() -> Self {
         Self {
             tick: 0,
@@ -201,7 +201,7 @@ impl AuditEntry {
         }
     }
 
-    /// Construit une entrée d'information simple.
+    /// Builds a simple informational entry.
     pub fn info(kind: AuditEventKind, epoch_id: u64, target: u64) -> Self {
         Self {
             tick: crate::arch::time::read_ticks(),
@@ -216,7 +216,7 @@ impl AuditEntry {
         }
     }
 
-    /// Construit une entrée d'erreur avec code et compteur.
+    /// Builds an error entry with code and counter.
     pub fn error(
         kind: AuditEventKind,
         severity: AuditSeverity,
@@ -238,7 +238,7 @@ impl AuditEntry {
         }
     }
 
-    /// Construit une entrée avec 16 octets de détail.
+    /// Builds an entry with 16 bytes of detail.
     pub fn with_detail(
         kind: AuditEventKind,
         severity: AuditSeverity,
@@ -260,7 +260,7 @@ impl AuditEntry {
     }
 }
 
-// ── Slot de ring buffer ───────────────────────────────────────────────────────
+// ── Ring buffer slot ─────────────────────────────────────────────────────────
 
 struct AuditSlot(core::cell::UnsafeCell<AuditEntry>);
 
@@ -269,12 +269,12 @@ impl AuditSlot {
         Self(core::cell::UnsafeCell::new(AuditEntry::zeroed()))
     }
 
-    /// # Safety : index réservé via `head.fetch_add`.
+    /// # Safety: index reserved via `head.fetch_add`.
     unsafe fn write(&self, entry: AuditEntry) {
         self.0.get().write(entry);
     }
 
-    /// # Safety : lecture diagnostique sans synchronisation supplémentaire.
+    /// # Safety: diagnostic read without additional synchronization.
     unsafe fn read(&self) -> AuditEntry {
         self.0.get().read()
     }
@@ -282,9 +282,9 @@ impl AuditSlot {
 
 unsafe impl Sync for AuditSlot {}
 
-// ── Structure principale ──────────────────────────────────────────────────────
+// ── Main structure ───────────────────────────────────────────────────────────
 
-/// Trail d'audit circulaire lock-free pour la récupération ExoFS.
+/// Lock-free circular audit trail for ExoFS recovery.
 pub struct RecoveryAudit {
     ring: [AuditSlot; AUDIT_RING_CAPACITY],
     head: AtomicU64,
@@ -295,7 +295,7 @@ pub struct RecoveryAudit {
 }
 
 impl RecoveryAudit {
-    /// Construit un trail vide (utilisable dans un `static`).
+    /// Builds an empty trail (usable in a `static`).
     pub const fn new_const() -> Self {
         const SLOT: AuditSlot = AuditSlot::new();
         Self {
@@ -308,12 +308,12 @@ impl RecoveryAudit {
         }
     }
 
-    // ── Enregistrement ────────────────────────────────────────────────────────
+    // ── Recording ────────────────────────────────────────────────────────────
 
-    /// Enregistre un événement d'audit dans le ring buffer.
+    /// Records an audit event in the ring buffer.
     pub fn record(&self, entry: AuditEntry) {
         let idx = self.head.fetch_add(1, Ordering::Relaxed) as usize & AUDIT_MASK;
-        // SAFETY: idx est dans [0, AUDIT_MASK].
+        // SAFETY: idx is in [0, AUDIT_MASK].
         unsafe {
             self.ring[idx].write(entry);
         }
@@ -330,8 +330,8 @@ impl RecoveryAudit {
         }
     }
 
-    /// Enregistre le début d'une séquence de récupération.
-    /// Enregistre l'initialisation du module de recovery.
+    /// Records the start of a recovery sequence.
+    /// Records initialization of the recovery module.
     pub fn record_init(&self) {
         use crate::fs::exofs::core::types::EpochId;
         self.record_recovery_started(EpochId(0));
@@ -345,7 +345,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre la fin réussie d'une séquence de récupération.
+    /// Records the successful end of a recovery sequence.
     pub fn record_recovery_completed(&self, epoch_id: EpochId, repairs: u32) {
         self.record(AuditEntry::error(
             AuditEventKind::RecoveryCompleted,
@@ -357,7 +357,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre un échec de récupération.
+    /// Records a recovery failure.
     pub fn record_recovery_failed(&self, epoch_id: EpochId, err_code: u32) {
         self.record(AuditEntry::error(
             AuditEventKind::RecoveryFailed,
@@ -369,7 +369,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre le début d'une phase fsck.
+    /// Records the start of an fsck phase.
     pub fn record_phase_started(&self, phase: u8) {
         self.record(AuditEntry::info(
             AuditEventKind::FsckPhaseStarted,
@@ -378,7 +378,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre la fin d'une phase fsck.
+    /// Records the end of an fsck phase.
     pub fn record_phase_done(&self, phase: u8, errors: u32) {
         let kind = if errors == 0 {
             AuditEventKind::FsckPhaseClean
@@ -393,7 +393,7 @@ impl RecoveryAudit {
         self.record(AuditEntry::error(kind, sev, 0, phase as u64, errors, 0));
     }
 
-    /// Enregistre une réparation de métadonnées.
+    /// Records a metadata repair.
     pub fn record_metadata_repaired(&self, target_offset: u64, detail: [u8; 16]) {
         self.record(AuditEntry::with_detail(
             AuditEventKind::MetadataRepaired,
@@ -404,7 +404,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre la récupération d'un blob orphan.
+    /// Records the recovery of an orphan blob.
     pub fn record_orphan_recovered(&self, blob_id_prefix: [u8; 16]) {
         self.record(AuditEntry::with_detail(
             AuditEventKind::OrphanRecovered,
@@ -415,7 +415,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre un magic invalide.
+    /// Records an invalid magic.
     pub fn record_invalid_magic(&self, offset: u64, got: u64) {
         let mut detail = [0u8; 16];
         detail[0..8].copy_from_slice(&got.to_le_bytes());
@@ -428,7 +428,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre un checksum invalide.
+    /// Records an invalid checksum.
     pub fn record_checksum_invalid(&self, offset: u64, expected: u32, got: u32) {
         let mut detail = [0u8; 16];
         detail[0..4].copy_from_slice(&expected.to_le_bytes());
@@ -443,7 +443,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre la sélection d'un slot.
+    /// Records slot selection.
     pub fn record_slot_selected(&self, slot_id: u8, epoch_id: u64) {
         self.record(AuditEntry::info(
             AuditEventKind::SlotSelected,
@@ -452,7 +452,7 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre le replay d'une epoch.
+    /// Records an epoch replay.
     pub fn record_epoch_replayed(&self, epoch_id: EpochId, n_replayed: u32) {
         self.record(AuditEntry::error(
             AuditEventKind::EpochReplayed,
@@ -464,14 +464,14 @@ impl RecoveryAudit {
         ));
     }
 
-    /// Enregistre la sauvegarde d'un checkpoint.
+    /// Records saving a checkpoint.
     pub fn record_checkpoint_saved(&self, checkpoint_id: u64, phase: u8) {
         let mut e = AuditEntry::info(AuditEventKind::CheckpointSaved, 0, checkpoint_id);
         e.err_code = phase as u32;
         self.record(e);
     }
 
-    /// Enregistre une structure corrompue.
+    /// Records a corrupted structure.
     pub fn record_structure_corrupted(&self, offset: u64, err_code: u32) {
         self.record(AuditEntry::error(
             AuditEventKind::StructureCorrupted,
@@ -483,48 +483,48 @@ impl RecoveryAudit {
         ));
     }
 
-    // ── Lecture ───────────────────────────────────────────────────────────────
+    // ── Read ─────────────────────────────────────────────────────────────────
 
-    /// Nombre total d'événements enregistrés.
+    /// Total number of recorded events.
     #[inline]
     pub fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
     }
 
-    /// Nombre d'entrées actuellement dans le ring.
+    /// Number of entries currently in the ring.
     #[inline]
     pub fn len(&self) -> usize {
         (self.total.load(Ordering::Relaxed) as usize).min(AUDIT_RING_CAPACITY)
     }
 
-    /// `true` si aucun événement n'a été enregistré.
+    /// `true` if no events have been recorded.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.total.load(Ordering::Relaxed) == 0
     }
 
-    /// Nombre de violations d'intégrité enregistrées.
+    /// Number of recorded integrity violations.
     #[inline]
     pub fn violation_count(&self) -> usize {
         self.violation_count.load(Ordering::Relaxed)
     }
 
-    /// Nombre de réparations enregistrées.
+    /// Number of recorded repairs.
     #[inline]
     pub fn repair_count(&self) -> usize {
         self.repair_count.load(Ordering::Relaxed)
     }
 
-    /// Nombre d'événements critiques enregistrés.
+    /// Number of recorded critical events.
     #[inline]
     pub fn critical_count(&self) -> usize {
         self.critical_count.load(Ordering::Relaxed)
     }
 
-    /// Lit les `n` événements les plus récents.
+    /// Reads the `n` most recent events.
     ///
-    /// # Règle OOM-02
-    /// `try_reserve` avant chaque `push`.
+    /// # Rule OOM-02
+    /// `try_reserve` before every `push`.
     pub fn read_recent(&self, n: usize) -> ExofsResult<Vec<AuditEntry>> {
         let n = n.min(AUDIT_RING_CAPACITY);
         let total = self.total.load(Ordering::Relaxed) as usize;
@@ -536,7 +536,7 @@ impl RecoveryAudit {
         let head = self.head.load(Ordering::Relaxed) as usize;
         for i in 0..n {
             let slot_idx = head.wrapping_sub(n).wrapping_add(i) & AUDIT_MASK;
-            // SAFETY: slot_idx dans [0, AUDIT_MASK].
+            // SAFETY: slot_idx in [0, AUDIT_MASK].
             let entry = unsafe { self.ring[slot_idx].read() };
             out.push(entry);
         }
@@ -544,15 +544,15 @@ impl RecoveryAudit {
         Ok(out)
     }
 
-    /// Lit tous les événements du ring.
+    /// Reads all events in the ring.
     pub fn read_all(&self) -> ExofsResult<Vec<AuditEntry>> {
         self.read_recent(AUDIT_RING_CAPACITY)
     }
 
-    /// Lit les événements d'un type donné parmi les `n` derniers.
+    /// Reads events of a given kind among the last `n`.
     ///
-    /// # Règle OOM-02
-    /// `try_reserve(1)` avant chaque `push`.
+    /// # Rule OOM-02
+    /// `try_reserve(1)` before every `push`.
     pub fn read_by_kind(&self, kind: AuditEventKind, n: usize) -> ExofsResult<Vec<AuditEntry>> {
         let all = self.read_recent(n)?;
         let mut out = Vec::new();
@@ -565,10 +565,10 @@ impl RecoveryAudit {
         Ok(out)
     }
 
-    /// Lit tous les événements de sévérité ≥ `min_sev` parmi les `n` derniers.
+    /// Reads all events of severity ≥ `min_sev` among the last `n`.
     ///
-    /// # Règle OOM-02
-    /// `try_reserve(1)` avant chaque `push`.
+    /// # Rule OOM-02
+    /// `try_reserve(1)` before every `push`.
     pub fn read_by_severity(
         &self,
         min_sev: AuditSeverity,
@@ -585,7 +585,7 @@ impl RecoveryAudit {
         Ok(out)
     }
 
-    /// Lit tous les événements de violations d'intégrité parmi les `n` derniers.
+    /// Reads all integrity violation events among the last `n`.
     pub fn read_violations(&self, n: usize) -> ExofsResult<Vec<AuditEntry>> {
         let all = self.read_recent(n)?;
         let mut out = Vec::new();
@@ -598,12 +598,12 @@ impl RecoveryAudit {
         Ok(out)
     }
 
-    // ── Remise à zéro ─────────────────────────────────────────────────────────
+    // ── Reset ────────────────────────────────────────────────────────────────
 
-    /// Remet le trail à zéro.
+    /// Resets the trail to zero.
     ///
     /// # Safety
-    /// Appelable uniquement pendant une phase d'init exclusive.
+    /// Callable only during an exclusive init phase.
     pub fn clear(&self) {
         self.head.store(0, Ordering::SeqCst);
         self.total.store(0, Ordering::SeqCst);
@@ -612,15 +612,15 @@ impl RecoveryAudit {
         self.critical_count.store(0, Ordering::SeqCst);
     }
 
-    // ── Vérification de santé ─────────────────────────────────────────────────
+    // ── Health check ─────────────────────────────────────────────────────────
 
-    /// `true` si aucune violation d'intégrité et aucun événement critique.
+    /// `true` if no integrity violations and no critical events.
     #[inline]
     pub fn is_clean(&self) -> bool {
         self.violation_count() == 0 && self.critical_count() == 0
     }
 
-    /// Retourne un snapshot diagnostique.
+    /// Returns a diagnostic snapshot.
     pub fn diagnostic(&self) -> AuditDiagnostic {
         AuditDiagnostic {
             capacity: AUDIT_RING_CAPACITY,
@@ -634,28 +634,28 @@ impl RecoveryAudit {
     }
 }
 
-// ── Snapshot diagnostique ─────────────────────────────────────────────────────
+// ── Diagnostic snapshot ──────────────────────────────────────────────────────
 
-/// Vue diagnostique du trail d'audit.
+/// Diagnostic view of the audit trail.
 #[derive(Clone, Copy, Debug)]
 pub struct AuditDiagnostic {
-    /// Capacité maximale du ring.
+    /// Maximum ring capacity.
     pub capacity: usize,
-    /// Total d'événements enregistrés.
+    /// Total recorded events.
     pub total_events: u64,
-    /// Nombre courant dans le ring.
+    /// Current count in the ring.
     pub current_len: usize,
-    /// Violations d'intégrité.
+    /// Integrity violations.
     pub violations: usize,
-    /// Réparations effectuées.
+    /// Repairs performed.
     pub repairs: usize,
-    /// Événements critiques.
+    /// Critical events.
     pub critical: usize,
-    /// `true` si aucune violation ni événement critique.
+    /// `true` if no violations or critical events.
     pub is_clean: bool,
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;

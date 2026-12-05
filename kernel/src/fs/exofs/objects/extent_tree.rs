@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — extent_tree.rs
-// Arbre des extents d'un objet : mapping logique → physique.
-// Règles :
-//   ARITH-02  : checked_add / saturating_* pour tout calcul d'offset
-//   OOM-02    : try_reserve(1) avant tout push
-//   RECUR-01  : itératif uniquement, jamais de récursion
+// Object extent tree: logical → physical mapping.
+// Rules:
+//   ARITH-02  : checked_add / saturating_* for all offset arithmetic
+//   OOM-02    : try_reserve(1) before any push
+//   RECUR-01  : iterative only, never recursive
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -12,39 +12,39 @@ use core::fmt;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::objects::extent::{ObjectExtent, ObjectExtentDisk};
 
-// ── Constantes ─────────────────────────────────────────────────────────────────
+// ── Constants ──────────────────────────────────────────────────────────────────
 
-/// Nombre maximal d'extents stockés inline (sans allocation heap).
+/// Maximum number of extents stored inline (without heap allocation).
 pub const INLINE_EXTENT_COUNT: usize = 8;
 
-/// Nombre maximal total d'extents par objet (limite de sécurité).
+/// Maximum total number of extents per object (safety limit).
 pub const EXTENT_MAX_COUNT: usize = 65536;
 
 // ── ExtentTree ─────────────────────────────────────────────────────────────────
 
-/// Arbre des extents d'un `LogicalObject`.
+/// Extent tree of a `LogicalObject`.
 ///
-/// Optimisé pour le cas courant (≤ 8 extents) avec stockage inline évitant
-/// toute allocation heap. Dès que le 9ème extent est ajouté, les entrées
-/// débordent dans un `Vec` heap.
+/// Optimized for the common case (≤ 8 extents) with inline storage avoiding
+/// any heap allocation. Once the 9th extent is added, entries spill into a
+/// heap `Vec`.
 ///
-/// Invariant maintenu : les extents sont toujours triés par `logical_offset`
-/// croissant et ne se chevauchent pas.
+/// Maintained invariant: extents are always sorted by ascending `logical_offset`
+/// and do not overlap.
 pub struct ExtentTree {
-    /// Extents inline (slots initialisés à `None` = libre).
+    /// Inline extents (slots initialized to `None` = free).
     inline_extents: [Option<ObjectExtent>; INLINE_EXTENT_COUNT],
-    /// Extents supplémentaires au-delà de `INLINE_EXTENT_COUNT`.
+    /// Additional extents beyond `INLINE_EXTENT_COUNT`.
     spill: Vec<ObjectExtent>,
-    /// Nombre total d'extents (inline + spill).
+    /// Total number of extents (inline + spill).
     count: usize,
-    /// Statistiques.
+    /// Statistics.
     pub stats: ExtentTreeStats,
 }
 
 impl ExtentTree {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Crée un `ExtentTree` vide.
+    /// Creates an empty `ExtentTree`.
     pub fn new() -> Self {
         Self {
             inline_extents: [None; INLINE_EXTENT_COUNT],
@@ -56,15 +56,15 @@ impl ExtentTree {
 
     // ── Insertion ─────────────────────────────────────────────────────────────
 
-    /// Insère un extent en maintenant le tri par `logical_offset`.
+    /// Inserts an extent while keeping entries sorted by `logical_offset`.
     ///
-    /// Règle OOM-02 : `try_reserve(1)` avant tout `push` dans `spill`.
+    /// Rule OOM-02: `try_reserve(1)` before any `push` into `spill`.
     ///
-    /// Retourne `ExofsError::InvalidArgument` si l'extent est invalide ou
-    /// chevauche un extent existant.
+    /// Returns `ExofsError::InvalidArgument` if the extent is invalid or
+    /// overlaps an existing extent.
     pub fn insert(&mut self, extent: ObjectExtent) -> ExofsResult<()> {
         extent.validate()?;
-        // Vérifier les chevauchements (itératif — RECUR-01).
+        // Check for overlaps (iterative — RECUR-01).
         for e in self.iter() {
             if e.overlaps_logical(&extent) {
                 return Err(ExofsError::InvalidArgument);
@@ -75,38 +75,38 @@ impl ExtentTree {
         }
 
         if self.count < INLINE_EXTENT_COUNT {
-            // Trouver la position d'insertion pour maintenir le tri.
+            // Find insertion position to keep sorted order.
             let pos = self.find_inline_insert_pos(extent.logical_offset);
             self.inline_shift_right(pos);
             self.inline_extents[pos] = Some(extent);
         } else {
-            // Spill vers le Vec heap.
+            // Spill to the heap Vec.
             self.spill
                 .try_reserve(1)
                 .map_err(|_| ExofsError::NoMemory)?;
-            // Trouver la position dans le vec pour maintenir le tri.
+            // Find position in vec to keep sorted order.
             let pos = self.find_spill_insert_pos(extent.logical_offset);
             self.spill.insert(pos, extent);
         }
-        // ARITH-02 : saturating_add (count est protégé par EXTENT_MAX_COUNT).
+        // ARITH-02: saturating_add (count is bounded by EXTENT_MAX_COUNT).
         self.count = self.count.saturating_add(1);
         self.stats.insert_count = self.stats.insert_count.saturating_add(1);
         Ok(())
     }
 
-    /// Alias pour `insert` (compatibilité avec le code précédent).
+    /// Alias for `insert` (compatibility with earlier code).
     #[inline]
     pub fn push(&mut self, extent: ObjectExtent) -> ExofsResult<()> {
         self.insert(extent)
     }
 
-    // ── Suppression ───────────────────────────────────────────────────────────
+    // ── Removal ───────────────────────────────────────────────────────────────
 
-    /// Supprime l'extent qui couvre l'offset logique `offset`.
+    /// Removes the extent covering logical offset `offset`.
     ///
-    /// Retourne l'extent supprimé, ou `ExofsError::NotFound` s'il n'existe pas.
+    /// Returns the removed extent, or `ExofsError::NotFound` if none exists.
     pub fn remove_at_offset(&mut self, offset: u64) -> ExofsResult<ObjectExtent> {
-        // Chercher dans inline.
+        // Search in inline.
         for i in 0..self.count.min(INLINE_EXTENT_COUNT) {
             if let Some(ref e) = self.inline_extents[i] {
                 if e.contains_offset(offset) {
@@ -118,7 +118,7 @@ impl ExtentTree {
                 }
             }
         }
-        // Chercher dans le spill.
+        // Search in spill.
         for i in 0..self.spill.len() {
             if self.spill[i].contains_offset(offset) {
                 let removed = self.spill.remove(i);
@@ -130,11 +130,11 @@ impl ExtentTree {
         Err(ExofsError::NotFound)
     }
 
-    // ── Recherche ─────────────────────────────────────────────────────────────
+    // ── Lookup ────────────────────────────────────────────────────────────────
 
-    /// Retourne une référence vers l'extent couvrant l'offset logique `offset`.
+    /// Returns a reference to the extent covering logical offset `offset`.
     ///
-    /// Retourne `None` si aucun extent ne couvre cet offset (trou).
+    /// Returns `None` if no extent covers this offset (hole).
     pub fn find_extent_for_offset(&self, offset: u64) -> Option<&ObjectExtent> {
         self.stats
             .lookup_count
@@ -150,9 +150,9 @@ impl ExtentTree {
         None
     }
 
-    /// Retourne une référence mutable vers l'extent couvrant `offset`.
+    /// Returns a mutable reference to the extent covering `offset`.
     pub fn find_extent_for_offset_mut(&mut self, offset: u64) -> Option<&mut ObjectExtent> {
-        // Chercher dans inline.
+        // Search in inline.
         for i in 0..self.count.min(INLINE_EXTENT_COUNT) {
             if let Some(ref e) = self.inline_extents[i] {
                 if e.contains_offset(offset) {
@@ -160,7 +160,7 @@ impl ExtentTree {
                 }
             }
         }
-        // Chercher dans spill.
+        // Search in spill.
         for e in &mut self.spill {
             if e.contains_offset(offset) {
                 return Some(e);
@@ -169,9 +169,9 @@ impl ExtentTree {
         None
     }
 
-    // ── Itération ─────────────────────────────────────────────────────────────
+    // ── Iteration ─────────────────────────────────────────────────────────────
 
-    /// Itère sur tous les extents triés par `logical_offset` croissant.
+    /// Iterates over all extents sorted by ascending `logical_offset`.
     pub fn iter(&self) -> impl Iterator<Item = &ObjectExtent> {
         let inline_count = self.count.min(INLINE_EXTENT_COUNT);
         let inline_iter = self.inline_extents[..inline_count].iter().flatten();
@@ -179,43 +179,43 @@ impl ExtentTree {
         inline_iter.chain(spill_iter)
     }
 
-    // ── Métriques ─────────────────────────────────────────────────────────────
+    // ── Metrics ───────────────────────────────────────────────────────────────
 
-    /// Nombre total d'extents.
+    /// Total number of extents.
     #[inline]
     pub fn len(&self) -> usize {
         self.count
     }
 
-    /// Vrai si l'arbre est vide.
+    /// True if the tree is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    /// Taille totale des octets couverts par tous les extents (ARITH-02).
+    /// Total bytes covered by all extents (ARITH-02).
     pub fn total_data_size(&self) -> u64 {
         self.iter()
             .fold(0u64, |acc, e| acc.saturating_add(e.physical.len))
     }
 
-    /// Taille totale des extents non-sparse.
+    /// Total size of non-sparse extents.
     pub fn allocated_data_size(&self) -> u64 {
         self.iter()
             .filter(|e| !e.is_sparse())
             .fold(0u64, |acc, e| acc.saturating_add(e.physical.len))
     }
 
-    /// Taille totale des extents sparse (trous).
+    /// Total size of sparse extents (holes).
     pub fn sparse_size(&self) -> u64 {
         self.iter()
             .filter(|e| e.is_sparse())
             .fold(0u64, |acc, e| acc.saturating_add(e.physical.len))
     }
 
-    /// Pourcentage d'occupation (données réelles / total × 100).
+    /// Occupancy percentage (real data / total × 100).
     ///
-    /// Retourne 100 si l'arbre est vide.
+    /// Returns 100 if the tree is empty.
     pub fn coverage_percent(&self) -> u64 {
         let total = self.total_data_size();
         if total == 0 {
@@ -225,53 +225,53 @@ impl ExtentTree {
         alloc.saturating_mul(100).checked_div(total).unwrap_or(100)
     }
 
-    // ── Trous (holes) ─────────────────────────────────────────────────────────
+    // ── Holes ─────────────────────────────────────────────────────────────────
 
-    /// Retourne le premier trou logique à partir de `start_offset`.
+    /// Returns the first logical hole starting from `start_offset`.
     ///
-    /// Itératif (RECUR-01). Retourne `None` si le fichier est dense.
+    /// Iterative (RECUR-01). Returns `None` if the file is dense.
     pub fn find_first_hole_after(&self, start_offset: u64) -> Option<(u64, u64)> {
         let mut cursor = start_offset;
         for e in self.iter() {
             if e.logical_offset > cursor {
-                // Trou entre `cursor` et `e.logical_offset`.
+                // Hole between `cursor` and `e.logical_offset`.
                 return Some((cursor, e.logical_offset));
             }
-            // Avancer après cet extent.
+            // Advance past this extent.
             cursor = match e.logical_end() {
                 Ok(end) => end,
                 Err(_) => return None,
             };
         }
-        None // Pas de trou trouvé.
+        None // No hole found.
     }
 
-    /// Retourne `true` si l'objet est dense (aucun trou).
+    /// Returns `true` if the object is dense (no holes).
     pub fn is_dense(&self) -> bool {
         self.find_first_hole_after(0).is_none()
     }
 
-    // ── Fusion ────────────────────────────────────────────────────────────────
+    // ── Merging ───────────────────────────────────────────────────────────────
 
-    /// Fusionne les extents contigus ayant les mêmes flags.
+    /// Merges contiguous extents that share the same flags.
     ///
-    /// Itératif (RECUR-01). Modifie l'arbre en place.
-    /// Retourne le nombre de fusions effectuées.
+    /// Iterative (RECUR-01). Modifies the tree in place.
+    /// Returns the number of merges performed.
     pub fn merge_contiguous(&mut self) -> usize {
         if self.count < 2 {
             return 0;
         }
         let mut merged: usize = 0;
-        // On collecte tous les extents, fusionne, puis on reconstruit.
+        // Collect all extents, merge, then rebuild.
         let mut all: Vec<ObjectExtent> = self.iter().cloned().collect();
         let mut i = 0;
-        // Iteration : on tente de fusionner all[i] avec all[i+1].
+        // Iteration: try merging all[i] with all[i+1].
         while i + 1 < all.len() {
             let next = all[i + 1];
             if all[i].try_merge(&next).is_ok() {
                 all.remove(i + 1);
                 merged = merged.saturating_add(1);
-                // Ne pas avancer i : on tente de fusionner encore avec le suivant.
+                // Do not advance i: try merging further with the next extent.
             } else {
                 i += 1;
             }
@@ -283,15 +283,15 @@ impl ExtentTree {
         merged
     }
 
-    // ── Tri ───────────────────────────────────────────────────────────────────
+    // ── Sorting ───────────────────────────────────────────────────────────────
 
-    /// Re-trie les extents par `logical_offset` croissant.
+    /// Re-sorts extents by ascending `logical_offset`.
     ///
-    /// Utilisé après une série d'insertions désordonnées.
+    /// Used after a sequence of out-of-order insertions.
     pub fn sort_by_logical_offset(&mut self) {
         let mut all: Vec<ObjectExtent> = self.iter().cloned().collect();
-        // Tri par insertion (RECUR-01 : pas de tri récursif).
-        // Pour de petites listes (≤ 64), le tri par insertion est optimal.
+        // Insertion sort (RECUR-01: no recursive sort).
+        // For small lists (≤ 64), insertion sort is optimal.
         for i in 1..all.len() {
             let mut j = i;
             while j > 0 && all[j - 1].logical_offset > all[j].logical_offset {
@@ -302,11 +302,11 @@ impl ExtentTree {
         self.rebuild_from_slice(&all);
     }
 
-    // ── Serialisation / Désérialisation ───────────────────────────────────────
+    // ── Serialization / Deserialization ───────────────────────────────────────
 
-    /// Sérialise tous les extents vers un `Vec<ObjectExtentDisk>`.
+    /// Serializes all extents to a `Vec<ObjectExtentDisk>`.
     ///
-    /// Règle OOM-02 : `try_reserve` avant push.
+    /// Rule OOM-02: `try_reserve` before push.
     pub fn to_disk_vec(&self) -> ExofsResult<Vec<ObjectExtentDisk>> {
         let mut out = Vec::new();
         out.try_reserve(self.count)
@@ -317,9 +317,9 @@ impl ExtentTree {
         Ok(out)
     }
 
-    /// Reconstruit l'arbre depuis un slice d'entrées on-disk.
+    /// Reconstructs the tree from a slice of on-disk entries.
     ///
-    /// Les extents sont validés avant insertion (HDR-03 analogue).
+    /// Extents are validated before insertion (HDR-03 equivalent).
     pub fn from_disk_slice(entries: &[ObjectExtentDisk]) -> ExofsResult<Self> {
         let mut tree = Self::new();
         for d in entries {
@@ -332,12 +332,12 @@ impl ExtentTree {
 
     // ── Validation ────────────────────────────────────────────────────────────
 
-    /// Valide l'arbre entier.
+    /// Validates the entire tree.
     ///
-    /// Checks :
-    /// 1. Chaque extent individuellement valide.
-    /// 2. Extents triés par `logical_offset`.
-    /// 3. Pas de chevauchement logique.
+    /// Checks:
+    /// 1. Each extent is individually valid.
+    /// 2. Extents are sorted by `logical_offset`.
+    /// 3. No logical overlap.
     pub fn validate(&self) -> ExofsResult<()> {
         let mut prev_end: Option<u64> = None;
         for e in self.iter() {
@@ -346,7 +346,7 @@ impl ExtentTree {
             let end = e.logical_end()?;
             if let Some(pe) = prev_end {
                 if lo < pe {
-                    return Err(ExofsError::Corrupt); // Chevauchement.
+                    return Err(ExofsError::Corrupt); // Overlap.
                 }
             }
             prev_end = Some(end);
@@ -354,9 +354,9 @@ impl ExtentTree {
         Ok(())
     }
 
-    // ── Helpers privés ────────────────────────────────────────────────────────
+    // ── Private helpers ───────────────────────────────────────────────────────
 
-    /// Trouve la position d'insertion dans `inline_extents` pour maintenir le tri.
+    /// Finds the insertion position in `inline_extents` to maintain sorted order.
     fn find_inline_insert_pos(&self, lo: u64) -> usize {
         let max = self.count.min(INLINE_EXTENT_COUNT);
         for i in 0..max {
@@ -369,7 +369,7 @@ impl ExtentTree {
         max
     }
 
-    /// Décale les extents inline vers la droite à partir de `pos`.
+    /// Shifts inline extents right starting from `pos`.
     fn inline_shift_right(&mut self, pos: usize) {
         let max = self.count.min(INLINE_EXTENT_COUNT - 1);
         for i in (pos..max).rev() {
@@ -378,7 +378,7 @@ impl ExtentTree {
         self.inline_extents[pos] = None;
     }
 
-    /// Décale les extents inline vers la gauche à partir de `pos + 1`.
+    /// Shifts inline extents left starting from `pos + 1`.
     fn inline_shift_left(&mut self, pos: usize) {
         let max = self.count.min(INLINE_EXTENT_COUNT) - 1;
         for i in pos..max {
@@ -389,7 +389,7 @@ impl ExtentTree {
         }
     }
 
-    /// Trouve la position d'insertion dans `spill` pour maintenir le tri.
+    /// Finds the insertion position in `spill` to maintain sorted order.
     fn find_spill_insert_pos(&self, lo: u64) -> usize {
         for (i, e) in self.spill.iter().enumerate() {
             if e.logical_offset > lo {
@@ -399,7 +399,7 @@ impl ExtentTree {
         self.spill.len()
     }
 
-    /// Reconstruit l'arbre depuis un slice trié.
+    /// Rebuilds the tree from a sorted slice.
     fn rebuild_from_slice(&mut self, src: &[ObjectExtent]) {
         self.inline_extents = [None; INLINE_EXTENT_COUNT];
         self.spill.clear();
@@ -446,22 +446,22 @@ impl fmt::Debug for ExtentTree {
 
 // ── ExtentTreeStats ────────────────────────────────────────────────────────────
 
-/// Statistiques sur les opérations de l'`ExtentTree`.
+/// Statistics for `ExtentTree` operations.
 ///
-/// Utilisation de `core::cell::Cell` pour la mutabilité intérieure
-/// sur `lookup_count` et `lookup_hit` (appelées depuis `&self`).
+/// Uses `core::cell::Cell` for interior mutability on `lookup_count`
+/// and `lookup_hit` (updated from `&self` methods).
 pub struct ExtentTreeStats {
-    /// Nombre d'insertions.
+    /// Number of insertions.
     pub insert_count: u64,
-    /// Nombre de suppressions.
+    /// Number of removals.
     pub remove_count: u64,
-    /// Nombre de fusions.
+    /// Number of merges.
     pub merge_count: u64,
-    /// Nombre de recherches.
+    /// Number of lookups.
     lookup_count: core::cell::Cell<u64>,
-    /// Nombre de recherches ayant abouti.
+    /// Number of successful lookups.
     lookup_hit: core::cell::Cell<u64>,
-    /// Nombre d'erreurs de validation.
+    /// Number of validation errors.
     pub validate_err: u64,
 }
 
@@ -477,17 +477,17 @@ impl ExtentTreeStats {
         }
     }
 
-    /// Nombre total de recherches.
+    /// Total number of lookups.
     pub fn lookups(&self) -> u64 {
         self.lookup_count.get()
     }
 
-    /// Nombre de recherches réussies.
+    /// Number of successful lookups.
     pub fn hits(&self) -> u64 {
         self.lookup_hit.get()
     }
 
-    /// Taux de succès des recherches (×100).
+    /// Lookup hit rate (×100).
     pub fn hit_rate_x100(&self) -> u64 {
         let total = self.lookup_count.get();
         if total == 0 {
@@ -575,7 +575,7 @@ mod tests {
     fn test_overlap_rejected() {
         let mut tree = ExtentTree::new();
         tree.insert(mk_extent(0, 0x2000)).test_unwrap();
-        // Chevauchement : doit échouer.
+        // Overlap: must fail.
         assert!(tree.insert(mk_extent(0x1000, 0x1000)).is_err());
     }
 
@@ -586,7 +586,7 @@ mod tests {
             tree.insert(mk_extent(lo, 0x1000)).test_unwrap();
         }
         let n = tree.merge_contiguous();
-        // Tous les extents contigus ont été fusionnés en un seul.
+        // All contiguous extents were merged into one.
         assert!(n > 0);
         assert_eq!(tree.len(), 1);
     }
@@ -598,7 +598,7 @@ mod tests {
             tree.insert(mk_extent(i * 0x1000, 0x1000)).test_unwrap();
         }
         assert_eq!(tree.len(), 12);
-        // Les 4 derniers sont dans le spill.
+        // The last 4 are in spill.
         assert_eq!(tree.spill.len(), 4);
     }
 
@@ -633,8 +633,8 @@ mod tests {
     fn test_validate_sorted() {
         let mut tree = ExtentTree::new();
         tree.insert(mk_extent(0x2000, 0x1000)).test_unwrap();
-        tree.insert(mk_extent(0, 0x1000)).test_unwrap(); // inséré avant
-        tree.validate().test_unwrap(); // doit être trié
+        tree.insert(mk_extent(0, 0x1000)).test_unwrap(); // inserted before
+        tree.validate().test_unwrap(); // must be sorted
     }
 
     #[test]

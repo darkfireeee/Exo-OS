@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_cache.rs
-// ObjectCache — cache LRU des LogicalObjects in-memory.
+// ObjectCache — in-memory LRU cache of LogicalObjects.
 //
-// Règles :
-//   OOM-02  : try_reserve avant toute insertion
-//   ARITH-02: checked_add / saturating_* partout
-//   DAG-01  : pas d'import storage/, ipc/, process/, arch/
-//   LOCK-04 : SpinLock léger — pas d'I/O dans la section critique
+// Rules:
+//   OOM-02  : try_reserve before any insertion
+//   ARITH-02: checked_add / saturating_* everywhere
+//   DAG-01  : no imports from storage/, ipc/, process/, arch/
+//   LOCK-04 : lightweight SpinLock — no I/O in the critical section
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -17,28 +17,28 @@ use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 use crate::fs::exofs::objects::logical_object::LogicalObjectRef;
 use crate::scheduler::sync::spinlock::SpinLock;
 
-// ── Constantes ──────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────────
 
-/// Capacité maximale du cache par défaut (nombre d'entrées).
+/// Default maximum cache capacity (number of entries).
 pub const OBJECT_CACHE_DEFAULT_CAPACITY: usize = 4096;
 
-/// Seuil de remplissage (%) au-delà duquel l'éviction LRU se déclenche.
+/// Fill threshold (%) above which LRU eviction triggers.
 pub const OBJECT_CACHE_EVICT_THRESHOLD: usize = 90;
 
-/// Nombre d'entrées à évincer en un seul cycle.
+/// Number of entries to evict in a single cycle.
 pub const OBJECT_CACHE_EVICT_BATCH: usize = 64;
 
 // ── CacheEntry ─────────────────────────────────────────────────────────────────
 
-/// Entrée du cache avec métadonnées LRU.
+/// Cache entry with LRU metadata.
 struct CacheEntry {
-    /// Référence à l'objet.
+    /// Reference to the object.
     obj: LogicalObjectRef,
-    /// Epoch du dernier accès (approximatif, pas un vrai timestamp).
+    /// Last access epoch (approximate, not a real timestamp).
     access_epoch: u64,
-    /// Nombre d'accès depuis le dernier éviction.
+    /// Number of accesses since last eviction.
     access_count: u32,
-    /// Si vrai : pinned, jamais évincer.
+    /// If true: pinned, never evict.
     pinned: bool,
 }
 
@@ -61,13 +61,13 @@ impl CacheEntry {
 // ── ObjectCacheInner ───────────────────────────────────────────────────────────
 
 struct ObjectCacheInner {
-    /// Entrées indexées par ObjectId.0 ([u8;32]).
+    /// Entries indexed by ObjectId.0 ([u8;32]).
     map: BTreeMap<[u8; 32], CacheEntry>,
-    /// Capacité maximale.
+    /// Maximum capacity.
     capacity: usize,
-    /// Compteur d'epoch logique (incrémenté à chaque accès).
+    /// Logical epoch counter (incremented on each access).
     epoch: u64,
-    /// Statistiques internes.
+    /// Internal statistics.
     stats: ObjectCacheStats,
 }
 
@@ -81,40 +81,40 @@ impl ObjectCacheInner {
         }
     }
 
-    /// Incrémente l'epoch logique.
+    /// Increments the logical epoch.
     fn tick(&mut self) -> u64 {
         self.epoch = self.epoch.saturating_add(1);
         self.epoch
     }
 
-    /// Insère ou met à jour une entrée.
+    /// Inserts or updates an entry.
     ///
-    /// OOM-02 : capture les erreurs d'allocation.
+    /// OOM-02: catches allocation errors.
     fn insert(&mut self, id: ObjectId, obj: LogicalObjectRef) -> ExofsResult<()> {
         let e = self.tick();
 
         if let Some(entry) = self.map.get_mut(&id.0) {
-            // Mise à jour.
+            // Update.
             entry.obj = obj;
             entry.touch(e);
             self.stats.updates = self.stats.updates.saturating_add(1);
             return Ok(());
         }
 
-        // Éviction si nécessaire avant insertion.
+        // Evict if needed before insertion.
         if self.map.len() >= self.capacity {
             self.evict_batch();
         }
 
-        // OOM-02 : tente d'insérer.
-        // core::panic::catch_unwind n'existe pas en no_std — insertion directe.
-        // Si OOM, l'alloc_error_handler du noyau sera déclenché.
+        // OOM-02: attempt to insert.
+        // core::panic::catch_unwind does not exist in no_std — direct insertion.
+        // On OOM, the kernel's alloc_error_handler will be triggered.
         self.map.insert(id.0, CacheEntry::new(obj, e));
         self.stats.inserts = self.stats.inserts.saturating_add(1);
         Ok(())
     }
 
-    /// Retourne la référence à l'objet si présent (cache hit).
+    /// Returns the object reference if present (cache hit).
     fn get(&mut self, id: &ObjectId) -> Option<LogicalObjectRef> {
         let e = self.tick();
         if let Some(entry) = self.map.get_mut(&id.0) {
@@ -127,7 +127,7 @@ impl ObjectCacheInner {
         }
     }
 
-    /// Supprime une entrée.
+    /// Removes an entry.
     fn remove(&mut self, id: &ObjectId) -> bool {
         let removed = self.map.remove(&id.0).is_some();
         if removed {
@@ -136,16 +136,16 @@ impl ObjectCacheInner {
         removed
     }
 
-    /// Éviction LRU d'un batch d'entrées non-pinnées.
+    /// LRU eviction of a batch of unpinned entries.
     ///
-    /// RECUR-01 : itératif, pas récursif.
+    /// RECUR-01: iterative, not recursive.
     fn evict_batch(&mut self) {
         let threshold_pct = (self.capacity * OBJECT_CACHE_EVICT_THRESHOLD) / 100;
         if self.map.len() < threshold_pct {
             return;
         }
 
-        // Collecte des candidats (pas pinnés) par epoch d'accès croissante.
+        // Collect candidates (not pinned) by ascending access epoch.
         let mut candidates: Vec<([u8; 32], u64)> = self
             .map
             .iter()
@@ -153,7 +153,7 @@ impl ObjectCacheInner {
             .map(|(k, e)| (*k, e.access_epoch))
             .collect();
 
-        // Tri par epoch croissant (les plus anciens en premier).
+        // Sort by ascending epoch (oldest first).
         candidates.sort_unstable_by_key(|c| c.1);
 
         let to_remove = candidates.len().min(OBJECT_CACHE_EVICT_BATCH);
@@ -177,41 +177,41 @@ impl ObjectCacheInner {
 
 // ── ObjectCache ─────────────────────────────────────────────────────────────────
 
-/// Cache LRU thread-safe des LogicalObjects.
+/// Thread-safe LRU cache of LogicalObjects.
 ///
-/// Utilisé par le VFS ExoFS et l'object_table.
+/// Used by the ExoFS VFS and object_table.
 pub struct ObjectCache {
     inner: SpinLock<ObjectCacheInner>,
 }
 
 impl ObjectCache {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
-    /// Crée un cache avec une capacité personnalisée.
+    /// Creates a cache with a custom capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: SpinLock::new(ObjectCacheInner::new(capacity)),
         }
     }
 
-    /// Crée un cache avec la capacité par défaut.
+    /// Creates a cache with the default capacity.
     pub fn new() -> Self {
         Self::with_capacity(OBJECT_CACHE_DEFAULT_CAPACITY)
     }
 
-    // ── Opérations ────────────────────────────────────────────────────────────
+    // ── Operations ────────────────────────────────────────────────────────────
 
-    /// Insère ou met à jour un objet dans le cache.
+    /// Inserts or updates an object in the cache.
     ///
-    /// OOM-02 : retourne `Err(NoMemory)` si l'allocation échoue.
+    /// OOM-02: returns `Err(NoMemory)` if allocation fails.
     pub fn insert(&self, id: ObjectId, obj: LogicalObjectRef) -> ExofsResult<()> {
         let mut inner = self.inner.lock();
         inner.insert(id, obj)
     }
 
-    /// Retourne un objet depuis le cache, ou `None` si absent (cache miss).
+    /// Returns an object from the cache, or `None` if absent (cache miss).
     ///
-    /// LOCK-04 : section critique courte.
+    /// LOCK-04: short critical section.
     pub fn get(&self, id: &ObjectId) -> Option<LogicalObjectRef> {
         let mut inner = self.inner.lock();
         let result = inner.get(id);
@@ -221,30 +221,30 @@ impl ObjectCache {
         result
     }
 
-    /// Retourne un objet existant, ou l'insère si absent (get-or-insert).
+    /// Returns an existing object, or inserts it if absent (get-or-insert).
     ///
-    /// L'objet est construit par `factory()` seulement si nécessaire.
+    /// The object is built by `factory()` only if needed.
     pub fn get_or_insert<F>(&self, id: &ObjectId, factory: F) -> ExofsResult<LogicalObjectRef>
     where
         F: FnOnce() -> ExofsResult<LogicalObjectRef>,
     {
-        // Tentative de cache hit d'abord.
+        // Try cache hit first.
         if let Some(obj) = self.get(id) {
             return Ok(obj);
         }
-        // Cache miss — construction et insertion.
+        // Cache miss — build and insert.
         let obj = factory()?;
         self.insert(*id, obj.clone())?;
         Ok(obj)
     }
 
-    /// Invalide (supprime) une entrée du cache.
+    /// Invalidates (removes) a cache entry.
     pub fn invalidate(&self, id: &ObjectId) {
         let mut inner = self.inner.lock();
         inner.remove(id);
     }
 
-    /// Épingle un objet : il ne sera jamais évincer.
+    /// Pins an object: it will never be evicted.
     pub fn pin(&self, id: &ObjectId) -> bool {
         let mut inner = self.inner.lock();
         if let Some(entry) = inner.map.get_mut(&id.0) {
@@ -254,7 +254,7 @@ impl ObjectCache {
         false
     }
 
-    /// Dé-épingle un objet (peut maintenant être évincer).
+    /// Unpins an object (can now be evicted).
     pub fn unpin(&self, id: &ObjectId) -> bool {
         let mut inner = self.inner.lock();
         if let Some(entry) = inner.map.get_mut(&id.0) {
@@ -264,9 +264,9 @@ impl ObjectCache {
         false
     }
 
-    /// Invalide tous les objets d'une certaine epoch ou plus anciens.
+    /// Invalidates all objects from a given epoch or older.
     ///
-    /// RECUR-01 : itératif.
+    /// RECUR-01: iterative.
     pub fn invalidate_before_epoch(&self, cutoff_epoch: u64) {
         let mut inner = self.inner.lock();
         let to_remove: Vec<[u8; 32]> = inner
@@ -281,7 +281,7 @@ impl ObjectCache {
         }
     }
 
-    /// Vide le cache entièrement (au démontage du système de fichiers).
+    /// Flushes the entire cache (on filesystem unmount).
     pub fn flush(&self) {
         let mut inner = self.inner.lock();
         let count = inner.map.len();
@@ -289,9 +289,9 @@ impl ObjectCache {
         inner.stats.evictions = inner.stats.evictions.saturating_add(count as u64);
     }
 
-    // ── Requêtes ──────────────────────────────────────────────────────────────
+    // ── Queries ───────────────────────────────────────────────────────────────
 
-    /// Nombre d'entrées dans le cache.
+    /// Number of entries in the cache.
     pub fn len(&self) -> usize {
         let inner = self.inner.lock();
         inner.len()
@@ -301,19 +301,19 @@ impl ObjectCache {
         self.len() == 0
     }
 
-    /// Pourcentage de remplissage (0..100).
+    /// Fill percentage (0..100).
     pub fn fill_pct(&self) -> u32 {
         let inner = self.inner.lock();
         inner.fill_pct()
     }
 
-    /// Retourne une copie des statistiques actuelles.
+    /// Returns a copy of the current statistics.
     pub fn stats(&self) -> ObjectCacheStats {
         let inner = self.inner.lock();
         inner.stats.clone()
     }
 
-    /// Déclenche manuellement une éviction LRU.
+    /// Manually triggers an LRU eviction.
     pub fn evict(&self) {
         let mut inner = self.inner.lock();
         inner.evict_batch();
@@ -322,7 +322,7 @@ impl ObjectCache {
 
 // ── ObjectCacheStats ───────────────────────────────────────────────────────────
 
-/// Statistiques du cache d'objets.
+/// Object cache statistics.
 #[derive(Default, Debug, Clone)]
 pub struct ObjectCacheStats {
     pub hits: u64,
@@ -337,7 +337,7 @@ impl ObjectCacheStats {
         Self::default()
     }
 
-    /// Ratio de succès de cache ×100 (100 = 100% de hits).
+    /// Cache hit ratio ×100 (100 = 100% hits).
     pub fn hit_ratio_x100(&self) -> u64 {
         let total = self.hits.checked_add(self.misses).unwrap_or(1);
         if total == 0 {
@@ -436,13 +436,13 @@ mod tests {
         let (id0, obj0) = make_obj(0);
         cache.insert(id0, obj0).test_unwrap();
         cache.pin(&id0);
-        // Remplissage au-delà de la capacité.
+        // Fill beyond capacity.
         for i in 1..=(capacity + 2) {
             let (id_i, obj_i) = make_obj(i as u8);
             let _ = cache.insert(id_i, obj_i);
         }
         cache.evict();
-        // id0 doit toujours être présent.
+        // id0 must still be present.
         assert!(cache.get(&id0).is_some());
     }
 

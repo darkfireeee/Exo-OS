@@ -1,9 +1,9 @@
-//! Rotation de clés ExoFS — politique et exécution de la rotation.
+//! ExoFS Key Rotation — rotation policy and execution.
 //!
-//! Permet de renouveler les clés stockées dans `KeyStorage` selon des critères
-//! temporels ou d'usage, avec journalisation des rotations effectuées.
+//! Enables renewing keys stored in `KeyStorage` according to time-based
+//! or usage-based criteria, with logging of performed rotations.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::entropy::ENTROPY_POOL;
 use super::key_storage::{KeyKind, KeySlotId, KeyStorage};
@@ -15,18 +15,18 @@ use alloc::vec::Vec;
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Raison du déclenchement de la rotation.
+/// Reason for triggering the rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotationReason {
-    /// Planifiée (politique périodique).
+    /// Scheduled (periodic policy).
     Scheduled,
-    /// Dépassement du nombre d'utilisations.
+    /// Usage count exceeded.
     UsageLimitReached,
-    /// Compromission suspectée.
+    /// Suspected compromise.
     SecurityAlert,
-    /// Demande manuelle.
+    /// Manual request.
     Manual,
-    /// Rotation initiale à la création.
+    /// Initial rotation upon creation.
     Initial,
 }
 
@@ -42,7 +42,7 @@ impl core::fmt::Display for RotationReason {
     }
 }
 
-/// Entrée de suivi de rotation pour un slot.
+/// Rotation tracking entry for a slot.
 #[derive(Debug, Clone)]
 pub struct RotationEntry {
     pub slot_id: KeySlotId,
@@ -52,7 +52,7 @@ pub struct RotationEntry {
     pub new_slot_id: Option<KeySlotId>,
 }
 
-/// Résultat d'une rotation de slot.
+/// Result of a slot rotation.
 #[derive(Debug, Clone)]
 pub struct RotationResult {
     pub old_slot: KeySlotId,
@@ -61,14 +61,14 @@ pub struct RotationResult {
     pub reason: RotationReason,
 }
 
-/// Politique de rotation d'un slot.
+/// Rotation policy of a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotationSchedule {
-    /// Rotation manuelle uniquement.
+    /// Manual rotation only.
     OnDemand,
-    /// Après N utilisations.
+    /// After N uses.
     AfterNUses(u64),
-    /// Après N rotations d'autres slots (co-rotation).
+    /// After N rotations of other slots (co-rotation).
     CoRotation,
 }
 
@@ -76,20 +76,20 @@ pub enum RotationSchedule {
 // KeyRotation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Gestionnaire de rotation de clés.
+/// Key rotation manager.
 pub struct KeyRotation {
-    /// Entrées de suivi par slot.
+    /// Tracking entries per slot.
     entries: BTreeMap<KeySlotId, RotationEntry>,
-    /// Politiques par slot.
+    /// Policies per slot.
     policies: BTreeMap<KeySlotId, RotationSchedule>,
-    /// Historique compact (ring buffer).
+    /// Compact history (ring buffer).
     history: Vec<RotationResult>,
-    /// Taille maximale de l'historique.
+    /// Maximum history size.
     hist_cap: usize,
 }
 
 impl KeyRotation {
-    /// Crée un gestionnaire de rotation.
+    /// Creates a rotation manager.
     pub fn new(hist_cap: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
@@ -99,7 +99,7 @@ impl KeyRotation {
         }
     }
 
-    /// Enregistre un slot pour la rotation avec une politique donnée.
+    /// Registers a slot for rotation with a given policy.
     pub fn register(&mut self, slot: KeySlotId, schedule: RotationSchedule) -> ExofsResult<()> {
         self.entries.insert(
             slot,
@@ -115,16 +115,16 @@ impl KeyRotation {
         Ok(())
     }
 
-    /// Désinscrit un slot.
+    /// Unregisters a slot.
     pub fn unregister(&mut self, slot: KeySlotId) {
         self.entries.remove(&slot);
         self.policies.remove(&slot);
     }
 
-    /// Effectue la rotation d'un seul slot.
+    /// Performs the rotation of a single slot.
     ///
-    /// Génère un nouveau matériel de clé, stocke dans un nouveau slot,
-    /// révoque l'ancien slot.
+    /// Generates new key material, stores it in a new slot,
+    /// revokes the old slot.
     ///
     /// OOM-02.
     pub fn rotate_one(
@@ -134,21 +134,21 @@ impl KeyRotation {
         reason: RotationReason,
         storage: &KeyStorage,
     ) -> ExofsResult<RotationResult> {
-        // Génération d'un nouveau matériel.
+        // Generate new key material.
         let raw_vec = ENTROPY_POOL.random_bytes(32)?;
         let mut new_key = [0u8; 32];
         new_key.copy_from_slice(&raw_vec);
 
-        // Stockage du nouveau slot.
+        // Store the new slot.
         let new_slot = storage.store_key_256(&new_key, kind)?;
 
-        // Zeroize le nouveau matériel temporaire.
+        // Zeroize temporary new key material.
         new_key.iter_mut().for_each(|b| *b = 0);
 
-        // Révocation de l'ancien slot.
+        // Revoke the old slot.
         let _ = storage.revoke_key(old_slot);
 
-        // Mise à jour de l'entrée de suivi.
+        // Update tracking entry.
         if let Some(entry) = self.entries.get_mut(&old_slot) {
             entry.rotation_count = entry.rotation_count.saturating_add(1);
             entry.last_reason = reason;
@@ -156,7 +156,7 @@ impl KeyRotation {
             entry.new_slot_id = Some(new_slot);
         }
 
-        // Nouvel enregistrement du slot.
+        // Re-register the slot.
         let schedule = self
             .policies
             .get(&old_slot)
@@ -171,7 +171,7 @@ impl KeyRotation {
             reason,
         };
 
-        // Historique.
+        // History.
         if self.history.len() >= self.hist_cap {
             self.history.remove(0);
         }
@@ -183,7 +183,7 @@ impl KeyRotation {
         Ok(result)
     }
 
-    /// Rotation en lot d'un ensemble de slots.
+    /// Batch rotation of a set of slots.
     ///
     /// OOM-02.
     pub fn rotate_batch(
@@ -205,7 +205,7 @@ impl KeyRotation {
         Ok(results)
     }
 
-    /// Identifie les slots qui nécessitent une rotation selon leur politique d'usage.
+    /// Identifies slots that require rotation according to their usage policy.
     ///
     /// OOM-02.
     pub fn due_for_rotation(&self, storage: &KeyStorage) -> ExofsResult<Vec<KeySlotId>> {
@@ -223,7 +223,7 @@ impl KeyRotation {
         Ok(due)
     }
 
-    /// Retourne l'historique des N dernières rotations.
+    /// Returns the history of the last N rotations.
     ///
     /// OOM-02.
     pub fn recent_history(&self, n: usize) -> ExofsResult<Vec<RotationResult>> {
@@ -235,7 +235,7 @@ impl KeyRotation {
         Ok(out)
     }
 
-    /// Nombre de rotations enregistrées pour un slot.
+    /// Number of recorded rotations for a slot.
     pub fn rotation_count(&self, slot: KeySlotId) -> u64 {
         self.entries
             .get(&slot)
@@ -243,7 +243,7 @@ impl KeyRotation {
             .unwrap_or(0)
     }
 
-    /// Nombre total de slots enregistrés.
+    /// Total number of registered slots.
     pub fn registered_count(&self) -> usize {
         self.entries.len()
     }
@@ -335,7 +335,7 @@ mod tests {
     fn test_due_for_rotation_after_uses() {
         let ks = ks();
         let s = ks.store_key_256(&[0u8; 32], KeyKind::Volume).test_unwrap();
-        // Simuler 5 accès.
+        // Simulate 5 accesses.
         for _ in 0..5 {
             ks.load_key_256(s).test_unwrap();
         }
@@ -358,10 +358,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Politique de co-rotation et alert
+// Co-rotation policy and alert
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Niveau d'alerte de sécurité déclenchant une co-rotation.
+/// Security alert level triggering a co-rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SecurityLevel {
     Normal,
@@ -369,7 +369,7 @@ pub enum SecurityLevel {
     Critical,
 }
 
-/// Gestionnaire d'alerte déclenchant des rotations forcées.
+/// Alert handler triggering forced rotations.
 pub struct SecurityRotationTrigger {
     level: SecurityLevel,
     manager: KeyRotation,
@@ -383,17 +383,17 @@ impl SecurityRotationTrigger {
         }
     }
 
-    /// Élève le niveau de sécurité.
+    /// Elevates the security level.
     pub fn elevate(&mut self, new_level: SecurityLevel) {
         self.level = new_level;
     }
 
-    /// Retourne `true` si une rotation forcée est nécessaire.
+    /// Returns `true` if a forced rotation is required.
     pub fn rotation_required(&self) -> bool {
         self.level >= SecurityLevel::Elevated
     }
 
-    /// Force la rotation de tous les slots enregistrés selon le niveau d'alerte.
+    /// Forces rotation of all registered slots according to the alert level.
     ///
     /// OOM-02.
     pub fn force_rotate_all(
@@ -412,7 +412,7 @@ impl SecurityRotationTrigger {
         self.manager.rotate_batch(kinds, reason, storage)
     }
 
-    /// Accès au manager interne.
+    /// Access to the internal manager.
     pub fn manager_ref(&self) -> &KeyRotation {
         &self.manager
     }
@@ -421,7 +421,7 @@ impl SecurityRotationTrigger {
     }
 }
 
-/// Planificateur périodique de rotation (basé sur un compteur d'époques).
+/// Periodic rotation scheduler (based on an epoch counter).
 pub struct EpochRotationScheduler {
     epoch: u64,
     epoch_period: u64,
@@ -437,19 +437,19 @@ impl EpochRotationScheduler {
         }
     }
 
-    /// Avance l'epoch d'une unité.
+    /// Advances the epoch by one unit.
     ///
-    /// ARITH-02 : wrapping_add.
+    /// ARITH-02: wrapping_add.
     pub fn tick(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    /// Retourne `true` si la période de rotation est écoulée.
+    /// Returns `true` if the rotation period has elapsed.
     pub fn is_due(&self) -> bool {
         self.epoch.wrapping_sub(self.last_rotation) >= self.epoch_period
     }
 
-    /// Marque la rotation comme effectuée à l'epoch courante.
+    /// Marks the rotation as performed at the current epoch.
     pub fn mark_done(&mut self) {
         self.last_rotation = self.epoch;
     }

@@ -1,15 +1,15 @@
 // kernel/src/fs/exofs/gc/gc_state.rs
 //
 // ==============================================================================
-// Machine d'etats du Garbage Collector ExoFS
+// ExoFS Garbage Collector State Machine
 // Ring 0 . no_std . Exo-OS
 //
-// Etats valides : Idle -> Scanning -> Marking -> Sweeping -> Finalizing -> Idle
+// Valid states: Idle -> Scanning -> Marking -> Sweeping -> Finalizing -> Idle
 //
-// Conformite :
-//   GC-05  : GC toujours en arriere-plan, jamais dans le chemin critique
-//   GC-03  : grey_queue bornee a MAX_GC_GREY_QUEUE
-//   DEAD-01: jamais EPOCH_COMMIT_LOCK depuis le GC
+// Compliance:
+//   GC-05  : GC always runs in background, never on the critical path
+//   GC-03  : grey_queue bounded to MAX_GC_GREY_QUEUE
+//   DEAD-01: never acquire EPOCH_COMMIT_LOCK from the GC
 // ==============================================================================
 
 use core::fmt;
@@ -19,47 +19,47 @@ use crate::fs::exofs::core::{EpochId, ExofsError, ExofsResult};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Version du protocole GC — increment si la machine d'etats change.
+/// GC protocol version — increment if the state machine changes.
 pub const GC_STATE_VERSION: u32 = 1;
 
-/// Timeout maximum d'une passe GC en nombre de "ticks" logiques.
-/// Un tick = une iteration de la boucle principale du GC thread.
+/// Maximum timeout for a GC pass in number of logical "ticks".
+/// One tick = one iteration of the GC thread main loop.
 pub const GC_MAX_PASS_TICKS: u64 = 10_000_000;
 
-/// Nombre maximum de passes GC consecutives sans retour a Idle.
+/// Maximum number of consecutive GC passes without returning to Idle.
 pub const GC_MAX_CONSECUTIVE_PASSES: u32 = 8;
 
 // ==============================================================================
-// GcPhase — phase courante de la passe GC
+// GcPhase — current phase of the GC pass
 // ==============================================================================
 
-/// Phase courante du cycle GC.
+/// Current phase of the GC cycle.
 ///
-/// Transitions valides :
+/// Valid transitions:
 ///   Idle -> Scanning -> Marking -> Sweeping -> Finalizing -> Idle
-///   n'importe quelle phase -> Aborted (sur erreur fatale)
+///   any phase -> Aborted (on fatal error)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GcPhase {
-    /// Pas de passe active.
+    /// No active pass.
     Idle = 0,
-    /// Scan des EpochRoots pour construire la file grise initiale.
+    /// Scanning EpochRoots to build the initial grey queue.
     Scanning = 1,
-    /// Phase de marquage tricolore (Blanc/Gris/Noir).
+    /// Tricolor marking phase (White/Grey/Black).
     Marking = 2,
-    /// Phase de balayage : collecte des blobs blancs.
+    /// Sweep phase: collecting white blobs.
     Sweeping = 3,
-    /// Phase finale : orphelins, deferred_delete, mise a jour metriques.
+    /// Final phase: orphans, deferred_delete, metrics update.
     Finalizing = 4,
-    /// Passe interrompue (erreur ou shutdown).
+    /// Aborted pass (error or shutdown).
     Aborted = 5,
 }
 
 impl GcPhase {
-    /// Convertit depuis u8 (pour la valeur atomique).
+    /// Converts from u8 (for the atomic value).
     pub fn from_u8(v: u8) -> Self {
         match v {
             0 => GcPhase::Idle,
@@ -72,12 +72,12 @@ impl GcPhase {
         }
     }
 
-    /// Retourne true si une passe est active.
+    /// Returns true if a pass is active.
     pub fn is_active(self) -> bool {
         !matches!(self, GcPhase::Idle | GcPhase::Aborted)
     }
 
-    /// Retourne le nom lisible de la phase.
+    /// Returns the human-readable phase name.
     pub fn name(self) -> &'static str {
         match self {
             GcPhase::Idle => "Idle",
@@ -89,7 +89,7 @@ impl GcPhase {
         }
     }
 
-    /// Valide la transition vers la phase suivante.
+    /// Validates the transition to the next phase.
     pub fn can_transition_to(self, next: GcPhase) -> bool {
         matches!(
             (self, next),
@@ -110,45 +110,45 @@ impl fmt::Display for GcPhase {
 }
 
 // ==============================================================================
-// GcPassStats — statistiques d'une passe GC
+// GcPassStats — statistics for a GC pass
 // ==============================================================================
 
-/// Statistiques collectees durant une passe GC.
+/// Statistics collected during a GC pass.
 #[derive(Debug, Default, Clone)]
 pub struct GcPassStats {
-    /// Epoch analysee.
+    /// Analyzed epoch.
     pub epoch: u64,
-    /// Blobs scannes lors de la phase Scanning.
+    /// Blobs scanned during the Scanning phase.
     pub blobs_scanned: u64,
-    /// Blobs marques vivants (noir) a l'issue du marquage.
+    /// Blobs marked live (black) at the end of marking.
     pub blobs_marked_live: u64,
-    /// Blobs collectes (blancs a la fin du marquage).
+    /// Blobs collected (white at the end of marking).
     pub blobs_swept: u64,
-    /// Octets liberes.
+    /// Bytes freed.
     pub bytes_freed: u64,
-    /// Orphelins collectes.
+    /// Orphans collected.
     pub orphans_collected: u64,
-    /// Objets inline GC-es.
+    /// Inline objects GC'd.
     pub inline_gc_count: u64,
-    /// Cycles detectes par le cycle_detector.
+    /// Cycles detected by cycle_detector.
     pub cycles_detected: u64,
-    /// Tick de debut (logique, non arch::time).
+    /// Start tick (logical, not arch::time).
     pub start_tick: u64,
-    /// Tick de fin.
+    /// End tick.
     pub end_tick: u64,
-    /// true si la passe s'est terminee normalement.
+    /// true if the pass completed normally.
     pub completed: bool,
-    /// Code d'abandon si completed=false.
+    /// Abort reason code if completed=false.
     pub abort_reason: Option<&'static str>,
 }
 
 impl GcPassStats {
-    /// Duree en ticks logiques.
+    /// Duration in logical ticks.
     pub fn duration_ticks(&self) -> u64 {
         self.end_tick.saturating_sub(self.start_tick)
     }
 
-    /// Ratio de collecte en pourcent (blobs_swept / blobs_scanned * 100).
+    /// Collection ratio in percent (blobs_swept / blobs_scanned * 100).
     pub fn collect_ratio_x100(&self) -> u64 {
         if self.blobs_scanned == 0 {
             return 0;
@@ -177,29 +177,29 @@ impl fmt::Display for GcPassStats {
 }
 
 // ==============================================================================
-// GcStateInner — donnees protegees par SpinLock
+// GcStateInner — SpinLock-protected data
 // ==============================================================================
 
-/// Donnees mutables de l'etat GC protegees par SpinLock.
+/// Mutable GC state data protected by SpinLock.
 struct GcStateInner {
-    /// Epoch de la passe courante.
+    /// Epoch of the current pass.
     current_epoch: Option<EpochId>,
-    /// Tick logique de debut de la passe courante.
+    /// Start logical tick of the current pass.
     pass_start_tick: u64,
-    /// Statistiques de la derniere passe terminee.
+    /// Statistics of the last completed pass.
     last_pass: Option<GcPassStats>,
-    /// Stats de la passe en cours (accumulees incrementalement).
+    /// Stats of the in-progress pass (accumulated incrementally).
     current_pass: GcPassStats,
-    /// Compteur de passes consecutives.
+    /// Counter of consecutive passes.
     consecutive_passes: u32,
-    /// Tick logique global (incremente par gc_thread a chaque iteration).
+    /// Global logical tick (incremented by gc_thread on each iteration).
     #[allow(dead_code)]
     logical_tick: u64,
-    /// Nombre total de passes effectuees depuis le boot.
+    /// Total number of passes performed since boot.
     total_passes: u64,
-    /// Nombre total de passes abandonnees.
+    /// Total number of aborted passes.
     total_aborts: u64,
-    /// Octets liberes en cumul.
+    /// Cumulative bytes freed.
     total_bytes_freed: u64,
 }
 
@@ -233,17 +233,17 @@ impl GcStateInner {
 }
 
 // ==============================================================================
-// GcState — facade thread-safe
+// GcState — thread-safe facade
 // ==============================================================================
 
-/// Machine d'etats thread-safe du GC.
+/// Thread-safe GC state machine.
 ///
-/// La phase est stockee dans un AtomicU8 pour lecture sans verrou.
-/// Les donnees statistiques sont dans un SpinLock<GcStateInner>.
+/// The phase is stored in an AtomicU8 for lock-free reads.
+/// Statistical data is inside a SpinLock<GcStateInner>.
 pub struct GcState {
     phase: AtomicU8,
     inner: SpinLock<GcStateInner>,
-    /// Compteur de ticks logiques independant (incremente par le GC thread).
+    /// Independent logical tick counter (incremented by the GC thread).
     tick: AtomicU64,
 }
 
@@ -256,40 +256,40 @@ impl GcState {
         }
     }
 
-    // ── Lecture rapide sans verrou ───────────────────────────────────────────
+    // ── Fast lock-free reads ─────────────────────────────────────────────────
 
-    /// Phase courante (lecture atomique, pas de verrou).
+    /// Current phase (atomic read, no lock).
     pub fn phase(&self) -> GcPhase {
         GcPhase::from_u8(self.phase.load(Ordering::Acquire))
     }
 
-    /// Retourne true si une passe est active (pas Idle ni Aborted).
+    /// Returns true if a pass is active (neither Idle nor Aborted).
     pub fn is_active(&self) -> bool {
         self.phase().is_active()
     }
 
-    /// Retourne true si le GC est en phase Idle.
+    /// Returns true if the GC is in the Idle phase.
     pub fn is_idle(&self) -> bool {
         matches!(self.phase(), GcPhase::Idle)
     }
 
-    /// Tick logique courant.
+    /// Current logical tick.
     pub fn current_tick(&self) -> u64 {
         self.tick.load(Ordering::Acquire)
     }
 
-    // ── Mutations controlees ─────────────────────────────────────────────────
+    // ── Controlled mutations ─────────────────────────────────────────────────
 
-    /// Incremente le tick logique. Appele par gc_thread a chaque iteration.
+    /// Increments the logical tick. Called by gc_thread on each iteration.
     pub fn advance_tick(&self) -> u64 {
         self.tick.fetch_add(1, Ordering::AcqRel).saturating_add(1)
     }
 
-    /// Demarre une nouvelle passe GC sur `epoch`.
+    /// Starts a new GC pass on `epoch`.
     ///
-    /// Retourne `ExofsError::Concurrency` si une passe est deja active.
+    /// Returns `ExofsError::Concurrency` if a pass is already active.
     pub fn begin_pass(&self, epoch: EpochId) -> ExofsResult<()> {
-        // CAS atomique : Idle → Scanning. Echoue si pas Idle.
+        // Atomic CAS: Idle -> Scanning. Fails if not Idle.
         let idle = GcPhase::Idle as u8;
         let scanning = GcPhase::Scanning as u8;
         self.phase
@@ -309,9 +309,9 @@ impl GcState {
         Ok(())
     }
 
-    /// Fait avancer la phase (Scanning -> Marking -> Sweeping -> Finalizing).
+    /// Advances the phase (Scanning -> Marking -> Sweeping -> Finalizing).
     ///
-    /// Retourne `ExofsError::Logic` si la transition n'est pas valide.
+    /// Returns `ExofsError::Logic` if the transition is invalid.
     pub fn set_phase(&self, next: GcPhase) -> ExofsResult<()> {
         let current = self.phase();
         if !current.can_transition_to(next) {
@@ -321,7 +321,7 @@ impl GcState {
         Ok(())
     }
 
-    /// Termine la passe en cours normalement. Retour vers Idle.
+    /// Ends the current pass normally. Returns to Idle.
     pub fn end_pass(&self, blobs_swept: u64, bytes_freed: u64) {
         let tick = self.tick.load(Ordering::Acquire);
         {
@@ -336,11 +336,11 @@ impl GcState {
             g.total_bytes_freed = g.total_bytes_freed.saturating_add(bytes_freed);
             g.current_epoch = None;
         }
-        // Retour a Idle — toujours valide depuis Finalizing ou Aborted.
+        // Return to Idle — always valid from Finalizing or Aborted.
         self.phase.store(GcPhase::Idle as u8, Ordering::Release);
     }
 
-    /// Abandonne la passe en cours avec une raison textuelle.
+    /// Aborts the current pass with a text reason.
     pub fn abort_pass(&self, reason: &'static str) {
         let tick = self.tick.load(Ordering::Acquire);
         {
@@ -357,66 +357,66 @@ impl GcState {
         self.phase.store(GcPhase::Idle as u8, Ordering::Release);
     }
 
-    // ── Mise a jour incrementale des stats de la passe courante ─────────────
+    // ── Incremental stats updates for the current pass ──────────────────────
 
-    /// Enregistre le nombre de blobs scannes.
+    /// Records the number of scanned blobs.
     pub fn record_scanned(&self, count: u64) {
         let mut g = self.inner.lock();
         g.current_pass.blobs_scanned = g.current_pass.blobs_scanned.saturating_add(count);
     }
 
-    /// Enregistre les blobs marques vivants.
+    /// Records blobs marked live.
     pub fn record_marked(&self, count: u64) {
         let mut g = self.inner.lock();
         g.current_pass.blobs_marked_live = g.current_pass.blobs_marked_live.saturating_add(count);
     }
 
-    /// Enregistre les orphelins collectes.
+    /// Records collected orphans.
     pub fn record_orphans(&self, count: u64) {
         let mut g = self.inner.lock();
         g.current_pass.orphans_collected = g.current_pass.orphans_collected.saturating_add(count);
     }
 
-    /// Enregistre les objets inline GC-es.
+    /// Records GC'd inline objects.
     pub fn record_inline_gc(&self, count: u64) {
         let mut g = self.inner.lock();
         g.current_pass.inline_gc_count = g.current_pass.inline_gc_count.saturating_add(count);
     }
 
-    /// Enregistre les cycles detectes.
+    /// Records detected cycles.
     pub fn record_cycles(&self, count: u64) {
         let mut g = self.inner.lock();
         g.current_pass.cycles_detected = g.current_pass.cycles_detected.saturating_add(count);
     }
 
-    // ── Lecture des statistiques ─────────────────────────────────────────────
+    // ── Reading statistics ───────────────────────────────────────────────────
 
-    /// Retourne les statistiques de la derniere passe terminee (copie).
+    /// Returns the statistics of the last completed pass (copy).
     pub fn last_pass_stats(&self) -> Option<GcPassStats> {
         self.inner.lock().last_pass.clone()
     }
 
-    /// Epoch de la passe courante.
+    /// Epoch of the current pass.
     pub fn current_epoch(&self) -> Option<EpochId> {
         self.inner.lock().current_epoch
     }
 
-    /// Nombre total de passes depuis le boot.
+    /// Total number of passes since boot.
     pub fn total_passes(&self) -> u64 {
         self.inner.lock().total_passes
     }
 
-    /// Nombre total de passes abandonnees.
+    /// Total number of aborted passes.
     pub fn total_aborts(&self) -> u64 {
         self.inner.lock().total_aborts
     }
 
-    /// Total des octets liberes depuis le boot.
+    /// Total bytes freed since boot.
     pub fn total_bytes_freed(&self) -> u64 {
         self.inner.lock().total_bytes_freed
     }
 
-    /// Retourne un snapshot complet de l'etat courant.
+    /// Returns a full snapshot of the current state.
     pub fn snapshot(&self) -> GcStateSnapshot {
         let g = self.inner.lock();
         GcStateSnapshot {
@@ -433,10 +433,10 @@ impl GcState {
 }
 
 // ==============================================================================
-// GcStateSnapshot — vue instantanee pour metriques / debug
+// GcStateSnapshot — instantaneous view for metrics / debugging
 // ==============================================================================
 
-/// Vue instantanee de l'etat GC (pas de verrou apres construction).
+/// Instantaneous view of GC state (lock-free after construction).
 #[derive(Debug, Clone)]
 pub struct GcStateSnapshot {
     pub phase: GcPhase,
@@ -446,7 +446,7 @@ pub struct GcStateSnapshot {
     pub total_aborts: u64,
     pub total_bytes_freed: u64,
     pub consecutive_passes: u32,
-    /// `true` si le GC est en cours d'exécution (non Idle, non Aborted).
+    /// `true` if the GC is currently running (not Idle, not Aborted).
     pub is_running: bool,
 }
 
@@ -465,12 +465,12 @@ impl fmt::Display for GcStateSnapshot {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Instance globale de la machine d'etats GC.
+/// Global GC state machine instance.
 ///
-/// DEAD-01 : toutes les methodes ici n'acquierent JAMAIS EPOCH_COMMIT_LOCK.
+/// DEAD-01: no methods here EVER acquire EPOCH_COMMIT_LOCK.
 pub static GC_STATE: GcState = GcState::new();
 
 // ==============================================================================

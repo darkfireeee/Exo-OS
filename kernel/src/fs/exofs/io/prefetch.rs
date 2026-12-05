@@ -1,16 +1,16 @@
-//! prefetch.rs — Moteur de pré-chargement de blobs ExoFS (no_std).
+//! prefetch.rs — ExoFS blob prefetch engine (no_std).
 //!
-//! Ce module fournit :
-//!  - `PrefetchStrategy` : séquentiel / aléatoire / stride / adaptatif.
-//!  - `PrefetchEntry`    : entrée dans la file de pré-chargement.
-//!  - `PrefetchConfig`   : configuration du moteur.
-//!  - `PrefetchQueue`    : file simple (Vec, LRU-eviction).
-//!  - `Prefetcher`       : moteur principal.
-//!  - `PrefetchStats`    : statistiques.
+//! This module provides:
+//!  - `PrefetchStrategy` : sequential / random / stride / adaptive.
+//!  - `PrefetchEntry`    : entry in the prefetch queue.
+//!  - `PrefetchConfig`   : engine configuration.
+//!  - `PrefetchQueue`    : simple queue (Vec, LRU eviction).
+//!  - `Prefetcher`       : main engine.
+//!  - `PrefetchStats`    : statistics.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 // ─── PrefetchStrategy ─────────────────────────────────────────────────────────
 
-/// Stratégie de pré-chargement.
+/// Prefetch strategy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum PrefetchStrategy {
@@ -55,12 +55,12 @@ impl PrefetchStrategy {
 
 // ─── PrefetchEntry ────────────────────────────────────────────────────────────
 
-/// Entrée dans la file de pré-chargement.
+/// Entry in the prefetch queue.
 #[derive(Clone, Debug)]
 pub struct PrefetchEntry {
     pub blob_id: [u8; 32],
     pub priority: u8,
-    pub triggered_at: u64, // timestamp TTL (simulé en ticks)
+    pub triggered_at: u64, // TTL timestamp (simulated in ticks)
     pub strategy: PrefetchStrategy,
     pub fetched: bool,
 }
@@ -97,13 +97,13 @@ impl PrefetchEntry {
 
 // ─── PrefetchConfig ───────────────────────────────────────────────────────────
 
-/// Configuration du moteur de pré-chargement.
+/// Prefetch engine configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct PrefetchConfig {
     pub max_queue: u32,
-    pub prefetch_distance: u32,  // nombre de blobs à pré-charger en avance
-    pub adaptive_threshold: u32, // hits consécutifs avant de passer en AdaptiveSeq
-    pub ttl_ticks: u64,          // durée de vie max d'une entrée
+    pub prefetch_distance: u32,  // number of blobs to prefetch ahead
+    pub adaptive_threshold: u32, // consecutive hits before switching to AdaptiveSeq
+    pub ttl_ticks: u64,          // maximum entry lifetime
     pub default_strategy: PrefetchStrategy,
 }
 
@@ -138,7 +138,7 @@ impl PrefetchConfig {
 
 // ─── PrefetchQueue ────────────────────────────────────────────────────────────
 
-/// File de pré-chargement (Vec + éviction LRU simplifiée, RECUR-01 : while).
+/// Prefetch queue (Vec + simplified LRU eviction, RECUR-01: while).
 pub struct PrefetchQueue {
     entries: Vec<PrefetchEntry>,
     max_size: u32,
@@ -162,11 +162,11 @@ impl PrefetchQueue {
         self.entries.len() as u32 >= self.max_size
     }
 
-    /// Ajoute une entrée (si déjà présente → mise à jour, sinon éviction LRU si pleine).
+    /// Adds an entry (if already present -> update, otherwise LRU eviction if full).
     ///
-    /// OOM-02 : try_reserve avant push.
+    /// OOM-02: try_reserve before push.
     pub fn enqueue(&mut self, entry: PrefetchEntry) -> ExofsResult<()> {
-        // Chercher un doublon (RECUR-01 : while)
+        // Search for a duplicate (RECUR-01: while)
         let mut i = 0usize;
         while i < self.entries.len() {
             if self.entries[i].blob_id == entry.blob_id {
@@ -176,7 +176,7 @@ impl PrefetchQueue {
             }
             i = i.wrapping_add(1);
         }
-        // Éviction LRU si pleine (enlever priorité la plus basse)
+        // LRU eviction if full (remove lowest priority)
         if self.is_full() {
             let mut min_idx = 0usize;
             let mut min_prio = 255u8;
@@ -197,7 +197,7 @@ impl PrefetchQueue {
         Ok(())
     }
 
-    /// Dépile l'entrée de plus haute priorité (RECUR-01 : while).
+    /// Dequeues the highest priority entry (RECUR-01: while).
     pub fn dequeue(&mut self) -> Option<PrefetchEntry> {
         if self.entries.is_empty() {
             return None;
@@ -215,7 +215,7 @@ impl PrefetchQueue {
         Some(self.entries.swap_remove(max_idx))
     }
 
-    /// Supprime les entrées expirées selon le TTL (RECUR-01 : while).
+    /// Removes expired entries according to TTL (RECUR-01: while).
     pub fn evict_expired(&mut self, current_tick: u64, ttl: u64) -> u32 {
         let mut removed = 0u32;
         let mut i = 0usize;
@@ -224,7 +224,7 @@ impl PrefetchQueue {
             if age > ttl {
                 self.entries.swap_remove(i);
                 removed = removed.saturating_add(1);
-                // Ne pas incrémenter i (swap_remove déplace le dernier ici)
+                // Do not increment i (swap_remove moves last element here)
             } else {
                 i = i.wrapping_add(1);
             }
@@ -239,15 +239,15 @@ impl PrefetchQueue {
 
 // ─── PrefetchStats ────────────────────────────────────────────────────────────
 
-/// Statistiques du moteur de pré-chargement.
+/// Prefetch engine statistics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrefetchStats {
     pub triggered: u64,
     pub fetched_ok: u64,
     pub fetched_err: u64,
     pub evictions: u64,
-    pub hits: u64,   // accès servis depuis le pré-chargement
-    pub misses: u64, // accès non pré-chargés
+    pub hits: u64,   // accesses served from prefetch
+    pub misses: u64, // non-prefetched accesses
 }
 
 impl PrefetchStats {
@@ -274,7 +274,7 @@ impl PrefetchStats {
 
 // ─── Prefetcher ───────────────────────────────────────────────────────────────
 
-/// Moteur de pré-chargement principal.
+/// Main prefetch engine.
 pub struct Prefetcher {
     config: PrefetchConfig,
     queue: PrefetchQueue,
@@ -294,7 +294,7 @@ impl Prefetcher {
         })
     }
 
-    /// Déclenche un pré-chargement pour `blob_id`.
+    /// Triggers a prefetch for `blob_id`.
     pub fn trigger(&mut self, blob_id: [u8; 32], strategy: PrefetchStrategy) -> ExofsResult<()> {
         if !strategy.is_active() {
             return Ok(());
@@ -305,32 +305,32 @@ impl Prefetcher {
         Ok(())
     }
 
-    /// Retourne le prochain candidat à pré-charger.
+    /// Returns the next candidate to prefetch.
     pub fn next_candidate(&mut self) -> Option<PrefetchEntry> {
         self.queue.dequeue()
     }
 
-    /// Signale un succès de pré-chargement.
+    /// Reports a prefetch success.
     pub fn report_ok(&mut self) {
         self.stats.fetched_ok = self.stats.fetched_ok.saturating_add(1);
     }
 
-    /// Signale un échec de pré-chargement.
+    /// Reports a prefetch failure.
     pub fn report_err(&mut self) {
         self.stats.fetched_err = self.stats.fetched_err.saturating_add(1);
     }
 
-    /// Signale un hit (blob pré-chargé utilisé).
+    /// Reports a hit (prefetched blob used).
     pub fn report_hit(&mut self) {
         self.stats.hits = self.stats.hits.saturating_add(1);
     }
 
-    /// Signale un miss (blob non pré-chargé).
+    /// Reports a miss (non-prefetched blob).
     pub fn report_miss(&mut self) {
         self.stats.misses = self.stats.misses.saturating_add(1);
     }
 
-    /// Avance le tick interne et évicte les entrées expirées.
+    /// Advances the internal tick and evicts expired entries.
     pub fn advance_tick(&mut self, ticks: u64) {
         self.tick = self.tick.saturating_add(ticks);
         let evicted = self.queue.evict_expired(self.tick, self.config.ttl_ticks);
@@ -393,7 +393,7 @@ mod tests {
             .test_expect("ok");
         q.enqueue(PrefetchEntry::new(id, PrefetchStrategy::Sequential, 1))
             .test_expect("ok");
-        assert_eq!(q.len(), 1); // déduplication
+        assert_eq!(q.len(), 1); // deduplication
     }
 
     #[test]
@@ -411,7 +411,7 @@ mod tests {
             PrefetchEntry::new(make_id(3), PrefetchStrategy::Sequential, 0).with_priority(100),
         )
         .test_expect("ok");
-        // la priorité 10 doit avoir été évincée
+        // priority 10 should have been evicted
         assert_eq!(q.len(), 2);
     }
 
@@ -480,7 +480,7 @@ mod tests {
         let mut p = Prefetcher::new(PrefetchConfig::default()).test_expect("ok");
         p.trigger(make_id(1), PrefetchStrategy::Disabled)
             .test_expect("ok");
-        assert_eq!(p.queue_len(), 0); // rien ajouté
+        assert_eq!(p.queue_len(), 0); // nothing added
     }
 
     #[test]
@@ -506,11 +506,11 @@ mod tests {
     }
 }
 
-// ─── Heuristique stride ───────────────────────────────────────────────────────
+// ─── Stride heuristic ────────────────────────────────────────────────────────
 
-/// Calcule les N prochains blob_ids selon une distance stride (ARITH-02).
+/// Computes the next N blob_ids according to a stride distance (ARITH-02).
 ///
-/// `base_id[31]` est utilisé comme compteur de stride.
+/// `base_id[31]` is used as stride counter.
 pub fn stride_candidates(base_id: [u8; 32], stride: u8, count: u8) -> [[u8; 32]; 4] {
     let mut out = [[0u8; 32]; 4];
     let max = (count as usize).min(4);

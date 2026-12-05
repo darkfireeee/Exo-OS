@@ -1,50 +1,50 @@
-//! Traits et types de base pour le découpage en chunks (no_std).
+//! Base traits and types for chunk splitting (no_std).
 //!
-//! Définit l'interface commune à tous les algorithmes de chunking (CDC, fixe…)
-//! ainsi que les types partagés : `DedupChunk`, `ChunkBoundary`, `ChunkStats`.
+//! Defines the common interface for all chunking algorithms (CDC, fixed…)
+//! as well as shared types: `DedupChunk`, `ChunkBoundary`, `ChunkStats`.
 //!
-//! RECUR-01 : aucune récursion.
-//! OOM-02   : try_reserve sur tous les Vec.
-//! ARITH-02 : checked/saturating/wrapping sur toutes les arithmétiques.
+//! RECUR-01: no recursion.
+//! OOM-02  : try_reserve on all Vecs.
+//! ARITH-02: checked/saturating/wrapping on all arithmetic.
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille minimale absolue d'un chunk (1 KiB).
+/// Absolute minimum chunk size (1 KiB).
 pub const CHUNK_MIN_SIZE: usize = 1024;
-/// Taille cible d'un chunk CDC (8 KiB).
+/// Target size of a CDC chunk (8 KiB).
 pub const CHUNK_TARGET_SIZE: usize = 8192;
-/// Taille maximale absolue d'un chunk (64 KiB).
+/// Absolute maximum chunk size (64 KiB).
 pub const CHUNK_MAX_SIZE: usize = 65536;
-/// Alignement recommandé pour les chunks (512 B, secteur disque).
+/// Recommended chunk alignment (512 B, disk sector).
 pub const CHUNK_ALIGN: usize = 512;
-/// Nombre maximum de chunks par blob (limite OOM-02).
+/// Maximum number of chunks per blob (OOM-02 limit).
 pub const CHUNK_MAX_PER_BLOB: usize = 16384;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChunkBoundary — frontière d'un chunk dans le flux de données
+// ChunkBoundary — chunk boundary in the data stream
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Décrit la frontière d'un chunk dans un flux de données.
+/// Describes a chunk boundary in a data stream.
 ///
-/// `offset` est l'octet de début dans le flux original.
-/// `length` est la taille du chunk en octets.
+/// `offset` is the starting byte in the original stream.
+/// `length` is the chunk size in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ChunkBoundary {
-    /// Offset de début (en octets) dans le flux.
+    /// Start offset (in bytes) in the stream.
     pub offset: u64,
-    /// Longueur du chunk (en octets).
+    /// Chunk length (in bytes).
     pub length: u32,
 }
 
 impl ChunkBoundary {
-    /// Crée une frontière après vérification des invariants.
+    /// Creates a boundary after invariant verification.
     ///
-    /// ARITH-02 : checked_add.
+    /// ARITH-02: checked_add.
     pub fn new(offset: u64, length: u32) -> ExofsResult<Self> {
         if length == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -52,28 +52,28 @@ impl ChunkBoundary {
         if length as usize > CHUNK_MAX_SIZE {
             return Err(ExofsError::InvalidArgument);
         }
-        // Vérifie que offset + length ne déborde pas.
+        // Verifies that offset + length does not overflow.
         offset
             .checked_add(length as u64)
             .ok_or(ExofsError::OffsetOverflow)?;
         Ok(Self { offset, length })
     }
 
-    /// Retourne l'offset de fin exclusif (= offset + length).
+    /// Returns the exclusive end offset (= offset + length).
     ///
-    /// ARITH-02 : checked_add.
+    /// ARITH-02: checked_add.
     pub fn end_offset(&self) -> ExofsResult<u64> {
         self.offset
             .checked_add(self.length as u64)
             .ok_or(ExofsError::OffsetOverflow)
     }
 
-    /// Retourne `true` si ce chunk contient l'offset donné.
+    /// Returns `true` if this chunk contains the given offset.
     pub fn contains_offset(&self, off: u64) -> bool {
         off >= self.offset && (off - self.offset) < self.length as u64
     }
 
-    /// Retourne `true` si ce chunk chevauche `other`.
+    /// Returns `true` if this chunk overlaps `other`.
     pub fn overlaps(&self, other: &Self) -> bool {
         self.offset < other.offset.saturating_add(other.length as u64)
             && other.offset < self.offset.saturating_add(self.length as u64)
@@ -81,26 +81,26 @@ impl ChunkBoundary {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupChunk — chunk extrait avec empreinte
+// DedupChunk — extracted chunk with fingerprint
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Un chunk de données extrait d'un blob, avec ses métadonnées.
+/// A data chunk extracted from a blob, with its metadata.
 #[derive(Debug, Clone)]
 pub struct DedupChunk {
-    /// Position et taille dans le flux original.
+    /// Position and size in the original stream.
     pub boundary: ChunkBoundary,
-    /// Empreinte Blake3 du contenu du chunk.
+    /// Blake3 fingerprint of the chunk content.
     pub blake3: [u8; 32],
-    /// Hash rapide (XxHash64 ou FNV) pour filtrage préliminaire.
+    /// Fast hash (XxHash64 or FNV) for preliminary filtering.
     pub fast_hash: u64,
-    /// Contenu brut du chunk (peut être vide si on n'a que les métadonnées).
+    /// Raw chunk content (may be empty if only metadata is present).
     pub data: Vec<u8>,
 }
 
 impl DedupChunk {
-    /// Crée un chunk avec données.
+    /// Creates a chunk with data.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn new(
         boundary: ChunkBoundary,
         blake3: [u8; 32],
@@ -122,7 +122,7 @@ impl DedupChunk {
         })
     }
 
-    /// Crée un chunk sans données (métadonnées seules).
+    /// Creates a chunk without data (metadata only).
     pub fn metadata_only(boundary: ChunkBoundary, blake3: [u8; 32], fast_hash: u64) -> Self {
         Self {
             boundary,
@@ -132,104 +132,104 @@ impl DedupChunk {
         }
     }
 
-    /// Retourne `true` si les données sont présentes.
+    /// Returns `true` if data is present.
     pub fn has_data(&self) -> bool {
         !self.data.is_empty()
     }
 
-    /// Taille déclarée du chunk.
+    /// Declared size of the chunk.
     pub fn len(&self) -> u32 {
         self.boundary.length
     }
 
-    /// Vérifie que la taille des données correspond à `boundary.length`.
+    /// Verifies that the data size matches `boundary.length`.
     pub fn is_consistent(&self) -> bool {
         self.data.is_empty() || self.data.len() == self.boundary.length as usize
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChunkKind — catégorie d'un chunk
+// ChunkKind — chunk category
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Catégorie fonctionnelle d'un chunk.
+/// Functional category of a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkKind {
-    /// Chunk de données ordinaire.
+    /// Ordinary data chunk.
     Data,
-    /// Chunk de métadonnées (en-tête de blob, index de fichier…).
+    /// Metadata chunk (blob header, file index…).
     Metadata,
-    /// Chunk de démarrage (début de blob).
+    /// Starting chunk (beginning of blob).
     Prologue,
-    /// Chunk de fin (fin de blob).
+    /// Ending chunk (end of blob).
     Epilogue,
 }
 
 impl ChunkKind {
-    /// Retourne `true` si ce type de chunk peut être dédupliqué.
+    /// Returns `true` if this chunk type can be deduplicated.
     pub fn is_deduplicable(self) -> bool {
         matches!(self, Self::Data)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Chunker — trait commun
+// Chunker — common trait
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Interface commune à tous les algorithmes de chunking.
+/// Common interface for all chunking algorithms.
 ///
-/// RECUR-01 : les implémentations ne doivent pas utiliser de récursion.
+/// RECUR-01: implementations must not use recursion.
 pub trait Chunker {
-    /// Découpe `data` en une liste de `DedupChunk`.
+    /// Splits `data` into a list of `DedupChunk`.
     ///
-    /// OOM-02 : les implémentations doivent utiliser `try_reserve`.
+    /// OOM-02: implementations must use `try_reserve`.
     fn chunk(&self, data: &[u8]) -> ExofsResult<Vec<DedupChunk>>;
 
-    /// Retourne les frontières de chunks sans extraire les données.
+    /// Returns chunk boundaries without extracting data.
     fn boundaries(&self, data: &[u8]) -> ExofsResult<Vec<ChunkBoundary>>;
 
-    /// Taille minimale de chunk supportée par cet algorithme.
+    /// Minimum chunk size supported by this algorithm.
     fn min_chunk_size(&self) -> usize;
 
-    /// Taille maximale de chunk supportée par cet algorithme.
+    /// Maximum chunk size supported by this algorithm.
     fn max_chunk_size(&self) -> usize;
 
-    /// Retourne le nombre de chunks qui seraient produits pour `data`.
+    /// Returns the number of chunks that would be produced for `data`.
     ///
-    /// ARITH-02 : checked_add dans le comptage.
+    /// ARITH-02: checked_add in counting.
     fn count_chunks(&self, data: &[u8]) -> ExofsResult<usize> {
         Ok(self.boundaries(data)?.len())
     }
 
-    /// Retourne `true` si `data` dépasse `CHUNK_MAX_PER_BLOB` chunks potentiels.
+    /// Returns `true` if `data` exceeds `CHUNK_MAX_PER_BLOB` potential chunks.
     fn would_exceed_limit(&self, data: &[u8]) -> ExofsResult<bool> {
         Ok(self.count_chunks(data)? > CHUNK_MAX_PER_BLOB)
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChunkStats — statistiques de découpage
+// ChunkStats — chunking statistics
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Statistiques de découpage produites pour un blob.
+/// Chunking statistics produced for a blob.
 #[derive(Debug, Clone, Default)]
 pub struct ChunkStats {
-    /// Nombre total de chunks produits.
+    /// Total number of chunks produced.
     pub total_chunks: usize,
-    /// Taille minimale observée.
+    /// Observed minimum size.
     pub min_chunk_size: u32,
-    /// Taille maximale observée.
+    /// Observed maximum size.
     pub max_chunk_size: u32,
-    /// Taille moyenne (approximée, entière).
+    /// Average size (approximated, integer).
     pub avg_chunk_size: u32,
-    /// Taille totale des données découpées.
+    /// Total size of chunked data.
     pub total_bytes: u64,
 }
 
 impl ChunkStats {
-    /// Calcule des statistiques depuis une liste de frontières.
+    /// Computes statistics from a list of boundaries.
     ///
-    /// ARITH-02 : checked_add pour total_bytes.
+    /// ARITH-02: checked_add for total_bytes.
     pub fn from_boundaries(bounds: &[ChunkBoundary]) -> ExofsResult<Self> {
         if bounds.is_empty() {
             return Ok(Self::default());
@@ -258,7 +258,7 @@ impl ChunkStats {
         })
     }
 
-    /// Calcule des statistiques depuis une liste de chunks.
+    /// Computes statistics from a list of chunks.
     pub fn from_chunks(chunks: &[DedupChunk]) -> ExofsResult<Self> {
         let bounds: Vec<ChunkBoundary> = chunks.iter().map(|c| c.boundary).collect();
         Self::from_boundaries(&bounds)
@@ -266,28 +266,28 @@ impl ChunkStats {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ChunkList — liste de chunks avec accès indexé
+// ChunkList — chunk list with indexed access
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Conteneur de chunks avec accès indexé et recherche par offset.
+/// Chunk container with indexed access and offset lookup.
 pub struct ChunkList {
     chunks: Vec<DedupChunk>,
 }
 
 impl ChunkList {
-    /// Crée une liste vide.
+    /// Creates an empty list.
     pub fn new() -> Self {
         Self { chunks: Vec::new() }
     }
 
-    /// Crée depuis un vecteur existant.
+    /// Creates from an existing vector.
     pub fn from_vec(chunks: Vec<DedupChunk>) -> Self {
         Self { chunks }
     }
 
-    /// Ajoute un chunk.
+    /// Appends a chunk.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn push(&mut self, chunk: DedupChunk) -> ExofsResult<()> {
         self.chunks
             .try_reserve(1)
@@ -296,41 +296,41 @@ impl ChunkList {
         Ok(())
     }
 
-    /// Retourne le chunk à l'index `i`.
+    /// Returns the chunk at index `i`.
     pub fn get(&self, i: usize) -> Option<&DedupChunk> {
         self.chunks.get(i)
     }
 
-    /// Retourne le chunk contenant l'offset `off`.
+    /// Returns the chunk containing offset `off`.
     ///
-    /// RECUR-01 : recherche linéaire itérative.
+    /// RECUR-01: iterative linear search.
     pub fn find_by_offset(&self, off: u64) -> Option<&DedupChunk> {
         self.chunks.iter().find(|c| c.boundary.contains_offset(off))
     }
 
-    /// Nombre de chunks.
+    /// Number of chunks.
     pub fn len(&self) -> usize {
         self.chunks.len()
     }
 
-    /// `true` si vide.
+    /// `true` if empty.
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
 
-    /// Itérateur sur les chunks.
+    /// Iterator over chunks.
     pub fn iter(&self) -> core::slice::Iter<'_, DedupChunk> {
         self.chunks.iter()
     }
 
-    /// Statistiques sur la liste.
+    /// List statistics.
     pub fn stats(&self) -> ExofsResult<ChunkStats> {
         ChunkStats::from_chunks(&self.chunks)
     }
 
-    /// Retourne les chunks dont la taille est inférieure au minimum.
+    /// Returns chunks whose size is below minimum.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn undersized_chunks(&self, min: usize) -> ExofsResult<Vec<usize>> {
         let mut out: Vec<usize> = Vec::new();
         out.try_reserve(self.chunks.len())
@@ -345,12 +345,12 @@ impl ChunkList {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires
+// Utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Aligne `size` sur `align` (arrondi supérieur).
+/// Aligns `size` to `align` (rounded up).
 ///
-/// ARITH-02 : checked_add, wrapping_sub.
+/// ARITH-02: checked_add, wrapping_sub.
 pub fn align_up(size: usize, align: usize) -> ExofsResult<usize> {
     if align == 0 {
         return Err(ExofsError::InvalidArgument);
@@ -361,7 +361,7 @@ pub fn align_up(size: usize, align: usize) -> ExofsResult<usize> {
         .ok_or(ExofsError::OffsetOverflow)
 }
 
-/// Vérifie que les frontières ne se chevauchent pas et couvrent [0, total).
+/// Verifies that boundaries do not overlap and cover [0, total).
 ///
 /// ARITH-02 / RECUR-01.
 pub fn validate_boundaries(bounds: &[ChunkBoundary], total: u64) -> ExofsResult<()> {

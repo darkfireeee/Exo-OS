@@ -1,38 +1,38 @@
-//! buffered_io.rs — Couche tampon (ring buffer + lecteur/écrivain bufférisé) (no_std).
+//! buffered_io.rs — Buffer layer (ring buffer + buffered reader/writer) (no_std).
 //!
-//! Ce module fournit :
-//!  - `RingBuffer`       : anneau d'octets FIFO avec indices wrapping.
-//!  - `BufferedReader`   : lecture bufférisée depuis une source byte-slice.
-//!  - `BufferedWriter`   : écriture bufférisée avec flush vers un sink.
-//!  - `IoBuffer`         : buffer positionnel (read_at / write_at).
-//!  - `ByteSource` / `ByteSink` : traits d'abstraction source/sink.
+//! This module provides:
+//!  - `RingBuffer`       : FIFO byte ring with wrapping indices.
+//!  - `BufferedReader`   : buffered reading from a byte-slice source.
+//!  - `BufferedWriter`   : buffered writing with flush to a sink.
+//!  - `IoBuffer`         : positional buffer (read_at / write_at).
+//!  - `ByteSource` / `ByteSink` : source/sink abstraction traits.
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add/mul.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add/mul.
 
 extern crate alloc;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
-// ─── Traits source / sink ─────────────────────────────────────────────────────
+// ─── Source / sink traits ─────────────────────────────────────────────────────
 
-/// Source d'octets (lecture séquentielle).
+/// Byte source (sequential reading).
 pub trait ByteSource {
-    /// Lit au plus `buf.len()` octets. Retourne le nombre d'octets lus.
+    /// Reads at most `buf.len()` bytes. Returns the number of bytes read.
     fn read(&mut self, buf: &mut [u8]) -> ExofsResult<usize>;
     fn is_eof(&self) -> bool;
 }
 
-/// Sink d'octets (écriture séquentielle).
+/// Byte sink (sequential writing).
 pub trait ByteSink {
     fn write(&mut self, buf: &[u8]) -> ExofsResult<usize>;
     fn flush(&mut self) -> ExofsResult<()>;
 }
 
-// ─── SliceSource — implémentation de ByteSource sur slice ────────────────────
+// ─── SliceSource — ByteSource implementation over slice ───────────────────────
 
-/// Source d'octets sur un slice (pour tests).
+/// Byte source over a slice (for tests).
 pub struct SliceSource<'a> {
     data: &'a [u8],
     pos: usize,
@@ -63,9 +63,9 @@ impl<'a> ByteSource for SliceSource<'a> {
     }
 }
 
-// ─── VecSink — implémentation de ByteSink sur Vec ─────────────────────────────
+// ─── VecSink — ByteSink implementation over Vec ───────────────────────────────
 
-/// Sink d'octets sur un Vec (pour tests).
+/// Byte sink over a Vec (for tests).
 pub struct VecSink {
     data: Vec<u8>,
     flush_count: u32,
@@ -102,9 +102,9 @@ impl ByteSink for VecSink {
 
 // ─── RingBuffer ───────────────────────────────────────────────────────────────
 
-/// Anneau FIFO d'octets de capacité fixe.
+/// Fixed-capacity FIFO byte ring.
 ///
-/// Indices `head` (lecture) et `tail` (écriture) en mode wrapping.
+/// `head` (read) and `tail` (write) indices in wrapping mode.
 pub struct RingBuffer {
     buf: Vec<u8>,
     cap: usize,
@@ -114,7 +114,7 @@ pub struct RingBuffer {
 }
 
 impl RingBuffer {
-    /// Crée un anneau de `capacity` octets (OOM-02).
+    /// Creates a ring of `capacity` bytes (OOM-02).
     pub fn new(capacity: usize) -> ExofsResult<Self> {
         if capacity == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -148,7 +148,7 @@ impl RingBuffer {
         self.len >= self.cap
     }
 
-    /// Écrit des octets dans l'anneau (ARITH-02).
+    /// Writes bytes into the ring (ARITH-02).
     pub fn push_slice(&mut self, data: &[u8]) -> ExofsResult<usize> {
         let n = data.len().min(self.free());
         let mut i = 0usize;
@@ -164,7 +164,7 @@ impl RingBuffer {
         Ok(n)
     }
 
-    /// Lit des octets depuis l'anneau (ARITH-02).
+    /// Reads bytes from the ring (ARITH-02).
     pub fn pop_slice(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.len);
         let mut i = 0usize;
@@ -180,7 +180,7 @@ impl RingBuffer {
         n
     }
 
-    /// Vide l'anneau sans libérer la mémoire.
+    /// Clears the ring without freeing memory.
     pub fn clear(&mut self) {
         self.head = 0;
         self.tail = 0;
@@ -190,7 +190,7 @@ impl RingBuffer {
 
 // ─── BufferedReader ───────────────────────────────────────────────────────────
 
-/// Lecteur bufférisé depuis une source `ByteSource`.
+/// Buffered reader from a `ByteSource` source.
 pub struct BufferedReader {
     ring: RingBuffer,
     bytes_produced: u64,
@@ -206,7 +206,7 @@ impl BufferedReader {
         })
     }
 
-    /// Remplit le ring depuis la source (RECUR-01 : while).
+    /// Fills the ring from the source (RECUR-01: while).
     pub fn fill<S: ByteSource>(&mut self, source: &mut S) -> ExofsResult<usize> {
         if self.ring.is_full() {
             return Ok(0);
@@ -226,14 +226,14 @@ impl BufferedReader {
         Ok(total)
     }
 
-    /// Lit depuis le ring (RECUR-01 : while).
+    /// Reads from the ring (RECUR-01: while).
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = self.ring.pop_slice(out);
         self.bytes_produced = self.bytes_produced.saturating_add(n as u64);
         n
     }
 
-    /// Peek : lit sans consommer (copie dans buf, RECUR-01 : while).
+    /// Peek: reads without consuming (copies into buf, RECUR-01: while).
     pub fn peek(&self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.ring.len());
         let mut i = 0usize;
@@ -262,7 +262,7 @@ impl BufferedReader {
 
 // ─── BufferedWriter ───────────────────────────────────────────────────────────
 
-/// Écrivain bufférisé vers un sink `ByteSink`.
+/// Buffered writer to a `ByteSink` sink.
 pub struct BufferedWriter {
     ring: RingBuffer,
     bytes_flushed: u64,
@@ -278,12 +278,12 @@ impl BufferedWriter {
         })
     }
 
-    /// Écrit dans le ring (RECUR-01 : while).
+    /// Writes into the ring (RECUR-01: while).
     pub fn write(&mut self, data: &[u8]) -> ExofsResult<usize> {
         self.ring.push_slice(data)
     }
 
-    /// Flush le ring vers le sink (RECUR-01 : while).
+    /// Flushes the ring to the sink (RECUR-01: while).
     pub fn flush<S: ByteSink>(&mut self, sink: &mut S) -> ExofsResult<u64> {
         let mut temp = [0u8; 512];
         let mut total = 0u64;
@@ -312,16 +312,16 @@ impl BufferedWriter {
     }
 }
 
-// ─── IoBuffer : buffer positionnel ───────────────────────────────────────────
+// ─── IoBuffer: positional buffer ──────────────────────────────────────────────
 
-/// Buffer IO positionnel (accès read_at / write_at).
+/// Positional IO buffer (read_at / write_at access).
 pub struct IoBuffer {
     data: Vec<u8>,
     capacity: usize,
 }
 
 impl IoBuffer {
-    /// Crée un IoBuffer de capacité `cap` octets (OOM-02).
+    /// Creates an IoBuffer with `cap` bytes capacity (OOM-02).
     pub fn new(cap: usize) -> ExofsResult<Self> {
         let mut data = Vec::new();
         data.try_reserve(cap).map_err(|_| ExofsError::NoMemory)?;
@@ -342,7 +342,7 @@ impl IoBuffer {
         &mut self.data
     }
 
-    /// Écrit `src` à l'offset `off` (ARITH-02).
+    /// Writes `src` at offset `off` (ARITH-02).
     pub fn write_at(&mut self, off: usize, src: &[u8]) -> ExofsResult<usize> {
         let end = off
             .checked_add(src.len())
@@ -354,7 +354,7 @@ impl IoBuffer {
         Ok(src.len())
     }
 
-    /// Lit `buf.len()` octets à l'offset `off` (ARITH-02).
+    /// Reads `buf.len()` bytes at offset `off` (ARITH-02).
     pub fn read_at(&self, off: usize, buf: &mut [u8]) -> ExofsResult<usize> {
         let end = off
             .checked_add(buf.len())
@@ -366,7 +366,7 @@ impl IoBuffer {
         Ok(buf.len())
     }
 
-    /// Remplit tout le buffer avec `byte`.
+    /// Fills the entire buffer with `byte`.
     pub fn fill(&mut self, byte: u8) {
         let mut i = 0usize;
         while i < self.capacity {
@@ -375,7 +375,7 @@ impl IoBuffer {
         }
     }
 
-    /// Compare deux IoBuffer (RECUR-01 : while).
+    /// Compares two IoBuffers (RECUR-01: while).
     pub fn equals(&self, other: &Self) -> bool {
         if self.capacity != other.capacity {
             return false;
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn test_ring_overflow() {
         let mut ring = RingBuffer::new(4).test_expect("ok");
-        assert_eq!(ring.push_slice(b"abcde").test_expect("ok"), 4); // tronqué
+        assert_eq!(ring.push_slice(b"abcde").test_expect("ok"), 4); // truncated
         assert!(ring.is_full());
     }
 
@@ -534,6 +534,6 @@ mod tests {
         reader.peek(&mut out1);
         reader.peek(&mut out2);
         assert_eq!(out1, out2);
-        assert_eq!(reader.available(), 9); // pas consumé
+        assert_eq!(reader.available(), 9); // not consumed
     }
 }

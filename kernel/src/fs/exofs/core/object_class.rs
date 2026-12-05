@@ -1,27 +1,27 @@
 // kernel/src/fs/exofs/core/object_class.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// ObjectClass — Classe 1 (immuable) vs Classe 2 (CoW mutable)
-// Transitions, invariants, politique CoW, contexte CoW, matrice de classe
+// ObjectClass — Class 1 (immutable) vs Class 2 (CoW mutable)
+// Transitions, invariants, CoW policy, CoW context, class matrix
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLES COMPLÈTES :
-//   CLASS-01 : Class1 → JAMAIS modifié. ObjectId = Blake3(blob_id || owner_cap).
-//              L'ObjectId est calculé UNE SEULE FOIS à la création.
-//   CLASS-02 : Class2 → mutation CoW UNIQUEMENT. ObjectId = compteur monotone.
-//              Le blob précédent reste valide jusqu'au GC de l'epoch précédent.
-//   CLASS-03 : PathIndex est TOUJOURS Class2. Toute mutation exige un CoW atomique.
-//   CLASS-04 : Secret est TOUJOURS Class1. L'immuabilité du contenu chiffré
-//              est une propriété de sécurité non-négociable.
-//   CLASS-05 : Une promotion Class1→Class2 crée un NOUVEL ObjectId Class2.
-//              L'ObjectId Class1 d'origine est mis à jour dans le PathIndex.
-//   CLASS-06 : BlobId exposé uniquement pour non-Secrets (règle SEC-07).
-//   CLASS-07 : Relation est TOUJOURS Class1 (immuable une fois créée).
-//   CLASS-08 : Tout CoW génère obligatoirement un nouveau BlobId AVANT compression
-//              et AVANT chiffrement (règle HASH-01 prévalente).
-//   CLASS-09 : L'epoch_id d'un objet Class2 est mis à jour à chaque CoW commit.
-//   CLASS-10 : Un objet Class2 peut revenir à Class1 via "freeze" (snapshot).
+// COMPLETE RULES:
+//   CLASS-01: Class1 -> NEVER modified. ObjectId = Blake3(blob_id || owner_cap).
+//             The ObjectId is computed ONCE ONLY at creation.
+//   CLASS-02: Class2 -> CoW mutation ONLY. ObjectId = monotonic counter.
+//             The previous blob remains valid until GC of the previous epoch.
+//   CLASS-03: PathIndex is ALWAYS Class2. Any mutation requires atomic CoW.
+//   CLASS-04: Secret is ALWAYS Class1. Immutability of encrypted content
+//             is a non-negotiable security property.
+//   CLASS-05: A Class1->Class2 promotion creates a NEW Class2 ObjectId.
+//             The original Class1 ObjectId is updated in the PathIndex.
+//   CLASS-06: BlobId exposed only for non-Secrets (rule SEC-07).
+//   CLASS-07: Relation is ALWAYS Class1 (immutable once created).
+//   CLASS-08: Every CoW must generate a new BlobId BEFORE compression
+//             and BEFORE encryption (prevailing rule HASH-01).
+//   CLASS-09: The epoch_id of a Class2 object is updated on every CoW commit.
+//   CLASS-10: A Class2 object can revert to Class1 via "freeze" (snapshot).
 
 use crate::fs::exofs::core::error::ExofsError;
 use crate::fs::exofs::core::object_kind::ObjectKind;
@@ -36,39 +36,39 @@ use core::fmt;
 // ObjectClass
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Classe d'un objet logique ExoFS.
+/// Class of an ExoFS logical object.
 ///
-/// Class1 : immuable, content-addressed, ObjectId dérivé du contenu.
-/// Class2 : mutable via Copy-on-Write, ObjectId stable à vie.
+/// Class1: immutable, content-addressed, ObjectId derived from content.
+/// Class2: mutable via Copy-on-Write, ObjectId stable for life.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ObjectClass {
-    /// Objet immuable content-addressed (ObjectId = Blake3(blob_id||cap)).
-    /// - Jamais modifiable après création.
-    /// - BlobId stable et unique pour ce contenu exact.
-    /// - Réutilisé par déduplication si BlobId identique détecté.
+    /// Immutable content-addressed object (ObjectId = Blake3(blob_id||cap)).
+    /// - Never modifiable after creation.
+    /// - Stable and unique BlobId for this exact content.
+    /// - Reused via deduplication if an identical BlobId is detected.
     Class1 = 1,
-    /// Objet mutable via Copy-on-Write (ObjectId = compteur monotone stable).
-    /// - Chaque write produit un nouveau BlobId (le blob précédent reste valide
-    ///   jusqu'au GC epoch).
-    /// - L'ObjectId reste constant à travers toutes les mutations.
+    /// Mutable object via Copy-on-Write (ObjectId = stable monotonic counter).
+    /// - Each write produces a new BlobId (the previous blob remains valid
+    ///   until epoch GC).
+    /// - The ObjectId stays constant across all mutations.
     Class2 = 2,
 }
 
 impl ObjectClass {
-    /// Retourne vrai si l'objet est immuable (Classe 1).
+    /// Returns true if the object is immutable (Class 1).
     #[inline]
     pub fn is_immutable(self) -> bool {
         matches!(self, Self::Class1)
     }
 
-    /// Retourne vrai si l'objet supporte la mutation CoW (Classe 2).
+    /// Returns true if the object supports CoW mutation (Class 2).
     #[inline]
     pub fn is_mutable(self) -> bool {
         matches!(self, Self::Class2)
     }
 
-    /// Convertit depuis octet on-disk. Retourne None si valeur inconnue.
+    /// Converts from on-disk byte. Returns None if unknown value.
     #[inline]
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -78,20 +78,20 @@ impl ObjectClass {
         }
     }
 
-    /// Représentation u8 pour écriture on-disk (règle ONDISK-01).
+    /// u8 representation for on-disk writes (rule ONDISK-01).
     #[inline]
     pub fn as_u8(self) -> u8 {
         self as u8
     }
 
-    /// Classe par défaut pour un ObjectKind donné.
+    /// Default class for a given ObjectKind.
     ///
-    /// | Kind      | Classe par défaut | Raison                       |
+    /// | Kind      | Default class     | Reason                       |
     /// |-----------|-------------------|------------------------------|
-    /// | PathIndex | Class2            | Règle CLASS-03               |
-    /// | Secret    | Class1            | Règle CLASS-04               |
-    /// | Relation  | Class1            | Règle CLASS-07               |
-    /// | Autres    | Class1            | Content-addressed par défaut |
+    /// | PathIndex | Class2            | Rule CLASS-03                |
+    /// | Secret    | Class1            | Rule CLASS-04                |
+    /// | Relation  | Class1            | Rule CLASS-07                |
+    /// | Others    | Class1            | Content-addressed by default |
     #[inline]
     pub fn default_for_kind(kind: ObjectKind) -> Self {
         match kind {
@@ -100,10 +100,10 @@ impl ObjectClass {
         }
     }
 
-    /// Vrai si la classe est fixée pour ce kind (ne peut jamais changer).
+    /// True if the class is fixed for this kind (can never change).
     ///
-    /// PathIndex → toujours Class2.
-    /// Secret, Relation → toujours Class1.
+    /// PathIndex -> always Class2.
+    /// Secret, Relation -> always Class1.
     pub fn is_forced_for_kind(kind: ObjectKind) -> bool {
         matches!(
             kind,
@@ -111,15 +111,15 @@ impl ObjectClass {
         )
     }
 
-    /// Vrai si la BlobId peut être exposée dans cette classe + kind.
+    /// True if the BlobId can be exposed in this class + kind.
     ///
-    /// Règle CLASS-06 + SEC-07 : BlobId jamais exposé pour les Secrets.
+    /// Rule CLASS-06 + SEC-07: BlobId never exposed for Secrets.
     #[inline]
     pub fn blob_id_visible(self, kind: ObjectKind) -> bool {
         !kind.is_secret()
     }
 
-    /// Vérifie si cette classe est compatible avec l'opération demandée.
+    /// Checks whether this class is compatible with the requested operation.
     pub fn check_operation(self, op: ClassOperation) -> Result<(), ExofsError> {
         match (self, op) {
             (Self::Class1, ClassOperation::Write) => Err(ExofsError::WrongObjectClass),
@@ -131,7 +131,7 @@ impl ObjectClass {
         }
     }
 
-    /// Retourne toutes les opérations autorisées pour cette classe.
+    /// Returns all operations allowed for this class.
     pub fn allowed_operations(self) -> &'static [ClassOperation] {
         match self {
             Self::Class1 => &[
@@ -156,7 +156,7 @@ impl ObjectClass {
         }
     }
 
-    /// Retourne le nom textuel de la classe (pour logs kernel).
+    /// Returns the textual name of the class (for kernel logs).
     pub fn name(self) -> &'static str {
         match self {
             Self::Class1 => "Class1",
@@ -164,12 +164,12 @@ impl ObjectClass {
         }
     }
 
-    /// Vrai si une transition de cette classe vers `target` est possible.
+    /// True if a transition from this class to `target` is possible.
     pub fn can_transition_to(self, target: Self) -> bool {
         self != target
     }
 
-    /// Valide la cohérence d'une transition, en tenant compte du kind.
+    /// Validates transition consistency, taking kind into account.
     pub fn validate_transition(
         self,
         target: Self,
@@ -205,36 +205,36 @@ impl fmt::Display for ObjectClass {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ClassOperation — opérations soumises à contrôle de classe
+// ClassOperation — operations subject to class checks
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Opérations soumises à vérification de classe.
+/// Operations subject to class verification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ClassOperation {
-    /// Lecture du contenu (toujours permise).
+    /// Content read (always allowed).
     Read,
-    /// Écriture partielle ou totale (requiert Class2).
+    /// Partial or full write (requires Class2).
     Write,
-    /// Troncature du contenu (requiert Class2).
+    /// Content truncation (requires Class2).
     Truncate,
-    /// Extension du contenu, append (requiert Class2).
+    /// Content extension, append (requires Class2).
     Extend,
-    /// Mise à jour des métadonnées (requiert Class2).
+    /// Metadata update (requires Class2).
     SetMeta,
-    /// Création d'un snapshot (autorisée sur les deux classes).
+    /// Snapshot creation (allowed on both classes).
     Snapshot,
-    /// Suppression logique (soft-delete).
+    /// Logical deletion (soft-delete).
     Delete,
-    /// Lecture des métadonnées (stat, kind, epoch…).
+    /// Metadata read (stat, kind, epoch...).
     StatMetadata,
-    /// Exposition du BlobId (interdit pour les Secrets — CLASS-06).
+    /// BlobId exposure (forbidden for Secrets — CLASS-06).
     InspectBlobId,
-    /// Gel d'un objet Class2 → Class1 (freeze / snapshot permanent).
+    /// Freeze a Class2 object -> Class1 (freeze / permanent snapshot).
     Freeze,
 }
 
 impl ClassOperation {
-    /// Vrai si cette opération nécessite Class2.
+    /// True if this operation requires Class2.
     #[inline]
     pub fn requires_class2(self) -> bool {
         matches!(
@@ -243,13 +243,13 @@ impl ClassOperation {
         )
     }
 
-    /// Vrai si cette opération est en lecture seule.
+    /// True if this operation is read-only.
     #[inline]
     pub fn is_read_only(self) -> bool {
         matches!(self, Self::Read | Self::StatMetadata | Self::InspectBlobId)
     }
 
-    /// Description courte pour les journaux kernel.
+    /// Short description for kernel logs.
     pub fn name(self) -> &'static str {
         match self {
             Self::Read => "read",
@@ -267,10 +267,10 @@ impl ClassOperation {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ClassTransition — enregistrement d'une transition de classe approuvée
+// ClassTransition — record of an approved class transition
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Transition de classe validée, retournée par `validate_transition`.
+/// Validated class transition, returned by `validate_transition`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ClassTransition {
     pub from: ObjectClass,
@@ -278,16 +278,16 @@ pub struct ClassTransition {
     pub reason: TransitionReason,
 }
 
-/// Raison d'une transition de classe.
+/// Reason for a class transition.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TransitionReason {
-    /// Promotion explicite demandée par le processus.
+    /// Explicit promotion requested by the process.
     Explicit,
-    /// Promotion automatique par le moteur CoW (première écriture).
+    /// Automatic promotion by the CoW engine (first write).
     CowAutoPromote,
-    /// Freeze : Class2 → Class1 lors d'un snapshot.
+    /// Freeze: Class2 -> Class1 during a snapshot.
     SnapshotFreeze,
-    /// Recovery : classe recalculée depuis on-disk.
+    /// Recovery: class recomputed from on-disk.
     Recovery,
 }
 
@@ -309,34 +309,34 @@ impl fmt::Display for ClassTransition {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CowPolicy — politique de Copy-on-Write pour les objets Class2
+// CowPolicy — Copy-on-Write policy for Class2 objects
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Politique CoW appliquée lors d'une mutation d'objet Class2.
+/// CoW policy applied during a Class2 object mutation.
 ///
-/// Garanties invariantes de tout CoW (règle CLASS-08) :
-///   1. Nouveau BlobId = Blake3(nouvelles données brutes) AVANT compression.
-///   2. L'ancien BlobId reste valide jusqu'au GC de l'epoch précédent.
-///   3. La mise à jour est atomique au niveau de l'epoch commit.
-///   4. ObjectId Class2 ne change JAMAIS (règle CLASS-02).
+/// Invariant guarantees of every CoW (rule CLASS-08):
+///   1. New BlobId = Blake3(new raw data) BEFORE compression.
+///   2. Old BlobId remains valid until GC of the previous epoch.
+///   3. Update is atomic at the epoch commit level.
+///   4. Class2 ObjectId NEVER changes (rule CLASS-02).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CowPolicy {
-    /// CoW complet : écriture d'un nouveau P-Blob intégral.
-    /// Utilisé quand > 50% du blob est modifié.
+    /// Full CoW: write an entire new P-Blob.
+    /// Used when > 50% of the blob is modified.
     FullCopy,
-    /// CoW partiel par Extent : seul le ou les extents modifiés sont copiés.
-    /// Réduit l'amplification d'écriture pour les modifications localisées.
+    /// Partial CoW by Extent: only modified extent(s) are copied.
+    /// Reduces write amplification for localized modifications.
     PartialExtent,
-    /// CoW inline : les données tiennent dans la structure d'objet elle-même.
-    /// Pas de nouveau P-Blob alloué.
+    /// Inline CoW: data fits inside the object structure itself.
+    /// No new P-Blob allocated.
     Inline,
-    /// CoW différé (lazy CoW) : copie planifiée mais pas encore exécutée.
-    /// Utilisé lors d'un snapshot pour différer la copie.
+    /// Deferred CoW (lazy CoW): copy planned but not yet executed.
+    /// Used during a snapshot to defer copying.
     Deferred,
 }
 
 impl CowPolicy {
-    /// Description lisible de la politique.
+    /// Human-readable description of the policy.
     pub fn name(self) -> &'static str {
         match self {
             Self::FullCopy => "full-copy",
@@ -346,28 +346,28 @@ impl CowPolicy {
         }
     }
 
-    /// Vrai si un nouveau P-Blob doit être alloué avec cette politique.
+    /// True if a new P-Blob must be allocated with this policy.
     pub fn needs_new_blob(self) -> bool {
         matches!(self, Self::FullCopy | Self::PartialExtent)
     }
 
-    /// Vrai si cette politique est compatible avec la déduplication.
+    /// True if this policy is compatible with deduplication.
     pub fn dedup_eligible(self) -> bool {
         matches!(self, Self::FullCopy | Self::PartialExtent)
     }
 }
 
-/// Seuil inline-data pour la sélection de politique CoW.
+/// Inline-data threshold for CoW policy selection.
 const COW_INLINE_MAX: u64 = crate::fs::exofs::core::constants::INLINE_DATA_MAX as u64;
-/// Seuil partiel : si delta/total < 20%, on fait un CoW partiel.
+/// Partial threshold: if delta/total < 20%, perform a partial CoW.
 const COW_PARTIAL_PCT: u64 = 20;
 
-/// Détermine la politique CoW optimale depuis les métriques de mutation.
+/// Determines the optimal CoW policy from mutation metrics.
 ///
-/// Algorithme :
-///   total ≤ INLINE_DATA_MAX          → Inline
-///   (delta * 100 / total) < 20%      → PartialExtent
-///   sinon                            → FullCopy
+/// Algorithm:
+///   total <= INLINE_DATA_MAX         -> Inline
+///   (delta * 100 / total) < 20%      -> PartialExtent
+///   otherwise                        -> FullCopy
 pub fn choose_cow_policy(total_bytes: u64, modified_bytes: u64) -> CowPolicy {
     if total_bytes <= COW_INLINE_MAX {
         return CowPolicy::Inline;
@@ -381,46 +381,46 @@ pub fn choose_cow_policy(total_bytes: u64, modified_bytes: u64) -> CowPolicy {
     CowPolicy::FullCopy
 }
 
-/// Determine si un CoW différé est préférable.
+/// Determines whether a deferred CoW is preferable.
 ///
-/// CoW différé sélectionné quand un snapshot vient d'être créé
-/// et qu'aucune écriture n'a encore eu lieu dans ce nouvel epoch.
+/// Deferred CoW is selected when a snapshot has just been created
+/// and no write has yet occurred in this new epoch.
 pub fn should_defer_cow(snapshotted_in_current_epoch: bool, write_pending: bool) -> bool {
     snapshotted_in_current_epoch && !write_pending
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CowContext — suivi d'une opération CoW en cours
+// CowContext — tracking of an ongoing CoW operation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Contexte d'une opération Copy-on-Write en cours.
+/// Context of an ongoing Copy-on-Write operation.
 ///
-/// Stocké temporairement dans l'ObjectHeader pendant la durée de l'écriture.
-/// Effacé après commit ou rollback de l'epoch.
+/// Stored temporarily in ObjectHeader for the duration of the write.
+/// Cleared after epoch commit or rollback.
 #[derive(Clone, Debug)]
 pub struct CowContext {
-    /// BlobId de l'objet avant la mutation.
+    /// Object's BlobId before the mutation.
     pub old_blob_id: BlobId,
-    /// BlobId de l'objet après la mutation.
+    /// Object's BlobId after the mutation.
     pub new_blob_id: Option<BlobId>,
-    /// Epoch de début de cette opération CoW.
+    /// Epoch in which this CoW operation started.
     pub started_epoch: EpochId,
-    /// Politique CoW sélectionnée.
+    /// Selected CoW policy.
     pub policy: CowPolicy,
-    /// Extent modifié (Some si PartialExtent, None si FullCopy/Inline).
+    /// Modified extent (Some if PartialExtent, None if FullCopy/Inline).
     pub modified_extent: Option<Extent>,
-    /// Taille totale de l'objet avant mutation.
+    /// Total object size before mutation.
     pub total_bytes: u64,
-    /// Nombre d'octets modifiés.
+    /// Number of modified bytes.
     pub modified_bytes: u64,
-    /// Le CoW a-t-il été committé ?
+    /// Has the CoW been committed?
     pub committed: bool,
-    /// Le CoW a-t-il été annulé ?
+    /// Has the CoW been aborted?
     pub aborted: bool,
 }
 
 impl CowContext {
-    /// Crée un nouveau contexte CoW et sélectionne la politique optimale.
+    /// Creates a new CoW context and selects the optimal policy.
     pub fn new(
         old_blob_id: BlobId,
         started_epoch: EpochId,
@@ -442,10 +442,10 @@ impl CowContext {
         }
     }
 
-    /// Finalise le CoW avec le nouveau BlobId calculé.
+    /// Finalizes the CoW with the newly computed BlobId.
     ///
-    /// RÈGLE HASH-01 : `new_blob_id` DOIT avoir été calculé sur les données
-    /// brutes non-compressées avant l'appel à cette fonction.
+    /// RULE HASH-01: `new_blob_id` MUST have been computed on raw
+    /// uncompressed data before calling this function.
     pub fn commit(&mut self, new_blob_id: BlobId) -> Result<(), ExofsError> {
         if self.committed || self.aborted {
             return Err(ExofsError::InvalidArgument);
@@ -453,7 +453,7 @@ impl CowContext {
         if new_blob_id.is_zero() {
             return Err(ExofsError::InvalidArgument);
         }
-        // Nouveau blob doit être différent de l'ancien (sinon CoW inutile).
+        // New blob must differ from the old one (otherwise CoW is redundant).
         if new_blob_id.ct_eq(&self.old_blob_id) {
             return Err(ExofsError::InvalidArgument);
         }
@@ -462,13 +462,13 @@ impl CowContext {
         Ok(())
     }
 
-    /// Annule le CoW : l'ancien BlobId reste actif.
+    /// Aborts the CoW: the old BlobId remains active.
     pub fn rollback(&mut self) {
         self.new_blob_id = None;
         self.aborted = true;
     }
 
-    /// BlobId actif (nouveau si committé, ancien sinon).
+    /// Active BlobId (new if committed, old otherwise).
     pub fn active_blob_id(&self) -> &BlobId {
         if self.committed {
             self.new_blob_id.as_ref().unwrap_or(&self.old_blob_id)
@@ -477,22 +477,22 @@ impl CowContext {
         }
     }
 
-    /// Vrai si ce contexte est en attente de commit ou rollback.
+    /// True if this context is awaiting commit or rollback.
     #[inline]
     pub fn is_pending(&self) -> bool {
         !self.committed && !self.aborted
     }
 
-    /// Vrai si le CoW modifie assez pour justifier une dédup.
+    /// True if the CoW modifies enough to justify dedup.
     pub fn dedup_eligible(&self) -> bool {
         self.policy.dedup_eligible() && self.modified_bytes > 0
     }
 
-    /// Amplification d'écriture × 100 (évite les f64, règle ARITH-01).
+    /// Write amplification × 100 (avoids f64, rule ARITH-01).
     ///
-    /// FullCopy → total/modified × 100.
-    /// PartialExtent → 100 (≈1×).
-    /// Inline / Deferred → 0.
+    /// FullCopy -> total/modified × 100.
+    /// PartialExtent -> 100 (≈1×).
+    /// Inline / Deferred -> 0.
     pub fn write_amplification_x100(&self) -> u64 {
         if self.modified_bytes == 0 {
             return 0;
@@ -506,30 +506,30 @@ impl CowContext {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ClassConstraints — ensemble des contraintes structurelles d'un objet
+// ClassConstraints — set of structural constraints for an object
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Contraintes de classe applicables à un objet (kind + class combinés).
+/// Class constraints applicable to an object (kind + class combined).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ClassConstraints {
-    /// La classe est fixée et ne peut jamais changer pour ce kind.
+    /// The class is fixed and can never change for this kind.
     pub class_fixed: bool,
-    /// La promotion Class1 → Class2 est autorisée.
+    /// Class1 -> Class2 promotion is allowed.
     pub promotion_allowed: bool,
-    /// Le gel (Class2 → Class1) est autorisé.
+    /// Freezing (Class2 -> Class1) is allowed.
     pub freeze_allowed: bool,
-    /// Les mutations CoW sont autorisées.
+    /// CoW mutations are allowed.
     pub cow_allowed: bool,
-    /// Le BlobId peut être exposé (non-Secret).
+    /// BlobId can be exposed (non-Secret).
     pub blob_id_exposable: bool,
-    /// La déduplication peut être appliquée.
+    /// Deduplication can be applied.
     pub dedup_allowed: bool,
-    /// La compression peut être appliquée.
+    /// Compression can be applied.
     pub compress_allowed: bool,
 }
 
 impl ClassConstraints {
-    /// Construit les contraintes pour une combinaison kind + class.
+    /// Builds the constraints for a kind + class combination.
     pub fn for_kind_class(kind: ObjectKind, class: ObjectClass) -> Self {
         Self {
             class_fixed: ObjectClass::is_forced_for_kind(kind),
@@ -542,42 +542,42 @@ impl ClassConstraints {
         }
     }
 
-    /// Vrai si toutes les mutations sont refusées.
+    /// True if all mutations are denied.
     pub fn is_fully_restricted(self) -> bool {
         !self.cow_allowed && !self.promotion_allowed && !self.freeze_allowed
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonctions publiques de validation et de décision
+// Public validation and decision functions
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie les invariants de classe pour un objet donné (désérialisation).
+/// Verifies class invariants for a given object (deserialization).
 ///
-/// Retourne `ExofsError::CorruptedStructure` si un invariant est violé.
+/// Returns `ExofsError::CorruptedStructure` if an invariant is violated.
 pub fn validate_class_invariants(class: ObjectClass, kind: ObjectKind) -> Result<(), ExofsError> {
-    // CLASS-03 : PathIndex doit être Class2.
+    // CLASS-03: PathIndex must be Class2.
     if kind == ObjectKind::PathIndex && class != ObjectClass::Class2 {
         return Err(ExofsError::CorruptedStructure);
     }
-    // CLASS-04 : Secret doit être Class1.
+    // CLASS-04: Secret must be Class1.
     if kind == ObjectKind::Secret && class != ObjectClass::Class1 {
         return Err(ExofsError::CorruptedStructure);
     }
-    // CLASS-07 : Relation doit être Class1.
+    // CLASS-07: Relation must be Class1.
     if kind == ObjectKind::Relation && class != ObjectClass::Class1 {
         return Err(ExofsError::CorruptedStructure);
     }
     Ok(())
 }
 
-/// Vrai si la combinaison class + kind peut subir une promotion Class1 → Class2.
+/// True if the class + kind combination can undergo a Class1 -> Class2 promotion.
 ///
-/// Conditions :
-///   1. Objet actuellement Class1.
-///   2. Kind ≠ PathIndex (déjà Class2).
-///   3. Kind ≠ Secret (immuabilité sécurité).
-///   4. Kind ≠ Relation (immuabilité sémantique).
+/// Conditions:
+///   1. Object currently Class1.
+///   2. Kind != PathIndex (already Class2).
+///   3. Kind != Secret (security immutability).
+///   4. Kind != Relation (semantic immutability).
 pub fn can_promote_to_class2(class: ObjectClass, kind: ObjectKind) -> bool {
     class == ObjectClass::Class1
         && !matches!(
@@ -586,56 +586,56 @@ pub fn can_promote_to_class2(class: ObjectClass, kind: ObjectKind) -> bool {
         )
 }
 
-/// Vrai si l'objet doit rester Class1 indépendamment des demandes de mutation.
+/// True if the object must remain Class1 regardless of mutation requests.
 pub fn must_remain_class1(kind: ObjectKind) -> bool {
     matches!(kind, ObjectKind::Secret | ObjectKind::Relation)
 }
 
-/// Classe qu'aura un objet après création d'un snapshot (toujours Class1).
+/// Class an object will have after snapshot creation (always Class1).
 pub fn class_after_snapshot(_current: ObjectClass) -> ObjectClass {
     ObjectClass::Class1
 }
 
-/// Vrai si deux objets de classes différentes peuvent partager un BlobId.
+/// True if two objects of different classes can share a BlobId.
 ///
-/// - Class1 + Class1 → TOUJOURS (déduplication).
-/// - Class1 + Class2 → TEMPORAIRE admis (pending CoW).
-/// - Class2 + Class2 → JAMAIS (isolation CoW).
+/// - Class1 + Class1 -> ALWAYS (deduplication).
+/// - Class1 + Class2 -> TEMPORARILY allowed (pending CoW).
+/// - Class2 + Class2 -> NEVER (CoW isolation).
 pub fn can_share_blob(class_a: ObjectClass, class_b: ObjectClass) -> bool {
     !(class_a == ObjectClass::Class2 && class_b == ObjectClass::Class2)
 }
 
-/// Point d'entrée unique pour la vérification class + kind + opération.
+/// Single entry point for checking class + kind + operation.
 ///
-/// Centralise toute la logique de matrice pour éviter les incohérences.
+/// Centralizes all matrix logic to avoid inconsistencies.
 pub fn class_operation_check(
     class: ObjectClass,
     kind: ObjectKind,
     op: ClassOperation,
 ) -> Result<(), ExofsError> {
-    // 1. Invariants structurels class + kind.
+    // 1. Structural class + kind invariants.
     validate_class_invariants(class, kind)?;
-    // 2. Opération vs classe.
+    // 2. Operation vs class.
     class.check_operation(op)?;
-    // 3. ContraClasses combinées kind + op.
+    // 3. Combined kind + op constraints.
     match (kind, op) {
-        // CLASS-06 / SEC-07 : BlobId d'un Secret jamais exposé.
+        // CLASS-06 / SEC-07: Secret BlobId never exposed.
         (ObjectKind::Secret, ClassOperation::InspectBlobId) => {
             Err(ExofsError::SecretBlobIdLeakPrevented)
         }
-        // CLASS-03 : PathIndex ne peut pas être gelé.
+        // CLASS-03: PathIndex cannot be frozen.
         (ObjectKind::PathIndex, ClassOperation::Freeze) => Err(ExofsError::WrongObjectClass),
         _ => Ok(()),
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Sérialisation / désérialisation de ClassTransition (journal de recovery)
+// ClassTransition serialization / deserialization (recovery journal)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Sérialise une ClassTransition sur 3 octets pour le journal on-disk.
+/// Serializes a ClassTransition into 3 bytes for the on-disk journal.
 ///
-/// Format : [from_u8 | to_u8 | reason_u8]
+/// Format: [from_u8 | to_u8 | reason_u8]
 pub fn serialize_transition(t: &ClassTransition) -> [u8; 3] {
     [
         t.from.as_u8(),
@@ -649,9 +649,9 @@ pub fn serialize_transition(t: &ClassTransition) -> [u8; 3] {
     ]
 }
 
-/// Désérialise une ClassTransition depuis 3 octets on-disk.
+/// Deserializes a ClassTransition from 3 on-disk bytes.
 ///
-/// Retourne `ExofsError::CorruptedStructure` si les octets sont invalides.
+/// Returns `ExofsError::CorruptedStructure` if bytes are invalid.
 pub fn deserialize_transition(b: [u8; 3]) -> Result<ClassTransition, ExofsError> {
     let from = ObjectClass::from_u8(b[0]).ok_or(ExofsError::CorruptedStructure)?;
     let to = ObjectClass::from_u8(b[1]).ok_or(ExofsError::CorruptedStructure)?;

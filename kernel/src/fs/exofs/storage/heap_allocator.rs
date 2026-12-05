@@ -1,18 +1,18 @@
 // kernel/src/fs/exofs/storage/heap_allocator.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Allocateur de heap ExoFS — gestion des extents physiques dans le heap
+// ExoFS Heap Allocator — physical extent management in the heap
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// L'allocateur gère l'espace disque dans la zone heap [HEAP_START, heap_end).
-// Il utilise une HeapFreeMap (bitmap) pour suivre les blocs libres et
-// implémente un algorithme first-fit avec coalescence.
+// The allocator manages disk space in the heap region [HEAP_START, heap_end).
+// It uses a HeapFreeMap (bitmap) to track free blocks and
+// implements a first-fit algorithm with coalescing.
 //
-// Règles respectées :
-// - ARITH-02 : checked_add/checked_mul pour TOUS les calculs d'offset.
-// - OOM-02   : (non applicable ici, états internes dans HeapFreeMap).
-// - LOCK-04  : SpinLock léger — pas d'I/O dedans.
+// Rules enforced:
+// - ARITH-02 : checked_add/checked_mul for ALL offset calculations.
+// - OOM-02   : (not applicable here, internal state in HeapFreeMap).
+// - LOCK-04  : lightweight SpinLock — no I/O while holding it.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::heap_coalesce::{CoalesceOptions, HeapCoalescer};
@@ -23,20 +23,20 @@ use crate::scheduler::sync::spinlock::SpinLock;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Extent — description d'un bloc alloué
+// Extent — description of an allocated block range
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Extent alloué sur le disque.
+/// Extent allocated on disk.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Extent {
-    /// Offset de début (en octets depuis le début du disque).
+    /// Start offset (in bytes from the start of the disk).
     pub offset: DiskOffset,
-    /// Taille allouée en octets (multiple de BLOCK_SIZE).
+    /// Allocated size in bytes (multiple of BLOCK_SIZE).
     pub size: u64,
 }
 
 impl Extent {
-    /// Offset de fin (exclusif).
+    /// End offset (exclusive).
     #[inline]
     pub fn end(&self) -> ExofsResult<DiskOffset> {
         self.offset
@@ -46,30 +46,30 @@ impl Extent {
             .map(DiskOffset)
     }
 
-    /// Nombre de blocs de 4 KB dans cet extent.
+    /// Number of 4 KB blocks in this extent.
     #[inline]
     pub fn block_count(&self) -> u64 {
         self.size / BLOCK_SIZE
     }
 
-    /// Vérifie que cet extent est valide (size > 0, aligné sur BLOCK_SIZE).
+    /// Checks whether this extent is valid (size > 0, BLOCK_SIZE aligned).
     pub fn is_valid(&self) -> bool {
         self.size > 0 && self.size % BLOCK_SIZE == 0
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AllocationPolicy — stratégie d'allocation
+// AllocationPolicy — allocation strategy
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Stratégie de recherche de blocs libres.
+/// Free-block search strategy.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AllocationPolicy {
-    /// First-fit depuis le début de la carte.
+    /// First-fit from the start of the map.
     FirstFit,
-    /// First-fit depuis le hint (position de la dernière allocation).
+    /// First-fit from the hint (position of the last allocation).
     NextFit,
-    /// Best-fit (run libre le plus proche de la taille demandée).
+    /// Best-fit (free run closest to the requested size).
     BestFit,
 }
 
@@ -80,14 +80,14 @@ impl Default for AllocationPolicy {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HeapAllocatorState — état mutable sous SpinLock
+// HeapAllocatorState — mutable state under SpinLock
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct HeapAllocatorState {
     free_map: HeapFreeMap,
-    /// Dernier bloc alloué (hint pour NextFit).
+    /// Last allocated block (hint for NextFit).
     last_alloc: u64,
-    /// Compteur d'allocations depuis la dernière coalescence.
+    /// Allocation counter since the last coalescing pass.
     allocs_since_coalesce: u64,
 }
 
@@ -100,7 +100,7 @@ impl HeapAllocatorState {
         })
     }
 
-    /// Cherche `n_blocks` blocs libres contigus selon la politique.
+    /// Searches for `n_blocks` contiguous free blocks according to the policy.
     fn find_blocks(&mut self, n_blocks: u64, policy: AllocationPolicy) -> Option<u64> {
         match policy {
             AllocationPolicy::FirstFit => self.free_map.find_free_run(n_blocks),
@@ -111,7 +111,7 @@ impl HeapAllocatorState {
         }
     }
 
-    /// Best-fit : trouve le run libre le plus petit ≥ n_blocks.
+    /// Best-fit: finds the smallest free run >= n_blocks.
     fn best_fit(&self, n_blocks: u64) -> Option<u64> {
         let runs = self.free_map.free_runs().ok()?;
         let mut best_start: Option<u64> = None;
@@ -128,23 +128,23 @@ impl HeapAllocatorState {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HeapAllocator — allocateur principal
+// HeapAllocator — main allocator
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Allocateur de blocs physiques dans le heap ExoFS.
+/// Physical block allocator in the ExoFS heap.
 ///
 /// Thread-safe via `SpinLock`.
 pub struct HeapAllocator {
     state: SpinLock<HeapAllocatorState>,
-    /// Offset de début du heap en octets (pour convertir bloc → DiskOffset).
+    /// Heap start offset in bytes (to convert block -> DiskOffset).
     heap_start: u64,
-    /// Taille d'un bloc en octets (toujours BLOCK_SIZE = 4096).
+    /// Block size in bytes (always BLOCK_SIZE = 4096).
     block_size: u64,
-    /// Politique d'allocation par défaut.
+    /// Default allocation policy.
     policy: AllocationPolicy,
-    /// Nombre total de blocs.
+    /// Total number of blocks.
     total_blocks: u64,
-    // ── Statistiques atomiques ──────────────────────────────────────────────
+    // ── Atomic statistics ───────────────────────────────────────────────────
     n_allocs: AtomicU64,
     n_frees: AtomicU64,
     n_failures: AtomicU64,
@@ -152,9 +152,9 @@ pub struct HeapAllocator {
 }
 
 impl HeapAllocator {
-    // ── Constructeur ─────────────────────────────────────────────────────────
+    // ── Constructor ──────────────────────────────────────────────────────────
 
-    /// Crée un allocateur pour un heap de `total_blocks` blocs, commençant à `heap_start`.
+    /// Creates an allocator for a heap of `total_blocks` blocks, starting at `heap_start`.
     pub fn new(heap_start: u64, total_blocks: u64) -> Result<Self, ExofsError> {
         let state = HeapAllocatorState::new(total_blocks)?;
         Ok(Self {
@@ -170,7 +170,7 @@ impl HeapAllocator {
         })
     }
 
-    /// Crée un allocateur avec une politique explicite.
+    /// Creates an allocator with an explicit policy.
     pub fn new_with_policy(
         heap_start: u64,
         total_blocks: u64,
@@ -183,28 +183,28 @@ impl HeapAllocator {
 
     // ── Allocation ────────────────────────────────────────────────────────────
 
-    /// Alloue `size` octets — arrondit vers le haut au multiple de BLOCK_SIZE.
+    /// Allocates `size` bytes — rounds up to a multiple of BLOCK_SIZE.
     ///
-    /// # Règle ARITH-02 : checked_add/checked_mul pour tous les calculs.
+    /// # Rule ARITH-02: checked_add/checked_mul for all calculations.
     pub fn alloc(&self, size: u64) -> ExofsResult<Extent> {
         self.alloc_with_policy(size, self.policy)
     }
 
-    /// Alloue avec une politique explicite.
+    /// Allocates using an explicit policy.
     pub fn alloc_with_policy(&self, size: u64, policy: AllocationPolicy) -> ExofsResult<Extent> {
         if size == 0 {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Arrondi vers le haut au multiple de block_size.
+        // Round up to a multiple of block_size.
         let alloc_size = round_up_blocks(size, self.block_size)?;
 
-        // Nombre de blocs nécessaires.
+        // Number of blocks needed.
         let n_blocks = alloc_size / self.block_size;
 
         let mut state = self.state.lock();
 
-        // Déclencher la coalescence si nécessaire.
+        // Trigger coalescing if needed.
         if HeapCoalescer::should_coalesce(&state.free_map, 15) {
             let opts = CoalesceOptions {
                 apply: true,
@@ -213,7 +213,7 @@ impl HeapAllocator {
             let _ = HeapCoalescer::run(&mut state.free_map, &opts);
         }
 
-        // Chercher les blocs libres.
+        // Search for free blocks.
         let block_start = match state.find_blocks(n_blocks, policy) {
             Some(b) => b,
             None => {
@@ -224,15 +224,15 @@ impl HeapAllocator {
             }
         };
 
-        // Marquer comme occupé.
+        // Mark as used.
         state.free_map.mark_used(block_start, n_blocks);
         state.last_alloc = block_start.saturating_add(n_blocks);
         state.allocs_since_coalesce = state.allocs_since_coalesce.saturating_add(1);
 
         drop(state);
 
-        // Calculer l'offset disque.
-        // RÈGLE ARITH-02 : checked_mul pour bloc → octet.
+        // Compute disk offset.
+        // RULE ARITH-02: checked_mul for block -> byte.
         let block_offset = block_start
             .checked_mul(self.block_size)
             .ok_or(ExofsError::OffsetOverflow)?;
@@ -252,22 +252,22 @@ impl HeapAllocator {
         })
     }
 
-    // ── Libération ────────────────────────────────────────────────────────────
+    // ── Freeing ───────────────────────────────────────────────────────────────
 
-    /// Libère un extent précédemment alloué.
+    /// Frees a previously allocated extent.
     ///
-    /// # Règle ARITH-02 : checked_sub pour calculer le numéro de bloc.
+    /// # Rule ARITH-02: checked_sub to compute the block number.
     pub fn free_extent(&self, extent: Extent) -> ExofsResult<()> {
         if !extent.is_valid() {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // L'offset doit être dans le heap.
+        // Offset must be within the heap.
         if extent.offset.0 < self.heap_start {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Calculer le numéro de bloc relatif au heap.
+        // Compute the block number relative to the heap.
         let rel_offset = extent
             .offset
             .0
@@ -292,7 +292,7 @@ impl HeapAllocator {
                 state.last_alloc = block_start;
             }
 
-            // Tentative de fusion buddy.
+            // Attempt buddy merge.
             let _ = HeapCoalescer::try_merge_buddies(
                 &mut state.free_map,
                 block_start,
@@ -310,67 +310,67 @@ impl HeapAllocator {
         Ok(())
     }
 
-    // ── Requêtes ─────────────────────────────────────────────────────────────
+    // ── Queries ──────────────────────────────────────────────────────────────
 
-    /// Octets libres dans le heap.
+    /// Free bytes in the heap.
     pub fn free_bytes(&self) -> u64 {
         let state = self.state.lock();
         state.free_map.free_blocks() * self.block_size
     }
 
-    /// Octets alloués (approximatif — basé sur le compteur atomique).
+    /// Allocated bytes (approximate — based on atomic counter).
     pub fn allocated_bytes(&self) -> u64 {
         self.bytes_alloc.load(Ordering::Relaxed)
     }
 
-    /// Nombre total de blocs.
+    /// Total number of blocks.
     #[inline]
     pub fn total_blocks(&self) -> u64 {
         self.total_blocks
     }
 
-    /// Taille d'un bloc en octets.
+    /// Block size in bytes.
     #[inline]
     pub fn block_size(&self) -> u64 {
         self.block_size
     }
 
-    /// Nombre d'allocations réussies depuis le montage.
+    /// Number of successful allocations since mount.
     pub fn n_allocs(&self) -> u64 {
         self.n_allocs.load(Ordering::Relaxed)
     }
 
-    /// Nombre de libérations depuis le montage.
+    /// Number of frees since mount.
     pub fn n_frees(&self) -> u64 {
         self.n_frees.load(Ordering::Relaxed)
     }
 
-    /// Nombre d'échecs d'allocation (espace insuffisant).
+    /// Number of allocation failures (insufficient space).
     pub fn n_failures(&self) -> u64 {
         self.n_failures.load(Ordering::Relaxed)
     }
 
-    /// Taux d'utilisation en pourcentage (0..=100).
+    /// Usage percentage (0..=100).
     pub fn usage_pct(&self) -> u64 {
         let state = self.state.lock();
         state.free_map.used_pct()
     }
 
-    /// Taux de fragmentation en pourcentage (0..=100).
+    /// Fragmentation percentage (0..=100).
     pub fn fragmentation_pct(&self) -> u8 {
         let state = self.state.lock();
         state.free_map.fragmentation_pct()
     }
 
-    /// Plus grand run libre disponible, en octets.
+    /// Largest available free run, in bytes.
     pub fn largest_free_extent(&self) -> u64 {
         let state = self.state.lock();
         state.free_map.largest_free_run() * self.block_size
     }
 
-    // ── Coalescence manuelle ─────────────────────────────────────────────────
+    // ── Manual coalescing ─────────────────────────────────────────────────────
 
-    /// Force une passe de coalescence.
+    /// Forces a coalescing pass.
     pub fn coalesce(&self) -> ExofsResult<()> {
         let opts = CoalesceOptions {
             apply: true,
@@ -380,9 +380,9 @@ impl HeapAllocator {
         HeapCoalescer::run(&mut state.free_map, &opts).map(|_| ())
     }
 
-    // ── Réinitialisation ─────────────────────────────────────────────────────
+    // ── Reset ─────────────────────────────────────────────────────────────────
 
-    /// Libère tout l'espace (utilisé lors du formatage).
+    /// Frees all space (used during formatting).
     pub fn reset_all_free(&self) -> ExofsResult<()> {
         let mut state = self.state.lock();
         *state = HeapAllocatorState::new(self.total_blocks)?;
@@ -393,7 +393,7 @@ impl HeapAllocator {
         Ok(())
     }
 
-    /// Pré-réserve une plage de blocs (utilisé pour les métadonnées fixes).
+    /// Pre-reserves a range of blocks (used for fixed metadata).
     pub fn reserve_range(&self, start_block: u64, n_blocks: u64) {
         let mut state = self.state.lock();
         state.free_map.mark_used(start_block, n_blocks);
@@ -401,12 +401,12 @@ impl HeapAllocator {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires
+// Utilities
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Arrondit `size` vers le haut au multiple de `block_size`.
+/// Rounds `size` up to a multiple of `block_size`.
 ///
-/// # Règle ARITH-02 : checked_add.
+/// # Rule ARITH-02: checked_add.
 #[inline]
 fn round_up_blocks(size: u64, block_size: u64) -> ExofsResult<u64> {
     let mask = block_size
@@ -418,7 +418,7 @@ fn round_up_blocks(size: u64, block_size: u64) -> ExofsResult<u64> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -428,7 +428,7 @@ mod tests {
     use super::*;
 
     const HEAP_START: u64 = 1024 * 1024; // 1 MB
-    const N_BLOCKS: u64 = 1024; // 4 MB de heap
+    const N_BLOCKS: u64 = 1024; // 4 MB heap
 
     fn make_allocator() -> HeapAllocator {
         HeapAllocator::new(HEAP_START, N_BLOCKS).test_unwrap()
@@ -447,7 +447,7 @@ mod tests {
     fn test_alloc_rounds_up() {
         let a = make_allocator();
         let ext = a.alloc(1).test_unwrap();
-        assert_eq!(ext.size, 4096); // arrondi à BLOCK_SIZE
+        assert_eq!(ext.size, 4096); // rounded up to BLOCK_SIZE
     }
 
     #[test]
@@ -456,7 +456,7 @@ mod tests {
         let ext = a.alloc(4096).test_unwrap();
         a.free_extent(ext).test_unwrap();
         assert_eq!(a.n_frees(), 1);
-        // Réallouer la même zone.
+        // Reallocate the same region.
         let ext2 = a.alloc(4096).test_unwrap();
         assert_eq!(ext2.offset.0, HEAP_START);
     }

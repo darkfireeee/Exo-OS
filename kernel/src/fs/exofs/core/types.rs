@@ -1,37 +1,37 @@
 // kernel/src/fs/exofs/core/types.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Types fondamentaux ExoFS — ObjectId, BlobId, EpochId, Extent, DiskOffset,
+// Fundamental ExoFS types — ObjectId, BlobId, EpochId, Extent, DiskOffset,
 //   SnapshotId, TimeSpec, ByteRange, InlineData, PhysAddr
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLES :
-//   • ONDISK-01 : structs on-disk → #[repr(C)] + types plain
-//   • LOBJ-05   : comparaison ObjectId en temps constant ct_eq()
-//   • HASH-01   : BlobId = Blake3(contenu brut NON-compressé)
-//   • ARITH-01  : checked_add/checked_mul pour tout calcul d'offset disque
-//   • ARITH-02  : align_up jamais sans vérifier overflow
+// RULES:
+//   • ONDISK-01 : on-disk structs -> #[repr(C)] + plain types
+//   • LOBJ-05   : constant-time ObjectId comparison ct_eq()
+//   • HASH-01   : BlobId = Blake3(raw UNCOMPRESSED content)
+//   • ARITH-01  : checked_add/checked_mul for all disk offset calculations
+//   • ARITH-02  : align_up never without checking overflow
 
 use core::fmt;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ObjectId — identifiant stable d'un objet logique
+// ObjectId — stable identifier of a logical object
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant unique d'un LogicalObject (L-Obj).
+/// Unique identifier of a LogicalObject (L-Obj).
 ///
-/// Classe 1 : Blake3(blob_id || owner_cap) — calculé UNE SEULE FOIS, immuable.
-/// Classe 2 : compteur u64 monotone — stable à vie après création.
+/// Class 1: Blake3(blob_id || owner_cap) — computed ONCE ONLY, immutable.
+/// Class 2: monotonic u64 counter — stable for life after creation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 pub struct ObjectId(pub [u8; 32]);
 
 impl ObjectId {
-    /// Identifiant invalide — ne correspond à aucun objet.
+    /// Invalid identifier — corresponds to no object.
     pub const INVALID: Self = Self([0xFF; 32]);
 
-    /// Comparaison en temps constant — résistance aux timing attacks (règle LOBJ-05).
+    /// Constant-time comparison — resistance to timing attacks (rule LOBJ-05).
     #[inline]
     pub fn ct_eq(&self, other: &Self) -> bool {
         let mut acc: u8 = 0;
@@ -41,13 +41,13 @@ impl ObjectId {
         acc == 0
     }
 
-    /// Vrai si l'identifiant est manifestement invalide.
+    /// True if the identifier is manifestly invalid.
     #[inline]
     pub fn is_invalid(&self) -> bool {
         self.ct_eq(&Self::INVALID)
     }
 
-    /// Retourne un slice sur les octets bruts.
+    /// Returns a slice of the raw bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -70,13 +70,13 @@ impl fmt::Display for ObjectId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BlobId — identifiant content-addressed d'un blob physique
+// BlobId — content-addressed identifier of a physical blob
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant d'un PhysicalBlob (P-Blob).
+/// Identifier of a PhysicalBlob (P-Blob).
 ///
-/// RÈGLE HASH-01 : BlobId = Blake3(données AVANT compression et AVANT
-/// chiffrement). Jamais calculé sur des données compressées.
+/// RULE HASH-01: BlobId = Blake3(data BEFORE compression and BEFORE
+/// encryption). Never computed over compressed data.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 pub struct BlobId(pub [u8; 32]);
@@ -105,11 +105,11 @@ impl Default for BlobId {
     }
 }
 
-/// Dérive l'ObjectId logique utilisé par les syscalls ExoFS depuis un BlobId.
+/// Derives the logical ObjectId used by ExoFS syscalls from a BlobId.
 ///
-/// Cette transformation était historiquement recopiée dans plusieurs handlers.
-/// La centraliser évite que `create/open/stat/path_resolve` divergent sur la
-/// même identité logique.
+/// This transformation was historically duplicated across several handlers.
+/// Centralizing it prevents `create/open/stat/path_resolve` from diverging on
+/// the same logical identity.
 pub fn object_id_from_blob_id(blob_id: &BlobId) -> ObjectId {
     let mut obj_bytes = [0u8; 32];
     let bid_bytes = blob_id.as_bytes();
@@ -122,12 +122,12 @@ pub fn object_id_from_blob_id(blob_id: &BlobId) -> ObjectId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochId — compteur monotone d'epoch de commit
+// EpochId — monotonic commit epoch counter
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant d'un Epoch de commit.
+/// Identifier of a commit Epoch.
 ///
-/// Monotone croissant. La valeur 0 est invalide (jamais committée).
+/// Monotonically increasing. Value 0 is invalid (never committed).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct EpochId(pub u64);
@@ -146,7 +146,7 @@ impl EpochId {
         self.0 != 0
     }
 
-    /// Retourne l'epoch suivante, sature à u64::MAX (wrap-check explicite).
+    /// Returns the next epoch, saturating/failing at u64::MAX (explicit wrap-check).
     #[inline]
     pub fn next(self) -> Option<Self> {
         self.0.checked_add(1).map(Self)
@@ -163,18 +163,18 @@ impl fmt::Display for EpochId {
 // SnapshotId
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant d'un snapshot (epoch permanent).
+/// Identifier of a snapshot (permanent epoch).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct SnapshotId(pub u64);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DiskOffset — adresse absolue 64 bits sur le disque
+// DiskOffset — 64-bit absolute disk address
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Offset absolu sur le périphérique bloc en octets.
+/// Absolute byte offset on the block device.
 ///
-/// RÈGLE ARITH-01 : utiliser checked_add() pour TOUT calcul d'offset.
+/// RULE ARITH-01: use checked_add() for ALL offset calculations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct DiskOffset(pub u64);
@@ -186,28 +186,28 @@ impl DiskOffset {
         Self(0)
     }
 
-    /// Addition sûre : retourne None en cas d'overflow (règle ARITH-01).
+    /// Safe addition: returns None on overflow (rule ARITH-01).
     #[inline]
     pub fn add(self, len: u64) -> Option<Self> {
         self.0.checked_add(len).map(Self)
     }
 
-    /// Secteur 512 octets correspondant à cet offset.
+    /// 512-byte sector corresponding to this offset.
     #[inline]
     pub fn to_sector_512(self) -> u64 {
         self.0 / 512
     }
 
-    /// Secteur 4096 octets correspondant à cet offset.
+    /// 4096-byte sector corresponding to this offset.
     #[inline]
     pub fn to_sector_4k(self) -> u64 {
         self.0 / 4096
     }
 
-    /// Arrondit vers le haut au multiple de `align`.
+    /// Rounds up to the nearest multiple of `align`.
     ///
-    /// `align` doit être une puissance de 2 non nulle.
-    /// Retourne None en cas d'overflow (règle ARITH-02).
+    /// `align` must be a non-zero power of 2.
+    /// Returns None on overflow (rule ARITH-02).
     #[inline]
     pub fn align_up(self, align: u64) -> Option<Self> {
         debug_assert!(
@@ -218,9 +218,9 @@ impl DiskOffset {
         self.0.checked_add(mask).map(|v| Self(v & !mask))
     }
 
-    /// Arrondit vers le bas au multiple de `align`.
+    /// Rounds down to the nearest multiple of `align`.
     ///
-    /// `align` doit être une puissance de 2 non nulle.
+    /// `align` must be a non-zero power of 2.
     #[inline]
     pub fn align_down(self, align: u64) -> Self {
         debug_assert!(
@@ -230,14 +230,14 @@ impl DiskOffset {
         Self(self.0 & !(align - 1))
     }
 
-    /// Vrai si l'offset est aligné sur `align` octets.
+    /// True if the offset is aligned to `align` bytes.
     #[inline]
     pub fn is_aligned(self, align: u64) -> bool {
         debug_assert!(align > 0 && align.is_power_of_two());
         self.0 & (align - 1) == 0
     }
 
-    /// Distance signée en octets entre self et other (self - other).
+    /// Signed byte distance between self and other (self - other).
     #[inline]
     pub fn distance(self, other: Self) -> Option<i64> {
         let a = self.0 as i128;
@@ -249,7 +249,7 @@ impl DiskOffset {
         Some(d as i64)
     }
 
-    /// Vrai si cet offset est l'offset invalide sentinelle.
+    /// True if this offset is the invalid sentinel offset.
     #[inline]
     pub fn is_invalid(self) -> bool {
         self == Self::INVALID
@@ -263,16 +263,16 @@ impl fmt::Display for DiskOffset {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Extent — plage contigüe de données sur disque
+// Extent — contiguous range of data on disk
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Plage contigüe de données physiques {offset, len}.
+/// Contiguous range of physical data {offset, len}.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Extent {
-    /// Offset absolu du début de l'extent sur le disque.
+    /// Absolute offset of the start of the extent on disk.
     pub offset: DiskOffset,
-    /// Longueur en octets.
+    /// Length in bytes.
     pub len: u64,
 }
 
@@ -282,7 +282,7 @@ impl Extent {
         len: 0,
     };
 
-    /// Crée un extent depuis un offset et une longueur.
+    /// Creates an extent from an offset and a length.
     #[inline]
     pub const fn new(offset: u64, len: u64) -> Self {
         Self {
@@ -291,25 +291,25 @@ impl Extent {
         }
     }
 
-    /// Retourne l'offset de fin (exclusif). None en cas d'overflow.
+    /// Returns the exclusive end offset. None on overflow.
     #[inline]
     pub fn end(self) -> Option<DiskOffset> {
         self.offset.add(self.len)
     }
 
-    /// Vrai si l'extent est vide.
+    /// True if the extent is empty.
     #[inline]
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
 
-    /// Vrai si `off` est à l'intérieur de cet extent.
+    /// True if `off` is inside this extent.
     #[inline]
     pub fn contains_offset(self, off: DiskOffset) -> bool {
         off.0 >= self.offset.0 && self.end().map(|e| off.0 < e.0).unwrap_or(false)
     }
 
-    /// Vrai si les deux extents se chevauchent (intersection non vide).
+    /// True if the two extents overlap (non-empty intersection).
     pub fn overlaps(self, other: Extent) -> bool {
         let a_end = match self.end() {
             Some(v) => v.0,
@@ -322,9 +322,9 @@ impl Extent {
         self.offset.0 < b_end && other.offset.0 < a_end
     }
 
-    /// Calcule l'intersection de deux extents.
+    /// Computes the intersection of two extents.
     ///
-    /// Retourne None si l'intersection est vide ou en cas d'overflow.
+    /// Returns None if the intersection is empty or on overflow.
     pub fn intersection(self, other: Extent) -> Option<Extent> {
         let start = self.offset.0.max(other.offset.0);
         let a_end = self.end()?.0;
@@ -339,20 +339,20 @@ impl Extent {
         })
     }
 
-    /// Fusionne deux extents contigus ou adjacents en un seul.
+    /// Merges two contiguous or adjacent extents into one.
     ///
-    /// Retourne None si les extents ne sont pas contigus ou si overflow.
+    /// Returns None if the extents are not contiguous or on overflow.
     pub fn merge(self, other: Extent) -> Option<Extent> {
         let a_end = self.end()?.0;
         let b_end = other.end()?.0;
         if a_end == other.offset.0 {
-            // self est avant other
+            // self is before other
             Some(Extent {
                 offset: self.offset,
                 len: self.len.checked_add(other.len)?,
             })
         } else if b_end == self.offset.0 {
-            // other est avant self
+            // other is before self
             Some(Extent {
                 offset: other.offset,
                 len: other.len.checked_add(self.len)?,
@@ -362,9 +362,9 @@ impl Extent {
         }
     }
 
-    /// Divise l'extent à l'offset `split_at` (relatif au début de l'extent).
+    /// Splits the extent at offset `split_at` (relative to the start of the extent).
     ///
-    /// Retourne (gauche, droite). Retourne None si `split_at` est hors limites.
+    /// Returns (left, right). Returns None if `split_at` is out of bounds.
     pub fn split(self, split_at: u64) -> Option<(Extent, Extent)> {
         if split_at == 0 || split_at >= self.len {
             return None;
@@ -380,8 +380,8 @@ impl Extent {
         Some((left, right))
     }
 
-    /// Aligne cet extent vers le bas sur `block_size` pour l'offset,
-    /// et vers le haut pour la fin (arrondi conservateur).
+    /// Aligns this extent down to `block_size` for the offset,
+    /// and up for the end (conservative rounding).
     pub fn expand_to_block_boundaries(self, block_size: u64) -> Option<Extent> {
         let aligned_start = self.offset.align_down(block_size);
         let raw_end = self.end()?.0;
@@ -401,23 +401,23 @@ impl fmt::Display for Extent {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PhysAddr — adresse physique de page kernel
+// PhysAddr — kernel page physical address
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Adresse physique RAM (pour DMA/allocation frames).
+/// Physical RAM address (for DMA/frame allocation).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct PhysAddr(pub u64);
 
 impl PhysAddr {
-    /// Aligne vers le bas.
+    /// Aligns down.
     #[inline]
     pub fn align_down(self, align: u64) -> Self {
         debug_assert!(align > 0 && align.is_power_of_two());
         Self(self.0 & !(align - 1))
     }
 
-    /// Aligne vers le haut (None si overflow).
+    /// Aligns up (None on overflow).
     #[inline]
     pub fn align_up(self, align: u64) -> Option<Self> {
         debug_assert!(align > 0 && align.is_power_of_two());
@@ -434,35 +434,35 @@ impl fmt::Display for PhysAddr {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TimeSpec — horodatage kernel (ticks monotones, no_std)
+// TimeSpec — kernel timestamping (monotonic ticks, no_std)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Horodatage basé sur les ticks du timer système.
+/// Timestamp based on system timer ticks.
 ///
-/// Pas de liaison à une heure réelle (pas de timezone, pas de NTP).
-/// Utilisé pour last_modified, last_accessed dans les métadonnées.
+/// Not tied to wall-clock time (no timezone, no NTP).
+/// Used for last_modified, last_accessed in metadata.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(C)]
 pub struct TimeSpec {
-    /// Secondes depuis le démarrage (ou epoch arbitraire).
+    /// Seconds since boot (or arbitrary epoch).
     pub secs: u64,
-    /// Nanosecondes [0, 999_999_999].
+    /// Nanoseconds [0, 999_999_999].
     pub nanos: u32,
-    /// Padding pour alignement 16B.
+    /// Padding for 16B alignment.
     _pad: u32,
 }
 
 impl TimeSpec {
-    /// Horodatage zéro (origine / valeur invalide).
+    /// Zero timestamp (origin / invalid value).
     pub const ZERO: Self = Self {
         secs: 0,
         nanos: 0,
         _pad: 0,
     };
 
-    /// Crée un TimeSpec depuis des secondes et nanosecondes.
+    /// Creates a TimeSpec from seconds and nanoseconds.
     ///
-    /// Normalise les nanos >= 1_000_000_000.
+    /// Normalizes nanos >= 1_000_000_000.
     pub fn new(secs: u64, nanos: u32) -> Self {
         let extra_secs = (nanos / 1_000_000_000) as u64;
         let norm_nanos = nanos % 1_000_000_000;
@@ -473,19 +473,19 @@ impl TimeSpec {
         }
     }
 
-    /// Crée depuis des millisecondes depuis l'origine.
+    /// Creates from milliseconds since origin.
     pub fn from_millis(ms: u64) -> Self {
         Self::new(ms / 1_000, ((ms % 1_000) * 1_000_000) as u32)
     }
 
-    /// Durée en millisecondes (perte de précision en dessous de 1 ms).
+    /// Duration in milliseconds (precision loss below 1 ms).
     pub fn as_millis(self) -> u64 {
         self.secs
             .saturating_mul(1_000)
             .saturating_add((self.nanos / 1_000_000) as u64)
     }
 
-    /// Soustraction saturante : retourne la durée entre deux timestamps.
+    /// Saturating subtraction: returns duration between two timestamps.
     pub fn saturating_elapsed(self, older: TimeSpec) -> TimeSpec {
         if self <= older {
             return Self::ZERO;
@@ -504,7 +504,7 @@ impl TimeSpec {
         }
     }
 
-    /// Vrai si cet horodatage est plus récent que `other`.
+    /// True if this timestamp is newer than `other`.
     #[inline]
     pub fn is_after(self, other: TimeSpec) -> bool {
         self > other
@@ -518,12 +518,12 @@ impl fmt::Display for TimeSpec {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ByteRange — plage logique d'octets dans un objet (vue utilisateur)
+// ByteRange — logical byte range in an object (user view)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Plage logique d'octets {start, len} dans un objet (pas sur disque).
+/// Logical byte range {start, len} within an object (not on disk).
 ///
-/// Contrairement à `Extent`, ne porte pas d'adresse physique.
+/// Unlike `Extent`, carries no physical address.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ByteRange {
     pub start: u64,
@@ -533,31 +533,31 @@ pub struct ByteRange {
 impl ByteRange {
     pub const EMPTY: Self = Self { start: 0, len: 0 };
 
-    /// Crée une ByteRange.
+    /// Creates a ByteRange.
     #[inline]
     pub const fn new(start: u64, len: u64) -> Self {
         Self { start, len }
     }
 
-    /// Retourne la position de fin (exclusive). None si overflow.
+    /// Returns the exclusive end position. None on overflow.
     #[inline]
     pub fn end(self) -> Option<u64> {
         self.start.checked_add(self.len)
     }
 
-    /// Vrai si la plage est vide.
+    /// True if the range is empty.
     #[inline]
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
 
-    /// Vrai si `offset` est dans la plage.
+    /// True if `offset` is inside the range.
     #[inline]
     pub fn contains(self, offset: u64) -> bool {
         offset >= self.start && self.end().map(|e| offset < e).unwrap_or(false)
     }
 
-    /// Intersection de deux ByteRanges.
+    /// Intersection of two ByteRanges.
     pub fn intersection(self, other: ByteRange) -> Option<ByteRange> {
         let start = self.start.max(other.start);
         let end = self.end()?.min(other.end()?);
@@ -570,12 +570,12 @@ impl ByteRange {
         })
     }
 
-    /// Vrai si les deux plages se chevauchent.
+    /// True if the two ranges overlap.
     pub fn overlaps(self, other: ByteRange) -> bool {
         self.intersection(other).is_some()
     }
 
-    /// Divise la plage à l'offset relatif `split_at`.
+    /// Splits the range at relative offset `split_at`.
     pub fn split(self, split_at: u64) -> Option<(ByteRange, ByteRange)> {
         if split_at == 0 || split_at >= self.len {
             return None;
@@ -604,13 +604,13 @@ impl fmt::Display for ByteRange {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// InlineData — données inline (petits objets ≤ INLINE_DATA_MAX_SIZE)
+// InlineData — inline data (small objects <= INLINE_DATA_MAX_SIZE)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Tampon de données inline pour petits objets (<= 128 octets).
+/// Inline data buffer for small objects (<= 128 bytes).
 ///
-/// Évite l'allocation d'un extent disque pour les petits blobs (configs, clés).
-/// Taille maximale définie par `INLINE_DATA_MAX_SIZE` dans constants.rs.
+/// Avoids allocating a disk extent for small blobs (configs, keys).
+/// Maximum size defined by `INLINE_DATA_MAX_SIZE` in constants.rs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineData {
     buf: [u8; 128],
@@ -618,13 +618,13 @@ pub struct InlineData {
 }
 
 impl InlineData {
-    /// Buffer vide.
+    /// Empty buffer.
     pub const EMPTY: Self = Self {
         buf: [0u8; 128],
         len: 0,
     };
 
-    /// Crée depuis un slice. Retourne None si len > 128.
+    /// Creates from a slice. Returns None if len > 128.
     pub fn from_slice(data: &[u8]) -> Option<Self> {
         if data.len() > 128 {
             return None;
@@ -635,19 +635,19 @@ impl InlineData {
         Some(s)
     }
 
-    /// Retourne les données.
+    /// Returns the data.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 
-    /// Longueur des données.
+    /// Data length.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Vrai si vide.
+    /// True if empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0

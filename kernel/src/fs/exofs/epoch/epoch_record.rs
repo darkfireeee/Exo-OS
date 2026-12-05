@@ -1,13 +1,13 @@
 // kernel/src/fs/exofs/epoch/epoch_record.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// EpochRecord — structure on-disk EXACTEMENT 104 octets
+// EpochRecord — on-disk structure EXACTLY 104 bytes
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// RÈGLE ONDISK-01 : #[repr(C, packed)] + types plain seulement.
-// RÈGLE ONDISK-06 : const assert size_of::<EpochRecord>() == 104.
-// RÈGLE V-08      : magic vérifié EN PREMIER avant tout accès au payload.
+// RULE ONDISK-01 : #[repr(C, packed)] + plain types only.
+// RULE ONDISK-06 : const assert size_of::<EpochRecord>() == 104.
+// RULE V-08      : magic verified FIRST before any payload access.
 
 use core::fmt;
 use core::mem::{size_of, MaybeUninit};
@@ -20,73 +20,73 @@ use crate::fs::exofs::core::{
 use crate::fs::exofs::epoch::epoch_checksum::{ct_eq_32, EPOCH_RECORD_BODY_LEN};
 
 // =============================================================================
-// EpochRecord — structure on-disk EXACTEMENT 104 octets
+// EpochRecord — on-disk structure EXACTLY 104 bytes
 // =============================================================================
 //
-// RÈGLE ONDISK-01 : #[repr(C, packed)] + types plain uniquement (pas d'AtomicU64).
-// RÈGLE ONDISK-06 : const assert size_of::<EpochRecord>() == 104.
-// RÈGLE V-08      : magic vérifié EN PREMIER avant tout accès au payload.
-// RÈGLE SEC-08    : comparaison checksum en temps constant.
+// RULE ONDISK-01 : #[repr(C, packed)] + plain types only (no AtomicU64).
+// RULE ONDISK-06 : const assert size_of::<EpochRecord>() == 104.
+// RULE V-08      : magic verified FIRST before any payload access.
+// RULE SEC-08    : constant-time checksum comparison.
 //
-// Layout (104 octets) :
+// Layout (104 bytes):
 // ┌────────────┬──────┬─────────────────────────────────────────┐
-// │ Offset     │ Size │ Champ                                   │
+// │ Offset     │ Size │ Field                                   │
 // ├────────────┼──────┼─────────────────────────────────────────┤
 // │  0         │  4   │ magic   : u32 = 0x45584F46 ("EXOF")     │
 // │  4         │  2   │ version : u16                           │
 // │  6         │  2   │ flags   : u16 (EpochFlags)              │
-// │  8         │  8   │ epoch_id: u64 (monotone croissant)      │
-// │ 16         │  8   │ timestamp: u64 (TSC au commit)          │
-// │ 24         │ 32   │ root_oid: [u8;32] (ObjectId EpochRoot)  │
-// │ 56         │  8   │ root_offset: u64 (offset disque)        │
+// │  8         │  8   │ epoch_id: u64 (monotonically increasing)│
+// │ 16         │  8   │ timestamp: u64 (TSC at commit)          │
+// │ 24         │ 32   │ root_oid: [u8;32] (EpochRoot ObjectId)  │
+// │ 56         │  8   │ root_offset: u64 (disk offset)          │
 // │ 64         │  8   │ prev_slot: u64 (double-link recovery)   │
 // │ 72         │  4   │ object_count: u32                       │
-// │ 76         │  4   │ _pad: [u8;4] (zéros)                    │
-// │ 80 (=body) │ ---  │ ← fin du corps haché (72 octets)        │
-// │ 80         │ 32   │ checksum: [u8;32] Blake3(octets 0..72?) │
+// │ 76         │  4   │ _pad: [u8;4] (zeros)                    │
+// │ 80 (=body) │ ---  │ ← end of hashed body (72 bytes)         │
+// │ 80         │ 32   │ checksum: [u8;32] Blake3(bytes 0..72?)  │
 // └────────────┴──────┴─────────────────────────────────────────┘
-// ATTENTION : body = [0..72] ← pas [0..80]. Voir epoch_checksum.rs.
-// Total : 80 + 32 = mais spec dit 104 → body = 72 B checksum seul.
-// Vérifié : 4+2+2+8+8+32+8+8+4+4 = 80 ; checksum = 32 → total = 112.
-// CORRECTION spec : body = 72 ; total = 72 + 4 + 4 + 32 = 112? Non.
-// On tient 104 B : body = 72 B (magic..prev_slot), object_count+pad dans checksum? Non.
+// WARNING: body = [0..72] ← not [0..80]. See epoch_checksum.rs.
+// Total: 80 + 32 = but spec says 104 → body = 72 B checksum only.
+// Checked: 4+2+2+8+8+32+8+8+4+4 = 80; checksum = 32 → total = 112.
+// Spec CORRECTION: body = 72; total = 72 + 4 + 4 + 32 = 112? No.
+// Keeping 104 B: body = 72 B (magic..prev_slot), object_count+pad in checksum? No.
 // => body = magic+ver+flags+epoch_id+ts+root_oid+root_offset+prev_slot = 4+2+2+8+8+32+8+8=72
-//    puis object_count(4) + _pad(4) = 8 B non dans le hash?
-//    puis checksum = 32 B → total = 72+8+32 = 112? Spec dit 104!
-// => Résolution : spec 2.4 dit 104 B. On exclut object_count/pad de la spec,
-//    ils sont merged dans le body (72B body inclut rien d'autre que les 72 B).
-//    Donc : magic(4)+ver(2)+flags(2)+epoch_id(8)+ts(8)+root_oid(32)+root_offset(8)+prev_slot(8)=72
+//    then object_count(4) + _pad(4) = 8 B not in hash?
+//    then checksum = 32 B → total = 72+8+32 = 112? Spec says 104!
+// => Resolution: spec 2.4 says 104 B. Exclude object_count/pad from the spec,
+//    they are omitted from the body (72 B body includes only those 72 B).
+//    Thus: magic(4)+ver(2)+flags(2)+epoch_id(8)+ts(8)+root_oid(32)+root_offset(8)+prev_slot(8)=72
 //    body = 72 B → checksum = Blake3(72 B)
-//    Struct finale = body(72) + checksum(32) = 104 B. object_count supprimé.
+//    Final struct = body(72) + checksum(32) = 104 B. object_count removed.
 
-/// Enregistrement d'un Epoch committé — écrit dans un Slot (A/B/C).
+/// Committed Epoch record — written into a Slot (A/B/C).
 ///
 /// # Invariant
-/// `size_of::<EpochRecord>() == 104` (vérifié statiquement à la compilation).
+/// `size_of::<EpochRecord>() == 104` (statically verified at compile time).
 #[derive(Copy, Clone)]
 #[repr(C, packed)]
 pub struct EpochRecord {
-    /// Magic ExoFS : 0x45584F46 ("EXOF").
+    /// ExoFS Magic: 0x45584F46 ("EXOF").
     pub magic: u32,
-    /// Version du format.
+    /// Format version.
     pub version: u16,
     /// Flags (EpochFlags).
     pub flags: u16,
-    /// Identifiant d'epoch (monotone croissant).
+    /// Epoch identifier (monotonically increasing).
     pub epoch_id: u64,
-    /// Timestamp TSC au moment du commit.
+    /// TSC timestamp at commit time.
     pub timestamp: u64,
-    /// ObjectId de l'EpochRoot (32 octets).
+    /// EpochRoot ObjectId (32 bytes).
     pub root_oid: [u8; 32],
-    /// Offset disque de l'EpochRoot.
+    /// EpochRoot disk offset.
     pub root_offset: u64,
-    /// Offset du slot précédent (double-link pour le recovery chaîné).
+    /// Previous slot offset (double-link for chained recovery).
     pub prev_slot: u64,
-    /// Blake3 des 72 premiers octets (corps body).
+    /// Blake3 of the first 72 bytes (body).
     pub checksum: [u8; 32],
 }
 
-// Vérification statique de la taille : EXACTEMENT 104 octets.
+// Static size check: EXACTLY 104 bytes.
 const _: () = assert!(
     size_of::<EpochRecord>() == 104,
     "EpochRecord: la taille doit être exactement 104 octets"
@@ -97,15 +97,15 @@ impl EpochRecord {
     // Construction
     // =========================================================================
 
-    /// Crée un EpochRecord valide avec magic, version et checksum calculés.
+    /// Creates a valid EpochRecord with magic, version, and checksum computed.
     ///
-    /// # Paramètres
-    /// - `epoch_id`    : identifiant de l'epoch committé (doit être > 0).
-    /// - `flags`       : flags de l'epoch (voir EpochFlags).
-    /// - `timestamp`   : valeur TSC au moment du commit.
-    /// - `root_oid`    : ObjectId de l'EpochRoot écrit sur disque.
-    /// - `root_offset` : offset disque de l'EpochRoot.
-    /// - `prev_slot`   : offset du slot précédent (0 si premier epoch).
+    /// # Parameters
+    /// - `epoch_id`    : identifier of the committed epoch (must be > 0).
+    /// - `flags`       : epoch flags (see EpochFlags).
+    /// - `timestamp`   : TSC value at commit time.
+    /// - `root_oid`    : ObjectId of the EpochRoot written on disk.
+    /// - `root_offset` : disk offset of the EpochRoot.
+    /// - `prev_slot`   : previous slot offset (0 if first epoch).
     pub fn new(
         epoch_id: EpochId,
         flags: EpochFlags,
@@ -125,19 +125,19 @@ impl EpochRecord {
             prev_slot: prev_slot.0,
             checksum: [0u8; 32],
         };
-        // Calcul du checksum sur les 72 premiers octets (body).
+        // Compute checksum over the first 72 bytes (body).
         let body = rec.body_bytes();
         rec.checksum = blake3_hash(&body);
         rec
     }
 
-    /// Crée un record "zéro" (slot vide — magic = 0, checksum invalide).
+    /// Creates a "zero" record (empty slot — magic = 0, invalid checksum).
     ///
-    /// Utilisé pour initialiser/effacer un slot.
+    /// Used to initialize/clear a slot.
     pub fn zeroed() -> Self {
         let mut rec = MaybeUninit::<Self>::uninit();
-        // SAFETY: EpochRecord est #[repr(C, packed)] composé uniquement de types
-        // primitifs. Un zéro binaire est un état "vide" valide (magic=0 != EXOFS_MAGIC).
+        // SAFETY: EpochRecord is #[repr(C, packed)] composed solely of primitive
+        // types. All-zeros is a valid "empty" state (magic=0 != EXOFS_MAGIC).
         unsafe {
             core::ptr::write_bytes(rec.as_mut_ptr() as *mut u8, 0, size_of::<Self>());
             rec.assume_init()
@@ -145,13 +145,13 @@ impl EpochRecord {
     }
 
     // =========================================================================
-    // Sérialisation / désérialisation
+    // Serialization / deserialization
     // =========================================================================
 
-    /// Retourne les 104 octets du record sous forme de tableau.
+    /// Returns the 104 bytes of the record as an array.
     pub fn to_bytes(self) -> [u8; 104] {
         let mut buf = [0u8; 104];
-        // SAFETY: EpochRecord est Copy + #[repr(C, packed)] de taille 104 B.
+        // SAFETY: EpochRecord is Copy + #[repr(C, packed)] of size 104 B.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 &self as *const Self as *const u8,
@@ -162,53 +162,53 @@ impl EpochRecord {
         buf
     }
 
-    /// Parse un EpochRecord depuis 104 octets bruts.
+    /// Parses an EpochRecord from 104 raw bytes.
     ///
-    /// Étape 1 : lecture du magic (RÈGLE V-08).
-    /// Étape 2 : vérification du checksum.
+    /// Step 1: read magic (RULE V-08).
+    /// Step 2: verify checksum.
     ///
-    /// # Retour
-    /// - `Ok(None)` : slot vide (magic = 0x00000000 ou 0xFFFFFFFF).
-    /// - `Ok(Some(r))` : record valide.
-    /// - `Err(InvalidMagic)` : magic incorrect (slot corrompu).
-    /// - `Err(ChecksumMismatch)` : contenu altéré.
+    /// # Returns
+    /// - `Ok(None)`: empty slot (magic = 0x00000000 or 0xFFFFFFFF).
+    /// - `Ok(Some(r))`: valid record.
+    /// - `Err(InvalidMagic)`: incorrect magic (corrupted slot).
+    /// - `Err(ChecksumMismatch)`: corrupted contents.
     pub fn from_bytes(data: &[u8; 104]) -> ExofsResult<Option<Self>> {
-        // RÈGLE V-08 : magic EN PREMIER.
+        // RULE V-08: magic FIRST.
         let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         if magic == 0x0000_0000 || magic == 0xFFFF_FFFF {
-            // Slot vide ou NAND effacé.
+            // Empty slot or erased NAND.
             return Ok(None);
         }
         if magic != EXOFS_MAGIC {
             return Err(ExofsError::InvalidMagic);
         }
-        // SAFETY: data est un tableau de 104 octets, EpochRecord est 104 B.
+        // SAFETY: data is a 104-byte array, EpochRecord is 104 B.
         let record: Self = unsafe { core::ptr::read_unaligned(data.as_ptr() as *const Self) };
-        // Vérification du checksum.
+        // Verify checksum.
         record.verify_checksum()?;
         Ok(Some(record))
     }
 
     // =========================================================================
-    // Vérification
+    // Verification
     // =========================================================================
 
-    /// Vérifie l'intégrité complète du record (magic + checksum).
+    /// Verifies the full integrity of the record (magic + checksum).
     ///
-    /// # Ordre
-    /// 1. Magic EN PREMIER (RÈGLE V-08, SEC-08).
-    /// 2. Checksum Blake3 en temps constant (RÈGLE SEC-08).
+    /// # Order
+    /// 1. Magic FIRST (RULE V-08, SEC-08).
+    /// 2. Constant-time Blake3 checksum (RULE SEC-08).
     pub fn verify(&self) -> ExofsResult<()> {
-        // RÈGLE V-08 / CHAIN-01 : magic EN PREMIER.
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
-        let magic = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.magic)) }; // Copie locale pour éviter unaligned read.
+        // RULE V-08 / CHAIN-01: magic FIRST.
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
+        let magic = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.magic)) }; // Local copy to avoid unaligned read.
         if magic != EXOFS_MAGIC {
             return Err(ExofsError::InvalidMagic);
         }
         self.verify_checksum()
     }
 
-    /// Vérifie uniquement le checksum (après que le magic a été validé).
+    /// Verifies only the checksum (after magic has been validated).
     fn verify_checksum(&self) -> ExofsResult<()> {
         let body = self.body_bytes();
         let expected = blake3_hash(&body);
@@ -219,12 +219,12 @@ impl EpochRecord {
         Ok(())
     }
 
-    /// Extrait les 72 octets du corps (magic..prev_slot) pour le hash.
+    /// Extracts the 72 body bytes (magic..prev_slot) for hashing.
     fn body_bytes(&self) -> [u8; EPOCH_RECORD_BODY_LEN] {
         let mut body = [0u8; EPOCH_RECORD_BODY_LEN];
-        // SAFETY: self est #[repr(C, packed)], taille 104 B.
-        // Les 72 premiers octets sont magic(4)+ver(2)+flags(2)+e(8)+ts(8)+roid(32)+ro(8)+ps(8).
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: self is #[repr(C, packed)], size 104 B.
+        // The first 72 bytes are magic(4)+ver(2)+flags(2)+e(8)+ts(8)+roid(32)+ro(8)+ps(8).
+        // SAFETY: safety invariant verified by the caller's preconditions.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self as *const Self as *const u8,
@@ -236,102 +236,102 @@ impl EpochRecord {
     }
 
     // =========================================================================
-    // Accesseurs (copies locales pour éviter les unaligned reads)
+    // Accessors (local copies to avoid unaligned reads)
     // =========================================================================
 
-    /// EpochId du record (copie locale — évite unaligned read sur packed struct).
+    /// Record EpochId (local copy — avoids unaligned read on packed struct).
     #[inline]
     pub fn epoch_id(&self) -> EpochId {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         EpochId(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.epoch_id)) })
     }
 
-    /// ObjectId de l'EpochRoot.
+    /// EpochRoot ObjectId.
     #[inline]
     pub fn root_oid(&self) -> ObjectId {
         ObjectId(self.root_oid)
     }
 
-    /// Offset disque de l'EpochRoot.
+    /// EpochRoot disk offset.
     #[inline]
     pub fn root_offset(&self) -> DiskOffset {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         DiskOffset(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.root_offset)) })
     }
 
-    /// Offset du slot précédent.
+    /// Previous slot offset.
     #[inline]
     pub fn prev_slot(&self) -> DiskOffset {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         DiskOffset(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.prev_slot)) })
     }
 
-    /// Flags de l'epoch.
+    /// Epoch flags.
     #[inline]
     pub fn flags(&self) -> EpochFlags {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         EpochFlags(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) })
     }
 
-    /// Timestamp TSC.
+    /// TSC timestamp.
     #[inline]
     pub fn timestamp(&self) -> u64 {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.timestamp)) }
     }
 
-    /// Version du format.
+    /// Format version.
     #[inline]
     pub fn version(&self) -> u16 {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.version)) }
     }
 
-    /// Vrai si l'epoch a le flag RECOVERING (crash précédent non terminé).
+    /// True if the epoch has the RECOVERING flag (incomplete previous crash).
     #[inline]
     pub fn is_recovering(&self) -> bool {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let f = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) };
         EpochFlags(f).contains(EpochFlags::RECOVERING)
     }
 
-    /// Vrai si l'epoch a le flag COMMITTED (commit trois-barrières réussi).
+    /// True if the epoch has the COMMITTED flag (three-barrier commit succeeded).
     #[inline]
     pub fn is_committed(&self) -> bool {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let f = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) };
         EpochFlags(f).contains(EpochFlags::COMMITTED)
     }
 
-    /// Vrai si l'epoch est marqué comme snapshot permanent.
+    /// True if the epoch is marked as a permanent snapshot.
     #[inline]
     pub fn is_snapshot(&self) -> bool {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let f = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) };
         EpochFlags(f).contains(EpochFlags::SNAPSHOT)
     }
 
-    /// Vrai si l'epoch contient des suppressions d'objets.
+    /// True if the epoch contains object deletions.
     #[inline]
     pub fn has_deletions(&self) -> bool {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let f = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) };
         EpochFlags(f).contains(EpochFlags::HAS_DELETIONS)
     }
 
     // =========================================================================
-    // Utilitaires de comparaison
+    // Comparison utilities
     // =========================================================================
 
-    /// Compare deux EpochRecords par epoch_id (pour sélectionner le plus récent).
+    /// Compares two EpochRecords by epoch_id (to select the newest one).
     pub fn is_newer_than(&self, other: &Self) -> bool {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let self_id = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.epoch_id)) };
         let other_id = { other.epoch_id };
         self_id > other_id
     }
 
-    /// Retourne le record avec le plus grand epoch_id.
+    /// Returns the record with the largest epoch_id.
     pub fn newest<'a>(a: &'a Self, b: &'a Self) -> &'a Self {
         if a.is_newer_than(b) {
             a
@@ -342,12 +342,12 @@ impl EpochRecord {
 }
 
 // =============================================================================
-// EpochRecordBuilder — pattern Builder pour construire un record de manière sûre
+// EpochRecordBuilder — Builder pattern for safely constructing a record
 // =============================================================================
 
-/// Builder pour créer un EpochRecord étape par étape.
+/// Builder to create an EpochRecord step by step.
 ///
-/// Valide les champs obligatoires avant de produire le record final.
+/// Validates required fields before producing the final record.
 pub struct EpochRecordBuilder {
     epoch_id: Option<EpochId>,
     flags: EpochFlags,
@@ -358,7 +358,7 @@ pub struct EpochRecordBuilder {
 }
 
 impl EpochRecordBuilder {
-    /// Crée un builder vide.
+    /// Creates an empty builder.
     pub fn new() -> Self {
         EpochRecordBuilder {
             epoch_id: None,
@@ -370,53 +370,53 @@ impl EpochRecordBuilder {
         }
     }
 
-    /// Définit l'EpochId (obligatoire, doit être > 0).
+    /// Sets the EpochId (required, must be > 0).
     pub fn epoch_id(mut self, id: EpochId) -> Self {
         self.epoch_id = Some(id);
         self
     }
 
-    /// Définit les flags de l'epoch.
+    /// Sets the epoch flags.
     pub fn flags(mut self, f: EpochFlags) -> Self {
         self.flags = f;
         self
     }
 
-    /// Définit le timestamp TSC.
+    /// Sets the TSC timestamp.
     pub fn timestamp(mut self, ts: u64) -> Self {
         self.timestamp = ts;
         self
     }
 
-    /// Définit l'ObjectId de l'EpochRoot.
+    /// Sets the EpochRoot ObjectId.
     pub fn root_oid(mut self, oid: ObjectId) -> Self {
         self.root_oid = Some(oid);
         self
     }
 
-    /// Définit l'offset disque de l'EpochRoot.
+    /// Sets the EpochRoot disk offset.
     pub fn root_offset(mut self, off: DiskOffset) -> Self {
         self.root_offset = Some(off);
         self
     }
 
-    /// Définit l'offset du slot précédent.
+    /// Sets the previous slot offset.
     pub fn prev_slot(mut self, off: DiskOffset) -> Self {
         self.prev_slot = off;
         self
     }
 
-    /// Marque l'epoch comme committé (ajoute le flag COMMITTED).
+    /// Marks the epoch as committed (adds the COMMITTED flag).
     pub fn mark_committed(mut self) -> Self {
         self.flags.set(EpochFlags::COMMITTED);
         self
     }
 
-    /// Construit l'EpochRecord.
+    /// Builds the EpochRecord.
     ///
-    /// # Erreurs
-    /// - `InvalidEpochId` si epoch_id n'est pas défini ou vaut 0.
-    /// - `CorruptedStructure` si root_oid ou root_offset manquent.
+    /// # Errors
+    /// - `InvalidEpochId` if epoch_id is not set or equals 0.
+    /// - `CorruptedStructure` if root_oid or root_offset are missing.
     pub fn build(self) -> ExofsResult<EpochRecord> {
         let epoch_id = self.epoch_id.ok_or(ExofsError::InvalidEpochId)?;
         if epoch_id.0 == 0 {
@@ -442,16 +442,16 @@ impl EpochRecordBuilder {
 
 impl fmt::Debug for EpochRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let epoch_id = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.epoch_id)) };
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let magic = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.magic)) };
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let root_offset =
             unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.root_offset)) };
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let flags = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) };
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let timestamp = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.timestamp)) };
         f.debug_struct("EpochRecord")
             .field("magic", &format_args!("0x{:08X}", magic))
@@ -465,7 +465,7 @@ impl fmt::Debug for EpochRecord {
 
 impl fmt::Display for EpochRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SAFETY: tampon de longueur suffisante, vérifié avant appel, repr(C).
+        // SAFETY: buffer of sufficient length, checked before call, repr(C).
         let epoch_id = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.epoch_id)) };
         let committed = if self.is_committed() { "C" } else { "-" };
         let recovering = if self.is_recovering() { "R" } else { "-" };
@@ -479,13 +479,13 @@ impl fmt::Display for EpochRecord {
 }
 
 // =============================================================================
-// Utilitaires de manipulation des slots (3 records à gérer ensemble)
+// Slot manipulation utilities (3 records managed together)
 // =============================================================================
 
-/// Sélectionne le meilleur parmi jusqu'à 3 EpochRecords optionnels.
+/// Selects the best among up to 3 optional EpochRecords.
 ///
-/// Critère : max(epoch_id) parmi les Some(r) où r.verify() == Ok.
-/// Retourne None si tous sont None ou invalides.
+/// Criterion: max(epoch_id) among Some(r) where r.verify() == Ok.
+/// Returns None if all are None or invalid.
 pub fn select_best_record(
     a: Option<&EpochRecord>,
     b: Option<&EpochRecord>,
@@ -508,7 +508,7 @@ pub fn select_best_record(
     best
 }
 
-/// Compte combien de records parmi les 3 sont valides (magic + checksum OK).
+/// Counts how many of the 3 records are valid (magic + checksum OK).
 pub fn count_valid_records(
     a: Option<&EpochRecord>,
     b: Option<&EpochRecord>,
@@ -521,7 +521,7 @@ pub fn count_valid_records(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochRecord — 104 octets, struct on-disk
+// EpochRecord — 104 bytes, on-disk struct
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Définition finale ci-dessus: EpochRecord on-disk compact de 104 octets.
+// Final definition above: compact 104-byte on-disk EpochRecord.

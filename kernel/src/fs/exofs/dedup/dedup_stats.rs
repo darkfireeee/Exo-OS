@@ -1,11 +1,11 @@
-//! DedupStats — statistiques globales de déduplication (no_std).
+//! DedupStats — global deduplication statistics (no_std).
 //!
-//! Suivi des économies de stockage, du ratio de déduplication,
-//! et de l'activité du moteur (insertions, hits, erreurs).
+//! Tracks storage savings, deduplication ratio,
+//! and engine activity (insertions, hits, errors).
 //!
-//! RECUR-01 : aucune récursion — pas de fonctions récursives.
-//! OOM-02   : try_reserve sur tous les Vec.
-//! ARITH-02 : saturating / checked / wrapping sur tous les compteurs.
+//! RECUR-01: no recursion — no recursive functions.
+//! OOM-02  : try_reserve on all Vecs.
+//! ARITH-02: saturating / checked / wrapping on all counters.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -13,36 +13,36 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const STATS_MAX_SNAPSHOTS: usize = 64;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupStats — compteurs atomiques globaux
+// DedupStats — global atomic counters
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compteurs atomiques de déduplication.
+/// Atomic deduplication counters.
 pub struct DedupStats {
-    /// Nombre total de blobs soumis au moteur de déduplication.
+    /// Total number of blobs submitted to the deduplication engine.
     pub total_blobs_processed: AtomicU64,
-    /// Nombre de blobs où une déduplication a eu lieu (au moins un chunk partagé).
+    /// Number of blobs where deduplication occurred (at least one shared chunk).
     pub deduped_blobs: AtomicU64,
-    /// Nombre total de chunks traités.
+    /// Total number of chunks processed.
     pub total_chunks_processed: AtomicU64,
-    /// Nombre de chunks dédupliqués (existaient déjà dans l'index).
+    /// Number of deduplicated chunks (already existed in the index).
     pub deduped_chunks: AtomicU64,
-    /// Octets logiques totaux écrits (avant dédu).
+    /// Total logical bytes written (before dedup).
     pub logical_bytes_written: AtomicU64,
-    /// Octets physiques réellement stockés (après dédup).
+    /// Physical bytes actually stored (after dedup).
     pub physical_bytes_stored: AtomicU64,
-    /// Octets économisés grâce à la déduplication.
+    /// Bytes saved thanks to deduplication.
     pub saved_bytes: AtomicU64,
-    /// Erreurs survenues pendant la déduplication.
+    /// Errors encountered during deduplication.
     pub errors: AtomicU64,
-    /// Nombre de vérifications d'intégrité réussies.
+    /// Number of successful integrity checks.
     pub integrity_checks_ok: AtomicU64,
-    /// Nombre de vérifications d'intégrité échouées.
+    /// Number of failed integrity checks.
     pub integrity_checks_failed: AtomicU64,
 }
 
@@ -62,11 +62,11 @@ impl DedupStats {
         }
     }
 
-    // ── Méthodes d'incrémentation ─────────────────────────────────────────────
+    // ── Increment methods ───────────────────────────────────────────────────
 
-    /// Enregistre le traitement d'un blob.
+    /// Records the processing of a blob.
     ///
-    /// ARITH-02 : saturating_add.
+    /// ARITH-02: saturating_add.
     pub fn record_blob(
         &self,
         deduped: bool,
@@ -103,7 +103,7 @@ impl DedupStats {
         }
     }
 
-    /// Remet tous les compteurs à zéro.
+    /// Resets all counters to zero.
     pub fn reset(&self) {
         self.total_blobs_processed.store(0, Ordering::Relaxed);
         self.deduped_blobs.store(0, Ordering::Relaxed);
@@ -117,11 +117,11 @@ impl DedupStats {
         self.integrity_checks_failed.store(0, Ordering::Relaxed);
     }
 
-    // ── Calculs dérivés ───────────────────────────────────────────────────────
+    // ── Derived calculations ────────────────────────────────────────────────
 
-    /// Ratio de déduplication en pourcentage (0..=100).
+    /// Deduplication ratio in percent (0..=100).
     ///
-    /// ARITH-02 : division guardée.
+    /// ARITH-02: guarded division.
     pub fn dedup_ratio_pct(&self) -> u8 {
         let logical = self.logical_bytes_written.load(Ordering::Relaxed);
         if logical == 0 {
@@ -131,7 +131,7 @@ impl DedupStats {
         ((saved * 100) / logical).min(100) as u8
     }
 
-    /// Taux de chunks dédupliqués (0..=100).
+    /// Rate of deduplicated chunks (0..=100).
     pub fn chunk_dedup_pct(&self) -> u8 {
         let total = self.total_chunks_processed.load(Ordering::Relaxed);
         if total == 0 {
@@ -141,7 +141,7 @@ impl DedupStats {
         ((dedup * 100) / total).min(100) as u8
     }
 
-    /// Retourne un instantané sous forme de `DedupStatsSummary`.
+    /// Returns a snapshot as a `DedupStatsSummary`.
     pub fn snapshot(&self) -> DedupStatsSummary {
         DedupStatsSummary {
             total_blobs_processed: self.total_blobs_processed.load(Ordering::Relaxed),
@@ -161,7 +161,7 @@ impl DedupStats {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupStatsSummary — instantané non-atomique des stats
+// DedupStatsSummary — non-atomic stats snapshot
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
@@ -181,7 +181,7 @@ pub struct DedupStatsSummary {
 }
 
 impl DedupStatsSummary {
-    /// Vérifie la cohérence interne du résumé.
+    /// Checks internal consistency of the summary.
     pub fn is_consistent(&self) -> bool {
         self.deduped_blobs <= self.total_blobs_processed
             && self.deduped_chunks <= self.total_chunks_processed
@@ -191,10 +191,10 @@ impl DedupStatsSummary {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupStatsHistory — historique des instantanés périodiques
+// DedupStatsHistory — history of periodic snapshots
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Historique circulaire d'instantanés de statistiques.
+/// Circular history of statistics snapshots.
 pub struct DedupStatsHistory {
     snapshots: Vec<DedupStatsSummary>,
     capacity: usize,
@@ -203,7 +203,7 @@ pub struct DedupStatsHistory {
 }
 
 impl DedupStatsHistory {
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn new(capacity: usize) -> ExofsResult<Self> {
         if capacity == 0 || capacity > STATS_MAX_SNAPSHOTS {
             return Err(ExofsError::InvalidArgument);
@@ -218,9 +218,9 @@ impl DedupStatsHistory {
         })
     }
 
-    /// Enregistre un instantané (remplace le plus ancien si plein).
+    /// Records a snapshot (overwrites the oldest if full).
     ///
-    /// ARITH-02 : wrapping_add pour position circulaire.
+    /// ARITH-02: wrapping_add for circular position.
     pub fn push(&mut self, s: DedupStatsSummary) -> ExofsResult<()> {
         if self.snapshots.len() < self.capacity {
             self.snapshots
@@ -242,7 +242,7 @@ impl DedupStatsHistory {
         self.snapshots.is_empty()
     }
 
-    /// Dernier instantané enregistré.
+    /// Latest recorded snapshot.
     pub fn latest(&self) -> Option<&DedupStatsSummary> {
         if self.snapshots.is_empty() {
             return None;
@@ -257,7 +257,7 @@ impl DedupStatsHistory {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Statique global
+// Global static
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub static DEDUP_STATS: DedupStats = DedupStats::new_const();
@@ -335,7 +335,7 @@ mod tests {
         let s = DedupStats::new_const();
         h.push(s.snapshot()).test_unwrap();
         h.push(s.snapshot()).test_unwrap();
-        h.push(s.snapshot()).test_unwrap(); // remplace le premier
+        h.push(s.snapshot()).test_unwrap(); // replaces the first one
         assert_eq!(h.len(), 2);
     }
 
@@ -364,22 +364,22 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupStatsComparator — compare deux instantanés consécutifs
+// DedupStatsComparator — compares two consecutive snapshots
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Delta entre deux instantanés de statistiques.
+/// Delta between two statistics snapshots.
 #[derive(Debug, Clone, Copy)]
 pub struct DedupStatsDelta {
     pub blobs_delta: i64,
     pub chunks_delta: i64,
     pub saved_bytes_delta: i64,
-    pub dedup_ratio_change: i8, // différence en points de pourcentage.
+    pub dedup_ratio_change: i8, // difference in percentage points.
 }
 
 impl DedupStatsDelta {
-    /// Calcule le delta entre deux instantanés.
+    /// Computes the delta between two snapshots.
     ///
-    /// ARITH-02 : conversions i64 explicites pour éviter les débordements.
+    /// ARITH-02: explicit i64 conversions to prevent overflow.
     pub fn compute(before: &DedupStatsSummary, after: &DedupStatsSummary) -> Self {
         let blobs_delta =
             (after.total_blobs_processed as i64).wrapping_sub(before.total_blobs_processed as i64);
@@ -402,13 +402,13 @@ impl DedupStatsDelta {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupEfficiencyMetrics — métriques de l'efficacité de déduplication
+// DedupEfficiencyMetrics — deduplication efficiency metrics
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Métriques calculées sur l'efficacité du moteur.
+/// Computed metrics on engine efficiency.
 #[derive(Debug, Clone, Copy)]
 pub struct DedupEfficiencyMetrics {
-    pub amplification_ratio_x100: u64, // x100 pour éviter les flottants.
+    pub amplification_ratio_x100: u64, // x100 to avoid floats.
     pub bytes_per_chunk: u64,
     pub chunks_per_blob: u64,
 }
@@ -445,7 +445,7 @@ impl DedupEfficiencyMetrics {
 }
 
 impl DedupStats {
-    /// Efficacité actuelle du moteur.
+    /// Current engine efficiency.
     pub fn efficiency(&self) -> DedupEfficiencyMetrics {
         DedupEfficiencyMetrics::from_summary(&self.snapshot())
     }

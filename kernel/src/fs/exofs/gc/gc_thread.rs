@@ -1,20 +1,20 @@
 // kernel/src/fs/exofs/gc/gc_thread.rs
 //
 // ==============================================================================
-// Thread de Fond du GC ExoFS
+// ExoFS GC Background Thread
 // Ring 0 . no_std . Exo-OS
 //
-// Ce module implemente la boucle principale du thread GC de fond.
-// Le thread GC :
-//   1. Verifie periodiquement si une passe est necessaire via GC_SCHEDULER
-//   2. Lance une passe complète via BLOB_GC si le scheduler le decide
-//   3. Met a jour le scheduler apres chaque passe
-//   4. Peut etre arrête proprement via le signal SHUTDOWN
+// This module implements the main loop of the background GC thread.
+// The GC thread:
+//   1. Periodically checks if a pass is needed via GC_SCHEDULER
+//   2. Runs a complete pass via BLOB_GC when the scheduler decides so
+//   3. Updates the scheduler after each pass
+//   4. Can be stopped cleanly via the SHUTDOWN signal
 //
-// Conformite :
-//   GC-05 : GC toujours en background, chemin d'ecriture jamais bloque
-//   DEAD-01 : jamais acquerir EPOCH_COMMIT_LOCK
-//   DAG-01 : pas d'import de arch/, ipc/, process/
+// Compliance:
+//   GC-05 : GC always runs in background, write path never blocked
+//   DEAD-01 : never acquire EPOCH_COMMIT_LOCK
+//   DAG-01 : no imports from arch/, ipc/, process/
 // ==============================================================================
 
 use core::fmt;
@@ -27,42 +27,42 @@ use crate::fs::exofs::gc::gc_state::GC_STATE;
 use crate::fs::exofs::gc::gc_tuning::GcSystemState;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Nombre de ticks logiques entre deux interrogations du scheduler.
+/// Number of logical ticks between two scheduler queries.
 pub const GC_THREAD_POLL_INTERVAL: u64 = 100;
 
-/// Nombre maximum de passes sans succes avant une pause forcee.
+/// Maximum number of unsuccessful passes before a forced pause.
 pub const GC_MAX_CONSECUTIVE_FAILURES: u32 = 8;
 
-/// Periode de "cooldown" apres trop d'echecs (en iterations).
+/// Cooldown period after too many failures (in iterations).
 pub const GC_FAILURE_COOLDOWN_ITERS: u64 = 50;
 
 // ==============================================================================
-// GcThreadStats — statistiques du thread
+// GcThreadStats — thread statistics
 // ==============================================================================
 
-/// Statistiques du thread GC.
+/// GC thread statistics.
 #[derive(Debug, Default, Clone)]
 pub struct GcThreadStats {
-    /// Iterations totales de la boucle.
+    /// Total loop iterations.
     pub iterations: u64,
-    /// Passes lancees.
+    /// Passes launched.
     pub passes_launched: u64,
-    /// Passes reussies.
+    /// Passes succeeded.
     pub passes_succeeded: u64,
-    /// Passes echouees.
+    /// Passes failed.
     pub passes_failed: u64,
-    /// Conseils "Wait" recus du scheduler.
+    /// "Wait" decisions received from the scheduler.
     pub wait_decisions: u64,
-    /// Conseils "AlreadyRunning".
+    /// "AlreadyRunning" decisions.
     pub already_running: u64,
-    /// Ticks logiques depenses en cooldown.
+    /// Logical ticks spent in cooldown.
     pub cooldown_iters: u64,
-    /// Ticks totaux traites.
+    /// Total ticks processed.
     pub total_ticks: u64,
-    /// Dernier epoch connu.
+    /// Last known epoch.
     pub last_epoch: EpochId,
 }
 
@@ -82,18 +82,18 @@ impl fmt::Display for GcThreadStats {
 }
 
 // ==============================================================================
-// GcThreadControl — signaux de controle
+// GcThreadControl — control signals
 // ==============================================================================
 
-/// Signaux de controle du thread GC.
+/// GC thread control signals.
 pub struct GcThreadControl {
-    /// Demande d'arret propre.
+    /// Clean shutdown request.
     pub shutdown: AtomicBool,
-    /// Le thread est actif.
+    /// Thread is active.
     pub running: AtomicBool,
-    /// Nombre consecutif d'echecs.
+    /// Consecutive failure count.
     pub fail_count: AtomicU32,
-    /// Epoch courante.
+    /// Current epoch.
     pub current_epoch: AtomicU64,
 }
 
@@ -107,47 +107,47 @@ impl GcThreadControl {
         }
     }
 
-    /// Signale un arret propre au thread.
+    /// Signals a clean shutdown to the thread.
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
     }
 
-    /// Le thread a-t-il recu un ordre d'arret ?
+    /// Has the thread received a shutdown order?
     pub fn should_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
     }
 
-    /// Marque le thread comme actif.
+    /// Marks the thread as active.
     pub fn set_running(&self, v: bool) {
         self.running.store(v, Ordering::Release);
     }
 
-    /// Est actif ?
+    /// Is active?
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
 
-    /// Mise a jour de l'epoch.
+    /// Epoch update.
     pub fn update_epoch(&self, epoch: EpochId) {
         self.current_epoch.store(epoch.0, Ordering::Relaxed);
         GC_SCHEDULER.set_epoch(epoch);
         BLOB_GC.set_epoch(epoch);
     }
 
-    /// Epoch courante.
+    /// Current epoch.
     pub fn epoch(&self) -> EpochId {
         EpochId(self.current_epoch.load(Ordering::Relaxed))
     }
 }
 
 // ==============================================================================
-// GcThread — structure du thread
+// GcThread — thread structure
 // ==============================================================================
 
-/// Etat du thread GC de fond.
+/// Background GC thread state.
 pub struct GcThread {
     pub control: GcThreadControl,
-    // Stats internes (non proteges par spinlock — lecture atomique ok).
+    // Internal stats (not spinlock-protected — atomic reads ok).
     iterations: AtomicU64,
     passes_launched: AtomicU64,
     passes_ok: AtomicU64,
@@ -167,38 +167,38 @@ impl GcThread {
         }
     }
 
-    // ── Boucle principale ────────────────────────────────────────────────────
+    // ── Main loop ────────────────────────────────────────────────────────────
 
-    /// Boucle principale du thread GC.
+    /// Main loop of the GC thread.
     ///
-    /// Cette fonction est appelee par le kernel au demarrage du thread GC.
-    /// Elle tourne indefiniment jusqu'a reception du signal SHUTDOWN.
+    /// This function is called by the kernel at GC thread startup.
+    /// It runs indefinitely until the SHUTDOWN signal is received.
     ///
-    /// GC-05 : non-bloquante hors des passes GC elles-memes.
+    /// GC-05: non-blocking outside of GC passes themselves.
     pub fn run(&self) {
         self.control.set_running(true);
         let mut cooldown: u64 = 0;
 
-        // Boucle principale.
+        // Main loop.
         loop {
-            // Test d'arrêt.
+            // Shutdown check.
             if self.control.should_shutdown() {
                 break;
             }
 
             self.iterations.fetch_add(1, Ordering::Relaxed);
 
-            // Cooldown apres trop d'échecs.
+            // Cooldown after too many failures.
             if cooldown > 0 {
                 cooldown = cooldown.saturating_sub(1);
                 self.spin_yield();
                 continue;
             }
 
-            // Etat systeme courant pour le scheduler.
+            // Current system state for the scheduler.
             let system_state = self.build_system_state();
 
-            // Interroger le scheduler.
+            // Query the scheduler.
             let decision = GC_SCHEDULER.check(&system_state);
 
             match decision {
@@ -207,7 +207,7 @@ impl GcThread {
 
                     let fail = self.control.fail_count.load(Ordering::Relaxed);
                     if fail >= GC_MAX_CONSECUTIVE_FAILURES {
-                        // Trop d'echecs : entrer en cooldown.
+                        // Too many failures: enter cooldown.
                         cooldown = GC_FAILURE_COOLDOWN_ITERS;
                         self.control.fail_count.store(0, Ordering::Relaxed);
                     }
@@ -231,17 +231,17 @@ impl GcThread {
         self.control.set_running(false);
     }
 
-    /// Lance une seule passe GC.
+    /// Runs a single GC pass.
     fn run_one_pass(&self, _reason: ScheduleReason) {
         self.passes_launched.fetch_add(1, Ordering::Relaxed);
 
         let epoch = self.control.epoch();
         BLOB_GC.set_epoch(epoch);
 
-        // GC pass avec aucune EpochRoot fournie directement.
-        // Dans un systeme reel, les EpochRoots seraient lues depuis le
-        // stockage persistant via un handle de disque. Ici l'API est
-        // correcte structurellement : on passe [None, None, None].
+        // GC pass with no EpochRoot provided directly.
+        // In a real system, EpochRoots would be read from persistent
+        // storage via a disk handle. Here the API is structurally
+        // sound: we pass [None, None, None].
         let result = BLOB_GC.run_pass(&[None, None, None]);
 
         let success = result.success;
@@ -256,11 +256,11 @@ impl GcThread {
         }
     }
 
-    /// Etat systeme courant pour le tuner.
+    /// Current system state for the tuner.
     fn build_system_state(&self) -> GcSystemState {
-        // Les valeurs reelles proviendraient de capteurs systeme.
-        // Ici on uses des valeurs conservatrices sures pour le no_std.
-        // NB: pas d'import arch/ (DAG-01).
+        // Real values would come from system sensors.
+        // Here we use safe conservative values for no_std.
+        // Note: no arch/ import (DAG-01).
         GcSystemState {
             free_space_pct: 50,
             gc_lag_epochs: 0,
@@ -270,21 +270,21 @@ impl GcThread {
         }
     }
 
-    /// Pause non-bloquante (spin hint).
+    /// Non-blocking pause (spin hint).
     ///
-    /// Equivalent d'un hint de mise en attente sans appel systeme.
-    /// Conforme DAG-01 (pas de process::/arch::).
+    /// Equivalent of a wait hint without a system call.
+    /// Compliant with DAG-01 (no process::/arch::).
     #[inline(always)]
     fn spin_yield(&self) {
-        // Boucle de spin courte (pause CPU hint).
+        // Short spin loop (CPU pause hint).
         for _ in 0..GC_THREAD_POLL_INTERVAL {
             core::hint::spin_loop();
         }
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
-    /// Statistiques du thread.
+    /// Thread statistics.
     pub fn stats(&self) -> GcThreadStats {
         GcThreadStats {
             iterations: self.iterations.load(Ordering::Relaxed),
@@ -299,43 +299,43 @@ impl GcThread {
         }
     }
 
-    /// Demande un arret propre du thread.
+    /// Requests a clean shutdown of the thread.
     pub fn shutdown(&self) {
         self.control.request_shutdown();
     }
 
-    /// Met a jour l'epoch courante.
+    /// Updates the current epoch.
     pub fn set_epoch(&self, epoch: EpochId) {
         self.control.update_epoch(epoch);
     }
 
-    /// Demande une passe urgente.
+    /// Requests an urgent pass.
     ///
-    /// GC-05 : non-bloquant — communique via AtomicBool.
+    /// GC-05: non-blocking — communicates via AtomicBool.
     pub fn trigger_urgent(&self) {
         GC_SCHEDULER.force_trigger(ScheduleReason::Explicit);
     }
 
-    /// Active ou desactive le GC.
+    /// Enables or disables the GC.
     pub fn set_enabled(&self, enabled: bool) {
         GC_SCHEDULER.set_enabled(enabled);
     }
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Thread GC global.
+/// Global GC thread.
 pub static GC_THREAD: GcThread = GcThread::new();
 
-/// Point d'entree du thread GC pour le kernel.
+/// GC thread entry point for the kernel.
 ///
-/// Cette fonction est passée au scheduler kernel pour etre executee
-/// dans le thread GC de fond. Elle ne retourne jamais en fonctionnement normal.
+/// This function is passed to the kernel scheduler to be executed
+/// in the background GC thread. It never returns during normal operation.
 pub fn gc_thread_entry() -> ! {
     GC_THREAD.run();
-    // Si run() se termine (shutdown), boucler proprement.
+    // If run() exits (shutdown), spin cleanly.
     loop {
         core::hint::spin_loop();
     }
@@ -390,10 +390,10 @@ mod tests {
     #[test]
     fn test_trigger_urgent_no_block() {
         let t = GcThread::new();
-        // Doit etre un store atomique seulement — pas de blocage.
+        // Must be an atomic store only — no blocking.
         t.trigger_urgent();
         assert!(GC_SCHEDULER.has_pending_trigger());
-        // Nettoyer pour les autres tests.
+        // Clean up for other tests.
         GC_SCHEDULER.force_trigger(ScheduleReason::Timer);
     }
 

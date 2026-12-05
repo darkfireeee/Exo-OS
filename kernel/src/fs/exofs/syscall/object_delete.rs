@@ -1,6 +1,6 @@
-//! object_delete.rs — SYS_EXOFS_OBJECT_DELETE (505) — suppression d'un objet ExoFS.
+//! object_delete.rs — SYS_EXOFS_OBJECT_DELETE (505) — ExoFS object deletion.
 //!
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::object_store;
@@ -14,28 +14,28 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flags de suppression.
+/// Deletion flags.
 pub mod delete_flags {
-    /// Forcer la suppression même si des fd sont ouverts (dangereux).
+    /// Force deletion even if fds are open (dangerous).
     pub const FORCE: u32 = 0x0001;
-    /// Supprimer les liens symboliques sans suivre leur cible.
+    /// Delete symbolic links without following their target.
     pub const NO_FOLLOW: u32 = 0x0002;
-    /// Retourner OK si l'objet n'existe déjà plus (idempotent).
+    /// Return OK if the object no longer exists (idempotent).
     pub const IDEMPOTENT: u32 = 0x0004;
-    /// Supprimer récursivement (répertoires).
+    /// Delete recursively (directories).
     pub const RECURSIVE: u32 = 0x0008;
-    /// Masque de flags valides.
+    /// Valid flags mask.
     pub const VALID_MASK: u32 = FORCE | NO_FOLLOW | IDEMPOTENT | RECURSIVE;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Résultat
+// Result
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'une suppression.
+/// Result of a deletion.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeleteResult {
@@ -48,10 +48,10 @@ pub struct DeleteResult {
 const _: () = assert!(core::mem::size_of::<DeleteResult>() == 48);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique interne
+// Internal logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Valide les flags de suppression.
+/// Validates deletion flags.
 fn validate_delete_flags(flags: u32) -> ExofsResult<()> {
     if flags & !delete_flags::VALID_MASK != 0 {
         return Err(ExofsError::InvalidArgument);
@@ -59,17 +59,17 @@ fn validate_delete_flags(flags: u32) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Supprime un objet identifié par son BlobId.
+/// Deletes an object identified by its BlobId.
 ///
-/// - Vérifie d'abord l'existence.
-/// - Refuse la suppression si des fd sont ouverts (sauf FORCE).
-/// - Invalide le cache.
+/// - Checks existence first.
+/// - Refuses deletion if fds are open (unless FORCE).
+/// - Invalidates the cache.
 fn delete_blob(blob_id: BlobId, flags: u32) -> ExofsResult<DeleteResult> {
     validate_delete_flags(flags)?;
     super::object_write::reject_if_immutable(blob_id)?;
     let _lifecycle = OBJECT_LIFECYCLE_LOCK.lock();
 
-    // Vérifier l'existence.
+    // Check existence.
     let cached_size = BLOB_CACHE.len(&blob_id).map(|len| len as u64);
     let persisted = object_store::lookup_mapping(&blob_id);
     let bytes_freed = match cached_size.or_else(|| persisted.map(|mapping| mapping.size_bytes)) {
@@ -87,10 +87,10 @@ fn delete_blob(blob_id: BlobId, flags: u32) -> ExofsResult<DeleteResult> {
         }
     };
 
-    // Refuser si des fd sont ouverts et que FORCE est absent.
+    // Refuse if fds are open and FORCE is not set.
     let open = OBJECT_TABLE.open_count();
     if open > 0 && flags & delete_flags::FORCE == 0 {
-        // Vérification dédiée via table FD (évite un scan externe manuel coûteux).
+        // Dedicated check via FD table (avoids a costly manual external scan).
         if OBJECT_TABLE.open_count_for(&blob_id) > 0 {
             return Err(ExofsError::PermissionDenied);
         }
@@ -114,10 +114,10 @@ fn delete_blob(blob_id: BlobId, flags: u32) -> ExofsResult<DeleteResult> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Suppression par chemin
+// Deletion by path
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Supprime un objet à partir d'un chemin.
+/// Deletes an object from a path.
 fn delete_object_by_path(
     path_bytes: &[u8],
     path_len: usize,
@@ -129,14 +129,14 @@ fn delete_object_by_path(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Suppression par fd
+// Deletion by fd
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Supprime l'objet associé au fd, puis ferme le fd.
+/// Deletes the object associated with the fd, then closes the fd.
 pub fn delete_by_fd(fd: u32, flags: u32) -> ExofsResult<DeleteResult> {
     let entry = OBJECT_TABLE.get(fd)?;
     let blob_id = entry.blob_id;
-    // Fermer d'abord le fd pour éviter le conflit.
+    // Close the fd first to avoid conflict.
     OBJECT_TABLE.close(fd);
     let force_flags = flags | delete_flags::FORCE;
     let result = delete_blob(blob_id, force_flags)?;
@@ -148,7 +148,7 @@ pub fn delete_by_fd(fd: u32, flags: u32) -> ExofsResult<DeleteResult> {
 // Handler SYS_EXOFS_OBJECT_DELETE (505)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_object_delete(path_ptr, path_len, flags, out_ptr, _, _) → 0 ou errno`
+/// `exofs_object_delete(path_ptr, path_len, flags, out_ptr, _, _) -> 0 or errno`
 pub fn sys_exofs_object_delete(
     path_ptr: u64,
     _path_len: u64,
@@ -167,14 +167,14 @@ pub fn sys_exofs_object_delete(
         Err(e) => return e,
     };
 
-    // Zero-Trust MLS : vérification d'écriture avant suppression.
+    // Zero-Trust MLS: write check before deletion.
     if let Err(errno) = super::validation::check_exofs_zt_access(false, true) {
         return errno;
     }
 
-    // FIX-SEC-T0.4 : le faux `verify_cap` (bitmask auto-déclaré = théâtre) est retiré.
-    // delete-par-chemin sera gaté par la **politique default-deny du TIER 1** (gater
-    // ici sans la politique casserait `rm` POSIX, qui n'ouvre pas avant unlink).
+    // FIX-SEC-T0.4: the fake `verify_cap` (self-declared bitmask = theater) is removed.
+    // delete-by-path will be gated by the **TIER 1 default-deny policy** (gating
+    // here without the policy would break POSIX `rm`, which does not open before unlink).
     let _ = cap_rights;
 
     let result = match delete_object_by_path(&path_buf, actual_len, flags as u32) {
@@ -192,11 +192,11 @@ pub fn sys_exofs_object_delete(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne le nombre d'octets libérés lors de la suppression d'un blob.
-/// Retourne 0 si le blob n'existe pas.
+/// Returns the number of bytes freed when deleting a blob.
+/// Returns 0 if the blob does not exist.
 pub fn blob_size(blob_id: &BlobId) -> u64 {
     BLOB_CACHE
         .len(blob_id)
@@ -205,7 +205,7 @@ pub fn blob_size(blob_id: &BlobId) -> u64 {
         .unwrap_or(0)
 }
 
-/// Suppression silencieuse (idempotente) : ne remonte jamais d'erreur.
+/// Silent deletion (idempotent): never returns an error.
 pub fn silent_delete(blob_id: BlobId) {
     if super::object_write::reject_if_immutable(blob_id).is_err() {
         return;
@@ -214,14 +214,14 @@ pub fn silent_delete(blob_id: BlobId) {
     let _ = object_store::free_blob_mapping(&blob_id);
 }
 
-/// Retourne `true` si l'objet existe dans le cache.
+/// Returns `true` if the object exists in the cache.
 pub fn object_exists(blob_id: &BlobId) -> bool {
     BLOB_CACHE.contains(blob_id) || object_store::lookup_mapping(blob_id).is_some()
 }
 
-/// Supprime un batch de BlobIds.
-/// OOM-02 : le vec de résultats est pré-réservé.
-/// RECUR-01 : while.
+/// Deletes a batch of BlobIds.
+/// OOM-02: the results vec is pre-reserved.
+/// RECUR-01: while.
 pub fn batch_delete(ids: &[BlobId], flags: u32) -> ExofsResult<Vec<DeleteResult>> {
     let mut results: Vec<DeleteResult> = Vec::new();
     results
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn test_silent_delete_no_panic() {
         let id = BlobId::from_bytes_blake3(b"/silent/nonexistent");
-        silent_delete(id); // ne doit pas paniquer
+        silent_delete(id); // must not panic
     }
 
     #[test]
@@ -362,11 +362,11 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Gestion avancée : tombstone log
+// Advanced management: tombstone log
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée dans le journal de tombstones — enregistre chaque suppression pour
-/// compatibilité avec le garbage collector.
+/// Entry in the tombstone log — records each deletion for
+/// compatibility with the garbage collector.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TombstoneEntry {
@@ -381,7 +381,7 @@ const _: () = assert!(core::mem::size_of::<TombstoneEntry>() == 56);
 const TOMBSTONE_ENTRY_SIZE: usize = 56;
 
 impl TombstoneEntry {
-    /// Construit une entrée depuis un résultat de suppression.
+    /// Builds an entry from a deletion result.
     pub fn from_result(r: &DeleteResult, epoch: u64, ts: u64) -> Self {
         Self {
             blob_id: r.blob_id,
@@ -393,8 +393,8 @@ impl TombstoneEntry {
     }
 }
 
-/// Encode un bloc de tombstones en octets pour transmission userspace.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Encodes a block of tombstones into bytes for userspace transfer.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn encode_tombstones(entries: &[TombstoneEntry]) -> ExofsResult<Vec<u8>> {
     let entry_size = TOMBSTONE_ENTRY_SIZE;
     let total = entries.len().saturating_mul(entry_size);
@@ -414,14 +414,14 @@ pub fn encode_tombstones(entries: &[TombstoneEntry]) -> ExofsResult<Vec<u8>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Récursivité simulée (répertoires) — RECUR-01 : while, pas de récursion
+// Simulated recursion (directories) — RECUR-01: while, no recursion
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Suppression d'un "répertoire" : on invalide le blob répertoire ainsi que
-/// les entrées qu'il référence (stockées dans un format minimal header+entries).
+/// Deletion of a "directory": invalidates the directory blob as well as
+/// the entries it references (stored in a minimal header+entries format).
 ///
-/// Format répertoire : magic[4] + count[4] + entry_blob_id[32] * count.
-/// RECUR-01 : while, pas de récursion.
+/// Directory format: magic[4] + count[4] + entry_blob_id[32] * count.
+/// RECUR-01: while, no recursion.
 pub fn delete_directory(dir_blob: BlobId, flags: u32) -> ExofsResult<u64> {
     super::object_write::reject_if_immutable(dir_blob)?;
     let data = BLOB_CACHE.get(&dir_blob).ok_or(ExofsError::BlobNotFound)?;

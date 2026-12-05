@@ -1,7 +1,7 @@
-//! object_store.rs — Persistance simple des blobs de syscall vers block device.
+//! object_store.rs — Simple persistence of syscall blobs to a block device.
 //!
-//! Cette couche garde un mapping `BlobId -> plage LBA` afin de permettre
-//! la réouverture/relire depuis le disque même après purge du cache RAM.
+//! This layer maintains a `BlobId -> LBA range` mapping to allow
+//! reopening/re-reading from disk even after a RAM cache purge.
 
 extern crate alloc;
 
@@ -196,8 +196,8 @@ impl ObjectStore {
             return Err(ExofsError::NoSpace);
         }
 
-        // T18-002 : Ne libérer l'ancien extent qu'après confirmation du succès
-        // de la nouvelle allocation pour éviter l'incohérence mapping vivant + extent libre.
+        // T18-002: Only free the old extent after confirming the new allocation
+        // succeeded, to avoid an inconsistent live mapping + free extent state.
         if let Some(old) = old_extent {
             inner.add_free_extent(old.base_lba, old.allocated_blocks)?;
         }
@@ -580,9 +580,9 @@ pub(crate) fn persist_blob_data_if_disk_options(
     }
     ensure_catalog_loaded()?;
 
-    // FIX-F1 : chiffrement-at-rest GATED. `None` si aucun volume chiffré n'est
-    // monté → chemin en clair inchangé (zéro régression sur volumes non chiffrés).
-    // `Some(clé)` → chaque bloc est chiffré (XChaCha20 flux, longueur-préservant).
+    // FIX-F1: GATED encryption-at-rest. `None` if no encrypted volume is
+    // mounted -> plaintext path unchanged (zero regression on unencrypted volumes).
+    // `Some(key)` -> each block is encrypted (XChaCha20 stream, length-preserving).
     let at_rest_key = crate::fs::exofs::crypto::at_rest::blob_at_rest_key(&blob_id);
 
     let wrote = virtio_adapter::with_global_disk(|device| {
@@ -610,7 +610,7 @@ pub(crate) fn persist_blob_data_if_disk_options(
             let chunk = core::cmp::min(block_size_usize, data.len().saturating_sub(pos));
             block.fill(0);
             block[..chunk].copy_from_slice(&data[pos..pos + chunk]);
-            // FIX-F1 : chiffrer le bloc complet à son offset logique avant écriture.
+            // FIX-F1: encrypt the full block at its logical offset before writing.
             if let Some(k) = at_rest_key.as_ref() {
                 crate::fs::exofs::crypto::at_rest::xor_block(k, &blob_id, pos as u64, &mut block);
             }
@@ -646,7 +646,7 @@ pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u
         return Ok(None);
     }
 
-    // FIX-F1 : déchiffrement-at-rest GATED (symétrique au persist). None → en clair.
+    // FIX-F1: GATED decryption-at-rest (symmetric with persist). None -> plaintext.
     let at_rest_key = crate::fs::exofs::crypto::at_rest::blob_at_rest_key(blob_id);
 
     virtio_adapter::with_global_disk(|device| {
@@ -669,7 +669,7 @@ pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u
         block.resize(block_size, 0);
         while remaining > 0 {
             device.read_block(lba, &mut block)?;
-            // FIX-F1 : déchiffrer le bloc complet à son offset logique (même nonce qu'au persist).
+            // FIX-F1: decrypt the full block at its logical offset (same nonce as persist).
             if let Some(k) = at_rest_key.as_ref() {
                 crate::fs::exofs::crypto::at_rest::xor_block(k, blob_id, logical_off, &mut block);
             }

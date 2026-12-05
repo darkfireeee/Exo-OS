@@ -1,18 +1,17 @@
 // kernel/src/fs/exofs/gc/gc_scheduler.rs
 //
 // ==============================================================================
-// Planificateur GC ExoFS
+// ExoFS GC Scheduler
 // Ring 0 . no_std . Exo-OS
 //
-// Ce module determine quand et comment declencher une passe GC.
-// Il s'appuie sur GcAutoTuner pour les decisions de declenchement,
-// maintient l'etat du timer entre les passes, et publie un signal
-// non-bloquant au thread GC.
+// This module determines when and how to trigger a GC pass.
+// It relies on GcAutoTuner for trigger decisions, maintains timer state
+// between passes, and publishes a non-blocking signal to the GC thread.
 //
-// Conformite :
-//   GC-05 : le GC ne bloque jamais le chemin d'ecriture
-//           -> should_trigger() est non-bloquant (SeqCst atomic)
-//   DAG-01 : pas d'import de arch/, ipc/, process/
+// Compliance:
+//   GC-05 : GC never blocks the write path
+//           -> should_trigger() is non-blocking (SeqCst atomic)
+//   DAG-01 : no imports from arch/, ipc/, process/
 //   ARITH-02 : saturating_*
 // ==============================================================================
 
@@ -25,34 +24,34 @@ use crate::fs::exofs::gc::gc_tuning::{GcSystemState, GcTriggerReason, GC_TUNER};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Intervalle minimal entre deux passes (ticks logiques).
+/// Minimum interval between two passes (logical ticks).
 pub const GC_MIN_INTERVAL_TICKS: u64 = 1_000;
 
-/// Nombre maximum de passes urgentes consecutives.
+/// Maximum number of consecutive urgent passes.
 pub const GC_MAX_URGENT_PASSES: u32 = 16;
 
 // ==============================================================================
-// ScheduleReason — raison du declenchement
+// ScheduleReason — trigger reason
 // ==============================================================================
 
-/// Raison pour laquelle le scheduler a decide de lancer une passe.
+/// Reason why the scheduler decided to launch a pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ScheduleReason {
-    /// Timer periodique.
+    /// Periodic timer.
     Timer = 0,
-    /// Espace libre insuffisant.
+    /// Insufficient free space.
     LowFreeSpace = 1,
-    /// Lag GC trop eleve.
+    /// GC lag too high.
     HighLag = 2,
-    /// Pression memoire.
+    /// Memory pressure.
     MemPressure = 3,
-    /// Demande explicite (syscall 514).
+    /// Explicit request (syscall 514).
     Explicit = 4,
-    /// Demarrage du systeme.
+    /// System bootstrap.
     Bootstrap = 5,
 }
 
@@ -87,27 +86,27 @@ impl fmt::Display for ScheduleReason {
 }
 
 // ==============================================================================
-// ScheduleDecision — décision du planificateur
+// ScheduleDecision — scheduler decision
 // ==============================================================================
 
-/// Décision prise par le scheduler pour la prochaine fenêtre.
+/// Decision made by the scheduler for the next window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleDecision {
-    /// Lancer une passe GC.
+    /// Launch a GC pass.
     RunNow { reason: ScheduleReason },
-    /// Attendre le prochain tick.
+    /// Wait for the next tick.
     Wait { ticks_remaining: u64 },
-    /// GC deja en cours : ignorer.
+    /// GC already running: ignore.
     AlreadyRunning,
-    /// GC desactive.
+    /// GC disabled.
     Disabled,
 }
 
 // ==============================================================================
-// GcSchedulerStats — statistiques
+// GcSchedulerStats — statistics
 // ==============================================================================
 
-/// Statistiques du planificateur.
+/// Scheduler statistics.
 #[derive(Debug, Default, Clone)]
 pub struct GcSchedulerStats {
     pub checks_performed: u64,
@@ -134,34 +133,34 @@ impl fmt::Display for GcSchedulerStats {
 }
 
 // ==============================================================================
-// GcSchedulerInner — état interne
+// GcSchedulerInner — internal state
 // ==============================================================================
 
 struct GcSchedulerInner {
-    /// Tick du dernier declenchement.
+    /// Tick of the last trigger.
     last_run_tick: u64,
-    /// Tick de la prochaine execution planifiee.
+    /// Tick of the next scheduled execution.
     next_scheduled_tick: u64,
-    /// Passes urgentes consecutives.
+    /// Consecutive urgent passes.
     urgent_count: u32,
-    /// GC est-il desactive ?
+    /// Is GC disabled?
     disabled: bool,
     /// Stats.
     stats: GcSchedulerStats,
 }
 
 // ==============================================================================
-// GcScheduler — facade thread-safe
+// GcScheduler — thread-safe facade
 // ==============================================================================
 
-/// Planificateur GC.
+/// GC scheduler.
 pub struct GcScheduler {
     inner: SpinLock<GcSchedulerInner>,
-    /// Signal de declenchement urgent (atomique, non bloquant, GC-05).
+    /// Urgent trigger signal (atomic, non-blocking, GC-05).
     trigger_signal: AtomicBool,
-    /// Raison du signal urgent.
+    /// Reason for the urgent signal.
     trigger_reason: AtomicU8,
-    /// Epoch courante pour les decisions.
+    /// Current epoch for decisions.
     current_epoch: AtomicU64,
 }
 
@@ -189,12 +188,11 @@ impl GcScheduler {
         }
     }
 
-    // ── API principale ───────────────────────────────────────────────────────
+    // ── Main API ─────────────────────────────────────────────────────────────
 
-    /// Interroge le scheduler pour savoir si une passe doit etre lancee.
+    /// Queries the scheduler to determine if a pass should be launched.
     ///
-    /// GC-05 : non bloquant — uniquement des lectures atomiques et un spinlock
-    /// acquis brievement.
+    /// GC-05: non-blocking — only atomic reads and a briefly held spinlock.
     pub fn check(&self, system_state: &GcSystemState) -> ScheduleDecision {
         {
             let mut g = self.inner.lock();
@@ -205,18 +203,18 @@ impl GcScheduler {
             }
         }
 
-        // Verifier si le GC est deja en cours.
+        // Check if GC is already running.
         let gc_snap = GC_STATE.snapshot();
         if gc_snap.is_running {
             return ScheduleDecision::AlreadyRunning;
         }
 
-        // Decompter les ticks depuis la derniere passe.
+        // Count ticks elapsed since the last pass.
         let current_tick = GC_STATE.advance_tick();
         let last_tick = self.inner.lock().last_run_tick;
         let elapsed = current_tick.saturating_sub(last_tick);
 
-        // Signal de declenchement urgent.
+        // Urgent trigger signal.
         if self.trigger_signal.swap(false, Ordering::AcqRel) {
             let raw = self.trigger_reason.load(Ordering::Acquire);
             let reason = self.decode_reason(raw);
@@ -224,14 +222,14 @@ impl GcScheduler {
             return ScheduleDecision::RunNow { reason };
         }
 
-        // Evaluer les conditions via GC_TUNER.
+        // Evaluate conditions via GC_TUNER.
         if let Some(trigger_reason) = GC_TUNER.should_trigger(system_state, current_tick) {
             let reason = ScheduleReason::from_trigger(trigger_reason);
             self.record_trigger(reason, current_tick);
             return ScheduleDecision::RunNow { reason };
         }
 
-        // Timer standard.
+        // Standard timer.
         let timer_interval = GC_TUNER.timer_interval_ticks();
         if elapsed >= timer_interval {
             self.record_trigger(ScheduleReason::Timer, current_tick);
@@ -248,7 +246,7 @@ impl GcScheduler {
         }
     }
 
-    /// Enregistre qu'une passe GC vient de se terminer.
+    /// Records that a GC pass has just finished.
     pub fn on_pass_complete(&self, success: bool) {
         let tick = GC_STATE.advance_tick();
         let mut g = self.inner.lock();
@@ -260,7 +258,7 @@ impl GcScheduler {
         } else {
             g.urgent_count = g.urgent_count.saturating_add(1);
             if g.urgent_count >= GC_MAX_URGENT_PASSES {
-                // Trop de passes urgentes : ralentir.
+                // Too many urgent passes: slow down.
                 g.urgent_count = 0;
                 g.next_scheduled_tick = tick.saturating_add(GC_MIN_INTERVAL_TICKS * 4);
             }
@@ -269,9 +267,9 @@ impl GcScheduler {
         g.stats.runs_triggered = g.stats.runs_triggered.saturating_add(1);
     }
 
-    /// Déclenche une passe urgente (depuis le syscall 514 par ex.).
+    /// Triggers an urgent pass (e.g., from syscall 514).
     ///
-    /// GC-05 : uniquement un store atomique, jamais bloquant.
+    /// GC-05: only an atomic store, never blocking.
     pub fn force_trigger(&self, reason: ScheduleReason) {
         self.trigger_reason.store(reason as u8, Ordering::Release);
         self.trigger_signal.store(true, Ordering::Release);
@@ -283,24 +281,24 @@ impl GcScheduler {
         }
     }
 
-    /// Met a jour l'epoch courante.
+    /// Updates the current epoch.
     pub fn set_epoch(&self, epoch: EpochId) {
         self.current_epoch.store(epoch.0, Ordering::Relaxed);
     }
 
-    /// Active ou desactive le GC.
+    /// Enables or disables the GC.
     pub fn set_enabled(&self, enabled: bool) {
         self.inner.lock().disabled = !enabled;
     }
 
-    /// Est-ce qu'une demande urgente est en attente ?
+    /// Is an urgent request pending?
     ///
-    /// GC-05 : lecture atomique uniquement.
+    /// GC-05: atomic read only.
     pub fn has_pending_trigger(&self) -> bool {
         self.trigger_signal.load(Ordering::Acquire)
     }
 
-    // ── Helpers internes ─────────────────────────────────────────────────────
+    // ── Internal helpers ─────────────────────────────────────────────────────
 
     fn decode_reason(&self, raw: u8) -> ScheduleReason {
         match raw {
@@ -321,7 +319,7 @@ impl GcScheduler {
         g.stats.last_reason = Some(reason);
     }
 
-    // ── Accesseurs ──────────────────────────────────────────────────────────
+    // ── Accessors ───────────────────────────────────────────────────────────
 
     pub fn stats(&self) -> GcSchedulerStats {
         self.inner.lock().stats.clone()
@@ -337,10 +335,10 @@ impl GcScheduler {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Planificateur GC global.
+/// Global GC scheduler.
 pub static GC_SCHEDULER: GcScheduler = GcScheduler::new();
 
 // ==============================================================================
@@ -376,7 +374,7 @@ mod tests {
         s.force_trigger(ScheduleReason::Explicit);
         assert!(s.has_pending_trigger());
         let decision = s.check(&state(50, 0));
-        // Le signal a ete consomme par check().
+        // The signal was consumed by check().
         assert!(!s.has_pending_trigger());
         match decision {
             ScheduleDecision::RunNow { reason } => {

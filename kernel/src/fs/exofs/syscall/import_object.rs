@@ -1,6 +1,6 @@
 //! import_object.rs — SYS_EXOFS_IMPORT_OBJECT (517)
 //!
-//! Importe un blob ExoFS depuis un buffer userspace (format export_object).
+//! Imports an ExoFS blob from a userspace buffer (`export_object` format).
 //! RECUR-01 / OOM-02 / ARITH-02.
 
 use super::export_object::{check_export_header, extract_payload, EXPORT_HDR_SIZE};
@@ -13,7 +13,7 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const IMPORT_MAX_SIZE: u64 = 256 * 1024 * 1024; // 256 MiB
@@ -32,7 +32,7 @@ pub mod import_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structures
+// Structs
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -60,10 +60,10 @@ pub struct ImportResult {
 const _: () = assert!(core::mem::size_of::<ImportResult>() == 48);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Lecture du buffer userspace
+// Userspace buffer read
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lit un buffer userspace de `len` octets en heap.
+/// Reads a `len`-byte userspace buffer onto the heap.
 /// OOM-02.
 fn read_user_buf(ptr: u64, len: u64) -> ExofsResult<Vec<u8>> {
     if ptr == 0 {
@@ -75,11 +75,11 @@ fn read_user_buf(ptr: u64, len: u64) -> ExofsResult<Vec<u8>> {
     let count = len as usize;
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve(count).map_err(|_| ExofsError::NoMemory)?;
-    // Lecture via pointeur userspace (unsafe contrôlé).
+    // Userspace pointer read (controlled unsafe).
     let src = ptr as *const u8;
     let mut i = 0usize;
     while i < count {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         buf.push(unsafe { src.add(i).read_volatile() });
         i = i.wrapping_add(1);
     }
@@ -87,11 +87,11 @@ fn read_user_buf(ptr: u64, len: u64) -> ExofsResult<Vec<u8>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Import principal
+// Main import
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Importe depuis un buffer formaté export (avec header).
-/// Vérifie header, extrait payload, stocke dans le cache.
+/// Imports from an export-formatted buffer (with header).
+/// Verifies header, extracts payload, stores in cache.
 /// OOM-02 / RECUR-01.
 fn import_from_export(data: &[u8], flags: u32) -> ExofsResult<(BlobId, u64)> {
     let hdr = check_export_header(data)?;
@@ -124,7 +124,7 @@ fn import_from_export(data: &[u8], flags: u32) -> ExofsResult<(BlobId, u64)> {
     Ok((blob_id, payload.len() as u64))
 }
 
-/// Importe depuis un buffer brut (sans header export).
+/// Imports from a raw buffer (without export header).
 fn import_raw(data: &[u8], flags: u32) -> ExofsResult<(BlobId, u64)> {
     if data.is_empty() {
         return Err(ExofsError::InvalidArgument);
@@ -140,8 +140,8 @@ fn import_raw(data: &[u8], flags: u32) -> ExofsResult<(BlobId, u64)> {
     Ok((blob_id, data.len() as u64))
 }
 
-/// Enregistre un blob importé sous un chemin (via OBJECT_TABLE).
-/// Ouvre un fd si OPEN_FD.
+/// Registers an imported blob under a path (via OBJECT_TABLE).
+/// Opens an fd if OPEN_FD is set.
 fn register_import(blob_id: BlobId, _path: &[u8], flags: u32) -> ExofsResult<u32> {
     if flags & import_flags::OPEN_FD != 0 {
         let fd = super::object_fd::OBJECT_TABLE.open(blob_id, 0o644, 0, 0, 0)?;
@@ -165,7 +165,7 @@ pub fn sys_exofs_import_object(
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args = match unsafe { copy_struct_from_user::<ImportArgs>(args_ptr) } {
         Ok(a) => a,
         Err(_) => return EFAULT,
@@ -177,7 +177,7 @@ pub fn sys_exofs_import_object(
         return EFAULT;
     }
 
-    // FIX-SEC-T0.4 : import = écriture privilégiée → cap IMPORT sur l'objet racine FS.
+    // FIX-SEC-T0.4: import = privileged write -> IMPORT cap on the FS root object.
     let _ = cap_rights;
     if let Err(e) = super::captable::check_root(CapabilityType::ExoFsImportObject) {
         return e;
@@ -236,10 +236,10 @@ pub fn sys_exofs_import_object(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires
+// Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne vrai si le blob a déjà été importé (présent dans le cache).
+/// Returns true if the blob has already been imported (present in cache).
 pub fn already_imported(data: &[u8], raw: bool) -> bool {
     let bid = if raw {
         BlobId::from_bytes_blake3(data)
@@ -252,7 +252,7 @@ pub fn already_imported(data: &[u8], raw: bool) -> bool {
     BLOB_CACHE.get(&bid).is_some()
 }
 
-/// Importe plusieurs buffers d'un coup (batch).
+/// Imports multiple buffers at once (batch).
 /// OOM-02 / RECUR-01.
 pub fn batch_import(payloads: &[&[u8]], flags: u32) -> ExofsResult<Vec<BlobId>> {
     let mut ids: Vec<BlobId> = Vec::new();
@@ -271,7 +271,7 @@ pub fn batch_import(payloads: &[&[u8]], flags: u32) -> ExofsResult<Vec<BlobId>> 
     Ok(ids)
 }
 
-/// Extrait le BlobId qu'aurait un import sans l'exécuter (dry-run).
+/// Extracts the BlobId an import would produce without executing it (dry-run).
 pub fn import_dry_run(data: &[u8], raw: bool) -> ExofsResult<BlobId> {
     if raw {
         Ok(BlobId::from_bytes_blake3(data))
@@ -281,13 +281,13 @@ pub fn import_dry_run(data: &[u8], raw: bool) -> ExofsResult<BlobId> {
     }
 }
 
-/// Retourne la taille du payload si le buffer est un export valide.
+/// Returns the payload size if the buffer is a valid export.
 pub fn expected_payload_size(data: &[u8]) -> ExofsResult<u64> {
     let hdr = check_export_header(data)?;
     Ok(hdr.data_size)
 }
 
-/// Retourne la BlobId embarquée dans le header export.
+/// Returns the BlobId embedded in the export header.
 pub fn import_source_blob_id(data: &[u8]) -> ExofsResult<BlobId> {
     let hdr = check_export_header(data)?;
     Ok(BlobId(hdr.blob_id))
@@ -395,10 +395,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Import avec métadonnées (copie préservée)
+// Import with metadata (preserved copy)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Copie les métadonnées associées à un import si présentes (clé META).
+/// Copies metadata associated with an import if present (META key).
 /// OOM-02 / RECUR-01.
 pub fn import_with_meta(data: &[u8], flags: u32) -> ExofsResult<(BlobId, u64)> {
     let (bid, sz) = if flags & import_flags::RAW != 0 {
@@ -406,19 +406,19 @@ pub fn import_with_meta(data: &[u8], flags: u32) -> ExofsResult<(BlobId, u64)> {
     } else {
         import_from_export(data, flags)?
     };
-    // Détection d'un éventuel bloc de métadonnées suffixé (magic 0xEF05_4D45)
+    // Detect an optional appended metadata block (magic 0xEF05_4D45)
     if data.len() > EXPORT_HDR_SIZE + 8 {
         let tail = &data[data.len() - 4..];
         let meta_magic = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
         if meta_magic == 0xEF05_4D45 {
-            // Métadonnées présentes mais hors scope du présent import —
-            // on les ignore silencieusement.
+            // Metadata present but out of scope for this import —
+            // silently ignored.
         }
     }
     Ok((bid, sz))
 }
 
-/// Retourne le contenu actuellement stocké pour un BlobId (lecture post-import).
+/// Returns the content currently stored for a BlobId (post-import read).
 pub fn read_imported(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
     let data = BLOB_CACHE.get(blob_id).ok_or(ExofsError::BlobNotFound)?;
     let mut out: Vec<u8> = Vec::new();
@@ -432,7 +432,7 @@ pub fn read_imported(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Importe un buffer et vérifie immédiatement que le contenu est lisible.
+/// Imports a buffer and immediately verifies that the content is readable.
 pub fn import_and_verify(data: &[u8], flags: u32) -> ExofsResult<BlobId> {
     let (bid, _) = if flags & import_flags::RAW != 0 {
         import_raw(data, flags | import_flags::OVERWRITE)?
@@ -443,7 +443,7 @@ pub fn import_and_verify(data: &[u8], flags: u32) -> ExofsResult<BlobId> {
     Ok(bid)
 }
 
-/// Copie un blob déjà en cache sous un nouveau BlobId (re-hash avec sel).
+/// Copies a blob already in cache under a new BlobId (re-hash with salt).
 /// OOM-02 / RECUR-01.
 pub fn import_copy_with_salt(src: &BlobId, salt: &[u8]) -> ExofsResult<BlobId> {
     let data = BLOB_CACHE.get(src).ok_or(ExofsError::BlobNotFound)?;
@@ -468,12 +468,12 @@ pub fn import_copy_with_salt(src: &BlobId, salt: &[u8]) -> ExofsResult<BlobId> {
     Ok(new_bid)
 }
 
-/// Retourne les stats d'un blob importé (taille stockée).
+/// Returns the stats of an imported blob (stored size).
 pub fn import_stats(blob_id: &BlobId) -> Option<u64> {
     BLOB_CACHE.get(blob_id).map(|d| d.len() as u64)
 }
 
-/// Retourne vrai si deux imports produisent le même BlobId (idempotence).
+/// Returns true if two imports produce the same BlobId (idempotency).
 pub fn imports_are_equal(a: &[u8], b: &[u8], raw: bool) -> ExofsResult<bool> {
     let bid_a = import_dry_run(a, raw)?;
     let bid_b = import_dry_run(b, raw)?;
@@ -489,7 +489,7 @@ pub fn imports_are_equal(a: &[u8], b: &[u8], raw: bool) -> ExofsResult<bool> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

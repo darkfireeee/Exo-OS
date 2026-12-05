@@ -1,18 +1,18 @@
 // kernel/src/fs/exofs/storage/extent_writer.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Écriture d'extensions (extents) disque — ExoFS
+// Disk Extent Writing — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// ExtentWriter écrit un buffer de données dans un ou plusieurs blocs disque
-// contigus. Il gère l'alignement sur BLOCK_SIZE, le découpage en segments
-// si nécessaire et la vérification WRITE-02 après chaque écriture.
+// ExtentWriter writes a data buffer into one or more contiguous disk blocks.
+// It handles BLOCK_SIZE alignment, segment splitting when needed,
+// and WRITE-02 verification after each write.
 //
-// Règles ExoFS :
-// - WRITE-02 : bytes_written == expected après chaque write.
-// - ARITH-02 : checked_add pour tous les offsets.
-// - OOM-02   : try_reserve avant Vec::push.
+// ExoFS rules:
+// - WRITE-02 : bytes_written == expected after every write.
+// - ARITH-02 : checked_add for all offsets.
+// - OOM-02   : try_reserve before Vec::push.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::block_cache::BlockCache;
@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Extent — plage de blocs disque contigus
+// Extent — contiguous range of disk blocks
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -60,7 +60,7 @@ impl Extent {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WriteSegment — sous-partie d'une écriture découpée
+// WriteSegment — sub-part of a split write
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -98,7 +98,7 @@ impl ExtentWriter {
         }
     }
 
-    /// Écrit `data` à `offset`. WRITE-02 : vérifie le nombre d'octets écrits.
+    /// Writes `data` at `offset`. WRITE-02: verifies the number of bytes written.
     pub fn write(
         &self,
         offset: DiskOffset,
@@ -112,7 +112,7 @@ impl ExtentWriter {
         let expected = data.len() as u64;
         let n = write_fn(data, offset)?;
 
-        // WRITE-02 : vérification stricte.
+        // WRITE-02: strict check.
         if (n as u64) != expected {
             self.errors.fetch_add(1, Ordering::Relaxed);
             STORAGE_STATS.inc_io_error();
@@ -131,7 +131,7 @@ impl ExtentWriter {
         })
     }
 
-    /// Écrit `data` en découpant en segments de `BLOCK_SIZE`.
+    /// Writes `data` split into `BLOCK_SIZE` segments.
     pub fn write_blocks(
         &self,
         start_offset: DiskOffset,
@@ -182,7 +182,7 @@ impl ExtentWriter {
         })
     }
 
-    /// Écrit via le cache en mode dirty (write-back).
+    /// Writes via the cache in dirty (write-back) mode.
     pub fn write_cached(
         &self,
         offset: DiskOffset,
@@ -203,13 +203,13 @@ impl ExtentWriter {
         })
     }
 
-    /// Aligne un offset vers le bloc suivant.
+    /// Aligns an offset up to the next block.
     pub fn align_to_block(offset: u64) -> u64 {
         let align = BLOCK_SIZE as u64;
         offset.saturating_add(align - 1) / align * align
     }
 
-    /// Découpe `data` en segments alignés sur BLOCK_SIZE.
+    /// Splits `data` into BLOCK_SIZE-aligned segments.
     pub fn split_into_segments(
         start_offset: DiskOffset,
         data: &[u8],
@@ -231,7 +231,7 @@ impl ExtentWriter {
                 .try_reserve(blk)
                 .map_err(|_| ExofsError::NoMemory)?;
             seg_data.extend_from_slice(chunk);
-            // Padding au bloc complet avec zéros.
+            // Pad to full block with zeros.
             while seg_data.len() < blk {
                 seg_data.push(0u8);
             }
@@ -267,7 +267,7 @@ impl Default for ExtentWriter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExtentMap — table des extents alloués pour un objet
+// ExtentMap — table of allocated extents for an object
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct ExtentMap {
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn test_write_blocks_multi() {
         let w = ExtentWriter::new();
-        let buf = vec![0x42u8; 12288]; // 3 blocs
+        let buf = vec![0x42u8; 12288]; // 3 blocks
         let r = w
             .write_blocks(DiskOffset(0), &buf, &mock_write)
             .test_unwrap();
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn test_split_into_segments() {
-        let data = vec![1u8; 5000]; // > 1 bloc
+        let data = vec![1u8; 5000]; // > 1 block
         let segs = ExtentWriter::split_into_segments(DiskOffset(0), &data).test_unwrap();
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].data.len(), 4096);
@@ -376,7 +376,7 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MultiExtentWriter — écrit des données sur plusieurs extents discontinus
+// MultiExtentWriter — writes data across multiple discontiguous extents
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct MultiExtentWriteResult {
@@ -394,10 +394,10 @@ impl MultiExtentWriteResult {
 }
 
 impl ExtentWriter {
-    /// Écrit `data` sur une liste d'extents alloués (dispersé).
+    /// Writes `data` across a list of allocated extents (scattered).
     ///
-    /// `extents` = liste des extents disque déjà alloués, ordonnés.
-    /// `data` est découpé séquentiellement selon les tailles des extents.
+    /// `extents` = ordered list of already-allocated disk extents.
+    /// `data` is split sequentially according to the extent sizes.
     pub fn write_scattered(
         &self,
         extents: &[Extent],
@@ -457,7 +457,7 @@ impl ExtentWriter {
         })
     }
 
-    /// Écrit un bloc de zéros (zeroing d'un extent).
+    /// Writes a block of zeros (zeroing an extent).
     pub fn zero_extent(
         &self,
         extent: &Extent,
@@ -486,7 +486,7 @@ impl ExtentWriter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExtentWriterStats — snapshot des compteurs
+// ExtentWriterStats — counters snapshot
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Copy)]
@@ -507,7 +507,7 @@ impl ExtentWriter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

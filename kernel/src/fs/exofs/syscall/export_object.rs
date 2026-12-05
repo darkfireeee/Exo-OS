@@ -1,6 +1,6 @@
 //! export_object.rs — SYS_EXOFS_EXPORT_OBJECT (516)
 //!
-//! Exporte un blob ExoFS vers un buffer userspace avec en-tête versionné.
+//! Exports an ExoFS blob to a userspace buffer with a versioned header.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
@@ -14,7 +14,7 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const EXPORT_MAGIC: u32 = 0x45_58_4F_46; // "EXOF"
@@ -35,7 +35,7 @@ pub mod export_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structures
+// Structs
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -50,7 +50,7 @@ pub struct ExportArgs {
 
 const _: () = assert!(core::mem::size_of::<ExportArgs>() == 56);
 
-/// En-tête d'export (56 octets) précédant les données du blob.
+/// Export header (56 bytes) preceding the blob data.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExportHeader {
@@ -77,10 +77,10 @@ pub struct ExportResult {
 const _: () = assert!(core::mem::size_of::<ExportResult>() == 48);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// En-tête
+// Header
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Construit l'en-tête d'export en mémoire.
+/// Builds the export header in memory.
 fn build_header(
     blob_id: &BlobId,
     data_size: u64,
@@ -113,7 +113,7 @@ fn build_header(
     buf
 }
 
-/// Vérifie l'en-tête d'un buffer importé.
+/// Validates the header of an imported buffer.
 pub fn check_export_header(data: &[u8]) -> ExofsResult<ExportHeader> {
     if data.len() < EXPORT_HDR_SIZE {
         return Err(ExofsError::CorruptedStructure);
@@ -151,10 +151,10 @@ pub fn check_export_header(data: &[u8]) -> ExofsResult<ExportHeader> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fonction d'export principale
+// Main export function
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Exporte un blob identifié par son BlobId.
+/// Exports a blob identified by its BlobId.
 /// OOM-02 / RECUR-01.
 fn export_blob(blob_id: &BlobId, flags: u32) -> ExofsResult<Vec<u8>> {
     let data = BLOB_CACHE.get(blob_id).ok_or(ExofsError::BlobNotFound)?;
@@ -186,12 +186,12 @@ fn export_blob(blob_id: &BlobId, flags: u32) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Wrapper public de compatibilité pour les tests/imports inter-modules.
+/// Public compatibility wrapper for tests/inter-module imports.
 pub fn export_blob_pub(blob_id: &BlobId, flags: u32) -> ExofsResult<Vec<u8>> {
     export_blob(blob_id, flags)
 }
 
-/// Exporte un blob identifié par fd.
+/// Exports a blob identified by fd.
 fn export_by_fd(fd: u32, flags: u32) -> ExofsResult<Vec<u8>> {
     let bid = OBJECT_TABLE
         .lock()
@@ -215,7 +215,7 @@ pub fn sys_exofs_export_object(
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args = match unsafe { copy_struct_from_user::<ExportArgs>(args_ptr) } {
         Ok(a) => a,
         Err(_) => return EFAULT,
@@ -227,7 +227,7 @@ pub fn sys_exofs_export_object(
         return EFAULT;
     }
 
-    // FIX-SEC-T0.4 : faux verify_cap retiré ; export par chemin, gaté en TIER 1.
+    // FIX-SEC-T0.4: fake verify_cap removed; export by path, gated in TIER 1.
     let _ = cap_rights;
 
     let payload = if args.flags & export_flags::BY_FD != 0 {
@@ -272,21 +272,21 @@ pub fn sys_exofs_export_object(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires
+// Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne la taille totale (hdr + données) d'un export.
+/// Returns the total size (hdr + data) of an export.
 pub fn export_size(blob_id: &BlobId) -> ExofsResult<u64> {
     let data = BLOB_CACHE.get(blob_id).ok_or(ExofsError::BlobNotFound)?;
     Ok((EXPORT_HDR_SIZE as u64).saturating_add(data.len() as u64))
 }
 
-/// Retourne vrai si le buffer commence par l'en-tête export valide.
+/// Returns true if the buffer starts with a valid export header.
 pub fn is_valid_export(data: &[u8]) -> bool {
     check_export_header(data).is_ok()
 }
 
-/// Extrait les données brutes du blob depuis un export.
+/// Extracts the raw blob data from an export.
 pub fn extract_payload(export_data: &[u8]) -> ExofsResult<&[u8]> {
     let hdr = check_export_header(export_data)?;
     let end = EXPORT_HDR_SIZE.saturating_add(hdr.data_size as usize);
@@ -296,7 +296,7 @@ pub fn extract_payload(export_data: &[u8]) -> ExofsResult<&[u8]> {
     Ok(&export_data[EXPORT_HDR_SIZE..end])
 }
 
-/// Exporte et stocke immédiatement dans un second blob (copie).
+/// Exports and immediately stores into a second blob (copy).
 /// OOM-02 / RECUR-01.
 pub fn export_to_blob(src: &BlobId, dst: &BlobId) -> ExofsResult<u64> {
     let payload = export_blob(src, 0)?;
@@ -307,13 +307,13 @@ pub fn export_to_blob(src: &BlobId, dst: &BlobId) -> ExofsResult<u64> {
     Ok(sz)
 }
 
-/// Retourne le BlobId embarqué dans un en-tête d'export.
+/// Returns the BlobId embedded in an export header.
 pub fn export_embedded_blob_id(data: &[u8]) -> ExofsResult<BlobId> {
     let hdr = check_export_header(data)?;
     Ok(BlobId(hdr.blob_id))
 }
 
-/// Retourne l'epoch embarquée dans un en-tête d'export.
+/// Returns the epoch embedded in an export header.
 pub fn export_embedded_epoch(data: &[u8]) -> ExofsResult<u64> {
     let hdr = check_export_header(data)?;
     Ok(hdr.epoch_id)
@@ -419,10 +419,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Export par lot (batch)
+// Batch export
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'un export de lot.
+/// Result of a batch export.
 #[derive(Clone, Debug, Default)]
 pub struct BatchExportResult {
     pub exported: usize,
@@ -430,7 +430,7 @@ pub struct BatchExportResult {
     pub total_bytes: u64,
 }
 
-/// Exporte une liste de blobs, accumule les buffers exportés.
+/// Exports a list of blobs, accumulating the exported buffers.
 /// OOM-02 / RECUR-01.
 pub fn batch_export(
     ids: &[[u8; 32]],
@@ -458,8 +458,8 @@ pub fn batch_export(
     Ok((bufs, res))
 }
 
-/// Concatène plusieurs exports en un seul flux (chacun précédé de sa taille u64 LE).
-/// OOM-02 / RECUR-01 ; format : count(4) + [len(8) + data]*count
+/// Concatenates multiple exports into a single stream (each prefixed with its u64 LE size).
+/// OOM-02 / RECUR-01; format: count(4) + [len(8) + data]*count
 pub fn concat_exports(bufs: &[Vec<u8>]) -> ExofsResult<Vec<u8>> {
     let n = bufs.len().min(0xFF_FF);
     let mut total = 4usize;
@@ -494,7 +494,7 @@ pub fn concat_exports(bufs: &[Vec<u8>]) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Extrait la liste des exports depuis un flux concaténé.
+/// Extracts the list of exports from a concatenated stream.
 /// RECUR-01 / OOM-02.
 pub fn split_concat_exports(data: &[u8]) -> ExofsResult<Vec<Vec<u8>>> {
     if data.len() < 4 {
@@ -537,19 +537,19 @@ pub fn split_concat_exports(data: &[u8]) -> ExofsResult<Vec<Vec<u8>>> {
     Ok(out)
 }
 
-/// Calcule le hash Blake3 des données exportées (sans header).
+/// Computes the Blake3 hash of the exported data (without header).
 pub fn export_content_hash(data: &[u8]) -> ExofsResult<BlobId> {
     let payload = extract_payload(data)?;
     Ok(BlobId::from_bytes_blake3(payload))
 }
 
-/// Vérifie que le payload exporté matche le BlobId embarqué dans l'header.
+/// Verifies that the exported payload matches the BlobId embedded in the header.
 pub fn verify_export_integrity(data: &[u8]) -> ExofsResult<bool> {
     let hdr = check_export_header(data)?;
     let payload = extract_payload(data)?;
     let computed = BlobId::from_bytes_blake3(payload);
     let embedded = BlobId(hdr.blob_id);
-    // Comparaison constante-time via XOR
+    // Constant-time comparison via XOR
     let a = computed.as_bytes();
     let b = embedded.as_bytes();
     let mut diff = 0u8;
@@ -562,7 +562,7 @@ pub fn verify_export_integrity(data: &[u8]) -> ExofsResult<bool> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -598,8 +598,8 @@ mod tests_batch {
         let content = b"ExoFS integrity check";
         BLOB_CACHE.insert(bid, content.to_vec()).ok();
         let exported = super::export_blob(&bid, 0).test_unwrap();
-        // La vérification peut ne pas matcher le BlobId car le BlobId de l'en-tête
-        // est celui du blob source, pas le hash du payload — comportement attendu.
+        // Verification may not match the BlobId because the header BlobId
+        // is that of the source blob, not the payload hash — expected behavior.
         let _ = verify_export_integrity(&exported);
     }
 

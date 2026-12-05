@@ -1,21 +1,21 @@
 // kernel/src/fs/exofs/storage/io_batch.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Traitement d'I/O en lot — ExoFS
+// Batch I/O Processing — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// IoBatch regroupe plusieurs opérations de lecture/écriture afin de les
-// soumettre au pilote de stockage en un seul passage. Il optimise le chemin
-// critique en :
-//   1. Fusionnant les opérations contiguës (coalescing).
-//   2. Triant les opérations par ordre d'offset croissant (élévateur).
-//   3. Respectant une taille maximale de lot (MAX_BATCH_OPS).
+// IoBatch groups multiple read/write operations to submit them
+// to the storage driver in a single pass. It optimizes the critical
+// path by:
+//   1. Merging contiguous operations (coalescing).
+//   2. Sorting operations by ascending offset (elevator).
+//   3. Enforcing a maximum batch size (MAX_BATCH_OPS).
 //
-// Règles ExoFS appliquées :
-// - OOM-02   : try_reserve avant toute insertion.
-// - ARITH-02 : checked_add pour tous les offsets.
-// - WRITE-02 : bytes_written vérifié après chaque écriture.
+// ExoFS rules applied:
+// - OOM-02   : try_reserve before every insertion.
+// - ARITH-02 : checked_add for all offsets.
+// - WRITE-02 : bytes_written verified after each write.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::layout::BLOCK_SIZE;
@@ -24,41 +24,41 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Nombre maximum d'opérations par lot.
+/// Maximum number of operations per batch.
 pub const MAX_BATCH_OPS: usize = 256;
 
-/// Taille maximale d'un segment coalescé (4 MB).
+/// Maximum size of a coalesced segment (4 MB).
 pub const MAX_COALESCE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Offsets contiguës fusionnées si l'écart est ≤ ce seuil (en octets).
+/// Contiguous offsets merged if gap is <= this threshold (in bytes).
 pub const COALESCE_GAP_THRESHOLD: u64 = BLOCK_SIZE as u64;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // IoOpKind
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Type d'une opération d'I/O.
+/// Type of an I/O operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IoOpKind {
-    /// Lecture : (`offset`, `len`) → remplir le buffer fourni à la soumission.
+    /// Read: (`offset`, `len`) -> fill the buffer provided at submission.
     Read { len: u64 },
-    /// Écriture : (`offset`, `data`) → écrire les octets sur le disque.
+    /// Write: (`offset`, `data`) -> write the bytes to disk.
     Write { data: Vec<u8> },
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// IoOp — une opération d'I/O élémentaire
+// IoOp — an elementary I/O operation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Opération d'I/O élémentaire.
+/// Elementary I/O operation.
 #[derive(Clone, Debug)]
 pub struct IoOp {
     pub offset: DiskOffset,
     pub kind: IoOpKind,
-    /// Priorité (plus petit numero = plus haute priorité).
+    /// Priority (lower number = higher priority).
     pub prio: u8,
 }
 
@@ -106,10 +106,10 @@ impl IoOp {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// IoOpResult — résultat d'une opération soumise
+// IoOpResult — result of a submitted operation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'une opération soumise dans un lot.
+/// Result of an operation submitted in a batch.
 #[derive(Debug)]
 pub struct IoOpResult {
     pub offset: DiskOffset,
@@ -168,10 +168,10 @@ impl BatchStats {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// IoBatch — lot d'opérations d'I/O
+// IoBatch — batch of I/O operations
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lot d'opérations d'I/O à soumettre en une fois.
+/// Batch of I/O operations to submit at once.
 pub struct IoBatch {
     ops: Vec<IoOp>,
     submitted: bool,
@@ -180,7 +180,7 @@ pub struct IoBatch {
 }
 
 impl IoBatch {
-    // ── Constructeurs ─────────────────────────────────────────────────────────
+    // ── Constructors ──────────────────────────────────────────────────────────
 
     pub fn new() -> Self {
         Self {
@@ -203,20 +203,20 @@ impl IoBatch {
         })
     }
 
-    /// Désactive la coalescence.
+    /// Disables coalescing.
     pub fn no_coalesce(mut self) -> Self {
         self.coalesce = false;
         self
     }
-    /// Désactive le tri par offsets.
+    /// Disables offset sorting.
     pub fn no_sort(mut self) -> Self {
         self.sort_offsets = false;
         self
     }
 
-    // ── Ajouter des opérations ────────────────────────────────────────────────
+    // ── Add operations ────────────────────────────────────────────────────────
 
-    /// Ajoute une opération de lecture.
+    /// Adds a read operation.
     pub fn add_read(&mut self, offset: DiskOffset, len: u64) -> ExofsResult<()> {
         if self.submitted {
             return Err(ExofsError::InvalidState);
@@ -229,7 +229,7 @@ impl IoBatch {
         Ok(())
     }
 
-    /// Ajoute une opération d'écriture.
+    /// Adds a write operation.
     pub fn add_write(&mut self, offset: DiskOffset, data: Vec<u8>) -> ExofsResult<()> {
         if self.submitted {
             return Err(ExofsError::InvalidState);
@@ -242,7 +242,7 @@ impl IoBatch {
         Ok(())
     }
 
-    /// Ajoute une opération avec priorité explicite.
+    /// Adds an operation with explicit priority.
     pub fn add_op(&mut self, op: IoOp) -> ExofsResult<()> {
         if self.submitted {
             return Err(ExofsError::InvalidState);
@@ -255,15 +255,15 @@ impl IoBatch {
         Ok(())
     }
 
-    // ── Optimisations internes ─────────────────────────────────────────────
+    // ── Internal optimizations ────────────────────────────────────────────────
 
-    /// Trie les opérations par offset croissant (algorithme d'élévateur).
+    /// Sorts operations by ascending offset (elevator algorithm).
     fn sort_by_offset(&mut self) {
         self.ops.sort_by_key(|op| op.offset.0);
     }
 
-    /// Fusionne les écritures contiguës dans un seul vecteur de bytes.
-    /// Retourne le nombre de fusions effectuées.
+    /// Merges contiguous writes into a single byte vector.
+    /// Returns the number of merges performed.
     fn coalesce_writes(&mut self) -> u64 {
         if self.ops.len() < 2 {
             return 0;
@@ -277,7 +277,7 @@ impl IoBatch {
         while i < self.ops.len() {
             let op = &self.ops[i];
 
-            // Seulement pour les écritures.
+            // Only for writes.
             if !op.is_write() {
                 result.try_reserve(1).unwrap_or(());
                 result.push(self.ops[i].clone());
@@ -285,7 +285,7 @@ impl IoBatch {
                 continue;
             }
 
-            // Cherche à fusionner avec les écritures suivantes contiguës.
+            // Try to merge with subsequent contiguous writes.
             let mut combined_data: Vec<u8> = Vec::new();
             let start_offset = op.offset;
 
@@ -316,7 +316,7 @@ impl IoBatch {
                     break;
                 }
 
-                // Combler le trou avec des zéros si nécessaire.
+                // Fill the gap with zeros if needed.
                 let pad = (next.offset.0.saturating_sub(expected_offset)) as usize;
                 if pad > 0 {
                     combined_data.try_reserve(pad).unwrap_or(());
@@ -342,9 +342,9 @@ impl IoBatch {
         merged
     }
 
-    // ── Soumission ─────────────────────────────────────────────────────────
+    // ── Submission ────────────────────────────────────────────────────────────
 
-    /// Soumet le lot d'opérations et retourne les résultats.
+    /// Submits the batch of operations and returns the results.
     ///
     /// `write_fn` : `(data: &[u8], offset: DiskOffset) -> ExofsResult<usize>`
     /// `read_fn`  : `(offset: DiskOffset, buf: &mut [u8]) -> ExofsResult<usize>`
@@ -361,7 +361,7 @@ impl IoBatch {
             return Ok(IoBatchReport::empty());
         }
 
-        // Optimisations pre-soumission.
+        // Pre-submission optimizations.
         if self.sort_offsets {
             self.sort_by_offset();
         }
@@ -391,7 +391,7 @@ impl IoBatch {
                     let expected = data.len() as u64;
                     match write_fn(data, op.offset) {
                         Ok(n) => {
-                            // WRITE-02 : vérifier bytes_written.
+                            // WRITE-02: verify bytes_written.
                             if (n as u64) != expected {
                                 let e = ExofsError::ShortWrite;
                                 results.push(IoOpResult::err(op.offset, e));
@@ -446,7 +446,7 @@ impl IoBatch {
         Ok(IoBatchReport { results, stats })
     }
 
-    // ── Utilitaires ───────────────────────────────────────────────────────────
+    // ── Utilities ─────────────────────────────────────────────────────────────
 
     pub fn len(&self) -> usize {
         self.ops.len()
@@ -501,7 +501,7 @@ impl Default for IoBatch {
 // IoBatchReport
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Rapport de soumission d'un lot d'I/O.
+/// Submission report for an I/O batch.
 pub struct IoBatchReport {
     pub results: Vec<IoOpResult>,
     pub stats: BatchStats,
@@ -529,10 +529,10 @@ impl IoBatchReport {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// IoBatchQueue — file de lots à traiter séquentiellement
+// IoBatchQueue — queue of batches to process sequentially
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// File de lots d'I/O à soumettre en séquence.
+/// Queue of I/O batches to submit sequentially.
 pub struct IoBatchQueue {
     pending: Vec<IoBatch>,
     global: BatchStats,
@@ -564,7 +564,7 @@ impl IoBatchQueue {
         Ok(())
     }
 
-    /// Soumet tous les lots en attente.
+    /// Submits all pending batches.
     pub fn flush(
         &mut self,
         write_fn: &dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
@@ -642,7 +642,7 @@ mod tests {
         b.add_write(DiskOffset(4096), vec![0xBBu8; 4096])
             .test_unwrap();
         b.coalesce_writes();
-        // Après coalescence, une seule op.
+        // After coalescing, a single op.
         assert_eq!(b.ops.len(), 1);
         assert_eq!(b.ops[0].byte_count(), 8192);
     }

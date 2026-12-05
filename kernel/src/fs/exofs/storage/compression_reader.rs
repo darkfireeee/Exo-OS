@@ -1,17 +1,17 @@
 // kernel/src/fs/exofs/storage/compression_reader.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Décompression des données — ExoFS
+// Data Decompression — ExoFS
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// DecompressReader lit un bloc compressé (format CompressedBlockHeader +
-// payload), vérifie le magic (HDR-03) et décompresse selon l'algorithme.
+// DecompressReader reads a compressed block (CompressedBlockHeader +
+// payload format), verifies the magic (HDR-03), and decompresses according to the algorithm.
 //
-// Règles :
-// - HDR-03   : magic vérifié AVANT décompression.
-// - ARITH-02 : checked_add pour tous les offsets.
-// - OOM-02   : try_reserve avant toute allocation.
+// Rules:
+// - HDR-03   : magic verified BEFORE decompression.
+// - ARITH-02 : checked_add for all offsets.
+// - OOM-02   : try_reserve before every allocation.
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::storage::compression_choice::CompressionType;
@@ -35,19 +35,19 @@ pub struct DecompressResult {
 // DecompressReader
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Décompresse un bloc depuis le format ExoFS.
+/// Decompresses a block from the ExoFS format.
 pub struct DecompressReader;
 
 impl DecompressReader {
-    /// Décompresse un bloc trame `[Header (16B)] || [compressed payload]`.
+    /// Decompresses a framed block `[Header (16B)] || [compressed payload]`.
     ///
-    /// HDR-03 : le magic est vérifié avant toute décompression.
+    /// HDR-03: magic is verified before any decompression.
     pub fn decompress(framed: &[u8]) -> ExofsResult<DecompressResult> {
         if framed.len() < COMPRESS_HEADER_SIZE {
             return Err(ExofsError::InvalidSize);
         }
 
-        // HDR-03 : vérification du magic en premier.
+        // HDR-03: verify magic first.
         let magic = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]);
         if magic != COMPRESSED_BLOCK_MAGIC {
             return Err(ExofsError::BadMagic);
@@ -95,8 +95,8 @@ impl DecompressReader {
         })
     }
 
-    /// Lit uniquement l'en-tête sans décompresser.
-    /// HDR-03 : magic validé.
+    /// Reads only the header without decompressing.
+    /// HDR-03: magic validated.
     pub fn read_header(framed: &[u8]) -> ExofsResult<CompressedBlockHeader> {
         if framed.len() < COMPRESS_HEADER_SIZE {
             return Err(ExofsError::InvalidSize);
@@ -108,7 +108,7 @@ impl DecompressReader {
         CompressedBlockHeader::from_bytes(&framed[..COMPRESS_HEADER_SIZE])
     }
 
-    /// Taille totale du bloc trame (header + payload compressé).
+    /// Total size of the framed block (header + compressed payload).
     pub fn framed_size(framed: &[u8]) -> ExofsResult<usize> {
         let hdr = Self::read_header(framed)?;
         COMPRESS_HEADER_SIZE
@@ -116,21 +116,21 @@ impl DecompressReader {
             .ok_or(ExofsError::Overflow)
     }
 
-    /// Taille des données originales (sans décompresser).
+    /// Original data size (without decompressing).
     pub fn original_size(framed: &[u8]) -> ExofsResult<u32> {
         let hdr = Self::read_header(framed)?;
         Ok(hdr.original_size)
     }
 
-    /// Algorithme utilisé (sans décompresser).
+    /// Algorithm used (without decompressing).
     pub fn algorithm(framed: &[u8]) -> ExofsResult<CompressionType> {
         let hdr = Self::read_header(framed)?;
         CompressionType::from_u8(hdr.algo)
     }
 
-    /// Décompresse un buffer brut (sans en-tête trame) avec algorithme et taille connus.
+    /// Decompresses a raw buffer (without frame header) with known algorithm and size.
     ///
-    /// Utilisé quand le header a déjà été parsé séparément (ex : BlobReader).
+    /// Used when the header has already been parsed separately (e.g., BlobReader).
     pub fn decompress_raw(
         payload: &[u8],
         algo: CompressionType,
@@ -151,7 +151,7 @@ impl DecompressReader {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// LZ4 décompression — format block literals
+// LZ4 decompression — block literals format
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
@@ -161,7 +161,7 @@ fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
 
     let mut ip = 0usize;
 
-    // On s'arrête avant les 4 derniers octets (end mark).
+    // Stop before the last 4 bytes (end mark).
     while ip < input.len().saturating_sub(4) {
         if ip >= input.len() {
             break;
@@ -170,7 +170,7 @@ fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
         ip += 1;
         let mut llen: usize = (token >> 4) as usize;
 
-        // Extension de la longueur des literals.
+        // Literal length extension.
         if llen == 15 {
             loop {
                 if ip >= input.len() {
@@ -185,9 +185,9 @@ fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
             }
         }
 
-        // Copier les literals.
+        // Copy literals.
         if ip.checked_add(llen).ok_or(ExofsError::Overflow)? > input.len().saturating_sub(4) {
-            // Dernier bloc — literals jusqu'à la fin (hors end mark).
+            // Last block — literals up to the end (excluding end mark).
             let available = input.len().saturating_sub(4).saturating_sub(ip);
             let llen = llen.min(available);
             out.try_reserve(llen).map_err(|_| ExofsError::NoMemory)?;
@@ -203,14 +203,14 @@ fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
             break;
         }
 
-        // Offset de match (2 octets LE).
+        // Match offset (2 bytes LE).
         if ip + 2 > input.len() {
             return Err(ExofsError::DecompressError);
         }
         let _offset = u16::from_le_bytes([input[ip], input[ip + 1]]) as usize;
         ip += 2;
 
-        // Longueur de match.
+        // Match length.
         let mut mlen: usize = (token & 0x0F) as usize + 4;
         if (token & 0x0F) == 15 {
             loop {
@@ -226,7 +226,7 @@ fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
             }
         }
 
-        // Copier le match depuis out[] (position out.len() - offset).
+        // Copy match from out[] (position out.len() - offset).
         let match_start = if _offset > out.len() {
             return Err(ExofsError::DecompressError);
         } else {
@@ -235,7 +235,7 @@ fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
         out.try_reserve(mlen).map_err(|_| ExofsError::NoMemory)?;
         for i in 0..mlen {
             let src_idx = match_start.checked_add(i).ok_or(ExofsError::Overflow)?;
-            // Tolérance overlap : accès séquentiel.
+            // Overlap tolerance: sequential access.
             if src_idx >= out.len() {
                 return Err(ExofsError::DecompressError);
             }
@@ -248,7 +248,7 @@ fn lz4_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Zstd décompression — raw block (format minimal produit par compression_writer)
+// Zstd decompression — raw block (minimal format produced by compression_writer)
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn zstd_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
@@ -283,7 +283,7 @@ fn zstd_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
         return Err(ExofsError::InvalidSize);
     }
 
-    // Block header (3 octets little-endian).
+    // Block header (3 bytes little-endian).
     let bh_raw = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], 0u8]);
     pos = pos.checked_add(3).ok_or(ExofsError::Overflow)?;
 
@@ -300,7 +300,7 @@ fn zstd_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
 
     match block_type {
         1 => {
-            // Raw_Block : copie directe.
+            // Raw_Block: direct copy.
             let mut out: Vec<u8> = Vec::new();
             out.try_reserve(block_data.len())
                 .map_err(|_| ExofsError::NoMemory)?;
@@ -308,7 +308,7 @@ fn zstd_decompress(input: &[u8], expected_size: usize) -> ExofsResult<Vec<u8>> {
             Ok(out)
         }
         2 => {
-            // RLE_Block : répète un seul octet `block_size` fois (original_size fois).
+            // RLE_Block: repeats a single byte `block_size` times (original_size times).
             if block_data.is_empty() {
                 return Err(ExofsError::DecompressError);
             }
@@ -343,7 +343,7 @@ mod tests {
         if let Ok(result) = r {
             result.data == data
         } else {
-            true // Si compression a gardé None, le décompresseur doit réussir quand même
+            true // If compression kept None, the decompressor must still succeed
         }
     }
 
@@ -387,7 +387,7 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BatchDecompressReader — décompresse un lot de blocs
+// BatchDecompressReader — decompresses a batch of blocks
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct BatchDecompressItem {
@@ -480,21 +480,21 @@ impl DecompressStats {
 pub static DECOMPRESS_STATS: DecompressStats = DecompressStats::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers rapides
+// Fast helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie uniquement que le magic et la taille sont cohérents (sans décompresser).
+/// Checks only that the magic and size are consistent (without decompressing).
 pub fn validate_frame_header(framed: &[u8]) -> bool {
     DecompressReader::read_header(framed).is_ok()
 }
 
-/// Retourne l'espace nécessaire pour la décompression complète.
+/// Returns the space required for full decompression.
 pub fn required_output_capacity(framed: &[u8]) -> ExofsResult<usize> {
     let sz = DecompressReader::original_size(framed)? as usize;
     Ok(sz)
 }
 
-/// Décompresse et enregistre les stats globales.
+/// Decompresses and updates global stats.
 pub fn decompress_with_stats(framed: &[u8]) -> ExofsResult<Vec<u8>> {
     match DecompressReader::decompress(framed) {
         Ok(r) => {

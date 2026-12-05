@@ -275,7 +275,7 @@ impl Sub for Rights {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Affichage
+// Display
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl fmt::Debug for Rights {
@@ -311,7 +311,7 @@ impl fmt::Debug for Rights {
         bit("DEV_MMIO", 1 << 13)?;
         bit("DEV_DMA", 1 << 14)?;
         bit("DEV_IRQ", 1 << 15)?;
-        // Bits inconnus
+        // Unknown bits
         let unknown = self.0 & !0x0000_FFFF;
         if unknown != 0 {
             if !first {

@@ -1,7 +1,7 @@
 //! get_content_hash.rs — SYS_EXOFS_GET_CONTENT_HASH (508)
 //!
-//! Calcul et vérification du hash Blake3 du contenu d'un objet ExoFS.
-//! RÈGLE 9/10/RECUR-01/OOM-02/ARITH-02.
+//! Computes and verifies the Blake3 hash of an ExoFS object's content.
+//! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
 use super::validation::{exofs_err_to_errno, write_user_struct, EFAULT, EINVAL};
@@ -11,12 +11,12 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille d'un hash Blake3 en octets.
+/// Size of a Blake3 hash in bytes.
 pub const HASH_SIZE: usize = 32;
-/// Chunk de traitement pour le hashage incrémental (1 MiB).
+/// Processing chunk size for incremental hashing (1 MiB).
 pub const HASH_CHUNK: usize = 1024 * 1024;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -31,17 +31,17 @@ pub mod hash_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structure de résultat
+// Result struct
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ContentHashResult {
-    /// Hash Blake3 du contenu (32 octets).
+    /// Blake3 hash of the content (32 bytes).
     pub hash: [u8; 32],
-    /// Taille totale hashée.
+    /// Total hashed size.
     pub bytes_hashed: u64,
-    /// 1 si la vérification a réussi (mode VERIFY).
+    /// 1 if verification succeeded (VERIFY mode).
     pub verified: u32,
     pub _pad: u32,
 }
@@ -49,20 +49,20 @@ pub struct ContentHashResult {
 const _: () = assert!(core::mem::size_of::<ContentHashResult>() == 48);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Blake3 minimal — implémentation embarquée sans dépendance externe.
+// Minimal Blake3 — embedded implementation without external dependencies.
 //
-// ExoFS utilise BlobId::from_bytes_blake3() qui wrap le hash du noyau.
-// Pour le contenu, on ré-utilise la même primitive sur le contenu brut.
+// ExoFS uses BlobId::from_bytes_blake3() which wraps the kernel hash.
+// For content, the same primitive is reused on the raw content.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Calcule le hash Blake3 d'un slice de données en une seule passe.
+/// Computes the Blake3 hash of a data slice in a single pass.
 pub fn hash_data(data: &[u8]) -> [u8; HASH_SIZE] {
     let bid = BlobId::from_bytes_blake3(data);
     *bid.as_bytes()
 }
 
-/// Calcule le hash sur un sous-intervalle [offset, offset+count).
-/// ARITH-02 : saturating_add, min.
+/// Computes the hash over a sub-range [offset, offset+count).
+/// ARITH-02: saturating_add, min.
 pub fn hash_range(data: &[u8], offset: usize, count: usize) -> ExofsResult<[u8; HASH_SIZE]> {
     let end = offset.saturating_add(count).min(data.len());
     if offset > data.len() {
@@ -71,7 +71,7 @@ pub fn hash_range(data: &[u8], offset: usize, count: usize) -> ExofsResult<[u8; 
     Ok(hash_data(&data[offset..end]))
 }
 
-/// Vérifie que le contenu correspond au hash attendu.
+/// Verifies that the content matches the expected hash.
 pub fn verify_hash(data: &[u8], expected: &[u8; HASH_SIZE]) -> bool {
     let got = hash_data(data);
     let mut eq = true;
@@ -87,7 +87,7 @@ pub fn verify_hash(data: &[u8], expected: &[u8; HASH_SIZE]) -> bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Opérations principales
+// Main operations
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn hash_blob(blob_id: BlobId, _flags: u32) -> ExofsResult<ContentHashResult> {
@@ -112,17 +112,17 @@ fn hash_by_blob_id(blob_id: BlobId, flags: u32) -> ExofsResult<ContentHashResult
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Vérification de hash
+// Hash verification
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Vérifie le contenu du fd contre un hash attendu fourni en userspace.
+/// Verifies the fd's content against an expected hash provided from userspace.
 fn verify_fd_hash(fd: u32, expected_ptr: u64) -> ExofsResult<ContentHashResult> {
     let entry = OBJECT_TABLE.get(fd)?;
     let data = BLOB_CACHE
         .get(&entry.blob_id)
         .ok_or(ExofsError::BlobNotFound)?;
     let mut expected = [0u8; HASH_SIZE];
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     unsafe {
         let src = expected_ptr as *const u8;
         let mut i = 0usize;
@@ -145,7 +145,7 @@ fn verify_fd_hash(fd: u32, expected_ptr: u64) -> ExofsResult<ContentHashResult> 
 // Handler SYS_EXOFS_GET_CONTENT_HASH (508)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_get_content_hash(fd, out_hash_ptr, expected_ptr, flags, _, _) → 0 ou errno`
+/// `exofs_get_content_hash(fd, out_hash_ptr, expected_ptr, flags, _, _) -> 0 or errno`
 pub fn sys_exofs_get_content_hash(
     fd: u64,
     out_hash_ptr: u64,
@@ -162,7 +162,7 @@ pub fn sys_exofs_get_content_hash(
         return EINVAL;
     }
 
-    // FIX-SEC-T0.4 : faux verify_cap retiré ; query par chemin, gatée en TIER 1.
+    // FIX-SEC-T0.4: fake verify_cap removed; query by path, gated in TIER 1.
     let _ = cap_rights;
 
     let result = if f & hash_flags::VERIFY != 0 && expected_ptr != 0 {
@@ -184,10 +184,10 @@ pub fn sys_exofs_get_content_hash(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers publics
+// Public helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compare deux hashes (constant-time-like, while loop).
+/// Compares two hashes (constant-time-like, while loop).
 pub fn hashes_equal(a: &[u8; HASH_SIZE], b: &[u8; HASH_SIZE]) -> bool {
     let mut i = 0usize;
     let mut eq = true;
@@ -200,8 +200,8 @@ pub fn hashes_equal(a: &[u8; HASH_SIZE], b: &[u8; HASH_SIZE]) -> bool {
     eq
 }
 
-/// Encode un hash en hexadécimal (pour debug/log).
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Encodes a hash into hexadecimal (for debug/log).
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn hash_to_hex(hash: &[u8; HASH_SIZE]) -> ExofsResult<Vec<u8>> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf: Vec<u8> = Vec::new();
@@ -217,7 +217,7 @@ pub fn hash_to_hex(hash: &[u8; HASH_SIZE]) -> ExofsResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// Décode un hash depuis sa représentation hexadécimale (64 caractères).
+/// Decodes a hash from its hexadecimal representation (64 characters).
 pub fn hash_from_hex(hex: &[u8]) -> ExofsResult<[u8; HASH_SIZE]> {
     if hex.len() != HASH_SIZE * 2 {
         return Err(ExofsError::InvalidArgument);
@@ -242,14 +242,14 @@ fn hex_char(c: u8) -> ExofsResult<u8> {
     }
 }
 
-/// Hash d'un chemin (pour le comparer à un BlobId).
+/// Hash of a path (to compare against a BlobId).
 pub fn path_hash(path: &[u8]) -> [u8; HASH_SIZE] {
     *BlobId::from_bytes_blake3(path).as_bytes()
 }
 
-/// Calcul du hash incrémental pour les gros contenus (chunks de 1 MiB).
-/// Retourne le hash du hash de chaque chunk combiné.
-/// RECUR-01 : while. OOM-02 : try_reserve.
+/// Incremental hash computation for large contents (1 MiB chunks).
+/// Returns the hash of the combined chunk hashes.
+/// RECUR-01: while. OOM-02: try_reserve.
 pub fn hash_incremental(data: &[u8]) -> ExofsResult<[u8; HASH_SIZE]> {
     if data.len() <= HASH_CHUNK {
         return Ok(hash_data(data));
@@ -393,11 +393,11 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaires avancés : chaîne de hashes, arbre de Merkle minimaliste
+// Advanced utilities: hash chain, minimalist Merkle tree
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Combine deux hashes en les concaténant et en hashant le résultat.
-/// Utilisé pour construire un arbre de Merkle.
+/// Combines two hashes by concatenating them and hashing the result.
+/// Used to build a Merkle tree.
 pub fn combine_hashes(left: &[u8; HASH_SIZE], right: &[u8; HASH_SIZE]) -> [u8; HASH_SIZE] {
     let mut combined = [0u8; HASH_SIZE * 2];
     let mut i = 0usize;
@@ -413,8 +413,8 @@ pub fn combine_hashes(left: &[u8; HASH_SIZE], right: &[u8; HASH_SIZE]) -> [u8; H
     hash_data(&combined)
 }
 
-/// Calcule la racine d'un arbre de Merkle sur une liste de hashes feuilles.
-/// RECUR-01 : while. OOM-02 : try_reserve.
+/// Computes the root of a Merkle tree over a list of leaf hashes.
+/// RECUR-01: while. OOM-02: try_reserve.
 pub fn merkle_root(leaves: &[[u8; HASH_SIZE]]) -> ExofsResult<[u8; HASH_SIZE]> {
     if leaves.is_empty() {
         return Ok([0u8; HASH_SIZE]);
@@ -453,8 +453,8 @@ pub fn merkle_root(leaves: &[[u8; HASH_SIZE]]) -> ExofsResult<[u8; HASH_SIZE]> {
     Ok(current[0])
 }
 
-/// Découpe les données en chunks et retourne les hashes de chaque chunk.
-/// OOM-02 : try_reserve. RECUR-01 : while.
+/// Splits data into chunks and returns the hashes of each chunk.
+/// OOM-02: try_reserve. RECUR-01: while.
 pub fn chunk_hashes(data: &[u8], chunk_size: usize) -> ExofsResult<Vec<[u8; HASH_SIZE]>> {
     if chunk_size == 0 {
         return Err(ExofsError::InvalidArgument);
@@ -476,7 +476,7 @@ pub fn chunk_hashes(data: &[u8], chunk_size: usize) -> ExofsResult<Vec<[u8; HASH
     Ok(out)
 }
 
-/// Retourne l'empreinte Merkle du contenu d'un blob.
+/// Returns the Merkle fingerprint of a blob's content.
 pub fn blob_merkle_root(blob_id: BlobId) -> ExofsResult<[u8; HASH_SIZE]> {
     let data = BLOB_CACHE.get(&blob_id).ok_or(ExofsError::BlobNotFound)?;
     let chunks = chunk_hashes(&data, HASH_CHUNK)?;

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — logical_object.rs
-// LogicalObject : représentation RAM d'un objet ExoFS.
-// Règles :
-//   ONDISK-01 : LogicalObjectDisk → #[repr(C, packed)], types plain
-//   REFCNT-01 : compare_exchange + panic sur underflow
-//   ARITH-02  : checked_add / saturating_* partout
-//   HDR-03    : verify() AVANT tout accès au payload
+// LogicalObject: in-RAM representation of an ExoFS object.
+// Rules:
+//   ONDISK-01 : LogicalObjectDisk → #[repr(C, packed)], plain types
+//   REFCNT-01 : compare_exchange + panic on underflow
+//   ARITH-02  : checked_add / saturating_* everywhere
+//   HDR-03    : verify() BEFORE any payload access
 
 use alloc::sync::Arc;
 use core::fmt;
@@ -23,28 +23,28 @@ use crate::fs::exofs::objects::object_meta::ObjectMeta;
 use crate::fs::exofs::objects::physical_ref::PhysicalRef;
 use crate::scheduler::sync::rwlock::RwLock;
 
-// ── Constantes ─────────────────────────────────────────────────────────────────
+// ── Constants ──────────────────────────────────────────────────────────────────
 
-/// Magic number dans le checksum d'un LogicalObjectDisk valide.
+/// Magic number in the checksum of a valid LogicalObjectDisk.
 pub const LOGICAL_OBJECT_MAGIC: u32 = 0xE4_0B_1A_57;
 
-/// Version courante du format LogicalObjectDisk.
+/// Current version of the LogicalObjectDisk format.
 pub const LOGICAL_OBJECT_VERSION: u8 = 1;
 
-// ── Représentation on-disk ─────────────────────────────────────────────────────
+// ── On-disk representation ─────────────────────────────────────────────────────
 
-/// Structure on-disk d'un LogicalObject.
+/// On-disk structure of a LogicalObject.
 ///
-/// Règle ONDISK-01 : `#[repr(C, packed)]`, types plain uniquement.
-/// Taille fixe : 256 octets.
+/// Rule ONDISK-01: `#[repr(C, packed)]`, plain types only.
+/// Fixed size: 256 bytes.
 ///
-/// Layout :
+/// Layout:
 /// ```text
-///   0.. 31  object_id    [u8;32] — identifiant de l'objet
-///  32.. 63  blob_id      [u8;32] — BlobId du contenu (HASH-01)
+///   0.. 31  object_id    [u8;32] — object identifier
+///  32.. 63  blob_id      [u8;32] — content BlobId (HASH-01)
 ///  64.. 71  epoch_create u64
 ///  72.. 79  epoch_modify u64
-///  80.. 87  blob_offset  u64    — offset disque du P-Blob
+///  80.. 87  blob_offset  u64    — disk offset of the P-Blob
 ///  88.. 95  data_size    u64
 ///  96.. 97  flags        u16
 ///  98       kind         u8
@@ -53,69 +53,69 @@ pub const LOGICAL_OBJECT_VERSION: u8 = 1;
 /// 104..107  mode         u32
 /// 108..111  uid          u32
 /// 112..115  gid          u32
-/// 116       version      u8     — version format
+/// 116       version      u8     — format version
 /// 117..119  _pad0        [u8;3]
-/// 120..127  generation   u64   — compteur de génération (CoW)
+/// 120..127  generation   u64    — generation counter (CoW)
 /// 128..191  _pad1        [u8;64]
-/// 192..223  checksum     [u8;32] — Blake3 des 192 premiers octets
+/// 192..223  checksum     [u8;32] — Blake3 of the first 192 bytes
 /// 224..255  _pad2        [u8;32]
 /// ```
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub struct LogicalObjectDisk {
-    /// Identifiant de l'objet (32 octets).
+    /// Object identifier (32 bytes).
     pub object_id: [u8; 32],
-    /// BlobId du contenu actuel (HASH-01 : Blake3 avant compression).
+    /// BlobId of the current content (HASH-01: Blake3 before compression).
     pub blob_id: [u8; 32],
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch_create: u64,
-    /// Epoch de dernière modification.
+    /// Last modification epoch.
     pub epoch_modify: u64,
-    /// Offset disque du P-Blob (0 si inline ou vide).
+    /// Disk offset of the P-Blob (0 if inline or empty).
     pub blob_offset: u64,
-    /// Taille des données en octets.
+    /// Data size in bytes.
     pub data_size: u64,
-    /// Flags (ObjectFlags en u16).
+    /// Flags (ObjectFlags as u16).
     pub flags: u16,
-    /// Kind (ObjectKind en u8).
+    /// Kind (ObjectKind as u8).
     pub kind: u8,
-    /// Class (ObjectClass en u8).
+    /// Class (ObjectClass as u8).
     pub class: u8,
-    /// Compteur de références au dernier commit (plain u32).
+    /// Reference count at last commit (plain u32).
     pub ref_count: u32,
-    /// Mode POSIX.
+    /// POSIX mode.
     pub mode: u32,
-    /// UID numérique.
+    /// Numeric UID.
     pub uid: u32,
-    /// GID numérique.
+    /// Numeric GID.
     pub gid: u32,
-    /// Version du format.
+    /// Format version.
     pub version: u8,
     pub _pad0: [u8; 3],
-    /// Compteur de génération CoW.
+    /// CoW generation counter.
     pub generation: u64,
     pub _pad1: [u8; 64],
-    /// Checksum Blake3 des 192 premiers octets.
+    /// Blake3 checksum of the first 192 bytes.
     pub checksum: [u8; 32],
     pub _pad2: [u8; 32],
 }
 
-// Validation taille en compile-time.
+// Compile-time size check.
 const _: () = assert!(
     mem::size_of::<LogicalObjectDisk>() == 256,
     "LogicalObjectDisk doit être exactement 256 octets (ONDISK-01)"
 );
 
 impl LogicalObjectDisk {
-    /// Calcule le checksum Blake3 des 192 premiers octets.
+    /// Computes the Blake3 checksum of the first 192 bytes.
     pub fn compute_checksum(&self) -> [u8; 32] {
         let bytes: &[u8; 256] =
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer derived from a slice whose length was verified.
             unsafe { &*(self as *const LogicalObjectDisk as *const [u8; 256]) };
         blake3_hash(&bytes[..192])
     }
 
-    /// Règle HDR-03 : vérifie le checksum AVANT tout accès au payload.
+    /// Rule HDR-03: verifies the checksum BEFORE any payload access.
     pub fn verify(&self) -> ExofsResult<()> {
         let stored = { self.checksum };
         let computed = self.compute_checksum();
@@ -145,62 +145,62 @@ impl fmt::Debug for LogicalObjectDisk {
     }
 }
 
-// ── LogicalObject in-memory ────────────────────────────────────────────────────
+// ── In-memory LogicalObject ────────────────────────────────────────────────────
 
-/// `LogicalObject` in-memory.
+/// In-memory `LogicalObject`.
 ///
-/// Conforme à la spec 2.2 : layout cache-line friendly.
+/// Conforms to spec 2.2: cache-line-friendly layout.
 ///
-/// Cache line 1 (0..63, hot path) :
+/// Cache line 1 (0..63, hot path):
 ///   `object_id[32]`, `kind[1]`, `class[1]`, `flags[2]`, `ref_count[4]`,
 ///   `epoch_last[8]`, `link_count[4]`, `_pad[12]`
 ///
-/// Cache line 2+ : `meta`, `physical_ref`, `extent_tree`, …
+/// Cache line 2+: `meta`, `physical_ref`, `extent_tree`, ...
 #[repr(align(64))]
 pub struct LogicalObject {
     // ── Cache line 1 — hot path ──────────────────────────────────────────────
-    /// Identifiant unique de l'objet.
+    /// Unique object identifier.
     pub object_id: ObjectId,
-    /// Kind de l'objet (1 octet, souvent lu).
+    /// Object kind (1 byte, frequently read).
     pub kind: ObjectKind,
-    /// Class de l'objet (Class1 = immuable/copie, Class2 = mutable/shared).
+    /// Object class (Class1 = immutable/copy, Class2 = mutable/shared).
     pub class: ObjectClass,
-    /// Flags de l'objet (INLINE_DATA, DELETED, …).
+    /// Object flags (INLINE_DATA, DELETED, ...).
     pub flags: ObjectFlags,
-    /// Compteur de références atomique (REFCNT-01).
+    /// Atomic reference counter (REFCNT-01).
     pub ref_count: AtomicU32,
-    /// Epoch de dernière modification (atomic pour lecture sans lock).
+    /// Last modification epoch (atomic for lockless read).
     pub epoch_last: AtomicU64,
-    /// Nombre de liens durs (nlink, atomique pour inc/dec rapide).
+    /// Hard link count (nlink, atomic for fast inc/dec).
     pub link_count: AtomicU32,
 
     // ── Cache line 2+ — cold path ────────────────────────────────────────────
-    /// BlobId du contenu actuel.
+    /// BlobId of the current content.
     pub blob_id: BlobId,
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch_create: EpochId,
-    /// Offset disque du P-Blob (ou 0 si inline/empty).
+    /// Disk offset of the P-Blob (or 0 if inline/empty).
     pub disk_offset: DiskOffset,
-    /// Taille des données en octets.
+    /// Data size in bytes.
     pub data_size: u64,
-    /// Compteur de génération CoW (incrémenté à chaque écriture).
+    /// CoW generation counter (incremented on each write).
     pub generation: u64,
-    /// Métadonnées étendues (permissions, timestamps, MIME, xattrs).
+    /// Extended metadata (permissions, timestamps, MIME, xattrs).
     pub meta: ObjectMeta,
-    /// Référence à la ressource physique (Blob, Inline ou Empty).
+    /// Reference to the physical resource (Blob, Inline, or Empty).
     pub physical_ref: PhysicalRef,
-    /// Arbre des extents (mapping logique → disque).
+    /// Extent tree (logical → disk mapping).
     pub extent_tree: ExtentTree,
 }
 
 impl LogicalObject {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Reconstruit depuis la représentation on-disk.
+    /// Reconstructs from the on-disk representation.
     ///
-    /// Règle HDR-03 : `d.verify()` est appelé EN PREMIER.
+    /// Rule HDR-03: `d.verify()` is called FIRST.
     pub fn from_disk(d: &LogicalObjectDisk) -> ExofsResult<Self> {
-        // HDR-03 : vérifier le checksum AVANT d'utiliser les champs.
+        // HDR-03: verify checksum BEFORE using fields.
         d.verify()?;
 
         let kind = ObjectKind::from_u8(d.kind).ok_or(ExofsError::InvalidObjectKind)?;
@@ -210,7 +210,7 @@ impl LogicalObject {
             _ => return Err(ExofsError::InvalidObjectClass),
         };
 
-        // Construire les métadonnées minimales depuis les champs du disk.
+        // Build minimal metadata from the on-disk fields.
         let meta = ObjectMeta {
             mode: d.mode,
             uid: d.uid,
@@ -250,9 +250,9 @@ impl LogicalObject {
         })
     }
 
-    // ── Sérialisation ─────────────────────────────────────────────────────────
+    // ── Serialization ─────────────────────────────────────────────────────────
 
-    /// Sérialise vers la représentation on-disk avec checksum Blake3.
+    /// Serializes to the on-disk representation with Blake3 checksum.
     pub fn to_disk(&self) -> LogicalObjectDisk {
         let class_u8 = match self.class {
             ObjectClass::Class1 => 1u8,
@@ -283,33 +283,33 @@ impl LogicalObject {
         d
     }
 
-    // ── Requêtes ──────────────────────────────────────────────────────────────
+    // ── Queries ───────────────────────────────────────────────────────────────
 
-    /// Vrai si l'objet est supprimé logiquement.
+    /// True if the object is logically deleted.
     #[inline]
     pub fn is_deleted(&self) -> bool {
         self.flags.contains(ObjectFlags::DELETED)
     }
 
-    /// Vrai si l'objet utilise des données inline.
+    /// True if the object uses inline data.
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.flags.contains(ObjectFlags::INLINE_DATA)
     }
 
-    /// Vrai si l'objet est immuable.
+    /// True if the object is immutable.
     #[inline]
     pub fn is_immutable(&self) -> bool {
         self.meta.is_immutable()
     }
 
-    /// Vrai si l'objet est de Class2 (mutable, partagé).
+    /// True if the object is Class2 (mutable, shared).
     #[inline]
     pub fn is_class2(&self) -> bool {
         matches!(self.class, ObjectClass::Class2)
     }
 
-    /// Retourne `true` si l'objet est un PathIndex (toujours Class2, règle LOBJ-01).
+    /// Returns `true` if the object is a PathIndex (always Class2, rule LOBJ-01).
     #[inline]
     pub fn is_path_index(&self) -> bool {
         matches!(self.kind, ObjectKind::PathIndex)
@@ -317,15 +317,15 @@ impl LogicalObject {
 
     // ── Ref-count (REFCNT-01) ─────────────────────────────────────────────────
 
-    /// Incrémente le compteur de références.
+    /// Increments the reference count.
     #[inline]
     pub fn inc_ref(&self) {
         self.ref_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Décrémente le compteur de références.
+    /// Decrements the reference count.
     ///
-    /// Retourne la nouvelle valeur (0 = orphelin).
+    /// Returns the new value (0 = orphan).
     pub fn dec_ref(&self) -> ExofsResult<u32> {
         loop {
             let cur = self.ref_count.load(Ordering::Acquire);
@@ -339,12 +339,12 @@ impl LogicalObject {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return Ok(cur - 1),
-                Err(_) => continue, // Retry ABA-safe.
+                Err(_) => continue, // ABA-safe retry.
             }
         }
     }
 
-    /// Retourne le compteur de références courant.
+    /// Returns the current reference count.
     #[inline]
     pub fn ref_count(&self) -> u32 {
         self.ref_count.load(Ordering::Acquire)
@@ -352,23 +352,22 @@ impl LogicalObject {
 
     // ── Mutations ─────────────────────────────────────────────────────────────
 
-    /// Marque l'objet comme supprimé logiquement.
+    /// Marks the object as logically deleted.
     pub fn mark_deleted(&mut self, now_epoch: EpochId) {
         self.flags = ObjectFlags(self.flags.0 | ObjectFlags::DELETED.0);
         self.epoch_last.store(now_epoch.0, Ordering::Release);
         self.meta.update_ctime(now_epoch.0.saturating_mul(1000));
     }
 
-    /// Met à jour l'offset disque (après une écriture CoW).
+    /// Updates the disk offset (after a CoW write).
     pub fn set_disk_offset(&mut self, new_offset: DiskOffset, new_gen: u64) {
         self.disk_offset = new_offset;
         self.generation = new_gen;
     }
 
-    /// Met à jour le BlobId et la taille (après une nouvelle écriture).
+    /// Updates the BlobId and size (after a new write).
     ///
-    /// Règle HASH-01 : le BlobId doit être calculé sur les données brutes
-    /// AVANT cet appel.
+    /// Rule HASH-01: the BlobId must be computed on raw data BEFORE this call.
     pub fn update_blob_id(
         &mut self,
         new_blob_id: BlobId,
@@ -383,19 +382,19 @@ impl LogicalObject {
         self.meta.update_mtime(now_tsc);
     }
 
-    /// Touch atime (mise à jour du timestamp d'accès).
+    /// Touch atime (update access timestamp).
     #[inline]
     pub fn touch_atime(&mut self, now_tsc: u64) {
         self.meta.update_atime(now_tsc);
     }
 
-    /// Touch mtime + ctime (modification du contenu).
+    /// Touch mtime + ctime (content modification).
     #[inline]
     pub fn touch_mtime(&mut self, now_tsc: u64) {
         self.meta.update_mtime(now_tsc);
     }
 
-    /// Active le mode inline et met à jour le flag.
+    /// Enables inline mode and updates the flag.
     pub fn set_inline_mode(&mut self, inline: bool) {
         if inline {
             self.flags = ObjectFlags(self.flags.0 | ObjectFlags::INLINE_DATA.0);
@@ -406,20 +405,20 @@ impl LogicalObject {
 
     // ── Validation ────────────────────────────────────────────────────────────
 
-    /// Valide la cohérence interne du `LogicalObject`.
+    /// Validates the internal consistency of `LogicalObject`.
     pub fn validate(&self) -> ExofsResult<()> {
-        // Un PathIndex doit toujours être Class2 (LOBJ-01).
+        // A PathIndex must always be Class2 (LOBJ-01).
         if matches!(self.kind, ObjectKind::PathIndex) && !matches!(self.class, ObjectClass::Class2)
         {
             return Err(ExofsError::Corrupt);
         }
-        // Un objet inline ne doit pas avoir de blob_id non-nul.
+        // An inline object must not have a non-zero blob_id.
         if self.is_inline() && self.physical_ref.is_blob() {
             return Err(ExofsError::Corrupt);
         }
-        // data_size doit être cohérent avec physical_ref.
+        // data_size must be consistent with physical_ref.
         if self.data_size != self.physical_ref.size() && !self.physical_ref.is_empty() {
-            // Avertissement seulement (certains états transitoires sont valides).
+            // Warning only (some transitional states are valid).
         }
         self.meta.validate()?;
         self.extent_tree.validate()?;
@@ -457,23 +456,23 @@ impl fmt::Debug for LogicalObject {
 
 // ── LogicalObjectRef ────────────────────────────────────────────────────────────
 
-/// Type de référence partagée à un `LogicalObject` — protégé par `RwLock`.
+/// Shared reference type to a `LogicalObject` — protected by `RwLock`.
 ///
-/// C'est ce type qui est manipulé par les caches, l'object table et les
-/// opérations I/O du kernel.
+/// This is the type handled by caches, the object table, and kernel
+/// I/O operations.
 pub type LogicalObjectRef = Arc<RwLock<LogicalObject>>;
 
 // ── ObjectVersion ───────────────────────────────────────────────────────────────
 
-/// Identifiant de version d'un objet (epoch + generation).
+/// Version identifier of an object (epoch + generation).
 ///
-/// Permet de détecter qu'un objet a changé entre deux lectures sans
-/// maintenir de lock.
+/// Allows detecting that an object has changed between two reads without
+/// holding a lock.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ObjectVersion {
-    /// Epoch de la dernière modification.
+    /// Epoch of the last modification.
     pub epoch: u64,
-    /// Compteur de génération CoW.
+    /// CoW generation counter.
     pub generation: u64,
 }
 
@@ -482,7 +481,7 @@ impl ObjectVersion {
         Self { epoch, generation }
     }
 
-    /// Retourne `true` si cette version est strictement plus récente que `other`.
+    /// Returns `true` if this version is strictly newer than `other`.
     pub fn is_newer_than(&self, other: &Self) -> bool {
         self.epoch > other.epoch
             || (self.epoch == other.epoch && self.generation > other.generation)

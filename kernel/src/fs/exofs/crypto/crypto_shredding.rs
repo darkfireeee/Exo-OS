@@ -1,13 +1,13 @@
-//! Crypto-shredding ExoFS — destruction sécurisée de données.
+//! ExoFS crypto-shredding — secure data destruction.
 //!
-//! Le crypto-shredding consiste à détruire la clé de chiffrement d'un bloc
-//! de données de façon que les données chiffrées deviennent irrécuparables,
-//! sans avoir à supprimer les données physiques.
+//! Crypto-shredding destroys the encryption key of a data block so that
+//! the encrypted data becomes unrecoverable without having to erase the
+//! physical data.
 //!
-//! Ce module implémente également l'écrasement physique multi-passes (DoD 5220.22-M)
-//! pour les médias qui ne garantissent pas l'effacement par crypto-shredding seul.
+//! This module also implements multi-pass physical overwriting (DoD 5220.22-M)
+//! for media that do not guarantee erasure through crypto-shredding alone.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use super::crypto_audit::{AuditKind, AUDIT_LOG};
 use super::key_storage::{KeySlotId, KeyStorage};
@@ -18,23 +18,23 @@ use alloc::vec::Vec;
 // Traits
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Trait d'abstraction pour l'écriture physique sur le stockage.
+/// Abstraction trait for physical writes to storage.
 ///
-/// Les implémentations doivent garantir que `overwrite_blob` écrase effectivement
-/// les secteurs physiques (pas de déduplication silencieuse).
+/// Implementations must guarantee that `overwrite_blob` actually overwrites
+/// the physical sectors (no silent deduplication).
 pub trait OverwriteBlob {
-    /// Écrase `size` octets à partir de l'identifiant de blob `blob_id`.
+    /// Overwrites `size` bytes starting at blob identifier `blob_id`.
     fn overwrite_blob(&self, blob_id: u64, size: u64, pattern: u8) -> ExofsResult<()>;
 
-    /// Écrase avec un pattern aléatoire.
+    /// Overwrites with a random pattern.
     fn overwrite_blob_random(&self, blob_id: u64, size: u64, rand_fill: &[u8]) -> ExofsResult<()> {
-        // Implémentation par défaut : utilise le premier octet du rand_fill.
+        // Default implementation: uses the first byte of rand_fill.
         let pattern = rand_fill.first().copied().unwrap_or(0xAA);
         self.overwrite_blob(blob_id, size, pattern)
     }
 }
 
-/// Implémentation nulle pour les tests (aucun I/O réel).
+/// Null implementation for tests (no real I/O).
 pub struct NullOverwriter;
 
 impl OverwriteBlob for NullOverwriter {
@@ -47,38 +47,38 @@ impl OverwriteBlob for NullOverwriter {
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Résultat d'un shredding individuel.
+/// Result of an individual shredding operation.
 #[derive(Debug, Clone)]
 pub struct ShredResult {
-    /// Identifiant du blob shredé.
+    /// Identifier of the shredded blob.
     pub blob_id: u64,
-    /// Taille affectée en octets.
+    /// Affected size in bytes.
     pub size: u64,
-    /// Nombre de passes réalisées.
+    /// Number of passes performed.
     pub passes: u8,
-    /// Slot de clé révoqué (si applicable).
+    /// Revoked key slot (if applicable).
     pub slot_revoked: Option<KeySlotId>,
-    /// `true` si le shredding cryptographique a réussi.
+    /// `true` if cryptographic shredding succeeded.
     pub crypto_ok: bool,
-    /// `true` si l'écrasement physique a réussi.
+    /// `true` if physical overwrite succeeded.
     pub physical_ok: bool,
 }
 
-/// Stratégie d'écrasement physique.
+/// Physical overwrite strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverwriteStrategy {
-    /// Simple passe (0x00).
+    /// Single pass (0x00).
     SinglePass,
-    /// Trois passes (DoD 5220.22-M : 0x00, 0xFF, aléatoire).
+    /// Three passes (DoD 5220.22-M: 0x00, 0xFF, random).
     DodThreePass,
-    /// Sept passes (variante DoD étendue).
+    /// Seven passes (extended DoD variant).
     SevenPass,
-    /// Uniquement crypto-shredding (pas d'I/O physique).
+    /// Crypto-shredding only (no physical I/O).
     CryptoOnly,
 }
 
 impl OverwriteStrategy {
-    /// Retourne les patterns d'octet à utiliser pour chaque passe.
+    /// Returns the byte patterns to use for each pass.
     pub fn patterns(self) -> &'static [u8] {
         match self {
             Self::SinglePass => &[0x00],
@@ -96,14 +96,14 @@ impl OverwriteStrategy {
 // CryptoShredder
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Exécuteur de crypto-shredding.
+/// Crypto-shredding executor.
 pub struct CryptoShredder {
     strategy: OverwriteStrategy,
     audited: bool,
 }
 
 impl CryptoShredder {
-    /// Crée un shredder avec la stratégie spécifiée.
+    /// Creates a shredder with the specified strategy.
     pub fn new(strategy: OverwriteStrategy) -> Self {
         Self {
             strategy,
@@ -111,27 +111,27 @@ impl CryptoShredder {
         }
     }
 
-    /// Crée un shredder crypto-only (pas d'I/O physique).
+    /// Creates a crypto-only shredder (no physical I/O).
     pub fn crypto_only() -> Self {
         Self::new(OverwriteStrategy::CryptoOnly)
     }
 
-    /// Crée un shredder DoD 3 passes.
+    /// Creates a 3-pass DoD shredder.
     pub fn dod_three_pass() -> Self {
         Self::new(OverwriteStrategy::DodThreePass)
     }
 
-    /// Désactive la journalisation d'audit.
+    /// Disables audit logging.
     pub fn without_audit(mut self) -> Self {
         self.audited = false;
         self
     }
 
-    /// Shred un seul blob.
+    /// Shreds a single blob.
     ///
-    /// 1. Révoque le slot de clé associé (crypto-shredding).
-    /// 2. Écrase physiquement selon la stratégie.
-    /// 3. Enregistre dans l'audit log.
+    /// 1. Revokes the associated key slot (crypto-shredding).
+    /// 2. Physically overwrites according to the strategy.
+    /// 3. Records in the audit log.
     ///
     /// OOM-02 / ARITH-02.
     pub fn shred_blob<O: OverwriteBlob>(
@@ -142,13 +142,13 @@ impl CryptoShredder {
         storage: Option<&KeyStorage>,
         writer: &O,
     ) -> ExofsResult<ShredResult> {
-        // Révocation cryptographique.
+        // Cryptographic revocation.
         let crypto_ok = match (slot_id, storage) {
             (Some(sid), Some(ks)) => ks.revoke_key(sid).is_ok(),
             _ => true,
         };
 
-        // Écrasement physique.
+        // Physical overwrite.
         let patterns = self.strategy.patterns();
         let mut physical_ok = true;
         for &pattern in patterns {
@@ -179,13 +179,13 @@ impl CryptoShredder {
         })
     }
 
-    /// Shred un batch de blobs.
+    /// Shreds a batch of blobs.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn shred_batch<O: OverwriteBlob>(
         &self,
         batch: &[(u64, u64)],        // (blob_id, size)
-        slots: &[Option<KeySlotId>], // slot par blob (même longueur ou slice vide)
+        slots: &[Option<KeySlotId>], // slot per blob (same length or empty slice)
         storage: Option<&KeyStorage>,
         writer: &O,
     ) -> ExofsResult<Vec<ShredResult>> {
@@ -201,7 +201,7 @@ impl CryptoShredder {
         Ok(results)
     }
 
-    /// Vérifie qu'un slot est bien révoqué (post-shredding).
+    /// Verifies that a slot is indeed revoked (post-shredding).
     pub fn verify_shred(storage: &KeyStorage, slot_id: KeySlotId) -> bool {
         use super::key_storage::SlotState;
         matches!(storage.slot_state(slot_id), Ok(SlotState::Revoked))
@@ -209,12 +209,12 @@ impl CryptoShredder {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Utilitaire de génération de pattern
+// Pattern generation utility
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Génère un pattern d'octet pseudo-aléatoire depuis un seed.
+/// Generates a pseudo-random byte pattern from a seed.
 ///
-/// ARITH-02 : wrapping_mul.
+/// ARITH-02: wrapping_mul.
 pub fn pseudorandom_pattern(seed: u64, pass_idx: u8) -> u8 {
     let pass_mix = (pass_idx as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
     let v = seed
@@ -226,9 +226,9 @@ pub fn pseudorandom_pattern(seed: u64, pass_idx: u8) -> u8 {
     ((v ^ (v >> 8) ^ (v >> 16) ^ (v >> 24)) & 0xFF) as u8
 }
 
-/// Calcule le nombre d'octets total à effacer dans un batch.
+/// Computes the total number of bytes to erase in a batch.
 ///
-/// ARITH-02 : checked_add.
+/// ARITH-02: checked_add.
 pub fn total_shred_size(batch: &[(u64, u64)]) -> ExofsResult<u64> {
     let mut total: u64 = 0;
     for &(_, size) in batch {
@@ -345,32 +345,32 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ShredPolicy — politique de destruction automatique
+// ShredPolicy — automatic destruction policy
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Politique de destruction automatique d'une clé.
+/// Automatic destruction policy for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShredPolicy {
-    /// Jamais (destruction manuelle uniquement).
+    /// Never (manual destruction only).
     Never,
-    /// Après N accès au blob.
+    /// After N accesses to the blob.
     AfterNAccesses(u64),
-    /// Après un délai dépassé (en ticks noyau).
+    /// After an elapsed delay (in kernel ticks).
     AfterTicks(u64),
-    /// Immédiatement après la première utilisation.
+    /// Immediately after the first use.
     Ephemeral,
 }
 
 impl ShredPolicy {
-    /// Indique si une politique implique la destruction immédiate après usage.
+    /// Indicates whether a policy implies immediate destruction after use.
     pub fn is_ephemeral(&self) -> bool {
         matches!(self, Self::Ephemeral)
     }
 
-    /// Évalue la politique face à un compteur d'accès et un tick courant.
+    /// Evaluates the policy against an access counter and a current tick.
     ///
-    /// Retourne `true` si la politique dit de détruire maintenant.
-    /// ARITH-02 : comparaison directe, pas d'arithmétique débordable.
+    /// Returns `true` if the policy states to destroy now.
+    /// ARITH-02: direct comparison, no overflowable arithmetic.
     pub fn should_shred(&self, accesses: u64, current_tick: u64, registered_tick: u64) -> bool {
         match self {
             Self::Never => false,
@@ -387,7 +387,7 @@ impl ShredPolicy {
 
 use alloc::collections::BTreeMap;
 
-/// Entrée du planificateur de destruction.
+/// Destruction scheduler entry.
 #[derive(Debug, Clone)]
 struct ShredEntry {
     #[allow(dead_code)]
@@ -399,19 +399,19 @@ struct ShredEntry {
     slot_id: Option<KeySlotId>,
 }
 
-/// Planificateur de destruction différée.
+/// Deferred destruction scheduler.
 ///
-/// Maintient un registre des blobs à détruire et permet d'évaluer par tick
-/// quels blobs doivent être shredés.
+/// Maintains a registry of blobs to destroy and allows evaluating per tick
+/// which blobs must be shredded.
 pub struct ShredScheduler {
-    entries: BTreeMap<u64, ShredEntry>, // blob_id → entrée
+    entries: BTreeMap<u64, ShredEntry>, // blob_id → entry
     #[allow(dead_code)]
     next_seq: u64,
     max_items: usize,
 }
 
 impl ShredScheduler {
-    /// Crée un planificateur avec capacité maximale.
+    /// Creates a scheduler with maximum capacity.
     pub fn new(max_items: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
@@ -420,9 +420,9 @@ impl ShredScheduler {
         }
     }
 
-    /// Enregistre un blob à surveiller.
+    /// Registers a blob to monitor.
     ///
-    /// OOM-02 : vérification de capacité avant insertion.
+    /// OOM-02: capacity check before insertion.
     pub fn register(
         &mut self,
         blob_id: u64,
@@ -446,16 +446,16 @@ impl ShredScheduler {
         Ok(())
     }
 
-    /// Incrémente le compteur d'accès pour le blob.
+    /// Increments the access counter for the blob.
     pub fn record_access(&mut self, blob_id: u64) {
         if let Some(e) = self.entries.get_mut(&blob_id) {
             e.accesses = e.accesses.saturating_add(1);
         }
     }
 
-    /// Évalue les politiques au tick courant et retourne les blob_ids à détruire.
+    /// Evaluates policies at the current tick and returns the blob_ids to destroy.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn due_for_shred(&self, current_tick: u64) -> ExofsResult<Vec<u64>> {
         let mut due: Vec<u64> = Vec::new();
         due.try_reserve(self.entries.len())
@@ -470,9 +470,9 @@ impl ShredScheduler {
         Ok(due)
     }
 
-    /// Exécute les destructions dues, retourne les résultats.
+    /// Executes pending destructions and returns the results.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn execute_due<O: OverwriteBlob>(
         &mut self,
         current_tick: u64,
@@ -495,19 +495,19 @@ impl ShredScheduler {
         Ok(results)
     }
 
-    /// Retire manuellement un blob du planificateur.
+    /// Manually removes a blob from the scheduler.
     pub fn unregister(&mut self, blob_id: u64) {
         self.entries.remove(&blob_id);
     }
 
-    /// Nombre de blobs surveillés.
+    /// Number of monitored blobs.
     pub fn registered_count(&self) -> usize {
         self.entries.len()
     }
 
-    /// Retourne les `blob_id`s enregistrés.
+    /// Returns the registered `blob_id`s.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn registered_blobs(&self) -> ExofsResult<Vec<u64>> {
         let mut out: Vec<u64> = Vec::new();
         out.try_reserve(self.entries.len())
@@ -520,7 +520,7 @@ impl ShredScheduler {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests supplémentaires
+// Additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

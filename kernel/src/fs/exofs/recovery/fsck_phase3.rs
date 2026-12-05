@@ -1,17 +1,17 @@
-//! fsck_phase3.rs — Phase 3 du fsck ExoFS : cohérence des snapshots.
+//! fsck_phase3.rs — ExoFS fsck phase 3: snapshot consistency.
 //!
-//! Vérifie pour chaque snapshot enregistré dans la région snapshot :
-//! - L'en-tête possède un magic valide puis un checksum correct (HDR-03).
-//! - Le `root_blob_id` est présent dans la table de références extraite en phase 2.
-//! - La chaîne parent forme un arbre sans cycle.
-//! - Aucun snapshot marqué supprimé n est référencé par un snapshot actif.
+//! Verifies for each snapshot recorded in the snapshot region:
+//! - The header has a valid magic followed by a valid checksum (HDR-03).
+//! - The `root_blob_id` is present in the reference table extracted in phase 2.
+//! - The parent chain forms an acyclic tree.
+//! - No snapshot marked deleted is referenced by an active snapshot.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : magic vérifié EN PREMIER, checksum après.
-//! - **HASH-02** : consultation du `BlobRefCounter` (phase 2) pour valider le root_blob.
-//! - **OOM-02** : `try_reserve(1)` avant tout `Vec::push` et `BTreeMap::insert`.
-//! - **ARITH-02** : `checked_add` / `checked_mul` sur tous les calculs d offset.
-//! - **ONDISK-03** : pas d `AtomicU64` dans les structs `repr(C)`.
+//! # Applied spec rules
+//! - **HDR-03**: magic verified FIRST, checksum afterwards.
+//! - **HASH-02**: `BlobRefCounter` (phase 2) lookup to validate root_blob.
+//! - **OOM-02**: `try_reserve(1)` before every `Vec::push` and `BTreeMap::insert`.
+//! - **ARITH-02**: `checked_add` / `checked_mul` on all offset calculations.
+//! - **ONDISK-03**: no `AtomicU64` in `repr(C)` structs.
 
 extern crate alloc;
 use alloc::collections::BTreeMap;
@@ -27,41 +27,41 @@ use super::recovery_log::RECOVERY_LOG;
 use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
-// ── Constantes de format ──────────────────────────────────────────────────────
+// ── Format constants ─────────────────────────────────────────────────────────
 
-/// Magic d un en-tête de snapshot : little-endian ASCII "SNAPHEAD".
+/// Magic of a snapshot header: little-endian ASCII "SNAPHEAD".
 pub const SNAPSHOT_HDR_MAGIC: u64 = 0x44414548504E4153;
-/// Version actuelle du format.
+/// Current format version.
 pub const SNAPSHOT_HDR_VERSION: u8 = 1;
-/// Taille exacte de l en-tête on-disk.
+/// Exact size of the on-disk header.
 pub const SNAPSHOT_HDR_SIZE: usize = 256;
-/// Taille max d'un bloc disque supportée pour la lecture des en-têtes snapshot.
-/// Le buffer de scan doit faire AU MOINS `block_size` octets (contrat BlockDevice)
-/// pour ne pas déborder la pile — cf. FIX-FSCK-OOB.
+/// Max disk block size supported for reading snapshot headers.
+/// The scan buffer must be AT LEAST `block_size` bytes (BlockDevice contract)
+/// to avoid overflowing the stack — cf. FIX-FSCK-OOB.
 pub const SNAPSHOT_BLOCK_BUF: usize = 4096;
-/// LBA de départ de la région snapshot dans le volume.
+/// Starting LBA of the snapshot region in the volume.
 pub const SNAPSHOT_REGION_LBA: u64 = 0x4000;
-/// Nombre maximal de snapshots analysés par phase 3.
+/// Maximum number of snapshots analyzed by phase 3.
 pub const SNAPSHOT_SCAN_MAX: usize = 4096;
-/// Profondeur maximale de chaîne autorisée (protège contre les cycles profonds).
+/// Maximum allowed chain depth (protects against deep cycles).
 pub const SNAPSHOT_CHAIN_DEPTH_MAX: u32 = 512;
-/// Taille du nom de snapshot (inclus dans l en-tête).
+/// Snapshot name length (included in the header).
 pub const SNAPSHOT_NAME_LEN: usize = 64;
 
-// ── En-tête on-disk ────────────────────────────────────────────────────────────
+// ── On-disk header ───────────────────────────────────────────────────────────
 
-/// En-tête on-disk d un snapshot.
+/// On-disk snapshot header.
 ///
-/// Taille : exactement **256 octets** (`repr(C)`, ONDISK-03).
+/// Size: exactly **256 bytes** (`repr(C)`, ONDISK-03).
 ///
-/// Layout :
+/// Layout:
 /// - `[0..8]`    magic (`SNAPSHOT_HDR_MAGIC`)
 /// - `[8]`       version
 /// - `[9]`       flags (bit0=deleted, bit1=locked, bit2=dirty, bit3=pinned)
 /// - `[10..12]`  _pad
 /// - `[12..16]`  n_children (u32)
 /// - `[16..24]`  snapshot_id (u64)
-/// - `[24..32]`  parent_id  (u64) — 0 = racine
+/// - `[24..32]`  parent_id  (u64) — 0 = root
 /// - `[32..40]`  epoch_id   (u64)
 /// - `[40..48]`  created_tick (u64)
 /// - `[48..56]`  size_bytes (u64)
@@ -73,16 +73,16 @@ pub const SNAPSHOT_NAME_LEN: usize = 64;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotHeaderDisk {
-    /// `SNAPSHOT_HDR_MAGIC` - verifié EN PREMIER (HDR-03).
+    /// `SNAPSHOT_HDR_MAGIC` - verified FIRST (HDR-03).
     pub magic: u64,
     pub version: u8,
-    /// Flags : bit0=deleted, bit1=locked, bit2=dirty, bit3=pinned.
+    /// Flags: bit0=deleted, bit1=locked, bit2=dirty, bit3=pinned.
     pub flags: u8,
     pub _pad: u16,
-    /// Nombre d enfants directs enregistrés au moment du snapshot.
+    /// Number of direct children recorded at snapshot time.
     pub n_children: u32,
     pub snapshot_id: u64,
-    /// Parent : `0` signifie que ce snapshot est une racine.
+    /// Parent: `0` means this snapshot is a root.
     pub parent_id: u64,
     pub epoch_id: u64,
     pub created_tick: u64,
@@ -91,7 +91,7 @@ pub struct SnapshotHeaderDisk {
     pub root_blob_id: [u8; 32],
     pub name: [u8; 64],
     pub _reserved: [u8; 64],
-    /// `Blake3(self[0..224])` - verifié après le magic (HDR-03).
+    /// `Blake3(self[0..224])` - verified after magic (HDR-03).
     pub hdr_hash: [u8; 32],
 }
 
@@ -101,18 +101,18 @@ const _CHECK_SNAP_HDR: () = assert!(
 );
 
 impl SnapshotHeaderDisk {
-    /// Désérialise et valide un en-tête (HDR-03 strict).
+    /// Deserializes and validates a header (strict HDR-03).
     ///
-    /// Ordre :
+    /// Order:
     /// 1. `magic == SNAPSHOT_HDR_MAGIC`
     /// 2. `version == SNAPSHOT_HDR_VERSION`
     /// 3. `Blake3(buf[0..224]) == buf[224..256]`
     ///
     /// # Errors
-    /// - [`ExofsError::InvalidMagic`] si magic/version incorrect.
-    /// - [`ExofsError::ChecksumMismatch`] si checksum incorrect.
+    /// - [`ExofsError::InvalidMagic`] if magic/version is incorrect.
+    /// - [`ExofsError::ChecksumMismatch`] if checksum is incorrect.
     pub fn from_bytes(buf: &[u8; SNAPSHOT_HDR_SIZE]) -> ExofsResult<Self> {
-        // 1. Magic EN PREMIER (HDR-03).
+        // 1. Magic FIRST (HDR-03).
         let magic = u64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]);
@@ -123,7 +123,7 @@ impl SnapshotHeaderDisk {
         if buf[8] != SNAPSHOT_HDR_VERSION {
             return Err(ExofsError::InvalidMagic);
         }
-        // 3. Checksum APRÈS le magic.
+        // 3. Checksum AFTER magic.
         let body: &[u8; 224] = buf[0..224]
             .try_into()
             .map_err(|_| ExofsError::CorruptedStructure)?;
@@ -137,7 +137,7 @@ impl SnapshotHeaderDisk {
         read_pod(buf)
     }
 
-    /// Construit un en-tête en mémoire (calcule le checksum).
+    /// Builds a header in memory (computes checksum).
     pub fn build(
         snapshot_id: u64,
         parent_id: u64,
@@ -166,38 +166,38 @@ impl SnapshotHeaderDisk {
             _reserved: [0u8; 64],
             hdr_hash: [0u8; 32],
         };
-        // Calculer le checksum sur les 224 premiers octets.
+        // Compute checksum over the first 224 bytes.
         let body = prefix_bytes::<Self, 224>(&hdr);
         hdr.hdr_hash = blake3_hash(&body);
         hdr
     }
 
-    /// Sérialise en tableau d octets.
+    /// Serializes into a byte array.
     pub fn to_bytes(&self) -> [u8; SNAPSHOT_HDR_SIZE] {
         write_pod::<Self, SNAPSHOT_HDR_SIZE>(self)
     }
 
-    /// `true` si le snapshot est marqué supprimé.
+    /// `true` if the snapshot is marked deleted.
     #[inline]
     pub fn is_deleted(&self) -> bool {
         self.flags & 0x01 != 0
     }
-    /// `true` si le snapshot est verrouillé.
+    /// `true` if the snapshot is locked.
     #[inline]
     pub fn is_locked(&self) -> bool {
         self.flags & 0x02 != 0
     }
-    /// `true` si des modifications non commitées sont associées.
+    /// `true` if uncommitted changes are associated.
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.flags & 0x04 != 0
     }
-    /// `true` si le snapshot est épinglé.
+    /// `true` if the snapshot is pinned.
     #[inline]
     pub fn is_pinned(&self) -> bool {
         self.flags & 0x08 != 0
     }
-    /// Parent ID, `None` si racine.
+    /// Parent ID, `None` if root.
     #[inline]
     pub fn parent_id_opt(&self) -> Option<u64> {
         if self.parent_id == 0 {
@@ -206,7 +206,7 @@ impl SnapshotHeaderDisk {
             Some(self.parent_id)
         }
     }
-    /// Slice du nom jusqu au premier octet nul.
+    /// Name slice up to the first null byte.
     pub fn name_bytes(&self) -> &[u8] {
         let end = self
             .name
@@ -217,47 +217,47 @@ impl SnapshotHeaderDisk {
     }
 }
 
-// ── Erreurs de phase 3 ────────────────────────────────────────────────────────
+// ── Phase 3 errors ───────────────────────────────────────────────────────────
 
-/// Classification des erreurs détectées lors de la phase 3.
+/// Classification of errors detected during phase 3.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase3ErrorKind {
-    /// L en-tête possède un magic invalide.
+    /// Header has an invalid magic.
     BadMagic = 0x01,
-    /// L en-tête possède un checksum incorrect.
+    /// Header has an incorrect checksum.
     BadChecksum = 0x02,
-    /// Le `root_blob_id` n est pas dans la table de références phase 2.
+    /// `root_blob_id` is not in the phase 2 reference table.
     RootBlobMissing = 0x03,
-    /// Le parent déclaré n a pas été observé ou est invalide.
+    /// Declared parent was not seen or is invalid.
     ParentMissing = 0x04,
-    /// Un cycle a été détecté dans la chaîne parent.
+    /// A cycle was detected in the parent chain.
     CycleDetected = 0x05,
-    /// Un snapshot supprimé est référencé par un snapshot actif.
+    /// A deleted snapshot is referenced by an active snapshot.
     DeletedReferenced = 0x06,
-    /// La profondeur de chaîne dépasse `SNAPSHOT_CHAIN_DEPTH_MAX`.
+    /// Chain depth exceeds `SNAPSHOT_CHAIN_DEPTH_MAX`.
     ChainTooDeep = 0x07,
-    /// Un snapshot est dirty sans être verrouillé.
+    /// A snapshot is dirty without being locked.
     DirtyUnlocked = 0x08,
-    /// Erreur I/O lors de la lecture.
+    /// I/O error during read.
     IoError = 0xFE,
-    /// Overflow arithmétique.
+    /// Arithmetic overflow.
     ArithOverflow = 0xFF,
 }
 
-/// Erreur individuelle relevée lors de la phase 3.
+/// Individual error recorded during phase 3.
 #[derive(Clone, Copy, Debug)]
 pub struct Phase3Error {
     pub kind: Phase3ErrorKind,
     pub snapshot_id: u64,
-    /// LBA de l en-tête incriminé.
+    /// LBA of the offending header.
     pub lba: u64,
-    /// Info complémentaire (parent_id, profondeur, etc.).
+    /// Additional info (parent_id, depth, etc.).
     pub detail: u64,
 }
 
 impl Phase3Error {
-    /// Retourne `true` si l erreur est critique.
+    /// Returns `true` if the error is critical.
     pub fn is_critical(&self) -> bool {
         matches!(
             self.kind,
@@ -269,22 +269,22 @@ impl Phase3Error {
     }
 }
 
-// ── Options de la phase 3 ─────────────────────────────────────────────────────
+// ── Phase 3 options ──────────────────────────────────────────────────────────
 
-/// Options configurables pour la phase 3.
+/// Configurable options for phase 3.
 #[derive(Clone, Copy, Debug)]
 pub struct Phase3Options {
-    /// LBA de départ de la région snapshot.
+    /// Starting LBA of the snapshot region.
     pub region_lba: u64,
-    /// Nombre maximal de snapshots à analyser.
+    /// Maximum number of snapshots to analyze.
     pub scan_max: usize,
-    /// Profondeur maximale de chaîne autorisée.
+    /// Maximum allowed chain depth.
     pub chain_depth_max: u32,
-    /// Si `true`, ignore les snapshots dirty.
+    /// If `true`, ignores dirty snapshots.
     pub allow_dirty: bool,
-    /// Si `true`, stoppe à la première erreur critique.
+    /// If `true`, stops on the first critical error.
     pub stop_on_critical: bool,
-    /// Nombre maximal d erreurs avant abandon.
+    /// Maximum number of errors before aborting.
     pub max_errors: u32,
 }
 
@@ -301,41 +301,41 @@ impl Default for Phase3Options {
     }
 }
 
-// ── Rapport de phase 3 ────────────────────────────────────────────────────────
+// ── Phase 3 report ───────────────────────────────────────────────────────────
 
-/// Résumé de l exécution de la phase 3.
+/// Summary of phase 3 execution.
 #[derive(Clone, Debug)]
 pub struct Phase3Report {
-    /// Liste complète des erreurs (vide = toutes les vérifications ont réussi).
+    /// Complete error list (empty = all checks passed).
     pub errors: Vec<Phase3Error>,
-    /// Nombre de snapshots lus depuis le disque.
+    /// Number of snapshots read from disk.
     pub snapshots_checked: u64,
-    /// Snapshots validés intégralement.
+    /// Fully validated snapshots.
     pub snapshots_ok: u64,
-    /// Snapshots sans parent résolu (potentiels orphelins).
+    /// Snapshots without a resolved parent (potential orphans).
     pub orphan_snapshots: u64,
-    /// Liaisons parent-enfant valides.
+    /// Valid parent-child links.
     pub chains_ok: u64,
-    /// Cycles détectés dans les chaînes.
+    /// Cycles detected in chains.
     pub cycle_count: u64,
-    /// Erreurs critiques.
+    /// Critical errors.
     pub critical_errors: u64,
-    /// Snapshots supprimés ignorés.
+    /// Deleted snapshots skipped.
     pub deleted_skipped: u64,
 }
 
 impl Phase3Report {
-    /// `true` si aucune erreur n a été détectée.
+    /// `true` if no errors were detected.
     #[inline]
     pub fn is_clean(&self) -> bool {
         self.errors.is_empty()
     }
-    /// `true` si des erreurs critiques ont été relevées.
+    /// `true` if critical errors were raised.
     #[inline]
     pub fn has_criticals(&self) -> bool {
         self.critical_errors > 0
     }
-    /// Taux de réussite en pourcentage (0..=100).
+    /// Success rate percentage (0..=100).
     pub fn success_rate_pct(&self) -> u64 {
         if self.snapshots_checked == 0 {
             return 100;
@@ -345,21 +345,21 @@ impl Phase3Report {
             .checked_div(self.snapshots_checked)
             .unwrap_or(0)
     }
-    /// Nombre total d erreurs enregistrées.
+    /// Total number of recorded errors.
     pub fn error_count(&self) -> usize {
         self.errors.len()
     }
 }
 
-// ── Contexte interne du scan ──────────────────────────────────────────────────
+// ── Internal scan context ────────────────────────────────────────────────────
 
-/// Données maintenues pendant le scan de phase 3.
+/// Data maintained during the phase 3 scan.
 struct Phase3Context {
-    /// snapshot_id → (lba, flags) pour détection de cycles et references.
+    /// snapshot_id → (lba, flags) for cycle and reference detection.
     seen: BTreeMap<u64, (u64, u8)>,
-    /// snapshot_id → profondeur de chaîne.
+    /// snapshot_id → chain depth.
     depths: BTreeMap<u64, u32>,
-    /// parent_id → compteur d enfants.
+    /// parent_id → child count.
     children: BTreeMap<u64, u32>,
 }
 
@@ -372,50 +372,50 @@ impl Phase3Context {
         }
     }
 
-    /// Enregistre un snapshot dans le contexte.
+    /// Registers a snapshot in the context.
     ///
     /// # OOM-02
-    /// `try_reserve(1)` sys avant chaque insert.
+    /// `try_reserve(1)` before every insert.
     fn register(&mut self, sid: u64, lba: u64, flags: u8, depth: u32) -> ExofsResult<()> {
         self.seen.insert(sid, (lba, flags));
         self.depths.insert(sid, depth);
         Ok(())
     }
 
-    /// Incrémente le compteur d enfants du parent.
+    /// Increments the parent's child counter.
     fn add_child(&mut self, parent_id: u64) -> ExofsResult<()> {
         let cnt = self.children.entry(parent_id).or_insert(0);
         *cnt = cnt.saturating_add(1);
         Ok(())
     }
 
-    /// Retourne `true` si le snapshot_id est connu.
+    /// Returns `true` if snapshot_id is known.
     #[inline]
     fn contains(&self, sid: u64) -> bool {
         self.seen.contains_key(&sid)
     }
-    /// Retourne les métadonnées associées.
+    /// Returns associated metadata.
     #[inline]
     fn get(&self, sid: u64) -> Option<(u64, u8)> {
         self.seen.get(&sid).copied()
     }
-    /// Retourne la profondeur calculée.
+    /// Returns computed depth.
     #[inline]
     fn depth_of(&self, sid: u64) -> Option<u32> {
         self.depths.get(&sid).copied()
     }
 }
 
-// ── Exécuteur de la phase 3 ───────────────────────────────────────────────────
+// ── Phase 3 executor ─────────────────────────────────────────────────────────
 
-/// Exécuteur de la phase 3 du fsck.
+/// Executor for fsck phase 3.
 ///
-/// Orchestre le scan séquentiel de la région snapshot et délègue les
-/// vérifications à `SnapshotHeaderDisk::from_bytes` + `BlobRefCounter`.
+/// Orchestrates the sequential scan of the snapshot region and delegates
+/// checks to `SnapshotHeaderDisk::from_bytes` + `BlobRefCounter`.
 pub struct FsckPhase3;
 
 impl FsckPhase3 {
-    /// Lance la phase 3 avec les options par défaut.
+    /// Runs phase 3 with default options.
     pub fn run(
         device: &dyn BlockDevice,
         ref_counter: &BlobRefCounter,
@@ -423,19 +423,19 @@ impl FsckPhase3 {
         Self::run_with_options(device, ref_counter, &Phase3Options::default())
     }
 
-    /// Lance la phase 3 avec des options personnalisées.
+    /// Runs phase 3 with custom options.
     ///
     /// # Algorithm
-    /// 1. Calcule le pas LBA par en-tête (ARITH-02).
-    /// 2. Pour chaque slot 0..`scan_max` :
-    ///    a. Lit le bloc en device.
-    ///    b. Slot entièrement nul → fin de région.
+    /// 1. Compute LBA stride per header (ARITH-02).
+    /// 2. For each slot 0..`scan_max`:
+    ///    a. Read the block from device.
+    ///    b. All-zero slot → end of region.
     ///    c. `SnapshotHeaderDisk::from_bytes` (HDR-03).
-    ///    d. Skip si deleted, enregistre dans le contexte.
-    ///    e. Vérifie `root_blob_id` dans `ref_counter` (HASH-02).
-    ///    f. Vérifie le parent, calcule la profondeur, détecte les cycles.
-    /// 3. Passe de détection de cycles résiduels.
-    /// 4. Retourne le rapport.
+    ///    d. Skip if deleted, record in context.
+    ///    e. Verify `root_blob_id` in `ref_counter` (HASH-02).
+    ///    f. Verify parent, compute depth, detect cycles.
+    /// 3. Residual cycle detection pass.
+    /// 4. Return report.
     pub fn run_with_options(
         device: &dyn BlockDevice,
         ref_counter: &BlobRefCounter,
@@ -445,7 +445,7 @@ impl FsckPhase3 {
 
         let block_size = device.block_size() as u64;
 
-        // ARITH-02 : calcul du pas en blocs par en-tête (arrondi au supérieur).
+        // ARITH-02: compute stride in blocks per header (round up).
         let hdr_blocks: u64 = (SNAPSHOT_HDR_SIZE as u64)
             .checked_add(block_size.saturating_sub(1))
             .and_then(|v| v.checked_div(block_size))
@@ -463,22 +463,22 @@ impl FsckPhase3 {
         let mut deleted_skipped: u64 = 0;
 
         'scan: for i in 0..opts.scan_max {
-            // ARITH-02 : LBA = region_lba + i * hdr_blocks.
+            // ARITH-02: LBA = region_lba + i * hdr_blocks.
             let lba = (i as u64)
                 .checked_mul(hdr_blocks)
                 .and_then(|o| opts.region_lba.checked_add(o))
                 .ok_or(ExofsError::OffsetOverflow)?;
 
-            // FIX-FSCK-OOB : `read_block` écrit `block_size` octets (cf. contrat
-            // BlockDevice : buf.len() == block_size). Un buffer de SNAPSHOT_HDR_SIZE
-            // (256) débordait la PILE dès que block_size > 256 (512/4096), écrasant
-            // la variable adjacente `ctx` (Phase3Context → BTreeMap `seen`) : le
-            // pointeur/len du map devenait garbage → boucle infinie split_leaf_data
-            // au `seen.insert` suivant. On lit donc un BLOC COMPLET puis on parse
-            // les SNAPSHOT_HDR_SIZE premiers octets comme en-tête.
+            // FIX-FSCK-OOB: `read_block` writes `block_size` bytes (cf. BlockDevice
+            // contract: buf.len() == block_size). A buffer of SNAPSHOT_HDR_SIZE
+            // (256) overflowed the STACK whenever block_size > 256 (512/4096), overwriting
+            // the adjacent variable `ctx` (Phase3Context -> BTreeMap `seen`): the
+            // map pointer/len became garbage -> infinite loop in split_leaf_data
+            // on the next `seen.insert`. So we read a FULL BLOCK and parse the
+            // first SNAPSHOT_HDR_SIZE bytes as header.
             let blk = block_size as usize;
             if blk > SNAPSHOT_BLOCK_BUF || blk < SNAPSHOT_HDR_SIZE {
-                break 'scan; // bloc hors plage supportée — arrêt sûr (pas de débordement).
+                break 'scan; // block out of supported range — safe stop (no overflow).
             }
             let mut buf = [0u8; SNAPSHOT_BLOCK_BUF];
             match device.read_block(lba, &mut buf[..blk]) {
@@ -488,7 +488,7 @@ impl FsckPhase3 {
             let mut hdr_buf = [0u8; SNAPSHOT_HDR_SIZE];
             hdr_buf.copy_from_slice(&buf[..SNAPSHOT_HDR_SIZE]);
 
-            // Heuristique : slot nul → fin de région allouée.
+            // Heuristic: all-zero slot → end of allocated region.
             if hdr_buf.iter().all(|&b| b == 0) {
                 break 'scan;
             }
@@ -537,14 +537,14 @@ impl FsckPhase3 {
 
             let sid = hdr.snapshot_id;
 
-            // Snapshots supprimés : juste enregistrer pour la détection de références.
+            // Deleted snapshots: just record for reference detection.
             if hdr.is_deleted() {
                 deleted_skipped = deleted_skipped.checked_add(1).unwrap_or(u64::MAX);
                 ctx.seen.insert(sid, (lba, hdr.flags));
                 continue;
             }
 
-            // Vérifier dirty sans lock.
+            // Check dirty without lock.
             if hdr.is_dirty() && !hdr.is_locked() && !opts.allow_dirty {
                 Self::push_err(
                     &mut errors,
@@ -557,7 +557,7 @@ impl FsckPhase3 {
                 )?;
             }
 
-            // ── HASH-02 : root_blob dans la table de références phase 2 ─────
+            // ── HASH-02: root_blob in the phase 2 reference table ────────────
             if ref_counter.count(&hdr.root_blob_id) == 0 {
                 Self::push_err(
                     &mut errors,
@@ -572,19 +572,19 @@ impl FsckPhase3 {
                 if opts.stop_on_critical {
                     break 'scan;
                 }
-                // Ne pas compter comme "ok", mais continuer la vérification de chaîne.
+                // Do not count as "ok", but continue chain verification.
             }
 
-            // ── Vérification de la chaîne parent ─────────────────────────────
+            // ── Parent chain verification ────────────────────────────────────
             match hdr.parent_id_opt() {
                 None => {
-                    // Snapshot racine.
+                    // Root snapshot.
                     ctx.register(sid, lba, hdr.flags, 0)?;
                     snapshots_ok = snapshots_ok.checked_add(1).unwrap_or(u64::MAX);
                 }
                 Some(parent_id) => {
                     if !ctx.contains(parent_id) {
-                        // Parent non encore observé (ordre non garanti) → orphelin potentiel.
+                        // Parent not yet seen (order not guaranteed) → potential orphan.
                         orphan_snapshots = orphan_snapshots.checked_add(1).unwrap_or(u64::MAX);
                         Self::push_err(
                             &mut errors,
@@ -595,7 +595,7 @@ impl FsckPhase3 {
                                 detail: parent_id,
                             },
                         )?;
-                        // Enregistrer quand même pour la suite.
+                        // Record anyway for subsequent checks.
                         ctx.register(sid, lba, hdr.flags, 0)?;
                     } else {
                         let Some((parent_lba, parent_flags)) = ctx.get(parent_id) else {
@@ -615,7 +615,7 @@ impl FsckPhase3 {
                             ctx.register(sid, lba, hdr.flags, 0)?;
                             continue;
                         };
-                        // Vérifier que le parent n est pas supprimé.
+                        // Verify that the parent is not deleted.
                         if parent_flags & 0x01 != 0 {
                             Self::push_err(
                                 &mut errors,
@@ -627,7 +627,7 @@ impl FsckPhase3 {
                                 },
                             )?;
                         }
-                        // Calcul de la profondeur.
+                        // Depth calculation.
                         let parent_depth = ctx.depth_of(parent_id).unwrap_or(0);
                         let depth = parent_depth
                             .checked_add(1)
@@ -658,13 +658,13 @@ impl FsckPhase3 {
             }
         }
 
-        // ── Passe de détection de cycles résiduels ───────────────────────────
-        // Un snapshot dont la profondeur n est pas déterminée ET qui n est pas
-        // dans la table des profondeurs indique un cycle ou une liaison cassée.
+        // ── Residual cycle detection pass ────────────────────────────────────
+        // A snapshot whose depth is undetermined AND is not in the depths
+        // table indicates a cycle or a broken link.
         for (&sid, &(lba, flags)) in ctx.seen.iter() {
             if flags & 0x01 != 0 {
                 continue;
-            } // Supprimé → ignoré.
+            } // Deleted → ignored.
             if ctx.depth_of(sid).is_none() {
                 cycle_count = cycle_count.checked_add(1).unwrap_or(u64::MAX);
                 Self::push_err(
@@ -696,7 +696,7 @@ impl FsckPhase3 {
         })
     }
 
-    /// Appelle `try_reserve(1)` puis `push` — OOM-02.
+    /// Calls `try_reserve(1)` then `push` — OOM-02.
     #[inline]
     fn push_err(v: &mut Vec<Phase3Error>, e: Phase3Error) -> ExofsResult<()> {
         v.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -705,7 +705,7 @@ impl FsckPhase3 {
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;
@@ -713,7 +713,7 @@ use crate::fs::exofs::test_support::TestUnwrapExt;
 mod tests {
     use super::*;
 
-    /// Buffer nul → `InvalidMagic`.
+    /// Zero buffer → `InvalidMagic`.
     #[test]
     fn test_hdr_zero_buf() {
         let buf = [0u8; SNAPSHOT_HDR_SIZE];
@@ -723,7 +723,7 @@ mod tests {
         ));
     }
 
-    /// Magic valide, mauvais checksum → `ChecksumMismatch`.
+    /// Valid magic, bad checksum → `ChecksumMismatch`.
     #[test]
     fn test_hdr_bad_checksum() {
         let mut buf = [0u8; SNAPSHOT_HDR_SIZE];
@@ -735,7 +735,7 @@ mod tests {
         ));
     }
 
-    /// `build()` produit un en-tête auto-cohérent.
+    /// `build()` produces a self-consistent header.
     #[test]
     fn test_hdr_build_roundtrip() {
         let root_blob = [0xABu8; 32];
@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(parsed.test_unwrap().snapshot_id, 42);
     }
 
-    /// Flag `is_deleted`.
+    /// `is_deleted` flag.
     #[test]
     fn test_flag_deleted() {
         let mut h: SnapshotHeaderDisk = zero_pod();
@@ -763,7 +763,7 @@ mod tests {
         assert!(!h.is_locked());
     }
 
-    /// Flag `is_pinned`.
+    /// `is_pinned` flag.
     #[test]
     fn test_flag_pinned() {
         let mut h: SnapshotHeaderDisk = zero_pod();
@@ -771,7 +771,7 @@ mod tests {
         assert!(h.is_pinned());
     }
 
-    /// Rapport vide → propre, taux 100%.
+    /// Empty report → clean, 100% rate.
     #[test]
     fn test_report_clean() {
         let r = Phase3Report {
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(r.success_rate_pct(), 100);
     }
 
-    /// Taux de réussite avec 0 snapshots → 100%.
+    /// Success rate with 0 snapshots → 100%.
     #[test]
     fn test_report_zero_checked() {
         let r = Phase3Report {
@@ -804,7 +804,7 @@ mod tests {
         assert_eq!(r.success_rate_pct(), 100);
     }
 
-    /// `is_critical` sur les différents types d erreur.
+    /// `is_critical` on different error types.
     #[test]
     fn test_error_critical_types() {
         let critical_kinds = [
@@ -838,7 +838,7 @@ mod tests {
         }
     }
 
-    /// `Phase3Context::register` correctement OOM-02.
+    /// `Phase3Context::register` handles OOM-02 properly.
     #[test]
     fn test_context_register() {
         let mut ctx = Phase3Context::new();
@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(ctx.depth_of(1), Some(0));
     }
 
-    /// Comptage des enfants.
+    /// Child counting.
     #[test]
     fn test_context_add_child() {
         let mut ctx = Phase3Context::new();
@@ -858,7 +858,7 @@ mod tests {
         assert_eq!(*ctx.children.get(&10).test_unwrap(), 2);
     }
 
-    /// Options par défaut.
+    /// Default options.
     #[test]
     fn test_options_default() {
         let opts = Phase3Options::default();

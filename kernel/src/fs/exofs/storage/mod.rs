@@ -1,4 +1,4 @@
-//! storage — Couche d'accès disque ExoFS (façade de câblage).
+//! storage — ExoFS disk access layer (wiring facade).
 
 pub mod ata_pio;
 pub mod blob_reader;

@@ -1,4 +1,4 @@
-//! mod.rs — Module `recovery` du système de fichiers ExoFS (façade de câblage).
+//! mod.rs — ExoFS filesystem `recovery` module (wiring facade).
 
 pub mod block_io;
 pub mod boot_recovery;

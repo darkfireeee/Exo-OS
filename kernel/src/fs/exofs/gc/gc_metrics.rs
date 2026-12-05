@@ -1,16 +1,16 @@
 // kernel/src/fs/exofs/gc/gc_metrics.rs
 //
 // ==============================================================================
-// Metriques du Garbage Collector ExoFS
+// ExoFS Garbage Collector Metrics
 // Ring 0 . no_std . Exo-OS
 //
-// Collecte les metriques par phase : Scanning, Marking, Sweeping, Finalizing.
-// Toutes les metriques sont des AtomicU64 pour lecture sans verrou depuis
-// l'observablity et les dashboards.
+// Collects per-phase metrics: Scanning, Marking, Sweeping, Finalizing.
+// All metrics are AtomicU64 for lock-free reads from observability
+// and dashboards.
 //
-// Conformite :
-//   GC-05 : metriques non bloquantes (pas de lock dans le chemin critique)
-//   ARITH-02 : saturating_add partout
+// Compliance:
+//   GC-05 : non-blocking metrics (no locks on the critical path)
+//   ARITH-02 : saturating_add everywhere
 // ==============================================================================
 
 use core::fmt;
@@ -20,20 +20,20 @@ use crate::fs::exofs::gc::gc_state::GcPassStats;
 use crate::fs::exofs::gc::tricolor::{MarkStats, SweepResult};
 
 // ==============================================================================
-// PhaseMetrics — metriques d'une phase
+// PhaseMetrics — per-phase metrics
 // ==============================================================================
 
-/// Metriques cumulees pour une phase GC specifique.
+/// Cumulative metrics for a specific GC phase.
 pub struct PhaseMetrics {
-    /// Nombre de fois que la phase s'est executee.
+    /// Number of times the phase has executed.
     pub runs: AtomicU64,
-    /// Ticks logiques cumules passes dans cette phase.
+    /// Cumulative logical ticks spent in this phase.
     pub ticks_total: AtomicU64,
-    /// Operations realisees dans cette phase (blobs/bytes selon phase).
+    /// Operations performed in this phase (blobs/bytes depending on phase).
     pub ops_total: AtomicU64,
-    /// Erreurs rencontrees dans cette phase.
+    /// Errors encountered in this phase.
     pub errors_total: AtomicU64,
-    /// Ticks du pic (le run le plus long).
+    /// Peak ticks (longest run).
     pub ticks_peak: AtomicU64,
 }
 
@@ -53,7 +53,7 @@ impl PhaseMetrics {
         self.ticks_total.fetch_add(ticks, Ordering::Relaxed);
         self.ops_total.fetch_add(ops, Ordering::Relaxed);
 
-        // Mise a jour du peak sans synchronisation forte (approximation acceptable).
+        // Update peak without strong synchronization (acceptable approximation).
         let peak = self.ticks_peak.load(Ordering::Relaxed);
         if ticks > peak {
             self.ticks_peak.store(ticks, Ordering::Relaxed);
@@ -64,7 +64,7 @@ impl PhaseMetrics {
         self.errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Ticks moyens par run (0 si aucun run).
+    /// Average ticks per run (0 if no runs).
     pub fn avg_ticks(&self) -> u64 {
         let runs = self.runs.load(Ordering::Relaxed);
         if runs == 0 {
@@ -73,7 +73,7 @@ impl PhaseMetrics {
         self.ticks_total.load(Ordering::Relaxed) / runs
     }
 
-    /// Snapshot non-atomique (valeurs approximatives).
+    /// Non-atomic snapshot (approximate values).
     pub fn snapshot(&self) -> PhaseSnapshot {
         PhaseSnapshot {
             runs: self.runs.load(Ordering::Relaxed),
@@ -85,7 +85,7 @@ impl PhaseMetrics {
     }
 }
 
-/// Snapshot d'une PhaseMetrics (copiable).
+/// Snapshot of a PhaseMetrics (copyable).
 #[derive(Debug, Clone, Default)]
 pub struct PhaseSnapshot {
     pub runs: u64,
@@ -119,49 +119,49 @@ impl fmt::Display for PhaseSnapshot {
 }
 
 // ==============================================================================
-// GcMetrics — metriques globales du GC
+// GcMetrics — global GC metrics
 // ==============================================================================
 
-/// Metriques globales du Garbage Collector.
+/// Global Garbage Collector metrics.
 ///
-/// Composes de :
-///   - Compteurs globaux (total passes, total freed, etc.)
-///   - Metriques par phase (Scanning, Marking, Sweeping, Finalizing)
+/// Composed of:
+///   - Global counters (total passes, total freed, etc.)
+///   - Per-phase metrics (Scanning, Marking, Sweeping, Finalizing)
 pub struct GcMetrics {
-    // ── Compteurs globaux ────────────────────────────────────────────────────
-    /// Total des passes GC terminees.
+    // ── Global counters ──────────────────────────────────────────────────────
+    /// Total completed GC passes.
     pub passes_completed: AtomicU64,
-    /// Total des passes abandonnees.
+    /// Total aborted passes.
     pub passes_aborted: AtomicU64,
-    /// Total des blobs collectes depuis le boot.
+    /// Total blobs collected since boot.
     pub blobs_collected: AtomicU64,
-    /// Total des octets liberes depuis le boot.
+    /// Total bytes freed since boot.
     pub bytes_freed: AtomicU64,
-    /// Total des blobs scannes.
+    /// Total scanned blobs.
     pub blobs_scanned: AtomicU64,
-    /// Total des blobs marques vivants.
+    /// Total blobs marked live.
     pub blobs_marked_live: AtomicU64,
-    /// Total des orphelins collectes.
+    /// Total orphans collected.
     pub orphans_collected: AtomicU64,
-    /// Total des objets inline GC-es.
+    /// Total inline objects GC'd.
     pub inline_gc_count: AtomicU64,
-    /// Total des cycles detectes.
+    /// Total cycles detected.
     pub cycles_detected: AtomicU64,
-    /// Depassements de la file grise (GC-03).
+    /// Grey queue overflows (GC-03).
     pub grey_queue_overflows: AtomicU64,
-    /// Entrees traitees dans la DeferredDeleteQueue.
+    /// Entries flushed from DeferredDeleteQueue.
     pub deferred_flushed: AtomicU64,
-    /// Blobs skipped car EPOCH_PINNED (GC-07).
+    /// Blobs skipped because EPOCH_PINNED (GC-07).
     pub pinned_skipped: AtomicU64,
 
-    // ── Metriques par phase ──────────────────────────────────────────────────
-    /// Phase Scanning.
+    // ── Per-phase metrics ────────────────────────────────────────────────────
+    /// Scanning phase.
     pub scan: PhaseMetrics,
-    /// Phase Marking.
+    /// Marking phase.
     pub mark: PhaseMetrics,
-    /// Phase Sweeping.
+    /// Sweeping phase.
     pub sweep: PhaseMetrics,
-    /// Phase Finalizing.
+    /// Finalizing phase.
     pub finalize: PhaseMetrics,
 }
 
@@ -187,9 +187,9 @@ impl GcMetrics {
         }
     }
 
-    // ── Enregistrement d'une passe complete ──────────────────────────────────
+    // ── Recording a complete pass ────────────────────────────────────────────
 
-    /// Enregistre les statistiques d'une passe GC complete.
+    /// Records statistics from a complete GC pass.
     pub fn record_pass(&self, stats: &GcPassStats) {
         if stats.completed {
             self.passes_completed.fetch_add(1, Ordering::Relaxed);
@@ -214,14 +214,14 @@ impl GcMetrics {
             .fetch_add(stats.cycles_detected, Ordering::Relaxed);
     }
 
-    /// Enregistre les statistiques de la phase de marquage.
+    /// Records statistics from the marking phase.
     pub fn record_mark_phase(&self, stats: &MarkStats, ticks: u64) {
         self.mark.record_run(ticks, stats.marked_black);
         self.grey_queue_overflows
             .fetch_add(stats.queue_overflows, Ordering::Relaxed);
     }
 
-    /// Enregistre les statistiques de la phase de balayage.
+    /// Records statistics from the sweep phase.
     pub fn record_sweep_phase(&self, result: &SweepResult, ticks: u64) {
         self.sweep.record_run(ticks, result.blobs_swept);
         self.deferred_flushed
@@ -230,7 +230,7 @@ impl GcMetrics {
             .fetch_add(result.blobs_skipped, Ordering::Relaxed);
     }
 
-    // ── Increments unitaires ─────────────────────────────────────────────────
+    // ── Unit increments ──────────────────────────────────────────────────────
 
     pub fn inc_passes_completed(&self) {
         self.passes_completed.fetch_add(1, Ordering::Relaxed);
@@ -268,7 +268,7 @@ impl GcMetrics {
 
     // ── Snapshots ────────────────────────────────────────────────────────────
 
-    /// Snapshot de toutes les metriques.
+    /// Snapshot of all metrics.
     pub fn snapshot(&self) -> GcMetricsSnapshot {
         GcMetricsSnapshot {
             passes_completed: self.passes_completed.load(Ordering::Relaxed),
@@ -290,7 +290,7 @@ impl GcMetrics {
         }
     }
 
-    /// Ratio de collecte global (blobs collectes / blobs scannes * 100).
+    /// Global collection ratio (blobs collected / blobs scanned * 100).
     pub fn global_collect_ratio_x100(&self) -> u64 {
         let scanned = self.blobs_scanned.load(Ordering::Relaxed);
         if scanned == 0 {
@@ -302,10 +302,10 @@ impl GcMetrics {
 }
 
 // ==============================================================================
-// GcMetricsSnapshot — vue copiable
+// GcMetricsSnapshot — copyable view
 // ==============================================================================
 
-/// Snapshot des metriques GC (toutes valeurs copiables).
+/// Snapshot of GC metrics (all copyable values).
 #[derive(Debug, Clone, Default)]
 pub struct GcMetricsSnapshot {
     pub passes_completed: u64,
@@ -356,10 +356,10 @@ impl fmt::Display for GcMetricsSnapshot {
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Instance globale des metriques GC.
+/// Global GC metrics instance.
 pub static GC_METRICS: GcMetrics = GcMetrics::new();
 
 // ==============================================================================

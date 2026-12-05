@@ -1,18 +1,18 @@
 // kernel/src/fs/exofs/epoch/epoch_pin.rs
 //
 // =============================================================================
-// Épinglage d'Epochs — empêche le GC de collecter les objets d'un epoch
+// Epoch Pinning — prevents GC from collecting objects of an epoch
 // Ring 0 · no_std · Exo-OS
 // =============================================================================
 //
-// Un EpochPin est un guard acquis avant de lire des objets d'un epoch passé
-// (snapshot, audit, export). Tant que le pin est tenu, le GC ne peut pas
-// libérer les blocs de cet epoch.
+// An EpochPin is a guard acquired before reading objects from a past epoch
+// (snapshot, audit, export). While the pin is held, GC cannot free
+// blocks belonging to that epoch.
 //
-// RÈGLE DEAD-01 : le GC vérifie la table de pins SANS tenir EPOCH_COMMIT_LOCK.
-// RÈGLE LOCK-04 : EpochPinTable protégé par SpinLock léger.
-// RÈGLE ARITH-02: saturating_sub pour décrémenter ref_count.
-// RÈGLE OOM-02  : allocation statique (tableau fixe, pas de Vec).
+// RULE DEAD-01 : GC checks the pin table WITHOUT holding EPOCH_COMMIT_LOCK.
+// RULE LOCK-04 : EpochPinTable protected by a lightweight SpinLock.
+// RULE ARITH-02: saturating_sub to decrement ref_count.
+// RULE OOM-02  : static allocation (fixed array, no Vec).
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -22,32 +22,32 @@ use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // =============================================================================
-// Constantes
+// Constants
 // =============================================================================
 
-/// Nombre maximal de pins simultanés.
+/// Maximum number of simultaneous pins.
 pub const MAX_EPOCH_PINS: usize = 64;
 
-/// Sentinel indiquant un slot libre.
+/// Sentinel indicating a free slot.
 const SLOT_FREE: u64 = 0;
 
 // =============================================================================
-// PinEntry — entrée dans la table des pins
+// PinEntry — entry in the pin table
 // =============================================================================
 
-/// Raison de l'acquisition d'un pin.
+/// Reason for acquiring a pin.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PinReason {
-    /// Pin acquis pour un snapshot.
+    /// Pin acquired for a snapshot.
     Snapshot = 0,
-    /// Pin acquis pour une lecture audit.
+    /// Pin acquired for an audit read.
     Audit = 1,
-    /// Pin acquis pour un export.
+    /// Pin acquired for an export.
     Export = 2,
-    /// Pin acquis pour réplication.
+    /// Pin acquired for replication.
     Replica = 3,
-    /// Usage interne.
+    /// Internal use.
     Internal = 255,
 }
 
@@ -63,18 +63,18 @@ impl fmt::Display for PinReason {
     }
 }
 
-/// Entrée dans la table des pins actifs.
+/// Entry in the active pins table.
 #[derive(Copy, Clone, Debug)]
 struct PinEntry {
-    /// EpochId épinglé (0 = slot libre, cf SLOT_FREE).
+    /// Pinned EpochId (0 = free slot, see SLOT_FREE).
     epoch_id: u64,
-    /// Compteur de références sur ce pin.
+    /// Reference count on this pin.
     ref_count: u32,
-    /// Token d'identification du pinner (snapshot_id, PID, etc.).
+    /// Pinner identification token (snapshot_id, PID, etc.).
     owner: u32,
-    /// Raison du pin.
+    /// Pin reason.
     reason: PinReason,
-    /// Timestamp d'acquisition (TSC).
+    /// Acquisition timestamp (TSC).
     acquired_at: u64,
 }
 
@@ -96,18 +96,18 @@ impl PinEntry {
 }
 
 // =============================================================================
-// PinTableInner — état interne de la table
+// PinTableInner — internal table state
 // =============================================================================
 
 struct PinTableInner {
     entries: [PinEntry; MAX_EPOCH_PINS],
-    /// Nombre de slots occupés.
+    /// Number of occupied slots.
     count: usize,
-    /// Total de pins acquis depuis le boot.
+    /// Total pins acquired since boot.
     total_acquired: u64,
-    /// Total de pins relâchés depuis le boot.
+    /// Total pins released since boot.
     total_released: u64,
-    /// Pic max de pins simultanés.
+    /// Peak concurrent pins.
     peak_concurrent: u64,
 }
 
@@ -122,9 +122,9 @@ impl PinTableInner {
         }
     }
 
-    /// Acquiert un pin pour l'epoch et le owner donnés.
+    /// Acquires a pin for the given epoch and owner.
     ///
-    /// Retourne l'indice du slot alloué.
+    /// Returns the allocated slot index.
     fn pin(
         &mut self,
         epoch_id: EpochId,
@@ -135,14 +135,14 @@ impl PinTableInner {
         if epoch_id.0 == SLOT_FREE {
             return Err(ExofsError::InvalidPin);
         }
-        // Cherche d'abord un slot déjà occupé avec le même (epoch_id, owner).
+        // First search for an already occupied slot with the same (epoch_id, owner).
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if !entry.is_free() && entry.epoch_id == epoch_id.0 && entry.owner == owner {
                 entry.ref_count = entry.ref_count.saturating_add(1);
                 return Ok(i);
             }
         }
-        // Cherche un slot libre.
+        // Search for a free slot.
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if entry.is_free() {
                 *entry = PinEntry {
@@ -163,7 +163,7 @@ impl PinTableInner {
         Err(ExofsError::TooManyPins)
     }
 
-    /// Libère un pin par indice de slot.
+    /// Releases a pin by slot index.
     fn unpin(&mut self, slot: usize) -> ExofsResult<()> {
         if slot >= MAX_EPOCH_PINS {
             return Err(ExofsError::InvalidPin);
@@ -181,9 +181,9 @@ impl PinTableInner {
         Ok(())
     }
 
-    /// Epoch minimum épinglé (pour le GC — ne pas collecter < cette valeur).
+    /// Minimum pinned epoch (for GC — do not collect < this value).
     fn oldest_pinned_epoch(&self) -> Option<EpochId> {
-        // RÈGLE RECUR-01 : itération linéaire.
+        // RULE RECUR-01: linear iteration.
         let mut min_epoch: Option<u64> = None;
         for entry in &self.entries {
             if !entry.is_free() {
@@ -196,20 +196,20 @@ impl PinTableInner {
         min_epoch.map(EpochId)
     }
 
-    /// Vrai si l'epoch est actuellement épinglé.
+    /// True if the epoch is currently pinned.
     fn is_pinned(&self, epoch_id: EpochId) -> bool {
         self.entries
             .iter()
             .any(|e| !e.is_free() && e.epoch_id == epoch_id.0)
     }
 
-    /// Nombre de pins actifs.
+    /// Number of active pins.
     #[inline]
     fn active_count(&self) -> usize {
         self.count
     }
 
-    /// Retourne un snapshot des métriques.
+    /// Returns a metrics snapshot.
     fn stats_snapshot(&self) -> PinTableStats {
         PinTableStats {
             active_pins: self.count as u64,
@@ -222,21 +222,21 @@ impl PinTableInner {
 }
 
 // =============================================================================
-// Singleton global
+// Global singleton
 // =============================================================================
 
 static EPOCH_PIN_TABLE: SpinLock<PinTableInner> = SpinLock::new(PinTableInner::new());
 
-/// Compteur global de pins acquis (accessible sans lock pour monitoring).
+/// Global counter of acquired pins (lock-free readable for monitoring).
 static GLOBAL_PIN_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // =============================================================================
-// EpochPin — guard RAII
+// EpochPin — RAII guard
 // =============================================================================
 
-/// Guard RAII : épingle un epoch pour la durée de vie de cet objet.
+/// RAII guard: pins an epoch for the lifetime of this object.
 ///
-/// Quand l'EpochPin est droppé, l'epoch est automatiquement désépinglé.
+/// When the EpochPin is dropped, the epoch is automatically unpinned.
 pub struct EpochPin {
     epoch_id: EpochId,
     slot: usize,
@@ -245,16 +245,16 @@ pub struct EpochPin {
 }
 
 impl EpochPin {
-    /// Épingle l'epoch donné et retourne un guard RAII.
+    /// Pins the given epoch and returns an RAII guard.
     ///
-    /// # Erreurs
-    /// - `ExofsError::TooManyPins` si la table est pleine.
-    /// - `ExofsError::InvalidPin` si epoch_id == 0.
+    /// # Errors
+    /// - `ExofsError::TooManyPins` if the table is full.
+    /// - `ExofsError::InvalidPin` if epoch_id == 0.
     pub fn acquire(epoch_id: EpochId, owner: u32) -> ExofsResult<Self> {
         Self::acquire_with_reason(epoch_id, owner, PinReason::Internal, 0)
     }
 
-    /// Épingle avec une raison explicite et un timestamp.
+    /// Pins with an explicit reason and timestamp.
     pub fn acquire_with_reason(
         epoch_id: EpochId,
         owner: u32,
@@ -280,19 +280,19 @@ impl EpochPin {
         })
     }
 
-    /// Retourne l'EpochId épinglé.
+    /// Returns the pinned EpochId.
     #[inline]
     pub fn epoch_id(&self) -> EpochId {
         self.epoch_id
     }
 
-    /// Retourne l'owner du pin.
+    /// Returns the pin owner.
     #[inline]
     pub fn owner(&self) -> u32 {
         self.owner
     }
 
-    /// Retourne la raison du pin.
+    /// Returns the pin reason.
     #[inline]
     pub fn reason(&self) -> PinReason {
         self.reason
@@ -302,7 +302,7 @@ impl EpochPin {
 impl Drop for EpochPin {
     fn drop(&mut self) {
         let mut table = EPOCH_PIN_TABLE.lock();
-        // L'erreur est ignorée : drop ne peut pas propager d'erreur.
+        // Error is ignored: drop cannot propagate errors.
         let _ = table.unpin(self.slot);
         GLOBAL_PIN_COUNT.fetch_sub(1, Ordering::Relaxed);
     }
@@ -319,10 +319,10 @@ impl fmt::Debug for EpochPin {
 }
 
 // =============================================================================
-// PinSnapshot — vue instantanée d'un pin
+// PinSnapshot — point-in-time view of a pin
 // =============================================================================
 
-/// Vue instantanée d'un pin actif (lecture seule, pour diagnostic).
+/// Point-in-time view of an active pin (read-only, for diagnostics).
 #[derive(Copy, Clone, Debug)]
 pub struct PinSnapshot {
     pub epoch_id: EpochId,
@@ -332,9 +332,9 @@ pub struct PinSnapshot {
     pub acquired_at: u64,
 }
 
-/// Retourne les snapshots de tous les pins actifs.
+/// Returns snapshots of all active pins.
 ///
-/// RÈGLE RECUR-01 : itération linéaire.
+/// RULE RECUR-01: linear iteration.
 pub fn list_active_pins() -> alloc::vec::Vec<PinSnapshot> {
     let table = EPOCH_PIN_TABLE.lock();
     let mut result = alloc::vec::Vec::new();
@@ -354,49 +354,49 @@ pub fn list_active_pins() -> alloc::vec::Vec<PinSnapshot> {
 }
 
 // =============================================================================
-// API publique pour le GC et le scheduler
+// Public API for GC and scheduler
 // =============================================================================
 
-/// Retourne l'epoch le plus ancien actuellement épinglé, ou `None`.
+/// Returns the oldest currently pinned epoch, or `None`.
 ///
-/// Le GC utilise cette valeur pour ne pas collecter les objets créés
-/// dans ou après cet epoch.
+/// GC uses this value to avoid collecting objects created
+/// in or after this epoch.
 pub fn oldest_pinned_epoch() -> Option<EpochId> {
     EPOCH_PIN_TABLE.lock().oldest_pinned_epoch()
 }
 
-/// Vrai si l'epoch donné est actuellement épinglé.
+/// True if the given epoch is currently pinned.
 pub fn is_epoch_pinned(epoch_id: EpochId) -> bool {
     EPOCH_PIN_TABLE.lock().is_pinned(epoch_id)
 }
 
-/// Nombre de pins actifs (lecture rapide depuis compteur atomique).
+/// Number of active pins (fast read from atomic counter).
 #[inline]
 pub fn active_pin_count() -> u64 {
     GLOBAL_PIN_COUNT.load(Ordering::Relaxed)
 }
 
-/// Retourne les statistiques de la table de pins.
+/// Returns statistics for the pin table.
 pub fn pin_table_stats() -> PinTableStats {
     EPOCH_PIN_TABLE.lock().stats_snapshot()
 }
 
 // =============================================================================
-// PinTableStats — métriques de la table
+// PinTableStats — table metrics
 // =============================================================================
 
-/// Métriques non-atomiques de la table de pins.
+/// Non-atomic metrics for the pin table.
 #[derive(Copy, Clone, Debug)]
 pub struct PinTableStats {
-    /// Nombre de pins actifs en ce moment.
+    /// Number of currently active pins.
     pub active_pins: u64,
-    /// Pic maximum de pins simultanés.
+    /// Peak simultaneous pins.
     pub peak_concurrent: u64,
-    /// Total de pins acquis depuis le boot.
+    /// Total pins acquired since boot.
     pub total_acquired: u64,
-    /// Total de pins relâchés depuis le boot.
+    /// Total pins released since boot.
     pub total_released: u64,
-    /// Epoch le plus ancien épinglé (None = aucun pin actif).
+    /// Oldest pinned epoch (None = no active pin).
     pub oldest_pinned: Option<EpochId>,
 }
 
@@ -418,11 +418,11 @@ impl fmt::Display for PinTableStats {
 // Validation
 // =============================================================================
 
-/// Valide qu'un slot de pin est cohérent (pour le monitoring/assert).
+/// Validates that the pin table is consistent (for monitoring/asserts).
 pub fn validate_pin_table() -> bool {
     let table = EPOCH_PIN_TABLE.lock();
     let active = table.entries.iter().filter(|e| !e.is_free()).count();
-    // Un slot actif ne doit jamais avoir epoch_id == 0.
+    // An active slot must never have epoch_id == 0.
     let no_zero = table
         .entries
         .iter()

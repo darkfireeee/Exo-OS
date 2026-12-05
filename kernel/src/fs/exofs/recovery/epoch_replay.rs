@@ -1,15 +1,15 @@
-//! epoch_replay.rs — Rejoue le journal d'epoch pour récupérer une transaction incomplète.
+//! epoch_replay.rs — Replays the epoch journal to recover an incomplete transaction.
 //!
-//! Lors d'un arrêt brutal, une epoch peut être partiellement écrite sur disque.
-//! Ce module lit le journal d'epoch LBA par LBA, valide chaque entrée (magic +
-//! Blake3/checksum) puis réécrit les blocs de données dans l'ordre correct.
+//! During an unexpected shutdown, an epoch may be partially written to disk.
+//! This module reads the epoch journal LBA by LBA, validates each entry (magic +
+//! Blake3/checksum), and rewrites data blocks in the proper order.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : magic de l'`EpochRecord` vérifié EN PREMIER.
-//! - **HASH-02** : `verify_blob_id` sur les données raw AVANT le replay.
-//! - **ARITH-02** : `checked_add` sur les LBA.
-//! - **WRITE-02** : vérification implicite via `BlockDevice::write_block`.
-//! - **RÈGLE 7** : barrière `SeqCst` entre les trois phases data→root→record.
+//! # Applied spec rules
+//! - **HDR-03**: `EpochRecord` magic verified FIRST.
+//! - **HASH-02**: `verify_blob_id` on raw data BEFORE replay.
+//! - **ARITH-02**: `checked_add` on LBAs.
+//! - **WRITE-02**: implicit verification via `BlockDevice::write_block`.
+//! - **RULE 7**: `SeqCst` barrier between the three phases data→root→record.
 
 extern crate alloc;
 use super::block_io::{read_array, read_bytes, read_bytes_at, write_bytes};
@@ -24,32 +24,32 @@ use crate::fs::exofs::core::{BlobId, EpochId, ExofsError, ExofsResult};
 use alloc::vec;
 use core::sync::atomic::Ordering;
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Magic d'un enregistrement d'epoch : "EPOCHREC".
+/// Magic of an epoch record: "EPOCHREC".
 pub const EPOCH_RECORD_MAGIC: u64 = 0x434552484350455F; // "EPOCHREC" LE
 
-/// Taille d'un enregistrement d'epoch on-disk.
+/// Size of an on-disk epoch record.
 pub const EPOCH_RECORD_SIZE: usize = 96;
 
-/// Magic d'entête du journal d'epoch.
+/// Magic of the epoch journal header.
 pub const EPOCH_JOURNAL_HDR_MAGIC: u64 = 0x4A4E4C504F434845; // "EPOCHJNL"
 
-/// Taille d'entête du journal.
+/// Size of the journal header.
 pub const EPOCH_JOURNAL_HDR_SIZE: usize = 64;
 
-/// Nombre maximal d'enregistrements par epoch.
+/// Maximum number of records per epoch.
 pub const EPOCH_RECORD_MAX: usize = 65536;
 
-/// LBA de départ du journal d'epoch par défaut.
+/// Default starting LBA of the epoch journal.
 pub const EPOCH_JOURNAL_DEFAULT_LBA: u64 = 0x1000;
 
-// ── En-tête du journal d'epoch ────────────────────────────────────────────────
+// ── Epoch journal header ─────────────────────────────────────────────────────
 
-/// En-tête on-disk du journal d'epoch — `repr(C)`, 64 octets.
+/// On-disk epoch journal header — `repr(C)`, 64 bytes.
 ///
 /// # ONDISK-03
-/// Pas d'`AtomicU64`.
+/// No `AtomicU64`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct EpochJournalHeaderDisk {
@@ -59,19 +59,19 @@ pub struct EpochJournalHeaderDisk {
     pub version: u8,
     /// Flags (bit 0 = sealed, bit 1 = committed).
     pub flags: u8,
-    /// Rembourrage.
+    /// Padding.
     pub _pad0: [u8; 6],
-    /// EpochId de ce journal.
+    /// EpochId of this journal.
     pub epoch_id: u64,
-    /// Nombre d'enregistrements dans ce journal.
+    /// Number of records in this journal.
     pub n_records: u32,
-    /// Rembourrage.
+    /// Padding.
     pub _pad1: u32,
-    /// LBA du premier enregistrement.
+    /// LBA of the first record.
     pub first_lba: u64,
-    /// Checksum CRC32 du champ `n_records` + `first_lba` + `epoch_id`.
+    /// CRC32 checksum of `n_records` + `first_lba` + `epoch_id`.
     pub crc32: u32,
-    /// Rembourrage final.
+    /// Final padding.
     pub _pad2: [u8; 20],
 }
 
@@ -81,13 +81,13 @@ const _: () = assert!(
 );
 
 impl EpochJournalHeaderDisk {
-    /// Désérialise depuis 64 octets avec vérification HDR-03.
+    /// Deserializes from 64 bytes with HDR-03 verification.
     ///
     /// # HDR-03
     /// 1. magic == EPOCH_JOURNAL_HDR_MAGIC
     /// 2. version == 1
     pub fn from_bytes(buf: &[u8; EPOCH_JOURNAL_HDR_SIZE]) -> ExofsResult<Self> {
-        // 1. Magic EN PREMIER.
+        // 1. Magic FIRST.
         let magic = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
         if magic != EPOCH_JOURNAL_HDR_MAGIC {
             return Err(ExofsError::InvalidMagic);
@@ -99,35 +99,35 @@ impl EpochJournalHeaderDisk {
         read_pod(buf)
     }
 
-    /// `true` si l'epoch est committée (toutes les données sont persistantes).
+    /// `true` if the epoch is committed (all data is persistent).
     #[inline]
     pub fn is_committed(&self) -> bool {
         self.flags & 0x02 != 0
     }
 
-    /// `true` si le journal est scellé (plus d'ajout possible).
+    /// `true` if the journal is sealed (no further appends allowed).
     #[inline]
     pub fn is_sealed(&self) -> bool {
         self.flags & 0x01 != 0
     }
 }
 
-// ── Enregistrement d'epoch ────────────────────────────────────────────────────
+// ── Epoch record ─────────────────────────────────────────────────────────────
 
-/// Enregistrement on-disk d'une opération dans le journal d'epoch — 96 octets.
+/// On-disk record of an operation in the epoch journal — 96 bytes.
 ///
 /// # ONDISK-03
-/// Pas d'`AtomicU64`.
+/// No `AtomicU64`.
 ///
 /// # Layout
 /// ```text
 /// off  0 : magic      u64   8B
 /// off  8 : epoch_id   u64   8B
 /// off 16 : blob_id    [u8;32] 32B
-/// off 48 : data_lba   u64   8B  — LBA de destination des données
-/// off 56 : data_len   u32   4B  — taille en octets
-/// off 60 : seq_num    u32   4B  — numéro de séquence dans l'epoch
-/// off 64 : data_hash  [u8;32] 32B — Blake3 des données (HASH-02)
+/// off 48 : data_lba   u64   8B  — destination data LBA
+/// off 56 : data_len   u32   4B  — size in bytes
+/// off 60 : seq_num    u32   4B  — sequence number within the epoch
+/// off 64 : data_hash  [u8;32] 32B — Blake3 of data (HASH-02)
 /// total : 96B
 /// ```
 #[repr(C)]
@@ -135,17 +135,17 @@ impl EpochJournalHeaderDisk {
 pub struct EpochRecord {
     /// Magic "EPOCHREC".
     pub magic: u64,
-    /// EpochId associée.
+    /// Associated EpochId.
     pub epoch_id: u64,
-    /// BlobId des données (HASH-02 : calculé sur les données RAW).
+    /// BlobId of the data (HASH-02: computed over RAW data).
     pub blob_id: [u8; 32],
-    /// LBA de destination.
+    /// Destination LBA.
     pub data_lba: u64,
-    /// Taille des données en octets.
+    /// Data size in bytes.
     pub data_len: u32,
-    /// Numéro de séquence.
+    /// Sequence number.
     pub seq_num: u32,
-    /// Blake3 des données (pour vérification HASH-02).
+    /// Blake3 of data (for HASH-02 verification).
     pub data_hash: [u8; 32],
 }
 
@@ -155,10 +155,10 @@ const _: () = assert!(
 );
 
 impl EpochRecord {
-    /// Désérialise depuis un buffer de 96 octets.
+    /// Deserializes from a 96-byte buffer.
     ///
     /// # HDR-03
-    /// magic vérifié EN PREMIER.
+    /// magic verified FIRST.
     pub fn from_bytes(buf: &[u8; EPOCH_RECORD_SIZE]) -> ExofsResult<Self> {
         let magic = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
         if magic != EPOCH_RECORD_MAGIC {
@@ -167,30 +167,30 @@ impl EpochRecord {
         read_pod(buf)
     }
 
-    /// Sérialise en 96 octets.
+    /// Serializes into 96 bytes.
     pub fn to_bytes(&self) -> [u8; EPOCH_RECORD_SIZE] {
         write_pod::<Self, EPOCH_RECORD_SIZE>(self)
     }
 
-    /// Retourne le `BlobId` de cet enregistrement.
+    /// Returns the `BlobId` of this record.
     #[inline]
     pub fn blob_id(&self) -> BlobId {
         BlobId(self.blob_id)
     }
 }
 
-// ── Options de replay ─────────────────────────────────────────────────────────
+// ── Replay options ───────────────────────────────────────────────────────────
 
-/// Options de configuration du replay d'epoch.
+/// Configuration options for epoch replay.
 #[derive(Clone, Copy, Debug)]
 pub struct EpochReplayOptions {
-    /// LBA de départ du journal d'epoch.
+    /// Starting LBA of the epoch journal.
     pub journal_lba: u64,
-    /// Nombre maximal d'enregistrements à traiter.
+    /// Maximum number of records to process.
     pub max_records: usize,
-    /// Mode dry-run : lit et valide sans écrire.
+    /// Dry-run mode: reads and validates without writing.
     pub dry_run: bool,
-    /// Arrêter au premier enregistrement invalide.
+    /// Stop on the first invalid record.
     pub stop_on_invalid: bool,
 }
 
@@ -205,62 +205,62 @@ impl Default for EpochReplayOptions {
     }
 }
 
-// ── Résultat du replay ────────────────────────────────────────────────────────
+// ── Replay result ────────────────────────────────────────────────────────────
 
-/// Résultat de la séquence de replay.
+/// Result of the replay sequence.
 #[derive(Clone, Debug)]
 pub struct ReplayResult {
-    /// EpochId traitée.
+    /// Processed EpochId.
     pub epoch_id: EpochId,
-    /// Nombre d'enregistrements rejoués.
+    /// Number of replayed records.
     pub n_replayed: u32,
-    /// Nombre d'enregistrements ignorés (magic invalide, epoch différente…).
+    /// Number of skipped records (invalid magic, different epoch…).
     pub n_skipped: u32,
-    /// Nombre d'enregistrements avec checksum échoué.
+    /// Number of records with failed checksum.
     pub n_hash_fail: u32,
-    /// Nombre d'enregistrements avec erreur I/O.
+    /// Number of records with I/O error.
     pub n_io_error: u32,
-    /// `true` si le journal était marqué comme committed.
+    /// `true` if the journal was marked committed.
     pub was_committed: bool,
 }
 
 impl ReplayResult {
-    /// `true` si le replay s'est terminé sans erreur.
+    /// `true` if the replay completed without errors.
     #[inline]
     pub fn is_clean(&self) -> bool {
         self.n_hash_fail == 0 && self.n_io_error == 0
     }
 
-    /// Nombre total d'anomalies rencontrées.
+    /// Total number of anomalies encountered.
     #[inline]
     pub fn total_anomalies(&self) -> u32 {
         self.n_hash_fail.saturating_add(self.n_io_error)
     }
 }
 
-// ── Moteur de replay ──────────────────────────────────────────────────────────
+// ── Replay engine ────────────────────────────────────────────────────────────
 
-/// Moteur de replay du journal d'epoch.
+/// Epoch journal replay engine.
 pub struct EpochReplay;
 
 impl EpochReplay {
-    /// Rejoue le journal d'epoch `epoch_id` avec les options par défaut.
+    /// Replays the epoch journal for `epoch_id` with default options.
     pub fn replay(device: &mut dyn BlockDevice, epoch_id: EpochId) -> ExofsResult<ReplayResult> {
         Self::replay_with_options(device, epoch_id, &EpochReplayOptions::default())
     }
 
-    /// Rejoue le journal d'epoch avec des options personnalisées.
+    /// Replays the epoch journal with custom options.
     ///
-    /// # Séquence (RÈGLE 7 : data → root → record)
-    /// 1. Lire l'en-tête du journal (HDR-03).
-    /// 2. Pour chaque enregistrement :
-    ///    a. Lire les données source.
-    ///    b. HASH-02 : `verify_blob_id` sur les données RAW.
-    ///    c. Barrière `SeqCst` (data).
-    ///    d. Réécrire les données à `data_lba`.
-    ///    e. Barrière `SeqCst` (root).
-    ///    f. Flush NVMe.
-    /// 3. Retourner `ReplayResult`.
+    /// # Sequence (RULE 7: data → root → record)
+    /// 1. Read the journal header (HDR-03).
+    /// 2. For each record:
+    ///    a. Read the source data.
+    ///    b. HASH-02: `verify_blob_id` on RAW data.
+    ///    c. `SeqCst` barrier (data).
+    ///    d. Rewrite the data to `data_lba`.
+    ///    e. `SeqCst` barrier (root).
+    ///    f. NVMe flush.
+    /// 3. Return `ReplayResult`.
     pub fn replay_with_options(
         device: &mut dyn BlockDevice,
         epoch_id: EpochId,
@@ -268,7 +268,7 @@ impl EpochReplay {
     ) -> ExofsResult<ReplayResult> {
         RECOVERY_LOG.log_replay_start(epoch_id.0);
 
-        // ── Phase 0 : lecture de l'en-tête du journal ──────────────────────
+        // ── Phase 0: read journal header ───────────────────────────────────
         let hdr_buf = read_array::<EPOCH_JOURNAL_HDR_SIZE>(device, opts.journal_lba)
             .map_err(|_| ExofsError::IoError)?;
 
@@ -277,7 +277,7 @@ impl EpochReplay {
             e
         })?;
 
-        // Vérifier que l'epoch correspond.
+        // Verify that the epoch matches.
         if journal_hdr.epoch_id != epoch_id.0 {
             return Err(ExofsError::InvalidArgument);
         }
@@ -294,7 +294,7 @@ impl EpochReplay {
             was_committed,
         };
 
-        // ── Phase 1 : replay des enregistrements ───────────────────────────
+        // ── Phase 1: replay records ────────────────────────────────────────
         let first_record_lba = journal_hdr.first_lba;
 
         for seq in 0..n_records {
@@ -310,11 +310,11 @@ impl EpochReplay {
                 continue;
             }
 
-            // HDR-03 : magic EN PREMIER.
+            // HDR-03: magic FIRST.
             let rec = match EpochRecord::from_bytes(&rec_buf) {
                 Ok(r) => r,
                 Err(ExofsError::InvalidMagic) => {
-                    // Fin du journal (pas d'enregistrement à cette position).
+                    // End of journal (no record at this position).
                     break;
                 }
                 Err(_) => {
@@ -323,13 +323,13 @@ impl EpochReplay {
                 }
             };
 
-            // Vérifier l'epoch.
+            // Verify epoch.
             if rec.epoch_id != epoch_id.0 {
                 result.n_skipped = result.n_skipped.saturating_add(1);
                 continue;
             }
 
-            // Vérifier la taille et les bornes LBA.
+            // Verify size and LBA bounds.
             if rec.data_len == 0 || rec.data_len as u64 > 64 * 1024 * 1024 {
                 result.n_skipped = result.n_skipped.saturating_add(1);
                 continue;
@@ -345,7 +345,7 @@ impl EpochReplay {
                 continue;
             }
 
-            // Lire les données source.
+            // Read source data.
             let data_len = rec.data_len as usize;
             let mut data_buf = vec![0u8; data_len];
             if read_bytes(device, rec.data_lba, &mut data_buf).is_err() {
@@ -356,10 +356,10 @@ impl EpochReplay {
                 continue;
             }
 
-            // HASH-02 : vérifier le BlobId sur les données RAW AVANT replay.
+            // HASH-02: verify BlobId on RAW data BEFORE replay.
             let blob_id = rec.blob_id();
             if !verify_blob_id(&blob_id, &data_buf) {
-                // Vérification secondaire : comparer le data_hash Blake3.
+                // Secondary check: compare Blake3 data_hash.
                 let computed_hash = blake3_hash(&data_buf);
                 if computed_hash != rec.data_hash {
                     result.n_hash_fail = result.n_hash_fail.saturating_add(1);
@@ -371,18 +371,18 @@ impl EpochReplay {
                 }
             }
 
-            // Mode dry-run : ne pas écrire.
+            // Dry-run mode: do not write.
             if opts.dry_run {
                 result.n_replayed = result.n_replayed.saturating_add(1);
                 continue;
             }
 
-            // ── RÈGLE 7 : barrières dans l'ordre data → root → record ──────
+            // ── RULE 7: barriers in order data → root → record ─────────────
 
-            // Barrière 1 : avant écriture des données.
+            // Barrier 1: before writing data.
             core::sync::atomic::fence(Ordering::SeqCst);
 
-            // Écriture des données.
+            // Write data.
             if write_bytes(device, rec.data_lba, &data_buf).is_err() {
                 result.n_io_error = result.n_io_error.saturating_add(1);
                 if opts.stop_on_invalid {
@@ -391,10 +391,10 @@ impl EpochReplay {
                 continue;
             }
 
-            // Barrière 2 : après données, avant root.
+            // Barrier 2: after data, before root.
             core::sync::atomic::fence(Ordering::SeqCst);
 
-            // Flush intermédiaire (root barrier).
+            // Intermediate flush (root barrier).
             if let Err(_) = device.flush() {
                 result.n_io_error = result.n_io_error.saturating_add(1);
                 if opts.stop_on_invalid {
@@ -403,13 +403,13 @@ impl EpochReplay {
                 continue;
             }
 
-            // Barrière 3 : après root, avant enregistrement du record.
+            // Barrier 3: after root, before recording the record.
             core::sync::atomic::fence(Ordering::SeqCst);
 
             result.n_replayed = result.n_replayed.saturating_add(1);
         }
 
-        // Flush final.
+        // Final flush.
         if let Err(e) = device.flush() {
             result.n_io_error = result.n_io_error.saturating_add(1);
             if opts.stop_on_invalid {
@@ -423,9 +423,9 @@ impl EpochReplay {
         Ok(result)
     }
 
-    /// Valide le journal sans replay (mode lecture seule).
+    /// Validates the journal without replaying (read-only mode).
     ///
-    /// Retourne le nombre d'enregistrements valides et les statistiques.
+    /// Returns the number of valid records and statistics.
     pub fn validate_journal(
         device: &dyn BlockDevice,
         epoch_id: EpochId,
@@ -466,12 +466,12 @@ impl EpochReplay {
                 break;
             }
 
-            // Vérifier le hash sans relire les données (contrôle rapide).
+            // Verify hash without re-reading data (fast check).
             valid += 1;
-            let _ = rec; // supprime l'avertissement
+            let _ = rec; // suppress warning
         }
 
-        let _ = bad_hash; // Calculé dans replay complet.
+        let _ = bad_hash; // Computed during full replay.
 
         Ok(JournalValidationReport {
             epoch_id,
@@ -484,42 +484,42 @@ impl EpochReplay {
         })
     }
 
-    /// Construit le LBA de journal depuis le LBA du slot sélectionné.
+    /// Derives the journal LBA from the selected slot's LBA.
     pub fn journal_lba_from_slot_result(slot: &super::slot_recovery::SlotRecoveryResult) -> u64 {
         slot.journal_lba
     }
 }
 
-// ── Rapport de validation du journal ─────────────────────────────────────────
+// ── Journal validation report ────────────────────────────────────────────────
 
-/// Résultat de la validation (lecture seule) d'un journal d'epoch.
+/// Result of read-only validation of an epoch journal.
 #[derive(Clone, Copy, Debug)]
 pub struct JournalValidationReport {
-    /// EpochId contrôlée.
+    /// Checked EpochId.
     pub epoch_id: EpochId,
-    /// LBA du journal.
+    /// Journal LBA.
     pub journal_lba: u64,
-    /// Nombre d'enregistrements déclarés dans l'en-tête.
+    /// Number of records declared in the header.
     pub n_declared: u32,
-    /// Nombre d'enregistrements valides lus.
+    /// Number of valid records read.
     pub n_valid: u32,
-    /// Nombre d'enregistrements avec magic invalide.
+    /// Number of records with invalid magic.
     pub n_bad_magic: u32,
-    /// `true` si le journal est marqué committed.
+    /// `true` if the journal is marked committed.
     pub is_committed: bool,
-    /// `true` si le journal est scellé.
+    /// `true` if the journal is sealed.
     pub is_sealed: bool,
 }
 
 impl JournalValidationReport {
-    /// `true` si le journal est complet et cohérent.
+    /// `true` if the journal is complete and consistent.
     #[inline]
     pub fn is_consistent(&self) -> bool {
         self.n_bad_magic == 0 && self.n_valid == self.n_declared && self.is_committed
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;

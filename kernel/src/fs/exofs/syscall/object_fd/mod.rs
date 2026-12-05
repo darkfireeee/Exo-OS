@@ -1,4 +1,4 @@
-//! # fs/exofs/syscall/object_fd/mod.rs — Table de descripteurs de fichiers ExoFS (façade)
+//! # fs/exofs/syscall/object_fd/mod.rs — ExoFS file descriptor table (facade)
 
 pub mod entry;
 pub mod flags;

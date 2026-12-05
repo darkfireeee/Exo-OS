@@ -1,25 +1,25 @@
 // kernel/src/fs/exofs/epoch/epoch_recovery.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Récupération de l'Epoch actif au montage
+// Active Epoch recovery at mount time
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Algorithme :
-//   1. Lire les 3 slots (A, B, C) et valider magic + checksum (CHAIN-01).
-//   2. Sélectionner le slot avec max(epoch_id) parmi les valides.
-//   3. Vérifier l'intégrité de l'EpochRoot pointé par ce record (CHAIN-01).
-//   4. Reconstruire le EpochSlotSelector pour les commits futurs.
-//   5. Optionnellement rejouer le redo log si RECOVERING flag présent.
-//   6. Retourner le EpochId actif + diagnostics.
+// Algorithm:
+//   1. Read the 3 slots (A, B, C) and validate magic + checksum (CHAIN-01).
+//   2. Select the slot with max(epoch_id) among valid ones.
+//   3. Verify the integrity of the EpochRoot pointed to by this record (CHAIN-01).
+//   4. Rebuild the EpochSlotSelector for future commits.
+//   5. Optionally replay the redo log if RECOVERING flag is present.
+//   6. Return the active EpochId + diagnostics.
 //
-// Si seulement 1/3 slots valides → mode dégradé (RULE EPOCH-04).
-// Si 0/3 slots valides → Err(ExofsError::NoValidEpoch) = volume neuf.
+// If only 1/3 slots valid → degraded mode (RULE EPOCH-04).
+// If 0/3 slots valid → Err(ExofsError::NoValidEpoch) = fresh volume.
 //
-// RÈGLE CHAIN-01 : magic + checksum par page AVANT lecture des entrées.
-// RÈGLE DAG-01   : pas d'import storage/ — callbacks injectés.
-// RÈGLE ARITH-02 : checked_add / saturating_* pour toute arithmétique.
-// RÈGLE OOM-02   : try_reserve avant push.
+// RULE CHAIN-01 : magic + checksum per page BEFORE reading entries.
+// RULE DAG-01   : no storage/ import — callbacks injected.
+// RULE ARITH-02 : checked_add / saturating_* for all arithmetic.
+// RULE OOM-02   : try_reserve before push.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -31,27 +31,27 @@ use crate::fs::exofs::epoch::epoch_slots::{parse_slot_data, EpochSlot, EpochSlot
 use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
 // =============================================================================
-// Phase de récupération
+// Recovery phase
 // =============================================================================
 
-/// Phase en cours dans la procédure de récupération epoch.
+/// Current phase in the epoch recovery procedure.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryPhase {
-    /// Initialisation — aucune phase lancée.
+    /// Initialization — no phase started.
     Idle,
-    /// Lecture des slots A/B/C.
+    /// Reading slots A/B/C.
     ReadingSlots,
-    /// Sélection du slot actif parmi les valides.
+    /// Selecting the active slot among valid ones.
     SelectingActiveSlot,
-    /// Vérification de l'EpochRoot pointé par le record actif.
+    /// Verifying the EpochRoot pointed to by the active record.
     VerifyingEpochRoot,
-    /// Relecture du redo log (flag RECOVERING présent).
+    /// Replaying the redo log (RECOVERING flag present).
     ReplayingRedoLog,
-    /// Mise à jour du superblock in-memory.
+    /// Updating the in-memory superblock.
     UpdatingSuperblock,
-    /// Récupération terminée avec succès.
+    /// Recovery completed successfully.
     Complete,
-    /// Récupération échouée.
+    /// Recovery failed.
     Failed,
 }
 
@@ -71,44 +71,44 @@ impl fmt::Display for RecoveryPhase {
 }
 
 // =============================================================================
-// Résultat de récupération
+// Recovery result
 // =============================================================================
 
-/// Résultat de la procédure de récupération de l'epoch actif.
+/// Result of the active epoch recovery procedure.
 #[derive(Debug)]
 pub struct RecoveryResult {
-    /// Epoch actif retrouvé.
+    /// Recovered active epoch.
     pub active_epoch_id: EpochId,
-    /// Slot contenant l'EpochRecord actif.
+    /// Slot containing the active EpochRecord.
     pub active_slot: EpochSlot,
-    /// Nombre de slots sains (0–3).
+    /// Number of healthy slots (0–3).
     pub valid_slot_count: u8,
-    /// Sélecteur prêt à l'emploi pour les commits suivants.
+    /// Ready-to-use selector for subsequent commits.
     pub slot_selector: EpochSlotSelector,
-    /// Vrai si l'epoch retrouvé avait le flag RECOVERING (crash précédent).
+    /// True if the recovered epoch had the RECOVERING flag (prior crash).
     pub needs_redo: bool,
-    /// Diagnostics détaillés de la récupération.
+    /// Detailed recovery diagnostics.
     pub diagnostics: RecoveryDiagnostics,
 }
 
 // =============================================================================
-// Diagnostics de récupération
+// Recovery diagnostics
 // =============================================================================
 
-/// Résultat de vérification pour un slot individuel.
+/// Verification result for an individual slot.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SlotCheckResult {
-    /// Slot valide avec l'epoch_id lu.
+    /// Valid slot with the epoch_id read.
     Valid(u64),
-    /// Slot vide (volume neuf ou blank).
+    /// Empty slot (fresh or blank volume).
     Empty,
-    /// Erreur I/O lors de la lecture.
+    /// I/O error during read.
     IoError,
-    /// Checksum invalide.
+    /// Invalid checksum.
     ChecksumMismatch,
-    /// Magic invalide.
+    /// Invalid magic.
     MagicMismatch,
-    /// Slot non encore vérifié.
+    /// Slot not yet checked.
     NotChecked,
 }
 
@@ -125,25 +125,25 @@ impl fmt::Display for SlotCheckResult {
     }
 }
 
-/// Diagnostics complets de la procédure de récupération.
+/// Complete diagnostics for the recovery procedure.
 #[derive(Debug)]
 pub struct RecoveryDiagnostics {
-    /// Résultat par slot : [A, B, C].
+    /// Per-slot result: [A, B, C].
     pub slot_results: [SlotCheckResult; 3],
-    /// Vrai si l'EpochRoot du record actif est valide.
+    /// True if the active record's EpochRoot is valid.
     pub epoch_root_valid: bool,
-    /// Nombre d'epochs rejoués depuis le redo log (0 si pas de crash).
+    /// Number of epochs replayed from the redo log (0 if no crash).
     pub redo_epochs_replayed: u32,
-    /// Vrai si montage en mode dégradé (< 3 slots valides).
+    /// True if mounted in degraded mode (< 3 valid slots).
     pub degraded_mode: bool,
-    /// Phase finale atteinte.
+    /// Final phase reached.
     pub final_phase: RecoveryPhase,
-    /// Durée totale de récupération en cycles TSC.
+    /// Total recovery duration in TSC cycles.
     pub duration_cycles: u64,
 }
 
 impl RecoveryDiagnostics {
-    /// Crée des diagnostics vierges.
+    /// Creates blank diagnostics.
     fn new() -> Self {
         Self {
             slot_results: [SlotCheckResult::NotChecked; 3],
@@ -175,62 +175,62 @@ impl fmt::Display for RecoveryDiagnostics {
 }
 
 // =============================================================================
-// Callbacks injectés (DAG-01 : pas d'import storage/)
+// Injected callbacks (DAG-01: no storage/ import)
 // =============================================================================
 
-/// Fonction de lecture d'un bloc de 104 octets à l'offset donné.
-/// Signature : (offset, buf) → Ok(()) ou Err.
+/// Read function for a 104-byte block at the given offset.
+/// Signature: (offset, buf) → Ok(()) or Err.
 pub type ReadFn<'a> = &'a dyn Fn(DiskOffset, &mut [u8; 104]) -> ExofsResult<()>;
 
-/// Fonction de lecture d'une page EpochRoot complète.
-/// Signature : (offset, buf, max_len) → Ok(()) ou Err.
+/// Read function for a complete EpochRoot page.
+/// Signature: (offset, buf, max_len) → Ok(()) or Err.
 pub type ReadPageFn<'a> = &'a dyn Fn(DiskOffset, &mut Vec<u8>, usize) -> ExofsResult<()>;
 
-/// Callback de mise à jour de l'EpochId courant (injecté par storage layer).
-/// Signature : (new_epoch_id) → Ok(()) ou Err.
+/// Callback to update the current EpochId (injected by storage layer).
+/// Signature: (new_epoch_id) → Ok(()) or Err.
 pub type SetEpochFn<'a> = &'a dyn Fn(EpochId) -> ExofsResult<()>;
 
-/// Horloge TSC injectée.
+/// Injected TSC clock.
 pub type TscFn<'a> = &'a dyn Fn() -> u64;
 
 // =============================================================================
-// Paramètres de récupération
+// Recovery parameters
 // =============================================================================
 
-/// Paramètres regroupés pour la procédure de récupération.
+/// Bundled parameters for the recovery procedure.
 pub struct RecoveryParams<'a> {
-    /// Taille totale du volume en octets (pour le calcul de l'offset slot C).
+    /// Total volume size in bytes (for computing slot C offset).
     pub disk_size: DiskOffset,
-    /// Fonction de lecture 104 octets.
+    /// 104-byte read function.
     pub read_fn: ReadFn<'a>,
-    /// Fonction de lecture d'une page (EpochRoot).
+    /// Page read function (EpochRoot).
     pub read_page: ReadPageFn<'a>,
-    /// Callback pour mettre à jour l'epoch courant dans le superblock.
+    /// Callback to update the current epoch in the superblock.
     pub set_epoch_fn: SetEpochFn<'a>,
-    /// Timestamp TSC (pour mesure de durée).
+    /// TSC timestamp (for duration measurement).
     pub tsc_fn: TscFn<'a>,
-    /// Taille d'une page EpochRoot (généralement 4096).
+    /// Size of an EpochRoot page (typically 4096).
     pub page_size: usize,
 }
 
 // =============================================================================
-// Procédure principale de récupération
+// Main recovery procedure
 // =============================================================================
 
-/// Récupère l'Epoch actif en lisant et validant les 3 slots.
+/// Recovers the active Epoch by reading and validating all 3 slots.
 ///
-/// # Paramètres
-/// - `params` : tous les paramètres regroupés (callbacks injectés, DAG-01).
+/// # Parameters
+/// - `params` : all bundled parameters (injected callbacks, DAG-01).
 ///
-/// # Retour
-/// - `Ok(RecoveryResult)` en cas de succès.
-/// - `Err(ExofsError::NoValidEpoch)` si aucun epoch valide (volume neuf).
-/// - Autres erreurs : I/O failure critique.
+/// # Returns
+/// - `Ok(RecoveryResult)` on success.
+/// - `Err(ExofsError::NoValidEpoch)` if no valid epoch exists (fresh volume).
+/// - Other errors: critical I/O failure.
 ///
 /// # Invariants
-/// - Magic TOUJOURS vérifié avant checksum (CHAIN-01).
-/// - Aucune acquisition de EPOCH_COMMIT_LOCK ici (DEAD-01).
-/// - Pas d'allocation infinie — tout Vec est pré-réservé (OOM-02).
+/// - Magic ALWAYS verified before checksum (CHAIN-01).
+/// - No acquisition of EPOCH_COMMIT_LOCK here (DEAD-01).
+/// - No unbounded allocation — every Vec is pre-reserved (OOM-02).
 pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryResult> {
     let start_tsc = (params.tsc_fn)();
     let mut diag = RecoveryDiagnostics::new();
@@ -246,7 +246,7 @@ pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryR
     let mut selector = EpochSlotSelector::new(disk_size);
     let mut records: [Option<EpochRecord>; 3] = [None, None, None];
 
-    // ── Étape 1 : lecture et validation des 3 slots ─────────────────────────
+    // ── Step 1: read and validate all 3 slots ──────────────────────────────
     let slots = [EpochSlot::A, EpochSlot::B, EpochSlot::C];
     for &slot in &slots {
         let idx = slot as usize;
@@ -278,12 +278,12 @@ pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryR
                 records[idx] = Some(record);
             }
             Ok(None) => {
-                // Slot vide (nouveau volume, ou slot jamais encore écrit).
+                // Empty slot (new volume, or slot never written yet).
                 diag.slot_results[idx] = SlotCheckResult::Empty;
                 selector.update_slot(slot, false, 0);
             }
             Err(ExofsError::ChecksumMismatch) => {
-                // RÈGLE CHAIN-01 : checksum invalide = slot corrompu.
+                // RULE CHAIN-01: invalid checksum = corrupted slot.
                 diag.slot_results[idx] = SlotCheckResult::ChecksumMismatch;
                 selector.update_slot(slot, false, 0);
                 EPOCH_STATS.inc_recovery_checksum_errors();
@@ -297,7 +297,7 @@ pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryR
         }
     }
 
-    // ── Étape 2 : sélection du slot actif ──────────────────────────────────
+    // ── Step 2: select active slot ─────────────────────────────────────────
     diag.final_phase = RecoveryPhase::SelectingActiveSlot;
 
     let valid_count = selector.valid_count();
@@ -313,12 +313,12 @@ pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryR
         .as_ref()
         .ok_or(ExofsError::CorruptedStructure)?;
 
-    // ── Étape 3 : vérification de l'EpochRoot pointé (CHAIN-01) ────────────
+    // ── Step 3: verify pointed EpochRoot (CHAIN-01) ────────────────────────
     diag.final_phase = RecoveryPhase::VerifyingEpochRoot;
     let root_offset = DiskOffset(active_record.root_offset);
 
     if root_offset.0 != 0 {
-        // Alloue une page tampon — préréservée (OOM-02).
+        // Allocate a buffer page — pre-reserved (OOM-02).
         let mut page_buf: Vec<u8> = Vec::new();
         page_buf
             .try_reserve(page_size)
@@ -327,15 +327,15 @@ pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryR
 
         (params.read_page)(root_offset, &mut page_buf, page_size)?;
 
-        // RÈGLE CHAIN-01 : magic AVANT checksum.
+        // RULE CHAIN-01: magic BEFORE checksum.
         verify_epoch_root_page(&page_buf)?;
         diag.epoch_root_valid = true;
     } else {
-        // Offset zéro = epoch vide (premier commit jamais créé).
+        // Zero offset = empty epoch (first commit never created).
         diag.epoch_root_valid = true;
     }
 
-    // ── Étape 4 : replay du redo log si crash précédent ────────────────────
+    // ── Step 4: replay redo log if prior crash ─────────────────────────────
     let needs_redo = active_record.is_recovering();
     if needs_redo {
         diag.final_phase = RecoveryPhase::ReplayingRedoLog;
@@ -344,13 +344,13 @@ pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryR
         EPOCH_STATS.inc_recovery_epochs_replayed();
     }
 
-    // ── Étape 5 : mise à jour du superblock in-memory ───────────────────────
+    // ── Step 5: update in-memory superblock ────────────────────────────────
     diag.final_phase = RecoveryPhase::UpdatingSuperblock;
 
     let active_epoch_id = EpochId(active_epoch_raw);
     (params.set_epoch_fn)(active_epoch_id)?;
 
-    // ── Statistiques ────────────────────────────────────────────────────────
+    // ── Statistics ─────────────────────────────────────────────────────────
     if valid_count < 3 {
         diag.degraded_mode = true;
         EPOCH_STATS.inc_recovery_degraded_mounts();
@@ -371,18 +371,18 @@ pub fn recover_active_epoch(params: RecoveryParams<'_>) -> ExofsResult<RecoveryR
 }
 
 // =============================================================================
-// Replay du redo log
+// Redo log replay
 // =============================================================================
 
-/// Rejoue les epochs non commités depuis le redo log de l'EpochRecord actif.
+/// Replays uncommitted epochs from the active EpochRecord's redo log.
 ///
-/// Retourne le nombre de pages root effectivement parcourues.
+/// Returns the number of root pages actually traversed.
 ///
-/// # Notes de conception
-/// - Si l'EpochRecord a le flag RECOVERING, cela signifie qu'un commit était
-///   en cours au moment du crash. On vérifie et compte les pages valides.
-/// - Cette fonction est conservatrice : elle ne modifie aucun état disque.
-/// - RECUR-01 : pas de récursion, boucle iterative uniquement.
+/// # Design notes
+/// - If the EpochRecord has the RECOVERING flag, a commit was in progress
+///   at crash time. We verify and count the valid pages.
+/// - This function is conservative: it does not modify any on-disk state.
+/// - RECUR-01: no recursion, iterative loop only.
 fn redo_log_replay(
     record: &EpochRecord,
     read_page: ReadPageFn<'_>,
@@ -395,7 +395,7 @@ fn redo_log_replay(
 
     let mut current_offset = root_offset;
     let mut pages_replayed: u32 = 0;
-    // Limite de sécurité anti-boucle infinie sur chaîne corrompue.
+    // Safety bound to prevent infinite loops on a corrupted chain.
     let max_pages: u32 = 65536;
 
     loop {
@@ -414,7 +414,7 @@ fn redo_log_replay(
             Err(_) => break,
         }
 
-        // CHAIN-01 : magic avant checksum.
+        // CHAIN-01: magic before checksum.
         match verify_epoch_root_page(&page_buf) {
             Ok(()) => {}
             Err(_) => break,
@@ -422,8 +422,8 @@ fn redo_log_replay(
 
         pages_replayed = pages_replayed.saturating_add(1);
 
-        // Lecture du pointeur next_page depuis l'en-tête.
-        // Format EpochRootPageHeader : magic(4)+checksum(32)+epoch_id(8)+next_page(8)+...
+        // Read next_page pointer from the header.
+        // EpochRootPageHeader format: magic(4)+checksum(32)+epoch_id(8)+next_page(8)+...
         // next_page field offset = 4 + 32 + 8 = 44.
         if page_buf.len() < 52 {
             break;
@@ -447,10 +447,10 @@ fn redo_log_replay(
 }
 
 // =============================================================================
-// Helpers de diagnostic
+// Diagnostic helpers
 // =============================================================================
 
-/// Retourne `true` si moins de 3 slots sont valides.
+/// Returns `true` if fewer than 3 slots are valid.
 #[inline]
 pub fn is_degraded_recovery(results: &[SlotCheckResult; 3]) -> bool {
     let valid = results
@@ -460,9 +460,9 @@ pub fn is_degraded_recovery(results: &[SlotCheckResult; 3]) -> bool {
     valid < 3
 }
 
-/// Extrait l'EpochId maximal parmi les slots valides.
+/// Extracts the maximum EpochId among valid slots.
 ///
-/// Retourne `None` si aucun slot n'est valide.
+/// Returns `None` if no slot is valid.
 pub fn max_valid_epoch(results: &[SlotCheckResult; 3]) -> Option<u64> {
     results
         .iter()
@@ -477,21 +477,21 @@ pub fn max_valid_epoch(results: &[SlotCheckResult; 3]) -> Option<u64> {
 }
 
 // =============================================================================
-// Statistiques de récupération
+// Recovery statistics
 // =============================================================================
 
-/// Snapshot immutable des statistiques de récupération.
+/// Immutable snapshot of recovery statistics.
 #[derive(Debug, Copy, Clone)]
 pub struct RecoveryStats {
-    /// Nombre de montages dégradés (< 3 slots valides).
+    /// Number of degraded mounts (< 3 valid slots).
     pub degraded_mounts: u64,
-    /// Nombre d'epochs rejoués suite à un crash.
+    /// Number of epochs replayed after a crash.
     pub epochs_replayed: u64,
-    /// Erreurs I/O sur les slots.
+    /// I/O errors on slots.
     pub slot_io_errors: u64,
-    /// Erreurs de checksum sur les slots.
+    /// Checksum errors on slots.
     pub checksum_errors: u64,
-    /// Erreurs de magic sur les slots.
+    /// Magic errors on slots.
     pub slot_magic_errors: u64,
 }
 
@@ -510,7 +510,7 @@ impl fmt::Display for RecoveryStats {
     }
 }
 
-/// Collecte un snapshot des statistiques de récupération depuis EPOCH_STATS.
+/// Collects a snapshot of recovery statistics from EPOCH_STATS.
 pub fn snapshot_recovery_stats() -> RecoveryStats {
     let snap = EPOCH_STATS.snapshot();
     RecoveryStats {
@@ -523,12 +523,12 @@ pub fn snapshot_recovery_stats() -> RecoveryStats {
 }
 
 // =============================================================================
-// Validation post-récupération
+// Post-recovery validation
 // =============================================================================
 
-/// Valide la cohérence d'un RecoveryResult.
+/// Validates the consistency of a RecoveryResult.
 ///
-/// Vérifie :
+/// Checks:
 /// - valid_slot_count ∈ [1, 3].
 /// - active_epoch_id != EpochId(0).
 /// - diagnostics.final_phase == Complete.
@@ -545,7 +545,7 @@ pub fn validate_recovery_result(result: &RecoveryResult) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Résumé compact d'une récupération pour affichage kernel log.
+/// Compact summary of a recovery for kernel log display.
 #[derive(Debug, Copy, Clone)]
 pub struct RecoverySummary {
     pub active_epoch_id: EpochId,
@@ -569,7 +569,7 @@ impl fmt::Display for RecoverySummary {
     }
 }
 
-/// Construit un RecoverySummary depuis un RecoveryResult.
+/// Builds a RecoverySummary from a RecoveryResult.
 pub fn recovery_summary(result: &RecoveryResult) -> RecoverySummary {
     RecoverySummary {
         active_epoch_id: result.active_epoch_id,

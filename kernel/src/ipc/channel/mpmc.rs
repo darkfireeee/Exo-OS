@@ -139,7 +139,7 @@ pub struct MpmcChannel {
     producer_count: AtomicU32,
     /// Number of registered consumers
     consumer_count: AtomicU32,
-    /// Number of messages en attente (approximatif)
+    /// Number of pending messages (approximate)
     pending: AtomicUsize,
     _pad: [u8; 20],
 }

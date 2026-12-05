@@ -1,17 +1,17 @@
-//! fsck.rs — Orchestrateur global du fsck ExoFS (phases 1 à 4).
+//! fsck.rs — Global ExoFS fsck orchestrator (phases 1 to 4).
 //!
-//! Exécute les quatre phases du contrôle de cohérence du système de fichiers :
-//! - **Phase 1** : Validation du superbloc et des structures de base.
-//! - **Phase 2** : Construction de la table de références blobs.
-//! - **Phase 3** : Cohérence des chaînes de snapshots.
-//! - **Phase 4** : Récupération des blobs orphelins.
+//! Runs the four phases of the filesystem consistency check:
+//! - **Phase 1**: Superblock and base structure validation.
+//! - **Phase 2**: Blob reference table construction.
+//! - **Phase 3**: Snapshot chain consistency.
+//! - **Phase 4**: Orphan blob recovery.
 //!
-//! Un mode "repair" optionnel applique des actions correctives après chaque phase.
+//! An optional "repair" mode applies corrective actions after each phase.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** / **HASH-02** / **OOM-02** / **ARITH-02** : délégués aux phases.
-//! - **WRITE-02** : délégué à `FsckRepair::apply`.
-//! - **ONDISK-03** : pas d `AtomicU64` dans `repr(C)`.
+//! # Applied spec rules
+//! - **HDR-03** / **HASH-02** / **OOM-02** / **ARITH-02**: delegated to phases.
+//! - **WRITE-02**: delegated to `FsckRepair::apply`.
+//! - **ONDISK-03**: no `AtomicU64` in `repr(C)`.
 
 extern crate alloc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -26,42 +26,42 @@ use super::fsck_repair::FsckRepair;
 use super::recovery_log::RECOVERY_LOG;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
-// ── Garde d exécution ─────────────────────────────────────────────────────────
+// ── Execution guard ──────────────────────────────────────────────────────────
 
-/// Protège contre l exécution concurrente d un fsck.
+/// Protects against concurrent fsck execution.
 static FSCK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-// ── Options du fsck ───────────────────────────────────────────────────────────
+// ── Fsck options ─────────────────────────────────────────────────────────────
 
-/// Options globales de l exécution du fsck.
+/// Global options for fsck execution.
 #[derive(Clone, Debug)]
 pub struct FsckOptions {
-    // ── Sélection des phases ──────────────────────────────────────────────────
+    // ── Phase selection ──────────────────────────────────────────────────────
     pub run_phase1: bool,
     pub run_phase2: bool,
     pub run_phase3: bool,
     pub run_phase4: bool,
 
-    // ── Comportement en cas d erreur ──────────────────────────────────────────
-    /// Si `true`, stoppe le fsck dès la première erreur critique.
+    // ── Error handling behavior ──────────────────────────────────────────────
+    /// If `true`, stops fsck on the first critical error.
     pub stop_on_critical: bool,
-    /// Nombre maximal d erreurs cumulées avant abandon.
+    /// Maximum cumulative errors before aborting.
     pub max_total_errors: u32,
 
-    // ── Réparation automatique ────────────────────────────────────────────────
-    /// Si `true`, applique automatiquement les réparations après chaque phase.
+    // ── Automatic repair ─────────────────────────────────────────────────────
+    /// If `true`, automatically applies repairs after each phase.
     pub auto_repair: bool,
-    /// Si `true`, ne fait que simuler les réparations (aucune écriture).
+    /// If `true`, only simulates repairs (no disk writes).
     pub dry_run: bool,
 
-    // ── Options par phase ─────────────────────────────────────────────────────
+    // ── Per-phase options ────────────────────────────────────────────────────
     pub phase1_opts: Phase1Options,
     pub phase2_opts: Phase2Options,
     pub phase3_opts: Phase3Options,
     pub phase4_opts: Phase4Options,
 
-    // ── Checkpointing ─────────────────────────────────────────────────────────
-    /// Si `true`, sauvegarde un checkpoint après chaque phase.
+    // ── Checkpointing ────────────────────────────────────────────────────────
+    /// If `true`, saves a checkpoint after each phase.
     pub save_checkpoints: bool,
 }
 
@@ -86,7 +86,7 @@ impl Default for FsckOptions {
 }
 
 impl FsckOptions {
-    /// Crée des options pour un fsck rapide (phases 1+2 uniquement, sans réparation).
+    /// Creates options for a quick fsck (phases 1+2 only, no repair).
     pub fn quick() -> Self {
         Self {
             run_phase3: false,
@@ -97,7 +97,7 @@ impl FsckOptions {
         }
     }
 
-    /// Crée des options pour un fsck complet avec réparation.
+    /// Creates options for a full fsck with repair.
     pub fn full_repair() -> Self {
         Self {
             auto_repair: true,
@@ -106,7 +106,7 @@ impl FsckOptions {
         }
     }
 
-    /// Crée des options pour une simulation complète (dry-run).
+    /// Creates options for a full simulation (dry-run).
     pub fn dry_run() -> Self {
         Self {
             auto_repair: true,
@@ -115,7 +115,7 @@ impl FsckOptions {
         }
     }
 
-    /// Retourne le masque binaire des phases activées.
+    /// Returns the bitmask of enabled phases.
     ///
     /// bit0=phase1, bit1=phase2, bit2=phase3, bit3=phase4.
     pub fn phases_bitmask(&self) -> u8 {
@@ -136,36 +136,36 @@ impl FsckOptions {
     }
 }
 
-// ── Résultat global du fsck ───────────────────────────────────────────────────
+// ── Global fsck result ───────────────────────────────────────────────────────
 
-/// Résultat complet de l exécution du fsck.
+/// Complete result of fsck execution.
 #[derive(Clone, Debug)]
 pub struct FsckResult {
-    // ── Compteurs d erreurs par phase ─────────────────────────────────────────
+    // ── Per-phase error counters ─────────────────────────────────────────────
     pub phase1_errors: u32,
     pub phase2_errors: u32,
     pub phase3_errors: u32,
     pub phase4_errors: u32,
     pub total_errors: u32,
 
-    // ── Compteurs de réparations ──────────────────────────────────────────────
+    // ── Repair counters ──────────────────────────────────────────────────────
     pub total_repairs: u32,
     pub repairs_succeeded: u32,
     pub repairs_failed: u32,
 
-    // ── Phases exécutées (bitmask) ────────────────────────────────────────────
+    // ── Executed phases (bitmask) ────────────────────────────────────────────
     /// bit0=phase1, bit1=phase2, bit2=phase3, bit3=phase4.
     pub phases_completed: u8,
 
-    // ── Statistiques ─────────────────────────────────────────────────────────
+    // ── Statistics ───────────────────────────────────────────────────────────
     pub blobs_checked: u64,
     pub snapshots_checked: u64,
     pub orphans_recovered: u64,
     pub bytes_recovered: u64,
 
-    // ── Rapport de phase 1 ────────────────────────────────────────────────────
+    // ── Phase 1 report ───────────────────────────────────────────────────────
     pub phase1: Option<Phase1Report>,
-    /// Rapport de phase 2 (contient la table de références).
+    /// Phase 2 report (contains the reference table).
     pub phase2: Option<Phase2Report>,
     pub phase3: Option<Phase3Report>,
     pub phase4: Option<Phase4Report>,
@@ -174,15 +174,15 @@ pub struct FsckResult {
 }
 
 impl FsckResult {
-    /// `true` si aucune erreur n a été détectée.
+    /// `true` if no errors were detected.
     pub fn is_clean(&self) -> bool {
         self.total_errors == 0
     }
-    /// `true` si toutes les phases demandées ont été exécutées.
+    /// `true` if all requested phases were executed.
     pub fn phases_all_done(&self, expected_mask: u8) -> bool {
         self.phases_completed & expected_mask == expected_mask
     }
-    /// Taux de réparation (0..=100).
+    /// Repair success rate (0..=100).
     pub fn repair_rate_pct(&self) -> u32 {
         if self.total_repairs == 0 {
             return 100;
@@ -194,35 +194,35 @@ impl FsckResult {
     }
 }
 
-// ── Orchestrateur global ──────────────────────────────────────────────────────
+// ── Global orchestrator ──────────────────────────────────────────────────────
 
-/// Orchestrateur global du fsck ExoFS.
+/// Global ExoFS fsck orchestrator.
 pub struct Fsck;
 
 impl Fsck {
-    /// Exécute le fsck avec les options par défaut.
+    /// Runs fsck with default options.
     pub fn run(device: &mut dyn BlockDevice) -> ExofsResult<FsckResult> {
         Self::run_with_options(device, &FsckOptions::default())
     }
 
-    /// Exécute le fsck complet avec des options personnalisées.
+    /// Runs full fsck with custom options.
     ///
-    /// # Concurrence
-    /// Retourne `ExofsError::CommitInProgress` si un fsck est déjà en cours.
+    /// # Concurrency
+    /// Returns `ExofsError::CommitInProgress` if an fsck is already running.
     ///
     /// # Algorithm
-    /// 1. Acquérir le verrou `FSCK_IN_PROGRESS`.
-    /// 2. Phase 1 → valider superbloc.
-    /// 3. Phase 2 → construire la table de références.
-    /// 4. Phase 3 → vérifier les chaînes de snapshots.
-    /// 5. Phase 4 → récupérer les blobs orphelins.
-    /// 6. Sauvegarder un checkpoint final.
-    /// 7. Libérer le verrou.
+    /// 1. Acquire the `FSCK_IN_PROGRESS` lock.
+    /// 2. Phase 1 → validate superblock.
+    /// 3. Phase 2 → build reference table.
+    /// 4. Phase 3 → verify snapshot chains.
+    /// 5. Phase 4 → recover orphan blobs.
+    /// 6. Save a final checkpoint.
+    /// 7. Release the lock.
     pub fn run_with_options(
         device: &mut dyn BlockDevice,
         opts: &FsckOptions,
     ) -> ExofsResult<FsckResult> {
-        // Verrou d exclusion mutuelle.
+        // Mutual exclusion lock.
         if FSCK_IN_PROGRESS
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -322,10 +322,10 @@ impl Fsck {
             let ref_counter = match res.phase2.as_ref() {
                 Some(p2) => &p2.ref_counter,
                 None => {
-                    // Phase 2 non exécutée : on saute la phase 3.
+                    // Phase 2 not executed: skip phase 3.
                     RECOVERY_LOG.log_event(super::recovery_log::RecoveryEvent::FsckDone);
                     res.phases_completed |= 0x04;
-                    // Passer directement à la phase 4 avec un rapport vide.
+                    // Jump directly to phase 4 with an empty report.
                     let p3 = Phase3Report {
                         errors: alloc::vec![],
                         snapshots_checked: 0,
@@ -398,11 +398,11 @@ impl Fsck {
         Ok(res)
     }
 
-    // ── Réparation post-phase 1 ───────────────────────────────────────────────
+    // ── Post-phase 1 repair ──────────────────────────────────────────────────
 
-    /// Génère et applique les actions de réparation suite à la phase 1.
+    /// Generates and applies repair actions following phase 1.
     ///
-    /// Retourne `(total_applied, succeeded)`.
+    /// Returns `(total_applied, succeeded)`.
     fn repair_phase1(
         device: &mut dyn BlockDevice,
         p1: &Phase1Report,
@@ -411,18 +411,18 @@ impl Fsck {
         let mut total = 0u32;
         let mut succeeded = 0u32;
 
-        // T16-001 : Si le superbloc est corrompu, ne jamais écraser le superbloc
-        // primaire avec des zéros. La récupération doit se faire via les miroirs
-        // (SuperblockBackup) pour préserver la cartographie des blobs existants.
+        // T16-001: If the superblock is corrupt, never overwrite the primary
+        // superblock with zeros. Recovery must go through the mirrors
+        // (SuperblockBackup) to preserve the existing blob mapping.
         if p1.superblock_corrupt {
-            // Aucun écrasement destructif du LBA primaire
+            // No destructive overwrite of the primary LBA
         }
 
-        // Pour chaque erreur dans p1.errors, tenter une réparation ciblée.
+        // For each error in p1.errors, attempt a targeted repair.
         for error in &p1.errors {
             use super::fsck_phase1::Phase1ErrorKind;
             let action_opt = match error.kind {
-                // T16-001 : Ne pas écraser le superbloc primaire avec un template vide
+                // T16-001: Do not overwrite the primary superblock with an empty template
                 Phase1ErrorKind::SuperblockBadMagic | Phase1ErrorKind::SuperblockBadChecksum => None,
                 _ => None,
             };
@@ -441,10 +441,10 @@ impl Fsck {
     }
 }
 
-// ── Extensions de rapport ─────────────────────────────────────────────────────
+// ── Report extensions ────────────────────────────────────────────────────────
 
 impl Phase1Report {
-    /// Retourne `true` si des erreurs critiques ont été détectées en phase 1.
+    /// Returns `true` if critical errors were detected in phase 1.
     pub fn has_critical_errors(&self) -> bool {
         use super::fsck_phase1::Phase1ErrorKind;
         self.errors.iter().any(|e| {
@@ -457,7 +457,7 @@ impl Phase1Report {
 }
 
 impl Phase2Report {
-    /// Retourne `true` si des erreurs critiques ont été détectées en phase 2.
+    /// Returns `true` if critical errors were detected in phase 2.
     pub fn has_critical_errors(&self) -> bool {
         use super::fsck_phase2::Phase2ErrorKind;
         self.errors.iter().any(|e| {
@@ -471,10 +471,10 @@ impl Phase2Report {
     }
 }
 
-// ── CheckpointStore extensions ────────────────────────────────────────────────
+// ── CheckpointStore extensions ───────────────────────────────────────────────
 
 impl super::checkpoint::CheckpointStore {
-    /// Sauvegarde un checkpoint à la phase donnée.
+    /// Saves a checkpoint at the given phase.
     pub fn save_phase(&self, _phase_num: u8, phase: RecoveryPhase) -> ExofsResult<()> {
         let tick = crate::arch::time::read_ticks();
         let _ = self.save_checkpoint(tick, phase, 0);
@@ -482,7 +482,7 @@ impl super::checkpoint::CheckpointStore {
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,20 +1,20 @@
 // kernel/src/fs/exofs/gc/reference_tracker.rs
 //
 // ==============================================================================
-// Tracker de references ObjetId -> BlobId pour le GC ExoFS
+// ObjectId -> BlobId Reference Tracker for ExoFS GC
 // Ring 0 . no_std . Exo-OS
 //
-// Maintient le graphe de references entre objects logiques et P-Blobs :
-//   ObjectId -> Vec<BlobId>  (blobs directs d'un objet)
-//   BlobId   -> Vec<BlobId>  (sous-blobs : extents, metadata blobs)
+// Maintains the reference graph between logical objects and P-Blobs:
+//   ObjectId -> Vec<BlobId>  (direct blobs of an object)
+//   BlobId   -> Vec<BlobId>  (sub-blobs: extents, metadata blobs)
 //
-// Utilise par le marker pour traverser le graphe et le cycle_detector.
+// Used by the marker to traverse the graph and by cycle_detector.
 //
-// Conformite :
-//   GC-02 : traversee complete incluant les sous-blobs
-//   RECUR-01 : toutes les traversees sont iteratives (stack heap-allouee)
-//   OOM-02 : try_reserve avant chaque insertion
-//   ARITH-02 : checked_add sur les compteurs
+// Compliance:
+//   GC-02 : full traversal including sub-blobs
+//   RECUR-01 : all traversals are iterative (heap-allocated stack)
+//   OOM-02 : try_reserve before every insertion
+//   ARITH-02 : checked_add on counters
 // ==============================================================================
 
 use alloc::collections::BTreeMap;
@@ -25,34 +25,34 @@ use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 // ==============================================================================
-// Constantes
+// Constants
 // ==============================================================================
 
-/// Nombre maximum de references par objet.
+/// Maximum number of references per object.
 pub const MAX_REFS_PER_OBJECT: usize = 64;
 
-/// Nombre maximum de sous-blobs par blob.
+/// Maximum number of sub-blobs per blob.
 pub const MAX_SUBBLOBS_PER_BLOB: usize = 32;
 
-/// Capacite initiale du graphe de references.
+/// Initial capacity of the reference graph.
 pub const REF_GRAPH_INITIAL_CAP: usize = 1024;
 
 // ==============================================================================
-// RefGraphStats — statistiques du tracker
+// RefGraphStats — tracker statistics
 // ==============================================================================
 
-/// Statistiques du graphe de references.
+/// Reference graph statistics.
 #[derive(Debug, Default, Clone)]
 pub struct RefGraphStats {
-    /// Nombre d'objets suivis.
+    /// Number of tracked objects.
     pub objects_tracked: u64,
-    /// Nombre total de references objet->blob enregistrees.
+    /// Total number of registered object->blob references.
     pub obj_blob_refs: u64,
-    /// Nombre de blobs suivis avec sous-blobs.
+    /// Number of tracked blobs with sub-blobs.
     pub blobs_tracked: u64,
-    /// Nombre total de sous-references blob->blob.
+    /// Total number of blob->blob sub-references.
     pub blob_blob_refs: u64,
-    /// Lectures (traversees) effectuees.
+    /// Reads (traversals) performed.
     pub traversals: u64,
 }
 
@@ -71,15 +71,15 @@ impl fmt::Display for RefGraphStats {
 }
 
 // ==============================================================================
-// ReferenceTrackerInner — donnees protegees
+// ReferenceTrackerInner — protected data
 // ==============================================================================
 
 struct ReferenceTrackerInner {
-    /// Graphe : ObjectId -> liste de BlobId directement references.
+    /// Graph: ObjectId -> list of directly referenced BlobIds.
     obj_to_blobs: BTreeMap<ObjectId, Vec<BlobId>>,
-    /// Graphe : BlobId -> liste de sous-BlobId (extents, meta-blobs).
+    /// Graph: BlobId -> list of sub-BlobIds (extents, meta-blobs).
     blob_to_subs: BTreeMap<BlobId, Vec<BlobId>>,
-    /// Statistiques.
+    /// Statistics.
     stats: RefGraphStats,
 }
 
@@ -95,13 +95,13 @@ impl ReferenceTrackerInner {
 }
 
 // ==============================================================================
-// ReferenceTracker — facade thread-safe
+// ReferenceTracker — thread-safe facade
 // ==============================================================================
 
-/// Graphe de references pour le GC.
+/// Reference graph for the GC.
 ///
 /// Thread-safe via SpinLock.
-/// DEAD-01 : n'acquiert jamais EPOCH_COMMIT_LOCK.
+/// DEAD-01: never acquires EPOCH_COMMIT_LOCK.
 pub struct ReferenceTracker {
     inner: SpinLock<ReferenceTrackerInner>,
 }
@@ -123,11 +123,11 @@ impl ReferenceTracker {
         }
     }
 
-    // ── Enregistrement ───────────────────────────────────────────────────────
+    // ── Registration ─────────────────────────────────────────────────────────
 
-    /// Enregistre une reference ObjectId -> BlobId.
+    /// Registers an ObjectId -> BlobId reference.
     ///
-    /// OOM-02 : try_reserve avant push.
+    /// OOM-02: try_reserve before push.
     pub fn add_obj_ref(&self, obj: ObjectId, blob: BlobId) -> ExofsResult<()> {
         let mut g = self.inner.lock();
         let refs = g.obj_to_blobs.entry(obj).or_insert_with(Vec::new);
@@ -137,7 +137,7 @@ impl ReferenceTracker {
         }
 
         refs.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
-        // Evite les doublons.
+        // Avoid duplicates.
         if !refs.contains(&blob) {
             refs.push(blob);
             g.stats.obj_blob_refs = g.stats.obj_blob_refs.saturating_add(1);
@@ -148,9 +148,9 @@ impl ReferenceTracker {
         Ok(())
     }
 
-    /// Enregistre une reference BlobId -> sous-BlobId.
+    /// Registers a BlobId -> sub-BlobId reference.
     ///
-    /// OOM-02 : try_reserve avant push.
+    /// OOM-02: try_reserve before push.
     pub fn add_blob_ref(&self, parent: BlobId, child: BlobId) -> ExofsResult<()> {
         let mut g = self.inner.lock();
         let refs = g.blob_to_subs.entry(parent).or_insert_with(Vec::new);
@@ -170,9 +170,9 @@ impl ReferenceTracker {
         Ok(())
     }
 
-    // ── Suppression ──────────────────────────────────────────────────────────
+    // ── Deletion ─────────────────────────────────────────────────────────────
 
-    /// Supprime toutes les references d'un objet.
+    /// Removes all references of an object.
     pub fn remove_obj(&self, obj: &ObjectId) {
         let mut g = self.inner.lock();
         if let Some(refs) = g.obj_to_blobs.remove(obj) {
@@ -180,7 +180,7 @@ impl ReferenceTracker {
         }
     }
 
-    /// Supprime toutes les sous-references d'un blob.
+    /// Removes all sub-references of a blob.
     pub fn remove_blob(&self, blob: &BlobId) {
         let mut g = self.inner.lock();
         if let Some(refs) = g.blob_to_subs.remove(blob) {
@@ -188,33 +188,33 @@ impl ReferenceTracker {
         }
     }
 
-    // ── Lecture ──────────────────────────────────────────────────────────────
+    // ── Read ─────────────────────────────────────────────────────────────────
 
-    /// Retourne les BlobIds directement references par un ObjectId.
+    /// Returns BlobIds directly referenced by an ObjectId.
     pub fn get_obj_refs(&self, obj: &ObjectId) -> Vec<BlobId> {
         let mut g = self.inner.lock();
         g.stats.traversals = g.stats.traversals.saturating_add(1);
         g.obj_to_blobs.get(obj).cloned().unwrap_or_default()
     }
 
-    /// Retourne les sous-BlobIds d'un blob.
+    /// Returns the sub-BlobIds of a blob.
     pub fn get_refs(&self, blob: &BlobId) -> Vec<BlobId> {
         let mut g = self.inner.lock();
         g.stats.traversals = g.stats.traversals.saturating_add(1);
         g.blob_to_subs.get(blob).cloned().unwrap_or_default()
     }
 
-    /// Collecte tous les BlobIds atteignables depuis un ObjectId.
+    /// Collects all BlobIds reachable from an ObjectId.
     ///
-    /// RECUR-01 : iteratif avec pile heap-allouee.
-    /// Traverse : obj -> blobs directs -> sous-blobs (transitivement).
+    /// RECUR-01: iterative with heap-allocated stack.
+    /// Traverses: obj -> direct blobs -> sub-blobs (transitively).
     pub fn all_reachable_blobs(&self, obj: &ObjectId) -> ExofsResult<Vec<BlobId>> {
         let mut result: Vec<BlobId> = Vec::new();
-        // Pile iterative pour traversee DFS.
+        // Iterative stack for DFS traversal.
         let mut stack: Vec<BlobId> = Vec::new();
         let mut visited: alloc::collections::BTreeSet<BlobId> = alloc::collections::BTreeSet::new();
 
-        // Amorcer depuis les references directes de l'objet.
+        // Seed from the object's direct references.
         let direct = self.get_obj_refs(obj);
         for b in direct {
             if visited.insert(b) {
@@ -223,7 +223,7 @@ impl ReferenceTracker {
             }
         }
 
-        // Traversee iterative (RECUR-01).
+        // Iterative traversal (RECUR-01).
         while let Some(current) = stack.pop() {
             result.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
             result.push(current);
@@ -240,15 +240,15 @@ impl ReferenceTracker {
         Ok(result)
     }
 
-    /// Collecte toutes les racines (ObjectIds) connues.
+    /// Collects all known roots (ObjectIds).
     pub fn all_objects(&self) -> Vec<ObjectId> {
         self.inner.lock().obj_to_blobs.keys().copied().collect()
     }
 
-    /// Collecte tous les BlobIds connus.
+    /// Collects all known BlobIds.
     pub fn all_blobs(&self) -> Vec<BlobId> {
         let g = self.inner.lock();
-        // Union des blobs directs et des blobs avec sous-refs.
+        // Union of direct blobs and blobs with sub-refs.
         let mut blobs: alloc::collections::BTreeSet<BlobId> = alloc::collections::BTreeSet::new();
         for refs in g.obj_to_blobs.values() {
             blobs.extend(refs.iter().copied());
@@ -262,7 +262,7 @@ impl ReferenceTracker {
 
     // ── Reset ────────────────────────────────────────────────────────────────
 
-    /// Efface completement le graphe (apres une passe GC).
+    /// Completely clears the graph (after a GC pass).
     pub fn clear(&self) {
         let mut g = self.inner.lock();
         g.obj_to_blobs.clear();
@@ -271,27 +271,27 @@ impl ReferenceTracker {
         g.stats.blob_blob_refs = 0;
     }
 
-    /// Statistiques courantes.
+    /// Current statistics.
     pub fn stats(&self) -> RefGraphStats {
         self.inner.lock().stats.clone()
     }
 
-    /// Nombre d'objets suivis.
+    /// Number of tracked objects.
     pub fn object_count(&self) -> usize {
         self.inner.lock().obj_to_blobs.len()
     }
 
-    /// Nombre de blobs avec sous-references.
+    /// Number of blobs with sub-references.
     pub fn blob_count(&self) -> usize {
         self.inner.lock().blob_to_subs.len()
     }
 }
 
 // ==============================================================================
-// Instance globale
+// Global instance
 // ==============================================================================
 
-/// Tracker de references global.
+/// Global reference tracker.
 pub static REFERENCE_TRACKER: ReferenceTracker = ReferenceTracker::new();
 
 // ==============================================================================
@@ -334,7 +334,7 @@ mod tests {
         let obj = oid(2);
         let b = bid(20);
         t.add_obj_ref(obj, b).test_unwrap();
-        t.add_obj_ref(obj, b).test_unwrap(); // doublon
+        t.add_obj_ref(obj, b).test_unwrap(); // duplicate
         let refs = t.get_obj_refs(&obj);
         assert_eq!(refs.len(), 1);
     }
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn test_all_reachable_blobs_cycle_safe() {
-        // Cycle : b1 -> b2 -> b1 (ne doit pas boucler infiniment).
+        // Cycle: b1 -> b2 -> b1 (must not loop infinitely).
         let t = ReferenceTracker::new();
         let obj = oid(4);
         let b1 = bid(50);
@@ -378,7 +378,7 @@ mod tests {
         t.add_blob_ref(b1, b2).test_unwrap();
         t.add_blob_ref(b2, b1).test_unwrap(); // cycle
         let all = t.all_reachable_blobs(&obj).test_unwrap();
-        // Doit terminer et contenir les 2 blobs.
+        // Must terminate and contain both blobs.
         assert_eq!(all.len(), 2);
     }
 

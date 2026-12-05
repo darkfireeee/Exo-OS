@@ -1,14 +1,14 @@
-//! fsck_phase1.rs — Phase 1 du fsck : vérification des en-têtes et du superbloc.
+//! fsck_phase1.rs — Fsck phase 1: header and superblock verification.
 //!
-//! Lit et valide les structures fondamentales :
-//! - En-tête du superbloc (magic + checksum, HDR-03).
-//! - Cohérence de la table d'allocation des blobs.
-//! - Validité des en-têtes des journaux slot/epoch.
+//! Reads and validates fundamental structures:
+//! - Superblock header (magic + checksum, HDR-03).
+//! - Blob allocation table consistency.
+//! - Validity of slot/epoch journal headers.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : magic vérifié EN PREMIER sur chaque en-tête.
-//! - **OOM-02** : `try_reserve(1)` avant tout `Vec::push`.
-//! - **ARITH-02** : `checked_add` sur les offsets et compteurs.
+//! # Applied spec rules
+//! - **HDR-03**: magic verified FIRST on every header.
+//! - **OOM-02**: `try_reserve(1)` before every `Vec::push`.
+//! - **ARITH-02**: `checked_add` on offsets and counters.
 
 extern crate alloc;
 use super::boot_recovery::BlockDevice;
@@ -21,34 +21,34 @@ use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Magic du superbloc ExoFS : "EXOFSBLK".
+/// Magic of the ExoFS superblock: "EXOFSBLK".
 pub const SUPERBLOCK_MAGIC: u64 = 0x4B4C42534F465845; // "EXOFSBLK"
 
-/// Version courante du superbloc.
+/// Current version of the superblock.
 pub const SUPERBLOCK_VERSION: u8 = 1;
 
-/// Taille du superbloc on-disk.
+/// Size of the on-disk superblock.
 pub const SUPERBLOCK_SIZE: usize = 256;
-/// Taille max d'un bloc disque supportée pour la lecture du superbloc.
-/// `read_block` écrit `block_size` octets (contrat BlockDevice) ; le buffer doit
-/// donc faire au moins `block_size` (512/4096) et non SUPERBLOCK_SIZE — sinon
-/// débordement de pile. Cf. FIX-FSCK-OOB.
+/// Max disk block size supported for superblock reading.
+/// `read_block` writes `block_size` bytes (BlockDevice contract); the buffer must
+/// therefore be at least `block_size` (512/4096) and not SUPERBLOCK_SIZE — otherwise
+/// stack overflow. Cf. FIX-FSCK-OOB.
 pub const SB_READ_BUF: usize = 4096;
 
-/// Magic de la table d'allocation : "EXOBLKAT".
+/// Magic of the allocation table: "EXOBLKAT".
 pub const ALLOC_TABLE_MAGIC: u64 = 0x54414B4C424F5845; // "EXOBLKAT"
 
-/// Magic de l'en-tête de la région de blobs : "EXOBLREG".
+/// Magic of the blob region header: "EXOBLREG".
 pub const BLOB_REGION_MAGIC: u64 = 0x47455242_4C424F45; // "EXOBLREG"
 
-// ── En-tête du superbloc ──────────────────────────────────────────────────────
+// ── Superblock header ────────────────────────────────────────────────────────
 
-/// En-tête on-disk du superbloc ExoFS — `repr(C)`, 256 octets.
+/// On-disk header of the ExoFS superblock — `repr(C)`, 256 bytes.
 ///
 /// # ONDISK-03
-/// Pas d'`AtomicU64`.
+/// No `AtomicU64`.
 ///
 /// # Layout
 /// ```text
@@ -61,7 +61,7 @@ pub const BLOB_REGION_MAGIC: u64 = 0x47455242_4C424F45; // "EXOBLREG"
 /// off  24 : free_blocks    u64   8B
 /// off  32 : epoch_id       u64   8B
 /// off  40 : n_blobs        u64   8B
-/// off  48 : alloc_lba      u64   8B  — LBA de la table d'allocation
+/// off  48 : alloc_lba      u64   8B  — allocation table LBA
 /// off  56 : journal_lba    u64   8B
 /// off  64 : blob_region_start u64 8B
 /// off  72 : blob_region_end   u64 8B
@@ -101,14 +101,14 @@ const _: () = assert!(
 );
 
 impl SuperblockDisk {
-    /// Désérialise depuis un buffer de 256 octets avec vérification HDR-03.
+    /// Deserializes from a 256-byte buffer with HDR-03 verification.
     ///
-    /// # HDR-03 — Ordre strict :
+    /// # HDR-03 — Strict order:
     /// 1. magic == SUPERBLOCK_MAGIC
     /// 2. version == SUPERBLOCK_VERSION
     /// 3. sb_hash == Blake3(bytes[0..224])
     pub fn from_bytes(buf: &[u8; SUPERBLOCK_SIZE]) -> ExofsResult<Self> {
-        // 1. Magic EN PREMIER (HDR-03).
+        // 1. Magic FIRST (HDR-03).
         let magic = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
         if magic != SUPERBLOCK_MAGIC {
             return Err(ExofsError::InvalidMagic);
@@ -119,7 +119,7 @@ impl SuperblockDisk {
             return Err(ExofsError::InvalidMagic);
         }
 
-        // 3. Checksum Blake3 sur bytes[0..224].
+        // 3. Blake3 checksum over bytes[0..224].
         let computed = blake3_hash(buf[0..224].try_into().unwrap_or(&[0u8; 224]));
         let stored: [u8; 32] = buf[224..256].try_into().unwrap_or([0; 32]);
         if computed != stored {
@@ -129,105 +129,105 @@ impl SuperblockDisk {
         read_pod(buf)
     }
 
-    /// `true` si le block_size est une puissance de 2 dans la plage [512, 65536].
+    /// `true` if block_size is a power of 2 in the range [512, 65536].
     #[inline]
     pub fn block_size_valid(&self) -> bool {
         let bs = self.block_size;
         bs >= 512 && bs <= 65536 && bs.is_power_of_two()
     }
 
-    /// `true` si les bornes de la région blob sont cohérentes.
+    /// `true` if the blob region bounds are consistent.
     #[inline]
     pub fn blob_region_valid(&self) -> bool {
         self.blob_region_end > self.blob_region_start
     }
 
-    /// `true` si free_blocks ≤ total_blocks.
+    /// `true` if free_blocks ≤ total_blocks.
     #[inline]
     pub fn free_blocks_valid(&self) -> bool {
         self.free_blocks <= self.total_blocks
     }
 }
 
-// ── Erreur de phase 1 ─────────────────────────────────────────────────────────
+// ── Phase 1 error ────────────────────────────────────────────────────────────
 
-/// Type d'anomalie détectée lors de la phase 1.
+/// Anomaly type detected during phase 1.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase1ErrorKind {
-    /// Magic du superbloc invalide.
+    /// Invalid superblock magic.
     SuperblockBadMagic = 0x01,
-    /// Checksum du superbloc invalide.
+    /// Invalid superblock checksum.
     SuperblockBadChecksum = 0x02,
-    /// Version du superbloc non supportée.
+    /// Unsupported superblock version.
     SuperblockBadVersion = 0x03,
-    /// Taille de bloc invalide.
+    /// Invalid block size.
     InvalidBlockSize = 0x04,
     /// free_blocks > total_blocks.
     FreeBlocksOverflow = 0x05,
-    /// Région blob incohérente (end ≤ start).
+    /// Inconsistent blob region (end ≤ start).
     InvalidBlobRegion = 0x06,
-    /// Magic de la table d'allocation invalide.
+    /// Invalid allocation table magic.
     AllocTableBadMagic = 0x10,
-    /// Checksum de la table d'allocation invalide.
+    /// Invalid allocation table checksum.
     AllocTableBadChecksum = 0x11,
-    /// Magic de l'en-tête de région blob invalide.
+    /// Invalid blob region header magic.
     BlobRegionBadMagic = 0x20,
-    /// Lecture I/O échouée.
+    /// I/O read failed.
     IoError = 0xFE,
-    /// Anomalie générique.
+    /// Generic anomaly.
     Generic = 0xFF,
 }
 
-/// Une entrée d'erreur de la phase 1.
+/// A phase 1 error entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Phase1Error {
-    /// Type d'anomalie.
+    /// Anomaly type.
     pub kind: Phase1ErrorKind,
-    /// LBA concerné.
+    /// Affected LBA.
     pub lba: u64,
-    /// Informations complémentaires.
+    /// Additional details.
     pub detail: u64,
 }
 
-// ── Rapport de phase 1 ────────────────────────────────────────────────────────
+// ── Phase 1 report ───────────────────────────────────────────────────────────
 
-/// Rapport complet de la phase 1 du fsck.
+/// Complete report for fsck phase 1.
 #[derive(Clone, Debug)]
 pub struct Phase1Report {
-    /// Erreurs détectées.
+    /// Detected errors.
     pub errors: Vec<Phase1Error>,
-    /// Superbloc lu (si valide).
+    /// Read superblock (if valid).
     pub superblock: Option<SuperblockDisk>,
-    /// `true` si le superbloc est valide.
+    /// `true` if the superblock is valid.
     pub superblock_ok: bool,
-    /// `true` si le superbloc est corrompu (anté `superblock_ok`).
+    /// `true` if the superblock is corrupt (inverse of `superblock_ok`).
     pub superblock_corrupt: bool,
-    /// `true` si la table d'allocation est valide.
+    /// `true` if the allocation table is valid.
     pub alloc_table_ok: bool,
-    /// `true` si la région blob est cohérente.
+    /// `true` if the blob region is consistent.
     pub blob_region_ok: bool,
-    /// Nombre de LBA vérifiés.
+    /// Number of LBAs checked.
     pub lbas_checked: u64,
 }
 
 impl Phase1Report {
-    /// `true` si aucune erreur.
+    /// `true` if no errors.
     #[inline]
     pub fn is_clean(&self) -> bool {
         self.errors.is_empty()
     }
 
-    /// Nombre d'erreurs.
+    /// Number of errors.
     #[inline]
     pub fn error_count(&self) -> usize {
         self.errors.len()
     }
 
-    /// Retourne une copie de la liste d'erreurs (allocation indépendante).
+    /// Returns a copy of the error list (independent allocation).
     ///
     /// # OOM-02
-    /// `try_reserve(n)` avant les pushes.
+    /// `try_reserve(n)` before pushes.
     pub fn error_summary(&self) -> ExofsResult<Vec<Phase1Error>> {
         let n = self.errors.len();
         let mut v = Vec::new();
@@ -239,48 +239,48 @@ impl Phase1Report {
     }
 }
 
-// ── Alias de compatibilité pour recovery/mod.rs ───────────────────────────────────────
+// ── Compatibility aliases for recovery/mod.rs ────────────────────────────────
 
-/// LBA du superbloc (alias de `FsckPhase1::DEFAULT_SUPERBLOCK_LBA`).
+/// Superblock LBA (alias of `FsckPhase1::DEFAULT_SUPERBLOCK_LBA`).
 pub const SUPERBLOCK_LBA: u64 = 0x0800;
-/// Magic d'en-tête du superbloc (alias de `SUPERBLOCK_MAGIC`).
+/// Superblock header magic (alias of `SUPERBLOCK_MAGIC`).
 pub const SUPERBLOCK_HDR_MAGIC: u64 = SUPERBLOCK_MAGIC;
 
-/// Options de configuration de la Phase 1 du fsck.
+/// Configuration options for fsck Phase 1.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Phase1Options {
-    /// Nombre maximal d'erreurs avant abandon (0 = pas de limite).
+    /// Maximum number of errors before aborting (0 = unlimited).
     pub max_errors: usize,
-    /// Vérifier les checksums des blobs.
+    /// Verify blob checksums.
     pub verify_checksums: bool,
-    /// LBA du superbloc à utiliser (0 = défaut = `SUPERBLOCK_LBA`).
+    /// Superblock LBA to use (0 = default = `SUPERBLOCK_LBA`).
     pub override_lba: u64,
 }
 
-// ── Exécuteur de la phase 1 ─────────────────────────────────────────────
+// ── Phase 1 executor ─────────────────────────────────────────────────────────
 
-/// Exécuteur de la phase 1 du fsck.
+/// Executor for fsck phase 1.
 pub struct FsckPhase1;
 
 impl FsckPhase1 {
-    /// LBA par défaut du superbloc.
+    /// Default superblock LBA.
     pub const DEFAULT_SUPERBLOCK_LBA: u64 = 0x0800;
 
-    /// Exécute la phase 1 complète.
+    /// Executes full phase 1.
     ///
-    /// # Étapes
-    /// 1. Lire + valider le superbloc (HDR-03).
-    /// 2. Valider les champs scalaires du superbloc.
-    /// 3. Lire + valider l'en-tête de la table d'allocation.
-    /// 4. Lire + valider l'en-tête de la région blob.
+    /// # Steps
+    /// 1. Read + validate the superblock (HDR-03).
+    /// 2. Validate scalar fields of the superblock.
+    /// 3. Read + validate the allocation table header.
+    /// 4. Read + validate the blob region header.
     ///
-    /// Ne lève pas d'erreur fatale sur une anomalie : les erreurs sont
-    /// collectées dans `Phase1Report.errors`.
+    /// Does not raise a fatal error on an anomaly: errors are
+    /// collected in `Phase1Report.errors`.
     pub fn run(device: &dyn BlockDevice) -> ExofsResult<Phase1Report> {
         Self::run_at(device, Self::DEFAULT_SUPERBLOCK_LBA)
     }
 
-    /// Exécute la phase 1 avec options.
+    /// Executes phase 1 with options.
     pub fn run_with_options(
         device: &dyn BlockDevice,
         opts: &Phase1Options,
@@ -293,7 +293,7 @@ impl FsckPhase1 {
         Self::run_at(device, lba)
     }
 
-    /// Exécute la phase 1 avec LBA superbloc personnalisé.
+    /// Executes phase 1 with a custom superblock LBA.
     pub fn run_at(device: &dyn BlockDevice, sb_lba: u64) -> ExofsResult<Phase1Report> {
         RECOVERY_LOG.log_phase_start(1);
 
@@ -303,10 +303,10 @@ impl FsckPhase1 {
         let mut blob_region_ok = false;
         let mut lbas_checked: u64 = 0;
 
-        // ── Étape 1 : lecture du superbloc ─────────────────────────────────
-        // FIX-FSCK-OOB : read_block écrit block_size octets (≠ SUPERBLOCK_SIZE=256).
-        // Lire un BLOC COMPLET dans un buffer dimensionné, puis copier les
-        // SUPERBLOCK_SIZE premiers octets — sinon débordement de pile.
+        // ── Step 1: read superblock ────────────────────────────────────────
+        // FIX-FSCK-OOB: read_block writes block_size bytes (≠ SUPERBLOCK_SIZE=256).
+        // Read a FULL BLOCK into a properly sized buffer, then copy the
+        // first SUPERBLOCK_SIZE bytes — otherwise stack overflow.
         let sb_blk = (device.block_size() as usize).min(SB_READ_BUF);
         let mut sb_block = [0u8; SB_READ_BUF];
         let mut sb_buf = [0u8; SUPERBLOCK_SIZE];
@@ -326,7 +326,7 @@ impl FsckPhase1 {
                     lba: sb_lba,
                     detail: 0,
                 });
-                // Pas de superbloc → arrêt de la phase 1.
+                // No superblock → stop phase 1.
                 let report = Phase1Report {
                     errors,
                     superblock: None,
@@ -342,7 +342,7 @@ impl FsckPhase1 {
         }
         lbas_checked = lbas_checked.checked_add(1).unwrap_or(u64::MAX);
 
-        // ── Étape 2 : validation du superbloc (HDR-03) ─────────────────────
+        // ── Step 2: superblock validation (HDR-03) ─────────────────────────
         match SuperblockDisk::from_bytes(&sb_buf) {
             Err(ExofsError::InvalidMagic) => {
                 RECOVERY_AUDIT.record_invalid_magic(sb_lba, 0);
@@ -373,7 +373,7 @@ impl FsckPhase1 {
             Ok(sb) => {
                 superblock = Some(sb);
 
-                // ── Étape 3 : validation des champs scalaires ───────────────
+                // ── Step 3: scalar field validation ────────────────────────
                 if !sb.block_size_valid() {
                     errors.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
                     errors.push(Phase1Error {
@@ -400,7 +400,7 @@ impl FsckPhase1 {
                         detail: sb.blob_region_start,
                     });
                 } else {
-                    // ── Étape 4 : valider la table d'allocation ─────────────
+                    // ── Step 4: validate allocation table ──────────────────
                     let alloc_lba = sb.alloc_lba;
                     let mut alloc_buf = [0u8; 64];
                     let read_alloc = if sb_blk < 64 {
@@ -433,7 +433,7 @@ impl FsckPhase1 {
                         });
                     }
 
-                    // ── Étape 5 : valider l'en-tête de la région blob ───────
+                    // ── Step 5: validate blob region header ────────────────
                     let region_lba = sb.blob_region_start;
                     let mut region_buf = [0u8; 64];
                     let read_region = if sb_blk < 64 {
@@ -484,13 +484,13 @@ impl FsckPhase1 {
         })
     }
 
-    /// Retourne le LBA du superbloc depuis un résultat de sélection de slot.
+    /// Returns the superblock LBA from a slot selection result.
     pub fn superblock_lba_from_slot(slot: &super::slot_recovery::SlotRecoveryResult) -> u64 {
         slot.superblock_lba
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn test_superblock_invalid_block_size() {
         let mut sb: SuperblockDisk = zero_pod();
-        sb.block_size = 600; // Non puissance de 2.
+        sb.block_size = 600; // Not a power of 2.
         assert!(!sb.block_size_valid());
     }
 

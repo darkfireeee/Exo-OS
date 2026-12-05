@@ -1,15 +1,15 @@
 // kernel/src/fs/exofs/epoch/epoch_root.rs
 //
 // =============================================================================
-// EpochRoot — liste des objets modifiés dans un Epoch (variable, multi-pages)
+// EpochRoot — list of objects modified in an Epoch (variable, multi-page)
 // Ring 0 · no_std · Exo-OS
 // =============================================================================
 //
-// RÈGLE CHAIN-01 : Chaque page chainée vérifie son propre magic + checksum AVANT lecture.
-// RÈGLE EPOCH-07 : magic 0x45504F43 ("EPOC") dans chaque page chainée.
-// RÈGLE OOM-02   : try_reserve(1)? avant push().
-// RÈGLE ARITH-02 : checked_add/saturating_add pour toute arithmétique.
-// RÈGLE RECUR-01 : itération strictement itérative (pas de récursion).
+// RULE CHAIN-01 : Every chained page verifies its own magic + checksum BEFORE reading.
+// RULE EPOCH-07 : magic 0x45504F43 ("EPOC") in every chained page.
+// RULE OOM-02   : try_reserve(1)? before push().
+// RULE ARITH-02 : checked_add/saturating_add for all arithmetic.
+// RULE RECUR-01 : strictly iterative traversal (no recursion).
 
 use core::fmt;
 use core::mem::size_of;
@@ -24,31 +24,31 @@ use crate::fs::exofs::core::{
 use crate::fs::exofs::epoch::epoch_delta::{DeltaOpKind, EpochDelta};
 
 // =============================================================================
-// EpochRootPageHeader — en-tête de chaque page chainée (on-disk)
+// EpochRootPageHeader — header of each chained page (on-disk)
 // =============================================================================
 
-/// En-tête de chaque page de l'EpochRoot (on-disk).
+/// Header of each EpochRoot page (on-disk).
 ///
-/// Chaque page contient : header + liste d'EpochRootEntry + checksum final.
-/// RÈGLE ONDISK-01 : #[repr(C, packed)] + types plain uniquement.
+/// Each page contains: header + list of EpochRootEntry + trailing checksum.
+/// RULE ONDISK-01: #[repr(C, packed)] + plain types only.
 #[derive(Copy, Clone)]
 #[repr(C, packed)]
 pub struct EpochRootPageHeader {
-    /// Magic EPOC : 0x45504F43.
+    /// EPOC magic: 0x45504F43.
     pub magic: u32,
-    /// Version du format de page.
+    /// Page format version.
     pub version: u16,
-    /// Flags de l'epoch.
+    /// Epoch flags.
     pub flags: u16,
-    /// Identifiant de l'epoch.
+    /// Epoch identifier.
     pub epoch_id: u64,
-    /// Nombre d'entrées dans cette page.
+    /// Number of entries in this page.
     pub entry_count: u32,
-    /// Index de cette page dans la chaîne (0-based).
+    /// Index of this page in the chain (0-based).
     pub page_index: u32,
-    /// Offset de la page suivante (0 = fin de chaîne).
+    /// Offset of the next page (0 = end of chain).
     pub next_page: u64,
-    /// Checksum Blake3 de cette page (header + entries).
+    /// Blake3 checksum of this page (header + entries).
     pub checksum: [u8; 32],
 }
 
@@ -58,21 +58,21 @@ const _: () = assert!(
 );
 
 // =============================================================================
-// EpochRootEntry — un objet modifié ou supprimé dans l'epoch (on-disk)
+// EpochRootEntry — a modified or deleted object in the epoch (on-disk)
 // =============================================================================
 
-/// Entrée d'un objet dans l'EpochRoot.
-/// RÈGLE ONDISK-01 : #[repr(C, packed)], types plain uniquement.
+/// Entry for an object in the EpochRoot.
+/// RULE ONDISK-01: #[repr(C, packed)], plain types only.
 #[derive(Copy, Clone, Debug)]
 #[repr(C, packed)]
 pub struct EpochRootEntry {
-    /// ObjectId de l'objet modifié.
+    /// ObjectId of the modified object.
     pub object_id: [u8; 32],
-    /// Offset disque de sa nouvelle version.
+    /// Disk offset of its new version.
     pub disk_offset: u64,
-    /// Flags (bit 0 = supprimé, bit 1 = créé, bit 2 = modifié, bit 3 = meta).
+    /// Flags (bit 0 = deleted, bit 1 = created, bit 2 = modified, bit 3 = meta).
     pub entry_flags: u8,
-    /// _pad pour alignement.
+    /// _pad for alignment.
     pub _pad: [u8; 7],
 }
 
@@ -87,31 +87,31 @@ impl EpochRootEntry {
     pub const FLAG_MODIFIED: u8 = 1 << 2;
     pub const FLAG_META: u8 = 1 << 3;
 
-    /// Retourne vrai si cette entrée est une suppression.
+    /// Returns true if this entry is a deletion.
     #[inline]
     pub fn is_deleted(self) -> bool {
         self.entry_flags & Self::FLAG_DELETED != 0
     }
 
-    /// Retourne vrai si cette entrée est une création.
+    /// Returns true if this entry is a creation.
     #[inline]
     pub fn is_created(self) -> bool {
         self.entry_flags & Self::FLAG_CREATED != 0
     }
 
-    /// Retourne vrai si cette entrée est une modification de données.
+    /// Returns true if this entry is a data modification.
     #[inline]
     pub fn is_modified(self) -> bool {
         self.entry_flags & Self::FLAG_MODIFIED != 0
     }
 
-    /// Retourne vrai si cette entrée est une mise à jour de métadonnées.
+    /// Returns true if this entry is a metadata update.
     #[inline]
     pub fn is_meta(self) -> bool {
         self.entry_flags & Self::FLAG_META != 0
     }
 
-    /// Construit une entrée depuis ses composants.
+    /// Builds an entry from its components.
     pub fn new(object_id: ObjectId, disk_offset: DiskOffset, entry_flags: u8) -> Self {
         Self {
             object_id: object_id.0,
@@ -124,7 +124,7 @@ impl EpochRootEntry {
 
 impl fmt::Debug for EpochRootPageHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // SAFETY: magic est packed u32, lecture via copy.
+        // SAFETY: magic is packed u32, read via copy.
         let magic = self.magic;
         let epoch_id = self.epoch_id;
         let entry_count = self.entry_count;
@@ -138,23 +138,23 @@ impl fmt::Debug for EpochRootPageHeader {
 }
 
 // =============================================================================
-// EpochRootInMemory — accumule les modifications avant écriture
+// EpochRootInMemory — accumulates modifications before writing
 // =============================================================================
 
-/// EpochRoot en mémoire vive — accumule les entrées de l'epoch courant.
+/// In-memory EpochRoot — accumulates entries for the current epoch.
 pub struct EpochRootInMemory {
-    /// Identifiant de l'epoch courant.
+    /// Current epoch identifier.
     pub epoch_id: EpochId,
-    /// Flags de l'epoch.
+    /// Epoch flags.
     pub flags: EpochFlags,
-    /// Objets modifiés ou créés dans cet epoch.
+    /// Objects modified or created in this epoch.
     pub modified_objects: Vec<EpochRootEntry>,
-    /// Objets supprimés dans cet epoch (stockés séparément pour accès rapide GC).
+    /// Objects deleted in this epoch (stored separately for fast GC access).
     pub deleted_objects: Vec<ObjectId>,
 }
 
 impl EpochRootInMemory {
-    /// Crée un EpochRoot vide pour l'epoch donné.
+    /// Creates an empty EpochRoot for the given epoch.
     pub fn new(epoch_id: EpochId) -> Self {
         Self {
             epoch_id,
@@ -164,12 +164,12 @@ impl EpochRootInMemory {
         }
     }
 
-    // ── Ajout d'entrées ─────────────────────────────────────────────────────
+    // ── Adding entries ──────────────────────────────────────────────────────
 
-    /// Ajoute un objet modifié/créé.
+    /// Adds a modified/created object.
     ///
-    /// RÈGLE OOM-02 : try_reserve(1)? avant push().
-    /// RÈGLE EPOCH-05 : limit EPOCH_MAX_OBJECTS.
+    /// RULE OOM-02: try_reserve(1)? before push().
+    /// RULE EPOCH-05: EPOCH_MAX_OBJECTS limit.
     pub fn add_modified(
         &mut self,
         object_id: ObjectId,
@@ -187,9 +187,9 @@ impl EpochRootInMemory {
         Ok(())
     }
 
-    /// Ajoute un objet supprimé.
+    /// Adds a deleted object.
     ///
-    /// RÈGLE OOM-02 : try_reserve(1)? avant push().
+    /// RULE OOM-02: try_reserve(1)? before push().
     pub fn add_deleted(&mut self, object_id: ObjectId) -> ExofsResult<()> {
         if self.total_entries() >= EPOCH_MAX_OBJECTS {
             return Err(ExofsError::EpochFull);
@@ -202,9 +202,9 @@ impl EpochRootInMemory {
         Ok(())
     }
 
-    /// Intègre les entrées d'un EpochDelta dans cet EpochRoot.
+    /// Integrates entries from an EpochDelta into this EpochRoot.
     ///
-    /// RÈGLE RECUR-01 : boucle itérative.
+    /// RULE RECUR-01: iterative loop.
     pub fn add_from_delta(&mut self, delta: &EpochDelta) -> ExofsResult<()> {
         let additions = delta.entries.len();
         if self
@@ -253,11 +253,11 @@ impl EpochRootInMemory {
         Ok(())
     }
 
-    // ── Recherche ───────────────────────────────────────────────────────────
+    // ── Lookup ──────────────────────────────────────────────────────────────
 
-    /// Cherche une entrée modifiée par ObjectId.
+    /// Searches for a modified entry by ObjectId.
     ///
-    /// RÈGLE RECUR-01 : recherche linéaire itérative.
+    /// RULE RECUR-01: iterative linear search.
     pub fn find_modified(&self, oid: &ObjectId) -> Option<&EpochRootEntry> {
         for entry in &self.modified_objects {
             if &entry.object_id == &oid.0 {
@@ -267,7 +267,7 @@ impl EpochRootInMemory {
         None
     }
 
-    /// Vrai si l'ObjectId a été supprimé dans cet epoch.
+    /// True if the ObjectId was deleted in this epoch.
     pub fn is_deleted(&self, oid: &ObjectId) -> bool {
         for del in &self.deleted_objects {
             if del.0 == oid.0 {
@@ -277,27 +277,27 @@ impl EpochRootInMemory {
         false
     }
 
-    /// Vrai si l'ObjectId est présent dans cet epoch (modifié ou supprimé).
+    /// True if the ObjectId is present in this epoch (modified or deleted).
     #[inline]
     pub fn contains(&self, oid: &ObjectId) -> bool {
         self.find_modified(oid).is_some() || self.is_deleted(oid)
     }
 
-    // ── Métriques ───────────────────────────────────────────────────────────
+    // ── Metrics ─────────────────────────────────────────────────────────────
 
-    /// Nombre total d'entrées (modifiées + supprimées).
+    /// Total number of entries (modified + deleted).
     #[inline]
     pub fn total_entries(&self) -> usize {
         self.modified_objects.len() + self.deleted_objects.len()
     }
 
-    /// Retourne vrai si l'epoch est plein (>= EPOCH_MAX_OBJECTS).
+    /// Returns true if the epoch is full (>= EPOCH_MAX_OBJECTS).
     #[inline]
     pub fn is_full(&self) -> bool {
         self.total_entries() >= EPOCH_MAX_OBJECTS
     }
 
-    /// Retourne les statistiques de cet EpochRoot.
+    /// Returns statistics for this EpochRoot.
     pub fn stats(&self) -> EpochRootStats {
         let mut created = 0u32;
         let mut modified = 0u32;
@@ -329,10 +329,10 @@ impl EpochRootInMemory {
 }
 
 // =============================================================================
-// EpochRootStats — métriques d'un EpochRoot
+// EpochRootStats — metrics of an EpochRoot
 // =============================================================================
 
-/// Statistiques d'un EpochRoot in-memory.
+/// Statistics of an in-memory EpochRoot.
 #[derive(Copy, Clone, Debug)]
 pub struct EpochRootStats {
     pub epoch_id: EpochId,
@@ -361,29 +361,29 @@ impl fmt::Display for EpochRootStats {
 }
 
 // =============================================================================
-// EpochRootBuilder — builder pattern pour la construction de l'EpochRoot
+// EpochRootBuilder — builder pattern for EpochRoot construction
 // =============================================================================
 
-/// Builder pour construire un EpochRootInMemory de façon chainée.
+/// Builder to construct an EpochRootInMemory in a chained manner.
 pub struct EpochRootBuilder {
     inner: EpochRootInMemory,
 }
 
 impl EpochRootBuilder {
-    /// Instancie le builder pour l'epoch donné.
+    /// Instantiates the builder for the given epoch.
     pub fn new(epoch_id: EpochId) -> Self {
         Self {
             inner: EpochRootInMemory::new(epoch_id),
         }
     }
 
-    /// Définit les flags de l'epoch.
+    /// Sets the epoch flags.
     pub fn with_flags(mut self, flags: EpochFlags) -> Self {
         self.inner.flags = flags;
         self
     }
 
-    /// Ajoute un objet modifié.
+    /// Adds a modified object.
     pub fn add_modified(
         mut self,
         oid: ObjectId,
@@ -394,49 +394,49 @@ impl EpochRootBuilder {
         Ok(self)
     }
 
-    /// Ajoute un objet supprimé.
+    /// Adds a deleted object.
     pub fn add_deleted(mut self, oid: ObjectId) -> ExofsResult<Self> {
         self.inner.add_deleted(oid)?;
         Ok(self)
     }
 
-    /// Intègre un EpochDelta complet.
+    /// Integrates a complete EpochDelta.
     pub fn from_delta(mut self, delta: &EpochDelta) -> ExofsResult<Self> {
         self.inner.add_from_delta(delta)?;
         Ok(self)
     }
 
-    /// Finalise et retourne l'EpochRootInMemory.
+    /// Finalizes and returns the EpochRootInMemory.
     pub fn build(self) -> EpochRootInMemory {
         self.inner
     }
 }
 
 // =============================================================================
-// Vérification d'une page EpochRoot lue depuis disque
+// Verification of an EpochRoot page read from disk
 // =============================================================================
 
-/// Vérifie une page EpochRoot lue depuis disque.
+/// Verifies an EpochRoot page read from disk.
 ///
-/// RÈGLE CHAIN-01 : magic vérifié EN PREMIER, puis checksum.
-/// RÈGLE V-08/V-13 : magic → checksum → payload, jamais l'inverse.
+/// RULE CHAIN-01 : magic verified FIRST, then checksum.
+/// RULE V-08/V-13: magic → checksum → payload, never the reverse.
 pub fn verify_epoch_root_page(page_data: &[u8]) -> ExofsResult<()> {
     if page_data.len() < size_of::<EpochRootPageHeader>() {
         return Err(ExofsError::CorruptedStructure);
     }
-    // RÈGLE V-08 : magic FIRST.
+    // RULE V-08: magic FIRST.
     let magic = u32::from_le_bytes([page_data[0], page_data[1], page_data[2], page_data[3]]);
     if magic != EPOCH_ROOT_MAGIC {
         return Err(ExofsError::InvalidMagic);
     }
-    // RÈGLE V-13 : checksum ensuite.
+    // RULE V-13: checksum next.
     let body_len = page_data.len().saturating_sub(32);
     let expected = blake3_hash(&page_data[..body_len]);
     let stored = &page_data[body_len..];
     if stored.len() != 32 {
         return Err(ExofsError::CorruptedStructure);
     }
-    // RÈGLE SEC-08 : comparaison en temps constant.
+    // RULE SEC-08: constant-time comparison.
     let mut acc: u8 = 0;
     for i in 0..32 {
         acc |= expected[i] ^ stored[i];
@@ -447,24 +447,24 @@ pub fn verify_epoch_root_page(page_data: &[u8]) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Lit l'en-tête d'une page EpochRoot validée.
+/// Reads the header of a validated EpochRoot page.
 ///
-/// Précondition : `verify_epoch_root_page(page_data)` doit avoir réussi.
+/// Precondition: `verify_epoch_root_page(page_data)` must have succeeded.
 pub fn read_page_header(page_data: &[u8]) -> ExofsResult<EpochRootPageHeader> {
     if page_data.len() < size_of::<EpochRootPageHeader>() {
         return Err(ExofsError::CorruptedStructure);
     }
-    // SAFETY: EpochRootPageHeader est #[repr(C, packed)], Copy, plain types.
+    // SAFETY: EpochRootPageHeader is #[repr(C, packed)], Copy, plain types.
     let hdr: EpochRootPageHeader =
         unsafe { core::ptr::read_unaligned(page_data.as_ptr() as *const EpochRootPageHeader) };
     Ok(hdr)
 }
 
-/// Retourne les entrées d'une page EpochRoot validée.
+/// Returns the entries of a validated EpochRoot page.
 ///
-/// RÈGLE RECUR-01 : itération itérative.
+/// RULE RECUR-01: iterative traversal.
 pub fn read_page_entries(page_data: &[u8]) -> ExofsResult<Vec<EpochRootEntry>> {
-    // Vérification préalable (RÈGLE CHAIN-01).
+    // Prior verification (RULE CHAIN-01).
     verify_epoch_root_page(page_data)?;
     let hdr = read_page_header(page_data)?;
     let entry_count = hdr.entry_count as usize;
@@ -480,7 +480,7 @@ pub fn read_page_entries(page_data: &[u8]) -> ExofsResult<Vec<EpochRootEntry>> {
         .map_err(|_| ExofsError::NoMemory)?;
     let mut offset = hdr_size;
     for _ in 0..entry_count {
-        // SAFETY: EpochRootEntry est #[repr(C, packed)], taille 48, Copy.
+        // SAFETY: EpochRootEntry is #[repr(C, packed)], size 48, Copy.
         let entry: EpochRootEntry = unsafe {
             core::ptr::read_unaligned(page_data[offset..].as_ptr() as *const EpochRootEntry)
         };
@@ -491,5 +491,5 @@ pub fn read_page_entries(page_data: &[u8]) -> ExofsResult<Vec<EpochRootEntry>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EpochRootPageHeader — 80 octets, tête de chaque page chainée
+// EpochRootPageHeader — 80 bytes, header of each chained page
 // ─────────────────────────────────────────────────────────────────────────────

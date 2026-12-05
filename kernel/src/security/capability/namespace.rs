@@ -61,7 +61,7 @@ pub fn alloc_namespace_id() -> NamespaceId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CapNamespace — domaine d'ObjectId
+// CapNamespace — ObjectId domain
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Capability namespace — independent ObjectId domain.

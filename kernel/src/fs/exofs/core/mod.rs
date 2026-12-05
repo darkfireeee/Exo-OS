@@ -1,12 +1,12 @@
 // kernel/src/fs/exofs/core/mod.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// core/ — Types fondamentaux ExoFS — ZÉRO dépendance externe
+// core/ — Fundamental ExoFS types — ZERO external dependencies
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Ce module contient UNIQUEMENT des types purs sans dépendance sur le reste du
-// kernel (sauf core:: et alloc::). Il est importé par tous les autres modules
-// ExoFS.
+// This module contains ONLY pure types with no dependencies on the rest of the
+// kernel (except core:: and alloc::). It is imported by all other ExoFS
+// modules.
 
 pub mod blob_id;
 pub mod config;
@@ -21,10 +21,10 @@ pub mod rights;
 pub mod stats;
 pub mod types;
 pub mod version;
-// DAG-01 : abstraction horodatage interne (remplace arch::time)
+// DAG-01: internal timestamping abstraction (replaces arch::time)
 pub mod clock;
 
-// ── Re-exports fondamentaux ───────────────────────────────────────────────────
+// ── Fundamental re-exports ────────────────────────────────────────────────────
 
 pub use blob_id::{
     blake3_hash, compute_blob_id, hash_concat, merkle_root, verify_blob_id, BlobIdHasher,
@@ -62,7 +62,7 @@ pub use constants::{
     MAX_SNAPSHOTS,
     NAME_MAX,
     OBJECT_HEADER_MAGIC,
-    // Constantes additionnelles
+    // Additional constants
     PAGE_SIZE,
     PATH_CACHE_CAPACITY,
     PATH_INDEX_MERGE_THRESHOLD,
@@ -85,7 +85,7 @@ pub use types::{
     object_id_from_blob_id, BlobId, ByteRange, DiskOffset, EpochId, Extent, InlineData, ObjectId,
     PhysAddr, SnapshotId, TimeSpec,
 };
-// Module CRC32C intégré dans blob_id.rs
+// CRC32C module integrated in blob_id.rs
 pub use blob_id::crc32c;
 
 pub use config::{ConfigProfile, ExofsConfig, MountOptions, EXOFS_CONFIG};

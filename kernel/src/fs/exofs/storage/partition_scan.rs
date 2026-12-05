@@ -1,27 +1,27 @@
-//! partition_scan — résolution **réelle** de la partition ExoFS via GPT.
+//! partition_scan — **real** ExoFS partition resolution via GPT.
 //!
-//! Avant ce module, le kernel supposait que le périphérique bloc *entier* était
-//! le volume ExoFS (superblock lu au LBA 0). C'est faux dès qu'un disque est
-//! partitionné GPT (ESP + ExoFS ROOT + ExoFS DATA) : le superblock se trouve au
-//! début de la **partition ROOT**, pas au LBA 0 du disque.
+//! Before this module, the kernel assumed the *entire* block device was
+//! the ExoFS volume (superblock read at LBA 0). That is false whenever a disk is
+//! GPT-partitioned (ESP + ExoFS ROOT + ExoFS DATA): the superblock is at the
+//! start of the **ROOT partition**, not at disk LBA 0.
 //!
-//! Ce module utilise le parseur GPT/MBR partagé (`exo-partition`, équivalent de
-//! redox-os/partitionlib) pour localiser la partition ExoFS ROOT par son
-//! **type-GUID**, puis enveloppe le périphérique global dans un
-//! [`PartitionOffsetDevice`] qui décale **toute** l'I/O ExoFS vers le LBA de
-//! début de la partition. Ainsi le reste d'ExoFS continue de raisonner en
-//! « LBA 0 = début du volume » sans aucune modification.
+//! This module uses the shared GPT/MBR parser (`exo-partition`, equivalent to
+//! redox-os/partitionlib) to locate the ExoFS ROOT partition by its
+//! **type-GUID**, then wraps the global device in a
+//! [`PartitionOffsetDevice`] that shifts **all** ExoFS I/O to the partition's
+//! starting LBA. Thus the rest of ExoFS keeps reasoning in
+//! "LBA 0 = start of volume" without any modification.
 //!
-//! ## Additif — zéro régression
-//! - Disque **brut** (image mkfs actuelle, superblock au LBA 0, pas de table) →
-//!   `scan` échoue / pas de GPT → **aucun décalage**, comportement inchangé.
-//! - Table **MBR legacy** (pas de GPT protecteur) → on n'interprète pas, base 0.
-//! - GPT **sans** partition ExoFS ROOT → base 0.
-//! - GPT **avec** partition ExoFS ROOT à `start_lba > 0` → décalage appliqué.
+//! ## Additive — zero regression
+//! - **Raw** disk (current mkfs image, superblock at LBA 0, no table) ->
+//!   `scan` fails / no GPT -> **no offset**, unchanged behavior.
+//! - **Legacy MBR** table (no protective GPT) -> not interpreted, base 0.
+//! - GPT **without** ExoFS ROOT partition -> base 0.
+//! - GPT **with** ExoFS ROOT partition at `start_lba > 0` -> offset applied.
 //!
-//! Toute erreur de parsing (signature, CRC, garde anti-OOM) est traitée comme
-//! « pas de partition » : on retombe sur le comportement LBA 0. La promesse est
-//! donc tenue sans jamais risquer de casser un volume existant.
+//! Any parse error (signature, CRC, anti-OOM guard) is treated as
+//! "no partition": we fall back to LBA 0 behavior. The guarantee is
+//! thus upheld without ever risking breaking an existing volume.
 
 extern crate alloc;
 
@@ -31,20 +31,20 @@ use crate::fs::exofs::storage::virtio_adapter;
 use alloc::sync::Arc;
 use exo_partition::{BlockReader, PartError, Scheme};
 
-/// Partition ExoFS résolue : LBA de début (sur le disque physique) + taille.
+/// Resolved ExoFS partition: start LBA (on physical disk) + size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedPartition {
-    /// LBA de début de la partition sur le périphérique physique.
+    /// Start LBA of the partition on the physical device.
     pub base_lba: u64,
-    /// Nombre de secteurs de la partition.
+    /// Number of sectors in the partition.
     pub sectors: u64,
 }
 
-/// Adaptateur : expose un `Arc<dyn BlockDevice>` kernel au parseur `exo-partition`.
+/// Adapter: exposes a kernel `Arc<dyn BlockDevice>` to the `exo-partition` parser.
 ///
-/// `exo-partition` lit toujours des blocs de taille `block_size()` (header GPT,
-/// puis chaque bloc de la table d'entrées) — exactement ce que `read_block`
-/// attend (`buf.len() == block_size`).
+/// `exo-partition` always reads blocks of size `block_size()` (GPT header,
+/// then each block of the entry table) — exactly what `read_block`
+/// expects (`buf.len() == block_size`).
 struct ArcDiskReader {
     disk: Arc<dyn BlockDevice>,
     block_size: usize,
@@ -63,8 +63,8 @@ impl BlockReader for ArcDiskReader {
     }
 }
 
-/// Périphérique bloc « vue partition » : décale chaque LBA de `base_lba` et
-/// borne la capacité à `sectors`. Transparent pour tout le reste d'ExoFS.
+/// "Partition view" block device: shifts every LBA by `base_lba` and
+/// clamps capacity to `sectors`. Transparent to the rest of ExoFS.
 pub struct PartitionOffsetDevice {
     inner: Arc<dyn BlockDevice>,
     base_lba: u64,
@@ -82,9 +82,9 @@ impl PartitionOffsetDevice {
 
     #[inline]
     fn map_lba(&self, lba: u64) -> ExofsResult<u64> {
-        // Borne stricte : on refuse toute I/O au-delà de la partition (évite de
-        // lire/écrire dans une partition voisine si une couche supérieure se
-        // trompe de LBA).
+        // Strict bound: reject any I/O beyond the partition (prevents
+        // reading/writing into a neighboring partition if an upper layer
+        // passes a wrong LBA).
         if lba >= self.sectors {
             return Err(crate::fs::exofs::core::ExofsError::IoError);
         }
@@ -110,7 +110,7 @@ impl BlockDevice for PartitionOffsetDevice {
     }
 
     fn total_blocks(&self) -> u64 {
-        // Capacité = taille de la partition, PAS du disque entier.
+        // Capacity = partition size, NOT entire disk.
         self.sectors
     }
 
@@ -119,12 +119,12 @@ impl BlockDevice for PartitionOffsetDevice {
     }
 }
 
-/// Scanne la table de partitions du disque et retourne la partition ExoFS ROOT
-/// (par type-GUID) si — et seulement si — un GPT valide la contient.
+/// Scans the disk partition table and returns the ExoFS ROOT partition
+/// (by type-GUID) if — and only if — a valid GPT contains it.
 ///
-/// Fonction **pure** (n'utilise pas l'état global) → testable unitairement.
-/// Retourne `None` pour : disque brut, MBR legacy, GPT sans ROOT, ou toute
-/// erreur de parsing (CRC/signature/garde anti-OOM).
+/// **Pure** function (does not use global state) -> unit-testable.
+/// Returns `None` for: raw disk, legacy MBR, GPT without ROOT, or any
+/// parse error (CRC/signature/anti-OOM guard).
 pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Option<ResolvedPartition> {
     let block_size = disk.block_size() as usize;
     if block_size < 512 {
@@ -137,11 +137,11 @@ pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Option<ResolvedPartition> {
         num_blocks,
     };
 
-    // Toute erreur de scan → on retombe sur le comportement LBA 0.
+    // Any scan error -> fall back to LBA 0 behavior.
     let table = exo_partition::scan(&mut reader).ok()?;
 
-    // On n'active le décalage QUE pour un vrai GPT (le MBR legacy n'est pas
-    // réinterprété, pour ne jamais altérer un disque partitionné autrement).
+    // Enable the offset ONLY for a real GPT (legacy MBR is not
+    // reinterpreted, to never alter a differently partitioned disk).
     if table.scheme != Scheme::Gpt {
         return None;
     }
@@ -156,16 +156,16 @@ pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Option<ResolvedPartition> {
     })
 }
 
-/// Résout la partition ExoFS ROOT sur le **disque global** et, si trouvée,
-/// enveloppe le périphérique global dans un [`PartitionOffsetDevice`] pour que
-/// toute l'I/O ExoFS soit décalée vers le début de la partition.
+/// Resolves the ExoFS ROOT partition on the **global disk** and, if found,
+/// wraps the global device in a [`PartitionOffsetDevice`] so that
+/// all ExoFS I/O is shifted to the start of the partition.
 ///
-/// À appeler **une fois** au montage (après `init_global_disk`, avant le boot
-/// recovery). Idempotence assurée par le fait qu'après enveloppement le disque
-/// global n'est plus un GPT à LBA 0 (l'offset device borne déjà la vue).
+/// Must be called **once** at mount (after `init_global_disk`, before boot
+/// recovery). Idempotence is guaranteed by the fact that after wrapping, the global
+/// disk is no longer a GPT at LBA 0 (the offset device already bounds the view).
 ///
-/// - `Some(rp)` : partition ExoFS ROOT localisée, décalage installé.
-/// - `None`     : pas de GPT / pas de partition ROOT / pas de disque → LBA 0.
+/// - `Some(rp)` : ExoFS ROOT partition located, offset installed.
+/// - `None`     : no GPT / no ROOT partition / no disk -> LBA 0.
 pub fn resolve_exofs_partition() -> Option<ResolvedPartition> {
     let disk = virtio_adapter::current_global_disk()?;
     let rp = scan_root(&disk)?;
@@ -188,7 +188,7 @@ mod tests {
 
     const BS: usize = 512;
 
-    /// Disque brut en mémoire implémentant le `BlockDevice` kernel.
+    /// In-memory raw disk implementing the kernel `BlockDevice`.
     struct MemDisk {
         data: Mutex<Vec<u8>>,
         reads: AtomicU64,
@@ -237,15 +237,15 @@ mod tests {
         }
     }
 
-    /// Écrit un GPT valide (MBR protecteur + header + table) avec une partition
-    /// ESP et une partition ExoFS ROOT à `root_start`/`root_sectors`.
+    /// Writes a valid GPT (protective MBR + header + table) with an ESP partition
+    /// and an ExoFS ROOT partition at `root_start`/`root_sectors`.
     fn write_gpt(disk: &MemDisk, root_start: u64, root_sectors: u64) {
-        // MBR protecteur (LBA 0).
+        // Protective MBR (LBA 0).
         disk.put(0, 446 + 4, &[MBR_TYPE_GPT_PROTECTIVE]);
         disk.put(0, 446 + 12, &0xFFFF_FFFFu32.to_le_bytes());
         disk.put(0, 510, &MBR_SIGNATURE.to_le_bytes());
 
-        // Table (LBA 2), 4 entrées de 128 o.
+        // Table (LBA 2), 4 entries of 128 B.
         let entry_size = 128usize;
         let num_entries = 4u32;
         let mut table = vec![0u8; entry_size * num_entries as usize];
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn scan_root_none_on_raw_disk() {
-        // Disque brut (pas de signature MBR) → pas de table → base 0 conservée.
+        // Raw disk (no MBR signature) -> no table -> base 0 preserved.
         let disk = MemDisk::new(256);
         let arc: Arc<dyn BlockDevice> = Arc::new(disk);
         assert_eq!(scan_root(&arc), None);
@@ -306,10 +306,10 @@ mod tests {
 
     #[test]
     fn scan_root_none_on_legacy_mbr() {
-        // MBR legacy (pas de GPT protecteur) → on n'interprète pas → base 0.
+        // Legacy MBR (no protective GPT) -> not interpreted -> base 0.
         let disk = MemDisk::new(256);
         disk.put(0, 446, &[0x80]);
-        disk.put(0, 446 + 4, &[0x83]); // type Linux, pas 0xEE
+        disk.put(0, 446 + 4, &[0x83]); // Linux type, not 0xEE
         disk.put(0, 446 + 8, &2048u32.to_le_bytes());
         disk.put(0, 446 + 12, &4096u32.to_le_bytes());
         disk.put(0, 510, &MBR_SIGNATURE.to_le_bytes());
@@ -319,23 +319,23 @@ mod tests {
 
     #[test]
     fn offset_device_translates_lba() {
-        // Disque assez grand pour contenir la partition (base 4096 + 2048 secteurs).
+        // Disk large enough to hold the partition (base 4096 + 2048 sectors).
         let disk = MemDisk::new(8192);
-        // Marqueur au LBA physique 4096 (= LBA 0 de la partition).
+        // Marker at physical LBA 4096 (= partition LBA 0).
         disk.put(4096, 0, b"EXOFS-SUPERBLOCK-AT-PARTITION-START");
         let inner: Arc<dyn BlockDevice> = Arc::new(disk);
         let part = PartitionOffsetDevice::new(Arc::clone(&inner), 4096, 2048);
 
-        // Lecture du LBA 0 de la partition → doit lire le LBA physique 4096.
+        // Reading partition LBA 0 -> must read physical LBA 4096.
         let mut buf = vec![0u8; BS];
         part.read_block(0, &mut buf).unwrap();
         assert_eq!(&buf[..35], b"EXOFS-SUPERBLOCK-AT-PARTITION-START");
 
-        // Capacité bornée à la partition.
+        // Capacity clamped to partition.
         assert_eq!(part.total_blocks(), 2048);
         assert_eq!(part.block_size(), BS as u32);
 
-        // I/O au-delà de la partition refusée.
+        // I/O beyond partition rejected.
         assert!(part.read_block(2048, &mut buf).is_err());
     }
 
@@ -352,7 +352,7 @@ mod tests {
         };
         part.write_block(5, &payload).unwrap();
 
-        // Relecture via le device physique au LBA 105.
+        // Read back via physical device at LBA 105.
         let mut buf = vec![0u8; BS];
         inner.read_block(105, &mut buf).unwrap();
         assert_eq!(&buf[..4], b"DATA");

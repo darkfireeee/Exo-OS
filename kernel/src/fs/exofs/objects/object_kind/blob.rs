@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_kind/blob.rs
-// BlobDescriptor et pipeline de vérification des objets de type Blob.
+// BlobDescriptor and verification pipeline for Blob objects.
 //
-// Règles :
-//   HASH-01  : BlobId = Blake3(données brutes AVANT compression)
+// Rules:
+//   HASH-01  : BlobId = Blake3(raw data BEFORE compression)
 //   ONDISK-01: BlobDescriptorDisk #[repr(C, packed)]
-//   SEC-04   : jamais de logging du contenu binaire
-//   ARITH-02 : checked_add / saturating_* partout
+//   SEC-04   : never log binary content
+//   ARITH-02 : checked_add / saturating_* everywhere
 
 use core::fmt;
 use core::mem;
@@ -16,54 +16,54 @@ use crate::fs::exofs::core::{
 };
 use crate::fs::exofs::objects::physical_blob::{CompressionType, PhysicalBlobInMemory};
 
-// ── Constantes ──────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────────
 
-/// Magic d'en-tête d'un BlobDescriptorDisk.
+/// Header magic of a BlobDescriptorDisk.
 pub const BLOB_DESCRIPTOR_MAGIC: u32 = 0xB10B_1D00;
 
-/// Version courante du format BlobDescriptorDisk.
+/// Current version of the BlobDescriptorDisk format.
 pub const BLOB_DESCRIPTOR_VERSION: u8 = 1;
 
-/// Taille maximale d'un Blob (512 Mio).
+/// Maximum size of a Blob (512 MiB).
 pub const BLOB_MAX_SIZE: u64 = 512 * 1024 * 1024;
 
-/// Algorithme de hachage utilisé pour les BlobIds.
+/// Hashing algorithm used for BlobIds.
 pub const BLOB_HASH_ALGO: u8 = 0x01; // Blake3
 
-/// Alignement minimum conseillé pour les Blobs sur disque.
+/// Recommended minimum alignment for Blobs on disk.
 pub const BLOB_DISK_ALIGN: u64 = 512;
 
-// ── Flags de Blob on-disk ──────────────────────────────────────────────────────
+// ── On-disk Blob flags ─────────────────────────────────────────────────────────
 
 pub const BLOB_FLAG_COMPRESSED: u16 = 1 << 0;
 pub const BLOB_FLAG_ENCRYPTED: u16 = 1 << 1;
-pub const BLOB_FLAG_PINNED: u16 = 1 << 2; // Ne pas GC même si ref_count == 0
-pub const BLOB_FLAG_DEDUPLICATED: u16 = 1 << 3; // Part d'un Blob partagé (dedup)
-pub const BLOB_FLAG_SEALED: u16 = 1 << 4; // Immuable, jamais écrasé
-pub const BLOB_FLAG_PARTIAL: u16 = 1 << 5; // Blob partiel (upload en cours)
+pub const BLOB_FLAG_PINNED: u16 = 1 << 2; // Do not GC even if ref_count == 0
+pub const BLOB_FLAG_DEDUPLICATED: u16 = 1 << 3; // Part of a shared Blob (dedup)
+pub const BLOB_FLAG_SEALED: u16 = 1 << 4; // Immutable, never overwritten
+pub const BLOB_FLAG_PARTIAL: u16 = 1 << 5; // Partial Blob (upload in progress)
 
 // ── BlobDescriptorDisk ─────────────────────────────────────────────────────────
 
-/// Représentation on-disk d'un descripteur de Blob (128 octets, ONDISK-01).
+/// On-disk representation of a Blob descriptor (128 bytes, ONDISK-01).
 ///
-/// Stocké dans la zone de métadonnées ExoFS, PAS dans le payload.
+/// Stored in the ExoFS metadata area, NOT in the payload.
 ///
-/// Layout (128 B) :
+/// Layout (128 B):
 /// ```text
 ///   0.. 3   magic        u32
-///   4.. 35  blob_id      [u8;32]   — identifiant du Blob (HASH-01)
-///  36.. 67  object_id    [u8;32]   — objet LogicalObject propriétaire
-///  68.. 75  disk_offset  u64       — offset disque du payload
-///  76.. 83  raw_size     u64       — taille non-compressée
-///  84.. 91  stored_size  u64       — taille stockée (compressée ou non)
+///   4.. 35  blob_id      [u8;32]   — Blob identifier (HASH-01)
+///  36.. 67  object_id    [u8;32]   — owning LogicalObject
+///  68.. 75  disk_offset  u64       — payload disk offset
+///  76.. 83  raw_size     u64       — uncompressed size
+///  84.. 91  stored_size  u64       — stored size (compressed or raw)
 ///  92.. 99  epoch_create u64
 /// 100..101  flags        u16
-/// 102       compression  u8        — CompressionType en u8
+/// 102       compression  u8        — CompressionType as u8
 /// 103       hash_algo    u8        — BLOB_HASH_ALGO
 /// 104       version      u8
 /// 105..107  _pad         [u8;3]
-/// 108..111  ref_count    u32       — snapshot du ref_count au flush
-/// 112..127  checksum     [u8;16]   — Blake3 sur les 112 premiers octets, tronqué
+/// 108..111  ref_count    u32       — ref_count snapshot at flush
+/// 112..127  checksum     [u8;16]   — truncated Blake3 of the first 112 bytes
 /// ```
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
@@ -90,10 +90,10 @@ const _: () = assert!(
 );
 
 impl BlobDescriptorDisk {
-    /// Calcule le checksum de l'en-tête (16 premiers octets de Blake3 sur 112B).
+    /// Computes the header checksum (first 16 bytes of Blake3 over 112 B).
     pub fn compute_checksum(&self) -> [u8; 16] {
         let raw: &[u8; 128] =
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer derived from a slice whose length was verified.
             unsafe { &*(self as *const BlobDescriptorDisk as *const [u8; 128]) };
         let full = blake3_hash(&raw[..112]);
         let mut out = [0u8; 16];
@@ -101,7 +101,7 @@ impl BlobDescriptorDisk {
         out
     }
 
-    /// Vérifie le magic et le checksum (HDR-03).
+    /// Verifies the magic and checksum (HDR-03).
     pub fn verify(&self) -> ExofsResult<()> {
         if { self.magic } != BLOB_DESCRIPTOR_MAGIC {
             return Err(ExofsError::Corrupt);
@@ -134,45 +134,45 @@ impl fmt::Debug for BlobDescriptorDisk {
     }
 }
 
-// ── BlobDescriptor in-memory ───────────────────────────────────────────────────
+// ── In-memory BlobDescriptor ───────────────────────────────────────────────────
 
-/// Descripteur in-memory d'un Blob ExoFS.
+/// In-memory descriptor of an ExoFS Blob.
 ///
-/// Correspond à un objet LogicalObject de kind `ObjectKind::Blob`.
+/// Corresponds to a LogicalObject of kind `ObjectKind::Blob`.
 pub struct BlobDescriptor {
-    /// Identifiant du Blob (Blake3 des données brutes).
+    /// Blob identifier (Blake3 of raw data).
     pub blob_id: BlobId,
-    /// Objet propriétaire.
+    /// Owning object.
     pub object_id: ObjectId,
-    /// Offset disque du payload.
+    /// Payload disk offset.
     pub disk_offset: DiskOffset,
-    /// Taille des données brutes (AVANT compression).
+    /// Raw data size (BEFORE compression).
     pub raw_size: u64,
-    /// Taille stockée sur disque (compressée ou identique à raw_size).
+    /// Stored size on disk (compressed or identical to raw_size).
     pub stored_size: u64,
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch_create: EpochId,
     /// Flags (BLOB_FLAG_*).
     pub flags: u16,
-    /// Type de compression.
+    /// Compression type.
     pub compression: CompressionType,
-    /// Compteur de références.
+    /// Reference count.
     pub ref_count: u32,
-    /// Hint de déduplication : None si non dédupliqué.
+    /// Deduplication hint: None if not deduplicated.
     pub dedup_hint: Option<BlobId>,
 }
 
 impl BlobDescriptor {
-    // ── Constructeurs ──────────────────────────────────────────────────────────
+    // ── Constructors ───────────────────────────────────────────────────────────
 
-    /// Crée un nouveau BlobDescriptor pour un blob inline (jamais compressé).
+    /// Creates a new BlobDescriptor for an inline blob (never compressed).
     pub fn new_inline(
         data: &[u8],
         object_id: ObjectId,
         epoch_create: EpochId,
     ) -> ExofsResult<Self> {
         let raw_size = data.len() as u64;
-        // HASH-01 : Blake3 sur les données BRUTES avant toute compression.
+        // HASH-01: Blake3 on RAW data before any compression.
         let blob_id = compute_blob_id(data);
         Ok(Self {
             blob_id,
@@ -188,7 +188,7 @@ impl BlobDescriptor {
         })
     }
 
-    /// Crée un BlobDescriptor depuis un P-Blob physique déjà alloué.
+    /// Creates a BlobDescriptor from an already allocated physical P-Blob.
     pub fn from_physical(
         blob: &PhysicalBlobInMemory,
         object_id: ObjectId,
@@ -212,9 +212,9 @@ impl BlobDescriptor {
         }
     }
 
-    /// Reconstruit depuis la représentation on-disk.
+    /// Reconstructs from the on-disk representation.
     ///
-    /// HDR-03 : `d.verify()` en premier.
+    /// HDR-03: `d.verify()` first.
     pub fn from_disk(d: &BlobDescriptorDisk) -> ExofsResult<Self> {
         d.verify()?;
         let compression =
@@ -233,9 +233,9 @@ impl BlobDescriptor {
         })
     }
 
-    // ── Sérialisation ──────────────────────────────────────────────────────────
+    // ── Serialization ──────────────────────────────────────────────────────────
 
-    /// Sérialise vers on-disk avec checksum.
+    /// Serializes to on-disk with checksum.
     pub fn to_disk(&self) -> BlobDescriptorDisk {
         let mut d = BlobDescriptorDisk {
             magic: BLOB_DESCRIPTOR_MAGIC,
@@ -257,33 +257,33 @@ impl BlobDescriptor {
         d
     }
 
-    // ── Requêtes ───────────────────────────────────────────────────────────────
+    // ── Queries ────────────────────────────────────────────────────────────────
 
-    /// Vrai si ce Blob est compressé.
+    /// True if this Blob is compressed.
     #[inline]
     pub fn is_compressed(&self) -> bool {
         self.flags & BLOB_FLAG_COMPRESSED != 0
     }
 
-    /// Vrai si ce Blob est chiffré.
+    /// True if this Blob is encrypted.
     #[inline]
     pub fn is_encrypted(&self) -> bool {
         self.flags & BLOB_FLAG_ENCRYPTED != 0
     }
 
-    /// Vrai si ce Blob est épinglé (ne doit pas être GC).
+    /// True if this Blob is pinned (must not be GC'd).
     #[inline]
     pub fn is_pinned(&self) -> bool {
         self.flags & BLOB_FLAG_PINNED != 0
     }
 
-    /// Vrai si ce Blob est dédupliqué.
+    /// True if this Blob is deduplicated.
     #[inline]
     pub fn is_deduplicated(&self) -> bool {
         self.flags & BLOB_FLAG_DEDUPLICATED != 0
     }
 
-    /// Ratio de compression × 100 (100 = non compressé).
+    /// Compression ratio × 100 (100 = uncompressed).
     pub fn compression_ratio_x100(&self) -> u32 {
         if self.raw_size == 0 {
             return 100;
@@ -291,21 +291,21 @@ impl BlobDescriptor {
         ((self.stored_size * 100) / self.raw_size) as u32
     }
 
-    // ── Vérification contenu ───────────────────────────────────────────────────
+    // ── Content verification ───────────────────────────────────────────────────
 
-    /// Vérifie que `data` correspond bien au BlobId enregistré (HASH-01).
+    /// Verifies that `data` matches the recorded BlobId (HASH-01).
     ///
-    /// SEC-04 : les données ne sont pas loguées si mismatch.
+    /// SEC-04: data is not logged on mismatch.
     pub fn verify_content(&self, data: &[u8]) -> ExofsResult<()> {
         let computed = compute_blob_id(data);
         if computed != self.blob_id {
-            // SEC-04 : ne jamais loguer le contenu ni le BlobId attendu.
+            // SEC-04: never log content or the expected BlobId.
             return Err(ExofsError::Corrupt);
         }
         Ok(())
     }
 
-    /// Tente de marquer ce Blob comme dédupliqué vers `canonical_id`.
+    /// Marks this Blob as deduplicated toward `canonical_id`.
     pub fn set_dedup(&mut self, canonical_id: BlobId) {
         self.dedup_hint = Some(canonical_id);
         self.flags |= BLOB_FLAG_DEDUPLICATED;
@@ -313,14 +313,14 @@ impl BlobDescriptor {
 
     // ── Validation ─────────────────────────────────────────────────────────────
 
-    /// Valide la cohérence interne du BlobDescriptor.
+    /// Validates the internal consistency of the BlobDescriptor.
     pub fn validate(&self) -> ExofsResult<()> {
         if self.raw_size == 0 && self.ref_count > 0 {
             return Err(ExofsError::InvalidArgument);
         }
         if self.stored_size > self.raw_size && self.is_compressed() {
-            // Le compressé ne peut pas être plus grand que le brut normalement,
-            // mais on tolère si compression type est None.
+            // Compressed data should normally not exceed raw size,
+            // though we tolerate it if compression type is None.
         }
         if self.raw_size > BLOB_MAX_SIZE {
             return Err(ExofsError::Overflow);
@@ -352,22 +352,22 @@ impl fmt::Debug for BlobDescriptor {
 
 // ── BlobCreateParams ───────────────────────────────────────────────────────────
 
-/// Paramètres de création d'un nouveau Blob ExoFS.
+/// Creation parameters for a new ExoFS Blob.
 pub struct BlobCreateParams {
-    /// Objet propriétaire.
+    /// Owning object.
     pub object_id: ObjectId,
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch: EpochId,
-    /// Type de compression souhaité.
+    /// Desired compression type.
     pub compression: CompressionType,
-    /// Forcer l'épinglage (ne jamais GC).
+    /// Force pinning (never GC).
     pub pinned: bool,
-    /// Hint de déduplication (None = désactivé).
+    /// Deduplication hint (None = disabled).
     pub dedup_hint: Option<BlobId>,
 }
 
 impl BlobCreateParams {
-    /// Paramètres par défaut (sans compression, non épinglé).
+    /// Default parameters (uncompressed, unpinned).
     pub fn new(object_id: ObjectId, epoch: EpochId) -> Self {
         Self {
             object_id,
@@ -378,25 +378,25 @@ impl BlobCreateParams {
         }
     }
 
-    /// Active la compression LZ4.
+    /// Enables LZ4 compression.
     pub fn with_lz4(mut self) -> Self {
         self.compression = CompressionType::Lz4;
         self
     }
 
-    /// Active la compression Zstd niveau 3.
+    /// Enables Zstd level 3 compression.
     pub fn with_zstd(mut self) -> Self {
         self.compression = CompressionType::Zstd;
         self
     }
 
-    /// Épingle le Blob.
+    /// Pins the Blob.
     pub fn pinned(mut self) -> Self {
         self.pinned = true;
         self
     }
 
-    /// Applique le hint de dédup.
+    /// Applies the dedup hint.
     pub fn with_dedup(mut self, canonical: BlobId) -> Self {
         self.dedup_hint = Some(canonical);
         self
@@ -405,22 +405,22 @@ impl BlobCreateParams {
 
 // ── BlobStats ──────────────────────────────────────────────────────────────────
 
-/// Statistiques agrégées pour la population de Blobs.
+/// Aggregated statistics for the Blob population.
 #[derive(Default, Debug)]
 pub struct BlobStats {
-    /// Nombre total de BlobDescriptors actifs.
+    /// Total number of active BlobDescriptors.
     pub total: u64,
-    /// Total des données brutes (octet).
+    /// Total raw data (bytes).
     pub total_raw_bytes: u64,
-    /// Total des données stockées (octet, après compression).
+    /// Total stored data (bytes, after compression).
     pub total_stored_bytes: u64,
-    /// Nombre de Blobs dédupliqués.
+    /// Number of deduplicated Blobs.
     pub dedup_count: u64,
-    /// Nombre de Blobs compressés.
+    /// Number of compressed Blobs.
     pub compressed_count: u64,
-    /// Nombre de Blobs épinglés.
+    /// Number of pinned Blobs.
     pub pinned_count: u64,
-    /// Nombre de Blobs éligibles au GC (ref_count == 0).
+    /// Number of Blobs eligible for GC (ref_count == 0).
     pub gc_eligible: u64,
 }
 
@@ -429,7 +429,7 @@ impl BlobStats {
         Self::default()
     }
 
-    /// Enregistre un nouveau BlobDescriptor dans les stats.
+    /// Records a new BlobDescriptor in stats.
     pub fn record(&mut self, b: &BlobDescriptor) {
         self.total = self.total.saturating_add(1);
         self.total_raw_bytes = self.total_raw_bytes.saturating_add(b.raw_size);
@@ -448,7 +448,7 @@ impl BlobStats {
         }
     }
 
-    /// Ratio d'économie de stockage grâce à la compression, ×100.
+    /// Storage savings ratio from compression, ×100.
     pub fn savings_ratio_x100(&self) -> u64 {
         if self.total_raw_bytes == 0 {
             return 100;
@@ -474,23 +474,23 @@ impl fmt::Display for BlobStats {
     }
 }
 
-// ── Fonctions utilitaires publiques ────────────────────────────────────────────
+// ── Public utility functions ───────────────────────────────────────────────────
 
-/// Vérifie qu'un BlobId correspond aux données attendues (HASH-01, SEC-04).
+/// Verifies that a BlobId matches the expected data (HASH-01, SEC-04).
 ///
-/// Utilisé par les modules de haut niveau (object_loader, object_cache).
+/// Used by high-level modules (object_loader, object_cache).
 pub fn blob_verify_content(data: &[u8], expected_blob_id: &BlobId) -> bool {
     let computed = compute_blob_id(data);
     &computed == expected_blob_id
 }
 
-/// Calcule le BlobId de `data` (Blake3 brut, HASH-01).
+/// Computes the BlobId of `data` (raw Blake3, HASH-01).
 #[inline]
 pub fn blob_compute_id(data: &[u8]) -> BlobId {
     compute_blob_id(data)
 }
 
-/// Vérifie qu'un offset disque est bien aligné sur `BLOB_DISK_ALIGN`.
+/// Checks that a disk offset is properly aligned to `BLOB_DISK_ALIGN`.
 #[inline]
 pub fn blob_offset_aligned(offset: DiskOffset) -> bool {
     offset.0 % BLOB_DISK_ALIGN == 0

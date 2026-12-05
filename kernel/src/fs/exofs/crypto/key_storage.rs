@@ -1,9 +1,9 @@
-//! Stockage de clés ExoFS — registre sécurisé des slots de clés.
+//! ExoFS Key Storage — secure registry of key slots.
 //!
-//! Le `KeyStorage` maintient une table de slots de clés protégée par spinlock.
-//! Chaque slot contient 256 bits de matériel de clé associé à un `KeyKind`.
+//! `KeyStorage` maintains a spinlock-protected table of key slots.
+//! Each slot holds 256 bits of key material associated with a `KeyKind`.
 //!
-//! OOM-02 / ARITH-02 / RECUR-01 respectés.
+//! OOM-02 / ARITH-02 / RECUR-01 compliant.
 
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Identifiant d'un slot de clé.
+/// Identifier of a key slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KeySlotId(pub u64);
 
@@ -29,18 +29,18 @@ impl core::fmt::Display for KeySlotId {
     }
 }
 
-/// Type de clé stockée.
+/// Type of stored key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
-    /// Clé maître.
+    /// Master key.
     Master,
-    /// Clé de volume.
+    /// Volume key.
     Volume,
-    /// Clé d'objet.
+    /// Object key.
     Object,
-    /// Clé dérivée générique.
+    /// Generic derived key.
     Derived,
-    /// Clé de session éphémère.
+    /// Ephemeral session key.
     Session,
 }
 
@@ -56,7 +56,7 @@ impl core::fmt::Display for KeyKind {
     }
 }
 
-/// État d'un slot de clé.
+/// State of a key slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
     Active,
@@ -64,15 +64,15 @@ pub enum SlotState {
     Expired,
 }
 
-/// Entrée dans la table de stockage.
+/// Entry in the storage table.
 struct KeyEntry {
-    /// Matériel de clé.
+    /// Key material.
     key: [u8; 32],
     /// Type.
     kind: KeyKind,
-    /// État.
+    /// State.
     state: SlotState,
-    /// Compteur d'accès.
+    /// Access counter.
     accesses: u64,
 }
 
@@ -82,7 +82,7 @@ impl Drop for KeyEntry {
     }
 }
 
-/// Table de stockage (accédée sous lock).
+/// Storage table (accessed under lock).
 struct StorageTable {
     entries: BTreeMap<KeySlotId, KeyEntry>,
 }
@@ -97,7 +97,7 @@ impl StorageTable {
 
     fn insert(&mut self, slot: KeySlotId, key: [u8; 32], kind: KeyKind) -> ExofsResult<()> {
         if self.entries.contains_key(&slot) {
-            return Err(ExofsError::InternalError); // slot déjà occupé
+            return Err(ExofsError::InternalError); // slot already occupied
         }
         self.entries.insert(
             slot,
@@ -188,13 +188,13 @@ const KEY_STORAGE_AAD: &[u8] = b"ExoFS-KeyStorage-AEAD-v1";
 const MAX_PERSISTED_KEYS: usize = 4096;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KeyStorage (thread-safe via spinlock simulé en no_std)
+// KeyStorage (thread-safe via simulated spinlock in no_std)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Stockage de clés thread-safe.
+/// Thread-safe key storage.
 ///
-/// Utilise un `core::cell::UnsafeCell` pour la mutabilité intérieure,
-/// protégé par une sémantique de lock atomique simple (spin).
+/// Uses a `core::cell::UnsafeCell` for interior mutability,
+/// protected by simple atomic lock semantics (spinlock).
 pub struct KeyStorage {
     table: core::cell::UnsafeCell<StorageTable>,
     lock: AtomicU64,
@@ -202,18 +202,18 @@ pub struct KeyStorage {
     total_keys: AtomicU64,
 }
 
-// SAFETY: `table` n'est accessible qu'après acquisition du spinlock `lock`,
-// ce qui garantit un accès exclusif à la mutabilité intérieure.
+// SAFETY: `table` is only accessed after acquiring the spinlock `lock`,
+// ensuring exclusive access to interior mutability.
 unsafe impl Sync for KeyStorage {}
-// SAFETY: la structure ne contient pas de références empruntées et reste sûre à
-// déplacer entre threads tant que le protocole de verrouillage est respecté.
+// SAFETY: the struct contains no borrowed references and remains safe to
+// move across threads as long as the locking protocol is respected.
 unsafe impl Send for KeyStorage {}
 
-/// Instance globale.
+/// Global instance.
 pub static KEY_STORAGE: KeyStorage = KeyStorage::new_const();
 
 impl KeyStorage {
-    /// Constructeur const pour l'initialisation statique.
+    /// Const constructor for static initialization.
     pub const fn new_const() -> Self {
         Self {
             table: core::cell::UnsafeCell::new(StorageTable {
@@ -225,7 +225,7 @@ impl KeyStorage {
         }
     }
 
-    // ── Gestion du lock ───────────────────────────────────────────────────────
+    // ── Lock management ───────────────────────────────────────────────────────
 
     fn acquire(&self) {
         while self
@@ -241,13 +241,13 @@ impl KeyStorage {
         self.lock.store(0, Ordering::Release);
     }
 
-    // ── API publique ──────────────────────────────────────────────────────────
+    // ── Public API ────────────────────────────────────────────────────────────
 
-    /// Alloue un nouveau slot et y stocke une clé 256-bit.
+    /// Allocates a new slot and stores a 256-bit key in it.
     pub fn store_key_256(&self, key: &[u8; 32], kind: KeyKind) -> ExofsResult<KeySlotId> {
         let slot = KeySlotId(self.next_slot.fetch_add(1, Ordering::SeqCst));
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let result = unsafe { &mut *self.table.get() }.insert(slot, *key, kind);
         self.release();
         result?;
@@ -255,28 +255,28 @@ impl KeyStorage {
         Ok(slot)
     }
 
-    /// Charge une clé depuis un slot.
+    /// Loads a key from a slot.
     pub fn load_key_256(&self, slot: KeySlotId) -> ExofsResult<[u8; 32]> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let result = unsafe { &mut *self.table.get() }.get(slot);
         self.release();
         result
     }
 
-    /// Révoque un slot (zeroize + changement d'état).
+    /// Revokes a slot (zeroize + state transition).
     pub fn revoke_key(&self, slot: KeySlotId) -> ExofsResult<()> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let result = unsafe { &mut *self.table.get() }.revoke(slot);
         self.release();
         result
     }
 
-    /// Supprime définitivement un slot.
+    /// Permanently deletes a slot.
     pub fn remove_key(&self, slot: KeySlotId) -> ExofsResult<()> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let result = unsafe { &mut *self.table.get() }.remove(slot);
         self.release();
         if result.is_ok() {
@@ -285,36 +285,36 @@ impl KeyStorage {
         result
     }
 
-    /// Retourne le type de clé d'un slot.
+    /// Returns the key type of a slot.
     pub fn key_kind(&self, slot: KeySlotId) -> ExofsResult<KeyKind> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let r = unsafe { &*self.table.get() }.kind_of(slot);
         self.release();
         r
     }
 
-    /// Retourne l'état d'un slot.
+    /// Returns the state of a slot.
     pub fn slot_state(&self, slot: KeySlotId) -> ExofsResult<SlotState> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let r = unsafe { &*self.table.get() }.state_of(slot);
         self.release();
         r
     }
 
-    /// Liste tous les slots actifs avec leur type.
+    /// Lists all active slots with their type.
     ///
     /// OOM-02.
     pub fn list_active_slots(&self) -> ExofsResult<Vec<(KeySlotId, KeyKind)>> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let list = unsafe { &*self.table.get() }.list_active();
         self.release();
         Ok(list)
     }
 
-    /// Nombre total de clés (actives + révoquées).
+    /// Total number of keys (active + revoked).
     pub fn total_count(&self) -> u64 {
         self.total_keys.load(Ordering::Relaxed)
     }
@@ -456,7 +456,7 @@ impl KeyStorage {
         Ok(())
     }
 
-    /// Exporte les slots persistants chiffrés avec la clé maître fournie.
+    /// Exports persistent slots encrypted with the provided master key.
     pub fn export_encrypted(&self, master_key: &[u8; 32]) -> ExofsResult<Vec<u8>> {
         let mut plain = self.serialize_persistent_plaintext()?;
         let writer = SecretWriter::new(master_key);
@@ -465,7 +465,7 @@ impl KeyStorage {
         encrypted
     }
 
-    /// Remplace la table par un snapshot chiffré précédemment exporté.
+    /// Replaces the table with a previously exported encrypted snapshot.
     pub fn import_encrypted(&self, master_key: &[u8; 32], payload: &[u8]) -> ExofsResult<()> {
         let reader = SecretReader::new(master_key);
         let mut plain = reader.decrypt_with_aad(payload, KEY_STORAGE_AAD)?;
@@ -474,7 +474,7 @@ impl KeyStorage {
         result
     }
 
-    /// Persiste le stockage de clés global sur le disque ExoFS si un block device est monté.
+    /// Persists the global key storage to the ExoFS disk if a block device is mounted.
     pub fn persist_to_global_disk(&self, master_key: &[u8; 32]) -> ExofsResult<bool> {
         if !virtio_adapter::has_global_disk() {
             return Ok(false);
@@ -491,7 +491,7 @@ impl KeyStorage {
         Ok(wrote)
     }
 
-    /// Restaure le stockage de clés depuis le disque ExoFS si le snapshot existe.
+    /// Restores the key storage from the ExoFS disk if the snapshot exists.
     pub fn restore_from_global_disk(&self, master_key: &[u8; 32]) -> ExofsResult<bool> {
         if !virtio_adapter::has_global_disk() {
             return Ok(false);
@@ -634,7 +634,7 @@ mod tests {
         let ks = ks();
         let sid = ok(ks.store_key_256(&[0xABu8; 32], KeyKind::Derived));
         ok(ks.revoke_key(sid));
-        // Après révocation, load doit échouer.
+        // After revocation, load must fail.
         assert!(ks.load_key_256(sid).is_err());
     }
 
@@ -728,10 +728,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Métadonnées de slot
+// Slot metadata
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Snapshot public d'un slot (sans matériel secret).
+/// Public snapshot of a slot (without secret material).
 #[derive(Debug, Clone)]
 pub struct SlotInfo {
     pub slot_id: KeySlotId,
@@ -741,12 +741,12 @@ pub struct SlotInfo {
 }
 
 impl KeyStorage {
-    /// Retourne les métadonnées d'un slot sans exposer la clé.
+    /// Returns the metadata of a slot without exposing the key.
     ///
-    /// Utile pour l'interface d'administration.
+    /// Useful for the administration interface.
     pub fn slot_info(&self, slot: KeySlotId) -> ExofsResult<SlotInfo> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let tbl = unsafe { &*self.table.get() };
         let entry = tbl.entries.get(&slot).ok_or_else(|| {
             self.release();
@@ -762,10 +762,10 @@ impl KeyStorage {
         Ok(info)
     }
 
-    /// Renomme le type d'un slot actif (utile après promotion de clé).
+    /// Renames the type of an active slot (useful after key promotion).
     pub fn retype_slot(&self, slot: KeySlotId, new_kind: KeyKind) -> ExofsResult<()> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let tbl = unsafe { &mut *self.table.get() };
         let entry = tbl
             .entries
@@ -780,10 +780,10 @@ impl KeyStorage {
         Ok(())
     }
 
-    /// Expire un slot (transition Active → Expired).
+    /// Expires a slot (Active → Expired transition).
     pub fn expire_slot(&self, slot: KeySlotId) -> ExofsResult<()> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let tbl = unsafe { &mut *self.table.get() };
         let entry = tbl
             .entries
@@ -795,12 +795,12 @@ impl KeyStorage {
         Ok(())
     }
 
-    /// Liste tous les slots par type.
+    /// Lists all slots by type.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn list_by_kind(&self, kind: KeyKind) -> ExofsResult<Vec<KeySlotId>> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let tbl = unsafe { &*self.table.get() };
         let list: Vec<KeySlotId> = tbl
             .entries
@@ -812,10 +812,10 @@ impl KeyStorage {
         Ok(list)
     }
 
-    /// Purge tous les slots révoqués et expirés (libère la mémoire).
+    /// Purges all revoked and expired slots (frees memory).
     pub fn purge_inactive(&self) -> ExofsResult<usize> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let tbl = unsafe { &mut *self.table.get() };
         let before = tbl.entries.len();
         tbl.entries.retain(|_, e| e.state == SlotState::Active);
@@ -828,10 +828,10 @@ impl KeyStorage {
         Ok(purged)
     }
 
-    /// Retourne le nombre d'accès cumulé à un slot.
+    /// Returns the cumulative access count for a slot.
     pub fn access_count(&self, slot: KeySlotId) -> ExofsResult<u64> {
         self.acquire();
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         let tbl = unsafe { &*self.table.get() };
         let cnt = tbl
             .entries
@@ -902,7 +902,7 @@ mod extended_tests {
         ok(ks.revoke_key(s1));
         let purged = ok(ks.purge_inactive());
         assert_eq!(purged, 1);
-        assert!(ks.load_key_256(s2).is_ok()); // s2 toujours actif
+        assert!(ks.load_key_256(s2).is_ok()); // s2 still active
     }
 
     #[test]

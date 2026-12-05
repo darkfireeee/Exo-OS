@@ -1,7 +1,7 @@
-//! # fs/exofs/syscall/object_fd/table_inner.rs — Données internes de la table de descripteurs
+//! # fs/exofs/syscall/object_fd/table_inner.rs — Internal descriptor table data
 //!
-//! Tableau plat de slots et opérations élémentaires sans allocation dynamique.
-//! Conforme à RECUR-01 (boucles `while` uniquement) et ARITH-02 (`saturating_*`/`wrapping_*`).
+//! Flat array of slots and elementary operations without dynamic allocation.
+//! Compliant with RECUR-01 (`while` loops only) and ARITH-02 (`saturating_*`/`wrapping_*`).
 
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -9,9 +9,9 @@ use super::entry::{ObjectFdEntry, FD_MAX, FD_RESERVED, MAX_FDS};
 use super::flags as open_flags;
 
 pub struct ObjectFdTableInner {
-    /// Tableau plat de slots (remplace BTreeMap).
+    /// Flat array of slots (replaces BTreeMap).
     pub slots: [ObjectFdEntry; MAX_FDS],
-    /// Nombre de fds ouverts.
+    /// Number of open fds.
     pub open_count: u32,
 }
 
@@ -23,7 +23,7 @@ impl ObjectFdTableInner {
         }
     }
 
-    /// Trouve un slot libre (RECUR-01 : while).
+    /// Finds a free slot (RECUR-01: while).
     pub fn find_free_slot(&self) -> Option<usize> {
         let mut i = 0usize;
         while i < MAX_FDS {
@@ -35,7 +35,7 @@ impl ObjectFdTableInner {
         None
     }
 
-    /// Trouve un slot libre à partir d'un fd minimal.
+    /// Finds a free slot starting from a minimum fd.
     pub fn find_free_slot_from(&self, min_fd: u32) -> Option<usize> {
         let start_fd = min_fd.max(FD_RESERVED);
         let mut idx = (start_fd - FD_RESERVED) as usize;
@@ -48,7 +48,7 @@ impl ObjectFdTableInner {
         None
     }
 
-    /// Trouve le slot correspondant à un fd (RECUR-01 : while).
+    /// Finds the slot corresponding to an fd (RECUR-01: while).
     pub fn slot_of_fd(&self, fd: u32) -> Option<usize> {
         if fd < FD_RESERVED || fd > FD_MAX {
             return None;
@@ -78,7 +78,7 @@ impl ObjectFdTableInner {
         self.canonical_slot_of_index(idx)
     }
 
-    /// Ouvre un nouveau fd→BlobId.
+    /// Opens a new fd->BlobId mapping.
     pub fn open_slot(
         &mut self,
         blob_id: BlobId,
@@ -105,7 +105,7 @@ impl ObjectFdTableInner {
         Ok(fd)
     }
 
-    /// Ferme un fd (retourne true si trouvé et fermé).
+    /// Closes an fd (returns true if found and closed).
     pub fn close_slot(&mut self, fd: u32) -> bool {
         let idx = match self.slot_of_fd(fd) {
             Some(idx) => idx,
@@ -171,7 +171,7 @@ impl ObjectFdTableInner {
         true
     }
 
-    /// Lit l'entrée d'un fd (clonée).
+    /// Reads an fd entry (cloned).
     pub fn get_entry(&self, fd: u32) -> ExofsResult<ObjectFdEntry> {
         let idx = self.slot_of_fd(fd).ok_or(ExofsError::ObjectNotFound)?;
         let canon_idx = self.canonical_slot_of_index(idx)?;
@@ -181,21 +181,21 @@ impl ObjectFdTableInner {
         Ok(entry)
     }
 
-    /// Met à jour le curseur d'un fd.
+    /// Updates the cursor of an fd.
     pub fn set_cursor(&mut self, fd: u32, cursor: u64) -> ExofsResult<()> {
         let idx = self.canonical_slot_of_fd(fd)?;
         self.slots[idx].cursor = cursor;
         Ok(())
     }
 
-    /// Met à jour la taille connue d'un fd.
+    /// Updates the known size of an fd.
     pub fn set_size(&mut self, fd: u32, size: u64) -> ExofsResult<()> {
         let idx = self.canonical_slot_of_fd(fd)?;
         self.slots[idx].size = size;
         Ok(())
     }
 
-    /// Met à jour les flags d'état d'un fd canonique.
+    /// Updates the status flags of a canonical fd.
     pub fn set_status_flags(&mut self, fd: u32, flags: u32) -> ExofsResult<u32> {
         let idx = self.canonical_slot_of_fd(fd)?;
         let access_mode = self.slots[idx].flags & 0x0003;
@@ -206,14 +206,14 @@ impl ObjectFdTableInner {
         Ok(updated)
     }
 
-    /// Duplique un fd (nouveau descripteur partageant le même état).
+    /// Duplicates an fd (new descriptor sharing the same state).
     pub fn dup_fd(&mut self, fd: u32) -> ExofsResult<u32> {
         let idx = self.slot_of_fd(fd).ok_or(ExofsError::ObjectNotFound)?;
         let slot_owner = self.slots[idx].owner_uid;
         self.dup_fd_with_owner(fd, slot_owner)
     }
 
-    /// Duplique un fd en attribuant explicitement `owner_uid` au nouveau slot.
+    /// Duplicates an fd while explicitly assigning `owner_uid` to the new slot.
     pub fn dup_fd_with_owner(&mut self, fd: u32, owner_uid: u64) -> ExofsResult<u32> {
         let canon_idx = self.canonical_slot_of_fd(fd)?;
         let new_idx = self.find_free_slot().ok_or(ExofsError::NoSpace)?;
@@ -230,7 +230,7 @@ impl ObjectFdTableInner {
         Ok(new_fd)
     }
 
-    /// Duplique un fd dans un numéro précis.
+    /// Duplicates an fd into a specific descriptor number.
     pub fn dup2_fd(&mut self, oldfd: u32, newfd: u32) -> ExofsResult<u32> {
         if newfd < FD_RESERVED || newfd > FD_MAX {
             return Err(ExofsError::InvalidArgument);
@@ -267,7 +267,7 @@ impl ObjectFdTableInner {
         Ok(newfd)
     }
 
-    /// Duplique un fd en choisissant le premier numéro >= `min_fd`.
+    /// Duplicates an fd choosing the first descriptor number >= `min_fd`.
     pub fn dup_from_fd(&mut self, fd: u32, min_fd: u32) -> ExofsResult<u32> {
         let slot = self
             .find_free_slot_from(min_fd)
@@ -275,7 +275,7 @@ impl ObjectFdTableInner {
         self.dup2_fd(fd, FD_RESERVED.saturating_add(slot as u32))
     }
 
-    /// Retourne le nombre de fds ouverts.
+    /// Returns the number of open fds.
     #[inline]
     pub fn open_count(&self) -> u32 {
         self.open_count

@@ -1,10 +1,10 @@
-//! object_write.rs — SYS_EXOFS_OBJECT_WRITE (503) — écriture vers un objet ExoFS.
+//! object_write.rs — SYS_EXOFS_OBJECT_WRITE (503) — writing to an ExoFS object.
 //!
-//! RÈGLE 9  : copy_from_user() pour buffer userspace.
-//! RÈGLE 10 : buffer d'écriture sur le tas.
-//! RECUR-01 : while, pas de for.
-//! OOM-02   : try_reserve avant toute allocation.
-//! ARITH-02 : saturating_*/checked_add pour offsets.
+//! RULE 9  : copy_from_user() for userspace buffer.
+//! RULE 10 : write buffer on the heap.
+//! RECUR-01: while, no for.
+//! OOM-02  : try_reserve before any allocation.
+//! ARITH-02: saturating_*/checked_add for offsets.
 
 use super::object_fd::OBJECT_TABLE;
 use super::object_store;
@@ -21,31 +21,31 @@ use crate::security::exoledger::{self, ActionTag};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille maximale d'un seul appel exofs_object_write().
+/// Maximum size of a single exofs_object_write() call.
 pub const WRITE_MAX_BYTES: usize = 128 * 1_024 * 1_024; // 128 MiB.
 
 const IMMUTABLE_META_KEY: &[u8] = b"immutable";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Arguments étendus
+// Extended arguments
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Arguments étendus de l'écriture.
+/// Extended write arguments.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WriteArgs {
-    /// Offset d'écriture dans le blob.
+    /// Write offset in the blob.
     pub offset: u64,
-    /// Nombre d'octets à écrire.
+    /// Number of bytes to write.
     pub count: u64,
-    /// Si non-zéro, utilise et avance le curseur du fd.
+    /// If non-zero, uses and advances the fd cursor.
     pub use_cursor: u32,
-    /// Si non-zéro, flush immédiat vers le stockage persistant.
+    /// If non-zero, immediately flushes to persistent storage.
     pub sync: u32,
-    /// Flags additionnels (0 = défaut).
+    /// Additional flags (0 = default).
     pub flags: u64,
 }
 
@@ -65,7 +65,7 @@ impl WriteArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Résultat d'écriture
+// Write result
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct WriteResult {
@@ -75,7 +75,7 @@ pub struct WriteResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Logique d'écriture
+// Write logic
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn ensure_blob_cached(blob_id: BlobId) -> ExofsResult<()> {
@@ -143,10 +143,10 @@ fn owner_for_blob(blob_id: BlobId) -> u64 {
         .unwrap_or(0)
 }
 
-/// Écrit `data` dans le blob `blob_id` à l'offset `offset`.
+/// Writes `data` into blob `blob_id` at `offset`.
 ///
-/// Si le blob n'existe pas, le crée. Si le blob existait, modifie uniquement
-/// les pages touchées via `BlobCache::write_at`.
+/// If the blob does not exist, creates it. If it existed, modifies only
+/// the touched pages via `BlobCache::write_at`.
 fn write_blob(blob_id: BlobId, offset: u64, data: &[u8]) -> ExofsResult<WriteResult> {
     reject_if_immutable(blob_id)?;
 
@@ -187,7 +187,7 @@ fn write_blob(blob_id: BlobId, offset: u64, data: &[u8]) -> ExofsResult<WriteRes
     })
 }
 
-/// Effectue une écriture via un fd.
+/// Performs a write via an fd.
 fn write_fd(
     fd: u32,
     offset: u64,
@@ -202,11 +202,11 @@ fn write_fd(
 
     let result = write_blob(blob_id, effective_offset, data)?;
 
-    // Avancer le curseur si demandé.
+    // Advance the cursor if requested.
     if use_cursor && result.bytes_written > 0 {
         OBJECT_TABLE.set_cursor(fd, result.new_offset)?;
     }
-    // Mettre à jour la taille dans le fd.
+    // Update the size in the fd.
     OBJECT_TABLE.set_size(fd, result.new_size)?;
 
     Ok(result)
@@ -216,7 +216,7 @@ fn write_fd(
 // Handler syscall SYS_EXOFS_OBJECT_WRITE (503)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `exofs_object_write(fd, buf_ptr, count, offset, args_ptr, _) → bytes_written ou errno`
+/// `exofs_object_write(fd, buf_ptr, count, offset, args_ptr, _) -> bytes_written or errno`
 pub fn sys_exofs_object_write(
     fd: u64,
     buf_ptr: u64,
@@ -241,9 +241,9 @@ pub fn sys_exofs_object_write(
         Err(e) => return e,
     };
 
-    // Lire les WriteArgs optionnels.
+    // Read optional WriteArgs.
     let (effective_offset, use_cursor, sync) = if args_ptr != 0 {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         match unsafe { super::validation::copy_struct_from_user::<WriteArgs>(args_ptr) } {
             Ok(a) => (
                 if a.use_cursor != 0 {
@@ -260,20 +260,20 @@ pub fn sys_exofs_object_write(
         (offset_val, false, false)
     };
 
-    // Lire le buffer depuis userspace (RÈGLE 9, heap allocation).
+    // Read the buffer from userspace (RULE 9, heap allocation).
     let mut data_buf: Vec<u8> = Vec::new();
     if let Err(e) = read_user_buf(buf_ptr, count_usize as u64, &mut data_buf) {
         return e;
     }
 
-    // FIX-SEC-T0.4 : vérif capability RÉELLE — le process doit détenir une cap WRITE
-    // sur l'objet du fd (donc l'avoir ouvert en écriture). Un fd RDONLY n'a pas WRITE.
+    // FIX-SEC-T0.4: REAL capability check — the process must hold a WRITE cap
+    // on the fd's object (so it must have opened it for writing). An RDONLY fd lacks WRITE.
     let _ = cap_rights;
     if let Err(e) = super::captable::check_fd(fd_u32, CapabilityType::ExoFsObjectWrite) {
         return e;
     }
 
-    // Zero-Trust : vérification MLS par processus (labels + trust state).
+    // Zero-Trust: per-process MLS check (labels + trust state).
     {
         let tcb = crate::scheduler::core::switch::current_thread_raw();
         let pid = if !tcb.is_null() {
@@ -300,10 +300,10 @@ pub fn sys_exofs_object_write(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers supplémentaires
+// Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Scatter-write : écriture en plusieurs segments.
+/// Scatter-write: multi-segment write.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WriteSegment {
@@ -315,8 +315,8 @@ pub struct WriteSegment {
 const _: () = assert!(core::mem::size_of::<WriteSegment>() == 24);
 pub const MAX_WRITE_SEGMENTS: usize = 16;
 
-/// Effectue un scatter-write sur un seul BlobId.
-/// RECUR-01 : while. OOM-02 : try_reserve.
+/// Performs a scatter-write on a single BlobId.
+/// RECUR-01: while. OOM-02: try_reserve.
 pub fn scatter_write(blob_id: BlobId, segments: &[WriteSegment]) -> ExofsResult<u64> {
     let n_segs = segments.len().min(MAX_WRITE_SEGMENTS);
     let mut total: u64 = 0u64;
@@ -331,7 +331,7 @@ pub fn scatter_write(blob_id: BlobId, segments: &[WriteSegment]) -> ExofsResult<
         let mut tmp: Vec<u8> = Vec::new();
         tmp.try_reserve(count).map_err(|_| ExofsError::NoMemory)?;
         tmp.resize(count, 0u8);
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         unsafe {
             super::validation::copy_from_user(tmp.as_mut_ptr(), seg.buf_ptr as *const u8, count)
                 .map_err(|_| ExofsError::IoError)?;
@@ -343,8 +343,8 @@ pub fn scatter_write(blob_id: BlobId, segments: &[WriteSegment]) -> ExofsResult<
     Ok(total)
 }
 
-/// Vérifie qu'une écriture à offset+count ne dépasse pas la limite de blob.
-/// ARITH-02 : checked_add.
+/// Checks that a write at offset+count does not exceed the blob limit.
+/// ARITH-02: checked_add.
 #[inline]
 pub fn check_write_bounds(offset: u64, count: u64, max_size: u64) -> ExofsResult<()> {
     let end = offset
@@ -357,7 +357,7 @@ pub fn check_write_bounds(offset: u64, count: u64, max_size: u64) -> ExofsResult
     }
 }
 
-/// Calculs ARITH-02 : retourne le nouvel offset après écriture.
+/// ARITH-02 calculations: returns the new offset after writing.
 #[inline]
 pub fn new_write_offset(offset: u64, written: usize) -> u64 {
     offset.saturating_add(written as u64)
@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn test_sys_write_zero_count() {
-        // count == 0 retourne 0 (pas d'erreur, rien écrit).
+        // count == 0 returns 0 (no error, nothing written).
         assert_eq!(sys_exofs_object_write(4, 0x1000, 0, 0, 0, 0), 0);
     }
 
@@ -506,13 +506,13 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers de troncature et d'extension
+// Truncation and extension helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Tronque un blob à `new_size` octets.
+/// Truncates a blob to `new_size` bytes.
 ///
-/// Si `new_size > current_size`, étend avec des zéros (sparse extension).
-/// OOM-02 : try_reserve. ARITH-02 : min/saturating_sub.
+/// If `new_size > current_size`, extends with zeros (sparse extension).
+/// OOM-02: try_reserve. ARITH-02: min/saturating_sub.
 pub fn truncate_blob(blob_id: BlobId, new_size: usize) -> ExofsResult<()> {
     reject_if_immutable(blob_id)?;
 
@@ -545,13 +545,13 @@ pub fn truncate_blob(blob_id: BlobId, new_size: usize) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Vide le contenu d'un blob (troncature à 0 octets).
+/// Clears a blob's content (truncation to 0 bytes).
 #[inline]
 pub fn clear_blob(blob_id: BlobId) -> ExofsResult<()> {
     truncate_blob(blob_id, 0)
 }
 
-/// Retourne la taille actuelle d'un blob en cache (0 si absent).
+/// Returns the current size of a blob in the cache (0 if absent).
 pub fn cached_size(blob_id: &BlobId) -> u64 {
     BLOB_CACHE.len(blob_id).map(|len| len as u64).unwrap_or(0)
 }
@@ -593,9 +593,9 @@ mod tests_trunc {
     #[test]
     fn test_cached_size_absent() {
         let b = BlobId([0xEEu8; 32]);
-        // Un BlobId aléatoire non insère → taille 0.
-        // (Peut retourner non-zéro si déjà inséré dans un autre test, mais
-        // l'invariant est que cached_size ne panique jamais.)
+        // An uninserted random BlobId -> size 0.
+        // (May return non-zero if already inserted in another test, but
+        // the invariant is that cached_size never panics.)
         let _ = cached_size(&b);
     }
 }

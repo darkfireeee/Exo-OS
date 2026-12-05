@@ -1,17 +1,17 @@
-//! fsck_repair.rs — Journal des réparations ExoFS et exécuteur d actions.
+//! fsck_repair.rs — ExoFS repair log and action executor.
 //!
-//! Fournit :
-//! - L énumération `RepairAction` décrivant toutes les réparations possibles.
-//! - La structure `RepairRecord` archivant chaque réparation (horodatage + résultat).
-//! - Le journal circulaire statique `REPAIR_LOG` (512 entrées).
-//! - L exécuteur `FsckRepair::apply` qui dispatche et applique les actions.
+//! Provides:
+//! - The `RepairAction` enum describing all possible repairs.
+//! - The `RepairRecord` struct archiving each repair (timestamp + result).
+//! - The static circular log `REPAIR_LOG` (512 entries).
+//! - The `FsckRepair::apply` executor that dispatches and applies actions.
 //!
-//! # Règles spec appliquées
-//! - **HDR-03** : re-validation du magic lors de la réparation d en-têtes.
-//! - **WRITE-02** : vérification que `bytes_written == expected` après chaque écriture.
-//! - **OOM-02** : `try_reserve(1)` avant tout push en mode vec.
-//! - **ARITH-02** : `checked_add` / `checked_mul` sur tous les calculs d offset.
-//! - **ONDISK-03** : pas d `AtomicU64` dans les structs `repr(C)`.
+//! # Applied spec rules
+//! - **HDR-03**: magic re-validation when repairing headers.
+//! - **WRITE-02**: verifying that `bytes_written == expected` after each write.
+//! - **OOM-02**: `try_reserve(1)` before every push in vec mode.
+//! - **ARITH-02**: `checked_add` / `checked_mul` on all offset calculations.
+//! - **ONDISK-03**: no `AtomicU64` in `repr(C)` structs.
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -23,72 +23,72 @@ use super::recovery_log::RECOVERY_LOG;
 use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
-// ── Constantes ────────────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
-/// Capacité du journal circulaire de réparations.
+/// Capacity of the circular repair log.
 pub const REPAIR_LOG_CAPACITY: usize = 512;
-/// Version du format du journal de réparations.
+/// Format version of the repair log.
 pub const REPAIR_LOG_VERSION: u8 = 1;
-/// Magic de blocage d écriture zéro.
+/// Zero write-block pattern.
 pub const ZERO_BLOCK_PATTERN: u8 = 0x00;
-/// Pattern de nettoyage sécurisé (cryptographique).
+/// Secure wipe pattern (cryptographic).
 pub const SECURE_WIPE_PATTERN: u8 = 0xFF;
-/// Profondeur maximale de superbloc réparable.
+/// Maximum repairable superblock retry depth.
 pub const MAX_SUPERBLOCK_REPAIR_TRIES: u32 = 3;
 
-// ── Action de réparation ──────────────────────────────────────────────────────
+// ── Repair action ────────────────────────────────────────────────────────────
 
-/// Toutes les actions de réparation disponibles.
+/// All available repair actions.
 ///
-/// Chaque variante encode les paramètres nécessaires à son exécution.
+/// Each variant encodes the parameters needed for its execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairAction {
-    /// Tronquer un blob à `new_size` octets (réparation d un alignement).
+    /// Truncate a blob to `new_size` bytes (alignment repair).
     TruncateBlob {
         blob_id: [u8; 32],
         hdr_lba: u64,
         data_lba: u64,
         new_size: u64,
     },
-    /// Reconstruire l en-tête d un blob à partir de ses données.
+    /// Rebuild a blob header from its data.
     RebuildBlobHeader {
         blob_id: [u8; 32],
         hdr_lba: u64,
         data_lba: u64,
         data_len: u64,
     },
-    /// Marquer un blob comme supprimé dans la table d allocation.
+    /// Mark a blob as deleted in the allocation table.
     MarkBlobDeleted { blob_id: [u8; 32], alloc_lba: u64 },
-    /// Effacer le flag dirty d un slot.
+    /// Clear the dirty flag of a slot.
     ClearSlotDirty { slot_id: u8, hdr_lba: u64 },
-    /// Écraser un bloc entier avec des zéros (neutralisation).
+    /// Overwrite an entire block with zeros (neutralization).
     WriteZeroBlock { lba: u64 },
-    /// Écraser un bloc avec le pattern sécurisé 0xFF.
+    /// Overwrite a block with the secure 0xFF pattern.
     SecureWipeBlock { lba: u64 },
-    /// Écrire un superbloc de repli.
+    /// Write a fallback superblock.
     WriteFallbackSuperblock { lba: u64 },
-    /// Corriger un compteur de références dans la table d allocation.
+    /// Fix a reference counter in the allocation table.
     FixRefCount {
         blob_id: [u8; 32],
         alloc_lba: u64,
         new_ref_count: u32,
     },
-    /// Reconstruire la table d allocation à partir du scan de phase 2.
+    /// Rebuild the allocation table from the phase 2 scan.
     RebuildAllocTable { table_lba: u64, n_entries: u32 },
-    /// Marquer un snapshot comme supprimé.
+    /// Mark a snapshot as deleted.
     MarkSnapshotDeleted { snapshot_id: u64, hdr_lba: u64 },
-    /// Corriger la profondeur d une chaîne de snapshot (réécrit le parent_id).
+    /// Fix a snapshot chain depth (rewrites parent_id).
     FixSnapshotParent {
         snapshot_id: u64,
         hdr_lba: u64,
         new_parent_id: u64,
     },
-    /// Action personnalisée identifiée par un code numérique et un paramètre.
+    /// Custom action identified by a numeric code and a parameter.
     Custom { code: u64, param: u64 },
 }
 
 impl RepairAction {
-    /// Retourne un identifiant textuel court de l action.
+    /// Returns a short textual identifier for the action.
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::TruncateBlob { .. } => "TruncateBlob",
@@ -106,7 +106,7 @@ impl RepairAction {
         }
     }
 
-    /// Retourne `true` si l action est destructive (écrit ou efface des données).
+    /// Returns `true` if the action is destructive (writes or erases data).
     pub fn is_destructive(&self) -> bool {
         matches!(
             self,
@@ -118,7 +118,7 @@ impl RepairAction {
         )
     }
 
-    /// Retourne le premier LBA affecté par l action.
+    /// Returns the first LBA affected by the action.
     pub fn primary_lba(&self) -> u64 {
         match self {
             Self::TruncateBlob { hdr_lba, .. } => *hdr_lba,
@@ -137,27 +137,27 @@ impl RepairAction {
     }
 }
 
-// ── Enregistrement de réparation ──────────────────────────────────────────────
+// ── Repair record ────────────────────────────────────────────────────────────
 
-/// Enregistrement d une réparation dans le journal.
+/// A repair record in the log.
 #[derive(Clone, Copy, Debug)]
 pub struct RepairRecord {
-    /// Tick horloge au moment de la réparation.
+    /// Clock tick at the time of repair.
     pub tick: u64,
-    /// Action appliquée.
+    /// Applied action.
     pub action: RepairAction,
-    /// `true` si la réparation a réussi.
+    /// `true` if the repair succeeded.
     pub success: bool,
-    /// Code d erreur en cas d échec (0 = succès).
+    /// Error code on failure (0 = success).
     pub error_code: u8,
 }
 
-// ── Journal circulaire de réparations ─────────────────────────────────────────
+// ── Circular repair log ──────────────────────────────────────────────────────
 
-/// Journal circulaire statique des réparations appliquées.
+/// Static circular log of applied repairs.
 ///
-/// - Capacité : `REPAIR_LOG_CAPACITY` (512 entrées).
-/// - Thread-safe via `AtomicUsize` pour l index + `UnsafeCell`.
+/// - Capacity: `REPAIR_LOG_CAPACITY` (512 entries).
+/// - Thread-safe via `AtomicUsize` for the index + `UnsafeCell`.
 pub struct RepairLog {
     buf: UnsafeCell<[RepairRecord; REPAIR_LOG_CAPACITY]>,
     head: AtomicUsize,
@@ -168,7 +168,7 @@ unsafe impl Sync for RepairLog {}
 unsafe impl Send for RepairLog {}
 
 impl RepairLog {
-    /// Construit un journal vide (utilisable en `const` context).
+    /// Constructs an empty log (usable in `const` context).
     pub const fn new_const() -> Self {
         const INIT: RepairRecord = RepairRecord {
             tick: 0,
@@ -183,24 +183,24 @@ impl RepairLog {
         }
     }
 
-    /// Enregistre une réparation dans le journal.
+    /// Records a repair in the log.
     pub fn push(&self, record: RepairRecord) {
         let idx = self.head.fetch_add(1, Ordering::Relaxed) % REPAIR_LOG_CAPACITY;
-        // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+        // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
         unsafe {
             (*self.buf.get())[idx] = record;
         }
         self.count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Retourne le nombre total de réparations enregistrées.
+    /// Returns the total number of recorded repairs.
     pub fn total(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }
 
-    /// Retourne les N dernières réparations (résultats les plus récents en premier).
+    /// Returns the last N repairs (most recent results first).
     ///
-    /// # OOM-02 : try_reserve avant push.
+    /// # OOM-02: try_reserve before push.
     pub fn read_recent(&self, n: usize) -> ExofsResult<Vec<RepairRecord>> {
         let count = self.count.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Acquire);
@@ -209,13 +209,13 @@ impl RepairLog {
         out.try_reserve(avail).map_err(|_| ExofsError::NoMemory)?;
         for i in 0..avail {
             let idx = (head + REPAIR_LOG_CAPACITY - 1 - i) % REPAIR_LOG_CAPACITY;
-            // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+            // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
             out.push(unsafe { (*self.buf.get())[idx] });
         }
         Ok(out)
     }
 
-    /// Retourne uniquement les réparations échouées.
+    /// Returns only failed repairs.
     pub fn read_failures(&self, max: usize) -> ExofsResult<Vec<RepairRecord>> {
         let count = self.count.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Acquire);
@@ -223,7 +223,7 @@ impl RepairLog {
         let mut out = Vec::new();
         for i in 0..avail {
             let idx = (head + REPAIR_LOG_CAPACITY - 1 - i) % REPAIR_LOG_CAPACITY;
-            // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+            // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
             let rec = unsafe { (*self.buf.get())[idx] };
             if !rec.success {
                 out.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -236,14 +236,14 @@ impl RepairLog {
         Ok(out)
     }
 
-    /// Retourne `true` si toutes les réparations récentes ont réussi.
+    /// Returns `true` if all recent repairs succeeded.
     pub fn all_recent_ok(&self, n: usize) -> bool {
         let count = self.count.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Acquire);
         let avail = count.min(REPAIR_LOG_CAPACITY).min(n);
         for i in 0..avail {
             let idx = (head + REPAIR_LOG_CAPACITY - 1 - i) % REPAIR_LOG_CAPACITY;
-            // SAFETY: accès exclusif garanti par lock atomique acquis avant.
+            // SAFETY: exclusive access guaranteed by the atomic lock acquired earlier.
             if !unsafe { (*self.buf.get())[idx].success } {
                 return false;
             }
@@ -252,22 +252,22 @@ impl RepairLog {
     }
 }
 
-/// Instance statique du journal de réparations.
+/// Static instance of the repair log.
 pub static REPAIR_LOG: RepairLog = RepairLog::new_const();
 
-// ── Exécuteur de réparations ──────────────────────────────────────────────────
+// ── Repair executor ──────────────────────────────────────────────────────────
 
-/// Exécuteur des actions de réparation ExoFS.
+/// Executor for ExoFS repair actions.
 ///
-/// Dispatche chaque `RepairAction` vers la fonction d implémentation correspondante.
+/// Dispatches each `RepairAction` to the corresponding implementation function.
 pub struct FsckRepair;
 
 impl FsckRepair {
-    /// Applique une action de réparation.
+    /// Applies a repair action.
     ///
-    /// - Si `dry_run = true`, simule l action et retourne `Ok(false)` sans écriture.
-    /// - En mode réel, retourne `Ok(true)` si l action a réussi.
-    /// - L enregistrement dans `REPAIR_LOG` est fait dans tous les cas.
+    /// - If `dry_run = true`, simulates the action and returns `Ok(false)` without writing.
+    /// - In real mode, returns `Ok(true)` if the action succeeded.
+    /// - Recording in `REPAIR_LOG` happens in all cases.
     pub fn apply(
         device: &mut dyn BlockDevice,
         action: RepairAction,
@@ -283,7 +283,7 @@ impl FsckRepair {
                 error_code: 0,
             };
             REPAIR_LOG.push(record);
-            return Ok(false); // Dry-run : aucune écriture.
+            return Ok(false); // Dry-run: no writes.
         }
 
         let result = Self::dispatch(device, &action);
@@ -303,9 +303,9 @@ impl FsckRepair {
         result
     }
 
-    /// Applique une liste d actions séquentiellement.
+    /// Applies a list of actions sequentially.
     ///
-    /// Retourne le nombre d actions réussies.
+    /// Returns the number of succeeded actions.
     pub fn apply_batch(
         device: &mut dyn BlockDevice,
         actions: &[RepairAction],
@@ -318,13 +318,13 @@ impl FsckRepair {
                     success_count = success_count.saturating_add(1);
                 }
                 Ok(false) => { /* dry-run */ }
-                Err(_) => { /* continuer sur erreur non-fatale */ }
+                Err(_) => { /* continue on non-fatal error */ }
             }
         }
         Ok(success_count)
     }
 
-    // ── Dispatch interne ──────────────────────────────────────────────────────
+    // ── Internal dispatch ────────────────────────────────────────────────────
 
     fn dispatch(device: &mut dyn BlockDevice, action: &RepairAction) -> ExofsResult<bool> {
         match action {
@@ -371,24 +371,24 @@ impl FsckRepair {
         }
     }
 
-    // ── Implémentations des actions ───────────────────────────────────────────
+    // ── Action implementations ───────────────────────────────────────────────
 
-    /// Tronque un blob en écrivant un en-tête marqué invalide à son emplacement.
+    /// Truncates a blob by writing an invalid-marked header at its location.
     fn truncate_blob(device: &mut dyn BlockDevice, hdr_lba: u64) -> ExofsResult<bool> {
         let block_size = device.block_size() as usize;
         let buf = alloc::vec![0u8; block_size];
-        // Marquer l en-tête comme invalide en effaçant le magic.
-        // WRITE-02 : écrire et vérifier.
+        // Mark the header as invalid by clearing its magic.
+        // WRITE-02: write and verify.
         device.write_block(hdr_lba, &buf)?;
         RECOVERY_LOG.log_event(super::recovery_log::RecoveryEvent::RepairStarted);
         Ok(true)
     }
 
-    /// Reconstruit l en-tête d un blob à partir de ses données.
+    /// Rebuilds a blob header from its data.
     ///
-    /// - Lit les données depuis `data_lba`.
-    /// - Remplit `blob_id` et initialise un `BlobHeaderDisk` canonique (HDR-03 / HASH-02).
-    /// - Écrit le nouvel en-tête à `hdr_lba` — WRITE-02.
+    /// - Reads data from `data_lba`.
+    /// - Populates `blob_id` and initializes a canonical `BlobHeaderDisk` (HDR-03 / HASH-02).
+    /// - Writes the new header to `hdr_lba` — WRITE-02.
     fn rebuild_blob_header(
         device: &mut dyn BlockDevice,
         blob_id: &[u8; 32],
@@ -409,29 +409,29 @@ impl FsckRepair {
         hdr_buf[56..64].copy_from_slice(&data_lba.to_le_bytes());
         hdr_buf[64..96].copy_from_slice(&[0u8; 32]); // parent_id = none
 
-        // WRITE-02 : écrire et vérifier.
+        // WRITE-02: write and verify.
         device.write_block(hdr_lba, &hdr_buf)?;
         Ok(true)
     }
 
-    /// Marque une entrée d allocation comme supprimée.
+    /// Marks an allocation entry as deleted.
     ///
-    /// Écrit un magic nul au début du bloc.
+    /// Writes a zero magic at the start of the block.
     fn mark_deleted(device: &mut dyn BlockDevice, alloc_lba: u64) -> ExofsResult<bool> {
         let bsz = device.block_size() as usize;
         let mut buf = alloc::vec![0u8; bsz];
-        // Premier u64 = magic → mettre à 0 signale "deleted".
+        // First u64 = magic → setting to 0 signals "deleted".
         buf[0..8].copy_from_slice(&0u64.to_le_bytes());
         device.write_block(alloc_lba, &buf)?;
         Ok(true)
     }
 
-    /// Efface le flag dirty d un en-tête de slot (offset 10, bit 0).
+    /// Clears the dirty flag of a slot header (offset 10, bit 0).
     fn clear_slot_dirty(device: &mut dyn BlockDevice, hdr_lba: u64) -> ExofsResult<bool> {
         let bsz = device.block_size() as usize;
         let mut buf = alloc::vec![0u8; bsz];
         device.read_block(hdr_lba, &mut buf)?;
-        // Bit dirty = bit 0 du champ flags (u16) à l'offset 10 (selon slot_recovery.rs).
+        // Dirty bit = bit 0 of the flags field (u16) at offset 10 (per slot_recovery.rs).
         if buf.len() >= super::slot_recovery::SLOT_HEADER_SIZE {
             let mut flags = u16::from_le_bytes([buf[10], buf[11]]);
             flags &= !0x0001;
@@ -439,7 +439,7 @@ impl FsckRepair {
             buf[10] = fb[0];
             buf[11] = fb[1];
 
-            // Recalculer le header_hash (Blake3 des octets 0..96) stocké à l'offset 96
+            // Recompute header_hash (Blake3 of bytes 0..96) stored at offset 96
             let hash_input: &[u8; 96] = unsafe { &*(buf.as_ptr() as *const [u8; 96]) };
             let new_hash = blake3_hash(hash_input);
             buf[96..128].copy_from_slice(&new_hash);
@@ -448,7 +448,7 @@ impl FsckRepair {
         Ok(true)
     }
 
-    /// Écrit un bloc entier rempli d un pattern donné.
+    /// Writes an entire block filled with a given pattern.
     fn write_pattern_block(
         device: &mut dyn BlockDevice,
         lba: u64,
@@ -460,10 +460,10 @@ impl FsckRepair {
         Ok(true)
     }
 
-    /// Écrit un superbloc de repli minimal sur un LBA de secours.
+    /// Writes a minimal fallback superblock onto a backup LBA.
     ///
-    /// T16-001 : Ne jamais écraser le superbloc primaire avec un contenu vide
-    /// pour préserver la possibilité d'une récupération par miroirs.
+    /// T16-001: Never overwrite the primary superblock with empty content
+    /// to preserve the possibility of mirror recovery.
     fn write_fallback_superblock(device: &mut dyn BlockDevice, lba: u64) -> ExofsResult<bool> {
         if lba == super::fsck_phase1::SUPERBLOCK_LBA {
             return Err(ExofsError::Corrupt);
@@ -472,10 +472,10 @@ impl FsckRepair {
         let mut buf = alloc::vec![0u8; bsz];
         const SB_MAGIC: u64 = 0x4B4C42534F465845; // "EXOFSBLK"
         buf[0..8].copy_from_slice(&SB_MAGIC.to_le_bytes());
-        buf[8] = 1; // version minimale
-                    // Calculer le checksum sur les 224 premiers octets.
+        buf[8] = 1; // minimal version
+                    // Compute checksum over the first 224 bytes.
         let hash_in: &[u8; 224] = if buf.len() >= 224 {
-            // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+            // SAFETY: pointer computed from a slice whose length has been verified.
             unsafe { &*(buf.as_ptr() as *const [u8; 224]) }
         } else {
             return Err(ExofsError::InvalidArgument);
@@ -488,7 +488,7 @@ impl FsckRepair {
         Ok(true)
     }
 
-    /// Corrige le compteur de références d un blob dans son en-tête (BlobHeaderDisk).
+    /// Fixes the reference counter of a blob in its header (BlobHeaderDisk).
     fn fix_ref_count(
         device: &mut dyn BlockDevice,
         alloc_lba: u64,
@@ -501,11 +501,11 @@ impl FsckRepair {
         const BLOB_HDR_MAGIC: u64 = 0x5244484C424F5845; // "EXOBLHDR"
         let magic = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
         if magic == BLOB_HDR_MAGIC {
-            // alloc_lba pointe directement sur un BlobHeaderDisk : ref_count à l'offset 12
+            // alloc_lba points directly to a BlobHeaderDisk: ref_count at offset 12
             buf[12..16].copy_from_slice(&new_ref_count.to_le_bytes());
             device.write_block(alloc_lba, &buf)?;
         } else if buf.len() >= 48 {
-            // alloc_lba pointe sur une entrée d'allocation : hdr_lba est à l'offset 32..40
+            // alloc_lba points to an allocation entry: hdr_lba is at offset 32..40
             let hdr_lba = u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8]));
             if hdr_lba != 0 && hdr_lba != alloc_lba {
                 let mut hdr_buf = alloc::vec![0u8; bsz];
@@ -521,7 +521,7 @@ impl FsckRepair {
         Ok(true)
     }
 
-    /// Réécrit l en-tête de la table d allocation avec le bon compteur d entrées.
+    /// Rewrites the allocation table header with the right entry count.
     fn rebuild_alloc_table_header(
         device: &mut dyn BlockDevice,
         table_lba: u64,
@@ -536,14 +536,14 @@ impl FsckRepair {
         Ok(true)
     }
 
-    /// Marque un snapshot comme supprimé (bit 0 du flags).
+    /// Marks a snapshot as deleted (bit 0 of flags).
     fn mark_snapshot_deleted(device: &mut dyn BlockDevice, hdr_lba: u64) -> ExofsResult<bool> {
         let bsz = device.block_size() as usize;
         let mut buf = alloc::vec![0u8; bsz];
         device.read_block(hdr_lba, &mut buf)?;
         if buf.len() >= 256 {
             buf[9] |= 0x01; // flags |= deleted
-            // Recalculer le checksum — HDR-03
+            // Recompute checksum — HDR-03
             let hash_in: &[u8; 224] = unsafe { &*(buf.as_ptr() as *const [u8; 224]) };
             let hash = blake3_hash(hash_in);
             buf[224..256].copy_from_slice(&hash);
@@ -552,7 +552,7 @@ impl FsckRepair {
         Ok(true)
     }
 
-    /// Corrige le parent_id d un snapshot.
+    /// Fixes the parent_id of a snapshot.
     fn fix_snapshot_parent(
         device: &mut dyn BlockDevice,
         hdr_lba: u64,
@@ -561,12 +561,12 @@ impl FsckRepair {
         let bsz = device.block_size() as usize;
         let mut buf = alloc::vec![0u8; bsz];
         device.read_block(hdr_lba, &mut buf)?;
-        // parent_id @ offset 24 (selon SnapshotHeaderDisk).
+        // parent_id @ offset 24 (per SnapshotHeaderDisk).
         if buf.len() >= 32 {
             buf[24..32].copy_from_slice(&new_parent_id.to_le_bytes());
-            // Recalculer le checksum — HDR-03.
+            // Recompute checksum — HDR-03.
             let hash_in: &[u8; 224] = if buf.len() >= 224 {
-                // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+                // SAFETY: pointer computed from a slice whose length has been verified.
                 unsafe { &*(buf.as_ptr() as *const [u8; 224]) }
             } else {
                 return Err(ExofsError::InvalidArgument);
@@ -580,7 +580,7 @@ impl FsckRepair {
         Ok(true)
     }
 
-    /// Action personnalisée — identifiée par un code numérique.
+    /// Custom action — identified by a numeric code.
     fn apply_custom(device: &mut dyn BlockDevice, code: u64, _param: u64) -> ExofsResult<bool> {
         // Code 0 = NOP (test).
         if code == 0 {
@@ -591,11 +591,11 @@ impl FsckRepair {
             device.flush()?;
             return Ok(true);
         }
-        // Codes inconnus : retourner une erreur sans écrire.
+        // Unknown codes: return an error without writing.
         Err(ExofsError::InvalidArgument)
     }
 
-    /// Convertit une erreur en code u8 pour le journal.
+    /// Converts an error to a u8 code for the log.
     fn error_to_code(e: &ExofsError) -> u8 {
         match e {
             ExofsError::NoMemory => 0x01,
@@ -611,7 +611,7 @@ impl FsckRepair {
     }
 }
 
-// ── Tests unitaires ───────────────────────────────────────────────────────────
+// ── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;
@@ -664,7 +664,7 @@ mod tests {
             });
         }
         let fails = log.read_failures(10).test_unwrap();
-        assert_eq!(fails.len(), 2); // tick 1 et 3.
+        assert_eq!(fails.len(), 2); // tick 1 and 3.
     }
 
     #[test]

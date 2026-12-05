@@ -1,21 +1,21 @@
 // kernel/src/fs/exofs/storage/block_cache.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Cache de blocs ExoFS — LRU write-back pour les accès disque fréquents
+// ExoFS Block Cache — write-back LRU for frequent disk accesses
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Le BlockCache maintient en RAM des copies de blocs physiques récemment lus
-// ou écrits. Il opère en write-back : les blocs modifiés (dirty) sont flushés
-// périodiquement vers le disque ou sur demande.
+// BlockCache keeps copies of recently read or written physical blocks in RAM.
+// It operates in write-back mode: modified (dirty) blocks are flushed
+// periodically to disk or on demand.
 //
-// Politique d'éviction : LRU (Least Recently Used).
-// Capacité configurable à la création (en nombre de blocs de 4 KB).
+// Eviction policy: LRU (Least Recently Used).
+// Configurable capacity at creation (in number of 4 KB blocks).
 //
-// Règles :
-// - OOM-02   : try_reserve avant toute insertion.
-// - ARITH-02 : checked_add pour les offset.
-// - LOCK-04  : SpinLock uniquement pendant la mutation du cache.
+// Rules:
+// - OOM-02   : try_reserve before every insertion.
+// - ARITH-02 : checked_add for offsets.
+// - LOCK-04  : SpinLock only during cache mutation.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::layout::BLOCK_SIZE;
@@ -25,33 +25,33 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CacheBlockState — état d'un bloc en cache
+// CacheBlockState — state of a cached block
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// État d'un bloc dans le cache.
+/// State of a block in the cache.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CacheBlockState {
-    /// Bloc propre (copie fidèle du disque).
+    /// Clean block (faithful copy of disk).
     Clean,
-    /// Bloc modifié (doit être flushé avant éviction).
+    /// Modified block (must be flushed before eviction).
     Dirty,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CacheBlock — entrée du cache
+// CacheBlock — cache entry
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Entrée dans le cache de blocs.
+/// Entry in the block cache.
 pub(crate) struct CacheBlock {
-    /// Offset disque de ce bloc.
+    /// Disk offset of this block.
     offset: DiskOffset,
-    /// Contenu du bloc (BLOCK_SIZE = 4096 octets).
+    /// Block contents (BLOCK_SIZE = 4096 bytes).
     data: Vec<u8>,
-    /// État (propre ou dirty).
+    /// State (clean or dirty).
     state: CacheBlockState,
-    /// Compteur LRU : plus élevé = plus récemment utilisé.
+    /// LRU counter: higher = more recently used.
     lru_tick: u64,
-    /// Nombre de hits sur ce bloc.
+    /// Hit count on this block.
     hits: u32,
 }
 
@@ -85,7 +85,7 @@ impl CacheBlock {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CacheState — état interne protégé par SpinLock
+// CacheState — internal state protected by SpinLock
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct CacheState {
@@ -121,14 +121,14 @@ impl CacheState {
         self.entries.len() >= self.capacity
     }
 
-    /// Sélectionne la victime LRU pour éviction.
-    /// Préfère les blocs propres, sinon prend le moins récemment utilisé.
+    /// Selects the LRU victim for eviction.
+    /// Prefers clean blocks, otherwise picks the least recently used.
     fn lru_victim(&self) -> Option<usize> {
         if self.entries.is_empty() {
             return None;
         }
 
-        // Chercher un bloc clean LRU.
+        // Look for a clean LRU block.
         let clean_victim = self
             .entries
             .iter()
@@ -140,7 +140,7 @@ impl CacheState {
             return Some(i);
         }
 
-        // Tous sont dirty → prendre le dirty LRU.
+        // All are dirty -> pick the dirty LRU.
         self.entries
             .iter()
             .enumerate()
@@ -148,7 +148,7 @@ impl CacheState {
             .map(|(i, _)| i)
     }
 
-    /// Nombre de blocs dirty.
+    /// Number of dirty blocks.
     fn dirty_count(&self) -> usize {
         self.entries.iter().filter(|b| b.is_dirty()).count()
     }
@@ -158,10 +158,10 @@ impl CacheState {
 // BlockCache
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Cache de blocs LRU write-back pour ExoFS.
+/// Write-back LRU block cache for ExoFS.
 pub struct BlockCache {
     state: SpinLock<CacheState>,
-    // ── Statistiques ───────────────────────────────────────────────────────
+    // ── Statistics ─────────────────────────────────────────────────────────
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -170,9 +170,9 @@ pub struct BlockCache {
 }
 
 impl BlockCache {
-    // ── Constructeur ─────────────────────────────────────────────────────────
+    // ── Constructor ──────────────────────────────────────────────────────────
 
-    /// Crée un cache d'une capacité de `capacity` blocs.
+    /// Creates a cache with a capacity of `capacity` blocks.
     pub fn new(capacity: usize) -> Self {
         Self {
             state: SpinLock::new(CacheState::new(capacity)),
@@ -184,11 +184,11 @@ impl BlockCache {
         }
     }
 
-    // ── Lecture ───────────────────────────────────────────────────────────────
+    // ── Read ──────────────────────────────────────────────────────────────────
 
-    /// Lit un bloc depuis le cache ou le disque.
+    /// Reads a block from cache or disk.
     ///
-    /// `read_fn` est appelé uniquement en cas de cache miss.
+    /// `read_fn` is called only on a cache miss.
     pub fn read_block(
         &self,
         offset: DiskOffset,
@@ -213,7 +213,7 @@ impl BlockCache {
             }
         }
 
-        // Cache miss → lecture physique.
+        // Cache miss -> physical read.
         let mut buf: Vec<u8> = Vec::new();
         buf.try_reserve(BLOCK_SIZE as usize)
             .map_err(|_| ExofsError::NoMemory)?;
@@ -222,7 +222,7 @@ impl BlockCache {
         let n = read_fn(offset, &mut buf)?;
         out_buf[..BLOCK_SIZE as usize].copy_from_slice(&buf[..BLOCK_SIZE as usize]);
 
-        // Insérer dans le cache.
+        // Insert into the cache.
         self.insert_clean(offset, buf)?;
 
         self.misses.fetch_add(1, Ordering::Relaxed);
@@ -232,14 +232,14 @@ impl BlockCache {
         Ok(n)
     }
 
-    // ── Écriture ──────────────────────────────────────────────────────────────
+    // ── Write ─────────────────────────────────────────────────────────────────
 
-    /// Écrit un bloc dans le cache (dirty).
+    /// Writes a block into the cache (dirty).
     ///
-    /// Le bloc n'est PAS immédiatement persisté — il sera flushé lors d'un
-    /// appel à `flush_dirty()` ou à l'éviction.
+    /// The block is NOT immediately persisted — it will be flushed during a
+    /// `flush_dirty()` call or upon eviction.
     ///
-    /// # Règle WRITE-02 : la vérification bytes_written est à la charge du caller.
+    /// # Rule WRITE-02: bytes_written verification is the caller's responsibility.
     pub fn write_block_dirty(&self, offset: DiskOffset, data: &[u8]) -> ExofsResult<()> {
         if data.len() != BLOCK_SIZE as usize {
             return Err(ExofsError::InvalidArgument);
@@ -249,7 +249,7 @@ impl BlockCache {
         let tick = st.next_tick();
 
         if let Some(entry) = st.find(offset) {
-            // Mise à jour en place.
+            // In-place update.
             entry.data.copy_from_slice(data);
             entry.mark_dirty();
             entry.touch(tick);
@@ -257,13 +257,13 @@ impl BlockCache {
             return Ok(());
         }
 
-        // Nouvel entrée.
+        // New entry.
         let mut buf: Vec<u8> = Vec::new();
         buf.try_reserve(BLOCK_SIZE as usize)
             .map_err(|_| ExofsError::NoMemory)?;
         buf.extend_from_slice(data);
 
-        // Éviction si plein.
+        // Evict if full.
         if st.is_full() {
             self.evict_one(&mut st, None)?;
         }
@@ -279,7 +279,7 @@ impl BlockCache {
         Ok(())
     }
 
-    /// Écrit un bloc dans le cache ET immédiatement sur le disque.
+    /// Writes a block into the cache AND immediately to disk.
     pub fn write_block_sync(
         &self,
         offset: DiskOffset,
@@ -287,9 +287,9 @@ impl BlockCache {
         write_fn: &dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
     ) -> ExofsResult<usize> {
         self.write_block_dirty(offset, data)?;
-        // Flush immédiat.
+        // Immediate flush.
         let n = write_fn(data, offset)?;
-        // Marquer propre si succès.
+        // Mark clean on success.
         {
             let mut st = self.state.lock();
             if let Some(entry) = st.find(offset) {
@@ -302,7 +302,7 @@ impl BlockCache {
 
     // ── Flush ─────────────────────────────────────────────────────────────────
 
-    /// Flushe tous les blocs dirty vers le disque.
+    /// Flushes all dirty blocks to disk.
     pub fn flush_dirty(
         &self,
         write_fn: &dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
@@ -313,7 +313,7 @@ impl BlockCache {
 
             for entry in &mut st.entries {
                 if entry.is_dirty() {
-                    // Cloner pour écrire sans tenir le lock.
+                    // Clone to write without holding the lock.
                     let data = entry.data.clone();
                     dirty.push((entry.offset, data));
                 }
@@ -325,7 +325,7 @@ impl BlockCache {
         for (offset, data) in &offsets_data {
             match write_fn(data, *offset) {
                 Ok(n) => {
-                    // Marquer propre.
+                    // Mark clean.
                     let mut st = self.state.lock();
                     if let Some(entry) = st.find(*offset) {
                         entry.mark_clean();
@@ -345,7 +345,7 @@ impl BlockCache {
 
     // ── Invalidation ─────────────────────────────────────────────────────────
 
-    /// Invalide un bloc du cache (force la re-lecture depuis le disque).
+    /// Invalidates a block in the cache (forces re-read from disk).
     pub fn invalidate(&self, offset: DiskOffset) {
         let mut st = self.state.lock();
         if let Some(pos) = st.entries.iter().position(|b| b.offset == offset) {
@@ -353,13 +353,13 @@ impl BlockCache {
         }
     }
 
-    /// Invalide tous les blocs du cache.
+    /// Invalidates all blocks in the cache.
     pub fn invalidate_all(&self) {
         let mut st = self.state.lock();
         st.entries.clear();
     }
 
-    // ── Utilitaires ───────────────────────────────────────────────────────────
+    // ── Utilities ─────────────────────────────────────────────────────────────
 
     fn insert_clean(&self, offset: DiskOffset, data: Vec<u8>) -> ExofsResult<()> {
         let mut st = self.state.lock();
@@ -384,8 +384,8 @@ impl BlockCache {
         let victim_idx = if write_fn.is_some() {
             st.lru_victim()
         } else {
-            // RÈGLE FS-DIRTY : sans write_fn pour flusher vers le disque,
-            // interdiction absolue d'évincer un bloc dirty pour ne pas perdre de données.
+            // RULE FS-DIRTY: without a write_fn to flush to disk,
+            // strictly forbidden to evict a dirty block to avoid data loss.
             st.entries
                 .iter()
                 .enumerate()
@@ -413,7 +413,7 @@ impl BlockCache {
         Ok(())
     }
 
-    // ── Requêtes ─────────────────────────────────────────────────────────────
+    // ── Queries ──────────────────────────────────────────────────────────────
 
     pub fn hit_count(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
@@ -428,7 +428,7 @@ impl BlockCache {
         self.flushes.load(Ordering::Relaxed)
     }
 
-    /// Ratio de hit en pourcentage (0..=100).
+    /// Hit rate percentage (0..=100).
     pub fn hit_rate_pct(&self) -> u64 {
         let h = self.hits.load(Ordering::Relaxed);
         let m = self.misses.load(Ordering::Relaxed);
@@ -455,7 +455,7 @@ impl BlockCache {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -525,7 +525,7 @@ mod tests {
             .test_unwrap();
         c.read_block(DiskOffset(4096), &mut buf, &mock_read)
             .test_unwrap();
-        // Cache plein, 3ème lecture → éviction du plus ancien.
+        // Cache full, 3rd read -> evict oldest.
         c.read_block(DiskOffset(8192), &mut buf, &mock_read)
             .test_unwrap();
         assert_eq!(c.cached_count(), 2);

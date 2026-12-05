@@ -1,48 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — extent.rs
-// Plage de données disque contiguë (Extent).
-// Règles :
-//   ONDISK-01 : ObjectExtentDisk → #[repr(C, packed)], types plain uniquement
-//   ARITH-02  : checked_add / saturating_* pour tout calcul d'offset
-//   NO-STD-01 : core::fmt pour Display/Debug
+// Contiguous disk data range (Extent).
+// Rules:
+//   ONDISK-01 : ObjectExtentDisk → #[repr(C, packed)], plain types only
+//   ARITH-02  : checked_add / saturating_* for all offset arithmetic
+//   NO-STD-01 : core::fmt for Display/Debug
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult, Extent};
 use core::cmp::Ordering;
 use core::fmt;
 use core::mem;
 
-// ── Constantes ─────────────────────────────────────────────────────────────────
+// ── Constants ──────────────────────────────────────────────────────────────────
 
-/// Taille on-disk d'un `ObjectExtentDisk` (32 octets, ONDISK-01).
+/// On-disk size of an `ObjectExtentDisk` (32 bytes, ONDISK-01).
 pub const EXTENT_DISK_SIZE: usize = mem::size_of::<ObjectExtentDisk>();
 
-/// Taille maximale d'un extent unique (16 GiB, limite de sécurité).
+/// Maximum size of a single extent (16 GiB, safety limit).
 pub const EXTENT_MAX_LEN: u64 = 16 * 1024 * 1024 * 1024;
 
-/// Offset logique invalide (sentinelle).
+/// Invalid logical offset (sentinel).
 pub const EXTENT_INVALID_OFFSET: u64 = u64::MAX;
 
-// ── Flags d'un extent ─────────────────────────────────────────────────────────
+// ── Extent flags ───────────────────────────────────────────────────────────────
 
-/// Bit 0 : extent creux (trou de fichier, zéros non persistés).
+/// Bit 0: sparse extent (file hole, unpersisted zeros).
 pub const EXTENT_FLAG_SPARSE: u8 = 1 << 0;
-/// Bit 1 : données compressées sur disque.
+/// Bit 1: compressed data on disk.
 pub const EXTENT_FLAG_COMPRESSED: u8 = 1 << 1;
-/// Bit 2 : extent Copy-on-Write (partagé entre snapshots).
+/// Bit 2: Copy-on-Write extent (shared across snapshots).
 pub const EXTENT_FLAG_COW: u8 = 1 << 2;
-/// Bit 3 : extent en cours d'écriture (dirty, pas encore committé).
+/// Bit 3: extent currently being written (dirty, not yet committed).
 pub const EXTENT_FLAG_DIRTY: u8 = 1 << 3;
-/// Bit 4 : données chiffrées.
+/// Bit 4: encrypted data.
 pub const EXTENT_FLAG_ENCRYPTED: u8 = 1 << 4;
 
-// ── Représentation on-disk ─────────────────────────────────────────────────────
+// ── On-disk representation ─────────────────────────────────────────────────────
 
-/// Entrée d'un extent dans l'extent tree d'un objet (on-disk).
+/// Entry for an extent in an object's extent tree (on-disk).
 ///
-/// Règle ONDISK-01 : `#[repr(C, packed)]`, types plain uniquement.  
-/// Taille fixe : 32 octets.
+/// Rule ONDISK-01: `#[repr(C, packed)]`, plain types only.
+/// Fixed size: 32 bytes.
 ///
-/// Layout :
+/// Layout:
 /// ```text
 ///  0.. 7  logical_offset  u64
 ///  8..15  disk_offset     u64
@@ -53,33 +53,33 @@ pub const EXTENT_FLAG_ENCRYPTED: u8 = 1 << 4;
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub struct ObjectExtentDisk {
-    /// Offset logique dans l'objet (en octets).
+    /// Logical offset within the object (in bytes).
     pub logical_offset: u64,
-    /// Offset disque du premier octet de données.
+    /// Disk offset of the first data byte.
     pub disk_offset: u64,
-    /// Longueur de l'extent en octets.
+    /// Extent length in bytes.
     pub len: u64,
     /// Flags (EXTENT_FLAG_*).
     pub flags: u8,
-    /// Padding pour aligner à 32 octets.
+    /// Padding to align to 32 bytes.
     pub _pad: [u8; 7],
 }
 
-// Validation de taille en compile-time.
+// Compile-time size check.
 const _: () = assert!(
     mem::size_of::<ObjectExtentDisk>() == 32,
     "ObjectExtentDisk doit être exactement 32 octets (ONDISK-01)"
 );
 
 impl ObjectExtentDisk {
-    // Constantes de flags (alias pour compatibilité).
+    // Flag constants (aliases for compatibility).
     pub const FLAG_SPARSE: u8 = EXTENT_FLAG_SPARSE;
     pub const FLAG_COMPRESSED: u8 = EXTENT_FLAG_COMPRESSED;
     pub const FLAG_COW: u8 = EXTENT_FLAG_COW;
     pub const FLAG_DIRTY: u8 = EXTENT_FLAG_DIRTY;
     pub const FLAG_ENCRYPTED: u8 = EXTENT_FLAG_ENCRYPTED;
 
-    /// Crée un nouvel extent on-disk.
+    /// Creates a new on-disk extent.
     pub fn new(logical_offset: u64, disk_offset: u64, len: u64, flags: u8) -> Self {
         Self {
             logical_offset,
@@ -90,47 +90,47 @@ impl ObjectExtentDisk {
         }
     }
 
-    /// Retourne `true` si l'extent est sparse (trou de fichier).
+    /// Returns `true` if the extent is sparse (file hole).
     #[inline]
     pub fn is_sparse(self) -> bool {
         self.flags & Self::FLAG_SPARSE != 0
     }
 
-    /// Retourne `true` si l'extent est compressé.
+    /// Returns `true` if the extent is compressed.
     #[inline]
     pub fn is_compressed(self) -> bool {
         self.flags & Self::FLAG_COMPRESSED != 0
     }
 
-    /// Retourne `true` si l'extent est Copy-on-Write.
+    /// Returns `true` if the extent is Copy-on-Write.
     #[inline]
     pub fn is_cow(self) -> bool {
         self.flags & Self::FLAG_COW != 0
     }
 
-    /// Calcule l'offset logique de fin de l'extent (exclusif).
+    /// Computes the exclusive logical end offset of the extent.
     ///
-    /// Règle ARITH-02 : `checked_add`.
+    /// Rule ARITH-02: `checked_add`.
     pub fn logical_end(self) -> ExofsResult<u64> {
         let lo = { self.logical_offset };
         let len = { self.len };
         lo.checked_add(len).ok_or(ExofsError::Overflow)
     }
 
-    /// Calcule l'offset disque de fin (exclusif).
+    /// Computes the exclusive disk end offset.
     pub fn disk_end(self) -> ExofsResult<u64> {
         let do_ = { self.disk_offset };
         let len = { self.len };
         do_.checked_add(len).ok_or(ExofsError::Overflow)
     }
 
-    /// Valide la cohérence de l'extent.
+    /// Validates extent consistency.
     ///
-    /// Checks :  
-    /// 1. `len > 0` (un extent nul est invalide)  
-    /// 2. `len ≤ EXTENT_MAX_LEN`  
-    /// 3. Pas de débordement `logical_offset + len`  
-    /// 4. Pas de débordement `disk_offset + len`  
+    /// Checks:
+    /// 1. `len > 0` (a zero-length extent is invalid)
+    /// 2. `len ≤ EXTENT_MAX_LEN`
+    /// 3. No overflow on `logical_offset + len`
+    /// 4. No overflow on `disk_offset + len`
     pub fn validate(self) -> ExofsResult<()> {
         let len = { self.len };
         if len == 0 {
@@ -160,26 +160,26 @@ impl fmt::Debug for ObjectExtentDisk {
     }
 }
 
-// ── ObjectExtent in-memory ─────────────────────────────────────────────────────
+// ── In-memory ObjectExtent ─────────────────────────────────────────────────────
 
-/// Extent d'un objet in-memory.
+/// In-memory object extent.
 ///
-/// Combine l'offset logique dans l'objet et la plage disque physique
-/// correspondante. Utilisé dans `ExtentTree` pour le mapping L-Obj → disque.
+/// Combines the logical offset within the object and the corresponding physical
+/// disk range. Used in `ExtentTree` for L-Obj → disk mapping.
 #[derive(Copy, Clone, Debug)]
 pub struct ObjectExtent {
-    /// Offset logique dans l'objet (en octets).
+    /// Logical offset within the object (in bytes).
     pub logical_offset: u64,
-    /// Plage disque physique (offset + longueur).
+    /// Physical disk range (offset + length).
     pub physical: Extent,
     /// Flags (EXTENT_FLAG_*).
     pub flags: u8,
 }
 
 impl ObjectExtent {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Crée un extent in-memory.
+    /// Creates an in-memory extent.
     pub fn new(logical_offset: u64, disk_offset: DiskOffset, len: u64, flags: u8) -> Self {
         Self {
             logical_offset,
@@ -191,7 +191,7 @@ impl ObjectExtent {
         }
     }
 
-    /// Construit depuis la représentation on-disk.
+    /// Constructs from the on-disk representation.
     pub fn from_disk(d: ObjectExtentDisk) -> Self {
         Self {
             logical_offset: d.logical_offset,
@@ -203,7 +203,7 @@ impl ObjectExtent {
         }
     }
 
-    /// Sérialise vers la représentation on-disk.
+    /// Serializes to the on-disk representation.
     pub fn to_disk(&self) -> ObjectExtentDisk {
         ObjectExtentDisk {
             logical_offset: self.logical_offset,
@@ -214,15 +214,15 @@ impl ObjectExtent {
         }
     }
 
-    // ── Accesseurs ────────────────────────────────────────────────────────────
+    // ── Accessors ─────────────────────────────────────────────────────────────
 
-    /// Longueur de l'extent en octets.
+    /// Extent length in bytes.
     #[inline]
     pub fn len(&self) -> u64 {
         self.physical.len
     }
 
-    /// Offset logique de fin (exclusif).
+    /// Exclusive logical end offset.
     #[inline]
     pub fn logical_end(&self) -> ExofsResult<u64> {
         self.logical_offset
@@ -230,7 +230,7 @@ impl ObjectExtent {
             .ok_or(ExofsError::Overflow)
     }
 
-    /// Offset disque de fin (exclusif).
+    /// Exclusive disk end offset.
     #[inline]
     pub fn disk_end(&self) -> ExofsResult<u64> {
         self.physical
@@ -263,27 +263,27 @@ impl ObjectExtent {
         self.flags & EXTENT_FLAG_ENCRYPTED != 0
     }
 
-    /// Positionne le flag dirty (extent modifié en mémoire).
+    /// Sets the dirty flag (extent modified in memory).
     #[inline]
     pub fn mark_dirty(&mut self) {
         self.flags |= EXTENT_FLAG_DIRTY;
     }
 
-    /// Efface le flag dirty (extent committé sur disque).
+    /// Clears the dirty flag (extent committed to disk).
     #[inline]
     pub fn clear_dirty(&mut self) {
         self.flags &= !EXTENT_FLAG_DIRTY;
     }
 
-    /// Marque l'extent comme Copy-on-Write.
+    /// Marks the extent as Copy-on-Write.
     #[inline]
     pub fn mark_cow(&mut self) {
         self.flags |= EXTENT_FLAG_COW;
     }
 
-    // ── Géométrie ─────────────────────────────────────────────────────────────
+    // ── Geometry ──────────────────────────────────────────────────────────────
 
-    /// Retourne `true` si l'offset logique `offset` est dans cet extent.
+    /// Returns `true` if logical offset `offset` falls within this extent.
     #[inline]
     pub fn contains_offset(&self, offset: u64) -> bool {
         if offset < self.logical_offset {
@@ -295,7 +295,7 @@ impl ObjectExtent {
         }
     }
 
-    /// Retourne `true` si cet extent chevauche `other` dans l'espace logique.
+    /// Returns `true` if this extent overlaps `other` in logical space.
     pub fn overlaps_logical(&self, other: &ObjectExtent) -> bool {
         let self_end = match self.logical_end() {
             Ok(e) => e,
@@ -308,9 +308,9 @@ impl ObjectExtent {
         self.logical_offset < other_end && other.logical_offset < self_end
     }
 
-    /// Retourne `true` si cet extent est adjacent (juste après) à `prev`.
+    /// Returns `true` if this extent is adjacent (immediately after) to `prev`.
     ///
-    /// Adjacence logique ET physique (les blocs disque sont contigus).
+    /// Both logical AND physical adjacency (disk blocks are contiguous).
     pub fn is_contiguous_with(&self, prev: &ObjectExtent) -> bool {
         match (prev.logical_end(), prev.disk_end()) {
             (Ok(log_end), Ok(disk_end)) => {
@@ -322,14 +322,14 @@ impl ObjectExtent {
         }
     }
 
-    /// Tente de fusionner `other` dans `self` si les deux sont contigus.
+    /// Attempts to merge `other` into `self` if both are contiguous.
     ///
-    /// Retourne `Ok(())` si la fusion a réussi, `Err` sinon.
+    /// Returns `Ok(())` if the merge succeeded, `Err` otherwise.
     pub fn try_merge(&mut self, other: &ObjectExtent) -> ExofsResult<()> {
         if !other.is_contiguous_with(self) {
             return Err(ExofsError::InvalidArgument);
         }
-        // ARITH-02 : saturating_add — la validation sera refaite par le caller.
+        // ARITH-02: saturating_add — validation will be re-run by the caller.
         self.physical.len = self
             .physical
             .len
@@ -338,12 +338,12 @@ impl ObjectExtent {
         Ok(())
     }
 
-    /// Divise l'extent en [self, right] à l'offset logique `split_offset`.
+    /// Splits the extent into [self, right] at logical offset `split_offset`.
     ///
-    /// Après l'appel, `self` couvre `[logical_offset, split_offset)` et
-    /// la valeur retournée couvre `[split_offset, old_end)`.
+    /// After the call, `self` covers `[logical_offset, split_offset)` and
+    /// the returned value covers `[split_offset, old_end)`.
     ///
-    /// Retourne `Err` si `split_offset` n'est pas strictement à l'intérieur.
+    /// Returns `Err` if `split_offset` is not strictly inside the extent.
     pub fn split_at(&self, split_offset: u64) -> ExofsResult<(ObjectExtent, ObjectExtent)> {
         if split_offset <= self.logical_offset {
             return Err(ExofsError::InvalidArgument);
@@ -352,7 +352,7 @@ impl ObjectExtent {
         if split_offset >= end {
             return Err(ExofsError::InvalidArgument);
         }
-        // Calcul ARITH-02.
+        // ARITH-02 calculation.
         let left_len = split_offset
             .checked_sub(self.logical_offset)
             .ok_or(ExofsError::Overflow)?;
@@ -379,9 +379,9 @@ impl ObjectExtent {
         Ok((left, right))
     }
 
-    /// Crée une copie CoW de cet extent à un nouveau `disk_offset`.
+    /// Creates a CoW copy of this extent at a new `disk_offset`.
     ///
-    /// Le nouvel extent hérite de tous les flags sauf `DIRTY`, et reçoit `COW`.
+    /// The new extent inherits all flags except `DIRTY`, and receives `COW`.
     pub fn cow_copy(&self, new_disk_offset: DiskOffset) -> ObjectExtent {
         let mut flags = self.flags;
         flags &= !EXTENT_FLAG_DIRTY;
@@ -398,7 +398,7 @@ impl ObjectExtent {
 
     // ── Validation ────────────────────────────────────────────────────────────
 
-    /// Valide la cohérence in-memory de cet extent.
+    /// Validates the in-memory consistency of this extent.
     pub fn validate(&self) -> ExofsResult<()> {
         if self.physical.len == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -456,18 +456,18 @@ impl fmt::Display for ObjectExtent {
 
 // ── ExtentStats ────────────────────────────────────────────────────────────────
 
-/// Statistiques sur les opérations d'extents.
+/// Statistics for extent operations.
 #[derive(Default, Debug, Clone)]
 pub struct ExtentStats {
-    /// Nombre d'extents créés.
+    /// Number of extents created.
     pub created: u64,
-    /// Nombre d'extents fusionnés.
+    /// Number of extents merged.
     pub merged: u64,
-    /// Nombre d'extents divisés (split).
+    /// Number of extents split.
     pub split: u64,
-    /// Nombre de copies CoW.
+    /// Number of CoW copies.
     pub cow_copies: u64,
-    /// Nombre d'erreurs de validation.
+    /// Number of validation errors.
     pub validate_errors: u64,
 }
 
@@ -496,7 +496,7 @@ impl fmt::Display for ExtentStats {
 
 // ── ExtentBuilder ──────────────────────────────────────────────────────────────
 
-/// Builder fluent pour la création d'un `ObjectExtent`.
+/// Fluent builder for creating an `ObjectExtent`.
 #[derive(Default)]
 pub struct ExtentBuilder {
     logical_offset: u64,
@@ -540,7 +540,7 @@ impl ExtentBuilder {
         self
     }
 
-    /// Construit l'`ObjectExtent` après validation.
+    /// Builds the `ObjectExtent` after validation.
     pub fn build(self) -> ExofsResult<ObjectExtent> {
         let ext = ObjectExtent::new(
             self.logical_offset,

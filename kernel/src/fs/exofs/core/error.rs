@@ -1,12 +1,12 @@
 // kernel/src/fs/exofs/core/error.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// ExofsError — erreurs internes ExoFS + mapping vers FsError VFS
+// ExofsError — internal ExoFS errors + mapping to VFS FsError
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use core::fmt;
-// FsError — type VFS stub (crate::fs::core non encore créé)
+// FsError — VFS stub type (crate::fs::core not yet created)
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
@@ -31,179 +31,179 @@ pub enum FsError {
 // ExofsError
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Erreurs internes du module ExoFS.
+/// Internal errors of the ExoFS module.
 ///
-/// Toutes les fonctions kernel ExoFS retournent `Result<T, ExofsError>`.
-/// La conversion vers `FsError` (VFS) est assurée par `From<ExofsError> for FsError`.
+/// All ExoFS kernel functions return `Result<T, ExofsError>`.
+/// Conversion to `FsError` (VFS) is provided by `From<ExofsError> for FsError`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExofsError {
-    // ── Mémoire ──────────────────────────────────────────────────────────────
-    /// Allocation mémoire échouée (allocateur fallible).
+    // ── Memory ───────────────────────────────────────────────────────────────
+    /// Memory allocation failed (fallible allocator).
     NoMemory,
 
-    // ── Disque ───────────────────────────────────────────────────────────────
-    /// Espace disque insuffisant.
+    // ── Disk ─────────────────────────────────────────────────────────────────
+    /// Insufficient disk space.
     NoSpace,
-    /// Erreur I/O disque (lecture ou écriture échouée).
+    /// Disk I/O error (read or write failed).
     IoError,
-    /// Écriture partielle : bytes_written ≠ expected (règle WRITE-01).
+    /// Partial write: bytes_written != expected (rule WRITE-01).
     PartialWrite,
-    /// Overflow d'adresse disque (checked_add → None, règle ARITH-01).
+    /// Disk address overflow (checked_add -> None, rule ARITH-01).
     OffsetOverflow,
 
     // ── Format / Corruption ──────────────────────────────────────────────────
-    /// Magic number incorrect en tête de structure on-disk.
+    /// Incorrect magic number in on-disk structure header.
     InvalidMagic,
-    /// Checksum Blake3 invalide.
+    /// Invalid Blake3 checksum.
     ChecksumMismatch,
-    /// Version de format incompatible.
+    /// Incompatible format version.
     IncompatibleVersion,
-    /// Structure on-disk corrompue (champ hors limite).
+    /// Corrupted on-disk structure (field out of bounds).
     CorruptedStructure,
-    /// Page chainée EpochRoot : magic ou checksum invalide (règle CHAIN-01).
+    /// Chained EpochRoot page: invalid magic or checksum (rule CHAIN-01).
     CorruptedChain,
 
-    // ── Objets ───────────────────────────────────────────────────────────────
-    /// ObjectId introuvable dans la table.
+    // ── Objects ──────────────────────────────────────────────────────────────
+    /// ObjectId not found in table.
     ObjectNotFound,
-    /// BlobId introuvable dans le registry.
+    /// BlobId not found in registry.
     BlobNotFound,
-    /// L'objet existe déjà (doublon).
+    /// Object already exists (duplicate).
     ObjectAlreadyExists,
-    /// Type d'objet incompatible avec l'opération demandée.
+    /// Incompatible object kind for the requested operation.
     WrongObjectKind,
-    /// Classe d'objet incompatible (ex : write sur Class1 immuable).
+    /// Incompatible object class (e.g., write on immutable Class1).
     WrongObjectClass,
 
-    // ── Chemins ──────────────────────────────────────────────────────────────
-    /// Composant de chemin invalide (trop long, caractère interdit).
+    // ── Paths ────────────────────────────────────────────────────────────────
+    /// Invalid path component (too long, forbidden character).
     InvalidPathComponent,
-    /// Chemin trop long (> PATH_MAX).
+    /// Path too long (> PATH_MAX).
     PathTooLong,
-    /// Profondeur de symlinks dépassée (> SYMLINK_MAX_DEPTH).
+    /// Symlink depth exceeded (> SYMLINK_MAX_DEPTH).
     TooManySymlinks,
-    /// Répertoire non vide.
+    /// Directory is not empty.
     DirectoryNotEmpty,
-    /// La cible n'est pas un répertoire.
+    /// Target is not a directory.
     NotADirectory,
 
-    // ── Sécurité / Capabilities ──────────────────────────────────────────────
-    /// CapToken invalide ou révoqué.
+    // ── Security / Capabilities ──────────────────────────────────────────────
+    /// Invalid or revoked CapToken.
     PermissionDenied,
-    /// Quota capability dépassé.
+    /// Capability quota exceeded.
     QuotaExceeded,
-    /// Tentative d'exposition du BlobId d'un Secret (règle SEC-07).
+    /// Attempt to expose the BlobId of a Secret (rule SEC-07).
     SecretBlobIdLeakPrevented,
 
     // ── Epoch ────────────────────────────────────────────────────────────────
-    /// Aucun Epoch valide trouvé au recovery.
+    /// No valid Epoch found during recovery.
     NoValidEpoch,
-    /// Epoch plein (> EPOCH_MAX_OBJECTS).
+    /// Epoch full (> EPOCH_MAX_OBJECTS).
     EpochFull,
-    /// Conflit de commit (EPOCH_COMMIT_LOCK pris).
+    /// Commit conflict (EPOCH_COMMIT_LOCK held).
     CommitInProgress,
 
     // ── GC ───────────────────────────────────────────────────────────────────
-    /// File grise GC pleine (> GC_MAX_GREY_QUEUE).
+    /// GC grey queue full (> GC_MAX_GREY_QUEUE).
     GcQueueFull,
-    /// ref_count underflow détecté (règle REFCNT-01 — panic normalement).
+    /// ref_count underflow detected (rule REFCNT-01 — normally panics).
     RefCountUnderflow,
 
-    // ── Générique ────────────────────────────────────────────────────────────
-    /// Opération non supportée.
+    // ── Generic ──────────────────────────────────────────────────────────────
+    /// Unsupported operation.
     NotSupported,
-    /// Paramètre invalide passé à la fonction.
+    /// Invalid argument passed to function.
     InvalidArgument,
-    /// Objet trop volumineux (dépasse la limite du kind).
+    /// Object too large (exceeds kind limit).
     ObjectTooLarge,
-    /// Erreur interne inattendue (bug kernel).
+    /// Unexpected internal error (kernel bug).
     InternalError,
-    /// Tentative de vider le cache alors que N entrées dirty n'ont pas été
-    /// écrites sur disque — utiliser `collect_dirty()` + `mark_clean()` avant.
+    /// Attempt to flush cache while N dirty entries have not been
+    /// written to disk — use `collect_dirty()` + `mark_clean()` first.
     DirtyDataLoss(usize),
 
-    // ── Montage / Boot ───────────────────────────────────────────────────────
-    /// ExoFS est déjà initialisé (double appel à exofs_init).
+    // ── Mount / Boot ─────────────────────────────────────────────────────────
+    /// ExoFS is already initialized (duplicate call to exofs_init).
     AlreadyMounted,
-    /// Le disque est trop petit pour contenir les structures ExoFS minimales.
+    /// Disk is too small to hold minimal ExoFS structures.
     DiskTooSmall { actual: u64, minimum: u64 },
-    /// La séquence de recovery boot a échoué (aucun epoch récupérable).
+    /// Boot recovery sequence failed (no recoverable epoch).
     RecoveryFailed,
 
-    // ── Corruption / Intégrité ───────────────────────────────────────────────
-    /// Corruption générique détectée.
+    // ── Corruption / Integrity ───────────────────────────────────────────────
+    /// Generic corruption detected.
     Corrupt,
-    /// Système de fichiers corrompu (niveau critique).
+    /// Corrupted filesystem (critical level).
     CorruptFilesystem,
-    /// Magic number invalide (variante générique).
+    /// Invalid magic number (generic variant).
     BadMagic,
-    /// Magic number ne correspond pas.
+    /// Magic number does not match.
     MagicMismatch,
-    /// BlobId calculé ≠ BlobId stocké.
+    /// Computed BlobId != stored BlobId.
     BlobIdMismatch,
-    /// Hachage de données invalide.
+    /// Invalid data hash.
     DataHashMismatch,
 
-    // ── Dépassements ─────────────────────────────────────────────────────────
-    /// Dépassement arithmétique générique (overflow).
+    // ── Overflows / Bounds ───────────────────────────────────────────────────
+    /// Generic arithmetic overflow.
     Overflow,
-    /// Dépassement vers le bas (underflow).
+    /// Arithmetic underflow.
     Underflow,
-    /// Fin de fichier inattendue.
+    /// Unexpected end of file.
     EndOfFile,
-    /// Fin de fichier inattendue lors d'une lecture.
+    /// Unexpected end of file during read.
     UnexpectedEof,
-    /// Dépassement de la taille inline.
+    /// Inline size exceeded.
     InlineTooLarge,
-    /// Taille invalide pour l'opération.
+    /// Invalid size for operation.
     InvalidSize,
-    /// Écriture partielle trop courte.
+    /// Short partial write.
     ShortWrite,
 
-    // ── Objets / Type ────────────────────────────────────────────────────────
-    /// L'objet existe déjà.
+    // ── Objects / Types ──────────────────────────────────────────────────────
+    /// Object already exists.
     AlreadyExists,
-    /// Type d'objet incompatible avec l'opération.
+    /// Incompatible object kind for operation.
     InvalidObjectKind,
-    /// Classe d'objet invalide.
+    /// Invalid object class.
     InvalidObjectClass,
-    /// État interne invalide.
+    /// Invalid internal state.
     InvalidState,
-    /// Module ou composant déjà initialisé.
+    /// Module or component already initialized.
     AlreadyInitialized,
-    /// Ressource non disponible.
+    /// Resource unavailable.
     Resource,
-    /// Objet introuvable (variante générique).
+    /// Object not found (generic variant).
     NotFound,
-    /// Concurrence / conflit d'accès.
+    /// Concurrency / access conflict.
     Concurrency,
-    /// Tampon plein.
+    /// Buffer full.
     BufferFull,
-    /// Erreur I/O (alias de IoError).
+    /// I/O error (alias of IoError).
     IoFailed,
-    /// Erreur de décompression.
+    /// Decompression error.
     DecompressError,
-    /// Erreur logique (bug kernel).
+    /// Logic error (kernel bug).
     Logic,
-    /// Arrêt du sous-système en cours.
+    /// Subsystem shutdown in progress.
     Shutdown,
-    /// Nombre de pins dépassé.
+    /// Pin count exceeded.
     TooManyPins,
-    /// Pin invalide.
+    /// Invalid pin.
     InvalidPin,
 
     // ── Epoch ────────────────────────────────────────────────────────────────
-    /// Numéro d'epoch invalide.
+    /// Invalid epoch ID.
     InvalidEpochId,
-    /// Débordement du compteur d'epoch.
+    /// Epoch counter overflow.
     EpochOverflow,
-    /// Violation de la séquence d'epoch.
+    /// Epoch sequence violation.
     EpochSequenceViolation,
-    /// Epoch dans le futur (horloge déréglée).
+    /// Epoch in the future (skewed clock).
     FutureEpoch,
 
-    // ── NVMe / Stockage ──────────────────────────────────────────────────────
-    /// Échec du flush NVMe.
+    // ── NVMe / Storage ───────────────────────────────────────────────────────
+    /// NVMe flush failed.
     NvmeFlushFailed,
 }
 
@@ -257,7 +257,7 @@ impl fmt::Display for ExofsError {
     }
 }
 
-/// Conversion ExofsError → FsError (interface VFS).
+/// Conversion ExofsError -> FsError (VFS interface).
 impl From<ExofsError> for FsError {
     fn from(e: ExofsError) -> Self {
         match e {
@@ -301,47 +301,47 @@ impl From<ExofsError> for FsError {
     }
 }
 
-/// Type résultat standard pour toutes les fonctions ExoFS.
+/// Standard result type for all ExoFS functions.
 pub type ExofsResult<T> = Result<T, ExofsError>;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Catégories et sévérité
+// Categories and severity
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Catégorie d'erreur pour routage / log / alerting.
+/// Error category for routing / logging / alerting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCategory {
-    /// Erreur de ressource (mémoire, espace disque).
+    /// Resource error (memory, disk space).
     Resource,
-    /// Erreur I/O matérielle ou driver.
+    /// Hardware or driver I/O error.
     Io,
-    /// Corruption on-disk détectée.
+    /// On-disk corruption detected.
     Corruption,
-    /// Erreur de logique / paramètre invalide.
+    /// Logic error / invalid parameter.
     Logic,
-    /// Erreur de sécurité / accès.
+    /// Security / access error.
     Security,
-    /// Conflit de concurrence (réessayable).
+    /// Concurrency conflict (retryable).
     Concurrency,
-    /// Erreur interne / bug kernel.
+    /// Internal error / kernel bug.
     Internal,
 }
 
-/// Sévérité d'une erreur pour le log système.
+/// Error severity for system logging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorSeverity {
-    /// Informatif — non bloquant.
+    /// Informational — non-blocking.
     Info,
-    /// Avertissement — opération dégradée mais continuable.
+    /// Warning — degraded operation but continuable.
     Warning,
-    /// Erreur — opération échouée, filesystem intact.
+    /// Error — operation failed, filesystem intact.
     Error,
-    /// Fatal — corruption ou bug ; le filesystem doit être démonté.
+    /// Fatal — corruption or bug; filesystem must be unmounted.
     Fatal,
 }
 
 impl ExofsError {
-    /// Catégorie sémantique de cette erreur.
+    /// Semantic category of this error.
     pub fn category(self) -> ErrorCategory {
         match self {
             Self::NoMemory | Self::NoSpace | Self::EpochFull | Self::GcQueueFull => {
@@ -382,7 +382,7 @@ impl ExofsError {
         }
     }
 
-    /// Sévérité de cette erreur.
+    /// Severity of this error.
     pub fn severity(self) -> ErrorSeverity {
         match self.category() {
             ErrorCategory::Corruption | ErrorCategory::Internal => ErrorSeverity::Fatal,
@@ -392,15 +392,15 @@ impl ExofsError {
         }
     }
 
-    /// Vrai si l'erreur est fatale : le filesystem doit être démonté.
+    /// True if the error is fatal: the filesystem must be unmounted.
     ///
-    /// Corruption on-disk, bug kernel, ref_count underflow.
+    /// On-disk corruption, kernel bug, ref_count underflow.
     #[inline]
     pub fn is_fatal(self) -> bool {
         self.severity() == ErrorSeverity::Fatal
     }
 
-    /// Vrai si l'erreur est transitoire et que l'opération peut être réessayée.
+    /// True if the error is transient and the operation can be retried.
     #[inline]
     pub fn is_transient(self) -> bool {
         matches!(
@@ -409,31 +409,31 @@ impl ExofsError {
         )
     }
 
-    /// Vrai si l'erreur suggère un retry (sous-ensemble de is_transient).
+    /// True if the error suggests a retry (subset of is_transient).
     #[inline]
     pub fn suggests_retry(self) -> bool {
         self.is_transient()
     }
 
-    /// Vrai si l'erreur est due à une corruption on-disk.
+    /// True if the error is due to on-disk corruption.
     #[inline]
     pub fn is_corruption(self) -> bool {
         self.category() == ErrorCategory::Corruption
     }
 
-    /// Vrai si l'erreur est une erreur de sécurité / capabilities.
+    /// True if the error is a security / capability error.
     #[inline]
     pub fn is_security(self) -> bool {
         self.category() == ErrorCategory::Security
     }
 
-    /// Vrai si l'erreur indique un manque de ressource (espace, mémoire).
+    /// True if the error indicates resource exhaustion (space, memory).
     #[inline]
     pub fn is_resource_exhausted(self) -> bool {
         self.category() == ErrorCategory::Resource
     }
 
-    /// Log level recommandé pour cette erreur (kernel log).
+    /// Recommended log level for this error (kernel log).
     ///
     /// 0=debug, 1=info, 2=warn, 3=error, 4=crit
     pub fn log_level(self) -> u8 {
@@ -445,7 +445,7 @@ impl ExofsError {
         }
     }
 
-    /// Retourne un code POSIX approximatif (négatif) correspondant.
+    /// Returns an approximate corresponding POSIX errno (negative).
     pub fn to_posix_errno(self) -> i32 {
         match self {
             Self::NoMemory => -12,                  // ENOMEM
@@ -485,14 +485,14 @@ impl ExofsError {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExofsError — méthodes utilitaires additionnelles
+// ExofsError — additional utility methods
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl ExofsError {
-    /// Nom textuel court machine-readable pour le logging et les métriques.
+    /// Short machine-readable textual name for logging and metrics.
     ///
-    /// Couverture exhaustive de tous les variants — doit rester synchronisé
-    /// avec l'enum.
+    /// Exhaustive coverage of all variants — must stay synchronized
+    /// with the enum.
     pub fn name(self) -> &'static str {
         match self {
             Self::NoMemory => "no_memory",
@@ -530,9 +530,9 @@ impl ExofsError {
         }
     }
 
-    /// Vrai si l'opération peut être tentée à nouveau après un court délai.
+    /// True if the operation can be retried after a short delay.
     ///
-    /// Alias sémantique de `is_transient()` orienté vers l'appelant externe.
+    /// Caller-facing semantic alias of `is_transient()`.
     #[inline]
     pub fn is_retryable(self) -> bool {
         self.is_transient()
@@ -540,26 +540,26 @@ impl ExofsError {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ExofsErrorContext — erreur augmentée d'informations de contexte
+// ExofsErrorContext — error augmented with context information
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Erreur ExoFS enrichie d'un contexte minimal (numéro de ligne source + info libre).
+/// ExoFS error enriched with minimal context (source line number + free-form info).
 ///
-/// Utilisé pour les rapports d'erreurs détaillés transmis vers l'espace utilisateur
-/// via les mécanismes de logging du kernel. La struct est intentionnellement petite
-/// pour minimiser la pression sur la pile.
+/// Used for detailed error reports sent to userspace
+/// via kernel logging mechanisms. The struct is intentionally small
+/// to minimize stack pressure.
 #[derive(Copy, Clone, Debug)]
 pub struct ExofsErrorContext {
-    /// Erreur de base.
+    /// Base error.
     pub error: ExofsError,
-    /// Ligne source (`line!()` macro) pour localiser rapidement l'appelant.
+    /// Source line (`line!()` macro) to quickly locate the caller.
     pub file_line: u32,
-    /// Information libre : par exemple l'ID objet impliqué, ou une valeur de tag.
+    /// Free-form info: for example the involved object ID, or a tag value.
     pub extra: u64,
 }
 
 impl ExofsErrorContext {
-    /// Construit un contexte d'erreur.
+    /// Constructs an error context.
     #[inline]
     pub const fn new(error: ExofsError, file_line: u32, extra: u64) -> Self {
         Self {
@@ -569,7 +569,7 @@ impl ExofsErrorContext {
         }
     }
 
-    /// Construction rapide sans extra.
+    /// Fast construction without extra info.
     #[inline]
     pub const fn simple(error: ExofsError, file_line: u32) -> Self {
         Self {
@@ -579,32 +579,32 @@ impl ExofsErrorContext {
         }
     }
 
-    /// Retourne l'erreur de base.
+    /// Returns the base error.
     #[inline]
     pub fn error(&self) -> ExofsError {
         self.error
     }
 
-    /// Convertit en errno POSIX.
+    /// Converts to POSIX errno.
     #[inline]
     pub fn to_posix_errno(&self) -> i32 {
         self.error.to_posix_errno()
     }
 
-    /// Vrai si l'opération peut être retentée.
+    /// True if the operation can be retried.
     #[inline]
     pub fn is_retryable(&self) -> bool {
         self.error.is_retryable()
     }
 
-    /// Catégorie sémantique de l'erreur.
+    /// Semantic category of the error.
     #[inline]
     pub fn category(&self) -> ErrorCategory {
         self.error.category()
     }
 }
 
-/// Macro de commodité pour créer un `ExofsErrorContext` avec la ligne courante.
+/// Convenience macro to create an `ExofsErrorContext` with the current line.
 #[macro_export]
 macro_rules! exofs_err {
     ($e:expr) => {

@@ -1,18 +1,18 @@
 // kernel/src/fs/exofs/epoch/epoch_delta.rs
 //
 // =============================================================================
-// Delta d'un Epoch — liste ordonnée des mutations d'un epoch
+// Epoch Delta — ordered list of mutations for an epoch
 // Ring 0 · no_std · Exo-OS
 // =============================================================================
 //
-// L'EpochDelta est la vue applicative in-memory des modifications d'un epoch.
-// Il est construit AVANT la sérialisation en EpochRoot et sert de source
-// unique de vérité pour le commit.
+// EpochDelta is the in-memory application view of an epoch's modifications.
+// It is built BEFORE serialization into EpochRoot and serves as the single
+// source of truth for the commit.
 //
-// RÈGLE EPOCH-05 : Si delta.len() >= EPOCH_MAX_OBJECTS → commit anticipé.
-// RÈGLE OOM-02   : try_reserve(1)? avant push().
-// RÈGLE ARITH-02 : checked_add/saturating_* pour toute arithmétique.
-// RÈGLE RECUR-01 : itération strictement itérative.
+// RULE EPOCH-05 : If delta.len() >= EPOCH_MAX_OBJECTS → early commit.
+// RULE OOM-02   : try_reserve(1)? before push().
+// RULE ARITH-02 : checked_add/saturating_* for all arithmetic.
+// RULE RECUR-01 : strictly iterative traversal.
 
 use core::fmt;
 
@@ -24,33 +24,33 @@ use crate::fs::exofs::core::{
 };
 
 // =============================================================================
-// DeltaOpKind — type de mutation
+// DeltaOpKind — mutation type
 // =============================================================================
 
-/// Type d'une mutation dans l'epoch delta.
+/// Type of mutation in the epoch delta.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum DeltaOpKind {
-    /// Création d'un nouvel objet.
+    /// Creation of a new object.
     Create = 0,
-    /// Nouvelle version d'un objet Class2 (CoW).
+    /// New version of a Class2 object (CoW).
     CowWrite = 1,
-    /// Mise à jour des métadonnées uniquement (droits, flags...).
+    /// Metadata-only update (permissions, flags...).
     MetaUpdate = 2,
-    /// Alias de déduplication (pointe sur un blob existant).
+    /// Deduplication alias (points to an existing blob).
     DedupAlias = 3,
-    /// Suppression logique définitive.
+    /// Definitive logical deletion.
     Delete = 4,
 }
 
 impl DeltaOpKind {
-    /// Vrai si cette opération modifie les données (pas metadata seul).
+    /// True if this operation modifies data (not metadata-only).
     #[inline]
     pub fn modifies_data(self) -> bool {
         matches!(self, Self::Create | Self::CowWrite | Self::DedupAlias)
     }
 
-    /// Vrai si cette opération est une suppression.
+    /// True if this operation is a deletion.
     #[inline]
     pub fn is_delete(self) -> bool {
         self == Self::Delete
@@ -70,28 +70,28 @@ impl fmt::Display for DeltaOpKind {
 }
 
 // =============================================================================
-// DeltaEntry — une entrée dans le delta
+// DeltaEntry — an entry in the delta
 // =============================================================================
 
-/// Une entrée dans le delta d'un epoch.
+/// An entry in an epoch's delta.
 #[derive(Clone, Debug)]
 pub struct DeltaEntry {
-    /// ObjectId affecté.
+    /// Affected ObjectId.
     pub object_id: ObjectId,
-    /// Type d'opération.
+    /// Operation type.
     pub op: DeltaOpKind,
-    /// Offset disque de la nouvelle version (0 si Delete).
+    /// Disk offset of the new version (0 if Delete).
     pub disk_offset: DiskOffset,
-    /// BlobId si l'objet a un contenu (None si Delete ou MetaUpdate).
+    /// BlobId if the object has content (None if Delete or MetaUpdate).
     pub blob_id: Option<BlobId>,
-    /// Flags de l'objet après cette opération.
+    /// Object flags after this operation.
     pub flags: ObjectFlags,
-    /// Taille en octets du blob (0 si Delete ou MetaUpdate).
+    /// Blob size in bytes (0 if Delete or MetaUpdate).
     pub size_bytes: u64,
 }
 
 impl DeltaEntry {
-    /// Crée une entrée Create.
+    /// Creates a Create entry.
     pub fn new_create(
         object_id: ObjectId,
         disk_offset: DiskOffset,
@@ -109,7 +109,7 @@ impl DeltaEntry {
         }
     }
 
-    /// Crée une entrée Delete.
+    /// Creates a Delete entry.
     pub fn new_delete(object_id: ObjectId) -> Self {
         Self {
             object_id,
@@ -121,7 +121,7 @@ impl DeltaEntry {
         }
     }
 
-    /// Crée une entrée CowWrite.
+    /// Creates a CowWrite entry.
     pub fn new_cow_write(
         object_id: ObjectId,
         disk_offset: DiskOffset,
@@ -139,7 +139,7 @@ impl DeltaEntry {
         }
     }
 
-    /// Crée une entrée MetaUpdate.
+    /// Creates a MetaUpdate entry.
     pub fn new_meta_update(object_id: ObjectId, flags: ObjectFlags) -> Self {
         Self {
             object_id,
@@ -163,40 +163,40 @@ impl fmt::Display for DeltaEntry {
 }
 
 // =============================================================================
-// DeltaSortOrder — critères de tri
+// DeltaSortOrder — sorting criteria
 // =============================================================================
 
-/// Critère de tri des entrées du delta.
+/// Sorting criterion for delta entries.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DeltaSortOrder {
-    /// Tri par ObjectId (lexicographique).
+    /// Sort by ObjectId (lexicographical).
     ByObjectId,
-    /// Tri par type d'opération (Create < CowWrite < MetaUpdate < DedupAlias < Delete).
+    /// Sort by operation kind (Create < CowWrite < MetaUpdate < DedupAlias < Delete).
     ByOpKind,
-    /// Tri par offset disque (optimal pour les écritures séquentielles).
+    /// Sort by disk offset (optimal for sequential writes).
     ByDiskOffset,
 }
 
 // =============================================================================
-// EpochDelta — accumulateur d'opérations
+// EpochDelta — operation accumulator
 // =============================================================================
 
-/// Accumulateur de mutations pour l'epoch courant.
+/// Mutation accumulator for the current epoch.
 pub struct EpochDelta {
-    /// Epoch auquel appartient ce delta.
+    /// Epoch to which this delta belongs.
     pub epoch_id: EpochId,
-    /// Liste ordonnée des entrées.
+    /// Ordered list of entries.
     pub entries: Vec<DeltaEntry>,
-    /// Vrai si au moins une suppression a été enregistrée.
+    /// True if at least one deletion has been recorded.
     pub has_deletes: bool,
-    /// Vrai si on a des créations.
+    /// True if there are creations.
     pub has_creates: bool,
-    /// Total d'octets de données dans ce delta.
+    /// Total data bytes in this delta.
     pub total_bytes: u64,
 }
 
 impl EpochDelta {
-    /// Crée un delta vide pour l'epoch donné.
+    /// Creates an empty delta for the given epoch.
     pub fn new(epoch_id: EpochId) -> Self {
         Self {
             epoch_id,
@@ -207,12 +207,12 @@ impl EpochDelta {
         }
     }
 
-    // ── Ajout d'entrées ────────────────────────────────────────────────────
+    // ── Adding entries ─────────────────────────────────────────────────────
 
-    /// Ajoute une entrée dans le delta.
+    /// Adds an entry to the delta.
     ///
-    /// RÈGLE OOM-02 : try_reserve(1)? avant push().
-    /// RÈGLE EPOCH-05 : retourne Err(EpochFull) si >= EPOCH_MAX_OBJECTS.
+    /// RULE OOM-02: try_reserve(1)? before push().
+    /// RULE EPOCH-05: returns Err(EpochFull) if >= EPOCH_MAX_OBJECTS.
     pub fn push(&mut self, entry: DeltaEntry) -> ExofsResult<()> {
         if self.entries.len() >= EPOCH_MAX_OBJECTS {
             return Err(ExofsError::EpochFull);
@@ -234,10 +234,10 @@ impl EpochDelta {
         Ok(())
     }
 
-    /// Ajoute toutes les entrées d'un autre delta dans celui-ci.
+    /// Adds all entries from another delta into this one.
     ///
-    /// RÈGLE OOM-02 : try_reserve(other.len()) avant merge.
-    /// Retourne Err(EpochFull) si le résultat dépasserait EPOCH_MAX_OBJECTS.
+    /// RULE OOM-02: try_reserve(other.len()) before merge.
+    /// Returns Err(EpochFull) if the result would exceed EPOCH_MAX_OBJECTS.
     pub fn merge_from(&mut self, other: &EpochDelta) -> ExofsResult<()> {
         let new_len = self
             .entries
@@ -250,7 +250,7 @@ impl EpochDelta {
         self.entries
             .try_reserve(other.entries.len())
             .map_err(|_| ExofsError::NoMemory)?;
-        // RÈGLE RECUR-01 : itération itérative.
+        // RULE RECUR-01: iterative loop.
         for entry in &other.entries {
             match entry.op {
                 DeltaOpKind::Delete => {
@@ -267,11 +267,11 @@ impl EpochDelta {
         Ok(())
     }
 
-    // ── Navigation ─────────────────────────────────────────────────────────
+    // ── Lookup ─────────────────────────────────────────────────────────────
 
-    /// Cherche une entrée par ObjectId.
+    /// Searches for an entry by ObjectId.
     ///
-    /// RÈGLE RECUR-01 : recherche linéaire itérative.
+    /// RULE RECUR-01: iterative linear search.
     pub fn find_object(&self, oid: &ObjectId) -> Option<&DeltaEntry> {
         for entry in &self.entries {
             if entry.object_id.0 == oid.0 {
@@ -281,13 +281,13 @@ impl EpochDelta {
         None
     }
 
-    /// Vrai si le delta contient une entrée pour cet ObjectId.
+    /// True if the delta contains an entry for this ObjectId.
     #[inline]
     pub fn contains_object(&self, oid: &ObjectId) -> bool {
         self.find_object(oid).is_some()
     }
 
-    /// Vrai si le delta contient une suppression pour cet ObjectId.
+    /// True if the delta contains a deletion for this ObjectId.
     pub fn has_delete_for(&self, oid: &ObjectId) -> bool {
         for entry in &self.entries {
             if entry.object_id.0 == oid.0 && entry.op.is_delete() {
@@ -297,17 +297,17 @@ impl EpochDelta {
         false
     }
 
-    /// Itère sur les suppressions uniquement.
+    /// Iterates over deletions only.
     pub fn deletions(&self) -> impl Iterator<Item = &DeltaEntry> {
         self.entries.iter().filter(|e| e.op.is_delete())
     }
 
-    /// Itère sur les créations/modifications uniquement.
+    /// Iterates over creations/modifications only.
     pub fn mutations(&self) -> impl Iterator<Item = &DeltaEntry> {
         self.entries.iter().filter(|e| !e.op.is_delete())
     }
 
-    /// Compte les entrées par type d'opération.
+    /// Counts entries by operation type.
     pub fn count_by_kind(&self) -> DeltaOpCounts {
         let mut c = DeltaOpCounts::default();
         for entry in &self.entries {
@@ -322,11 +322,11 @@ impl EpochDelta {
         c
     }
 
-    // ── Tri ────────────────────────────────────────────────────────────────
+    // ── Sorting ────────────────────────────────────────────────────────────
 
-    /// Trie les entrées selon le critère donné.
+    /// Sorts entries according to the given criterion.
     ///
-    /// RÈGLE RECUR-01 : sort_unstable interne (pas de récursion utilisateur).
+    /// RULE RECUR-01: internal sort_unstable (no user-level recursion).
     pub fn sort_by(&mut self, order: DeltaSortOrder) {
         match order {
             DeltaSortOrder::ByObjectId => {
@@ -342,12 +342,12 @@ impl EpochDelta {
         }
     }
 
-    // ── Découpage ──────────────────────────────────────────────────────────
+    // ── Splitting ──────────────────────────────────────────────────────────
 
-    /// Découpe ce delta en deux si len() > max_entries.
+    /// Splits this delta in two if len() > max_entries.
     ///
-    /// Retourne `Some(second_half)` si le split s'est produit, `None` sinon.
-    /// RÈGLE OOM-02 : try_reserve avant construction du second half.
+    /// Returns `Some(second_half)` if a split occurred, `None` otherwise.
+    /// RULE OOM-02: try_reserve before constructing the second half.
     pub fn split(&mut self, max_entries: usize) -> ExofsResult<Option<EpochDelta>> {
         if self.entries.len() <= max_entries {
             return Ok(None);
@@ -371,7 +371,7 @@ impl EpochDelta {
             other.total_bytes = other.total_bytes.saturating_add(entry.size_bytes);
             other.entries.push(entry);
         }
-        // Recalcule les flags du self tronqué.
+        // Recompute flags on the truncated self.
         self.has_deletes = self.entries.iter().any(|e| e.op.is_delete());
         self.has_creates = self.entries.iter().any(|e| e.op == DeltaOpKind::Create);
         self.total_bytes = self
@@ -381,11 +381,11 @@ impl EpochDelta {
         Ok(Some(other))
     }
 
-    // ── Détection de conflits ──────────────────────────────────────────────
+    // ── Conflict detection ─────────────────────────────────────────────────
 
-    /// Vrai si ce delta entre en conflit avec un autre (même ObjectId = conflit).
+    /// True if this delta conflicts with another (same ObjectId = conflict).
     ///
-    /// RÈGLE RECUR-01 : double boucle itérative.
+    /// RULE RECUR-01: iterative double loop.
     pub fn has_conflict_with(&self, other: &EpochDelta) -> bool {
         for a in &self.entries {
             for b in &other.entries {
@@ -399,7 +399,7 @@ impl EpochDelta {
 
     // ── Stats ─────────────────────────────────────────────────────────────
 
-    /// Retourne les statistiques du delta.
+    /// Returns the delta statistics.
     pub fn stats(&self) -> DeltaStats {
         DeltaStats {
             epoch_id: self.epoch_id,
@@ -413,27 +413,27 @@ impl EpochDelta {
         }
     }
 
-    // ── Accesseurs simples ────────────────────────────────────────────────
+    // ── Simple accessors ──────────────────────────────────────────────────
 
-    /// Nombre d'entrées dans le delta.
+    /// Number of entries in the delta.
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Vrai si le delta est vide.
+    /// True if the delta is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Vrai si le delta est plein.
+    /// True if the delta is full.
     #[inline]
     pub fn is_full(&self) -> bool {
         self.entries.len() >= EPOCH_MAX_OBJECTS
     }
 
-    /// Vrai si le delta est à mi-capacité (→ commit préemptif recommandé).
+    /// True if the delta is at half capacity (→ preemptive commit recommended).
     #[inline]
     pub fn is_half_full(&self) -> bool {
         self.entries.len() >= EPOCH_MAX_OBJECTS / 2
@@ -441,10 +441,10 @@ impl EpochDelta {
 }
 
 // =============================================================================
-// DeltaOpCounts — compteurs par type d'opération
+// DeltaOpCounts — counters per operation type
 // =============================================================================
 
-/// Compteurs des opérations du delta par type.
+/// Counters of delta operations by type.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DeltaOpCounts {
     pub creates: usize,
@@ -455,7 +455,7 @@ pub struct DeltaOpCounts {
 }
 
 impl DeltaOpCounts {
-    /// Total d'opérations (toutes catégories).
+    /// Total operations (all categories).
     #[inline]
     pub fn total(&self) -> usize {
         self.creates
@@ -477,17 +477,17 @@ impl fmt::Display for DeltaOpCounts {
 }
 
 // =============================================================================
-// DeltaStats — snapshot des métriques
+// DeltaStats — metrics snapshot
 // =============================================================================
 
-/// Statistiques d'un delta (snapshot non-atomique pour diagnostic).
+/// Delta statistics (non-atomic snapshot for diagnostics).
 #[derive(Clone, Debug)]
 pub struct DeltaStats {
     pub epoch_id: EpochId,
     pub entry_count: u64,
     pub total_bytes: u64,
     pub ops: DeltaOpCounts,
-    /// Remplissage en pourcents (0..100).
+    /// Fill percentage (0..100).
     pub fill_pct: u64,
 }
 

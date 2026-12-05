@@ -1,17 +1,17 @@
-//! DedupPolicy — politiques de déduplication configurables (no_std).
+//! DedupPolicy — configurable deduplication policies (no_std).
 //!
-//! Définit quand et comment la déduplication est appliquée :
-//! mode inline/background/désactivé, seuils, limites, priorité.
+//! Defines when and how deduplication is applied:
+//! inline/background/disabled mode, thresholds, limits, priority.
 //!
-//! RECUR-01 : aucune récursion.
-//! OOM-02   : try_reserve.
-//! ARITH-02 : saturating / checked / wrapping.
+//! RECUR-01: no recursion.
+//! OOM-02  : try_reserve.
+//! ARITH-02: saturating / checked / wrapping.
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes par défaut
+// Default constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const POLICY_DEFAULT_MIN_BLOB_SIZE: u64 = 4096; // 4 KiB
@@ -24,14 +24,14 @@ pub const POLICY_MAX_STACK_DEPTH: usize = 8;
 // Enums
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Mode de déduplication.
+/// Deduplication mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DedupMode {
-    /// Déduplication synchrone lors de l'écriture.
+    /// Synchronous deduplication on write.
     Inline,
-    /// Déduplication asynchrone en arrière-plan.
+    /// Asynchronous background deduplication.
     Background,
-    /// Désactivé.
+    /// Disabled.
     Disabled,
 }
 
@@ -48,7 +48,7 @@ impl DedupMode {
     }
 }
 
-/// Priorité de déduplication (affecte l'ordre de traitement en mode Background).
+/// Deduplication priority (affects processing order in Background mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DedupPriority {
     Low = 0,
@@ -60,7 +60,7 @@ pub enum DedupPriority {
 // DedupPolicy
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Politique de déduplication complète.
+/// Complete deduplication policy.
 #[derive(Debug, Clone)]
 pub struct DedupPolicy {
     pub mode: DedupMode,
@@ -71,8 +71,8 @@ pub struct DedupPolicy {
     pub skip_encrypted: bool,
     pub skip_compressed: bool,
     pub priority: DedupPriority,
-    pub enable_delta: bool,    // delta compression entre chunks similaires.
-    pub verify_on_dedup: bool, // recompute le blake3 après dédup.
+    pub enable_delta: bool,    // delta compression between similar chunks.
+    pub verify_on_dedup: bool, // recompute blake3 after dedup.
 }
 
 impl DedupPolicy {
@@ -105,7 +105,7 @@ impl DedupPolicy {
         }
     }
 
-    /// Valide la politique.
+    /// Validates the policy.
     pub fn validate(&self) -> ExofsResult<()> {
         if self.min_blob_size == 0 {
             return Err(ExofsError::InvalidArgument);
@@ -122,22 +122,22 @@ impl DedupPolicy {
         Ok(())
     }
 
-    /// Un blob de cette taille doit-il être dédupliqué ?
+    /// Should a blob of this size be deduplicated?
     pub fn should_dedup(&self, blob_size: u64) -> bool {
         self.mode.is_active() && blob_size >= self.min_blob_size
     }
 
-    /// La déduplication doit-elle être inline pour cette taille ?
+    /// Should deduplication be inline for this size?
     pub fn should_inline(&self, blob_size: u64) -> bool {
         matches!(self.mode, DedupMode::Inline) && blob_size <= self.inline_size_limit
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupPolicyRule — règle unitaire composant un moteur de politiques
+// DedupPolicyRule — single rule composing a policy engine
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Condition de déclenchement d'une règle.
+/// Trigger condition for a rule.
 #[derive(Debug, Clone, Copy)]
 pub enum PolicyCondition {
     BlobSizeAbove(u64),
@@ -157,7 +157,7 @@ impl PolicyCondition {
     }
 }
 
-/// Règle unitaire : condition → politique.
+/// Single rule: condition -> policy.
 #[derive(Debug, Clone)]
 pub struct DedupPolicyRule {
     pub condition: PolicyCondition,
@@ -180,10 +180,10 @@ impl DedupPolicyRule {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupPolicyEngine — moteur d'évaluation des politiques
+// DedupPolicyEngine — policy evaluation engine
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Pile de règles de politiques.
+/// Stack of policy rules.
 pub struct DedupPolicyEngine {
     rules: Vec<DedupPolicyRule>,
     default: DedupPolicy,
@@ -197,9 +197,9 @@ impl DedupPolicyEngine {
         }
     }
 
-    /// Ajoute une règle à la pile.
+    /// Pushes a rule onto the stack.
     ///
-    /// OOM-02 : try_reserve.
+    /// OOM-02: try_reserve.
     pub fn push_rule(&mut self, rule: DedupPolicyRule) -> ExofsResult<()> {
         if self.rules.len() >= POLICY_MAX_STACK_DEPTH {
             return Err(ExofsError::NoMemory);
@@ -211,9 +211,9 @@ impl DedupPolicyEngine {
         Ok(())
     }
 
-    /// Évalue les règles dans l'ordre et retourne la première politique correspondante.
+    /// Evaluates rules in order and returns the first matching policy.
     ///
-    /// RECUR-01 : boucle for — pas de récursion.
+    /// RECUR-01: for loop — no recursion.
     pub fn evaluate(&self, blob_size: u64) -> &DedupPolicy {
         for rule in &self.rules {
             if rule.matches(blob_size) {
@@ -223,7 +223,7 @@ impl DedupPolicyEngine {
         &self.default
     }
 
-    /// Retourne vrai si au moins une règle s'applique.
+    /// Returns true if at least one rule matches.
     pub fn has_match(&self, blob_size: u64) -> bool {
         self.rules.iter().any(|r| r.matches(blob_size))
     }
@@ -234,14 +234,14 @@ impl DedupPolicyEngine {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupPolicyPreset — politiques prédéfinies courantes
+// DedupPolicyPreset — common predefined policies
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Politiques prédéfinies.
+/// Predefined policies.
 pub struct DedupPolicyPreset;
 
 impl DedupPolicyPreset {
-    /// Politique agressive : déduplique tout, y compris les petits blobs.
+    /// Aggressive policy: deduplicates everything, including small blobs.
     pub fn aggressive() -> DedupPolicy {
         DedupPolicy {
             mode: DedupMode::Inline,
@@ -257,7 +257,7 @@ impl DedupPolicyPreset {
         }
     }
 
-    /// Politique conservatrice : seulement les gros blobs.
+    /// Conservative policy: large blobs only.
     pub fn conservative() -> DedupPolicy {
         DedupPolicy {
             mode: DedupMode::Background,
@@ -273,7 +273,7 @@ impl DedupPolicyPreset {
         }
     }
 
-    /// Politique rapide : optimisée pour la vitesse, vérifie moins.
+    /// Fast policy: optimized for speed, fewer checks.
     pub fn fast() -> DedupPolicy {
         DedupPolicy {
             mode: DedupMode::Inline,
@@ -389,10 +389,10 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DedupPolicyReport — rapport sur la politique active
+// DedupPolicyReport — report on the active policy
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Rapport lisible de la politique de déduplication active.
+/// Readable report of the active deduplication policy.
 #[derive(Debug, Clone)]
 pub struct DedupPolicyReport {
     pub mode_name: &'static str,
@@ -423,7 +423,7 @@ impl DedupPolicyReport {
 }
 
 impl DedupPolicyEngine {
-    /// Génère un rapport pour la politique qui s'appliquerait au blob donné.
+    /// Generates a report for the policy that would apply to the given blob.
     pub fn report_for_size(&self, blob_size: u64) -> DedupPolicyReport {
         DedupPolicyReport::from_policy(self.evaluate(blob_size))
     }

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_builder.rs
-// ObjectBuilder — construction fluent et validée d'un LogicalObject.
+// ObjectBuilder — fluent, validated construction of a LogicalObject.
 //
-// Règles :
-//   HASH-01  : BlobId = Blake3(raw_data) calculé ici, avant tout autre usage
-//   REFCNT-01: compteur initialisé à 1, jamais à 0
-//   OOM-02   : try_reserve partout
-//   ARITH-02 : checked_add / saturating_* partout
-//   DAG-01   : pas d'import storage/, ipc/, process/, arch/
+// Rules:
+//   HASH-01  : BlobId = Blake3(raw_data) computed here, before any other use
+//   REFCNT-01: ref_count initialized to 1, never to 0
+//   OOM-02   : try_reserve everywhere
+//   ARITH-02 : checked_add / saturating_* everywhere
+//   DAG-01   : no imports from storage/, ipc/, process/, arch/
 
 use alloc::sync::Arc;
 use core::fmt;
@@ -28,26 +28,26 @@ use crate::fs::exofs::objects::object_meta::ObjectMeta;
 use crate::fs::exofs::objects::physical_ref::PhysicalRef;
 use crate::scheduler::sync::rwlock::RwLock;
 
-// ── Erreurs de build ───────────────────────────────────────────────────────────
+// ── Build errors ───────────────────────────────────────────────────────────────
 
-/// Erreurs spécifiques à la construction d'un LogicalObject.
+/// Errors specific to building a LogicalObject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
-    /// Kind invalide pour la class demandée.
+    /// Invalid kind for the requested class.
     KindClassMismatch,
-    /// Données trop grandes pour un Blob.
+    /// Data too large for a Blob.
     DataTooLarge,
-    /// Mode POSIX invalide.
+    /// Invalid POSIX mode.
     InvalidMode,
-    /// Epoch non initialisée (0).
+    /// Uninitialized epoch (0).
     ZeroEpoch,
-    /// Heap insuffisant.
+    /// Insufficient heap memory.
     OutOfMemory,
-    /// Paramètre obligatoire manquant.
+    /// Missing required parameter.
     MissingRequired,
-    /// PathIndex doit être Class2 (LOBJ-01).
+    /// PathIndex must be Class2 (LOBJ-01).
     PathIndexMustBeClass2,
-    /// Erreur ExoFS sous-jacente.
+    /// Underlying ExoFS error.
     Exofs(ExofsError),
 }
 
@@ -74,25 +74,25 @@ impl fmt::Display for BuildError {
 
 pub type BuildResult<T> = Result<T, BuildError>;
 
-// ── Paramètres de build ────────────────────────────────────────────────────────
+// ── Build parameters ───────────────────────────────────────────────────────────
 
-/// Paramètres pour la création d'un nouveau LogicalObject.
+/// Parameters for creating a new LogicalObject.
 pub struct BuildParams {
-    /// Kind de l'objet.
+    /// Object kind.
     pub kind: ObjectKind,
-    /// Class de l'objet.
+    /// Object class.
     pub class: ObjectClass,
-    /// Mode POSIX (0o644 pour fichiers, 0o755 pour répertoires).
+    /// POSIX mode (0o644 for files, 0o755 for directories).
     pub mode: u32,
-    /// UID du propriétaire.
+    /// Owner UID.
     pub uid: u32,
-    /// GID du propriétaire.
+    /// Owner GID.
     pub gid: u32,
-    /// Epoch de création.
+    /// Creation epoch.
     pub epoch: EpochId,
-    /// Bytes de la capability propriétaire (pour Class1).
+    /// Owner capability bytes (for Class1).
     pub cap_bytes: [u8; 32],
-    /// Flags supplémentaires.
+    /// Extra flags.
     pub extra_flags: ObjectFlags,
 }
 
@@ -114,12 +114,12 @@ impl BuildParams {
         }
     }
 
-    /// Valide les paramètres.
+    /// Validates the parameters.
     pub fn validate(&self) -> BuildResult<()> {
         if self.epoch.0 == 0 {
             return Err(BuildError::ZeroEpoch);
         }
-        // LOBJ-01 : PathIndex DOIT être Class2.
+        // LOBJ-01: PathIndex MUST be Class2.
         if matches!(self.kind, ObjectKind::PathIndex) && !matches!(self.class, ObjectClass::Class2)
         {
             return Err(BuildError::PathIndexMustBeClass2);
@@ -130,76 +130,76 @@ impl BuildParams {
 
 // ── ObjectBuilder ──────────────────────────────────────────────────────────────
 
-/// Constructeur fluent pour un LogicalObject.
+/// Fluent builder for a LogicalObject.
 ///
-/// Unique point d'entrée pour créer un objet ExoFS.
-/// Règle SECURITY-01 : la vérification de capability est faite PAR L'APPELANT
-/// avant d'appeler `build_with_data()` ou `build_empty()`.
+/// Single entry point to create an ExoFS object.
+/// Rule SECURITY-01: capability verification is performed BY THE CALLER
+/// before invoking `build_with_data()` or `build_empty()`.
 pub struct ObjectBuilder {
     params: BuildParams,
 }
 
 impl ObjectBuilder {
-    /// Crée un builder avec les paramètres.
+    /// Creates a builder with the given parameters.
     pub fn new(kind: ObjectKind, class: ObjectClass, epoch: EpochId) -> Self {
         Self {
             params: BuildParams::new(kind, class, epoch),
         }
     }
 
-    /// Définit le mode POSIX.
+    /// Sets the POSIX mode.
     pub fn with_mode(mut self, mode: u32) -> Self {
         self.params.mode = mode;
         self
     }
 
-    /// Définit uid/gid.
+    /// Sets uid/gid.
     pub fn with_owner(mut self, uid: u32, gid: u32) -> Self {
         self.params.uid = uid;
         self.params.gid = gid;
         self
     }
 
-    /// Définit les bytes de la capability (pour Class1 ObjectId).
+    /// Sets the capability bytes (for Class1 ObjectId).
     pub fn with_cap_bytes(mut self, bytes: [u8; 32]) -> Self {
         self.params.cap_bytes = bytes;
         self
     }
 
-    /// Ajoute des flags supplémentaires.
+    /// Adds extra flags.
     pub fn with_flags(mut self, flags: ObjectFlags) -> Self {
         self.params.extra_flags = flags;
         self
     }
 
-    /// Définit l'epoch.
+    /// Sets the epoch.
     pub fn with_epoch(mut self, epoch: EpochId) -> Self {
         self.params.epoch = epoch;
         self
     }
 
-    // ── Build avec données ─────────────────────────────────────────────────────
+    // ── Build with data ────────────────────────────────────────────────────────
 
-    /// Construit un LogicalObject avec les données fournies.
+    /// Builds a LogicalObject with the provided data.
     ///
-    /// HASH-01 : BlobId calculé ici sur `raw_data` brut AVANT tout autre usage.
-    /// REFCNT-01 : ref_count initialisé à 1.
+    /// HASH-01: BlobId computed here on raw `raw_data` BEFORE any other use.
+    /// REFCNT-01: ref_count initialized to 1.
     pub fn build_with_data(self, raw_data: &[u8]) -> BuildResult<(LogicalObjectRef, BlobId)> {
         self.params.validate()?;
 
         let epoch = self.params.epoch;
         let data_len = raw_data.len() as u64;
 
-        // HASH-01 : BlobId sur données brutes.
+        // HASH-01: BlobId on raw data.
         let blob_id = compute_blob_id(raw_data);
 
-        // Génération de l'ObjectId selon la class.
+        // Generate ObjectId according to the class.
         let object_id = match self.params.class {
             ObjectClass::Class1 => new_class1(&blob_id, &self.params.cap_bytes),
             ObjectClass::Class2 => new_class2(),
         };
 
-        // Détermine si les données tiennent en inline.
+        // Determine whether the data fits inline.
         let is_inline = data_len <= INLINE_DATA_MAX as u64;
 
         let mut flags = ObjectFlags(self.params.extra_flags.0);
@@ -243,7 +243,7 @@ impl ObjectBuilder {
             link_count: AtomicU32::new(1),
             blob_id,
             epoch_create: epoch,
-            disk_offset: DiskOffset(0), // rempli après écriture physique
+            disk_offset: DiskOffset(0), // filled after physical write
             data_size: data_len,
             generation: 0,
             meta,
@@ -257,9 +257,9 @@ impl ObjectBuilder {
         Ok((arc, blob_id))
     }
 
-    /// Construit un objet vide (répertoire, PathIndex, …).
+    /// Builds an empty object (directory, PathIndex, ...).
     ///
-    /// REFCNT-01 : ref_count initialisé à 1.
+    /// REFCNT-01: ref_count initialized to 1.
     pub fn build_empty(self) -> BuildResult<LogicalObjectRef> {
         self.params.validate()?;
 
@@ -312,9 +312,9 @@ impl ObjectBuilder {
         Ok(Arc::new(RwLock::new(obj)))
     }
 
-    // ── Builders spécialisés (factory methods) ─────────────────────────────────
+    // ── Specialized builders (factory methods) ────────────────────────────────
 
-    /// Construit un objet Blob Class1 depuis des données brutes.
+    /// Builds a Class1 Blob object from raw data.
     pub fn blob_class1(
         data: &[u8],
         cap_bytes: [u8; 32],
@@ -328,9 +328,9 @@ impl ObjectBuilder {
             .build_with_data(data)
     }
 
-    /// Construit un objet PathIndex Class2 vide.
+    /// Builds an empty Class2 PathIndex object.
     ///
-    /// LOBJ-01 : toujours Class2.
+    /// LOBJ-01: always Class2.
     pub fn path_index(uid: u32, gid: u32, epoch: EpochId) -> BuildResult<LogicalObjectRef> {
         ObjectBuilder::new(ObjectKind::PathIndex, ObjectClass::Class2, epoch)
             .with_owner(uid, gid)
@@ -338,7 +338,7 @@ impl ObjectBuilder {
             .build_empty()
     }
 
-    /// Construit un objet Code Class1 depuis un ELF déjà validé.
+    /// Builds a Class1 Code object from an already validated ELF.
     pub fn code_class1(
         elf_data: &[u8],
         cap_bytes: [u8; 32],
@@ -353,7 +353,7 @@ impl ObjectBuilder {
             .build_with_data(elf_data)
     }
 
-    /// Construit un objet Config Class2 vide.
+    /// Builds an empty Class2 Config object.
     pub fn config(uid: u32, gid: u32, epoch: EpochId) -> BuildResult<LogicalObjectRef> {
         ObjectBuilder::new(ObjectKind::Config, ObjectClass::Class2, epoch)
             .with_owner(uid, gid)
@@ -361,7 +361,7 @@ impl ObjectBuilder {
             .build_empty()
     }
 
-    /// Construit un objet Secret Class2 (données passées chiffrées par l'appelant).
+    /// Builds a Class2 Secret object (data passed already encrypted by the caller).
     pub fn secret(
         ciphertext: &[u8],
         uid: u32,
@@ -378,7 +378,7 @@ impl ObjectBuilder {
 
 // ── BuildStats ─────────────────────────────────────────────────────────────────
 
-/// Statistiques de construction d'objets.
+/// Object construction statistics.
 #[derive(Default, Debug)]
 pub struct BuildStats {
     pub total_built: u64,
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn test_lobj01_path_index_class2() {
         let epoch = EpochId(1);
-        // PathIndex class1 doit échouer (LOBJ-01).
+        // PathIndex class1 must fail (LOBJ-01).
         let res =
             ObjectBuilder::new(ObjectKind::PathIndex, ObjectClass::Class1, epoch).build_empty();
         assert!(res.is_err());

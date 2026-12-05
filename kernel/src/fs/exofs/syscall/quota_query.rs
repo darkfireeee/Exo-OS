@@ -1,6 +1,6 @@
 //! quota_query.rs — SYS_EXOFS_QUOTA_QUERY (515)
 //!
-//! Interroge et fixe les quotas ExoFS par objet/uid.
+//! Queries and sets ExoFS quotas per object/uid.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
 use super::validation::{
@@ -13,7 +13,7 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 const QUOTA_MAGIC: u32 = 0x5155_4F54; // "QUOT"
@@ -34,7 +34,7 @@ pub mod quota_flags {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Structures
+// Structs
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -77,7 +77,7 @@ pub struct QuotaSetArgs {
 
 const _: () = assert!(core::mem::size_of::<QuotaSetArgs>() == 48);
 
-/// Entrée dans la table de quotas persistante.
+/// Entry in the persistent quota table.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct QuotaEntry {
@@ -96,10 +96,10 @@ const QUOTA_ENTRY_SIZE: usize = core::mem::size_of::<QuotaEntry>();
 const QUOTA_HDR: usize = 8;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stockage quota (blob dédié par uid)
+// Quota storage (dedicated blob per uid)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Dérive le BlobId de la table de quotas pour un uid.
+/// Derives the BlobId of the quota table for a uid.
 fn quota_blob_id(owner_uid: u64) -> BlobId {
     let uid_bytes = owner_uid.to_le_bytes();
     let mut buf = [0u8; 10];
@@ -113,7 +113,7 @@ fn quota_blob_id(owner_uid: u64) -> BlobId {
     BlobId::from_bytes_blake3(&buf)
 }
 
-/// Charge les entrées de quota depuis le cache.
+/// Loads quota entries from the cache.
 /// OOM-02 / RECUR-01.
 fn load_quota_entries(blob_id: BlobId) -> ExofsResult<Vec<QuotaEntry>> {
     let data = match BLOB_CACHE.get(&blob_id) {
@@ -143,7 +143,7 @@ fn load_quota_entries(blob_id: BlobId) -> ExofsResult<Vec<QuotaEntry>> {
     Ok(out)
 }
 
-/// Sérialise et sauvegarde les entrées de quota.
+/// Serializes and saves quota entries.
 /// OOM-02 / RECUR-01.
 fn save_quota_entries(blob_id: BlobId, entries: &[QuotaEntry]) -> ExofsResult<()> {
     let n = entries.len().min(QUOTA_MAX_ENTRIES);
@@ -179,10 +179,10 @@ fn save_quota_entries(blob_id: BlobId, entries: &[QuotaEntry]) -> ExofsResult<()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Opérations GET / SET
+// GET / SET operations
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Lit les quotas d'un uid depuis le cache.
+/// Reads quotas for a uid from the cache.
 pub fn get_quota(owner_uid: u64) -> ExofsResult<QuotaInfo> {
     let bid = quota_blob_id(owner_uid);
     let entries = load_quota_entries(bid)?;
@@ -202,7 +202,7 @@ pub fn get_quota(owner_uid: u64) -> ExofsResult<QuotaInfo> {
         }
         i = i.wrapping_add(1);
     }
-    // Quota non trouvé → quotas illimités par défaut.
+    // Quota not found -> unlimited quotas by default.
     Ok(QuotaInfo {
         used_bytes: 0,
         soft_bytes: QUOTA_UNLIMITED,
@@ -215,7 +215,7 @@ pub fn get_quota(owner_uid: u64) -> ExofsResult<QuotaInfo> {
     })
 }
 
-/// Fixe les limites de quota pour un uid.
+/// Sets quota limits for a uid.
 /// OOM-02
 pub fn set_quota(set: &QuotaSetArgs) -> ExofsResult<()> {
     let bid = quota_blob_id(set.owner_uid);
@@ -258,7 +258,7 @@ pub fn set_quota(set: &QuotaSetArgs) -> ExofsResult<()> {
     save_quota_entries(quota_blob_id(set.owner_uid), &entries)
 }
 
-/// Vérifie si une allocation est dans les limites.
+/// Checks whether an allocation is within limits.
 pub fn check_quota(owner_uid: u64, extra_bytes: u64, extra_objects: u64) -> ExofsResult<()> {
     let q = get_quota(owner_uid)?;
     if q.hard_bytes != QUOTA_UNLIMITED {
@@ -276,7 +276,7 @@ pub fn check_quota(owner_uid: u64, extra_bytes: u64, extra_objects: u64) -> Exof
     Ok(())
 }
 
-/// Incrémente l'usage quota d'un uid.
+/// Increments the quota usage of a uid.
 pub fn quota_add_usage(owner_uid: u64, bytes: u64, objects: u64) -> ExofsResult<()> {
     let bid = quota_blob_id(owner_uid);
     let mut entries = load_quota_entries(bid)?;
@@ -297,7 +297,7 @@ pub fn quota_add_usage(owner_uid: u64, bytes: u64, objects: u64) -> ExofsResult<
     save_quota_entries(quota_blob_id(owner_uid), &entries)
 }
 
-/// Décrémente l'usage quota (sans passer sous zero).
+/// Decrements quota usage (without going below zero).
 pub fn quota_sub_usage(owner_uid: u64, bytes: u64, objects: u64) -> ExofsResult<()> {
     let bid = quota_blob_id(owner_uid);
     let mut entries = load_quota_entries(bid)?;
@@ -313,7 +313,7 @@ pub fn quota_sub_usage(owner_uid: u64, bytes: u64, objects: u64) -> ExofsResult<
     save_quota_entries(quota_blob_id(owner_uid), &entries)
 }
 
-/// Vide le compteur d'usage d'un uid.
+/// Clears the usage counter of a uid.
 pub fn quota_reset_usage(owner_uid: u64) -> ExofsResult<()> {
     quota_sub_usage(owner_uid, u64::MAX, u64::MAX)
 }
@@ -333,7 +333,7 @@ pub fn sys_exofs_quota_query(
     if args_ptr == 0 {
         return EFAULT;
     }
-    // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+    // SAFETY: security invariant verified by the calling function's preconditions.
     let args = match unsafe { copy_struct_from_user::<QuotaQueryArgs>(args_ptr) } {
         Ok(a) => a,
         Err(_) => return EFAULT,
@@ -341,8 +341,8 @@ pub fn sys_exofs_quota_query(
     if args.flags & !quota_flags::VALID_MASK != 0 {
         return exofs_err_to_errno(ExofsError::InvalidArgument);
     }
-    // FIX-SEC-T0.4 : QuotaSet = admin → gate RÉEL (cap FS_ROOT ADMIN ; après le moindre
-    // privilège T1.0, seul init la détient). QuotaQuery = lecture → permissif (gaté T1).
+    // FIX-SEC-T0.4: QuotaSet = admin -> REAL gate (FS_ROOT ADMIN cap; after T1.0
+    // least privilege, only init holds it). QuotaQuery = read -> permissive (gated T1).
     let _ = cap_rights;
     if args.flags & quota_flags::SET != 0 {
         if let Err(e) = super::captable::check_root(CapabilityType::ExoFsQuotaSet) {
@@ -350,7 +350,7 @@ pub fn sys_exofs_quota_query(
         }
     }
     if args.flags & quota_flags::SET != 0 {
-        // SAFETY: invariant de sécurité vérifié par les préconditions de la fonction appelante.
+        // SAFETY: security invariant verified by the calling function's preconditions.
         let set_args = match unsafe { copy_struct_from_user::<QuotaSetArgs>(args_ptr) } {
             Ok(s) => s,
             Err(_) => return EFAULT,
@@ -449,7 +449,7 @@ mod tests {
         quota_add_usage(uid, 512, 3).ok();
         quota_sub_usage(uid, 100, 1).ok();
         let q = get_quota(uid).test_unwrap();
-        // usage peut être 0 si l'entrée n'existait pas avant
+        // usage may be 0 if the entry did not exist before
         let _ = q.used_bytes;
     }
 
@@ -480,22 +480,22 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Helpers d'inspection rapide
+// Quick inspection helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne vrai si un uid a dépassé son quota souple en octets.
+/// Returns true if a uid has exceeded its soft byte quota.
 pub fn quota_soft_exceeded_bytes(owner_uid: u64) -> ExofsResult<bool> {
     let q = get_quota(owner_uid)?;
     Ok(q.soft_bytes != QUOTA_UNLIMITED && q.used_bytes > q.soft_bytes)
 }
 
-/// Retourne vrai si un uid a dépassé son quota souple en objets.
+/// Returns true if a uid has exceeded its soft object quota.
 pub fn quota_soft_exceeded_objects(owner_uid: u64) -> ExofsResult<bool> {
     let q = get_quota(owner_uid)?;
     Ok(q.soft_objects != QUOTA_UNLIMITED && q.used_objects > q.soft_objects)
 }
 
-/// Retourne le pourcentage d'utilisation des octets (0..=100 saturé).
+/// Returns byte usage percentage (0..=100 saturated).
 pub fn quota_bytes_percent(owner_uid: u64) -> ExofsResult<u32> {
     let q = get_quota(owner_uid)?;
     if q.hard_bytes == 0 || q.hard_bytes == QUOTA_UNLIMITED {

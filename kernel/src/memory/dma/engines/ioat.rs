@@ -208,7 +208,7 @@ impl IoatEngine {
         base.add(offset).read_volatile()
     }
 
-    /// Lit un registre 16 bits.
+    /// Reads a 16-bit register.
     #[allow(dead_code)]
     unsafe fn read16(&self, offset: usize) -> u16 {
         let base = self.mmio_base.load(Ordering::Relaxed) as *const u16;

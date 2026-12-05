@@ -1,50 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0
 // ExoFS — object_meta.rs
-// Métadonnées d'objet : timestamps, mode, propriétaire, MIME type, capability.
-// Règles :
-//   ONDISK-01 : ObjectMetaDisk → #[repr(C, packed)], types plain uniquement
-//   ARITH-02  : checked_add / saturating_* pour tout calcul
-//   NO-STD-07 : pas de HashMap — BTreeMap ou tableau fixe
-//   SEC-04    : jamais de contenu secret dans dumps / Display
+// Object metadata: timestamps, mode, owner, MIME type, capability.
+// Rules:
+//   ONDISK-01 : ObjectMetaDisk → #[repr(C, packed)], plain types only
+//   ARITH-02  : checked_add / saturating_* for all arithmetic
+//   NO-STD-07 : no HashMap — BTreeMap or fixed array
+//   SEC-04    : never include secret content in dumps / Display
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use core::fmt;
 use core::mem;
 
-// ── Constantes ─────────────────────────────────────────────────────────────────
+// ── Constants ──────────────────────────────────────────────────────────────────
 
-/// Longueur maximale du champ MIME type (64 octets, UTF-8 ou ASCII, zéro-padé).
+/// Maximum length of the MIME type field (64 bytes, UTF-8 or ASCII, zero-padded).
 pub const MIME_TYPE_LEN: usize = 64;
 
-/// Longueur du hash de capability du propriétaire (Blake3 → 32 octets).
+/// Length of the owner capability hash (Blake3 → 32 bytes).
 pub const OWNER_CAP_HASH_LEN: usize = 32;
 
-/// Taille on-disk de `ObjectMetaDisk` (doit être alignée à 8 octets).
+/// On-disk size of `ObjectMetaDisk` (must be 8-byte aligned).
 pub const OBJECT_META_DISK_SIZE: usize = mem::size_of::<ObjectMetaDisk>();
 
-/// Valeur sentinelle « timestamp invalide ».
+/// Sentinel value for "invalid timestamp".
 pub const TIMESTAMP_INVALID: u64 = 0;
 
-/// Mode UNIX par défaut : rw-r--r-- (0o644).
+/// Default UNIX file mode: rw-r--r-- (0o644).
 pub const MODE_DEFAULT_FILE: u32 = 0o644;
-/// Mode UNIX par défaut répertoire : rwxr-xr-x (0o755).
+/// Default UNIX directory mode: rwxr-xr-x (0o755).
 pub const MODE_DEFAULT_DIR: u32 = 0o755;
 
-/// Nombre maximal d'attributs étendus inline.
+/// Maximum number of inline extended attributes.
 pub const XATTR_MAX_INLINE: usize = 8;
-/// Longueur maximale d'une clé xattr (octets).
+/// Maximum length of an xattr key (bytes).
 pub const XATTR_KEY_MAX_LEN: usize = 64;
-/// Longueur maximale d'une valeur xattr (octets).
+/// Maximum length of an xattr value (bytes).
 pub const XATTR_VAL_MAX_LEN: usize = 128;
 
-// ── Représentation on-disk ─────────────────────────────────────────────────────
+// ── On-disk representation ─────────────────────────────────────────────────────
 
-/// Métadonnées d'objet persistées sur disque.
+/// Object metadata persisted on disk.
 ///
-/// Règle ONDISK-01 : `#[repr(C, packed)]`, uniquement types plain (`u32`, `u64`,
-/// tableaux d'octets). Aucun pointeur, aucun `AtomicU*`.
+/// Rule ONDISK-01: `#[repr(C, packed)]`, plain types only (`u32`, `u64`,
+/// byte arrays). No pointers, no `AtomicU*`.
 ///
-/// Layout (256 octets total) :
+/// Layout (256 bytes total):
 /// ```text
 ///  0.. 3  mode           u32
 ///  4.. 7  uid            u32
@@ -57,73 +57,73 @@ pub const XATTR_VAL_MAX_LEN: usize = 128;
 /// 104..135 owner_cap_hash [u8;32]
 /// 136..139 extra_flags   u32
 /// 140..251 _pad          [u8;112]
-/// 252..255 checksum      u32  (CRC32 des 252 premiers octets)
+/// 252..255 checksum      u32  (CRC32 of the first 252 bytes)
 /// ```
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct ObjectMetaDisk {
-    /// Mode UNIX (permissions + type d'objet dans les 4 MSB).
+    /// UNIX mode (permissions + object type in the top 4 bits).
     pub mode: u32,
-    /// UID numérique du propriétaire.
+    /// Numeric UID of the owner.
     pub uid: u32,
-    /// GID numérique du groupe.
+    /// Numeric GID of the group.
     pub gid: u32,
-    /// Nombre de liens durs.
+    /// Hard link count.
     pub nlink: u32,
-    /// Timestamp dernier accès (TSC µ-secondes depuis boot).
+    /// Last access timestamp (TSC µs since boot).
     pub atime_tsc: u64,
-    /// Timestamp dernière modification du contenu.
+    /// Last content modification timestamp.
     pub mtime_tsc: u64,
-    /// Timestamp dernière modification des métadonnées.
+    /// Last metadata modification timestamp.
     pub ctime_tsc: u64,
-    /// Type MIME de l'objet (ASCII/UTF-8, zéro-padé).
+    /// Object MIME type (ASCII/UTF-8, zero-padded).
     pub mime_type: [u8; MIME_TYPE_LEN],
-    /// Hash Blake3 de la capability du propriétaire.
+    /// Blake3 hash of the owner capability.
     pub owner_cap_hash: [u8; OWNER_CAP_HASH_LEN],
-    /// Flags supplémentaires (immutable, append-only, …).
+    /// Extra flags (immutable, append-only, ...).
     pub extra_flags: u32,
-    /// Padding pour atteindre exactement 256 octets.
+    /// Padding to reach exactly 256 bytes.
     pub _pad: [u8; 112],
-    /// Checksum CRC32 des 252 octets précédents.
+    /// CRC32 checksum of the preceding 252 bytes.
     pub checksum: u32,
 }
 
-// Validation statique du layout en compile-time.
+// Compile-time static layout validation.
 const _ASSERT_META_DISK_256: () = assert!(
     mem::size_of::<ObjectMetaDisk>() == 256,
     "ObjectMetaDisk doit faire exactement 256 octets (ONDISK-01)"
 );
 
-// ── Flags supplémentaires ──────────────────────────────────────────────────────
+// ── Extra flags ────────────────────────────────────────────────────────────────
 
-/// Objet immuable (aucune écriture autorisée).
+/// Immutable object (no writes allowed).
 pub const META_FLAG_IMMUTABLE: u32 = 1 << 0;
-/// Mode append-only.
+/// Append-only mode.
 pub const META_FLAG_APPEND_ONLY: u32 = 1 << 1;
-/// Données chiffrées (hint pour le cache).
+/// Encrypted data (hint for cache).
 pub const META_FLAG_ENCRYPTED: u32 = 1 << 2;
-/// MIME type explicitement défini par l'utilisateur.
+/// MIME type explicitly set by user.
 pub const META_FLAG_MIME_EXPLICIT: u32 = 1 << 3;
-/// Attribut étendu présent.
+/// Extended attribute present.
 pub const META_FLAG_HAS_XATTR: u32 = 1 << 4;
 
-// ── Attribut étendu inline ─────────────────────────────────────────────────────
+// ── Inline extended attribute ──────────────────────────────────────────────────
 
-/// Un attribut étendu (xattr) stocké inline dans `ObjectMeta`.
+/// An extended attribute (xattr) stored inline in `ObjectMeta`.
 #[derive(Clone)]
 pub struct XAttrEntry {
-    /// Clé en UTF-8, zéro-padée à `XATTR_KEY_MAX_LEN`.
+    /// UTF-8 key, zero-padded to `XATTR_KEY_MAX_LEN`.
     pub key: [u8; XATTR_KEY_MAX_LEN],
-    /// Longueur réelle de la clé.
+    /// Actual key length.
     pub key_len: u8,
-    /// Valeur brute.
+    /// Raw value.
     pub value: [u8; XATTR_VAL_MAX_LEN],
-    /// Longueur réelle de la valeur.
+    /// Actual value length.
     pub val_len: u16,
 }
 
 impl XAttrEntry {
-    /// Crée un slot vide (sentinelle).
+    /// Creates an empty slot (sentinel).
     pub const fn empty() -> Self {
         Self {
             key: [0u8; XATTR_KEY_MAX_LEN],
@@ -133,19 +133,19 @@ impl XAttrEntry {
         }
     }
 
-    /// Retourne `true` si ce slot est libre.
+    /// Returns `true` if this slot is free.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.key_len == 0
     }
 
-    /// Tranche de la clé (sans padding nul).
+    /// Key slice (without zero padding).
     #[inline]
     pub fn key_slice(&self) -> &[u8] {
         &self.key[..self.key_len as usize]
     }
 
-    /// Tranche de la valeur (sans padding nul).
+    /// Value slice (without zero padding).
     #[inline]
     pub fn value_slice(&self) -> &[u8] {
         &self.value[..self.val_len as usize]
@@ -163,52 +163,52 @@ impl fmt::Debug for XAttrEntry {
     }
 }
 
-// ── ObjectMeta in-memory ───────────────────────────────────────────────────────
+// ── In-memory ObjectMeta ───────────────────────────────────────────────────────
 
-/// Métadonnées d'un objet ExoFS en mémoire.
+/// In-memory metadata of an ExoFS object.
 ///
-/// Contient l'ensemble complet des métadonnées permanentes :
-/// permissions UNIX, timestamps (TSC µs), MIME type, hash de capability du
-/// propriétaire, et jusqu'à `XATTR_MAX_INLINE` attributs étendus inline.
+/// Holds the full set of persistent metadata:
+/// UNIX permissions, timestamps (TSC µs), MIME type, owner capability hash,
+/// and up to `XATTR_MAX_INLINE` inline extended attributes.
 #[derive(Clone)]
 pub struct ObjectMeta {
-    /// Mode UNIX (permissions, type dans les 4 MSB).
+    /// UNIX mode (permissions, type in top 4 bits).
     pub mode: u32,
-    /// UID numérique.
+    /// Numeric UID.
     pub uid: u32,
-    /// GID numérique.
+    /// Numeric GID.
     pub gid: u32,
-    /// Nombre de liens durs.
+    /// Hard link count.
     pub nlink: u32,
-    /// Timestamp dernier accès (TSC µs).
+    /// Last access timestamp (TSC µs).
     pub atime_tsc: u64,
-    /// Timestamp dernière modification du contenu (TSC µs).
+    /// Last content modification timestamp (TSC µs).
     pub mtime_tsc: u64,
-    /// Timestamp dernière modification des métadonnées (TSC µs).
+    /// Last metadata modification timestamp (TSC µs).
     pub ctime_tsc: u64,
-    /// MIME type (ASCII/UTF-8, `\0`-terminé dans le tableau).
+    /// MIME type (ASCII/UTF-8, `\0`-terminated in the array).
     pub mime_type: [u8; MIME_TYPE_LEN],
-    /// Longueur réelle du MIME type (0 = non défini).
+    /// Actual length of MIME type (0 = unset).
     pub mime_len: usize,
-    /// Hash Blake3 de la capability du propriétaire.
+    /// Blake3 hash of the owner capability.
     pub owner_cap_hash: [u8; OWNER_CAP_HASH_LEN],
-    /// Flags supplementaires (META_FLAG_*).
+    /// Extra flags (META_FLAG_*).
     pub extra_flags: u32,
-    /// Tableau d'attributs étendus inline (slots libres = is_empty()).
+    /// Inline extended attributes array (free slots = is_empty()).
     pub xattrs: [XAttrEntry; XATTR_MAX_INLINE],
-    /// Nombre d'attributs étendus actuellement utilisés.
+    /// Number of extended attributes currently in use.
     pub xattr_count: usize,
 }
 
 impl ObjectMeta {
-    // ── Constructeurs ────────────────────────────────────────────────────────
+    // ── Constructors ─────────────────────────────────────────────────────────
 
-    /// Crée des métadonnées avec les valeurs par défaut pour un fichier ordinaire.
+    /// Creates metadata with default values for a regular file.
     ///
     /// # Arguments
-    /// * `uid`     — UID du créateur.
-    /// * `gid`     — GID du créateur.
-    /// * `now_tsc` — horodatage TSC courant (µs depuis boot).
+    /// * `uid`     — creator UID.
+    /// * `gid`     — creator GID.
+    /// * `now_tsc` — current TSC timestamp (µs since boot).
     pub fn new_file(uid: u32, gid: u32, now_tsc: u64) -> Self {
         Self {
             mode: MODE_DEFAULT_FILE,
@@ -227,9 +227,9 @@ impl ObjectMeta {
         }
     }
 
-    /// Crée des métadonnées avec les valeurs par défaut pour un répertoire.
+    /// Creates metadata with default values for a directory.
     ///
-    /// `nlink` vaut 2 (`.` et parent).
+    /// `nlink` is 2 (`.` and parent).
     pub fn new_dir(uid: u32, gid: u32, now_tsc: u64) -> Self {
         let mut m = Self::new_file(uid, gid, now_tsc);
         m.mode = MODE_DEFAULT_DIR;
@@ -237,9 +237,9 @@ impl ObjectMeta {
         m
     }
 
-    /// Reconstruit depuis la représentation disque après vérification CRC32.
+    /// Reconstructs from the on-disk representation after CRC32 verification.
     ///
-    /// Retourne `ExofsError::Corrupt` si le checksum ne correspond pas.
+    /// Returns `ExofsError::Corrupt` if the checksum does not match.
     pub fn from_disk(d: &ObjectMetaDisk) -> ExofsResult<Self> {
         let stored = d.checksum;
         let computed = crc32_of_meta(d);
@@ -269,9 +269,9 @@ impl ObjectMeta {
         })
     }
 
-    // ── Sérialisation ─────────────────────────────────────────────────────────
+    // ── Serialization ─────────────────────────────────────────────────────────
 
-    /// Sérialise vers la représentation disque avec checksum CRC32 calculé.
+    /// Serializes to the on-disk representation with computed CRC32 checksum.
     pub fn to_disk(&self) -> ObjectMetaDisk {
         let mut d = ObjectMetaDisk {
             mode: self.mode,
@@ -293,7 +293,7 @@ impl ObjectMeta {
 
     // ── Timestamps ────────────────────────────────────────────────────────────
 
-    /// Met à jour `atime_tsc` si `new_tsc > atime_tsc` (pas de régression).
+    /// Updates `atime_tsc` if `new_tsc > atime_tsc` (no regression).
     #[inline]
     pub fn update_atime(&mut self, new_tsc: u64) {
         if new_tsc > self.atime_tsc {
@@ -301,7 +301,7 @@ impl ObjectMeta {
         }
     }
 
-    /// Met à jour `mtime_tsc` et `ctime_tsc`.
+    /// Updates `mtime_tsc` and `ctime_tsc`.
     #[inline]
     pub fn update_mtime(&mut self, new_tsc: u64) {
         if new_tsc > self.mtime_tsc {
@@ -312,7 +312,7 @@ impl ObjectMeta {
         }
     }
 
-    /// Met à jour `ctime_tsc` seul (changement de métadonnées sans contenu).
+    /// Updates `ctime_tsc` only (metadata change without content change).
     #[inline]
     pub fn update_ctime(&mut self, new_tsc: u64) {
         if new_tsc > self.ctime_tsc {
@@ -322,15 +322,15 @@ impl ObjectMeta {
 
     // ── MIME type ─────────────────────────────────────────────────────────────
 
-    /// Retourne le MIME type sous forme de `&str` UTF-8 (sans terminateur nul).
-    /// Retourne `"application/octet-stream"` si non défini ou non-UTF-8.
+    /// Returns the MIME type as a UTF-8 `&str` (without null terminator).
+    /// Returns `"application/octet-stream"` if unset or invalid UTF-8.
     #[inline]
     pub fn mime_as_str(&self) -> &str {
         let slice = &self.mime_type[..self.mime_len];
         core::str::from_utf8(slice).unwrap_or("application/octet-stream")
     }
 
-    /// Définit le MIME type depuis un slice d'octets (tronqué à 64 octets).
+    /// Sets the MIME type from a byte slice (truncated to 64 bytes).
     pub fn set_mime(&mut self, src: &[u8]) -> ExofsResult<()> {
         if src.is_empty() {
             self.mime_type = [0u8; MIME_TYPE_LEN];
@@ -348,21 +348,21 @@ impl ObjectMeta {
         Ok(())
     }
 
-    /// Retourne `true` si le MIME type a été défini explicitement.
+    /// Returns `true` if the MIME type has been explicitly set.
     #[inline]
     pub fn has_mime(&self) -> bool {
         self.mime_len > 0
     }
 
-    // ── Capability propriétaire ───────────────────────────────────────────────
+    // ── Owner capability ──────────────────────────────────────────────────────
 
-    /// Enregistre le hash Blake3 de la capability du propriétaire.
+    /// Records the Blake3 hash of the owner capability.
     #[inline]
     pub fn set_owner_cap_hash(&mut self, hash: [u8; OWNER_CAP_HASH_LEN]) {
         self.owner_cap_hash = hash;
     }
 
-    /// Retourne le hash de capability du propriétaire.
+    /// Returns the owner capability hash.
     #[inline]
     pub fn owner_cap_hash(&self) -> &[u8; OWNER_CAP_HASH_LEN] {
         &self.owner_cap_hash
@@ -370,20 +370,20 @@ impl ObjectMeta {
 
     // ── Permissions ───────────────────────────────────────────────────────────
 
-    /// Retourne les 12 bits de permission UNIX.
+    /// Returns the 12 UNIX permission bits.
     #[inline]
     pub fn permissions(&self) -> u32 {
         self.mode & 0o7777
     }
 
-    /// Rechange les permissions (chmod). Met à jour ctime.
+    /// Changes permissions (chmod). Updates ctime.
     #[inline]
     pub fn chmod(&mut self, new_perms: u32, now_tsc: u64) {
         self.mode = (self.mode & !0o7777) | (new_perms & 0o7777);
         self.update_ctime(now_tsc);
     }
 
-    /// Change le propriétaire/groupe. Met à jour ctime.
+    /// Changes owner/group. Updates ctime.
     pub fn chown(&mut self, new_uid: Option<u32>, new_gid: Option<u32>, now_tsc: u64) {
         if let Some(u) = new_uid {
             self.uid = u;
@@ -394,16 +394,16 @@ impl ObjectMeta {
         self.update_ctime(now_tsc);
     }
 
-    // ── Liens durs ────────────────────────────────────────────────────────────
+    // ── Hard links ────────────────────────────────────────────────────────────
 
-    /// Incrémente `nlink` avec protection overflow (ARITH-02).
+    /// Increments `nlink` with overflow protection (ARITH-02).
     pub fn inc_nlink(&mut self, now_tsc: u64) -> ExofsResult<()> {
         self.nlink = self.nlink.checked_add(1).ok_or(ExofsError::Overflow)?;
         self.update_ctime(now_tsc);
         Ok(())
     }
 
-    /// Décrémente `nlink`. Retourne `Err` si déjà à 0.
+    /// Decrements `nlink`. Returns `Err` if already 0.
     pub fn dec_nlink(&mut self, now_tsc: u64) -> ExofsResult<()> {
         self.nlink = self.nlink.checked_sub(1).ok_or(ExofsError::Underflow)?;
         self.update_ctime(now_tsc);
@@ -412,19 +412,19 @@ impl ObjectMeta {
 
     // ── Flags ─────────────────────────────────────────────────────────────────
 
-    /// Retourne `true` si le flag `META_FLAG_IMMUTABLE` est positionné.
+    /// Returns `true` if `META_FLAG_IMMUTABLE` is set.
     #[inline]
     pub fn is_immutable(&self) -> bool {
         self.extra_flags & META_FLAG_IMMUTABLE != 0
     }
 
-    /// Retourne `true` si le mode append-only est actif.
+    /// Returns `true` if append-only mode is active.
     #[inline]
     pub fn is_append_only(&self) -> bool {
         self.extra_flags & META_FLAG_APPEND_ONLY != 0
     }
 
-    /// Positionne ou efface le flag immutable.
+    /// Sets or clears the immutable flag.
     #[inline]
     pub fn set_immutable(&mut self, v: bool, now_tsc: u64) {
         if v {
@@ -435,7 +435,7 @@ impl ObjectMeta {
         self.update_ctime(now_tsc);
     }
 
-    /// Positionne ou efface le flag append-only.
+    /// Sets or clears the append-only flag.
     #[inline]
     pub fn set_append_only(&mut self, v: bool, now_tsc: u64) {
         if v {
@@ -446,9 +446,9 @@ impl ObjectMeta {
         self.update_ctime(now_tsc);
     }
 
-    // ── Attributs étendus inline ──────────────────────────────────────────────
+    // ── Inline extended attributes ────────────────────────────────────────────
 
-    /// Retourne la valeur d'un xattr par clé, ou `None` s'il n'existe pas.
+    /// Returns an xattr value by key, or `None` if it does not exist.
     pub fn xattr_get<'a>(&'a self, key: &[u8]) -> Option<&'a [u8]> {
         for entry in &self.xattrs {
             if !entry.is_empty() && entry.key_slice() == key {
@@ -458,10 +458,10 @@ impl ObjectMeta {
         None
     }
 
-    /// Insère ou met à jour un xattr inline.
+    /// Inserts or updates an inline xattr.
     ///
-    /// Retourne `ExofsError::NoSpace` si la table inline est pleine et que la clé
-    /// n'est pas déjà présente.
+    /// Returns `ExofsError::NoSpace` if the inline table is full and the key
+    /// is not already present.
     pub fn xattr_set(&mut self, key: &[u8], value: &[u8], now_tsc: u64) -> ExofsResult<()> {
         if key.is_empty() || key.len() > XATTR_KEY_MAX_LEN {
             return Err(ExofsError::InvalidArgument);
@@ -469,7 +469,7 @@ impl ObjectMeta {
         if value.len() > XATTR_VAL_MAX_LEN {
             return Err(ExofsError::InvalidArgument);
         }
-        // Mise à jour si la clé existe déjà.
+        // Update if the key already exists.
         for entry in self.xattrs.iter_mut() {
             if !entry.is_empty() && entry.key_slice() == key {
                 entry.value = [0u8; XATTR_VAL_MAX_LEN];
@@ -479,7 +479,7 @@ impl ObjectMeta {
                 return Ok(());
             }
         }
-        // Nouveau slot.
+        // New slot.
         if self.xattr_count >= XATTR_MAX_INLINE {
             return Err(ExofsError::NoSpace);
         }
@@ -500,9 +500,9 @@ impl ObjectMeta {
         Err(ExofsError::NoSpace)
     }
 
-    /// Supprime un xattr par clé.
+    /// Removes an xattr by key.
     ///
-    /// Retourne `ExofsError::NotFound` si la clé n'existe pas.
+    /// Returns `ExofsError::NotFound` if the key does not exist.
     pub fn xattr_remove(&mut self, key: &[u8], now_tsc: u64) -> ExofsResult<()> {
         for entry in self.xattrs.iter_mut() {
             if !entry.is_empty() && entry.key_slice() == key {
@@ -518,7 +518,7 @@ impl ObjectMeta {
         Err(ExofsError::NotFound)
     }
 
-    /// Itère sur toutes les clés xattr inline non vides.
+    /// Iterates over all non-empty inline xattr keys.
     pub fn xattr_list(&self) -> impl Iterator<Item = &[u8]> {
         self.xattrs
             .iter()
@@ -528,7 +528,7 @@ impl ObjectMeta {
 
     // ── Validation ────────────────────────────────────────────────────────────
 
-    /// Valide la cohérence interne des métadonnées.
+    /// Validates the internal consistency of metadata.
     pub fn validate(&self) -> ExofsResult<()> {
         if self.nlink == 0 {
             return Err(ExofsError::Corrupt);
@@ -548,11 +548,11 @@ impl ObjectMeta {
         Ok(())
     }
 
-    // ── Constantes de mode (compatibilité) ─────────────────────────────────
+    // ── Mode constants (compatibility) ────────────────────────────────────────
 
-    /// Mode POSIX régulier (fichier) — rw-r--r--.
+    /// Regular POSIX mode (file) — rw-r--r--.
     pub const MODE_FILE: u32 = MODE_DEFAULT_FILE;
-    /// Mode POSIX répertoire — rwxr-xr-x.
+    /// Directory POSIX mode — rwxr-xr-x.
     pub const MODE_DIR: u32 = MODE_DEFAULT_DIR;
 }
 
@@ -585,22 +585,22 @@ impl fmt::Debug for ObjectMeta {
 
 // ── ObjectMetaStats ────────────────────────────────────────────────────────────
 
-/// Statistiques aggrégées sur les opérations de métadonnées.
+/// Aggregated statistics for metadata operations.
 #[derive(Default, Debug)]
 pub struct ObjectMetaStats {
-    /// Nombre de serialisations vers disque.
+    /// Number of serializations to disk.
     pub to_disk_count: u64,
-    /// Nombre de déserialisations depuis disque.
+    /// Number of deserializations from disk.
     pub from_disk_count: u64,
-    /// Nombre d'échecs de checksum CRC32.
+    /// Number of CRC32 checksum failures.
     pub checksum_errors: u64,
-    /// Nombre de mises à jour de permissions.
+    /// Number of permission updates.
     pub chmod_count: u64,
-    /// Nombre de changements de propriétaire.
+    /// Number of ownership changes.
     pub chown_count: u64,
-    /// Nombre d'opérations xattr set.
+    /// Number of xattr set operations.
     pub xattr_set_count: u64,
-    /// Nombre d'opérations xattr remove.
+    /// Number of xattr remove operations.
     pub xattr_rm_count: u64,
 }
 
@@ -635,19 +635,19 @@ impl fmt::Display for ObjectMetaStats {
     }
 }
 
-// ── CRC32 interne ──────────────────────────────────────────────────────────────
-// CRC-32/ISO-HDLC (polynôme 0xEDB88320), sans table statique BSS.
+// ── Internal CRC32 ─────────────────────────────────────────────────────────────
+// CRC-32/ISO-HDLC (polynomial 0xEDB88320), without static BSS table.
 
-/// Calcule le CRC32 des 252 premiers octets d'un `ObjectMetaDisk`
-/// (tout sauf le champ `checksum` en queue de 4 octets).
+/// Computes the CRC32 of the first 252 bytes of an `ObjectMetaDisk`
+/// (everything except the trailing 4-byte `checksum` field).
 fn crc32_of_meta(d: &ObjectMetaDisk) -> u32 {
     let bytes: &[u8; 256] =
-        // SAFETY: pointeur calculé depuis une slice dont la longueur a été vérifiée.
+        // SAFETY: pointer derived from a slice whose length was verified.
         unsafe { &*(d as *const ObjectMetaDisk as *const [u8; 256]) };
     crc32_compute(&bytes[..252])
 }
 
-/// Calcul CRC32/ISO-HDLC pur Rust, sans table BSS.
+/// Pure Rust CRC32/ISO-HDLC computation, without BSS table.
 pub fn crc32_compute(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {

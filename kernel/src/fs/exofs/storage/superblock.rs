@@ -1,12 +1,12 @@
-//! superblock.rs — Superblock ExoFS : structure disque + gestion en mémoire
+//! superblock.rs — ExoFS Superblock: on-disk structure + in-memory management
 //!
-//! Règles spec :
-//!   ONDISK-03 : AtomicXxx INTERDIT dans les structs #[repr(C)]
-//!   HDR-03    : vérification magic + checksum AVANT tout accès aux champs
-//!   BACKUP-01 : 3 miroirs écrits à chaque commit
-//!   BACKUP-02 : recover sélectionne le miroir avec epoch_current le plus élevé
-//!   WRITE-02  : vérification bytes_written après chaque écriture disque
-//!   ARITH-02  : checked_add avant tout calcul d'offset
+//! Spec rules:
+//!   ONDISK-03 : AtomicXxx FORBIDDEN in #[repr(C)] structs
+//!   HDR-03    : verify magic + checksum BEFORE accessing any fields
+//!   BACKUP-01 : 3 mirrors written on every commit
+//!   BACKUP-02 : recovery selects the mirror with the highest epoch_current
+//!   WRITE-02  : verify bytes_written after each disk write
+//!   ARITH-02  : checked_add before any offset calculation
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -20,125 +20,125 @@ use crate::scheduler::sync::spinlock::SpinLock;
 use core::fmt;
 
 // ─────────────────────────────────────────────────────────────
-// Constantes
+// Constants
 // ─────────────────────────────────────────────────────────────
 
-/// Magic ExoFS : "EXOF"
+/// ExoFS Magic: "EXOF"
 pub const EXOFS_MAGIC: u32 = 0x4558_4F46;
 
-/// Version majeure du format
+/// Format major version
 pub const FORMAT_VERSION_MAJOR: u16 = 1;
 
-/// Version mineure du format
+/// Format minor version
 pub const FORMAT_VERSION_MINOR: u16 = 0;
 
-/// Taille de la structure superblock sur disque : 512 octets (1/8 de BLOCK_SIZE).
+/// Size of the on-disk superblock structure: 512 bytes (1/8 of BLOCK_SIZE).
 pub const SUPERBLOCK_DISK_SIZE: usize = 512;
 
-/// Nombre de miroirs du superblock (BACKUP-01)
+/// Number of superblock mirrors (BACKUP-01)
 pub const SB_MIRROR_COUNT: usize = 3;
 
-/// Offset du miroir primaire (bloc 0)
+/// Primary mirror offset (block 0)
 pub const SB_PRIMARY_OFFSET: u64 = 0;
 
-/// Offset du miroir secondaire (bloc 3 = 12 KB)
+/// Secondary mirror offset (block 3 = 12 KB)
 pub const SB_SECONDARY_OFFSET: u64 = 3 * BLOCK_SIZE as u64;
 
-/// Offset du miroir tertiaire (fin de disque - 4 KB)
-pub const SB_TERTIARY_RELATIVE: u64 = BLOCK_SIZE as u64; // relatif à la fin
+/// Tertiary mirror offset (disk end - 4 KB)
+pub const SB_TERTIARY_RELATIVE: u64 = BLOCK_SIZE as u64; // relative to end
 
-/// Taille minimale de disque supportée (16 MiB)
+/// Minimum supported disk size (16 MiB)
 pub const MIN_DISK_SIZE: u64 = 16 * 1024 * 1024;
 
-/// Taille maximale de nom de volume
+/// Maximum volume name length
 pub const VOLUME_NAME_LEN: usize = 64;
 
 // ─────────────────────────────────────────────────────────────
-// Flags de compatibilité
+// Compatibility flags
 // ─────────────────────────────────────────────────────────────
 
-/// Flags incompatibles (empêchent le montage si non supportés).
-/// RÈGLE FS-10 (V-31) : EXO_BLAKE3 | EXO_DELAYED | EXO_REFLINK obligatoires.
+/// Incompatible flags (prevent mounting if unsupported).
+/// RULE FS-10 (V-31): EXO_BLAKE3 | EXO_DELAYED | EXO_REFLINK mandatory.
 pub mod incompat_flags {
-    /// Compression activée sur le volume.
+    /// Compression enabled on the volume.
     pub const COMPRESSION: u64 = 1 << 0;
-    /// Déduplication activée sur le volume.
+    /// Deduplication enabled on the volume.
     pub const DEDUP: u64 = 1 << 1;
-    /// Chiffrement activé sur le volume.
+    /// Encryption enabled on the volume.
     pub const ENCRYPTION: u64 = 1 << 2;
-    /// RÈGLE FS-10 : checksums Blake3 sur toutes les écritures ExoFS.
+    /// RULE FS-10: Blake3 checksums on all ExoFS writes.
     pub const EXO_BLAKE3: u64 = 1 << 3;
-    /// RÈGLE FS-10 : allocation différée (blocs alloués au writeback, jamais au write).
+    /// RULE FS-10: delayed allocation (blocks allocated at writeback, never at write).
     pub const EXO_DELAYED: u64 = 1 << 4;
-    /// RÈGLE FS-10 : reflink (copy-on-write partagé de blocs).
+    /// RULE FS-10: reflink (shared copy-on-write of blocks).
     pub const EXO_REFLINK: u64 = 1 << 5;
-    /// Combinaison obligatoire pour tout nouveau volume ExoFS (FS-10).
+    /// Mandatory combination for any new ExoFS volume (FS-10).
     pub const REQUIRED: u64 = EXO_BLAKE3 | EXO_DELAYED | EXO_REFLINK;
 }
 
-/// Flags compatibles (montage R/O autorisé si non supportés)
+/// Compatible flags (R/O mount allowed if unsupported)
 pub mod compat_flags {
     pub const SNAPSHOTS: u64 = 1 << 0;
 }
 
 // ─────────────────────────────────────────────────────────────
-// Structure disque (repr(C) — pas d'AtomicXxx — ONDISK-03)
+// On-disk structure (repr(C) — no AtomicXxx — ONDISK-03)
 // ─────────────────────────────────────────────────────────────
 
-/// Superblock ExoFS tel qu'écrit sur disque.
+/// ExoFS superblock as written on disk.
 ///
-/// Précisément SUPERBLOCK_DISK_SIZE octets (512B), aligné à BLOCK_SIZE.
-/// Aucun AtomicXxx — ONDISK-03.
+/// Precisely SUPERBLOCK_DISK_SIZE bytes (512B), aligned to BLOCK_SIZE.
+/// No AtomicXxx — ONDISK-03.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ExoSuperblockDisk {
-    /// Magic "EXOF" — vérifié EN PREMIER (HDR-03)
+    /// Magic "EXOF" — verified FIRST (HDR-03)
     pub magic: u32,
-    /// Version majeure du format
+    /// Format major version
     pub version_major: u16,
-    /// Version mineure du format
+    /// Format minor version
     pub version_minor: u16,
-    /// Flags incompatibles
+    /// Incompatible flags
     pub incompat_flags: u64,
-    /// Flags compatibles
+    /// Compatible flags
     pub compat_flags: u64,
-    /// Taille totale du disque en octets
+    /// Total disk size in bytes
     pub disk_size_bytes: u64,
-    /// Offset de début du heap
+    /// Heap start offset
     pub heap_start: u64,
-    /// Offset de fin du heap
+    /// Heap end offset
     pub heap_end: u64,
-    /// Offset miroir secondaire
+    /// Secondary mirror offset
     pub secondary_sb_offset: u64,
-    /// Offset miroir tertiaire
+    /// Tertiary mirror offset
     pub tertiary_sb_offset: u64,
-    /// Timestamp de création (secondes epoch Unix)
+    /// Creation timestamp (Unix epoch seconds)
     pub created_at: u64,
-    /// UUID du volume (16 octets)
+    /// Volume UUID (16 bytes)
     pub uuid: [u8; 16],
-    /// Nom du volume (UTF-8 null-padded)
+    /// Volume name (UTF-8 null-padded)
     pub volume_name: [u8; VOLUME_NAME_LEN],
-    /// Taille de bloc
+    /// Block size
     pub block_size: u32,
-    /// Index de miroir courant (0–2) — utilisé pour la rotation
+    /// Current mirror index (0-2) — used for rotation
     pub mirror_index: u8,
     /// _padding
     pub _pad0: [u8; 3],
-    /// Nombre d'objets au moment du dernier commit
+    /// Object count at last commit
     pub object_count: u64,
-    /// Nombre de blobs physiques
+    /// Physical blob count
     pub blob_count: u64,
-    /// Octets libres approximatifs
+    /// Approximate free bytes
     pub free_bytes: u64,
-    /// Époque courante (incrémentée à chaque commit)
+    /// Current epoch (incremented on each commit)
     pub epoch_current: u64,
-    /// Époque du dernier fsck
+    /// Epoch of the last fsck
     pub last_fsck_epoch: u64,
-    /// Timestamp du dernier commit
+    /// Timestamp of the last commit
     pub last_commit_time: u64,
-    /// _padding pour atteindre 480 octets avant checksum
+    /// _padding to reach 480 bytes before checksum
     pub _pad1: [u8; 272],
-    /// Checksum Blake3 sur les 480 premiers octets
+    /// Blake3 checksum over the first 480 bytes
     pub checksum: [u8; 32],
 }
 
@@ -148,12 +148,12 @@ const _: () = assert!(
 );
 
 impl ExoSuperblockDisk {
-    /// Calcule le checksum Blake3 sur les SUPERBLOCK_DISK_SIZE - 32 premiers octets
+    /// Computes the Blake3 checksum over the first SUPERBLOCK_DISK_SIZE - 32 bytes
     pub fn compute_checksum(&self) -> [u8; 32] {
         let body_len = SUPERBLOCK_DISK_SIZE - 32;
         let mut body = [0u8; SUPERBLOCK_DISK_SIZE - 32];
-        // SAFETY: ExoSuperblockDisk est #[repr(C)] et la taille est vérifiée
-        // par const assert; on copie uniquement le préfixe sans le checksum.
+        // SAFETY: ExoSuperblockDisk is #[repr(C)] and size is verified
+        // by const assert; we only copy the prefix without the checksum.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self as *const Self as *const u8,
@@ -164,7 +164,7 @@ impl ExoSuperblockDisk {
         blake3_hash(&body)
     }
 
-    /// HDR-03 : Vérifie magic EN PREMIER, puis le checksum
+    /// HDR-03: Verifies magic FIRST, then the checksum
     pub fn verify(&self) -> ExofsResult<()> {
         if self.magic != EXOFS_MAGIC {
             return Err(ExofsError::BadMagic);
@@ -189,20 +189,20 @@ impl ExoSuperblockDisk {
         Ok(())
     }
 
-    /// Finalise le superblock : calcule et injecte le checksum
+    /// Finalizes the superblock: computes and injects the checksum
     pub fn finalize(&mut self) {
         self.checksum = self.compute_checksum();
     }
 
-    /// FIX-F1 : vrai si le volume est chiffré (flag incompat ENCRYPTION).
+    /// FIX-F1: true if the volume is encrypted (incompat flag ENCRYPTION).
     #[inline]
     pub fn is_encrypted(&self) -> bool {
         self.incompat_flags & incompat_flags::ENCRYPTION != 0
     }
 
-    /// FIX-F1 : stocke la clé de volume **wrappée** dans la zone réservée `_pad1`
-    /// (incluse dans le checksum) et active le flag ENCRYPTION. Appelé par mkfs.
-    /// `finalize()` doit être rappelé ensuite pour recalculer le checksum.
+    /// FIX-F1: stores the **wrapped** volume key in the reserved `_pad1` area
+    /// (included in the checksum) and enables the ENCRYPTION flag. Called by mkfs.
+    /// `finalize()` must be called afterwards to recompute the checksum.
     pub fn set_wrapped_volume_key(
         &mut self,
         wrapped: &[u8; crate::fs::exofs::crypto::at_rest::WRAPPED_VK_LEN],
@@ -211,7 +211,7 @@ impl ExoSuperblockDisk {
         self.incompat_flags |= incompat_flags::ENCRYPTION;
     }
 
-    /// FIX-F1 : lit la clé de volume wrappée si le volume est chiffré.
+    /// FIX-F1: reads the wrapped volume key if the volume is encrypted.
     pub fn wrapped_volume_key(
         &self,
     ) -> Option<[u8; crate::fs::exofs::crypto::at_rest::WRAPPED_VK_LEN]> {
@@ -224,7 +224,7 @@ impl ExoSuperblockDisk {
         Some(out)
     }
 
-    /// Crée un superblock initialisé pour un nouveau volume
+    /// Creates an initialized superblock for a new volume
     pub fn new_volume(
         disk_size_bytes: u64,
         volume_name: &[u8],
@@ -243,7 +243,7 @@ impl ExoSuperblockDisk {
             magic: EXOFS_MAGIC,
             version_major: FORMAT_VERSION_MAJOR,
             version_minor: FORMAT_VERSION_MINOR,
-            incompat_flags: incompat_flags::REQUIRED, // FS-10: EXO_BLAKE3|EXO_DELAYED|EXO_REFLINK obligatoires
+            incompat_flags: incompat_flags::REQUIRED, // FS-10: EXO_BLAKE3|EXO_DELAYED|EXO_REFLINK mandatory
             compat_flags: 0,
             disk_size_bytes,
             heap_start: HEAP_START_OFFSET as u64,
@@ -270,11 +270,11 @@ impl ExoSuperblockDisk {
         sb
     }
 
-    /// Retourne les octets bruts
+    /// Returns the raw bytes
     pub fn as_bytes(&self) -> [u8; SUPERBLOCK_DISK_SIZE] {
         let mut out = [0u8; SUPERBLOCK_DISK_SIZE];
-        // SAFETY: ExoSuperblockDisk est #[repr(C)] et `out` a exactement la
-        // taille vérifiée par const assert.
+        // SAFETY: ExoSuperblockDisk is #[repr(C)] and `out` has the exact
+        // size verified by const assert.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self as *const Self as *const u8,
@@ -285,12 +285,12 @@ impl ExoSuperblockDisk {
         out
     }
 
-    /// Parse depuis un tampon
+    /// Parses from a buffer
     pub fn from_bytes(buf: &[u8]) -> ExofsResult<ExoSuperblockDisk> {
         if buf.len() < SUPERBLOCK_DISK_SIZE {
             return Err(ExofsError::InvalidSize);
         }
-        // SAFETY: taille vérifiée, repr(C)
+        // SAFETY: size verified, repr(C)
         let sb: ExoSuperblockDisk =
             unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const ExoSuperblockDisk) };
         Ok(sb)
@@ -298,10 +298,10 @@ impl ExoSuperblockDisk {
 }
 
 // ─────────────────────────────────────────────────────────────
-// SuperblockManager — gestion en mémoire avec miroirs
+// SuperblockManager — in-memory management with mirrors
 // ─────────────────────────────────────────────────────────────
 
-/// Index d'un miroir superblock
+/// Index of a superblock mirror
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorSlot {
     Primary = 0,
@@ -320,7 +320,7 @@ impl MirrorSlot {
     }
 }
 
-/// État du SuperblockManager
+/// State of the SuperblockManager
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SbManagerState {
     Uninitialized,
@@ -329,23 +329,23 @@ pub enum SbManagerState {
     Shutdown,
 }
 
-/// Version en mémoire du superblock (avec AtomicXxx pour les compteurs live)
+/// In-memory version of the superblock (with AtomicXxx for live counters)
 pub struct SuperblockInMemory {
-    /// Copie de la structure disque (protégée par SpinLock)
+    /// Copy of the on-disk structure (protected by SpinLock)
     pub disk_copy: SpinLock<ExoSuperblockDisk>,
-    /// Époque courante (compteur live — AtomicU64 OK en RAM)
+    /// Current epoch (live counter — AtomicU64 OK in RAM)
     pub epoch: AtomicU64,
-    /// Nombre d'objets (live)
+    /// Object count (live)
     pub live_object_count: AtomicU64,
-    /// Nombre de blobs (live)
+    /// Blob count (live)
     pub live_blob_count: AtomicU64,
-    /// Octets libres (live)
+    /// Free bytes (live)
     pub live_free_bytes: AtomicU64,
-    /// Dirty flag (commit nécessaire)
+    /// Dirty flag (commit needed)
     pub dirty: AtomicBool,
-    /// État du manager
+    /// Manager state
     pub state: SpinLock<SbManagerState>,
-    /// Offsets des 3 miroirs sur disque
+    /// Offsets of the 3 mirrors on disk
     pub mirror_offsets: [DiskOffset; SB_MIRROR_COUNT],
 }
 
@@ -369,17 +369,17 @@ impl SuperblockInMemory {
     }
 }
 
-/// Gestionnaire du superblock
+/// Superblock manager
 pub struct SuperblockManager {
     inner: SuperblockInMemory,
-    /// Compteurs de commits
+    /// Commit counters
     pub total_commits: AtomicU64,
     pub failed_commits: AtomicU64,
     pub recovery_reads: AtomicU64,
 }
 
 impl SuperblockManager {
-    /// Retourne la taille du disque gérée par ce manager (octets).
+    /// Returns the disk size managed by this manager (bytes).
     pub fn disk_size(&self) -> u64 {
         let disk = self.inner.disk_copy.lock();
         disk.disk_size_bytes
@@ -393,18 +393,18 @@ impl fmt::Debug for SuperblockManager {
 }
 
 impl SuperblockManager {
-    // ── Initialisation ────────────────────────────────────────────────
+    // ── Initialization ────────────────────────────────────────────────
 
-    /// Monte un volume existant : lit et vérifie les 3 miroirs, récupère le meilleur.
+    /// Mounts an existing volume: reads and verifies the 3 mirrors, recovers the best one.
     ///
-    /// BACKUP-02 : sélection du miroir avec epoch_current le plus élevé.
+    /// BACKUP-02: selects the mirror with the highest epoch_current.
     pub fn mount<ReadFn>(disk_size: u64, read_fn: ReadFn) -> ExofsResult<Self>
     where
         ReadFn: Fn(DiskOffset, usize) -> ExofsResult<Vec<u8>>,
     {
-        // RÈGLE FS-MOUNT-01 : refuser le montage sur un disque trop petit.
-        // Un disque < MIN_DISK_SIZE ne peut pas contenir les miroirs superblock
-        // + le heap minimum → comportement indéfini sans ce guard.
+        // RULE FS-MOUNT-01: refuse to mount on a disk that is too small.
+        // A disk < MIN_DISK_SIZE cannot hold the superblock mirrors
+        // + the minimum heap -> undefined behavior without this guard.
         if disk_size < MIN_DISK_SIZE {
             return Err(ExofsError::DiskTooSmall {
                 actual: disk_size,
@@ -424,9 +424,9 @@ impl SuperblockManager {
         Ok(mgr)
     }
 
-    /// Formate un nouveau volume et écrit les 3 miroirs initiaux.
+    /// Formats a new volume and writes the 3 initial mirrors.
     ///
-    /// BACKUP-01 : écriture sur les 3 miroirs dès le formatage.
+    /// BACKUP-01: writes to all 3 mirrors at format time.
     pub fn format<WriteFn>(
         disk_size: u64,
         volume_name: &[u8],
@@ -462,15 +462,15 @@ impl SuperblockManager {
 
     // ── Commit ────────────────────────────────────────────────────────
 
-    /// Commit le superblock sur les 3 miroirs (BACKUP-01).
+    /// Commits the superblock to all 3 mirrors (BACKUP-01).
     ///
-    /// Incrémente epoch_current avant chaque commit.
-    /// WRITE-02 : vérifie bytes_written pour chaque miroir.
+    /// Increments epoch_current before each commit.
+    /// WRITE-02: verifies bytes_written for each mirror.
     pub fn commit<WriteFn>(&self, now: u64, write_fn: WriteFn) -> ExofsResult<()>
     where
         WriteFn: FnMut(DiskOffset, &[u8]) -> ExofsResult<usize>,
     {
-        // Mise à jour des champs live avant commit
+        // Update live fields before commit
         {
             let mut disk = self.inner.disk_copy.lock();
             let new_epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -499,27 +499,27 @@ impl SuperblockManager {
         result
     }
 
-    // ── Lecture et mise à jour des champs live ────────────────────────
+    // ── Read and update live fields ───────────────────────────────────
 
-    /// Incrémente le compteur d'objets
+    /// Increments the object count
     pub fn inc_object_count(&self) {
         self.inner.live_object_count.fetch_add(1, Ordering::Relaxed);
         self.inner.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Décrémente le compteur d'objets
+    /// Decrements the object count
     pub fn dec_object_count(&self) {
         self.inner.live_object_count.fetch_sub(1, Ordering::Relaxed);
         self.inner.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Incrémente le compteur de blobs
+    /// Increments the blob count
     pub fn inc_blob_count(&self) {
         self.inner.live_blob_count.fetch_add(1, Ordering::Relaxed);
         self.inner.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Décrémente l'espace libre (saturant à zéro pour éviter le wrap u64, AUDIT-FS6).
+    /// Decrements free space (saturating at zero to avoid u64 wrap, AUDIT-FS6).
     pub fn sub_free_bytes(&self, n: u64) {
         let _ = self.inner.live_free_bytes.fetch_update(
             Ordering::Relaxed,
@@ -529,7 +529,7 @@ impl SuperblockManager {
         self.inner.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Ajoute de l'espace libre (saturant pour éviter le wrap).
+    /// Adds free space (saturating to avoid wrap).
     pub fn add_free_bytes(&self, n: u64) {
         let _ = self.inner.live_free_bytes.fetch_update(
             Ordering::Relaxed,
@@ -539,17 +539,17 @@ impl SuperblockManager {
         self.inner.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Retourne l'époque courante
+    /// Returns the current epoch
     pub fn current_epoch(&self) -> EpochId {
         EpochId(self.inner.epoch.load(Ordering::Relaxed))
     }
 
-    /// Retourne vrai si un commit est nécessaire
+    /// Returns true if a commit is needed
     pub fn is_dirty(&self) -> bool {
         self.inner.dirty.load(Ordering::Acquire)
     }
 
-    /// Snapshot des métadonnées courantes
+    /// Snapshot of current metadata
     pub fn snapshot(&self) -> SuperblockSnapshot {
         let disk = self.inner.disk_copy.lock();
         SuperblockSnapshot {
@@ -603,7 +603,7 @@ impl SuperblockManager {
         }
     }
 
-    /// Lit et valide un miroir (HDR-03)
+    /// Reads and validates a mirror (HDR-03)
     fn read_mirror<ReadFn>(offset: DiskOffset, read_fn: &ReadFn) -> ExofsResult<ExoSuperblockDisk>
     where
         ReadFn: Fn(DiskOffset, usize) -> ExofsResult<Vec<u8>>,
@@ -617,7 +617,7 @@ impl SuperblockManager {
         Ok(sb)
     }
 
-    /// BACKUP-02 : sélectionne le miroir avec epoch_current le plus élevé
+    /// BACKUP-02: selects the mirror with the highest epoch_current
     fn recover_best_mirror<ReadFn>(
         offsets: &[DiskOffset; SB_MIRROR_COUNT],
         read_fn: &ReadFn,
@@ -637,7 +637,7 @@ impl SuperblockManager {
                     }
                 }
                 Err(_) => {
-                    // Miroir corrompu ou absent — on continue
+                    // Corrupted or missing mirror — continue
                     STORAGE_STATS.inc_io_error();
                 }
             }
@@ -656,10 +656,10 @@ impl SuperblockManager {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Snapshot lisible
+// Readable snapshot
 // ─────────────────────────────────────────────────────────────
 
-/// Snapshot des métadonnées du superblock (thread-safe, copiable)
+/// Snapshot of superblock metadata (thread-safe, copyable)
 #[derive(Debug, Clone)]
 pub struct SuperblockSnapshot {
     pub epoch: u64,
@@ -676,7 +676,7 @@ pub struct SuperblockSnapshot {
 }
 
 impl SuperblockSnapshot {
-    /// Utilisation en pourcentage (0–100)
+    /// Usage percentage (0-100)
     pub fn usage_pct(&self) -> u64 {
         let total = self.heap_end.saturating_sub(self.heap_start);
         if total == 0 {
@@ -686,29 +686,29 @@ impl SuperblockSnapshot {
         used.saturating_mul(100) / total
     }
 
-    /// Nombre de blocs libres
+    /// Number of free blocks
     pub fn free_blocks(&self) -> u64 {
         self.free_bytes / BLOCK_SIZE as u64
     }
 
-    /// Vrai si l'espace presque plein (>90%)
+    /// True if space is nearly full (>90%)
     pub fn is_nearly_full(&self) -> bool {
         self.usage_pct() >= 90
     }
 }
 
 // ─────────────────────────────────────────────────────────────
-// Utilitaires
+// Utilities
 // ─────────────────────────────────────────────────────────────
 
-/// Vérifie qu'un tampon contient un superblock valide (HDR-03)
+/// Verifies that a buffer contains a valid superblock (HDR-03)
 pub fn verify_superblock_bytes(buf: &[u8]) -> ExofsResult<ExoSuperblockDisk> {
     let sb = ExoSuperblockDisk::from_bytes(buf)?;
     sb.verify()?;
     Ok(sb)
 }
 
-/// Calcule les offsets des 3 miroirs pour une taille de disque donnée
+/// Computes the 3 mirror offsets for a given disk size
 pub fn superblock_mirror_offsets(disk_size: u64) -> [DiskOffset; SB_MIRROR_COUNT] {
     [
         DiskOffset(SB_PRIMARY_OFFSET),
@@ -718,7 +718,7 @@ pub fn superblock_mirror_offsets(disk_size: u64) -> [DiskOffset; SB_MIRROR_COUNT
 }
 
 // ─────────────────────────────────────────────────────────────
-// Tests unitaires
+// Unit tests
 // ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn checksum_mismatch_detected() {
         let mut sb = ExoSuperblockDisk::new_volume(TEST_DISK, b"Test", [0u8; 16], 0);
-        sb.epoch_current = 42; // modifie un champ SANS recalculer le checksum
+        sb.epoch_current = 42; // modify a field WITHOUT recomputing checksum
         assert!(matches!(sb.verify(), Err(ExofsError::ChecksumMismatch)));
     }
 
@@ -770,9 +770,9 @@ mod tests {
         assert!(matches!(sb.verify(), Err(ExofsError::IncompatibleVersion)));
     }
 
-    /// FIX-F1 : la clé de volume wrappée survit à la sérialisation du superblock,
-    /// le checksum reste valide (la clé est dans la zone checksummée `_pad1`), et
-    /// elle se déwrappe avec la bonne passphrase uniquement.
+    /// FIX-F1: the wrapped volume key survives superblock serialization,
+    /// the checksum remains valid (the key is in the checksummed `_pad1` area),
+    /// and it unwraps with the correct passphrase only.
     #[test]
     fn encrypted_volume_key_storage_roundtrip() {
         use crate::fs::exofs::crypto::at_rest::{unwrap_volume_key, wrap_volume_key, KekSource};
@@ -784,17 +784,17 @@ mod tests {
         sb.set_wrapped_volume_key(&wrapped);
         sb.finalize();
 
-        // Persistance : sérialise puis désérialise.
+        // Persistence: serialize then deserialize.
         let bytes = sb.as_bytes();
         let sb2 = ExoSuperblockDisk::from_bytes(&bytes).test_unwrap();
-        sb2.verify().test_unwrap(); // checksum + flags OK malgré la clé wrappée
+        sb2.verify().test_unwrap(); // checksum + flags OK despite wrapped key
         assert!(sb2.is_encrypted());
 
-        // La clé wrappée relue se déwrappe avec la bonne passphrase → VK d'origine.
+        // The re-read wrapped key unwraps with the right passphrase -> original VK.
         let w = sb2.wrapped_volume_key().expect("clé wrappée présente");
         let got = unwrap_volume_key(&w, b"boot-pw").test_unwrap();
         assert_eq!(got, vk);
-        // Mauvaise passphrase → échec.
+        // Wrong passphrase -> failure.
         assert!(unwrap_volume_key(&w, b"wrong").is_err());
     }
 
@@ -857,7 +857,7 @@ mod tests {
         let mut disk = make_disk(TEST_DISK as usize);
         let offsets = superblock_mirror_offsets(TEST_DISK);
 
-        // Écrire deux miroirs identiques
+        // Write two identical mirrors
         let sb = ExoSuperblockDisk::new_volume(TEST_DISK, b"Recovery", [0u8; 16], 0);
         let bytes = sb.as_bytes();
         for off in &offsets[..2] {
@@ -865,7 +865,7 @@ mod tests {
             disk[s..s + SUPERBLOCK_DISK_SIZE].copy_from_slice(&bytes);
         }
 
-        // Écrire un miroir tertiaire avec une époque plus élevée
+        // Write a tertiary mirror with a higher epoch
         let mut sb_newer = sb;
         sb_newer.epoch_current = 999;
         sb_newer.finalize();
@@ -899,7 +899,7 @@ mod tests {
         })
         .test_unwrap();
 
-        // Le format doit écrire exactement 3 miroirs
+        // Format must write exactly 3 mirrors
         assert_eq!(write_calls, SB_MIRROR_COUNT as u32);
     }
 
@@ -910,7 +910,7 @@ mod tests {
             epoch: 1,
             object_count: 0,
             blob_count: 0,
-            free_bytes: sb.free_bytes / 2, // 50% utilisé
+            free_bytes: sb.free_bytes / 2, // 50% used
             disk_size: sb.disk_size_bytes,
             heap_start: sb.heap_start,
             heap_end: sb.heap_end,

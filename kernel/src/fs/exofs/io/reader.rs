@@ -1,16 +1,16 @@
-//! reader.rs — Lecture de blobs ExoFS depuis le BlobStore (no_std).
+//! reader.rs — Reading ExoFS blobs from BlobStore (no_std).
 //!
-//! Ce module fournit :
-//!  - `BlobStore`       : trait d'accès au store de blobs (abstraction).
-//!  - `BlobReader`      : lecteur de blobs avec vérification intégrité.
-//!  - `ReadConfig`      : configuration de la session de lecture.
-//!  - `ReadResult`      : résultat d'une lecture.
-//!  - `SliceStore`      : implémentation de BlobStore sur un slice (tests).
-//!  - `VerifyMode`      : mode de vérification blob_id (Blake3).
+//! This module provides:
+//!  - `BlobStore`       : blob store access trait (abstraction).
+//!  - `BlobReader`      : blob reader with integrity verification.
+//!  - `ReadConfig`      : read session configuration.
+//!  - `ReadResult`      : result of a read.
+//!  - `SliceStore`      : BlobStore implementation over a slice (tests).
+//!  - `VerifyMode`      : blob_id verification mode (Blake3).
 //!
-//! RECUR-01 : boucles while — aucune récursion.
-//! OOM-02   : try_reserve avant push.
-//! ARITH-02 : saturating_*, checked_div, wrapping_add.
+//! RECUR-01: while loops — no recursion.
+//! OOM-02  : try_reserve before push.
+//! ARITH-02: saturating_*, checked_div, wrapping_add.
 
 extern crate alloc;
 use super::io_stats::IO_STATS;
@@ -18,49 +18,49 @@ use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 
-// ─── Trait d'accès au store ───────────────────────────────────────────────────
+// ─── Store access trait ──────────────────────────────────────────────────────
 
-/// Abstraction du store de blobs pour la couche IO.
+/// Abstraction of the blob store for the IO layer.
 pub trait BlobStore {
-    /// Retourne les données d'un blob identifié par son id (blake3, RÈGLE 11).
+    /// Returns the data of a blob identified by its id (blake3, RULE 11).
     fn read_blob(&self, blob_id: &[u8; 32]) -> ExofsResult<&[u8]>;
 
-    /// Retourne vrai si le blob est présent dans le store.
+    /// Returns true if the blob is present in the store.
     fn contains(&self, blob_id: &[u8; 32]) -> bool;
 
-    /// Taille du blob en bytes, ou None s'il n'existe pas.
+    /// Blob size in bytes, or None if it does not exist.
     fn blob_size(&self, blob_id: &[u8; 32]) -> Option<u64>;
 }
 
-// ─── Mode de vérification ─────────────────────────────────────────────────────
+// ─── Verification mode ───────────────────────────────────────────────────────
 
-/// Mode de vérification d'intégrité lors de la lecture.
+/// Integrity verification mode on read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VerifyMode {
-    /// Aucune vérification — maximum de performance.
+    /// No verification — maximum performance.
     None,
-    /// Vérifie que blake3(data) == blob_id (RÈGLE 11).
+    /// Verifies that blake3(data) == blob_id (RULE 11).
     BlobId,
-    /// Vérifie uniquement la taille attendue.
+    /// Verifies only the expected size.
     SizeOnly,
 }
 
-// ─── Configuration de lecture ─────────────────────────────────────────────────
+// ─── Read configuration ──────────────────────────────────────────────────────
 
-/// Configuration d'une session de lecture.
+/// Read session configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadConfig {
-    /// Mode de vérification d'intégrité.
+    /// Integrity verification mode.
     pub verify: VerifyMode,
-    /// Taille maximale autorisée pour un blob (0 = illimitée).
+    /// Maximum allowed size for a blob (0 = unlimited).
     pub max_size: u64,
-    /// Nombre maximum de blobs lisibles dans cette session (0 = illimité).
+    /// Maximum number of readable blobs in this session (0 = unlimited).
     pub max_blobs: u32,
-    /// Enregistrer les opérations dans IO_STATS.
+    /// Record operations in IO_STATS.
     pub record_stats: bool,
-    /// Offset dans le blob (lecture partielle).
+    /// Offset within the blob (partial read).
     pub offset: u64,
-    /// Longueur à lire depuis l'offset (0 = lire tout).
+    /// Length to read from offset (0 = read all).
     pub length: u64,
 }
 
@@ -106,9 +106,9 @@ impl ReadConfig {
     }
 }
 
-// ─── Résultat de lecture ──────────────────────────────────────────────────────
+// ─── Read result ─────────────────────────────────────────────────────────────
 
-/// Résultat d'une lecture de blob.
+/// Result of a blob read.
 #[derive(Debug)]
 pub struct ReadResult {
     pub blob_id: [u8; 32],
@@ -128,9 +128,9 @@ impl ReadResult {
     }
 }
 
-// ─── Statistiques de session lecteur ─────────────────────────────────────────
+// ─── Reader session statistics ───────────────────────────────────────────────
 
-/// Statistiques de la session BlobReader.
+/// Statistics for the BlobReader session.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReaderStats {
     pub blobs_read: u64,
@@ -152,11 +152,11 @@ impl ReaderStats {
     }
 }
 
-// ─── Lecteur de blobs ─────────────────────────────────────────────────────────
+// ─── Blob reader ─────────────────────────────────────────────────────────────
 
-/// Lecteur de blobs ExoFS avec vérification d'intégrité optionnelle.
+/// ExoFS blob reader with optional integrity verification.
 ///
-/// RECUR-01 : toutes les boucles sont des `while`.
+/// RECUR-01: all loops are `while` loops.
 pub struct BlobReader {
     config: ReadConfig,
     stats: ReaderStats,
@@ -178,20 +178,20 @@ impl BlobReader {
         }
     }
 
-    /// Lit un blob depuis le store et vérifie son intégrité.
+    /// Reads a blob from the store and verifies its integrity.
     ///
-    /// Retourne une tranche des données valide pendant la durée de vie du store.
+    /// Returns a data slice valid for the lifetime of the store.
     pub fn read<'s, S: BlobStore>(
         &mut self,
         store: &'s S,
         blob_id: &[u8; 32],
     ) -> ExofsResult<(&'s [u8], ReadResult)> {
-        // Vérification limite max_blobs
+        // Check max_blobs limit
         if self.config.max_blobs > 0 && self.stats.blobs_read >= self.config.max_blobs as u64 {
             return Err(ExofsError::Resource);
         }
 
-        // Lecture dans le store
+        // Read from store
         let data = match store.read_blob(blob_id) {
             Ok(d) => d,
             Err(e) => {
@@ -203,12 +203,12 @@ impl BlobReader {
             }
         };
 
-        // Vérification taille max (ARITH-02)
+        // Check max size (ARITH-02)
         if self.config.max_size > 0 && data.len() as u64 > self.config.max_size {
             return Err(ExofsError::InvalidArgument);
         }
 
-        // Sélection de la tranche (lecture partielle)
+        // Select slice (partial read)
         let slice = if self.config.offset > 0 || self.config.length > 0 {
             let start = (self.config.offset as usize).min(data.len());
             let end = if self.config.length > 0 {
@@ -224,7 +224,7 @@ impl BlobReader {
             data
         };
 
-        // Vérification d'intégrité (RÈGLE 11 : blake3 des données brutes)
+        // Integrity verification (RULE 11: blake3 of raw data)
         let verify_ok = match self.config.verify {
             VerifyMode::None => true,
             VerifyMode::BlobId => {
@@ -255,7 +255,7 @@ impl BlobReader {
         ))
     }
 
-    /// Lit plusieurs blobs depuis le store (RECUR-01 : boucle while).
+    /// Reads multiple blobs from the store (RECUR-01: while loop).
     pub fn read_batch<'s, S: BlobStore>(
         &mut self,
         store: &'s S,
@@ -272,7 +272,7 @@ impl BlobReader {
                     count = count.saturating_add(1);
                 }
                 Err(ExofsError::BlobNotFound) | Err(ExofsError::ObjectNotFound) => {
-                    // Blob absent — on continue
+                    // Missing blob — continue
                 }
                 Err(e) => return Err(e),
             }
@@ -281,7 +281,7 @@ impl BlobReader {
         Ok(count)
     }
 
-    /// Vérifie l'intégrité d'un blob sans le retourner.
+    /// Verifies a blob's integrity without returning it.
     pub fn verify_only<S: BlobStore>(
         &mut self,
         store: &S,
@@ -292,20 +292,20 @@ impl BlobReader {
         Ok(computed == *blob_id)
     }
 
-    /// Retourne les statistiques de cette session.
+    /// Returns statistics for this session.
     pub fn stats(&self) -> &ReaderStats {
         &self.stats
     }
 
-    /// Remet les statistiques à zéro.
+    /// Resets statistics to zero.
     pub fn reset_stats(&mut self) {
         self.stats = ReaderStats::new();
     }
 }
 
-// ─── Implémentation de BlobStore sur slice (tests) ───────────────────────────
+// ─── BlobStore implementation over slice (tests) ─────────────────────────────
 
-/// Implémentation de BlobStore sur un slice en mémoire (pour les tests).
+/// In-memory slice-backed BlobStore implementation (for tests).
 pub struct SliceStore<'a> {
     blobs: &'a [([u8; 32], &'a [u8])],
 }
@@ -351,9 +351,9 @@ impl<'a> BlobStore for SliceStore<'a> {
     }
 }
 
-// ─── VecStore (BlobStore sur Vec pour tests mutables) ─────────────────────────
+// ─── VecStore (Vec-backed BlobStore for mutable tests) ────────────────────────
 
-/// BlobStore en mémoire mutable (pour les tests).
+/// Mutable in-memory BlobStore (for tests).
 pub struct VecStore {
     blobs: Vec<([u8; 32], Vec<u8>)>,
 }
@@ -363,7 +363,7 @@ impl VecStore {
         Self { blobs: Vec::new() }
     }
 
-    /// Ajoute un blob — OOM-02 : try_reserve.
+    /// Inserts a blob — OOM-02: try_reserve.
     pub fn insert(&mut self, blob_id: [u8; 32], data: &[u8]) -> ExofsResult<()> {
         self.blobs
             .try_reserve(1)
@@ -414,10 +414,10 @@ impl BlobStore for VecStore {
     }
 }
 
-// ─── blake3 wrapper (source unique HASH-01) ───────────────────────────────────
+// ─── blake3 wrapper (single source HASH-01) ──────────────────────────────────
 
 pub(crate) fn inline_blake3(data: &[u8]) -> [u8; 32] {
-    // RÈGLE HASH-01 : BlobId = BLAKE3 officiel des données brutes.
+    // RULE HASH-01: BlobId = official BLAKE3 of raw data.
     blake3_hash(data)
 }
 
@@ -510,7 +510,7 @@ mod tests {
             ..ReadConfig::fast()
         };
         let mut reader = BlobReader::new(cfg).test_expect("ok");
-        // Après 3 lectures, la 4e doit échouer
+        // After 3 reads, the 4th must fail
         for i in 0..3 {
             reader.read(&store, &ids[i]).test_expect("ok");
         }
@@ -524,7 +524,7 @@ mod tests {
         let mut store = VecStore::new();
         store.insert(id, data).test_expect("ok");
         let mut reader = BlobReader::default();
-        // Avec faux id, la vérif doit échouer
+        // With wrong id, verification must fail
         let wrong_id = make_id(0x55);
         assert!(reader.verify_only(&store, &wrong_id).is_err());
     }

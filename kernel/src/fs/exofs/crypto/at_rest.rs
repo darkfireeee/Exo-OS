@@ -1,43 +1,43 @@
-//! at_rest.rs — Chiffrement-at-rest ExoFS (FIX-F1).
+//! at_rest.rs — ExoFS encryption-at-rest (FIX-F1).
 //!
-//! ## Architecture (extensible — « le mieux pour le projet et le futur »)
+//! ## Architecture (extensible — best for the project and future)
 //!
 //! ```text
 //!   KekSource (passphrase | TPM | SecureBoot)
-//!        │  derive_kek()
-//!        ▼
-//!   KEK ──wrap/unwrap (XChaCha20-Poly1305 AEAD)──► Volume Key (VK, aléatoire)
-//!        stockée wrappée dans le superblock (_pad1)
-//!        ▼  install au montage : volume_secret::set_volume_key(VK)
-//!   VK ──derive_key(VK, blob_id)──► clé de blob
+//!        |  derive_kek()
+//!        v
+//!   KEK --wrap/unwrap (XChaCha20-Poly1305 AEAD)--> Volume Key (VK, random)
+//!        stored wrapped in the superblock (_pad1)
+//!        v  install on mount: volume_secret::set_volume_key(VK)
+//!   VK --derive_key(VK, blob_id)--> blob key
 //!        + nonce = BLAKE3(blob_id || offset)
-//!        ▼  xor_block() (XChaCha20 flux, longueur-préservante)
-//!   Blob chiffré sur disque
+//!        v  xor_block() (XChaCha20 stream, length-preserving)
+//!   Encrypted blob on disk
 //! ```
 //!
-//! ## Choix de conception
+//! ## Design choices
 //!
-//! - **Provider de KEK abstrait** : aujourd'hui `Passphrase` (Argon2id, aucun
-//!   matériel) ; `TpmSealed` / `SecureBootSealed` sont des **points d'extension**
-//!   documentés (renvoient `NotSupported` tant qu'aucun pilote n'existe — échec
-//!   HONNÊTE, jamais de fausse sécurité). Un TPM complet (TIS + PCR policy) viendra
-//!   se brancher ici sans toucher le reste.
-//! - **Chiffrement de flux longueur-préservant** au niveau blob : pas d'expansion
-//!   de tag → **aucune migration du format disque**. Sûr car les blobs ExoFS sont
-//!   **immuables et adressés par contenu** : une paire (clé, nonce) ne chiffre
-//!   qu'un seul plaintext. L'intégrité reste assurée par le checksum BLAKE3 de blob.
-//! - **Gated** : sans clé de volume installée, tout est inactif (chemin en clair
-//!   inchangé) — zéro régression sur les volumes non chiffrés.
+//! - **Abstract KEK provider**: today `Passphrase` (Argon2id, no hardware);
+//!   `TpmSealed` / `SecureBootSealed` are documented **extension points**
+//!   (returning `NotSupported` while no driver exists — HONEST failure,
+//!   never false security). Full TPM (TIS + PCR policy) can plug in here
+//!   without touching the rest.
+//! - **Length-preserving stream encryption** at blob level: no tag expansion
+//!   -> **no disk format migration**. Safe because ExoFS blobs are
+//!   **immutable and content-addressed**: a (key, nonce) pair only encrypts
+//!   a single plaintext. Integrity remains ensured by the blob BLAKE3 checksum.
+//! - **Gated**: without an installed volume key, everything is inactive (cleartext
+//!   path unchanged) — zero regression on unencrypted volumes.
 
 use super::entropy::ENTROPY_POOL;
 use super::volume_secret;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
-// FIX-F1 : toute la crypto est déléguée au crate **partagé** `exo-fscrypt`
-// (source unique de vérité kernel↔mkfs). Plus aucune primitive crypto locale ici.
+// FIX-F1: all crypto is delegated to the **shared** crate `exo-fscrypt`
+// (single source of truth kernel<->mkfs). No local crypto primitives here.
 
-/// Mappe une erreur `exo-fscrypt` vers `ExofsError`.
+/// Maps an `exo-fscrypt` error to `ExofsError`.
 fn map_fscrypt(e: exo_fscrypt::FsCryptError) -> ExofsError {
     match e {
         exo_fscrypt::FsCryptError::EmptyPassphrase => ExofsError::InvalidArgument,
@@ -48,18 +48,18 @@ fn map_fscrypt(e: exo_fscrypt::FsCryptError) -> ExofsError {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Provider de KEK
+// KEK provider
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Source de la KEK (Key Encryption Key) qui protège la clé de volume.
+/// Source of the KEK (Key Encryption Key) protecting the volume key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KekSource {
-    /// KEK = Argon2id(passphrase, salt). Aucun matériel requis. **Implémenté.**
+    /// KEK = Argon2id(passphrase, salt). No hardware required. **Implemented.**
     Passphrase = 0,
-    /// KEK descellée d'un TPM contre une politique PCR. **Point d'extension.**
+    /// KEK unsealed from a TPM against a PCR policy. **Extension point.**
     TpmSealed = 1,
-    /// KEK dérivée d'une mesure Secure Boot scellée. **Point d'extension.**
+    /// KEK derived from a sealed Secure Boot measurement. **Extension point.**
     SecureBootSealed = 2,
 }
 
@@ -74,32 +74,32 @@ impl KekSource {
     }
 }
 
-/// Dérive la KEK 32 octets depuis la source configurée.
+/// Derives the 32-byte KEK from the configured source.
 ///
-/// - `Passphrase` : Argon2id (paramètres S-16) sur `(material, salt)`.
-/// - `TpmSealed` / `SecureBootSealed` : renvoient `NotSupported` tant qu'aucun
-///   pilote TPM / mécanisme de scellé n'est câblé (échec honnête).
+/// - `Passphrase`: Argon2id (S-16 parameters) over `(material, salt)`.
+/// - `TpmSealed` / `SecureBootSealed`: return `NotSupported` until a TPM driver
+///   / sealing mechanism is wired up (honest failure).
 pub fn derive_kek(source: KekSource, material: &[u8], salt: &[u8; 32]) -> ExofsResult<[u8; 32]> {
     match source {
         KekSource::Passphrase => exo_fscrypt::derive_kek(material, salt).map_err(map_fscrypt),
         KekSource::TpmSealed | KekSource::SecureBootSealed => {
-            // SEAM : brancher ici le descellement TPM (PCR policy) ou la dérivation
-            // depuis une mesure Secure Boot. Aucun pilote disponible → REFUS.
+            // SEAM: plug TPM unsealing (PCR policy) or derivation from a
+            // Secure Boot measurement here. No driver available -> REFUSAL.
             Err(ExofsError::NotSupported)
         }
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Wrap / unwrap de la clé de volume (AEAD authentifié — stocké dans le superblock)
+// Volume key wrap / unwrap (authenticated AEAD — stored in superblock)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Taille sérialisée d'une clé de volume wrappée (format `exo-fscrypt`, 110 o),
-/// destinée au superblock (`_pad1[272]`).
+/// Serialized size of a wrapped volume key (`exo-fscrypt` format, 110 bytes),
+/// intended for the superblock (`_pad1[272]`).
 pub const WRAPPED_VK_LEN: usize = exo_fscrypt::WRAPPED_VK_LEN;
 
-/// Wrappe une clé de volume `vk` (délègue à `exo-fscrypt`). Le salt et le nonce
-/// sont tirés de l'entropie kernel. `TpmSealed`/`SecureBootSealed` → `NotSupported`.
+/// Wraps a volume key `vk` (delegates to `exo-fscrypt`). Salt and nonce
+/// are drawn from kernel entropy. `TpmSealed`/`SecureBootSealed` -> `NotSupported`.
 pub fn wrap_volume_key(
     vk: &[u8; 32],
     source: KekSource,
@@ -117,17 +117,17 @@ pub fn wrap_volume_key(
     }
 }
 
-/// Déwrappe une clé de volume (délègue à `exo-fscrypt`). Échoue (auth AEAD) si la
-/// passphrase est incorrecte ou les données altérées.
+/// Unwraps a volume key (delegates to `exo-fscrypt`). Fails (AEAD auth) if the
+/// passphrase is incorrect or data is tampered with.
 pub fn unwrap_volume_key(wrapped: &[u8], material: &[u8]) -> ExofsResult<[u8; 32]> {
     exo_fscrypt::unwrap_volume_key(wrapped, material).map_err(map_fscrypt)
 }
 
-/// FIX-F1 : point d'entrée de **déverrouillage au montage**. Déwrappe la clé de
-/// volume (depuis le superblock) avec la `passphrase`, puis l'installe globalement
-/// pour activer le chiffrement-at-rest des blobs.
+/// FIX-F1: **mount-time unlock** entry point. Unwraps the volume key
+/// (from the superblock) with `passphrase`, then installs it globally
+/// to activate blob encryption-at-rest.
 ///
-/// À appeler par la séquence de montage SI `superblock.is_encrypted()` :
+/// To be called by the mount sequence IF `superblock.is_encrypted()`:
 /// ```ignore
 /// if sb.is_encrypted() {
 ///     if let Some(w) = sb.wrapped_volume_key() {
@@ -135,8 +135,8 @@ pub fn unwrap_volume_key(wrapped: &[u8], material: &[u8]) -> ExofsResult<[u8; 32
 ///     }
 /// }
 /// ```
-/// La source de la `passphrase` (paramètre de boot / scellé TPM) est la dernière
-/// étape de câblage — documentée dans `docs/SECURITE/AUDIT-100-PERCENT.md` (F1).
+/// The `passphrase` source (boot parameter / TPM sealed) is the final
+/// wiring step — documented in `docs/SECURITE/AUDIT-100-PERCENT.md` (F1).
 pub fn install_volume_key_from_wrapped(wrapped: &[u8], passphrase: &[u8]) -> ExofsResult<()> {
     let vk = unwrap_volume_key(wrapped, passphrase)?;
     volume_secret::set_volume_key(vk);
@@ -144,20 +144,20 @@ pub fn install_volume_key_from_wrapped(wrapped: &[u8], passphrase: &[u8]) -> Exo
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Chiffrement de blob au niveau bloc (longueur-préservant)
+// Block-level blob encryption (length-preserving)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retourne la clé de chiffrement d'un blob (dérivée de la clé de volume + BlobId),
-/// ou `None` si aucun volume chiffré n'est monté (→ chemin en clair, pas de fausse
-/// sécurité). C'est le **point de gating** du chiffrement-at-rest.
+/// Returns a blob's encryption key (derived from volume key + BlobId),
+/// or `None` if no encrypted volume is mounted (-> cleartext path, no false
+/// security). This is the **gating point** for encryption-at-rest.
 pub fn blob_at_rest_key(blob_id: &BlobId) -> Option<[u8; 32]> {
     let vk = volume_secret::volume_key()?;
     Some(exo_fscrypt::blob_key(&vk, &blob_id.0))
 }
 
-/// Chiffre/déchiffre `buf` en place (involution) pour le blob à `disk_offset`.
-/// `key` provient de [`blob_at_rest_key`]. Longueur inchangée. Délègue à
-/// `exo-fscrypt` (même code que mkfs → cohérence par construction).
+/// Encrypts/decrypts `buf` in place (involution) for the blob at `disk_offset`.
+/// `key` comes from [`blob_at_rest_key`]. Length unchanged. Delegates to
+/// `exo-fscrypt` (same code as mkfs -> consistency by construction).
 #[inline]
 pub fn xor_block(key: &[u8; 32], blob_id: &BlobId, disk_offset: u64, buf: &mut [u8]) {
     exo_fscrypt::xor_block(key, &blob_id.0, disk_offset, buf);
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn kek_tpm_and_secureboot_not_supported_yet() {
-        // Échec HONNÊTE tant que le pilote n'existe pas (pas de fausse sécurité).
+        // HONEST failure until driver exists (no false security).
         assert_eq!(
             derive_kek(KekSource::TpmSealed, b"x", &[0u8; 32]),
             Err(ExofsError::NotSupported)
@@ -223,13 +223,13 @@ mod tests {
     fn volume_key_tampered_ciphertext_fails_auth() {
         let vk = [0x5Au8; 32];
         let mut wrapped = wrap_volume_key(&vk, KekSource::Passphrase, b"pw").unwrap();
-        wrapped[70] ^= 0xFF; // corrompre le ciphertext
+        wrapped[70] ^= 0xFF; // corrupt the ciphertext
         assert!(unwrap_volume_key(&wrapped, b"pw").is_err());
     }
 
     #[test]
     fn block_xor_roundtrip_is_identity() {
-        // cfg(test) : volume_secret fournit une clé déterministe → blob_at_rest_key Some.
+        // cfg(test): volume_secret provides a deterministic key -> blob_at_rest_key Some.
         let bid = blob(0xAB);
         let key = blob_at_rest_key(&bid).expect("clé de volume présente en test");
         let plain = b"ExoFS at-rest confidential payload, immutable blob.".to_vec();
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn wrapped_vk_len_fits_superblock_reserve() {
-        // Doit tenir dans le _pad1[272] du superblock.
+        // Must fit in _pad1[272] of the superblock.
         assert!(WRAPPED_VK_LEN <= 272);
     }
 }

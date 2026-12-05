@@ -1,7 +1,7 @@
 // kernel/src/fs/exofs/epoch/epoch_stats.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Compteurs statistiques spécifiques à l'epoch manager
+// Statistics counters specific to the epoch manager
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -9,10 +9,10 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // =============================================================================
-// compteurs d'erreurs recovery (ajouts nécessaires aux autres modules)
+// recovery error counters (additions needed by other modules)
 // =============================================================================
 
-/// Compteurs spécialisés pour les erreurs recovery (utilisés par epoch_recovery.rs).
+/// Specialized counters for recovery errors (used by epoch_recovery.rs).
 pub struct EpochRecoveryStats {
     pub slot_io_errors: AtomicU64,
     pub checksum_errors: AtomicU64,
@@ -58,7 +58,7 @@ impl EpochRecoveryStats {
     }
 }
 
-/// Snapshot non-atomique des statistiques de recovery epoch.
+/// Non-atomic snapshot of epoch recovery statistics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EpochRecoveryStatsSnapshot {
     pub slot_io_errors: u64,
@@ -69,30 +69,30 @@ pub struct EpochRecoveryStatsSnapshot {
 }
 
 // =============================================================================
-// Histogramme de latence de commit (buckets logarithmiques)
+// Commit latency histogram (logarithmic buckets)
 // =============================================================================
 
-/// Nombre de buckets du l'histogramme de latence.
+/// Number of buckets in the latency histogram.
 const LATENCY_BUCKETS: usize = 16;
 
-/// Bornes supérieures des buckets (en cycles TSC). Dernier = overflow.
-/// Buckets : < 1K, < 2K, < 4K, ..., < 32M, overflow.
+/// Upper bounds of buckets (in TSC cycles). Last = overflow.
+/// Buckets: < 1K, < 2K, < 4K, ..., < 32M, overflow.
 const LATENCY_BOUNDS_CYCLES: [u64; LATENCY_BUCKETS - 1] = [
     1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 512_000, 1_000_000,
     2_000_000, 4_000_000, 8_000_000, 16_000_000,
 ];
 
-/// Histogramme de latence des commits Epoch (en cycles TSC).
+/// Epoch commit latency histogram (in TSC cycles).
 pub struct LatencyHistogram {
-    /// Compteur par bucket.
+    /// Counter per bucket.
     buckets: [AtomicU64; LATENCY_BUCKETS],
-    /// Total de cycles accumulés.
+    /// Total accumulated cycles.
     total_cycles: AtomicU64,
-    /// Nombre d'échantillons enregistrés.
+    /// Number of recorded samples.
     count: AtomicU64,
-    /// Minimum observé.
+    /// Minimum observed.
     min_cycles: AtomicU64,
-    /// Maximum observé.
+    /// Maximum observed.
     max_cycles: AtomicU64,
 }
 
@@ -129,9 +129,9 @@ impl LatencyHistogram {
         }
     }
 
-    /// Enregistre une mesure de latence (en cycles TSC).
+    /// Records a latency measurement (in TSC cycles).
     pub fn record(&self, cycles: u64) {
-        // Sélection du bucket.
+        // Bucket selection.
         let bidx = LATENCY_BOUNDS_CYCLES
             .iter()
             .position(|&bound| cycles < bound)
@@ -139,7 +139,7 @@ impl LatencyHistogram {
         self.buckets[bidx].fetch_add(1, Ordering::Relaxed);
         self.total_cycles.fetch_add(cycles, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Relaxed);
-        // Mise à jour min (compare_exchange loop).
+        // Min update (compare_exchange loop).
         let _ = self
             .min_cycles
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
@@ -149,7 +149,7 @@ impl LatencyHistogram {
                     None
                 }
             });
-        // Mise à jour max.
+        // Max update.
         let _ = self
             .max_cycles
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
@@ -161,7 +161,7 @@ impl LatencyHistogram {
             });
     }
 
-    /// Retourne un snapshot de l'histogramme.
+    /// Returns a snapshot of the histogram.
     pub fn snapshot(&self) -> LatencyHistogramSnapshot {
         let count = self.count.load(Ordering::Relaxed);
         let total = self.total_cycles.load(Ordering::Relaxed);
@@ -181,33 +181,33 @@ impl LatencyHistogram {
     }
 }
 
-/// Snapshot d'un histogramme de latence.
+/// Snapshot of a latency histogram.
 #[derive(Copy, Clone, Debug)]
 pub struct LatencyHistogramSnapshot {
-    /// Compteurs par bucket.
+    /// Counters per bucket.
     pub buckets: [u64; LATENCY_BUCKETS],
-    /// Nombre total d'échantillons.
+    /// Total number of samples.
     pub count: u64,
-    /// Latence moyenne (cycles).
+    /// Average latency (cycles).
     pub avg_cycles: u64,
-    /// Latence minimum observée (cycles).
+    /// Minimum observed latency (cycles).
     pub min_cycles: u64,
-    /// Latence maximum observée (cycles).
+    /// Maximum observed latency (cycles).
     pub max_cycles: u64,
 }
 
 impl LatencyHistogramSnapshot {
-    /// Retourne le percentile P50 approximatif (cycles).
+    /// Returns the approximate P50 percentile (cycles).
     pub fn p50_cycles(&self) -> u64 {
         self.percentile_cycles(50)
     }
 
-    /// Retourne le percentile P99 approximatif (cycles).
+    /// Returns the approximate P99 percentile (cycles).
     pub fn p99_cycles(&self) -> u64 {
         self.percentile_cycles(99)
     }
 
-    /// Calcule un percentile approx (0..100) par interpolation de bucket.
+    /// Computes an approximate percentile (0..100) by bucket interpolation.
     pub fn percentile_cycles(&self, pct: u64) -> u64 {
         if self.count == 0 {
             return 0;
@@ -217,7 +217,7 @@ impl LatencyHistogramSnapshot {
         for (i, &cnt) in self.buckets.iter().enumerate() {
             cum = cum.saturating_add(cnt);
             if cum >= target {
-                // Retourne la borne supérieure du bucket.
+                // Return the bucket upper bound.
                 if i < LATENCY_BOUNDS_CYCLES.len() {
                     return LATENCY_BOUNDS_CYCLES[i];
                 } else {
@@ -230,85 +230,85 @@ impl LatencyHistogramSnapshot {
 }
 
 // =============================================================================
-// EpochStats — compteurs principaux de l'epoch manager
+// EpochStats — main epoch manager counters
 // =============================================================================
 
-/// Compteurs atomiques de l'epoch manager.
+/// Atomic counters of the epoch manager.
 ///
-/// RÈGLE : tous les compteurs sont AtomicU64 — jamais dans une struct on-disk.
+/// RULE: all counters are AtomicU64 — never inside an on-disk struct.
 pub struct EpochStats {
     // ── Commits ──────────────────────────────────────────────────────────────
-    /// Nombre d'epochs committés avec succès.
+    /// Number of successfully committed epochs.
     pub commits_ok: AtomicU64,
-    /// Nombre d'epochs avortés (erreur I/O ou lock contention).
+    /// Number of aborted epochs (I/O error or lock contention).
     pub commits_aborted: AtomicU64,
-    /// Nombre de commits forcés anticipés (EpochRoot > EPOCH_MAX_OBJECTS).
+    /// Number of early forced commits (EpochRoot > EPOCH_MAX_OBJECTS).
     pub forced_commits: AtomicU64,
-    /// Commits ayant eu un partial (barrière manquante — CRITIQUE).
+    /// Commits that had a partial write (missing barrier — CRITICAL).
     pub partial_commits: AtomicU64,
 
-    // ── Barrières NVMe ────────────────────────────────────────────────────
-    /// Barrières Phase 1 (après payload).
+    // ── NVMe Barriers ─────────────────────────────────────────────────────
+    /// Phase 1 barriers (after payload).
     pub barriers_data: AtomicU64,
-    /// Barrières Phase 2 (après EpochRoot).
+    /// Phase 2 barriers (after EpochRoot).
     pub barriers_root: AtomicU64,
-    /// Barrières Phase 3 (après EpochRecord).
+    /// Phase 3 barriers (after EpochRecord).
     pub barriers_record: AtomicU64,
-    /// Barrières ayant échoué (total des 3 phases).
+    /// Failed barriers (sum across all 3 phases).
     pub barrier_failures: AtomicU64,
 
-    // ── Objets ────────────────────────────────────────────────────────────
-    /// Total d'objets modifiés committés.
+    // ── Objects ───────────────────────────────────────────────────────────
+    /// Total modified objects committed.
     pub objects_committed: AtomicU64,
-    /// Total d'objets supprimés committés.
+    /// Total deleted objects committed.
     pub objects_deleted: AtomicU64,
-    /// Total d'objets créés committés.
+    /// Total created objects committed.
     pub objects_created: AtomicU64,
 
     // ── EpochRoot ─────────────────────────────────────────────────────────
-    /// Pages EpochRoot chaînées (cas multi-pages).
+    /// Chained EpochRoot pages (multi-page case).
     pub chained_root_pages: AtomicU64,
-    /// EpochRoots avec des suppressions (has_deletions).
+    /// EpochRoots with deletions (has_deletions).
     pub roots_with_deletions: AtomicU64,
-    /// Pages EpochRoot dont la vérification a échoué.
+    /// EpochRoot pages whose verification failed.
     pub root_page_errors: AtomicU64,
 
     // ── Recovery ─────────────────────────────────────────────────────────
-    /// Compteurs de recovery (réutilisés depuis EpochRecoveryStats).
+    /// Recovery counters (reused from EpochRecoveryStats).
     pub recovery: EpochRecoveryStats,
 
     // ── Pins ──────────────────────────────────────────────────────────────
-    /// Pics max de pins simultanés.
+    /// Peak simultaneous pins.
     pub pin_max_concurrent: AtomicU64,
-    /// Total de pins acquis.
+    /// Total pins acquired.
     pub pins_acquired: AtomicU64,
-    /// Échecs d'acquisition de pin (TooManyPins).
+    /// Pin acquisition failures (TooManyPins).
     pub pins_failed: AtomicU64,
 
     // ── Snapshots ─────────────────────────────────────────────────────────
-    /// Snapshots créés.
+    /// Snapshots created.
     pub snapshots_created: AtomicU64,
-    /// Snapshots supprimés.
+    /// Snapshots deleted.
     pub snapshots_deleted: AtomicU64,
 
     // ── Writeback ─────────────────────────────────────────────────────────
-    /// Flushes writeback déclenchés par timer.
+    /// Writeback flushes triggered by timer.
     pub writeback_timer_flushes: AtomicU64,
-    /// Flushes writeback déclenchés par pression mémoire.
+    /// Writeback flushes triggered by memory pressure.
     pub writeback_pressure_flushes: AtomicU64,
-    /// Flushes writeback déclenchés par EpochRoot plein.
+    /// Writeback flushes triggered by full EpochRoot.
     pub writeback_full_flushes: AtomicU64,
 
     // ── GC ───────────────────────────────────────────────────────────────
-    /// Epochs collectés par le GC.
+    /// Epochs collected by GC.
     pub gc_epochs_collected: AtomicU64,
-    /// Objets supprimés par le GC.
+    /// Objects freed by GC.
     pub gc_objects_freed: AtomicU64,
-    /// Cycles GC déclenchés.
+    /// Triggered GC cycles.
     pub gc_cycles: AtomicU64,
 
-    // ── Histogramme de latence ────────────────────────────────────────────
-    /// Histogramme de latence des commits (cycles TSC).
+    // ── Latency histogram ─────────────────────────────────────────────────
+    /// Commit latency histogram (TSC cycles).
     pub commit_latency: LatencyHistogram,
 }
 
@@ -368,7 +368,7 @@ impl EpochStats {
         self.partial_commits.fetch_add(1, Ordering::Relaxed);
     }
 
-    // ── Increments barrières ───────────────────────────────────────────────
+    // ── Barrier increments ─────────────────────────────────────────────────
     #[inline]
     pub fn inc_barriers_data(&self) {
         self.barriers_data.fetch_add(1, Ordering::Relaxed);
@@ -386,7 +386,7 @@ impl EpochStats {
         self.barrier_failures.fetch_add(1, Ordering::Relaxed);
     }
 
-    // ── Increments objets ──────────────────────────────────────────────────
+    // ── Object increments ──────────────────────────────────────────────────
     #[inline]
     pub fn add_objects_committed(&self, n: u64) {
         self.objects_committed.fetch_add(n, Ordering::Relaxed);
@@ -508,14 +508,14 @@ impl EpochStats {
         self.gc_objects_freed.fetch_add(n, Ordering::Relaxed);
     }
 
-    // ── Latence ───────────────────────────────────────────────────────────
+    // ── Latency ───────────────────────────────────────────────────────────
     #[inline]
     pub fn record_commit_cycles(&self, cycles: u64) {
         self.commit_latency.record(cycles);
     }
 
-    // ── Snapshot instantané ────────────────────────────────────────────────
-    /// Prend un snapshot non-bloquant de tous les compteurs.
+    // ── Instant snapshot ───────────────────────────────────────────────────
+    /// Takes a non-blocking snapshot of all counters.
     pub fn snapshot(&self) -> EpochStatsSnapshot {
         EpochStatsSnapshot {
             commits_ok: self.commits_ok.load(Ordering::Relaxed),
@@ -552,17 +552,17 @@ impl EpochStats {
         }
     }
 
-    /// Score de santé du sous-système epoch (0 = mort, 100 = parfait).
+    /// Health score of the epoch subsystem (0 = dead, 100 = perfect).
     pub fn health_score(&self) -> u8 {
         let snp = self.snapshot();
         let total = snp.commits_ok.saturating_add(snp.commits_aborted);
         if total == 0 {
-            return 100; // Pas encore de commits.
+            return 100; // No commits yet.
         }
         let abort_pct = snp.commits_aborted.saturating_mul(100) / total;
         let partial = snp.partial_commits;
         if partial > 0 {
-            return 0; // Commits partiaux = critique.
+            return 0; // Partial commits = critical.
         }
         if abort_pct > 50 {
             return 20;
@@ -580,7 +580,7 @@ impl EpochStats {
     }
 }
 
-/// Snapshot des compteurs epoch (non-atomique, pour affichage).
+/// Snapshot of epoch counters (non-atomic, for display).
 #[derive(Clone, Debug)]
 pub struct EpochStatsSnapshot {
     pub commits_ok: u64,
@@ -607,7 +607,7 @@ pub struct EpochStatsSnapshot {
     pub snapshots_created: u64,
     pub pins_acquired: u64,
     pub commit_latency: LatencyHistogramSnapshot,
-    /// Sous-snapshot de recovery (pour accès via `.recovery.xxx`).
+    /// Recovery sub-snapshot (for access via `.recovery.xxx`).
     pub recovery: EpochRecoveryStatsSnapshot,
 }
 
@@ -638,10 +638,10 @@ impl fmt::Display for EpochStatsSnapshot {
 }
 
 // =============================================================================
-// Singleton global
+// Global singleton
 // =============================================================================
 
-/// Singleton global des statistiques de l'epoch manager.
+/// Global statistics singleton for the epoch manager.
 ///
-/// Utilisation : `EPOCH_STATS.inc_commits_ok();`
+/// Usage: `EPOCH_STATS.inc_commits_ok();`
 pub static EPOCH_STATS: EpochStats = EpochStats::new();

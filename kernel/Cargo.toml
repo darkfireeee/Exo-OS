@@ -5,27 +5,27 @@ edition = "2021"
 license.workspace = true
 publish.workspace = true
 
-# Crate de type bibliotheque  re-exports publics + kernel_init()
+# Library crate: public re-exports + kernel_init()
 [lib]
 name    = "exo_os_kernel"
 path    = "src/lib.rs"
 crate-type = ["staticlib", "rlib"]
-# Les doctests Rust utilisent un harness host `std`, incompatible avec le
-# noyau no_std et ses handlers globaux. Les tests unitaires kernel restent
-# actifs via `cargo test --lib`.
+# Rust doctests use a host `std` harness, which is incompatible with the
+# no_std kernel and its global handlers. Kernel unit tests remain
+# enabled via `cargo test --lib`.
 doctest = false
 
-# Binaire d'entree  _start (ASM)  kernel_main() + panic/OOM handlers
+# Entry binary: _start (ASM) -> kernel_main() + panic/OOM handlers
 [[bin]]
 name = "exo-os-kernel"
 path = "src/main.rs"
-# Le binaire noyau no_std definit ses propres handlers panic/alloc.
-# Desactiver le harness de test/bench sur ce bin evite les conflits
-# (`panic_impl` / `alloc_error_handler`) lors d'un `cargo test` accidentel.
+# The no_std kernel binary defines its own panic/alloc handlers.
+# Disabling the test/bench harness on this binary avoids conflicts
+# (`panic_impl` / `alloc_error_handler`) during an accidental `cargo test`.
 test = false
 bench = false
 
-#  Dependances (no_std uniquement) 
+# Dependencies (no_std only)
 
 [dependencies]
 exo-abi          = { path = "../libs/exo-abi" }
@@ -35,7 +35,7 @@ exo-types        = { path = "../libs/exo_types" }
 exo-phoenix-ssr  = { path = "../libs/exo-phoenix-ssr" }
 exo-virtio-blk   = { path = "../drivers/storage/virtio_blk" }
 
-#  Workspace partage 
+# Shared workspace
 spin                  = { workspace = true }
 bitflags              = { workspace = true }
 zerocopy              = { workspace = true }
@@ -47,51 +47,51 @@ lz4_flex              = { workspace = true }
 xmas-elf              = { workspace = true }
 postcard              = { workspace = true }
 
-#  Architecture  arch/x86_64/ 
+# Architecture: arch/x86_64/
 # arch/x86_64/boot/multiboot2.rs
 multiboot2 = { workspace = true }
 # arch/x86_64/cpu/features.rs  CPUID
 raw-cpuid  = { workspace = true }
 # arch/x86_64/acpi/
 acpi       = { workspace = true }
-# arch/x86_64/apic/ + memory/dma/  registres MMIO
+# arch/x86_64/apic/ + memory/dma/  MMIO registers
 volatile   = { workspace = true }
 
-# PCI no_std (rust-osdev)  types PCI canoniques (PciAddress, DeviceFunction...)
+# PCI no_std (rust-osdev)  canonical PCI types (PciAddress, DeviceFunction...)
 pci_types  = { version = "0.10.1", default-features = false }
 
-#  Crypto no_std (RustCrypto  vecteurs IETF, pas d'implementation from scratch)
-# REGLE CRYPTO-CRATES  : JAMAIS d'implementation maison. Toutes les primitives
-# crypto via crates RustCrypto validees IETF (doc ExoOS_Dependencies_Complete.md).
-# INTERDIT : libsodium (requiert std+libc), ring (trop de deps systeme)
+# Crypto no_std (RustCrypto — IETF vectors, no from-scratch implementation)
+# RULE CRYPTO-CRATES: NEVER hand-roll an implementation. All cryptographic
+# primitives must come from IETF-validated RustCrypto crates (doc ExoOS_Dependencies_Complete.md).
+# FORBIDDEN: libsodium (requires std+libc), ring (too many system dependencies)
 #
-# CONTRAINTE TARGET x86_64-unknown-none (-sse2 dans target JSON) :
-#   poly1305   LLVM ERROR: Do not know how to split (128-bit ops sans SSE2)
-#   polyval    meme erreur (dep transitif de ghash/aes-gcm)
-#   Consequence : chacha20poly1305 ET aes-gcm NE COMPILENT PAS pour ce target.
-#   Alternative : chacha20 (stream) + blake3_mac pour l'authentification kernel.
-#   Les AEAD complets (chacha20poly1305, aes-gcm) sont reserves aux serveurs
-#   userspace (ring 3) ou SSE2 est disponible et l'etat FPU est sauvegarde.
+# TARGET CONSTRAINT x86_64-unknown-none (-sse2 in target JSON):
+#   poly1305   LLVM ERROR: Do not know how to split (128-bit ops without SSE2)
+#   polyval    same error (transitive dependency of ghash/aes-gcm)
+#   Consequence: chacha20poly1305 AND aes-gcm DO NOT COMPILE for this target.
+#   Alternative: chacha20 (stream) + blake3_mac for kernel authentication.
+#   Full AEADs (chacha20poly1305, aes-gcm) are reserved for userspace servers
+#   (ring 3) where SSE2 is available and FPU state is saved.
 blake3           = { workspace = true }          # security/crypto/blake3.rs + exofs/core/blob_id.rs
 subtle           = { workspace = true }          # constant-time comparisons (exokairos, blake3, aes_gcm)
-# chacha20 crate INCOMPATIBLE : declenche LLVM ERROR split 128-bit sur x86_64-unknown-none
-#    xchacha20.rs utilise l'algorithme RFC 8439 en arithmetique u32 pure (ChaCha20 keystream)
-#   + blake3 (ci-dessus) comme MAC AEAD  zero dependance SIMD/SSE2.
-# chacha20poly1305 : INCOMPATIBLE kernel (poly1305 LLVM ERROR: split 128-bit)
-# aes-gcm          : INCOMPATIBLE kernel (polyval LLVM ERROR: split 128-bit)
+# chacha20 crate INCOMPATIBLE: triggers LLVM ERROR split 128-bit on x86_64-unknown-none
+#   xchacha20.rs uses the RFC 8439 algorithm in pure u32 arithmetic (ChaCha20 keystream)
+#   + blake3 (above) as AEAD MAC — zero SIMD/SSE2 dependencies.
+# chacha20poly1305 : INCOMPATIBLE with kernel (poly1305 LLVM ERROR: split 128-bit)
+# aes-gcm          : INCOMPATIBLE with kernel (polyval LLVM ERROR: split 128-bit)
 hkdf             = { workspace = true }          # security/crypto/kdf.rs (RFC 5869)
 sha2             = { version = "0.10", default-features = false, features = ["force-soft"] }
-  # requis par hkdf  force-soft evite SHA-NI (LLVM crash x86_64-unknown-none)
+  # required by hkdf; force-soft avoids SHA-NI (LLVM crash on x86_64-unknown-none)
 hmac             = { workspace = true }
 argon2           = { workspace = true }          # exofs/crypto/key_derivation.rs
 x25519-dalek     = { workspace = true }          # security/crypto/x25519.rs
 ed25519-dalek    = { workspace = true }          # security/crypto/ed25519.rs + code_signing.rs
-# Crypto de chiffrement-at-rest ExoFS, source UNIQUE partagée avec exofs-mkroot
-# (XChaCha20 u32 pur + MAC BLAKE3 + Argon2id — compatible bare-metal, pas de chacha20 crate).
+# ExoFS encryption-at-rest crypto, SINGLE source shared with exofs-mkroot
+# (pure u32 XChaCha20 + BLAKE3 MAC + Argon2id — bare-metal compatible, no chacha20 crate).
 exo-fscrypt      = { path = "../libs/exo-fscrypt" }
-# Parseur GPT/MBR réel (équiv. redox partitionlib), source UNIQUE partagée avec
-# le bootloader — no_std + alloc, aucune dépendance externe. Localise la partition
-# ExoFS ROOT par type-GUID au lieu d'un LBA codé en dur. Cf. storage/partition_scan.rs.
+# Real GPT/MBR parser (equiv. redox partitionlib), SINGLE source shared with
+# the bootloader — no_std + alloc, no external dependencies. Locates the ExoFS ROOT
+# partition by type-GUID instead of a hardcoded LBA. Cf. storage/partition_scan.rs.
 exo-partition    = { path = "../libs/exo-partition" }
 
 [dev-dependencies]
@@ -103,32 +103,32 @@ num-traits        = { workspace = true }
 blake3 = { workspace = true }
 
 [features]
-# PATCH-P2-BOOT: multiboot2_compat DEPRECIE - active par defaut (workflow QEMU/GRUB actuel).
-# Phase 8 (exo-boot UEFI GPT) non complete. Sera retire apres migration UEFI-only.
-# Dev  QEMU/GRUB (defaut) : cargo build
+# PATCH-P2-BOOT: multiboot2_compat DEPRECATED - enabled by default (current QEMU/GRUB workflow).
+# Phase 8 (exo-boot UEFI GPT) incomplete. Will be removed after UEFI-only migration.
+# Dev  QEMU/GRUB (default): cargo build
 # Prod UEFI-only          : cargo build --release --no-default-features
 default = ["multiboot2_compat"]
 multiboot2_compat = []
 dev_no_vmm = []
 
-# FIX-AUDIT-V020-P1-1 : feature de durcissement de l'exécution.
-# Sans cette déclaration, le `#[cfg(feature = "strict_exec_signatures")]` de
-# process/lifecycle/exec.rs:do_execve() n'était JAMAIS compilé : la branche
-# `not(feature)` (warning seulement) restait active même en build « production »,
-# rendant la vérification de chaîne de confiance ED25519 purement cosmétique.
-# Activée → un binaire dont check_chain_of_trust() échoue est REFUSÉ
-# (ExecError::SignatureVerificationFailed) au lieu d'un simple avertissement.
-# Build durci : cargo build --release --features strict_exec_signatures
+# FIX-AUDIT-V020-P1-1: execution hardening feature.
+# Without this declaration, `#[cfg(feature = "strict_exec_signatures")]` in
+# process/lifecycle/exec.rs:do_execve() was NEVER compiled: the `not(feature)`
+# branch (warning only) remained active even in "production" builds,
+# making ED25519 chain-of-trust verification purely cosmetic.
+# Enabled → any binary failing check_chain_of_trust() is REJECTED
+# (ExecError::SignatureVerificationFailed) instead of emitting a mere warning.
+# Hardened build: cargo build --release --features strict_exec_signatures
 strict_exec_signatures = []
-# Alias tiret pour compatibilite CLI (`--features strict-exec-signatures`)
+# Hyphenated alias for CLI compatibility (`--features strict-exec-signatures`)
 strict-exec-signatures = ["strict_exec_signatures"]
-# Isole le port QEMU isa-debug-exit (0xf4) aux seuls builds de conformite/audit QEMU.
-# Desactive par defaut : 0 reference au port 0xf4 dans les noyaux standard et release.
+# Isolates the QEMU isa-debug-exit port (0xf4) exclusively to QEMU compliance/audit builds.
+# Disabled by default: zero references to port 0xf4 in standard and release kernels.
 qemu-compliance-exit = []
-# Confinement absolu des hooks d'injection de fautes destructives ExoPhoenix (P5.0 / F0).
-# Desactive par defaut : JAMAIS incluse dans default, make release ou EXO_PROFILE=pure.
+# Strict confinement of destructive ExoPhoenix fault-injection hooks (P5.0 / F0).
+# Disabled by default: NEVER included in default, make release, or EXO_PROFILE=pure.
 phoenix-fault-injection = []
 
-#  Cible par defaut (peut etre surchargee en ligne de commande) 
+# Default target (can be overridden on the command line)
 
-# Utiliser : cargo build --target ../x86_64-exo-os.json -Z build-std=core,alloc
+# Usage: cargo build --target ../x86_64-exo-os.json -Z build-std=core,alloc

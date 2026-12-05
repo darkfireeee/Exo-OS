@@ -1,4 +1,4 @@
-//! Module epoch — Gestion du journal d'epochs ExoFS (façade de câblage, EPOCH-01).
+//! Epoch module — ExoFS epoch journal management (wiring facade, EPOCH-01).
 
 pub mod epoch_barriers;
 pub mod epoch_checksum;
