@@ -15,7 +15,6 @@ pub mod gc;
 pub mod io;
 mod lifecycle;
 pub mod objects;
-pub mod observability;
 pub mod path;
 pub mod platform;
 pub mod posix_bridge;
