@@ -275,8 +275,6 @@ impl BlobWriteResult {
 
 /// Intermediate context after compression
 struct WriteContext {
-    #[allow(dead_code)]
-    blob_id: BlobId,
     original_size: u32,
     stored_size: u32,
     algo: CompressionType,
@@ -497,7 +495,6 @@ impl BlobWriter {
         let stored_size = encrypted_payload.len() as u32;
 
         Ok(WriteContext {
-            blob_id,
             original_size,
             stored_size,
             algo: effective_algo,

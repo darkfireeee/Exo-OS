@@ -34,10 +34,6 @@ const MAX_DECOMPRESSED_SIZE: usize = 512 * 1024 * 1024;
 /// Header flag: encrypted payload.
 const BLOB_FLAG_ENCRYPTED: u8 = 0b0000_0100;
 
-/// Minimum size of a valid blob on disk
-#[allow(dead_code)]
-const MIN_BLOB_DISK_SIZE: usize = BLOB_HEADER_SIZE;
-
 // ─────────────────────────────────────────────────────────────
 // Statistics
 // ─────────────────────────────────────────────────────────────

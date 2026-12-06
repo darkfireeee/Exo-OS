@@ -257,7 +257,6 @@ impl Default for DedupReader {
 
 pub struct DedupReadPipeline<'a> {
     reader: &'a DedupReader,
-    #[allow(dead_code)]
     writer: &'a DedupWriter,
 }
 
