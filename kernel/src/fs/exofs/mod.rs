@@ -18,7 +18,6 @@ pub mod objects;
 pub mod path;
 pub mod platform;
 pub mod posix_bridge;
-pub mod quota;
 pub mod recovery;
 pub mod snapshot;
 pub mod storage;
