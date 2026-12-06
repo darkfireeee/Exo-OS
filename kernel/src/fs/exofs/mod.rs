@@ -8,7 +8,6 @@ pub mod core;
 pub mod crypto;
 pub mod epoch;
 pub mod gc;
-pub mod io;
 mod lifecycle;
 pub mod objects;
 pub mod path;
