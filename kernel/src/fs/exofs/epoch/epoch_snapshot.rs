@@ -144,8 +144,7 @@ pub struct SnapshotDescriptor {
     /// ObjectId of the snapshotted root object.
     pub root_object_id: ObjectId,
     /// RAII pin — keeps the epoch alive as long as the snapshot exists.
-    #[allow(dead_code)]
-    pin: EpochPin,
+    _pin: EpochPin,
 }
 
 impl SnapshotDescriptor {
@@ -277,7 +276,7 @@ impl SnapshotRegistry {
             created_at: timestamp,
             expires_at,
             root_object_id,
-            pin,
+            _pin: pin,
         });
 
         inner.total_created = inner.total_created.saturating_add(1);

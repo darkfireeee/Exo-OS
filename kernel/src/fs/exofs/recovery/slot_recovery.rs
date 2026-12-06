@@ -223,8 +223,6 @@ struct SlotCandidate {
     valid: bool,
     slot_id: SlotId,
     header: SlotHeaderDisk,
-    #[allow(dead_code)]
-    lba: u64,
 }
 
 impl SlotCandidate {
@@ -247,7 +245,6 @@ impl SlotCandidate {
                 free_blobs: 0,
                 header_hash: [0; 32],
             },
-            lba: 0,
         }
     }
 }
@@ -288,7 +285,6 @@ impl SlotRecovery {
                         valid: true,
                         slot_id,
                         header: hdr,
-                        lba,
                     };
                     valid_mask |= 1 << i;
                 }

@@ -390,8 +390,6 @@ use alloc::collections::BTreeMap;
 /// Destruction scheduler entry.
 #[derive(Debug, Clone)]
 struct ShredEntry {
-    #[allow(dead_code)]
-    blob_id: u64,
     blob_size: u64,
     policy: ShredPolicy,
     accesses: u64,
@@ -405,8 +403,6 @@ struct ShredEntry {
 /// which blobs must be shredded.
 pub struct ShredScheduler {
     entries: BTreeMap<u64, ShredEntry>, // blob_id → entry
-    #[allow(dead_code)]
-    next_seq: u64,
     max_items: usize,
 }
 
@@ -415,7 +411,6 @@ impl ShredScheduler {
     pub fn new(max_items: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
-            next_seq: 0,
             max_items,
         }
     }
@@ -435,7 +430,6 @@ impl ShredScheduler {
             return Err(ExofsError::NoMemory);
         }
         let entry = ShredEntry {
-            blob_id,
             blob_size,
             policy,
             accesses: 0,

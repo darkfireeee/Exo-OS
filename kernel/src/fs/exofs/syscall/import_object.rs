@@ -301,21 +301,7 @@ pub fn import_source_blob_id(data: &[u8]) -> ExofsResult<BlobId> {
 use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
-    use super::super::export_object;
     use super::*;
-
-    #[allow(dead_code)]
-    fn payload() -> &'static [u8] {
-        b"hello exofs import payload"
-    }
-
-    #[allow(dead_code)]
-    fn make_export() -> Vec<u8> {
-        let content = payload();
-        let bid = BlobId::from_bytes_blake3(content);
-        BLOB_CACHE.insert(bid, content.to_vec()).ok();
-        export_object::export_blob_pub(&bid, 0).test_unwrap()
-    }
 
     #[test]
     fn test_import_args_size() {

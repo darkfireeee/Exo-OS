@@ -184,8 +184,8 @@ impl SecretReader {
         payload.len() >= 4 && payload[0..4] == SECRET_MAGIC
     }
 
-    /// Returns the raw key (for internal security inspection only).
-    #[allow(dead_code)]
+    /// Returns the raw key (for internal security inspection in unit tests).
+    #[cfg(test)]
     pub(crate) fn raw_key(&self) -> &[u8; 32] {
         &self.key.0
     }
@@ -396,8 +396,6 @@ use alloc::collections::BTreeMap;
 
 /// Decryption cache entry.
 struct CacheEntry {
-    #[allow(dead_code)]
-    payload_hash: u64,
     plaintext: Vec<u8>,
 }
 
@@ -457,7 +455,6 @@ impl CachingSecretReader {
             .try_insert_compat(
                 key,
                 CacheEntry {
-                    payload_hash: key,
                     plaintext: plain,
                 },
             )

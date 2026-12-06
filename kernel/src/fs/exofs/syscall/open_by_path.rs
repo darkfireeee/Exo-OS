@@ -24,24 +24,12 @@ use alloc::vec::Vec;
 // open() flag constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[allow(dead_code)]
-const O_RDONLY: u32 = 0x0000;
-#[allow(dead_code)]
 const O_WRONLY: u32 = 0x0001;
-#[allow(dead_code)]
 const O_RDWR: u32 = 0x0002;
-#[allow(dead_code)]
 const O_CREAT: u32 = 0x0040;
-#[allow(dead_code)]
 const O_EXCL: u32 = 0x0080;
-#[allow(dead_code)]
 const O_TRUNC: u32 = 0x0200;
-#[allow(dead_code)]
 const O_APPEND: u32 = 0x0400;
-#[allow(dead_code)]
-const O_NONBLOCK: u32 = 0x0800;
-#[allow(dead_code)]
-const O_CLOEXEC: u32 = 0x0008_0000;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Combined path_resolve + object_open logic

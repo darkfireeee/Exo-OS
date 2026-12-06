@@ -201,12 +201,8 @@ pub const ASYNC_IO_QUEUE_DEPTH: usize = 256;
 #[derive(Clone, Copy)]
 struct AsyncIoSlot {
     op_id: u64,
-    #[allow(dead_code)]
-    kind: u8,
     state: u8,
     bytes: u64,
-    #[allow(dead_code)]
-    blob_id: [u8; 32],
     result: i32,
 }
 
@@ -214,10 +210,8 @@ impl AsyncIoSlot {
     const fn empty() -> Self {
         Self {
             op_id: 0,
-            kind: 0,
             state: 0,
             bytes: 0,
-            blob_id: [0u8; 32],
             result: 0,
         }
     }
@@ -283,7 +277,7 @@ impl AsyncIoQueue {
     }
 
     /// Submits an operation to the queue. Returns the op_id.
-    pub fn submit(&self, kind: AsyncOpKind, blob_id: [u8; 32]) -> ExofsResult<u64> {
+    pub fn submit(&self, _kind: AsyncOpKind, _blob_id: [u8; 32]) -> ExofsResult<u64> {
         self.acquire();
         let result = (|| {
             if self.count.load(Ordering::Relaxed) as usize >= ASYNC_IO_QUEUE_DEPTH {
@@ -296,10 +290,8 @@ impl AsyncIoQueue {
                 let slots = &mut *self.slots.get();
                 slots[tail] = AsyncIoSlot {
                     op_id,
-                    kind: kind as u8,
                     state: AsyncState::Pending as u8,
                     bytes: 0,
-                    blob_id,
                     result: 0,
                 };
             }

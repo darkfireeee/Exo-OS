@@ -423,13 +423,6 @@ mod tests {
     use super::*;
     // use crate::fs::exofs::storage::layout::HEAP_START_OFFSET;
 
-    #[allow(dead_code)]
-    fn make_valid_sb(epoch: u64) -> ExoSuperblockDisk {
-        ExoSuperblockDisk::new_volume(64 * 1024 * 1024, b"test", [1u8; 16], 1000 + epoch)
-        // Note: epoch is not in new_volume, overridden here.
-        // In practice a setter would be used.
-    }
-
     #[test]
     fn test_mirror_index_all() {
         let all = MirrorIndex::all();

@@ -1,16 +1,8 @@
-#![allow(unused_imports, dead_code)]
-use alloc::collections::btree_map::Entry;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use crate::fs::exofs::posix_bridge::inode_emulation::{
-    decode_inode_entry, encode_inode_entry, inode_flags, InodeEntry, ObjectIno, INODE_EMULATION,
-};
+use crate::fs::exofs::posix_bridge::inode_emulation::{inode_flags, ObjectIno, INODE_EMULATION};
 use crate::fs::exofs::syscall::object_store;
 use crate::fs::exofs::syscall::object_write::{persist_cached_blob_if_disk, reject_if_immutable};
 use crate::fs::exofs::syscall::quota_query::{check_quota, quota_add_usage, quota_sub_usage};
@@ -405,6 +397,6 @@ pub fn reset_vfs_state_for_test() {
     INODE_EMULATION.clear();
     BLOB_CACHE.flush_all_force();
     object_store::OBJECT_STORE.reset_all();
-    VFS_REGISTERED.store(false, Ordering::Release);
+    VFS_REGISTERED.store(false, core::sync::atomic::Ordering::Release);
 }
 

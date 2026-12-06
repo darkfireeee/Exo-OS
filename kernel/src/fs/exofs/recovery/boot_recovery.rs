@@ -120,18 +120,6 @@ impl BootRecoveryResult {
 
 // ── Internal steps ───────────────────────────────────────────────────────────
 
-/// Internal progress of the boot recovery sequence (for progressive checkpoints).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-enum BootStep {
-    Init,
-    SlotSelected,
-    EpochVerified,
-    ReplayDone,
-    FsckDone,
-    Complete,
-}
-
 // ── Recovery in progress (atomic guard) ──────────────────────────────────────
 
 /// `true` if a boot recovery sequence is in progress.

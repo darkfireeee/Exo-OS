@@ -53,23 +53,6 @@ const _: () = assert!(
     "PathResolveResult ABI size changed — verifier syscall path_resolve"
 );
 
-impl PathResolveResult {
-    #[allow(dead_code)]
-    fn zeroed() -> Self {
-        Self {
-            blob_id: [0u8; 32],
-            object_id: [0u8; 32],
-            object_kind: 0,
-            _pad: [0u8; 7],
-            size_bytes: 0,
-            epoch_id: 0,
-            link_count: 0,
-            flags: 0,
-            _reserved: [0u8; 8],
-        }
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Path resolution (internal logic)
 // ─────────────────────────────────────────────────────────────────────────────
