@@ -4,7 +4,6 @@
 //! live outside `exofs/` in `crate::fs::exofs_hal` behind `platform::ExofsPlatform`.
 
 pub mod cache;
-pub mod compress;
 pub mod core;
 pub mod crypto;
 pub mod dedup;
