@@ -14,7 +14,6 @@ pub mod export;
 pub mod gc;
 pub mod io;
 mod lifecycle;
-pub mod numa;
 pub mod objects;
 pub mod observability;
 pub mod path;
