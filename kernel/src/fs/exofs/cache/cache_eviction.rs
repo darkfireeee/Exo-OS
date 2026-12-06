@@ -37,9 +37,6 @@ struct EntryMeta {
     clock_ref: bool,
     /// Size in bytes.
     size: u64,
-    /// Insertion ticks.
-    #[allow(dead_code)]
-    inserted_at: u64,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -86,7 +83,6 @@ impl EvictionPolicy {
                 freq: 1,
                 clock_ref: true,
                 size,
-                inserted_at: clock,
             },
         );
         self.n_entries = self.n_entries.wrapping_add(1);

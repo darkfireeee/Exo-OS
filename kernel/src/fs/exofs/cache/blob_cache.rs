@@ -41,9 +41,6 @@ struct BlobEntry {
     len: usize,
     /// `true` if entry was modified and not yet written to disk.
     dirty: bool,
-    /// Insertion ticks.
-    #[allow(dead_code)]
-    inserted_at: u64,
     /// Last access ticks.
     last_accessed: u64,
     /// Number of accesses.
@@ -58,7 +55,6 @@ impl BlobEntry {
             snapshot: None,
             len,
             dirty: false,
-            inserted_at: now,
             last_accessed: now,
             access_count: 1,
         };
