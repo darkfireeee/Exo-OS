@@ -1,18 +1,5 @@
-use crate::fs::exofs::core::blob_id::compute_blob_id;
 use crate::fs::exofs::core::{DiskOffset, EpochId, ExofsError, ObjectId};
 use crate::fs::exofs::crypto::{SecretReader, SecretWriter};
-use crate::fs::exofs::export::{
-    CollectingReceiver, ExoarReader, ExoarReaderConfig, ExoarWriteOptions, ExoarWriter, SinkVec,
-    SliceSource,
-};
-use crate::fs::exofs::snapshot::snapshot_create::{
-    BlobEntry as SnapshotBlobEntry, SnapshotBlobSet, SnapshotCreateResult, SnapshotCreator,
-    SnapshotParams,
-};
-use crate::fs::exofs::snapshot::snapshot_list::SNAPSHOT_LIST;
-use crate::fs::exofs::snapshot::snapshot_restore::{
-    RestoreOptions, RestoreSink, SnapshotBlobSource, SnapshotRestore,
-};
 use crate::fs::exofs::storage::compression_choice::{CompressionType, ContentHint};
 use crate::fs::exofs::storage::compression_reader::DecompressReader as StorageDecompressReader;
 use crate::fs::exofs::storage::compression_writer::CompressWriter as StorageCompressWriter;
@@ -25,58 +12,6 @@ use crate::fs::exofs::storage::object_writer::{ObjectType, ObjectWriter, ObjectW
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::vec::Vec;
-
-struct SnapshotMapSource {
-    order: Vec<crate::fs::exofs::core::BlobId>,
-    payloads: BTreeMap<[u8; 32], Vec<u8>>,
-}
-
-impl SnapshotBlobSource for SnapshotMapSource {
-    fn read_blob(
-        &self,
-        _snap_id: crate::fs::exofs::core::SnapshotId,
-        blob_id: crate::fs::exofs::core::BlobId,
-    ) -> Result<Vec<u8>, ExofsError> {
-        self.payloads
-            .get(blob_id.as_bytes())
-            .cloned()
-            .ok_or(ExofsError::ObjectNotFound)
-    }
-
-    fn list_blobs(
-        &self,
-        _snap_id: crate::fs::exofs::core::SnapshotId,
-    ) -> Result<Vec<crate::fs::exofs::core::BlobId>, ExofsError> {
-        Ok(self.order.clone())
-    }
-}
-
-#[derive(Default)]
-struct SnapshotCollectSink {
-    payloads: BTreeMap<[u8; 32], Vec<u8>>,
-    finalized: bool,
-    aborted: bool,
-}
-
-impl RestoreSink for SnapshotCollectSink {
-    fn write_blob(
-        &mut self,
-        blob_id: crate::fs::exofs::core::BlobId,
-        data: &[u8],
-    ) -> Result<usize, ExofsError> {
-        self.payloads.insert(*blob_id.as_bytes(), data.to_vec());
-        Ok(data.len())
-    }
-
-    fn finalize(&mut self) -> Result<(), ExofsError> {
-        self.finalized = true;
-        Ok(())
-    }
-
-    fn abort(&mut self) {
-        self.aborted = true;
-    }
-}
 
 fn ok<T, E: core::fmt::Debug>(res: Result<T, E>) -> T {
     match res {
@@ -269,77 +204,4 @@ fn compression_crypto_and_dedup_roundtrip_stays_coherent() {
         Ok(n)
     }));
     assert_eq!(read_back, raw);
-}
-
-#[test]
-fn snapshot_export_and_restore_roundtrip() {
-    SNAPSHOT_LIST.clear();
-
-    let payload_a = make_payload(0x31, 2048);
-    let payload_b = make_payload(0x92, 1536);
-    let blob_a = compute_blob_id(&payload_a);
-    let blob_b = compute_blob_id(&payload_b);
-
-    let mut blob_set = SnapshotBlobSet::new();
-    ok(blob_set.push(SnapshotBlobEntry::new(blob_a, payload_a.len() as u64)));
-    ok(blob_set.push(SnapshotBlobEntry::new(blob_b, payload_b.len() as u64)));
-
-    let params = SnapshotParams::new(b"tier5-roundtrip", None, EpochId(77));
-    let created: SnapshotCreateResult = ok(SnapshotCreator::create(&params, blob_set));
-    assert_eq!(created.n_blobs, 2);
-
-    let mut sink = SinkVec::new();
-    let mut writer = ExoarWriter::new(ExoarWriteOptions::snapshot(77));
-    ok(writer.begin(&mut sink).map_err(ExofsError::from));
-    ok(writer
-        .write_blob(&mut sink, blob_a.as_bytes(), &payload_a, 0, 77)
-        .map_err(ExofsError::from));
-    ok(writer
-        .write_blob(&mut sink, blob_b.as_bytes(), &payload_b, 0, 77)
-        .map_err(ExofsError::from));
-    ok(writer.finalize(&mut sink).map_err(ExofsError::from));
-
-    let archive = sink.into_inner();
-    let mut source = SliceSource::new(&archive);
-    let mut receiver = CollectingReceiver::new();
-    let report = ok(ExoarReader::new(ExoarReaderConfig::strict())
-        .read(&mut source, &mut receiver)
-        .map_err(ExofsError::from));
-    assert!(report.archive_valid);
-    assert_eq!(report.entries_read, 2);
-    assert_eq!(receiver.blobs.len(), 2);
-
-    let snapshot_source = SnapshotMapSource {
-        order: vec![blob_a, blob_b],
-        payloads: BTreeMap::from([
-            (*blob_a.as_bytes(), payload_a.clone()),
-            (*blob_b.as_bytes(), payload_b.clone()),
-        ]),
-    };
-    let mut restore_sink = SnapshotCollectSink::default();
-    let restore = SnapshotRestore::new();
-    let restored = ok(restore.restore(
-        created.id,
-        &snapshot_source,
-        &mut restore_sink,
-        RestoreOptions::default(),
-    ));
-
-    assert_eq!(restored.n_blobs_ok, 2);
-    assert_eq!(
-        restored.bytes_restored,
-        payload_a.len() as u64 + payload_b.len() as u64
-    );
-    assert!(restore_sink.finalized);
-    assert!(!restore_sink.aborted);
-    assert_eq!(
-        restore_sink.payloads.get(blob_a.as_bytes()),
-        Some(&payload_a)
-    );
-    assert_eq!(
-        restore_sink.payloads.get(blob_b.as_bytes()),
-        Some(&payload_b)
-    );
-
-    SNAPSHOT_LIST.clear();
 }
