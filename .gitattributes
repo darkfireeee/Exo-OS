@@ -11,3 +11,7 @@
 *.json text eol=lf
 *.ps1 text eol=lf
 *.py text eol=lf
+
+# Shell scripts run by make/WSL: a CRLF checkout (core.autocrlf=true) breaks bash
+*.sh text eol=lf
+*.bash text eol=lf
