@@ -52,7 +52,7 @@ pub struct WriteArgs {
 const _: () = assert!(core::mem::size_of::<WriteArgs>() == 32);
 
 impl WriteArgs {
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn defaults(offset: u64, count: u64) -> Self {
         Self {
             offset,

@@ -125,13 +125,6 @@ impl MetaEntry {
 // Binary format: magic(4) + count(4) + [MetaRaw]*count
 // MetaRaw: key_len(2) + val_len(2) + key + value
 
-/// Serialized header of a metadata block.
-#[allow(dead_code)]
-struct MetaBlockHeader {
-    magic: u32,
-    count: u32,
-}
-
 const RAW_HEADER_SIZE: usize = 8;
 
 /// Internal cache key for metadata: Blake3(blob_id || b"\xFE\xED")

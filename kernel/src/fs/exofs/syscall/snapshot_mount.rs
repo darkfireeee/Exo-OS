@@ -421,11 +421,6 @@ const MOUNT_ENTRY_SIZE: usize = 64;
 /// Maximum number of concurrent mounts.
 pub const MAX_MOUNTS: usize = 64;
 
-/// Flat table of active mounts (kernel-side bookkeeping).
-/// Entries with fd==0 are free.
-#[allow(dead_code)]
-static MOUNT_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 /// Serializes a list of MountEntries to userspace.
 /// OOM-02: try_reserve. RECUR-01: while.
 pub fn encode_mount_entries(entries: &[MountEntry]) -> ExofsResult<Vec<u8>> {

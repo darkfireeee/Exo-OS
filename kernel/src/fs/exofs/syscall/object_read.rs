@@ -48,7 +48,7 @@ pub struct ReadArgs {
 const _: () = assert!(core::mem::size_of::<ReadArgs>() == 24);
 
 impl ReadArgs {
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn defaults(offset: u64, count: u64) -> Self {
         Self {
             offset,
