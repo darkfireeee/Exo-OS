@@ -2,10 +2,9 @@
 //!
 //! Extracted from `exofs/cache/mod.rs` so `mod.rs` remains a pure wiring facade.
 
-use super::{
-    cache_pressure, CacheStatsSnapshot, BLOB_CACHE, CACHE_PRESSURE, CACHE_STATS, EXTENT_CACHE,
-    METADATA_CACHE, OBJECT_CACHE, PATH_CACHE,
-};
+use super::cache_pressure::{self, CACHE_PRESSURE};
+use super::cache_stats::{CacheStatsSnapshot, CACHE_STATS};
+use super::{BLOB_CACHE, EXTENT_CACHE, METADATA_CACHE, OBJECT_CACHE, PATH_CACHE};
 
 #[derive(Clone, Debug, Default)]
 pub struct CacheHealthReport {

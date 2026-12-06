@@ -2,10 +2,9 @@
 //!
 //! Extracted from `exofs/gc/mod.rs` so `mod.rs` remains a pure wiring facade.
 
-use super::{
-    GcMetricsSnapshot, GcStateSnapshot, ScheduleReason, GC_METRICS, GC_SCHEDULER, GC_STATE,
-    GC_THREAD, GC_TUNER,
-};
+use super::gc_metrics::{GcMetricsSnapshot, GC_METRICS};
+use super::gc_tuning::GC_TUNER;
+use super::{GcStateSnapshot, ScheduleReason, GC_SCHEDULER, GC_STATE, GC_THREAD};
 
 pub fn gc_init() {
     GC_SCHEDULER.set_enabled(true);
