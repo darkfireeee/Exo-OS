@@ -1,0 +1,110 @@
+# Configuration de l'équipe IA d'Exo-OS — lue par tools/agents/orchestrate.py
+# Mode d'emploi : docs/EQUIPE-IA.md
+
+[workflow]
+# hybrid : pause pour valider le plan, puis tout s'enchaîne jusqu'à « prêt à merger ».
+# auto   : aucune pause (le merge dans main reste toujours manuel).
+# assisted : pause après chaque étape.
+autonomy = "hybrid"
+max_fix_cycles = 3
+base_branch = "main"
+branch_prefix = "equipe/"
+# Worktrees hors du repo (chemin relatif à la racine du repo).
+worktrees_dir = "../Exo-OS-worktrees"
+# Lancer les portes sur main avant de coder, pour distinguer régression et dette existante.
+baseline = true
+# Réutiliser les résultats de baseline d'un même commit de base (même config de portes).
+reuse_baseline = true
+
+# ─── Neo : développeur et correcteur ─────────────────────────────────────────
+[neo]
+# "cli"    : l'orchestrateur lance la commande ci-dessous et attend la fin.
+# "manual" : l'orchestrateur écrit la consigne dans prompts/ puis se met en pause ;
+#            tu lances Neo toi-même, puis `orchestrate.py resume <id>`.
+mode = "cli"
+# Commande non interactive qui lance Neo. Variables substituées :
+#   {workdir}      worktree de la tâche (Neo y code et y commite)
+#   {prompt_file}  fichier Markdown contenant la consigne complète
+#   {task_dir}     dossier de la tâche (.agents/runs/<id>)
+#   {branch}       branche de travail     {task_id}   identifiant de la tâche
+# Neo = Gemini 4 Neon via la CLI d'Antigravity (`agy`, lancé dans le worktree).
+# Modèles : `agy models` (gemini-4-neon-low|medium|high|xhigh…). Quota : `agy usage`.
+# `--mode auto` n'est pas disponible sur ce compte : le mode par défaut de `agy -p`
+# accepte les éditions et les commandes (git, wsl) sans demander.
+command = [
+  "C:/Users/xavie/AppData/Local/agy/bin/agy.exe",
+  "--output-format", "json",
+  "--model", "gemini-4-neon-high",
+  "--add-dir", "{task_dir}",
+  "-p", "Tu es Neo, développeur de l'équipe IA d'Exo-OS. Ta consigne complète est dans le fichier {prompt_file} : lis-le en entier et exécute-la intégralement, dans le répertoire courant (le worktree de la tâche).",
+]
+# true : le contenu de la consigne est aussi envoyé sur l'entrée standard.
+prompt_on_stdin = false
+# Exécuter la commande dans WSL (chemins convertis en /mnt/c/...) plutôt que sous Windows.
+run_in_wsl = false
+timeout_minutes = 120
+
+# ─── Claude : architecte, reviewer, QA, superviseur ──────────────────────────
+[claude]
+command = "claude"
+timeout_minutes = 60
+# Modèle par rôle (alias acceptés par `claude --model`).
+[claude.models]
+architect = "opus"
+reviewer = "opus"
+qa = "sonnet"
+supervisor = "opus"
+
+# ─── Portes de qualité ───────────────────────────────────────────────────────
+# Lancées par l'orchestrateur lui-même dans WSL, dans le worktree, une première fois
+# sur la baseline (main), puis après chaque revue approuvée.
+#   blocking = true  : passe sur la baseline et échoue sur la branche → régression bloquante
+#   blocking = false : simple information transmise à la QA
+[gates_env]
+# Dossier de build WSL natif (beaucoup plus rapide que /mnt/c). {task_id} est substitué.
+cargo_target_dir = "~/.cache/exo-agents/{task_id}/target"
+
+[[gates]]
+name = "invariants"
+cmd = "python3 tools/audit_constants.py --fail-on-warn && python3 tools/check_service_order.py && python3 tools/check_phoenix_strata.py"
+blocking = true
+timeout_minutes = 10
+
+[[gates]]
+name = "structure"
+cmd = "python3 tools/check_crate_dag.py && python3 tools/check_ipc_policy_mirror.py && python3 tools/check_abi_sync.py && python3 tools/check_module_hygiene.py && python3 tools/check_arch_asm_border.py"
+blocking = true
+timeout_minutes = 10
+
+[[gates]]
+name = "workspace-check"
+cmd = "cargo check --workspace --quiet"
+blocking = true
+timeout_minutes = 40
+
+[[gates]]
+name = "kernel-tests"
+cmd = "make test"
+blocking = true
+timeout_minutes = 60
+
+[[gates]]
+name = "unsafe-contracts"
+cmd = "python3 tools/scan_unsafe_contracts.py --dir all"
+blocking = true
+# Le code de sortie = nombre de blocs unsafe sans contrat : régression s'il augmente.
+compare = "exit_code_le"
+timeout_minutes = 10
+
+[[gates]]
+name = "semgrep"
+cmd = "if command -v semgrep >/dev/null 2>&1; then semgrep --config tools/semgrep-rules/exoos.yaml kernel/ --error --quiet; else echo 'semgrep absent: porte ignoree'; fi"
+blocking = true
+timeout_minutes = 20
+
+# Exemple de porte optionnelle (clippy bare-metal, long) :
+# [[gates]]
+# name = "clippy"
+# cmd = "make check"
+# blocking = false
+# timeout_minutes = 40

@@ -51,3 +51,7 @@ states/
 .devcontainer
 .githooks
 .github/workflows
+
+# Équipe IA : mémoire de travail des tâches (tools/agents/orchestrate.py)
+.agents/runs/
+.agents/baselines/
