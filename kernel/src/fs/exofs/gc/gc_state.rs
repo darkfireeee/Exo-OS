@@ -192,9 +192,6 @@ struct GcStateInner {
     current_pass: GcPassStats,
     /// Counter of consecutive passes.
     consecutive_passes: u32,
-    /// Global logical tick (incremented by gc_thread on each iteration).
-    #[allow(dead_code)]
-    logical_tick: u64,
     /// Total number of passes performed since boot.
     total_passes: u64,
     /// Total number of aborted passes.
@@ -224,7 +221,6 @@ impl GcStateInner {
                 abort_reason: None,
             },
             consecutive_passes: 0,
-            logical_tick: 0,
             total_passes: 0,
             total_aborts: 0,
             total_bytes_freed: 0,

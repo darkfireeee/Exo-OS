@@ -83,17 +83,6 @@ struct ReferenceTrackerInner {
     stats: RefGraphStats,
 }
 
-impl ReferenceTrackerInner {
-    #[allow(dead_code)]
-    fn new() -> Self {
-        Self {
-            obj_to_blobs: BTreeMap::new(),
-            blob_to_subs: BTreeMap::new(),
-            stats: RefGraphStats::default(),
-        }
-    }
-}
-
 // ==============================================================================
 // ReferenceTracker — thread-safe facade
 // ==============================================================================

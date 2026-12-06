@@ -334,22 +334,7 @@ use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::exofs::core::{BlobId, ObjectId};
     use crate::fs::exofs::gc::epoch_scanner::EpochScanSnapshot;
-
-    #[allow(dead_code)]
-    fn oid(b: u8) -> ObjectId {
-        let mut a = [0u8; 32];
-        a[0] = b;
-        ObjectId(a)
-    }
-
-    #[allow(dead_code)]
-    fn bid(b: u8) -> BlobId {
-        let mut a = [0u8; 32];
-        a[0] = b;
-        BlobId(a)
-    }
 
     #[test]
     fn test_empty_scan_no_objects() {

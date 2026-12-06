@@ -67,11 +67,6 @@ impl RefEntry {
             create_epoch,
         }
     }
-
-    #[allow(dead_code)]
-    fn load_count(&self) -> u32 {
-        self.count.load(Ordering::Acquire)
-    }
 }
 
 // ==============================================================================
