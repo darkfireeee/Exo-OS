@@ -301,7 +301,6 @@ pub fn import_source_blob_id(data: &[u8]) -> ExofsResult<BlobId> {
 use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
-    use super::super::export_object;
     use super::*;
 
     #[test]

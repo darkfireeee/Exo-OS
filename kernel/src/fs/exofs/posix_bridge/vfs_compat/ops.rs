@@ -397,6 +397,6 @@ pub fn reset_vfs_state_for_test() {
     INODE_EMULATION.clear();
     BLOB_CACHE.flush_all_force();
     object_store::OBJECT_STORE.reset_all();
-    VFS_REGISTERED.store(false, Ordering::Release);
+    VFS_REGISTERED.store(false, core::sync::atomic::Ordering::Release);
 }
 
