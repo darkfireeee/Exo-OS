@@ -7,7 +7,6 @@
 
 use core::fmt;
 // FsError — VFS stub type (crate::fs::core not yet created)
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
     NoMemory,
