@@ -124,8 +124,6 @@ impl ContentHashResult {
 #[derive(Debug, Clone)]
 struct HashCacheEntry {
     result: ContentHashResult,
-    #[allow(dead_code)]
-    data_len: usize,
     accesses: u32,
 }
 
@@ -207,7 +205,6 @@ impl ContentHash {
             result.blake3,
             HashCacheEntry {
                 result,
-                data_len: data.len(),
                 accesses: 1,
             },
         );

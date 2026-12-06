@@ -24,9 +24,6 @@ use alloc::vec::Vec;
 pub const CDC_MIN_SIZE: usize = 2048; // 2 KiB minimum.
 pub const CDC_AVG_SIZE: usize = 8192; // 8 KiB target.
 pub const CDC_MAX_SIZE: usize = 65536; // 64 KiB maximum.
-/// Mask triggering a cut (log2(avg_size) bits to 0).
-#[allow(dead_code)]
-const CDC_MASK: u64 = (CDC_AVG_SIZE as u64) - 1; // = 0x1FFF
 /// Base of Rabin polynomial.
 const RABIN_BASE: u64 = 257;
 /// Mersenne prime modulus M61 = 2^61 - 1.
@@ -109,14 +106,6 @@ impl RollingHash {
         let h = h + term_new;
         self.hash = if h >= RABIN_MOD { h - RABIN_MOD } else { h };
         self.hash
-    }
-
-    /// Resets the window to zero.
-    #[allow(dead_code)]
-    fn reset(&mut self) {
-        self.window = [0u8; WINDOW_SIZE];
-        self.wpos = 0;
-        self.hash = 0;
     }
 }
 
