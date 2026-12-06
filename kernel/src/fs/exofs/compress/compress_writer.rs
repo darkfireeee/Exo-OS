@@ -68,8 +68,6 @@ impl CompressResult {
 /// ExoFS compressed blob writer.
 pub struct CompressWriter {
     choice: CompressionChoice,
-    #[allow(dead_code)]
-    threshold: CompressionThreshold,
 }
 
 impl CompressWriter {
@@ -77,15 +75,13 @@ impl CompressWriter {
     pub fn new(policy: CompressPolicy) -> Self {
         Self {
             choice: CompressionChoice::new(policy),
-            threshold: CompressionThreshold::default(),
         }
     }
 
     /// Creates a writer with a custom threshold.
-    pub fn with_threshold(policy: CompressPolicy, threshold: CompressionThreshold) -> Self {
+    pub fn with_threshold(policy: CompressPolicy, _threshold: CompressionThreshold) -> Self {
         Self {
             choice: CompressionChoice::new(policy),
-            threshold,
         }
     }
 
