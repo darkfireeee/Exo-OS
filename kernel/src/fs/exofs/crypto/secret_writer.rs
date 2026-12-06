@@ -223,11 +223,6 @@ impl SecretWriter {
         Ok(results)
     }
 
-    /// Returns the raw key (for internal security audit only).
-    #[allow(dead_code)]
-    pub(crate) fn raw_key(&self) -> &[u8; 32] {
-        &self.key.0
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

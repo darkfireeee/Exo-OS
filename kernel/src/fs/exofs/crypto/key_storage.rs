@@ -88,13 +88,6 @@ struct StorageTable {
 }
 
 impl StorageTable {
-    #[allow(dead_code)]
-    fn new() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-        }
-    }
-
     fn insert(&mut self, slot: KeySlotId, key: [u8; 32], kind: KeyKind) -> ExofsResult<()> {
         if self.entries.contains_key(&slot) {
             return Err(ExofsError::InternalError); // slot already occupied
@@ -162,11 +155,6 @@ impl StorageTable {
             .filter(|(_, e)| e.state == SlotState::Active)
             .map(|(&s, e)| (s, e.kind))
             .collect()
-    }
-
-    #[allow(dead_code)]
-    fn total(&self) -> usize {
-        self.entries.len()
     }
 }
 
