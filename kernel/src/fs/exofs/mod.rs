@@ -3,7 +3,6 @@
 //! Hardware adapters (VirtIO-Blk, ATA PIO, Multiboot2 ramdisk, x86 clock/RNG/trace)
 //! live outside `exofs/` in `crate::fs::exofs_hal` behind `platform::ExofsPlatform`.
 
-pub mod audit;
 pub mod cache;
 pub mod compress;
 pub mod core;
