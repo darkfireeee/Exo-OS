@@ -63,8 +63,6 @@ pub struct InodeEmulation {
     fwd: UnsafeCell<Vec<InodeEntry>>,
     spinlock: AtomicU64,
     next_ino: AtomicU64,
-    #[allow(dead_code)]
-    evict_cursor: AtomicU64,
 }
 
 unsafe impl Sync for InodeEmulation {}
@@ -78,7 +76,6 @@ impl InodeEmulation {
             fwd: UnsafeCell::new(Vec::new()),
             spinlock: AtomicU64::new(0),
             next_ino: AtomicU64::new(INO_RESERVED),
-            evict_cursor: AtomicU64::new(0),
         }
     }
 
