@@ -1113,6 +1113,22 @@ def wsl_home() -> str:
     return home
 
 
+def seed_worktree(cfg: dict, wt: Path) -> None:
+    """Copie dans le worktree les fichiers ignorés par git mais nécessaires au build
+    (ex. Cargo.lock non suivis avec `cargo --locked`). Jamais de secrets."""
+    for rel in cfg["workflow"].get("seed_files", []):
+        if ".secrets" in Path(rel).parts:
+            raise OrchestratorError(f"seed_files : {rel} est dans .secrets/, copie refusée.")
+        src, dst = REPO / rel, wt / rel
+        if not src.is_file():
+            log(f"   seed_files : {rel} absent du checkout principal, ignoré")
+            continue
+        if run(["git", "check-ignore", "-q", rel], cwd=REPO).returncode != 0:
+            raise OrchestratorError(f"seed_files : {rel} n'est pas ignoré par git (il créerait un diff sur la branche).")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
 def cmd_new(args, cfg: dict) -> None:
     instruction = Path(args.file).read_text("utf-8") if args.file else args.instruction
     if not instruction or not instruction.strip():
@@ -1155,6 +1171,7 @@ def cmd_new(args, cfg: dict) -> None:
     log(f"Création du worktree {wt} (branche {branch} depuis {wf['base_branch']} @ {base_sha[:10]})…")
     wt.parent.mkdir(parents=True, exist_ok=True)
     git("worktree", "add", "-q", "-b", branch, str(wt), base_sha)
+    seed_worktree(cfg, wt)
 
     shutil.copy2(RULES_FILE, tdir / "AGENTS.md")
     (tdir / "TASK.md").write_text(
@@ -1245,6 +1262,48 @@ def cmd_abort(args, cfg):
     task.journal("HUMAIN · tâche abandonnée")
     task.save()
     log(f"Tâche {task.id} abandonnée. Worktree et branche conservés ; pour les supprimer : {task.cli('cleanup')}")
+
+
+def cmd_rebaseline(args, cfg):
+    """Relance des portes sur le commit de base (porte ajoutée ou réparée après la baseline)."""
+    task = Task(args.id, cfg)
+    if task.mock:
+        raise OrchestratorError("`rebaseline` n'a pas de sens en simulation.")
+    if task.st["phase"] in TERMINAL or task.st.get("baseline") is None:
+        raise OrchestratorError("Baseline pas encore faite, ou tâche terminée : rien à relancer (voir `resume`).")
+    names = [g["name"] for g in task.cfg["gates"]]
+    wanted = [g.strip() for g in args.gates.split(",") if g.strip()] if args.gates else names
+    unknown = [g for g in wanted if g not in names]
+    if unknown:
+        raise OrchestratorError(f"Porte(s) inconnue(s) : {', '.join(unknown)} (disponibles : {', '.join(names)}).")
+    with TaskLock(task):
+        wt, branch, base = task.worktree, task.st["branch"], task.st["base_sha"]
+        if git("status", "--porcelain", cwd=wt):
+            raise OrchestratorError(f"Le worktree {wt} a des changements non commités : impossible de revenir à la base.")
+        head = git("rev-parse", "HEAD", cwd=wt)
+        out_dir = task.path("gates", "baseline")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        log(f"Retour temporaire du worktree sur la base {base[:10]} (branche {branch} @ {head[:10]} conservée)")
+        git("checkout", "-q", "--detach", base, cwd=wt)
+        try:
+            results = dict(task.st["baseline"])
+            for gate in task.cfg["gates"]:
+                if gate["name"] in wanted:
+                    log(f"▶  porte « {gate['name']} » (baseline, relance)")
+                    results[gate["name"]] = res = run_one_gate(task, gate, out_dir)
+                    log(f"   exit={res['exit']} · {minutes(res['duration'])}"
+                        + (f" · {res['passed']} tests OK" if res["passed"] else ""))
+        finally:
+            git("checkout", "-q", branch, cwd=wt)
+        if git("rev-parse", "HEAD", cwd=wt) != head:
+            raise OrchestratorError(f"Le worktree n'est pas revenu sur {branch} @ {head[:10]} : vérifie-le avant de reprendre.")
+        (out_dir / "results.json").write_text(json.dumps(results, indent=2), "utf-8")
+        shutil.copytree(out_dir, BASELINES / gates_key(task, base), dirs_exist_ok=True)
+        task.st["baseline"] = results
+        task.journal("BASELINE · relancée pour " + ", ".join(
+            f"{n} ({'ok' if results[n]['exit'] == 0 else 'échec ' + str(results[n]['exit'])})" for n in wanted))
+        task.save()
+    log(f"Baseline mise à jour. Pour continuer : {task.cli('resume')}")
 
 
 def cmd_cleanup(args, cfg):
@@ -1422,6 +1481,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("cleanup", help="supprimer le worktree (et la branche) d'une tâche terminée")
     p.add_argument("id")
     p.add_argument("--delete-branch", action="store_true", help="supprimer aussi la branche si elle est mergée")
+    p = sub.add_parser("rebaseline", help="relancer des portes sur le commit de base (porte ajoutée ou réparée)")
+    p.add_argument("id")
+    p.add_argument("--gates", help="portes à relancer, séparées par des virgules (par défaut : toutes)")
     p = sub.add_parser("status", help="état des tâches")
     p.add_argument("id", nargs="?")
     p = sub.add_parser("doctor", help="vérifier l'environnement")
@@ -1430,7 +1492,7 @@ def main(argv: list[str] | None = None) -> int:
 
     commands = {
         "new": cmd_new, "resume": cmd_resume, "approve": cmd_approve, "reject": cmd_reject,
-        "retry": cmd_retry, "abort": cmd_abort, "cleanup": cmd_cleanup, "status": cmd_status,
+        "retry": cmd_retry, "abort": cmd_abort, "rebaseline": cmd_rebaseline, "cleanup": cmd_cleanup, "status": cmd_status,
         "doctor": cmd_doctor,
     }
     try:

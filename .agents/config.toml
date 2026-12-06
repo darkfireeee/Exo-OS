@@ -15,6 +15,16 @@ worktrees_dir = "../Exo-OS-worktrees"
 baseline = true
 # Réutiliser les résultats de baseline d'un même commit de base (même config de portes).
 reuse_baseline = true
+# Fichiers ignorés par git mais nécessaires au build, copiés du checkout principal dans
+# chaque nouveau worktree (le Makefile compile avec `cargo --locked`). Jamais de secrets.
+seed_files = [
+  "userspace/Cargo.lock",
+  "libs/Cargo.lock",
+  "libs/wayland-rs/Cargo.lock",
+  "libs/vendors/libc/Cargo.lock",
+  "exo-boot/Cargo.lock",
+  "tests/exo-compliance/Cargo.lock",
+]
 
 # ─── Neo : développeur et correcteur ─────────────────────────────────────────
 [neo]
@@ -42,7 +52,8 @@ command = [
 prompt_on_stdin = false
 # Exécuter la commande dans WSL (chemins convertis en /mnt/c/...) plutôt que sous Windows.
 run_in_wsl = false
-timeout_minutes = 120
+# Un commit par étape, ~2 min de hook pre-commit chacun : prévoir large.
+timeout_minutes = 240
 
 # ─── Claude : architecte, reviewer, QA, superviseur ──────────────────────────
 [claude]
@@ -101,6 +112,16 @@ name = "semgrep"
 cmd = "if command -v semgrep >/dev/null 2>&1; then semgrep --config tools/semgrep-rules/exoos.yaml kernel/ --error --quiet; else echo 'semgrep absent: porte ignoree'; fi"
 blocking = true
 timeout_minutes = 20
+
+# Boot réel sous QEMU (TCG) sur une image ExoFS fraîche : montage, init, userspace,
+# puis quelques commandes exosh. Seule porte qui vérifie le FS de bout en bout.
+# Le Makefile construit l'ISO dans le `target/` du worktree (chemins codés en dur) :
+# CARGO_TARGET_DIR est donc retiré pour cette porte. Long (build ISO complet).
+[[gates]]
+name = "boot-smoke"
+cmd = 'env -u CARGO_TARGET_DIR timeout -k 30s 80m make qemu-shell-smoke; rc=$?; pkill -f "[q]emu-system-x86_64.*exoos-shell-qmp" || true; exit $rc'
+blocking = true
+timeout_minutes = 90
 
 # Exemple de porte optionnelle (clippy bare-metal, long) :
 # [[gates]]

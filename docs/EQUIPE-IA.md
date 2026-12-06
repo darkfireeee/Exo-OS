@@ -134,6 +134,7 @@ commité, et alerte si `main` a bougé.
 | `resume <id>` | reprend après une pause (Neo manuel, erreur, interruption) |
 | `retry <id> "consigne"` | après une escalade : un cycle de plus, avec tes consignes à Neo |
 | `status [<id>]` | état des tâches, avec le journal si tu donnes `<id>` |
+| `rebaseline <id> [--gates a,b]` | relance des portes sur le commit de base (porte ajoutée ou réparée après la baseline), puis `resume` |
 | `abort <id>` | abandonne (worktree et branche conservés) |
 | `cleanup <id> [--delete-branch]` | supprime le worktree et le cache de build WSL d'une tâche terminée |
 
@@ -160,6 +161,12 @@ brutes des agents (`logs/`) et des portes (`gates/`). Ce dossier est ignoré par
 - **Claude** est appelé en headless (`claude -p`) avec ton compte Claude Code : avec un
   abonnement, ces appels comptent dans tes limites d'usage. Le montant affiché dans le
   journal (« équiv. API ») est indicatif, il n'est pas facturé en plus.
+- **Porte `boot-smoke`** (`make qemu-shell-smoke`) : construit l'ISO complète dans le
+  `target/` du worktree puis démarre sous QEMU sur une image ExoFS fraîche (≈ 20 min). Les
+  scripts `.sh` doivent être en LF (`.gitattributes`) : avec `core.autocrlf=true`, un
+  worktree les extrait sinon en CRLF et `bash` échoue (`set: pipefail\r`). Les `Cargo.lock`
+  ignorés par git (`userspace/`, `libs/`…) sont copiés du checkout principal dans chaque
+  worktree (`seed_files` dans `.agents/config.toml`), car le Makefile compile en `--locked`.
 - **Une tâche à la fois** de préférence : deux tâches en parallèle se disputent WSL
   et le CPU pour les builds.
 
