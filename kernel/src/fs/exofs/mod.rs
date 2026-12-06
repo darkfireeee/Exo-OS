@@ -21,7 +21,6 @@ pub mod platform;
 pub mod posix_bridge;
 pub mod quota;
 pub mod recovery;
-pub mod relation;
 pub mod snapshot;
 pub mod storage;
 pub mod syscall;
