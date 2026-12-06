@@ -9,7 +9,6 @@ pub mod core;
 pub mod crypto;
 pub mod dedup;
 pub mod epoch;
-pub mod export;
 pub mod gc;
 pub mod io;
 mod lifecycle;
