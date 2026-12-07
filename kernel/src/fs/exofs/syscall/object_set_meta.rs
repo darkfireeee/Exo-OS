@@ -376,27 +376,13 @@ pub fn sys_exofs_object_set_meta(args_ptr: u64, cap_token: u64) -> i64 {
             return EINVAL;
         }
         let mut kbuf: Vec<u8> = Vec::new();
-        kbuf.try_reserve(kl).map_err(|_| -12i64).unwrap_or_default();
-        // SAFETY: security invariant verified by the calling function's preconditions.
-        unsafe {
-            let src = key_ptr as *const u8;
-            let mut i = 0usize;
-            while i < kl {
-                kbuf.push(*src.add(i));
-                i = i.wrapping_add(1);
-            }
+        if let Err(e) = super::validation::read_user_buf(key_ptr, kl as u64, &mut kbuf) {
+            return e;
         }
         let mut vbuf: Vec<u8> = Vec::new();
         if vl > 0 && val_ptr != 0 {
-            vbuf.try_reserve(vl).map_err(|_| -12i64).unwrap_or_default();
-            // SAFETY: security invariant verified by the calling function's preconditions.
-            unsafe {
-                let src = val_ptr as *const u8;
-                let mut i = 0usize;
-                while i < vl {
-                    vbuf.push(*src.add(i));
-                    i = i.wrapping_add(1);
-                }
+            if let Err(e) = super::validation::read_user_buf(val_ptr, vl as u64, &mut vbuf) {
+                return e;
             }
         }
         return match meta_set(blob_id, &kbuf, &vbuf) {

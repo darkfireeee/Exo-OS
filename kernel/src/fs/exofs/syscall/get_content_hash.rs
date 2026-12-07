@@ -117,15 +117,14 @@ fn verify_fd_hash(fd: u32, expected_ptr: u64) -> ExofsResult<ContentHashResult> 
         .get(&entry.blob_id)
         .ok_or(ExofsError::BlobNotFound)?;
     let mut expected = [0u8; HASH_SIZE];
-    // SAFETY: security invariant verified by the calling function's preconditions.
+    // SAFETY: copy_from_user validates USER_ADDR_MAX, null pointer, and overflow.
     unsafe {
-        let src = expected_ptr as *const u8;
-        let mut i = 0usize;
-        while i < HASH_SIZE {
-            expected[i] = *src.add(i);
-            i = i.wrapping_add(1);
-        }
-    }
+        super::validation::copy_from_user(
+            expected.as_mut_ptr(),
+            expected_ptr as *const u8,
+            HASH_SIZE,
+        )
+    }?;
     let ok = verify_hash(&data, &expected);
     let h = hash_data(&data);
     Ok(ContentHashResult {

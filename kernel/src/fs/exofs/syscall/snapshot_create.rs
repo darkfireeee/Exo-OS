@@ -236,17 +236,8 @@ pub fn sys_exofs_snapshot_create(
             return exofs_err_to_errno(ExofsError::PathTooLong);
         }
         let nl = req_nl;
-        if name_buf.try_reserve(nl).is_err() {
-            return exofs_err_to_errno(ExofsError::NoMemory);
-        }
-        // SAFETY: security invariant verified by the calling function's preconditions.
-        unsafe {
-            let src = args.name_ptr as *const u8;
-            let mut i = 0usize;
-            while i < nl {
-                name_buf.push(*src.add(i));
-                i = i.wrapping_add(1);
-            }
+        if let Err(e) = super::validation::read_user_buf(args.name_ptr, nl as u64, &mut name_buf) {
+            return e;
         }
     }
 
