@@ -107,7 +107,6 @@ pub use numbers::{
     SYS_EXOFS_OPEN_BY_PATH,
     // ExoFS 500-520
     SYS_EXOFS_PATH_RESOLVE,
-    SYS_EXOFS_QUOTA_QUERY,
     SYS_EXOFS_READDIR,
     SYS_EXOFS_RELATION_CREATE,
     SYS_EXOFS_RELATION_QUERY,
@@ -226,8 +225,8 @@ pub use crate::fs::exofs::syscall::{
     sys_exofs_gc_trigger, sys_exofs_get_content_hash, sys_exofs_object_create,
     sys_exofs_object_delete,
     sys_exofs_object_open, sys_exofs_object_read, sys_exofs_object_set_meta, sys_exofs_object_stat,
-    sys_exofs_object_write, sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_quota_query,
-    sys_exofs_readdir, sys_exofs_relation_create, sys_exofs_relation_query,
+    sys_exofs_object_write, sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_readdir,
+    sys_exofs_relation_create, sys_exofs_relation_query,
     sys_exofs_snapshot_create, sys_exofs_snapshot_mount, ExofsSyscallArgs,
 };
 

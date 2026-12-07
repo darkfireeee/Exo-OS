@@ -3,7 +3,6 @@
 //! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
-use super::quota_query::{check_quota, quota_add_usage};
 use super::validation::{exofs_err_to_errno, read_user_path_heap, write_user_struct, EFAULT};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
@@ -125,10 +124,6 @@ fn create_object(
     if args.initial_size > super::object_write::WRITE_MAX_BYTES as u64 {
         return Err(ExofsError::NoSpace);
     }
-    let existed_before = BLOB_CACHE.contains(&blob_id);
-    if !existed_before {
-        check_quota(args.owner_uid, args.initial_size, 1)?;
-    }
 
     // Propagate creation into the parent directory so readdir can list
     // children. Directories themselves also receive their own empty
@@ -143,7 +138,6 @@ fn create_object(
     }
 
     let mut actual_size = BLOB_CACHE.len(&blob_id).unwrap_or(0) as u64;
-    let mut quota_object_added = false;
 
     // O_TRUNC: empty existing content.
     if args.flags & super::object_fd::open_flags::O_TRUNC != 0 {
@@ -151,9 +145,6 @@ fn create_object(
             let dir_index = PathIndex::new(ObjectId([0u8; 32]));
             let bytes = dir_index.serialize()?;
             actual_size = bytes.len() as u64;
-            if !existed_before {
-                check_quota(args.owner_uid, actual_size, 1)?;
-            }
             BLOB_CACHE.insert(blob_id, bytes)?;
             BLOB_CACHE.mark_dirty(&blob_id).ok();
         } else {
@@ -162,14 +153,12 @@ fn create_object(
             BLOB_CACHE.mark_dirty(&blob_id).ok();
             actual_size = 0;
         }
-        quota_object_added = !existed_before;
     } else if !BLOB_CACHE.contains(&blob_id) {
         // Create an initial payload only if it does not exist.
         if kind == ObjectKind::Directory {
             let dir_index = PathIndex::new(ObjectId([0u8; 32]));
             let bytes = dir_index.serialize()?;
             actual_size = bytes.len() as u64;
-            check_quota(args.owner_uid, actual_size, 1)?;
             BLOB_CACHE.insert(blob_id, bytes)?;
         } else if args.initial_size > 0 {
             let sz = args.initial_size as usize;
@@ -184,7 +173,6 @@ fn create_object(
             actual_size = 0;
         }
         BLOB_CACHE.mark_dirty(&blob_id).ok();
-        quota_object_added = true;
     }
 
     // Open an fd.
@@ -195,13 +183,6 @@ fn create_object(
         args.epoch_id,
         args.owner_uid,
     )?;
-
-    if quota_object_added {
-        if let Err(err) = quota_add_usage(args.owner_uid, actual_size, 1) {
-            OBJECT_TABLE.close(fd);
-            return Err(err);
-        }
-    }
 
     let object_id = object_id_from_blob_id(&blob_id);
 

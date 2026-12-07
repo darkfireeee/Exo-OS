@@ -6,7 +6,6 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::posix_bridge::inode_emulation::{inode_flags, InodeEntry, ObjectIno};
 use crate::fs::exofs::syscall::object_store;
 use crate::fs::exofs::syscall::object_write::{persist_cached_blob_if_disk, reject_if_immutable};
-use crate::fs::exofs::syscall::quota_query::{check_quota, quota_add_usage, quota_sub_usage};
 
 use super::*;
 
@@ -34,17 +33,8 @@ pub fn ensure_inode_blob_cached(entry: &InodeEntry) -> ExofsResult<BlobId> {
 pub fn resize_inode_data(entry: &InodeEntry, new_len: usize) -> ExofsResult<()> {
     let blob_id = ensure_inode_blob_cached(entry)?;
     reject_if_immutable(blob_id)?;
-    let current_len = BLOB_CACHE.len(&blob_id).unwrap_or(0);
-    if new_len > current_len {
-        check_quota(entry.uid, (new_len - current_len) as u64, 0)?;
-    }
     BLOB_CACHE.resize(blob_id, new_len)?;
     persist_cached_blob_if_disk(blob_id)?;
-    if new_len > current_len {
-        quota_add_usage(entry.uid, (new_len - current_len) as u64, 0)?;
-    } else if current_len > new_len {
-        quota_sub_usage(entry.uid, (current_len - new_len) as u64, 0)?;
-    }
     Ok(())
 }
 

@@ -257,7 +257,6 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_EXOFS_RELATION_CREATE => sys_exofs_relation_create,
         SYS_EXOFS_RELATION_QUERY => sys_exofs_relation_query,
         SYS_EXOFS_GC_TRIGGER => sys_exofs_gc_trigger,
-        SYS_EXOFS_QUOTA_QUERY => sys_exofs_quota_query,
         SYS_EXOFS_EPOCH_COMMIT => sys_exofs_epoch_commit,
         // ── ExoFS extensions (519–520) — FIX BUG-01 + BUG-02 ───────────────
         SYS_EXOFS_OPEN_BY_PATH => sys_exofs_open_by_path,

@@ -16,7 +16,6 @@ pub mod object_store;
 pub mod object_write;
 pub mod open_by_path;
 pub mod path_resolve;
-pub mod quota_query;
 pub mod readdir;
 pub mod relation_create;
 pub mod relation_query;
@@ -32,7 +31,7 @@ pub use dispatcher::{
     SYS_EXOFS_LAST, SYS_EXOFS_OBJECT_CREATE,
     SYS_EXOFS_OBJECT_DELETE, SYS_EXOFS_OBJECT_OPEN, SYS_EXOFS_OBJECT_READ,
     SYS_EXOFS_OBJECT_SET_META, SYS_EXOFS_OBJECT_STAT, SYS_EXOFS_OBJECT_WRITE,
-    SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_QUOTA_QUERY, SYS_EXOFS_READDIR,
+    SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_READDIR,
     SYS_EXOFS_RELATION_CREATE, SYS_EXOFS_RELATION_QUERY, SYS_EXOFS_SNAPSHOT_CREATE,
     SYS_EXOFS_SNAPSHOT_MOUNT,
 };
@@ -48,7 +47,6 @@ pub use object_stat::sys_exofs_object_stat;
 pub use object_write::sys_exofs_object_write;
 pub use open_by_path::sys_exofs_open_by_path;
 pub use path_resolve::sys_exofs_path_resolve;
-pub use quota_query::sys_exofs_quota_query;
 pub use readdir::sys_exofs_readdir;
 pub use relation_create::sys_exofs_relation_create;
 pub use relation_query::sys_exofs_relation_query;
