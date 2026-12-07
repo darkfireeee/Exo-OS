@@ -1,7 +1,7 @@
 # 08 — PHASE 7 : Installeur `exo` & Gestionnaire de Paquets (`exo-pkg`)
 
 ## 1. État Réel dans le Dépôt
-* Le format d'archive natif `.exoar` et les syscalls d'import/export d'objets ExoFS (`SYS_EXOFS_EXPORT_OBJECT = 516` et `SYS_EXOFS_IMPORT_OBJECT = 517`) sont déjà définis dans `kernel/src/syscall/numbers.rs` et `servers/syscall_abi/src/lib.rs`[cite: 5, 7, 18].
+* Le format d'archive natif `.exoar` sera parsé en userspace ; les syscalls d'import/export d'objets ExoFS (`SYS_EXOFS_EXPORT_OBJECT = 516` et `SYS_EXOFS_IMPORT_OBJECT = 517`, retirés en phase 3a) restent réservés dans `libs/exo-abi/src/numbers.rs`[cite: 5, 7, 18].
 * La crate `libs/exo-pkg` est déjà déclarée dans le workspace `libs/Cargo.toml` et liée à `exo-syscall-abi` (`libs/Cargo.lock`)[cite: 19].
 * **Écarts restants** :
   1. Le binaire utilisateur `exo` (sous-commandes `exo install`, `exo compat install`, `exo compat run`, `exo remove`, `exo list`, `exo doctor`) n'est pas encore câblé dans `userspace/` ni dans le routeur de commandes d'`exosh`[cite: 5, 6, 9, 10, 11].
@@ -15,7 +15,7 @@
 1. Dans `libs/exo-pkg/src/`, implémenter le cycle de vie complet d'un paquet `.exoar` :
    * **Lecture et Vérification de Signature (`7.8`)** : Avant toute extraction, calculer le digest SHA-512 / BLAKE3 de l'archive et vérifier sa signature Ed25519 via `crypto_server` (ou `exo-verity` contre `/etc/exoos/trusted_signing.pub`)[cite: 8, 10, 11, 15, 17]. Refuser immédiatement l'installation si la signature est absente ou invalide[cite: 10, 11].
    * **Affichage et Confirmation du Manifeste (`7.7`)** : Parser le manifeste du paquet (droits ExoFS requis, endpoints IPC cibles, accès réseau) et l'afficher sur le TTY au format Capability natif (`@token`, `rwxlksd`) en demandant confirmation à l'utilisateur[cite: 10, 11, 16].
-   * **Injection dans ExoFS (`7.1`)** : Extraire les objets dans `/apps/<pkg>/` via `SYS_EXOFS_IMPORT_OBJECT` (517) ou `SYS_EXOFS_OBJECT_CREATE` (504), créer les jetons de capacité correspondants via `SYS_EXO_CAP_CREATE` (320), et commiter l'epoch via `SYS_EXOFS_EPOCH_COMMIT` (518)[cite: 7, 10, 11, 16, 18].
+   * **Injection dans ExoFS (`7.1`)** : Extraire les objets dans `/apps/<pkg>/` en userspace via `SYS_EXOFS_OBJECT_CREATE` (504), créer les jetons de capacité correspondants via `SYS_EXO_CAP_CREATE` (320), et commiter l'epoch via `SYS_EXOFS_EPOCH_COMMIT` (518)[cite: 7, 10, 11, 16, 18].
    * **Désinstallation Propre (`exo remove <pkg>`, `7.6`)** : Révoquer tous les handles de capabilities du paquet via `SYS_EXO_CAP_REVOKE` (322), supprimer les objets de `/apps/<pkg>/` via `SYS_EXOFS_OBJECT_DELETE` (505), et commiter une nouvelle epoch.
 
 ### B. Mode `exo compat` et Jalons `calendar` & `curl` (`7.2`–`7.5`)

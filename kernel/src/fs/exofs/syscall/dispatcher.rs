@@ -5,8 +5,8 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    sys_exofs_epoch_commit, sys_exofs_export_object, sys_exofs_gc_trigger,
-    sys_exofs_get_content_hash, sys_exofs_import_object, sys_exofs_object_create,
+    sys_exofs_epoch_commit, sys_exofs_gc_trigger, sys_exofs_get_content_hash,
+    sys_exofs_object_create,
     sys_exofs_object_delete, sys_exofs_object_open, sys_exofs_object_read,
     sys_exofs_object_set_meta, sys_exofs_object_stat, sys_exofs_object_write,
     sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_quota_query, sys_exofs_readdir,
@@ -15,8 +15,8 @@ use super::{
 };
 
 pub use exo_abi::{
-    SYS_EXOFS_COUNT, SYS_EXOFS_EPOCH_COMMIT, SYS_EXOFS_EXPORT_OBJECT, SYS_EXOFS_FIRST,
-    SYS_EXOFS_GC_TRIGGER, SYS_EXOFS_GET_CONTENT_HASH, SYS_EXOFS_IMPORT_OBJECT, SYS_EXOFS_LAST,
+    SYS_EXOFS_COUNT, SYS_EXOFS_EPOCH_COMMIT, SYS_EXOFS_FIRST, SYS_EXOFS_GC_TRIGGER,
+    SYS_EXOFS_GET_CONTENT_HASH, SYS_EXOFS_LAST,
     SYS_EXOFS_OBJECT_CREATE, SYS_EXOFS_OBJECT_DELETE, SYS_EXOFS_OBJECT_OPEN, SYS_EXOFS_OBJECT_READ,
     SYS_EXOFS_OBJECT_SET_META, SYS_EXOFS_OBJECT_STAT, SYS_EXOFS_OBJECT_WRITE,
     SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_QUOTA_QUERY, SYS_EXOFS_READDIR,
@@ -85,12 +85,6 @@ pub fn dispatch_exofs_syscall(args: ExofsSyscallArgs) -> i64 {
         SYS_EXOFS_QUOTA_QUERY => {
             sys_exofs_quota_query(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6)
         }
-        SYS_EXOFS_EXPORT_OBJECT => {
-            sys_exofs_export_object(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6)
-        }
-        SYS_EXOFS_IMPORT_OBJECT => {
-            sys_exofs_import_object(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6)
-        }
         SYS_EXOFS_EPOCH_COMMIT => {
             sys_exofs_epoch_commit(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6)
         }
@@ -148,8 +142,6 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_EXOFS_RELATION_QUERY => "exofs_relation_query",
         SYS_EXOFS_GC_TRIGGER => "exofs_gc_trigger",
         SYS_EXOFS_QUOTA_QUERY => "exofs_quota_query",
-        SYS_EXOFS_EXPORT_OBJECT => "exofs_export_object",
-        SYS_EXOFS_IMPORT_OBJECT => "exofs_import_object",
         SYS_EXOFS_EPOCH_COMMIT => "exofs_epoch_commit",
         SYS_EXOFS_OPEN_BY_PATH => "exofs_open_by_path",
         SYS_EXOFS_READDIR => "exofs_readdir",
@@ -175,8 +167,6 @@ pub fn syscall_number(name: &[u8]) -> Option<u64> {
         (b"exofs_relation_query", SYS_EXOFS_RELATION_QUERY),
         (b"exofs_gc_trigger", SYS_EXOFS_GC_TRIGGER),
         (b"exofs_quota_query", SYS_EXOFS_QUOTA_QUERY),
-        (b"exofs_export_object", SYS_EXOFS_EXPORT_OBJECT),
-        (b"exofs_import_object", SYS_EXOFS_IMPORT_OBJECT),
         (b"exofs_epoch_commit", SYS_EXOFS_EPOCH_COMMIT),
         (b"exofs_open_by_path", SYS_EXOFS_OPEN_BY_PATH),
         (b"exofs_readdir", SYS_EXOFS_READDIR),
@@ -265,7 +255,7 @@ pub fn for_each_syscall_nr<F: FnMut(u64)>(mut f: F) {
     }
 }
 
-pub fn all_syscall_names() -> [&'static str; 19] {
+pub fn all_syscall_names() -> [&'static str; 17] {
     [
         "exofs_path_resolve",
         "exofs_object_open",
@@ -283,8 +273,6 @@ pub fn all_syscall_names() -> [&'static str; 19] {
         "exofs_relation_query",
         "exofs_gc_trigger",
         "exofs_quota_query",
-        "exofs_export_object",
-        "exofs_import_object",
         "exofs_epoch_commit",
     ]
 }

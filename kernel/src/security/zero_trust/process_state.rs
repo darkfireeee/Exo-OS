@@ -330,8 +330,6 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_EXOFS_SNAPSHOT_MOUNT
         | numbers::SYS_EXOFS_RELATION_CREATE
         | numbers::SYS_EXOFS_GC_TRIGGER
-        | numbers::SYS_EXOFS_EXPORT_OBJECT
-        | numbers::SYS_EXOFS_IMPORT_OBJECT
         | numbers::SYS_EXOFS_EPOCH_COMMIT => NO_FS | FS_READONLY,
         _ => 0,
     }
