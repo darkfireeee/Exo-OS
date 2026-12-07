@@ -134,7 +134,7 @@ commité, et alerte si `main` a bougé.
 | `resume <id>` | reprend après une pause (Neo manuel, erreur, interruption) |
 | `retry <id> "consigne"` | après une escalade : un cycle de plus, avec tes consignes à Neo |
 | `status [<id>]` | état des tâches, avec le journal si tu donnes `<id>` |
-| `rebaseline <id> [--gates a,b]` | relance des portes sur le commit de base (porte ajoutée ou réparée après la baseline), puis `resume` |
+| `rebaseline <id> [--gates a,b]` | relance des portes sur le commit de base (porte ajoutée ou modifiée après la baseline) ; si les portes ont déjà tourné sur la branche et que la QA attend, les remesure aussi sur la branche. Puis `resume` |
 | `abort <id>` | abandonne (worktree et branche conservés) |
 | `cleanup <id> [--delete-branch]` | supprime le worktree et le cache de build WSL d'une tâche terminée |
 

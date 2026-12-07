@@ -1303,6 +1303,26 @@ def cmd_rebaseline(args, cfg):
         task.journal("BASELINE · relancée pour " + ", ".join(
             f"{n} ({'ok' if results[n]['exit'] == 0 else 'échec ' + str(results[n]['exit'])})" for n in wanted))
         task.save()
+        # Gates already run on this branch head and QA not done yet: re-measure the branch side
+        # too, so both sides of the comparison come from the same gate command.
+        last = task.st.get("last_gates")
+        if last and task.st["phase"] == "qa":
+            rnd = last["round"]
+            rnd_dir = task.path("gates", rnd)
+            branch_res = json.loads((rnd_dir / "results.json").read_text("utf-8"))
+            for gate in task.cfg["gates"]:
+                if gate["name"] in wanted:
+                    log(f"▶  porte « {gate['name']} » ({rnd}, relance sur la branche)")
+                    branch_res[gate["name"]] = res = run_one_gate(task, gate, rnd_dir)
+                    log(f"   exit={res['exit']} · {minutes(res['duration'])}"
+                        + (f" · {res['passed']} tests OK" if res["passed"] else ""))
+            (rnd_dir / "results.json").write_text(json.dumps(branch_res, indent=2), "utf-8")
+            blocking, _ = summarize_gates(task, rnd, branch_res)
+            last["blocking"] = blocking
+            task.journal(f"PORTES {rnd} · relancées pour {', '.join(wanted)} · "
+                         + (f"RÉGRESSION bloquante : {', '.join(blocking)}" if blocking
+                            else "aucune régression bloquante"))
+            task.save()
     log(f"Baseline mise à jour. Pour continuer : {task.cli('resume')}")
 
 

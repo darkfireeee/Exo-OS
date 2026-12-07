@@ -89,7 +89,9 @@ timeout_minutes = 10
 
 [[gates]]
 name = "workspace-check"
-cmd = "cargo check --workspace --quiet"
+# --keep-going: without it cargo stops scheduling crates after the first failure,
+# so the error count (compared to the baseline) depends on build order.
+cmd = "cargo check --workspace --keep-going --quiet"
 blocking = true
 timeout_minutes = 40
 
