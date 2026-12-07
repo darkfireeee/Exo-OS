@@ -312,15 +312,8 @@ pub fn sys_exofs_relation_create(
     let mut name_buf: Vec<u8> = Vec::new();
     if args.name_ptr != 0 && args.name_len > 0 {
         let nl = (args.name_len as usize).min(RELATION_NAME_MAX);
-        name_buf.try_reserve(nl).unwrap_or(());
-        // SAFETY: security invariant verified by the calling function's preconditions.
-        unsafe {
-            let src = args.name_ptr as *const u8;
-            let mut i = 0usize;
-            while i < nl {
-                name_buf.push(*src.add(i));
-                i = i.wrapping_add(1);
-            }
+        if let Err(e) = super::validation::read_user_buf(args.name_ptr, nl as u64, &mut name_buf) {
+            return e;
         }
     }
     // FIX-SEC-T0.4: fake verify_cap removed; relation by path, gated in TIER 1.
@@ -578,5 +571,23 @@ mod advanced_tests {
             i = i.wrapping_add(1);
         }
         assert!(create_relation(&s, &[0xFF; 32], rel_kind::CHILD, 0, b"").is_err());
+    }
+
+    #[test]
+    fn test_relation_create_kernel_name_ptr_rejected() {
+        let args = RelationCreateArgs {
+            source_id: id(b"/rel/kaddr/src"),
+            target_id: id(b"/rel/kaddr/tgt"),
+            kind: rel_kind::CUSTOM,
+            _pad: [0u8; 7],
+            flags: 0,
+            _pad2: 0,
+            name_ptr: 0xFFFF_8000_0000_1000,
+            name_len: 1,
+            _pad3: 0,
+            _reserved: [0u8; 8],
+        };
+        let ret = sys_exofs_relation_create(&args as *const RelationCreateArgs as u64, 0, 0, 0, 0, 0);
+        assert_eq!(ret, EFAULT);
     }
 }

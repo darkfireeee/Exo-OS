@@ -376,27 +376,13 @@ pub fn sys_exofs_object_set_meta(args_ptr: u64, cap_token: u64) -> i64 {
             return EINVAL;
         }
         let mut kbuf: Vec<u8> = Vec::new();
-        kbuf.try_reserve(kl).map_err(|_| -12i64).unwrap_or_default();
-        // SAFETY: security invariant verified by the calling function's preconditions.
-        unsafe {
-            let src = key_ptr as *const u8;
-            let mut i = 0usize;
-            while i < kl {
-                kbuf.push(*src.add(i));
-                i = i.wrapping_add(1);
-            }
+        if let Err(e) = super::validation::read_user_buf(key_ptr, kl as u64, &mut kbuf) {
+            return e;
         }
         let mut vbuf: Vec<u8> = Vec::new();
         if vl > 0 && val_ptr != 0 {
-            vbuf.try_reserve(vl).map_err(|_| -12i64).unwrap_or_default();
-            // SAFETY: security invariant verified by the calling function's preconditions.
-            unsafe {
-                let src = val_ptr as *const u8;
-                let mut i = 0usize;
-                while i < vl {
-                    vbuf.push(*src.add(i));
-                    i = i.wrapping_add(1);
-                }
+            if let Err(e) = super::validation::read_user_buf(val_ptr, vl as u64, &mut vbuf) {
+                return e;
             }
         }
         return match meta_set(blob_id, &kbuf, &vbuf) {
@@ -546,5 +532,42 @@ mod tests {
             sys_exofs_object_set_meta(&args as *const SetMetaArgs as u64, 0),
             EINVAL
         );
+    }
+
+    #[test]
+    fn test_set_meta_kernel_key_ptr_rejected() {
+        let id = mk_blob(b"/meta/kernel_key_ptr");
+        let fd = OBJECT_TABLE
+            .open(
+                id,
+                crate::fs::exofs::syscall::object_fd::open_flags::O_RDWR,
+                4,
+                0,
+                0,
+            )
+            .test_unwrap();
+        let args = SetMetaArgs {
+            fd: fd as u64,
+            key_ptr: 0xFFFF_8000_0000_1000,
+            key_len: 1,
+            val_ptr: 0,
+            val_len: 0,
+            flags: meta_flags::SET as u64,
+        };
+        let ret = sys_exofs_object_set_meta(&args as *const SetMetaArgs as u64, 0);
+        assert_eq!(ret, EFAULT);
+
+        let key = b"k";
+        let args_val = SetMetaArgs {
+            fd: fd as u64,
+            key_ptr: key.as_ptr() as u64,
+            key_len: key.len() as u64,
+            val_ptr: 0xFFFF_8000_0000_1000,
+            val_len: 1,
+            flags: meta_flags::SET as u64,
+        };
+        let ret_val = sys_exofs_object_set_meta(&args_val as *const SetMetaArgs as u64, 0);
+        OBJECT_TABLE.close(fd);
+        assert_eq!(ret_val, EFAULT);
     }
 }

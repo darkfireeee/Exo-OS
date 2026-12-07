@@ -45,9 +45,9 @@ pub const RIGHT_SNAPSHOT_CREATE: u32 = 1 << 11;
 pub const RIGHT_RELATION_CREATE: u32 = 1 << 12;
 /// Right to manually trigger GC.
 pub const RIGHT_GC_TRIGGER: u32 = 1 << 13;
-/// Right to export objects via ExoAR/stream.
+/// Retired — was SYS_EXOFS_EXPORT_OBJECT (516). Bit reserved, do not reuse.
 pub const RIGHT_EXPORT: u32 = 1 << 14;
-/// Right to import blobs from an external archive.
+/// Retired — was SYS_EXOFS_IMPORT_OBJECT (517). Bit reserved, do not reuse.
 pub const RIGHT_IMPORT: u32 = 1 << 15;
 /// Administration right — full privileged access (format, reconfiguration).
 pub const RIGHT_ADMIN: u32 = 1 << 16;
@@ -235,16 +235,6 @@ pub fn has_relation_create(bits: u32) -> bool {
 #[inline]
 pub fn has_gc_trigger(bits: u32) -> bool {
     bits & RIGHT_GC_TRIGGER != 0
-}
-/// Checks whether a bitmask includes EXPORT.
-#[inline]
-pub fn has_export(bits: u32) -> bool {
-    bits & RIGHT_EXPORT != 0
-}
-/// Checks whether a bitmask includes IMPORT.
-#[inline]
-pub fn has_import(bits: u32) -> bool {
-    bits & RIGHT_IMPORT != 0
 }
 /// Checks whether a bitmask includes WRITE.
 #[inline]

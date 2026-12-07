@@ -9,9 +9,9 @@
 #![allow(clippy::let_and_return)]
 
 use crate::fs::exofs::core::rights::{
-    ALL_RIGHTS, RIGHT_ADMIN, RIGHT_CREATE, RIGHT_DELETE, RIGHT_EXPORT, RIGHT_GC_TRIGGER,
-    RIGHT_IMPORT, RIGHT_INSPECT_CONTENT, RIGHT_LIST, RIGHT_READ, RIGHT_RELATION_CREATE,
-    RIGHT_SETMETA, RIGHT_SNAPSHOT_CREATE, RIGHT_STAT, RIGHT_WRITE,
+    ALL_RIGHTS, RIGHT_ADMIN, RIGHT_CREATE, RIGHT_DELETE, RIGHT_GC_TRIGGER, RIGHT_INSPECT_CONTENT,
+    RIGHT_LIST, RIGHT_READ, RIGHT_RELATION_CREATE, RIGHT_SETMETA, RIGHT_SNAPSHOT_CREATE,
+    RIGHT_STAT, RIGHT_WRITE,
 };
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
@@ -151,8 +151,6 @@ pub enum CapabilityType {
     ExoFsGcTrigger,
     ExoFsQuotaQuery,
     ExoFsQuotaSet,
-    ExoFsExportObject,
-    ExoFsImportObject,
     ExoFsEpochCommit,
     ExoFsOpenByPathRead,
     ExoFsOpenByPathWrite,
@@ -180,8 +178,6 @@ pub const fn required_right_for(cap: CapabilityType) -> u32 {
         CapabilityType::ExoFsGcTrigger => RIGHT_GC_TRIGGER,
         CapabilityType::ExoFsQuotaQuery => RIGHT_READ,
         CapabilityType::ExoFsQuotaSet => RIGHT_ADMIN,
-        CapabilityType::ExoFsExportObject => RIGHT_EXPORT,
-        CapabilityType::ExoFsImportObject => RIGHT_IMPORT,
         CapabilityType::ExoFsEpochCommit => RIGHT_WRITE,
         CapabilityType::ExoFsOpenByPathRead => RIGHT_READ,
         CapabilityType::ExoFsOpenByPathWrite => RIGHT_WRITE,
@@ -218,9 +214,7 @@ pub unsafe fn copy_from_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsR
     if src.is_null() || dst.is_null() {
         return Err(ExofsError::InvalidArgument);
     }
-    #[cfg(not(test))]
     let src_addr = src as u64;
-    #[cfg(not(test))]
     if src_addr >= crate::syscall::validation::USER_ADDR_MAX
         || src_addr.checked_add(len as u64).map_or(true, |end| end > crate::syscall::validation::USER_ADDR_MAX)
     {
@@ -243,9 +237,7 @@ pub unsafe fn copy_to_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsRes
     if dst.is_null() || src.is_null() {
         return Err(ExofsError::InvalidArgument);
     }
-    #[cfg(not(test))]
     let dst_addr = dst as u64;
-    #[cfg(not(test))]
     if dst_addr >= crate::syscall::validation::USER_ADDR_MAX
         || dst_addr.checked_add(len as u64).map_or(true, |end| end > crate::syscall::validation::USER_ADDR_MAX)
     {
@@ -832,5 +824,42 @@ mod tests {
             verify_cap(0, CapabilityType::ExoFsObjectRead).unwrap_err(),
             EPERM
         );
+    }
+
+    #[test]
+    fn test_copy_from_user_kernel_addr_rejected() {
+        let mut dst = [0u8; 8];
+        // SAFETY: copy_from_user rejects addresses >= USER_ADDR_MAX before dereferencing src.
+        let res = unsafe {
+            copy_from_user(
+                dst.as_mut_ptr(),
+                0xFFFF_8000_0000_1000usize as *const u8,
+                dst.len(),
+            )
+        };
+        assert_eq!(res.unwrap_err(), ExofsError::InvalidArgument);
+    }
+
+    #[test]
+    fn test_copy_to_user_kernel_addr_rejected() {
+        let src = [0xAAu8; 8];
+        // SAFETY: copy_to_user rejects addresses >= USER_ADDR_MAX before dereferencing dst.
+        let res = unsafe {
+            copy_to_user(
+                0xFFFF_8000_0000_1000usize as *mut u8,
+                src.as_ptr(),
+                src.len(),
+            )
+        };
+        assert_eq!(res.unwrap_err(), ExofsError::InvalidArgument);
+    }
+
+    #[test]
+    fn test_copy_from_user_boundary_overflow() {
+        let mut dst = [0u8; 8];
+        let boundary_src = (crate::syscall::validation::USER_ADDR_MAX - 4) as usize as *const u8;
+        // SAFETY: copy_from_user rejects ranges crossing USER_ADDR_MAX before dereferencing src.
+        let res = unsafe { copy_from_user(dst.as_mut_ptr(), boundary_src, dst.len()) };
+        assert_eq!(res.unwrap_err(), ExofsError::InvalidArgument);
     }
 }

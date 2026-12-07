@@ -344,6 +344,7 @@ pub const SYS_EXOFS_RELATION_CREATE: u64 = 512;
 pub const SYS_EXOFS_RELATION_QUERY: u64 = 513;
 pub const SYS_EXOFS_GC_TRIGGER: u64 = 514;
 pub const SYS_EXOFS_QUOTA_QUERY: u64 = 515;
+// Retired (phase 3a) — handlers removed. Numbers reserved, do not reuse.
 pub const SYS_EXOFS_EXPORT_OBJECT: u64 = 516;
 pub const SYS_EXOFS_IMPORT_OBJECT: u64 = 517;
 pub const SYS_EXOFS_EPOCH_COMMIT: u64 = 518;

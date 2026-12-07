@@ -1,8 +1,8 @@
 //! # syscall/table/fs/exofs_wrappers.rs — Wrappers for native ExoFS calls
 
 pub use crate::fs::exofs::syscall::{
-    sys_exofs_epoch_commit, sys_exofs_export_object, sys_exofs_gc_trigger,
-    sys_exofs_get_content_hash, sys_exofs_import_object, sys_exofs_object_create,
+    sys_exofs_epoch_commit, sys_exofs_gc_trigger, sys_exofs_get_content_hash,
+    sys_exofs_object_create,
     sys_exofs_object_delete, sys_exofs_object_open, sys_exofs_object_read,
     sys_exofs_object_set_meta, sys_exofs_object_stat, sys_exofs_object_write,
     sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_quota_query, sys_exofs_readdir,

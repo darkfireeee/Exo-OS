@@ -117,15 +117,14 @@ fn verify_fd_hash(fd: u32, expected_ptr: u64) -> ExofsResult<ContentHashResult> 
         .get(&entry.blob_id)
         .ok_or(ExofsError::BlobNotFound)?;
     let mut expected = [0u8; HASH_SIZE];
-    // SAFETY: security invariant verified by the calling function's preconditions.
+    // SAFETY: copy_from_user validates USER_ADDR_MAX, null pointer, and overflow.
     unsafe {
-        let src = expected_ptr as *const u8;
-        let mut i = 0usize;
-        while i < HASH_SIZE {
-            expected[i] = *src.add(i);
-            i = i.wrapping_add(1);
-        }
-    }
+        super::validation::copy_from_user(
+            expected.as_mut_ptr(),
+            expected_ptr as *const u8,
+            HASH_SIZE,
+        )
+    }?;
     let ok = verify_hash(&data, &expected);
     let h = hash_data(&data);
     Ok(ContentHashResult {
@@ -558,5 +557,33 @@ mod advanced_tests {
     fn test_blob_merkle_root_missing() {
         let id = BlobId::from_bytes_blake3(b"/merkle/missing/xyz");
         assert!(blob_merkle_root(id).is_err());
+    }
+
+    #[test]
+    fn test_verify_hash_kernel_addr_rejected() {
+        let id = BlobId::from_bytes_blake3(b"/hash/kernel_addr_test");
+        BLOB_CACHE
+            .insert(id, b"content for hash verify".to_vec())
+            .test_unwrap();
+        let fd = OBJECT_TABLE
+            .open(
+                id,
+                crate::fs::exofs::syscall::object_fd::open_flags::O_RDONLY,
+                23,
+                0,
+                0,
+            )
+            .test_unwrap();
+        let mut out = ContentHashResult::default();
+        let ret = sys_exofs_get_content_hash(
+            fd as u64,
+            &mut out as *mut ContentHashResult as u64,
+            0xFFFF_8000_0000_1000,
+            hash_flags::VERIFY as u64,
+            0,
+            0,
+        );
+        OBJECT_TABLE.close(fd);
+        assert_eq!(ret, EINVAL);
     }
 }

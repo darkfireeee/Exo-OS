@@ -95,10 +95,8 @@ pub use numbers::{
     SYS_EXIT,
     SYS_EXIT_GROUP,
     SYS_EXOFS_EPOCH_COMMIT,
-    SYS_EXOFS_EXPORT_OBJECT,
     SYS_EXOFS_GC_TRIGGER,
     SYS_EXOFS_GET_CONTENT_HASH,
-    SYS_EXOFS_IMPORT_OBJECT,
     SYS_EXOFS_OBJECT_CREATE,
     SYS_EXOFS_OBJECT_DELETE,
     SYS_EXOFS_OBJECT_OPEN,
@@ -226,8 +224,8 @@ pub use fs_bridge::{
 /// Native ExoFS syscall entries exported for ABI and userland integration.
 pub use crate::fs::exofs::syscall::{
     dispatch_exofs_syscall, dispatch_exofs_syscall_counted, sys_exofs_epoch_commit,
-    sys_exofs_export_object, sys_exofs_gc_trigger, sys_exofs_get_content_hash,
-    sys_exofs_import_object, sys_exofs_object_create, sys_exofs_object_delete,
+    sys_exofs_gc_trigger, sys_exofs_get_content_hash, sys_exofs_object_create,
+    sys_exofs_object_delete,
     sys_exofs_object_open, sys_exofs_object_read, sys_exofs_object_set_meta, sys_exofs_object_stat,
     sys_exofs_object_write, sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_quota_query,
     sys_exofs_readdir, sys_exofs_relation_create, sys_exofs_relation_query,

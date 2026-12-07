@@ -236,17 +236,8 @@ pub fn sys_exofs_snapshot_create(
             return exofs_err_to_errno(ExofsError::PathTooLong);
         }
         let nl = req_nl;
-        if name_buf.try_reserve(nl).is_err() {
-            return exofs_err_to_errno(ExofsError::NoMemory);
-        }
-        // SAFETY: security invariant verified by the calling function's preconditions.
-        unsafe {
-            let src = args.name_ptr as *const u8;
-            let mut i = 0usize;
-            while i < nl {
-                name_buf.push(*src.add(i));
-                i = i.wrapping_add(1);
-            }
+        if let Err(e) = super::validation::read_user_buf(args.name_ptr, nl as u64, &mut name_buf) {
+            return e;
         }
     }
 
@@ -567,5 +558,37 @@ mod advanced_tests {
     #[test]
     fn test_check_snapshot_magic_false() {
         assert!(!check_snapshot_magic(&[0u8; 4]));
+    }
+
+    #[test]
+    fn test_snapshot_create_kernel_name_ptr_rejected() {
+        let src = make_src(b"/snap/kaddr_test");
+        let fd = OBJECT_TABLE
+            .open(
+                src,
+                crate::fs::exofs::syscall::object_fd::open_flags::O_RDONLY,
+                4,
+                0,
+                0,
+            )
+            .test_unwrap();
+        let args = SnapshotCreateArgs {
+            flags: snap_flags::READ_ONLY,
+            _pad: 0,
+            epoch_id: 0,
+            parent_id: [0u8; 32],
+            name_ptr: 0xFFFF_8000_0000_1000,
+            name_len: 1,
+        };
+        let ret = sys_exofs_snapshot_create(
+            fd as u64,
+            0,
+            &args as *const SnapshotCreateArgs as u64,
+            0,
+            0,
+            0,
+        );
+        OBJECT_TABLE.close(fd);
+        assert_eq!(ret, EFAULT);
     }
 }

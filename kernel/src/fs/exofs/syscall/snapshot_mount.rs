@@ -183,13 +183,14 @@ pub fn sys_exofs_snapshot_mount(
 
     // Read snapshot_id[32] from userspace.
     let mut raw_id = [0u8; 32];
-    // SAFETY: security invariant verified by the calling function's preconditions.
+    // SAFETY: copy_from_user validates USER_ADDR_MAX, null pointer, and overflow.
     unsafe {
-        let src = snap_id_ptr as *const u8;
-        let mut i = 0usize;
-        while i < 32 {
-            raw_id[i] = *src.add(i);
-            i = i.wrapping_add(1);
+        if let Err(e) = super::validation::copy_from_user(
+            raw_id.as_mut_ptr(),
+            snap_id_ptr as *const u8,
+            32,
+        ) {
+            return super::validation::exofs_err_to_errno(e);
         }
     }
     let snap_blob_id = BlobId(raw_id);
@@ -554,5 +555,11 @@ mod advanced_tests {
     #[test]
     fn test_active_mount_count_not_panic() {
         let _ = active_mount_count();
+    }
+
+    #[test]
+    fn test_snapshot_mount_kernel_id_ptr_rejected() {
+        let ret = sys_exofs_snapshot_mount(0xFFFF_8000_0000_1000, 0, 0, 0, 0, 0);
+        assert_eq!(ret, crate::fs::exofs::syscall::validation::EINVAL);
     }
 }
