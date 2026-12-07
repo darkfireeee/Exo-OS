@@ -338,6 +338,7 @@ pub const SYS_EXOFS_OBJECT_STAT: u64 = 506;
 pub const SYS_EXOFS_OBJECT_SET_META: u64 = 507;
 pub const SYS_EXOFS_GET_CONTENT_HASH: u64 = 508;
 pub const SYS_EXOFS_SNAPSHOT_CREATE: u64 = 509;
+// Retired (phase 3b) — handler removed. Number reserved, do not reuse.
 pub const SYS_EXOFS_SNAPSHOT_LIST: u64 = 510;
 pub const SYS_EXOFS_SNAPSHOT_MOUNT: u64 = 511;
 pub const SYS_EXOFS_RELATION_CREATE: u64 = 512;

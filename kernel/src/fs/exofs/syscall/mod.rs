@@ -21,7 +21,6 @@ pub mod readdir;
 pub mod relation_create;
 pub mod relation_query;
 pub mod snapshot_create;
-pub mod snapshot_list;
 pub mod snapshot_mount;
 pub mod validation;
 
@@ -35,7 +34,7 @@ pub use dispatcher::{
     SYS_EXOFS_OBJECT_SET_META, SYS_EXOFS_OBJECT_STAT, SYS_EXOFS_OBJECT_WRITE,
     SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_QUOTA_QUERY, SYS_EXOFS_READDIR,
     SYS_EXOFS_RELATION_CREATE, SYS_EXOFS_RELATION_QUERY, SYS_EXOFS_SNAPSHOT_CREATE,
-    SYS_EXOFS_SNAPSHOT_LIST, SYS_EXOFS_SNAPSHOT_MOUNT,
+    SYS_EXOFS_SNAPSHOT_MOUNT,
 };
 pub use epoch_commit::sys_exofs_epoch_commit;
 pub use gc_trigger::sys_exofs_gc_trigger;
@@ -54,5 +53,4 @@ pub use readdir::sys_exofs_readdir;
 pub use relation_create::sys_exofs_relation_create;
 pub use relation_query::sys_exofs_relation_query;
 pub use snapshot_create::sys_exofs_snapshot_create;
-pub use snapshot_list::sys_exofs_snapshot_list;
 pub use snapshot_mount::sys_exofs_snapshot_mount;

@@ -112,7 +112,6 @@ pub use numbers::{
     SYS_EXOFS_RELATION_CREATE,
     SYS_EXOFS_RELATION_QUERY,
     SYS_EXOFS_SNAPSHOT_CREATE,
-    SYS_EXOFS_SNAPSHOT_LIST,
     SYS_EXOFS_SNAPSHOT_MOUNT,
     SYS_EXO_CAP_CREATE,
     SYS_EXO_CAP_REVOKE,
@@ -229,7 +228,7 @@ pub use crate::fs::exofs::syscall::{
     sys_exofs_object_open, sys_exofs_object_read, sys_exofs_object_set_meta, sys_exofs_object_stat,
     sys_exofs_object_write, sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_quota_query,
     sys_exofs_readdir, sys_exofs_relation_create, sys_exofs_relation_query,
-    sys_exofs_snapshot_create, sys_exofs_snapshot_list, sys_exofs_snapshot_mount, ExofsSyscallArgs,
+    sys_exofs_snapshot_create, sys_exofs_snapshot_mount, ExofsSyscallArgs,
 };
 
 // Link to SyscallFrame defined in arch/

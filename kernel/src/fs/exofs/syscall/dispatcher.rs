@@ -11,7 +11,7 @@ use super::{
     sys_exofs_object_set_meta, sys_exofs_object_stat, sys_exofs_object_write,
     sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_quota_query, sys_exofs_readdir,
     sys_exofs_relation_create, sys_exofs_relation_query, sys_exofs_snapshot_create,
-    sys_exofs_snapshot_list, sys_exofs_snapshot_mount,
+    sys_exofs_snapshot_mount,
 };
 
 pub use exo_abi::{
@@ -21,7 +21,7 @@ pub use exo_abi::{
     SYS_EXOFS_OBJECT_SET_META, SYS_EXOFS_OBJECT_STAT, SYS_EXOFS_OBJECT_WRITE,
     SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_QUOTA_QUERY, SYS_EXOFS_READDIR,
     SYS_EXOFS_RELATION_CREATE, SYS_EXOFS_RELATION_QUERY, SYS_EXOFS_SNAPSHOT_CREATE,
-    SYS_EXOFS_SNAPSHOT_LIST, SYS_EXOFS_SNAPSHOT_MOUNT,
+    SYS_EXOFS_SNAPSHOT_MOUNT,
 };
 
 const ENOSYS: i64 = -38;
@@ -66,9 +66,6 @@ pub fn dispatch_exofs_syscall(args: ExofsSyscallArgs) -> i64 {
         }
         SYS_EXOFS_SNAPSHOT_CREATE => {
             sys_exofs_snapshot_create(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6)
-        }
-        SYS_EXOFS_SNAPSHOT_LIST => {
-            sys_exofs_snapshot_list(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6)
         }
         SYS_EXOFS_SNAPSHOT_MOUNT => {
             sys_exofs_snapshot_mount(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6)
@@ -136,7 +133,6 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_EXOFS_OBJECT_SET_META => "exofs_object_set_meta",
         SYS_EXOFS_GET_CONTENT_HASH => "exofs_get_content_hash",
         SYS_EXOFS_SNAPSHOT_CREATE => "exofs_snapshot_create",
-        SYS_EXOFS_SNAPSHOT_LIST => "exofs_snapshot_list",
         SYS_EXOFS_SNAPSHOT_MOUNT => "exofs_snapshot_mount",
         SYS_EXOFS_RELATION_CREATE => "exofs_relation_create",
         SYS_EXOFS_RELATION_QUERY => "exofs_relation_query",
@@ -161,7 +157,6 @@ pub fn syscall_number(name: &[u8]) -> Option<u64> {
         (b"exofs_object_set_meta", SYS_EXOFS_OBJECT_SET_META),
         (b"exofs_get_content_hash", SYS_EXOFS_GET_CONTENT_HASH),
         (b"exofs_snapshot_create", SYS_EXOFS_SNAPSHOT_CREATE),
-        (b"exofs_snapshot_list", SYS_EXOFS_SNAPSHOT_LIST),
         (b"exofs_snapshot_mount", SYS_EXOFS_SNAPSHOT_MOUNT),
         (b"exofs_relation_create", SYS_EXOFS_RELATION_CREATE),
         (b"exofs_relation_query", SYS_EXOFS_RELATION_QUERY),
@@ -255,7 +250,7 @@ pub fn for_each_syscall_nr<F: FnMut(u64)>(mut f: F) {
     }
 }
 
-pub fn all_syscall_names() -> [&'static str; 17] {
+pub fn all_syscall_names() -> [&'static str; 16] {
     [
         "exofs_path_resolve",
         "exofs_object_open",
@@ -267,7 +262,6 @@ pub fn all_syscall_names() -> [&'static str; 17] {
         "exofs_object_set_meta",
         "exofs_get_content_hash",
         "exofs_snapshot_create",
-        "exofs_snapshot_list",
         "exofs_snapshot_mount",
         "exofs_relation_create",
         "exofs_relation_query",

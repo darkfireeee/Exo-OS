@@ -253,7 +253,6 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_EXOFS_OBJECT_SET_META => sys_exofs_object_set_meta_abi,
         SYS_EXOFS_GET_CONTENT_HASH => sys_exofs_get_content_hash,
         SYS_EXOFS_SNAPSHOT_CREATE => sys_exofs_snapshot_create,
-        SYS_EXOFS_SNAPSHOT_LIST => sys_exofs_snapshot_list,
         SYS_EXOFS_SNAPSHOT_MOUNT => sys_exofs_snapshot_mount,
         SYS_EXOFS_RELATION_CREATE => sys_exofs_relation_create,
         SYS_EXOFS_RELATION_QUERY => sys_exofs_relation_query,
