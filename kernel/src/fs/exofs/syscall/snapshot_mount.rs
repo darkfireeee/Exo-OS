@@ -556,4 +556,10 @@ mod advanced_tests {
     fn test_active_mount_count_not_panic() {
         let _ = active_mount_count();
     }
+
+    #[test]
+    fn test_snapshot_mount_kernel_id_ptr_rejected() {
+        let ret = sys_exofs_snapshot_mount(0xFFFF_8000_0000_1000, 0, 0, 0, 0, 0);
+        assert_eq!(ret, crate::fs::exofs::syscall::validation::EINVAL);
+    }
 }

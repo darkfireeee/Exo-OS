@@ -533,4 +533,41 @@ mod tests {
             EINVAL
         );
     }
+
+    #[test]
+    fn test_set_meta_kernel_key_ptr_rejected() {
+        let id = mk_blob(b"/meta/kernel_key_ptr");
+        let fd = OBJECT_TABLE
+            .open(
+                id,
+                crate::fs::exofs::syscall::object_fd::open_flags::O_RDWR,
+                4,
+                0,
+                0,
+            )
+            .test_unwrap();
+        let args = SetMetaArgs {
+            fd: fd as u64,
+            key_ptr: 0xFFFF_8000_0000_1000,
+            key_len: 1,
+            val_ptr: 0,
+            val_len: 0,
+            flags: meta_flags::SET as u64,
+        };
+        let ret = sys_exofs_object_set_meta(&args as *const SetMetaArgs as u64, 0);
+        assert_eq!(ret, EFAULT);
+
+        let key = b"k";
+        let args_val = SetMetaArgs {
+            fd: fd as u64,
+            key_ptr: key.as_ptr() as u64,
+            key_len: key.len() as u64,
+            val_ptr: 0xFFFF_8000_0000_1000,
+            val_len: 1,
+            flags: meta_flags::SET as u64,
+        };
+        let ret_val = sys_exofs_object_set_meta(&args_val as *const SetMetaArgs as u64, 0);
+        OBJECT_TABLE.close(fd);
+        assert_eq!(ret_val, EFAULT);
+    }
 }

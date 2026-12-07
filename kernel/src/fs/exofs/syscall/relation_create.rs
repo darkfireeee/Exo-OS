@@ -572,4 +572,22 @@ mod advanced_tests {
         }
         assert!(create_relation(&s, &[0xFF; 32], rel_kind::CHILD, 0, b"").is_err());
     }
+
+    #[test]
+    fn test_relation_create_kernel_name_ptr_rejected() {
+        let args = RelationCreateArgs {
+            source_id: id(b"/rel/kaddr/src"),
+            target_id: id(b"/rel/kaddr/tgt"),
+            kind: rel_kind::CUSTOM,
+            _pad: [0u8; 7],
+            flags: 0,
+            _pad2: 0,
+            name_ptr: 0xFFFF_8000_0000_1000,
+            name_len: 1,
+            _pad3: 0,
+            _reserved: [0u8; 8],
+        };
+        let ret = sys_exofs_relation_create(&args as *const RelationCreateArgs as u64, 0, 0, 0, 0, 0);
+        assert_eq!(ret, EFAULT);
+    }
 }

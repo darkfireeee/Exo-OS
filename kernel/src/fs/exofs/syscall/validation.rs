@@ -825,4 +825,41 @@ mod tests {
             EPERM
         );
     }
+
+    #[test]
+    fn test_copy_from_user_kernel_addr_rejected() {
+        let mut dst = [0u8; 8];
+        // SAFETY: copy_from_user rejects addresses >= USER_ADDR_MAX before dereferencing src.
+        let res = unsafe {
+            copy_from_user(
+                dst.as_mut_ptr(),
+                0xFFFF_8000_0000_1000usize as *const u8,
+                dst.len(),
+            )
+        };
+        assert_eq!(res.unwrap_err(), ExofsError::InvalidArgument);
+    }
+
+    #[test]
+    fn test_copy_to_user_kernel_addr_rejected() {
+        let src = [0xAAu8; 8];
+        // SAFETY: copy_to_user rejects addresses >= USER_ADDR_MAX before dereferencing dst.
+        let res = unsafe {
+            copy_to_user(
+                0xFFFF_8000_0000_1000usize as *mut u8,
+                src.as_ptr(),
+                src.len(),
+            )
+        };
+        assert_eq!(res.unwrap_err(), ExofsError::InvalidArgument);
+    }
+
+    #[test]
+    fn test_copy_from_user_boundary_overflow() {
+        let mut dst = [0u8; 8];
+        let boundary_src = (crate::syscall::validation::USER_ADDR_MAX - 4) as usize as *const u8;
+        // SAFETY: copy_from_user rejects ranges crossing USER_ADDR_MAX before dereferencing src.
+        let res = unsafe { copy_from_user(dst.as_mut_ptr(), boundary_src, dst.len()) };
+        assert_eq!(res.unwrap_err(), ExofsError::InvalidArgument);
+    }
 }

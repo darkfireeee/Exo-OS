@@ -558,4 +558,32 @@ mod advanced_tests {
         let id = BlobId::from_bytes_blake3(b"/merkle/missing/xyz");
         assert!(blob_merkle_root(id).is_err());
     }
+
+    #[test]
+    fn test_verify_hash_kernel_addr_rejected() {
+        let id = BlobId::from_bytes_blake3(b"/hash/kernel_addr_test");
+        BLOB_CACHE
+            .insert(id, b"content for hash verify".to_vec())
+            .test_unwrap();
+        let fd = OBJECT_TABLE
+            .open(
+                id,
+                crate::fs::exofs::syscall::object_fd::open_flags::O_RDONLY,
+                23,
+                0,
+                0,
+            )
+            .test_unwrap();
+        let mut out = ContentHashResult::default();
+        let ret = sys_exofs_get_content_hash(
+            fd as u64,
+            &mut out as *mut ContentHashResult as u64,
+            0xFFFF_8000_0000_1000,
+            hash_flags::VERIFY as u64,
+            0,
+            0,
+        );
+        OBJECT_TABLE.close(fd);
+        assert_eq!(ret, EINVAL);
+    }
 }
