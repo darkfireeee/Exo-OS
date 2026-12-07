@@ -325,6 +325,27 @@ mod tests {
     }
 
     #[test]
+    fn test_retired_syscalls_return_enosys() {
+        // Retired syscalls: 510 (snapshot_list), 515 (quota_query),
+        // 516 (export_object), 517 (import_object).
+        let retired = [510u64, 515, 516, 517];
+        let mut i = 0usize;
+        while i < retired.len() {
+            let args = ExofsSyscallArgs {
+                nr: retired[i],
+                ..ExofsSyscallArgs::default()
+            };
+            assert_eq!(
+                dispatch_exofs_syscall(args),
+                ENOSYS,
+                "retired syscall {} must return ENOSYS",
+                retired[i]
+            );
+            i = i.wrapping_add(1);
+        }
+    }
+
+    #[test]
     fn test_dispatch_null_args_returns_efault() {
         let mut nr = SYS_EXOFS_FIRST;
         while nr <= SYS_EXOFS_LAST {
