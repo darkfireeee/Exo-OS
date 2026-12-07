@@ -20,13 +20,10 @@ pub mod tricolor;
 
 pub use blob_gc::{BlobGcConfig, GcPassResult, BLOB_GC};
 pub use blob_refcount::{BLOB_REFCOUNT, GC_MIN_DEFERRED_EPOCHS};
-pub use cycle_detector::{CycleDetectStats, DetectedCycle, CYCLE_DETECTOR};
 pub use epoch_scanner::{BlobLookup, EmptyBlobLookup, EpochScanSnapshot, ScanStats, EPOCH_SCANNER};
-pub use gc_metrics::{GcMetricsSnapshot, GC_METRICS};
 pub use gc_scheduler::{GcSchedulerStats, ScheduleDecision, ScheduleReason, GC_SCHEDULER};
 pub use gc_state::{GcPassStats, GcPhase, GcStateSnapshot, GC_STATE};
 pub use gc_thread::{gc_thread_entry, GcThread, GcThreadControl, GcThreadStats, GC_THREAD};
-pub use gc_tuning::{GcSystemState, GcTriggerReason, GcTuningParams, GC_TUNER};
 pub use inline_gc::{
     InlineGcResult, InlineGcStats, InlineObjectEntry, INLINE_DATA_THRESHOLD, INLINE_GC,
 };
@@ -38,7 +35,3 @@ pub use orphan_collector::{OrphanResult, ORPHAN_COLLECTOR};
 pub use reference_tracker::{ReferenceTracker, REFERENCE_TRACKER};
 pub use relation_walker::{RelationEdge, WalkStats, RELATION_WALKER};
 pub use sweeper::{SweepConfig, SweeperResult, SWEEPER};
-pub use tricolor::{
-    BlobNode, MarkStats, SweepResult, TriColor, TricolorWorkspace, GC_MARK_BATCH_SIZE,
-    MAX_GC_GREY_QUEUE,
-};
