@@ -253,12 +253,10 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_EXOFS_OBJECT_SET_META => sys_exofs_object_set_meta_abi,
         SYS_EXOFS_GET_CONTENT_HASH => sys_exofs_get_content_hash,
         SYS_EXOFS_SNAPSHOT_CREATE => sys_exofs_snapshot_create,
-        SYS_EXOFS_SNAPSHOT_LIST => sys_exofs_snapshot_list,
         SYS_EXOFS_SNAPSHOT_MOUNT => sys_exofs_snapshot_mount,
         SYS_EXOFS_RELATION_CREATE => sys_exofs_relation_create,
         SYS_EXOFS_RELATION_QUERY => sys_exofs_relation_query,
         SYS_EXOFS_GC_TRIGGER => sys_exofs_gc_trigger,
-        SYS_EXOFS_QUOTA_QUERY => sys_exofs_quota_query,
         SYS_EXOFS_EPOCH_COMMIT => sys_exofs_epoch_commit,
         // ── ExoFS extensions (519–520) — FIX BUG-01 + BUG-02 ───────────────
         SYS_EXOFS_OPEN_BY_PATH => sys_exofs_open_by_path,

@@ -5,7 +5,6 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::posix_bridge::inode_emulation::{inode_flags, ObjectIno, INODE_EMULATION};
 use crate::fs::exofs::syscall::object_store;
 use crate::fs::exofs::syscall::object_write::{persist_cached_blob_if_disk, reject_if_immutable};
-use crate::fs::exofs::syscall::quota_query::{check_quota, quota_add_usage, quota_sub_usage};
 
 use super::*;
 
@@ -59,7 +58,6 @@ pub fn vfs_create(
     if INODE_EMULATION.contains_oid(oid) {
         return Err(ExofsError::ObjectAlreadyExists);
     }
-    check_quota(uid, 0, 1)?;
     let flags = if mode & file_mode::S_IFMT == file_mode::S_IFDIR {
         inode_flags::DIRECTORY
     } else {
@@ -70,15 +68,9 @@ pub fn vfs_create(
         INODE_EMULATION.release_ino(ino);
         return Err(err);
     }
-    if let Err(err) = quota_add_usage(uid, 0, 1) {
-        let _ = DIRECTORY_REGISTRY.remove(parent_ino, name);
-        INODE_EMULATION.release_ino(ino);
-        return Err(err);
-    }
     if let Err(err) = persist_vfs_namespace_if_disk() {
         let _ = DIRECTORY_REGISTRY.remove(parent_ino, name);
         INODE_EMULATION.release_ino(ino);
-        let _ = quota_sub_usage(uid, 0, 1);
         return Err(err);
     }
     Ok(ino)
@@ -169,15 +161,8 @@ pub fn vfs_write(fd: u64, buf: &[u8], count: usize) -> ExofsResult<usize> {
         .checked_add(written)
         .ok_or(ExofsError::OffsetOverflow)?;
     let new_size = current_len.max(end_offset) as u64;
-    let growth = new_size.saturating_sub(current_len as u64);
-    if growth > 0 {
-        check_quota(entry.uid, growth, 0)?;
-    }
     BLOB_CACHE.write_at(blob_id, start_offset, &buf[..written])?;
     persist_cached_blob_if_disk(blob_id)?;
-    if growth > 0 {
-        quota_add_usage(entry.uid, growth, 0)?;
-    }
     let new_offset = end_offset as u64;
     FD_TABLE.update_offset(fd, new_offset);
     if new_size != entry.size {
@@ -238,7 +223,6 @@ pub fn vfs_unlink(parent_ino: ObjectIno, name: &[u8]) -> ExofsResult<()> {
         return Err(err);
     }
     BLOB_CACHE.invalidate(&blob_id);
-    quota_sub_usage(entry.uid, entry.size, 1)?;
     INODE_EMULATION.release_ino(record.ino);
     let _ = persist_vfs_namespace_if_disk()?;
     Ok(())

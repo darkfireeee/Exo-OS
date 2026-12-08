@@ -9,9 +9,9 @@
 #![allow(clippy::let_and_return)]
 
 use crate::fs::exofs::core::rights::{
-    ALL_RIGHTS, RIGHT_ADMIN, RIGHT_CREATE, RIGHT_DELETE, RIGHT_GC_TRIGGER, RIGHT_INSPECT_CONTENT,
-    RIGHT_LIST, RIGHT_READ, RIGHT_RELATION_CREATE, RIGHT_SETMETA, RIGHT_SNAPSHOT_CREATE,
-    RIGHT_STAT, RIGHT_WRITE,
+    ALL_RIGHTS, RIGHT_CREATE, RIGHT_DELETE, RIGHT_GC_TRIGGER, RIGHT_INSPECT_CONTENT, RIGHT_LIST,
+    RIGHT_READ, RIGHT_RELATION_CREATE, RIGHT_SETMETA, RIGHT_SNAPSHOT_CREATE, RIGHT_STAT,
+    RIGHT_WRITE,
 };
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
@@ -144,13 +144,10 @@ pub enum CapabilityType {
     ExoFsObjectSetMeta,
     ExoFsGetContentHash,
     ExoFsSnapshotCreate,
-    ExoFsSnapshotList,
     ExoFsSnapshotMount,
     ExoFsRelationCreate,
     ExoFsRelationQuery,
     ExoFsGcTrigger,
-    ExoFsQuotaQuery,
-    ExoFsQuotaSet,
     ExoFsEpochCommit,
     ExoFsOpenByPathRead,
     ExoFsOpenByPathWrite,
@@ -171,13 +168,10 @@ pub const fn required_right_for(cap: CapabilityType) -> u32 {
         CapabilityType::ExoFsObjectSetMeta => RIGHT_SETMETA,
         CapabilityType::ExoFsGetContentHash => RIGHT_INSPECT_CONTENT,
         CapabilityType::ExoFsSnapshotCreate => RIGHT_SNAPSHOT_CREATE,
-        CapabilityType::ExoFsSnapshotList => RIGHT_READ,
         CapabilityType::ExoFsSnapshotMount => RIGHT_READ,
         CapabilityType::ExoFsRelationCreate => RIGHT_RELATION_CREATE,
         CapabilityType::ExoFsRelationQuery => RIGHT_READ,
         CapabilityType::ExoFsGcTrigger => RIGHT_GC_TRIGGER,
-        CapabilityType::ExoFsQuotaQuery => RIGHT_READ,
-        CapabilityType::ExoFsQuotaSet => RIGHT_ADMIN,
         CapabilityType::ExoFsEpochCommit => RIGHT_WRITE,
         CapabilityType::ExoFsOpenByPathRead => RIGHT_READ,
         CapabilityType::ExoFsOpenByPathWrite => RIGHT_WRITE,

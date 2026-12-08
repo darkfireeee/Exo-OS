@@ -288,9 +288,7 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_EXOFS_OBJECT_READ
         | numbers::SYS_EXOFS_OBJECT_STAT
         | numbers::SYS_EXOFS_GET_CONTENT_HASH
-        | numbers::SYS_EXOFS_SNAPSHOT_LIST
         | numbers::SYS_EXOFS_RELATION_QUERY
-        | numbers::SYS_EXOFS_QUOTA_QUERY
         | numbers::SYS_EXOFS_OPEN_BY_PATH
         | numbers::SYS_EXOFS_READDIR => NO_FS,
         numbers::SYS_CREAT

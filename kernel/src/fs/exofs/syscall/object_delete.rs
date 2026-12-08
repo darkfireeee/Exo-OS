@@ -4,7 +4,6 @@
 
 use super::object_fd::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::object_store;
-use super::quota_query::quota_sub_usage;
 use super::validation::{
     exofs_err_to_errno, kernel_struct_to_bytes, read_user_path_heap, write_user_struct, EFAULT,
 };
@@ -95,15 +94,9 @@ fn delete_blob(blob_id: BlobId, flags: u32) -> ExofsResult<DeleteResult> {
             return Err(ExofsError::PermissionDenied);
         }
     }
-    let owner_uid = OBJECT_TABLE
-        .entry_for_blob(&blob_id)
-        .map(|entry| entry.owner_uid);
 
     BLOB_CACHE.invalidate(&blob_id);
     let _ = object_store::free_blob_mapping(&blob_id)?;
-    if let Some(owner) = owner_uid {
-        quota_sub_usage(owner, bytes_freed, 1)?;
-    }
 
     Ok(DeleteResult {
         blob_id: *blob_id.as_bytes(),
@@ -139,9 +132,7 @@ pub fn delete_by_fd(fd: u32, flags: u32) -> ExofsResult<DeleteResult> {
     // Close the fd first to avoid conflict.
     OBJECT_TABLE.close(fd);
     let force_flags = flags | delete_flags::FORCE;
-    let result = delete_blob(blob_id, force_flags)?;
-    quota_sub_usage(entry.owner_uid, result.bytes_freed, 1)?;
-    Ok(result)
+    delete_blob(blob_id, force_flags)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

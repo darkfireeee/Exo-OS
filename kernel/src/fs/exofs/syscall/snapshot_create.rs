@@ -4,10 +4,7 @@
 //! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
 use super::object_fd::OBJECT_TABLE;
-use super::validation::{
-    copy_kernel_bytes_to_struct, exofs_err_to_errno, kernel_struct_to_bytes, write_user_struct,
-    CapabilityType, EFAULT,
-};
+use super::validation::{exofs_err_to_errno, write_user_struct, CapabilityType, EFAULT};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -385,63 +382,6 @@ mod tests {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Minimalist snapshot registry (linked list by epoch)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Compact identifier of a snapshot for the registry.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SnapshotRef {
-    pub snapshot_id: [u8; 32],
-    pub source_id: [u8; 32],
-    pub epoch_id: u64,
-    pub size_bytes: u64,
-}
-
-const _: () = assert!(core::mem::size_of::<SnapshotRef>() == 80);
-const SNAPSHOT_REF_SIZE: usize = 80;
-
-/// Serializes a list of SnapshotRefs into raw bytes.
-/// OOM-02: try_reserve. RECUR-01: while.
-pub fn encode_snapshot_refs(refs: &[SnapshotRef]) -> ExofsResult<Vec<u8>> {
-    let entry_size = SNAPSHOT_REF_SIZE;
-    let total = refs.len().saturating_mul(entry_size);
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve(total).map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < refs.len() {
-        let raw = kernel_struct_to_bytes::<_, SNAPSHOT_REF_SIZE>(&refs[i]);
-        let mut j = 0usize;
-        while j < entry_size {
-            buf.push(raw[j]);
-            j = j.wrapping_add(1);
-        }
-        i = i.wrapping_add(1);
-    }
-    Ok(buf)
-}
-
-/// Deserializes a list of SnapshotRefs from bytes.
-pub fn decode_snapshot_refs(data: &[u8]) -> ExofsResult<Vec<SnapshotRef>> {
-    let entry_size = SNAPSHOT_REF_SIZE;
-    if data.len() % entry_size != 0 {
-        return Err(ExofsError::CorruptedStructure);
-    }
-    let count = data.len() / entry_size;
-    let mut out: Vec<SnapshotRef> = Vec::new();
-    out.try_reserve(count).map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < count {
-        let off = i.saturating_mul(entry_size);
-        let mut r = SnapshotRef::default();
-        copy_kernel_bytes_to_struct(&mut r, &data[off..off + entry_size])?;
-        out.push(r);
-        i = i.wrapping_add(1);
-    }
-    Ok(out)
-}
-
 /// Header size of a snapshot blob.
 pub fn snapshot_header_size(name_len: usize) -> usize {
     4 + 1 + 1 + 2 + 8 + 8 + 2 + name_len
@@ -486,41 +426,6 @@ mod advanced_tests {
         let id = BlobId::from_bytes_blake3(path);
         BLOB_CACHE.insert(id, b"data".to_vec()).test_unwrap();
         id
-    }
-
-    #[test]
-    fn test_snapshot_ref_size() {
-        assert_eq!(core::mem::size_of::<SnapshotRef>(), 80);
-    }
-
-    #[test]
-    fn test_encode_decode_roundtrip() {
-        let refs = [
-            SnapshotRef {
-                epoch_id: 1,
-                size_bytes: 100,
-                ..SnapshotRef::default()
-            },
-            SnapshotRef {
-                epoch_id: 2,
-                size_bytes: 200,
-                ..SnapshotRef::default()
-            },
-        ];
-        let enc = encode_snapshot_refs(&refs).test_unwrap();
-        let dec = decode_snapshot_refs(&enc).test_unwrap();
-        assert_eq!(dec.len(), 2);
-        assert_eq!(dec[0].epoch_id, 1);
-    }
-
-    #[test]
-    fn test_encode_empty() {
-        assert!(encode_snapshot_refs(&[]).test_unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_decode_bad_alignment() {
-        assert!(decode_snapshot_refs(&[0u8; 7]).is_err());
     }
 
     #[test]

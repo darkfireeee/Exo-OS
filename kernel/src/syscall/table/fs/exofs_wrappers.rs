@@ -5,9 +5,9 @@ pub use crate::fs::exofs::syscall::{
     sys_exofs_object_create,
     sys_exofs_object_delete, sys_exofs_object_open, sys_exofs_object_read,
     sys_exofs_object_set_meta, sys_exofs_object_stat, sys_exofs_object_write,
-    sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_quota_query, sys_exofs_readdir,
+    sys_exofs_open_by_path, sys_exofs_path_resolve, sys_exofs_readdir,
     sys_exofs_relation_create, sys_exofs_relation_query, sys_exofs_snapshot_create,
-    sys_exofs_snapshot_list, sys_exofs_snapshot_mount,
+    sys_exofs_snapshot_mount,
 };
 
 /// ABI wrapper for SYS_EXOFS_OBJECT_SET_META.

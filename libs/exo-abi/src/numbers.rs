@@ -338,11 +338,13 @@ pub const SYS_EXOFS_OBJECT_STAT: u64 = 506;
 pub const SYS_EXOFS_OBJECT_SET_META: u64 = 507;
 pub const SYS_EXOFS_GET_CONTENT_HASH: u64 = 508;
 pub const SYS_EXOFS_SNAPSHOT_CREATE: u64 = 509;
+// Retired (phase 3b) — handler removed. Number reserved, do not reuse.
 pub const SYS_EXOFS_SNAPSHOT_LIST: u64 = 510;
 pub const SYS_EXOFS_SNAPSHOT_MOUNT: u64 = 511;
 pub const SYS_EXOFS_RELATION_CREATE: u64 = 512;
 pub const SYS_EXOFS_RELATION_QUERY: u64 = 513;
 pub const SYS_EXOFS_GC_TRIGGER: u64 = 514;
+// Retired (phase 3b) — handler removed. Number reserved, do not reuse.
 pub const SYS_EXOFS_QUOTA_QUERY: u64 = 515;
 // Retired (phase 3a) — handlers removed. Numbers reserved, do not reuse.
 pub const SYS_EXOFS_EXPORT_OBJECT: u64 = 516;
