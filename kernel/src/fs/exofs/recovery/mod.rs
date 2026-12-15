@@ -16,9 +16,7 @@ pub mod recovery_audit;
 pub mod recovery_log;
 pub mod slot_recovery;
 
-pub use boot_recovery::{
-    boot_recovery_sequence, BlockDevice, BootRecovery, BootRecoveryOptions, BootRecoveryResult,
-};
+pub use boot_recovery::{boot_recovery_sequence, BlockDevice};
 pub use checkpoint::{Checkpoint, CheckpointId, CheckpointStore, RecoveryPhase, CHECKPOINT_STORE};
 pub use epoch_replay::{EpochReplay, EpochReplayOptions, ReplayResult};
 pub use fsck::{Fsck, FsckOptions, FsckResult};
