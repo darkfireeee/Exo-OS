@@ -97,7 +97,7 @@ pub fn exofs_init(mut disk_size_bytes: u64) -> Result<(), ExofsError> {
     register_storage_flush_barrier();
     fsdbg(b'2');
 
-    // Phase 1: Boot recovery — selects valid Epoch
+    // Phase 1: Boot recovery — loads catalog and restores epoch from disk slots
     boot_recovery_sequence(disk_size_bytes).map_err(|_| ExofsError::RecoveryFailed)?;
     fsdbg(b'3');
 
