@@ -53,6 +53,11 @@ pub fn set_current_epoch(epoch: u64) {
     CURRENT_EPOCH.store(normalized, Ordering::Release);
 }
 
+/// Restores the last committed slot offset from boot recovery.
+pub fn set_last_committed_slot(offset: u64) {
+    LAST_COMMITTED_SLOT.store(offset, Ordering::Release);
+}
+
 /// Returns true if a commit is in progress.
 pub fn commit_in_progress() -> bool {
     COMMIT_STATE.load(Ordering::Relaxed) == STATE_IN_PROGRESS
@@ -130,7 +135,7 @@ const EPOCH_ENTRY_SIZE: usize = core::mem::size_of::<EpochJournalEntry>();
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Derives the journal blob key for a given epoch.
-fn journal_blob_id(epoch_id: u64) -> BlobId {
+pub(crate) fn journal_blob_id(epoch_id: u64) -> BlobId {
     let mut buf = [0u8; 21];
     let ep = epoch_id.to_le_bytes();
     let mut i = 0usize;
@@ -330,7 +335,7 @@ fn flatten_root_pages(pages: &[Vec<u8>]) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
-fn epoch_root_blob_id(epoch_id: u64) -> BlobId {
+pub(crate) fn epoch_root_blob_id(epoch_id: u64) -> BlobId {
     let mut buf = [0u8; 18];
     let ep = epoch_id.to_le_bytes();
     let mut i = 0usize;
