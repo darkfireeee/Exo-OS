@@ -12,13 +12,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // recovery error counters (additions needed by other modules)
 // =============================================================================
 
-/// Specialized counters for recovery errors (used by epoch_recovery.rs).
+/// Specialized counters for boot epoch recovery errors (used by boot_recovery.rs).
 pub struct EpochRecoveryStats {
     pub slot_io_errors: AtomicU64,
     pub checksum_errors: AtomicU64,
-    pub degraded_mounts: AtomicU64,
     pub slot_magic_errors: AtomicU64,
-    pub epochs_replayed: AtomicU64,
 }
 
 impl EpochRecoveryStats {
@@ -31,9 +29,7 @@ impl EpochRecoveryStats {
         Self {
             slot_io_errors: z!(),
             checksum_errors: z!(),
-            degraded_mounts: z!(),
             slot_magic_errors: z!(),
-            epochs_replayed: z!(),
         }
     }
     #[inline]
@@ -45,16 +41,8 @@ impl EpochRecoveryStats {
         self.checksum_errors.fetch_add(1, Ordering::Relaxed);
     }
     #[inline]
-    pub fn inc_degraded_mounts(&self) {
-        self.degraded_mounts.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
     pub fn inc_slot_magic_errors(&self) {
         self.slot_magic_errors.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_epochs_replayed(&self) {
-        self.epochs_replayed.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -63,9 +51,7 @@ impl EpochRecoveryStats {
 pub struct EpochRecoveryStatsSnapshot {
     pub slot_io_errors: u64,
     pub checksum_errors: u64,
-    pub degraded_mounts: u64,
     pub slot_magic_errors: u64,
-    pub epochs_replayed: u64,
 }
 
 // =============================================================================
@@ -435,16 +421,8 @@ impl EpochStats {
         self.recovery.inc_checksum_errors();
     }
     #[inline]
-    pub fn inc_recovery_degraded_mounts(&self) {
-        self.recovery.inc_degraded_mounts();
-    }
-    #[inline]
     pub fn inc_recovery_slot_magic_errors(&self) {
         self.recovery.inc_slot_magic_errors();
-    }
-    #[inline]
-    pub fn inc_recovery_epochs_replayed(&self) {
-        self.recovery.inc_epochs_replayed();
     }
 
     // ── Increments pins ───────────────────────────────────────────────────
@@ -534,7 +512,6 @@ impl EpochStats {
             root_page_errors: self.root_page_errors.load(Ordering::Relaxed),
             recovery_slot_io_errors: self.recovery.slot_io_errors.load(Ordering::Relaxed),
             recovery_checksum_errors: self.recovery.checksum_errors.load(Ordering::Relaxed),
-            degraded_mounts: self.recovery.degraded_mounts.load(Ordering::Relaxed),
             slot_magic_errors: self.recovery.slot_magic_errors.load(Ordering::Relaxed),
             gc_epochs_collected: self.gc_epochs_collected.load(Ordering::Relaxed),
             gc_objects_freed: self.gc_objects_freed.load(Ordering::Relaxed),
@@ -545,9 +522,7 @@ impl EpochStats {
             recovery: EpochRecoveryStatsSnapshot {
                 slot_io_errors: self.recovery.slot_io_errors.load(Ordering::Relaxed),
                 checksum_errors: self.recovery.checksum_errors.load(Ordering::Relaxed),
-                degraded_mounts: self.recovery.degraded_mounts.load(Ordering::Relaxed),
                 slot_magic_errors: self.recovery.slot_magic_errors.load(Ordering::Relaxed),
-                epochs_replayed: self.recovery.epochs_replayed.load(Ordering::Relaxed),
             },
         }
     }
@@ -599,7 +574,6 @@ pub struct EpochStatsSnapshot {
     pub root_page_errors: u64,
     pub recovery_slot_io_errors: u64,
     pub recovery_checksum_errors: u64,
-    pub degraded_mounts: u64,
     pub slot_magic_errors: u64,
     pub gc_epochs_collected: u64,
     pub gc_objects_freed: u64,

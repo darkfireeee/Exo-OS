@@ -3,9 +3,26 @@
 //! Defines the `BlockDevice` trait used by storage drivers and the
 //! `boot_recovery_sequence` entry point invoked during ExoFS initialization.
 
-use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use crate::fs::exofs::storage::virtio_adapter;
+use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
+use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
+use crate::fs::exofs::storage::{superblock, superblock_backup, virtio_adapter};
+use crate::fs::exofs::syscall::epoch_commit::{self, SlotReadOutcome};
 use crate::fs::exofs::syscall::object_store;
+
+/// Upper bound of the legacy boot sweep for pre-fix volumes (catalog holds at
+/// most ~8,191 entries at 2 blobs per epoch ≈ 4,095 epochs).
+const LEGACY_EPOCH_SWEEP_MAX: u64 = 4_095;
+
+/// Width of the constant-cost catch-up sweep just below the oldest protected
+/// blob epoch, reclaiming evicted pairs not yet persisted before shutdown.
+const CATCHUP_EPOCH_SWEEP_WINDOW: u64 = 8;
+
+/// Best valid epoch slot discovered during boot recovery.
+#[derive(Clone, Copy, Debug)]
+struct SlotInfo {
+    offset: DiskOffset,
+    epoch_id: u64,
+}
 
 // ── Block device trait ───────────────────────────────────────────────────────
 
@@ -37,9 +54,133 @@ pub trait BlockDevice: Send + Sync {
 
 // ── Simplified entry point (ExoFS init) ──────────────────────────────────────
 
+/// Reads `epoch_current` from the best valid superblock mirror, or returns 0
+/// if no valid superblock is present (virgin disk, tiny disk, or corrupted mirrors).
+fn read_superblock_epoch(disk_size: u64) -> u64 {
+    if disk_size < superblock::MIN_DISK_SIZE {
+        return 0;
+    }
+    let read_fn = |offset: DiskOffset, buf: &mut [u8]| -> ExofsResult<usize> {
+        let data = virtio_adapter::read_at_offset(offset, buf.len())?;
+        if data.len() != buf.len() {
+            return Err(ExofsError::IoError);
+        }
+        buf.copy_from_slice(&data);
+        Ok(data.len())
+    };
+    match superblock_backup::recover_superblock(disk_size, &read_fn) {
+        Ok(result) => result.superblock.epoch_current,
+        // Virgin disk or corrupted/unreadable superblock mirrors: fall back to
+        // the epoch slots alone (0 means no valid superblock epoch).
+        Err(_) => 0,
+    }
+}
+
+/// Reclaims stale epoch journal/root blobs in RAM at boot without persisting
+/// the catalog (the next commit persists the cleaned catalog).
+///
+/// If any slot returned `SlotReadOutcome::IoError`, nothing is freed because
+/// the unreadable slot may still reference an epoch root or journal.
+fn cleanup_legacy_epoch_blobs(slots: &[SlotReadOutcome; 3]) {
+    let (has_io_error, protected) = epoch_commit::protected_blob_epochs_from_slots(slots);
+    if has_io_error {
+        return;
+    }
+    let mut oldest_protected: Option<u64> = None;
+    let mut i = 0usize;
+    while i < 3 {
+        if let Some(p) = protected[i] {
+            oldest_protected = Some(match oldest_protected {
+                Some(cur) => cur.min(p),
+                None => p,
+            });
+        }
+        i = i.wrapping_add(1);
+    }
+    let Some(oldest) = oldest_protected else {
+        return;
+    };
+    let Some(upper) = oldest.checked_sub(1) else {
+        return;
+    };
+    if upper == 0 {
+        return;
+    }
+
+    // Legacy sweep: reclaim pre-fix blobs accumulated from epoch 1 up to 4,095.
+    let legacy_end = upper.min(LEGACY_EPOCH_SWEEP_MAX);
+    let mut ep = 1u64;
+    while ep <= legacy_end {
+        epoch_commit::free_epoch_blob_pair(ep);
+        ep = ep.wrapping_add(1);
+    }
+
+    // Constant-cost catch-up sweep just below `oldest` (handles evicted pairs
+    // whose in-RAM removal was not persisted before shutdown/reboot).
+    let catchup_start = oldest
+        .saturating_sub(CATCHUP_EPOCH_SWEEP_WINDOW)
+        .max(1)
+        .max(legacy_end.saturating_add(1));
+    let mut ep = catchup_start;
+    while ep <= upper {
+        epoch_commit::free_epoch_blob_pair(ep);
+        ep = ep.wrapping_add(1);
+    }
+}
+
+/// Restores the active epoch counter and last committed slot from disk at boot,
+/// then performs best-effort in-RAM cleanup of stale epoch blobs.
+fn restore_epoch_at_boot() -> ExofsResult<()> {
+    if !virtio_adapter::has_global_disk() {
+        return Ok(());
+    }
+
+    // Use the same disk size source as the write path (`next_epoch_slot`).
+    let disk_size = virtio_adapter::default_global_disk_size_bytes();
+    let slots = epoch_commit::read_all_epoch_slots();
+
+    let mut best: Option<SlotInfo> = None;
+    let mut i = 0usize;
+    while i < 3 {
+        match slots[i] {
+            SlotReadOutcome::Valid { offset, epoch_id } => {
+                if best.map_or(true, |b| epoch_id > b.epoch_id) {
+                    best = Some(SlotInfo { offset, epoch_id });
+                }
+            }
+            SlotReadOutcome::Empty | SlotReadOutcome::Absent => {}
+            SlotReadOutcome::InvalidMagic => {
+                EPOCH_STATS.inc_recovery_slot_magic_errors();
+            }
+            SlotReadOutcome::BadChecksum => {
+                EPOCH_STATS.inc_recovery_checksum_errors();
+            }
+            SlotReadOutcome::IoError => {
+                EPOCH_STATS.inc_recovery_slot_io_errors();
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+
+    let sb_epoch = read_superblock_epoch(disk_size);
+    let best_slot_epoch = best.map_or(0, |b| b.epoch_id);
+    let restored = best_slot_epoch.max(sb_epoch);
+    if restored > 0 {
+        epoch_commit::set_current_epoch(restored);
+        if let Some(b) = best {
+            epoch_commit::set_last_committed_slot(b.offset.0);
+        }
+    }
+    // else: virgin disk, epoch stays at its default initial value (1).
+
+    cleanup_legacy_epoch_blobs(&slots);
+    Ok(())
+}
+
 /// Entry point called by `lifecycle.rs` during ExoFS init.
 ///
-/// With a global block device: validates size, then loads the object catalog.
+/// With a global block device: validates size, loads the object catalog, and
+/// restores the active epoch and slot from disk.
 /// Without a disk (ramdisk-only / blank mode): returns Ok(()) immediately.
 pub fn boot_recovery_sequence(disk_size_bytes: u64) -> ExofsResult<()> {
     // DIAGNOSTIC-BOOT-FS: bypass recovery when debugging virtio triple fault.
@@ -61,6 +202,7 @@ pub fn boot_recovery_sequence(disk_size_bytes: u64) -> ExofsResult<()> {
             // does not exist yet — formatting happens after boot_recovery_sequence.
             // This `let _ =` preserves the existing behavior.
             let _ = object_store::load_catalog_from_global_disk();
+            restore_epoch_at_boot()?;
             Ok(())
         }
         Err(ExofsError::Resource) => Ok(()), // No disk — ramdisk/blank mode.

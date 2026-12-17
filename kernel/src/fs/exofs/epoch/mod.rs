@@ -9,7 +9,6 @@ pub mod epoch_gc;
 pub mod epoch_id;
 pub mod epoch_pin;
 pub mod epoch_record;
-pub mod epoch_recovery;
 pub mod epoch_root;
 pub mod epoch_root_chain;
 pub mod epoch_slots;
@@ -56,12 +55,6 @@ pub use epoch_pin::{
     validate_pin_table, EpochPin, PinReason, PinSnapshot, PinTableStats, MAX_EPOCH_PINS,
 };
 pub use epoch_record::EpochRecord;
-pub use epoch_recovery::{
-    is_degraded_recovery, max_valid_epoch, recover_active_epoch, recovery_summary,
-    snapshot_recovery_stats, validate_recovery_result, ReadFn, ReadPageFn, RecoveryDiagnostics,
-    RecoveryParams, RecoveryPhase, RecoveryResult, RecoveryStats, RecoverySummary, SetEpochFn,
-    SlotCheckResult, TscFn,
-};
 pub use epoch_root::{
     read_page_entries, read_page_header, verify_epoch_root_page, EpochRootBuilder, EpochRootEntry,
     EpochRootInMemory, EpochRootPageHeader, EpochRootStats,
@@ -71,9 +64,7 @@ pub use epoch_root_chain::{
     serialize_epoch_root_chain, validate_chain_integrity, ChainStats, PageStats, ENTRIES_PER_PAGE,
     EPOCH_CHAIN_NEXT_PLACEHOLDER, EPOCH_ROOT_PAGE_SIZE,
 };
-pub use epoch_slots::{
-    parse_slot_data, EpochSlot, EpochSlotSelector, RecoverySlotReason, SlotReadResult, SlotStatus,
-};
+pub use epoch_slots::EpochSlot;
 pub use epoch_snapshot::{
     create_snapshot, create_snapshot_with_expiry, delete_snapshot, epoch_has_snapshot,
     expire_snapshots, has_snapshot_create, has_snapshot_delete, has_snapshot_list,

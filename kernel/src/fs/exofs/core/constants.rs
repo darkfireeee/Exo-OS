@@ -130,8 +130,7 @@ pub const SNAPSHOT_RECORD_MAGIC: u32 = 0x534E4150;
 /// is the writer's (`storage/blob_writer.rs:32` = `0x4558_424C`), imported
 /// by `blob_reader.rs` FROM `blob_writer`. This definition was not consumed
 /// by any reader. Old stale value `0x424C4F42` aligned with the canonical one.
-/// Note: `recovery/fsck_phase2.rs` uses a distinct u64 magic ("EXOBLHDR") for
-/// a different on-disk structure — this is not a divergence of the same field.
+/// The canonical blob_header value is 0x4558_424C, imported by readers from blob_writer.rs.
 pub const BLOB_HEADER_MAGIC: u32 = 0x4558_424C;
 
 /// On-disk RelationRecord magic: "RELA".
