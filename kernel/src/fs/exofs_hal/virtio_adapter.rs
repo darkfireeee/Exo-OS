@@ -346,6 +346,12 @@ pub fn default_global_disk_size_bytes() -> u64 {
         .unwrap_or(DEFAULT_VIRTIO_BLK_CAPACITY_BYTES as u64)
 }
 
+/// Unregisters the global block device so no subsequent ExoFS I/O can reach it
+/// (e.g., after rejecting an out-of-bounds GPT partition at mount time).
+pub fn unregister_global_disk() {
+    *GLOBAL_DISK.lock() = None;
+}
+
 #[cfg(test)]
 pub fn set_global_disk_for_test(device: Arc<dyn BlockDevice>) {
     let mut disk = GLOBAL_DISK.lock();

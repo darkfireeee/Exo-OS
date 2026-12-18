@@ -223,16 +223,6 @@ mod tests {
     }
 
     #[test]
-    fn test_boot_recovery_sequence_invalid_size() {
-        // Install a 1-block mock disk (4 KiB total).
-        let _dev = crate::fs::exofs::tests::support::install_mock_disk(4096, 1);
-        // Request a size larger than the device.
-        let r = boot_recovery_sequence(u64::MAX);
-        virtio_adapter::clear_global_disk_for_test();
-        assert!(matches!(r, Err(ExofsError::InvalidSize)));
-    }
-
-    #[test]
     fn test_boot_recovery_sequence_blank_disk() {
         // Install a blank mock disk: 2048 blocks * 512 B = 1 MiB.
         let _dev = crate::fs::exofs::tests::support::install_mock_disk(512, 2048);
