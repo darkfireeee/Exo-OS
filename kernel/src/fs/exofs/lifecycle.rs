@@ -77,7 +77,7 @@ pub fn prepare_mount_device() -> Result<Option<u64>, ExofsError> {
 }
 
 /// Initializes ExoFS at kernel boot.
-pub fn exofs_init(mut disk_size_bytes: u64) -> Result<(), ExofsError> {
+pub fn exofs_init() -> Result<(), ExofsError> {
     if EXOFS_INITIALIZED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -108,16 +108,14 @@ pub fn exofs_init(mut disk_size_bytes: u64) -> Result<(), ExofsError> {
     }
 
     // Resolve GPT ExoFS ROOT partition if present and compute effective size
-    if let Some(mount_size) = prepare_mount_device()? {
-        disk_size_bytes = mount_size;
-    }
+    let _mount_size = prepare_mount_device()?;
     fsdbg(b'g');
 
     register_storage_flush_barrier();
     fsdbg(b'2');
 
     // Phase 1: Boot recovery — loads catalog and restores epoch from disk slots
-    boot_recovery_sequence(disk_size_bytes).map_err(|_| ExofsError::RecoveryFailed)?;
+    boot_recovery_sequence().map_err(|_| ExofsError::RecoveryFailed)?;
     fsdbg(b'3');
 
     // Phase 3: POSIX compatibility layer initialization & process hooks
@@ -159,7 +157,7 @@ pub fn exofs_init(mut disk_size_bytes: u64) -> Result<(), ExofsError> {
 
     log_kernel!(
         "[exofs] initialisé — disk_size={} MB",
-        disk_size_bytes / (1024 * 1024)
+        _mount_size.unwrap_or(0) / (1024 * 1024)
     );
 
     Ok(())

@@ -111,13 +111,13 @@ fn teardown() {
 }
 
 /// Simulates a reboot: clears all RAM state while preserving disk contents,
-/// then runs `boot_recovery_sequence(disk_size)`.
-fn simulate_reboot(disk_size: u64) {
+/// then runs `boot_recovery_sequence()`.
+fn simulate_reboot() {
     BLOB_CACHE.flush_all_force();
     OBJECT_TABLE.reset_all();
     OBJECT_STORE.reset_all();
     reset_epoch_counter();
-    boot_recovery_sequence(disk_size).expect("boot_recovery_sequence failed on reboot");
+    boot_recovery_sequence().expect("boot_recovery_sequence failed on reboot");
 }
 
 /// Reads and parses a valid `EpochRecord` from `offset`, or returns `None`.
@@ -237,7 +237,7 @@ fn epoch_restore_last_commit_slot_a() {
         2
     );
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 2);
 
     let r2 = commit_current_epoch().expect("commit 2 after reboot failed");
@@ -267,7 +267,7 @@ fn epoch_restore_last_commit_slot_b() {
     assert_eq!(commit_current_epoch().expect("commit 1").new_epoch, 2);
     assert_eq!(commit_current_epoch().expect("commit 2").new_epoch, 3);
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 3);
 
     let r3 = commit_current_epoch().expect("commit 3 after reboot failed");
@@ -292,7 +292,7 @@ fn epoch_restore_last_commit_slot_c() {
     assert_eq!(commit_current_epoch().expect("commit 2").new_epoch, 3);
     assert_eq!(commit_current_epoch().expect("commit 3").new_epoch, 4);
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 4);
 
     let r4 = commit_current_epoch().expect("commit 4 after reboot failed");
@@ -325,7 +325,7 @@ fn epoch_restore_corrupted_magic() {
     let bad_magic = 0xDEAD_BEEFu32.to_le_bytes();
     virtio_adapter::write_at_offset(slot_c, &bad_magic).expect("corrupt slot C magic");
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 3);
 
     teardown();
@@ -345,7 +345,7 @@ fn epoch_restore_corrupted_checksum() {
     raw[50] ^= 0xFF;
     virtio_adapter::write_at_offset(slot_c, &raw).expect("corrupt slot C body");
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 3);
 
     teardown();
@@ -366,7 +366,7 @@ fn epoch_restore_superblock_wins() {
 
     write_superblock_with_epoch(DISK_SIZE_16_MIB, 10);
 
-    simulate_reboot(DISK_SIZE_16_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 10);
 
     let next = commit_current_epoch().expect("commit after superblock restore");
@@ -392,7 +392,7 @@ fn epoch_restore_unreadable_root() {
     let garbage = alloc::vec![0xA5u8; EPOCH_ROOT_PAGE_SIZE];
     virtio_adapter::write_at_offset(root_off, &garbage).expect("corrupt root page");
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 2);
 
     teardown();
@@ -406,7 +406,7 @@ fn epoch_restore_unreadable_root() {
 fn epoch_restore_virgin_disk() {
     let _dev = setup_disk(BLOCKS_4_MIB);
 
-    let res = boot_recovery_sequence(DISK_SIZE_4_MIB);
+    let res = boot_recovery_sequence();
     assert!(res.is_ok());
     assert_eq!(current_epoch(), 1);
 
@@ -436,7 +436,7 @@ fn epoch_blob_bounded_catalog() {
         assert_valid_slots_roots_intact(DISK_SIZE_4_MIB);
 
         if step % 5 == 0 {
-            simulate_reboot(DISK_SIZE_4_MIB);
+            simulate_reboot();
             assert_eq!(current_epoch(), step + 1);
 
             let after_reboot = count_epoch_catalog_entries(0, 100);
@@ -499,7 +499,7 @@ fn epoch_cleanup_old_blobs_at_boot() {
         virtio_adapter::write_at_offset(offset, &rec.to_bytes()).expect("write legacy slot");
     }
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 20);
 
     // Epochs 1..=16 must be freed.
@@ -662,8 +662,8 @@ fn epoch_restore_slot_c_uses_real_disk_size() {
     assert_eq!(commit_current_epoch().expect("commit 2").new_epoch, 3);
     assert_eq!(commit_current_epoch().expect("commit 3").new_epoch, 4);
 
-    // Reboot passing a smaller disk_size_bytes hint (4 MiB) than the real 8 MiB disk.
-    simulate_reboot(DISK_SIZE_4_MIB);
+    // Reboot and verify recovery locates slot C using the real 8 MiB disk size.
+    simulate_reboot();
     assert_eq!(current_epoch(), 4);
 
     teardown();
@@ -675,7 +675,7 @@ fn epoch_high_epoch_bounded() {
     let _dev = setup_disk(BLOCKS_16_MIB);
 
     write_superblock_with_epoch(DISK_SIZE_16_MIB, 10_000);
-    simulate_reboot(DISK_SIZE_16_MIB);
+    simulate_reboot();
     assert_eq!(current_epoch(), 10_000);
 
     for step in 1u64..=20 {
@@ -691,7 +691,7 @@ fn epoch_high_epoch_bounded() {
         );
         assert_valid_slots_roots_intact(DISK_SIZE_16_MIB);
 
-        simulate_reboot(DISK_SIZE_16_MIB);
+        simulate_reboot();
         assert_eq!(current_epoch(), 10_000 + step);
 
         let entries_after_reboot = count_epoch_catalog_entries(9_990, 10_040);
@@ -763,7 +763,7 @@ fn epoch_boot_io_error_frees_nothing() {
     let slot_a_lba = layout::epoch_slot_a().0 / (BLOCK_SIZE as u64);
     faulty.set_fail_read_lba(slot_a_lba);
 
-    simulate_reboot(DISK_SIZE_4_MIB);
+    simulate_reboot();
     // Boot still succeeds and restores epoch from the readable slots (slot C = 4).
     assert_eq!(current_epoch(), 4);
 

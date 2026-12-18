@@ -179,35 +179,24 @@ fn restore_epoch_at_boot() -> ExofsResult<()> {
 
 /// Entry point called by `lifecycle.rs` during ExoFS init.
 ///
-/// With a global block device: validates size, loads the object catalog, and
-/// restores the active epoch and slot from disk.
+/// With a global block device: loads the object catalog and restores the active
+/// epoch and slot from disk using the registered device's actual capacity.
 /// Without a disk (ramdisk-only / blank mode): returns Ok(()) immediately.
-pub fn boot_recovery_sequence(disk_size_bytes: u64) -> ExofsResult<()> {
+pub fn boot_recovery_sequence() -> ExofsResult<()> {
     // DIAGNOSTIC-BOOT-FS: bypass recovery when debugging virtio triple fault.
     if option_env!("EXO_SKIP_RECOVERY").is_some() {
         return Ok(());
     }
-    match virtio_adapter::with_global_disk(|device| {
-        let device_size = device
-            .total_blocks()
-            .saturating_mul(device.block_size() as u64);
-        if disk_size_bytes != 0 && disk_size_bytes > device_size {
-            return Err(ExofsError::InvalidSize);
-        }
-        Ok(())
-    }) {
-        Ok(()) => {
-            // Disk present, size OK. Load object catalog.
-            // Errors are intentionally ignored: on a blank disk the catalog
-            // does not exist yet — formatting happens after boot_recovery_sequence.
-            // This `let _ =` preserves the existing behavior.
-            let _ = object_store::load_catalog_from_global_disk();
-            restore_epoch_at_boot()?;
-            Ok(())
-        }
-        Err(ExofsError::Resource) => Ok(()), // No disk — ramdisk/blank mode.
-        Err(err) => Err(err),                // InvalidSize, etc.
+    if !virtio_adapter::has_global_disk() {
+        return Ok(()); // No disk — ramdisk/blank mode.
     }
+    // Disk present. Load object catalog.
+    // Errors are intentionally ignored: on a blank disk the catalog
+    // does not exist yet — formatting happens after boot_recovery_sequence.
+    // This `let _ =` preserves the existing behavior.
+    let _ = object_store::load_catalog_from_global_disk();
+    restore_epoch_at_boot()?;
+    Ok(())
 }
 
 // ── Unit tests ───────────────────────────────────────────────────────────────
@@ -218,7 +207,7 @@ mod tests {
 
     #[test]
     fn test_boot_recovery_sequence() {
-        let r = boot_recovery_sequence(1024 * 1024);
+        let r = boot_recovery_sequence();
         assert!(r.is_ok());
     }
 
@@ -226,8 +215,8 @@ mod tests {
     fn test_boot_recovery_sequence_blank_disk() {
         // Install a blank mock disk: 2048 blocks * 512 B = 1 MiB.
         let _dev = crate::fs::exofs::tests::support::install_mock_disk(512, 2048);
-        // Size within device capacity — catalog load fails (blank), error ignored.
-        let r = boot_recovery_sequence(512 * 2048);
+        // Blank disk — catalog load fails, error ignored.
+        let r = boot_recovery_sequence();
         virtio_adapter::clear_global_disk_for_test();
         assert!(r.is_ok());
     }

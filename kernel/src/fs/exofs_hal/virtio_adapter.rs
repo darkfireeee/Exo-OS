@@ -338,6 +338,12 @@ pub fn read_at_offset(offset: DiskOffset, len: usize) -> ExofsResult<Vec<u8>> {
     })
 }
 
+/// Returns the size in bytes of the currently registered global disk.
+///
+/// # Fallback
+/// The 512 MiB fallback is returned when no disk is registered. It MUST NOT be
+/// used as the mount size — all callers on the mount/commit path are gated by
+/// `has_global_disk()`.
 pub fn default_global_disk_size_bytes() -> u64 {
     GLOBAL_DISK
         .lock()

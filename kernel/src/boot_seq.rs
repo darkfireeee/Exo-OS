@@ -156,10 +156,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("IPC");
 
     // ── Phase 7: FS ─────────────────────────────────────────────────────────
-    let exofs_ready = crate::fs::exofs::exofs_init(
-        crate::fs::exofs::storage::virtio_adapter::default_global_disk_size_bytes(),
-    )
-    .is_ok();
+    let exofs_ready = crate::fs::exofs::exofs_init().is_ok();
 
     debug_e9_byte(b'R');
     if exofs_ready {
