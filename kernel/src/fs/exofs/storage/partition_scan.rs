@@ -22,10 +22,14 @@
 //! Any parse error (signature, CRC, anti-OOM guard) is treated as
 //! "no partition": we fall back to LBA 0 behavior. The guarantee is
 //! thus upheld without ever risking breaking an existing volume.
+//!
+//! However, if a valid GPT specifies an ExoFS ROOT partition whose range
+//! exceeds the physical disk capacity (or overflows `u64`), [`scan_root`]
+//! returns `Err(ExofsError::InvalidSize)` instead of falling back to LBA 0.
 
 extern crate alloc;
 
-use crate::fs::exofs::core::ExofsResult;
+use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::fs::exofs::storage::virtio_adapter;
 use alloc::sync::Arc;
@@ -123,12 +127,15 @@ impl BlockDevice for PartitionOffsetDevice {
 /// (by type-GUID) if — and only if — a valid GPT contains it.
 ///
 /// **Pure** function (does not use global state) -> unit-testable.
-/// Returns `None` for: raw disk, legacy MBR, GPT without ROOT, or any
-/// parse error (CRC/signature/anti-OOM guard).
-pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Option<ResolvedPartition> {
+/// - `Ok(Some(rp))` : valid GPT with ExoFS ROOT partition fitting within `disk`.
+/// - `Ok(None)`     : raw disk, legacy MBR, GPT without ROOT, or parse error
+///                    (CRC/signature/anti-OOM guard).
+/// - `Err(InvalidSize)` : ExoFS ROOT partition extends past the physical disk
+///                        end or `start_lba + sectors` overflows `u64`.
+pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Result<Option<ResolvedPartition>, ExofsError> {
     let block_size = disk.block_size() as usize;
     if block_size < 512 {
-        return None;
+        return Ok(None);
     }
     let num_blocks = disk.total_blocks();
     let mut reader = ArcDiskReader {
@@ -138,22 +145,34 @@ pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Option<ResolvedPartition> {
     };
 
     // Any scan error -> fall back to LBA 0 behavior.
-    let table = exo_partition::scan(&mut reader).ok()?;
+    let table = match exo_partition::scan(&mut reader) {
+        Ok(table) => table,
+        Err(_) => return Ok(None),
+    };
 
     // Enable the offset ONLY for a real GPT (legacy MBR is not
     // reinterpreted, to never alter a differently partitioned disk).
     if table.scheme != Scheme::Gpt {
-        return None;
+        return Ok(None);
     }
 
-    let root = table.exofs_root()?;
+    let Some(root) = table.exofs_root() else {
+        return Ok(None);
+    };
     if root.start_lba == 0 || root.sectors == 0 {
-        return None;
+        return Ok(None);
     }
-    Some(ResolvedPartition {
+    let end = root
+        .start_lba
+        .checked_add(root.sectors)
+        .ok_or(ExofsError::InvalidSize)?;
+    if end > num_blocks {
+        return Err(ExofsError::InvalidSize);
+    }
+    Ok(Some(ResolvedPartition {
         base_lba: root.start_lba,
         sectors: root.sectors,
-    })
+    }))
 }
 
 /// Resolves the ExoFS ROOT partition on the **global disk** and, if found,
@@ -164,14 +183,20 @@ pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Option<ResolvedPartition> {
 /// recovery). Idempotence is guaranteed by the fact that after wrapping, the global
 /// disk is no longer a GPT at LBA 0 (the offset device already bounds the view).
 ///
-/// - `Some(rp)` : ExoFS ROOT partition located, offset installed.
-/// - `None`     : no GPT / no ROOT partition / no disk -> LBA 0.
-pub fn resolve_exofs_partition() -> Option<ResolvedPartition> {
-    let disk = virtio_adapter::current_global_disk()?;
-    let rp = scan_root(&disk)?;
+/// - `Ok(Some(rp))` : ExoFS ROOT partition located, offset installed.
+/// - `Ok(None)`     : no GPT / no ROOT partition / no disk -> LBA 0.
+/// - `Err(InvalidSize)` : ExoFS ROOT partition exceeds physical disk bounds
+///                        or overflows `u64`; global disk is NOT wrapped.
+pub fn resolve_exofs_partition() -> Result<Option<ResolvedPartition>, ExofsError> {
+    let Some(disk) = virtio_adapter::current_global_disk() else {
+        return Ok(None);
+    };
+    let Some(rp) = scan_root(&disk)? else {
+        return Ok(None);
+    };
     let wrapper = Arc::new(PartitionOffsetDevice::new(disk, rp.base_lba, rp.sectors));
     virtio_adapter::replace_global_disk(wrapper);
-    Some(rp)
+    Ok(Some(rp))
 }
 
 #[cfg(test)]
@@ -288,12 +313,22 @@ mod tests {
 
     #[test]
     fn scan_root_finds_exofs_partition_on_gpt() {
+        let disk = MemDisk::new(8192);
+        write_gpt(&disk, 4096, 2048);
+        let arc: Arc<dyn BlockDevice> = Arc::new(disk);
+        let rp = scan_root(&arc)
+            .unwrap()
+            .expect("partition ExoFS ROOT trouvée");
+        assert_eq!(rp.base_lba, 4096);
+        assert_eq!(rp.sectors, 2048);
+    }
+
+    #[test]
+    fn test_scan_root_rejects_partition_exceeding_disk() {
         let disk = MemDisk::new(4096);
         write_gpt(&disk, 4096, 2048);
         let arc: Arc<dyn BlockDevice> = Arc::new(disk);
-        let rp = scan_root(&arc).expect("partition ExoFS ROOT trouvée");
-        assert_eq!(rp.base_lba, 4096);
-        assert_eq!(rp.sectors, 2048);
+        assert_eq!(scan_root(&arc), Err(ExofsError::InvalidSize));
     }
 
     #[test]
@@ -301,7 +336,7 @@ mod tests {
         // Raw disk (no MBR signature) -> no table -> base 0 preserved.
         let disk = MemDisk::new(256);
         let arc: Arc<dyn BlockDevice> = Arc::new(disk);
-        assert_eq!(scan_root(&arc), None);
+        assert!(matches!(scan_root(&arc), Ok(None)));
     }
 
     #[test]
@@ -314,7 +349,7 @@ mod tests {
         disk.put(0, 446 + 12, &4096u32.to_le_bytes());
         disk.put(0, 510, &MBR_SIGNATURE.to_le_bytes());
         let arc: Arc<dyn BlockDevice> = Arc::new(disk);
-        assert_eq!(scan_root(&arc), None);
+        assert!(matches!(scan_root(&arc), Ok(None)));
     }
 
     #[test]

@@ -54,8 +54,30 @@ fn fsdbg(tag: u8) {
     boot_trace_pair(b'#', tag);
 }
 
+/// Resolves any GPT ExoFS ROOT partition on the currently registered global
+/// disk and returns its effective mount size in bytes, or `Ok(None)` when no
+/// disk is registered.
+///
+/// If a GPT ExoFS ROOT partition exceeds the physical disk capacity (or
+/// overflows `u64`), the global disk is unregistered before returning
+/// `Err(ExofsError::InvalidSize)` so no subsequent ExoFS I/O can touch the
+/// raw disk (including its GPT header/table at LBA 0..33).
+pub fn prepare_mount_device() -> Result<Option<u64>, ExofsError> {
+    if let Err(err) = crate::fs::exofs::storage::partition_scan::resolve_exofs_partition() {
+        crate::fs::exofs_hal::virtio_adapter::unregister_global_disk();
+        return Err(err);
+    }
+    if crate::fs::exofs_hal::virtio_adapter::has_global_disk() {
+        Ok(Some(
+            crate::fs::exofs_hal::virtio_adapter::default_global_disk_size_bytes(),
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Initializes ExoFS at kernel boot.
-pub fn exofs_init(mut disk_size_bytes: u64) -> Result<(), ExofsError> {
+pub fn exofs_init() -> Result<(), ExofsError> {
     if EXOFS_INITIALIZED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -85,20 +107,15 @@ pub fn exofs_init(mut disk_size_bytes: u64) -> Result<(), ExofsError> {
         }
     }
 
-    // Resolve GPT ExoFS ROOT partition if present
-    if let Some(rp) = crate::fs::exofs::storage::partition_scan::resolve_exofs_partition() {
-        let bs = crate::fs::exofs_hal::virtio_adapter::current_global_disk()
-            .map(|d| d.block_size() as u64)
-            .unwrap_or(512);
-        disk_size_bytes = rp.sectors.saturating_mul(bs);
-    }
+    // Resolve GPT ExoFS ROOT partition if present and compute effective size
+    let _mount_size = prepare_mount_device()?;
     fsdbg(b'g');
 
     register_storage_flush_barrier();
     fsdbg(b'2');
 
     // Phase 1: Boot recovery — loads catalog and restores epoch from disk slots
-    boot_recovery_sequence(disk_size_bytes).map_err(|_| ExofsError::RecoveryFailed)?;
+    boot_recovery_sequence().map_err(|_| ExofsError::RecoveryFailed)?;
     fsdbg(b'3');
 
     // Phase 3: POSIX compatibility layer initialization & process hooks
@@ -140,7 +157,7 @@ pub fn exofs_init(mut disk_size_bytes: u64) -> Result<(), ExofsError> {
 
     log_kernel!(
         "[exofs] initialisé — disk_size={} MB",
-        disk_size_bytes / (1024 * 1024)
+        _mount_size.unwrap_or(0) / (1024 * 1024)
     );
 
     Ok(())

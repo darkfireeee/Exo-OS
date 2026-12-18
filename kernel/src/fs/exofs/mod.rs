@@ -23,4 +23,6 @@ pub mod test_support;
 #[cfg(test)]
 pub mod tests;
 
-pub use lifecycle::{exofs_init, exofs_register_fs, exofs_shutdown, unlock_encrypted_volume};
+pub use lifecycle::{
+    exofs_init, exofs_register_fs, exofs_shutdown, prepare_mount_device, unlock_encrypted_volume,
+};

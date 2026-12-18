@@ -114,21 +114,30 @@ backup, MBR legacy, rejet signature/CRC corrompus.
 ## Câblage kernel — `fs/exofs/storage/partition_scan.rs`
 
 Le kernel ne suppose **plus** « disque entier = volume ». Au montage
-(`exofs_init`, après `init_global_disk`, avant le boot recovery) :
+(`exofs_init`, après l'enregistrement du disque virtio / ramdisk / ATA, avant le
+boot recovery), `prepare_mount_device()` résout la partition puis lit la taille
+effective du volume sur le disque enregistré :
 
-1. `scan_root()` enveloppe le `BlockDevice` global dans un `BlockReader` et lance
-   `exo_partition::scan`.
+1. `scan_root()` enveloppe le `BlockDevice` global dans un `BlockReader`, lance
+   `exo_partition::scan` et vérifie que la partition ExoFS ROOT tient dans la
+   capacité du disque physique (sans débordement `u64`).
 2. Si — et seulement si — un **GPT valide** contient une partition **ExoFS ROOT**
-   (par type-GUID), le disque global est enveloppé dans un `PartitionOffsetDevice`
-   qui **décale tout l'I/O ExoFS** vers le LBA de début de la partition et **borne**
-   la capacité à la taille de la partition. Le superblock est alors lu au début de
-   la partition, pas au LBA 0 du disque.
+   (par type-GUID) bornée dans le disque, le disque global est enveloppé dans un
+   `PartitionOffsetDevice` qui **décale tout l'I/O ExoFS** vers le LBA de début
+   de la partition et **borne** la capacité à la taille de la partition. Le
+   superblock est alors lu au début de la partition, pas au LBA 0 du disque. Si
+   la partition dépasse le disque physique (ou déborde `u64`), `scan_root()`
+   renvoie `Err(InvalidSize)` et `prepare_mount_device()` retire le disque global
+   (`unregister_global_disk()`) avant de faire échouer le montage, empêchant tout
+   I/O ExoFS sur le disque brut (et sur sa table GPT).
 3. **Additif — zéro régression** : disque brut (images mkfs actuelles, superblock
    au LBA 0), MBR legacy, GPT sans partition ROOT, ou **toute** erreur de parsing
    (CRC/signature) → **aucun décalage**, comportement LBA 0 inchangé.
 
-**5 tests** (host) : détection ROOT sur GPT, `None` sur disque brut / MBR legacy,
-translation de LBA, write round-trip à travers l'offset.
+**6 tests** (host) dans `partition_scan.rs` : détection ROOT sur GPT, rejet d'une
+partition dépassant le disque, `Ok(None)` sur disque brut / MBR legacy,
+translation de LBA, write round-trip à travers l'offset (complétés par les 6
+tests de montage dans `tests/test_mount_size.rs`).
 
 ## Feature `alloc` — un parseur, deux mondes (avec/sans heap)
 
