@@ -829,6 +829,20 @@ pub(crate) fn persist_blob_data_if_disk_options(
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
+    let has_usable_heap = virtio_adapter::with_global_disk(|device| {
+        let block_size = device.block_size() as u64;
+        if block_size == 0 {
+            return Err(ExofsError::InvalidSize);
+        }
+        let disk_size = device.total_blocks().saturating_mul(block_size);
+        Ok(layout::heap_end_lba(disk_size, block_size).map_or(false, |end| end > 0))
+    });
+    match has_usable_heap {
+        Ok(true) => {}
+        Ok(false) => return Err(ExofsError::NoSpace),
+        Err(ExofsError::Resource) => return Ok(false),
+        Err(e) => return Err(e),
+    }
     ensure_catalog_loaded()?;
 
     // FIX-F1: GATED encryption-at-rest. `None` if no encrypted volume is
