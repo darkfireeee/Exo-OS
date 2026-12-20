@@ -438,14 +438,24 @@ fn fnv1a_hash(data: &[u8]) -> u64 {
     hash
 }
 
+/// Returns the first LBA beyond the heap (start of epoch slot C).
+/// Both `write_payload_blobs` and `build_superblock` derive their upper bound
+/// from this single function.
+fn heap_end_lba(image_size: u64) -> Result<u64, Box<dyn Error>> {
+    let slot_c_offset = image_size
+        .checked_sub(2 * EXOFS_BLOCK_SIZE)
+        .ok_or("image too small for reserved zones")?;
+    Ok(slot_c_offset / DEVICE_BLOCK_SIZE)
+}
+
 fn write_payload_blobs(
     image: &mut File,
     image_size: u64,
     payloads: &[PayloadBlob],
     enc_vk: Option<&[u8; 32]>,
 ) -> Result<Vec<Mapping>, Box<dyn Error>> {
-    let total_blocks = image_size / DEVICE_BLOCK_SIZE;
-    let mut next_lba = data_lba_start(total_blocks);
+    let heap_end = heap_end_lba(image_size)?;
+    let mut next_lba = data_lba_start(heap_end);
     let mut mappings = Vec::with_capacity(payloads.len());
 
     for payload in payloads {
@@ -453,7 +463,7 @@ fn write_payload_blobs(
         let end_lba = next_lba
             .checked_add(blocks)
             .ok_or("LBA overflow while writing rootfs")?;
-        if end_lba > total_blocks {
+        if end_lba > heap_end {
             return Err(format!("rootfs image is too small for {}", payload.image_path).into());
         }
 
@@ -494,12 +504,12 @@ fn write_payload_blobs(
     Ok(mappings)
 }
 
-fn data_lba_start(total_blocks: u64) -> u64 {
-    if total_blocks > DATA_LBA_START {
+fn data_lba_start(heap_end_lba: u64) -> u64 {
+    if heap_end_lba > DATA_LBA_START {
         DATA_LBA_START
-    } else if total_blocks > RESERVED_LBA_END {
+    } else if heap_end_lba > RESERVED_LBA_END {
         RESERVED_LBA_END
-    } else if total_blocks > OBJECT_INDEX_LBA + OBJECT_INDEX_BLOCKS {
+    } else if heap_end_lba > OBJECT_INDEX_LBA + OBJECT_INDEX_BLOCKS {
         OBJECT_INDEX_LBA + OBJECT_INDEX_BLOCKS
     } else {
         1
@@ -551,11 +561,12 @@ fn write_object_catalog(
     }
 
     let mut buf = Vec::with_capacity(total);
+    let heap_end = heap_end_lba(image_size)?;
     let next_lba = mappings
         .iter()
         .map(|mapping| mapping.base_lba + mapping.allocated_blocks)
         .max()
-        .unwrap_or_else(|| data_lba_start(image_size / DEVICE_BLOCK_SIZE));
+        .unwrap_or_else(|| data_lba_start(heap_end));
 
     push_u32(&mut buf, OBJECT_INDEX_MAGIC);
     push_u16(&mut buf, OBJECT_INDEX_VERSION);
@@ -600,7 +611,9 @@ fn build_superblock(
     wrapped_vk: Option<&[u8; exo_fscrypt::WRAPPED_VK_LEN]>,
 ) -> Result<[u8; SUPERBLOCK_SIZE], Box<dyn Error>> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let heap_end = image_size - 2 * EXOFS_BLOCK_SIZE;
+    let heap_end = heap_end_lba(image_size)?
+        .checked_mul(DEVICE_BLOCK_SIZE)
+        .ok_or("heap_end byte offset overflow")?;
     let uuid_hash = blake3::hash(
         &[
             DEFAULT_VOLUME_NAME,
@@ -695,4 +708,72 @@ fn put_bytes(buf: &mut [u8], off: &mut usize, bytes: &[u8]) {
     let end = *off + bytes.len();
     buf[*off..end].copy_from_slice(bytes);
     *off = end;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempImageFile {
+        path: PathBuf,
+    }
+
+    impl TempImageFile {
+        fn create(test_name: &str, size: u64) -> (Self, File) {
+            let path = std::env::temp_dir().join(format!(
+                "exofs_mkroot_{}_{}.img",
+                std::process::id(),
+                test_name
+            ));
+            let file = File::create(&path).expect("failed to create temp image file");
+            file.set_len(size).expect("failed to size temp image file");
+            (Self { path }, file)
+        }
+    }
+
+    impl Drop for TempImageFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_mkroot_heap_end_lba_exact() {
+        let image_size = 16 * 1024 * 1024u64;
+        let expected_end = heap_end_lba(image_size).expect("heap_end_lba for 16 MiB");
+        assert_eq!(expected_end, 4094);
+
+        let (_guard, mut image) = TempImageFile::create("exact", image_size);
+        let payloads = [PayloadBlob {
+            image_path: "/exact.bin".to_string(),
+            data: vec![0x5Au8; (2046 * DEVICE_BLOCK_SIZE) as usize],
+        }];
+
+        let mappings = write_payload_blobs(&mut image, image_size, &payloads, None)
+            .expect("payload ending exactly at heap_end_lba must succeed");
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(
+            mappings[0].base_lba + mappings[0].allocated_blocks,
+            expected_end
+        );
+    }
+
+    #[test]
+    fn test_mkroot_heap_end_lba_overflow() {
+        let image_size = 16 * 1024 * 1024u64;
+        let (_guard, mut image) = TempImageFile::create("overflow", image_size);
+        let payloads = [PayloadBlob {
+            image_path: "/overflow.bin".to_string(),
+            data: vec![0xA5u8; (2047 * DEVICE_BLOCK_SIZE) as usize],
+        }];
+
+        let err = match write_payload_blobs(&mut image, image_size, &payloads, None) {
+            Ok(_) => panic!("payload exceeding heap_end_lba must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("rootfs image is too small for"),
+            "unexpected error message: {err}"
+        );
+    }
 }
