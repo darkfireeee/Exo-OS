@@ -256,6 +256,17 @@ pub fn heap_zone(disk_size_bytes: u64) -> ExofsResult<DiskZone> {
     Ok(DiskZone { start, len })
 }
 
+/// Returns the first LBA beyond the heap, i.e. the LBA of epoch slot C.
+/// No allocation may reach or exceed this LBA.
+/// Returns `None` if the disk is too small for a slot C or `block_size` is 0.
+pub fn heap_end_lba(disk_size_bytes: u64, block_size: u64) -> Option<u64> {
+    if block_size == 0 {
+        return None;
+    }
+    let slot_c_offset = epoch_slot_c(disk_size_bytes).ok()?;
+    Some(slot_c_offset.0 / block_size)
+}
+
 /// Returns the 3 SuperBlock mirror offsets for a disk of the given size.
 pub fn superblock_mirror_offsets(disk_size_bytes: u64) -> ExofsResult<[DiskOffset; 3]> {
     let mirror_end = superblock_mirror_end(disk_size_bytes)?;
@@ -577,5 +588,14 @@ mod tests {
         assert_eq!(mirrors[0].0, 0);
         assert_eq!(mirrors[1].0, SB_MIRROR_12K_OFFSET);
         assert_eq!(mirrors[2].0, disk - SB_MIRROR_END_FROM_END);
+    }
+
+    #[test]
+    fn test_heap_end_lba_values() {
+        let disk_16_mib = 16 * 1024 * 1024u64;
+        assert_eq!(heap_end_lba(disk_16_mib, 4096), Some(4094));
+        assert_eq!(heap_end_lba(disk_16_mib, 512), Some(32_752));
+        assert_eq!(heap_end_lba(4096, 4096), None);
+        assert_eq!(heap_end_lba(disk_16_mib, 0), None);
     }
 }
