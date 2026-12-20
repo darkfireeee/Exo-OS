@@ -156,6 +156,11 @@ impl ObjectStore {
         }
     }
 
+    pub fn is_reserved_zone_occupied(&self, lba: u64, count: u64) -> bool {
+        let inner = self.inner.lock();
+        reserved_zone_occupied(&inner, lba, count)
+    }
+
     pub fn lookup(&self, blob_id: &BlobId) -> Option<PersistedBlobMapping> {
         self.inner.lock().map.get(blob_id).copied()
     }
@@ -318,6 +323,74 @@ impl ObjectStore {
         let mut inner = self.inner.lock();
         inner.reset();
         CATALOG_LOADED.store(false, Ordering::Release);
+    }
+}
+
+fn ranges_overlap(a_start: u64, a_count: u64, b_start: u64, b_count: u64) -> bool {
+    if a_count == 0 || b_count == 0 {
+        return false;
+    }
+    let a_end = a_start.saturating_add(a_count);
+    let b_end = b_start.saturating_add(b_count);
+    a_start < b_end && b_start < a_end
+}
+
+/// Returns true if any live blob overlaps `[lba, lba + count)`.
+/// Called under `ObjectStoreInner` lock.
+fn reserved_zone_occupied(inner: &ObjectStoreInner, lba: u64, count: u64) -> bool {
+    if count == 0 {
+        return false;
+    }
+    for mapping in inner.map.values() {
+        if ranges_overlap(mapping.base_lba, mapping.allocated_blocks, lba, count) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_slot_c_occupied() -> bool {
+    if !virtio_adapter::has_global_disk() {
+        return false;
+    }
+    match virtio_adapter::with_global_disk(|device| {
+        let block_size = device.block_size() as u64;
+        if block_size == 0 {
+            return Ok(false);
+        }
+        let disk_size = device.total_blocks().saturating_mul(block_size);
+        let Some(slot_c_lba) = layout::heap_end_lba(disk_size, block_size) else {
+            return Ok(false);
+        };
+        let count = layout::EPOCH_SLOT_SIZE.div_ceil(block_size).max(1);
+        Ok(OBJECT_STORE.is_reserved_zone_occupied(slot_c_lba, count))
+    }) {
+        Ok(occupied) => occupied,
+        // Global disk unregistered concurrently between has_global_disk and lock.
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn is_sb_mirror_end_occupied() -> bool {
+    if !virtio_adapter::has_global_disk() {
+        return false;
+    }
+    match virtio_adapter::with_global_disk(|device| {
+        let block_size = device.block_size() as u64;
+        if block_size == 0 {
+            return Ok(false);
+        }
+        let disk_size = device.total_blocks().saturating_mul(block_size);
+        let Ok(sb_end_off) = layout::superblock_mirror_end(disk_size) else {
+            return Ok(false);
+        };
+        let sb_end_lba = sb_end_off.0 / block_size;
+        let count = layout::SUPERBLOCK_SIZE.div_ceil(block_size).max(1);
+        Ok(OBJECT_STORE.is_reserved_zone_occupied(sb_end_lba, count))
+    }) {
+        Ok(occupied) => occupied,
+        // Global disk unregistered concurrently between has_global_disk and lock.
+        Err(_) => false,
     }
 }
 

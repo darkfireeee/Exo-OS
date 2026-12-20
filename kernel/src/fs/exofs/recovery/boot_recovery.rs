@@ -68,7 +68,8 @@ fn read_superblock_epoch(disk_size: u64) -> u64 {
         buf.copy_from_slice(&data);
         Ok(data.len())
     };
-    match superblock_backup::recover_superblock(disk_size, &read_fn) {
+    let skip_mirror_end = object_store::is_sb_mirror_end_occupied();
+    match superblock_backup::recover_superblock(disk_size, skip_mirror_end, &read_fn) {
         Ok(result) => result.superblock.epoch_current,
         // Virgin disk or corrupted/unreadable superblock mirrors: fall back to
         // the epoch slots alone (0 means no valid superblock epoch).

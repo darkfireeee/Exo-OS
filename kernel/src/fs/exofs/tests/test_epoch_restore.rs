@@ -139,7 +139,7 @@ fn write_superblock_with_epoch(disk_size: u64, epoch_current: u64) {
     let write_fn = |data: &[u8], offset: DiskOffset| -> ExofsResult<usize> {
         virtio_adapter::write_at_offset(offset, data)
     };
-    superblock_backup::write_superblock_mirrors(&sb, disk_size, &write_fn)
+    superblock_backup::write_superblock_mirrors(&sb, disk_size, false, &write_fn)
         .expect("write_superblock_mirrors failed");
 }
 
