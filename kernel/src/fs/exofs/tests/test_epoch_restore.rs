@@ -461,6 +461,9 @@ fn epoch_blob_bounded_catalog() {
 fn epoch_cleanup_old_blobs_at_boot() {
     let _dev = setup_disk(BLOCKS_4_MIB);
 
+    let heap_end_4_mib = layout::heap_end_lba(DISK_SIZE_4_MIB, BLOCK_SIZE as u64)
+        .expect("4 MiB disk has valid heap_end_lba");
+
     // Populate catalog with legacy blobs for epochs 1..=20.
     for ep in 1u64..=20 {
         OBJECT_STORE
@@ -468,7 +471,7 @@ fn epoch_cleanup_old_blobs_at_boot() {
                 epoch_commit::journal_blob_id(ep),
                 512,
                 BLOCK_SIZE,
-                BLOCKS_4_MIB as u64,
+                heap_end_4_mib,
             )
             .expect("reserve legacy journal blob");
         OBJECT_STORE
@@ -476,7 +479,7 @@ fn epoch_cleanup_old_blobs_at_boot() {
                 epoch_commit::epoch_root_blob_id(ep),
                 EPOCH_ROOT_PAGE_SIZE as u64,
                 BLOCK_SIZE,
-                BLOCKS_4_MIB as u64,
+                heap_end_4_mib,
             )
             .expect("reserve legacy root blob");
     }
