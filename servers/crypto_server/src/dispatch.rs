@@ -1,25 +1,27 @@
-//! dispatch.rs — IPC request authorization and cryptographic operation dispatch
+//! dispatch.rs — IPC request authorization, confinement checks, and cryptographic dispatch.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ed25519_dalek::{Signer, SigningKey};
 use exo_syscall_abi as syscall;
 
 use crate::keystore::{self, KeyType, KEY_SIZE};
+use crate::tls;
 use crate::tls_handler::{
     tls_close_reply, tls_decrypt_reply, tls_encrypt_reply, tls_handshake_reply, tls_init_reply,
 };
 use crate::verify::{
-    alloc_verify_context, append_verify_context, finalize_verify_context, VERIFY_OP_BEGIN,
-    VERIFY_OP_FINAL, VERIFY_OP_UPDATE,
+    abort_verify_context, alloc_verify_context, append_verify_context, clear_all_verify_contexts,
+    finalize_verify_context, VERIFY_MAX_MESSAGE, VERIFY_OP_ABORT, VERIFY_OP_BEGIN, VERIFY_OP_FINAL,
+    VERIFY_OP_UPDATE,
 };
 use crate::wire::{
     read_u16_le, read_u32_le, read_u64_le, wipe_bytes, write_u32_le, CryptoReply, CryptoRequest,
-    CRYPTO_DERIVE_KEY, CRYPTO_DECRYPT, CRYPTO_ENCRYPT, CRYPTO_ERR_ARGS, CRYPTO_ERR_AUTH,
-    CRYPTO_ERR_BUSY, CRYPTO_ERR_CAP, CRYPTO_ERR_KEY_INVALID, CRYPTO_HASH, CRYPTO_KEY_REVOKE,
-    CRYPTO_KEY_REVOKE_OWNER, CRYPTO_KEY_ROTATE, CRYPTO_KEY_STATS, CRYPTO_OK, CRYPTO_PROTOCOL_VERSION,
-    CRYPTO_RANDOM, CRYPTO_REPLY_DATA_SIZE, CRYPTO_SERVER_PID, CRYPTO_SIGN, CRYPTO_TLS_CLOSE,
-    CRYPTO_TLS_DECRYPT, CRYPTO_TLS_ENCRYPT, CRYPTO_TLS_HANDSHAKE, CRYPTO_TLS_INIT, CRYPTO_VERIFY,
-    PHOENIX_WAKE_ENTROPY,
+    CRYPTO_DECRYPT, CRYPTO_DERIVE_KEY, CRYPTO_ENCRYPT, CRYPTO_ERR_ARGS, CRYPTO_ERR_AUTH,
+    CRYPTO_ERR_BUSY, CRYPTO_ERR_CAP, CRYPTO_ERR_CRYPTO_FAULT, CRYPTO_ERR_KEY_INVALID, CRYPTO_HASH,
+    CRYPTO_KEY_REVOKE, CRYPTO_KEY_REVOKE_OWNER, CRYPTO_KEY_ROTATE, CRYPTO_KEY_STATS, CRYPTO_OK,
+    CRYPTO_PROTOCOL_VERSION, CRYPTO_RANDOM, CRYPTO_REPLY_DATA_SIZE, CRYPTO_SERVER_PID, CRYPTO_SIGN,
+    CRYPTO_TLS_CLOSE, CRYPTO_TLS_DECRYPT, CRYPTO_TLS_ENCRYPT, CRYPTO_TLS_HANDSHAKE,
+    CRYPTO_TLS_INIT, CRYPTO_VERIFY, IPC_REPLY_TIMEOUT_MS, PHOENIX_WAKE_ENTROPY,
 };
 use crate::xchacha20::{self, NONCE_SIZE, TAG_SIZE};
 
@@ -27,11 +29,35 @@ pub static REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static REQUESTS_OK: AtomicU64 = AtomicU64::new(0);
 pub static REQUESTS_ERR: AtomicU64 = AtomicU64::new(0);
 pub static IPC_RECV_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
-/// Runtime PID assigned by `init_server` (used by `exo_cap_check` which enforces `caller == target`).
+/// Runtime PID assigned by `init_server` (used by `exo_cap_check` and stamped into `reply.sender_pid`).
 pub static RUNTIME_PID: AtomicU32 = AtomicU32::new(CRYPTO_SERVER_PID);
 
+/// Dependency hooks enabling deterministic host unit testing of full opcode dispatch,
+/// capability checks, Zero-Trust confinement, and CSPRNG fault paths.
+pub struct DispatchHooks {
+    pub cap_check: fn(&syscall::ExoCapTokenWire, u32, u32, u32) -> i64,
+    pub peer_restrictions: fn(u32) -> u32,
+    pub get_random: fn(&mut [u8]) -> bool,
+}
+
+fn live_cap_check(
+    token: &syscall::ExoCapTokenWire,
+    required_rights: u32,
+    target_pid: u32,
+    expected_type: u32,
+) -> i64 {
+    // SAFETY: `token` is a valid shared reference to a 20-byte `ExoCapTokenWire`.
+    unsafe { syscall::exo_cap_check(token, required_rights, target_pid, expected_type) }
+}
+
+pub const LIVE_HOOKS: DispatchHooks = DispatchHooks {
+    cap_check: live_cap_check,
+    peer_restrictions: syscall::peer_restrictions,
+    get_random: crate::secure_random,
+};
+
 #[inline]
-fn target_pid() -> u32 {
+pub fn runtime_pid() -> u32 {
     let pid = RUNTIME_PID.load(Ordering::Acquire);
     if pid == 0 {
         CRYPTO_SERVER_PID
@@ -44,59 +70,87 @@ pub fn hash_blake3(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
 }
 
+/// Sends a bounded-timeout IPC reply so a stalled client can never deadlock `crypto_server`
+/// or violate ExoPhoenix Wave R0 `PHOENIX_WAKE_ENTROPY` SLAs.
 pub fn send_reply(destination: u64, reply: &CryptoReply) {
-    let _ = syscall::send_reply(destination, reply);
+    if destination == 0 {
+        return;
+    }
+    let flags = syscall::ipc_send_timeout_flags(IPC_REPLY_TIMEOUT_MS);
+    // SAFETY: `reply` is a valid aligned `#[repr(C)]` 240-byte `CryptoReply` buffer.
+    let _ = unsafe {
+        syscall::syscall6(
+            syscall::SYS_IPC_SEND,
+            destination,
+            reply as *const CryptoReply as u64,
+            core::mem::size_of::<CryptoReply>() as u64,
+            flags,
+            0,
+            0,
+        )
+    };
 }
 
-pub fn authorize_request_with_rights(req: &CryptoRequest, required_rights: u32) -> Result<u64, u32> {
+fn authorize_request_with_hooks(
+    req: &CryptoRequest,
+    required_rights: u32,
+    hooks: &DispatchHooks,
+) -> Result<u64, u32> {
     if req.cap_token.is_empty() {
-        // Still call exo_cap_check on privileged requests so the kernel audits the spoof attempt.
+        // Still invoke cap_check on privileged requests so Ring 0 records the spoof attempt in ExoLedger.
         if (required_rights & syscall::EXO_CAP_RIGHT_IPC_MANAGE) != 0 {
-            let _ = unsafe {
-                syscall::exo_cap_check(
-                    &req.cap_token,
-                    required_rights,
-                    target_pid(),
-                    syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
-                )
-            };
+            let _ = (hooks.cap_check)(
+                &req.cap_token,
+                required_rights,
+                runtime_pid(),
+                syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
+            );
         }
         return Err(CRYPTO_ERR_CAP);
     }
 
-    let rc = unsafe {
-        syscall::exo_cap_check(
-            &req.cap_token,
-            required_rights,
-            target_pid(),
-            syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
-        )
-    };
+    let rc = (hooks.cap_check)(
+        &req.cap_token,
+        required_rights,
+        runtime_pid(),
+        syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
+    );
     if rc < 0 {
         return Err(CRYPTO_ERR_CAP);
     }
 
-    let principal = req.cap_token.object_id();
-    if principal == 0 {
+    let token_oid = req.cap_token.object_id();
+    if token_oid == 0 {
         return Err(CRYPTO_ERR_CAP);
     }
+
+    // Kernel-stamped `sender_pid` (`!= 0`) provides a stable owner principal that outlives
+    // short-lived 1s ExoKairos CapToken refreshes across 300s keystore keys and 60s ExoIPC-KX
+    // sessions. Ring 0 callers (`sender_pid == 0`, e.g., ExoPhoenix `F6` / `PHOENIX_WAKE_ENTROPY`)
+    // remain keyed by their authenticated kernel-minted `token_oid`.
+    let principal = if req.sender_pid != 0 {
+        req.sender_pid as u64
+    } else {
+        token_oid
+    };
     Ok(principal)
 }
 
-pub fn authorize_request(req: &CryptoRequest) -> Result<u64, u32> {
-    authorize_request_with_rights(req, syscall::EXO_CAP_RIGHT_IPC_SEND)
-}
-
-pub fn phoenix_wake_entropy_from_request(req: &CryptoRequest, payload: &[u8]) -> Option<u64> {
-    let compact_entropy = read_u64_le(&req.cap_token.bytes, 0).unwrap_or(0);
-    if req.reply_endpoint == 0 && compact_entropy != 0 {
-        return Some(compact_entropy);
-    }
-    read_u64_le(payload, 0)
+/// Extracts `(entropy, timestamp)` strictly from the request payload (`>= 8` bytes).
+/// Never falls back to reading `cap_token` bytes as entropy.
+pub fn phoenix_wake_params_from_payload(payload: &[u8]) -> Option<(u64, u64)> {
+    let entropy = read_u64_le(payload, 0)?;
+    let timestamp = read_u64_le(payload, 8).unwrap_or(0);
+    Some((entropy, timestamp))
 }
 
 pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
+    handle_request_with(req, &LIVE_HOOKS)
+}
+
+pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> CryptoReply {
     let mut reply = CryptoReply::new(CRYPTO_ERR_ARGS);
+    reply.sender_pid = runtime_pid();
     REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
 
     if req.version != CRYPTO_PROTOCOL_VERSION || req.payload_len as usize > req.payload.len() {
@@ -104,14 +158,25 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
         return reply;
     }
 
+    // Zero-Trust confinement gate: reject sandboxed or Ring-1-IPC-restricted peers fail-closed.
+    if req.sender_pid != 0 {
+        let restrictions = (hooks.peer_restrictions)(req.sender_pid);
+        if (restrictions
+            & (syscall::EXO_RESTRICT_SANDBOX_FULL | syscall::EXO_RESTRICT_NO_RING1_CRITICAL_IPC))
+            != 0
+        {
+            reply.status = CRYPTO_ERR_CAP;
+            REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
+            return reply;
+        }
+    }
+
     let payload = &req.payload[..req.payload_len as usize];
     let caller_principal = if req.msg_type == PHOENIX_WAKE_ENTROPY {
         // FIX-CS-PHOENIX-01 / T20-001: validate Ring 0 minted `IPC_SEND | IPC_MANAGE`
-        // capability via `exo_cap_check`. `req.sender_pid == 0` alone is NEVER trusted;
-        // Ring 3 cannot mint `IPC_MANAGE`, so any spoofing attempt fails with CRYPTO_ERR_CAP
-        // and records an audit alert in ExoLedger.
+        // capability via `exo_cap_check` AND enforce `sender_pid == 0`.
         let required = syscall::EXO_CAP_RIGHT_IPC_SEND | syscall::EXO_CAP_RIGHT_IPC_MANAGE;
-        match authorize_request_with_rights(req, required) {
+        match authorize_request_with_hooks(req, required, hooks) {
             Ok(principal) => {
                 if req.sender_pid != 0 {
                     reply.status = CRYPTO_ERR_CAP;
@@ -127,7 +192,7 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
             }
         }
     } else {
-        match authorize_request(req) {
+        match authorize_request_with_hooks(req, syscall::EXO_CAP_RIGHT_IPC_SEND, hooks) {
             Ok(principal) => principal,
             Err(status) => {
                 reply.status = status;
@@ -141,8 +206,7 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
         CRYPTO_DERIVE_KEY => {
             if payload.is_empty() {
                 reply.status = CRYPTO_ERR_ARGS;
-            } else {
-                let key_type = KeyType::from_u8(payload[0]).unwrap_or(KeyType::Derived);
+            } else if let Some(key_type) = KeyType::from_u8(payload[0]) {
                 let mut derived_key = [0u8; KEY_SIZE];
                 crate::wire::derive_key_hkdf(&payload[1..], &mut derived_key);
 
@@ -155,26 +219,23 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
                 } else {
                     reply.status = CRYPTO_ERR_BUSY;
                 }
+            } else {
+                reply.status = CRYPTO_ERR_ARGS;
             }
         }
         CRYPTO_RANDOM => {
             if payload.is_empty() {
                 reply.status = CRYPTO_ERR_ARGS;
             } else {
-                let n = (payload[0] as usize).min(reply.data.len());
-                let r = unsafe {
-                    syscall::syscall3(
-                        syscall::SYS_GETRANDOM,
-                        reply.data.as_mut_ptr() as u64,
-                        n as u64,
-                        0,
-                    )
-                };
-                if r >= 0 {
+                let n = payload[0] as usize;
+                if n == 0 || n > reply.data.len() {
+                    reply.status = CRYPTO_ERR_ARGS;
+                } else if (hooks.get_random)(&mut reply.data[..n]) {
                     reply.status = CRYPTO_OK;
                     reply.data_len = n as u16;
                 } else {
-                    reply.status = CRYPTO_ERR_BUSY;
+                    wipe_bytes(&mut reply.data[..n]);
+                    reply.status = CRYPTO_ERR_CRYPTO_FAULT;
                 }
             }
         }
@@ -197,7 +258,9 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
                 return reply;
             }
 
-            if 6 + data_len > payload.len() || data_len + NONCE_SIZE + TAG_SIZE > CRYPTO_REPLY_DATA_SIZE {
+            if 6 + data_len > payload.len()
+                || data_len + NONCE_SIZE + TAG_SIZE > CRYPTO_REPLY_DATA_SIZE
+            {
                 reply.status = CRYPTO_ERR_ARGS;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
@@ -229,8 +292,9 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
                 reply.key_handle = key_handle;
                 reply.write_data(&sealed[..total]);
             } else {
-                reply.status = CRYPTO_ERR_AUTH;
+                reply.status = CRYPTO_ERR_CRYPTO_FAULT;
             }
+            wipe_bytes(&mut sealed);
         }
         CRYPTO_DECRYPT => {
             let Some(key_handle) = read_u32_le(payload, 0) else {
@@ -278,13 +342,14 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
             let opened = xchacha20::xchacha20_open(&key, nonce, ciphertext, &[], &mut plaintext);
             wipe_bytes(&mut key);
 
-            if opened != 0 {
+            if let Some(pt_len) = opened {
                 reply.status = CRYPTO_OK;
                 reply.key_handle = key_handle;
-                reply.write_data(&plaintext[..opened]);
+                reply.write_data(&plaintext[..pt_len]);
             } else {
                 reply.status = CRYPTO_ERR_AUTH;
             }
+            wipe_bytes(&mut plaintext);
         }
         CRYPTO_HASH => {
             let hash = hash_blake3(payload);
@@ -348,18 +413,22 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
                                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                                 return reply;
                             };
-
-                            let ctx = alloc_verify_context(
-                                caller_principal,
-                                public_key,
-                                signature,
-                                total_len as usize,
-                            );
-                            if ctx == 0 {
-                                reply.status = CRYPTO_ERR_BUSY;
+                            let total_len = total_len as usize;
+                            if total_len == 0 || total_len > VERIFY_MAX_MESSAGE {
+                                reply.status = CRYPTO_ERR_ARGS;
                             } else {
-                                reply.status = CRYPTO_OK;
-                                reply.key_handle = ctx;
+                                let ctx = alloc_verify_context(
+                                    caller_principal,
+                                    public_key,
+                                    signature,
+                                    total_len,
+                                );
+                                if ctx == 0 {
+                                    reply.status = CRYPTO_ERR_BUSY;
+                                } else {
+                                    reply.status = CRYPTO_OK;
+                                    reply.key_handle = ctx;
+                                }
                             }
                         }
                     }
@@ -408,6 +477,19 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
                             }
                         }
                     }
+                    VERIFY_OP_ABORT => {
+                        let Some(ctx_handle) = read_u32_le(payload, 1) else {
+                            reply.status = CRYPTO_ERR_ARGS;
+                            REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
+                            return reply;
+                        };
+                        if abort_verify_context(ctx_handle, caller_principal) {
+                            reply.status = CRYPTO_OK;
+                            reply.key_handle = ctx_handle;
+                        } else {
+                            reply.status = CRYPTO_ERR_ARGS;
+                        }
+                    }
                     _ => {
                         reply.status = CRYPTO_ERR_ARGS;
                     }
@@ -436,11 +518,8 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
                 return reply;
             };
 
-            if !keystore::is_valid_handle(key_handle)
-                || keystore::get_key(key_handle, caller_principal).is_none()
-            {
-                reply.status = CRYPTO_ERR_KEY_INVALID;
-            } else if keystore::revoke_key(key_handle) {
+            // Atomic ownership check + DoD 5220.22-M shredding (no secret copied to stack).
+            if keystore::revoke_key_for_owner(key_handle, caller_principal) {
                 reply.status = CRYPTO_OK;
                 reply.key_handle = key_handle;
             } else {
@@ -454,11 +533,7 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
                 return reply;
             };
 
-            let rotated = if keystore::is_valid_handle(key_handle) {
-                keystore::rotate_key(key_handle, caller_principal)
-            } else {
-                0
-            };
+            let rotated = keystore::rotate_key(key_handle, caller_principal);
             if rotated != 0 {
                 reply.status = CRYPTO_OK;
                 reply.key_handle = rotated;
@@ -485,15 +560,16 @@ pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
         }
         PHOENIX_WAKE_ENTROPY => {
             // FIX-CS-PHOENIX-01 / T20-001: Ring 0 minted `IPC_SEND | IPC_MANAGE` capability
-            // was already validated via `exo_cap_check` above; reject unless sender_pid == 0.
-            static PHOENIX_EPOCH_ID: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(1);
+            // was validated above; strictly require `sender_pid == 0` and payload entropy.
+            static PHOENIX_EPOCH_ID: AtomicU64 = AtomicU64::new(1);
             let authenticated_kernel_wake = req.sender_pid == 0 && caller_principal != 0;
             if !authenticated_kernel_wake {
                 reply.status = CRYPTO_ERR_CAP;
-            } else if let Some(entropy) = phoenix_wake_entropy_from_request(req, payload) {
-                xchacha20::xchacha20_reseed(entropy);
+            } else if let Some((entropy, timestamp)) = phoenix_wake_params_from_payload(payload) {
+                xchacha20::xchacha20_reseed_with_timestamp(entropy, timestamp);
                 let _ = keystore::revoke_all_pre_phoenix();
+                let _ = tls::close_all_pre_phoenix();
+                let _ = clear_all_verify_contexts();
                 let new_epoch = PHOENIX_EPOCH_ID.fetch_add(1, Ordering::AcqRel) + 1;
                 reply.status = CRYPTO_OK;
                 reply.write_data(&new_epoch.to_le_bytes());
