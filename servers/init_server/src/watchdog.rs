@@ -1,6 +1,9 @@
-use super::{syscall, Service};
+//! 3-strike liveness watchdog for supervised Stratum 1/2 services.
 
-const MAX_MISSED_POLLS: u8 = 3;
+use crate::Service;
+use exo_syscall_abi as syscall;
+
+pub const MAX_MISSED_POLLS: u8 = 3;
 
 pub struct InitWatchdog<const N: usize> {
     missed_polls: [u8; N],
@@ -25,7 +28,20 @@ impl<const N: usize> InitWatchdog<N> {
         }
     }
 
-    pub fn check(&mut self, idx: usize, service: &Service) -> bool {
+    pub fn missed_count(&self, idx: usize) -> u8 {
+        if idx < N {
+            self.missed_polls[idx]
+        } else {
+            0
+        }
+    }
+
+    /// Evaluates liveness of `service` at slot `idx` using caller-provided `is_alive(pid)`.
+    /// Returns `false` once `MAX_MISSED_POLLS` consecutive liveness probes fail.
+    pub fn check_with<F>(&mut self, idx: usize, service: &Service, mut is_alive: F) -> bool
+    where
+        F: FnMut(u32) -> bool,
+    {
         if idx >= N {
             return true;
         }
@@ -36,13 +52,26 @@ impl<const N: usize> InitWatchdog<N> {
             return true;
         }
 
-        let alive = unsafe { syscall::syscall2(syscall::SYS_KILL, pid as u64, 0) == 0 };
-        if alive {
+        if is_alive(pid) {
             self.missed_polls[idx] = 0;
             true
         } else {
             self.missed_polls[idx] = self.missed_polls[idx].saturating_add(1);
             self.missed_polls[idx] < MAX_MISSED_POLLS
         }
+    }
+
+    /// Bare-metal liveness probe via `SYS_KILL(pid, 0)`.
+    pub fn check(&mut self, idx: usize, service: &Service) -> bool {
+        self.check_with(idx, service, |pid| {
+            // SAFETY: `SYS_KILL(pid, 0)` performs a read-only liveness check with no pointers.
+            unsafe { syscall::syscall2(syscall::SYS_KILL, pid as u64, 0) == 0 }
+        })
+    }
+}
+
+impl<const N: usize> Default for InitWatchdog<N> {
+    fn default() -> Self {
+        Self::new()
     }
 }

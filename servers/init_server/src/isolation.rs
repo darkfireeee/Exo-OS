@@ -1,21 +1,37 @@
+//! ExoPhoenix Stratum 1 isolation checkpointing for `init_server`.
+//!
+//! Computes a cryptographic BLAKE3 checkpoint tag over the complete supervised
+//! service table state (`name`, `pid`, `ready`, `disabled`, `dead`, `restart_delay_ticks`).
+
 use core::sync::atomic::Ordering;
 
-use super::{protocol, service_manager, supervisor, Service};
+use crate::{protocol, service_manager, supervisor, Service};
 
-fn checkpoint_tag(services: &[Service]) -> [u8; 32] {
-    let mut tag = [0u8; 32];
+/// Computes a deterministic 32-byte BLAKE3 digest over the supervised service table.
+pub fn checkpoint_tag(services: &[Service]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"EXO-INIT-ISOLATION-V1");
+    hasher.update(&(services.len() as u32).to_le_bytes());
+
     let mut idx = 0usize;
     while idx < services.len() {
-        let pid = services[idx].current_pid();
-        let delay = services[idx].restart_delay_ticks.load(Ordering::Relaxed);
-        let base = (idx * 3) % 32;
-        tag[base] ^= idx as u8;
-        tag[(base + 1) % 32] ^= (pid & 0xFF) as u8;
-        tag[(base + 2) % 32] ^= ((pid >> 8) as u8) ^ (delay as u8);
-        tag[(base + 7) % 32] ^= ((pid >> 16) as u8).wrapping_add((delay >> 8) as u8);
+        let svc = &services[idx];
+        let pid = svc.current_pid();
+        let delay = svc.restart_delay_ticks.load(Ordering::Acquire);
+        let flags = (if svc.is_ready() { 1u8 } else { 0 })
+            | (if svc.is_disabled() { 2u8 } else { 0 })
+            | (if svc.is_dead() { 4u8 } else { 0 });
+
+        hasher.update(&(idx as u32).to_le_bytes());
+        hasher.update(&(svc.name.len() as u32).to_le_bytes());
+        hasher.update(svc.name.as_bytes());
+        hasher.update(&pid.to_le_bytes());
+        hasher.update(&delay.to_le_bytes());
+        hasher.update(&[flags]);
         idx += 1;
     }
-    tag
+
+    *hasher.finalize().as_bytes()
 }
 
 pub fn prepare_isolation_reply(services: &[Service]) -> protocol::InitReply {

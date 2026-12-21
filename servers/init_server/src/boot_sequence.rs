@@ -1,3 +1,5 @@
+use exo_init_server::phx03::{Phx03Manifest, Phx03Stream};
+
 use super::{dependency, log, service_manager, service_table, syscall, Service};
 
 const POLL_INTERVAL_MS: u64 = 5;
@@ -6,90 +8,53 @@ const READY_TIMEOUT_GRACE_MS: u64 = 5_000;
 const CLOCK_MONOTONIC: u64 = 1;
 
 /// Sealed boot-time BLAKE3 digest table for Stratum 1 binaries (`PHX-03`).
-const PHX03_SLOTS: usize = 8;
 static PHX03_MANIFEST_LOCK: spin::Mutex<Phx03Manifest> = spin::Mutex::new(Phx03Manifest::empty());
 
-struct Phx03Entry {
-    name: &'static str,
-    sealed: bool,
-    digest: [u8; 32],
-}
-
-struct Phx03Manifest {
-    entries: [Phx03Entry; PHX03_SLOTS],
-}
-
-impl Phx03Manifest {
-    const fn empty() -> Self {
-        Self {
-            entries: [
-                Phx03Entry { name: "ipc_router", sealed: false, digest: [0; 32] },
-                Phx03Entry { name: "memory_server", sealed: false, digest: [0; 32] },
-                Phx03Entry { name: "vfs_server", sealed: false, digest: [0; 32] },
-                Phx03Entry { name: "crypto_server", sealed: false, digest: [0; 32] },
-                Phx03Entry { name: "device_server", sealed: false, digest: [0; 32] },
-                Phx03Entry { name: "fb_server", sealed: false, digest: [0; 32] },
-                Phx03Entry { name: "init_server", sealed: false, digest: [0; 32] },
-                Phx03Entry { name: "exo_shield", sealed: false, digest: [0; 32] },
-            ],
-        }
-    }
-}
-
-/// Real `PHX-03` BLAKE3 binary integrity check: reads ELF bytes from ExoFS, validates
-/// ELF64 header, computes BLAKE3 digest, seals on first observation, and enforces exact
-/// match on every subsequent respawn.
+/// Real `PHX-03` BLAKE3 binary integrity check: reads ELF64 bytes from ExoFS, validates
+/// the little-endian ELF64 header, computes the BLAKE3 digest, seals on first observation
+/// at boot time, and enforces an exact match on every subsequent respawn.
 pub unsafe fn verify_binary_integrity(service_name: &str, bin_path: &[u8]) -> bool {
-    let fd = syscall::syscall3(syscall::SYS_OPEN, bin_path.as_ptr() as u64, 0, 0);
+    // SAFETY: `bin_path` is a NUL-terminated static path slice readable by `SYS_OPEN`.
+    let fd = unsafe { syscall::syscall3(syscall::SYS_OPEN, bin_path.as_ptr() as u64, 0, 0) };
     if fd < 0 {
         return false;
     }
-    let mut hasher = blake3::Hasher::new();
+    let mut stream = Phx03Stream::new();
     let mut buf = [0u8; 4096];
-    let mut total = 0usize;
-    let mut elf_ok = false;
     loop {
-        let n = syscall::syscall3(
-            syscall::SYS_READ,
-            fd as u64,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-        );
+        // SAFETY: `buf` is a valid 4096-byte stack buffer writable by `SYS_READ`.
+        let n = unsafe {
+            syscall::syscall3(
+                syscall::SYS_READ,
+                fd as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+            )
+        };
         if n < 0 {
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, fd as u64);
+            // SAFETY: `fd` is an open file descriptor returned by `SYS_OPEN`.
+            unsafe {
+                let _ = syscall::syscall1(syscall::SYS_CLOSE, fd as u64);
+            }
             return false;
         }
         if n == 0 {
             break;
         }
         let got = (n as usize).min(buf.len());
-        if total == 0 && got >= 4 && &buf[0..4] == b"\x7fELF" {
-            elf_ok = true;
-        }
-        hasher.update(&buf[..got]);
-        total = total.saturating_add(got);
+        stream.update(&buf[..got]);
     }
-    let _ = syscall::syscall1(syscall::SYS_CLOSE, fd as u64);
-    if !elf_ok || total < 64 {
-        return false;
+    // SAFETY: `fd` is an open file descriptor returned by `SYS_OPEN`.
+    unsafe {
+        let _ = syscall::syscall1(syscall::SYS_CLOSE, fd as u64);
     }
 
-    let digest = *hasher.finalize().as_bytes();
+    let Some(digest) = stream.finalize_elf64() else {
+        return false;
+    };
+
     let mut manifest = PHX03_MANIFEST_LOCK.lock();
-    let mut idx = 0usize;
-    while idx < manifest.entries.len() {
-        if manifest.entries[idx].name == service_name {
-            if manifest.entries[idx].sealed {
-                return manifest.entries[idx].digest == digest;
-            } else {
-                manifest.entries[idx].digest = digest;
-                manifest.entries[idx].sealed = true;
-                return true;
-            }
-        }
-        idx += 1;
-    }
-    true
+    manifest.verify_or_seal_digest(service_name, digest)
 }
 
 #[repr(C)]
@@ -104,6 +69,7 @@ fn service_poll_delay() {
         tv_sec: 0,
         tv_nsec: (POLL_INTERVAL_MS * 1_000_000) as i64,
     };
+    // SAFETY: `ts` is a valid stack `Timespec` readable by `SYS_NANOSLEEP`.
     let rc = unsafe {
         syscall::syscall2(
             syscall::SYS_NANOSLEEP,
@@ -112,6 +78,7 @@ fn service_poll_delay() {
         )
     };
     if rc < 0 {
+        // SAFETY: `SYS_SCHED_YIELD` takes no pointer arguments.
         unsafe {
             let _ = syscall::syscall0(syscall::SYS_SCHED_YIELD);
         }
@@ -124,6 +91,7 @@ pub(crate) fn monotonic_ms() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    // SAFETY: `ts` is a valid stack `Timespec` writable by `SYS_CLOCK_GETTIME`.
     let rc = unsafe {
         syscall::syscall2(
             syscall::SYS_CLOCK_GETTIME,
@@ -140,8 +108,12 @@ pub(crate) fn monotonic_ms() -> u64 {
 }
 
 #[inline]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let mut wstatus = 0u32;
+    // SAFETY: `wstatus` is a valid stack `u32` writable by `SYS_WAIT4(WNOHANG)`.
     let wait_res = unsafe {
         syscall::syscall4(
             syscall::SYS_WAIT4,
@@ -154,11 +126,13 @@ fn pid_alive(pid: u32) -> bool {
     if wait_res == pid as i64 || wait_res < 0 {
         return false;
     }
+    // SAFETY: `SYS_KILL(pid, 0)` performs a read-only liveness check with no pointers.
     unsafe { syscall::syscall2(syscall::SYS_KILL, pid as u64, 0) == 0 }
 }
 
 #[inline]
 fn endpoint_registered(service_name: &str) -> bool {
+    // SAFETY: `service_name` points to readable UTF-8 bytes of length `service_name.len()`.
     let rc = unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_LOOKUP,
@@ -213,37 +187,88 @@ fn wait_for_late_ipc_ready(service_name: &str, pid: u32) -> bool {
     })
 }
 
-/// Requests termination of a service whose readiness has timed out.
+/// Sends `SIGKILL` to `pid` and waits up to 500 ms for kernel reaping via `wait4(WNOHANG)`.
 ///
-/// The PID remains supervised until termination is actually observable.
-/// Without this barrier, a late-registered endpoint could coexist with
-/// an immediate respawn of the same service.
+/// Returns `true` only once termination is actually observed (`!pid_alive(pid)`),
+/// preventing a late-registered endpoint from colliding with an immediate respawn.
 pub unsafe fn terminate_timed_out_pid(pid: u32) -> bool {
-    let _ = syscall::syscall2(syscall::SYS_KILL, pid as u64, 9); // SIGKILL
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: `SYS_KILL(pid, 9)` sends `SIGKILL` with no pointer arguments.
+    unsafe {
+        let _ = syscall::syscall2(syscall::SYS_KILL, pid as u64, 9);
+    }
     let mut wstatus = 0u32;
-    let _ = syscall::syscall4(
-        syscall::SYS_WAIT4,
-        pid as i32 as u64,
-        &mut wstatus as *mut u32 as u64,
-        syscall::WNOHANG,
-        0,
-    );
+    let start_ms = monotonic_ms();
     let mut waited = 0u64;
     while waited < 500 {
-        let rc = syscall::syscall4(
-            syscall::SYS_WAIT4,
-            pid as i32 as u64,
-            &mut wstatus as *mut u32 as u64,
-            syscall::WNOHANG,
-            0,
-        );
+        // SAFETY: `wstatus` is a valid stack `u32` writable by `SYS_WAIT4(WNOHANG)`.
+        let rc = unsafe {
+            syscall::syscall4(
+                syscall::SYS_WAIT4,
+                pid as i32 as u64,
+                &mut wstatus as *mut u32 as u64,
+                syscall::WNOHANG,
+                0,
+            )
+        };
         if rc == pid as i64 || rc < 0 || !pid_alive(pid) {
             return true;
         }
         service_poll_delay();
-        waited = waited.saturating_add(POLL_INTERVAL_MS);
+        let now_ms = monotonic_ms();
+        if start_ms != 0 && now_ms != 0 {
+            waited = now_ms.saturating_sub(start_ms);
+        } else {
+            waited = waited.saturating_add(POLL_INTERVAL_MS);
+        }
     }
-    true // Ensures the service is marked dead to exit the loop
+    // Second SIGKILL attempt before reporting actual liveness.
+    // SAFETY: `SYS_KILL(pid, 9)` takes no pointer arguments.
+    unsafe {
+        let _ = syscall::syscall2(syscall::SYS_KILL, pid as u64, 9);
+    }
+    !pid_alive(pid)
+}
+
+/// Requests graceful shutdown (`SIGTERM`), polls up to `grace_ms` for exit/reaping,
+/// and escalates to `SIGKILL` via `terminate_timed_out_pid` if the child does not exit.
+pub unsafe fn stop_pid_gracefully(pid: u32, grace_ms: u64) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: `SYS_KILL(pid, 15)` sends `SIGTERM` with no pointer arguments.
+    unsafe {
+        let _ = syscall::syscall2(syscall::SYS_KILL, pid as u64, 15);
+    }
+    let mut wstatus = 0u32;
+    let start_ms = monotonic_ms();
+    let mut waited = 0u64;
+    while waited < grace_ms {
+        // SAFETY: `wstatus` is a valid stack `u32` writable by `SYS_WAIT4(WNOHANG)`.
+        let rc = unsafe {
+            syscall::syscall4(
+                syscall::SYS_WAIT4,
+                pid as i32 as u64,
+                &mut wstatus as *mut u32 as u64,
+                syscall::WNOHANG,
+                0,
+            )
+        };
+        if rc == pid as i64 || rc < 0 || !pid_alive(pid) {
+            return true;
+        }
+        service_poll_delay();
+        let now_ms = monotonic_ms();
+        if start_ms != 0 && now_ms != 0 {
+            waited = now_ms.saturating_sub(start_ms);
+        } else {
+            waited = waited.saturating_add(POLL_INTERVAL_MS);
+        }
+    }
+    // SAFETY: caller guarantees `pid` is a child supervised by `init_server`.
+    unsafe { terminate_timed_out_pid(pid) }
 }
 
 #[inline]
@@ -256,37 +281,46 @@ fn should_quiet_console_after_ready(service_name: &str) -> bool {
     service_name == "tty_server" || owns_interactive_console(service_name)
 }
 
-/// Starts a Ring1 server via vfork + execve.
+/// Starts a Stratum 1/2 server via `vfork` + `execve`.
 ///
 /// The kernel implements `vfork` as a separate CoW clone and blocks the parent
 /// until the child publishes `EXEC_DONE`.
-/// Contract upheld: the child only executes setpgid + execve (or _exit) and
+/// Contract upheld: the child only executes `setpgid` + `execve` (or `_exit`) and
 /// never returns from this function.
 ///
 /// Returns the child PID, or `0` if launch fails.
 pub unsafe fn spawn_service(service_name: &str, bin_path: &[u8]) -> u32 {
     log::service_status(b"init: start ", service_name, b"\n");
-    let child_pid = syscall::syscall0(syscall::SYS_VFORK);
+    // SAFETY: `SYS_VFORK` takes no pointer arguments; child immediately executes `setpgid` + `execve`/`_exit`.
+    let child_pid = unsafe { syscall::syscall0(syscall::SYS_VFORK) };
     if child_pid < 0 {
         log::service_error(b"init: fork failed ", service_name, child_pid);
         return 0;
     }
 
     if child_pid == 0 {
-        let _ = syscall::syscall2(syscall::SYS_SETPGID, 0, 0);
-        // Ring1 services do not consume argv/envp. Passing NULL avoids
-        // reading from the CoW user stack inherited from PID 1 before
-        // execve() replaces the child's address space.
-        let rc = syscall::syscall3(
-            syscall::SYS_EXECVE,
-            bin_path.as_ptr() as u64,
-            0,
-            0,
-        );
+        // SAFETY: `SYS_SETPGID(0, 0)` takes no pointer arguments.
+        unsafe {
+            let _ = syscall::syscall2(syscall::SYS_SETPGID, 0, 0);
+        }
+        // Stratum 1 services do not consume argv/envp. Passing NULL avoids reading
+        // from the CoW user stack inherited from PID 1 before `execve` replaces the AS.
+        // SAFETY: `bin_path` is a NUL-terminated static path slice.
+        let rc = unsafe {
+            syscall::syscall3(
+                syscall::SYS_EXECVE,
+                bin_path.as_ptr() as u64,
+                0,
+                0,
+            )
+        };
         if rc < 0 {
             log::service_error(b"init-child: exec failed ", service_name, rc);
-            let _ = syscall::syscall1(syscall::SYS_EXIT, 127);
-            let _ = syscall::syscall1(syscall::SYS_EXIT_GROUP, 127);
+            // SAFETY: terminates failed child without returning to parent frame.
+            unsafe {
+                let _ = syscall::syscall1(syscall::SYS_EXIT, 127);
+                let _ = syscall::syscall1(syscall::SYS_EXIT_GROUP, 127);
+            }
         }
         loop {
             core::hint::spin_loop();
@@ -302,15 +336,17 @@ pub unsafe fn spawn_service(service_name: &str, bin_path: &[u8]) -> u32 {
 
 /// Waits until a server is ready to participate in the IPC chain.
 ///
-/// The readiness barrier is:
-/// 1. the process still exists (`kill(pid, 0)`);
-/// 2. its IPC endpoint is visible in the kernel registry.
+/// Returns `false` immediately if the child exits before registering its endpoint,
+/// avoiding stalling PID 1 for the entire `timeout_ms` window on an early crash.
 pub unsafe fn wait_for_ipc_ready(service_name: &str, pid: u32, timeout_ms: u64) -> bool {
     let start_ms = monotonic_ms();
     let mut waited_ms = 0u64;
     loop {
         if service_ready(service_name, pid) {
             return true;
+        }
+        if !pid_alive(pid) {
+            return false;
         }
 
         let now_ms = monotonic_ms();
@@ -413,11 +449,10 @@ fn note_graph_progress(last_progress_ms: &mut u64) {
     }
 }
 
-/// Starts the canonical V4 Ring1 chain in dependency waves.
+/// Starts the canonical Stratum 1/2 chain in dependency waves.
 ///
-/// All services whose already-ready dependencies are satisfied are launched
-/// together. Wave readiness is then polled as a group to avoid paying a
-/// sequential timeout per service.
+/// Seals `PHX-03` BLAKE3 digests of tracked Stratum 1 binaries BEFORE first spawn so
+/// subsequent respawns and ExoPhoenix cold recovery enforce genuine boot-time integrity.
 pub unsafe fn boot_services(services: &[Service]) -> usize {
     let mut last_progress_ms = monotonic_ms();
     let mut ready_mask = 0u64;
@@ -450,7 +485,18 @@ pub unsafe fn boot_services(services: &[Service]) -> usize {
                 continue;
             }
 
-            let pid = spawn_service(service.name, service.bin_path);
+            if Phx03Manifest::is_tracked(service.name) {
+                // SAFETY: `service.bin_path` is a NUL-terminated static path slice.
+                if !unsafe { verify_binary_integrity(service.name, service.bin_path) } {
+                    log::service_status(b"init: phx03 seal failed ", service.name, b"\n");
+                    service.mark_dead();
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            // SAFETY: `service.bin_path` is a NUL-terminated static path slice.
+            let pid = unsafe { spawn_service(service.name, service.bin_path) };
             if pid == 0 {
                 idx += 1;
                 continue;
@@ -539,7 +585,8 @@ pub unsafe fn boot_services(services: &[Service]) -> usize {
                     }
 
                     log::service_status(b"init: timeout ", service.name, b"\n");
-                    if terminate_timed_out_pid(pid) {
+                    // SAFETY: `pid` is a child supervised by `init_server`.
+                    if unsafe { terminate_timed_out_pid(pid) } {
                         service.mark_dead();
                         settled = true;
                         readiness_changed = true;

@@ -1,7 +1,11 @@
-use super::syscall;
+//! IPC control-plane wire protocol, bounded transport, and authorization policy
+//! for `init_server` (PID 1, endpoint `1`).
+
+use exo_syscall_abi as syscall;
 
 pub const SERVER_ENDPOINT_ID: u64 = 1;
 pub const IPC_RECV_TIMEOUT_MS: u64 = 200;
+pub const IPC_REPLY_TIMEOUT_MS: u64 = 12;
 pub const SERVICE_NAME_MAX: usize = 64;
 
 pub const INIT_MSG_HEARTBEAT: u32 = 0;
@@ -36,15 +40,23 @@ impl InitRequest {
     }
 }
 
+impl Default for InitRequest {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<InitRequest>() == syscall::IPC_ENVELOPE_SIZE);
 const _: () = assert!(core::mem::offset_of!(InitRequest, payload) == syscall::IPC_HEADER_SIZE);
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitReply {
     pub status: i64,
     pub data: [u8; 56],
 }
+
+const _: () = assert!(core::mem::size_of::<InitReply>() == 64);
 
 impl InitReply {
     pub const fn ok() -> Self {
@@ -62,19 +74,93 @@ impl InitReply {
     }
 }
 
-pub fn register_endpoint() {
+/// Authorizes an incoming control-plane IPC request based on kernel-attested caller
+/// identity (`sender_pid`, `sender_class`) and Zero-Trust restriction bitmask.
+///
+/// Note: `sender_pid == 0` represents direct Ring 0 kernel notifications
+/// (`INIT_MSG_RELAUNCH_STRATE2`, `INIT_MSG_COLD_RESPAWN_PHOENIX`) injected via
+/// kernel `send_raw`; userspace callers always receive their real PID stamped by
+/// `authorize_and_stamp_ipc_send`.
+pub fn authorize_request(
+    sender_pid: u32,
+    sender_class: u8,
+    sender_restrictions: u32,
+    msg_type: u32,
+) -> Result<(), i64> {
+    if sender_pid > 1 {
+        if (sender_restrictions & syscall::EXO_RESTRICT_SANDBOX_FULL) != 0 {
+            return Err(syscall::EPERM);
+        }
+        if msg_type != INIT_MSG_HEARTBEAT
+            && (sender_restrictions & syscall::EXO_RESTRICT_NO_RING1_CRITICAL_IPC) != 0
+        {
+            return Err(syscall::EPERM);
+        }
+    }
+
+    let is_kernel_or_init = sender_pid == 0 || sender_pid == 1;
+    let can_control_services = is_kernel_or_init
+        || matches!(
+            sender_class,
+            syscall::SVC_INIT_SERVER | syscall::SVC_EXO_SHIELD
+        );
+    let can_power_action = is_kernel_or_init
+        || matches!(
+            sender_class,
+            syscall::SVC_INIT_SERVER | syscall::SVC_EXO_COMPOSITOR | syscall::SVC_EXOSH
+        );
+
+    match msg_type {
+        INIT_MSG_HEARTBEAT | INIT_MSG_STATUS => Ok(()),
+        INIT_MSG_START
+        | INIT_MSG_STOP
+        | INIT_MSG_RESTART
+        | INIT_MSG_PREPARE_ISOLATION
+        | INIT_MSG_RELAUNCH_STRATE2 => {
+            if can_control_services {
+                Ok(())
+            } else {
+                Err(syscall::EPERM)
+            }
+        }
+        INIT_MSG_CHILD_DIED | INIT_MSG_COLD_RESPAWN_PHOENIX => {
+            if is_kernel_or_init {
+                Ok(())
+            } else {
+                Err(syscall::EPERM)
+            }
+        }
+        INIT_MSG_POWER_ACTION => {
+            if can_power_action {
+                Ok(())
+            } else {
+                Err(syscall::EPERM)
+            }
+        }
+        _ => Err(syscall::EINVAL),
+    }
+}
+
+/// Registers `init_server` on canonical endpoint `1`.
+pub fn register_endpoint() -> bool {
     let name = b"init_server";
-    unsafe {
-        let _ = syscall::syscall3(
+    // SAFETY: `name` points to a valid static byte slice and canonical endpoint ID `1`.
+    let rc = unsafe {
+        syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
             name.as_ptr() as u64,
             name.len() as u64,
             SERVER_ENDPOINT_ID,
-        );
-    }
+        )
+    };
+    rc >= 0 || rc == syscall::EEXIST
 }
 
-pub fn recv_request(request: &mut InitRequest) -> Result<bool, i64> {
+/// Receives the next control-plane request, zeroing `request` first to eliminate
+/// stale-payload bleed and returning `Ok(Some(payload_len))` for valid frames.
+pub fn recv_request(request: &mut InitRequest) -> Result<Option<usize>, i64> {
+    *request = InitRequest::zeroed();
+    // SAFETY: `request` is a valid 200-byte mutable ABI struct writable by `SYS_IPC_RECV`.
     let rc = unsafe {
         syscall::syscall4(
             syscall::SYS_IPC_RECV,
@@ -86,16 +172,45 @@ pub fn recv_request(request: &mut InitRequest) -> Result<bool, i64> {
     };
 
     if rc == syscall::ETIMEDOUT {
-        return Ok(false);
+        return Ok(None);
     }
     if rc < 0 {
         return Err(rc);
     }
-    Ok(true)
+    let received = rc as usize;
+    if received < syscall::IPC_HEADER_SIZE {
+        return Ok(None);
+    }
+    let payload_len = received
+        .saturating_sub(syscall::IPC_HEADER_SIZE)
+        .min(syscall::IPC_INLINE_PAYLOAD_SIZE);
+    Ok(Some(payload_len))
+}
+
+/// Sends an `InitReply` to `reply_ep` using a bounded timeout (`IPC_REPLY_TIMEOUT_MS`)
+/// with bit 1 (`IPC_FLAG_INJECT_SRC_PID`) cleared so a stalled client can never deadlock
+/// PID 1 and the kernel never overwrites `reply.status`.
+pub fn send_reply_endpoint(reply_ep: u64, reply: &InitReply) -> i64 {
+    if reply_ep == 0 {
+        return syscall::EINVAL;
+    }
+    let flags = syscall::ipc_send_timeout_flags(IPC_REPLY_TIMEOUT_MS);
+    // SAFETY: `reply` is a valid 64-byte `#[repr(C)]` struct readable for `size_of::<InitReply>()`.
+    unsafe {
+        syscall::syscall6(
+            syscall::SYS_IPC_SEND,
+            reply_ep,
+            reply as *const InitReply as u64,
+            core::mem::size_of::<InitReply>() as u64,
+            flags,
+            0,
+            0,
+        )
+    }
 }
 
 pub fn send_reply(destination_pid: u32, reply: &InitReply) -> i64 {
-    syscall::send_reply(destination_pid as u64, reply)
+    send_reply_endpoint(destination_pid as u64, reply)
 }
 
 #[inline]
@@ -110,18 +225,25 @@ pub fn read_service_name(payload: &[u8]) -> Option<&[u8]> {
 
 #[inline]
 pub fn read_u32(payload: &[u8], offset: usize) -> Result<u32, i64> {
-    let bytes = payload
-        .get(offset..offset.saturating_add(4))
-        .ok_or(syscall::EINVAL)?;
+    let end = offset.checked_add(4).ok_or(syscall::EINVAL)?;
+    let bytes = payload.get(offset..end).ok_or(syscall::EINVAL)?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 #[inline]
 pub fn read_i32(payload: &[u8], offset: usize) -> Result<i32, i64> {
-    let bytes = payload
-        .get(offset..offset.saturating_add(4))
-        .ok_or(syscall::EINVAL)?;
+    let end = offset.checked_add(4).ok_or(syscall::EINVAL)?;
+    let bytes = payload.get(offset..end).ok_or(syscall::EINVAL)?;
     Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+#[inline]
+pub fn read_u64(payload: &[u8], offset: usize) -> Result<u64, i64> {
+    let end = offset.checked_add(8).ok_or(syscall::EINVAL)?;
+    let bytes = payload.get(offset..end).ok_or(syscall::EINVAL)?;
+    Ok(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
 }
 
 pub fn heartbeat_reply(pid: u32, running_count: u32, running_mask: u64) -> InitReply {

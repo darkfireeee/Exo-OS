@@ -1468,7 +1468,7 @@ fn test_var15_input_keystroke_and_tty_pgrp_hijack_denied() -> Result<(), String>
 fn test_var16_privileged_ring1_control_opcodes_denied() -> Result<(), String> {
     // Attempt unauthorized control IPC on init_server, device_server, scheduler_server, audio_server, usb_server, virtio_drivers.
     probe_unauthorized_ring1_ipc(b"init_server", 2, 1)?; // INIT_MSG_STOP
-    probe_unauthorized_ring1_ipc(b"init_server", 12, 1)?; // INIT_MSG_POWER_ACTION
+    probe_unauthorized_ring1_ipc(b"init_server", 10, 1)?; // INIT_MSG_POWER_ACTION
     probe_unauthorized_ring1_ipc(b"device_server", 1, 0)?; // DEVICE_MSG_CLAIM
     probe_unauthorized_ring1_ipc(b"scheduler_server", 2, 1)?; // SCHED_MSG_SET_POLICY (RT)
     probe_unauthorized_ring1_ipc(b"audio_server", 1, 0)?; // PLAY_SYSTEM_SOUND

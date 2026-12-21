@@ -4,7 +4,6 @@ pub const SERVICE_COUNT: usize = 20;
 
 pub struct ServiceMetadata {
     pub name: &'static str,
-    #[allow(dead_code)]
     pub bin_path: &'static [u8],
     pub requires: &'static [&'static str],
     pub requires_optional: &'static [&'static str],
@@ -53,28 +52,29 @@ const DEPS_EXO_SHIELD: &[&str] = &[
 ];
 const OPT_DEPS_EXO_SHIELD: &[&str] = &["virtio_drivers", "network_server", "scheduler_server"];
 
-pub static IPC_ROUTER_BIN: &[u8] = b"/sbin/exo-ipc-router\0";
-pub static MEMORY_SERVER_BIN: &[u8] = b"/sbin/exo-memory-server\0";
-pub static VFS_SERVER_BIN: &[u8] = b"/sbin/exo-vfs-server\0";
-pub static CRYPTO_SERVER_BIN: &[u8] = b"/sbin/exo-crypto-server\0";
-pub static DEVICE_SERVER_BIN: &[u8] = b"/sbin/exo-device-server\0";
-pub static VIRTIO_DRIVERS_BIN: &[u8] = b"/sbin/exo-virtio-drivers\0";
-pub static E1000_DRIVER_BIN: &[u8] = b"/sbin/exo-e1000-driver\0";
-pub static VIRTIO_NET_DRIVER_BIN: &[u8] = b"/sbin/exo-virtio-net-driver\0";
-pub static LOOPBACK_DRIVER_BIN: &[u8] = b"/sbin/exo-loopback-driver\0";
-pub static NETWORK_SERVER_BIN: &[u8] = b"/sbin/exo-network-server\0";
-pub static SCHEDULER_SERVER_BIN: &[u8] = b"/sbin/exo-scheduler-server\0";
-pub static INPUT_SERVER_BIN: &[u8] = b"/sbin/exo-input-server\0";
-pub static FB_SERVER_BIN: &[u8] = b"/sbin/exo-fb-server\0";
-pub static TTY_SERVER_BIN: &[u8] = b"/sbin/exo-tty-server\0";
-pub static PS2_DRIVER_BIN: &[u8] = b"/sbin/exo-ps2-input\0";
-pub static EXOSH_BIN: &[u8] = b"/bin/exosh\0";
-pub static EXO_SHIELD_BIN: &[u8] = b"/sbin/exo-shield\0";
-pub static AUDIO_SERVER_BIN: &[u8] = b"/sbin/exo-audio-server\0";
-pub static USB_SERVER_BIN: &[u8] = b"/sbin/exo-usb-server\0";
-pub static EXO_COMPOSITOR_BIN: &[u8] = b"/sbin/exo-compositor\0";
+pub const INIT_SERVER_BIN: &[u8] = b"/sbin/exo-init-server\0";
+pub const IPC_ROUTER_BIN: &[u8] = b"/sbin/exo-ipc-router\0";
+pub const MEMORY_SERVER_BIN: &[u8] = b"/sbin/exo-memory-server\0";
+pub const VFS_SERVER_BIN: &[u8] = b"/sbin/exo-vfs-server\0";
+pub const CRYPTO_SERVER_BIN: &[u8] = b"/sbin/exo-crypto-server\0";
+pub const DEVICE_SERVER_BIN: &[u8] = b"/sbin/exo-device-server\0";
+pub const VIRTIO_DRIVERS_BIN: &[u8] = b"/sbin/exo-virtio-drivers\0";
+pub const E1000_DRIVER_BIN: &[u8] = b"/sbin/exo-e1000-driver\0";
+pub const VIRTIO_NET_DRIVER_BIN: &[u8] = b"/sbin/exo-virtio-net-driver\0";
+pub const LOOPBACK_DRIVER_BIN: &[u8] = b"/sbin/exo-loopback-driver\0";
+pub const NETWORK_SERVER_BIN: &[u8] = b"/sbin/exo-network-server\0";
+pub const SCHEDULER_SERVER_BIN: &[u8] = b"/sbin/exo-scheduler-server\0";
+pub const INPUT_SERVER_BIN: &[u8] = b"/sbin/exo-input-server\0";
+pub const FB_SERVER_BIN: &[u8] = b"/sbin/exo-fb-server\0";
+pub const TTY_SERVER_BIN: &[u8] = b"/sbin/exo-tty-server\0";
+pub const PS2_DRIVER_BIN: &[u8] = b"/sbin/exo-ps2-input\0";
+pub const EXOSH_BIN: &[u8] = b"/bin/exosh\0";
+pub const EXO_SHIELD_BIN: &[u8] = b"/sbin/exo-shield\0";
+pub const AUDIO_SERVER_BIN: &[u8] = b"/sbin/exo-audio-server\0";
+pub const USB_SERVER_BIN: &[u8] = b"/sbin/exo-usb-server\0";
+pub const EXO_COMPOSITOR_BIN: &[u8] = b"/sbin/exo-compositor\0";
 
-pub static CANONICAL_SERVICES: [ServiceMetadata; SERVICE_COUNT] = [
+pub const CANONICAL_SERVICES: [ServiceMetadata; SERVICE_COUNT] = [
     ServiceMetadata {
         name: "ipc_router",
         bin_path: IPC_ROUTER_BIN,

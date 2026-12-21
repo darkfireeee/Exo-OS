@@ -43,7 +43,6 @@ pub fn optional_dependencies(name: &str) -> &'static [&'static str] {
         .unwrap_or(&[])
 }
 
-#[allow(dead_code)]
 #[inline]
 pub fn is_critical(name: &str) -> bool {
     metadata(name)

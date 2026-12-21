@@ -46,7 +46,7 @@ pub fn running_mask(services: &[Service]) -> u64 {
 
 #[inline]
 pub fn restart_delay_ticks(service: &Service) -> u32 {
-    service.restart_delay_ticks.load(Ordering::Relaxed)
+    service.restart_delay_ticks.load(Ordering::Acquire)
 }
 
 /// Closed ExoPhoenix Strate 1 whitelist (P2): services outside this set belong to Strate 2
@@ -74,7 +74,7 @@ pub fn schedule_strate2_async_relaunch(services: &[Service]) -> u32 {
     while idx < services.len() {
         let svc = &services[idx];
         if !is_strate1_service(svc.name) && !svc.is_disabled() {
-            svc.restart_delay_ticks.store(0, Ordering::Release);
+            svc.clear_restart_backoff();
             scheduled = scheduled.saturating_add(1);
         }
         idx += 1;

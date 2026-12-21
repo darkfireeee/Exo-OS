@@ -9,6 +9,7 @@ pub fn set_console_quiet(quiet: bool) {
 
 #[inline]
 fn kernel_log(bytes: &[u8]) {
+    // SAFETY: `bytes` is a valid readable slice of length `bytes.len()`.
     unsafe {
         let _ = syscall::syscall3(
             syscall::SYS_EXO_LOG,
@@ -28,6 +29,7 @@ pub fn write_all(bytes: &[u8]) {
         kernel_log(bytes);
         return;
     }
+    // SAFETY: `bytes` is a valid readable slice written to stdout fd `1`.
     unsafe {
         let _ = syscall::syscall3(
             syscall::SYS_WRITE,

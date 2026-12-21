@@ -1,8 +1,9 @@
-//! Pure Ring 1 supervised service state machine with exponential restart backoff.
+//! Pure Stratum 1 supervised service state machine with exponential restart backoff.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const SERVICE_STABLE_MS: u64 = 5_000;
+pub const MAX_BACKOFF_TICKS: u32 = 32;
 
 #[cfg(target_os = "none")]
 fn default_now_ms() -> u64 {
@@ -14,6 +15,7 @@ fn default_now_ms() -> u64 {
     }
     const CLOCK_MONOTONIC: u64 = 1;
     let mut ts = Timespec::default();
+    // SAFETY: `ts` is a valid stack-allocated `Timespec` writable by `SYS_CLOCK_GETTIME`.
     let rc = unsafe {
         exo_syscall_abi::syscall2(
             exo_syscall_abi::SYS_CLOCK_GETTIME,
@@ -36,11 +38,14 @@ fn default_now_ms() -> u64 {
 
 /// Descriptor of a service supervised by `init_server` (PID 1).
 pub struct Service {
-    #[allow(dead_code)]
     pub name: &'static str,
     pub bin_path: &'static [u8],
     pub pid: AtomicU32,
+    /// Current exponential backoff ceiling (`1, 2, 4, 8, 16, 32`).
+    /// Preserved across countdown ticks so consecutive rapid crashes genuinely escalate.
     pub restart_delay_ticks: AtomicU32,
+    /// Remaining supervision ticks before the next restart attempt (`0` = ready now).
+    pub restart_countdown: AtomicU32,
     pub spawn_time_ms: AtomicU64,
     pub disabled: AtomicBool,
     pub dead: AtomicBool,
@@ -54,6 +59,7 @@ impl Service {
             bin_path: bin,
             pid: AtomicU32::new(0),
             restart_delay_ticks: AtomicU32::new(1),
+            restart_countdown: AtomicU32::new(0),
             spawn_time_ms: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
             dead: AtomicBool::new(false),
@@ -66,7 +72,11 @@ impl Service {
     }
 
     pub fn delay(&self) -> u32 {
-        self.restart_delay_ticks.load(Ordering::Relaxed)
+        self.restart_delay_ticks.load(Ordering::Acquire)
+    }
+
+    pub fn countdown(&self) -> u32 {
+        self.restart_countdown.load(Ordering::Acquire)
     }
 
     pub fn is_disabled(&self) -> bool {
@@ -86,6 +96,7 @@ impl Service {
         self.disabled.store(false, Ordering::Release);
         self.dead.store(false, Ordering::Release);
         self.ready.store(false, Ordering::Release);
+        self.restart_countdown.store(0, Ordering::Release);
         self.spawn_time_ms.store(now_ms, Ordering::Release);
     }
 
@@ -110,7 +121,15 @@ impl Service {
         self.ready.store(false, Ordering::Release);
         self.pid.store(0, Ordering::Release);
         self.spawn_time_ms.store(0, Ordering::Release);
-        self.restart_delay_ticks.store(1, Ordering::Relaxed);
+        self.restart_delay_ticks.store(1, Ordering::Release);
+        self.restart_countdown.store(0, Ordering::Release);
+    }
+
+    /// Clears backoff state so a service can be relaunched immediately
+    /// (used by ExoPhoenix cold respawn and Stratum 2 async reconvergence).
+    pub fn clear_restart_backoff(&self) {
+        self.restart_delay_ticks.store(0, Ordering::Release);
+        self.restart_countdown.store(0, Ordering::Release);
     }
 
     pub fn mark_dead_at(&self, now_ms: u64) {
@@ -119,17 +138,34 @@ impl Service {
         self.dead.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
         self.spawn_time_ms.store(0, Ordering::Release);
-        if spawn != 0 && now_ms.saturating_sub(spawn) >= SERVICE_STABLE_MS {
-            self.restart_delay_ticks.store(1, Ordering::Relaxed);
+        let next_delay = if spawn != 0 && now_ms.saturating_sub(spawn) >= SERVICE_STABLE_MS {
+            1
         } else {
-            let d = self.restart_delay_ticks.load(Ordering::Relaxed).max(1);
-            self.restart_delay_ticks
-                .store(d.saturating_mul(2).min(32), Ordering::Relaxed);
-        }
+            let d = self.restart_delay_ticks.load(Ordering::Acquire).max(1);
+            d.saturating_mul(2).min(MAX_BACKOFF_TICKS)
+        };
+        self.restart_delay_ticks
+            .store(next_delay, Ordering::Release);
+        self.restart_countdown.store(next_delay, Ordering::Release);
     }
 
     pub fn mark_dead(&self) {
         self.mark_dead_at(default_now_ms());
+    }
+
+    /// Advances the restart backoff countdown by one supervision tick.
+    ///
+    /// Returns `true` when the service is eligible for restart now, without mutating
+    /// `restart_delay_ticks` so repeated rapid crashes continue escalating up to `32`.
+    pub fn tick_restart_ready(&self) -> bool {
+        let rem = self.restart_countdown.load(Ordering::Acquire);
+        if rem <= 1 {
+            self.restart_countdown.store(0, Ordering::Release);
+            true
+        } else {
+            self.restart_countdown.store(rem - 1, Ordering::Release);
+            false
+        }
     }
 
     pub fn note_alive_at(&self, now_ms: u64) {
@@ -139,7 +175,8 @@ impl Service {
         }
         let spawn = self.spawn_time_ms.load(Ordering::Acquire);
         if spawn != 0 && now_ms.saturating_sub(spawn) >= SERVICE_STABLE_MS {
-            self.restart_delay_ticks.store(1, Ordering::Relaxed);
+            self.restart_delay_ticks.store(1, Ordering::Release);
+            self.restart_countdown.store(0, Ordering::Release);
         }
     }
 

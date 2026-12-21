@@ -20,6 +20,9 @@ pub fn service_dead(services: &[Service], name: &str) -> bool {
 
 #[inline]
 pub fn service_index_by_pid(services: &[Service], pid: u32) -> Option<usize> {
+    if pid == 0 {
+        return None;
+    }
     services
         .iter()
         .position(|service| service.current_pid() == pid)

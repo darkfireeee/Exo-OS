@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::syscall;
+use super::{log, syscall};
 
 static SIGCHLD_RECEIVED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -38,35 +38,34 @@ pub unsafe fn install_handlers() {
         mask: 0,
     };
 
-    // FIX-SIGACTION-25: race #25 was partially addressed by the previous fixes
-    // (vfork -> fork + CoW restricted to genuinely writable pages + freeing the
-    // last CoW reference). We now restore sigsetsize = 8 (4th argument of
-    // rt_sigaction) so that SIGCHLD is actually delivered to the userspace
-    // handler and init_server can reap its children via wait4(WNOHANG).
-    //
-    // Without this fix, sys_rt_sigaction() returns EINVAL because sigsetsize == 0,
-    // the handlers are NOT installed, and SIGCHLD falls back to the default action
-    // (Ignore). init_server can then no longer reap zombies, and the service table
-    // becomes desynchronized: this is a prerequisite for supervision to work and
-    // for the `exosh` shell to be reached.
-    //
-    // The kernel strictly requires sigsetsize == 8 (see syscall/handlers/signal.rs
-    // line 77: `if sigsetsize != 8 { return EINVAL; }`), and the Linux x86_64
-    // rt_sigaction(2) ABI indeed takes 4 arguments (signum, act, oldact, sigsetsize).
-    let _ = syscall::syscall4(
-        syscall::SYS_RT_SIGACTION,
-        17,
-        &chld_sa as *const Sigaction as u64,
-        0,
-        8, // sigsetsize — size of the sa_mask field in bytes (1 * sizeof(u64) = 8)
-    );
-    let _ = syscall::syscall4(
-        syscall::SYS_RT_SIGACTION,
-        15,
-        &term_sa as *const Sigaction as u64,
-        0,
-        8, // sigsetsize
-    );
+    // Kernel requires sigsetsize == 8 (sizeof(u64) signal mask).
+    // SAFETY: `chld_sa` is a valid `#[repr(C)]` Sigaction with valid handler and restorer trampoline.
+    let rc_chld = unsafe {
+        syscall::syscall4(
+            syscall::SYS_RT_SIGACTION,
+            17,
+            &chld_sa as *const Sigaction as u64,
+            0,
+            8,
+        )
+    };
+    if rc_chld < 0 {
+        log::service_error(b"init: rt_sigaction failed ", "SIGCHLD", rc_chld);
+    }
+
+    // SAFETY: `term_sa` is a valid `#[repr(C)]` Sigaction with valid handler and restorer trampoline.
+    let rc_term = unsafe {
+        syscall::syscall4(
+            syscall::SYS_RT_SIGACTION,
+            15,
+            &term_sa as *const Sigaction as u64,
+            0,
+            8,
+        )
+    };
+    if rc_term < 0 {
+        log::service_error(b"init: rt_sigaction failed ", "SIGTERM", rc_term);
+    }
 }
 
 #[inline]

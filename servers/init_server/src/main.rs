@@ -1,82 +1,56 @@
 #![no_std]
 #![no_main]
 
-//! # init_server -- PID 1, Service Supervisor
+//! # init_server — PID 1, Stratum 1 Service Supervisor
 //!
-//! Role: root userspace process.
-//!   1. Starts ipc_router (PID 2) first.
-//!   2. Then starts the full canonical Ring1 chain.
-//!   3. Stabilizes background services before opening the interactive shell.
-//!   4. Supervises all services: automatic restart on crash (SIGCHLD).
-//!   5. Handles clean system shutdown (SIGTERM → ordered shutdown).
-//!
-//! ## Key Invariants
-//!   - Never exits (infinite supervision loop).
-//!   - SIGKILL/SIGSTOP are unmaskable (SIG-07 enforced by the kernel).
-//!   - A crashed service is restarted with exponential backoff (max 32s).
+//! Root userspace process:
+//! 1. Validates kernel-provided `BootInfo`, registers endpoint `1`, installs `SIGCHLD`/`SIGTERM`.
+//! 2. Seals `PHX-03` BLAKE3 digests of Stratum 1 binaries at boot time before spawning them.
+//! 3. Boots the canonical 20-service dependency graph in parallel waves.
+//! 4. Supervises all services: non-blocking zombie reaping, 3-strike watchdog, genuine
+//!    exponential backoff (`2 -> 4 -> 8 -> 16 -> 32`), dead-PID unregistration in `ipc_router`,
+//!    graceful stop/restart (`SIGTERM` -> `SIGKILL`), ExoPhoenix cold respawn, and clean shutdown.
 
-use core::sync::atomic::Ordering;
-pub(crate) use exo_init_server::{dependency, service_manager, service_table, supervisor, Service};
+pub(crate) use exo_init_server::{
+    boot_info, dependency, isolation, phx03, protocol, service_manager, service_table, supervisor,
+    watchdog, Service,
+};
 pub(crate) use exo_syscall_abi as syscall;
 
-mod boot_info;
 mod boot_sequence;
-mod isolation;
 mod log;
-mod protocol;
 mod sigchld_handler;
-mod watchdog;
 
-const CLOCK_MONOTONIC: u64 = 1;
-
-#[repr(C)]
-#[derive(Default)]
-struct Timespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-
-fn monotonic_ms() -> u64 {
-    let mut ts = Timespec::default();
-    let rc = unsafe {
-        syscall::syscall2(
-            syscall::SYS_CLOCK_GETTIME,
-            CLOCK_MONOTONIC,
-            &mut ts as *mut Timespec as u64,
-        )
-    };
-    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
-        return 0;
-    }
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000)
-}
+const IPC_ROUTER_ENDPOINT: u64 = 2;
+const IPC_ROUTER_MSG_UNREGISTER: u32 = 4;
+const STOP_GRACE_MS: u64 = 500;
+const GLOBAL_BOOT_TIMEOUT_MS: u64 = 180_000;
 
 type ServiceWatchdog = watchdog::InitWatchdog<{ service_table::SERVICE_COUNT }>;
 
-// Canonical Ring1 sequence from the creation/remediation docs.
+// Canonical Stratum 1/2 sequence constructed directly from `CANONICAL_SERVICES`
+// (zero possibility of name/path/order drift).
 static SERVICES: [Service; service_table::SERVICE_COUNT] = [
-    Service::new("ipc_router", service_table::IPC_ROUTER_BIN),
-    Service::new("memory_server", service_table::MEMORY_SERVER_BIN),
-    Service::new("vfs_server", service_table::VFS_SERVER_BIN),
-    Service::new("device_server", service_table::DEVICE_SERVER_BIN),
-    Service::new("input_server", service_table::INPUT_SERVER_BIN),
-    Service::new("fb_server", service_table::FB_SERVER_BIN),
-    Service::new("tty_server", service_table::TTY_SERVER_BIN),
-    Service::new("ps2_driver", service_table::PS2_DRIVER_BIN),
-    Service::new("exo_shield", service_table::EXO_SHIELD_BIN),
-    Service::new("crypto_server", service_table::CRYPTO_SERVER_BIN),
-    Service::new("virtio_drivers", service_table::VIRTIO_DRIVERS_BIN),
-    Service::new("e1000_driver", service_table::E1000_DRIVER_BIN),
-    Service::new("virtio_net_driver", service_table::VIRTIO_NET_DRIVER_BIN),
-    Service::new("loopback_driver", service_table::LOOPBACK_DRIVER_BIN),
-    Service::new("network_server", service_table::NETWORK_SERVER_BIN),
-    Service::new("scheduler_server", service_table::SCHEDULER_SERVER_BIN),
-    Service::new("audio_server", service_table::AUDIO_SERVER_BIN),
-    Service::new("usb_server", service_table::USB_SERVER_BIN),
-    Service::new("exo_compositor", service_table::EXO_COMPOSITOR_BIN),
-    Service::new("exosh", service_table::EXOSH_BIN),
+    Service::new(service_table::CANONICAL_SERVICES[0].name, service_table::CANONICAL_SERVICES[0].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[1].name, service_table::CANONICAL_SERVICES[1].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[2].name, service_table::CANONICAL_SERVICES[2].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[3].name, service_table::CANONICAL_SERVICES[3].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[4].name, service_table::CANONICAL_SERVICES[4].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[5].name, service_table::CANONICAL_SERVICES[5].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[6].name, service_table::CANONICAL_SERVICES[6].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[7].name, service_table::CANONICAL_SERVICES[7].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[8].name, service_table::CANONICAL_SERVICES[8].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[9].name, service_table::CANONICAL_SERVICES[9].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[10].name, service_table::CANONICAL_SERVICES[10].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[11].name, service_table::CANONICAL_SERVICES[11].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[12].name, service_table::CANONICAL_SERVICES[12].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[13].name, service_table::CANONICAL_SERVICES[13].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[14].name, service_table::CANONICAL_SERVICES[14].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[15].name, service_table::CANONICAL_SERVICES[15].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[16].name, service_table::CANONICAL_SERVICES[16].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[17].name, service_table::CANONICAL_SERVICES[17].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[18].name, service_table::CANONICAL_SERVICES[18].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[19].name, service_table::CANONICAL_SERVICES[19].bin_path),
 ];
 
 #[inline(always)]
@@ -86,32 +60,66 @@ fn halt_forever() -> ! {
     }
 }
 
-/// Reaps all zombie children (WNOHANG) and updates the service table.
+/// Sends a non-blocking, zero-reply `IPC_MSG_UNREGISTER(dead_pid)` notification to `ipc_router`
+/// so dead endpoints, routes, quarantine counters, and load-balancer slots are immediately purged.
+///
+/// Uses a 4-byte payload (omitting optional `reply_endpoint`) so `ipc_router` never sends a
+/// reply back into `init_server`'s PID 1 control-plane mailbox.
+fn notify_ipc_router_unregister(dead_pid: u32, service_name: &str) {
+    if dead_pid <= 2 || service_name == "ipc_router" {
+        return;
+    }
+    let mut msg = [0u8; syscall::IPC_HEADER_SIZE + 4];
+    msg[0..4].copy_from_slice(&1u32.to_le_bytes());
+    msg[4..8].copy_from_slice(&IPC_ROUTER_MSG_UNREGISTER.to_le_bytes());
+    msg[8..12].copy_from_slice(&dead_pid.to_le_bytes());
+    // SAFETY: `msg` is a valid 12-byte stack buffer; `ipc_send_timeout_flags(0)` is nowait.
+    unsafe {
+        let _ = syscall::syscall6(
+            syscall::SYS_IPC_SEND,
+            IPC_ROUTER_ENDPOINT,
+            msg.as_ptr() as u64,
+            msg.len() as u64,
+            syscall::ipc_send_timeout_flags(0),
+            0,
+            0,
+        );
+    }
+}
+
+/// Reaps all zombie children (`WNOHANG`), updates the service table, and notifies `ipc_router`.
 unsafe fn reap_children(service_watchdog: &mut ServiceWatchdog) {
     loop {
         let mut wstatus: u32 = 0;
-        let pid = syscall::syscall4(
-            syscall::SYS_WAIT4,
-            u64::MAX, // -1 = any child
-            &mut wstatus as *mut u32 as u64,
-            syscall::WNOHANG,
-            0,
-        ) as i32;
+        // SAFETY: `wstatus` is a valid stack `u32` writable by `SYS_WAIT4(-1, WNOHANG)`.
+        let pid = unsafe {
+            syscall::syscall4(
+                syscall::SYS_WAIT4,
+                u64::MAX,
+                &mut wstatus as *mut u32 as u64,
+                syscall::WNOHANG,
+                0,
+            )
+        } as i32;
 
         if pid <= 0 {
             break;
-        } // no more zombies
+        }
 
-        // Find which service crashed and mark it dead
         let dead_pid = pid as u32;
         if let Some(idx) = supervisor::note_child_exit(&SERVICES, dead_pid) {
             service_watchdog.observe_stop(idx);
+            notify_ipc_router_unregister(dead_pid, SERVICES[idx].name);
         }
     }
 }
 
 #[inline]
 fn kill_service(pid: u32, signal: u64) {
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: `SYS_KILL` takes no pointer arguments.
     unsafe {
         let _ = syscall::syscall2(syscall::SYS_KILL, pid as u64, signal);
     }
@@ -126,13 +134,14 @@ fn play_boot_chime() {
         b: 0,
         _reserved: [0; 16],
     };
+    // SAFETY: `req` is a valid stack `AudioRequest`; `ipc_send_timeout_flags(0)` is nowait.
     unsafe {
         let _ = syscall::syscall6(
             syscall::SYS_IPC_SEND,
             syscall::AUDIO_SERVER_ENDPOINT,
             &req as *const syscall::AudioRequest as u64,
             core::mem::size_of::<syscall::AudioRequest>() as u64,
-            syscall::IPC_FLAG_TIMEOUT,
+            syscall::ipc_send_timeout_flags(0),
             0,
             0,
         );
@@ -149,6 +158,16 @@ fn start_service(idx: usize, service_watchdog: &mut ServiceWatchdog) -> i64 {
         return syscall::EAGAIN;
     }
 
+    if phx03::Phx03Manifest::is_tracked(service.name) {
+        // SAFETY: `service.bin_path` is a NUL-terminated static path slice.
+        if !unsafe { boot_sequence::verify_binary_integrity(service.name, service.bin_path) } {
+            log::service_status(b"init: phx03 tamper blocked ", service.name, b"\n");
+            service.mark_dead();
+            return syscall::EACCES;
+        }
+    }
+
+    // SAFETY: `service.bin_path` is a NUL-terminated static path slice.
     let pid = unsafe { boot_sequence::spawn_service(service.name, service.bin_path) };
     if pid == 0 {
         return syscall::EIO;
@@ -156,6 +175,7 @@ fn start_service(idx: usize, service_watchdog: &mut ServiceWatchdog) -> i64 {
 
     service.set_pid(pid);
     service_watchdog.observe_spawn(idx);
+    // SAFETY: `pid` was just spawned as a supervised child of `init_server`.
     if unsafe {
         boot_sequence::wait_for_ipc_ready(
             service.name,
@@ -166,20 +186,25 @@ fn start_service(idx: usize, service_watchdog: &mut ServiceWatchdog) -> i64 {
         service.mark_ready();
         pid as i64
     } else {
+        // SAFETY: `pid` is a child supervised by `init_server`.
         if unsafe { boot_sequence::terminate_timed_out_pid(pid) } {
             service.mark_dead();
             service_watchdog.observe_stop(idx);
+            notify_ipc_router_unregister(pid, service.name);
         }
         syscall::ETIMEDOUT
     }
 }
 
 fn stop_service(idx: usize, service_watchdog: &mut ServiceWatchdog) -> i64 {
-    let pid = SERVICES[idx].current_pid();
-    SERVICES[idx].disable();
+    let svc = &SERVICES[idx];
+    let pid = svc.current_pid();
     if pid != 0 {
-        kill_service(pid, 15);
+        // SAFETY: `pid` is a child supervised by `init_server`; waits for exit before marking disabled.
+        let _ = unsafe { boot_sequence::stop_pid_gracefully(pid, STOP_GRACE_MS) };
+        notify_ipc_router_unregister(pid, svc.name);
     }
+    svc.disable();
     service_watchdog.observe_stop(idx);
     0
 }
@@ -192,6 +217,7 @@ fn restart_service(idx: usize, service_watchdog: &mut ServiceWatchdog) -> i64 {
 fn refresh_service_readiness(idx: usize) {
     let service = &SERVICES[idx];
     let pid = service.current_pid();
+    // SAFETY: `pid` is non-zero and supervised by `init_server`.
     if pid != 0 && !service.is_ready() && unsafe { boot_sequence::ipc_ready_now(service.name, pid) }
     {
         service.mark_ready();
@@ -207,14 +233,16 @@ fn cold_respawn_wave(
     let mut spawned_indices = [usize::MAX; 4];
     let mut spawned_count = 0usize;
 
-    // 1. Spawn all members of this wave in parallel (vfork+execve).
+    // 1. Spawn all members of this wave in parallel (vfork + execve) after PHX-03 check.
     let mut n_idx = 0usize;
     while n_idx < names.len() {
         let name = names[n_idx];
         if let Some(idx) = service_table::runtime_index_by_name(&SERVICES, name.as_bytes()) {
             let svc = &SERVICES[idx];
+            // SAFETY: `svc.bin_path` is a NUL-terminated static path slice.
             if unsafe { boot_sequence::verify_binary_integrity(svc.name, svc.bin_path) } {
                 svc.enable();
+                // SAFETY: `svc.bin_path` is a NUL-terminated static path slice.
                 let pid = unsafe { boot_sequence::spawn_service(svc.name, svc.bin_path) };
                 if pid != 0 {
                     svc.set_pid(pid);
@@ -230,7 +258,7 @@ fn cold_respawn_wave(
     }
 
     // 2. Poll all spawned wave members in parallel until ready or budget expires.
-    let start_ms = monotonic_ms();
+    let start_ms = boot_sequence::monotonic_ms();
     let mut ready_count: u32;
     let mut waited_ms = 0u64;
     loop {
@@ -242,7 +270,10 @@ fn cold_respawn_wave(
             let pid = svc.current_pid();
             if svc.is_ready() {
                 ready_count += 1;
-            } else if pid != 0 && unsafe { boot_sequence::ipc_ready_now(svc.name, pid) } {
+            } else if pid != 0
+                // SAFETY: `pid` is non-zero and supervised by `init_server`.
+                && unsafe { boot_sequence::ipc_ready_now(svc.name, pid) }
+            {
                 svc.mark_ready();
                 ready_count += 1;
             }
@@ -251,7 +282,7 @@ fn cold_respawn_wave(
         if ready_count as usize == spawned_count {
             break;
         }
-        let now_ms = monotonic_ms();
+        let now_ms = boot_sequence::monotonic_ms();
         if start_ms != 0 && now_ms != 0 {
             if now_ms.saturating_sub(start_ms) >= budget_ms {
                 break;
@@ -259,6 +290,7 @@ fn cold_respawn_wave(
         } else if waited_ms >= budget_ms {
             break;
         }
+        // SAFETY: `SYS_SCHED_YIELD` takes no pointer arguments.
         unsafe {
             let _ = syscall::syscall0(syscall::SYS_SCHED_YIELD);
         }
@@ -299,10 +331,12 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
         {
             let pid = SERVICES[idx].current_pid();
             if pid != 0 {
+                // SAFETY: `pid` is a child supervised by `init_server`.
                 let _ = unsafe { boot_sequence::terminate_timed_out_pid(pid) };
                 SERVICES[idx].mark_dead();
-                SERVICES[idx].restart_delay_ticks.store(0, Ordering::Release);
+                SERVICES[idx].clear_restart_backoff();
                 service_watchdog.observe_stop(idx);
+                notify_ipc_router_unregister(pid, SERVICES[idx].name);
             }
         }
         k += 1;
@@ -314,14 +348,16 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
         {
             let pid = SERVICES[idx].current_pid();
             if pid != 0 {
-                kill_service(pid, 9); // SIGKILL
+                kill_service(pid, 9);
                 SERVICES[idx].mark_dead();
-                SERVICES[idx].restart_delay_ticks.store(0, Ordering::Release);
+                SERVICES[idx].clear_restart_backoff();
                 service_watchdog.observe_stop(idx);
+                notify_ipc_router_unregister(pid, SERVICES[idx].name);
             }
         }
         k2 += 1;
     }
+    // SAFETY: reaps all terminated children with `WNOHANG`.
     unsafe {
         reap_children(service_watchdog);
     }
@@ -334,9 +370,12 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
     let (r1_ready, vfs_pid, dev_pid) =
         cold_respawn_wave(&["vfs_server", "device_server"], 2500, service_watchdog);
 
-    // 4. Wave R2: PHX-03 BLAKE3 check on init_server & ipc_router binaries.
+    // 4. Wave R2: PHX-03 BLAKE3 verification against boot-sealed digests of init_server,
+    //    ipc_router, and fb_server.
+    // SAFETY: all paths are NUL-terminated static byte slices.
     let phx03_ok = unsafe {
-        boot_sequence::verify_binary_integrity("ipc_router", service_table::IPC_ROUTER_BIN)
+        boot_sequence::verify_binary_integrity("init_server", service_table::INIT_SERVER_BIN)
+            && boot_sequence::verify_binary_integrity("ipc_router", service_table::IPC_ROUTER_BIN)
             && boot_sequence::verify_binary_integrity("fb_server", service_table::FB_SERVER_BIN)
     };
 
@@ -353,6 +392,7 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
 
 fn spawn_strate2_async_after_reply(service_watchdog: &mut ServiceWatchdog) {
     const STRATE2_RESPAWN: &[&str] = &["network_server", "scheduler_server", "exo_compositor"];
+    // SAFETY: reaps exited Stratum 2 children with `WNOHANG`.
     unsafe {
         reap_children(service_watchdog);
     }
@@ -364,6 +404,7 @@ fn spawn_strate2_async_after_reply(service_watchdog: &mut ServiceWatchdog) {
             let svc = &SERVICES[idx];
             if svc.current_pid() == 0 && !svc.is_disabled() {
                 svc.enable();
+                // SAFETY: `svc.bin_path` is a NUL-terminated static path slice.
                 let pid = unsafe { boot_sequence::spawn_service(svc.name, svc.bin_path) };
                 if pid != 0 {
                     svc.set_pid(pid);
@@ -375,39 +416,38 @@ fn spawn_strate2_async_after_reply(service_watchdog: &mut ServiceWatchdog) {
     }
 }
 
-#[inline]
-fn caller_can_control_services(sender_pid: u32) -> bool {
-    sender_pid == 0
-        || sender_pid == 1
-        || syscall::peer_is_any_service(
-            sender_pid,
-            &[syscall::SVC_INIT_SERVER, syscall::SVC_EXO_SHIELD],
-        )
-}
-
-#[inline]
-fn caller_can_power_action(sender_pid: u32) -> bool {
-    sender_pid == 0
-        || sender_pid == 1
-        || syscall::peer_is_any_service(
-            sender_pid,
-            &[
-                syscall::SVC_INIT_SERVER,
-                syscall::SVC_EXO_COMPOSITOR,
-                syscall::SVC_EXOSH,
-            ],
-        )
-}
-
 fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
     let mut request = protocol::InitRequest::zeroed();
     let mut async_strate2_after_reply = false;
     let mut override_reply_ep: u64 = 0;
-    let reply = match protocol::recv_request(&mut request) {
-        Ok(false) => return,
-        Err(_) => return,
-        Ok(true) => match request.msg_type {
+
+    let payload_len = match protocol::recv_request(&mut request) {
+        Ok(Some(len)) => len,
+        Ok(None) | Err(_) => return,
+    };
+    let payload = &request.payload[..payload_len];
+    let sender_pid = request.sender_pid;
+    let sender_class = if sender_pid > 1 {
+        syscall::peer_service_class(sender_pid)
+    } else {
+        syscall::SVC_INIT_SERVER
+    };
+    let sender_restrictions = if sender_pid > 1 {
+        syscall::peer_restrictions(sender_pid)
+    } else {
+        0
+    };
+
+    let reply = match protocol::authorize_request(
+        sender_pid,
+        sender_class,
+        sender_restrictions,
+        request.msg_type,
+    ) {
+        Err(errno) => protocol::InitReply::error(errno),
+        Ok(()) => match request.msg_type {
             protocol::INIT_MSG_HEARTBEAT => {
+                // SAFETY: `SYS_GETPID` takes no pointer arguments.
                 let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
                 if pid < 0 {
                     protocol::InitReply::error(pid)
@@ -420,9 +460,9 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                 }
             }
             protocol::INIT_MSG_STATUS => {
-                match protocol::read_service_name(&request.payload).and_then(|service_name| {
-                    supervisor::runtime_index_by_name(&SERVICES, service_name)
-                }) {
+                match protocol::read_service_name(payload)
+                    .and_then(|service_name| supervisor::runtime_index_by_name(&SERVICES, service_name))
+                {
                     Some(idx) => protocol::status_reply(
                         idx as u32,
                         SERVICES[idx].current_pid(),
@@ -434,156 +474,116 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                 }
             }
             protocol::INIT_MSG_START => {
-                if !caller_can_control_services(request.sender_pid) {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    match protocol::read_service_name(&request.payload).and_then(|service_name| {
-                        supervisor::runtime_index_by_name(&SERVICES, service_name)
-                    }) {
-                        Some(idx) => {
-                            let rc = start_service(idx, service_watchdog);
-                            if rc < 0 {
-                                protocol::InitReply::error(rc)
-                            } else {
-                                protocol::lifecycle_reply(
-                                    rc as u32,
-                                    supervisor::running_mask(&SERVICES),
-                                )
-                            }
+                match protocol::read_service_name(payload)
+                    .and_then(|service_name| supervisor::runtime_index_by_name(&SERVICES, service_name))
+                {
+                    Some(idx) => {
+                        let rc = start_service(idx, service_watchdog);
+                        if rc < 0 {
+                            protocol::InitReply::error(rc)
+                        } else {
+                            protocol::lifecycle_reply(
+                                rc as u32,
+                                supervisor::running_mask(&SERVICES),
+                            )
                         }
-                        None => protocol::InitReply::error(syscall::ENOENT),
                     }
+                    None => protocol::InitReply::error(syscall::ENOENT),
                 }
             }
             protocol::INIT_MSG_STOP => {
-                if !caller_can_control_services(request.sender_pid) {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    match protocol::read_service_name(&request.payload).and_then(|service_name| {
-                        supervisor::runtime_index_by_name(&SERVICES, service_name)
-                    }) {
-                        Some(idx) => {
-                            let rc = stop_service(idx, service_watchdog);
-                            if rc < 0 {
-                                protocol::InitReply::error(rc)
-                            } else {
-                                protocol::lifecycle_reply(0, supervisor::running_mask(&SERVICES))
-                            }
+                match protocol::read_service_name(payload)
+                    .and_then(|service_name| supervisor::runtime_index_by_name(&SERVICES, service_name))
+                {
+                    Some(idx) => {
+                        let rc = stop_service(idx, service_watchdog);
+                        if rc < 0 {
+                            protocol::InitReply::error(rc)
+                        } else {
+                            protocol::lifecycle_reply(0, supervisor::running_mask(&SERVICES))
                         }
-                        None => protocol::InitReply::error(syscall::ENOENT),
                     }
+                    None => protocol::InitReply::error(syscall::ENOENT),
                 }
             }
             protocol::INIT_MSG_RESTART => {
-                if !caller_can_control_services(request.sender_pid) {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    match protocol::read_service_name(&request.payload).and_then(|service_name| {
-                        supervisor::runtime_index_by_name(&SERVICES, service_name)
-                    }) {
-                        Some(idx) => {
-                            let rc = restart_service(idx, service_watchdog);
-                            if rc < 0 {
-                                protocol::InitReply::error(rc)
-                            } else {
-                                protocol::lifecycle_reply(
-                                    rc as u32,
-                                    supervisor::running_mask(&SERVICES),
-                                )
-                            }
+                match protocol::read_service_name(payload)
+                    .and_then(|service_name| supervisor::runtime_index_by_name(&SERVICES, service_name))
+                {
+                    Some(idx) => {
+                        let rc = restart_service(idx, service_watchdog);
+                        if rc < 0 {
+                            protocol::InitReply::error(rc)
+                        } else {
+                            protocol::lifecycle_reply(
+                                rc as u32,
+                                supervisor::running_mask(&SERVICES),
+                            )
                         }
-                        None => protocol::InitReply::error(syscall::ENOENT),
                     }
+                    None => protocol::InitReply::error(syscall::ENOENT),
                 }
             }
-            protocol::INIT_MSG_CHILD_DIED => {
-                if request.sender_pid != 0 && request.sender_pid != 1 {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    match protocol::read_u32(&request.payload, 0) {
-                        Ok(pid) => {
-                            let _ = protocol::read_i32(&request.payload, 4);
-                            if let Some(idx) = supervisor::note_child_exit(&SERVICES, pid) {
-                                if SERVICES[idx].is_disabled() {
-                                    SERVICES[idx].disable();
-                                } else {
-                                    service_watchdog.observe_stop(idx);
-                                }
-                            }
-                            protocol::lifecycle_reply(pid, supervisor::running_mask(&SERVICES))
-                        }
-                        Err(err) => protocol::InitReply::error(err),
+            protocol::INIT_MSG_CHILD_DIED => match protocol::read_u32(payload, 0) {
+                Ok(pid) => {
+                    let _ = protocol::read_i32(payload, 4);
+                    if let Some(idx) = supervisor::note_child_exit(&SERVICES, pid) {
+                        service_watchdog.observe_stop(idx);
+                        notify_ipc_router_unregister(pid, SERVICES[idx].name);
                     }
+                    protocol::lifecycle_reply(pid, supervisor::running_mask(&SERVICES))
                 }
-            }
-            protocol::INIT_MSG_PREPARE_ISOLATION => {
-                if !caller_can_control_services(request.sender_pid) {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    isolation::prepare_isolation_reply(&SERVICES)
-                }
-            }
+                Err(err) => protocol::InitReply::error(err),
+            },
+            protocol::INIT_MSG_PREPARE_ISOLATION => isolation::prepare_isolation_reply(&SERVICES),
             protocol::INIT_MSG_RELAUNCH_STRATE2 => {
-                if !caller_can_control_services(request.sender_pid) {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    let scheduled = supervisor::schedule_strate2_async_relaunch(&SERVICES);
-                    if supervisor::all_strate2_ready(&SERVICES) {
-                        log::line(b"init_server: strate2 converged (t6)");
-                    }
-                    protocol::lifecycle_reply(scheduled, supervisor::running_mask(&SERVICES))
+                let scheduled = supervisor::schedule_strate2_async_relaunch(&SERVICES);
+                if supervisor::all_strate2_ready(&SERVICES) {
+                    log::line(b"init_server: strate2 converged (t6)");
                 }
+                protocol::lifecycle_reply(scheduled, supervisor::running_mask(&SERVICES))
             }
             protocol::INIT_MSG_COLD_RESPAWN_PHOENIX => {
-                if request.sender_pid != 0 && request.sender_pid != 1 {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    if request.sender_pid == 0 {
-                        override_reply_ep = u64::from_le_bytes([
-                            request.payload[0],
-                            request.payload[1],
-                            request.payload[2],
-                            request.payload[3],
-                            request.payload[4],
-                            request.payload[5],
-                            request.payload[6],
-                            request.payload[7],
-                        ]);
+                if sender_pid == 0 {
+                    match protocol::read_u64(payload, 0) {
+                        Ok(ep) => override_reply_ep = ep,
+                        Err(err) => {
+                            return {
+                                let _ = err;
+                            };
+                        }
                     }
-                    async_strate2_after_reply = true;
-                    execute_cold_respawn_phoenix(service_watchdog)
                 }
+                async_strate2_after_reply = true;
+                execute_cold_respawn_phoenix(service_watchdog)
             }
             protocol::INIT_MSG_POWER_ACTION => {
-                if !caller_can_power_action(request.sender_pid) {
-                    protocol::InitReply::error(syscall::EPERM)
-                } else {
-                    const RB_AUTOBOOT: u64 = 0x0123_4567;
-                    const RB_POWER_OFF: u64 = 0x4321_fedc;
-                    let cmd = match request.payload[0] {
-                        1 => RB_AUTOBOOT,
-                        2 => RB_POWER_OFF,
-                        _ => 0,
-                    };
-                    if cmd != 0 {
-                        log::line(if cmd == RB_AUTOBOOT {
-                            b"init_server: reboot requested by desktop"
-                        } else {
-                            b"init_server: poweroff requested by desktop"
-                        });
-                        unsafe {
-                            let _ = syscall::syscall4(
-                                syscall::SYS_REBOOT,
-                                syscall::LINUX_REBOOT_MAGIC1,
-                                syscall::LINUX_REBOOT_MAGIC2,
-                                cmd,
-                                0,
-                            );
-                        }
-                        protocol::InitReply::ok()
+                const RB_AUTOBOOT: u64 = 0x0123_4567;
+                const RB_POWER_OFF: u64 = 0x4321_fedc;
+                let cmd = match payload.first().copied() {
+                    Some(1) => RB_AUTOBOOT,
+                    Some(2) => RB_POWER_OFF,
+                    _ => 0,
+                };
+                if cmd != 0 {
+                    log::line(if cmd == RB_AUTOBOOT {
+                        b"init_server: reboot requested by desktop"
                     } else {
-                        protocol::InitReply::error(syscall::EINVAL)
+                        b"init_server: poweroff requested by desktop"
+                    });
+                    // SAFETY: `SYS_REBOOT` takes only magic/command integer arguments.
+                    unsafe {
+                        let _ = syscall::syscall4(
+                            syscall::SYS_REBOOT,
+                            syscall::LINUX_REBOOT_MAGIC1,
+                            syscall::LINUX_REBOOT_MAGIC2,
+                            cmd,
+                            0,
+                        );
                     }
+                    protocol::InitReply::ok()
+                } else {
+                    protocol::InitReply::error(syscall::EINVAL)
                 }
             }
             _ => protocol::InitReply::error(syscall::EINVAL),
@@ -591,19 +591,9 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
     };
 
     if override_reply_ep != 0 {
-        unsafe {
-            let _ = syscall::syscall6(
-                syscall::SYS_IPC_SEND,
-                override_reply_ep,
-                &reply as *const protocol::InitReply as u64,
-                core::mem::size_of::<protocol::InitReply>() as u64,
-                0,
-                0,
-                0,
-            );
-        }
-    } else if request.sender_pid != 0 {
-        let _ = protocol::send_reply(request.sender_pid, &reply);
+        let _ = protocol::send_reply_endpoint(override_reply_ep, &reply);
+    } else if sender_pid != 0 {
+        let _ = protocol::send_reply(sender_pid, &reply);
     }
 
     if async_strate2_after_reply {
@@ -620,6 +610,7 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
 pub extern "C" fn _start(boot_info_virt: usize) -> ! {
     log::line(b"init_server: PID1 online");
 
+    // SAFETY: kernel passes either `0` or the virtual address of a mapped read-only `BootInfo`.
     let boot_info = unsafe { boot_info::BootInfo::from_virt(boot_info_virt) };
     if let Some(info) = boot_info {
         if !info.validate() {
@@ -631,25 +622,29 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
     let mut service_watchdog = ServiceWatchdog::new();
 
     log::line(b"init_server: registering control endpoint");
-    protocol::register_endpoint();
+    if !protocol::register_endpoint() {
+        log::line(b"init_server: control endpoint registration failed");
+    }
+    // SAFETY: installs PID 1 signal handlers for `SIGCHLD` and `SIGTERM`.
     unsafe {
         sigchld_handler::install_handlers();
     }
 
-    // ── 2. Start all services in order ────────────────────────────────────────
+    // Seal init_server's own ELF64 BLAKE3 digest at boot time for PHX-03 Wave R2 verification.
+    // SAFETY: `INIT_SERVER_BIN` is a NUL-terminated static path slice.
+    if !unsafe { boot_sequence::verify_binary_integrity("init_server", service_table::INIT_SERVER_BIN) }
+    {
+        log::line(b"init_server: warning phx03 self-seal failed");
+    }
+
+    // ── 2. Start all services in dependency waves ─────────────────────────────
     log::line(b"init_server: starting service graph");
-    // FIX-SRV-M9 (ANALYSE_SERVERS §M9): global boot timeout.
-    // Each service already has its own timeout (ready_timeout_ms).
-    // This global counter ensures the OS enters rescue mode if the sum
-    // of individual timeouts exceeds 45 seconds -- signaling an unexpected
-    // deadlock in dependency resolution.
     let boot_global_start_ms = boot_sequence::monotonic_ms();
-    const GLOBAL_BOOT_TIMEOUT_MS: u64 = 180_000; // 180s max for the 17 services under QEMU debug emulation
+    // SAFETY: launches and supervises the canonical Stratum 1/2 service table.
     let _ = unsafe { boot_sequence::boot_services(&SERVICES) };
     let boot_elapsed = boot_sequence::monotonic_ms().saturating_sub(boot_global_start_ms);
     if boot_elapsed > GLOBAL_BOOT_TIMEOUT_MS {
         log::line(b"init_server: BOOT GLOBAL TIMEOUT -- entering degraded supervision mode");
-        // Rescue mode: continue supervision but log the issue
     }
     let mut idx = 0usize;
     while idx < SERVICES.len() {
@@ -660,14 +655,12 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
     }
     log::line(b"init_server: service graph booted");
 
-    // Play the startup chime (Chime Boot - SPEC-AUDIO-STRATA §6, silent fallback)
+    // Play startup chime (silent fallback if audio_server is absent).
     play_boot_chime();
 
-    // ── 3. Supervision loop ──────────────────────────────────────────────────
+    // ── 3. Supervision loop ───────────────────────────────────────────────────
     loop {
-        // Check if shutdown was requested
         if sigchld_handler::shutdown_requested() {
-            // Send SIGTERM to all children
             let mut i = 0usize;
             while i < SERVICES.len() {
                 let pid = SERVICES[i].current_pid();
@@ -679,17 +672,23 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
             break;
         }
 
-        // If SIGCHLD was received, reap exited children
-        if sigchld_handler::take_sigchld() {
-            unsafe {
-                reap_children(&mut service_watchdog);
-            }
+        // Clear coalesced SIGCHLD flag and unconditionally drain non-blocking zombies so
+        // no exited child is ever missed even across signal coalescing.
+        let _ = sigchld_handler::take_sigchld();
+        // SAFETY: non-blocking `wait4(-1, WNOHANG)` reap loop.
+        unsafe {
+            reap_children(&mut service_watchdog);
         }
 
         let mut check_idx = 0usize;
         while check_idx < SERVICES.len() {
             refresh_service_readiness(check_idx);
             if !service_watchdog.check(check_idx, &SERVICES[check_idx]) {
+                let dead_pid = SERVICES[check_idx].current_pid();
+                if dead_pid != 0 {
+                    let _ = boot_sequence::pid_alive(dead_pid);
+                    notify_ipc_router_unregister(dead_pid, SERVICES[check_idx].name);
+                }
                 SERVICES[check_idx].mark_dead();
                 service_watchdog.observe_stop(check_idx);
             } else {
@@ -698,7 +697,7 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
             check_idx += 1;
         }
 
-        // Restart dead services
+        // Restart dead enabled services once their exponential backoff countdown elapses.
         let mut i = 0usize;
         while i < SERVICES.len() {
             if SERVICES[i].current_pid() == 0 {
@@ -710,15 +709,8 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
                     i += 1;
                     continue;
                 }
-                // Dead service: wait for the backoff delay before restarting
-                let delay = SERVICES[i].restart_delay_ticks.load(Ordering::Relaxed);
-                if delay == 0 || delay == 1 {
+                if SERVICES[i].tick_restart_ready() {
                     let _ = start_service(i, &mut service_watchdog);
-                } else {
-                    // Decrement the delay counter
-                    SERVICES[i]
-                        .restart_delay_ticks
-                        .fetch_sub(1, Ordering::Relaxed);
                 }
             }
             i += 1;
@@ -727,11 +719,12 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
         handle_control_plane(&mut service_watchdog);
     }
 
-    // Clean shutdown complete: reap remaining zombies and halt
+    // Clean shutdown complete: reap remaining zombies and halt.
+    // SAFETY: non-blocking reap of remaining exited children before PID 1 halts.
     unsafe {
         reap_children(&mut service_watchdog);
     }
     halt_forever();
 }
 
-exo_syscall_abi::ring1_nostd_panic_handler!(b"");
+exo_syscall_abi::ring1_nostd_panic_handler!(b"init_server: panic\n");
