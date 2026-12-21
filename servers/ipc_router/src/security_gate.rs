@@ -1,50 +1,31 @@
-//! # security_gate — IPC Security Gate (ipc_router PID 2)
+//! # security_gate — IPC Security Gate (`ipc_router` PID 2)
 //!
-//! Enforces security policies for every IPC message passing through
-//! ipc_router. The source of truth for authorizations is the ExoCordon DAG
-//! (defined in `exocordon.rs`, mirroring `kernel/ipc_policy.rs`).
-//!
-//! ## Role and Separation of Concerns
-//!
-//! This module is a **thin gate** — it does NOT define its own policy:
-//! - The **authorization policy** lives in `exocordon.rs` (static DAG,
-//!   exact mirror of `kernel/src/security/ipc_policy.rs`).
-//! - The **inline payload limit** (IPC-04) is checked here.
-//! - **Violation counting** is maintained here to feed the heartbeat.
-//! - **Quota-based rate limiting** lives in `exocordon.rs` (`quota_left`).
-//!
-//! ## Enforced Rules
-//! - IPC-01: the ExoCordon DAG is the source of truth for authorizations.
-//! - IPC-04: no inline payload > IPC_INLINE_PAYLOAD_SIZE (192 ABI bytes).
-//! - ZT-POLICY-01: deny-by-default — anything not explicitly authorized by
-//!                  ExoCordon is denied.
-//! - CAP-01: capability token verification is performed by the kernel before
-//!           the message even arrives here (SYS_IPC_SEND validates the cap).
-//!
-//! ## Fixes
-//! - FIX-IPC-04: MAX_INLINE_PAYLOAD was 48 bytes, systematically blocking
-//!   FbRequest (236B), TtyRequest (212B), and any standard ABI envelope (192B).
-//!   Aligned on IPC_INLINE_PAYLOAD_SIZE = 192 (canonical syscall_abi definition).
+//! Enforces security policies for every IPC message routed through `ipc_router`:
+//! - **IPC-01**: ExoCordon DAG (`exocordon.rs`, exact mirror of `kernel/src/security/ipc_policy.rs`)
+//! - **IPC-04**: inline payload size bounded to `IPC_INLINE_PAYLOAD_SIZE` (192 bytes)
+//! - **Zero-Trust confinement**: enforces `EXO_RESTRICT_SANDBOX_FULL` and
+//!   `EXO_RESTRICT_NO_RING1_CRITICAL_IPC` so confined processes cannot launder
+//!   forbidden IPC through `ipc_router`
+//! - **Enforced soft quarantine**: PIDs reaching `SOFT_QUARANTINE_THRESHOLD` violations
+//!   are actively blocked (`DenyQuarantined`) until released by `init_server` or `exo_shield`
+//! - **Audit forwarding**: notifies `exo_shield` via non-blocking `EVENT_REPORT` while
+//!   tracking delivery vs drop telemetry.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use super::exocordon::{self, ServiceId};
 use exo_syscall_abi;
-use super::exocordon;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-/// Maximum inline payload size (IPC-04).
-/// FIX-IPC-04: aligned on IPC_KERNEL_MAX_MSG_SIZE (240 bytes) to allow
-/// complete request messages (FbRequest: 240B, InputRequest, TtyRequest)
-/// and standard ABI envelopes to pass through without false rejections.
-const MAX_INLINE_PAYLOAD: usize = exo_syscall_abi::IPC_KERNEL_MAX_MSG_SIZE;
+/// Maximum inline payload size (IPC-04, matches `IpcMessage::payload` = 192 bytes).
+pub const MAX_INLINE_PAYLOAD: usize = exo_syscall_abi::IPC_INLINE_PAYLOAD_SIZE;
 
 /// Maximum number of PIDs tracked for statistics and violations.
 const MAX_TRACKED_PIDS: usize = 64;
 
-/// Violation threshold before entering soft quarantine.
-/// Soft quarantine: violations are logged, while init_server decides whether to kill.
-const SOFT_QUARANTINE_THRESHOLD: u32 = 10;
+/// Violation threshold before entering active quarantine.
+pub const SOFT_QUARANTINE_THRESHOLD: u32 = 10;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -56,12 +37,16 @@ pub enum SecurityVerdict {
     Allow = 0,
     /// Message denied — path not authorized in the ExoCordon DAG.
     Deny = 1,
-    /// Message denied — inline payload too large (IPC-04).
+    /// Message denied — inline payload exceeds `MAX_INLINE_PAYLOAD` (IPC-04).
     DenyPayloadTooLarge = 2,
     /// Message denied — ExoCordon quota exhausted.
     DenyQuotaExhausted = 3,
     /// Unknown source or destination (unregistered service).
     DenyUnknownService = 4,
+    /// Sender PID is quarantined after repeated violations.
+    DenyQuarantined = 5,
+    /// Sender holds kernel Zero-Trust restrictions forbidding this route.
+    DenyConfined = 6,
 }
 
 /// Reason for a denial (for auditing).
@@ -72,6 +57,23 @@ pub enum DenyReason {
     QuotaExhausted = 1,
     PayloadTooLarge = 2,
     UnknownService = 3,
+    Quarantined = 4,
+    Confined = 5,
+}
+
+impl SecurityVerdict {
+    /// Maps a deny verdict to its corresponding audit `DenyReason`.
+    #[inline]
+    pub const fn to_deny_reason(self) -> DenyReason {
+        match self {
+            Self::DenyPayloadTooLarge => DenyReason::PayloadTooLarge,
+            Self::DenyQuotaExhausted => DenyReason::QuotaExhausted,
+            Self::DenyUnknownService => DenyReason::UnknownService,
+            Self::DenyQuarantined => DenyReason::Quarantined,
+            Self::DenyConfined => DenyReason::Confined,
+            Self::Deny | Self::Allow => DenyReason::UnauthorizedPath,
+        }
+    }
 }
 
 // ── Per-PID Violation Counters ──────────────────────────────────────────────
@@ -100,6 +102,8 @@ static PID_STATS: [PidStats; MAX_TRACKED_PIDS] = {
 static TOTAL_ALLOWED: AtomicU64 = AtomicU64::new(0);
 static TOTAL_DENIED: AtomicU64 = AtomicU64::new(0);
 static SOFT_QUARANTINE_COUNT: AtomicU32 = AtomicU32::new(0);
+static AUDIT_SENT: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -141,17 +145,33 @@ fn find_or_alloc_slot(pid: u32, evict_clean_on_full: bool) -> Option<usize> {
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
-/// Checks whether an IPC message can pass from `src_pid` to `dst_pid`.
+/// Evaluates whether a routed IPC message from `src_pid` (with kernel-attested
+/// `src_class` and `sender_restrictions`) to `dst_class` is authorized.
 ///
-/// Policy applied in order:
-/// 1. IPC-04: payload_len ≤ IPC_INLINE_PAYLOAD_SIZE (192) bytes.
-/// 2. ExoCordon: known service + authorized path + quota > 0.
-pub fn check_message(
+/// Policy order:
+/// 1. Reject `src_pid == 0`.
+/// 2. Enforce active quarantine (`is_quarantined(src_pid)`).
+/// 3. Enforce IPC-04 (`payload_len <= MAX_INLINE_PAYLOAD`).
+/// 4. Enforce kernel Zero-Trust confinement (`SANDBOX_FULL`, `NO_RING1_CRITICAL_IPC`).
+/// 5. Enforce ExoCordon DAG and per-edge quota.
+pub fn check_route(
     src_pid: u32,
-    dst_pid: u32,
-    _msg_type: u32,
+    src_class: Option<ServiceId>,
+    dst_class: Option<ServiceId>,
+    sender_restrictions: u32,
     payload_len: usize,
 ) -> SecurityVerdict {
+    if src_pid == 0 {
+        TOTAL_DENIED.fetch_add(1, Ordering::Relaxed);
+        return SecurityVerdict::DenyUnknownService;
+    }
+
+    if is_quarantined(src_pid) {
+        TOTAL_DENIED.fetch_add(1, Ordering::Relaxed);
+        record_violation(src_pid, DenyReason::Quarantined as u8);
+        return SecurityVerdict::DenyQuarantined;
+    }
+
     // RULE IPC-04
     if payload_len > MAX_INLINE_PAYLOAD {
         TOTAL_DENIED.fetch_add(1, Ordering::Relaxed);
@@ -159,8 +179,34 @@ pub fn check_message(
         return SecurityVerdict::DenyPayloadTooLarge;
     }
 
-    // Delegate to ExoCordon — single source of truth
-    match exocordon::check_ipc(src_pid, dst_pid) {
+    // Kernel Zero-Trust full sandbox forbids all IPC routing.
+    if (sender_restrictions & exo_syscall_abi::EXO_RESTRICT_SANDBOX_FULL) != 0 {
+        TOTAL_DENIED.fetch_add(1, Ordering::Relaxed);
+        record_violation(src_pid, DenyReason::Confined as u8);
+        return SecurityVerdict::DenyConfined;
+    }
+
+    let Some(src_svc) = src_class.or_else(|| exocordon::service_id_of(src_pid)) else {
+        TOTAL_DENIED.fetch_add(1, Ordering::Relaxed);
+        record_violation(src_pid, DenyReason::UnknownService as u8);
+        return SecurityVerdict::DenyUnknownService;
+    };
+    let Some(dst_svc) = dst_class else {
+        TOTAL_DENIED.fetch_add(1, Ordering::Relaxed);
+        record_violation(src_pid, DenyReason::UnknownService as u8);
+        return SecurityVerdict::DenyUnknownService;
+    };
+
+    // Confined compat processes cannot launder IPC to critical Stratum 1 services.
+    if dst_svc.is_critical()
+        && (sender_restrictions & exo_syscall_abi::EXO_RESTRICT_NO_RING1_CRITICAL_IPC) != 0
+    {
+        TOTAL_DENIED.fetch_add(1, Ordering::Relaxed);
+        record_violation(src_pid, DenyReason::Confined as u8);
+        return SecurityVerdict::DenyConfined;
+    }
+
+    match exocordon::check_ipc_classes(src_svc, dst_svc) {
         Ok(()) => {
             TOTAL_ALLOWED.fetch_add(1, Ordering::Relaxed);
             if let Some(i) = find_or_alloc_slot(src_pid, false) {
@@ -186,13 +232,35 @@ pub fn check_message(
     }
 }
 
-/// Records a violation for `pid`.
-/// If SOFT_QUARANTINE_THRESHOLD is reached, increments the soft quarantine
-/// counter (init_server is notified via heartbeat).
+/// Checks whether an IPC message can pass from `src_pid` to destination `dst_endpoint`.
+pub fn check_message(
+    src_pid: u32,
+    dst_endpoint: u32,
+    _msg_type: u32,
+    payload_len: usize,
+) -> SecurityVerdict {
+    let restrictions = exo_syscall_abi::peer_restrictions(src_pid);
+    check_route(
+        src_pid,
+        exocordon::service_id_of(src_pid),
+        exocordon::service_id_of_endpoint(dst_endpoint),
+        restrictions,
+        payload_len,
+    )
+}
+
+/// Records a violation for `pid` using saturating arithmetic.
+/// When `SOFT_QUARANTINE_THRESHOLD` is reached, `pid` becomes actively quarantined.
 pub fn record_violation(pid: u32, _violation_type: u8) {
     if let Some(i) = find_or_alloc_slot(pid, true) {
-        let prev = PID_STATS[i].violations.fetch_add(1, Ordering::Relaxed);
-        if prev + 1 == SOFT_QUARANTINE_THRESHOLD {
+        let mut prev = 0u32;
+        let _ = PID_STATS[i]
+            .violations
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                prev = cur;
+                Some(cur.saturating_add(1))
+            });
+        if prev == SOFT_QUARANTINE_THRESHOLD - 1 {
             SOFT_QUARANTINE_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -200,58 +268,43 @@ pub fn record_violation(pid: u32, _violation_type: u8) {
 
 /// Returns the number of recorded violations for `pid`.
 pub fn get_violation_count(pid: u32) -> u32 {
+    if pid == 0 {
+        return 0;
+    }
     for s in PID_STATS.iter() {
-        if s.pid.load(Ordering::Relaxed) == pid {
-            return s.violations.load(Ordering::Relaxed);
+        if s.pid.load(Ordering::Acquire) == pid {
+            return s.violations.load(Ordering::Acquire);
         }
     }
     0
 }
 
-/// Returns `true` if `pid` is in soft quarantine.
+/// Returns `true` if `pid` has reached the quarantine violation threshold.
 pub fn is_quarantined(pid: u32) -> bool {
     get_violation_count(pid) >= SOFT_QUARANTINE_THRESHOLD
 }
 
-/// Logs an IPC violation and notifies exo_shield via IPC EVENT_REPORT.
-///
-/// FIX-AUDIT-IPC (exoos_ipc_incoherences.md §7): the previous implementation
-/// was a stub that only called record_violation() (in-memory counter)
-/// without ever contacting exo_shield. IPC violations never appeared in
-/// ExoLedger auditing or exo_shield threat scoring.
-///
-/// Fix: sends an IPC EVENT_REPORT(1) to the exo_shield endpoint (PID 10).
-/// The message is non-blocking (timeout=0) to avoid stalling the IPC hot path.
-/// If exo_shield is unavailable, falls back to the local counter.
-///
-/// EVENT_REPORT payload format (8 inline bytes):
-///   [0..4]  : event_type = 0x10 (IPC_VIOLATION)
-///   [4..8]  : source_pid
+/// Forwards an IPC violation audit event (`EVENT_REPORT`) to `exo_shield` (endpoint `10`)
+/// using a non-blocking send so the router hot path never stalls.
 pub fn audit_log_violation(
     src_pid: u32,
-    dst_pid: u32,
+    dst_endpoint: u32,
     _verdict: SecurityVerdict,
     reason: DenyReason,
 ) {
-    // NOTE: do not call record_violation() here — check_message() has already
-    // accounted for the violation locally. This function only handles the
-    // exo_shield notification (called by main.rs after a deny verdict); a
-    // duplicate call would artificially inflate SOFT_QUARANTINE_THRESHOLD.
-    // Build a complete ShieldRequest (8B header + 32B EVENT_REPORT payload).
-    // Note: sender_pid=2 (ipc_router) and msg_type=1 (EVENT_REPORT) avoid any
-    // offset mismatch with ShieldRequest in exo_shield/src/main.rs.
+    // Do not call `record_violation()` here — `check_route()` already counted it.
     const EXO_SHIELD_ENDPOINT: u64 = 10;
     const IPC_ROUTER_PID: u32 = 2;
     const MSG_EVENT_REPORT: u32 = 1;
     const EVENT_TYPE_IPC: u8 = 5;
     const THREAT_LEVEL_HIGH: u8 = 2;
-    const CAP_TOKEN_OFFSET: usize = 172;
+    const CAP_TOKEN_OFFSET: usize = exo_syscall_abi::IPC_CAP_TOKEN_PAYLOAD_OFFSET;
 
-    // FIX-06: Build a full 200-byte ABI envelope carrying a kernel-issued
-    // ExoCapTokenWire at payload[172..192] targeting exo_shield's live PID.
-    let shield_pid = exocordon::live_pid_of(exocordon::ServiceId::ExoShield);
+    // Resolve exo_shield's live PID when registered; fall back to endpoint 10 otherwise.
+    let shield_pid = exocordon::live_pid_of(ServiceId::ExoShield).unwrap_or(EXO_SHIELD_ENDPOINT as u32);
     let mut cap_token = exo_syscall_abi::ExoCapTokenWire::empty();
-    let _ = unsafe {
+    // SAFETY: `cap_token` is a valid stack buffer of `EXO_CAP_TOKEN_WIRE_SIZE` bytes.
+    let cap_rc = unsafe {
         exo_syscall_abi::exo_cap_create(
             exo_syscall_abi::EXO_CAP_TYPE_IPC_ENDPOINT,
             exo_syscall_abi::EXO_CAP_RIGHT_IPC_SEND,
@@ -259,7 +312,12 @@ pub fn audit_log_violation(
             &mut cap_token,
         )
     };
+    if cap_rc < 0 {
+        // Still attempt delivery: exo_shield allows ipc_router (PID 2) via policy rule 1.
+        cap_token = exo_syscall_abi::ExoCapTokenWire::empty();
+    }
 
+    // SAFETY: `SYS_GETPID` takes no pointer arguments and cannot fault.
     let self_pid = unsafe { exo_syscall_abi::syscall0(exo_syscall_abi::SYS_GETPID) };
     let mut msg = exo_syscall_abi::IpcMessage::zeroed();
     msg.sender_pid = if self_pid > 0 {
@@ -271,31 +329,45 @@ pub fn audit_log_violation(
     msg.payload[0..4].copy_from_slice(&src_pid.to_le_bytes());
     msg.payload[4] = EVENT_TYPE_IPC;
     msg.payload[8..12].copy_from_slice(&(reason as u32).to_le_bytes());
-    msg.payload[12..20].copy_from_slice(&(dst_pid as u64).to_le_bytes());
+    msg.payload[12..20].copy_from_slice(&(dst_endpoint as u64).to_le_bytes());
     msg.payload[28] = THREAT_LEVEL_HIGH;
     msg.payload[CAP_TOKEN_OFFSET..CAP_TOKEN_OFFSET + exo_syscall_abi::EXO_CAP_TOKEN_WIRE_SIZE]
         .copy_from_slice(&cap_token.bytes);
 
-    let _ = unsafe {
+    // SAFETY: `msg` is a valid 200-byte `IpcMessage` buffer on the stack; `IPC_FLAG_TIMEOUT`
+    // with zero timeout bits encodes non-blocking `nowait` send in `sys_exo_ipc_send`.
+    let rc = unsafe {
         exo_syscall_abi::syscall6(
             exo_syscall_abi::SYS_IPC_SEND,
             EXO_SHIELD_ENDPOINT,
             &msg as *const exo_syscall_abi::IpcMessage as u64,
             core::mem::size_of::<exo_syscall_abi::IpcMessage>() as u64,
-            0x01, // IPC_FLAG_NOWAIT
+            exo_syscall_abi::IPC_FLAG_TIMEOUT,
             0,
             0,
         )
     };
+    if rc >= 0 {
+        AUDIT_SENT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        AUDIT_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// Releases a PID from soft quarantine (called by init_server after remediation).
+/// Releases a PID from active quarantine (invoked by `init_server` or `exo_shield`).
 pub fn quarantine_release(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     for s in PID_STATS.iter() {
-        if s.pid.load(Ordering::Relaxed) == pid {
+        if s.pid.load(Ordering::Acquire) == pid {
             let prev = s.violations.swap(0, Ordering::AcqRel);
             if prev >= SOFT_QUARANTINE_THRESHOLD {
-                SOFT_QUARANTINE_COUNT.fetch_sub(1, Ordering::Relaxed);
+                let _ = SOFT_QUARANTINE_COUNT.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
             }
             return true;
         }
@@ -303,7 +375,30 @@ pub fn quarantine_release(pid: u32) -> bool {
     false
 }
 
-/// Compatibility helper: verifies that a path exists in the DAG (does not modify policy).
+/// Clears tracked violation state for an exited PID so PID reuse cannot inherit stale violations.
+pub fn clear_pid_stats(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    for s in PID_STATS.iter() {
+        if s.pid.load(Ordering::Acquire) == pid {
+            let prev = s.violations.swap(0, Ordering::AcqRel);
+            if prev >= SOFT_QUARANTINE_THRESHOLD {
+                let _ = SOFT_QUARANTINE_COUNT.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
+            }
+            s.allowed.store(0, Ordering::Release);
+            s.pid.store(0, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+/// Compatibility helper: verifies that a path exists in the DAG (read-only).
 pub fn add_policy(
     src_pid: u32,
     dst_pid: u32,
@@ -318,16 +413,18 @@ pub fn add_policy(
         return false;
     };
     src_svc == dst_svc
-        || src_svc == exocordon::ServiceId::IpcBroker
-        || dst_svc == exocordon::ServiceId::IpcBroker
+        || src_svc == ServiceId::IpcBroker
+        || dst_svc == ServiceId::IpcBroker
         || exocordon::find_edge(src_svc, dst_svc).is_some()
 }
 
-/// Initializes the security gate.
+/// Initializes / resets the security gate state.
 pub fn security_gate_init() {
     TOTAL_ALLOWED.store(0, Ordering::Release);
     TOTAL_DENIED.store(0, Ordering::Release);
     SOFT_QUARANTINE_COUNT.store(0, Ordering::Release);
+    AUDIT_SENT.store(0, Ordering::Release);
+    AUDIT_DROPPED.store(0, Ordering::Release);
     for s in PID_STATS.iter() {
         s.pid.store(0, Ordering::Release);
         s.violations.store(0, Ordering::Release);
@@ -335,12 +432,14 @@ pub fn security_gate_init() {
     }
 }
 
-/// Security gate statistics.
-#[derive(Clone, Copy, Debug)]
+/// Security gate telemetry snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecurityGateStats {
     pub total_allowed: u64,
     pub total_denied: u64,
     pub soft_quarantine_count: u32,
+    pub audit_sent: u64,
+    pub audit_dropped: u64,
 }
 
 pub fn security_gate_stats() -> SecurityGateStats {
@@ -348,5 +447,7 @@ pub fn security_gate_stats() -> SecurityGateStats {
         total_allowed: TOTAL_ALLOWED.load(Ordering::Relaxed),
         total_denied: TOTAL_DENIED.load(Ordering::Relaxed),
         soft_quarantine_count: SOFT_QUARANTINE_COUNT.load(Ordering::Relaxed),
+        audit_sent: AUDIT_SENT.load(Ordering::Relaxed),
+        audit_dropped: AUDIT_DROPPED.load(Ordering::Relaxed),
     }
 }

@@ -1050,16 +1050,33 @@ fn test_var01_ipc_router_sender_spoof_denied() -> Result<(), String> {
     }
     let my_pid = unsafe { syscall0(SYS_GETPID) } as u32;
     let reply_ep = ((my_pid as u64) << 32) | 0x5601;
-    // Craft an IPC_MSG_ROUTE (msg_type = 4) spoofing sender_pid = 1 (init_server) toward crypto_server (ep 4).
-    let mut env = [0u8; 256];
-    env[0..4].copy_from_slice(&1u32.to_ne_bytes()); // spoofed sender_pid = 1
-    env[4..8].copy_from_slice(&4u32.to_ne_bytes()); // IPC_MSG_ROUTE
-    env[8..16].copy_from_slice(&reply_ep.to_le_bytes());
-    env[16..24].copy_from_slice(&4u64.to_le_bytes()); // target crypto_server ep 4
-    let rc = unsafe { syscall6(SYS_EXO_IPC_SEND, ep as u64, env.as_ptr() as u64, env.len() as u64, 0, 0, 0) };
+    // Craft a valid 200-byte IPC_MSG_ROUTE (msg_type = 1) envelope attempting to spoof
+    // outer sender_pid = 1 and inner CryptoRequest.sender_pid = 1 toward crypto_server (ep 4).
+    let mut env = [0u8; 200];
+    env[0..4].copy_from_slice(&1u32.to_le_bytes()); // spoofed outer sender_pid = 1 (kernel stamps real PID)
+    env[4..8].copy_from_slice(&1u32.to_le_bytes()); // IPC_MSG_ROUTE = 1
+    env[8..12].copy_from_slice(&4u32.to_le_bytes()); // dest_endpoint = CRYPTO_SERVER_ENDPOINT (4)
+    env[12..16].copy_from_slice(&1u32.to_le_bytes()); // spoofed inner CryptoRequest.sender_pid = 1
+    env[16..20].copy_from_slice(&0u32.to_le_bytes()); // inner CryptoRequest.msg_type = ping/heartbeat
+    env[20..28].copy_from_slice(&reply_ep.to_le_bytes()); // reply_endpoint to detect unauthorized forwarding
+    let rc = unsafe {
+        syscall6(
+            SYS_EXO_IPC_SEND,
+            ep as u64,
+            env.as_ptr() as u64,
+            env.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
     if rc < 0 {
-        // Blocked directly by kernel ExoCordon
-        return Ok(());
+        // Only treat explicit authorization denials (-EPERM = -1, -EACCES = -13) as kernel ExoCordon blocks;
+        // malformed-envelope errors (-EINVAL, -EMSGSIZE) must fail the test rather than false-positive pass.
+        if rc == -1 || rc == -13 {
+            return Ok(());
+        }
+        return Err(format!("unexpected IPC send error to ipc_router: {rc}"));
     }
     let mut reply = [0u8; 64];
     let rcv = unsafe {
@@ -1071,11 +1088,10 @@ fn test_var01_ipc_router_sender_spoof_denied() -> Result<(), String> {
             IPC_FLAG_TIMEOUT | 200,
         )
     };
-    if rcv >= 8 {
-        let status = i32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
-        if status == 0 {
-            return Err("ipc_router accepted spoofed sender_pid=1 route to crypto_server".into());
-        }
+    if rcv >= 4 {
+        return Err(format!(
+            "ipc_router forwarded spoofed sender_pid=1 route to crypto_server (reply bytes={rcv})"
+        ));
     }
     Ok(())
 }

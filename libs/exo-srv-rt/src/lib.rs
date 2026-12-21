@@ -106,9 +106,30 @@ pub const SVC_AUDIO_SERVER: u8 = 16;
 pub const SVC_USB_SERVER: u8 = 17;
 pub const SVC_UNKNOWN: u8 = 255;
 
+/// Encodes a bounded `SYS_IPC_SEND` timeout flag word without colliding with
+/// bit 1 (`IPC_FLAG_INJECT_SRC_PID = 0x0002`).
+///
+/// The kernel `sys_exo_ipc_send` uses bit 0 (`IPC_FLAG_TIMEOUT`) and bit 1
+/// (`IPC_FLAG_INJECT_SRC_PID`) as control flags, and bits `2..64` as the timeout
+/// in milliseconds. Passing an unmasked value such as `IPC_FLAG_TIMEOUT | 10`
+/// accidentally sets bit 1 (`10 == 0b1010`), causing the kernel to overwrite
+/// `payload[0..4]` with the broker's own PID.
+#[inline]
+pub const fn ipc_send_timeout_flags(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 {
+        IPC_FLAG_TIMEOUT
+    } else {
+        let masked = timeout_ms & !(IPC_FLAG_TIMEOUT | IPC_FLAG_INJECT_SRC_PID);
+        let safe_ms = if masked == 0 { 4 } else { masked };
+        IPC_FLAG_TIMEOUT | safe_ms
+    }
+}
+
 /// Kernel Zero-Trust restriction flag mirrors (`kernel::security::zero_trust::restriction_flags`).
 pub const EXO_RESTRICT_NO_NETWORK: u32 = 1 << 1;
-pub const EXO_RESTRICT_SANDBOX_FULL: u32 = 1 << 7;
+pub const EXO_RESTRICT_SANDBOX_FULL: u32 = 1 << 5;
+pub const EXO_RESTRICT_NO_PROCESS_CREATE: u32 = 1 << 7;
+pub const EXO_RESTRICT_NO_RING1_CRITICAL_IPC: u32 = 1 << 10;
 pub const EXO_RESTRICT_NO_INET: u32 = 1 << 11;
 
 /// Queries the kernel-attested `ServiceClass` of `pid` (Ring 1 services / PID 1 only).

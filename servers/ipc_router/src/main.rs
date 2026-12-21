@@ -1,35 +1,32 @@
 #![no_std]
 #![no_main]
 
-//! # ipc_router — PID 2, Directory Service
+//! # ipc_router — PID 2, Directory & Authenticated Routing Service
 //!
-//! First Ring 1 server to start (after init PID 1).
+//! First Stratum 1 server started by `init_server` (PID 1).
 //! Responsibilities:
-//!   - Naming registry: name → IPC endpoint
-//!   - Message routing between servers
-//!   - Security gate: capability check before forwarding
-//!   - Heartbeat: detects crashed servers, notifies init
-//!
-//! ## IPC Protocol (virtual SPSC ring via kernel shared memory)
-//! Each server opens an endpoint via SYS_IPC_REGISTER(name, cap).
-//! Clients send via SYS_IPC_SEND(dest_name, msg_ptr, len).
-//! ipc_router forwards the message to the registered endpoint.
-//!
-//! ## Syscall numbers used
-//! - SYS_IPC_REGISTER  = 304 (registers this endpoint)
-//! - SYS_IPC_RECV      = 301 (receives a message)
-//! - SYS_IPC_SEND      = 300 (sends a message)
-//! - SYS_GETPID        = 39  (retrieves our PID)
+//! - Collision-safe naming registry (`name -> endpoint`, verified against kernel `SYS_IPC_LOOKUP`
+//!   and kernel-attested `peer_service_class`)
+//! - Authenticated IPC routing via `security_gate`, `router`, and `load_balancer`
+//! - Anti-spoofing sender PID stamping (preserving `sender_pid` via bit-1-safe send flags)
+//! - Heartbeat liveness tracking and periodic dead-route / stale-instance sweeps
+//! - Runtime unregistration, telemetry (`IPC_MSG_STATS`), and authorized quarantine release.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use exo_ipc_router::registry::Registry;
+use exo_ipc_router::exocordon::{self, ServiceId};
+use exo_ipc_router::load_balancer;
+use exo_ipc_router::registry::{self, Registry};
+use exo_ipc_router::router::{self, RoutePolicy};
 use exo_ipc_router::security_gate;
+use exo_ipc_router::{
+    RouterStatsWire, IPC_MSG_HEARTBEAT, IPC_MSG_LOOKUP, IPC_MSG_QUARANTINE_RELEASE,
+    IPC_MSG_REGISTER, IPC_MSG_ROUTE, IPC_MSG_STATS, IPC_MSG_UNREGISTER,
+};
 use exo_syscall_abi as syscall;
 
-const IPC_MSG_REGISTER: u32 = 0;
-const IPC_MSG_ROUTE: u32 = 1;
-const IPC_MSG_HEARTBEAT: u32 = 2;
+const IPC_ROUTER_ENDPOINT: u64 = 2;
 const IPC_RECV_TIMEOUT_MS: u64 = 5_000;
+const IPC_REPLY_TIMEOUT_MS: u64 = 12;
 const IPC_FLAG_TIMEOUT: u64 = syscall::IPC_FLAG_TIMEOUT;
 const ETIMEDOUT: i64 = syscall::ETIMEDOUT;
 const IPC_HEADER_SIZE: usize = syscall::IPC_HEADER_SIZE;
@@ -40,6 +37,7 @@ static RUNNING: AtomicBool = AtomicBool::new(true);
 static IPC_RECV_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 fn debug_write(bytes: &[u8]) {
+    // SAFETY: `bytes` is a valid slice pointing to readable memory for `bytes.len()` bytes.
     let _ = unsafe {
         syscall::syscall3(
             syscall::SYS_EXO_LOG,
@@ -50,92 +48,456 @@ fn debug_write(bytes: &[u8]) {
     };
 }
 
-#[inline(always)]
-fn payload_byte(msg: &syscall::IpcMessage, idx: usize) -> u8 {
-    debug_assert!(idx < IPC_PAYLOAD_SIZE);
-    unsafe { msg.payload.as_ptr().wrapping_add(idx).read() }
+#[inline]
+fn read_u32_le(payload: &[u8], offset: usize) -> Option<u32> {
+    let bytes = payload.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-#[inline(always)]
-fn payload_ptr(msg: &syscall::IpcMessage, idx: usize) -> *const u8 {
-    debug_assert!(idx <= IPC_PAYLOAD_SIZE);
-    msg.payload.as_ptr().wrapping_add(idx)
+#[inline]
+fn read_u64_le(payload: &[u8], offset: usize) -> Option<u64> {
+    let bytes = payload.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
 }
 
-fn read_payload_u32(msg: &syscall::IpcMessage, offset: usize, payload_len: usize) -> Option<u32> {
-    if offset > payload_len || payload_len - offset < 4 || payload_len > IPC_PAYLOAD_SIZE {
+/// Validates that `requested` belongs to `sender_pid` (either `sender_pid` directly
+/// or an ephemeral channel `(sender_pid << 32) | tag`), blocking reflector attacks.
+#[inline]
+fn validated_reply_endpoint(sender_pid: u32, requested: u64) -> Option<u64> {
+    if sender_pid == 0 || requested == 0 {
         return None;
     }
-    let b0 = payload_byte(msg, offset) as u32;
-    let b1 = payload_byte(msg, offset + 1) as u32;
-    let b2 = payload_byte(msg, offset + 2) as u32;
-    let b3 = payload_byte(msg, offset + 3) as u32;
-    Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    let packed_pid = (requested >> 32) as u32;
+    if requested == sender_pid as u64 || packed_pid == sender_pid {
+        Some(requested)
+    } else {
+        None
+    }
 }
 
-fn read_payload_u64(msg: &syscall::IpcMessage, offset: usize, payload_len: usize) -> Option<u64> {
-    if offset > payload_len || payload_len - offset < 8 || payload_len > IPC_PAYLOAD_SIZE {
-        return None;
+/// Sends a reply using `ipc_send_timeout_flags` so bit 1 (`IPC_FLAG_INJECT_SRC_PID`)
+/// is always cleared and the kernel never overwrites the first 4 bytes of our reply.
+fn send_reply_bytes(reply_endpoint: u64, bytes: &[u8]) -> i64 {
+    let flags = syscall::ipc_send_timeout_flags(IPC_REPLY_TIMEOUT_MS);
+    // SAFETY: `bytes` is a valid readable slice and `flags` encodes a bounded timeout send.
+    unsafe {
+        syscall::syscall6(
+            syscall::SYS_IPC_SEND,
+            reply_endpoint,
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
+            flags,
+            0,
+            0,
+        )
     }
-    let lo = read_payload_u32(msg, offset, payload_len)? as u64;
-    let hi = read_payload_u32(msg, offset + 4, payload_len)? as u64;
-    Some(lo | (hi << 32))
 }
 
-fn hash_payload(
-    msg: &syscall::IpcMessage,
-    start: usize,
-    len: usize,
-    payload_len: usize,
-) -> Option<u64> {
-    // FIX-FNV64: returns u64 with FNV-64a (consistent with Registry::hash_name).
-    if start > payload_len || len > payload_len - start || payload_len > IPC_PAYLOAD_SIZE {
+fn send_status_reply(reply_endpoint: u64, status: i32) {
+    let buf = status.to_le_bytes();
+    let _ = send_reply_bytes(reply_endpoint, &buf);
+}
+
+fn send_lookup_reply(reply_endpoint: u64, status: i32, endpoint: u32) {
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&status.to_le_bytes());
+    buf[4..8].copy_from_slice(&endpoint.to_le_bytes());
+    let _ = send_reply_bytes(reply_endpoint, &buf);
+}
+
+fn send_stats_reply(reply_endpoint: u64, stats: &RouterStatsWire) {
+    let mut buf = [0u8; core::mem::size_of::<RouterStatsWire>()];
+    buf[0..8].copy_from_slice(&stats.total_allowed.to_le_bytes());
+    buf[8..16].copy_from_slice(&stats.total_denied.to_le_bytes());
+    buf[16..24].copy_from_slice(&stats.audit_sent.to_le_bytes());
+    buf[24..32].copy_from_slice(&stats.audit_dropped.to_le_bytes());
+    buf[32..40].copy_from_slice(&stats.total_routed.to_le_bytes());
+    buf[40..48].copy_from_slice(&stats.total_dropped.to_le_bytes());
+    buf[48..56].copy_from_slice(&stats.total_bytes.to_le_bytes());
+    buf[56..60].copy_from_slice(&stats.soft_quarantine_count.to_le_bytes());
+    buf[60..64].copy_from_slice(&stats.registered_services.to_le_bytes());
+    buf[64..68].copy_from_slice(&stats.active_routes.to_le_bytes());
+    buf[68..72].copy_from_slice(&stats.dead_routes.to_le_bytes());
+    buf[72..76].copy_from_slice(&stats.ipc_recv_timeouts.to_le_bytes());
+    buf[76..80].copy_from_slice(&stats._reserved.to_le_bytes());
+    let _ = send_reply_bytes(reply_endpoint, &buf);
+}
+
+fn kernel_ipc_lookup(name: &[u8]) -> Option<u32> {
+    if name.is_empty() || name.len() > registry::MAX_NAME_LEN {
         return None;
     }
-    const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV64_PRIME:  u64 = 0x0000_0100_0000_01b3;
-    let mut h = FNV64_OFFSET;
-    let mut i = 0usize;
-    while i < len {
-        h ^= payload_byte(msg, start + i) as u64;
-        h = h.wrapping_mul(FNV64_PRIME);
-        i += 1;
+    // SAFETY: `name` points to readable stack memory for `name.len()` bytes.
+    let looked_up = unsafe {
+        syscall::syscall3(
+            syscall::SYS_IPC_LOOKUP,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            0,
+        )
+    };
+    if looked_up > 0 && looked_up <= u32::MAX as i64 {
+        Some(looked_up as u32)
+    } else {
+        None
     }
-    Some(h)
+}
+
+/// Cleans up all router state owned by an exited or unregistered PID.
+fn cleanup_pid(registry: &mut Registry, target_pid: u32) {
+    if target_pid <= 2 {
+        return;
+    }
+    let mut owned_eps = [0u32; 16];
+    let ep_count = registry.endpoints_of_pid(target_pid, &mut owned_eps);
+    let _ = registry.unregister_by_pid(target_pid);
+    let _ = exocordon::unregister_pid(target_pid);
+    let _ = security_gate::clear_pid_stats(target_pid);
+    let _ = load_balancer::unregister_pid_from_all_pools(target_pid);
+    // Remove routes for dynamic (non-canonical) endpoints; keep static canonical routes.
+    for &ep in &owned_eps[..ep_count] {
+        if exocordon::service_id_of_endpoint(ep).is_none() {
+            let _ = router::remove_route(ep);
+        }
+    }
+}
+
+fn handle_register(registry: &mut Registry, sender_pid: u32, payload: &[u8]) {
+    if sender_pid <= 2 || payload.len() < 5 {
+        return;
+    }
+    let restrictions = syscall::peer_restrictions(sender_pid);
+    if (restrictions
+        & (syscall::EXO_RESTRICT_SANDBOX_FULL | syscall::EXO_RESTRICT_NO_RING1_CRITICAL_IPC))
+        != 0
+    {
+        debug_write(b"ipc_router: register rejected (confined caller)\n");
+        return;
+    }
+
+    let Some(ep) = read_u32_le(payload, 0) else {
+        return;
+    };
+    let name_len = payload[4] as usize;
+    if name_len == 0 || name_len > registry::MAX_NAME_LEN || payload.len() - 5 < name_len {
+        return;
+    }
+    let name = &payload[5..5 + name_len];
+
+    // Single source of truth #1: name must already be registered in the kernel registry
+    // with the exact same routable u32 endpoint.
+    let Some(kernel_ep) = kernel_ipc_lookup(name) else {
+        debug_write(b"ipc_router: register rejected (unknown to kernel)\n");
+        return;
+    };
+    if kernel_ep != ep {
+        debug_write(b"ipc_router: register rejected (endpoint mismatch)\n");
+        return;
+    }
+
+    // Single source of truth #2: resolve canonical service class and require kernel
+    // attestation that `sender_pid` actually belongs to that service class.
+    let Some(sid) = exocordon::service_id_for_name(name) else {
+        debug_write(b"ipc_router: register rejected (unknown service class)\n");
+        return;
+    };
+    let kernel_class = syscall::peer_service_class(sender_pid);
+    if ServiceId::from_kernel_class(kernel_class) != Some(sid) {
+        debug_write(b"ipc_router: register rejected (kernel class mismatch)\n");
+        return;
+    }
+
+    // Reap stale dead owner (ExoPhoenix / init_server crash-respawn before explicit unregister).
+    if !sid.is_multi_instance() {
+        if let Some(old_pid) = exocordon::live_pid_of(sid) {
+            if old_pid != sender_pid {
+                let old_class = ServiceId::from_kernel_class(syscall::peer_service_class(old_pid));
+                if old_class != Some(sid) {
+                    cleanup_pid(registry, old_pid);
+                } else {
+                    debug_write(b"ipc_router: register rejected (live service owner exists)\n");
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(old_owner) = exocordon::endpoint_owner_of(kernel_ep)
+        .or_else(|| registry.owner_of_endpoint(kernel_ep))
+    {
+        if old_owner != sender_pid {
+            let old_class = ServiceId::from_kernel_class(syscall::peer_service_class(old_owner));
+            if old_class != Some(sid) {
+                cleanup_pid(registry, old_owner);
+            } else {
+                debug_write(b"ipc_router: register rejected (live endpoint owner exists)\n");
+                return;
+            }
+        }
+    }
+
+    if !exocordon::register_pid(sender_pid, sid) {
+        debug_write(b"ipc_router: register rejected (pid/service hijack denied)\n");
+        return;
+    }
+    if !exocordon::register_endpoint(kernel_ep, sender_pid, sid) {
+        let _ = exocordon::unregister_pid(sender_pid);
+        debug_write(b"ipc_router: register rejected (endpoint binding failed)\n");
+        return;
+    }
+    if !registry.register_with_owner(name, kernel_ep, sender_pid) {
+        let _ = exocordon::unregister_pid(sender_pid);
+        debug_write(b"ipc_router: register rejected (registry full or conflict)\n");
+        return;
+    }
+    let _ = router::add_route(kernel_ep, 10, kernel_ep, 1, RoutePolicy::Direct);
+    let _ = load_balancer::register_instance_endpoint(kernel_ep, sender_pid, kernel_ep, 100, 10);
+}
+
+fn handle_route(sender_pid: u32, payload: &[u8]) {
+    // payload[0..4] = dest_endpoint, payload[4..] = inner payload (>= 4 bytes for stamped sender_pid).
+    if sender_pid == 0 || payload.len() < 8 {
+        return;
+    }
+    let Some(dest) = read_u32_le(payload, 0) else {
+        return;
+    };
+    let inner = &payload[4..];
+
+    let src_class = exocordon::service_id_of(sender_pid);
+    let dst_class = exocordon::service_id_of_endpoint(dest);
+    let restrictions = syscall::peer_restrictions(sender_pid);
+
+    let verdict = security_gate::check_route(
+        sender_pid,
+        src_class,
+        dst_class,
+        restrictions,
+        inner.len(),
+    );
+    if verdict != security_gate::SecurityVerdict::Allow {
+        security_gate::audit_log_violation(sender_pid, dest, verdict, verdict.to_deny_reason());
+        return;
+    }
+
+    let _ = router::forward_already_authorized(sender_pid, dest, inner);
+}
+
+fn handle_heartbeat(registry: &Registry, sender_pid: u32, payload: &[u8]) {
+    if sender_pid == 0 {
+        return;
+    }
+    let mut owned_eps = [0u32; 8];
+    let ep_count = registry.endpoints_of_pid(sender_pid, &mut owned_eps);
+    for &ep in &owned_eps[..ep_count] {
+        router::record_heartbeat(ep);
+    }
+    router::record_heartbeat(sender_pid);
+    load_balancer::record_heartbeat(sender_pid);
+
+    let requested_reply = read_u64_le(payload, 0).unwrap_or(sender_pid as u64);
+    let Some(reply_endpoint) = validated_reply_endpoint(sender_pid, requested_reply) else {
+        return;
+    };
+
+    // SAFETY: `SYS_GETPID` takes no pointer arguments and cannot fault.
+    let our_pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
+    let pid_bytes = (our_pid as u32).to_le_bytes();
+    let _ = send_reply_bytes(reply_endpoint, &pid_bytes);
+}
+
+fn handle_lookup(registry: &Registry, sender_pid: u32, payload: &[u8]) {
+    if sender_pid == 0 || payload.len() < 9 {
+        return;
+    }
+    let Some(requested_reply) = read_u64_le(payload, 0) else {
+        return;
+    };
+    let Some(reply_endpoint) = validated_reply_endpoint(sender_pid, requested_reply) else {
+        return;
+    };
+
+    let restrictions = syscall::peer_restrictions(sender_pid);
+    if (restrictions & syscall::EXO_RESTRICT_SANDBOX_FULL) != 0 {
+        send_lookup_reply(reply_endpoint, syscall::EPERM as i32, 0);
+        return;
+    }
+
+    let name_len = payload[8] as usize;
+    if name_len == 0 || name_len > registry::MAX_NAME_LEN || payload.len() - 9 < name_len {
+        send_lookup_reply(reply_endpoint, syscall::EINVAL as i32, 0);
+        return;
+    }
+    let name = &payload[9..9 + name_len];
+
+    let no_critical = (restrictions & syscall::EXO_RESTRICT_NO_RING1_CRITICAL_IPC) != 0;
+    if no_critical
+        && exocordon::service_id_for_name(name)
+            .map(|sid| sid.is_critical())
+            .unwrap_or(false)
+    {
+        send_lookup_reply(reply_endpoint, syscall::EPERM as i32, 0);
+        return;
+    }
+
+    let resolved = registry.resolve(name).or_else(|| kernel_ipc_lookup(name));
+    match resolved {
+        Some(ep) => {
+            if no_critical
+                && exocordon::service_id_of_endpoint(ep)
+                    .map(|sid| sid.is_critical())
+                    .unwrap_or(false)
+            {
+                send_lookup_reply(reply_endpoint, syscall::EPERM as i32, 0);
+            } else {
+                send_lookup_reply(reply_endpoint, 0, ep);
+            }
+        }
+        None => send_lookup_reply(reply_endpoint, syscall::ENOENT as i32, 0),
+    }
+}
+
+fn handle_unregister(registry: &mut Registry, sender_pid: u32, payload: &[u8]) {
+    if sender_pid == 0 || payload.len() < 4 {
+        return;
+    }
+    let Some(target_pid) = read_u32_le(payload, 0) else {
+        return;
+    };
+    let reply_endpoint = read_u64_le(payload, 4)
+        .and_then(|req| validated_reply_endpoint(sender_pid, req));
+
+    let caller_is_supervisor =
+        sender_pid == 1 || syscall::peer_service_class(sender_pid) == syscall::SVC_EXO_SHIELD;
+    if !caller_is_supervisor && sender_pid != target_pid {
+        if let Some(ep) = reply_endpoint {
+            send_status_reply(ep, syscall::EPERM as i32);
+        }
+        return;
+    }
+    if target_pid <= 2 {
+        if let Some(ep) = reply_endpoint {
+            send_status_reply(ep, syscall::EINVAL as i32);
+        }
+        return;
+    }
+
+    cleanup_pid(registry, target_pid);
+    if let Some(ep) = reply_endpoint {
+        send_status_reply(ep, 0);
+    }
+}
+
+fn handle_stats(registry: &Registry, sender_pid: u32, payload: &[u8]) {
+    if sender_pid == 0 || payload.len() < 8 {
+        return;
+    }
+    let Some(requested_reply) = read_u64_le(payload, 0) else {
+        return;
+    };
+    let Some(reply_endpoint) = validated_reply_endpoint(sender_pid, requested_reply) else {
+        return;
+    };
+
+    let restrictions = syscall::peer_restrictions(sender_pid);
+    if (restrictions & syscall::EXO_RESTRICT_SANDBOX_FULL) != 0 {
+        return;
+    }
+    let allowed_caller = matches!(
+        exocordon::service_id_of(sender_pid),
+        Some(
+            ServiceId::Init
+                | ServiceId::ExoShield
+                | ServiceId::Exosh
+                | ServiceId::ExoCompositor
+        )
+    );
+    if !allowed_caller {
+        return;
+    }
+
+    let sg = security_gate::security_gate_stats();
+    let rt = router::router_stats_summary();
+    let wire = RouterStatsWire {
+        total_allowed: sg.total_allowed,
+        total_denied: sg.total_denied,
+        audit_sent: sg.audit_sent,
+        audit_dropped: sg.audit_dropped,
+        total_routed: rt.total_routed,
+        total_dropped: rt.total_dropped,
+        total_bytes: rt.total_bytes,
+        soft_quarantine_count: sg.soft_quarantine_count,
+        registered_services: registry.count() as u32,
+        active_routes: rt.active_routes,
+        dead_routes: rt.dead_routes,
+        ipc_recv_timeouts: IPC_RECV_TIMEOUTS.load(Ordering::Relaxed),
+        _reserved: 0,
+    };
+    send_stats_reply(reply_endpoint, &wire);
+}
+
+fn handle_quarantine_release(sender_pid: u32, payload: &[u8]) {
+    if sender_pid == 0 || payload.len() < 4 {
+        return;
+    }
+    let Some(target_pid) = read_u32_le(payload, 0) else {
+        return;
+    };
+    let reply_endpoint = read_u64_le(payload, 4)
+        .and_then(|req| validated_reply_endpoint(sender_pid, req));
+
+    let authorized =
+        sender_pid == 1 || syscall::peer_service_class(sender_pid) == syscall::SVC_EXO_SHIELD;
+    if !authorized {
+        if let Some(ep) = reply_endpoint {
+            send_status_reply(ep, syscall::EPERM as i32);
+        }
+        return;
+    }
+
+    let released = security_gate::quarantine_release(target_pid);
+    if let Some(ep) = reply_endpoint {
+        let status = if released {
+            0
+        } else {
+            syscall::ENOENT as i32
+        };
+        send_status_reply(ep, status);
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // ── 1. Register with the kernel as the IPC router ─────────────────────
-    // SYS_IPC_REGISTER(b"ipc_router", endpoint_id=2)
     let name = b"ipc_router";
     debug_write(b"ipc_router: boot\n");
+    // SAFETY: `name` points to a valid static byte slice of length `name.len()`.
     let _ = unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
             name.as_ptr() as u64,
             name.len() as u64,
-            2u64, // endpoint_id = PID 2 by convention
+            IPC_ROUTER_ENDPOINT,
         )
     };
     debug_write(b"ipc_router: registered\n");
 
-    // FIX-ROUTER-02: initialize the security gate and routing table
-    // (modules now compiled — static Ring 1 routes + zeroed counters).
-    exo_ipc_router::security_gate::security_gate_init();
-    exo_ipc_router::router::router_init();
+    security_gate::security_gate_init();
+    router::router_init();
+    load_balancer::load_balancer_init();
 
-    // ── 2. Main loop: receive → dispatch ──────────────────────────────────
+    // ── 2. Main loop: receive -> dispatch ─────────────────────────────────
     let mut registry = Registry::new();
 
     while RUNNING.load(Ordering::Relaxed) {
         let mut msg = syscall::IpcMessage::zeroed();
 
-        // Wait for the next message (blocking).
+        // SAFETY: `msg` is a valid stack-allocated 200-byte `IpcMessage` writable by the kernel.
         let r = unsafe {
             syscall::syscall4(
                 syscall::SYS_IPC_RECV,
-                2,
+                IPC_ROUTER_ENDPOINT,
                 &mut msg as *mut syscall::IpcMessage as u64,
                 core::mem::size_of::<syscall::IpcMessage>() as u64,
                 IPC_FLAG_TIMEOUT | IPC_RECV_TIMEOUT_MS,
@@ -144,12 +506,14 @@ pub extern "C" fn _start() -> ! {
 
         if r == ETIMEDOUT {
             IPC_RECV_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            let _ = router::check_dead_routes();
+            let _ = load_balancer::sweep_stale_instances();
             continue;
         }
         if r < 0 {
             debug_write(b"ipc_router: recv err\n");
             continue;
-        } // EINTR or transient error
+        }
 
         let received = r as usize;
         if received < IPC_HEADER_SIZE {
@@ -158,179 +522,21 @@ pub extern "C" fn _start() -> ! {
         let payload_len = received
             .saturating_sub(IPC_HEADER_SIZE)
             .min(IPC_PAYLOAD_SIZE);
+        let payload = &msg.payload[..payload_len];
 
         match msg.msg_type {
-            IPC_MSG_REGISTER => {
-                // payload[0..4] = endpoint_id (LE), payload[4..] = name
-                if payload_len >= 5 {
-                    let Some(ep) = read_payload_u32(&msg, 0, payload_len) else {
-                        continue;
-                    };
-                    let max_name_len = payload_len - 5;
-                    let name_len = (payload_byte(&msg, 4) as usize).min(max_name_len);
-                    if name_len != 0 {
-                        if let Some(name_hash) = hash_payload(&msg, 5, name_len, payload_len) {
-                            // FIX-REGISTRY-SYNC (exoos_ipc_incoherences.md §5):
-                            // the kernel registry (SYS_IPC_LOOKUP) is the single
-                            // source of truth. A local registration is only accepted
-                            // if the name is already known to the kernel (registered
-                            // via SYS_IPC_CREATE), and it is the kernel endpoint
-                            // that is stored — not the one provided by the client.
-                            // Eliminates desynchronization between both registries
-                            // and endpoint hijacking via spoofed registration.
-                            let mut name_buf = [0u8; 128];
-                            let n = name_len.min(name_buf.len());
-                            let mut i = 0usize;
-                            while i < n {
-                                name_buf[i] = payload_byte(&msg, 5 + i);
-                                i += 1;
-                            }
-                            let looked_up = unsafe {
-                                syscall::syscall3(
-                                    syscall::SYS_IPC_LOOKUP,
-                                    name_buf.as_ptr() as u64,
-                                    n as u64,
-                                    0,
-                                )
-                            };
-                            // Endpoints > u32::MAX (ephemeral pid<<32|tag) are not
-                            // routable by the local table (u32 slots): ignored.
-                            if looked_up > 0 && looked_up <= u32::MAX as i64 {
-                                let kernel_ep = looked_up as u32;
-                                if kernel_ep != ep {
-                                    debug_write(b"ipc_router: register rejected (endpoint mismatch)\n");
-                                    continue;
-                                }
-                                let Some(sid) =
-                                    exo_ipc_router::exocordon::service_id_for_name(&name_buf[..n])
-                                else {
-                                    debug_write(b"ipc_router: register rejected (unknown service class)\n");
-                                    continue;
-                                };
-                                if !exo_ipc_router::exocordon::register_pid(msg.sender_pid, sid) {
-                                    debug_write(b"ipc_router: register rejected (pid/service hijack denied)\n");
-                                    continue;
-                                }
-                                let _ = registry.register_hash(name_hash, kernel_ep);
-                                let _ = exo_ipc_router::router::add_route(
-                                    kernel_ep,
-                                    10,
-                                    kernel_ep,
-                                    1,
-                                    exo_ipc_router::router::RoutePolicy::Direct,
-                                );
-                            } else {
-                                debug_write(b"ipc_router: register rejected (unknown to kernel)\n");
-                            }
-                        }
-                    }
-                }
-            }
-            IPC_MSG_ROUTE => {
-                // payload[0..4] = dest_endpoint, payload[4..] = data
-                // FIX-01: reject any unauthenticated caller (sender_pid == 0)
-                // and unconditionally overwrite inner[0..4] with msg.sender_pid.
-                if payload_len >= 4 && msg.sender_pid != 0 {
-                    let Some(dest) = read_payload_u32(&msg, 0, payload_len) else {
-                        continue;
-                    };
-                    let route_payload_len = payload_len - 4;
-                    // Check via security_gate (IPC-04 + ExoCordon + violation auditing).
-                    let sg_verdict = security_gate::check_message(
-                        msg.sender_pid,
-                        dest,
-                        msg.msg_type,
-                        route_payload_len,
-                    );
-                    if sg_verdict != security_gate::SecurityVerdict::Allow {
-                        // FIX-AUDIT-IPC (exoos_ipc_incoherences.md §7): notify
-                        // exo_shield of the violation (non-blocking EVENT_REPORT).
-                        // check_message() has already recorded it locally.
-                        let reason = match sg_verdict {
-                            security_gate::SecurityVerdict::DenyPayloadTooLarge => {
-                                security_gate::DenyReason::PayloadTooLarge
-                            }
-                            security_gate::SecurityVerdict::DenyQuotaExhausted => {
-                                security_gate::DenyReason::QuotaExhausted
-                            }
-                            security_gate::SecurityVerdict::DenyUnknownService => {
-                                security_gate::DenyReason::UnknownService
-                            }
-                            _ => security_gate::DenyReason::UnauthorizedPath,
-                        };
-                        security_gate::audit_log_violation(
-                            msg.sender_pid,
-                            dest,
-                            sg_verdict,
-                            reason,
-                        );
-                        continue;
-                    }
-                    let mut fwd_buf = [0u8; IPC_PAYLOAD_SIZE];
-                    let inner_slice = unsafe {
-                        core::slice::from_raw_parts(payload_ptr(&msg, 4), route_payload_len)
-                    };
-                    let Some(fwd_len) = exo_ipc_router::router::stamp_routed_payload(
-                        msg.sender_pid,
-                        inner_slice,
-                        &mut fwd_buf,
-                    ) else {
-                        continue;
-                    };
-                    // Resolve the configured next-hop (fall back to dest for direct routes).
-                    let target_ep = exo_ipc_router::router::resolve_route(dest)
-                        .map(|(hop, _)| hop)
-                        .unwrap_or(dest);
-                    // Forward via SYS_IPC_SEND to the destination endpoint with a safety timeout.
-                    let _ = unsafe {
-                        syscall::syscall6(
-                            syscall::SYS_IPC_SEND,
-                            target_ep as u64,
-                            fwd_buf.as_ptr() as u64,
-                            fwd_len as u64,
-                            syscall::IPC_FLAG_TIMEOUT | 10,
-                            0,
-                            0,
-                        )
-                    };
-                }
-            }
-            IPC_MSG_HEARTBEAT => {
-                // Reply with our own PID to confirm the router is alive.
-                // FIX-01: validate that reply_endpoint actually belongs to msg.sender_pid
-                // (prevents using ipc_router as a reflector toward a third-party endpoint).
-                if msg.sender_pid == 0 {
-                    continue;
-                }
-                let our_pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
-                let pid_bytes = (our_pid as u32).to_le_bytes();
-                let requested_reply =
-                    read_payload_u64(&msg, 0, payload_len).unwrap_or(msg.sender_pid as u64);
-                let reply_packed_pid = (requested_reply >> 32) as u32;
-                let reply_endpoint = if requested_reply == msg.sender_pid as u64
-                    || reply_packed_pid == msg.sender_pid
-                {
-                    requested_reply
-                } else {
-                    continue;
-                };
-                let _ = unsafe {
-                    syscall::syscall6(
-                        syscall::SYS_IPC_SEND,
-                        reply_endpoint,
-                        pid_bytes.as_ptr() as u64,
-                        4,
-                        syscall::IPC_FLAG_TIMEOUT | 10,
-                        0,
-                        0,
-                    )
-                };
-            }
-            _ => {} // unknown message — ignore
+            IPC_MSG_REGISTER => handle_register(&mut registry, msg.sender_pid, payload),
+            IPC_MSG_ROUTE => handle_route(msg.sender_pid, payload),
+            IPC_MSG_HEARTBEAT => handle_heartbeat(&registry, msg.sender_pid, payload),
+            IPC_MSG_LOOKUP => handle_lookup(&registry, msg.sender_pid, payload),
+            IPC_MSG_UNREGISTER => handle_unregister(&mut registry, msg.sender_pid, payload),
+            IPC_MSG_STATS => handle_stats(&registry, msg.sender_pid, payload),
+            IPC_MSG_QUARANTINE_RELEASE => handle_quarantine_release(msg.sender_pid, payload),
+            _ => {}
         }
     }
 
-    // Should never be reached — safety infinite loop.
+    // SAFETY: `SYS_EXIT` terminates the current process and takes no pointer arguments.
     unsafe {
         let _ = syscall::syscall1(syscall::SYS_EXIT, 1);
     }
