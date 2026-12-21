@@ -26,6 +26,27 @@ const OBJECT_INDEX_FREE_ENTRY_SIZE: usize = 16;
 static CATALOG_LOADED: AtomicBool = AtomicBool::new(false);
 static CATALOG_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// Serializes on-disk catalog persistence (including reserved-zone zero-fill phases)
+/// so concurrent writers cannot overwrite a newer catalog with a stale snapshot.
+///
+/// Why a `SpinLock<()>` (and not an `AtomicBool` yield loop) is safe here:
+/// - The holder never loses the CPU while holding the lock: `SpinLock::lock` takes a
+///   `PreemptGuard`, so `maybe_yield_io()` does not yield and the timer IRQ only sets
+///   `NEED_RESCHED` (rescheduling occurs only upon returning to Ring 3). By contrast,
+///   an `AtomicBool` spin-wait would deadlock if a kthread yielded while holding the
+///   flag and an `IF = 0` syscall on the same CPU spun waiting for it.
+/// - All three block storage backends use synchronous polling I/O and never sleep
+///   (VirtIO PIO via `LegacyPciTransport`, Ramdisk `copy_nonoverlapping`, ATA PIO
+///   polling with bounded timeout).
+/// - Precedent: `delete_blob` already holds `OBJECT_LIFECYCLE_LOCK` (a `SpinLock`)
+///   for the full duration of catalog persistence.
+///
+/// Lock order: `OBJECT_LIFECYCLE_LOCK` -> `PERSIST_LOCK` -> `OBJECT_STORE.inner`.
+/// Never call catalog persistence while holding `OBJECT_STORE.inner`.
+/// `PERSIST_LOCK` is non-reentrant: `resume_pending_zeros` must not hold it when
+/// invoking catalog persistence.
+static PERSIST_LOCK: SpinLock<()> = SpinLock::new(());
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistedBlobMapping {
     pub base_lba: u64,
@@ -742,6 +763,7 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
     {
         return Err(ExofsError::InvalidState);
     }
+    let _persist_guard = PERSIST_LOCK.lock();
     let (mappings, free_extents, next_lba, pending_zeros) =
         OBJECT_STORE.snapshot_catalog_and_pending_zeros()?;
     virtio_adapter::with_global_disk(|device| {
