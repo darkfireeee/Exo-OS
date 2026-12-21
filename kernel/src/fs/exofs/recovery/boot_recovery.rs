@@ -195,6 +195,10 @@ pub fn boot_recovery_sequence() -> ExofsResult<()> {
         crate::fs::exofs::platform::boot_trace_pair(b'#', b'C');
         return Err(e);
     }
+    if let Err(e) = object_store::resume_pending_zeros() {
+        crate::fs::exofs::platform::boot_trace_pair(b'#', b'C');
+        return Err(e);
+    }
     restore_epoch_at_boot()?;
     Ok(())
 }

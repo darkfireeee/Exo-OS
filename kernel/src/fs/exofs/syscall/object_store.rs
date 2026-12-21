@@ -22,6 +22,22 @@ const OBJECT_INDEX_VERSION: u16 = 1;
 const OBJECT_INDEX_HEADER_SIZE: usize = 32;
 const OBJECT_INDEX_ENTRY_SIZE: usize = 64;
 const OBJECT_INDEX_FREE_ENTRY_SIZE: usize = 16;
+const ZERO_PENDING_PREFIX: [u8; 24] = [0xFF; 24];
+
+pub(crate) fn is_zero_pending_marker(blob_id: &BlobId) -> bool {
+    blob_id.as_bytes()[..24] == ZERO_PENDING_PREFIX
+}
+
+pub(crate) fn zero_pending_marker_for_lba(start_lba: u64) -> BlobId {
+    let mut bytes = [0xFF; 32];
+    bytes[24..32].copy_from_slice(&start_lba.to_le_bytes());
+    BlobId(bytes)
+}
+
+fn zero_pending_lba_from_marker(blob_id: &BlobId) -> u64 {
+    let b = blob_id.as_bytes();
+    u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]])
+}
 
 static CATALOG_LOADED: AtomicBool = AtomicBool::new(false);
 static CATALOG_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
@@ -336,6 +352,7 @@ impl ObjectStore {
 
     fn snapshot_catalog_and_pending_zeros(
         &self,
+        block_size: u32,
     ) -> ExofsResult<(
         Vec<(BlobId, PersistedBlobMapping)>,
         Vec<FreeExtent>,
@@ -343,9 +360,14 @@ impl ObjectStore {
         Vec<(u64, u64)>,
     )> {
         let inner = self.inner.lock();
+        let total_mappings = inner
+            .map
+            .len()
+            .checked_add(inner.pending_zero_ranges.len())
+            .ok_or(ExofsError::OffsetOverflow)?;
         let mut mappings = Vec::new();
         mappings
-            .try_reserve(inner.map.len())
+            .try_reserve(total_mappings)
             .map_err(|_| ExofsError::NoMemory)?;
         for (blob_id, mapping) in inner.map.iter() {
             mappings.push((*blob_id, *mapping));
@@ -365,7 +387,17 @@ impl ObjectStore {
             .map_err(|_| ExofsError::NoMemory)?;
         let mut k = 0usize;
         while k < inner.pending_zero_ranges.len() {
-            pending_zeros.push(inner.pending_zero_ranges[k]);
+            let (base, count) = inner.pending_zero_ranges[k];
+            pending_zeros.push((base, count));
+            mappings.push((
+                zero_pending_marker_for_lba(base),
+                PersistedBlobMapping {
+                    base_lba: base,
+                    allocated_blocks: count,
+                    size_bytes: 0,
+                    block_size,
+                },
+            ));
             k = k.wrapping_add(1);
         }
         Ok((mappings, free_extents, inner.next_lba, pending_zeros))
@@ -750,10 +782,40 @@ pub(crate) fn maybe_yield_io() {
     crate::scheduler::core::switch::maybe_yield_kthread();
 }
 
+fn write_catalog_blocks(
+    device: &dyn crate::fs::exofs::recovery::boot_recovery::BlockDevice,
+    buf: &[u8],
+    block_size: usize,
+) -> ExofsResult<()> {
+    let mut lba = OBJECT_INDEX_LBA;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        device.write_block(lba, &buf[pos..pos + block_size])?;
+        lba = lba.saturating_add(1);
+        pos = pos.saturating_add(block_size);
+        maybe_yield_io();
+    }
+    Ok(())
+}
+
 pub fn persist_catalog_to_global_disk() -> ExofsResult<bool> {
     persist_catalog_to_global_disk_with_sync(true)
 }
 
+/// Persists the in-memory object catalog to the global disk.
+///
+/// When `pending_zero_ranges` is non-empty, runs a crash-safe 3-phase protocol
+/// under `PERSIST_LOCK`:
+/// 0. Initial flush of prior data writes (so relocated data blocks are durable).
+/// A. Write catalog containing zero-pending markers for all pending ranges, flush.
+/// B. Zero-fill the reserved-zone blocks covered by the snapshot, flush.
+/// C. Clear the processed ranges, re-snapshot (preserving markers for any ranges
+///    added concurrently), write the updated catalog, flush.
+///
+/// Known pre-existing limitation (out of scope): `reserve_for_write` publishes a
+/// relocated blob's new LBA range before its data blocks are written. If another
+/// thread persists the catalog during that window and a power loss follows, the
+/// file being rewritten can be lost.
 pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResult<bool> {
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
@@ -764,51 +826,179 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
         return Err(ExofsError::InvalidState);
     }
     let _persist_guard = PERSIST_LOCK.lock();
-    let (mappings, free_extents, next_lba, pending_zeros) =
-        OBJECT_STORE.snapshot_catalog_and_pending_zeros()?;
+    virtio_adapter::with_global_disk(|device| {
+        let block_size_u32 = device.block_size();
+        let block_size = block_size_u32 as usize;
+        if block_size == 0 {
+            return Err(ExofsError::InvalidSize);
+        }
+        let (mappings, free_extents, next_lba, pending_zeros) =
+            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32)?;
+        if pending_zeros.is_empty() {
+            let buf = serialize_catalog(&mappings, &free_extents, next_lba, block_size)?;
+            write_catalog_blocks(device, &buf, block_size)?;
+            if sync {
+                device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+            }
+            return Ok(true);
+        }
+
+        // Step 0: Flush prior data writes so relocated data blocks are durable
+        // before Phase A commits the new catalog + zero-pending markers.
+        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+
+        // Phase A: Persist the catalog with zero-pending markers, then flush.
+        let phase_a_buf = serialize_catalog(&mappings, &free_extents, next_lba, block_size)?;
+        write_catalog_blocks(device, &phase_a_buf, block_size)?;
+        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+
+        // Phase B: Zero-fill the reserved-zone blocks covered by this snapshot,
+        // then flush.
+        let mut zeroes = Vec::new();
+        zeroes
+            .try_reserve_exact(block_size)
+            .map_err(|_| ExofsError::NoMemory)?;
+        zeroes.resize(block_size, 0);
+        let total_blocks = device.total_blocks();
+        let mut idx = 0usize;
+        while idx < pending_zeros.len() {
+            let (base, count) = pending_zeros[idx];
+            let mut i = 0u64;
+            while i < count {
+                let target_lba = base.checked_add(i).ok_or(ExofsError::OffsetOverflow)?;
+                if target_lba < total_blocks {
+                    device.write_block(target_lba, &zeroes)?;
+                    maybe_yield_io();
+                }
+                i = i.wrapping_add(1);
+            }
+            idx = idx.wrapping_add(1);
+        }
+        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+
+        // Phase C: Clear processed pending ranges, take a fresh snapshot (carrying
+        // markers for any ranges added concurrently), write catalog, then flush.
+        OBJECT_STORE.clear_pending_zero_ranges(&pending_zeros);
+        let (phase_c_mappings, phase_c_free, phase_c_next, _) =
+            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32)?;
+        let phase_c_buf =
+            serialize_catalog(&phase_c_mappings, &phase_c_free, phase_c_next, block_size)?;
+        write_catalog_blocks(device, &phase_c_buf, block_size)?;
+        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+
+        Ok(true)
+    })
+}
+
+/// Completes any reserved-zone zero-fills left unfinished by a crash between
+/// Phase A and Phase C of catalog persistence.
+///
+/// Called by `boot_recovery_sequence` after `load_catalog_from_global_disk` and
+/// before `restore_epoch_at_boot`. On any validation or I/O failure, sets
+/// `CATALOG_LOAD_FAILED` so no subsequent write can reach the disk.
+pub(crate) fn resume_pending_zeros() -> ExofsResult<()> {
+    match resume_pending_zeros_inner() {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            CATALOG_LOAD_FAILED.store(true, Ordering::Release);
+            Err(e)
+        }
+    }
+}
+
+fn resume_pending_zeros_inner() -> ExofsResult<()> {
+    if !virtio_adapter::has_global_disk() {
+        return Ok(());
+    }
+
+    let markers: Vec<(BlobId, PersistedBlobMapping)> = {
+        let inner = OBJECT_STORE.inner.lock();
+        let mut count = 0usize;
+        for blob_id in inner.map.keys() {
+            if is_zero_pending_marker(blob_id) {
+                count = count.saturating_add(1);
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let mut out = Vec::new();
+        out.try_reserve(count).map_err(|_| ExofsError::NoMemory)?;
+        for (blob_id, mapping) in inner.map.iter() {
+            if is_zero_pending_marker(blob_id) {
+                out.push((*blob_id, *mapping));
+            }
+        }
+        out
+    };
+
     virtio_adapter::with_global_disk(|device| {
         let block_size = device.block_size() as usize;
         if block_size == 0 {
             return Err(ExofsError::InvalidSize);
         }
-        if !pending_zeros.is_empty() {
-            let mut zeroes = Vec::new();
-            zeroes
-                .try_reserve_exact(block_size)
-                .map_err(|_| ExofsError::NoMemory)?;
-            zeroes.resize(block_size, 0);
-            let total_blocks = device.total_blocks();
-            let mut idx = 0usize;
-            while idx < pending_zeros.len() {
-                let (base, count) = pending_zeros[idx];
-                let mut i = 0u64;
-                while i < count {
-                    let target_lba = base.checked_add(i).ok_or(ExofsError::OffsetOverflow)?;
-                    if target_lba < total_blocks {
-                        device.write_block(target_lba, &zeroes)?;
-                        maybe_yield_io();
-                    }
-                    i = i.wrapping_add(1);
-                }
-                idx = idx.wrapping_add(1);
+        let total_blocks = device.total_blocks();
+        let disk_size = total_blocks.saturating_mul(block_size as u64);
+        let heap_end = layout::heap_end_lba(disk_size, block_size as u64)
+            .ok_or(ExofsError::CorruptedStructure)?;
+
+        // Validate ALL markers before writing the first zero.
+        let mut i = 0usize;
+        while i < markers.len() {
+            let (blob_id, mapping) = markers[i];
+            if mapping.allocated_blocks == 0 {
+                return Err(ExofsError::CorruptedStructure);
             }
-            device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
-            OBJECT_STORE.clear_pending_zero_ranges(&pending_zeros);
+            let encoded_lba = zero_pending_lba_from_marker(&blob_id);
+            if mapping.base_lba != encoded_lba {
+                return Err(ExofsError::CorruptedStructure);
+            }
+            let end_lba = mapping
+                .base_lba
+                .checked_add(mapping.allocated_blocks)
+                .ok_or(ExofsError::CorruptedStructure)?;
+            if mapping.base_lba < heap_end || end_lba > total_blocks {
+                return Err(ExofsError::CorruptedStructure);
+            }
+            i = i.wrapping_add(1);
         }
-        let buf = serialize_catalog(&mappings, &free_extents, next_lba, block_size)?;
-        let mut lba = OBJECT_INDEX_LBA;
-        let mut pos = 0usize;
-        while pos < buf.len() {
-            device.write_block(lba, &buf[pos..pos + block_size])?;
-            lba = lba.saturating_add(1);
-            pos = pos.saturating_add(block_size);
-            maybe_yield_io();
+
+        let mut zeroes = Vec::new();
+        zeroes
+            .try_reserve_exact(block_size)
+            .map_err(|_| ExofsError::NoMemory)?;
+        zeroes.resize(block_size, 0);
+
+        let mut j = 0usize;
+        while j < markers.len() {
+            let (_, mapping) = markers[j];
+            let mut blk = 0u64;
+            while blk < mapping.allocated_blocks {
+                let target_lba = mapping
+                    .base_lba
+                    .checked_add(blk)
+                    .ok_or(ExofsError::OffsetOverflow)?;
+                device.write_block(target_lba, &zeroes)?;
+                maybe_yield_io();
+                blk = blk.wrapping_add(1);
+            }
+            j = j.wrapping_add(1);
         }
-        if sync {
-            device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+        Ok(())
+    })?;
+
+    {
+        let mut inner = OBJECT_STORE.inner.lock();
+        let mut i = 0usize;
+        while i < markers.len() {
+            inner.map.remove(&markers[i].0);
+            i = i.wrapping_add(1);
         }
-        Ok(true)
-    })
+    }
+
+    let _ = persist_catalog_to_global_disk()?;
+    Ok(())
 }
 
 pub fn load_catalog_from_global_disk() -> ExofsResult<bool> {
