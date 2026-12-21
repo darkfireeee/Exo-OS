@@ -358,7 +358,7 @@ fn build_epoch_root(
         let blob_id = BlobId(entries[i].blob_id);
         let object_id = object_id_from_blob_id(&blob_id);
         let disk_offset =
-            super::object_store::mapping_disk_offset(&blob_id).unwrap_or(DiskOffset::ZERO);
+            super::object_store::mapping_disk_offset(&blob_id)?.unwrap_or(DiskOffset::ZERO);
         root.add_modified(object_id, disk_offset, EpochRootEntry::FLAG_MODIFIED)?;
         i = i.wrapping_add(1);
     }
@@ -379,7 +379,7 @@ fn save_epoch_root_blob(epoch_id: u64, root: &EpochRootInMemory) -> ExofsResult<
         true,
     )?;
 
-    if let Some(base) = super::object_store::mapping_disk_offset(&root_blob) {
+    if let Some(base) = super::object_store::mapping_disk_offset(&root_blob)? {
         let mut offsets = Vec::new();
         offsets
             .try_reserve(pages.len())
@@ -624,7 +624,7 @@ fn commit_durable_epoch_if_disk(
     let root = build_epoch_root(epoch_to_commit, entries)?;
     let root_blob = save_epoch_root_blob(epoch_to_commit, &root)?;
     let root_disk_offset =
-        super::object_store::mapping_disk_offset(&root_blob).unwrap_or(DiskOffset::ZERO);
+        super::object_store::mapping_disk_offset(&root_blob)?.unwrap_or(DiskOffset::ZERO);
     let (prev_slot, slot_offset) = next_epoch_slot()?;
     let evicted_epoch_id = match read_single_epoch_slot(slot_offset) {
         SlotReadOutcome::Valid { epoch_id, .. } => Some(epoch_id),

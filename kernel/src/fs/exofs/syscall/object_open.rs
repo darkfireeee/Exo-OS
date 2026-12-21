@@ -82,12 +82,10 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
 
     let persisted_size = if args.size_hint != 0 {
         args.size_hint
+    } else if let Some(len) = BLOB_CACHE.len(&blob_id) {
+        len as u64
     } else {
-        BLOB_CACHE
-            .len(&blob_id)
-            .map(|len| len as u64)
-            .or_else(|| object_store::persisted_size(&blob_id))
-            .unwrap_or(0)
+        object_store::persisted_size(&blob_id)?.unwrap_or(0)
     };
 
     // Open via the fd table.

@@ -528,22 +528,24 @@ fn blocks_for(size_bytes: u64, block_size: u64) -> ExofsResult<u64> {
         .ok_or(ExofsError::OffsetOverflow)
 }
 
-pub fn persisted_size(blob_id: &BlobId) -> Option<u64> {
-    let _ = ensure_catalog_loaded();
-    OBJECT_STORE.persisted_size(blob_id)
+pub fn persisted_size(blob_id: &BlobId) -> ExofsResult<Option<u64>> {
+    ensure_catalog_loaded()?;
+    Ok(OBJECT_STORE.persisted_size(blob_id))
 }
 
-pub fn lookup_mapping(blob_id: &BlobId) -> Option<PersistedBlobMapping> {
-    let _ = ensure_catalog_loaded();
-    OBJECT_STORE.lookup(blob_id)
+pub fn lookup_mapping(blob_id: &BlobId) -> ExofsResult<Option<PersistedBlobMapping>> {
+    ensure_catalog_loaded()?;
+    Ok(OBJECT_STORE.lookup(blob_id))
 }
 
-pub fn mapping_disk_offset(blob_id: &BlobId) -> Option<crate::fs::exofs::core::DiskOffset> {
-    lookup_mapping(blob_id).map(|mapping| {
+pub fn mapping_disk_offset(
+    blob_id: &BlobId,
+) -> ExofsResult<Option<crate::fs::exofs::core::DiskOffset>> {
+    Ok(lookup_mapping(blob_id)?.map(|mapping| {
         crate::fs::exofs::core::DiskOffset(
             mapping.base_lba.saturating_mul(mapping.block_size as u64),
         )
-    })
+    }))
 }
 
 fn ensure_catalog_loaded() -> ExofsResult<()> {
@@ -1082,10 +1084,10 @@ mod tests {
         let first = BlobId([0x21; 32]);
         let second = BlobId([0x22; 32]);
         persist_blob_data_if_disk(first, b"first payload", true).test_unwrap();
-        let first_mapping = lookup_mapping(&first).test_unwrap();
+        let first_mapping = lookup_mapping(&first).test_unwrap().test_unwrap();
         free_blob_mapping(&first).test_unwrap();
         persist_blob_data_if_disk(second, b"second", true).test_unwrap();
-        let second_mapping = lookup_mapping(&second).test_unwrap();
+        let second_mapping = lookup_mapping(&second).test_unwrap().test_unwrap();
 
         assert_eq!(first_mapping.base_lba, second_mapping.base_lba);
 

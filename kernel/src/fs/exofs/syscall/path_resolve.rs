@@ -183,7 +183,7 @@ pub(crate) fn resolve_path_to_blob(
     let object_id = object_id_from_blob_id(&blob_id);
     let bid_bytes = blob_id.as_bytes();
     let cached_len = BLOB_CACHE.len(&blob_id).map(|len| len as u64);
-    let persisted_len = super::object_store::persisted_size(&blob_id);
+    let persisted_len = super::object_store::persisted_size(&blob_id)?;
     let entry = super::object_fd::OBJECT_TABLE.entry_for_blob(&blob_id);
     let exists = cached_len.is_some() || persisted_len.is_some() || entry.is_some();
     if !exists && flags & resolve_flags::CREATE_IF_ABSENT == 0 {

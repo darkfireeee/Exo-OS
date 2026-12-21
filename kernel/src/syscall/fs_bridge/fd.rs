@@ -143,7 +143,7 @@ pub fn fd_readiness_mask(fd: u32, pid: u32) -> Result<u32, FsBridgeError> {
 
     if is_pseudo_blob(&entry.blob_id, PSEUDO_PIPE_TAG) {
         let mut mask = 0u32;
-        let len = blob_len(&entry.blob_id);
+        let len = blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)?;
         let open_cnt = OBJECT_TABLE.open_count_for(&entry.blob_id);
         let read_cnt = OBJECT_TABLE.readable_count_for(&entry.blob_id);
         let no_writers = open_cnt <= read_cnt;

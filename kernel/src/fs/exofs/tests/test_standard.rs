@@ -591,7 +591,7 @@ fn object_stat_reflects_write_size() {
     let data = payload(0x60, 333);
     write_at(fd, &data, 0);
     let entry = ok(OBJECT_TABLE.get(fd));
-    let sz = object_size(&entry.blob_id);
+    let sz = ok(object_size(&entry.blob_id));
     assert_eq!(sz, 333, "stat.size doit refléter les octets écrits");
     close_fd(fd);
     reset_state();

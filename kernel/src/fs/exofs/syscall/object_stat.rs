@@ -290,12 +290,11 @@ pub fn sys_exofs_object_stat(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns the logical size of an object (0 if absent).
-pub fn object_size(blob_id: &BlobId) -> u64 {
-    BLOB_CACHE
-        .len(blob_id)
-        .map(|len| len as u64)
-        .or_else(|| object_store::persisted_size(blob_id))
-        .unwrap_or(0)
+pub fn object_size(blob_id: &BlobId) -> ExofsResult<u64> {
+    if let Some(len) = BLOB_CACHE.len(blob_id) {
+        return Ok(len as u64);
+    }
+    Ok(object_store::persisted_size(blob_id)?.unwrap_or(0))
 }
 
 /// Returns the simulated last modification time (provided epoch_id, 0 otherwise).
@@ -394,7 +393,7 @@ mod tests {
     #[test]
     fn test_object_size() {
         let id = insert(b"/objsize", b"12345678");
-        assert_eq!(object_size(&id), 8);
+        assert_eq!(object_size(&id).test_unwrap(), 8);
     }
 
     #[test]

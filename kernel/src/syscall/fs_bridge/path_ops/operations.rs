@@ -230,7 +230,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         }
     }
 
-    let size = blob_len(&blob_id) as u64;
+    let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
     let fd = OBJECT_TABLE
         .open(blob_id, fd_flags, size, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
@@ -257,7 +257,7 @@ pub fn fs_stat(path: &[u8], stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeErro
     }
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
-    let size = blob_len(&blob_id) as u64;
+    let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
     let is_dir = kind == PATH_INDEX_KIND_DIR;
     let stat = linux_stat_for_blob_meta(blob_id, size, pid, kind, is_dir);
     write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
@@ -277,7 +277,7 @@ pub fn fs_lstat(path: &[u8], stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeErr
     let (blob_id, kind) = path_entry(&normalized_path)?;
     let stat = linux_stat_for_blob_meta(
         blob_id,
-        blob_len(&blob_id) as u64,
+        blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
         pid,
         kind,
         kind == PATH_INDEX_KIND_DIR,
@@ -310,7 +310,7 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     };
     let stat = linux_stat_for_blob_meta(
         entry.blob_id,
-        blob_len(&entry.blob_id) as u64,
+        blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
         owner_uid,
         kind,
         is_dir,

@@ -228,7 +228,9 @@ fn fill_disk_to_nospace(
         let payload = alloc::vec![(tag as u8).wrapping_mul(17).wrapping_add(1); big_len];
         match object_store::persist_blob_data_if_disk(id, &payload, false) {
             Ok(true) => {
-                let mapping = object_store::lookup_mapping(&id).expect("mapping missing after write");
+                let mapping = object_store::lookup_mapping(&id)
+                    .expect("lookup failed")
+                    .expect("mapping missing after write");
                 written.push((id, mapping, payload));
                 tag += 1;
             }
@@ -244,7 +246,9 @@ fn fill_disk_to_nospace(
         payload[..8].copy_from_slice(&tag.to_le_bytes());
         match object_store::persist_blob_data_if_disk(id, &payload, false) {
             Ok(true) => {
-                let mapping = object_store::lookup_mapping(&id).expect("mapping missing after write");
+                let mapping = object_store::lookup_mapping(&id)
+                    .expect("lookup failed")
+                    .expect("mapping missing after write");
                 written.push((id, mapping, payload));
                 tag += 1;
             }
@@ -293,7 +297,9 @@ fn heap_bound_fill_to_nospace_4k() {
         object_store::persist_blob_data_if_disk(overflow_id, &one_block, false),
         Err(ExofsError::NoSpace)
     );
-    assert!(object_store::lookup_mapping(&overflow_id).is_none());
+    assert!(object_store::lookup_mapping(&overflow_id)
+        .expect("lookup failed")
+        .is_none());
 
     // Disk too small to contain slot C (< 8 KiB) must return NoSpace without panic.
     let _tiny = setup_disk(BLOCK_SIZE_4K, 1);
@@ -518,7 +524,9 @@ fn heap_bound_free_extent_overflow() {
     let two_blocks = alloc::vec![0xBBu8; 2 * BLOCK_SIZE_4K as usize];
     assert!(object_store::persist_blob_data_if_disk(two_id, &two_blocks, true)
         .expect("2-block allocation in clamped extent must succeed"));
-    let mapping = object_store::lookup_mapping(&two_id).expect("mapping present");
+    let mapping = object_store::lookup_mapping(&two_id)
+        .expect("lookup failed")
+        .expect("mapping present");
     assert_eq!(mapping.base_lba, 4092);
     assert_eq!(mapping.allocated_blocks, 2);
 
@@ -596,7 +604,10 @@ fn heap_bound_legacy_blob_in_reserved_zone() {
         Err(ExofsError::NoSpace)
     );
     assert_eq!(
-        object_store::lookup_mapping(&legacy_id).expect("still mapped").base_lba,
+        object_store::lookup_mapping(&legacy_id)
+            .expect("lookup failed")
+            .expect("still mapped")
+            .base_lba,
         HEAP_END_LBA_4K
     );
     let still_intact = object_store::load_blob_data_if_available(&legacy_id)
@@ -609,7 +620,9 @@ fn heap_bound_legacy_blob_in_reserved_zone() {
     let relocated_data = alloc::vec![0x5Eu8; BLOCK_SIZE_4K as usize];
     assert!(object_store::persist_blob_data_if_disk(legacy_id, &relocated_data, true)
         .expect("rewrite legacy blob with space must succeed"));
-    let new_mapping = object_store::lookup_mapping(&legacy_id).expect("relocated mapping");
+    let new_mapping = object_store::lookup_mapping(&legacy_id)
+        .expect("lookup failed")
+        .expect("relocated mapping");
     assert!(
         new_mapping.base_lba + new_mapping.allocated_blocks <= HEAP_END_LBA_4K,
         "relocated blob still in reserved zone: {:?}",

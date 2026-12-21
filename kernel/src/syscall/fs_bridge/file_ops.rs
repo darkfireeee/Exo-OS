@@ -23,11 +23,11 @@ use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
 #[inline]
-pub fn blob_len(blob_id: &BlobId) -> usize {
-    BLOB_CACHE
-        .len(blob_id)
-        .or_else(|| object_store::persisted_size(blob_id).map(|len| len as usize))
-        .unwrap_or(0)
+pub fn blob_len(blob_id: &BlobId) -> crate::fs::exofs::core::ExofsResult<usize> {
+    if let Some(len) = BLOB_CACHE.len(blob_id) {
+        return Ok(len);
+    }
+    Ok(object_store::persisted_size(blob_id)?.map_or(0, |len| len as usize))
 }
 
 #[inline]
@@ -80,7 +80,7 @@ pub fn resize_regular_blob(blob_id: BlobId, length: u64) -> Result<(), FsBridgeE
     // structurally block shrinking a `memfd` that is currently `MAP_SHARED` by another
     // process (prevents SIGBUS DoS against `fb_server` / `exo_compositor`).
     if is_pseudo_blob(&blob_id, PSEUDO_MEMFD_TAG) {
-        let cur_len = blob_len(&blob_id) as u64;
+        let cur_len = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
         let seals = get_memfd_seals(&blob_id);
         if (seals & F_SEAL_WRITE) != 0 && length != cur_len {
             return Err(FsBridgeError::OpNotPermitted);
@@ -169,7 +169,7 @@ pub fn get_or_alloc_shared_blob_frame(
     Ok(frame)
 }
 
-pub fn sync_shared_frames_to_blob(blob_id: &BlobId) {
+pub fn sync_shared_frames_to_blob(blob_id: &BlobId) -> Result<(), FsBridgeError> {
     let pages: Vec<(u64, crate::memory::core::Frame)> = {
         let table = SHARED_BLOB_FRAMES.lock();
         table
@@ -179,9 +179,9 @@ pub fn sync_shared_frames_to_blob(blob_id: &BlobId) {
             .collect()
     };
     if pages.is_empty() {
-        return;
+        return Ok(());
     }
-    let current_len = blob_len(blob_id);
+    let current_len = blob_len(blob_id).map_err(exofs_to_bridge_error)?;
     for (page_idx, frame) in pages {
         let start = (page_idx as usize).saturating_mul(4096);
         let write_len = if current_len > start {
@@ -195,6 +195,7 @@ pub fn sync_shared_frames_to_blob(blob_id: &BlobId) {
         let slice = unsafe { core::slice::from_raw_parts(src, write_len) };
         let _ = BLOB_CACHE.write_at(*blob_id, start, slice);
     }
+    Ok(())
 }
 
 pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &[u8]) {
@@ -353,7 +354,7 @@ pub fn fs_mmap_file(
 
     // MAP_PRIVATE file-backed mapping: map anonymous pages temporarily writable, populate from file,
     // then apply strict requested protections (`PROT_NONE` / `PROT_READ` / `PROT_READ|PROT_EXEC`).
-    sync_shared_frames_to_blob(&entry.blob_id);
+    sync_shared_frames_to_blob(&entry.blob_id).map_err(|_| MmapError::AllocFailed)?;
     let _ = ensure_blob_exists(entry.blob_id);
     let temp_prot = prot | 0x2; // Ensure writable during initial file copy
     let va = do_mmap(addr, len, temp_prot & 0x3, flags | 0x20, -1, 0)?;
@@ -397,7 +398,7 @@ pub fn read_blob_at(
         return Err(FsBridgeError::Invalid);
     }
 
-    sync_shared_frames_to_blob(&blob_id);
+    sync_shared_frames_to_blob(&blob_id)?;
     let data = BLOB_CACHE
         .read_at(&blob_id, offset as usize, count)
         .map_err(exofs_to_bridge_error)?;
@@ -454,7 +455,7 @@ pub fn read_blob_bytes_at(
     if offset > usize::MAX as u64 {
         return Err(FsBridgeError::Invalid);
     }
-    sync_shared_frames_to_blob(&blob_id);
+    sync_shared_frames_to_blob(&blob_id)?;
     BLOB_CACHE
         .read_at(&blob_id, offset as usize, count)
         .map_err(exofs_to_bridge_error)
@@ -547,7 +548,7 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
         .map_err(errno_to_fs_error);
     }
 
-    sync_shared_frames_to_blob(&entry.blob_id);
+    sync_shared_frames_to_blob(&entry.blob_id)?;
     let start = entry.cursor as usize;
     let data = match BLOB_CACHE.read_at(&entry.blob_id, start, count) {
         Ok(data) => data,
@@ -630,7 +631,7 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
     let input = read_user_bytes(buf_ptr, count)?;
 
     let start = if entry.flags & open_flags::O_APPEND != 0 {
-        blob_len(&entry.blob_id)
+        blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)?
     } else {
         entry.cursor as usize
     };
@@ -767,7 +768,7 @@ pub fn fs_lseek(fd: u32, offset: i64, whence: u32, pid: u32) -> Result<i64, FsBr
     let base = match whence {
         SEEK_SET => 0i64,
         SEEK_CUR => entry.cursor as i64,
-        SEEK_END => blob_len(&entry.blob_id) as i64,
+        SEEK_END => blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as i64,
         _ => return Err(FsBridgeError::Invalid),
     };
     let new_pos = base.checked_add(offset).ok_or(FsBridgeError::Invalid)?;
@@ -920,7 +921,10 @@ pub fn fs_copy_file_range(
             .map_err(|_| FsBridgeError::Fault)?;
     }
     OBJECT_TABLE
-        .set_size(out_fd, blob_len(&out_entry.blob_id) as u64)
+        .set_size(
+            out_fd,
+            blob_len(&out_entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
+        )
         .map_err(exofs_to_bridge_error)?;
     Ok(written as i64)
 }
@@ -967,7 +971,10 @@ pub fn fs_sendfile(
         .set_cursor(out_fd, out_offset.saturating_add(written))
         .map_err(exofs_to_bridge_error)?;
     OBJECT_TABLE
-        .set_size(out_fd, blob_len(&out_entry.blob_id) as u64)
+        .set_size(
+            out_fd,
+            blob_len(&out_entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
+        )
         .map_err(exofs_to_bridge_error)?;
     Ok(written as i64)
 }
@@ -993,7 +1000,9 @@ pub fn fs_fallocate(
         return Err(FsBridgeError::PermDenied);
     }
     let end = offset.checked_add(len).ok_or(FsBridgeError::Invalid)?;
-    if mode & FALLOC_FL_KEEP_SIZE == 0 && end > blob_len(&entry.blob_id) as u64 {
+    if mode & FALLOC_FL_KEEP_SIZE == 0
+        && end > blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64
+    {
         resize_regular_blob(entry.blob_id, end)?;
         OBJECT_TABLE
             .set_size(obj_fd, end)
@@ -1167,7 +1176,7 @@ pub fn fs_ioctl(fd: u32, request: u64, arg: u64, pid: u32) -> Result<i64, FsBrid
                     .map(|(value, _)| if value == 0 { 0 } else { 8 })
                     .unwrap_or(0)
             } else if is_pseudo_blob(&entry.blob_id, PSEUDO_PIPE_TAG) {
-                blob_len(&entry.blob_id)
+                blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)?
             } else if is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG) {
                 if socket_is_dgram(entry.blob_id) {
                     dgram_next_packet_len(entry.blob_id)
@@ -1177,7 +1186,9 @@ pub fn fs_ioctl(fd: u32, request: u64, arg: u64, pid: u32) -> Result<i64, FsBrid
             } else if is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG) {
                 crate::syscall::net_bridge::net_available_bytes_for_blob(entry.blob_id)
             } else {
-                blob_len(&entry.blob_id).saturating_sub(entry.cursor as usize)
+                blob_len(&entry.blob_id)
+                    .map_err(exofs_to_bridge_error)?
+                    .saturating_sub(entry.cursor as usize)
             };
             write_user_typed(arg, available as i32).map_err(|_| FsBridgeError::Fault)?;
             Ok(0)

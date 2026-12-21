@@ -70,7 +70,7 @@ fn delete_blob(blob_id: BlobId, flags: u32) -> ExofsResult<DeleteResult> {
 
     // Check existence.
     let cached_size = BLOB_CACHE.len(&blob_id).map(|len| len as u64);
-    let persisted = object_store::lookup_mapping(&blob_id);
+    let persisted = object_store::lookup_mapping(&blob_id)?;
     let bytes_freed = match cached_size.or_else(|| persisted.map(|mapping| mapping.size_bytes)) {
         Some(size) => size,
         None => {
@@ -188,12 +188,11 @@ pub fn sys_exofs_object_delete(
 
 /// Returns the number of bytes freed when deleting a blob.
 /// Returns 0 if the blob does not exist.
-pub fn blob_size(blob_id: &BlobId) -> u64 {
-    BLOB_CACHE
-        .len(blob_id)
-        .map(|len| len as u64)
-        .or_else(|| object_store::persisted_size(blob_id))
-        .unwrap_or(0)
+pub fn blob_size(blob_id: &BlobId) -> ExofsResult<u64> {
+    if let Some(len) = BLOB_CACHE.len(blob_id) {
+        return Ok(len as u64);
+    }
+    Ok(object_store::persisted_size(blob_id)?.unwrap_or(0))
 }
 
 /// Silent deletion (idempotent): never returns an error.
@@ -205,9 +204,12 @@ pub fn silent_delete(blob_id: BlobId) {
     let _ = object_store::free_blob_mapping(&blob_id);
 }
 
-/// Returns `true` if the object exists in the cache.
-pub fn object_exists(blob_id: &BlobId) -> bool {
-    BLOB_CACHE.contains(blob_id) || object_store::lookup_mapping(blob_id).is_some()
+/// Returns `true` if the object exists in the cache or on disk.
+pub fn object_exists(blob_id: &BlobId) -> ExofsResult<bool> {
+    if BLOB_CACHE.contains(blob_id) {
+        return Ok(true);
+    }
+    Ok(object_store::lookup_mapping(blob_id)?.is_some())
 }
 
 /// Deletes a batch of BlobIds.
@@ -260,7 +262,7 @@ mod tests {
             Ok(_) => panic!("immutable delete unexpectedly succeeded"),
             Err(err) => assert_eq!(err, ExofsError::PermissionDenied),
         }
-        assert!(object_exists(&id));
+        assert!(object_exists(&id).test_unwrap());
     }
 
     #[test]
@@ -289,17 +291,17 @@ mod tests {
     #[test]
     fn test_object_exists_true() {
         let id = make_blob(b"/exists/check", b"y");
-        assert!(object_exists(&id));
+        assert!(object_exists(&id).test_unwrap());
         silent_delete(id);
-        assert!(!object_exists(&id));
+        assert!(!object_exists(&id).test_unwrap());
     }
 
     #[test]
     fn test_blob_size() {
         let id = make_blob(b"/size/check", b"hello world");
-        assert_eq!(blob_size(&id), 11);
+        assert_eq!(blob_size(&id).test_unwrap(), 11);
         silent_delete(id);
-        assert_eq!(blob_size(&id), 0);
+        assert_eq!(blob_size(&id).test_unwrap(), 0);
     }
 
     #[test]
@@ -505,6 +507,6 @@ mod advanced_tests {
         BLOB_CACHE.insert(id, hdr.to_vec()).test_unwrap();
         let freed = delete_directory(id, 0).test_unwrap();
         assert_eq!(freed, 8);
-        assert!(!object_exists(&id));
+        assert!(!object_exists(&id).test_unwrap());
     }
 }

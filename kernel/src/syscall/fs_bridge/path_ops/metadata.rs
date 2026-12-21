@@ -369,7 +369,7 @@ pub fn fs_statx(
             };
             let statx = linux_statx_for_blob_meta(
                 entry.blob_id,
-                blob_len(&entry.blob_id) as u64,
+                blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
                 pid,
                 kind,
                 is_dir,
@@ -381,7 +381,7 @@ pub fn fs_statx(
             let (blob_id, kind) = path_entry(&normalized_path)?;
             let statx = linux_statx_for_blob_meta(
                 blob_id,
-                blob_len(&blob_id) as u64,
+                blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
                 pid,
                 kind,
                 kind == PATH_INDEX_KIND_DIR,
@@ -403,7 +403,7 @@ pub fn fs_statx(
     let (blob_id, kind) = path_entry(&normalized_path)?;
     let statx = linux_statx_for_blob_meta(
         blob_id,
-        blob_len(&blob_id) as u64,
+        blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
         pid,
         kind,
         kind == PATH_INDEX_KIND_DIR,

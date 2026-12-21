@@ -83,7 +83,10 @@ pub fn fs_splice(
                 .map_err(|_| FsBridgeError::Fault)?;
         }
         OBJECT_TABLE
-            .set_size(out_fd, blob_len(&out_entry.blob_id) as u64)
+            .set_size(
+                out_fd,
+                blob_len(&out_entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
+            )
             .map_err(exofs_to_bridge_error)?;
         Ok(written as i64)
     }
