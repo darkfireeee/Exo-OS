@@ -1,0 +1,91 @@
+# Driver Framework
+
+Exo-OS implements the **GI-03 Driver Framework** with a strict split between Ring 0 resource arbitration (IOMMU, DMA, PCI claims, IRQ routing) and isolated Ring 1 hardware driver processes.
+
+---
+
+## Architecture Boundary
+
+| Layer | Location | Responsibility |
+| :--- | :--- | :--- |
+| **Layer 0 (IOMMU HW)** | `kernel/src/memory/dma/iommu/` | VT-d / AMD-Vi hardware registers, root/context tables, I/O page tables, and domain table storage. |
+| **Ring 0 GI-03** | `kernel/src/drivers/` | PID ↔ `IommuDomainId` ownership leases (`iommu/pid_domain_registry.rs`), lock-free fault queue (`iommu/fault_queue.rs`), `dma`, `device_claims`, `device_server_ipc`, `pci_cfg`, `pci_link`, `pci_topology`, and MSI lease tracking (`MAX_MSI_HANDLES = 256`). |
+| **Ring 0 IRQ Routing** | `kernel/src/arch/x86_64/irq/` | `pic`, `routing`, `types`, and `watchdog` implementing the v10 IRQ state machine. |
+| **Driver Trait Library** | `drivers/src/lib.rs` (`exo-os-drivers`) | Pure `#![no_std]` universal traits (`ExoDriver`, `BlockDevice`, `InputDevice`, `AudioDevice`, `NetDevice`) and safe MMIO/IRQ helpers (`MmioRegion`, `DeviceHandle`, `IrqHandle`). |
+| **Ring 1 Drivers** | `drivers/*`, `servers/virtio_drivers/` | Concrete device drivers communicating over IPC and driver syscalls (`530..=549`). |
+
+---
+
+## Driver Syscalls (`530..=549`)
+
+Verified against `libs/exo-abi/src/numbers.rs`:
+
+| Syscall | Number | Purpose |
+| :--- | :---: | :--- |
+| `SYS_IRQ_REGISTER` | `530` | Register a handler endpoint for an IRQ line/vector (`Option<PciBdf>` optional for non-PCI IRQs). |
+| `SYS_IRQ_ACK` | `531` | Acknowledge an IRQ delivery with `(reg_id, handler_gen, wave_gen, IrqAckResult)`. Must be called even for `NotMine`. |
+| `SYS_MMIO_MAP` | `532` | Map claimed device MMIO physical memory into the driver's virtual address space. |
+| `SYS_MMIO_UNMAP` | `533` | Unmap a previously mapped MMIO region. |
+| `SYS_DMA_ALLOC` | `534` | Allocate DMA-safe memory backed by an IOMMU-mapped `IoVirtAddr`. |
+| `SYS_DMA_FREE` | `535` | Free an allocated DMA region. |
+| `SYS_DMA_SYNC` | `536` | Synchronize cache coherency for a DMA region. |
+| `SYS_PCI_CFG_READ` | `537` | Read PCI configuration space (32-bit). |
+| `SYS_PCI_CFG_WRITE` | `538` | Write PCI configuration space (32-bit). |
+| `SYS_PCI_BUS_MASTER` | `539` | Enable or disable PCI Bus Mastering for the claimed device. |
+| `SYS_PCI_CLAIM` | `540` | Atomically claim a PCI device / hardware region (`SysDeviceAdmin`). Stores `Option<PciBdf>` for polling driver teardown. |
+| `SYS_DMA_MAP` | `541` | Map an existing virtual buffer into the caller's IOMMU domain, returning an `IoVirtAddr`. |
+| `SYS_DMA_UNMAP` | `542` | Unmap an `IoVirtAddr` from an IOMMU domain (verified against the caller's owned domain for `pid != 0`). |
+| `SYS_MSI_ALLOC` | `543` | Allocate MSI/MSI-X message handles. |
+| `SYS_MSI_CONFIG` | `544` | Configure an allocated MSI vector. |
+| `SYS_MSI_FREE` | `545` | Release an MSI lease handle. |
+| `SYS_PCI_SET_TOPOLOGY` | `546` | Record PCI parent/child bridge topology (`SysDeviceAdmin`) for link retraining on `do_exit()`. |
+| `SYS_PCI_FIND_DEVICE` | `547` | Discover a PCI device by Vendor/Device/Class. |
+| `SYS_IOPORT_READ` | `548` | Read from an authorized x86 I/O port. |
+| `SYS_IOPORT_WRITE` | `549` | Write to an authorized x86 I/O port. |
+
+> [!NOTE]
+> **Doc-vs-code note:** `docs/recast/ExoOS_Driver_Framework_v10.md` documents driver syscalls `530..=546`. The actual codebase extends this block with `SYS_PCI_FIND_DEVICE (547)`, `SYS_IOPORT_READ (548)`, and `SYS_IOPORT_WRITE (549)`.
+
+---
+
+## IRQ Routing Invariants (`kernel/src/arch/x86_64/irq/`)
+
+The Ring 0 IRQ subsystem enforces these v10 rules:
+
+- **Source kinds (`IrqSourceKind`)**:
+  - `IoApicLevel` — masks IOAPIC on dispatch, defers LAPIC EOI until the last handler ACKs (`pending_acks.store(n)`).
+  - `IoApicEdge`, `Msi`, `MsiX` — sends LAPIC EOI immediately, tracks cumulative `pending_acks` via CAS loop bounded by `MAX_PENDING_ACKS`.
+- **Always EOI on blacklisted IRQs**: If an IRQ has exceeded `MAX_OVERFLOWS`, `dispatch_irq()` still calls `lapic_send_eoi()` before returning so the LAPIC ISR bit cannot stay stuck.
+- **No yielding in ISR context**: Contention in `dispatch_irq()` spins up to `SPIN_THRESHOLD` and drops the wave instead of calling `yield_current_thread()`.
+- **Generation counters**: Both `handler_gen` (anti ghost-handler) and `wave_gen` (anti stale-ACK) protect `SYS_IRQ_ACK`.
+- **Re-registration hygiene**: When a restarted driver calls `SYS_IRQ_REGISTER` with `pending_acks == 0`, `overflow_count` and `handled_count` are reset and a blacklisted IOAPIC line can be unmasked.
+- **Teardown**: On process exit, the kernel releases MMIO (`release_all_mmio_for_pid`), DMA (`release_all_dma_for_pid`), MSI leases (`release_all_msi_for_pid`), IRQs (`revoke_all_irq`), and the PID's IOMMU domain (`release_domain_for_pid`).
+
+---
+
+## `exo-os-drivers` Traits (`drivers/src/lib.rs`)
+
+The shared driver crate provides `#![no_std]` traits for hardware drivers (with no floating-point or SIMD):
+
+- **`ExoDriver`**: `supported_ids()`, `probe(&DeviceInfo) -> ProbeResult`, `attach(DeviceHandle)`, `handle_irq(u8) -> IrqResult`, `detach()`, plus default `suspend()` / `resume()`.
+- **`BlockDevice`**: `read_blocks()`, `write_blocks()`, `block_count()`, `block_size()`, `flush()`.
+- **`InputDevice`**: `poll_event() -> Option<InputEvent>`, `set_led(LedFlags)`.
+- **`AudioDevice`**: `play_pcm(&[i16], rate, channels)`, `stop()`.
+- **`NetDevice`**: `send(&[u8])`, `recv(&mut [u8]) -> Result<usize, NetError>`, `mac_addr() -> [u8; 6]`.
+
+### Matching & Errors
+- `DeviceMatch`: `Exact { vendor, device }`, `ClassSub { class, sub }`, or `Class { class }`.
+- `DeviceClass`: `Storage`, `Network`, `Display`, `Input`, `Audio`, `Bridge`, `Serial`, `Other(u8)`.
+- `DriverError`: `DeviceNotFound`, `ClaimFailed`, `MmioMapFailed`, `IrqRegisterFailed`, `DmaAllocFailed`, `BusMasterFailed`, `TopologyFailed`, `HardwareTimeout`, `InvalidConfiguration`, `IoError`.
+
+---
+
+## Concrete Driver Crates in Root Workspace
+
+| Category | Workspace Crates |
+| :--- | :--- |
+| **Storage** | `drivers/storage/common_hal`, `drivers/storage/virtio_blk`, `drivers/storage/nvme`, `drivers/storage/ahci` |
+| **Network** | `drivers/network/common`, `drivers/network/loopback`, `drivers/network/e1000`, `drivers/network/virtio_net` |
+| **Input** | `drivers/input/ps2`, `drivers/input/usb_hid` |
+| **Display & GPU** | `drivers/display/vga`, `drivers/gpu/virtio_gpu`, `servers/virtio_drivers` |
+| **Audio & TTY** | `drivers/audio`, `drivers/tty` |

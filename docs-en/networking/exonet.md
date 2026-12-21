@@ -1,0 +1,188 @@
+# ExoNet V5: Network Stack, Authority Model, and `NetGrant` ABI
+
+Exo-OS uses a **single network stack** built around `smoltcp` in `servers/network_server/`, hardened incrementally with the **ExoNet V5** architecture. Rather than rewriting the BSD socket ABI or maintaining two competing IP stacks, V5 preserves the existing socket surface (`net_bridge`), control IPC, and `smoltcp` transport while replacing the trust and DMA boundaries that made V4 unsafe (`BYPASS_IOMMU`, Engine-owned DMA pools, and raw IOVAs over IPC).
+
+> **Source-of-truth note:** This document distinguishes between **what is currently implemented in the repository** (verified against `servers/network_server/` and `drivers/network/`) and **what is specified in the V5 design/migration plan** (`docs/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`).
+
+---
+
+## 1. Architecture Overview
+
+```text
+Applications (Ring 3 / std::net / POSIX sockets)
+  socket / connect / send / recv / bind / listen / accept
+                         │
+Ring 0                   ▼
+┌──────────────────────────────────────────────────────────┐
+│ net_bridge (kernel/src/syscall/net_bridge.rs)            │
+│   Pointer/FD validation, caller identity, NetGrant       │
+└──────────────────────────────────────────────────────────┘
+                         │ Authenticated control IPC (no raw IOVAs)
+Ring 1                   ▼
+┌───────────────────────────┐   ┌──────────────────────────┐
+│ Engine (network_server)   │   │ Arbiter (target V5)      │
+│   smoltcp, SocketTable,   │   │   net_policy_server      │
+│   DHCP, ICMP, routing     │   │   Pacts, leases, revoke  │
+└─────────────┬─────────────┘   └──────────────────────────┘
+              │ NetGrantDesc / SPSC ring (and target DmaLease)
+              ▼
+┌───────────────────────────┐
+│ Portal (network drivers)  │
+│   virtio_net / e1000 /    │
+│   loopback                │
+│   NIC, IRQ, IOMMU, DMA    │
+└─────────────┬─────────────┘
+              ▼
+        LAN / Internet
+```
+
+### Component Boundaries (V5 Design Contract)
+
+| Component | Owns | Allowed | Forbidden |
+| :--- | :--- | :--- | :--- |
+| **Application** | Data & POSIX FDs | Request flows allowed by its Pact | Discovering the capability graph, programming the NIC, creating leases |
+| **`net_bridge` (Ring 0)** | ABI validation, caller context, `NetGrant` lifetime | Temporary copy/map for a socket call | Choosing destinations or publishing DMA |
+| **Engine (`network_server`)** | Sockets, `smoltcp`, flow tables, hot-path budgets | Parsing L3/L4, scheduling admitted flows (`Brin`) | Obtaining IOVAs, calling `SYS_DMA_ALLOC`, modifying policy |
+| **Portal (NIC drivers)** | PCI, IRQ, VirtIO/e1000, IOMMU, DMA pages | Allocating/publishing/quarantining DMA pages, L2 filtering | Deciding which users or services may communicate |
+| **Arbiter (`net_policy_server`, target)** | Pacts, generations, leases, open decisions | Compiling policy, delegating attenuated rights | Reading payloads, handling IRQs, mapping DMA |
+| **Console / Lens (target)** | Administrative UX and filtered observability | Submitting mutations within an `Enveloppe`, reading permitted metadata | Self-granting higher limits, DMA access, reading payloads by default |
+| **Couronne (target)** | Offline root & recovery | Authorizing exceptional defined operations | Acting as a daily networking account |
+
+---
+
+## 2. Actual Code Layout & Drivers
+
+### 2.1 Network Drivers (`drivers/network/`)
+
+There are **4 workspace crates** under `drivers/network/`:
+
+| Crate / Directory | Role | Key Modules (`src/`) |
+| :--- | :--- | :--- |
+| `drivers/network/common` | Shared low-level framing, DMA helpers, and ExoNet V5 `NetGrant` contracts | `arp.rs`, `checksum.rs`, `dma_buf.rs`, `ether.rs`, `ipv4.rs`, `lib.rs`, `netgrant.rs`, `pci_scan.rs`, `ring_channel.rs` |
+| `drivers/network/e1000` | Intel 82540EM Gigabit Ethernet driver | `grant_adapter.rs`, `interrupt.rs`, `mac.rs`, `main.rs`, `pci.rs`, `regs.rs`, `rx.rs`, `tx.rs` |
+| `drivers/network/loopback` | Virtual local loopback interface (`127.0.0.1`) | `echo.rs`, `grant_loop.rs`, `main.rs`, `state.rs` |
+| `drivers/network/virtio_net` | VirtIO-Net PCI driver | `config.rs`, `grant_bridge.rs`, `interrupt.rs`, `mac.rs`, `main.rs`, `net.rs`, `pci.rs`, `virtqueue.rs` |
+
+### 2.2 Network Server (`servers/network_server/`)
+
+The Ring 1 `exo-network-server` crate (`#![no_std]` with `baremetal-bin` feature) depends on `spin`, `smoltcp` (`workspace = true`), and `exo-syscall-abi`. Its actual source modules under `servers/network_server/src/` are:
+
+- `main.rs`, `lib.rs` — Server entry point and library exports
+- `smoltcp_iface/` — `mod.rs`, `iface_ops.rs`, `loopback_dev.rs`, `phy_dev.rs`, `socket_io.rs`, `storage.rs`
+- `buf_pool.rs` — Packet buffer pool
+- `dhcp.rs` — DHCPv4 client
+- `driver_link.rs` — IPC link to network drivers
+- `icmp.rs` — ICMP support
+- `protocol.rs` — Control/data wire protocol
+- `routing.rs` — IPv4 routing table
+- `socket_table.rs` — Active socket table
+- `stats.rs` — Counters and diagnostics
+- `tcp_store.rs` — Bounded TCP state diagnostics
+- `transient_drain.rs` — Transient drain handling
+- `virtio_device.rs` — VirtIO device adapter
+
+### 2.3 Verification of `BYPASS_IOMMU` Removal
+
+In the current checkout, a search across `servers/network_server/src/` and `drivers/network/` returns **zero occurrences** of `BYPASS_IOMMU`, confirming its removal from the network stack and driver code paths.
+
+---
+
+## 3. Implemented `NetGrant` ABI (`drivers/network/common/src/netgrant.rs`)
+
+The shared `exo_network_common::netgrant` module implements the bounded zero-copy transfer contracts used by `e1000` (`grant_adapter.rs`), `virtio_net` (`grant_bridge.rs`), and `loopback` (`grant_loop.rs`), paired with lock-free bounded SPSC circular rings in `drivers/network/common/src/ring_channel.rs`:
+
+- **Constants:**
+  - `NETGRANT_VERSION: u16 = 1`
+  - `NETGRANT_SLOT_SIZE: usize = 2048`
+  - `NETGRANT_MAX_SLOTS: usize = 256`
+- **Flags (`NETGRANT_F_*`):**
+  - `NETGRANT_F_READ` (`1 << 0`)
+  - `NETGRANT_F_WRITE` (`1 << 1`)
+  - `NETGRANT_F_DMA_LOCKED` (`1 << 2`)
+  - `NETGRANT_F_TX` (`1 << 3`)
+  - `NETGRANT_F_RX` (`1 << 4`)
+  - `NETGRANT_F_COMPLETED` (`1 << 5`)
+  - `NETGRANT_F_ERROR` (`1 << 6`)
+- **Core types (`#[repr(C)]`):**
+  - `NetGrantId(pub u32)` — Opaque identifier (`INVALID = u32::MAX`)
+  - `NetGrantDesc` — Transfer descriptor containing `slot_id: u32`, `generation_id: u32`, `offset: u16`, `len: u16`, `flags: u32`, `_reserved: u32`. Provides `validate_bounds(max_slot_size)` and `matches_generation(expected_gen)` for anti-TOCTOU/UAF checks.
+  - `NetGrantSlot` — Pool slot metadata (`slot_id`, `generation`, `phys_addr`, `virt_addr`, `flags`).
+  - `NetGrantRegion` — Pool memory region registered in the IOMMU (`phys_base`, `virt_base`, `total_size`, `slot_size`, `num_slots`) with checked `slot_phys_addr()` / `slot_virt_addr()` helpers.
+
+In `drivers/network/virtio_net/src/grant_bridge.rs`, `VirtioNetGrantBridge` adapts VirtIO-Net header-prefixed RX/TX virtqueue buffers to `NetGrantDesc`/`NetGrantSlot`, incrementing slot `generation` on completion (`complete_rx_packet`, `complete_tx_packet`) and rejecting stale generations or out-of-bounds descriptors in `prepare_tx_packet`.
+
+---
+
+## 4. V5 Design Specification & Migration Plan
+
+The full V5 target specification (`docs/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`) defines four bounded kernel extensions (**K1–K4**) and a phased migration (**C0–C5**). These planned kernel extensions are **not all wired in `kernel/src/syscall/numbers.rs` yet** (for example, `SYS_NET_CONTROL = 550` and `SYS_NET_GRANT = 551` are proposed reservations).
+
+### 4.1 Closed Kernel Budget (K1–K4)
+
+| Extension | Object | Purpose |
+| :--- | :--- | :--- |
+| **K1** | Network `CapToken` types | `NetworkPact`, `NetworkLease`, `NetworkSession`, `PortalDevice`, `ObservationScope` |
+| **K2** | `NetAuthorityTable` | O(1) compact metadata for Pacts, leases, active flows (`Brin`), revocations, and continuity |
+| **K3** | `NetGrant` / `DmaLease` | Synchronous bounded mappings (`AppTxGrant`, `AppRxGrant` up to 64 KiB; single-page `DmaLeaseTx`/`DmaLeaseRx` for MTU v1 ≤ 1500) |
+| **K4** | `AuthorityView` | Read-only shared page exposing `{ abi_version, authority_epoch, authority_state, policy_sequence, root_digest_hint, portal_epoch }` |
+
+### 4.2 DMA Page State Machine & RX Return Journal
+
+Each DMA page has exactly one state and one active CPU owner:
+
+`Free` → `MappedEngineTx` → `ReadyTx` → `PublishedTx` → completion (or `Quarantine`)  
+`Free` → `PublishedRx` → `MappedEngineRx` → `ReturnPending` → idempotent Portal ack → `PublishedRx` (or `Quarantine`)
+
+Timeouts never return a page directly to `Free`; only an observed NIC completion or a queue/device reset followed by confirmed IOMMU invalidation allows exit from `Quarantine`.
+
+To avoid silent drops in the V4 `[u16; 64]` release buffer, V5 specifies a `ReturnJournal` with a 256-bit `pending` bitmap and versioned **Portal Control V2** messages (`PortalCtrlHeaderV2`, 16 bytes; `ReleaseLeaseBatchV2`, 84 bytes, up to 16 opaque lease slots per batch).
+
+### 4.3 Authority Counters & Fail-Closed Behavior
+
+- `authority_epoch` — Global recovery/rollback counter; invalidates all lease caches.
+- `policy_sequence` — Monotonic atomic policy publication counter for audit and snapshots.
+- `pact_generation` — Per-Pact generation; invalidates descendant leases and `Brin` flows on revocation.
+
+If the Arbiter is unavailable, the default state is `AuthorityFrozen`: existing listeners may continue accepting up to their cap, and pre-materialized `ContinuityOpen` tickets may be used, while arbitrary new outbound connections return `EAGAIN`/`ENETDOWN`.
+
+### 4.4 Pact Profiles
+
+| Profile | Use Case |
+| :--- | :--- |
+| `PinnedAddress` | Bootstrap, DNS, tests, fixed LAN peer (exact protocol/address/port tuple) |
+| `DeviceBound` | Enrolled LAN device (explicit identity + boundary; MAC alone is never a trust root) |
+| `NameBoundTls` | Encrypted Internet/LAN service (policy-resolved IP, app validates TLS certificate/name; no SNI sniffing) |
+| `NameBoundPlaintextException` | Exceptional legacy internal traffic (bounded private CIDR, expiry, justification, approval, audit) |
+
+### 4.5 V5 Invariants (Summary)
+
+- **V5-1 / V5-2:** Single state and single active CPU owner per DMA page; no reuse after timeout without completion or quiescence.
+- **V5-3 / V5-4:** Engine cannot allocate/map/program DMA after C1b; no raw IOVA or cross-process CPU pointers in Portal Control V2.
+- **V5-5:** RX returns cleared only after idempotent Portal acknowledgement.
+- **V5-6 – V5-10:** No traffic without a valid `Brin`; leases are instance-bound; revocations block new descendant actions; `fork`/`exec`/FD passing never amplify authority; Arbiter failure stays fail-closed.
+- **V5-11 / V5-12:** Console/Lens never grant DMA or unapproved payload access; Engine ingress/egress loops are bounded by both packet and cycle budgets.
+
+### 4.6 Migration Gates (C0–C5)
+
+| Phase | Scope | Key Exit Gate |
+| :--- | :--- | :--- |
+| **C0** | Freeze ABI, baseline tests, `exonet explain`, B0/B2 measurements | Reproducible baseline & vendored `smoltcp` contract test |
+| **C1a** | Portal test pool + IOMMU domain fault test (V4 traffic unchanged) | Hardware IOMMU go/no-go |
+| **C1b** | Exclusive `portal-v5` boot path, remove Engine DMA/`SYS_DMA_ALLOC`, Control V2 | Engine denied DMA; transport parity |
+| **C1c** | Quiescence, reset, `ReturnJournal`, double-ownership tests | **DMA-0**: zero bypass on target path |
+| **C2** | K1/K2/K4, `PinnedAddress` Pacts, shadow validation | No unexplained divergence on test Circle |
+| **C3** | Enforcement, Console/Lens, listeners/continuity, `fork`/FD rules | No unauthorized open after revocation or freeze |
+| **C4** | K3 `NetGrant`, controlled copies, QoS, controlled DNS | DMA states & B2–B4 benchmarks published |
+| **C5** | Phoenix recovery, Arbiter/Portal/Engine fault injection, rollout | B5/B5bis & administrative recovery pass |
+
+---
+
+## 5. Observed Live QEMU Boot & Network Verification
+
+The log captured in `docs/avancement/network/network.md` records an interactive boot to `exosh:/$` over QEMU with `virtio_net_driver` (`pid=11`), `e1000_driver` (`pid=10`, hardware absent), `loopback_driver` (`pid=4`), and `network_server` (`pid=12`):
+
+- `ping 10.0.2.2 3` — ICMP echo replies received (`seq=0..2`, ARP resolved on first TX).
+- `tcping 1.1.1.1 443` — TCP handshake connected.
+- `tcping 1.1.1.1 80` — TCP handshake connected.
+
+*(Note: That earlier log printed `PING 10.0.2.2 via ExoNet V4` prior to the V5 migration work.)*
