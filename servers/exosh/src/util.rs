@@ -845,40 +845,5 @@ pub fn monotonic_ns() -> Option<u64> {
     Some((ts.tv_sec as u64).saturating_mul(1_000_000_000) + ts.tv_nsec as u64)
 }
 
-pub const CRYPTO_SERVER_PID: u32 = 5;
-
-pub const CRYPTO_PROTOCOL_VERSION: u8 = 3;
-
-pub const CRYPTO_REQUEST_PAYLOAD_SIZE: usize = 200;
-
-pub const CRYPTO_REPLY_DATA_SIZE: usize = 224;
-
-pub const CRYPTO_RANDOM: u32 = 1;
-
-pub const CRYPTO_OK: u32 = 0;
-
 pub const IPC_RECV_TIMEOUT_MS: u64 = 5_000;
-
-#[repr(C)]
-pub struct CryptoRequestBench {
-    pub sender_pid: u32,
-    pub msg_type: u32,
-    pub reply_endpoint: u64,
-    pub payload_len: u16,
-    pub version: u8,
-    pub flags: u8,
-    pub cap_token: syscall::ExoCapTokenWire,
-    pub payload: [u8; CRYPTO_REQUEST_PAYLOAD_SIZE],
-}
-
-#[repr(C)]
-pub struct CryptoReplyBench {
-    pub sender_pid: u32,
-    pub status: u32,
-    pub key_handle: u32,
-    pub data_len: u16,
-    pub version: u8,
-    pub flags: u8,
-    pub data: [u8; CRYPTO_REPLY_DATA_SIZE],
-}
 

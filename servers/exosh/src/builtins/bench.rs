@@ -197,21 +197,54 @@ pub fn bench_sched(args: &[u8]) {
     write_all(b"us/yield\n");
 }
 
-pub const CRYPTO_SERVER_ENDPOINT: u64 = 4;
+const CRYPTO_TOKEN_REFRESH_NS: u64 = 500_000_000; // Refresh before 1s ExoKairos TTL
 
-const _: () =
-    assert!(core::mem::size_of::<CryptoRequestBench>() <= syscall::IPC_KERNEL_MAX_MSG_SIZE);
+fn revoke_crypto_token(token: &mut syscall::ExoCapTokenWire) {
+    let oid = token.object_id();
+    if oid != 0 && oid <= u32::MAX as u64 {
+        // SAFETY: `oid` is the capability handle minted for this process by `exo_cap_create`.
+        let _ = unsafe { syscall::exo_cap_revoke(oid as u32) };
+    }
+    *token = syscall::ExoCapTokenWire::empty();
+}
+
+fn mint_crypto_token(crypto_pid: u32, token: &mut syscall::ExoCapTokenWire) -> bool {
+    revoke_crypto_token(token);
+    let mut fresh = syscall::ExoCapTokenWire::empty();
+    // SAFETY: `fresh` is a valid aligned stack buffer for `ExoCapTokenWire`.
+    let cap_rc = unsafe {
+        syscall::exo_cap_create(
+            syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
+            syscall::EXO_CAP_RIGHT_IPC_SEND,
+            crypto_pid,
+            &mut fresh,
+        )
+    };
+    if cap_rc >= 0 && !fresh.is_empty() {
+        *token = fresh;
+        true
+    } else {
+        false
+    }
+}
 
 pub fn bench_crypto(args: &[u8]) {
     let n = parse_bench_n(args, 1_000);
+    // SAFETY: `SYS_GETPID` takes no pointer arguments.
     let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
     if pid <= 0 {
         write_all(b"bench crypto: getpid failed\n");
         return;
     }
 
+    let Some(mut crypto_pid) = syscall::endpoint_owner_pid(syscall::CRYPTO_SERVER_ENDPOINT) else {
+        write_all(b"bench crypto: crypto_server endpoint unavailable\n");
+        return;
+    };
+
     let reply_endpoint = ((pid as u64) << 32) | 0x4352_5950;
     let reply_name = b"exosh_crypto_bench";
+    // SAFETY: `reply_name` is a valid static slice with matching pointer and length.
     let _ = unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
@@ -222,28 +255,20 @@ pub fn bench_crypto(args: &[u8]) {
     };
 
     let mut token = syscall::ExoCapTokenWire::empty();
-    let cap_rc = unsafe {
-        syscall::exo_cap_create(
-            syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
-            syscall::EXO_CAP_RIGHT_IPC_SEND,
-            CRYPTO_SERVER_PID,
-            &mut token,
-        )
-    };
-    if cap_rc < 0 || token.is_empty() {
+    if !mint_crypto_token(crypto_pid, &mut token) {
         write_all(b"bench crypto: crypto_server capability unavailable\n");
         return;
     }
 
-    let mut req = CryptoRequestBench {
+    let mut req = syscall::CryptoRequest {
         sender_pid: 0,
-        msg_type: CRYPTO_RANDOM,
+        msg_type: syscall::CRYPTO_RANDOM,
         reply_endpoint,
         payload_len: 1,
-        version: CRYPTO_PROTOCOL_VERSION,
+        version: syscall::CRYPTO_PROTOCOL_VERSION,
         flags: 0,
         cap_token: token,
-        payload: [0u8; CRYPTO_REQUEST_PAYLOAD_SIZE],
+        payload: [0u8; syscall::CRYPTO_REQUEST_PAYLOAD_SIZE],
     };
     req.payload[0] = 32;
 
@@ -252,55 +277,103 @@ pub fn bench_crypto(args: &[u8]) {
     write_all(b" ops RANDOM... ");
 
     let Some(start) = monotonic_ns() else {
+        revoke_crypto_token(&mut token);
         write_all(b"clock unavailable\n");
         return;
     };
+    let mut token_minted_ns = start;
 
     let mut i = 0u64;
     while i < n {
-        if (i & 0x3F) == 0 && crate::terminal::check_ctrl_c_poll() {
-            write_all(b"^C (interrupted)\n");
-            return;
+        if (i & 0x3F) == 0 {
+            if crate::terminal::check_ctrl_c_poll() {
+                revoke_crypto_token(&mut token);
+                write_all(b"^C (interrupted)\n");
+                return;
+            }
+            if let Some(now) = monotonic_ns() {
+                if now.saturating_sub(token_minted_ns) >= CRYPTO_TOKEN_REFRESH_NS {
+                    if let Some(live_pid) =
+                        syscall::endpoint_owner_pid(syscall::CRYPTO_SERVER_ENDPOINT)
+                    {
+                        crypto_pid = live_pid;
+                    }
+                    if !mint_crypto_token(crypto_pid, &mut token) {
+                        write_all(b"bench crypto: capability refresh failed\n");
+                        return;
+                    }
+                    req.cap_token = token;
+                    token_minted_ns = now;
+                }
+            }
         }
-        let send_rc = unsafe {
+        // SAFETY: `req` is a valid aligned `#[repr(C)]` 240-byte `CryptoRequest`.
+        let mut send_rc = unsafe {
             syscall::syscall6(
                 syscall::SYS_IPC_SEND,
-                CRYPTO_SERVER_ENDPOINT,
-                &req as *const CryptoRequestBench as u64,
-                core::mem::size_of::<CryptoRequestBench>() as u64,
+                syscall::CRYPTO_SERVER_ENDPOINT,
+                &req as *const syscall::CryptoRequest as u64,
+                core::mem::size_of::<syscall::CryptoRequest>() as u64,
                 syscall::IPC_FLAG_INJECT_SRC_PID,
                 0,
                 0,
             )
         };
+        if send_rc == syscall::ETIMEDOUT {
+            if let Some(live_pid) = syscall::endpoint_owner_pid(syscall::CRYPTO_SERVER_ENDPOINT) {
+                crypto_pid = live_pid;
+            }
+            if mint_crypto_token(crypto_pid, &mut token) {
+                req.cap_token = token;
+                if let Some(now) = monotonic_ns() {
+                    token_minted_ns = now;
+                }
+                // SAFETY: `req` is a valid aligned `#[repr(C)]` 240-byte `CryptoRequest`.
+                send_rc = unsafe {
+                    syscall::syscall6(
+                        syscall::SYS_IPC_SEND,
+                        syscall::CRYPTO_SERVER_ENDPOINT,
+                        &req as *const syscall::CryptoRequest as u64,
+                        core::mem::size_of::<syscall::CryptoRequest>() as u64,
+                        syscall::IPC_FLAG_INJECT_SRC_PID,
+                        0,
+                        0,
+                    )
+                };
+            }
+        }
         if send_rc < 0 {
+            revoke_crypto_token(&mut token);
             print_errno(b"bench crypto send", send_rc);
             return;
         }
 
-        let mut reply = CryptoReplyBench {
-            sender_pid: 0,
-            status: 0,
-            key_handle: 0,
-            data_len: 0,
-            version: 0,
-            flags: 0,
-            data: [0u8; CRYPTO_REPLY_DATA_SIZE],
-        };
+        let mut reply = syscall::CryptoReply::new(syscall::CRYPTO_ERR_AUTH);
+        // SAFETY: `reply` is a valid aligned `#[repr(C)]` 240-byte `CryptoReply`.
         let recv_rc = unsafe {
             syscall::syscall4(
                 syscall::SYS_IPC_RECV,
                 reply_endpoint,
-                &mut reply as *mut CryptoReplyBench as u64,
-                core::mem::size_of::<CryptoReplyBench>() as u64,
+                &mut reply as *mut syscall::CryptoReply as u64,
+                core::mem::size_of::<syscall::CryptoReply>() as u64,
                 syscall::IPC_FLAG_TIMEOUT | IPC_RECV_TIMEOUT_MS,
             )
         };
         if recv_rc < 0 {
+            revoke_crypto_token(&mut token);
             print_errno(b"bench crypto recv", recv_rc);
             return;
         }
-        if reply.status != CRYPTO_OK {
+        if reply.version != syscall::CRYPTO_PROTOCOL_VERSION
+            || reply.sender_pid == 0
+            || syscall::peer_service_class(reply.sender_pid) != syscall::SVC_CRYPTO_SERVER
+        {
+            revoke_crypto_token(&mut token);
+            write_all(b"bench crypto: invalid or untrusted crypto_server reply\n");
+            return;
+        }
+        if reply.status != syscall::CRYPTO_OK || reply.data_len != 32 {
+            revoke_crypto_token(&mut token);
             write_all(b"bench crypto: crypto_server status ");
             write_u64(reply.status as u64);
             write_all(b"\n");
@@ -309,6 +382,8 @@ pub fn bench_crypto(args: &[u8]) {
 
         i = i.wrapping_add(1);
     }
+
+    revoke_crypto_token(&mut token);
 
     let Some(end) = monotonic_ns() else {
         write_all(b"clock unavailable\n");

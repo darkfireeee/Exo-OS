@@ -27,23 +27,15 @@ pub const ED25519_PUBLIC_KEY_SIZE: usize = 32;
 /// Size of an Ed25519 signature (64 bytes).
 pub const ED25519_SIGNATURE_SIZE: usize = 64;
 
-/// Size of an update block.
+/// Size of an update block (matches `crypto_server::verify::VERIFY_MAX_MESSAGE = 4096`).
 const MAX_UPDATE_PAYLOAD: usize = 4096;
 #[cfg(target_os = "none")]
-const CRYPTO_SERVER_ENDPOINT: u64 = 4;
-#[cfg(target_os = "none")]
-const CRYPTO_SERVER_PID: u32 = 5;
-#[cfg(target_os = "none")]
 const EXO_SHIELD_CRYPTO_REPLY_SLOT: u64 = 0x5349_4755;
-const CRYPTO_PROTOCOL_VERSION: u8 = 3;
-const CRYPTO_REQUEST_PAYLOAD_SIZE: usize = 200;
-const CRYPTO_REPLY_DATA_SIZE: usize = 224;
-const VERIFY_UPDATE_CHUNK_SIZE: usize = CRYPTO_REQUEST_PAYLOAD_SIZE - 7;
-const CRYPTO_VERIFY: u32 = 6;
+const VERIFY_UPDATE_CHUNK_SIZE: usize = syscall::CRYPTO_REQUEST_PAYLOAD_SIZE - 7;
 const VERIFY_OP_BEGIN: u8 = 0;
 const VERIFY_OP_UPDATE: u8 = 1;
 const VERIFY_OP_FINAL: u8 = 2;
-const CRYPTO_OK: u32 = 0;
+const VERIFY_OP_ABORT: u8 = 3;
 #[cfg(target_os = "none")]
 const IPC_RECV_TIMEOUT_MS: u64 = 5_000;
 #[cfg(target_os = "none")]
@@ -65,48 +57,6 @@ fn read_tsc() -> u64 {
         );
     }
     ((hi as u64) << 32) | lo as u64
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CryptoRequest {
-    sender_pid: u32,
-    msg_type: u32,
-    reply_endpoint: u64,
-    payload_len: u16,
-    version: u8,
-    flags: u8,
-    cap_token: syscall::ExoCapTokenWire,
-    payload: [u8; CRYPTO_REQUEST_PAYLOAD_SIZE],
-}
-
-const _: () = assert!(core::mem::size_of::<CryptoRequest>() <= syscall::IPC_KERNEL_MAX_MSG_SIZE);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CryptoReply {
-    sender_pid: u32,
-    status: u32,
-    key_handle: u32,
-    data_len: u16,
-    version: u8,
-    flags: u8,
-    data: [u8; CRYPTO_REPLY_DATA_SIZE],
-}
-
-#[cfg(target_os = "none")]
-impl CryptoReply {
-    const fn empty() -> Self {
-        Self {
-            sender_pid: 0,
-            status: 0,
-            key_handle: 0,
-            data_len: 0,
-            version: 0,
-            flags: 0,
-            data: [0u8; CRYPTO_REPLY_DATA_SIZE],
-        }
-    }
 }
 
 static CRYPTO_VERIFY_IPC_LOCK: Mutex<()> = Mutex::new(());
@@ -151,15 +101,15 @@ fn register_crypto_reply_endpoint(_reply_endpoint: u64) -> bool {
 
 #[cfg(target_os = "none")]
 fn drain_stale_crypto_replies(reply_endpoint: u64) {
-    let mut junk = CryptoReply::empty();
+    let mut junk = syscall::CryptoReply::new(syscall::CRYPTO_ERR_AUTH);
     for _ in 0..8 {
         // SAFETY: `junk` is a valid aligned `#[repr(C)]` receive buffer.
         let rc = unsafe {
             syscall::syscall4(
                 syscall::SYS_EXO_IPC_RECV_NB,
                 reply_endpoint,
-                &mut junk as *mut CryptoReply as u64,
-                core::mem::size_of::<CryptoReply>() as u64,
+                &mut junk as *mut syscall::CryptoReply as u64,
+                core::mem::size_of::<syscall::CryptoReply>() as u64,
                 0,
             )
         };
@@ -171,24 +121,23 @@ fn drain_stale_crypto_replies(reply_endpoint: u64) {
 
 #[cfg(target_os = "none")]
 fn is_authentic_crypto_sender(sender_pid: u32) -> bool {
-    if sender_pid == 0 {
-        return false;
-    }
-    syscall::peer_service_class(sender_pid) == syscall::SVC_CRYPTO_SERVER
-        || sender_pid == CRYPTO_SERVER_PID
+    sender_pid != 0 && syscall::peer_service_class(sender_pid) == syscall::SVC_CRYPTO_SERVER
 }
 
 #[cfg(target_os = "none")]
-fn crypto_ipc_roundtrip(req: &CryptoRequest, reply_endpoint: u64) -> Option<CryptoReply> {
+fn crypto_ipc_roundtrip(
+    req: &syscall::CryptoRequest,
+    reply_endpoint: u64,
+) -> Option<syscall::CryptoReply> {
     drain_stale_crypto_replies(reply_endpoint);
 
     // SAFETY: `req` is a valid `#[repr(C)]` request buffer of exact size `size_of::<CryptoRequest>()`.
     let send_rc = unsafe {
         syscall::syscall6(
             syscall::SYS_IPC_SEND,
-            CRYPTO_SERVER_ENDPOINT,
-            req as *const CryptoRequest as u64,
-            core::mem::size_of::<CryptoRequest>() as u64,
+            syscall::CRYPTO_SERVER_ENDPOINT,
+            req as *const syscall::CryptoRequest as u64,
+            core::mem::size_of::<syscall::CryptoRequest>() as u64,
             syscall::IPC_FLAG_INJECT_SRC_PID,
             0,
             0,
@@ -198,43 +147,65 @@ fn crypto_ipc_roundtrip(req: &CryptoRequest, reply_endpoint: u64) -> Option<Cryp
         return None;
     }
 
-    let mut reply = CryptoReply::empty();
+    let mut reply = syscall::CryptoReply::new(syscall::CRYPTO_ERR_AUTH);
     // SAFETY: `reply` is a valid `#[repr(C)]` reply buffer of exact size `size_of::<CryptoReply>()`.
     let recv_rc = unsafe {
         syscall::syscall4(
             syscall::SYS_EXO_IPC_RECV,
             reply_endpoint,
-            &mut reply as *mut CryptoReply as u64,
-            core::mem::size_of::<CryptoReply>() as u64,
+            &mut reply as *mut syscall::CryptoReply as u64,
+            core::mem::size_of::<syscall::CryptoReply>() as u64,
             IPC_FLAG_TIMEOUT | IPC_RECV_TIMEOUT_MS,
         )
     };
-    if recv_rc as usize != core::mem::size_of::<CryptoReply>() {
+    if recv_rc as usize != core::mem::size_of::<syscall::CryptoReply>() {
         return None;
     }
-    if reply.version != CRYPTO_PROTOCOL_VERSION || !is_authentic_crypto_sender(reply.sender_pid) {
+    if reply.version != syscall::CRYPTO_PROTOCOL_VERSION
+        || !is_authentic_crypto_sender(reply.sender_pid)
+    {
         return None;
     }
     Some(reply)
 }
 
 #[cfg(not(target_os = "none"))]
-fn crypto_ipc_roundtrip(_req: &CryptoRequest, _reply_endpoint: u64) -> Option<CryptoReply> {
+fn crypto_ipc_roundtrip(
+    _req: &syscall::CryptoRequest,
+    _reply_endpoint: u64,
+) -> Option<syscall::CryptoReply> {
     None
 }
 
 #[cfg(target_os = "none")]
+fn revoke_cached_crypto_token_locked(token: &mut syscall::ExoCapTokenWire) {
+    let oid = token.object_id();
+    if oid != 0 && oid <= u32::MAX as u64 {
+        // SAFETY: `oid` is the `u32` capability handle minted by `exo_cap_create` for this process.
+        let _ = unsafe { syscall::exo_cap_revoke(oid as u32) };
+    }
+    *token = syscall::ExoCapTokenWire::empty();
+}
+
+#[cfg(target_os = "none")]
 fn ensure_crypto_service_token() -> bool {
-    // FIX-04: Refresh the ExoKairos temporal IPC token on each verification
-    // so short-lived 1s TTLs never cause stale-token failures.
+    // Resolve `crypto_server`'s live PID dynamically (handles dynamic init_server PIDs
+    // and ExoPhoenix cold respawns) and revoke any prior token before minting a fresh
+    // 1s ExoKairos token so `SERVICE_CAP_META` never leaks slots.
     let mut token = CRYPTO_SERVICE_TOKEN.lock();
+    revoke_cached_crypto_token_locked(&mut token);
+
+    let Some(crypto_pid) = syscall::endpoint_owner_pid(syscall::CRYPTO_SERVER_ENDPOINT) else {
+        return false;
+    };
+
     let mut fresh = syscall::ExoCapTokenWire::empty();
     // SAFETY: `fresh` is a valid stack-allocated `ExoCapTokenWire` output buffer.
     let rc = unsafe {
         syscall::exo_cap_create(
             syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
             syscall::EXO_CAP_RIGHT_IPC_SEND,
-            CRYPTO_SERVER_PID,
+            crypto_pid,
             &mut fresh,
         )
     };
@@ -242,7 +213,7 @@ fn ensure_crypto_service_token() -> bool {
         *token = fresh;
         return true;
     }
-    !token.is_empty()
+    false
 }
 
 #[cfg(not(target_os = "none"))]
@@ -250,18 +221,32 @@ fn ensure_crypto_service_token() -> bool {
     false
 }
 
-fn crypto_verify_finalize(ctx_handle: u32, reply_endpoint: u64) -> Option<CryptoReply> {
-    let mut req = CryptoRequest {
+#[cfg(target_os = "none")]
+fn release_crypto_service_token() {
+    let mut token = CRYPTO_SERVICE_TOKEN.lock();
+    revoke_cached_crypto_token_locked(&mut token);
+}
+
+#[cfg(not(target_os = "none"))]
+fn release_crypto_service_token() {}
+
+fn crypto_verify_op_handle(
+    op: u8,
+    ctx_handle: u32,
+    reply_endpoint: u64,
+    cap_token: syscall::ExoCapTokenWire,
+) -> Option<syscall::CryptoReply> {
+    let mut req = syscall::CryptoRequest {
         sender_pid: 0,
-        msg_type: CRYPTO_VERIFY,
+        msg_type: syscall::CRYPTO_VERIFY,
         reply_endpoint,
         payload_len: 5,
-        version: CRYPTO_PROTOCOL_VERSION,
+        version: syscall::CRYPTO_PROTOCOL_VERSION,
         flags: 0,
-        cap_token: *CRYPTO_SERVICE_TOKEN.lock(),
-        payload: [0u8; CRYPTO_REQUEST_PAYLOAD_SIZE],
+        cap_token,
+        payload: [0u8; syscall::CRYPTO_REQUEST_PAYLOAD_SIZE],
     };
-    req.payload[0] = VERIFY_OP_FINAL;
+    req.payload[0] = op;
     req.payload[1..5].copy_from_slice(&ctx_handle.to_le_bytes());
     crypto_ipc_roundtrip(&req, reply_endpoint)
 }
@@ -271,7 +256,7 @@ fn crypto_verify_ed25519(
     message: &[u8],
     signature: &[u8; ED25519_SIGNATURE_SIZE],
 ) -> bool {
-    if message.is_empty() || message.len() > u16::MAX as usize || !ensure_crypto_service_token() {
+    if message.is_empty() || message.len() > MAX_UPDATE_PAYLOAD {
         return false;
     }
 
@@ -283,17 +268,20 @@ fn crypto_verify_ed25519(
     }
 
     let _guard = CRYPTO_VERIFY_IPC_LOCK.lock();
+    if !ensure_crypto_service_token() {
+        return false;
+    }
     let cap_token = *CRYPTO_SERVICE_TOKEN.lock();
 
-    let mut begin = CryptoRequest {
+    let mut begin = syscall::CryptoRequest {
         sender_pid: 0,
-        msg_type: CRYPTO_VERIFY,
+        msg_type: syscall::CRYPTO_VERIFY,
         reply_endpoint,
         payload_len: 99,
-        version: CRYPTO_PROTOCOL_VERSION,
+        version: syscall::CRYPTO_PROTOCOL_VERSION,
         flags: 0,
         cap_token,
-        payload: [0u8; CRYPTO_REQUEST_PAYLOAD_SIZE],
+        payload: [0u8; syscall::CRYPTO_REQUEST_PAYLOAD_SIZE],
     };
     begin.payload[0] = VERIFY_OP_BEGIN;
     begin.payload[1..33].copy_from_slice(public_key);
@@ -301,23 +289,25 @@ fn crypto_verify_ed25519(
     begin.payload[97..99].copy_from_slice(&(message.len() as u16).to_le_bytes());
 
     let Some(begin_reply) = crypto_ipc_roundtrip(&begin, reply_endpoint) else {
+        release_crypto_service_token();
         return false;
     };
-    if begin_reply.status != CRYPTO_OK || begin_reply.key_handle == 0 {
+    if begin_reply.status != syscall::CRYPTO_OK || begin_reply.key_handle == 0 {
+        release_crypto_service_token();
         return false;
     }
 
     let ctx_handle = begin_reply.key_handle;
     for chunk in message.chunks(VERIFY_UPDATE_CHUNK_SIZE) {
-        let mut update = CryptoRequest {
+        let mut update = syscall::CryptoRequest {
             sender_pid: 0,
-            msg_type: CRYPTO_VERIFY,
+            msg_type: syscall::CRYPTO_VERIFY,
             reply_endpoint,
             payload_len: (7 + chunk.len()) as u16,
-            version: CRYPTO_PROTOCOL_VERSION,
+            version: syscall::CRYPTO_PROTOCOL_VERSION,
             flags: 0,
             cap_token,
-            payload: [0u8; CRYPTO_REQUEST_PAYLOAD_SIZE],
+            payload: [0u8; syscall::CRYPTO_REQUEST_PAYLOAD_SIZE],
         };
         update.payload[0] = VERIFY_OP_UPDATE;
         update.payload[1..5].copy_from_slice(&ctx_handle.to_le_bytes());
@@ -325,19 +315,23 @@ fn crypto_verify_ed25519(
         update.payload[7..7 + chunk.len()].copy_from_slice(chunk);
 
         let Some(update_reply) = crypto_ipc_roundtrip(&update, reply_endpoint) else {
-            let _ = crypto_verify_finalize(ctx_handle, reply_endpoint);
+            let _ = crypto_verify_op_handle(VERIFY_OP_ABORT, ctx_handle, reply_endpoint, cap_token);
+            release_crypto_service_token();
             return false;
         };
-        if update_reply.status != CRYPTO_OK || update_reply.key_handle != ctx_handle {
-            let _ = crypto_verify_finalize(ctx_handle, reply_endpoint);
+        if update_reply.status != syscall::CRYPTO_OK || update_reply.key_handle != ctx_handle {
+            let _ = crypto_verify_op_handle(VERIFY_OP_ABORT, ctx_handle, reply_endpoint, cap_token);
+            release_crypto_service_token();
             return false;
         }
     }
 
-    matches!(
-        crypto_verify_finalize(ctx_handle, reply_endpoint),
-        Some(reply) if reply.status == CRYPTO_OK && reply.key_handle == ctx_handle
-    )
+    let verified = matches!(
+        crypto_verify_op_handle(VERIFY_OP_FINAL, ctx_handle, reply_endpoint, cap_token),
+        Some(reply) if reply.status == syscall::CRYPTO_OK && reply.key_handle == ctx_handle
+    );
+    release_crypto_service_token();
+    verified
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

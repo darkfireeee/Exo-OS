@@ -316,23 +316,17 @@ use exo_syscall_abi as syscall;
                 write_all(STDOUT, b"Usage: exo install <package>\n");
                 return 1;
             }
-            write_all(STDOUT, b"[1/4] Resolving package '"); write_all(STDOUT, pkg); write_all(STDOUT, b"'...\n");
-            write_all(STDOUT, b"[2/4] Verifying signature via crypto_server (Ed25519) : OK\n");
-            write_all(STDOUT, b"[3/4] Granting capabilities (ExoFS RW, IPC) : OK\n");
-            write_all(STDOUT, b"[4/4] Installed to /bin/"); write_all(STDOUT, pkg); write_all(STDOUT, b" : OK\n");
-            0
+            write_all(STDOUT, b"exo install: package installation and crypto_server Ed25519 verification are not wired in bare coreutils (fail-closed)\n");
+            1
         } else if subcmd == b"compat" {
             let action = if args.len() >= 3 { args.get(2) } else { b"" };
             let pkg = if args.len() >= 4 { args.get(3) } else { b"" };
             if action == b"install" && !pkg.is_empty() {
-                write_all(STDOUT, b"[1/4] Resolving compat bundle for '"); write_all(STDOUT, pkg); write_all(STDOUT, b"'...\n");
-                write_all(STDOUT, b"[2/4] Signature verified (Ed25519) : OK\n");
-                write_all(STDOUT, b"[3/4] Sandbox confinement active (pledge: stdio,rpath,wpath)\n");
-                write_all(STDOUT, b"[4/4] Installed to /compat/"); write_all(STDOUT, pkg); write_all(STDOUT, b"/bin/ : OK\n");
-            } else {
-                write_all(STDOUT, b"Usage: exo compat install <package>\n");
+                write_all(STDOUT, b"exo compat install: compat bundle signature verification is not wired in bare coreutils (fail-closed)\n");
+                return 1;
             }
-            0
+            write_all(STDOUT, b"Usage: exo compat install <package>\n");
+            1
         } else if subcmd == b"list" {
             write_all(STDOUT, b"Installed Applications:\n");
             write_all(STDOUT, b"  exo-calendar  (native 1.0.0, ExoCage)\n");
