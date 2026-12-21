@@ -10,6 +10,7 @@ description       = "Host unit & integration tests against real Ring 1 server [l
 [dependencies]
 exo-ipc-router    = { path = "../../servers/ipc_router" }
 exo-init-server   = { path = "../../servers/init_server" }
+exo-memory-server = { path = "../../servers/memory_server" }
 exo-crypto-server = { path = "../../servers/crypto_server" }
 exo-vfs-server     = { path = "../../servers/vfs_server" }
 exo-network-server = { path = "../../servers/network_server" }

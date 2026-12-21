@@ -598,6 +598,7 @@ dependencies = [
  "exo-crypto-server",
  "exo-init-server",
  "exo-ipc-router",
+ "exo-memory-server",
  "exo-network-server",
  "exo-shield",
  "exo-syscall-abi",

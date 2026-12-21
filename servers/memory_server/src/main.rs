@@ -1,88 +1,72 @@
 #![no_std]
 #![no_main]
 
-//! # memory_server — Ring 1 memory policy
+//! # memory_server — Stratum 1 Memory Control Plane (endpoint `5`)
 //!
-//! This server exposes a memory control plane consistent with GI-06:
-//! - per-PID quotas;
-//! - anonymous regions locally backed by `mmap`;
-//! - opaque handles rather than physical addresses;
-//! - SHM control sub-service for shareable regions.
+//! Exposes a memory control plane consistent with GI-06:
+//! - bounded per-PID memory quotas (256 MiB default, tunable by `init_server`);
+//! - anonymous private regions mapped via kernel `SYS_EXO_MEM_MAP_PID` (strict W^X);
+//! - opaque entropy-seeded region handles rather than physical addresses;
+//! - zero-copy SHM sub-service with strict ACLs and consistent multi-peer `mprotect`;
+//! - dead-PID reclamation (`MEMORY_MSG_CLEANUP_PID`) and telemetry (`MEMORY_MSG_STATS`).
 
-use spin::Mutex;
-
-mod allocator;
-mod ipc_bridge;
-mod mmap_service;
-mod shm_server;
-
-use ipc_bridge::{
-    register_endpoint, send_heartbeat, send_reply, MemoryReply, MemoryRequest, MEMORY_MSG_ALLOC,
-    MEMORY_MSG_FREE, MEMORY_MSG_HEARTBEAT, MEMORY_MSG_PROTECT, MEMORY_MSG_QUERY,
-    MEMORY_MSG_QUOTA_QUERY, MEMORY_MSG_QUOTA_SET, MEMORY_MSG_SHM_ATTACH, MEMORY_MSG_SHM_CREATE,
-    MEMORY_MSG_SHM_DESTROY,
+use exo_memory_server::ipc_bridge::{
+    current_pid, recv_request, register_endpoint, seed_handle_entropy, send_reply, MemoryRequest,
 };
-use mmap_service::MemoryService;
+use exo_memory_server::mmap_service::MemoryService;
+use exo_syscall_abi as syscall;
+use spin::Mutex;
 
 static MEMORY_SERVICE: Mutex<MemoryService> = Mutex::new(MemoryService::new());
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    register_endpoint();
+    syscall::boot_log(b"memory_server: boot\n");
+    if !register_endpoint() {
+        syscall::boot_log(b"memory_server: register failed\n");
+        // SAFETY: `SYS_EXIT` terminates this process so `init_server` can respawn it.
+        unsafe {
+            let _ = syscall::syscall1(syscall::SYS_EXIT, 1);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    syscall::boot_log(b"memory_server: registered\n");
+
+    let entropy = seed_handle_entropy();
+    MEMORY_SERVICE.lock().seed_entropy(entropy);
+    let self_pid = current_pid();
 
     let mut request = MemoryRequest::zeroed();
 
     loop {
-        match ipc_bridge::recv_request(&mut request) {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(_) => continue,
-        }
+        let payload_len = match recv_request(&mut request) {
+            Ok(Some(len)) => len,
+            Ok(None) | Err(_) => continue,
+        };
 
-        let reply = dispatch(&request);
-        let _ = send_reply(request.sender_pid, &reply);
+        let sender_pid = request.sender_pid;
+        let sender_class = syscall::peer_service_class(sender_pid);
+        let sender_restrictions = syscall::peer_restrictions(sender_pid);
+
+        let reply = {
+            let mut service = MEMORY_SERVICE.lock();
+            exo_memory_server::dispatch_request(
+                &mut service,
+                sender_pid,
+                sender_class,
+                sender_restrictions,
+                self_pid,
+                request.msg_type,
+                &request.payload[..payload_len],
+            )
+        };
+
+        if sender_pid != 0 {
+            let _ = send_reply(sender_pid, &reply);
+        }
     }
 }
 
-fn dispatch(request: &MemoryRequest) -> MemoryReply {
-    if request.msg_type == MEMORY_MSG_HEARTBEAT {
-        return send_heartbeat();
-    }
-
-    let mut service = MEMORY_SERVICE.lock();
-
-    match request.msg_type {
-        MEMORY_MSG_ALLOC => {
-            // FIX-APP-04 (Security_Application_Audit §GAP-04): handle_alloc allocates
-            // exclusively in the address space of request.sender_pid.
-            if request.sender_pid == 0 {
-                MemoryReply::error(exo_syscall_abi::EACCES)
-            } else {
-                service.handle_alloc(request.sender_pid, &request.payload)
-            }
-        }
-        MEMORY_MSG_FREE => {
-            // FIX-APP-04: free allowed by the owner or init_server (PID 1).
-            service.handle_free(request.sender_pid, &request.payload)
-        }
-        MEMORY_MSG_PROTECT => {
-            // FIX-APP-04: cross-PID mprotect requires PID 1 (init).
-            service.handle_protect(request.sender_pid, &request.payload)
-        }
-        MEMORY_MSG_QUERY => service.handle_query(request.sender_pid, &request.payload),
-        MEMORY_MSG_SHM_CREATE => {
-            shm_server::handle_create(&mut service, request.sender_pid, &request.payload)
-        }
-        MEMORY_MSG_SHM_ATTACH => {
-            shm_server::handle_attach(&mut service, request.sender_pid, &request.payload)
-        }
-        MEMORY_MSG_SHM_DESTROY => {
-            shm_server::handle_destroy(&mut service, request.sender_pid, &request.payload)
-        }
-        MEMORY_MSG_QUOTA_SET => service.handle_quota_set(request.sender_pid, &request.payload),
-        MEMORY_MSG_QUOTA_QUERY => service.handle_quota_query(request.sender_pid, &request.payload),
-        _ => MemoryReply::error(exo_syscall_abi::EINVAL),
-    }
-}
-
-exo_syscall_abi::ring1_panic_exit_handler!(b"");
+exo_syscall_abi::ring1_panic_exit_handler!(b"memory_server: panic\n");
