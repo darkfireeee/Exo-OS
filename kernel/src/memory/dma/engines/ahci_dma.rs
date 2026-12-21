@@ -187,7 +187,7 @@ pub struct AhciCommandHeader {
 impl AhciCommandHeader {
     /// `write` = true for Write DMA, false for Read DMA.
     pub fn new(fis_len_dw: u8, prdtl: u16, ctba: PhysAddr, write: bool) -> Self {
-        let mut dw0 = (fis_len_dw & 0x1F) as u32; // FIS length en DW
+        let mut dw0 = (fis_len_dw & 0x1F) as u32; // FIS length in DW
         dw0 |= (prdtl as u32) << 16;
         if write {
             dw0 |= 1 << 6;

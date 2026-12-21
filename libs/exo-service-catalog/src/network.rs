@@ -220,7 +220,7 @@ pub fn smoltcp_stress_signature(iterations: u32) -> u64 {
     acc
 }
 
-/// Descripteur de socket Ring 3 (`0x4000_0000 | idx`) conforme `PhoenixSafe`.
+/// Ring 3 socket descriptor (`0x4000_0000 | idx`), `PhoenixSafe`-compliant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExoNetSocket {
     pub raw_fd: i32,
