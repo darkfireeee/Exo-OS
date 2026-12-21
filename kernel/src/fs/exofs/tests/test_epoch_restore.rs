@@ -460,6 +460,7 @@ fn epoch_blob_bounded_catalog() {
 #[test]
 fn epoch_cleanup_old_blobs_at_boot() {
     let _dev = setup_disk(BLOCKS_4_MIB);
+    object_store::load_catalog_from_global_disk().expect("load blank catalog");
 
     let heap_end_4_mib = layout::heap_end_lba(DISK_SIZE_4_MIB, BLOCK_SIZE as u64)
         .expect("4 MiB disk has valid heap_end_lba");

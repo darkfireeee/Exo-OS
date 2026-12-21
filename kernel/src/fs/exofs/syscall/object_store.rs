@@ -24,6 +24,7 @@ const OBJECT_INDEX_ENTRY_SIZE: usize = 64;
 const OBJECT_INDEX_FREE_ENTRY_SIZE: usize = 16;
 
 static CATALOG_LOADED: AtomicBool = AtomicBool::new(false);
+static CATALOG_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistedBlobMapping {
@@ -400,6 +401,7 @@ impl ObjectStore {
         let mut inner = self.inner.lock();
         inner.reset();
         CATALOG_LOADED.store(false, Ordering::Release);
+        CATALOG_LOAD_FAILED.store(false, Ordering::Release);
     }
 }
 
@@ -538,6 +540,9 @@ pub fn mapping_disk_offset(blob_id: &BlobId) -> Option<crate::fs::exofs::core::D
 }
 
 fn ensure_catalog_loaded() -> ExofsResult<()> {
+    if CATALOG_LOAD_FAILED.load(Ordering::Acquire) {
+        return Err(ExofsError::InvalidState);
+    }
     if CATALOG_LOADED.load(Ordering::Acquire) || !virtio_adapter::has_global_disk() {
         return Ok(());
     }
@@ -723,6 +728,11 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
+    if CATALOG_LOAD_FAILED.load(Ordering::Acquire)
+        || !CATALOG_LOADED.load(Ordering::Acquire)
+    {
+        return Err(ExofsError::InvalidState);
+    }
     let (mappings, free_extents, next_lba, pending_zeros) =
         OBJECT_STORE.snapshot_catalog_and_pending_zeros()?;
     virtio_adapter::with_global_disk(|device| {
@@ -766,12 +776,21 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
         if sync {
             device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
         }
-        CATALOG_LOADED.store(true, Ordering::Release);
         Ok(true)
     })
 }
 
 pub fn load_catalog_from_global_disk() -> ExofsResult<bool> {
+    match load_catalog_from_global_disk_inner() {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            CATALOG_LOAD_FAILED.store(true, Ordering::Release);
+            Err(e)
+        }
+    }
+}
+
+fn load_catalog_from_global_disk_inner() -> ExofsResult<bool> {
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
@@ -809,6 +828,7 @@ pub fn load_catalog_from_global_disk() -> ExofsResult<bool> {
 }
 
 pub fn free_blob_mapping(blob_id: &BlobId) -> ExofsResult<Option<PersistedBlobMapping>> {
+    ensure_catalog_loaded()?;
     let freed = OBJECT_STORE.free_lba(blob_id)?;
     if freed.is_some() {
         let _ = persist_catalog_to_global_disk()?;

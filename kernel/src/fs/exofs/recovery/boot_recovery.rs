@@ -191,11 +191,10 @@ pub fn boot_recovery_sequence() -> ExofsResult<()> {
     if !virtio_adapter::has_global_disk() {
         return Ok(()); // No disk — ramdisk/blank mode.
     }
-    // Disk present. Load object catalog.
-    // Errors are intentionally ignored: on a blank disk the catalog
-    // does not exist yet — formatting happens after boot_recovery_sequence.
-    // This `let _ =` preserves the existing behavior.
-    let _ = object_store::load_catalog_from_global_disk();
+    if let Err(e) = object_store::load_catalog_from_global_disk() {
+        crate::fs::exofs::platform::boot_trace_pair(b'#', b'C');
+        return Err(e);
+    }
     restore_epoch_at_boot()?;
     Ok(())
 }
@@ -216,7 +215,7 @@ mod tests {
     fn test_boot_recovery_sequence_blank_disk() {
         // Install a blank mock disk: 2048 blocks * 512 B = 1 MiB.
         let _dev = crate::fs::exofs::tests::support::install_mock_disk(512, 2048);
-        // Blank disk — catalog load fails, error ignored.
+        // Blank disk (zeroed header) — catalog load succeeds with Ok(None).
         let r = boot_recovery_sequence();
         virtio_adapter::clear_global_disk_for_test();
         assert!(r.is_ok());
