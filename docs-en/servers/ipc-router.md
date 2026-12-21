@@ -1,4 +1,4 @@
-# `ipc_router` — Stratum 1 Directory & Authenticated Routing Server (PID 2)
+# `ipc_router` — Stratum 1 Directory & Authenticated Routing Server (Endpoint `2`, Nominal Boot PID `2`)
 
 > **Source of truth:** `servers/ipc_router/src/{lib,main,registry,exocordon,security_gate,router,load_balancer}.rs`, `libs/exo-srv-rt/src/lib.rs`, `servers/syscall_abi/src/lib.rs`, `kernel/src/security/ipc_policy.rs`, and `kernel/src/syscall/table/ipc/channel.rs`.
 
@@ -62,11 +62,11 @@ Every request is delivered inside the canonical 200-byte `IpcMessage` (`8`-byte 
 
 | Opcode | Name | Request Payload Layout | Authorization & Reply |
 | :---: | :--- | :--- | :--- |
-| `0` | `IPC_MSG_REGISTER` | `[0..4]` `endpoint: u32`, `[4]` `name_len: u8` (`1..=32`), `[5..5+name_len]` `name` | Rejects `sender_pid <= 2` and confined callers (`SANDBOX_FULL \| NO_RING1_CRITICAL_IPC`). Verifies `SYS_IPC_LOOKUP(name) == endpoint` **and** kernel-attested `peer_service_class(sender_pid) == service_id_for_name(name)`. Reaps stale dead owners on respawn; rejects live hijack attempts. No reply. |
+| `0` | `IPC_MSG_REGISTER` | `[0..4]` `endpoint: u32`, `[4]` `name_len: u8` (`1..=32`), `[5..5+name_len]` `name` | Rejects protected PIDs (`sender_pid <= 2 \|\| sender_pid == runtime_pid()`) and confined callers (`SANDBOX_FULL \| NO_RING1_CRITICAL_IPC`). Verifies `SYS_IPC_LOOKUP(name) == endpoint` **and** kernel-attested `peer_service_class(sender_pid) == service_id_for_name(name)`. Reaps stale dead owners on respawn; rejects live hijack attempts. No reply. |
 | `1` | `IPC_MSG_ROUTE` | `[0..4]` `dest_endpoint: u32`, `[4..]` `inner_payload` (`4..=188` bytes) | Runs `security_gate::check_route(...)`. On deny, records violation and emits non-blocking `EVENT_REPORT` to `exo_shield` (ep `10`). On allow, stamps `sender_pid` into `inner_payload[0..4]` and forwards via `router::forward_already_authorized(...)`. No reply from router. |
 | `2` | `IPC_MSG_HEARTBEAT` | Optional `[0..8]` `reply_endpoint: u64` (defaults to `sender_pid`) | Validates `reply_endpoint` belongs to `sender_pid` (blocks reflector attacks). Updates heartbeats in `router` (for all endpoints owned by `sender_pid`) and `load_balancer`. Replies 4 bytes `[router_pid: u32 LE]`. Compatible with `exosh bench ipc`. |
 | `3` | `IPC_MSG_LOOKUP` | `[0..8]` `reply_endpoint: u64`, `[8]` `name_len: u8`, `[9..9+name_len]` `name` | Validates `reply_endpoint`. Blocks all lookups under `SANDBOX_FULL` (`EPERM`) and critical service lookups under `NO_RING1_CRITICAL_IPC` (`EPERM`). Resolves local `Registry` with `SYS_IPC_LOOKUP` fallback. Replies 8 bytes `[status: i32 LE, endpoint: u32 LE]`. |
-| `4` | `IPC_MSG_UNREGISTER` | `[0..4]` `target_pid: u32`, optional `[4..12]` `reply_endpoint: u64` | Allowed only for `init_server` (`PID 1`), kernel-attested `exo_shield`, or self (`sender_pid == target_pid`). Rejects `target_pid <= 2`. Purges `Registry`, `exocordon`, `security_gate`, `load_balancer`, and dynamic routes. Optional 4-byte `[status: i32 LE]` reply. |
+| `4` | `IPC_MSG_UNREGISTER` | `[0..4]` `target_pid: u32`, optional `[4..12]` `reply_endpoint: u64` | Allowed only for `init_server` (`PID 1`), kernel-attested `exo_shield`, or self (`sender_pid == target_pid`). Rejects `target_pid <= 2 \|\| target_pid == runtime_pid()`. Purges `Registry`, `exocordon`, `security_gate`, `load_balancer`, and dynamic routes. Optional 4-byte `[status: i32 LE]` reply. |
 | `5` | `IPC_MSG_STATS` | `[0..8]` `reply_endpoint: u64` | Allowed for non-sandboxed `Init`, `ExoShield`, `Exosh`, and `ExoCompositor`. Replies 80-byte `RouterStatsWire` (`total_allowed`, `total_denied`, `audit_sent`, `audit_dropped`, `total_routed`, `total_dropped`, `total_bytes`, `soft_quarantine_count`, `registered_services`, `active_routes`, `dead_routes`, `ipc_recv_timeouts`, `_reserved`). |
 | `6` | `IPC_MSG_QUARANTINE_RELEASE` | `[0..4]` `target_pid: u32`, optional `[4..12]` `reply_endpoint: u64` | Strictly restricted to `init_server` (`PID 1`) or kernel-attested `exo_shield`. Resets `target_pid` violations and decrements `soft_quarantine_count`. Optional 4-byte `[status: i32 LE]` reply (`0` or `ENOENT`/`EPERM`). |
 
@@ -84,8 +84,8 @@ Every request is delivered inside the canonical 200-byte `IpcMessage` (`8`-byte 
    `router::stamp_routed_payload()` rejects `sender_pid == 0` and payloads `< 4` bytes, unconditionally overwriting `dst_buf[0..4]` with the kernel-authenticated `sender_pid` before forwarding.
 5. **Broadcast Per-Target Filtering**:
    `RoutePolicy::Broadcast` evaluates `exocordon::service_id_of_endpoint(dest)` and `exocordon::check_ipc_classes(src_class, dst_class)` independently for every active target route, preventing unauthorized cross-domain broadcast leakage.
-6. **Non-Blocking Audit Telemetry**:
-   `security_gate::audit_log_violation()` sends `EVENT_REPORT` to `exo_shield` (ep `10`) with `IPC_FLAG_TIMEOUT` (`nowait`, 0 ms timeout) so the router hot path cannot deadlock if `exo_shield`'s queue is full, while recording `audit_sent` and `audit_dropped` counters exposed via `IPC_MSG_STATS`.
+6. **Non-Blocking Authenticated Audit Telemetry**:
+   `security_gate::audit_log_violation()` resolves `exo_shield`'s live PID dynamically via `endpoint_owner_pid(10)`, maintains a single cached `ExoCapTokenWire` refreshed every `500 ms` (revoking the previous token via `exo_cap_revoke` so `SERVICE_CAP_META` never leaks slots), and sends `EVENT_REPORT` to `exo_shield` (ep `10`) with `IPC_FLAG_TIMEOUT` (`nowait`, 0 ms timeout) so the router hot path cannot deadlock while recording `audit_sent` and `audit_dropped` counters exposed via `IPC_MSG_STATS`.
 
 ---
 
@@ -109,7 +109,7 @@ python3 tools/audit_constants.py --fail-on-warn
 python3 tools/check_abi_sync.py
 python3 tools/check_module_hygiene.py
 python3 tools/scan_unsafe_contracts.py --dir servers --list | grep -i ipc_router
-semgrep --config tools/semgrep-rules/exoos.yaml --error servers/ipc_router
+semgrep --config tools/semgrep-rules/exoos.yaml --error --no-git-ignore servers/ipc_router
 ```
 
 Live QEMU adversarial verification for `ipc_router` sender-spoofing defense is implemented in `tests/exo-compliance/src/security_and_phoenix.rs` (`VAR-01`: `test_var01_ipc_router_sender_spoof_denied`), sending a valid 200-byte `IPC_MSG_ROUTE = 1` envelope targeting `crypto_server` (endpoint `4`) with a forged `sender_pid = 1` and verifying rejection without accepting malformed-envelope errors (`EINVAL`/`EMSGSIZE`) as false positives.

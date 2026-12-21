@@ -41,7 +41,7 @@ Requests arrive inside the canonical 200-byte `MemoryRequest` (`[sender_pid: u32
 | `7` | `MEMORY_MSG_SHM_DESTROY` | `[0..8]` `handle: u64` | Detaches caller's active attachment; destroys the region and releases owner quota once `share_count` reaches `0` (and reclaims exited owner's custom quota slot if `owner_exited` is set). `PID 1` may force-destroy when unattached. |
 | `8` | `MEMORY_MSG_QUOTA_SET` | `[0..4]` `target_pid: u32`, `[8..16]` `limit_bytes: u64` | `init_server` (`PID 1`) only (`EPERM` otherwise). Rejects `target_pid == 0` (`EINVAL`) and `limit_bytes < used_bytes` (`EBUSY`). Reclaims idle slots reset to `DEFAULT_LIMIT_BYTES`. Reply: `handle = pid`, `value0 = used_bytes`, `value1 = limit_bytes`. |
 | `9` | `MEMORY_MSG_QUOTA_QUERY` | `[0..4]` `requested_pid: u32` (`0` = self) | Allowed for self or `PID 1` (`EPERM` otherwise). Reply: `handle = pid`, `value0 = used_bytes`, `value1 = limit_bytes`, `flags = peak_bytes`. |
-| `10` | `MEMORY_MSG_CLEANUP_PID` | `[0..4]` `target_pid: u32` | Restricted to `PID 1` or kernel-attested `exo_shield`. Rejects `target_pid <= 2`. Frees all private regions, detaches SHM mappings (revoking `allowed_pid` and marking `owner_exited` if peers still hold a shared region), and frees the PID's quota slot once `used_bytes == 0`. Reply: `handle = target_pid`, `value0 = freed_regions`, `value1 = detached_shm`, `flags = freed_bytes`. |
+| `10` | `MEMORY_MSG_CLEANUP_PID` | `[0..4]` `target_pid: u32` | Restricted to `PID 1` or kernel-attested `exo_shield`. Rejects `target_pid <= 2`, `self_pid`, or live `SVC_IPC_BROKER`. Frees all private regions, detaches SHM mappings (revoking `allowed_pid` and marking `owner_exited` if peers still hold a shared region), and frees the PID's quota slot once `used_bytes == 0`. Reply: `handle = target_pid`, `value0 = freed_regions`, `value1 = detached_shm`, `flags = freed_bytes`. |
 | `11` | `MEMORY_MSG_STATS` | Empty | Restricted to `Init`, `ExoShield`, `Exosh`, and `ExoCompositor`. Reply: `handle = total_allocated_bytes`, `value0 = active \| (shared << 16) \| (tracked_pids << 32)`, `value1 = total_allocs`, `flags = (total_frees & 0xFFFF_FFFF) \| (denied_requests << 32)`. |
 
 ---
@@ -71,5 +71,5 @@ cargo check -p exo-memory-server --target x86_64-exo-userspace.json \
 
 # SAFETY contract audit & Semgrep rules
 python3 tools/scan_unsafe_contracts.py --dir servers --list | grep -i memory_server
-semgrep --config tools/semgrep-rules/exoos.yaml --error servers/memory_server
+semgrep --config tools/semgrep-rules/exoos.yaml --error --no-git-ignore servers/memory_server
 ```

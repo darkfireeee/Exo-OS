@@ -79,7 +79,7 @@ python3 tools/check_phoenix_strata.py
 python3 tools/check_abi_sync.py
 python3 tools/check_module_hygiene.py
 python3 tools/scan_unsafe_contracts.py --dir servers --list | grep -i init_server
-semgrep --config tools/semgrep-rules/exoos.yaml --error servers/init_server
+semgrep --config tools/semgrep-rules/exoos.yaml --error --no-git-ignore servers/init_server
 ```
 
 Live QEMU compliance test `VAR-16` in `tests/exo-compliance/src/security_and_phoenix.rs` probes unauthorized `INIT_MSG_STOP (2)` and `INIT_MSG_POWER_ACTION (10)` against `init_server` (corrected from the stale unknown opcode `12`).

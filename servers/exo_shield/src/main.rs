@@ -144,10 +144,11 @@ pub extern "C" fn _start() -> ! {
         let reply = handle_request(&req, payload_len);
 
         // Never reply to kernel telemetry (sender_pid == 0) or fire-and-forget
-        // `EVENT_REPORT` notifications from ipc_router (PID 2), which would
-        // inject a spurious 60-byte reply into ipc_router's request endpoint.
-        let suppress_reply =
-            req.sender_pid == 0 || (req.sender_pid == 2 && req.msg_type == EVENT_REPORT);
+        // `EVENT_REPORT` notifications from `ipc_router` (nominal PID 2 or respawned
+        // `SVC_IPC_BROKER`), which would inject a spurious 60-byte reply into its mailbox.
+        let is_broker = req.sender_pid == 2
+            || syscall::peer_service_class(req.sender_pid) == syscall::SVC_IPC_BROKER;
+        let suppress_reply = req.sender_pid == 0 || (is_broker && req.msg_type == EVENT_REPORT);
         if !suppress_reply {
             let reply_flags = syscall::ipc_send_timeout_flags(IPC_REPLY_TIMEOUT_MS);
             // SAFETY: `reply` is a valid `#[repr(C)]` buffer of exact size `size_of::<ShieldReply>()`.

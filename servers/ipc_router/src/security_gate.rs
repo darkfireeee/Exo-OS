@@ -12,6 +12,7 @@
 //!   tracking delivery vs drop telemetry.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use spin::Mutex;
 
 use super::exocordon::{self, ServiceId};
 use exo_syscall_abi;
@@ -284,8 +285,68 @@ pub fn is_quarantined(pid: u32) -> bool {
     get_violation_count(pid) >= SOFT_QUARANTINE_THRESHOLD
 }
 
+/// Refresh cached audit capability token every 500 ms (half of the 1 s ExoKairos TTL)
+/// so `audit_log_violation()` never leaks `SERVICE_CAP_META` slots under violation bursts.
+const AUDIT_CAP_REFRESH_NS: u64 = 500_000_000;
+
+struct CachedAuditCap {
+    target_pid: u32,
+    minted_ns: u64,
+    token: exo_syscall_abi::ExoCapTokenWire,
+}
+
+impl CachedAuditCap {
+    const fn empty() -> Self {
+        Self {
+            target_pid: 0,
+            minted_ns: 0,
+            token: exo_syscall_abi::ExoCapTokenWire::empty(),
+        }
+    }
+}
+
+static AUDIT_SHIELD_CAP: Mutex<CachedAuditCap> = Mutex::new(CachedAuditCap::empty());
+
+fn acquire_shield_audit_token(shield_pid: u32) -> Option<exo_syscall_abi::ExoCapTokenWire> {
+    let now = crate::monotonic_ns();
+    let mut cache = AUDIT_SHIELD_CAP.lock();
+    let expired = now.saturating_sub(cache.minted_ns) >= AUDIT_CAP_REFRESH_NS;
+    if cache.target_pid == shield_pid && !cache.token.is_empty() && !expired {
+        return Some(cache.token);
+    }
+
+    let old_oid = cache.token.object_id();
+    if old_oid != 0 && old_oid <= u32::MAX as u64 {
+        // SAFETY: `old_oid` is the capability handle previously minted by `exo_cap_create`.
+        let _ = unsafe { exo_syscall_abi::exo_cap_revoke(old_oid as u32) };
+    }
+    cache.token = exo_syscall_abi::ExoCapTokenWire::empty();
+    cache.target_pid = 0;
+    cache.minted_ns = 0;
+
+    let mut fresh = exo_syscall_abi::ExoCapTokenWire::empty();
+    // SAFETY: `fresh` is a valid stack buffer of `EXO_CAP_TOKEN_WIRE_SIZE` bytes.
+    let rc = unsafe {
+        exo_syscall_abi::exo_cap_create(
+            exo_syscall_abi::EXO_CAP_TYPE_IPC_ENDPOINT,
+            exo_syscall_abi::EXO_CAP_RIGHT_IPC_SEND,
+            shield_pid,
+            &mut fresh,
+        )
+    };
+    if rc >= 0 && !fresh.is_empty() {
+        cache.target_pid = shield_pid;
+        cache.minted_ns = now;
+        cache.token = fresh;
+        Some(fresh)
+    } else {
+        None
+    }
+}
+
 /// Forwards an IPC violation audit event (`EVENT_REPORT`) to `exo_shield` (endpoint `10`)
-/// using a non-blocking send so the router hot path never stalls.
+/// using a non-blocking send and a cached, TTL-refreshed capability token bound to
+/// `exo_shield`'s live runtime PID so the router hot path never stalls or leaks cap slots.
 pub fn audit_log_violation(
     src_pid: u32,
     dst_endpoint: u32,
@@ -294,28 +355,24 @@ pub fn audit_log_violation(
 ) {
     // Do not call `record_violation()` here — `check_route()` already counted it.
     const EXO_SHIELD_ENDPOINT: u64 = 10;
-    const IPC_ROUTER_PID: u32 = 2;
+    const IPC_ROUTER_NOMINAL_PID: u32 = 2;
     const MSG_EVENT_REPORT: u32 = 1;
     const EVENT_TYPE_IPC: u8 = 5;
     const THREAT_LEVEL_HIGH: u8 = 2;
     const CAP_TOKEN_OFFSET: usize = exo_syscall_abi::IPC_CAP_TOKEN_PAYLOAD_OFFSET;
 
-    // Resolve exo_shield's live PID when registered; fall back to endpoint 10 otherwise.
-    let shield_pid = exocordon::live_pid_of(ServiceId::ExoShield).unwrap_or(EXO_SHIELD_ENDPOINT as u32);
-    let mut cap_token = exo_syscall_abi::ExoCapTokenWire::empty();
-    // SAFETY: `cap_token` is a valid stack buffer of `EXO_CAP_TOKEN_WIRE_SIZE` bytes.
-    let cap_rc = unsafe {
-        exo_syscall_abi::exo_cap_create(
-            exo_syscall_abi::EXO_CAP_TYPE_IPC_ENDPOINT,
-            exo_syscall_abi::EXO_CAP_RIGHT_IPC_SEND,
-            shield_pid,
-            &mut cap_token,
-        )
+    // Resolve `exo_shield`'s live kernel-attested owner PID dynamically (works on boot
+    // and after ExoPhoenix cold respawn; never fall back to endpoint ID 10 as a PID).
+    let Some(shield_pid) = exo_syscall_abi::endpoint_owner_pid(EXO_SHIELD_ENDPOINT)
+        .or_else(|| exocordon::live_pid_of(ServiceId::ExoShield))
+    else {
+        AUDIT_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
     };
-    if cap_rc < 0 {
-        // Still attempt delivery: exo_shield allows ipc_router (PID 2) via policy rule 1.
-        cap_token = exo_syscall_abi::ExoCapTokenWire::empty();
-    }
+    let Some(cap_token) = acquire_shield_audit_token(shield_pid) else {
+        AUDIT_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
 
     // SAFETY: `SYS_GETPID` takes no pointer arguments and cannot fault.
     let self_pid = unsafe { exo_syscall_abi::syscall0(exo_syscall_abi::SYS_GETPID) };
@@ -323,7 +380,7 @@ pub fn audit_log_violation(
     msg.sender_pid = if self_pid > 0 {
         self_pid as u32
     } else {
-        IPC_ROUTER_PID
+        IPC_ROUTER_NOMINAL_PID
     };
     msg.msg_type = MSG_EVENT_REPORT;
     msg.payload[0..4].copy_from_slice(&src_pid.to_le_bytes());
@@ -425,6 +482,7 @@ pub fn security_gate_init() {
     SOFT_QUARANTINE_COUNT.store(0, Ordering::Release);
     AUDIT_SENT.store(0, Ordering::Release);
     AUDIT_DROPPED.store(0, Ordering::Release);
+    *AUDIT_SHIELD_CAP.lock() = CachedAuditCap::empty();
     for s in PID_STATS.iter() {
         s.pid.store(0, Ordering::Release);
         s.violations.store(0, Ordering::Release);

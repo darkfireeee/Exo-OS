@@ -4,11 +4,14 @@ use exo_shield::{behavioral, engine, forensics, hooks, ipc_gate, ml, network, sa
 use exo_syscall_abi as syscall;
 
 /// Returns `true` for infrastructure PIDs that must never be quarantined or killed:
-/// kernel (`0`), `init_server` (`1`), `ipc_router` (`2`), and `exo_shield` itself.
+/// kernel (`0`), `init_server` (`1`), `ipc_router` (nominal PID `2` or respawned
+/// `SVC_IPC_BROKER`), and `exo_shield` itself.
 #[inline]
 pub fn is_protected_pid(pid: u32) -> bool {
     let self_pid = runtime_pid();
-    pid <= 2 || (self_pid != 0 && pid == self_pid)
+    pid <= 2
+        || (self_pid != 0 && pid == self_pid)
+        || syscall::peer_service_class(pid) == syscall::SVC_IPC_BROKER
 }
 
 #[derive(Clone, Copy)]

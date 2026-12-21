@@ -35,6 +35,22 @@ const IPC_PAYLOAD_SIZE: usize = syscall::IPC_INLINE_PAYLOAD_SIZE;
 // --- no_std globals (no heap) ---
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static IPC_RECV_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static RUNTIME_PID: AtomicU32 = AtomicU32::new(2);
+
+#[inline]
+fn runtime_pid() -> u32 {
+    let pid = RUNTIME_PID.load(Ordering::Acquire);
+    if pid == 0 {
+        2
+    } else {
+        pid
+    }
+}
+
+#[inline]
+fn is_protected_infrastructure_pid(pid: u32) -> bool {
+    pid <= 2 || pid == runtime_pid()
+}
 
 fn debug_write(bytes: &[u8]) {
     // SAFETY: `bytes` is a valid slice pointing to readable memory for `bytes.len()` bytes.
@@ -147,7 +163,7 @@ fn kernel_ipc_lookup(name: &[u8]) -> Option<u32> {
 
 /// Cleans up all router state owned by an exited or unregistered PID.
 fn cleanup_pid(registry: &mut Registry, target_pid: u32) {
-    if target_pid <= 2 {
+    if is_protected_infrastructure_pid(target_pid) {
         return;
     }
     let mut owned_eps = [0u32; 16];
@@ -165,7 +181,7 @@ fn cleanup_pid(registry: &mut Registry, target_pid: u32) {
 }
 
 fn handle_register(registry: &mut Registry, sender_pid: u32, payload: &[u8]) {
-    if sender_pid <= 2 || payload.len() < 5 {
+    if is_protected_infrastructure_pid(sender_pid) || payload.len() < 5 {
         return;
     }
     let restrictions = syscall::peer_restrictions(sender_pid);
@@ -301,9 +317,7 @@ fn handle_heartbeat(registry: &Registry, sender_pid: u32, payload: &[u8]) {
         return;
     };
 
-    // SAFETY: `SYS_GETPID` takes no pointer arguments and cannot fault.
-    let our_pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
-    let pid_bytes = (our_pid as u32).to_le_bytes();
+    let pid_bytes = runtime_pid().to_le_bytes();
     let _ = send_reply_bytes(reply_endpoint, &pid_bytes);
 }
 
@@ -376,7 +390,7 @@ fn handle_unregister(registry: &mut Registry, sender_pid: u32, payload: &[u8]) {
         }
         return;
     }
-    if target_pid <= 2 {
+    if is_protected_infrastructure_pid(target_pid) {
         if let Some(ep) = reply_endpoint {
             send_status_reply(ep, syscall::EINVAL as i32);
         }
@@ -472,6 +486,11 @@ pub extern "C" fn _start() -> ! {
     // ── 1. Register with the kernel as the IPC router ─────────────────────
     let name = b"ipc_router";
     debug_write(b"ipc_router: boot\n");
+    // SAFETY: `SYS_GETPID` takes no pointer arguments and cannot fault.
+    let our_pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
+    if our_pid > 0 {
+        RUNTIME_PID.store(our_pid as u32, Ordering::Release);
+    }
     // SAFETY: `name` points to a valid static byte slice of length `name.len()`.
     let _ = unsafe {
         syscall::syscall3(
