@@ -372,15 +372,16 @@ impl ObjectStore {
         next_lba: u64,
         heap_end: Option<u64>,
     ) -> ExofsResult<()> {
-        let mut inner = self.inner.lock();
-        inner.reset();
+        // Build the new state off-lock so an allocation failure leaves the
+        // existing in-memory catalog intact.
+        let mut local = ObjectStoreInner::new();
         let mut computed_next = next_lba;
         let mut i = 0usize;
         while i < mappings.len() {
             let (blob_id, mapping) = mappings[i];
             computed_next =
                 computed_next.max(mapping.base_lba.saturating_add(mapping.allocated_blocks));
-            inner.map.insert(blob_id, mapping);
+            local.map.insert(blob_id, mapping);
             i = i.wrapping_add(1);
         }
         if let Some(end) = heap_end {
@@ -389,10 +390,16 @@ impl ObjectStore {
         let mut j = 0usize;
         while j < free_extents.len() {
             let ext = free_extents[j];
-            inner.add_free_extent(ext.base_lba, ext.blocks, heap_end)?;
+            local.add_free_extent(ext.base_lba, ext.blocks, heap_end)?;
             j = j.wrapping_add(1);
         }
-        inner.next_lba = computed_next;
+        local.next_lba = computed_next;
+
+        let mut inner = self.inner.lock();
+        inner.map = local.map;
+        inner.free_extents = local.free_extents;
+        inner.next_lba = local.next_lba;
+        inner.pending_zero_ranges.clear();
         Ok(())
     }
 
