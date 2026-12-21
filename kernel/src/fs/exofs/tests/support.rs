@@ -2,6 +2,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicI32, Ordering};
 use spin::Mutex;
 
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
@@ -18,9 +19,24 @@ use crate::fs::exofs::syscall::open_by_path::sys_exofs_open_by_path;
 use crate::fs::exofs::syscall::readdir::sys_exofs_readdir;
 use crate::fs::exofs::syscall::validation::EXOFS_PATH_MAX;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailMode {
+    FailRead,
+    FailWrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskOp {
+    Write(u64),
+    Flush,
+}
+
 pub(crate) struct MockBlockDevice {
     storage: Mutex<Vec<u8>>,
     block_size: u32,
+    fail_ranges: Mutex<Vec<(u64, u64, FailMode)>>,
+    crash_remaining: AtomicI32,
+    op_log: Mutex<Vec<DiskOp>>,
 }
 
 impl MockBlockDevice {
@@ -28,6 +44,78 @@ impl MockBlockDevice {
         Self {
             storage: Mutex::new(alloc::vec![0u8; block_size as usize * blocks]),
             block_size,
+            fail_ranges: Mutex::new(Vec::new()),
+            crash_remaining: AtomicI32::new(-1),
+            op_log: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn inject_failure(&self, lba_start: u64, lba_count: u64, mode: FailMode) {
+        self.fail_ranges.lock().push((lba_start, lba_count, mode));
+    }
+
+    pub(crate) fn clear_failures(&self) {
+        self.fail_ranges.lock().clear();
+    }
+
+    pub(crate) fn set_crash_after(&self, n: u32) {
+        let clamped = i32::try_from(n).unwrap_or(i32::MAX);
+        self.crash_remaining.store(clamped, Ordering::Release);
+    }
+
+    pub(crate) fn clear_crash(&self) {
+        self.crash_remaining.store(-1, Ordering::Release);
+    }
+
+    pub(crate) fn snapshot_storage(&self) -> Vec<u8> {
+        self.storage.lock().clone()
+    }
+
+    pub(crate) fn restore_storage(&self, data: &[u8]) {
+        let mut storage = self.storage.lock();
+        assert_eq!(
+            storage.len(),
+            data.len(),
+            "restore_storage length mismatch"
+        );
+        storage.copy_from_slice(data);
+    }
+
+    pub(crate) fn clear_op_log(&self) {
+        self.op_log.lock().clear();
+    }
+
+    pub(crate) fn take_op_log(&self) -> Vec<DiskOp> {
+        let mut log = self.op_log.lock();
+        core::mem::take(&mut *log)
+    }
+
+    fn has_injected_failure(&self, lba: u64, mode: FailMode) -> bool {
+        let ranges = self.fail_ranges.lock();
+        for &(start, count, m) in ranges.iter() {
+            if m == mode && lba >= start && lba < start.saturating_add(count) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn consume_crash_budget(&self) -> ExofsResult<()> {
+        loop {
+            let cur = self.crash_remaining.load(Ordering::Acquire);
+            if cur < 0 {
+                return Ok(());
+            }
+            if cur == 0 {
+                return Err(ExofsError::IoError);
+            }
+            if self
+                .crash_remaining
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(());
+            }
         }
     }
 }
@@ -37,6 +125,9 @@ impl BlockDevice for MockBlockDevice {
         let block_size = self.block_size as usize;
         if buf.len() != block_size {
             return Err(ExofsError::InvalidArgument);
+        }
+        if self.has_injected_failure(lba, FailMode::FailRead) {
+            return Err(ExofsError::IoError);
         }
         let start = lba as usize * block_size;
         let end = start.saturating_add(block_size);
@@ -53,6 +144,10 @@ impl BlockDevice for MockBlockDevice {
         if buf.len() != block_size {
             return Err(ExofsError::InvalidArgument);
         }
+        if self.has_injected_failure(lba, FailMode::FailWrite) {
+            return Err(ExofsError::IoError);
+        }
+        self.consume_crash_budget()?;
         let start = lba as usize * block_size;
         let end = start.saturating_add(block_size);
         let mut storage = self.storage.lock();
@@ -60,6 +155,8 @@ impl BlockDevice for MockBlockDevice {
             return Err(ExofsError::IoError);
         }
         storage[start..end].copy_from_slice(buf);
+        drop(storage);
+        self.op_log.lock().push(DiskOp::Write(lba));
         Ok(())
     }
 
@@ -72,6 +169,8 @@ impl BlockDevice for MockBlockDevice {
     }
 
     fn flush(&self) -> ExofsResult<()> {
+        self.consume_crash_budget()?;
+        self.op_log.lock().push(DiskOp::Flush);
         Ok(())
     }
 }
