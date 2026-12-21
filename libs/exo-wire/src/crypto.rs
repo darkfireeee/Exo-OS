@@ -3,8 +3,12 @@
 use crate::ipc::IPC_KERNEL_MAX_MSG_SIZE;
 use exo_abi::ExoCapTokenWire;
 
+/// Legacy nominal PID constant. At runtime `crypto_server` receives a dynamic PID from
+/// `init_server` (and a new PID on ExoPhoenix cold respawn); clients MUST resolve its live
+/// PID via `endpoint_owner_pid(CRYPTO_SERVER_ENDPOINT)` instead of hardcoding this value.
 pub const CRYPTO_SERVER_PID: u32 = 5;
 pub const CRYPTO_PROTOCOL_VERSION: u8 = 3;
+pub const CRYPTO_REQUEST_HEADER_SIZE: usize = 40;
 pub const CRYPTO_REQUEST_PAYLOAD_SIZE: usize = 200;
 pub const CRYPTO_REPLY_DATA_SIZE: usize = 224;
 

@@ -4,7 +4,7 @@
 use crate::cap::ExoCapTokenWire;
 use crate::numbers::{
     SYS_EXOFS_OBJECT_OPEN, SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_READDIR,
-    SYS_EXO_CAP_CHECK, SYS_EXO_CAP_CREATE,
+    SYS_EXO_CAP_CHECK, SYS_EXO_CAP_CREATE, SYS_EXO_CAP_REVOKE,
 };
 use crate::posix_consts::{ExofsOpenArgs, ExofsPathResolveResult};
 
@@ -120,6 +120,7 @@ pub unsafe fn exo_cap_check(
     target_pid: u32,
     expected_type: u32,
 ) -> i64 {
+    // SAFETY: caller guarantees `token` is a valid readable 20-byte wire capability token.
     unsafe {
         syscall4(
             SYS_EXO_CAP_CHECK,
@@ -129,6 +130,16 @@ pub unsafe fn exo_cap_check(
             expected_type as u64,
         )
     }
+}
+
+/// Revokes a capability token by its `u32` handle (`token.object_id() as u32`).
+///
+/// # Safety
+/// Caller must pass a valid capability handle owned by the calling process.
+#[inline(always)]
+pub unsafe fn exo_cap_revoke(handle: u32) -> i64 {
+    // SAFETY: `SYS_EXO_CAP_REVOKE` takes a scalar `u32` handle with no pointer arguments.
+    unsafe { syscall1(SYS_EXO_CAP_REVOKE, handle as u64) }
 }
 
 /// # Safety

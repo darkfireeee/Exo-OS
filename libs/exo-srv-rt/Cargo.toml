@@ -11,6 +11,9 @@ description = "Exo-OS #![no_std] micro-runtime for Ring 1 servers and hardware d
 name = "exo_srv_rt"
 path = "src/lib.rs"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("exo"))'] }
+
 [dependencies]
 exo-abi = { path = "../exo-abi" }
 exo-wire = { path = "../exo-wire" }

@@ -141,8 +141,9 @@ pub fn peer_service_class(pid: u32) -> u8 {
     if pid == 1 {
         return SVC_INIT_SERVER;
     }
-    #[cfg(target_os = "none")]
+    #[cfg(any(target_os = "none", target_os = "exo"))]
     {
+        // SAFETY: `SYS_EXO_PLEDGE(0, 2, pid)` is a read-only kernel query with scalar arguments.
         let rc = unsafe { syscall3(SYS_EXO_PLEDGE, 0, 2, pid as u64) };
         if rc >= 0 && rc <= 255 {
             rc as u8
@@ -150,7 +151,7 @@ pub fn peer_service_class(pid: u32) -> u8 {
             SVC_UNKNOWN
         }
     }
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(any(target_os = "none", target_os = "exo")))]
     {
         SVC_UNKNOWN
     }
@@ -162,8 +163,9 @@ pub fn peer_restrictions(pid: u32) -> u32 {
     if pid == 0 {
         return 0;
     }
-    #[cfg(target_os = "none")]
+    #[cfg(any(target_os = "none", target_os = "exo"))]
     {
+        // SAFETY: `SYS_EXO_PLEDGE(0, 3, pid)` is a read-only kernel query with scalar arguments.
         let rc = unsafe { syscall3(SYS_EXO_PLEDGE, 0, 3, pid as u64) };
         if rc >= 0 {
             rc as u32
@@ -171,9 +173,34 @@ pub fn peer_restrictions(pid: u32) -> u32 {
             0
         }
     }
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(any(target_os = "none", target_os = "exo")))]
     {
         0
+    }
+}
+
+/// Queries the live runtime PID owning registered IPC `endpoint` (system services / PID 1 only).
+///
+/// Replaces hardcoded legacy PIDs (such as `CRYPTO_SERVER_PID = 5`) so clients remain
+/// aligned with dynamic `init_server` PID assignment and ExoPhoenix cold respawns.
+#[inline]
+pub fn endpoint_owner_pid(endpoint: u64) -> Option<u32> {
+    if endpoint == 0 {
+        return None;
+    }
+    #[cfg(any(target_os = "none", target_os = "exo"))]
+    {
+        // SAFETY: `SYS_EXO_PLEDGE(0, 4, endpoint)` is a read-only kernel query with scalar arguments.
+        let rc = unsafe { syscall3(SYS_EXO_PLEDGE, 0, 4, endpoint) };
+        if rc > 0 && rc <= u32::MAX as i64 {
+            Some(rc as u32)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "none", target_os = "exo")))]
+    {
+        None
     }
 }
 

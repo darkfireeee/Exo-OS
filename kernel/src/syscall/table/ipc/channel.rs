@@ -13,6 +13,10 @@ pub(super) const IPC_RECV_TIMEOUT_FLAG: u64 = 0x0001;
 pub(super) const IPC_FLAG_INJECT_SRC_PID: u64 = 0x0002;
 pub(super) const CRYPTO_SERVER_ENDPOINT_ID: u64 = 4;
 pub(super) const CRYPTO_PHOENIX_WAKE_ENTROPY: u32 = 255;
+/// Canonical `exo_wire::CryptoRequest` wire size (`40`-byte header + `200`-byte payload)
+/// and byte offset of its inline 20-byte `ExoCapTokenWire`.
+const CRYPTO_REQUEST_WIRE_SIZE: usize = 240;
+const CRYPTO_REQUEST_CAP_TOKEN_OFFSET: usize = 20;
 
 /// Stack/heap threshold switch for `sys_exo_ipc_call`.
 const STACK_RPC_BUF_MAX: usize = 512;
@@ -107,8 +111,18 @@ pub(super) fn validate_ipc_envelope_auth(
         }
     }
     // Non-ephemeral ABI non-format messages -> explicit rejection + audit.
-    if payload.len() != ABI_IPC_ENVELOPE_SIZE {
-        let dst_pid = exo_ipc_endpoint_pid(endpoint);
+    // `CryptoServer` uses the canonical 240-byte `CryptoRequest` wire envelope whose
+    // 20-byte `ExoCapTokenWire` lives at bytes `[20..40]`, while standard 200-byte
+    // envelopes carry `ExoCapTokenWire` at `[180..200]`.
+    let dst_pid = exo_ipc_endpoint_pid(endpoint);
+    let dst_class = crate::security::service_class_of(crate::process::core::pid::Pid(dst_pid));
+    let token_offset = if payload.len() == ABI_IPC_ENVELOPE_SIZE {
+        IPC_CAP_TOKEN_OFFSET
+    } else if dst_class == crate::security::ServiceClass::CryptoServer
+        && payload.len() == CRYPTO_REQUEST_WIRE_SIZE
+    {
+        CRYPTO_REQUEST_CAP_TOKEN_OFFSET
+    } else {
         crate::security::shield_feed::push_event(
             caller_pid,
             crate::security::shield_feed::event_type::IPC,
@@ -118,10 +132,10 @@ pub(super) fn validate_ipc_envelope_auth(
             payload.len() as u64,
         );
         return Err(EACCES);
-    }
+    };
 
-    let token_end = IPC_CAP_TOKEN_OFFSET + IPC_CAP_TOKEN_SIZE;
-    let Some(token_slice) = payload.get(IPC_CAP_TOKEN_OFFSET..token_end) else {
+    let token_end = token_offset + IPC_CAP_TOKEN_SIZE;
+    let Some(token_slice) = payload.get(token_offset..token_end) else {
         return Err(EINVAL);
     };
     if IPC_CAP_TOKEN_SIZE != crate::security::CAP_TOKEN_WIRE_SIZE {

@@ -79,7 +79,7 @@ struct PhoenixWakeRequest {
 
 const _: () = assert!(
     core::mem::size_of::<PhoenixWakeRequest>() <= crate::ipc::core::constants::MAX_MSG_SIZE,
-    "PhoenixWakeRequest dépasse MAX_MSG_SIZE"
+    "PhoenixWakeRequest exceeds MAX_MSG_SIZE"
 );
 
 fn phoenix_wake_reply_endpoint(
@@ -194,11 +194,29 @@ fn handoff_flag_acquire() -> u64 {
 }
 
 fn phoenix_wake_entropy() -> u64 {
-    tsc::read_tsc()
-        ^ ((current_apic_id() as u64) << 32)
-        ^ handoff_flag_acquire()
-        ^ read_apic_timestamp_ticks() as u64
-        ^ FORGE_FAILURE_COUNT.load(Ordering::Acquire) as u64
+    // Lock-free entropy gathering (respects invariant S1: zero spinlocks in handoff):
+    // mixes hardware RDRAND (when supported) with TSC, APIC ID, SSR handoff state,
+    // APIC timer ticks, and forge failure counter, then conditions via BLAKE3.
+    let mut pool = [0u8; 56];
+    let _ = crate::security::crypto::rng::rdrand_fill(&mut pool[0..16]);
+    pool[16..24].copy_from_slice(&tsc::read_tsc().to_le_bytes());
+    pool[24..32].copy_from_slice(&((current_apic_id() as u64) << 32).to_le_bytes());
+    pool[32..40].copy_from_slice(&handoff_flag_acquire().to_le_bytes());
+    pool[40..48].copy_from_slice(&(read_apic_timestamp_ticks() as u64).to_le_bytes());
+    pool[48..56].copy_from_slice(&(FORGE_FAILURE_COUNT.load(Ordering::Acquire) as u64).to_le_bytes());
+
+    let conditioned = blake3::derive_key("Exo-OS ExoPhoenix wake-entropy v1", &pool);
+    u64::from_le_bytes([
+        conditioned[0],
+        conditioned[1],
+        conditioned[2],
+        conditioned[3],
+        conditioned[4],
+        conditioned[5],
+        conditioned[6],
+        conditioned[7],
+    ])
+    .max(1)
 }
 
 pub(crate) fn find_crypto_server_runtime_pid() -> Option<u32> {
@@ -1005,7 +1023,17 @@ pub fn force_phoenix_switch_cycle_with_mode(
     let epoch_id = if crate::ipc::endpoint::lookup_endpoint(b"crypto_server").is_some() {
         match notify_crypto_server_phoenix_wake_with_timeout(PHOENIX_FORCE_CRYPTO_TIMEOUT_NS) {
             Ok(ep) => ep,
-            Err(_) => PHOENIX_FALLBACK_EPOCH.fetch_add(1, Ordering::AcqRel) + 1,
+            Err(_) => {
+                // Record degraded fallback explicitly in ExoLedger so a missed crypto_server
+                // reseed ACK is never silently hidden behind a monotonic fallback epoch.
+                crate::security::exoledger::exo_ledger_append(
+                    crate::security::exoledger::ActionTag::Custom {
+                        tag: 0x0504_0001,
+                        data: cycle_id as u64,
+                    },
+                );
+                PHOENIX_FALLBACK_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+            }
         }
     } else {
         PHOENIX_FALLBACK_EPOCH.fetch_add(1, Ordering::AcqRel) + 1

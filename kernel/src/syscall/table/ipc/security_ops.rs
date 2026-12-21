@@ -160,13 +160,26 @@ pub fn sys_exo_pledge(promises: u64, flags: u64, a3: u64, _a4: u64, _a5: u64, _a
     if promises == 0 && flags == 1 {
         return crate::security::zero_trust::process_restrictions(caller_pid) as i64;
     }
-    // FIX-11..FIX-15: Kernel-attested Ring 1 peer identity & zero-trust restriction queries.
-    // Strictly restricted to PID 1 (`init_server`) and kernel-attested Ring 1 services.
-    if promises == 0 && (flags == 2 || flags == 3) {
+    // FIX-11..FIX-15: Kernel-attested Ring 1 peer identity, zero-trust restriction,
+    // and live registered service endpoint owner PID queries.
+    // Strictly restricted to PID 1 (`init_server`) and kernel-attested system services.
+    if promises == 0 && (flags == 2 || flags == 3 || flags == 4) {
         let caller_class =
             crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(caller_pid));
         if caller_pid != 1 && caller_class == crate::security::ipc_policy::ServiceClass::Unknown {
             return EPERM;
+        }
+        if flags == 4 {
+            return match super::endpoints::ipc_endpoint_owner_pid(a3) {
+                Some(owner_pid) if owner_pid != 0 => {
+                    #[cfg(not(test))]
+                    if !crate::process::is_alive(owner_pid) {
+                        return ENOENT;
+                    }
+                    owner_pid as i64
+                }
+                _ => ENOENT,
+            };
         }
         let target_pid = match checked_u32_sysarg(a3) {
             Ok(v) => v,

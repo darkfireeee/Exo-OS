@@ -472,12 +472,12 @@ pub unsafe fn pks_restore_for_normal_ops() {
     // Restore operational domains:
     // - Caps: ReadWrite (capability tables must be accessible)
     // - TcbHot: ReadWrite (TCB _cold_reserve accessible by scheduler)
-    // - Credentials: REMAINS Disabled (access solely via crypto_server)
-    //   (will be temporarily restored by crypto operations)
+    // - Credentials: REMAINS Disabled (Ring 0 hardware PKS domain only temporarily
+    //   enabled inside Ring 0 credential paths via `pks_with_domain`; Stratum 1
+    //   `crypto_server` runs in hardware DPL 3 and cannot write `IA32_PKRS`).
     restore_domain(PksDomain::Caps);
     restore_domain(PksDomain::TcbHot);
-    // Credentials remains revoked — must be explicitly restored by
-    // crypto_server via restore_domain(PksDomain::Credentials)
+    // Credentials remains revoked until a Ring 0 path explicitly scopes access.
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
