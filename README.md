@@ -9,13 +9,13 @@
                ╚══════╝╚═╝  ╚═╝ ╚═════╝       ╚═════╝ ╚══════╝
 ```
 
-### High-Performance, Fault-Tolerant Hybrid Microkernel
+### Research Platform for Fault-Tolerant Hybrid Kernel Design & Hardware Confinement
 
-[![Status](https://img.shields.io/badge/status-v0.2.0%20Strata-22c55e?style=flat-square)](.)
-[![Rust](https://img.shields.io/badge/Rust-no__std%20%2B%20std%20(target__os%3Dexo)-orange?style=flat-square&logo=rust)](.)
+[![Status](https://img.shields.io/badge/status-v0.2.0%20Strata-22c55e?style=flat-square)](CLAIMS.md)
+[![Profile](https://img.shields.io/badge/profile-pure%20Rust%20%2B%20asm%20%7C%20compat-orange?style=flat-square&logo=rust)](CLAIMS.md)
 [![Arch](https://img.shields.io/badge/target-x86__64--unknown--exo-blue?style=flat-square)](.)
-[![Proofs](https://img.shields.io/badge/proofs-Coq%20%C2%B7%20TLA%2B-8b5cf6?style=flat-square)](.)
-[![Crypto](https://img.shields.io/badge/crypto-XChaCha20--Poly1305-22c55e?style=flat-square)](.)
+[![Models](https://img.shields.io/badge/models-TLA%2B%20(Monte%20Carlo)-8b5cf6?style=flat-square)](CLAIMS.md)
+[![Crypto](https://img.shields.io/badge/crypto-XChaCha20--Poly1305%20%C2%B7%20ExoIPC--KX-22c55e?style=flat-square)](CLAIMS.md)
 [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 <br>
@@ -28,11 +28,16 @@
 
 # ExoOS
 
-**A formally verified, capability-based microkernel for x86_64 bare-metal hardware.**
+**A reproducible research platform centered on ExoPhoenix (Ring 0 fault survival + bounded service restart) and hardware-enforced confinement on x86_64.**
 
-ExoOS is a from-scratch Rust microkernel featuring a dual-kernel fault-tolerant architecture (**ExoPhoenix**), hardware-enforced containment and Next-Gen Antivirus (**ExoShield**), a full native port of the official Rust Standard Library (`library/std` for `target_os = "exo"`), and a complete formal verification corpus of 12 TLA+ modules covering 60 safety and liveness properties.
+ExoOS features a **hybrid Rust kernel** (`~177k` non-blank, non-comment lines across `775` `.rs` files in `kernel/src/`, release binary `~29.5 MiB`), a dual-kernel fault-recovery architecture (**ExoPhoenix**), hardware-enforced containment (**ExoShield**), a native port of the Rust Standard Library (`library/std` for `target_os = "exo"`), and **12 core TLA+ specification modules** (composition simulated via Monte Carlo: `565,076,967` states, `0` violations — not a formal proof of the Rust binary).
 
-> **Status (v0.2.0 "Strata"):** Full consolidation of the 7 core system organs, native Rust `std` integration (`x86_64-unknown-exo.json`), and a **Stratum 2 isolated 60 Hz Desktop Environment** (`exo_compositor` + `exo-ui` + VirtIO-GPU 1.2 / double-buffered scanout). Verified QEMU+KVM boot from Multiboot2 through 19 supervised Ring 1 services to the live graphical desktop (English primary / French secondary UI, ExoFS `/home/user` workspace, ExoBench, live ExoNet networking, animated ACPI S5 shutdown/reboot), alongside the `exosh` shell and 35 `std`-powered `coreutils`.
+> **Positioning & Status (`v0.2.0 "Strata"` · see [`CLAIMS.md`](CLAIMS.md)):**
+> - **Scope:** ExoOS is a **research platform** — it does **not** compete with Windows/Linux as a general-purpose desktop OS, nor claim to be a sovereign/government-certified OS. A confined network appliance is deferred to **Phase 2**, after external demo reproducibility and first bare-metal boot verification.
+> - **Privilege model:** System servers live in **logical Stratum 1** and execute in hardware **DPL 3 / Ring 3** via `GDT_USER_CS64` / `GDT_USER_DS`.
+> - **Build profiles:** The **`pure`** profile ships without libc/musl (Rust + required hardware assembly); the **`compat`** profile is kept separate and confined.
+> - **Measured ExoPhoenix timings (QEMU/KVM):** Nominal dual-kernel switch `~10–12 ms`, post-fault resurrection (`COLD_RESPAWN`) `74–169 ms`, TCP loopback reconvergence `~354 ms`; BLAKE3 integrity verification (`4.1 MiB`) is bounded (not `O(1)`).
+> - **Documentation:** Canonical, code-verified English docs live in [`docs-en/README.md`](docs-en/README.md); verifiable evidence lives in [`CLAIMS.md`](CLAIMS.md); legacy French drafts remain archived in `docs/`.
 
 ---
 
@@ -76,16 +81,16 @@ ExoOS includes a high-fidelity graphical display manager (`boot_display` & `fb_s
 
 ExoOS enforces a strict privilege boundary between `#![no_std]` kernel/critical services and full Rust `std` userspace applications (detailed in [`docs/std_integration.md`](docs/std_integration.md)):
 
-- **Ring 0 & Critical Ring 1 (`#![no_std]`, `panic = "abort"`)**: `kernel/`, `exo-boot/`, shared ABI crates (`libs/exo_types`, `libs/exo-phoenix-ssr`, `servers/syscall_abi`), and Wave 0–2 system servers (`init_server`, `ipc_router`, `memory_server`, `device_server`, `crypto_server`, hardware drivers) remain strictly `#![no_std]`.
+- **Ring 0 & Critical Stratum 1 (`#![no_std]`, `panic = "abort"`)**: `kernel/`, `exo-boot/`, shared ABI crates (`libs/exo_types`, `libs/exo-phoenix-ssr`, `servers/syscall_abi`), and Wave 0–2 system servers (`init_server`, `ipc_router`, `memory_server`, `device_server`, `crypto_server`, hardware drivers) remain strictly `#![no_std]`. System servers execute in hardware **DPL 3 / Ring 3** (`GDT_USER_CS64` / `GDT_USER_DS`).
 - **Full `rust-lang/rust` `library/std` Port (`x86_64-unknown-exo.json`)**:
-  - **Platform Abstraction Layer (`library/std/src/sys/pal/exo_os/`)**: Pure-Rust PAL over ExoOS Ring 0/Ring 1 syscalls (`0..=549`), `GenericTcb`/`ExoTcb` static and per-thread dynamic TLS (`%fs:0`, `PT_TLS`), 0-syscall `sigaction` (`LOCK CMPXCHG16B`) and `sigprocmask` (`AtomicU64`) via the shared `SignalTcb` page (`AT_SIGNAL_TCB = 51`), and a 100% Rust `dlmalloc` global allocator over `SYS_MMAP`/`SYS_MREMAP`/`SYS_MUNMAP` with zero C symbols.
+  - **Platform Abstraction Layer (`library/std/src/sys/pal/exo_os/`)**: Pure-Rust PAL over ExoOS syscalls (`0..=549`), `GenericTcb`/`ExoTcb` static and per-thread dynamic TLS (`%fs:0`, `PT_TLS`), 0-syscall `sigaction` (`LOCK CMPXCHG16B`) and `sigprocmask` (`AtomicU64`) via the shared `SignalTcb` page (`AT_SIGNAL_TCB = 51`), and a pure-Rust `dlmalloc` global allocator over `SYS_MMAP`/`SYS_MREMAP`/`SYS_MUNMAP` with zero C symbols in the `pure` profile.
   - **Modular `std::sys::*` Backends (`exo.rs`)**: Native support for `alloc`, `args`, `env`, `fd`, `fs` (including `flock`, `utimensat`, `lstat` symlinks, and iterative `canonicalize`), `io` (`ioctl(TIOCGWINSZ)` terminal detection), `net` (socket timeouts via `poll` + `SO_RCVTIMEO`/`SO_SNDTIMEO`, `peek`, `getsockname`/`getpeername`, `setsockopt`/`getsockopt`), `pipe`, `process` (`fork`/`execve`/`wait4` with `PATH` lookup and child capability `pledge`), `random` (`SYS_GETRANDOM` + `AT_RANDOM`), `stdio`, `sync` (real blocking kernel `SYS_FUTEX`), `thread` (real OS threads via `SYS_CLONE` with guard-paged stacks, `CLONE_SETTLS`, and `CLONE_CHILD_CLEARTID` futex join), `thread_local`, and `time`.
   - **ExoOS-Specific Extensions (`std::os::exo`)**:
     - `CapTokenExt`: Inspect, attenuate (`clone_for_child`), and delegate capability tokens (`AT_CAP_TOKEN = 52`).
     - `ExoFsExt`: Native CoW snapshots, B+Tree searches, and extended attributes on `std::fs::File`.
     - `PhoenixSafeExt`: `PhoenixSafe<T>` fault-surviving allocations (`PROT_PHOENIX_SAFE`) and `SYS_PHOENIX_CHECKPOINT`.
     - `ExoPledgeExt`: Zero-Trust process sandboxing via `pledge()` (`SYS_EXO_PLEDGE`) and `unveil()` (`SYS_EXO_UNVEIL`).
-- **Migrated Userspace (`-Z build-std=core,alloc,std,panic_abort`)**: Both the interactive shell (`servers/exosh`) and all 35 `userspace/apps/coreutils` binaries compile directly against the real Rust `std`.
+- **Migrated Userspace (`-Z build-std=core,alloc,std,panic_abort`)**: Both the interactive shell (`servers/exosh`) and all **33** `userspace/apps/coreutils/src/bin/` binaries compile directly against the real Rust `std`.
 
 ## Pure-Rust Wayland Stack (`wayland-rs`)
 
@@ -109,8 +114,8 @@ Version **v0.2.0 ("Strata")** consolidates all kernel subsystems and Ring 1 serv
 | **3** | **ExoFS File System & Block Cache** | Strict protection against silent eviction of dirty blocks without writeback, Zero-Trust Multi-Level Security (MLS) access control on every object open. |
 | **4** | **ExoNet V5 Network Stack & Drivers** | Strict closure of DMA-0 bypass (`BYPASS_IOMMU` removed), 100ms boot timeout with automatic fallback to `loopback_net` (`127.0.0.1`), K1 V5 CapTokens and Zero-Trust socket verification, chunked `NET_INLINE_DATA_MAX` IPC transfers. |
 | **5** | **IPC, Endpoint Registry & ExoCordon** | Elimination of TOCTOU races on endpoint destruction, 128-slot raw mailboxes, dynamic service registry extended to 64 DAG services. |
-| **6** | **Crypto Server & ExoShield NGAV** | Elimination of false positives (`SCAN-FP-1`) in the NGAV scanner, fail-closed IPC Gate, strict per-PID TLS session isolation, Phoenix entropy reserved for PID 0. |
-| **7** | **Native Rust `std`, `exosh` Shell & Coreutils** | Full `library/std` port (`target_os = "exo"`), Unix pipelines (`cmd1 \| cmd2`) via `SYS_PIPE2`/`SYS_FORK`/`SYS_DUP2`, stream redirections (`>`, `>>`, `<`, `2>`), quoting, environment variables (`$?`, `$PWD`, `$HOME`), and 35 `std`-powered Coreutils utilities. |
+| **6** | **Crypto Server & ExoShield NGAV** | Elimination of false positives (`SCAN-FP-1`) in the NGAV scanner, fail-closed IPC Gate, strict per-PID `ExoIPC-KX` internal key-exchange session isolation, Phoenix entropy reserved for PID 0. |
+| **7** | **Native Rust `std`, `exosh` Shell & Coreutils** | Full `library/std` port (`target_os = "exo"`), Unix pipelines (`cmd1 \| cmd2`) via `SYS_PIPE2`/`SYS_FORK`/`SYS_DUP2`, stream redirections (`>`, `>>`, `<`, `2>`), quoting, environment variables (`$?`, `$PWD`, `$HOME`), and **33** `std`-powered Coreutils utilities. |
 
 ---
 
@@ -154,28 +159,28 @@ tail -f /tmp/e9k.txt
 
 ---
 
-## Ring 1 Supervision Architecture (19 Synchronized Services + Shell)
+## Stratum 1 Supervision Architecture (Logical Stratum 1 / Hardware DPL 3)
 
-In ExoOS v0.2.0, service orchestration is managed by `init_server` (PID 1) according to a strict dependency DAG verified by `check_service_order.py`:
+In ExoOS, system servers reside in **logical Stratum 1** (isolated in hardware **DPL 3 / Ring 3** via `GDT_USER_CS64` / `GDT_USER_DS`). Orchestration is managed by `init_server` (PID 1) according to a strict dependency DAG verified by `check_service_order.py`:
 
 | PID | Service / Component | Role & Responsibility |
 | :---: | :--- | :--- |
 | **1** | `init_server` | Root supervisor, service graph orchestration, and fault recovery |
 | **2** | `ipc_router` | IPC message routing and endpoint name registry |
-| **3** | `memory_server` | Ring 1 shared memory allocation and management |
+| **3** | `memory_server` | Stratum 1 shared memory allocation and management |
 | **4** | `loopback_driver` | Virtual local network interface (`127.0.0.1`) |
 | **5** | `vfs_server` | Virtual File System bridged over ExoFS |
 | **6** | `device_server` | Hardware device enumeration and management |
-| **7** | `scheduler_server` | Ring 1 cooperative scheduling service |
-| **8** | `crypto_server` | Cryptographic primitives (XChaCha20, Ed25519, TLS, BLAKE3) |
+| **7** | `scheduler_server` | Stratum 1 cooperative scheduling service |
+| **8** | `crypto_server` | Cryptographic primitives (XChaCha20, Ed25519, BLAKE3, internal `ExoIPC-KX`) |
 | **9** | `input_server` | Keyboard and mouse event multiplexer |
 | **10** | `fb_server` | Stratum 1 framebuffer MMIO guardian, `SurfaceGrant` scanout & emergency console |
 | **11** | `virtio_drivers` | VirtIO Control Plane & VirtIO-GPU scanout/flush (endpoint 13) |
 | **12** | `e1000_driver` | Intel Gigabit Ethernet network card driver |
 | **13** | `virtio_net_driver` | High-performance VirtIO PCI network driver |
 | **14** | `network_server` | ExoNet V5 network stack (IP, TCP, UDP, DNS, Unix sockets) |
-| **15** | `audio_server` | Ring 1 Wave 4 Intel HDA audio server |
-| **16** | `usb_server` | Ring 1 Wave 4 xHCI USB host controller server |
+| **15** | `audio_server` | Stratum 1 Wave 4 Intel HDA audio server |
+| **16** | `usb_server` | Stratum 1 Wave 4 xHCI USB host controller server |
 | **17** | `tty_server` | Virtual terminal manager and ANSI emulation |
 | **18** | `ps2_driver` | PS/2 keyboard & mouse driver (i8042 Scan Code Set 2) |
 | **19** | `exo_shield` | NGAV module, AI containment, anomaly detection & forensics |
@@ -208,24 +213,24 @@ exosh:/$ exo cap
 
 ---
 
-## Formal Verification (TLA+)
+## TLA+ Abstract Models (Specification & Monte Carlo Simulation)
 
-The global architecture is formally specified and verified across 12 TLA+ modules covering 60 safety and liveness properties (starvation freedom, dual-kernel exclusivity, capability token unforgeability, IOMMU integrity, context switch atomicity).
+The architecture is modeled across **12 core TLA+ specification modules** (plus stress/composition variants in `docs/Exo-OS-TLA+/`). These models check abstract protocol invariants via TLC / Monte Carlo simulation — they do **not** constitute a formal proof of the compiled Rust binary (see [`CLAIMS.md`](CLAIMS.md)):
 
-| TLA+ Module | Verified States | Status |
+| TLA+ Module | Explored States | Model Status |
 | :--- | :---: | :---: |
-| 1 · ExoPhoenix Dual-Kernel Handoff | 178,992 states | ✅ Verified |
-| 2 · SMP Boot Sequence (18-step) | 481 states | ✅ Verified |
-| 3 · IRQ Routing & Atomic Invariants | 524,288 states | ✅ Verified |
-| 4 · IOMMU Fault Queue (CAS-based) | 34,790 states | ✅ Verified |
-| 5 · PCI Claim & do_exit() 7-step | 37,133 states | ✅ Verified |
-| 6 · Context Switch Atomicity | 135,117 states | ✅ Verified |
-| 7 · ExoFS Crash Consistency | 5,128 states | ✅ Verified |
-| 8+9 · ExoShield + CapTokens | 107,584 states | ✅ Verified |
-| 10 · Process Death & fd_table restore | 342 states | ✅ Verified |
-| 11 · Memory Ordering (Release/Acquire) | 184 states | ✅ Verified |
-| 12 · Adversarial Attack Surface | 1,495 states | ✅ Verified |
-| **Full Composition (Monte Carlo)** | **565,076,967 states** | **✅ Verified** |
+| 1 · ExoPhoenix Dual-Kernel Handoff | 178,992 states | ✅ 0 violations (model) |
+| 2 · SMP Boot Sequence (18-step) | 481 states | ✅ 0 violations (model) |
+| 3 · IRQ Routing & Atomic Invariants | 524,288 states | ✅ 0 violations (model) |
+| 4 · IOMMU Fault Queue (CAS-based) | 34,790 states | ✅ 0 violations (model) |
+| 5 · PCI Claim & do_exit() 7-step | 37,133 states | ✅ 0 violations (model) |
+| 6 · Context Switch Atomicity | 135,117 states | ✅ 0 violations (model) |
+| 7 · ExoFS Crash Consistency | 5,128 states | ✅ 0 violations (model) |
+| 8+9 · ExoShield + CapTokens | 107,584 states | ✅ 0 violations (model) |
+| 10 · Process Death & fd_table restore | 342 states | ✅ 0 violations (model) |
+| 11 · Memory Ordering (Release/Acquire) | 184 states | ✅ 0 violations (model) |
+| 12 · Adversarial Attack Surface | 1,495 states | ✅ 0 violations (model) |
+| **Full Composition (Monte Carlo)** | **565,076,967 states** | **✅ 0 violations (simulation)** |
 
 ---
 
@@ -241,7 +246,7 @@ Exo-OS/
 │   ├── src/sys/pal/exo_os/     # Low-level PAL (syscalls, TCB/SignalTcb runtime, dlmalloc, futex)
 │   ├── src/sys/*/exo.rs        # Per-subsystem std::sys backends (fs, net, process, thread, fd...)
 │   └── src/os/exo/             # Public std::os::exo traits (CapTokenExt, ExoFsExt, PhoenixSafeExt, ExoPledgeExt)
-├── kernel/                     # Ring 0 — Hybrid Rust #![no_std] microkernel
+├── kernel/                     # Ring 0 — Hybrid Rust #![no_std] kernel (~177k LoC, ~29.5 MiB release)
 │   ├── src/arch/x86_64/        # BSP/AP boot, GDT/IDT, KASLR, Page Tables, HPET/TSC, early Framebuffer
 │   ├── src/memory/             # Modular Buddy allocator, SLUB, CoW, VMA, KPTI
 │   ├── src/process/            # Modular PCB, registry, 0-syscall SignalTcb & signal delivery, lifecycle
@@ -249,16 +254,16 @@ Exo-OS/
 │   ├── src/security/           # ExoShield, ExoSeal, ExoCage (CET), Zero-Trust Pledge, ExoKairos
 │   ├── src/ipc/                # SpscRing, CapTokens, Zero-Copy SHM, raw mailboxes
 │   ├── src/fs/                 # ExoFS file system, block cache, ELF64 loader (PT_TLS, SignalTcb, auxv)
-│   ├── src/syscall/            # O(1) dispatch table, fs_bridge, net_bridge, ipc_bridge
+│   ├── src/syscall/            # Dispatch table, fs_bridge, net_bridge, ipc_bridge
 │   └── src/exophoenix/         # Dual-Kernel Sentinel & Stage0 fault recovery
-├── servers/                    # Ring 1 supervised servers and interactive shell
+├── servers/                    # Logical Stratum 1 supervised servers (hardware DPL 3) and shell
 │   ├── init_server/            # PID 1 — Root supervisor and DAG service bootstrap
 │   ├── ipc_router/             # PID 2 — Endpoint directory and IPC routing
-│   ├── memory_server/          # PID 3 — Ring 1 memory manager
+│   ├── memory_server/          # PID 3 — Stratum 1 memory manager
 │   ├── vfs_server/             # PID 5 — VFS server
 │   ├── device_server/          # PID 6 — Hardware device server
-│   ├── scheduler_server/       # PID 7 — Ring 1 scheduler
-│   ├── crypto_server/          # PID 8 — Cryptographic server and TLS isolation
+│   ├── scheduler_server/       # PID 7 — Stratum 1 scheduler
+│   ├── crypto_server/          # PID 8 — Cryptographic server & internal ExoIPC-KX isolation
 │   ├── input_server/           # PID 9 — Input multiplexer
 │   ├── fb_server/              # PID 10 — Graphical Framebuffer server
 │   ├── network_server/         # PID 14 — ExoNet V5 network stack (NetGrant ABI, TCP/UDP/IP)
@@ -268,13 +273,15 @@ Exo-OS/
 │   ├── exo_shield/             # PID 19 — NGAV, AI containment, anomaly detection & forensics
 │   ├── exo_compositor/         # PID 20 — Stratum 2 isolated 60 Hz Desktop & Wayland compositor (Rust std)
 │   └── exosh/                  # PID 21 — Interactive shell compiled with Rust std
-├── drivers/                    # Ring 1 drivers (PS/2, VirtIO-Net, e1000, Loopback, VirtIO-GPU, VirtIO-Blk)
+├── drivers/                    # Logical Stratum 1 drivers (PS/2, VirtIO-Net, e1000, Loopback, VirtIO-GPU, VirtIO-Blk)
 ├── libs/                       # Runtime & UI crates (exo-ui, exo-abi, exo-wire, exo-srv-rt, wayland-rs...)
-├── userspace/apps/coreutils/   # 35 standard utilities compiled with Rust std (cat, grep, ls, ps, top, exo...)
-└── docs/                       # Technical documentation, screenshots/, std_integration.md & TLA+ proofs
+├── userspace/apps/coreutils/   # 33 standard utilities compiled with Rust std (cat, grep, ls, ps, top, exo...)
+├── CLAIMS.md                   # Four-column evidence matrix (bare-metal / KVM / TLA+ / unimplemented)
+├── docs-en/                    # Code-verified English technical documentation
+└── docs/                       # Legacy French technical documentation, screenshots/, and TLA+ models
 ```
 
 ---
 
-*ExoOS — v0.2.0 "Strata" · November 2026*  
-*12 TLA+ modules · 60 properties · Over 565 million formally verified states*
+*ExoOS — Research Platform (`v0.2.0 "Strata"`)*  
+*12 core TLA+ specification modules · 565,076,967 Monte Carlo states simulated (0 violations, not a proof of the Rust binary)*

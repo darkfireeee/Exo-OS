@@ -1,16 +1,20 @@
 # Exo-OS System Overview
 
-Exo-OS (`v0.2.0 "Strata"`) is a capability-based hybrid microkernel written in Rust for `x86_64` bare-metal hardware. Ring 0 keeps low-level hardware primitives, scheduling, IPC, security enforcement, and ExoFS for performance, while system services, hardware drivers, the network stack, and the graphical compositor run in isolated unprivileged/supervised processes communicating over fixed-size, capability-checked IPC.
+Exo-OS (`v0.2.0 "Strata"`) is a capability-based **hybrid Rust kernel** (`~177k` non-blank, non-comment lines across `775` `.rs` files in `kernel/src/`, release binary `~29.5 MiB`) for `x86_64`. It is positioned as a **reproducible research platform** focused on **ExoPhoenix** (Ring 0 fault survival and bounded service restart) and **hardware-enforced confinement** — see [`../../CLAIMS.md`](../../CLAIMS.md).
+
+Ring 0 keeps low-level hardware primitives, scheduling, IPC, security enforcement, and ExoFS for performance, while system services, hardware drivers, the network stack, and the graphical compositor run in isolated unprivileged/supervised processes communicating over fixed-size, capability-checked IPC.
 
 ---
 
 ## Privilege Rings & Runtime Separation
 
+> **Hardware privilege note:** Documentation historically refers to core system servers as "Ring 1". In hardware on `x86_64`, they run in **logical Stratum 1** using **DPL 3 / Ring 3** selectors (`GDT_USER_CS64 = 0x28 | 3`, `GDT_USER_DS = 0x20 | 3` in `kernel/src/arch/x86_64/gdt.rs`), separated from Stratum 2 / userspace apps by capabilities and IPC policies rather than hardware Ring 1.
+
 | Ring / Layer | Runtime | Components | Notes |
 | :--- | :--- | :--- | :--- |
-| **Ring 0** | `#![no_std]`, `panic = "abort"` | `kernel/` (`memory`, `scheduler`, `process`, `security`, `ipc`, `fs`, `drivers`, `exophoenix`, `syscall`, `arch/x86_64`) | Compiles for `x86_64-unknown-none`. `EXO_PROFILE=pure` enables `strict_exec_signatures`. |
-| **Ring 1** | `#![no_std]`, `panic = "abort"` | Core servers (`init_server`, `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `fat_server`, `ext_server`, `virtio_drivers`, `exo_shield`) and hardware drivers | Linked with `exo-srv-rt` (`_exo_ring1_entry`, `boot_log`, `register_endpoint`, `recv_ipc_timeout`, `send_reply`). |
-| **Stratum 2 / Ring 3** | Rust `std` (`x86_64-unknown-exo.json`) | `exo_compositor`, `exosh`, `userspace/apps/coreutils` (`exo-coreutils`) | Built with `-Z build-std=core,alloc,std,panic_abort` against the native `library/std` port (`target_os = "exo"`). |
+| **Ring 0** | `#![no_std]`, `panic = "abort"` | `kernel/` (`memory`, `scheduler`, `process`, `security`, `ipc`, `fs`, `drivers`, `exophoenix`, `syscall`, `arch/x86_64`) | Compiles for `x86_64-unknown-none`. `EXO_PROFILE=pure` (no libc/musl; Rust + required hardware assembly) enables `strict_exec_signatures`. |
+| **Logical Stratum 1 (Hardware DPL 3)** | `#![no_std]`, `panic = "abort"` | Core servers (`init_server`, `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `fat_server`, `ext_server`, `virtio_drivers`, `exo_shield`) and hardware drivers | Linked with `exo-srv-rt` (`_exo_ring1_entry`, `boot_log`, `register_endpoint`, `recv_ipc_timeout`, `send_reply`). Runs in hardware Ring 3 (`GDT_USER_CS64` / `GDT_USER_DS`). |
+| **Stratum 2 / Ring 3** | Rust `std` (`x86_64-unknown-exo.json`) | `exo_compositor`, `exosh`, `userspace/apps/coreutils` (`exo-coreutils`, 33 binaries) | Built with `-Z build-std=core,alloc,std,panic_abort` against the native `library/std` port (`target_os = "exo"`). `compat` profile is separate and confined. |
 
 ---
 

@@ -156,12 +156,12 @@ ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Arg
 
 > **Target constraint (`x86_64-unknown-none`, `-sse2`)** — As documented in `kernel/Cargo.toml`, the `poly1305` and `polyval` RustCrypto crates trigger LLVM 128-bit split errors when SSE2 is disabled. Consequently, the `chacha20`, `chacha20poly1305`, and `aes-gcm` crates are **not** linked into the kernel binary. Full RustCrypto AEAD crates are used in Ring 3 userspace where SSE2 is available, while the kernel uses pure-`u32` ChaCha20/XChaCha20 (validated against RFC 8439 §2.3.2 KAT) paired with BLAKE3 MAC. `sha2` is compiled with `force-soft` to avoid SHA-NI LLVM crashes.
 
-### Ring 1 Cryptography Service (`servers/crypto_server/`)
+### Logical Stratum 1 Cryptography Service (`servers/crypto_server/`, Hardware DPL 3)
 
-`crypto_server` (public IPC endpoint **`4`**, static policy PID **`5`**, dynamic runtime PID resolved via `SYS_GETPID`) is the sole Ring 1 service authorized to hold key material and expose cryptographic operations:
+`crypto_server` (public IPC endpoint **`4`**, static policy PID **`5`**, dynamic runtime PID resolved via `SYS_GETPID`) is the sole logical Stratum 1 service (running in hardware **DPL 3 / Ring 3**) authorized to hold key material and expose cryptographic operations:
 
 - **Opaque key handles** — raw key bytes are never exported across IPC; `keystore.rs` provides 64 slots, per-owner quota (8), 300 s TTL, DoD 5220.22-M 3-pass volatile shredding on drop/revoke, and **HKDF-BLAKE3** key rotation (`derive_key_hkdf`).
-- **CSPRNG-backed TLS & PKI** — ephemeral X25519 keys (`tls.rs`) and the Root CA key (`pki.rs`) are generated from the kernel CSPRNG (`SYS_GETRANDOM`) and fail closed if entropy is unavailable.
+- **CSPRNG-backed internal key exchange (`ExoIPC-KX`) & PKI** — ephemeral X25519 keys (`tls.rs`) and the Root CA key (`pki.rs`) are generated from the kernel CSPRNG (`SYS_GETRANDOM`) and fail closed if entropy is unavailable. **Important:** this is an internal key-exchange protocol (`ExoIPC-KX`), **not** a standard X.509 TLS 1.3 / mTLS implementation (see [`../../CLAIMS.md`](../../CLAIMS.md)).
 - **Protocol v3** — supports `CRYPTO_DERIVE_KEY`, `CRYPTO_RANDOM`, `CRYPTO_ENCRYPT`, `CRYPTO_DECRYPT`, `CRYPTO_HASH`, `CRYPTO_SIGN`, streaming `CRYPTO_VERIFY`, `CRYPTO_TLS_{INIT,HANDSHAKE,ENCRYPT,DECRYPT,CLOSE}`, `CRYPTO_KEY_{REVOKE,REVOKE_OWNER,ROTATE,STATS}`, and `PHOENIX_WAKE_ENTROPY`.
 - **Capability gating (`CAP-01`)** — every request passes through `dispatch::authorize_request()` → `exo_cap_check(IPC_SEND, target_pid, IpcEndpoint)`. `PHOENIX_WAKE_ENTROPY` additionally requires `IPC_MANAGE` and `sender_pid == 0`; Ring 3 spoofing attempts fail with `CRYPTO_ERR_CAP` and are audited in `ExoLedger`.
 
@@ -178,5 +178,5 @@ ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Arg
 - **`secure_boot` attestation wiring** — `verify_boot_attestation()` is implemented in `integrity_check/secure_boot.rs`, but `exo-boot` does not yet pass a signed `BootAttestation` at early boot, so `is_chain_verified()` remains `false` until wired.
 - **`code_signing` PKI provisioning** — `verify_module_signature()` is real (BLAKE3 + Ed25519 strict verification) with compile-time guards against test/zero keys, but production key provisioning and loader enforcement remain deployment-dependent.
 - **Default dev build flags** — `strict_exec_signatures` is disabled by default; production builds must pass `--features strict_exec_signatures`.
-- **Ring 1 server formal models** — TLA+ models (`ExoShield.tla`, `ExoShield_v1.tla`, `SmpBoot.tla`, `ExoPhoenixHandoff.tla`) cover kernel/boot invariants, not the Ring 1 `exo_shield` scanning engine.
+- **TLA+ abstract models scope** — TLA+ models (`ExoShield.tla`, `ExoShield_v1.tla`, `SmpBoot.tla`, `ExoPhoenixHandoff.tla`) check abstract kernel/boot invariants via TLC / Monte Carlo simulation, **not** the Rust binary or the logical Stratum 1 `exo_shield` scanning engine.
 - **Hardware limits** — software OS defenses do not mitigate unmitigated Rowhammer without ECC DRAM, compromised firmware/microcode, or pre-deployment supply-chain compromise.

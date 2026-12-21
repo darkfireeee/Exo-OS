@@ -141,5 +141,5 @@ In `servers/exo_shield/src/main.rs`, the IPC receive loop computes a bounded tim
 
 ### 5. Known Limitations
 
-- The Ring 1 `exo_shield` server itself does not have a dedicated formal TLA+ specification (existing TLA+ models cover the kernel ExoShield layer).
-- A full end-to-end Ring 1 session TLS layer across all inter-service channels is not yet deployed.
+- The logical Stratum 1 (hardware DPL 3) `exo_shield` server itself does not have a dedicated formal TLA+ specification (existing TLA+ models cover the abstract kernel ExoShield layer; none constitute a formal proof of the Rust binary).
+- No standard X.509 TLS 1.3 / mTLS stack is deployed across inter-service channels; `crypto_server` exposes an internal key-exchange protocol (**`ExoIPC-KX`**).

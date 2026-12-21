@@ -2,7 +2,9 @@
 
 ExoPhoenix is Exo-OS's dual-kernel sentinel and recovery architecture. **Kernel B** (control core, APIC ID `0`) monitors **Kernel A** through a 64 KiB physical **Shared Status Region (SSR v7)**, freezes SMP peers on fault or anomaly, verifies and physically heals Kernel A from an IOMMU-excluded **Golden RAM Mirror**, and coordinates bounded-time resurrection across three recovery strata.
 
-> **Clarification:** ExoPhoenix is implemented in `kernel/src/exophoenix/` and `libs/exo-phoenix-ssr/`. The Ring 1 `servers/exo_shield/` service is a separate component (see [ExoShield](./exoshield.md)).
+> **Clarification:** ExoPhoenix is implemented in `kernel/src/exophoenix/` and `libs/exo-phoenix-ssr/`. The logical Stratum 1 (hardware DPL 3) `servers/exo_shield/` service is a separate component (see [ExoShield](./exoshield.md)).
+>
+> **Evidence & timing boundary:** All benchmarks below are **measured under QEMU/KVM** — bare-metal verification (`F10`) is **pending**. BLAKE3 integrity verification (`4.1 MiB` uncached) has a **bounded** cost (not `O(1)`). The TLA+ specification (`ExoPhoenixHandoff.tla`) models abstract handoff invariants and is **not** a formal proof of the Rust binary (see [`../../CLAIMS.md`](../../CLAIMS.md)).
 
 ---
 
@@ -157,10 +159,10 @@ Empirical results from `docs/BENCHMARK-EXOPHOENIX-KVM.md` (2-pass `--release` bu
 | Metric | Value | Notes |
 |---|---|---|
 | `SOFT_FORCE` `S0_FREEZE_US` | min `314 µs` / med **`438 µs`** / p95 `557 µs` | 4-core SMP freeze |
-| `SOFT_FORCE` `S0_FORGE_US` | min `7.6 ms` / med **`10.0 ms`** / p95 `12.4 ms` | Uncached 4.10 MiB BLAKE3 |
-| `SOFT_FORCE` `S0_TOTAL_US` | min `8.2 ms` / med **`10.6 ms`** / p95 `13.3 ms` | Full Stratum 0 |
-| `SOFT_FORCE` `S1_TOTAL_US` | min `8.6 ms` / med **`12.2 ms`** / p95 `34.1 ms` | Full Stratum 1 SLA |
-| `COLD_RESPAWN` (`F3` / `F5` / `F9`) | **`169.0 ms`** / **`73.7 ms`** / **`86.8 ms`** | 5.9×–13.6× under the `≤ 1 s` SLA; Stratum 2 (`TCP` + Wayland) reconverges in `354 ms` |
+| `SOFT_FORCE` `S0_FORGE_US` | min `7.6 ms` / med **`10.0 ms`** / p95 `12.4 ms` | Uncached 4.10 MiB BLAKE3 (bounded cost, **not** `O(1)`) |
+| `SOFT_FORCE` `S0_TOTAL_US` | min `8.2 ms` / med **`10.6 ms`** / p95 `13.3 ms` | Nominal dual-kernel switch (`~10–12 ms` KVM) |
+| `SOFT_FORCE` `S1_TOTAL_US` | min `8.6 ms` / med **`12.2 ms`** / p95 `34.1 ms` | Full logical Stratum 1 SLA (hardware DPL 3) |
+| `COLD_RESPAWN` (`F3` / `F5` / `F9`) | **`169.0 ms`** / **`73.7 ms`** / **`86.8 ms`** | Post-fault resurrection (`74–169 ms` KVM); TCP loopback reconvergence `~354 ms` |
 | `F1c` Physical `.text` self-heal | `10.5 ms` forge / `12.0 ms` total | `HEALED=1`, `5,758,019` B hashed |
 | `F2b` `CORR-33` stalled AP timeout | `100.4 ms` | `DEGRADED=1` (`0xDEAD_0001`) |
 | `F4` FPU/SSE2/XMM integrity | `111,709,022` SIMD checks | `corrupted_bits = 0` across 10 switches |

@@ -1,9 +1,12 @@
 # Exo-OS Documentation
 
-Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`), a capability-based, dual-kernel fault-tolerant hybrid microkernel written in Rust for `x86_64` bare-metal hardware.
+Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`), a capability-based, dual-kernel fault-tolerant **hybrid Rust kernel** (`~177k` non-comment lines in `kernel/src/`, `~29.5 MiB` release binary) for `x86_64`.
 
 > [!NOTE]
-> All documentation in `docs-en/` is verified against the actual source code (`Cargo.toml`, `libs/Cargo.toml`, `Makefile`, `kernel/`, `drivers/`, `servers/`, `libs/`, and `library/std/`). The original French design documents remain preserved in [`../docs/`](../docs/) as a legacy archive.
+> All documentation in `docs-en/` is verified against the actual source code (`Cargo.toml`, `libs/Cargo.toml`, `Makefile`, `kernel/`, `drivers/`, `servers/`, `libs/`, and `library/std/`). Verifiable evidence and reproduction commands are tracked in [`../CLAIMS.md`](../CLAIMS.md). The original French design documents remain preserved in [`../docs/`](../docs/) as a legacy archive.
+
+> [!IMPORTANT]
+> **Positioning:** Exo-OS is a **reproducible research platform** centered on **ExoPhoenix** (Ring 0 fault survival + bounded service restart) and **hardware-enforced confinement**. It does not target general-purpose desktop replacement or sovereign/government certification; a confined network appliance is deferred to Phase 2. System servers live in **logical Stratum 1** and execute in hardware **DPL 3 / Ring 3** (`GDT_USER_CS64` / `GDT_USER_DS`).
 
 ---
 
@@ -52,9 +55,11 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 
 | Property | Value |
 | :--- | :--- |
-| **Release** | `v0.2.0 "Strata"` |
-| **Primary Target** | `x86_64-unknown-none` (Ring 0 / Ring 1 `#![no_std]`), `x86_64-unknown-exo` (Ring 3 Rust `std`) |
-| **Profiles** | `EXO_PROFILE=pure` (default, enables `strict_exec_signatures`) or `EXO_PROFILE=compat` |
+| **Claims Matrix** | [`../CLAIMS.md`](../CLAIMS.md) (bare-metal / QEMU-KVM / TLA+ / unimplemented) |
+| **Version** | `v0.2.0 "Strata"` (unified across `Cargo.toml`, `libs/Cargo.toml`, `exo-boot/Cargo.toml`, and `bootloader/grub.cfg`) |
+| **Primary Target** | `x86_64-unknown-none` (Ring 0 / logical Stratum 1 `#![no_std]`), `x86_64-unknown-exo` (Ring 3 Rust `std`) |
+| **Profiles** | `EXO_PROFILE=pure` (default, no libc/musl, enables `strict_exec_signatures`) or `EXO_PROFILE=compat` (separate, confined) |
+| **TLA+ Models** | `12` core specification modules (`565,076,967` Monte Carlo states, `0` violations — not a binary proof; `0` Coq files) |
 | **Syscall Table Size** | `550` entries (`0..=549`, defined in `libs/exo-abi/src/numbers.rs`) |
 | **License** | `GPL-3.0` |
 | **Legacy Archive** | `docs/` (French specs, historical roadmaps, screenshots, and TLA+ documentation) |
