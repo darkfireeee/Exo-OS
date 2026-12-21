@@ -34,6 +34,11 @@ fn neg_log2_ratio(num: u32, denom: u32) -> i32 {
     ((fl_d - fl_n) << 16).clamp(0, 20 << 16)
 }
 
+/// Maximum surprise (in Q16.16 bits) that is still allowed to update the
+/// online baseline. Prevents an attacker from poisoning the chain by repeating
+/// extreme anomalous transitions.
+const MAX_LEARN_SURPRISE_Q16: i32 = 6 << 16;
+
 // ── PID state ─────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
@@ -41,12 +46,13 @@ struct PidState {
     pid: u32,
     e1: u8,     // event 2 steps ago
     e2: u8,     // event 1 step ago
+    seen: u8,   // number of events observed for this PID (0, 1, or 2+)
     active: bool,
 }
 
 impl PidState {
     const fn empty() -> Self {
-        Self { pid: 0, e1: 0, e2: 0, active: false }
+        Self { pid: 0, e1: 0, e2: 0, seen: 0, active: false }
     }
 }
 
@@ -87,13 +93,13 @@ impl MarkovChain {
         // Free slot
         for i in 0..MARKOV_MAX_PIDS {
             if !self.pid_states[i].active {
-                self.pid_states[i] = PidState { pid, e1: 0, e2: 0, active: true };
+                self.pid_states[i] = PidState { pid, e1: 0, e2: 0, seen: 0, active: true };
                 return i;
             }
         }
         // Deterministic eviction by pid % MAX_PIDS
         let slot = (pid as usize) % MARKOV_MAX_PIDS;
-        self.pid_states[slot] = PidState { pid, e1: 0, e2: 0, active: true };
+        self.pid_states[slot] = PidState { pid, e1: 0, e2: 0, seen: 0, active: true };
         slot
     }
 
@@ -101,26 +107,43 @@ impl MarkovChain {
     /// Returns the Q16.16 surprise [0, 20<<16] BEFORE updating the counters.
     pub fn observe(&mut self, pid: u32, event_type: u8) -> i32 {
         let slot = self.pid_slot(pid);
-        let e1 = self.pid_states[slot].e1 as usize;
-        let e2 = self.pid_states[slot].e2 as usize;
         let e3 = Self::cat(event_type);
+        let seen = self.pid_states[slot].seen;
 
-        let surprise = neg_log2_ratio(
-            self.counts[e1 * 81 + e2 * 9 + e3],
-            self.bigram[e1 * 9 + e2],
-        );
+        let surprise = if seen < 2 {
+            // Do not fabricate synthetic (0, 0, e3) trigrams during warmup;
+            // report uniform Laplace prior surprise until 2 events exist.
+            if seen == 0 {
+                self.pid_states[slot].e1 = e3 as u8;
+                self.pid_states[slot].seen = 1;
+            } else {
+                self.pid_states[slot].e2 = e3 as u8;
+                self.pid_states[slot].seen = 2;
+            }
+            neg_log2_ratio(LAPLACE, LAPLACE * MARKOV_CATS as u32)
+        } else {
+            let e1 = self.pid_states[slot].e1 as usize;
+            let e2 = self.pid_states[slot].e2 as usize;
+            let s = neg_log2_ratio(
+                self.counts[e1 * 81 + e2 * 9 + e3],
+                self.bigram[e1 * 9 + e2],
+            );
 
-        // Update counters
-        self.counts[e1 * 81 + e2 * 9 + e3] =
-            self.counts[e1 * 81 + e2 * 9 + e3].saturating_add(1);
-        self.bigram[e1 * 9 + e2] =
-            self.bigram[e1 * 9 + e2].saturating_add(1);
+            // Avoid poisoning the online baseline with extreme anomalies.
+            if s < MAX_LEARN_SURPRISE_Q16 {
+                self.counts[e1 * 81 + e2 * 9 + e3] =
+                    self.counts[e1 * 81 + e2 * 9 + e3].saturating_add(1);
+                self.bigram[e1 * 9 + e2] =
+                    self.bigram[e1 * 9 + e2].saturating_add(1);
+            }
 
-        // Advance PID state
-        self.pid_states[slot].e1 = e2 as u8;
-        self.pid_states[slot].e2 = e3 as u8;
+            // Advance PID state
+            self.pid_states[slot].e1 = e2 as u8;
+            self.pid_states[slot].e2 = e3 as u8;
+            s
+        };
+
         self.total_events = self.total_events.wrapping_add(1);
-
         surprise
     }
 
@@ -164,8 +187,9 @@ pub fn normalize_surprise(s: i32) -> i32 {
 static MARKOV: Mutex<MarkovChain> = Mutex::new(MarkovChain::new());
 static MARKOV_READY: AtomicBool = AtomicBool::new(false);
 
-/// Markov starts ready (uniform Laplace prior, no init required).
+/// Resets the Markov chain to its uniform Laplace prior and marks it ready.
 pub fn markov_init() {
+    *MARKOV.lock() = MarkovChain::new();
     MARKOV_READY.store(true, Ordering::Release);
 }
 
@@ -261,7 +285,7 @@ mod tests {
         m.observe(99, 3);
         m.clear_pid(99);
         let active = m.pid_states.iter().any(|s| s.active && s.pid == 99);
-        assert!(!active, "PID 99 devrait être effacé");
+        assert!(!active, "PID 99 should have been cleared");
     }
 
     #[test]

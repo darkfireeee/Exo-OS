@@ -1,4 +1,3 @@
-#![allow(unused_imports, dead_code)]
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use exo_shield::{engine, ipc_gate};
 use exo_syscall_abi as syscall;
@@ -23,6 +22,8 @@ pub const SHIELD_ERR_NOT_FOUND: u32 = 3;
 pub const SHIELD_ERR_DENIED: u32 = 4;
 pub const SHIELD_ERR_CAP: u32 = 5;
 pub const SHIELD_ERR_NOT_CONTAINED: u32 = 7;
+
+const _: () = assert!(SHIELD_ERR_CAP == 5);
 
 pub const POLICY_SIGNATURE_PATTERN_OFFSET: usize = 8;
 pub const POLICY_SIGNATURE_PATTERN_LEN_OFFSET: usize =
@@ -50,17 +51,19 @@ pub struct ShieldRequest {
 const _: () = assert!(core::mem::size_of::<ShieldRequest>() == syscall::IPC_ENVELOPE_SIZE);
 const _: () = assert!(core::mem::offset_of!(ShieldRequest, payload) == syscall::IPC_HEADER_SIZE);
 
-/// Outgoing IPC reply (64 bytes).
+/// Outgoing IPC reply (60 bytes: 4-byte status + 56-byte inline payload).
 #[repr(C)]
 pub struct ShieldReply {
     pub status: u32,
     pub data: [u8; 56],
 }
 
+const _: () = assert!(core::mem::size_of::<ShieldReply>() == 60);
+
 impl ShieldReply {
     pub fn new(status: u32) -> Self {
         ShieldReply {
-            status: status,
+            status,
             data: [0u8; 56],
         }
     }
@@ -68,7 +71,8 @@ impl ShieldReply {
 
 // ── IPC Constants ───────────────────────────────────────────────────────────
 
-pub const IPC_RECV_TIMEOUT_MS: u64 = 5_000;
+/// Bounded reply timeout (ms) so stalled clients cannot deadlock exo_shield.
+pub const IPC_REPLY_TIMEOUT_MS: u64 = 12;
 /// FIX-05: Monotonic upper bound between `drain_shield_feed()` / maintenance runs
 /// (must be even because bit 0 of flags encodes `IPC_FLAG_TIMEOUT`).
 pub const MAINTENANCE_INTERVAL_MS: u64 = 200;
@@ -117,6 +121,7 @@ pub fn monotonic_ms() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    // SAFETY: `ts` is a valid stack-allocated `#[repr(C)]` `Timespec` writable by the kernel.
     let rc = unsafe {
         syscall::syscall2(
             syscall::SYS_CLOCK_GETTIME,
@@ -154,6 +159,7 @@ pub fn advance_tick() {
 pub fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",

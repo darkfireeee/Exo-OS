@@ -1,12 +1,6 @@
-#![allow(unused_imports, dead_code)]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use exo_shield::{
-    behavioral, engine, forensics, hooks,
-    ipc_gate::{self, AuditEntry, PolicyAction, ServiceCapRequirement},
-    ml, network, sandbox, signatures,
-};
-use exo_syscall_abi as syscall;
 use super::*;
+use exo_shield::{engine, ml};
+use exo_syscall_abi as syscall;
 
 // ── Kernel Security Feed (TIER 3.1) ─────────────────────────────────────────
 
@@ -64,10 +58,10 @@ pub fn map_kernel_event_type(et: u8) -> engine::EventType {
 /// live FEED that prevents the NGAV from being blind (TIER 3.1).
 pub fn drain_shield_feed() {
     let mut buf = [KShieldEvent::zero(); SHIELD_FEED_BATCH];
-    let empty_payload = [0u8; syscall::IPC_INLINE_PAYLOAD_SIZE];
 
     // FIX-05: Drain up to 4 batches per tick so bursts cannot starve the ring.
     for _batch in 0..4 {
+        // SAFETY: `buf` is a valid stack-allocated array of `SHIELD_FEED_BATCH` `#[repr(C)]` `KShieldEvent`s.
         let n = unsafe {
             syscall::syscall3(
                 syscall::SYS_EXO_SHIELD_DRAIN,
@@ -96,7 +90,7 @@ pub fn drain_shield_feed() {
                 severity: engine::ThreatLevel::from_u8(ev.severity),
             };
             // NGAV pipeline: hooks + ML ensemble + engine submission.
-            let hook_result = process_security_hooks(&event, &empty_payload);
+            let hook_result = process_security_hooks(&event, &[]);
             let data = behaviour_data_for_event(&event, &hook_result);
             let fv = ml::FeatureExtractor::extract(&data);
             let et_raw = engine_event_to_markov_cat(event.event_type);

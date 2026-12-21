@@ -109,6 +109,16 @@ pub struct BatchInferenceItem {
 }
 
 impl BatchInferenceItem {
+    pub const fn empty() -> Self {
+        Self {
+            features: FeatureVector::zero(),
+            result: InferenceResult::zero(),
+            classification: Classification::Unknown,
+            confidence: ConfidenceScore::new(0),
+            anomaly_prob: 0,
+        }
+    }
+
     pub fn features(&self) -> &FeatureVector {
         &self.features
     }
@@ -285,8 +295,8 @@ impl InferenceEngine {
             return 0;
         }
         let anomalies = self.total_anomalies.load(Ordering::Relaxed);
-        // (anomalies << 16) / total  — use u64 for headroom
-        ((anomalies as u64) << 16 / total as u64).clamp(0, u64::MAX) as i32
+        let rate = ((anomalies as u128) << 16) / (total as u128);
+        rate.min(1u128 << 16) as i32
     }
 
     // -----------------------------------------------------------------------
@@ -393,10 +403,7 @@ mod tests {
             fv.set(0, (i as i32) * 100);
             inputs[i] = fv;
         }
-        let mut results: [BatchInferenceItem; MAX_BATCH_SIZE] = unsafe {
-            // Safe: we initialise all entries via infer_batch
-            core::mem::zeroed()
-        };
+        let mut results = [BatchInferenceItem::empty(); MAX_BATCH_SIZE];
         let n = engine.infer_batch(&inputs, &mut results);
         assert_eq!(n, MAX_BATCH_SIZE);
         assert_eq!(engine.total_inferences(), MAX_BATCH_SIZE as u64);

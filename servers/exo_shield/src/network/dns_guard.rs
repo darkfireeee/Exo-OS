@@ -54,7 +54,7 @@ impl DomainEntry {
     }
 
     pub fn from_bytes(pattern: &[u8]) -> Option<Self> {
-        if pattern.is_empty() || pattern.len() >= MAX_DOMAIN_LEN {
+        if pattern.is_empty() || pattern.len() > MAX_DOMAIN_LEN || pattern.contains(&0) {
             return None;
         }
         let mut buf = [0u8; MAX_DOMAIN_LEN];
@@ -255,8 +255,16 @@ impl DnsGuard {
     // Domain management
     // -----------------------------------------------------------------------
 
-    /// Add a domain to the allow-list.  Returns `false` if full.
+    /// Add a domain to the allow-list. Returns `false` if full.
     pub fn add_domain(&mut self, entry: DomainEntry) -> bool {
+        // Deduplicate case-insensitively so repeated adds do not exhaust slots.
+        for i in 0..self.domain_count as usize {
+            if self.allowed_domains[i].is_active()
+                && Self::pattern_eq(&self.allowed_domains[i], entry.pattern_str())
+            {
+                return true;
+            }
+        }
         if self.domain_count as usize >= MAX_ALLOWED_DOMAINS {
             return false;
         }
@@ -286,13 +294,13 @@ impl DnsGuard {
     }
 
     /// Check whether a domain is allowed.
+    /// When filtering is enabled and the allow-list is empty, fails closed (deny).
     pub fn is_domain_allowed(&self, domain: &[u8]) -> bool {
         if !self.filtering_enabled.load(Ordering::Relaxed) {
             return true;
         }
-        // If no domains are listed, everything is allowed.
-        if self.domain_count == 0 {
-            return true;
+        if domain.is_empty() || self.domain_count == 0 {
+            return false;
         }
         for i in 0..self.domain_count as usize {
             let entry = &self.allowed_domains[i];
@@ -342,12 +350,12 @@ impl DnsGuard {
         // Exfiltration detection — query rate.
         let window_start = self.exfil_window_start.load(Ordering::Relaxed);
         let mut exfil_suspected = false;
-        if timestamp >= window_start + EXFIL_WINDOW_TICKS {
+        if timestamp.saturating_sub(window_start) >= EXFIL_WINDOW_TICKS {
             // New window.
             self.exfil_window_start.store(timestamp, Ordering::Relaxed);
             self.exfil_window_count.store(1, Ordering::Relaxed);
         } else {
-            let count = self.exfil_window_count.fetch_add(1, Ordering::Relaxed) + 1;
+            let count = self.exfil_window_count.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             if count >= EXFIL_RATE_THRESHOLD {
                 exfil_suspected = true;
                 self.total_exfil_alerts.fetch_add(1, Ordering::Relaxed);
@@ -387,20 +395,12 @@ impl DnsGuard {
 
     /// Get a query log entry by recency (0 = most recent).
     pub fn get_log_entry(&self, recency: usize) -> Option<&DnsQueryLog> {
-        if recency >= MAX_DNS_LOG_ENTRIES || recency as u32 >= self.log_head {
+        let stored = (self.total_queries.load(Ordering::Relaxed) as usize).min(MAX_DNS_LOG_ENTRIES);
+        if recency >= stored {
             return None;
         }
-        let idx = if self.log_head as usize <= MAX_DNS_LOG_ENTRIES {
-            self.log_head as usize - 1 - recency
-        } else {
-            let head = self.log_head as usize % MAX_DNS_LOG_ENTRIES;
-            let idx = if recency <= head {
-                head - recency
-            } else {
-                MAX_DNS_LOG_ENTRIES - (recency - head)
-            };
-            idx % MAX_DNS_LOG_ENTRIES
-        };
+        let head = (self.log_head as usize) % MAX_DNS_LOG_ENTRIES;
+        let idx = (head + MAX_DNS_LOG_ENTRIES - 1 - recency) % MAX_DNS_LOG_ENTRIES;
         let entry = &self.query_log[idx];
         if entry.active {
             Some(entry)
@@ -462,7 +462,7 @@ impl DnsGuard {
             tunnel_flag,
             active: true,
         };
-        self.log_head += 1;
+        self.log_head = ((idx + 1) % MAX_DNS_LOG_ENTRIES) as u32;
     }
 
     fn pattern_eq(entry: &DomainEntry, pattern: &[u8]) -> bool {
@@ -470,7 +470,7 @@ impl DnsGuard {
         p.len() == pattern.len() && {
             let mut i = 0;
             while i < p.len() {
-                if p[i] != pattern[i] {
+                if p[i].to_ascii_lowercase() != pattern[i].to_ascii_lowercase() {
                     return false;
                 }
                 i += 1;
@@ -537,97 +537,54 @@ pub fn domain_glob_match(pattern: &[u8], text: &[u8]) -> bool {
 // Entropy calculation (Shannon entropy, scaled by 256)
 // ---------------------------------------------------------------------------
 
-/// Compute Shannon entropy of a byte string, scaled by 256.
-/// Returns bits-per-byte × 256 as an integer.
+/// Compute Shannon entropy of a byte string, scaled by 256 (Q8.8 bits/byte).
+/// Returns bits-per-byte * 256 as an integer (0..=2048).
 pub fn compute_entropy_scaled(data: &[u8]) -> u32 {
-    if data.is_empty() {
+    if data.len() <= 1 {
         return 0;
     }
-    let len = data.len() as u64;
-    // Count byte frequencies.
     let mut freq = [0u32; 256];
     for &b in data {
         freq[b as usize] += 1;
     }
 
-    // Compute entropy: H = -Σ p * log2(p)
-    // In fixed-point: for each byte value with count c,
-    //   p = c / len
-    //   -p * log2(p) ≈ -p * (ln(p) / ln(2))
-    // We approximate log2(p) using a small lookup table for common values
-    // and a linear interpolation otherwise.
-    //
-    // Simpler approach: use the fact that for uniform distribution over
-    // `unique` symbols, H ≈ log2(unique).
-    // We count unique byte values and use that as a rough entropy proxy.
-    let mut unique: u32 = 0;
-    for &f in &freq {
-        if f > 0 {
-            unique += 1;
+    let n = data.len() as u64;
+    // H = log2(n) - (1/n) * sum_{c > 0} c * log2(c), computed in Q16.16 then >> 8.
+    let log2_n_q16 = log2_q16(n as u32) as u128;
+    let mut sum_c_log2_c: u128 = 0;
+    for &c in &freq {
+        if c > 1 {
+            sum_c_log2_c += (c as u128) * (log2_q16(c) as u128);
         }
     }
-    if unique <= 1 {
-        return 0;
-    }
-
-    // log2(unique) ≈ position of highest set bit + fraction
-    // For unique in 2..=256, log2 is in [1, 8].
-    // We compute log2_approx × 256.
-    let log2_scaled = log2_approx_scaled(unique);
-
-    // Final: log2(unique) × (unique / max_unique) × scale
-    // For simplicity, return log2_scaled (bits per byte × 256 for the
-    // worst case of uniform distribution).
-    // Adjust: if many bytes map to only a few unique values, reduce.
-    let ratio = ((unique as u64) << 8) / (len as u64);
-    let adjusted = (log2_scaled as u64 * ratio.min(256)) >> 8;
-    adjusted as u32
+    let avg_log2_c = sum_c_log2_c / (n as u128);
+    let h_q16 = log2_n_q16.saturating_sub(avg_log2_c);
+    (h_q16 >> 8) as u32
 }
 
-/// Approximate log2(n) scaled by 256, for n in 1..=256.
-/// Uses a small lookup table for exact values and linear interpolation.
-fn log2_approx_scaled(n: u32) -> u32 {
-    // Precomputed log2 values × 256 for powers of 2.
-    const LUT: [u32; 9] = [
-        0,    // log2(1) × 256
-        256,  // log2(2) × 256
-        512,  // log2(4) × 256
-        768,  // log2(8) × 256
-        1024, // log2(16) × 256
-        1280, // log2(32) × 256
-        1536, // log2(64) × 256
-        1792, // log2(128) × 256
-        2048, // log2(256) × 256
+/// Fixed-point log2(x) in Q16.16 for x >= 1 (0 for x <= 1).
+fn log2_q16(x: u32) -> u32 {
+    // Exact log2(1 + k/16) * 65536 for k = 0..=16.
+    const MANTISSA_LUT: [u32; 17] = [
+        0, 5732, 11136, 16248, 21098, 25711, 30109, 34312,
+        38336, 42196, 45904, 49472, 52911, 56229, 59434, 62534, 65536,
     ];
-
-    if n == 0 {
+    if x <= 1 {
         return 0;
     }
-
-    // Find the highest bit position.
-    let mut high_bit = 0u32;
-    let mut tmp = n;
-    while tmp > 1 {
-        tmp >>= 1;
-        high_bit += 1;
-    }
-    high_bit = high_bit.min(8);
-
-    let lower = LUT[high_bit as usize];
-    let upper = if (high_bit as usize) < 8 {
-        LUT[(high_bit + 1) as usize]
+    let exp = 31 - x.leading_zeros();
+    let norm = if exp <= 23 {
+        x << (23 - exp)
     } else {
-        LUT[8]
+        x >> (exp - 23)
     };
-
-    // Interpolate between 2^high_bit and 2^(high_bit+1).
-    let base = 1u32 << high_bit;
-    let range = if high_bit < 8 { 1u32 << high_bit } else { 0 };
-    if range == 0 {
-        return upper;
-    }
-    let frac = (n - base).min(range);
-    lower + (upper - lower) * frac / range
+    let frac = norm & 0x7F_FFFF;
+    let idx = (frac >> 19) as usize;
+    let rem = frac & 0x7_FFFF;
+    let lo = MANTISSA_LUT[idx];
+    let hi = MANTISSA_LUT[idx + 1];
+    let interp = lo + (((hi - lo) as u64 * rem as u64) >> 19) as u32;
+    (exp << 16) + interp
 }
 
 // ---------------------------------------------------------------------------
@@ -674,7 +631,8 @@ mod tests {
         let entry = DomainEntry::from_bytes(b"*.trusted.com").unwrap();
         guard.add_domain(entry);
         let result = guard.process_query(b"evil.com", 0x0A000001, 1, 100);
-        assert!(result.exfil_suspected() || !result.exfil_suspected()); // just runs
+        assert!(!result.exfil_suspected());
+        assert!(!result.tunnel_suspected());
         assert_eq!(guard.total_queries(), 1);
         assert_eq!(guard.total_blocked(), 1); // evil.com not in allow list
     }

@@ -30,6 +30,7 @@ pub extern "C" fn _start() -> ! {
     // ── 0. Initialize all engine sub-modules ────────────────────────────────
     boot_log(b"exo_shield: boot\n");
     // Runtime PID for exo_cap_check (the kernel requires caller == target).
+    // SAFETY: SYS_GETPID takes no pointer arguments and always returns the caller PID.
     let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
     if pid > 0 {
         RUNTIME_PID.store(pid as u32, Ordering::Relaxed);
@@ -68,6 +69,7 @@ pub extern "C" fn _start() -> ! {
 
     // ── 1. Register public exo_shield endpoint ─────────────────────────────
     let name = b"exo_shield";
+    // SAFETY: `name` is a valid static byte slice whose pointer and length match.
     let register_rc = unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
@@ -78,6 +80,7 @@ pub extern "C" fn _start() -> ! {
     };
     if register_rc < 0 {
         boot_log(b"exo_shield: register failed\n");
+        // SAFETY: SYS_EXIT terminates this process cleanly with status code 1.
         unsafe {
             let _ = syscall::syscall1(syscall::SYS_EXIT, 1);
         }
@@ -104,10 +107,17 @@ pub extern "C" fn _start() -> ! {
             next_maint_ms = monotonic_ms().saturating_add(MAINTENANCE_INTERVAL_MS);
         }
 
+        // Zero the full request buffer before every receive so a short incoming
+        // message can NEVER replay a previous caller's capability token or payload.
+        req.sender_pid = 0;
+        req.msg_type = 0;
+        req.payload.fill(0);
+
         // Compute bounded even wait timeout (bit 0 = IPC_FLAG_TIMEOUT).
         let remaining_ms = next_maint_ms.saturating_sub(monotonic_ms());
         let wait_ms = ((remaining_ms.clamp(2, MAINTENANCE_INTERVAL_MS)) + 1) & !1u64;
 
+        // SAFETY: `req` is a valid aligned `#[repr(C)]` receive buffer of exact size `size_of::<ShieldRequest>()`.
         let r = unsafe {
             syscall::syscall4(
                 syscall::SYS_EXO_IPC_RECV,
@@ -125,23 +135,34 @@ pub extern "C" fn _start() -> ! {
             next_maint_ms = monotonic_ms().saturating_add(MAINTENANCE_INTERVAL_MS);
             continue;
         }
-        if r < 0 {
+        if r < syscall::IPC_HEADER_SIZE as i64 {
             continue;
         }
+        let payload_len =
+            ((r as usize) - syscall::IPC_HEADER_SIZE).min(syscall::IPC_INLINE_PAYLOAD_SIZE);
 
-        let reply = handle_request(&req);
+        let reply = handle_request(&req, payload_len);
 
-        let _ = unsafe {
-            syscall::syscall6(
-                syscall::SYS_IPC_SEND,
-                req.sender_pid as u64,
-                &reply as *const ShieldReply as u64,
-                core::mem::size_of::<ShieldReply>() as u64,
-                0,
-                0,
-                0,
-            )
-        };
+        // Never reply to kernel telemetry (sender_pid == 0) or fire-and-forget
+        // `EVENT_REPORT` notifications from ipc_router (PID 2), which would
+        // inject a spurious 60-byte reply into ipc_router's request endpoint.
+        let suppress_reply =
+            req.sender_pid == 0 || (req.sender_pid == 2 && req.msg_type == EVENT_REPORT);
+        if !suppress_reply {
+            let reply_flags = syscall::ipc_send_timeout_flags(IPC_REPLY_TIMEOUT_MS);
+            // SAFETY: `reply` is a valid `#[repr(C)]` buffer of exact size `size_of::<ShieldReply>()`.
+            let _ = unsafe {
+                syscall::syscall6(
+                    syscall::SYS_IPC_SEND,
+                    req.sender_pid as u64,
+                    &reply as *const ShieldReply as u64,
+                    core::mem::size_of::<ShieldReply>() as u64,
+                    reply_flags,
+                    0,
+                    0,
+                )
+            };
+        }
 
         // FIX-05: Guarantee shield_feed drainage even under continuous IPC flood.
         msgs_since_drain = msgs_since_drain.saturating_add(1);

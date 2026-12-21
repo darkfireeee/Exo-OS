@@ -1,12 +1,6 @@
-#![allow(unused_imports, dead_code)]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use exo_shield::{
-    behavioral, engine, forensics, hooks,
-    ipc_gate::{self, AuditEntry, PolicyAction, ServiceCapRequirement},
-    ml, network, sandbox, signatures,
-};
-use exo_syscall_abi as syscall;
 use super::*;
+use core::sync::atomic::Ordering;
+use exo_shield::engine;
 
 // ── Periodic Maintenance ────────────────────────────────────────────────────
 

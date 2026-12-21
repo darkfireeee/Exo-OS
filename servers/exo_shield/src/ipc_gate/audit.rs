@@ -22,6 +22,10 @@ const MAX_AUDIT_ENTRIES: usize = 1024;
 /// Maximum export buffer size for binary serialization.
 const MAX_EXPORT_SIZE: usize = 8192;
 
+/// Wildcard value for `AuditFilter::msg_type` so message type 0 (`SCAN_REQUEST`)
+/// remains explicitly filterable.
+pub const AUDIT_FILTER_ANY_MSG_TYPE: u32 = u32::MAX;
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 /// A single IPC audit entry.
@@ -104,7 +108,7 @@ pub struct AuditFilter {
     pub src_pid: u32,
     /// Filter by destination PID (0 = no filter).
     pub dst_pid: u32,
-    /// Filter by message type (0 = no filter).
+    /// Filter by message type (`AUDIT_FILTER_ANY_MSG_TYPE` / `u32::MAX` = no filter).
     pub msg_type: u32,
     /// Filter by action (0xFF = no filter).
     pub action: u8,
@@ -123,7 +127,7 @@ impl Default for AuditFilter {
         Self {
             src_pid: 0,
             dst_pid: 0,
-            msg_type: 0,
+            msg_type: AUDIT_FILTER_ANY_MSG_TYPE,
             action: 0xFF,
             result: 0xFF,
             _pad: [0; 2],
@@ -139,6 +143,7 @@ impl Default for AuditFilter {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -183,7 +188,7 @@ fn entry_matches_filter(entry: &AuditEntry, filter: &AuditFilter) -> bool {
     }
 
     // Message type filter
-    if filter.msg_type != 0 && entry.msg_type != filter.msg_type {
+    if filter.msg_type != AUDIT_FILTER_ANY_MSG_TYPE && entry.msg_type != filter.msg_type {
         return false;
     }
 
@@ -278,18 +283,15 @@ pub fn record_audit(entry: AuditEntry) {
     buffer[idx] = entry;
     AUDIT_TOTAL.fetch_add(1, Ordering::Relaxed);
 
-    // Update action-specific counters
-    match entry.action {
-        0 => {
-            AUDIT_ALLOWED.fetch_add(1, Ordering::Relaxed);
-        }
-        1 => {
-            AUDIT_DENIED.fetch_add(1, Ordering::Relaxed);
-        }
-        3 => {
-            AUDIT_RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
-        }
-        _ => {}
+    // Update outcome-accurate counters:
+    // result == 2 always records a rate-limit rejection (action is Deny on overflow).
+    if entry.result == 2 {
+        AUDIT_RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+        AUDIT_DENIED.fetch_add(1, Ordering::Relaxed);
+    } else if entry.result == 1 || entry.action == 1 {
+        AUDIT_DENIED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        AUDIT_ALLOWED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -324,37 +326,55 @@ pub fn query_audit_filtered(filter: &AuditFilter, out: &mut [AuditEntry]) -> Aud
 }
 
 /// Queries the audit log for all entries involving a specific PID
-/// (either as source or destination).
-///
-/// Convenience wrapper around `query_audit_filtered`.
+/// (either as source or destination) in a single pass so self-IPC entries
+/// (`src_pid == dst_pid == pid`) are never duplicated.
 pub fn query_audit(pid: u32, out: &mut [AuditEntry]) -> AuditResult {
-    // Query as source
-    let filter_src = AuditFilter {
-        src_pid: pid,
-        ..AuditFilter::default()
-    };
-    let mut result = query_audit_filtered(&filter_src, out);
+    AUDIT_QUERIES.fetch_add(1, Ordering::Relaxed);
 
-    // Query as destination (append to out buffer)
-    let filter_dst = AuditFilter {
-        dst_pid: pid,
-        ..AuditFilter::default()
-    };
-    let offset = result.written as usize;
-    if offset < out.len() {
-        let remaining = &mut out[offset..];
-        let dst_result = query_audit_filtered(&filter_dst, remaining);
-        result.matched += dst_result.matched;
-        result.written += dst_result.written;
+    let buffer = AUDIT_BUFFER.lock();
+    let head = AUDIT_WRITE_IDX.load(Ordering::Acquire) as usize;
+    let mut matched = 0u32;
+    let mut written = 0u32;
+
+    for offset in 0..MAX_AUDIT_ENTRIES {
+        let i = (head + MAX_AUDIT_ENTRIES - 1 - offset) % MAX_AUDIT_ENTRIES;
+        let entry = &buffer[i];
+        if entry.timestamp == 0 {
+            continue;
+        }
+        if entry.src_pid == pid || entry.dst_pid == pid {
+            matched += 1;
+            if (written as usize) < out.len() {
+                out[written as usize] = *entry;
+                written += 1;
+            }
+        }
     }
 
-    result
+    AuditResult { matched, written }
+}
+
+/// Safe 40-byte little-endian serializer matching the `#[repr(C)]` ABI layout
+/// of `AuditEntry` with deterministic zeroed padding (no uninitialized memory read).
+fn serialize_audit_entry(entry: &AuditEntry, dst: &mut [u8]) {
+    dst[0..40].fill(0);
+    dst[0..4].copy_from_slice(&entry.src_pid.to_le_bytes());
+    dst[4..8].copy_from_slice(&entry.dst_pid.to_le_bytes());
+    dst[8..12].copy_from_slice(&entry.msg_type.to_le_bytes());
+    dst[12] = entry.action;
+    // [13..16] explicit zero padding before u32 rule_id
+    dst[16..20].copy_from_slice(&entry.rule_id.to_le_bytes());
+    dst[20..24].copy_from_slice(&entry.reply_nonce.to_le_bytes());
+    dst[24] = entry.result;
+    // [25..32] explicit zero padding before u64 timestamp
+    dst[32..40].copy_from_slice(&entry.timestamp.to_le_bytes());
 }
 
 /// Exports audit entries to a binary format in a caller-provided buffer.
 ///
 /// ## Binary format
-/// Each entry is serialized as its raw 40-byte `#[repr(C)]` representation.
+/// Each entry is serialized deterministically as 40 little-endian bytes
+/// matching the `#[repr(C)]` ABI layout of `AuditEntry` with zeroed padding.
 /// A 16-byte header is prepended:
 /// - Bytes 0–3:  magic number `0xE5A1D700` (little-endian)
 /// - Bytes 4–7:  number of entries (u32 LE)
@@ -392,14 +412,7 @@ pub fn export_audit(filter: &AuditFilter, buf: &mut [u8]) -> usize {
             continue;
         }
         if entry_matches_filter(&buffer[i], filter) {
-            // Serialize the entry as raw bytes
-            let entry_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    &buffer[i] as *const AuditEntry as *const u8,
-                    entry_size,
-                )
-            };
-            buf[write_offset..write_offset + entry_size].copy_from_slice(entry_bytes);
+            serialize_audit_entry(&buffer[i], &mut buf[write_offset..write_offset + entry_size]);
             write_offset += entry_size;
             entry_count += 1;
         }
@@ -432,7 +445,7 @@ pub fn get_audit_stats() -> AuditStats {
         denied: AUDIT_DENIED.load(Ordering::Relaxed),
         rate_limited: AUDIT_RATE_LIMITED.load(Ordering::Relaxed),
         queries: AUDIT_QUERIES.load(Ordering::Relaxed),
-        buffer_usage: (total as u32).min(MAX_AUDIT_ENTRIES as u32),
+        buffer_usage: total.min(MAX_AUDIT_ENTRIES as u64) as u32,
     }
 }
 
@@ -458,8 +471,14 @@ pub fn query_audit_pair(src_pid: u32, dst_pid: u32, out: &mut [AuditEntry]) -> A
     query_audit_filtered(&filter, out)
 }
 
-/// Resets the audit subsystem.
+/// Resets the audit subsystem and clears all retained ring-buffer entries.
 pub fn audit_init() {
+    let mut buffer = AUDIT_BUFFER.lock();
+    for slot in buffer.iter_mut() {
+        *slot = AuditEntry::empty();
+    }
+    drop(buffer);
+
     AUDIT_WRITE_IDX.store(0, Ordering::Release);
     AUDIT_TOTAL.store(0, Ordering::Release);
     AUDIT_ALLOWED.store(0, Ordering::Release);

@@ -23,7 +23,7 @@ pub use policy::{
 pub use audit::{
     audit_init, export_audit, get_audit_stats, query_audit, query_audit_by_time,
     query_audit_filtered, query_audit_pair, record_audit, AuditEntry, AuditFilter, AuditResult,
-    AuditRingBuffer, AuditStats,
+    AuditRingBuffer, AuditStats, AUDIT_FILTER_ANY_MSG_TYPE,
 };
 
 pub use access::{

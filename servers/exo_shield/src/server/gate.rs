@@ -1,21 +1,6 @@
-#![allow(unused_imports, dead_code)]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use exo_shield::{
-    behavioral, engine, forensics, hooks,
-    ipc_gate::{self, AuditEntry, PolicyAction, ServiceCapRequirement},
-    ml, network, sandbox, signatures,
-};
-use exo_syscall_abi as syscall;
 use super::*;
-
-pub fn extract_service_cap_token(req: &ShieldRequest) -> syscall::ExoCapTokenWire {
-    let mut token = syscall::ExoCapTokenWire::empty();
-    token.bytes.copy_from_slice(
-        &req.payload[ipc_gate::EXO_SHIELD_CAP_TOKEN_OFFSET
-            ..ipc_gate::EXO_SHIELD_CAP_TOKEN_OFFSET + ipc_gate::EXO_SHIELD_CAP_TOKEN_LEN],
-    );
-    token
-}
+use exo_shield::ipc_gate::{self, AuditEntry, PolicyAction};
+use exo_syscall_abi as syscall;
 
 pub fn record_request_audit(req: &ShieldRequest, action: u8, rule_id: u32, result: u8) {
     ipc_gate::record_audit(AuditEntry {
@@ -31,16 +16,31 @@ pub fn record_request_audit(req: &ShieldRequest, action: u8, rule_id: u32, resul
     });
 }
 
-pub fn authorize_request(req: &ShieldRequest) -> Result<(), ShieldReply> {
+pub fn authorize_request(req: &ShieldRequest, payload_len: usize) -> Result<(), ShieldReply> {
+    // Enforce kernel Zero-Trust confinement before accepting any IPC request
+    // from a sandboxed or Ring-1-restricted caller.
+    if req.sender_pid != 0 {
+        let restrictions = syscall::peer_restrictions(req.sender_pid);
+        let blocked_mask =
+            syscall::EXO_RESTRICT_SANDBOX_FULL | syscall::EXO_RESTRICT_NO_RING1_CRITICAL_IPC;
+        if (restrictions & blocked_mask) != 0 {
+            record_request_audit(req, PolicyAction::Deny as u8, 0, 1);
+            return Err(ShieldReply::new(SHIELD_ERR_DENIED));
+        }
+    }
+
+    let payload = &req.payload[..payload_len.min(req.payload.len())];
+
     // FIX-06: Delegate to canonical capability-first authorization in ipc_gate::access.
     let decision = ipc_gate::authorize_ipc_request(
         req.sender_pid,
         req.msg_type,
-        &req.payload,
+        payload,
         |raw_bytes| {
             let token = syscall::ExoCapTokenWire { bytes: *raw_bytes };
             // exo_cap_check requires target_pid == caller PID (ourselves):
-            // so pass our runtime PID, not a conventional constant.
+            // pass our runtime PID, not a conventional static constant.
+            // SAFETY: `token` is a valid stack-allocated `ExoCapTokenWire` passed by reference.
             !token.is_empty()
                 && unsafe {
                     syscall::exo_cap_check(

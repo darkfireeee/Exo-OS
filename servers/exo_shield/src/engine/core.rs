@@ -227,12 +227,20 @@ impl ThreatStore {
         }
     }
 
+    fn alloc_id(&mut self) -> u32 {
+        let id = if self.next_id == 0 { 1 } else { self.next_id };
+        self.next_id = id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        id
+    }
+
     fn insert(&mut self, rec: &ThreatRecord) -> Option<u32> {
-        // Find an empty slot (resolved or id==0)
+        // Find an empty slot (id == 0) first.
         for i in 0..MAX_THREAT_RECORDS {
-            if self.records[i].id == 0 || self.records[i].resolved {
-                let id = self.next_id;
-                self.next_id = self.next_id.wrapping_add(1);
+            if self.records[i].id == 0 {
+                let id = self.alloc_id();
                 let mut new_rec = *rec;
                 new_rec.id = id;
                 self.records[i] = new_rec;
@@ -240,27 +248,29 @@ impl ThreatStore {
                 return Some(id);
             }
         }
-        // Table full — overwrite the oldest resolved entry by scanning
-        let mut oldest_idx = 0usize;
+        // Table full — overwrite the oldest resolved entry.
+        let mut oldest_idx = None;
         let mut oldest_ts = u64::MAX;
         for i in 0..MAX_THREAT_RECORDS {
-            if self.records[i].resolved && self.records[i].timestamp < oldest_ts {
+            if self.records[i].resolved && self.records[i].timestamp <= oldest_ts {
                 oldest_ts = self.records[i].timestamp;
-                oldest_idx = i;
+                oldest_idx = Some(i);
             }
         }
-        if oldest_ts != u64::MAX {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1);
+        if let Some(idx) = oldest_idx {
+            let id = self.alloc_id();
             let mut new_rec = *rec;
             new_rec.id = id;
-            self.records[oldest_idx] = new_rec;
+            self.records[idx] = new_rec;
             return Some(id);
         }
         None
     }
 
     fn get_by_id(&self, id: u32) -> Option<ThreatRecord> {
+        if id == 0 {
+            return None;
+        }
         for i in 0..MAX_THREAT_RECORDS {
             if self.records[i].id == id {
                 return Some(self.records[i]);
@@ -270,9 +280,13 @@ impl ThreatStore {
     }
 
     fn get_by_pid(&self, pid: u32, out: &mut [ThreatRecord], max: usize) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+        let limit = max.min(out.len());
         let mut written = 0usize;
         for i in 0..MAX_THREAT_RECORDS {
-            if written >= max {
+            if written >= limit {
                 break;
             }
             if self.records[i].id != 0 && self.records[i].pid == pid {
@@ -284,6 +298,9 @@ impl ThreatStore {
     }
 
     fn mark_contained(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
         for i in 0..MAX_THREAT_RECORDS {
             if self.records[i].id == id {
                 self.records[i].contained = true;
@@ -294,6 +311,9 @@ impl ThreatStore {
     }
 
     fn mark_resolved(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
         for i in 0..MAX_THREAT_RECORDS {
             if self.records[i].id == id {
                 self.records[i].resolved = true;
@@ -426,7 +446,8 @@ pub fn assess_pid(pid: u32, current_tick: u64) -> ThreatAssessment {
         history += 1;
     }
 
-    // If active threats, recompute score with aggregated data
+    // Preserve the peak active threat severity/score as a floor so a single
+    // fresh Critical threat is never diluted below High/Critical by averaging.
     let composite = if active > 0 {
         let freq_score = if active > 5 {
             800
@@ -442,18 +463,19 @@ pub fn assess_pid(pid: u32, current_tick: u64) -> ThreatAssessment {
         } else {
             150
         };
-        compute_threat_score(
+        let weighted = compute_threat_score(
             sig_agg.min(1000),
             beh_agg.min(1000),
             freq_score,
             scope_score,
             800, // high recency — we're assessing now
-        )
+        );
+        weighted.max(max_score).min(1000)
     } else {
         max_score
     };
 
-    let level = score_to_level(composite);
+    let level = score_to_level(composite).max(max_level);
     let action = containment_for_level(level);
 
     ThreatAssessment {
@@ -520,6 +542,9 @@ impl RiskProfileStore {
     }
 
     fn get_or_create(&mut self, pid: u32) -> Option<&mut ProcessRiskProfile> {
+        if pid == 0 {
+            return None;
+        }
         // Find existing
         for i in 0..MAX_TRACKED_PROCESSES {
             if self.profiles[i].pid == pid {
@@ -530,16 +555,8 @@ impl RiskProfileStore {
         for i in 0..MAX_TRACKED_PROCESSES {
             if self.profiles[i].pid == 0 {
                 self.profiles[i] = ProcessRiskProfile {
-                    pid: pid,
-                    baseline_score: 0,
-                    peak_score: 0,
-                    syscall_rate: 0,
-                    net_rate: 0,
-                    fs_rate: 0,
-                    anomaly_count: 0,
-                    last_assess_tick: 0,
-                    contained: false,
-                    quarantine_tick: 0,
+                    pid,
+                    ..ProcessRiskProfile::empty()
                 };
                 self.count = self
                     .count
@@ -548,10 +565,39 @@ impl RiskProfileStore {
                 return Some(&mut self.profiles[i]);
             }
         }
+        // Evict the oldest non-contained profile so new active PIDs are tracked.
+        let mut evict_idx = None;
+        let mut oldest_tick = u64::MAX;
+        for i in 0..MAX_TRACKED_PROCESSES {
+            if !self.profiles[i].contained && self.profiles[i].last_assess_tick <= oldest_tick {
+                oldest_tick = self.profiles[i].last_assess_tick;
+                evict_idx = Some(i);
+            }
+        }
+        let idx = evict_idx?;
+        self.profiles[idx] = ProcessRiskProfile {
+            pid,
+            ..ProcessRiskProfile::empty()
+        };
+        Some(&mut self.profiles[idx])
+    }
+
+    fn get_mut(&mut self, pid: u32) -> Option<&mut ProcessRiskProfile> {
+        if pid == 0 {
+            return None;
+        }
+        for i in 0..MAX_TRACKED_PROCESSES {
+            if self.profiles[i].pid == pid {
+                return Some(&mut self.profiles[i]);
+            }
+        }
         None
     }
 
     fn get(&self, pid: u32) -> Option<ProcessRiskProfile> {
+        if pid == 0 {
+            return None;
+        }
         for i in 0..MAX_TRACKED_PROCESSES {
             if self.profiles[i].pid == pid {
                 return Some(self.profiles[i]);
@@ -608,13 +654,15 @@ pub fn mark_process_contained(pid: u32, tick: u64) -> bool {
     false
 }
 
-/// Release a process from containment.
+/// Release a process from containment (only succeeds if currently contained).
 pub fn release_process(pid: u32) -> bool {
     let mut store = RISK_PROFILES.lock();
-    if let Some(profile) = store.get_or_create(pid) {
-        profile.contained = false;
-        profile.quarantine_tick = 0;
-        return true;
+    if let Some(profile) = store.get_mut(pid) {
+        if profile.contained {
+            profile.contained = false;
+            profile.quarantine_tick = 0;
+            return true;
+        }
     }
     false
 }
@@ -647,6 +695,11 @@ pub fn core_init() {
         }
         profiles.count = 0;
     }
+    STATS_TOTAL_ASSESSMENTS.store(0, Ordering::Release);
+    STATS_TOTAL_THREATS.store(0, Ordering::Release);
+    STATS_CONTAINMENTS.store(0, Ordering::Release);
+    STATS_RESOLVED.store(0, Ordering::Release);
+    STATS_CRITICAL_ALERTS.store(0, Ordering::Release);
     STATS_ENGINE_INIT.store(true, Ordering::Release);
 }
 

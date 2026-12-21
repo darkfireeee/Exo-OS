@@ -162,6 +162,7 @@ pub fn crc32(data: &[u8]) -> u32 {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -175,17 +176,89 @@ fn read_tsc() -> u64 {
 
 // ── Static storage ────────────────────────────────────────────────────────────
 
-/// Dump storage buffer — 64 KB static.
-static DUMP_BUFFER: Mutex<[u8; DUMP_STORAGE_SIZE]> = Mutex::new([0u8; DUMP_STORAGE_SIZE]);
+struct DumpStorageState {
+    buffer: [u8; DUMP_STORAGE_SIZE],
+    regions: [DumpRegion; MAX_DUMP_REGIONS],
+    count: usize,
+    used: usize,
+}
 
-/// Dump region descriptors.
-static DUMP_REGIONS: Mutex<[DumpRegion; MAX_DUMP_REGIONS]> =
-    Mutex::new([const { DumpRegion::empty() }; MAX_DUMP_REGIONS]);
+impl DumpStorageState {
+    const fn new() -> Self {
+        Self {
+            buffer: [0u8; DUMP_STORAGE_SIZE],
+            regions: [const { DumpRegion::empty() }; MAX_DUMP_REGIONS],
+            count: 0,
+            used: 0,
+        }
+    }
 
-/// Number of active dump regions.
+    /// Removes region at `idx`, compacts the contiguous byte buffer, adjusts
+    /// offsets of all subsequent regions, and compacts the descriptor array.
+    fn remove_at(&mut self, idx: usize) -> bool {
+        if idx >= self.count || (self.regions[idx].flags & 1) == 0 {
+            return false;
+        }
+        let rm_offset = self.regions[idx].storage_offset as usize;
+        let rm_size = self.regions[idx].size as usize;
+        let rm_end = rm_offset.saturating_add(rm_size).min(self.used);
+        let actual_rm = rm_end.saturating_sub(rm_offset);
+
+        if rm_end < self.used {
+            self.buffer.copy_within(rm_end..self.used, rm_offset);
+        }
+        let new_used = self.used.saturating_sub(actual_rm);
+        self.buffer[new_used..self.used].fill(0);
+        self.used = new_used;
+
+        for i in 0..self.count {
+            if i != idx && (self.regions[i].flags & 1) != 0 {
+                let off = self.regions[i].storage_offset as usize;
+                if off > rm_offset {
+                    self.regions[i].storage_offset = off.saturating_sub(actual_rm) as u32;
+                }
+            }
+        }
+
+        // Shift descriptors down so active descriptors stay tightly packed in [0..count].
+        for j in idx..self.count.saturating_sub(1) {
+            self.regions[j] = self.regions[j + 1];
+        }
+        self.count = self.count.saturating_sub(1);
+        self.regions[self.count] = DumpRegion::empty();
+        true
+    }
+
+    /// Evicts the oldest region (minimum timestamp). Returns `false` if empty.
+    fn evict_oldest(&mut self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let mut oldest_idx = 0usize;
+        let mut oldest_tsc = u64::MAX;
+        for i in 0..self.count {
+            if (self.regions[i].flags & 1) != 0 && self.regions[i].timestamp <= oldest_tsc {
+                oldest_tsc = self.regions[i].timestamp;
+                oldest_idx = i;
+            }
+        }
+        if self.remove_at(oldest_idx) {
+            DUMPS_EVICTED.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Unified lock guarding both dump descriptors and the 64 KB byte storage
+/// (eliminates TOCTOU races and nested lock ordering issues).
+static DUMP_STATE: Mutex<DumpStorageState> = Mutex::new(DumpStorageState::new());
+
+/// Number of active dump regions (mirrored for lock-free stats reads).
 static DUMP_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Number of bytes used in the dump buffer.
+/// Number of bytes used in the dump buffer (mirrored for lock-free stats reads).
 static STORAGE_USED: AtomicU32 = AtomicU32::new(0);
 
 /// Statistics.
@@ -193,164 +266,54 @@ static TOTAL_DUMPS: AtomicU64 = AtomicU64::new(0);
 static CHECKSUM_FAILURES: AtomicU64 = AtomicU64::new(0);
 static DUMPS_EVICTED: AtomicU64 = AtomicU64::new(0);
 
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/// Find space in the dump buffer for a region of the given size.
-/// Returns the offset if space is available, or attempts eviction.
-fn find_storage_space(size: u32) -> Option<u32> {
-    let used = STORAGE_USED.load(Ordering::Acquire);
-    if used + size <= DUMP_STORAGE_SIZE as u32 {
-        return Some(used);
-    }
-
-    // Not enough contiguous space — try to compact by evicting oldest regions
-    let mut regions = DUMP_REGIONS.lock();
-    let mut buffer = DUMP_BUFFER.lock();
-    let count = DUMP_COUNT.load(Ordering::Acquire) as usize;
-
-    // Find the oldest region to evict
-    let mut oldest_idx = 0usize;
-    let mut oldest_tsc = u64::MAX;
-    for i in 0..count.min(MAX_DUMP_REGIONS) {
-        if regions[i].flags & 1 != 0 && regions[i].timestamp < oldest_tsc {
-            oldest_tsc = regions[i].timestamp;
-            oldest_idx = i;
-        }
-    }
-
-    if count > 0 && oldest_tsc < u64::MAX {
-        // Evict the oldest region
-        let evict_offset = regions[oldest_idx].storage_offset;
-        let evict_size = regions[oldest_idx].size as usize;
-
-        // Shift data after the evicted region backward
-        let total_used = STORAGE_USED.load(Ordering::Acquire) as usize;
-        if evict_offset as usize + evict_size < total_used {
-            let src_start = evict_offset as usize + evict_size;
-            let dst_start = evict_offset as usize;
-            let move_len = total_used - src_start;
-            // Copy within the same buffer — use temporary chunk copy
-            let mut tmp = [0u8; 256];
-            let mut copied = 0usize;
-            while copied < move_len {
-                let chunk = move_len.min(256).min(move_len - copied);
-                let src = src_start + copied;
-                tmp[..chunk].copy_from_slice(&buffer[src..src + chunk]);
-                let dst = dst_start + copied;
-                buffer[dst..dst + chunk].copy_from_slice(&tmp[..chunk]);
-                copied += chunk;
-            }
-        }
-
-        // Update storage used
-        let new_used = total_used.saturating_sub(evict_size);
-        STORAGE_USED.store(new_used as u32, Ordering::Release);
-        DUMPS_EVICTED.fetch_add(1, Ordering::Relaxed);
-
-        // Update offsets for regions after the evicted one
-        for i in 0..count.min(MAX_DUMP_REGIONS) {
-            if regions[i].flags & 1 != 0 && regions[i].storage_offset > evict_offset {
-                regions[i].storage_offset -= evict_size as u32;
-            }
-        }
-
-        // Mark evicted region as inactive
-        regions[oldest_idx].flags = 0;
-
-        // Compact the regions array
-        let mut write = 0usize;
-        for read in 0..count.min(MAX_DUMP_REGIONS) {
-            if regions[read].flags & 1 != 0 {
-                if write != read {
-                    regions[write] = regions[read];
-                    regions[read].flags = 0;
-                }
-                write += 1;
-            }
-        }
-        DUMP_COUNT.store(write as u32, Ordering::Release);
-
-        // Try again
-        let used = STORAGE_USED.load(Ordering::Acquire);
-        if used + size <= DUMP_STORAGE_SIZE as u32 {
-            return Some(used);
-        }
-    }
-
-    None
-}
-
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Stores a memory dump into the forensic storage buffer.
 ///
 /// Copies `data` into the static buffer and creates a region descriptor
-/// with a CRC-32 checksum. If the buffer is full, the oldest dump is
-/// evicted.
+/// with a CRC-32 checksum. If either the 16-descriptor table or the 64 KB
+/// byte storage is full, evicts oldest dumps until both fit.
 ///
 /// Returns the dump region index (0–15) on success, or `0xFF` on failure.
 pub fn store_dump(pid: u32, addr: u64, data: &[u8], reason: u8) -> u8 {
-    let size = data.len().min(MAX_REGION_SIZE) as u32;
+    let size = data.len().min(MAX_REGION_SIZE);
     if size == 0 {
         return 0xFF;
     }
 
-    // Find storage space
-    let offset = match find_storage_space(size) {
-        Some(off) => off,
-        None => return 0xFF,
-    };
+    let checksum = crc32(&data[..size]);
+    let now = read_tsc();
 
-    // Write data to storage buffer
-    {
-        let mut buffer = DUMP_BUFFER.lock();
-        buffer[offset as usize..(offset as usize + size as usize)]
-            .copy_from_slice(&data[..size as usize]);
+    let mut state = DUMP_STATE.lock();
+    while state.count >= MAX_DUMP_REGIONS || state.used.saturating_add(size) > DUMP_STORAGE_SIZE {
+        if !state.evict_oldest() {
+            return 0xFF;
+        }
     }
 
-    // Compute checksum
-    let checksum = crc32(&data[..size as usize]);
+    let offset = state.used;
+    state.buffer[offset..offset + size].copy_from_slice(&data[..size]);
+    state.used += size;
 
-    let now = read_tsc();
-    let region = DumpRegion {
+    let idx = state.count;
+    state.regions[idx] = DumpRegion {
         pid,
         addr,
-        size,
-        storage_offset: offset,
+        size: size as u32,
+        storage_offset: offset as u32,
         checksum,
         flags: 1, // valid
         reason,
         _pad: [0; 2],
         timestamp: now,
     };
+    state.count += 1;
 
-    // Store the region descriptor
-    let idx = {
-        let mut regions = DUMP_REGIONS.lock();
-        let count = DUMP_COUNT.load(Ordering::Acquire) as usize;
-        if count < MAX_DUMP_REGIONS {
-            regions[count] = region;
-            DUMP_COUNT.fetch_add(1, Ordering::Release);
-            count as u8
-        } else {
-            // Find an invalid slot
-            for i in 0..MAX_DUMP_REGIONS {
-                if regions[i].flags & 1 == 0 {
-                    regions[i] = region;
-                    DUMP_COUNT.fetch_add(1, Ordering::Release);
-                    return i as u8;
-                }
-            }
-            0xFF
-        }
-    };
+    DUMP_COUNT.store(state.count as u32, Ordering::Release);
+    STORAGE_USED.store(state.used as u32, Ordering::Release);
+    TOTAL_DUMPS.fetch_add(1, Ordering::Relaxed);
 
-    if idx != 0xFF {
-        STORAGE_USED.fetch_add(size, Ordering::Release);
-        TOTAL_DUMPS.fetch_add(1, Ordering::Relaxed);
-    }
-
-    idx
+    idx as u8
 }
 
 /// Retrieves a stored dump by region index.
@@ -363,22 +326,20 @@ pub fn retrieve_dump(region_idx: u8, out_buf: &mut [u8]) -> Option<DumpRegion> {
         return None;
     }
 
-    let regions = DUMP_REGIONS.lock();
-    let region = regions[idx];
-
+    let state = DUMP_STATE.lock();
+    if idx >= state.count {
+        return None;
+    }
+    let region = state.regions[idx];
     if region.flags & 1 == 0 {
         return None;
     }
 
     let size = region.size as usize;
+    let src_start = region.storage_offset as usize;
     let copy_len = size.min(out_buf.len());
-
-    {
-        let buffer = DUMP_BUFFER.lock();
-        let src_start = region.storage_offset as usize;
-        if src_start + size <= DUMP_STORAGE_SIZE {
-            out_buf[..copy_len].copy_from_slice(&buffer[src_start..src_start + copy_len]);
-        }
+    if src_start.saturating_add(size) <= state.used {
+        out_buf[..copy_len].copy_from_slice(&state.buffer[src_start..src_start + copy_len]);
     }
 
     Some(region)
@@ -394,9 +355,11 @@ pub fn verify_dump_checksum(region_idx: u8) -> DumpChecksum {
         return DumpChecksum::default();
     }
 
-    let regions = DUMP_REGIONS.lock();
-    let region = regions[idx];
-
+    let state = DUMP_STATE.lock();
+    if idx >= state.count {
+        return DumpChecksum::default();
+    }
+    let region = state.regions[idx];
     if region.flags & 1 == 0 {
         return DumpChecksum::default();
     }
@@ -404,18 +367,12 @@ pub fn verify_dump_checksum(region_idx: u8) -> DumpChecksum {
     let size = region.size as usize;
     let offset = region.storage_offset as usize;
     let stored_checksum = region.checksum;
-
-    drop(regions);
-
-    // Read data and compute checksum
-    let computed = {
-        let buffer = DUMP_BUFFER.lock();
-        if offset + size <= DUMP_STORAGE_SIZE {
-            crc32(&buffer[offset..offset + size])
-        } else {
-            0
-        }
+    let computed = if offset.saturating_add(size) <= state.used {
+        crc32(&state.buffer[offset..offset + size])
+    } else {
+        0
     };
+    drop(state);
 
     let valid = if stored_checksum == computed { 1 } else { 0 };
     if valid == 0 {
@@ -434,20 +391,20 @@ pub fn verify_dump_checksum(region_idx: u8) -> DumpChecksum {
 ///
 /// Returns the number of regions written.
 pub fn enumerate_dumps(out: &mut [DumpRegion]) -> usize {
-    let regions = DUMP_REGIONS.lock();
-    let count = DUMP_COUNT.load(Ordering::Acquire) as usize;
+    let state = DUMP_STATE.lock();
     let mut written = 0usize;
 
-    for i in 0..count.min(MAX_DUMP_REGIONS) {
-        if regions[i].flags & 1 != 0 && written < out.len() {
-            out[written] = regions[i];
+    for i in 0..state.count.min(MAX_DUMP_REGIONS) {
+        if state.regions[i].flags & 1 != 0 && written < out.len() {
+            out[written] = state.regions[i];
             written += 1;
         }
     }
     written
 }
 
-/// Deletes a dump region by index.
+/// Deletes a dump region by index, compacting the byte buffer and updating
+/// offsets of remaining dumps so live dumps are never corrupted.
 ///
 /// Returns `true` if the region was found and deleted.
 pub fn delete_dump(region_idx: u8) -> bool {
@@ -456,39 +413,32 @@ pub fn delete_dump(region_idx: u8) -> bool {
         return false;
     }
 
-    let mut regions = DUMP_REGIONS.lock();
-    if regions[idx].flags & 1 == 0 {
-        return false;
+    let mut state = DUMP_STATE.lock();
+    if state.remove_at(idx) {
+        DUMP_COUNT.store(state.count as u32, Ordering::Release);
+        STORAGE_USED.store(state.used as u32, Ordering::Release);
+        true
+    } else {
+        false
     }
-
-    let freed_size = regions[idx].size;
-    regions[idx].flags = 0;
-    DUMP_COUNT.fetch_sub(1, Ordering::Release);
-    STORAGE_USED.fetch_sub(freed_size, Ordering::Release);
-    true
 }
 
 /// Verifies all stored dump regions and returns the number of checksum failures.
 pub fn verify_all_dumps() -> u32 {
-    let regions = DUMP_REGIONS.lock();
-    let count = DUMP_COUNT.load(Ordering::Acquire) as usize;
+    let state = DUMP_STATE.lock();
     let mut failures = 0u32;
 
-    for i in 0..count.min(MAX_DUMP_REGIONS) {
-        if regions[i].flags & 1 != 0 {
-            let offset = regions[i].storage_offset as usize;
-            let size = regions[i].size as usize;
-            let stored = regions[i].checksum;
+    for i in 0..state.count.min(MAX_DUMP_REGIONS) {
+        if state.regions[i].flags & 1 != 0 {
+            let offset = state.regions[i].storage_offset as usize;
+            let size = state.regions[i].size as usize;
+            let stored = state.regions[i].checksum;
 
-            let computed = {
-                let buffer = DUMP_BUFFER.lock();
-                if offset + size <= DUMP_STORAGE_SIZE {
-                    crc32(&buffer[offset..offset + size])
-                } else {
-                    continue;
-                }
-            };
-
+            if offset.saturating_add(size) > state.used {
+                failures += 1;
+                continue;
+            }
+            let computed = crc32(&state.buffer[offset..offset + size]);
             if stored != computed {
                 failures += 1;
             }
@@ -521,8 +471,15 @@ pub fn get_dump_stats() -> DumpStats {
     }
 }
 
-/// Resets the memory dump subsystem.
+/// Resets the memory dump subsystem and clears all retained regions and bytes.
 pub fn memory_dump_init() {
+    {
+        let mut state = DUMP_STATE.lock();
+        state.buffer.fill(0);
+        state.regions.fill(DumpRegion::empty());
+        state.count = 0;
+        state.used = 0;
+    }
     DUMP_COUNT.store(0, Ordering::Release);
     STORAGE_USED.store(0, Ordering::Release);
     TOTAL_DUMPS.store(0, Ordering::Release);

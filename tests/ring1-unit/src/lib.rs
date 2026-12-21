@@ -1635,3 +1635,427 @@ mod tests_memory_server {
         assert_eq!(hb.value0, SERVER_ENDPOINT_ID);
     }
 }
+
+#[cfg(test)]
+mod tests_exo_shield_hardening {
+    use exo_shield::{behavioral, engine, forensics, hooks, ipc_gate, ml, network, sandbox, signatures};
+    use std::sync::Mutex;
+
+    static HARDEN_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_ipc_gate_fail_closed_parsing_rate_limit_and_audit() {
+        let _g = HARDEN_LOCK.lock().unwrap();
+        ipc_gate::policy_init();
+        ipc_gate::audit_init();
+
+        const SCAN_REQUEST: u32 = 0;
+        const EVENT_REPORT: u32 = 1;
+        const QUARANTINE_CMD: u32 = 2;
+        const THREAT_QUERY: u32 = 3;
+        const SHIELD_ERR_ARGS: u32 = 1;
+        const SHIELD_ERR_BUSY: u32 = 2;
+
+        // Truncated payloads and target_pid == 0 must fail closed as Malformed (SHIELD_ERR_ARGS).
+        let trunc_scan = ipc_gate::authorize_ipc_request(42, SCAN_REQUEST, &[1, 2], |_| true);
+        assert_eq!(trunc_scan.err_status, Some(SHIELD_ERR_ARGS));
+        let pid0_scan = ipc_gate::authorize_ipc_request(42, SCAN_REQUEST, &[0, 0, 0, 0], |_| true);
+        assert_eq!(pid0_scan.err_status, Some(SHIELD_ERR_ARGS));
+        let pid0_event = ipc_gate::authorize_ipc_request(42, EVENT_REPORT, &[0, 0, 0, 0], |_| true);
+        assert_eq!(pid0_event.err_status, Some(SHIELD_ERR_ARGS));
+        let pid0_query = ipc_gate::authorize_ipc_request(42, THREAT_QUERY, &[1, 0, 0, 0, 0], |_| true);
+        assert_eq!(pid0_query.err_status, Some(SHIELD_ERR_ARGS));
+
+        // Privileged capability path is still rate-limited (200/window); 201st returns SHIELD_ERR_BUSY.
+        let mut cap_payload = [0u8; 192];
+        cap_payload[172..192].fill(0x77);
+        for i in 0..200 {
+            let dec = ipc_gate::authorize_ipc_request(77, QUARANTINE_CMD, &cap_payload, |_| true);
+            assert_eq!(dec.err_status, None, "privileged req {} should pass", i);
+        }
+        let limited = ipc_gate::authorize_ipc_request(77, QUARANTINE_CMD, &cap_payload, |_| true);
+        assert_eq!(limited.err_status, Some(SHIELD_ERR_BUSY));
+
+        // Audit: msg_type == 0 (SCAN_REQUEST) is filterable, self-IPC is not double-counted,
+        // rate-limited events (result == 2) are counted, and export produces exact 40-byte LE entries.
+        ipc_gate::record_audit(ipc_gate::AuditEntry {
+            src_pid: 50,
+            dst_pid: 50,
+            msg_type: 0,
+            action: 0,
+            rule_id: 1,
+            reply_nonce: 0,
+            result: 0,
+            _pad: [0; 2],
+            timestamp: 1000,
+        });
+        ipc_gate::record_audit(ipc_gate::AuditEntry {
+            src_pid: 50,
+            dst_pid: 10,
+            msg_type: 2,
+            action: 2,
+            rule_id: 2,
+            reply_nonce: 0,
+            result: 2,
+            _pad: [0; 2],
+            timestamp: 2000,
+        });
+        let mut by_pid = [ipc_gate::AuditEntry::empty(); 8];
+        assert_eq!(ipc_gate::query_audit(50, &mut by_pid).written, 2);
+        let filter_scan = ipc_gate::AuditFilter {
+            msg_type: 0, // exact SCAN_REQUEST, NOT wildcard!
+            ..ipc_gate::AuditFilter::default()
+        };
+        assert_eq!(ipc_gate::query_audit_filtered(&filter_scan, &mut by_pid).written, 1);
+        assert_eq!(by_pid[0].msg_type, 0);
+        let stats = ipc_gate::get_audit_stats();
+        assert_eq!(stats.rate_limited, 1);
+        let mut export_buf = [0u8; 128];
+        let written = ipc_gate::export_audit(&ipc_gate::AuditFilter::default(), &mut export_buf);
+        assert_eq!(written, 16 + 80); // 16-byte header + 2 entries * 40 bytes
+        assert_eq!(
+            u32::from_le_bytes([export_buf[16], export_buf[17], export_buf[18], export_buf[19]]),
+            50
+        );
+    }
+
+    #[test]
+    fn test_sandbox_non_evictable_quarantine_canonical_fs_and_net_isolation() {
+        let _g = HARDEN_LOCK.lock().unwrap();
+        sandbox::sandbox_init();
+
+        // Quarantine 70 PIDs (> MAX_CONTAINERS=64): earliest PID 201 MUST remain quarantined and fail-closed.
+        for pid in 201u32..=270u32 {
+            assert!(sandbox::quarantine_pid(pid));
+        }
+        assert!(sandbox::is_pid_quarantined(201));
+        assert!(sandbox::is_pid_quarantined(270));
+        assert!(!sandbox::quarantine_allows_syscall(201, 59));
+        assert!(!sandbox::quarantine_allows_syscall(270, 59));
+        assert!(sandbox::release_quarantine(201));
+        assert!(!sandbox::is_pid_quarantined(201));
+        assert!(sandbox::is_pid_quarantined(270));
+
+        // Path canonicalization blocks traversal and duplicate slashes; DP glob resists ReDoS.
+        let mut fs = sandbox::fs_restriction::FsRestrictionConfig::new(
+            sandbox::fs_restriction::FsPolicy::BlacklistFirst,
+            sandbox::fs_restriction::AccessMode::new(sandbox::fs_restriction::AccessMode::ALL),
+        );
+        let denied_rule = sandbox::fs_restriction::PathEntry::from_bytes(
+            b"/etc/**",
+            sandbox::fs_restriction::AccessMode::new(sandbox::fs_restriction::AccessMode::ALL),
+        )
+        .unwrap();
+        let read_mode =
+            sandbox::fs_restriction::AccessMode::new(sandbox::fs_restriction::AccessMode::READ);
+        assert!(fs.add_blacklist(denied_rule));
+        assert!(!fs.check_access(b"/tmp/../etc/shadow", read_mode));
+        assert!(!fs.check_access(b"//etc//./shadow", read_mode));
+        assert!(!fs.check_access(b"/etc/shadow\0/tmp/ok", read_mode));
+        assert!(fs.check_access(b"/tmp/safe.txt", read_mode));
+        assert!(!sandbox::fs_restriction::PathMatcher::matches(
+            b"a*a*a*a*a*a*a*a*b",
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"
+        ));
+
+        // NetIsolationConfig deny-all fails closed; BandwidthLimit rejection does not poison bucket.
+        let net = sandbox::net_isolation::NetIsolationConfig::new_deny_all();
+        assert!(!net.is_port_allowed(80));
+        assert!(!net.is_host_allowed(b"example.com"));
+        let bw = sandbox::net_isolation::BandwidthLimit::new(500, 1_000);
+        assert!(!bw.check_and_account(1_000, 100));
+        assert!(bw.check_and_account(400, 100));
+
+        // SyscallFilterProfile ring-buffer recency stays accurate after wraparound (> 32 entries).
+        let mut sf = sandbox::syscall_filter::SyscallFilterProfile::new(
+            300,
+            sandbox::syscall_filter::SyscallBitmap::deny_all(),
+            0, // 0 = threshold disabled
+        );
+        for i in 0u64..70 {
+            assert!(!sf.record_violation(100 + i as u16, i));
+        }
+        let latest = sf.get_violation(0).expect("latest violation");
+        assert_eq!(latest.syscall_nr(), 169);
+    }
+
+    #[test]
+    fn test_hooks_overflow_uaf_exec_net_and_native_syscalls() {
+        let _g = HARDEN_LOCK.lock().unwrap();
+        hooks::mem_hooks_init();
+        hooks::exec_hooks_init();
+        hooks::net_hooks_init();
+        hooks::syscall_hooks_init();
+
+        // Memory hooks: canary intact -> Some(false); corrupted canary -> Some(true); UAF checks PID.
+        hooks::memory_hooks::post_alloc_monitor(500, 0x1000_0000, 64, 0);
+        assert_eq!(hooks::memory_hooks::detect_buffer_overflow(500, 0x1000_0000), Some(false));
+        assert!(hooks::memory_hooks::update_allocation_canary(500, 0x1000_0000, 0x4141_4141));
+        assert_eq!(hooks::memory_hooks::detect_buffer_overflow(500, 0x1000_0000), Some(true));
+        hooks::memory_hooks::record_free(500, 0x1000_0000);
+        assert!(hooks::memory_hooks::detect_use_after_free(500, 0x1000_0010).is_some());
+        assert!(hooks::memory_hooks::detect_use_after_free(501, 0x1000_0010).is_none());
+
+        // Exec hooks: unknown action fails closed to Deny; cyclic parent does not infinite-loop.
+        assert_eq!(hooks::exec_hooks::ExecAction::from_u8(99), hooks::exec_hooks::ExecAction::Deny);
+        hooks::exec_hooks::post_exec_monitor(
+            600,
+            600,
+            b"/bin/self",
+            0,
+            0,
+            hooks::exec_hooks::ExecAction::Allow,
+        );
+        let _ = hooks::exec_hooks::pre_exec_validate(600, 600, b"/bin/self", 0, 0);
+
+        // Net hooks: single >= 10 MB burst immediately flags exfiltration and blocks pre_connect_check.
+        hooks::net_hooks::post_connect_monitor(
+            610,
+            0x0A00_0001,
+            0x0A00_0002,
+            40000,
+            443,
+            6,
+            12 * 1024 * 1024,
+        );
+        assert!(hooks::net_hooks::detect_exfiltration(610).is_some());
+        assert!(hooks::net_hooks::pre_connect_check(610, 0x0A00_0001, 0x0A00_0002, 40001, 443, 6));
+
+        // Syscall hooks: native Exo-OS dangerous syscalls recognized and blocked for userspace PIDs.
+        assert!(
+            hooks::syscall_hooks::detect_dangerous_syscall(
+                exo_syscall_abi::SYS_EXO_MEM_COPY_FROM_PID as u32
+            )
+            .is_some()
+        );
+        assert!(hooks::syscall_hooks::pre_syscall_check(
+            620,
+            exo_syscall_abi::SYS_EXO_DEBUG_ATTACH as u32,
+            [0; 3]
+        ));
+    }
+
+    #[test]
+    fn test_forensics_report_codec_dump_compaction_and_timeline() {
+        let _g = HARDEN_LOCK.lock().unwrap();
+        forensics::report_init();
+        forensics::memory_dump_init();
+        forensics::timeline_init();
+
+        // Report deterministic 900-byte LE roundtrip and tamper detection.
+        let rpt = forensics::report::generate_report(10, 5, 2, 1, 1, 0, 0, 0, 3);
+        let mut wire = [0u8; 1024];
+        let n = forensics::report::serialize_report(&rpt, &mut wire);
+        assert_eq!(n, 900);
+        let decoded = forensics::report::deserialize_report(&wire[..n]).expect("valid report");
+        assert_eq!(decoded.overall_threat_level, rpt.overall_threat_level);
+        assert_eq!(decoded.threat_count, rpt.threat_count);
+        assert_eq!(decoded.total_events_analyzed, rpt.total_events_analyzed);
+        wire[64] ^= 0x01;
+        assert!(forensics::report::deserialize_report(&wire[..n]).is_none());
+
+        // Memory dump multi-eviction + delete_dump compaction keeps surviving dumps intact.
+        let d1 = [0x11u8; 4096];
+        let d2 = [0x22u8; 4096];
+        let idx1 = forensics::memory_dump::store_dump(701, 0x1000, &d1, 1);
+        let idx2 = forensics::memory_dump::store_dump(702, 0x2000, &d2, 2);
+        assert_eq!(idx1, 0);
+        assert_eq!(idx2, 1);
+        assert!(forensics::memory_dump::delete_dump(idx1));
+        let mut readback = [0u8; 4096];
+        let surviving = forensics::memory_dump::retrieve_dump(0, &mut readback).expect("compacted dump");
+        assert_eq!(surviving.pid, 702);
+        assert!(readback.iter().all(|&b| b == 0x22));
+        assert_eq!(forensics::memory_dump::verify_dump_checksum(0).valid, 1);
+
+        // Timeline: first event does not self-correlate; second causal event creates correlation;
+        // cross-PID correlate_events orders (older -> newer).
+        let seq1 = forensics::timeline::record_timeline_event(
+            forensics::timeline::TimelineEventType::Exec,
+            703,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(seq1, 1);
+        assert_eq!(forensics::timeline::get_timeline_stats().correlations_found, 0);
+        let seq2 = forensics::timeline::record_timeline_event(
+            forensics::timeline::TimelineEventType::NetConnect,
+            703,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(seq2, 2);
+        assert!(forensics::timeline::get_timeline_stats().correlations_found >= 1);
+        let seq3 = forensics::timeline::record_timeline_event(
+            forensics::timeline::TimelineEventType::NetConnect,
+            704,
+            0,
+            0,
+            0,
+        );
+        let mut corrs = [forensics::timeline::TimelineCorrelation::empty(); 8];
+        let found = forensics::timeline::correlate_events(u64::MAX, &mut corrs);
+        assert!(found >= 1);
+        assert!(corrs[..found].iter().any(|c| c.seq_a == seq1 && c.seq_b == seq3));
+    }
+
+    #[test]
+    fn test_engine_signatures_behavioral_ml_and_network_hardening() {
+        let _g = HARDEN_LOCK.lock().unwrap();
+        engine::engine_init();
+        signatures::database::database_init();
+        signatures::yara::yara_init();
+        behavioral::behavioral_init();
+        ml::ensemble_init(0xA11CE);
+
+        // Engine: high-severity threat is NOT diluted by low-severity threats; release_process rejects uncontained.
+        let mut crit = engine::ThreatRecord::empty();
+        crit.pid = 800;
+        crit.level = engine::ThreatLevel::Critical;
+        crit.category = engine::ThreatCategory::PrivilegeEsc;
+        crit.score = 920;
+        crit.timestamp = 10;
+        assert!(engine::record_threat(&crit).is_some());
+        for _ in 0..3 {
+            let mut low = engine::ThreatRecord::empty();
+            low.pid = 800;
+            low.level = engine::ThreatLevel::Low;
+            low.category = engine::ThreatCategory::Anomaly;
+            low.score = 60;
+            low.timestamp = 11;
+            assert!(engine::record_threat(&low).is_some());
+        }
+        let assess = engine::assess_pid(800, 12);
+        assert!(
+            assess.composite_score >= 850,
+            "critical threat must not be diluted: score={}",
+            assess.composite_score
+        );
+        assert_eq!(assess.level, engine::ThreatLevel::Critical);
+        assert!(!engine::release_process(899));
+
+        // Scanner entropy: plain ASCII text has low/moderate entropy; uniform 256 bytes ~1000; constant = 0.
+        let plain = engine::scanner::compute_entropy(b"hello world, this is plain english text!");
+        assert!(plain < 700, "plain ASCII entropy too high: {}", plain);
+        let uniform: Vec<u8> = (0u8..=255u8).collect();
+        let high = engine::scanner::compute_entropy(&uniform);
+        assert!(high >= 950, "uniform 256-byte entropy too low: {}", high);
+        assert_eq!(engine::scanner::compute_entropy(&[0xAAu8; 128]), 0);
+
+        // Signatures: mid-buffer wildcard match + YARA non-dilution & short-buffer safety.
+        assert!(signatures::matcher::match_wildcard(b"MZ*PE", b"prefixMZ1234PEsuffix", 0).is_some());
+        let mut r_hit = signatures::yara::Rule::new(
+            b"hit_rule",
+            signatures::yara::RuleAction::Block,
+            200,
+            3,
+        );
+        r_hit.add_condition(signatures::yara::Condition::contains(
+            signatures::yara::FieldType::RawData,
+            b"SHELLCODE",
+        ));
+        assert!(signatures::yara::add_rule(&r_hit) < signatures::yara::MAX_RULES);
+        for i in 0..10u8 {
+            let nm = [b'm', b'i', b's', b's', b'0' + i];
+            let mut r_miss = signatures::yara::Rule::new(
+                &nm,
+                signatures::yara::RuleAction::Alert,
+                50,
+                1,
+            );
+            r_miss.add_condition(signatures::yara::Condition::contains(
+                signatures::yara::FieldType::RawData,
+                b"NEVER_PRESENT_XYZ",
+            ));
+            assert!(signatures::yara::add_rule(&r_miss) < signatures::yara::MAX_RULES);
+        }
+        let eval = signatures::yara::evaluate_all(b"xxxxSHELLCODExxxx");
+        assert_eq!(eval.rules_matched, 1);
+        assert!(
+            eval.threat_score >= 70,
+            "non-matching rules diluted YARA score: {}",
+            eval.threat_score
+        );
+
+        // Behavioral: sequence completion frees active slot & remove_sequence reclaims definition slots.
+        let mut seq = behavioral::sequence::SequenceDefinition::new(b"two_step", 3);
+        seq.add_step(behavioral::sequence::SequenceStep::exact(behavioral::sequence::EventType::Syscall, 1));
+        seq.add_step(behavioral::sequence::SequenceStep::exact(behavioral::sequence::EventType::Syscall, 2));
+        let idx = behavioral::sequence::add_sequence(&seq);
+        assert!(idx < behavioral::sequence::MAX_SEQUENCES);
+        let e1 = behavioral::sequence::BehaviorEvent {
+            event_type: behavioral::sequence::EventType::Syscall,
+            pid: 810,
+            event_code: 1,
+            param: 0,
+            timestamp_tsc: 100,
+        };
+        let e2 = behavioral::sequence::BehaviorEvent {
+            event_type: behavioral::sequence::EventType::Syscall,
+            pid: 810,
+            event_code: 2,
+            param: 0,
+            timestamp_tsc: 200,
+        };
+        assert_eq!(behavioral::sequence::submit_event(&e1), 1);
+        assert_eq!(behavioral::sequence::submit_event(&e2), 1);
+        assert_eq!(behavioral::sequence::get_sequence_stats().active_sequences, 0);
+        assert!(behavioral::sequence::remove_sequence(idx));
+
+        // ML: minmax clamps large malicious values to FP_ONE (65536), not 0; IF discriminates;
+        // update manager pops rollback stack cleanly without polluting on bad checksum.
+        let mut fv = ml::features::FeatureVector::from_raw([10_000_000i32; ml::features::FEATURE_COUNT]);
+        fv.normalise_minmax(&[0; ml::features::FEATURE_COUNT], &[100; ml::features::FEATURE_COUNT]);
+        assert_eq!(fv.get(0), 65_536);
+
+        let mut ben = [0i32; ml::features::FEATURE_COUNT];
+        ben[0] = 5;
+        let mut mal = [0i32; ml::features::FEATURE_COUNT];
+        mal[12] = 90;
+        mal[27] = 90;
+        mal[30] = 90;
+        let s_ben = ml::iforest::iforest_score(&ml::features::FeatureVector::from_raw(ben));
+        let s_mal = ml::iforest::iforest_score(&ml::features::FeatureVector::from_raw(mal));
+        assert!(s_mal > s_ben && s_mal > 0, "IF failed to separate mal={} ben={}", s_mal, s_ben);
+
+        let initial = ml::model::ModelWeights::new_seeded(1, ml::model::ActivationFn::Relu);
+        let mut mgr = ml::update::ModelUpdateManager::new(initial);
+        let bad = ml::update::ModelUpdate::new([1i32; 512], [0i32; 16], 2, ml::model::ActivationFn::Relu, 0xBAD);
+        assert_eq!(mgr.apply_update(&bad), ml::update::UpdateStatus::VerificationFailed);
+        assert_eq!(mgr.snapshot_count(), 0);
+        assert_eq!(mgr.total_rollbacks(), 0);
+
+        // Network: DNS hex tunneling detected, wraparound log accurate, firewall u16::MAX & pid=0,
+        // IDS Info severity & 64-byte pattern, traffic_analysis same-tick rate > 0.
+        let hex_tunnel = b"4a7f9c2e1b8d05364a7f9c2e1b8d05364a7f9c2e1b8d05364a7f9c2e1b8d.exfil.io";
+        assert!(network::dns_guard::compute_entropy_scaled(hex_tunnel) >= network::dns_guard::ENTROPY_THRESHOLD_SCALED);
+        let mut dns = network::dns_guard::DnsGuard::new();
+        assert!(!dns.is_domain_allowed(b"anything.example"));
+        for i in 0u64..70 {
+            let _ = dns.process_query(b"a.test", 1, 1, 1000 + i);
+        }
+        assert_eq!(dns.get_log_entry(0).unwrap().timestamp(), 1069);
+
+        let mut fw = network::firewall::Firewall::new_deny_default();
+        fw.add_rule(network::firewall::FirewallRule::new(0, 0, 0, 443, 6, network::firewall::FirewallAction::Allow, u16::MAX));
+        assert_eq!(fw.evaluate(1, 2, 3, 443, 6), network::firewall::FirewallAction::Allow);
+        network::firewall::firewall_init();
+        assert!(!network::firewall::is_pid_blocked(0));
+        assert!(!network::firewall::unblock_pid(0));
+
+        let mut ids = network::ids::IntrusionDetectionSystem::new();
+        assert!(network::ids::IdsSignature::new(1, b"", 0, 0, network::ids::AlertSeverity::Low, 1).is_none());
+        let sig64 = network::ids::IdsSignature::new(99, &[b'X'; 64], 0, 0, network::ids::AlertSeverity::Info, 1).expect("64-byte sig");
+        assert!(ids.add_signature(sig64));
+        assert_eq!(ids.inspect_payload(&[b'X'; 64], 1, 2, 3, 4, 6, 10), Some(99));
+
+        let mut ta = network::traffic_analysis::TrafficAnalyzer::new();
+        let fk = network::traffic_analysis::FlowKey::new(1, 2, 3, 4, 6);
+        for _ in 0..5 {
+            ta.process_packet(fk, 64, 500);
+        }
+        assert_eq!(ta.find_flow(&fk).unwrap().packets_per_tick(), 5);
+    }
+}

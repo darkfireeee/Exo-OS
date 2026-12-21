@@ -112,6 +112,8 @@ impl BehaviorEvent {
     pub fn new(event_type: EventType, pid: u32, event_code: u64, param: u64) -> Self {
         let lo: u32;
         let hi: u32;
+        // SAFETY: RDTSC is an unprivileged x86_64 instruction that reads the
+        // CPU timestamp counter without accessing memory or stack.
         unsafe {
             core::arch::asm!(
                 "rdtsc",
@@ -468,6 +470,8 @@ static TOTAL_SEQUENCES_TIMEOUT: AtomicU64 = AtomicU64::new(0);
 
 struct SequenceDetectorInner {
     definitions: [SequenceDefinition; MAX_SEQUENCES],
+    def_used: [bool; MAX_SEQUENCES],
+    def_completions: [u32; MAX_SEQUENCES],
     def_count: usize,
     active_states: [SequenceState; MAX_SEQUENCES],
     state_count: usize,
@@ -480,6 +484,8 @@ impl SequenceDetectorInner {
     const fn new() -> Self {
         Self {
             definitions: [SequenceDefinition::empty(); MAX_SEQUENCES],
+            def_used: [false; MAX_SEQUENCES],
+            def_completions: [0; MAX_SEQUENCES],
             def_count: 0,
             active_states: [SequenceState::empty(); MAX_SEQUENCES],
             state_count: 0,
@@ -496,6 +502,8 @@ impl SequenceDetectorInner {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: RDTSC is an unprivileged x86_64 instruction that reads the CPU
+    // timestamp counter without touching memory or stack.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -516,23 +524,31 @@ fn read_tsc() -> u64 {
 pub fn add_sequence(def: &SequenceDefinition) -> usize {
     let mut det = SEQUENCE_DETECTOR.lock();
 
-    if det.def_count >= MAX_SEQUENCES {
-        return MAX_SEQUENCES;
+    for idx in 0..MAX_SEQUENCES {
+        if !det.def_used[idx] {
+            let mut cleaned = *def;
+            cleaned.step_count = (cleaned.step_count as usize).min(MAX_SEQUENCE_STEPS) as u8;
+            cleaned.severity = cleaned.severity.min(3);
+            det.definitions[idx] = cleaned;
+            det.def_used[idx] = true;
+            det.def_completions[idx] = 0;
+            det.def_count += 1;
+            return idx;
+        }
     }
-
-    let idx = det.def_count;
-    det.definitions[idx] = *def;
-    det.def_count += 1;
-    idx
+    MAX_SEQUENCES
 }
 
 /// Removes a sequence definition.
 pub fn remove_sequence(index: usize) -> bool {
     let mut det = SEQUENCE_DETECTOR.lock();
-    if index >= det.def_count {
+    if index >= MAX_SEQUENCES || !det.def_used[index] {
         return false;
     }
-    det.definitions[index].enabled = false;
+    det.definitions[index] = SequenceDefinition::empty();
+    det.def_used[index] = false;
+    det.def_completions[index] = 0;
+    det.def_count = det.def_count.saturating_sub(1);
 
     // Also remove associated active states
     for i in 0..det.state_count {
@@ -546,7 +562,7 @@ pub fn remove_sequence(index: usize) -> bool {
 /// Enables a sequence definition.
 pub fn enable_sequence(index: usize) -> bool {
     let mut det = SEQUENCE_DETECTOR.lock();
-    if index >= det.def_count {
+    if index >= MAX_SEQUENCES || !det.def_used[index] {
         return false;
     }
     det.definitions[index].enabled = true;
@@ -556,7 +572,7 @@ pub fn enable_sequence(index: usize) -> bool {
 /// Disables a sequence definition.
 pub fn disable_sequence(index: usize) -> bool {
     let mut det = SEQUENCE_DETECTOR.lock();
-    if index >= det.def_count {
+    if index >= MAX_SEQUENCES || !det.def_used[index] {
         return false;
     }
     det.definitions[index].enabled = false;
@@ -577,6 +593,14 @@ fn find_or_create_state(
     pid: u32,
     now_tsc: u64,
 ) -> Option<usize> {
+    if def_index >= MAX_SEQUENCES || !det.def_used[def_index] {
+        return None;
+    }
+    let total_steps = (det.definitions[def_index].step_count as usize).min(MAX_SEQUENCE_STEPS) as u8;
+    if total_steps == 0 {
+        return None;
+    }
+
     // Look for an existing state for this definition and PID
     for i in 0..det.state_count {
         if det.active_states[i].active
@@ -594,12 +618,12 @@ fn find_or_create_state(
                 def_index,
                 pid,
                 current_step: 0,
-                total_steps: det.definitions[def_index].step_count,
+                total_steps,
                 start_tsc: now_tsc,
                 last_event_tsc: now_tsc,
                 last_pid: pid,
                 active: true,
-                completion_count: 0,
+                completion_count: det.def_completions[def_index],
                 _reserved: [0; 3],
             };
             return Some(i);
@@ -613,12 +637,12 @@ fn find_or_create_state(
             def_index,
             pid,
             current_step: 0,
-            total_steps: det.definitions[def_index].step_count,
+            total_steps,
             start_tsc: now_tsc,
             last_event_tsc: now_tsc,
             last_pid: pid,
             active: true,
-            completion_count: 0,
+            completion_count: det.def_completions[def_index],
             _reserved: [0; 3],
         };
         det.state_count += 1;
@@ -629,7 +653,7 @@ fn find_or_create_state(
     let mut oldest_tsc = u64::MAX;
     let mut oldest_idx = 0;
     for i in 0..det.state_count {
-        if det.active_states[i].last_event_tsc < oldest_tsc {
+        if det.active_states[i].last_event_tsc <= oldest_tsc {
             oldest_tsc = det.active_states[i].last_event_tsc;
             oldest_idx = i;
         }
@@ -638,12 +662,12 @@ fn find_or_create_state(
         def_index,
         pid,
         current_step: 0,
-        total_steps: det.definitions[def_index].step_count,
+        total_steps,
         start_tsc: now_tsc,
         last_event_tsc: now_tsc,
         last_pid: pid,
         active: true,
-        completion_count: 0,
+        completion_count: det.def_completions[def_index],
         _reserved: [0; 3],
     };
     Some(oldest_idx)
@@ -669,6 +693,11 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
         if !state.active {
             continue;
         }
+        if state.def_index >= MAX_SEQUENCES || !det.def_used[state.def_index] {
+            state.active = false;
+            det.active_states[i] = state;
+            continue;
+        }
         let def = det.definitions[state.def_index];
         if state.is_timed_out(now_tsc, def.global_timeout_tsc) {
             state.active = false;
@@ -678,8 +707,10 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
         }
 
         // Check current step timeout
-        if state.current_step > 0 && state.current_step < state.total_steps {
-            let step = &def.steps[state.current_step as usize];
+        let step_idx = state.current_step as usize;
+        let max_steps = (state.total_steps as usize).min(MAX_SEQUENCE_STEPS);
+        if step_idx > 0 && step_idx < max_steps {
+            let step = &def.steps[step_idx];
             if now_tsc.wrapping_sub(state.last_event_tsc) > step.timeout_tsc {
                 state.active = false;
                 det.active_states[i] = state;
@@ -697,17 +728,26 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
         if !state.active {
             continue;
         }
+        if state.def_index >= MAX_SEQUENCES || !det.def_used[state.def_index] {
+            state.active = false;
+            det.active_states[i] = state;
+            continue;
+        }
 
         let def = det.definitions[state.def_index];
         if !def.enabled {
             continue;
         }
 
-        if state.current_step >= state.total_steps {
-            continue; // Sequence already complete
+        let step_idx = state.current_step as usize;
+        let total_steps = (state.total_steps as usize).min(MAX_SEQUENCE_STEPS);
+        if step_idx >= total_steps {
+            state.active = false;
+            det.active_states[i] = state;
+            continue;
         }
 
-        let step = &def.steps[state.current_step as usize];
+        let step = &def.steps[step_idx];
         if step.matches(event, state.last_pid) {
             state.current_step += 1;
             state.last_event_tsc = now_tsc;
@@ -715,12 +755,13 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
             progressed += 1;
 
             // Check if the sequence is complete
-            if state.current_step >= state.total_steps {
+            if (state.current_step as usize) >= total_steps {
                 let duration = now_tsc.wrapping_sub(state.start_tsc);
                 let def_index = state.def_index;
                 let pid = state.pid;
                 let severity = def.severity;
-                let completion_count = state.completion_count + 1;
+                det.def_completions[def_index] = det.def_completions[def_index].saturating_add(1);
+                let completion_count = det.def_completions[def_index];
 
                 // Generate an alert
                 let alert = SequenceAlert {
@@ -741,10 +782,12 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
                     det.alert_count += 1;
                 }
 
-                // Reset state for future occurrences
+                // Release the active state slot so completed sequences do not
+                // leak slots or trigger false timeout counters.
                 state.completion_count = completion_count;
                 state.current_step = 0;
                 state.start_tsc = now_tsc;
+                state.active = false;
 
                 TOTAL_SEQUENCES_COMPLETED.fetch_add(1, Ordering::Relaxed);
             }
@@ -754,9 +797,13 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
     }
 
     // 3. Try to start new sequences with this event
-    for def_idx in 0..det.def_count {
+    for def_idx in 0..MAX_SEQUENCES {
+        if !det.def_used[def_idx] {
+            continue;
+        }
         let def = det.definitions[def_idx];
-        if !def.enabled || def.step_count == 0 {
+        let total_steps = (def.step_count as usize).min(MAX_SEQUENCE_STEPS);
+        if !def.enabled || total_steps == 0 {
             continue;
         }
 
@@ -786,15 +833,17 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
                 progressed += 1;
 
                 // Check if the sequence is already complete (single step)
-                if state.current_step >= state.total_steps {
+                if (state.current_step as usize) >= total_steps {
                     let duration = now_tsc.wrapping_sub(state.start_tsc);
+                    det.def_completions[def_idx] = det.def_completions[def_idx].saturating_add(1);
+                    let occurrence = det.def_completions[def_idx];
                     let alert = SequenceAlert {
                         def_index: def_idx,
                         pid: event.pid,
                         severity: def.severity,
                         duration_tsc: duration,
                         timestamp_tsc: now_tsc,
-                        occurrence: 1,
+                        occurrence,
                         valid: true,
                         _reserved: [0; 3],
                     };
@@ -806,9 +855,10 @@ pub fn submit_event(event: &BehaviorEvent) -> usize {
                         det.alert_count += 1;
                     }
 
-                    state.completion_count = 1;
+                    state.completion_count = occurrence;
                     state.current_step = 0;
                     state.start_tsc = now_tsc;
+                    state.active = false;
 
                     TOTAL_SEQUENCES_COMPLETED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -886,14 +936,22 @@ pub fn cleanup_expired() -> u32 {
         if !state.active {
             continue;
         }
+        if state.def_index >= MAX_SEQUENCES || !det.def_used[state.def_index] {
+            state.active = false;
+            det.active_states[i] = state;
+            cleaned += 1;
+            continue;
+        }
 
         let def = det.definitions[state.def_index];
+        let step_idx = state.current_step as usize;
+        let max_steps = (state.total_steps as usize).min(MAX_SEQUENCE_STEPS);
         if state.is_timed_out(now_tsc, def.global_timeout_tsc) {
             state.active = false;
             det.active_states[i] = state;
             cleaned += 1;
-        } else if state.current_step > 0 && state.current_step < state.total_steps {
-            let step = &def.steps[state.current_step as usize];
+        } else if step_idx > 0 && step_idx < max_steps {
+            let step = &def.steps[step_idx];
             if now_tsc.wrapping_sub(state.last_event_tsc) > step.timeout_tsc {
                 state.active = false;
                 det.active_states[i] = state;
@@ -947,6 +1005,8 @@ pub fn sequence_init() {
     let mut det = SEQUENCE_DETECTOR.lock();
     for i in 0..MAX_SEQUENCES {
         det.definitions[i] = SequenceDefinition::empty();
+        det.def_used[i] = false;
+        det.def_completions[i] = 0;
         det.active_states[i] = SequenceState::empty();
     }
     for i in 0..MAX_SEQUENCE_ALERTS {

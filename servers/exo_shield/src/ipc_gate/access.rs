@@ -26,7 +26,10 @@ const THREAT_QUERY_ASSESS_PID: u8 = 2;
 const THREAT_QUERY_STATS: u8 = 3;
 
 const SCAN_HEADER_LEN: usize = 10;
+const EVENT_REPORT_HEADER_LEN: usize = 29;
+const THREAT_QUERY_PID_HEADER_LEN: usize = 5;
 const MAX_SCAN_INLINE_DATA_WITH_CAP: usize = EXO_SHIELD_CAP_TOKEN_OFFSET - SCAN_HEADER_LEN;
+const PRIVILEGED_RATE_LIMIT: u32 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceCapRequirement {
@@ -36,17 +39,17 @@ pub enum ServiceCapRequirement {
 }
 
 #[inline(always)]
-fn read_u32_le(payload: &[u8], offset: usize) -> u32 {
-    if offset + 4 > payload.len() {
-        return 0;
+fn read_u32_le_checked(payload: &[u8], offset: usize) -> Option<u32> {
+    if offset.checked_add(4)? > payload.len() {
+        return None;
     }
 
-    u32::from_le_bytes([
+    Some(u32::from_le_bytes([
         payload[offset],
         payload[offset + 1],
         payload[offset + 2],
         payload[offset + 3],
-    ])
+    ]))
 }
 
 /// Decides whether the request can stay on the public self-service path or
@@ -57,6 +60,9 @@ fn read_u32_le(payload: &[u8], offset: usize) -> u32 {
 /// FIX-01) may submit `PMC_ANOMALY_REPORT` without a user capability token.
 /// All Ring 1/Ring 3 callers (including PID 1 & PID 2) MUST present a valid
 /// kernel-verified `ExoCapTokenWire` for privileged operations.
+///
+/// Truncated payloads or zero target PIDs on self-service paths fail closed
+/// as `Malformed` so they can never downgrade a privileged check.
 pub fn classify_service_cap_requirement(
     sender_pid: u32,
     msg_type: u32,
@@ -72,12 +78,27 @@ pub fn classify_service_cap_requirement(
         }
         HEARTBEAT => ServiceCapRequirement::NotRequired,
         SCAN_REQUEST => {
-            let target_pid = read_u32_le(payload, 0);
-            if target_pid == 0 || target_pid == sender_pid {
+            if payload.len() < SCAN_HEADER_LEN {
+                return ServiceCapRequirement::Malformed;
+            }
+            let Some(target_pid) = read_u32_le_checked(payload, 0) else {
+                return ServiceCapRequirement::Malformed;
+            };
+            if target_pid == 0 {
+                return ServiceCapRequirement::Malformed;
+            }
+            let Some(inline_len_u32) = read_u32_le_checked(payload, 6) else {
+                return ServiceCapRequirement::Malformed;
+            };
+            let inline_len = inline_len_u32 as usize;
+
+            if target_pid == sender_pid {
+                if inline_len > payload.len().saturating_sub(SCAN_HEADER_LEN) {
+                    return ServiceCapRequirement::Malformed;
+                }
                 return ServiceCapRequirement::NotRequired;
             }
 
-            let inline_len = read_u32_le(payload, 6) as usize;
             if inline_len > MAX_SCAN_INLINE_DATA_WITH_CAP {
                 ServiceCapRequirement::Malformed
             } else {
@@ -85,20 +106,38 @@ pub fn classify_service_cap_requirement(
             }
         }
         EVENT_REPORT => {
-            let target_pid = read_u32_le(payload, 0);
-            if target_pid != 0 && target_pid != sender_pid {
+            if payload.len() < EVENT_REPORT_HEADER_LEN {
+                return ServiceCapRequirement::Malformed;
+            }
+            let Some(target_pid) = read_u32_le_checked(payload, 0) else {
+                return ServiceCapRequirement::Malformed;
+            };
+            if target_pid == 0 {
+                return ServiceCapRequirement::Malformed;
+            }
+            if target_pid != sender_pid {
                 ServiceCapRequirement::Required
             } else {
                 ServiceCapRequirement::NotRequired
             }
         }
         THREAT_QUERY => {
-            let query_type = payload.first().copied().unwrap_or(0xff);
-            let target_pid = read_u32_le(payload, 1);
+            let Some(&query_type) = payload.first() else {
+                return ServiceCapRequirement::Malformed;
+            };
             match query_type {
                 THREAT_QUERY_BY_ID | THREAT_QUERY_STATS => ServiceCapRequirement::Required,
                 THREAT_QUERY_BY_PID | THREAT_QUERY_ASSESS_PID => {
-                    if target_pid != 0 && target_pid != sender_pid {
+                    if payload.len() < THREAT_QUERY_PID_HEADER_LEN {
+                        return ServiceCapRequirement::Malformed;
+                    }
+                    let Some(target_pid) = read_u32_le_checked(payload, 1) else {
+                        return ServiceCapRequirement::Malformed;
+                    };
+                    if target_pid == 0 {
+                        return ServiceCapRequirement::Malformed;
+                    }
+                    if target_pid != sender_pid {
                         ServiceCapRequirement::Required
                     } else {
                         ServiceCapRequirement::NotRequired
@@ -123,11 +162,10 @@ pub struct GateDecision {
 /// FIX-06: Canonical authorization order for `exo_shield` IPC requests.
 ///
 /// 1. Classify capability requirement (`Malformed` -> `SHIELD_ERR_ARGS`).
-/// 2. If `Required`: verify `ExoCapTokenWire` at `payload[172..192]` BEFORE
-///    wildcard policy rules so a legitimate capability holder (`sender_pid = 25`)
-///    is not prematurely rejected by `WILDCARD_PID -> Deny`, while any caller
-///    without a valid token (including `sender_pid <= 2`) is rejected with
-///    `SHIELD_ERR_CAP (5)`. An explicit per-PID Deny rule still overrides.
+/// 2. If `Required`: check explicit per-PID Deny rules, verify `ExoCapTokenWire`
+///    at `payload[172..192]` BEFORE wildcard policy rules, and enforce a
+///    privileged per-(sender, msg_type) rate limit so even a compromised token
+///    holder cannot flood `exo_shield`.
 /// 3. If `NotRequired`: enforce `ipc_gate::evaluate_policy` (rate-limit / deny).
 pub fn authorize_ipc_request<F>(
     sender_pid: u32,
@@ -148,7 +186,8 @@ where
             err_status: Some(SHIELD_ERR_ARGS),
         },
         ServiceCapRequirement::Required => {
-            if let Some(ban_rule) = policy::explicit_pid_deny_rule(sender_pid, EXO_SHIELD_PID, msg_type)
+            if let Some(ban_rule) =
+                policy::explicit_pid_deny_rule(sender_pid, EXO_SHIELD_PID, msg_type)
             {
                 return GateDecision {
                     action: PolicyAction::Deny as u8,
@@ -177,6 +216,21 @@ where
                     rule_id: 0,
                     audit_result: 1,
                     err_status: Some(SHIELD_ERR_CAP),
+                };
+            }
+            if sender_pid != 0
+                && policy::check_rate_limit_for_type(
+                    sender_pid,
+                    EXO_SHIELD_PID,
+                    msg_type,
+                    PRIVILEGED_RATE_LIMIT,
+                )
+            {
+                return GateDecision {
+                    action: PolicyAction::Deny as u8,
+                    rule_id: 0,
+                    audit_result: 2,
+                    err_status: Some(SHIELD_ERR_BUSY),
                 };
             }
             GateDecision {

@@ -1,12 +1,12 @@
-#![allow(unused_imports, dead_code)]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use exo_shield::{
-    behavioral, engine, forensics, hooks,
-    ipc_gate::{self, AuditEntry, PolicyAction, ServiceCapRequirement},
-    ml, network, sandbox, signatures,
-};
-use exo_syscall_abi as syscall;
 use super::*;
+use core::sync::atomic::Ordering;
+use exo_shield::{
+    engine, forensics,
+    ipc_gate::{self, AuditEntry},
+    ml, sandbox, signatures,
+};
+#[cfg(target_os = "none")]
+use exo_syscall_abi as syscall;
 
 // ── Message Handlers ────────────────────────────────────────────────────────
 
@@ -25,13 +25,26 @@ use super::*;
 ///   data[8]     = max_severity
 ///   data[9]     = matched (0/1)
 ///   data[10..14] = match_count (LE)
-pub fn handle_scan_request(req: &ShieldRequest) -> ShieldReply {
-    let target_pid = read_u32_le(&req.payload, 0);
-    let scan_type = req.payload[4];
-    let priority = req.payload[5];
-    let data_len = read_u32_le(&req.payload, 6) as usize;
-    let data_end = (10 + data_len).min(ipc_gate::EXO_SHIELD_CAP_TOKEN_OFFSET);
-    let scan_data = &req.payload[10..data_end];
+pub fn handle_scan_request(req: &ShieldRequest, payload: &[u8]) -> ShieldReply {
+    if payload.len() < 10 {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    }
+    let target_pid = read_u32_le(payload, 0);
+    let scan_type = payload[4];
+    let priority = payload[5];
+    let data_len = read_u32_le(payload, 6) as usize;
+    let max_inline_end = if target_pid == req.sender_pid {
+        payload.len()
+    } else {
+        payload.len().min(ipc_gate::EXO_SHIELD_CAP_TOKEN_OFFSET)
+    };
+    let Some(data_end) = 10usize.checked_add(data_len) else {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    };
+    if data_end > max_inline_end {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    }
+    let scan_data = &payload[10..data_end];
     let tick = current_tick();
 
     if target_pid == 0 {
@@ -48,21 +61,26 @@ pub fn handle_scan_request(req: &ShieldRequest) -> ShieldReply {
     let effective_data: &[u8] = if scan_type == 2 && data_len == 0 {
         #[cfg(target_os = "none")]
         {
-            let remote_addr = read_u64_le(&req.payload, 10);
-            let remote_len = (read_u32_le(&req.payload, 18) as usize).min(remote_buf.len());
-            if remote_addr != 0 && remote_len > 0 {
-                let rc = unsafe {
-                    syscall::syscall5(
-                        syscall::SYS_EXO_MEM_COPY_FROM_PID,
-                        target_pid as u64,
-                        remote_addr,
-                        remote_buf.as_mut_ptr() as u64,
-                        remote_len as u64,
-                        0,
-                    )
-                };
-                if rc > 0 {
-                    &remote_buf[..(rc as usize).min(remote_len)]
+            if payload.len() >= 22 {
+                let remote_addr = read_u64_le(payload, 10);
+                let remote_len = (read_u32_le(payload, 18) as usize).min(remote_buf.len());
+                if remote_addr != 0 && remote_len > 0 {
+                    // SAFETY: `remote_buf` is a valid stack buffer of size >= `remote_len`.
+                    let rc = unsafe {
+                        syscall::syscall5(
+                            syscall::SYS_EXO_MEM_COPY_FROM_PID,
+                            target_pid as u64,
+                            remote_addr,
+                            remote_buf.as_mut_ptr() as u64,
+                            remote_len as u64,
+                            0,
+                        )
+                    };
+                    if rc > 0 {
+                        &remote_buf[..(rc as usize).min(remote_len)]
+                    } else {
+                        scan_data
+                    }
                 } else {
                     scan_data
                 }
@@ -79,7 +97,25 @@ pub fn handle_scan_request(req: &ShieldRequest) -> ShieldReply {
         scan_data
     };
 
-    let result = engine::execute_scan(target_pid, effective_data, scan_type, heuristic_level, tick);
+    let mut result =
+        engine::execute_scan(target_pid, effective_data, scan_type, heuristic_level, tick);
+    // Also evaluate the YARA-like rule engine so dynamically installed rules
+    // (mirrored via POLICY_UPDATE subcommand 5) are actively enforced on scan data.
+    if !effective_data.is_empty() {
+        let yara_eval = signatures::yara::evaluate_all(effective_data);
+        if yara_eval.rules_matched > 0 {
+            let yara_score = ((yara_eval.threat_score as u32).saturating_mul(10)).min(1000);
+            result.matched = true;
+            result.match_count = result.match_count.saturating_add(yara_eval.rules_matched as u32);
+            if yara_score > result.composite {
+                result.composite = yara_score;
+            }
+            let yara_level = engine::score_to_level(yara_score);
+            if yara_level > result.max_severity {
+                result.max_severity = yara_level;
+            }
+        }
+    }
     engine::stat_scan_executed(result.matched);
 
     // Also queue for periodic tracking
@@ -120,13 +156,16 @@ pub fn handle_scan_request(req: &ShieldRequest) -> ShieldReply {
 ///   data[4]     = action taken (FilterAction as u8)
 ///   data[5]     = rate_exceeded (0/1)
 ///   data[6]     = contained (0/1)
-pub fn handle_event_report(req: &ShieldRequest) -> ShieldReply {
-    let target_pid = read_u32_le(&req.payload, 0);
-    let event_type = engine::EventType::from_u8(req.payload[4]);
-    let opcode = read_u32_le(&req.payload, 8);
-    let arg0 = read_u64_le(&req.payload, 12);
-    let arg1 = read_u64_le(&req.payload, 20);
-    let severity = engine::ThreatLevel::from_u8(req.payload[28]);
+pub fn handle_event_report(_req: &ShieldRequest, payload: &[u8]) -> ShieldReply {
+    if payload.len() < 29 {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    }
+    let target_pid = read_u32_le(payload, 0);
+    let event_type = engine::EventType::from_u8(payload[4]);
+    let opcode = read_u32_le(payload, 8);
+    let arg0 = read_u64_le(payload, 12);
+    let arg1 = read_u64_le(payload, 20);
+    let severity = engine::ThreatLevel::from_u8(payload[28]);
     let tick = current_tick();
 
     if target_pid == 0 {
@@ -135,15 +174,15 @@ pub fn handle_event_report(req: &ShieldRequest) -> ShieldReply {
 
     let event = engine::MonitoredEvent {
         pid: target_pid,
-        event_type: event_type,
-        opcode: opcode,
-        arg0: arg0,
-        arg1: arg1,
+        event_type,
+        opcode,
+        arg0,
+        arg1,
         timestamp: tick,
-        severity: severity,
+        severity,
     };
 
-    let hook_result = process_security_hooks(&event, &req.payload);
+    let hook_result = process_security_hooks(&event, payload);
     let result = engine::submit_event(&event, tick);
     let ml_classification = classify_event_ml(&event, &hook_result);
     let mut alert_id = result.alert_id;
@@ -216,9 +255,12 @@ pub fn handle_event_report(req: &ShieldRequest) -> ShieldReply {
 /// Reply for query (2):
 ///   data[0]    = is_contained (0/1)
 ///   data[1..5] = threat_count (LE)
-pub fn handle_quarantine_cmd(req: &ShieldRequest) -> ShieldReply {
-    let cmd = req.payload[0];
-    let target_pid = read_u32_le(&req.payload, 1);
+pub fn handle_quarantine_cmd(_req: &ShieldRequest, payload: &[u8]) -> ShieldReply {
+    if payload.len() < 5 {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    }
+    let cmd = payload[0];
+    let target_pid = read_u32_le(payload, 1);
     let tick = current_tick();
 
     if target_pid == 0 {
@@ -227,6 +269,9 @@ pub fn handle_quarantine_cmd(req: &ShieldRequest) -> ShieldReply {
 
     match cmd {
         0 => {
+            if is_protected_pid(target_pid) {
+                return ShieldReply::new(SHIELD_ERR_DENIED);
+            }
             // Contain process
             let ok = apply_containment(target_pid, tick);
             if ok {
@@ -300,13 +345,21 @@ pub fn handle_quarantine_cmd(req: &ShieldRequest) -> ShieldReply {
 ///   data[24..32] = resolved (LE)
 ///   data[32..36] = critical_alerts (LE)
 ///   data[36..40] = active_threats (LE)
-pub fn handle_threat_query(req: &ShieldRequest) -> ShieldReply {
-    let query_type = req.payload[0];
-    let id_or_pid = read_u32_le(&req.payload, 1);
+pub fn handle_threat_query(_req: &ShieldRequest, payload: &[u8]) -> ShieldReply {
+    let Some(&query_type) = payload.first() else {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    };
+    if matches!(query_type, 0..=2) && payload.len() < 5 {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    }
+    let id_or_pid = read_u32_le(payload, 1);
     let tick = current_tick();
 
     match query_type {
         0 => {
+            if id_or_pid == 0 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Query by threat ID
             match engine::get_threat(id_or_pid) {
                 Some(threat) => {
@@ -324,6 +377,9 @@ pub fn handle_threat_query(req: &ShieldRequest) -> ShieldReply {
             }
         }
         1 => {
+            if id_or_pid == 0 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Query by PID
             let mut threats = [engine::ThreatRecord::empty(); 16];
             let count = engine::get_threats_by_pid(id_or_pid, &mut threats, 16);
@@ -351,6 +407,9 @@ pub fn handle_threat_query(req: &ShieldRequest) -> ShieldReply {
             reply
         }
         2 => {
+            if id_or_pid == 0 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Assess PID
             let assessment = engine::assess_pid(id_or_pid, tick);
             engine::stat_assessments_inc();
@@ -387,26 +446,32 @@ pub fn handle_threat_query(req: &ShieldRequest) -> ShieldReply {
 ///                         7=enable_signature, 8=set_scan_profile,
 ///                         9=monitor_process, 10=unmonitor_process)
 ///   [1..]    policy-specific data
-pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
-    let policy_type = req.payload[0];
+pub fn handle_policy_update(_req: &ShieldRequest, payload: &[u8]) -> ShieldReply {
+    let Some(&policy_type) = payload.first() else {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    };
+    let body = &payload[..payload.len().min(ipc_gate::EXO_SHIELD_CAP_TOKEN_OFFSET)];
 
     match policy_type {
         0 => {
+            if body.len() < 12 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Add event filter
             // [1] event_type, [2] min_severity, [3] action, [4..8] pid, [8..12] opcode_mask
-            let event_type = engine::EventType::from_u8(req.payload[1]);
-            let min_severity = engine::ThreatLevel::from_u8(req.payload[2]);
-            let action = engine::FilterAction::from_u8(req.payload[3]);
-            let pid = read_u32_le(&req.payload, 4);
-            let opcode_mask = read_u32_le(&req.payload, 8);
+            let event_type = engine::EventType::from_u8(body[1]);
+            let min_severity = engine::ThreatLevel::from_u8(body[2]);
+            let action = engine::FilterAction::from_u8(body[3]);
+            let pid = read_u32_le(body, 4);
+            let opcode_mask = read_u32_le(body, 8);
 
             let filter = engine::EventFilter {
                 id: 0,
-                event_type: event_type,
-                pid: pid,
-                opcode_mask: opcode_mask,
-                min_severity: min_severity,
-                action: action,
+                event_type,
+                pid,
+                opcode_mask,
+                min_severity,
+                action,
                 enabled: true,
             };
 
@@ -420,9 +485,12 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         1 => {
+            if body.len() < 5 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Remove event filter
             // [1..5] filter_id (LE)
-            let filter_id = read_u32_le(&req.payload, 1);
+            let filter_id = read_u32_le(body, 1);
             if engine::remove_event_filter(filter_id) {
                 ShieldReply::new(SHIELD_OK)
             } else {
@@ -430,14 +498,17 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         2 => {
+            if body.len() < 21 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Set rate limits for a process
             // [1..5] pid, [5..9] syscall_limit, [9..13] net_limit,
             // [13..17] fs_limit, [17..21] anomaly_limit
-            let pid = read_u32_le(&req.payload, 1);
-            let sysc_limit = read_u32_le(&req.payload, 5);
-            let net_limit = read_u32_le(&req.payload, 9);
-            let fs_limit = read_u32_le(&req.payload, 13);
-            let anom_limit = read_u32_le(&req.payload, 17);
+            let pid = read_u32_le(body, 1);
+            let sysc_limit = read_u32_le(body, 5);
+            let net_limit = read_u32_le(body, 9);
+            let fs_limit = read_u32_le(body, 13);
+            let anom_limit = read_u32_le(body, 17);
 
             if engine::set_process_rate_limits(pid, sysc_limit, net_limit, fs_limit, anom_limit) {
                 ShieldReply::new(SHIELD_OK)
@@ -446,12 +517,15 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         3 => {
+            if body.len() < 15 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Register periodic scan
             // [1..5] pid, [5..13] interval (LE), [13] scan_type, [14] priority
-            let pid = read_u32_le(&req.payload, 1);
-            let interval = read_u64_le(&req.payload, 5);
-            let scan_type = req.payload[13];
-            let priority = req.payload[14];
+            let pid = read_u32_le(body, 1);
+            let interval = read_u64_le(body, 5);
+            let scan_type = body[13];
+            let priority = body[14];
 
             if engine::register_periodic_scan(pid, interval, scan_type, priority) {
                 ShieldReply::new(SHIELD_OK)
@@ -460,9 +534,12 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         4 => {
+            if body.len() < 5 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Unregister periodic scan
             // [1..5] pid
-            let pid = read_u32_le(&req.payload, 1);
+            let pid = read_u32_le(body, 1);
             if engine::unregister_periodic_scan(pid) {
                 ShieldReply::new(SHIELD_OK)
             } else {
@@ -470,14 +547,17 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         5 => {
+            if body.len() < POLICY_SIGNATURE_NAME_OFFSET {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Add signature
             // [1] sig_type, [2] category, [3] severity, [4..8] base_score (LE)
             // [8..72] pattern (64 bytes), [72] pattern_len,
             // [73] name_len, [74..106] name
-            let sig_type = req.payload[1];
-            let category = engine::ThreatCategory::from_u8(req.payload[2]);
-            let severity = engine::ThreatLevel::from_u8(req.payload[3]);
-            let base_score = read_u32_le(&req.payload, 4);
+            let sig_type = body[1];
+            let category = engine::ThreatCategory::from_u8(body[2]);
+            let severity = engine::ThreatLevel::from_u8(body[3]);
+            let base_score = read_u32_le(body, 4);
 
             let mut entry = engine::SignatureEntry::empty();
             entry.sig_type = sig_type;
@@ -486,17 +566,16 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             entry.base_score = base_score;
 
             entry.pattern.copy_from_slice(
-                &req.payload[POLICY_SIGNATURE_PATTERN_OFFSET..POLICY_SIGNATURE_PATTERN_LEN_OFFSET],
+                &body[POLICY_SIGNATURE_PATTERN_OFFSET..POLICY_SIGNATURE_PATTERN_LEN_OFFSET],
             );
-            entry.pattern_len = req.payload[POLICY_SIGNATURE_PATTERN_LEN_OFFSET]
+            entry.pattern_len = body[POLICY_SIGNATURE_PATTERN_LEN_OFFSET]
                 .min(engine::SIGNATURE_PATTERN_SIZE as u8);
-            entry.name_len =
-                req.payload[POLICY_SIGNATURE_NAME_LEN_OFFSET].min(engine::MAX_SIG_NAME as u8);
+            entry.name_len = body[POLICY_SIGNATURE_NAME_LEN_OFFSET].min(engine::MAX_SIG_NAME as u8);
             let name_start = POLICY_SIGNATURE_NAME_OFFSET;
-            let name_len = entry.name_len as usize;
-            if name_start + name_len <= req.payload.len() {
-                entry.name[..name_len]
-                    .copy_from_slice(&req.payload[name_start..name_start + name_len]);
+            let name_len = (entry.name_len as usize).min(body.len().saturating_sub(name_start));
+            entry.name_len = name_len as u8;
+            if name_len > 0 {
+                entry.name[..name_len].copy_from_slice(&body[name_start..name_start + name_len]);
             }
             entry.enabled = true;
 
@@ -506,9 +585,14 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
                     let pat_len =
                         (entry.pattern_len as usize).min(signatures::yara::CONDITION_VALUE_SIZE);
                     if pat_len > 0 {
-                        let rule_name = &entry.name[..(entry.name_len as usize).min(entry.name.len())];
+                        let rule_name =
+                            &entry.name[..(entry.name_len as usize).min(entry.name.len())];
                         let mut rule = signatures::yara::Rule::new(
-                            if rule_name.is_empty() { b"dyn_sig" } else { rule_name },
+                            if rule_name.is_empty() {
+                                b"dyn_sig"
+                            } else {
+                                rule_name
+                            },
                             signatures::yara::RuleAction::Alert,
                             100,
                             entry.severity.as_u8(),
@@ -531,8 +615,11 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         6 => {
+            if body.len() < 5 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Disable signature
-            let sig_id = read_u32_le(&req.payload, 1);
+            let sig_id = read_u32_le(body, 1);
             if engine::disable_signature(sig_id) {
                 ShieldReply::new(SHIELD_OK)
             } else {
@@ -540,8 +627,11 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         7 => {
+            if body.len() < 5 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Enable signature
-            let sig_id = read_u32_le(&req.payload, 1);
+            let sig_id = read_u32_le(body, 1);
             if engine::enable_signature(sig_id) {
                 ShieldReply::new(SHIELD_OK)
             } else {
@@ -549,26 +639,29 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         8 => {
+            if body.len() < 11 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Set scan profile
             // [1] profile_index, [2] scan_memory, [3] scan_syscalls,
             // [4] scan_network, [5] scan_fs, [6] scan_behavior,
             // [7] max_depth, [8..10] timeout_ticks (LE), [10] heuristic_level
-            let idx = req.payload[1] as usize;
+            let idx = body[1] as usize;
             let mut profile = engine::ScanProfile::empty();
-            profile.scan_memory = req.payload[2] != 0;
-            profile.scan_syscalls = req.payload[3] != 0;
-            profile.scan_network = req.payload[4] != 0;
-            profile.scan_fs = req.payload[5] != 0;
-            profile.scan_behavior = req.payload[6] != 0;
-            profile.max_depth = req.payload[7];
-            profile.timeout_ticks = req.payload[8] as u16 | ((req.payload[9] as u16) << 8);
-            profile.heuristic_level = req.payload[10];
+            profile.scan_memory = body[2] != 0;
+            profile.scan_syscalls = body[3] != 0;
+            profile.scan_network = body[4] != 0;
+            profile.scan_fs = body[5] != 0;
+            profile.scan_behavior = body[6] != 0;
+            profile.max_depth = body[7];
+            profile.timeout_ticks = body[8] as u16 | ((body[9] as u16) << 8);
+            profile.heuristic_level = body[10];
             profile.enabled = true;
-            // Copy name from payload if available
+            // Copy name from payload if available (bounded before capability tail).
             let name_start = 11;
-            let name_len = if req.payload.len() > name_start {
-                let nl = (req.payload.len() - name_start).min(24);
-                profile.name[..nl].copy_from_slice(&req.payload[name_start..name_start + nl]);
+            let name_len = if body.len() > name_start {
+                let nl = (body.len() - name_start).min(24);
+                profile.name[..nl].copy_from_slice(&body[name_start..name_start + nl]);
                 nl as u8
             } else {
                 0
@@ -582,10 +675,13 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         9 => {
+            if body.len() < 6 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Monitor process
             // [1..5] pid, [5] watch_level
-            let pid = read_u32_le(&req.payload, 1);
-            let watch_level = engine::ThreatLevel::from_u8(req.payload[5]);
+            let pid = read_u32_le(body, 1);
+            let watch_level = engine::ThreatLevel::from_u8(body[5]);
             if engine::monitor_process(pid, watch_level) {
                 ShieldReply::new(SHIELD_OK)
             } else {
@@ -593,9 +689,12 @@ pub fn handle_policy_update(req: &ShieldRequest) -> ShieldReply {
             }
         }
         10 => {
+            if body.len() < 5 {
+                return ShieldReply::new(SHIELD_ERR_ARGS);
+            }
             // Unmonitor process
             // [1..5] pid
-            let pid = read_u32_le(&req.payload, 1);
+            let pid = read_u32_le(body, 1);
             if engine::unmonitor_process(pid) {
                 ShieldReply::new(SHIELD_OK)
             } else {
@@ -638,15 +737,18 @@ pub fn handle_heartbeat(_req: &ShieldRequest) -> ShieldReply {
 /// Reply:
 ///   data[0..4] = alert_id (LE, 0 if none)
 ///   data[4]    = contained (0/1)
-pub fn handle_pmc_anomaly_report(req: &ShieldRequest) -> ShieldReply {
+pub fn handle_pmc_anomaly_report(_req: &ShieldRequest, payload: &[u8]) -> ShieldReply {
     pub const PMC_ANOMALY_OPCODE: u32 = 0x504D_4300;
+    if payload.len() < 40 {
+        return ShieldReply::new(SHIELD_ERR_ARGS);
+    }
 
-    let target_pid = read_u32_le(&req.payload, 0);
-    let inst_retired = read_u64_le(&req.payload, 4);
-    let clk_unhalted = read_u64_le(&req.payload, 12);
-    let l3_miss = read_u64_le(&req.payload, 20);
-    let br_mispred = read_u64_le(&req.payload, 28);
-    let discordance = read_u32_le(&req.payload, 36).min(1000);
+    let target_pid = read_u32_le(payload, 0);
+    let inst_retired = read_u64_le(payload, 4);
+    let clk_unhalted = read_u64_le(payload, 12);
+    let l3_miss = read_u64_le(payload, 20);
+    let br_mispred = read_u64_le(payload, 28);
+    let discordance = read_u32_le(payload, 36).min(1000);
     let tick = current_tick();
 
     if target_pid == 0 {
@@ -707,7 +809,7 @@ pub fn handle_pmc_anomaly_report(req: &ShieldRequest) -> ShieldReply {
 /// Capability-gated read of `ipc_gate` audit counters and most recent matching entry.
 /// Payload layout:
 ///   [0..4] filter_src_pid (0 = any)
-///   [4..8] filter_msg_type (0 = any)
+///   [4..8] filter_msg_type (`0xFFFF_FFFF` = any; `0` filters `SCAN_REQUEST`)
 ///   [8]    filter_action (0xFF = any)
 /// Reply:
 ///   data[0..8]   = total_entries (LE)
@@ -718,11 +820,17 @@ pub fn handle_pmc_anomaly_report(req: &ShieldRequest) -> ShieldReply {
 ///   data[32..36] = latest.msg_type (LE)
 ///   data[36]     = latest.action
 ///   data[37]     = latest.result
-pub fn handle_audit_query(req: &ShieldRequest) -> ShieldReply {
+pub fn handle_audit_query(_req: &ShieldRequest, payload: &[u8]) -> ShieldReply {
     let mut filter = ipc_gate::AuditFilter::default();
-    filter.src_pid = read_u32_le(&req.payload, 0);
-    filter.msg_type = read_u32_le(&req.payload, 4);
-    filter.action = req.payload[8];
+    if payload.len() >= 4 {
+        filter.src_pid = read_u32_le(payload, 0);
+    }
+    if payload.len() >= 8 {
+        filter.msg_type = read_u32_le(payload, 4);
+    }
+    if payload.len() >= 9 {
+        filter.action = payload[8];
+    }
 
     let stats = ipc_gate::get_audit_stats();
     let mut recent = [AuditEntry::empty(); 1];
@@ -744,24 +852,26 @@ pub fn handle_audit_query(req: &ShieldRequest) -> ShieldReply {
 
 // ── Dispatch ────────────────────────────────────────────────────────────────
 
-pub fn handle_request(req: &ShieldRequest) -> ShieldReply {
+pub fn handle_request(req: &ShieldRequest, payload_len: usize) -> ShieldReply {
     REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
     advance_tick();
 
-    if let Err(reply) = authorize_request(req) {
+    let payload = &req.payload[..payload_len.min(req.payload.len())];
+
+    if let Err(reply) = authorize_request(req, payload.len()) {
         REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
         return reply;
     }
 
     let reply = match req.msg_type {
-        SCAN_REQUEST => handle_scan_request(req),
-        EVENT_REPORT => handle_event_report(req),
-        QUARANTINE_CMD => handle_quarantine_cmd(req),
-        THREAT_QUERY => handle_threat_query(req),
-        POLICY_UPDATE => handle_policy_update(req),
+        SCAN_REQUEST => handle_scan_request(req, payload),
+        EVENT_REPORT => handle_event_report(req, payload),
+        QUARANTINE_CMD => handle_quarantine_cmd(req, payload),
+        THREAT_QUERY => handle_threat_query(req, payload),
+        POLICY_UPDATE => handle_policy_update(req, payload),
         HEARTBEAT => handle_heartbeat(req),
-        PMC_ANOMALY_REPORT => handle_pmc_anomaly_report(req),
-        AUDIT_QUERY => handle_audit_query(req),
+        PMC_ANOMALY_REPORT => handle_pmc_anomaly_report(req, payload),
+        AUDIT_QUERY => handle_audit_query(req, payload),
         _ => ShieldReply::new(SHIELD_ERR_ARGS),
     };
 

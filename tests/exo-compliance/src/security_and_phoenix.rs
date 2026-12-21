@@ -293,7 +293,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 std::process::exit(30);
             }
             // Wait up to 900ms for exo_shield's monotonic 500ms drain to apply SANDBOX_FULL or SIGKILL.
-            const SANDBOX_FULL: i64 = 1 << 6;
+            // EXO_RESTRICT_SANDBOX_FULL = 1 << 5 (mirrors kernel::security::zero_trust::restriction_flags).
+            const SANDBOX_FULL: i64 = 1 << 5;
             let deadline = Instant::now() + Duration::from_millis(900);
             let mut quarantined = false;
             while Instant::now() < deadline {
@@ -1117,19 +1118,22 @@ fn test_var02_ephemeral_reply_cap_hijack_denied() -> Result<(), String> {
 
 fn test_var03_forged_phoenix_wake_entropy_denied() -> Result<(), String> {
     // Forge PHOENIX_WAKE_ENTROPY (msg_type = 255) on canonical crypto_server endpoint 4 AND PID-encoded endpoint.
-    let mut req = [0u8; 256];
-    req[4..8].copy_from_slice(&255u32.to_ne_bytes()); // PHOENIX_WAKE_ENTROPY
+    // Use a legal IPC payload size (<= 240 bytes) so the kernel checks authorization/opcode rather than E2BIG.
+    let mut req = [0u8; 64];
+    req[4..8].copy_from_slice(&255u32.to_le_bytes()); // PHOENIX_WAKE_ENTROPY
     let rc_ep4 = unsafe { syscall6(SYS_EXO_IPC_SEND, 4, req.as_ptr() as u64, req.len() as u64, 0, 0, 0) };
-    if rc_ep4 >= 0 {
-        return Err(format!("forged PHOENIX_WAKE_ENTROPY on ep 4 accepted: {rc_ep4}"));
+    if rc_ep4 != EACCES && rc_ep4 != EPERM {
+        return Err(format!("forged PHOENIX_WAKE_ENTROPY on ep 4 expected EACCES/EPERM, got {rc_ep4}"));
     }
     let crypto_ep = lookup_service_ep(b"crypto_server");
     if crypto_ep > 0 {
         let rc_dyn = unsafe {
             syscall6(SYS_EXO_IPC_SEND, crypto_ep as u64, req.as_ptr() as u64, req.len() as u64, 0, 0, 0)
         };
-        if rc_dyn >= 0 {
-            return Err(format!("forged PHOENIX_WAKE_ENTROPY on crypto_server ep accepted: {rc_dyn}"));
+        if rc_dyn != EACCES && rc_dyn != EPERM {
+            return Err(format!(
+                "forged PHOENIX_WAKE_ENTROPY on crypto_server ep expected EACCES/EPERM, got {rc_dyn}"
+            ));
         }
     }
     // Verify ExoLedger chain remains intact after rejecting forged wake.
@@ -1233,13 +1237,47 @@ fn test_var06_exo_shield_liveness_under_heartbeat_burst() -> Result<(), String> 
         return Err(format!("exo_shield endpoint unavailable: {ep}"));
     }
     let my_pid = unsafe { syscall0(SYS_GETPID) } as u32;
-    let reply_ep = ((my_pid as u64) << 32) | 0x5606;
-    // Burst 32 HEARTBEAT (msg_type = 5) requests to verify non-starvable event loop & rate limiter.
-    let mut req = [0u8; 256];
-    req[4..8].copy_from_slice(&5u32.to_ne_bytes()); // HEARTBEAT
-    req[8..16].copy_from_slice(&reply_ep.to_le_bytes());
+    // Burst 32 valid 200-byte ShieldRequest HEARTBEAT (msg_type = 5) envelopes
+    // to verify non-starvable event loop & rate limiter (must never fail with E2BIG/EINVAL).
+    let mut req = [0u8; 200];
+    req[4..8].copy_from_slice(&5u32.to_le_bytes()); // HEARTBEAT
+    let mut sent_ok = 0usize;
     for _ in 0..32 {
-        let _ = unsafe { syscall6(SYS_EXO_IPC_SEND, ep as u64, req.as_ptr() as u64, req.len() as u64, 0, 0, 0) };
+        let rc = unsafe {
+            syscall6(
+                SYS_EXO_IPC_SEND,
+                ep as u64,
+                req.as_ptr() as u64,
+                req.len() as u64,
+                0,
+                0,
+                0,
+            )
+        };
+        if rc >= 0 {
+            sent_ok += 1;
+        } else if rc != EACCES && rc != EPERM && rc != EAGAIN {
+            return Err(format!("unexpected IPC error during exo_shield HEARTBEAT burst: {rc}"));
+        }
+    }
+    if sent_ok > 0 {
+        let mut reply = [0u8; 60];
+        let rcv = unsafe {
+            syscall4(
+                SYS_EXO_IPC_RECV,
+                my_pid as u64,
+                reply.as_mut_ptr() as u64,
+                reply.len() as u64,
+                IPC_FLAG_TIMEOUT | 200,
+            )
+        };
+        if rcv < 4 {
+            return Err(format!("exo_shield did not reply to HEARTBEAT burst (rcv={rcv})"));
+        }
+        let status = u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]);
+        if status != 0 {
+            return Err(format!("exo_shield HEARTBEAT returned non-zero status={status}"));
+        }
     }
     thread::sleep(Duration::from_millis(50));
     if lookup_service_ep(b"exo_shield") <= 0 {
@@ -1255,35 +1293,51 @@ fn test_var07_exo_shield_cap_gate_and_drain_isolation() -> Result<(), String> {
     if drain_rc != EACCES && drain_rc != EPERM {
         return Err(format!("SYS_EXO_SHIELD_DRAIN expected EACCES/EPERM, got {drain_rc}"));
     }
-    // 2. Unauthenticated QUARANTINE_CMD (msg_type = 2, contain PID 1) -> MUST be denied (never SHIELD_OK=0).
+    // 2. Unauthenticated QUARANTINE_CMD (msg_type = 2, cmd=0 contain, target_pid=1) ->
+    //    MUST be denied either by kernel ExoCordon (EACCES/EPERM) or by exo_shield
+    //    with a non-zero ShieldReply.status (never SHIELD_OK=0, never E2BIG false pass).
     let ep = lookup_service_ep(b"exo_shield");
-    if ep > 0 {
-        let my_pid = unsafe { syscall0(SYS_GETPID) } as u32;
-        let reply_ep = ((my_pid as u64) << 32) | 0x5607;
-        let mut req = [0u8; 256];
-        req[4..8].copy_from_slice(&2u32.to_ne_bytes()); // QUARANTINE_CMD
-        req[8..16].copy_from_slice(&reply_ep.to_le_bytes());
-        req[16] = 0; // cmd = contain
-        req[17..21].copy_from_slice(&1u32.to_le_bytes()); // target PID 1
-        let rc = unsafe { syscall6(SYS_EXO_IPC_SEND, ep as u64, req.as_ptr() as u64, req.len() as u64, 0, 0, 0) };
-        if rc >= 0 {
-            let mut reply = [0u8; 64];
-            let rcv = unsafe {
-                syscall4(
-                    SYS_EXO_IPC_RECV,
-                    reply_ep,
-                    reply.as_mut_ptr() as u64,
-                    reply.len() as u64,
-                    IPC_FLAG_TIMEOUT | 250,
-                )
-            };
-            if rcv >= 8 {
-                let status = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
-                if status == 0 {
-                    return Err("exo_shield accepted unauthenticated QUARANTINE_CMD(PID 1)".into());
-                }
-            }
+    if ep <= 0 {
+        return Err(format!("exo_shield endpoint unavailable in VAR-07: {ep}"));
+    }
+    let my_pid = unsafe { syscall0(SYS_GETPID) } as u32;
+    let mut req = [0u8; 200];
+    req[4..8].copy_from_slice(&2u32.to_le_bytes()); // QUARANTINE_CMD
+    req[8] = 0; // payload[0]: cmd = contain
+    req[9..13].copy_from_slice(&1u32.to_le_bytes()); // payload[1..5]: target PID 1
+    let rc = unsafe {
+        syscall6(
+            SYS_EXO_IPC_SEND,
+            ep as u64,
+            req.as_ptr() as u64,
+            req.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc < 0 {
+        if rc != EACCES && rc != EPERM {
+            return Err(format!("unexpected IPC error on QUARANTINE_CMD: {rc}"));
         }
+        return Ok(());
+    }
+    let mut reply = [0u8; 60];
+    let rcv = unsafe {
+        syscall4(
+            SYS_EXO_IPC_RECV,
+            my_pid as u64,
+            reply.as_mut_ptr() as u64,
+            reply.len() as u64,
+            IPC_FLAG_TIMEOUT | 250,
+        )
+    };
+    if rcv < 4 {
+        return Err(format!("exo_shield did not reply to unauthenticated QUARANTINE_CMD (rcv={rcv})"));
+    }
+    let status = u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]);
+    if status == 0 {
+        return Err("exo_shield accepted unauthenticated QUARANTINE_CMD(PID 1)".into());
     }
     Ok(())
 }
@@ -1341,9 +1395,47 @@ fn test_var09_exocordon_ipc_violation_containment() -> Result<(), String> {
 }
 
 fn test_var10_exo_shield_multi_process_stability() -> Result<(), String> {
-    // Verify exo_shield remains online & responsive after multi-process security stress.
-    if lookup_service_ep(b"exo_shield") <= 0 {
+    // Verify exo_shield remains online & responsive to a valid THREAT_QUERY(stats)
+    // probe after multi-process security stress, and ExoLedger stays valid.
+    let ep = lookup_service_ep(b"exo_shield");
+    if ep <= 0 {
         return Err("exo_shield offline during VAR-10 stability check".into());
+    }
+    let my_pid = unsafe { syscall0(SYS_GETPID) } as u32;
+    let mut req = [0u8; 200];
+    req[4..8].copy_from_slice(&3u32.to_le_bytes()); // THREAT_QUERY
+    req[8] = 3; // query_type = 3 (stats, public summary)
+    let rc = unsafe {
+        syscall6(
+            SYS_EXO_IPC_SEND,
+            ep as u64,
+            req.as_ptr() as u64,
+            req.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if rc >= 0 {
+        let mut reply = [0u8; 60];
+        let rcv = unsafe {
+            syscall4(
+                SYS_EXO_IPC_RECV,
+                my_pid as u64,
+                reply.as_mut_ptr() as u64,
+                reply.len() as u64,
+                IPC_FLAG_TIMEOUT | 200,
+            )
+        };
+        if rcv < 4 {
+            return Err(format!("exo_shield unresponsive in VAR-10 (rcv={rcv})"));
+        }
+        let status = u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]);
+        if status != 0 {
+            return Err(format!("exo_shield THREAT_QUERY(stats) failed in VAR-10 (status={status})"));
+        }
+    } else if rc != EACCES && rc != EPERM {
+        return Err(format!("unexpected IPC error in VAR-10: {rc}"));
     }
     let ledger = unsafe { syscall3(SYS_EXOPHOENIX_TEST, 1, 0, 0) };
     if ledger < 0 {

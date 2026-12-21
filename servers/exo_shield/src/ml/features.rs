@@ -120,17 +120,22 @@ impl FeatureVector {
     /// typically derived from training data statistics).
     pub fn normalise_minmax(&mut self, min: &[i32; FEATURE_COUNT], max: &[i32; FEATURE_COUNT]) {
         for i in 0..FEATURE_COUNT {
-            let range = max[i].saturating_sub(min[i]);
-            if range == 0 {
+            let range = (max[i] as i64) - (min[i] as i64);
+            if range <= 0 {
                 self.values[i] = 0;
                 continue;
             }
-            let shifted = self.values[i].saturating_sub(min[i]);
-            // Q16.16 division: (shifted << 16) / range
-            // Use saturating arithmetic to avoid overflow.
-            let numerator = (shifted as i64) << 16;
-            let result = (numerator / (range as i64)) as i32;
-            self.values[i] = result.clamp(0, FP_ONE);
+            let shifted = (self.values[i] as i64) - (min[i] as i64);
+            // Clamp in i128 before narrowing to i32 so extreme out-of-range
+            // inputs saturate to FP_ONE instead of wrapping negative to 0.
+            if shifted <= 0 {
+                self.values[i] = 0;
+            } else if shifted >= range {
+                self.values[i] = FP_ONE;
+            } else {
+                let scaled = ((shifted as i128) << 16) / (range as i128);
+                self.values[i] = scaled.clamp(0, FP_ONE as i128) as i32;
+            }
         }
         self.normalised = true;
     }
@@ -139,14 +144,13 @@ impl FeatureVector {
     /// `mean` and `stddev` arrays are provided by the caller.
     pub fn normalise_zscore(&mut self, mean: &[i32; FEATURE_COUNT], stddev: &[i32; FEATURE_COUNT]) {
         for i in 0..FEATURE_COUNT {
-            if stddev[i] == 0 {
+            if stddev[i] <= 0 {
                 self.values[i] = 0;
                 continue;
             }
-            let centered = self.values[i].saturating_sub(mean[i]);
-            // Q16.16 division: centered / stddev (both in Q16.16)
-            let result = ((centered as i64) << 16) / (stddev[i] as i64);
-            self.values[i] = result as i32;
+            let centered = (self.values[i] as i64) - (mean[i] as i64);
+            let result = ((centered as i128) << 16) / (stddev[i] as i128);
+            self.values[i] = result.clamp(i32::MIN as i128, i32::MAX as i128) as i32;
         }
         self.normalised = true;
     }
@@ -157,7 +161,7 @@ impl FeatureVector {
         for i in 0..FEATURE_COUNT {
             // Each value is Q16.16; product is Q32.32; shift back.
             let v = self.values[i] as i64;
-            sum += (v * v) >> 16;
+            sum = sum.saturating_add((v * v) >> 16);
         }
         sum
     }
@@ -395,6 +399,13 @@ impl FeatureExtractor {
         min_out: &mut [i32; FEATURE_COUNT],
         max_out: &mut [i32; FEATURE_COUNT],
     ) {
+        if samples.is_empty() {
+            for i in 0..FEATURE_COUNT {
+                min_out[i] = 0;
+                max_out[i] = 0;
+            }
+            return;
+        }
         // Initialise min to MAX, max to MIN
         for i in 0..FEATURE_COUNT {
             min_out[i] = i32::MAX;

@@ -235,7 +235,7 @@ mod tests {
             ensemble_classify(5, 0, &fv);
         }
         let count = iforest::iforest_calibration_count();
-        assert!(count > 0, "IF devrait avoir des observations de calibration");
+        assert!(count > 0, "IF should have recorded calibration observations");
     }
 
     #[test]
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(
             mlp::mlp_version(),
             trained_weights::TRAINED_MLP_VERSION,
-            "poids entraînés NON chargés — checksum Python/Rust divergent ?"
+            "trained weights NOT loaded — Python/Rust checksum mismatch?"
         );
 
         // (2) actual discrimination (F10 anti-inertia).
@@ -274,13 +274,13 @@ mod tests {
         let rm = ensemble_classify(101, 0, &FeatureVector::from_raw(malicious));
         assert!(
             rm.mlp_prob > rb.mlp_prob,
-            "MLP inerte : P(mal) malicious={} <= benign={}",
+            "inert MLP: P(mal) malicious={} <= benign={}",
             rm.mlp_prob,
             rb.mlp_prob
         );
         assert!(
             rm.combined > rb.combined,
-            "ensemble ne discrimine pas : combined malicious={} <= benign={}",
+            "ensemble failed to discriminate: combined malicious={} <= benign={}",
             rm.combined,
             rb.combined
         );

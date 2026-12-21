@@ -97,7 +97,7 @@ impl IdsSignature {
         severity: AlertSeverity,
         category: u8,
     ) -> Option<Self> {
-        if pattern.len() >= MAX_SIG_PATTERN_LEN {
+        if pattern.is_empty() || pattern.len() > MAX_SIG_PATTERN_LEN {
             return None;
         }
         let mut buf = [0u8; MAX_SIG_PATTERN_LEN];
@@ -147,7 +147,7 @@ impl IdsSignature {
         }
         // Pattern matching — substring search.
         let pat = &self.pattern[..self.pattern_len as usize];
-        if pat.len() > payload.len() {
+        if pat.is_empty() || pat.len() > payload.len() {
             return false;
         }
         // Naive substring search (good enough for short patterns).
@@ -327,22 +327,20 @@ impl IdsSignatureMatcher {
         false
     }
 
-    /// Match a payload against all signatures.  Returns the first matching
-    /// signature ID (highest severity first), or `None`.
+    /// Match a payload against all signatures. Returns the highest-severity
+    /// matching signature ID (including `AlertSeverity::Info`), or `None`.
     pub fn match_payload(&self, payload: &[u8], protocol: u8, dst_port: u16) -> Option<u32> {
-        let mut best_sig_id: Option<u32> = None;
-        let mut best_severity = AlertSeverity::Info;
+        let mut best: Option<(u32, AlertSeverity)> = None;
 
         for i in 0..self.sig_count as usize {
             let sig = &self.signatures[i];
             if sig.matches(payload, protocol, dst_port) {
-                if sig.severity() > best_severity {
-                    best_severity = sig.severity();
-                    best_sig_id = Some(sig.sig_id());
+                if best.map_or(true, |(_, sev)| sig.severity() > sev) {
+                    best = Some((sig.sig_id(), sig.severity()));
                 }
             }
         }
-        best_sig_id
+        best.map(|(id, _)| id)
     }
 
     /// Get a signature by ID.
@@ -545,10 +543,10 @@ impl IntrusionDetectionSystem {
         }
 
         // Add to ring buffer.
-        let idx = (self.alert_head % MAX_IDS_ALERTS as u32) as usize;
+        let idx = (self.alert_head as usize) % MAX_IDS_ALERTS;
         self.alerts[idx] = alert;
-        self.alert_head += 1;
-        if self.alert_count < MAX_IDS_ALERTS as u32 {
+        self.alert_head = ((idx + 1) % MAX_IDS_ALERTS) as u32;
+        if (self.alert_count as usize) < MAX_IDS_ALERTS {
             self.alert_count += 1;
         }
         self.generation.fetch_add(1, Ordering::Release);
@@ -559,20 +557,8 @@ impl IntrusionDetectionSystem {
         if recency >= self.alert_count as usize {
             return None;
         }
-        let idx = if self.alert_head as usize <= MAX_IDS_ALERTS {
-            if recency >= self.alert_head as usize {
-                return None;
-            }
-            self.alert_head as usize - 1 - recency
-        } else {
-            let head = self.alert_head as usize % MAX_IDS_ALERTS;
-            let idx = if recency <= head {
-                head - recency
-            } else {
-                MAX_IDS_ALERTS - (recency - head)
-            };
-            idx % MAX_IDS_ALERTS
-        };
+        let head = (self.alert_head as usize) % MAX_IDS_ALERTS;
+        let idx = (head + MAX_IDS_ALERTS - 1 - recency) % MAX_IDS_ALERTS;
         let a = &self.alerts[idx];
         if a.is_active() {
             Some(a)
@@ -583,19 +569,11 @@ impl IntrusionDetectionSystem {
 
     /// Resolve (acknowledge) the most recent alert for a given signature.
     pub fn resolve_alert_by_sig(&mut self, sig_id: u32) -> bool {
+        let head = (self.alert_head as usize) % MAX_IDS_ALERTS;
         for i in 0..self.alert_count as usize {
             // Walk from most recent.
-            let idx = if self.alert_head as usize <= MAX_IDS_ALERTS {
-                self.alert_head as usize - 1 - i
-            } else {
-                let head = self.alert_head as usize % MAX_IDS_ALERTS;
-                if i <= head {
-                    head - i
-                } else {
-                    MAX_IDS_ALERTS - (i - head)
-                }
-            };
-            let a = &mut self.alerts[idx % MAX_IDS_ALERTS];
+            let idx = (head + MAX_IDS_ALERTS - 1 - i) % MAX_IDS_ALERTS;
+            let a = &mut self.alerts[idx];
             if a.is_active() && !a.is_resolved() && a.sig_id() == sig_id {
                 a.resolve();
                 return true;

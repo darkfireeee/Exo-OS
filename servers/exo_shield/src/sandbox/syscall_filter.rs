@@ -210,14 +210,15 @@ impl SyscallFilterProfile {
         self.bitmap.is_allowed(nr)
     }
 
-    /// Record a violation.  Returns `true` if the violation threshold has
+    /// Record a violation. Returns `true` if a non-zero violation threshold has
     /// been reached (suggesting the process should be killed).
     pub fn record_violation(&mut self, nr: u16, timestamp: u64) -> bool {
-        let idx = (self.violation_head % MAX_VIOLATIONS as u32) as usize;
-        let lethal = self.total_violations + 1 >= self.violation_threshold as u64;
+        let idx = (self.violation_head as usize) % MAX_VIOLATIONS;
+        let next_total = self.total_violations.saturating_add(1);
+        let lethal = self.violation_threshold > 0 && next_total >= self.violation_threshold as u64;
         self.violations[idx] = SyscallViolation::new(self.pid, nr, timestamp, lethal);
-        self.violation_head += 1;
-        self.total_violations += 1;
+        self.violation_head = self.violation_head.wrapping_add(1);
+        self.total_violations = next_total;
         lethal
     }
 
@@ -259,22 +260,12 @@ impl SyscallFilterProfile {
     /// Get the Nth most recent violation (0 = most recent).
     /// Returns `None` if the index is out of range.
     pub fn get_violation(&self, recency: usize) -> Option<&SyscallViolation> {
-        if recency >= self.violation_head as usize || recency >= MAX_VIOLATIONS {
+        let available = (self.total_violations.min(MAX_VIOLATIONS as u64)) as usize;
+        if recency >= available {
             return None;
         }
-        // Map from "recency" to ring-buffer index
-        let idx = if self.violation_head as usize <= MAX_VIOLATIONS {
-            self.violation_head as usize - 1 - recency
-        } else {
-            // Wrap-around: head-1 is the most recent
-            let head = self.violation_head as usize % MAX_VIOLATIONS;
-            let idx = if recency <= head {
-                head - recency
-            } else {
-                MAX_VIOLATIONS - (recency - head)
-            };
-            idx % MAX_VIOLATIONS
-        };
+        let head = (self.violation_head as usize) % MAX_VIOLATIONS;
+        let idx = (head + MAX_VIOLATIONS - 1 - recency) % MAX_VIOLATIONS;
         Some(&self.violations[idx])
     }
 }

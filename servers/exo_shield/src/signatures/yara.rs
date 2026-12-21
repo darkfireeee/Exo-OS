@@ -461,17 +461,19 @@ impl RuleEngineInner {
 // ── Condition evaluation ─────────────────────────────────────────────────────
 
 /// Extracts a numeric value from a buffer at a given offset.
-fn extract_u64(data: &[u8], offset: usize, len: u8) -> u64 {
+/// Returns `None` if the slice `[offset..offset + len]` does not fit in `data`.
+fn extract_u64(data: &[u8], offset: usize, len: u8) -> Option<u64> {
     let l = len as usize;
-    if l == 0 || offset + l > data.len() {
-        return 0;
+    if l == 0 || l > 8 {
+        return None;
+    }
+    let end = offset.checked_add(l)?;
+    if end > data.len() {
+        return None;
     }
     let mut buf = [0u8; 8];
-    let copy_len = l.min(8);
-    if offset + copy_len <= data.len() {
-        buf[..copy_len].copy_from_slice(&data[offset..offset + copy_len]);
-    }
-    u64::from_le_bytes(buf)
+    buf[..l].copy_from_slice(&data[offset..end]);
+    Some(u64::from_le_bytes(buf))
 }
 
 /// Evaluates a condition on a data buffer.
@@ -541,20 +543,17 @@ pub fn evaluate_condition(cond: &Condition, data: &[u8]) -> bool {
             found
         }
 
-        ConditionType::GreaterThan => {
-            let val = extract_u64(data, offset, cond.length);
-            val > cond.threshold
-        }
+        ConditionType::GreaterThan => extract_u64(data, offset, cond.length)
+            .map(|val| val > cond.threshold)
+            .unwrap_or(false),
 
-        ConditionType::LessThan => {
-            let val = extract_u64(data, offset, cond.length);
-            val < cond.threshold
-        }
+        ConditionType::LessThan => extract_u64(data, offset, cond.length)
+            .map(|val| val < cond.threshold)
+            .unwrap_or(false),
 
-        ConditionType::BitwiseAnd => {
-            let val = extract_u64(data, offset, cond.length);
-            (val & cond.threshold) != 0
-        }
+        ConditionType::BitwiseAnd => extract_u64(data, offset, cond.length)
+            .map(|val| (val & cond.threshold) != 0)
+            .unwrap_or(false),
     }
 }
 
@@ -571,8 +570,8 @@ pub fn evaluate_rule(rule: &Rule, data: &[u8]) -> (bool, u8, u8) {
         return (false, 0, 0);
     }
 
-    let count = rule.condition_count as usize;
-    let mut result = true; // For initial AND, true is the identity element
+    let count = (rule.condition_count as usize).min(MAX_CONDITIONS_PER_RULE);
+    let mut result = false;
     let mut first = true;
     let mut evaluated = 0u8;
     let mut matched = 0u8;
@@ -602,6 +601,10 @@ pub fn evaluate_rule(rule: &Rule, data: &[u8]) -> (bool, u8, u8) {
                 }
             }
         }
+    }
+
+    if evaluated == 0 {
+        return (false, 0, 0);
     }
 
     (result, evaluated, matched)
@@ -673,6 +676,16 @@ pub fn parse_condition(data: &[u8]) -> Condition {
 
 // ── Public engine API ────────────────────────────────────────────────────────
 
+fn sync_rule_count(engine: &RuleEngineInner) {
+    let mut active = 0u32;
+    for i in 0..engine.count.min(MAX_RULES) {
+        if engine.rules[i].enabled && engine.rules[i].condition_count > 0 {
+            active += 1;
+        }
+    }
+    RULE_COUNT.store(active, Ordering::Release);
+}
+
 /// Adds a rule to the engine.
 ///
 /// # Returns
@@ -680,11 +693,11 @@ pub fn parse_condition(data: &[u8]) -> Condition {
 pub fn add_rule(rule: &Rule) -> usize {
     let mut engine = RULE_ENGINE.lock();
 
-    // Look for a free slot
+    // Reuse an empty (removed) slot only — never clobber a disabled rule.
     for i in 0..engine.count {
-        if !engine.rules[i].enabled {
+        if !engine.rules[i].enabled && engine.rules[i].condition_count == 0 {
             engine.rules[i] = *rule;
-            RULE_COUNT.fetch_add(1, Ordering::Relaxed);
+            sync_rule_count(&engine);
             return i;
         }
     }
@@ -696,7 +709,7 @@ pub fn add_rule(rule: &Rule) -> usize {
     let idx = engine.count;
     engine.rules[idx] = *rule;
     engine.count += 1;
-    RULE_COUNT.fetch_add(1, Ordering::Relaxed);
+    sync_rule_count(&engine);
     idx
 }
 
@@ -709,11 +722,11 @@ pub fn remove_rule(index: usize) -> bool {
     if index >= engine.count {
         return false;
     }
-    if !engine.rules[index].enabled {
+    if !engine.rules[index].enabled && engine.rules[index].condition_count == 0 {
         return false;
     }
     engine.rules[index] = Rule::empty();
-    RULE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    sync_rule_count(&engine);
     true
 }
 
@@ -723,10 +736,11 @@ pub fn enable_rule(index: usize) -> bool {
         return false;
     }
     let mut engine = RULE_ENGINE.lock();
-    if index >= engine.count {
+    if index >= engine.count || engine.rules[index].condition_count == 0 {
         return false;
     }
     engine.rules[index].enabled = true;
+    sync_rule_count(&engine);
     true
 }
 
@@ -736,10 +750,11 @@ pub fn disable_rule(index: usize) -> bool {
         return false;
     }
     let mut engine = RULE_ENGINE.lock();
-    if index >= engine.count {
+    if index >= engine.count || engine.rules[index].condition_count == 0 {
         return false;
     }
     engine.rules[index].enabled = false;
+    sync_rule_count(&engine);
     true
 }
 
@@ -781,17 +796,25 @@ pub fn evaluate_all(data: &[u8]) -> RuleEvalResult {
         }
     }
 
-    // Compute threat score
+    // Compute overall threat score from matched rules (max matched severity
+    // plus bounded corroboration bonus — never diluted by non-matching rules).
     if result.rules_matched > 0 {
-        let mut total_severity = 0u32;
+        let mut max_score = 0u32;
         for i in 0..result.count {
-            total_severity += result.results[i].severity as u32 + 1;
-            total_severity += result.results[i].priority as u32 / 32;
+            let sev_base = match result.results[i].severity {
+                0 => 25u32,
+                1 => 50u32,
+                2 => 75u32,
+                _ => 95u32,
+            };
+            let prio_bonus = (result.results[i].priority as u32) / 51; // 0..5
+            let s = sev_base.saturating_add(prio_bonus).min(100);
+            if s > max_score {
+                max_score = s;
+            }
         }
-        let max_possible = (result.rules_evaluated as u32) * 8; // max severity + priority/32
-        if max_possible > 0 {
-            result.threat_score = ((total_severity * 100) / max_possible).min(100) as u8;
-        }
+        let multi_bonus = (result.rules_matched.saturating_sub(1) as u32).saturating_mul(5);
+        result.threat_score = max_score.saturating_add(multi_bonus).min(100) as u8;
     }
 
     result

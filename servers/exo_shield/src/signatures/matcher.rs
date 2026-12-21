@@ -171,8 +171,9 @@ pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usi
         return Some((offset, data.len() - offset));
     }
 
-    // Sequential matching of segments in the data
+    // Sequential matching of segments anywhere at or after `offset`.
     let mut data_pos = offset;
+    let mut first_match_pos = offset;
 
     for seg_idx in 0..seg_count {
         let seg = segments[seg_idx];
@@ -180,53 +181,27 @@ pub fn match_wildcard(pattern: &[u8], data: &[u8], offset: usize) -> Option<(usi
             continue;
         }
 
-        // Search for the segment starting from data_pos
-        let found = match_exact(seg, data, data_pos);
-        match found {
-            Some(pos) => {
-                data_pos = pos + seg.len();
-                // For the last segment, if the pattern does not end with *,
-                // it must match the end of the data
-                if seg_idx == seg_count - 1 && pattern.last() == Some(&b'*') {
-                    // The trailing '*' can match anything — already OK
-                } else if seg_idx == seg_count - 1 && pattern.last() != Some(&b'*') {
-                    // The last segment must match right up to the end
-                    // (no extra constraint here, accepted as-is)
-                }
-            }
-            None => return None,
+        let Some(pos) = match_exact(seg, data, data_pos) else {
+            return None;
+        };
+        if seg_idx == 0 {
+            first_match_pos = pos;
         }
+        data_pos = pos + seg.len();
     }
 
-    // Compute the match length
-    // Verify that the first segment starts at the right position
-    // if the pattern does not start with '*'
     let match_start = if pattern[0] == b'*' {
-        // The leading '*' can match anything
-        match match_exact(segments[0], data, offset) {
-            Some(p) => p,
-            None => return None,
-        }
-    } else {
-        // The first segment must start at `offset`
-        if data.len() < offset + segments[0].len() {
-            return None;
-        }
-        let mut ok = true;
-        for j in 0..segments[0].len() {
-            if data[offset + j] != segments[0][j] {
-                ok = false;
-                break;
-            }
-        }
-        if !ok {
-            return None;
-        }
         offset
+    } else {
+        first_match_pos
+    };
+    let match_end = if pattern.last() == Some(&b'*') {
+        data.len()
+    } else {
+        data_pos
     };
 
-    let match_len = data_pos - match_start;
-    Some((match_start, match_len))
+    Some((match_start, match_end.saturating_sub(match_start)))
 }
 
 // ── Fuzzy matching ───────────────────────────────────────────────────────────
@@ -524,22 +499,26 @@ pub fn scan_buffer(buffer: &[u8], mode: ScanMode, fuzzy_threshold: u8) -> ScanRe
         true // Continue iteration
     });
 
-    // Compute overall threat score
+    // Compute overall threat score dominated by the highest-severity match
+    // plus a bounded multi-match corroboration bonus so appending Low matches
+    // can never dilute a Critical detection.
     if result.match_count > 0 {
-        let mut total_weight = 0u32;
+        let mut max_score = 0u32;
         for i in 0..result.match_count {
             let mr = &result.results[i];
-            let sev_weight = mr.severity.weight();
-            let score_weight = mr.score as u32;
-            total_weight += sev_weight * score_weight;
+            let base: u32 = match mr.severity {
+                database::Severity::Critical => 100,
+                database::Severity::High => 75,
+                database::Severity::Medium => 45,
+                database::Severity::Low => 20,
+            };
+            let weighted = (base * mr.score as u32) / 100;
+            if weighted > max_score {
+                max_score = weighted;
+            }
         }
-
-        // Normalize: theoretical max = 50 * 100 * match_count
-        let max_possible = 5000 * result.match_count as u32;
-        if max_possible > 0 {
-            let normalized = (total_weight * 100) / max_possible;
-            result.threat_score = normalized.min(100) as u8;
-        }
+        let bonus = ((result.match_count.saturating_sub(1)) as u32).saturating_mul(5);
+        result.threat_score = max_score.saturating_add(bonus).min(100) as u8;
     }
 
     result

@@ -196,6 +196,7 @@ impl TimelineCorrelation {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -216,8 +217,8 @@ static TIMELINE_BUFFER: Mutex<[TimelineEntry; MAX_TIMELINE_ENTRIES]> =
 /// Write index into the timeline ring buffer.
 static TIMELINE_IDX: AtomicU32 = AtomicU32::new(0);
 
-/// Sequence counter for timeline entries.
-static TIMELINE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Sequence counter for timeline entries (starts at 1 so valid entries never collide with empty `seq == 0`).
+static TIMELINE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Correlation link table.
 static CORRELATION_TABLE: Mutex<[TimelineCorrelation; MAX_CORRELATION_LINKS]> =
@@ -234,14 +235,18 @@ static CORRELATIONS_FOUND: AtomicU64 = AtomicU64::new(0);
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-/// Find the most recent event for a PID in the timeline buffer.
-fn find_recent_event_for_pid(pid: u32, max_lookback: usize) -> Option<TimelineEntry> {
+/// Find the most recent PRIOR event for a PID in the timeline buffer (excluding `exclude_seq`).
+fn find_recent_event_for_pid(
+    pid: u32,
+    exclude_seq: u64,
+    max_lookback: usize,
+) -> Option<TimelineEntry> {
     let buffer = TIMELINE_BUFFER.lock();
     let head = TIMELINE_IDX.load(Ordering::Acquire) as usize;
 
     for offset in 0..max_lookback.min(MAX_TIMELINE_ENTRIES) {
         let i = (head + MAX_TIMELINE_ENTRIES - 1 - offset) % MAX_TIMELINE_ENTRIES;
-        if buffer[i].pid == pid && buffer[i].timestamp != 0 {
+        if buffer[i].pid == pid && buffer[i].seq != 0 && buffer[i].seq != exclude_seq {
             return Some(buffer[i]);
         }
     }
@@ -302,22 +307,31 @@ fn are_causally_related(type_a: u8, type_b: u8) -> bool {
     false
 }
 
-/// Create a correlation link between two events.
+/// Create a correlation link between two events and persist its group ID back
+/// onto both timeline entries when stored.
 fn create_correlation(
     entry_a: &TimelineEntry,
     entry_b: &TimelineEntry,
     corr_type: u8,
     strength: u8,
-) {
-    // Determine the correlation group: reuse existing group if either
-    // event is already correlated
+) -> Option<u32> {
+    // Reuse existing group if either event is already correlated.
     let group_id = if entry_a.correlation_id != 0 {
         entry_a.correlation_id
     } else if entry_b.correlation_id != 0 {
         entry_b.correlation_id
     } else {
-        let id = NEXT_CORR_ID.fetch_add(1, Ordering::AcqRel);
-        id
+        loop {
+            let cur = NEXT_CORR_ID.load(Ordering::Acquire);
+            let id = if cur == 0 { 1 } else { cur };
+            let next = if id == u32::MAX { 1 } else { id + 1 };
+            if NEXT_CORR_ID
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break id;
+            }
+        }
     };
 
     let link = TimelineCorrelation {
@@ -330,35 +344,54 @@ fn create_correlation(
         _pad: [0; 2],
     };
 
-    let mut table = CORRELATION_TABLE.lock();
-    let count = CORRELATION_COUNT.load(Ordering::Acquire) as usize;
-    if count < MAX_CORRELATION_LINKS {
-        table[count] = link;
-        CORRELATION_COUNT.fetch_add(1, Ordering::Release);
-    } else {
-        // Evict the weakest correlation
-        let mut weakest_idx = 0usize;
-        let mut weakest_strength = 255u8;
-        for i in 0..MAX_CORRELATION_LINKS {
-            if table[i].strength < weakest_strength {
-                weakest_strength = table[i].strength;
-                weakest_idx = i;
+    let stored = {
+        let mut table = CORRELATION_TABLE.lock();
+        let count = CORRELATION_COUNT.load(Ordering::Acquire) as usize;
+        if count < MAX_CORRELATION_LINKS {
+            table[count] = link;
+            CORRELATION_COUNT.store((count + 1) as u32, Ordering::Release);
+            true
+        } else {
+            // Evict the weakest correlation if the new link is strictly stronger.
+            let mut weakest_idx = 0usize;
+            let mut weakest_strength = 255u8;
+            for i in 0..MAX_CORRELATION_LINKS {
+                if table[i].strength < weakest_strength {
+                    weakest_strength = table[i].strength;
+                    weakest_idx = i;
+                }
+            }
+            if strength > weakest_strength {
+                table[weakest_idx] = link;
+                true
+            } else {
+                false
             }
         }
-        if strength > weakest_strength {
-            table[weakest_idx] = link;
-        }
-    }
+    };
 
-    CORRELATIONS_FOUND.fetch_add(1, Ordering::Relaxed);
+    if stored {
+        CORRELATIONS_FOUND.fetch_add(1, Ordering::Relaxed);
+        // Propagate group_id back to the timeline entries so subsequent events
+        // join the same chain and reports see the correlation group.
+        let mut buffer = TIMELINE_BUFFER.lock();
+        for slot in buffer.iter_mut() {
+            if (slot.seq == entry_a.seq || slot.seq == entry_b.seq) && slot.correlation_id == 0 {
+                slot.correlation_id = group_id;
+            }
+        }
+        Some(group_id)
+    } else {
+        None
+    }
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Records a timeline event.
 ///
-/// The event is timestamped, assigned a sequence number, and checked
-/// for correlations with recent events from the same PID.
+/// The event is timestamped, assigned a non-zero sequence number, and checked
+/// for correlations with PRIOR recent events from the same PID (never itself).
 ///
 /// Returns the sequence number of the recorded event.
 pub fn record_timeline_event(
@@ -369,10 +402,27 @@ pub fn record_timeline_event(
     detail2: u32,
 ) -> u64 {
     let now = read_tsc();
-    let seq = TIMELINE_SEQ.fetch_add(1, Ordering::AcqRel);
+    let seq = loop {
+        let cur = TIMELINE_SEQ.load(Ordering::Acquire);
+        let id = if cur == 0 { 1 } else { cur };
+        let next = if id == u64::MAX { 1 } else { id + 1 };
+        if TIMELINE_SEQ
+            .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break id;
+        }
+    };
     let severity = event_type.severity();
 
-    let entry = TimelineEntry {
+    // Look up the most recent PRIOR event for this PID before inserting.
+    let prior = if pid != 0 {
+        find_recent_event_for_pid(pid, seq, 64)
+    } else {
+        None
+    };
+
+    let mut entry = TimelineEntry {
         timestamp: now,
         event_type: event_type as u8,
         severity,
@@ -396,25 +446,22 @@ pub fn record_timeline_event(
         CRITICAL_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
 
-    // Correlation analysis — check recent events from the same PID
-    if pid != 0 {
-        if let Some(prev) = find_recent_event_for_pid(pid, 64) {
-            // Temporal correlation: events from the same PID within 1 second
-            let elapsed = now.wrapping_sub(prev.timestamp);
-            if elapsed < 3_000_000_000 {
-                // Create temporal correlation
-                create_correlation(&prev, &entry, 0, 50);
-
-                // Causal correlation
-                if are_causally_related(prev.event_type, event_type as u8) {
-                    create_correlation(&prev, &entry, 1, 85);
+    // Correlation analysis against the prior event from the same PID.
+    if let Some(prev) = prior {
+        let elapsed = now.wrapping_sub(prev.timestamp);
+        if elapsed < 3_000_000_000 {
+            if let Some(gid) = create_correlation(&prev, &entry, 0, 50) {
+                entry.correlation_id = gid;
+            }
+            if are_causally_related(prev.event_type, event_type as u8) {
+                if let Some(gid) = create_correlation(&prev, &entry, 1, 85) {
+                    entry.correlation_id = gid;
                 }
             }
+        }
 
-            // PID link correlation: events involving the same PID pair
-            if pid2 != 0 && (prev.pid == pid2 || prev.pid2 == pid || prev.pid2 == pid2) {
-                create_correlation(&prev, &entry, 2, 70);
-            }
+        if pid2 != 0 && (prev.pid == pid2 || prev.pid2 == pid || prev.pid2 == pid2) {
+            let _ = create_correlation(&prev, &entry, 2, 70);
         }
     }
 
@@ -542,9 +589,12 @@ pub fn correlate_events(time_window_tsc: u64, out: &mut [TimelineCorrelation]) -
                 continue;
             }
 
-            // Must be causally related or both high severity
-            let related = are_causally_related(ea.event_type, eb.event_type);
-            let both_critical = ea.severity >= 3 && eb.severity >= 3;
+            // Order chronologically (older -> newer) because `recent_events` is newest-first.
+            let (older, newer) = if ea.seq <= eb.seq { (ea, eb) } else { (eb, ea) };
+
+            // Must be causally related (older -> newer) or both high severity.
+            let related = are_causally_related(older.event_type, newer.event_type);
+            let both_critical = older.severity >= 3 && newer.severity >= 3;
 
             if related || both_critical {
                 let strength = if related { 80u8 } else { 40u8 };
@@ -552,9 +602,9 @@ pub fn correlate_events(time_window_tsc: u64, out: &mut [TimelineCorrelation]) -
 
                 out[written] = TimelineCorrelation {
                     group_id,
-                    seq_a: ea.seq,
-                    seq_b: eb.seq,
-                    pid: ea.pid,
+                    seq_a: older.seq,
+                    seq_b: newer.seq,
+                    pid: older.pid,
                     corr_type: if related { 1 } else { 0 },
                     strength,
                     _pad: [0; 2],
@@ -647,14 +697,22 @@ pub fn get_timeline_stats() -> TimelineStats {
         critical_events: CRITICAL_EVENTS.load(Ordering::Relaxed),
         correlations_found: CORRELATIONS_FOUND.load(Ordering::Relaxed),
         active_correlations: CORRELATION_COUNT.load(Ordering::Relaxed),
-        buffer_usage: (total as u32).min(MAX_TIMELINE_ENTRIES as u32),
+        buffer_usage: total.min(MAX_TIMELINE_ENTRIES as u64) as u32,
     }
 }
 
-/// Resets the timeline subsystem.
+/// Resets the timeline subsystem and clears all retained buffers.
 pub fn timeline_init() {
+    {
+        let mut buffer = TIMELINE_BUFFER.lock();
+        buffer.fill(TimelineEntry::empty());
+    }
+    {
+        let mut corr = CORRELATION_TABLE.lock();
+        corr.fill(TimelineCorrelation::empty());
+    }
     TIMELINE_IDX.store(0, Ordering::Release);
-    TIMELINE_SEQ.store(0, Ordering::Release);
+    TIMELINE_SEQ.store(1, Ordering::Release);
     CORRELATION_COUNT.store(0, Ordering::Release);
     NEXT_CORR_ID.store(1, Ordering::Release);
     TOTAL_EVENTS.store(0, Ordering::Release);

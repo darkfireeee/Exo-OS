@@ -134,7 +134,9 @@ impl MlpWeights {
         for j in 0..MLP_H1 {
             let mut acc: i64 = self.b1[j] as i64;
             for i in 0..FEATURE_COUNT {
-                acc += ((input.get(i) as i64) * (self.w1[i * MLP_H1 + j] as i64)) >> 16;
+                acc = acc.saturating_add(
+                    ((input.get(i) as i64) * (self.w1[i * MLP_H1 + j] as i64)) >> 16,
+                );
             }
             h1[j] = leaky_relu(acc.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         }
@@ -144,7 +146,9 @@ impl MlpWeights {
         for j in 0..MLP_H2 {
             let mut acc: i64 = self.b2[j] as i64;
             for i in 0..MLP_H1 {
-                acc += ((h1[i] as i64) * (self.w2[i * MLP_H2 + j] as i64)) >> 16;
+                acc = acc.saturating_add(
+                    ((h1[i] as i64) * (self.w2[i * MLP_H2 + j] as i64)) >> 16,
+                );
             }
             h2[j] = leaky_relu(acc.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         }
@@ -154,7 +158,9 @@ impl MlpWeights {
         for j in 0..MLP_OUT {
             let mut acc: i64 = self.b3[j] as i64;
             for i in 0..MLP_H2 {
-                acc += ((h2[i] as i64) * (self.w3[i * MLP_OUT + j] as i64)) >> 16;
+                acc = acc.saturating_add(
+                    ((h2[i] as i64) * (self.w3[i * MLP_OUT + j] as i64)) >> 16,
+                );
             }
             out[j] = sigmoid(acc.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         }
@@ -204,6 +210,9 @@ pub fn mlp_init(seed: u32) {
 
 /// Inference on a feature vector. Returns (P(Malicious) Q16.16, Classification).
 pub fn mlp_infer(fv: &FeatureVector) -> (i32, Classification) {
+    if !MLP_READY.load(Ordering::Acquire) {
+        return (0, Classification::Unknown);
+    }
     let model = MLP_MODEL.lock();
     let out = model.forward(fv);
     let prob = MlpWeights::malicious_prob(&out);
@@ -221,6 +230,7 @@ pub fn mlp_update_weights(w: &MlpWeights) {
     model.w3.copy_from_slice(&w.w3);
     model.b3.copy_from_slice(&w.b3);
     model.version = w.version;
+    MLP_READY.store(true, Ordering::Release);
 }
 
 /// FIX-F3: 64-bit FNV-1a checksum over the flattened weights.

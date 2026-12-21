@@ -150,13 +150,18 @@ impl Default for PolicyEvalResult {
     }
 }
 
-/// Rate-limit tracking entry per (src, dst) pair.
+/// Maximum number of tracked rate-limit buckets.
+const MAX_RATE_LIMIT_ENTRIES: usize = 64;
+
+/// Rate-limit tracking entry per (src_pid, dst_pid, msg_type) tuple.
 #[derive(Clone, Copy)]
 struct RateLimitEntry {
     src_pid: u32,
     dst_pid: u32,
+    msg_type: u32,
     count: u32,
     window_start: u64,
+    active: bool,
 }
 
 impl RateLimitEntry {
@@ -164,8 +169,10 @@ impl RateLimitEntry {
         Self {
             src_pid: 0,
             dst_pid: 0,
+            msg_type: 0,
             count: 0,
             window_start: 0,
+            active: false,
         }
     }
 }
@@ -176,6 +183,7 @@ impl RateLimitEntry {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -196,14 +204,15 @@ static POLICY_TABLE: Mutex<[PolicyRule; MAX_POLICY_ENTRIES]> =
 /// Number of active policy entries.
 static POLICY_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Next rule ID counter.
+/// Next rule ID counter (never returns 0).
 static NEXT_RULE_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Default policy action when no rule matches.
 static DEFAULT_POLICY: AtomicU8 = AtomicU8::new(PolicyAction::Deny as u8);
 
-/// Rate-limit tracking table (max 32 concurrent pairs).
-static RATE_LIMIT_TABLE: Mutex<[RateLimitEntry; 32]> = Mutex::new([RateLimitEntry::new(); 32]);
+/// Rate-limit tracking table (max 64 concurrent (src, dst, msg_type) tuples).
+static RATE_LIMIT_TABLE: Mutex<[RateLimitEntry; MAX_RATE_LIMIT_ENTRIES]> =
+    Mutex::new([RateLimitEntry::new(); MAX_RATE_LIMIT_ENTRIES]);
 
 /// Statistics.
 static TOTAL_EVALUATIONS: AtomicU64 = AtomicU64::new(0);
@@ -240,52 +249,115 @@ fn rule_matches(rule: &PolicyRule, src_pid: u32, dst_pid: u32, msg_type: u32) ->
     false
 }
 
-/// Check rate limit for a (src_pid, dst_pid) pair.
+/// Check rate limit for a `(src_pid, dst_pid, msg_type)` tuple.
 /// Returns `true` if the rate limit is exceeded.
-fn check_rate_limit(src_pid: u32, dst_pid: u32, limit: u32) -> bool {
+pub(crate) fn check_rate_limit_for_type(
+    src_pid: u32,
+    dst_pid: u32,
+    msg_type: u32,
+    limit: u32,
+) -> bool {
     let mut table = RATE_LIMIT_TABLE.lock();
     let now = read_tsc();
     // ~1 second window at 3 GHz
     let window = 3_000_000_000u64;
 
-    for i in 0..32 {
-        if table[i].src_pid == src_pid && table[i].dst_pid == dst_pid {
-            let elapsed = now.wrapping_sub(table[i].window_start);
+    for entry in table.iter_mut() {
+        if entry.active
+            && entry.src_pid == src_pid
+            && entry.dst_pid == dst_pid
+            && entry.msg_type == msg_type
+        {
+            let elapsed = now.wrapping_sub(entry.window_start);
             if elapsed > window {
-                table[i].count = 1;
-                table[i].window_start = now;
+                entry.count = 1;
+                entry.window_start = now;
                 return false;
             }
-            table[i].count += 1;
-            return table[i].count > limit;
+            entry.count = entry.count.saturating_add(1);
+            return entry.count > limit;
         }
     }
 
-    // New entry
-    for i in 0..32 {
-        if table[i].src_pid == 0 {
-            table[i].src_pid = src_pid;
-            table[i].dst_pid = dst_pid;
-            table[i].count = 1;
-            table[i].window_start = now;
+    // Allocate free slot
+    for entry in table.iter_mut() {
+        if !entry.active {
+            *entry = RateLimitEntry {
+                src_pid,
+                dst_pid,
+                msg_type,
+                count: 1,
+                window_start: now,
+                active: true,
+            };
             return false;
         }
     }
 
-    // Evict oldest
+    // Evict oldest window entry
     let mut oldest_idx = 0usize;
-    let mut oldest_tsc = u64::MAX;
-    for i in 0..32 {
-        if table[i].window_start < oldest_tsc {
-            oldest_tsc = table[i].window_start;
+    let mut oldest_age = 0u64;
+    for (i, entry) in table.iter().enumerate() {
+        let age = now.wrapping_sub(entry.window_start);
+        if age >= oldest_age {
+            oldest_age = age;
             oldest_idx = i;
         }
     }
-    table[oldest_idx].src_pid = src_pid;
-    table[oldest_idx].dst_pid = dst_pid;
-    table[oldest_idx].count = 1;
-    table[oldest_idx].window_start = now;
+    table[oldest_idx] = RateLimitEntry {
+        src_pid,
+        dst_pid,
+        msg_type,
+        count: 1,
+        window_start: now,
+        active: true,
+    };
     false
+}
+
+/// Allocates a non-zero rule ID without wrapping to 0.
+fn next_rule_id() -> u32 {
+    loop {
+        let cur = NEXT_RULE_ID.load(Ordering::Acquire);
+        let id = if cur == 0 { 1 } else { cur };
+        let next = if id == u32::MAX { 1 } else { id + 1 };
+        if NEXT_RULE_ID
+            .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return id;
+        }
+    }
+}
+
+/// Tie-breaker specificity score (higher = more specific rule).
+#[inline]
+fn rule_specificity(rule: &PolicyRule) -> u8 {
+    let mut spec = 0u8;
+    if rule.src_pid != WILDCARD_PID {
+        spec += 4;
+    }
+    if rule.dst_pid != WILDCARD_PID {
+        spec += 2;
+    }
+    if rule.msg_type != WILDCARD_MSG_TYPE {
+        spec += 1;
+    }
+    spec
+}
+
+#[inline]
+fn rule_outranks(candidate: &PolicyRule, current: &PolicyRule) -> bool {
+    if candidate.priority != current.priority {
+        return candidate.priority > current.priority;
+    }
+    let cand_spec = rule_specificity(candidate);
+    let curr_spec = rule_specificity(current);
+    if cand_spec != curr_spec {
+        return cand_spec > curr_spec;
+    }
+    // Fail-closed tie-breaker: Deny beats non-Deny at equal priority and specificity.
+    candidate.action == PolicyAction::Deny as u8 && current.action != PolicyAction::Deny as u8
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -326,27 +398,28 @@ pub fn evaluate_policy(src_pid: u32, dst_pid: u32, msg_type: u32) -> PolicyEvalR
         };
     }
 
-    let table = POLICY_TABLE.lock();
-    let count = POLICY_COUNT.load(Ordering::Acquire) as usize;
+    let best_match: Option<PolicyRule> = {
+        let table = POLICY_TABLE.lock();
+        let mut best: Option<PolicyRule> = None;
 
-    let mut best_match: Option<&PolicyRule> = None;
-    let mut best_priority = 0u8;
-
-    for i in 0..count.min(MAX_POLICY_ENTRIES) {
-        let rule = &table[i];
-        if rule_matches(rule, src_pid, dst_pid, msg_type) {
-            if rule.priority > best_priority || best_match.is_none() {
-                best_priority = rule.priority;
-                best_match = Some(rule);
+        for rule in table.iter() {
+            if rule_matches(rule, src_pid, dst_pid, msg_type) {
+                if match best {
+                    None => true,
+                    Some(ref cur) => rule_outranks(rule, cur),
+                } {
+                    best = Some(*rule);
+                }
             }
         }
-    }
+        best
+    };
 
     match best_match {
         Some(rule) => {
             let action = PolicyAction::from_u8(rule.action);
             let mut result = PolicyEvalResult {
-                action: rule.action,
+                action: action as u8,
                 matched_rule_id: rule.rule_id,
                 rate_limit: 0,
                 audit: if matches!(action, PolicyAction::AuditOnly | PolicyAction::RateLimit) {
@@ -369,12 +442,12 @@ pub fn evaluate_policy(src_pid: u32, dst_pid: u32, msg_type: u32) -> PolicyEvalR
                 }
                 PolicyAction::RateLimit => {
                     let limit = if rule.rate_limit > 0 {
-                        rule.rate_limit as u32 * 10 // rate_limit field is in 10msg/s units
+                        (rule.rate_limit as u32).saturating_mul(10)
                     } else {
                         DEFAULT_RATE_LIMIT
                     };
                     result.rate_limit = limit;
-                    if check_rate_limit(src_pid, dst_pid, limit) {
+                    if check_rate_limit_for_type(src_pid, dst_pid, msg_type, limit) {
                         RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
                         result.action = PolicyAction::Deny as u8;
                         DENIED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
@@ -387,23 +460,60 @@ pub fn evaluate_policy(src_pid: u32, dst_pid: u32, msg_type: u32) -> PolicyEvalR
             result
         }
         None => {
-            // No matching rule — apply default policy
+            // No matching rule — apply default policy across all PolicyAction variants.
             DEFAULT_APPLIED.fetch_add(1, Ordering::Relaxed);
             let default_action = PolicyAction::from_u8(DEFAULT_POLICY.load(Ordering::Acquire));
             match default_action {
                 PolicyAction::Allow => {
                     ALLOWED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
+                    PolicyEvalResult {
+                        action: PolicyAction::Allow as u8,
+                        matched_rule_id: 0,
+                        rate_limit: 0,
+                        audit: 0,
+                    }
                 }
                 PolicyAction::Deny => {
                     DENIED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
+                    PolicyEvalResult {
+                        action: PolicyAction::Deny as u8,
+                        matched_rule_id: 0,
+                        rate_limit: 0,
+                        audit: 0,
+                    }
                 }
-                _ => {}
-            }
-            PolicyEvalResult {
-                action: default_action as u8,
-                matched_rule_id: 0,
-                rate_limit: 0,
-                audit: 0,
+                PolicyAction::AuditOnly => {
+                    ALLOWED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
+                    AUDITED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
+                    PolicyEvalResult {
+                        action: PolicyAction::AuditOnly as u8,
+                        matched_rule_id: 0,
+                        rate_limit: 0,
+                        audit: 1,
+                    }
+                }
+                PolicyAction::RateLimit => {
+                    let limit = DEFAULT_RATE_LIMIT;
+                    if check_rate_limit_for_type(src_pid, dst_pid, msg_type, limit) {
+                        RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+                        DENIED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
+                        PolicyEvalResult {
+                            action: PolicyAction::Deny as u8,
+                            matched_rule_id: 0,
+                            rate_limit: limit,
+                            audit: 1,
+                        }
+                    } else {
+                        ALLOWED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
+                        AUDITED_BY_POLICY.fetch_add(1, Ordering::Relaxed);
+                        PolicyEvalResult {
+                            action: PolicyAction::RateLimit as u8,
+                            matched_rule_id: 0,
+                            rate_limit: limit,
+                            audit: 1,
+                        }
+                    }
+                }
             }
         }
     }
@@ -421,7 +531,7 @@ pub fn add_policy(
     bidirectional: bool,
     rate_limit: u8,
 ) -> u32 {
-    let rule_id = NEXT_RULE_ID.fetch_add(1, Ordering::AcqRel);
+    let rule_id = next_rule_id();
     let mut flags = 1u8; // bit 0 = active
     if bidirectional {
         flags |= 2; // bit 1 = bidirectional
@@ -439,39 +549,34 @@ pub fn add_policy(
     };
 
     let mut table = POLICY_TABLE.lock();
-    let count = POLICY_COUNT.load(Ordering::Acquire) as usize;
 
-    if count < MAX_POLICY_ENTRIES {
-        table[count] = rule;
-        POLICY_COUNT.fetch_add(1, Ordering::Release);
-        return rule_id;
-    }
-
-    // Find an inactive slot
-    for i in 0..MAX_POLICY_ENTRIES {
-        if table[i].flags & 1 == 0 {
-            table[i] = rule;
-            POLICY_COUNT.fetch_add(1, Ordering::Release);
+    // Find first inactive slot.
+    for slot in table.iter_mut() {
+        if slot.flags & 1 == 0 {
+            *slot = rule;
+            let active = table.iter().filter(|r| r.flags & 1 != 0).count() as u32;
+            POLICY_COUNT.store(active, Ordering::Release);
             return rule_id;
         }
     }
 
-    // Table full — find lowest priority rule to evict
-    let mut lowest_idx = 0usize;
-    let mut lowest_priority = 255u8;
-    for i in 0..MAX_POLICY_ENTRIES {
-        if table[i].priority < lowest_priority && table[i].priority < priority {
-            lowest_priority = table[i].priority;
-            lowest_idx = i;
+    // Table full — find lowest-priority rule strictly below `priority` to evict.
+    let mut lowest_idx = None;
+    let mut lowest_priority = priority;
+    for (i, slot) in table.iter().enumerate() {
+        if slot.priority < lowest_priority {
+            lowest_priority = slot.priority;
+            lowest_idx = Some(i);
         }
     }
 
-    if lowest_priority < priority {
-        table[lowest_idx] = rule;
+    if let Some(idx) = lowest_idx {
+        table[idx] = rule;
+        POLICY_COUNT.store(MAX_POLICY_ENTRIES as u32, Ordering::Release);
         return rule_id;
     }
 
-    // Cannot insert — all rules have higher or equal priority
+    // Cannot insert — all rules have higher or equal priority.
     0
 }
 
@@ -479,20 +584,19 @@ pub fn add_policy(
 ///
 /// Returns `true` if the rule was found and deactivated.
 pub fn remove_policy(rule_id: u32) -> bool {
+    if rule_id == 0 {
+        return false;
+    }
     let mut table = POLICY_TABLE.lock();
-    let count = POLICY_COUNT.load(Ordering::Acquire) as usize;
 
-    for i in 0..count.min(MAX_POLICY_ENTRIES) {
-        if table[i].rule_id == rule_id {
-            table[i].flags = 0; // Mark inactive
-                                // Shift remaining entries to keep the table compact
-            for j in i..(count - 1).min(MAX_POLICY_ENTRIES - 1) {
+    for i in 0..MAX_POLICY_ENTRIES {
+        if (table[i].flags & 1 != 0) && table[i].rule_id == rule_id {
+            for j in i..(MAX_POLICY_ENTRIES - 1) {
                 table[j] = table[j + 1];
             }
-            if count > 0 {
-                table[count.min(MAX_POLICY_ENTRIES) - 1] = PolicyRule::default();
-            }
-            POLICY_COUNT.fetch_sub(1, Ordering::Release);
+            table[MAX_POLICY_ENTRIES - 1] = PolicyRule::empty();
+            let active = table.iter().filter(|r| r.flags & 1 != 0).count() as u32;
+            POLICY_COUNT.store(active, Ordering::Release);
             return true;
         }
     }
@@ -503,12 +607,14 @@ pub fn remove_policy(rule_id: u32) -> bool {
 ///
 /// Returns a copy of the rule if found.
 pub fn lookup_policy(rule_id: u32) -> Option<PolicyRule> {
+    if rule_id == 0 {
+        return None;
+    }
     let table = POLICY_TABLE.lock();
-    let count = POLICY_COUNT.load(Ordering::Acquire) as usize;
 
-    for i in 0..count.min(MAX_POLICY_ENTRIES) {
-        if table[i].rule_id == rule_id && table[i].flags & 1 != 0 {
-            return Some(table[i]);
+    for rule in table.iter() {
+        if (rule.flags & 1 != 0) && rule.rule_id == rule_id {
+            return Some(*rule);
         }
     }
     None
@@ -555,11 +661,16 @@ pub fn get_policy_stats() -> PolicyStats {
 /// Returns the number of rules written.
 pub fn enumerate_policies(out: &mut [PolicyRule]) -> usize {
     let table = POLICY_TABLE.lock();
-    let count = POLICY_COUNT.load(Ordering::Acquire) as usize;
-    let written = count.min(out.len()).min(MAX_POLICY_ENTRIES);
+    let mut written = 0usize;
 
-    for i in 0..written {
-        out[i] = table[i];
+    for rule in table.iter() {
+        if written >= out.len() {
+            break;
+        }
+        if rule.flags & 1 != 0 {
+            out[written] = *rule;
+            written += 1;
+        }
     }
     written
 }
@@ -693,37 +804,45 @@ pub fn policy_init() {
     );
 }
 
-/// FIX-06: Returns `Some(rule_id)` only if an explicit PID-specific Deny rule
-/// (i.e. `src_pid == sender_pid`, NOT `WILDCARD_PID`) bans this sender.
+/// FIX-06: Returns `Some(rule_id)` only if the highest-priority explicit
+/// PID-specific rule (matching `src_pid` directly or via the bidirectional
+/// flag, excluding `WILDCARD_PID` rules) resolves to `PolicyAction::Deny`.
 pub fn explicit_pid_deny_rule(src_pid: u32, dst_pid: u32, msg_type: u32) -> Option<u32> {
     if src_pid == KERNEL_PID {
         return None;
     }
     let table = POLICY_TABLE.lock();
-    let count = POLICY_COUNT.load(Ordering::Acquire) as usize;
-    let mut best_prio: u8 = 0;
-    let mut found: Option<u32> = None;
+    let mut best: Option<PolicyRule> = None;
 
-    for i in 0..count.min(MAX_POLICY_ENTRIES) {
-        let r = &table[i];
+    for r in table.iter() {
         if (r.flags & 1) == 0 {
-            continue;
-        }
-        if r.src_pid != src_pid {
-            continue;
-        }
-        if r.dst_pid != WILDCARD_PID && r.dst_pid != dst_pid {
             continue;
         }
         if r.msg_type != WILDCARD_MSG_TYPE && r.msg_type != msg_type {
             continue;
         }
-        if r.action == PolicyAction::Deny as u8 && (found.is_none() || r.priority > best_prio) {
-            best_prio = r.priority;
-            found = Some(r.rule_id);
+        let fwd_explicit =
+            r.src_pid == src_pid && (r.dst_pid == WILDCARD_PID || r.dst_pid == dst_pid);
+        let rev_explicit = (r.flags & 2) != 0
+            && r.dst_pid == src_pid
+            && (r.src_pid == WILDCARD_PID || r.src_pid == dst_pid);
+        if !fwd_explicit && !rev_explicit {
+            continue;
+        }
+        if match best {
+            None => true,
+            Some(ref cur) => rule_outranks(r, cur),
+        } {
+            best = Some(*r);
         }
     }
-    found
+    best.and_then(|r| {
+        if PolicyAction::from_u8(r.action) == PolicyAction::Deny {
+            Some(r.rule_id)
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]

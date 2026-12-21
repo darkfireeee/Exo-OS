@@ -417,8 +417,15 @@ impl EventMonitor {
         }
         for i in 0..MAX_EVENT_FILTERS {
             if self.filters[i].id == 0 {
-                let id = self.filter_next_id;
-                self.filter_next_id = self.filter_next_id.wrapping_add(1);
+                let id = if self.filter_next_id == 0 {
+                    1
+                } else {
+                    self.filter_next_id
+                };
+                self.filter_next_id = id.wrapping_add(1);
+                if self.filter_next_id == 0 {
+                    self.filter_next_id = 1;
+                }
                 let mut new_filter = *filter;
                 new_filter.id = id;
                 self.filters[i] = new_filter;
@@ -430,6 +437,9 @@ impl EventMonitor {
     }
 
     fn remove_filter(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
         for i in 0..MAX_EVENT_FILTERS {
             if self.filters[i].id == id {
                 self.filters[i] = EventFilter::empty();
@@ -440,12 +450,24 @@ impl EventMonitor {
         false
     }
 
+    fn alloc_alert_id(&mut self) -> u32 {
+        let id = if self.alert_next_id == 0 {
+            1
+        } else {
+            self.alert_next_id
+        };
+        self.alert_next_id = id.wrapping_add(1);
+        if self.alert_next_id == 0 {
+            self.alert_next_id = 1;
+        }
+        id
+    }
+
     fn add_alert(&mut self, alert: &Alert) -> Option<u32> {
         // Find empty slot or overwrite oldest acknowledged
         for i in 0..MAX_ALERTS {
             if self.alerts[i].id == 0 {
-                let id = self.alert_next_id;
-                self.alert_next_id = self.alert_next_id.wrapping_add(1);
+                let id = self.alloc_alert_id();
                 let mut new_alert = *alert;
                 new_alert.id = id;
                 self.alerts[i] = new_alert;
@@ -454,26 +476,28 @@ impl EventMonitor {
             }
         }
         // Overwrite oldest acknowledged alert
-        let mut oldest_idx = 0usize;
+        let mut oldest_idx = None;
         let mut oldest_ts = u64::MAX;
         for i in 0..MAX_ALERTS {
-            if self.alerts[i].acknowledged && self.alerts[i].timestamp < oldest_ts {
+            if self.alerts[i].acknowledged && self.alerts[i].timestamp <= oldest_ts {
                 oldest_ts = self.alerts[i].timestamp;
-                oldest_idx = i;
+                oldest_idx = Some(i);
             }
         }
-        if oldest_ts != u64::MAX {
-            let id = self.alert_next_id;
-            self.alert_next_id = self.alert_next_id.wrapping_add(1);
+        if let Some(idx) = oldest_idx {
+            let id = self.alloc_alert_id();
             let mut new_alert = *alert;
             new_alert.id = id;
-            self.alerts[oldest_idx] = new_alert;
+            self.alerts[idx] = new_alert;
             return Some(id);
         }
         None
     }
 
     fn acknowledge_alert(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
         for i in 0..MAX_ALERTS {
             if self.alerts[i].id == id {
                 self.alerts[i].acknowledged = true;
@@ -484,6 +508,9 @@ impl EventMonitor {
     }
 
     fn get_alert(&self, id: u32) -> Option<Alert> {
+        if id == 0 {
+            return None;
+        }
         for i in 0..MAX_ALERTS {
             if self.alerts[i].id == id {
                 return Some(self.alerts[i]);
@@ -493,9 +520,10 @@ impl EventMonitor {
     }
 
     fn get_alerts_by_pid(&self, pid: u32, out: &mut [Alert], max: usize) -> usize {
+        let limit = max.min(out.len());
         let mut written = 0usize;
         for i in 0..MAX_ALERTS {
-            if written >= max {
+            if written >= limit {
                 break;
             }
             if self.alerts[i].id != 0 && self.alerts[i].pid == pid {
@@ -611,50 +639,54 @@ impl EventMonitor {
             }
         }
         if entry_idx == usize::MAX {
-            // Create new entry
+            // Find empty slot or evict the oldest window entry so rate tracking never goes blind.
             for i in 0..MAX_RATE_ENTRIES {
                 if !self.rates[i].active {
-                    self.rates[i] = RateEntry {
-                        pid: pid,
-                        syscall_count: 0,
-                        net_count: 0,
-                        fs_count: 0,
-                        anomaly_count: 0,
-                        window_start: tick,
-                        syscall_rate: 0,
-                        net_rate: 0,
-                        fs_rate: 0,
-                        anomaly_rate: 0,
-                        active: true,
-                    };
                     entry_idx = i;
                     break;
                 }
             }
-        }
-
-        if entry_idx == usize::MAX {
-            return RateResult {
-                exceeded: false,
-                rate: 0,
+            if entry_idx == usize::MAX {
+                let mut oldest_idx = 0usize;
+                let mut oldest_start = u64::MAX;
+                for i in 0..MAX_RATE_ENTRIES {
+                    if self.rates[i].window_start <= oldest_start {
+                        oldest_start = self.rates[i].window_start;
+                        oldest_idx = i;
+                    }
+                }
+                entry_idx = oldest_idx;
+            }
+            self.rates[entry_idx] = RateEntry {
+                pid,
+                syscall_count: 0,
+                net_count: 0,
+                fs_count: 0,
+                anomaly_count: 0,
+                window_start: tick,
+                syscall_rate: 0,
+                net_rate: 0,
+                fs_rate: 0,
+                anomaly_rate: 0,
+                active: true,
             };
         }
 
         let entry = &mut self.rates[entry_idx];
 
-        // Check if we need to roll the window
-        let elapsed = tick.saturating_sub(entry.window_start);
-        if elapsed >= RATE_WINDOW_TICKS {
-            // Compute rates from counts
-            let window_factor = if elapsed > 0 {
-                RATE_WINDOW_TICKS as u32 * 1000 / (elapsed as u32)
-            } else {
-                1000
+        // Check if we need to roll the window (overflow-safe u64 math; no `elapsed as u32` div-by-zero).
+        let elapsed_before_roll = tick.saturating_sub(entry.window_start);
+        if elapsed_before_roll >= RATE_WINDOW_TICKS {
+            let scale_rate = |cnt: u32| -> u32 {
+                let scaled = (cnt as u128)
+                    .saturating_mul(RATE_WINDOW_TICKS as u128)
+                    / (elapsed_before_roll as u128);
+                scaled.min(u32::MAX as u128) as u32
             };
-            entry.syscall_rate = entry.syscall_count.saturating_mul(window_factor) / 1000;
-            entry.net_rate = entry.net_count.saturating_mul(window_factor) / 1000;
-            entry.fs_rate = entry.fs_count.saturating_mul(window_factor) / 1000;
-            entry.anomaly_rate = entry.anomaly_count.saturating_mul(window_factor) / 1000;
+            entry.syscall_rate = scale_rate(entry.syscall_count);
+            entry.net_rate = scale_rate(entry.net_count);
+            entry.fs_rate = scale_rate(entry.fs_count);
+            entry.anomaly_rate = scale_rate(entry.anomaly_count);
 
             // Reset window
             entry.syscall_count = 0;
@@ -667,53 +699,37 @@ impl EventMonitor {
         // Increment the relevant counter
         match event_type {
             EventType::Syscall | EventType::Signal => {
-                entry.syscall_count += 1;
+                entry.syscall_count = entry.syscall_count.saturating_add(1);
             }
             EventType::Network => {
-                entry.net_count += 1;
+                entry.net_count = entry.net_count.saturating_add(1);
             }
             EventType::Filesystem => {
-                entry.fs_count += 1;
+                entry.fs_count = entry.fs_count.saturating_add(1);
             }
             _ => {
-                entry.anomaly_count += 1;
+                entry.anomaly_count = entry.anomaly_count.saturating_add(1);
             }
         }
 
+        // Recompute elapsed AFTER any window roll so fresh windows are not divided by stale elapsed.
+        let elapsed = tick.saturating_sub(entry.window_start);
+        let estimate_rate = |cnt: u32| -> u32 {
+            if elapsed > 0 {
+                let est = (cnt as u128).saturating_mul(RATE_WINDOW_TICKS as u128) / (elapsed as u128);
+                est.min(u32::MAX as u128) as u32
+            } else {
+                cnt
+            }
+        };
+
         let (current_rate, limit) = match event_type {
             EventType::Syscall | EventType::Signal => {
-                // Estimate instantaneous rate
-                let est = if elapsed > 0 {
-                    entry.syscall_count as u32 * (RATE_WINDOW_TICKS as u32) / (elapsed as u32)
-                } else {
-                    entry.syscall_count as u32
-                };
-                (est, sysc_limit)
+                (estimate_rate(entry.syscall_count), sysc_limit)
             }
-            EventType::Network => {
-                let est = if elapsed > 0 {
-                    entry.net_count as u32 * (RATE_WINDOW_TICKS as u32) / (elapsed as u32)
-                } else {
-                    entry.net_count as u32
-                };
-                (est, net_limit)
-            }
-            EventType::Filesystem => {
-                let est = if elapsed > 0 {
-                    entry.fs_count as u32 * (RATE_WINDOW_TICKS as u32) / (elapsed as u32)
-                } else {
-                    entry.fs_count as u32
-                };
-                (est, fs_limit)
-            }
-            _ => {
-                let est = if elapsed > 0 {
-                    entry.anomaly_count as u32 * (RATE_WINDOW_TICKS as u32) / (elapsed as u32)
-                } else {
-                    entry.anomaly_count as u32
-                };
-                (est, anom_limit)
-            }
+            EventType::Network => (estimate_rate(entry.net_count), net_limit),
+            EventType::Filesystem => (estimate_rate(entry.fs_count), fs_limit),
+            _ => (estimate_rate(entry.anomaly_count), anom_limit),
         };
 
         RateResult {
@@ -770,14 +786,20 @@ impl EventMonitor {
                 update_risk_profile(event.pid, rate_result.rate, 0, 0, 0, tick);
             }
             FilterAction::Alert => {
-                self.generate_alert(
+                let (alert_type, desc): (u8, &[u8]) = if rate_result.exceeded {
+                    (0, b"rate_threshold_exceeded")
+                } else {
+                    (1, b"filter_alert_triggered")
+                };
+                let alert_id = self.generate_alert(
                     event.pid,
                     event.severity,
                     ThreatCategory::Anomaly,
-                    if rate_result.exceeded { 1 } else { 0 },
-                    b"rate_threshold_exceeded",
+                    alert_type,
+                    desc,
                     tick,
                 );
+                result.alert_id = alert_id.unwrap_or(0);
                 update_risk_profile(
                     event.pid,
                     rate_result.rate,
@@ -973,8 +995,19 @@ pub fn reset_violation_escalation(pid: u32) {
 
 /// Initialize the real-time monitoring subsystem.
 pub fn realtime_init() {
-    let mut monitor = EVENT_MONITOR.lock();
-    monitor.init();
+    {
+        let mut monitor = EVENT_MONITOR.lock();
+        monitor.init();
+    }
+    {
+        let mut counters = VIOLATION_COUNTERS.lock();
+        counters.fill(ViolationCounter::empty());
+    }
+    STATS_EVENTS_PROCESSED.store(0, Ordering::Release);
+    STATS_EVENTS_FILTERED.store(0, Ordering::Release);
+    STATS_RATE_EXCEEDED.store(0, Ordering::Release);
+    STATS_ALERTS_GENERATED.store(0, Ordering::Release);
+    STATS_PROCESSES_CONTAINED.store(0, Ordering::Release);
     STATS_REALTIME_INIT.store(true, Ordering::Release);
 }
 

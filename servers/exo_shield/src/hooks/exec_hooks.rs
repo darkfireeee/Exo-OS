@@ -55,6 +55,7 @@ fn fnv1a_hash(data: &[u8]) -> u64 {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -89,7 +90,8 @@ impl ExecAction {
             1 => Self::Deny,
             2 => Self::Monitor,
             3 => Self::Kill,
-            _ => Self::Allow,
+            // Unknown wire action fails closed.
+            _ => Self::Deny,
         }
     }
 }
@@ -248,14 +250,11 @@ static CHAIN_ANOMALIES: AtomicU64 = AtomicU64::new(0);
 /// Check whether a path hash is on the blacklist.
 fn is_blacklisted(path_hash: u64) -> bool {
     let bl = BLACKLIST.lock();
-    let count = BLACKLIST_COUNT.load(Ordering::Acquire) as usize;
-    for i in 0..count.min(MAX_BLACKLIST_ENTRIES) {
-        if bl[i].path_hash.load(Ordering::Acquire) == path_hash {
-            let flags = bl[i].flags.load(Ordering::Acquire);
-            // flags bit 0 = active
-            if flags & 1 != 0 {
-                return true;
-            }
+    for entry in bl.iter() {
+        if entry.flags.load(Ordering::Acquire) & 1 != 0
+            && entry.path_hash.load(Ordering::Acquire) == path_hash
+        {
+            return true;
         }
     }
     false
@@ -318,18 +317,29 @@ fn bump_exec_freq(pid: u32) -> u32 {
     1
 }
 
-/// Compute the exec chain depth for a given PID.
+/// Compute the exec chain depth for a given PID, walking newest links first
+/// with a cycle guard against PID reuse.
 fn compute_chain_depth(pid: u32) -> u32 {
+    if pid <= 1 {
+        return 0;
+    }
     let table = EXEC_CHAIN_TABLE.lock();
-    let count = EXEC_CHAIN_IDX.load(Ordering::Acquire) as usize;
+    let head = EXEC_CHAIN_IDX.load(Ordering::Acquire) as usize;
+    let total = head.min(MAX_CHAIN_ENTRIES);
     let mut current_pid = pid;
     let mut depth = 0u32;
+    let mut visited = [0u32; MAX_CHAIN_DEPTH as usize];
 
-    // Walk the chain backwards: child→parent
-    for _ in 0..MAX_CHAIN_DEPTH {
+    // Walk the chain backwards: child→parent (newest matching entry first).
+    for step in 0..MAX_CHAIN_DEPTH as usize {
+        if visited[..step].contains(&current_pid) {
+            break;
+        }
+        visited[step] = current_pid;
         let mut found = false;
-        for i in 0..count.min(MAX_CHAIN_ENTRIES) {
-            if table[i].child_pid == current_pid {
+        for offset in 0..total {
+            let i = (head + MAX_CHAIN_ENTRIES - 1 - offset) % MAX_CHAIN_ENTRIES;
+            if table[i].child_pid == current_pid && table[i].timestamp != 0 {
                 depth = depth.saturating_add(1);
                 current_pid = table[i].parent_pid;
                 if current_pid == 0 || current_pid == 1 {
@@ -353,11 +363,11 @@ fn compute_chain_depth(pid: u32) -> u32 {
 /// Checks:
 /// 1. Path hash against the blacklist → `Deny` or `Kill`
 /// 2. Exec frequency for the calling PID → `Deny` if rate exceeded
-/// 3. Exec chain depth → `Monitor` if depth exceeds threshold
+/// 3. Exec chain depth (incorporating `ppid` before post-exec insertion) → `Monitor` if depth exceeds threshold
 /// 4. Default → `Allow`
 ///
 /// Returns the action the kernel should take.
-pub fn pre_exec_validate(pid: u32, _ppid: u32, path: &[u8], uid: u32, flags: u8) -> ExecAction {
+pub fn pre_exec_validate(pid: u32, ppid: u32, path: &[u8], uid: u32, flags: u8) -> ExecAction {
     let path_hash = fnv1a_hash(path);
     TOTAL_EXECS.fetch_add(1, Ordering::Relaxed);
 
@@ -379,8 +389,13 @@ pub fn pre_exec_validate(pid: u32, _ppid: u32, path: &[u8], uid: u32, flags: u8)
         return ExecAction::Deny;
     }
 
-    // 3. Chain depth check
-    let depth = compute_chain_depth(pid);
+    // 3. Chain depth check: walk from `ppid` (+1 for the pending exec) since
+    //    `post_exec_monitor` has not recorded `(pid -> ppid)` yet.
+    let depth = if ppid > 1 {
+        compute_chain_depth(ppid).saturating_add(1)
+    } else {
+        compute_chain_depth(pid)
+    };
     if depth >= MAX_CHAIN_DEPTH {
         CHAIN_ANOMALIES.fetch_add(1, Ordering::Relaxed);
         return ExecAction::Monitor;
@@ -477,47 +492,52 @@ pub fn record_exec_event(event: ExecEvent) {
     events[idx] = event;
 }
 
-/// Adds a path to the exec blacklist.
-///
-/// The path is stored as an FNV-1a hash so the blacklist itself does not
-/// reveal path strings.
-///
-/// Returns `true` if the entry was successfully added.
+/// Adds a path to the exec blacklist, reusing deactivated slots so repeated
+/// add/remove operations never leak capacity.
 pub fn add_blacklist_path(path: &[u8]) -> bool {
     let hash = fnv1a_hash(path);
     let bl = BLACKLIST.lock();
-    let count = BLACKLIST_COUNT.load(Ordering::Acquire) as usize;
 
-    // Check for duplicate
-    for i in 0..count.min(MAX_BLACKLIST_ENTRIES) {
-        if bl[i].path_hash.load(Ordering::Acquire) == hash {
-            // Already present — just ensure active flag is set
-            bl[i].flags.store(1, Ordering::Release);
+    let mut free_slot: Option<usize> = None;
+    for (i, entry) in bl.iter().enumerate() {
+        let active = entry.flags.load(Ordering::Acquire) & 1 != 0;
+        if active && entry.path_hash.load(Ordering::Acquire) == hash {
             return true;
+        }
+        if !active && free_slot.is_none() {
+            free_slot = Some(i);
         }
     }
 
-    // Add new entry
-    if count < MAX_BLACKLIST_ENTRIES {
-        bl[count].path_hash.store(hash, Ordering::Release);
-        bl[count].flags.store(1, Ordering::Release);
-        BLACKLIST_COUNT.fetch_add(1, Ordering::Release);
+    if let Some(idx) = free_slot {
+        bl[idx].path_hash.store(hash, Ordering::Release);
+        bl[idx].flags.store(1, Ordering::Release);
+        let active = bl
+            .iter()
+            .filter(|e| e.flags.load(Ordering::Acquire) & 1 != 0)
+            .count() as u32;
+        BLACKLIST_COUNT.store(active, Ordering::Release);
         return true;
     }
     false
 }
 
-/// Removes a path from the exec blacklist.
-///
-/// Returns `true` if the entry was found and deactivated.
+/// Removes a path from the exec blacklist and frees its slot for reuse.
 pub fn remove_blacklist_path(path: &[u8]) -> bool {
     let hash = fnv1a_hash(path);
     let bl = BLACKLIST.lock();
-    let count = BLACKLIST_COUNT.load(Ordering::Acquire) as usize;
 
-    for i in 0..count.min(MAX_BLACKLIST_ENTRIES) {
-        if bl[i].path_hash.load(Ordering::Acquire) == hash {
-            bl[i].flags.store(0, Ordering::Release);
+    for entry in bl.iter() {
+        if entry.flags.load(Ordering::Acquire) & 1 != 0
+            && entry.path_hash.load(Ordering::Acquire) == hash
+        {
+            entry.flags.store(0, Ordering::Release);
+            entry.path_hash.store(0, Ordering::Release);
+            let active = bl
+                .iter()
+                .filter(|e| e.flags.load(Ordering::Acquire) & 1 != 0)
+                .count() as u32;
+            BLACKLIST_COUNT.store(active, Ordering::Release);
             return true;
         }
     }
@@ -525,22 +545,30 @@ pub fn remove_blacklist_path(path: &[u8]) -> bool {
 }
 
 /// Returns the chain of exec entries for a given PID, walking from
-/// child back to the root. Fills the provided buffer and returns the
-/// number of entries written.
+/// child back to the root with cycle protection.
 pub fn get_exec_chain_for_pid(pid: u32, out: &mut [ExecChainEntry]) -> usize {
+    if pid <= 1 || out.is_empty() {
+        return 0;
+    }
     let table = EXEC_CHAIN_TABLE.lock();
-    let count = EXEC_CHAIN_IDX.load(Ordering::Acquire) as usize;
+    let head = EXEC_CHAIN_IDX.load(Ordering::Acquire) as usize;
+    let total = head.min(MAX_CHAIN_ENTRIES);
     let mut current_pid = pid;
     let mut written = 0usize;
+    let max_steps = out.len().min(MAX_CHAIN_DEPTH as usize);
+    let mut visited = [0u32; MAX_CHAIN_DEPTH as usize];
 
-    for _ in 0..out.len().min(MAX_CHAIN_DEPTH as usize) {
+    for step in 0..max_steps {
+        if visited[..step].contains(&current_pid) {
+            break;
+        }
+        visited[step] = current_pid;
         let mut found = false;
-        for i in 0..count.min(MAX_CHAIN_ENTRIES) {
-            if table[i].child_pid == current_pid {
-                if written < out.len() {
-                    out[written] = table[i];
-                    written += 1;
-                }
+        for offset in 0..total {
+            let i = (head + MAX_CHAIN_ENTRIES - 1 - offset) % MAX_CHAIN_ENTRIES;
+            if table[i].child_pid == current_pid && table[i].timestamp != 0 {
+                out[written] = table[i];
+                written += 1;
                 current_pid = table[i].parent_pid;
                 if current_pid == 0 || current_pid == 1 {
                     return written;
@@ -619,8 +647,32 @@ pub fn query_exec_events_for_pid(pid: u32, out: &mut [ExecEvent]) -> usize {
     written
 }
 
-/// Resets the exec hook subsystem. Used during exo_shield initialization.
+/// Resets the exec hook subsystem and clears all retained tables.
 pub fn exec_hooks_init() {
+    {
+        let mut events = EXEC_EVENTS.lock();
+        events.fill(ExecEvent::default());
+    }
+    {
+        let mut chains = EXEC_CHAIN_TABLE.lock();
+        chains.fill(ExecChainEntry::empty());
+    }
+    {
+        let bl = BLACKLIST.lock();
+        for entry in bl.iter() {
+            entry.path_hash.store(0, Ordering::Release);
+            entry.flags.store(0, Ordering::Release);
+        }
+    }
+    {
+        let freq = EXEC_FREQ_TABLE.lock();
+        for entry in freq.iter() {
+            entry.pid.store(0, Ordering::Release);
+            entry.count.store(0, Ordering::Release);
+            entry.window_start.store(0, Ordering::Release);
+        }
+    }
+
     EXEC_EVENT_IDX.store(0, Ordering::Release);
     EXEC_CHAIN_IDX.store(0, Ordering::Release);
     BLACKLIST_COUNT.store(0, Ordering::Release);
@@ -628,13 +680,4 @@ pub fn exec_hooks_init() {
     DENIED_EXECS.store(0, Ordering::Release);
     RATE_LIMITED.store(0, Ordering::Release);
     CHAIN_ANOMALIES.store(0, Ordering::Release);
-
-    {
-        let mut freq = EXEC_FREQ_TABLE.lock();
-        for entry in freq.iter_mut() {
-            entry.pid.store(0, Ordering::Release);
-            entry.count.store(0, Ordering::Release);
-            entry.window_start.store(0, Ordering::Release);
-        }
-    }
 }

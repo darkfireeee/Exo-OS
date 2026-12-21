@@ -89,7 +89,8 @@ fn sigmoid_approx(x: i32) -> i32 {
 /// Tanh approximation using sigmoid: tanh(x) = 2σ(2x) - 1.
 fn tanh_approx(x: i32) -> i32 {
     const FP_ONE: i32 = 1 << 16;
-    let sig = sigmoid_approx(2 * x);
+    let doubled = (x as i64 * 2).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let sig = sigmoid_approx(doubled);
     // 2*sig - 1 in Q16.16
     let result = 2 * sig as i64 - FP_ONE as i64;
     result.clamp(-FP_ONE as i64, FP_ONE as i64) as i32
@@ -205,7 +206,7 @@ impl ModelWeights {
                 let iv = input.get(i) as i64;
                 let w = self.weights.get(i, j) as i64;
                 // Q16.16 × Q16.16 = Q32.32; shift back by 16.
-                sum += (iv * w) >> 16;
+                sum = sum.saturating_add((iv * w) >> 16);
             }
             // Clamp to i32 before applying activation.
             let clamped = sum.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
@@ -276,6 +277,17 @@ pub struct InferenceResult {
 }
 
 impl InferenceResult {
+    /// Zero-initialised inference result.
+    pub const fn zero() -> Self {
+        Self {
+            raw_output: [0i32; OUTPUT_SIZE],
+            max_index: 0,
+            max_value: 0,
+            anomaly_prob: 0,
+            model_version: 0,
+        }
+    }
+
     /// Build an inference result from raw model output.
     pub fn from_output(raw_output: &[i32; OUTPUT_SIZE], model_version: u32) -> Self {
         let mut max_idx: u8 = 0;

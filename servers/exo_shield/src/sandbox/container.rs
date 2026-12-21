@@ -156,7 +156,7 @@ impl ContainerProfile {
             net_ns_len: net_namespace.len() as u16,
             syscall_filter,
             fs_config: FsRestrictionConfig::new(
-                super::fs_restriction::FsPolicy::WhitelistFirst,
+                super::fs_restriction::FsPolicy::Strict,
                 super::fs_restriction::AccessMode::new(super::fs_restriction::AccessMode::NONE),
             ),
             net_config: NetIsolationConfig::new_deny_all(),
@@ -177,7 +177,7 @@ impl ContainerProfile {
             net_ns_len: 0,
             syscall_filter: SyscallBitmap::deny_all(),
             fs_config: FsRestrictionConfig::new(
-                super::fs_restriction::FsPolicy::WhitelistFirst,
+                super::fs_restriction::FsPolicy::Strict,
                 super::fs_restriction::AccessMode::new(super::fs_restriction::AccessMode::NONE),
             ),
             net_config: NetIsolationConfig::new_deny_all(),
@@ -236,13 +236,32 @@ impl ContainerProfile {
     fn reset_slot(&mut self) {
         self.id = ContainerId::invalid();
         self.pid = 0;
+        self.fs_root.fill(0);
         self.fs_root_len = 0;
+        self.net_namespace.fill(0);
         self.net_ns_len = 0;
         self.syscall_filter = SyscallBitmap::deny_all();
+        self.fs_config = FsRestrictionConfig::new(
+            super::fs_restriction::FsPolicy::Strict,
+            super::fs_restriction::AccessMode::new(super::fs_restriction::AccessMode::NONE),
+        );
+        self.net_config = NetIsolationConfig::new_deny_all();
         self.state
             .store(ContainerState::Destroyed.as_u8(), Ordering::Release);
         self.violation_count.store(0, Ordering::Release);
         self.active = false;
+    }
+
+    /// Force-tighten this container into a deny-all quarantine posture.
+    fn enforce_deny_all(&mut self) {
+        self.syscall_filter = SyscallBitmap::deny_all();
+        self.fs_config = FsRestrictionConfig::new(
+            super::fs_restriction::FsPolicy::Strict,
+            super::fs_restriction::AccessMode::new(super::fs_restriction::AccessMode::NONE),
+        );
+        self.net_config = NetIsolationConfig::new_deny_all();
+        self.state
+            .store(ContainerState::Running.as_u8(), Ordering::Release);
     }
 
     /// Check whether a syscall is allowed for this container.
@@ -382,6 +401,12 @@ impl ContainerManager {
         net_namespace: &[u8],
         syscall_filter: SyscallBitmap,
     ) -> ContainerId {
+        // Reject duplicate active container for the same PID.
+        for c in &self.containers {
+            if c.is_active() && c.pid() == pid {
+                return ContainerId::invalid();
+            }
+        }
         // Find a free slot.
         let slot = {
             let mut found: Option<usize> = None;
@@ -398,7 +423,20 @@ impl ContainerManager {
             None => return ContainerId::invalid(),
         };
 
-        let id = ContainerId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
+        // Allocate a non-invalid ID (never u32::MAX or 0).
+        let raw_id = loop {
+            let cur = self.next_id.load(Ordering::Acquire);
+            let id = if cur == 0 || cur == u32::MAX { 1 } else { cur };
+            let next = if id >= u32::MAX - 1 { 1 } else { id + 1 };
+            if self
+                .next_id
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break id;
+            }
+        };
+        let id = ContainerId::new(raw_id);
         let profile = match ContainerProfile::new(id, pid, fs_root, net_namespace, syscall_filter) {
             Some(p) => p,
             None => return ContainerId::invalid(),
@@ -486,6 +524,16 @@ impl ContainerManager {
         None
     }
 
+    /// Get a mutable reference to a container by primary PID.
+    pub fn get_by_pid_mut(&mut self, pid: u32) -> Option<&mut ContainerProfile> {
+        for c in &mut self.containers {
+            if c.is_active() && c.pid() == pid {
+                return Some(c);
+            }
+        }
+        None
+    }
+
     /// Count active containers.
     pub fn active_count(&self) -> u32 {
         let mut count = 0u32;
@@ -558,26 +606,109 @@ impl ContainerManager {
     }
 }
 
+/// Capacity of the non-evictable quarantine PID set so container-slot LRU
+/// turnover can NEVER silently release a previously quarantined process.
+pub const MAX_QUARANTINED_PIDS: usize = 512;
+
+struct QuarantinePidSet {
+    pids: [u32; MAX_QUARANTINED_PIDS],
+    overflowed: bool,
+}
+
+impl QuarantinePidSet {
+    const fn new() -> Self {
+        Self {
+            pids: [0u32; MAX_QUARANTINED_PIDS],
+            overflowed: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pids.fill(0);
+        self.overflowed = false;
+    }
+
+    fn contains(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        for &p in &self.pids {
+            if p == pid {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let mut free_slot = None;
+        for (i, &p) in self.pids.iter().enumerate() {
+            if p == pid {
+                return true;
+            }
+            if p == 0 && free_slot.is_none() {
+                free_slot = Some(i);
+            }
+        }
+        if let Some(idx) = free_slot {
+            self.pids[idx] = pid;
+            true
+        } else {
+            self.overflowed = true;
+            false
+        }
+    }
+
+    fn remove(&mut self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        for p in &mut self.pids {
+            if *p == pid {
+                *p = 0;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 static GLOBAL_CONTAINER_MANAGER: Mutex<ContainerManager> = Mutex::new(ContainerManager::new());
+static QUARANTINED_PIDS: Mutex<QuarantinePidSet> = Mutex::new(QuarantinePidSet::new());
 
 /// Reset the global container manager used by exo_shield containment commands.
 pub fn container_manager_init() {
     let mut manager = GLOBAL_CONTAINER_MANAGER.lock();
     manager.reset();
+    drop(manager);
+    QUARANTINED_PIDS.lock().reset();
 }
 
 /// Apply a deny-by-default quarantine profile to a PID.
+///
+/// Even when the 64-slot `ContainerManager` experiences LRU turnover, the PID
+/// stays recorded in `QUARANTINED_PIDS` and fails closed on every check until
+/// explicitly released.
 pub fn quarantine_pid(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
 
+    let mut qset = QUARANTINED_PIDS.lock();
+    let recorded = qset.insert(pid);
+    drop(qset);
+    if !recorded {
+        return false;
+    }
+
     let mut manager = GLOBAL_CONTAINER_MANAGER.lock();
-    if let Some(profile) = manager.get_by_pid(pid) {
-        return matches!(
-            profile.state(),
-            ContainerState::Created | ContainerState::Running | ContainerState::Paused
-        );
+    if let Some(profile) = manager.get_by_pid_mut(pid) {
+        // Tighten any existing permissive or stopped container immediately.
+        profile.enforce_deny_all();
+        return true;
     }
 
     let mut id = manager.create(
@@ -594,36 +725,68 @@ pub fn quarantine_pid(pid: u32) -> bool {
             SyscallBitmap::deny_all(),
         );
     }
-    id.is_valid() && manager.start(id)
+    if id.is_valid() {
+        let _ = manager.start(id);
+    }
+    true
 }
 
 /// Release the quarantine profile associated with a PID.
 pub fn release_quarantine(pid: u32) -> bool {
-    let mut manager = GLOBAL_CONTAINER_MANAGER.lock();
-    let Some(id) = manager.get_by_pid(pid).map(|profile| profile.id()) else {
+    if pid == 0 {
         return false;
+    }
+    let was_in_set = QUARANTINED_PIDS.lock().remove(pid);
+    let mut manager = GLOBAL_CONTAINER_MANAGER.lock();
+    let was_in_mgr = if let Some(id) = manager.get_by_pid(pid).map(|profile| profile.id()) {
+        let _ = manager.stop(id);
+        manager.destroy(id)
+    } else {
+        false
     };
-
-    let _ = manager.stop(id);
-    manager.destroy(id)
+    was_in_set || was_in_mgr
 }
 
 /// Check whether a PID currently has an active quarantine profile.
 pub fn is_pid_quarantined(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if QUARANTINED_PIDS.lock().contains(pid) {
+        return true;
+    }
     let manager = GLOBAL_CONTAINER_MANAGER.lock();
     manager
         .get_by_pid(pid)
-        .map(|profile| profile.state() != ContainerState::Destroyed)
+        .map(|profile| {
+            matches!(
+                profile.state(),
+                ContainerState::Created | ContainerState::Running | ContainerState::Paused
+            )
+        })
         .unwrap_or(false)
 }
 
 /// Check a syscall against the PID's quarantine profile, if one exists.
+///
+/// Quarantined PIDs fail closed (`false`) even if their container profile slot
+/// was recycled under heavy quarantine load.
 pub fn quarantine_allows_syscall(pid: u32, nr: u16) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let in_qset = QUARANTINED_PIDS.lock().contains(pid);
     let manager = GLOBAL_CONTAINER_MANAGER.lock();
-    manager
-        .get_by_pid(pid)
-        .map(|profile| profile.check_syscall(nr))
-        .unwrap_or(true)
+    if let Some(profile) = manager.get_by_pid(pid) {
+        if matches!(
+            profile.state(),
+            ContainerState::Created | ContainerState::Running | ContainerState::Paused
+        ) {
+            return profile.check_syscall(nr);
+        }
+        return !in_qset;
+    }
+    !in_qset
 }
 
 // ---------------------------------------------------------------------------

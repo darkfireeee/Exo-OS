@@ -44,20 +44,23 @@ impl ModelVersion {
         self.checksum
     }
 
-    /// Compute a simple XOR checksum over the model weights and biases.
+    /// Compute a simple XOR checksum over the model weights, biases, activation, and version.
     pub fn compute_checksum(model: &ModelWeights) -> u64 {
         let mut hash: u64 = 0x5175_696C_6C00_0000; // magic seed
         let weights = model.weight_matrix().as_flat();
         for chunk in weights.chunks(2) {
-            let lo = chunk[0] as u64;
-            let hi = if chunk.len() > 1 { chunk[1] as u64 } else { 0 };
+            // Zero-extend i32 via u32 so negative weights never sign-extend
+            // into the upper 32 bits and clobber chunk[1].
+            let lo = (chunk[0] as u32) as u64;
+            let hi = if chunk.len() > 1 { (chunk[1] as u32) as u64 } else { 0 };
             hash ^= lo | (hi << 32);
             hash = hash.wrapping_mul(0x5175_696C_6C00_0001);
         }
         for &b in model.bias() {
-            hash ^= b as u64;
+            hash ^= (b as u32) as u64;
             hash = hash.wrapping_mul(0x5175_696C_6C00_0002);
         }
+        hash ^= (model.activation() as u64) << 32;
         hash ^= model.version() as u64;
         hash
     }
@@ -267,12 +270,8 @@ impl ModelUpdateManager {
             return UpdateStatus::VersionRegression;
         }
 
-        // 3. Take a rollback snapshot of the current model.
-        self.take_snapshot();
-
-        // 4. Apply the new weights.
+        // 3. Stage the new weights in a temporary model.
         let mut new_model = ModelWeights::zero();
-        // Copy weights into the model.
         let flat = new_model.weight_matrix_mut().as_flat_mut();
         let mut i = 0;
         while i < FEATURE_COUNT * OUTPUT_SIZE {
@@ -283,15 +282,14 @@ impl ModelUpdateManager {
         new_model.set_activation(update.activation());
         new_model.set_version(update.target_version());
 
-        // 5. Verify checksum.
+        // 4. Verify checksum BEFORE touching rollback history.
         let computed = ModelVersion::compute_checksum(&new_model);
         if computed != update.claimed_checksum() {
-            // Rollback automatically.
-            self.rollback_inner();
             return UpdateStatus::VerificationFailed;
         }
 
-        // 6. Commit.
+        // 5. Snapshot current model and commit.
+        self.take_snapshot();
         self.current = new_model;
         self.current_version = ModelVersion::new(update.target_version(), computed);
         self.total_updates.fetch_add(1, Ordering::Relaxed);
@@ -314,24 +312,22 @@ impl ModelUpdateManager {
     }
 
     fn rollback_inner(&mut self) -> UpdateStatus {
-        // Find the most recent valid snapshot.
-        for k in 0..self.snapshot_count.min(MAX_ROLLBACK_SNAPSHOTS as u32) {
-            // Walk backwards from the current index.
-            let idx = if self.snapshot_idx >= k + 1 {
-                (self.snapshot_idx - k - 1) as usize
-            } else {
-                (MAX_ROLLBACK_SNAPSHOTS + self.snapshot_idx as usize - k as usize - 1)
-                    % MAX_ROLLBACK_SNAPSHOTS
-            };
-            let snap = &self.snapshots[idx % MAX_ROLLBACK_SNAPSHOTS];
-            if snap.valid {
-                self.current = snap.model;
-                self.current_version = snap.version;
-                self.total_rollbacks.fetch_add(1, Ordering::Relaxed);
-                return UpdateStatus::RollbackOk;
-            }
+        if self.snapshot_count == 0 {
+            return UpdateStatus::NoRollbackAvailable;
         }
-        UpdateStatus::NoRollbackAvailable
+        // Pop the most recent snapshot so consecutive rollbacks walk back
+        // through history instead of looping on the same entry.
+        self.snapshot_idx = self.snapshot_idx.wrapping_sub(1);
+        let idx = (self.snapshot_idx as usize) % MAX_ROLLBACK_SNAPSHOTS;
+        if !self.snapshots[idx].valid {
+            return UpdateStatus::NoRollbackAvailable;
+        }
+        self.current = self.snapshots[idx].model;
+        self.current_version = self.snapshots[idx].version;
+        self.snapshots[idx].valid = false;
+        self.snapshot_count -= 1;
+        self.total_rollbacks.fetch_add(1, Ordering::Relaxed);
+        UpdateStatus::RollbackOk
     }
 
     /// Take a snapshot of the current model state.
@@ -342,7 +338,7 @@ impl ModelUpdateManager {
             version: self.current_version,
             valid: true,
         };
-        self.snapshot_idx += 1;
+        self.snapshot_idx = self.snapshot_idx.wrapping_add(1);
         if self.snapshot_count < MAX_ROLLBACK_SNAPSHOTS as u32 {
             self.snapshot_count += 1;
         }

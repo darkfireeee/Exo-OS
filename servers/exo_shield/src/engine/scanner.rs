@@ -192,16 +192,28 @@ impl SignatureDatabase {
         }
         for i in 0..MAX_SIGNATURES {
             if self.entries[i].id == 0 {
-                let id = self.next_id;
-                self.next_id = self.next_id.wrapping_add(1);
+                let id = if self.next_id == 0 { 1 } else { self.next_id };
+                self.next_id = id.wrapping_add(1);
+                if self.next_id == 0 {
+                    self.next_id = 1;
+                }
                 let mut new_entry = *entry;
                 new_entry.id = id;
                 self.entries[i] = new_entry;
                 self.count += 1;
+                STATS_SIG_DB_SIZE.store(self.count, Ordering::Release);
                 return Some(id);
             }
         }
         None
+    }
+
+    fn clear(&mut self) {
+        for i in 0..MAX_SIGNATURES {
+            self.entries[i] = SignatureEntry::empty();
+        }
+        self.count = 0;
+        self.next_id = 1;
     }
 
     fn find_by_id(&self, id: u32) -> Option<SignatureEntry> {
@@ -256,30 +268,51 @@ impl ScanQueue {
     }
 
     fn enqueue(&mut self, pid: u32, scan_type: u8, priority: u8, tick: u64) -> Option<u32> {
-        if self.count as usize >= SCAN_QUEUE_MAX {
-            // Try to reclaim completed entries
-            self.reclaim_completed();
-            if self.count as usize >= SCAN_QUEUE_MAX {
-                return None;
+        // Scan for a genuinely free slot (reclaiming completed entries first if needed)
+        // so live pending requests are never overwritten.
+        let mut slot = None;
+        for i in 0..SCAN_QUEUE_MAX {
+            if self.requests[i].id == 0 {
+                slot = Some(i);
+                break;
             }
         }
+        if slot.is_none() {
+            self.reclaim_completed();
+            for i in 0..SCAN_QUEUE_MAX {
+                if self.requests[i].id == 0 {
+                    slot = Some(i);
+                    break;
+                }
+            }
+        }
+        let idx = slot?;
 
-        let idx = self.tail as usize % SCAN_QUEUE_MAX;
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        let id = if self.next_id == 0 { 1 } else { self.next_id };
+        self.next_id = id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
         self.requests[idx] = ScanRequest {
-            id: id,
-            pid: pid,
-            scan_type: scan_type,
-            priority: priority,
+            id,
+            pid,
+            scan_type,
+            priority,
             submitted: tick,
             started: 0,
             completed: 0,
             active: false,
         };
         self.tail = self.tail.wrapping_add(1);
-        self.count += 1;
+        self.count = self.requests.iter().filter(|r| r.id != 0).count() as u32;
         Some(id)
+    }
+
+    fn clear(&mut self) {
+        self.requests.fill(ScanRequest::empty());
+        self.tail = 0;
+        self.count = 0;
+        self.next_id = 1;
     }
 
     fn dequeue_next(&mut self) -> Option<ScanRequest> {
@@ -368,14 +401,14 @@ impl ProfileStore {
         if idx >= NUM_PROFILES {
             return false;
         }
-        if !self.profiles[idx].enabled && profile.enabled {
-            self.count = self.count.saturating_add(1);
-        } else if self.profiles[idx].enabled && !profile.enabled {
-            self.count = self.count.saturating_sub(1);
-        }
         self.profiles[idx] = *profile;
-        self.profiles[idx].enabled = true;
+        self.count = self.profiles.iter().filter(|p| p.enabled).count() as u32;
         true
+    }
+
+    fn clear(&mut self) {
+        self.profiles.fill(ScanProfile::empty());
+        self.count = 0;
     }
 
     fn get(&self, idx: usize) -> Option<ScanProfile> {
@@ -457,14 +490,25 @@ impl ScanResultStore {
 
     fn get_by_pid(&self, pid: u32) -> Option<ScanResult> {
         let mut best: Option<ScanResult> = None;
-        let mut best_ts = 0u64;
         for i in 0..MAX_RESULTS {
-            if self.results[i].pid == pid && self.results[i].timestamp > best_ts {
-                best_ts = self.results[i].timestamp;
-                best = Some(self.results[i]);
+            let r = self.results[i];
+            if r.scan_id != 0 && r.pid == pid {
+                let better = match best {
+                    None => true,
+                    Some(cur) => r.timestamp > cur.timestamp
+                        || (r.timestamp == cur.timestamp && r.scan_id > cur.scan_id),
+                };
+                if better {
+                    best = Some(r);
+                }
             }
         }
         best
+    }
+
+    fn clear(&mut self) {
+        self.results.fill(ScanResult::empty());
+        self.next_id = 1;
     }
 }
 
@@ -508,96 +552,99 @@ fn fnv1a_hash(data: &[u8]) -> u32 {
 
 // ── Heuristic Analysis ──────────────────────────────────────────────────────
 
-/// Entropy calculation for heuristic analysis.
-/// Returns a value 0..1000 representing byte entropy.
-pub fn compute_entropy(data: &[u8]) -> u32 {
-    if data.len() == 0 {
+/// Fixed-point Q16 approximation of `log2(x)` for `x >= 1` (< 0.15% error).
+#[inline]
+fn log2_q16(x: u64) -> u64 {
+    if x <= 1 {
         return 0;
     }
-    let mut freq = [0u32; 256];
+    let k = 63 - x.leading_zeros();
+    let frac = if k >= 16 {
+        (x >> (k - 16)) & 0xFFFF
+    } else {
+        (x << (16 - k)) & 0xFFFF
+    };
+    // Concave correction: log2(1 + t) ~= t + t*(1 - t)/3 for t in [0, 1).
+    let corr = (frac.saturating_mul(65_536 - frac)) / (65_536 * 3);
+    ((k as u64) << 16).saturating_add(frac).saturating_add(corr)
+}
+
+/// Shannon byte-entropy calculation for heuristic analysis.
+///
+/// Computes $H = -\sum p_i \log_2 p_i \in [0, 8]$ scaled linearly to `0..=1000`
+/// (8.0 bits/byte = `1000`), using overflow-safe 64/128-bit integer arithmetic.
+pub fn compute_entropy(data: &[u8]) -> u32 {
+    if data.len() <= 1 {
+        return 0;
+    }
+    let mut freq = [0u64; 256];
     for &b in data.iter() {
         freq[b as usize] += 1;
     }
-    let len = data.len() as u32;
-    let mut entropy = 0u32;
-    for i in 0..256 {
-        if freq[i] > 0 {
-            let p = (freq[i] * 1000) / len;
-            // Approximate -p*log2(p) * 1000 using a lookup approach
-            // log2(x/1000) ~ simplified computation
-            if p > 0 && p < 1000 {
-                // Approximate: -p * log2(p/1000) * 1000
-                // Use a simple piecewise linear approximation
-                let contrib = if p > 500 {
-                    1000 - p
-                } else if p > 250 {
-                    p
-                } else if p > 100 {
-                    p + 200
-                } else {
-                    p + 400
-                };
-                entropy += contrib.min(800);
-            }
+    let n = data.len() as u64;
+    let log2_n = log2_q16(n);
+    let mut weighted_sum: u128 = 0;
+    for &f in freq.iter() {
+        if f > 0 {
+            let neg_log2_p = log2_n.saturating_sub(log2_q16(f));
+            weighted_sum += (f as u128) * (neg_log2_p as u128);
         }
     }
-    // Normalize: max entropy is ~8000 for uniform distribution over 256 bytes
-    entropy.min(1000)
+    // Average bits per byte in Q16: weighted_sum / n; max = 8 << 16 = 524_288.
+    let h_q16 = (weighted_sum / (n as u128)) as u64;
+    let scaled = ((h_q16 as u128) * 1000) / (8u128 << 16);
+    (scaled as u32).min(1000)
 }
 
 /// Analyze a memory region heuristically.
 /// Returns a heuristic score 0..1000.
 pub fn heuristic_analyze(data: &[u8]) -> u32 {
-    if data.len() == 0 {
+    if data.is_empty() {
         return 0;
     }
 
     let mut score = 0u32;
 
-    // Factor 1: entropy (high entropy = suspicious)
+    // Factor 1: genuine Shannon entropy (high entropy = packed/encrypted payload).
     let entropy = compute_entropy(data);
-    if entropy > 900 {
-        score += 300; // very high entropy — possibly encrypted/packed
-    } else if entropy > 700 {
-        score += 150;
-    } else if entropy > 500 {
+    if entropy >= 900 {
+        score += 300; // >= 7.2 bits/byte — encrypted/compressed/packed
+    } else if entropy >= 800 {
+        score += 150; // >= 6.4 bits/byte — high randomness
+    } else if entropy >= 700 {
         score += 50;
     }
 
-    // Factor 2: null byte ratio (unusual patterns)
-    let null_count = data.iter().filter(|&&b| b == 0).count() as u32;
-    let null_ratio = (null_count * 1000) / data.len() as u32;
-    if null_ratio > 900 {
-        score += 50; // mostly zeros — maybe uninitialized
-    } else if null_ratio < 50 {
-        score += 100; // very few zeros — possibly obfuscated
+    // Factor 2: null byte ratio (only treat near-zero nulls as obfuscation when
+    // entropy is also elevated so plain ASCII text does not false-positive).
+    let null_count = data.iter().filter(|&&b| b == 0).count() as u64;
+    let null_ratio = ((null_count * 1000) / data.len() as u64) as u32;
+    if null_ratio > 950 && data.len() >= 64 {
+        score += 40;
+    } else if null_ratio < 20 && entropy >= 750 && data.len() >= 64 {
+        score += 100; // high-entropy payload devoid of nulls (packed/shellcode)
     }
 
-    // Factor 3: printable ASCII ratio
-    let printable = data.iter().filter(|&&b| b >= 0x20 && b <= 0x7E).count() as u32;
-    let print_ratio = (printable * 1000) / data.len() as u32;
-    if print_ratio > 800 {
-        score += 50; // mostly text — could be script/payload
-    }
-
-    // Factor 4: repeated patterns (simple RLE detection)
-    let mut run_length = 1u32;
-    let mut max_run = 1u32;
-    for i in 1..data.len() {
-        if data[i] == data[i - 1] {
-            run_length += 1;
-            if run_length > max_run {
-                max_run = run_length;
+    // Factor 3: repeated byte runs (only for sufficiently long buffers >= 32 bytes).
+    if data.len() >= 32 {
+        let mut run_length = 1u32;
+        let mut max_run = 1u32;
+        for i in 1..data.len() {
+            if data[i] == data[i - 1] {
+                run_length += 1;
+                if run_length > max_run {
+                    max_run = run_length;
+                }
+            } else {
+                run_length = 1;
             }
-        } else {
-            run_length = 1;
+        }
+        if max_run >= 16 && (max_run as usize) > data.len() / 2 {
+            score += 80;
         }
     }
-    if max_run > data.len() as u32 / 4 {
-        score += 100; // long repeated runs — padding/filling
-    }
 
-    // Factor 5: suspicious byte sequences (common shellcode patterns)
+    // Factor 4: suspicious byte sequences (common shellcode patterns).
     let suspicious_patterns: &[(&[u8], u32)] = &[
         (b"\xcd\x80", 150),                                      // int 0x80 (Linux 32-bit legacy syscall)
         (b"\x48\x31\xf6\x56", 150),                              // xor rsi, rsi; push rsi (x64 shellcode prologue)
@@ -702,8 +749,8 @@ pub fn execute_scan(
         }
     }
 
-    // Phase 3: Hash-based heuristic matching
-    if run_hash_phase {
+    // Phase 3: Exact FNV-1a hash signature matching (no meaningless numeric proximity).
+    if run_hash_phase && !scan_data.is_empty() {
         let hash = fnv1a_hash(scan_data);
         let db = SIG_DB.lock();
         for i in 0..MAX_SIGNATURES {
@@ -711,7 +758,6 @@ pub fn execute_scan(
             if sig.id == 0 || !sig.enabled || sig.sig_type != 1 {
                 continue;
             }
-            // For heuristic sigs, check if the hash falls in a suspicious range
             let pat_len = sig.pattern_len as usize;
             if pat_len >= 4 {
                 let sig_hash = u32::from_le_bytes([
@@ -720,15 +766,10 @@ pub fn execute_scan(
                     sig.pattern[2],
                     sig.pattern[3],
                 ]);
-                // Check proximity within a tolerance window
-                let diff = if hash > sig_hash {
-                    hash - sig_hash
-                } else {
-                    sig_hash - hash
-                };
-                if diff < 0x0100 {
+                if hash == sig_hash {
                     result.matched = true;
-                    total_score = total_score.saturating_add(sig.base_score / 2);
+                    result.match_count = result.match_count.saturating_add(1);
+                    total_score = total_score.saturating_add(sig.base_score);
                     if sig.severity > result.max_severity {
                         result.max_severity = sig.severity;
                     }
@@ -992,11 +1033,18 @@ static STATS_SCANS_QUEUED: AtomicU64 = AtomicU64::new(0);
 static STATS_SIG_DB_SIZE: AtomicU32 = AtomicU32::new(0);
 static STATS_SCANNER_INIT: AtomicBool = AtomicBool::new(false);
 
-/// Initialize the scanner module.
+/// Initialize the scanner module (idempotent: clears prior state before loading built-ins).
 pub fn scanner_init() {
-    // Load default signatures
+    {
+        SCAN_QUEUE.lock().clear();
+        SCAN_RESULTS.lock().clear();
+        let mut ptable = PERIODIC_TABLE.lock();
+        ptable.entries.fill(PeriodicEntry::empty());
+    }
+    // Reset and load default signatures
     {
         let mut db = SIG_DB.lock();
+        db.clear();
         let default_sigs: &[(&[u8], u8, ThreatCategory, ThreatLevel, u32, &[u8])] = &[
             // (pattern, sig_type, category, severity, base_score, name)
             (
@@ -1082,9 +1130,10 @@ pub fn scanner_init() {
         }
     }
 
-    // Set default scan profile
+    // Reset and set default scan profile
     {
         let mut store = SCAN_PROFILES.lock();
+        store.clear();
         let default_profile = ScanProfile {
             name: [
                 b's', b't', b'a', b'n', b'd', b'a', b'r', b'd', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1104,6 +1153,9 @@ pub fn scanner_init() {
         let _ = store.set(0, &default_profile);
     }
 
+    STATS_SCANS_TOTAL.store(0, Ordering::Release);
+    STATS_SCANS_MATCHED.store(0, Ordering::Release);
+    STATS_SCANS_QUEUED.store(0, Ordering::Release);
     STATS_SIG_DB_SIZE.store(8, Ordering::Release);
     STATS_SCANNER_INIT.store(true, Ordering::Release);
 }

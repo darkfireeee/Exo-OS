@@ -1,12 +1,15 @@
-#![allow(unused_imports, dead_code)]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use exo_shield::{
-    behavioral, engine, forensics, hooks,
-    ipc_gate::{self, AuditEntry, PolicyAction, ServiceCapRequirement},
-    ml, network, sandbox, signatures,
-};
-use exo_syscall_abi as syscall;
 use super::*;
+use core::sync::atomic::Ordering;
+use exo_shield::{behavioral, engine, forensics, hooks, ipc_gate, ml, network, sandbox};
+use exo_syscall_abi as syscall;
+
+/// Returns `true` for infrastructure PIDs that must never be quarantined or killed:
+/// kernel (`0`), `init_server` (`1`), `ipc_router` (`2`), and `exo_shield` itself.
+#[inline]
+pub fn is_protected_pid(pid: u32) -> bool {
+    let self_pid = runtime_pid();
+    pid <= 2 || (self_pid != 0 && pid == self_pid)
+}
 
 #[derive(Clone, Copy)]
 pub struct HookPipelineResult {
@@ -99,51 +102,106 @@ pub fn behaviour_data_for_event(
 ) -> ml::features::ProcessBehaviourData {
     let mut data = ml::features::ProcessBehaviourData::zero();
     let severity = event.severity.as_u8() as i32;
+    let profile = behavioral::profiler::get_profile(event.pid);
+    let risk = engine::get_risk_profile(event.pid);
+
+    if let Some(ref p) = profile {
+        let mut diverse = 0i32;
+        for &freq in p.syscall_frequency.iter() {
+            if freq > 0 {
+                diverse += 1;
+            }
+        }
+        data.syscall_rate = u64_to_i32_saturating(p.total_syscalls.min(99));
+        data.syscall_diversity = diverse.min(99);
+
+        let mut net_conns = 0u64;
+        let mut net_bytes = 0u64;
+        for ne in p.network_activity.iter() {
+            if ne.active {
+                net_conns = net_conns.saturating_add(ne.connection_count as u64);
+                net_bytes = net_bytes.saturating_add(ne.bytes_sent);
+            }
+        }
+        data.net_connect_rate = u64_to_i32_saturating(net_conns.min(99));
+        data.net_bytes_sent = u64_to_i32_saturating((net_bytes / 1024).min(99));
+
+        let mut ipc_msgs = 0u64;
+        for node in p.ipc_nodes.iter() {
+            if node.valid {
+                ipc_msgs = ipc_msgs.saturating_add(node.msg_sent as u64);
+            }
+        }
+        data.ipc_msg_rate = u64_to_i32_saturating(ipc_msgs.min(99));
+        data.mem_usage = (p.memory_region_count as i32).saturating_mul(10).min(99);
+        data.anomaly_running_avg = (p.suspicion_score() / 2).min(99) as i32;
+    }
+
+    if let Some(ref rp) = risk {
+        data.denied_syscall_count = (rp.anomaly_count.min(99)) as i32;
+        data.anomaly_running_avg = data
+            .anomaly_running_avg
+            .max((rp.peak_score / 10).min(99) as i32);
+    }
 
     match event.event_type {
         engine::EventType::Syscall => {
-            let syscall_stats = hooks::get_syscall_stats();
-            data.syscall_rate = 1 + u64_to_i32_saturating(syscall_stats.total_syscalls.min(99));
-            data.denied_syscall_count =
-                u64_to_i32_saturating(syscall_stats.blocked_syscalls.min(99));
-            data.syscall_diversity = (event.opcode & 0x7F) as i32;
-            data.priv_escalation_attempts =
-                u64_to_i32_saturating(syscall_stats.dangerous_syscall_count.min(99));
+            data.syscall_rate = data.syscall_rate.max(1);
+            if hooks::detect_dangerous_syscall(event.opcode).is_some() {
+                data.priv_escalation_attempts = data
+                    .priv_escalation_attempts
+                    .saturating_add((severity + 1) * 15)
+                    .min(99);
+            }
         }
         engine::EventType::Network => {
-            let net_stats = hooks::get_net_stats();
-            data.net_connect_rate = 1 + u64_to_i32_saturating(net_stats.total_events.min(99));
-            data.net_bytes_sent = u64_to_i32_saturating(event.arg1.min(99));
-            data.port_scan_score = u64_to_i32_saturating(net_stats.port_scan_detections.min(99));
-            data.dns_query_rate = u64_to_i32_saturating(net_stats.dns_anomalies.min(99));
+            let (src_ip, _dst_ip, _src_port, dst_port, _proto, byte_count) =
+                decode_network_tuple(event);
+            data.net_connect_rate = data.net_connect_rate.max(1);
+            data.net_bytes_sent = data
+                .net_bytes_sent
+                .max(u64_to_i32_saturating((byte_count as u64 / 1024).min(99)));
+            if let Some(scan_count) = hooks::detect_port_scan(src_ip) {
+                data.port_scan_score = (scan_count.min(99)) as i32;
+            }
+            if dst_port == 53 {
+                data.dns_query_rate = data.dns_query_rate.saturating_add(10).min(99);
+            }
         }
         engine::EventType::Memory => {
-            let mem_stats = hooks::get_mem_stats();
-            data.mem_usage = u64_to_i32_saturating(event.arg0.min(99));
-            data.anomaly_running_avg = u64_to_i32_saturating(mem_stats.overflow_detections.min(99));
-            data.suspicious_path_access = u64_to_i32_saturating(mem_stats.uaf_detections.min(99));
+            data.mem_usage = data
+                .mem_usage
+                .max(u64_to_i32_saturating((event.arg0 / 4096).max(1).min(99)));
+            if hook_result.timeline_type == forensics::TimelineEventType::BufferOverflow
+                || hook_result.timeline_type == forensics::TimelineEventType::UseAfterFree
+            {
+                data.suspicious_path_access = data.suspicious_path_access.saturating_add(50).min(99);
+            }
         }
         engine::EventType::Process => {
-            let exec_stats = hooks::get_exec_stats();
-            data.exec_rate = 1 + u64_to_i32_saturating(exec_stats.total_execs.min(99));
-            data.child_fork_rate = u64_to_i32_saturating(exec_stats.chain_anomalies.min(99));
-            data.denied_syscall_count = u64_to_i32_saturating(exec_stats.denied_execs.min(99));
+            data.exec_rate = data.exec_rate.saturating_add(1 + severity * 5).min(99);
+            if hook_result.timeline_type == forensics::TimelineEventType::ExecChainAnomaly {
+                data.child_fork_rate = data.child_fork_rate.saturating_add(30).min(99);
+            }
         }
         engine::EventType::Ipc | engine::EventType::Capability => {
-            data.ipc_msg_rate = 1 + severity;
-            data.priv_escalation_attempts = severity;
+            data.ipc_msg_rate = data.ipc_msg_rate.saturating_add(1 + severity).min(99);
+            data.priv_escalation_attempts =
+                data.priv_escalation_attempts.saturating_add(severity * 15).min(99);
         }
         _ => {
-            data.anomaly_running_avg = severity;
+            data.anomaly_running_avg =
+                data.anomaly_running_avg.saturating_add(severity * 10).min(99);
         }
     }
 
     if hook_result.blocked {
-        data.denied_syscall_count = data.denied_syscall_count.saturating_add(10);
+        data.denied_syscall_count = data.denied_syscall_count.saturating_add(10).min(99);
     }
     data.anomaly_running_avg = data
         .anomaly_running_avg
-        .saturating_add((hook_result.level.as_u8() as i32) * 20);
+        .saturating_add((hook_result.level.as_u8() as i32) * 20)
+        .min(100);
     data
 }
 
@@ -175,10 +233,11 @@ pub fn classify_event_ml(
 
 #[cfg(target_os = "none")]
 fn notify_kernel_containment(cmd: u32, pid: u32) -> bool {
-    if pid <= 2 || pid == runtime_pid() {
+    if is_protected_pid(pid) {
         return false;
     }
     let arg = ((cmd as u64) << 32) | (pid as u64);
+    // SAFETY: SYS_EXO_SHIELD_DRAIN with buffer=0, cap=0 dispatches a scalar containment command.
     let rc = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, 0, arg) };
     rc >= 0
 }
@@ -189,6 +248,9 @@ fn notify_kernel_containment(_cmd: u32, _pid: u32) -> bool {
 }
 
 pub fn apply_containment(pid: u32, tick: u64) -> bool {
+    if is_protected_pid(pid) {
+        return false;
+    }
     let engine_ok = engine::mark_process_contained(pid, tick);
     let sandbox_ok = sandbox::quarantine_pid(pid);
     let firewall_ok = network::block_pid(pid);
@@ -209,13 +271,14 @@ pub fn apply_containment(pid: u32, tick: u64) -> bool {
 /// the offending unprivileged process with `SYS_KILL(pid, SIGKILL)`.
 /// Protects kernel (`0`), init (`1`), ipc_router (`2`), and exo_shield itself.
 pub fn apply_kill_containment(pid: u32, tick: u64) -> bool {
-    let contained = apply_containment(pid, tick);
-    if pid <= 2 || pid == runtime_pid() {
-        return contained;
+    if is_protected_pid(pid) {
+        return false;
     }
+    let contained = apply_containment(pid, tick);
     #[cfg(target_os = "none")]
     let killed = {
         const SIGKILL: u64 = 9;
+        // SAFETY: `pid` is verified non-protected (> 2 and != self); SYS_KILL takes scalar arguments.
         let rc = unsafe { syscall::syscall2(syscall::SYS_KILL, pid as u64, SIGKILL) };
         rc >= 0
     };
@@ -263,12 +326,36 @@ pub fn process_security_hooks(event: &engine::MonitoredEvent, payload: &[u8]) ->
                 behavioral::profiler::record_syscall(event.pid, event.opcode as u64);
             }
             engine::EventType::Memory => {
+                // Wire convention: arg0 = size, arg1 = addr (matches lines 380-381).
+                let size = event.arg0;
+                let addr = event.arg1;
                 behavioral::profiler::record_memory_access(
                     event.pid,
-                    event.arg0,
-                    event.arg1,
+                    addr,
+                    size,
                     (event.opcode & 0x3) as u8,
                     ((event.opcode >> 8) & 0x7) as u8,
+                );
+            }
+            engine::EventType::Network => {
+                let (_src_ip, dst_ip, src_port, dst_port, protocol, byte_count) =
+                    decode_network_tuple(event);
+                behavioral::profiler::record_network_activity(
+                    event.pid,
+                    dst_ip.to_be_bytes(),
+                    dst_port,
+                    src_port,
+                    protocol,
+                    byte_count as u64,
+                    0,
+                );
+            }
+            engine::EventType::Ipc => {
+                behavioral::profiler::record_ipc_call(
+                    event.pid,
+                    event.arg0 as u32,
+                    (event.opcode & 0xFF) as u8,
+                    event.arg1,
                 );
             }
             _ => {}
@@ -280,7 +367,9 @@ pub fn process_security_hooks(event: &engine::MonitoredEvent, payload: &[u8]) ->
             let ppid = event.arg0 as u32;
             let uid = event.arg1 as u32;
             let flags = ((event.arg1 >> 32) & 0xFF) as u8;
-            let path = trim_payload_tail(payload, 29);
+            // Cap path slice strictly before the capability token tail [172..192].
+            let path_payload = &payload[..payload.len().min(ipc_gate::EXO_SHIELD_CAP_TOKEN_OFFSET)];
+            let path = trim_payload_tail(path_payload, 29);
             let action = hooks::pre_exec_validate(event.pid, ppid, path, uid, flags);
             hooks::post_exec_monitor(event.pid, ppid, path, uid, flags, action);
             forensics::record_timeline_event(
@@ -293,6 +382,7 @@ pub fn process_security_hooks(event: &engine::MonitoredEvent, payload: &[u8]) ->
             match action {
                 hooks::ExecAction::Kill => {
                     result.blocked = true;
+                    result.kill_recommended = true;
                     result.raise(
                         engine::ThreatLevel::Critical,
                         engine::ThreatCategory::PolicyViol,
@@ -393,7 +483,7 @@ pub fn process_security_hooks(event: &engine::MonitoredEvent, payload: &[u8]) ->
             } else {
                 hooks::post_alloc_monitor(event.pid, addr, size, flags);
             }
-            if matches!(hooks::detect_buffer_overflow(event.pid, addr), Some(false)) {
+            if matches!(hooks::detect_buffer_overflow(event.pid, addr), Some(true)) {
                 result.raise(
                     engine::ThreatLevel::High,
                     engine::ThreatCategory::Intrusion,
@@ -673,18 +763,20 @@ fn emit_audio_alert_high() {
         b: 150, // 150 ms
         _reserved: [0; 16],
     };
+    // Non-blocking send (timeout_ms == 0 -> IPC_FLAG_TIMEOUT nowait) so an
+    // absent or saturated audio_server can never block threat containment.
+    let flags = syscall::ipc_send_timeout_flags(0);
+    // SAFETY: `req` is a valid stack-allocated `#[repr(C)]` `AudioRequest`.
     unsafe {
-        for _ in 0..3 {
-            let _ = syscall::syscall6(
-                syscall::SYS_IPC_SEND,
-                syscall::AUDIO_SERVER_ENDPOINT,
-                &req as *const syscall::AudioRequest as u64,
-                core::mem::size_of::<syscall::AudioRequest>() as u64,
-                0,
-                0,
-                0,
-            );
-        }
+        let _ = syscall::syscall6(
+            syscall::SYS_IPC_SEND,
+            syscall::AUDIO_SERVER_ENDPOINT,
+            &req as *const syscall::AudioRequest as u64,
+            core::mem::size_of::<syscall::AudioRequest>() as u64,
+            flags,
+            0,
+            0,
+        );
     }
 }
 
@@ -697,13 +789,15 @@ fn emit_audio_alert_critical() {
         b: 0,
         _reserved: [0; 16],
     };
+    let flags = syscall::ipc_send_timeout_flags(0);
+    // SAFETY: `req` is a valid stack-allocated `#[repr(C)]` `AudioRequest`.
     unsafe {
         let _ = syscall::syscall6(
             syscall::SYS_IPC_SEND,
             syscall::AUDIO_SERVER_ENDPOINT,
             &req as *const syscall::AudioRequest as u64,
             core::mem::size_of::<syscall::AudioRequest>() as u64,
-            0,
+            flags,
             0,
             0,
         );

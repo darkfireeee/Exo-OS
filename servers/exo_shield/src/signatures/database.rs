@@ -219,6 +219,31 @@ impl SignatureDatabaseInner {
             count: 0,
         }
     }
+
+    fn recompute_active_count(&self) {
+        let mut active = 0u32;
+        for i in 0..self.count.min(MAX_SIGNATURES) {
+            if self.entries[i].is_valid() && self.entries[i].enabled {
+                active += 1;
+            }
+        }
+        ACTIVE_SIG_COUNT.store(active, Ordering::Release);
+    }
+}
+
+/// Allocates a non-zero signature ID without wrapping to 0.
+fn next_sig_id() -> u32 {
+    loop {
+        let cur = NEXT_SIG_ID.load(Ordering::Acquire);
+        let id = if cur == 0 { 1 } else { cur };
+        let next = if id == u32::MAX { 1 } else { id + 1 };
+        if NEXT_SIG_ID
+            .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return id;
+        }
+    }
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -235,43 +260,35 @@ pub fn add_signature(pattern: &[u8], severity: Severity, category: Category) -> 
 
     let mut db = SIG_DB.lock();
 
-    // Check if the pattern already exists (duplicate)
+    // Check if the pattern already exists (duplicate) and track first freed slot.
     let plen = pattern.len();
+    let mut free_slot: Option<usize> = None;
     for i in 0..db.count {
         let entry = &db.entries[i];
-        if entry.pattern_len as usize == plen {
-            let mut match_found = true;
-            for j in 0..plen {
-                if entry.pattern[j] != pattern[j] {
-                    match_found = false;
-                    break;
-                }
+        if !entry.is_valid() {
+            if free_slot.is_none() {
+                free_slot = Some(i);
             }
-            if match_found {
-                return 0; // Duplicate rejected
-            }
+            continue;
+        }
+        if entry.pattern_len as usize == plen && entry.pattern[..plen] == *pattern {
+            return 0; // Duplicate rejected
         }
     }
 
-    // Check capacity
-    if db.count >= MAX_SIGNATURES {
-        // Look for a freed slot (entries with id == 0)
-        for i in 0..MAX_SIGNATURES {
-            if db.entries[i].id == 0 {
-                let id = NEXT_SIG_ID.fetch_add(1, Ordering::AcqRel);
-                db.entries[i] = SignatureEntry::new(id, pattern, severity, category);
-                ACTIVE_SIG_COUNT.fetch_add(1, Ordering::Relaxed);
-                return id;
-            }
-        }
+    let slot = if let Some(s) = free_slot {
+        s
+    } else if db.count < MAX_SIGNATURES {
+        let s = db.count;
+        db.count += 1;
+        s
+    } else {
         return 0; // Truly full
-    }
+    };
 
-    let id = NEXT_SIG_ID.fetch_add(1, Ordering::AcqRel);
-    let idx = db.count;
-    db.entries[idx] = SignatureEntry::new(id, pattern, severity, category);
-    db.count += 1;
-    ACTIVE_SIG_COUNT.fetch_add(1, Ordering::Relaxed);
+    let id = next_sig_id();
+    db.entries[slot] = SignatureEntry::new(id, pattern, severity, category);
+    db.recompute_active_count();
     id
 }
 
@@ -292,44 +309,50 @@ pub fn add_signature_with_id(
 
     let mut db = SIG_DB.lock();
 
-    // Look for a free slot
-    let slot = if db.count < MAX_SIGNATURES {
-        db.count
+    // Update existing entry with the same ID, or claim a free slot.
+    let mut free_slot: Option<usize> = None;
+    for i in 0..db.count {
+        if db.entries[i].id == id {
+            let mut entry = SignatureEntry::new(id, pattern, severity, category);
+            entry.enabled = enabled;
+            db.entries[i] = entry;
+            db.recompute_active_count();
+            return id;
+        }
+        if !db.entries[i].is_valid() && free_slot.is_none() {
+            free_slot = Some(i);
+        }
+    }
+
+    let slot = if let Some(s) = free_slot {
+        s
+    } else if db.count < MAX_SIGNATURES {
+        let s = db.count;
+        db.count += 1;
+        s
     } else {
-        // Look for a slot with id == 0
-        let mut found = None;
-        for i in 0..MAX_SIGNATURES {
-            if db.entries[i].id == 0 {
-                found = Some(i);
-                break;
-            }
-        }
-        match found {
-            Some(s) => s,
-            None => return 0,
-        }
+        return 0;
     };
 
     let mut entry = SignatureEntry::new(id, pattern, severity, category);
     entry.enabled = enabled;
     db.entries[slot] = entry;
-    if slot == db.count {
-        db.count += 1;
-    }
-    ACTIVE_SIG_COUNT.fetch_add(1, Ordering::Relaxed);
+    db.recompute_active_count();
 
-    // Adjust the NEXT_SIG_ID counter if necessary
-    loop {
-        let current = NEXT_SIG_ID.load(Ordering::Acquire);
-        if id >= current {
-            if NEXT_SIG_ID
-                .compare_exchange(current, id + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
+    // Advance NEXT_SIG_ID past `id` without overflowing u32::MAX.
+    if id < u32::MAX {
+        loop {
+            let current = NEXT_SIG_ID.load(Ordering::Acquire);
+            if id >= current {
+                if NEXT_SIG_ID
+                    .compare_exchange(current, id + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            } else {
                 break;
             }
-        } else {
-            break;
         }
     }
 
@@ -394,12 +417,15 @@ pub fn get_by_id(id: u32) -> Option<SignatureEntry> {
 /// # Returns
 /// - true if the signature was enabled, false if not found.
 pub fn enable(id: u32) -> bool {
+    if id == 0 {
+        return false;
+    }
     let mut db = SIG_DB.lock();
     for i in 0..db.count {
-        if db.entries[i].id == id {
+        if db.entries[i].id == id && db.entries[i].is_valid() {
             if !db.entries[i].enabled {
                 db.entries[i].enabled = true;
-                ACTIVE_SIG_COUNT.fetch_add(1, Ordering::Relaxed);
+                db.recompute_active_count();
             }
             return true;
         }
@@ -412,12 +438,15 @@ pub fn enable(id: u32) -> bool {
 /// # Returns
 /// - true if the signature was disabled, false if not found.
 pub fn disable(id: u32) -> bool {
+    if id == 0 {
+        return false;
+    }
     let mut db = SIG_DB.lock();
     for i in 0..db.count {
-        if db.entries[i].id == id {
+        if db.entries[i].id == id && db.entries[i].is_valid() {
             if db.entries[i].enabled {
                 db.entries[i].enabled = false;
-                ACTIVE_SIG_COUNT.fetch_sub(1, Ordering::Relaxed);
+                db.recompute_active_count();
             }
             return true;
         }
@@ -430,13 +459,14 @@ pub fn disable(id: u32) -> bool {
 /// # Returns
 /// - true if the signature was removed, false if not found.
 pub fn remove_signature(id: u32) -> bool {
+    if id == 0 {
+        return false;
+    }
     let mut db = SIG_DB.lock();
     for i in 0..db.count {
         if db.entries[i].id == id {
-            if db.entries[i].enabled {
-                ACTIVE_SIG_COUNT.fetch_sub(1, Ordering::Relaxed);
-            }
             db.entries[i] = SignatureEntry::empty();
+            db.recompute_active_count();
             return true;
         }
     }
@@ -523,15 +553,15 @@ where
 /// The number of signatures copied.
 pub fn snapshot(buffer: &mut [SignatureEntry], max_out: usize) -> usize {
     let db = SIG_DB.lock();
-    let limit = max_out.min(buffer.len()).min(db.count);
+    let max_copy = max_out.min(buffer.len());
     let mut copied = 0usize;
-    for i in 0..limit {
+    for i in 0..db.count.min(MAX_SIGNATURES) {
+        if copied >= max_copy {
+            break;
+        }
         if db.entries[i].is_valid() {
             buffer[copied] = db.entries[i];
             copied += 1;
-            if copied >= buffer.len() {
-                break;
-            }
         }
     }
     copied
@@ -551,6 +581,7 @@ pub fn restore(entries: &[SignatureEntry]) -> usize {
     db.count = 0;
 
     let mut restored = 0usize;
+    let mut max_id = 0u32;
     for entry in entries.iter() {
         if !entry.is_valid() {
             continue;
@@ -562,9 +593,14 @@ pub fn restore(entries: &[SignatureEntry]) -> usize {
         db.entries[idx] = *entry;
         db.count += 1;
         restored += 1;
+        if entry.id > max_id {
+            max_id = entry.id;
+        }
     }
 
-    ACTIVE_SIG_COUNT.store(restored as u32, Ordering::Release);
+    db.recompute_active_count();
+    let next_id = if max_id == u32::MAX { 1 } else { max_id + 1 };
+    NEXT_SIG_ID.store(next_id, Ordering::Release);
     restored
 }
 

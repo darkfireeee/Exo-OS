@@ -29,8 +29,11 @@ pub const ED25519_SIGNATURE_SIZE: usize = 64;
 
 /// Size of an update block.
 const MAX_UPDATE_PAYLOAD: usize = 4096;
+#[cfg(target_os = "none")]
 const CRYPTO_SERVER_ENDPOINT: u64 = 4;
+#[cfg(target_os = "none")]
 const CRYPTO_SERVER_PID: u32 = 5;
+#[cfg(target_os = "none")]
 const EXO_SHIELD_CRYPTO_REPLY_SLOT: u64 = 0x5349_4755;
 const CRYPTO_PROTOCOL_VERSION: u8 = 3;
 const CRYPTO_REQUEST_PAYLOAD_SIZE: usize = 200;
@@ -41,7 +44,9 @@ const VERIFY_OP_BEGIN: u8 = 0;
 const VERIFY_OP_UPDATE: u8 = 1;
 const VERIFY_OP_FINAL: u8 = 2;
 const CRYPTO_OK: u32 = 0;
+#[cfg(target_os = "none")]
 const IPC_RECV_TIMEOUT_MS: u64 = 5_000;
+#[cfg(target_os = "none")]
 const IPC_FLAG_TIMEOUT: u64 = syscall::IPC_FLAG_TIMEOUT;
 
 // ── TSC reading ──────────────────────────────────────────────────────────────
@@ -50,6 +55,7 @@ const IPC_FLAG_TIMEOUT: u64 = syscall::IPC_FLAG_TIMEOUT;
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -88,6 +94,7 @@ struct CryptoReply {
     data: [u8; CRYPTO_REPLY_DATA_SIZE],
 }
 
+#[cfg(target_os = "none")]
 impl CryptoReply {
     const fn empty() -> Self {
         Self {
@@ -105,8 +112,11 @@ impl CryptoReply {
 static CRYPTO_VERIFY_IPC_LOCK: Mutex<()> = Mutex::new(());
 static CRYPTO_SERVICE_TOKEN: Mutex<syscall::ExoCapTokenWire> =
     Mutex::new(syscall::ExoCapTokenWire::empty());
+static UPDATE_APPLY_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "none")]
 fn crypto_reply_endpoint() -> Option<u64> {
+    // SAFETY: SYS_GETPID takes no pointer arguments.
     let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
     if pid <= 0 {
         return None;
@@ -114,8 +124,15 @@ fn crypto_reply_endpoint() -> Option<u64> {
     Some(((pid as u64) << 32) | EXO_SHIELD_CRYPTO_REPLY_SLOT)
 }
 
+#[cfg(not(target_os = "none"))]
+fn crypto_reply_endpoint() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "none")]
 fn register_crypto_reply_endpoint(reply_endpoint: u64) -> bool {
     let name = b"exo_shield_sigupd";
+    // SAFETY: `name` is a valid static byte slice with matching pointer and length.
     let rc = unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
@@ -127,7 +144,45 @@ fn register_crypto_reply_endpoint(reply_endpoint: u64) -> bool {
     rc >= 0 || rc == syscall::EEXIST
 }
 
+#[cfg(not(target_os = "none"))]
+fn register_crypto_reply_endpoint(_reply_endpoint: u64) -> bool {
+    false
+}
+
+#[cfg(target_os = "none")]
+fn drain_stale_crypto_replies(reply_endpoint: u64) {
+    let mut junk = CryptoReply::empty();
+    for _ in 0..8 {
+        // SAFETY: `junk` is a valid aligned `#[repr(C)]` receive buffer.
+        let rc = unsafe {
+            syscall::syscall4(
+                syscall::SYS_EXO_IPC_RECV_NB,
+                reply_endpoint,
+                &mut junk as *mut CryptoReply as u64,
+                core::mem::size_of::<CryptoReply>() as u64,
+                0,
+            )
+        };
+        if rc <= 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "none")]
+fn is_authentic_crypto_sender(sender_pid: u32) -> bool {
+    if sender_pid == 0 {
+        return false;
+    }
+    syscall::peer_service_class(sender_pid) == syscall::SVC_CRYPTO_SERVER
+        || sender_pid == CRYPTO_SERVER_PID
+}
+
+#[cfg(target_os = "none")]
 fn crypto_ipc_roundtrip(req: &CryptoRequest, reply_endpoint: u64) -> Option<CryptoReply> {
+    drain_stale_crypto_replies(reply_endpoint);
+
+    // SAFETY: `req` is a valid `#[repr(C)]` request buffer of exact size `size_of::<CryptoRequest>()`.
     let send_rc = unsafe {
         syscall::syscall6(
             syscall::SYS_IPC_SEND,
@@ -144,6 +199,7 @@ fn crypto_ipc_roundtrip(req: &CryptoRequest, reply_endpoint: u64) -> Option<Cryp
     }
 
     let mut reply = CryptoReply::empty();
+    // SAFETY: `reply` is a valid `#[repr(C)]` reply buffer of exact size `size_of::<CryptoReply>()`.
     let recv_rc = unsafe {
         syscall::syscall4(
             syscall::SYS_EXO_IPC_RECV,
@@ -156,17 +212,24 @@ fn crypto_ipc_roundtrip(req: &CryptoRequest, reply_endpoint: u64) -> Option<Cryp
     if recv_rc as usize != core::mem::size_of::<CryptoReply>() {
         return None;
     }
-    if reply.version != CRYPTO_PROTOCOL_VERSION {
+    if reply.version != CRYPTO_PROTOCOL_VERSION || !is_authentic_crypto_sender(reply.sender_pid) {
         return None;
     }
     Some(reply)
 }
 
+#[cfg(not(target_os = "none"))]
+fn crypto_ipc_roundtrip(_req: &CryptoRequest, _reply_endpoint: u64) -> Option<CryptoReply> {
+    None
+}
+
+#[cfg(target_os = "none")]
 fn ensure_crypto_service_token() -> bool {
     // FIX-04: Refresh the ExoKairos temporal IPC token on each verification
     // so short-lived 1s TTLs never cause stale-token failures.
     let mut token = CRYPTO_SERVICE_TOKEN.lock();
     let mut fresh = syscall::ExoCapTokenWire::empty();
+    // SAFETY: `fresh` is a valid stack-allocated `ExoCapTokenWire` output buffer.
     let rc = unsafe {
         syscall::exo_cap_create(
             syscall::EXO_CAP_TYPE_IPC_ENDPOINT,
@@ -180,6 +243,11 @@ fn ensure_crypto_service_token() -> bool {
         return true;
     }
     !token.is_empty()
+}
+
+#[cfg(not(target_os = "none"))]
+fn ensure_crypto_service_token() -> bool {
+    false
 }
 
 fn crypto_verify_finalize(ctx_handle: u32, reply_endpoint: u64) -> Option<CryptoReply> {
@@ -268,7 +336,7 @@ fn crypto_verify_ed25519(
 
     matches!(
         crypto_verify_finalize(ctx_handle, reply_endpoint),
-        Some(reply) if reply.status == CRYPTO_OK
+        Some(reply) if reply.status == CRYPTO_OK && reply.key_handle == ctx_handle
     )
 }
 
@@ -427,8 +495,51 @@ const _: () = assert!(
         + core::mem::size_of::<u32>()
         + 4
         == core::mem::size_of::<SignatureUpdateHeader>(),
-    "SignatureUpdateHeader layout inattendu"
+    "Unexpected SignatureUpdateHeader layout"
 );
+
+/// Wire size of one `EncodedSignature` (40 bytes, matching `#[repr(C)]` layout).
+pub const ENCODED_SIGNATURE_WIRE_SIZE: usize = 4 + database::PATTERN_SIZE + 4;
+const _: () = assert!(
+    core::mem::size_of::<EncodedSignature>() == ENCODED_SIGNATURE_WIRE_SIZE,
+    "EncodedSignature wire size mismatch"
+);
+
+/// Safe little-endian serializer for `SignatureUpdateHeader` with signature
+/// bytes zeroed (eliminates `from_raw_parts` over struct bytes).
+fn encode_header_without_signature(header: &SignatureUpdateHeader, dst: &mut [u8]) {
+    dst[0..2].copy_from_slice(&header.version.major.to_le_bytes());
+    dst[2..4].copy_from_slice(&header.version.minor.to_le_bytes());
+    dst[4..6].copy_from_slice(&header.version.patch.to_le_bytes());
+    dst[6..8].copy_from_slice(&header.version.build.to_le_bytes());
+    dst[8..12].copy_from_slice(&header.signature_count.to_le_bytes());
+    dst[12..16].copy_from_slice(&header.payload_size.to_le_bytes());
+    dst[16..48].copy_from_slice(&header.publisher_key);
+    dst[48..112].fill(0); // signature zeroed during verification
+    dst[112..120].copy_from_slice(&header.created_tsc.to_le_bytes());
+    dst[120..124].copy_from_slice(&header.checksum.to_le_bytes());
+    dst[124..128].fill(0); // reserved padding zeroed
+}
+
+/// Safe unaligned little-endian decoder for `EncodedSignature` (eliminates
+/// unaligned `core::ptr::read` UB on 1-aligned `&[u8]` slices).
+pub fn decode_encoded_signature(bytes: &[u8]) -> Option<EncodedSignature> {
+    if bytes.len() < ENCODED_SIGNATURE_WIRE_SIZE {
+        return None;
+    }
+    let id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let mut pattern = [0u8; database::PATTERN_SIZE];
+    pattern.copy_from_slice(&bytes[4..4 + database::PATTERN_SIZE]);
+    let base = 4 + database::PATTERN_SIZE;
+    Some(EncodedSignature {
+        id,
+        pattern,
+        pattern_len: bytes[base],
+        severity: bytes[base + 1],
+        category: bytes[base + 2],
+        enabled: bytes[base + 3],
+    })
+}
 
 // ── Encoded signature entry for update ───────────────────────────────────────
 
@@ -625,17 +736,8 @@ fn verify_update_signature(header: &SignatureUpdateHeader, payload: &[u8]) -> bo
     }
 
     let mut msg = [0u8; MAX_UPDATE_PAYLOAD];
-    // Copy the header with the signature zeroed out
-    let header_bytes = unsafe {
-        core::slice::from_raw_parts(
-            header as *const SignatureUpdateHeader as *const u8,
-            header_size,
-        )
-    };
-    msg[..header_size].copy_from_slice(header_bytes);
-    msg[SIGNATURE_UPDATE_SIGNATURE_OFFSET
-        ..SIGNATURE_UPDATE_SIGNATURE_OFFSET + ED25519_SIGNATURE_SIZE]
-        .fill(0);
+    // Encode the header deterministically with signature bytes zeroed (no raw byte cast).
+    encode_header_without_signature(header, &mut msg[..header_size]);
     if !payload.is_empty() {
         msg[header_size..header_size + payload.len()].copy_from_slice(payload);
     }
@@ -684,14 +786,39 @@ fn create_snapshot(version: UpdateVersion) -> bool {
 /// - UpdateStatus::Applied on success.
 /// - UpdateStatus::Failed on failure.
 pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool) -> UpdateStatus {
+    // Serialize the entire verify -> snapshot -> apply -> version commit sequence
+    // to prevent TOCTOU races between concurrent update attempts.
+    let _apply_guard = UPDATE_APPLY_LOCK.lock();
     UPDATE_STATUS.store(UpdateStatus::Verifying as u8, Ordering::Release);
 
-    // 1. Check that the version is newer
-    let mgr = UPDATE_MANAGER.lock();
-    let current_ver = mgr.current_version;
-    drop(mgr);
+    // 1. Validate monotonic version (no downgrade even in merge mode) and exact payload framing.
+    let current_ver = {
+        let mgr = UPDATE_MANAGER.lock();
+        mgr.current_version
+    };
 
-    if !header.version.is_newer_than(&current_ver) && !merge {
+    let version_ok = if merge {
+        header.version.to_u64() >= current_ver.to_u64()
+    } else {
+        header.version.is_newer_than(&current_ver)
+    };
+    if !version_ok {
+        UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
+        TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
+        return UpdateStatus::Failed;
+    }
+
+    let expected_size = match (header.signature_count as usize)
+        .checked_mul(ENCODED_SIGNATURE_WIRE_SIZE)
+    {
+        Some(sz) => sz,
+        None => {
+            UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
+            TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
+            return UpdateStatus::Failed;
+        }
+    };
+    if header.payload_size as usize != payload.len() || payload.len() != expected_size {
         UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
         TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
         return UpdateStatus::Failed;
@@ -720,33 +847,19 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
 
     UPDATE_STATUS.store(UpdateStatus::Applying as u8, Ordering::Release);
 
-    // 5. Decode and apply signatures
-    let sig_size = core::mem::size_of::<EncodedSignature>();
-    let expected_size = header.signature_count as usize * sig_size;
-
-    if payload.len() < expected_size {
-        // Immediate rollback
-        let _ = rollback();
-        UPDATE_STATUS.store(UpdateStatus::Failed as u8, Ordering::Release);
-        TOTAL_UPDATES_FAILED.fetch_add(1, Ordering::Relaxed);
-        return UpdateStatus::Failed;
-    }
-
+    // 5. Decode and apply signatures safely (no unaligned pointer read)
     if !merge {
-        // Full replacement: clear the database then add
         database::database_init();
     }
 
     let mut applied = 0u32;
     for i in 0..header.signature_count as usize {
-        let offset = i * sig_size;
-        if offset + sig_size > payload.len() {
+        let offset = i * ENCODED_SIGNATURE_WIRE_SIZE;
+        let Some(encoded) =
+            decode_encoded_signature(&payload[offset..offset + ENCODED_SIGNATURE_WIRE_SIZE])
+        else {
             break;
-        }
-
-        // Decode the EncodedSignature
-        let encoded: EncodedSignature =
-            unsafe { core::ptr::read(payload[offset..].as_ptr() as *const EncodedSignature) };
+        };
 
         let entry = encoded.to_entry();
         if !entry.is_valid() {
@@ -773,12 +886,15 @@ pub fn apply_update(header: &SignatureUpdateHeader, payload: &[u8], merge: bool)
         return UpdateStatus::Failed;
     }
 
-    // 6. Update the version
-    let mut mgr = UPDATE_MANAGER.lock();
-    mgr.current_version = header.version;
-    drop(mgr);
+    // 6. Commit monotonic version
+    {
+        let mut mgr = UPDATE_MANAGER.lock();
+        if header.version.to_u64() > mgr.current_version.to_u64() {
+            mgr.current_version = header.version;
+        }
+        CURRENT_VERSION.store(mgr.current_version.to_u64(), Ordering::Release);
+    }
 
-    CURRENT_VERSION.store(header.version.to_u64(), Ordering::Release);
     LAST_UPDATE_TSC.store(read_tsc(), Ordering::Release);
     TOTAL_UPDATES_APPLIED.fetch_add(1, Ordering::Relaxed);
 

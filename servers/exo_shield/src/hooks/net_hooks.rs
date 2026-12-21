@@ -53,6 +53,7 @@ const TRACKING_WINDOW_TSC: u64 = 3_000_000_000;
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -310,7 +311,13 @@ fn store_net_event(event: NetEvent) {
 
 /// Track a destination port for a given source IP in the port-scan detector.
 /// Returns `true` if a port scan is detected.
+///
+/// Unspecified source IP (`0.0.0.0`) is ignored so unrelated unbound sockets do
+/// not collide into a single shared bucket.
 fn track_port_for_scan(src_ip: u32, dst_port: u16) -> bool {
+    if src_ip == 0 {
+        return false;
+    }
     let table = PORT_SCAN_TABLE.lock();
     let now = read_tsc();
 
@@ -383,8 +390,11 @@ fn track_port_for_scan(src_ip: u32, dst_port: u16) -> bool {
 }
 
 /// Track outbound bytes for a PID in the exfiltration detector.
-/// Returns `true` if exfiltration is detected.
+/// Returns `true` if exfiltration is detected (including on a single large burst).
 fn track_exfil_bytes(pid: u32, bytes: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let table = EXFIL_TABLE.lock();
     let now = read_tsc();
 
@@ -395,10 +405,17 @@ fn track_exfil_bytes(pid: u32, bytes: u64) -> bool {
             if now.wrapping_sub(start) > TRACKING_WINDOW_TSC {
                 table[i].byte_total.store(bytes, Ordering::Release);
                 table[i].window_start.store(now, Ordering::Release);
+                if bytes >= EXFIL_BYTE_THRESHOLD {
+                    table[i].flagged.store(1, Ordering::Release);
+                    EXFIL_DETECTIONS.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
                 table[i].flagged.store(0, Ordering::Release);
                 return false;
             }
-            let new_total = table[i].byte_total.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            let prev = table[i].byte_total.load(Ordering::Acquire);
+            let new_total = prev.saturating_add(bytes);
+            table[i].byte_total.store(new_total, Ordering::Release);
             if new_total >= EXFIL_BYTE_THRESHOLD && table[i].flagged.load(Ordering::Acquire) == 0 {
                 table[i].flagged.store(1, Ordering::Release);
                 EXFIL_DETECTIONS.fetch_add(1, Ordering::Relaxed);
@@ -408,32 +425,41 @@ fn track_exfil_bytes(pid: u32, bytes: u64) -> bool {
         }
     }
 
-    // New entry
+    // Allocate free slot or evict oldest.
+    let mut target_idx = None;
     for i in 0..MAX_EXFIL_ENTRIES {
         if table[i].pid.load(Ordering::Acquire) == 0 {
-            table[i].pid.store(pid, Ordering::Release);
-            table[i].byte_total.store(bytes, Ordering::Release);
-            table[i].window_start.store(now, Ordering::Release);
-            table[i].flagged.store(0, Ordering::Release);
-            return false;
+            target_idx = Some(i);
+            break;
         }
     }
+    let idx = match target_idx {
+        Some(i) => i,
+        None => {
+            let mut oldest_idx = 0usize;
+            let mut oldest_tsc = u64::MAX;
+            for i in 0..MAX_EXFIL_ENTRIES {
+                let start = table[i].window_start.load(Ordering::Acquire);
+                if start < oldest_tsc {
+                    oldest_tsc = start;
+                    oldest_idx = i;
+                }
+            }
+            oldest_idx
+        }
+    };
 
-    // Evict oldest
-    let mut oldest_idx = 0usize;
-    let mut oldest_tsc = u64::MAX;
-    for i in 0..MAX_EXFIL_ENTRIES {
-        let start = table[i].window_start.load(Ordering::Acquire);
-        if start < oldest_tsc {
-            oldest_tsc = start;
-            oldest_idx = i;
-        }
+    table[idx].pid.store(pid, Ordering::Release);
+    table[idx].byte_total.store(bytes, Ordering::Release);
+    table[idx].window_start.store(now, Ordering::Release);
+    if bytes >= EXFIL_BYTE_THRESHOLD {
+        table[idx].flagged.store(1, Ordering::Release);
+        EXFIL_DETECTIONS.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        table[idx].flagged.store(0, Ordering::Release);
+        false
     }
-    table[oldest_idx].pid.store(pid, Ordering::Release);
-    table[oldest_idx].byte_total.store(bytes, Ordering::Release);
-    table[oldest_idx].window_start.store(now, Ordering::Release);
-    table[oldest_idx].flagged.store(0, Ordering::Release);
-    false
 }
 
 /// Track DNS query rate per PID.
@@ -515,28 +541,45 @@ pub fn pre_connect_check(
         return true;
     }
 
-    // Check exfiltration flag
+    let now = read_tsc();
+
+    // Check exfiltration flag (respecting tracking-window expiry so a transient
+    // spike does not permanently ban the PID).
     {
         let table = EXFIL_TABLE.lock();
         for i in 0..MAX_EXFIL_ENTRIES {
             if table[i].pid.load(Ordering::Acquire) == pid
                 && table[i].flagged.load(Ordering::Acquire) != 0
             {
-                BLOCKED_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
-                return true;
+                let start = table[i].window_start.load(Ordering::Acquire);
+                if now.wrapping_sub(start) > TRACKING_WINDOW_TSC {
+                    table[i].flagged.store(0, Ordering::Release);
+                    table[i].byte_total.store(0, Ordering::Release);
+                    table[i].window_start.store(now, Ordering::Release);
+                } else {
+                    BLOCKED_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
             }
         }
     }
 
-    // Check DNS anomaly flag
+    // Check DNS anomaly flag (respecting tracking-window expiry).
     {
         let table = DNS_RATE_TABLE.lock();
         for i in 0..MAX_EXFIL_ENTRIES {
             if table[i].pid.load(Ordering::Acquire) == pid
                 && table[i].flagged.load(Ordering::Acquire) != 0
             {
-                BLOCKED_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
-                return true;
+                let start = table[i].window_start.load(Ordering::Acquire);
+                if now.wrapping_sub(start) > TRACKING_WINDOW_TSC {
+                    table[i].flagged.store(0, Ordering::Release);
+                    table[i].count.store(0, Ordering::Release);
+                    table[i].window_start.store(now, Ordering::Release);
+                } else {
+                    BLOCKED_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
             }
         }
     }
@@ -606,6 +649,9 @@ pub fn post_connect_monitor(
 /// Returns `Some(count)` with the number of unique ports hit if a scan
 /// is detected, `None` otherwise.
 pub fn detect_port_scan(src_ip: u32) -> Option<u32> {
+    if src_ip == 0 {
+        return None;
+    }
     let table = PORT_SCAN_TABLE.lock();
     let now = read_tsc();
 
@@ -758,8 +804,51 @@ pub fn close_connection(pid: u32, src_ip: u32, dst_ip: u32, src_port: u16, dst_p
     store_net_event(event);
 }
 
-/// Resets the net hook subsystem.
+/// Resets the net hook subsystem and clears all retained tables.
 pub fn net_hooks_init() {
+    {
+        let mut events = NET_EVENTS.lock();
+        events.fill(NetEvent::empty());
+    }
+    {
+        let table = PORT_SCAN_TABLE.lock();
+        for entry in table.iter() {
+            entry.src_ip.store(0, Ordering::Release);
+            for p in entry.ports.iter() {
+                p.store(0, Ordering::Release);
+            }
+            entry.port_count.store(0, Ordering::Release);
+            entry.window_start.store(0, Ordering::Release);
+            entry.flagged.store(0, Ordering::Release);
+        }
+    }
+    {
+        let table = EXFIL_TABLE.lock();
+        for entry in table.iter() {
+            entry.pid.store(0, Ordering::Release);
+            entry.byte_total.store(0, Ordering::Release);
+            entry.window_start.store(0, Ordering::Release);
+            entry.flagged.store(0, Ordering::Release);
+        }
+    }
+    {
+        let mut dns = DNS_BUFFER.lock();
+        dns.fill(DnsQueryEntry::empty());
+    }
+    {
+        let table = DNS_RATE_TABLE.lock();
+        for entry in table.iter() {
+            entry.pid.store(0, Ordering::Release);
+            entry.count.store(0, Ordering::Release);
+            entry.window_start.store(0, Ordering::Release);
+            entry.flagged.store(0, Ordering::Release);
+        }
+    }
+    {
+        let mut conns = CONN_TABLE.lock();
+        conns.fill(NetEvent::empty());
+    }
+
     NET_EVENT_IDX.store(0, Ordering::Release);
     DNS_BUFFER_IDX.store(0, Ordering::Release);
     CONN_COUNT.store(0, Ordering::Release);

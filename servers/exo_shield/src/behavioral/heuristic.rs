@@ -34,6 +34,9 @@ pub const RULE_NAME_SIZE: usize = 24;
 /// Maximum behavior pattern size.
 pub const BEHAVIOR_PATTERN_SIZE: usize = 16;
 
+/// Sentinel metric index indicating a pattern-only rule (no metric check).
+pub const METRIC_INDEX_NONE: u8 = u8::MAX;
+
 // ── Behavior type ────────────────────────────────────────────────────────────
 
 /// Type of behavior detectable by heuristics.
@@ -233,25 +236,26 @@ impl HeuristicRule {
         if !self.enabled || self.pattern_len == 0 {
             return false;
         }
-        let plen = self.pattern_len as usize;
+        let plen = (self.pattern_len as usize).min(BEHAVIOR_PATTERN_SIZE);
         if plen > data.len() {
             return false;
         }
         // Subsequence search
         let search_limit = data.len() - plen + 1;
         for pos in 0..search_limit {
-            let mut matched = true;
-            for j in 0..plen {
-                if data[pos + j] != self.pattern[j] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
+            if data[pos..pos + plen] == self.pattern[..plen] {
                 return true;
             }
         }
         false
+    }
+
+    /// Returns `true` if this rule should skip metric evaluation and rely solely on pattern matching.
+    #[inline]
+    fn is_pattern_only(&self) -> bool {
+        self.pattern_len > 0
+            && (self.metric_index == METRIC_INDEX_NONE
+                || (self.op == CompareOp::Eq && self.threshold == 0 && self.upper_bound == 0))
     }
 
     /// Computes the weighted score when the rule triggers.
@@ -374,6 +378,7 @@ impl HeuristicEngineInner {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -385,6 +390,16 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+fn sync_heuristic_rule_count(engine: &HeuristicEngineInner) {
+    let mut active = 0u32;
+    for i in 0..engine.rule_count.min(MAX_HEURISTIC_RULES) {
+        if engine.rules[i].enabled && engine.rules[i].weight > 0 {
+            active += 1;
+        }
+    }
+    RULE_COUNT.store(active, Ordering::Release);
+}
+
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /// Adds a heuristic rule to the engine.
@@ -394,11 +409,11 @@ fn read_tsc() -> u64 {
 pub fn add_rule(rule: &HeuristicRule) -> usize {
     let mut engine = HEURISTIC_ENGINE.lock();
 
-    // Look for a free slot
+    // Reuse an empty (removed) slot only — never clobber a disabled rule.
     for i in 0..engine.rule_count {
-        if !engine.rules[i].enabled {
+        if !engine.rules[i].enabled && engine.rules[i].weight == 0 {
             engine.rules[i] = *rule;
-            RULE_COUNT.fetch_add(1, Ordering::Relaxed);
+            sync_heuristic_rule_count(&engine);
             return i;
         }
     }
@@ -410,7 +425,7 @@ pub fn add_rule(rule: &HeuristicRule) -> usize {
     let idx = engine.rule_count;
     engine.rules[idx] = *rule;
     engine.rule_count += 1;
-    RULE_COUNT.fetch_add(1, Ordering::Relaxed);
+    sync_heuristic_rule_count(&engine);
     idx
 }
 
@@ -423,33 +438,33 @@ pub fn remove_rule(index: usize) -> bool {
     if index >= engine.rule_count {
         return false;
     }
-    if !engine.rules[index].enabled {
+    if !engine.rules[index].enabled && engine.rules[index].weight == 0 {
         return false;
     }
     engine.rules[index] = HeuristicRule::empty();
-    RULE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    sync_heuristic_rule_count(&engine);
     true
 }
 
-/// Enables a rule by index.
+/// Enables a rule by index (idempotent — does not inflate RULE_COUNT on repeat calls).
 pub fn enable_rule(index: usize) -> bool {
     let mut engine = HEURISTIC_ENGINE.lock();
-    if index >= engine.rule_count {
+    if index >= engine.rule_count || engine.rules[index].weight == 0 {
         return false;
     }
     engine.rules[index].enabled = true;
-    RULE_COUNT.fetch_add(1, Ordering::Relaxed);
+    sync_heuristic_rule_count(&engine);
     true
 }
 
-/// Disables a rule by index.
+/// Disables a rule by index (idempotent — does not underflow RULE_COUNT on repeat calls).
 pub fn disable_rule(index: usize) -> bool {
     let mut engine = HEURISTIC_ENGINE.lock();
-    if index >= engine.rule_count {
+    if index >= engine.rule_count || engine.rules[index].weight == 0 {
         return false;
     }
     engine.rules[index].enabled = false;
-    RULE_COUNT.fetch_sub(1, Ordering::Relaxed);
+    sync_heuristic_rule_count(&engine);
     true
 }
 
@@ -531,10 +546,12 @@ pub fn evaluate(pid: u32, metrics: &[u64], data: &[u8]) -> HeuristicResult {
 
         let mut triggered = false;
 
-        // Metric evaluation
-        let metric_idx = rule.metric_index as usize;
-        if metric_idx < metrics.len() {
-            triggered = rule.evaluate_metric(metrics[metric_idx]);
+        // Metric evaluation (skipped for pattern-only rules so metrics[0] == 0 cannot false-trigger).
+        if !rule.is_pattern_only() {
+            let metric_idx = rule.metric_index as usize;
+            if metric_idx < metrics.len() {
+                triggered = rule.evaluate_metric(metrics[metric_idx]);
+            }
         }
 
         // Pattern evaluation (if not already triggered by metric)
@@ -634,7 +651,11 @@ pub fn evaluate_single_rule(rule_index: usize, value: u64, data: &[u8]) -> u32 {
         return 0;
     }
 
-    let mut triggered = rule.evaluate_metric(value);
+    let mut triggered = if rule.is_pattern_only() {
+        false
+    } else {
+        rule.evaluate_metric(value)
+    };
 
     if !triggered && rule.pattern_len > 0 && !data.is_empty() {
         triggered = rule.evaluate_pattern(data);

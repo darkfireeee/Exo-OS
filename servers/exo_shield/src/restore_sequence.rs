@@ -57,7 +57,6 @@ where
     T: FnMut() -> u64,
 {
     let start = now_ms();
-    let deadline = start.saturating_add(budget_ms);
     let mut ready_mask = 0u8;
     let target_mask = ((1u16 << servers.len()) - 1) as u8;
     loop {
@@ -70,14 +69,16 @@ where
         if ready_mask == target_mask {
             return true;
         }
-        if now_ms() >= deadline {
+        if now_ms().saturating_sub(start) >= budget_ms {
             return false;
         }
+        core::hint::spin_loop();
     }
 }
 
 /// Executes Strate 1 parallel restoration waves `R0 -> R1 -> R2`, captures `t5` at the end
-/// of Wave R2 (closing the <= 1 s SLA window), and triggers asynchronous Strate 2 relaunch.
+/// of Wave R2 (closing the <= 1 s SLA window), and triggers asynchronous Strate 2 relaunch
+/// only when all Strate 1 waves succeeded.
 pub fn execute_strate1_restore_waves<P, T, R, N>(
     mut poll_ready: P,
     mut now_ms: T,
@@ -100,8 +101,13 @@ where
     let t5_strate1_ready_tsc = read_tsc();
     let elapsed_ms = now_ms().saturating_sub(start_ms);
 
-    // Trigger Strate 2 asynchronous reconvergence in `init_server` (hors SLA).
-    let strate2_async_triggered = notify_init_strate2();
+    // Trigger Strate 2 asynchronous reconvergence in `init_server` (outside SLA)
+    // only if Strate 1 waves restored cleanly.
+    let strate2_async_triggered = if r0_ready && r1_ready && r2_ready {
+        notify_init_strate2()
+    } else {
+        false
+    };
 
     RestoreWaveOutcome {
         r0_ready,

@@ -24,8 +24,8 @@ pub const IF_TREE_NODES: usize = 63;
 /// Features considered dangerous → very low thresholds
 const DANGEROUS: [usize; 8] = [12, 18, 22, 26, 27, 28, 29, 30];
 
-/// Initial normal depth in Q8.8: IF_MAX_DEPTH/2 * 256 = 640
-const INIT_NORMAL_DEPTH_Q8: u32 = (IF_MAX_DEPTH as u32 / 2) * 256;
+/// Initial normal depth in Q8.8: full benign path depth IF_MAX_DEPTH * 256 = 1280
+const INIT_NORMAL_DEPTH_Q8: u32 = (IF_MAX_DEPTH as u32) * 256;
 
 // ── Node ──────────────────────────────────────────────────────────────────────
 
@@ -98,22 +98,37 @@ impl IsolationForest {
                 self.trees[t][i] = SplitNode::random(&mut state, bias);
             }
         }
+        self.normal_depth_ema_q8 = INIT_NORMAL_DEPTH_Q8;
+        self.cal_count = 0;
     }
 
     fn path_length(&self, tree: usize, fv: &FeatureVector) -> u8 {
         let t = &self.trees[tree];
         let mut idx = 0usize;
         let mut depth = 0u8;
+        let mut outlier_splits = 0u8;
         loop {
             let left = 2 * idx + 1;
-            if left >= IF_TREE_NODES { break; }
+            if left >= IF_TREE_NODES {
+                break;
+            }
             let node = &t[idx];
-            idx = if fv.get(node.feature as usize) <= node.threshold as i32 {
-                left
-            } else {
-                left + 1
-            };
+            let val = fv.get(node.feature as usize) as i64;
+            let thr = node.threshold as i64;
             depth += 1;
+            if val <= thr {
+                idx = left;
+            } else {
+                outlier_splits += 1;
+                // Early isolation: an extreme outlier far above the benign
+                // threshold or consecutive right-hand outlier splits terminates
+                // the path near the root instead of descending to IF_MAX_DEPTH.
+                let isolate_cutoff = thr.saturating_mul(4).max(16);
+                if val > isolate_cutoff || outlier_splits >= 2 {
+                    break;
+                }
+                idx = left + 1;
+            }
         }
         depth
     }
@@ -204,6 +219,8 @@ pub fn iforest_load_trained() -> bool {
             k += 1;
         }
     }
+    f.normal_depth_ema_q8 = INIT_NORMAL_DEPTH_Q8;
+    f.cal_count = 0;
     IF_READY.store(true, Ordering::Release);
     true
 }
@@ -259,8 +276,8 @@ mod tests {
         let s_danger = f.score(&FeatureVector::from_raw(d));
 
         assert!(
-            s_danger >= s_normal,
-            "dangereux={} devrait être >= normal={}", s_danger, s_normal
+            s_danger > s_normal,
+            "dangerous={} should be strictly > normal={}", s_danger, s_normal
         );
     }
 

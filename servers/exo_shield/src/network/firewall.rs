@@ -313,8 +313,7 @@ impl Firewall {
         dst_port: u16,
         protocol: u8,
     ) -> FirewallAction {
-        let mut best_action: Option<FirewallAction> = None;
-        let mut best_priority: u16 = u16::MAX;
+        let mut best: Option<(u16, FirewallAction)> = None;
 
         for i in 0..self.rule_count as usize {
             let rule = &self.rules[i];
@@ -322,14 +321,22 @@ impl Firewall {
                 continue;
             }
             if rule.matches(src_ip, dst_ip, src_port, dst_port, protocol) {
-                if rule.priority < best_priority {
-                    best_priority = rule.priority;
-                    best_action = Some(rule.action());
+                let better = match best {
+                    None => true,
+                    Some((bp, ba)) => {
+                        rule.priority < bp
+                            || (rule.priority == bp
+                                && ba.is_allowed()
+                                && !rule.action().is_allowed())
+                    }
+                };
+                if better {
+                    best = Some((rule.priority, rule.action()));
                 }
             }
         }
 
-        let action = best_action.unwrap_or(self.default_action);
+        let action = best.map(|(_, a)| a).unwrap_or(self.default_action);
         if action.is_allowed() {
             self.packets_allowed.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -417,6 +424,9 @@ pub fn block_pid(pid: u32) -> bool {
 
 /// Remove a PID from the process-level network blocklist.
 pub fn unblock_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let mut blocklist = PID_BLOCKLIST.lock();
     for slot in blocklist.iter_mut() {
         if *slot == pid {
@@ -429,6 +439,9 @@ pub fn unblock_pid(pid: u32) -> bool {
 
 /// Check whether a PID is currently blocked by quarantine policy.
 pub fn is_pid_blocked(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let blocklist = PID_BLOCKLIST.lock();
     blocklist.iter().any(|slot| *slot == pid)
 }

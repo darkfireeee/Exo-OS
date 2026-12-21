@@ -131,93 +131,179 @@ impl PathEntry {
 // Path matcher — supports `*` (any segment) and `**` (any depth)
 // ---------------------------------------------------------------------------
 
-/// Glob-style path matcher operating on byte slices (no alloc).
+/// Canonicalize a POSIX-like byte path into `out`, resolving duplicate slashes,
+/// `.`, and `..` segments without heap allocation.
+///
+/// Returns `None` (fail closed) on empty paths, embedded NUL bytes, relative
+/// traversal above the starting root (`..`), or paths that exceed `MAX_PATH_LEN`.
+pub fn canonicalize_path(raw: &[u8], out: &mut [u8; MAX_PATH_LEN]) -> Option<usize> {
+    if raw.is_empty() || raw.len() > MAX_PATH_LEN {
+        return None;
+    }
+    for &b in raw {
+        if b == 0 {
+            return None;
+        }
+    }
+
+    let is_abs = raw[0] == b'/';
+    let mut seg_starts = [0usize; 64];
+    let mut seg_lens = [0usize; 64];
+    let mut seg_count = 0usize;
+
+    let mut i = 0usize;
+    while i < raw.len() {
+        while i < raw.len() && raw[i] == b'/' {
+            i += 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        let start = i;
+        while i < raw.len() && raw[i] != b'/' {
+            i += 1;
+        }
+        let len = i - start;
+        let seg = &raw[start..start + len];
+        if seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            if seg_count > 0 {
+                seg_count -= 1;
+            } else if !is_abs {
+                // Relative path attempting to escape above working directory: fail closed.
+                return None;
+            }
+            continue;
+        }
+        if seg_count >= seg_starts.len() {
+            return None;
+        }
+        seg_starts[seg_count] = start;
+        seg_lens[seg_count] = len;
+        seg_count += 1;
+    }
+
+    let mut pos = 0usize;
+    if is_abs {
+        out[0] = b'/';
+        pos = 1;
+    }
+    for s in 0..seg_count {
+        if s > 0 {
+            if pos >= MAX_PATH_LEN {
+                return None;
+            }
+            out[pos] = b'/';
+            pos += 1;
+        }
+        let slen = seg_lens[s];
+        if pos + slen > MAX_PATH_LEN {
+            return None;
+        }
+        let src = &raw[seg_starts[s]..seg_starts[s] + slen];
+        out[pos..pos + slen].copy_from_slice(src);
+        pos += slen;
+    }
+    if pos == 0 {
+        return None;
+    }
+    Some(pos)
+}
+
+/// Glob-style path matcher operating on byte slices (no alloc, polynomial-time DP).
 pub struct PathMatcher;
 
 impl PathMatcher {
-    /// Test whether `path` matches `pattern`.
+    /// Test whether `path` matches `pattern` without recursion (ReDoS-proof).
     ///
     /// Supported wildcards:
-    ///   - `*`  matches any sequence of characters **except** `/`
-    ///   - `**` matches any sequence including `/`
-    ///   - `?`  matches exactly one character (not `/`)
+    ///   - `*`   matches any sequence of characters **except** `/`
+    ///   - `**/` matches zero or more complete path segments at a `/` boundary
+    ///   - `**`  matches any sequence including `/`
+    ///   - `?`   matches exactly one character (not `/`)
     pub fn matches(pattern: &[u8], path: &[u8]) -> bool {
-        Self::match_inner(pattern, 0, path, 0)
-    }
-
-    fn match_inner(pat: &[u8], pi: usize, path: &[u8], qi: usize) -> bool {
-        let mut pi = pi;
-        let mut qi = qi;
-
-        loop {
-            // Both exhausted → match
-            if pi == pat.len() && qi == path.len() {
-                return true;
-            }
-            // Pattern exhausted but path remains → no match
-            if pi == pat.len() {
-                return false;
-            }
-            // Check for `**` (double-star)
-            if pi + 1 < pat.len() && pat[pi] == b'*' && pat[pi + 1] == b'*' {
-                // Skip the `**`
-                pi += 2;
-                // Optionally skip a trailing `/` after `**`
-                if pi < pat.len() && pat[pi] == b'/' {
-                    pi += 1;
-                }
-                // Try matching the rest of the pattern at every position
-                let mut k = qi;
-                loop {
-                    if Self::match_inner(pat, pi, path, k) {
-                        return true;
-                    }
-                    if k == path.len() {
-                        return false;
-                    }
-                    k += 1;
-                }
-            }
-            // Path exhausted but pattern remains → only match if remaining
-            // pattern is all `*`
-            if qi == path.len() {
-                while pi < pat.len() && pat[pi] == b'*' {
-                    pi += 1;
-                }
-                return pi == pat.len();
-            }
-            // Single `*` — matches any run of non-`/` characters
-            if pat[pi] == b'*' {
-                pi += 1;
-                let mut k = qi;
-                loop {
-                    if Self::match_inner(pat, pi, path, k) {
-                        return true;
-                    }
-                    if k >= path.len() || path[k] == b'/' {
-                        return false;
-                    }
-                    k += 1;
-                }
-            }
-            // `?` — matches exactly one non-`/` character
-            if pat[pi] == b'?' {
-                if path[qi] == b'/' {
-                    return false;
-                }
-                pi += 1;
-                qi += 1;
-                continue;
-            }
-            // Literal match
-            if pat[pi] == path[qi] {
-                pi += 1;
-                qi += 1;
-                continue;
-            }
-            // Mismatch
+        if pattern.len() > MAX_PATH_LEN || path.len() > MAX_PATH_LEN {
             return false;
         }
+        let n = path.len();
+        let mut dp = [false; MAX_PATH_LEN + 1];
+        let mut next = [false; MAX_PATH_LEN + 1];
+        dp[0] = true;
+
+        let mut pi = 0usize;
+        while pi < pattern.len() {
+            next[..=n].fill(false);
+
+            if pi + 2 < pattern.len()
+                && pattern[pi] == b'*'
+                && pattern[pi + 1] == b'*'
+                && pattern[pi + 2] == b'/'
+            {
+                // `**/` matches zero or more complete path segments starting at
+                // a segment boundary (start of path or immediately after `/`).
+                let mut active = false;
+                for q in 0..=n {
+                    let at_boundary = q == 0 || path[q - 1] == b'/';
+                    if dp[q] && at_boundary {
+                        active = true;
+                        next[q] = true;
+                    } else if active && at_boundary {
+                        next[q] = true;
+                    }
+                }
+                pi += 3;
+            } else if pi + 1 < pattern.len() && pattern[pi] == b'*' && pattern[pi + 1] == b'*' {
+                // `**` matches any run of 0+ bytes including `/`.
+                let mut active = false;
+                for q in 0..=n {
+                    if dp[q] {
+                        active = true;
+                    }
+                    if active {
+                        next[q] = true;
+                    }
+                }
+                pi += 2;
+            } else if pattern[pi] == b'*' {
+                // `*` matches any run of 0+ non-`/` bytes.
+                let mut active = false;
+                for q in 0..=n {
+                    if dp[q] {
+                        active = true;
+                    }
+                    if active {
+                        next[q] = true;
+                    }
+                    if q < n && path[q] == b'/' {
+                        active = false;
+                    }
+                }
+                pi += 1;
+            } else if pattern[pi] == b'?' {
+                // `?` matches exactly one non-`/` byte.
+                for q in 0..n {
+                    if dp[q] && path[q] != b'/' {
+                        next[q + 1] = true;
+                    }
+                }
+                pi += 1;
+            } else {
+                // Literal byte match.
+                let expected = pattern[pi];
+                for q in 0..n {
+                    if dp[q] && path[q] == expected {
+                        next[q + 1] = true;
+                    }
+                }
+                pi += 1;
+            }
+
+            dp[..=n].copy_from_slice(&next[..=n]);
+        }
+
+        dp[n]
     }
 }
 
@@ -340,9 +426,19 @@ impl FsRestrictionConfig {
     // -----------------------------------------------------------------------
 
     /// Check whether `path` is accessible with `requested` mode.
+    ///
+    /// Canonicalizes `path` before rule evaluation so traversal sequences
+    /// (`/tmp/../../etc/shadow`, `/etc//shadow`, `/etc/./shadow`) cannot bypass
+    /// whitelist or blacklist rules. Malformed paths fail closed (`false`).
     pub fn check_access(&self, path: &[u8], requested: AccessMode) -> bool {
-        let wl_mode = self.lookup_whitelist(path);
-        let bl_mode = self.lookup_blacklist(path);
+        let mut canon_buf = [0u8; MAX_PATH_LEN];
+        let Some(canon_len) = canonicalize_path(path, &mut canon_buf) else {
+            return false;
+        };
+        let canon_path = &canon_buf[..canon_len];
+
+        let wl_mode = self.lookup_whitelist(canon_path);
+        let bl_mode = self.lookup_blacklist(canon_path);
 
         match self.policy {
             FsPolicy::WhitelistFirst => {
@@ -434,24 +530,27 @@ impl FsRestrictionConfig {
         best
     }
 
-    /// Walk the blacklist and return the mode bits that are denied.
+    /// Walk the blacklist and return the union (bitwise OR) of all denied mode
+    /// bits across every matching rule so a narrower rule cannot weaken a
+    /// broader denial.
     fn lookup_blacklist(&self, path: &[u8]) -> Option<AccessMode> {
-        let mut best: Option<AccessMode> = None;
-        let mut best_specificity: usize = 0;
+        let mut denied_bits = 0u8;
+        let mut matched = false;
         for i in 0..self.blacklist_count as usize {
             let entry = &self.blacklist[i];
             if !entry.is_active() {
                 continue;
             }
             if PathMatcher::matches(entry.pattern_str(), path) {
-                let spec = entry.pattern_str().len();
-                if spec > best_specificity {
-                    best_specificity = spec;
-                    best = Some(entry.mode());
-                }
+                denied_bits |= entry.mode().bits();
+                matched = true;
             }
         }
-        best
+        if matched {
+            Some(AccessMode::new(denied_bits))
+        } else {
+            None
+        }
     }
 
     /// Byte-wise equality for a pattern entry vs a raw slice.

@@ -24,7 +24,7 @@ const MAX_SEQ_ENTRIES: usize = 256;
 const MAX_SYSCALL_EVENTS: usize = 1024;
 
 /// Maximum number of dangerous syscall numbers tracked.
-const MAX_DANGEROUS_SYSCALLS: usize = 16;
+const MAX_DANGEROUS_SYSCALLS: usize = 32;
 
 /// Maximum sequence length for pattern analysis.
 const MAX_SEQ_LENGTH: usize = 8;
@@ -72,6 +72,22 @@ pub const SYS_BPF: u32 = exo_syscall_abi::SYS_EXO_BPF as u32;
 pub const SYS_KEYCTL: u32 = exo_syscall_abi::SYS_KEYCTL as u32;
 /// perf_event_open (performance monitoring — can leak data).
 pub const SYS_PERF_EVENT_OPEN: u32 = exo_syscall_abi::SYS_PERF_EVENT_OPEN as u32;
+/// Exo-OS native cross-PID memory and debug syscalls.
+pub const SYS_EXO_MEM_COPY_FROM_PID: u32 = exo_syscall_abi::SYS_EXO_MEM_COPY_FROM_PID as u32;
+pub const SYS_EXO_MEM_COPY_TO_PID: u32 = exo_syscall_abi::SYS_EXO_MEM_COPY_TO_PID as u32;
+pub const SYS_EXO_MEM_MAP_PID: u32 = exo_syscall_abi::SYS_EXO_MEM_MAP_PID as u32;
+pub const SYS_EXO_MEM_MPROTECT_PID: u32 = exo_syscall_abi::SYS_EXO_MEM_MPROTECT_PID as u32;
+pub const SYS_EXO_DEBUG_ATTACH: u32 = exo_syscall_abi::SYS_EXO_DEBUG_ATTACH as u32;
+pub const SYS_EXO_DEBUG_REGS: u32 = exo_syscall_abi::SYS_EXO_DEBUG_REGS as u32;
+/// Additional Linux privilege/namespace escalation syscalls.
+pub const SYS_SETRESUID: u32 = exo_syscall_abi::SYS_SETRESUID as u32;
+pub const SYS_SETRESGID: u32 = exo_syscall_abi::SYS_SETRESGID as u32;
+pub const SYS_CAPSET: u32 = exo_syscall_abi::SYS_CAPSET as u32;
+pub const SYS_PIVOT_ROOT: u32 = exo_syscall_abi::SYS_PIVOT_ROOT as u32;
+pub const SYS_IOPL: u32 = exo_syscall_abi::SYS_IOPL as u32;
+pub const SYS_IOPERM: u32 = exo_syscall_abi::SYS_IOPERM as u32;
+pub const SYS_UNSHARE: u32 = exo_syscall_abi::SYS_UNSHARE as u32;
+pub const SYS_MEMFD_CREATE: u32 = exo_syscall_abi::SYS_MEMFD_CREATE as u32;
 
 // ── TSC read ──────────────────────────────────────────────────────────────────
 
@@ -79,6 +95,7 @@ pub const SYS_PERF_EVENT_OPEN: u32 = exo_syscall_abi::SYS_PERF_EVENT_OPEN as u32
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -178,10 +195,12 @@ pub struct SyscallSeqEntry {
     pub seq_pos: u32,
     /// Length of the recorded sequence.
     pub seq_len: u32,
-    /// Whether a known attack pattern was matched.
+    /// Whether a known attack pattern was matched on the most recent syscall (`0xFF` = none).
     pub matched_pattern: u8,
     /// Padding.
     pub _pad: [u8; 3],
+    /// Last update timestamp for true LRU eviction.
+    pub last_tsc: u64,
 }
 
 impl Default for SyscallSeqEntry {
@@ -199,6 +218,7 @@ impl SyscallSeqEntry {
             seq_len: 0,
             matched_pattern: 0xFF,
             _pad: [0; 3],
+            last_tsc: 0,
         }
     }
 }
@@ -241,7 +261,7 @@ static FREQ_TABLE: Mutex<[SyscallFreqEntry; MAX_FREQ_ENTRIES]> =
 static SEQ_TABLE: Mutex<[SyscallSeqEntry; MAX_SEQ_ENTRIES]> =
     Mutex::new([const { SyscallSeqEntry::empty() }; MAX_SEQ_ENTRIES]);
 
-/// Dangerous syscall numbers table.
+/// Dangerous syscall numbers table (Linux x86_64 + native Exo-OS privileged syscalls).
 static DANGEROUS_SYSCALLS: Mutex<[u32; MAX_DANGEROUS_SYSCALLS]> = Mutex::new([
     SYS_PTRACE,
     SYS_EXECVE,
@@ -259,6 +279,22 @@ static DANGEROUS_SYSCALLS: Mutex<[u32; MAX_DANGEROUS_SYSCALLS]> = Mutex::new([
     SYS_PERF_EVENT_OPEN,
     SYS_CLONE,
     SYS_FORK,
+    SYS_EXO_MEM_COPY_FROM_PID,
+    SYS_EXO_MEM_COPY_TO_PID,
+    SYS_EXO_MEM_MAP_PID,
+    SYS_EXO_MEM_MPROTECT_PID,
+    SYS_EXO_DEBUG_ATTACH,
+    SYS_EXO_DEBUG_REGS,
+    SYS_SETRESUID,
+    SYS_SETRESGID,
+    SYS_CAPSET,
+    SYS_PIVOT_ROOT,
+    SYS_IOPL,
+    SYS_IOPERM,
+    SYS_UNSHARE,
+    SYS_MEMFD_CREATE,
+    u32::MAX,
+    u32::MAX,
 ]);
 
 /// Known attack patterns:
@@ -320,6 +356,9 @@ fn store_syscall_event(event: SyscallEvent) {
 
 /// Check if a syscall number is in the dangerous list.
 fn is_dangerous_syscall(syscall_nr: u32) -> bool {
+    if syscall_nr == u32::MAX {
+        return false;
+    }
     let table = DANGEROUS_SYSCALLS.lock();
     for i in 0..MAX_DANGEROUS_SYSCALLS {
         if table[i] == syscall_nr {
@@ -345,7 +384,7 @@ fn update_freq(pid: u32) -> bool {
                 table[i].flagged = 0;
                 return false;
             }
-            table[i].count += 1;
+            table[i].count = table[i].count.saturating_add(1);
             if table[i].count >= SYSCALL_RATE_THRESHOLD && table[i].flagged == 0 {
                 table[i].flagged = 1;
                 RATE_ANOMALIES.fetch_add(1, Ordering::Relaxed);
@@ -413,12 +452,12 @@ fn update_sequence(pid: u32, syscall_nr: u32) -> u8 {
             let slot = match slot {
                 Some(s) => s,
                 None => {
-                    // Evict oldest (lowest seq_len with smallest timestamp)
+                    // Evict the least recently updated slot (true LRU, not lowest seq_len).
                     let mut evict = 0usize;
-                    let mut min_len = u32::MAX;
+                    let mut oldest_tsc = u64::MAX;
                     for i in 0..MAX_SEQ_ENTRIES {
-                        if table[i].seq_len < min_len {
-                            min_len = table[i].seq_len;
+                        if table[i].last_tsc <= oldest_tsc {
+                            oldest_tsc = table[i].last_tsc;
                             evict = i;
                         }
                     }
@@ -430,17 +469,21 @@ fn update_sequence(pid: u32, syscall_nr: u32) -> u8 {
             table[slot].seq_pos = 0;
             table[slot].seq_len = 0;
             table[slot].matched_pattern = 0xFF;
+            table[slot].last_tsc = 0;
             slot
         }
     };
 
-    // Append syscall to the sequence ring
+    // Append syscall to the sequence ring and clear any stale match so an
+    // earlier match does not stay sticky forever on subsequent benign syscalls.
     let pos = table[idx].seq_pos as usize % MAX_SEQ_LENGTH;
     table[idx].sequence[pos] = syscall_nr;
     table[idx].seq_pos = table[idx].seq_pos.wrapping_add(1) % MAX_SEQ_LENGTH as u32;
     if table[idx].seq_len < MAX_SEQ_LENGTH as u32 {
         table[idx].seq_len += 1;
     }
+    table[idx].last_tsc = read_tsc();
+    table[idx].matched_pattern = 0xFF;
 
     // Check against known attack patterns
     let effective_len = table[idx].seq_len as usize;
@@ -514,7 +557,18 @@ pub fn pre_syscall_check(pid: u32, syscall_nr: u32, _args: [u64; 3]) -> bool {
         }
 
         // Privilege-sensitive host syscalls are blocked outside PID 0 / PID 1
-        if matches!(syscall_nr, SYS_REBOOT | SYS_MOUNT | SYS_CHROOT) && pid > 1 {
+        if matches!(
+            syscall_nr,
+            SYS_REBOOT
+                | SYS_MOUNT
+                | SYS_CHROOT
+                | SYS_PIVOT_ROOT
+                | SYS_IOPL
+                | SYS_IOPERM
+                | SYS_EXO_DEBUG_ATTACH
+                | SYS_EXO_DEBUG_REGS
+        ) && pid > 1
+        {
             BLOCKED_SYSCALLS.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -577,9 +631,28 @@ pub fn detect_dangerous_syscall(syscall_nr: u32) -> Option<u32> {
     if is_dangerous_syscall(syscall_nr) {
         // Determine danger level
         let level = match syscall_nr {
-            SYS_PTRACE | SYS_KEXEC_LOAD | SYS_INIT_MODULE | SYS_REBOOT => 3u8,
-            SYS_MOUNT | SYS_CHROOT | SYS_SETUID | SYS_SETGID => 2u8,
-            SYS_EXECVE | SYS_CLONE | SYS_FORK => 1u8,
+            SYS_PTRACE
+            | SYS_KEXEC_LOAD
+            | SYS_INIT_MODULE
+            | SYS_REBOOT
+            | SYS_IOPL
+            | SYS_IOPERM
+            | SYS_EXO_DEBUG_ATTACH
+            | SYS_EXO_DEBUG_REGS
+            | SYS_EXO_MEM_COPY_TO_PID
+            | SYS_EXO_MEM_MPROTECT_PID => 3u8,
+            SYS_MOUNT
+            | SYS_CHROOT
+            | SYS_PIVOT_ROOT
+            | SYS_SETUID
+            | SYS_SETGID
+            | SYS_SETRESUID
+            | SYS_SETRESGID
+            | SYS_CAPSET
+            | SYS_UNSHARE
+            | SYS_EXO_MEM_COPY_FROM_PID
+            | SYS_EXO_MEM_MAP_PID => 2u8,
+            SYS_EXECVE | SYS_CLONE | SYS_FORK | SYS_MEMFD_CREATE => 1u8,
             SYS_PRCTL | SYS_DELETE_MODULE | SYS_BPF | SYS_KEYCTL | SYS_PERF_EVENT_OPEN => 1u8,
             _ => 0u8,
         };
@@ -698,8 +771,20 @@ pub fn get_syscall_stats() -> SyscallStats {
     }
 }
 
-/// Resets the syscall hook subsystem.
+/// Resets the syscall hook subsystem and clears all retained tables.
 pub fn syscall_hooks_init() {
+    {
+        let mut events = SYSCALL_EVENTS.lock();
+        events.fill(SyscallEvent::empty());
+    }
+    {
+        let mut freq = FREQ_TABLE.lock();
+        freq.fill(SyscallFreqEntry::empty());
+    }
+    {
+        let mut seqs = SEQ_TABLE.lock();
+        seqs.fill(SyscallSeqEntry::empty());
+    }
     SYSCALL_EVENT_IDX.store(0, Ordering::Release);
     TOTAL_SYSCALLS.store(0, Ordering::Release);
     DANGEROUS_SYSCALL_COUNT.store(0, Ordering::Release);

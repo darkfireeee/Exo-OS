@@ -49,6 +49,7 @@ const MAX_SCAN_HITS: usize = 64;
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -377,32 +378,28 @@ pub fn post_alloc_monitor(pid: u32, addr: u64, size: u64, flags: u8) {
     };
 
     let mut table = ALLOC_TABLE.lock();
-    let count = ALLOC_COUNT.load(Ordering::Acquire) as usize;
-    if count < MAX_ALLOC_RECORDS {
-        table[count] = record;
-        ALLOC_COUNT.fetch_add(1, Ordering::Release);
-    } else {
-        // Find an inactive slot or evict the oldest
-        let mut replaced = false;
-        for i in 0..MAX_ALLOC_RECORDS {
-            if table[i].flags & 1 == 0 {
-                table[i] = record;
-                replaced = true;
-                break;
-            }
-        }
-        if !replaced {
-            let mut oldest_idx = 0usize;
-            let mut oldest_tsc = u64::MAX;
-            for i in 0..MAX_ALLOC_RECORDS {
-                if table[i].timestamp < oldest_tsc {
-                    oldest_tsc = table[i].timestamp;
-                    oldest_idx = i;
-                }
-            }
-            table[oldest_idx] = record;
+    let mut inserted = false;
+    for slot in table.iter_mut() {
+        if slot.flags & 1 == 0 {
+            *slot = record;
+            inserted = true;
+            break;
         }
     }
+    if !inserted {
+        let mut oldest_idx = 0usize;
+        let mut oldest_tsc = u64::MAX;
+        for (i, slot) in table.iter().enumerate() {
+            if slot.timestamp < oldest_tsc {
+                oldest_tsc = slot.timestamp;
+                oldest_idx = i;
+            }
+        }
+        table[oldest_idx] = record;
+    }
+    let active = table.iter().filter(|r| r.flags & 1 != 0).count() as u32;
+    ALLOC_COUNT.store(active, Ordering::Release);
+    drop(table);
 
     // Oversized allocation event
     if size > MAX_NORMAL_ALLOC as u64 {
@@ -419,28 +416,64 @@ pub fn post_alloc_monitor(pid: u32, addr: u64, size: u64, flags: u8) {
     }
 }
 
+/// Updates the stored canary snapshot for a tracked allocation (e.g. from an
+/// out-of-band boundary read or host test harness).
+pub fn update_allocation_canary(pid: u32, addr: u64, observed_canary: u32) -> bool {
+    let mut table = ALLOC_TABLE.lock();
+    for entry in table.iter_mut() {
+        if (entry.flags & 1 != 0) && entry.pid == pid && entry.addr == addr {
+            entry.canary = observed_canary;
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects buffer overflow by checking the canary value of a tracked allocation.
 ///
 /// Returns `Some(true)` if the canary is corrupted (overflow detected),
 /// `Some(false)` if the canary is intact, `None` if the allocation
 /// is not tracked.
 ///
-/// In a real bare-metal kernel, the canary would be written at
-/// `addr + size` by the kernel. This function checks the stored
-/// canary value against the expected `CANARY_VALUE`.
+/// On bare-metal (`target_os = "none"`), reads the live 4-byte boundary word
+/// at `addr + size` via `SYS_EXO_MEM_COPY_FROM_PID` when reachable, falling
+/// back to the stored canary snapshot.
 pub fn detect_buffer_overflow(pid: u32, addr: u64) -> Option<bool> {
-    let table = ALLOC_TABLE.lock();
+    let mut table = ALLOC_TABLE.lock();
 
     for i in 0..MAX_ALLOC_RECORDS {
-        let entry = &table[i];
+        let entry = &mut table[i];
         if entry.flags & 1 == 0 {
             continue;
         }
         if entry.pid == pid && entry.addr == addr {
-            // Check canary: if the stored canary doesn't match,
-            // the buffer was overwritten past its boundary
-            let canary_ok = entry.canary == CANARY_VALUE;
-            if !canary_ok {
+            #[cfg(target_os = "none")]
+            {
+                if pid > 1 && entry.size > 0 {
+                    if let Some(canary_addr) = entry.addr.checked_add(entry.size) {
+                        let mut raw = [0u8; 4];
+                        // SAFETY: `raw` is a valid 4-byte stack buffer for read-only kernel copy.
+                        let rc = unsafe {
+                            exo_syscall_abi::syscall5(
+                                exo_syscall_abi::SYS_EXO_MEM_COPY_FROM_PID,
+                                pid as u64,
+                                canary_addr,
+                                raw.as_mut_ptr() as u64,
+                                4,
+                                0,
+                            )
+                        };
+                        if rc == 4 {
+                            entry.canary = u32::from_le_bytes(raw);
+                        }
+                    }
+                }
+            }
+
+            let overflow_detected = entry.canary != CANARY_VALUE;
+            let entry_size = entry.size;
+            drop(table);
+            if overflow_detected {
                 OVERFLOW_DETECTIONS.fetch_add(1, Ordering::Relaxed);
 
                 let event = MemEvent {
@@ -449,40 +482,44 @@ pub fn detect_buffer_overflow(pid: u32, addr: u64) -> Option<bool> {
                     flags: 0,
                     _pad: 0,
                     addr,
-                    size: entry.size,
+                    size: entry_size,
                     timestamp: read_tsc(),
                 };
                 store_mem_event(event);
             }
-            return Some(canary_ok);
+            return Some(overflow_detected);
         }
     }
     None
 }
 
-/// Detects use-after-free by checking if an address being accessed
-/// is in the freed-region quarantine.
+/// Detects use-after-free by checking if an address being accessed by `pid`
+/// falls within a quarantined freed region belonging to the SAME `pid`.
 ///
-/// Returns `Some(FreedRegion)` if UAF is detected (the address falls
-/// within a quarantined freed region), `None` otherwise.
+/// Returns `Some(FreedRegion)` if UAF is detected, `None` otherwise.
 pub fn detect_use_after_free(pid: u32, addr: u64) -> Option<FreedRegion> {
+    if pid == 0 {
+        return None;
+    }
     let mut table = FREED_TABLE.lock();
     let now = read_tsc();
 
     for i in 0..MAX_FREED_REGIONS {
-        let entry = &table[i];
-        if entry.active == 0 {
+        if table[i].active == 0 || table[i].pid != pid {
             continue;
         }
 
-        // Check if address falls within this freed region
-        let region_start = entry.addr;
-        let region_end = entry.addr.wrapping_add(entry.size);
+        // Overflow-safe upper bound check within this PID's virtual address space.
+        let region_start = table[i].addr;
+        let region_end = match region_start.checked_add(table[i].size) {
+            Some(end) => end,
+            None => u64::MAX,
+        };
         if addr >= region_start && addr < region_end {
-            // Check if quarantine period has expired
-            let elapsed = now.wrapping_sub(entry.free_timestamp);
+            let elapsed = now.wrapping_sub(table[i].free_timestamp);
             if elapsed < UAF_QUARANTINE_TSC {
-                // Still in quarantine → UAF detected
+                let matched = table[i];
+                drop(table);
                 UAF_DETECTIONS.fetch_add(1, Ordering::Relaxed);
 
                 let event = MemEvent {
@@ -491,16 +528,17 @@ pub fn detect_use_after_free(pid: u32, addr: u64) -> Option<FreedRegion> {
                     flags: 0,
                     _pad: 0,
                     addr,
-                    size: 0,
+                    size: matched.size,
                     timestamp: now,
                 };
                 store_mem_event(event);
 
-                return Some(*entry);
+                return Some(matched);
             } else {
-                // Quarantine expired — release this entry
+                // Quarantine expired — release this entry and sync count accurately.
                 table[i].active = 0;
-                FREED_COUNT.fetch_sub(1, Ordering::Release);
+                let active = table.iter().filter(|r| r.active != 0).count() as u32;
+                FREED_COUNT.store(active, Ordering::Release);
             }
         }
     }
@@ -514,7 +552,7 @@ pub fn record_free(pid: u32, addr: u64) {
 
     let now = read_tsc();
 
-    // Find the allocation record to get its size
+    // Find the allocation record to get its size and decrement active count.
     let mut size = 0u64;
     {
         let mut table = ALLOC_TABLE.lock();
@@ -525,6 +563,8 @@ pub fn record_free(pid: u32, addr: u64) {
                 break;
             }
         }
+        let active = table.iter().filter(|r| r.flags & 1 != 0).count() as u32;
+        ALLOC_COUNT.store(active, Ordering::Release);
     }
 
     // Record the free event
@@ -551,40 +591,38 @@ pub fn record_free(pid: u32, addr: u64) {
         };
 
         let mut table = FREED_TABLE.lock();
-        let count = FREED_COUNT.load(Ordering::Acquire) as usize;
 
-        // First try to release expired entries
-        for i in 0..MAX_FREED_REGIONS {
-            if table[i].active != 0 {
-                let elapsed = now.wrapping_sub(table[i].free_timestamp);
-                if elapsed >= UAF_QUARANTINE_TSC {
-                    table[i] = freed;
-                    return;
+        // First try to reclaim an expired entry or an inactive slot.
+        let mut slot_idx = None;
+        for (i, entry) in table.iter().enumerate() {
+            if entry.active == 0 {
+                slot_idx = Some(i);
+                break;
+            }
+            if now.wrapping_sub(entry.free_timestamp) >= UAF_QUARANTINE_TSC {
+                slot_idx = Some(i);
+                break;
+            }
+        }
+
+        let target_idx = match slot_idx {
+            Some(idx) => idx,
+            None => {
+                // Evict the oldest quarantined entry.
+                let mut oldest_idx = 0usize;
+                let mut oldest_tsc = u64::MAX;
+                for (i, entry) in table.iter().enumerate() {
+                    if entry.free_timestamp < oldest_tsc {
+                        oldest_tsc = entry.free_timestamp;
+                        oldest_idx = i;
+                    }
                 }
+                oldest_idx
             }
-        }
-
-        // Then use an inactive slot
-        if count < MAX_FREED_REGIONS {
-            for i in 0..MAX_FREED_REGIONS {
-                if table[i].active == 0 {
-                    table[i] = freed;
-                    FREED_COUNT.fetch_add(1, Ordering::Release);
-                    return;
-                }
-            }
-        }
-
-        // Evict the oldest quarantined entry
-        let mut oldest_idx = 0usize;
-        let mut oldest_tsc = u64::MAX;
-        for i in 0..MAX_FREED_REGIONS {
-            if table[i].active != 0 && table[i].free_timestamp < oldest_tsc {
-                oldest_tsc = table[i].free_timestamp;
-                oldest_idx = i;
-            }
-        }
-        table[oldest_idx] = freed;
+        };
+        table[target_idx] = freed;
+        let active = table.iter().filter(|r| r.active != 0).count() as u32;
+        FREED_COUNT.store(active, Ordering::Release);
     }
 }
 
@@ -649,11 +687,13 @@ pub fn scan_memory_region(
             const CHUNK: usize = 512;
             const MAX_REMOTE_SCAN: usize = 16 * 1024;
             let total = (region_size as usize).min(MAX_REMOTE_SCAN);
+            let max_hits = hits.len().min(MAX_SCAN_HITS);
             let mut buf = [0u8; CHUNK];
             let mut offset = 0usize;
             let mut found = 0usize;
-            while offset < total && found < hits.len().min(MAX_SCAN_HITS) {
+            while offset + pat_len <= total && found < max_hits {
                 let n = (total - offset).min(CHUNK);
+                // SAFETY: `buf` is a valid stack buffer of length `CHUNK >= n`.
                 let rc = unsafe {
                     exo_syscall_abi::syscall5(
                         exo_syscall_abi::SYS_EXO_MEM_COPY_FROM_PID,
@@ -672,9 +712,9 @@ pub fn scan_memory_region(
                     region_start.wrapping_add(offset as u64),
                     &buf[..read_len],
                     pat,
-                    &mut hits[found..],
+                    &mut hits[found..max_hits],
                 );
-                if read_len < n {
+                if read_len < n || offset + read_len >= total {
                     break;
                 }
                 offset += read_len.saturating_sub(pat_len.saturating_sub(1)).max(1);
@@ -805,8 +845,30 @@ pub fn query_mem_events_for_pid(pid: u32, out: &mut [MemEvent]) -> usize {
     written
 }
 
-/// Resets the memory hook subsystem.
+/// Resets the memory hook subsystem and clears all retained tables.
 pub fn mem_hooks_init() {
+    {
+        let mut events = MEM_EVENTS.lock();
+        events.fill(MemEvent::empty());
+    }
+    {
+        let mut allocs = ALLOC_TABLE.lock();
+        allocs.fill(AllocRecord::empty());
+    }
+    {
+        let mut freed = FREED_TABLE.lock();
+        freed.fill(FreedRegion::empty());
+    }
+    {
+        let rates = ALLOC_RATE_TABLE.lock();
+        for entry in rates.iter() {
+            entry.pid.store(0, Ordering::Release);
+            entry.count.store(0, Ordering::Release);
+            entry.window_start.store(0, Ordering::Release);
+            entry.flagged.store(0, Ordering::Release);
+        }
+    }
+
     MEM_EVENT_IDX.store(0, Ordering::Release);
     ALLOC_COUNT.store(0, Ordering::Release);
     FREED_COUNT.store(0, Ordering::Release);

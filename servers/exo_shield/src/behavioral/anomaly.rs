@@ -156,11 +156,11 @@ impl Baseline {
     }
 
     /// Updates the baseline with a new observation.
-    /// Uses the EMA formula for mean and variance.
+    /// Uses the EMA formula for mean (Q8 = ×256) and variance (Q16 = ×256²).
     pub fn update(&mut self, value: u64) {
-        let value_fixed = value * 256; // Fixed-point ×256
+        let value_fixed = value.saturating_mul(256); // Fixed-point ×256
 
-        self.sample_count += 1;
+        self.sample_count = self.sample_count.saturating_add(1);
         self.sum = self.sum.wrapping_add(value);
 
         if value < self.min_value {
@@ -175,28 +175,24 @@ impl Baseline {
             self.ema_mean = value_fixed;
             self.ema_variance = 0;
         } else {
-            // EMA update
-            let delta = if value_fixed >= self.ema_mean {
-                value_fixed - self.ema_mean
-            } else {
-                self.ema_mean - value_fixed
-            };
-
-            // New mean: ema_mean = ema_mean + alpha * (value - ema_mean)
-            let adjustment = (delta * EMA_ALPHA) / 256;
+            // EMA mean update (Q8)
+            let delta = value_fixed.abs_diff(self.ema_mean);
+            let adjustment = ((delta as u128).saturating_mul(EMA_ALPHA as u128) / 256) as u64;
             if value_fixed >= self.ema_mean {
                 self.ema_mean = self.ema_mean.saturating_add(adjustment);
             } else {
                 self.ema_mean = self.ema_mean.saturating_sub(adjustment);
             }
 
-            // New variance: ema_variance = (1-alpha) * ema_variance + alpha * delta^2
-            // To avoid overflow, use delta/256 instead of delta
-            let delta_scaled = delta / 256;
-            let delta_sq = delta_scaled.saturating_mul(delta_scaled);
-            let var_adjustment = (delta_sq * EMA_ALPHA) / 256;
-            let old_var_scaled = (self.ema_variance * (256 - EMA_ALPHA)) / 256;
-            self.ema_variance = old_var_scaled.saturating_add(var_adjustment);
+            // EMA variance update in true Q16 (×256²) using u128 to avoid overflow
+            // while preserving sub-integer standard deviation precision.
+            let delta_sq = (delta as u128).saturating_mul(delta as u128);
+            let var_adjustment = (delta_sq.saturating_mul(EMA_ALPHA as u128)) / 256;
+            let old_var_scaled =
+                ((self.ema_variance as u128).saturating_mul((256 - EMA_ALPHA) as u128)) / 256;
+            self.ema_variance = old_var_scaled
+                .saturating_add(var_adjustment)
+                .min(u64::MAX as u128) as u64;
         }
 
         self.active = true;
@@ -208,12 +204,11 @@ impl Baseline {
     }
 
     /// Returns the standard deviation (rounded to integer).
-    /// Variance is scaled by ×256², so sqrt(variance)/256 = σ.
+    /// Variance is scaled by ×256², so `isqrt(ema_variance) / 256 == σ`.
     pub fn std_dev(&self) -> u64 {
         if self.ema_variance == 0 {
             return 0;
         }
-        // Integer square root approximation (Newton's method)
         isqrt(self.ema_variance) / 256
     }
 
@@ -226,46 +221,37 @@ impl Baseline {
             return 0; // Insufficient data
         }
 
-        let sigma = self.std_dev();
-        if sigma == 0 {
-            // If σ = 0, any deviation is significant
-            let mean = self.mean();
-            if value == mean {
-                return 0;
-            }
-            let diff = if value > mean {
-                value - mean
-            } else {
-                mean - value
-            };
-            return if diff > 0 { MAX_DEVIATION_SCORE } else { 0 };
+        let value_fixed = value.saturating_mul(256);
+        let diff_q8 = value_fixed.abs_diff(self.ema_mean);
+        if diff_q8 == 0 {
+            return 0;
         }
 
-        let mean = self.mean();
-        let diff = if value > mean {
-            value - mean
-        } else {
-            mean - value
-        };
+        // Standard deviation in Q8 (×256) preserves fractional σ < 1.0 accurately.
+        let sigma_q8 = isqrt(self.ema_variance);
+        if sigma_q8 == 0 {
+            return MAX_DEVIATION_SCORE;
+        }
 
-        // Score = (diff / sigma) * 10
-        let score = (diff * 10) / sigma;
-        score.min(MAX_DEVIATION_SCORE as u64) as u32
+        let score = ((diff_q8 as u128).saturating_mul(10)) / (sigma_q8 as u128);
+        score.min(MAX_DEVIATION_SCORE as u128) as u32
     }
 }
 
-/// Integer square root (Newton's method).
+/// Overflow-safe integer square root (exact `floor(sqrt(n))` for all `u64`, including `u64::MAX`).
 fn isqrt(n: u64) -> u64 {
-    if n == 0 {
-        return 0;
+    if n < 2 {
+        return n;
     }
-    let mut x = n;
-    let mut y = (n + 1) / 2;
-    while y < x {
+    let shift = (64 - n.leading_zeros()).div_ceil(2);
+    let mut x = 1u64 << shift;
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
         x = y;
-        y = (x + n / x) / 2;
     }
-    x
 }
 
 // ── Anomaly threshold ────────────────────────────────────────────────────────
@@ -370,6 +356,7 @@ impl AnomalyDetectorInner {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",

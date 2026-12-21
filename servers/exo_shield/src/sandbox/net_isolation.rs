@@ -182,21 +182,41 @@ impl BandwidthLimit {
     }
 
     /// Check whether transmitting `nbytes` at `now` ticks would exceed the
-    /// limit.  Returns `true` if the transmission is allowed.
+    /// limit. Returns `true` if the transmission is allowed.
+    ///
+    /// Rejected transmissions never poison `consumed`, and arithmetic is
+    /// overflow-safe across tick wraparound and large `nbytes`.
     pub fn check_and_account(&self, nbytes: u64, now: u64) -> bool {
         if self.bytes_per_sec == 0 {
             return true; // unlimited
         }
-        let start = self.window_start.load(Ordering::Acquire);
-        if now >= start + self.window_ticks {
-            // New window — reset counter.
-            self.consumed.store(nbytes, Ordering::Release);
-            self.window_start.store(now, Ordering::Release);
-            return nbytes <= self.bytes_per_sec;
+        if nbytes > self.bytes_per_sec {
+            return false;
         }
-        // Same window — add to consumed.
-        let prev = self.consumed.fetch_add(nbytes, Ordering::AcqRel);
-        prev + nbytes <= self.bytes_per_sec
+        let start = self.window_start.load(Ordering::Acquire);
+        if self.window_ticks == 0 || now.saturating_sub(start) >= self.window_ticks {
+            // New window — reset counter and account this transmission.
+            self.window_start.store(now, Ordering::Release);
+            self.consumed.store(nbytes, Ordering::Release);
+            return true;
+        }
+        // Same window — CAS loop so rejected requests do not inflate `consumed`.
+        loop {
+            let cur = self.consumed.load(Ordering::Acquire);
+            let Some(next) = cur.checked_add(nbytes) else {
+                return false;
+            };
+            if next > self.bytes_per_sec {
+                return false;
+            }
+            if self
+                .consumed
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 
     /// Reset the bandwidth counter (e.g. on rate-limit policy change).
@@ -234,12 +254,14 @@ pub struct NetIsolationConfig {
     bw_out: BandwidthLimit,
     /// Inbound bandwidth limit.
     bw_in: BandwidthLimit,
+    /// Default posture when port/host allowlists are empty (`false` = fail closed).
+    default_allow: bool,
     /// Generation counter for cache invalidation.
     generation: AtomicU32,
 }
 
 impl NetIsolationConfig {
-    /// Create a default config that denies everything.
+    /// Create a default config that denies everything (fail-closed).
     pub const fn new_deny_all() -> Self {
         Self {
             allowed_ports: [0u16; MAX_ALLOWED_PORTS],
@@ -249,6 +271,7 @@ impl NetIsolationConfig {
             proto_filter: ProtocolFilter::new(ProtocolFilter::NONE),
             bw_out: BandwidthLimit::unlimited(),
             bw_in: BandwidthLimit::unlimited(),
+            default_allow: false,
             generation: AtomicU32::new(0),
         }
     }
@@ -263,6 +286,7 @@ impl NetIsolationConfig {
             proto_filter: ProtocolFilter::new(ProtocolFilter::ALL),
             bw_out: BandwidthLimit::unlimited(),
             bw_in: BandwidthLimit::unlimited(),
+            default_allow: true,
             generation: AtomicU32::new(0),
         }
     }
@@ -306,10 +330,12 @@ impl NetIsolationConfig {
     }
 
     /// Check whether a port is allowed.
+    ///
+    /// When no ports are explicitly listed, falls back to `default_allow`
+    /// (`false` for `new_deny_all()`, `true` for `new_allow_all()`).
     pub fn is_port_allowed(&self, port: u16) -> bool {
-        // If no ports are listed, the protocol filter decides.
         if self.port_count == 0 {
-            return true;
+            return self.default_allow;
         }
         for i in 0..self.port_count as usize {
             if self.allowed_ports[i] == port {
@@ -323,8 +349,16 @@ impl NetIsolationConfig {
     // Host management
     // -----------------------------------------------------------------------
 
-    /// Add a host pattern to the allowed list.  Returns `false` if full.
+    /// Add a host pattern to the allowed list (deduplicated case-insensitively).
+    /// Returns `false` if full.
     pub fn add_host(&mut self, entry: HostEntry) -> bool {
+        for i in 0..self.host_count as usize {
+            if self.allowed_hosts[i].is_active()
+                && Self::host_eq(&self.allowed_hosts[i], entry.pattern_str())
+            {
+                return true;
+            }
+        }
         if self.host_count as usize >= MAX_ALLOWED_HOSTS {
             return false;
         }
@@ -351,10 +385,13 @@ impl NetIsolationConfig {
         false
     }
 
-    /// Check whether a hostname is allowed using glob matching.
+    /// Check whether a hostname is allowed using case-insensitive glob matching.
+    ///
+    /// When no host patterns are listed, falls back to `default_allow`
+    /// (`false` for `new_deny_all()`, `true` for `new_allow_all()`).
     pub fn is_host_allowed(&self, hostname: &[u8]) -> bool {
         if self.host_count == 0 {
-            return true;
+            return self.default_allow;
         }
         for i in 0..self.host_count as usize {
             let entry = &self.allowed_hosts[i];
@@ -437,7 +474,7 @@ impl NetIsolationConfig {
         p.len() == pattern.len() && {
             let mut i = 0;
             while i < p.len() {
-                if p[i] != pattern[i] {
+                if p[i].to_ascii_lowercase() != pattern[i].to_ascii_lowercase() {
                     return false;
                 }
                 i += 1;
@@ -448,11 +485,11 @@ impl NetIsolationConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Simple glob matcher for hostnames (supports `*` only)
+// Simple glob matcher for hostnames (supports `*` only, ASCII case-insensitive)
 // ---------------------------------------------------------------------------
 
 /// Glob match for hostnames: `*` matches any sequence of characters,
-/// all other bytes are compared literally.
+/// all other bytes are compared ASCII case-insensitively per DNS rules.
 pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     let mut pi = 0usize;
     let mut ti = 0usize;
@@ -469,7 +506,10 @@ pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
             pi += 1;
             continue;
         }
-        if pi < pattern.len() && ti < text.len() && pattern[pi] == text[ti] {
+        if pi < pattern.len()
+            && ti < text.len()
+            && pattern[pi].to_ascii_lowercase() == text[ti].to_ascii_lowercase()
+        {
             pi += 1;
             ti += 1;
             continue;

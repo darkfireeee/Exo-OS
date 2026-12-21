@@ -309,6 +309,7 @@ fn crc32(data: &[u8]) -> u32 {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -318,6 +319,170 @@ fn read_tsc() -> u64 {
         );
     }
     ((hi as u64) << 32) | lo as u64
+}
+
+// ── Deterministic wire codec (zero unsafe, zero uninitialized padding) ────────
+
+const REPORT_HEADER_WIRE_SIZE: usize = 16;
+const THREAT_WIRE_SIZE: usize = 1 + 1 + 4 + 4 + 4 + 8 + 8 + 8; // 38
+const INCIDENT_WIRE_SIZE: usize = 1 + 1 + 4 + 4 + 4 + 8 + 4; // 26
+const RECOMMENDATION_WIRE_SIZE: usize = 1 + 1 + 4 + 4 + 8; // 18
+const REPORT_BODY_WIRE_SIZE: usize = 20
+    + MAX_THREATS * THREAT_WIRE_SIZE
+    + MAX_INCIDENTS * INCIDENT_WIRE_SIZE
+    + MAX_RECOMMENDATIONS * RECOMMENDATION_WIRE_SIZE; // 884
+
+fn write_u32_le(buf: &mut [u8], pos: &mut usize, v: u32) {
+    buf[*pos..*pos + 4].copy_from_slice(&v.to_le_bytes());
+    *pos += 4;
+}
+
+fn write_u64_le(buf: &mut [u8], pos: &mut usize, v: u64) {
+    buf[*pos..*pos + 8].copy_from_slice(&v.to_le_bytes());
+    *pos += 8;
+}
+
+fn read_u32_le(buf: &[u8], pos: &mut usize) -> u32 {
+    let v = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+    *pos += 4;
+    v
+}
+
+fn read_u64_le(buf: &[u8], pos: &mut usize) -> u64 {
+    let v = u64::from_le_bytes([
+        buf[*pos],
+        buf[*pos + 1],
+        buf[*pos + 2],
+        buf[*pos + 3],
+        buf[*pos + 4],
+        buf[*pos + 5],
+        buf[*pos + 6],
+        buf[*pos + 7],
+    ]);
+    *pos += 8;
+    v
+}
+
+fn encode_report_body(report: &Report, out: &mut [u8; REPORT_BODY_WIRE_SIZE]) {
+    let mut pos = 0usize;
+    write_u32_le(out, &mut pos, report.version);
+    write_u64_le(out, &mut pos, report.timestamp);
+    out[pos] = report.overall_threat_level;
+    pos += 1;
+    write_u32_le(out, &mut pos, report.total_events_analyzed);
+    out[pos] = report.threat_count;
+    pos += 1;
+    out[pos] = report.incident_count;
+    pos += 1;
+    out[pos] = report.recommendation_count;
+    pos += 1;
+
+    for t in &report.threats {
+        out[pos] = t.category;
+        pos += 1;
+        out[pos] = t.severity;
+        pos += 1;
+        write_u32_le(out, &mut pos, t.event_count);
+        write_u32_le(out, &mut pos, t.primary_pid);
+        write_u32_le(out, &mut pos, t.secondary_pid);
+        write_u64_le(out, &mut pos, t.first_seen);
+        write_u64_le(out, &mut pos, t.last_seen);
+        write_u64_le(out, &mut pos, t.description_hash);
+    }
+
+    for inc in &report.incidents {
+        out[pos] = inc.event_type;
+        pos += 1;
+        out[pos] = inc.severity;
+        pos += 1;
+        write_u32_le(out, &mut pos, inc.pid);
+        write_u32_le(out, &mut pos, inc.detail1);
+        write_u32_le(out, &mut pos, inc.detail2);
+        write_u64_le(out, &mut pos, inc.timestamp);
+        write_u32_le(out, &mut pos, inc.correlation_id);
+    }
+
+    for rec in &report.recommendations {
+        out[pos] = rec.rec_type;
+        pos += 1;
+        out[pos] = rec.priority;
+        pos += 1;
+        write_u32_le(out, &mut pos, rec.target_pid);
+        write_u32_le(out, &mut pos, rec.target_param);
+        write_u64_le(out, &mut pos, rec.description_hash);
+    }
+    debug_assert_eq!(pos, REPORT_BODY_WIRE_SIZE);
+}
+
+fn decode_report_body(body: &[u8], checksum: u32) -> Option<Report> {
+    if body.len() != REPORT_BODY_WIRE_SIZE {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut report = Report::default();
+    report.version = read_u32_le(body, &mut pos);
+    report.timestamp = read_u64_le(body, &mut pos);
+    report.overall_threat_level = body[pos];
+    pos += 1;
+    report.total_events_analyzed = read_u32_le(body, &mut pos);
+    report.threat_count = body[pos];
+    pos += 1;
+    report.incident_count = body[pos];
+    pos += 1;
+    report.recommendation_count = body[pos];
+    pos += 1;
+
+    if report.version != REPORT_VERSION
+        || report.threat_count as usize > MAX_THREATS
+        || report.incident_count as usize > MAX_INCIDENTS
+        || report.recommendation_count as usize > MAX_RECOMMENDATIONS
+    {
+        return None;
+    }
+
+    for t in &mut report.threats {
+        t.category = body[pos];
+        pos += 1;
+        t.severity = body[pos];
+        pos += 1;
+        t.event_count = read_u32_le(body, &mut pos);
+        t.primary_pid = read_u32_le(body, &mut pos);
+        t.secondary_pid = read_u32_le(body, &mut pos);
+        t.first_seen = read_u64_le(body, &mut pos);
+        t.last_seen = read_u64_le(body, &mut pos);
+        t.description_hash = read_u64_le(body, &mut pos);
+    }
+
+    for inc in &mut report.incidents {
+        inc.event_type = body[pos];
+        pos += 1;
+        inc.severity = body[pos];
+        pos += 1;
+        inc.pid = read_u32_le(body, &mut pos);
+        inc.detail1 = read_u32_le(body, &mut pos);
+        inc.detail2 = read_u32_le(body, &mut pos);
+        inc.timestamp = read_u64_le(body, &mut pos);
+        inc.correlation_id = read_u32_le(body, &mut pos);
+    }
+
+    for rec in &mut report.recommendations {
+        rec.rec_type = body[pos];
+        pos += 1;
+        rec.priority = body[pos];
+        pos += 1;
+        rec.target_pid = read_u32_le(body, &mut pos);
+        rec.target_param = read_u32_le(body, &mut pos);
+        rec.description_hash = read_u64_le(body, &mut pos);
+    }
+
+    report.checksum = checksum;
+    Some(report)
+}
+
+fn compute_report_checksum(report: &Report) -> u32 {
+    let mut body = [0u8; REPORT_BODY_WIRE_SIZE];
+    encode_report_body(report, &mut body);
+    crc32(&body)
 }
 
 // ── Static storage ────────────────────────────────────────────────────────────
@@ -777,14 +942,8 @@ pub fn generate_report(
 
     report.recommendation_count = rec_idx as u8;
 
-    // Compute checksum over the entire report (excluding the checksum field itself)
-    let report_bytes = unsafe {
-        core::slice::from_raw_parts(
-            &report as *const Report as *const u8,
-            core::mem::size_of::<Report>() - 4, // exclude the checksum field
-        )
-    };
-    report.checksum = crc32(report_bytes);
+    // Compute deterministic CRC-32 over canonical wire encoding (no padding UB).
+    report.checksum = compute_report_checksum(&report);
 
     REPORTS_GENERATED.fetch_add(1, Ordering::Relaxed);
     LAST_REPORT_TIME.store(report.timestamp, Ordering::Release);
@@ -792,86 +951,71 @@ pub fn generate_report(
     report
 }
 
-/// Serializes a report into a binary format in a caller-provided buffer.
+/// Serializes a report into a deterministic little-endian binary format in a
+/// caller-provided buffer (no raw struct padding reads).
 ///
 /// ## Binary format
 /// - 16-byte header:
 ///   - Bytes 0–3:  magic number `0xF05E_F11E`
 ///   - Bytes 4–7:  format version (u32 LE)
-///   - Bytes 8–11: report size in bytes (u32 LE)
-///   - Bytes 12–15: CRC-32 of the report payload
-/// - Report payload: raw `#[repr(C)]` bytes of the `Report` struct
+///   - Bytes 8–11: total serialized size in bytes (u32 LE = 900)
+///   - Bytes 12–15: CRC-32 of the 884-byte canonical body
+/// - Bytes 16–899: deterministic little-endian encoding of all report fields
 ///
-/// Returns the total number of bytes written.
+/// Returns the total number of bytes written (0 if `buf` is too small).
 pub fn serialize_report(report: &Report, buf: &mut [u8]) -> usize {
-    let header_size = 16usize;
-    let payload_size = core::mem::size_of::<Report>();
-    let total_size = header_size + payload_size;
-
+    let total_size = REPORT_HEADER_WIRE_SIZE + REPORT_BODY_WIRE_SIZE;
     if buf.len() < total_size {
         return 0;
     }
 
-    // Write header
+    let mut body = [0u8; REPORT_BODY_WIRE_SIZE];
+    encode_report_body(report, &mut body);
+    let checksum = crc32(&body);
+
     buf[0..4].copy_from_slice(&REPORT_MAGIC_VALUE.to_le_bytes());
     buf[4..8].copy_from_slice(&REPORT_VERSION.to_le_bytes());
     buf[8..12].copy_from_slice(&(total_size as u32).to_le_bytes());
-    buf[12..16].copy_from_slice(&report.checksum.to_le_bytes());
-
-    // Write payload
-    let payload_bytes =
-        unsafe { core::slice::from_raw_parts(report as *const Report as *const u8, payload_size) };
-    buf[header_size..total_size].copy_from_slice(payload_bytes);
+    buf[12..16].copy_from_slice(&checksum.to_le_bytes());
+    buf[REPORT_HEADER_WIRE_SIZE..total_size].copy_from_slice(&body);
 
     total_size
 }
 
 /// Deserializes a report from a binary buffer.
 ///
-/// Validates the magic number, version, and checksum.
-/// Returns `Some(Report)` if valid, `None` otherwise.
+/// Validates magic number, version, declared total size, CRC-32 integrity,
+/// and array bounds. Returns `Some(Report)` if valid, `None` otherwise.
 pub fn deserialize_report(buf: &[u8]) -> Option<Report> {
-    let header_size = 16usize;
-    let payload_size = core::mem::size_of::<Report>();
-
-    if buf.len() < header_size + payload_size {
+    let total_size = REPORT_HEADER_WIRE_SIZE + REPORT_BODY_WIRE_SIZE;
+    if buf.len() < total_size {
         return None;
     }
 
-    // Validate magic
     let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
     if magic != REPORT_MAGIC_VALUE {
         return None;
     }
 
-    // Validate version
     let version = u32::from_le_bytes(buf[4..8].try_into().ok()?);
     if version != REPORT_VERSION {
         return None;
     }
 
-    // Read checksum
+    let declared_size = u32::from_le_bytes(buf[8..12].try_into().ok()?);
+    if declared_size as usize != total_size {
+        return None;
+    }
+
     let stored_checksum = u32::from_le_bytes(buf[12..16].try_into().ok()?);
-
-    // Deserialize payload
-    let mut report = Report::default();
-    let payload_bytes = &buf[header_size..header_size + payload_size];
-    let report_bytes = unsafe {
-        core::slice::from_raw_parts_mut(&mut report as *mut Report as *mut u8, payload_size)
-    };
-    report_bytes.copy_from_slice(payload_bytes);
-
-    // Verify checksum (compute over the report excluding the checksum field)
-    let check_bytes = unsafe {
-        core::slice::from_raw_parts(&report as *const Report as *const u8, payload_size - 4)
-    };
-    let computed_checksum = crc32(check_bytes);
+    let body = &buf[REPORT_HEADER_WIRE_SIZE..total_size];
+    let computed_checksum = crc32(body);
 
     if computed_checksum != stored_checksum {
         return None;
     }
 
-    Some(report)
+    decode_report_body(body, stored_checksum)
 }
 
 /// Report subsystem statistics.

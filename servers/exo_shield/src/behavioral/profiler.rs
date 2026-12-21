@@ -18,8 +18,8 @@ use spin::Mutex;
 /// Maximum number of process profiles.
 pub const MAX_PROFILES: usize = 32;
 
-/// Number of entries in the syscall frequency table.
-pub const SYSCALL_FREQ_SIZE: usize = 256;
+/// Number of entries in the syscall frequency table (covers Linux 0..=299 + Exo-OS native 300..=599).
+pub const SYSCALL_FREQ_SIZE: usize = 600;
 
 /// Maximum number of tracked memory regions per profile.
 pub const MAX_MEMORY_REGIONS: usize = 8;
@@ -192,9 +192,13 @@ impl NetworkEntry {
             score += 20;
         }
 
-        // Suspicious sent/received ratio
-        if self.bytes_received > 0 {
-            let ratio = self.bytes_sent / self.bytes_received.max(1);
+        // Suspicious sent/received ratio (including unidirectional UDP/raw exfiltration where bytes_received == 0).
+        if self.bytes_received == 0 {
+            if self.bytes_sent >= 1_000_000 {
+                score += 40;
+            }
+        } else {
+            let ratio = self.bytes_sent / self.bytes_received;
             if ratio > 100 {
                 score += 40;
             }
@@ -414,6 +418,7 @@ impl ProfilerInner {
 fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
+    // SAFETY: `rdtsc` is a read-only unprivileged x86_64 instruction with no memory side effects.
     unsafe {
         core::arch::asm!(
             "rdtsc",
@@ -425,15 +430,7 @@ fn read_tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-// ── Public API ───────────────────────────────────────────────────────────────
-
-/// Creates or retrieves a profile for a PID.
-///
-/// # Returns
-/// - The profile index, or MAX_PROFILES if full.
-pub fn get_or_create_profile(pid: u32) -> usize {
-    let mut profiler = PROFILER.lock();
-
+fn get_or_create_profile_locked(profiler: &mut ProfilerInner, pid: u32) -> usize {
     // Look for an existing profile
     for i in 0..profiler.profile_count {
         if profiler.profiles[i].valid && profiler.profiles[i].pid == pid {
@@ -441,14 +438,16 @@ pub fn get_or_create_profile(pid: u32) -> usize {
         }
     }
 
+    let now = read_tsc();
+
     // Look for a free slot
     for i in 0..profiler.profile_count {
         if !profiler.profiles[i].valid {
             profiler.profiles[i] = ProcessProfile {
                 pid,
                 valid: true,
-                created_tsc: read_tsc(),
-                last_activity_tsc: read_tsc(),
+                created_tsc: now,
+                last_activity_tsc: now,
                 ..ProcessProfile::empty()
             };
             TOTAL_PROFILES_CREATED.fetch_add(1, Ordering::Relaxed);
@@ -462,8 +461,8 @@ pub fn get_or_create_profile(pid: u32) -> usize {
         profiler.profiles[idx] = ProcessProfile {
             pid,
             valid: true,
-            created_tsc: read_tsc(),
-            last_activity_tsc: read_tsc(),
+            created_tsc: now,
+            last_activity_tsc: now,
             ..ProcessProfile::empty()
         };
         profiler.profile_count += 1;
@@ -475,7 +474,7 @@ pub fn get_or_create_profile(pid: u32) -> usize {
     let mut oldest_tsc = u64::MAX;
     let mut oldest_idx = 0;
     for i in 0..profiler.profile_count {
-        if profiler.profiles[i].last_activity_tsc < oldest_tsc {
+        if profiler.profiles[i].last_activity_tsc <= oldest_tsc {
             oldest_tsc = profiler.profiles[i].last_activity_tsc;
             oldest_idx = i;
         }
@@ -483,62 +482,69 @@ pub fn get_or_create_profile(pid: u32) -> usize {
     profiler.profiles[oldest_idx] = ProcessProfile {
         pid,
         valid: true,
-        created_tsc: read_tsc(),
-        last_activity_tsc: read_tsc(),
+        created_tsc: now,
+        last_activity_tsc: now,
         ..ProcessProfile::empty()
     };
     TOTAL_PROFILES_CREATED.fetch_add(1, Ordering::Relaxed);
     oldest_idx
 }
 
-/// Records a system call for a process.
-pub fn record_syscall(pid: u32, syscall_nr: u64) {
-    let idx = get_or_create_profile(pid);
-    if idx >= MAX_PROFILES {
-        return;
-    }
+// ── Public API ───────────────────────────────────────────────────────────────
 
+/// Creates or retrieves a profile for a PID.
+///
+/// # Returns
+/// - The profile index, or MAX_PROFILES if full.
+pub fn get_or_create_profile(pid: u32) -> usize {
     let mut profiler = PROFILER.lock();
+    get_or_create_profile_locked(&mut profiler, pid)
+}
+
+/// Records a system call for a process (atomic single-lock lookup + update).
+pub fn record_syscall(pid: u32, syscall_nr: u64) {
+    let mut profiler = PROFILER.lock();
+    let idx = get_or_create_profile_locked(&mut profiler, pid);
     let profile = &mut profiler.profiles[idx];
 
     let nr = syscall_nr as usize;
     if nr < SYSCALL_FREQ_SIZE {
-        profile.syscall_frequency[nr] += 1;
+        profile.syscall_frequency[nr] = profile.syscall_frequency[nr].saturating_add(1);
     }
-    profile.total_syscalls += 1;
+    profile.total_syscalls = profile.total_syscalls.saturating_add(1);
     profile.last_activity_tsc = read_tsc();
 
     TOTAL_SYSCALLS_TRACKED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Records a memory access for a process.
+/// Records a memory access for a process (single-lock, overflow-safe, tracks mprotect escalation).
 pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, protection: u8) {
-    let idx = get_or_create_profile(pid);
-    if idx >= MAX_PROFILES {
-        return;
-    }
-
     let mut profiler = PROFILER.lock();
+    let idx = get_or_create_profile_locked(&mut profiler, pid);
     let profile = &mut profiler.profiles[idx];
     profile.last_activity_tsc = read_tsc();
 
-    // Look for an overlapping existing region
-    let region_start = addr & !0xFFF; // Page alignment
-    let region_end = (addr + size + 0xFFF) & !0xFFF;
+    // Overflow-safe page-aligned bounds.
+    let region_start = addr & !0xFFF;
+    let effective_size = size.max(1);
+    let raw_end = addr.saturating_add(effective_size);
+    let region_end = raw_end.saturating_add(0xFFF) & !0xFFF;
+    let region_size = region_end.saturating_sub(region_start).max(0x1000);
+    let clamped_end = region_start.saturating_add(region_size);
 
     for i in 0..MAX_MEMORY_REGIONS {
         let region = &mut profile.memory_access_pattern[i];
         if !region.valid {
             // New region
             region.start_addr = region_start;
-            region.size = region_end - region_start;
+            region.size = region_size;
             region.protection = protection;
             region.valid = true;
             match access_type {
-                0 => region.read_count += 1,
-                1 => region.write_count += 1,
-                2 => region.exec_count += 1,
-                _ => region.read_count += 1,
+                0 => region.read_count = region.read_count.saturating_add(1),
+                1 => region.write_count = region.write_count.saturating_add(1),
+                2 => region.exec_count = region.exec_count.saturating_add(1),
+                _ => region.read_count = region.read_count.saturating_add(1),
             }
             profile.memory_region_count = profile
                 .memory_region_count
@@ -547,24 +553,21 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
             return;
         }
 
-        // Check for overlap
-        let existing_end = region.start_addr + region.size;
-        if region_start < existing_end && region_end > region.start_addr {
-            // Overlap: update counters
+        // Check for overlap (overflow-safe)
+        let existing_end = region.start_addr.saturating_add(region.size);
+        if region_start < existing_end && clamped_end > region.start_addr {
+            // Overlap: accumulate counters AND merge protection bits (catches RW -> RWX escalation).
+            region.protection |= protection;
             match access_type {
-                0 => region.read_count += 1,
-                1 => region.write_count += 1,
-                2 => region.exec_count += 1,
-                _ => region.read_count += 1,
+                0 => region.read_count = region.read_count.saturating_add(1),
+                1 => region.write_count = region.write_count.saturating_add(1),
+                2 => region.exec_count = region.exec_count.saturating_add(1),
+                _ => region.read_count = region.read_count.saturating_add(1),
             }
-            // Extend region if needed
-            if region_start < region.start_addr {
-                region.size += region.start_addr - region_start;
-                region.start_addr = region_start;
-            }
-            if region_end > existing_end {
-                region.size += region_end - existing_end;
-            }
+            let new_start = region.start_addr.min(region_start);
+            let new_end = existing_end.max(clamped_end);
+            region.start_addr = new_start;
+            region.size = new_end.saturating_sub(new_start);
             return;
         }
     }
@@ -574,7 +577,10 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
     let mut min_idx = 0;
     for i in 0..MAX_MEMORY_REGIONS {
         let r = &profile.memory_access_pattern[i];
-        let total = r.read_count + r.write_count + r.exec_count;
+        let total = r
+            .read_count
+            .saturating_add(r.write_count)
+            .saturating_add(r.exec_count);
         if total < min_access {
             min_access = total;
             min_idx = i;
@@ -582,7 +588,7 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
     }
     profile.memory_access_pattern[min_idx] = MemoryRegion {
         start_addr: region_start,
-        size: region_end - region_start,
+        size: region_size,
         protection,
         valid: true,
         ..MemoryRegion::empty()
@@ -595,7 +601,7 @@ pub fn record_memory_access(pid: u32, addr: u64, size: u64, access_type: u8, pro
     }
 }
 
-/// Records network activity for a process.
+/// Records network activity for a process (atomic single-lock lookup + update).
 pub fn record_network_activity(
     pid: u32,
     remote_ip: [u8; 4],
@@ -605,12 +611,8 @@ pub fn record_network_activity(
     bytes_sent: u64,
     bytes_received: u64,
 ) {
-    let idx = get_or_create_profile(pid);
-    if idx >= MAX_PROFILES {
-        return;
-    }
-
     let mut profiler = PROFILER.lock();
+    let idx = get_or_create_profile_locked(&mut profiler, pid);
     let profile = &mut profiler.profiles[idx];
     profile.last_activity_tsc = read_tsc();
 
@@ -641,9 +643,9 @@ pub fn record_network_activity(
             && entry.protocol == protocol
             && entry.remote_ip == remote_ip
         {
-            entry.bytes_sent += bytes_sent;
-            entry.bytes_received += bytes_received;
-            entry.connection_count += 1;
+            entry.bytes_sent = entry.bytes_sent.saturating_add(bytes_sent);
+            entry.bytes_received = entry.bytes_received.saturating_add(bytes_received);
+            entry.connection_count = entry.connection_count.saturating_add(1);
             TOTAL_NETWORK_EVENTS.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -654,7 +656,7 @@ pub fn record_network_activity(
     let mut min_idx = 0;
     for i in 0..MAX_NETWORK_ENTRIES {
         let e = &profile.network_activity[i];
-        let total = e.bytes_sent + e.bytes_received;
+        let total = e.bytes_sent.saturating_add(e.bytes_received);
         if total < min_bytes {
             min_bytes = total;
             min_idx = i;
@@ -674,14 +676,10 @@ pub fn record_network_activity(
     TOTAL_NETWORK_EVENTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Records an IPC call for a process.
+/// Records an IPC call for a process (atomic single-lock lookup + update).
 pub fn record_ipc_call(pid: u32, target_pid: u32, msg_type: u8, bytes: u64) {
-    let idx = get_or_create_profile(pid);
-    if idx >= MAX_PROFILES {
-        return;
-    }
-
     let mut profiler = PROFILER.lock();
+    let idx = get_or_create_profile_locked(&mut profiler, pid);
     let profile = &mut profiler.profiles[idx];
     profile.last_activity_tsc = read_tsc();
 

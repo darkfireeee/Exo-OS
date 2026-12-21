@@ -153,11 +153,11 @@ impl FlowEntry {
         }
     }
 
-    /// Packets per tick (0 if duration is 0).
+    /// Packets per tick (returns `packet_count` when all packets arrived within the same tick).
     pub fn packets_per_tick(&self) -> u64 {
         let dur = self.duration();
         if dur == 0 {
-            0
+            self.packet_count
         } else {
             self.packet_count / dur
         }
@@ -292,18 +292,20 @@ impl TrafficAnalyzer {
 
         // Update flow entry.
         if let Some(entry) = self.get_flow_mut(flow_idx) {
-            entry.packet_count += 1;
-            entry.byte_count += bytes;
-            entry.last_seen = timestamp;
+            entry.packet_count = entry.packet_count.saturating_add(1);
+            entry.byte_count = entry.byte_count.saturating_add(bytes);
+            if timestamp >= entry.last_seen {
+                entry.last_seen = timestamp;
+            }
 
             // Burst detection per-flow.
-            if timestamp >= entry.burst_window_start + BURST_WINDOW_TICKS {
+            if timestamp.saturating_sub(entry.burst_window_start) >= BURST_WINDOW_TICKS {
                 // New window.
                 entry.burst_window_start = timestamp;
                 entry.burst_window_count = 1;
                 entry.burst_detected = false;
             } else {
-                entry.burst_window_count += 1;
+                entry.burst_window_count = entry.burst_window_count.saturating_add(1);
                 if entry.burst_window_count >= BURST_THRESHOLD {
                     entry.burst_detected = true;
                 }
@@ -312,12 +314,12 @@ impl TrafficAnalyzer {
 
         // Global burst detection.
         let window_start = self.burst_window_start.load(Ordering::Relaxed);
-        if timestamp >= window_start + BURST_WINDOW_TICKS {
+        if timestamp.saturating_sub(window_start) >= BURST_WINDOW_TICKS {
             self.burst_window_start.store(timestamp, Ordering::Relaxed);
             self.burst_window_packets.store(1, Ordering::Relaxed);
             self.burst_flag = false;
         } else {
-            let count = self.burst_window_packets.fetch_add(1, Ordering::Relaxed) + 1;
+            let count = self.burst_window_packets.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             if count >= BURST_THRESHOLD {
                 self.burst_flag = true;
             }

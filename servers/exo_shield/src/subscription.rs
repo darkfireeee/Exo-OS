@@ -104,7 +104,6 @@ where
     }
 
     let start_ms = now_ms();
-    let deadline_ms = start_ms.saturating_add(PREPARE_ISOLATION_GLOBAL_BUDGET_MS);
 
     // Phase 1: Parallel broadcast to all closed Strate 1 subscribers (no per-server blocking wait).
     let mut active_mask = 0u8;
@@ -114,7 +113,19 @@ where
         }
     }
 
-    // Phase 2: Poll all subscribers concurrently until all ACK or the single 250 ms budget expires.
+    // If every send failed, report failure honestly instead of `all_acked() == true`.
+    if active_mask == 0 {
+        let elapsed_ms = now_ms().saturating_sub(start_ms);
+        return PrepareIsolationOutcome {
+            acked_mask: 0,
+            expected_mask,
+            elapsed_ms,
+            timed_out: true,
+            skipped_userspace_wait: false,
+        };
+    }
+
+    // Phase 2: Poll all reachable subscribers concurrently until all ACK or the single 250 ms budget expires.
     let mut acked_mask = 0u8;
     loop {
         for (idx, &svc) in CRITICAL_SERVERS.iter().enumerate() {
@@ -128,21 +139,22 @@ where
         if acked_mask == active_mask {
             return PrepareIsolationOutcome {
                 acked_mask,
-                expected_mask: active_mask,
+                expected_mask,
                 elapsed_ms,
                 timed_out: false,
                 skipped_userspace_wait: false,
             };
         }
-        if now >= deadline_ms {
+        if elapsed_ms >= PREPARE_ISOLATION_GLOBAL_BUDGET_MS {
             return PrepareIsolationOutcome {
                 acked_mask,
-                expected_mask: active_mask,
+                expected_mask,
                 elapsed_ms,
                 timed_out: true,
                 skipped_userspace_wait: false,
             };
         }
+        core::hint::spin_loop();
     }
 }
 

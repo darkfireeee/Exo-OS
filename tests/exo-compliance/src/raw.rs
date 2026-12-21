@@ -23,7 +23,7 @@ pub use exo_abi::{
     syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, ExoCapTokenWire,
     ExoProcessInfo as ExoProcessInfoWire, EXO_CAP_RIGHT_IPC_SEND, EXO_CAP_TYPE_IPC_ENDPOINT,
 };
-pub const IPC_FLAG_TIMEOUT: u64 = 1 << 63;
+pub use exo_abi::IPC_FLAG_TIMEOUT;
 
 pub const PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT: u32 = 1 << 0;
 pub const PHOENIX_FLAG_COLD_DISK_FALLBACK: u32 = 1 << 1;
