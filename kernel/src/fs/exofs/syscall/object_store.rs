@@ -353,12 +353,19 @@ impl ObjectStore {
     fn snapshot_catalog_and_pending_zeros(
         &self,
         block_size: u32,
+        exclude_pending: &[(u64, u64)],
     ) -> ExofsResult<(
         Vec<(BlobId, PersistedBlobMapping)>,
         Vec<FreeExtent>,
         u64,
         Vec<(u64, u64)>,
     )> {
+        let mut excluded_used = Vec::new();
+        excluded_used
+            .try_reserve(exclude_pending.len())
+            .map_err(|_| ExofsError::NoMemory)?;
+        excluded_used.resize(exclude_pending.len(), false);
+
         let inner = self.inner.lock();
         let total_mappings = inner
             .map
@@ -387,17 +394,30 @@ impl ObjectStore {
             .map_err(|_| ExofsError::NoMemory)?;
         let mut k = 0usize;
         while k < inner.pending_zero_ranges.len() {
-            let (base, count) = inner.pending_zero_ranges[k];
-            pending_zeros.push((base, count));
-            mappings.push((
-                zero_pending_marker_for_lba(base),
-                PersistedBlobMapping {
-                    base_lba: base,
-                    allocated_blocks: count,
-                    size_bytes: 0,
-                    block_size,
-                },
-            ));
+            let range = inner.pending_zero_ranges[k];
+            let mut skipped = false;
+            let mut e = 0usize;
+            while e < exclude_pending.len() {
+                if !excluded_used[e] && exclude_pending[e] == range {
+                    excluded_used[e] = true;
+                    skipped = true;
+                    break;
+                }
+                e = e.wrapping_add(1);
+            }
+            if !skipped {
+                let (base, count) = range;
+                pending_zeros.push((base, count));
+                mappings.push((
+                    zero_pending_marker_for_lba(base),
+                    PersistedBlobMapping {
+                        base_lba: base,
+                        allocated_blocks: count,
+                        size_bytes: 0,
+                        block_size,
+                    },
+                ));
+            }
             k = k.wrapping_add(1);
         }
         Ok((mappings, free_extents, inner.next_lba, pending_zeros))
@@ -809,8 +829,12 @@ pub fn persist_catalog_to_global_disk() -> ExofsResult<bool> {
 /// 0. Initial flush of prior data writes (so relocated data blocks are durable).
 /// A. Write catalog containing zero-pending markers for all pending ranges, flush.
 /// B. Zero-fill the reserved-zone blocks covered by the snapshot, flush.
-/// C. Clear the processed ranges, re-snapshot (preserving markers for any ranges
-///    added concurrently), write the updated catalog, flush.
+/// C. Re-snapshot without the markers for ranges zeroed in Phase B (while
+///    preserving markers for any other pending ranges), write the updated
+///    catalog, flush, and only after that final flush succeeds call
+///    `clear_pending_zero_ranges` for the processed ranges. If Phase C fails,
+///    the ranges remain pending so the reserved zones stay marked occupied and
+///    the next persistence retries.
 ///
 /// Known pre-existing limitation (out of scope): `reserve_for_write` publishes a
 /// relocated blob's new LBA range before its data blocks are written. If another
@@ -833,7 +857,7 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
             return Err(ExofsError::InvalidSize);
         }
         let (mappings, free_extents, next_lba, pending_zeros) =
-            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32)?;
+            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[])?;
         if pending_zeros.is_empty() {
             let buf = serialize_catalog(&mappings, &free_extents, next_lba, block_size)?;
             write_catalog_blocks(device, &buf, block_size)?;
@@ -876,15 +900,18 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
         }
         device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
 
-        // Phase C: Clear processed pending ranges, take a fresh snapshot (carrying
-        // markers for any ranges added concurrently), write catalog, then flush.
-        OBJECT_STORE.clear_pending_zero_ranges(&pending_zeros);
+        // Phase C: Take a fresh snapshot excluding markers for the ranges zeroed
+        // in Phase B (while keeping markers for any ranges added concurrently),
+        // write the catalog, flush, and only then clear the processed ranges so
+        // reserved zones stay marked occupied until the marker-free catalog is
+        // durably on disk.
         let (phase_c_mappings, phase_c_free, phase_c_next, _) =
-            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32)?;
+            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &pending_zeros)?;
         let phase_c_buf =
             serialize_catalog(&phase_c_mappings, &phase_c_free, phase_c_next, block_size)?;
         write_catalog_blocks(device, &phase_c_buf, block_size)?;
         device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+        OBJECT_STORE.clear_pending_zero_ranges(&pending_zeros);
 
         Ok(true)
     })
