@@ -572,6 +572,9 @@ fn update_superblock_epoch_if_present(next_epoch: u64) -> ExofsResult<()> {
     let skip_mirror_end = super::object_store::is_sb_mirror_end_occupied();
     let read_fn = |offset: DiskOffset, buf: &mut [u8]| -> ExofsResult<usize> {
         let data = virtio_adapter::read_at_offset(offset, buf.len())?;
+        if data.len() != buf.len() {
+            return Err(ExofsError::IoError);
+        }
         buf.copy_from_slice(&data);
         Ok(data.len())
     };
