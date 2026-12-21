@@ -410,13 +410,16 @@ fn next_epoch_slot() -> ExofsResult<(DiskOffset, DiskOffset)> {
     let slot_a = layout::epoch_slot_a();
     let slot_b = layout::epoch_slot_b();
     let slot_c = layout::epoch_slot_c(disk_size).unwrap_or(slot_a);
-    let next = if prev == slot_a {
+    let mut next = if prev == slot_a {
         slot_b
     } else if prev == slot_b {
         slot_c
     } else {
         slot_a
     };
+    if next == slot_c && next != slot_a && super::object_store::is_slot_c_occupied() {
+        next = slot_a;
+    }
     Ok((prev, next))
 }
 
@@ -463,10 +466,15 @@ fn read_single_epoch_slot(offset: DiskOffset) -> SlotReadOutcome {
 /// size source as the write path (`next_epoch_slot`).
 pub(crate) fn read_all_epoch_slots() -> [SlotReadOutcome; 3] {
     let disk_size = virtio_adapter::default_global_disk_size_bytes();
+    let slot_c_offset = if super::object_store::is_slot_c_occupied() {
+        None
+    } else {
+        layout::epoch_slot_c(disk_size).ok()
+    };
     let offsets: [Option<DiskOffset>; 3] = [
         Some(layout::epoch_slot_a()),
         Some(layout::epoch_slot_b()),
-        layout::epoch_slot_c(disk_size).ok(),
+        slot_c_offset,
     ];
     let mut outcomes = [SlotReadOutcome::Absent; 3];
     let mut i = 0usize;
@@ -561,20 +569,22 @@ fn update_superblock_epoch_if_present(next_epoch: u64) -> ExofsResult<()> {
     if disk_size < superblock::MIN_DISK_SIZE {
         return Ok(());
     }
+    let skip_mirror_end = super::object_store::is_sb_mirror_end_occupied();
     let read_fn = |offset: DiskOffset, buf: &mut [u8]| -> ExofsResult<usize> {
         let data = virtio_adapter::read_at_offset(offset, buf.len())?;
         buf.copy_from_slice(&data);
         Ok(data.len())
     };
-    let recovered = match superblock_backup::recover_superblock(disk_size, &read_fn) {
-        Ok(result) => result,
-        Err(ExofsError::BadMagic)
-        | Err(ExofsError::InvalidMagic)
-        | Err(ExofsError::CorruptFilesystem)
-        | Err(ExofsError::InvalidState)
-        | Err(ExofsError::IoError) => return Ok(()),
-        Err(err) => return Err(err),
-    };
+    let recovered =
+        match superblock_backup::recover_superblock(disk_size, skip_mirror_end, &read_fn) {
+            Ok(result) => result,
+            Err(ExofsError::BadMagic)
+            | Err(ExofsError::InvalidMagic)
+            | Err(ExofsError::CorruptFilesystem)
+            | Err(ExofsError::InvalidState)
+            | Err(ExofsError::IoError) => return Ok(()),
+            Err(err) => return Err(err),
+        };
     let mut sb = recovered.superblock;
     if sb.epoch_current >= next_epoch {
         return Ok(());
@@ -585,7 +595,12 @@ fn update_superblock_epoch_if_present(next_epoch: u64) -> ExofsResult<()> {
     let write_fn = |data: &[u8], offset: DiskOffset| -> ExofsResult<usize> {
         virtio_adapter::write_at_offset(offset, data)
     };
-    let _ = superblock_backup::write_superblock_mirrors(&sb, disk_size, &write_fn)?;
+    let _ = superblock_backup::write_superblock_mirrors(
+        &sb,
+        disk_size,
+        skip_mirror_end,
+        &write_fn,
+    )?;
     virtio_adapter::flush_global_disk()
 }
 

@@ -78,6 +78,8 @@ pub enum MirrorStatus {
     IoError,
     /// Incompatible format version.
     IncompatibleVersion,
+    /// Mirror intentionally skipped (e.g. reserved zone occupied by a live blob).
+    Skipped,
 }
 
 impl MirrorStatus {
@@ -118,6 +120,7 @@ pub struct MirrorReadResult {
 pub fn write_superblock_mirrors(
     sb: &ExoSuperblockDisk,
     disk_size: u64,
+    skip_mirror_end: bool,
     write_fn: &dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
 ) -> ExofsResult<u8> {
     let offsets = superblock_mirror_offsets(disk_size)?;
@@ -127,6 +130,9 @@ pub fn write_superblock_mirrors(
     let mut ok_count: u8 = 0;
 
     for (idx, offset) in offsets.iter().enumerate() {
+        if idx == 2 && skip_mirror_end {
+            continue;
+        }
         match write_fn(&bytes, *offset) {
             Ok(n) if n == sb_size => {
                 ok_count += 1;
@@ -273,15 +279,27 @@ pub fn read_superblock_mirror(
 }
 
 /// Reads all 3 mirrors and returns their results.
+/// When `skip_mirror_end` is true, the final mirror is not read and is reported
+/// as `MirrorStatus::Skipped`.
 pub fn read_all_mirrors(
     disk_size: u64,
+    skip_mirror_end: bool,
     read_fn: &dyn Fn(DiskOffset, &mut [u8]) -> ExofsResult<usize>,
 ) -> ExofsResult<[MirrorReadResult; 3]> {
     let offsets = superblock_mirror_offsets(disk_size)?;
 
     let r0 = read_superblock_mirror(MirrorIndex::Primary, offsets[0], read_fn);
     let r1 = read_superblock_mirror(MirrorIndex::Mirror12k, offsets[1], read_fn);
-    let r2 = read_superblock_mirror(MirrorIndex::MirrorEnd, offsets[2], read_fn);
+    let r2 = if skip_mirror_end {
+        MirrorReadResult {
+            index: MirrorIndex::MirrorEnd,
+            offset: offsets[2],
+            status: MirrorStatus::Skipped,
+            data: zeroed_superblock_disk(),
+        }
+    } else {
+        read_superblock_mirror(MirrorIndex::MirrorEnd, offsets[2], read_fn)
+    };
 
     Ok([r0, r1, r2])
 }
@@ -326,6 +344,8 @@ pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<Mirror
                     }
                 }
             }
+        } else if matches!(r.status, MirrorStatus::Skipped) {
+            // Skipped mirror (occupied by a live blob) is neither valid nor corrupt.
         } else {
             corrupt_count += 1;
         }
@@ -352,9 +372,10 @@ pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<Mirror
 /// Combines `read_all_mirrors` + `select_best_mirror` in a single operation.
 pub fn recover_superblock(
     disk_size: u64,
+    skip_mirror_end: bool,
     read_fn: &dyn Fn(DiskOffset, &mut [u8]) -> ExofsResult<usize>,
 ) -> ExofsResult<MirrorRecoveryResult> {
-    let results = read_all_mirrors(disk_size, read_fn)?;
+    let results = read_all_mirrors(disk_size, skip_mirror_end, read_fn)?;
     select_best_mirror(&results)
 }
 

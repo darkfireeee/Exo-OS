@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
-use crate::fs::exofs::storage::virtio_adapter;
+use crate::fs::exofs::storage::{layout, virtio_adapter};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 const DATA_LBA_START: u64 = 2048;
@@ -43,6 +43,7 @@ struct ObjectStoreInner {
     map: BTreeMap<BlobId, PersistedBlobMapping>,
     free_extents: Vec<FreeExtent>,
     next_lba: u64,
+    pending_zero_ranges: Vec<(u64, u64)>,
 }
 
 impl ObjectStoreInner {
@@ -51,6 +52,7 @@ impl ObjectStoreInner {
             map: BTreeMap::new(),
             free_extents: Vec::new(),
             next_lba: 0,
+            pending_zero_ranges: Vec::new(),
         }
     }
 
@@ -58,16 +60,62 @@ impl ObjectStoreInner {
         self.map.clear();
         self.free_extents.clear();
         self.next_lba = 0;
+        self.pending_zero_ranges.clear();
     }
 
-    fn add_free_extent(&mut self, base_lba: u64, blocks: u64) -> ExofsResult<()> {
+    fn record_pending_zero(
+        &mut self,
+        base_lba: u64,
+        blocks: u64,
+        heap_end: u64,
+    ) -> ExofsResult<()> {
         if blocks == 0 {
+            return Ok(());
+        }
+        let end = base_lba.saturating_add(blocks);
+        if end <= heap_end {
+            return Ok(());
+        }
+        let overlap_start = base_lba.max(heap_end);
+        let overlap_count = end.saturating_sub(overlap_start);
+        if overlap_count == 0 {
+            return Ok(());
+        }
+        self.pending_zero_ranges
+            .try_reserve(1)
+            .map_err(|_| ExofsError::NoMemory)?;
+        self.pending_zero_ranges.push((overlap_start, overlap_count));
+        Ok(())
+    }
+
+    fn add_free_extent(
+        &mut self,
+        base_lba: u64,
+        blocks: u64,
+        heap_end: Option<u64>,
+    ) -> ExofsResult<()> {
+        if blocks == 0 {
+            return Ok(());
+        }
+        let clamped_blocks = match heap_end {
+            Some(end) => {
+                if base_lba >= end {
+                    return Ok(());
+                }
+                blocks.min(end - base_lba)
+            }
+            None => blocks,
+        };
+        if clamped_blocks == 0 {
             return Ok(());
         }
         self.free_extents
             .try_reserve(1)
             .map_err(|_| ExofsError::NoMemory)?;
-        self.free_extents.push(FreeExtent { base_lba, blocks });
+        self.free_extents.push(FreeExtent {
+            base_lba,
+            blocks: clamped_blocks,
+        });
         self.merge_free_extents();
         Ok(())
     }
@@ -95,7 +143,7 @@ impl ObjectStoreInner {
         self.free_extents.truncate(write);
     }
 
-    fn take_free_extent(&mut self, needed_blocks: u64) -> Option<u64> {
+    fn take_free_extent(&mut self, needed_blocks: u64, heap_end: u64) -> Option<u64> {
         if needed_blocks == 0 {
             return None;
         }
@@ -103,16 +151,19 @@ impl ObjectStoreInner {
         while i < self.free_extents.len() {
             let extent = self.free_extents[i];
             if extent.blocks >= needed_blocks {
-                let base = extent.base_lba;
-                if extent.blocks == needed_blocks {
-                    self.free_extents.remove(i);
-                } else {
-                    self.free_extents[i].base_lba =
-                        self.free_extents[i].base_lba.saturating_add(needed_blocks);
-                    self.free_extents[i].blocks =
-                        self.free_extents[i].blocks.saturating_sub(needed_blocks);
+                if let Some(alloc_end) = extent.base_lba.checked_add(needed_blocks) {
+                    if alloc_end <= heap_end {
+                        let base = extent.base_lba;
+                        if extent.blocks == needed_blocks {
+                            self.free_extents.remove(i);
+                        } else {
+                            self.free_extents[i].base_lba = alloc_end;
+                            self.free_extents[i].blocks =
+                                self.free_extents[i].blocks.saturating_sub(needed_blocks);
+                        }
+                        return Some(base);
+                    }
                 }
-                return Some(base);
             }
             i = i.wrapping_add(1);
         }
@@ -133,6 +184,11 @@ impl ObjectStore {
         }
     }
 
+    pub fn is_reserved_zone_occupied(&self, lba: u64, count: u64) -> bool {
+        let inner = self.inner.lock();
+        reserved_zone_occupied(&inner, lba, count)
+    }
+
     pub fn lookup(&self, blob_id: &BlobId) -> Option<PersistedBlobMapping> {
         self.inner.lock().map.get(blob_id).copied()
     }
@@ -146,7 +202,7 @@ impl ObjectStore {
         blob_id: BlobId,
         size_bytes: u64,
         block_size: u32,
-        total_blocks: u64,
+        heap_end_lba: u64,
     ) -> ExofsResult<PersistedBlobMapping> {
         if block_size == 0 {
             return Err(ExofsError::InvalidSize);
@@ -160,16 +216,21 @@ impl ObjectStore {
             if existing.block_size != block_size {
                 return Err(ExofsError::InvalidArgument);
             }
-            if existing.allocated_blocks >= needed_blocks {
+            let existing_end = existing
+                .base_lba
+                .checked_add(existing.allocated_blocks)
+                .ok_or(ExofsError::OffsetOverflow)?;
+            let in_reserved = existing_end > heap_end_lba;
+            if !in_reserved && existing.allocated_blocks >= needed_blocks {
                 existing.size_bytes = size_bytes;
                 return Ok(*existing);
             }
             old_extent = Some(*existing);
         }
 
-        let baseline_lba = data_lba_start(total_blocks);
+        let baseline_lba = data_lba_start(heap_end_lba);
         let reused_extent = if needed_blocks > 0 {
-            inner.take_free_extent(needed_blocks)
+            inner.take_free_extent(needed_blocks, heap_end_lba)
         } else {
             None
         };
@@ -177,6 +238,12 @@ impl ObjectStore {
             inner
                 .map
                 .get(&blob_id)
+                .filter(|mapping| {
+                    mapping
+                        .base_lba
+                        .checked_add(mapping.allocated_blocks)
+                        .map_or(false, |end| end <= heap_end_lba)
+                })
                 .map(|mapping| mapping.base_lba)
                 .unwrap_or(baseline_lba)
         } else if let Some(reused) = reused_extent {
@@ -189,17 +256,35 @@ impl ObjectStore {
         let end_lba = start_lba
             .checked_add(needed_blocks)
             .ok_or(ExofsError::OffsetOverflow)?;
-        if end_lba > total_blocks {
+        if end_lba > heap_end_lba {
             if let Some(reused) = reused_extent {
-                let _ = inner.add_free_extent(reused, needed_blocks);
+                // Rollback reused extent on failure (defense in depth; take_free_extent
+                // already enforces alloc_end <= heap_end_lba).
+                let _ = inner.add_free_extent(reused, needed_blocks, Some(heap_end_lba));
             }
             return Err(ExofsError::NoSpace);
         }
 
-        // T18-002: Only free the old extent after confirming the new allocation
+        // T18-002: Only free/zero the old extent after confirming the new allocation
         // succeeded, to avoid an inconsistent live mapping + free extent state.
         if let Some(old) = old_extent {
-            inner.add_free_extent(old.base_lba, old.allocated_blocks)?;
+            if old.base_lba < heap_end_lba && old.allocated_blocks > 0 {
+                if inner.free_extents.try_reserve(1).is_err() {
+                    if let Some(reused) = reused_extent {
+                        let _ = inner.add_free_extent(reused, needed_blocks, Some(heap_end_lba));
+                    }
+                    return Err(ExofsError::NoMemory);
+                }
+            }
+            if let Err(e) =
+                inner.record_pending_zero(old.base_lba, old.allocated_blocks, heap_end_lba)
+            {
+                if let Some(reused) = reused_extent {
+                    let _ = inner.add_free_extent(reused, needed_blocks, Some(heap_end_lba));
+                }
+                return Err(e);
+            }
+            inner.add_free_extent(old.base_lba, old.allocated_blocks, Some(heap_end_lba))?;
         }
 
         let mapping = PersistedBlobMapping {
@@ -215,16 +300,26 @@ impl ObjectStore {
 
     pub fn free_lba(&self, blob_id: &BlobId) -> ExofsResult<Option<PersistedBlobMapping>> {
         let mut inner = self.inner.lock();
-        let Some(mapping) = inner.map.remove(blob_id) else {
+        let Some(&mapping) = inner.map.get(blob_id) else {
             return Ok(None);
         };
-        inner.add_free_extent(mapping.base_lba, mapping.allocated_blocks)?;
+        let heap_end = current_disk_heap_end_lba();
+        if let Some(end) = heap_end {
+            inner.record_pending_zero(mapping.base_lba, mapping.allocated_blocks, end)?;
+        }
+        inner.map.remove(blob_id);
+        inner.add_free_extent(mapping.base_lba, mapping.allocated_blocks, heap_end)?;
         Ok(Some(mapping))
     }
 
-    fn snapshot_catalog(
+    fn snapshot_catalog_and_pending_zeros(
         &self,
-    ) -> ExofsResult<(Vec<(BlobId, PersistedBlobMapping)>, Vec<FreeExtent>, u64)> {
+    ) -> ExofsResult<(
+        Vec<(BlobId, PersistedBlobMapping)>,
+        Vec<FreeExtent>,
+        u64,
+        Vec<(u64, u64)>,
+    )> {
         let inner = self.inner.lock();
         let mut mappings = Vec::new();
         mappings
@@ -242,7 +337,31 @@ impl ObjectStore {
             free_extents.push(inner.free_extents[i]);
             i = i.wrapping_add(1);
         }
-        Ok((mappings, free_extents, inner.next_lba))
+        let mut pending_zeros = Vec::new();
+        pending_zeros
+            .try_reserve(inner.pending_zero_ranges.len())
+            .map_err(|_| ExofsError::NoMemory)?;
+        let mut k = 0usize;
+        while k < inner.pending_zero_ranges.len() {
+            pending_zeros.push(inner.pending_zero_ranges[k]);
+            k = k.wrapping_add(1);
+        }
+        Ok((mappings, free_extents, inner.next_lba, pending_zeros))
+    }
+
+    fn clear_pending_zero_ranges(&self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let mut i = 0usize;
+        while i < ranges.len() {
+            let target = ranges[i];
+            if let Some(pos) = inner.pending_zero_ranges.iter().position(|r| *r == target) {
+                inner.pending_zero_ranges.remove(pos);
+            }
+            i = i.wrapping_add(1);
+        }
     }
 
     fn replace_catalog(
@@ -250,7 +369,8 @@ impl ObjectStore {
         mappings: Vec<(BlobId, PersistedBlobMapping)>,
         free_extents: Vec<FreeExtent>,
         next_lba: u64,
-    ) {
+        heap_end: Option<u64>,
+    ) -> ExofsResult<()> {
         let mut inner = self.inner.lock();
         inner.reset();
         let mut computed_next = next_lba;
@@ -262,9 +382,17 @@ impl ObjectStore {
             inner.map.insert(blob_id, mapping);
             i = i.wrapping_add(1);
         }
-        inner.free_extents = free_extents;
-        inner.merge_free_extents();
+        if let Some(end) = heap_end {
+            computed_next = computed_next.min(end);
+        }
+        let mut j = 0usize;
+        while j < free_extents.len() {
+            let ext = free_extents[j];
+            inner.add_free_extent(ext.base_lba, ext.blocks, heap_end)?;
+            j = j.wrapping_add(1);
+        }
         inner.next_lba = computed_next;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -275,12 +403,103 @@ impl ObjectStore {
     }
 }
 
-fn data_lba_start(total_blocks: u64) -> u64 {
-    if total_blocks > DATA_LBA_START {
+fn ranges_overlap(a_start: u64, a_count: u64, b_start: u64, b_count: u64) -> bool {
+    if a_count == 0 || b_count == 0 {
+        return false;
+    }
+    let a_end = a_start.saturating_add(a_count);
+    let b_end = b_start.saturating_add(b_count);
+    a_start < b_end && b_start < a_end
+}
+
+/// Returns true if any live blob OR pending zero range overlaps `[lba, lba + count)`.
+/// Called under `ObjectStoreInner` lock.
+fn reserved_zone_occupied(inner: &ObjectStoreInner, lba: u64, count: u64) -> bool {
+    if count == 0 {
+        return false;
+    }
+    for mapping in inner.map.values() {
+        if ranges_overlap(mapping.base_lba, mapping.allocated_blocks, lba, count) {
+            return true;
+        }
+    }
+    let mut i = 0usize;
+    while i < inner.pending_zero_ranges.len() {
+        let (base, len) = inner.pending_zero_ranges[i];
+        if ranges_overlap(base, len, lba, count) {
+            return true;
+        }
+        i = i.wrapping_add(1);
+    }
+    false
+}
+
+pub(crate) fn is_slot_c_occupied() -> bool {
+    if !virtio_adapter::has_global_disk() {
+        return false;
+    }
+    match virtio_adapter::with_global_disk(|device| {
+        let block_size = device.block_size() as u64;
+        if block_size == 0 {
+            return Ok(false);
+        }
+        let disk_size = device.total_blocks().saturating_mul(block_size);
+        let Some(slot_c_lba) = layout::heap_end_lba(disk_size, block_size) else {
+            return Ok(false);
+        };
+        let count = layout::EPOCH_SLOT_SIZE.div_ceil(block_size).max(1);
+        Ok(OBJECT_STORE.is_reserved_zone_occupied(slot_c_lba, count))
+    }) {
+        Ok(occupied) => occupied,
+        // Global disk unregistered concurrently between has_global_disk and lock.
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn is_sb_mirror_end_occupied() -> bool {
+    if !virtio_adapter::has_global_disk() {
+        return false;
+    }
+    match virtio_adapter::with_global_disk(|device| {
+        let block_size = device.block_size() as u64;
+        if block_size == 0 {
+            return Ok(false);
+        }
+        let disk_size = device.total_blocks().saturating_mul(block_size);
+        let Ok(sb_end_off) = layout::superblock_mirror_end(disk_size) else {
+            return Ok(false);
+        };
+        let sb_end_lba = sb_end_off.0 / block_size;
+        let count = layout::SUPERBLOCK_SIZE.div_ceil(block_size).max(1);
+        Ok(OBJECT_STORE.is_reserved_zone_occupied(sb_end_lba, count))
+    }) {
+        Ok(occupied) => occupied,
+        // Global disk unregistered concurrently between has_global_disk and lock.
+        Err(_) => false,
+    }
+}
+
+fn current_disk_heap_end_lba() -> Option<u64> {
+    if !virtio_adapter::has_global_disk() {
+        return None;
+    }
+    match virtio_adapter::with_global_disk(|device| {
+        let block_size = device.block_size() as u64;
+        let disk_size = device.total_blocks().saturating_mul(block_size);
+        Ok(layout::heap_end_lba(disk_size, block_size))
+    }) {
+        Ok(bound) => bound,
+        // Global disk unregistered concurrently between has_global_disk and lock.
+        Err(_) => None,
+    }
+}
+
+fn data_lba_start(heap_end_lba: u64) -> u64 {
+    if heap_end_lba > DATA_LBA_START {
         DATA_LBA_START
-    } else if total_blocks > RESERVED_LBA_END {
+    } else if heap_end_lba > RESERVED_LBA_END {
         RESERVED_LBA_END
-    } else if total_blocks > OBJECT_INDEX_LBA.saturating_add(OBJECT_INDEX_BLOCKS) {
+    } else if heap_end_lba > OBJECT_INDEX_LBA.saturating_add(OBJECT_INDEX_BLOCKS) {
         OBJECT_INDEX_LBA.saturating_add(OBJECT_INDEX_BLOCKS)
     } else {
         1
@@ -504,11 +723,36 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
-    let (mappings, free_extents, next_lba) = OBJECT_STORE.snapshot_catalog()?;
+    let (mappings, free_extents, next_lba, pending_zeros) =
+        OBJECT_STORE.snapshot_catalog_and_pending_zeros()?;
     virtio_adapter::with_global_disk(|device| {
         let block_size = device.block_size() as usize;
         if block_size == 0 {
             return Err(ExofsError::InvalidSize);
+        }
+        if !pending_zeros.is_empty() {
+            let mut zeroes = Vec::new();
+            zeroes
+                .try_reserve_exact(block_size)
+                .map_err(|_| ExofsError::NoMemory)?;
+            zeroes.resize(block_size, 0);
+            let total_blocks = device.total_blocks();
+            let mut idx = 0usize;
+            while idx < pending_zeros.len() {
+                let (base, count) = pending_zeros[idx];
+                let mut i = 0u64;
+                while i < count {
+                    let target_lba = base.checked_add(i).ok_or(ExofsError::OffsetOverflow)?;
+                    if target_lba < total_blocks {
+                        device.write_block(target_lba, &zeroes)?;
+                        maybe_yield_io();
+                    }
+                    i = i.wrapping_add(1);
+                }
+                idx = idx.wrapping_add(1);
+            }
+            device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+            OBJECT_STORE.clear_pending_zero_ranges(&pending_zeros);
         }
         let buf = serialize_catalog(&mappings, &free_extents, next_lba, block_size)?;
         let mut lba = OBJECT_INDEX_LBA;
@@ -531,7 +775,7 @@ pub fn load_catalog_from_global_disk() -> ExofsResult<bool> {
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
-    virtio_adapter::with_global_disk(|device| {
+    let loaded = virtio_adapter::with_global_disk(|device| {
         let block_size = device.block_size() as usize;
         if block_size == 0 {
             return Err(ExofsError::InvalidSize);
@@ -549,12 +793,19 @@ pub fn load_catalog_from_global_disk() -> ExofsResult<bool> {
             lba = lba.saturating_add(1);
             pos = pos.saturating_add(block_size);
         }
-        if let Some((mappings, free_extents, next_lba)) = deserialize_catalog(&buf)? {
-            OBJECT_STORE.replace_catalog(mappings, free_extents, next_lba);
-        }
-        CATALOG_LOADED.store(true, Ordering::Release);
-        Ok(true)
-    })
+        let heap_end = layout::heap_end_lba(
+            device.total_blocks().saturating_mul(device.block_size() as u64),
+            device.block_size() as u64,
+        );
+        Ok(deserialize_catalog(&buf)?.map(|(mappings, free_extents, next_lba)| {
+            (mappings, free_extents, next_lba, heap_end)
+        }))
+    })?;
+    if let Some((mappings, free_extents, next_lba, heap_end)) = loaded {
+        OBJECT_STORE.replace_catalog(mappings, free_extents, next_lba, heap_end)?;
+    }
+    CATALOG_LOADED.store(true, Ordering::Release);
+    Ok(true)
 }
 
 pub fn free_blob_mapping(blob_id: &BlobId) -> ExofsResult<Option<PersistedBlobMapping>> {
@@ -578,6 +829,20 @@ pub(crate) fn persist_blob_data_if_disk_options(
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
+    let has_usable_heap = virtio_adapter::with_global_disk(|device| {
+        let block_size = device.block_size() as u64;
+        if block_size == 0 {
+            return Err(ExofsError::InvalidSize);
+        }
+        let disk_size = device.total_blocks().saturating_mul(block_size);
+        Ok(layout::heap_end_lba(disk_size, block_size).map_or(false, |end| end > 0))
+    });
+    match has_usable_heap {
+        Ok(true) => {}
+        Ok(false) => return Err(ExofsError::NoSpace),
+        Err(ExofsError::Resource) => return Ok(false),
+        Err(e) => return Err(e),
+    }
     ensure_catalog_loaded()?;
 
     // FIX-F1: GATED encryption-at-rest. `None` if no encrypted volume is
@@ -592,11 +857,17 @@ pub(crate) fn persist_blob_data_if_disk_options(
             return Err(ExofsError::InvalidSize);
         }
 
+        let heap_end = layout::heap_end_lba(
+            device.total_blocks().saturating_mul(block_size as u64),
+            block_size as u64,
+        )
+        .ok_or(ExofsError::NoSpace)?;
+
         let mapping = OBJECT_STORE.reserve_for_write(
             blob_id,
             data.len() as u64,
             block_size,
-            device.total_blocks(),
+            heap_end,
         )?;
 
         let mut lba = mapping.base_lba;
