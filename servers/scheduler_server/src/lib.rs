@@ -148,10 +148,11 @@ pub const fn is_supervisor(sender_pid: u32, sender_class: u8) -> bool {
 }
 
 /// Returns `true` iff `(pid, class)` is a core control-plane service protected from
-/// scheduling tampering by non-init peers.
+/// scheduling tampering by non-init peers (including this server's own `self_pid`).
 #[inline]
-pub const fn is_protected_pid(pid: u32, class: u8) -> bool {
+pub const fn is_protected_pid(pid: u32, class: u8, self_pid: u32) -> bool {
     pid <= 2
+        || (self_pid != 0 && pid == self_pid)
         || matches!(
             class,
             syscall::SVC_INIT_SERVER
@@ -159,6 +160,15 @@ pub const fn is_protected_pid(pid: u32, class: u8) -> bool {
                 | syscall::SVC_SCHEDULER_SERVER
                 | syscall::SVC_EXO_SHIELD
         )
+}
+
+/// Returns `true` iff `restrictions` marks a target PID as confined/quarantined and
+/// therefore ineligible for real-time (`Realtime` / `Deadline`) admission.
+#[inline]
+pub const fn is_target_confined(restrictions: u32) -> bool {
+    (restrictions
+        & (syscall::EXO_RESTRICT_SANDBOX_FULL | syscall::EXO_RESTRICT_NO_RING1_CRITICAL_IPC))
+        != 0
 }
 
 /// Kernel-attested `ServiceClass` privilege check for real-time policies and negative `nice`.
@@ -228,6 +238,7 @@ impl SchedulerService {
         ops: &O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         owner_pid: u32,
         tid: u32,
     ) -> bool {
@@ -240,8 +251,8 @@ impl SchedulerService {
         if is_init_authority(sender_pid, sender_class) {
             return true;
         }
-        !is_protected_pid(tid, ops.peer_class(tid))
-            && !is_protected_pid(owner_pid, ops.peer_class(owner_pid))
+        !is_protected_pid(tid, ops.peer_class(tid), self_pid)
+            && !is_protected_pid(owner_pid, ops.peer_class(owner_pid), self_pid)
     }
 
     fn handle_register<O: SchedulerOps>(
@@ -249,6 +260,7 @@ impl SchedulerService {
         ops: &mut O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         payload: &[u8],
     ) -> SchedulerReply {
         let tid = match read_u32(payload, 0) {
@@ -286,7 +298,7 @@ impl SchedulerService {
         if is_sup
             && tid != sender_pid
             && !is_init_authority(sender_pid, sender_class)
-            && is_protected_pid(tid, ops.peer_class(tid))
+            && is_protected_pid(tid, ops.peer_class(tid), self_pid)
         {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
@@ -295,7 +307,8 @@ impl SchedulerService {
         let existing = self.threads.snapshot_any(tid);
         let owner_pid = match existing {
             Some(prev) => {
-                if !self.can_manage_target(ops, sender_pid, sender_class, prev.pid, tid) {
+                if !self.can_manage_target(ops, sender_pid, sender_class, self_pid, prev.pid, tid)
+                {
                     self.record_denied();
                     return SchedulerReply::error(syscall::EPERM);
                 }
@@ -397,6 +410,7 @@ impl SchedulerService {
         ops: &mut O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         payload: &[u8],
     ) -> SchedulerReply {
         let tid = match read_u32(payload, 0) {
@@ -416,7 +430,7 @@ impl SchedulerService {
         let Some(existing) = self.threads.snapshot_any(tid) else {
             return SchedulerReply::error(syscall::ENOENT);
         };
-        if !self.can_manage_target(ops, sender_pid, sender_class, existing.pid, tid) {
+        if !self.can_manage_target(ops, sender_pid, sender_class, self_pid, existing.pid, tid) {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
         }
@@ -470,6 +484,7 @@ impl SchedulerService {
         ops: &mut O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         payload: &[u8],
     ) -> SchedulerReply {
         let tid = match read_u32(payload, 0) {
@@ -504,7 +519,7 @@ impl SchedulerService {
         let Some(existing) = self.threads.snapshot_any(tid) else {
             return SchedulerReply::error(syscall::ENOENT);
         };
-        if !self.can_manage_target(ops, sender_pid, sender_class, existing.pid, tid) {
+        if !self.can_manage_target(ops, sender_pid, sender_class, self_pid, existing.pid, tid) {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
         }
@@ -513,7 +528,7 @@ impl SchedulerService {
         let is_rt = class.is_realtime();
         let rt_priv = is_rt_privileged(sender_pid, sender_class, existing.pid);
 
-        if is_rt && !rt_priv {
+        if is_rt && (!rt_priv || is_target_confined(ops.peer_restrictions(existing.pid))) {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
         }
@@ -585,6 +600,7 @@ impl SchedulerService {
         ops: &mut O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         payload: &[u8],
     ) -> SchedulerReply {
         let tid = match read_u32(payload, 0) {
@@ -601,7 +617,7 @@ impl SchedulerService {
         let Some(existing) = self.threads.snapshot_any(tid) else {
             return SchedulerReply::error(syscall::ENOENT);
         };
-        if !self.can_manage_target(ops, sender_pid, sender_class, existing.pid, tid) {
+        if !self.can_manage_target(ops, sender_pid, sender_class, self_pid, existing.pid, tid) {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
         }
@@ -699,6 +715,7 @@ impl SchedulerService {
         ops: &O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         payload: &[u8],
     ) -> SchedulerReply {
         let tid = match read_u32(payload, 0) {
@@ -717,8 +734,9 @@ impl SchedulerService {
         let Some(existing) = self.threads.snapshot_any(tid) else {
             return SchedulerReply::error(syscall::ENOENT);
         };
-        if !self.can_manage_target(ops, sender_pid, sender_class, existing.pid, tid)
+        if !self.can_manage_target(ops, sender_pid, sender_class, self_pid, existing.pid, tid)
             || !is_rt_privileged(sender_pid, sender_class, existing.pid)
+            || is_target_confined(ops.peer_restrictions(existing.pid))
         {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
@@ -743,6 +761,7 @@ impl SchedulerService {
         ops: &mut O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         payload: &[u8],
     ) -> SchedulerReply {
         let tid = match read_u32(payload, 0) {
@@ -753,7 +772,7 @@ impl SchedulerService {
         let Some(existing) = self.threads.snapshot_any(tid) else {
             return SchedulerReply::error(syscall::ENOENT);
         };
-        if !self.can_manage_target(ops, sender_pid, sender_class, existing.pid, tid) {
+        if !self.can_manage_target(ops, sender_pid, sender_class, self_pid, existing.pid, tid) {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
         }
@@ -806,6 +825,7 @@ impl SchedulerService {
         ops: &mut O,
         sender_pid: u32,
         sender_class: u8,
+        self_pid: u32,
         payload: &[u8],
     ) -> SchedulerReply {
         let tid = match read_u32(payload, 0) {
@@ -816,7 +836,7 @@ impl SchedulerService {
         let Some(existing) = self.threads.snapshot_any(tid) else {
             return SchedulerReply::error(syscall::ENOENT);
         };
-        if !self.can_manage_target(ops, sender_pid, sender_class, existing.pid, tid) {
+        if !self.can_manage_target(ops, sender_pid, sender_class, self_pid, existing.pid, tid) {
             self.record_denied();
             return SchedulerReply::error(syscall::EPERM);
         }
@@ -900,25 +920,27 @@ pub fn dispatch_request_with<O: SchedulerOps>(
     let sender_class = ops.peer_class(sender_pid);
     match msg_type {
         SCHED_MSG_THREAD_REGISTER => {
-            service.handle_register(ops, sender_pid, sender_class, payload)
+            service.handle_register(ops, sender_pid, sender_class, self_pid, payload)
         }
         SCHED_MSG_SET_PRIORITY => {
-            service.handle_set_priority(ops, sender_pid, sender_class, payload)
+            service.handle_set_priority(ops, sender_pid, sender_class, self_pid, payload)
         }
-        SCHED_MSG_SET_POLICY => service.handle_set_policy(ops, sender_pid, sender_class, payload),
+        SCHED_MSG_SET_POLICY => {
+            service.handle_set_policy(ops, sender_pid, sender_class, self_pid, payload)
+        }
         SCHED_MSG_SET_AFFINITY => {
-            service.handle_set_affinity(ops, sender_pid, sender_class, payload)
+            service.handle_set_affinity(ops, sender_pid, sender_class, self_pid, payload)
         }
         SCHED_MSG_YIELD => service.handle_yield(sender_pid, payload),
         SCHED_MSG_GET_STAT => service.handle_get_stat(sender_pid, sender_class, payload),
         SCHED_MSG_REALTIME_ADMIT => {
-            service.handle_realtime_admit(ops, sender_pid, sender_class, payload)
+            service.handle_realtime_admit(ops, sender_pid, sender_class, self_pid, payload)
         }
         SCHED_MSG_REALTIME_RELEASE => {
-            service.handle_realtime_release(ops, sender_pid, sender_class, payload)
+            service.handle_realtime_release(ops, sender_pid, sender_class, self_pid, payload)
         }
         SCHED_MSG_THREAD_UNREGISTER => {
-            service.handle_unregister(ops, sender_pid, sender_class, payload)
+            service.handle_unregister(ops, sender_pid, sender_class, self_pid, payload)
         }
         SCHED_MSG_STATS => service.handle_stats(sender_pid, sender_class),
         _ => {

@@ -6244,7 +6244,7 @@ mod tests_scheduler_server {
             0
         );
 
-        // ExoShield (supervisor) cannot tamper with protected PID 1 (init_server) or PID 2 (ipc_router).
+        // ExoShield (supervisor) cannot tamper with protected PID 1, PID 2, or self_pid (even if class unknown).
         assert_eq!(
             dispatch_request_with(
                 &mut svc,
@@ -6265,6 +6265,18 @@ mod tests_scheduler_server {
                 8,
                 SCHED_MSG_THREAD_REGISTER,
                 &reg_payload(2, 19, 2, 1, 0),
+            )
+            .status,
+            syscall::EPERM
+        );
+        assert_eq!(
+            dispatch_request_with(
+                &mut svc,
+                &mut ops,
+                10,
+                99, // self_pid=99 without class map entry must still be protected!
+                SCHED_MSG_THREAD_REGISTER,
+                &reg_payload(99, 19, 2, 1, 0),
             )
             .status,
             syscall::EPERM
@@ -6417,6 +6429,48 @@ mod tests_scheduler_server {
         assert_eq!(rel.status, 0);
         assert_eq!(rel.value1, 450_000);
         assert_eq!(ops.policies.last().copied(), Some((16, SchedulingClass::Cfs, 0)));
+
+        // Target confinement alignment (mirrors device_server/sys_pci_claim): even init_server
+        // cannot grant RT admission/policy to a quarantined target PID, while demotion still works.
+        ops.restrictions
+            .insert(16, syscall::EXO_RESTRICT_NO_RING1_CRITICAL_IPC);
+        assert_eq!(
+            dispatch_request_with(
+                &mut svc,
+                &mut ops,
+                1,
+                8,
+                SCHED_MSG_SET_POLICY,
+                &policy_payload(16, SchedulingClass::Realtime.as_u32(), -5, 1_000, 10_000, 0),
+            )
+            .status,
+            syscall::EPERM
+        );
+        assert_eq!(
+            dispatch_request_with(
+                &mut svc,
+                &mut ops,
+                1,
+                8,
+                SCHED_MSG_REALTIME_ADMIT,
+                &rt_admit_payload(16, 1_000, 10_000),
+            )
+            .status,
+            syscall::EPERM
+        );
+        // Supervisor demoting confined target to Idle still succeeds.
+        assert_eq!(
+            dispatch_request_with(
+                &mut svc,
+                &mut ops,
+                10,
+                8,
+                SCHED_MSG_SET_POLICY,
+                &policy_payload(16, SchedulingClass::Idle.as_u32(), 19, 0, 0, 0),
+            )
+            .status,
+            0
+        );
     }
 
     #[test]
