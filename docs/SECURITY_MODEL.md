@@ -1,0 +1,57 @@
+# Exo-OS Security Model (`v0.2.0 "Strata"`)
+
+> **Code = Only Truth.** This document separates **implemented, code-verified controls** from **known gaps and out-of-scope threats**. See [`CLAIMS.md`](../CLAIMS.md) for the four-column evidence matrix and [`SECURITY.md`](../SECURITY.md) for vulnerability reporting.
+
+---
+
+## 1. Trust Boundaries & Privilege Model
+
+| Boundary | Mechanism in Code | Evidence Level |
+| :--- | :--- | :--- |
+| **Bootloader → Kernel** | `libs/exo-verity/` (`verify_image`, `ed25519_dalek::verify_strict` + SHA-512 over `EXOSIG01` 256-byte footer) called by `exo-boot/src/kernel_loader/verify.rs`. `Tampered` is refused even in dev mode; `Unsigned`/`NoVerifierKey` refused in strict mode. | Host tests + `make verify-kernel` |
+| **Kernel → Stratum 1 / Stratum 2** | Hardware Ring 0 vs Hardware **DPL 3 / Ring 3** (`GDT_USER_CS64`, `GDT_USER_DS`), KPTI, `SMEP`, `SMAP` (verified under QEMU KVM `-cpu host`). | Measured QEMU/KVM |
+| **Inter-Service IPC** | Kernel-populated unforgeable `IpcMessage.sender_pid`, constant-time `verify_cap_token()` (`subtle::ConstantTimeEq`), and compile-time **118-route** default-deny allowlist (`kernel/src/security/ipc_policy.rs` mirrored 1:1 by `servers/ipc_router/src/exocordon.rs`). | Audited by `check_ipc_policy_mirror.py` + unit tests |
+| **Process Confinement** | Lock-free per-PID monotonic restriction store (`kernel/src/security/zero_trust/process_state.rs`) + `SYS_EXO_PLEDGE (324)` (`NO_FORK`, `NO_EXEC`, `NO_NETWORK`, `NO_PROCESS_CREATE`, `SANDBOX_FULL`, `NO_RING1_CRITICAL_IPC`). | Unit tests + QEMU audit |
+| **Build Profile Confinement** | `EXO_PROFILE=pure` enables `strict_exec_signatures`, strips `libc`/`musl`/`ld-exo.so`, and excludes `phoenix-fault-injection` (`0` `phoenix_inject_*`, `0` `out 0xf4`). | `F0`/`S0` audit (`run_security_audit.py --s0-only`) |
+
+---
+
+## 2. Implemented Kernel & Stratum 1 Defenses
+
+### Kernel ExoShield v1.0 (`kernel/src/security/`)
+- **`exoseal.rs` (`ExoSeal`)**: Reverse-order boot sealing (`exoseal_boot_phase0` → `exoseal_boot_complete`), `SECURITY_READY` `Release`/`Acquire` gate, static NIC DMA policy lock.
+- **`exoveil.rs` (`ExoVeil`)**: Intel PKS (`IA32_PKRS`) domain revocation across domains `Default`, `Caps`, `Credentials`, `TcbHot`.
+- **`exocage.rs` (`ExoCage`)**: Intel CET Shadow Stack + IBT (`CR4.CET`, `IA32_S_CET`) and `#CP` vector 21 handler triggering immediate ExoPhoenix handoff (`HANDOFF_FREEZE_REQ`).
+- **`exokairos.rs` (`ExoKairos`)**: Temporal capabilities whose real `deadline_tsc` stays kernel-private, authenticated via 16-byte truncated `HMAC-BLAKE3` with atomic call/byte budgets.
+- **`exoledger.rs` (`ExoLedger`)**: Append-only BLAKE3-chained audit log in SSR (`+0x8000`, `16 KiB`) with an immutable 16-entry `P0` zone for critical security events.
+- **`exonmi.rs` (`ExoNmi`)**: Progressive 3-strike APIC NMI watchdog on dedicated `IST_NMI` stack to break Ring 0 `cli` deadlocks.
+
+### Logical Stratum 1 Security & Hardened Control-Plane Services (Hardware DPL 3)
+- **`crypto_server` (Endpoint `4`)**: Sole Stratum 1 key holder (`RustCrypto` crates: `blake3`, `chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`), opaque key handles, 3-pass shredding, **`ExoIPC-KX`** internal session key exchange (X25519 + BLAKE3-KDF + XChaCha20-Poly1305), `PHOENIX_WAKE_ENTROPY` restricted to `sender_pid == 0` + `IPC_MANAGE`.
+- **`exo_shield` (Endpoint `10`)**: Non-starvable Ring 0 security feed consumer (`SYS_EXO_SHIELD_DRAIN`), NGAV/behavioral/ML pipeline, non-evictable 512-PID quarantine, `crypto_server`-delegated Ed25519 signature updates.
+- **Hardened control planes**: `init_server` (Endpoint `1`, `PHX-03` BLAKE3 manifest), `ipc_router` (Endpoint `2`, `ExoCordon`), `memory_server` (Endpoint `5`, strict W^X & SHM ACLs), `device_server` (Endpoint `6`, 6-class GI-03 claim allowlist), `input_server` (Endpoint `11`, anti-hijack seat focus), `fb_server` (Endpoint `20`, `SurfaceGrant` MMIO guardian).
+
+---
+
+## 3. Known Security Gaps & Honest Boundaries
+
+The following limitations are **real in the current code** and must not be misrepresented:
+
+1. **No standard X.509 TLS 1.3 / mTLS stack yet:** `crypto_server` implements an internal session protocol (**`ExoIPC-KX`**; wire opcodes remain `CRYPTO_TLS_*` for ABI compatibility). Standard RFC 8446 / X.509 TLS 1.3 in Ring 3 is deferred to Phase 2 (appliance track).
+2. **Intel VT-d NIC passthrough & missing ACPI RMRR (`kernel/src/memory/dma/iommu/intel_vtd.rs`):**
+   - Unenumerated BDFs and QEMU's `edu` test device (`0x1234:0x11e8`) are blocked (`ContextEntry::EMPTY`, proven by `F7` DMAR fault trap).
+   - However, `is_boot_trusted_pci_device()` (`intel_vtd.rs:725-741`) and `init_from_acpi_dmar()` (`intel_vtd.rs:874-886`) still assign **hardware passthrough** (`set_passthrough_with_aw`) to enumerated boot PCI classes, including `0x02` (Network) and `0x1AF4` (VirtIO).
+   - `init_from_acpi_dmar()` (`intel_vtd.rs:804-835`) parses ACPI `DRHD` (type `0`) only — **ACPI `RMRR` (type `1`) is not implemented yet**.
+   - Strict translated VT-d domains scoped solely to `NetGrant` buffers + NIC-originated adversarial DMAR fault testing are tracked in Phase 3.
+3. **ExoFS encryption-at-rest is inactive & catalog lacks power-loss checksums:** `unlock_encrypted_volume()` is uncalled, a keystream-reuse issue blocks enabling `exo-fscrypt` on disk, and catalog persistence is rewritten in place without checksums (`docs-en/kernel/exofs.md`).
+4. **Boot attestation & module code signing:** `verify_boot_attestation()` is not yet fed a signed `BootAttestation` from `exo-boot`; `strict_exec_signatures` is off in `compat` dev builds.
+5. **TLA+ models ≠ Rust binary proof:** `docs/Exo-OS-TLA+/` contains 12 core TLA+ modules (+ composition/stress variants, `565,076,967` Monte Carlo states simulated, `0` violations). These validate abstract protocol invariants only — there are `0` Coq `.v` files and no machine-checked proof of the compiled Rust binary.
+6. **Out-of-scope threats:** Rowhammer on non-ECC DRAM, compromised UEFI/SMM firmware or CPU microcode, physical cold-boot attacks, and pre-deployment supply-chain compromise.
+
+---
+
+## 4. Deep References
+
+- [`docs-en/security/overview.md`](../docs-en/security/overview.md) — Boot sealing, capability tables, and kernel crypto details
+- [`docs-en/security/exoshield.md`](../docs-en/security/exoshield.md) — Kernel ExoShield v1.0 & `exo_shield` server internals
+- [`docs-en/servers/crypto-server.md`](../docs-en/servers/crypto-server.md) — `crypto_server` wire protocol & `ExoIPC-KX` details

@@ -2,7 +2,7 @@
 
 Exo-OS uses a **single network stack** built around `smoltcp` in `servers/network_server/`, hardened incrementally with the **ExoNet V5** architecture. Rather than rewriting the BSD socket ABI or maintaining two competing IP stacks, V5 preserves the existing socket surface (`net_bridge`), control IPC, and `smoltcp` transport while replacing the trust and DMA boundaries that made V4 unsafe (`BYPASS_IOMMU`, Engine-owned DMA pools, and raw IOVAs over IPC).
 
-> **Source-of-truth note:** This document distinguishes between **what is currently implemented in the repository** (verified against `servers/network_server/` and `drivers/network/`) and **what is specified in the V5 design/migration plan** (`docs/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`).
+> **Source-of-truth note:** This document distinguishes between **what is currently implemented in the repository** (verified against `servers/network_server/` and `drivers/network/`) and **what is specified in the V5 design/migration plan** (`docs/archive/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/archive/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`).
 
 ---
 
@@ -18,7 +18,7 @@ Ring 0                   ▼
 │   Pointer/FD validation, caller identity, NetGrant       │
 └──────────────────────────────────────────────────────────┘
                          │ Authenticated control IPC (no raw IOVAs)
-Ring 1                   ▼
+Stratum 1 (DPL 3)        ▼
 ┌───────────────────────────┐   ┌──────────────────────────┐
 │ Engine (network_server)   │   │ Arbiter (target V5)      │
 │   smoltcp, SocketTable,   │   │   net_policy_server      │
@@ -65,7 +65,7 @@ There are **4 workspace crates** under `drivers/network/`:
 
 ### 2.2 Network Server (`servers/network_server/`)
 
-The Ring 1 `exo-network-server` crate (`#![no_std]` with `baremetal-bin` feature) depends on `spin`, `smoltcp` (`workspace = true`), and `exo-syscall-abi`. Its actual source modules under `servers/network_server/src/` are:
+The logical Stratum 1 (hardware DPL 3) `exo-network-server` crate (`#![no_std]` with `baremetal-bin` feature) depends on `spin`, `smoltcp` (`workspace = true`), and `exo-syscall-abi`. Its actual source modules under `servers/network_server/src/` are:
 
 - `main.rs`, `lib.rs` — Server entry point and library exports
 - `smoltcp_iface/` — `mod.rs`, `iface_ops.rs`, `loopback_dev.rs`, `phy_dev.rs`, `socket_io.rs`, `storage.rs`
@@ -115,14 +115,14 @@ In `drivers/network/virtio_net/src/grant_bridge.rs`, `VirtioNetGrantBridge` adap
 
 ## 4. V5 Design Specification & Migration Plan
 
-The full V5 target specification (`docs/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`) defines four bounded kernel extensions (**K1–K4**) and a phased migration (**C0–C5**). These planned kernel extensions are **not all wired in `kernel/src/syscall/numbers.rs` yet** (for example, `SYS_NET_CONTROL = 550` and `SYS_NET_GRANT = 551` are proposed reservations).
+The full V5 target specification (`docs/archive/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/archive/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`) defines four bounded kernel extensions (**K1–K4**) and a phased migration (**C0–C5**). These planned kernel extensions are **not all wired in `kernel/src/syscall/numbers.rs` yet** (for example, `SYS_NET_CONTROL = 550` and `SYS_NET_GRANT = 551` are proposed reservations).
 
 ### 4.1 Closed Kernel Budget (K1–K4)
 
 | Extension | Object | Purpose |
 | :--- | :--- | :--- |
 | **K1** | Network `CapToken` types | `NetworkPact`, `NetworkLease`, `NetworkSession`, `PortalDevice`, `ObservationScope` |
-| **K2** | `NetAuthorityTable` | O(1) compact metadata for Pacts, leases, active flows (`Brin`), revocations, and continuity |
+| **K2** | `NetAuthorityTable` | Compact bounded metadata for Pacts, leases, active flows (`Brin`), revocations, and continuity |
 | **K3** | `NetGrant` / `DmaLease` | Synchronous bounded mappings (`AppTxGrant`, `AppRxGrant` up to 64 KiB; single-page `DmaLeaseTx`/`DmaLeaseRx` for MTU v1 ≤ 1500) |
 | **K4** | `AuthorityView` | Read-only shared page exposing `{ abi_version, authority_epoch, authority_state, policy_sequence, root_digest_hint, portal_epoch }` |
 
@@ -144,6 +144,8 @@ To avoid silent drops in the V4 `[u16; 64]` release buffer, V5 specifies a `Retu
 - `pact_generation` — Per-Pact generation; invalidates descendant leases and `Brin` flows on revocation.
 
 If the Arbiter is unavailable, the default state is `AuthorityFrozen`: existing listeners may continue accepting up to their cap, and pre-materialized `ContinuityOpen` tickets may be used, while arbitrary new outbound connections return `EAGAIN`/`ENETDOWN`.
+
+> **ExoPhoenix resilience (Option A — closed architectural decision):** UDP resumes statelessly and TCP sessions reconnect from the client (`~354 ms` observed on loopback `127.0.0.1` during `F3`). In-SSR TCP session survival is rejected (`TcpStateStore` = `386 KiB` > `64 KiB` SSR, and `transient_drain.rs` clears `store`).
 
 ### 4.4 Pact Profiles
 
@@ -179,7 +181,7 @@ If the Arbiter is unavailable, the default state is `AuthorityFrozen`: existing 
 
 ## 5. Observed Live QEMU Boot & Network Verification
 
-The log captured in `docs/avancement/network/network.md` records an interactive boot to `exosh:/$` over QEMU with `virtio_net_driver` (`pid=11`), `e1000_driver` (`pid=10`, hardware absent), `loopback_driver` (`pid=4`), and `network_server` (`pid=12`):
+The log captured in `docs/archive/avancement/network/network.md` records an interactive boot to `exosh:/$` over QEMU with `virtio_net_driver` (`pid=11`), `e1000_driver` (`pid=10`, hardware absent), `loopback_driver` (`pid=4`), and `network_server` (`pid=12`):
 
 - `ping 10.0.2.2 3` — ICMP echo replies received (`seq=0..2`, ARP resolved on first TX).
 - `tcping 1.1.1.1 443` — TCP handshake connected.

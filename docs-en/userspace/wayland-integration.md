@@ -63,7 +63,7 @@ With native Rust `std` (`target_os = "exo"`), blocking `epoll`/`poll`, `SYS_MEMF
 | `wayland-sys` | C library FFI bindings crate (part of upstream workspace) |
 | `wayland-tests` | Upstream protocol/integration test suite |
 
-> **Doc-vs-code correction:** `docs/wayland_rs_integration.md` listed only 7 crates (`wayland-backend`, `wayland-client`, `wayland-server`, `wayland-protocols`, `wayland-cursor`, `wayland-scanner`, `exo-rustix`). The actual workspace in `libs/wayland-rs/Cargo.toml` contains all **14 members** listed above.
+> **Doc-vs-code correction:** `docs/archive/wayland_rs_integration.md` listed only 7 crates (`wayland-backend`, `wayland-client`, `wayland-server`, `wayland-protocols`, `wayland-cursor`, `wayland-scanner`, `exo-rustix`). The actual workspace in `libs/wayland-rs/Cargo.toml` contains all **14 members** listed above.
 
 Note that `servers/exosh/Cargo.toml` depends directly on `wayland-backend`, `wayland-client`, `wayland-server`, and `wayland-protocols` (with `features = ["client", "server"]`).
 

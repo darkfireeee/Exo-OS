@@ -1,9 +1,9 @@
-# ExoShield — Kernel v1.0 & Ring 1 Server v1
+# ExoShield — Kernel v1.0 & Logical Stratum 1 Server v1
 
 Exo-OS has **two distinct components** named ExoShield. They are complementary layers, not the same codebase or specification:
 
 1. **Kernel ExoShield v1.0** (`kernel/src/security/exo*.rs`) — Ring 0 boot sealing, hardware exploit mitigations, temporal capabilities, tamper-evident audit ledger, PMC telemetry, and NMI watchdog.
-2. **ExoShield Server v1** (`servers/exo_shield/`) — Ring 1 NGAV / process-containment server registered on IPC endpoint `10`.
+2. **ExoShield Server v1** (`servers/exo_shield/`) — Logical Stratum 1 (hardware DPL 3) NGAV / process-containment server registered on IPC endpoint `10`.
 
 ---
 
@@ -13,13 +13,13 @@ Exo-OS has **two distinct components** named ExoShield. They are complementary l
 
 | Threat Class | Vector | Outcome |
 |---|---|---|
-| Classic malware / rootkit | Ring 1–3 execution | Blocked (Rust isolation + IOMMU + CET) |
+| Classic malware / rootkit | DPL 3 execution (Stratum 1–2) | Blocked (Rust isolation + IOMMU + CET) |
 | ROP / JOP / gadget chains | Control-flow hijacking | Structurally prevented (hardware CET Shadow Stack + IBT) |
-| Driver → kernel escalation | DMA pivoting | Blocked (per-device IOMMU default-deny) |
-| Credential harvesting | Kernel memory reads | Blocked (PKS domain revocation, O(1)) |
-| Unauthorized NIC exfiltration | Socket / MMIO / DMA | Blocked (static NIC IOMMU DMA whitelist) |
+| Driver → kernel escalation | DMA pivoting | Default-deny on unenumerated BDFs & `edu` (`F7`); strict translated NIC domain tracked in Phase 3 (`docs/SECURITY_MODEL.md`) |
+| Credential harvesting | Kernel memory reads | Blocked (PKS domain revocation, constant-time MSR write) |
+| Unauthorized NIC exfiltration | Socket / MMIO / DMA | Policy locked at boot (`exoseal`); hardware translated NIC VT-d domain tracked in Phase 3 |
 | Boot-window attack | Early boot steps | Closed (`exoseal` reverse-order boot seal) |
-| Ring 1 lateral movement | Unauthorized IPC | Blocked (51-route static `ipc_policy` allowlist) |
+| Stratum 1 lateral movement | Unauthorized IPC | Blocked (118-route static `ipc_policy` allowlist) |
 | Privilege accumulation | Persistent capabilities | Bounded (`exokairos` monotonic budgets & hidden TTLs) |
 | Post-attack trace erasure | Audit log tampering | Blocked (`exoledger` immutable P0 zone + BLAKE3 chain) |
 | Control-flow violation | Any CET fault | Detected + immediate ExoPhoenix handoff (`#CP` vector 21) |
@@ -33,14 +33,14 @@ Explicitly out of scope:
 
 | Module | File | Responsibility |
 |---|---|---|
-| **ExoSeal** | `exoseal.rs` | Reverse-order boot (`exoseal_boot_phase0` / `exoseal_boot_complete`), static NIC IOMMU DMA whitelist (`0x0A00_0000..0x0B00_0000`, default-deny, locked against runtime modification), `verify_p0_fixes()`. Failure logs `BootSealViolation` to `ExoLedger` and triggers SSR handoff. |
-| **ExoVeil** | `exoveil.rs` | Intel PKS (`IA32_PKRS`, MSR `0x6E1`) protection keys across domains `Default` (`0`), `Caps` (`1`), `Credentials` (`2`), and `TcbHot` (`4`). Revocation is O(1) with zero TLB shootdowns. Active statically at boot and on ExoPhoenix handoff (`exoveil_revoke_all_on_handoff`). |
+| **ExoSeal** | `exoseal.rs` | Reverse-order boot (`exoseal_boot_phase0` / `exoseal_boot_complete`), static NIC IOMMU DMA policy (`0x0A00_0000..0x0B00_0000`, locked against runtime modification), `verify_p0_fixes()`. Failure logs `BootSealViolation` to `ExoLedger` and triggers SSR handoff. |
+| **ExoVeil** | `exoveil.rs` | Intel PKS (`IA32_PKRS`, MSR `0x6E1`) protection keys across domains `Default` (`0`), `Caps` (`1`), `Credentials` (`2`), and `TcbHot` (`4`). Revocation updates the MSR without TLB shootdowns. Active statically at boot and on ExoPhoenix handoff (`exoveil_revoke_all_on_handoff`). |
 | **ExoCage** | `exocage.rs` | Intel CET Shadow Stack + IBT (`CR4.CET`, `IA32_U_CET` `0x6A0`, `IA32_S_CET` `0x6A2`, `IA32_PL0_SSP` `0x6A4`, `IA32_INTERRUPT_SSP_TABLE` `0x6A8`). Allocates shadow stacks with a busy-bit supervisor token (Intel CET §3.4) stored in TCB `_cold_reserve[144]` (preserving hardcoded GI-01 offsets). `#CP` handler logs `CpViolation` to P0 and immediately raises `HANDOFF_FREEZE_REQ`. |
 | **ExoKairos** | `exokairos.rs` | Inline constant-time temporal capabilities (`TemporalCap`). The real `deadline_tsc` is **never** exposed in the token; it lives in a kernel-only table, while the token carries a 16-byte truncated `HMAC-BLAKE3(oid \|\| deadline_tsc \|\| KERNEL_SECRET)` MAC. Atomic call and byte budgets decrement without IPC. Default TTLs: `NETWORK_SEND` 5 s, `FILE_WRITE` 30 s, `EXEC` 1 s, `IPC_CALL` 60 s, default 5 min. |
 | **ExoLedger** | `exoledger.rs` | Append-only BLAKE3-chained audit log stored in SSR (`SSR_LOG_AUDIT_OFFSET = 0x8000`, 16 KiB). Contains an immutable P0 zone (`P0_ZONE_ENTRIES = 16`, never overwritten — saturates cleanly) for critical events (`CpViolation`, `IommuFault`, `HandoffTriggered`, `BootSealViolation`, `WatchdogExpired`) plus a circular ring buffer for operational events. ISR-safe (atomics, no allocation). |
 | **ExoArgos** | `exoargos.rs` | Minimal PMC telemetry hook installed on `context_switch` out (`IA32_FIXED_CTR0`, `IA32_FIXED_CTR1`, L3 misses, branch mispredicts, RDTSCP). Uses fixed-point integer math (zero `f64`), comparing against `DECEPTION_THRESHOLD = 3500` (0.35 fixed-point) and logging anomalies to `ExoLedger`. |
 | **ExoNmi** | `exonmi.rs` | Progressive APIC LVT NMI watchdog with 3 strikes before escalation to `ExoLedger` (`WatchdogExpired` P0) and ExoPhoenix handoff, avoiding single-jitter false positives. |
-| **IPC Policy** | `ipc_policy.rs` | Static compile-time 51-route default-deny `(src_class → dst_class)` allowlist enforced at syscall boundary (`send`/`call`). Note: design specs refer to the IPC authority DAG concept as *ExoCordon* (`ipc_broker`); kernel enforcement lives in `kernel/src/security/ipc_policy.rs`. |
+| **IPC Policy** | `ipc_policy.rs` | Static compile-time **118-route** default-deny `(src_class → dst_class)` allowlist enforced at syscall boundary (`send`/`call`) and mirrored by `servers/ipc_router/src/exocordon.rs`. |
 
 ### 3. Boot Sequence
 
@@ -62,9 +62,9 @@ Phase 1: exoseal_boot_complete()
   └─ SECURITY_READY.store(true, Release)
 ```
 
-### 4. Formal Properties (TLA+)
+### 4. Abstract Models (TLA+)
 
-The kernel layer is modeled in `docs/Exo-OS-TLA+/ExoShield.tla` and `ExoShield_v1.tla`:
+The kernel layer is modeled in `docs/Exo-OS-TLA+/ExoShield.tla` and `ExoShield_v1.tla` (abstract model checking only — not a proof of the Rust binary):
 - **S1 `BootSafety`**: `¬SecurityReady ⟹ ¬NetworkEnabled ∧ ¬MutableFS`
 - **S2 `IommuEnforced`**: all NIC DMA requests fall within `ALLOWED_DMA_REGION`
 - **S3 `CetNoRop`**: threads with `CetEnabled` and valid shadow token cannot execute ROP
@@ -74,7 +74,7 @@ The kernel layer is modeled in `docs/Exo-OS-TLA+/ExoShield.tla` and `ExoShield_v
 
 ---
 
-## Part B — ExoShield Server v1 (Ring 1, Endpoint 10)
+## Part B — ExoShield Server v1 (Logical Stratum 1 / DPL 3, Endpoint 10)
 
 ### 1. Module Layout (`servers/exo_shield/src/`)
 
