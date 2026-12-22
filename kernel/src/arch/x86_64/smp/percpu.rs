@@ -81,6 +81,10 @@ const _: () = assert!(
     "PerCpuData.current_tcb must stay at GS:0x20"
 );
 const _: () = assert!(
+    core::mem::offset_of!(PerCpuData, irq_depth) == 0x38,
+    "PerCpuData.irq_depth must stay at GS:0x38"
+);
+const _: () = assert!(
     core::mem::offset_of!(PerCpuData, preempt_shadow) == 0x30,
     "PerCpuData.preempt_shadow must stay at GS:0x30"
 );
@@ -332,6 +336,63 @@ pub unsafe fn try_read_current_tcb() -> Option<u64> {
         return None;
     }
     Some(unsafe { read_current_tcb() })
+}
+
+/// Marks this CPU as running an interrupt handler for as long as it lives (`gs:[0x38]`).
+///
+/// Drop it before any context switch: past that point the CPU runs a task again.
+pub struct InterruptScope {
+    counted: bool,
+}
+
+impl InterruptScope {
+    #[inline(always)]
+    pub fn enter() -> Self {
+        // An NMI may land while GS still holds the user value.
+        let counted = try_current_cpu_id().is_some();
+        if counted {
+            add_irq_depth(1);
+        }
+        Self { counted }
+    }
+}
+
+impl Drop for InterruptScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.counted {
+            add_irq_depth(-1);
+        }
+    }
+}
+
+#[inline(always)]
+fn add_irq_depth(delta: i64) {
+    #[cfg(test)]
+    let _ = delta;
+    #[cfg(not(test))]
+    // SAFETY: GS points to this CPU's per-CPU area; offset 0x38 = irq_depth.
+    unsafe {
+        core::arch::asm!("add qword ptr gs:[0x38], {}", in(reg) delta, options(nostack));
+    }
+}
+
+/// Interrupt nesting depth of this CPU. GS must hold the kernel per-CPU area.
+#[inline(always)]
+pub fn irq_depth() -> u64 {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(not(test))]
+    {
+        let depth: u64;
+        // SAFETY: GS points to this CPU's per-CPU area; offset 0x38 = irq_depth.
+        unsafe {
+            core::arch::asm!("mov {}, gs:[0x38]", out(reg) depth, options(nostack, preserves_flags));
+        }
+        depth
+    }
 }
 
 /// Updates slot `gs:[0x08]` with the userspace stack pointer restored by `SYSRETQ`.

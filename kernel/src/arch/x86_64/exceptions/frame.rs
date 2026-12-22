@@ -311,6 +311,19 @@ pub fn debug_read_cr3() -> u64 {
 
 // ── Kernel Panic ──────────────────────────────────────────────────────────────
 
+/// Ring 0 fault that a task can cause on its own (bad instruction, bad access).
+///
+/// Kills the faulting task when it is safe to do so. Faults that mean the kernel itself can no
+/// longer be trusted (#CP, #TS, #DB, #VE) call `kernel_panic_exception` directly.
+#[cold]
+#[inline(never)]
+pub fn kernel_fault_exception(msg: &str, frame: &mut ExceptionFrame) {
+    if !crate::exophoenix::resurrection::recovery_armed() {
+        crate::exophoenix::task_kill::kill_faulting_task(msg, frame.rip);
+    }
+    kernel_panic_exception(msg, frame);
+}
+
 /// Prints exception info and halts the CPU
 ///
 /// # NO-ALLOC RULE

@@ -17,6 +17,7 @@ pub mod resurrection;
 pub mod sentinel;
 pub mod ssr;
 pub mod stage0;
+pub mod task_kill;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
