@@ -1,7 +1,9 @@
-const MAX_EVENTS: usize = 64;
+//! Bounded wraparound-safe hotplug and lifecycle event ring for `device_server`.
+
+pub const MAX_EVENTS: usize = 64;
 
 #[repr(u32)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceEventKind {
     Registered = 0,
     Claimed = 1,
@@ -10,7 +12,7 @@ pub enum DeviceEventKind {
     PowerChanged = 4,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceEvent {
     pub kind: DeviceEventKind,
     pub bdf_raw: u32,
@@ -47,6 +49,7 @@ impl QueueSlot {
 pub struct HotplugQueue {
     head: usize,
     tail: usize,
+    dropped_events: u64,
     slots: [QueueSlot; MAX_EVENTS],
 }
 
@@ -55,6 +58,7 @@ impl HotplugQueue {
         Self {
             head: 0,
             tail: 0,
+            dropped_events: 0,
             slots: [QueueSlot::empty(); MAX_EVENTS],
         }
     }
@@ -67,7 +71,8 @@ impl HotplugQueue {
         };
         self.head = self.head.wrapping_add(1);
         if self.head.wrapping_sub(self.tail) > MAX_EVENTS {
-            self.tail = self.head - MAX_EVENTS;
+            self.tail = self.head.wrapping_sub(MAX_EVENTS);
+            self.dropped_events = self.dropped_events.saturating_add(1);
         }
     }
 
@@ -86,5 +91,23 @@ impl HotplugQueue {
         } else {
             None
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.head.wrapping_sub(self.tail)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tail == self.head
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+}
+
+impl Default for HotplugQueue {
+    fn default() -> Self {
+        Self::new()
     }
 }
