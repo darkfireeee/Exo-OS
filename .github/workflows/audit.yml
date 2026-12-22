@@ -56,6 +56,23 @@ jobs:
           tar -xzf "/tmp/${DENY_TAR}" -C /tmp --strip-components=1 "cargo-deny-${DENY_VER}-x86_64-unknown-linux-musl/cargo-deny"
           /tmp/cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check all
 
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python3 tools/generate_sbom.py --check
+          sha256sum -c target/sbom/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exo-os-sbom
+          path: |
+            target/sbom/exo-os-sbom.cdx.json
+            target/sbom/SHA256SUMS
+
   cargo-check:
     runs-on: ubuntu-latest
     steps:
