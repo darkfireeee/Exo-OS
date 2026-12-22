@@ -44,6 +44,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [`device_server`](servers/device-server.md) — Endpoint `6`: GI-03 PCI device registry, Ring 0-aligned 6-class claim validation, multi-device release, IOMMU fault ledger, hotplug queue, and capped power backoff.
 - [`fb_server`](servers/fb-server.md) — Endpoint `20`: Framebuffer MMIO guardian, bounds-checked RAM shadow scanout, zero-leak `SurfaceGrant` lifecycle, reply-endpoint anti-spoofing, and emergency VT100 fallback.
 - [`input_server`](servers/input-server.md) — Endpoint `11`: Input event broker, service-class device routing, anti-hijack keyboard seat focus with zero backpressure leakage, per-PID quotas, and quarantine eviction.
+- [`tty_server`](servers/tty-server.md) — Endpoint `12`: TTY line discipline, bit-63 `RawCall` and reply anti-spoofing, class-protected `TIOCSPGRP` / `Ctrl+C` / `Ctrl+D`, dead-reader line preservation, and non-deadlocking I/O.
 
 ### Networking
 - [ExoNet](networking/exonet.md) — Ring 1 V5 network stack (`network_server`), NetGrant ABI, VirtIO-Net, e1000, and loopback fallback.
