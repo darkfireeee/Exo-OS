@@ -2,6 +2,7 @@
 
 pub mod barrier;
 pub mod condvar;
+pub mod held;
 pub mod mutex;
 pub mod rwlock;
 pub mod seqlock;

@@ -31,6 +31,7 @@ impl OpenFdTable {
     }
 
     pub fn lock_acquire(&self) {
+        crate::scheduler::sync::held::lock_acquired();
         while self
             .spinlock
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -41,6 +42,7 @@ impl OpenFdTable {
     }
     pub fn lock_release(&self) {
         self.spinlock.store(0, Ordering::Release);
+        crate::scheduler::sync::held::lock_released();
     }
 
     pub fn open_fd(&self, ino: ObjectIno, flags: u32, pid: u32) -> ExofsResult<u64> {

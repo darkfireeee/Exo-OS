@@ -26,7 +26,7 @@
 | `fpu/` | `lazy.rs` (`CR0.TS` / `#NM`), `save_restore.rs` (`XSAVE`/`XRSTOR`), `state.rs` (`FpuState`) |
 | `policies/` | `cfs.rs` (Completely Fair Scheduler), `realtime.rs` (`FIFO`/`RR`), `deadline.rs` (EDF), `idle.rs` (idle loop) *(no `ai_guided.rs` exists in code)* |
 | `smp/` | `affinity.rs`, `load_balance.rs`, `migration.rs`, `topology.rs` |
-| `sync/` | `wait_queue.rs`, `mutex.rs`, `rwlock.rs`, `spinlock.rs`, `seqlock.rs`, `condvar.rs`, `barrier.rs` |
+| `sync/` | `wait_queue.rs`, `mutex.rs`, `rwlock.rs`, `spinlock.rs`, `seqlock.rs`, `condvar.rs`, `barrier.rs`, `held.rs` |
 | `timer/` | `clock.rs`, `tick.rs`, `hrtimer.rs`, `deadline_timer.rs`, `sleep.rs` (futex sleep hooks) |
 | `energy/` | `c_states.rs`, `frequency.rs`, `power_profile.rs` |
 | `stats/` | `per_cpu.rs`, `latency.rs` |
@@ -45,6 +45,7 @@ Defined in `kernel/src/scheduler/core/task.rs` as `#[repr(C, align(64))]`, **exa
 | `[24]` | `sched_state: AtomicU64` | ISR-safe compact bitfield (see below) |
 | `[56]` | `cr3_phys` | Hardcoded in `asm/switch_asm.s` (KPTI switch) |
 | `[92]` | `pid` | Direct `u32` process ID field |
+| `[156]` | held kernel locks (`u32`) | `sync/held.rs`; read by ExoPhoenix before killing a faulting task |
 | `[232]` | `fpu_state_ptr` | Read by ExoPhoenix / Kernel B |
 | `[240]` | `rq_next` | Intrusive run-queue link (under run-queue spinlock) |
 | `[248]` | `rq_prev` | Intrusive run-queue link (under run-queue spinlock) |

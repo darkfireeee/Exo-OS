@@ -237,6 +237,7 @@ impl CommitActiveGuard {
             LOCK_CONTENTION_COUNT.fetch_add(1, Ordering::Relaxed);
             return Err(ExofsError::CommitInProgress);
         }
+        crate::scheduler::sync::held::lock_acquired();
         Ok(Self)
     }
 }
@@ -244,6 +245,7 @@ impl CommitActiveGuard {
 impl Drop for CommitActiveGuard {
     fn drop(&mut self) {
         COMMIT_IN_PROGRESS.store(false, Ordering::Release);
+        crate::scheduler::sync::held::lock_released();
     }
 }
 

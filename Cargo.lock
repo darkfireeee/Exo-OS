@@ -550,6 +550,7 @@ dependencies = [
  "exo-fscrypt",
  "exo-partition",
  "exo-phoenix-ssr",
+ "exo-spin",
  "exo-types",
  "exo-virtio-blk",
  "exo-wire",
@@ -567,7 +568,6 @@ dependencies = [
  "raw-cpuid",
  "sha2",
  "siphasher",
- "spin",
  "static_assertions",
  "subtle",
  "volatile",
@@ -630,6 +630,13 @@ name = "exo-shield"
 version = "0.2.0"
 dependencies = [
  "exo-syscall-abi",
+ "spin",
+]
+
+[[package]]
+name = "exo-spin"
+version = "0.2.0"
+dependencies = [
  "spin",
 ]
 
