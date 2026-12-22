@@ -94,7 +94,7 @@ pub struct NvmeSqe {
     /// DW4-DW5 : Metadata Pointer.
     pub mptr_lo: u32,
     pub mptr_hi: u32,
-    /// DW6-DW9 : Data Pointer (PRP1, PRP2 ou SGL).
+    /// DW6-DW9: Data Pointer (PRP1, PRP2, or SGL).
     pub prp1_lo: u32,
     pub prp1_hi: u32,
     pub prp2_lo: u32,

@@ -247,7 +247,7 @@ pub fn sys_setgid(gid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
         Some(pcb) => {
             let c = pcb.get_creds();
             // POSIX.1-2017: root updates real, effective and saved gid.
-            // Non-privileged: updates only effective gid if gid32 == gid ou sgid.
+            // Non-privileged: updates only effective gid if gid32 == gid or sgid.
             if c.is_root() {
                 pcb.set_gid(gid32);
                 pcb.set_egid(gid32);

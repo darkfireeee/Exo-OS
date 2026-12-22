@@ -83,9 +83,9 @@ pub mod cr0_bits {
 
 /// IDR0 register bits.
 pub mod idr0_bits {
-    /// Support de S1P (Stage-1 translation).
+    /// Support for S1P (Stage-1 translation).
     pub const S1P:  u32 = 1 << 1;
-    /// Support de S2P (Stage-2 translation).
+    /// Support for S2P (Stage-2 translation).
     pub const S2P:  u32 = 1 << 0;
     /// Support TT4K (4KiB granule).
     pub const TT4K: u32 = 1 << 24;

@@ -1,0 +1,65 @@
+# Exo-OS Documentation
+
+Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`), a capability-based, dual-kernel fault-tolerant **hybrid Rust kernel** (`~177k` non-comment lines in `kernel/src/`, `~29.5 MiB` release binary) for `x86_64`.
+
+> [!NOTE]
+> All documentation in `docs-en/` is verified against the actual source code (`Cargo.toml`, `libs/Cargo.toml`, `Makefile`, `kernel/`, `drivers/`, `servers/`, `libs/`, and `library/std/`). Verifiable evidence and reproduction commands are tracked in [`../CLAIMS.md`](../CLAIMS.md). The original French design documents remain preserved in [`../docs/`](../docs/) as a legacy archive.
+
+> [!IMPORTANT]
+> **Positioning:** Exo-OS is a **reproducible research platform** centered on **ExoPhoenix** (Ring 0 fault survival + bounded service restart) and **hardware-enforced confinement**. It does not target general-purpose desktop replacement or sovereign/government certification; a confined network appliance is deferred to Phase 2. System servers live in **logical Stratum 1** and execute in hardware **DPL 3 / Ring 3** (`GDT_USER_CS64` / `GDT_USER_DS`).
+
+---
+
+## Documentation Index
+
+### Architecture
+- [System Overview](architecture/overview.md) — Privilege rings, layer hierarchy, lock ordering, Ring 1 supervision, ExoPhoenix SSR, and consolidation highlights.
+- [Repository Layout](architecture/repository-layout.md) — Verified workspace topology, root workspace members, separate `libs/` workspace, `library/std/`, `userspace/`, and `tools/`.
+- [Kernel Types & ABI](architecture/kernel-types-and-abi.md) — Canonical shared types (`libs/exo_types`), leaf ABI contracts (`libs/exo-abi`), wire protocols (`libs/exo-wire`), Ring 1 micro-runtime (`libs/exo-srv-rt`), and syscall ranges (`0..=549`).
+- [Driver Framework](architecture/driver-framework.md) — Ring 0/Ring 1 driver boundary, `exo_os_drivers` traits, driver syscalls (`530..=549`), IRQ routing v10, IOMMU ownership, and DMA safety.
+
+### Boot
+- [exo-boot](boot/exo-boot.md) — UEFI bootloader, GPT layout, Ed25519 kernel verification, and `BootInfo`.
+- [Boot Sequence](boot/boot-sequence.md) — Early x86_64 initialization, `kernel_init()` phases, and Ring 1 wave startup.
+
+### Kernel (`kernel/src/`)
+- [Architecture (`arch/x86_64`)](kernel/arch.md) — BSP/AP boot, GDT/IDT, APIC/IOAPIC, TSS, TSC/HPET, and SMP initialization.
+- [Memory (`memory/`)](kernel/memory.md) — Physical frame allocation, `EmergencyPool`, SLUB/hybrid heap, CoW, VMA, and KPTI.
+- [Scheduler (`scheduler/`)](kernel/scheduler.md) — TCB layout, context switching, lazy FPU, CFS/RT/EDF policies, and SMP load balancing.
+- [Process (`process/`)](kernel/process.md) — PCB lifecycle, `fork`/`exec`/`exit`, signals, `SignalTcb`, and ELF loading.
+- [IPC (`ipc/`)](kernel/ipc.md) — `SpscRing`, endpoints, capabilities, zero-copy SHM, and mailboxes.
+- [ExoFS (`fs/`)](kernel/exofs.md) — Native object filesystem, block cache, snapshots, integrity hashing, and VFS compatibility.
+
+### Security
+- [Security Overview](security/overview.md) — Capability model, Zero-Trust `pledge`/`unveil`, ExoSeal, ExoCage, and ExoKairos.
+- [ExoShield](security/exoshield.md) — Ring 1 NGAV/EDR server, scanner, behavioral monitoring, and IPC Gate.
+- [ExoPhoenix](security/exophoenix.md) — Dual-kernel fault tolerance, Stage0 IOMMU blocking, SSR layout, and resurrection flow.
+
+### Networking
+- [ExoNet](networking/exonet.md) — Ring 1 V5 network stack (`network_server`), NetGrant ABI, VirtIO-Net, e1000, and loopback fallback.
+
+### Userspace & Desktop
+- [Rust `std` Integration](userspace/std-integration.md) — Native `library/std` port for `target_os = "exo"` (`x86_64-unknown-exo.json`).
+- [Wayland Integration](userspace/wayland-integration.md) — Pure-Rust `wayland-rs` stack, `AF_UNIX`, `SCM_RIGHTS`, and `wl_shm` over `memfd`.
+- [Desktop & Shell](userspace/desktop-and-shell.md) — Stratum 2 `exo_compositor`, `exo-ui`, `fb_server`, `exosh`, and coreutils.
+- [Crates & Servers](userspace/crates-and-servers.md) — Summary of Ring 1 servers, Ring 3 runtimes, and shared libraries.
+
+### Guides
+- [Build & Run](guides/build-and-run.md) — WSL2/Linux prerequisites, `make` targets, `EXO_PROFILE` (`pure`/`compat`), QEMU flags, and `debugcon` logs.
+- [Storage Drivers](guides/storage-drivers.md) — `virtio_blk`, `nvme`, `ahci`, `common_hal`, and rootfs image setup.
+- [AI Workflow](guides/ai-workflow.md) — Multi-agent orchestration rules (`AGENTS.md`, `tools/agents/`), quality gates, and verification scripts.
+
+---
+
+## Quick Facts
+
+| Property | Value |
+| :--- | :--- |
+| **Claims Matrix** | [`../CLAIMS.md`](../CLAIMS.md) (bare-metal / QEMU-KVM / TLA+ / unimplemented) |
+| **Version** | `v0.2.0 "Strata"` (unified across `Cargo.toml`, `libs/Cargo.toml`, `exo-boot/Cargo.toml`, and `bootloader/grub.cfg`) |
+| **Primary Target** | `x86_64-unknown-none` (Ring 0 / logical Stratum 1 `#![no_std]`), `x86_64-unknown-exo` (Ring 3 Rust `std`) |
+| **Profiles** | `EXO_PROFILE=pure` (default, no libc/musl, enables `strict_exec_signatures`) or `EXO_PROFILE=compat` (separate, confined) |
+| **TLA+ Models** | `12` core specification modules (`565,076,967` Monte Carlo states, `0` violations — not a binary proof; `0` Coq files) |
+| **Syscall Table Size** | `550` entries (`0..=549`, defined in `libs/exo-abi/src/numbers.rs`) |
+| **License** | `GPL-3.0` |
+| **Legacy Archive** | `docs/` (French specs, historical roadmaps, screenshots, and TLA+ documentation) |

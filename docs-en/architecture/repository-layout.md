@@ -1,0 +1,147 @@
+# Repository Layout
+
+Exo-OS uses **two separate Cargo workspaces** (because Cargo forbids nested workspaces and `libs/` mixes `#![no_std]` and `std` crates), plus the forked Rust standard library in `library/std/` and userspace apps in `userspace/`.
+
+> [!NOTE]
+> The workspace members listed below are verified directly from root [`Cargo.toml`](../../Cargo.toml) and [`libs/Cargo.toml`](../../libs/Cargo.toml). Older specs in `docs/recast/` (such as `ExoOS_Architecture_v7.md` and `ExoOS_Arborescence_V4`) list outdated crate names (`exo-ipc`, `ipc_broker`, `virtio-block`) that do not exist in the current repository.
+
+---
+
+## Top-Level Directories
+
+| Path | Purpose |
+| :--- | :--- |
+| `bootloader/` | GRUB 2 and Multiboot2 configuration for ISO boot. |
+| `exo-boot/` | UEFI bootloader crate/sources (outside root workspace members). |
+| `loader/` | Early loader crate (in root workspace). |
+| `kernel/` | Ring 0 `#![no_std]` hybrid microkernel (`exo-os-kernel`). |
+| `drivers/` | Universal driver framework crate (`exo-os-drivers`) and Ring 1 hardware drivers. |
+| `servers/` | Ring 1 supervised system servers, Stratum 2 compositor, `exosh`, and `syscall_abi`. |
+| `libs/` | Separate Cargo workspace for ABI, wire protocols, Ring 1/Ring 3 runtimes, UI, and `wayland-rs/`. |
+| `library/std/` | Native port of `rust-lang/rust`'s `library/std` for `target_os = "exo"` (built via `-Z build-std`). |
+| `userspace/` | Userspace workspace containing `apps/` (including `exo-coreutils`) and `p3-probe`. |
+| `tests/` | `ring1-unit` (in root workspace) and `exo-compliance` (excluded, separate manifest). |
+| `tools/` | `exofs_mkroot`, `kernel_signer`, semgrep rules, AI agent orchestrator (`tools/agents/`), and audit scripts (`check_*.py`, `audit_constants.py`, `scan_unsafe_contracts.py`). |
+| `verification/` | Formal verification artifacts (TLA+ specs and related models). |
+| `targets/` | Additional target JSON specs (e.g., `targets/x86_64-unknown-exo-pie.json`). |
+| `docs/` | Legacy French documentation archive, screenshots, and historical design docs. |
+| `docs-en/` | Current code-verified English documentation. |
+
+Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, `x86_64-exo-loader.json`, `x86_64-unknown-exo.json`, and `x86_64-exo-os.json`.
+
+---
+
+## Root Workspace (`Cargo.toml`)
+
+`default-members = ["kernel"]`. Excluded paths: `libs`, `libs/wayland-rs`, `library`, `library/std`, `tests/exo-compliance`.
+
+### Kernel & Loader
+- `kernel`
+- `loader`
+
+### Drivers (`drivers/`)
+- `drivers` (`exo-os-drivers` — shared driver framework traits & helpers)
+- `drivers/audio`
+- `drivers/display/vga`
+- `drivers/gpu/virtio_gpu`
+- `drivers/input/ps2`
+- `drivers/input/usb_hid`
+- `drivers/network/common`
+- `drivers/network/e1000`
+- `drivers/network/loopback`
+- `drivers/network/virtio_net`
+- `drivers/storage/ahci`
+- `drivers/storage/common_hal`
+- `drivers/storage/nvme`
+- `drivers/storage/virtio_blk`
+- `drivers/tty`
+
+### Servers (`servers/`)
+- `servers/audio_server`
+- `servers/crypto_server`
+- `servers/device_server`
+- `servers/exo_compositor`
+- `servers/exo_shield`
+- `servers/exosh`
+- `servers/ext_server`
+- `servers/fat_server`
+- `servers/fb_server`
+- `servers/init_server`
+- `servers/input_server`
+- `servers/ipc_router`
+- `servers/memory_server`
+- `servers/network_server`
+- `servers/scheduler_server`
+- `servers/syscall_abi` (compatibility facade re-exporting `exo-abi`, `exo-wire`, `exo-srv-rt`)
+- `servers/tty_server`
+- `servers/usb_server`
+- `servers/vfs_server`
+- `servers/virtio_drivers`
+
+### Tests & Build Tools
+- `tests/ring1-unit`
+- `tools/exofs_mkroot`
+- `tools/kernel_signer`
+
+### Notable Cryptography & Profile Notes in Root `Cargo.toml`
+- `blake3` is configured with `features = ["pure", "no_avx2", "no_avx512"]` because the kernel runs with `CR4.OSXSAVE = 0` (AVX/YMM disabled, SSE enabled).
+- `chacha20poly1305` is reserved for Ring 3 userspace servers; `x86_64-unknown-none` uses stream-only `chacha20`.
+- `hashbrown` is pinned to `0.13` to avoid `rustc-std-workspace-alloc` conflicts with `-Z build-std`.
+- Interactive graphics/compositor/input packages (`exo-ui`, `exo-compositor`, `exo-fb-server`, `exo-virtio-gpu`, `exo-virtio-drivers`, `exo-input-server`, `exo-ps2-input`) are compiled at `opt-level = 3` with `debug-assertions = false` and `overflow-checks = false` even in the `dev` profile.
+- `libc` is patched globally via `[patch.crates-io]` to `libs/vendors/libc`.
+
+---
+
+## `libs/` Workspace (`libs/Cargo.toml`)
+
+Excluded from `libs/Cargo.toml`: `musl-exo` (C project), `vendors`, `wayland-rs`.
+
+| Group | Crates |
+| :--- | :--- |
+| **Leaf ABI, Wire & Ring 1 Runtime** | `exo-abi`, `exo-wire`, `exo-srv-rt` |
+| **Fonts, UI & Formats** | `exo-font`, `exo-ui`, `exo-verity`, `exo-partition`, `exo-fscrypt`, `exo-fs-formats` |
+| **Shared Kernel-Space Libraries** | `exo_types`, `exo_allocator`, `exo_text`, `exo-observability`, `exo-service-catalog` |
+| **ExoPhoenix SSR** | `exo-phoenix-ssr` |
+| **Ring 3 Userspace Runtime** | `exo-alloc`, `exo-syscall`, `exo-rt`, `exo-libc`, `generic-rt`, `exo-pkg` |
+
+Non-workspace directories present under `libs/`:
+- `libs/musl-exo/` — C library project
+- `libs/vendors/` — vendored crates (including `libc` patch target)
+- `libs/wayland-rs/` — pure-Rust Wayland ecosystem crates
+
+---
+
+## `kernel/src/` Layout
+
+```text
+kernel/src/
+├── lib.rs              # Module root & public re-exports
+├── main.rs             # _start -> kernel_main
+├── boot_seq.rs         # Layered kernel_init(), panic_handler, alloc_error_handler
+├── userspace_boot.rs   # Handoff to init_server (PID 1)
+├── arch/               # x86_64 BSP/AP boot, GDT/IDT, APIC/IOAPIC, IRQ routing, TSS, SMP, time
+├── drivers/            # GI-03 Ring 0 driver infra: IOMMU, DMA, PCI cfg/link/topology, device_claims, MSI
+├── exophoenix/         # Dual-kernel Stage0, SSR, forge
+├── fs/                 # ExoFS, block cache, ELF64 loader, VFS compat
+├── ipc/                # SpscRing, endpoints, SHM, mailboxes
+├── memory/             # EmergencyPool, physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables
+├── process/            # PCB, lifecycle (fork/exec/exit), signals, cgroup
+├── scheduler/          # TCB, context switch, runqueues, policies, SMP
+├── security/           # ExoSeal, ExoCage, Zero-Trust, CapTokens, crypto/RNG, integrity monitor
+└── syscall/            # Dispatch table (0..=549), fs_bridge, net_bridge, ipc_bridge
+```
+
+---
+
+## Key Audit & Verification Tools (`tools/`)
+
+- `tools/audit_constants.py` — Audits shared constants across layers.
+- `tools/check_abi_sync.py` — Checks ABI synchronization between Ring 0, Ring 1, and Ring 3.
+- `tools/check_arch_asm_border.py` — Enforces architecture/assembly boundaries.
+- `tools/check_crate_dag.py` — Verifies crate dependency DAG.
+- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency.
+- `tools/check_module_hygiene.py` — Checks module size and structure hygiene.
+- `tools/check_phoenix_strata.py` — Validates ExoPhoenix Strata invariants.
+- `tools/check_service_order.py` — Verifies Ring 1 DAG startup order.
+- `tools/scan_unsafe_contracts.py` — Enforces `// SAFETY:` comments before `unsafe` blocks.
+- `tools/semgrep-rules/` — Custom Semgrep rules (e.g., `exoos.yaml`).

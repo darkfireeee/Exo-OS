@@ -57,7 +57,7 @@ members = [
 exclude = ["libs", "libs/wayland-rs", "library", "library/std", "tests/exo-compliance"]
 
 [workspace.package]
-version   = "0.1.0"
+version   = "0.2.0"
 edition   = "2021"
 authors   = ["Exo-OS Team"]
 license   = "GPL-3.0"
@@ -134,6 +134,43 @@ opt-level = 2
 
 [profile.dev.package.blake3]
 opt-level = 3
+
+# Compile the interactive graphics, compositor, GPU scanout, and HID input hot-paths
+# at full -O3 without per-pixel arithmetic overflow branches in rootfs ISO builds.
+[profile.dev.package.exo-ui]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.exo-compositor]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.exo-fb-server]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.exo-virtio-gpu]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.exo-virtio-drivers]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.exo-input-server]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.exo-ps2-input]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.release]
 opt-level     = 3
