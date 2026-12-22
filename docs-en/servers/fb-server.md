@@ -40,7 +40,7 @@
 
 ## 3. IPC Wire Protocol
 
-Requests arrive in `exo_syscall_abi::FbRequest` (`[sender_pid: u32, msg_type: u32, reply_endpoint: u64, a: u64, b: u64, data: [u8; 256]]`, 32-byte fixed header + up to 256 inline bytes). Replies use the 16-byte `exo_syscall_abi::FbReply` (`[status: i64, len: u32, _pad: u32]`).
+Requests arrive in `exo_syscall_abi::FbRequest` (`[sender_pid: u32, msg_type: u32, reply_endpoint: u64, a: u64, b: u64, data: [u8; 208]]`, 32-byte fixed header + up to 208 inline bytes = 240 bytes total). Replies use the 16-byte `exo_syscall_abi::FbReply` (`[status: i64, len: u32, _pad: u32]`).
 
 All opcodes first pass the global Zero-Trust gate in `dispatch_request_with()`:
 - `sender_pid == 0` -> `EACCES`
@@ -59,8 +59,8 @@ All opcodes first pass the global Zero-Trust gate in `dispatch_request_with()`:
 | `0x5001` | `DISPLAY_OP_GET_INFO` | None | Inbound `ipc_policy.rs` peers (`InitServer`, `ExoShield`, `TtyServer`, `FbServer`, `Exosh`, `ExoCompositor`, `DeviceServer`, `InputServer`, `VirtioDriver`). Returns `ENODEV` if framebuffer is absent; otherwise `status = (width << 32) \| height`, `len = bpp`, `_pad = (format & 0x7FFF_FFFF) \| (gpu_hw_active << 31)`. |
 | `0x5002` | `DISPLAY_OP_CREATE_SURFACE` | `a = width \| [ROOT_DESKTOP (bit 63)]`, `b = height` | Rejects undefined high bits (`EINVAL`), invalid dimensions (`1..=4096`, `EINVAL`), or `> 32 MiB` (`ENOMEM`). Root desktop flag requires `InitServer` or `ExoCompositor` (`EPERM`); normal surfaces require `InitServer`, `ExoCompositor`, `Exosh`, `TtyServer`, or `ExoShield` and obey `MAX_SURFACES_PER_CLIENT = 4`. Reply: `status = shm_handle (or virt_addr)`, `len = surface_id`, `_pad = stride_bytes`. |
 | `0x5003` | `DISPLAY_OP_DESTROY_SURFACE` | `a = surface_id` | Rejects `surface_id <= 1` (`EINVAL`) and non-owners (`EPERM`; `PID 1` and `ExoShield` may destroy any dynamic surface). Unmaps both local and remote backing memory. Reply: `status = 0` (or `ENOENT`). |
-| `0x5004` / `0x5006` | `DISPLAY_OP_COMMIT_DAMAGE` / `DISPLAY_OP_FLIP` | `a = (surface_id << 32) \| (y << 16) \| x` (or legacy `a = surface_id`), `b = (h << 16) \| w` | Surface owner or supervisor (console classes for `surface_id = 1`). Copies damaged band from client address space (reclaiming slot + unmapping on `ESRCH`/`ENOENT`, propagating `EFAULT`), updates shadow buffer, and queues synchronous ACK sent **after** MMIO flush. Reply: `status = 0`. |
-| `0x5005` | `DISPLAY_OP_MOVE_WINDOW` | `a = x`, `b = y` | `InitServer` or `ExoCompositor` only (`EPERM`). Validates `a <= u32::MAX && b <= u32::MAX` (`EINVAL`). Updates hardware/shadow cursor coordinates when root compositor is active. Reply: `status = 0`. |
+| `0x5004` / `0x5005` | `DISPLAY_OP_COMMIT_DAMAGE` / `DISPLAY_OP_FLIP` | `a = (surface_id << 32) \| (y << 16) \| x` (or legacy `a = surface_id`), `b = (h << 16) \| w` | Surface owner or supervisor (console classes for `surface_id = 1`). Copies damaged band from client address space (reclaiming slot + unmapping on `ESRCH`/`ENOENT`, propagating `EFAULT`), updates shadow buffer, and queues synchronous ACK sent **after** MMIO flush. Reply: `status = 0`. |
+| `0x5006` | `DISPLAY_OP_MOVE_WINDOW` | `a = x`, `b = y` | `InitServer` or `ExoCompositor` only (`EPERM`). Validates `a <= u32::MAX && b <= u32::MAX` (`EINVAL`). Updates hardware/shadow cursor coordinates when root compositor is active. Reply: `status = 0`. |
 | `0x5007` | `DISPLAY_OP_SET_BRIGHTNESS` | Any | Not implemented on generic linear/VirtIO framebuffer; honestly returns `ENOSYS`. |
 | `0x5010` | `DISPLAY_OP_WAYLAND_WIRE` | `a` (or `b`) `= byte_len`, `data[..n]` | Console classes (`EPERM` otherwise). Compatibility boot registration for `exosh`; increments `wire_messages_processed` without modifying `surfaces[0].owner_pid`. Reply: `status = 1` (if `n >= 8`, else `0`), `len = n`. |
 
