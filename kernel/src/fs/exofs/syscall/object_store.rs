@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::{layout, virtio_adapter};
@@ -48,6 +48,7 @@ fn zero_pending_lba_from_marker(blob_id: &BlobId) -> u64 {
 
 static CATALOG_LOADED: AtomicBool = AtomicBool::new(false);
 static CATALOG_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
+static NEXT_ACTIVE_WRITE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyId {
@@ -184,11 +185,87 @@ struct FreeExtent {
     blocks: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredFreeEntry {
+    extent: FreeExtent,
+    release_gen: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveWrite {
+    id: u64,
+    blob_id: BlobId,
+    extent: FreeExtent,
+    in_place: bool,
+    cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationKind {
+    InPlace { mapping: PersistedBlobMapping },
+    NewBlocks { mapping: PersistedBlobMapping },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Published,
+    Cancelled,
+    Moved,
+}
+
+fn clamp_extent(base_lba: u64, blocks: u64, heap_end: Option<u64>) -> Option<FreeExtent> {
+    if blocks == 0 {
+        return None;
+    }
+    let clamped_blocks = match heap_end {
+        Some(end) => {
+            if base_lba >= end {
+                return None;
+            }
+            blocks.min(end - base_lba)
+        }
+        None => blocks,
+    };
+    if clamped_blocks == 0 {
+        None
+    } else {
+        Some(FreeExtent {
+            base_lba,
+            blocks: clamped_blocks,
+        })
+    }
+}
+
+fn merge_free_extents_vec(list: &mut Vec<FreeExtent>) {
+    list.sort_by_key(|extent| extent.base_lba);
+    let mut write = 0usize;
+    let mut read = 0usize;
+    while read < list.len() {
+        let mut cur = list[read];
+        read = read.wrapping_add(1);
+        while read < list.len() {
+            let next = list[read];
+            let cur_end = cur.base_lba.saturating_add(cur.blocks);
+            if cur_end < next.base_lba {
+                break;
+            }
+            let next_end = next.base_lba.saturating_add(next.blocks);
+            cur.blocks = next_end.saturating_sub(cur.base_lba);
+            read = read.wrapping_add(1);
+        }
+        list[write] = cur;
+        write = write.wrapping_add(1);
+    }
+    list.truncate(write);
+}
+
 struct ObjectStoreInner {
     map: BTreeMap<BlobId, PersistedBlobMapping>,
     free_extents: Vec<FreeExtent>,
     next_lba: u64,
     pending_zero_ranges: Vec<(u64, u64)>,
+    deferred_free: Vec<DeferredFreeEntry>,
+    active_writes: Vec<ActiveWrite>,
 }
 
 impl ObjectStoreInner {
@@ -198,6 +275,8 @@ impl ObjectStoreInner {
             free_extents: Vec::new(),
             next_lba: 0,
             pending_zero_ranges: Vec::new(),
+            deferred_free: Vec::new(),
+            active_writes: Vec::new(),
         }
     }
 
@@ -207,6 +286,8 @@ impl ObjectStoreInner {
         self.free_extents.clear();
         self.next_lba = 0;
         self.pending_zero_ranges.clear();
+        self.deferred_free.clear();
+        self.active_writes.clear();
     }
 
     fn record_pending_zero(
@@ -240,53 +321,15 @@ impl ObjectStoreInner {
         blocks: u64,
         heap_end: Option<u64>,
     ) -> ExofsResult<()> {
-        if blocks == 0 {
+        let Some(ext) = clamp_extent(base_lba, blocks, heap_end) else {
             return Ok(());
-        }
-        let clamped_blocks = match heap_end {
-            Some(end) => {
-                if base_lba >= end {
-                    return Ok(());
-                }
-                blocks.min(end - base_lba)
-            }
-            None => blocks,
         };
-        if clamped_blocks == 0 {
-            return Ok(());
-        }
         self.free_extents
             .try_reserve(1)
             .map_err(|_| ExofsError::NoMemory)?;
-        self.free_extents.push(FreeExtent {
-            base_lba,
-            blocks: clamped_blocks,
-        });
-        self.merge_free_extents();
+        self.free_extents.push(ext);
+        merge_free_extents_vec(&mut self.free_extents);
         Ok(())
-    }
-
-    fn merge_free_extents(&mut self) {
-        self.free_extents.sort_by_key(|extent| extent.base_lba);
-        let mut write = 0usize;
-        let mut read = 0usize;
-        while read < self.free_extents.len() {
-            let mut cur = self.free_extents[read];
-            read = read.wrapping_add(1);
-            while read < self.free_extents.len() {
-                let next = self.free_extents[read];
-                let cur_end = cur.base_lba.saturating_add(cur.blocks);
-                if cur_end < next.base_lba {
-                    break;
-                }
-                let next_end = next.base_lba.saturating_add(next.blocks);
-                cur.blocks = next_end.saturating_sub(cur.base_lba);
-                read = read.wrapping_add(1);
-            }
-            self.free_extents[write] = cur;
-            write = write.wrapping_add(1);
-        }
-        self.free_extents.truncate(write);
     }
 
     fn take_free_extent(&mut self, needed_blocks: u64, heap_end: u64) -> Option<u64> {
@@ -343,13 +386,58 @@ impl ObjectStore {
         self.lookup(blob_id).map(|mapping| mapping.size_bytes)
     }
 
-    pub fn reserve_for_write(
+    pub fn begin_active_write(&self, blob_id: BlobId) -> ExofsResult<u64> {
+        let mut inner = self.inner.lock();
+        inner
+            .active_writes
+            .try_reserve(1)
+            .map_err(|_| ExofsError::NoMemory)?;
+        let id = NEXT_ACTIVE_WRITE_ID.fetch_add(1, Ordering::Relaxed);
+        inner.active_writes.push(ActiveWrite {
+            id,
+            blob_id,
+            extent: FreeExtent {
+                base_lba: 0,
+                blocks: 0,
+            },
+            in_place: false,
+            cancelled: false,
+        });
+        Ok(id)
+    }
+
+    fn is_active_write_cancelled(&self, write_id: u64) -> bool {
+        let inner = self.inner.lock();
+        let mut i = 0usize;
+        while i < inner.active_writes.len() {
+            if inner.active_writes[i].id == write_id {
+                return inner.active_writes[i].cancelled;
+            }
+            i = i.wrapping_add(1);
+        }
+        true
+    }
+
+    pub fn finish_active_write(&self, write_id: u64) {
+        let mut inner = self.inner.lock();
+        if let Some(pos) = inner.active_writes.iter().position(|w| w.id == write_id) {
+            inner.active_writes.remove(pos);
+        }
+    }
+
+    fn has_deferred_free(&self) -> bool {
+        !self.inner.lock().deferred_free.is_empty()
+    }
+
+    pub fn allocate_for_write(
         &self,
+        write_id: u64,
         blob_id: BlobId,
         size_bytes: u64,
         block_size: u32,
         heap_end_lba: u64,
-    ) -> ExofsResult<PersistedBlobMapping> {
+        force_new_blocks: bool,
+    ) -> ExofsResult<Option<AllocationKind>> {
         if block_size == 0 {
             return Err(ExofsError::InvalidSize);
         }
@@ -357,21 +445,39 @@ impl ObjectStore {
         let needed_blocks = blocks_for(size_bytes, block_size as u64)?;
         let mut inner = self.inner.lock();
 
-        let mut old_extent = None;
-        if let Some(existing) = inner.map.get_mut(&blob_id) {
+        let Some(aw_idx) = inner.active_writes.iter().position(|w| w.id == write_id) else {
+            return Err(ExofsError::InvalidState);
+        };
+        if inner.active_writes[aw_idx].cancelled {
+            return Ok(None);
+        }
+
+        if let Some(&existing) = inner.map.get(&blob_id) {
             if existing.block_size != block_size {
                 return Err(ExofsError::InvalidArgument);
             }
-            let existing_end = existing
-                .base_lba
-                .checked_add(existing.allocated_blocks)
-                .ok_or(ExofsError::OffsetOverflow)?;
-            let in_reserved = existing_end > heap_end_lba;
-            if !in_reserved && existing.allocated_blocks >= needed_blocks {
-                existing.size_bytes = size_bytes;
-                return Ok(*existing);
+            if !force_new_blocks {
+                let existing_end = existing
+                    .base_lba
+                    .checked_add(existing.allocated_blocks)
+                    .ok_or(ExofsError::OffsetOverflow)?;
+                let in_reserved = existing_end > heap_end_lba;
+                if !in_reserved && existing.allocated_blocks >= needed_blocks {
+                    // Do not update `size_bytes` in `inner.map` until publication.
+                    let mapping = PersistedBlobMapping {
+                        base_lba: existing.base_lba,
+                        allocated_blocks: existing.allocated_blocks,
+                        size_bytes,
+                        block_size,
+                    };
+                    inner.active_writes[aw_idx].extent = FreeExtent {
+                        base_lba: existing.base_lba,
+                        blocks: existing.allocated_blocks,
+                    };
+                    inner.active_writes[aw_idx].in_place = true;
+                    return Ok(Some(AllocationKind::InPlace { mapping }));
+                }
             }
-            old_extent = Some(*existing);
         }
 
         let baseline_lba = data_lba_start(heap_end_lba);
@@ -411,28 +517,6 @@ impl ObjectStore {
             return Err(ExofsError::NoSpace);
         }
 
-        // T18-002: Only free/zero the old extent after confirming the new allocation
-        // succeeded, to avoid an inconsistent live mapping + free extent state.
-        if let Some(old) = old_extent {
-            if old.base_lba < heap_end_lba && old.allocated_blocks > 0 {
-                if inner.free_extents.try_reserve(1).is_err() {
-                    if let Some(reused) = reused_extent {
-                        let _ = inner.add_free_extent(reused, needed_blocks, Some(heap_end_lba));
-                    }
-                    return Err(ExofsError::NoMemory);
-                }
-            }
-            if let Err(e) =
-                inner.record_pending_zero(old.base_lba, old.allocated_blocks, heap_end_lba)
-            {
-                if let Some(reused) = reused_extent {
-                    let _ = inner.add_free_extent(reused, needed_blocks, Some(heap_end_lba));
-                }
-                return Err(e);
-            }
-            inner.add_free_extent(old.base_lba, old.allocated_blocks, Some(heap_end_lba))?;
-        }
-
         let mapping = PersistedBlobMapping {
             base_lba: start_lba,
             allocated_blocks: needed_blocks,
@@ -440,28 +524,257 @@ impl ObjectStore {
             block_size,
         };
         inner.next_lba = inner.next_lba.max(end_lba);
-        inner.map.insert(blob_id, mapping);
-        Ok(mapping)
+        inner.active_writes[aw_idx].extent = FreeExtent {
+            base_lba: start_lba,
+            blocks: needed_blocks,
+        };
+        inner.active_writes[aw_idx].in_place = false;
+        Ok(Some(AllocationKind::NewBlocks { mapping }))
+    }
+
+    pub fn publish_allocation(
+        &self,
+        write_id: u64,
+        blob_id: BlobId,
+        kind: AllocationKind,
+        heap_end_lba: u64,
+    ) -> ExofsResult<PublishOutcome> {
+        let mut inner = self.inner.lock();
+        let Some(aw_idx) = inner.active_writes.iter().position(|w| w.id == write_id) else {
+            return Err(ExofsError::InvalidState);
+        };
+
+        if inner.active_writes[aw_idx].cancelled {
+            match kind {
+                AllocationKind::NewBlocks { mapping } => {
+                    if inner
+                        .add_free_extent(
+                            mapping.base_lba,
+                            mapping.allocated_blocks,
+                            Some(heap_end_lba),
+                        )
+                        .is_ok()
+                    {
+                        inner.active_writes.remove(aw_idx);
+                    } else {
+                        // Keep cancelled new-block entry so its blocks stay
+                        // serialized as free in snapshots and recovered on reboot.
+                        inner.active_writes[aw_idx].in_place = false;
+                    }
+                }
+                AllocationKind::InPlace { .. } => {
+                    inner.active_writes.remove(aw_idx);
+                }
+            }
+            return Ok(PublishOutcome::Cancelled);
+        }
+
+        match kind {
+            AllocationKind::NewBlocks { mapping } => {
+                if let Some(&current) = inner.map.get(&blob_id) {
+                    let needs_pending_zero = current.allocated_blocks > 0
+                        && current
+                            .base_lba
+                            .saturating_add(current.allocated_blocks)
+                            > heap_end_lba;
+                    let clamped =
+                        clamp_extent(current.base_lba, current.allocated_blocks, Some(heap_end_lba));
+
+                    // Pre-reserve all lists before any state mutation.
+                    if needs_pending_zero {
+                        inner
+                            .pending_zero_ranges
+                            .try_reserve(1)
+                            .map_err(|_| ExofsError::NoMemory)?;
+                    }
+                    if clamped.is_some() {
+                        inner
+                            .deferred_free
+                            .try_reserve(1)
+                            .map_err(|_| ExofsError::NoMemory)?;
+                    }
+
+                    inner.record_pending_zero(
+                        current.base_lba,
+                        current.allocated_blocks,
+                        heap_end_lba,
+                    )?;
+                    if let Some(ext) = clamped {
+                        inner.deferred_free.push(DeferredFreeEntry {
+                            extent: ext,
+                            release_gen: None,
+                        });
+                    }
+                }
+                inner.map.insert(blob_id, mapping);
+                inner.active_writes.remove(aw_idx);
+                Ok(PublishOutcome::Published)
+            }
+            AllocationKind::InPlace { mapping } => {
+                if let Some(existing) = inner.map.get_mut(&blob_id) {
+                    if existing.base_lba == mapping.base_lba
+                        && existing.allocated_blocks == mapping.allocated_blocks
+                    {
+                        existing.size_bytes = mapping.size_bytes;
+                        inner.active_writes.remove(aw_idx);
+                        return Ok(PublishOutcome::Published);
+                    }
+                }
+                // Blob was moved (different blocks) concurrently: clear in-place
+                // protection on the old range, keep the active write entry alive
+                // across the single forced-new-blocks retry so any delete during
+                // retry is still observed.
+                inner.active_writes[aw_idx].extent = FreeExtent {
+                    base_lba: 0,
+                    blocks: 0,
+                };
+                inner.active_writes[aw_idx].in_place = false;
+                Ok(PublishOutcome::Moved)
+            }
+        }
+    }
+
+    pub fn abort_allocation(&self, write_id: u64, kind: AllocationKind, heap_end_lba: u64) {
+        let mut inner = self.inner.lock();
+        let Some(aw_idx) = inner.active_writes.iter().position(|w| w.id == write_id) else {
+            return;
+        };
+        match kind {
+            AllocationKind::InPlace { .. } => {
+                inner.active_writes.remove(aw_idx);
+            }
+            AllocationKind::NewBlocks { mapping } => {
+                if inner
+                    .add_free_extent(
+                        mapping.base_lba,
+                        mapping.allocated_blocks,
+                        Some(heap_end_lba),
+                    )
+                    .is_ok()
+                {
+                    inner.active_writes.remove(aw_idx);
+                } else {
+                    // Keep cancelled entry so snapshots still report the blocks as free.
+                    inner.active_writes[aw_idx].cancelled = true;
+                    inner.active_writes[aw_idx].in_place = false;
+                }
+            }
+        }
     }
 
     pub fn free_lba(&self, blob_id: &BlobId) -> ExofsResult<Option<PersistedBlobMapping>> {
-        let mut inner = self.inner.lock();
-        let Some(&mapping) = inner.map.get(blob_id) else {
-            return Ok(None);
-        };
         let heap_end = current_disk_heap_end_lba();
-        if let Some(end) = heap_end {
-            inner.record_pending_zero(mapping.base_lba, mapping.allocated_blocks, end)?;
+        let mut inner = self.inner.lock();
+        if let Some(&mapping) = inner.map.get(blob_id) {
+            let needs_pending_zero = match heap_end {
+                Some(end) => {
+                    mapping.allocated_blocks > 0
+                        && mapping.base_lba.saturating_add(mapping.allocated_blocks) > end
+                }
+                None => false,
+            };
+            let clamped = clamp_extent(mapping.base_lba, mapping.allocated_blocks, heap_end);
+
+            // Pre-reserve all lists before any state mutation.
+            if needs_pending_zero {
+                inner
+                    .pending_zero_ranges
+                    .try_reserve(1)
+                    .map_err(|_| ExofsError::NoMemory)?;
+            }
+            if clamped.is_some() {
+                inner
+                    .deferred_free
+                    .try_reserve(1)
+                    .map_err(|_| ExofsError::NoMemory)?;
+            }
+
+            let mut i = 0usize;
+            while i < inner.active_writes.len() {
+                if inner.active_writes[i].blob_id == *blob_id {
+                    inner.active_writes[i].cancelled = true;
+                }
+                i = i.wrapping_add(1);
+            }
+
+            if let Some(end) = heap_end {
+                inner.record_pending_zero(mapping.base_lba, mapping.allocated_blocks, end)?;
+            }
+            inner.map.remove(blob_id);
+            if let Some(ext) = clamped {
+                inner.deferred_free.push(DeferredFreeEntry {
+                    extent: ext,
+                    release_gen: None,
+                });
+            }
+            Ok(Some(mapping))
+        } else {
+            // Blob absent from map (e.g. creation in progress): still cancel any
+            // active writes for this blob_id.
+            let mut i = 0usize;
+            while i < inner.active_writes.len() {
+                if inner.active_writes[i].blob_id == *blob_id {
+                    inner.active_writes[i].cancelled = true;
+                }
+                i = i.wrapping_add(1);
+            }
+            Ok(None)
         }
-        inner.map.remove(blob_id);
-        inner.add_free_extent(mapping.base_lba, mapping.allocated_blocks, heap_end)?;
-        Ok(Some(mapping))
+    }
+
+    fn release_deferred(&self, durable_gen: u64) {
+        let mut inner = self.inner.lock();
+        let mut i = 0usize;
+        while i < inner.deferred_free.len() {
+            let entry = inner.deferred_free[i];
+            let gen_ready = match entry.release_gen {
+                Some(g) => durable_gen >= g,
+                None => false,
+            };
+            if !gen_ready {
+                i = i.wrapping_add(1);
+                continue;
+            }
+            // Protect any active in-place write whose range overlaps this deferred
+            // extent (prevents B7 block reuse while in-place write is still running).
+            let mut blocked_by_in_place = false;
+            let mut w = 0usize;
+            while w < inner.active_writes.len() {
+                let aw = inner.active_writes[w];
+                if aw.in_place
+                    && ranges_overlap(
+                        entry.extent.base_lba,
+                        entry.extent.blocks,
+                        aw.extent.base_lba,
+                        aw.extent.blocks,
+                    )
+                {
+                    blocked_by_in_place = true;
+                    break;
+                }
+                w = w.wrapping_add(1);
+            }
+            if blocked_by_in_place {
+                i = i.wrapping_add(1);
+                continue;
+            }
+            if inner
+                .add_free_extent(entry.extent.base_lba, entry.extent.blocks, None)
+                .is_ok()
+            {
+                inner.deferred_free.remove(i);
+            } else {
+                // Keep entry on NoMemory so it is retried later.
+                i = i.wrapping_add(1);
+            }
+        }
     }
 
     fn snapshot_catalog_and_pending_zeros(
         &self,
         block_size: u32,
         exclude_pending: &[(u64, u64)],
+        gen: u64,
     ) -> ExofsResult<(
         Vec<(BlobId, PersistedBlobMapping)>,
         Vec<FreeExtent>,
@@ -474,7 +787,7 @@ impl ObjectStore {
             .map_err(|_| ExofsError::NoMemory)?;
         excluded_used.resize(exclude_pending.len(), false);
 
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
         let total_mappings = inner
             .map
             .len()
@@ -484,22 +797,65 @@ impl ObjectStore {
         mappings
             .try_reserve(total_mappings)
             .map_err(|_| ExofsError::NoMemory)?;
+
+        let mut reserved_new_count = 0usize;
+        let mut w = 0usize;
+        while w < inner.active_writes.len() {
+            let aw = inner.active_writes[w];
+            if !aw.in_place && aw.extent.blocks > 0 {
+                reserved_new_count = reserved_new_count.saturating_add(1);
+            }
+            w = w.wrapping_add(1);
+        }
+        let total_free = inner
+            .free_extents
+            .len()
+            .checked_add(inner.deferred_free.len())
+            .and_then(|v| v.checked_add(reserved_new_count))
+            .ok_or(ExofsError::OffsetOverflow)?;
+        let mut free_extents = Vec::new();
+        free_extents
+            .try_reserve(total_free)
+            .map_err(|_| ExofsError::NoMemory)?;
+        let mut pending_zeros = Vec::new();
+        pending_zeros
+            .try_reserve(inner.pending_zero_ranges.len())
+            .map_err(|_| ExofsError::NoMemory)?;
+
+        // Stamp un-snapshotted deferred_free entries with this snapshot's generation
+        // in the same critical section as copying the table.
+        let mut d = 0usize;
+        while d < inner.deferred_free.len() {
+            if inner.deferred_free[d].release_gen.is_none() {
+                inner.deferred_free[d].release_gen = Some(gen);
+            }
+            d = d.wrapping_add(1);
+        }
+
         for (blob_id, mapping) in inner.map.iter() {
             mappings.push((*blob_id, *mapping));
         }
-        let mut free_extents = Vec::new();
-        free_extents
-            .try_reserve(inner.free_extents.len())
-            .map_err(|_| ExofsError::NoMemory)?;
+
         let mut i = 0usize;
         while i < inner.free_extents.len() {
             free_extents.push(inner.free_extents[i]);
             i = i.wrapping_add(1);
         }
-        let mut pending_zeros = Vec::new();
-        pending_zeros
-            .try_reserve(inner.pending_zero_ranges.len())
-            .map_err(|_| ExofsError::NoMemory)?;
+        let mut df = 0usize;
+        while df < inner.deferred_free.len() {
+            free_extents.push(inner.deferred_free[df].extent);
+            df = df.wrapping_add(1);
+        }
+        let mut aw_i = 0usize;
+        while aw_i < inner.active_writes.len() {
+            let aw = inner.active_writes[aw_i];
+            if !aw.in_place && aw.extent.blocks > 0 {
+                free_extents.push(aw.extent);
+            }
+            aw_i = aw_i.wrapping_add(1);
+        }
+        merge_free_extents_vec(&mut free_extents);
+
         let mut k = 0usize;
         while k < inner.pending_zero_ranges.len() {
             let range = inner.pending_zero_ranges[k];
@@ -581,6 +937,8 @@ impl ObjectStore {
         inner.free_extents = local.free_extents;
         inner.next_lba = local.next_lba;
         inner.pending_zero_ranges.clear();
+        inner.deferred_free.clear();
+        inner.active_writes.clear();
         Ok(())
     }
 
@@ -1249,7 +1607,7 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
         return Err(ExofsError::InvalidState);
     }
     let mut state = PERSIST_LOCK.lock();
-    virtio_adapter::with_global_disk(|device| {
+    let res = virtio_adapter::with_global_disk(|device| {
         let block_size_u32 = device.block_size();
         let block_size = block_size_u32 as usize;
         if block_size == 0 {
@@ -1281,12 +1639,11 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
 
             let b_already_durable = matches!(state.durable, Some((CopyId::B, _)));
 
-            let (mappings, free_extents, next_lba, pz) =
-                OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[])?;
-            pending_zeros = pz;
-
             if !b_already_durable {
                 let gen_b = state.reserve_gen()?;
+                let (mappings, free_extents, next_lba, pz) =
+                    OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[], gen_b)?;
+                pending_zeros = pz;
                 let buf_b = serialize_catalog_v2(
                     &mappings,
                     &free_extents,
@@ -1322,6 +1679,9 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
                 flush_and_promote(device, &mut state)?;
             } else {
                 let gen_a = state.reserve_gen()?;
+                let (mappings, free_extents, next_lba, pz) =
+                    OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[], gen_a)?;
+                pending_zeros = pz;
                 let buf_a = serialize_catalog_v2(
                     &mappings,
                     &free_extents,
@@ -1350,7 +1710,7 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
         } else {
             let gen = state.reserve_gen()?;
             let (mappings, free_extents, next_lba, pz) =
-                OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[])?;
+                OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[], gen)?;
             pending_zeros = pz;
 
             let buf = serialize_catalog_v2(
@@ -1414,8 +1774,8 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
         // ranges zeroed in Phase B, flush (making any files published since Phase A
         // durable), write the inactive copy, flush, and only then clear the ranges.
         let gen_c = state.reserve_gen()?;
-        let (phase_c_mappings, phase_c_free, phase_c_next, _) =
-            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &pending_zeros)?;
+        let (phase_c_mappings, phase_c_free, phase_c_next, _) = OBJECT_STORE
+            .snapshot_catalog_and_pending_zeros(block_size_u32, &pending_zeros, gen_c)?;
         let phase_c_buf = serialize_catalog_v2(
             &phase_c_mappings,
             &phase_c_free,
@@ -1438,7 +1798,13 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
         OBJECT_STORE.clear_pending_zero_ranges(&pending_zeros);
 
         Ok(true)
-    })
+    });
+
+    if let Some((_, durable_gen)) = state.durable {
+        OBJECT_STORE.release_deferred(durable_gen);
+    }
+
+    res
 }
 
 /// Completes any reserved-zone zero-fills left unfinished by a crash between
@@ -1831,57 +2197,145 @@ pub(crate) fn persist_blob_data_if_disk_options(
     // `Some(key)` -> each block is encrypted (XChaCha20 stream, length-preserving).
     let at_rest_key = crate::fs::exofs::crypto::at_rest::blob_at_rest_key(&blob_id);
 
-    let wrote = virtio_adapter::with_global_disk(|device| {
-        let block_size = device.block_size();
-        let block_size_usize = block_size as usize;
-        if block_size_usize == 0 {
-            return Err(ExofsError::InvalidSize);
+    // Register a single active write entry across all retries (nearly-full flush
+    // retry and Moved retry) so a concurrent delete is never missed.
+    let write_id = OBJECT_STORE.begin_active_write(blob_id)?;
+    let mut force_new_blocks = false;
+    let mut retried_moved = false;
+
+    loop {
+        if OBJECT_STORE.is_active_write_cancelled(write_id) {
+            OBJECT_STORE.finish_active_write(write_id);
+            return Ok(false);
         }
 
-        let heap_end = layout::heap_end_lba(
-            device.total_blocks().saturating_mul(block_size as u64),
-            block_size as u64,
-        )
-        .ok_or(ExofsError::NoSpace)?;
+        let mut retried_nospace = false;
+        let (kind, heap_end, block_size_usize) = loop {
+            let geom = virtio_adapter::with_global_disk(|device| {
+                let block_size = device.block_size();
+                let block_size_usize = block_size as usize;
+                if block_size_usize == 0 {
+                    return Err(ExofsError::InvalidSize);
+                }
+                let heap_end = layout::heap_end_lba(
+                    device.total_blocks().saturating_mul(block_size as u64),
+                    block_size as u64,
+                )
+                .ok_or(ExofsError::NoSpace)?;
+                Ok((block_size, block_size_usize, heap_end))
+            });
+            let (block_size, block_size_usize, heap_end) = match geom {
+                Ok(v) => v,
+                Err(e) => {
+                    OBJECT_STORE.finish_active_write(write_id);
+                    return Err(e);
+                }
+            };
 
-        let mapping = OBJECT_STORE.reserve_for_write(
-            blob_id,
-            data.len() as u64,
-            block_size,
-            heap_end,
-        )?;
-
-        let mut lba = mapping.base_lba;
-        let mut pos = 0usize;
-        let mut block = Vec::new();
-        block
-            .try_reserve_exact(block_size_usize)
-            .map_err(|_| ExofsError::NoMemory)?;
-        block.resize(block_size_usize, 0);
-        while pos < data.len() {
-            let chunk = core::cmp::min(block_size_usize, data.len().saturating_sub(pos));
-            block.fill(0);
-            block[..chunk].copy_from_slice(&data[pos..pos + chunk]);
-            // FIX-F1: encrypt the full block at its logical offset before writing.
-            if let Some(k) = at_rest_key.as_ref() {
-                crate::fs::exofs::crypto::at_rest::xor_block(k, &blob_id, pos as u64, &mut block);
+            match OBJECT_STORE.allocate_for_write(
+                write_id,
+                blob_id,
+                data.len() as u64,
+                block_size,
+                heap_end,
+                force_new_blocks,
+            ) {
+                Ok(Some(kind)) => break (kind, heap_end, block_size_usize),
+                Ok(None) => {
+                    OBJECT_STORE.finish_active_write(write_id);
+                    return Ok(false);
+                }
+                Err(ExofsError::NoSpace)
+                    if !retried_nospace && OBJECT_STORE.has_deferred_free() =>
+                {
+                    retried_nospace = true;
+                    if let Err(e) = persist_catalog_to_global_disk_with_sync(true) {
+                        OBJECT_STORE.finish_active_write(write_id);
+                        return Err(e);
+                    }
+                    if OBJECT_STORE.is_active_write_cancelled(write_id) {
+                        OBJECT_STORE.finish_active_write(write_id);
+                        return Ok(false);
+                    }
+                }
+                Err(e) => {
+                    OBJECT_STORE.finish_active_write(write_id);
+                    return Err(e);
+                }
             }
-            device.write_block(lba, &block)?;
-            lba = lba.saturating_add(1);
-            pos = pos.saturating_add(chunk);
-            maybe_yield_io();
+        };
+
+        let mapping = match kind {
+            AllocationKind::InPlace { mapping } | AllocationKind::NewBlocks { mapping } => mapping,
+        };
+
+        let write_res = virtio_adapter::with_global_disk(|device| {
+            if device.block_size() as usize != block_size_usize {
+                return Err(ExofsError::InvalidState);
+            }
+            let mut lba = mapping.base_lba;
+            let mut pos = 0usize;
+            let mut block = Vec::new();
+            block
+                .try_reserve_exact(block_size_usize)
+                .map_err(|_| ExofsError::NoMemory)?;
+            block.resize(block_size_usize, 0);
+            while pos < data.len() {
+                let chunk = core::cmp::min(block_size_usize, data.len().saturating_sub(pos));
+                block.fill(0);
+                block[..chunk].copy_from_slice(&data[pos..pos + chunk]);
+                // FIX-F1: encrypt the full block at its logical offset before writing.
+                if let Some(k) = at_rest_key.as_ref() {
+                    crate::fs::exofs::crypto::at_rest::xor_block(
+                        k,
+                        &blob_id,
+                        pos as u64,
+                        &mut block,
+                    );
+                }
+                device.write_block(lba, &block)?;
+                lba = lba.saturating_add(1);
+                pos = pos.saturating_add(chunk);
+                maybe_yield_io();
+            }
+
+            if !update_catalog && sync {
+                device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+            }
+
+            Ok(())
+        });
+
+        if let Err(e) = write_res {
+            OBJECT_STORE.abort_allocation(write_id, kind, heap_end);
+            return Err(e);
         }
 
-        if !update_catalog && sync {
-            device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+        match OBJECT_STORE.publish_allocation(write_id, blob_id, kind, heap_end) {
+            Ok(PublishOutcome::Published) => break,
+            Ok(PublishOutcome::Cancelled) => {
+                // Concurrently deleted: nothing kept, not an error.
+                return Ok(false);
+            }
+            Ok(PublishOutcome::Moved) => {
+                if retried_moved {
+                    OBJECT_STORE.finish_active_write(write_id);
+                    return Err(ExofsError::InvalidState);
+                }
+                retried_moved = true;
+                force_new_blocks = true;
+            }
+            Err(e) => {
+                OBJECT_STORE.abort_allocation(write_id, kind, heap_end);
+                return Err(e);
+            }
         }
+    }
 
-        Ok(true)
-    })?;
-    if wrote && update_catalog {
+    if update_catalog {
         let _ = persist_catalog_to_global_disk_with_sync(sync)?;
     }
-    Ok(wrote)
+    Ok(true)
 }
 
 pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u8>>> {

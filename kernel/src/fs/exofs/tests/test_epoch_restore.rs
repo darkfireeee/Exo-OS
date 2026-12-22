@@ -467,22 +467,42 @@ fn epoch_cleanup_old_blobs_at_boot() {
 
     // Populate catalog with legacy blobs for epochs 1..=20.
     for ep in 1u64..=20 {
-        OBJECT_STORE
-            .reserve_for_write(
-                epoch_commit::journal_blob_id(ep),
-                512,
-                BLOCK_SIZE,
-                heap_end_4_mib,
-            )
-            .expect("reserve legacy journal blob");
-        OBJECT_STORE
-            .reserve_for_write(
-                epoch_commit::epoch_root_blob_id(ep),
+        let jid = epoch_commit::journal_blob_id(ep);
+        let jw = OBJECT_STORE
+            .begin_active_write(jid)
+            .expect("begin legacy journal write");
+        let jkind = OBJECT_STORE
+            .allocate_for_write(jw, jid, 512, BLOCK_SIZE, heap_end_4_mib, false)
+            .expect("allocate legacy journal blob")
+            .expect("legacy journal write not cancelled");
+        assert_eq!(
+            OBJECT_STORE
+                .publish_allocation(jw, jid, jkind, heap_end_4_mib)
+                .expect("publish legacy journal blob"),
+            object_store::PublishOutcome::Published
+        );
+
+        let rid = epoch_commit::epoch_root_blob_id(ep);
+        let rw = OBJECT_STORE
+            .begin_active_write(rid)
+            .expect("begin legacy root write");
+        let rkind = OBJECT_STORE
+            .allocate_for_write(
+                rw,
+                rid,
                 EPOCH_ROOT_PAGE_SIZE as u64,
                 BLOCK_SIZE,
                 heap_end_4_mib,
+                false,
             )
-            .expect("reserve legacy root blob");
+            .expect("allocate legacy root blob")
+            .expect("legacy root write not cancelled");
+        assert_eq!(
+            OBJECT_STORE
+                .publish_allocation(rw, rid, rkind, heap_end_4_mib)
+                .expect("publish legacy root blob"),
+            object_store::PublishOutcome::Published
+        );
     }
     object_store::persist_catalog_to_global_disk().expect("persist legacy catalog");
 
