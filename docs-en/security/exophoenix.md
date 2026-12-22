@@ -45,7 +45,7 @@ kernel/src/exophoenix/
 
 ## 2. Shared Status Region — SSR v7 (`libs/exo-phoenix-ssr/src/lib.rs`)
 
-- **Physical base**: `0x0100_0000` (e820 reserved, inaccessible to Ring 1 without explicit mapping).
+- **Physical base**: `0x0100_0000` (e820 reserved, inaccessible to logical Stratum 1 / DPL 3 without explicit mapping).
 - **Size**: `0x1_0000` (64 KiB).
 - **Version header**: `SSR_MAGIC = 0x4558_5048` (`"EXPH"`), `SSR_LAYOUT_MAJOR = 7`, `SSR_LAYOUT_MINOR = 0`, encoded as `[magic:32][major:16][minor:16]`. Boot validation (`is_compatible_magic_version`) rejects mismatched major versions or newer minor versions.
 - **Core layout**: `SSR_MAX_CORES_LAYOUT = 256` (`CORR-02`).
@@ -149,7 +149,7 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
 
 ## 6. Qualification Suite & Benchmarks (`F0`–`F10`)
 
-Empirical results from `docs/BENCHMARK-EXOPHOENIX-KVM.md` (2-pass `--release` build, `opt-level=3`, `lto=true`, `codegen-units=1`, Ed25519-signed, `-smp 4`, full BLAKE3 hashing of `4,300,654` B per switch):
+Empirical results from [`docs/EXOPHOENIX_BENCHMARK.md`](../../docs/EXOPHOENIX_BENCHMARK.md) (archived raw French log in `docs/archive/BENCHMARK-EXOPHOENIX-KVM.md`, 2-pass `--release` build, `opt-level=3`, `lto=true`, `codegen-units=1`, Ed25519-signed, `-smp 4`, full BLAKE3 hashing of `4,300,654` B per switch):
 
 ### Execution Tiers
 
@@ -158,7 +158,7 @@ Empirical results from `docs/BENCHMARK-EXOPHOENIX-KVM.md` (2-pass `--release` bu
 | **Tier 0 (`F0`/`S0`)** | `EXO_PROFILE=pure make release` | **PASS** — `0` `phoenix_inject_*`, `0` `fault_inject`, `0` `out 0xf4`, `0` `libc.so` |
 | **Tier 1 (`F1`–`F9`)** | QEMU TCG `-smp 4` + Intel VT-d (`caching-mode=on`) + `edu` | **PASS=9 FAIL=0** (71 cycles, `VTD_UNITS=1`, `hw_dmar_fault_trapped=1`) |
 | **Tier 2 (`F1`–`F9`)** | QEMU KVM `-cpu host -smp 4` + VT-d (`intremap=on,device-iotlb=on`) + **`SMAP=1 + SMEP=1 + KPTI`** | **PASS=9 FAIL=0** (71 cycles, `VTD_UNITS=1`, `hw_dmar_fault_trapped=1`, `COLD_RESPAWN` `73.7–169.0 ms`) |
-| **Tier 3 (`F10`)** | Bare-metal x86_64 UEFI + VT-d + NVMe | Protocol ready (`docs/EXOPHOENIX-BARE-METAL-CHECKLIST.md`) |
+| **Tier 3 (`F10`)** | Bare-metal x86_64 UEFI + VT-d + NVMe | Pending — see [`docs/HARDWARE_COMPATIBILITY.md`](../../docs/HARDWARE_COMPATIBILITY.md) |
 
 ### Tier 2 KVM+VT-d Performance Highlights (`make qemu-phoenix-kvm`)
 
@@ -177,7 +177,7 @@ Empirical results from `docs/BENCHMARK-EXOPHOENIX-KVM.md` (2-pass `--release` bu
 
 ### Bare-Metal Certification Checklist (`F10`, Pending Physical Hardware)
 
-From `docs/EXOPHOENIX-BARE-METAL-CHECKLIST.md` (`BM-01`–`BM-06`):
+From [`docs/HARDWARE_COMPATIBILITY.md`](../../docs/HARDWARE_COMPATIBILITY.md) (`BM-01`–`BM-06`):
 - **`BM-01`**: Real UEFI boot via `exo-boot`, Invariant TSC verified, `MAX_CORES_RUNTIME <= 256` from ACPI MADT.
 - **`BM-02`**: Real ACPI DMAR / Intel VT-d (`unit_count() >= 1`), NVMe & NIC default-deny, real DMAR fault trapped and victim killed.
 - **`BM-03`**: Real Intel CET `#CP` trap logged into immutable `ExoLedger` P0 zone.

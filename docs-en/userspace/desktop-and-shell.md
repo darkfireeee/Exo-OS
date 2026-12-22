@@ -87,7 +87,7 @@ Features include:
 
 ## 3. Native Display Protocol Spec vs Current Implementation
 
-`docs/Vision v0.2.0/SPEC-EXO-DISPLAY-PROTOCOL-STRATA.md` defines the target **Strata capability display format** for native Exo-OS tools (no POSIX `rwx` or `uid:gid`):
+`docs/archive/Vision v0.2.0/SPEC-EXO-DISPLAY-PROTOCOL-STRATA.md` defines the target **Strata capability display format** for native Exo-OS tools (no POSIX `rwx` or `uid:gid`):
 
 ```text
 <type> <rights> <flags>   <token>  <epoch>    <size>       <hash-short>  <name>

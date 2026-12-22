@@ -1,6 +1,5 @@
-# Rust build artifacts
+# Rust build artifacts (Cargo.lock files are tracked for --locked CI & SBOM reproducibility)
 target/
-Cargo.lock
 
 # Secrets — Ed25519 ExoSeal private keys (dev). NEVER commit.
 .secrets/
@@ -50,7 +49,6 @@ states/
 .fuse_hidden*
 .devcontainer
 .githooks
-.github/workflows
 
 # Équipe IA : mémoire de travail des tâches (tools/agents/orchestrate.py)
 .agents/runs/

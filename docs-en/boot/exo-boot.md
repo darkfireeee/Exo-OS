@@ -222,7 +222,7 @@ Implemented in `exo-boot/src/memory/paging.rs` and `exo-boot/src/memory/map.rs`.
   - **Higher-half map**: `PML4[511]` → PDPT reusing the same 4 PDs at `0xFFFF_FFFF_8000_0000` (+4 GiB).
 - No recursive self-map is installed; the kernel installs its own address space (`KERNEL_AS`) during memory initialization.
 
-> **Doc vs. Code Note**: `docs/exo-boot/BOOT_SEQUENCE.md` showed page tables being built *before* `ExitBootServices`. In `exo-boot/src/main.rs`, only the pool is allocated before `ExitBootServices` (Step 8); the tables are built immediately *after* `ExitBootServices` (Step 10b).
+> **Doc vs. Code Note**: `docs/archive/exo-boot/BOOT_SEQUENCE.md` showed page tables being built *before* `ExitBootServices`. In `exo-boot/src/main.rs`, only the pool is allocated before `ExitBootServices` (Step 8); the tables are built immediately *after* `ExitBootServices` (Step 10b).
 
 ---
 
@@ -275,7 +275,7 @@ On BIOS, `bios::disk::scan_partition_table_bios()` parses the partition table sc
 - **Fallback**: If KASLR is disabled, the kernel is non-PIE, or the address allocation fails, UEFI falls back to `AllocateType::AnyPages` and `load_kernel()` uses `0x100_000` (1 MiB) when `phys_dest == 0`.
 - **Relocations**: `apply_pie_relocations()` walks `.dynamic` (`DT_RELA`, `DT_RELASZ`, `DT_RELAENT`) and applies bounds-checked `R_X86_64_RELATIVE` (8) and local `R_X86_64_64` (1, `sym_idx == 0`) entries.
 
-> **Doc vs. Code Note**: `docs/exo-boot/SECURITY.md` cited a KASLR range of `[1 GiB, 256 GiB]` and described reading `kernel_sig` from an ELF section named `.kernel_sig`. In the actual code, KASLR uses `[4 MiB, 2 GiB]` and `exo-verity` validates a 256-byte footer appended at the end of the signed image.
+> **Doc vs. Code Note**: `docs/archive/exo-boot/SECURITY.md` cited a KASLR range of `[1 GiB, 256 GiB]` and described reading `kernel_sig` from an ELF section named `.kernel_sig`. In the actual code, KASLR uses `[4 MiB, 2 GiB]` and `exo-verity` validates a 256-byte footer appended at the end of the signed image.
 
 ---
 

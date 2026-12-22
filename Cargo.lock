@@ -605,6 +605,7 @@ dependencies = [
  "exo-network-server",
  "exo-shield",
  "exo-syscall-abi",
+ "exo-tty-server",
  "exo-vfs-server",
 ]
 
