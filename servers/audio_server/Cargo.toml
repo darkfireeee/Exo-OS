@@ -5,6 +5,10 @@ edition = "2021"
 license.workspace = true
 publish = false
 
+[lib]
+name = "exo_audio_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "exo-audio-server"
 path = "src/main.rs"
@@ -12,7 +16,6 @@ test = false
 bench = false
 
 [dependencies]
-spin = { workspace = true }
 exo-syscall-abi = { path = "../syscall_abi" }
 exo-audio-drivers = { path = "../../drivers/audio" }
 exo-os-drivers = { path = "../../drivers" }

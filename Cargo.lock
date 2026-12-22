@@ -338,7 +338,6 @@ dependencies = [
  "exo-audio-drivers",
  "exo-os-drivers",
  "exo-syscall-abi",
- "spin",
 ]
 
 [[package]]
@@ -595,6 +594,8 @@ dependencies = [
 name = "exo-ring1-unit"
 version = "0.2.0"
 dependencies = [
+ "exo-audio-drivers",
+ "exo-audio-server",
  "exo-crypto-server",
  "exo-device-server",
  "exo-fb-server",
@@ -603,6 +604,7 @@ dependencies = [
  "exo-ipc-router",
  "exo-memory-server",
  "exo-network-server",
+ "exo-os-drivers",
  "exo-scheduler-server",
  "exo-shield",
  "exo-syscall-abi",

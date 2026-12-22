@@ -17,6 +17,9 @@ exo-fb-server     = { path = "../../servers/fb_server" }
 exo-input-server     = { path = "../../servers/input_server" }
 exo-tty-server       = { path = "../../servers/tty_server" }
 exo-scheduler-server = { path = "../../servers/scheduler_server" }
+exo-audio-server     = { path = "../../servers/audio_server" }
+exo-audio-drivers    = { path = "../../drivers/audio" }
+exo-os-drivers       = { path = "../../drivers" }
 exo-vfs-server     = { path = "../../servers/vfs_server" }
 exo-network-server = { path = "../../servers/network_server" }
 exo-shield         = { path = "../../servers/exo_shield" }

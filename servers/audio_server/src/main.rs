@@ -1,301 +1,213 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
 
-//! # audio_server — Ring 1 System Audio Server (PID 16, Wave 4)
+//! # `audio_server` — Stratum 1 System Audio Server (Endpoint `16`)
 //!
-//! Compliant with `SPEC-AUDIO-STRATA.md`:
-//! - Boot chime ("I am ready.")
-//! - Terminal bell ("That is not valid.")
-//! - Security alert ("I am watching, and something is happening.")
-//! - Silent fallback (sound-optional) if no physical audio controller is detected.
+//! Thin single-threaded IPC event loop pairing `exo_audio_server::AudioService`
+//! with disjoint hardware state (`HdaDriver` / `DummyAudioDevice`) so there is
+//! zero `&mut` aliasing UB, bounded replies, and respawn-friendly panic exit semantics.
 
+#[cfg(target_os = "none")]
 use core::cell::UnsafeCell;
-use core::panic::PanicInfo;
+#[cfg(target_os = "none")]
 use exo_audio_drivers::{
-    dummy::DummyAudioDevice,
-    hda::HdaDriver,
-    synth,
-    virtio_sound::VirtioSoundDriver,
-    AudioDevice, DeviceHandle, DeviceInfo, ExoDriver,
+    dummy::DummyAudioDevice, hda::HdaDriver, AudioDevice, AudioError, DeviceHandle, DeviceInfo,
+    ExoDriver,
 };
+#[cfg(target_os = "none")]
+use exo_audio_server::protocol::{current_pid, recv_request, register_endpoint, send_reply};
+#[cfg(target_os = "none")]
+use exo_audio_server::{dispatch_request_with, AudioBackendKind, AudioOps, AudioService};
+#[cfg(target_os = "none")]
 use exo_syscall_abi as syscall;
 
-// PCM synthesis buffer (65536 samples = ~743 ms of 44.1 kHz stereo)
-const PCM_BUFFER_LEN: usize = 65536;
+#[cfg(target_os = "none")]
+const CLOCK_MONOTONIC: u64 = 1;
 
-struct AudioServerState {
+#[cfg(target_os = "none")]
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(target_os = "none")]
+struct AudioServiceCell(UnsafeCell<AudioService>);
+
+// SAFETY: INVARIANT: `audio_server` is strictly single-threaded (no thread creation or ISR);
+// all `UnsafeCell` access to `AUDIO_SERVICE` is serialized on the main IPC loop.
+#[cfg(target_os = "none")]
+unsafe impl Sync for AudioServiceCell {}
+
+#[cfg(target_os = "none")]
+static AUDIO_SERVICE: AudioServiceCell = AudioServiceCell(UnsafeCell::new(AudioService::new()));
+
+#[cfg(target_os = "none")]
+struct HardwareAudioOps {
     hda: HdaDriver,
-    virtio: VirtioSoundDriver,
     dummy: DummyAudioDevice,
-    active_backend: AudioBackend,
-    pcm_buffer: [i16; PCM_BUFFER_LEN],
+    backend: AudioBackendKind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AudioBackend {
-    Hda,
-    Virtio,
-    Dummy,
-}
-
-struct StateCell(UnsafeCell<AudioServerState>);
-unsafe impl Sync for StateCell {}
-
-static STATE: StateCell = StateCell(UnsafeCell::new(AudioServerState {
-    hda: HdaDriver::new(),
-    virtio: VirtioSoundDriver::new(),
-    dummy: DummyAudioDevice::new(),
-    active_backend: AudioBackend::Dummy,
-    pcm_buffer: [0i16; PCM_BUFFER_LEN],
-}));
-
-#[inline(always)]
-fn state_mut() -> &'static mut AudioServerState {
-    unsafe { &mut *STATE.0.get() }
-}
-
-fn boot_log(msg: &[u8]) {
-    syscall::boot_log(msg);
-}
-
-/// Attempts to probe and attach a PCI audio device (Intel HDA or VirtIO Sound).
-fn probe_audio_hardware() {
-    let s = state_mut();
-
-    // 1. Probe for an Intel HDA controller (Class 0x04, Subclass 0x03)
-    let mut dev_info = syscall::PciDeviceInfo::default();
-    let rc = unsafe {
-        syscall::syscall6(
-            syscall::SYS_PCI_FIND_DEVICE,
-            0, // vendor (0 = wildcard)
-            0, // device (0 = wildcard)
-            0x04, // class Multimedia
-            0x03, // subclass Audio Controller
-            0, // index
-            &mut dev_info as *mut syscall::PciDeviceInfo as u64,
-        )
-    };
-
-    if rc >= 0 && dev_info.bar0_phys != 0 {
-        boot_log(b"audio_server: Intel HDA controller discovered\n");
-        let bdf = ((dev_info.bus as u32) << 8)
-            | ((dev_info.device as u32) << 3)
-            | (dev_info.function as u32);
-        let info = DeviceInfo {
-            vendor_id: dev_info.vendor_id,
-            device_id: dev_info.device_id,
-            class: dev_info.class_code,
-            subclass: dev_info.subclass,
-            bdf_raw: bdf,
-            bar0_phys: dev_info.bar0_phys,
-            bar0_size: dev_info.bar0_size,
-            irq_line: dev_info.irq_line,
-        };
-
-        if let Ok(handle) = DeviceHandle::claim_and_map(info) {
-            if s.hda.attach(handle).is_ok() {
-                boot_log(b"audio_server: Intel HDA attached and ready\n");
-                s.active_backend = AudioBackend::Hda;
-                return;
-            }
+#[cfg(target_os = "none")]
+impl HardwareAudioOps {
+    const fn new() -> Self {
+        Self {
+            hda: HdaDriver::new(),
+            dummy: DummyAudioDevice::new(),
+            backend: AudioBackendKind::Dummy,
         }
     }
 
-    // 2. Probe for VirtIO Sound (Device ID 0x1059)
-    let mut virtio_info = syscall::PciDeviceInfo::default();
-    let v_rc = unsafe {
-        syscall::syscall6(
-            syscall::SYS_PCI_FIND_DEVICE,
-            exo_audio_drivers::virtio_sound::VIRTIO_VENDOR_ID as u64,
-            exo_audio_drivers::virtio_sound::VIRTIO_SOUND_DEVICE_ID as u64,
-            0,
-            0,
-            0,
-            &mut virtio_info as *mut syscall::PciDeviceInfo as u64,
-        )
-    };
-
-    if v_rc >= 0 && virtio_info.bar0_phys != 0 {
-        boot_log(b"audio_server: VirtIO Sound controller discovered\n");
-        let bdf = ((virtio_info.bus as u32) << 8)
-            | ((virtio_info.device as u32) << 3)
-            | (virtio_info.function as u32);
-        let info = DeviceInfo {
-            vendor_id: virtio_info.vendor_id,
-            device_id: virtio_info.device_id,
-            class: virtio_info.class_code,
-            subclass: virtio_info.subclass,
-            bdf_raw: bdf,
-            bar0_phys: virtio_info.bar0_phys,
-            bar0_size: virtio_info.bar0_size,
-            irq_line: virtio_info.irq_line,
-        };
-
-        if let Ok(handle) = DeviceHandle::claim_and_map(info) {
-            if s.virtio.attach(handle).is_ok() {
-                boot_log(b"audio_server: VirtIO Sound attached and ready\n");
-                s.active_backend = AudioBackend::Virtio;
-                return;
-            }
-        }
-    }
-
-    boot_log(b"audio_server: no hardware sound detected, using sound-optional fallback\n");
-    s.active_backend = AudioBackend::Dummy;
-}
-
-fn get_active_device() -> &'static dyn AudioDevice {
-    let s = state_mut();
-    match s.active_backend {
-        AudioBackend::Hda => &s.hda,
-        AudioBackend::Virtio => &s.virtio,
-        AudioBackend::Dummy => &s.dummy,
-    }
-}
-
-fn handle_play_sound(sound_id: u32) {
-    let s = state_mut();
-    let samples_count = match sound_id {
-        syscall::AUDIO_SOUND_BOOT_COMPLETE => synth::synthesize_boot_chime(&mut s.pcm_buffer),
-        syscall::AUDIO_SOUND_SECURITY_ALERT => synth::synthesize_security_alert(&mut s.pcm_buffer),
-        _ => 0,
-    };
-
-    if samples_count > 0 {
-        let dev = get_active_device();
-        let _ = dev.play_pcm(&s.pcm_buffer[..samples_count], synth::SAMPLE_RATE, 2);
-    }
-}
-
-fn handle_beep(freq_hz: u32, dur_ms: u32) {
-    let s = state_mut();
-    let dur = dur_ms.clamp(10, 3000);
-    let freq = freq_hz.clamp(100, 10000);
-    let samples_count = synth::synthesize_beep(freq, dur, &mut s.pcm_buffer);
-    if samples_count > 0 {
-        let dev = get_active_device();
-        let _ = dev.play_pcm(&s.pcm_buffer[..samples_count], synth::SAMPLE_RATE, 2);
-    }
-}
-
-fn handle_stop() {
-    let dev = get_active_device();
-    dev.stop();
-}
-
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    boot_log(b"audio_server: starting (Ring 1, Vague 4)\n");
-
-    // Register the public endpoint and service name
-    let name = b"audio_server";
-    let reg_rc = unsafe {
-        syscall::syscall3(
-            syscall::SYS_IPC_REGISTER,
-            name.as_ptr() as u64,
-            name.len() as u64,
-            syscall::AUDIO_SERVER_ENDPOINT,
-        )
-    };
-    if reg_rc < 0 && reg_rc != syscall::EEXIST {
-        boot_log(b"audio_server: failed to register endpoint\n");
-    }
-
-    probe_audio_hardware();
-    boot_log(b"audio_server: service online\n");
-
-    let mut req = syscall::AudioRequest::default();
-
-    loop {
+    fn probe_hardware(&mut self) {
+        let mut dev_info = syscall::PciDeviceInfo::default();
+        // SAFETY: `dev_info` is a valid mutable stack `PciDeviceInfo` for `SYS_PCI_FIND_DEVICE`.
         let rc = unsafe {
-            syscall::syscall4(
-                syscall::SYS_IPC_RECV,
-                syscall::AUDIO_SERVER_ENDPOINT,
-                &mut req as *mut syscall::AudioRequest as u64,
-                core::mem::size_of::<syscall::AudioRequest>() as u64,
-                0, // Blocking
+            syscall::syscall6(
+                syscall::SYS_PCI_FIND_DEVICE,
+                0,
+                0,
+                0x04, // Multimedia
+                0x03, // Audio Controller (Intel HDA)
+                0,
+                &mut dev_info as *mut syscall::PciDeviceInfo as u64,
             )
         };
 
-        if rc < core::mem::size_of::<syscall::AudioRequest>() as i64 {
-            continue;
-        }
-
-        let mut status = 0i64;
-        // FIX-15: Authenticate system audio & stop requests via kernel-attested ServiceClass.
-        let audio_privileged = syscall::peer_is_any_service(
-            req.sender_pid,
-            &[
-                syscall::SVC_INIT_SERVER,
-                syscall::SVC_EXO_SHIELD,
-                syscall::SVC_EXO_COMPOSITOR,
-                syscall::SVC_TTY_SERVER,
-                syscall::SVC_EXOSH,
-                syscall::SVC_AUDIO_SERVER,
-            ],
-        );
-        match req.msg_type {
-            syscall::AUDIO_MSG_PLAY_SYSTEM_SOUND => {
-                if audio_privileged {
-                    handle_play_sound(req.a);
-                } else {
-                    status = syscall::EPERM;
-                }
-            }
-            syscall::AUDIO_MSG_BEEP => {
-                if audio_privileged {
-                    handle_beep(req.a, req.b);
-                } else {
-                    status = syscall::EPERM;
-                }
-            }
-            syscall::AUDIO_MSG_STOP => {
-                if audio_privileged {
-                    handle_stop();
-                } else {
-                    status = syscall::EPERM;
-                }
-            }
-            _ => {
-                status = syscall::EINVAL;
-            }
-        }
-
-        if req.reply_endpoint != 0 {
-            let reply = syscall::AudioReply {
-                status,
-                _reserved: [0; 16],
+        if rc >= 0 && dev_info.bar0_phys != 0 && dev_info.bar0_size >= 0xA0 {
+            syscall::boot_log(b"audio_server: Intel HDA controller discovered\n");
+            let bdf = ((dev_info.bus as u32) << 8)
+                | ((dev_info.device as u32) << 3)
+                | (dev_info.function as u32);
+            let info = DeviceInfo {
+                vendor_id: dev_info.vendor_id,
+                device_id: dev_info.device_id,
+                class: dev_info.class_code,
+                subclass: dev_info.subclass,
+                bdf_raw: bdf,
+                bar0_phys: dev_info.bar0_phys,
+                bar0_size: dev_info.bar0_size,
+                irq_line: dev_info.irq_line,
             };
-            unsafe {
-                let _ = syscall::syscall6(
-                    syscall::SYS_IPC_SEND,
-                    req.reply_endpoint,
-                    &reply as *const syscall::AudioReply as u64,
-                    core::mem::size_of::<syscall::AudioReply>() as u64,
-                    0,
-                    0,
-                    0,
-                );
+
+            if let Ok(handle) = DeviceHandle::claim_and_map(info) {
+                if self.hda.attach(handle).is_ok() {
+                    syscall::boot_log(b"audio_server: Intel HDA attached and ready\n");
+                    self.backend = AudioBackendKind::Hda;
+                    return;
+                }
+            }
+        }
+
+        syscall::boot_log(b"audio_server: no supported hardware audio detected, using silent fallback\n");
+        self.backend = AudioBackendKind::Dummy;
+    }
+}
+
+#[cfg(target_os = "none")]
+impl AudioOps for HardwareAudioOps {
+    fn play_pcm(&mut self, samples: &[i16], rate: u32, channels: u8) -> Result<(), AudioError> {
+        match self.backend {
+            AudioBackendKind::Hda => self.hda.play_pcm(samples, rate, channels),
+            AudioBackendKind::Dummy | AudioBackendKind::Virtio => {
+                self.dummy.play_pcm(samples, rate, channels)
             }
         }
     }
-}
 
-struct LogWriter;
-impl core::fmt::Write for LogWriter {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        boot_log(s.as_bytes());
-        Ok(())
+    fn stop(&mut self) {
+        match self.backend {
+            AudioBackendKind::Hda => self.hda.stop(),
+            AudioBackendKind::Dummy | AudioBackendKind::Virtio => self.dummy.stop(),
+        }
+    }
+
+    fn backend_kind(&self) -> AudioBackendKind {
+        self.backend
+    }
+
+    fn peer_class(&self, pid: u32) -> u8 {
+        syscall::peer_service_class(pid)
+    }
+
+    fn peer_restrictions(&self, pid: u32) -> u32 {
+        syscall::peer_restrictions(pid)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid stack `Timespec` writable by `SYS_CLOCK_GETTIME`.
+        let rc = unsafe {
+            syscall::syscall2(
+                syscall::SYS_CLOCK_GETTIME,
+                CLOCK_MONOTONIC,
+                &mut ts as *mut Timespec as u64,
+            )
+        };
+        if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+            return 0;
+        }
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
     }
 }
 
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    boot_log(b"audio_server: panic: ");
-    let mut writer = LogWriter;
-    let _ = core::fmt::write(&mut writer, format_args!("{}", info));
-    boot_log(b"\n");
+#[cfg(target_os = "none")]
+#[inline]
+fn service_mut() -> &'static mut AudioService {
+    // SAFETY: Single-threaded event loop invariant — `_start` is the sole caller and
+    // finishes each request before acquiring the next mutable borrow.
+    unsafe { &mut *AUDIO_SERVICE.0.get() }
+}
+
+#[cfg(target_os = "none")]
+fn exit_failed() -> ! {
+    // SAFETY: Terminates this process with exit code 127 so `init_server` detects and respawns it.
+    unsafe {
+        let _ = syscall::syscall1(syscall::SYS_EXIT, 127);
+        let _ = syscall::syscall1(syscall::SYS_EXIT_GROUP, 127);
+    }
     loop {
         core::hint::spin_loop();
     }
 }
+
+#[cfg(target_os = "none")]
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    syscall::boot_log(b"audio_server: starting\n");
+    if !register_endpoint() {
+        syscall::boot_log(b"audio_server: register failed\n");
+        exit_failed();
+    }
+
+    let mut ops = HardwareAudioOps::new();
+    ops.probe_hardware();
+    syscall::boot_log(b"audio_server: service online\n");
+
+    let self_pid = current_pid();
+    let service = service_mut();
+    let mut req = syscall::AudioRequest::default();
+
+    loop {
+        let received = match recv_request(&mut req) {
+            Ok(Some(len)) => len,
+            Ok(None) | Err(_) => continue,
+        };
+
+        let outcome = dispatch_request_with(service, &mut ops, &req, received, self_pid);
+        if outcome.reply_target != 0 {
+            let _ = send_reply(outcome.reply_target, &outcome.reply);
+        }
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+#[cfg(target_os = "none")]
+exo_syscall_abi::ring1_panic_exit_handler!(b"audio_server: PANIC!\n");
