@@ -1,82 +1,256 @@
-arborescence fs
+ARBORESCENCE RÉELLE DE kernel/src/fs/
 
-│   ├── fs/                             # 🟠 COUCHE 3 — FILESYSTEM (seul autorisé ring 0)
-│   │   ├── mod.rs
-│   │   │
-│   │   ├── core/
-│   │   │   ├── mod.rs
-│   │   │   ├── vfs.rs                  # VFS — interface unifiée (ops table)
-│   │   │   ├── inode.rs                # Inode (lock-free RCU read path)
-│   │   │   ├── dentry.rs               # Dentry cache (RCU)
-│   │   │   ├── descriptor.rs           # File descriptors + fdtable
-│   │   │   └── types.rs                # FileMode, Permissions, Stat, Dirent
-│   │   │
-│   │   ├── io/
-│   │   │   ├── mod.rs
-│   │   │   ├── uring.rs                # io_uring backend natif
-│   │   │   ├── zero_copy.rs            # Zero-copy sendfile/splice (DMA)
-│   │   │   ├── aio.rs                  # POSIX AIO compat layer
-│   │   │   ├── mmap.rs                 # Memory-mapped files
-│   │   │   ├── direct_io.rs            # O_DIRECT (bypass cache)
-│   │   │   └── completion.rs           # I/O completion queues
-│   │   │
-│   │   ├── cache/
-│   │   │   ├── mod.rs
-│   │   │   ├── page_cache.rs           # Page cache LRU + prefetch
-│   │   │   ├── dentry_cache.rs         # Dentry cache (hashmap + LRU)
-│   │   │   ├── inode_cache.rs          # Inode cache (metadata)
-│   │   │   ├── buffer.rs               # Buffer cache (bloc layer)
-│   │   │   ├── prefetch.rs             # Prefetch readahead adaptatif
-│   │   │   └── eviction.rs             # Éviction (shrinker callback)
-│   │   │
-│   │   ├── integrity/
-│   │   │   ├── mod.rs
-│   │   │   ├── checksum.rs             # Blake3 checksums (ultra-rapide)
-│   │   │   ├── journal.rs              # Write-Ahead Log (WAL)
-│   │   │   ├── recovery.rs             # Crash recovery (replay journal)
-│   │   │   ├── scrubbing.rs            # Background vérif données
-│   │   │   ├── healing.rs              # Auto-healing (Reed-Solomon)
-│   │   │   └── validator.rs            # Hooks validation intégrité
-│   │   │
-│   │   ├── ext4plus/
-│   │   │   ├── mod.rs
-│   │   │   ├── superblock.rs
-│   │   │   ├── group_desc.rs
-│   │   │   ├── inode/
-│   │   │   │   ├── ops.rs              # read/write/truncate — utilise r15 comme scratch
-│   │   │   │   │                       # ✅ r15 garanti préservé par switch_asm.s (callee-saved)
-│   │   │   │   ├── extent.rs           # Extent tree
-│   │   │   │   ├── xattr.rs
-│   │   │   │   └── acl.rs
-│   │   │   ├── directory/
-│   │   │   │   ├── htree.rs            # HTree O(log n)
-│   │   │   │   ├── linear.rs
-│   │   │   │   └── ops.rs
-│   │   │   └── allocation/
-│   │   │       ├── balloc.rs
-│   │   │       ├── mballoc.rs
-│   │   │       └── prealloc.rs
-│   │   │
-│   │   ├── pseudo/
-│   │   │   ├── mod.rs
-│   │   │   ├── procfs.rs               # /proc (info processus)
-│   │   │   ├── sysfs.rs                # /sys (devices, drivers)
-│   │   │   ├── devfs.rs                # /dev (périphériques)
-│   │   │   └── tmpfs.rs                # tmpfs (RAM filesystem)
-│   │   │
-│   │   ├── ipc_fs/                     # Shim fs/ipc (seul chemin autorisé)
-│   │   │   ├── mod.rs
-│   │   │   ├── pipefs.rs               # Pipe POSIX via fs
-│   │   │   └── socketfs.rs             # Socket FS
-│   │   │
-│   │   ├── block/
-│   │   │   ├── mod.rs
-│   │   │   ├── device.rs               # Block device abstraction
-│   │   │   ├── scheduler.rs            # I/O scheduler (deadline/mq-deadline)
-│   │   │   ├── queue.rs                # Request queue
-│   │   │   └── bio.rs                  # Block I/O structure
-│   │   │
-│   │   └── compatibility/
-│   │       ├── mod.rs
-│   │       ├── posix.rs                # POSIX 2024 compliance
-│   │       └── linux_compat.rs         # Compat syscalls Linux
+État : main à 1b92427e (22 décembre 2026). Remplace l'arborescence prévue avant ExoFS, jamais réalisée.
+
+Légende :
+  [x]  utilisé par le noyau en marche
+  [ ]  présent et compilé, mais jamais atteint depuis le code du noyau (hors tests)
+  [t]  tests
+  [-]  fichier qu'aucun module ne déclare : il n'est pas compilé
+
+Méthode : suivi des imports réels à partir du code extérieur à exofs/ et de lifecycle.rs.
+Les fichiers mod.rs, qui relient les modules, ne sont pas listés. core/ est compté utilisé en bloc.
+
+
+elf_loader_impl/
+    [x] cache.rs
+    [x] image.rs
+    [x] loader.rs
+    [x] parser.rs
+    [x] registry.rs
+    [x] stack.rs
+    [t] tests.rs
+    [x] trace.rs
+
+exofs/  (82 utilisés sur 168)
+    [-] lib.rs
+    [x] lifecycle.rs
+    [x] platform.rs
+    [t] test_support.rs
+
+    cache/  (3 utilisés sur 11)
+        [x] blob_cache.rs
+        [x] cache_eviction.rs
+        [ ] cache_policy.rs
+        [ ] cache_pressure.rs
+        [ ] cache_shrinker.rs
+        [x] cache_stats.rs
+        [ ] extent_cache.rs
+        [ ] metadata_cache.rs
+        [ ] object_cache.rs
+        [ ] orchestrator.rs
+        [ ] path_cache.rs
+
+    core/
+        [x] blob_id.rs
+        [x] clock.rs
+        [x] config.rs
+        [x] constants.rs
+        [x] epoch_id.rs
+        [x] error.rs
+        [x] flags.rs
+        [x] object_class.rs
+        [x] object_id.rs
+        [x] object_kind.rs
+        [x] rights.rs
+        [x] stats.rs
+        [x] types.rs
+        [x] version.rs
+
+    crypto/  (8 utilisés sur 15)
+        [x] at_rest.rs
+        [ ] crypto_audit.rs
+        [ ] crypto_shredding.rs
+        [x] entropy.rs
+        [ ] facade.rs
+        [x] key_derivation.rs
+        [ ] key_rotation.rs
+        [x] key_storage.rs
+        [ ] master_key.rs
+        [ ] object_key.rs
+        [x] secret_reader.rs
+        [x] secret_writer.rs
+        [ ] volume_key.rs
+        [x] volume_secret.rs
+        [x] xchacha20.rs
+
+    epoch/  (9 utilisés sur 15)
+        [x] epoch_barriers.rs
+        [x] epoch_checksum.rs
+        [x] epoch_commit.rs
+        [x] epoch_commit_lock.rs
+        [x] epoch_delta.rs
+        [ ] epoch_gc.rs
+        [ ] epoch_id.rs
+        [ ] epoch_pin.rs
+        [x] epoch_record.rs
+        [x] epoch_root.rs
+        [x] epoch_root_chain.rs
+        [ ] epoch_slots.rs
+        [ ] epoch_snapshot.rs
+        [x] epoch_stats.rs
+        [ ] epoch_writeback.rs
+
+    gc/  (aucun fichier utilisé)
+        [ ] blob_gc.rs
+        [ ] blob_refcount.rs
+        [ ] cycle_detector.rs
+        [ ] epoch_scanner.rs
+        [ ] gc_metrics.rs
+        [ ] gc_scheduler.rs
+        [ ] gc_state.rs
+        [ ] gc_thread.rs
+        [ ] gc_tuning.rs
+        [ ] inline_gc.rs
+        [ ] lifecycle.rs
+        [ ] marker.rs
+        [ ] orphan_collector.rs
+        [ ] reference_tracker.rs
+        [ ] relation_walker.rs
+        [ ] sweeper.rs
+        [ ] tricolor.rs
+
+    objects/  (aucun fichier utilisé)
+        [ ] extent.rs
+        [ ] extent_tree.rs
+        [ ] inline_data.rs
+        [ ] logical_object.rs
+        [ ] object_builder.rs
+        [ ] object_cache.rs
+        [ ] object_loader.rs
+        [ ] object_meta.rs
+        [ ] physical_blob.rs
+        [ ] physical_ref.rs
+
+        object_kind/  (aucun fichier utilisé)
+            [ ] blob.rs
+            [ ] code.rs
+            [ ] config.rs
+            [ ] path_index.rs
+            [ ] relation.rs
+            [ ] secret.rs
+
+    path/  (4 utilisés sur 13)
+        [ ] canonicalize.rs
+        [ ] lifecycle.rs
+        [ ] mount_point.rs
+        [ ] namespace.rs
+        [ ] path_cache.rs
+        [x] path_component.rs
+        [x] path_index.rs
+        [ ] path_index_merge.rs
+        [ ] path_index_split.rs
+        [x] path_index_tree.rs
+        [ ] path_walker.rs
+        [ ] resolver.rs
+        [x] symlink.rs
+
+    posix_bridge/
+        [x] bridge.rs
+        [x] fcntl_lock.rs
+        [x] inode_emulation.rs
+        [x] mmap.rs
+
+        vfs_compat/
+            [x] directory.rs
+            [x] fd_table.rs
+            [x] helpers.rs
+            [x] ops.rs
+            [x] persist.rs
+            [t] tests.rs
+            [x] types.rs
+
+    recovery/
+        [x] boot_recovery.rs
+
+    storage/  (6 utilisés sur 29)
+        [ ] ata_pio.rs
+        [ ] blob_reader.rs
+        [ ] blob_writer.rs
+        [ ] block_allocator.rs
+        [ ] block_cache.rs
+        [ ] checksum_reader.rs
+        [ ] checksum_writer.rs
+        [ ] compression_choice.rs
+        [ ] compression_reader.rs
+        [ ] compression_writer.rs
+        [ ] dedup_reader.rs
+        [ ] dedup_writer.rs
+        [ ] extent_reader.rs
+        [ ] extent_writer.rs
+        [ ] heap.rs
+        [ ] heap_allocator.rs
+        [ ] heap_coalesce.rs
+        [ ] heap_free_map.rs
+        [ ] io_batch.rs
+        [x] layout.rs
+        [ ] lifecycle.rs
+        [ ] object_reader.rs
+        [ ] object_writer.rs
+        [x] partition_scan.rs
+        [ ] ramdisk.rs
+        [x] storage_stats.rs
+        [x] superblock.rs
+        [x] superblock_backup.rs
+        [x] virtio_adapter.rs
+
+    syscall/
+        [x] captable.rs
+        [x] dispatcher.rs
+        [x] epoch_commit.rs
+        [x] gc_trigger.rs
+        [x] get_content_hash.rs
+        [x] object_create.rs
+        [x] object_delete.rs
+        [x] object_open.rs
+        [x] object_read.rs
+        [x] object_set_meta.rs
+        [x] object_stat.rs
+        [x] object_store.rs
+        [x] object_write.rs
+        [x] open_by_path.rs
+        [x] path_resolve.rs
+        [x] readdir.rs
+        [x] relation_create.rs
+        [x] relation_query.rs
+        [x] snapshot_create.rs
+        [x] snapshot_mount.rs
+        [x] validation.rs
+
+        object_fd/
+            [x] entry.rs
+            [x] flags.rs
+            [x] table.rs
+            [x] table_inner.rs
+            [t] tests.rs
+
+    tests/
+        [t] support.rs
+        [t] test_bootstrap.rs
+        [t] test_catalog_safety.rs
+        [t] test_epoch_restore.rs
+        [t] test_heap_bound.rs
+        [t] test_mount_size.rs
+        [t] test_standard.rs
+        [t] test_stress.rs
+
+        integration/
+            [t] support.rs
+            [t] tier_1_simple.rs
+            [t] tier_2_moyen.rs
+            [t] tier_3_stress.rs
+            [t] tier_4_pipeline.rs
+            [t] tier_5_comprehensive.rs
+            [t] tier_6_virtio_vfs.rs
+
+        unit/
+            [t] test_blob_id.rs
+            [t] test_core.rs
+            [t] test_epoch_record.rs
+            [t] test_xchacha20.rs
+
+exofs_hal/
+    [x] ata_pio.rs
+    [x] ramdisk.rs
+    [x] virtio_adapter.rs
+    [x] x86_platform.rs
