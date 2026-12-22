@@ -6612,8 +6612,8 @@ mod tests_scheduler_server {
 mod tests_audio_server {
     use exo_audio_drivers::{synth, AudioDevice, AudioError, HdaDriver, VirtioSoundDriver};
     use exo_audio_server::protocol::{
-        validate_reply_endpoint, AUDIO_MSG_HEARTBEAT, AUDIO_MSG_STATS, AUDIO_REQ_MIN_HEADER_SIZE,
-        AUDIO_REQ_SIZE, SERVER_ENDPOINT_ID,
+        decode_audio_request, validate_reply_endpoint, AUDIO_MSG_HEARTBEAT, AUDIO_MSG_STATS,
+        AUDIO_REQ_MIN_HEADER_SIZE, AUDIO_REQ_SIZE, SERVER_ENDPOINT_ID,
     };
     use exo_audio_server::{
         dispatch_request_with, AudioBackendKind, AudioOps, AudioService, PCM_BUFFER_LEN,
@@ -6795,15 +6795,26 @@ mod tests_audio_server {
         );
         assert_eq!(r_crit.reply.status, syscall::EPERM);
 
-        // VAR-16 probe: unprivileged Ring 3 (PID 50, SVC_UNKNOWN) sending AUDIO_MSG_BEEP -> EPERM.
+        // decode_audio_request accepts 16..=240B frames (200B cap-token envelopes & 128B VAR-16
+        // probes without triggering Ring 0 InnerRing::dequeue EMSGSIZE livelock) and rejects <16B.
+        assert_eq!(decode_audio_request(&[0u8; 15]).unwrap_err(), syscall::EINVAL);
+        let mut raw_env = [0u8; syscall::IPC_ENVELOPE_SIZE];
+        raw_env[0..4].copy_from_slice(&50u32.to_le_bytes());
+        raw_env[4..8].copy_from_slice(&syscall::AUDIO_MSG_BEEP.to_le_bytes());
         let var16_ep = (50u64 << 32) | 0x5701;
-        let r_var16 = dispatch_request_with(
-            &mut svc,
-            &mut ops,
-            &make_req(50, syscall::AUDIO_MSG_BEEP, var16_ep, 0, 0),
-            AUDIO_REQ_SIZE,
-            16,
-        );
+        raw_env[8..16].copy_from_slice(&var16_ep.to_le_bytes());
+        raw_env[16..20].copy_from_slice(&800u32.to_le_bytes());
+        raw_env[20..24].copy_from_slice(&100u32.to_le_bytes());
+        let (decoded_env, decoded_len) = decode_audio_request(&raw_env).expect("200B envelope decodes");
+        assert_eq!(decoded_len, AUDIO_REQ_SIZE);
+        assert_eq!(decoded_env.sender_pid, 50);
+        assert_eq!(decoded_env.a, 800);
+        assert_eq!(decoded_env.b, 100);
+
+        // VAR-16 probe: unprivileged Ring 3 (PID 50, SVC_UNKNOWN) sending 128B AUDIO_MSG_BEEP -> EPERM.
+        let (var16_req, var16_len) =
+            decode_audio_request(&raw_env[..128]).expect("128B VAR-16 probe decodes cleanly");
+        let r_var16 = dispatch_request_with(&mut svc, &mut ops, &var16_req, var16_len, 16);
         assert_eq!(r_var16.reply.status, syscall::EPERM);
         assert_eq!(r_var16.reply_target, var16_ep);
         assert!(ops.played.is_empty());

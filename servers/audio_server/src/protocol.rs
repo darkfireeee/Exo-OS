@@ -23,6 +23,7 @@ pub const MAX_BEEP_DUR_MS: u32 = 740;
 
 const _: () = assert!(core::mem::size_of::<syscall::AudioRequest>() == 40);
 const _: () = assert!(core::mem::size_of::<syscall::AudioReply>() == 24);
+const _: () = assert!(AUDIO_REQ_SIZE <= syscall::IPC_KERNEL_MAX_MSG_SIZE);
 
 static CACHED_SELF_PID: AtomicU32 = AtomicU32::new(0);
 
@@ -63,6 +64,35 @@ pub const fn reply_ok() -> syscall::AudioReply {
     }
 }
 
+/// Safely decodes a raw IPC message (`<= IPC_KERNEL_MAX_MSG_SIZE`) into an `AudioRequest`
+/// plus effective decoded byte length (`16..=40`), with zero unaligned pointer casts.
+///
+/// Receiving into a full `IPC_KERNEL_MAX_MSG_SIZE` (`240`-byte) buffer prevents Ring 0's
+/// non-truncating `InnerRing::dequeue()` from wedging the mailbox head with `EMSGSIZE`
+/// whenever a caller sends a 200-byte capability-token envelope or oversized probe.
+pub fn decode_audio_request(raw: &[u8]) -> Result<(syscall::AudioRequest, usize), i64> {
+    if raw.len() < AUDIO_REQ_MIN_HEADER_SIZE {
+        return Err(syscall::EINVAL);
+    }
+    let mut req = syscall::AudioRequest::default();
+    req.sender_pid = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    req.msg_type = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    req.reply_endpoint = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    if raw.len() >= AUDIO_REQ_ONE_ARG_SIZE {
+        req.a = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    }
+    if raw.len() >= AUDIO_REQ_TWO_ARG_SIZE {
+        req.b = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+    }
+    if raw.len() > AUDIO_REQ_TWO_ARG_SIZE {
+        let extra = (raw.len() - AUDIO_REQ_TWO_ARG_SIZE).min(req._reserved.len());
+        req._reserved[..extra].copy_from_slice(&raw[AUDIO_REQ_TWO_ARG_SIZE..AUDIO_REQ_TWO_ARG_SIZE + extra]);
+    }
+    Ok((req, raw.len().min(AUDIO_REQ_SIZE)))
+}
+
 /// Returns this server's runtime PID, cached after the first successful `SYS_GETPID`.
 #[inline]
 pub fn current_pid() -> u32 {
@@ -88,17 +118,18 @@ pub fn register_endpoint() -> bool {
     syscall::register_endpoint(b"audio_server", SERVER_ENDPOINT_ID)
 }
 
-/// Receives one request into `request`, zeroing stale bytes before `SYS_IPC_RECV`
-/// and returning `Ok(Some(received_bytes))` bounded to `AUDIO_REQ_SIZE`.
-pub fn recv_request(request: &mut syscall::AudioRequest) -> Result<Option<usize>, i64> {
-    *request = syscall::AudioRequest::default();
-    // SAFETY: `request` is a valid mutable stack `AudioRequest` bounded to `AUDIO_REQ_SIZE`.
+/// Receives one raw message into a full `IPC_KERNEL_MAX_MSG_SIZE` (`240`-byte) buffer,
+/// scrubbing stale bytes before `SYS_IPC_RECV` so Ring 0 `InnerRing::dequeue()` can never
+/// stall the queue head with `EMSGSIZE`.
+pub fn recv_raw_message(buf: &mut [u8; syscall::IPC_KERNEL_MAX_MSG_SIZE]) -> Result<Option<usize>, i64> {
+    buf.fill(0);
+    // SAFETY: `buf` is a valid mutable 240-byte stack buffer matching `IPC_KERNEL_MAX_MSG_SIZE`.
     let rc = unsafe {
         syscall::syscall4(
             syscall::SYS_IPC_RECV,
             SERVER_ENDPOINT_ID,
-            request as *mut syscall::AudioRequest as u64,
-            AUDIO_REQ_SIZE as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
             syscall::IPC_FLAG_TIMEOUT | (IPC_RECV_TIMEOUT_MS & !1),
         )
     };
@@ -108,7 +139,7 @@ pub fn recv_request(request: &mut syscall::AudioRequest) -> Result<Option<usize>
     if rc < 0 {
         return Err(rc);
     }
-    Ok(Some((rc as usize).min(AUDIO_REQ_SIZE)))
+    Ok(Some((rc as usize).min(buf.len())))
 }
 
 /// Sends an `AudioReply` with a bit-1-safe bounded timeout so a dead or stalled peer

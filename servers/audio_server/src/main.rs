@@ -15,7 +15,9 @@ use exo_audio_drivers::{
     ExoDriver,
 };
 #[cfg(target_os = "none")]
-use exo_audio_server::protocol::{current_pid, recv_request, register_endpoint, send_reply};
+use exo_audio_server::protocol::{
+    current_pid, decode_audio_request, recv_raw_message, register_endpoint, send_reply,
+};
 #[cfg(target_os = "none")]
 use exo_audio_server::{dispatch_request_with, AudioBackendKind, AudioOps, AudioService};
 #[cfg(target_os = "none")]
@@ -191,15 +193,20 @@ pub extern "C" fn _start() -> ! {
 
     let self_pid = current_pid();
     let service = service_mut();
-    let mut req = syscall::AudioRequest::default();
+    let mut recv_buf = [0u8; syscall::IPC_KERNEL_MAX_MSG_SIZE];
 
     loop {
-        let received = match recv_request(&mut req) {
+        let received = match recv_raw_message(&mut recv_buf) {
             Ok(Some(len)) => len,
             Ok(None) | Err(_) => continue,
         };
 
-        let outcome = dispatch_request_with(service, &mut ops, &req, received, self_pid);
+        let Ok((req, decoded_len)) = decode_audio_request(&recv_buf[..received]) else {
+            service.record_denied();
+            continue;
+        };
+
+        let outcome = dispatch_request_with(service, &mut ops, &req, decoded_len, self_pid);
         if outcome.reply_target != 0 {
             let _ = send_reply(outcome.reply_target, &outcome.reply);
         }
