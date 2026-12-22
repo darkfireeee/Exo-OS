@@ -44,7 +44,7 @@ kernel/src/syscall/fs_bridge/        kernel/src/fs/exofs/syscall/
 ```
 
 - **Lecture :** le fichier entier est chargé en mémoire, puis servi depuis le cache.
-- **Écriture :** le fichier entier est réécrit, même pour un octet modifié. S'il tient toujours dans sa place, il est réécrit **au même endroit** ; sinon, il est déplacé.
+- **Écriture :** le fichier entier est réécrit, même pour un octet modifié. S'il tient toujours dans sa place, il est réécrit **au même endroit** ; sinon, il est déplacé. Son ancienne place peut resservir **aussitôt**, avant que le nouveau catalogue soit sur le disque.
 - **Cache plein :** une donnée pas encore écrite n'est jamais jetée. L'appel échoue avec `NoSpace`.
 - **Dossiers :** créer, renommer ou supprimer un élément réécrit toute la liste des noms.
 
@@ -94,7 +94,10 @@ La reprise restaure un **numéro d'époque**. Elle ne rejoue pas de journal et n
 | Après le retour de `fsync` | Le fichier a été écrit |
 | Dans les 5 secondes environ après une écriture sans `fsync` | L'écriture peut être perdue |
 | Pendant la réécriture d'un fichier au même endroit | **Mélange possible d'ancien et de nouveau contenu**, non détecté |
-| Pendant l'écriture du catalogue | **Mélange possible.** Un en-tête abîmé est refusé ; au-delà d'environ 63 entrées, un mélange peut être accepté sans alerte |
+| Pendant l'écriture du catalogue | **Mélange possible, accepté sans alerte au démarrage.** Des fichiers sans rapport avec l'opération peuvent disparaître, même avec un petit catalogue |
+| Pendant un enregistrement qui déplace ou supprime des fichiers | **Un fichier peut désigner des données pas encore écrites, ou une place déjà reprise par un autre** |
+
+Les deux derniers cas ont été reproduits sur `1b92427e` avec un disque simulé : tous les catalogues mélangés testés ont été acceptés. L'image système est déjà concernée, car son catalogue occupe deux blocs.
 
 ---
 

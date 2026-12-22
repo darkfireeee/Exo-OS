@@ -150,7 +150,7 @@ The whole file is loaded from disk into `BLOB_CACHE`, then reads are served from
 - **Native `SYS_EXOFS_OBJECT_WRITE`** also writes the file to disk immediately, without a flush.
 - **Creating, renaming, or deleting an entry** rewrites the whole namespace blob (all inodes and names) and the catalog.
 - In every case the **entire file** is rewritten, even for a one-byte change.
-- If the file still fits in its allocated blocks, it is rewritten **in place**. Otherwise it moves to a new extent and the old one becomes free.
+- If the file still fits in its allocated blocks, it is rewritten **in place**. Otherwise it moves to a new extent and the old one becomes free. The old blocks can be reused **at once**, before the new catalog is on disk.
 
 ### Epoch commit (`syscall/epoch_commit.rs`)
 
@@ -185,8 +185,11 @@ After a power cut, the next mount finds the markers, checks all of them, and fin
 | Cut after `fsync` returned | The file, the catalog, and the epoch were flushed |
 | Cut less than about 5 seconds after a write without `fsync` | The write may be lost |
 | Cut while a file is rewritten in place | **The file may mix old and new blocks**, undetected |
-| Cut while the catalog is written | **The catalog may mix old and new blocks.** A damaged header is refused at mount; a mix beyond the first block (more than about 63 entries) can be accepted silently |
+| Cut while the catalog is written | **The catalog may mix old and new entries, and the mount accepts it silently.** Files unrelated to the operation can disappear. Even a one-block catalog is affected if the cut falls inside the block. Only a wrong magic or version, or impossible counts, are refused |
+| Cut during a commit that moves or deletes files | **A file may point to data that was not written yet, or to blocks already reused by another file** |
 | Disk returns wrong data | **Not detected** for file contents or the catalog |
+
+The catalog and block-reuse cases were reproduced on `1b92427e` with a simulated disk: every mixed catalog tested was accepted at boot. The `exofs-mkroot` system image is already exposed, since its catalog spans two blocks.
 
 The TLA+ model listed in [`CLAIMS.md`](../../CLAIMS.md) proves properties of a model of the epoch protocol. It does not cover the catalog or in-place rewrites.
 
