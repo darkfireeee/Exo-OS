@@ -15,9 +15,13 @@ pub use domain::{
     MAX_DOMAINS,
 };
 pub use intel_vtd::{
-    ContextEntry, ContextTable, DmarUnit, IntelVtd, RootEntry, RootTable, INTEL_VTD,
+    is_boot_trusted_pci_device, is_pci_network_device, is_phys_range_protected_from_device_dma,
+    is_rmrr_safe_for_device_slpt, parse_dmar_table_bytes, ContextEntry, ContextTable,
+    DmarDeviceScope, DmarDrhdEntry, DmarRmrrRegion, DmarUnit, IntelVtd, ParsedDmarTable,
+    RootEntry, RootTable, VtdHardwareFault, INTEL_VTD,
 };
 pub use page_table::{
-    iommu_map, iommu_unmap, iommu_walk, IommuEntry, IommuFrameAlloc, IommuPageTable,
-    IommuWalkResult,
+    iommu_free_tree_levels, iommu_map, iommu_map_levels, iommu_unmap, iommu_unmap_levels,
+    iommu_walk, iommu_walk_levels, BuddyIommuFrameAlloc, IommuEntry, IommuFrameAlloc,
+    IommuPageTable, IommuWalkResult, SLPT_LEVELS_39BIT, SLPT_LEVELS_48BIT,
 };

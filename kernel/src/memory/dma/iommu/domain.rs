@@ -155,9 +155,12 @@ impl IommuDomain {
         }
     }
 
-    /// Attaches a device to this domain.
+    /// Attaches a device to this domain (idempotent if `bdf` is already attached).
     pub fn attach_device(&self, bdf: PciBdf) -> Result<(), DmaError> {
         let mut devs = self.devices.lock();
+        if devs.iter().any(|s| *s == Some(bdf)) {
+            return Ok(());
+        }
         if let Some(slot) = devs.iter_mut().find(|s| s.is_none()) {
             *slot = Some(bdf);
             self.device_count.fetch_add(1, Ordering::Relaxed);
@@ -165,6 +168,11 @@ impl IommuDomain {
         } else {
             Err(DmaError::OutOfMemory)
         }
+    }
+
+    /// Returns `true` if `bdf` is currently attached to this domain.
+    pub fn contains_device(&self, bdf: PciBdf) -> bool {
+        self.devices.lock().iter().any(|s| *s == Some(bdf))
     }
 
     /// Detaches a device.
@@ -355,9 +363,31 @@ impl IommuDomainTable {
         None
     }
 
+    /// Looks up the owning domain for PCI device `bdf`, preferring an active
+    /// `DomainType::Translated` domain over a fallback `Blocked` domain.
+    pub fn find_domain_for_bdf(&self, bdf: PciBdf) -> Option<IommuDomainId> {
+        let inner = self.domains.lock();
+        let mut fallback: Option<IommuDomainId> = None;
+        for dom in inner.slots.iter().flatten() {
+            if dom.contains_device(bdf) {
+                if dom.domain_type == DomainType::Translated && dom.is_active() {
+                    return Some(dom.id);
+                }
+                if fallback.is_none() {
+                    fallback = Some(dom.id);
+                }
+            }
+        }
+        fallback
+    }
+
     pub fn domain_count(&self) -> u32 {
         self.count.load(Ordering::Relaxed)
     }
 }
 
 pub static IOMMU_DOMAINS: IommuDomainTable = IommuDomainTable::new();
+
+/// Serializes concurrent SLPT page-table tree mutations (map/unmap/RMRR) across CPUs
+/// without holding `IOMMU_DOMAINS` during buddy frame allocation or VT-d MMIO invalidation.
+pub static SLPT_MUTATION_LOCK: Mutex<()> = Mutex::new(());
