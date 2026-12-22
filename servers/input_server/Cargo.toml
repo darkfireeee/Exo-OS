@@ -7,6 +7,10 @@ license.workspace = true
 publish.workspace = true
 description       = "Exo-OS server: input event broker (bare-metal no_std)"
 
+[lib]
+name = "exo_input_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "exo-input-server"
 path = "src/main.rs"

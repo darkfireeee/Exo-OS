@@ -599,6 +599,7 @@ dependencies = [
  "exo-device-server",
  "exo-fb-server",
  "exo-init-server",
+ "exo-input-server",
  "exo-ipc-router",
  "exo-memory-server",
  "exo-network-server",
