@@ -603,6 +603,7 @@ dependencies = [
  "exo-ipc-router",
  "exo-memory-server",
  "exo-network-server",
+ "exo-scheduler-server",
  "exo-shield",
  "exo-syscall-abi",
  "exo-tty-server",
@@ -623,7 +624,6 @@ name = "exo-scheduler-server"
 version = "0.2.0"
 dependencies = [
  "exo-syscall-abi",
- "spin",
 ]
 
 [[package]]

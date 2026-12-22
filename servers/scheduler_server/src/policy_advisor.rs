@@ -1,4 +1,7 @@
-#[derive(Clone, Copy, PartialEq, Eq)]
+pub const NICE_MIN: i8 = -20;
+pub const NICE_MAX: i8 = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedulingClass {
     Cfs,
     Batch,
@@ -28,9 +31,13 @@ impl SchedulingClass {
             Self::Deadline => 4,
         }
     }
+
+    pub const fn is_realtime(self) -> bool {
+        matches!(self, Self::Realtime | Self::Deadline)
+    }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulingProfile {
     pub class: SchedulingClass,
     pub nice: i8,
@@ -39,6 +46,12 @@ pub struct SchedulingProfile {
 }
 
 pub struct PolicyAdvisor;
+
+impl Default for PolicyAdvisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl PolicyAdvisor {
     pub const fn new() -> Self {
@@ -64,7 +77,7 @@ impl PolicyAdvisor {
 }
 
 fn clamp_nice(raw_nice: i32) -> i8 {
-    raw_nice.clamp(-20, 19) as i8
+    raw_nice.clamp(NICE_MIN as i32, NICE_MAX as i32) as i8
 }
 
 fn compute_weight(nice: i8, class: SchedulingClass) -> u32 {

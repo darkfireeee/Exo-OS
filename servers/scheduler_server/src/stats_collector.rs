@@ -1,7 +1,7 @@
 use crate::policy_advisor::SchedulingClass;
 use crate::thread_table::ThreadSnapshot;
 
-const MAX_STATS: usize = 128;
+pub const MAX_STATS: usize = 128;
 
 #[derive(Clone, Copy)]
 struct StatsRecord {
@@ -36,7 +36,7 @@ impl StatsRecord {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatsSnapshot {
     pub pid: u32,
     pub tid: u32,
@@ -52,6 +52,12 @@ pub struct StatsSnapshot {
 
 pub struct StatsCollector {
     records: [StatsRecord; MAX_STATS],
+}
+
+impl Default for StatsCollector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StatsCollector {
@@ -114,6 +120,18 @@ impl StatsCollector {
         self.records[idx].last_error = err;
     }
 
+    pub fn remove(&mut self, tid: u32) -> bool {
+        let Some(idx) = self
+            .records
+            .iter()
+            .position(|entry| entry.active && entry.tid == tid)
+        else {
+            return false;
+        };
+        self.records[idx] = StatsRecord::empty();
+        true
+    }
+
     pub fn snapshot(&self, tid: u32) -> Option<StatsSnapshot> {
         let record = self
             .records
@@ -143,6 +161,7 @@ impl StatsCollector {
             .iter()
             .position(|entry| entry.active && entry.tid == tid)
         {
+            self.records[idx].pid = pid;
             return Some(idx);
         }
         if let Some(idx) = self.records.iter().position(|entry| !entry.active) {

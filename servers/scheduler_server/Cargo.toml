@@ -7,6 +7,10 @@ license.workspace = true
 publish.workspace = true
 description       = "Exo-OS server: scheduler_server (bare-metal no_std)"
 
+[lib]
+name = "exo_scheduler_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "exo-scheduler-server"
 path = "src/main.rs"
@@ -14,5 +18,4 @@ test = false
 bench = false
 
 [dependencies]
-spin.workspace = true
 exo-syscall-abi = { path = "../syscall_abi" }
