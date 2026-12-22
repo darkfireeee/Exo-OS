@@ -12,10 +12,16 @@ Cases:
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
   deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0 (non-cooperative deadlock)
   text      a kernel function is overwritten (.text corruption), then executed
+  panic     one vCPU is diverted, inside a system call, to an existing `Option::unwrap()` panic
+  server    `ud2` inside a system call of a system server (--server), which init must restart
+  lock      `ud2` while a kernel lock is held: the kernel must halt and say so, not claim success
+  irq       `ud2` inside the timer interrupt: same expectation as `lock`
+  counters  no fault: at many system call entries, no task may still be charged with a lock
   heal      voluntary switch, then .text corruption (not executed), then a second switch
   heal-cold .text corruption (not executed) before the very first switch, then one switch
 
-Exit code: 0 when the shell still answers and .text is clean, 1 otherwise, 2 on a harness error.
+Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock` and
+`irq`, an explicit halt), 1 otherwise, 2 on a harness error.
 
 Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, binutils):
   python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --out target/qemu/injection
@@ -39,7 +45,7 @@ KEYS = {
     "_": ["shift", "minus"],
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
-CASES = ("control", "switch", "ud2", "pf", "deadlock", "text", "heal", "heal-cold")
+CASES = ("control", "switch", "ud2", "pf", "deadlock", "text", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold")
 
 
 class HarnessError(RuntimeError):
@@ -58,6 +64,7 @@ class Gdb:
                 time.sleep(0.1)
         else:
             raise HarnessError("GDB stub unreachable")
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = b""
         # Ask for the target description so QEMU exposes the full x86-64 register file.
         self.cmd("qSupported:multiprocess-;vContSupported+;xmlRegisters=i386")
@@ -155,7 +162,7 @@ class Symbols:
         self.table.sort()
 
     def find(self, suffix: str) -> int:
-        hits = [a for a, _, n in self.table if n == suffix or n.endswith("::" + suffix)]
+        hits = [a for a, _, n in self.table if n == suffix or n.endswith("::" + suffix) or (">::" in suffix and n.endswith(suffix))]
         if not hits:
             raise HarnessError(f"symbol not found: {suffix}")
         return hits[0]
@@ -167,14 +174,15 @@ class Symbols:
         before = [row for row in self.table if row[0] <= addr]
         return f"after {before[-1][2]}+{addr - before[-1][0]:#x}" if before else "?"
 
-    def existing_ud2(self) -> int:
+    def existing_code(self, pattern: str) -> int:
+        """Address of the first kernel instruction matching `pattern` in the disassembly."""
         dis = subprocess.run(
             ["objdump", "-d", "--no-show-raw-insn", "-j", ".text", str(self.elf)],
             capture_output=True, text=True,
         ).stdout
-        match = re.search(r"^\s*([0-9a-f]+):\s+ud2", dis, re.M)
+        match = re.search(r"^\s*([0-9a-f]+):\s+" + pattern, dis, re.M)
         if not match:
-            raise HarnessError("no ud2 in kernel .text")
+            raise HarnessError(f"no kernel instruction matches {pattern!r}")
         return int(match.group(1), 16)
 
 
@@ -270,6 +278,13 @@ class Guest:
             time.sleep(0.25)
         return False
 
+    def server_pid(self, name: str) -> int:
+        """Latest PID announced by init for `name`."""
+        found = re.findall(rb"init: (?:ready|spawned) " + name.encode() + rb" pid=(\d+)", self.log())
+        if not found:
+            raise HarnessError(f"init never announced {name}")
+        return int(found[-1])
+
     def close(self) -> None:
         if self.proc.poll() is None:
             self.proc.kill()
@@ -303,7 +318,47 @@ def voluntary_switch(guest: Guest) -> None:
         raise HarnessError("voluntary switch did not complete")
 
 
-def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) -> bool:
+def current_task(gdb: Gdb, sym: Symbols, cpu: int) -> tuple[int, int]:
+    """(pid, held kernel locks) of the task running on `cpu`: TCB offsets 92 and 156."""
+    slot = sym.find("CURRENT_THREAD_PER_CPU") + cpu * 8
+    tcb = int.from_bytes(gdb.read(slot, 8), "little")
+    if not tcb:
+        return 0, 0
+    return tuple(int.from_bytes(gdb.read(tcb + off, 4), "little") for off in (92, 156))
+
+
+def step_over(gdb: Gdb, tid: str, entry: int) -> None:
+    gdb.hbreak(entry, False)
+    gdb.cmd(f"vCont;s:{tid}")
+    gdb.hbreak(entry, True)
+    gdb.cont()
+
+
+def check_counters(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) -> bool:
+    """Samples system call entries under load: a task entering the kernel holds no lock."""
+    entry = sym.find(target)
+    gdb.stop()
+    gdb.hbreak(entry, True)
+    gdb.cont()
+    seen: dict[int, int] = {}
+    leaked: dict[int, int] = {}
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(30)).group(1)
+        pid, held = current_task(gdb, sym, int(tid, 16) - 1)
+        seen[pid] = seen.get(pid, 0) + 1
+        if held:
+            leaked[pid] = held
+        step_over(gdb, tid, entry)
+    gdb.stop()
+    gdb.hbreak(entry, False)
+    gdb.cont()
+    say(f"{sum(seen.values())} system call entries sampled over {len(seen)} processes")
+    say(f"tasks charged with a lock at entry: {leaked or 'none'}")
+    return not leaked
+
+
+def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server: str, say) -> bool:
     """Injects the fault. Returns False when corrupted .text was left unrepaired."""
     entry = sym.find(target)
     say(f"injection point: {target} = {entry:#x}")
@@ -325,22 +380,37 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) ->
         gdb.cont()
         say(f".text at {entry:#x} afterwards: {now.hex()} -> {'RESTORED' if now == original else 'STILL CORRUPTED'}")
         return now == original
+    wanted = guest.server_pid(server) if case == "server" else None
     gdb.hbreak(entry, True)
     gdb.cont()
-    guest.command("uname")
-    tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(30)).group(1)
-    regs = gdb.regs(tid)
-    if regs["rip"] != entry or regs["cs"] & 3:
-        raise HarnessError(f"unexpected stop: {regs}")
+    if wanted is None and case != "irq":
+        guest.command("uname")
+    deadline = time.time() + 60
+    while True:
+        tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(30)).group(1)
+        regs = gdb.regs(tid)
+        if regs["rip"] != entry or regs["cs"] & 3:
+            raise HarnessError(f"unexpected stop: {regs}")
+        pid, _ = current_task(gdb, sym, int(tid, 16) - 1)
+        if wanted in (None, pid):
+            break
+        if time.time() > deadline:
+            raise HarnessError(f"pid {wanted} never reached {target}")
+        step_over(gdb, tid, entry)
     gdb.hbreak(entry, False)
-    say(f"vCPU{int(tid, 16) - 1} stopped in Ring 0 (cs={regs['cs']:#x}) at {sym.at(regs['rip'])}")
-    if case == "ud2":
-        dest = sym.existing_ud2()
+    say(f"vCPU{int(tid, 16) - 1} stopped in Ring 0, pid {pid}, at {sym.at(regs['rip'])}")
+    if case in ("ud2", "server", "lock", "irq"):
+        dest = sym.existing_code("ud2")
         say(f"rip -> {dest:#x}, existing `ud2` bytes {gdb.read(dest, 2).hex()} ({sym.at(dest)}); .text untouched")
         gdb.set_reg(tid, 16, dest)
     elif case == "pf":
         say("rip -> 0xffffdead00000000 (unmapped)")
         gdb.set_reg(tid, 16, 0xFFFF_DEAD_0000_0000)
+    elif case == "panic":
+        callee = f"{sym.find('option::unwrap_failed'):x}"
+        dest = sym.existing_code(rf"(?:lea|mov) .*%[re]di.*\n\s*[0-9a-f]+:\s+call\s+{callee}\b")
+        say(f"rip -> {dest:#x}, existing `unwrap()` on None ({sym.at(dest)})")
+        gdb.set_reg(tid, 16, dest)
     elif case == "deadlock":
         loop = find_self_jump(gdb, sym)
         say(f"IF cleared, rip -> {loop:#x} (`jmp $`, {sym.at(loop)})")
@@ -371,11 +441,17 @@ def main() -> int:
     ap.add_argument("--disk", type=Path, default=Path("target/qemu/exofs-root.img"))
     ap.add_argument("--kernel", type=Path, default=Path("target/x86_64-unknown-none/release/exo-os-kernel"))
     ap.add_argument("--smp", type=int, default=4)
-    ap.add_argument("--target", default="sys_uname", help="kernel function reached by typing `uname`")
+    ap.add_argument("--target", help="kernel function to stop at (default depends on the case)")
+    ap.add_argument("--server", default="crypto_server", help="victim of the `server` case")
+    ap.add_argument("--repeat", type=int, default=1, help="inject the same fault several times")
     ap.add_argument("--observe", type=float, default=30, help="seconds left to the guest to recover")
     ap.add_argument("--boot-timeout", type=float, default=600)
     ap.add_argument("--out", type=Path, help="directory receiving report and raw 0xE9 log")
     args = ap.parse_args()
+    target = args.target or {
+        "server": "syscall_rust_handler", "lock": "OpenFileTable>::close_on_exec",
+        "irq": "scheduler_tick", "counters": "syscall_rust_handler",
+    }.get(args.case, "sys_uname")
 
     lines: list[str] = []
 
@@ -405,8 +481,17 @@ def main() -> int:
         text_clean = True
         if args.case == "switch":
             voluntary_switch(guest)
+        elif args.case == "counters":
+            for _ in range(5):
+                guest.command("ls /bin")
+            text_clean = check_counters(guest, gdb, sym, target, say)
         elif args.case != "control":
-            text_clean = inject(args.case, guest, gdb, sym, args.target, say)
+            for _ in range(args.repeat):
+                text_clean = inject(args.case, guest, gdb, sym, target, args.server, say)
+                if args.repeat > 1:
+                    time.sleep(1)
+            if args.repeat > 1:
+                voluntary_switch(guest)
         time.sleep(args.observe)
 
         survived = any(guest.alive(f"after{i}", 15) for i in range(3))
@@ -417,10 +502,22 @@ def main() -> int:
         for row in cpu_report(gdb, sym):
             say(row)
         say(f"RESURRECTION_OK printed: {'RESURRECTION_OK' in after}")
+        say(f"tasks killed by ExoPhoenix: {after.count('tâche tuée')}")
+        if args.case == "server":
+            say(f"{args.server} is now pid {guest.server_pid(args.server)}")
         say(f"shell answers after injection: {survived}")
-        verdict = "DID NOT SURVIVE" if not survived else "SURVIVED" if text_clean else "ALIVE BUT .text LEFT CORRUPTED"
+        verdict = "SURVIVED"
+        if not survived:
+            verdict = "DID NOT SURVIVE"
+        elif not text_clean:
+            verdict = "LOCK COUNT LEAKED" if args.case == "counters" else "ALIVE BUT .text LEFT CORRUPTED"
         say(f"VERDICT: {verdict}")
         rc = 0 if survived and text_clean else 1
+        expected_halt = {"lock": "verrou noyau tenu", "irq": "gestionnaire d'interruption"}.get(args.case)
+        if expected_halt:
+            honest = not survived and expected_halt in after and "RESURRECTION_OK" not in after
+            say(f"EXPECTED HALT: {'explicit reason given' if honest else 'NOT REPORTED PROPERLY'}")
+            rc = 0 if honest else 1
     except (HarnessError, TimeoutError) as exc:
         say(f"HARNESS ERROR: {exc}")
         say("0xE9 tail: " + guest.log()[-1500:].decode("utf-8", "replace"))
@@ -428,7 +525,7 @@ def main() -> int:
         guest.close()
         if args.out:
             args.out.mkdir(parents=True, exist_ok=True)
-            stem = f"{args.case}-smp{args.smp}"
+            stem = f"{args.case}{f'-x{args.repeat}' if args.repeat > 1 else ''}-smp{args.smp}"
             (args.out / f"{stem}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
             (args.out / f"{stem}-e9.txt").write_bytes(guest.log())
         shutil.rmtree(work, ignore_errors=True)
