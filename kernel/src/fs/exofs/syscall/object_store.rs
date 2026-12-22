@@ -17,9 +17,16 @@ const DATA_LBA_START: u64 = 2048;
 const RESERVED_LBA_END: u64 = 0x0301;
 const OBJECT_INDEX_LBA: u64 = 64;
 const OBJECT_INDEX_BLOCKS: u64 = 128;
+const OBJECT_INDEX_COPY_B_LBA_NORMAL: u64 = 192;
+const OBJECT_INDEX_COPY_B_LBA_SMALL: u64 = 128;
+const OBJECT_INDEX_BLOCKS_HALF: u64 = 64;
+const SMALL_VOLUME_THRESHOLD_LBA: u64 = RESERVED_LBA_END;
+const OBJECT_INDEX_MIN_HEAP_END_LBA: u64 = OBJECT_INDEX_LBA + OBJECT_INDEX_BLOCKS;
 const OBJECT_INDEX_MAGIC: u32 = 0x4558_4F49; // "EXOI"
 const OBJECT_INDEX_VERSION: u16 = 1;
+const OBJECT_INDEX_VERSION_V2: u16 = 2;
 const OBJECT_INDEX_HEADER_SIZE: usize = 32;
+const OBJECT_INDEX_HEADER_SIZE_V2: usize = 72;
 const OBJECT_INDEX_ENTRY_SIZE: usize = 64;
 const OBJECT_INDEX_FREE_ENTRY_SIZE: usize = 16;
 const ZERO_PENDING_PREFIX: [u8; 24] = [0xFF; 24];
@@ -42,10 +49,110 @@ fn zero_pending_lba_from_marker(blob_id: &BlobId) -> u64 {
 static CATALOG_LOADED: AtomicBool = AtomicBool::new(false);
 static CATALOG_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyId {
+    A,
+    B,
+}
+
+impl CopyId {
+    const fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CatalogCopyLayout {
+    lba_a: u64,
+    blocks_a: u64,
+    lba_b: u64,
+    blocks_b: u64,
+    is_small_volume: bool,
+}
+
+impl CatalogCopyLayout {
+    const fn lba_for(self, copy: CopyId) -> u64 {
+        match copy {
+            CopyId::A => self.lba_a,
+            CopyId::B => self.lba_b,
+        }
+    }
+}
+
+fn catalog_copy_params(heap_end_lba: u64) -> Option<CatalogCopyLayout> {
+    if heap_end_lba > SMALL_VOLUME_THRESHOLD_LBA {
+        Some(CatalogCopyLayout {
+            lba_a: OBJECT_INDEX_LBA,
+            blocks_a: OBJECT_INDEX_BLOCKS,
+            lba_b: OBJECT_INDEX_COPY_B_LBA_NORMAL,
+            blocks_b: OBJECT_INDEX_BLOCKS,
+            is_small_volume: false,
+        })
+    } else if heap_end_lba > OBJECT_INDEX_MIN_HEAP_END_LBA {
+        Some(CatalogCopyLayout {
+            lba_a: OBJECT_INDEX_LBA,
+            blocks_a: OBJECT_INDEX_BLOCKS_HALF,
+            lba_b: OBJECT_INDEX_COPY_B_LBA_SMALL,
+            blocks_b: OBJECT_INDEX_BLOCKS_HALF,
+            is_small_volume: true,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CatalogState {
+    durable: Option<(CopyId, u64)>,
+    written: Option<(CopyId, u64)>,
+    next_gen: u64,
+    is_small_volume: bool,
+    copy_a_outdated: bool,
+    v1_raw_len: Option<u64>,
+}
+
+impl CatalogState {
+    const fn new() -> Self {
+        Self {
+            durable: None,
+            written: None,
+            next_gen: 1,
+            is_small_volume: false,
+            copy_a_outdated: true,
+            v1_raw_len: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn reserve_gen(&mut self) -> ExofsResult<u64> {
+        let gen = self.next_gen;
+        self.next_gen = self
+            .next_gen
+            .checked_add(1)
+            .ok_or(ExofsError::OffsetOverflow)?;
+        Ok(gen)
+    }
+
+    fn target_copy(&self) -> CopyId {
+        match self.durable {
+            Some((copy, _)) => copy.other(),
+            None => CopyId::B,
+        }
+    }
+}
+
 /// Serializes on-disk catalog persistence (including reserved-zone zero-fill phases)
-/// so concurrent writers cannot overwrite a newer catalog with a stale snapshot.
+/// and protects the double-copy catalog state machine so concurrent writers cannot
+/// overwrite a newer or active durable catalog copy.
 ///
-/// Why a `SpinLock<()>` (and not an `AtomicBool` yield loop) is safe here:
+/// Why a `SpinLock<CatalogState>` (and not an `AtomicBool` yield loop) is safe here:
 /// - The holder never loses the CPU while holding the lock: `SpinLock::lock` takes a
 ///   `PreemptGuard`, so `maybe_yield_io()` does not yield and the timer IRQ only sets
 ///   `NEED_RESCHED` (rescheduling occurs only upon returning to Ring 3). By contrast,
@@ -61,7 +168,7 @@ static CATALOG_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 /// Never call catalog persistence while holding `OBJECT_STORE.inner`.
 /// `PERSIST_LOCK` is non-reentrant: `resume_pending_zeros` must not hold it when
 /// invoking catalog persistence.
-static PERSIST_LOCK: SpinLock<()> = SpinLock::new(());
+static PERSIST_LOCK: SpinLock<CatalogState> = SpinLock::new(CatalogState::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistedBlobMapping {
@@ -479,8 +586,10 @@ impl ObjectStore {
 
     #[cfg(test)]
     pub fn reset_all(&self) {
+        let mut persist = PERSIST_LOCK.lock();
         let mut inner = self.inner.lock();
         inner.reset();
+        persist.reset();
         CATALOG_LOADED.store(false, Ordering::Release);
         CATALOG_LOAD_FAILED.store(false, Ordering::Release);
     }
@@ -679,36 +788,90 @@ fn read_u64(buf: &[u8], off: usize) -> ExofsResult<u64> {
     ]))
 }
 
-fn serialize_catalog(
+struct ParsedCatalog {
+    mappings: Vec<(BlobId, PersistedBlobMapping)>,
+    free_extents: Vec<FreeExtent>,
+    next_lba: u64,
+    generation: u64,
+    raw_len: u64,
+}
+
+enum CopyStatus {
+    AllZero,
+    ValidV2(ParsedCatalog),
+    ValidV1(ParsedCatalog),
+    UnknownVersion,
+    Damaged(ExofsError),
+}
+
+fn compute_v2_checksum(buf: &[u8], payload_len: usize) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&buf[0..40]);
+    hasher.update(&buf[OBJECT_INDEX_HEADER_SIZE_V2..payload_len]);
+    *hasher.finalize().as_bytes()
+}
+
+fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
+    if a.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i = i.wrapping_add(1);
+    }
+    diff == 0
+}
+
+fn serialize_catalog_v2(
     mappings: &[(BlobId, PersistedBlobMapping)],
     free_extents: &[FreeExtent],
     next_lba: u64,
     block_size: usize,
+    generation: u64,
+    max_blocks: u64,
 ) -> ExofsResult<Vec<u8>> {
+    if block_size == 0 || max_blocks == 0 || generation == 0 {
+        return Err(ExofsError::InvalidArgument);
+    }
+    let mapping_count_u32 = u32::try_from(mappings.len()).map_err(|_| ExofsError::NoSpace)?;
+    let free_count_u32 = u32::try_from(free_extents.len()).map_err(|_| ExofsError::NoSpace)?;
+    let max_blocks_usize = usize::try_from(max_blocks).map_err(|_| ExofsError::OffsetOverflow)?;
     let total = block_size
-        .checked_mul(OBJECT_INDEX_BLOCKS as usize)
+        .checked_mul(max_blocks_usize)
         .ok_or(ExofsError::OffsetOverflow)?;
-    let used = OBJECT_INDEX_HEADER_SIZE
-        .saturating_add(mappings.len().saturating_mul(OBJECT_INDEX_ENTRY_SIZE))
-        .saturating_add(
-            free_extents
-                .len()
-                .saturating_mul(OBJECT_INDEX_FREE_ENTRY_SIZE),
-        );
-    if used > total {
+    let mappings_bytes = mappings
+        .len()
+        .checked_mul(OBJECT_INDEX_ENTRY_SIZE)
+        .ok_or(ExofsError::OffsetOverflow)?;
+    let free_bytes = free_extents
+        .len()
+        .checked_mul(OBJECT_INDEX_FREE_ENTRY_SIZE)
+        .ok_or(ExofsError::OffsetOverflow)?;
+    let payload_len = OBJECT_INDEX_HEADER_SIZE_V2
+        .checked_add(mappings_bytes)
+        .and_then(|v| v.checked_add(free_bytes))
+        .ok_or(ExofsError::OffsetOverflow)?;
+    if payload_len > total {
         return Err(ExofsError::NoSpace);
     }
-    let used_blocks = used.div_ceil(block_size).clamp(1, OBJECT_INDEX_BLOCKS as usize);
-    let write_len = used_blocks.saturating_mul(block_size);
+    let used_blocks = payload_len.div_ceil(block_size).clamp(1, max_blocks_usize);
+    let write_len = used_blocks
+        .checked_mul(block_size)
+        .ok_or(ExofsError::OffsetOverflow)?;
     let mut buf = Vec::new();
     buf.try_reserve(write_len).map_err(|_| ExofsError::NoMemory)?;
+
     push_u32(&mut buf, OBJECT_INDEX_MAGIC);
-    push_u16(&mut buf, OBJECT_INDEX_VERSION);
+    push_u16(&mut buf, OBJECT_INDEX_VERSION_V2);
     push_u16(&mut buf, 0);
+    push_u64(&mut buf, generation);
+    push_u32(&mut buf, mapping_count_u32);
+    push_u32(&mut buf, free_count_u32);
     push_u64(&mut buf, next_lba);
-    push_u32(&mut buf, mappings.len() as u32);
-    push_u32(&mut buf, free_extents.len() as u32);
-    push_u64(&mut buf, 0);
+    push_u64(&mut buf, payload_len as u64);
+    buf.extend_from_slice(&[0u8; 32]); // placeholder for BLAKE3 checksum
 
     let mut i = 0usize;
     while i < mappings.len() {
@@ -729,13 +892,114 @@ fn serialize_catalog(
         j = j.wrapping_add(1);
     }
 
+    debug_assert_eq!(buf.len(), payload_len);
+    let checksum = compute_v2_checksum(&buf, payload_len);
+    buf[40..72].copy_from_slice(&checksum);
+
     buf.resize(write_len, 0);
     Ok(buf)
 }
 
-fn deserialize_catalog(
-    buf: &[u8],
-) -> ExofsResult<Option<(Vec<(BlobId, PersistedBlobMapping)>, Vec<FreeExtent>, u64)>> {
+fn deserialize_catalog_v2(buf: &[u8]) -> ExofsResult<Option<ParsedCatalog>> {
+    if buf.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
+    if buf.len() < OBJECT_INDEX_HEADER_SIZE_V2 {
+        return Err(ExofsError::CorruptedStructure);
+    }
+    let magic = read_u32(buf, 0)?;
+    if magic != OBJECT_INDEX_MAGIC {
+        return Err(ExofsError::InvalidMagic);
+    }
+    let version = read_u16(buf, 4)?;
+    if version != OBJECT_INDEX_VERSION_V2 {
+        return Err(ExofsError::IncompatibleVersion);
+    }
+    let generation = read_u64(buf, 8)?;
+    if generation == 0 {
+        return Err(ExofsError::CorruptedStructure);
+    }
+    let mapping_count_u32 = read_u32(buf, 16)?;
+    let free_count_u32 = read_u32(buf, 20)?;
+    let next_lba = read_u64(buf, 24)?;
+    let payload_len_u64 = read_u64(buf, 32)?;
+
+    if payload_len_u64 < OBJECT_INDEX_HEADER_SIZE_V2 as u64 {
+        return Err(ExofsError::CorruptedStructure);
+    }
+    let expected_len = (OBJECT_INDEX_HEADER_SIZE_V2 as u64)
+        .checked_add(
+            (mapping_count_u32 as u64)
+                .checked_mul(OBJECT_INDEX_ENTRY_SIZE as u64)
+                .ok_or(ExofsError::CorruptedStructure)?,
+        )
+        .and_then(|v| {
+            v.checked_add(
+                (free_count_u32 as u64)
+                    .checked_mul(OBJECT_INDEX_FREE_ENTRY_SIZE as u64)?,
+            )
+        })
+        .ok_or(ExofsError::CorruptedStructure)?;
+    if expected_len != payload_len_u64 {
+        return Err(ExofsError::CorruptedStructure);
+    }
+    let payload_len = usize::try_from(payload_len_u64).map_err(|_| ExofsError::CorruptedStructure)?;
+    if payload_len > buf.len() {
+        return Err(ExofsError::CorruptedStructure);
+    }
+
+    let expected_checksum = compute_v2_checksum(buf, payload_len);
+    if !ct_eq_32(&buf[40..72], &expected_checksum) {
+        return Err(ExofsError::ChecksumMismatch);
+    }
+
+    let mapping_count = mapping_count_u32 as usize;
+    let free_count = free_count_u32 as usize;
+    let mut mappings = Vec::new();
+    mappings
+        .try_reserve(mapping_count)
+        .map_err(|_| ExofsError::NoMemory)?;
+    let mut off = OBJECT_INDEX_HEADER_SIZE_V2;
+    let mut i = 0usize;
+    while i < mapping_count {
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&buf[off..off + 32]);
+        off = off.saturating_add(32);
+        let mapping = PersistedBlobMapping {
+            base_lba: read_u64(buf, off)?,
+            allocated_blocks: read_u64(buf, off + 8)?,
+            size_bytes: read_u64(buf, off + 16)?,
+            block_size: read_u32(buf, off + 24)?,
+        };
+        off = off.saturating_add(32);
+        mappings.push((BlobId(id), mapping));
+        i = i.wrapping_add(1);
+    }
+
+    let mut free_extents = Vec::new();
+    free_extents
+        .try_reserve(free_count)
+        .map_err(|_| ExofsError::NoMemory)?;
+    let mut j = 0usize;
+    while j < free_count {
+        free_extents.push(FreeExtent {
+            base_lba: read_u64(buf, off)?,
+            blocks: read_u64(buf, off + 8)?,
+        });
+        off = off.saturating_add(OBJECT_INDEX_FREE_ENTRY_SIZE);
+        j = j.wrapping_add(1);
+    }
+
+    Ok(Some(ParsedCatalog {
+        mappings,
+        free_extents,
+        next_lba,
+        generation,
+        raw_len: payload_len_u64,
+    }))
+}
+
+fn deserialize_catalog(buf: &[u8]) -> ExofsResult<Option<ParsedCatalog>> {
     if buf.len() < OBJECT_INDEX_HEADER_SIZE {
         return Ok(None);
     }
@@ -751,15 +1015,28 @@ fn deserialize_catalog(
         return Err(ExofsError::IncompatibleVersion);
     }
     let next_lba = read_u64(buf, 8)?;
-    let mapping_count = read_u32(buf, 16)? as usize;
-    let free_count = read_u32(buf, 20)? as usize;
-    let needed = OBJECT_INDEX_HEADER_SIZE
-        .saturating_add(mapping_count.saturating_mul(OBJECT_INDEX_ENTRY_SIZE))
-        .saturating_add(free_count.saturating_mul(OBJECT_INDEX_FREE_ENTRY_SIZE));
+    let mapping_count_u32 = read_u32(buf, 16)?;
+    let free_count_u32 = read_u32(buf, 20)?;
+    let needed_u64 = (OBJECT_INDEX_HEADER_SIZE as u64)
+        .checked_add(
+            (mapping_count_u32 as u64)
+                .checked_mul(OBJECT_INDEX_ENTRY_SIZE as u64)
+                .ok_or(ExofsError::CorruptedStructure)?,
+        )
+        .and_then(|v| {
+            v.checked_add(
+                (free_count_u32 as u64)
+                    .checked_mul(OBJECT_INDEX_FREE_ENTRY_SIZE as u64)?,
+            )
+        })
+        .ok_or(ExofsError::CorruptedStructure)?;
+    let needed = usize::try_from(needed_u64).map_err(|_| ExofsError::CorruptedStructure)?;
     if needed > buf.len() {
         return Err(ExofsError::CorruptedStructure);
     }
 
+    let mapping_count = mapping_count_u32 as usize;
+    let free_count = free_count_u32 as usize;
     let mut mappings = Vec::new();
     mappings
         .try_reserve(mapping_count)
@@ -795,7 +1072,93 @@ fn deserialize_catalog(
         j = j.wrapping_add(1);
     }
 
-    Ok(Some((mappings, free_extents, next_lba)))
+    Ok(Some(ParsedCatalog {
+        mappings,
+        free_extents,
+        next_lba,
+        generation: 0,
+        raw_len: needed_u64,
+    }))
+}
+
+fn classify_copy(buf: &[u8], allow_v1: bool) -> ExofsResult<CopyStatus> {
+    if buf.iter().all(|&b| b == 0) {
+        return Ok(CopyStatus::AllZero);
+    }
+    if buf.len() < 6 {
+        return Ok(CopyStatus::Damaged(ExofsError::CorruptedStructure));
+    }
+    let magic = read_u32(buf, 0)?;
+    if magic != OBJECT_INDEX_MAGIC {
+        return Ok(CopyStatus::Damaged(ExofsError::InvalidMagic));
+    }
+    let version = read_u16(buf, 4)?;
+    if version == OBJECT_INDEX_VERSION_V2 {
+        match deserialize_catalog_v2(buf) {
+            Ok(Some(parsed)) => Ok(CopyStatus::ValidV2(parsed)),
+            Ok(None) => Ok(CopyStatus::AllZero),
+            Err(ExofsError::NoMemory) => Err(ExofsError::NoMemory),
+            Err(e) => Ok(CopyStatus::Damaged(e)),
+        }
+    } else if version == OBJECT_INDEX_VERSION && allow_v1 {
+        match deserialize_catalog(buf) {
+            Ok(Some(parsed)) => Ok(CopyStatus::ValidV1(parsed)),
+            Ok(None) => Ok(CopyStatus::AllZero),
+            Err(ExofsError::NoMemory) => Err(ExofsError::NoMemory),
+            Err(e) => Ok(CopyStatus::Damaged(e)),
+        }
+    } else {
+        Ok(CopyStatus::UnknownVersion)
+    }
+}
+
+fn validate_catalog_entries_against_zones(
+    parsed: &ParsedCatalog,
+    copy_layout: CatalogCopyLayout,
+) -> ExofsResult<()> {
+    let mut i = 0usize;
+    while i < parsed.mappings.len() {
+        let m = parsed.mappings[i].1;
+        if m.base_lba.checked_add(m.allocated_blocks).is_none() {
+            return Err(ExofsError::CorruptedStructure);
+        }
+        if ranges_overlap(
+            m.base_lba,
+            m.allocated_blocks,
+            copy_layout.lba_a,
+            copy_layout.blocks_a,
+        ) || ranges_overlap(
+            m.base_lba,
+            m.allocated_blocks,
+            copy_layout.lba_b,
+            copy_layout.blocks_b,
+        ) {
+            return Err(ExofsError::CorruptedStructure);
+        }
+        i = i.wrapping_add(1);
+    }
+    let mut j = 0usize;
+    while j < parsed.free_extents.len() {
+        let ext = parsed.free_extents[j];
+        if ext.base_lba.checked_add(ext.blocks).is_none() {
+            return Err(ExofsError::CorruptedStructure);
+        }
+        if ranges_overlap(
+            ext.base_lba,
+            ext.blocks,
+            copy_layout.lba_a,
+            copy_layout.blocks_a,
+        ) || ranges_overlap(
+            ext.base_lba,
+            ext.blocks,
+            copy_layout.lba_b,
+            copy_layout.blocks_b,
+        ) {
+            return Err(ExofsError::CorruptedStructure);
+        }
+        j = j.wrapping_add(1);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -803,12 +1166,13 @@ pub(crate) fn maybe_yield_io() {
     crate::scheduler::core::switch::maybe_yield_kthread();
 }
 
-fn write_catalog_blocks(
+fn write_catalog_copy(
     device: &dyn crate::fs::exofs::recovery::boot_recovery::BlockDevice,
     buf: &[u8],
     block_size: usize,
+    start_lba: u64,
 ) -> ExofsResult<()> {
-    let mut lba = OBJECT_INDEX_LBA;
+    let mut lba = start_lba;
     let mut pos = 0usize;
     while pos < buf.len() {
         device.write_block(lba, &buf[pos..pos + block_size])?;
@@ -819,28 +1183,62 @@ fn write_catalog_blocks(
     Ok(())
 }
 
+fn read_catalog_copy(
+    device: &dyn crate::fs::exofs::recovery::boot_recovery::BlockDevice,
+    block_size: usize,
+    start_lba: u64,
+    blocks: u64,
+) -> ExofsResult<Vec<u8>> {
+    let blocks_usize = usize::try_from(blocks).map_err(|_| ExofsError::OffsetOverflow)?;
+    let total = block_size
+        .checked_mul(blocks_usize)
+        .ok_or(ExofsError::OffsetOverflow)?;
+    let mut buf = Vec::new();
+    buf.try_reserve(total).map_err(|_| ExofsError::NoMemory)?;
+    buf.resize(total, 0);
+    let mut lba = start_lba;
+    let mut pos = 0usize;
+    while pos < total {
+        device.read_block(lba, &mut buf[pos..pos + block_size])?;
+        lba = lba.saturating_add(1);
+        pos = pos.saturating_add(block_size);
+    }
+    Ok(buf)
+}
+
+fn flush_and_promote(
+    device: &dyn crate::fs::exofs::recovery::boot_recovery::BlockDevice,
+    state: &mut CatalogState,
+) -> ExofsResult<()> {
+    if device.flush().is_err() {
+        state.written = None;
+        return Err(ExofsError::NvmeFlushFailed);
+    }
+    if let Some(w) = state.written.take() {
+        state.durable = Some(w);
+    }
+    Ok(())
+}
+
 pub fn persist_catalog_to_global_disk() -> ExofsResult<bool> {
     persist_catalog_to_global_disk_with_sync(true)
 }
 
-/// Persists the in-memory object catalog to the global disk.
+/// Persists the in-memory object catalog to the global disk using the v2
+/// alternating double-copy protocol under `PERSIST_LOCK`.
 ///
-/// When `pending_zero_ranges` is non-empty, runs a crash-safe 3-phase protocol
-/// under `PERSIST_LOCK`:
-/// 0. Initial flush of prior data writes (so relocated data blocks are durable).
-/// A. Write catalog containing zero-pending markers for all pending ranges, flush.
-/// B. Zero-fill the reserved-zone blocks covered by the snapshot, flush.
-/// C. Re-snapshot without the markers for ranges zeroed in Phase B (while
-///    preserving markers for any other pending ranges), write the updated
-///    catalog, flush, and only after that final flush succeeds call
-///    `clear_pending_zero_ranges` for the processed ranges. If Phase C fails,
-///    the ranges remain pending so the reserved zones stay marked occupied and
-///    the next persistence retries.
-///
-/// Known pre-existing limitation (out of scope): `reserve_for_write` publishes a
-/// relocated blob's new LBA range before its data blocks are written. If another
-/// thread persists the catalog during that window and a power loss follows, the
-/// file being rewritten can be lost.
+/// Protocol overview:
+/// - Normal persistence: reserve generation, take snapshot, flush (promoting any
+///   previously written copy to durable and making data writes durable), write
+///   the non-durable copy, and flush if `sync`.
+/// - First persistence on a legacy v1 or virgin disk (`copy_a_outdated`): verify
+///   copy size (including that any legacy v1 catalog on a small volume fits in
+///   the first 64 blocks), flush, write Copy B (if not already durable) and flush,
+///   then write Copy A with the next generation and flush.
+/// - Reserved-zone zero-fill (`pending_zero_ranges` non-empty): runs the 3-phase
+///   protocol (Phase A writes catalog with zero-pending markers, Phase B zeroes
+///   reserved blocks and flushes, Phase C re-snapshots without those markers,
+///   flushes, writes the inactive copy, flushes, and clears the processed ranges).
 pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResult<bool> {
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
@@ -850,32 +1248,143 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
     {
         return Err(ExofsError::InvalidState);
     }
-    let _persist_guard = PERSIST_LOCK.lock();
+    let mut state = PERSIST_LOCK.lock();
     virtio_adapter::with_global_disk(|device| {
         let block_size_u32 = device.block_size();
         let block_size = block_size_u32 as usize;
         if block_size == 0 {
             return Err(ExofsError::InvalidSize);
         }
-        let (mappings, free_extents, next_lba, pending_zeros) =
-            OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[])?;
-        if pending_zeros.is_empty() {
-            let buf = serialize_catalog(&mappings, &free_extents, next_lba, block_size)?;
-            write_catalog_blocks(device, &buf, block_size)?;
-            if sync {
-                device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+        let disk_size = device.total_blocks().saturating_mul(block_size_u32 as u64);
+        let heap_end =
+            layout::heap_end_lba(disk_size, block_size_u32 as u64).ok_or(ExofsError::NoSpace)?;
+        let copy_layout = catalog_copy_params(heap_end).ok_or(ExofsError::NoSpace)?;
+        state.is_small_volume = copy_layout.is_small_volume;
+
+        let pending_zeros: Vec<(u64, u64)>;
+
+        if state.copy_a_outdated {
+            // Size check before any disk write: on a small volume, the legacy v1
+            // catalog as read from disk must fit in Copy A's 64 blocks so writing
+            // Copy B at LBA 128..192 cannot overwrite its tail.
+            if copy_layout.is_small_volume {
+                if let Some(v1_len) = state.v1_raw_len {
+                    let max_a_bytes = copy_layout
+                        .blocks_a
+                        .checked_mul(block_size_u32 as u64)
+                        .ok_or(ExofsError::OffsetOverflow)?;
+                    if v1_len > max_a_bytes {
+                        return Err(ExofsError::NoSpace);
+                    }
+                }
             }
-            return Ok(true);
+
+            let b_already_durable = matches!(state.durable, Some((CopyId::B, _)));
+
+            let (mappings, free_extents, next_lba, pz) =
+                OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[])?;
+            pending_zeros = pz;
+
+            if !b_already_durable {
+                let gen_b = state.reserve_gen()?;
+                let buf_b = serialize_catalog_v2(
+                    &mappings,
+                    &free_extents,
+                    next_lba,
+                    block_size,
+                    gen_b,
+                    copy_layout.blocks_b,
+                )?;
+                let gen_a = state.reserve_gen()?;
+                let buf_a = serialize_catalog_v2(
+                    &mappings,
+                    &free_extents,
+                    next_lba,
+                    block_size,
+                    gen_a,
+                    copy_layout.blocks_a,
+                )?;
+
+                flush_and_promote(device, &mut state)?;
+
+                if let Err(e) = write_catalog_copy(device, &buf_b, block_size, copy_layout.lba_b) {
+                    state.written = None;
+                    return Err(e);
+                }
+                state.written = Some((CopyId::B, gen_b));
+                flush_and_promote(device, &mut state)?;
+
+                if let Err(e) = write_catalog_copy(device, &buf_a, block_size, copy_layout.lba_a) {
+                    state.written = None;
+                    return Err(e);
+                }
+                state.written = Some((CopyId::A, gen_a));
+                flush_and_promote(device, &mut state)?;
+            } else {
+                let gen_a = state.reserve_gen()?;
+                let buf_a = serialize_catalog_v2(
+                    &mappings,
+                    &free_extents,
+                    next_lba,
+                    block_size,
+                    gen_a,
+                    copy_layout.blocks_a,
+                )?;
+
+                flush_and_promote(device, &mut state)?;
+
+                if let Err(e) = write_catalog_copy(device, &buf_a, block_size, copy_layout.lba_a) {
+                    state.written = None;
+                    return Err(e);
+                }
+                state.written = Some((CopyId::A, gen_a));
+                flush_and_promote(device, &mut state)?;
+            }
+
+            state.copy_a_outdated = false;
+            state.v1_raw_len = None;
+
+            if pending_zeros.is_empty() {
+                return Ok(true);
+            }
+        } else {
+            let gen = state.reserve_gen()?;
+            let (mappings, free_extents, next_lba, pz) =
+                OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &[])?;
+            pending_zeros = pz;
+
+            let buf = serialize_catalog_v2(
+                &mappings,
+                &free_extents,
+                next_lba,
+                block_size,
+                gen,
+                copy_layout.blocks_a,
+            )?;
+
+            // Mandatory initial flush: makes prior data writes durable and promotes
+            // any previously written copy so we never overwrite the sole durable copy.
+            flush_and_promote(device, &mut state)?;
+
+            let target = state.target_copy();
+            if let Err(e) =
+                write_catalog_copy(device, &buf, block_size, copy_layout.lba_for(target))
+            {
+                state.written = None;
+                return Err(e);
+            }
+            state.written = Some((target, gen));
+
+            if pending_zeros.is_empty() {
+                if sync {
+                    flush_and_promote(device, &mut state)?;
+                }
+                return Ok(true);
+            }
+
+            // Phase A flush for the 3-phase reserved-zone zero-fill protocol.
+            flush_and_promote(device, &mut state)?;
         }
-
-        // Step 0: Flush prior data writes so relocated data blocks are durable
-        // before Phase A commits the new catalog + zero-pending markers.
-        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
-
-        // Phase A: Persist the catalog with zero-pending markers, then flush.
-        let phase_a_buf = serialize_catalog(&mappings, &free_extents, next_lba, block_size)?;
-        write_catalog_blocks(device, &phase_a_buf, block_size)?;
-        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
 
         // Phase B: Zero-fill the reserved-zone blocks covered by this snapshot,
         // then flush.
@@ -899,19 +1408,33 @@ pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResul
             }
             idx = idx.wrapping_add(1);
         }
-        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+        flush_and_promote(device, &mut state)?;
 
-        // Phase C: Take a fresh snapshot excluding markers for the ranges zeroed
-        // in Phase B (while keeping markers for any ranges added concurrently),
-        // write the catalog, flush, and only then clear the processed ranges so
-        // reserved zones stay marked occupied until the marker-free catalog is
-        // durably on disk.
+        // Phase C: Reserve generation, take a fresh snapshot excluding markers for
+        // ranges zeroed in Phase B, flush (making any files published since Phase A
+        // durable), write the inactive copy, flush, and only then clear the ranges.
+        let gen_c = state.reserve_gen()?;
         let (phase_c_mappings, phase_c_free, phase_c_next, _) =
             OBJECT_STORE.snapshot_catalog_and_pending_zeros(block_size_u32, &pending_zeros)?;
-        let phase_c_buf =
-            serialize_catalog(&phase_c_mappings, &phase_c_free, phase_c_next, block_size)?;
-        write_catalog_blocks(device, &phase_c_buf, block_size)?;
-        device.flush().map_err(|_| ExofsError::NvmeFlushFailed)?;
+        let phase_c_buf = serialize_catalog_v2(
+            &phase_c_mappings,
+            &phase_c_free,
+            phase_c_next,
+            block_size,
+            gen_c,
+            copy_layout.blocks_a,
+        )?;
+        flush_and_promote(device, &mut state)?;
+
+        let target_c = state.target_copy();
+        if let Err(e) =
+            write_catalog_copy(device, &phase_c_buf, block_size, copy_layout.lba_for(target_c))
+        {
+            state.written = None;
+            return Err(e);
+        }
+        state.written = Some((target_c, gen_c));
+        flush_and_promote(device, &mut state)?;
         OBJECT_STORE.clear_pending_zero_ranges(&pending_zeros);
 
         Ok(true)
@@ -1043,36 +1566,225 @@ fn load_catalog_from_global_disk_inner() -> ExofsResult<bool> {
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
-    let loaded = virtio_adapter::with_global_disk(|device| {
-        let block_size = device.block_size() as usize;
+
+    let (loaded, new_state, emit_recovery_trace) = virtio_adapter::with_global_disk(|device| {
+        let block_size_u32 = device.block_size();
+        let block_size = block_size_u32 as usize;
         if block_size == 0 {
             return Err(ExofsError::InvalidSize);
         }
-        let total = block_size
-            .checked_mul(OBJECT_INDEX_BLOCKS as usize)
-            .ok_or(ExofsError::OffsetOverflow)?;
-        let mut buf = Vec::new();
-        buf.try_reserve(total).map_err(|_| ExofsError::NoMemory)?;
-        buf.resize(total, 0);
-        let mut lba = OBJECT_INDEX_LBA;
-        let mut pos = 0usize;
-        while pos < total {
-            device.read_block(lba, &mut buf[pos..pos + block_size])?;
-            lba = lba.saturating_add(1);
-            pos = pos.saturating_add(block_size);
+        let disk_size = device.total_blocks().saturating_mul(block_size_u32 as u64);
+        let heap_end = layout::heap_end_lba(disk_size, block_size_u32 as u64);
+        let Some(copy_layout) = heap_end.and_then(catalog_copy_params) else {
+            // Disk below MIN_DISK_SIZE with heap_end_lba <= 192: no space for Copy B.
+            // Allow virgin load (if blank) so any write cleanly fails with NoSpace.
+            return Ok((
+                None,
+                CatalogState {
+                    durable: None,
+                    written: None,
+                    next_gen: 1,
+                    is_small_volume: true,
+                    copy_a_outdated: true,
+                    v1_raw_len: None,
+                },
+                false,
+            ));
+        };
+
+        let buf_a = read_catalog_copy(device, block_size, copy_layout.lba_a, copy_layout.blocks_a)?;
+        let buf_b = read_catalog_copy(device, block_size, copy_layout.lba_b, copy_layout.blocks_b)?;
+
+        let status_b = classify_copy(&buf_b, false)?;
+
+        // On a small volume, a legacy v1 catalog may span beyond the first 64
+        // blocks into LBA 128..192. Only assemble the combined 128-block buffer
+        // when Copy B is neither a valid v2 copy nor an unknown version.
+        let mut status_a = classify_copy(&buf_a, true)?;
+        if copy_layout.is_small_volume
+            && matches!(status_a, CopyStatus::Damaged(ExofsError::CorruptedStructure))
+            && !matches!(status_b, CopyStatus::ValidV2(_) | CopyStatus::UnknownVersion)
+            && buf_a.len() >= 6
+            && read_u32(&buf_a, 0)? == OBJECT_INDEX_MAGIC
+            && read_u16(&buf_a, 4)? == OBJECT_INDEX_VERSION
+        {
+            let combined_len = buf_a
+                .len()
+                .checked_add(buf_b.len())
+                .ok_or(ExofsError::OffsetOverflow)?;
+            let mut combined = Vec::new();
+            combined
+                .try_reserve(combined_len)
+                .map_err(|_| ExofsError::NoMemory)?;
+            combined.extend_from_slice(&buf_a);
+            combined.extend_from_slice(&buf_b);
+            status_a = classify_copy(&combined, true)?;
         }
-        let heap_end = layout::heap_end_lba(
-            device.total_blocks().saturating_mul(device.block_size() as u64),
-            device.block_size() as u64,
-        );
-        Ok(deserialize_catalog(&buf)?.map(|(mappings, free_extents, next_lba)| {
-            (mappings, free_extents, next_lba, heap_end)
-        }))
+
+        if matches!(status_a, CopyStatus::UnknownVersion)
+            || matches!(status_b, CopyStatus::UnknownVersion)
+        {
+            return Err(ExofsError::IncompatibleVersion);
+        }
+
+        let (selected, state, recovery_trace) = match (status_a, status_b) {
+            (CopyStatus::ValidV2(a), CopyStatus::ValidV2(b)) => {
+                let (copy, chosen) = if b.generation > a.generation {
+                    (CopyId::B, b)
+                } else {
+                    (CopyId::A, a)
+                };
+                let next_gen = chosen
+                    .generation
+                    .checked_add(1)
+                    .ok_or(ExofsError::OffsetOverflow)?;
+                (
+                    Some(chosen),
+                    CatalogState {
+                        durable: Some((copy, next_gen - 1)),
+                        written: None,
+                        next_gen,
+                        is_small_volume: copy_layout.is_small_volume,
+                        copy_a_outdated: false,
+                        v1_raw_len: None,
+                    },
+                    false,
+                )
+            }
+            (CopyStatus::ValidV2(a), CopyStatus::AllZero | CopyStatus::Damaged(_)) => {
+                let next_gen = a
+                    .generation
+                    .checked_add(1)
+                    .ok_or(ExofsError::OffsetOverflow)?;
+                (
+                    Some(a),
+                    CatalogState {
+                        durable: Some((CopyId::A, next_gen - 1)),
+                        written: None,
+                        next_gen,
+                        is_small_volume: copy_layout.is_small_volume,
+                        copy_a_outdated: false,
+                        v1_raw_len: None,
+                    },
+                    true,
+                )
+            }
+            (CopyStatus::AllZero, CopyStatus::ValidV2(b)) => {
+                let next_gen = b
+                    .generation
+                    .checked_add(1)
+                    .ok_or(ExofsError::OffsetOverflow)?;
+                (
+                    Some(b),
+                    CatalogState {
+                        durable: Some((CopyId::B, next_gen - 1)),
+                        written: None,
+                        next_gen,
+                        is_small_volume: copy_layout.is_small_volume,
+                        copy_a_outdated: true,
+                        v1_raw_len: None,
+                    },
+                    false,
+                )
+            }
+            (CopyStatus::ValidV1(a), CopyStatus::ValidV2(b)) => {
+                let next_gen = b
+                    .generation
+                    .checked_add(1)
+                    .ok_or(ExofsError::OffsetOverflow)?;
+                let a_raw_len = a.raw_len;
+                (
+                    Some(b),
+                    CatalogState {
+                        durable: Some((CopyId::B, next_gen - 1)),
+                        written: None,
+                        next_gen,
+                        is_small_volume: copy_layout.is_small_volume,
+                        copy_a_outdated: true,
+                        v1_raw_len: Some(a_raw_len),
+                    },
+                    false,
+                )
+            }
+            (CopyStatus::Damaged(_), CopyStatus::ValidV2(b)) => {
+                let next_gen = b
+                    .generation
+                    .checked_add(1)
+                    .ok_or(ExofsError::OffsetOverflow)?;
+                (
+                    Some(b),
+                    CatalogState {
+                        durable: Some((CopyId::B, next_gen - 1)),
+                        written: None,
+                        next_gen,
+                        is_small_volume: copy_layout.is_small_volume,
+                        copy_a_outdated: false,
+                        v1_raw_len: None,
+                    },
+                    true,
+                )
+            }
+            (CopyStatus::ValidV1(a), CopyStatus::AllZero | CopyStatus::Damaged(_)) => {
+                let raw_len = a.raw_len;
+                (
+                    Some(a),
+                    CatalogState {
+                        durable: Some((CopyId::A, 0)),
+                        written: None,
+                        next_gen: 1,
+                        is_small_volume: copy_layout.is_small_volume,
+                        copy_a_outdated: true,
+                        v1_raw_len: Some(raw_len),
+                    },
+                    false,
+                )
+            }
+            (CopyStatus::AllZero, CopyStatus::AllZero | CopyStatus::Damaged(_)) => (
+                None,
+                CatalogState {
+                    durable: None,
+                    written: None,
+                    next_gen: 1,
+                    is_small_volume: copy_layout.is_small_volume,
+                    copy_a_outdated: true,
+                    v1_raw_len: None,
+                },
+                false,
+            ),
+            (CopyStatus::Damaged(err_a), CopyStatus::AllZero | CopyStatus::Damaged(_)) => {
+                return Err(err_a);
+            }
+            (CopyStatus::UnknownVersion, _)
+            | (_, CopyStatus::UnknownVersion)
+            | (_, CopyStatus::ValidV1(_)) => {
+                return Err(ExofsError::IncompatibleVersion);
+            }
+        };
+
+        if let Some(ref parsed) = selected {
+            validate_catalog_entries_against_zones(parsed, copy_layout)?;
+        }
+
+        Ok((
+            selected.map(|p| (p.mappings, p.free_extents, p.next_lba, heap_end)),
+            state,
+            recovery_trace,
+        ))
     })?;
-    if let Some((mappings, free_extents, next_lba, heap_end)) = loaded {
-        OBJECT_STORE.replace_catalog(mappings, free_extents, next_lba, heap_end)?;
+
+    {
+        let mut persist = PERSIST_LOCK.lock();
+        if let Some((mappings, free_extents, next_lba, heap_end)) = loaded {
+            OBJECT_STORE.replace_catalog(mappings, free_extents, next_lba, heap_end)?;
+        }
+        *persist = new_state;
+        CATALOG_LOADED.store(true, Ordering::Release);
     }
-    CATALOG_LOADED.store(true, Ordering::Release);
+
+    if emit_recovery_trace {
+        crate::fs::exofs::platform::boot_trace_pair(b'#', b'R');
+    }
+
     Ok(true)
 }
 
