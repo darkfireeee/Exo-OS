@@ -12,10 +12,11 @@ const HEAP_START_OFFSET: u64 = 1024 * 1024;
 const DATA_LBA_START: u64 = 2048;
 const RESERVED_LBA_END: u64 = 0x0301;
 const OBJECT_INDEX_LBA: u64 = 64;
+const OBJECT_INDEX_COPY_B_LBA: u64 = 192;
 const OBJECT_INDEX_BLOCKS: u64 = 128;
 const OBJECT_INDEX_MAGIC: u32 = 0x4558_4F49;
-const OBJECT_INDEX_VERSION: u16 = 1;
-const OBJECT_INDEX_HEADER_SIZE: usize = 32;
+const OBJECT_INDEX_VERSION_V2: u16 = 2;
+const OBJECT_INDEX_HEADER_SIZE_V2: usize = 72;
 const OBJECT_INDEX_ENTRY_SIZE: usize = 64;
 const EXOFS_MAGIC: u32 = 0x4558_4F46;
 const PATH_INDEX_MAGIC: u32 = 0x5049_4458;
@@ -549,32 +550,38 @@ fn write_zeroes(image: &mut File, mut len: u64) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn write_object_catalog(
-    image: &mut File,
+fn serialize_object_catalog_v2(
     mappings: &[Mapping],
-    image_size: u64,
-) -> Result<(), Box<dyn Error>> {
+    next_lba: u64,
+    generation: u64,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if generation == 0 {
+        return Err("catalog v2 generation must be non-zero".into());
+    }
     let total = (OBJECT_INDEX_BLOCKS * DEVICE_BLOCK_SIZE) as usize;
-    let used = OBJECT_INDEX_HEADER_SIZE + mappings.len() * OBJECT_INDEX_ENTRY_SIZE;
-    if used > total {
+    let entries_len = mappings
+        .len()
+        .checked_mul(OBJECT_INDEX_ENTRY_SIZE)
+        .ok_or("object catalog size overflow")?;
+    let payload_len = OBJECT_INDEX_HEADER_SIZE_V2
+        .checked_add(entries_len)
+        .ok_or("object catalog size overflow")?;
+    if payload_len > total {
         return Err("object catalog does not fit in reserved index area".into());
     }
+    let mapping_count = u32::try_from(mappings.len())
+        .map_err(|_| "object catalog mapping count exceeds u32")?;
 
     let mut buf = Vec::with_capacity(total);
-    let heap_end = heap_end_lba(image_size)?;
-    let next_lba = mappings
-        .iter()
-        .map(|mapping| mapping.base_lba + mapping.allocated_blocks)
-        .max()
-        .unwrap_or_else(|| data_lba_start(heap_end));
-
     push_u32(&mut buf, OBJECT_INDEX_MAGIC);
-    push_u16(&mut buf, OBJECT_INDEX_VERSION);
+    push_u16(&mut buf, OBJECT_INDEX_VERSION_V2);
     push_u16(&mut buf, 0);
-    push_u64(&mut buf, next_lba);
-    push_u32(&mut buf, mappings.len() as u32);
+    push_u64(&mut buf, generation);
+    push_u32(&mut buf, mapping_count);
     push_u32(&mut buf, 0);
-    push_u64(&mut buf, 0);
+    push_u64(&mut buf, next_lba);
+    push_u64(&mut buf, payload_len as u64);
+    buf.extend_from_slice(&[0u8; 32]);
 
     for mapping in mappings {
         buf.extend_from_slice(&mapping.blob_id);
@@ -584,10 +591,38 @@ fn write_object_catalog(
         push_u32(&mut buf, DEVICE_BLOCK_SIZE as u32);
         push_u32(&mut buf, 0);
     }
-    buf.resize(total, 0);
+    debug_assert_eq!(buf.len(), payload_len);
 
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&buf[0..40]);
+    hasher.update(&buf[OBJECT_INDEX_HEADER_SIZE_V2..payload_len]);
+    buf[40..72].copy_from_slice(hasher.finalize().as_bytes());
+
+    buf.resize(total, 0);
+    Ok(buf)
+}
+
+fn write_object_catalog(
+    image: &mut File,
+    mappings: &[Mapping],
+    image_size: u64,
+) -> Result<(), Box<dyn Error>> {
+    let heap_end = heap_end_lba(image_size)?;
+    let next_lba = mappings
+        .iter()
+        .map(|mapping| mapping.base_lba + mapping.allocated_blocks)
+        .max()
+        .unwrap_or_else(|| data_lba_start(heap_end));
+
+    // Write Copy B (generation 1) then Copy A (generation 2) with full 128-block
+    // buffers so stale bytes on a non-zero backing image can never survive.
+    let copy_b = serialize_object_catalog_v2(mappings, next_lba, 1)?;
+    image.seek(SeekFrom::Start(OBJECT_INDEX_COPY_B_LBA * DEVICE_BLOCK_SIZE))?;
+    image.write_all(&copy_b)?;
+
+    let copy_a = serialize_object_catalog_v2(mappings, next_lba, 2)?;
     image.seek(SeekFrom::Start(OBJECT_INDEX_LBA * DEVICE_BLOCK_SIZE))?;
-    image.write_all(&buf)?;
+    image.write_all(&copy_a)?;
     Ok(())
 }
 
@@ -775,5 +810,111 @@ mod tests {
             err.to_string().contains("rootfs image is too small for"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn test_mkroot_catalog_v2_reference_bytes() {
+        use std::io::Read;
+
+        let mappings = [
+            Mapping {
+                blob_id: [0x11; 32],
+                base_lba: 2048,
+                allocated_blocks: 1,
+                size_bytes: 123,
+            },
+            Mapping {
+                blob_id: [0x22; 32],
+                base_lba: 2049,
+                allocated_blocks: 2,
+                size_bytes: 5000,
+            },
+            Mapping {
+                blob_id: [0x33; 32],
+                base_lba: 2051,
+                allocated_blocks: 3,
+                size_bytes: 12288,
+            },
+        ];
+        let next_lba = 2054u64;
+        let generation = 7u64;
+        let payload_len = OBJECT_INDEX_HEADER_SIZE_V2 + 3 * OBJECT_INDEX_ENTRY_SIZE;
+        assert_eq!(payload_len, 264);
+
+        let buf = serialize_object_catalog_v2(&mappings, next_lba, generation)
+            .expect("serialize_object_catalog_v2 failed");
+
+        // Header fields (offsets 0..40) must match the kernel v2 layout byte-for-byte.
+        let mut expected_header_prefix = [0u8; 40];
+        expected_header_prefix[0..4].copy_from_slice(&0x4558_4F49u32.to_le_bytes());
+        expected_header_prefix[4..6].copy_from_slice(&2u16.to_le_bytes());
+        expected_header_prefix[6..8].copy_from_slice(&0u16.to_le_bytes());
+        expected_header_prefix[8..16].copy_from_slice(&generation.to_le_bytes());
+        expected_header_prefix[16..20].copy_from_slice(&3u32.to_le_bytes());
+        expected_header_prefix[20..24].copy_from_slice(&0u32.to_le_bytes());
+        expected_header_prefix[24..32].copy_from_slice(&next_lba.to_le_bytes());
+        expected_header_prefix[32..40].copy_from_slice(&(payload_len as u64).to_le_bytes());
+        assert_eq!(&buf[0..40], &expected_header_prefix);
+
+        // Verify BLAKE3 checksum covers [0..40) || [72..payload_len) and matches
+        // the exact reference vector mirrored in kernel `test_v2_reference_bytes`.
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&buf[0..40]);
+        hasher.update(&buf[72..payload_len]);
+        const EXPECTED_CHECKSUM: [u8; 32] = [
+            0xdd, 0xdb, 0x9f, 0xf6, 0x43, 0x92, 0x2c, 0x34, 0x7a, 0xe1, 0x06, 0x11, 0xea, 0x3b,
+            0xb8, 0xec, 0x85, 0xc2, 0x87, 0x19, 0xae, 0x15, 0xc9, 0x6c, 0x02, 0xc0, 0xca, 0x73,
+            0x48, 0x2a, 0xa8, 0x6e,
+        ];
+        let expected_checksum = *hasher.finalize().as_bytes();
+        assert_eq!(expected_checksum, EXPECTED_CHECKSUM);
+        assert_eq!(&buf[40..72], &EXPECTED_CHECKSUM);
+
+        // Verify entry bytes at offsets 72..264.
+        for (idx, m) in mappings.iter().enumerate() {
+            let off = 72 + idx * 64;
+            assert_eq!(&buf[off..off + 32], &m.blob_id);
+            assert_eq!(&buf[off + 32..off + 40], &m.base_lba.to_le_bytes());
+            assert_eq!(&buf[off + 40..off + 48], &m.allocated_blocks.to_le_bytes());
+            assert_eq!(&buf[off + 48..off + 56], &m.size_bytes.to_le_bytes());
+            assert_eq!(&buf[off + 56..off + 60], &4096u32.to_le_bytes());
+            assert_eq!(&buf[off + 60..off + 64], &0u32.to_le_bytes());
+        }
+        assert!(buf[payload_len..].iter().all(|&b| b == 0));
+
+        // Verify write_object_catalog writes both copies (Copy B gen 1, Copy A gen 2)
+        // even onto non-zero pre-filled backing storage.
+        let image_size = 16 * 1024 * 1024u64;
+        let (guard, mut image) = TempImageFile::create("v2_ref", image_size);
+        let garbage = vec![0xA5u8; (OBJECT_INDEX_BLOCKS * DEVICE_BLOCK_SIZE) as usize];
+        image
+            .seek(SeekFrom::Start(OBJECT_INDEX_LBA * DEVICE_BLOCK_SIZE))
+            .unwrap();
+        image.write_all(&garbage).unwrap();
+        image
+            .seek(SeekFrom::Start(OBJECT_INDEX_COPY_B_LBA * DEVICE_BLOCK_SIZE))
+            .unwrap();
+        image.write_all(&garbage).unwrap();
+
+        write_object_catalog(&mut image, &mappings, image_size)
+            .expect("write_object_catalog failed");
+        drop(image);
+
+        let mut reader = File::open(&guard.path).expect("reopen temp image for read");
+        let mut read_b = vec![0u8; (OBJECT_INDEX_BLOCKS * DEVICE_BLOCK_SIZE) as usize];
+        reader
+            .seek(SeekFrom::Start(OBJECT_INDEX_COPY_B_LBA * DEVICE_BLOCK_SIZE))
+            .unwrap();
+        reader.read_exact(&mut read_b).unwrap();
+        let expected_b = serialize_object_catalog_v2(&mappings, next_lba, 1).unwrap();
+        assert_eq!(read_b, expected_b);
+
+        let mut read_a = vec![0u8; (OBJECT_INDEX_BLOCKS * DEVICE_BLOCK_SIZE) as usize];
+        reader
+            .seek(SeekFrom::Start(OBJECT_INDEX_LBA * DEVICE_BLOCK_SIZE))
+            .unwrap();
+        reader.read_exact(&mut read_a).unwrap();
+        let expected_a = serialize_object_catalog_v2(&mappings, next_lba, 2).unwrap();
+        assert_eq!(read_a, expected_a);
     }
 }
