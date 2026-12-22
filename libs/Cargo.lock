@@ -541,6 +541,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-spin"
+version = "0.2.0"
+dependencies = [
+ "spin",
+]
+
+[[package]]
 name = "exo-srv-rt"
 version = "0.2.0"
 dependencies = [
