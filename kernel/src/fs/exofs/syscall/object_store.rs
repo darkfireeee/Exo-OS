@@ -951,6 +951,76 @@ impl ObjectStore {
         CATALOG_LOADED.store(false, Ordering::Release);
         CATALOG_LOAD_FAILED.store(false, Ordering::Release);
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_accounting_snapshot(&self) -> StoreAccountingSnapshot {
+        let inner = self.inner.lock();
+        StoreAccountingSnapshot {
+            mappings: inner.map.iter().map(|(&k, &v)| (k, v)).collect(),
+            free_extents: inner
+                .free_extents
+                .iter()
+                .map(|e| (e.base_lba, e.blocks))
+                .collect(),
+            deferred_free: inner
+                .deferred_free
+                .iter()
+                .map(|d| (d.extent.base_lba, d.extent.blocks, d.release_gen))
+                .collect(),
+            active_writes: inner
+                .active_writes
+                .iter()
+                .map(|w| {
+                    (
+                        w.id,
+                        w.blob_id,
+                        w.extent.base_lba,
+                        w.extent.blocks,
+                        w.in_place,
+                        w.cancelled,
+                    )
+                })
+                .collect(),
+            next_lba: inner.next_lba,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StoreAccountingSnapshot {
+    pub mappings: Vec<(BlobId, PersistedBlobMapping)>,
+    pub free_extents: Vec<(u64, u64)>,
+    pub deferred_free: Vec<(u64, u64, Option<u64>)>,
+    pub active_writes: Vec<(u64, BlobId, u64, u64, bool, bool)>,
+    pub next_lba: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn test_serialize_catalog_v2(
+    mappings: &[(BlobId, PersistedBlobMapping)],
+    free_extents: &[(u64, u64)],
+    next_lba: u64,
+    block_size: usize,
+    generation: u64,
+    max_blocks: u64,
+) -> ExofsResult<Vec<u8>> {
+    let free: Vec<FreeExtent> = free_extents
+        .iter()
+        .map(|&(base_lba, blocks)| FreeExtent { base_lba, blocks })
+        .collect();
+    serialize_catalog_v2(mappings, &free, next_lba, block_size, generation, max_blocks)
+}
+
+#[cfg(test)]
+pub(crate) fn test_catalog_state() -> (Option<(bool, u64)>, Option<(bool, u64)>, u64, bool) {
+    let s = PERSIST_LOCK.lock();
+    let is_a = |c: CopyId| matches!(c, CopyId::A);
+    (
+        s.durable.map(|(c, g)| (is_a(c), g)),
+        s.written.map(|(c, g)| (is_a(c), g)),
+        s.next_gen,
+        s.copy_a_outdated,
+    )
 }
 
 fn ranges_overlap(a_start: u64, a_count: u64, b_start: u64, b_count: u64) -> bool {
