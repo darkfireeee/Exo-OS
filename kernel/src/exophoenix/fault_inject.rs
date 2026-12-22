@@ -860,18 +860,493 @@ fn trigger_edu_rogue_dma_to_kernel_a() -> Option<crate::memory::dma::iommu::inte
     None
 }
 
+/// Helper to map a physical MMIO page into a dedicated fixmap slot (remapping cleanly if needed).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn map_fixmap_mmio_page(fixmap_slot: usize, phys_addr: u64) -> Option<u64> {
+    use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
+    use crate::memory::core::{fixmap_slot_addr, Frame, PageFlags, PhysAddr};
+    use crate::memory::virt::address_space::kernel::KERNEL_AS;
+    use crate::memory::virt::address_space::tlb;
+
+    let fix_virt = fixmap_slot_addr(fixmap_slot);
+    let page_phys = phys_addr & !0xFFF;
+    let mmio_flags = PageFlags::PRESENT
+        | PageFlags::WRITABLE
+        | PageFlags::NO_EXECUTE
+        | PageFlags::NO_CACHE
+        | PageFlags::GLOBAL;
+
+    let needs_remap = match KERNEL_AS.translate(fix_virt) {
+        Some(existing) if existing.as_u64() == page_phys => false,
+        Some(_) => {
+            // SAFETY: replacing stale fixmap MMIO mapping in CPL0 before invalidating TLB.
+            let _ = unsafe { KERNEL_AS.unmap(fix_virt) };
+            // SAFETY: flushing single fixmap VA after unmap.
+            unsafe {
+                tlb::flush_single(fix_virt);
+            }
+            true
+        }
+        None => true,
+    };
+
+    if needs_remap {
+        let frame = Frame::containing(PhysAddr::new(page_phys));
+        // SAFETY: mapping hardware PCI MMIO page into reserved CPL0 fixmap slot.
+        if unsafe { KERNEL_AS.map(fix_virt, frame, mmio_flags, &KERNEL_FAULT_ALLOC) }.is_err() {
+            return None;
+        }
+        // SAFETY: flushing single fixmap VA after mapping new MMIO page.
+        unsafe {
+            tlb::flush_single(fix_virt);
+        }
+    }
+
+    Some(fix_virt.as_u64() + (phys_addr & 0xFFF))
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn decode_pci_mem_bar(bus: u8, dev: u8, func: u8, bar_idx: u8) -> Option<u64> {
+    use crate::exophoenix::stage0::hardware_scan::pci_read_dword;
+    if bar_idx >= 6 {
+        return None;
+    }
+    let off = 0x10u8 + bar_idx * 4;
+    let lo = pci_read_dword(bus, dev, func, off);
+    if lo == 0 || lo == u32::MAX || (lo & 0x1) != 0 {
+        return None;
+    }
+    let phys = if (lo & 0x6) == 0x4 {
+        if bar_idx + 1 >= 6 {
+            return None;
+        }
+        let hi = pci_read_dword(bus, dev, func, off + 4);
+        ((hi as u64) << 32) | ((lo & !0xFu32) as u64)
+    } else {
+        (lo & !0xFu32) as u64
+    };
+    (phys != 0).then_some(phys)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn poll_vtd_fault_matching(
+    expected_sid: u16,
+    expected_addr: u64,
+    timeout_ms: u64,
+) -> Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault> {
+    let deadline = tsc::read_tsc().wrapping_add(tsc::tsc_ms_to_cycles(timeout_ms).max(1));
+    let expected_page = expected_addr & !0xFFF;
+    while tsc::read_tsc().wrapping_sub(deadline) >= (u64::MAX / 2) {
+        if let Some(fault) = INTEL_VTD.poll_hardware_dmar_fault() {
+            if fault.source_id == expected_sid && fault.fault_addr == expected_page {
+                return Some(fault);
+            }
+        }
+        core::hint::spin_loop();
+    }
+    if let Some(fault) = INTEL_VTD.poll_hardware_dmar_fault() {
+        if fault.source_id == expected_sid && fault.fault_addr == expected_page {
+            return Some(fault);
+        }
+    }
+    None
+}
+
+/// Triggers a REAL adversarial PCI DMA fault originating from an enumerated NIC
+/// (`e1000` `0x8086:0x100E` or `virtio-net` modern `0x1AF4:0x1041`) while the NIC is
+/// strictly confined in Intel VT-d `TT_TRANSLATED` mode (`NIC_DOMAIN_ID`):
+/// 1. Verifies the NIC's hardware VT-d ContextEntry is `TT_TRANSLATED` (never passthrough).
+/// 2. Verifies NetGrant SLPT lifecycle (map -> walk -> revoke -> IOTLB flush -> NotMapped).
+/// 3. Maps a single authorized 4 KiB descriptor ring page into the NIC's SLPT (`ring_iova`),
+///    places an adversarial descriptor targeting Kernel A (`0x0010_0000`, NOT mapped in SLPT),
+///    and kicks the real NIC hardware so the ring fetch translates through SLPT while the
+///    unauthorized Kernel A access triggers a real hardware VT-d DMAR fault with `sid == nic_sid`.
+/// 4. Verifies 0 bytes of Kernel A changed, resets the NIC cleanly, unmaps & frees the ring.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn trigger_nic_rogue_dma_to_kernel_a() -> Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault>
+{
+    use core::fmt::Write;
+    use crate::exophoenix::stage0::hardware_scan::{pci_read_dword, pci_write_dword};
+    use crate::memory::core::{
+        phys_to_virt, AllocFlags, FIXMAP_NIC_MMIO, FIXMAP_NIC_MMIO_AUX, PAGE_SIZE,
+    };
+    use crate::memory::dma::core::mapping::IOVA_ALLOCATOR;
+    use crate::memory::dma::core::types::{DmaDirection, DmaMapFlags};
+    use crate::memory::dma::iommu::page_table::{iommu_walk_levels, IommuWalkResult};
+    use crate::memory::dma::iommu::IOMMU_DOMAINS;
+    use crate::memory::physical::allocator::buddy;
+
+    const TARGET_KERNEL_A_PHYS: u64 = 0x0010_0000;
+
+    if !INTEL_VTD.translation_enabled() {
+        return None;
+    }
+
+    // 1. Locate an enumerated NIC (prefer e1000 0x8086:0x100E, else VirtIO-Net modern 0x1AF4:0x1041).
+    let mut e1000_dev = None;
+    let mut virtio_dev = None;
+    for idx in 0..stage0::b_device_count() {
+        if let Some(dev) = stage0::b_device(idx) {
+            if dev.vendor_id == 0x8086 && dev.device_id == 0x100E {
+                e1000_dev = Some(dev);
+                break;
+            }
+            if dev.vendor_id == 0x1AF4 && dev.device_id == 0x1041 && virtio_dev.is_none() {
+                virtio_dev = Some(dev);
+            }
+        }
+    }
+    let dev = e1000_dev.or(virtio_dev)?;
+    let expected_sid: u16 =
+        ((dev.bus as u16) << 8) | ((dev.device as u16) << 3) | (dev.function as u16);
+
+    // 2. Confirm hardware ContextEntry is strictly TT_TRANSLATED (NEVER passthrough).
+    let nic_dom = crate::security::exoseal::ensure_nic_translated_domain_for_bdf(
+        dev.bus,
+        dev.device,
+        dev.function,
+    )?;
+    if !INTEL_VTD.is_device_translated(dev.bus, dev.device, dev.function) {
+        return None;
+    }
+    let slpt_root = IOMMU_DOMAINS
+        .with_domain(nic_dom, |d| d.page_table_phys())
+        .flatten()?;
+    let levels = INTEL_VTD.slpt_levels();
+
+    // 3. Verify NetGrant revocation lifecycle (map TX R-only -> walk -> revoke -> NotMapped).
+    let revoke_frame = buddy::alloc_page(AllocFlags::ZEROED).ok()?;
+    let revoke_phys = revoke_frame.start_address();
+    let revoke_iova = match IOVA_ALLOCATOR.map(
+        revoke_phys,
+        PAGE_SIZE,
+        DmaDirection::ToDevice,
+        DmaMapFlags::NONE,
+        nic_dom,
+    ) {
+        Ok(iova) => iova,
+        Err(_) => {
+            let _ = buddy::free_page(revoke_frame);
+            return None;
+        }
+    };
+    // SAFETY: `slpt_root` is the active NIC SLPT root in the kernel physmap.
+    let walked_before = unsafe { iommu_walk_levels(slpt_root, levels, revoke_iova) };
+    let revoke_ok = IOVA_ALLOCATOR.unmap(revoke_iova, nic_dom).is_ok();
+    // SAFETY: `slpt_root` is the active NIC SLPT root in the kernel physmap.
+    let walked_after = unsafe { iommu_walk_levels(slpt_root, levels, revoke_iova) };
+    let _ = buddy::free_page(revoke_frame);
+    if !revoke_ok
+        || !matches!(
+            walked_before,
+            IommuWalkResult::Leaf {
+                read: true,
+                write: false,
+                ..
+            }
+        )
+        || walked_after != IommuWalkResult::NotMapped
+    {
+        return None;
+    }
+
+    // 4. Allocate and SLPT-map a single authorized 4 KiB descriptor ring page for the NIC.
+    let ring_frame = buddy::alloc_page(AllocFlags::ZEROED).ok()?;
+    let ring_phys = ring_frame.start_address();
+    let ring_iova = match IOVA_ALLOCATOR.map(
+        ring_phys,
+        PAGE_SIZE,
+        DmaDirection::Bidirection,
+        DmaMapFlags::NONE,
+        nic_dom,
+    ) {
+        Ok(iova) => iova,
+        Err(_) => {
+            let _ = buddy::free_page(ring_frame);
+            return None;
+        }
+    };
+    let ring_virt = phys_to_virt(ring_phys).as_u64();
+
+    // Snapshot 64 bytes of Kernel A physical base before triggering NIC DMA.
+    let mut pre_snapshot = [0u8; 64];
+    for (i, slot) in pre_snapshot.iter_mut().enumerate() {
+        // SAFETY: Kernel A physical load base `0x0010_0000` is identity-mapped in Ring 0.
+        *slot = unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) };
+    }
+
+    // Enable PCI Memory Space (bit 1) + Bus Master (bit 2).
+    let cmd = pci_read_dword(dev.bus, dev.device, dev.function, 0x04);
+    pci_write_dword(dev.bus, dev.device, dev.function, 0x04, cmd | 0x0000_0006);
+
+    INTEL_VTD.clear_all_hardware_faults();
+
+    let trapped = if dev.vendor_id == 0x8086 && dev.device_id == 0x100E {
+        // ── Intel e1000 adversarial TX DMA to unauthorized Kernel A address ──
+        let bar0_phys = decode_pci_mem_bar(dev.bus, dev.device, dev.function, 0);
+        let mmio = bar0_phys.and_then(|p| map_fixmap_mmio_page(FIXMAP_NIC_MMIO, p));
+        if let Some(mmio_base) = mmio {
+            #[repr(C)]
+            struct E1000TxDesc {
+                addr: u64,
+                length: u16,
+                cso: u8,
+                cmd: u8,
+                status: u8,
+                css: u8,
+                special: u16,
+            }
+            let desc = E1000TxDesc {
+                addr: TARGET_KERNEL_A_PHYS,
+                length: 64,
+                cso: 0,
+                cmd: 0x09, // EOP | RS
+                status: 0,
+                css: 0,
+                special: 0,
+            };
+            // SAFETY: `ring_virt` is a zeroed, buddy-allocated 4 KiB page in kernel physmap.
+            unsafe {
+                core::ptr::write_volatile(ring_virt as *mut E1000TxDesc, desc);
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+
+            // Program e1000 TX ring at SLPT-translated `ring_iova` and kick TDT = 1.
+            // SAFETY: `mmio_base` maps e1000 BAR0 in `FIXMAP_NIC_MMIO` (Ring 0 qualification).
+            unsafe {
+                core::ptr::write_volatile((mmio_base + 0x00D8) as *mut u32, 0xFFFF_FFFF); // IMC
+                core::ptr::write_volatile((mmio_base + 0x3800) as *mut u32, ring_iova.as_u64() as u32); // TDBAL
+                core::ptr::write_volatile((mmio_base + 0x3804) as *mut u32, (ring_iova.as_u64() >> 32) as u32); // TDBAH
+                core::ptr::write_volatile((mmio_base + 0x3808) as *mut u32, 128); // TDLEN
+                core::ptr::write_volatile((mmio_base + 0x3810) as *mut u32, 0); // TDH
+                core::ptr::write_volatile((mmio_base + 0x3818) as *mut u32, 0); // TDT
+                core::ptr::write_volatile(
+                    (mmio_base + 0x0400) as *mut u32,
+                    (1 << 1) | (1 << 3) | (0x0F << 4) | (0x40 << 12),
+                ); // TCTL: EN | PSP | CT | COLD
+                core::ptr::write_volatile((mmio_base + 0x3818) as *mut u32, 1); // TDT = 1 -> triggers DMA
+            }
+
+            let fault = poll_vtd_fault_matching(expected_sid, TARGET_KERNEL_A_PHYS, 500);
+
+            // Stop e1000 TX engine cleanly.
+            // SAFETY: `mmio_base` maps e1000 BAR0 in `FIXMAP_NIC_MMIO`.
+            unsafe {
+                core::ptr::write_volatile((mmio_base + 0x0400) as *mut u32, 0);
+                core::ptr::write_volatile((mmio_base + 0x3818) as *mut u32, 0);
+            }
+            fault
+        } else {
+            None
+        }
+    } else {
+        // ── VirtIO-Net Modern (0x1AF4:0x1041) adversarial TX DMA to Kernel A ──
+        let mut common_bar: Option<(u8, u32)> = None;
+        let mut notify_bar: Option<(u8, u32, u32)> = None;
+        let status_reg = pci_read_dword(dev.bus, dev.device, dev.function, 0x04) >> 16;
+        if (status_reg & (1 << 4)) != 0 {
+            let mut cap_ptr = (pci_read_dword(dev.bus, dev.device, dev.function, 0x34) & 0xFC) as u8;
+            let mut hops = 0u8;
+            while cap_ptr >= 0x40 && hops < 48 {
+                hops += 1;
+                let dw0 = pci_read_dword(dev.bus, dev.device, dev.function, cap_ptr);
+                let cap_id = (dw0 & 0xFF) as u8;
+                let next = ((dw0 >> 8) & 0xFC) as u8;
+                let cfg_type = ((dw0 >> 24) & 0xFF) as u8;
+                if cap_id == 0x09 {
+                    let dw1 = pci_read_dword(dev.bus, dev.device, dev.function, cap_ptr + 4);
+                    let bar = (dw1 & 0xFF) as u8;
+                    let off = pci_read_dword(dev.bus, dev.device, dev.function, cap_ptr + 8);
+                    if cfg_type == 1 {
+                        common_bar = Some((bar, off));
+                    } else if cfg_type == 2 {
+                        let mult = pci_read_dword(dev.bus, dev.device, dev.function, cap_ptr + 16);
+                        notify_bar = Some((bar, off, mult));
+                    }
+                }
+                if next == cap_ptr {
+                    break;
+                }
+                cap_ptr = next;
+            }
+        }
+
+        let common_phys = common_bar
+            .and_then(|(b, off)| decode_pci_mem_bar(dev.bus, dev.device, dev.function, b).map(|p| p + off as u64));
+        let notify_info = notify_bar.and_then(|(b, off, mult)| {
+            decode_pci_mem_bar(dev.bus, dev.device, dev.function, b).map(|p| (p + off as u64, mult))
+        });
+
+        if let (Some(c_phys), Some((n_phys, mult))) = (common_phys, notify_info) {
+            let common_va = map_fixmap_mmio_page(FIXMAP_NIC_MMIO, c_phys);
+            let notify_va = if (n_phys & !0xFFF) == (c_phys & !0xFFF) {
+                common_va.map(|va| (va & !0xFFF) + (n_phys & 0xFFF))
+            } else {
+                map_fixmap_mmio_page(FIXMAP_NIC_MMIO_AUX, n_phys)
+            };
+
+            if let (Some(cva), Some(nva)) = (common_va, notify_va) {
+                #[repr(C)]
+                struct VqDesc {
+                    addr: u64,
+                    len: u32,
+                    flags: u16,
+                    next: u16,
+                }
+                const QSIZE: u16 = 16;
+                const AVAIL_OFF: u64 = 256;
+                const USED_OFF: u64 = 512;
+
+                // Descriptor 0 attempts unauthorized DMA READ from Kernel A (`0x0010_0000`).
+                let d0 = VqDesc {
+                    addr: TARGET_KERNEL_A_PHYS,
+                    len: 64,
+                    flags: 0,
+                    next: 0,
+                };
+                // SAFETY: `ring_virt` is a freshly allocated, zeroed 4 KiB page in kernel physmap.
+                unsafe {
+                    core::ptr::write_volatile(ring_virt as *mut VqDesc, d0);
+                    core::ptr::write_volatile((ring_virt + AVAIL_OFF + 4) as *mut u16, 0); // avail.ring[0] = 0
+                    core::ptr::write_volatile((ring_virt + AVAIL_OFF + 2) as *mut u16, 1); // avail.idx = 1
+                }
+                core::sync::atomic::fence(Ordering::SeqCst);
+
+                // Reset and configure VirtIO-Net Modern with `VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM`.
+                // SAFETY: `cva` maps VirtIO-Net `COMMON_CFG` MMIO in `FIXMAP_NIC_MMIO`.
+                let kicked = unsafe {
+                    core::ptr::write_volatile((cva + 0x14) as *mut u8, 0); // status = 0 (reset)
+                    core::ptr::write_volatile((cva + 0x14) as *mut u8, 3); // ACK | DRIVER
+                    core::ptr::write_volatile((cva + 0x00) as *mut u32, 0);
+                    let _feat_lo = core::ptr::read_volatile((cva + 0x04) as *const u32);
+                    core::ptr::write_volatile((cva + 0x00) as *mut u32, 1);
+                    let feat_hi = core::ptr::read_volatile((cva + 0x04) as *const u32);
+                    let want_hi = feat_hi & ((1u32 << 0) | (1u32 << 1)); // VERSION_1 (bit 32) | ACCESS_PLATFORM (bit 33)
+                    core::ptr::write_volatile((cva + 0x08) as *mut u32, 0);
+                    core::ptr::write_volatile((cva + 0x0C) as *mut u32, 0);
+                    core::ptr::write_volatile((cva + 0x08) as *mut u32, 1);
+                    core::ptr::write_volatile((cva + 0x0C) as *mut u32, want_hi);
+                    core::ptr::write_volatile((cva + 0x14) as *mut u8, 11); // ACK | DRIVER | FEATURES_OK
+                    let status = core::ptr::read_volatile((cva + 0x14) as *const u8);
+                    if (status & 8) == 0 {
+                        false
+                    } else {
+                        // Select TX queue (1), program SLPT-translated `ring_iova`, enable, and notify.
+                        core::ptr::write_volatile((cva + 0x16) as *mut u16, 1); // queue_select = TX (1)
+                        let max_q = core::ptr::read_volatile((cva + 0x18) as *const u16);
+                        if max_q < QSIZE {
+                            false
+                        } else {
+                            core::ptr::write_volatile((cva + 0x18) as *mut u16, QSIZE);
+                            core::ptr::write_volatile((cva + 0x20) as *mut u64, ring_iova.as_u64());
+                            core::ptr::write_volatile((cva + 0x28) as *mut u64, ring_iova.as_u64() + AVAIL_OFF);
+                            core::ptr::write_volatile((cva + 0x30) as *mut u64, ring_iova.as_u64() + USED_OFF);
+                            let notify_off = core::ptr::read_volatile((cva + 0x1E) as *const u16) as u64;
+                            core::ptr::write_volatile((cva + 0x1C) as *mut u16, 1); // queue_enable
+                            core::ptr::write_volatile((cva + 0x14) as *mut u8, 15); // DRIVER_OK
+                            let kick_off = notify_off.saturating_mul(mult as u64);
+                            if (n_phys & 0xFFF).saturating_add(kick_off).saturating_add(2) <= PAGE_SIZE as u64 {
+                                core::ptr::write_volatile((nva + kick_off) as *mut u16, 1);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                };
+
+                let fault = if kicked {
+                    poll_vtd_fault_matching(expected_sid, TARGET_KERNEL_A_PHYS, 500)
+                } else {
+                    None
+                };
+
+                // Cleanly reset VirtIO-Net after the adversarial probe.
+                // SAFETY: `cva` maps VirtIO-Net `COMMON_CFG` MMIO.
+                unsafe {
+                    core::ptr::write_volatile((cva + 0x14) as *mut u8, 0);
+                }
+                fault
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // Unmap the test descriptor ring (SLPT clear + hardware IOTLB flush) before freeing frame.
+    let _ = IOVA_ALLOCATOR.unmap(ring_iova, nic_dom);
+    let _ = buddy::free_page(ring_frame);
+
+    // Verify 0 bytes of Kernel A physical base changed.
+    for (i, &orig) in pre_snapshot.iter().enumerate() {
+        // SAFETY: Kernel A physical load base `0x0010_0000` is identity-mapped in Ring 0.
+        let now = unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) };
+        if now != orig {
+            return None;
+        }
+    }
+
+    if let Some(fault) = trapped {
+        struct LineBuf {
+            buf: [u8; 192],
+            len: usize,
+        }
+        impl Write for LineBuf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let avail = self.buf.len().saturating_sub(self.len);
+                let n = s.len().min(avail);
+                self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mut line = LineBuf {
+            buf: [0u8; 192],
+            len: 0,
+        };
+        let _ = writeln!(
+            line,
+            "[ExoPhoenix] [VT-d] NIC_HW_DMAR_FAULT unit={} sid={:#06x} domain={} addr={:#x} reason={:#04x} write={}",
+            fault.unit_idx,
+            fault.source_id,
+            nic_dom.0,
+            fault.fault_addr,
+            fault.reason,
+            u8::from(!fault.is_read),
+        );
+        crate::arch::x86_64::terminal::debug_write(&line.buf[..line.len]);
+        return Some(fault);
+    }
+
+    None
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+fn trigger_nic_rogue_dma_to_kernel_a() -> Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault>
+{
+    None
+}
+
 /// `F7` (`CORR-14`, `DMA-0`, `DRV-27/40/54`, `FIX-104`):
 /// 1. Stress-pushes 64 events into the lock-free `IOMMU_FAULT_QUEUE` and drains with 0 dropped/orphan slots.
 /// 2. When Intel VT-d hardware (`GSTS.TES == 1`) and QEMU `edu` (`0x1234:0x11e8`) are present,
-///    commands a REAL PCI DMA WRITE to Kernel A (`0x0010_0000`), proves hardware VT-d blocks it
-///    and latches a real fault record in `FSTS`/`FRCD_REG`, then ingests that real hardware fault
-///    into `IOMMU_FAULT_QUEUE` -> `process_iommu_faults()` -> `SIGKILL` of `victim_pid` + P0 `ExoLedger`.
-/// 3. Executes real hardware `INTEL_VTD.flush_iotlb_domain()` and verifies Kernel A `.text` intact.
+///    commands a REAL PCI DMA WRITE to Kernel A (`0x0010_0000`) from `edu`, proving hardware VT-d
+///    blocks it and latches a real fault record in `FSTS`/`FRCD_REG`.
+/// 3. When a PCI NIC (`e1000` or `virtio-net` modern) is present under VT-d, verifies it is strictly
+///    in `TT_TRANSLATED` mode (never passthrough), validates NetGrant SLPT map+revoke+IOTLB flush,
+///    commands a REAL adversarial NIC DMA to Kernel A (`0x0010_0000`), and proves VT-d traps it
+///    with `source_id == nic_sid` while leaving Kernel A untouched.
+/// 4. Ingests the real hardware fault into `IOMMU_FAULT_QUEUE` -> `process_iommu_faults()` -> `SIGKILL`
+///    of `victim_pid` + P0 `ExoLedger`, executes `INTEL_VTD.flush_iotlb_domain()`, and verifies Kernel A intact.
 /// Returns bitmask:
 ///   bit 0 = queue+kill+RAM intact passed,
 ///   bit 1 = Intel VT-d hardware active (`VTD_UNITS > 0 && GSTS.TES == 1`),
 ///   bit 2 = PCI devices enumerated,
-///   bit 3 = real hardware VT-d DMAR fault trapped from PCI DMA (`FSTS`/`FRCD_REG`).
+///   bit 3 = real hardware VT-d DMAR fault trapped from `edu` PCI DMA (`FSTS`/`FRCD_REG`),
+///   bit 4 = real hardware VT-d DMAR fault trapped from translated NIC PCI DMA (`sid == nic_sid`),
+///   bit 5 = NIC hardware ContextEntry confirmed strictly `TT_TRANSLATED` (never passthrough).
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn phoenix_inject_dma_iommu_stress(victim_pid: u64) -> i64 {
@@ -908,13 +1383,19 @@ pub extern "C" fn phoenix_inject_dma_iommu_stress(victim_pid: u64) -> i64 {
         return EIO;
     }
 
-    // 3. Attempt REAL hardware PCI DMA write (`edu` -> Kernel A `0x0010_0000`) trapped by Intel VT-d.
+    // 3. Pause background timer fault harvesting so synchronous hardware fault oracles do not race.
     let vtd_hw = INTEL_VTD.is_initialized()
         && INTEL_VTD.unit_count() > 0
         && INTEL_VTD.translation_enabled();
-    let hw_fault = trigger_edu_rogue_dma_to_kernel_a();
+    INTEL_VTD.set_manual_fault_capture(true);
+    let edu_hw_fault = trigger_edu_rogue_dma_to_kernel_a();
+    let nic_hw_fault = trigger_nic_rogue_dma_to_kernel_a();
+    let nic_translated = crate::security::exoseal::nic_hardware_translated();
+    INTEL_VTD.set_manual_fault_capture(false);
 
-    // 4. Bind IOMMU domain to victim_pid -> ingest real HW DMAR fault (or fallback if no `edu`) -> SIGKILL!
+    let hw_fault = nic_hw_fault.or(edu_hw_fault);
+
+    // 4. Bind IOMMU domain to victim_pid -> ingest real HW DMAR fault (or fallback if no HW) -> SIGKILL!
     if victim_pid > 1 {
         let vpid = victim_pid as u32;
         let Ok(dom) = ensure_domain_for_pid(vpid) else {
@@ -947,6 +1428,7 @@ pub extern "C" fn phoenix_inject_dma_iommu_stress(victim_pid: u64) -> i64 {
     // 5. Execute real hardware VT-d IOTLB invalidation + verify Kernel A `.text` integrity completely untouched.
     let blocked = stage0::blocked_domain_id();
     if vtd_hw {
+        // SAFETY: Ring 0 fault qualification; hardware IOTLB flush for blocked domain.
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked as u16, 0);
         }
@@ -965,8 +1447,14 @@ pub extern "C" fn phoenix_inject_dma_iommu_stress(victim_pid: u64) -> i64 {
     if stage0::b_device_count() > 0 {
         mask |= 1 << 2;
     }
-    if hw_fault.is_some() {
+    if edu_hw_fault.is_some() {
         mask |= 1 << 3;
+    }
+    if nic_hw_fault.is_some() {
+        mask |= 1 << 4;
+    }
+    if nic_translated {
+        mask |= 1 << 5;
     }
     let _ = idt::VEC_EXOPHOENIX_FREEZE;
     mask

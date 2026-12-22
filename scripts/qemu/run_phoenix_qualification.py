@@ -151,7 +151,7 @@ def main() -> int:
                 "-drive", f"if=none,file={ephemeral_disk},format=raw,id=exofs0,cache=writeback",
                 "-device", "virtio-blk-pci,drive=exofs0,disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16",
                 "-netdev", "user,id=exovirtio",
-                "-device", "virtio-net-pci-non-transitional,netdev=exovirtio,mac=02:45:58:4f:00:01",
+                "-device", "virtio-net-pci-non-transitional,netdev=exovirtio,mac=02:45:58:4f:00:01,iommu_platform=on",
                 "-cdrom", str(iso_path),
             ]
         else:
@@ -175,7 +175,7 @@ def main() -> int:
                 "-drive", f"if=none,file={ephemeral_disk},format=raw,id=exofs0,cache=writeback",
                 "-device", "virtio-blk-pci,drive=exofs0,disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16",
                 "-netdev", "user,id=exovirtio",
-                "-device", "virtio-net-pci-non-transitional,netdev=exovirtio,mac=02:45:58:4f:00:01",
+                "-device", "virtio-net-pci-non-transitional,netdev=exovirtio,mac=02:45:58:4f:00:01,iommu_platform=on",
                 "-cdrom", str(iso_path),
             ]
 
