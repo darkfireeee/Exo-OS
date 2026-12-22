@@ -1,23 +1,118 @@
-#![allow(dead_code)]
-
-//! Strate 1 `SurfaceGrant` / `DamageRect` scanout table for `fb_server` (S5B).
+//! Stratum 1 `SurfaceGrant` / `DamageRect` scanout table for `fb_server` (S5B).
 //!
 //! All Wayland wire protocol parsing, `/run/wayland-0` socket I/O, and client SHM pool
-//! validation live exclusively in Strate 2 (`servers/exo_compositor`). This module owns only:
-//! - Typed `SurfaceGrant` allocation & damage scanout (`DISPLAY_OP_CREATE_SURFACE`,
-//!   `DISPLAY_OP_DESTROY_SURFACE`, `DISPLAY_OP_COMMIT_DAMAGE`, `DISPLAY_OP_FLIP`).
-//! - Z-ordered compositing of committed surface grants + emergency terminal bounds.
-
-use core::cell::UnsafeCell;
+//! validation live exclusively in Stratum 2 (`servers/exo_compositor`). This module owns:
+//! - Bounded `SurfaceGrant` allocation, backing unmap cleanup, and damage scanout;
+//! - Z-ordered compositing of committed surface grants and emergency terminal bounds.
 
 use crate::desktop;
 use crate::framebuffer::Framebuffer;
+use crate::protocol::{
+    MAX_SURFACES_PER_CLIENT, MAX_SURFACE_BYTES, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH,
+};
 use exo_syscall_abi as syscall;
 
 pub const MAX_SHM_SURFACES: usize = 8;
+const PAGE_SIZE: u64 = 4096;
+
+/// Kernel memory abstraction for surface backing buffers (mockable in host unit tests).
+pub trait SurfaceOps {
+    fn mmap_local(&mut self, size_bytes: u64) -> Result<u64, i64>;
+    fn munmap_local(&mut self, addr: u64, size_bytes: u64) -> i64;
+    fn map_remote(&mut self, owner_pid: u32, size_bytes: u64) -> Result<u64, i64>;
+    fn munmap_remote(&mut self, owner_pid: u32, addr: u64, size_bytes: u64) -> i64;
+    fn copy_from_pid(&mut self, owner_pid: u32, remote_src: u64, local_dst: u64, len: u64) -> i64;
+    fn log(&mut self, msg: &[u8]);
+}
+
+/// Live bare-metal kernel syscall backend for `SurfaceTable`.
+pub struct KernelSurfaceOps;
+
+impl SurfaceOps for KernelSurfaceOps {
+    fn mmap_local(&mut self, size_bytes: u64) -> Result<u64, i64> {
+        // SAFETY: Anonymous private RW mapping (`PROT_READ | PROT_WRITE`, `MAP_PRIVATE | MAP_ANONYMOUS`).
+        let rc = unsafe {
+            syscall::syscall6(
+                syscall::SYS_MMAP,
+                0,
+                size_bytes,
+                3,
+                0x22,
+                u64::MAX,
+                0,
+            )
+        };
+        if rc > 0 {
+            Ok(rc as u64)
+        } else if rc < 0 {
+            Err(rc)
+        } else {
+            Err(syscall::ENOMEM)
+        }
+    }
+
+    fn munmap_local(&mut self, addr: u64, size_bytes: u64) -> i64 {
+        // SAFETY: `addr` and `size_bytes` came from a paired `SYS_MMAP` call in `alloc_surface_with`.
+        unsafe { syscall::syscall2(syscall::SYS_MUNMAP, addr, size_bytes) }
+    }
+
+    fn map_remote(&mut self, owner_pid: u32, size_bytes: u64) -> Result<u64, i64> {
+        // SAFETY: `fb_server` is kernel-authorized in `remote_memory::caller_can_manage_target_memory`
+        // to map anonymous RW surface grants into client PIDs.
+        let rc = unsafe {
+            syscall::syscall5(
+                syscall::SYS_EXO_MEM_MAP_PID,
+                owner_pid as u64,
+                0,
+                size_bytes,
+                3,
+                0x22,
+            )
+        };
+        if rc > 0 {
+            Ok(rc as u64)
+        } else if rc < 0 {
+            Err(rc)
+        } else {
+            Err(syscall::ENOMEM)
+        }
+    }
+
+    fn munmap_remote(&mut self, owner_pid: u32, addr: u64, size_bytes: u64) -> i64 {
+        // SAFETY: Releases a surface grant previously mapped into `owner_pid` via `SYS_EXO_MEM_MAP_PID`.
+        unsafe {
+            syscall::syscall3(
+                syscall::SYS_EXO_MEM_MUNMAP_PID,
+                owner_pid as u64,
+                addr,
+                size_bytes,
+            )
+        }
+    }
+
+    fn copy_from_pid(&mut self, owner_pid: u32, remote_src: u64, local_dst: u64, len: u64) -> i64 {
+        // SAFETY: Copies `len` bytes from `owner_pid`'s validated surface grant into a bounds-checked
+        // local surface or shadow destination buffer.
+        unsafe {
+            syscall::syscall6(
+                syscall::SYS_EXO_MEM_COPY_FROM_PID,
+                owner_pid as u64,
+                remote_src,
+                local_dst,
+                len,
+                0,
+                0,
+            )
+        }
+    }
+
+    fn log(&mut self, msg: &[u8]) {
+        syscall::boot_log(msg);
+    }
+}
 
 #[repr(u32)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShmPixelEncoding {
     Argb8888 = 0,
     Xrgb8888 = 1,
@@ -189,6 +284,51 @@ const fn init_bytes_32<const N: usize>(src: &[u8; N]) -> [u8; 32] {
     out
 }
 
+/// Validates surface dimensions and computes `(stride_bytes, page_aligned_size_bytes)`.
+pub fn validate_surface_dimensions(width: u32, height: u32) -> Result<(u32, u64), i64> {
+    if width == 0 || height == 0 || width > MAX_SURFACE_WIDTH || height > MAX_SURFACE_HEIGHT {
+        return Err(syscall::EINVAL);
+    }
+    let stride_bytes = width.checked_mul(4).ok_or(syscall::EINVAL)?;
+    let raw_bytes = (stride_bytes as u64)
+        .checked_mul(height as u64)
+        .ok_or(syscall::EINVAL)?;
+    let aligned_bytes = raw_bytes
+        .checked_add(PAGE_SIZE - 1)
+        .map(|v| v & !(PAGE_SIZE - 1))
+        .ok_or(syscall::EINVAL)?
+        .max(PAGE_SIZE);
+    if aligned_bytes > MAX_SURFACE_BYTES {
+        return Err(syscall::ENOMEM);
+    }
+    Ok((stride_bytes, aligned_bytes))
+}
+
+#[inline]
+pub fn is_console_service_class(sender_pid: u32, sender_class: u8) -> bool {
+    sender_pid == 1
+        || matches!(
+            sender_class,
+            syscall::SVC_INIT_SERVER
+                | syscall::SVC_TTY_SERVER
+                | syscall::SVC_FB_SERVER
+                | syscall::SVC_EXOSH
+                | syscall::SVC_EXO_COMPOSITOR
+        )
+}
+
+#[inline]
+fn unmap_surface_slot<O: SurfaceOps>(slot: &mut CompositorSurface, ops: &mut O) {
+    if slot.virt_addr != 0 && slot.buf_size_bytes != 0 {
+        let _local_rc = ops.munmap_local(slot.virt_addr, slot.buf_size_bytes);
+    }
+    if slot.shm_handle != 0 && slot.buf_size_bytes != 0 && slot.owner_pid > 1 {
+        // Tolerate `ESRCH` / `ENOENT` if the owning client already exited.
+        let _remote_rc = ops.munmap_remote(slot.owner_pid, slot.shm_handle, slot.buf_size_bytes);
+    }
+    *slot = CompositorSurface::empty();
+}
+
 pub struct SurfaceTable {
     pub surfaces: [CompositorSurface; MAX_SHM_SURFACES],
     pub last_pointer: PointerEventRecord,
@@ -234,7 +374,7 @@ impl SurfaceTable {
         }
     }
 
-    /// Returns true while Strate 2 `exo_compositor` owns a committed fullscreen root surface.
+    /// Returns `true` while Stratum 2 `exo_compositor` owns a committed fullscreen root surface.
     #[inline]
     pub fn has_active_root_compositor(&self) -> bool {
         let mut i = 1usize;
@@ -246,6 +386,31 @@ impl SurfaceTable {
             i += 1;
         }
         false
+    }
+
+    pub fn client_surface_count(&self, owner_pid: u32) -> usize {
+        let mut count = 0usize;
+        let mut i = 1usize;
+        while i < MAX_SHM_SURFACES {
+            let s = &self.surfaces[i];
+            if s.active && !s.is_root_compositor && s.owner_pid == owner_pid {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    pub fn total_allocated_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        let mut i = 1usize;
+        while i < MAX_SHM_SURFACES {
+            if self.surfaces[i].active {
+                total = total.saturating_add(self.surfaces[i].buf_size_bytes);
+            }
+            i += 1;
+        }
+        total
     }
 
     pub fn ensure_terminal_bounds(&mut self, fb: Framebuffer) {
@@ -361,16 +526,24 @@ impl SurfaceTable {
         self.surfaces[idx].height = new_h.clamp(180, max_h);
     }
 
-    pub fn alloc_root_surface(&mut self, owner_pid: u32, width: u32, height: u32) -> Option<usize> {
-        // Reclaim any stale root compositor surface from a previous Strate 2 respawn.
+    /// Allocates a fullscreen borderless root desktop surface, properly unmapping any
+    /// previous stale root surface from an earlier `exo_compositor` respawn.
+    pub fn alloc_root_surface_with<O: SurfaceOps>(
+        &mut self,
+        ops: &mut O,
+        owner_pid: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<usize, i64> {
+        let _dims = validate_surface_dimensions(width, height)?;
         let mut r = 1usize;
         while r < MAX_SHM_SURFACES {
             if self.surfaces[r].active && self.surfaces[r].is_root_compositor {
-                self.surfaces[r] = CompositorSurface::empty();
+                unmap_surface_slot(&mut self.surfaces[r], ops);
             }
             r += 1;
         }
-        let idx = self.alloc_surface(owner_pid, width, height)?;
+        let idx = self.alloc_surface_inner(ops, owner_pid, width, height, true)?;
         let s = &mut self.surfaces[idx];
         s.is_root_compositor = true;
         s.x = 0;
@@ -378,137 +551,240 @@ impl SurfaceTable {
         s.toplevel = false;
         s.title = init_bytes_32(b"Exo-OS Strata Desktop");
         s.title_len = 21;
-        syscall::boot_log(b"fb_server: root compositor surface granted\n");
-        Some(idx)
+        ops.log(b"fb_server: root compositor surface granted\n");
+        Ok(idx)
     }
 
-    pub fn alloc_surface(&mut self, owner_pid: u32, width: u32, height: u32) -> Option<usize> {
+    /// Allocates a dynamic client surface with strict dimension bounds and per-PID quota.
+    pub fn alloc_surface_with<O: SurfaceOps>(
+        &mut self,
+        ops: &mut O,
+        owner_pid: u32,
+        width: u32,
+        height: u32,
+        exempt_from_client_quota: bool,
+    ) -> Result<usize, i64> {
+        self.alloc_surface_inner(ops, owner_pid, width, height, exempt_from_client_quota)
+    }
+
+    fn alloc_surface_inner<O: SurfaceOps>(
+        &mut self,
+        ops: &mut O,
+        owner_pid: u32,
+        width: u32,
+        height: u32,
+        exempt_from_client_quota: bool,
+    ) -> Result<usize, i64> {
+        if owner_pid == 0 {
+            return Err(syscall::EACCES);
+        }
+        let (stride_bytes, size_bytes) = validate_surface_dimensions(width, height)?;
+        if !exempt_from_client_quota && self.client_surface_count(owner_pid) >= MAX_SURFACES_PER_CLIENT
+        {
+            return Err(syscall::ENOMEM);
+        }
+
+        let mut free_idx = None;
         let mut i = 1usize;
         while i < MAX_SHM_SURFACES {
             if !self.surfaces[i].active {
-                let id = self.next_surface_id;
-                self.next_surface_id = self.next_surface_id.wrapping_add(1).max(2);
-                let stride_bytes = width.saturating_mul(4);
-                let size_bytes = (stride_bytes as u64).saturating_mul(height as u64).max(4096);
-                let virt_rc = unsafe {
-                    syscall::syscall6(
-                        syscall::SYS_MMAP,
-                        0,
-                        size_bytes,
-                        3,
-                        0x22,
-                        u64::MAX,
-                        0,
-                    )
-                };
-                let virt_addr = if virt_rc > 0 { virt_rc as u64 } else { 0 };
-                if virt_addr == 0 {
-                    return None;
-                }
-                let mut client_handle = 0u64;
-                if owner_pid > 1 {
-                    let client_virt = unsafe {
-                        syscall::syscall5(
-                            syscall::SYS_EXO_MEM_MAP_PID,
-                            owner_pid as u64,
-                            0,
-                            size_bytes,
-                            3,
-                            0x22,
-                        )
-                    };
-                    if client_virt > 0 {
-                        client_handle = client_virt as u64;
-                    } else {
-                        let _ = unsafe {
-                            syscall::syscall2(syscall::SYS_MUNMAP, virt_addr, size_bytes)
-                        };
-                        return None;
-                    }
-                }
-                let mut s = CompositorSurface::empty();
-                s.active = true;
-                s.surface_id = id;
-                s.owner_pid = owner_pid;
-                s.shm_handle = client_handle;
-                s.virt_addr = virt_addr;
-                s.buf_size_bytes = size_bytes;
-                s.x = 120 + ((i as i32 - 1) * 32);
-                s.y = 76 + ((i as i32 - 1) * 28);
-                s.width = width;
-                s.height = height;
-                s.stride_bytes = stride_bytes;
-                s.format = ShmPixelEncoding::Argb8888 as u32;
-                s.z_order = self.bump_z();
-                s.damaged = true;
-                s.damage = syscall::DamageRect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                };
-                s.title[..10].copy_from_slice(b"ExoSurface");
-                s.title_len = 10;
-                self.surfaces[i] = s;
-                return Some(i);
+                free_idx = Some(i);
+                break;
             }
             i += 1;
         }
-        None
+        let Some(slot_idx) = free_idx else {
+            return Err(syscall::ENOMEM);
+        };
+
+        let virt_addr = ops.mmap_local(size_bytes)?;
+        let mut client_handle = 0u64;
+        if owner_pid > 1 {
+            match ops.map_remote(owner_pid, size_bytes) {
+                Ok(addr) => client_handle = addr,
+                Err(err) => {
+                    let _ = ops.munmap_local(virt_addr, size_bytes);
+                    return Err(err);
+                }
+            }
+        }
+
+        let id = self.next_surface_id;
+        self.next_surface_id = self.next_surface_id.wrapping_add(1).max(2);
+
+        let mut s = CompositorSurface::empty();
+        s.active = true;
+        s.surface_id = id;
+        s.owner_pid = owner_pid;
+        s.shm_handle = client_handle;
+        s.virt_addr = virt_addr;
+        s.buf_size_bytes = size_bytes;
+        s.x = 120 + ((slot_idx as i32 - 1) * 32);
+        s.y = 76 + ((slot_idx as i32 - 1) * 28);
+        s.width = width;
+        s.height = height;
+        s.stride_bytes = stride_bytes;
+        s.format = ShmPixelEncoding::Argb8888 as u32;
+        s.z_order = self.bump_z();
+        s.damaged = true;
+        s.damage = syscall::DamageRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        s.title[..10].copy_from_slice(b"ExoSurface");
+        s.title_len = 10;
+        self.surfaces[slot_idx] = s;
+        Ok(slot_idx)
     }
 
-    pub fn destroy_surface(&mut self, surface_id: u32, sender_pid: u32) -> bool {
+    /// Destroys a dynamic surface (`surface_id > 1`) and unmaps its local and remote memory.
+    pub fn destroy_surface_with<O: SurfaceOps>(
+        &mut self,
+        ops: &mut O,
+        surface_id: u32,
+        sender_pid: u32,
+        sender_class: u8,
+    ) -> Result<(), i64> {
+        if surface_id <= 1 {
+            return Err(syscall::EINVAL);
+        }
+        if sender_pid == 0 {
+            return Err(syscall::EACCES);
+        }
+        let is_supervisor = sender_pid == 1 || sender_class == syscall::SVC_EXO_SHIELD;
         let mut i = 1usize;
         while i < MAX_SHM_SURFACES {
             if self.surfaces[i].active && self.surfaces[i].surface_id == surface_id {
-                if sender_pid != 0 && sender_pid != 1 && self.surfaces[i].owner_pid != sender_pid {
-                    return false;
+                if !is_supervisor && self.surfaces[i].owner_pid != sender_pid {
+                    return Err(syscall::EPERM);
                 }
                 let was_focused = self.surfaces[i].focused;
-                self.surfaces[i] = CompositorSurface::empty();
+                unmap_surface_slot(&mut self.surfaces[i], ops);
                 if was_focused {
                     self.focus_surface(0);
                 }
-                return true;
+                return Ok(());
             }
             i += 1;
         }
-        false
+        Err(syscall::ENOENT)
     }
 
-    pub fn commit_surface_damage(
+    /// Internal UI close helper (local click on window close button; never exposed via IPC).
+    pub fn destroy_surface_internal_with<O: SurfaceOps>(&mut self, ops: &mut O, surface_id: u32) {
+        if surface_id <= 1 {
+            return;
+        }
+        let mut i = 1usize;
+        while i < MAX_SHM_SURFACES {
+            if self.surfaces[i].active && self.surfaces[i].surface_id == surface_id {
+                let was_focused = self.surfaces[i].focused;
+                unmap_surface_slot(&mut self.surfaces[i], ops);
+                if was_focused {
+                    self.focus_surface(0);
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn commit_surface_damage_with<O: SurfaceOps>(
         &mut self,
+        ops: &mut O,
         surface_id: u32,
         sender_pid: u32,
+        sender_class: u8,
         rect: syscall::DamageRect,
         fb: Framebuffer,
     ) -> Result<(u32, u32), i64> {
+        if sender_pid == 0 {
+            return Err(syscall::EACCES);
+        }
+        let is_supervisor = sender_pid == 1 || sender_class == syscall::SVC_EXO_SHIELD;
         let mut i = 0usize;
         while i < MAX_SHM_SURFACES {
             if self.surfaces[i].active && self.surfaces[i].surface_id == surface_id {
-                // FIX-12: Protect both client surfaces AND surface_id=1 (owner_pid == 0)
-                // against unauthorized third-party damage commits.
-                let authorized = if self.surfaces[i].owner_pid == 0 {
-                    sender_pid == 0
-                        || syscall::peer_is_any_service(
-                            sender_pid,
-                            &[
-                                syscall::SVC_INIT_SERVER,
-                                syscall::SVC_TTY_SERVER,
-                                syscall::SVC_FB_SERVER,
-                                syscall::SVC_EXO_COMPOSITOR,
-                                syscall::SVC_EXOSH,
-                            ],
-                        )
+                let authorized = if self.surfaces[i].is_terminal || self.surfaces[i].owner_pid == 0 {
+                    is_console_service_class(sender_pid, sender_class)
                 } else {
-                    sender_pid == 0
-                        || sender_pid == 1
-                        || self.surfaces[i].owner_pid == sender_pid
+                    is_supervisor || self.surfaces[i].owner_pid == sender_pid
                 };
                 if !authorized {
                     return Err(syscall::EACCES);
                 }
-                let first_commit = !self.surfaces[i].committed && !self.surfaces[i].is_terminal;
+
+                let is_root = self.surfaces[i].is_root_compositor;
+                let s_width = self.surfaces[i].width;
+                let s_height = self.surfaces[i].height;
+                let s_stride = self.surfaces[i].stride_bytes;
+                let s_buf_size = self.surfaces[i].buf_size_bytes;
+                let s_buf_off = self.surfaces[i].buffer_offset;
+                let s_shm = self.surfaces[i].shm_handle;
+                let s_virt = self.surfaces[i].virt_addr;
+                let s_owner = self.surfaces[i].owner_pid;
+                let s_terminal = self.surfaces[i].is_terminal;
+
+                let dmg_x = rect.x.min(s_width);
+                let dmg_y = rect.y.min(s_height);
+                let dmg_w = if rect.width == 0 {
+                    s_width.saturating_sub(dmg_x)
+                } else {
+                    rect.width.min(s_width.saturating_sub(dmg_x))
+                };
+                let dmg_h = if rect.height == 0 {
+                    s_height.saturating_sub(dmg_y)
+                } else {
+                    rect.height.min(s_height.saturating_sub(dmg_y))
+                };
+
+                let base_off = (s_buf_off as u64)
+                    .checked_add((dmg_y as u64).saturating_mul(s_stride as u64))
+                    .ok_or(syscall::EINVAL)?;
+                let band_bytes = (dmg_h as u64)
+                    .checked_mul(s_stride as u64)
+                    .ok_or(syscall::EINVAL)?;
+                let band_end = base_off.checked_add(band_bytes).ok_or(syscall::EINVAL)?;
+
+                let direct_shadow_copy = is_root
+                    && fb.is_present()
+                    && fb.shadow_addr != 0
+                    && fb.bytes_per_pixel() == 4
+                    && fb.format != 1
+                    && fb.stride_pixels == s_width
+                    && dmg_x == 0
+                    && dmg_w == s_width
+                    && s_buf_off == 0
+                    && dmg_y.saturating_add(dmg_h) <= fb.height
+                    && band_end <= fb.size_bytes;
+
+                if !s_terminal && s_shm != 0 && s_virt != 0 && s_owner > 1 && dmg_h > 0 {
+                    if band_end > s_buf_size {
+                        return Err(syscall::EINVAL);
+                    }
+                    let remote_src = s_shm.checked_add(base_off).ok_or(syscall::EINVAL)?;
+                    let local_dst = if direct_shadow_copy {
+                        fb.shadow_addr.checked_add(base_off).ok_or(syscall::EINVAL)?
+                    } else {
+                        s_virt.checked_add(base_off).ok_or(syscall::EINVAL)?
+                    };
+                    let copy_rc = ops.copy_from_pid(s_owner, remote_src, local_dst, band_bytes);
+                    if copy_rc == syscall::ENOENT || copy_rc == syscall::ESRCH {
+                        let was_focused = self.surfaces[i].focused;
+                        unmap_surface_slot(&mut self.surfaces[i], ops);
+                        if was_focused {
+                            self.focus_surface(0);
+                        }
+                        return Err(syscall::ENOENT);
+                    }
+                    if copy_rc < 0 {
+                        return Err(copy_rc);
+                    }
+                }
+
+                let first_commit = !self.surfaces[i].committed && !s_terminal;
                 self.surfaces[i].damaged = true;
                 self.surfaces[i].committed = true;
                 self.surfaces[i].damage = rect;
@@ -516,64 +792,14 @@ impl SurfaceTable {
                     self.focus_surface(i);
                 }
 
-                let s = &self.surfaces[i];
-                let is_root = s.is_root_compositor;
-                let dmg_x = rect.x.min(s.width);
-                let dmg_y = rect.y.min(s.height);
-                let dmg_w = if rect.width == 0 {
-                    s.width.saturating_sub(dmg_x)
-                } else {
-                    rect.width.min(s.width.saturating_sub(dmg_x))
-                };
-                let dmg_h = if rect.height == 0 {
-                    s.height.saturating_sub(dmg_y)
-                } else {
-                    rect.height.min(s.height.saturating_sub(dmg_y))
-                };
-                let direct_shadow_copy = is_root
-                    && fb.is_present()
-                    && fb.shadow_addr != 0
-                    && fb.bytes_per_pixel() == 4
-                    && fb.format != 1
-                    && fb.stride_pixels == s.width
-                    && dmg_x == 0
-                    && dmg_w == s.width
-                    && s.buffer_offset == 0;
-                if !s.is_terminal && s.shm_handle != 0 && s.virt_addr != 0 && s.owner_pid > 1 && dmg_h > 0 {
-                    let stride = s.stride_bytes as u64;
-                    let base_off = (s.buffer_offset as u64)
-                        .saturating_add((dmg_y as u64).saturating_mul(stride));
-                    let band_bytes = (dmg_h as u64).saturating_mul(stride);
-                    if base_off.saturating_add(band_bytes) <= s.buf_size_bytes {
-                        let remote_src = s.shm_handle.saturating_add(base_off);
-                        let local_dst = if direct_shadow_copy {
-                            fb.shadow_addr.saturating_add(base_off)
-                        } else {
-                            s.virt_addr.saturating_add(base_off)
-                        };
-                        let copy_rc = unsafe {
-                            syscall::syscall6(
-                                syscall::SYS_EXO_MEM_COPY_FROM_PID,
-                                s.owner_pid as u64,
-                                remote_src,
-                                local_dst,
-                                band_bytes,
-                                0,
-                                0,
-                            )
-                        };
-                        if copy_rc == syscall::ENOENT || copy_rc == syscall::ESRCH {
-                            self.surfaces[i] = CompositorSurface::empty();
-                            return Err(syscall::ENOENT);
-                        }
-                    }
-                }
-
                 if is_root {
                     if !direct_shadow_copy {
                         self.blit_root_compositor_rect(i, fb, dmg_x, dmg_y, dmg_w, dmg_h);
                     }
-                    return Ok((dmg_y.min(fb.height), dmg_y.saturating_add(dmg_h).min(fb.height)));
+                    return Ok((
+                        dmg_y.min(fb.height),
+                        dmg_y.saturating_add(dmg_h).min(fb.height),
+                    ));
                 }
 
                 self.composite_surface(i, fb);
@@ -588,7 +814,7 @@ impl SurfaceTable {
         Err(syscall::ENOENT)
     }
 
-    /// Ultra-fast borderless scanout of the Strate 2 root desktop compositor surface (`0xAARRGGBB`).
+    /// Ultra-fast borderless scanout of the Stratum 2 root desktop compositor surface (`0xAARRGGBB`).
     fn blit_root_compositor_rect(
         &self,
         s_idx: usize,
@@ -624,7 +850,8 @@ impl SurfaceTable {
 
         let mut row = y0;
         while row < y1 {
-            let src_off = (row as u64).saturating_mul(src_stride as u64)
+            let src_off = (row as u64)
+                .saturating_mul(src_stride as u64)
                 .saturating_add((x0 as u64).saturating_mul(4));
             if src_off.saturating_add((copy_px as u64).saturating_mul(4)) > s.buf_size_bytes {
                 break;
@@ -635,6 +862,8 @@ impl SurfaceTable {
                 .saturating_add(x0.saturating_mul(bpp));
 
             if bpp == 4 && !is_bgr {
+                // SAFETY: `src_off + copy_px * 4 <= s.buf_size_bytes`, `fb.is_present()` guarantees
+                // destination row bounds, and surface buffer is disjoint from framebuffer/shadow.
                 unsafe {
                     core::ptr::copy_nonoverlapping(src_ptr, dst_row_addr as *mut u32, copy_px);
                 }
@@ -642,6 +871,7 @@ impl SurfaceTable {
                 let dst_ptr = dst_row_addr as *mut u32;
                 let mut col = 0usize;
                 while col < copy_px {
+                    // SAFETY: `col < copy_px`, validated against both `s.buf_size_bytes` and `fb.size_bytes`.
                     unsafe {
                         let p = core::ptr::read(src_ptr.add(col));
                         let r = (p >> 16) & 0xFF;
@@ -655,6 +885,7 @@ impl SurfaceTable {
                 let dst_ptr = dst_row_addr as *mut u8;
                 let mut col = 0usize;
                 while col < copy_px {
+                    // SAFETY: `col < copy_px`, validated against `s.buf_size_bytes` and 24-bit `fb.size_bytes`.
                     unsafe {
                         let p = core::ptr::read(src_ptr.add(col));
                         let r = ((p >> 16) & 0xFF) as u8;
@@ -679,12 +910,13 @@ impl SurfaceTable {
     }
 
     /// Lightweight compatibility handler for `exosh` boot registration over `DISPLAY_OP_WAYLAND_WIRE`.
-    /// Real Wayland wire parsing lives exclusively in Strate 2 (`servers/exo_compositor`).
-    pub fn acknowledge_terminal_wire(&mut self, sender_pid: u32, byte_len: usize) -> i64 {
+    ///
+    /// Keeps `surfaces[0].owner_pid == 0` permanently immutable so no caller can hijack
+    /// ownership of the protected system console surface (`surface_id = 1`).
+    pub fn acknowledge_terminal_wire(&mut self, byte_len: usize) -> i64 {
         if byte_len < 8 {
             return 0;
         }
-        self.surfaces[0].owner_pid = sender_pid;
         self.surfaces[0].committed = true;
         self.wire_messages_processed = self.wire_messages_processed.saturating_add(1);
         1
@@ -902,6 +1134,8 @@ impl SurfaceTable {
 
             let mut col = 0usize;
             while col < clip_w as usize {
+                // SAFETY: `row_end <= s.buf_size_bytes` and `col < clip_w` guarantee every
+                // pixel read stays strictly inside the surface's mapped local backing buffer.
                 let (r, g, b, a) = unsafe {
                     match encoding {
                         ShmPixelEncoding::Argb8888 => {
@@ -956,8 +1190,10 @@ impl SurfaceTable {
                     let dst_px = if a >= 255 {
                         0
                     } else if bpp == 4 {
+                        // SAFETY: `content_x + col < fb.width` and `dy < fb.height` inside validated `fb`.
                         unsafe { core::ptr::read((row_dst + col * 4) as *const u32) }
                     } else {
+                        // SAFETY: `content_x + col < fb.width` and `dy < fb.height` inside 24-bit `fb`.
                         unsafe {
                             let p = (row_dst + col * 3) as *const u8;
                             u32::from_le_bytes([
@@ -977,7 +1213,13 @@ impl SurfaceTable {
         }
     }
 
-    pub fn handle_pointer_press(&mut self, mx: u32, my: u32, fb: Framebuffer) -> UiAction {
+    pub fn handle_pointer_press_with<O: SurfaceOps>(
+        &mut self,
+        ops: &mut O,
+        mx: u32,
+        my: u32,
+        fb: Framebuffer,
+    ) -> UiAction {
         if !fb.is_present() {
             return UiAction::None;
         }
@@ -1118,7 +1360,7 @@ impl SurfaceTable {
                                     self.minimize_surface(0);
                                 } else {
                                     let s_id = self.surfaces[s_idx].surface_id;
-                                    self.destroy_surface(s_id, 0);
+                                    self.destroy_surface_internal_with(ops, s_id);
                                 }
                                 return UiAction::Redraw(0, fb.height);
                             }
@@ -1193,11 +1435,8 @@ impl SurfaceTable {
     }
 }
 
-struct SurfaceTableCell(UnsafeCell<SurfaceTable>);
-unsafe impl Sync for SurfaceTableCell {}
-
-static SURFACES: SurfaceTableCell = SurfaceTableCell(UnsafeCell::new(SurfaceTable::new()));
-
-pub fn surface_table_mut() -> &'static mut SurfaceTable {
-    unsafe { &mut *SURFACES.0.get() }
+impl Default for SurfaceTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }

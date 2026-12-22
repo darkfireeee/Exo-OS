@@ -1,6 +1,6 @@
-//! 16x22 crisp obsidian-and-crystal pointer sprite and interaction state for `fb_server`.
+//! 16x22 pointer sprite and interaction state for `fb_server`.
 
-use crate::desktop_mut;
+use crate::desktop::DesktopState;
 use crate::framebuffer::{notify_virtio_gpu_move_cursor, Framebuffer};
 
 pub const MOUSE_CURSOR_W: u32 = 16;
@@ -75,11 +75,11 @@ impl MouseState {
         }
     }
 
-    pub fn set_clipboard(&mut self, bytes: &[u8]) {
+    pub fn set_clipboard(&mut self, bytes: &[u8], desktop: &mut DesktopState) {
         let n = bytes.len().min(self.clipboard.len());
         self.clipboard[..n].copy_from_slice(&bytes[..n]);
         self.clipboard_len = n;
-        desktop_mut().set_clipboard_count(n);
+        desktop.set_clipboard_count(n);
     }
 
     #[inline]
@@ -91,13 +91,13 @@ impl MouseState {
         }
     }
 
-    /// Restore underlying cursor pixels into RAM shadow buffer ONLY (zero MMIO write -> zero flicker).
+    /// Restore underlying cursor pixels into RAM shadow buffer ONLY (zero MMIO write).
     pub fn restore_background_shadow_only(&mut self, fb: Framebuffer) {
         if !self.drawn || !fb.is_present() {
             return;
         }
-        let w = self.saved_w;
-        let h = self.saved_h;
+        let w = self.saved_w.min(fb.width.saturating_sub(self.saved_x));
+        let h = self.saved_h.min(fb.height.saturating_sub(self.saved_y));
         let bpp = fb.bytes_per_pixel() as usize;
         let target_base = fb.draw_target_base();
         let row_stride = (fb.stride_pixels as usize).saturating_mul(bpp);
@@ -106,10 +106,12 @@ impl MouseState {
             let row_offset = ((self.saved_y + cy) as usize).saturating_mul(row_stride);
             let mut cx = 0u32;
             while cx < w {
-                let pixel = self.saved_pixels[(cy * w + cx) as usize];
+                let pixel = self.saved_pixels[(cy * self.saved_w + cx) as usize];
                 let px_offset =
                     row_offset.saturating_add(((self.saved_x + cx) as usize).saturating_mul(bpp));
                 let addr = target_base.saturating_add(px_offset);
+                // SAFETY: `fb.is_present()` verified full framebuffer bounds and
+                // `(saved_x + cx, saved_y + cy)` is clamped strictly inside `[0..width) x [0..height)`.
                 unsafe {
                     match bpp {
                         4 => core::ptr::write(addr as *mut u32, pixel),
@@ -184,6 +186,8 @@ impl MouseState {
                     let px_offset =
                         row_offset.saturating_add(((x + cx) as usize).saturating_mul(bpp));
                     let addr = target_base.saturating_add(px_offset);
+                    // SAFETY: `fb.is_present()` verified full framebuffer bounds and
+                    // `(x + cx, y + cy)` is clamped strictly inside `[0..width) x [0..height)`.
                     unsafe {
                         match bpp {
                             4 => core::ptr::write(addr as *mut u32, p),
@@ -239,5 +243,11 @@ impl MouseState {
         self.x = nx;
         self.y = ny;
         self.draw_cursor(fb);
+    }
+}
+
+impl Default for MouseState {
+    fn default() -> Self {
+        Self::new()
     }
 }

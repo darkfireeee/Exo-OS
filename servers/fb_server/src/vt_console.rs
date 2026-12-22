@@ -1,12 +1,9 @@
-//! Strate 1 emergency/boot ANSI VT100 terminal console renderer for `fb_server`.
+//! Stratum 1 emergency/boot ANSI VT100 terminal console renderer for `fb_server`.
 
-use core::cell::UnsafeCell;
-
-use crate::desktop::{self, DOCK_BAR_H, HEADER_TOTAL_H, TERM_LEFT_X, WIN_TITLE_H};
-use crate::desktop_mut;
+use crate::desktop::{self, DesktopState, DOCK_BAR_H, HEADER_TOTAL_H, TERM_LEFT_X, WIN_TITLE_H};
 use crate::framebuffer::{notify_virtio_gpu_flush, Framebuffer};
 use crate::shared_font::{glyph_for, FONT_GLYPH_HEIGHT, FONT_GLYPH_WIDTH};
-use crate::surface_table::surface_table_mut;
+use crate::surface_table::SurfaceTable;
 
 pub const CHAR_W: u32 = FONT_GLYPH_WIDTH as u32;
 pub const CHAR_H: u32 = FONT_GLYPH_HEIGHT as u32;
@@ -141,12 +138,12 @@ impl Console {
         }
     }
 
-    pub fn update_geometry_from_surfaces(&mut self) {
+    pub fn update_geometry_from_surfaces(&mut self, surfaces: &mut SurfaceTable) {
         if !self.fb.is_present() {
             return;
         }
-        surface_table_mut().ensure_terminal_bounds(self.fb);
-        let (wx, wy, ww, wh) = surface_table_mut().terminal_window_bounds(self.fb);
+        surfaces.ensure_terminal_bounds(self.fb);
+        let (wx, wy, ww, wh) = surfaces.terminal_window_bounds(self.fb);
         let left = wx.saturating_add(10);
         let right = wx.saturating_add(ww).saturating_sub(8);
         let top = wy.saturating_add(WIN_TITLE_H + 6);
@@ -267,12 +264,14 @@ impl Console {
         out_len
     }
 
-    pub fn redraw_cell_rows(&mut self, fb: Framebuffer, r0: u32, r1: u32) {
-        if !fb.is_present()
-            || surface_table_mut().surfaces[0].minimized
-            || self.rows == 0
-            || self.cols == 0
-        {
+    pub fn redraw_cell_rows(
+        &mut self,
+        fb: Framebuffer,
+        surfaces: &SurfaceTable,
+        r0: u32,
+        r1: u32,
+    ) {
+        if !fb.is_present() || surfaces.surfaces[0].minimized || self.rows == 0 || self.cols == 0 {
             return;
         }
         let max_r = self.rows - 1;
@@ -291,7 +290,7 @@ impl Console {
             r += 1;
         }
         if self.row >= start_r && self.row <= end_r {
-            self.draw_cursor(true);
+            self.draw_cursor(true, surfaces);
         }
         let y0 = self.win_top.saturating_add(start_r.saturating_mul(CHAR_H));
         let y1 = self.win_top.saturating_add((end_r + 1).saturating_mul(CHAR_H));
@@ -310,11 +309,16 @@ impl Console {
         }
     }
 
-    pub fn configure(&mut self, fb: Framebuffer) {
+    pub fn configure(
+        &mut self,
+        fb: Framebuffer,
+        surfaces: &mut SurfaceTable,
+        desktop_state: &DesktopState,
+    ) {
         self.fb = fb;
         self.sel_start = None;
         self.sel_end = None;
-        self.update_geometry_from_surfaces();
+        self.update_geometry_from_surfaces(surfaces);
         self.col = 0;
         self.row = 0;
         self.ansi_state = ANSI_GROUND;
@@ -323,25 +327,25 @@ impl Console {
         self.cursor_drawn = false;
         self.clear_cells();
         if self.fb.is_present() {
-            desktop::render_desktop_base_with_wayland(self.fb, surface_table_mut());
-            desktop_mut().render_active_overlay(self.fb);
-            if surface_table_mut().kickoff_open
+            desktop::render_desktop_base_with_wayland(self.fb, surfaces);
+            desktop_state.render_active_overlay(self.fb);
+            if surfaces.kickoff_open
                 && self.fb.height > DOCK_BAR_H + 260
                 && self.fb.width > 380
             {
                 desktop::render_kickoff_menu(
                     self.fb,
-                    surface_table_mut().selected_category,
-                    surface_table_mut().selected_app,
+                    surfaces.selected_category,
+                    surfaces.selected_app,
                 );
             }
-            desktop::render_bottom_panel_with_wayland(self.fb, surface_table_mut());
+            desktop::render_bottom_panel_with_wayland(self.fb, surfaces);
             self.mark_dirty_rows(0, self.fb.height);
             self.flush_damage();
         }
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self, surfaces: &mut SurfaceTable, desktop_state: &DesktopState) {
         self.col = 0;
         self.row = 0;
         self.cursor_drawn = false;
@@ -349,22 +353,22 @@ impl Console {
         self.sel_end = None;
         self.clear_cells();
         if self.fb.is_present() {
-            self.update_geometry_from_surfaces();
-            if !surface_table_mut().surfaces[0].minimized {
-                let (wx, wy, ww, wh) = surface_table_mut().terminal_window_bounds(self.fb);
+            self.update_geometry_from_surfaces(surfaces);
+            if !surfaces.surfaces[0].minimized {
+                let (wx, wy, ww, wh) = surfaces.terminal_window_bounds(self.fb);
                 let bg = self.fb.encode(self.bg.0, self.bg.1, self.bg.2);
                 let y0 = wy.saturating_add(WIN_TITLE_H);
                 let h = wh.saturating_sub(WIN_TITLE_H + 2);
                 self.fb.fill_rect_shadow(wx + 2, y0, ww.saturating_sub(4), h, bg);
-                desktop_mut().render_active_overlay(self.fb);
-                if surface_table_mut().kickoff_open
+                desktop_state.render_active_overlay(self.fb);
+                if surfaces.kickoff_open
                     && self.fb.height > DOCK_BAR_H + 260
                     && self.fb.width > 380
                 {
                     desktop::render_kickoff_menu(
                         self.fb,
-                        surface_table_mut().selected_category,
-                        surface_table_mut().selected_app,
+                        surfaces.selected_category,
+                        surfaces.selected_app,
                     );
                 }
                 self.mark_dirty_rows(y0, y0.saturating_add(h));
@@ -386,6 +390,9 @@ impl Console {
         let bg = self.fb.encode(bg_rgb[0], bg_rgb[1], bg_rgb[2]);
         let x = self.win_left.saturating_add(col.saturating_mul(CHAR_W));
         let y = self.win_top.saturating_add(row.saturating_mul(CHAR_H));
+        if x.saturating_add(CHAR_W) > self.fb.width {
+            return;
+        }
 
         if cell.ch == b' ' {
             self.fb.fill_rect_shadow(x, y, CHAR_W, CHAR_H, bg);
@@ -411,6 +418,8 @@ impl Console {
                         let c0 = if (bits & (0x80 >> gx)) != 0 { fg } else { bg };
                         let c1 = if (bits & (0x80 >> (gx + 1))) != 0 { fg } else { bg };
                         let pair = (c0 as u64) | ((c1 as u64) << 32);
+                        // SAFETY: `fb.is_present()` guarantees full buffer size, `x + CHAR_W <= fb.width`,
+                        // `row_y < fb.height`, and `gx + 1 < FONT_GLYPH_WIDTH`.
                         unsafe {
                             core::ptr::write((row_addr + gx * 4) as *mut u64, pair);
                         }
@@ -422,6 +431,8 @@ impl Console {
                         let color = if (bits & (0x80 >> gx)) != 0 { fg } else { bg };
                         let bytes = color.to_le_bytes();
                         let addr = row_addr + gx * 3;
+                        // SAFETY: `fb.is_present()` guarantees full buffer size, `x + CHAR_W <= fb.width`,
+                        // `row_y < fb.height`, and `bpp == 3`.
                         unsafe {
                             core::ptr::write(addr as *mut u8, bytes[0]);
                             core::ptr::write((addr + 1) as *mut u8, bytes[1]);
@@ -435,12 +446,12 @@ impl Console {
         }
     }
 
-    pub fn redraw_all(&mut self, fb: Framebuffer) {
-        if !fb.is_present() || surface_table_mut().surfaces[0].minimized {
+    pub fn redraw_all(&mut self, fb: Framebuffer, surfaces: &mut SurfaceTable) {
+        if !fb.is_present() || surfaces.surfaces[0].minimized {
             return;
         }
         self.fb = fb;
-        self.update_geometry_from_surfaces();
+        self.update_geometry_from_surfaces(surfaces);
         let def_bg = [TERM_DEFAULT_BG.0, TERM_DEFAULT_BG.1, TERM_DEFAULT_BG.2];
         let mut r = 0u32;
         while r < self.rows {
@@ -454,14 +465,11 @@ impl Console {
             }
             r += 1;
         }
-        self.draw_cursor(true);
+        self.draw_cursor(true, surfaces);
     }
 
-    pub fn draw_cursor(&mut self, visible: bool) {
-        if !self.fb.is_present()
-            || !self.cursor_visible
-            || surface_table_mut().surfaces[0].minimized
-        {
+    pub fn draw_cursor(&mut self, visible: bool, surfaces: &SurfaceTable) {
+        if !self.fb.is_present() || !self.cursor_visible || surfaces.surfaces[0].minimized {
             self.cursor_drawn = false;
             return;
         }
@@ -486,14 +494,14 @@ impl Console {
         self.cursor_drawn = visible;
     }
 
-    pub fn scroll_lines(&mut self, lines: u32) {
+    pub fn scroll_lines(&mut self, lines: u32, surfaces: &SurfaceTable) {
         if !self.fb.is_present() {
             return;
         }
         self.sel_start = None;
         self.sel_end = None;
         if self.cursor_drawn {
-            self.draw_cursor(false);
+            self.draw_cursor(false, surfaces);
         }
         let shift = (lines.max(1) as usize).min(self.rows as usize);
         let rows_n = self.rows as usize;
@@ -516,29 +524,32 @@ impl Console {
             r += 1;
         }
 
-        if !surface_table_mut().surfaces[0].minimized {
+        if !surfaces.surfaces[0].minimized {
             let bg = self.fb.encode(self.bg.0, self.bg.1, self.bg.2);
             let dy = lines.max(1).saturating_mul(CHAR_H);
-            let (wx, _, ww, _) = surface_table_mut().terminal_window_bounds(self.fb);
+            let (wx, _, ww, _) = surfaces.terminal_window_bounds(self.fb);
             let x_left = wx.saturating_add(2);
             let x_right = wx.saturating_add(ww).saturating_sub(2);
             let y0 = self.win_top;
-            let y1 = y0.saturating_add(self.rows.saturating_mul(CHAR_H)).min(self.win_bottom);
-            self.fb.scroll_up_pixels_shadow(x_left, x_right, y0, y1, dy, bg);
+            let y1 = y0
+                .saturating_add(self.rows.saturating_mul(CHAR_H))
+                .min(self.win_bottom);
+            self.fb
+                .scroll_up_pixels_shadow(x_left, x_right, y0, y1, dy, bg);
             self.mark_dirty_rows(y0, y1);
         }
     }
 
-    fn newline(&mut self) {
+    fn newline(&mut self, surfaces: &SurfaceTable) {
         self.col = 0;
         if self.row + 1 < self.rows {
             self.row += 1;
         } else {
-            self.scroll_lines(1);
+            self.scroll_lines(1, surfaces);
         }
     }
 
-    fn draw_ascii(&mut self, byte: u8) {
+    fn draw_ascii(&mut self, byte: u8, surfaces: &SurfaceTable) {
         if !self.fb.is_present() {
             return;
         }
@@ -551,7 +562,7 @@ impl Console {
         };
         self.cells[r as usize][c as usize] = cell;
 
-        if !surface_table_mut().surfaces[0].minimized {
+        if !surfaces.surfaces[0].minimized {
             let y = self.win_top.saturating_add(r.saturating_mul(CHAR_H));
             self.mark_dirty_rows(y, y + CHAR_H);
             self.draw_cell_at(c, r, cell);
@@ -559,7 +570,7 @@ impl Console {
 
         self.col += 1;
         if self.col >= self.cols {
-            self.newline();
+            self.newline(surfaces);
         }
     }
 
@@ -569,7 +580,12 @@ impl Console {
         self.param_count = 0;
     }
 
-    fn write_byte(&mut self, byte: u8) {
+    fn write_byte(
+        &mut self,
+        byte: u8,
+        surfaces: &mut SurfaceTable,
+        desktop_state: &DesktopState,
+    ) {
         match self.ansi_state {
             ANSI_ESC => {
                 if byte == b'[' {
@@ -582,7 +598,7 @@ impl Console {
                 return;
             }
             ANSI_CSI => {
-                self.write_csi_byte(byte);
+                self.write_csi_byte(byte, surfaces, desktop_state);
                 return;
             }
             _ => {}
@@ -590,9 +606,9 @@ impl Console {
 
         match byte {
             0x1b => self.ansi_state = ANSI_ESC,
-            0x0c => self.clear(),
+            0x0c => self.clear(surfaces, desktop_state),
             b'\r' => self.col = 0,
-            b'\n' => self.newline(),
+            b'\n' => self.newline(surfaces),
             0x08 | 0x7f => {
                 if self.col > 0 {
                     self.col -= 1;
@@ -601,16 +617,21 @@ impl Console {
             b'\t' => {
                 let mut n = 4 - (self.col % 4);
                 while n != 0 {
-                    self.draw_ascii(b' ');
+                    self.draw_ascii(b' ', surfaces);
                     n -= 1;
                 }
             }
-            byte if byte.is_ascii_graphic() || byte == b' ' => self.draw_ascii(byte),
+            byte if byte.is_ascii_graphic() || byte == b' ' => self.draw_ascii(byte, surfaces),
             _ => {}
         }
     }
 
-    fn write_csi_byte(&mut self, byte: u8) {
+    fn write_csi_byte(
+        &mut self,
+        byte: u8,
+        surfaces: &mut SurfaceTable,
+        desktop_state: &DesktopState,
+    ) {
         if byte.is_ascii_digit() {
             let idx = self.param_count.min(self.params.len() - 1);
             self.params[idx] = self.params[idx]
@@ -633,7 +654,7 @@ impl Console {
             }
             b'J' => {
                 if self.params[0] == 2 || self.params[0] == 0 {
-                    self.clear();
+                    self.clear(surfaces, desktop_state);
                 }
             }
             b'K' => {
@@ -643,7 +664,7 @@ impl Console {
                     self.cells[r][c] = TermCell::empty();
                     c += 1;
                 }
-                if !surface_table_mut().surfaces[0].minimized {
+                if !surfaces.surfaces[0].minimized {
                     let bg = self.fb.encode(self.bg.0, self.bg.1, self.bg.2);
                     let y = self.win_top.saturating_add(self.row.saturating_mul(CHAR_H));
                     let x_start = self.win_left.saturating_add(self.col.saturating_mul(CHAR_W));
@@ -690,24 +711,26 @@ impl Console {
         }
     }
 
-    pub fn write_all_no_cursor(&mut self, bytes: &[u8]) {
+    pub fn write_all_no_cursor(
+        &mut self,
+        bytes: &[u8],
+        surfaces: &mut SurfaceTable,
+        desktop_state: &DesktopState,
+    ) {
         if !self.fb.is_present() {
             return;
         }
         if self.cursor_drawn {
-            self.draw_cursor(false);
+            self.draw_cursor(false, surfaces);
         }
         for &byte in bytes {
-            self.write_byte(byte);
+            self.write_byte(byte, surfaces, desktop_state);
         }
     }
 }
 
-struct ConsoleCell(UnsafeCell<Console>);
-unsafe impl Sync for ConsoleCell {}
-
-static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console::new()));
-
-pub fn console_mut() -> &'static mut Console {
-    unsafe { &mut *CONSOLE.0.get() }
+impl Default for Console {
+    fn default() -> Self {
+        Self::new()
+    }
 }

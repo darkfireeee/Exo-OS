@@ -13,6 +13,7 @@ exo-init-server   = { path = "../../servers/init_server" }
 exo-memory-server = { path = "../../servers/memory_server" }
 exo-crypto-server = { path = "../../servers/crypto_server" }
 exo-device-server = { path = "../../servers/device_server" }
+exo-fb-server     = { path = "../../servers/fb_server" }
 exo-vfs-server     = { path = "../../servers/vfs_server" }
 exo-network-server = { path = "../../servers/network_server" }
 exo-shield         = { path = "../../servers/exo_shield" }

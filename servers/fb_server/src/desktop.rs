@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! # `desktop.rs` — ExoCompositor Modern Plasma / Kickoff Desktop (Wayland / Strata)
 //!
 //! Renders the native Exo-OS Full-HD desktop into the RAM shadow backbuffer:
@@ -12,9 +10,10 @@
 //!    interactive window task pills (clickable to minimize/restore), live clipboard badge, and live UTC clock.
 //! 5. Live CMOS RTC Calendar & system HUD cards (`ExoDoctor`, `ExoFS Storage`, `Wayland`, `About Exo-OS`).
 
+use crate::framebuffer::Framebuffer;
 use crate::shared_font::{glyph_for, FONT_GLYPH_HEIGHT, FONT_GLYPH_WIDTH};
 use crate::surface_table::{SurfaceTable as WaylandState, MAX_SHM_SURFACES};
-use crate::Framebuffer;
+#[cfg(target_os = "none")]
 use exo_syscall_abi as syscall;
 
 static WALLPAPER_RGB565: &[u8] =
@@ -88,6 +87,7 @@ pub struct RtcDateTime {
     pub days_epoch: i64,
 }
 
+#[cfg(target_os = "none")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Timespec {
@@ -483,6 +483,7 @@ pub fn current_rtc_unix_secs() -> i64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    // SAFETY: `ts` is a valid mutable `Timespec` stack buffer for `SYS_CLOCK_GETTIME`.
     let rc = unsafe {
         syscall::syscall2(
             syscall::SYS_CLOCK_GETTIME,
@@ -1379,6 +1380,8 @@ pub fn render_bottom_panel_with_wayland(fb: Framebuffer, wayland: &WaylandState)
 
 #[inline]
 pub fn write_shadow_px(row_addr: usize, x: u32, bpp: usize, pixel: u32) {
+    // SAFETY: Callers compute `row_addr` inside a validated `Framebuffer` shadow buffer
+    // with `x < fb.width` and `bpp` in `{3, 4}`.
     unsafe {
         if bpp == 4 {
             core::ptr::write((row_addr + (x as usize) * 4) as *mut u32, pixel);
