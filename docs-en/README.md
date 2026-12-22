@@ -42,6 +42,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [`exo_shield`](servers/exo-shield.md) — Endpoint `9`: NGAV/EDR scanning, behavioral heuristics, non-evictable quarantine, and Stratum 1 isolation broadcast.
 - [`crypto_server`](servers/crypto-server.md) — Endpoint `4`: Entropy-seeded keystore, XChaCha20-Poly1305 AEAD, ExoIPC-KX, Ed25519/PKI, and Phoenix wake reseeding.
 - [`device_server`](servers/device-server.md) — Endpoint `6`: GI-03 PCI device registry, Ring 0-aligned 6-class claim validation, multi-device release, IOMMU fault ledger, hotplug queue, and capped power backoff.
+- [`fb_server`](servers/fb-server.md) — Endpoint `20`: Framebuffer MMIO guardian, bounds-checked RAM shadow scanout, zero-leak `SurfaceGrant` lifecycle, reply-endpoint anti-spoofing, and emergency VT100 fallback.
 
 ### Networking
 - [ExoNet](networking/exonet.md) — Ring 1 V5 network stack (`network_server`), NetGrant ABI, VirtIO-Net, e1000, and loopback fallback.

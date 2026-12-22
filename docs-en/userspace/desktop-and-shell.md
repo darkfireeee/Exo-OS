@@ -29,14 +29,16 @@ Wayland Clients (exosh, future GUI apps)
 
 ### 1.1 Stratum 1 — `servers/fb_server/`
 
-Package `exo-fb-server` (`#![no_std]`), depending on `exo-syscall-abi` and `exo-font`. It is the sole MMIO guardian for the framebuffer and also provides an emergency display server.
+Package `exo-fb-server` (`#![no_std]`, zero heap allocation), depending on `exo-syscall-abi` and `exo-font`. It is the sole MMIO guardian for the framebuffer and also provides an emergency display server (see [`../servers/fb-server.md`](../servers/fb-server.md) for the complete hardened IPC protocol and security invariants).
 
 Verified modules in `servers/fb_server/src/`:
-- `main.rs` — Framebuffer mapping (`SYS_FRAMEBUFFER_INFO`, `SYS_MMIO_MAP`), IPC loop (`RECV_TIMEOUT_MS = 16`, `BATCH_DRAIN_MAX = 64`).
-- `framebuffer.rs` — MMIO + shadow RAM backbuffer, damage flush, and VirtIO-GPU bridge.
-- `surface_table.rs` — Typed `SurfaceGrant` / `DamageRect` scanout table.
+- `lib.rs` — Public `#![no_std]` service library (`FbService`, Zero-Trust confinement gate, and `dispatch_request_with()`).
+- `main.rs` — Framebuffer mapping (`SYS_FRAMEBUFFER_INFO`, `SYS_MMIO_MAP`), endpoint `20` registration, IPC loop (`IPC_RECV_TIMEOUT_MS = 16`, `BATCH_DRAIN_MAX = 64`, `ring1_panic_exit_handler!`).
+- `protocol.rs` — Canonical opcodes (`FB_MSG_HEARTBEAT`, `FB_MSG_STATS`), `validate_reply_endpoint()`, stale-payload-safe receive, and bit-1-safe bounded replies (`12 ms`).
+- `framebuffer.rs` — 24/32-bit geometry validation, MMIO + shadow RAM backbuffer, bounds-checked damage flush, and VirtIO-GPU status probe.
+- `surface_table.rs` — Typed `SurfaceGrant` / `DamageRect` scanout table with paired local+remote unmapping and per-PID quotas.
 - `vt_console.rs` — ANSI VT100 emergency/boot terminal console.
-- `cursor.rs` — 12×18 cursor sprite and pointer interaction state.
+- `cursor.rs` — 12x18 shadow-composited cursor sprite and pointer interaction state.
 - `desktop.rs` — Stratum 1 fallback desktop shell and RTC/telemetry HUD.
 
 Full Wayland wire protocol and `/run/wayland-0` socket serving live exclusively in Stratum 2 (`exo_compositor`).
