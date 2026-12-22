@@ -502,6 +502,98 @@ pub fn sys_pci_bus_master(enable: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _
     }
 }
 
+/// Hardware driver classes authorized to own a claimed PCI/MMIO device and
+/// configure bridge topology. Strictly mirrors `exo_device_server::claim_validator`.
+#[inline]
+fn is_pci_hardware_driver_class(class: crate::security::ServiceClass) -> bool {
+    matches!(
+        class,
+        crate::security::ServiceClass::VirtioDriver
+            | crate::security::ServiceClass::NetworkServer
+            | crate::security::ServiceClass::FbServer
+            | crate::security::ServiceClass::AudioServer
+            | crate::security::ServiceClass::UsbServer
+            | crate::security::ServiceClass::Ps2Driver
+    )
+}
+
+#[inline]
+fn is_pci_claim_authorized(
+    caller_pid: u32,
+    caller_class: crate::security::ServiceClass,
+    caller_restrictions: u64,
+    owner_pid: u32,
+    owner_class: crate::security::ServiceClass,
+    owner_restrictions: u64,
+) -> Result<(), i64> {
+    use crate::security::zero_trust::restriction_flags;
+    use crate::security::ServiceClass;
+
+    if caller_pid == 0 {
+        return Err(EACCES);
+    }
+    let forbidden = restriction_flags::SANDBOX_FULL | restriction_flags::NO_RING1_CRITICAL_IPC;
+    if (caller_restrictions & forbidden) != 0 || (owner_restrictions & forbidden) != 0 {
+        return Err(EPERM);
+    }
+
+    if owner_pid == caller_pid {
+        if is_pci_hardware_driver_class(caller_class)
+            || matches!(
+                caller_class,
+                ServiceClass::InitServer | ServiceClass::DeviceServer
+            )
+        {
+            return Ok(());
+        }
+        return Err(EACCES);
+    }
+
+    // Cross-PID claim delegation is restricted strictly to the control plane
+    // (`init_server` or `device_server`) targeting an authorized hardware driver.
+    if matches!(
+        caller_class,
+        ServiceClass::InitServer | ServiceClass::DeviceServer
+    ) && is_pci_hardware_driver_class(owner_class)
+        && owner_pid > 2
+    {
+        Ok(())
+    } else {
+        Err(EACCES)
+    }
+}
+
+#[inline]
+fn is_pci_topology_authorized(
+    caller_pid: u32,
+    caller_class: crate::security::ServiceClass,
+    caller_restrictions: u64,
+    child: PciAddress,
+    parent: PciAddress,
+) -> Result<(), i64> {
+    use crate::security::zero_trust::restriction_flags;
+    use crate::security::ServiceClass;
+
+    if caller_pid == 0 {
+        return Err(EACCES);
+    }
+    let forbidden = restriction_flags::SANDBOX_FULL | restriction_flags::NO_RING1_CRITICAL_IPC;
+    if (caller_restrictions & forbidden) != 0 {
+        return Err(EPERM);
+    }
+    if !matches!(
+        caller_class,
+        ServiceClass::InitServer | ServiceClass::DeviceServer | ServiceClass::ExoShield
+    ) && !is_pci_hardware_driver_class(caller_class)
+    {
+        return Err(EACCES);
+    }
+    if child == parent {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 /// ABI GI-03 : `sys_pci_claim(phys_addr, size, owner_pid, bdf_raw, has_bdf)`.
 pub fn sys_pci_claim(
     phys_addr: u64,
@@ -512,12 +604,33 @@ pub fn sys_pci_claim(
     _a6: u64,
 ) -> i64 {
     stat_inc(SYS_PCI_CLAIM);
-    if size == 0 || size > usize::MAX as u64 || owner_pid == 0 || owner_pid > u32::MAX as u64 {
+    if phys_addr == 0
+        || size == 0
+        || size > usize::MAX as u64
+        || phys_addr.checked_add(size).is_none()
+        || owner_pid == 0
+        || owner_pid > u32::MAX as u64
+    {
         return EINVAL;
     }
 
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     let owner_pid = owner_pid as u32;
+    let caller_class = crate::security::service_class_of(Pid(caller_pid));
+    let owner_class = crate::security::service_class_of(Pid(owner_pid));
+    let caller_restrictions = crate::security::zero_trust::process_restrictions(caller_pid);
+    let owner_restrictions = crate::security::zero_trust::process_restrictions(owner_pid);
+    if let Err(errno) = is_pci_claim_authorized(
+        caller_pid,
+        caller_class,
+        caller_restrictions,
+        owner_pid,
+        owner_class,
+        owner_restrictions,
+    ) {
+        return errno;
+    }
+
     let bdf = if has_bdf != 0 {
         Some(parse_pci_address(bdf_raw))
     } else {
@@ -526,8 +639,7 @@ pub fn sys_pci_claim(
 
     if bdf.is_none()
         && owner_pid == caller_pid
-        && crate::security::service_class_of(Pid(caller_pid))
-            == crate::security::ServiceClass::FbServer
+        && caller_class == crate::security::ServiceClass::FbServer
         && crate::arch::x86_64::framebuffer_early::user_framebuffer_contains(phys_addr, size)
     {
         return match crate::drivers::device_claims::claim_trusted_mmio_for_pid(
@@ -673,27 +785,25 @@ pub fn sys_pci_set_topology(
 ) -> i64 {
     stat_inc(SYS_PCI_SET_TOPOLOGY);
 
-    let caller_pid = crate::syscall::fast_path::syscall_current_pid();
-    if caller_pid == 0 {
-        return EACCES;
-    }
-    let caller_class = crate::security::service_class_of(Pid(caller_pid));
-    if !matches!(
-        caller_class,
-        crate::security::ServiceClass::InitServer
-            | crate::security::ServiceClass::DeviceServer
-            | crate::security::ServiceClass::VirtioDriver
-            | crate::security::ServiceClass::ExoShield
-    ) {
-        return EACCES;
-    }
-
     if has_parent == 0 {
         return EINVAL;
     }
 
+    let caller_pid = crate::syscall::fast_path::syscall_current_pid();
+    let caller_class = crate::security::service_class_of(Pid(caller_pid));
+    let caller_restrictions = crate::security::zero_trust::process_restrictions(caller_pid);
     let address = parse_pci_address(bdf_raw);
     let parent_bridge = parse_pci_address(parent_bdf_raw);
+
+    if let Err(errno) = is_pci_topology_authorized(
+        caller_pid,
+        caller_class,
+        caller_restrictions,
+        address,
+        parent_bridge,
+    ) {
+        return errno;
+    }
 
     match crate::drivers::sys_pci_set_topology(address, parent_bridge) {
         Ok(()) => 0,
@@ -729,6 +839,14 @@ pub fn sys_pci_find_device(
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     if caller_pid == 0 {
         return EACCES;
+    }
+    let caller_restrictions = crate::security::zero_trust::process_restrictions(caller_pid);
+    if (caller_restrictions
+        & (crate::security::zero_trust::restriction_flags::SANDBOX_FULL
+            | crate::security::zero_trust::restriction_flags::NO_RING1_CRITICAL_IPC))
+        != 0
+    {
+        return EPERM;
     }
     let caller_class = crate::security::service_class_of(Pid(caller_pid));
     if !crate::security::ipc_policy::is_ring1_trusted_class(caller_class) {
@@ -841,6 +959,150 @@ pub fn sys_framebuffer_info(out_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64
     match write_user_typed(out_ptr, info) {
         Ok(()) => 0,
         Err(_) => EFAULT,
+    }
+}
+
+#[cfg(test)]
+mod gi03_alignment_tests {
+    use super::*;
+    use crate::security::zero_trust::restriction_flags;
+    use crate::security::ServiceClass;
+
+    #[test]
+    fn pci_claim_alignment_allows_control_plane_and_driver_self_claims() {
+        // Control plane (`device_server` / `init_server`) delegating to real hardware drivers.
+        for driver_class in [
+            ServiceClass::VirtioDriver,
+            ServiceClass::NetworkServer,
+            ServiceClass::FbServer,
+            ServiceClass::AudioServer,
+            ServiceClass::UsbServer,
+            ServiceClass::Ps2Driver,
+        ] {
+            assert_eq!(
+                is_pci_claim_authorized(6, ServiceClass::DeviceServer, 0, 20, driver_class, 0),
+                Ok(())
+            );
+            assert_eq!(
+                is_pci_claim_authorized(1, ServiceClass::InitServer, 0, 20, driver_class, 0),
+                Ok(())
+            );
+            // Driver self-claim (`owner_pid == caller_pid`).
+            assert_eq!(
+                is_pci_claim_authorized(20, driver_class, 0, 20, driver_class, 0),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn pci_claim_alignment_blocks_unprivileged_delegation_and_confinement() {
+        // Non-driver classes cannot self-claim or receive delegated claims.
+        for denied_class in [
+            ServiceClass::Unknown,
+            ServiceClass::Exosh,
+            ServiceClass::ExoCompositor,
+            ServiceClass::SchedulerServer,
+            ServiceClass::VfsServer,
+            ServiceClass::MemoryServer,
+            ServiceClass::CryptoServer,
+        ] {
+            assert_eq!(
+                is_pci_claim_authorized(40, denied_class, 0, 40, denied_class, 0),
+                Err(EACCES)
+            );
+            assert_eq!(
+                is_pci_claim_authorized(6, ServiceClass::DeviceServer, 0, 40, denied_class, 0),
+                Err(EACCES)
+            );
+        }
+
+        // Drivers cannot claim on behalf of another PID.
+        assert_eq!(
+            is_pci_claim_authorized(
+                20,
+                ServiceClass::VirtioDriver,
+                0,
+                21,
+                ServiceClass::VirtioDriver,
+                0
+            ),
+            Err(EACCES)
+        );
+
+        // Infrastructure PIDs 1 and 2 cannot be delegated PCI ownership.
+        assert_eq!(
+            is_pci_claim_authorized(6, ServiceClass::DeviceServer, 0, 1, ServiceClass::VirtioDriver, 0),
+            Err(EACCES)
+        );
+        assert_eq!(
+            is_pci_claim_authorized(6, ServiceClass::DeviceServer, 0, 2, ServiceClass::VirtioDriver, 0),
+            Err(EACCES)
+        );
+
+        // Confined caller or target is rejected with EPERM.
+        assert_eq!(
+            is_pci_claim_authorized(
+                20,
+                ServiceClass::VirtioDriver,
+                restriction_flags::SANDBOX_FULL,
+                20,
+                ServiceClass::VirtioDriver,
+                0
+            ),
+            Err(EPERM)
+        );
+        assert_eq!(
+            is_pci_claim_authorized(
+                6,
+                ServiceClass::DeviceServer,
+                0,
+                20,
+                ServiceClass::VirtioDriver,
+                restriction_flags::NO_RING1_CRITICAL_IPC
+            ),
+            Err(EPERM)
+        );
+    }
+
+    #[test]
+    fn pci_topology_alignment_allows_audio_usb_and_rejects_self_loop() {
+        let dev = PciAddress::new(0, 0, 3, 0);
+        let root = PciAddress::new(0, 0, 0, 0);
+
+        for allowed in [
+            ServiceClass::InitServer,
+            ServiceClass::DeviceServer,
+            ServiceClass::ExoShield,
+            ServiceClass::VirtioDriver,
+            ServiceClass::AudioServer,
+            ServiceClass::UsbServer,
+            ServiceClass::NetworkServer,
+            ServiceClass::FbServer,
+        ] {
+            assert_eq!(is_pci_topology_authorized(10, allowed, 0, dev, root), Ok(()));
+        }
+
+        // Self-loop bridge rejected.
+        assert_eq!(
+            is_pci_topology_authorized(6, ServiceClass::DeviceServer, 0, dev, dev),
+            Err(EINVAL)
+        );
+        // Unprivileged or confined callers rejected.
+        assert_eq!(
+            is_pci_topology_authorized(40, ServiceClass::Exosh, 0, dev, root),
+            Err(EACCES)
+        );
+        assert_eq!(
+            is_pci_topology_authorized(
+                10,
+                ServiceClass::AudioServer,
+                restriction_flags::SANDBOX_FULL,
+                dev,
+                root
+            ),
+            Err(EPERM)
+        );
     }
 }
 

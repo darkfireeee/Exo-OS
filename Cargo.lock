@@ -596,6 +596,7 @@ name = "exo-ring1-unit"
 version = "0.2.0"
 dependencies = [
  "exo-crypto-server",
+ "exo-device-server",
  "exo-init-server",
  "exo-ipc-router",
  "exo-memory-server",

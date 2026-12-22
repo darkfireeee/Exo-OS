@@ -9,7 +9,8 @@ Exo-OS implements the **GI-03 Driver Framework** with a strict split between Rin
 | Layer | Location | Responsibility |
 | :--- | :--- | :--- |
 | **Layer 0 (IOMMU HW)** | `kernel/src/memory/dma/iommu/` | VT-d / AMD-Vi hardware registers, root/context tables, I/O page tables, and domain table storage. |
-| **Ring 0 GI-03** | `kernel/src/drivers/` | PID ↔ `IommuDomainId` ownership leases (`iommu/pid_domain_registry.rs`), lock-free fault queue (`iommu/fault_queue.rs`), `dma`, `device_claims`, `device_server_ipc`, `pci_cfg`, `pci_link`, `pci_topology`, and MSI lease tracking (`MAX_MSI_HANDLES = 256`). |
+| **Ring 0 GI-03** | `kernel/src/drivers/` | PID ↔ `IommuDomainId` ownership leases (`iommu/pid_domain_registry.rs`), lock-free fault queue (`iommu/fault_queue.rs`), `dma`, `device_claims`, in-kernel diagnostic queue `device_server_ipc` (`DEVICE_SERVER_EVENTS`), `pci_cfg`, `pci_link`, `pci_topology`, and MSI lease tracking (`MAX_MSI_HANDLES = 256`). |
+| **Stratum 1 Control Plane** | `servers/device_server/` | GI-03 PCI registry, delegated claim validator (aligned with Ring 0 6-class hardware driver allowlist), multi-device release/reclamation, IOMMU fault ledger, hotplug queue, and power policy table (endpoint `6`; see [device_server](../servers/device-server.md)). |
 | **Ring 0 IRQ Routing** | `kernel/src/arch/x86_64/irq/` | `pic`, `routing`, `types`, and `watchdog` implementing the v10 IRQ state machine. |
 | **Driver Trait Library** | `drivers/src/lib.rs` (`exo-os-drivers`) | Pure `#![no_std]` universal traits (`ExoDriver`, `BlockDevice`, `InputDevice`, `AudioDevice`, `NetDevice`) and safe MMIO/IRQ helpers (`MmioRegion`, `DeviceHandle`, `IrqHandle`). |
 | **Ring 1 Drivers** | `drivers/*`, `servers/virtio_drivers/` | Concrete device drivers communicating over IPC and driver syscalls (`530..=549`). |
@@ -32,14 +33,14 @@ Verified against `libs/exo-abi/src/numbers.rs`:
 | `SYS_PCI_CFG_READ` | `537` | Read PCI configuration space (32-bit). |
 | `SYS_PCI_CFG_WRITE` | `538` | Write PCI configuration space (32-bit). |
 | `SYS_PCI_BUS_MASTER` | `539` | Enable or disable PCI Bus Mastering for the claimed device. |
-| `SYS_PCI_CLAIM` | `540` | Atomically claim a PCI device / hardware region (`SysDeviceAdmin`). Stores `Option<PciBdf>` for polling driver teardown. |
+| `SYS_PCI_CLAIM` | `540` | Atomically claim a PCI device / hardware region. Self-claims allowed for the 6 hardware driver classes (`VirtioDriver`, `NetworkServer`, `FbServer`, `AudioServer`, `UsbServer`, `Ps2Driver`); cross-PID delegation restricted to `InitServer` and `DeviceServer`, with Zero-Trust confinement checks. Stores `Option<PciBdf>` for polling driver teardown. |
 | `SYS_DMA_MAP` | `541` | Map an existing virtual buffer into the caller's IOMMU domain, returning an `IoVirtAddr`. |
 | `SYS_DMA_UNMAP` | `542` | Unmap an `IoVirtAddr` from an IOMMU domain (verified against the caller's owned domain for `pid != 0`). |
 | `SYS_MSI_ALLOC` | `543` | Allocate MSI/MSI-X message handles. |
 | `SYS_MSI_CONFIG` | `544` | Configure an allocated MSI vector. |
 | `SYS_MSI_FREE` | `545` | Release an MSI lease handle. |
-| `SYS_PCI_SET_TOPOLOGY` | `546` | Record PCI parent/child bridge topology (`SysDeviceAdmin`) for link retraining on `do_exit()`. |
-| `SYS_PCI_FIND_DEVICE` | `547` | Discover a PCI device by Vendor/Device/Class. |
+| `SYS_PCI_SET_TOPOLOGY` | `546` | Record PCI parent/child bridge topology (allowed for `InitServer`, `DeviceServer`, `ExoShield`, and all 6 hardware driver classes; rejects confined callers and `child == parent` self-loops) for link retraining on `do_exit()`. |
+| `SYS_PCI_FIND_DEVICE` | `547` | Discover a PCI device by Vendor/Device/Class (trusted Ring 1 classes, rejects confined callers). |
 | `SYS_IOPORT_READ` | `548` | Read from an authorized x86 I/O port. |
 | `SYS_IOPORT_WRITE` | `549` | Write to an authorized x86 I/O port. |
 
