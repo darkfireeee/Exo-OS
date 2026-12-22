@@ -9,32 +9,28 @@
 
 ---
 
-## 1. Résultat principal : l'image `pure` ne survit pas à une vraie faute Ring 0
+## 1. Survie à une vraie faute Ring 0 : avant et après correction
 
-Test du 22 décembre 2026 : la faute est injectée **depuis l'hôte** par le stub GDB de QEMU, dans une image `make iso-release` par défaut (`EXO_PROFILE=pure`), sans aucun hook d'injection (`S0 PASS`).
+Fautes injectées **depuis l'hôte** par le stub GDB de QEMU, dans l'image `make iso-release` par défaut (`EXO_PROFILE=pure`), sans aucun hook d'injection (`S0 PASS`).
 
-| Cas | Ce qui est injecté | Shell après | Verdict |
+| Cas | Ce qui est injecté | Avant (`d2e3a5a`) | Après |
 |---|---|---|---|
-| `control` | Rien | Répond | Le banc fonctionne |
-| `switch` | Rien ; `exo phoenix switch` | Répond | **La bascule volontaire marche** |
-| `heal` | Bascule, puis corruption de `.text`, puis bascule | Répond, `.text` réparé | **La réparation marche** |
-| `heal-cold` | Corruption de `.text` **avant** la 1re bascule | Répond, `.text` **toujours corrompu** | **Échec silencieux** (`RESULT=PASS`) |
-| `ud2` | Exception `#UD` dans un appel système | Mort | **Échec** |
-| `pf` | Défaut de page dans un appel système | Mort | **Échec** |
-| `text` | Fonction noyau corrompue, puis exécutée | Mort, `.text` toujours corrompu | **Échec** |
-| `deadlock` | Boucle infinie, interruptions coupées | Mort après 60 s | **Échec**, aucune détection |
+| `control`, `switch` | Rien ; bascule volontaire | Shell vivant | Shell vivant |
+| `ud2` | `#UD` dans un appel système | Système mort | **Tâche tuée, shell vivant** |
+| `ud2 --repeat 20` | 20 fautes de suite, puis une bascule | Non testé | **Shell vivant** |
+| `pf` | Défaut de page dans un appel système | Système mort | **Tâche tuée, shell vivant** |
+| `panic` | `unwrap()` sur `None` dans le noyau | Non testé (arrêt, lu) | **Tâche tuée, shell vivant** |
+| `server` | `#UD` dans un appel système de `crypto_server` | Non testé | **Serveur tué puis relancé par init** |
+| `lock` | `#UD` avec un verrou noyau tenu | Non testé | Arrêt franc, raison affichée (voulu) |
+| `irq` | `#UD` dans l'interruption timer | Non testé | Arrêt franc, raison affichée (voulu) |
+| `counters` | Rien ; 2 794 entrées d'appels système | — | Aucun verrou resté à charge |
+| `heal` | Corruption de `.text` entre deux bascules | `.text` réparé | `.text` réparé |
+| `heal-cold` | Corruption **avant** la 1re bascule | **Non réparé**, `RESULT=PASS` | **Inchangé** (PHX-03) |
+| `text` | Fonction noyau corrompue, puis exécutée | Système mort | Tâche tuée, shell vivant, mais `.text` **toujours corrompu** (PHX-02) |
+| `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Inchangé** (PHX-04) |
 
-Pour `ud2`, `pf` et `text`, le noyau affiche ceci, puis le vCPU 0 reste dans `halt_cpu` avec les interruptions coupées :
-
-```text
-[ExoPhoenix] Kernel A effondré: Invalid Opcode kernel
-[ExoPhoenix] ExoFS propre vérifié, image Kernel A rechargée
-[ExoPhoenix] Kernel A relancé depuis image saine
-[ExoPhoenix] RESURRECTION_OK
-```
-
-**Ce qui est défendable aujourd'hui :** bascule commandée, redémarrage borné des services et réparation de `.text` pendant une bascule commandée.
-**Ce qui ne l'est pas :** « survie à une faute Ring 0 ».
+**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, bascule commandée, réparation de `.text` pendant une bascule commandée.
+**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, blocage du noyau, réparation automatique d'un `.text` corrompu.
 
 Rejouer un cas :
 
@@ -46,20 +42,19 @@ make iso-release
 python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --smp 4 --out target/qemu/injection
 ```
 
-Rapports et sorties brutes : [`docs/avancement/phoenix_pure_injection_2026-12-22/`](avancement/phoenix_pure_injection_2026-12-22/).
+Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/).
 
-**Limites du test :** QEMU en émulation (TCG), pas de KVM ni de matériel réel. Noyau non signé, faute de clé dans l'environnement de test. Les durées en TCG ne sont pas comparables aux mesures KVM.
+**Limites du test :** QEMU en émulation (TCG), pas de KVM ni de matériel réel. Noyau non signé, faute de clé dans l'environnement de test. Les durées en TCG ne sont pas comparables aux mesures KVM. Le coût du comptage des verrous sur les performances n'est pas mesuré.
 
 ---
 
 ## 2. ExoPhoenix (code)
 
-- [ ] **PHX-01 · CRITICAL · Exécuté — Une vraie exception Ring 0 arrête le cœur en annonçant un succès.**
-  `resurrection.rs:88` renvoie vers `exophoenix_resurrection_landing_pad` (`:273`), qui affiche `RESURRECTION_OK` puis appelle `halt_cpu()` (`arch/x86_64/mod.rs:85`).
-  *Correction :* tout de suite, ne plus afficher de succès sur ce chemin. Ensuite, implémenter une vraie reprise (voir question 1, §8).
-- [ ] **PHX-02 · CRITICAL · Exécuté — La vérification ne regarde pas le code qui tourne.**
-  `verify_seeded_kernel_a_image()` (`forge.rs:371`) contrôle l'image embarquée, jamais le `.text` en mémoire. Le message « image Kernel A rechargée » (`resurrection.rs:85`) est faux : rien n'est rechargé.
-  *Correction :* appeler la vérification et la réparation du miroir sur ce chemin, ou corriger le message.
+- [x] **PHX-01 · CRITICAL · Exécuté — Une vraie exception Ring 0 arrêtait le cœur en annonçant un succès.**
+  *Corrigé :* la tâche fautive est tuée et le noyau continue (`task_kill.rs`). Si c'est dangereux (verrou tenu, interruption, PID 1, thread noyau, seconde faute), arrêt franc avec la raison. L'ancien chemin `RESURRECTION_OK` n'existe plus que dans la version de test `EXOPHOENIX_RESCUE_TEST=1`.
+- [ ] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'est pas réparé après une faute.**
+  Le faux message « image Kernel A rechargée » a disparu. Mais dans le cas `text`, chaque tâche qui appelle la fonction corrompue sera tuée à son tour.
+  *Reste à faire :* vérifier et réparer le miroir après une faute, ce qui suppose PHX-03.
 - [ ] **PHX-03 · CRITICAL · Exécuté — Une corruption antérieure à la première bascule devient la référence.**
   Le miroir est scellé à la première bascule (`handoff.rs:922`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
   *Correction :* sceller au démarrage, avant le premier processus utilisateur, et ajouter `heal-cold` comme test de non-régression.
@@ -69,19 +64,21 @@ Rapports et sorties brutes : [`docs/avancement/phoenix_pure_injection_2026-12-22
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
   *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
-- [ ] **PHX-06 · MAJOR · Lu — Un `panic!` Rust arrête directement la machine** (`boot_seq.rs:220` à `:240`), sans passer par ExoPhoenix.
+- [x] **PHX-06 · MAJOR · Exécuté — Un `panic!` Rust arrêtait directement la machine.**
+  *Corrigé :* même traitement que PHX-01. `alloc_error_handler` arrête toujours la machine.
 - [ ] **PHX-07 · MAJOR · Lu — Le test F1 ne prouve pas la survie.**
   `#UD` : la reprise est armée juste avant la faute (`fault_inject.rs:186`) et le gestionnaire saute l'instruction (`resurrection.rs:168`). Blocage : la boucle injectée attend un drapeau que le gestionnaire NMI positionne (`fault_inject.rs:260`), et la NMI est envoyée par le test lui-même.
-  *Correction :* remplacer F1 par les cas `ud2`, `pf`, `text` et `deadlock` du nouveau banc.
+  *Correction :* remplacer F1 par les cas du nouveau banc, déjà disponibles (§1).
 - [ ] **PHX-08 · MAJOR · Lu — Le chemin « reconstruction par la forge » ne peut pas réussir.**
   `register_ring1_driver_reload_hook` (`forge.rs:45`) n'est jamais appelé et la table des pilotes ne contient que `BlobId::ZERO` (`hardware_scan.rs:194`). `reconstruct_kernel_a()` échoue donc dès qu'un périphérique PCI existe.
   *Correction :* supprimer ce code ou le terminer.
+- [ ] **PHX-09 · MINOR · Lu — Limites connues de la mise à mort.** Les ressources de la tâche tuée fuient (références, épingles d'époque ExoFS). Les écrivains `SeqLock` et les initialisations `Once` ne sont pas comptés comme verrous. Aucun plafond sur le nombre de fautes survécues, alors qu'un attaquant peut en provoquer à répétition.
 
 ---
 
 ## 3. Preuves et chiffres publics
 
-- [ ] **PRV-01 · MAJOR — Affirmation centrale à corriger** dans `README.md:31`, `CLAIMS.md:5` et `docs-en/security/exophoenix.md:137` : « Ring 0 fault survival » (voir §1).
+- [ ] **PRV-01 · MAJOR — Affirmation centrale à corriger** dans `README.md:31`, `CLAIMS.md:5` et `docs-en/security/exophoenix.md:137` : « Ring 0 fault survival » est vrai seulement dans les conditions du §1. Ajouter « dans un appel système, sans verrou noyau tenu, mesuré sous QEMU ».
 - [ ] **PRV-02 · MAJOR — Les temps sont présentés trop favorablement** (`README.md:39`, `CLAIMS.md:27-29`, `docs-en/security/exophoenix.md:165`).
 
   | Affiché | Ce que dit le rapport de mesure |
@@ -124,7 +121,7 @@ Le workflow `ExoOS Audit` n'a **aucun succès** sur ses 87 exécutions enregistr
 - [ ] **REG-03 — §3.2, « dépendance circulaire » : argument en partie faux.** L'image de Kernel A est embarquée dans le binaire et n'est jamais mise en cache (`forge.rs:113-122`) ; le rechargement des pilotes est inactif (PHX-08). La vraie dépendance : 7 binaires de services lus depuis ExoFS avant la première bascule (`golden_mirror.rs:154`). La décision peut rester, sa justification est à réécrire.
 - [ ] **REG-04 — §3.2, fusion `exofs/crypto` :** déjà commencée. `xchacha20`, `entropy` et `key_derivation` délèguent à `security/crypto`. Candidats à la suppression, sans référence par nom de module hors de `crypto/` (à confirmer) : `crypto_audit`, `crypto_shredding`, `key_rotation`, `object_key`, soit environ 2 200 lignes.
 - [ ] **REG-05 — §4.2, VT-d.** La lecture de la table DMAR (unités DRHD) existe déjà (`intel_vtd.rs:753`). Il manque **RMRR** (seul le type 0 est lu, `:805`) et la sortie du passthrough.
-- [ ] **REG-06 — §4.1 et §6, phase 2.** Injecter une faute dans l'image `pure` ferait échouer la démo (§1). La phase doit commencer par **implémenter la reprise**, puis la démontrer. Le délai J16–J40 est à revoir.
+- [ ] **REG-06 — §4.1 et §6, phase 2.** La reprise par mise à mort existe maintenant (§1), donc l'injection externe sur l'image `pure` est démontrable. Annoncer ses limites dans la démo.
 - [ ] **REG-07 — §2, hygiène.** `CLAIMS.md` et la version `0.2.0` sont faits. À noter comme acquis.
 
 ---
@@ -153,10 +150,7 @@ Le workflow `ExoOS Audit` n'a **aucun succès** sur ses 87 exécutions enregistr
 
 ## 8. Questions à trancher
 
-1. **Que doit faire ExoPhoenix après une vraie faute ?**
-   - **A. Tuer la tâche fautive et continuer.** Le plus court. Couvre `ud2` et `pf` dans un appel système, si aucun verrou noyau n'est tenu.
-   - **B. Démarrer réellement Kernel B sur un cœur réservé.** Correspond à la promesse du projet, mais c'est un vrai chantier.
-   - *Recommandation :* A d'abord, avec réparation du miroir et arrêt franc si un verrou est tenu. B ensuite.
+1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Démarrer réellement Kernel B (PHX-05) viendra ensuite.
 2. **F10 :** sans réseau d'abord, ou avec une carte PCIe précise ?
 3. **Les autres cœurs travaillent-ils ?** Dans tous les échantillons, les vCPU 1 à 3 étaient au repos dans la boucle finale de `ap_entry`. À vérifier : si seul le cœur 0 exécute les tâches, son arrêt fige tout le système.
 
@@ -176,6 +170,6 @@ Le workflow `ExoOS Audit` n'a **aucun succès** sur ses 87 exécutions enregistr
 
 1. **CI-01, CI-02** : CI verte.
 2. **PRV-01, PRV-02, PRV-06, DOC-01** : aligner le discours public.
-3. **PHX-01 à PHX-03** : ne plus annoncer de faux succès, sceller le miroir au démarrage.
-4. **Question 1**, puis PHX-04 à PHX-08.
+3. **PHX-03 puis PHX-02** : sceller le miroir au démarrage, puis réparer `.text` après une faute.
+4. **PHX-04** (blocage), puis PHX-05, PHX-07, PHX-08.
 5. Démo réseau externe, puis VT-d et F10.
