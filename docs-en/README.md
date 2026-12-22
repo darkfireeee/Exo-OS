@@ -46,6 +46,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [`input_server`](servers/input-server.md) — Endpoint `11`: Input event broker, service-class device routing, anti-hijack keyboard seat focus with zero backpressure leakage, per-PID quotas, and quarantine eviction.
 - [`tty_server`](servers/tty-server.md) — Endpoint `12`: TTY line discipline, bit-63 `RawCall` and reply anti-spoofing, class-protected `TIOCSPGRP` / `Ctrl+C` / `Ctrl+D`, dead-reader line preservation, and non-deadlocking I/O.
 - [`scheduler_server`](servers/scheduler-server.md) — Endpoint `8`: Scheduling policy & RT admission server, cross-PID anti-hijack, nice/RT privilege enforcement, ceiling-rounded 95% RT budget with rollback and demotion, and full thread lifecycle reclamation.
+- [`audio_server`](servers/audio-server.md) — Endpoint `16`: System audio server & Intel HDA driver, zero `&mut` aliasing UB, reply anti-spoofing, time-bounded `SECURITY_ALERT` protection, honest hardware error propagation, and sound-optional fallback.
 
 ### Networking
 - [ExoNet](networking/exonet.md) — Ring 1 V5 network stack (`network_server`), NetGrant ABI, VirtIO-Net, e1000, and loopback fallback.
