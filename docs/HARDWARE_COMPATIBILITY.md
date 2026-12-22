@@ -1,0 +1,50 @@
+# Exo-OS Hardware Compatibility & Bare-Metal `F10` Checklist (`v0.2.0 "Strata"`)
+
+> **Honest Status:** Exo-OS `v0.2.0 "Strata"` is **tested and verified under QEMU TCG and QEMU/KVM (`x86_64`) only**. **Bare-metal execution (`F10`) has not been verified on physical hardware yet.**
+
+---
+
+## 1. Verified vs. Unverified Hardware Matrix
+
+| Subsystem | Supported / Tested (QEMU/KVM) | Driver / Implementation in Code | Bare-Metal `F10` Status & Known Caveats |
+| :--- | :--- | :--- | :--- |
+| **CPU Architecture** | `x86_64` (SMP `-smp 2..4`, `-cpu host`, `SMAP`, `SMEP`, `KPTI`) | `kernel/src/arch/x86_64/` (`AArch64` not supported) | **Pending:** real `x2APIC`, Invariant TSC (`CPUID 0x8000_0007 EDX[8]`), HPET calibration, hardware CET (`#CP`) |
+| **Bootloader / Firmware** | GRUB 2 Multiboot2 (`make iso`); `exo-boot` UEFI builds (`x86_64-unknown-uefi`) | `bootloader/grub.cfg`, `exo-boot/` | **Pending:** real UEFI memory map vs. fixed `SSR_BASE_PHYS = 0x0100_0000` (`libs/exo-phoenix-ssr/src/lib.rs:84`) — collision risk on physical firmware must be audited/relocated |
+| **IOMMU** | QEMU `intel-iommu` (`DRHD` type `0` parsed; `edu` `0x1234:0x11e8` blocked) | `kernel/src/memory/dma/iommu/intel_vtd.rs`, `amd_iommu.rs` | **Blocker for real hardware:** **ACPI `RMRR` (type `1`) is not parsed yet** (`intel_vtd.rs:804-835`), and boot PCI classes (including NICs) currently run in passthrough (`intel_vtd.rs:725-741,874-886`) |
+| **Storage** | Legacy VirtIO-Blk (`0x1AF4:0x1001`, kernel ExoFS path) | `kernel/src/fs/exofs_hal/virtio_adapter.rs`; userspace `drivers/storage/{virtio_blk,nvme,ahci}` (`NVMe` class `0x01:0x08`, `AHCI` class `0x01:0x06`, unit-tested) | **Pending:** real physical NVMe + `PCIe FLR` (`Cap 0x10`) under ExoPhoenix switch not yet tested |
+| **Network (NIC)** | VirtIO-Net (`0x1AF4` legacy/modern), QEMU e1000 (`0x8086:0x100E`), loopback (`127.0.0.1`) | `drivers/network/{virtio_net,e1000,loopback}`, `servers/network_server` | **Blocker for networked `F10`:** `drivers/network/e1000/src/pci.rs:4` matches **only** `0x8086:0x100E` (QEMU 82540EM). Phase 3 must explicitly choose **networkless `F10` first** OR **one documented physical NIC exception** |
+| **Display & Input** | VirtIO-GPU 2D (`0x1AF4:0x1050`), VGA/VBE framebuffer, PS/2 (`i8042`) | `drivers/gpu/virtio_gpu`, `servers/fb_server`, `drivers/input/ps2`, `servers/input_server` | Bare-metal UEFI GOP framebuffer + USB HID untested on physical hardware |
+| **Audio & USB** | QEMU `intel-hda` + `qemu-xhci` (basic smoke; frozen during 90-day consolidation) | `servers/audio_server`, `servers/usb_server` | Out of scope for `F10` |
+| **Serial Console** | UART `COM1` (`0x3F8`) + QEMU `0xE9` debugcon | `kernel/src/arch/x86_64/terminal.rs` | Required for bare-metal `F10` audit log capture (`COM1` `115200 8N1`) |
+
+---
+
+## 2. Target Bare-Metal Test Platform Requirements (`F10`)
+
+- **CPU:** Intel Core 11th Gen+ or Intel Xeon with **Intel VT-d**, **Invariant TSC**, **Intel CET** (Shadow Stack + IBT), and **x2APIC**.
+- **Firmware:** 64-bit UEFI with VT-d enabled in BIOS.
+- **PCIe:** NVMe controller supporting **PCIe FLR** (`Cap 0x10`), plus optional single documented physical NIC if networked `F10` is selected.
+- **Audit Console:** Physical UART `COM1` (`0x3F8`, `115200 8N1`) or USB-Serial adapter.
+
+---
+
+## 3. Bare-Metal `F10` Certification Checklist (All Items Pending)
+
+Preserved and aligned from `docs/archive/EXOPHOENIX-BARE-METAL-CHECKLIST.md`:
+
+- [ ] **BM-01 — Real UEFI Boot (`exo-boot`)**:
+  - Verify `SSR_BASE_PHYS` (`0x0100_0000`) does not collide with UEFI firmware/ACPI/MMIO regions (or make SSR relocatable from `BootInfo`).
+  - Confirm `CPUID 0x8000_0007` Invariant TSC, zero inter-core negative drift, and `MAX_CORES_RUNTIME <= 256` from ACPI MADT.
+- [ ] **BM-02 — Real Hardware Intel VT-d + ACPI RMRR**:
+  - Parse both ACPI `DRHD` and `RMRR` entries (`INTEL_VTD.unit_count() >= 1`).
+  - Place target NIC/storage devices in strict translated VT-d domains (no boot passthrough for target NIC) and trigger a real hardware DMAR fault from the NIC, trapping it in `IOMMU_FAULT_QUEUE` and killing the faulting driver while preserving Kernel A/B RAM.
+- [ ] **BM-03 — Real Hardware Intel CET (`#CP` / `ExoCage`)**:
+  - Confirm `CR4.CET` and `IA32_S_CET` active at boot; intentional shadow-stack violation traps vector `21` (`#CP`) and logs an immutable `ExoLedger` P0 entry.
+- [ ] **BM-04 — Real Hardware `PCIe FLR` (NVMe / target NIC)**:
+  - Execute `disable_bus_master()` → PCIe FLR → `wait_link_retraining()` with `0` `#MC`, `0` Completer Abort, and `0` premature `DmaLease` release prior to IOTLB invalidation.
+- [ ] **BM-05 — Non-Cooperative Survival & Physical-TSC SLA (`F1` + `F3`)**:
+  - Break Ring 0 `cli; pause` deadlock via physical `#NMI` on `IST_NMI`, restore from Golden RAM Mirror, and record `S0_US` and `S1_TOTAL_US` on physical TSC.
+- [ ] **BM-06 — Endurance & 24 h Soak (`F9` extended)**:
+  - 100 consecutive ExoPhoenix cycles + 24 h continuous workload with `0` frame/PID/FD leaks and `exo audit --verify-chain` intact.
+
+When executed, raw UART capture logs must be archived with exact motherboard, CPU stepping, BIOS version, and Git SHA before flipping any `CLAIMS.md` bare-metal column from `—` to `✅`.
