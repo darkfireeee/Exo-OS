@@ -15,7 +15,7 @@
 | Reprise du numéro d'époque au démarrage | **En service** |
 | Refus de monter un disque au catalogue illisible | **En service** |
 | Remise à zéro des zones réservées, protégée des coupures | **En service** |
-| Écriture du catalogue protégée des coupures | **Manque** : réécrit sur place, sans somme de contrôle |
+| Écriture du catalogue protégée des coupures | **En service** : deux copies alternées (v2), somme BLAKE3, compteur de génération |
 | Détection de données abîmées dans les fichiers | **Manque** |
 | Chiffrement du disque | **Inutilisable** : rien ne déverrouille un volume chiffré |
 | Instantanés et relations entre objets | **En mémoire vive seulement** : perdus au redémarrage |
@@ -36,15 +36,15 @@ kernel/src/syscall/fs_bridge/        kernel/src/fs/exofs/syscall/
         BLOB_CACHE : fichiers entiers en mémoire vive (256 Mio au plus)
                   │  toutes les 5 s, ou sur fsync, sync et arrêt propre
                   ▼
-        epoch_commit.rs : données → catalogue → journal → époque
+        epoch_commit.rs : données → vidage → catalogue (copie inactive) → journal → époque
                   ▼
-        object_store.rs : place de chaque fichier sur le disque
+        object_store.rs : place de chaque fichier sur le disque (catalogue v2, libération différée)
                   ▼
         exofs_hal/ : VirtIO-Blk, sinon ramdisk, sinon ATA PIO
 ```
 
 - **Lecture :** le fichier entier est chargé en mémoire, puis servi depuis le cache.
-- **Écriture :** le fichier entier est réécrit, même pour un octet modifié. S'il tient toujours dans sa place, il est réécrit **au même endroit** ; sinon, il est déplacé. Son ancienne place peut resservir **aussitôt**, avant que le nouveau catalogue soit sur le disque.
+- **Écriture :** le fichier entier est réécrit, même pour un octet modifié. S'il tient toujours dans sa place, il est réécrit **au même endroit** (les écritures sur place en cours empêchent la réutilisation concurrente de leurs blocs) ; sinon, il est écrit dans de nouveaux blocs avant publication et avant écriture du catalogue, et son ancienne place n'est réutilisée qu'une fois qu'un catalogue qui ne la désigne plus est durable sur le disque.
 - **Cache plein :** une donnée pas encore écrite n'est jamais jetée. L'appel échoue avec `NoSpace`.
 - **Dossiers :** créer, renommer ou supprimer un élément réécrit toute la liste des noms.
 
@@ -57,13 +57,14 @@ kernel/src/syscall/fs_bridge/        kernel/src/fs/exofs/syscall/
 | `0` | Superbloc principal |
 | `4 Kio` et `8 Kio` | Slots d'époque A et B |
 | `12 Kio` | Copie du superbloc |
-| Bloc `64` | **Catalogue** : la place de chaque fichier (128 blocs au plus) |
+| Bloc `64` | **Catalogue copie A** : `128` blocs (`64..192`) sur un disque ordinaire, `64` blocs (`64..128`) sur petit volume (`heap_end_lba <= 769`) |
+| Bloc `192` | **Catalogue copie B** : `128` blocs (`192..320`) sur un disque ordinaire, `64` blocs (`128..192`) sur petit volume |
 | Bloc `2048` | Début des données sur un disque ordinaire |
 | Fin − `8 Kio` | Slot d'époque C |
 | Fin − `4 Kio` | Dernière copie du superbloc |
 
-- Le superbloc (512 octets) et les slots d'époque (104 octets) ont une somme de contrôle BLAKE3. **Le catalogue et les fichiers n'en ont pas.**
-- Avec des blocs de 4 Kio, le catalogue contient au plus **8 191 entrées**, dossiers et données internes compris.
+- Le superbloc (512 octets), les slots d'époque (104 octets) et le catalogue v2 (en-tête 72 octets, deux copies alternées avec génération) ont une somme de contrôle BLAKE3. **Le catalogue a une somme BLAKE3. Les fichiers n'en ont pas.**
+- Avec des blocs de 4 Kio, une copie du catalogue contient au plus **8 190 entrées** sur un disque ordinaire (`4 094` sur petit volume), dossiers, plages libres et données internes compris. Les anciens disques en version 1 se montent et sont convertis à la première écriture du catalogue.
 - Chaque fichier occupe un seul espace continu.
 
 ---
@@ -77,7 +78,8 @@ kernel/src/syscall/fs_bridge/        kernel/src/fs/exofs/syscall/
 | `#0`, `#1` | Début, puis recherche du disque VirtIO |
 | `#M`/`#m`, `#I`/`#i` | Ramdisk essayé/trouvé, ATA essayé/trouvé |
 | `#g`, `#2` | Partition repérée, puis vidage du cache disque branché |
-| `#C` | **Montage refusé** : catalogue illisible |
+| `#R` | **Reprise dégradée du catalogue** : une copie v2 était incomplète, montage sur l'autre copie valide |
+| `#C` | **Montage refusé** : catalogue illisible (aucune copie valide, erreur de lecture, version inconnue ou entrée sur une zone de catalogue) |
 | `#3`, `#4` | Reprise terminée, puis couche POSIX prête |
 | `#5`, `#6` | Étapes de lancement du ramasse-miettes, puis de l'écriture en arrière-plan |
 
@@ -93,11 +95,11 @@ La reprise restaure un **numéro d'époque**. Elle ne rejoue pas de journal et n
 | Pendant la remise à zéro des zones réservées | Sans danger : reprise au montage suivant |
 | Après le retour de `fsync` | Le fichier a été écrit |
 | Dans les 5 secondes environ après une écriture sans `fsync` | L'écriture peut être perdue |
-| Pendant la réécriture d'un fichier au même endroit | **Mélange possible d'ancien et de nouveau contenu**, non détecté |
-| Pendant l'écriture du catalogue | **Mélange possible, accepté sans alerte au démarrage.** Des fichiers sans rapport avec l'opération peuvent disparaître, même avec un petit catalogue |
-| Pendant un enregistrement qui déplace ou supprime des fichiers | **Un fichier peut désigner des données pas encore écrites, ou une place déjà reprise par un autre** |
+| Pendant la réécriture d'un fichier au même endroit | **Limite connue (B6) :** mélange possible d'ancien et de nouveau contenu, non détecté (les fichiers n'ont pas de somme de contrôle) |
+| Pendant l'écriture du catalogue | **Sans danger :** les deux copies alternées v2 (génération + BLAKE3) garantissent au démarrage soit l'ancien catalogue complet, soit le nouveau complet (vérifié sur disque simulé : dans l'ordre, au milieu d'un bloc de 4 Kio et cache réordonné) |
+| Pendant un enregistrement qui crée, déplace ou supprime des fichiers | **Sans danger :** les données sont écrites et vidées avant le catalogue, et les blocs libérés restent retenus jusqu'à ce qu'un catalogue qui ne les désigne plus soit durable (vérifié sur disque simulé dans les trois modèles de coupure) |
 
-Les deux derniers cas ont été reproduits sur `1b92427e` avec un disque simulé : tous les catalogues mélangés testés ont été acceptés. L'image système est déjà concernée, car son catalogue occupe deux blocs.
+Ces garanties sont couvertes par la matrice de coupure de `tests/test_catalog_v2_crash.rs`. La réécriture sur place d'un fichier à taille égale ou inférieure (B6) et la corruption silencieuse du contenu d'un fichier restent des limites connues.
 
 ---
 
@@ -121,7 +123,7 @@ make test-exofs   # suite ExoFS
 make test         # invariants et tests du noyau
 ```
 
-Les cas de coupure et de refus de montage sont dans `kernel/src/fs/exofs/tests/` : `test_catalog_safety.rs`, `test_heap_bound.rs`, `test_epoch_restore.rs` et `test_mount_size.rs`.
+Les cas de coupure et de refus de montage sont dans `kernel/src/fs/exofs/tests/` : `test_catalog_safety.rs`, `test_catalog_v2_crash.rs`, `test_heap_bound.rs`, `test_epoch_restore.rs` et `test_mount_size.rs`.
 
 ---
 

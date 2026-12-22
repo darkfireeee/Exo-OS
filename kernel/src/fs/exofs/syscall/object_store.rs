@@ -1656,17 +1656,36 @@ pub fn persist_catalog_to_global_disk() -> ExofsResult<bool> {
 /// alternating double-copy protocol under `PERSIST_LOCK`.
 ///
 /// Protocol overview:
-/// - Normal persistence: reserve generation, take snapshot, flush (promoting any
-///   previously written copy to durable and making data writes durable), write
-///   the non-durable copy, and flush if `sync`.
-/// - First persistence on a legacy v1 or virgin disk (`copy_a_outdated`): verify
-///   copy size (including that any legacy v1 catalog on a small volume fits in
-///   the first 64 blocks), flush, write Copy B (if not already durable) and flush,
-///   then write Copy A with the next generation and flush.
-/// - Reserved-zone zero-fill (`pending_zero_ranges` non-empty): runs the 3-phase
-///   protocol (Phase A writes catalog with zero-pending markers, Phase B zeroes
-///   reserved blocks and flushes, Phase C re-snapshots without those markers,
-///   flushes, writes the inactive copy, flushes, and clears the processed ranges).
+/// - **Data before catalog:** `persist_blob_data_if_disk_options` allocates blocks
+///   without publishing them, writes all data blocks first, and only publishes the
+///   mapping into `OBJECT_STORE.inner` once the write succeeds. Every catalog
+///   persistence then issues an initial `flush` before writing the inactive copy,
+///   ensuring referenced data blocks and any previously written catalog copy are
+///   durable before the new copy lands on disk.
+/// - **Alternating double copies (v2):** Copy A (LBA 64..192, or 64..128 on small
+///   volumes with `heap_end_lba <= 769`) and Copy B (LBA 192..320, or 128..192 on
+///   small volumes) alternate with a monotonically increasing `u64` generation and
+///   a BLAKE3 checksum covering the header and payload. Persistence always writes
+///   the copy that is NOT currently durable; on write/flush failure, `written` is
+///   cleared while `durable` stays intact and `next_gen` never rolls back.
+/// - **Deferred block release:** Freed/replaced extents are appended to
+///   `deferred_free` with `release_gen = None`, stamped with `Some(gen)` inside
+///   the snapshot critical section, and moved back to `free_extents` only once
+///   `durable.generation >= gen` and no active in-place write overlaps them.
+/// - **First persistence on a legacy v1 or virgin disk (`copy_a_outdated`):**
+///   Verifies copy size (including that any legacy v1 catalog on a small volume
+///   fits in the first 64 blocks), flushes, writes Copy B (if not already durable)
+///   and flushes, then writes Copy A with the next generation and flushes.
+/// - **Reserved-zone zero-fill (`pending_zero_ranges` non-empty):** Runs the
+///   3-phase protocol (Phase A writes catalog with zero-pending markers and flushes,
+///   Phase B zeroes reserved blocks and flushes, Phase C reserves a generation,
+///   re-snapshots without those markers, flushes, writes the inactive copy,
+///   flushes, and clears the processed ranges).
+///
+/// Known out-of-scope limitation (B6): rewriting an existing file in place (when
+/// its new size fits in its already-allocated blocks) writes directly over those
+/// blocks. A power loss mid-rewrite can leave a mix of old and new file blocks,
+/// undetected because file payloads carry no checksum.
 pub(crate) fn persist_catalog_to_global_disk_with_sync(sync: bool) -> ExofsResult<bool> {
     if !virtio_adapter::has_global_disk() {
         return Ok(false);

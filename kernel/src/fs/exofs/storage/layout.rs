@@ -8,12 +8,14 @@
 // RULE ARITH-01: checked_add/checked_sub REQUIRED for all offsets.
 // Violation = silent overflow -> write at offset 0 -> superblock overwritten.
 //
-// Physical disk layout:
+// Physical disk layout (4 KB blocks; LBAs in device blocks):
 //   Offset   0       : Primary SuperBlock (4 KB)
 //   Offset   4 KB    : EpochSlot A
 //   Offset   8 KB    : EpochSlot B
 //   Offset  12 KB    : Mirror SuperBlock
-//   Offset   1 MB    : General heap (blobs, objects)
+//   LBA  64..192     : Object Catalog Copy A (normal volume; 64..128 on small volume <= 769 LBAs)
+//   LBA 192..320     : Object Catalog Copy B (normal volume; 128..192 on small volume <= 769 LBAs)
+//   Offset   1 MB    : General heap (blobs, objects; object store starts at LBA 2048/769/192)
 //   Offset size-8KB  : EpochSlot C
 //   Offset size-4KB  : Final mirror SuperBlock
 //
