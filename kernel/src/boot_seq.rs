@@ -187,6 +187,18 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     }
     debug_e9_byte(b'@');
     crate::arch::x86_64::boot_display::stage_ok("FS");
+
+    // ── Phase 8: ExoPhoenix reference copy ──────────────────────────────────
+    // Sealed before the first user process: sealing at the first switch would turn any earlier
+    // corruption of `.text` into the trusted reference.
+    crate::exophoenix::golden_mirror::init_golden_mirror();
+    if crate::exophoenix::golden_mirror::is_complete() {
+        crate::arch::x86_64::boot_display::stage_ok("PHOENIX MIRROR");
+    } else {
+        crate::arch::x86_64::terminal::debug_write(
+            "[ExoPhoenix] miroir de référence INCOMPLET au démarrage\n".as_bytes(),
+        );
+    }
 }
 
 #[cfg(all(target_os = "none", not(kani)))]
