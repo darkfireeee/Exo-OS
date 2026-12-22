@@ -1,13 +1,13 @@
 # Exo-OS Security Architecture Overview
 
-Exo-OS implements a defense-in-depth security model combining verified boot, hardware-enforced kernel invariants, capability-based access control, constant-time cryptography, and isolated Ring 1 security services.
+Exo-OS implements a defense-in-depth security model combining verified boot, hardware-enforced kernel invariants, capability-based access control, constant-time cryptography, and isolated logical Stratum 1 (hardware DPL 3) security services.
 
 > **Important disambiguation** — Three distinct components share related names in the repository and must not be conflated:
 >
 > | Component | Location | Privilege / Scope | Responsibility |
 > |---|---|---|---|
 > | **ExoShield v1.0 (kernel)** | `kernel/src/security/exo*.rs` | Ring 0 (boot & runtime) | Hardware invariants (IOMMU, CET, PKS), temporal capabilities, chained P0 ledger, NMI watchdog |
-> | **`exo_shield` server** | `servers/exo_shield/` | Ring 1, IPC endpoint `10` | NGAV scan engine, signature updates, behavioral/ML detection, quarantine, forensics |
+> | **`exo_shield` server** | `servers/exo_shield/` | Logical Stratum 1 (DPL 3), IPC endpoint `10` | NGAV scan engine, signature updates, behavioral/ML detection, quarantine, forensics |
 > | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0 dual-kernel (A/B) | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
 
 See also:
@@ -66,7 +66,7 @@ Signing workflow (`tools/kernel_signer` / `Makefile`):
 kernel/src/security/
 ├── mod.rs                # Facade, SECURITY_READY atomic flag, re-exports
 ├── lifecycle.rs          # security_init(), periodic checks, ProductionSecurityStatus
-├── ipc_policy.rs         # 51-route default-deny inter-service IPC allowlist
+├── ipc_policy.rs         # 118-route default-deny inter-service IPC allowlist
 ├── shield_feed.rs        # Non-blocking 256-entry ring buffer kernel → exo_shield
 ├── access_control/       # ObjectKind mapping and access checker
 ├── audit/                # Operational ring-buffer audit logger + syscall audit
@@ -133,7 +133,7 @@ Exo-OS enforces capabilities using two distinct, real tables:
 
 ### IPC Policy Allowlist (`kernel/src/security/ipc_policy.rs`)
 
-- Enforces a compile-time allowlist of **51 authorized `(src_class → dst_class)` routes** (default-deny).
+- Enforces a compile-time allowlist of **118 authorized `(src_class → dst_class)` routes** (default-deny, verified 1:1 against `servers/ipc_router/src/exocordon.rs` by `tools/check_ipc_policy_mirror.py`).
 - Denials are audited to `ExoLedger` and return `EACCES`.
 - `register_service_class` prevents dynamic PIDs from impersonating `Init` or `Broker`.
 
@@ -169,7 +169,7 @@ ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Arg
 
 ## 5. Kernel → `exo_shield` Security Feed
 
-`kernel/src/security/shield_feed.rs` provides a non-blocking, lock-light 256-entry ring buffer forwarding real kernel security events (`PROCESS`, `SYSCALL`, `MEMORY`, `NETWORK`, `IPC`, `CAPABILITY`) to the Ring 1 `exo_shield` server via `SYS_EXO_SHIELD_DRAIN`. If the server lags behind, the kernel drops events and increments `DROPPED` rather than blocking hot paths — kernel enforcement (`capability`, `zero_trust`, `ipc_policy`, `exoledger`) always remains authoritative.
+`kernel/src/security/shield_feed.rs` provides a non-blocking, lock-light 256-entry ring buffer forwarding real kernel security events (`PROCESS`, `SYSCALL`, `MEMORY`, `NETWORK`, `IPC`, `CAPABILITY`) to the logical Stratum 1 (DPL 3) `exo_shield` server via `SYS_EXO_SHIELD_DRAIN`. If the server lags behind, the kernel drops events and increments `DROPPED` rather than blocking hot paths — kernel enforcement (`capability`, `zero_trust`, `ipc_policy`, `exoledger`) always remains authoritative.
 
 ---
 

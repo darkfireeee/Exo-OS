@@ -1,6 +1,6 @@
 # Exo-OS System Overview
 
-Exo-OS (`v0.2.0 "Strata"`) is a capability-based **hybrid Rust kernel** (`~177k` non-blank, non-comment lines across `775` `.rs` files in `kernel/src/`, release binary `~29.5 MiB`) for `x86_64`. It is positioned as a **reproducible research platform** focused on **ExoPhoenix** (Ring 0 fault survival and bounded service restart) and **hardware-enforced confinement** — see [`../../CLAIMS.md`](../../CLAIMS.md).
+Exo-OS (`v0.2.0 "Strata"`) is a capability-based **hybrid Rust kernel** (`168,849` non-blank, non-comment lines across `741` non-test `.rs` files in `kernel/src/`; `174,022` across `764` total `.rs` files; release binary `~29.5 MiB`) for `x86_64`. It is positioned as a **reproducible research platform** focused on **ExoPhoenix** (Ring 0 fault survival and bounded service restart) and **hardware-enforced confinement** — see [`../../CLAIMS.md`](../../CLAIMS.md).
 
 Ring 0 keeps low-level hardware primitives, scheduling, IPC, security enforcement, and ExoFS for performance, while system services, hardware drivers, the network stack, and the graphical compositor run in isolated unprivileged/supervised processes communicating over fixed-size, capability-checked IPC.
 
@@ -88,7 +88,7 @@ After `arch_boot_init()` completes early `x86_64` setup, `kernel_init(cpu_count)
 
 ---
 
-## Ring 1 Supervision & Booted Services
+## Logical Stratum 1 Supervision & Booted Services (Hardware DPL 3)
 
 `init_server` (PID 1) supervises the system service DAG (verified by `tools/check_service_order.py`). In the current codebase, the canonical `ServiceClass` IDs defined in `libs/exo-srv-rt/src/lib.rs` (mirroring `kernel::security::ipc_policy::ServiceClass`) are:
 
@@ -96,12 +96,12 @@ After `arch_boot_init()` completes early `x86_64` setup, `kernel_init(cpu_count)
 | :--- | :---: | :--- |
 | `SVC_INIT_SERVER` | `0` | Root supervisor and service DAG bootstrap (`init_server`) |
 | `SVC_IPC_BROKER` | `1` | IPC message routing and endpoint registry (`ipc_router`) |
-| `SVC_MEMORY_SERVER` | `2` | Ring 1 shared memory allocation (`memory_server`) |
+| `SVC_MEMORY_SERVER` | `2` | Logical Stratum 1 shared memory allocation (`memory_server`) |
 | `SVC_VFS_SERVER` | `3` | Virtual File System over ExoFS (`vfs_server`) |
-| `SVC_CRYPTO_SERVER` | `4` | Cryptographic primitives and TLS isolation (`crypto_server`) |
+| `SVC_CRYPTO_SERVER` | `4` | Cryptographic primitives and internal `ExoIPC-KX` session isolation (`crypto_server`) |
 | `SVC_DEVICE_SERVER` | `5` | Hardware device enumeration and claims (`device_server`) |
 | `SVC_NETWORK_SERVER` | `6` | ExoNet V5 TCP/UDP/IP/DNS/Unix stack (`network_server`) |
-| `SVC_SCHEDULER_SERVER` | `7` | Ring 1 cooperative scheduling service (`scheduler_server`) |
+| `SVC_SCHEDULER_SERVER` | `7` | Logical Stratum 1 cooperative scheduling service (`scheduler_server`) |
 | `SVC_INPUT_SERVER` | `8` | Keyboard and mouse event multiplexer (`input_server`) |
 | `SVC_TTY_SERVER` | `9` | Virtual terminal manager and ANSI emulation (`tty_server`) |
 | `SVC_FB_SERVER` | `10` | Framebuffer MMIO guardian and `SurfaceGrant` scanout (`fb_server`) |
@@ -122,16 +122,16 @@ In addition, `Makefile` packages `exo-fat-server`, `exo-ext-server`, `exo-e1000-
 
 | Rule | Requirement |
 | :--- | :--- |
-| **SRV-02** | Ring 1 crates outside `crypto_server` and shared kernel-space crates must not import `blake3` or `chacha20poly1305` (specifically enforced on `libs/exo_types`). |
+| **SRV-02** | Logical Stratum 1 crates outside `crypto_server` and shared kernel-space crates must not import `blake3` or `chacha20poly1305` (specifically enforced on `libs/exo_types`). |
 | **IPC-02** | Wire and protocol types must be `Sized` and fixed-size (`#[repr(C)]`, `FixedString<N>`, `FixedVec<T, N>`). No `&str`, `Vec`, `String`, or `Box` in wire envelopes. |
 | **IPC-03** | `IpcMessage.sender_pid: u32` is populated by the kernel and unforgeable from Ring 3. |
 | **IPC-04** | Inline IPC payload is capped at **192 bytes** (`IpcMessage` = **200 bytes**). Larger transfers use shared memory handles. |
-| **CAP-01** | Ring 1 servers verify their `CapToken` via `verify_cap_token()` (`subtle::ConstantTimeEq`) at startup. |
-| **PHX-02** | Ring 0 and Ring 1 binaries are `#![no_std]` with `panic = "abort"`. |
+| **CAP-01** | Logical Stratum 1 servers verify their `CapToken` via `verify_cap_token()` (`subtle::ConstantTimeEq`) at startup. |
+| **PHX-02** | Ring 0 and logical Stratum 1 binaries are `#![no_std]` with `panic = "abort"`. |
 | **EMERGENCY-01** | `EmergencyPool` must be initialized before the hybrid heap allocator, scheduler, or IPC. |
 
 > [!IMPORTANT]
-> **Doc-vs-code correction vs. early `VISION-STRATA.md`:** The May 2026 founding doc `docs/Vision v0.2.0/VISION-STRATA.md` marked Wayland, a compositor, and GUI apps as out of scope for `v0.2.0`. The actual codebase ships `servers/exo_compositor`, `libs/exo-ui`, `libs/wayland-rs/`, and `library/std/` (`target_os = "exo"`).
+> **Doc-vs-code correction vs. early `VISION-STRATA.md`:** The May 2026 founding doc `docs/archive/Vision v0.2.0/VISION-STRATA.md` marked Wayland, a compositor, and GUI apps as out of scope for `v0.2.0`. The actual codebase ships `servers/exo_compositor`, `libs/exo-ui`, `libs/wayland-rs/`, and `library/std/` (`target_os = "exo"`).
 
 ---
 

@@ -31,7 +31,7 @@ make iso
 │   ├── 2/2  Kernel B (debug, embeds Kernel A via KERNEL_A_IMAGE_PATH) → target/x86_64-unknown-none/debug/exo-os-kernel
 │   └──      Optional Ed25519 signing (_sign_kernel via exo-kernel-signer if .secrets/kernel_signing.seed exists)
 ├── rootfs-image (runs build-rootfs-binaries first)
-│   ├──      Ring 1 #![no_std] servers (x86_64-exo-userspace.json) → target/exofs-rootfs/sbin/
+│   ├──      Logical Stratum 1 (DPL 3) #![no_std] servers (x86_64-exo-userspace.json) → target/exofs-rootfs/sbin/
 │   ├──      exo-compositor + exosh + coreutils (x86_64-unknown-exo.json, Rust std) → target/exofs-rootfs/{sbin,bin}/
 │   ├──      Optional compat assets (exo-loader → /lib/ld-exo.so, musl-exo) when EXO_PROFILE=compat
 │   └──      exofs-mkroot → target/qemu/exofs-root.img (512M default)
@@ -42,7 +42,7 @@ make iso
     └──      grub-mkrescue --compress=xz → exo-os.iso
 ```
 
-> **Note on older docs:** `docs/kernel/BOOT_PAYLOADS_QEMU_RUNBOOK.md` still describes an older v0.1.0 pipeline (`build-boot-payloads`, `target/boot-payloads-stripped`, `EXO_BOOT_PAYLOAD_DIR`). The current `Makefile` uses `build-rootfs-binaries`, `rootfs-image`, and `exofs-mkroot`.
+> **Note on older docs:** `docs/archive/kernel/BOOT_PAYLOADS_QEMU_RUNBOOK.md` still describes an older v0.1.0 pipeline (`build-boot-payloads`, `target/boot-payloads-stripped`, `EXO_BOOT_PAYLOAD_DIR`). The current `Makefile` uses `build-rootfs-binaries`, `rootfs-image`, and `exofs-mkroot`.
 
 ### Security Profiles (`EXO_PROFILE`)
 
@@ -73,7 +73,7 @@ make verify-kernel   # Verifies signature (exits non-zero if not verified)
 | :--- | :--- |
 | `make build` | Build Kernel A (release) + Kernel B (debug) and sign if key exists |
 | `make release` | Build Kernel A (release) + Kernel B (release) and sign if key exists |
-| `make build-rootfs-binaries` | Compile Ring 1 servers, `exo-compositor`, `exosh`, and `coreutils` into `target/exofs-rootfs/` |
+| `make build-rootfs-binaries` | Compile logical Stratum 1 (DPL 3) servers, `exo-compositor`, `exosh`, and `coreutils` into `target/exofs-rootfs/` |
 | `make build-musl-exo` | Build the `musl-exo` C sysroot (`libc.a` + `crt1`/`Scrt1`/`rcrt1`) |
 | `make rootfs-image` | Build rootfs binaries and pack `target/qemu/exofs-root.img` (`512M`) |
 | `make iso` | Build debug `exo-os.iso` (`build` + `rootfs-image` + GRUB 2) |
@@ -81,6 +81,7 @@ make verify-kernel   # Verifies signature (exits non-zero if not verified)
 | `make iso-phoenix-resurrection` | Debug ISO with `EXOPHOENIX_RESCUE_TEST=1` and `qemu-compliance-exit` (`exo-os-phoenix.iso`) |
 | `make iso-release-phoenix-resurrection` | Release variant (`exo-os-phoenix-release.iso`) |
 | `make iso-phoenix-fault-test` | Release ISO with `EXO_PROFILE=compat`, probes, `qemu-compliance-exit`, and `phoenix-fault-injection` |
+| `make sbom` | Generate deterministic CycloneDX 1.5 SBOM + `SHA256SUMS` in `target/sbom/` |
 | `make clean` | Run `cargo clean` in `kernel/` and remove `iso_build/`, `exo-os.iso`, and QEMU log files |
 | `make info` | Print target, kernel binary sizes, GRUB version, and QEMU version |
 
@@ -153,7 +154,7 @@ For fast iteration on a single crate without rebuilding the full kernel (3–4 m
 
 | Log / Artifact | Purpose |
 | :--- | :--- |
-| `/tmp/e9k.txt` | Port `0xE9` debugcon output (boot stages, Ring 1 services, shell) |
+| `/tmp/e9k.txt` | Port `0xE9` debugcon output (boot stages, logical Stratum 1 services, shell) |
 | `/tmp/qemu-exoos.log` | QEMU `-d int,cpu_reset` trace (only enabled when `QEMU_INT_TRACE=1` is set for `make qemu`, to avoid disk slowdown) |
 | `/tmp/exoos-serial.log`, `/tmp/exoos-e9.log`, `/tmp/exoos-qemu-int.log` | Dedicated logs for `make qemu-headless-safe` |
 | `/tmp/qmp-sock` | QMP Unix socket for scripting/screenshots |
@@ -170,4 +171,4 @@ To enable verbose kernel interrupt tracing during `make qemu`:
 QEMU_INT_TRACE=1 make qemu
 ```
 
-Note on GRUB menu labels: `bootloader/grub.cfg` currently sets `timeout=0` and still displays `Exo-OS v0.1.0` strings in its menu entries (standard, VirtualBox text fallback, and `console=ttyS0` serial mode).
+Note on GRUB menu labels: `bootloader/grub.cfg` sets `timeout=0` and displays unified `Exo-OS v0.2.0` menu entries (standard, VirtualBox text fallback, and `console=ttyS0` serial mode).

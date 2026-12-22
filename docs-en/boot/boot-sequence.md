@@ -1,8 +1,8 @@
 # Exo-OS End-to-End Boot Sequence
 
-This document traces the complete Exo-OS boot sequence from firmware power-on through `exo-boot`, Ring 0 kernel initialization, userspace dynamic loading, and PID 1 (`init_server`) Ring 1 / Stratum 2 service startup.
+This document traces the complete Exo-OS boot sequence from firmware power-on through `exo-boot`, Ring 0 kernel initialization, userspace dynamic loading, and PID 1 (`init_server`) logical Stratum 1 (hardware DPL 3) / Stratum 2 service startup.
 
-> **Doc vs. Code Note**: Where older French documents (`docs/exo-boot/BOOT_SEQUENCE.md`, `docs/Vision v0.2.0/BOOT_SEQUENCE_STRATA.md`) differ from the current Rust implementation, this reference follows the actual code and calls out the difference inline.
+> **Doc vs. Code Note**: Where older French documents (`docs/archive/exo-boot/BOOT_SEQUENCE.md`, `docs/archive/Vision v0.2.0/BOOT_SEQUENCE_STRATA.md`) differ from the current Rust implementation, this reference follows the actual code and calls out the difference inline.
 
 ---
 

@@ -1,6 +1,6 @@
 # Driver Framework
 
-Exo-OS implements the **GI-03 Driver Framework** with a strict split between Ring 0 resource arbitration (IOMMU, DMA, PCI claims, IRQ routing) and isolated Ring 1 hardware driver processes.
+Exo-OS implements the **GI-03 Driver Framework** with a strict split between Ring 0 resource arbitration (IOMMU, DMA, PCI claims, IRQ routing) and isolated logical Stratum 1 (hardware DPL 3) hardware driver processes.
 
 ---
 
@@ -13,7 +13,7 @@ Exo-OS implements the **GI-03 Driver Framework** with a strict split between Rin
 | **Stratum 1 Control Plane** | `servers/device_server/` | GI-03 PCI registry, delegated claim validator (aligned with Ring 0 6-class hardware driver allowlist), multi-device release/reclamation, IOMMU fault ledger, hotplug queue, and power policy table (endpoint `6`; see [device_server](../servers/device-server.md)). |
 | **Ring 0 IRQ Routing** | `kernel/src/arch/x86_64/irq/` | `pic`, `routing`, `types`, and `watchdog` implementing the v10 IRQ state machine. |
 | **Driver Trait Library** | `drivers/src/lib.rs` (`exo-os-drivers`) | Pure `#![no_std]` universal traits (`ExoDriver`, `BlockDevice`, `InputDevice`, `AudioDevice`, `NetDevice`) and safe MMIO/IRQ helpers (`MmioRegion`, `DeviceHandle`, `IrqHandle`). |
-| **Ring 1 Drivers** | `drivers/*`, `servers/virtio_drivers/` | Concrete device drivers communicating over IPC and driver syscalls (`530..=549`). |
+| **Stratum 1 Drivers (DPL 3)** | `drivers/*`, `servers/virtio_drivers/` | Concrete device drivers communicating over IPC and driver syscalls (`530..=549`). |
 
 ---
 
@@ -40,12 +40,12 @@ Verified against `libs/exo-abi/src/numbers.rs`:
 | `SYS_MSI_CONFIG` | `544` | Configure an allocated MSI vector. |
 | `SYS_MSI_FREE` | `545` | Release an MSI lease handle. |
 | `SYS_PCI_SET_TOPOLOGY` | `546` | Record PCI parent/child bridge topology (allowed for `InitServer`, `DeviceServer`, `ExoShield`, and all 6 hardware driver classes; rejects confined callers and `child == parent` self-loops) for link retraining on `do_exit()`. |
-| `SYS_PCI_FIND_DEVICE` | `547` | Discover a PCI device by Vendor/Device/Class (trusted Ring 1 classes, rejects confined callers). |
+| `SYS_PCI_FIND_DEVICE` | `547` | Discover a PCI device by Vendor/Device/Class (trusted logical Stratum 1 classes, rejects confined callers). |
 | `SYS_IOPORT_READ` | `548` | Read from an authorized x86 I/O port. |
 | `SYS_IOPORT_WRITE` | `549` | Write to an authorized x86 I/O port. |
 
 > [!NOTE]
-> **Doc-vs-code note:** `docs/recast/ExoOS_Driver_Framework_v10.md` documents driver syscalls `530..=546`. The actual codebase extends this block with `SYS_PCI_FIND_DEVICE (547)`, `SYS_IOPORT_READ (548)`, and `SYS_IOPORT_WRITE (549)`.
+> **Doc-vs-code note:** `docs/archive/recast/ExoOS_Driver_Framework_v10.md` documents driver syscalls `530..=546`. The actual codebase extends this block with `SYS_PCI_FIND_DEVICE (547)`, `SYS_IOPORT_READ (548)`, and `SYS_IOPORT_WRITE (549)`.
 
 ---
 

@@ -1,9 +1,9 @@
 # Repository Layout
 
-Exo-OS uses **two separate Cargo workspaces** (because Cargo forbids nested workspaces and `libs/` mixes `#![no_std]` and `std` crates), plus the forked Rust standard library in `library/std/` and userspace apps in `userspace/`.
+Exo-OS uses **six separate lockfile-pinned Cargo workspaces** (root `Cargo.toml`, `exo-boot/`, `libs/`, `libs/wayland-rs/`, `userspace/`, and `tests/exo-compliance/`), plus the forked Rust standard library in `library/std/`.
 
 > [!NOTE]
-> The workspace members listed below are verified directly from root [`Cargo.toml`](../../Cargo.toml) and [`libs/Cargo.toml`](../../libs/Cargo.toml). Older specs in `docs/recast/` (such as `ExoOS_Architecture_v7.md` and `ExoOS_Arborescence_V4`) list outdated crate names (`exo-ipc`, `ipc_broker`, `virtio-block`) that do not exist in the current repository.
+> The workspace members listed below are verified directly from root [`Cargo.toml`](../../Cargo.toml) and [`libs/Cargo.toml`](../../libs/Cargo.toml). Older specs in `docs/archive/recast/` (such as `ExoOS_Architecture_v7.md` and `ExoOS_Arborescence_V4`) list outdated crate names (`exo-ipc`, `ipc_broker`, `virtio-block`) that do not exist in the current repository.
 
 ---
 
@@ -12,20 +12,20 @@ Exo-OS uses **two separate Cargo workspaces** (because Cargo forbids nested work
 | Path | Purpose |
 | :--- | :--- |
 | `bootloader/` | GRUB 2 and Multiboot2 configuration for ISO boot. |
-| `exo-boot/` | UEFI bootloader crate/sources (outside root workspace members). |
+| `exo-boot/` | UEFI bootloader standalone workspace (`exo-boot/Cargo.toml` + `Cargo.lock`). |
 | `loader/` | Early loader crate (in root workspace). |
-| `kernel/` | Ring 0 `#![no_std]` hybrid microkernel (`exo-os-kernel`). |
-| `drivers/` | Universal driver framework crate (`exo-os-drivers`) and Ring 1 hardware drivers. |
-| `servers/` | Ring 1 supervised system servers, Stratum 2 compositor, `exosh`, and `syscall_abi`. |
-| `libs/` | Separate Cargo workspace for ABI, wire protocols, Ring 1/Ring 3 runtimes, UI, and `wayland-rs/`. |
+| `kernel/` | Ring 0 `#![no_std]` hybrid Rust kernel (`exo-os-kernel`). |
+| `drivers/` | Universal driver framework crate (`exo-os-drivers`) and logical Stratum 1 (DPL 3) hardware drivers. |
+| `servers/` | Logical Stratum 1 (DPL 3) supervised system servers, Stratum 2 compositor, `exosh`, and `syscall_abi`. |
+| `libs/` | Separate Cargo workspace for ABI, wire protocols, logical Stratum 1 / Ring 3 runtimes, UI, and `wayland-rs/`. |
 | `library/std/` | Native port of `rust-lang/rust`'s `library/std` for `target_os = "exo"` (built via `-Z build-std`). |
 | `userspace/` | Userspace workspace containing `apps/` (including `exo-coreutils`) and `p3-probe`. |
-| `tests/` | `ring1-unit` (in root workspace) and `exo-compliance` (excluded, separate manifest). |
-| `tools/` | `exofs_mkroot`, `kernel_signer`, semgrep rules, AI agent orchestrator (`tools/agents/`), and audit scripts (`check_*.py`, `audit_constants.py`, `scan_unsafe_contracts.py`). |
-| `verification/` | Formal verification artifacts (TLA+ specs and related models). |
+| `tests/` | `ring1-unit` (in root workspace) and `exo-compliance` (standalone workspace). |
+| `tools/` | `exofs_mkroot`, `kernel_signer`, `generate_sbom.py`, semgrep rules, AI agent orchestrator (`tools/agents/`), and audit scripts (`check_*.py`, `audit_constants.py`, `scan_unsafe_contracts.py`). |
+| `verification/` | Verification artifacts and helper configs. |
 | `targets/` | Additional target JSON specs (e.g., `targets/x86_64-unknown-exo-pie.json`). |
-| `docs/` | Legacy French documentation archive, screenshots, and historical design docs. |
-| `docs-en/` | Current code-verified English documentation. |
+| `docs/` | 4 canonical showcase guides (`ARCHITECTURE.md`, `SECURITY_MODEL.md`, `EXOPHOENIX_BENCHMARK.md`, `HARDWARE_COMPATIBILITY.md`), TLA+ models (`Exo-OS-TLA+/`), `EQUIPE-IA.md`, and `docs/archive/` for legacy French docs. |
+| `docs-en/` | Deep code-verified English per-subsystem technical documentation. |
 
 Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, `x86_64-exo-loader.json`, `x86_64-unknown-exo.json`, and `x86_64-exo-os.json`.
 
@@ -98,7 +98,7 @@ Excluded from `libs/Cargo.toml`: `musl-exo` (C project), `vendors`, `wayland-rs`
 
 | Group | Crates |
 | :--- | :--- |
-| **Leaf ABI, Wire & Ring 1 Runtime** | `exo-abi`, `exo-wire`, `exo-srv-rt` |
+| **Leaf ABI, Wire & Stratum 1 Runtime** | `exo-abi`, `exo-wire`, `exo-srv-rt` |
 | **Fonts, UI & Formats** | `exo-font`, `exo-ui`, `exo-verity`, `exo-partition`, `exo-fscrypt`, `exo-fs-formats` |
 | **Shared Kernel-Space Libraries** | `exo_types`, `exo_allocator`, `exo_text`, `exo-observability`, `exo-service-catalog` |
 | **ExoPhoenix SSR** | `exo-phoenix-ssr` |
@@ -136,12 +136,13 @@ kernel/src/
 ## Key Audit & Verification Tools (`tools/`)
 
 - `tools/audit_constants.py` — Audits shared constants across layers.
-- `tools/check_abi_sync.py` — Checks ABI synchronization between Ring 0, Ring 1, and Ring 3.
+- `tools/check_abi_sync.py` — Checks ABI synchronization between Ring 0, logical Stratum 1, and Ring 3.
 - `tools/check_arch_asm_border.py` — Enforces architecture/assembly boundaries.
 - `tools/check_crate_dag.py` — Verifies crate dependency DAG.
-- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency.
+- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency (`118` routes).
 - `tools/check_module_hygiene.py` — Checks module size and structure hygiene.
 - `tools/check_phoenix_strata.py` — Validates ExoPhoenix Strata invariants.
-- `tools/check_service_order.py` — Verifies Ring 1 DAG startup order.
+- `tools/check_service_order.py` — Verifies logical Stratum 1 DAG startup order.
+- `tools/generate_sbom.py` — Generates deterministic CycloneDX 1.5 SBOM + `SHA256SUMS` across all 6 workspaces (`make sbom`).
 - `tools/scan_unsafe_contracts.py` — Enforces `// SAFETY:` comments before `unsafe` blocks.
 - `tools/semgrep-rules/` — Custom Semgrep rules (e.g., `exoos.yaml`).

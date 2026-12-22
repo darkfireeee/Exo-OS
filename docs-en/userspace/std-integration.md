@@ -1,6 +1,6 @@
 # Native Rust `std` Integration (`target_os = "exo"`)
 
-Exo-OS natively ports the official Rust standard library (`rust-lang/rust` `library/std`) to `target_os = "exo"` using the custom target specification `x86_64-unknown-exo.json`. This lets high-level userspace services and applications use real Rust `std` while preserving a strict `#![no_std]` boundary in Ring 0 and critical Ring 1 servers.
+Exo-OS natively ports the official Rust standard library (`rust-lang/rust` `library/std`) to `target_os = "exo"` using the custom target specification `x86_64-unknown-exo.json`. This lets high-level userspace services and applications use real Rust `std` while preserving a strict `#![no_std]` boundary in Ring 0 and critical logical Stratum 1 (hardware DPL 3) servers.
 
 ---
 
@@ -10,9 +10,9 @@ Exo-OS natively ports the official Rust standard library (`rust-lang/rust` `libr
 | :--- | :--- | :--- | :--- |
 | **Ring 0 (Kernel & Boot)** | `kernel/`, `loader/` | Strict `#![no_std]` (`core` + `alloc`) | `panic = "abort"` |
 | **ABI & Shared Types** | `libs/exo_types`, `libs/exo-phoenix-ssr`, `servers/syscall_abi` | Strict `#![no_std]` | `panic = "abort"` |
-| **Critical Ring 1 (Waves 0–2)** | `init_server`, `ipc_router`, `memory_server`, `device_server`, `crypto_server`, hardware drivers | `#![no_std]` (`core` + `alloc`) | `panic = "abort"` |
+| **Critical Stratum 1 (DPL 3, Waves 0–2)** | `init_server`, `ipc_router`, `memory_server`, `device_server`, `crypto_server`, hardware drivers | `#![no_std]` (`core` + `alloc`) | `panic = "abort"` |
 | **Runtime Foundation Libraries** | `libs/exo-syscall`, `libs/exo-alloc`, `libs/exo-rt`, `libs/exo-libc` | `#![no_std]` | `panic = "abort"` |
-| **High-Level Ring 1 & Ring 3** | `servers/exosh`, `servers/exo_compositor`, `userspace/apps/coreutils` (33 binaries) | **Real Rust `std`** (`-Z build-std=core,alloc,std,panic_abort`) | `panic = "abort"` |
+| **Stratum 2 & Userspace (DPL 3)** | `servers/exosh`, `servers/exo_compositor`, `userspace/apps/coreutils` (33 binaries) | **Real Rust `std`** (`-Z build-std=core,alloc,std,panic_abort`) | `panic = "abort"` |
 
 ---
 
@@ -105,7 +105,7 @@ Verified directly against `library/std/src/os/exo/mod.rs` (submodules: `ffi.rs`,
 | **Free functions** | `sigaction_0syscall`, `sigprocmask_0syscall`, `fork()`, `memfd_create(name_cstr: &[u8], flags: u32) -> io::Result<i32>` (`SYS_MEMFD_CREATE = 319`) |
 | **`std::os::exo::prelude`** | Re-exports `io::*`, `ffi::{OsStrExt, OsStringExt}`, and `{CapTokenExt, ExoFsExt, ExoPledgeExt, PhoenixSafeExt}` |
 
-> **Doc-vs-code correction:** Earlier French documentation (`docs/std_integration.md`) described aspirational names that do not match the actual `library/std/src/os/exo/mod.rs` API:
+> **Doc-vs-code correction:** Earlier French documentation (`docs/archive/std_integration.md`) described aspirational names that do not match the actual `library/std/src/os/exo/mod.rs` API:
 > - `CapTokenExt` implements `current_process_token()` and `delegate_to()` (not `clone_for_child()` / `delegate()`).
 > - `ExoFsExt` implements `exofs_stat()` and `exofs_generation()` (not `snapshot()` / `bptree_search()` / `xattr_get()` / `xattr_set()`).
 > - `PhoenixSafe` is a trait paired with `PhoenixSafeExt::trigger_resurrection()` via `SYS_EXO_RESURRECT = 523` (not a `PhoenixSafe<T>` arena wrapper calling `SYS_PHOENIX_CHECKPOINT = 548`).
