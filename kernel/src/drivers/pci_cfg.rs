@@ -603,3 +603,36 @@ pub fn sys_wait_link_retraining_for_pid(pid: u32, timeout_ms: u64) -> Result<boo
         spin_loop();
     }
 }
+
+/// Returns `true` if PCI function `(bus, dev, func)` is a network controller
+/// (`class_code == 0x02` or VirtIO-Net `0x1AF4:0x1000`/`0x1041`).
+pub fn is_pci_network_bdf(bus: u8, dev: u8, func: u8) -> bool {
+    for idx in 0..crate::exophoenix::stage0::b_device_count() {
+        if let Some(entry) = crate::exophoenix::stage0::b_device(idx) {
+            if entry.bus == bus && entry.device == dev && entry.function == func {
+                return crate::memory::dma::iommu::is_pci_network_device(
+                    entry.vendor_id,
+                    entry.device_id,
+                    entry.class_code,
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let bdf = PciBdf { bus, dev, func };
+        let id = pci_cfg_read32(bdf, 0x00);
+        let vendor_id = (id & 0xFFFF) as u16;
+        if vendor_id == 0xFFFF || vendor_id == 0x0000 {
+            return false;
+        }
+        let device_id = ((id >> 16) & 0xFFFF) as u16;
+        let class_code = ((pci_cfg_read32(bdf, PCI_CLASS_REV_OFFSET) >> 24) & 0xFF) as u8;
+        crate::memory::dma::iommu::is_pci_network_device(vendor_id, device_id, class_code)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        false
+    }
+}

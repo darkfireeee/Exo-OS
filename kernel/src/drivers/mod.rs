@@ -29,7 +29,7 @@ pub use dma::{
 pub use iommu::{
     domain_of_pid, ensure_domain_for_pid, iommu_init, pid_of_domain, release_domain_for_pid,
 };
-pub use pci_cfg::PciDeviceInfo;
+pub use pci_cfg::{is_pci_network_bdf, PciDeviceInfo};
 pub use pci_topology::PciError as TopoError;
 
 pub fn init() {
@@ -232,34 +232,23 @@ fn quiescence(pid: u32) {
 }
 
 #[inline]
-fn revoke_dma(pid: u32) {
-    dma::revoke_all_map_for_pid(pid);
-}
-
+fn revoke_dma(pid: u32) { dma::revoke_all_map_for_pid(pid); }
 #[inline]
-fn revoke_alloc(pid: u32) {
-    dma::revoke_all_alloc_for_pid(pid);
-}
-
+fn revoke_alloc(pid: u32) { dma::revoke_all_alloc_for_pid(pid); }
 #[inline]
-fn revoke_mmio(pid: u32) {
-    dma::revoke_all_mmio(pid);
-}
-
+fn revoke_mmio(pid: u32) { dma::revoke_all_mmio(pid); }
 #[inline]
 fn revoke_irq(pid: u32) {
     crate::arch::x86_64::irq::routing::revoke_all_irq_for_pid(pid);
     let _ = release_all_msi_for_pid(pid);
 }
-
 #[inline]
-fn revoke_claims(pid: u32) {
-    device_claims::revoke_claims_for_pid(pid);
-}
+fn revoke_claims(pid: u32) { device_claims::revoke_claims_for_pid(pid); }
 
 pub fn driver_do_exit(pid: u32) {
     bus_master_disable(pid);
     quiescence(pid);
+    iommu::revoke_nic_vtd_for_pid(pid);
     revoke_dma(pid);
     revoke_alloc(pid);
     revoke_mmio(pid);

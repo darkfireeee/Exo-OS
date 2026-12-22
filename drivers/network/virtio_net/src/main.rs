@@ -15,7 +15,8 @@ mod virtqueue;
 
 use grant_bridge::VirtioNetGrantBridge;
 use config::{
-    PAGE_SIZE, VIRTIO_F_VERSION_1, VIRTIO_NET_F_MAC, VIRTIO_PCI_COMMON_DEVICE_FEATURE,
+    PAGE_SIZE, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VIRTIO_NET_F_MAC,
+    VIRTIO_PCI_COMMON_DEVICE_FEATURE,
     VIRTIO_PCI_COMMON_DEVICE_FEATURE_SELECT, VIRTIO_PCI_COMMON_DEVICE_STATUS,
     VIRTIO_PCI_COMMON_DRIVER_FEATURE, VIRTIO_PCI_COMMON_DRIVER_FEATURE_SELECT,
     VIRTIO_PCI_COMMON_QUEUE_DESC, VIRTIO_PCI_COMMON_QUEUE_DEVICE, VIRTIO_PCI_COMMON_QUEUE_DRIVER,
@@ -119,7 +120,8 @@ impl VirtioHardware {
                 self.fail_device();
                 return Err(syscall::ENODEV);
             }
-            self.negotiated_features = offered & (VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC);
+            self.negotiated_features =
+                offered & (VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC);
             self.write_features(self.negotiated_features);
             self.set_status(
                 VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,

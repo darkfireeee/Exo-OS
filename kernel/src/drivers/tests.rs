@@ -165,4 +165,96 @@ pub mod smp_tests {
             MEMORY_REGION_COUNT = old_count;
         }
     }
+
+    #[test]
+    fn test_04_nic_shared_translated_domain_and_dma_slpt_permissions() {
+        use crate::memory::dma::core::mapping::dma_direction_to_slpt_perms;
+        use crate::memory::dma::core::types::{DmaDirection, DmaMapFlags};
+        use crate::memory::dma::iommu::{
+            is_phys_range_protected_from_device_dma, DomainType, PciBdf, IOMMU_DOMAINS,
+        };
+
+        // 1. Verify strict directional SLPT permissions for NetGrant buffers.
+        assert_eq!(
+            dma_direction_to_slpt_perms(DmaDirection::ToDevice, DmaMapFlags::NONE),
+            Some((true, false)),
+            "TX NetGrant must be device read-only"
+        );
+        assert_eq!(
+            dma_direction_to_slpt_perms(DmaDirection::FromDevice, DmaMapFlags::NONE),
+            Some((false, true)),
+            "RX NetGrant must be device write-only"
+        );
+        assert_eq!(
+            dma_direction_to_slpt_perms(DmaDirection::Bidirection, DmaMapFlags::NONE),
+            Some((true, true)),
+            "Descriptor rings must be R+W"
+        );
+        assert_eq!(
+            dma_direction_to_slpt_perms(DmaDirection::None, DmaMapFlags::NONE),
+            None
+        );
+        assert_eq!(
+            dma_direction_to_slpt_perms(DmaDirection::Bidirection, DmaMapFlags::READ_ONLY),
+            Some((true, false))
+        );
+        assert_eq!(
+            dma_direction_to_slpt_perms(DmaDirection::Bidirection, DmaMapFlags::WRITE_ONLY),
+            Some((false, true))
+        );
+
+        // 2. Verify Ring 0 protected memory ranges cannot enter any device SLPT.
+        assert!(is_phys_range_protected_from_device_dma(0x0000_0000, 4096)); // null page
+        assert!(is_phys_range_protected_from_device_dma(0x0010_0000, 4096)); // Kernel A
+        assert!(is_phys_range_protected_from_device_dma(0x0100_0000, 4096)); // ExoPhoenix SSR
+        assert!(!is_phys_range_protected_from_device_dma(0x0400_0000, 4096)); // normal DMA RAM
+
+        // 3. Verify shared persistent NIC domain binding between NIC driver (primary)
+        //    and network_server (NetGrant peer).
+        if IOMMU_DOMAINS.domain_count() == 0 {
+            IOMMU_DOMAINS.init();
+        }
+        let nic_dom = IOMMU_DOMAINS
+            .create_domain(DomainType::Translated, 0x0001_0000_0000, 0x0001_1000_0000)
+            .expect("create NIC translated domain");
+        let nic_bdf = PciBdf::new(0, 4, 0);
+        let _ = IOMMU_DOMAINS.with_domain_mut(nic_dom, |d| {
+            let _ = d.attach_device(nic_bdf);
+            d.activate();
+        });
+        assert_eq!(IOMMU_DOMAINS.find_domain_for_bdf(nic_bdf), Some(nic_dom));
+
+        let net_srv_pid = 8801u32;
+        let nic_drv_pid = 8802u32;
+        assert_eq!(
+            crate::drivers::iommu::bind_pid_to_nic_domain(net_srv_pid, nic_dom, false),
+            Ok(nic_dom)
+        );
+        assert_eq!(
+            crate::drivers::iommu::bind_pid_to_nic_domain(nic_drv_pid, nic_dom, true),
+            Ok(nic_dom)
+        );
+        // Primary hardware driver is the SIGKILL target for hardware DMAR faults on `nic_dom`.
+        assert_eq!(crate::drivers::iommu::pid_of_domain(nic_dom), Some(nic_drv_pid));
+        assert_eq!(
+            crate::drivers::iommu::domain_of_pid(net_srv_pid).ok(),
+            Some(nic_dom)
+        );
+        assert_eq!(
+            crate::drivers::iommu::domain_of_pid(nic_drv_pid).ok(),
+            Some(nic_dom)
+        );
+
+        // Detaching peer or driver MUST NOT destroy the persistent hardware NIC domain.
+        crate::drivers::iommu::release_domain_for_pid(net_srv_pid);
+        assert!(IOMMU_DOMAINS.with_domain(nic_dom, |d| d.is_active()) == Some(true));
+        assert_eq!(crate::drivers::iommu::pid_of_domain(nic_dom), Some(nic_drv_pid));
+
+        crate::drivers::iommu::release_domain_for_pid(nic_drv_pid);
+        assert!(IOMMU_DOMAINS.with_domain(nic_dom, |d| d.is_active()) == Some(true));
+        assert_eq!(crate::drivers::iommu::pid_of_domain(nic_dom), None);
+
+        // Cleanup synthetic test domain.
+        let _ = IOMMU_DOMAINS.destroy_domain(nic_dom);
+    }
 }

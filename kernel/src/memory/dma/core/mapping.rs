@@ -124,6 +124,35 @@ pub struct IovaAllocator {
 unsafe impl Sync for IovaAllocator {}
 unsafe impl Send for IovaAllocator {}
 
+/// Translates a `(DmaDirection, DmaMapFlags)` pair into strict Intel VT-d SLPT
+/// leaf `(read, write)` permissions (device perspective).
+#[inline]
+pub const fn dma_direction_to_slpt_perms(
+    direction: DmaDirection,
+    flags: DmaMapFlags,
+) -> Option<(bool, bool)> {
+    let (mut read, mut write) = match direction {
+        // CPU -> Device (TX): device reads RAM only.
+        DmaDirection::ToDevice => (true, false),
+        // Device -> CPU (RX): device writes RAM only.
+        DmaDirection::FromDevice => (false, true),
+        // Rings / descriptors / bidirectional buffers.
+        DmaDirection::Bidirection => (true, true),
+        DmaDirection::None => return None,
+    };
+    if (flags.0 & DmaMapFlags::READ_ONLY.0) != 0 {
+        write = false;
+    }
+    if (flags.0 & DmaMapFlags::WRITE_ONLY.0) != 0 {
+        read = false;
+    }
+    if !read && !write {
+        None
+    } else {
+        Some((read, write))
+    }
+}
+
 impl IovaAllocator {
     const fn new() -> Self {
         const EMPTY_MAPPING: Option<DmaMapping> = None;
@@ -151,8 +180,11 @@ impl IovaAllocator {
 
     /// Maps `phys` -> IOVA of `size` bytes.
     ///
-    /// In passthrough mode: IOVA == phys (no actual allocation).
-    /// In IOMMU mode: bump pointer in [IOVA_BASE, IOVA_BASE+IOVA_SIZE).
+    /// - In passthrough mode: IOVA == phys (no actual allocation).
+    /// - In IOMMU mode with an active `DomainType::Translated` domain that has a real SLPT
+    ///   (and without `BYPASS_IOMMU`): allocates an IOVA strictly inside the domain's window,
+    ///   rejects protected Kernel A/SSR/Pool R3 physical ranges, populates every 4 KiB SLPT leaf
+    ///   with direction-enforced `(R, W)` permissions, and flushes IOTLB if `CAP.CM == 1`.
     pub fn map(
         &self,
         phys: PhysAddr,
@@ -161,7 +193,15 @@ impl IovaAllocator {
         flags: DmaMapFlags,
         domain: IommuDomainId,
     ) -> Result<IovaAddr, DmaError> {
-        // Validate alignment.
+        use crate::memory::dma::iommu::domain::{DomainType, IOMMU_DOMAINS, SLPT_MUTATION_LOCK};
+        use crate::memory::dma::iommu::intel_vtd::{
+            is_phys_range_protected_from_device_dma, INTEL_VTD,
+        };
+        use crate::memory::dma::iommu::page_table::{
+            iommu_map_levels, iommu_unmap_levels, BuddyIommuFrameAlloc,
+        };
+
+        // Validate alignment & size.
         if size == 0 {
             return Err(DmaError::InvalidParams);
         }
@@ -184,32 +224,142 @@ impl IovaAllocator {
             return Ok(iova);
         }
 
-        // IOMMU mode: allocates an IOVA range, except when an explicit
-        // physical DMA address is requested for a device still attached in
-        // passthrough.
-        let mut inner = self.inner.lock();
-        if inner.count >= MAX_DMA_MAPPINGS {
-            return Err(DmaError::OutOfMemory);
-        }
-
-        let iova = if flags.contains(DmaMapFlags::BYPASS_IOMMU) {
-            IovaAddr::new(phys.as_u64())
+        let translated_slpt = if flags.contains(DmaMapFlags::BYPASS_IOMMU) {
+            None
         } else {
-            let iova = IovaAddr::new(inner.next);
-            inner.next = inner.next.wrapping_add(size_aligned as u64);
-            if inner.next >= IOVA_BASE + IOVA_SIZE {
-                // Wrap-around: reuse not supported yet.
-                return Err(DmaError::OutOfMemory);
-            }
-            iova
+            IOMMU_DOMAINS.with_domain(domain, |d| {
+                if d.domain_type == DomainType::Translated {
+                    Some((d.is_active(), d.page_table_phys(), d.iova_limit != 0))
+                } else {
+                    None
+                }
+            })
+            .flatten()
         };
 
-        // Insert into first free slot.
-        let slot = inner
-            .active
-            .iter_mut()
-            .find(|s| s.is_none())
-            .ok_or(DmaError::OutOfMemory)?;
+        // Enforce strict SLPT invariants when mapping into a Translated domain with a real SLPT.
+        let mut slpt_root_to_map: Option<(PhysAddr, bool, bool)> = None;
+        let mut domain_iova: Option<IovaAddr> = None;
+
+        if let Some((active, slpt_opt, has_window)) = translated_slpt {
+            if !active {
+                return Err(DmaError::IommuFault);
+            }
+            if let Some(slpt_root) = slpt_opt {
+                if (phys.as_u64() & (PAGE_SIZE as u64 - 1)) != 0 {
+                    return Err(DmaError::MisalignedBuffer);
+                }
+                if is_phys_range_protected_from_device_dma(phys.as_u64(), size_aligned as u64) {
+                    return Err(DmaError::IommuFault);
+                }
+                let (read, write) =
+                    dma_direction_to_slpt_perms(direction, flags).ok_or(DmaError::InvalidParams)?;
+                if has_window {
+                    let allocated = IOMMU_DOMAINS
+                        .with_domain(domain, |d| d.alloc_iova(size_aligned))
+                        .flatten()
+                        .ok_or(DmaError::OutOfMemory)?;
+                    domain_iova = Some(allocated);
+                }
+                slpt_root_to_map = Some((slpt_root, read, write));
+            }
+        }
+
+        let iova = {
+            let mut inner = self.inner.lock();
+            if inner.count >= MAX_DMA_MAPPINGS {
+                return Err(DmaError::OutOfMemory);
+            }
+
+            if let Some(allocated) = domain_iova {
+                allocated
+            } else if flags.contains(DmaMapFlags::BYPASS_IOMMU) {
+                IovaAddr::new(phys.as_u64())
+            } else {
+                let next_end = inner.next.checked_add(size_aligned as u64).ok_or(DmaError::OutOfMemory)?;
+                if next_end >= IOVA_BASE + IOVA_SIZE {
+                    return Err(DmaError::OutOfMemory);
+                }
+                let allocated = IovaAddr::new(inner.next);
+                inner.next = next_end;
+                allocated
+            }
+        };
+
+        // Populate every 4 KiB page in the hardware SLPT before exposing the mapping.
+        if let Some((slpt_root, read, write)) = slpt_root_to_map {
+            let levels = INTEL_VTD.slpt_levels();
+            let snoop = INTEL_VTD.snoop_control_supported();
+            let page_count = size_aligned / PAGE_SIZE;
+
+            let _slpt_guard = SLPT_MUTATION_LOCK.lock();
+            let mut alloc = BuddyIommuFrameAlloc;
+            let mut mapped_pages = 0usize;
+
+            while mapped_pages < page_count {
+                let off = (mapped_pages * PAGE_SIZE) as u64;
+                let page_iova = IovaAddr::new(iova.as_u64() + off);
+                let page_phys = PhysAddr::new(phys.as_u64() + off);
+                // SAFETY: `slpt_root` is a valid buddy-allocated SLPT root in the kernel physmap;
+                // serialized by `SLPT_MUTATION_LOCK`.
+                let res = unsafe {
+                    iommu_map_levels(
+                        slpt_root,
+                        levels,
+                        page_iova,
+                        page_phys,
+                        read,
+                        write,
+                        snoop,
+                        &mut alloc,
+                    )
+                };
+                if let Err(err) = res {
+                    for rb in 0..mapped_pages {
+                        let rb_iova = IovaAddr::new(iova.as_u64() + (rb * PAGE_SIZE) as u64);
+                        // SAFETY: rolling back pages mapped earlier in this loop under `SLPT_MUTATION_LOCK`.
+                        let _ = unsafe { iommu_unmap_levels(slpt_root, levels, rb_iova) };
+                    }
+                    return Err(err);
+                }
+                mapped_pages += 1;
+            }
+            drop(_slpt_guard);
+
+            // Under Intel VT-d Caching Mode (`CAP.CM == 1`, e.g. QEMU `caching-mode=on`),
+            // negative (Not-Present) entries may be cached in the IOTLB and must be flushed
+            // after transitioning leaf entries from Not-Present -> Present.
+            if INTEL_VTD.caching_mode_active() {
+                // SAFETY: CPL 0; hardware IOTLB flush for validated translated domain.
+                unsafe {
+                    INTEL_VTD.flush_iotlb_for_iommu_domain(domain, iova.as_u64());
+                }
+            }
+            let _ = IOMMU_DOMAINS.with_domain(domain, |d| {
+                d.stats.mappings_created.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+
+        // Record active mapping in the table.
+        let mut inner = self.inner.lock();
+        let Some(slot) = inner.active.iter_mut().find(|s| s.is_none()) else {
+            drop(inner);
+            if let Some((slpt_root, _, _)) = slpt_root_to_map {
+                let levels = INTEL_VTD.slpt_levels();
+                let _slpt_guard = SLPT_MUTATION_LOCK.lock();
+                for p in 0..(size_aligned / PAGE_SIZE) {
+                    let page_iova = IovaAddr::new(iova.as_u64() + (p * PAGE_SIZE) as u64);
+                    // SAFETY: rolling back freshly mapped pages after slot-table exhaustion.
+                    let _ = unsafe { iommu_unmap_levels(slpt_root, levels, page_iova) };
+                }
+                drop(_slpt_guard);
+                // SAFETY: CPL 0; flush IOTLB after rollback unmap.
+                unsafe {
+                    INTEL_VTD.flush_iotlb_for_iommu_domain(domain, iova.as_u64());
+                }
+            }
+            return Err(DmaError::OutOfMemory);
+        };
         *slot = Some(DmaMapping::new(
             phys,
             iova,
@@ -219,44 +369,102 @@ impl IovaAllocator {
             domain,
         ));
         inner.count += 1;
-
         drop(inner);
+
         self.stats_allocs.fetch_add(1, Ordering::Relaxed);
         self.stats_bytes
             .fetch_add(size_aligned as u64, Ordering::Relaxed);
         Ok(iova)
     }
 
-    /// Frees an IOVA mapping.
+    /// Revokes an IOVA mapping: clears every 4 KiB SLPT leaf, flushes CPU cache lines if
+    /// `ECAP.C == 0`, and executes synchronous hardware VT-d IOTLB invalidation BEFORE
+    /// returning so callers can safely free physical frames without DMA use-after-free.
     pub fn unmap(&self, iova: IovaAddr, domain: IommuDomainId) -> Result<(), DmaError> {
+        use crate::memory::dma::iommu::domain::{DomainType, IOMMU_DOMAINS, SLPT_MUTATION_LOCK};
+        use crate::memory::dma::iommu::intel_vtd::INTEL_VTD;
+        use crate::memory::dma::iommu::page_table::iommu_unmap_levels;
+
         if self.is_passthrough() {
             self.stats_frees.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
-        let mut inner = self.inner.lock();
-        for slot in inner.active.iter_mut() {
-            if let Some(ref m) = slot {
-                if m.iova_base == iova && m.domain == domain {
-                    let rc = m.dec_ref();
-                    if rc == 0 {
-                        // Invalidate IOMMU TLB for this IOVA in the domain.
-                        // SAFETY: CPL 0; flush_iotlb_domain verifies its own VT-d guard.
-                        unsafe {
-                            crate::memory::dma::iommu::intel_vtd::INTEL_VTD
-                                .flush_iotlb_domain(domain.0 as u16, iova.0);
+        let removed = {
+            let mut inner = self.inner.lock();
+            let mut found = None;
+            for slot in inner.active.iter_mut() {
+                if let Some(ref m) = slot {
+                    if m.iova_base == iova && m.domain == domain {
+                        let rc = m.dec_ref();
+                        if rc == 0 {
+                            let info = (m.iova_base, m.size, m.flags, m.domain);
+                            *slot = None;
+                            inner.count -= 1;
+                            found = Some(Some(info));
+                        } else {
+                            found = Some(None);
                         }
-                        *slot = None;
-                        inner.count -= 1;
-                        drop(inner);
-                        self.stats_frees.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
+                        break;
                     }
-                    return Ok(());
                 }
             }
+            found
+        };
+
+        let Some(entry_opt) = removed else {
+            return Err(DmaError::InvalidParams);
+        };
+        let Some((m_iova, m_size, m_flags, m_domain)) = entry_opt else {
+            return Ok(());
+        };
+
+        let slpt_root = if m_flags.contains(DmaMapFlags::BYPASS_IOMMU) {
+            None
+        } else {
+            IOMMU_DOMAINS
+                .with_domain(m_domain, |d| {
+                    if d.domain_type == DomainType::Translated {
+                        d.page_table_phys()
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+        };
+
+        if let Some(slpt_root) = slpt_root {
+            let levels = INTEL_VTD.slpt_levels();
+            let page_count = m_size / PAGE_SIZE;
+
+            // Step 1: Clear every SLPT leaf entry (+ clflush if ECAP.C == 0).
+            let _slpt_guard = SLPT_MUTATION_LOCK.lock();
+            for p in 0..page_count {
+                let page_iova = IovaAddr::new(m_iova.as_u64() + (p * PAGE_SIZE) as u64);
+                // SAFETY: `slpt_root` is a valid SLPT root in the kernel physmap; serialized.
+                let _ = unsafe { iommu_unmap_levels(slpt_root, levels, page_iova) };
+            }
+            drop(_slpt_guard);
+
+            // Step 2: Mandatory hardware IOTLB invalidation BEFORE caller frees physical RAM.
+            // SAFETY: CPL 0; domain-selective context & IOTLB invalidation for translated domain.
+            unsafe {
+                INTEL_VTD.flush_iotlb_for_iommu_domain(m_domain, m_iova.as_u64());
+            }
+
+            let _ = IOMMU_DOMAINS.with_domain(m_domain, |d| {
+                d.stats.mappings_freed.fetch_add(1, Ordering::Relaxed);
+                d.stats.tlb_invalidations.fetch_add(1, Ordering::Relaxed);
+            });
+        } else {
+            // SAFETY: CPL 0; flush_iotlb_domain verifies its own VT-d guard.
+            unsafe {
+                INTEL_VTD.flush_iotlb_domain(m_domain.0 as u16, m_iova.as_u64());
+            }
         }
-        Err(DmaError::InvalidParams)
+
+        self.stats_frees.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Maps a scatter-gather list into contiguous IOVA.
