@@ -3044,7 +3044,27 @@ mod tests_device_server {
             dispatch_request_with(&mut svc, &mut ops, exosh_ctx, DEVICE_MSG_STATS, &[]).status,
             syscall::EPERM
         );
-        assert!(svc.stats_snapshot().denied_requests >= 6);
+
+        // AudioServer has no inbound IPC edge to DeviceServer in ipc_policy.rs / exocordon.rs,
+        // so DEVICE_MSG_QUERY must also deny it (while AudioServer remains allowed to own PCI claims).
+        let audio_ctx = DispatchContext {
+            sender_pid: 23,
+            sender_class: syscall::SVC_AUDIO_SERVER,
+            sender_restrictions: 0,
+            self_pid: 6,
+        };
+        assert_eq!(
+            dispatch_request_with(
+                &mut svc,
+                &mut ops,
+                audio_ctx,
+                DEVICE_MSG_QUERY,
+                &encode_query(0, DEVICE_QUERY_STATS),
+            )
+            .status,
+            syscall::EPERM
+        );
+        assert!(svc.stats_snapshot().denied_requests >= 7);
     }
 
     #[test]
