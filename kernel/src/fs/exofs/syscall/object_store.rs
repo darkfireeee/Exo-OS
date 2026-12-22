@@ -94,6 +94,7 @@ impl ObjectStoreInner {
         }
     }
 
+    #[cfg(test)]
     fn reset(&mut self) {
         self.map.clear();
         self.free_extents.clear();

@@ -2,7 +2,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use spin::Mutex;
 
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
@@ -31,12 +31,23 @@ pub(crate) enum DiskOp {
     Flush,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OrderedOp {
+    Write(u64, Vec<u8>),
+    Flush,
+}
+
+type InterleaveHook = Arc<dyn Fn(OrderedOp) + Send + Sync>;
+
 pub(crate) struct MockBlockDevice {
     storage: Mutex<Vec<u8>>,
     block_size: u32,
     fail_ranges: Mutex<Vec<(u64, u64, FailMode)>>,
+    fail_flush: AtomicBool,
     crash_remaining: AtomicI32,
     op_log: Mutex<Vec<DiskOp>>,
+    ordered_log: Mutex<Vec<OrderedOp>>,
+    interleave_hook: Mutex<Option<InterleaveHook>>,
 }
 
 impl MockBlockDevice {
@@ -45,8 +56,11 @@ impl MockBlockDevice {
             storage: Mutex::new(alloc::vec![0u8; block_size as usize * blocks]),
             block_size,
             fail_ranges: Mutex::new(Vec::new()),
+            fail_flush: AtomicBool::new(false),
             crash_remaining: AtomicI32::new(-1),
             op_log: Mutex::new(Vec::new()),
+            ordered_log: Mutex::new(Vec::new()),
+            interleave_hook: Mutex::new(None),
         }
     }
 
@@ -56,6 +70,11 @@ impl MockBlockDevice {
 
     pub(crate) fn clear_failures(&self) {
         self.fail_ranges.lock().clear();
+        self.fail_flush.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_fail_flush(&self, fail: bool) {
+        self.fail_flush.store(fail, Ordering::Release);
     }
 
     pub(crate) fn set_crash_after(&self, n: u32) {
@@ -88,6 +107,26 @@ impl MockBlockDevice {
     pub(crate) fn take_op_log(&self) -> Vec<DiskOp> {
         let mut log = self.op_log.lock();
         core::mem::take(&mut *log)
+    }
+
+    pub(crate) fn clear_ordered_log(&self) {
+        self.ordered_log.lock().clear();
+    }
+
+    pub(crate) fn take_ordered_log(&self) -> Vec<OrderedOp> {
+        let mut log = self.ordered_log.lock();
+        core::mem::take(&mut *log)
+    }
+
+    pub(crate) fn set_interleave_hook<F>(&self, f: F)
+    where
+        F: Fn(OrderedOp) + Send + Sync + 'static,
+    {
+        *self.interleave_hook.lock() = Some(Arc::new(f));
+    }
+
+    pub(crate) fn clear_interleave_hook(&self) {
+        *self.interleave_hook.lock() = None;
     }
 
     fn has_injected_failure(&self, lba: u64, mode: FailMode) -> bool {
@@ -157,6 +196,14 @@ impl BlockDevice for MockBlockDevice {
         storage[start..end].copy_from_slice(buf);
         drop(storage);
         self.op_log.lock().push(DiskOp::Write(lba));
+        let data = buf.to_vec();
+        self.ordered_log
+            .lock()
+            .push(OrderedOp::Write(lba, data.clone()));
+        let hook = self.interleave_hook.lock().clone();
+        if let Some(f) = hook {
+            f(OrderedOp::Write(lba, data));
+        }
         Ok(())
     }
 
@@ -169,8 +216,16 @@ impl BlockDevice for MockBlockDevice {
     }
 
     fn flush(&self) -> ExofsResult<()> {
+        if self.fail_flush.load(Ordering::Acquire) {
+            return Err(ExofsError::IoError);
+        }
         self.consume_crash_budget()?;
         self.op_log.lock().push(DiskOp::Flush);
+        self.ordered_log.lock().push(OrderedOp::Flush);
+        let hook = self.interleave_hook.lock().clone();
+        if let Some(f) = hook {
+            f(OrderedOp::Flush);
+        }
         Ok(())
     }
 }
