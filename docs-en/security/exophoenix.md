@@ -125,6 +125,7 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
   5. `/sbin/exo-crypto-server`
   6. `/sbin/exo-device-server`
   7. `/sbin/exo-fb-server`
+- **Sealed at boot**: `kernel_init()` seals the mirror right after the filesystem phase, before the first user process. Sealing at the first switch used to turn any earlier `.text` corruption into the trusted reference. The boot log prints `stage ok PHOENIX MIRROR` only when `.text`, `.rodata` and the 7 binaries are all sealed.
 - **Uncached full BLAKE3 verification (`t1 → t2`)**: on **every** switch, recomputes BLAKE3 over the entire RO mirror **and** the entire live `.text` (`__text_start..__text_end`) and `.rodata` (`__rodata_start..__rodata_end`) sections:
   - Nominal cycle (`HEALED=0`): **`4,300,654` bytes (~4.10 MiB)**.
   - Self-healing cycle (`HEALED=1`): **`5,758,019` bytes (~5.49 MiB)** (includes full post-repair re-hash of `.text`).

@@ -1,7 +1,7 @@
 # Corrections à apporter — registre de consensus et code
 
 - **Source analysée :** « Registre Consolidé des Décisions — Consensus Multi-IA (Exo-OS) » (audit de `351d3f19`).
-- **Code de référence :** `main` à `d2e3a5a` (22 décembre 2026).
+- **Code de référence :** `main` à `d2e3a5a` (22 décembre 2026) ; les numéros de ligne s'y rapportent. État mis à jour après la fusion de `47a3e32` (PR 6).
 - **Usage :** cocher une ligne quand elle est corrigée, avec le commit en face.
 
 **Niveau de preuve :** `Exécuté` = observé dans QEMU ou en lançant la commande. `Lu` = lu dans le code, non exécuté.
@@ -25,11 +25,11 @@ Fautes injectées **depuis l'hôte** par le stub GDB de QEMU, dans l'image `make
 | `irq` | `#UD` dans l'interruption timer | Non testé | Arrêt franc, raison affichée (voulu) |
 | `counters` | Rien ; 2 794 entrées d'appels système | — | Aucun verrou resté à charge |
 | `heal` | Corruption de `.text` entre deux bascules | `.text` réparé | `.text` réparé |
-| `heal-cold` | Corruption **avant** la 1re bascule | **Non réparé**, `RESULT=PASS` | **Inchangé** (PHX-03) |
+| `heal-cold` | Corruption **avant** la 1re bascule | **Non réparé**, `RESULT=PASS` | **`.text` réparé** (`HEALED=1`) |
 | `text` | Fonction noyau corrompue, puis exécutée | Système mort | Tâche tuée, shell vivant, mais `.text` **toujours corrompu** (PHX-02) |
 | `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Inchangé** (PHX-04) |
 
-**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, bascule commandée, réparation de `.text` pendant une bascule commandée.
+**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, bascule commandée, réparation de `.text` pendant une bascule commandée, même corrompu avant la première.
 **Ce qui ne l'est pas :** survie à *toute* faute Ring 0, blocage du noyau, réparation automatique d'un `.text` corrompu.
 
 Rejouer un cas :
@@ -42,7 +42,7 @@ make iso-release
 python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --smp 4 --out target/qemu/injection
 ```
 
-Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/).
+Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/), [miroir scellé](avancement/phoenix_mirror_seal_2026-12-22/).
 
 **Limites du test :** QEMU en émulation (TCG), pas de KVM ni de matériel réel. Noyau non signé, faute de clé dans l'environnement de test. Les durées en TCG ne sont pas comparables aux mesures KVM. Le coût du comptage des verrous sur les performances n'est pas mesuré.
 
@@ -54,10 +54,11 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* la tâche fautive est tuée et le noyau continue (`task_kill.rs`). Si c'est dangereux (verrou tenu, interruption, PID 1, thread noyau, seconde faute), arrêt franc avec la raison. L'ancien chemin `RESURRECTION_OK` n'existe plus que dans la version de test `EXOPHOENIX_RESCUE_TEST=1`.
 - [ ] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'est pas réparé après une faute.**
   Le faux message « image Kernel A rechargée » a disparu. Mais dans le cas `text`, chaque tâche qui appelle la fonction corrompue sera tuée à son tour.
-  *Reste à faire :* vérifier et réparer le miroir après une faute, ce qui suppose PHX-03.
-- [ ] **PHX-03 · CRITICAL · Exécuté — Une corruption antérieure à la première bascule devient la référence.**
+  *Reste à faire :* vérifier et réparer le miroir après une faute, possible maintenant que PHX-03 est corrigé.
+- [x] **PHX-03 · CRITICAL · Exécuté — Une corruption antérieure à la première bascule devient la référence.**
   Le miroir est scellé à la première bascule (`handoff.rs:922`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
   *Correction :* sceller au démarrage, avant le premier processus utilisateur, et ajouter `heal-cold` comme test de non-régression.
+  *Corrigé :* scellement en fin de `kernel_init()`, avant le premier processus utilisateur. Le message de démarrage n'affiche `OK` que si le miroir est complet. `heal-cold` sert de test de non-régression.
 - [ ] **PHX-04 · MAJOR · Exécuté — Un blocage avec interruptions coupées n'est jamais détecté.**
   Le chien de garde dépend de l'interruption timer, masquable (`irq.rs:65`). À expiration, il écrit seulement `HANDOFF_FREEZE_REQ` (`exonmi.rs:470`) et boucle ; aucun composant actif ne prend le relais (PHX-05).
   *Correction :* source NMI indépendante (compteur PMU en NMI, ou IPI NMI envoyée par un autre cœur).
@@ -78,8 +79,8 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 
 ## 3. Preuves et chiffres publics
 
-- [ ] **PRV-01 · MAJOR — Affirmation centrale à corriger** dans `README.md:31`, `CLAIMS.md:5` et `docs-en/security/exophoenix.md:137` : « Ring 0 fault survival » est vrai seulement dans les conditions du §1. Ajouter « dans un appel système, sans verrou noyau tenu, mesuré sous QEMU ».
-- [ ] **PRV-02 · MAJOR — Les temps sont présentés trop favorablement** (`README.md:39`, `CLAIMS.md:27-29`, `docs-en/security/exophoenix.md:165`).
+- [ ] **PRV-01 · MAJOR — Affirmation centrale à nuancer** dans l'introduction de `README.md`, `CLAIMS.md` et `docs-en/README.md` (la matrice de `CLAIMS.md` et `docs-en/security/exophoenix.md` sont à jour) : « Ring 0 fault survival » est vrai seulement dans les conditions du §1. Ajouter « dans un appel système, sans verrou noyau tenu, mesuré sous QEMU ».
+- [ ] **PRV-02 · MAJOR — Les temps sont présentés trop favorablement** dans `CLAIMS.md`. `docs/EXOPHOENIX_BENCHMARK.md` donne maintenant min, médiane et p95.
 
   | Affiché | Ce que dit le rapport de mesure |
   |---|---|
@@ -91,38 +92,46 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [ ] **PRV-03 · MAJOR — Les mesures ne viennent pas de l'image livrée.** Build `compat` avec `phoenix-fault-injection` (`Makefile:564`), au commit `200f513f`. Le code a beaucoup changé depuis : à refaire.
 - [ ] **PRV-04 · MAJOR — Le log brut n'est pas publié.** Le rapport cite `target/qemu/phoenix-kvm-vtd.log`, hors dépôt. `.gitignore:27` exclut tous les `*.log`.
   *Correction :* versionner les preuves en `.txt` ou ajouter une exception.
-- [ ] **PRV-05 · MINOR — Mauvaise commande de reproduction.** `CLAIMS.md:27` indique `make qemu` ; la mesure vient de `make qemu-phoenix-kvm`.
+- [x] **PRV-05 · MINOR — Mauvaise commande de reproduction.** `CLAIMS.md:27` indique `make qemu` ; la mesure vient de `make qemu-phoenix-kvm`.
+  *Corrigé :* PR 6.
 - [ ] **PRV-06 · MAJOR — Les 565 M d'états TLA+ ne sont étayés par aucun log.** Le nombre n'apparaît que dans `docs/Exo-OS-TLA+/redme_final_test.md:83`. Le seul artefact de la composition, `ExoOS_Full_TTrace_1776453584.bin` (17 avril 2026), contient un **contre-exemple**. On ignore quelle propriété est violée et si le modèle a été corrigé depuis.
   De plus, `S_GLOBAL_4` (`ExoOS_Full.tla:76`) n'est vérifié par aucun des deux fichiers `.cfg`.
   *Correction :* relancer TLC, publier la sortie, et retirer « 0 violation » d'ici là.
 - [ ] **PRV-07 · MAJOR — La « preuve » de mai 2026 est inexacte.** `docs/avancement/exophoenix_release_resurrection_2026-05-05/README.md:9` et `:13` disent que Kernel B a détecté l'arrêt et que Kernel A a redémarré. Le code déclenche une division par zéro, affiche le message, puis quitte QEMU. Les fichiers `.log` cités ne sont pas dans le dépôt.
 - [ ] **PRV-08 · MINOR — Taille du noyau.** « 29,5 MiB » est une erreur d'unité : 29 539 176 octets = 28,2 Mio. Le binaire `pure` actuel fait 27 929 304 octets (26,6 Mio, non signé).
-- [ ] **PRV-09 · MINOR — Lignes de code.** `README.md:33` et `CLAIMS.md:14` : 177 000 lignes et 775 fichiers. Mesuré : environ 174 000 lignes et 764 fichiers, tests compris.
+- [x] **PRV-09 · MINOR — Lignes de code.** `README.md:33` et `CLAIMS.md:14` : 177 000 lignes et 775 fichiers. Mesuré : environ 174 000 lignes et 764 fichiers, tests compris.
+  *Corrigé :* PR 6.
 
 ---
 
 ## 4. CI
 
-Le workflow `ExoOS Audit` n'a **aucun succès** sur ses 87 exécutions enregistrées.
+Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécutions. Il est **vert sur `main`** depuis la PR 6.
 
-- [ ] **CI-01 · MAJOR · Exécuté — `cargo-check` :** `--locked` échoue car `.gitignore:3` exclut `Cargo.lock`. Seul celui de la racine est suivi.
+- [x] **CI-01 · MAJOR · Exécuté — `cargo-check` :** `--locked` échoue car `.gitignore:3` exclut `Cargo.lock`. Seul celui de la racine est suivi.
   *Correction :* versionner les 5 manquants : `exo-boot/`, `libs/`, `libs/wayland-rs/`, `tests/exo-compliance/`, `userspace/`. Avec eux, toutes les étapes du job passent en local.
-- [ ] **CI-02 · MAJOR · Exécuté — `cargo-deny` :** `cargo-deny-action@v1` (`audit.yml:46`) est trop ancienne pour lire `unmaintained = "all"`.
+  *Corrigé :* PR 6.
+- [x] **CI-02 · MAJOR · Exécuté — `cargo-deny` :** `cargo-deny-action@v1` (`audit.yml:46`) est trop ancienne pour lire `unmaintained = "all"`.
   *Correction :* passer à `@v2`, sans toucher à `deny.toml`. Avec `cargo-deny` 0.22.3 : tout est vert.
-- [ ] **CI-03 · MINOR — Workflows inutiles.** `ethicalcheck.yml` (scanner d'API web) échoue à chaque push observé et `neuralegion.yml` reste en file d'attente. À supprimer.
-- [ ] **CI-04 · MINOR —** `CLAIMS.md:47` présente `cargo-deny` comme « non installé localement » alors que le job échoue.
+  *Corrigé :* PR 6, avec `cargo-deny` 0.22.2 épinglé par SHA-256.
+- [x] **CI-03 · MINOR — Workflows inutiles.** `ethicalcheck.yml` (scanner d'API web) échoue à chaque push observé et `neuralegion.yml` reste en file d'attente. À supprimer.
+  *Corrigé :* PR 6.
+- [x] **CI-04 · MINOR —** `CLAIMS.md:47` présente `cargo-deny` comme « non installé localement » alors que le job échoue.
+  *Corrigé :* PR 6.
 
 ---
 
 ## 5. Registre : points périmés ou inexacts
 
 - [ ] **REG-01 — §3.2, taille d'ExoFS.** Hors tests, lignes vides et commentaires : environ 110 000 → **60 000** lignes depuis `351d3f19` (noyau entier : 216 000 → 167 000).
-- [ ] **REG-02 — §3.2, élagage.** `numa/`, `relation/`, `observability/`, `audit/` et `export/` sont déjà supprimés, comme l'ancien pipeline de récupération. `io/` n'existe plus. Du `fsck`, il ne reste que des drapeaux et constantes. « Sortir `export/` et `fsck` » n'a donc plus d'objet.
-- [ ] **REG-03 — §3.2, « dépendance circulaire » : argument en partie faux.** L'image de Kernel A est embarquée dans le binaire et n'est jamais mise en cache (`forge.rs:113-122`) ; le rechargement des pilotes est inactif (PHX-08). La vraie dépendance : 7 binaires de services lus depuis ExoFS avant la première bascule (`golden_mirror.rs:154`). La décision peut rester, sa justification est à réécrire.
+- [x] **REG-02 — §3.2, élagage.** `numa/`, `relation/`, `observability/`, `audit/` et `export/` sont déjà supprimés, comme l'ancien pipeline de récupération. `io/` n'existe plus. Du `fsck`, il ne reste que des drapeaux et constantes. « Sortir `export/` et `fsck` » n'a donc plus d'objet.
+  *Corrigé :* `docs/ARCHITECTURE.md` en tient compte (PR 6).
+- [ ] **REG-03 — §3.2, « dépendance circulaire » : argument en partie faux.** L'image de Kernel A est embarquée dans le binaire et n'est jamais mise en cache (`forge.rs:113-122`) ; le rechargement des pilotes est inactif (PHX-08). La vraie dépendance : 7 binaires de services lus depuis ExoFS avant la première bascule (`golden_mirror.rs:154`). La décision peut rester, sa justification est à réécrire, y compris dans `docs/ARCHITECTURE.md:53`.
 - [ ] **REG-04 — §3.2, fusion `exofs/crypto` :** déjà commencée. `xchacha20`, `entropy` et `key_derivation` délèguent à `security/crypto`. Candidats à la suppression, sans référence par nom de module hors de `crypto/` (à confirmer) : `crypto_audit`, `crypto_shredding`, `key_rotation`, `object_key`, soit environ 2 200 lignes.
 - [ ] **REG-05 — §4.2, VT-d.** La lecture de la table DMAR (unités DRHD) existe déjà (`intel_vtd.rs:753`). Il manque **RMRR** (seul le type 0 est lu, `:805`) et la sortie du passthrough.
 - [ ] **REG-06 — §4.1 et §6, phase 2.** La reprise par mise à mort existe maintenant (§1), donc l'injection externe sur l'image `pure` est démontrable. Annoncer ses limites dans la démo.
-- [ ] **REG-07 — §2, hygiène.** `CLAIMS.md` et la version `0.2.0` sont faits. À noter comme acquis.
+- [x] **REG-07 — §2, hygiène.** `CLAIMS.md` et la version `0.2.0` sont faits. À noter comme acquis.
+  *Corrigé :* acquis.
 
 ---
 
@@ -132,19 +141,24 @@ Le workflow `ExoOS Audit` n'a **aucun succès** sur ses 87 exécutions enregistr
 - [ ] **HW-02 · MAJOR · Lu — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB passe en passthrough (`intel_vtd.rs:740` et `:884`).
 - [ ] **HW-03 · MAJOR · Lu — Sans passthrough matériel (`ECAP.PT`), la traduction n'est jamais activée** (`intel_vtd.rs:859`). Seul `tes=0` dans le log le signale.
 - [ ] **HW-04 · MAJOR · Lu — La SSR (`0x0100_0000`) n'est pas réservée auprès de l'UEFI.** `exo-boot` n'alloue à adresse fixe que pour KASLR (`exo-boot/src/main.rs:141`).
-- [ ] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.
+- [x] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.
   *Correction :* décider entre F10 sans réseau et une carte PCIe documentée (par exemple i210 ou 82574L, à valider).
+  *Corrigé :* la nouvelle checklist (`docs/HARDWARE_COMPATIBILITY.md`, PR 6) vise le NVMe et une seule carte réseau documentée. Le choix de la carte reste ouvert (question 2).
 
 ---
 
 ## 7. Documentation
 
-- [ ] **DOC-01 · MAJOR —** `docs/PITCH_ONE_PAGER.md:3` annonce encore « A formally verified, capability-based microkernel ».
-- [ ] **DOC-02 · MINOR —** `docs-en/architecture/repository-layout.md:17` dit encore « hybrid microkernel ».
-- [ ] **DOC-03 · MINOR —** « Ring 1 » subsiste sur 57 lignes de `README.md` et `docs-en/`, alors que le terme retenu est « Strate 1 ».
-- [ ] **DOC-04 · MINOR —** `docs/` contient encore 617 fichiers suivis, sans `docs/archive/`.
-- [ ] **DOC-05 · MINOR —** Manquent : `SECURITY.md`, SBOM, README d'une page (287 lignes aujourd'hui) et les 4 documents vitrine.
-- [ ] **DOC-06 · MINOR —** `CLAIMS.md:60` cite le tag `v0.2-std-green`, absent de GitHub.
+- [x] **DOC-01 · MAJOR —** `docs/PITCH_ONE_PAGER.md:3` annonce encore « A formally verified, capability-based microkernel ».
+  *Corrigé :* PR 6 : le document est archivé (`docs/archive/`), donc hors vitrine.
+- [x] **DOC-02 · MINOR —** `docs-en/architecture/repository-layout.md:17` dit encore « hybrid microkernel ».
+  *Corrigé :* PR 6.
+- [ ] **DOC-03 · MINOR —** « Ring 1 » ne subsiste plus que sur 4 lignes de `README.md` et `docs-en/` (57 avant la PR 6), alors que le terme retenu est « Strate 1 ».
+- [x] **DOC-04 · MINOR —** `docs/` contient encore 617 fichiers suivis, sans `docs/archive/`.
+  *Corrigé :* PR 6.
+- [x] **DOC-05 · MINOR —** Manquent : `SECURITY.md`, SBOM, README d'une page (287 lignes aujourd'hui) et les 4 documents vitrine.
+  *Corrigé :* PR 6.
+- [ ] **DOC-06 · MINOR —** `CLAIMS.md` cite le tag `v0.2-std-green`, absent de GitHub.
 
 ---
 
@@ -152,7 +166,7 @@ Le workflow `ExoOS Audit` n'a **aucun succès** sur ses 87 exécutions enregistr
 
 1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Démarrer réellement Kernel B (PHX-05) viendra ensuite.
 2. **F10 :** sans réseau d'abord, ou avec une carte PCIe précise ?
-3. **Les autres cœurs travaillent-ils ?** Dans tous les échantillons, les vCPU 1 à 3 étaient au repos dans la boucle finale de `ap_entry`. À vérifier : si seul le cœur 0 exécute les tâches, son arrêt fige tout le système.
+3. **Faut-il ordonnancer les tâches sur les autres cœurs ?** `boot_seq.rs` initialise l'ordonnanceur avec `sched_cpus = 1`, et `ap_entry` finit dans une boucle `hlt`. Dans tous les échantillons, les vCPU 1 à 3 étaient au repos. Si le cœur 0 s'arrête, tout s'arrête.
 
 ---
 
@@ -168,8 +182,8 @@ Le workflow `ExoOS Audit` n'a **aucun succès** sur ses 87 exécutions enregistr
 
 ## 10. Ordre proposé
 
-1. **CI-01, CI-02** : CI verte.
-2. **PRV-01, PRV-02, PRV-06, DOC-01** : aligner le discours public.
-3. **PHX-03 puis PHX-02** : sceller le miroir au démarrage, puis réparer `.text` après une faute.
-4. **PHX-04** (blocage), puis PHX-05, PHX-07, PHX-08.
-5. Démo réseau externe, puis VT-d et F10.
+1. **PHX-02** : réparer `.text` après une faute.
+2. **PHX-04** : détecter un blocage avec interruptions coupées.
+3. **PRV-06** : relancer TLC et publier la sortie.
+4. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
+5. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.

@@ -26,6 +26,8 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **ExoPhoenix nominal dual-kernel switch** | — | ✅ `~10–12 ms` | `ExoPhoenixHandoff.tla` | — | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md), `make qemu-phoenix-kvm` |
 | **Post-fault resurrection (`COLD_RESPAWN`)** | — | ✅ `74–169 ms` | `ExoPhoenixHandoff.tla` | — | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md) |
+| **Survival of a real Ring 0 fault inside a system call (faulting task killed, kernel keeps running)** | — | ✅ QEMU TCG only — not when the task holds a kernel lock, nor in an interrupt handler, a kernel thread or PID 1 (explicit halt) | — | — | [`docs/CORRECTIONS-REGISTRE.md`](docs/CORRECTIONS-REGISTRE.md), `scripts/qemu/run_phoenix_pure_injection.py` on the unmodified `pure` image |
+| **Detection of a Ring 0 deadlock with interrupts off** | — | — | — | ❌ Not implemented (`deadlock` case fails) | `scripts/qemu/run_phoenix_pure_injection.py --case deadlock` |
 | **TCP loopback reconvergence after switch** | — | ✅ `~354 ms` (client reconnect) | — | — | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md), `servers/network_server/` |
 | **In-SSR TCP session survival** | — | — | — | ❌ Rejected (`TcpStateStore` `386 KiB` > `64 KiB` SSR) | `servers/network_server/src/tcp_store.rs`, `transient_drain.rs` |
 | **BLAKE3 kernel integrity check (`4.10 MiB`)** | — | ✅ Bounded cost (not `O(1)`) | — | — | `kernel/src/exophoenix/golden_mirror.rs` |
