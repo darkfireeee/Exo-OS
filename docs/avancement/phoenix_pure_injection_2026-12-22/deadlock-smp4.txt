@@ -1,0 +1,19 @@
+shell reached after 5 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x184500
+vCPU0 stopped in Ring 0 (cs=0x8) at exo_os_kernel::syscall::handlers::creds_info::sys_uname+0x0
+IF cleared, rip -> 0x111621 (`jmp $`, core::slice::sort::unstable::quicksort::quicksort::<(u64, u64, exo_os_kernel::fs::exofs::core::types::BlobId), <[(u64, u64, exo_os_kernel::fs::exofs::core::types::BlobId)]>::sort_unstable_by<<exo_os_kernel::fs::exofs::cache::cache_eviction::EvictionPolicy>::pick_lfu::{closure#1}>::{closure#0}>+0x1191)
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x111621 core::slice::sort::unstable::quicksort::quicksort::<(u64, u64, exo_os_kernel::fs::exofs::core::types::BlobId), <[(u64, u64, exo_os_kernel::fs::exofs::core::types::BlobId)]>::sort_unstable_by<<exo_os_kernel::fs::exofs::cache::cache_eviction::EvictionPolicy>::pick_lfu::{closure#1}>::{closure#0}>+0x1191
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+RESURRECTION_OK printed: False
+shell answers after injection: False
+VERDICT: DID NOT SURVIVE
