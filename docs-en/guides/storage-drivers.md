@@ -53,7 +53,7 @@ If no matching PCI hardware is found or initialization fails, each daemon (`nvme
 
 ### VirtIO-blk (`exo-virtio-blk`)
 - Wraps `virtio_drivers::device::blk::VirtIOBlk` (`0.7.2`) over `LegacyPciTransport`.
-- Kernel/in-driver callback injection uses `hal::ExoHalOps { dma_alloc, dma_dealloc, mmio_phys_to_virt }` (installed by `kernel/src/fs/exofs/storage/virtio_adapter.rs`), with a 128-slot bounce table in `drivers/storage/virtio_blk/src/hal.rs`.
+- Kernel/in-driver callback injection uses `hal::ExoHalOps { dma_alloc, dma_dealloc, mmio_phys_to_virt }` (installed by `kernel/src/fs/exofs_hal/virtio_adapter.rs`), with a 128-slot bounce table in `drivers/storage/virtio_blk/src/hal.rs`.
 - Rejects read-only devices (`ExoVirtioBlkError::ReadOnly`), non-4096-byte buffers, and out-of-bounds block IDs.
 - Converts 4096-byte ExoFS block IDs to 512-byte sectors (`SECTORS_PER_EXOFS_BLOCK = 8`).
 
@@ -93,7 +93,9 @@ If no matching PCI hardware is found or initialization fails, each daemon (`nvme
 
 ### Kernel Integration
 
-During `exofs_init`, `kernel/src/fs/exofs/storage/partition_scan.rs` runs `exo_partition::scan` on the global `BlockDevice` (`kernel/src/fs/exofs/recovery/boot_recovery.rs`). If a valid GPT contains an **ExoFS ROOT** partition, the disk is wrapped in a `PartitionOffsetDevice` that shifts all LBA I/O to the partition start and caps capacity. Raw images (no partition table), legacy MBR disks, GPT disks without ROOT, or corrupted headers fall back cleanly to LBA 0.
+During `exofs_init`, `kernel/src/fs/exofs/storage/partition_scan.rs` runs `exo_partition::scan` on the global `BlockDevice` (`kernel/src/fs/exofs/recovery/boot_recovery.rs`). If a valid GPT contains an **ExoFS ROOT** partition, the disk is wrapped in a `PartitionOffsetDevice` that shifts all LBA I/O to the partition start and caps capacity. Raw images (no partition table), legacy MBR disks, GPT disks without ROOT, or corrupted headers fall back cleanly to LBA 0. A ROOT partition that extends past the end of the disk makes the mount fail with `InvalidSize`, and the disk is unregistered.
+
+The kernel links only `exo-virtio-blk`; it falls back to the Multiboot2 ramdisk, then to ATA PIO. ExoFS cannot mount through `exo-nvme` or `exo-ahci` yet. See [ExoFS](../kernel/exofs.md#mount-sequence-exofslifecyclers).
 
 ---
 

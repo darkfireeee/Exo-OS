@@ -87,7 +87,7 @@ ExoOS enforces a strict privilege boundary between `#![no_std]` kernel/critical 
   - **Modular `std::sys::*` Backends (`exo.rs`)**: Native support for `alloc`, `args`, `env`, `fd`, `fs` (including `flock`, `utimensat`, `lstat` symlinks, and iterative `canonicalize`), `io` (`ioctl(TIOCGWINSZ)` terminal detection), `net` (socket timeouts via `poll` + `SO_RCVTIMEO`/`SO_SNDTIMEO`, `peek`, `getsockname`/`getpeername`, `setsockopt`/`getsockopt`), `pipe`, `process` (`fork`/`execve`/`wait4` with `PATH` lookup and child capability `pledge`), `random` (`SYS_GETRANDOM` + `AT_RANDOM`), `stdio`, `sync` (real blocking kernel `SYS_FUTEX`), `thread` (real OS threads via `SYS_CLONE` with guard-paged stacks, `CLONE_SETTLS`, and `CLONE_CHILD_CLEARTID` futex join), `thread_local`, and `time`.
   - **ExoOS-Specific Extensions (`std::os::exo`)**:
     - `CapTokenExt`: Inspect, attenuate (`clone_for_child`), and delegate capability tokens (`AT_CAP_TOKEN = 52`).
-    - `ExoFsExt`: Native CoW snapshots, B+Tree searches, and extended attributes on `std::fs::File`.
+    - `ExoFsExt`: Native ExoFS object metadata (`exofs_stat`) and generation number (`exofs_generation`) on `std::fs::File`.
     - `PhoenixSafeExt`: `PhoenixSafe<T>` fault-surviving allocations (`PROT_PHOENIX_SAFE`) and `SYS_PHOENIX_CHECKPOINT`.
     - `ExoPledgeExt`: Zero-Trust process sandboxing via `pledge()` (`SYS_EXO_PLEDGE`) and `unveil()` (`SYS_EXO_UNVEIL`).
 - **Migrated Userspace (`-Z build-std=core,alloc,std,panic_abort`)**: Both the interactive shell (`servers/exosh`) and all **33** `userspace/apps/coreutils/src/bin/` binaries compile directly against the real Rust `std`.

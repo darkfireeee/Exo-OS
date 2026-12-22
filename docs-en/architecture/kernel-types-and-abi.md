@@ -89,4 +89,4 @@ Total dispatch table size: **`SYSCALL_TABLE_SIZE = 550`** (numbers `0..=549`).
 Fast-path syscalls (`FAST_PATH_SYSCALLS`): `getpid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`, `getppid`, `clock_gettime`, `gettimeofday`, `getcpu`, `sched_yield`.
 
 ### Retired ExoFS Syscalls
-Numbers `510` (`SYS_EXOFS_SNAPSHOT_LIST`), `515` (`SYS_EXOFS_QUOTA_QUERY`), and `516` (`SYS_EXOFS_EXPORT_OBJECT`) are retired/reserved and must not be reused.
+Numbers `510` (`SYS_EXOFS_SNAPSHOT_LIST`), `515` (`SYS_EXOFS_QUOTA_QUERY`), `516` (`SYS_EXOFS_EXPORT_OBJECT`), and `517` (`SYS_EXOFS_IMPORT_OBJECT`) are retired: they return `ENOSYS` and must not be reused.

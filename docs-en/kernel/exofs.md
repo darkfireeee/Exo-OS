@@ -4,100 +4,244 @@
 
 It contains three top-level modules:
 - `elf_loader_impl/` — ELF executable loader implementation (`process::ElfLoader` backend).
-- `exofs/` — Native, epoch-journaled, object-oriented file system (Ring 0, `no_std`, **ISA-independent core**).
+- `exofs/` — Native object-oriented file system (Ring 0, `no_std`, **ISA-independent core**).
 - `exofs_hal/` — Hardware and platform adapters (`VirtIO-Blk`, `ATA PIO`, `Multiboot2` ramdisk, x86 clock/RNG/trace) isolated outside `exofs/` behind `exofs::platform::ExofsPlatform`.
+
+> **Scope of this page.** It describes the code of `main` at `1b92427e` (2026-12-22), read file by file. It separates what the running kernel uses from what exists in the tree but is not called. A French summary lives in [`docs/kernel/fs/readme.md`](../../docs/kernel/fs/readme.md).
+
+---
+
+## Status at a Glance
+
+| Area | State |
+|---|---|
+| Files, directories, links, permissions, POSIX calls | **In use** |
+| Mount on raw images, GPT `ExoFS ROOT` partitions, ramdisk, disks under 512 MiB | **In use** |
+| Epoch counter restored at boot from the three slots and the superblock | **In use** |
+| Refusal to mount when the catalog is unreadable | **In use** |
+| Crash-safe zero-fill of the reserved end-of-disk zones | **In use** |
+| Catalog update protected against power loss | **Missing** — rewritten in place, no checksum |
+| Checksums on file contents | **Missing** on the disk path |
+| Encryption at rest | **Not reachable** — nothing calls `unlock_encrypted_volume` |
+| Snapshots and object relations | **RAM only** — never written to disk |
+| Compression, deduplication, extent trees | **Not wired** to the disk path |
+| Repair tool (`fsck`) | **None** — the former modules were removed |
 
 ---
 
 ## Module Map (`kernel/src/fs/`)
 
-| Path | Role |
-|---|---|
-| `mod.rs` | Layer 3 root exporting `elf_loader_impl`, `exofs`, and `exofs_hal` |
-| `elf_loader_impl/` | `parser.rs`, `loader.rs`, `image.rs`, `stack.rs`, `cache.rs`, `registry.rs`, `trace.rs`, `tests.rs` |
-| `exofs_hal/` | `ata_pio.rs`, `ramdisk.rs`, `virtio_adapter.rs`, `x86_platform.rs` |
-| `exofs/mod.rs` | Public façade re-exporting `exofs_init`, `exofs_register_fs`, `exofs_shutdown`, `unlock_encrypted_volume` |
-| `exofs/lifecycle.rs` | Mount/init/shutdown/unlock lifecycle orchestration |
-| `exofs/platform.rs` | `ExofsPlatform` hardware/platform abstraction trait |
-| `exofs/core/` | `constants.rs`, `types.rs`, `error.rs`, `flags.rs`, `rights.rs`, `object_id.rs`, `blob_id.rs`, `epoch_id.rs`, `object_kind.rs`, `object_class.rs`, `clock.rs`, `config.rs`, `stats.rs`, `version.rs` |
-| `exofs/objects/` | `logical_object.rs`, `object_builder.rs`, `object_loader.rs`, `object_meta.rs`, `object_cache.rs`, `physical_blob.rs`, `physical_ref.rs`, `extent.rs`, `extent_tree.rs`, `inline_data.rs`, `object_kind/` (`blob`, `code`, `config`, `path_index`, `relation`, `secret`) |
-| `exofs/path/` | Namespace & path resolution: `namespace.rs`, `mount_point.rs`, `path_index.rs`, `path_index_tree.rs`, `path_index_split.rs`, `path_index_merge.rs`, `path_component.rs`, `path_walker.rs`, `resolver.rs`, `canonicalize.rs`, `path_cache.rs`, `symlink.rs`, `lifecycle.rs` |
-| `exofs/epoch/` | Transactional epoch journaling & snapshots: `epoch_id.rs`, `epoch_root.rs`, `epoch_root_chain.rs`, `epoch_record.rs`, `epoch_delta.rs`, `epoch_slots.rs`, `epoch_commit.rs`, `epoch_commit_lock.rs`, `epoch_barriers.rs`, `epoch_checksum.rs`, `epoch_pin.rs`, `epoch_writeback.rs`, `epoch_snapshot.rs`, `epoch_recovery.rs`, `epoch_gc.rs`, `epoch_stats.rs` |
-| `exofs/storage/` | On-disk I/O pipeline (including dedup & compression): `layout.rs`, `superblock.rs`, `superblock_backup.rs`, `heap.rs`, `heap_allocator.rs`, `heap_coalesce.rs`, `heap_free_map.rs`, `block_allocator.rs`, `block_cache.rs`, `io_batch.rs`, `object_reader.rs`, `object_writer.rs`, `blob_reader.rs`, `blob_writer.rs`, `extent_reader.rs`, `extent_writer.rs`, `checksum_reader.rs`, `checksum_writer.rs`, `compression_choice.rs`, `compression_reader.rs`, `compression_writer.rs`, `dedup_reader.rs`, `dedup_writer.rs`, `partition_scan.rs`, `storage_stats.rs`, `ata_pio.rs`, `ramdisk.rs`, `virtio_adapter.rs`, `lifecycle.rs` |
-| `exofs/cache/` | RAM caches & eviction: `orchestrator.rs`, `blob_cache.rs`, `object_cache.rs`, `extent_cache.rs`, `metadata_cache.rs`, `path_cache.rs`, `cache_eviction.rs`, `cache_policy.rs`, `cache_pressure.rs`, `cache_shrinker.rs`, `cache_stats.rs` |
-| `exofs/gc/` | Tri-color epoch-aware garbage collector: `gc_thread.rs`, `gc_scheduler.rs`, `gc_state.rs`, `gc_tuning.rs`, `gc_metrics.rs`, `blob_gc.rs`, `blob_refcount.rs`, `inline_gc.rs`, `epoch_scanner.rs`, `marker.rs`, `sweeper.rs`, `tricolor.rs`, `cycle_detector.rs`, `orphan_collector.rs`, `reference_tracker.rs`, `relation_walker.rs`, `lifecycle.rs` |
-| `exofs/crypto/` | Encryption at rest & key lifecycle: `at_rest.rs`, `xchacha20.rs`, `facade.rs`, `master_key.rs`, `volume_key.rs`, `volume_secret.rs`, `object_key.rs`, `key_derivation.rs`, `key_rotation.rs`, `key_storage.rs`, `crypto_shredding.rs`, `secret_reader.rs`, `secret_writer.rs`, `entropy.rs`, `crypto_audit.rs` |
-| `exofs/recovery/` | Crash recovery & 4-phase fsck: `boot_recovery.rs`, `checkpoint.rs`, `epoch_replay.rs`, `slot_recovery.rs`, `recovery_log.rs`, `recovery_audit.rs`, `ondisk.rs`, `block_io.rs`, `fsck.rs`, `fsck_phase1.rs`..`fsck_phase4.rs`, `fsck_repair.rs`, `lifecycle.rs` |
-| `exofs/posix_bridge/` | POSIX/VFS translation layer: `bridge.rs`, `inode_emulation.rs`, `fcntl_lock.rs`, `mmap.rs`, `vfs_compat/` (`directory`, `fd_table`, `helpers`, `ops`, `persist`, `types`, `tests`) |
-| `exofs/syscall/` | Native ExoFS syscall handlers & capability table: `dispatcher.rs`, `captable.rs`, `validation.rs`, `object_fd/` (`entry`, `flags`, `table`, `table_inner`, `tests`), `object_{create,open,read,write,delete,stat,store,set_meta}.rs`, `open_by_path.rs`, `path_resolve.rs`, `readdir.rs`, `relation_{create,query}.rs`, `snapshot_{create,mount}.rs`, `epoch_commit.rs`, `gc_trigger.rs`, `get_content_hash.rs` |
-| `exofs/tests/` | Host/integration tests (`unit/`, `integration/tier_1..tier_6`, `test_bootstrap.rs`, `test_standard.rs`, `test_stress.rs`) gated by `#[cfg(test)]` |
+The last column lists what the running kernel can reach by following real imports from outside `exofs/` and from `lifecycle.rs` (tests excluded).
 
-> **Layout note vs. legacy `docs/kernel/fs/readme.md`:** There are **no** standalone `dedup/`, `compress/`, `snapshot/`, or `quota/` subdirectories under `kernel/src/fs/exofs/`. Deduplication and compression live in `exofs/storage/`; snapshots live in `exofs/epoch/epoch_snapshot.rs` and `exofs/syscall/snapshot_*.rs`; quota constants exist in `exofs/core/constants.rs` but there is no `exofs/quota/` module.
+| Path | Role | Used by the running kernel |
+|---|---|---|
+| `mod.rs` | Layer 3 root exporting `elf_loader_impl`, `exofs`, and `exofs_hal` | Yes |
+| `elf_loader_impl/` | `parser.rs`, `loader.rs`, `image.rs`, `stack.rs`, `cache.rs`, `registry.rs`, `trace.rs`, `tests.rs` | Yes |
+| `exofs_hal/` | `virtio_adapter.rs` (global disk registry), `ramdisk.rs`, `ata_pio.rs`, `x86_platform.rs` | Yes |
+| `exofs/lifecycle.rs` | Mount, shutdown, volume unlock, background threads | Yes |
+| `exofs/platform.rs` | `ExofsPlatform` hardware/platform abstraction trait | Yes |
+| `exofs/core/` | Types, errors, flags, rights, identifiers, constants | Yes |
+| `exofs/syscall/` | Native syscall handlers, open-object table, **disk store** (`object_store.rs`), **epoch commit** (`epoch_commit.rs`), **live garbage collector** (`gc_trigger.rs`) | Yes |
+| `exofs/posix_bridge/` | Inodes, directories, locks, `mmap`, namespace persistence (`vfs_compat/persist.rs`) | Yes |
+| `exofs/recovery/` | `boot_recovery.rs` only: `BlockDevice` trait and boot sequence | Yes |
+| `exofs/cache/` | RAM caches | Partly: `blob_cache.rs` (`BLOB_CACHE`), `cache_eviction.rs`, `cache_stats.rs` |
+| `exofs/path/` | Path index, components, symlinks | Partly: `path_index.rs`, `path_index_tree.rs`, `path_component.rs`, `symlink.rs` |
+| `exofs/epoch/` | Epoch records, roots, slots, barriers, statistics | Partly: `epoch_commit`, `epoch_commit_lock`, `epoch_barriers`, `epoch_checksum`, `epoch_delta`, `epoch_record`, `epoch_root`, `epoch_root_chain`, `epoch_stats` |
+| `exofs/crypto/` | Encryption at rest, key storage, secret blobs | Partly: `at_rest`, `volume_secret`, `key_storage`, `key_derivation`, `secret_reader`, `secret_writer`, `xchacha20`, `entropy` |
+| `exofs/storage/` | Layout, superblock, partitions, and a complete I/O pipeline | Partly: `layout.rs`, `superblock.rs`, `superblock_backup.rs`, `partition_scan.rs`, `storage_stats.rs`. `ata_pio.rs`, `ramdisk.rs`, and `virtio_adapter.rs` are 3-line re-exports of `exofs_hal/` |
+| `exofs/gc/` | Tri-color garbage collector | **No**: nothing outside the directory calls it |
+| `exofs/objects/` | Logical objects, extents, inline data, physical blobs | **No**: nothing outside the directory calls it |
+| `exofs/tests/` | Unit and integration tests, gated by `#[cfg(test)]` | Tests only |
+
+The rest of `storage/` (`blob_writer.rs`, `blob_reader.rs`, `object_*`, `extent_*`, `checksum_*`, `compression_*`, `dedup_*`, `heap*`, `block_allocator.rs`, `block_cache.rs`, `io_batch.rs`) compiles and has unit tests, but no code outside `storage/` calls it. **A passing test in those files says nothing about the data path described below.**
+
+`dedup/`, `compress/`, `snapshot/`, `quota/`, `numa/`, `relation/`, `observability/`, and the `fsck*`, `checkpoint`, `epoch_replay`, `slot_recovery`, `recovery_log`, `recovery_audit`, `ondisk`, and `block_io` files do not exist.
 
 ---
 
-## Fixed On-Disk Layout (`exofs/core/constants.rs`)
+## Mount Sequence (`exofs/lifecycle.rs`)
+
+`exofs_init()` writes a two-byte trace (`#` + tag) to port `0xE9` after each step. **Files being readable does not prove that the mount completed: only `#6` does.**
+
+| Trace | Step |
+|---|---|
+| `#0` | `exofs_init()` entered |
+| `#1` | VirtIO-Blk probe finished |
+| `#M`, `#m` | No VirtIO disk: ramdisk attempted, then registered |
+| `#I`, `#i` | No ramdisk either: ATA PIO attempted, then registered |
+| `#g` | GPT `ExoFS ROOT` partition resolved, if there is one |
+| `#2` | Flush barrier registered |
+| `#C` | **Mount refused**: catalog unreadable, or an interrupted zero-fill could not be resumed |
+| `#3` | Boot recovery finished |
+| `#4` | POSIX bridge ready |
+| `#5`, `#6` | `exofs-gc` thread step, then `exofs-writeback` thread step |
+
+Device rules:
+- **Raw image, MBR disk, damaged GPT, or GPT without `ExoFS ROOT`:** the volume starts at LBA 0.
+- **GPT with `ExoFS ROOT`:** every access is shifted to the partition (`PartitionOffsetDevice`).
+- **`ExoFS ROOT` larger than the disk:** the mount fails with `InvalidSize`, and the disk is unregistered so nothing can overwrite its partition table.
+- The NVMe and AHCI drivers are separate crates that the kernel does not link: ExoFS cannot mount through them yet. See [Storage Drivers](../guides/storage-drivers.md).
+
+### Boot recovery (`recovery/boot_recovery.rs`)
+
+1. **Load the catalog.** A blank catalog (magic `0`) is a new volume. Any other magic, an unknown version, or impossible counts fail the mount, and later catalog writes return `InvalidState`.
+2. **Resume interrupted zero-fills** recorded in the catalog (see [Reserved zones](#reserved-zones-at-the-end-of-the-disk)).
+3. **Restore the epoch counter:** the highest value among the valid slots and the superblock's `epoch_current`.
+4. **Free stale epoch blobs** in RAM. Nothing is freed if a slot could not be read.
+
+Recovery restores a **counter**. It does not replay a journal, and it does not roll file contents back to an earlier epoch.
+
+---
+
+## On-Disk Format
+
+### Fixed layout (`storage/layout.rs`)
 
 | Offset | Region | Size |
 |---|---|---|
-| `0` | Primary SuperBlock (`SB_PRIMARY_OFFSET`) | `4 KiB` |
-| `4 KiB` | Epoch Slot A (`EPOCH_SLOT_A_OFFSET`) | `4 KiB` |
-| `8 KiB` | Epoch Slot B (`EPOCH_SLOT_B_OFFSET`) | `4 KiB` |
-| `12 KiB` | Mirror SuperBlock (`SB_MIRROR_12K_OFFSET`) | `4 KiB` |
-| `1 MiB` | General Heap (`HEAP_START_OFFSET`) — objects & blobs | remainder |
-| `disk_size - 8 KiB` | Epoch Slot C (`EPOCH_SLOT_C_FROM_END`) | `4 KiB` |
-| `disk_size - 4 KiB` | Final Mirror SuperBlock (`SB_MIRROR_END_FROM_END`) | `4 KiB` |
+| `0` | Primary superblock | `4 KiB` reserved, `512 B` used |
+| `4 KiB` | Epoch slot A | `4 KiB` reserved, `104 B` used |
+| `8 KiB` | Epoch slot B | same |
+| `12 KiB` | Superblock mirror | `4 KiB` reserved, `512 B` used |
+| LBA `64` (`256 KiB`) | **Object catalog** | up to `128` blocks (`512 KiB`) |
+| LBA `2048` (`8 MiB`) | First data block on ordinary disks | up to slot C |
+| `disk_size - 8 KiB` | Epoch slot C (end of the data area) | `4 KiB` reserved, `104 B` used |
+| `disk_size - 4 KiB` | Final superblock mirror | `4 KiB` reserved, `512 B` used |
 
-### Canonical On-Disk Magic Numbers
+LBAs are in device blocks; offsets in parentheses assume 4 KiB blocks. When the disk is too small for data to start at LBA `2048`, the store falls back to LBA `769`, then `192`, then `1`. `HEAP_START_OFFSET` (`1 MiB`) is the start of the heap in `layout.rs`; the disk store uses the LBAs above.
 
-| Constant | Value | Meaning |
+### Object catalog (`syscall/object_store.rs`)
+
+The catalog maps each blob to its place on disk. Losing it means losing access to every file.
+
+| Part | Size | Content |
 |---|---|---|
-| `EXOFS_MAGIC` | `0x4558_4F46` | `"EXOF"` (SuperBlock) |
-| `EPOCH_ROOT_MAGIC` | `0x4550_4F43` | `"EPOC"` (EpochRoot) |
-| `OBJECT_HEADER_MAGIC` | `0x4558_4F42` | `"EXOB"` (aligned with `storage/object_writer.rs`) |
-| `BLOB_HEADER_MAGIC` | `0x4558_424C` | `"EXBL"` (aligned with `storage/blob_writer.rs`) |
-| `SNAPSHOT_RECORD_MAGIC` | `0x534E_4150` | `"SNAP"` |
-| `RELATION_RECORD_MAGIC` | `0x5245_4C41` | `"RELA"` |
-| `QUOTA_BLOCK_MAGIC` | `0x5155_4F54` | `"QUOT"` |
-| `PATH_INDEX_MAGIC` | `0x5049_4458` | `"PIDX"` |
-| `JOURNAL_PAGE_MAGIC` | `0x4A52_4E41` | `"JRNA"` |
-| `EPOCH_COMMIT_SUMMARY_MAGIC` | `0x4543_4D53` | `"ECMS"` |
-| `RECOVERY_SUPERBLOCK_MAGIC` | `0x4578_6F46_5300_CAFE` | Backup SuperBlock verification |
+| Header | `32 B` | magic `0x4558_4F49` (`"EXOI"`), version `1`, next free LBA, entry count, free-extent count |
+| Entry | `64 B` | `BlobId` (32), first LBA (8), allocated blocks (8), size in bytes (8), block size (4), padding (4) |
+| Free extent | `16 B` | first LBA (8), block count (8) |
 
-### Core On-Disk Sizes & Format
+- Each file occupies **one contiguous extent**.
+- With 4 KiB blocks, the catalog holds at most **8,191 entries**, shared by files, directories, the namespace, and epoch blobs. Free extents use the same space. A full catalog returns `NoSpace`.
+- The catalog has **no checksum**, and it is rewritten in place.
 
-- Format version: `1.0` (`FORMAT_VERSION_MAJOR = 1`, `FORMAT_VERSION_MINOR = 0`).
-- Block size: `4 KiB` (`BLOCK_SIZE = 4096`); blob alignment: `512 B`; critical struct alignment: `64 B`.
-- On-disk headers: SuperBlock `128 B`, EpochSlot `64 B`, ObjectHeader `128 B`, BlobHeader `64 B`, SnapshotRecord `96 B`, EpochCommitSummary `32 B`.
-- Checksums: CRC32C Castagnoli (`0x82F6_3B78`).
+### Epoch slot (`epoch/epoch_record.rs`)
+
+An `EpochRecord` is `104` bytes and ends with a BLAKE3 checksum. It is written to slots A, B, and C in turn. It holds the epoch number, flags, a timestamp, the offset of the epoch root blob, and the offset of the previous slot.
+
+### Superblock (`storage/superblock.rs`)
+
+`512` bytes, ending with a BLAKE3 checksum, in three copies. `tools/exofs_mkroot` creates it. The kernel updates `epoch_current` when a valid copy exists and never creates a missing superblock. On an encrypted volume it also stores the wrapped volume key.
+
+### Constants to read with care
+
+`core/constants.rs` still declares sizes and magic numbers that no code outside that file uses, so they describe no real on-disk structure: `EPOCH_SLOT_ONDISK_SIZE` (`64`) and `SUPERBLOCK_ONDISK_SIZE` (`128`) contradict the real sizes above, and `SNAPSHOT_RECORD_MAGIC`, `RELATION_RECORD_MAGIC`, `QUOTA_BLOCK_MAGIC`, `JOURNAL_PAGE_MAGIC`, `EPOCH_COMMIT_SUMMARY_MAGIC`, `RECOVERY_SUPERBLOCK_MAGIC`, `MAX_ACTIVE_EPOCHS`, `MAX_OBJECTS_PER_VOLUME`, `PATH_CACHE_CAPACITY`, `DEDUP_CHUNK_SIZE_FIXED`, `COMPRESS_MIN_SIZE`, `GC_FREE_THRESHOLD_PCT`, and `MAX_RELATIONS_PER_OBJECT` have no user. On-disk checksums are BLAKE3, not CRC32C.
 
 ---
 
-## Key Operational Limits & Object Classes
+## Data Path
 
-| Constant | Value | Description |
-|---|---|---|
-| `EPOCH_MAX_OBJECTS` | `500` | Max objects modified per epoch |
-| `MAX_ACTIVE_EPOCHS` | `8` | Simultaneously active epoch ring slots |
-| `MAX_OBJECTS_PER_VOLUME` | `1 << 48` | Max logical objects |
-| `NAME_MAX` / `PATH_MAX` | `255` / `4096` | Path component / full path byte limits |
-| `SYMLINK_MAX_DEPTH` | `40` | Loop protection |
-| `PATH_INDEX_SPLIT_THRESHOLD` / `MERGE` | `8192` / `4096` | B-tree-like PathIndex split/merge thresholds |
-| `PATH_CACHE_CAPACITY` | `10_000` | LRU dentry cache capacity |
-| `DEDUP_CHUNK_SIZE_FIXED` / `STRIPE` | `4 KiB` / `64 KiB` | Deduplication chunk and CDC stripe sizes |
-| `INLINE_DATA_MAX` | `512 B` | Max inline payload in `LogicalObject` (promotion threshold `128 B`) |
-| `COMPRESS_MIN_SIZE` | `512 B` | Compression threshold (LZ4 / Zstd) |
-| `GC_MIN_EPOCH_DELAY` | `2` epochs | Delay before physical blob deletion |
-| `GC_MAX_GREY_QUEUE` | `1_000_000` | Max tri-color GC grey queue |
-| `GC_FREE_THRESHOLD_PCT` | `20%` | Free-space threshold triggering GC |
-| `MAX_RELATIONS_PER_OBJECT` | `256` | Object graph relation cap |
-| `MAX_BLOB_BYTES` / `CODE` / `CONFIG` / `SECRET` / `PATHINDEX` / `RELATION` | `256 GiB` / `256 MiB` / `4 MiB` / `64 KiB` / `64 MiB` / `4 KiB` | Per-`ObjectKind` max sizes |
+### Reading
+
+The whole file is loaded from disk into `BLOB_CACHE`, then reads are served from RAM. The cache holds up to `256 MiB`. Eviction skips entries that are not yet written; if nothing can be evicted, the call returns `NoSpace` rather than dropping data.
+
+### Writing
+
+- **POSIX writes** (`syscall/fs_bridge/`) change the cached copy and mark it dirty. The `exofs-writeback` thread commits every 5 seconds; `fsync`, `sync`, and a clean shutdown commit at once.
+- **Native `SYS_EXOFS_OBJECT_WRITE`** also writes the file to disk immediately, without a flush.
+- **Creating, renaming, or deleting an entry** rewrites the whole namespace blob (all inodes and names) and the catalog.
+- In every case the **entire file** is rewritten, even for a one-byte change.
+- If the file still fits in its allocated blocks, it is rewritten **in place**. Otherwise it moves to a new extent and the old one becomes free.
+
+### Epoch commit (`syscall/epoch_commit.rs`)
+
+1. Collect the dirty blobs, up to `1024`; the rest wait for the next commit.
+2. Write their contents, then the catalog.
+3. Write the epoch journal blob, then the epoch root blob, each followed by a flush.
+4. Run the two flush barriers, write the `EpochRecord` to the next slot, and flush again.
+5. Update `epoch_current` in the superblock and free the blobs of the epoch that was overwritten.
+
+`fdatasync` stops after the file's data and catalog. A commit fails with `NvmeFlushFailed` if a disk is present but no flush function was registered.
+
+**Known limit:** an epoch root accepts `500` objects (`EPOCH_MAX_OBJECTS`) while step 1 collects up to `1024`. Reading the code, a commit with more than 500 dirty blobs returns `EpochFull` after their data was written; the epoch number then advances only at the next commit. This has not been reproduced by a test.
+
+### Reserved zones at the end of the disk
+
+Older volumes may hold file data where slot C and the final superblock mirror belong. New allocations stop before slot C. When such a file is moved, its old blocks must be zeroed, in three flushed phases:
+
+- **A.** Write the catalog with a "zero pending" marker for each range.
+- **B.** Zero the ranges.
+- **C.** Write the catalog without the markers.
+
+After a power cut, the next mount finds the markers, checks all of them, and finishes the work before anything else. Until then, slot C and the final mirror are treated as occupied and skipped.
 
 ---
 
-## Public Entrypoints & Invariants
+## What Survives a Power Cut
 
-- **Lifecycle (`exofs/mod.rs`):** `exofs_init`, `exofs_register_fs`, `exofs_shutdown`, `unlock_encrypted_volume`.
-- **Hardware isolation:** All device/ISA-specific logic (VirtIO-Blk, ATA PIO, ramdisk, x86 clock/RNG/trace) stays in `fs/exofs_hal/`; `fs/exofs/` remains ISA-independent and interacts through `platform::ExofsPlatform`.
-- **Crash safety & GC:** Updates commit atomically through rotating Epoch slots (`A`, `B`, `C`); physical blobs are only reclaimed by GC after at least `GC_MIN_EPOCH_DELAY` (`2`) epochs.
-- **Lock ordering:** **Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5)** (`FS` is the highest lock level).
+| Situation | Result |
+|---|---|
+| Cut while writing an epoch slot | Safe: the bad slot is detected by its checksum and another slot is used |
+| Cut while zeroing reserved zones | Safe: resumed at the next mount |
+| Cut after `fsync` returned | The file, the catalog, and the epoch were flushed |
+| Cut less than about 5 seconds after a write without `fsync` | The write may be lost |
+| Cut while a file is rewritten in place | **The file may mix old and new blocks**, undetected |
+| Cut while the catalog is written | **The catalog may mix old and new blocks.** A damaged header is refused at mount; a mix beyond the first block (more than about 63 entries) can be accepted silently |
+| Disk returns wrong data | **Not detected** for file contents or the catalog |
+
+The TLA+ model listed in [`CLAIMS.md`](../../CLAIMS.md) proves properties of a model of the epoch protocol. It does not cover the catalog or in-place rewrites.
+
+---
+
+## Garbage Collection
+
+The live collector is `syscall/gc_trigger.rs` (`run_gc_two_phase`), run by the `exofs-gc` thread every 5 seconds and by `SYS_EXOFS_GC_TRIGGER`. It deletes only blobs that are explicitly marked as deleted (tombstones), are not open, cannot be reached from `/`, and are older than two epochs, at most `4096` per run. A dry run comes first. The tri-color engine in `exofs/gc/` is not used.
+
+---
+
+## Encryption at Rest
+
+The mechanism is written: an Argon2id passphrase key unwraps a random volume key, which derives one XChaCha20 key per blob (`libs/exo-fscrypt`, shared with `exofs-mkroot --encrypt`). It is **not usable today**:
+
+- **Nothing unlocks a volume.** `unlock_encrypted_volume()` has no caller, so files of an encrypted image are read as ciphertext.
+- **The keystream repeats.** It depends only on the blob identifier and the offset. `at_rest.rs` assumes blobs never change, but the disk store rewrites blobs under the same identifier. Someone holding two versions of the disk could learn the difference between them. **Fix this before enabling encryption.**
+- **File contents are not authenticated.** Only the wrapped volume key carries a MAC.
+- TPM and Secure Boot key sources return `NotSupported`.
+
+---
+
+## Snapshots and Relations
+
+- `SYS_EXOFS_SNAPSHOT_CREATE` copies the contents of **one open file** into a new cached blob. It is not a volume snapshot, and it is not copy-on-write.
+- The copy is never marked dirty, so it is **not written to disk**: it disappears at reboot and may be evicted earlier. The source must already be in the cache.
+- Object relations are stored the same way and have the same limit.
+- `epoch/epoch_snapshot.rs` holds a separate in-memory registry that nothing outside `epoch/` uses.
+
+---
+
+## Native Syscalls (`500..=520`)
+
+| Number | Name | Number | Name |
+|---|---|---|---|
+| `500` | `PATH_RESOLVE` | `509` | `SNAPSHOT_CREATE` |
+| `501` | `OBJECT_OPEN` | `511` | `SNAPSHOT_MOUNT` |
+| `502` | `OBJECT_READ` | `512` | `RELATION_CREATE` |
+| `503` | `OBJECT_WRITE` | `513` | `RELATION_QUERY` |
+| `504` | `OBJECT_CREATE` | `514` | `GC_TRIGGER` |
+| `505` | `OBJECT_DELETE` | `518` | `EPOCH_COMMIT` |
+| `506` | `OBJECT_STAT` | `519` | `OPEN_BY_PATH` |
+| `507` | `OBJECT_SET_META` | `520` | `READDIR` |
+| `508` | `GET_CONTENT_HASH` | | |
+
+`510` (snapshot list), `515` (quota), `516` (export), and `517` (import) are retired, return `ENOSYS`, and must not be reused. Ordinary programs use the POSIX calls in `kernel/src/syscall/fs_bridge/`.
+
+---
+
+## Rules for Contributors
+
+- **Hardware isolation:** device and ISA-specific code stays in `fs/exofs_hal/`; `fs/exofs/` goes through `platform::ExofsPlatform`.
+- **Lock ordering between layers:** Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5).
+- **Lock ordering in the disk store:** `OBJECT_LIFECYCLE_LOCK` → `PERSIST_LOCK` → `OBJECT_STORE.inner`. Never persist the catalog while holding `OBJECT_STORE.inner`; `PERSIST_LOCK` is not reentrant.
+- **`BLOB_CACHE.insert()` leaves the entry clean.** Call `mark_dirty()` afterwards, or the data never reaches the disk.
+- **Format changes** must be made in `syscall/object_store.rs` and `tools/exofs_mkroot/src/main.rs` together.
+
+Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite. Power-loss and mount-refusal cases live in `tests/test_catalog_safety.rs`, `test_heap_bound.rs`, `test_epoch_restore.rs`, and `test_mount_size.rs`.

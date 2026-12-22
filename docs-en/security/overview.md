@@ -152,7 +152,7 @@ Submodules:
 - `xchacha20_poly1305.rs` — Pure-`u32` RFC 8439 ChaCha20/XChaCha20 stream cipher + BLAKE3 MAC.
 - `aes_gcm.rs` — Software AES-256-GCM fallback with runtime AES-NI detection.
 
-ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Argon2id KDF + pure-`u32` XChaCha20 + BLAKE3 MAC), shared identically with `exofs-mkroot`.
+ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Argon2id KDF + pure-`u32` XChaCha20 + BLAKE3 MAC), shared identically with `exofs-mkroot`. The MAC protects the wrapped volume key only, not file contents. **It is not active today:** nothing calls `unlock_encrypted_volume()`, and a keystream reuse issue must be fixed first. See [ExoFS](../kernel/exofs.md#encryption-at-rest).
 
 > **Target constraint (`x86_64-unknown-none`, `-sse2`)** — As documented in `kernel/Cargo.toml`, the `poly1305` and `polyval` RustCrypto crates trigger LLVM 128-bit split errors when SSE2 is disabled. Consequently, the `chacha20`, `chacha20poly1305`, and `aes-gcm` crates are **not** linked into the kernel binary. Full RustCrypto AEAD crates are used in Ring 3 userspace where SSE2 is available, while the kernel uses pure-`u32` ChaCha20/XChaCha20 (validated against RFC 8439 §2.3.2 KAT) paired with BLAKE3 MAC. `sha2` is compiled with `force-soft` to avoid SHA-NI LLVM crashes.
 
