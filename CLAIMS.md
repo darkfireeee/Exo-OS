@@ -32,7 +32,7 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | **Host-external TAP/PCAP 100-cycle demo (`make demo-phoenix-net`)** | — | — | — | ❌ Pending (Phase 2) | Planned Phase 2 external harness |
 | **Hardware isolation of system servers (DPL 3)** | — | ✅ (`GDT_USER_CS64`/`DS`) | `CapTokens.tla` | — | `kernel/src/arch/x86_64/gdt.rs:42-43` |
 | **Intel VT-d DMAR trap on QEMU `edu` (`0x1234:0x11e8`)** | — | ✅ (`F7`, `hw_dmar_fault_trapped=1`) | `IommuQueue.tla` (`34,790` states) | — | `kernel/src/memory/dma/iommu/intel_vtd.rs`, `make qemu-phoenix-kvm` |
-| **Strict VT-d translated NIC domain (`NetGrant`) & ACPI `RMRR`** | — | — | — | ❌ Pending (Phase 3 — boot NICs still passthrough, `DRHD` only) | `kernel/src/memory/dma/iommu/intel_vtd.rs:725-886` |
+| **Strict VT-d translated NIC domain (`NetGrant`) & ACPI `RMRR`** | — | ⏳ Implemented & host-tested (live KVM `F7` NIC fault run pending) | `IommuQueue.tla` | Bare-metal `BM-02` pending | `kernel/src/memory/dma/iommu/{intel_vtd.rs,page_table.rs}`, `kernel/src/security/exoseal.rs`, `kernel/src/exophoenix/fault_inject.rs` |
 | **First bare-metal boot verification (`F10`)** | — | — | — | ❌ Pending (Phase 3) | [`docs/HARDWARE_COMPATIBILITY.md`](docs/HARDWARE_COMPATIBILITY.md) |
 | **SMP boot sequence (18 steps)** | — | ✅ QEMU/KVM | `SmpBoot.tla` (`481` states) | — | `docs/Exo-OS-TLA+/SmpBoot.tla` |
 | **IRQ routing & atomic invariants** | — | ✅ (`F8` storm soak) | `IrqRouting.tla` (`524,288` states) | — | `docs/Exo-OS-TLA+/IrqRouting.tla` |

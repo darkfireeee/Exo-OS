@@ -38,11 +38,10 @@
 The following limitations are **real in the current code** and must not be misrepresented:
 
 1. **No standard X.509 TLS 1.3 / mTLS stack yet:** `crypto_server` implements an internal session protocol (**`ExoIPC-KX`**; wire opcodes remain `CRYPTO_TLS_*` for ABI compatibility). Standard RFC 8446 / X.509 TLS 1.3 in Ring 3 is deferred to Phase 2 (appliance track).
-2. **Intel VT-d NIC passthrough & missing ACPI RMRR (`kernel/src/memory/dma/iommu/intel_vtd.rs`):**
-   - Unenumerated BDFs and QEMU's `edu` test device (`0x1234:0x11e8`) are blocked (`ContextEntry::EMPTY`, proven by `F7` DMAR fault trap).
-   - However, `is_boot_trusted_pci_device()` (`intel_vtd.rs:725-741`) and `init_from_acpi_dmar()` (`intel_vtd.rs:874-886`) still assign **hardware passthrough** (`set_passthrough_with_aw`) to enumerated boot PCI classes, including `0x02` (Network) and `0x1AF4` (VirtIO).
-   - `init_from_acpi_dmar()` (`intel_vtd.rs:804-835`) parses ACPI `DRHD` (type `0`) only — **ACPI `RMRR` (type `1`) is not implemented yet**.
-   - Strict translated VT-d domains scoped solely to `NetGrant` buffers + NIC-originated adversarial DMAR fault testing are tracked in Phase 3.
+2. **Intel VT-d confinement scope (`kernel/src/memory/dma/iommu/{intel_vtd.rs,page_table.rs}`, `kernel/src/security/exoseal.rs`):**
+   - ACPI `DMAR` parsing covers both `DRHD` (type `0`) and `RMRR` (type `1`) with PCI Device Scope resolution (direct endpoints, multi-hop bridges, sub-hierarchies), rejecting RMRRs overlapping Kernel A, SSR, or Pool R3.
+   - PCI network controllers (`class 0x02`, VirtIO-Net `0x1AF4:0x1000`/`0x1041`, Intel e1000 `0x8086:0x100E`) are **excluded from boot passthrough** (`is_boot_trusted_pci_device()`) and attached in hardware `TT_TRANSLATED` mode to a 3/4-level SLPT (`R=bit0, W=bit1`, conditional `ECAP.SC`, non-coherent `clflush`, `CAP.CM` IOTLB flush) limited to authorized `NetGrant` buffers (RX write-only, TX read-only) and NIC descriptor rings (+ validated RMRR).
+   - **Remaining gaps:** Boot-essential *non-network* devices (storage, display, bridges, audio, input, USB) still use boot passthrough (`VTD_PASSTHROUGH_DOMAIN_ID = 1`), and live QEMU/KVM (`F7` NIC fault bit 4) plus physical bare-metal `BM-02` verification have not yet been executed on a KVM/physical Intel VT-d host.
 3. **ExoFS encryption-at-rest is inactive & catalog lacks power-loss checksums:** `unlock_encrypted_volume()` is uncalled, a keystream-reuse issue blocks enabling `exo-fscrypt` on disk, and catalog persistence is rewritten in place without checksums (`docs-en/kernel/exofs.md`).
 4. **Boot attestation & module code signing:** `verify_boot_attestation()` is not yet fed a signed `BootAttestation` from `exo-boot`; `strict_exec_signatures` is off in `compat` dev builds.
 5. **TLA+ models ≠ Rust binary proof:** `docs/Exo-OS-TLA+/` contains 12 core TLA+ modules (+ composition/stress variants, `565,076,967` Monte Carlo states simulated, `0` violations). These validate abstract protocol invariants only — there are `0` Coq `.v` files and no machine-checked proof of the compiled Rust binary.
