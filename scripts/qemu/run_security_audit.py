@@ -3,7 +3,7 @@
 Automated Security Audit Matrix Runner for Exo-OS (S0 -> S6).
 Verifies:
   - S0: Pure-profile build hygiene (0 libc.so/libc.a, 0 mimalloc symbols, 0 port 0xf4 refs in pure kernel)
-  - S1..S6: Live QEMU adversarial suite via `/bin/exo-compliance-runner --security-audit --exit-qemu`
+  - S1..S6, VAR-xx: Live QEMU adversarial suite via `/bin/exo-compliance-runner --security-audit --exit-qemu`
 """
 
 from __future__ import annotations
@@ -289,7 +289,7 @@ def run_live_security_audit(
             "VAR-01", "VAR-02", "VAR-03", "VAR-04", "VAR-05", "VAR-06",
             "VAR-07", "VAR-08", "VAR-09", "VAR-10", "VAR-11", "VAR-12",
             "VAR-13", "VAR-14", "VAR-15", "VAR-16", "VAR-17", "VAR-18",
-            "VAR-21",
+            "VAR-21", "VAR-22",
         ]
         all_ok = qemu_rc == 33
         for tier in required:
@@ -339,8 +339,9 @@ def main() -> int:
         Path(args.disk), Path(args.iso), smp=args.smp, accel=args.accel, timeout_s=args.timeout
     )
     print(
-        f"\n[SECURITY AUDIT SUMMARY] S0={'PASS' if s0_ok else 'FAIL'} "
-        f"LIVE_S1_S6_VAR01_VAR18={'PASS' if live_ok else 'FAIL'} QEMU_RC={qemu_rc}",
+        f"\n[SECURITY AUDIT SUMMARY] "
+        f"S0={'SKIPPED' if args.skip_s0 else 'PASS' if s0_ok else 'FAIL'} "
+        f"LIVE_S1_S6_VAR01_VAR22={'PASS' if live_ok else 'FAIL'} QEMU_RC={qemu_rc}",
         flush=True,
     )
     return 0 if (s0_ok and live_ok) else 1
