@@ -9,6 +9,7 @@ Corrections SEC-03, SEC-04, FS-01 et HW-04 de
 | Émulateur | QEMU 8.2.2 TCG, OVMF, 4 cœurs, `intel-iommu`, un disque GPT (partition EFI et racine ExoFS) |
 | Clés | Jetables, générées par le banc ; clés de test publiques d'OVMF pour Secure Boot |
 | Tests unitaires du noyau | 1 770 (6 nouveaux) |
+| Non-régression par GRUB | 20 cas du banc Phoenix conformes ; F1 à F9 : 9 sur 9 (image d'injection) |
 
 Rien n'a été essayé sur une vraie machine.
 
