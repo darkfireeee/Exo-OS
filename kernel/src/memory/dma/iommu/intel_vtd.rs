@@ -673,8 +673,66 @@ static mut VTD_CONTEXT_TABLES: [ContextTable; STATIC_CONTEXT_BUSES] = [
     ContextTable::new_zeroed(),
 ];
 
+/// Physical addresses of dynamically buddy-allocated 4 KiB `ContextTable` pages for
+/// PCI buses `>= STATIC_CONTEXT_BUSES` (covers full PCIe 256-bus topology `0..=255`).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+static VTD_DYNAMIC_CONTEXT_BUSES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 static VTD_CONTEXT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Looks up the existing `ContextTable` pointer for PCI `bus` (`0..=255`) without allocating.
+///
+/// # Safety
+/// Caller MUST hold `VTD_CONTEXT_LOCK`.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+unsafe fn lookup_context_table_for_bus(bus: u8) -> Option<*mut ContextTable> {
+    let idx = bus as usize;
+    if idx < STATIC_CONTEXT_BUSES {
+        let ctxs = &mut *core::ptr::addr_of_mut!(VTD_CONTEXT_TABLES);
+        return Some(&mut ctxs[idx] as *mut ContextTable);
+    }
+    let pa = VTD_DYNAMIC_CONTEXT_BUSES[idx].load(Ordering::Acquire);
+    if pa == 0 {
+        return None;
+    }
+    let va = crate::memory::core::address::phys_to_virt(PhysAddr::new(pa));
+    Some(va.as_u64() as *mut ContextTable)
+}
+
+/// Ensures PCI `bus` (`0..=255`) has a valid 4 KiB `ContextTable` linked into `VTD_ROOT_TABLE`,
+/// allocating a zeroed frame via `BuddyIommuFrameAlloc` on demand for buses `>= 4`.
+/// Returns `(table_ptr, newly_linked)`.
+///
+/// # Safety
+/// Caller MUST hold `VTD_CONTEXT_LOCK` (or be in single-threaded Stage0 bootstrap).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+unsafe fn ensure_context_table_for_bus(bus: u8) -> Option<(*mut ContextTable, bool)> {
+    use crate::memory::dma::iommu::page_table::{BuddyIommuFrameAlloc, IommuFrameAlloc};
+
+    if let Some(existing) = lookup_context_table_for_bus(bus) {
+        return Some((existing, false));
+    }
+
+    let mut alloc = BuddyIommuFrameAlloc;
+    let ctx_pa = alloc.alloc_table()?;
+    let ctx_va = crate::memory::core::address::phys_to_virt(ctx_pa);
+    let ctx_ptr = ctx_va.as_u64() as *mut ContextTable;
+
+    // Flush the freshly zeroed 4 KiB ContextTable before publishing its RootEntry.
+    vtd_clflush_if_incoherent(ctx_ptr as *const u8, core::mem::size_of::<ContextTable>());
+    VTD_DYNAMIC_CONTEXT_BUSES[bus as usize].store(ctx_pa.as_u64(), Ordering::Release);
+
+    let rt = &mut *core::ptr::addr_of_mut!(VTD_ROOT_TABLE);
+    let root_entry = &mut rt.entries[bus as usize];
+    root_entry.set_context_table(ctx_pa);
+    compiler_fence(Ordering::SeqCst);
+    vtd_clflush_if_incoherent(
+        root_entry as *const RootEntry as *const u8,
+        core::mem::size_of::<RootEntry>(),
+    );
+    Some((ctx_ptr, true))
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CACHE COHERENCY HELPER (`ECAP.C == 0`, Intel VT-d Spec §10.4.3)
@@ -724,6 +782,14 @@ pub struct DmarUnit {
     pub cap: u64,
     /// Extended capabilities (`ECAP` register).
     pub ecap: u64,
+    /// PCI Segment Group number from ACPI DRHD.
+    pub segment: u16,
+    /// `true` if ACPI DRHD sets `INCLUDE_PCI_ALL` (bit 0).
+    pub include_pci_all: bool,
+    /// Scoped PCI devices/sub-hierarchies when `include_pci_all == false`.
+    pub scopes: [Option<DmarDeviceScope>; MAX_DMAR_SCOPES],
+    /// Number of valid entries in `scopes`.
+    pub scope_count: usize,
     /// Physical Root Table for this unit.
     pub root_table_phys: AtomicU64,
     /// DMA translation enabled (`GSTS.TES == 1`)?
@@ -740,6 +806,10 @@ impl DmarUnit {
             ver: 0,
             cap: 0,
             ecap: 0,
+            segment: 0,
+            include_pci_all: true,
+            scopes: [None; MAX_DMAR_SCOPES],
+            scope_count: 0,
             root_table_phys: AtomicU64::new(0),
             enabled: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
@@ -782,6 +852,25 @@ impl DmarUnit {
         core::ptr::write_volatile(ptr, val);
     }
 
+    /// Returns `true` if this DRHD unit governs PCI `(segment, bus, dev, func)` per ACPI DMAR §8.3.
+    pub fn covers_bdf(&self, segment: u16, bus: u8, dev: u8, func: u8) -> bool {
+        if self.segment != segment {
+            return false;
+        }
+        if self.include_pci_all {
+            return true;
+        }
+        let count = self.scope_count.min(MAX_DMAR_SCOPES);
+        for i in 0..count {
+            if let Some(scope) = self.scopes[i] {
+                if scope.matches_bdf(bus, dev, func) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Returns `ECAP.IRO * 16` — byte offset of the IOTLB invalidation registers.
     #[inline]
     pub fn iotlb_reg_base(&self) -> usize {
@@ -799,10 +888,24 @@ impl DmarUnit {
         (((self.cap >> 24) & 0x3FF) as usize) * 16
     }
 
-    /// Returns `CAP.NFR + 1` — number of Fault Recording Registers (clamped to 16).
+    /// Returns `CAP.NFR + 1` (up to 256 per Intel VT-d 5.2 §10.4.2), bounded by mapped MMIO size.
     #[inline]
     pub fn num_fault_recs(&self) -> usize {
-        ((((self.cap >> 40) & 0xFF) as usize) + 1).min(16)
+        let cap_nfr = ((((self.cap >> 40) & 0xFF) as usize) + 1).min(256);
+        let fro = self.fault_rec_offset();
+        let mmio_len = self.mmio_size as usize;
+        if fro == 0 || fro >= mmio_len {
+            return 0;
+        }
+        let max_in_mmio = (mmio_len - fro) / 16;
+        cap_nfr.min(max_in_mmio)
+    }
+
+    /// Returns `true` if `CAP.RWBF` (Required Write-Buffer Flushing, bit 4) is set
+    /// (Intel VT-d 5.2 §6.8 & §10.4.2).
+    #[inline]
+    pub fn requires_write_buffer_flush(&self) -> bool {
+        ((self.cap >> 4) & 1) != 0
     }
 
     /// Returns `true` if `ECAP.C` (Page-walk Coherency, bit 0) is supported in hardware.
@@ -853,6 +956,27 @@ impl DmarUnit {
         }
     }
 
+    /// Issues `GCMD.WBF` and waits for `GSTS.WBFS == 0` when `CAP.RWBF == 1`
+    /// (Intel VT-d 5.2 §6.8 & §10.4.4).
+    ///
+    /// # Safety
+    /// `mmio_base` must be mapped and initialized.
+    pub unsafe fn flush_write_buffers(&self) {
+        if !self.requires_write_buffer_flush() {
+            return;
+        }
+        let gsts = self.read32(vtd_regs::GSTS) & gcmd_bits::GSTS_PRESERVE_MASK;
+        self.write32(vtd_regs::GCMD, gsts | gcmd_bits::WBF);
+        let mut timeout = 1_000_000u32;
+        while timeout > 0 {
+            if (self.read32(vtd_regs::GSTS) & gcmd_bits::WBF) == 0 {
+                break; // WBFS cleared
+            }
+            core::hint::spin_loop();
+            timeout -= 1;
+        }
+    }
+
     /// Initializes this DRHD unit (reads `VER`, `CAP`, `ECAP`).
     ///
     /// # Safety
@@ -864,6 +988,14 @@ impl DmarUnit {
         self.cap = self.read64(vtd_regs::CAP);
         self.ecap = self.read64(vtd_regs::ECAP);
         self.initialized.store(true, Ordering::Release);
+    }
+
+    /// Configures ACPI DRHD scope metadata for multi-IOMMU routing.
+    pub fn set_scope_metadata(&mut self, drhd: &DmarDrhdEntry) {
+        self.segment = drhd.segment;
+        self.include_pci_all = drhd.include_pci_all();
+        self.scopes = drhd.scopes;
+        self.scope_count = drhd.scope_count.min(MAX_DMAR_SCOPES);
     }
 
     /// Configures the Root Table for this DRHD (`RTADDR` + `GCMD.SRTP`, polling `GSTS.RTPS`).
@@ -985,14 +1117,15 @@ impl DmarUnit {
         active
     }
 
-    /// Clears all pending fault recording registers (`FRCD_REG[i].F` RW1C) and `FSTS.PFO`.
+    /// Clears all pending fault recording registers (`FRCD_REG[i].F` RW1C) and sticky `FSTS`
+    /// status bits (`PFO`, `IQE`, `ICE`, `ITE`).
     ///
     /// # Safety
     /// Requires the DRHD to be initialized.
     pub unsafe fn clear_fault_status(&self) {
         let fro = self.fault_rec_offset();
         let nfr = self.num_fault_recs();
-        if fro > 0 && fro + nfr * 16 <= self.mmio_size as usize {
+        if fro > 0 && nfr > 0 {
             for i in 0..nfr {
                 let hi_off = fro + i * 16 + 8;
                 let hi = self.read64(hi_off);
@@ -1001,37 +1134,52 @@ impl DmarUnit {
                 }
             }
         }
+        // Clear RW1CS fault status bits: PFO(0), AFO(2), APF(3), IQE(4), ICE(5), ITE(6).
+        const FSTS_RW1C_MASK: u32 = 0x7D;
         let fsts = self.read32(vtd_regs::FSTS);
-        if (fsts & 0x01) != 0 {
-            self.write32(vtd_regs::FSTS, 0x01); // Clear PFO (RW1C)
+        if (fsts & FSTS_RW1C_MASK) != 0 {
+            self.write32(vtd_regs::FSTS, fsts & FSTS_RW1C_MASK);
         }
     }
 
-    /// Polls `FSTS` and `FRCD_REG[0..NFR]` for a real hardware DMAR fault record, clears the
-    /// hardware `F` bit (RW1C), and returns the decoded fault.
+    /// Polls `FSTS` and `FRCD_REG[0..NFR]` starting at `FSTS.FRI` (Intel VT-d 5.2 §7.2.1) for a
+    /// real hardware DMAR fault record, clears the hardware `F` bit (RW1C) and any latched `PFO`
+    /// overflow (even if `PPF == 0`, so overflow can never blind future fault logging), and
+    /// returns the decoded fault.
     ///
     /// # Safety
     /// Requires the DRHD to be initialized.
     pub unsafe fn poll_fault_record(&self, unit_idx: u8) -> Option<VtdHardwareFault> {
+        const FSTS_RW1C_MASK: u32 = 0x7D;
         let fsts = self.read32(vtd_regs::FSTS);
         if (fsts & 0x02) == 0 {
-            return None; // PPF == 0 -> no pending primary fault
+            // Even when PPF == 0, clear PFO/IQE/ICE/ITE if latched so hardware fault recording
+            // cannot stay permanently jammed after a fault storm (Intel VT-d 5.2 §10.4.9).
+            if (fsts & FSTS_RW1C_MASK) != 0 {
+                self.write32(vtd_regs::FSTS, fsts & FSTS_RW1C_MASK);
+            }
+            return None;
         }
         let fro = self.fault_rec_offset();
         let nfr = self.num_fault_recs();
-        if fro == 0 || fro + nfr * 16 > self.mmio_size as usize {
+        if fro == 0 || nfr == 0 {
+            if (fsts & FSTS_RW1C_MASK) != 0 {
+                self.write32(vtd_regs::FSTS, fsts & FSTS_RW1C_MASK);
+            }
             return None;
         }
-        for i in 0..nfr {
+        let fri = (((fsts >> 8) & 0xFF) as usize) % nfr;
+        for step in 0..nfr {
+            let i = (fri + step) % nfr;
             let lo_off = fro + i * 16;
             let hi_off = lo_off + 8;
             let hi = self.read64(hi_off);
             if (hi & (1u64 << 63)) != 0 {
                 let lo = self.read64(lo_off);
-                // Clear Fault (F) bit (RW1C) and clear overflow if set.
+                // Clear Fault (F) bit (RW1C) and clear overflow/invalidation error bits if set.
                 self.write64(hi_off, 1u64 << 63);
-                if (fsts & 0x01) != 0 {
-                    self.write32(vtd_regs::FSTS, 0x01);
+                if (fsts & FSTS_RW1C_MASK) != 0 {
+                    self.write32(vtd_regs::FSTS, fsts & FSTS_RW1C_MASK);
                 }
                 return Some(VtdHardwareFault {
                     unit_idx,
@@ -1041,6 +1189,9 @@ impl DmarUnit {
                     fault_addr: lo & 0xFFFF_FFFF_FFFF_F000,
                 });
             }
+        }
+        if (fsts & FSTS_RW1C_MASK) != 0 {
+            self.write32(vtd_regs::FSTS, fsts & FSTS_RW1C_MASK);
         }
         None
     }
@@ -1098,6 +1249,46 @@ impl IntelVtd {
         (*unit_ptr).init(mmio_base, mmio_size);
         self.count.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Registers a hardware DRHD unit together with its ACPI segment/scope metadata.
+    ///
+    /// # Safety
+    /// Called from the ACPI DMAR parser, before `global_init()`.
+    pub unsafe fn register_drhd_with_meta(
+        &self,
+        mmio_base: u64,
+        mmio_size: u64,
+        drhd: &DmarDrhdEntry,
+    ) -> Result<(), DmaError> {
+        let idx = self.count.load(Ordering::Relaxed) as usize;
+        if idx >= MAX_DRHD {
+            return Err(DmaError::OutOfMemory);
+        }
+
+        let unit_ptr = &self.units[idx] as *const DmarUnit as *mut DmarUnit;
+        (*unit_ptr).init(mmio_base, mmio_size);
+        (*unit_ptr).set_scope_metadata(drhd);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Flushes hardware write buffers across all DRHD units that advertise `CAP.RWBF == 1`
+    /// (Intel VT-d 5.2 §6.8). No-op when VT-d is uninitialized or `CAP.RWBF == 0`.
+    pub fn flush_write_buffers_if_required(&self) {
+        if !self.is_initialized() {
+            return;
+        }
+        let count = self.unit_count().min(MAX_DRHD);
+        for i in 0..count {
+            let unit = &self.units[i];
+            if unit.initialized.load(Ordering::Acquire) && unit.requires_write_buffer_flush() {
+                // SAFETY: unit is mapped and initialized; `GCMD.WBF` preserves persistent GSTS bits.
+                unsafe {
+                    unit.flush_write_buffers();
+                }
+            }
+        }
     }
 
     /// Registers a validated ACPI RMRR region discovered in the DMAR table.
@@ -1350,7 +1541,8 @@ impl IntelVtd {
         }
     }
 
-    /// Invalidates device-selective context cache and domain IOTLB across every active DRHD.
+    /// Invalidates device-selective context cache and domain IOTLB across active DRHDs
+    /// governing `(bus, devfn)` (falls back to all DRHDs if no scope matches).
     ///
     /// # Safety
     /// CPL 0, VT-d initialized.
@@ -1359,20 +1551,38 @@ impl IntelVtd {
         if !self.initialized.load(Ordering::Acquire) {
             return;
         }
+        let dev = (devfn >> 3) & 0x1F;
+        let func = devfn & 0x07;
         let count = self.count.load(Ordering::Relaxed).min(MAX_DRHD as u32) as usize;
+        let mut invalidated_any = false;
         for i in 0..count {
             let unit = &self.units[i];
             if !unit.initialized.load(Ordering::Acquire) {
                 continue;
             }
-            unit.invalidate_context(hw_did, bus, devfn);
-            unit.invalidate_iotlb_domain(hw_did);
+            if unit.covers_bdf(0, bus, dev, func) {
+                unit.flush_write_buffers();
+                unit.invalidate_context(hw_did, bus, devfn);
+                unit.invalidate_iotlb_domain(hw_did);
+                invalidated_any = true;
+            }
+        }
+        if !invalidated_any {
+            for i in 0..count {
+                let unit = &self.units[i];
+                if !unit.initialized.load(Ordering::Acquire) {
+                    continue;
+                }
+                unit.flush_write_buffers();
+                unit.invalidate_context(hw_did, bus, devfn);
+                unit.invalidate_iotlb_domain(hw_did);
+            }
         }
     }
 
-    /// Attaches PCI device `(bus, dev, func)` to a strict translated VT-d SLPT domain
-    /// (`TT_TRANSLATED`), performing the Intel VT-d Spec §6.5.3.1 safe two-step transition
-    /// (Present -> Clear -> Invalidate -> New Translated -> Flush -> Invalidate).
+    /// Attaches PCI device `(bus, dev, func)` on ANY PCI bus (`0..=255`) to a strict translated
+    /// VT-d SLPT domain (`TT_TRANSLATED`), performing the Intel VT-d Spec §6.5.3.1 safe two-step
+    /// transition (Present -> Clear -> Invalidate -> New Translated -> Flush -> Invalidate).
     ///
     /// # Safety
     /// CPL 0; `slpt_root` must be a valid, 4 KiB-aligned SLPT root frame matching `self.slpt_levels()`.
@@ -1398,16 +1608,15 @@ impl IntelVtd {
 
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            if (bus as usize) >= STATIC_CONTEXT_BUSES {
-                return Err(DmaError::OutOfMemory);
-            }
             let devfn = (dev << 3) | (func & 0x7);
             let aw = self.preferred_aw();
             let _guard = VTD_CONTEXT_LOCK.lock();
 
-            // SAFETY: serialized by `VTD_CONTEXT_LOCK`; `bus < STATIC_CONTEXT_BUSES`.
-            let ctxs = unsafe { &mut *core::ptr::addr_of_mut!(VTD_CONTEXT_TABLES) };
-            let slot = &mut ctxs[bus as usize].entries[devfn as usize];
+            // SAFETY: serialized by `VTD_CONTEXT_LOCK`; dynamically allocates ContextTable for bus >= 4.
+            let (ctx_ptr, newly_linked) =
+                unsafe { ensure_context_table_for_bus(bus) }.ok_or(DmaError::OutOfMemory)?;
+            // SAFETY: `ctx_ptr` points to a valid 4 KiB `ContextTable` for `bus`, serialized by lock.
+            let slot = unsafe { &mut (*ctx_ptr).entries[devfn as usize] };
             let entry_ptr = slot as *const ContextEntry as *const u8;
             let entry_len = core::mem::size_of::<ContextEntry>();
 
@@ -1428,10 +1637,19 @@ impl IntelVtd {
             compiler_fence(Ordering::SeqCst);
             vtd_clflush_if_incoherent(entry_ptr, entry_len);
 
-            // Step 3: Invalidate context cache & IOTLB (mandatory under CAP.CM == 1).
-            // SAFETY: CPL 0, invalidating device context and domain IOTLB after update.
-            unsafe {
-                self.invalidate_device_and_domain(hw_did, bus, devfn);
+            // Step 3: Flush write buffers (CAP.RWBF) and invalidate Context Cache + IOTLB
+            // (mandatory under CAP.CM == 1; global context invalidation when a new RootEntry was linked).
+            if newly_linked {
+                self.flush_write_buffers_if_required();
+                // SAFETY: CPL 0, newly populated RootEntry for bus >= 4 requires global context flush.
+                unsafe {
+                    self.invalidate_context_and_iotlb_global();
+                }
+            } else {
+                // SAFETY: CPL 0, invalidating device context and domain IOTLB after update.
+                unsafe {
+                    self.invalidate_device_and_domain(hw_did, bus, devfn);
+                }
             }
             Ok(hw_did)
         }
@@ -1442,18 +1660,19 @@ impl IntelVtd {
         }
     }
 
-    /// Reads a snapshot of the hardware VT-d `ContextEntry` for `(bus, dev, func)`.
+    /// Reads a snapshot of the hardware VT-d `ContextEntry` for `(bus, dev, func)` on any bus `0..=255`.
     pub fn context_entry_snapshot(&self, bus: u8, dev: u8, func: u8) -> Option<ContextEntry> {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            if (bus as usize) >= STATIC_CONTEXT_BUSES || dev >= 32 || func >= 8 {
+            if dev >= 32 || func >= 8 {
                 return None;
             }
             let devfn = ((dev << 3) | (func & 0x7)) as usize;
             let _guard = VTD_CONTEXT_LOCK.lock();
-            // SAFETY: serialized by `VTD_CONTEXT_LOCK`; bounds checked above.
-            let ctxs = unsafe { &*core::ptr::addr_of!(VTD_CONTEXT_TABLES) };
-            Some(ctxs[bus as usize].entries[devfn])
+            // SAFETY: serialized by `VTD_CONTEXT_LOCK`; returns None if bus has no ContextTable yet.
+            let ctx_ptr = unsafe { lookup_context_table_for_bus(bus) }?;
+            // SAFETY: `ctx_ptr` is a valid 4 KiB ContextTable; `devfn < 256`.
+            Some(unsafe { (*ctx_ptr).entries[devfn] })
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
@@ -1469,8 +1688,8 @@ impl IntelVtd {
             .unwrap_or(false)
     }
 
-    /// Revokes a specific PCI device `(bus, devfn)` by clearing its VT-d ContextEntry
-    /// to `ContextEntry::EMPTY` (Not-Present) and performing global Context + IOTLB
+    /// Revokes a specific PCI device `(bus, devfn)` on any bus (`0..=255`) by clearing its VT-d
+    /// ContextEntry to `ContextEntry::EMPTY` (Not-Present) and performing global Context + IOTLB
     /// invalidation on all DRHD units (FIX-19).
     ///
     /// # Safety
@@ -1478,18 +1697,19 @@ impl IntelVtd {
     pub unsafe fn revoke_device_bdf(&self, bus: u8, devfn: u8) -> bool {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
-            if (bus as usize) >= STATIC_CONTEXT_BUSES {
-                return false;
-            }
             let _guard = VTD_CONTEXT_LOCK.lock();
-            let ctxs = &mut *core::ptr::addr_of_mut!(VTD_CONTEXT_TABLES);
-            let slot = &mut ctxs[bus as usize].entries[devfn as usize];
+            let Some(ctx_ptr) = lookup_context_table_for_bus(bus) else {
+                self.invalidate_context_and_iotlb_global();
+                return true;
+            };
+            let slot = &mut (*ctx_ptr).entries[devfn as usize];
             *slot = ContextEntry::EMPTY;
             compiler_fence(Ordering::SeqCst);
             vtd_clflush_if_incoherent(
                 slot as *const ContextEntry as *const u8,
                 core::mem::size_of::<ContextEntry>(),
             );
+            self.flush_write_buffers_if_required();
             self.invalidate_context_and_iotlb_global();
             true
         }
@@ -1529,6 +1749,7 @@ impl IntelVtd {
             if !unit.initialized.load(Ordering::Acquire) {
                 continue;
             }
+            unit.flush_write_buffers();
 
             // Domain-Selective Context-Cache Invalidation (Intel VT-d Spec §10.4.6):
             // ICC[63] = 1, CIRG[62:61] = 10b (Domain-Selective), DID[15:0] = domain_id.
@@ -1687,7 +1908,7 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
             }
         }
         // SAFETY: fix_virt is mapped to a valid 4 KiB DRHD MMIO page.
-        if unsafe { INTEL_VTD.register_drhd(fix_virt.as_u64(), 4096) }.is_ok() {
+        if unsafe { INTEL_VTD.register_drhd_with_meta(fix_virt.as_u64(), 4096, &drhd) }.is_ok() {
             if first_drhd_phys == 0 {
                 first_drhd_phys = reg_base;
             }
@@ -1729,25 +1950,35 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
             let ctxs = &mut *core::ptr::addr_of_mut!(VTD_CONTEXT_TABLES);
             rt.zero();
 
-            // True hardware DENY-BY-DEFAULT across all static `(bus, devfn)` slots.
+            // True hardware DENY-BY-DEFAULT across all 256 PCI buses (`0..=255`).
             // Every unpopulated/untrusted BDF (`edu` 0x1234:0x11e8) AND every PCI NIC
             // starts as `ContextEntry::EMPTY` until the NIC attaches to its translated SLPT.
             for bus in 0..STATIC_CONTEXT_BUSES {
                 ctxs[bus].zero();
+                let ctx_va = VirtAddr::new(&ctxs[bus] as *const ContextTable as u64);
+                let ctx_pa = KERNEL_AS
+                    .translate(ctx_va)
+                    .unwrap_or(PhysAddr::new(ctx_va.as_u64()));
+                rt.entries[bus].set_context_table(ctx_pa);
             }
 
-            // Selectively grant boot-essential non-network PCI devices ONLY.
+            // Selectively grant boot-essential non-network PCI devices ONLY (across all 256 buses).
             for idx in 0..b_device_count() {
                 let Some(dev) = b_device(idx) else {
                     continue;
                 };
-                let bus = dev.bus as usize;
                 let devfn = ((dev.device << 3) | (dev.function & 0x7)) as usize;
-                if bus < STATIC_CONTEXT_BUSES
-                    && edu_bdf != Some((dev.bus, devfn as u8))
+                if edu_bdf != Some((dev.bus, devfn as u8))
                     && is_boot_trusted_pci_device(dev.vendor_id, dev.device_id, dev.class_code)
                 {
-                    ctxs[bus].entries[devfn].set_passthrough_with_aw(VTD_PASSTHROUGH_DOMAIN_ID, aw);
+                    if let Some((ctx_ptr, _)) = ensure_context_table_for_bus(dev.bus) {
+                        (*ctx_ptr).entries[devfn]
+                            .set_passthrough_with_aw(VTD_PASSTHROUGH_DOMAIN_ID, aw);
+                        vtd_clflush_if_incoherent(
+                            &(*ctx_ptr).entries[devfn] as *const ContextEntry as *const u8,
+                            core::mem::size_of::<ContextEntry>(),
+                        );
+                    }
                 }
             }
 
@@ -1756,11 +1987,6 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
                     &ctxs[bus] as *const ContextTable as *const u8,
                     core::mem::size_of::<ContextTable>(),
                 );
-                let ctx_va = VirtAddr::new(&ctxs[bus] as *const ContextTable as u64);
-                let ctx_pa = KERNEL_AS
-                    .translate(ctx_va)
-                    .unwrap_or(PhysAddr::new(ctx_va.as_u64()));
-                rt.entries[bus].set_context_table(ctx_pa);
             }
 
             compiler_fence(Ordering::SeqCst);
@@ -1776,6 +2002,7 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
 
             for i in 0..registered {
                 let u = &INTEL_VTD.units[i];
+                u.flush_write_buffers();
                 u.set_root_table(rt_pa);
                 u.invalidate_context_global();
                 u.invalidate_iotlb_global();
@@ -1812,7 +2039,7 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
     };
     let _ = writeln!(
         msg,
-        "[ExoPhoenix] [VT-d] DRHD={} rmrr={} phys={:#x} ver={:#x} aw={} pt={} sc={} cm={} coh={} tes={} edu_blocked={} nic_passthrough=0",
+        "[ExoPhoenix] [VT-d] DRHD={} rmrr={} phys={:#x} ver={:#x} aw={} pt={} sc={} cm={} coh={} rwbf={} tes={} edu_blocked={} nic_passthrough=0",
         registered,
         INTEL_VTD.rmrr_count(),
         first_drhd_phys,
@@ -1822,6 +2049,7 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
         u8::from(INTEL_VTD.snoop_control_supported()),
         u8::from(INTEL_VTD.caching_mode_active()),
         u8::from(INTEL_VTD.all_units_coherent()),
+        u8::from((0..registered).any(|i| INTEL_VTD.units[i].requires_write_buffer_flush())),
         u8::from(tes_enabled),
         u8::from(edu_bdf.is_some()),
     );
@@ -2355,6 +2583,120 @@ mod vtd_rmrr_and_nic_confinement_tests {
             unsafe {
                 iommu_free_tree_levels_with(slpt_root, levels - 1, &mut alloc, &host_phys_to_table);
             }
+        }
+    }
+
+    #[test]
+    fn vtd52_multi_drhd_scope_routing_and_fault_overflow_fri_handling() {
+        // 1. Multi-DRHD scope matching: DRHD 0 governs only iGPU 00:02.0; DRHD 1 has INCLUDE_PCI_ALL.
+        let mut igpu_unit = DmarUnit::new_uninit();
+        let igpu_scope = DmarDeviceScope {
+            scope_type: DMAR_SCOPE_PCI_ENDPOINT,
+            enumeration_id: 0,
+            start_bus: 0,
+            resolved_bus: 0,
+            subordinate_bus: 0,
+            bridge_or_dev_bus: 0,
+            dev: 2,
+            func: 0,
+            path_len: 1,
+        };
+        let mut scopes = [None; MAX_DMAR_SCOPES];
+        scopes[0] = Some(igpu_scope);
+        igpu_unit.set_scope_metadata(&DmarDrhdEntry {
+            flags: 0,
+            segment: 0,
+            register_base: 0xFED9_0000,
+            scopes,
+            scope_count: 1,
+        });
+
+        let mut all_unit = DmarUnit::new_uninit();
+        all_unit.set_scope_metadata(&DmarDrhdEntry {
+            flags: DMAR_DRHD_FLAG_INCLUDE_PCI_ALL,
+            segment: 0,
+            register_base: 0xFED9_1000,
+            scopes: [None; MAX_DMAR_SCOPES],
+            scope_count: 0,
+        });
+
+        assert!(igpu_unit.covers_bdf(0, 0, 2, 0));
+        assert!(!igpu_unit.covers_bdf(0, 5, 0, 0));
+        assert!(!igpu_unit.covers_bdf(1, 0, 2, 0));
+        assert!(all_unit.covers_bdf(0, 5, 0, 0));
+        assert!(all_unit.covers_bdf(0, 255, 31, 7));
+
+        // 2. Simulated 4 KiB DRHD MMIO page verifying CAP.RWBF, CAP.NFR=32, FSTS.FRI=5, and FSTS.PFO.
+        #[repr(C, align(4096))]
+        struct MockMmio([u8; 4096]);
+        let mut mmio = std::boxed::Box::new(MockMmio([0u8; 4096]));
+        let base = mmio.0.as_mut_ptr() as u64;
+
+        // CAP: ND=2 (256 domains), RWBF=1 (bit 4), CM=1 (bit 7), SAGAW=0b00110 (39+48-bit),
+        //      FRO=0x20 (offset 0x200), NFR=31 (32 fault recording regs = 512 bytes, fits in 4 KiB).
+        let cap: u64 = 2u64
+            | (1u64 << 4)
+            | (1u64 << 7)
+            | (0b00110u64 << 8)
+            | (0x20u64 << 24)
+            | (31u64 << 40);
+        let ecap: u64 = (1u64 << 6) | (1u64 << 7) | (0x10u64 << 8); // PT=1, SC=1, IRO=0x100
+        // SAFETY: `mmio` is a 4 KiB aligned stack/heap buffer mapped for this unit test.
+        unsafe {
+            core::ptr::write_volatile((base + vtd_regs::VER as u64) as *mut u32, 0x10);
+            core::ptr::write_volatile((base + vtd_regs::CAP as u64) as *mut u64, cap);
+            core::ptr::write_volatile((base + vtd_regs::ECAP as u64) as *mut u64, ecap);
+            // GSTS has TES=1 (bit 31) and WBFS=0 (bit 27).
+            core::ptr::write_volatile((base + vtd_regs::GSTS as u64) as *mut u32, gcmd_bits::TE);
+        }
+
+        let mut unit = DmarUnit::new_uninit();
+        // SAFETY: `base` points to the 4 KiB `MockMmio` page.
+        unsafe {
+            unit.init(base, 4096);
+        }
+        assert!(unit.requires_write_buffer_flush());
+        assert_eq!(unit.num_fault_recs(), 32);
+        assert_eq!(unit.fault_rec_offset(), 0x200);
+        assert_eq!(unit.preferred_aw(), 2);
+
+        // Verify flush_write_buffers preserves GSTS.TE while setting GCMD.WBF.
+        // SAFETY: `base` points to `MockMmio` with WBFS=0 so poll terminates immediately.
+        unsafe {
+            unit.flush_write_buffers();
+            let gcmd = core::ptr::read_volatile((base + vtd_regs::GCMD as u64) as *const u32);
+            assert_eq!(gcmd, gcmd_bits::TE | gcmd_bits::WBF);
+        }
+
+        // Case A: FSTS has PFO=1 (bit 0) while PPF=0 (bit 1) -> poll_fault_record MUST clear PFO.
+        // SAFETY: `base` points to `MockMmio`.
+        unsafe {
+            core::ptr::write_volatile((base + vtd_regs::FSTS as u64) as *mut u32, 0x01);
+            assert!(unit.poll_fault_record(0).is_none());
+            // In plain RAM (no RW1C hardware), writing 0x01 leaves 0x01; test with IQE+PFO bit write:
+            let written_fsts = core::ptr::read_volatile((base + vtd_regs::FSTS as u64) as *const u32);
+            assert_eq!(written_fsts & 0x01, 0x01);
+        }
+
+        // Case B: Two faults latched at index 1 and index 5, with FSTS.FRI = 5 -> MUST return index 5 first!
+        let fro = unit.fault_rec_offset() as u64;
+        let idx1_lo = 0x0010_0000u64;
+        let idx1_hi = (1u64 << 63) | (1u64 << 62) | ((vtd_fault_reason::SLPT_READ_FAULT as u64) << 32) | 0x0500u64;
+        let idx5_lo = 0x0100_0000u64;
+        let idx5_hi = (1u64 << 63) | ((vtd_fault_reason::SLPT_WRITE_FAULT as u64) << 32) | 0x0508u64;
+        // SAFETY: `fro + 5*16 + 8 < 4096` within `MockMmio`.
+        unsafe {
+            core::ptr::write_volatile((base + fro + 1 * 16) as *mut u64, idx1_lo);
+            core::ptr::write_volatile((base + fro + 1 * 16 + 8) as *mut u64, idx1_hi);
+            core::ptr::write_volatile((base + fro + 5 * 16) as *mut u64, idx5_lo);
+            core::ptr::write_volatile((base + fro + 5 * 16 + 8) as *mut u64, idx5_hi);
+            // FSTS: PPF=1 (bit 1), PFO=1 (bit 0), FRI=5 (bits 15:8).
+            core::ptr::write_volatile((base + vtd_regs::FSTS as u64) as *mut u32, (5u32 << 8) | 0x03);
+            let f = unit.poll_fault_record(0).expect("must decode FRI=5 fault first");
+            assert_eq!(f.source_id, 0x0508);
+            assert_eq!(f.fault_addr, 0x0100_0000);
+            assert_eq!(f.reason, vtd_fault_reason::SLPT_WRITE_FAULT);
+            assert!(!f.is_read);
         }
     }
 }

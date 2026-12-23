@@ -48,8 +48,12 @@ fn set_handoff_flag(v: u64) {
 fn lock_iommu_for_handoff() {
     let blocked_domain = stage0::blocked_domain_id();
     if INTEL_VTD.is_initialized() && INTEL_VTD.unit_count() > 0 {
+        // SAFETY: CPL 0 crash resurrection handoff; invalidate blocked + translated NIC IOTLB.
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked_domain as u16, 0);
+            if let Some(nic_dom) = crate::security::exoseal::active_nic_domain_id() {
+                INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
+            }
         }
     } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
         core::sync::atomic::fence(Ordering::SeqCst);

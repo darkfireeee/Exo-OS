@@ -146,10 +146,12 @@ fn tlb_shootdown_all_a_cores() {
 fn iommu_hard_revoke_and_flush() {
     let blocked = stage0::blocked_domain_id();
     if INTEL_VTD.is_initialized() && INTEL_VTD.unit_count() > 0 {
-        // QI Intel VT-d: tables + IOTLB flush
-        // S-N1: do not merely modify tables without flushing
+        // SAFETY: CPL 0 ExoPhoenix isolation; invalidate blocked + active translated NIC IOTLB.
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked as u16, 0);
+            if let Some(nic_dom) = crate::security::exoseal::active_nic_domain_id() {
+                INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
+            }
         }
     } else if AMD_IOMMU.is_initialized() {
         // AMD Completion Wait fallback

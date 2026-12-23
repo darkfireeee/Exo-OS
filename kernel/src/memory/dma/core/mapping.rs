@@ -268,6 +268,12 @@ impl IovaAllocator {
         let iova = {
             let mut inner = self.inner.lock();
             if inner.count >= MAX_DMA_MAPPINGS {
+                drop(inner);
+                if let Some(allocated) = domain_iova {
+                    let _ = IOMMU_DOMAINS.with_domain(domain, |d| {
+                        d.free_iova(allocated, size_aligned);
+                    });
+                }
                 return Err(DmaError::OutOfMemory);
             }
 
@@ -320,11 +326,20 @@ impl IovaAllocator {
                         // SAFETY: rolling back pages mapped earlier in this loop under `SLPT_MUTATION_LOCK`.
                         let _ = unsafe { iommu_unmap_levels(slpt_root, levels, rb_iova) };
                     }
+                    drop(_slpt_guard);
+                    if let Some(allocated) = domain_iova {
+                        let _ = IOMMU_DOMAINS.with_domain(domain, |d| {
+                            d.free_iova(allocated, size_aligned);
+                        });
+                    }
                     return Err(err);
                 }
                 mapped_pages += 1;
             }
             drop(_slpt_guard);
+
+            // Flush hardware write buffers if CAP.RWBF == 1 (Intel VT-d 5.2 §6.8).
+            INTEL_VTD.flush_write_buffers_if_required();
 
             // Under Intel VT-d Caching Mode (`CAP.CM == 1`, e.g. QEMU `caching-mode=on`),
             // negative (Not-Present) entries may be cached in the IOTLB and must be flushed
@@ -353,10 +368,16 @@ impl IovaAllocator {
                     let _ = unsafe { iommu_unmap_levels(slpt_root, levels, page_iova) };
                 }
                 drop(_slpt_guard);
+                INTEL_VTD.flush_write_buffers_if_required();
                 // SAFETY: CPL 0; flush IOTLB after rollback unmap.
                 unsafe {
                     INTEL_VTD.flush_iotlb_for_iommu_domain(domain, iova.as_u64());
                 }
+            }
+            if let Some(allocated) = domain_iova {
+                let _ = IOMMU_DOMAINS.with_domain(domain, |d| {
+                    d.free_iova(allocated, size_aligned);
+                });
             }
             return Err(DmaError::OutOfMemory);
         };
@@ -378,8 +399,9 @@ impl IovaAllocator {
     }
 
     /// Revokes an IOVA mapping: clears every 4 KiB SLPT leaf, flushes CPU cache lines if
-    /// `ECAP.C == 0`, and executes synchronous hardware VT-d IOTLB invalidation BEFORE
-    /// returning so callers can safely free physical frames without DMA use-after-free.
+    /// `ECAP.C == 0`, executes synchronous hardware VT-d IOTLB invalidation, and ONLY THEN
+    /// recycles the IOVA range back to the domain so callers can safely free physical frames
+    /// without DMA use-after-free or IOVA aliasing.
     pub fn unmap(&self, iova: IovaAddr, domain: IommuDomainId) -> Result<(), DmaError> {
         use crate::memory::dma::iommu::domain::{DomainType, IOMMU_DOMAINS, SLPT_MUTATION_LOCK};
         use crate::memory::dma::iommu::intel_vtd::INTEL_VTD;
@@ -446,13 +468,16 @@ impl IovaAllocator {
             }
             drop(_slpt_guard);
 
-            // Step 2: Mandatory hardware IOTLB invalidation BEFORE caller frees physical RAM.
+            // Step 2: Flush write buffers (CAP.RWBF) + synchronous hardware IOTLB invalidation
+            // BEFORE releasing the IOVA range or returning so RAM cannot suffer DMA UAF.
+            INTEL_VTD.flush_write_buffers_if_required();
             // SAFETY: CPL 0; domain-selective context & IOTLB invalidation for translated domain.
             unsafe {
                 INTEL_VTD.flush_iotlb_for_iommu_domain(m_domain, m_iova.as_u64());
             }
 
             let _ = IOMMU_DOMAINS.with_domain(m_domain, |d| {
+                d.free_iova(m_iova, m_size);
                 d.stats.mappings_freed.fetch_add(1, Ordering::Relaxed);
                 d.stats.tlb_invalidations.fetch_add(1, Ordering::Relaxed);
             });
