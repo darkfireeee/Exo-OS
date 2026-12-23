@@ -33,6 +33,17 @@ fn parse_dma_direction(raw: u64) -> Option<DmaDirection> {
     }
 }
 
+/// Converts the raw `map_flags` register of `sys_dma_alloc` into kernel DMA flags.
+///
+/// `BYPASS_IOMMU` is a kernel-internal decision (taken in `sys_dma_alloc_for_pid`
+/// from the domain state) and is never accepted from Ring 1/3: a caller setting
+/// bit 4 would otherwise get `IOVA == phys` with no SLPT entry, even inside a
+/// `Translated` domain. The bit is silently cleared; every other flag is kept.
+#[inline]
+fn sanitize_user_dma_map_flags(raw: u64) -> DmaMapFlags {
+    DmaMapFlags((raw as u32) & !DmaMapFlags::BYPASS_IOMMU.0)
+}
+
 #[inline]
 fn parse_irq_ack_result(raw: u64) -> Option<IrqAckResult> {
     match raw {
@@ -372,7 +383,7 @@ pub fn sys_dma_alloc(
         caller_pid,
         size as usize,
         direction,
-        DmaMapFlags(map_flags as u32),
+        sanitize_user_dma_map_flags(map_flags),
         effective_domain,
     ) {
         Ok((virt, iova)) => {
@@ -1035,6 +1046,24 @@ mod gi03_alignment_tests {
     use super::*;
     use crate::security::zero_trust::restriction_flags;
     use crate::security::ServiceClass;
+
+    #[test]
+    fn dma_alloc_user_flags_never_carry_bypass_iommu() {
+        // Bit 4 alone is stripped.
+        assert_eq!(sanitize_user_dma_map_flags(1 << 4).0, 0);
+        // Every bit set: only BYPASS_IOMMU disappears.
+        let all = sanitize_user_dma_map_flags(u32::MAX as u64);
+        assert!(!all.contains(DmaMapFlags::BYPASS_IOMMU));
+        assert_eq!(all.0, u32::MAX & !DmaMapFlags::BYPASS_IOMMU.0);
+        // Legitimate flags are preserved untouched.
+        let legit = DmaMapFlags::DMA32.0 | DmaMapFlags::CONTIGUOUS.0 | DmaMapFlags::CACHE_SYNC.0;
+        assert_eq!(
+            sanitize_user_dma_map_flags((legit | DmaMapFlags::BYPASS_IOMMU.0) as u64).0,
+            legit
+        );
+        // Today's callers (virtio_net virtqueue.rs, network_server buf_pool.rs) pass 0.
+        assert_eq!(sanitize_user_dma_map_flags(0).0, 0);
+    }
 
     #[test]
     fn pci_claim_alignment_allows_control_plane_and_driver_self_claims() {
