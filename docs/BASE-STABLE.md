@@ -14,7 +14,7 @@ python3 scripts/verify_base.py --only audits,host
 python3 scripts/verify_base.py
 ```
 
-La première commande prend environ 8 minutes (sans QEMU), la seconde environ 40 minutes sur 4 cœurs. Le résultat
+La première commande prend environ 8 minutes (sans QEMU), la seconde environ 35 minutes sur 4 cœurs. Le résultat
 est dans `target/verify/REPORT.md`, avec un journal par contrôle. `--list` donne les noms, `--only network` en
 rejoue un seul.
 
@@ -24,6 +24,9 @@ rejoue un seul.
 | `host` | 18 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
+
+Dernière vérification complète : 23 décembre 2026, 57 contrôles sur 57, 2 371 tests unitaires
+([rapport](avancement/base_2026-12-23/README.md)).
 
 ## Ce que la base garantit
 
