@@ -3,10 +3,14 @@
 //! The kernel does not unwind, so killing a task in the middle of a system call leaks what it
 //! owned, and is only safe when nothing it held can block the others. [`check`] lists the cases
 //! where continuing would be worse than stopping: the caller must then halt.
+//!
+//! The fault may come from corrupted kernel code, so `.text` and `.rodata` are compared with the
+//! golden mirror, and repaired, before any other task can run them.
 
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
 use crate::arch::x86_64::smp::percpu;
 use crate::arch::x86_64::terminal::debug_write;
+use crate::exophoenix::golden_mirror;
 use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::signal::default::Signal;
@@ -37,6 +41,7 @@ pub enum HaltReason {
     Interrupt,
     LockHeld,
     AlreadyDying,
+    CodeUnrepairable,
 }
 
 impl HaltReason {
@@ -47,6 +52,7 @@ impl HaltReason {
             Self::Interrupt => "faute dans un gestionnaire d'interruption",
             Self::LockHeld => "verrou noyau tenu",
             Self::AlreadyDying => "seconde faute pendant la terminaison",
+            Self::CodeUnrepairable => "code noyau irréparable",
         }
     }
 }
@@ -114,7 +120,13 @@ fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
     unsafe { crate::memory::protection::smap::clac() };
     crate::syscall::fixup::fixup_exit(percpu::current_cpu_id() as usize);
 
+    let repaired = golden_mirror::repair_after_fault().map_err(|_| HaltReason::CodeUnrepairable)?;
+
     report(cause, rip);
+    if repaired != 0 {
+        df_debug_field("code noyau réparé (octets: 0x".as_bytes(), repaired as u64);
+        debug_write(b"), ");
+    }
     debug_write("tâche tuée, noyau maintenu\n".as_bytes());
     crate::security::exoledger::exo_ledger_append(crate::security::exoledger::ActionTag::Custom {
         tag: LEDGER_TAG_TASK_KILLED,

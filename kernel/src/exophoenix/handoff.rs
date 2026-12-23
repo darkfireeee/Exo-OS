@@ -1084,6 +1084,7 @@ mod phoenix_sla_tests {
 
     #[test]
     fn force_phoenix_switch_cycle_records_valid_monotonic_metrics_in_ssr() {
+        let _serial = golden_mirror::TEST_SERIAL.lock();
         let r1 = force_phoenix_switch_cycle(
             exo_phoenix_ssr::metrics::PHOENIX_REASON_FORCE_SYSCALL,
         )
