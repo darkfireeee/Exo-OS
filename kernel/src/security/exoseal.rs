@@ -43,8 +43,13 @@ fn record_degraded_hardware_status() {
         mask |= DEGRADED_NO_PKS;
     }
     let (cet_ss, _) = exocage::cpuid_cet_available();
-    if !cet_ss || !exocage::is_cet_global_enabled() {
+    if !exocage::is_cet_global_enabled() {
         mask |= DEGRADED_NO_CET;
+        if cet_ss {
+            crate::arch::x86_64::terminal::debug_write(
+                "[ExoCage] CET présent mais non activé : le noyau ne le gère pas encore\n".as_bytes(),
+            );
+        }
     }
     if NIC_POLICY_REQUIRED.load(Ordering::Acquire) && !nic_iommu_locked() {
         mask |= DEGRADED_NO_NIC_IOMMU;
@@ -101,7 +106,9 @@ fn validate_phase0_state(
 }
 
 pub fn verify_p0_fixes() -> Result<(), P0VerifyError> {
-    let (cet_supported, _) = exocage::cpuid_cet_available();
+    // Refusing every CPU whose CET the kernel cannot use yet would only exclude recent ones:
+    // like a CPU without CET, they boot with `DEGRADED_NO_CET` recorded.
+    let (cet_supported, _) = exocage::cet_usable();
     let result = validate_phase0_state(
         NIC_POLICY_REQUIRED.load(Ordering::Acquire),
         nic_iommu_locked(),
