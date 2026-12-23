@@ -27,7 +27,8 @@ n'empêche aujourd'hui un commit de casser les tests.
 
 ## 2. Point de départ, mesuré
 
-Mesure du 23 décembre 2026 au commit `332ca5f`, sur les fichiers Rust suivis par git, hors code
+Mesure du 23 décembre 2026 au commit `332ca5f`, **avant la fusion du correctif ExoFS** (qui a ajouté
+environ 85 tests au système de fichiers). Sur les fichiers Rust suivis par git, hors code
 importé (`libs/vendors`, `libs/wayland-rs`, `library`). Un test est une fonction `#[test]`. Un fichier
 « sans test » n'en contient aucun lui-même : il peut être couvert en partie par un test placé ailleurs.
 
@@ -54,7 +55,7 @@ importé (`libs/vendors`, `libs/wayland-rs`, `library`). Un test est une fonctio
 | `tests` (suites séparées) | — | — | 76 | — |
 | **Total** | **1 288** | **17 574** | **2 196** | **1 002** |
 
-- **85 % des tests exécutés du noyau portent sur le système de fichiers** (1 512 sur 1 770).
+- **86 % des tests exécutés du noyau portent sur le système de fichiers** (1 592 sur 1 855 après la fusion ExoFS).
 - **La CI ne lance aucun test.** Elle compile, audite et cherche des motifs dangereux.
 - **La suite des serveurs `tests/ring1-unit` n'est lancée par aucune commande `make`**, ni par la CI.
 - **Aucun fuzzing.** `proptest` est déclaré en dépendance, sans outil de fuzzing ni Miri ou Loom.
@@ -153,17 +154,37 @@ Relire la source officielle de chaque CVE avant d'écrire son test.
 
 ---
 
-## 6. Correctifs en cours — ExoFS
+## 6. Correctifs ExoFS — faits
 
-Travail mené sur une autre branche. Les preuves sont celles annoncées par ce travail.
+Fusionnés dans `main` le 23 décembre 2026 (24 défauts, commits `65195a56`, `979d1875`, `47faf7e9`). Le
+détail et les preuves sont dans [`CORRECTIONS-EXOFS.md`](CORRECTIONS-EXOFS.md). Chaque défaut coché a au
+moins un test dans `kernel/src/fs/exofs/tests/test_save.rs` (vu en échec avant la correction).
 
-| # | Problème | Preuve | Test permanent |
-|---|---|---|---|
-| 1 | Dossier illisible après une coupure | Mesuré, vu dans QEMU | *À développer* |
-| 2 | Fichier créé ou modifié pendant l'enregistrement oublié, même sans coupure | Mesuré | *À développer* |
-| 3 | `rm` ne libère jamais la place : le disque finit par se remplir | Mesuré | *À développer* |
-| 4 | Fichier réécrit à moitié après une coupure | Mesuré | *À développer* |
-| 5 | Fichier perdu pendant un déplacement entre deux dossiers, après une coupure | Mesuré | *À développer* |
+| Famille | Ce qui est corrigé |
+|---|---|
+| Coupure de courant | Un enregistrement passe en entier ou pas du tout : plus de dossier illisible ni de fichier mélangé |
+| `mv`, `rm`, `ln` | Renommer un dossier garde son contenu ; `rm` rend vraiment la place |
+| `sync`, `fsync` | Ne répondent « réussi » qu'une fois tout sur le disque |
+| Concurrence | Deux programmes ne s'effacent plus leurs fichiers dans un même dossier |
+| `mmap` partagé | Ce qu'un programme y modifie est enregistré |
+| Natif / POSIX | Les deux couches voient les mêmes fichiers |
+| Programme remplacé | Se lance tout de suite dans sa nouvelle version |
+
+**Vérifié à part dans cette session**, sur l'image fusionnée (QEMU 10.2.1, disque VirtIO) :
+
+- 60 coupures de courant au hasard (`blklogwrites`, deux jeux de points), reconstruction partielle du
+  disque, redémarrage : 60 sur 60 saines. Le même banc sur `main` juste avant le correctif (`6b31d19`)
+  casse 16 fois sur 24 (fichiers mélangés, déplacements perdus, un `sync` qui répond `errno -5`).
+- Noms conservés après `mv` de dossier, après redémarrage ; place rendue par `rm` ; un `sync` lent de
+  188 Mo n'arrête plus la machine (FS-32).
+
+**Restent ouverts** (décision de l'humain) :
+
+- **FS-33 · MAJOR · nouveau :** un fichier de plus de 16 Mo ne se rouvre pas après un redémarrage
+  (`errno -12`) ; il faut le charger page par page. Aucune donnée perdue, le fichier est bien sur le disque.
+- **FS-31 · MINOR :** la mémoire des `mmap` partagés n'est jamais rendue.
+- **FS-20 à FS-25 :** fonctions absentes (réparation `fsck`, chiffrement utilisable, sommes de contrôle
+  du contenu, droits et dates persistants, instantanés sur disque, compression).
 
 À reprendre aussi dans [`CORRECTIONS-REGISTRE.md`](CORRECTIONS-REGISTRE.md) : racine non signée (SEC-05),
 racine introuvable sur NVMe ou SATA par `exo-boot` (HW-09), CET (HW-08), stockage et USB non confinés
