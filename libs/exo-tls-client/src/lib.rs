@@ -15,14 +15,21 @@ extern crate alloc;
 mod client;
 mod roots;
 mod roots_pubkey;
+mod server;
 mod tcp;
 
+#[cfg(test)]
+mod server_tests;
 #[cfg(test)]
 mod tests;
 
 pub use client::{client_config, exchange, Error, Summary, Transport};
-pub use roots::{load_signed_roots, parse_pem_roots, RootsError};
+pub use roots::{load_signed_roots, parse_pem_certs, parse_pem_roots, RootsError};
 pub use roots_pubkey::TLS_ROOTS_PUBLIC_KEY;
-pub use tcp::ExoTcp;
+pub use server::{
+    ed25519_spki, serve_one, server_config, server_config_with, ServeSummary, TlsSigner,
+    ED25519_SPKI_PREFIX, MAX_REQUEST,
+};
+pub use tcp::{ExoTcp, ExoTcpListener};
 
 pub use rustls;

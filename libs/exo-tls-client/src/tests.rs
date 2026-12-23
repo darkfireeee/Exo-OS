@@ -46,7 +46,7 @@ fn pki() -> Pki {
 }
 
 #[derive(Debug)]
-struct FixedTime;
+pub(crate) struct FixedTime;
 
 impl TimeProvider for FixedTime {
     fn current_time(&self) -> Option<UnixTime> {
@@ -71,7 +71,7 @@ fn config(roots: RootCertStore) -> ClientConfig {
 /// which Linux rejects (EINVAL). The host test keeps the Exo suites and
 /// verifiers and swaps the random source and the key-exchange groups for ring's;
 /// the Exo groups are covered by exo-tls-provider's own tests.
-fn test_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn test_provider() -> rustls::crypto::CryptoProvider {
     let mut p = exo_tls_provider::provider();
     p.secure_random = &HostRandom;
     p.kx_groups = ring_provider().kx_groups;
@@ -79,7 +79,7 @@ fn test_provider() -> rustls::crypto::CryptoProvider {
 }
 
 #[derive(Debug)]
-struct HostRandom;
+pub(crate) struct HostRandom;
 
 impl rustls::crypto::SecureRandom for HostRandom {
     fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
@@ -92,7 +92,7 @@ impl rustls::crypto::SecureRandom for HostRandom {
     reason = "rustls 0.23.48 deprecates ring::default_provider for lacking post-quantum \
               groups; irrelevant for an interop peer in host tests"
 )]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 

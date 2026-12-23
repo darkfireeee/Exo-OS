@@ -719,6 +719,7 @@ dependencies = [
 name = "exo-tls-client"
 version = "0.2.0"
 dependencies = [
+ "ed25519-dalek",
  "exo-syscall",
  "exo-tls-provider",
  "exo-verity",

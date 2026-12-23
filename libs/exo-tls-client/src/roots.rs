@@ -40,6 +40,18 @@ pub fn parse_pem_roots(pem: &[u8]) -> Result<(RootCertStore, usize), RootsError>
     store_from(certs)
 }
 
+/// Parses every `CERTIFICATE` block of a PEM bundle, in order (a server chain, leaf first).
+pub fn parse_pem_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, RootsError> {
+    let mut certs = Vec::new();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        certs.push(cert.map_err(|_| RootsError::Pem)?);
+    }
+    if certs.is_empty() {
+        return Err(RootsError::Empty);
+    }
+    Ok(certs)
+}
+
 /// Verifies the Ed25519 signature of a signed EXOROOT1 store with the embedded
 /// public key, then returns the anchors and how many rustls could not parse.
 pub fn load_signed_roots(signed: &[u8]) -> Result<(RootCertStore, usize), RootsError> {

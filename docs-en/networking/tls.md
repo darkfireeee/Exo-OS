@@ -1,8 +1,7 @@
 # TLS for Exo-OS applications
 
-Status: network/TLS plan phases 0–3 and the client half of phase 6 (December 2026).
-Phases 4 (`NameBoundTls` Pact in the Arbiter) and 5 (TLS server with keys held
-by `crypto_server`) are not implemented.
+Status: network/TLS plan phases 0–3, 5 and 6 (December 2026). Phase 4
+(`NameBoundTls` Pact in the Arbiter) is not implemented.
 
 ## Layout
 
@@ -10,7 +9,8 @@ by `crypto_server`) are not implemented.
 |---|---|---|
 | `libs/exo-tls` | 3 | System gates: `entropy::fill_secure` (getrandom with `GRND_EXO_REQUIRE_HW`, fails closed on a TSC-fallback seed) and `time::unix_time_secs` (`CLOCK_REALTIME`, refused before the build floor). |
 | `libs/exo-tls-provider` | 3 | rustls 0.23 `CryptoProvider` on RustCrypto crates; `ExoTimeProvider`. Client only: `KeyProvider` refuses private keys. |
-| `libs/exo-tls-client` | 3 | One request/response exchange over the rustls unbuffered API; `ExoTcp` transport (with `SO_RCVTIMEO`/`SO_SNDTIMEO`); signed root store loader. |
+| `libs/exo-tls-client` | 3 | Client: one request/response exchange over the rustls unbuffered API; `ExoTcp` transport (with `SO_RCVTIMEO`/`SO_SNDTIMEO`); signed root store loader. Server (phase 5): `server_config` + `serve_one`, TLS 1.3 only, private key behind a `TlsSigner`; `ExoTcpListener`. |
+| `servers/crypto_server` (`tls_server_key`) | 1 | Holds the TLS server identity key (Ed25519): `CRYPTO_TLS_SERVER_PUBKEY` (16) and `CRYPTO_TLS_SERVER_SIGN` (17). |
 | `tools/tls_roots` | host | `tls-roots pack <pem> <out>`: EXOROOT1 store packer. |
 
 TLS runs in the application, never in the network Engine (V5 `NameBoundTls`:
@@ -65,5 +65,47 @@ About 33.5 KiB of the peak are the two record buffers of `exo-tls-client`
 (16 KiB + 261 B each, RFC 8446 §5.2). These numbers come from the host, not
 from Exo-OS hardware: the userspace target is built without AES-NI
 (`-aes`), so AES-GCM will be slower there, and QEMU TCG timings are not
-representative. Not measured yet: TLS server cost, behaviour across an
-ExoPhoenix restart, and timings on real Exo-OS hardware.
+representative. Not measured yet: behaviour across an ExoPhoenix restart
+and timings on real Exo-OS hardware.
+
+## TLS server (phase 5)
+
+The server's private key never leaves `crypto_server`:
+
+- `CRYPTO_TLS_SERVER_PUBKEY` creates the Ed25519 key on first use, from
+  `getrandom(GRND_EXO_REQUIRE_HW)` (refused with `CRYPTO_ERR_CRYPTO_FAULT` when
+  the kernel CSPRNG has no hardware seed), and returns the 32-byte public key.
+- `CRYPTO_TLS_SERVER_SIGN` signs only a TLS 1.3 *server* `CertificateVerify`
+  input (64 × `0x20`, `"TLS 1.3, server CertificateVerify\0"`, then a 32- or
+  48-byte transcript hash). Anything else gets `CRYPTO_ERR_ARGS`, so the key is
+  not a general signing oracle. TLS 1.2 is therefore not offered by the server.
+- The key belongs to the first caller (kernel-stamped PID). Another process gets
+  `CRYPTO_ERR_KEY_INVALID`. It is shredded on `CRYPTO_KEY_REVOKE_OWNER` from its
+  owner, on ExoPhoenix wake, and when `crypto_server` restarts.
+
+It is a per-boot key, so its certificate is issued after boot. In the
+development setup, `tlsserve <port> <ca-ipv4> <ca-port> [count]` in exosh prints
+the public key, sends it in hex to a development CA over plain TCP, gets a PEM
+chain back (leaf first), checks that the leaf carries the key, then serves
+`count` HTTPS connections with a fixed response. There is no production
+issuance path yet (ACME, or a long-lived key sealed by `crypto_server`).
+
+QEMU (TCG, `-cpu max`, virtio-net behind intel-iommu, `hostfwd` to port 8443),
+December 23, 2026: `openssl s_client -tls1_3` and `curl` verify the chain and
+name against the test CA (`Peer signature type: Ed25519`, `TLS_AES_256_GCM_SHA384`)
+and receive the page with `close_notify`; `openssl s_client -tls1_2` gets a
+`protocol_version` alert. The `crypto_server` signature round trip took 3.5 to
+13 ms per handshake under TCG. Whole connections took 3.5 to 7 s from accept to
+close, in steps of about 1.77 s, and 2 of 7 connections stalled until the 30 s
+socket timeout (`EAGAIN`); this points at packet delivery in the network stack
+under QEMU, not at TLS, and is not investigated yet.
+
+Host measurement (`cargo run --release --example measure_server 300`, local
+Ed25519 signer standing in for `crypto_server`, so the IPC cost is not included;
+X25519; ring client peer excluded from time and heap):
+
+| suite | peak server heap | heap after | median | p90 | signing (median) |
+|---|---|---|---|---|---|
+| TLS13_CHACHA20_POLY1305_SHA256 | 38 455 B | 0 B | 0.20 ms | 0.24 ms | 0.030 ms |
+| TLS13_AES_128_GCM_SHA256 | 39 289 B | 0 B | 0.16 ms | 0.19 ms | 0.024 ms |
+| TLS13_AES_256_GCM_SHA384 | 40 219 B | 0 B | 0.13 ms | 0.17 ms | 0.021 ms |

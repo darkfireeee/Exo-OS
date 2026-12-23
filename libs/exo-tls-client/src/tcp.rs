@@ -35,6 +35,62 @@ impl ExoTcp {
     }
 }
 
+/// A listening IPv4 TCP socket, closed on drop.
+#[derive(Debug)]
+pub struct ExoTcpListener {
+    fd: i32,
+}
+
+impl ExoTcpListener {
+    /// Listens on `0.0.0.0:port`.
+    pub fn bind(port: u16, backlog: i32) -> Result<Self, i32> {
+        let fd = net::socket(AF_INET, SOCK_STREAM, 0).map_err(errno)?;
+        let listener = Self { fd };
+        let sa = SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: port.to_be(),
+            sin_addr: [0; 4],
+            sin_zero: [0; 8],
+        };
+        net::bind(fd, &sa).map_err(errno)?;
+        net::listen(fd, backlog).map_err(errno)?;
+        Ok(listener)
+    }
+
+    /// Waits for one connection and applies `timeout_secs` to its sends and receives.
+    /// Returns the connection and the peer address.
+    pub fn accept(&self, timeout_secs: i64) -> Result<(ExoTcp, [u8; 4], u16), i32> {
+        let mut peer = SockAddrIn {
+            sin_family: 0,
+            sin_port: 0,
+            sin_addr: [0; 4],
+            sin_zero: [0; 8],
+        };
+        let fd = loop {
+            match net::accept(self.fd, Some(&mut peer)) {
+                Ok(fd) => break fd,
+                Err(SysError::EINTR) => continue,
+                Err(e) => return Err(e.errno()),
+            }
+        };
+        let conn = ExoTcp { fd };
+        let tv = Timeval {
+            tv_sec: timeout_secs,
+            tv_usec: 0,
+        };
+        net::set_socket_timeout(fd, SO_RCVTIMEO, tv).map_err(errno)?;
+        net::set_socket_timeout(fd, SO_SNDTIMEO, tv).map_err(errno)?;
+        Ok((conn, peer.sin_addr, u16::from_be(peer.sin_port)))
+    }
+}
+
+impl Drop for ExoTcpListener {
+    fn drop(&mut self) {
+        // Best effort: nothing useful can be done if close fails during drop.
+        let _ = exo_syscall::exofs::close(self.fd);
+    }
+}
+
 fn errno(e: SysError) -> i32 {
     e.errno()
 }

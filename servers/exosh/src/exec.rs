@@ -216,6 +216,8 @@ pub fn run_command(line: &[u8], state: &mut ShellState) {
         cmd_tcping(rest);
     } else if bytes_eq(cmd, b"tlsget") {
         cmd_tlsget(rest);
+    } else if bytes_eq(cmd, b"tlsserve") {
+        cmd_tlsserve(rest);
     } else if bytes_eq(cmd, b"bench") {
         cmd_bench(rest);
     } else if bytes_eq(cmd, b"top") || bytes_eq(cmd, b"ps") {

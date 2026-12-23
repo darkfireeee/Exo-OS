@@ -61,10 +61,10 @@ pub fn client_config(roots: RootCertStore) -> Result<ClientConfig, rustls::Error
 }
 
 /// One full TLS record plus header and AEAD overhead (RFC 8446 §5.2: 2^14 + 256).
-const RECORD_BUFFER: usize = 16 * 1024 + 256 + 5;
+pub(crate) const RECORD_BUFFER: usize = 16 * 1024 + 256 + 5;
 /// Hard cap on buffer growth requested by rustls.
 pub const MAX_RECORD_BUFFER: usize = 64 * 1024;
-const MAX_ITERATIONS: usize = 4096;
+pub(crate) const MAX_ITERATIONS: usize = 4096;
 
 /// Handshake, send `request` once, pass every application byte to `sink`, then
 /// close. Ends when the server sends `close_notify` or closes TCP after data.
@@ -165,7 +165,7 @@ fn summary(conn: &UnbufferedClientConnection, received: usize, clean_close: bool
     }
 }
 
-fn encrypt_result(r: Result<usize, EncryptError>) -> Result<usize, Option<usize>> {
+pub(crate) fn encrypt_result(r: Result<usize, EncryptError>) -> Result<usize, Option<usize>> {
     match r {
         Ok(n) => Ok(n),
         Err(EncryptError::InsufficientSize(e)) => Err(Some(e.required_size)),
@@ -174,7 +174,7 @@ fn encrypt_result(r: Result<usize, EncryptError>) -> Result<usize, Option<usize>
 }
 
 /// Runs `f` on the free tail of `buf`; grows `buf` once if rustls asks for more room.
-fn grow_and_retry(
+pub(crate) fn grow_and_retry(
     buf: &mut Vec<u8>,
     used: &mut usize,
     mut f: impl FnMut(&mut [u8]) -> Result<usize, Option<usize>>,
@@ -199,7 +199,7 @@ fn grow_and_retry(
     Ok(())
 }
 
-fn flush<T: Transport>(t: &mut T, out: &[u8], used: &mut usize) -> Result<(), Error> {
+pub(crate) fn flush<T: Transport>(t: &mut T, out: &[u8], used: &mut usize) -> Result<(), Error> {
     if *used > 0 {
         t.send(&out[..*used]).map_err(Error::Transport)?;
         *used = 0;
@@ -207,7 +207,11 @@ fn flush<T: Transport>(t: &mut T, out: &[u8], used: &mut usize) -> Result<(), Er
     Ok(())
 }
 
-fn recv_more<T: Transport>(t: &mut T, buf: &mut Vec<u8>, used: &mut usize) -> Result<(), Error> {
+pub(crate) fn recv_more<T: Transport>(
+    t: &mut T,
+    buf: &mut Vec<u8>,
+    used: &mut usize,
+) -> Result<(), Error> {
     if recv_more_or_eof(t, buf, used)? {
         Ok(())
     } else {
@@ -216,7 +220,7 @@ fn recv_more<T: Transport>(t: &mut T, buf: &mut Vec<u8>, used: &mut usize) -> Re
 }
 
 /// Reads into the free tail of `buf`; `Ok(false)` at end of stream.
-fn recv_more_or_eof<T: Transport>(
+pub(crate) fn recv_more_or_eof<T: Transport>(
     t: &mut T,
     buf: &mut Vec<u8>,
     used: &mut usize,
