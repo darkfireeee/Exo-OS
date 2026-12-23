@@ -87,6 +87,8 @@ pub enum FsBridgeError {
     TooManyFds,
     /// Too many references (ETOOMANYREFS).
     TooManyRefs,
+    /// Program that may be running (ETXTBSY).
+    TextBusy,
 }
 
 impl FsBridgeError {
@@ -124,6 +126,7 @@ impl FsBridgeError {
             FsBridgeError::OpNotPermitted => -1, // EPERM
             FsBridgeError::TooManyFds => -24, // EMFILE
             FsBridgeError::TooManyRefs => -109, // ETOOMANYREFS
+            FsBridgeError::TextBusy => -26,   // ETXTBSY
         }
     }
 }
@@ -399,6 +402,16 @@ pub fn is_noexec_mount_path(path: &[u8]) -> bool {
         || path.starts_with(b"/mnt/usb/")
         || path == b"/mnt"
         || path.starts_with(b"/mnt/")
+}
+
+/// Records that the content of a file comes from a running program, not from the system
+/// image: it is no longer trusted as a system program.
+pub fn note_written_file(path: &[u8], blob_id: BlobId) {
+    let mut bits = BLOB_EXEC_WRITTEN_RUNTIME;
+    if is_noexec_mount_path(path) {
+        bits |= BLOB_EXEC_NOEXEC_MOUNT;
+    }
+    update_blob_exec_policy(blob_id, bits, BLOB_EXEC_TRUSTED_SYSTEM);
 }
 
 pub fn is_trusted_system_exec_path(path: &[u8]) -> bool {

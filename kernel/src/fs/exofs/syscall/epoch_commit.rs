@@ -285,7 +285,8 @@ impl SaveSet {
     fn collect() -> ExofsResult<Self> {
         // Taken before the content is frozen: the directory that lost the name was
         // changed first, so it is part of what is frozen just below.
-        let requested = blob_names::take_requested_removals();
+        let mut requested = blob_names::take_requested_removals();
+        blob_names::remember_waiting(&mut requested);
         let frozen = BLOB_CACHE.snapshot_dirty(WriteTickets::register);
         let (blobs, tickets) = match frozen {
             Ok(frozen) => frozen,
@@ -448,13 +449,11 @@ fn select_removals(mut candidates: Vec<BlobId>, blobs: &[BlobSnapshot]) -> Vec<B
         if !saving && !matches!(object_store::lookup_mapping(blob), Ok(Some(_))) {
             return false;
         }
-        let busy = saving
-            || super::object_fd::OBJECT_TABLE.open_count_for(blob) != 0
-            || crate::fs::elf_loader_impl::registry::is_elf_blob_registered(blob);
-        if busy {
+        let wait = saving || blob_names::is_in_use(blob);
+        if wait {
             blob_names::request_removal(*blob);
         }
-        !busy
+        !wait
     });
     if candidates.is_empty() {
         return candidates;

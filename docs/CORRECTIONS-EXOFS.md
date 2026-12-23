@@ -76,15 +76,26 @@ et un disque simulé. `Lu` = lu dans le code, non exécuté.
   les dossiers **du cache**. Rien dans le noyau n'écrit cette marque : il ne pouvait effacer que des fichiers d'utilisateur
   (une image BMP d'une certaine taille, par exemple). Il relisait aussi tout le cache, ce qui faussait le choix des contenus à libérer.
   Corrigé : `fix(exofs)` du 23 décembre 2026.
-- [ ] **FS-14 · MAJOR · Lu — `mmap` partagé : les modifications ne sont pas enregistrées à temps.**
-  Elles ne passent dans le fichier que lorsqu'il est relu ; `msync` répond 0 sans rien enregistrer, et raccourcir le fichier
-  après coup peut faire revenir l'ancien contenu. `SHARED_BLOB_FRAMES` n'est jamais vidé. À traiter à part (mémoire virtuelle).
-- [ ] **FS-16 · MAJOR · Lu — Les appels natifs et POSIX n'écrivent pas les mêmes entrées de dossier.**
-  Un fichier créé par `OBJECT_CREATE` porte le type 0 (dossier, pour POSIX) et un identifiant transformé (XOR `0x5A`) :
-  l'autre couche le lit mal. Sans effet tant qu'aucun programme n'utilise les appels natifs.
-- [ ] **FS-26 · MINOR · Lu — Un programme réécrit garde son ancienne version en mémoire** (`ELF_BLOB_CACHE`) jusqu'au
-  redémarrage. Un programme tout juste écrit ne se lance qu'après son enregistrement (5 s au plus), car il est lu sur le
-  disque. Un programme supprimé après avoir été lancé garde ses blocs.
+- [x] **FS-14 · MAJOR · Mesuré — `mmap` partagé : les modifications n'étaient pas enregistrées.**
+  Elles ne passaient dans le fichier que s'il était relu ; `msync` répondait 0 sans rien enregistrer, et raccourcir le fichier
+  après coup pouvait faire revenir l'ancien contenu.
+  Corrigé : `fix(fs)` du 23 décembre 2026.
+- [x] **FS-16 · MAJOR · Mesuré — Les appels natifs et POSIX ne voyaient pas les mêmes fichiers.**
+  Un fichier créé par `OBJECT_CREATE` était pris pour un dossier par l'autre couche, un fichier déplacé restait ouvert sous son
+  ancien nom, et `OBJECT_DELETE` laissait un nom sans contenu. Les appels natifs contournaient aussi (lu) la protection des dossiers
+  du système.
+  Corrigé : `fix(fs)` du 23 décembre 2026.
+- [x] **FS-26 · MINOR · Mesuré — Un programme réécrit gardait son ancienne version** jusqu'au redémarrage, et un programme tout
+  juste écrit ne se lançait qu'après l'enregistrement suivant. Le fichier d'un programme déjà lancé ne change plus : son nom
+  reçoit un nouveau contenu, et l'ancien reste sur le disque pour les processus en cours. S'il a plusieurs noms (`ln`),
+  l'écriture est refusée (`ETXTBSY`).
+  Corrigé : `fix(fs)` du 23 décembre 2026.
+- [x] **FS-30 · MINOR · Mesuré — Un fichier supprimé pendant qu'il est ouvert gardait ses blocs pour toujours** si le système
+  s'arrêtait avant sa fermeture. Les suppressions en attente sont maintenant notées sur le disque et reprises au démarrage.
+  Corrigé : `fix(fs)` du 23 décembre 2026.
+- [ ] **FS-31 · MINOR · Lu — Les pages d'un `mmap` partagé ne sont jamais rendues à la mémoire** (`SHARED_BLOB_FRAMES`), même
+  quand plus aucun programme ne les utilise. Aucune donnée n'est en jeu. Il faut que la mémoire virtuelle compte les
+  utilisateurs de chaque page.
 
 ### Après une coupure
 

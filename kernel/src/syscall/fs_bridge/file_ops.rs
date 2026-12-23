@@ -18,7 +18,7 @@ use crate::fs::exofs::path::symlink::{
     invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
 };
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::{blob_load, object_store};
+use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
 use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
@@ -81,6 +81,7 @@ pub fn resize_regular_blob(blob_id: BlobId, length: u64) -> Result<(), FsBridgeE
     }
 
     blob_load::resize(blob_id, length as usize).map_err(exofs_to_bridge_error)?;
+    cut_shared_frames(&blob_id, length as usize);
     Ok(())
 }
 
@@ -94,6 +95,18 @@ pub struct SharedBlobPage {
 }
 
 pub static SHARED_BLOB_FRAMES: Mutex<Vec<SharedBlobPage>> = Mutex::new(Vec::new());
+
+/// Kernel address of the first byte of a physical page.
+#[cfg(not(test))]
+fn page_address(frame: crate::memory::core::Frame) -> *mut u8 {
+    crate::memory::core::phys_to_virt(frame.start_address()).as_u64() as *mut u8
+}
+
+/// Unit tests have no physical memory: the frame holds the address of an ordinary page.
+#[cfg(test)]
+fn page_address(frame: crate::memory::core::Frame) -> *mut u8 {
+    frame.start_address().as_u64() as *mut u8
+}
 
 pub fn get_or_alloc_shared_blob_frame(
     blob_id: BlobId,
@@ -140,11 +153,9 @@ pub fn get_or_alloc_shared_blob_frame(
     .map_err(|_| crate::memory::virt::mmap::MmapError::AllocFailed)?;
 
     if !content.is_empty() {
-        let dst = (crate::memory::core::PHYS_MAP_BASE.as_u64()
-            + frame.start_address().as_u64()) as *mut u8;
-        // SAFETY: `dst` points to a freshly allocated 4 KiB frame in the kernel physmap.
+        // SAFETY: `page_address` points to a freshly allocated 4 KiB frame in the physmap.
         unsafe {
-            core::ptr::copy_nonoverlapping(content.as_ptr(), dst, content.len().min(4096));
+            core::ptr::copy_nonoverlapping(content.as_ptr(), page_address(frame), content.len().min(4096));
         }
     }
 
@@ -158,6 +169,8 @@ pub fn get_or_alloc_shared_blob_frame(
     Ok(frame)
 }
 
+/// Brings into a file what programs changed through its shared mappings. Bytes past the
+/// end of the file are not part of it.
 pub fn sync_shared_frames_to_blob(blob_id: &BlobId) -> Result<(), FsBridgeError> {
     let pages: Vec<(u64, crate::memory::core::Frame)> = {
         let table = SHARED_BLOB_FRAMES.lock();
@@ -170,21 +183,55 @@ pub fn sync_shared_frames_to_blob(blob_id: &BlobId) -> Result<(), FsBridgeError>
     if pages.is_empty() {
         return Ok(());
     }
-    let current_len = blob_len(blob_id).map_err(exofs_to_bridge_error)?;
+    let len = blob_len(blob_id).map_err(exofs_to_bridge_error)?;
     for (page_idx, frame) in pages {
         let start = (page_idx as usize).saturating_mul(4096);
-        let write_len = if current_len > start {
-            (current_len - start).min(4096)
-        } else {
-            4096
-        };
-        let src = (crate::memory::core::PHYS_MAP_BASE.as_u64()
-            + frame.start_address().as_u64()) as *const u8;
-        // SAFETY: `src` is a pinned 4 KiB physical frame mapped in the kernel physmap.
-        let slice = unsafe { core::slice::from_raw_parts(src, write_len) };
-        blob_load::write_at(*blob_id, start, slice).map_err(exofs_to_bridge_error)?;
+        if start >= len {
+            continue;
+        }
+        // SAFETY: a pinned 4 KiB physical frame, mapped in the kernel physmap.
+        let page = unsafe { core::slice::from_raw_parts(page_address(frame), 4096) };
+        let page = &page[..(len - start).min(4096)];
+        let current =
+            blob_load::read_at(blob_id, start, page.len()).map_err(exofs_to_bridge_error)?;
+        // Writing it anyway would make every mapped file look changed at each save.
+        if current != page {
+            blob_load::write_at(*blob_id, start, page).map_err(exofs_to_bridge_error)?;
+        }
     }
     Ok(())
+}
+
+/// Same for every file, before a save. Pseudo files are never saved. A file that cannot
+/// be brought up to date does not prevent the others: the error is returned at the end.
+pub fn sync_all_shared_frames() -> Result<(), FsBridgeError> {
+    let mut blobs: Vec<BlobId> = Vec::new();
+    {
+        let table = SHARED_BLOB_FRAMES.lock();
+        for page in table.iter().filter(|p| !p.blob_id.is_volatile()) {
+            if !blobs.contains(&page.blob_id) {
+                blobs.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
+                blobs.push(page.blob_id);
+            }
+        }
+    }
+    blobs
+        .iter()
+        .map(sync_shared_frames_to_blob)
+        .fold(Ok(()), |all, one| all.and(one))
+}
+
+/// Clears what lies past the new end of a file in its shared mappings: otherwise the old
+/// content would come back if the file gets longer again.
+pub fn cut_shared_frames(blob_id: &BlobId, len: usize) {
+    let table = SHARED_BLOB_FRAMES.lock();
+    for page in table.iter().filter(|p| p.blob_id == *blob_id) {
+        let start = (page.page_idx as usize).saturating_mul(4096);
+        let keep = len.saturating_sub(start).min(4096);
+        // SAFETY: a pinned 4 KiB physical frame, mapped in the kernel physmap; `keep` is
+        // at most its size.
+        unsafe { core::ptr::write_bytes(page_address(page.frame).add(keep), 0, 4096 - keep) };
+    }
 }
 
 pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &[u8]) {
@@ -202,11 +249,9 @@ pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &
             let src_off = overlap_start - start;
             let dst_off = overlap_start - page_start;
             let copy_len = overlap_end - overlap_start;
-            let dst = (crate::memory::core::PHYS_MAP_BASE.as_u64()
-                + entry.frame.start_address().as_u64()
-                + dst_off as u64) as *mut u8;
-            // SAFETY: `dst` + `copy_len` is within the 4 KiB frame in the kernel physmap.
+            // SAFETY: `dst_off + copy_len` is within the 4 KiB frame in the kernel physmap.
             unsafe {
+                let dst = page_address(entry.frame).add(dst_off);
                 core::ptr::copy_nonoverlapping(bytes[src_off..].as_ptr(), dst, copy_len);
             }
         }
@@ -768,8 +813,9 @@ pub fn fs_truncate(path: &[u8], length: u64, pid: u32) -> Result<i64, FsBridgeEr
         return Err(FsBridgeError::NotReady);
     }
     let _ = pid;
+    let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    let (blob_id, _) = path_entry(&normalized_path)?;
+    let blob_id = blob_to_change(&normalized_path, true, pid)?;
     resize_regular_blob(blob_id, length)?;
     Ok(0)
 }

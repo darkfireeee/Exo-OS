@@ -163,6 +163,11 @@ pub fn exofs_init() -> Result<(), ExofsError> {
     Ok(())
 }
 
+/// Files changed through shared mappings: nothing else tells that they changed.
+fn collect_mapped_changes() -> Result<(), ExofsError> {
+    crate::syscall::fs_bridge::sync_all_shared_frames().map_err(|_| ExofsError::IoError)
+}
+
 fn exofs_gc_kthread(_arg: usize) -> ! {
     gc_backoff();
 
@@ -190,14 +195,16 @@ fn exofs_writeback_kthread(_arg: usize) -> ! {
     }
 }
 
-fn exofs_writeback_dirty() -> Result<(), ExofsError> {
-    if !BLOB_CACHE.has_dirty() {
-        return Ok(());
+pub(crate) fn exofs_writeback_dirty() -> Result<(), ExofsError> {
+    // If a mapped file cannot be read, the others are saved before it is reported.
+    let mapped = collect_mapped_changes();
+    if BLOB_CACHE.has_dirty() {
+        match crate::fs::exofs::syscall::epoch_commit::commit_current_epoch() {
+            Ok(_) | Err(ExofsError::CommitInProgress) => {}
+            Err(e) => return Err(e),
+        }
     }
-    match crate::fs::exofs::syscall::epoch_commit::commit_current_epoch() {
-        Ok(_) | Err(ExofsError::CommitInProgress) => Ok(()),
-        Err(e) => Err(e),
-    }
+    mapped
 }
 
 fn gc_backoff() {
@@ -225,9 +232,11 @@ pub fn exofs_shutdown() -> Result<(), ExofsError> {
         return Ok(());
     }
 
+    let mapped = collect_mapped_changes();
     // A commit already running may have started before the last changes: wait for it,
     // then save the rest.
     let _ = commit_and_wait()?;
+    mapped?;
 
     EXOFS_INITIALIZED.store(false, Ordering::Release);
     log_kernel!("[exofs] arrêt propre effectué");

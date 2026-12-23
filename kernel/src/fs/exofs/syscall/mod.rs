@@ -7,6 +7,7 @@ mod dispatcher;
 pub mod epoch_commit;
 pub mod gc_trigger;
 pub mod get_content_hash;
+mod named_path;
 pub mod object_create;
 pub mod object_delete;
 pub mod object_fd;

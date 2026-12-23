@@ -148,7 +148,7 @@ The whole file is loaded from disk into `BLOB_CACHE`, then reads are served from
 
 ### Writing
 
-- **POSIX writes** (`syscall/fs_bridge/`) change the cached copy and mark it dirty. The `exofs-writeback` thread commits every 5 seconds; `fsync`, `fdatasync`, `sync`, and a clean shutdown commit at once and return only when the data is durable. If a commit is already running, they wait for it and then run their own.
+- **POSIX writes** (`syscall/fs_bridge/`) change the cached copy and mark it dirty. The `exofs-writeback` thread commits every 5 seconds, including what programs changed through shared mappings; `fsync`, `fdatasync`, `sync`, `msync(MS_SYNC)`, and a clean shutdown commit at once and return only when the data is durable. If a commit is already running, they wait for it and then run their own.
 - **Native `SYS_EXOFS_OBJECT_WRITE`** also writes the file to disk immediately, without a final flush (`sync = false`), while still flushing data before writing the inactive catalog copy.
 - **Creating, renaming, or deleting an entry** rewrites the list of names of its directory.
 - In every case the **entire file** is rewritten, even for a one-byte change.
@@ -170,7 +170,8 @@ A commit fails with `NvmeFlushFailed` if a disk is present but no flush function
 
 Removing the last name of a file frees its blocks at the next commit. The commit first walks every directory, as it will be on disk, and keeps the file if any name still leads to it. It is also kept while it is open or registered as a running program, and if any directory cannot be read.
 
-- **Known limit:** a removed program that was executed since boot keeps its blocks.
+- Removals that must wait for a file to be closed, or for a program to end with the next restart, are recorded on disk (`waiting_list_blob`) and resumed at boot.
+- **The file of a started program never changes**, because its pages are read on demand. Opening it for writing gives its name a new blob (`fs_bridge::blob_to_change`), or fails with `ETXTBSY` if it has several names. A program not saved yet is saved before it starts.
 - Pipes, sockets, and other blobs of that kind (`BlobId::is_volatile`) exist in RAM only and are never saved.
 
 ### Reserved zones at the end of the disk
@@ -260,6 +261,7 @@ The mechanism is written: an Argon2id passphrase key unwraps a random volume key
 - **Lock ordering in the disk store:** `OBJECT_LIFECYCLE_LOCK` → `PERSIST_LOCK` (`SpinLock<CatalogState>`) → `OBJECT_STORE.inner`. Never persist the catalog while holding `OBJECT_STORE.inner`; `PERSIST_LOCK` is not reentrant, and no disk I/O is performed while holding `OBJECT_STORE.inner`.
 - **`BLOB_CACHE.insert()` leaves the entry clean.** Use `insert_dirty()`, or the data never reaches the disk.
 - **Never `insert()` what was just read from the disk.** Another task may have changed the blob meanwhile. Go through `syscall/blob_load.rs`, which never replaces content already in the cache.
+- **Native and POSIX calls share one tree of names.** The native calls look paths up through `syscall/named_path.rs`; hashing a path is only valid before the POSIX layer starts.
 - **Changing names needs `blob_names::lock_names()`**, taken before `OBJECT_LIFECYCLE_LOCK` and held from the lookup to the change. Tasks waiting for it sleep, so never take it with a spinlock held. A commit does not need it.
 - **Never free the blocks of a file directly.** Call `blob_names::request_removal()`; the commit checks the names.
 - **Format changes** must be made in `syscall/object_store.rs` and `tools/exofs_mkroot/src/main.rs` together.

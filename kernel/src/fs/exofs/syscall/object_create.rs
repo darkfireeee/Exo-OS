@@ -2,6 +2,7 @@
 //!
 //! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
+use super::named_path;
 use super::object_fd::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::validation::{exofs_err_to_errno, read_user_path_heap, write_user_struct, EFAULT};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
@@ -119,12 +120,16 @@ fn create_object(
         return Err(ExofsError::InvalidArgument);
     }
     let kind = ObjectKind::from_u8(args.kind).ok_or(ExofsError::InvalidArgument)?;
-
-    // Derive the BlobId from the path.
-    let blob_id = BlobId::from_bytes_blake3(&path_bytes[..path_len]);
     if args.initial_size > super::object_write::WRITE_MAX_BYTES as u64 {
         return Err(ExofsError::NoSpace);
     }
+    if named_path::tree_available() {
+        let blob_id = create_named(&path_bytes[..path_len], kind, args)?;
+        return open_created(blob_id, args);
+    }
+
+    // Derive the BlobId from the path.
+    let blob_id = BlobId::from_bytes_blake3(&path_bytes[..path_len]);
 
     // An object already on disk is not a new one, even if it is not cached.
     super::blob_load::load_into_cache(&blob_id)?;
@@ -132,7 +137,7 @@ fn create_object(
     // Propagate creation into the parent directory so readdir can list
     // children. Directories themselves also receive their own empty
     // PathIndex below.
-    update_parent_directory_index(path_bytes, path_len, kind, blob_id)?;
+    list_in_parent(&path_bytes[..path_len], kind, blob_id)?;
 
     // Check exclusivity if O_EXCL.
     if args.flags & super::object_fd::open_flags::O_EXCL != 0 {
@@ -141,32 +146,26 @@ fn create_object(
         }
     }
 
-    let mut actual_size = BLOB_CACHE.len(&blob_id).unwrap_or(0) as u64;
-
     // O_TRUNC: empty existing content.
     if args.flags & super::object_fd::open_flags::O_TRUNC != 0 {
         if kind == ObjectKind::Directory {
             let dir_index = PathIndex::new(ObjectId([0u8; 32]));
             let bytes = dir_index.serialize()?;
-            actual_size = bytes.len() as u64;
             BLOB_CACHE.insert(blob_id, bytes)?;
             BLOB_CACHE.mark_dirty(&blob_id).ok();
         } else {
             let empty: [u8; 0] = [];
             let _ = BLOB_CACHE.insert(blob_id, empty.to_vec());
             BLOB_CACHE.mark_dirty(&blob_id).ok();
-            actual_size = 0;
         }
     } else if !BLOB_CACHE.contains(&blob_id) {
         // Create an initial payload only if it does not exist.
         if kind == ObjectKind::Directory {
             let dir_index = PathIndex::new(ObjectId([0u8; 32]));
             let bytes = dir_index.serialize()?;
-            actual_size = bytes.len() as u64;
             BLOB_CACHE.insert(blob_id, bytes)?;
         } else if args.initial_size > 0 {
             let sz = args.initial_size as usize;
-            actual_size = args.initial_size;
             let mut buf: Vec<u8> = Vec::new();
             buf.try_reserve(sz).map_err(|_| ExofsError::NoMemory)?;
             buf.resize(sz, 0u8);
@@ -174,16 +173,48 @@ fn create_object(
         } else {
             let empty: [u8; 0] = [];
             BLOB_CACHE.insert(blob_id, empty.to_vec())?;
-            actual_size = 0;
         }
         BLOB_CACHE.mark_dirty(&blob_id).ok();
     }
 
-    // Open an fd.
+    open_created(blob_id, args)
+}
+
+/// Creates the object in the tree of names, or finds the existing one.
+fn create_named(path: &[u8], kind: ObjectKind, args: &CreateArgs) -> ExofsResult<BlobId> {
+    use super::object_fd::open_flags::{O_EXCL, O_TRUNC};
+    named_path::check_may_change(path)?;
+    let Some(blob_id) = named_path::find(path)? else {
+        return named_path::create(path, kind, args.initial_size as usize);
+    };
+    if args.flags & O_EXCL != 0 {
+        return Err(ExofsError::ObjectAlreadyExists);
+    }
+    let directory = named_path::is_directory(&blob_id);
+    if directory != (kind == ObjectKind::Directory) {
+        return Err(ExofsError::WrongObjectKind);
+    }
+    // The list of a directory is never emptied: its files would be lost.
+    if directory {
+        return Ok(blob_id);
+    }
+    let truncate = args.flags & O_TRUNC != 0;
+    let blob_id = named_path::open_for_change(path, !truncate)?;
+    if truncate {
+        super::object_write::truncate_blob(blob_id, 0)?;
+    }
+    Ok(blob_id)
+}
+
+fn open_created(blob_id: BlobId, args: &CreateArgs) -> ExofsResult<CreateResult> {
+    let size = match BLOB_CACHE.len(&blob_id) {
+        Some(len) => len as u64,
+        None => super::object_store::persisted_size(&blob_id)?.unwrap_or(0),
+    };
     let fd = OBJECT_TABLE.open(
         blob_id,
         args.flags & 0x0003,
-        actual_size,
+        size,
         args.epoch_id,
         args.owner_uid,
     )?;
@@ -200,10 +231,6 @@ fn create_object(
     })
 }
 
-fn object_id_from_blob(blob_id: &BlobId) -> ObjectId {
-    object_id_from_blob_id(blob_id)
-}
-
 /// List of the directory `blob_id`, from the cache or the disk; an empty one if the
 /// directory does not exist yet. An unreadable list is an error: starting from an empty
 /// one would erase every name it holds.
@@ -214,45 +241,25 @@ pub(super) fn existing_or_new_list(blob_id: &BlobId, oid: ObjectId) -> ExofsResu
     }
 }
 
-fn update_parent_directory_index(
-    path_bytes: &[u8],
-    path_len: usize,
-    kind: ObjectKind,
-    blob_id: BlobId,
-) -> ExofsResult<()> {
-    if path_len == 0 {
-        return Ok(());
-    }
-
-    let path = &path_bytes[..path_len];
-    let mut slash = None;
-    let mut i = path.len();
-    while i > 0 {
-        i -= 1;
-        if path[i] == b'/' {
-            slash = Some(i);
-            break;
-        }
-    }
-
-    let slash = match slash {
-        Some(s) if s > 0 => s,
+/// Adds an object to the list kept under the key of its parent path, unless the name is
+/// already there. Only used when there is no tree of names.
+pub(super) fn list_in_parent(path: &[u8], kind: ObjectKind, blob_id: BlobId) -> ExofsResult<()> {
+    let slash = match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) if slash > 0 => slash,
         _ => return Ok(()),
     };
-
-    let parent_path = &path[..slash];
-    let name = &path[slash + 1..path_len];
+    let name = &path[slash + 1..];
     if name.is_empty() {
         return Ok(());
     }
-
-    let parent_blob = BlobId::from_bytes_blake3(parent_path);
-    let parent_oid = object_id_from_blob(&parent_blob);
-    let mut index = existing_or_new_list(&parent_blob, parent_oid)?;
-
+    let parent_blob = BlobId::from_bytes_blake3(&path[..slash]);
+    let mut index = existing_or_new_list(&parent_blob, object_id_from_blob_id(&parent_blob))?;
     let comp = validate_component(name).map_err(|_| ExofsError::InvalidPathComponent)?;
-    let child_oid = object_id_from_blob(&blob_id);
-    let _ = index.insert(&comp, child_oid, kind as u8);
+    if index.lookup(&comp).is_some() {
+        return Ok(());
+    }
+    // Entries hold the identifier of the blob itself, as the POSIX layer expects.
+    index.insert(&comp, ObjectId(blob_id.0), named_path::entry_kind(kind))?;
     BLOB_CACHE.insert_dirty(parent_blob, index.serialize()?)
 }
 

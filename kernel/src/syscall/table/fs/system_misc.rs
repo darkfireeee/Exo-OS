@@ -146,7 +146,8 @@ pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, arg: u64, _a5: u64, _a6: u
     }
 }
 
-/// `msync(addr, length, flags)`; accepted for RAM-backed ExoFS mappings.
+/// `msync(addr, length, flags)`: saves what was changed through shared mappings. It saves
+/// every file, in one step, like `fsync`. `MS_ASYNC` leaves it to the periodic save.
 pub fn sys_msync(addr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_MSYNC);
     const MS_ASYNC: u64 = 0x1;
@@ -155,7 +156,10 @@ pub fn sys_msync(addr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) 
     if addr == 0 || len == 0 || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 {
         return EINVAL;
     }
-    0
+    if flags & MS_SYNC == 0 {
+        return 0;
+    }
+    crate::syscall::fs_bridge::save_now().unwrap_or_else(|e| e.to_errno())
 }
 
 /// `mremap(old_addr, old_size, new_size, flags, new_addr)`.

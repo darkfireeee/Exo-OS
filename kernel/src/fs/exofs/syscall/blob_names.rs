@@ -14,6 +14,7 @@ use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::path::path_index::for_each_raw_entry;
 use crate::scheduler::sync::spinlock::SpinLock;
 
+use super::object_fd::OBJECT_TABLE;
 use super::object_store;
 use super::task_lock::{TaskLock, TaskLockGuard};
 
@@ -60,6 +61,79 @@ pub(crate) fn take_requested_removals() -> Vec<BlobId> {
 #[cfg(test)]
 pub(crate) fn reset_requested_removals() {
     PENDING_REMOVALS.lock().clear();
+    WAITING_REMOVALS.lock().clear();
+}
+
+/// Removals that must wait, as last written in `waiting_list_blob`.
+static WAITING_REMOVALS: SpinLock<Vec<BlobId>> = SpinLock::new(Vec::new());
+
+/// System blob holding the removals that must wait: without it, their blocks would be
+/// lost for good if the system stopped before the file is closed.
+fn waiting_list_blob() -> BlobId {
+    // Not a path: no file can have this identifier.
+    BlobId::from_bytes_blake3(b"exofs:waiting-removals")
+}
+
+/// True if the content of a removed file is still needed: it is open, or it is a program
+/// started since the boot, whose pages are read from the disk when needed.
+pub(crate) fn is_in_use(blob: &BlobId) -> bool {
+    OBJECT_TABLE.open_count_for(blob) != 0
+        || crate::fs::elf_loader_impl::registry::is_elf_blob_registered(blob)
+}
+
+/// Called by a save before it freezes the content: records those of `requested` that
+/// must wait, so that they are saved together with the removal of their names.
+///
+/// If memory or room in the cache is missing, the record stays as it was and the next
+/// save tries again: only space is at stake, and the save itself must go on.
+pub(crate) fn remember_waiting(requested: &mut Vec<BlobId>) {
+    let count = requested.iter().filter(|b| is_in_use(b)).count();
+    let mut waiting = Vec::new();
+    let mut content = Vec::new();
+    let room = waiting.try_reserve(count).is_ok()
+        && content.try_reserve(count * 32).is_ok()
+        && requested.try_reserve(1).is_ok();
+    if !room {
+        return;
+    }
+    // `take`: a file may be opened by its descriptor meanwhile, the room is limited.
+    waiting.extend(requested.iter().copied().filter(is_in_use).take(count));
+    if waiting == *WAITING_REMOVALS.lock() {
+        return;
+    }
+    let list = waiting_list_blob();
+    if waiting.is_empty() {
+        requested.push(list);
+        requested.sort_unstable();
+        BLOB_CACHE.invalidate(&list);
+    } else {
+        waiting.iter().for_each(|blob| content.extend_from_slice(&blob.0));
+        if BLOB_CACHE.insert_dirty(list, content).is_err() {
+            return;
+        }
+    }
+    *WAITING_REMOVALS.lock() = waiting;
+}
+
+/// Called at boot: nothing is open any more, so what was waiting can be removed. The
+/// next save still checks the names of each blob before freeing it.
+pub(crate) fn restore_waiting() -> ExofsResult<()> {
+    let list = waiting_list_blob();
+    let Some(content) = object_store::load_blob_data_if_available(&list)? else {
+        return Ok(());
+    };
+    let mut waiting = Vec::new();
+    waiting
+        .try_reserve_exact(content.len() / 32)
+        .map_err(|_| ExofsError::NoMemory)?;
+    for id in content.chunks_exact(32) {
+        let mut blob = [0u8; 32];
+        blob.copy_from_slice(id);
+        waiting.push(BlobId(blob));
+        request_removal(BlobId(blob));
+    }
+    *WAITING_REMOVALS.lock() = waiting;
+    Ok(())
 }
 
 /// Root directory of the tree.
@@ -90,6 +164,39 @@ pub(crate) fn without_name(
         wanted.insert(object_id_from_blob_id(blob).0);
     }
     let mut named: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for_each_name(&mut load, |object| {
+        if wanted.contains(object) {
+            named.insert(*object);
+        }
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(blobs.len())
+        .map_err(|_| ExofsError::NoMemory)?;
+    out.extend(
+        blobs
+            .iter()
+            .filter(|b| !named.contains(&b.0) && !named.contains(&object_id_from_blob_id(b).0)),
+    );
+    Ok(out)
+}
+
+/// True if more than one name leads to `blob`. Fails like `without_name`.
+pub(crate) fn has_several_names(blob: &BlobId) -> ExofsResult<bool> {
+    let native = object_id_from_blob_id(blob).0;
+    let mut names = 0usize;
+    for_each_name(current_list, |object| {
+        if *object == blob.0 || *object == native {
+            names += 1;
+        }
+    })?;
+    Ok(names > 1)
+}
+
+/// Calls `visit` with the identifier found under every name of the tree.
+fn for_each_name(
+    mut load: impl FnMut(&BlobId) -> ExofsResult<Option<Vec<u8>>>,
+    mut visit: impl FnMut(&[u8; 32]),
+) -> ExofsResult<()> {
     let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut todo: Vec<[u8; 32]> = Vec::new();
     let mut next = Some(root_directory().0);
@@ -106,9 +213,7 @@ pub(crate) fn without_name(
         };
         let mut out_of_memory = false;
         for_each_raw_entry(&list, |object, kind| {
-            if wanted.contains(&object.0) {
-                named.insert(object.0);
-            }
+            visit(&object.0);
             if kind == KIND_DIRECTORY {
                 match todo.try_reserve(1) {
                     Ok(()) => todo.push(object.0),
@@ -121,13 +226,5 @@ pub(crate) fn without_name(
         }
         crate::scheduler::core::switch::maybe_yield_kthread();
     }
-    let mut out = Vec::new();
-    out.try_reserve_exact(blobs.len())
-        .map_err(|_| ExofsError::NoMemory)?;
-    out.extend(
-        blobs
-            .iter()
-            .filter(|b| !named.contains(&b.0) && !named.contains(&object_id_from_blob_id(b).0)),
-    );
-    Ok(out)
+    Ok(())
 }

@@ -24,6 +24,7 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::path::path_index::PathIndex;
+use crate::syscall::fs_bridge::{dirent_type_from_kind, PATH_INDEX_KIND_SYMLINK};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -143,6 +144,16 @@ fn load_directory_blob(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
 // Serialization to linux_dirent64
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// `d_type` of an entry. Old lists may hold a `d_type` already, whose values start above
+/// the kinds: it is given back as it is.
+fn dirent_type(kind: u8) -> u8 {
+    if kind <= PATH_INDEX_KIND_SYMLINK {
+        dirent_type_from_kind(kind)
+    } else {
+        kind
+    }
+}
+
 /// Serializes ExoFS entries into linux_dirent64 format in a Vec<u8>.
 ///
 /// RECUR-01: while, no for.
@@ -165,7 +176,7 @@ fn serialize_dirents(entries: &[ExofsDirEntry], buf_len: usize) -> ExofsResult<V
             d_ino: entry.ino,
             d_off: (i.saturating_add(1)) as i64,
             d_reclen: reclen as u16,
-            d_type: entry.kind,
+            d_type: dirent_type(entry.kind),
         };
         let hdr_bytes = kernel_struct_to_bytes::<_, HEADER_SIZE>(&hdr);
         out.try_reserve(reclen).map_err(|_| ExofsError::NoMemory)?;

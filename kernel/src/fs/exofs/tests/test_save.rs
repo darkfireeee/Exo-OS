@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -26,8 +27,7 @@ use crate::fs::exofs::syscall::object_store::{self, OBJECT_STORE};
 use crate::syscall::fs_bridge::path_ops::resolution::{load_path_index, path_entry};
 use crate::syscall::fs_bridge::{
     fs_bridge_init, fs_close, fs_fsync, fs_ftruncate, fs_link, fs_mkdir, fs_open, fs_pipe2, fs_read,
-    fs_rename,
-    fs_rmdir, fs_symlink, fs_sync, fs_unlink, fs_write, FsBridgeError,
+    fs_rename, fs_rmdir, fs_symlink, fs_sync, fs_truncate, fs_unlink, fs_write, FsBridgeError,
 };
 
 const BS: usize = 4096;
@@ -387,18 +387,12 @@ fn a_native_open_keeps_the_directory_list() {
 
 #[test]
 fn a_shared_mapping_keeps_the_blob_of_a_removed_file_reserved() {
-    use crate::syscall::fs_bridge::{SharedBlobPage, SHARED_BLOB_FRAMES};
+    use crate::syscall::fs_bridge::SHARED_BLOB_FRAMES;
     start();
     write_file("/m", &bytes(1, 100));
     commit();
     let mapped = blob_of("/m");
-    SHARED_BLOB_FRAMES.lock().push(SharedBlobPage {
-        blob_id: mapped,
-        page_idx: 0,
-        frame: crate::memory::core::Frame::containing(crate::memory::core::PhysAddr::new(0)),
-        first_mapper_pid: PID,
-        multi_mapped: false,
-    });
+    let _page = map_shared_page("/m", 0);
     fs_unlink(b"/m", PID).expect("unlink");
     commit();
     assert!(object_store::lookup_mapping(&mapped).expect("lookup").is_none());
@@ -406,6 +400,370 @@ fn a_shared_mapping_keeps_the_blob_of_a_removed_file_reserved() {
     write_file("/m", &bytes(2, 100));
     assert_ne!(blob_of("/m"), mapped);
     SHARED_BLOB_FRAMES.lock().clear();
+    teardown();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FS-16: the native calls see the same files as the POSIX calls
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn blob_of_fd(fd: u32) -> BlobId {
+    crate::fs::exofs::syscall::object_fd::OBJECT_TABLE.blob_id_of(fd).expect("open file")
+}
+
+#[test]
+fn a_file_created_by_a_native_call_is_an_ordinary_file() {
+    use super::support::{close_fd, create_path, open_path, write_at};
+    start();
+    mkdir("/d");
+    for path in ["/d/n", "/r"] {
+        let fd = create_path(path);
+        write_at(fd, b"native", 0);
+        close_fd(fd);
+        let (blob, kind) = path_entry(path.as_bytes()).expect("it has a name");
+        assert_eq!(kind, crate::syscall::fs_bridge::PATH_INDEX_KIND_FILE);
+        assert_eq!(read(path), Some(b"native".to_vec()));
+        let fd = open_path(path, open_flags::O_RDWR);
+        assert_eq!(blob_of_fd(fd), blob);
+        close_fd(fd);
+    }
+    // Same through `open` with O_CREAT, and without any write.
+    close_fd(open_path("/d/o", open_flags::O_RDWR | open_flags::O_CREAT));
+    write_file("/d/n", b"posix");
+    commit();
+    simulate_reboot();
+    assert_eq!(names("/d"), BTreeSet::from(["n".to_string(), "o".to_string()]));
+    assert_eq!(read("/d/n"), Some(b"posix".to_vec()));
+    assert_eq!(read("/d/o"), Some(Vec::new()));
+    assert_eq!(read("/r"), Some(b"native".to_vec()));
+    teardown();
+}
+
+#[test]
+fn native_calls_follow_renamed_files_and_directories() {
+    use super::support::{close_fd, create_path, open_path, try_open_path, write_at};
+    start();
+    mkdir("/d");
+    write_file("/d/a", &bytes(1, 100));
+    rename("/d/a", "/d/b");
+    rename("/d", "/e");
+    let fd = open_path("/e/b", open_flags::O_RDWR);
+    assert_eq!(blob_of_fd(fd), blob_of("/e/b"));
+    close_fd(fd);
+    // The old names lead nowhere, and trying them creates nothing.
+    assert!(try_open_path("/e/a", open_flags::O_RDWR) < 0);
+    assert!(try_open_path("/d/b", open_flags::O_RDWR) < 0);
+    assert_eq!(names("/e"), BTreeSet::from(["b".to_string()]));
+    // A new file under the old name is another file.
+    let fd = create_path("/e/a");
+    write_at(fd, b"new", 0);
+    close_fd(fd);
+    assert_eq!(read("/e/b"), Some(bytes(1, 100)));
+    assert_eq!(read("/e/a"), Some(b"new".to_vec()));
+    teardown();
+}
+
+#[test]
+fn a_directory_created_by_a_native_call_is_an_ordinary_directory() {
+    use super::support::{close_fd, open_dir, parse_dirents, readdir_fd};
+    start();
+    close_fd(open_dir("/n"));
+    write_file("/n/f", &bytes(1, 10));
+    mkdir("/n/sub");
+    let fd = open_dir("/n");
+    let mut listed = parse_dirents(&readdir_fd(fd, 4096));
+    close_fd(fd);
+    listed.sort();
+    const DT_DIR: u8 = 4;
+    const DT_REG: u8 = 8;
+    assert_eq!(listed, [("f".to_string(), DT_REG), ("sub".to_string(), DT_DIR)]);
+    commit();
+    simulate_reboot();
+    assert_eq!(names("/n"), BTreeSet::from(["f".to_string(), "sub".to_string()]));
+    teardown();
+}
+
+#[test]
+fn native_calls_cannot_write_into_a_directory() {
+    use super::support::{close_fd, open_dir, try_open_path, try_write_at};
+    start();
+    mkdir("/d");
+    write_file("/d/a", &bytes(1, 10));
+    let truncate = open_flags::O_RDWR | open_flags::O_TRUNC;
+    for flags in [open_flags::O_RDWR, truncate, truncate | open_flags::O_CREAT] {
+        assert!(try_open_path("/d", flags) < 0);
+    }
+    let fd = open_dir("/d");
+    assert!(try_write_at(fd, b"garbage", 0) < 0);
+    close_fd(fd);
+    assert_eq!(read("/d/a"), Some(bytes(1, 10)));
+    teardown();
+}
+
+#[test]
+fn a_native_delete_removes_the_name_too() {
+    use super::support::delete_path;
+    start();
+    mkdir("/d");
+    write_file("/d/a", &bytes(1, 5 * BS));
+    write_file("/d/keep", &bytes(2, 10));
+    fs_link(b"/d/a", b"/d/link", PID).expect("link");
+    commit();
+    assert_eq!(delete_path("/d/a"), 0);
+    assert!(delete_path("/d/a") < 0, "already removed");
+    assert!(delete_path("/d") < 0, "not empty");
+    assert_eq!(names("/d"), BTreeSet::from(["keep".to_string(), "link".to_string()]));
+    commit();
+    simulate_reboot();
+    assert_eq!(read("/d/link"), Some(bytes(1, 5 * BS)), "the other name still leads to it");
+    assert_eq!(delete_path("/d/link"), 0);
+    let blobs = mapped_blobs();
+    commit();
+    assert!(mapped_blobs() < blobs + 2, "its blocks are given back");
+    teardown();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FS-26: programs changed while they run
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn program_image(blob: &BlobId) -> Vec<u8> {
+    crate::fs::elf_loader_impl::cache::load_blob_cached(blob).expect("image").to_vec()
+}
+
+#[test]
+fn a_new_version_of_a_running_program_is_the_one_started_next() {
+    use crate::fs::elf_loader_impl::cache::start_program;
+    start();
+    mkdir("/bin");
+    write_file("/bin/p", &bytes(1, 9000));
+    let (first, id) = start_program(b"/bin/p").expect("start");
+    assert_eq!(program_image(&first), bytes(1, 9000));
+    // Replaced, changed in part, then shortened: three new versions.
+    write_file("/bin/p", &bytes(2, 5000));
+    let (second, _) = start_program(b"/bin/p").expect("start");
+    assert_eq!(program_image(&second), bytes(2, 5000));
+    let fd = open_rw("/bin/p");
+    write_fd(fd, b"patch");
+    fs_close(fd, PID).expect("close");
+    let (third, _) = start_program(b"/bin/p").expect("start");
+    let mut expected = bytes(2, 5000);
+    expected[..5].copy_from_slice(b"patch");
+    assert_eq!(program_image(&third), expected);
+    fs_truncate(b"/bin/p", 100, PID).expect("truncate");
+    let policy = crate::syscall::fs_bridge::blob_exec_policy_flags(&blob_of("/bin/p"));
+    assert_ne!(policy & crate::syscall::fs_bridge::BLOB_EXEC_WRITTEN_RUNTIME, 0, "not a system program");
+    let (fourth, _) = start_program(b"/bin/p").expect("start");
+    assert_eq!(program_image(&fourth), expected[..100]);
+    // Each running process still reads the version it was started with.
+    commit();
+    commit();
+    assert_eq!(crate::fs::elf_loader_impl::registry::lookup_elf_blob(id), Some(first));
+    for (blob, image) in [(first, bytes(1, 9000)), (second, bytes(2, 5000)), (third, expected)] {
+        let on_disk = object_store::load_blob_data_if_available(&blob).expect("disk read");
+        assert_eq!(on_disk, Some(image));
+    }
+    teardown();
+}
+
+#[test]
+fn a_program_just_written_can_be_started_at_once() {
+    use crate::fs::elf_loader_impl::cache::start_program;
+    let dev = start();
+    mkdir("/bin");
+    commit();
+    // Not saved yet: neither the file nor its name.
+    write_file("/bin/p", &bytes(1, 9000));
+    let (blob, _) = start_program(b"/bin/p").expect("start");
+    assert_eq!(program_image(&blob), bytes(1, 9000));
+    // If it cannot be saved it is refused, rather than started from something else.
+    write_file("/bin/q", &bytes(2, 9000));
+    dev.set_fail_flush(true);
+    assert!(start_program(b"/bin/q").is_err());
+    dev.set_fail_flush(false);
+    assert!(start_program(b"/bin/none").is_err());
+    teardown();
+}
+
+#[test]
+fn a_running_program_with_two_names_cannot_be_changed() {
+    use crate::fs::elf_loader_impl::cache::start_program;
+    start();
+    mkdir("/bin");
+    write_file("/bin/p", &bytes(1, 9000));
+    fs_link(b"/bin/p", b"/bin/l", PID).expect("link");
+    start_program(b"/bin/p").expect("start");
+    // Both names must keep leading to the same file, which cannot change.
+    let flags = open_flags::O_RDWR | open_flags::O_TRUNC;
+    assert_eq!(fs_open(b"/bin/l", flags, 0, PID), Err(FsBridgeError::TextBusy));
+    assert_eq!(fs_truncate(b"/bin/p", 10, PID), Err(FsBridgeError::TextBusy));
+    // Replacing one of the names, as installers do, works.
+    write_file("/bin/new", &bytes(2, 5000));
+    rename("/bin/new", "/bin/p");
+    let (blob, _) = start_program(b"/bin/p").expect("start");
+    assert_eq!(program_image(&blob), bytes(2, 5000));
+    assert_eq!(read("/bin/l"), Some(bytes(1, 9000)));
+    teardown();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FS-14: files changed through a shared mapping
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A page of a file as a program sees it after `mmap(MAP_SHARED)`.
+#[repr(align(4096))]
+struct Page([u8; 4096]);
+
+/// What `mmap` does, except for the address space of the program. The page must live as
+/// long as the test.
+fn map_shared_page(path: &str, page_idx: u64) -> &'static mut Page {
+    use crate::memory::core::{Frame, PhysAddr};
+    use crate::syscall::fs_bridge::{SharedBlobPage, SHARED_BLOB_FRAMES};
+    let mut page = Box::new(Page([0; 4096]));
+    let content = read(path).expect("file");
+    let start = (page_idx as usize * 4096).min(content.len());
+    let end = (start + 4096).min(content.len());
+    page.0[..end - start].copy_from_slice(&content[start..end]);
+    let page = Box::leak(page);
+    SHARED_BLOB_FRAMES.lock().push(SharedBlobPage {
+        blob_id: blob_of(path),
+        page_idx,
+        frame: Frame::containing(PhysAddr::new(page.0.as_ptr() as u64)),
+        first_mapper_pid: PID,
+        multi_mapped: false,
+    });
+    page
+}
+
+/// One round of the write-back thread, `has_dirty` check included.
+fn write_back() {
+    crate::fs::exofs::lifecycle::exofs_writeback_dirty().expect("write-back");
+}
+
+#[test]
+fn a_change_made_through_a_shared_mapping_is_saved() {
+    start();
+    let mut expected = bytes(1, BS + 100);
+    write_file("/m", &expected);
+    commit();
+    // Nobody reads the file after the change: the periodic save must find it.
+    let first = map_shared_page("/m", 0);
+    let second = map_shared_page("/m", 1);
+    first.0[10] ^= 0xFF;
+    second.0[99] ^= 0xFF;
+    second.0[100] = 0xEE; // Past the end of the file: not part of it.
+    expected[10] ^= 0xFF;
+    expected[BS + 99] ^= 0xFF;
+    write_back();
+    simulate_reboot();
+    assert_eq!(read("/m"), Some(expected));
+    teardown();
+}
+
+#[test]
+fn msync_and_sync_save_a_shared_mapping() {
+    use crate::syscall::table::fs::system_misc::sys_msync;
+    for (tag, msync) in [(1u8, true), (2, false)] {
+        start();
+        write_file("/m", &bytes(tag, 300));
+        commit();
+        let page = map_shared_page("/m", 0);
+        page.0[0] ^= 0xFF;
+        if msync {
+            assert_eq!(sys_msync(page.0.as_ptr() as u64, 4096, 4, 0, 0, 0), 0);
+        } else {
+            fs_sync(PID).expect("sync");
+        }
+        let mut expected = bytes(tag, 300);
+        expected[0] ^= 0xFF;
+        simulate_reboot();
+        assert_eq!(read("/m"), Some(expected));
+        teardown();
+    }
+}
+
+#[test]
+fn msync_reports_a_failed_save() {
+    use crate::syscall::table::fs::system_misc::sys_msync;
+    let dev = start();
+    write_file("/m", &bytes(1, 300));
+    commit();
+    let page = map_shared_page("/m", 0);
+    page.0[0] ^= 0xFF;
+    dev.set_fail_flush(true);
+    assert!(sys_msync(page.0.as_ptr() as u64, 4096, 4, 0, 0, 0) < 0);
+    dev.set_fail_flush(false);
+    teardown();
+}
+
+#[test]
+fn an_unreadable_mapped_file_does_not_stop_the_others() {
+    let dev = start();
+    for (name, tag) in [("/a", 1u8), ("/bad", 2), ("/z", 3)] {
+        write_file(name, &bytes(tag, 300));
+    }
+    commit();
+    let mut pages: Vec<_> = ["/a", "/bad", "/z"].into_iter().map(|p| map_shared_page(p, 0)).collect();
+    pages.iter_mut().for_each(|page| page.0[0] ^= 0xFF);
+    write_file("/other", &bytes(4, 300));
+    let bad = first_block_of("/bad");
+    forget_saved_content();
+    dev.inject_failure(bad, 1, super::support::FailMode::FailRead);
+    assert!(crate::fs::exofs::lifecycle::exofs_writeback_dirty().is_err(), "reported");
+    dev.clear_failures();
+    simulate_reboot();
+    for (name, tag) in [("/a", 1u8), ("/z", 3)] {
+        let mut expected = bytes(tag, 300);
+        expected[0] ^= 0xFF;
+        assert_eq!(read(name), Some(expected), "{name}");
+    }
+    assert_eq!(read("/other"), Some(bytes(4, 300)));
+    assert_eq!(read("/bad"), Some(bytes(2, 300)));
+    teardown();
+}
+
+#[test]
+fn an_unchanged_shared_mapping_costs_nothing() {
+    let dev = start();
+    write_file("/m", &bytes(1, 300));
+    commit();
+    let _page = map_shared_page("/m", 0);
+    let mut out = [0u8; 300];
+    let fd = open_rw("/m");
+    fs_read(fd, out.as_mut_ptr() as u64, 300, PID).expect("read");
+    fs_close(fd, PID).expect("close");
+    dev.clear_ordered_log();
+    write_back();
+    assert!(dev.take_ordered_log().is_empty(), "written although nothing changed");
+    teardown();
+}
+
+#[test]
+fn old_content_never_comes_back_through_a_shared_mapping() {
+    start();
+    write_file("/m", &bytes(1, 300));
+    commit();
+    let page = map_shared_page("/m", 0);
+    // Shortened, then made longer: the new part is zero.
+    let fd = open_rw("/m");
+    fs_ftruncate(fd, 10, PID).expect("shrink");
+    assert!(page.0[10..].iter().all(|&b| b == 0), "the program still sees the old end");
+    fs_ftruncate(fd, 200, PID).expect("grow");
+    fs_close(fd, PID).expect("close");
+    let mut expected = bytes(1, 10);
+    expected.resize(200, 0);
+    write_back();
+    assert_eq!(read("/m"), Some(expected.clone()));
+    // Replaced by a shorter content.
+    write_file("/m", b"new");
+    let fd = open_rw("/m");
+    fs_ftruncate(fd, 50, PID).expect("grow");
+    fs_close(fd, PID).expect("close");
+    let mut expected = b"new".to_vec();
+    expected.resize(50, 0);
+    write_back();
+    simulate_reboot();
+    assert_eq!(read("/m"), Some(expected));
     teardown();
 }
 
@@ -770,16 +1128,15 @@ fn an_open_file_keeps_its_content_until_closed() {
 }
 
 #[test]
-fn a_removed_file_opened_by_a_native_call_keeps_its_blocks() {
+fn a_removed_file_still_open_by_a_native_call_keeps_its_blocks() {
     use super::support::{close_fd, open_path};
     start();
     let data = bytes(4, 5 * BS);
     write_file("/a", &data);
     commit();
     let blob = blob_of("/a");
-    fs_unlink(b"/a", PID).expect("unlink");
-    // The native calls find a file by its path alone, as long as it is on the disk.
     let fd = open_path("/a", open_flags::O_RDONLY);
+    fs_unlink(b"/a", PID).expect("unlink");
     commit();
     forget_saved_content();
     assert_eq!(blob_content(&blob), Some(data));
@@ -814,6 +1171,48 @@ fn remove_too_many_open_files(saved_before: bool) {
     commit();
     assert!(mapped_blobs() <= 1 + 6, "{} blobs left", mapped_blobs());
     teardown();
+}
+
+#[test]
+fn a_file_removed_while_in_use_is_freed_after_a_restart() {
+    use crate::fs::elf_loader_impl::cache::start_program;
+    for cut in [false, true] {
+        let dev = start();
+        write_file("/open", &bytes(1, 5 * BS));
+        write_file("/prog", &bytes(2, 5 * BS));
+        write_file("/kept", &bytes(3, 5 * BS));
+        commit();
+        commit();
+        let blobs = [blob_of("/open"), blob_of("/prog")];
+        let _fd = open_rw("/open");
+        start_program(b"/prog").expect("start");
+        fs_unlink(b"/open", PID).expect("unlink");
+        fs_unlink(b"/prog", PID).expect("unlink");
+        commit();
+        for blob in &blobs {
+            assert!(object_store::lookup_mapping(blob).unwrap().is_some(), "still in use");
+        }
+        if cut {
+            // The next save is lost: what the previous one recorded is enough.
+            let image = dev.snapshot_storage();
+            write_file("/kept", b"lost");
+            commit();
+            dev.restore_storage(&image);
+        }
+        simulate_reboot();
+        assert_eq!(read("/kept"), Some(bytes(3, 5 * BS)));
+        write_file("/x", b"any change");
+        commit();
+        for blob in &blobs {
+            assert!(object_store::lookup_mapping(blob).unwrap().is_none(), "freed");
+        }
+        commit();
+        // The root, two files, and at most three epochs: the record itself is gone too.
+        assert!(mapped_blobs() <= 1 + 2 + 6, "{} blobs", mapped_blobs());
+        simulate_reboot();
+        assert_eq!(names("/"), BTreeSet::from(["kept".to_string(), "x".to_string()]));
+        teardown();
+    }
 }
 
 #[test]

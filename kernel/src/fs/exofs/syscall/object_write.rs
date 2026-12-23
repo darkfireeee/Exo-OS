@@ -7,6 +7,7 @@
 //! ARITH-02: saturating_*/checked_add for offsets.
 
 use super::blob_load;
+use super::named_path;
 use super::object_fd::OBJECT_TABLE;
 use super::object_store::{self, BlobWrite, PublishOutcome, WriteTickets};
 use super::validation::{
@@ -101,6 +102,14 @@ pub(crate) fn persist_cached_blob_if_disk(blob_id: BlobId) -> ExofsResult<()> {
     Ok(())
 }
 
+/// The list of names of a directory only changes through the operations on names.
+fn reject_if_directory(blob_id: &BlobId) -> ExofsResult<()> {
+    if named_path::tree_available() && named_path::is_directory(blob_id) {
+        return Err(ExofsError::WrongObjectKind);
+    }
+    Ok(())
+}
+
 fn immutable_value_enabled(value: &[u8]) -> bool {
     if value.is_empty() {
         return false;
@@ -142,6 +151,7 @@ pub(crate) fn reject_if_immutable(blob_id: BlobId) -> ExofsResult<()> {
 /// the touched pages via `BlobCache::write_at`.
 fn write_blob(blob_id: BlobId, offset: u64, data: &[u8]) -> ExofsResult<WriteResult> {
     reject_if_immutable(blob_id)?;
+    reject_if_directory(&blob_id)?;
 
     let write_end = offset
         .checked_add(data.len() as u64)
@@ -163,6 +173,7 @@ fn write_blob(blob_id: BlobId, offset: u64, data: &[u8]) -> ExofsResult<WriteRes
     let start = offset as usize;
     let dlen = data.len();
     blob_load::write_at(blob_id, start, data)?;
+    crate::syscall::fs_bridge::sync_blob_write_to_shared_frames(&blob_id, start, data);
     persist_cached_blob_if_disk(blob_id)?;
 
     Ok(WriteResult {
@@ -500,6 +511,7 @@ mod tests {
 /// OOM-02: try_reserve. ARITH-02: min/saturating_sub.
 pub fn truncate_blob(blob_id: BlobId, new_size: usize) -> ExofsResult<()> {
     reject_if_immutable(blob_id)?;
+    reject_if_directory(&blob_id)?;
 
     if new_size > WRITE_MAX_BYTES {
         return Err(ExofsError::NoSpace);
@@ -513,6 +525,7 @@ pub fn truncate_blob(blob_id: BlobId, new_size: usize) -> ExofsResult<()> {
     }
 
     blob_load::resize(blob_id, new_size)?;
+    crate::syscall::fs_bridge::cut_shared_frames(&blob_id, new_size);
     persist_cached_blob_if_disk(blob_id)?;
 
     Ok(())

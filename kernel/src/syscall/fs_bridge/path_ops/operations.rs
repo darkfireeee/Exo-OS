@@ -92,7 +92,7 @@ fn check_fs_mutation_access_with_root(
     Ok(())
 }
 
-fn check_fs_mutation_access(normalized_path: &[u8], pid: u32) -> Result<(), FsBridgeError> {
+pub(crate) fn check_fs_mutation_access(normalized_path: &[u8], pid: u32) -> Result<(), FsBridgeError> {
     check_fs_mutation_access_with_root(normalized_path, pid, caller_has_root_creds(pid))
 }
 
@@ -130,7 +130,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     {
         return Err(FsBridgeError::Loop);
     }
-    let blob_id = match existing_entry {
+    let mut blob_id = match existing_entry {
         Some((existing_blob_id, _)) => existing_blob_id,
         None => allocate_fresh_file_blob(&normalized_path)?,
     };
@@ -187,7 +187,11 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         upsert_mode(blob_id, effective_mode);
         name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
     }
-    if fd_flags & open_flags::O_TRUNC != 0 {
+    let truncate = fd_flags & open_flags::O_TRUNC != 0;
+    if exists && !is_dir && open_flags::can_write(fd_flags) {
+        blob_id = blob_to_change(&normalized_path, !truncate, pid)?;
+    }
+    if truncate {
         if !open_flags::can_write(fd_flags) {
             return Err(FsBridgeError::Invalid);
         }
@@ -200,6 +204,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         BLOB_CACHE
             .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
+        cut_shared_frames(&blob_id, 0);
     }
 
     if existing_entry.map(|(_, kind)| kind == PATH_INDEX_KIND_DIR).unwrap_or(false) {

@@ -275,7 +275,7 @@ pub fn ensure_directory_chain(path: &[u8]) -> Result<(), FsBridgeError> {
 }
 
 /// Puts the empty list of a new directory in the cache.
-pub(super) fn insert_empty_directory(
+pub fn insert_empty_directory(
     blob_id: BlobId,
     parent_path: &[u8],
 ) -> Result<(), FsBridgeError> {

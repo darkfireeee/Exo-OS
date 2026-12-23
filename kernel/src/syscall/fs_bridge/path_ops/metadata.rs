@@ -325,19 +325,20 @@ pub fn fs_sync(pid: u32) -> Result<i64, FsBridgeError> {
 
 /// Saves every change made before the call. Success means they are on the disk: a save
 /// already running does not count, since it may have started before the last change.
-pub(crate) fn save_now() -> Result<i64, FsBridgeError> {
+pub fn save_now() -> Result<i64, FsBridgeError> {
     if !crate::fs::exofs::storage::virtio_adapter::has_global_disk() {
         return Ok(0);
     }
-    if !BLOB_CACHE.has_dirty() {
+    // If a mapped file cannot be read, the others are saved before it is reported.
+    let mapped = sync_all_shared_frames();
+    let saved = if BLOB_CACHE.has_dirty() {
+        crate::fs::exofs::syscall::epoch_commit::commit_and_wait().map(|_| ())
+    } else {
         // Saved, but maybe still in the write cache of the disk.
-        return crate::fs::exofs::storage::virtio_adapter::flush_global_disk()
-            .map(|()| 0)
-            .map_err(exofs_to_bridge_error);
-    }
-    crate::fs::exofs::syscall::epoch_commit::commit_and_wait()
-        .map(|_| 0)
-        .map_err(exofs_to_bridge_error)
+        crate::fs::exofs::storage::virtio_adapter::flush_global_disk()
+    };
+    saved.map_err(exofs_to_bridge_error)?;
+    mapped.map(|()| 0)
 }
 
 /// `statx(dirfd, path, flags, mask, statxbuf)`.

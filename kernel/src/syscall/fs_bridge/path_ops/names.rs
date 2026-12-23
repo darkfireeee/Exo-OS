@@ -6,10 +6,14 @@
 //! - removing a name removes the content only if it was the last one.
 
 use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
 use spin::Mutex;
 
 use super::super::*;
-use super::resolution::{blob_id_to_object_id, upsert_parent_entry};
+use super::resolution::{
+    allocate_fresh_file_blob, blob_id_to_object_id, path_entry, split_parent_and_leaf,
+    upsert_parent_entry,
+};
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
@@ -50,6 +54,35 @@ fn forget_content(blob: &BlobId) {
     BLOB_CACHE.invalidate(blob);
     remove_mode(blob);
     remove_times(blob);
+}
+
+/// Blob to change when the file `path` is about to be written.
+///
+/// The pages of a program are read from its file while it runs, so the file of a program
+/// started since the boot never changes: the name gets a new blob, which starts as a copy
+/// or empty, and the next start uses it. With several names this would split the file in
+/// two: it is refused, like a running program on other systems.
+///
+/// `path` is normalized, without symbolic links; the names must be locked.
+pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobId, FsBridgeError> {
+    let (blob, kind) = path_entry(path)?;
+    if !crate::fs::elf_loader_impl::registry::is_elf_blob_registered(&blob) {
+        return Ok(blob);
+    }
+    if blob_names::has_several_names(&blob).map_err(exofs_to_bridge_error)? {
+        return Err(FsBridgeError::TextBusy);
+    }
+    let (parent, leaf) = split_parent_and_leaf(path)?;
+    let content = if keep_content { snapshot_blob(&blob)? } else { Vec::new() };
+    let new = allocate_fresh_file_blob(path)?;
+    BLOB_CACHE.insert_dirty(new, content).map_err(exofs_to_bridge_error)?;
+    if let Some(mode) = stored_mode(&blob) {
+        upsert_mode(new, mode);
+    }
+    note_written_file(path, new);
+    name_new_blob(&parent, &leaf, new, kind)?;
+    name_removed(blob, kind, pid)?;
+    Ok(new)
 }
 
 /// Records that `blob` now has several names.
@@ -114,9 +147,10 @@ pub fn removed_blob_closed(blob: BlobId, is_symlink: bool) {
 pub fn name_removed(blob: BlobId, kind: u8, pid: u32) -> Result<(), FsBridgeError> {
     let is_symlink = kind == PATH_INDEX_KIND_SYMLINK;
     if OBJECT_TABLE.open_count_for(&blob) != 0 {
-        // If the list is full, the next saves still free the file once it is closed.
-        return mark_deferred_unlink_for_pid(blob, is_symlink, pid)
-            .inspect_err(|_| blob_names::request_removal(blob));
+        // The saves wait until it is closed, even if the system restarts meanwhile or if
+        // the list just below is full.
+        blob_names::request_removal(blob);
+        return mark_deferred_unlink_for_pid(blob, is_symlink, pid);
     }
     drop_unnamed_blob(blob, is_symlink);
     Ok(())
