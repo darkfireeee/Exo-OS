@@ -2,7 +2,7 @@
 
 use alloc::boxed::Box;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rustls::crypto::hmac::{Hmac as RustlsHmac, Key, Tag};
 
 macro_rules! sha2_hmac {
@@ -12,7 +12,7 @@ macro_rules! sha2_hmac {
         impl RustlsHmac for $name {
             fn with_key(&self, key: &[u8]) -> Box<dyn Key> {
                 // HMAC accepts keys of any length (RFC 2104); this cannot fail.
-                let mac = <Hmac<$digest> as Mac>::new_from_slice(key)
+                let mac = <Hmac<$digest> as KeyInit>::new_from_slice(key)
                     .expect("HMAC accepts any key length");
                 Box::new($key(mac))
             }
