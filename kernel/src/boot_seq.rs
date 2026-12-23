@@ -20,14 +20,6 @@ use crate::arch::x86_64::{disable_interrupts, halt_cpu, read_rip};
 /// # Safety
 /// Must be called exactly once, from the BSP, after `arch_boot_init`.
 pub unsafe fn kernel_init(cpu_count: usize) {
-    struct IrqStateGuard(u64);
-
-    impl Drop for IrqStateGuard {
-        fn drop(&mut self) {
-            crate::arch::x86_64::irq_restore(self.0);
-        }
-    }
-
     // ── Phase 2a: EmergencyPool — ABSOLUTELY FIRST (RULE EMERGENCY-01) ─────────
     crate::memory::physical::frame::emergency_pool::init();
     debug_e9_byte(b'2');
@@ -94,7 +86,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("SCHEDULER");
 
     // ── Phase 4: Process ────────────────────────────────────────────────────
-    let process_irq_guard = IrqStateGuard(crate::arch::x86_64::irq_save());
+    let process_irq_guard = crate::arch::x86_64::irqs_off();
     debug_e9_byte(b'a');
     crate::process::init(&crate::process::ProcessInitParams::default());
     drop(process_irq_guard);

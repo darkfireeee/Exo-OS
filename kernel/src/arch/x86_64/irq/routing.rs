@@ -114,8 +114,8 @@ fn sys_irq_register_common(
         return Err(IrqError::OwnerPidDead);
     }
 
-    // MANDATORY: irq_save() BEFORE write() (see DRV-45 v8)
-    let _irq_guard = crate::arch::x86_64::irq_save();
+    // MANDATORY: interrupts off BEFORE write() (see DRV-45 v8)
+    let _irq_guard = crate::arch::x86_64::irqs_off();
     let mut table = IRQ_TABLE.write();
 
     let is_new = table.get(irq_vector).is_none();
@@ -364,12 +364,26 @@ pub fn ack_irq_canonical(
     Ok(())
 }
 
+/// A level line stays active until a driver silences the device. Without a driver it must
+/// stay masked: unmasked, it fires again at once, for ever, and the CPU does nothing else.
+/// `sys_irq_register_common` unmasks it for the next driver.
+fn set_level_line_masked(route: &IrqRoute, masked: bool) {
+    route.masked.store(masked, Ordering::Release);
+    if let Some(gsi) = route.gsi {
+        if masked {
+            io_apic::mask_irq(gsi);
+        } else {
+            io_apic::unmask_irq(gsi);
+        }
+    }
+}
+
 pub fn revoke_all_irq(owner_pid: IrqOwnerPid) -> Result<(), IrqError> {
     if !owner_pid.is_valid() {
         return Ok(());
     }
 
-    let _irq_guard = crate::arch::x86_64::irq_save();
+    let _irq_guard = crate::arch::x86_64::irqs_off();
     let mut table = IRQ_TABLE.write();
 
     for (_, route_opt) in table.iter_mut() {
@@ -378,19 +392,19 @@ pub fn revoke_all_irq(owner_pid: IrqOwnerPid) -> Result<(), IrqError> {
             let before_len = handlers.len();
             handlers.retain(|h| h.owner_pid != owner_pid);
             let after_len = handlers.len();
+            if after_len == before_len {
+                continue;
+            }
 
-            if after_len == 0 && before_len > 0 {
-                route.pending_acks.store(0, Ordering::Release);
-                route.handled_count.store(0, Ordering::Release);
-                route.masked_since.store(0, Ordering::Release);
-                route.soft_alarmed.store(false, Ordering::Release);
+            // The acknowledgements still expected may be those of the dead driver: start again.
+            // If the line is still active, the drivers that share it are notified again.
+            route.pending_acks.store(0, Ordering::Release);
+            route.handled_count.store(0, Ordering::Release);
+            route.masked_since.store(0, Ordering::Release);
+            route.soft_alarmed.store(false, Ordering::Release);
 
-                if route.source_kind == IrqSourceKind::IoApicLevel {
-                    route.masked.store(false, Ordering::Release);
-                    if let Some(gsi) = route.gsi {
-                        io_apic::unmask_irq(gsi);
-                    }
-                }
+            if route.source_kind == IrqSourceKind::IoApicLevel {
+                set_level_line_masked(route, after_len == 0);
             }
 
             route.dispatch_generation.fetch_add(1, Ordering::Release);
@@ -492,12 +506,7 @@ pub fn dispatch_irq(vector: u8, _error_code: Option<u64>) {
         route.soft_alarmed.store(false, Ordering::Release);
         device_server_ipc::notify_unhandled_irq(irq_vector.as_u8());
 
-        if route.source_kind == IrqSourceKind::IoApicLevel {
-            route.masked.store(false, Ordering::Release);
-            if let Some(gsi) = route.gsi {
-                io_apic::unmask_irq(gsi);
-            }
-        }
+        // A level line was masked above, and stays so until a driver registers.
         return;
     }
 
@@ -585,4 +594,62 @@ fn clock_ms() -> u64 {
 
 pub fn revoke_all_irq_for_pid(target_pid: u32) {
     let _ = revoke_all_irq(IrqOwnerPid(target_pid));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GSI: u32 = 11;
+
+    /// Vector with a level line and one handler per PID, as if a wave was not acknowledged yet.
+    fn level_line(vector: u8, pids: &[u32]) {
+        let mut table = IRQ_TABLE.write();
+        let route = IrqRoute::new(IrqVector(vector), IrqSourceKind::IoApicLevel, Some(GSI), None);
+        for &pid in pids {
+            route.handlers.write().push(IrqHandler {
+                reg_id: pid as u64,
+                generation: 0,
+                owner_pid: IrqOwnerPid(pid),
+                endpoint: IpcEndpoint { pid, chan_idx: 0, generation: 0, _pad: 0 },
+            });
+        }
+        route.masked.store(true, Ordering::Release);
+        route.pending_acks.store(pids.len() as u32, Ordering::Release);
+        *table.get_mut(IrqVector(vector)) = Some(route);
+    }
+
+    fn state(vector: u8) -> (bool, u32, u64) {
+        let table = IRQ_TABLE.read();
+        let route = table.get(IrqVector(vector)).as_ref().expect("route");
+        (
+            route.masked.load(Ordering::Acquire),
+            route.pending_acks.load(Ordering::Acquire),
+            route.dispatch_generation.load(Ordering::Acquire),
+        )
+    }
+
+    /// The death of a network driver unmasked its line: an endless interrupt storm.
+    #[test]
+    fn line_without_driver_stays_masked() {
+        level_line(0x60, &[901]);
+        revoke_all_irq(IrqOwnerPid(901)).expect("revoke");
+        assert_eq!(state(0x60), (true, 0, 1));
+    }
+
+    /// The acknowledgement of the dead driver would never come.
+    #[test]
+    fn shared_line_goes_on_for_the_other_driver() {
+        level_line(0x61, &[902, 903]);
+        revoke_all_irq(IrqOwnerPid(902)).expect("revoke");
+        assert_eq!(state(0x61), (false, 0, 1));
+    }
+
+    /// A process that has no interrupt does not disturb those of the others.
+    #[test]
+    fn unrelated_exit_changes_nothing() {
+        level_line(0x62, &[904]);
+        revoke_all_irq(IrqOwnerPid(905)).expect("revoke");
+        assert_eq!(state(0x62), (true, 1, 0));
+    }
 }

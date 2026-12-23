@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use spin::RwLock;
 
 use crate::arch::x86_64::boot::memory_map::{MemoryRegionType, MEMORY_MAP, MEMORY_REGION_COUNT};
-use crate::arch::x86_64::irq_save;
+use crate::arch::x86_64::irqs_off;
 use crate::memory::core::types::PhysAddr;
 use crate::process::core::pid::Pid;
 use crate::process::PROCESS_REGISTRY;
@@ -136,7 +136,7 @@ pub fn sys_pci_claim(
     }
 
     // CORR-32: Lock BEFORE any region checks
-    let _irq = irq_save(); // Avoid deadlock if called in interrupt/softirq context
+    let _irq = irqs_off(); // Avoid deadlock if called in interrupt/softirq context
     let mut claims = DEVICE_CLAIMS.write();
 
     // All checks UNDER the lock
@@ -185,7 +185,7 @@ pub fn claim_trusted_mmio_for_pid(
     }
 
     let d_pid = Pid(driver_pid);
-    let _irq = irq_save();
+    let _irq = irqs_off();
     let mut claims = DEVICE_CLAIMS.write();
 
     if claims.iter().any(|claim| {
@@ -213,7 +213,7 @@ pub fn claim_trusted_mmio_for_pid(
 }
 
 pub fn revoke_claims_for_pid(pid: u32) {
-    let _irq = irq_save();
+    let _irq = irqs_off();
     let mut claims = DEVICE_CLAIMS.write();
     claims.retain(|c| c.owner_pid.0 != pid);
 }

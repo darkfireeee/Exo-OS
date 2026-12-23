@@ -6,7 +6,7 @@ use core::hint::spin_loop;
 
 use spin::Mutex;
 
-use crate::arch::x86_64::{inl, irq_save, outl};
+use crate::arch::x86_64::{inl, irqs_off, outl};
 use crate::memory::core::PhysAddr;
 use crate::scheduler::timer::clock::monotonic_ns;
 
@@ -118,7 +118,7 @@ fn cfg_address(bdf: PciBdf, offset: u16) -> u32 {
 }
 
 fn pci_cfg_read32(bdf: PciBdf, offset: u16) -> u32 {
-    let _irq = irq_save();
+    let _irq = irqs_off();
     let _lock = PCI_CFG_LOCK.lock();
 
     unsafe {
@@ -128,7 +128,7 @@ fn pci_cfg_read32(bdf: PciBdf, offset: u16) -> u32 {
 }
 
 fn pci_cfg_write32(bdf: PciBdf, offset: u16, value: u32) {
-    let _irq = irq_save();
+    let _irq = irqs_off();
     let _lock = PCI_CFG_LOCK.lock();
 
     unsafe {
