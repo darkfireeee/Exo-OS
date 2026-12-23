@@ -1,0 +1,24 @@
+[package]
+name = "exo-netpolicy"
+version = "0.2.0"
+edition = "2021"
+license.workspace = true
+publish = false
+description = "Exo-OS network policy core (network/TLS plan phase 4): signed Pacts, name rules, DNS codec, admission table"
+
+[lib]
+name = "exo_netpolicy"
+path = "src/lib.rs"
+
+[features]
+default = ["alloc"]
+# Policy file (`pacts`): needs a global allocator. The Engine uses only the
+# allocation-free admission table and builds with `default-features = false`.
+alloc = ["dep:exo-verity"]
+
+[dependencies]
+exo-wire = { path = "../exo-wire" }
+exo-verity = { path = "../exo-verity", optional = true }
+
+[dev-dependencies]
+exo-verity = { path = "../exo-verity", features = ["std"] }

@@ -639,6 +639,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-netpolicy"
+version = "0.2.0"
+dependencies = [
+ "exo-verity",
+ "exo-wire",
+]
+
+[[package]]
 name = "exo-observability"
 version = "0.2.0"
 dependencies = [
