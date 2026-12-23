@@ -181,6 +181,18 @@ pub fn register_elf_blob(blob_id: BlobId) -> Option<u64> {
     ELF_BLOB_REGISTRY.lock().intern(blob_id)
 }
 
+/// True if this program was started since the boot. Its pages are read from the disk
+/// on demand, so its blocks must stay in place even once the file is removed.
+pub fn is_elf_blob_registered(blob_id: &BlobId) -> bool {
+    let registry = ELF_BLOB_REGISTRY.lock();
+    registry.ids[..registry.count].contains(blob_id)
+}
+
+#[cfg(test)]
+pub fn forget_elf_blobs() {
+    ELF_BLOB_REGISTRY.lock().count = 0;
+}
+
 pub fn lookup_elf_blob(file_id: u64) -> Option<BlobId> {
     ELF_BLOB_REGISTRY.lock().get(file_id)
 }

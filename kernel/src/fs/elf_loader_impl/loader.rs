@@ -14,14 +14,14 @@ use crate::memory::virt::UserAddressSpace;
 use crate::memory::{Frame, PAGE_SIZE};
 use crate::process::lifecycle::exec::{ElfLoadError, ElfLoadResult, ElfLoader};
 
-use super::cache::{load_blob_cached, read_blob_from_cache, resolve_blob_id};
+use super::cache::{load_blob_cached, read_blob_from_cache, start_program};
 use super::image::{install_anon_rw_vma, install_elf_image, install_stack_vma};
 use super::parser::{
     compute_et_dyn_span, elf_type, read_interpreter_path, validate_elf_header,
     validate_user_segment_range, ET_DYN, USER_ELF_BASE_MAX,
 };
 use super::registry::{
-    clear_elf_segments, lookup_elf_blob, lookup_elf_segments, register_elf_blob, ElfWalkAllocator,
+    clear_elf_segments, lookup_elf_blob, lookup_elf_segments, ElfWalkAllocator,
 };
 use super::stack::{
     build_initial_process_stack_with_auxv, generate_random_16, map_anon_pages, map_stack_pages,
@@ -85,9 +85,8 @@ impl ElfLoader for ExoFsElfLoader {
         _cr3_in: u64,
     ) -> Result<ElfLoadResult, ElfLoadError> {
         trace_path(b"elf: load ", path);
-        let blob_id = resolve_blob_id(path.as_bytes())?;
+        let (blob_id, file_id) = start_program(path.as_bytes())?;
         trace_blob(b"elf: resolved ", &blob_id);
-        let file_id = register_elf_blob(blob_id).ok_or(ElfLoadError::OutOfMemory)?;
         clear_elf_segments(file_id);
 
         let elf_data = read_blob_from_cache(&blob_id)?;
@@ -143,14 +142,13 @@ impl ElfLoader for ExoFsElfLoader {
         let mut interp_image = None;
 
         if let Some(_interp) = interp_path {
-            let interp_blob = resolve_blob_id(_interp.as_bytes()).map_err(|err| {
+            let (interp_blob, interp_file_id) = start_program(_interp.as_bytes()).map_err(|err| {
                 if err == ElfLoadError::NotFound {
                     ElfLoadError::InterpreterNotFound
                 } else {
                     err
                 }
             })?;
-            let interp_file_id = register_elf_blob(interp_blob).ok_or(ElfLoadError::OutOfMemory)?;
             clear_elf_segments(interp_file_id);
             let interp_data = read_blob_from_cache(&interp_blob)?;
             validate_elf_header(&interp_data)?;

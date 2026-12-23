@@ -1,10 +1,8 @@
-use alloc::vec::Vec;
 
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::posix_bridge::inode_emulation::{inode_flags, InodeEntry, ObjectIno};
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::syscall::blob_load;
 use crate::fs::exofs::syscall::object_write::{persist_cached_blob_if_disk, reject_if_immutable};
 
 use super::*;
@@ -19,21 +17,14 @@ pub fn blob_id_for_object(object_id: u64) -> BlobId {
 
 pub fn ensure_inode_blob_cached(entry: &InodeEntry) -> ExofsResult<BlobId> {
     let blob_id = blob_id_for_object(entry.object_id);
-    if BLOB_CACHE.contains(&blob_id) {
-        return Ok(blob_id);
-    }
-    if let Some(data) = object_store::load_blob_data_if_available(&blob_id)? {
-        BLOB_CACHE.insert(blob_id, data)?;
-    } else {
-        BLOB_CACHE.insert(blob_id, Vec::new())?;
-    }
+    blob_load::load_or_create(blob_id)?;
     Ok(blob_id)
 }
 
 pub fn resize_inode_data(entry: &InodeEntry, new_len: usize) -> ExofsResult<()> {
     let blob_id = ensure_inode_blob_cached(entry)?;
     reject_if_immutable(blob_id)?;
-    BLOB_CACHE.resize(blob_id, new_len)?;
+    blob_load::resize(blob_id, new_len)?;
     persist_cached_blob_if_disk(blob_id)?;
     Ok(())
 }

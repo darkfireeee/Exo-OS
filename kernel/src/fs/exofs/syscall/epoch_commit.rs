@@ -4,13 +4,18 @@
 //! invalidates stale cache entries.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
+use super::blob_names;
+use super::object_store::{self, BlobWrite, PublishOutcome, WriteTickets};
+use super::task_lock::{wait_for_other_task, TaskLock};
 use super::validation::{
     copy_kernel_bytes_to_struct, copy_struct_from_user, exofs_err_to_errno, kernel_struct_to_bytes,
     write_user_struct, CapabilityType, EFAULT,
 };
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
-use crate::fs::exofs::core::{DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult};
+use crate::fs::exofs::core::{
+    DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, EPOCH_MAX_OBJECTS,
+};
 use crate::fs::exofs::crypto::key_storage;
 use crate::fs::exofs::epoch::epoch_commit as durable_epoch_commit;
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
@@ -18,9 +23,10 @@ use crate::fs::exofs::epoch::epoch_root::{EpochRootEntry, EpochRootInMemory};
 use crate::fs::exofs::epoch::epoch_root_chain::{
     rebuild_chain_offsets, serialize_epoch_root_chain, EPOCH_ROOT_PAGE_SIZE,
 };
+use crate::fs::exofs::path::path_index::is_directory_list;
 use crate::fs::exofs::storage::{layout, superblock, superblock_backup, virtio_adapter};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -37,11 +43,9 @@ pub const EPOCH_JOURNAL_KEY: &[u8] = b"EPOCH_JOURNAL";
 // ─────────────────────────────────────────────────────────────────────────────
 
 static CURRENT_EPOCH: AtomicU64 = AtomicU64::new(1);
-static COMMIT_STATE: AtomicU32 = AtomicU32::new(0); // 0=idle 1=in_progress
+/// Right to commit, held by one task at a time.
+static COMMIT_LOCK: TaskLock = TaskLock::new();
 static LAST_COMMITTED_SLOT: AtomicU64 = AtomicU64::new(0);
-
-const STATE_IDLE: u32 = 0;
-const STATE_IN_PROGRESS: u32 = 1;
 
 /// Returns the current epoch.
 pub fn current_epoch() -> u64 {
@@ -61,7 +65,7 @@ pub fn set_last_committed_slot(offset: u64) {
 
 /// Returns true if a commit is in progress.
 pub fn commit_in_progress() -> bool {
-    COMMIT_STATE.load(Ordering::Relaxed) == STATE_IN_PROGRESS
+    COMMIT_LOCK.is_locked()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -268,60 +272,206 @@ fn save_journal(epoch_id: u64, entries: &[EpochJournalEntry], flags: u8) -> Exof
 // Commit logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Collects all blobs belonging to epoch `epoch_id`.
-/// OOM-02 / RECUR-01.
-fn collect_epoch_blobs(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
-    let all = BLOB_CACHE.dirty_ids();
-    let mut out: Vec<EpochJournalEntry> = Vec::new();
-    out.try_reserve(all.len().min(EPOCH_MAX_ENTRIES))
-        .map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < all.len() && out.len() < EPOCH_MAX_ENTRIES {
-        let fd_epoch = super::object_fd::OBJECT_TABLE
-            .entry_for_blob(&all[i])
-            .map(|entry| entry.epoch_id)
-            .unwrap_or(epoch_id);
-        if fd_epoch == 0 || fd_epoch == epoch_id {
-            let sz = BLOB_CACHE.get(&all[i]).map(|d| d.len() as u64).unwrap_or(0);
-            let mut entry = EpochJournalEntry::default();
-            let bid = all[i].as_bytes();
-            let mut j = 0usize;
-            while j < 32 {
-                entry.blob_id[j] = bid[j];
-                j = j.wrapping_add(1);
-            }
-            entry.size = sz;
-            out.push(entry);
-        }
-        i = i.wrapping_add(1);
-    }
-    Ok(out)
+/// Everything one commit saves, frozen at one instant.
+struct SaveSet {
+    /// Blobs without a name any more, to remove from the disk.
+    removals: Vec<BlobId>,
+    /// Changed blobs, and their registrations in the same order.
+    blobs: Vec<BlobSnapshot>,
+    tickets: WriteTickets,
 }
 
-/// Invalidates blobs marked dirty after commit.
-fn flush_dirty_blobs(entries: &[EpochJournalEntry]) -> ExofsResult<()> {
-    let mut wrote_any = false;
-    let mut i = 0usize;
-    while i < entries.len() {
-        let bid = BlobId(entries[i].blob_id);
-        if let Some(data) = BLOB_CACHE.get(&bid) {
-            if super::object_store::persist_blob_data_if_disk_options(
-                bid,
-                data.as_ref(),
-                false,
-                false,
-            )? {
-                let _ = BLOB_CACHE.mark_clean(&bid);
-                wrote_any = true;
+impl SaveSet {
+    fn collect() -> ExofsResult<Self> {
+        // Taken before the content is frozen: the directory that lost the name was
+        // changed first, so it is part of what is frozen just below.
+        let mut requested = blob_names::take_requested_removals();
+        blob_names::remember_waiting(&mut requested);
+        let frozen = BLOB_CACHE.snapshot_dirty(WriteTickets::register);
+        let (blobs, tickets) = match frozen {
+            Ok(frozen) => frozen,
+            Err(e) => {
+                requested.into_iter().for_each(blob_names::request_removal);
+                return Err(e);
+            }
+        };
+        let removals = select_removals(requested, &blobs);
+        Ok(Self {
+            removals,
+            blobs,
+            tickets,
+        })
+    }
+
+    fn write(&self, index: usize) -> BlobWrite<'_> {
+        let blob = &self.blobs[index];
+        BlobWrite {
+            write_id: self.tickets.id(index),
+            blob_id: blob.id(),
+            version: blob.version(),
+            data: blob,
+        }
+    }
+
+    /// True for the list of names of a directory.
+    fn is_list(&self, index: usize) -> bool {
+        let mut prefix = [0u8; 6];
+        self.blobs[index].read_into(0, &mut prefix);
+        is_directory_list(&prefix)
+    }
+
+    /// Saves these blobs and removes `removals`, in one step.
+    fn save_group(&self, group: &[usize], removals: &[BlobId]) -> ExofsResult<()> {
+        let files = group.iter().any(|&i| !self.is_list(i));
+        let mut writes = with_room(group.len())?;
+        writes.extend(group.iter().map(|&i| self.write(i)));
+        let outcomes = object_store::save_blobs(&writes, removals, files, true)?;
+        for (write, outcome) in writes.iter().zip(outcomes) {
+            // What changed since it was frozen keeps waiting for the next commit.
+            if outcome == PublishOutcome::Published {
+                BLOB_CACHE.mark_clean_if(&write.blob_id, write.version);
             }
         }
-        super::object_store::maybe_yield_io();
-        i = i.wrapping_add(1);
+        Ok(())
     }
-    if wrote_any {
-        let _ = super::object_store::persist_catalog_to_global_disk_with_sync(false)?;
+
+    /// Saves everything in one step or, when the disk is too full for that, as much
+    /// as possible. `NoSpace` tells that something could not be saved.
+    fn save(&self) -> ExofsResult<()> {
+        if self.blobs.is_empty() && self.removals.is_empty() {
+            return Ok(());
+        }
+        let mut all = with_room(self.blobs.len())?;
+        all.extend(0..self.blobs.len());
+        let result = match self.save_group(&all, &self.removals) {
+            Err(ExofsError::NoSpace) => self.save_what_fits(),
+            result => result,
+        };
+        if result.is_err() {
+            // Asked again: a blob already removed is skipped by the next commit.
+            self.removals.iter().copied().for_each(blob_names::request_removal);
+        }
+        result
     }
-    Ok(())
+
+    /// Disk too full to hold the old and the new version of everything.
+    ///
+    /// The names come first, with the removals, because they free space and because a
+    /// file without a name would be lost for good. A new file is listed empty until its
+    /// content is saved. Then each file is saved on its own if it fits; otherwise its
+    /// previous version stays intact.
+    fn save_what_fits(&self) -> ExofsResult<()> {
+        const EMPTY: &[u8] = &[];
+        let mut files = with_room(self.blobs.len())?;
+        let mut names = with_room(self.blobs.len())?;
+        for (index, blob) in self.blobs.iter().enumerate() {
+            if self.is_list(index) {
+                names.push(self.write(index));
+                continue;
+            }
+            files.push(index);
+            if object_store::lookup_mapping(&blob.id())?.is_none() {
+                // Version 0: older than any real content.
+                names.push(BlobWrite {
+                    data: &EMPTY,
+                    version: 0,
+                    ..self.write(index)
+                });
+            }
+        }
+        let mut result = object_store::save_blobs(&names, &self.removals, false, true);
+        if matches!(result, Err(ExofsError::NoSpace)) && !self.removals.is_empty() {
+            // Not a single block left for the lists: free the removed files first.
+            let _ = object_store::save_blobs(&[], &self.removals, false, true)?;
+            result = object_store::save_blobs(&names, &[], false, true);
+        }
+        let named = match result {
+            Ok(outcomes) => {
+                for (write, outcome) in names.iter().zip(outcomes) {
+                    if write.version != 0 && outcome == PublishOutcome::Published {
+                        BLOB_CACHE.mark_clean_if(&write.blob_id, write.version);
+                    }
+                }
+                true
+            }
+            Err(ExofsError::NoSpace) => false,
+            Err(e) => return Err(e),
+        };
+        drop(names);
+
+        let mut complete = named;
+        if !named {
+            // Their names could not be saved: new files would never be found again.
+            files.retain(|&i| {
+                matches!(object_store::lookup_mapping(&self.blobs[i].id()), Ok(Some(_)))
+            });
+        }
+        // Halves a group until each part fits, or until a single file does not.
+        let mut start = 0usize;
+        let mut len = files.len();
+        while start < files.len() {
+            len = len.min(files.len() - start);
+            match self.save_group(&files[start..start + len], &[]) {
+                Ok(()) => {
+                    start += len;
+                    len = len.saturating_mul(2);
+                }
+                Err(ExofsError::NoSpace) if len > 1 => len /= 2,
+                Err(ExofsError::NoSpace) => {
+                    complete = false;
+                    start += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if complete {
+            Ok(())
+        } else {
+            Err(ExofsError::NoSpace)
+        }
+    }
+}
+
+/// Empty list with room for `len` elements (OOM-02).
+fn with_room<T>(len: usize) -> ExofsResult<Vec<T>> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(len)
+        .map_err(|_| ExofsError::NoMemory)?;
+    Ok(list)
+}
+
+/// Keeps the requested removals that are safe now, and asks again for the others.
+fn select_removals(mut candidates: Vec<BlobId>, blobs: &[BlobSnapshot]) -> Vec<BlobId> {
+    let frozen = |id: &BlobId| blobs.binary_search_by_key(id, |b| b.id()).ok().map(|i| &blobs[i]);
+    candidates.retain(|blob| {
+        let saving = frozen(blob).is_some();
+        // Never saved, or already removed: there is nothing to free.
+        if !saving && !matches!(object_store::lookup_mapping(blob), Ok(Some(_))) {
+            return false;
+        }
+        let wait = saving || blob_names::is_in_use(blob);
+        if wait {
+            blob_names::request_removal(*blob);
+        }
+        !wait
+    });
+    if candidates.is_empty() {
+        return candidates;
+    }
+    // Names as they will be on disk after this commit: the lists being saved, and for
+    // the others what is on disk already.
+    let nameless = blob_names::without_name(&candidates, |id| match frozen(id) {
+        Some(blob) => blob.to_vec().map(Some),
+        None => object_store::load_blob_data_if_available(id),
+    });
+    match nameless {
+        Ok(nameless) => nameless,
+        Err(_) => {
+            // A directory cannot be read: a name may be hiding there. Keep everything.
+            candidates.into_iter().for_each(blob_names::request_removal);
+            Vec::new()
+        }
+    }
 }
 
 fn flatten_root_pages(pages: &[Vec<u8>]) -> ExofsResult<Vec<u8>> {
@@ -365,42 +515,30 @@ fn build_epoch_root(
     Ok(root)
 }
 
+/// Writes the epoch root. Its pages hold their own disk offsets, so they are built once
+/// the blocks are known, and written only once.
 fn save_epoch_root_blob(epoch_id: u64, root: &EpochRootInMemory) -> ExofsResult<BlobId> {
     let root_blob = epoch_root_blob_id(epoch_id);
     let mut pages = serialize_epoch_root_chain(root)?;
-    let first_flat = flatten_root_pages(&pages)?;
-    BLOB_CACHE
-        .insert(root_blob, first_flat.to_vec())
-        .map_err(|_| ExofsError::NoSpace)?;
-    let _ = super::object_store::persist_blob_data_if_disk_options(
-        root_blob,
-        &first_flat,
-        false,
-        true,
-    )?;
-
-    if let Some(base) = super::object_store::mapping_disk_offset(&root_blob)? {
+    let size = pages.len().saturating_mul(EPOCH_ROOT_PAGE_SIZE);
+    let flat = object_store::persist_positioned_blob(root_blob, size, true, |base| {
         let mut offsets = Vec::new();
         offsets
             .try_reserve(pages.len())
             .map_err(|_| ExofsError::NoMemory)?;
-        let mut i = 0usize;
-        while i < pages.len() {
+        for i in 0..pages.len() as u64 {
             offsets.push(DiskOffset(
                 base.0
-                    .checked_add((i as u64).saturating_mul(EPOCH_ROOT_PAGE_SIZE as u64))
+                    .checked_add(i.saturating_mul(EPOCH_ROOT_PAGE_SIZE as u64))
                     .ok_or(ExofsError::OffsetOverflow)?,
             ));
-            i = i.wrapping_add(1);
         }
         rebuild_chain_offsets(&mut pages, &offsets)?;
-        let flat = flatten_root_pages(&pages)?;
-        BLOB_CACHE
-            .insert(root_blob, flat.to_vec())
-            .map_err(|_| ExofsError::NoSpace)?;
-        let _ = super::object_store::persist_blob_data_if_disk(root_blob, &flat, true)?;
-        let _ = BLOB_CACHE.mark_clean(&root_blob);
-    }
+        flatten_root_pages(&pages)
+    })?;
+    BLOB_CACHE
+        .insert(root_blob, flat)
+        .map_err(|_| ExofsError::NoSpace)?;
     Ok(root_blob)
 }
 
@@ -665,104 +803,85 @@ fn commit_durable_epoch_if_disk(
 }
 
 /// Executes the commit of an epoch.
-fn do_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult> {
+pub(crate) fn do_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult> {
     if args.flags & !epoch_flags::VALID_MASK != 0 {
         return Err(ExofsError::InvalidArgument);
     }
+    let _guard = COMMIT_LOCK.try_lock().ok_or(ExofsError::CommitInProgress)?;
     let cur = current_epoch();
-    if args.epoch_id != 0 && args.epoch_id != cur {
-        if args.flags & epoch_flags::FORCE == 0 {
-            return Err(ExofsError::NoValidEpoch);
-        }
+    if args.epoch_id != 0 && args.epoch_id != cur && args.flags & epoch_flags::FORCE == 0 {
+        return Err(ExofsError::NoValidEpoch);
     }
-    if COMMIT_STATE
-        .compare_exchange(
-            STATE_IDLE,
-            STATE_IN_PROGRESS,
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        )
-        .is_err()
-    {
-        return Err(ExofsError::CommitInProgress);
-    }
-    let epoch_to_commit = if args.epoch_id != 0 {
+    let sealed_epoch = if args.epoch_id != 0 {
         args.epoch_id
     } else {
         cur
     };
-    let entries = match collect_epoch_blobs(epoch_to_commit) {
-        Ok(v) => v,
-        Err(e) => {
-            COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
-            return Err(e);
+    let set = SaveSet::collect()?;
+    let entries = journal_entries(&set.blobs)?;
+    if args.flags & epoch_flags::VERIFY_CHECKSUM != 0
+        && args.checksum != 0
+        && compute_checksum(&entries, sealed_epoch) != args.checksum
+    {
+        set.removals.iter().copied().for_each(blob_names::request_removal);
+        return Err(ExofsError::ChecksumMismatch);
+    }
+    if virtio_adapter::has_global_disk() {
+        set.save()?;
+    }
+    drop(set);
+    key_storage::persist_global_if_master_present()?;
+
+    // The content is safe at this point. An epoch describes a limited number of
+    // objects: a larger commit takes several consecutive epochs.
+    let no_advance = args.flags & epoch_flags::NO_ADVANCE != 0;
+    let mut epoch = sealed_epoch;
+    let mut rest = entries.as_slice();
+    loop {
+        let limit = if no_advance { rest.len() } else { EPOCH_MAX_OBJECTS };
+        let (part, next) = rest.split_at(rest.len().min(limit));
+        save_journal(epoch, part, args.flags as u8)?;
+        if no_advance {
+            break;
         }
-    };
-    let actual_cs = compute_checksum(&entries, epoch_to_commit);
-    if args.flags & epoch_flags::VERIFY_CHECKSUM != 0 && args.checksum != 0 {
-        if actual_cs != args.checksum {
-            COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
-            return Err(ExofsError::ChecksumMismatch);
-        }
-    }
-    if let Err(e) = flush_dirty_blobs(&entries) {
-        COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
-        return Err(e);
-    }
-    if let Err(e) = key_storage::persist_global_if_master_present() {
-        COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
-        return Err(e);
-    }
-    if let Err(e) = save_journal(epoch_to_commit, &entries, args.flags as u8) {
-        COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
-        return Err(e);
-    }
-    let durable_new_epoch =
-        match commit_durable_epoch_if_disk(epoch_to_commit, &entries, args.flags) {
-            Ok(epoch) => epoch,
-            Err(e) => {
-                COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
-                return Err(e);
+        epoch = match commit_durable_epoch_if_disk(epoch, part, args.flags)? {
+            Some(durable) => durable,
+            None => {
+                let next_epoch = epoch.wrapping_add(1);
+                set_current_epoch(next_epoch);
+                next_epoch
             }
         };
-    let mut bytes_sealed = 0u64;
-    let mut i = 0usize;
-    while i < entries.len() {
-        bytes_sealed = bytes_sealed.saturating_add(entries[i].size);
-        i = i.wrapping_add(1);
+        rest = next;
+        if rest.is_empty() {
+            break;
+        }
     }
-    let new_epoch = if let Some(epoch) = durable_new_epoch {
-        epoch
-    } else if args.flags & epoch_flags::NO_ADVANCE != 0 {
-        epoch_to_commit
-    } else {
-        epoch_to_commit.wrapping_add(1)
-    };
-    if args.flags & epoch_flags::NO_ADVANCE == 0 && durable_new_epoch.is_none() {
-        set_current_epoch(new_epoch);
-    }
-    COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
     Ok(EpochCommitResult {
-        new_epoch,
-        sealed_epoch: epoch_to_commit,
+        new_epoch: epoch,
+        sealed_epoch,
         blobs_sealed: entries.len() as u64,
-        bytes_sealed,
+        bytes_sealed: entries.iter().fold(0u64, |sum, e| sum.saturating_add(e.size)),
         flags: args.flags,
         _pad: 0,
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal API — used by exofs_shutdown() (no userspace validation)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Synchronous commit of the current epoch from the kernel (shutdown path).
-///
-/// Skips copy_from_user / write_user_buf — called directly from
-/// `exofs_shutdown()` without a syscall frame.
-pub fn do_shutdown_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult> {
-    do_commit(args)
+/// Journal entries describing what a commit saves.
+fn journal_entries(blobs: &[BlobSnapshot]) -> ExofsResult<Vec<EpochJournalEntry>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(blobs.len())
+        .map_err(|_| ExofsError::NoMemory)?;
+    out.extend(blobs.iter().map(|blob| EpochJournalEntry {
+        blob_id: blob.id().0,
+        size: blob.len() as u64,
+    }));
+    Ok(out)
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Internal API — writeback, sync, fsync, shutdown (no userspace validation)
+// ─────────────────────────────────────────────────────────────────────────────
 
 /// Kernel-internal commit of the current epoch (writeback/fsync/sync hot path).
 ///
@@ -773,8 +892,9 @@ pub fn do_shutdown_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResu
 /// blobs -> journal -> EpochRoot -> EpochRecord + 3 NVMe barriers) via the
 /// same `do_commit` as shutdown, on the hot path.
 ///
-/// `CommitInProgress` is returned if a concurrent commit is already running:
-/// the caller (periodic writeback / sync) can ignore it, the work will be done.
+/// `CommitInProgress` is returned if a concurrent commit is already running. The
+/// periodic writeback can ignore it: what is not saved yet stays marked. A caller that
+/// promises something to the user (`sync`, `fsync`) must use `commit_and_wait`.
 pub fn commit_current_epoch() -> ExofsResult<EpochCommitResult> {
     let args = EpochCommitArgs {
         flags: 0, // normal commit of the current epoch (no FORCE)
@@ -784,6 +904,24 @@ pub fn commit_current_epoch() -> ExofsResult<EpochCommitResult> {
         hints: 0,
     };
     do_commit(&args)
+}
+
+/// Longest wait for a commit already running (a full cache on a slow disk).
+const COMMIT_WAIT_NS: u64 = 60_000_000_000;
+
+/// Saves everything changed before the call; success means it is on the disk.
+///
+/// If a commit is already running, waits for it, then commits what it did not include.
+pub fn commit_and_wait() -> ExofsResult<EpochCommitResult> {
+    let mut waited = 0u64;
+    loop {
+        match commit_current_epoch() {
+            Err(ExofsError::CommitInProgress) if waited < COMMIT_WAIT_NS => {
+                waited = waited.saturating_add(wait_for_other_task());
+            }
+            result => return result,
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -860,7 +998,6 @@ pub fn force_advance_epoch() -> u64 {
 /// Resets the epoch to 1 (useful in tests).
 pub fn reset_epoch_counter() {
     CURRENT_EPOCH.store(1, Ordering::Release);
-    COMMIT_STATE.store(STATE_IDLE, Ordering::Release);
     LAST_COMMITTED_SLOT.store(0, Ordering::Release);
 }
 
