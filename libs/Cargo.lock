@@ -716,6 +716,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-tls-client"
+version = "0.2.0"
+dependencies = [
+ "exo-syscall",
+ "exo-tls-provider",
+ "rcgen",
+ "rustls",
+]
+
+[[package]]
 name = "exo-tls-provider"
 version = "0.2.0"
 dependencies = [

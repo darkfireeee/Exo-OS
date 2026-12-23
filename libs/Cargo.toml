@@ -25,6 +25,7 @@ members = [
     "exo-syscall",
     "exo-tls",
     "exo-tls-provider",
+    "exo-tls-client",
     "exo-rt",
     "exo-libc",
     "generic-rt",

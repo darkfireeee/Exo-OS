@@ -28,6 +28,8 @@ else
 KERNEL_PROFILE_FEATURES ?=
 endif
 KERNEL_EXTRA_FEATURES ?=
+# PEM bundle of TLS trust anchors staged as /etc/exo-tls/roots.pem (empty: none).
+EXO_TLS_ROOTS ?=
 KERNEL_ALL_FEATURES = $(strip $(KERNEL_PROFILE_FEATURES) $(KERNEL_EXTRA_FEATURES))
 ifneq ($(KERNEL_ALL_FEATURES),)
 KERNEL_FEATURE_FLAGS = --features "$(KERNEL_ALL_FEATURES)"
@@ -272,6 +274,10 @@ build-rootfs-binaries:
 	fi
 	@rm -rf "$(ROOTFS_STAGING_DIR)" 2>/dev/null || (sleep 1 && rm -rf "$(ROOTFS_STAGING_DIR)") || true
 	@mkdir -p "$(ROOTFS_STAGING_DIR)/sbin" "$(ROOTFS_STAGING_DIR)/bin" "$(ROOTFS_STAGING_DIR)/lib" "$(ROOTFS_STAGING_DIR)/mnt/usb" "$(ROOTFS_STAGING_DIR)/tmp" "$(ROOTFS_STAGING_DIR)/apps" "$(ROOTFS_STAGING_DIR)/run" "$(ROOTFS_STAGING_DIR)/etc/exo-desktop" "$(ROOTFS_STAGING_DIR)/etc/exoshield" "$(ROOTFS_STAGING_DIR)/usr/share/themes/exo-strata" "$(ROOTFS_STAGING_DIR)/usr/share/icons/exo-strata" "$(ROOTFS_STAGING_DIR)/home/user/Desktop" "$(ROOTFS_STAGING_DIR)/home/user/Documents" "$(ROOTFS_STAGING_DIR)/home/user/Notes" "$(ROOTFS_STAGING_DIR)/home/user/Downloads" "$(ROOTFS_STAGING_DIR)/home/user/Pictures" "$(ROOTFS_STAGING_DIR)/home/user/Projects"
+	@# TLS plan phase 2: optional PEM trust-anchor bundle for `tlsget` (phase 3 moves it to crypto_server).
+	@if [ -n "$(EXO_TLS_ROOTS)" ]; then \
+		mkdir -p "$(ROOTFS_STAGING_DIR)/etc/exo-tls" && cp "$(EXO_TLS_ROOTS)" "$(ROOTFS_STAGING_DIR)/etc/exo-tls/roots.pem"; \
+	fi
 	@printf "# Welcome to ExoOS 0.2.0\n\nYour personal workspace /home/user is fully writable.\nYou can create, edit, and save files in Documents, Notes, Desktop, or Projects.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Documents/Welcome.txt"
 	@printf "// ExoOS Notes\nType your text here and press Ctrl+S to save.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Notes/Notes.txt"
 	@printf "[compositor]\nbackend = \"virtio-gpu+vesa-shadow\"\nsocket = \"/run/wayland-0\"\ntheme = \"exo-strata\"\ncursor_size = 64\n" > "$(ROOTFS_STAGING_DIR)/etc/exo-desktop/wayland.conf"
