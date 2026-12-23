@@ -227,13 +227,9 @@ pub fn internet_checksum(bytes: &[u8]) -> u16 {
 pub fn cmd_tcping(rest: &[u8]) {
     let (host, tail) = next_arg(rest);
     if host.is_empty() {
-        write_all(b"tcping: usage: tcping <ipv4> [port]\n");
+        write_all(b"tcping: usage: tcping <ipv4|name> [port]\n");
         return;
     }
-    let Some(addr) = parse_ipv4(host) else {
-        write_all(b"tcping: invalid IPv4 address\n");
-        return;
-    };
     let (port_arg, _) = next_arg(tail);
     let port = if port_arg.is_empty() {
         80
@@ -247,6 +243,9 @@ pub fn cmd_tcping(rest: &[u8]) {
             return;
         }
         parsed as u16
+    };
+    let Some(addr) = resolve_host(b"tcping", host, port) else {
+        return;
     };
 
     let mut fd = -1i64;
@@ -306,3 +305,96 @@ pub fn cmd_tcping(rest: &[u8]) {
     let _ = close_fd(fd);
 }
 
+
+/// Resolves `name` through the network policy Arbiter (`SYS_NET_RESOLVE`,
+/// network/TLS plan phase 4). The returned addresses are admitted for this
+/// process's next `connect` to `port` (0 = every port the Pact allows).
+pub fn net_resolve(name: &[u8], port: u16, out: &mut [[u8; 4]]) -> Result<usize, i64> {
+    // SAFETY: `name` and `out` are valid slices whose lengths are passed with them.
+    let rc = unsafe {
+        syscall::syscall6(
+            syscall::SYS_NET_RESOLVE,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            port as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(rc)
+    } else {
+        Ok(rc as usize)
+    }
+}
+
+/// IPv4 literal, or the first address of a name resolved under the caller's Pact.
+pub fn resolve_host(cmd: &[u8], host: &[u8], port: u16) -> Option<[u8; 4]> {
+    if let Some(addr) = parse_ipv4(host) {
+        return Some(addr);
+    }
+    let mut addrs = [[0u8; 4]; 8];
+    match net_resolve(host, port, &mut addrs) {
+        Ok(n) if n > 0 => Some(addrs[0]),
+        Ok(_) => {
+            write_all(cmd);
+            write_all(b": no address\n");
+            None
+        }
+        Err(rc) => {
+            write_all(cmd);
+            write_all(b": cannot resolve ");
+            write_all(host);
+            print_errno(b"", rc);
+            None
+        }
+    }
+}
+
+/// `resolve <name> [port]`: ask the Arbiter, print the admitted addresses and the time taken.
+pub fn cmd_resolve(rest: &[u8]) {
+    let (name, tail) = next_arg(rest);
+    if name.is_empty() {
+        write_all(b"resolve: usage: resolve <name> [port]\n");
+        return;
+    }
+    let (port_arg, _) = next_arg(tail);
+    let port = if port_arg.is_empty() {
+        0
+    } else {
+        match parse_u64(port_arg) {
+            Some(p) if p > 0 && p <= u16::MAX as u64 => p as u16,
+            _ => {
+                write_all(b"resolve: invalid port\n");
+                return;
+            }
+        }
+    };
+    let start = monotonic_ns().unwrap_or(0);
+    let mut addrs = [[0u8; 4]; 8];
+    let result = net_resolve(name, port, &mut addrs);
+    let elapsed = monotonic_ns().unwrap_or(start).saturating_sub(start);
+    match result {
+        Ok(n) => {
+            write_all(b"resolve ");
+            write_all(name);
+            write_all(b" ->");
+            for a in &addrs[..n] {
+                write_all(b" ");
+                write_ipv4(*a);
+            }
+            write_all(b" (");
+            write_u64(elapsed / 1_000);
+            write_all(b"us)\n");
+        }
+        Err(rc) => {
+            write_all(b"resolve ");
+            write_all(name);
+            write_all(b" failed after ");
+            write_u64(elapsed / 1_000);
+            write_all(b"us");
+            print_errno(b"", rc);
+        }
+    }
+}

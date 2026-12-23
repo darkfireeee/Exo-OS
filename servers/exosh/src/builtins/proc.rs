@@ -13,7 +13,7 @@ use crate::exec::*;
 
 pub fn cmd_help() {
     write_all(b"Commands:\n");
-    write_all(b"  help cd pwd history time shutdown reboot ping tcping tlsget tlsserve bench exit\n");
+    write_all(b"  help cd pwd history time shutdown reboot ping tcping resolve tlsget tlsserve bench exit\n");
     write_all(
         b"  /bin: basename cat clear cp dd dirname echo false grep ipc-stat kill ls meminfo mkdir mv ps pwd rm rmdir sleep stat sync syscall-stat top touch tree true uname uptime wc whoami\n",
     );

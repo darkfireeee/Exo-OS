@@ -18,10 +18,10 @@ const ROOTS_MAX: usize = 1024 * 1024;
 
 pub fn cmd_tlsget(rest: &[u8]) {
     let (host, tail) = next_arg(rest);
-    let Some(addr) = parse_ipv4(host) else {
-        write_all(b"tlsget: usage: tlsget <ipv4> [port] [name] [path]\n");
+    if host.is_empty() {
+        write_all(b"tlsget: usage: tlsget <ipv4|name> [port] [name] [path]\n");
         return;
-    };
+    }
     let (port_arg, tail) = next_arg(tail);
     let port = if port_arg.is_empty() {
         443
@@ -36,6 +36,13 @@ pub fn cmd_tlsget(rest: &[u8]) {
     };
     let (name_arg, tail) = next_arg(tail);
     let (path_arg, _) = next_arg(tail);
+    // A host name is resolved under the caller's Pact (phase 4) and is also the
+    // certificate name unless one is given.
+    let host_is_ip = parse_ipv4(host).is_some();
+    let Some(addr) = resolve_host(b"tlsget", host, port) else {
+        return;
+    };
+    let name_arg = if name_arg.is_empty() && !host_is_ip { host } else { name_arg };
     let path = if path_arg.is_empty() {
         &b"/"[..]
     } else {
