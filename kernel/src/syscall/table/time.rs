@@ -188,16 +188,40 @@ pub fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3:
     }
 }
 
+const GRND_NONBLOCK: u64 = 0x0001;
+const GRND_RANDOM: u64 = 0x0002;
+const GRND_INSECURE: u64 = 0x0004;
+const GRND_EXO_REQUIRE_HW: u64 = exo_abi::posix_consts::GRND_EXO_REQUIRE_HW as u64;
+
+/// Validates `getrandom` flags against the CSPRNG seeding state.
+///
+/// `GRND_EXO_REQUIRE_HW` turns a degraded seed (TSC + stack pointer only, no
+/// RDSEED/RDRAND) into a hard `EIO` instead of silently serving bytes, so a TLS
+/// handshake can refuse to derive keys from weak entropy.
+#[inline]
+fn getrandom_flags_check(flags: u64, rng_hw_seeded: bool) -> Result<(), i64> {
+    let allowed_flags = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE | GRND_EXO_REQUIRE_HW;
+    if flags & !allowed_flags != 0 {
+        return Err(EINVAL);
+    }
+    if flags & GRND_EXO_REQUIRE_HW != 0 {
+        if flags & GRND_INSECURE != 0 {
+            return Err(EINVAL);
+        }
+        if !rng_hw_seeded {
+            return Err(EIO);
+        }
+    }
+    Ok(())
+}
+
 /// `getrandom(buf, buflen, flags)` — Linux-compatible syscall 318.
 pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_GETRANDOM);
     const GETRANDOM_MAX: usize = 256 * 1024;
-    const GRND_NONBLOCK: u64 = 0x0001;
-    const GRND_RANDOM: u64 = 0x0002;
-    const GRND_INSECURE: u64 = 0x0004;
-    let allowed_flags = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE;
-    if flags & !allowed_flags != 0 {
-        return EINVAL;
+    // Malformed flags are rejected before any work; the seed state is checked below.
+    if let Err(e) = getrandom_flags_check(flags, true) {
+        return e;
     }
 
     let len = len as usize;
@@ -211,6 +235,9 @@ pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6
 
     if !crate::security::crypto::rng_is_ready() {
         crate::security::crypto::rng_init();
+    }
+    if let Err(e) = getrandom_flags_check(flags, crate::security::crypto::rng_hw_seeded()) {
+        return e;
     }
 
     let mut written = 0usize;
@@ -232,3 +259,37 @@ pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6
     written as i64
 }
 
+#[cfg(test)]
+mod getrandom_flag_tests {
+    use super::*;
+
+    #[test]
+    fn linux_flags_unchanged_by_seed_state() {
+        for flags in [
+            0,
+            GRND_NONBLOCK,
+            GRND_RANDOM,
+            GRND_INSECURE,
+            GRND_NONBLOCK | GRND_RANDOM,
+        ] {
+            assert_eq!(getrandom_flags_check(flags, true), Ok(()));
+            assert_eq!(getrandom_flags_check(flags, false), Ok(()));
+        }
+        assert_eq!(getrandom_flags_check(0x0008, true), Err(EINVAL));
+    }
+
+    #[test]
+    fn require_hw_refuses_tsc_fallback_seed() {
+        assert_eq!(getrandom_flags_check(GRND_EXO_REQUIRE_HW, true), Ok(()));
+        assert_eq!(getrandom_flags_check(GRND_EXO_REQUIRE_HW, false), Err(EIO));
+        assert_eq!(
+            getrandom_flags_check(GRND_EXO_REQUIRE_HW | GRND_NONBLOCK, false),
+            Err(EIO)
+        );
+        // Contradictory request: insecure bytes with a hardware-entropy guarantee.
+        assert_eq!(
+            getrandom_flags_check(GRND_EXO_REQUIRE_HW | GRND_INSECURE, true),
+            Err(EINVAL)
+        );
+    }
+}

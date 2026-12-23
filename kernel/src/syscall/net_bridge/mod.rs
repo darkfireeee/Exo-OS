@@ -7,10 +7,12 @@
 //! - `socket_map`  : `PSEUDO_NET_SOCKET_TAG` `OBJECT_TABLE` registration & poll readiness
 //! - `ops_connect` : `socket`, `bind`, `connect`, `listen`, `accept`, `shutdown`, `socketpair`
 //! - `ops_io`      : `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`, `getsockopt`
+//! - `resolve`     : `net_resolve` through the network policy Arbiter (`net_policy_server`)
 
 pub mod data_window;
 pub mod ops_connect;
 pub mod ops_io;
+pub mod resolve;
 mod rpc;
 pub mod socket_map;
 
@@ -25,6 +27,7 @@ pub use exo_wire::net::{
 
 pub use ops_connect::*;
 pub use ops_io::*;
+pub use resolve::net_resolve;
 pub(in crate::syscall::net_bridge) use rpc::*;
 pub use socket_map::*;
 

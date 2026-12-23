@@ -1,6 +1,6 @@
 use super::Service;
 
-pub const SERVICE_COUNT: usize = 20;
+pub const SERVICE_COUNT: usize = 21;
 
 pub struct ServiceMetadata {
     pub name: &'static str,
@@ -21,6 +21,8 @@ const DEPS_NET_DRIVER: &[&str] = &["ipc_router", "device_server"];
 const DEPS_LOOPBACK: &[&str] = &["ipc_router"];
 const DEPS_NETWORK: &[&str] = &["ipc_router", "vfs_server", "device_server"];
 const OPT_DEPS_NETWORK: &[&str] = &["e1000_driver", "virtio_net_driver", "loopback_driver"];
+// Network/TLS plan phase 4: the Arbiter pushes admissions into network_server.
+const DEPS_NET_POLICY: &[&str] = &["ipc_router", "vfs_server", "network_server"];
 const DEPS_SCHEDULER: &[&str] = &["ipc_router", "memory_server"];
 const DEPS_INPUT: &[&str] = &["ipc_router", "device_server"];
 const DEPS_FB: &[&str] = &["ipc_router", "device_server"];
@@ -73,6 +75,7 @@ pub const EXO_SHIELD_BIN: &[u8] = b"/sbin/exo-shield\0";
 pub const AUDIO_SERVER_BIN: &[u8] = b"/sbin/exo-audio-server\0";
 pub const USB_SERVER_BIN: &[u8] = b"/sbin/exo-usb-server\0";
 pub const EXO_COMPOSITOR_BIN: &[u8] = b"/sbin/exo-compositor\0";
+pub const NET_POLICY_SERVER_BIN: &[u8] = b"/sbin/exo-net-policy-server\0";
 
 pub const CANONICAL_SERVICES: [ServiceMetadata; SERVICE_COUNT] = [
     ServiceMetadata {
@@ -194,6 +197,16 @@ pub const CANONICAL_SERVICES: [ServiceMetadata; SERVICE_COUNT] = [
         requires: DEPS_NETWORK,
         requires_optional: OPT_DEPS_NETWORK,
         ready_timeout_ms: 60_000,
+        critical: false,
+    },
+    // Network/TLS plan phase 4: network policy Arbiter. Not critical: without it
+    // the Engine stays frozen (loopback only), which is the fail-closed outcome.
+    ServiceMetadata {
+        name: "net_policy_server",
+        bin_path: NET_POLICY_SERVER_BIN,
+        requires: DEPS_NET_POLICY,
+        requires_optional: NO_DEPS,
+        ready_timeout_ms: 30_000,
         critical: false,
     },
     ServiceMetadata {

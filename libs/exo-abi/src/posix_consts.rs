@@ -10,6 +10,15 @@ pub const O_APPEND: u64 = 0x0400;
 pub const O_NONBLOCK: u64 = 0x0800;
 pub const O_CLOEXEC: u64 = 0x0008_0000;
 
+/// Exo-OS extension to `getrandom(2)` flags (bit 31, unused by Linux).
+///
+/// The call fails with `EIO` unless the kernel CSPRNG was seeded with hardware
+/// entropy (RDSEED/RDRAND), i.e. never from the TSC + stack-pointer fallback
+/// alone (`kernel/src/security/crypto/rng.rs`). Combining it with
+/// `GRND_INSECURE` (0x0004) is rejected with `EINVAL`.
+/// Mandatory for TLS key material (network/TLS plan, phase 0).
+pub const GRND_EXO_REQUIRE_HW: u32 = 0x8000_0000;
+
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_CUR: i32 = 1;
 pub const SEEK_END: i32 = 2;

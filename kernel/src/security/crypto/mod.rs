@@ -44,8 +44,8 @@ pub use xchacha20_poly1305::{
 
 /// RNG
 pub use rng::{
-    rng_fill, rng_init, rng_is_ready, rng_key32, rng_nonce24, rng_stats, rng_u32, rng_u64,
-    RngError, RngStats,
+    rng_fill, rng_hw_seeded, rng_init, rng_is_ready, rng_key32, rng_nonce24, rng_stats, rng_u32,
+    rng_u64, RngError, RngStats,
 };
 
 /// KDF

@@ -51,6 +51,7 @@ static SERVICES: [Service; service_table::SERVICE_COUNT] = [
     Service::new(service_table::CANONICAL_SERVICES[17].name, service_table::CANONICAL_SERVICES[17].bin_path),
     Service::new(service_table::CANONICAL_SERVICES[18].name, service_table::CANONICAL_SERVICES[18].bin_path),
     Service::new(service_table::CANONICAL_SERVICES[19].name, service_table::CANONICAL_SERVICES[19].bin_path),
+    Service::new(service_table::CANONICAL_SERVICES[20].name, service_table::CANONICAL_SERVICES[20].bin_path),
 ];
 
 #[inline(always)]

@@ -12,6 +12,7 @@ pub mod keystore;
 pub mod pki;
 pub mod tls;
 pub mod tls_handler;
+pub mod tls_server_key;
 pub mod verify;
 pub mod wire;
 pub mod xchacha20;
@@ -54,5 +55,35 @@ pub fn secure_random(buf: &mut [u8]) -> bool {
         hasher.update(&seed);
         hasher.finalize_xof().fill(buf);
         true
+    }
+}
+
+/// `getrandom` flag that fails with `EIO` unless the kernel CSPRNG was seeded from a hardware
+/// source (`exo_abi::posix_consts::GRND_EXO_REQUIRE_HW`, network phase 0).
+#[cfg(target_os = "none")]
+const GRND_EXO_REQUIRE_HW: u64 = 0x8000_0000;
+
+/// Like [`secure_random`], but only succeeds when the kernel CSPRNG was seeded from hardware
+/// entropy (RDSEED/RDRAND). Used for long-lived secrets such as the TLS server identity key.
+pub fn secure_random_hw(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    #[cfg(target_os = "none")]
+    {
+        // SAFETY: `buf` is a valid mutable byte slice of length `buf.len()` passed to `SYS_GETRANDOM`.
+        let r = unsafe {
+            exo_syscall_abi::syscall3(
+                exo_syscall_abi::SYS_GETRANDOM,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                GRND_EXO_REQUIRE_HW,
+            )
+        };
+        r >= 0 && (r as usize) == buf.len()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        secure_random(buf)
     }
 }

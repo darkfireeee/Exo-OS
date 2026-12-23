@@ -248,7 +248,8 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_RECVFROM
         | numbers::SYS_SENDMSG
         | numbers::SYS_RECVMSG
-        | numbers::SYS_SOCKETPAIR => NO_NETWORK,
+        | numbers::SYS_SOCKETPAIR
+        | numbers::SYS_NET_RESOLVE => NO_NETWORK,
         // FIX-07: Quarantined / fully sandboxed processes cannot escape via
         // IPC, mmap/mprotect, signals (kill/tkill/tgkill), prctl/ptrace/ioctl,
         // sendfile/splice, driver syscalls (530..=549), or ExoPhoenix hooks.

@@ -187,8 +187,42 @@ static int name_from_dns(struct address buf[static MAXADDRS], char canon[static 
 	return EAI_NODATA;
 }
 
+/* Exo-OS (network/TLS plan, phase 4): names are resolved by the network
+ * policy Arbiter through the kernel, never by DNS from the application. The
+ * Arbiter checks the program's Pact and admits the returned addresses for its
+ * next connect(); a self-made DNS query would get no admission. Returns a
+ * count, 0 (no such name), an EAI_* code, or 1 + EAI_MAX sentinel when the
+ * kernel has no Arbiter syscall (fall back to plain DNS). */
+#define EXO_NO_ARBITER 1000
+static int name_from_exo_arbiter(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family)
+{
+	unsigned char addrs[MAXADDRS][4];
+	size_t l = strnlen(name, 255);
+	long n;
+	int i;
+
+	/* The Arbiter admits IPv4 only for now. */
+	if (family == AF_INET6) return 0;
+	n = __syscall(SYS_exo_net_resolve, name, l, 0, addrs, MAXADDRS, 0);
+	if (n == -ENOSYS) return EXO_NO_ARBITER;
+	if (n == -ENOENT) return 0;
+	if (n == -EACCES || n == -EINVAL || n == -ENAMETOOLONG) return EAI_FAIL;
+	if (n == -EAGAIN || n == -ETIMEDOUT) return EAI_AGAIN;
+	if (n < 0) return EAI_SYSTEM;
+	for (i=0; i<n && i<MAXADDRS; i++) {
+		buf[i].family = AF_INET;
+		buf[i].scopeid = 0;
+		memcpy(buf[i].addr, addrs[i], 4);
+	}
+	memcpy(canon, name, l+1);
+	return i;
+}
+
 static int name_from_dns_search(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family)
 {
+	int exo = name_from_exo_arbiter(buf, canon, name, family);
+	if (exo != EXO_NO_ARBITER) return exo;
+
 	char search[256];
 	struct resolvconf conf;
 	size_t l, dots;

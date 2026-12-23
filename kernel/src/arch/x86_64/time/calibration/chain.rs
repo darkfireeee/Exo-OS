@@ -118,9 +118,14 @@ impl CalibratedTsc {
     }
 }
 
+/// Boot-time TSC calibration (`time_init`). Also recalibrates the LAPIC timer, whose
+/// early-boot calibration used the provisional TSC frequency; this must happen before
+/// `scheduler::init` arms the tick. Runtime recalibration (`recalibrate_tsc`) leaves the
+/// LAPIC timer alone, since by then the scheduler or ExoNmi owns it.
 pub fn calibrate_tsc() -> u64 {
     let result = run_calibration_chain();
     commit_calibration_result(&result);
+    crate::arch::x86_64::apic::local_apic::recalibrate_lapic_timer();
     result.tsc_hz
 }
 

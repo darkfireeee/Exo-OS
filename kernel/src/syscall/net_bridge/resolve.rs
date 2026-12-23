@@ -1,0 +1,153 @@
+//! # syscall/net_bridge/resolve.rs — `net_resolve` through the network policy Arbiter
+//!
+//! Network/TLS plan, phase 4. The kernel copies the name from the caller, stamps
+//! who asks (PID, service class, executable identity), and makes one bounded RPC
+//! call to `net_policy_server`. The Arbiter answers only after the admissions for
+//! the returned addresses are installed in `network_server`, so a `connect` that
+//! follows the call cannot race the admission.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use exo_abi::errno::{EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ETIMEDOUT};
+use exo_wire::netpolicy::{
+    subject_from_image, ResolveReply, ResolveRequest, RESOLVE_MAGIC, RESOLVE_MAX_ADDRS,
+    RESOLVE_NAME_MAX, RESOLVE_VERSION,
+};
+
+use crate::ipc::core::types::{EndpointId, IpcError};
+use crate::process::core::pid::Pid;
+use crate::syscall::validation::{copy_from_user, copy_to_user};
+
+use super::{check_net_permission, current_pid};
+
+/// Upper bound on how long a caller waits for the Arbiter (DNS over TLS included).
+const RESOLVE_TIMEOUT_NS: u64 = 15_000_000_000;
+
+static ARBITER_ENDPOINT: AtomicU64 = AtomicU64::new(0);
+
+/// Network policy subject of `pid`'s executable image (0 = none recorded).
+pub(in crate::syscall::net_bridge) fn image_subject_of(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    crate::process::core::registry::PROCESS_REGISTRY
+        .find_by_pid(Pid(pid))
+        .map(|pcb| subject_from_image(&pcb.image_id()))
+        .unwrap_or(0)
+}
+
+fn arbiter_endpoint() -> Result<EndpointId, i64> {
+    let cached = ARBITER_ENDPOINT.load(Ordering::Acquire);
+    if cached != 0 {
+        return EndpointId::new(cached).ok_or(EAGAIN);
+    }
+    let endpoint = crate::ipc::endpoint::lookup_endpoint(b"net_policy_server").ok_or(EAGAIN)?;
+    ARBITER_ENDPOINT.store(endpoint.get(), Ordering::Release);
+    Ok(endpoint)
+}
+
+fn arbiter_errno(err: IpcError) -> i64 {
+    match err {
+        IpcError::Timeout => ETIMEDOUT,
+        IpcError::MessageTooLarge => ENAMETOOLONG,
+        _ => {
+            // Endpoint gone or restarted: look it up again next time.
+            ARBITER_ENDPOINT.store(0, Ordering::Release);
+            EAGAIN
+        }
+    }
+}
+
+/// `net_resolve(name, name_len, port, addrs_out, addrs_cap, flags)`.
+///
+/// Writes up to `addrs_cap` IPv4 addresses (4 bytes each, network byte order) to
+/// `addrs_out` and returns how many were written.
+pub fn net_resolve(
+    name_ptr: u64,
+    name_len: u64,
+    port: u64,
+    addrs_out: u64,
+    addrs_cap: u64,
+    flags: u64,
+) -> Result<i64, i64> {
+    check_net_permission(crate::syscall::numbers::SYS_NET_RESOLVE)?;
+    if flags != 0 || port > u16::MAX as u64 || addrs_out == 0 || addrs_cap == 0 {
+        return Err(EINVAL);
+    }
+    if name_len == 0 {
+        return Err(EINVAL);
+    }
+    if name_len as usize > RESOLVE_NAME_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    let name_len = name_len as usize;
+    let cap = (addrs_cap as usize).min(RESOLVE_MAX_ADDRS);
+
+    let req_size = core::mem::size_of::<ResolveRequest>();
+    let mut msg = [0u8; core::mem::size_of::<ResolveRequest>() + RESOLVE_NAME_MAX];
+    if copy_from_user(
+        msg[req_size..].as_mut_ptr(),
+        name_ptr as *const u8,
+        name_len,
+    )
+    .is_err()
+    {
+        return Err(EFAULT);
+    }
+    if msg[req_size..req_size + name_len].contains(&0) {
+        return Err(EINVAL);
+    }
+
+    let pid = current_pid();
+    let mut image_prefix = [0u8; 16];
+    if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(Pid(pid)) {
+        image_prefix.copy_from_slice(&pcb.image_id()[..16]);
+    }
+    let req = ResolveRequest {
+        magic: RESOLVE_MAGIC,
+        version: RESOLVE_VERSION,
+        flags: 0,
+        sender_pid: pid,
+        sender_class: crate::security::service_class_of(Pid(pid)) as u8,
+        _pad: 0,
+        port: port as u16,
+        image_prefix,
+        name_len: name_len as u16,
+        _pad2: [0; 6],
+    };
+    // SAFETY: `ResolveRequest` is `repr(C)` plain data and `msg` holds at least
+    // `size_of::<ResolveRequest>()` bytes.
+    unsafe {
+        core::ptr::write_unaligned(msg.as_mut_ptr() as *mut ResolveRequest, req);
+    }
+
+    let endpoint = arbiter_endpoint()?;
+    let mut reply_buf = [0u8; core::mem::size_of::<ResolveReply>()];
+    let n = crate::ipc::rpc::call_raw_with_timeout(
+        endpoint,
+        0,
+        0,
+        &msg[..req_size + name_len],
+        &mut reply_buf,
+        RESOLVE_TIMEOUT_NS,
+    )
+    .map_err(arbiter_errno)?;
+    if n < core::mem::size_of::<ResolveReply>() {
+        return Err(EAGAIN);
+    }
+    // SAFETY: `reply_buf` holds a full `ResolveReply` (checked above); plain data.
+    let reply: ResolveReply =
+        unsafe { core::ptr::read_unaligned(reply_buf.as_ptr() as *const ResolveReply) };
+    if reply.status < 0 {
+        return Err(reply.status as i64);
+    }
+    let count = (reply.count as usize).min(RESOLVE_MAX_ADDRS).min(cap);
+    let mut out = [0u8; RESOLVE_MAX_ADDRS * 4];
+    for i in 0..count {
+        out[i * 4..i * 4 + 4].copy_from_slice(&reply.addrs[i].to_be_bytes());
+    }
+    if count > 0 && copy_to_user(addrs_out as *mut u8, out.as_ptr(), count * 4).is_err() {
+        return Err(EFAULT);
+    }
+    Ok(count as i64)
+}

@@ -123,6 +123,13 @@ dev_no_vmm = []
 strict_exec_signatures = []
 # Hyphenated alias for CLI compatibility (`--features strict-exec-signatures`)
 strict-exec-signatures = ["strict_exec_signatures"]
+# Network/TLS plan phase 0: fail-closed network DMA.
+# Enabled → SYS_DMA_ALLOC from network_server or a NIC driver is REFUSED (EPERM)
+# when the NIC domain is not translated by VT-d hardware, including machines
+# without VT-d (e.g. QEMU without `-device intel-iommu`). Disabled (default) →
+# refused only when VT-d is present; without VT-d a one-time warning is logged.
+# Hardened build: make iso KERNEL_EXTRA_FEATURES=strict_net_dma
+strict_net_dma = []
 # Isolates the QEMU isa-debug-exit port (0xf4) exclusively to QEMU compliance/audit builds.
 # Disabled by default: zero references to port 0xf4 in standard and release kernels.
 qemu-compliance-exit = []

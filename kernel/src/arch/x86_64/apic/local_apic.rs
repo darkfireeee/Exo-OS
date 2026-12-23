@@ -395,6 +395,19 @@ pub fn timer_current_count() -> u32 {
     lapic_read(LAPIC_TIMER_CCR)
 }
 
+/// Recalibrates the LAPIC timer against the TSC once the TSC frequency is measured.
+///
+/// The first calibration runs in early boot, when `TSC_HZ` is still the provisional
+/// CPUID value (or the 1 GHz fallback). If that value is wrong, the "1 ms" window is
+/// wrong by the same factor and so is every scheduler tick: under QEMU TCG with some
+/// CPU models the tick fired every ~2 s instead of every 1 ms, which made every timed
+/// sleep and IPC timeout last seconds. Called from the boot-time TSC calibration
+/// (`time::calibration::calibrate_tsc`), before `scheduler::init` arms the tick.
+pub fn recalibrate_lapic_timer() {
+    TIMER_CALIBRATED.store(false, Ordering::Release);
+    calibrate_lapic_timer();
+}
+
 /// Calibrates LAPIC timer via TSC (called after TSC init)
 ///
 /// Measures LAPIC ticks / µs by running for ~1ms.

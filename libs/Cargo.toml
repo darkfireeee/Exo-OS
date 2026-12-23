@@ -23,6 +23,10 @@ members = [
     # Ring3 libraries — userspace runtime
     "exo-alloc",
     "exo-syscall",
+    "exo-tls",
+    "exo-tls-provider",
+    "exo-tls-client",
+    "exo-netpolicy",
     "exo-rt",
     "exo-libc",
     "generic-rt",

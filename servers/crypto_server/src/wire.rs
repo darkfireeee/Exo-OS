@@ -6,14 +6,14 @@ use exo_syscall_abi as syscall;
 use crate::keystore::KEY_SIZE;
 
 pub use syscall::{
-    CryptoReply, CryptoRequest, CRYPTO_DECRYPT, CRYPTO_DERIVE_KEY, CRYPTO_ENCRYPT,
-    CRYPTO_ERR_ARGS, CRYPTO_ERR_AUTH, CRYPTO_ERR_BUSY, CRYPTO_ERR_CAP, CRYPTO_ERR_CRYPTO_FAULT,
+    CryptoReply, CryptoRequest, CRYPTO_DECRYPT, CRYPTO_DERIVE_KEY, CRYPTO_ENCRYPT, CRYPTO_ERR_ARGS,
+    CRYPTO_ERR_AUTH, CRYPTO_ERR_BUSY, CRYPTO_ERR_CAP, CRYPTO_ERR_CRYPTO_FAULT,
     CRYPTO_ERR_KEY_INVALID, CRYPTO_HASH, CRYPTO_KEY_REVOKE, CRYPTO_KEY_REVOKE_OWNER,
     CRYPTO_KEY_ROTATE, CRYPTO_KEY_STATS, CRYPTO_OK, CRYPTO_PROTOCOL_VERSION, CRYPTO_RANDOM,
     CRYPTO_REPLY_DATA_SIZE, CRYPTO_REQUEST_HEADER_SIZE, CRYPTO_REQUEST_PAYLOAD_SIZE,
     CRYPTO_SERVER_ENDPOINT, CRYPTO_SERVER_PID, CRYPTO_SIGN, CRYPTO_TLS_CLOSE, CRYPTO_TLS_DECRYPT,
-    CRYPTO_TLS_ENCRYPT, CRYPTO_TLS_HANDSHAKE, CRYPTO_TLS_INIT, CRYPTO_VERIFY, ETIMEDOUT,
-    IPC_FLAG_TIMEOUT, PHOENIX_WAKE_ENTROPY,
+    CRYPTO_TLS_ENCRYPT, CRYPTO_TLS_HANDSHAKE, CRYPTO_TLS_INIT, CRYPTO_TLS_SERVER_PUBKEY,
+    CRYPTO_TLS_SERVER_SIGN, CRYPTO_VERIFY, ETIMEDOUT, IPC_FLAG_TIMEOUT, PHOENIX_WAKE_ENTROPY,
 };
 
 pub const IPC_RECV_TIMEOUT_MS: u64 = 50;
@@ -59,8 +59,7 @@ pub fn wipe_crypto_reply_data(reply: &mut CryptoReply) {
 /// 40-byte `CryptoRequest` header and the declared `req.payload_len` bytes.
 #[inline]
 pub fn validate_received_request_len(req: &CryptoRequest, recv_bytes: usize) -> bool {
-    if recv_bytes < CRYPTO_REQUEST_HEADER_SIZE
-        || recv_bytes > core::mem::size_of::<CryptoRequest>()
+    if recv_bytes < CRYPTO_REQUEST_HEADER_SIZE || recv_bytes > core::mem::size_of::<CryptoRequest>()
     {
         return false;
     }

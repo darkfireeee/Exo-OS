@@ -1,7 +1,7 @@
 //! kernel-signer — key generation + signing for the Exo-OS kernel ELF.
 //!
 //! Subcommands:
-//!   keygen [--force] [--seed P] [--pubkey-rs P]
+//!   keygen [--force] [--seed P] [--pubkey-rs P] [--pubkey-const NAME]
 //!       Generates an Ed25519 keypair. Private → `.secrets/kernel_signing.seed`
 //!       (0600, gitignored). Public → Rust file embedded by the bootloader.
 //!       Refuses to overwrite an existing seed without `--force`.
@@ -49,7 +49,7 @@ fn usage() {
         "kernel-signer — signature de l'ELF kernel Exo-OS (Ed25519, exo-verity)\n\
          \n\
          Usage:\n\
-         \x20 kernel-signer keygen [--force] [--seed P] [--pubkey-rs P]\n\
+         \x20 kernel-signer keygen [--force] [--seed P] [--pubkey-rs P] [--pubkey-const NAME]\n\
          \x20 kernel-signer sign   <kernel.elf> [--seed P]\n\
          \x20 kernel-signer verify <kernel.elf> [--seed P | --pubkey-rs P]\n"
     );
@@ -93,6 +93,17 @@ fn cmd_keygen(args: &[String]) -> i32 {
     let seed_path = opt(args, "--seed").unwrap_or(DEFAULT_SEED_PATH);
     let pubkey_rs = opt(args, "--pubkey-rs").unwrap_or(DEFAULT_PUBKEY_RS);
     let force = has_flag(args, "--force");
+    // `--pubkey-const` lets other signed artefacts (e.g. the TLS root store) reuse
+    // this tool with their own constant; the default keeps the kernel layout.
+    let pubkey_const = opt(args, "--pubkey-const").unwrap_or("KERNEL_SIGNING_PUBLIC_KEY");
+    if pubkey_const.is_empty()
+        || !pubkey_const
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        eprintln!("refus : --pubkey-const doit être un identifiant SCREAMING_CASE");
+        return 2;
+    }
 
     if Path::new(seed_path).exists() && !force {
         eprintln!(
@@ -131,7 +142,11 @@ fn cmd_keygen(args: &[String]) -> i32 {
     restrict_permissions(seed_path);
 
     // Write the public key Rust file embedded by the bootloader.
-    let rs = render_pubkey_rs(&pubkey);
+    let rs = if pubkey_const == "KERNEL_SIGNING_PUBLIC_KEY" {
+        render_pubkey_rs(&pubkey)
+    } else {
+        render_named_pubkey_rs(&pubkey, pubkey_const, seed_path)
+    };
     if let Err(e) = fs::write(pubkey_rs, rs) {
         eprintln!("écriture de la clé publique '{}' impossible : {e}", pubkey_rs);
         return 1;
@@ -164,6 +179,28 @@ fn render_pubkey_rs(pubkey: &[u8; 32]) -> String {
          \n\
          /// Clé publique de signature kernel (32 octets, Ed25519).\n\
          pub const KERNEL_SIGNING_PUBLIC_KEY: [u8; 32] = [{body}\n];\n"
+    )
+}
+
+/// Public key file for a non-kernel artefact signed with this tool.
+fn render_named_pubkey_rs(pubkey: &[u8; 32], name: &str, seed_path: &str) -> String {
+    let mut body = String::new();
+    for (i, b) in pubkey.iter().enumerate() {
+        if i % 8 == 0 {
+            body.push_str("\n    ");
+        } else {
+            body.push(' ');
+        }
+        body.push_str(&format!("0x{:02x},", b));
+    }
+    format!(
+        "//! GÉNÉRÉ par `tools/kernel_signer` (keygen --pubkey-const {name}). NE PAS ÉDITER.\n\
+         //!\n\
+         //! Clé PUBLIQUE Ed25519 vérifiée avec `exo-verity::verify_image`. La clé PRIVÉE\n\
+         //! correspondante est dans `{seed_path}` (gitignored, jamais committée).\n\
+         \n\
+         /// Clé publique Ed25519 (32 octets).\n\
+         pub const {name}: [u8; 32] = [{body}\n];\n"
     )
 }
 

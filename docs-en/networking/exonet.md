@@ -115,7 +115,7 @@ In `drivers/network/virtio_net/src/grant_bridge.rs`, `VirtioNetGrantBridge` adap
 
 ## 4. V5 Design Specification & Migration Plan
 
-The full V5 target specification (`docs/archive/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/archive/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`) defines four bounded kernel extensions (**K1–K4**) and a phased migration (**C0–C5**). These planned kernel extensions are **not all wired in `kernel/src/syscall/numbers.rs` yet** (for example, `SYS_NET_CONTROL = 550` and `SYS_NET_GRANT = 551` are proposed reservations).
+The full V5 target specification (`docs/archive/recast/EXOOS_NETWORK_MODULE_V5.md` and `docs/archive/recast/EXONET_V5_NETGRANT_ABI_AND_MIGRATION.md`) defines four bounded kernel extensions (**K1–K4**) and a phased migration (**C0–C5**). These planned kernel extensions are **not all wired in `kernel/src/syscall/numbers.rs` yet** (the proposed `SYS_NET_CONTROL = 550` and `SYS_NET_GRANT = 551` reservations were not taken: 550 is now `SYS_NET_RESOLVE`, network/TLS plan phase 4, see [netpolicy.md](netpolicy.md); the V5 kernel lease model is not implemented).
 
 ### 4.1 Closed Kernel Budget (K1–K4)
 

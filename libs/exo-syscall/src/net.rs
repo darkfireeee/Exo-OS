@@ -131,6 +131,36 @@ pub fn recvfrom(
     decode_ret(ret)
 }
 
+pub const SOL_SOCKET: i32 = 1;
+pub const SO_RCVTIMEO: i32 = 20;
+pub const SO_SNDTIMEO: i32 = 21;
+
+/// `struct timeval` as `SO_RCVTIMEO` / `SO_SNDTIMEO` expect it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timeval {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+
+/// Sets `SO_RCVTIMEO` or `SO_SNDTIMEO` (`optname`) on `fd`.
+#[inline]
+pub fn set_socket_timeout(fd: i32, optname: i32, timeout: Timeval) -> SysResult<()> {
+    // SAFETY: `timeout` lives on the stack for the whole call and the length
+    // passed is exactly `size_of::<Timeval>()`; the kernel only reads it.
+    let ret = unsafe {
+        abi::syscall5(
+            abi::SYS_SETSOCKOPT,
+            fd as u64,
+            SOL_SOCKET as u64,
+            optname as u64,
+            &timeout as *const Timeval as u64,
+            core::mem::size_of::<Timeval>() as u64,
+        )
+    };
+    decode_ret(ret).map(|_| ())
+}
+
 #[inline]
 pub fn shutdown(fd: i32, how: i32) -> SysResult<()> {
     let ret = unsafe { abi::syscall2(abi::SYS_SHUTDOWN, fd as u64, how as u64) };
@@ -170,4 +200,24 @@ pub fn epoll_wait(epfd: i32, events: &mut [EpollEvent], timeout_ms: i32) -> SysR
         )
     };
     decode_ret(ret)
+}
+
+/// `net_resolve`: resolve `name` through the network policy Arbiter (network/TLS
+/// plan, phase 4). Writes IPv4 addresses (network byte order) into `out` and
+/// returns how many. The addresses are admitted for the caller's next
+/// `connect`; `EACCES` means no Pact covers the name for this program.
+#[inline]
+pub fn resolve(name: &[u8], port: u16, out: &mut [[u8; 4]]) -> SysResult<usize> {
+    let ret = unsafe {
+        abi::syscall6(
+            abi::SYS_NET_RESOLVE,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            port as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+            0,
+        )
+    };
+    decode_ret(ret).map(|n| n as usize)
 }
