@@ -39,6 +39,7 @@ impl ObjectFdTable {
     }
 
     fn acquire(&self) {
+        crate::scheduler::sync::held::lock_acquired();
         while self
             .lock
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -50,6 +51,7 @@ impl ObjectFdTable {
 
     fn release(&self) {
         self.lock.store(0, Ordering::Release);
+        crate::scheduler::sync::held::lock_released();
     }
 
     pub fn open(

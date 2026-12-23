@@ -33,6 +33,7 @@ pub(super) struct NetDataLockGuard;
 impl Drop for NetDataLockGuard {
     fn drop(&mut self) {
         NET_DATA_LOCKED.store(false, Ordering::Release);
+        crate::scheduler::sync::held::lock_released();
         NET_DATA_GEN.fetch_add(1, Ordering::AcqRel);
         let to_wake: Vec<u64> = {
             let mut waiters = NET_DATA_WAITERS.lock();
@@ -54,6 +55,7 @@ pub(super) fn lock_net_data_window() -> Result<NetDataLockGuard, i64> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            crate::scheduler::sync::held::lock_acquired();
             return Ok(NetDataLockGuard);
         }
         let observed = NET_DATA_GEN.load(Ordering::Acquire);

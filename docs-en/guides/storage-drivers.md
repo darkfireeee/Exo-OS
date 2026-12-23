@@ -14,7 +14,7 @@ Exo-OS provides three real, `#![no_std]` block drivers exposing a uniform **4096
 | `exo-ahci` | `drivers/storage/ahci` | `ahci_driver` | `30` | Serial ATA AHCI 1.3.1 | 18 |
 | `exo-partition` | `libs/exo-partition` | *(library)* | — | Pure-Rust GPT/MBR parser (`no_std`, optional `alloc`) | 17 |
 
-> **Doc-vs-code corrections vs `docs/DRIVERS-STOCKAGE.md`:**
+> **Doc-vs-code corrections vs `docs/archive/DRIVERS-STOCKAGE.md`:**
 > - `exo-storage-common-hal` (`drivers/storage/common_hal`) is omitted in the French doc; it is the shared Ring 3 HAL and IPC loop used by all three storage daemons.
 > - `exo-partition` lives at `libs/exo-partition/`, **not** `drivers/storage/partition/`.
 > - `drivers/pci_cfg.rs` (cited as the PCI selection point) does not exist at that path; the userspace storage daemons discover controllers directly via `SYS_PCI_FIND_DEVICE`.

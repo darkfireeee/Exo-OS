@@ -1,8 +1,8 @@
 # CLAIMS.md — Verifiable Technical Claims Matrix
 
-This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every technical claim made in `README.md` and `docs-en/` must be classified into one of four strict evidence columns with a reproducible command or exact artifact reference.
+This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every technical claim made in `README.md`, `docs/`, and `docs-en/` must be classified into one of four strict evidence columns with a reproducible command or exact artifact reference.
 
-> **Positioning:** Exo-OS is a **reproducible research platform** focused on **ExoPhoenix** (Ring 0 fault survival and bounded service restart) and **hardware-enforced confinement**. It does **not** position itself as a general-purpose desktop replacement for Windows/Linux, nor as a certified sovereign/government operating system. A confined network appliance is deferred to **Phase 2**, pending completion of external demo reproducibility and first bare-metal boot verification.
+> **Positioning:** Exo-OS is a **reproducible research platform** focused on **ExoPhoenix** (Ring 0 fault survival and bounded service restart) and **hardware-enforced confinement**. It does **not** position itself as a general-purpose desktop replacement for Windows/Linux, nor as a certified sovereign/government operating system. A confined network appliance is deferred to **Phase 2**, pending completion of external demo reproducibility and first bare-metal boot verification (`F10`).
 
 ---
 
@@ -11,12 +11,12 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | Legacy Formulation | Current Verified Formulation |
 | :--- | :--- |
 | Coq formal proofs badge | **Removed** (`0` `.v` Coq files in the repository). |
-| Minimal-TCB microkernel | **Hybrid Rust kernel** (`~177k` non-blank, non-comment lines across `775` `.rs` files in `kernel/src/`, release binary `~29.5 MiB`). |
-| Hardware Ring 1 servers | **Logical Stratum 1** — system servers execute in hardware **DPL 3 / Ring 3** via `GDT_USER_CS64` / `GDT_USER_DS`. |
-| 23–30 ms switch, O(1), seamless network | Nominal switch **`~10–12 ms`** (KVM), post-fault resurrection (`COLD_RESPAWN`) **`74–169 ms`**, TCP loopback reconvergence **`~354 ms`**; BLAKE3 verification (`4.1 MiB`) is **bounded**, not `O(1)`. |
+| Minimal-TCB microkernel | **Hybrid Rust kernel** (`168,849` non-blank, non-comment lines across `741` non-test `.rs` files in `kernel/src/`; `174,022` across `764` total `.rs` files; release binary `~29.5 MiB`). |
+| Hardware Ring 1 servers | **Logical Stratum 1** — system servers execute in hardware **DPL 3 / Ring 3** via `GDT_USER_CS64` / `GDT_USER_DS` (`kernel/src/arch/x86_64/gdt.rs:42-43`). |
+| 23–30 ms switch, `O(1)`, seamless network | Nominal switch **`~10–12 ms`** (KVM), post-fault resurrection (`COLD_RESPAWN`) **`74–169 ms`**, TCP loopback reconvergence **`~354 ms`**; BLAKE3 verification (`4.10 MiB` uncached) is **bounded**, not `O(1)`. |
 | TLS 1.3 / mTLS termination | Internal key-exchange protocol (**`ExoIPC-KX`**); no standard X.509 TLS 1.3 / mTLS stack is integrated in Ring 3 yet. |
 | 565 M formally verified states | **12 core TLA+ specification modules** (plus stress/composition variants); full composition simulated via **Monte Carlo (`565,076,967` states, `0` violations)** — **not** a formal proof of the Rust binary. |
-| 100% Rust | **`pure` profile** ships without libc/musl (Rust + required hardware assembly); **`compat` profile** is kept separate and confined. |
+| 100% Rust | **`pure` profile** ships without `libc`/`musl` (Rust + required hardware assembly); **`compat` profile** is kept separate and confined. |
 
 ---
 
@@ -24,39 +24,48 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 
 | Property / Claim | Proven Bare-Metal | Measured QEMU/KVM | TLA+ Abstract Model | Not Implemented | Reproduction / Reference |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **ExoPhoenix nominal dual-kernel switch** | — | ✅ `~10–12 ms` | `ExoPhoenixHandoff.tla` | — | `docs-en/security/exophoenix.md`, `make qemu` |
-| **Post-fault resurrection (`COLD_RESPAWN`)** | — | ✅ `74–169 ms` | `ExoPhoenixHandoff.tla` | — | `docs-en/security/exophoenix.md` |
-| **TCP loopback reconvergence after switch** | — | ✅ `~354 ms` | — | — | `docs-en/networking/exonet.md` |
-| **BLAKE3 kernel integrity check (`4.1 MiB`)** | — | ✅ Bounded cost (not `O(1)`) | — | — | `kernel/src/exophoenix/`, `docs-en/security/exophoenix.md` |
-| **First bare-metal boot verification (F10)** | — | — | — | ❌ Pending | `docs/EXOPHOENIX-BARE-METAL-CHECKLIST.md` |
-| **Hardware isolation of system servers (DPL 3)** | — | ✅ (`GDT_USER_CS64`/`DS`) | `CapTokens.tla` | — | `kernel/src/arch/x86_64/` |
+| **ExoPhoenix nominal dual-kernel switch** | — | ✅ `~10–12 ms` | `ExoPhoenixHandoff.tla` | — | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md), `make qemu-phoenix-kvm` |
+| **Post-fault resurrection (`COLD_RESPAWN`)** | — | ✅ `74–169 ms` | `ExoPhoenixHandoff.tla` | — | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md) |
+| **Survival of a real Ring 0 fault inside a system call (faulting task killed, kernel keeps running)** | — | ✅ QEMU TCG only — not when the task holds a kernel lock, nor in an interrupt handler, a kernel thread or PID 1 (explicit halt) | — | — | [`docs/CORRECTIONS-REGISTRE.md`](docs/CORRECTIONS-REGISTRE.md), `scripts/qemu/run_phoenix_pure_injection.py` on the unmodified `pure` image |
+| **Detection of a Ring 0 deadlock with interrupts off** | — | — | — | ❌ Not implemented (`deadlock` case fails) | `scripts/qemu/run_phoenix_pure_injection.py --case deadlock` |
+| **TCP loopback reconvergence after switch** | — | ✅ `~354 ms` (client reconnect) | — | — | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md), `servers/network_server/` |
+| **In-SSR TCP session survival** | — | — | — | ❌ Rejected (`TcpStateStore` `386 KiB` > `64 KiB` SSR) | `servers/network_server/src/tcp_store.rs`, `transient_drain.rs` |
+| **BLAKE3 kernel integrity check (`4.10 MiB`)** | — | ✅ Bounded cost (not `O(1)`) | — | — | `kernel/src/exophoenix/golden_mirror.rs` |
+| **Host-external TAP/PCAP 100-cycle demo (`make demo-phoenix-net`)** | — | — | — | ❌ Pending (Phase 2) | Planned Phase 2 external harness |
+| **Hardware isolation of system servers (DPL 3)** | — | ✅ (`GDT_USER_CS64`/`DS`) | `CapTokens.tla` | — | `kernel/src/arch/x86_64/gdt.rs:42-43` |
+| **Intel VT-d DMAR trap on QEMU `edu` (`0x1234:0x11e8`)** | — | ✅ (`F7`, `hw_dmar_fault_trapped=1`) | `IommuQueue.tla` (`34,790` states) | — | `kernel/src/memory/dma/iommu/intel_vtd.rs`, `make qemu-phoenix-kvm` |
+| **Strict VT-d translated NIC domain (`NetGrant`) & ACPI `RMRR`** | — | — | — | ❌ Pending (Phase 3 — boot NICs still passthrough, `DRHD` only) | `kernel/src/memory/dma/iommu/intel_vtd.rs:725-886` |
+| **First bare-metal boot verification (`F10`)** | — | — | — | ❌ Pending (Phase 3) | [`docs/HARDWARE_COMPATIBILITY.md`](docs/HARDWARE_COMPATIBILITY.md) |
 | **SMP boot sequence (18 steps)** | — | ✅ QEMU/KVM | `SmpBoot.tla` (`481` states) | — | `docs/Exo-OS-TLA+/SmpBoot.tla` |
-| **IRQ routing & atomic invariants** | — | — | `IrqRouting.tla` (`524,288` states) | — | `docs/Exo-OS-TLA+/IrqRouting.tla` |
-| **IOMMU fault queue (CAS-based)** | — | — | `IommuQueue.tla` (`34,790` states) | — | `docs/Exo-OS-TLA+/IommuQueue.tla` |
+| **IRQ routing & atomic invariants** | — | ✅ (`F8` storm soak) | `IrqRouting.tla` (`524,288` states) | — | `docs/Exo-OS-TLA+/IrqRouting.tla` |
 | **PCI claim & `do_exit()` 7-step teardown** | — | — | `PciDoExit.tla` (`37,133` states) | — | `docs/Exo-OS-TLA+/PciDoExit.tla` |
 | **Context switch atomicity** | — | — | `ContextSwitch.tla` (`135,117` states) | — | `docs/Exo-OS-TLA+/ContextSwitch.tla` |
-| **ExoFS crash consistency** | — | — | `ExoFS.tla` (`5,128` states) | — | `docs/Exo-OS-TLA+/ExoFS.tla` |
+| **ExoFS crash consistency** | — | — | `ExoFS.tla` (`5,128` states) | — | `docs/Exo-OS-TLA+/ExoFS.tla`, [`docs-en/kernel/exofs.md`](docs-en/kernel/exofs.md) |
+| **ExoFS encryption at rest (`exo-fscrypt`)** | — | — | — | ❌ Inactive (`unlock_encrypted_volume` uncalled; keystream reuse blocker) | [`docs-en/kernel/exofs.md`](docs-en/kernel/exofs.md) |
 | **Kernel ExoShield + CapTokens invariants** | — | — | `ExoShield.tla`, `CapTokens.tla` (`107,584` states) | — | `docs/Exo-OS-TLA+/` |
 | **Full TLA+ composition (Monte Carlo)** | — | — | `ExoOS_Full.tla` (`565,076,967` states, `0` violations) | — | `docs/Exo-OS-TLA+/ExoOS_Full.tla` |
-| **Formal proof of the Rust binary (Coq/etc.)** | — | — | — | ❌ Not present (`0` `.v` files) | Verified via repo scan |
-| **Standard X.509 TLS 1.3 / mTLS stack in Ring 3** | — | — | — | ❌ Not implemented (internal `ExoIPC-KX` only) | `servers/crypto_server/` |
-| **Confined network appliance (Phase 2)** | — | — | — | ❌ Deferred | Deferred until bare-metal F10 |
-| **Signed A/B OTA updates & CVE process** | — | — | — | ❌ Not implemented | Out of scope for research platform |
-| **33 `std`-powered coreutils binaries** | — | ✅ Built in `target/exofs-rootfs/` | — | — | `ls userspace/apps/coreutils/src/bin/` |
-| **Exo-OS constant audit (zero errors/warnings)** | — | ✅ Host check | — | — | `python3 tools/audit_constants.py` |
-| **`cargo-deny` CI gate** | — | — | — | ⚠️ Tool not installed locally | Tracked in CI hygiene backlog |
+| **Formal proof of the Rust binary (Coq/etc.)** | — | — | — | ❌ Not present (`0` `.v` files) | `find . -name '*.v'` |
+| **Standard X.509 TLS 1.3 / mTLS stack in Ring 3** | — | — | — | ❌ Not implemented (internal `ExoIPC-KX` only) | `servers/crypto_server/`, [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) |
+| **Confined network appliance (Phase 2)** | — | — | — | ❌ Deferred | Deferred until external demo & bare-metal `F10` |
+| **Signed A/B OTA updates & CVE process** | — | — | — | ❌ Not implemented | Out of scope for research platform (`SECURITY.md`) |
+| **33 `std`-powered coreutils binaries** | — | ✅ Built for `x86_64-unknown-exo` | — | — | `ls userspace/apps/coreutils/src/bin/` |
+| **118-route IPC policy mirror (`ipc_policy` ↔ `exocordon`)** | — | ✅ Host audit (`0` diffs) | — | — | `python3 tools/check_ipc_policy_mirror.py` |
+| **Static audit suite (8 Python gates + Semgrep)** | — | ✅ Host/CI (`0` errors, `0` warnings) | — | — | `.github/workflows/audit.yml` (`audit-constants`, `semgrep`) |
+| **Locked compilation across all 6 Cargo workspaces** | — | ✅ Host/CI (`31/31` locked checks) | — | — | `.github/workflows/audit.yml` (`cargo-check`) |
+| **`cargo-deny` supply-chain gate (`0.22.2`)** | — | ✅ Host/CI (`advisories/bans/licenses/sources ok`) | — | — | `cargo deny --manifest-path ./Cargo.toml --all-features check all` |
+| **Deterministic CycloneDX 1.5 SBOM + `SHA256SUMS`** | — | ✅ Host/CI (`6` workspaces) | — | — | `make sbom && sha256sum -c target/sbom/SHA256SUMS` |
 
 ---
 
 ## 3. Version Alignment Status
 
-Workspace manifests (`Cargo.toml`, `libs/Cargo.toml`, `exo-boot/Cargo.toml`, and member crates), `bootloader/grub.cfg`, `README.md`, and `docs-en/` are unified on **`0.2.0`** (`v0.2.0 "Strata"`). Historical Git tags are preserved without rewriting history:
+Workspace manifests (`Cargo.toml`, `libs/Cargo.toml`, `exo-boot/Cargo.toml`, `userspace/Cargo.toml`, `tests/exo-compliance/Cargo.toml`, and member crates), `bootloader/grub.cfg`, `README.md`, `docs/`, and `docs-en/` are unified on **`0.2.0`** (`v0.2.0 "Strata"`). Historical Git tags are preserved without rewriting history:
 
 | Location | Current Value | Notes |
 | :--- | :--- | :--- |
-| `Cargo.toml` & `libs/Cargo.toml` (`[workspace.package]`) | `0.2.0` | Unified canonical workspace version |
+| All 6 workspace manifests (`Cargo.toml`, etc.) | `0.2.0` | Unified canonical workspace version (`Cargo.lock` tracked for all 6 workspaces) |
 | `bootloader/grub.cfg` | `v0.2.0` | Unified menu entry labels |
-| `README.md` / `docs-en/` | `v0.2.0 "Strata"` | Matches workspace version |
+| `README.md` / `docs/` / `docs-en/` | `v0.2.0 "Strata"` | Matches workspace version |
 | Historical Git tags (`git tag -l`) | `v0.1.0(elder&bobby)`, `v0.2-std-green`, `v0.7.0` | Preserved (no history rewrite) |
 
 ---
@@ -66,10 +75,24 @@ Workspace manifests (`Cargo.toml`, `libs/Cargo.toml`, `exo-boot/Cargo.toml`, and
 Run inside Linux / **WSL2** from the repository root:
 
 ```bash
+# Static architectural & constant invariants
+python3 tools/audit_constants.py --fail-on-warn
+python3 tools/check_service_order.py
+python3 tools/check_phoenix_strata.py
+python3 tools/check_ipc_policy_mirror.py
+python3 tools/check_abi_sync.py
+python3 tools/check_crate_dag.py
+python3 tools/check_arch_asm_border.py
+python3 tools/check_module_hygiene.py
+
+# Supply-chain & SBOM checks
+cargo deny --manifest-path ./Cargo.toml --all-features check all
+make sbom && sha256sum -c target/sbom/SHA256SUMS
+
+# Kernel & subsystem tests + QEMU execution
 make test                        # Kernel invariants and unit tests
 make test-exofs                  # ExoFS unit tests
 make test-drivers                # Driver unit tests
-python3 tools/audit_constants.py # Constant & magic-number audit
-make qemu                        # Interactive QEMU/KVM graphical boot
 make qemu-nographic              # Headless serial boot
+make qemu                        # Interactive QEMU/KVM graphical boot
 ```

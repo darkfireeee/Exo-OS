@@ -15,6 +15,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::scheduler::core::task::{TaskState, ThreadControlBlock};
+use crate::scheduler::sync::held::HeldLock;
 use crate::scheduler::sync::wait_queue::{WaitNode, WaitQueue};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -55,7 +56,7 @@ impl<T> KMutex<T> {
             .ok()
             .map(|_| {
                 KMUTEX_ACQUIRES.fetch_add(1, Ordering::Relaxed);
-                KMutexGuard { mutex: self }
+                KMutexGuard { mutex: self, _held: HeldLock::new() }
             })
     }
 
@@ -88,7 +89,7 @@ impl<T> KMutex<T> {
             .is_ok()
         {
             KMUTEX_ACQUIRES.fetch_add(1, Ordering::Relaxed);
-            return KMutexGuard { mutex: self };
+            return KMutexGuard { mutex: self, _held: HeldLock::new() };
         }
 
         KMUTEX_CONTENTIONS.fetch_add(1, Ordering::Relaxed);
@@ -125,7 +126,7 @@ impl<T> KMutex<T> {
                         (*tcb).set_state(TaskState::Running);
                     }
                     KMUTEX_ACQUIRES.fetch_add(1, Ordering::Relaxed);
-                    return KMutexGuard { mutex: self };
+                    return KMutexGuard { mutex: self, _held: HeldLock::new() };
                 }
 
                 if !tcb.is_null() {
@@ -148,7 +149,7 @@ impl<T> KMutex<T> {
                 .is_ok()
             {
                 KMUTEX_ACQUIRES.fetch_add(1, Ordering::Relaxed);
-                return KMutexGuard { mutex: self };
+                return KMutexGuard { mutex: self, _held: HeldLock::new() };
             }
             // Another thread grabbed the mutex first → loop again.
         }
@@ -182,6 +183,7 @@ pub struct KMutexGuard<'a, T> {
     /// `pub(crate)` access required by CondVar::wait_on() to reacquire
     /// mutex after wakeup without exposing field publicly.
     pub(crate) mutex: &'a KMutex<T>,
+    _held: HeldLock,
 }
 
 impl<'a, T> core::ops::Deref for KMutexGuard<'a, T> {

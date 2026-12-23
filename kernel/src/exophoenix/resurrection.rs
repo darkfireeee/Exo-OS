@@ -8,10 +8,14 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::exceptions::ExceptionFrame;
-use crate::exophoenix::{forge, ssr, stage0, PhoenixState, PHOENIX_STATE};
+#[cfg(exophoenix_resurrection_test)]
+use crate::exophoenix::forge;
+use crate::exophoenix::{ssr, stage0, PhoenixState, PHOENIX_STATE};
 use crate::memory::dma::iommu::{AMD_IOMMU, INTEL_VTD};
 
+#[cfg(exophoenix_resurrection_test)]
 static TEST_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(exophoenix_resurrection_test)]
 static RECOVERY_STARTED: AtomicBool = AtomicBool::new(false);
 static RECOVERY_SUCCEEDED: AtomicBool = AtomicBool::new(false);
 /// Runtime controlled recovery landing pad for Ring 0 crash/exception survival proofs (P5.2).
@@ -56,6 +60,7 @@ fn lock_iommu_for_handoff() {
     }
 }
 
+#[cfg(exophoenix_resurrection_test)]
 fn recover_kernel_a(reason: &str, frame: &mut ExceptionFrame) -> bool {
     if RECOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return false;
@@ -179,18 +184,29 @@ pub fn try_recover_exception(reason: &str, frame: &mut ExceptionFrame) -> bool {
     if try_runtime_controlled_recovery(reason, frame) {
         return true;
     }
-    // PATCH-P0-PHOENIX: in production, trigger recovery as soon as
-    // ExoPhoenix is in Normal state (fully operational).
-    // In test mode (cfg exophoenix_resurrection_test), TEST_ARMED is also sufficient.
-    // Prior to this patch, the TEST_ARMED guard was always false in production,
-    // making exception recovery impossible outside controlled tests.
-    let phoenix_ready = PHOENIX_STATE.load(Ordering::Acquire) == PhoenixState::Normal as u8;
-    let test_triggered = TEST_ARMED.swap(false, Ordering::AcqRel);
+    // PATCH-P0-PHOENIX: the landing pad only halts the CPU, so this path is reserved for the
+    // controlled resurrection test. Real faults are handled by `task_kill`.
+    #[cfg(exophoenix_resurrection_test)]
+    {
+        let phoenix_ready = PHOENIX_STATE.load(Ordering::Acquire) == PhoenixState::Normal as u8;
+        let test_triggered = TEST_ARMED.swap(false, Ordering::AcqRel);
 
-    if !phoenix_ready && !test_triggered {
-        return false;
+        if !phoenix_ready && !test_triggered {
+            return false;
+        }
+        recover_kernel_a(reason, frame)
     }
-    recover_kernel_a(reason, frame)
+    #[cfg(not(exophoenix_resurrection_test))]
+    false
+}
+
+/// True while a controlled test expects to handle the next Ring 0 exception itself.
+pub fn recovery_armed() -> bool {
+    #[cfg(exophoenix_resurrection_test)]
+    if TEST_ARMED.load(Ordering::Acquire) {
+        return true;
+    }
+    RUNTIME_RECOVERY_ARMED.load(Ordering::Acquire)
 }
 
 /// Hardware `#NMI` handler invoked on dedicated TSS `IST_NMI` stack (`cpu_faults::do_nmi`, P5.1).
@@ -264,11 +280,12 @@ fn finish_resurrection_landing_pad() -> ! {
     crate::arch::x86_64::halt_cpu()
 }
 
-#[cfg(not(all(exophoenix_resurrection_test, feature = "qemu-compliance-exit")))]
+#[cfg(all(exophoenix_resurrection_test, not(feature = "qemu-compliance-exit")))]
 fn finish_resurrection_landing_pad() -> ! {
     crate::arch::x86_64::halt_cpu()
 }
 
+#[cfg(exophoenix_resurrection_test)]
 #[no_mangle]
 pub extern "C" fn exophoenix_resurrection_landing_pad() -> ! {
     set_handoff_flag(ssr::HANDOFF_NORMAL);

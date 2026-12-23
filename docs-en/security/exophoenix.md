@@ -24,7 +24,8 @@ kernel/src/exophoenix/
 ├── isolate.rs          # Core isolation and DMA quiescence
 ├── forge.rs            # Kernel A verification and reconstruction orchestration
 ├── golden_mirror.rs    # RO Golden RAM Mirror (<= 8 MiB) & CR0.WP=0 physical self-healing
-├── resurrection.rs     # Exception (#UD) & hardware #NMI (IST_NMI) recovery landing pads
+├── task_kill.rs        # Real Ring 0 fault: kill the faulting task, or halt with an explicit reason
+├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
 ├── sentinel.rs         # Kernel B monitoring loop
 └── fault_inject.rs     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
 ```
@@ -44,7 +45,7 @@ kernel/src/exophoenix/
 
 ## 2. Shared Status Region — SSR v7 (`libs/exo-phoenix-ssr/src/lib.rs`)
 
-- **Physical base**: `0x0100_0000` (e820 reserved, inaccessible to Ring 1 without explicit mapping).
+- **Physical base**: `0x0100_0000` (e820 reserved, inaccessible to logical Stratum 1 / DPL 3 without explicit mapping).
 - **Size**: `0x1_0000` (64 KiB).
 - **Version header**: `SSR_MAGIC = 0x4558_5048` (`"EXPH"`), `SSR_LAYOUT_MAJOR = 7`, `SSR_LAYOUT_MINOR = 0`, encoded as `[magic:32][major:16][minor:16]`. Boot validation (`is_compatible_magic_version`) rejects mismatched major versions or newer minor versions.
 - **Core layout**: `SSR_MAX_CORES_LAYOUT = 256` (`CORR-02`).
@@ -124,6 +125,7 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
   5. `/sbin/exo-crypto-server`
   6. `/sbin/exo-device-server`
   7. `/sbin/exo-fb-server`
+- **Sealed at boot**: `kernel_init()` seals the mirror right after the filesystem phase, before the first user process. Sealing at the first switch used to turn any earlier `.text` corruption into the trusted reference. The boot log prints `stage ok PHOENIX MIRROR` only when `.text`, `.rodata` and the 7 binaries are all sealed.
 - **Uncached full BLAKE3 verification (`t1 → t2`)**: on **every** switch, recomputes BLAKE3 over the entire RO mirror **and** the entire live `.text` (`__text_start..__text_end`) and `.rodata` (`__rodata_start..__rodata_end`) sections:
   - Nominal cycle (`HEALED=0`): **`4,300,654` bytes (~4.10 MiB)**.
   - Self-healing cycle (`HEALED=1`): **`5,758,019` bytes (~5.49 MiB)** (includes full post-repair re-hash of `.text`).
@@ -134,7 +136,12 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
 
 ## 5. Exception Recovery, `#NMI` & Post-Restore Reseed
 
-- **Ring 0 exception recovery (`resurrection.rs`)**: `try_recover_exception()` traps kernel-mode faults once `PHOENIX_STATE == Normal`, locks/flushes IOMMU domains, verifies the clean Kernel A image via `forge::verify_seeded_kernel_a_image()`, resets time base and IRQ mask timers, and resumes at the recovery landing pad.
+- **Ring 0 fault survival (`task_kill.rs`)**: on `#DE`, `#OF`, `#BR`, `#UD`, `#NP`, `#SS`, `#GP`, `#PF`, `#MF`, `#AC`, `#XM` or a Rust `panic!`, the kernel kills the current process (`SIGKILL` status) and keeps running. A killed system server is restarted by `init_server`.
+  - It halts instead, and prints why, when the fault hits an interrupt handler, a kernel thread, PID 1, a task already dying, or **a task holding a kernel lock** (nothing would ever release it).
+  - Held locks are counted per task (`scheduler/sync/held.rs`, TCB offset `156`): the kernel's `spin` dependency is `libs/exo-spin`, which reports every acquisition and release. `SpinLock` and the run queue are covered by the preemption counter.
+  - Limits: what the task owned is leaked, corrupted `.text` is **not** repaired on this path, `SeqLock` writers and `Once` initialisers are not counted, and `#CP`, `#TS`, `#DB`, `#VE`, `#DF`, `#MC` always halt.
+  - Evidence: `scripts/qemu/run_phoenix_pure_injection.py` on the unmodified `pure` image (QEMU TCG only).
+- **Controlled resurrection test (`resurrection.rs`)**: `recover_kernel_a()` and its landing pad exist only in `EXOPHOENIX_RESCUE_TEST=1` builds. The landing pad halts the CPU: it does not restart Kernel A.
 - **Hardware `#NMI` (`IST_NMI`)**: `handle_nmi()` executes on a dedicated TSS `IST_NMI` stack to break non-cooperative `cli` deadlocks in Ring 0.
 - **Fault injection isolation**: `fault_inject.rs` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
 - **Post-restore crypto reseed (`PHOENIX_WAKE_ENTROPY`)**: `servers/crypto_server/src/dispatch.rs` implements the `PHOENIX_WAKE_ENTROPY` handler, gated on Ring 0-minted `IPC_SEND | IPC_MANAGE` capabilities and `sender_pid == 0`. Ring 3 spoofing attempts are rejected with `CRYPTO_ERR_CAP` and audited in `ExoLedger`.
@@ -143,7 +150,7 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
 
 ## 6. Qualification Suite & Benchmarks (`F0`–`F10`)
 
-Empirical results from `docs/BENCHMARK-EXOPHOENIX-KVM.md` (2-pass `--release` build, `opt-level=3`, `lto=true`, `codegen-units=1`, Ed25519-signed, `-smp 4`, full BLAKE3 hashing of `4,300,654` B per switch):
+Empirical results from [`docs/EXOPHOENIX_BENCHMARK.md`](../../docs/EXOPHOENIX_BENCHMARK.md) (archived raw French log in `docs/archive/BENCHMARK-EXOPHOENIX-KVM.md`, 2-pass `--release` build, `opt-level=3`, `lto=true`, `codegen-units=1`, Ed25519-signed, `-smp 4`, full BLAKE3 hashing of `4,300,654` B per switch):
 
 ### Execution Tiers
 
@@ -152,7 +159,7 @@ Empirical results from `docs/BENCHMARK-EXOPHOENIX-KVM.md` (2-pass `--release` bu
 | **Tier 0 (`F0`/`S0`)** | `EXO_PROFILE=pure make release` | **PASS** — `0` `phoenix_inject_*`, `0` `fault_inject`, `0` `out 0xf4`, `0` `libc.so` |
 | **Tier 1 (`F1`–`F9`)** | QEMU TCG `-smp 4` + Intel VT-d (`caching-mode=on`) + `edu` | **PASS=9 FAIL=0** (71 cycles, `VTD_UNITS=1`, `hw_dmar_fault_trapped=1`) |
 | **Tier 2 (`F1`–`F9`)** | QEMU KVM `-cpu host -smp 4` + VT-d (`intremap=on,device-iotlb=on`) + **`SMAP=1 + SMEP=1 + KPTI`** | **PASS=9 FAIL=0** (71 cycles, `VTD_UNITS=1`, `hw_dmar_fault_trapped=1`, `COLD_RESPAWN` `73.7–169.0 ms`) |
-| **Tier 3 (`F10`)** | Bare-metal x86_64 UEFI + VT-d + NVMe | Protocol ready (`docs/EXOPHOENIX-BARE-METAL-CHECKLIST.md`) |
+| **Tier 3 (`F10`)** | Bare-metal x86_64 UEFI + VT-d + NVMe | Pending — see [`docs/HARDWARE_COMPATIBILITY.md`](../../docs/HARDWARE_COMPATIBILITY.md) |
 
 ### Tier 2 KVM+VT-d Performance Highlights (`make qemu-phoenix-kvm`)
 
@@ -171,7 +178,7 @@ Empirical results from `docs/BENCHMARK-EXOPHOENIX-KVM.md` (2-pass `--release` bu
 
 ### Bare-Metal Certification Checklist (`F10`, Pending Physical Hardware)
 
-From `docs/EXOPHOENIX-BARE-METAL-CHECKLIST.md` (`BM-01`–`BM-06`):
+From [`docs/HARDWARE_COMPATIBILITY.md`](../../docs/HARDWARE_COMPATIBILITY.md) (`BM-01`–`BM-06`):
 - **`BM-01`**: Real UEFI boot via `exo-boot`, Invariant TSC verified, `MAX_CORES_RUNTIME <= 256` from ACPI MADT.
 - **`BM-02`**: Real ACPI DMAR / Intel VT-d (`unit_count() >= 1`), NVMe & NIC default-deny, real DMAR fault trapped and victim killed.
 - **`BM-03`**: Real Intel CET `#CP` trap logged into immutable `ExoLedger` P0 zone.

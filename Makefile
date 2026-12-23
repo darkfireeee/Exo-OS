@@ -7,7 +7,7 @@
 #   make qemu    → launch QEMU from the ISO (x86_64, 4 GiB RAM, stdio serial output)
 #   make run     → alias for qemu
 
-.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel sign-kernel verify-kernel _sign_kernel
+.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel sign-kernel verify-kernel _sign_kernel sbom
 
 # ── Tools & Security Profiles (S1: 1 repo, 2 profiles, 0 forks) ──────────────
 EXO_PROFILE ?= pure
@@ -385,6 +385,10 @@ sign-kernel:
 verify-kernel:
 	@$(KERNEL_SIGNER) verify $(KERNEL_BIN_DBG)
 
+## Generate deterministic CycloneDX 1.5 SBOM + SHA256SUMS (target/sbom/).
+sbom:
+	@python3 tools/generate_sbom.py --include-built-artifacts --check
+
 # Internal: signs $(KERNEL_BIN) if the private key exists, otherwise warns (permissive dev mode).
 _sign_kernel:
 	@if [ -f "$(KERNEL_SIGNER_SEED)" ]; then \
@@ -625,6 +629,7 @@ help:
 	@echo "$(GREEN)  make check$(NC)         Run clippy check"
 	@echo "$(GREEN)  make test$(NC)          Run kernel unit tests (panic-abort-tests)"
 	@echo "$(GREEN)  make test-exofs$(NC)    Run filtered ExoFS tests"
+	@echo "$(GREEN)  make sbom$(NC)          Generate CycloneDX 1.5 SBOM + SHA256SUMS"
 	@echo "$(GREEN)  make info$(NC)          Show build information"
 	@echo ""
 	@echo "$(GREEN)Testing:$(NC)"

@@ -1,0 +1,29 @@
+shell reached after 5 s
+shell round-trip OK before injection
+injection point: syscall_rust_handler = 0x21a3f0
+vCPU0 stopped in Ring 0, pid 8, at syscall_rust_handler+0x0
+rip -> 0x10417b, existing `ud2` bytes 0f0b (after __exo_sigreturn_trampoline+0x9); .text untouched
+guest 0xE9 output after injection:
+    | [ExoPhoenix] Faute Ring 0 : Invalid Opcode kernel pid=0x0000000000000008 rip=0x000000000010417b -> tâche tuée, noyau maintenu
+    | init: start crypto_server
+    | init: spawned crypto_server pid=22
+    | crypto_server: boot
+    | crypto_server: registered
+    | e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 3 distinct state(s) in 4 samples
+    CPL3 IF=1 rip=0x10000008090 after _exo_boot_stack_top+0xfffa1c9090
+    CPL0 IF=1 rip=0x146262 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+    CPL0 IF=0 rip=0x1a2425 exo_os_kernel::scheduler::core::switch::schedule_block+0x7a5
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 1
+crypto_server is now pid 22
+shell answers after injection: True
+VERDICT: SURVIVED

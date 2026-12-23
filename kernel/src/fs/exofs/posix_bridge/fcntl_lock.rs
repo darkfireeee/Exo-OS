@@ -107,6 +107,7 @@ impl FcntlLockTable {
     }
 
     fn lock_acquire(&self) {
+        crate::scheduler::sync::held::lock_acquired();
         while self
             .spinlock
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -118,6 +119,7 @@ impl FcntlLockTable {
 
     fn lock_release(&self) {
         self.spinlock.store(0, Ordering::Release);
+        crate::scheduler::sync::held::lock_released();
     }
 
     // ─── Search or create slot for an object_id ───

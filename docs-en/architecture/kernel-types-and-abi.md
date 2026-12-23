@@ -1,6 +1,6 @@
 # Kernel Types & ABI
 
-Exo-OS separates shared contracts across four `#![no_std]` crates so that Ring 0 (`kernel/`), Ring 1 (`drivers/`, `servers/`), and Ring 3 (`libs/`, `userspace/`, `library/std/`) share a single source of truth without circular dependencies.
+Exo-OS separates shared contracts across four `#![no_std]` crates so that Ring 0 (`kernel/`), logical Stratum 1 (`drivers/`, `servers/`, executing in hardware DPL 3), and Stratum 2 / Ring 3 (`libs/`, `userspace/`, `library/std/`) share a single source of truth without circular dependencies.
 
 ---
 
@@ -11,11 +11,11 @@ Exo-OS separates shared contracts across four `#![no_std]` crates so that Ring 0
 | `exo_types` | `libs/exo_types/` | `subtle` (no `blake3` / `chacha20poly1305`) | Fundamental kernel types: addresses, capabilities, `IpcMessage`, `ObjectId`, `FixedString`, `FixedVec`, `PollFd`, `EpollEventAbi`, `IoVec`, `SsrHeader`. |
 | `exo-abi` | `libs/exo-abi/` | None (leaf crate) | Syscall numbers (`0..=549`), `errno` constants, `CapObjectType`, POSIX constants, and `syscall_arch` inline stubs. |
 | `exo-wire` | `libs/exo-wire/` | `exo-abi` | Canonical `#[repr(C)]` IPC wire protocol layouts (`audio`, `crypto`, `display`, `input`, `ipc`, `net`, `netgrant`, `storage`, `tty`). |
-| `exo-srv-rt` | `libs/exo-srv-rt/` | `exo-abi`, `exo-wire` | Shared Ring 1 `#![no_std]` micro-runtime (`_exo_ring1_entry`, `boot_log`, `register_endpoint`, `lookup_endpoint`, `recv_ipc_timeout`, `send_reply`, `peer_service_class`, `peer_restrictions`, panic handler macros). |
+| `exo-srv-rt` | `libs/exo-srv-rt/` | `exo-abi`, `exo-wire` | Shared logical Stratum 1 (DPL 3) `#![no_std]` micro-runtime (`_exo_ring1_entry`, `boot_log`, `register_endpoint`, `lookup_endpoint`, `recv_ipc_timeout`, `send_reply`, `peer_service_class`, `peer_restrictions`, panic handler macros). |
 | `syscall_abi` | `servers/syscall_abi/` | Facade over `exo-abi`, `exo-wire`, `exo-srv-rt` | Backward-compatible re-export facade preserving `cap_abi`, `display_abi`, and `netgrant_abi` namespaces. |
 
 > [!NOTE]
-> `exo-srv-rt` is specifically for Ring 1 `#![no_std]` servers and drivers. Ring 3 userspace applications using `std` rely on `libs/exo-rt/` (which provides `GenericTcb` TLS, 0-syscall `SignalTcb`, and `std` substrate hooks).
+> `exo-srv-rt` is specifically for logical Stratum 1 (hardware DPL 3) `#![no_std]` servers and drivers. Stratum 2 / Ring 3 userspace applications using `std` rely on `libs/exo-rt/` (which provides `GenericTcb` TLS, 0-syscall `SignalTcb`, and `std` substrate hooks).
 
 ---
 
@@ -29,7 +29,7 @@ All three address types are `#[repr(transparent)]` newtypes with no implicit con
 | :--- | :---: | :--- |
 | `PhysAddr(pub u64)` | `u64` | CPU-visible DRAM physical address. **Never** write into a device DMA register. Helpers: `offset()`, `align_up()`, `is_aligned()`. |
 | `IoVirtAddr(pub u64)` | `u64` | Device-visible I/O virtual address translated by the IOMMU. **Only** address allowed in DMA registers; obtained only via `SYS_DMA_ALLOC` or `SYS_DMA_MAP`. `from_raw()` is `pub(crate)`. |
-| `VirtAddr(pub usize)` | `usize` | Process virtual address (Ring 1 / Ring 3). `is_userspace()` checks `<= 0x0000_7FFF_FFFF_FFFF`. |
+| `VirtAddr(pub usize)` | `usize` | Process virtual address (DPL 3 / userspace). `is_userspace()` checks `<= 0x0000_7FFF_FFFF_FFFF`. |
 
 ### Capabilities (`libs/exo_types/src/cap.rs`)
 

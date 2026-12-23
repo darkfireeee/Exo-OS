@@ -1,0 +1,30 @@
+shell reached after 5 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x184500
+.text corrupted at 0x184500: 5541574156415541 -> 0f0b0f0b0f0b0f0b
+.text at 0x184500 afterwards: 0f0b0f0b0f0b0f0b -> STILL CORRUPTED
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  e x o   p h o e n i x   s w i t c h  
+    | Initiating manual ExoPhoenix 3-Strata A/B switch (SYS_PHOENIX_FORCE=523)...
+    | [EXO_PHOENIX_SLA] CYCLE=1 REASON=FORCE S0_FREEZE_US=2429 S0_FORGE_US=156137 S0_TOTAL_US=163545 CRYPTO_US=9268 S1_TOTAL_US=172919 FULL_S2_US=172966 DEGRADED=0 RESULT=PASS EPOCH=2 S1_ONLINE=7 MODE=SOFT_FORCE SMP=4 ACCEL=TCG S0_US=163545 S1_RESPAWN_US=9374 S2_RECONVERGE_US=47 HEALED=0 MIRROR_BYTES=4300454
+    | init_server: strate2 converged (t6)
+    | [OK] ExoPhoenix 3-Strata switch completed.
+    |   Last Cycle ID   : 1 (epoch=2, degraded=0)
+    |   Strate 0 (Ring0): 163545 us (freeze=2429 us, forge=156137 us)
+    |   Strate 0+1 SLA  : 172919 us (crypto=9268 us)
+    |   Full S2 Signal  : 172966 us
+    | exosh:/$  e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x143642 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+RESURRECTION_OK printed: False
+shell answers after injection: True
+VERDICT: ALIVE BUT .text LEFT CORRUPTED

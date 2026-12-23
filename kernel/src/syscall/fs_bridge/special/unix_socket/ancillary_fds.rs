@@ -348,7 +348,7 @@ pub fn fs_unix_sendmsg(
 }
 
 fn fail_recvmsg(
-    guard: spin::mutex::MutexGuard<'_, ()>,
+    guard: spin::MutexGuard<'_, ()>,
     pid: u32,
     received: &[(i32, u32)],
     has_fd_table: bool,

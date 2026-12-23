@@ -1,4 +1,4 @@
-# Userspace Crates, Ring 1 Servers, and Coreutils
+# Userspace Crates, Logical Stratum 1 Servers, and Coreutils
 
 This reference inventories the **actual crates, servers, and CLI binaries** present in the Exo-OS repository (verified against `Cargo.toml`, `libs/Cargo.toml`, `servers/`, and `userspace/apps/coreutils/src/bin/`).
 
@@ -6,13 +6,16 @@ This reference inventories the **actual crates, servers, and CLI binaries** pres
 
 ## 1. Workspaces Overview
 
-Exo-OS uses **three separate Cargo workspaces** to isolate `#![no_std]` kernel/server builds from mixed `std`/`no_std` libraries and `wayland-rs`:
+Exo-OS uses **six separate lockfile-pinned Cargo workspaces** to isolate `#![no_std]` kernel/server/bootloader builds from mixed `std`/`no_std` libraries, `wayland-rs`, userspace coreutils, and compliance tests:
 
-| Workspace | Manifest | Excluded Directories |
-| :--- | :--- | :--- |
-| **Root workspace** | `Cargo.toml` | `libs`, `libs/wayland-rs`, `library`, `library/std`, `tests/exo-compliance` |
-| **Shared libraries** | `libs/Cargo.toml` | `musl-exo` (C project), `vendors`, `wayland-rs` |
-| **Wayland stack** | `libs/wayland-rs/Cargo.toml` | — (14 member crates) |
+| Workspace | Manifest | Lockfile | Scope / Excluded Directories |
+| :--- | :--- | :--- | :--- |
+| **Root workspace** | `Cargo.toml` | `Cargo.lock` | Excludes `libs`, `libs/wayland-rs`, `library`, `library/std`, `tests/exo-compliance` |
+| **UEFI/BIOS Bootloader** | `exo-boot/Cargo.toml` | `exo-boot/Cargo.lock` | Standalone `#![no_std]` bootloader |
+| **Shared libraries** | `libs/Cargo.toml` | `libs/Cargo.lock` | Excludes `musl-exo` (C project), `vendors`, `wayland-rs` |
+| **Wayland stack** | `libs/wayland-rs/Cargo.toml` | `libs/wayland-rs/Cargo.lock` | 14 member crates |
+| **Userspace** | `userspace/Cargo.toml` | `userspace/Cargo.lock` | `apps/coreutils` (`33` `std` binaries) |
+| **Compliance runner** | `tests/exo-compliance/Cargo.toml` | `tests/exo-compliance/Cargo.lock` | In-guest compliance & qualification runner |
 
 ---
 
@@ -24,10 +27,10 @@ Exo-OS uses **three separate Cargo workspaces** to isolate `#![no_std]` kernel/s
 | :--- | :--- | :--- |
 | **ABI, wire, font, UI & formats (Wave W0)** | `exo-abi` | Core ABI definitions |
 | | `exo-wire` | IPC wire encoding |
-| | `exo-srv-rt` | Server runtime ABI helpers |
+| | `exo-srv-rt` | Logical Stratum 1 (DPL 3) server runtime ABI helpers |
 | | `exo-font` | Shared bitmap/font rendering (used by `fb_server`) |
 | | `exo-ui` | 2D UI toolkit (used by `exo_compositor`; `-O3` in dev profile) |
-| | `exo-verity` | Verity/integrity helpers |
+| | `exo-verity` | Ed25519 + SHA-512 verified-boot checks |
 | | `exo-partition` | Partition table parsing |
 | | `exo-fscrypt` | Filesystem encryption primitives |
 | | `exo-fs-formats` | Shared filesystem format definitions |
@@ -37,6 +40,7 @@ Exo-OS uses **three separate Cargo workspaces** to isolate `#![no_std]` kernel/s
 | | `exo-observability` | Telemetry & observability helpers |
 | | `exo-service-catalog` | Service catalog definitions |
 | **ExoPhoenix SSR** | `exo-phoenix-ssr` | Fault-tolerance SSR contracts (`#![no_std]`) |
+| **Kernel locks** | `exo-spin` | `spin` with held-lock accounting, kernel only (`#![no_std]`) |
 | **Ring 3 userspace runtime** | `exo-alloc` | Pure-Rust `GlobalAlloc` over `SYS_MMAP`/`SYS_MREMAP`/`SYS_MUNMAP` |
 | | `exo-syscall` | Userspace syscall wrappers |
 | | `exo-rt` | Userspace runtime startup |
@@ -52,21 +56,21 @@ Exo-OS uses **three separate Cargo workspaces** to isolate `#![no_std]` kernel/s
 
 ### 2.3 Doc-vs-Code Correction vs `SPEC-EXO-CRATES-STRATA.md`
 
-`docs/Vision v0.2.0/SPEC-EXO-CRATES-STRATA.md` describes five native Ring 3 crates: `exo-alloc`, `exo-net`, `exo-crypto`, `exo-fs`, and `exo-runtime`.
+`docs/archive/Vision v0.2.0/SPEC-EXO-CRATES-STRATA.md` describes five native Ring 3 crates: `exo-alloc`, `exo-net`, `exo-crypto`, `exo-fs`, and `exo-runtime`.
 
 - **Actually implemented in `libs/`:** `exo-alloc` only.
-- **Not present in `libs/`:** `exo-net`, `exo-crypto`, `exo-fs`, and `exo-runtime`. Applications instead use native Rust `std` (`std::net`, `std::fs`, `std::thread`, `std::os::exo`) directly against Ring 0/1 syscalls and IPC servers.
+- **Not present in `libs/`:** `exo-net`, `exo-crypto`, `exo-fs`, and `exo-runtime`. Applications instead use native Rust `std` (`std::net`, `std::fs`, `std::thread`, `std::os::exo`) directly against Ring 0 syscalls and logical Stratum 1 IPC servers.
 
 ---
 
 ## 3. Actual Servers in `servers/` (20 crates)
 
-Every directory under `servers/` is a member of the root `Cargo.toml` workspace:
+Every directory under `servers/` is a member of the root `Cargo.toml` workspace (system servers run in logical Stratum 1 / hardware DPL 3):
 
 | Server Directory | Role |
 | :--- | :--- |
-| `audio_server` | Intel HDA audio server (Ring 1 Wave 4) |
-| `crypto_server` | Cryptographic primitives (XChaCha20, Ed25519, TLS, BLAKE3) |
+| `audio_server` | Intel HDA audio server (Stratum 1 Wave 4) |
+| `crypto_server` | Cryptographic primitives (XChaCha20-Poly1305, Ed25519, BLAKE3, internal `ExoIPC-KX`) |
 | `device_server` | Hardware device enumeration and management |
 | `exo_compositor` | Stratum 2 isolated Wayland & desktop compositor (`std`, zero MMIO) |
 | `exo_shield` | NGAV module, AI containment, behavioral monitoring & forensics |
@@ -77,12 +81,12 @@ Every directory under `servers/` is a member of the root `Cargo.toml` workspace:
 | `init_server` | PID 1 root supervisor, DAG service orchestration, fault recovery |
 | `input_server` | Keyboard and mouse event multiplexer |
 | `ipc_router` | IPC message routing and endpoint name registry |
-| `memory_server` | Ring 1 shared memory allocation and management |
+| `memory_server` | Logical Stratum 1 shared memory allocation and management |
 | `network_server` | ExoNet network stack (`smoltcp`, IP/TCP/UDP/DHCP/ICMP/routing) |
-| `scheduler_server` | Ring 1 cooperative scheduling service |
+| `scheduler_server` | Logical Stratum 1 cooperative scheduling service |
 | `syscall_abi` | Shared `#![no_std]` syscall ABI definitions (workspace crate) |
 | `tty_server` | Virtual terminal manager and ANSI emulation |
-| `usb_server` | xHCI USB host controller server (Ring 1 Wave 4) |
+| `usb_server` | xHCI USB host controller server (Stratum 1 Wave 4) |
 | `vfs_server` | Virtual File System bridged over ExoFS |
 | `virtio_drivers` | VirtIO control plane & VirtIO-GPU scanout/flush |
 
@@ -100,4 +104,4 @@ Package `exo-coreutils` (`userspace/apps/coreutils/Cargo.toml`) compiles against
 | **Text & Shell Utilities (7)** | `clear`, `echo`, `false`, `grep`, `sleep`, `true`, `wc` |
 | **System, Process & Diagnostics (12)** | `calendar`, `exo`, `ipc-stat`, `kill`, `meminfo`, `ps`, `sync`, `syscall-stat`, `top`, `uname`, `uptime`, `whoami` |
 
-> **Doc-vs-code correction:** Both `README.md` and `docs/std_integration.md` state that there are **35** coreutils binaries. The actual count of `.rs` entry points in `userspace/apps/coreutils/src/bin/` is **33**.
+> **Doc-vs-code correction:** Legacy `docs/archive/std_integration.md` stated **35** coreutils binaries. The actual count of `.rs` entry points in `userspace/apps/coreutils/src/bin/` is **33**.

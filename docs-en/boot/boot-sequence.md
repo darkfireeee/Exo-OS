@@ -1,8 +1,8 @@
 # Exo-OS End-to-End Boot Sequence
 
-This document traces the complete Exo-OS boot sequence from firmware power-on through `exo-boot`, Ring 0 kernel initialization, userspace dynamic loading, and PID 1 (`init_server`) Ring 1 / Stratum 2 service startup.
+This document traces the complete Exo-OS boot sequence from firmware power-on through `exo-boot`, Ring 0 kernel initialization, userspace dynamic loading, and PID 1 (`init_server`) logical Stratum 1 (hardware DPL 3) / Stratum 2 service startup.
 
-> **Doc vs. Code Note**: Where older French documents (`docs/exo-boot/BOOT_SEQUENCE.md`, `docs/Vision v0.2.0/BOOT_SEQUENCE_STRATA.md`) differ from the current Rust implementation, this reference follows the actual code and calls out the difference inline.
+> **Doc vs. Code Note**: Where older French documents (`docs/archive/exo-boot/BOOT_SEQUENCE.md`, `docs/archive/Vision v0.2.0/BOOT_SEQUENCE_STRATA.md`) differ from the current Rust implementation, this reference follows the actual code and calls out the difference inline.
 
 ---
 
@@ -85,7 +85,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 6. Boot APs (SMP).
 7. Return `BootInfo` to `kernel_main()`, which then attaches the early framebuffer (`boot_display::attach_framebuffer`) and prints `ARCH` OK.
 
-### 2.3 Phases 2–7 — Layered Kernel Initialization (`kernel/src/boot_seq.rs::kernel_init`)
+### 2.3 Phases 2–8 — Layered Kernel Initialization (`kernel/src/boot_seq.rs::kernel_init`)
 
 | Phase | Subsystems Initialized | Key Invariants / Notes |
 |-------|------------------------|------------------------|
@@ -100,8 +100,9 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 | **5 / 5b** | `security::security_init()`, `init_futex_seed()`, `start_integrity_monitor()`, `exophoenix::stage0::stage0_init_all_steps(true)` | Security initialized **before** IPC; Stage 0 IOMMU blocking domain; prints `SECURITY` and `STAGE0` OK |
 | **6** | `ipc::ring::spsc::init_spsc_rings()`, allocate 1 MiB SHM pool (`order = 8`), `ipc::ipc_init()`, install scheduler & VMM SHM hooks | Prints `IPC` OK |
 | **7** | `fs::exofs::exofs_init()`, `exophoenix::forge::seed_kernel_a_image_blob()`, register `EXO_ELF_LOADER` & `FileFaultProvider`, `fs_bridge_init()`, `net_bridge_preinit()` | Prints `FS` OK |
+| **8** | `exophoenix::golden_mirror::init_golden_mirror()` | Seals the ExoPhoenix reference copy **before** any user process; prints `PHOENIX MIRROR` OK only if complete |
 
-> **Doc vs. Code Note**: `BOOT_SEQUENCE_STRATA.md` described 9 kernel phases where `ipc_broker` (PID 2) and `vfs_server` (PID 3) were started inside Ring 0 phases 8–9. In the actual code, `kernel_init()` initializes phases 2–7 in-kernel, then `userspace_boot::boot_userspace()` starts **only PID 1** (`/sbin/exo-init-server`), which spawns all other services in userspace.
+> **Doc vs. Code Note**: `BOOT_SEQUENCE_STRATA.md` described 9 kernel phases where `ipc_broker` (PID 2) and `vfs_server` (PID 3) were started inside Ring 0 phases 8–9. In the actual code, `kernel_init()` initializes phases 2–8 in-kernel, then `userspace_boot::boot_userspace()` starts **only PID 1** (`/sbin/exo-init-server`), which spawns all other services in userspace.
 
 ---
 

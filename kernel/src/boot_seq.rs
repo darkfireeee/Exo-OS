@@ -187,6 +187,18 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     }
     debug_e9_byte(b'@');
     crate::arch::x86_64::boot_display::stage_ok("FS");
+
+    // ── Phase 8: ExoPhoenix reference copy ──────────────────────────────────
+    // Sealed before the first user process: sealing at the first switch would turn any earlier
+    // corruption of `.text` into the trusted reference.
+    crate::exophoenix::golden_mirror::init_golden_mirror();
+    if crate::exophoenix::golden_mirror::is_complete() {
+        crate::arch::x86_64::boot_display::stage_ok("PHOENIX MIRROR");
+    } else {
+        crate::arch::x86_64::terminal::debug_write(
+            "[ExoPhoenix] miroir de référence INCOMPLET au démarrage\n".as_bytes(),
+        );
+    }
 }
 
 #[cfg(all(target_os = "none", not(kani)))]
@@ -220,12 +232,7 @@ fn debug_e9_usize(mut n: usize) {
 #[panic_handler]
 fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
     disable_interrupts();
-    if crate::exophoenix::ssr::validate_layout_v7().is_ok() {
-        let rip_here = read_rip();
-        let cr2 = crate::arch::x86_64::read_cr2();
-        let cpu = crate::arch::x86_64::smp::percpu::try_current_cpu_id().unwrap_or(0) as u64;
-        crate::exophoenix::ssr::record_emergency_crash(0x5041_4E49, rip_here, cr2, cpu);
-    }
+    let rip_here = read_rip();
     debug_e9_str(b"\n\x1B[1;31m*** KERNEL PANIC ***\x1B[0m ");
     if let Some(loc) = info.location() {
         debug_e9_str(loc.file().as_bytes());
@@ -237,6 +244,12 @@ fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
         debug_e9_str(b"<location inconnue>");
     }
     debug_e9_byte(b'\n');
+    crate::exophoenix::task_kill::kill_faulting_task("panic Rust", rip_here);
+    if crate::exophoenix::ssr::validate_layout_v7().is_ok() {
+        let cr2 = crate::arch::x86_64::read_cr2();
+        let cpu = crate::arch::x86_64::smp::percpu::try_current_cpu_id().unwrap_or(0) as u64;
+        crate::exophoenix::ssr::record_emergency_crash(0x5041_4E49, rip_here, cr2, cpu);
+    }
     halt_cpu()
 }
 

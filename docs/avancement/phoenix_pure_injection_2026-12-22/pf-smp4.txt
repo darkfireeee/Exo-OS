@@ -1,0 +1,25 @@
+shell reached after 5 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x184500
+vCPU0 stopped in Ring 0 (cs=0x8) at exo_os_kernel::syscall::handlers::creds_info::sys_uname+0x0
+rip -> 0xffffdead00000000 (unmapped)
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+    | [ExoPhoenix] Kernel A effondré: #PF kernel : non récupérable
+    | [ExoPhoenix] Core 0: heartbeat Kernel A arrêté
+    | [ExoPhoenix] Handoff déclenché, IOMMU verrouillé
+    | [ExoPhoenix] ExoFS propre vérifié, image Kernel A rechargée
+    | [ExoPhoenix] Kernel A relancé depuis image saine
+    | [ExoPhoenix] RESURRECTION_OK
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x143d92 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+RESURRECTION_OK printed: True
+shell answers after injection: False
+VERDICT: DID NOT SURVIVE

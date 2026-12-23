@@ -18,6 +18,8 @@ members = [
     "exo-service-catalog",
     # ExoPhoenix SSR library (GI-01 Step 10)
     "exo-phoenix-ssr",
+    # Held-lock accounting for the kernel (`spin` replacement)
+    "exo-spin",
     # Ring3 libraries — userspace runtime
     "exo-alloc",
     "exo-syscall",
