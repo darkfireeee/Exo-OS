@@ -48,6 +48,7 @@ pub(super) fn service_class_for_endpoint_name(name: &[u8]) -> Option<crate::secu
         }
         b"audio_server" => Some(crate::security::ServiceClass::AudioServer),
         b"usb_server" => Some(crate::security::ServiceClass::UsbServer),
+        b"net_policy_server" => Some(crate::security::ServiceClass::NetPolicyServer),
         _ => None,
     }
 }
@@ -129,6 +130,10 @@ fn pcb_name_matches_service_class(
             n.starts_with(b"audio_server") || n.starts_with(b"audio-server")
         }
         ServiceClass::UsbServer => n.starts_with(b"usb_server") || n.starts_with(b"usb-server"),
+        // PROCESS_NAME_LEN (16) truncates "net_policy_server".
+        ServiceClass::NetPolicyServer => {
+            n.starts_with(b"net_policy_serv") || n.starts_with(b"net-policy-serv")
+        }
         ServiceClass::InitServer | ServiceClass::Unknown => false,
     }
 }

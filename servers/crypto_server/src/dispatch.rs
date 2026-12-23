@@ -9,6 +9,7 @@ use crate::tls;
 use crate::tls_handler::{
     tls_close_reply, tls_decrypt_reply, tls_encrypt_reply, tls_handshake_reply, tls_init_reply,
 };
+use crate::tls_server_key::{self, ServerKeyError};
 use crate::verify::{
     abort_verify_context, alloc_verify_context, append_verify_context, clear_all_verify_contexts,
     finalize_verify_context, VERIFY_MAX_MESSAGE, VERIFY_OP_ABORT, VERIFY_OP_BEGIN, VERIFY_OP_FINAL,
@@ -21,7 +22,8 @@ use crate::wire::{
     CRYPTO_KEY_REVOKE, CRYPTO_KEY_REVOKE_OWNER, CRYPTO_KEY_ROTATE, CRYPTO_KEY_STATS, CRYPTO_OK,
     CRYPTO_PROTOCOL_VERSION, CRYPTO_RANDOM, CRYPTO_REPLY_DATA_SIZE, CRYPTO_SERVER_PID, CRYPTO_SIGN,
     CRYPTO_TLS_CLOSE, CRYPTO_TLS_DECRYPT, CRYPTO_TLS_ENCRYPT, CRYPTO_TLS_HANDSHAKE,
-    CRYPTO_TLS_INIT, CRYPTO_VERIFY, IPC_REPLY_TIMEOUT_MS, PHOENIX_WAKE_ENTROPY,
+    CRYPTO_TLS_INIT, CRYPTO_TLS_SERVER_PUBKEY, CRYPTO_TLS_SERVER_SIGN, CRYPTO_VERIFY,
+    IPC_REPLY_TIMEOUT_MS, PHOENIX_WAKE_ENTROPY,
 };
 use crate::xchacha20::{self, NONCE_SIZE, TAG_SIZE};
 
@@ -38,6 +40,8 @@ pub struct DispatchHooks {
     pub cap_check: fn(&syscall::ExoCapTokenWire, u32, u32, u32) -> i64,
     pub peer_restrictions: fn(u32) -> u32,
     pub get_random: fn(&mut [u8]) -> bool,
+    /// Hardware-seeded entropy only (TLS server identity key creation).
+    pub get_hw_random: fn(&mut [u8]) -> bool,
 }
 
 fn live_cap_check(
@@ -54,6 +58,7 @@ pub const LIVE_HOOKS: DispatchHooks = DispatchHooks {
     cap_check: live_cap_check,
     peer_restrictions: syscall::peer_restrictions,
     get_random: crate::secure_random,
+    get_hw_random: crate::secure_random_hw,
 };
 
 #[inline]
@@ -142,6 +147,14 @@ pub fn phoenix_wake_params_from_payload(payload: &[u8]) -> Option<(u64, u64)> {
     let entropy = read_u64_le(payload, 0)?;
     let timestamp = read_u64_le(payload, 8).unwrap_or(0);
     Some((entropy, timestamp))
+}
+
+fn server_key_status(err: ServerKeyError) -> u32 {
+    match err {
+        ServerKeyError::Entropy => CRYPTO_ERR_CRYPTO_FAULT,
+        ServerKeyError::NotOwner | ServerKeyError::NoKey => CRYPTO_ERR_KEY_INVALID,
+        ServerKeyError::NotCertificateVerify => CRYPTO_ERR_ARGS,
+    }
 }
 
 pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
@@ -511,6 +524,24 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
         CRYPTO_TLS_DECRYPT => {
             tls_decrypt_reply(payload, caller_principal, &mut reply);
         }
+        CRYPTO_TLS_SERVER_PUBKEY => {
+            match tls_server_key::public_key(caller_principal, hooks.get_hw_random) {
+                Ok(public_key) => {
+                    reply.status = CRYPTO_OK;
+                    reply.write_data(&public_key);
+                }
+                Err(err) => reply.status = server_key_status(err),
+            }
+        }
+        CRYPTO_TLS_SERVER_SIGN => {
+            match tls_server_key::sign_certificate_verify(caller_principal, payload) {
+                Ok(signature) => {
+                    reply.status = CRYPTO_OK;
+                    reply.write_data(&signature);
+                }
+                Err(err) => reply.status = server_key_status(err),
+            }
+        }
         CRYPTO_KEY_REVOKE => {
             let Some(key_handle) = read_u32_le(payload, 0) else {
                 reply.status = CRYPTO_ERR_ARGS;
@@ -543,6 +574,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
         }
         CRYPTO_KEY_REVOKE_OWNER => {
             let revoked = keystore::revoke_all_for_owner(caller_principal);
+            let _ = tls_server_key::revoke_for_owner(caller_principal);
             reply.status = CRYPTO_OK;
             reply.key_handle = revoked;
         }
@@ -569,6 +601,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 xchacha20::xchacha20_reseed_with_timestamp(entropy, timestamp);
                 let _ = keystore::revoke_all_pre_phoenix();
                 let _ = tls::close_all_pre_phoenix();
+                let _ = tls_server_key::revoke_all();
                 let _ = clear_all_verify_contexts();
                 let new_epoch = PHOENIX_EPOCH_ID.fetch_add(1, Ordering::AcqRel) + 1;
                 reply.status = CRYPTO_OK;

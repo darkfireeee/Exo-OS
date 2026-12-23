@@ -1,6 +1,6 @@
 //! ExoCordon IPC authorization DAG for `ipc_router`.
 //!
-//! Strictly mirrors `kernel/src/security/ipc_policy.rs::POLICY` (118 directed pairs)
+//! Strictly mirrors `kernel/src/security/ipc_policy.rs::POLICY` (122 directed pairs)
 //! and separates **sender PID classification** (kernel-attested via `peer_service_class`)
 //! from **destination endpoint classification** (dynamic registry + canonical endpoints
 //! from `libs/exo-wire/src/ipc.rs`).
@@ -39,6 +39,7 @@ pub enum ServiceId {
     Audio         = 16,
     Usb           = 17,
     ExoCompositor = 18,
+    NetPolicy     = 19,
 }
 
 impl ServiceId {
@@ -62,6 +63,7 @@ impl ServiceId {
             16 => Some(Self::Audio),
             17 => Some(Self::Usb),
             18 => Some(Self::ExoCompositor),
+            19 => Some(Self::NetPolicy),
             _  => None,
         }
     }
@@ -88,6 +90,7 @@ impl ServiceId {
             syscall::SVC_EXO_COMPOSITOR   => Some(Self::ExoCompositor),
             syscall::SVC_AUDIO_SERVER     => Some(Self::Audio),
             syscall::SVC_USB_SERVER       => Some(Self::Usb),
+            syscall::SVC_NET_POLICY_SERVER => Some(Self::NetPolicy),
             _ => None,
         }
     }
@@ -132,6 +135,7 @@ pub fn service_id_for_name(name: &[u8]) -> Option<ServiceId> {
         b"exosh" | b"exosh_input_reply" => Some(ServiceId::Exosh),
         b"audio_server" => Some(ServiceId::Audio),
         b"usb_server" => Some(ServiceId::Usb),
+        b"net_policy_server" => Some(ServiceId::NetPolicy),
         b"exo_compositor" | b"exo_compositor_input" => Some(ServiceId::ExoCompositor),
         _ => None,
     }
@@ -176,7 +180,7 @@ impl AuthEdge {
     }
 }
 
-/// ExoCordon DAG — EXACT mirror of `kernel/src/security/ipc_policy.rs::POLICY` (118 pairs).
+/// ExoCordon DAG — EXACT mirror of `kernel/src/security/ipc_policy.rs::POLICY` (122 pairs).
 ///
 /// Checked in CI by `tools/check_ipc_policy_mirror.py`.
 /// Quota conventions (router-local QoS):
@@ -184,7 +188,7 @@ impl AuthEdge {
 ///   50_000   — infrastructure services (fs, crypto, network)
 ///   100_000  — display/input services (tty, fb, input)
 ///   500_000+ — drivers and shell (high throughput)
-static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
+static AUTHORIZED_GRAPH: [AuthEdge; 122] = [
     // ── Init <-> core services (requests + replies) ──────────────────────────
     AuthEdge::new(ServiceId::Init,      ServiceId::Memory,        4, 10_000),
     AuthEdge::new(ServiceId::Memory,    ServiceId::Init,          2, 50_000),
@@ -334,6 +338,10 @@ static AUTHORIZED_GRAPH: [AuthEdge; 118] = [
     AuthEdge::new(ServiceId::Memory,        ServiceId::ExoCompositor, 2, 100_000),
     AuthEdge::new(ServiceId::Exosh,         ServiceId::ExoCompositor, 4, 500_000),
     AuthEdge::new(ServiceId::ExoCompositor, ServiceId::Exosh,     4, 500_000),
+    AuthEdge::new(ServiceId::Init,          ServiceId::NetPolicy, 4, 10_000),
+    AuthEdge::new(ServiceId::NetPolicy,     ServiceId::Init,      2, 50_000),
+    AuthEdge::new(ServiceId::NetPolicy,     ServiceId::Network,   2, 50_000),
+    AuthEdge::new(ServiceId::Network,       ServiceId::NetPolicy, 2, 50_000),
 ];
 
 const _: () = assert!(
@@ -342,8 +350,8 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    AUTHORIZED_GRAPH.len() == 118,
-    "ExoCordon DAG must remain an exact mirror of the 118 kernel ipc_policy.rs pairs"
+    AUTHORIZED_GRAPH.len() == 122,
+    "ExoCordon DAG must remain an exact mirror of the 122 kernel ipc_policy.rs pairs"
 );
 
 /// Refill interval for per-edge quotas (1 second in monotonic nanoseconds).
@@ -513,7 +521,8 @@ pub fn endpoint_owner_of(endpoint: u32) -> Option<Pid> {
 /// - `5`  `memory_server`, `6` `device_server`, `7` `network_server`, `8` `scheduler_server`,
 /// - `10` `exo_shield`, `11` `input_server`, `12` `tty_server`,
 /// - `13`/`14`/`15`/`21` `virtio`/`net`/`loopback`/`e1000` drivers,
-/// - `16` `audio_server`, `17` `ps2_driver`, `18` `usb_server`, `20` `fb_server`.
+/// - `16` `audio_server`, `17` `ps2_driver`, `18` `usb_server`, `19` `net_policy_server`,
+///   `20` `fb_server`.
 ///
 /// Endpoint IDs are strictly distinct from `ServiceId` discriminants and PIDs:
 /// e.g. endpoint `3` is `Vfs`, endpoint `4` is `Crypto`, and endpoint `5` is `Memory`.
@@ -546,6 +555,7 @@ pub fn service_id_of_endpoint(endpoint: u32) -> Option<ServiceId> {
         syscall::AUDIO_SERVER_ENDPOINT => Some(ServiceId::Audio),
         syscall::PS2_DRIVER_IRQ_CHANNEL => Some(ServiceId::Ps2),
         syscall::USB_SERVER_ENDPOINT => Some(ServiceId::Usb),
+        syscall::NET_POLICY_SERVER_ENDPOINT => Some(ServiceId::NetPolicy),
         syscall::FB_SERVER_ENDPOINT => Some(ServiceId::Fb),
         _ => None,
     }

@@ -57,7 +57,9 @@ Requests arrive in a 240-byte `CryptoRequest` (`40`-byte header + `200`-byte pay
 | `13` | `CRYPTO_KEY_STATS` | Empty | `20` bytes LE: `active, expired, revoked, free, active_counter` |
 | `14` | `CRYPTO_TLS_ENCRYPT` | `[0..4]` `session_handle`, `[4..6]` `len`, `[6..]` plaintext | `nonce[24] \|\| ct[len] \|\| tag[16]` (deterministic counter nonce + AAD) |
 | `15` | `CRYPTO_TLS_DECRYPT` | `[0..4]` `session_handle`, `[4..6]` `len`, `[6..]` record | Decrypted plaintext (`CRYPTO_ERR_AUTH` on tamper or replay) |
-| `255` | `PHOENIX_WAKE_ENTROPY` | Ring 0 only (`sender_pid == 0`, `IPC_SEND \| IPC_MANAGE`): `entropy[8] \|\| timestamp[8]` | Reseeds AEAD, revokes keys/sessions/verify contexts, returns `epoch_id[8]` |
+| `16` | `CRYPTO_TLS_SERVER_PUBKEY` | Empty | `32` bytes: Ed25519 public key of the TLS server identity key, created on first call from hardware-seeded entropy and bound to the caller (`CRYPTO_ERR_CRYPTO_FAULT` without a hardware seed, `CRYPTO_ERR_KEY_INVALID` for another caller) |
+| `17` | `CRYPTO_TLS_SERVER_SIGN` | TLS 1.3 server `CertificateVerify` input (`98 + 32` or `98 + 48` bytes) | `64`-byte Ed25519 signature; any other message is `CRYPTO_ERR_ARGS` |
+| `255` | `PHOENIX_WAKE_ENTROPY` | Ring 0 only (`sender_pid == 0`, `IPC_SEND \| IPC_MANAGE`): `entropy[8] \|\| timestamp[8]` | Reseeds AEAD, revokes keys/sessions/verify contexts and the TLS server key, returns `epoch_id[8]` |
 
 Status codes: `0 = CRYPTO_OK`, `1 = CRYPTO_ERR_ARGS`, `2 = CRYPTO_ERR_KEY_INVALID`, `3 = CRYPTO_ERR_AUTH`, `4 = CRYPTO_ERR_CAP`, `5 = CRYPTO_ERR_BUSY`, `6 = CRYPTO_ERR_CRYPTO_FAULT`.
 

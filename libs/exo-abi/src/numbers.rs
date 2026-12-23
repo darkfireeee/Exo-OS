@@ -1,10 +1,10 @@
-//! Canonical Exo-OS x86_64 system call numbers (`0..550`) and classifiers.
+//! Canonical Exo-OS x86_64 system call numbers (`0..=550`) and classifiers.
 //!
 //! Single source of truth shared by Ring 0 (`kernel`), Ring 1 (`servers/syscall_abi`),
 //! Ring 3 (`libs/exo-syscall`, `loader`, `library/std`), and `tests/exo-compliance`.
 
 /// Total dispatch table size (`0..=549`).
-pub const SYSCALL_TABLE_SIZE: usize = 550;
+pub const SYSCALL_TABLE_SIZE: usize = 551;
 
 /// Invalid syscall sentinel (returns `-ENOSYS`).
 pub const SYSCALL_INVALID: u64 = u64::MAX;
@@ -393,6 +393,15 @@ pub const SYS_PCI_FIND_DEVICE: u64 = 547;
 pub const SYS_IOPORT_READ: u64 = 548;
 pub const SYS_IOPORT_WRITE: u64 = 549;
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Network policy (550) — network/TLS plan phase 4
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `net_resolve(name, name_len, port, addrs_out, addrs_cap, flags)`: resolve a
+/// host name through the network policy Arbiter. On success the returned IPv4
+/// addresses (4 bytes each, network order) are admitted for the caller and the
+/// return value is their count; otherwise a negative errno.
+pub const SYS_NET_RESOLVE: u64 = 550;
 // ─────────────────────────────────────────────────────────────────────────────
 // Canonical Ring 1 / Runtime Aliases
 // ─────────────────────────────────────────────────────────────────────────────

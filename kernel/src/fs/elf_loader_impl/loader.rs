@@ -14,7 +14,7 @@ use crate::memory::virt::UserAddressSpace;
 use crate::memory::{Frame, PAGE_SIZE};
 use crate::process::lifecycle::exec::{ElfLoadError, ElfLoadResult, ElfLoader};
 
-use super::cache::{load_blob_cached, read_blob_from_cache, start_program};
+use super::cache::{image_identity, load_blob_cached, read_blob_from_cache, start_program};
 use super::image::{install_anon_rw_vma, install_elf_image, install_stack_vma};
 use super::parser::{
     compute_et_dyn_span, elf_type, read_interpreter_path, validate_elf_header,
@@ -91,6 +91,7 @@ impl ElfLoader for ExoFsElfLoader {
 
         let elf_data = read_blob_from_cache(&blob_id)?;
         validate_elf_header(&elf_data)?;
+        let image_id = image_identity(&blob_id, &elf_data);
         let interp_path = read_interpreter_path(&elf_data)?;
 
         let alloc = ElfWalkAllocator;
@@ -331,6 +332,7 @@ impl ElfLoader for ExoFsElfLoader {
             cr3: child_cr3,
             addr_space_ptr,
             signal_tcb_vaddr,
+            image_id,
         })
     }
 }

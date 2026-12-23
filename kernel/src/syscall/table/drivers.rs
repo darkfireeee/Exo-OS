@@ -33,6 +33,95 @@ fn parse_dma_direction(raw: u64) -> Option<DmaDirection> {
     }
 }
 
+/// Converts the raw `map_flags` register of `sys_dma_alloc` into kernel DMA flags.
+///
+/// `BYPASS_IOMMU` is a kernel-internal decision (taken in `sys_dma_alloc_for_pid`
+/// from the domain state) and is never accepted from Ring 1/3: a caller setting
+/// bit 4 would otherwise get `IOVA == phys` with no SLPT entry, even inside a
+/// `Translated` domain. The bit is silently cleared; every other flag is kept.
+#[inline]
+fn sanitize_user_dma_map_flags(raw: u64) -> DmaMapFlags {
+    DmaMapFlags((raw as u32) & !DmaMapFlags::BYPASS_IOMMU.0)
+}
+
+/// Decision of the network DMA isolation policy for one `sys_dma_alloc` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetDmaPolicy {
+    /// Caller is neither a NIC driver nor `network_server`: policy not applicable.
+    NotNetwork,
+    /// Caller allocates inside the NIC domain and VT-d translates it in hardware.
+    Isolated,
+    /// No VT-d hardware at all: legacy passthrough is tolerated (non-strict build only).
+    PassthroughTolerated,
+    /// Fail-closed: the DMA would escape hardware isolation.
+    Denied,
+}
+
+/// Network DMA isolation policy (network/TLS plan, phase 0).
+///
+/// - VT-d present but the caller's domain is not the hardware-translated NIC domain:
+///   always denied. On a machine able to isolate, `sys_dma_alloc_for_pid` must never
+///   fall back to `BYPASS_IOMMU` for network buffers.
+/// - No VT-d hardware: denied under `strict_net_dma`, tolerated otherwise so the
+///   default `make qemu` workflow (no `-device intel-iommu`) keeps its network.
+#[inline]
+fn network_dma_policy(
+    is_network_caller: bool,
+    hw_isolated: bool,
+    vtd_present: bool,
+    strict: bool,
+) -> NetDmaPolicy {
+    if !is_network_caller {
+        NetDmaPolicy::NotNetwork
+    } else if hw_isolated {
+        NetDmaPolicy::Isolated
+    } else if vtd_present || strict {
+        NetDmaPolicy::Denied
+    } else {
+        NetDmaPolicy::PassthroughTolerated
+    }
+}
+
+/// True if `pid` allocates DMA memory that a NIC will access: `network_server`
+/// (NetGrant RX/TX pools) or the owner of a claimed PCI network function.
+fn is_network_dma_caller(pid: u32) -> bool {
+    if crate::security::service_class_of(Pid(pid)) == crate::security::ServiceClass::NetworkServer {
+        return true;
+    }
+    crate::drivers::device_claims::bdf_of_pid(pid)
+        .map(|bdf| crate::drivers::is_pci_network_bdf(bdf.bus, bdf.dev, bdf.func))
+        .unwrap_or(false)
+}
+
+/// True if `domain` is the NIC domain, active, `Translated` with a real SLPT, and
+/// the NIC context entry was programmed `TT_TRANSLATED` in VT-d hardware.
+fn network_dma_hw_isolated(domain: IommuDomainId) -> bool {
+    use crate::memory::dma::iommu::{DomainType, IOMMU_DOMAINS};
+
+    if !crate::security::exoseal::nic_hardware_translated() {
+        return false;
+    }
+    if crate::security::exoseal::active_nic_domain_id() != Some(domain) {
+        return false;
+    }
+    IOMMU_DOMAINS
+        .with_domain(domain, |d| {
+            d.is_active()
+                && d.domain_type == DomainType::Translated
+                && d.page_table_phys().is_some()
+        })
+        .unwrap_or(false)
+}
+
+#[inline]
+fn vtd_hardware_present() -> bool {
+    let vtd = &crate::memory::dma::iommu::intel_vtd::INTEL_VTD;
+    vtd.is_initialized() && vtd.unit_count() > 0
+}
+
+static NET_DMA_PASSTHROUGH_WARNED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 #[inline]
 fn parse_irq_ack_result(raw: u64) -> Option<IrqAckResult> {
     match raw {
@@ -368,11 +457,31 @@ pub fn sys_dma_alloc(
         Err(_) => return EAGAIN,
     };
 
+    let net_policy = network_dma_policy(
+        is_network_dma_caller(caller_pid),
+        network_dma_hw_isolated(effective_domain),
+        vtd_hardware_present(),
+        cfg!(feature = "strict_net_dma"),
+    );
+    match net_policy {
+        NetDmaPolicy::Denied => return EPERM,
+        NetDmaPolicy::PassthroughTolerated => {
+            if !NET_DMA_PASSTHROUGH_WARNED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                log::warn!(
+                    "net DMA without VT-d isolation (pid {}): NIC buffers are not \
+                     protected by an IOMMU; build with strict_net_dma to refuse",
+                    caller_pid
+                );
+            }
+        }
+        NetDmaPolicy::NotNetwork | NetDmaPolicy::Isolated => {}
+    }
+
     match crate::drivers::sys_dma_alloc_for_pid(
         caller_pid,
         size as usize,
         direction,
-        DmaMapFlags(map_flags as u32),
+        sanitize_user_dma_map_flags(map_flags),
         effective_domain,
     ) {
         Ok((virt, iova)) => {
@@ -1035,6 +1144,49 @@ mod gi03_alignment_tests {
     use super::*;
     use crate::security::zero_trust::restriction_flags;
     use crate::security::ServiceClass;
+
+    #[test]
+    fn network_dma_policy_is_fail_closed() {
+        use NetDmaPolicy::*;
+        // Non-network callers are out of scope whatever the IOMMU state.
+        for (iso, vtd, strict) in [
+            (false, false, false),
+            (false, true, true),
+            (true, true, false),
+        ] {
+            assert_eq!(network_dma_policy(false, iso, vtd, strict), NotNetwork);
+        }
+        // Hardware-translated NIC domain: allowed in every build.
+        assert_eq!(network_dma_policy(true, true, true, false), Isolated);
+        assert_eq!(network_dma_policy(true, true, true, true), Isolated);
+        // VT-d present but domain not hardware-translated: denied, strict or not.
+        assert_eq!(network_dma_policy(true, false, true, false), Denied);
+        assert_eq!(network_dma_policy(true, false, true, true), Denied);
+        // No VT-d at all: denied only in strict builds.
+        assert_eq!(network_dma_policy(true, false, false, true), Denied);
+        assert_eq!(
+            network_dma_policy(true, false, false, false),
+            PassthroughTolerated
+        );
+    }
+
+    #[test]
+    fn dma_alloc_user_flags_never_carry_bypass_iommu() {
+        // Bit 4 alone is stripped.
+        assert_eq!(sanitize_user_dma_map_flags(1 << 4).0, 0);
+        // Every bit set: only BYPASS_IOMMU disappears.
+        let all = sanitize_user_dma_map_flags(u32::MAX as u64);
+        assert!(!all.contains(DmaMapFlags::BYPASS_IOMMU));
+        assert_eq!(all.0, u32::MAX & !DmaMapFlags::BYPASS_IOMMU.0);
+        // Legitimate flags are preserved untouched.
+        let legit = DmaMapFlags::DMA32.0 | DmaMapFlags::CONTIGUOUS.0 | DmaMapFlags::CACHE_SYNC.0;
+        assert_eq!(
+            sanitize_user_dma_map_flags((legit | DmaMapFlags::BYPASS_IOMMU.0) as u64).0,
+            legit
+        );
+        // Today's callers (virtio_net virtqueue.rs, network_server buf_pool.rs) pass 0.
+        assert_eq!(sanitize_user_dma_map_flags(0).0, 0);
+    }
 
     #[test]
     fn pci_claim_alignment_allows_control_plane_and_driver_self_claims() {

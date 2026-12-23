@@ -1,0 +1,25 @@
+[package]
+name = "exo-tls-client"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+description = "Ring 3 TLS client for Exo-OS over rustls' unbuffered API (network/TLS plan, phase 2)"
+
+[lib]
+name = "exo_tls_client"
+path = "src/lib.rs"
+
+[dependencies]
+exo-syscall = { path = "../exo-syscall" }
+exo-tls-provider = { path = "../exo-tls-provider" }
+exo-verity = { path = "../exo-verity" }
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+
+# Host tests only: rustls + ring as an independent server peer, rcgen certificates.
+[dev-dependencies]
+exo-tls-provider = { path = "../exo-tls-provider", features = ["host-test-rng"] }
+exo-verity = { path = "../exo-verity", features = ["std"] }
+ed25519-dalek = { version = "2", default-features = false }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

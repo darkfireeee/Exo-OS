@@ -82,6 +82,9 @@ pub struct ElfLoadResult {
     pub addr_space_ptr: usize,
     /// Virtual address of mapped SignalTcb (0 if absent) — for PROC-VMA/V-17.
     pub signal_tcb_vaddr: u64,
+    /// BLAKE3 of the main executable's bytes (not the interpreter): the
+    /// executable identity used as network policy subject. All zero if unknown.
+    pub image_id: [u8; 32],
 }
 
 /// Errors returned by ElfLoader.
@@ -554,6 +557,7 @@ pub fn do_execve(
     pcb.brk_current
         .store(elf_result.brk_start, Ordering::Release);
     pcb.set_name_from_path(path.as_bytes());
+    pcb.set_image_id(elf_result.image_id);
 
     // Remove FORKED/VFORK_SHARED_AS now, but only publish EXEC_DONE/VFORK_DONE
     // after teardown of old address space: vfork parent must not be able to

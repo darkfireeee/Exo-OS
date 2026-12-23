@@ -59,6 +59,7 @@ impl ProcessControlBlock {
         try_box_new(ProcessControlBlock {
             pid,
             name: SpinLock::new([0u8; PROCESS_NAME_LEN]),
+            image_id: SpinLock::new([0u8; 32]),
             ppid: AtomicU32::new(ppid.0),
             tgid,
             sid: AtomicU32::new(0),
@@ -182,6 +183,17 @@ impl ProcessControlBlock {
     #[inline]
     pub fn name_snapshot(&self) -> [u8; PROCESS_NAME_LEN] {
         *self.name.lock()
+    }
+
+    /// Executable identity (BLAKE3 of the image loaded by the last `execve`).
+    #[inline]
+    pub fn image_id(&self) -> [u8; 32] {
+        *self.image_id.lock()
+    }
+
+    #[inline]
+    pub fn set_image_id(&self, id: [u8; 32]) {
+        *self.image_id.lock() = id;
     }
 
     #[inline(always)]

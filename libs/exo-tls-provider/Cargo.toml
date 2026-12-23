@@ -1,0 +1,45 @@
+[package]
+name = "exo-tls-provider"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+description = "rustls CryptoProvider for Exo-OS on RustCrypto crates (network/TLS plan, phase 1)"
+
+[lib]
+name = "exo_tls_provider"
+path = "src/lib.rs"
+
+[dependencies]
+exo-tls = { path = "../exo-tls" }
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+sha2 = { version = "0.11", default-features = false }
+hmac = { version = "0.13", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "alloc"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+ed25519-dalek = { version = "2", default-features = false }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
+der = { version = "0.8", default-features = false }
+signature = { version = "3", default-features = false }
+zeroize = { version = "1", default-features = false }
+getrandom = { version = "0.2", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("exo"))'] }
+
+[features]
+# Host-only: draw randomness from the host OS instead of the Exo kernel gate,
+# so other crates' host tests and measurements can use the real key exchange.
+# Refused at compile time for Exo targets (see src/rng.rs).
+host-test-rng = ["dep:getrandom"]
+
+# Host tests only: an independent TLS stack (rustls + ring) as the peer, and
+# certificates generated at test time (no private key is committed).
+[dev-dependencies]
+getrandom = "0.2"
+rcgen = "0.13"
+rsa = { version = "0.10", features = ["std", "pkcs1v15"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

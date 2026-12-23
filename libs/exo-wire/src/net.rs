@@ -46,7 +46,9 @@ pub struct NetMsg {
     pub arg2: u64,
     pub arg3: u32,
     pub arg4: u32,
-    pub _reserved: [u8; 8],
+    /// Network policy subject of the caller, stamped by the kernel bridge from the
+    /// caller's executable identity (`netpolicy::subject_from_image`). `0` = none.
+    pub subject: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<NetMsg>() == 48);

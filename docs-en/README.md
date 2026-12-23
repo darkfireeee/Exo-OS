@@ -74,7 +74,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 | **Primary Target** | `x86_64-unknown-none` (Ring 0 / logical Stratum 1 `#![no_std]`), `x86_64-unknown-exo` (Ring 3 Rust `std`) |
 | **Profiles** | `EXO_PROFILE=pure` (default, no libc/musl, enables `strict_exec_signatures`) or `EXO_PROFILE=compat` (separate, confined) |
 | **TLA+ Models** | `12` core specification modules (`565,076,967` Monte Carlo states, `0` violations — not a binary proof; `0` Coq files) |
-| **Syscall Table Size** | `550` entries (`0..=549`, defined in `libs/exo-abi/src/numbers.rs`) |
+| **Syscall Table Size** | `551` entries (`0..=550`, defined in `libs/exo-abi/src/numbers.rs`) |
 | **SBOM** | Deterministic CycloneDX 1.5 JSON + `SHA256SUMS` via `make sbom` |
 | **License** | `GPL-3.0` |
 | **Legacy Archive** | [`../docs/archive/`](../docs/archive/) (historical French specs, roadmaps, screenshots); TLA+ specs remain in [`../docs/Exo-OS-TLA+/`](../docs/Exo-OS-TLA+/) |
