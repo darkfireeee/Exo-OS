@@ -138,7 +138,7 @@ impl DmaBouncePool {
 
 static DMA_BOUNCE_POOL: Mutex<DmaBouncePool> = Mutex::new(DmaBouncePool::new());
 
-pub(super) fn kernel_dma_alloc(pages: usize) -> Option<(usize, NonNull<u8>)> {
+pub(crate) fn kernel_dma_alloc(pages: usize) -> Option<(usize, NonNull<u8>)> {
     let order = pages_to_order(pages)?;
 
     let reused = DMA_BOUNCE_POOL.lock().pop(order);
@@ -180,7 +180,7 @@ unsafe fn kernel_dma_dealloc(paddr: usize, _vaddr: NonNull<u8>, pages: usize) ->
 
 /// # Safety
 /// `paddr` must be the registers of a device that the caller owns.
-pub(super) unsafe fn kernel_mmio_phys_to_virt(paddr: usize, size: usize) -> Option<NonNull<u8>> {
+pub(crate) unsafe fn kernel_mmio_phys_to_virt(paddr: usize, size: usize) -> Option<NonNull<u8>> {
     use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
     use crate::memory::virt::address_space::kernel::KERNEL_AS;
 

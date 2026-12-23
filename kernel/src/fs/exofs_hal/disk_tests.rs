@@ -3,7 +3,7 @@
 
 use super::ahci::{start_controller, Ahci, AhciDisk, AhciError};
 use super::nvme::{Nvme, NvmeDisk, NvmeError};
-use super::pci_disk::{DiskHal, DmaPage, BLOCK};
+use crate::drivers::disk_io::{DiskHal, DmaPage, BLOCK};
 use super::root_disk::{content_of, Content};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
@@ -28,12 +28,12 @@ fn at(address: u64) -> *mut u8 {
 
 fn word(address: u64) -> u32 {
     // SAFETY: the tests only follow addresses that the adapter took from `dma_page`.
-    unsafe { at(address).cast::<u32>().read_volatile() }
+    unsafe { at(address).cast::<u32>().read() }
 }
 
 fn set_word(address: u64, value: u32) {
     // SAFETY: as in `word`.
-    unsafe { at(address).cast::<u32>().write_volatile(value) }
+    unsafe { at(address).cast::<u32>().write(value) }
 }
 
 struct Fake {

@@ -1,4 +1,5 @@
-//! What the NVMe and SATA adapters need from the machine: registers, DMA pages, time.
+//! What the disk adapters of ExoFS (`fs/exofs_hal`) need from the machine: registers, DMA
+//! pages, time.
 //!
 //! The controllers are written against [`DiskHal`], so that host tests can put a hostile
 //! controller in front of them.
@@ -107,9 +108,10 @@ pub use machine::{controllers, KernelHal};
 
 #[cfg(target_os = "none")]
 mod machine {
-    use super::*;
+    use super::{DiskHal, DmaPage};
     use crate::drivers::PciDeviceInfo;
     use crate::fs::exofs_hal::virtio_adapter::{kernel_dma_alloc, kernel_mmio_phys_to_virt};
+    use core::ptr::NonNull;
 
     /// Registers of a PCI function, mapped uncached for good.
     pub struct KernelHal {

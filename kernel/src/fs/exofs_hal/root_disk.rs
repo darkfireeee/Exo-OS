@@ -65,8 +65,8 @@ pub fn offer(disk: Arc<dyn BlockDevice>, accepted: &[Content]) -> bool {
 
 #[cfg(target_os = "none")]
 pub fn find() {
-    use super::{ahci, ata_pio, nvme, pci_disk, ramdisk, virtio_adapter};
-    use crate::drivers::{find_pci_device, reserve_for_kernel, set_kernel_device_active};
+    use super::{ahci, ata_pio, nvme, ramdisk, virtio_adapter};
+    use crate::drivers::{disk_io, find_pci_device, reserve_for_kernel, set_kernel_device_active};
     use spin::Mutex;
 
     const OWN: &[Content] = &[Content::ExoFs];
@@ -79,8 +79,8 @@ pub fn find() {
             return say("virtio");
         }
     }
-    for device in pci_disk::controllers(0x08, 0x02) {
-        let Some(hal) = pci_disk::KernelHal::map(&device, 0, 0x1000) else { continue };
+    for device in disk_io::controllers(0x08, 0x02) {
+        let Some(hal) = disk_io::KernelHal::map(&device, 0, 0x1000) else { continue };
         let Ok(mut disk) = nvme::Nvme::open(hal) else {
             say("none, an NVMe controller does not answer");
             set_kernel_device_active(&device, false);
@@ -97,8 +97,8 @@ pub fn find() {
         disk.0.lock().stop();
         set_kernel_device_active(&device, false);
     }
-    for device in pci_disk::controllers(0x06, 0x01) {
-        let open = || pci_disk::KernelHal::map(&device, 5, ahci::MIN_WINDOW);
+    for device in disk_io::controllers(0x06, 0x01) {
+        let open = || disk_io::KernelHal::map(&device, 5, ahci::MIN_WINDOW);
         let Some(hal) = open() else { continue };
         for port in ahci::start_controller(&hal) {
             let Some(Ok(disk)) = open().map(|hal| ahci::Ahci::open(hal, port)) else { continue };

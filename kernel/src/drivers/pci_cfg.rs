@@ -508,7 +508,19 @@ pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
     None
 }
 
-pub(super) fn set_kernel_device_active(bdf: PciBdf, active: bool) {
+fn bdf_of(device: &PciDeviceInfo) -> PciBdf {
+    PciBdf { bus: device.bus, dev: device.device, func: device.function }
+}
+
+/// Gives the function to the kernel for good: no process can claim it any more.
+pub fn reserve_for_kernel(device: &PciDeviceInfo) {
+    super::device_claims::reserve_for_kernel(bdf_of(device), &device.bars);
+}
+
+/// Lets a function used by the kernel answer and write to memory, or stops it. Its interrupt
+/// line stays off: the kernel polls its disks.
+pub fn set_kernel_device_active(device: &PciDeviceInfo, active: bool) {
+    let bdf = bdf_of(device);
     let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
     let command = if active {
         command | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_OFF

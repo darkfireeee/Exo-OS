@@ -4,7 +4,7 @@
 //! hostile: sizes are checked, waits are bounded, and a completion that does not belong to the
 //! current command is ignored.
 
-use super::pci_disk::{block_of, wait_until, DiskHal, DmaPage, BLOCK, MS};
+use crate::drivers::disk_io::{block_of, wait_until, DiskHal, DmaPage, BLOCK, MS};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use alloc::vec::Vec;

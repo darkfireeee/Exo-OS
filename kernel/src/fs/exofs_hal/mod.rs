@@ -10,7 +10,6 @@ pub mod ata_pio;
 #[cfg(test)]
 mod disk_tests;
 pub mod nvme;
-pub mod pci_disk;
 pub mod ramdisk;
 pub mod root_disk;
 pub mod virtio_adapter;
