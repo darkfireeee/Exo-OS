@@ -38,6 +38,16 @@ fn send_ipi_to(dest_apic_id: u32, vector: u8) {
     }
 }
 
+/// Sends an NMI to a target CPU. Unlike the other IPIs, `cli` on the target does not block it.
+pub fn send_ipi_nmi(dest_apic_id: u32) {
+    let mode = super::local_apic::ICR_DM_NMI;
+    if super::is_x2apic() {
+        super::x2apic::send_ipi_x2apic(dest_apic_id, 0, mode as u64);
+    } else {
+        super::local_apic::send_ipi(dest_apic_id as u8, 0, mode);
+    }
+}
+
 /// Broadcasts IPI to all CPUs EXCEPT self
 #[inline]
 fn broadcast_ipi_except_self(vector: u8) {

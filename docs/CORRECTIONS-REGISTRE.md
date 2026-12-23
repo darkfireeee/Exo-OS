@@ -1,7 +1,7 @@
 # Corrections à apporter — registre de consensus et code
 
 - **Source analysée :** « Registre Consolidé des Décisions — Consensus Multi-IA (Exo-OS) » (audit de `351d3f19`).
-- **Code de référence :** `main` à `d2e3a5a` (22 décembre 2026) ; les numéros de ligne s'y rapportent. État mis à jour après la fusion de `47a3e32` (PR 6).
+- **Code de référence :** `main` à `d2e3a5a` (22 décembre 2026) ; les numéros de ligne s'y rapportent. État mis à jour après la fusion des PR 6 et 7.
 - **Usage :** cocher une ligne quand elle est corrigée, avec le commit en face.
 
 **Niveau de preuve :** `Exécuté` = observé dans QEMU ou en lançant la commande. `Lu` = lu dans le code, non exécuté.
@@ -26,11 +26,16 @@ Fautes injectées **depuis l'hôte** par le stub GDB de QEMU, dans l'image `make
 | `counters` | Rien ; 2 794 entrées d'appels système | — | Aucun verrou resté à charge |
 | `heal` | Corruption de `.text` entre deux bascules | `.text` réparé | `.text` réparé |
 | `heal-cold` | Corruption **avant** la 1re bascule | **Non réparé**, `RESULT=PASS` | **`.text` réparé** (`HEALED=1`) |
-| `text` | Fonction noyau corrompue, puis exécutée | Système mort | Tâche tuée, shell vivant, mais `.text` **toujours corrompu** (PHX-02) |
-| `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Inchangé** (PHX-04) |
+| `text` | Fonction noyau corrompue, puis exécutée | Système mort | **Une seule tâche tuée, `.text` réparé**, la fonction remarche ensuite |
+| `mirror` | Comme `text`, mais la copie de référence est corrompue aussi | Non testé | Arrêt franc, raison affichée (voulu) |
+| `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Tâche tuée au bout de 10 s, shell vivant** (2 cœurs ou plus) |
+| `deadlock-lock` | Même blocage, avec un verrou noyau tenu | Non testé | Arrêt franc, raison affichée (voulu) |
+| `loop` | Boucle infinie, interruptions actives | Système mort, rien détecté | **Tâche tuée au bout de 10 s, shell vivant**, même sur un seul cœur |
+| `loop-lock` | Même boucle, avec un verrou noyau tenu | Non testé | Raison affichée, tâche laissée en place : le système reste figé tant qu'elle boucle (voulu) |
+| `uptr` | Un programme donne à ExoFS une adresse du noyau comme tampon, puis une page en lecture seule | **Les deux sont écrites** | **Refusé (`EFAULT`)**, shell vivant |
 
-**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, bascule commandée, réparation de `.text` pendant une bascule commandée, même corrompu avant la première.
-**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, blocage du noyau, réparation automatique d'un `.text` corrompu.
+**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, sortie d'un blocage avec interruptions coupées (2 cœurs ou plus) ou d'une boucle avec interruptions actives, bascule commandée, réparation du code noyau corrompu, après une faute ou pendant une bascule commandée.
+**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, intégrité du flot de contrôle par le matériel (CET), détection immédiate d'une corruption qui ne provoque aucune faute.
 
 Rejouer un cas :
 
@@ -42,7 +47,7 @@ make iso-release
 python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --smp 4 --out target/qemu/injection
 ```
 
-Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/), [miroir scellé](avancement/phoenix_mirror_seal_2026-12-22/).
+Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/), [miroir scellé](avancement/phoenix_mirror_seal_2026-12-22/), [réparation](avancement/phoenix_repair_2026-12-23/), [blocages](avancement/phoenix_stall_2026-12-23/).
 
 **Limites du test :** QEMU en émulation (TCG), pas de KVM ni de matériel réel. Noyau non signé, faute de clé dans l'environnement de test. Les durées en TCG ne sont pas comparables aux mesures KVM. Le coût du comptage des verrous sur les performances n'est pas mesuré.
 
@@ -52,16 +57,24 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 
 - [x] **PHX-01 · CRITICAL · Exécuté — Une vraie exception Ring 0 arrêtait le cœur en annonçant un succès.**
   *Corrigé :* la tâche fautive est tuée et le noyau continue (`task_kill.rs`). Si c'est dangereux (verrou tenu, interruption, PID 1, thread noyau, seconde faute), arrêt franc avec la raison. L'ancien chemin `RESURRECTION_OK` n'existe plus que dans la version de test `EXOPHOENIX_RESCUE_TEST=1`.
-- [ ] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'est pas réparé après une faute.**
-  Le faux message « image Kernel A rechargée » a disparu. Mais dans le cas `text`, chaque tâche qui appelle la fonction corrompue sera tuée à son tour.
-  *Reste à faire :* vérifier et réparer le miroir après une faute, possible maintenant que PHX-03 est corrigé.
+- [x] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'était pas réparé après une faute.**
+  *Corrigé :* après une faute, `.text` et `.rodata` sont comparés au miroir et réparés avant qu'une autre tâche ne tourne (`golden_mirror::repair_after_fault()`). Si la réparation est impossible, arrêt franc.
 - [x] **PHX-03 · CRITICAL · Exécuté — Une corruption antérieure à la première bascule devient la référence.**
   Le miroir est scellé à la première bascule (`handoff.rs:922`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
   *Correction :* sceller au démarrage, avant le premier processus utilisateur, et ajouter `heal-cold` comme test de non-régression.
   *Corrigé :* scellement en fin de `kernel_init()`, avant le premier processus utilisateur. Le message de démarrage n'affiche `OK` que si le miroir est complet. `heal-cold` sert de test de non-régression.
-- [ ] **PHX-04 · MAJOR · Exécuté — Un blocage avec interruptions coupées n'est jamais détecté.**
-  Le chien de garde dépend de l'interruption timer, masquable (`irq.rs:65`). À expiration, il écrit seulement `HANDOFF_FREEZE_REQ` (`exonmi.rs:470`) et boucle ; aucun composant actif ne prend le relais (PHX-05).
-  *Correction :* source NMI indépendante (compteur PMU en NMI, ou IPI NMI envoyée par un autre cœur).
+- [x] **PHX-10 · CRITICAL · Exécuté (test unitaire) — Une référence abîmée était recopiée sur du code sain.**
+  Dans l'image livrée, `heal_kernel_a_from_mirror()` réparait à partir du miroir même si son empreinte était mauvaise. La bascule échouait ensuite, mais le code sain était déjà écrasé.
+  *Corrigé :* l'empreinte de la référence est vérifiée avant toute écriture (`heal_section()`).
+- [x] **PHX-04 · MAJOR · Exécuté — Un blocage avec interruptions coupées n'était jamais détecté.**
+  *Corrigé :* le cœur 1 surveille le battement du cœur 0 (`stall_watch.rs`). Après 10 s sans progrès, il lui envoie une NMI, et la tâche bloquée suit la même politique qu'une faute : tuée, ou arrêt franc si elle tient un verrou.
+  *Marge :* sous TCG, le plus long silence mesuré du battement est de 63 ms pour des lectures et copies de 2 Mo, et de 214 ms pour une bascule.
+  *Boucle avec interruptions actives :* le timer du cœur 0 la détecte lui-même après 10 s passées dans le noyau sans appel système, changement de tâche ni retour au programme. Même politique, sauf qu'une tâche impossible à tuer est signalée et laissée en place : elle peut encore finir, mais le système reste figé d'ici là.
+  *Limite :* un blocage avec interruptions coupées n'est pas surveillé sur une machine à un seul cœur (le démarrage le signale).
+- [x] **SEC-01 · CRITICAL · Exécuté — Un programme pouvait faire écrire le noyau dans sa propre mémoire.** Les appels système ExoFS (500 et suivants) vérifiaient seulement que l'adresse du tampon était sous 128 To, or le noyau est chargé vers 1 Mo. L'écriture a été démontrée ; la lecture passait par la même vérification (lu). Une adresse non mappée tuait aussi le programme au lieu de renvoyer une erreur.
+  *Corrigé :* ExoFS utilise la copie commune, qui vérifie chaque page (`exofs/syscall/validation.rs`). Cas `uptr` du banc.
+- [x] **SEC-02 · CRITICAL · Exécuté — Le noyau ignorait la lecture seule des pages.** `CR0.WP` valait 0 sur les 4 cœurs : le noyau pouvait écraser son propre code, ou une page partagée entre processus. Sous QEMU, les autres cœurs tournaient aussi avec leurs caches coupés (`CR0.CD = 1`).
+  *Corrigé :* `init_cr0()` sur chaque cœur. Vérifié sur les 4 cœurs.
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
   *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
@@ -144,6 +157,12 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [x] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.
   *Correction :* décider entre F10 sans réseau et une carte PCIe documentée (par exemple i210 ou 82574L, à valider).
   *Corrigé :* la nouvelle checklist (`docs/HARDWARE_COMPATIBILITY.md`, PR 6) vise le NVMe et une seule carte réseau documentée. Le choix de la carte reste ouvert (question 2).
+- [x] **HW-06 · MAJOR · Exécuté — Le noyau ne démarrait pas si le firmware laissait le mode x2APIC actif.** Plus grave que prévu : `#GP` dès l'initialisation de l'APIC, avant même la question de l'horloge.
+  *Corrigé :* tous les accès à l'APIC local passent par les MSR dans ce mode (`local_apic.rs`, `exonmi.rs`), et chaque cœur adopte le mode du premier. Vérifié sous QEMU 10.2.1 TCG, 4 cœurs, jusqu'au shell.
+  *Limite :* les interruptions entre cœurs visent des identifiants sur 8 bits, donc 255 au plus.
+- [x] **HW-07 · CRITICAL · Exécuté — Le noyau plantait au démarrage sur un processeur avec CET.** `#GP` à l'activation, dans Bochs 3.0 (modèle Tiger Lake) ; le même noyau démarre sur un modèle sans CET. La checklist F10 demandait justement un tel processeur.
+  *Corrigé :* CET reste éteint (`KERNEL_CET_READY = false`, `exocage.rs`), le démarrage le signale et les documents publics ne le présentent plus comme actif.
+- [ ] **HW-08 · MAJOR · Lu — CET n'est pas réellement pris en charge.** Il manque une pile fantôme valide avant l'activation, `SETSSBSY`/`CLRSSBSY` à l'entrée et à la sortie des appels système, le changement de pile fantôme entre tâches, la table des piles d'interruption, `ENDBR64` et `IA32_PL3_SSP` par thread. La reprise après blocage devra aussi corriger la pile fantôme.
 
 ---
 
@@ -182,8 +201,6 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 ## 10. Ordre proposé
 
-1. **PHX-02** : réparer `.text` après une faute.
-2. **PHX-04** : détecter un blocage avec interruptions coupées.
-3. **PRV-06** : relancer TLC et publier la sortie.
-4. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
-5. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.
+1. **PRV-06** : relancer TLC et publier la sortie.
+2. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
+3. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.

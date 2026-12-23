@@ -3,10 +3,14 @@
 //! The kernel does not unwind, so killing a task in the middle of a system call leaks what it
 //! owned, and is only safe when nothing it held can block the others. [`check`] lists the cases
 //! where continuing would be worse than stopping: the caller must then halt.
+//!
+//! The fault may come from corrupted kernel code, so `.text` and `.rodata` are compared with the
+//! golden mirror, and repaired, before any other task can run them.
 
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
 use crate::arch::x86_64::smp::percpu;
 use crate::arch::x86_64::terminal::debug_write;
+use crate::exophoenix::golden_mirror;
 use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::signal::default::Signal;
@@ -37,6 +41,7 @@ pub enum HaltReason {
     Interrupt,
     LockHeld,
     AlreadyDying,
+    CodeUnrepairable,
 }
 
 impl HaltReason {
@@ -47,6 +52,7 @@ impl HaltReason {
             Self::Interrupt => "faute dans un gestionnaire d'interruption",
             Self::LockHeld => "verrou noyau tenu",
             Self::AlreadyDying => "seconde faute pendant la terminaison",
+            Self::CodeUnrepairable => "code noyau irréparable",
         }
     }
 }
@@ -84,14 +90,24 @@ pub fn kill_faulting_task(cause: &str, rip: u64) {
     debug_write(b"\n");
 }
 
-fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
-    // SAFETY: Ring 0; checks the GS base before reading the slot.
-    let tcb_ptr = unsafe { percpu::try_read_current_tcb() }.unwrap_or(0) as *const ThreadControlBlock;
-    if tcb_ptr.is_null() || !held::tracking_enabled() {
-        return Err(HaltReason::NoUserTask);
-    }
-    // SAFETY: a non-null `current_tcb` is the live TCB of the task running on this CPU.
-    let tcb = unsafe { &*tcb_ptr };
+/// Reports a stuck task that cannot be killed but may still finish by itself.
+pub fn report_left_alone(cause: &str, rip: u64, reason: HaltReason) {
+    report(cause, rip);
+    debug_write("tâche laissée en place, ".as_bytes());
+    debug_write(reason.describe().as_bytes());
+    debug_write(b"\n");
+}
+
+/// Task running on this CPU, `None` before the scheduler publishes one.
+pub fn current_tcb() -> Option<&'static ThreadControlBlock> {
+    // SAFETY: Ring 0; checks the GS base before reading the slot. A non-null `current_tcb` is the
+    // live TCB of the task running on this CPU.
+    unsafe { (percpu::try_read_current_tcb()? as *const ThreadControlBlock).as_ref() }
+}
+
+/// `Ok` when the current task can be killed without endangering the rest of the system.
+pub fn can_kill_current() -> Result<(), HaltReason> {
+    let tcb = current_tcb().filter(|_| held::tracking_enabled()).ok_or(HaltReason::NoUserTask)?;
     let user_task = !tcb.is_kthread() && !tcb.is_idle();
     check(&FaultContext {
         pid: if user_task { tcb.pid.0 } else { 0 },
@@ -99,8 +115,12 @@ fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
         preempt_depth: PreemptGuard::depth(),
         held_locks: tcb.held_locks(),
         exiting: tcb.is_exiting(),
-    })?;
+    })
+}
 
+fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
+    can_kill_current()?;
+    let tcb = current_tcb().ok_or(HaltReason::NoUserTask)?;
     let pcb = PROCESS_REGISTRY.find_by_pid(Pid(tcb.pid.0)).ok_or(HaltReason::NoUserTask)?;
     let thread_ptr = pcb.find_thread_by_tid(Tid(tcb.tid as u32));
     if thread_ptr.is_null() {
@@ -114,7 +134,13 @@ fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
     unsafe { crate::memory::protection::smap::clac() };
     crate::syscall::fixup::fixup_exit(percpu::current_cpu_id() as usize);
 
+    let repaired = golden_mirror::repair_after_fault().map_err(|_| HaltReason::CodeUnrepairable)?;
+
     report(cause, rip);
+    if repaired != 0 {
+        df_debug_field("code noyau réparé (octets: 0x".as_bytes(), repaired as u64);
+        debug_write(b"), ");
+    }
     debug_write("tâche tuée, noyau maintenu\n".as_bytes());
     crate::security::exoledger::exo_ledger_append(crate::security::exoledger::ActionTag::Custom {
         tag: LEDGER_TAG_TASK_KILLED,
@@ -133,12 +159,7 @@ fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
 }
 
 fn report(cause: &str, rip: u64) {
-    // SAFETY: Ring 0; a non-null `current_tcb` is the live TCB of the task on this CPU.
-    let pid = unsafe {
-        percpu::try_read_current_tcb()
-            .and_then(|tcb| (tcb as *const ThreadControlBlock).as_ref())
-            .map_or(0, |tcb| tcb.pid.0)
-    };
+    let pid = current_tcb().map_or(0, |tcb| tcb.pid.0);
     debug_write("\n[ExoPhoenix] Faute Ring 0 : ".as_bytes());
     debug_write(cause.as_bytes());
     df_debug_field(b" pid=0x", pid as u64);

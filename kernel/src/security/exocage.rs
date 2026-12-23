@@ -128,7 +128,7 @@ static CET_THREAD_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Possible errors during per-thread CET enablement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExoCageError {
-    /// CET not supported by CPU.
+    /// CET not supported by the CPU, or not by the kernel yet.
     NotSupported,
     /// CET not enabled globally (ExoSeal step 0 not executed).
     NotGloballyEnabled,
@@ -154,6 +154,21 @@ pub fn cpuid_cet_available() -> (bool, bool) {
     let ss = ecx & (1 << 7) != 0;
     let ibt = edx & (1 << 20) != 0;
     (ss, ibt)
+}
+
+/// Whether the kernel can run with CET on. Turning it on before that crashes the CPU at once.
+///
+/// Missing for the supervisor shadow stack: a valid SSP before `IA32_S_CET.SH_STK_EN` is set,
+/// `SETSSBSY`/`CLRSSBSY` on SYSCALL entry and exit, a stack switch in `context_switch`, and the
+/// interrupt SSP table for the IST stacks. Missing for IBT: `ENDBR64` at every indirect branch
+/// target, assembly entry points included. Missing for user mode: `IA32_PL3_SSP` per thread.
+const KERNEL_CET_READY: bool = false;
+
+/// `(shadow_stack, ibt)` that both the CPU and the kernel support.
+#[inline]
+pub fn cet_usable() -> (bool, bool) {
+    let (ss, ibt) = cpuid_cet_available();
+    (ss && KERNEL_CET_READY, ibt && KERNEL_CET_READY)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -305,8 +320,8 @@ fn free_shadow_stack_pages(base: u64, count: usize) {
 /// - Hardcoded offsets unchanged: kstack@8, cr3@56, fpu@232, rq@240/248
 // SAFETY: validated low-level operation — see block documentation.
 pub unsafe fn enable_cet_for_thread(tcb: &mut ThreadControlBlock) -> Result<(), ExoCageError> {
-    // 1. CPUID check
-    let (ss_ok, ibt_ok) = cpuid_cet_available();
+    // 1. CPU and kernel support
+    let (ss_ok, ibt_ok) = cet_usable();
     if !ss_ok {
         return Err(ExoCageError::NotSupported);
     }
@@ -484,7 +499,7 @@ pub extern "C" fn cp_handler(_frame: usize, error_code: u64) {
 /// - No other CPU must be active during this call
 // SAFETY: validated low-level operation — see block documentation.
 pub unsafe fn exocage_global_enable() -> Result<(), ExoCageError> {
-    let (ss_ok, ibt_ok) = cpuid_cet_available();
+    let (ss_ok, ibt_ok) = cet_usable();
     if !ss_ok {
         return Err(ExoCageError::NotSupported);
     }

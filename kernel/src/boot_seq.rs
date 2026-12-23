@@ -245,6 +245,7 @@ fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
     }
     debug_e9_byte(b'\n');
     crate::exophoenix::task_kill::kill_faulting_task("panic Rust", rip_here);
+    crate::exophoenix::stall_watch::stop();
     if crate::exophoenix::ssr::validate_layout_v7().is_ok() {
         let cr2 = crate::arch::x86_64::read_cr2();
         let cpu = crate::arch::x86_64::smp::percpu::try_current_cpu_id().unwrap_or(0) as u64;
@@ -257,6 +258,7 @@ fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
 #[alloc_error_handler]
 fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
     disable_interrupts();
+    crate::exophoenix::stall_watch::stop();
     debug_e9_str(b"\n*** ALLOC ERROR size=");
     debug_e9_usize(layout.size());
     debug_e9_str(b" align=");

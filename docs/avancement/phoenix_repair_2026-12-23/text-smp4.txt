@@ -1,0 +1,28 @@
+shell reached after 3 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x185ad0
+.text corrupted at 0x185ad0: 5541574156415541 -> 0f0b0f0b0f0b0f0b
+.text at 0x185ad0 afterwards: 5541574156415541 -> RESTORED
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+    | [ExoPhoenix] Faute Ring 0 : Invalid Opcode kernel pid=0x0000000000000016 rip=0x0000000000185ad0 -> code noyau réparé (octets: 0x0000000000000008), tâche tuée, noyau maintenu
+    | exosh:/$   
+    | exosh:/$  u n a m e  
+    | Exo-OS x86_64
+    | exosh:/$  e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 2 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x143802 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+    CPL3 IF=1 rip=0x10000001434 after _exo_boot_stack_top+0xfffa1c0434
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2107f1 ap_entry+0x5c1
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2107f1 ap_entry+0x5c1
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2107f1 ap_entry+0x5c1
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 1
+shell answers after injection: True
+VERDICT: SURVIVED

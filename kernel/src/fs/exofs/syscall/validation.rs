@@ -14,6 +14,7 @@ use crate::fs::exofs::core::rights::{
     RIGHT_WRITE,
 };
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
+use crate::syscall::validation::{SyscallError, UserStr};
 use alloc::vec::Vec;
 use core::mem::{self, MaybeUninit};
 
@@ -214,11 +215,9 @@ pub unsafe fn copy_from_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsR
     {
         return Err(ExofsError::InvalidArgument);
     }
-    if len == 0 {
-        return Ok(());
-    }
-    core::ptr::copy_nonoverlapping(src, dst, len);
-    Ok(())
+    // The range alone proves nothing: the kernel itself is mapped below USER_ADDR_MAX.
+    // The common copy checks that every page belongs to the program.
+    crate::syscall::validation::copy_from_user(dst, src, len).map_err(|_| ExofsError::InvalidArgument)
 }
 
 /// Copies `len` bytes from kernel buffer `src` to userspace `dst`.
@@ -237,11 +236,8 @@ pub unsafe fn copy_to_user(dst: *mut u8, src: *const u8, len: usize) -> ExofsRes
     {
         return Err(ExofsError::InvalidArgument);
     }
-    if len == 0 {
-        return Ok(());
-    }
-    core::ptr::copy_nonoverlapping(src, dst, len);
-    Ok(())
+    // Same as `copy_from_user`; every page must also be writable by the program.
+    crate::syscall::validation::copy_to_user(dst, src, len).map_err(|_| ExofsError::InvalidArgument)
 }
 
 /// Copies a struct `T` from userspace.
@@ -352,28 +348,18 @@ pub fn read_user_path_heap(ptr: u64, out: &mut Vec<u8>) -> Result<usize, i64> {
     if ptr == 0 {
         return Err(EFAULT);
     }
-    out.clear();
-    out.try_reserve(EXOFS_PATH_MAX).map_err(|_| ENOMEM)?;
-    out.resize(EXOFS_PATH_MAX, 0u8);
-    // SAFETY: security invariant verified by the calling function's preconditions.
-    unsafe {
-        copy_from_user(out.as_mut_ptr(), ptr as *const u8, EXOFS_PATH_MAX).map_err(|_| EFAULT)?;
-    }
-    // RECUR-01: while.
-    let mut i = 0usize;
-    while i < EXOFS_PATH_MAX {
-        if out[i] == 0 {
-            break;
-        }
-        i = i.wrapping_add(1);
-    }
-    if i == 0 {
+    // Stops at the NUL: the memory after a short path may not belong to the program.
+    let path = UserStr::from_user(ptr, EXOFS_PATH_MAX).map_err(|e| match e {
+        SyscallError::TooBig => ERANGE,
+        _ => EFAULT,
+    })?;
+    if path.is_empty() {
         return Err(EINVAL);
     }
-    if i >= EXOFS_PATH_MAX {
-        return Err(ERANGE);
-    }
-    Ok(i)
+    out.clear();
+    out.try_reserve(path.len()).map_err(|_| ENOMEM)?;
+    out.extend_from_slice(path.as_bytes());
+    Ok(path.len())
 }
 
 /// Reads a short name (<= `max`, <= EXOFS_NAME_MAX) from userspace.

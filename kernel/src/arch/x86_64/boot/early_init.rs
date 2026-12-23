@@ -166,6 +166,8 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
     super::super::cpu::tsc::init_tsc(0);
 
     // ── Step 7: FPU / SSE / AVX ──────────────────────────────────────────────
+    super::super::init_cr0();
+
     probe!(b'7');
     super::super::cpu::fpu::init_fpu_for_cpu();
     crate::security::exoargos::init_pmu();

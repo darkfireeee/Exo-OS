@@ -457,6 +457,38 @@ unsafe fn heal_section_bytes(dst: *mut u8, mirror: &[u8]) -> (usize, u32) {
     (bytes_healed, pages_healed)
 }
 
+/// Checks one live kernel section against its sealed copy and rewrites what differs.
+///
+/// Returns the repaired `(bytes, pages)`, or `None` when the section was intact.
+///
+/// # Safety
+/// `live` must be a resident kernel section, readable and mapped at CPL0.
+unsafe fn heal_section(
+    live: (*mut u8, usize),
+    mirror: &[u8],
+    expected: &[u8; 32],
+) -> Result<Option<(usize, u32)>, &'static str> {
+    let (ptr, len) = live;
+    if len != mirror.len() {
+        return Err("kernel_section_len_mismatch");
+    }
+    // SAFETY: guaranteed by the caller; the borrow ends before the section is rewritten.
+    let live_hash = || blake3_hash(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) });
+    if live_hash() == *expected {
+        return Ok(None);
+    }
+    // A damaged reference would overwrite sound code: refuse before writing anything.
+    if blake3_hash(mirror) != *expected {
+        return Err("golden_mirror_section_corrupted");
+    }
+    // SAFETY: CPL0 restoration from the read-only mirror under CR0.WP=0 + cli.
+    let healed = unsafe { heal_section_bytes(ptr, mirror) };
+    if live_hash() != *expected {
+        return Err("kernel_section_heal_verify_failed");
+    }
+    Ok(Some(healed))
+}
+
 /// Full-scale uncached BLAKE3 verification & physical self-healing of active Kernel A `.text`
 /// + `.rodata` + all mirrored Strate 1 ELFs from the read-only Golden RAM Mirror under `cli` (P5.3).
 ///
@@ -487,57 +519,22 @@ pub fn heal_kernel_a_from_mirror() -> Result<HealReport, &'static str> {
         verified_bytes = mirror_report.verified_bytes;
         used_cold_disk_fallback = mirror_report.used_cold_disk_fallback;
 
-        // 2. Hash ENTIRE live active Kernel A `.text` (`~1.43 MiB`).
-        let (text_ptr, text_len) = live_text_region();
-        if text_len != guard.kernel_a_text_mirror.len() {
-            return Err("kernel_a_text_len_mismatch");
-        }
-        // SAFETY: `__text_start..__text_end` is resident identity-mapped kernel code.
-        let live_text = unsafe { core::slice::from_raw_parts(text_ptr as *const u8, text_len) };
-        let live_text_hash = blake3_hash(live_text);
-        verified_bytes = verified_bytes.saturating_add(text_len);
-
-        if live_text_hash != guard.kernel_a_text_hash {
-            corruption_detected = true;
-            // SAFETY: CPL0 physical restoration from verified RO mirror under CR0.WP=0 + cli.
-            let (b, p) = unsafe { heal_section_bytes(text_ptr, &guard.kernel_a_text_mirror) };
-            total_healed_bytes = total_healed_bytes.saturating_add(b);
-            total_healed_pages = total_healed_pages.saturating_add(p);
-
-            // Re-hash ENTIRE live `.text` to prove 100% physical restoration.
-            let post_text = unsafe { core::slice::from_raw_parts(text_ptr as *const u8, text_len) };
-            verified_bytes = verified_bytes.saturating_add(text_len);
-            if blake3_hash(post_text) != guard.kernel_a_text_hash {
-                return Err("kernel_a_text_heal_verify_failed");
+        // 2. Hash the ENTIRE live `.text` (~1.43 MiB) and `.rodata` (~106 KiB), repair on mismatch.
+        for (live, mirror, expected) in [
+            (live_text_region(), &guard.kernel_a_text_mirror, &guard.kernel_a_text_hash),
+            (live_rodata_region(), &guard.kernel_a_rodata_mirror, &guard.kernel_a_rodata_hash),
+        ] {
+            if mirror.is_empty() {
+                continue;
             }
-        }
-
-        // 3. Hash ENTIRE live active Kernel A `.rodata` (`~106 KiB`).
-        if !guard.kernel_a_rodata_mirror.is_empty() {
-            let (rodata_ptr, rodata_len) = live_rodata_region();
-            if rodata_len != guard.kernel_a_rodata_mirror.len() {
-                return Err("kernel_a_rodata_len_mismatch");
-            }
-            // SAFETY: `__rodata_start..__rodata_end` is resident identity-mapped read-only data.
-            let live_rodata =
-                unsafe { core::slice::from_raw_parts(rodata_ptr as *const u8, rodata_len) };
-            let live_rodata_hash = blake3_hash(live_rodata);
-            verified_bytes = verified_bytes.saturating_add(rodata_len);
-
-            if live_rodata_hash != guard.kernel_a_rodata_hash {
+            // SAFETY: linker-delimited, resident and identity-mapped kernel section.
+            let healed = unsafe { heal_section(live, mirror, expected)? };
+            verified_bytes = verified_bytes.saturating_add(mirror.len());
+            if let Some((bytes, pages)) = healed {
                 corruption_detected = true;
-                // SAFETY: CPL0 physical restoration from verified RO mirror under CR0.WP=0 + cli.
-                let (b, p) =
-                    unsafe { heal_section_bytes(rodata_ptr, &guard.kernel_a_rodata_mirror) };
-                total_healed_bytes = total_healed_bytes.saturating_add(b);
-                total_healed_pages = total_healed_pages.saturating_add(p);
-
-                let post_rodata =
-                    unsafe { core::slice::from_raw_parts(rodata_ptr as *const u8, rodata_len) };
-                verified_bytes = verified_bytes.saturating_add(rodata_len);
-                if blake3_hash(post_rodata) != guard.kernel_a_rodata_hash {
-                    return Err("kernel_a_rodata_heal_verify_failed");
-                }
+                total_healed_bytes = total_healed_bytes.saturating_add(bytes);
+                total_healed_pages = total_healed_pages.saturating_add(pages);
+                verified_bytes = verified_bytes.saturating_add(mirror.len());
             }
         }
     }
@@ -563,6 +560,32 @@ pub fn heal_kernel_a_from_mirror() -> Result<HealReport, &'static str> {
     })
 }
 
+/// Repairs live `.text` and `.rodata` after a Ring 0 fault. Returns the number of bytes rewritten.
+///
+/// Most faults are plain bugs, so the live sections are first compared with the mirror, which is
+/// far cheaper than hashing. The full BLAKE3 check runs only when they differ. An error means the
+/// kernel code is damaged and cannot be repaired.
+///
+/// Never seals the mirror: the live sections cannot be trusted at this point.
+pub fn repair_after_fault() -> Result<usize, &'static str> {
+    {
+        // A switch running on another CPU holds this lock and repairs the sections itself.
+        let Some(guard) = GOLDEN_MIRROR.try_lock() else {
+            return Ok(0);
+        };
+        let intact = |(ptr, len): (*mut u8, usize), mirror: &[u8]| {
+            // SAFETY: linker-delimited, resident and identity-mapped kernel section.
+            mirror.is_empty() || unsafe { core::slice::from_raw_parts(ptr as *const u8, len) } == mirror
+        };
+        if intact(live_text_region(), &guard.kernel_a_text_mirror)
+            && intact(live_rodata_region(), &guard.kernel_a_rodata_mirror)
+        {
+            return Ok(0);
+        }
+    }
+    heal_kernel_a_from_mirror().map(|report| report.bytes_healed)
+}
+
 /// Fault-injection helper (strictly gated by `phoenix-fault-injection` or host unit tests):
 /// temporarily clears `CR0.WP`, flips 1 byte in Kernel A `.text` sentinel, and restores `CR0.WP`.
 #[cfg(any(test, feature = "phoenix-fault-injection"))]
@@ -584,12 +607,45 @@ pub(crate) fn inject_sentinel_text_bitflip(byte_offset: usize) -> Result<(u8, u8
     Ok((before, after))
 }
 
+/// Serialises the host tests that touch the global mirror or the fake `.text`.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn repair_after_fault_leaves_intact_sections_alone() {
+        let _serial = TEST_SERIAL.lock();
+        init_golden_mirror();
+        assert_eq!(repair_after_fault(), Ok(0));
+    }
+
+    #[test]
+    fn repair_after_fault_restores_corrupted_text() {
+        let _serial = TEST_SERIAL.lock();
+        init_golden_mirror();
+        inject_sentinel_text_bitflip(TEXT_SENTINEL_CORRUPT_OFFSET).expect("inject bitflip");
+        assert_eq!(repair_after_fault(), Ok(1));
+        assert!(sentinel_is_intact());
+    }
+
+    #[test]
+    fn corrupted_mirror_is_never_copied_over_a_live_section() {
+        let clean = [0x5Au8; 32];
+        let (mut live, mut mirror) = (clean, clean);
+        live[2] ^= 0xFF;
+        mirror[7] ^= 0xFF;
+        // SAFETY: plain local buffer.
+        let result = unsafe { heal_section((live.as_mut_ptr(), 32), &mirror, &blake3_hash(&clean)) };
+        assert!(result.is_err());
+        assert_eq!(live[7], clean[7]);
+    }
+
+    #[test]
     fn golden_mirror_verifies_in_ram_within_8mib_budget() {
+        let _serial = TEST_SERIAL.lock();
         let report = verify_strate0_and_strate1_mirror().expect("golden mirror verify");
         assert!(!report.used_cold_disk_fallback);
         assert!(report.verified_bytes >= HOST_TEXT_LEN + HOST_RODATA_LEN);
@@ -599,6 +655,7 @@ mod tests {
 
     #[test]
     fn mirror_without_strate1_binaries_is_not_reported_complete() {
+        let _serial = TEST_SERIAL.lock();
         // Host tests have no ExoFS volume, so the 7 Strate 1 ELFs cannot be sealed.
         init_golden_mirror();
         assert!(mirror_bytes_used() >= HOST_TEXT_LEN + HOST_RODATA_LEN);
@@ -607,6 +664,7 @@ mod tests {
 
     #[test]
     fn heal_kernel_a_from_mirror_detects_and_repairs_text_bitflip() {
+        let _serial = TEST_SERIAL.lock();
         init_golden_mirror();
         assert_eq!(exo_phoenix_integrity_sentinel(), TEXT_SENTINEL_MAGIC);
         assert!(sentinel_is_intact());

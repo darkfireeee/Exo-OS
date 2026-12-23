@@ -24,6 +24,7 @@ kernel/src/exophoenix/
 ├── isolate.rs          # Core isolation and DMA quiescence
 ├── forge.rs            # Kernel A verification and reconstruction orchestration
 ├── golden_mirror.rs    # RO Golden RAM Mirror (<= 8 MiB) & CR0.WP=0 physical self-healing
+├── stall_watch.rs      # CPU 1 watches CPU 0: NMI after 10 s without heartbeat
 ├── task_kill.rs        # Real Ring 0 fault: kill the faulting task, or halt with an explicit reason
 ├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
 ├── sentinel.rs         # Kernel B monitoring loop
@@ -139,10 +140,15 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
 - **Ring 0 fault survival (`task_kill.rs`)**: on `#DE`, `#OF`, `#BR`, `#UD`, `#NP`, `#SS`, `#GP`, `#PF`, `#MF`, `#AC`, `#XM` or a Rust `panic!`, the kernel kills the current process (`SIGKILL` status) and keeps running. A killed system server is restarted by `init_server`.
   - It halts instead, and prints why, when the fault hits an interrupt handler, a kernel thread, PID 1, a task already dying, or **a task holding a kernel lock** (nothing would ever release it).
   - Held locks are counted per task (`scheduler/sync/held.rs`, TCB offset `156`): the kernel's `spin` dependency is `libs/exo-spin`, which reports every acquisition and release. `SpinLock` and the run queue are covered by the preemption counter.
-  - Limits: what the task owned is leaked, corrupted `.text` is **not** repaired on this path, `SeqLock` writers and `Once` initialisers are not counted, and `#CP`, `#TS`, `#DB`, `#VE`, `#DF`, `#MC` always halt.
+  - The fault may come from corrupted kernel code. Before any other task runs, `.text` and `.rodata` are compared with the golden mirror and repaired (`golden_mirror::repair_after_fault()`). If the mirror itself is damaged, the kernel halts: a damaged reference is never copied over live code.
+  - Limits: what the task owned is leaked, corruption that never faults is only found at the next switch, `SeqLock` writers and `Once` initialisers are not counted, and `#CP`, `#TS`, `#DB`, `#VE`, `#DF`, `#MC` always halt.
   - Evidence: `scripts/qemu/run_phoenix_pure_injection.py` on the unmodified `pure` image (QEMU TCG only).
 - **Controlled resurrection test (`resurrection.rs`)**: `recover_kernel_a()` and its landing pad exist only in `EXOPHOENIX_RESCUE_TEST=1` builds. The landing pad halts the CPU: it does not restart Kernel A.
-- **Hardware `#NMI` (`IST_NMI`)**: `handle_nmi()` executes on a dedicated TSS `IST_NMI` stack to break non-cooperative `cli` deadlocks in Ring 0.
+- **Deadlock with interrupts off (`stall_watch.rs`)**: all tasks run on CPU 0, so CPU 1, otherwise idle, checks its heartbeat every second. After 10 checks without progress it sends an NMI, which `cli` does not mask. The NMI returns into `stalled_entry()` on the stuck task's own stack, and `task_kill` applies: the task is killed, or the kernel halts if it holds a lock.
+  - A whole system call runs with interrupts off, so the threshold must exceed the longest one. Longest silence measured under TCG: 63 ms during 2 MB reads and copies, 214 ms during a switch.
+  - Limit: no watch on a single-CPU machine (the boot log says so).
+- **Kernel loop with interrupts on (`stall_watch.rs`)**: the timer of CPU 0 still runs. When it finds the same task in the kernel for 10 s, without a system call, a context switch or a return to user mode, the timer interrupt returns into `stalled_entry()` too. This works on a single CPU. A task that cannot be killed (kernel lock held, kernel thread) is reported once and left alone, since it may still finish; until then the system stays stuck.
+- **Hardware `#NMI` (`IST_NMI`)**: `do_nmi()` executes on a dedicated TSS `IST_NMI` stack.
 - **Fault injection isolation**: `fault_inject.rs` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
 - **Post-restore crypto reseed (`PHOENIX_WAKE_ENTROPY`)**: `servers/crypto_server/src/dispatch.rs` implements the `PHOENIX_WAKE_ENTROPY` handler, gated on Ring 0-minted `IPC_SEND | IPC_MANAGE` capabilities and `sender_pid == 0`. Ring 3 spoofing attempts are rejected with `CRYPTO_ERR_CAP` and audited in `ExoLedger`.
 
@@ -181,7 +187,7 @@ Empirical results from [`docs/EXOPHOENIX_BENCHMARK.md`](../../docs/EXOPHOENIX_BE
 From [`docs/HARDWARE_COMPATIBILITY.md`](../../docs/HARDWARE_COMPATIBILITY.md) (`BM-01`–`BM-06`):
 - **`BM-01`**: Real UEFI boot via `exo-boot`, Invariant TSC verified, `MAX_CORES_RUNTIME <= 256` from ACPI MADT.
 - **`BM-02`**: Real ACPI DMAR / Intel VT-d (`unit_count() >= 1`), NVMe & NIC default-deny, real DMAR fault trapped and victim killed.
-- **`BM-03`**: Real Intel CET `#CP` trap logged into immutable `ExoLedger` P0 zone.
+- **`BM-03`** (blocked, the kernel does not support CET yet): Real Intel CET `#CP` trap logged into immutable `ExoLedger` P0 zone.
 - **`BM-04`**: Real `PCIe FLR` on physical NVMe/NIC (`0` `#MC`, `0` Completer Abort, no premature `DmaLease` free).
 - **`BM-05`**: Non-cooperative `cli; pause` deadlock broken by physical `#NMI` on `IST_NMI`; `S0_US <= 50 ms` and `S1_TOTAL_US <= 1 s` measured on physical TSC.
 - **`BM-06`**: 100 consecutive ExoPhoenix cycles + 24 h soak with `0` frame/PID/FD leaks and `exo audit --verify-chain` 100% intact.

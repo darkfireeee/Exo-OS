@@ -21,7 +21,7 @@
 ### Kernel ExoShield v1.0 (`kernel/src/security/`)
 - **`exoseal.rs` (`ExoSeal`)**: Reverse-order boot sealing (`exoseal_boot_phase0` → `exoseal_boot_complete`), `SECURITY_READY` `Release`/`Acquire` gate, static NIC DMA policy lock.
 - **`exoveil.rs` (`ExoVeil`)**: Intel PKS (`IA32_PKRS`) domain revocation across domains `Default`, `Caps`, `Credentials`, `TcbHot`.
-- **`exocage.rs` (`ExoCage`)**: Intel CET Shadow Stack + IBT (`CR4.CET`, `IA32_S_CET`) and `#CP` vector 21 handler triggering immediate ExoPhoenix handoff (`HANDOFF_FREEZE_REQ`).
+- **`exocage.rs` (`ExoCage`)**: **not enabled yet**. Intel CET Shadow Stack + IBT (`CR4.CET`, `IA32_S_CET`) code and `#CP` vector 21 handler exist, but the kernel cannot run with CET on (`KERNEL_CET_READY`); CET-capable CPUs boot without it and record `DEGRADED_NO_CET`.
 - **`exokairos.rs` (`ExoKairos`)**: Temporal capabilities whose real `deadline_tsc` stays kernel-private, authenticated via 16-byte truncated `HMAC-BLAKE3` with atomic call/byte budgets.
 - **`exoledger.rs` (`ExoLedger`)**: Append-only BLAKE3-chained audit log in SSR (`+0x8000`, `16 KiB`) with an immutable 16-entry `P0` zone for critical security events.
 - **`exonmi.rs` (`ExoNmi`)**: Progressive 3-strike APIC NMI watchdog on dedicated `IST_NMI` stack to break Ring 0 `cli` deadlocks.
