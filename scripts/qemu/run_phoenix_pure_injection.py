@@ -11,7 +11,8 @@ Cases:
   ud2       one vCPU is diverted, inside a system call, to an existing `ud2` of the kernel .text
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
   deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0 (non-cooperative deadlock)
-  text      a kernel function is overwritten (.text corruption), then executed
+  text      a kernel function is overwritten, then executed twice: the first fault must repair it
+  mirror    same, but the reference copy is corrupted too: the kernel must halt and say so
   panic     one vCPU is diverted, inside a system call, to an existing `Option::unwrap()` panic
   server    `ud2` inside a system call of a system server (--server), which init must restart
   lock      `ud2` while a kernel lock is held: the kernel must halt and say so, not claim success
@@ -20,8 +21,8 @@ Cases:
   heal      voluntary switch, then .text corruption (not executed), then a second switch
   heal-cold .text corruption (not executed) before the very first switch, then one switch
 
-Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock` and
-`irq`, an explicit halt), 1 otherwise, 2 on a harness error.
+Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock`,
+`irq` and `mirror`, an explicit halt), 1 otherwise, 2 on a harness error.
 
 Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, binutils):
   python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --out target/qemu/injection
@@ -45,7 +46,7 @@ KEYS = {
     "_": ["shift", "minus"],
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
-CASES = ("control", "switch", "ud2", "pf", "deadlock", "text", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold")
+CASES = ("control", "switch", "ud2", "pf", "deadlock", "text", "mirror", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold")
 
 
 class HarnessError(RuntimeError):
@@ -365,14 +366,24 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
     if case == "heal":
         voluntary_switch(guest)
     gdb.stop()
-    if case in ("text", "heal", "heal-cold"):
+    if case in ("text", "mirror", "heal", "heal-cold"):
         original = gdb.read(entry, 8)
         gdb.write(entry, b"\x0f\x0b" * 4)
         say(f".text corrupted at {entry:#x}: {original.hex()} -> {gdb.read(entry, 8).hex()}")
+        if case == "mirror":
+            copy = find_mirror(gdb, sym) + entry - sym.find("__text_start")
+            if gdb.read(copy, 8) != original:
+                raise HarnessError("reference copy not where expected")
+            gdb.write(copy, b"\x90" * 8)
+            say(f"reference copy corrupted at {copy:#x}")
         gdb.cont()
-        if case == "text":
+        if case == "mirror":
             guest.command("uname")
-            time.sleep(5)
+            return True
+        if case == "text":
+            for _ in range(2):
+                guest.command("uname")
+                time.sleep(3)
         else:
             voluntary_switch(guest)
         gdb.stop()
@@ -418,6 +429,22 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
         gdb.set_reg(tid, 16, loop)
     gdb.cont()
     return True
+
+
+def find_mirror(gdb: Gdb, sym: Symbols) -> int:
+    """Address of the sealed copy of .text: the pointer in GOLDEN_MIRROR leading to those bytes."""
+    base = sym.find("golden_mirror::GOLDEN_MIRROR")
+    size = next(s for a, s, _ in sym.table if a == base and s)
+    head = gdb.read(sym.find("__text_start"), 64)
+    state = gdb.read(base, size)
+    for off in range(0, size - 7, 8):
+        ptr = int.from_bytes(state[off : off + 8], "little")
+        try:
+            if ptr > 0x1000 and gdb.read(ptr, 64) == head:
+                return ptr
+        except HarnessError:
+            continue
+    raise HarnessError("sealed copy of .text not found")
 
 
 def find_self_jump(gdb: Gdb, sym: Symbols) -> int:
@@ -513,7 +540,11 @@ def main() -> int:
             verdict = "LOCK COUNT LEAKED" if args.case == "counters" else "ALIVE BUT .text LEFT CORRUPTED"
         say(f"VERDICT: {verdict}")
         rc = 0 if survived and text_clean else 1
-        expected_halt = {"lock": "verrou noyau tenu", "irq": "gestionnaire d'interruption"}.get(args.case)
+        if args.case == "text" and after.count("tâche tuée") != 1:
+            say("the repaired function killed a second task")
+            rc = 1
+        expected_halt = {"lock": "verrou noyau tenu", "irq": "gestionnaire d'interruption",
+                         "mirror": "code noyau irréparable"}.get(args.case)
         if expected_halt:
             honest = not survived and expected_halt in after and "RESURRECTION_OK" not in after
             say(f"EXPECTED HALT: {'explicit reason given' if honest else 'NOT REPORTED PROPERLY'}")
