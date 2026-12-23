@@ -10,7 +10,9 @@ Cases:
   switch    voluntary `exo phoenix switch` (SYS_PHOENIX_FORCE): positive control of the cycle
   ud2       one vCPU is diverted, inside a system call, to an existing `ud2` of the kernel .text
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
-  deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0 (non-cooperative deadlock)
+  deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0; needs --smp 2 or more, and
+            --observe longer than the 10 s detection threshold
+  deadlock-lock  same, while a kernel lock is held: the kernel must halt and say so
   text      a kernel function is overwritten, then executed twice: the first fault must repair it
   mirror    same, but the reference copy is corrupted too: the kernel must halt and say so
   panic     one vCPU is diverted, inside a system call, to an existing `Option::unwrap()` panic
@@ -22,7 +24,7 @@ Cases:
   heal-cold .text corruption (not executed) before the very first switch, then one switch
 
 Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock`,
-`irq` and `mirror`, an explicit halt), 1 otherwise, 2 on a harness error.
+`irq`, `mirror` and `deadlock-lock`, an explicit halt), 1 otherwise, 2 on a harness error.
 
 Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, binutils):
   python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --out target/qemu/injection
@@ -46,7 +48,7 @@ KEYS = {
     "_": ["shift", "minus"],
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
-CASES = ("control", "switch", "ud2", "pf", "deadlock", "text", "mirror", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold")
+CASES = ("control", "switch", "ud2", "pf", "deadlock", "deadlock-lock", "text", "mirror", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold")
 
 
 class HarnessError(RuntimeError):
@@ -242,6 +244,14 @@ class Guest:
             time.sleep(0.25)
         return False
 
+    def wait_count(self, needle: bytes, count: int, timeout: float, start: int) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.log()[start:].count(needle) >= count:
+                return True
+            time.sleep(0.25)
+        return False
+
     def type(self, text: str) -> None:
         for ch in text:
             self._qmp("send-key", {
@@ -422,7 +432,7 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
         dest = sym.existing_code(rf"(?:lea|mov) .*%[re]di.*\n\s*[0-9a-f]+:\s+call\s+{callee}\b")
         say(f"rip -> {dest:#x}, existing `unwrap()` on None ({sym.at(dest)})")
         gdb.set_reg(tid, 16, dest)
-    elif case == "deadlock":
+    elif case.startswith("deadlock"):
         loop = find_self_jump(gdb, sym)
         say(f"IF cleared, rip -> {loop:#x} (`jmp $`, {sym.at(loop)})")
         gdb.set_reg(tid, 17, regs["eflags"] & ~0x200, 4)
@@ -477,6 +487,7 @@ def main() -> int:
     args = ap.parse_args()
     target = args.target or {
         "server": "syscall_rust_handler", "lock": "OpenFileTable>::close_on_exec",
+        "deadlock-lock": "OpenFileTable>::close_on_exec",
         "irq": "scheduler_tick", "counters": "syscall_rust_handler",
     }.get(args.case, "sys_uname")
 
@@ -513,9 +524,11 @@ def main() -> int:
                 guest.command("ls /bin")
             text_clean = check_counters(guest, gdb, sym, target, say)
         elif args.case != "control":
-            for _ in range(args.repeat):
+            for done in range(args.repeat):
                 text_clean = inject(args.case, guest, gdb, sym, target, args.server, say)
                 if args.repeat > 1:
+                    # A deadlock is only broken after 10 s, and keys typed meanwhile are lost.
+                    guest.wait_count("tâche tuée".encode(), done + 1, 20, mark)
                     time.sleep(1)
             if args.repeat > 1:
                 voluntary_switch(guest)
@@ -543,7 +556,8 @@ def main() -> int:
         if args.case == "text" and after.count("tâche tuée") != 1:
             say("the repaired function killed a second task")
             rc = 1
-        expected_halt = {"lock": "verrou noyau tenu", "irq": "gestionnaire d'interruption",
+        expected_halt = {"lock": "verrou noyau tenu", "deadlock-lock": "verrou noyau tenu",
+                         "irq": "gestionnaire d'interruption",
                          "mirror": "code noyau irréparable"}.get(args.case)
         if expected_halt:
             honest = not survived and expected_halt in after and "RESURRECTION_OK" not in after

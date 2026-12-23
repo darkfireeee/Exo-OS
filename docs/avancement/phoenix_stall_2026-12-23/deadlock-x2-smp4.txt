@@ -1,0 +1,40 @@
+shell reached after 3 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x185c50
+vCPU0 stopped in Ring 0, pid 22, at exo_os_kernel::syscall::handlers::creds_info::sys_uname+0x0
+IF cleared, rip -> 0x109ad0 (`jmp $`, core::ptr::drop_in_place::<alloc::collections::btree::map::BTreeMap<exo_os_kernel::fs::exofs::core::types::BlobId, exo_os_kernel::fs::exofs::syscall::object_store::PersistedBlobMapping>>+0x310)
+injection point: sys_uname = 0x185c50
+vCPU0 stopped in Ring 0, pid 23, at exo_os_kernel::syscall::handlers::creds_info::sys_uname+0x0
+IF cleared, rip -> 0x109ad0 (`jmp $`, core::ptr::drop_in_place::<alloc::collections::btree::map::BTreeMap<exo_os_kernel::fs::exofs::core::types::BlobId, exo_os_kernel::fs::exofs::syscall::object_store::PersistedBlobMapping>>+0x310)
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+    | [ExoPhoenix] Faute Ring 0 : blocage, interruptions coupées pid=0x0000000000000016 rip=0x0000000000109ad0 -> tâche tuée, noyau maintenu
+    | exosh:/$   
+    | exosh:/$  u n a m e  
+    | [ExoPhoenix] Faute Ring 0 : blocage, interruptions coupées pid=0x0000000000000017 rip=0x0000000000109ad0 -> tâche tuée, noyau maintenu
+    | exosh:/$   
+    | exosh:/$  e x o   p h o e n i x   s w i t c h  
+    | Initiating manual ExoPhoenix 3-Strata A/B switch (SYS_PHOENIX_FORCE=523)...
+    | [EXO_PHOENIX_SLA] CYCLE=1 REASON=FORCE S0_FREEZE_US=1649 S0_FORGE_US=101531 S0_TOTAL_US=103983 CRYPTO_US=7925 S1_TOTAL_US=111990 FULL_S2_US=112027 DEGRADED=0 RESULT=PASS EPOCH=2 S1_ONLINE=7 MODE=SOFT_FORCE SMP=4 ACCEL=TCG S0_US=103983 S1_RESPAWN_US=8007 S2_RECONVERGE_US=37 HEALED=0 MIRROR_BYTES=4379382
+    | init_server: strate2 converged (t6)
+    | [OK] ExoPhoenix 3-Strata switch completed.
+    |   Last Cycle ID   : 1 (epoch=2, degraded=0)
+    |   Strate 0 (Ring0): 103983 us (freeze=1649 us, forge=101531 us)
+    |   Strate 0+1 SLA  : 111990 us (crypto=7925 us)
+    |   Full S2 Signal  : 112027 us
+    | exosh:/$  e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x143982 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x210a52 ap_entry+0x6a2
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2109d3 ap_entry+0x623
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2109d3 ap_entry+0x623
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 2
+shell answers after injection: True
+VERDICT: SURVIVED
