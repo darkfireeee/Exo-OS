@@ -1,7 +1,7 @@
 # Corrections à apporter — registre de consensus et code
 
 - **Source analysée :** « Registre Consolidé des Décisions — Consensus Multi-IA (Exo-OS) » (audit de `351d3f19`).
-- **Code de référence :** `main` à `d2e3a5a` (22 décembre 2026) ; les numéros de ligne s'y rapportent. État mis à jour après la fusion de `47a3e32` (PR 6).
+- **Code de référence :** `main` à `d2e3a5a` (22 décembre 2026) ; les numéros de ligne s'y rapportent. État mis à jour après la fusion des PR 6 et 7.
 - **Usage :** cocher une ligne quand elle est corrigée, avec le commit en face.
 
 **Niveau de preuve :** `Exécuté` = observé dans QEMU ou en lançant la commande. `Lu` = lu dans le code, non exécuté.
@@ -26,11 +26,12 @@ Fautes injectées **depuis l'hôte** par le stub GDB de QEMU, dans l'image `make
 | `counters` | Rien ; 2 794 entrées d'appels système | — | Aucun verrou resté à charge |
 | `heal` | Corruption de `.text` entre deux bascules | `.text` réparé | `.text` réparé |
 | `heal-cold` | Corruption **avant** la 1re bascule | **Non réparé**, `RESULT=PASS` | **`.text` réparé** (`HEALED=1`) |
-| `text` | Fonction noyau corrompue, puis exécutée | Système mort | Tâche tuée, shell vivant, mais `.text` **toujours corrompu** (PHX-02) |
+| `text` | Fonction noyau corrompue, puis exécutée | Système mort | **Une seule tâche tuée, `.text` réparé**, la fonction remarche ensuite |
+| `mirror` | Comme `text`, mais la copie de référence est corrompue aussi | Non testé | Arrêt franc, raison affichée (voulu) |
 | `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Inchangé** (PHX-04) |
 
-**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, bascule commandée, réparation de `.text` pendant une bascule commandée, même corrompu avant la première.
-**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, blocage du noyau, réparation automatique d'un `.text` corrompu.
+**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, bascule commandée, réparation du code noyau corrompu, après une faute ou pendant une bascule commandée.
+**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, blocage du noyau, détection immédiate d'une corruption qui ne provoque aucune faute.
 
 Rejouer un cas :
 
@@ -42,7 +43,7 @@ make iso-release
 python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --smp 4 --out target/qemu/injection
 ```
 
-Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/), [miroir scellé](avancement/phoenix_mirror_seal_2026-12-22/).
+Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/), [miroir scellé](avancement/phoenix_mirror_seal_2026-12-22/), [réparation](avancement/phoenix_repair_2026-12-23/).
 
 **Limites du test :** QEMU en émulation (TCG), pas de KVM ni de matériel réel. Noyau non signé, faute de clé dans l'environnement de test. Les durées en TCG ne sont pas comparables aux mesures KVM. Le coût du comptage des verrous sur les performances n'est pas mesuré.
 
@@ -52,13 +53,15 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 
 - [x] **PHX-01 · CRITICAL · Exécuté — Une vraie exception Ring 0 arrêtait le cœur en annonçant un succès.**
   *Corrigé :* la tâche fautive est tuée et le noyau continue (`task_kill.rs`). Si c'est dangereux (verrou tenu, interruption, PID 1, thread noyau, seconde faute), arrêt franc avec la raison. L'ancien chemin `RESURRECTION_OK` n'existe plus que dans la version de test `EXOPHOENIX_RESCUE_TEST=1`.
-- [ ] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'est pas réparé après une faute.**
-  Le faux message « image Kernel A rechargée » a disparu. Mais dans le cas `text`, chaque tâche qui appelle la fonction corrompue sera tuée à son tour.
-  *Reste à faire :* vérifier et réparer le miroir après une faute, possible maintenant que PHX-03 est corrigé.
+- [x] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'était pas réparé après une faute.**
+  *Corrigé :* après une faute, `.text` et `.rodata` sont comparés au miroir et réparés avant qu'une autre tâche ne tourne (`golden_mirror::repair_after_fault()`). Si la réparation est impossible, arrêt franc.
 - [x] **PHX-03 · CRITICAL · Exécuté — Une corruption antérieure à la première bascule devient la référence.**
   Le miroir est scellé à la première bascule (`handoff.rs:922`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
   *Correction :* sceller au démarrage, avant le premier processus utilisateur, et ajouter `heal-cold` comme test de non-régression.
   *Corrigé :* scellement en fin de `kernel_init()`, avant le premier processus utilisateur. Le message de démarrage n'affiche `OK` que si le miroir est complet. `heal-cold` sert de test de non-régression.
+- [x] **PHX-10 · CRITICAL · Exécuté (test unitaire) — Une référence abîmée était recopiée sur du code sain.**
+  Dans l'image livrée, `heal_kernel_a_from_mirror()` réparait à partir du miroir même si son empreinte était mauvaise. La bascule échouait ensuite, mais le code sain était déjà écrasé.
+  *Corrigé :* l'empreinte de la référence est vérifiée avant toute écriture (`heal_section()`).
 - [ ] **PHX-04 · MAJOR · Exécuté — Un blocage avec interruptions coupées n'est jamais détecté.**
   Le chien de garde dépend de l'interruption timer, masquable (`irq.rs:65`). À expiration, il écrit seulement `HANDOFF_FREEZE_REQ` (`exonmi.rs:470`) et boucle ; aucun composant actif ne prend le relais (PHX-05).
   *Correction :* source NMI indépendante (compteur PMU en NMI, ou IPI NMI envoyée par un autre cœur).
@@ -182,8 +185,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 ## 10. Ordre proposé
 
-1. **PHX-02** : réparer `.text` après une faute.
-2. **PHX-04** : détecter un blocage avec interruptions coupées.
-3. **PRV-06** : relancer TLC et publier la sortie.
-4. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
-5. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.
+1. **PHX-04** : détecter un blocage avec interruptions coupées.
+2. **PRV-06** : relancer TLC et publier la sortie.
+3. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
+4. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.
