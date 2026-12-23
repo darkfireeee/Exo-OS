@@ -60,80 +60,64 @@ pub struct KernelLoadResult {
     pub handoff64_offset: u64,
 }
 
-/// Loads the kernel from an ELF image.
-/// Called from both paths (UEFI + BIOS) after memory allocation.
+/// Kernel image fully checked, ready to be copied to its load address.
+pub struct PreparedKernel<'a> {
+    elf: ElfKernel<'a>,
+    phys_base: u64,
+    handoff64_offset: u64,
+}
+
+/// Checks everything that can go wrong with the image, while errors can still be reported.
 ///
-/// Steps:
-///   1. Verify signature (if BOOT-02 required)
-///   2. Parse ELF
-///   3. Compute kaslr_base from entropy
-///   4. Load PT_LOAD segments at phys_base
-///   5. Apply PIE relocations
-///   6. Return `KernelLoadResult`
-///
-/// # Safety
-/// `phys_dest` must point to accessible physical memory
-/// of at least `elf.load_size()` bytes.
-pub unsafe fn load_kernel(
-    params:    &KernelLoadParams<'_>,
+/// `phys_dest` is the load address: the link address for a kernel that is not PIE.
+pub fn prepare_kernel<'a>(
+    params: &KernelLoadParams<'a>,
     phys_dest: u64,
-) -> Result<KernelLoadResult, KernelLoadError> {
-    // ── 1. Defense in depth: a TAMPERED image is never loaded ───────────────
-    // The full policy (refuse if unsigned in prod, etc.) is enforced by
-    // the caller via `verify::enforce_or_panic` BEFORE this call; here we repeat
-    // a minimal fail-closed check against tampering (invalid signature).
+) -> Result<PreparedKernel<'a>, KernelLoadError> {
+    // Defense in depth: the policy was applied by `verify::enforce_or_panic`, but a TAMPERED
+    // image must never get past this point, whatever the caller did.
     verify::refuse_if_tampered(params.elf_data);
 
-    // ── 2. Parse ELF ──────────────────────────────────────────────────────
-    let elf = ElfKernel::parse(params.elf_data)
-        .map_err(|e| KernelLoadError::ElfParse(e))?;
-
-    // ── 3. Compute KASLR ──────────────────────────────────────────────────
-    let (phys_base, virt_base) = if params.kaslr_enabled && elf.is_pie {
-        let (pb, vb) = compute_kaslr_base(&params.entropy);
-        // Use caller-provided phys_dest (already allocated at the right place)
-        // If phys_dest == 0, use the computed KASLR base
-        if phys_dest == 0 { (pb, vb) }
-        else {
-            let virt = crate::kernel_loader::handoff::kernel_virtual_base(phys_dest);
-            (phys_dest, virt)
-        }
-    } else {
-        // T13-001 / T13-002: If the kernel is not PIE or if phys_dest == 0,
-        // load at 1 MiB (0x100_000) to never overwrite the IVT/BDA at 0x0
-        // and respect the kernel's fixed link address.
-        let target = if phys_dest == 0 { 0x100_000 } else { phys_dest };
-        let virt = crate::kernel_loader::handoff::kernel_virtual_base(target);
-        (target, virt)
-    };
-
-    // ── 4. Load segments ──────────────────────────────────────────────────
-    // SAFETY: phys_base is the physical memory allocated for the kernel.
-    unsafe { elf.load_segments(phys_base) }
-        .map_err(|e| KernelLoadError::ElfLoad(e))?;
-
-    // ── 5. Apply PIE relocations ──────────────────────────────────────────
-    // SAFETY: phys_base contains the loaded kernel, relocations applicable.
-    unsafe { apply_pie_relocations(&elf, phys_base) }
-        .map_err(|e| KernelLoadError::Relocation(e))?;
-
-    // ── 6. Compute entry points ───────────────────────────────────────────
-    let entry_offset = elf.entry_offset();
-    let entry_phys   = phys_base + entry_offset;
+    let elf = ElfKernel::parse(params.elf_data).map_err(KernelLoadError::ElfParse)?;
+    if !elf.is_pie && phys_dest != elf.preferred_load_address() {
+        return Err(KernelLoadError::WrongLoadAddress {
+            linked: elf.preferred_load_address(),
+            got: phys_dest,
+        });
+    }
+    let source = params.elf_phys_addr..params.elf_phys_addr + params.elf_data.len() as u64;
+    if source.start < phys_dest + elf.load_size() && phys_dest < source.end {
+        return Err(KernelLoadError::SourceOverlap { source: source.start });
+    }
+    elf.check_segments().map_err(KernelLoadError::ElfLoad)?;
     let handoff64_offset = elf
         .symbol_offset(b"_start_uefi")
         .map_err(KernelLoadError::ElfParse)?
         .ok_or(KernelLoadError::MissingHandoff64)?;
-    let handoff64_phys = phys_base + handoff64_offset;
+    Ok(PreparedKernel { elf, phys_base: phys_dest, handoff64_offset })
+}
 
-    Ok(KernelLoadResult {
-        phys_base,
-        virt_base,
-        entry_phys,
-        entry_offset,
-        handoff64_phys,
-        handoff64_offset,
-    })
+impl PreparedKernel<'_> {
+    /// Copies the kernel to its load address and applies its relocations, if any.
+    ///
+    /// # Safety
+    /// `load_size()` bytes at the load address must be free to overwrite: neither the ELF file,
+    /// the running stack and page tables, nor this program may be there.
+    pub unsafe fn load(&self) -> Result<KernelLoadResult, KernelLoadError> {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            self.elf.load_segments(self.phys_base).map_err(KernelLoadError::ElfLoad)?;
+            apply_pie_relocations(&self.elf, self.phys_base).map_err(KernelLoadError::Relocation)?;
+        }
+        Ok(KernelLoadResult {
+            phys_base: self.phys_base,
+            virt_base: handoff::kernel_virtual_base(self.phys_base),
+            entry_phys: self.phys_base + self.elf.entry_offset(),
+            entry_offset: self.elf.entry_offset(),
+            handoff64_phys: self.phys_base + self.handoff64_offset,
+            handoff64_offset: self.handoff64_offset,
+        })
+    }
 }
 
 // ─── Errors ──────────────────────────────────────────────────────────────────
@@ -144,6 +128,8 @@ pub enum KernelLoadError {
     ElfLoad(ElfError),
     Relocation(relocations::RelocationError),
     MissingHandoff64,
+    WrongLoadAddress { linked: u64, got: u64 },
+    SourceOverlap { source: u64 },
 }
 
 impl core::fmt::Display for KernelLoadError {
@@ -154,6 +140,10 @@ impl core::fmt::Display for KernelLoadError {
             Self::Relocation(e)    => write!(f, "Relocation : {}", e),
             Self::MissingHandoff64 =>
                 write!(f, "Symbole kernel _start_uefi absent : handoff 64-bit impossible"),
+            Self::WrongLoadAddress { linked, got } =>
+                write!(f, "Noyau lie a {:#x}, adresse de chargement {:#x}", linked, got),
+            Self::SourceOverlap { source } =>
+                write!(f, "Fichier noyau ({:#x}) dans la zone de chargement", source),
         }
     }
 }

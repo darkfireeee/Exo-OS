@@ -17,7 +17,6 @@
 //!
 //! DOC ref: ACPI Spec 6.5 § 5.2.5 "Root System Description Pointer (RSDP)"
 
-use super::map::{MemoryKind, MemoryRegion, MemoryMap};
 
 // ─── RSDP Signature ──────────────────────────────────────────────────────────
 
@@ -180,72 +179,4 @@ pub fn find_acpi_rsdp_bios() -> Option<u64> {
     }
 
     None
-}
-
-// ─── Special Regions Marking in MemoryMap ────────────────────────────────────
-
-/// Options for marking special regions.
-pub struct SpecialRegionsConfig {
-    /// Physical start address of kernel code.
-    pub kernel_phys_base:  u64,
-    /// Total size of kernel code + data in bytes.
-    pub kernel_phys_size:  u64,
-    /// Physical address of the framebuffer.
-    pub framebuffer_base:  Option<u64>,
-    /// Size of the framebuffer in bytes.
-    pub framebuffer_size:  Option<u64>,
-    /// Physical address of the page table pool.
-    pub page_tables_base:  u64,
-    /// Size of the page table pool.
-    pub page_tables_size:  usize,
-}
-
-/// Marks special regions in the memory map.
-///
-/// Overlapping existing regions are split if necessary.
-/// This operation produces the final map passed in BootInfo.
-///
-/// RULE BOOT-04: Called after collect_*_memory_map() and before handoff.
-pub fn mark_special_regions(
-    map: &mut MemoryMap,
-    cfg: &SpecialRegionsConfig,
-) {
-    // Mark kernel code/data
-    if cfg.kernel_phys_size > 0 {
-        let _ = map.add_region(MemoryRegion::new(
-            cfg.kernel_phys_base,
-            cfg.kernel_phys_size,
-            MemoryKind::KernelCode,
-        ));
-    }
-
-    // Mark framebuffer
-    if let (Some(fb_base), Some(fb_size)) = (cfg.framebuffer_base, cfg.framebuffer_size) {
-        if fb_size > 0 {
-            let _ = map.add_region(MemoryRegion::new(
-                fb_base,
-                fb_size,
-                MemoryKind::Framebuffer,
-            ));
-        }
-    }
-
-    // Mark page table pool
-    if cfg.page_tables_size > 0 {
-        let _ = map.add_region(MemoryRegion::new(
-            cfg.page_tables_base,
-            cfg.page_tables_size as u64,
-            MemoryKind::PageTables,
-        ));
-    }
-}
-
-/// Marks the region containing BootInfo itself in the map.
-/// BootInfo is allocated by the bootloader — the kernel can reclaim it after reading.
-pub fn mark_boot_info_region(map: &mut MemoryMap, boot_info_phys: u64, boot_info_size: usize) {
-    let _ = map.add_region(MemoryRegion::new(
-        boot_info_phys,
-        boot_info_size as u64,
-        MemoryKind::BootloaderReclaimable,
-    ));
 }

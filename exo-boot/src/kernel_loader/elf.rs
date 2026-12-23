@@ -283,67 +283,40 @@ impl<'a> ElfKernel<'a> {
     /// `phys_load_base` must point to accessible physical memory
     /// of size ≥ `load_size()`.
     pub unsafe fn load_segments(&self, phys_load_base: u64) -> Result<(), ElfError> {
-        let phs = self.program_headers();
-
-        for ph in phs {
-            if ph.p_type != PT_LOAD {
-                continue;
-            }
-            if ph.p_memsz == 0 {
-                continue;
-            }
-
-            // Offset of this segment relative to virt_base
-            let seg_offset = ph.p_vaddr.saturating_sub(self.virt_base);
-            let dest_phys  = phys_load_base + seg_offset;
-
-            if ph.p_filesz > ph.p_memsz {
-                return Err(ElfError::SegmentOutOfFile {
-                    offset: ph.p_offset,
-                    size: ph.p_filesz,
-                    file: ph.p_memsz,
-                });
-            }
-
-            // Validate that the segment is within the ELF file
-            let src_end = (ph.p_offset as usize)
-                .checked_add(ph.p_filesz as usize)
-                .ok_or(ElfError::SegmentOutOfFile {
-                    offset: ph.p_offset,
-                    size: ph.p_filesz,
-                    file: self.data.len() as u64,
-                })?;
-            if src_end > self.data.len() {
-                return Err(ElfError::SegmentOutOfFile {
-                    offset: ph.p_offset,
-                    size:   ph.p_filesz,
-                    file:   self.data.len() as u64,
-                });
-            }
-
-            // Copy data from file to physical memory
-            if ph.p_filesz > 0 {
-                // SAFETY: src within data bounds (verified src_end <= data.len()),
-                //         dst is physical memory allocated by the caller.
-                unsafe {
-                    let src = self.data.as_ptr().add(ph.p_offset as usize);
-                    let dst = dest_phys as *mut u8;
-                    core::ptr::copy_nonoverlapping(src, dst, ph.p_filesz as usize);
-                }
-            }
-
-            // Zero-fill the BSS portion (memsz > filesz)
-            if ph.p_memsz > ph.p_filesz {
-                let bss_start = dest_phys + ph.p_filesz;
-                let bss_size  = ph.p_memsz - ph.p_filesz;
-                // SAFETY: bss_start is within allocated memory, after the copied part.
-                unsafe {
-                    core::ptr::write_bytes(bss_start as *mut u8, 0, bss_size as usize);
-                }
+        for ph in self.loadable_segments() {
+            let src = self.segment_data(ph)?;
+            let dst = (phys_load_base + (ph.p_vaddr - self.virt_base)) as *mut u8;
+            // SAFETY: the caller owns `load_size()` bytes at `phys_load_base`, and the segment
+            // fits: `virt_base..virt_end` covers every PT_LOAD. The rest of the segment is BSS.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+                core::ptr::write_bytes(dst.add(src.len()), 0, ph.p_memsz as usize - src.len());
             }
         }
-
         Ok(())
+    }
+
+    /// Checks every segment, so that [`Self::load_segments`] cannot fail later.
+    pub fn check_segments(&self) -> Result<(), ElfError> {
+        self.loadable_segments().try_for_each(|ph| self.segment_data(ph).map(|_| ()))
+    }
+
+    fn loadable_segments(&self) -> impl Iterator<Item = &Elf64ProgramHeader> {
+        self.program_headers().iter().filter(|ph| ph.p_type == PT_LOAD && ph.p_memsz != 0)
+    }
+
+    /// File contents of a segment.
+    fn segment_data(&self, ph: &Elf64ProgramHeader) -> Result<&[u8], ElfError> {
+        let start = ph.p_offset as usize;
+        start
+            .checked_add(ph.p_filesz as usize)
+            .filter(|_| ph.p_filesz <= ph.p_memsz)
+            .and_then(|end| self.data.get(start..end))
+            .ok_or(ElfError::SegmentOutOfFile {
+                offset: ph.p_offset,
+                size: ph.p_filesz,
+                file: self.data.len() as u64,
+            })
     }
 
     /// Returns the slice of Program Headers.
