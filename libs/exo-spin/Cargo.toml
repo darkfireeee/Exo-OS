@@ -1,0 +1,13 @@
+[package]
+name = "exo-spin"
+version = "0.2.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "spin 0.9 with held-lock accounting, used by the kernel under the name `spin`"
+
+[lib]
+name = "exo_spin"
+
+[dependencies]
+raw = { package = "spin", version = "0.9", default-features = false, features = ["spin_mutex", "rwlock", "once"] }

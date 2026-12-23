@@ -244,6 +244,9 @@ fn fetch_strate1_elf_bytes(path: &str) -> Option<Vec<u8>> {
 /// Initializes the Golden RAM Mirror from the ENTIRE live Kernel A `.text` + `.rodata`
 /// and ALL 7 closed Strate 1 `#![no_std]` full ELF binaries within the strict 8 MiB budget.
 ///
+/// The live sections become the trusted reference, so the first call must happen at boot, before
+/// any user process runs. Later calls only add Strate 1 binaries that were missing.
+///
 /// Must be called with interrupts enabled (before `Strate0IrqGuard::enter()`), so subsequent
 /// `t1 -> t2` switches execute with 0 heap allocations and 0 disk I/O.
 pub fn init_golden_mirror() {
@@ -333,6 +336,15 @@ pub fn init_golden_mirror() {
     }
 }
 
+/// True once `.text`, `.rodata` and every Strate 1 binary are sealed.
+pub fn is_complete() -> bool {
+    let guard = GOLDEN_MIRROR.lock();
+    !guard.kernel_a_text_mirror.is_empty()
+        && !guard.kernel_a_rodata_mirror.is_empty()
+        && guard.strate1_entries.len() == STRATE1_MIRROR_COUNT
+}
+
+/// Returns the number of bytes sealed in the Golden RAM Mirror.
 #[inline]
 pub fn mirror_bytes_used() -> usize {
     MIRROR_BYTES_USED.load(Ordering::Acquire)
@@ -583,6 +595,14 @@ mod tests {
         assert!(report.verified_bytes >= HOST_TEXT_LEN + HOST_RODATA_LEN);
         assert!(mirror_bytes_used() <= GOLDEN_MIRROR_MAX_BYTES);
         assert!(is_iommu_excluded());
+    }
+
+    #[test]
+    fn mirror_without_strate1_binaries_is_not_reported_complete() {
+        // Host tests have no ExoFS volume, so the 7 Strate 1 ELFs cannot be sealed.
+        init_golden_mirror();
+        assert!(mirror_bytes_used() >= HOST_TEXT_LEN + HOST_RODATA_LEN);
+        assert!(!is_complete());
     }
 
     #[test]

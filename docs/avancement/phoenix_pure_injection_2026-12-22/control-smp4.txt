@@ -1,0 +1,18 @@
+shell reached after 4 s
+shell round-trip OK before injection
+guest 0xE9 output after injection:
+    | e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 2 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x143642 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+    CPL0 IF=0 rip=0x19fe3d exo_os_kernel::scheduler::timer::sleep::reserve_sleep_timer+0x5d
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+RESURRECTION_OK printed: False
+shell answers after injection: True
+VERDICT: SURVIVED

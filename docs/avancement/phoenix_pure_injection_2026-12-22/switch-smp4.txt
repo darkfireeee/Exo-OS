@@ -1,0 +1,27 @@
+shell reached after 4 s
+shell round-trip OK before injection
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  e x o   p h o e n i x   s w i t c h  
+    | Initiating manual ExoPhoenix 3-Strata A/B switch (SYS_PHOENIX_FORCE=523)...
+    | [EXO_PHOENIX_SLA] CYCLE=1 REASON=FORCE S0_FREEZE_US=1748 S0_FORGE_US=132585 S0_TOTAL_US=135090 CRYPTO_US=9369 S1_TOTAL_US=144573 FULL_S2_US=144669 DEGRADED=0 RESULT=PASS EPOCH=2 S1_ONLINE=7 MODE=SOFT_FORCE SMP=4 ACCEL=TCG S0_US=135090 S1_RESPAWN_US=9483 S2_RECONVERGE_US=96 HEALED=0 MIRROR_BYTES=4300454
+    | init_server: strate2 converged (t6)
+    | [OK] ExoPhoenix 3-Strata switch completed.
+    |   Last Cycle ID   : 1 (epoch=2, degraded=0)
+    |   Strate 0 (Ring0): 135090 us (freeze=1748 us, forge=132585 us)
+    |   Strate 0+1 SLA  : 144573 us (crypto=9369 us)
+    |   Full S2 Signal  : 144669 us
+    | exosh:/$  e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x143642 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x209c81 ap_entry+0x681
+RESURRECTION_OK printed: False
+shell answers after injection: True
+VERDICT: SURVIVED

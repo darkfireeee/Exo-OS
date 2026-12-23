@@ -546,7 +546,7 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
                 queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
                 exception_return_to_user(frame);
             } else {
-                kernel_panic_exception("#PF kernel : accès invalide", frame);
+                kernel_fault_exception("#PF kernel : accès invalide", frame);
             }
         }
         FaultResult::Oom { addr } => {
@@ -556,7 +556,7 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
                 queue_signal_for_current(crate::process::signal::Signal::SIGKILL);
                 exception_return_to_user(frame);
             } else {
-                kernel_panic_exception("#PF kernel : OOM", frame);
+                kernel_fault_exception("#PF kernel : OOM", frame);
             }
         }
         FaultResult::KernelFault { addr } => {
@@ -570,7 +570,7 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
                 // Normal return — copy loop will see FAULTED=true
                 // and return false → EFAULT on syscall side.
             } else {
-                kernel_panic_exception("#PF kernel : non récupérable", frame);
+                kernel_fault_exception("#PF kernel : non récupérable", frame);
             }
         }
     }

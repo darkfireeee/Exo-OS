@@ -382,7 +382,6 @@ fn deliver_one(
     pcb: &crate::process::core::pcb::ProcessControlBlock,
 ) {
     use super::handler::setup_signal_frame;
-    use crate::process::lifecycle::exit::do_exit;
 
     match action.kind {
         SigActionKind::Ignore => {
@@ -420,36 +419,46 @@ fn deliver_one(
             }
         }
         SigActionKind::Term | SigActionKind::Core => {
-            // Terminate process by signal (bit 31 = signal, bit 7 = core dump, bits 0..6 = signal).
             let is_core = matches!(action.kind, SigActionKind::Core);
-            let exit_status: u32 =
-                0x8000_0000 | ((sig_n as u32) & 0x7F) | if is_core { 0x80 } else { 0 };
-            let self_ptr = thread as *const crate::process::core::tcb::ProcessThread as *mut _;
-            let prev_flags = pcb.flags.fetch_or(
-                crate::process::core::pcb::process_flags::GROUP_EXITING,
-                Ordering::AcqRel,
-            );
-            if (prev_flags & crate::process::core::pcb::process_flags::GROUP_EXITING) == 0 {
-                pcb.set_exiting();
-                pcb.exit_code.store(exit_status, Ordering::Release);
-                if pcb.thread_count.load(Ordering::Acquire) > 1 {
-                    let sigkill = Signal::SIGKILL.number();
-                    pcb.for_each_thread_ptr(|tptr| {
-                        if tptr == self_ptr {
-                            return;
-                        }
-                        let sib = unsafe { &mut *tptr };
-                        sib.join_result.store(exit_status as u64, Ordering::Release);
-                        sib.join_done.store(true, Ordering::Release);
-                        crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&sib.sched_tcb);
-                        send_signal_to_tcb(sib, sigkill, SigInfo::kernel(sigkill));
-                    });
-                    crate::process::thread::join::wake_joiners();
-                }
-            }
-            do_exit(thread, pcb, exit_status);
+            terminate_by_signal(thread, pcb, sig_n, is_core);
         }
     }
+}
+
+/// Terminates the whole process of the current `thread` as if `sig_n` had killed it.
+///
+/// Exit status: bit 31 = signal, bit 7 = core dump, bits 0..6 = signal number.
+pub(crate) fn terminate_by_signal(
+    thread: &mut crate::process::core::tcb::ProcessThread,
+    pcb: &crate::process::core::pcb::ProcessControlBlock,
+    sig_n: u8,
+    is_core: bool,
+) {
+    let exit_status: u32 = 0x8000_0000 | ((sig_n as u32) & 0x7F) | if is_core { 0x80 } else { 0 };
+    let self_ptr = thread as *const crate::process::core::tcb::ProcessThread as *mut _;
+    let prev_flags = pcb.flags.fetch_or(
+        crate::process::core::pcb::process_flags::GROUP_EXITING,
+        Ordering::AcqRel,
+    );
+    if (prev_flags & crate::process::core::pcb::process_flags::GROUP_EXITING) == 0 {
+        pcb.set_exiting();
+        pcb.exit_code.store(exit_status, Ordering::Release);
+        if pcb.thread_count.load(Ordering::Acquire) > 1 {
+            let sigkill = Signal::SIGKILL.number();
+            pcb.for_each_thread_ptr(|tptr| {
+                if tptr == self_ptr {
+                    return;
+                }
+                let sib = unsafe { &mut *tptr };
+                sib.join_result.store(exit_status as u64, Ordering::Release);
+                sib.join_done.store(true, Ordering::Release);
+                crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&sib.sched_tcb);
+                send_signal_to_tcb(sib, sigkill, SigInfo::kernel(sigkill));
+            });
+            crate::process::thread::join::wake_joiners();
+        }
+    }
+    crate::process::lifecycle::exit::do_exit(thread, pcb, exit_status);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

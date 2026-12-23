@@ -393,6 +393,7 @@ const _: () = assert!(
 // 2. shadow_stack_token subfield (_cold_reserve[0..7]) = TCB offset 144
 // 3. cet_flags subfield          (_cold_reserve[8])    = TCB offset 152
 // 4. threat_score_u8 subfield    (_cold_reserve[9])    = TCB offset 153
+// 4b. held_locks subfield        (_cold_reserve[12..15])= TCB offset 156 (sync/held.rs)
 // 5. pt_buffer_phys subfield     (_cold_reserve[16..23])= TCB offset 160
 // 6. Hardcoded TCB offsets remain unchanged
 

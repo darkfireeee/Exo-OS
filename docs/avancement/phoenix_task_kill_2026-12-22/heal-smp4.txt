@@ -1,0 +1,42 @@
+shell reached after 5 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x188650
+.text corrupted at 0x188650: 5541574156415541 -> 0f0b0f0b0f0b0f0b
+.text at 0x188650 afterwards: 5541574156415541 -> RESTORED
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  e x o   p h o e n i x   s w i t c h  
+    | Initiating manual ExoPhoenix 3-Strata A/B switch (SYS_PHOENIX_FORCE=523)...
+    | [EXO_PHOENIX_SLA] CYCLE=1 REASON=FORCE S0_FREEZE_US=2766 S0_FORGE_US=68672 S0_TOTAL_US=72616 CRYPTO_US=8583 S1_TOTAL_US=81300 FULL_S2_US=81366 DEGRADED=0 RESULT=PASS EPOCH=2 S1_ONLINE=7 MODE=SOFT_FORCE SMP=4 ACCEL=TCG S0_US=72616 S1_RESPAWN_US=8684 S2_RECONVERGE_US=66 HEALED=0 MIRROR_BYTES=4375606
+    | init_server: strate2 converged (t6)
+    | [OK] ExoPhoenix 3-Strata switch completed.
+    |   Last Cycle ID   : 1 (epoch=2, degraded=0)
+    |   Strate 0 (Ring0): 72616 us (freeze=2766 us, forge=68672 us)
+    |   Strate 0+1 SLA  : 81300 us (crypto=8583 us)
+    |   Full S2 Signal  : 81366 us
+    | exosh:/$   
+    | exosh:/$  e x o   p h o e n i x   s w i t c h  
+    | Initiating manual ExoPhoenix 3-Strata A/B switch (SYS_PHOENIX_FORCE=523)...
+    | [EXO_PHOENIX_SLA] CYCLE=2 REASON=FORCE S0_FREEZE_US=570 S0_FORGE_US=125381 S0_TOTAL_US=126188 CRYPTO_US=3226 S1_TOTAL_US=129424 FULL_S2_US=129446 DEGRADED=0 RESULT=PASS EPOCH=3 S1_ONLINE=7 MODE=SOFT_FORCE SMP=4 ACCEL=TCG S0_US=126188 S1_RESPAWN_US=3236 S2_RECONVERGE_US=22 HEALED=1 MIRROR_BYTES=5778747
+    | init_server: strate2 converged (t6)
+    | [OK] ExoPhoenix 3-Strata switch completed.
+    |   Last Cycle ID   : 2 (epoch=3, degraded=0)
+    |   Strate 0 (Ring0): 126188 us (freeze=570 us, forge=125381 us)
+    |   Strate 0+1 SLA  : 129424 us (crypto=3226 us)
+    |   Full S2 Signal  : 129446 us
+    | exosh:/$  e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 2 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x146262 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+    CPL0 IF=0 rip=0x1a2dc0 exo_os_kernel::scheduler::core::switch::block_current_thread+0x0
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 0
+shell answers after injection: True
+VERDICT: SURVIVED

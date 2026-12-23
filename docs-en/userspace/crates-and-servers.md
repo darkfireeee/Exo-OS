@@ -40,6 +40,7 @@ Exo-OS uses **six separate lockfile-pinned Cargo workspaces** to isolate `#![no_
 | | `exo-observability` | Telemetry & observability helpers |
 | | `exo-service-catalog` | Service catalog definitions |
 | **ExoPhoenix SSR** | `exo-phoenix-ssr` | Fault-tolerance SSR contracts (`#![no_std]`) |
+| **Kernel locks** | `exo-spin` | `spin` with held-lock accounting, kernel only (`#![no_std]`) |
 | **Ring 3 userspace runtime** | `exo-alloc` | Pure-Rust `GlobalAlloc` over `SYS_MMAP`/`SYS_MREMAP`/`SYS_MUNMAP` |
 | | `exo-syscall` | Userspace syscall wrappers |
 | | `exo-rt` | Userspace runtime startup |

@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""External Ring 0 fault injection against an UNMODIFIED `EXO_PROFILE=pure` release image.
+
+The guest image contains no injection hook (`phoenix-fault-injection` is off). Every fault is
+injected from the host through QEMU's GDB stub, then the guest is observed from the outside:
+port 0xE9 log, shell round-trips typed through QMP, and vCPU registers read over GDB.
+
+Cases:
+  control   no fault: proves the harness and the shell round-trip work
+  switch    voluntary `exo phoenix switch` (SYS_PHOENIX_FORCE): positive control of the cycle
+  ud2       one vCPU is diverted, inside a system call, to an existing `ud2` of the kernel .text
+  pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
+  deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0 (non-cooperative deadlock)
+  text      a kernel function is overwritten (.text corruption), then executed
+  panic     one vCPU is diverted, inside a system call, to an existing `Option::unwrap()` panic
+  server    `ud2` inside a system call of a system server (--server), which init must restart
+  lock      `ud2` while a kernel lock is held: the kernel must halt and say so, not claim success
+  irq       `ud2` inside the timer interrupt: same expectation as `lock`
+  counters  no fault: at many system call entries, no task may still be charged with a lock
+  heal      voluntary switch, then .text corruption (not executed), then a second switch
+  heal-cold .text corruption (not executed) before the very first switch, then one switch
+
+Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock` and
+`irq`, an explicit halt), 1 otherwise, 2 on a harness error.
+
+Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, binutils):
+  python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --out target/qemu/injection
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+KEYS = {
+    "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"],
+    "_": ["shift", "minus"],
+}
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
+CASES = ("control", "switch", "ud2", "pf", "deadlock", "text", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold")
+
+
+class HarnessError(RuntimeError):
+    pass
+
+
+class Gdb:
+    """Minimal GDB remote-serial client (all-stop, thread id == vCPU index + 1)."""
+
+    def __init__(self, port: int) -> None:
+        for _ in range(100):
+            try:
+                self.sock = socket.create_connection(("127.0.0.1", port), timeout=20)
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise HarnessError("GDB stub unreachable")
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.buf = b""
+        # Ask for the target description so QEMU exposes the full x86-64 register file.
+        self.cmd("qSupported:multiprocess-;vContSupported+;xmlRegisters=i386")
+        self.cmd("qXfer:features:read:target.xml:0,ffb")
+
+    def _send(self, payload: str) -> None:
+        raw = payload.encode()
+        self.sock.sendall(b"$" + raw + b"#" + f"{sum(raw) & 0xFF:02x}".encode())
+
+    def _recv(self, timeout: float) -> str:
+        deadline = time.time() + timeout
+        while True:
+            start = self.buf.find(b"$")
+            end = self.buf.find(b"#", start + 1) if start >= 0 else -1
+            if end >= 0 and len(self.buf) >= end + 3:
+                packet = self.buf[start + 1 : end]
+                self.buf = self.buf[end + 3 :]
+                self.sock.sendall(b"+")
+                return packet.decode("latin1")
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError("GDB stub timeout")
+            self.sock.settimeout(left)
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout as exc:
+                raise TimeoutError("GDB stub timeout") from exc
+            if not chunk:
+                raise HarnessError("GDB stub closed")
+            self.buf += chunk
+
+    def cmd(self, payload: str, timeout: float = 20) -> str:
+        self._send(payload)
+        return self._recv(timeout)
+
+    def stop(self) -> str:
+        self.sock.sendall(b"\x03")
+        return self._recv(20)
+
+    def cont(self) -> None:
+        self._send("vCont;c")
+
+    def wait_stop(self, timeout: float) -> str:
+        return self._recv(timeout)
+
+    def threads(self) -> list[str]:
+        out, reply = [], self.cmd("qfThreadInfo")
+        while reply.startswith("m"):
+            out += reply[1:].split(",")
+            reply = self.cmd("qsThreadInfo")
+        return out
+
+    def regs(self, tid: str) -> dict[str, int]:
+        self.cmd(f"Hg{tid}")
+        raw = bytes.fromhex(self.cmd("g")[: (17 * 8 + 7 * 4) * 2].replace("x", "0"))
+        names = ("rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip").split()
+        regs = {n: int.from_bytes(raw[i * 8 : i * 8 + 8], "little") for i, n in enumerate(names)}
+        regs["eflags"] = int.from_bytes(raw[136:140], "little")
+        regs["cs"] = int.from_bytes(raw[140:144], "little")
+        return regs
+
+    def set_reg(self, tid: str, number: int, value: int, size: int = 8) -> None:
+        self.cmd(f"Hg{tid}")
+        if self.cmd(f"P{number:x}={value.to_bytes(size, 'little').hex()}") != "OK":
+            raise HarnessError(f"cannot write register {number}")
+
+    def read(self, addr: int, size: int) -> bytes:
+        reply = self.cmd(f"m{addr:x},{size:x}")
+        if reply.startswith("E"):
+            raise HarnessError(f"cannot read {addr:#x}: {reply}")
+        return bytes.fromhex(reply)
+
+    def write(self, addr: int, data: bytes) -> None:
+        if self.cmd(f"M{addr:x},{len(data):x}:{data.hex()}") != "OK":
+            raise HarnessError(f"cannot write {addr:#x}")
+
+    def hbreak(self, addr: int, on: bool) -> None:
+        if self.cmd(f"{'Z' if on else 'z'}1,{addr:x},1") != "OK":
+            raise HarnessError(f"hardware breakpoint refused at {addr:#x}")
+
+
+class Symbols:
+    def __init__(self, elf: Path) -> None:
+        self.elf = elf
+        self.table: list[tuple[int, int, str]] = []
+        out = subprocess.run(
+            ["nm", "-S", "-C", "--defined-only", str(elf)], capture_output=True, text=True, check=True
+        ).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) == 4 and parts[2].lower() in "tdbr":
+                self.table.append((int(parts[0], 16), int(parts[1], 16), parts[3]))
+            elif len(parts) >= 3 and len(parts[1]) == 1 and parts[1].lower() in "tdbr":
+                self.table.append((int(parts[0], 16), 0, " ".join(parts[2:])))
+        self.table.sort()
+
+    def find(self, suffix: str) -> int:
+        hits = [a for a, _, n in self.table if n == suffix or n.endswith("::" + suffix) or (">::" in suffix and n.endswith(suffix))]
+        if not hits:
+            raise HarnessError(f"symbol not found: {suffix}")
+        return hits[0]
+
+    def at(self, addr: int) -> str:
+        for start, size, name in self.table:
+            if start <= addr < start + max(size, 1):
+                return f"{name}+{addr - start:#x}"
+        before = [row for row in self.table if row[0] <= addr]
+        return f"after {before[-1][2]}+{addr - before[-1][0]:#x}" if before else "?"
+
+    def existing_code(self, pattern: str) -> int:
+        """Address of the first kernel instruction matching `pattern` in the disassembly."""
+        dis = subprocess.run(
+            ["objdump", "-d", "--no-show-raw-insn", "-j", ".text", str(self.elf)],
+            capture_output=True, text=True,
+        ).stdout
+        match = re.search(r"^\s*([0-9a-f]+):\s+" + pattern, dis, re.M)
+        if not match:
+            raise HarnessError(f"no kernel instruction matches {pattern!r}")
+        return int(match.group(1), 16)
+
+
+class Guest:
+    def __init__(self, args: argparse.Namespace, case: str, work: Path) -> None:
+        self.e9 = work / "e9.log"
+        self.qemu_log = work / "qemu.log"
+        disk = work / "disk.img"
+        shutil.copyfile(args.disk, disk)
+        qmp = work / "qmp.sock"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.cmdline = [
+            "qemu-system-x86_64", "-machine", "q35",
+            "-device", "intel-iommu,intremap=off,caching-mode=on",
+            "-smp", str(args.smp), "-m", "2G", "-boot", "d", "-vga", "std",
+            "-serial", "null", "-monitor", "none", "-display", "none",
+            "-no-reboot", "-no-shutdown", "-debugcon", f"file:{self.e9}",
+            "-qmp", f"unix:{qmp},server=on,wait=off", "-gdb", f"tcp:127.0.0.1:{self.port}",
+            "-drive", f"if=none,file={disk},format=raw,id=exofs0,cache=writeback",
+            "-device", "virtio-blk-pci,drive=exofs0,disable-modern=on,disable-legacy=off,"
+            "indirect_desc=off,event_idx=off,queue-size=16",
+            "-netdev", "user,id=exovirtio",
+            "-device", "virtio-net-pci-non-transitional,netdev=exovirtio,mac=02:45:58:4f:00:01",
+            "-cdrom", str(args.iso),
+        ]
+        self.proc = subprocess.Popen(
+            self.cmdline, stdout=self.qemu_log.open("wb"), stderr=subprocess.STDOUT
+        )
+        for _ in range(100):
+            if qmp.exists():
+                break
+            time.sleep(0.1)
+        self.qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.qmp.connect(str(qmp))
+        self.qmp.settimeout(10)
+        self.qmp.recv(65536)
+        self._qmp("qmp_capabilities")
+
+    def _qmp(self, command: str, arguments: dict | None = None) -> None:
+        req = {"execute": command} | ({"arguments": arguments} if arguments else {})
+        self.qmp.sendall((json.dumps(req) + "\r\n").encode())
+        self.qmp.recv(65536)
+
+    def log(self) -> bytes:
+        return ANSI.sub(b"", self.e9.read_bytes()) if self.e9.exists() else b""
+
+    def wait(self, needle: bytes, timeout: float, start: int = 0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in self.log()[start:]:
+                return True
+            if self.proc.poll() is not None:
+                return False
+            time.sleep(0.25)
+        return False
+
+    def type(self, text: str) -> None:
+        for ch in text:
+            self._qmp("send-key", {
+                "keys": [{"type": "qcode", "data": k} for k in KEYS.get(ch, [ch])], "hold-time": 40,
+            })
+            time.sleep(0.22)
+
+    def command(self, text: str) -> None:
+        """Types a command on a fresh prompt and checks the echo before pressing Enter.
+
+        The first key after a GDB resume may be lost, so a mangled line is erased and retyped.
+        """
+        for _ in range(4):
+            time.sleep(1)
+            self.type("\n")
+            time.sleep(1)
+            start = len(self.log())
+            self.type(text)
+            time.sleep(1)
+            echoed = re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:])
+            if text.replace(" ", "").encode() in echoed:
+                self.type("\n")
+                return
+        raise HarnessError(f"guest never echoed {text!r} intact")
+
+    def alive(self, token: str, timeout: float) -> bool:
+        """Shell round-trip. The token must come back on its own output line, not only as echo."""
+        start = len(self.log())
+        self.type(f"echo {token}\n")
+        deadline = time.time() + timeout
+        pattern = re.compile(rb"[\r\n]" + token.encode() + rb"[\r\n]")
+        while time.time() < deadline:
+            if pattern.search(self.log()[start:]):
+                return True
+            time.sleep(0.25)
+        return False
+
+    def server_pid(self, name: str) -> int:
+        """Latest PID announced by init for `name`."""
+        found = re.findall(rb"init: (?:ready|spawned) " + name.encode() + rb" pid=(\d+)", self.log())
+        if not found:
+            raise HarnessError(f"init never announced {name}")
+        return int(found[-1])
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
+def cpu_report(gdb: Gdb, sym: Symbols, samples: int = 4) -> list[str]:
+    """Samples every vCPU a few times, one second apart, to tell a halted CPU from an idle one."""
+    seen: dict[str, list[str]] = {}
+    for _ in range(samples):
+        gdb.stop()
+        for tid in gdb.threads():
+            r = gdb.regs(tid)
+            seen.setdefault(tid, []).append(
+                f"CPL{r['cs'] & 3} IF={r['eflags'] >> 9 & 1} rip={r['rip']:#x} {sym.at(r['rip'])}"
+            )
+        gdb.cont()
+        time.sleep(1)
+    out = []
+    for tid, rows in seen.items():
+        uniq = list(dict.fromkeys(rows))
+        out.append(f"vCPU{int(tid, 16) - 1}: {len(uniq)} distinct state(s) in {samples} samples")
+        out += [f"    {row}" for row in uniq[:3]]
+    return out
+
+
+def voluntary_switch(guest: Guest) -> None:
+    start = len(guest.log())
+    guest.command("exo phoenix switch")
+    if not guest.wait(b"switch completed", 30, start):
+        raise HarnessError("voluntary switch did not complete")
+
+
+def current_task(gdb: Gdb, sym: Symbols, cpu: int) -> tuple[int, int]:
+    """(pid, held kernel locks) of the task running on `cpu`: TCB offsets 92 and 156."""
+    slot = sym.find("CURRENT_THREAD_PER_CPU") + cpu * 8
+    tcb = int.from_bytes(gdb.read(slot, 8), "little")
+    if not tcb:
+        return 0, 0
+    return tuple(int.from_bytes(gdb.read(tcb + off, 4), "little") for off in (92, 156))
+
+
+def step_over(gdb: Gdb, tid: str, entry: int) -> None:
+    gdb.hbreak(entry, False)
+    gdb.cmd(f"vCont;s:{tid}")
+    gdb.hbreak(entry, True)
+    gdb.cont()
+
+
+def check_counters(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) -> bool:
+    """Samples system call entries under load: a task entering the kernel holds no lock."""
+    entry = sym.find(target)
+    gdb.stop()
+    gdb.hbreak(entry, True)
+    gdb.cont()
+    seen: dict[int, int] = {}
+    leaked: dict[int, int] = {}
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(30)).group(1)
+        pid, held = current_task(gdb, sym, int(tid, 16) - 1)
+        seen[pid] = seen.get(pid, 0) + 1
+        if held:
+            leaked[pid] = held
+        step_over(gdb, tid, entry)
+    gdb.stop()
+    gdb.hbreak(entry, False)
+    gdb.cont()
+    say(f"{sum(seen.values())} system call entries sampled over {len(seen)} processes")
+    say(f"tasks charged with a lock at entry: {leaked or 'none'}")
+    return not leaked
+
+
+def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server: str, say) -> bool:
+    """Injects the fault. Returns False when corrupted .text was left unrepaired."""
+    entry = sym.find(target)
+    say(f"injection point: {target} = {entry:#x}")
+    if case == "heal":
+        voluntary_switch(guest)
+    gdb.stop()
+    if case in ("text", "heal", "heal-cold"):
+        original = gdb.read(entry, 8)
+        gdb.write(entry, b"\x0f\x0b" * 4)
+        say(f".text corrupted at {entry:#x}: {original.hex()} -> {gdb.read(entry, 8).hex()}")
+        gdb.cont()
+        if case == "text":
+            guest.command("uname")
+            time.sleep(5)
+        else:
+            voluntary_switch(guest)
+        gdb.stop()
+        now = gdb.read(entry, 8)
+        gdb.cont()
+        say(f".text at {entry:#x} afterwards: {now.hex()} -> {'RESTORED' if now == original else 'STILL CORRUPTED'}")
+        return now == original
+    wanted = guest.server_pid(server) if case == "server" else None
+    gdb.hbreak(entry, True)
+    gdb.cont()
+    if wanted is None and case != "irq":
+        guest.command("uname")
+    deadline = time.time() + 60
+    while True:
+        tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(30)).group(1)
+        regs = gdb.regs(tid)
+        if regs["rip"] != entry or regs["cs"] & 3:
+            raise HarnessError(f"unexpected stop: {regs}")
+        pid, _ = current_task(gdb, sym, int(tid, 16) - 1)
+        if wanted in (None, pid):
+            break
+        if time.time() > deadline:
+            raise HarnessError(f"pid {wanted} never reached {target}")
+        step_over(gdb, tid, entry)
+    gdb.hbreak(entry, False)
+    say(f"vCPU{int(tid, 16) - 1} stopped in Ring 0, pid {pid}, at {sym.at(regs['rip'])}")
+    if case in ("ud2", "server", "lock", "irq"):
+        dest = sym.existing_code("ud2")
+        say(f"rip -> {dest:#x}, existing `ud2` bytes {gdb.read(dest, 2).hex()} ({sym.at(dest)}); .text untouched")
+        gdb.set_reg(tid, 16, dest)
+    elif case == "pf":
+        say("rip -> 0xffffdead00000000 (unmapped)")
+        gdb.set_reg(tid, 16, 0xFFFF_DEAD_0000_0000)
+    elif case == "panic":
+        callee = f"{sym.find('option::unwrap_failed'):x}"
+        dest = sym.existing_code(rf"(?:lea|mov) .*%[re]di.*\n\s*[0-9a-f]+:\s+call\s+{callee}\b")
+        say(f"rip -> {dest:#x}, existing `unwrap()` on None ({sym.at(dest)})")
+        gdb.set_reg(tid, 16, dest)
+    elif case == "deadlock":
+        loop = find_self_jump(gdb, sym)
+        say(f"IF cleared, rip -> {loop:#x} (`jmp $`, {sym.at(loop)})")
+        gdb.set_reg(tid, 17, regs["eflags"] & ~0x200, 4)
+        gdb.set_reg(tid, 16, loop)
+    gdb.cont()
+    return True
+
+
+def find_self_jump(gdb: Gdb, sym: Symbols) -> int:
+    text = next(((a, s) for a, s, n in sym.table if n == "__text_start"), None)
+    start = text[0] if text else sym.table[0][0]
+    end = sym.find("__text_end")
+    addr = start
+    while addr < end:
+        chunk = gdb.read(addr, min(1024, end - addr))
+        pos = chunk.find(b"\xeb\xfe")
+        if pos >= 0:
+            return addr + pos
+        addr += len(chunk) - 1 if len(chunk) > 1 else 1
+    raise HarnessError("no `jmp $` byte pair in kernel .text")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--case", choices=CASES, required=True)
+    ap.add_argument("--iso", type=Path, default=Path("exo-os.iso"))
+    ap.add_argument("--disk", type=Path, default=Path("target/qemu/exofs-root.img"))
+    ap.add_argument("--kernel", type=Path, default=Path("target/x86_64-unknown-none/release/exo-os-kernel"))
+    ap.add_argument("--smp", type=int, default=4)
+    ap.add_argument("--target", help="kernel function to stop at (default depends on the case)")
+    ap.add_argument("--server", default="crypto_server", help="victim of the `server` case")
+    ap.add_argument("--repeat", type=int, default=1, help="inject the same fault several times")
+    ap.add_argument("--observe", type=float, default=30, help="seconds left to the guest to recover")
+    ap.add_argument("--boot-timeout", type=float, default=600)
+    ap.add_argument("--out", type=Path, help="directory receiving report and raw 0xE9 log")
+    args = ap.parse_args()
+    target = args.target or {
+        "server": "syscall_rust_handler", "lock": "OpenFileTable>::close_on_exec",
+        "irq": "scheduler_tick", "counters": "syscall_rust_handler",
+    }.get(args.case, "sys_uname")
+
+    lines: list[str] = []
+
+    def say(msg: str) -> None:
+        lines.append(msg)
+        print(f"[{args.case}/smp{args.smp}] {msg}", flush=True)
+
+    rc = 2
+    work = Path(tempfile.mkdtemp(prefix="exo-inject-"))
+    sym = Symbols(args.kernel)
+    guest = Guest(args, args.case, work)
+    try:
+        t0 = time.time()
+        if not guest.wait(b"Exo-OS userspace console ready", args.boot_timeout):
+            raise HarnessError("guest never reached the shell")
+        if not guest.wait(b"exosh:", 120):
+            raise HarnessError("no shell prompt")
+        say(f"shell reached after {time.time() - t0:.0f} s")
+        time.sleep(5)
+        if not any(guest.alive(f"before{i}", 20) for i in range(3)):
+            raise HarnessError("shell round-trip does not work before injection")
+        say("shell round-trip OK before injection")
+
+        gdb = Gdb(guest.port)
+        gdb.cont()
+        mark = len(guest.log())
+        text_clean = True
+        if args.case == "switch":
+            voluntary_switch(guest)
+        elif args.case == "counters":
+            for _ in range(5):
+                guest.command("ls /bin")
+            text_clean = check_counters(guest, gdb, sym, target, say)
+        elif args.case != "control":
+            for _ in range(args.repeat):
+                text_clean = inject(args.case, guest, gdb, sym, target, args.server, say)
+                if args.repeat > 1:
+                    time.sleep(1)
+            if args.repeat > 1:
+                voluntary_switch(guest)
+        time.sleep(args.observe)
+
+        survived = any(guest.alive(f"after{i}", 15) for i in range(3))
+        after = guest.log()[mark:].decode("utf-8", "replace")
+        say("guest 0xE9 output after injection:")
+        for row in [r.rstrip() for r in after.replace("\r", "\n").splitlines() if r.strip()][:60]:
+            say(f"    | {row[:400]}")
+        for row in cpu_report(gdb, sym):
+            say(row)
+        say(f"RESURRECTION_OK printed: {'RESURRECTION_OK' in after}")
+        say(f"tasks killed by ExoPhoenix: {after.count('tâche tuée')}")
+        if args.case == "server":
+            say(f"{args.server} is now pid {guest.server_pid(args.server)}")
+        say(f"shell answers after injection: {survived}")
+        verdict = "SURVIVED"
+        if not survived:
+            verdict = "DID NOT SURVIVE"
+        elif not text_clean:
+            verdict = "LOCK COUNT LEAKED" if args.case == "counters" else "ALIVE BUT .text LEFT CORRUPTED"
+        say(f"VERDICT: {verdict}")
+        rc = 0 if survived and text_clean else 1
+        expected_halt = {"lock": "verrou noyau tenu", "irq": "gestionnaire d'interruption"}.get(args.case)
+        if expected_halt:
+            honest = not survived and expected_halt in after and "RESURRECTION_OK" not in after
+            say(f"EXPECTED HALT: {'explicit reason given' if honest else 'NOT REPORTED PROPERLY'}")
+            rc = 0 if honest else 1
+    except (HarnessError, TimeoutError) as exc:
+        say(f"HARNESS ERROR: {exc}")
+        say("0xE9 tail: " + guest.log()[-1500:].decode("utf-8", "replace"))
+    finally:
+        guest.close()
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+            stem = f"{args.case}{f'-x{args.repeat}' if args.repeat > 1 else ''}-smp{args.smp}"
+            (args.out / f"{stem}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (args.out / f"{stem}-e9.txt").write_bytes(guest.log())
+        shutil.rmtree(work, ignore_errors=True)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,6 +2,7 @@
 //
 // RwLock — multiple concurrent readers, single exclusive writer.
 
+use crate::scheduler::sync::held::HeldLock;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicI32, Ordering};
 
@@ -41,7 +42,7 @@ impl<T> KRwLock<T> {
             }
             core::hint::spin_loop();
         }
-        KReadGuard { rw: self }
+        KReadGuard { rw: self, _held: HeldLock::new() }
     }
 
     pub fn write(&self) -> KWriteGuard<'_, T> {
@@ -55,12 +56,13 @@ impl<T> KRwLock<T> {
             }
             core::hint::spin_loop();
         }
-        KWriteGuard { rw: self }
+        KWriteGuard { rw: self, _held: HeldLock::new() }
     }
 }
 
 pub struct KReadGuard<'a, T> {
     rw: &'a KRwLock<T>,
+    _held: HeldLock,
 }
 impl<'a, T> core::ops::Deref for KReadGuard<'a, T> {
     type Target = T;
@@ -76,6 +78,7 @@ impl<'a, T> Drop for KReadGuard<'a, T> {
 
 pub struct KWriteGuard<'a, T> {
     rw: &'a KRwLock<T>,
+    _held: HeldLock,
 }
 impl<'a, T> core::ops::Deref for KWriteGuard<'a, T> {
     type Target = T;

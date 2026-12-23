@@ -36,7 +36,8 @@ exo-phoenix-ssr  = { path = "../libs/exo-phoenix-ssr" }
 exo-virtio-blk   = { path = "../drivers/storage/virtio_blk" }
 
 # Shared workspace
-spin                  = { workspace = true }
+# `spin` with held-lock accounting: ExoPhoenix must know whether a faulting task holds a lock.
+spin                  = { package = "exo-spin", path = "../libs/exo-spin" }
 bitflags              = { workspace = true }
 zerocopy              = { workspace = true }
 hashbrown             = { workspace = true }

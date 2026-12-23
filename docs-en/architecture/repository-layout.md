@@ -102,6 +102,7 @@ Excluded from `libs/Cargo.toml`: `musl-exo` (C project), `vendors`, `wayland-rs`
 | **Fonts, UI & Formats** | `exo-font`, `exo-ui`, `exo-verity`, `exo-partition`, `exo-fscrypt`, `exo-fs-formats` |
 | **Shared Kernel-Space Libraries** | `exo_types`, `exo_allocator`, `exo_text`, `exo-observability`, `exo-service-catalog` |
 | **ExoPhoenix SSR** | `exo-phoenix-ssr` |
+| **Held-lock accounting** | `exo-spin` (kernel `spin` replacement) |
 | **Ring 3 Userspace Runtime** | `exo-alloc`, `exo-syscall`, `exo-rt`, `exo-libc`, `generic-rt`, `exo-pkg` |
 
 Non-workspace directories present under `libs/`:

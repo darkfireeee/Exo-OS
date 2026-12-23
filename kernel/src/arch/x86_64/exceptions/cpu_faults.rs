@@ -16,7 +16,7 @@ pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("Division par zéro kernel", frame);
+        kernel_fault_exception("Division par zéro kernel", frame);
     }
 }
 
@@ -44,6 +44,7 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
     // SAFETY: `frame` is provided by the NMI interrupt stub on IST2, points
     // to a valid ExceptionFrame constructed by CPU on entry to handler.
     let frame = unsafe { &mut *frame };
+    let _scope = crate::arch::x86_64::smp::percpu::InterruptScope::enter();
     EXC_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
     NMI_COUNT.fetch_add(1, Ordering::Relaxed);
 
@@ -78,7 +79,7 @@ pub unsafe extern "C" fn do_overflow(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("Overflow kernel", frame);
+        kernel_fault_exception("Overflow kernel", frame);
     }
 }
 
@@ -92,7 +93,7 @@ pub unsafe extern "C" fn do_bound_range(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("Bound Range kernel", frame);
+        kernel_fault_exception("Bound Range kernel", frame);
     }
 }
 
@@ -117,9 +118,7 @@ pub unsafe extern "C" fn do_invalid_opcode(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGILL);
         exception_return_to_user(frame);
     } else {
-        // Check if it is an XTEST instruction (TSX) — retpoline sometimes generates #UD
-        // For now: kernel panic
-        kernel_panic_exception("Invalid Opcode kernel", frame);
+        kernel_fault_exception("Invalid Opcode kernel", frame);
     }
 }
 
@@ -224,7 +223,7 @@ pub unsafe extern "C" fn do_segment_not_present(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGBUS);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("Segment Not Present kernel", frame);
+        kernel_fault_exception("Segment Not Present kernel", frame);
     }
 }
 
@@ -238,7 +237,7 @@ pub unsafe extern "C" fn do_stack_fault(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("Stack Fault kernel", frame);
+        kernel_fault_exception("Stack Fault kernel", frame);
     }
 }
 
@@ -259,7 +258,7 @@ pub unsafe extern "C" fn do_general_protection(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("#GP kernel", frame);
+        kernel_fault_exception("#GP kernel", frame);
     }
 }
 
@@ -273,7 +272,7 @@ pub unsafe extern "C" fn do_x87_fp(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("#MF x87 kernel", frame);
+        kernel_fault_exception("#MF x87 kernel", frame);
     }
 }
 
@@ -287,7 +286,7 @@ pub unsafe extern "C" fn do_alignment_check(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGBUS);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("#AC kernel", frame);
+        kernel_fault_exception("#AC kernel", frame);
     }
 }
 
@@ -313,7 +312,7 @@ pub unsafe extern "C" fn do_simd_fp(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("#XM SIMD FP kernel", frame);
+        kernel_fault_exception("#XM SIMD FP kernel", frame);
     }
 }
 

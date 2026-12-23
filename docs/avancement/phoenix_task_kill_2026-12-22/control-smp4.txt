@@ -1,0 +1,18 @@
+shell reached after 5 s
+shell round-trip OK before injection
+guest 0xE9 output after injection:
+    | e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x146262 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2105b1 ap_entry+0x5c1
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 0
+shell answers after injection: True
+VERDICT: SURVIVED
