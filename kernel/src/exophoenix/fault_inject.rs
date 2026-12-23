@@ -1083,9 +1083,12 @@ fn trigger_nic_rogue_dma_to_kernel_a() -> Option<crate::memory::dma::iommu::inte
 
     let trapped = if dev.vendor_id == 0x8086 && dev.device_id == 0x100E {
         // ── Intel e1000 adversarial TX DMA to unauthorized Kernel A address ──
+        // BAR0 page 0 (`0x0000..0x0FFF`) holds `IMC` (`0x00D8`) & `TCTL` (`0x0400`);
+        // BAR0 page 3 (`0x3000..0x3FFF`) holds `TDBAL`/`TDBAH`/`TDLEN`/`TDH`/`TDT` (`0x3800..0x3818`).
         let bar0_phys = decode_pci_mem_bar(dev.bus, dev.device, dev.function, 0);
-        let mmio = bar0_phys.and_then(|p| map_fixmap_mmio_page(FIXMAP_NIC_MMIO, p));
-        if let Some(mmio_base) = mmio {
+        let mmio_p0 = bar0_phys.and_then(|p| map_fixmap_mmio_page(FIXMAP_NIC_MMIO, p));
+        let mmio_p3 = bar0_phys.and_then(|p| map_fixmap_mmio_page(FIXMAP_NIC_MMIO_AUX, p + 0x3000));
+        if let (Some(ctrl_base), Some(tx_base)) = (mmio_p0, mmio_p3) {
             #[repr(C)]
             struct E1000TxDesc {
                 addr: u64,
@@ -1112,28 +1115,29 @@ fn trigger_nic_rogue_dma_to_kernel_a() -> Option<crate::memory::dma::iommu::inte
             core::sync::atomic::fence(Ordering::SeqCst);
 
             // Program e1000 TX ring at SLPT-translated `ring_iova` and kick TDT = 1.
-            // SAFETY: `mmio_base` maps e1000 BAR0 in `FIXMAP_NIC_MMIO` (Ring 0 qualification).
+            // SAFETY: `ctrl_base` maps BAR0+0x0000 (`FIXMAP_NIC_MMIO`) and `tx_base` maps BAR0+0x3000 (`FIXMAP_NIC_MMIO_AUX`).
             unsafe {
-                core::ptr::write_volatile((mmio_base + 0x00D8) as *mut u32, 0xFFFF_FFFF); // IMC
-                core::ptr::write_volatile((mmio_base + 0x3800) as *mut u32, ring_iova.as_u64() as u32); // TDBAL
-                core::ptr::write_volatile((mmio_base + 0x3804) as *mut u32, (ring_iova.as_u64() >> 32) as u32); // TDBAH
-                core::ptr::write_volatile((mmio_base + 0x3808) as *mut u32, 128); // TDLEN
-                core::ptr::write_volatile((mmio_base + 0x3810) as *mut u32, 0); // TDH
-                core::ptr::write_volatile((mmio_base + 0x3818) as *mut u32, 0); // TDT
+                core::ptr::write_volatile((ctrl_base + 0x0400) as *mut u32, 0); // TCTL off before reprogram
+                core::ptr::write_volatile((ctrl_base + 0x00D8) as *mut u32, 0xFFFF_FFFF); // IMC
+                core::ptr::write_volatile((tx_base + 0x0800) as *mut u32, ring_iova.as_u64() as u32); // TDBAL (0x3800)
+                core::ptr::write_volatile((tx_base + 0x0804) as *mut u32, (ring_iova.as_u64() >> 32) as u32); // TDBAH (0x3804)
+                core::ptr::write_volatile((tx_base + 0x0808) as *mut u32, 128); // TDLEN (0x3808)
+                core::ptr::write_volatile((tx_base + 0x0810) as *mut u32, 0); // TDH (0x3810)
+                core::ptr::write_volatile((tx_base + 0x0818) as *mut u32, 0); // TDT (0x3818)
                 core::ptr::write_volatile(
-                    (mmio_base + 0x0400) as *mut u32,
+                    (ctrl_base + 0x0400) as *mut u32,
                     (1 << 1) | (1 << 3) | (0x0F << 4) | (0x40 << 12),
                 ); // TCTL: EN | PSP | CT | COLD
-                core::ptr::write_volatile((mmio_base + 0x3818) as *mut u32, 1); // TDT = 1 -> triggers DMA
+                core::ptr::write_volatile((tx_base + 0x0818) as *mut u32, 1); // TDT = 1 -> triggers DMA
             }
 
             let fault = poll_vtd_fault_matching(expected_sid, TARGET_KERNEL_A_PHYS, 500);
 
             // Stop e1000 TX engine cleanly.
-            // SAFETY: `mmio_base` maps e1000 BAR0 in `FIXMAP_NIC_MMIO`.
+            // SAFETY: `ctrl_base` maps BAR0+0x0000 and `tx_base` maps BAR0+0x3000.
             unsafe {
-                core::ptr::write_volatile((mmio_base + 0x0400) as *mut u32, 0);
-                core::ptr::write_volatile((mmio_base + 0x3818) as *mut u32, 0);
+                core::ptr::write_volatile((ctrl_base + 0x0400) as *mut u32, 0);
+                core::ptr::write_volatile((tx_base + 0x0818) as *mut u32, 0);
             }
             fault
         } else {
