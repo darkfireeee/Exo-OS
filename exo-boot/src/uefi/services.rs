@@ -75,6 +75,36 @@ pub unsafe fn free_pages(
 /// allocation itself, which may add entries.
 const MEMORY_MAP_EXTRA_BYTES: usize = 8 * 1024; // 8 KB margin
 
+/// Makes sure that `[base, end)` can receive the kernel once boot services are gone.
+///
+/// Free parts are allocated, so that nothing else lands there meanwhile. Memory of the boot
+/// services may stay: ExitBootServices releases it. Anything else would be destroyed: refuse.
+pub fn claim_fixed_range(bt: &BootServices, base: u64, end: u64) -> Result<(), UefiServiceError> {
+    let map = get_memory_map_raw(bt)?;
+    let mut covered = 0;
+    for desc in &map.entries {
+        let start = desc.physical_start.max(base);
+        let stop = (desc.physical_start + desc.number_of_pages * 4096).min(end);
+        if start >= stop {
+            continue;
+        }
+        covered += stop - start;
+        let page_count = ((stop - start) / 4096) as usize;
+        match MemoryType(desc.memory_type) {
+            MemoryType::CONVENTIONAL => {
+                bt.allocate_pages(AllocateType::Address(start), MemoryType::LOADER_DATA, page_count)
+                    .map_err(|e| UefiServiceError::AllocationFailed { page_count, status: e.status() })?;
+            }
+            MemoryType::BOOT_SERVICES_CODE | MemoryType::BOOT_SERVICES_DATA => {}
+            _ => return Err(UefiServiceError::RangeInUse { start, stop, memory_type: desc.memory_type }),
+        }
+    }
+    if covered != end - base {
+        return Err(UefiServiceError::RangeNotRam { base, end });
+    }
+    Ok(())
+}
+
 /// Retrieves the complete UEFI Memory Map with retry if the buffer is too small.
 ///
 /// Returns the raw buffer + MemoryMapKey (required for ExitBootServices).
@@ -216,6 +246,8 @@ pub enum UefiServiceError {
     MemoryMapFailed  { status: uefi::Status },
     ProtocolNotFound { status: uefi::Status },
     TooManyMemoryDescriptors { count: usize, max: usize },
+    RangeInUse { start: u64, stop: u64, memory_type: u32 },
+    RangeNotRam { base: u64, end: u64 },
 }
 
 impl core::fmt::Display for UefiServiceError {
@@ -231,6 +263,10 @@ impl core::fmt::Display for UefiServiceError {
                 write!(f, "Protocole UEFI introuvable : {:?}", status),
             Self::TooManyMemoryDescriptors { count, max } =>
                 write!(f, "Trop de Memory Descriptors : {} (max {})", count, max),
+            Self::RangeInUse { start, stop, memory_type } =>
+                write!(f, "Zone {:#x}..{:#x} occupee par le firmware (type UEFI {})", start, stop, memory_type),
+            Self::RangeNotRam { base, end } =>
+                write!(f, "Zone {:#x}..{:#x} : pas entierement de la RAM", base, end),
         }
     }
 }

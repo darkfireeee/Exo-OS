@@ -825,9 +825,9 @@ pub unsafe fn init_memory_subsystem_exoboot(boot_info_phys: u64) {
             continue;
         }
 
-        match exo_kind_to_region_type(r.kind) {
-            MemoryRegionType::Usable | MemoryRegionType::AcpiReclaimable => {}
-            _ => continue,
+        // ACPI tables stay where they are: they are parsed after this function, then read again.
+        if exo_kind_to_region_type(r.kind) != MemoryRegionType::Usable {
+            continue;
         }
 
         let base = r.base;
@@ -860,9 +860,9 @@ pub unsafe fn init_memory_subsystem_exoboot(boot_info_phys: u64) {
         if r.length == 0 {
             continue;
         }
-        match exo_kind_to_region_type(r.kind) {
-            MemoryRegionType::Usable | MemoryRegionType::AcpiReclaimable => {}
-            _ => continue,
+        // ACPI tables stay where they are: they are parsed after this function, then read again.
+        if exo_kind_to_region_type(r.kind) != MemoryRegionType::Usable {
+            continue;
         }
         let base = r.base;
         let end = base + r.length;

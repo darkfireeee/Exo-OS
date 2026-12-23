@@ -35,8 +35,7 @@ const FILE_INFO_BUFFER_SIZE: usize = 512;
 ///
 /// `path` is a UEFI-formatted path (separators `\`, e.g. `\EFI\EXOOS\kernel.elf`).
 ///
-/// Returned memory is allocated from the UEFI pool (LOADER_DATA).
-/// It will be reclaimed by ExitBootServices unless explicitly freed.
+/// Returned memory is allocated in whole LOADER_DATA pages: it survives ExitBootServices.
 ///
 /// RULE BOOT-02: Raw contents are returned — signature verification
 /// is performed by the caller via `kernel_loader/verify.rs`.
@@ -95,13 +94,18 @@ pub fn load_file<'p>(
     }
 
     // ── Allocate read buffer ──────────────────────────────────────────────────
-    // Allocate via UEFI pool to guarantee 8-byte alignment (ELF alignment).
+    // Whole pages below 4 GiB: the kernel file is read again under the loader's page tables.
+    let page_count = (file_size as usize).div_ceil(crate::memory::PAGE_SIZE);
     let buf_ptr = bt
-        .allocate_pool(uefi::table::boot::MemoryType::LOADER_DATA, file_size as usize)
+        .allocate_pages(
+            uefi::table::boot::AllocateType::MaxAddress(crate::memory::IDENTITY_MAP_END),
+            uefi::table::boot::MemoryType::LOADER_DATA,
+            page_count,
+        )
         .map_err(|e| FileError::AllocationFailed {
             size:   file_size as usize,
             status: e.status(),
-        })?;
+        })? as *mut u8;
 
     // SAFETY: buf_ptr is valid, size file_size, UEFI-aligned.
     let buf = unsafe {
@@ -115,8 +119,9 @@ pub fn load_file<'p>(
 
     if bytes_read != file_size as usize {
         // Partial read — free buffer and return error
-        // SAFETY: buf_ptr is valid, allocated via allocate_pool.
-        unsafe { let _ = bt.free_pool(buf_ptr); }
+        // SAFETY: allocated just above with the same page count, and no longer used.
+        // A failure to free only wastes memory, while the read error is reported either way.
+        unsafe { let _ = bt.free_pages(buf_ptr as u64, page_count); }
         return Err(FileError::PartialRead {
             path,
             expected: file_size as usize,

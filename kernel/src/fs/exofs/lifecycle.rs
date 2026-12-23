@@ -86,6 +86,9 @@ pub fn exofs_init() -> Result<(), ExofsError> {
     }
 
     fsdbg(b'0');
+    #[cfg(target_os = "none")]
+    crate::fs::exofs::cache::BLOB_CACHE
+        .limit_to_memory(crate::memory::physical::stats::total_bytes() as u64);
 
     // Virtio block driver mounting phase (via fs/exofs_hal)
     crate::fs::exofs_hal::virtio_adapter::init_global_disk();

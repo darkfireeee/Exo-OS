@@ -6,12 +6,13 @@ use crate::memory::core::{Frame, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::integrity::guard_pages::{is_guard_pte, GUARD_PTE_VALUE};
 use crate::memory::virt::address_space::UserAddressSpace;
 use crate::memory::virt::page_table::PageTableEntry;
-use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
+use crate::memory::virt::vma::{ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags};
 
 use super::anon_shared::{insert_vma_replacing_fixed, resolve_mmap_range};
-use super::mprotect::resolve_mprotect_pte_flags;
+use super::mprotect::{do_mprotect_in_as_inner, resolve_mprotect_pte_flags};
 use super::{
-    prot_to_page_flags, MmapError, MAP_FIXED, MAP_FIXED_NOREPLACE, PROT_READ, PROT_WRITE,
+    do_mprotect_in_as, prot_to_page_flags, shared_vma_flags, MmapError, MAP_FIXED,
+    MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 
 #[test]
@@ -127,4 +128,163 @@ fn resolve_mmap_range_and_fixed_noreplace_respect_bounds() {
     assert!(user_as.verify_vma_range_covered(VirtAddr::new(0x2000_0000), VirtAddr::new(0x2000_1000)));
     assert!(!user_as.verify_vma_range_covered(VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000)));
     assert!(user_as.verify_vma_range_covered(VirtAddr::new(0x2000_3000), VirtAddr::new(0x2000_4000)));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// mprotect: what each kind of mapping may become
+// ─────────────────────────────────────────────────────────────────────────────
+
+const BASE: u64 = 0x3000_0000;
+const READ: VmaFlags = VmaFlags::READ;
+const RW: VmaFlags = VmaFlags::from_bits(VmaFlags::READ.bits() | VmaFlags::WRITE.bits());
+const RX: VmaFlags = VmaFlags::from_bits(VmaFlags::READ.bits() | VmaFlags::EXEC.bits());
+
+fn at(page: u64) -> VirtAddr {
+    VirtAddr::new(BASE + page * PAGE_SIZE as u64)
+}
+
+/// Address space with a VMA of 4 pages.
+fn space_with(flags: VmaFlags, backing: VmaBacking) -> UserAddressSpace {
+    let user_as = UserAddressSpace::new(PhysAddr::new(0x1000), 0);
+    add_vma(&user_as, 0, 4, flags, backing);
+    user_as
+}
+
+fn add_vma(user_as: &UserAddressSpace, first: u64, last: u64, flags: VmaFlags, backing: VmaBacking) {
+    let page_flags = prot_to_page_flags(PROT_READ);
+    let vma = Box::new(VmaDescriptor::new(at(first), at(last), flags, page_flags, backing));
+    // SAFETY: a new descriptor, given to the tree.
+    assert!(unsafe { user_as.insert_vma(Box::into_raw(vma)) });
+}
+
+/// Changes pages `[first, last)`; returns whether they are shared with other processes.
+fn change(
+    user_as: &UserAddressSpace,
+    first: u64,
+    last: u64,
+    perm: VmaFlags,
+    by: ProtectBy,
+) -> Result<bool, ProtectError> {
+    let prot = if perm.contains(VmaFlags::WRITE) { PROT_READ | PROT_WRITE } else { PROT_READ };
+    user_as
+        .protect_vma_range_next(at(first), at(last), prot_to_page_flags(prot), perm, by)
+        .map(|done| done.expect("not empty").3)
+}
+
+fn has(user_as: &UserAddressSpace, page: u64, flag: VmaFlags) -> bool {
+    user_as.every_vma_in(at(page), at(page + 1), |vma| vma.flags.contains(flag))
+}
+
+#[test]
+fn read_only_object_never_becomes_writable() {
+    let flags = shared_vma_flags(PROT_READ, MAP_SHARED, false);
+    let user_as = space_with(flags, VmaBacking::Shared);
+    // Neither by the process, nor through the memory server, nor for one page.
+    for by in [ProtectBy::Process, ProtectBy::MemoryServer] {
+        assert_eq!(change(&user_as, 0, 4, RW, by), Err(ProtectError::Denied));
+        assert_eq!(change(&user_as, 1, 2, RW, by), Err(ProtectError::Denied));
+    }
+    let prot = PROT_READ | PROT_WRITE;
+    let all = 4 * PAGE_SIZE;
+    assert_eq!(
+        do_mprotect_in_as_inner(&user_as, BASE, all, prot, false, ProtectBy::Process),
+        Err(MmapError::PermissionDenied)
+    );
+    assert_eq!(do_mprotect_in_as(&user_as, BASE, all, prot), Err(MmapError::PermissionDenied));
+    assert_eq!(MmapError::PermissionDenied.to_kernel_errno(), -13);
+    // Not after having been unreadable, and the pieces keep the rule.
+    assert_eq!(change(&user_as, 1, 2, VmaFlags::NONE, ProtectBy::Process), Ok(true));
+    for page in 0..4 {
+        assert_eq!(change(&user_as, page, page + 1, RW, ProtectBy::Process), Err(ProtectError::Denied));
+        assert!(!has(&user_as, page, VmaFlags::WRITE));
+    }
+}
+
+#[test]
+fn a_range_with_one_read_only_object_is_left_unchanged() {
+    let user_as = space_with(READ | VmaFlags::ANONYMOUS, VmaBacking::Anonymous);
+    let flags = shared_vma_flags(PROT_READ, MAP_SHARED, false);
+    add_vma(&user_as, 4, 6, flags, VmaBacking::Shared);
+    assert_eq!(
+        do_mprotect_in_as_inner(
+            &user_as,
+            BASE,
+            6 * PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            false,
+            ProtectBy::Process
+        ),
+        Err(MmapError::PermissionDenied)
+    );
+    assert!(!has(&user_as, 0, VmaFlags::WRITE));
+}
+
+#[test]
+fn object_open_for_writing_may_become_writable_and_back() {
+    let flags = shared_vma_flags(PROT_READ, MAP_SHARED, true);
+    let user_as = space_with(flags, VmaBacking::Shared);
+    for perm in [RW, READ, RW, VmaFlags::NONE, RW] {
+        assert_eq!(change(&user_as, 0, 4, perm, ProtectBy::Process), Ok(true));
+        assert_eq!(has(&user_as, 0, VmaFlags::WRITE), perm == RW);
+    }
+    // A shared mapping made without saying who may write is refused.
+    let unknown = space_with(READ | VmaFlags::SHARED, VmaBacking::Shared);
+    assert_eq!(change(&unknown, 0, 4, RW, ProtectBy::Process), Err(ProtectError::Denied));
+}
+
+#[test]
+fn a_process_cannot_undo_what_the_memory_server_decided() {
+    let flags = shared_vma_flags(PROT_READ | PROT_WRITE, MAP_SHARED, true);
+    let user_as = space_with(flags, VmaBacking::Shared);
+    assert_eq!(change(&user_as, 0, 4, READ, ProtectBy::MemoryServer), Ok(true));
+    assert_eq!(change(&user_as, 0, 4, RW, ProtectBy::Process), Err(ProtectError::Denied));
+    assert_eq!(change(&user_as, 0, 4, RW, ProtectBy::MemoryServer), Ok(true));
+    assert_eq!(change(&user_as, 0, 4, READ, ProtectBy::Process), Ok(true));
+    assert_eq!(change(&user_as, 0, 4, RW, ProtectBy::Process), Ok(true));
+}
+
+#[test]
+fn code_made_writable_is_no_longer_verified() {
+    let user_as = space_with(RX | VmaFlags::EXEC_VERIFIED, VmaBacking::File);
+    // Hidden then shown again: the content has not changed.
+    assert_eq!(change(&user_as, 0, 4, READ, ProtectBy::Process), Ok(false));
+    assert_eq!(change(&user_as, 0, 4, RX, ProtectBy::Process), Ok(false));
+    assert_eq!(change(&user_as, 1, 2, RW, ProtectBy::Process), Ok(false));
+    assert_eq!(change(&user_as, 1, 2, RX, ProtectBy::Process), Err(ProtectError::Denied));
+    assert_eq!(
+        do_mprotect_in_as(&user_as, BASE, 4 * PAGE_SIZE, PROT_READ | PROT_EXEC),
+        Err(MmapError::PermissionDenied)
+    );
+    assert!(has(&user_as, 0, VmaFlags::EXEC_VERIFIED));
+    // Data of a program never becomes code.
+    let data = space_with(RW, VmaBacking::File);
+    assert_eq!(change(&data, 0, 4, RX, ProtectBy::Process), Err(ProtectError::Denied));
+}
+
+/// Pages of a program are private: reported as shared, they lost their copy-on-write and
+/// were pinned, so a parent and its child wrote to the same page.
+#[test]
+fn program_data_stays_private() {
+    let user_as = space_with(READ, VmaBacking::File);
+    assert_eq!(change(&user_as, 0, 4, RW, ProtectBy::Process), Ok(false));
+    let pinned = |vma: &VmaDescriptor| vma.page_flags.contains(PageFlags::PINNED);
+    assert!(!user_as.every_vma_in(at(0), at(4), pinned));
+}
+
+/// After a `fork`, COW alone lets a write through in the fault handler.
+#[test]
+fn read_only_is_enforced_in_a_forked_child() {
+    let user_as = space_with(RW | VmaFlags::ANONYMOUS | VmaFlags::COW, VmaBacking::Anonymous);
+    assert_eq!(change(&user_as, 0, 4, READ, ProtectBy::Process), Ok(false));
+    assert!(!has(&user_as, 0, VmaFlags::COW));
+}
+
+/// Device and DMA memory has no other owner than its driver.
+#[test]
+fn driver_memory_can_be_made_writable_again() {
+    for backing in [VmaBacking::Device, VmaBacking::Direct] {
+        let user_as = space_with(RW | VmaFlags::IO, backing);
+        assert_eq!(change(&user_as, 0, 4, READ, ProtectBy::Process), Ok(true));
+        assert_eq!(change(&user_as, 0, 4, RW, ProtectBy::Process), Ok(true));
+    }
 }

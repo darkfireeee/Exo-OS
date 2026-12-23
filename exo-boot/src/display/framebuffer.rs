@@ -250,8 +250,37 @@ static BOOT_CURSOR: Spinlock<TextCursor> = Spinlock::new(TextCursor::new());
 /// Uses the 8×16 bitmap font and Cyan/dark-background colors.
 pub struct BootWriter;
 
+/// Copies boot messages to COM1 (`serial_debug` in exo-boot.cfg).
+static SERIAL_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_serial() {
+    SERIAL_ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Writes to COM1 as configured by the firmware. Gives up on a port that never gets ready.
+fn serial_write(s: &str) {
+    const COM1: u16 = 0x3F8;
+    const LINE_STATUS: u16 = COM1 + 5;
+    const TRANSMIT_EMPTY: u8 = 1 << 5;
+    for byte in s.bytes() {
+        for _ in 0..100_000 {
+            let status: u8;
+            // SAFETY: reading the line status register of COM1 has no side effect on memory.
+            unsafe { core::arch::asm!("in al, dx", in("dx") LINE_STATUS, out("al") status, options(nomem, nostack)) };
+            if status & TRANSMIT_EMPTY != 0 {
+                break;
+            }
+        }
+        // SAFETY: COM1 data register; at worst the byte is lost.
+        unsafe { core::arch::asm!("out dx, al", in("dx") COM1, in("al") byte, options(nomem, nostack)) };
+    }
+}
+
 impl fmt::Write for BootWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        if SERIAL_ENABLED.load(Ordering::Relaxed) {
+            serial_write(s);
+        }
         let fb = match try_get_framebuffer() {
             Some(f) => f,
             None    => return Ok(()), // No framebuffer — silent

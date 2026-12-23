@@ -9,7 +9,7 @@ pub mod operations;
 pub mod tree;
 
 pub use cow::{cow_break, mark_vma_cow, CowBreakResult, CowFrameAllocator, COW_STATS};
-pub use descriptor::{VmaBacking, VmaDescriptor, VmaFlags};
+pub use descriptor::{ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags};
 pub use operations::{
     find_gap, mprotect_vma, split_vma, validate_vma, MprotectResult, SplitResult, VmaAllocParams,
 };

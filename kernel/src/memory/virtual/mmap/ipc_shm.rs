@@ -5,9 +5,11 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::memory::core::{Frame, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::UserAddressSpace;
-use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
+use crate::memory::virt::vma::{VmaBacking, VmaDescriptor};
 
-use super::{rollback_shm_into_process, PtAllocOnly};
+use super::{
+    rollback_shm_into_process, shared_vma_flags, PtAllocOnly, MAP_SHARED, PROT_READ, PROT_WRITE,
+};
 
 /// Errors specific to SHM mapping in an address space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,11 +126,8 @@ pub fn map_shm_into_process(
 
     let virt_end = VirtAddr::new(virt_base.as_u64() + size_aligned as u64);
 
-    let vma_flags = if writable {
-        VmaFlags::READ | VmaFlags::WRITE | VmaFlags::SHARED
-    } else {
-        VmaFlags::READ | VmaFlags::SHARED
-    };
+    let prot = if writable { PROT_READ | PROT_WRITE } else { PROT_READ };
+    let vma_flags = shared_vma_flags(prot, MAP_SHARED, writable);
     let page_flags = if writable {
         PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE
     } else {

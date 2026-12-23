@@ -91,10 +91,9 @@ pub fn verify_hash(data: &[u8], expected: &[u8; HASH_SIZE]) -> bool {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn hash_blob(blob_id: BlobId, _flags: u32) -> ExofsResult<ContentHashResult> {
-    let data = BLOB_CACHE.get(&blob_id).ok_or(ExofsError::BlobNotFound)?;
-    let h = hash_data(&data);
+    let data = super::blob_load::freeze(&blob_id)?.ok_or(ExofsError::BlobNotFound)?;
     Ok(ContentHashResult {
-        hash: h,
+        hash: data.content_hash().0,
         bytes_hashed: data.len() as u64,
         verified: 0,
         _pad: 0,
@@ -113,9 +112,7 @@ fn hash_by_fd(fd: u32, flags: u32) -> ExofsResult<ContentHashResult> {
 /// Verifies the fd's content against an expected hash provided from userspace.
 fn verify_fd_hash(fd: u32, expected_ptr: u64) -> ExofsResult<ContentHashResult> {
     let entry = OBJECT_TABLE.get(fd)?;
-    let data = BLOB_CACHE
-        .get(&entry.blob_id)
-        .ok_or(ExofsError::BlobNotFound)?;
+    let data = super::blob_load::freeze(&entry.blob_id)?.ok_or(ExofsError::BlobNotFound)?;
     let mut expected = [0u8; HASH_SIZE];
     // SAFETY: copy_from_user validates USER_ADDR_MAX, null pointer, and overflow.
     unsafe {
@@ -125,8 +122,8 @@ fn verify_fd_hash(fd: u32, expected_ptr: u64) -> ExofsResult<ContentHashResult> 
             HASH_SIZE,
         )
     }?;
-    let ok = verify_hash(&data, &expected);
-    let h = hash_data(&data);
+    let h = data.content_hash().0;
+    let ok = h == expected;
     Ok(ContentHashResult {
         hash: h,
         bytes_hashed: data.len() as u64,

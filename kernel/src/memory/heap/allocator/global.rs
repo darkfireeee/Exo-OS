@@ -37,7 +37,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
             return;
         }
         if let Some(nn) = core::ptr::NonNull::new(ptr) {
-            hybrid::free(nn, layout.size());
+            hybrid::free(nn, layout.size(), layout.align());
         }
     }
 

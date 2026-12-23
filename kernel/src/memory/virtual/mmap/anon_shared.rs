@@ -10,8 +10,8 @@ use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 use super::munmap_shootdown::do_munmap_range_in_as;
 use super::{
     get_current_user_as, prot_to_page_flags, prot_to_vma_flags, record_exec_mapping_denied,
-    rollback_anon_pages, rollback_shm_into_process, validate_prot, MmapError, PtAllocOnly,
-    MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC,
+    rollback_anon_pages, rollback_shm_into_process, shared_vma_flags, validate_prot, MmapError,
+    PtAllocOnly, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC, PROT_WRITE,
 };
 
 pub(super) fn resolve_mmap_range(
@@ -122,7 +122,11 @@ pub fn do_mmap_in_as(
     } else {
         prot_to_page_flags(prot)
     };
-    let vma_flags = prot_to_vma_flags(prot, flags) | VmaFlags::ANONYMOUS;
+    let vma_flags = if is_shared {
+        shared_vma_flags(prot, flags, true)
+    } else {
+        prot_to_vma_flags(prot, flags)
+    } | VmaFlags::ANONYMOUS;
     let backing = if is_shared {
         VmaBacking::Shared
     } else {
@@ -157,16 +161,20 @@ pub fn do_mmap_in_as(
 }
 
 /// Maps a slice of shared physical frames (e.g. file-backed or memfd `MAP_SHARED`)
-/// into the current user address space.
+/// into the current user address space. `may_write`: the process may write to the object.
 pub fn do_mmap_shared_frames(
     addr: u64,
     len: usize,
     prot: u32,
     flags: u32,
     frames: &[crate::memory::core::Frame],
+    may_write: bool,
 ) -> Result<usize, MmapError> {
     if len == 0 || frames.is_empty() {
         return Err(MmapError::InvalidLength);
+    }
+    if prot & PROT_WRITE != 0 && !may_write {
+        return Err(MmapError::PermissionDenied);
     }
     validate_prot(prot)?;
 
@@ -185,7 +193,7 @@ pub fn do_mmap_shared_frames(
     let (start, end) = resolve_mmap_range(user_as, addr, len_aligned, flags)?;
 
     let page_flags = prot_to_page_flags(prot) | PageFlags::PINNED;
-    let vma_flags = prot_to_vma_flags(prot, flags) | VmaFlags::SHARED;
+    let vma_flags = shared_vma_flags(prot, flags, may_write);
 
     let vma = Box::new(VmaDescriptor::new(
         start,
@@ -238,9 +246,18 @@ pub fn do_share_range_between_as(
         return Err(MmapError::InvalidAddress);
     }
 
-    if !src_as.verify_vma_range_covered(VirtAddr::new(src_addr), VirtAddr::new(src_end_raw)) {
+    let (src_start, src_end) = (VirtAddr::new(src_addr), VirtAddr::new(src_end_raw));
+    if !src_as.verify_vma_range_covered(src_start, src_end) {
         return Err(MmapError::NotMapped);
     }
+    // Nobody can give a right to write that the source does not have.
+    let writable = prot & PROT_WRITE != 0;
+    let may_write = |vma: &VmaDescriptor| vma.flags.contains(VmaFlags::MAY_WRITE);
+    if writable && !src_as.every_vma_in(src_start, src_end, may_write) {
+        return Err(MmapError::PermissionDenied);
+    }
+    let changeable = |vma: &VmaDescriptor| !vma.flags.contains(VmaFlags::NEVER_WRITE);
+    let changeable = src_as.every_vma_in(src_start, src_end, changeable);
 
     let dst_start = if dst_hint != 0 {
         if dst_hint < PAGE_SIZE as u64 || !dst_hint.is_multiple_of(PAGE_SIZE as u64) {
@@ -262,7 +279,12 @@ pub fn do_share_range_between_as(
     let dst_end = VirtAddr::new(dst_end_raw);
 
     let page_flags = prot_to_page_flags(prot) | PageFlags::PINNED;
-    let vma_flags = prot_to_vma_flags(prot, MAP_SHARED) | VmaFlags::SHARED;
+    let vma_flags = if writable || !changeable {
+        shared_vma_flags(prot, MAP_SHARED, writable)
+    } else {
+        // Read-only for now: the memory server may change it, not the process.
+        prot_to_vma_flags(prot, MAP_SHARED) | VmaFlags::SHARED
+    };
     let vma = Box::new(VmaDescriptor::new(
         dst_start,
         dst_end,

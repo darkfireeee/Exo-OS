@@ -9,7 +9,7 @@
 //! # Exo-OS bootloader configuration
 //! kernel_path=/EFI/exo-os/kernel.elf
 //! kaslr=true
-//! secure_boot_required=false
+//! secure_boot_required=true
 //! boot_delay=0
 //! verbose=false
 //! ```

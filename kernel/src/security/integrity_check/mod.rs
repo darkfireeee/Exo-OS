@@ -21,8 +21,7 @@ pub use runtime_check::{
 };
 
 pub use secure_boot::{
-    boot_nonce, check_chain_of_trust, extend_pcr, is_chain_verified, read_pcr, secureboot_stats,
-    verify_boot_attestation, BootAttestation, SecureBootError,
+    check_chain_of_trust, extend_pcr, is_chain_verified, read_pcr, SecureBootError,
 };
 
 /// Initializes the integrity subsystem.
