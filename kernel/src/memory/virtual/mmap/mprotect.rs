@@ -2,7 +2,7 @@
 
 use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::UserAddressSpace;
-use crate::memory::virt::vma::VmaFlags;
+use crate::memory::virt::vma::{ProtectBy, ProtectError, VmaDescriptor, VmaFlags};
 
 use super::{
     get_current_user_as, prot_to_page_flags, record_exec_mapping_denied, validate_prot, MmapError,
@@ -13,7 +13,7 @@ use super::{
 pub fn do_mprotect(addr: u64, len: usize, prot: u32) -> Result<(), MmapError> {
     let user_as_ptr = get_current_user_as().ok_or(MmapError::NoAddressSpace)?;
     let user_as: &UserAddressSpace = unsafe { &*user_as_ptr };
-    do_mprotect_in_as_inner(user_as, addr, len, prot, false)
+    do_mprotect_in_as_inner(user_as, addr, len, prot, false, ProtectBy::Process)
 }
 
 /// Internal helper invoked exclusively by `fs_mmap_file` after file-backed
@@ -21,7 +21,7 @@ pub fn do_mprotect(addr: u64, len: usize, prot: u32) -> Result<(), MmapError> {
 pub fn do_mprotect_verified_file_exec(addr: u64, len: usize, prot: u32) -> Result<(), MmapError> {
     let user_as_ptr = get_current_user_as().ok_or(MmapError::NoAddressSpace)?;
     let user_as: &UserAddressSpace = unsafe { &*user_as_ptr };
-    do_mprotect_in_as_inner(user_as, addr, len, prot, true)
+    do_mprotect_in_as_inner(user_as, addr, len, prot, true, ProtectBy::Process)
 }
 
 /// Computes the leaf PTE flags for `mprotect`, preserving CoW tracking across `PROT_NONE`.
@@ -44,22 +44,23 @@ pub(super) fn resolve_mprotect_pte_flags(
     }
 }
 
-/// Modifies permissions of a region in an explicit address space.
+/// Modifies permissions of a region in an explicit address space, for a memory server.
 pub fn do_mprotect_in_as(
     user_as: &UserAddressSpace,
     addr: u64,
     len: usize,
     prot: u32,
 ) -> Result<(), MmapError> {
-    do_mprotect_in_as_inner(user_as, addr, len, prot, false)
+    do_mprotect_in_as_inner(user_as, addr, len, prot, false, ProtectBy::MemoryServer)
 }
 
-fn do_mprotect_in_as_inner(
+pub(super) fn do_mprotect_in_as_inner(
     user_as: &UserAddressSpace,
     addr: u64,
     len: usize,
     prot: u32,
     verified_file_exec: bool,
+    by: ProtectBy,
 ) -> Result<(), MmapError> {
     if addr < PAGE_SIZE as u64 || !addr.is_multiple_of(PAGE_SIZE as u64) {
         return Err(MmapError::InvalidAddress);
@@ -86,15 +87,6 @@ fn do_mprotect_in_as_inner(
         return Err(MmapError::NotMapped);
     }
 
-    // S2: Reject unsigned `RW -> RX` transitions on unverified / anonymous VMAs.
-    if (prot & PROT_EXEC) != 0
-        && !verified_file_exec
-        && !user_as.verify_vma_range_exec_verified(range_start, range_end)
-    {
-        record_exec_mapping_denied(2, addr);
-        return Err(MmapError::PermissionDenied);
-    }
-
     let base_page_flags = prot_to_page_flags(prot);
     let mut new_perm = VmaFlags::NONE;
     if prot & PROT_READ != 0 {
@@ -110,17 +102,29 @@ fn do_mprotect_in_as_inner(
         }
     }
 
+    // S2: Reject unsigned `RW -> RX` transitions on unverified / anonymous VMAs.
+    let can_exec = |vma: &VmaDescriptor| vma.may_get(new_perm.without(VmaFlags::WRITE), by);
+    if !user_as.every_vma_in(range_start, range_end, can_exec) {
+        record_exec_mapping_denied(2, addr);
+        return Err(MmapError::PermissionDenied);
+    }
+    // The whole range is checked before any change.
+    if !user_as.every_vma_in(range_start, range_end, |vma| vma.may_get(new_perm, by)) {
+        return Err(MmapError::PermissionDenied);
+    }
+
     let is_prot_none = prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
     let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
     let mut cursor = addr;
     while cursor < range_end_raw {
         let (sub_start, sub_end, eff_page_flags, is_shared) = match user_as
-            .protect_vma_range_next(VirtAddr::new(cursor), range_end, base_page_flags, new_perm)
+            .protect_vma_range_next(VirtAddr::new(cursor), range_end, base_page_flags, new_perm, by)
         {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
-            Err(true) => return Err(MmapError::AllocFailed),
-            Err(false) => return Err(MmapError::NotMapped),
+            Err(ProtectError::TooManyVmas) => return Err(MmapError::AllocFailed),
+            Err(ProtectError::NotMapped) => return Err(MmapError::NotMapped),
+            Err(ProtectError::Denied) => return Err(MmapError::PermissionDenied),
         };
 
         {

@@ -10,7 +10,8 @@ use crate::memory::core::{
 use crate::memory::virt::address_space::tlb::flush_single;
 use crate::memory::virt::page_table::{FrameAllocatorForWalk, PageTableWalker, WalkResult};
 use crate::memory::virt::vma::{
-    find_gap, mark_vma_cow, VmaBacking, VmaDescriptor, VmaFlags, VmaTree, MAX_VMAS_PER_PROCESS,
+    find_gap, mark_vma_cow, ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags, VmaTree,
+    MAX_VMAS_PER_PROCESS,
 };
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -400,24 +401,16 @@ impl UserAddressSpace {
 
     /// Returns `true` iff `[start, end)` is completely covered by VMAs with no holes.
     pub fn verify_vma_range_covered(&self, start: VirtAddr, end: VirtAddr) -> bool {
-        let inner = self.inner.lock();
-        let mut cursor = start.as_u64();
-        let end_raw = end.as_u64();
-        while cursor < end_raw {
-            let Some(vma) = inner.vma_tree.find(VirtAddr::new(cursor)) else {
-                return false;
-            };
-            if vma.end.as_u64() <= cursor {
-                return false;
-            }
-            cursor = vma.end.as_u64().min(end_raw);
-        }
-        true
+        self.every_vma_in(start, end, |_| true)
     }
 
-    /// Returns `true` iff every VMA covering `[start, end)` carries `VmaFlags::EXEC_VERIFIED`
-    /// (verified ELF code segment or signature-checked file-backed mapping, S2).
-    pub fn verify_vma_range_exec_verified(&self, start: VirtAddr, end: VirtAddr) -> bool {
+    /// Returns `true` iff `[start, end)` has no holes and `check` accepts every VMA in it.
+    pub fn every_vma_in(
+        &self,
+        start: VirtAddr,
+        end: VirtAddr,
+        check: impl Fn(&VmaDescriptor) -> bool,
+    ) -> bool {
         let inner = self.inner.lock();
         let mut cursor = start.as_u64();
         let end_raw = end.as_u64();
@@ -425,10 +418,7 @@ impl UserAddressSpace {
             let Some(vma) = inner.vma_tree.find(VirtAddr::new(cursor)) else {
                 return false;
             };
-            if vma.end.as_u64() <= cursor {
-                return false;
-            }
-            if !vma.flags.contains(VmaFlags::EXEC_VERIFIED) {
+            if vma.end.as_u64() <= cursor || !check(vma) {
                 return false;
             }
             cursor = vma.end.as_u64().min(end_raw);
@@ -439,22 +429,29 @@ impl UserAddressSpace {
     /// Splits (if partial) and updates VMA permissions for the next chunk starting at `cursor`
     /// within `[cursor, range_end)` while holding `self.inner`.
     /// Returns `Ok(Some((sub_start, sub_end, effective_page_flags, is_shared)))`,
-    /// `Ok(None)` if `cursor >= range_end`, `Err(false)` if not mapped, or `Err(true)` on limit.
+    /// or `Ok(None)` if `cursor >= range_end`.
     pub fn protect_vma_range_next(
         &self,
         cursor: VirtAddr,
         range_end: VirtAddr,
         base_page_flags: PageFlags,
         new_perm_vma: VmaFlags,
-    ) -> Result<Option<(VirtAddr, VirtAddr, PageFlags, bool)>, bool> {
+        by: ProtectBy,
+    ) -> Result<Option<(VirtAddr, VirtAddr, PageFlags, bool)>, ProtectError> {
         if cursor.as_u64() >= range_end.as_u64() {
             return Ok(None);
         }
         let mut inner = self.inner.lock();
         let Some(vma_ref) = inner.vma_tree.find(cursor) else {
-            return Err(false);
+            return Err(ProtectError::NotMapped);
         };
 
+        // Checked under the lock that protects the change.
+        if !vma_ref.may_get(new_perm_vma, by) {
+            return Err(ProtectError::Denied);
+        }
+        let effective_vma_flags = vma_ref.flags_with(new_perm_vma, by);
+        let is_shared = vma_ref.is_shared();
         let v_start = vma_ref.start;
         let v_end = vma_ref.end;
         let v_flags = vma_ref.flags;
@@ -465,22 +462,18 @@ impl UserAddressSpace {
 
         let sub_start = cursor;
         let sub_end = VirtAddr::new(v_end.as_u64().min(range_end.as_u64()));
-        let is_shared = v_backing != VmaBacking::Anonymous || v_flags.contains(VmaFlags::SHARED);
         let preserve_pinned = is_shared || v_page_flags.contains(PageFlags::PINNED);
         let effective_page_flags = if preserve_pinned {
             base_page_flags.set(PageFlags::PINNED)
         } else {
             base_page_flags
         };
-        let perm_mask = VmaFlags::READ | VmaFlags::WRITE | VmaFlags::EXEC;
-        let effective_vma_flags =
-            VmaFlags::from_bits(v_flags.bits() & !perm_mask.bits()) | new_perm_vma;
 
         let has_before = sub_start.as_u64() > v_start.as_u64();
         let has_after = sub_end.as_u64() < v_end.as_u64();
         let added = (has_before as usize) + (has_after as usize);
         if inner.vma_tree.len() + added > MAX_VMAS_PER_PROCESS {
-            return Err(true);
+            return Err(ProtectError::TooManyVmas);
         }
 
         let after_ptr = if has_after {
@@ -512,7 +505,7 @@ impl UserAddressSpace {
                         drop(Box::from_raw(ap));
                     }
                 }
-                return Err(false);
+                return Err(ProtectError::NotMapped);
             };
             vma_mut.end = sub_start;
             // SAFETY: `middle_ptr` lies strictly after `sub_start` and before `after_ptr`.
@@ -523,14 +516,14 @@ impl UserAddressSpace {
                         drop(Box::from_raw(ap));
                     }
                 }
-                return Err(true);
+                return Err(ProtectError::TooManyVmas);
             }
         } else {
             let Some(vma_mut) = inner.vma_tree.find_mut(cursor) else {
                 if let Some(ap) = after_ptr {
                     unsafe { drop(Box::from_raw(ap)) };
                 }
-                return Err(false);
+                return Err(ProtectError::NotMapped);
             };
             vma_mut.end = sub_end;
             vma_mut.flags = effective_vma_flags;
@@ -541,7 +534,7 @@ impl UserAddressSpace {
             // SAFETY: `ap` lies strictly in `[sub_end, v_end)` after `middle`.
             if !unsafe { inner.vma_tree.insert(ap) } {
                 unsafe { drop(Box::from_raw(ap)) };
-                return Err(true);
+                return Err(ProtectError::TooManyVmas);
             }
         }
 

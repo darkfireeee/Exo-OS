@@ -347,22 +347,15 @@ pub fn fs_mmap_file(
     let entry = OBJECT_TABLE
         .get(resolved.handle)
         .map_err(|_| MmapError::InvalidAddress)?;
-    {
-        use crate::fs::exofs::syscall::object_fd::open_flags;
-        if !open_flags::can_read(entry.flags) {
-            return Err(MmapError::PermissionDenied);
-        }
-        if (flags & 0x01) != 0 && (prot & 0x02) != 0 && !open_flags::can_write(entry.flags) {
-            return Err(MmapError::PermissionDenied);
-        }
+    if !open_flags::can_read(entry.flags) {
+        return Err(MmapError::PermissionDenied);
     }
-
-    // S5A: Reject writable `MAP_SHARED` mapping on a write-sealed `memfd`.
-    if is_pseudo_blob(&entry.blob_id, PSEUDO_MEMFD_TAG)
-        && (flags & 0x01) != 0
-        && (prot & 0x02) != 0
-        && (get_memfd_seals(&entry.blob_id) & F_SEAL_WRITE) != 0
-    {
+    // S5A: a write-sealed `memfd` is read-only, whatever the descriptor. The mapping keeps
+    // this right: `mprotect` cannot add it later.
+    let sealed = is_pseudo_blob(&entry.blob_id, PSEUDO_MEMFD_TAG)
+        && (get_memfd_seals(&entry.blob_id) & F_SEAL_WRITE) != 0;
+    let may_write = open_flags::can_write(entry.flags) && !sealed;
+    if (flags & 0x01) != 0 && (prot & 0x02) != 0 && !may_write {
         return Err(MmapError::PermissionDenied);
     }
 
@@ -383,7 +376,7 @@ pub fn fs_mmap_file(
                 get_or_alloc_shared_blob_frame(entry.blob_id, base_page + i as u64, pid)?;
             frames.push(frame);
         }
-        return do_mmap_shared_frames(addr, len, prot, flags, &frames);
+        return do_mmap_shared_frames(addr, len, prot, flags, &frames, may_write);
     }
 
     // MAP_PRIVATE file-backed mapping: map anonymous pages temporarily writable, populate from file,
