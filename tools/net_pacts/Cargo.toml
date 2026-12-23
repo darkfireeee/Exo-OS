@@ -1,0 +1,20 @@
+[package]
+name = "exo-net-pacts"
+version = "0.2.0"
+edition = "2021"
+license.workspace = true
+publish = false
+
+# Host tool (network/TLS plan, phase 4):
+#   net-pacts pack <source> <out>   compile the text policy to an EXOPACT1 body,
+#                                   then sign it with `kernel-signer sign`.
+#   net-pacts image-id <file>       BLAKE3 identity of an executable, as the
+#                                   kernel records it at execve (for image: subjects).
+
+[[bin]]
+name = "net-pacts"
+path = "src/main.rs"
+
+[dependencies]
+exo-netpolicy = { path = "../../libs/exo-netpolicy" }
+blake3 = { workspace = true }

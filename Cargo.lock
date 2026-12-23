@@ -586,6 +586,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-net-pacts"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "exo-netpolicy",
+]
+
+[[package]]
+name = "exo-net-policy-server"
+version = "0.2.0"
+dependencies = [
+ "exo-netpolicy",
+ "exo-syscall",
+ "exo-syscall-abi",
+ "exo-tls-client",
+]
+
+[[package]]
+name = "exo-netpolicy"
+version = "0.2.0"
+dependencies = [
+ "exo-verity",
+ "exo-wire",
+]
+
+[[package]]
 name = "exo-network-common"
 version = "0.2.0"
 
@@ -593,6 +619,7 @@ version = "0.2.0"
 name = "exo-network-server"
 version = "0.2.0"
 dependencies = [
+ "exo-netpolicy",
  "exo-syscall-abi",
  "smoltcp",
  "spin",

@@ -7,7 +7,7 @@
 #   make qemu    → launch QEMU from the ISO (x86_64, 4 GiB RAM, stdio serial output)
 #   make run     → alias for qemu
 
-.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel keygen-tls-roots sign-kernel verify-kernel _sign_kernel sbom
+.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel keygen-tls-roots keygen-net-pacts sign-kernel verify-kernel _sign_kernel sbom
 
 # ── Tools & Security Profiles (S1: 1 repo, 2 profiles, 0 forks) ──────────────
 EXO_PROFILE ?= pure
@@ -32,6 +32,10 @@ KERNEL_EXTRA_FEATURES ?=
 EXO_TLS_ROOTS ?=
 EXO_TLS_ROOTS_SEED ?= .secrets/tls_roots.seed
 EXO_TLS_ROOTS_PUBKEY_RS = libs/exo-tls-client/src/roots_pubkey.rs
+# Network/TLS plan phase 4: network policy source and its signing seed.
+EXO_NET_PACTS ?= config/exonet/pacts.conf
+EXO_NET_PACTS_SEED ?= .secrets/net_pacts.seed
+EXO_NET_PACTS_PUBKEY_RS = libs/exo-netpolicy/src/pacts_pubkey.rs
 KERNEL_ALL_FEATURES = $(strip $(KERNEL_PROFILE_FEATURES) $(KERNEL_EXTRA_FEATURES))
 ifneq ($(KERNEL_ALL_FEATURES),)
 KERNEL_FEATURE_FLAGS = --features "$(KERNEL_ALL_FEATURES)"
@@ -269,7 +273,7 @@ build-rootfs-binaries:
 	@echo "$(BLUE)[rootfs] Building Ring 1 servers for /sbin, /bin, and /lib...$(NC)"
 	@bash scripts/prepare_exo_rust_src.sh "$(CURDIR)/target/exo-rust-src/library"
 	@$(CARGO) build --locked $(ROOTFS_SERVER_PACKAGES) $(ROOTFS_SERVER_FEATURES) --target $(USERSPACE_TARGET_JSON) $(CARGO_USERSPACE_FLAGS)
-	@__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked -p exo-exosh -p exo-compositor --target $(EXO_STD_TARGET_JSON) $(CARGO_EXO_STD_FLAGS)
+	@__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked -p exo-exosh -p exo-compositor -p exo-net-policy-server --target $(EXO_STD_TARGET_JSON) $(CARGO_EXO_STD_FLAGS)
 	@__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked --manifest-path $(COREUTILS_MANIFEST) --bins --target-dir target --target $(EXO_STD_TARGET_JSON) $(CARGO_EXO_STD_FLAGS)
 	@if [ "$(EXO_PROFILE)" = "compat" ] || [ -n "$(P3_PROBE)$(COMPLIANCE_PROBE)" ]; then \
 		$(CARGO) build --locked -p exo-loader --features dynamic_linking --target $(LOADER_TARGET_JSON) $(CARGO_USERSPACE_FLAGS); \
@@ -296,6 +300,23 @@ build-rootfs-binaries:
 		cp "$(ROOTFS_RAW_DIR)/$$bin" "$(ROOTFS_STAGING_DIR)/sbin/$$bin"; \
 		if [ "$(STRIP_TOOL)" != ":" ]; then "$(STRIP_TOOL)" --strip-all "$(ROOTFS_STAGING_DIR)/sbin/$$bin" 2>/dev/null || true; fi; \
 	done
+	@# Network/TLS plan phase 4: the network policy Arbiter (std).
+	@cp "$(ROOTFS_STD_RAW_DIR)/exo-net-policy-server" "$(ROOTFS_STAGING_DIR)/sbin/exo-net-policy-server"
+	@if [ "$(STRIP_TOOL)" != ":" ]; then "$(STRIP_TOOL)" --strip-all "$(ROOTFS_STAGING_DIR)/sbin/exo-net-policy-server"; fi
+	@if command -v llvm-strip >/dev/null 2>&1; then \
+		llvm-strip --strip-sections "$(ROOTFS_STAGING_DIR)/sbin/exo-net-policy-server"; \
+	elif strip --help 2>/dev/null | grep -q -- '--strip-section-headers'; then \
+		strip --strip-section-headers "$(ROOTFS_STAGING_DIR)/sbin/exo-net-policy-server"; \
+	fi
+	@# Network/TLS plan phase 4: signed network policy (EXOPACT1 + EXOSIG01 Ed25519 footer).
+	@if [ -f "$(EXO_NET_PACTS_SEED)" ]; then \
+		mkdir -p target/exonet "$(ROOTFS_STAGING_DIR)/etc/exonet" && \
+		$(CARGO) run --locked -q -p exo-net-pacts -- pack "$(EXO_NET_PACTS)" target/exonet/pacts.signed && \
+		$(KERNEL_SIGNER) sign target/exonet/pacts.signed --seed "$(EXO_NET_PACTS_SEED)" && \
+		cp target/exonet/pacts.signed "$(ROOTFS_STAGING_DIR)/etc/exonet/pacts.signed" || exit 1; \
+	else \
+		echo "$(YELLOW)[netpolicy] Key missing ($(EXO_NET_PACTS_SEED)) — policy NOT staged: network frozen (loopback only) until signed (make keygen-net-pacts).$(NC)"; \
+	fi
 	@# S5B: Stage isolated Stratum 2 Wayland compositor (`exo-compositor`, std, zero MMIO)
 	@cp "$(ROOTFS_STD_RAW_DIR)/exo-compositor" "$(ROOTFS_STAGING_DIR)/sbin/exo-compositor"
 	@if [ "$(STRIP_TOOL)" != ":" ]; then "$(STRIP_TOOL)" --strip-all "$(ROOTFS_STAGING_DIR)/sbin/exo-compositor"; fi
@@ -392,6 +413,10 @@ release:
 ## Generate the TLS root-store signing keypair (private → .secrets/, public → exo-tls-client).
 keygen-tls-roots:
 	@$(KERNEL_SIGNER) keygen --seed "$(EXO_TLS_ROOTS_SEED)" --pubkey-rs "$(EXO_TLS_ROOTS_PUBKEY_RS)" --pubkey-const TLS_ROOTS_PUBLIC_KEY
+
+## Network policy signing key (phase 4): seed in .secrets/, public key rewritten in exo-netpolicy
+keygen-net-pacts:
+	@$(KERNEL_SIGNER) keygen --seed "$(EXO_NET_PACTS_SEED)" --pubkey-rs "$(EXO_NET_PACTS_PUBKEY_RS)" --pubkey-const NET_PACTS_PUBLIC_KEY
 
 keygen-kernel:
 	@$(KERNEL_SIGNER) keygen
