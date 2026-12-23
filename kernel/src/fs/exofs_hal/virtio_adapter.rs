@@ -138,7 +138,7 @@ impl DmaBouncePool {
 
 static DMA_BOUNCE_POOL: Mutex<DmaBouncePool> = Mutex::new(DmaBouncePool::new());
 
-fn kernel_dma_alloc(pages: usize) -> Option<(usize, NonNull<u8>)> {
+pub(super) fn kernel_dma_alloc(pages: usize) -> Option<(usize, NonNull<u8>)> {
     let order = pages_to_order(pages)?;
 
     let reused = DMA_BOUNCE_POOL.lock().pop(order);
@@ -178,7 +178,9 @@ unsafe fn kernel_dma_dealloc(paddr: usize, _vaddr: NonNull<u8>, pages: usize) ->
     free_pages(frame, order).is_ok()
 }
 
-unsafe fn kernel_mmio_phys_to_virt(paddr: usize, size: usize) -> Option<NonNull<u8>> {
+/// # Safety
+/// `paddr` must be the registers of a device that the caller owns.
+pub(super) unsafe fn kernel_mmio_phys_to_virt(paddr: usize, size: usize) -> Option<NonNull<u8>> {
     use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
     use crate::memory::virt::address_space::kernel::KERNEL_AS;
 
@@ -230,26 +232,17 @@ fn vdbg(tag: u8) {
     super::x86_platform::boot_trace_pair(b'V', tag);
 }
 
-pub fn init_global_disk_with_legacy_pci(io_base: u16) -> ExofsResult<bool> {
-    vdbg(b'a');
-    install_kernel_hal_once();
-    vdbg(b'b');
-    let adapter = VirtioBlockAdapter::new_legacy_pci(io_base)?;
-    vdbg(b'c');
-    let r = register_global_disk(Arc::new(adapter));
-    vdbg(b'd');
-    Ok(r)
-}
-
-pub fn init_global_disk() {
+/// Opens the first virtio-blk disk, without registering it.
+pub fn open_legacy_pci() -> Option<Arc<dyn BlockDevice>> {
     vdbg(b'0');
     let Some(io_base) = crate::drivers::find_virtio_blk_legacy_io_port() else {
         vdbg(b'X');
-        return;
+        return None;
     };
+    install_kernel_hal_once();
+    let adapter = VirtioBlockAdapter::new_legacy_pci(io_base).ok()?;
     vdbg(b'1');
-    let _ = init_global_disk_with_legacy_pci(io_base);
-    vdbg(b'2');
+    Some(Arc::new(adapter))
 }
 
 pub fn has_global_disk() -> bool {

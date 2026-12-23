@@ -95,7 +95,7 @@ If no matching PCI hardware is found or initialization fails, each daemon (`nvme
 
 During `exofs_init`, `kernel/src/fs/exofs/storage/partition_scan.rs` runs `exo_partition::scan` on the global `BlockDevice` (`kernel/src/fs/exofs/recovery/boot_recovery.rs`). If a valid GPT contains an **ExoFS ROOT** partition, the disk is wrapped in a `PartitionOffsetDevice` that shifts all LBA I/O to the partition start and caps capacity. Raw images (no partition table), legacy MBR disks, GPT disks without ROOT, or corrupted headers fall back cleanly to LBA 0. A ROOT partition that extends past the end of the disk makes the mount fail with `InvalidSize`, and the disk is unregistered.
 
-The kernel links only `exo-virtio-blk`; it falls back to the Multiboot2 ramdisk, then to ATA PIO. ExoFS cannot mount through `exo-nvme` or `exo-ahci` yet. See [ExoFS](../kernel/exofs.md#mount-sequence-exofslifecyclers).
+The kernel links only `exo-virtio-blk`. For the root volume it has its own small NVMe, SATA and IDE adapters in `kernel/src/fs/exofs_hal/`; it does not use the Ring 3 crates `exo-nvme` and `exo-ahci`. See [ExoFS](../kernel/exofs.md#mount-sequence-exofslifecyclers).
 
 ---
 

@@ -90,25 +90,9 @@ pub fn exofs_init() -> Result<(), ExofsError> {
     crate::fs::exofs::cache::BLOB_CACHE
         .limit_to_memory(crate::memory::physical::stats::total_bytes() as u64);
 
-    // Virtio block driver mounting phase (via fs/exofs_hal)
-    crate::fs::exofs_hal::virtio_adapter::init_global_disk();
+    #[cfg(target_os = "none")]
+    crate::fs::exofs_hal::root_disk::find();
     fsdbg(b'1');
-
-    // Ramdisk fallback (Multiboot2 exofs_root module) if virtio-blk absent
-    if !crate::fs::exofs_hal::virtio_adapter::has_global_disk() {
-        fsdbg(b'M');
-        if crate::fs::exofs_hal::ramdisk::init_global_disk_ramdisk() {
-            fsdbg(b'm');
-        }
-    }
-
-    // ATA/IDE fallback (PIO, 0x1F0 master) if virtio-blk and ramdisk absent
-    if !crate::fs::exofs_hal::virtio_adapter::has_global_disk() {
-        fsdbg(b'I');
-        if crate::fs::exofs_hal::ata_pio::init_global_disk_ata() {
-            fsdbg(b'i');
-        }
-    }
 
     // Resolve GPT ExoFS ROOT partition if present and compute effective size
     let _mount_size = prepare_mount_device()?;

@@ -30,6 +30,7 @@ const PCI_INTERRUPT_PIN_OFFSET: u16 = 0x3D;
 const PCI_COMMAND_IO_SPACE: u16 = 1 << 0;
 const PCI_COMMAND_MEMORY_SPACE: u16 = 1 << 1;
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+const PCI_COMMAND_INTX_OFF: u16 = 1 << 10;
 const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
 const PCI_BRIDGE_CTL_BUS_RESET: u16 = 1 << 6;
 
@@ -505,6 +506,16 @@ pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
     }
 
     None
+}
+
+pub(super) fn set_kernel_device_active(bdf: PciBdf, active: bool) {
+    let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
+    let command = if active {
+        command | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_OFF
+    } else {
+        command & !PCI_COMMAND_BUS_MASTER
+    };
+    pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command);
 }
 
 pub fn sys_pci_cfg_write_for_pid(pid: u32, offset: u16, value: u32) -> Result<(), PciCfgError> {

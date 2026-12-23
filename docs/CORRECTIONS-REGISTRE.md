@@ -182,7 +182,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 ## 6. Bare-metal (F10) : pièges à ajouter
 
-- [ ] **HW-01 · MAJOR · Lu — VT-d ne couvre que les bus PCI 0 à 3** (`STATIC_CONTEXT_BUSES = 4`, `intel_vtd.rs:195`). Sur une vraie machine, un NVMe ou une carte réseau sur un bus supérieur verrait ses DMA bloqués.
+- [x] **HW-01 · MAJOR · Lu — VT-d ne couvrait que les bus PCI 0 à 3.** *Déjà corrigé dans le code :* les tables des autres bus sont créées à la demande (`VTD_DYNAMIC_CONTEXT_BUSES`).
 - [ ] **HW-02 · MAJOR · Lu — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB passe en passthrough (`intel_vtd.rs:740` et `:884`).
 - [ ] **HW-03 · MAJOR · Lu — Sans passthrough matériel (`ECAP.PT`), la traduction n'est jamais activée** (`intel_vtd.rs:859`). Seul `tes=0` dans le log le signale.
 - [x] **HW-04 · MAJOR · Exécuté — La SSR (`0x0100_0000`) n'était pas réservée auprès de l'UEFI.**
@@ -197,8 +197,14 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* CET reste éteint (`KERNEL_CET_READY = false`, `exocage.rs`), le démarrage le signale et les documents publics ne le présentent plus comme actif.
 - [ ] **HW-08 · MAJOR · Lu — CET n'est pas réellement pris en charge.** Il manque une pile fantôme valide avant l'activation, `SETSSBSY`/`CLRSSBSY` à l'entrée et à la sortie des appels système, le changement de pile fantôme entre tâches, la table des piles d'interruption, `ENDBR64` et `IA32_PL3_SSP` par thread. La reprise après blocage devra aussi corriger la pile fantôme.
 
-- [ ] **HW-09 · MAJOR · Lu — Par `exo-boot`, le noyau ne trouve sa racine que sur un disque VirtIO ou IDE** (`exofs/lifecycle.rs`). Sur une machine NVMe ou SATA, il s'arrêterait avant le shell. L'ISO GRUB y échappe car elle charge la racine en mémoire.
-  *Correction :* faire charger l'image racine par `exo-boot`, et vérifier sa signature au passage. Cela règle aussi SEC-05.
+- [x] **HW-09 · MAJOR · Exécuté — Le noyau ne trouvait sa racine que sur un disque VirtIO ou IDE.** Avec un disque NVMe ou SATA, les fichiers étaient perdus au redémarrage.
+  *Corrigé :* accès NVMe et SATA dans `exofs_hal`, essayés avec coupures de courant, disque en panne, bascule ExoPhoenix et `exo-boot`. La signature de la racine reste à faire (SEC-05).
+- [x] **HW-13 · CRITICAL · Lu — ExoFS pouvait écrire sur le disque d'un autre système.** Un disque sans volume ExoFS était pris pour un disque neuf.
+  *Corrigé :* seul un disque ExoFS est utilisé, ou un disque vide s'il n'y a rien d'autre (`exofs_hal/root_disk.rs`).
+- [x] **HW-14 · MAJOR · Lu — Sur un disque IDE, `sync` ne vidait pas le cache et ne signalait pas les erreurs.** Sans aucun disque IDE, le démarrage pouvait attendre près d'une minute.
+  *Corrigé :* `exofs_hal/ata_pio.rs`.
+- [x] **NET-03 · MAJOR · Lu — La politique réseau livrée notait les refus sans rien bloquer.**
+  *Corrigé :* `config/exonet/pacts.conf` est en mode `enforce`.
 
 ---
 

@@ -34,7 +34,8 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 
 | Domaine | Garantie | Contrôle |
 |---|---|---|
-| ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés | `storage` |
+| ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés | `storage*` |
+| Disques | Racine sur VirtIO, NVMe, SATA ou IDE ; un disque d'un autre système n'est jamais modifié ; une panne est signalée | `storage-*` |
 | ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
 | Réseau | Politique signée appliquée, TLS 1.3 client et serveur | `network` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
@@ -59,7 +60,7 @@ Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
 
 | Numéro | Sujet |
 |---|---|
-| SEC-05, HW-09 | Racine ExoFS non signée ; introuvable sur NVMe ou SATA par `exo-boot` |
+| SEC-05 | Racine ExoFS non signée |
 | SEC-13, FS-31 | Partages `memfd` déjà ouverts après un scellement ; mémoire des `mmap` partagés jamais rendue |
 | FS-20 à FS-25 | Réparation, chiffrement, sommes de contrôle du contenu, droits et dates persistants, instantanés, compression |
 | HW-08 | Protection matérielle du flot de contrôle (CET) coupée |

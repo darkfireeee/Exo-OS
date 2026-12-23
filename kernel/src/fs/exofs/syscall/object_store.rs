@@ -1537,6 +1537,20 @@ fn classify_copy(buf: &[u8], allow_v1: bool) -> ExofsResult<CopyStatus> {
     }
 }
 
+/// True if the disk has the header of a catalog, even a damaged one, where ExoFS keeps them.
+pub(crate) fn has_catalog(device: &dyn crate::fs::exofs::recovery::boot_recovery::BlockDevice) -> ExofsResult<bool> {
+    let mut block = alloc::vec![0u8; device.block_size() as usize];
+    for lba in [OBJECT_INDEX_LBA, OBJECT_INDEX_COPY_B_LBA_SMALL, OBJECT_INDEX_COPY_B_LBA_NORMAL] {
+        if lba < device.total_blocks() {
+            device.read_block(lba, &mut block)?;
+            if read_u32(&block, 0)? == OBJECT_INDEX_MAGIC {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn validate_catalog_entries_against_zones(
     parsed: &ParsedCatalog,
     copy_layout: CatalogCopyLayout,

@@ -119,6 +119,11 @@ fn get_process_generation(pid: Pid) -> u64 {
         .unwrap_or(pid.0 as u64)
 }
 
+/// One owner may map several BARs of the same PCI function; everything else is exclusive.
+fn is_taken(claims: &[DeviceClaim], base: PhysAddr, size: usize, bdf: Option<PciBdf>, by: Pid) -> bool {
+    claims.iter().any(|c| c.overlaps(base, size) || bdf.is_some() && c.bdf == bdf && c.owner_pid != by)
+}
+
 /// `sys_pci_claim` - TOCTOU Protection. (CORR-32)
 pub fn sys_pci_claim(
     phys_base: PhysAddr,
@@ -149,18 +154,8 @@ pub fn sys_pci_claim(
         return Err(ClaimError::PhysIsRam);
     }
 
-    if claims.iter().any(|c| c.overlaps(phys_base, size)) {
+    if is_taken(&claims, phys_base, size, bdf, d_pid) {
         return Err(ClaimError::AlreadyClaimed);
-    }
-
-    // One owner may map several BARs of the same PCI function.
-    if let Some(b) = bdf {
-        if claims
-            .iter()
-            .any(|c| c.bdf == Some(b) && c.owner_pid != d_pid)
-        {
-            return Err(ClaimError::AlreadyClaimed);
-        }
     }
 
     let gen = get_process_generation(d_pid);
@@ -212,6 +207,23 @@ pub fn claim_trusted_mmio_for_pid(
     Ok(())
 }
 
+/// Gives a PCI function to the kernel for good: no process can claim it, nor any of its
+/// registers. Used for the disk that holds the root volume.
+pub fn reserve_for_kernel(bdf: PciBdf, bars: &[super::PciBarInfo]) {
+    const KERNEL: Pid = Pid(0);
+    let _irq = irqs_off();
+    let mut claims = DEVICE_CLAIMS.write();
+    // The empty range reserves a function that only has I/O ports.
+    let memory = bars.iter().filter(|bar| bar.kind == 0 && bar.phys != 0).map(|bar| (bar.phys, bar.size));
+    claims.extend(core::iter::once((0, 0)).chain(memory).map(|(base, size)| DeviceClaim {
+        phys_base: PhysAddr::new(base),
+        size: size as usize,
+        owner_pid: KERNEL,
+        generation: 0,
+        bdf: Some(bdf),
+    }));
+}
+
 pub fn revoke_claims_for_pid(pid: u32) {
     let _irq = irqs_off();
     let mut claims = DEVICE_CLAIMS.write();
@@ -261,4 +273,31 @@ pub fn ps2_ioport_allowed(port: u64, width: u64) -> bool {
 #[inline]
 pub fn ps2_keyboard_vector() -> u8 {
     crate::arch::x86_64::irq::IrqVector::VECTOR_IRQ_BASE + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drivers::PciBarInfo;
+
+    #[test]
+    fn the_disk_of_the_root_cannot_be_claimed() {
+        let bdf = PciBdf { bus: 200, dev: 3, func: 1 };
+        let registers = PciBarInfo { kind: 0, _pad: [0; 7], phys: 0xF_0000_0000, size: 0x4000 };
+        let ports = PciBarInfo { kind: 1, _pad: [0; 7], phys: 0xC000, size: 0x40 };
+        reserve_for_kernel(bdf, &[registers, ports, PciBarInfo::default()]);
+        let claims = DEVICE_CLAIMS.read();
+        let taken = |base, size, bdf| is_taken(&claims, PhysAddr::new(base), size, bdf, Pid(42));
+        // By its address, by a piece of its registers without telling whose they are, or both.
+        assert!(taken(0xE_0000_0000, 0x1000, Some(bdf)));
+        assert!(taken(0xF_0000_0000, 0x4000, None));
+        assert!(taken(0xE_FFFF_F000, 0x1001, None));
+        assert!(taken(0xF_0000_3FFF, 1, Some(PciBdf { bus: 0, dev: 0, func: 0 })));
+        // The neighbours are free.
+        assert!(!taken(0xF_0000_4000, 0x1000, None));
+        assert!(!taken(0xE_FFFF_F000, 0x1000, Some(PciBdf { bus: 200, dev: 3, func: 0 })));
+        // I/O port numbers are not memory.
+        assert!(!taken(0xC000, 0x40, None));
+        assert!(!taken(0, 0x1000, None));
+    }
 }

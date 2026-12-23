@@ -21,8 +21,7 @@ Essayé sous QEMU avec un matériel de PC récent, à partir de l'ISO :
 | Matériel | Résultat |
 |---|---|
 | Clavier USB, sans prise PS/2 | Le système démarre, mais **aucune touche n'arrive** |
-| Disque NVMe | Le système démarre depuis l'ISO, mais **les fichiers sont perdus au redémarrage** |
-| Disque SATA | Pareil |
+| Disque NVMe ou SATA | Marche depuis le 24 décembre 2026 (HW-09) |
 | Carte réseau d'un PC récent | Aucun pilote : seules `virtio-net` et l'ancienne Intel 82540EM (`e1000`) sont reconnues |
 
 Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC courant.
@@ -34,7 +33,6 @@ Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC cour
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | Pilotes de cartes réelles (Intel récentes, Realtek) | ❌ | 1 | Voir §1 |
-| Politique bloquante par défaut | ◐ | 1 | `config/exonet/pacts.conf` est en mode `observe` : les refus sont notés, **pas appliqués** |
 | IPv6 | ❌ | 2 | `AF_INET6` refusé. Demande l'adressage automatique, ICMPv6 et des règles IPv6 dans la politique signée |
 | Contrôle de congestion TCP | ❌ | 2 | Aucun algorithme activé dans `smoltcp` |
 | Débit | ◐ | 2 | Tampons TCP de 16 Kio : au mieux 0,8 Mo/s vers un serveur à 20 ms. Jamais mesuré |
@@ -54,8 +52,7 @@ Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC cour
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | USB | ◐ | 1 | `usb_server` démarre le contrôleur, puis ne cherche aucun appareil : ni clavier, ni souris, ni clé |
-| NVMe, SATA | 🔌 | 1 | Pilotes écrits et testés (47 tests), utilisés par rien. Le noyau ne connaît que VirtIO, IDE et l'image en mémoire |
-| IOMMU sur vrai matériel | ◐ | 1 | Bus PCI 0 à 3 seulement, règles permissives (HW-01 à HW-03) |
+| IOMMU sur vrai matériel | ◐ | 1 | Règles permissives (HW-02, HW-03) |
 | Mise en veille, batterie, température | ❌ | 2 | Seulement arrêt et redémarrage |
 | Économie d'énergie du processeur | 🔌 | 2 | `scheduler/energy` : la fréquence n'est jamais changée |
 | Son | ◐ | 2 | Bips et sons système. Les applications ne peuvent pas jouer de son ; ni micro, ni volume |
@@ -67,7 +64,6 @@ Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC cour
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Racine sur NVMe ou SATA | ❌ | 1 | HW-09 |
 | Réparation (`fsck`) | ❌ | 1 | FS-20 |
 | Somme de contrôle du contenu des fichiers | ❌ | 1 | FS-21 : un disque qui s'abîme ne se voit pas |
 | Droits et dates gardés au redémarrage | ❌ | 2 | FS-24 |

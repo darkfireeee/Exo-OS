@@ -29,7 +29,7 @@ pub use dma::{
 pub use iommu::{
     domain_of_pid, ensure_domain_for_pid, iommu_init, pid_of_domain, release_domain_for_pid,
 };
-pub use pci_cfg::{is_pci_network_bdf, PciDeviceInfo};
+pub use pci_cfg::{is_pci_network_bdf, PciBarInfo, PciDeviceInfo};
 pub use pci_topology::PciError as TopoError;
 
 pub fn init() {
@@ -138,6 +138,21 @@ pub fn find_virtio_blk_mmio_bar() -> Option<usize> {
 
 pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
     pci_cfg::find_virtio_blk_legacy_io_port()
+}
+
+fn bdf_of(device: &PciDeviceInfo) -> device_claims::PciBdf {
+    device_claims::PciBdf { bus: device.bus, dev: device.device, func: device.function }
+}
+
+/// Gives the function to the kernel for good: no process can claim it any more.
+pub fn reserve_for_kernel(device: &PciDeviceInfo) {
+    device_claims::reserve_for_kernel(bdf_of(device), &device.bars);
+}
+
+/// Lets a function used by the kernel answer and write to memory, or stops it. Its interrupt
+/// line stays off: the kernel polls its disks.
+pub fn set_kernel_device_active(device: &PciDeviceInfo, active: bool) {
+    pci_cfg::set_kernel_device_active(bdf_of(device), active);
 }
 
 pub fn find_pci_device(

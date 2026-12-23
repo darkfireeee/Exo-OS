@@ -81,7 +81,8 @@ Device rules:
 - **Raw image, MBR disk, damaged GPT, or GPT without `ExoFS ROOT`:** the volume starts at LBA 0.
 - **GPT with `ExoFS ROOT`:** every access is shifted to the partition (`PartitionOffsetDevice`).
 - **`ExoFS ROOT` larger than the disk:** the mount fails with `InvalidSize`, and the disk is unregistered so nothing can overwrite its partition table.
-- The NVMe and AHCI drivers are separate crates that the kernel does not link: ExoFS cannot mount through them yet. See [Storage Drivers](../guides/storage-drivers.md).
+- `exofs_hal/root_disk.rs` looks for the root in this order: VirtIO, NVMe, SATA (AHCI), IDE, then the image loaded in memory by the boot loader. A disk is taken only if it holds an ExoFS volume (superblock, catalog, or GPT partition); a disk with anything else is never registered, so nothing writes to it. Once chosen, no driver can claim it.
+- These adapters (`nvme.rs`, `ahci.rs`, `ata_pio.rs`) are small, polled and part of the kernel. The Ring 3 drivers `exo-nvme` and `exo-ahci` are separate. See [Storage Drivers](../guides/storage-drivers.md).
 
 ### Boot recovery (`recovery/boot_recovery.rs`)
 
