@@ -137,6 +137,13 @@ pub(super) fn prot_to_vma_flags(prot: u32, map_flags: u32) -> VmaFlags {
     f
 }
 
+/// Flags of a shared mapping. `may_write`: the process has the right to write to the
+/// object, even if it does not ask for it now.
+pub(super) fn shared_vma_flags(prot: u32, map_flags: u32, may_write: bool) -> VmaFlags {
+    let right = if may_write { VmaFlags::MAY_WRITE } else { VmaFlags::NEVER_WRITE };
+    prot_to_vma_flags(prot, map_flags) | VmaFlags::SHARED | right
+}
+
 #[inline]
 pub(super) fn validate_prot(prot: u32) -> Result<(), MmapError> {
     if prot & !KNOWN_PROT != 0 {

@@ -21,7 +21,10 @@
 //! CONTRACT with handoff.rs: `PageTablesSetup.pml4_phys` is loaded into CR3
 //! right before jumping to the kernel.
 
-use super::{PAGE_SIZE, HUGE_PAGE_SIZE, KERNEL_HIGHER_HALF_BASE};
+use super::{PAGE_SIZE, HUGE_PAGE_SIZE};
+
+/// PML4 slot of the kernel physmap (`PHYS_MAP_BASE` = 0xFFFF_8000_0000_0000).
+const PHYSMAP_PML4_IDX: usize = 256;
 
 // ─── Page Table Constants ────────────────────────────────────────────────────
 
@@ -75,13 +78,6 @@ impl PageTable {
         debug_assert!(phys_addr % PAGE_SIZE as u64 == 0,
             "Table de pages non alignée : {:#x}", phys_addr);
         Self { ptr: phys_addr as *mut [u64; ENTRIES_PER_TABLE] }
-    }
-
-    /// Reads the entry at index `idx`.
-    fn read(&self, idx: usize) -> u64 {
-        debug_assert!(idx < ENTRIES_PER_TABLE);
-        // SAFETY: valid pointer and bounded index.
-        unsafe { core::ptr::read_volatile(&(*self.ptr)[idx]) }
     }
 
     /// Writes the entry at index `idx`.
@@ -190,7 +186,7 @@ pub fn setup_kernel_page_tables(pool_phys: u64) -> Result<PageTablesSetup, PageT
         let base_2mib = (i as u64) * 512 * HUGE_PAGE_SIZE as u64;
         for j in 0..ENTRIES_PER_TABLE {
             let phys = base_2mib + (j as u64) * HUGE_PAGE_SIZE as u64;
-            pd.write(j, phys | flags::HUGE_RW | flags::GLOBAL);
+            pd.write(j, phys | flags::HUGE_RW);
         }
 
         pdpt_identity.write(i, pd_phys | flags::RW_PRESENT);
@@ -198,23 +194,9 @@ pub fn setup_kernel_page_tables(pool_phys: u64) -> Result<PageTablesSetup, PageT
 
     pml4.write(0, pdpt_identity_phys | flags::RW_PRESENT);
 
-    // ── Higher-half PDPT (PML4 entry index 511: FFFF_FFFF_8000_0000) ─────
-    // PML4 index for KERNEL_HIGHER_HALF_BASE = bits 47:39 = 511
-    const HIGHER_HALF_PML4_IDX: usize = ((KERNEL_HIGHER_HALF_BASE >> 39) & 0x1FF) as usize;
-    let pdpt_higher_phys = alloc.allocate_table()?;
-    let mut pdpt_higher  = unsafe { PageTable::from_phys(pdpt_higher_phys) };
-
-    // Reuse the same PDs as identity (same physical mapping)
-    for i in 0..4usize {
-        // Read the identity PDPT entry to retrieve the PD address
-        let pd_entry = pdpt_identity.read(i);
-        pdpt_higher.write(i, pd_entry); // Same PD, same flags
-    }
-
-    // HIGHER_HALF_PML4_IDX = 511 (computed from 0xFFFF_FFFF_8000_0000)
-    // NOTE: No self-map here — the kernel sets up its own page tables
-    //       after memory init (crate::memory::virt::address_space::KERNEL_AS).
-    pml4.write(HIGHER_HALF_PML4_IDX, pdpt_higher_phys | flags::RW_PRESENT);
+    // The kernel reaches its page tables through its physmap from its very first allocation, and
+    // expects the loader to provide it, as its own GRUB entry point does.
+    pml4.write(PHYSMAP_PML4_IDX, pdpt_identity_phys | flags::RW_PRESENT);
 
     Ok(PageTablesSetup {
         pml4_phys,
@@ -235,7 +217,11 @@ pub fn allocate_page_table_pool(
 
     let pages = UEFI_PAGE_TABLE_POOL_PAGES;
     let addr  = bt
-        .allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
+        .allocate_pages(
+            AllocateType::MaxAddress(super::IDENTITY_MAP_END),
+            MemoryType::LOADER_DATA,
+            pages,
+        )
         .map_err(|_| PageTablesError::AllocationFailed)?;
 
     // Zero-fill for safety

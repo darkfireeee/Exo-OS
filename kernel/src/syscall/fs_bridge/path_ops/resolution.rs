@@ -5,13 +5,13 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ObjectId};
+use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
 use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
 use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
+    find_raw_entry, PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
 };
 use crate::fs::exofs::path::symlink::{is_valid_symlink_target, SYMLINK_MAX_DEPTH};
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
 
 #[inline]
 pub fn validate_path(path: &[u8]) -> Result<(), FsBridgeError> {
@@ -76,52 +76,79 @@ pub fn ensure_root_directory() -> Result<(), FsBridgeError> {
     if BLOB_CACHE.contains(&root_blob) {
         return Ok(());
     }
+    if !blob_load::load_into_cache(&root_blob).map_err(exofs_to_bridge_error)? {
+        let dir_index = PathIndex::new_with_key(ObjectId::default(), directory_mount_key());
+        let bytes = dir_index.serialize().map_err(exofs_to_bridge_error)?;
+        // Another program may have created it meanwhile, and even saved it.
+        let still_missing = || object_store::stored_state(&root_blob).is_none();
+        BLOB_CACHE
+            .insert_if_absent(root_blob, bytes, true, still_missing)
+            .map_err(exofs_to_bridge_error)?;
+    }
+    if !blob_is_directory_by_id(&root_blob) {
+        return Err(FsBridgeError::NotDir);
+    }
+    Ok(())
+}
 
-    if let Some(data) =
-        object_store::load_blob_data_if_available(&root_blob).map_err(exofs_to_bridge_error)?
-    {
-        if !blob_is_directory(&data) {
+/// Serialized list of a directory, from the cache or the disk.
+fn directory_list(blob_id: &BlobId) -> Result<alloc::sync::Arc<[u8]>, FsBridgeError> {
+    // The header first: a path may go through a large file, which cannot be loaded in one
+    // piece, and does not have to be.
+    let header = blob_load::read_at(blob_id, 0, size_of::<PathIndexHeader>())
+        .map_err(exofs_to_bridge_error)?;
+    if !blob_is_directory(&header) {
+        return Err(FsBridgeError::NotDir);
+    }
+    let list = blob_load::content(blob_id)
+        .map_err(exofs_to_bridge_error)?
+        .ok_or(FsBridgeError::NotFound)?;
+    if !blob_is_directory(&list) {
+        return Err(FsBridgeError::NotDir);
+    }
+    Ok(list)
+}
+
+/// Finds one name in a directory.
+fn find_in_directory(
+    directory: &BlobId,
+    name: &PathComponent,
+) -> Result<Option<(BlobId, u8)>, FsBridgeError> {
+    let list = directory_list(directory)?;
+    let found = find_raw_entry(&list, name.as_bytes()).map_err(exofs_to_bridge_error)?;
+    Ok(found.map(|(object, kind)| (object_id_to_blob_id(object), kind)))
+}
+
+/// Blob holding the list of the directory `path` (normalized, without symlinks).
+///
+/// The directories are followed from the root, never guessed from the path: a renamed
+/// directory keeps the blob it was created with.
+pub fn directory_blob(path: &[u8]) -> Result<BlobId, FsBridgeError> {
+    let mut current = blob_id_for_path(b"/")?;
+    for name in normalize_path_buf(path)?.iter() {
+        let (blob_id, kind) = find_in_directory(&current, name)?.ok_or(FsBridgeError::NotFound)?;
+        if kind != PATH_INDEX_KIND_DIR && !blob_is_directory_by_id(&blob_id) {
             return Err(FsBridgeError::NotDir);
         }
-        return BLOB_CACHE
-            .insert(root_blob, data)
-            .map_err(exofs_to_bridge_error);
+        current = blob_id;
     }
-
-    let dir_index = PathIndex::new_with_key(ObjectId::default(), directory_mount_key());
-    let bytes = dir_index.serialize().map_err(exofs_to_bridge_error)?;
-    BLOB_CACHE
-        .insert(root_blob, bytes)
-        .map_err(exofs_to_bridge_error)?;
-    let _ = BLOB_CACHE.mark_dirty(&root_blob);
-    Ok(())
+    Ok(current)
 }
 
 #[inline]
 pub fn load_path_index(path: &[u8]) -> Result<PathIndex, FsBridgeError> {
-    let blob_id = blob_id_for_path(path)?;
-    if let Some(cached) = BLOB_CACHE.get(&blob_id) {
-        if !blob_is_directory(&cached) {
-            return Err(FsBridgeError::NotDir);
-        }
-        return PathIndex::from_bytes(&cached).map_err(exofs_to_bridge_error);
-    }
-    let data = snapshot_blob(&blob_id)?;
-    if !blob_is_directory(&data) {
-        return Err(FsBridgeError::NotDir);
-    }
-    PathIndex::from_bytes(&data).map_err(exofs_to_bridge_error)
+    load_directory(&directory_blob(path)?)
 }
 
-#[inline]
-pub fn store_path_index(path: &[u8], index: &PathIndex) -> Result<(), FsBridgeError> {
-    let blob_id = blob_id_for_path(path)?;
+fn load_directory(directory: &BlobId) -> Result<PathIndex, FsBridgeError> {
+    PathIndex::from_bytes(&directory_list(directory)?).map_err(exofs_to_bridge_error)
+}
+
+fn store_directory(directory: BlobId, index: &PathIndex) -> Result<(), FsBridgeError> {
     let bytes = index.serialize().map_err(exofs_to_bridge_error)?;
     BLOB_CACHE
-        .insert(blob_id, bytes)
-        .map_err(exofs_to_bridge_error)?;
-    let _ = BLOB_CACHE.mark_dirty(&blob_id);
-    Ok(())
+        .insert_dirty(directory, bytes)
+        .map_err(exofs_to_bridge_error)
 }
 
 #[inline]
@@ -142,16 +169,15 @@ pub fn ensure_directory_exists(path: &[u8]) -> Result<(), FsBridgeError> {
     }
 }
 
-/// Allocates a `BlobId` for a newly created regular file/symlink/FIFO.
-/// If the default path-derived `BlobId` is still referenced by open descriptors
-/// (POSIX deferred unlink), derives a collision-free unique `BlobId` so the new
-/// file does not alias the still-open unlinked blob.
+/// Allocates a `BlobId` for a newly created file, directory, symlink or FIFO.
+///
+/// The identifier derived from the path is used unless it is still in use: by the file
+/// that had this path before being renamed, by an open or unsaved file, or by a removed
+/// file whose blocks are not free yet. Then a unique one is derived from the path.
 #[inline]
 pub fn allocate_fresh_file_blob(normalized_path: &[u8]) -> Result<BlobId, FsBridgeError> {
     let base = blob_id_for_path(normalized_path)?;
-    if crate::fs::exofs::syscall::object_fd::OBJECT_TABLE.open_count_for(&base) == 0
-        && !is_deferred_unlink(&base)
-    {
+    if !blob_id_in_use(&base)? {
         return Ok(base);
     }
     loop {
@@ -163,10 +189,7 @@ pub fn allocate_fresh_file_blob(normalized_path: &[u8]) -> Result<BlobId, FsBrid
         key.extend_from_slice(b"\0gen:");
         key.extend_from_slice(&gen.to_le_bytes());
         let candidate = BlobId::from_bytes_blake3(&key);
-        if crate::fs::exofs::syscall::object_fd::OBJECT_TABLE.open_count_for(&candidate) == 0
-            && !is_deferred_unlink(&candidate)
-            && !BLOB_CACHE.contains(&candidate)
-        {
+        if !blob_id_in_use(&candidate)? {
             return Ok(candidate);
         }
     }
@@ -217,6 +240,7 @@ pub fn resolve_dirfd_path(
 
 #[inline]
 pub fn ensure_directory_chain(path: &[u8]) -> Result<(), FsBridgeError> {
+    let _names = blob_names::lock_names();
     let normalized_path = normalized_path_bytes(path)?;
     ensure_root_directory()?;
     if normalized_path == b"/" {
@@ -240,32 +264,58 @@ pub fn ensure_directory_chain(path: &[u8]) -> Result<(), FsBridgeError> {
                     continue;
                 }
 
-                let data = snapshot_blob(&blob_id)?;
-                if !blob_is_directory(&data) {
+                if !blob_is_directory_by_id(&blob_id) {
                     return Err(FsBridgeError::NotDir);
                 }
             }
             Err(FsBridgeError::NotFound) => {
-                let blob_id = blob_id_for_path(&current_path)?;
-                let parent_oid = if parent_path == b"/" {
-                    ObjectId::default()
-                } else {
-                    blob_id_to_object_id(blob_id_for_path(&parent_path)?)
-                };
-
-                let dir_index = PathIndex::new_with_key(parent_oid, directory_mount_key());
-                let bytes = dir_index.serialize().map_err(exofs_to_bridge_error)?;
-                BLOB_CACHE
-                    .insert(blob_id, bytes)
-                    .map_err(exofs_to_bridge_error)?;
-                let _ = BLOB_CACHE.mark_dirty(&blob_id);
-                upsert_parent_entry(&parent_path, &next_comp, blob_id, PATH_INDEX_KIND_DIR)?;
+                let blob_id = allocate_fresh_file_blob(&current_path)?;
+                insert_empty_directory(blob_id, &parent_path)?;
+                name_new_blob(&parent_path, &next_comp, blob_id, PATH_INDEX_KIND_DIR)?;
             }
             Err(err) => return Err(err),
         }
     }
 
     Ok(())
+}
+
+/// Puts the empty list of a new directory in the cache.
+pub fn insert_empty_directory(
+    blob_id: BlobId,
+    parent_path: &[u8],
+) -> Result<(), FsBridgeError> {
+    let parent_oid = if parent_path == b"/" {
+        ObjectId::default()
+    } else {
+        blob_id_to_object_id(directory_blob(parent_path)?)
+    };
+    let index = PathIndex::new_with_key(parent_oid, directory_mount_key());
+    store_directory(blob_id, &index)
+}
+
+/// Changes the list of one directory in a single step.
+pub(super) fn change_directory(
+    path: &[u8],
+    change: impl FnOnce(&mut PathIndex) -> Result<(), ExofsError>,
+) -> Result<(), FsBridgeError> {
+    let directory = directory_blob(path)?;
+    let mut index = load_directory(&directory)?;
+    change(&mut index).map_err(exofs_to_bridge_error)?;
+    store_directory(directory, &index)
+}
+
+/// Gives `leaf` to `child`, replacing the entry of that name if there is one.
+pub(super) fn set_entry(
+    index: &mut PathIndex,
+    leaf: &PathComponent,
+    child: BlobId,
+    kind: u8,
+) -> Result<(), ExofsError> {
+    if index.lookup(leaf).is_some() {
+        index.remove(leaf)?;
+    }
+    index.insert(leaf, blob_id_to_object_id(child), kind)
 }
 
 #[inline]
@@ -275,21 +325,12 @@ pub fn upsert_parent_entry(
     child_blob_id: BlobId,
     kind: u8,
 ) -> Result<(), FsBridgeError> {
-    let mut index = load_path_index(parent_path)?;
-    if index.lookup(leaf).is_some() {
-        index.remove(leaf).map_err(exofs_to_bridge_error)?;
-    }
-    index
-        .insert(leaf, blob_id_to_object_id(child_blob_id), kind)
-        .map_err(exofs_to_bridge_error)?;
-    store_path_index(parent_path, &index)
+    change_directory(parent_path, |index| set_entry(index, leaf, child_blob_id, kind))
 }
 
 #[inline]
 pub fn remove_parent_entry(parent_path: &[u8], leaf: &PathComponent) -> Result<(), FsBridgeError> {
-    let mut index = load_path_index(parent_path)?;
-    index.remove(leaf).map_err(exofs_to_bridge_error)?;
-    store_path_index(parent_path, &index)
+    change_directory(parent_path, |index| index.remove(leaf).map(|_| ()))
 }
 
 #[inline]
@@ -332,17 +373,8 @@ pub fn blob_is_directory(data: &[u8]) -> bool {
 #[inline]
 pub fn blob_is_directory_by_id(blob_id: &BlobId) -> bool {
     let header_len = size_of::<PathIndexHeader>();
-    if let Ok(prefix) = BLOB_CACHE.read_at(blob_id, 0, header_len) {
-        return prefix.len() == header_len && blob_is_directory(&prefix);
-    }
-    if let Ok(Some(data)) = object_store::load_blob_data_if_available(blob_id) {
-        let is_dir = blob_is_directory(&data);
-        if !BLOB_CACHE.contains(blob_id) {
-            let _ = BLOB_CACHE.insert(*blob_id, data);
-        }
-        return is_dir;
-    }
-    false
+    blob_load::read_at(blob_id, 0, header_len)
+        .is_ok_and(|prefix| prefix.len() == header_len && blob_is_directory(&prefix))
 }
 
 #[inline]
@@ -352,9 +384,7 @@ pub fn path_entry(path: &[u8]) -> Result<(BlobId, u8), FsBridgeError> {
         return Ok((blob_id_for_path(path)?, PATH_INDEX_KIND_DIR));
     }
     let (parent_path, leaf) = split_parent_and_leaf(path)?;
-    let index = load_path_index(&parent_path)?;
-    let (object_id, kind) = index.lookup(&leaf).ok_or(FsBridgeError::NotFound)?;
-    Ok((object_id_to_blob_id(object_id), kind))
+    find_in_directory(&directory_blob(&parent_path)?, &leaf)?.ok_or(FsBridgeError::NotFound)
 }
 
 pub fn resolve_path_with_symlinks(
@@ -374,7 +404,10 @@ pub fn resolve_path_with_symlinks(
     } else {
         normalize_path_buf(path)?
     };
+    let root = blob_id_for_path(b"/")?;
     let mut resolved = PathComponentBuf::new();
+    // Directory that `resolved` leads to.
+    let mut directory = root;
     let mut depth = 0usize;
     let mut idx = 0usize;
 
@@ -382,10 +415,7 @@ pub fn resolve_path_with_symlinks(
 
     while idx < pending.len() {
         let comp = pending.as_slice()[idx].clone();
-        let parent_path = path_buf_to_bytes(&resolved)?;
-
-        let index = load_path_index(&parent_path)?;
-        let (object_id, kind) = match index.lookup(&comp) {
+        let (blob_id, kind) = match find_in_directory(&directory, &comp)? {
             Some(entry) => entry,
             None => {
                 let is_last = idx + 1 == pending.len();
@@ -404,7 +434,7 @@ pub fn resolve_path_with_symlinks(
                 return Err(FsBridgeError::Loop);
             }
 
-            let raw_target = snapshot_blob(&object_id_to_blob_id(object_id))?;
+            let raw_target = snapshot_blob(&blob_id)?;
             if !is_valid_symlink_target(&raw_target) {
                 return Err(FsBridgeError::Invalid);
             }
@@ -430,11 +460,13 @@ pub fn resolve_path_with_symlinks(
             next.normalize().map_err(exofs_to_bridge_error)?;
             pending = next;
             resolved = PathComponentBuf::new();
+            directory = root;
             idx = 0;
             continue;
         }
 
         resolved.push(comp).map_err(exofs_to_bridge_error)?;
+        directory = blob_id;
         idx += 1;
     }
 

@@ -29,7 +29,7 @@
 | `core/` | `core` | `address.rs`, `constants.rs`, `layout.rs`, `types.rs` (zero external dependencies) |
 | `physical/` | `physical` | Buddy allocator (`allocator/buddy/`), bitmap/SLAB/SLUB/NUMA-aware allocators, zones (`dma`, `dma32`, `normal`, `high`, `movable`), frames (`descriptor`, `emergency_pool`, `pool`, `reclaim`, `ref_count`), NUMA (`node`, `distance`, `policy`, `migration`), `stats.rs` |
 | `virtual/` | `virt` | `address_space/` (`kernel`, `user`, `mapper`, `tlb`, `fork_impl`), `page_table/` (`builder`, `walker`, `x86_64`, `kpti_split`), `vma/` (`descriptor`, `tree`, `operations`, `cow`), `fault/` (`handler`, `demand_paging`, `cow`, `swap_in`), `mmap/` (`anon_shared`, `ipc_shm`, `mprotect`, `mremap_brk`, `munmap_shootdown`, `helpers`, `tests`) |
-| `heap/` | `heap` | Global allocator (`#[global_allocator]`): `allocator/` (`global`, `hybrid`, `size_classes`), `large/` (`vmalloc`), `thread_local/` (`cache`, `drain`, `magazine`) |
+| `heap/` | `heap` | Global allocator (`#[global_allocator]`): `allocator/` (`global`, `hybrid`, `size_classes`), `large/` (`page`, `vmalloc`), `thread_local/` (`cache`, `drain`, `magazine`) |
 | `dma/` | `dma` | `core/` (`descriptor`, `error`, `mapping`, `types`, `wakeup_iface`), `channels/` (`affinity`, `channel`, `manager`, `priority`), `completion/` (`handler`, `polling`, `wakeup`), `engines/` (`ahci_dma`, `idxd`, `ioat`, `nvme_dma`, `virtio_dma`), `iommu/` (`amd_iommu`, `arm_smmu`, `intel_vtd`, `domain`, `page_table`), `ops/` (`cyclic`, `interleaved`, `memcpy`, `memset`, `scatter_gather`), `stats/` |
 | `swap/` | `swap` | `backend.rs`, `cluster.rs`, `compress.rs`, `policy.rs` (`SwapDevice`, `SwapPte`, `SwapSlot`, `is_critical`, `should_swap`) |
 | `cow/` | `cow` | Lock-free CoW tracker (`tracker.rs`, `breaker.rs`, `COW_TRACKER`) |
@@ -92,7 +92,7 @@ pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u6
 
 1. **Phase 1 — Physical:** `init_phase1_bitmap` (activates `EmergencyPool` first) → `init_phase2_free_region` per free range → `init_phase3_slab_slub` → `cow::init()` → `init_phase4_numa(0xFF)`.
 2. **Phase 2 — Virtual (external):** `arch/` calls `virt::address_space::kernel::KERNEL_AS.init(pml4_phys)` after the boot PML4 is ready, then registers the swap-in provider via `virt::fault::swap_in::register_backend_swap_provider()`.
-3. **Phase 3 — Heap:** `#[global_allocator]` (`KernelAllocator`) is statically linked; delegates small allocations to SLUB and large ones to `vmalloc`.
+3. **Phase 3 — Heap:** `#[global_allocator]` (`KernelAllocator`) is statically linked; delegates allocations up to `2 KiB` to SLUB, up to `4 KiB` to one physical page, and larger ones to `vmalloc` (at most `4096` live blocks, `16 MiB` each).
 4. **Phase 4 — DMA:** `dma::init()`.
 5. **Phase 5 — Protection:** `protection::init()` (NX / SMEP / SMAP / PKU).
 6. **Phase 6 — Integrity:** `integrity::init()` (canary / guard pages / KASAN-lite).

@@ -87,6 +87,8 @@ pub enum FsBridgeError {
     TooManyFds,
     /// Too many references (ETOOMANYREFS).
     TooManyRefs,
+    /// Program that may be running (ETXTBSY).
+    TextBusy,
 }
 
 impl FsBridgeError {
@@ -124,6 +126,7 @@ impl FsBridgeError {
             FsBridgeError::OpNotPermitted => -1, // EPERM
             FsBridgeError::TooManyFds => -24, // EMFILE
             FsBridgeError::TooManyRefs => -109, // ETOOMANYREFS
+            FsBridgeError::TextBusy => -26,   // ETXTBSY
         }
     }
 }
@@ -399,6 +402,16 @@ pub fn is_noexec_mount_path(path: &[u8]) -> bool {
         || path.starts_with(b"/mnt/usb/")
         || path == b"/mnt"
         || path.starts_with(b"/mnt/")
+}
+
+/// Records that the content of a file comes from a running program, not from the system
+/// image: it is no longer trusted as a system program.
+pub fn note_written_file(path: &[u8], blob_id: BlobId) {
+    let mut bits = BLOB_EXEC_WRITTEN_RUNTIME;
+    if is_noexec_mount_path(path) {
+        bits |= BLOB_EXEC_NOEXEC_MOUNT;
+    }
+    update_blob_exec_policy(blob_id, bits, BLOB_EXEC_TRUSTED_SYSTEM);
 }
 
 pub fn is_trusted_system_exec_path(path: &[u8]) -> bool {
@@ -1019,6 +1032,8 @@ pub fn fs_link_with_follow(
         return Err(FsBridgeError::NotReady);
     }
     let _ = pid;
+    // From here to the end, no other program changes a name.
+    let _names = crate::fs::exofs::syscall::blob_names::lock_names();
     let old_normalized = resolve_path_with_symlinks(old_path, follow_last, false)?;
     let new_normalized = resolve_path_with_symlinks(new_path, false, true)?;
     if new_normalized == b"/" {
@@ -1029,15 +1044,15 @@ pub fn fs_link_with_follow(
     }
 
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
-    let src_data = snapshot_blob(&src_blob_id)?;
-    if src_kind == PATH_INDEX_KIND_DIR || blob_is_directory(&src_data) {
+    if src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id) {
         return Err(FsBridgeError::PermDenied);
     }
 
     let (new_parent, new_leaf) = split_parent_and_leaf(&new_normalized)?;
     ensure_directory_exists(&new_parent)?;
+    // Recorded first: from now on, removing one name must look for the other.
+    note_hard_link(src_blob_id);
     upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;
-    let _ = BLOB_CACHE.mark_dirty(&src_blob_id);
     Ok(0)
 }
 

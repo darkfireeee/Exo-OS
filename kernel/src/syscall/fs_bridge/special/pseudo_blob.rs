@@ -9,11 +9,10 @@ use core::sync::atomic::Ordering;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
-use crate::fs::exofs::path::symlink::invalidate_symlink;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::{
-    blob_id_to_object_id, on_socket_blob_closed, remove_blob_edge, remove_epoll_watches_for_blob,
-    remove_memfd_seals, remove_mode, remove_times, take_deferred_unlink, NEXT_PSEUDO_ID,
+    on_socket_blob_closed, remove_blob_edge, remove_epoll_watches_for_blob, remove_memfd_seals,
+    removed_blob_closed, take_deferred_unlink, NEXT_PSEUDO_ID,
     PSEUDO_EPOLL_TAG, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG, PSEUDO_MEMFD_TAG,
     PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG,
 };
@@ -119,12 +118,7 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
         }
         KernelFdKind::ExoFsObject(_) => {
             if let Some(is_symlink) = take_deferred_unlink(&blob_id) {
-                if is_symlink {
-                    invalidate_symlink(&blob_id_to_object_id(blob_id));
-                }
-                BLOB_CACHE.invalidate(&blob_id);
-                remove_mode(&blob_id);
-                remove_times(&blob_id);
+                removed_blob_closed(blob_id, is_symlink);
             }
         }
     }

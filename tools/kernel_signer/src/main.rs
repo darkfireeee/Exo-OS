@@ -8,9 +8,9 @@
 //!   sign <kernel.elf> [--seed P]
 //!       Signs the ELF (EXOSIG01 footer = Ed25519 over SHA-512 of the body). Idempotent
 //!       (strips any existing footer before re-signing).
-//!   verify <kernel.elf> [--seed P]
-//!       Verifies the ELF using the key derived from the seed. Exit code ≠ 0 if not
-//!       `Verified` (useful in CI).
+//!   verify <kernel.elf> [--seed P | --pubkey-rs P]
+//!       Verifies the ELF using the key derived from the seed, or the public key embedded in the
+//!       bootloader (no private key needed). Exit code ≠ 0 if not `Verified` (useful in CI).
 //!
 //! Everything goes through the SHARED `exo-verity` crate → the signer and
 //! verifier (bootloader) use the EXACT same format and logic: no divergence
@@ -51,7 +51,7 @@ fn usage() {
          Usage:\n\
          \x20 kernel-signer keygen [--force] [--seed P] [--pubkey-rs P] [--pubkey-const NAME]\n\
          \x20 kernel-signer sign   <kernel.elf> [--seed P]\n\
-         \x20 kernel-signer verify <kernel.elf> [--seed P]\n"
+         \x20 kernel-signer verify <kernel.elf> [--seed P | --pubkey-rs P]\n"
     );
 }
 
@@ -256,12 +256,15 @@ fn cmd_verify(args: &[String]) -> i32 {
         eprintln!("verify : chemin de l'ELF kernel manquant");
         return 2;
     };
-    let seed_path = opt(args, "--seed").unwrap_or(DEFAULT_SEED_PATH);
-    let seed = match read_seed(seed_path) {
-        Ok(s) => s,
-        Err(c) => return c,
+    let pubkey = match opt(args, "--pubkey-rs") {
+        Some(path) => read_pubkey_rs(path),
+        None => read_seed(opt(args, "--seed").unwrap_or(DEFAULT_SEED_PATH))
+            .map(|seed| public_key_from_seed(&seed)),
     };
-    let pubkey = public_key_from_seed(&seed);
+    let pubkey = match pubkey {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
     let elf = match fs::read(elf_path) {
         Ok(b) => b,
         Err(e) => {
@@ -297,6 +300,30 @@ fn read_seed(path: &str) -> Result<[u8; 32], i32> {
     Ok(seed)
 }
 
+/// Reads back the public key written by `render_pubkey_rs`.
+fn read_pubkey_rs(path: &str) -> Result<[u8; 32], i32> {
+    let source = fs::read_to_string(path).map_err(|e| {
+        eprintln!("clé publique '{path}' illisible : {e}");
+        1
+    })?;
+    parse_pubkey_rs(&source).ok_or_else(|| {
+        eprintln!("clé publique '{path}' : 32 octets attendus");
+        1
+    })
+}
+
+fn parse_pubkey_rs(source: &str) -> Option<[u8; 32]> {
+    let (_, value) = source.split_once("KERNEL_SIGNING_PUBLIC_KEY: [u8; 32] = [")?;
+    let (value, _) = value.split_once(']')?;
+    let bytes: Option<Vec<u8>> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| u8::from_str_radix(item.strip_prefix("0x")?, 16).ok())
+        .collect();
+    bytes?.try_into().ok()
+}
+
 fn strip_existing_footer(elf: &[u8]) -> &[u8] {
     if elf.len() >= SIG_FOOTER_SIZE {
         let start = elf.len() - SIG_FOOTER_SIZE;
@@ -326,4 +353,22 @@ fn restrict_permissions(path: &str) {
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &str) {
     // Non-Unix host: no POSIX chmod. Protection relies on .gitignore.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_key_file_is_read_back() {
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8 * 7);
+        assert_eq!(parse_pubkey_rs(&render_pubkey_rs(&key)), Some(key));
+        assert!(parse_pubkey_rs(include_str!("../../../exo-boot/src/kernel_loader/signing_key.rs")).is_some());
+    }
+
+    #[test]
+    fn incomplete_public_key_is_refused() {
+        assert_eq!(parse_pubkey_rs("KERNEL_SIGNING_PUBLIC_KEY: [u8; 32] = [0x01, 0x02];"), None);
+        assert_eq!(parse_pubkey_rs(""), None);
+    }
 }

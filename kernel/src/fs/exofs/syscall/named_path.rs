@@ -1,0 +1,128 @@
+//! named_path.rs — Paths given to the native calls, looked up like the POSIX ones.
+//!
+//! Both families of calls share one tree of names, held by the directory lists and
+//! handled by `syscall/fs_bridge`. Until that layer is started (early boot, tests of the
+//! object store alone) there is no tree, and a path is only the key of a blob.
+
+use super::object_create::ObjectKind;
+use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
+use crate::syscall::fs_bridge::{self, FsBridgeError};
+use crate::syscall::fast_path::syscall_current_pid;
+use alloc::vec::Vec;
+
+/// True once paths are looked up in the tree.
+pub(super) fn tree_available() -> bool {
+    fs_bridge::is_fs_ready()
+}
+
+fn from_bridge(err: FsBridgeError) -> ExofsError {
+    match err {
+        FsBridgeError::NotFound => ExofsError::ObjectNotFound,
+        FsBridgeError::Exists => ExofsError::ObjectAlreadyExists,
+        FsBridgeError::NotDir => ExofsError::NotADirectory,
+        FsBridgeError::IsDir => ExofsError::WrongObjectKind,
+        FsBridgeError::NotEmpty => ExofsError::DirectoryNotEmpty,
+        FsBridgeError::Loop => ExofsError::TooManySymlinks,
+        FsBridgeError::NoSpace => ExofsError::NoSpace,
+        FsBridgeError::NoMemory => ExofsError::NoMemory,
+        FsBridgeError::PermDenied | FsBridgeError::OpNotPermitted | FsBridgeError::TextBusy => {
+            ExofsError::PermissionDenied
+        }
+        FsBridgeError::Invalid | FsBridgeError::BadPath => ExofsError::InvalidArgument,
+        _ => ExofsError::IoError,
+    }
+}
+
+/// Kind stored in a directory list for an object. The values of `ObjectKind` belong to
+/// the interface of the native calls and are not the ones used on disk.
+pub(super) fn entry_kind(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Directory => fs_bridge::PATH_INDEX_KIND_DIR,
+        ObjectKind::Symlink => fs_bridge::PATH_INDEX_KIND_SYMLINK,
+        ObjectKind::File | ObjectKind::Snapshot => fs_bridge::PATH_INDEX_KIND_FILE,
+    }
+}
+
+/// Blob a path leads to, symbolic links followed. `None` if there is no such name.
+pub(super) fn find(path: &[u8]) -> ExofsResult<Option<BlobId>> {
+    lookup(path, true)
+}
+
+/// Same, but a symbolic link at the end of the path is found itself.
+pub(super) fn find_itself(path: &[u8]) -> ExofsResult<Option<BlobId>> {
+    lookup(path, false)
+}
+
+fn lookup(path: &[u8], follow_last: bool) -> ExofsResult<Option<BlobId>> {
+    let entry = fs_bridge::resolve_path_with_symlinks(path, follow_last, false)
+        .and_then(|path| fs_bridge::path_entry(&path));
+    match entry {
+        Ok((blob_id, _)) => Ok(Some(blob_id)),
+        Err(FsBridgeError::NotFound) => Ok(None),
+        Err(err) => Err(from_bridge(err)),
+    }
+}
+
+/// Identifier a file created under this path would get.
+pub(super) fn fresh_blob(path: &[u8]) -> ExofsResult<BlobId> {
+    fs_bridge::allocate_fresh_file_blob(path).map_err(from_bridge)
+}
+
+/// Refuses changes in the directories of the system to ordinary programs, like the
+/// POSIX calls do.
+pub(super) fn check_may_change(path: &[u8]) -> ExofsResult<()> {
+    let path = fs_bridge::resolve_path_with_symlinks(path, true, true).map_err(from_bridge)?;
+    fs_bridge::check_fs_mutation_access(&path, syscall_current_pid()).map_err(from_bridge)
+}
+
+/// Blob to change when an existing file is opened for writing, see
+/// `fs_bridge::blob_to_change`. The names must be locked.
+pub(super) fn open_for_change(path: &[u8], keep_content: bool) -> ExofsResult<BlobId> {
+    let path = fs_bridge::resolve_path_with_symlinks(path, true, false).map_err(from_bridge)?;
+    let blob_id = fs_bridge::blob_to_change(&path, keep_content, syscall_current_pid())
+        .map_err(from_bridge)?;
+    fs_bridge::note_written_file(&path, blob_id);
+    Ok(blob_id)
+}
+
+/// Creates an object under a new name. The names must be locked, and the name must not
+/// exist. A symbolic link gets its target when it is written.
+pub(super) fn create(path: &[u8], kind: ObjectKind, size: usize) -> ExofsResult<BlobId> {
+    let path = fs_bridge::resolve_path_with_symlinks(path, true, true).map_err(from_bridge)?;
+    let (parent, leaf) = fs_bridge::split_parent_and_leaf(&path).map_err(from_bridge)?;
+    fs_bridge::ensure_directory_exists(&parent).map_err(from_bridge)?;
+    let blob_id = fresh_blob(&path)?;
+    if kind == ObjectKind::Directory {
+        fs_bridge::insert_empty_directory(blob_id, &parent).map_err(from_bridge)?;
+    } else {
+        let mut content: Vec<u8> = Vec::new();
+        content
+            .try_reserve_exact(size)
+            .map_err(|_| ExofsError::NoMemory)?;
+        content.resize(size, 0);
+        BLOB_CACHE.insert_dirty(blob_id, content)?;
+    }
+    fs_bridge::name_new_blob(&parent, &leaf, blob_id, entry_kind(kind)).map_err(from_bridge)?;
+    if kind != ObjectKind::Directory {
+        fs_bridge::note_written_file(&path, blob_id);
+    }
+    Ok(blob_id)
+}
+
+/// Removes a name; the content goes with the last one. Not to be called with the names
+/// locked.
+pub(super) fn remove(path: &[u8], directory: bool) -> ExofsResult<()> {
+    let pid = syscall_current_pid();
+    let result = if directory {
+        fs_bridge::fs_rmdir(path, pid)
+    } else {
+        fs_bridge::fs_unlink(path, pid)
+    };
+    result.map(|_| ()).map_err(from_bridge)
+}
+
+/// True if the content of the blob is a list of names.
+pub(super) fn is_directory(blob_id: &BlobId) -> bool {
+    fs_bridge::blob_is_directory_by_id(blob_id)
+}

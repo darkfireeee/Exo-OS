@@ -6,8 +6,10 @@
 //! OOM-02  : try_reserve before any allocation.
 //! ARITH-02: saturating_*/checked_add for offsets.
 
+use super::blob_load;
+use super::named_path;
 use super::object_fd::OBJECT_TABLE;
-use super::object_store;
+use super::object_store::{self, BlobWrite, PublishOutcome, WriteTickets};
 use super::validation::{
     exofs_err_to_errno, read_user_buf, validate_count, validate_fd, validate_offset,
     CapabilityType, EFAULT,
@@ -77,25 +79,33 @@ pub struct WriteResult {
 // Write logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn ensure_blob_cached(blob_id: BlobId) -> ExofsResult<()> {
-    if BLOB_CACHE.contains(&blob_id) {
-        return Ok(());
-    }
-    if let Some(data) = object_store::load_blob_data_if_available(&blob_id)? {
-        BLOB_CACHE.insert(blob_id, data)?;
-    }
-    Ok(())
-}
-
+/// Saves the current content of one cached blob.
 pub(crate) fn persist_cached_blob_if_disk(blob_id: BlobId) -> ExofsResult<()> {
     if !crate::fs::exofs::storage::virtio_adapter::has_global_disk() {
         return Ok(());
     }
-    let Some(data) = BLOB_CACHE.get(&blob_id) else {
+    // Registered before the content is read, so that a deletion in between is seen.
+    let tickets = WriteTickets::register(&[blob_id])?;
+    let Some(content) = BLOB_CACHE.snapshot(&blob_id)? else {
         return Ok(());
     };
-    if object_store::persist_blob_data_if_disk(blob_id, data.as_ref(), false)? {
-        let _ = BLOB_CACHE.mark_clean(&blob_id);
+    let write = BlobWrite {
+        write_id: tickets.id(0),
+        blob_id,
+        version: content.version(),
+        data: &content,
+    };
+    let outcomes = object_store::save_blobs(&[write], &[], true, false)?;
+    if outcomes.first() == Some(&PublishOutcome::Published) {
+        BLOB_CACHE.mark_clean_if(&blob_id, content.version());
+    }
+    Ok(())
+}
+
+/// The list of names of a directory only changes through the operations on names.
+fn reject_if_directory(blob_id: &BlobId) -> ExofsResult<()> {
+    if named_path::tree_available() && named_path::is_directory(blob_id) {
+        return Err(ExofsError::WrongObjectKind);
     }
     Ok(())
 }
@@ -141,6 +151,7 @@ pub(crate) fn reject_if_immutable(blob_id: BlobId) -> ExofsResult<()> {
 /// the touched pages via `BlobCache::write_at`.
 fn write_blob(blob_id: BlobId, offset: u64, data: &[u8]) -> ExofsResult<WriteResult> {
     reject_if_immutable(blob_id)?;
+    reject_if_directory(&blob_id)?;
 
     let write_end = offset
         .checked_add(data.len() as u64)
@@ -150,7 +161,7 @@ fn write_blob(blob_id: BlobId, offset: u64, data: &[u8]) -> ExofsResult<WriteRes
         return Err(ExofsError::OffsetOverflow);
     }
 
-    ensure_blob_cached(blob_id)?;
+    blob_load::load_into_cache(&blob_id)?;
     let existing_size = BLOB_CACHE.len(&blob_id).unwrap_or(0) as u64;
     let new_size = write_end.max(existing_size);
 
@@ -161,7 +172,8 @@ fn write_blob(blob_id: BlobId, offset: u64, data: &[u8]) -> ExofsResult<WriteRes
 
     let start = offset as usize;
     let dlen = data.len();
-    BLOB_CACHE.write_at(blob_id, start, data)?;
+    blob_load::write_at(blob_id, start, data)?;
+    crate::syscall::fs_bridge::sync_blob_write_to_shared_frames(&blob_id, start, data);
     persist_cached_blob_if_disk(blob_id)?;
 
     Ok(WriteResult {
@@ -499,22 +511,21 @@ mod tests {
 /// OOM-02: try_reserve. ARITH-02: min/saturating_sub.
 pub fn truncate_blob(blob_id: BlobId, new_size: usize) -> ExofsResult<()> {
     reject_if_immutable(blob_id)?;
+    reject_if_directory(&blob_id)?;
 
     if new_size > WRITE_MAX_BYTES {
         return Err(ExofsError::NoSpace);
     }
 
-    ensure_blob_cached(blob_id)?;
+    blob_load::load_into_cache(&blob_id)?;
     let current_size = BLOB_CACHE.len(&blob_id).unwrap_or(0);
 
     if new_size == current_size {
         return Ok(());
     }
 
-    if !BLOB_CACHE.contains(&blob_id) {
-        BLOB_CACHE.insert(blob_id, Vec::new())?;
-    }
-    BLOB_CACHE.resize(blob_id, new_size)?;
+    blob_load::resize(blob_id, new_size)?;
+    crate::syscall::fs_bridge::cut_shared_frames(&blob_id, new_size);
     persist_cached_blob_if_disk(blob_id)?;
 
     Ok(())

@@ -305,6 +305,10 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
             boot_info.rsdp_phys = rsdp;
         }
 
+        crate::security::integrity_check::secure_boot::record_boot_flags(
+            core::ptr::read_volatile((mb2_info + 6304) as *const u64),
+        );
+
         // exo-boot layout synchronized with docs/exo-boot/BOOTINFO.md:
         // 6160..6199 = FramebufferInfo repr(C).
         boot_info.framebuffer_phys_addr = core::ptr::read_volatile((mb2_info + 6160) as *const u64);

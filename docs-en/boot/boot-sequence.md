@@ -27,27 +27,21 @@ Stage 5 : init_server dependency waves → 20 canonical services (exo_shield →
 3. **Initialize GOP framebuffer**: `uefi::protocols::graphics::init_gop()` + `display::init_display_from_gop()`. Falls back to `Framebuffer::absent()` if no GOP is available.
 4. **GPT discovery (non-fatal)**: `disk::gpt::scan_boot_disk()` scans whole physical disks via `EFI_BLOCK_IO_PROTOCOL` using the shared `exo-partition` crate to locate `ESP`, `ExoFS ROOT`, and `ExoFS DATA` by type GUID.
 5. **NVRAM registration (non-fatal)**: `uefi::nvram::register_boot_entry()` writes `Boot0001` (`"ExoOS v0.2.0 — Strata"`, `\EFI\EXOOS\BOOTX64.EFI`) and prepends it to `BootOrder` if missing.
-6. **Collect UEFI memory map**: `memory::map::collect_uefi_memory_map()` captures raw descriptors for `BootInfo`.
+6. *(removed: the memory map is now the one returned by `ExitBootServices`)*
 7. **Load & verify kernel (RULE BOOT-02)**:
    - Loads `cfg.kernel_path` (default `/EFI/exo-os/kernel.elf`) from the ESP.
    - Queries UEFI Secure Boot state (`SecureBoot == 1 && SetupMode == 0`).
    - Runs `kernel_loader::verify::enforce_or_panic()` (`exo-verity` Ed25519 + SHA-512 `verify_strict`). **Tampered images always panic**, even in dev mode.
 8. **Collect entropy (RULE BOOT-05)**: `uefi::protocols::rng::collect_entropy(boot_services, 64)` collects 64 bytes before KASLR.
-9. **Allocate, load & relocate kernel (RULE BOOT-07)**:
-   - Parses ELF64 headers (`ElfKernel::parse`).
-   - If `cfg.kaslr_enabled && elf.is_pie`, attempts `AllocateType::Address(kaslr_phys)` in `[4 MiB, 2 GiB]` (2 MiB-aligned); otherwise falls back to `AllocateType::AnyPages`.
-   - Calls `kernel_loader::load_kernel()` which re-checks `refuse_if_tampered()`, loads `PT_LOAD` segments, patches PIE relocations (`R_X86_64_RELATIVE`, local `R_X86_64_64`), and resolves the `_start_uefi` symbol offset.
-10. **Pre-allocate page table pool**: `memory::paging::allocate_page_table_pool()` allocates 32 contiguous 4 KiB pages (`128 KiB`) of `LOADER_DATA` *before* `ExitBootServices`.
-11. **Build `BootInfo` v2 (RULE BOOT-03)**:
-    - Converts UEFI memory map into `MemoryRegion` entries (max 256).
-    - Finds ACPI RSDP via EFI Configuration Tables (`find_acpi_rsdp_uefi`).
-    - Populates framebuffer info, entropy, kernel layout, `boot_flags`, GPT-discovered ExoFS ROOT/DATA LBAs & sector counts, and records `RDTSC` (`boot_tsc`).
-12. **`ExitBootServices` (RULE BOOT-06 — point of no return)**:
-    - Calls `system_table.exit_boot_services(MemoryType::LOADER_DATA)`.
-    - Calls `uefi::exit::mark_boot_services_exited()` (`BOOT_SERVICES_ACTIVE = false`).
-13. **Build initial page tables**: `memory::paging::setup_kernel_page_tables(page_table_pool)` runs *after* `ExitBootServices` using the pre-allocated pool (maps identity `0–4 GiB` and higher-half `PML4[511]` at `0xFFFF_FFFF_8000_0000` with 2 MiB huge pages).
-14. **TLB flush & fence**: Reloads `CR3` and executes `mfence`.
-15. **Handoff**: `kernel_loader::handoff::handoff_to_kernel()` loads `pml4_phys` into `CR3`, executes `cli`, sets `EAX = 0x4F4F_5845` (`EXOBOOT_MAGIC_U32`), `RBX = &BootInfo`, `EDX = 0`, and jumps to `_start_uefi`.
+9. **Choose the load address and check the image**:
+   - The kernel is linked at a fixed address (1 MiB) and is not PIE, so it runs there or not at all: `uefi::services::claim_fixed_range()` reserves the whole range, or refuses to boot and names what the firmware keeps there. KASLR only applies to a PIE kernel.
+   - `kernel_loader::prepare_kernel()` re-checks `refuse_if_tampered()`, every `PT_LOAD` segment, and the `_start_uefi` symbol. Nothing may fail after `ExitBootServices`.
+10. **Build the page tables**: 32 pages of `LOADER_DATA` below 4 GiB, mapping `0–4 GiB` at address 0 and in the kernel physmap (`PML4[256]`).
+11. **Build `BootInfo` v2 (RULE BOOT-03)**, in pages of its own: framebuffer, ACPI RSDP, entropy, `boot_flags` (`KERNEL_VERIFIED`, `SECURE_BOOT_ACTIVE`…), ExoFS partitions.
+12. **`ExitBootServices` (RULE BOOT-06 — point of no return)**. The memory map it returns goes into `BootInfo`, with the page tables and `BootInfo` itself marked as reserved: the kernel keeps using both.
+13. **Leave the firmware environment**: `leave_firmware_environment()` disables interrupts and installs the loader's own GDT and page tables, so that memory of the former boot services can be overwritten.
+14. **Load the kernel** at its link address.
+15. **Handoff**: `handoff_to_kernel()` sets `EAX = 0x4F4F_5845` (`EXOBOOT_MAGIC_U32`), `RBX = &BootInfo`, and jumps to `_start_uefi`.
 
 ### 1.2 Legacy BIOS Path (`exo-boot/src/main.rs::exoboot_main_bios`)
 
@@ -55,7 +49,9 @@ Stage 5 : init_server dependency waves → 20 canonical services (exo_shield →
 2. `bios/stage2.asm` enables A20, switches real → protected → long mode, loads the kernel into shadow memory at `0x0020_0000` (2 MiB, max 64 MiB), collects E820 entries, and calls `exoboot_main_bios(e820_buffer_addr, e820_entry_count)`.
 3. Verifies kernel signature via `enforce_or_panic(kernel_data, cfg.secure_boot_required, false)` (fallback locates the 256-byte footer right after the ELF64 image end).
 4. Collects CPU entropy (`bios::collect_entropy_bios()`), loads kernel at `0x100_000`, builds page tables in the fixed 32 KiB pool at `0x0007_0000`, scans BIOS ACPI RSDP (`0xE0000–0xFFFFF`), and validates the GPT/MBR layout via `exo-partition`.
-5. Calls `handoff_to_kernel()` with the same register contract (`EAX`, `RBX`, `EDX`, `jmp _start_uefi`).
+5. Calls `handoff_to_kernel()` with the same register contract.
+
+> **Does not boot the current kernel:** the file loaded at 2 MiB lies inside the load range of the kernel (from 1 MiB to about 95 MiB). `prepare_kernel()` refuses instead of overwriting it.
 
 ---
 

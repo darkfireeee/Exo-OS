@@ -8,7 +8,7 @@ use super::validation::{
     copy_kernel_bytes_to_struct, exofs_err_to_errno, kernel_struct_to_bytes, read_user_path_heap,
     write_user_struct, CapabilityType, EFAULT, EINVAL,
 };
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
@@ -82,13 +82,13 @@ impl Default for ObjectStat {
 }
 
 impl ObjectStat {
-    /// Builds a stat from a BlobId + cache data.
-    fn from_blob(blob_id: BlobId, data: &[u8], epoch_id: u64, kind: u8) -> Self {
+    /// Builds a stat from a BlobId and the length of its content.
+    fn from_blob(blob_id: BlobId, len: usize, epoch_id: u64, kind: u8) -> Self {
         let bid = blob_id.as_bytes();
         let obj_id = object_id_from_blob_id(&blob_id);
 
         let mut s = ObjectStat {
-            size: data.len() as u64,
+            size: len as u64,
             epoch_id,
             link_count: 1,
             access_flags: 0,
@@ -109,14 +109,8 @@ impl ObjectStat {
     }
 
     /// Fills the content_hash field with the Blake3 hash of the content.
-    fn fill_hash(&mut self, data: &[u8]) {
-        let h = BlobId::from_bytes_blake3(data);
-        let hb = h.as_bytes();
-        let mut i = 0usize;
-        while i < 32 {
-            self.content_hash[i] = hb[i];
-            i = i.wrapping_add(1);
-        }
+    fn fill_hash(&mut self, data: &BlobSnapshot) {
+        self.content_hash = data.content_hash().0;
     }
 }
 
@@ -125,17 +119,8 @@ impl ObjectStat {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn stat_blob(blob_id: BlobId, flags: u32) -> ExofsResult<ObjectStat> {
-    let data = match BLOB_CACHE.get(&blob_id) {
-        Some(data) => data,
-        None => match object_store::load_blob_data_if_available(&blob_id)? {
-            Some(data) => {
-                BLOB_CACHE.insert(blob_id, data)?;
-                BLOB_CACHE.get(&blob_id).ok_or(ExofsError::BlobNotFound)?
-            }
-            None => return Err(ExofsError::BlobNotFound),
-        },
-    };
-    let mut s = ObjectStat::from_blob(blob_id, &data, 0, 0);
+    let data = super::blob_load::freeze(&blob_id)?.ok_or(ExofsError::BlobNotFound)?;
+    let mut s = ObjectStat::from_blob(blob_id, data.len(), 0, 0);
     if flags & stat_flags::INCLUDE_HASH != 0 {
         s.fill_hash(&data);
     }
@@ -149,8 +134,8 @@ fn stat_blob(blob_id: BlobId, flags: u32) -> ExofsResult<ObjectStat> {
 fn stat_by_fd(fd: u32, flags: u32) -> ExofsResult<ObjectStat> {
     let entry = OBJECT_TABLE.get(fd)?;
     let blob_id = entry.blob_id;
-    let data = BLOB_CACHE.get(&blob_id).ok_or(ExofsError::BlobNotFound)?;
-    let mut s = ObjectStat::from_blob(blob_id, &data, entry.epoch_id, 0);
+    let data = super::blob_load::freeze(&blob_id)?.ok_or(ExofsError::BlobNotFound)?;
+    let mut s = ObjectStat::from_blob(blob_id, data.len(), entry.epoch_id, 0);
     s.access_flags = entry.flags;
     s.owner_uid = entry.owner_uid;
     if flags & stat_flags::INCLUDE_HASH != 0 {
@@ -432,7 +417,7 @@ mod tests {
     fn test_stat_blob_from_constructor() {
         let id = BlobId::from_bytes_blake3(b"/stat/ctor");
         let data = b"test data bytes here";
-        let s = ObjectStat::from_blob(id, data, 42, 1);
+        let s = ObjectStat::from_blob(id, data.len(), 42, 1);
         assert_eq!(s.size, 20);
         assert_eq!(s.epoch_id, 42);
         assert_eq!(s.kind, 1);

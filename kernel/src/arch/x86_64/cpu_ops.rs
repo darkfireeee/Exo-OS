@@ -32,6 +32,20 @@ pub fn cpu_pause() {
     core::hint::spin_loop();
 }
 
+/// Lets the pending interrupts in, then turns interrupts off again.
+///
+/// # SAFETY
+/// Same as `enable_interrupts`; and the caller must hold no lock taken by an interrupt
+/// handler.
+#[inline(always)]
+pub unsafe fn interrupt_window() {
+    // SAFETY: delegated to caller. `sti` takes effect after the next instruction: without
+    // the `nop`, `cli` would close the window before anything gets in.
+    unsafe {
+        core::arch::asm!("sti", "nop", "cli", options(nostack));
+    }
+}
+
 /// Executes a single `hlt` instruction (waits for next interrupt).
 ///
 /// # Safety

@@ -36,12 +36,19 @@ impl VmaFlags {
     pub const WIPEONFORK: VmaFlags = VmaFlags(1 << 15); // Clear on fork
     pub const DONTCOPY: VmaFlags = VmaFlags(1 << 16); // Not copied on fork (SignalTcb)
     pub const EXEC_VERIFIED: VmaFlags = VmaFlags(1 << 17); // Verified code backing allowed to execute (S2)
+    /// Shared mapping that the process may make writable by itself with `mprotect`.
+    pub const MAY_WRITE: VmaFlags = VmaFlags(1 << 18);
+    /// Shared mapping of an object opened, granted or sealed read-only: never writable.
+    pub const NEVER_WRITE: VmaFlags = VmaFlags(1 << 19);
 
     pub const fn contains(self, other: VmaFlags) -> bool {
         (self.0 & other.0) == other.0
     }
     pub const fn bits(self) -> u32 {
         self.0
+    }
+    pub const fn without(self, other: VmaFlags) -> VmaFlags {
+        VmaFlags(self.0 & !other.0)
     }
     /// Constructs VmaFlags from a raw value.
     pub const fn from_bits(v: u32) -> Self {
@@ -86,6 +93,23 @@ pub enum VmaBacking {
     Direct = 3,
     /// Shared memory segment (IPC shared memory).
     Shared = 4,
+}
+
+/// Who asks for a change of permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectBy {
+    /// The process, on its own memory.
+    Process,
+    /// A server allowed to manage the memory of other processes.
+    MemoryServer,
+}
+
+/// Why a change of permissions failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectError {
+    NotMapped,
+    TooManyVmas,
+    Denied,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -197,6 +221,50 @@ impl VmaDescriptor {
     #[inline]
     pub fn record_cow_break(&self) {
         self.cow_breaks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// True if a write here is seen by other address spaces. The pages of a program
+    /// (`File`) are not: each process loads its own.
+    pub fn is_shared(&self) -> bool {
+        self.flags.contains(VmaFlags::SHARED)
+            || !matches!(self.backing, VmaBacking::Anonymous | VmaBacking::File)
+    }
+
+    /// True if `mprotect` may give this VMA the permissions `perm`.
+    pub fn may_get(&self, perm: VmaFlags, by: ProtectBy) -> bool {
+        // S2: only code that was verified, and not writable since, is executable.
+        let exec = !perm.contains(VmaFlags::EXEC)
+            || (self.flags | perm).contains(VmaFlags::EXEC_VERIFIED);
+        // Device and DMA memory is only ever mapped writable, for its driver.
+        let object =
+            self.flags.contains(VmaFlags::SHARED) || self.backing == VmaBacking::Shared;
+        let write = !perm.contains(VmaFlags::WRITE)
+            || !object
+            || match by {
+                ProtectBy::Process => self.flags.contains(VmaFlags::MAY_WRITE),
+                ProtectBy::MemoryServer => !self.flags.contains(VmaFlags::NEVER_WRITE),
+            };
+        exec && write
+    }
+
+    /// Flags of this VMA once it has the permissions `perm`.
+    pub fn flags_with(&self, perm: VmaFlags, by: ProtectBy) -> VmaFlags {
+        let all = VmaFlags::READ | VmaFlags::WRITE | VmaFlags::EXEC;
+        let flags = self.flags.without(all) | perm;
+        let writable = perm.contains(VmaFlags::WRITE);
+        let flags = if writable {
+            flags.without(VmaFlags::EXEC_VERIFIED)
+        } else {
+            // The fault handler takes COW as a permission to write.
+            flags.without(VmaFlags::COW)
+        };
+        // The memory server decides for the regions it manages: a process cannot take back
+        // the right to write that it removed.
+        match by {
+            ProtectBy::MemoryServer if self.is_shared() && writable => flags | VmaFlags::MAY_WRITE,
+            ProtectBy::MemoryServer if self.is_shared() => flags.without(VmaFlags::MAY_WRITE),
+            _ => flags,
+        }
     }
 
     /// Checks whether this VMA can be merged with `other` (adjacency + identical flags).

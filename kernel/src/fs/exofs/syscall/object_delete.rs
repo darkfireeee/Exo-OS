@@ -2,6 +2,7 @@
 //!
 //! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
+use super::named_path;
 use super::object_fd::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::object_store;
 use super::validation::{
@@ -117,8 +118,40 @@ fn delete_object_by_path(
     flags: u32,
 ) -> ExofsResult<DeleteResult> {
     super::object_create::validate_create_path(path_bytes, path_len)?;
+    if named_path::tree_available() {
+        return delete_name(&path_bytes[..path_len], flags);
+    }
     let blob_id = BlobId::from_bytes_blake3(&path_bytes[..path_len]);
     delete_blob(blob_id, flags)
+}
+
+/// Removes a name from the tree. The content is freed with the last name, by the next
+/// save.
+fn delete_name(path: &[u8], flags: u32) -> ExofsResult<DeleteResult> {
+    validate_delete_flags(flags)?;
+    let Some(blob_id) = named_path::find_itself(path)? else {
+        if flags & delete_flags::IDEMPOTENT != 0 {
+            return Ok(DeleteResult {
+                blob_id: [0; 32],
+                bytes_freed: 0,
+                tombstoned: 0,
+                _pad: 0,
+            });
+        }
+        return Err(ExofsError::BlobNotFound);
+    };
+    super::object_write::reject_if_immutable(blob_id)?;
+    if flags & delete_flags::FORCE == 0 && OBJECT_TABLE.open_count_for(&blob_id) > 0 {
+        return Err(ExofsError::PermissionDenied);
+    }
+    let bytes_freed = blob_size(&blob_id)?;
+    named_path::remove(path, named_path::is_directory(&blob_id))?;
+    Ok(DeleteResult {
+        blob_id: blob_id.0,
+        bytes_freed,
+        tombstoned: 1,
+        _pad: 0,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

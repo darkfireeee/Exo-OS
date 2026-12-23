@@ -5,14 +5,13 @@
 //! RECUR-01: while, no for.
 //! OOM-02  : try_reserve before push.
 
+use super::named_path;
+use super::object_create::ObjectKind;
 use super::object_fd::{open_flags, OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::object_store;
 use super::validation::{exofs_err_to_errno, read_user_path_heap, validate_open_flags, EFAULT};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use crate::fs::exofs::path::path_component::validate_component;
-use crate::fs::exofs::path::path_index::PathIndex;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -62,6 +61,7 @@ impl OpenArgs {
 ///
 /// Returns the fd (u32) or an ExofsError.
 pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -> ExofsResult<u32> {
+    let _names = super::blob_names::lock_names();
     let _lifecycle = OBJECT_LIFECYCLE_LOCK.lock();
     // Validate flags.
     if args.flags & !0x07FF != 0 {
@@ -69,16 +69,31 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
     }
     validate_flags_combination(args.flags)?;
 
-    let resolve_flags = if args.flags & open_flags::O_CREAT != 0 {
-        super::path_resolve::resolve_flags::CREATE_IF_ABSENT
+    let path = &path_bytes[..path_len];
+    let blob_id;
+    if named_path::tree_available() {
+        let create = args.flags & open_flags::O_CREAT != 0;
+        if create || open_flags::can_write(args.flags) {
+            named_path::check_may_change(path)?;
+        }
+        blob_id = match named_path::find(path)? {
+            Some(found) if named_path::is_directory(&found) => {
+                if open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0 {
+                    return Err(ExofsError::WrongObjectKind);
+                }
+                found
+            }
+            Some(_) if open_flags::can_write(args.flags) => {
+                named_path::open_for_change(path, args.flags & open_flags::O_TRUNC == 0)?
+            }
+            Some(found) => found,
+            None if create => named_path::create(path, ObjectKind::File, 0)?,
+            None => return Err(ExofsError::ObjectNotFound),
+        };
     } else {
-        0
-    };
-    let resolved =
-        super::path_resolve::resolve_path_to_blob(&path_bytes[..path_len], resolve_flags)?;
-    let blob_id = crate::fs::exofs::core::types::BlobId(resolved.blob_id);
-
-    ensure_parent_directory_index(path_bytes, path_len, blob_id)?;
+        blob_id = super::path_resolve::blob_from_path_alone(path)?;
+        super::object_create::list_in_parent(path, ObjectKind::File, blob_id)?;
+    }
 
     let persisted_size = if args.size_hint != 0 {
         args.size_hint
@@ -106,62 +121,6 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
     }
 
     Ok(fd)
-}
-
-fn object_id_from_blob(blob_id: &BlobId) -> crate::fs::exofs::core::ObjectId {
-    object_id_from_blob_id(blob_id)
-}
-
-fn ensure_parent_directory_index(
-    path_bytes: &[u8],
-    path_len: usize,
-    blob_id: BlobId,
-) -> ExofsResult<()> {
-    if path_len == 0 {
-        return Ok(());
-    }
-
-    let path = &path_bytes[..path_len];
-    let mut slash = None;
-    let mut i = path.len();
-    while i > 0 {
-        i -= 1;
-        if path[i] == b'/' {
-            slash = Some(i);
-            break;
-        }
-    }
-
-    let slash = match slash {
-        Some(s) if s > 0 => s,
-        _ => return Ok(()),
-    };
-
-    let parent_path = &path[..slash];
-    let name = &path[slash + 1..path_len];
-    if name.is_empty() {
-        return Ok(());
-    }
-
-    let parent_blob = BlobId::from_bytes_blake3(parent_path);
-    let parent_oid = object_id_from_blob(&parent_blob);
-
-    let mut index =
-        if let Some(bytes) = crate::fs::exofs::cache::blob_cache::BLOB_CACHE.get(&parent_blob) {
-            PathIndex::from_bytes(&bytes).unwrap_or_else(|_| PathIndex::new(parent_oid))
-        } else {
-            PathIndex::new(parent_oid)
-        };
-
-    let comp = validate_component(name).map_err(|_| ExofsError::InvalidPathComponent)?;
-    let child_oid = object_id_from_blob(&blob_id);
-    let _ = index.insert(&comp, child_oid, 0);
-    let bytes = index.serialize()?;
-    crate::fs::exofs::cache::blob_cache::BLOB_CACHE.insert(parent_blob, bytes)?;
-    crate::fs::exofs::cache::blob_cache::BLOB_CACHE
-        .mark_dirty(&parent_blob)
-        .ok();
-    Ok(())
 }
 
 /// Reads OpenArgs from userspace (or returns default values if

@@ -32,8 +32,8 @@ use crate::fs::exofs::recovery::boot_recovery::{boot_recovery_sequence, BlockDev
 use crate::fs::exofs::storage::superblock::ExoSuperblockDisk;
 use crate::fs::exofs::storage::{layout, superblock_backup, virtio_adapter};
 use crate::fs::exofs::syscall::epoch_commit::{
-    self, commit_current_epoch, current_epoch, do_shutdown_commit, epoch_flags,
-    reset_epoch_counter, EpochCommitArgs,
+    self, commit_current_epoch, current_epoch, do_commit, epoch_flags, reset_epoch_counter,
+    EpochCommitArgs,
 };
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::fs::exofs::syscall::object_store::{self, OBJECT_STORE};
@@ -462,47 +462,18 @@ fn epoch_cleanup_old_blobs_at_boot() {
     let _dev = setup_disk(BLOCKS_4_MIB);
     object_store::load_catalog_from_global_disk().expect("load blank catalog");
 
-    let heap_end_4_mib = layout::heap_end_lba(DISK_SIZE_4_MIB, BLOCK_SIZE as u64)
-        .expect("4 MiB disk has valid heap_end_lba");
-
     // Populate catalog with legacy blobs for epochs 1..=20.
     for ep in 1u64..=20 {
-        let jid = epoch_commit::journal_blob_id(ep);
-        let jw = OBJECT_STORE
-            .begin_active_write(jid)
-            .expect("begin legacy journal write");
-        let jkind = OBJECT_STORE
-            .allocate_for_write(jw, jid, 512, BLOCK_SIZE, heap_end_4_mib, false)
-            .expect("allocate legacy journal blob")
-            .expect("legacy journal write not cancelled");
-        assert_eq!(
-            OBJECT_STORE
-                .publish_allocation(jw, jid, jkind, heap_end_4_mib)
-                .expect("publish legacy journal blob"),
-            object_store::PublishOutcome::Published
-        );
-
-        let rid = epoch_commit::epoch_root_blob_id(ep);
-        let rw = OBJECT_STORE
-            .begin_active_write(rid)
-            .expect("begin legacy root write");
-        let rkind = OBJECT_STORE
-            .allocate_for_write(
-                rw,
-                rid,
-                EPOCH_ROOT_PAGE_SIZE as u64,
-                BLOCK_SIZE,
-                heap_end_4_mib,
-                false,
-            )
-            .expect("allocate legacy root blob")
-            .expect("legacy root write not cancelled");
-        assert_eq!(
-            OBJECT_STORE
-                .publish_allocation(rw, rid, rkind, heap_end_4_mib)
-                .expect("publish legacy root blob"),
-            object_store::PublishOutcome::Published
-        );
+        for (id, size) in [
+            (epoch_commit::journal_blob_id(ep), 512),
+            (epoch_commit::epoch_root_blob_id(ep), EPOCH_ROOT_PAGE_SIZE),
+        ] {
+            let content = alloc::vec![0u8; size];
+            assert!(
+                object_store::persist_blob_data_if_disk_options(id, &content, false, false)
+                    .expect("save legacy epoch blob")
+            );
+        }
     }
     object_store::persist_catalog_to_global_disk().expect("persist legacy catalog");
 
@@ -585,7 +556,7 @@ fn epoch_restore_force_same_epoch() {
         checksum: 0,
         hints: 0,
     };
-    let force_res = do_shutdown_commit(&force_args).expect("FORCE commit failed");
+    let force_res = do_commit(&force_args).expect("FORCE commit failed");
     assert_eq!(force_res.new_epoch, 3);
     let slot_c = layout::epoch_slot_c(DISK_SIZE_4_MIB).expect("slot C offset");
     assert_eq!(
@@ -654,7 +625,7 @@ fn epoch_force_rewrite_same_epoch_keeps_blobs() {
         checksum: 0,
         hints: 0,
     };
-    let res = do_shutdown_commit(&force_args).expect("FORCE commit epoch_id=1 failed");
+    let res = do_commit(&force_args).expect("FORCE commit epoch_id=1 failed");
     assert_eq!(res.new_epoch, 2);
 
     // Blobs for epoch 1 must still be present and slot A's root page must verify.

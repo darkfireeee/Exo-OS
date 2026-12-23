@@ -20,7 +20,7 @@ use super::{
 pub struct ProductionSecurityStatus {
     /// Feature `strict_exec_signatures` → exec rejects unsigned binaries.
     pub strict_exec_signatures: bool,
-    /// Secure Boot enforcement active → mandatory chain of trust.
+    /// The firmware checked exo-boot, and exo-boot checked this kernel.
     pub secure_boot_enforced: bool,
     /// Embedded Kernel-A reference hashes (≠ dev ZERO_HASH).
     pub reference_hashes_embedded: bool,
@@ -37,7 +37,7 @@ impl ProductionSecurityStatus {
 pub fn production_security_status() -> ProductionSecurityStatus {
     ProductionSecurityStatus {
         strict_exec_signatures: cfg!(feature = "strict_exec_signatures"),
-        secure_boot_enforced: integrity_check::secure_boot::enforcement_enabled(),
+        secure_boot_enforced: integrity_check::is_chain_verified(),
         reference_hashes_embedded: !crate::exophoenix::forge::kernel_a_hash_is_zero(),
     }
 }
@@ -47,6 +47,8 @@ pub fn production_security_status() -> ProductionSecurityStatus {
 pub fn warn_if_not_production_hardened() {
     let st = production_security_status();
     if st.is_hardened() {
+        #[cfg(target_os = "none")]
+        crate::arch::x86_64::terminal::debug_write(b"[SECURITE] chaine de demarrage verifiee\n");
         return;
     }
     #[cfg(target_os = "none")]
@@ -57,7 +59,9 @@ pub fn warn_if_not_production_hardened() {
             debug_write(b"  - strict_exec_signatures DESACTIVE (binaires non signes acceptes)\n");
         }
         if !st.secure_boot_enforced {
-            debug_write(b"  - Secure Boot enforcement DESACTIVE\n");
+            debug_write(b"  - ");
+            debug_write(integrity_check::secure_boot::boot_chain_status().as_bytes());
+            debug_write(b"\n");
         }
         if !st.reference_hashes_embedded {
             debug_write(b"  - hashes Kernel-A non embarques (ZERO_HASH dev)\n");
@@ -190,6 +194,12 @@ mod tests {
             st.strict_exec_signatures,
             cfg!(feature = "strict_exec_signatures")
         );
+    }
+
+    #[test]
+    fn secure_boot_is_not_claimed_without_a_verified_chain() {
+        // Nothing was checked by a bootloader here, exactly as when GRUB starts the kernel.
+        assert!(!production_security_status().secure_boot_enforced);
     }
 
     #[test]

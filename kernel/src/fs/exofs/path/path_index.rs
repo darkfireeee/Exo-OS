@@ -573,6 +573,50 @@ impl PathIndex {
     }
 }
 
+// ── Raw access ────────────────────────────────────────────────────────────────
+
+/// True if `prefix` (at least the first 6 bytes of a blob) starts a directory list.
+pub fn is_directory_list(prefix: &[u8]) -> bool {
+    prefix.len() >= 6
+        && prefix[..4] == PATH_INDEX_MAGIC.to_le_bytes()
+        && prefix[4..6] == PATH_INDEX_VERSION.to_le_bytes()
+}
+
+/// Finds one name in a serialized directory list, without building the index.
+pub fn find_raw_entry(data: &[u8], name: &[u8]) -> ExofsResult<Option<(ObjectId, u8)>> {
+    let mut found = None;
+    for_each_raw_name(data, |entry_name, object, kind| {
+        if entry_name == name {
+            found = Some((object, kind));
+        }
+    })?;
+    Ok(found)
+}
+
+/// Calls `f(object id, kind)` for each entry of a serialized directory list, without
+/// building the index.
+pub fn for_each_raw_entry(data: &[u8], mut f: impl FnMut(ObjectId, u8)) -> ExofsResult<()> {
+    for_each_raw_name(data, |_, object, kind| f(object, kind))
+}
+
+/// Same validity rules as `PathIndex::from_bytes`.
+fn for_each_raw_name(data: &[u8], mut f: impl FnMut(&[u8], ObjectId, u8)) -> ExofsResult<()> {
+    let header = read_header(data)?;
+    header.validate()?;
+    let mut offset = size_of::<PathIndexHeader>();
+    let entry_count = header.entry_count;
+    for _ in 0..entry_count {
+        let entry = read_entry(data.get(offset..).ok_or(ExofsError::CorruptedStructure)?)?;
+        let name = offset + size_of::<PathIndexEntry>();
+        offset = offset
+            .checked_add(entry.on_disk_size())
+            .filter(|&end| end <= data.len())
+            .ok_or(ExofsError::CorruptedStructure)?;
+        f(&data[name..offset], ObjectId(entry.object_id), entry.kind);
+    }
+    Ok(())
+}
+
 // ── Serialization helpers (without unsafe) ────────────────────────────────────
 
 fn read_header(data: &[u8]) -> ExofsResult<PathIndexHeader> {

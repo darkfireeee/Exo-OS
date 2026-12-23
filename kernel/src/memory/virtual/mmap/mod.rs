@@ -25,7 +25,8 @@ pub use anon_shared::{
 pub use helpers::{register_current_as_getter, CurrentAsGetterFn, MmapError, MremapZeroCopy};
 use helpers::{
     free_removed_vma, get_current_user_as, prot_to_page_flags, prot_to_vma_flags,
-    record_exec_mapping_denied, rollback_anon_pages, rollback_shm_into_process, validate_prot,
+    record_exec_mapping_denied, rollback_anon_pages, rollback_shm_into_process, shared_vma_flags,
+    validate_prot,
     PtAllocOnly, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 #[allow(unused_imports)]

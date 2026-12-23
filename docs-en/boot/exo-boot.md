@@ -80,8 +80,8 @@ On UEFI, `exo-boot` reads `\EFI\exo-os\exo-boot.cfg` via `EFI_FILE_PROTOCOL` (FA
 | Key (aliases) | Default (UEFI) | Default (BIOS) | Description |
 |---------------|----------------|----------------|-------------|
 | `kernel_path` (`kernel`) | `/EFI/exo-os/kernel.elf` | `kernel.elf` | Kernel ELF64 path (max 256 bytes) |
-| `kaslr` (`kaslr_enabled`) | `true` | `true` | Enable KASLR for PIE kernels |
-| `secure_boot_required` (`secure_boot`) | `false` | `false` | Reject unsigned kernels even if UEFI Secure Boot is not enforcing |
+| `kaslr` (`kaslr_enabled`) | `true` | `true` | Enable KASLR for PIE kernels (the current kernel is not PIE) |
+| `secure_boot_required` (`secure_boot`) | `true` | `true` | Reject unsigned kernels. `false` has no effect while UEFI Secure Boot is enforcing |
 | `boot_delay` (`boot_delay_secs`) | `0` | `0` | Pre-load delay in seconds (`0..=60`) |
 | `splash_delay` (`splash_delay_ms`) | `1500` | `1500` | Splash display duration in milliseconds |
 | `width` (`preferred_width`) | `0` | `0` | Preferred GOP width (`0` = auto) |
@@ -107,7 +107,7 @@ Defined in `exo-boot/src/kernel_loader/handoff.rs` as `#[repr(C, align(4096))]`.
 | `MAX_MEMORY_REGIONS` | `256` | Maximum entries in `memory_regions` |
 | `PAGE_SIZE` | `4096` | Standard 4 KiB page size |
 | `HUGE_PAGE_SIZE` | `2_097_152` (`0x20_0000`) | 2 MiB large page size |
-| `KERNEL_HIGHER_HALF_BASE` | `0xFFFF_FFFF_8000_0000` | Kernel higher-half base (`PML4[511]`) |
+| `KERNEL_HIGHER_HALF_BASE` | `0xFFFF_FFFF_8000_0000` | Base used to relocate a PIE kernel |
 
 ### Struct Layout
 
@@ -216,13 +216,11 @@ Implemented in `exo-boot/src/memory/paging.rs` and `exo-boot/src/memory/map.rs`.
 
 - **UEFI pool**: `allocate_page_table_pool()` allocates `32` contiguous 4 KiB pages (`128 KiB`) of `MemoryType::LOADER_DATA` **before** `ExitBootServices`.
 - **BIOS pool**: Fixed `0x0007_0000`–`0x0007_8000` (`32 KiB`, 8 pages) reserved by `stage2.asm`.
-- **Table construction**: On UEFI, `setup_kernel_page_tables()` runs **after** `ExitBootServices` using the pre-allocated pool (no Boot Services calls).
-- **Initial mappings** (2 MiB huge pages, `PRESENT | WRITABLE | HUGE | GLOBAL`):
+- **Table construction**: `setup_kernel_page_tables()` fills the pool before `ExitBootServices`. The kernel keeps these tables: they are reserved in the memory map.
+- **Initial mappings** (2 MiB huge pages, `PRESENT | WRITABLE | HUGE`):
   - **Identity map**: `PML4[0]` → PDPT → 4 PDs covering `0x0000_0000`–`0xFFFF_FFFF` (`0–4 GiB`).
-  - **Higher-half map**: `PML4[511]` → PDPT reusing the same 4 PDs at `0xFFFF_FFFF_8000_0000` (+4 GiB).
+  - **Physmap**: `PML4[256]` → the same PDPT at `0xFFFF_8000_0000_0000` (`PHYS_MAP_BASE`), which the kernel uses from its first allocation.
 - No recursive self-map is installed; the kernel installs its own address space (`KERNEL_AS`) during memory initialization.
-
-> **Doc vs. Code Note**: `docs/archive/exo-boot/BOOT_SEQUENCE.md` showed page tables being built *before* `ExitBootServices`. In `exo-boot/src/main.rs`, only the pool is allocated before `ExitBootServices` (Step 8); the tables are built immediately *after* `ExitBootServices` (Step 10b).
 
 ---
 
@@ -265,14 +263,15 @@ On BIOS, `bios::disk::scan_partition_table_bios()` parses the partition table sc
 | `NoVerifierKey` | `true` / `false` | `Refuse` / `ProceedWithWarning` |
 | `Unsigned` | `true` / `false` | `Refuse` / `ProceedWithWarning` |
 
-- **Defense in depth**: `kernel_loader::load_kernel()` calls `verify::refuse_if_tampered()` again right before parsing and loading ELF segments.
+- **Defense in depth**: `kernel_loader::prepare_kernel()` calls `verify::refuse_if_tampered()` again right before parsing and loading ELF segments.
 - **BIOS buffer handling**: Because BIOS reads into a fixed 64 MiB shadow window at `0x0020_0000`, `verify_kernel()` falls back to locating the 256-byte `exo-verity` footer immediately after the ELF64 header/segment/section end.
 
 ### KASLR & PIE Relocations (`exo-boot/src/kernel_loader/relocations.rs`)
 
 - **Entropy**: 64 bytes collected before KASLR via `EFI_RNG_PROTOCOL` (UEFI) or CPU entropy helpers (BIOS).
 - **Range**: `compute_kaslr_base()` mixes the 64 bytes into a `u64` and selects a 2 MiB-aligned physical address in `[4 MiB, 2 GiB]` (`510`–`1022` range comment in code; exact span `(2 GiB - 4 MiB) / 2 MiB = 1022` slots).
-- **Fallback**: If KASLR is disabled, the kernel is non-PIE, or the address allocation fails, UEFI falls back to `AllocateType::AnyPages` and `load_kernel()` uses `0x100_000` (1 MiB) when `phys_dest == 0`.
+- **Non-PIE kernel (current case)**: loaded at its link address, or refused. There is no KASLR.
+- **Fallback**: for a PIE kernel, if KASLR is disabled or the chosen address is taken, any free address below 4 GiB.
 - **Relocations**: `apply_pie_relocations()` walks `.dynamic` (`DT_RELA`, `DT_RELASZ`, `DT_RELAENT`) and applies bounds-checked `R_X86_64_RELATIVE` (8) and local `R_X86_64_64` (1, `sym_idx == 0`) entries.
 
 > **Doc vs. Code Note**: `docs/archive/exo-boot/SECURITY.md` cited a KASLR range of `[1 GiB, 256 GiB]` and described reading `kernel_sig` from an ELF section named `.kernel_sig`. In the actual code, KASLR uses `[4 MiB, 2 GiB]` and `exo-verity` validates a 256-byte footer appended at the end of the signed image.
@@ -283,21 +282,28 @@ On BIOS, `bios::disk::scan_partition_table_bios()` parses the partition table sc
 
 `handoff_to_kernel()` (`exo-boot/src/kernel_loader/handoff.rs`) is the final point of no return:
 
-1. Loads `CR3` with `page_tables.pml4_phys`.
-2. Disables interrupts (`cli`).
+1. `leave_firmware_environment()`: interrupts off, loader GDT (`CS = 0x08`, data `0x10`), `CR3 = page_tables.pml4_phys`.
+2. Copies the kernel to its load address.
 3. Loads registers:
    - `EAX = EXOBOOT_MAGIC_U32` (`0x4F4F_5845`, `"EXOO"`)
    - `RBX = boot_info as u64` (physical address of `BootInfo`)
-   - `EDX = 0`
-4. Jumps (`jmp`, not `call`) to the physical address of the kernel's `_start_uefi` symbol (resolved from ELF symbols by `load_kernel()`).
+4. Jumps (`jmp`, not `call`) to the physical address of the kernel's `_start_uefi` symbol (resolved from ELF symbols by `prepare_kernel()`: the kernel file must keep its symbol table).
 
 `_start_uefi` saves these values and joins `_start64`, which configures the BSP boot stack (`_exo_boot_stack_top`) and invokes `kernel_main(mb2_magic, mb2_info, rsdp_phys)`.
 
-> **Doc vs. Code Note**: Older docs stated `RDI = &BootInfo, RSP = stack, jmp e_entry`. The actual code passes `EAX = EXOBOOT_MAGIC_U32`, `RBX = &BootInfo`, `EDX = 0` and jumps to the resolved `_start_uefi` symbol.
+> **Doc vs. Code Note**: Older docs stated `RDI = &BootInfo, RSP = stack, jmp e_entry`. The actual code passes `EAX = EXOBOOT_MAGIC_U32` and `RBX = &BootInfo`, and jumps to the resolved `_start_uefi` symbol.
 
 ---
 
 ## 9. Dependencies & Build
+
+```bash
+make keygen-kernel       # once: your signing key; commit only signing_key.rs
+make uefi-image          # exo-os-uefi.img: GPT disk with the EFI partition and the ExoFS root
+make test-verified-boot  # signed, altered and unsigned kernels, with and without Secure Boot
+```
+
+`make uefi-image EXO_SB_KEY=db.key EXO_SB_CERT=db.crt` also signs `exo-boot.efi` for UEFI Secure Boot; the certificate must be enrolled in the firmware. Under QEMU, OVMF needs `-global ICH9-LPC.disable_s3=1`: with suspend enabled, it reserves memory where the kernel is linked.
 
 `exo-boot/Cargo.toml` defines a standalone workspace (`[workspace]`):
 
