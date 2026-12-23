@@ -29,14 +29,25 @@ class GuestError(RuntimeError):
     pass
 
 
+BUSES = {
+    "virtio": f"virtio-blk-pci,drive=exofs0,{BLOCK}",
+    "nvme": "nvme,drive=exofs0,serial=exo,addr=0x10",
+    "sata": "ide-hd,drive=exofs0,bus=ide.0",
+    "ide": "ide-hd,drive=exofs0,bus=ide.0,unit=0",
+}
+
+
 class Machine:
     """Boots `iso` with `disk` as root. `disk` is written to: give a copy.
 
     `write_log`: records every write and flush of the disk (QEMU `blklogwrites`).
+    `bus`: how the disk is plugged in (see `BUSES`).
+    `fault`: every request of this kind fails, `write`, `read` or `flush`.
     """
 
     def __init__(self, iso: Path, disk: Path, *, smp: int = 2, mem: str = "2G",
-                 extra: tuple[str, ...] = (), write_log: Path | None = None) -> None:
+                 extra: tuple[str, ...] = (), write_log: Path | None = None, bus: str = "virtio",
+                 fault: str | None = None) -> None:
         self.work = Path(tempfile.mkdtemp(prefix="exo-guest-"))
         self.e9, qmp = self.work / "e9.log", self.work / "qmp.sock"
         if write_log:
@@ -46,15 +57,19 @@ class Machine:
                 "-blockdev", "driver=blklogwrites,node-name=exofs0,file=f0,log=l0,"
                 "log-sector-size=512,log-super-update-interval=1",
             ]
+        elif fault:
+            drive = ["-blockdev", f"driver=blkdebug,node-name=exofs0,image.driver=file,image.filename={disk},"
+                     f"inject-error.0.event=none,inject-error.0.iotype={fault},inject-error.0.errno=5"]
         else:
             drive = ["-drive", f"if=none,file={disk},format=raw,id=exofs0,cache=writeback"]
+        # An IDE disk belongs to an older machine, without IOMMU.
+        machine = ["pc"] if bus == "ide" else ["q35", "-device", "intel-iommu,intremap=off,caching-mode=on"]
         cmd = [
-            "qemu-system-x86_64", "-machine", "q35",
-            "-device", "intel-iommu,intremap=off,caching-mode=on",
+            "qemu-system-x86_64", "-machine", *machine,
             "-smp", str(smp), "-m", mem, "-boot", "d", "-vga", "std", "-serial", "null",
             "-monitor", "none", "-display", "none", "-no-reboot", "-debugcon", f"file:{self.e9}",
             "-qmp", f"unix:{qmp},server=on,wait=off", *drive,
-            "-device", f"virtio-blk-pci,drive=exofs0,{BLOCK}", "-cdrom", str(iso), *extra,
+            "-device", BUSES[bus], "-cdrom", str(iso), *extra,
         ]
         with (self.work / "qemu.log").open("wb") as out:
             self.proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)

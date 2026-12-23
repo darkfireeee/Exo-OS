@@ -12,7 +12,7 @@ on its own by the write-back thread: then the file must be the beginning of the 
 
 Usage (after `make iso-release`; needs qemu-system-x86):
 
-    python3 scripts/qemu/run_storage_check.py [--iso exo-os.iso] [--cuts 12] [--seed 1]
+    python3 scripts/qemu/run_storage_check.py [--iso exo-os.iso] [--bus nvme] [--cuts 12] [--seed 1]
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from guest import REPO, GuestError, Machine
+from guest import BUSES, REPO, GuestError, Machine
 
 ENOTDIR = "errno -20"
 LARGE = 45 * 1024 * 1024 + 777  # beyond one kernel allocation (16 MiB)
@@ -73,7 +73,7 @@ def make_disk(rootfs: Path, image: Path, files: dict[str, bytes], size: int) -> 
 # ── Large files ──────────────────────────────────────────────────────────────
 
 
-def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
+def large_files(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     big = os.urandom(LARGE)
     disk = work / "large.img"
     make_disk(rootfs, disk, {"big": big, "small": os.urandom(5000)}, 512 << 20)
@@ -84,7 +84,7 @@ def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
         if wanted not in out:
             bad.append(f"{command}: expected {wanted!r}, got {out[-200:]!r}")
 
-    with Machine(iso, disk) as vm:
+    with Machine(iso, disk, bus=bus) as vm:
         vm.boot().run("cd /home")
         expect(vm, "dd if=big of=copy bs=1048576 count=100", f"{LARGE} bytes copied")
         # A path through a large file, or `rmdir` on it, only needs to know it is not a directory.
@@ -92,7 +92,7 @@ def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
             expect(vm, command, ENOTDIR)
         vm.run("mv copy moved")
         vm.run("sync", 90)
-    with Machine(iso, disk) as vm:
+    with Machine(iso, disk, bus=bus) as vm:
         vm.boot().run("cd /home")
         if (seen := wc(vm, "moved")) != counts(big):
             bad.append(f"after a reboot: {seen} instead of {counts(big)}")
@@ -103,6 +103,50 @@ def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
     if same < 2:
         bad.append(f"{same} identical copies on the disk instead of 2")
     disk.unlink()
+    return bad
+
+
+# ── Disks of someone else, and disks that break ──────────────────────────────
+
+
+def other_disks(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """ExoFS finds its own disk behind others, and does not change one byte of them."""
+    root, bad, others = work / "root.img", [], []
+    make_disk(rootfs, root, {}, 64 << 20)
+    partitioned = bytearray(os.urandom(8 << 20))  # an MBR, then the data of another system
+    partitioned[:512] = bytes(446) + bytes.fromhex("80202100 07 fef8ff 00080000 00380000") + bytes(48) + b"\x55\xaa"
+    late = bytes(1000 << 10) + os.urandom(7 << 20)  # nothing in the first sectors
+    extra: list[str] = []
+    for i, (data, device) in enumerate([(bytes(partitioned), "nvme,serial=a,addr=3"), (late, "nvme,serial=b,addr=4"),
+                                        (bytes(partitioned), "ide-hd,bus=ide.1"), (late, "ide-hd,bus=ide.3")]):
+        path = work / f"other{i}.img"
+        path.write_bytes(data)
+        others.append((path, data))
+        extra += ["-drive", f"if=none,id=other{i},format=raw,file={path}", "-device", f"{device},drive=other{i}"]
+    for turn in ("first boot", "after a reboot"):
+        with Machine(iso, root, bus=bus, extra=tuple(extra)) as vm:
+            vm.boot().run("cd /home")
+            if turn == "first boot":
+                vm.run("cp /bin/ls kept")
+                vm.run("sync")
+            elif (seen := wc(vm, "kept")) != counts((rootfs / "bin/ls").read_bytes()):
+                bad.append(f"{turn}: {seen}")
+    return bad + [f"{path.name} was changed" for path, data in others if path.read_bytes() != data]
+
+
+def broken_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """Every write, then every flush, fails: the user is told, and the machine goes on."""
+    bad = []
+    for fault in ("write", "flush"):
+        root = work / f"{fault}.img"
+        make_disk(rootfs, root, {}, 64 << 20)
+        with Machine(iso, root, bus=bus, fault=fault) as vm:
+            vm.boot().run("cd /home")
+            vm.run("cp /bin/ls lost", 120)
+            if "errno" not in (out := vm.run("sync", 120)):
+                bad.append(f"{fault}: `sync` says nothing: {out!r}")
+            if "up" not in (out := vm.run("uptime", 60)):
+                bad.append(f"{fault}: the machine does not answer any more: {out!r}")
     return bad
 
 
@@ -125,12 +169,12 @@ def log_entries(log: Path) -> list[tuple[int, int, int, int]]:
     return out
 
 
-def record(iso: Path, base: Path, log: Path) -> list[int]:
+def record(iso: Path, base: Path, log: Path, bus: str) -> list[int]:
     """Runs STEPS while recording. Returns the length of the log after each step."""
     disk = log.with_suffix(".img")
     shutil.copyfile(base, disk)
     log.touch()
-    with Machine(iso, disk, write_log=log) as vm:
+    with Machine(iso, disk, write_log=log, bus=bus) as vm:
         vm.boot().run("cd /home")
         marks = []
         for command, _ in STEPS:
@@ -175,10 +219,11 @@ def is_allowed(tree: dict[str, str], marks: list[int], cut: int) -> bool:
     return tree in allowed
 
 
-def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: int) -> list[str]:
+def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: int,
+               bus: str) -> list[str]:
     base, log = work / "base.img", work / "writes.log"
     make_disk(rootfs, base, {}, 64 << 20)
-    marks = record(iso, base, log)
+    marks = record(iso, base, log, bus)
     entries = log_entries(log)
     programs = {name: (rootfs / "bin" / name).read_bytes() for name in ("ls", "wc", "exosh", "cat")}
 
@@ -200,7 +245,7 @@ def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: 
         image = work / f"cut{number}.img"
         rebuild(base, log, entries, cut, random.Random(seed * 1000 + number), image)
         try:
-            with Machine(iso, image) as vm:
+            with Machine(iso, image, bus=bus) as vm:
                 vm.boot().run("cd /home")
                 tree = {name: identify(seen) for name in NAMES if "errno -2" not in str(seen := wc(vm, name))}
         except GuestError as err:
@@ -217,17 +262,23 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--iso", type=Path, default=REPO / "exo-os.iso")
     ap.add_argument("--rootfs", type=Path, default=REPO / "target/exofs-rootfs", help="staged root directory")
+    ap.add_argument("--bus", choices=BUSES, default="virtio", help="how the disk is plugged in")
+    ap.add_argument("--only", default="", help="run the checks whose name contains this")
     ap.add_argument("--cuts", type=int, default=12, help="0: skip the power cuts")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=3, help="virtual machines at the same time")
     args = ap.parse_args()
     failed = 0
     with tempfile.TemporaryDirectory(prefix="exo-storage-") as tmp:
-        checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp)))]
+        checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp), args.bus))]
+        if args.bus in ("nvme", "sata"):
+            checks += [(name, lambda check=check: check(args.iso, args.rootfs, Path(tmp), args.bus))
+                       for name, check in (("other disks are found and left as they are", other_disks),
+                                           ("a broken disk is reported", broken_disk))]
         if args.cuts:
             checks.append((f"{args.cuts} power cuts (seed {args.seed})", lambda: power_cuts(
-                args.iso, args.rootfs, Path(tmp), args.cuts, args.seed, args.jobs)))
-        for name, check in checks:
+                args.iso, args.rootfs, Path(tmp), args.cuts, args.seed, args.jobs, args.bus)))
+        for name, check in (c for c in checks if args.only in c[0]):
             try:
                 bad = check()
             except GuestError as err:

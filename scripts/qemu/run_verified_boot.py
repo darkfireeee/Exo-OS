@@ -31,6 +31,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from guest import BUSES
+
 REPO = Path(__file__).resolve().parents[2]
 OVMF = Path("/usr/share/OVMF")
 # Test keys published by the ovmf package, enrolled in OVMF_VARS_4M.snakeoil.fd.
@@ -106,7 +108,7 @@ def text(path: Path) -> str:
     return re.sub(r"\x1b\[[0-9;=?]*[A-Za-z]", "", raw.replace("\0", ""))
 
 
-def boot(name: str, work: Path, rootfs: Path, smp: int, timeout: float, out: Path | None) -> bool:
+def boot(name: str, work: Path, rootfs: Path, smp: int, timeout: float, out: Path | None, bus: str) -> bool:
     case = CASES[name]
     box = work / name
     box.mkdir()
@@ -134,8 +136,7 @@ def boot(name: str, work: Path, rootfs: Path, smp: int, timeout: float, out: Pat
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M{'.' + code if code else ''}.fd",
         "-drive", f"if=pflash,format=raw,unit=1,file={box}/vars.fd",
         "-drive", f"if=none,id=disk0,format=raw,file={box}/disk.img",
-        "-device", "virtio-blk-pci,drive=disk0,disable-modern=on,disable-legacy=off,"
-        "indirect_desc=off,event_idx=off,queue-size=16",
+        "-device", BUSES[bus].replace("exofs0", "disk0"),
         "-serial", f"file:{serial}", "-debugcon", f"file:{e9}", "-monitor", "none",
     ]
     with (box / "qemu.log").open("wb") as log:
@@ -174,6 +175,7 @@ def main() -> int:
     ap.add_argument("--kernel", type=Path, default=REPO / "target/x86_64-unknown-none/release/exo-os-kernel")
     ap.add_argument("--rootfs", type=Path, default=REPO / "target/iso/exofs-root.img")
     ap.add_argument("--smp", type=int, default=4)
+    ap.add_argument("--bus", choices=("virtio", "nvme", "sata"), default="virtio", help="how the disk is plugged in")
     ap.add_argument("--jobs", type=int, default=2, help="virtual machines at the same time")
     ap.add_argument("--timeout", type=float, default=120, help="seconds per case")
     ap.add_argument("--out", type=Path, help="directory receiving the console of each case")
@@ -183,7 +185,7 @@ def main() -> int:
         prepare(work, args.kernel.resolve())
         with ThreadPoolExecutor(args.jobs) as pool:
             results = list(pool.map(
-                lambda n: boot(n, work, args.rootfs.resolve(), args.smp, args.timeout, args.out), args.case or CASES))
+                lambda n: boot(n, work, args.rootfs.resolve(), args.smp, args.timeout, args.out, args.bus), args.case or CASES))
     print(f"{sum(results)}/{len(results)} PASS")
     return 0 if all(results) else 1
 

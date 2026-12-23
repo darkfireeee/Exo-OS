@@ -114,6 +114,10 @@ def checks() -> list[Check]:
         bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL, "--rootfs",
               PURE_ROOT),
         bench("storage", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging", "--jobs", 2),
+        *(bench(f"storage-{bus}", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging",
+                "--jobs", 2, "--bus", bus, "--cuts", 6 if bus != "ide" else 0) for bus in ("nvme", "sata", "ide")),
+        bench("verified-boot-nvme", "run_verified_boot.py", "--bus", "nvme", "--case", "sb-signed", "--timeout", 200,
+              "--kernel", PURE_KERNEL, "--rootfs", PURE_ROOT),
         bench("network", "run_network_check.py", "--iso", PURE),
         *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)
           for suite in ("faults", "smp-cold", "gi05")),
