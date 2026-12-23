@@ -18,6 +18,7 @@ rustls = { version = "0.23", default-features = false, features = ["tls12"] }
 
 # Host tests only: rustls + ring as an independent server peer, rcgen certificates.
 [dev-dependencies]
+exo-tls-provider = { path = "../exo-tls-provider", features = ["host-test-rng"] }
 exo-verity = { path = "../exo-verity", features = ["std"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

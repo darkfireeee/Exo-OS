@@ -25,6 +25,16 @@ rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 der = { version = "0.7", default-features = false }
 signature = { version = "2", default-features = false }
 zeroize = { version = "1", default-features = false }
+getrandom = { version = "0.2", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("exo"))'] }
+
+[features]
+# Host-only: draw randomness from the host OS instead of the Exo kernel gate,
+# so other crates' host tests and measurements can use the real key exchange.
+# Refused at compile time for Exo targets (see src/rng.rs).
+host-test-rng = ["dep:getrandom"]
 
 # Host tests only: an independent TLS stack (rustls + ring) as the peer, and
 # certificates generated at test time (no private key is committed).
