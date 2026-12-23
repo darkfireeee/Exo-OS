@@ -152,9 +152,7 @@ pub fn exonmi_stats() -> ExoNmiStats {
 #[inline]
 // SAFETY: validated low-level operation — see block documentation.
 unsafe fn lapic_write32(offset: u32, val: u32) {
-    let base = LAPIC_VIRT_BASE.load(Ordering::Relaxed) as usize;
-    let ptr = (base + offset as usize) as *mut u32;
-    core::ptr::write_volatile(ptr, val);
+    local_apic::lapic_write(offset, val);
 }
 
 /// Reads a u32 from a LAPIC MMIO register.
@@ -164,9 +162,7 @@ unsafe fn lapic_write32(offset: u32, val: u32) {
 #[inline]
 // SAFETY: validated low-level operation — see block documentation.
 unsafe fn lapic_read32(offset: u32) -> u32 {
-    let base = LAPIC_VIRT_BASE.load(Ordering::Relaxed) as usize;
-    let ptr = (base + offset as usize) as *const u32;
-    core::ptr::read_volatile(ptr)
+    local_apic::lapic_read(offset)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

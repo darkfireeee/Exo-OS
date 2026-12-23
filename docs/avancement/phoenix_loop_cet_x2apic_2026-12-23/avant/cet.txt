@@ -1,0 +1,17 @@
+00000000000i[      ] reading configuration from bochsrc
+00000000000i[      ] installing rfb module as the Bochs GUI
+00000000000i[      ] using log file bochs.log
+Bochs RFB server waiting for client: 20RFB client connected                   ========================================================================
+                        Bochs x86 Emulator 3.0
+            Built from GitHub snapshot on February 16, 2025
+                Timestamp: Sun Feb 16 10:00:00 CET 2025
+========================================================================
+XKboot_display: boot screen
+123456789abcdefgj
+[ExoPhoenix] Faute Ring 0 : #GP kernel pid=0x0000000000000000 rip=0x000000000014a67e -> arrêt, aucune tâche utilisateur en cause
+
+[KERNEL_PANIC_EXC] #GP kernel rip=0x000000000014a67e cs=0x0000000000000008 err=0x0000000000000000 cr2=0x0000000000000000 cpu=0x0000000000000000
+========================================================================
+Bochs is exiting with the following message:
+[      ] SIGNAL 2 caught
+========================================================================

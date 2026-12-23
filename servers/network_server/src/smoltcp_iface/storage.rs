@@ -1,4 +1,4 @@
-use super::SOCKET_STORAGE_LEN;
+use super::{SocketDomain, SOCKET_STORAGE_LEN};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use exo_syscall_abi as syscall;
@@ -30,7 +30,12 @@ struct PersistentSocketStorage {
 // SAFETY: network_server serializes access to SmoltcpIface under NETWORK_SERVICE.
 unsafe impl Sync for PersistentSocketStorage {}
 
-static SOCKET_STORAGE: PersistentSocketStorage = PersistentSocketStorage {
+static EXT_SOCKET_STORAGE: PersistentSocketStorage = PersistentSocketStorage {
+    slots: UnsafeCell::new([const { MaybeUninit::uninit() }; SOCKET_STORAGE_LEN]),
+    initialized: UnsafeCell::new(false),
+};
+
+static LO_SOCKET_STORAGE: PersistentSocketStorage = PersistentSocketStorage {
     slots: UnsafeCell::new([const { MaybeUninit::uninit() }; SOCKET_STORAGE_LEN]),
     initialized: UnsafeCell::new(false),
 };
@@ -91,27 +96,41 @@ static ICMP_BUFFERS: IcmpBuffers = IcmpBuffers {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// In-process IP Loopback Device (127.0.0.1/8 — zero ARP, instant local delivery)
+// Dedicated External & Loopback SocketSets (prevents cross-interface packet theft)
 // ─────────────────────────────────────────────────────────────────────────────
 
-
-pub(super) fn socket_set() -> SocketSet<'static> {
-    // SAFETY: a single service thread uses this storage under the global mutex.
+fn socket_set_from(backing: &'static PersistentSocketStorage) -> SocketSet<'static> {
+    // SAFETY: a single service thread uses this storage under the global NETWORK_SERVICE mutex.
     unsafe {
-        let slots = &mut *SOCKET_STORAGE.slots.get();
-        if !*SOCKET_STORAGE.initialized.get() {
+        let slots = &mut *backing.slots.get();
+        if !*backing.initialized.get() {
             let mut idx = 0usize;
             while idx < SOCKET_STORAGE_LEN {
                 slots[idx].write(SocketStorage::EMPTY);
                 idx += 1;
             }
-            *SOCKET_STORAGE.initialized.get() = true;
+            *backing.initialized.get() = true;
         }
         let storage = core::slice::from_raw_parts_mut(
             slots.as_mut_ptr() as *mut SocketStorage<'static>,
             SOCKET_STORAGE_LEN,
         );
         SocketSet::new(storage)
+    }
+}
+
+pub(super) fn ext_socket_set() -> SocketSet<'static> {
+    socket_set_from(&EXT_SOCKET_STORAGE)
+}
+
+pub(super) fn lo_socket_set() -> SocketSet<'static> {
+    socket_set_from(&LO_SOCKET_STORAGE)
+}
+
+pub(super) fn socket_set_for(domain: SocketDomain) -> SocketSet<'static> {
+    match domain {
+        SocketDomain::External => ext_socket_set(),
+        SocketDomain::Loopback => lo_socket_set(),
     }
 }
 

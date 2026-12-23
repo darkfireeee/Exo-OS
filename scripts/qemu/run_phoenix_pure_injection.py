@@ -10,8 +10,15 @@ Cases:
   switch    voluntary `exo phoenix switch` (SYS_PHOENIX_FORCE): positive control of the cycle
   ud2       one vCPU is diverted, inside a system call, to an existing `ud2` of the kernel .text
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
-  deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0 (non-cooperative deadlock)
-  text      a kernel function is overwritten (.text corruption), then executed
+  deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0; needs --smp 2 or more, and
+            --observe longer than the 10 s detection threshold
+  deadlock-lock  same, while a kernel lock is held: the kernel must halt and say so
+  loop      same as `deadlock` with interrupts on: the timer still runs, but nothing else does
+  loop-lock same, while a kernel lock is held: the kernel must say so and leave the task alone
+  uptr      a program asks ExoFS to write its answer into kernel memory, then into a page it can
+            only read: the kernel must refuse both and leave the program alive
+  text      a kernel function is overwritten, then executed twice: the first fault must repair it
+  mirror    same, but the reference copy is corrupted too: the kernel must halt and say so
   panic     one vCPU is diverted, inside a system call, to an existing `Option::unwrap()` panic
   server    `ud2` inside a system call of a system server (--server), which init must restart
   lock      `ud2` while a kernel lock is held: the kernel must halt and say so, not claim success
@@ -20,8 +27,9 @@ Cases:
   heal      voluntary switch, then .text corruption (not executed), then a second switch
   heal-cold .text corruption (not executed) before the very first switch, then one switch
 
-Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock` and
-`irq`, an explicit halt), 1 otherwise, 2 on a harness error.
+Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock`,
+`irq`, `mirror`, `deadlock-lock` and
+`loop-lock`, an explicit reason), 1 otherwise, 2 on a harness error.
 
 Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, binutils):
   python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --out target/qemu/injection
@@ -45,7 +53,7 @@ KEYS = {
     "_": ["shift", "minus"],
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
-CASES = ("control", "switch", "ud2", "pf", "deadlock", "text", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold")
+CASES = ("control", "switch", "ud2", "pf", "deadlock", "deadlock-lock", "loop", "loop-lock", "text", "mirror", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold", "uptr")
 
 
 class HarnessError(RuntimeError):
@@ -241,6 +249,14 @@ class Guest:
             time.sleep(0.25)
         return False
 
+    def wait_count(self, needle: bytes, count: int, timeout: float, start: int) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.log()[start:].count(needle) >= count:
+                return True
+            time.sleep(0.25)
+        return False
+
     def type(self, text: str) -> None:
         for ch in text:
             self._qmp("send-key", {
@@ -248,7 +264,7 @@ class Guest:
             })
             time.sleep(0.22)
 
-    def command(self, text: str) -> None:
+    def command(self, text: str, before_enter=lambda: None) -> None:
         """Types a command on a fresh prompt and checks the echo before pressing Enter.
 
         The first key after a GDB resume may be lost, so a mangled line is erased and retyped.
@@ -262,6 +278,7 @@ class Guest:
             time.sleep(1)
             echoed = re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:])
             if text.replace(" ", "").encode() in echoed:
+                before_enter()
                 self.type("\n")
                 return
         raise HarnessError(f"guest never echoed {text!r} intact")
@@ -358,6 +375,60 @@ def check_counters(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) -> bo
     return not leaked
 
 
+def check_user_pointers(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) -> bool:
+    """Turns a system call of the shell into `exofs_path_resolve` with chosen output buffers."""
+    entry = sym.find(target)
+    size = 104  # PathResolveResult
+    ok = True
+    for name in ("own buffer", "kernel memory", "read-only page"):
+        # Stopping at every system call would lose keys: start once the command is typed.
+        guest.command("uname", lambda: (gdb.stop(), gdb.hbreak(entry, True), gdb.cont()))
+        while True:
+            tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(30)).group(1)
+            regs = gdb.regs(tid)
+            saved = gdb.read(regs["rdi"], 128)
+            number, rsp, rip = (int.from_bytes(saved[o : o + 8], "little") for o in (0, 56, 120))
+            if number == 63:  # uname: only the shell calls it
+                break
+            step_over(gdb, tid, entry)
+        gdb.hbreak(entry, False)
+        path = (rsp - 0x1400) & ~7  # ExoFS always reads 4096 bytes from here
+        out = {"own buffer": path - 0x100, "kernel memory": sym.find("_exo_boot_stack_bottom"),
+               "read-only page": rip & ~0xFFF}[name]
+        kept = gdb.read(path, 16)
+        gdb.write(path, b"/no/such/file\0\0\0")
+        before = gdb.read(out, size)
+        frame = bytearray(saved)
+        # rax = system call number, then rdi, rsi, rdx, r10.
+        for off, value in ((0, 500), (40, path), (48, 0), (32, 0), (24, out)):
+            frame[off : off + 8] = value.to_bytes(8, "little")
+        gdb.write(regs["rdi"], bytes(frame))
+        back = int.from_bytes(gdb.read(regs["rsp"], 8), "little")
+        gdb.hbreak(back, True)
+        gdb.cont()
+        try:
+            gdb.wait_stop(15)
+        except TimeoutError:
+            say(f"{name} at {out:#x}: the call never returned")
+            gdb.stop()
+            gdb.hbreak(back, False)
+            gdb.cont()
+            return False
+        result = int.from_bytes(gdb.read(regs["rdi"], 8), "little", signed=True)
+        changed = gdb.read(out, size) != before
+        gdb.write(out, before)
+        gdb.write(path, kept)
+        gdb.write(regs["rdi"], bytes(8) + saved[8:])
+        gdb.hbreak(back, False)
+        gdb.cont()
+        good = (result, changed) == ((0, True) if name == "own buffer" else (-14, False))
+        ok &= good
+        say(f"{name} at {out:#x}: returned {result}, memory {'WRITTEN' if changed else 'untouched'}"
+            f" -> {'ok' if good else 'WRONG'}")
+        time.sleep(1)
+    return ok
+
+
 def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server: str, say) -> bool:
     """Injects the fault. Returns False when corrupted .text was left unrepaired."""
     entry = sym.find(target)
@@ -365,14 +436,24 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
     if case == "heal":
         voluntary_switch(guest)
     gdb.stop()
-    if case in ("text", "heal", "heal-cold"):
+    if case in ("text", "mirror", "heal", "heal-cold"):
         original = gdb.read(entry, 8)
         gdb.write(entry, b"\x0f\x0b" * 4)
         say(f".text corrupted at {entry:#x}: {original.hex()} -> {gdb.read(entry, 8).hex()}")
+        if case == "mirror":
+            copy = find_mirror(gdb, sym) + entry - sym.find("__text_start")
+            if gdb.read(copy, 8) != original:
+                raise HarnessError("reference copy not where expected")
+            gdb.write(copy, b"\x90" * 8)
+            say(f"reference copy corrupted at {copy:#x}")
         gdb.cont()
-        if case == "text":
+        if case == "mirror":
             guest.command("uname")
-            time.sleep(5)
+            return True
+        if case == "text":
+            for _ in range(2):
+                guest.command("uname")
+                time.sleep(3)
         else:
             voluntary_switch(guest)
         gdb.stop()
@@ -411,13 +492,30 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
         dest = sym.existing_code(rf"(?:lea|mov) .*%[re]di.*\n\s*[0-9a-f]+:\s+call\s+{callee}\b")
         say(f"rip -> {dest:#x}, existing `unwrap()` on None ({sym.at(dest)})")
         gdb.set_reg(tid, 16, dest)
-    elif case == "deadlock":
+    elif case.startswith(("deadlock", "loop")):
         loop = find_self_jump(gdb, sym)
-        say(f"IF cleared, rip -> {loop:#x} (`jmp $`, {sym.at(loop)})")
-        gdb.set_reg(tid, 17, regs["eflags"] & ~0x200, 4)
+        irqs = 0x200 if case.startswith("loop") else 0
+        say(f"IF={irqs >> 9}, rip -> {loop:#x} (`jmp $`, {sym.at(loop)})")
+        gdb.set_reg(tid, 17, regs["eflags"] & ~0x200 | irqs, 4)
         gdb.set_reg(tid, 16, loop)
     gdb.cont()
     return True
+
+
+def find_mirror(gdb: Gdb, sym: Symbols) -> int:
+    """Address of the sealed copy of .text: the pointer in GOLDEN_MIRROR leading to those bytes."""
+    base = sym.find("golden_mirror::GOLDEN_MIRROR")
+    size = next(s for a, s, _ in sym.table if a == base and s)
+    head = gdb.read(sym.find("__text_start"), 64)
+    state = gdb.read(base, size)
+    for off in range(0, size - 7, 8):
+        ptr = int.from_bytes(state[off : off + 8], "little")
+        try:
+            if ptr > 0x1000 and gdb.read(ptr, 64) == head:
+                return ptr
+        except HarnessError:
+            continue
+    raise HarnessError("sealed copy of .text not found")
 
 
 def find_self_jump(gdb: Gdb, sym: Symbols) -> int:
@@ -450,7 +548,9 @@ def main() -> int:
     args = ap.parse_args()
     target = args.target or {
         "server": "syscall_rust_handler", "lock": "OpenFileTable>::close_on_exec",
-        "irq": "scheduler_tick", "counters": "syscall_rust_handler",
+        "deadlock-lock": "OpenFileTable>::close_on_exec",
+        "loop-lock": "OpenFileTable>::close_on_exec",
+        "irq": "scheduler_tick", "counters": "syscall_rust_handler", "uptr": "syscall_rust_handler",
     }.get(args.case, "sys_uname")
 
     lines: list[str] = []
@@ -485,10 +585,14 @@ def main() -> int:
             for _ in range(5):
                 guest.command("ls /bin")
             text_clean = check_counters(guest, gdb, sym, target, say)
+        elif args.case == "uptr":
+            text_clean = check_user_pointers(guest, gdb, sym, target, say)
         elif args.case != "control":
-            for _ in range(args.repeat):
+            for done in range(args.repeat):
                 text_clean = inject(args.case, guest, gdb, sym, target, args.server, say)
                 if args.repeat > 1:
+                    # A deadlock is only broken after 10 s, and keys typed meanwhile are lost.
+                    guest.wait_count("tâche tuée".encode(), done + 1, 20, mark)
                     time.sleep(1)
             if args.repeat > 1:
                 voluntary_switch(guest)
@@ -510,10 +614,16 @@ def main() -> int:
         if not survived:
             verdict = "DID NOT SURVIVE"
         elif not text_clean:
-            verdict = "LOCK COUNT LEAKED" if args.case == "counters" else "ALIVE BUT .text LEFT CORRUPTED"
+            verdict = {"counters": "LOCK COUNT LEAKED", "uptr": "USER POINTER NOT CHECKED"}.get(
+                args.case, "ALIVE BUT .text LEFT CORRUPTED")
         say(f"VERDICT: {verdict}")
         rc = 0 if survived and text_clean else 1
-        expected_halt = {"lock": "verrou noyau tenu", "irq": "gestionnaire d'interruption"}.get(args.case)
+        if args.case == "text" and after.count("tâche tuée") != 1:
+            say("the repaired function killed a second task")
+            rc = 1
+        expected_halt = {"lock": "verrou noyau tenu", "deadlock-lock": "verrou noyau tenu", "loop-lock": "verrou noyau tenu",
+                         "irq": "gestionnaire d'interruption",
+                         "mirror": "code noyau irréparable"}.get(args.case)
         if expected_halt:
             honest = not survived and expected_halt in after and "RESURRECTION_OK" not in after
             say(f"EXPECTED HALT: {'explicit reason given' if honest else 'NOT REPORTED PROPERLY'}")

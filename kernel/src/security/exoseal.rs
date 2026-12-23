@@ -6,7 +6,16 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::exophoenix::{ssr, stage0};
-use crate::memory::dma::iommu::domain::PciBdf;
+use crate::memory::core::constants::PAGE_SIZE;
+use crate::memory::core::types::PhysAddr;
+use crate::memory::dma::core::types::{IommuDomainId, IovaAddr};
+use crate::memory::dma::iommu::domain::{PciBdf, SLPT_MUTATION_LOCK};
+use crate::memory::dma::iommu::intel_vtd::{
+    is_pci_network_device, is_rmrr_safe_for_device_slpt, vtd_clflush_if_incoherent, INTEL_VTD,
+};
+use crate::memory::dma::iommu::page_table::{
+    iommu_map_levels, max_iova_exclusive_for_levels, BuddyIommuFrameAlloc, IommuFrameAlloc,
+};
 use crate::memory::dma::iommu::{DomainType, IOMMU_DOMAINS};
 
 use super::{exocage, exoledger, exoveil, SECURITY_READY};
@@ -14,16 +23,20 @@ use super::{exocage, exoledger, exoveil, SECURITY_READY};
 const NORMAL_HANDOFF_FLAG: u64 = 0;
 const BOOT_PHASE0_WATCHDOG_MS: u64 = 500;
 const OPERATIONAL_WATCHDOG_MS: u64 = 50;
-const NIC_DMA_WHITELIST_BASE: u64 = 0x0A00_0000;
-const NIC_DMA_WHITELIST_END_EXCLUSIVE: u64 = 0x0B00_0000;
+/// Translated IOVA window for NIC `NetGrant` buffers and descriptor rings (4 GiB .. 4 GiB + 256 MiB):
+/// strictly disjoint from `< 4 GiB` physical RAM & BIOS RMRRs and well inside 39-bit AGAW (`AW=1`).
+pub const NIC_DMA_WHITELIST_BASE: u64 = 0x0001_0000_0000;
+pub const NIC_DMA_WHITELIST_END_EXCLUSIVE: u64 = 0x0001_1000_0000;
 
 static EXOSEAL_PHASE0_DONE: AtomicBool = AtomicBool::new(false);
 static EXOSEAL_COMPLETE_DONE: AtomicBool = AtomicBool::new(false);
 static NIC_POLICY_LOCKED: AtomicBool = AtomicBool::new(false);
 static NIC_POLICY_REQUIRED: AtomicBool = AtomicBool::new(false);
+static NIC_HW_TRANSLATED: AtomicBool = AtomicBool::new(false);
 static NIC_DOMAIN_ID: AtomicU32 = AtomicU32::new(0);
 static NIC_DMA_BASE: AtomicU64 = AtomicU64::new(0);
 static NIC_DMA_END: AtomicU64 = AtomicU64::new(0);
+static NIC_RMRR_MAPPED_PAGES: AtomicU64 = AtomicU64::new(0);
 /// FIX-18: Degraded hardware bitmask audited explicitly into ExoLedger (never silent):
 /// bit 0 = PKS unavailable, bit 1 = CET unavailable, bit 2 = NIC IOMMU lock missing.
 static EXOSEAL_DEGRADED_FLAGS: AtomicU32 = AtomicU32::new(0);
@@ -43,8 +56,13 @@ fn record_degraded_hardware_status() {
         mask |= DEGRADED_NO_PKS;
     }
     let (cet_ss, _) = exocage::cpuid_cet_available();
-    if !cet_ss || !exocage::is_cet_global_enabled() {
+    if !exocage::is_cet_global_enabled() {
         mask |= DEGRADED_NO_CET;
+        if cet_ss {
+            crate::arch::x86_64::terminal::debug_write(
+                "[ExoCage] CET présent mais non activé : le noyau ne le gère pas encore\n".as_bytes(),
+            );
+        }
     }
     if NIC_POLICY_REQUIRED.load(Ordering::Acquire) && !nic_iommu_locked() {
         mask |= DEGRADED_NO_NIC_IOMMU;
@@ -101,7 +119,9 @@ fn validate_phase0_state(
 }
 
 pub fn verify_p0_fixes() -> Result<(), P0VerifyError> {
-    let (cet_supported, _) = exocage::cpuid_cet_available();
+    // Refusing every CPU whose CET the kernel cannot use yet would only exclude recent ones:
+    // like a CPU without CET, they boot with `DEGRADED_NO_CET` recorded.
+    let (cet_supported, _) = exocage::cet_usable();
     let result = validate_phase0_state(
         NIC_POLICY_REQUIRED.load(Ordering::Acquire),
         nic_iommu_locked(),
@@ -134,8 +154,167 @@ pub fn verify_p0_fixes() -> Result<(), P0VerifyError> {
     Ok(())
 }
 
+/// Identity-maps validated ACPI `RMRR` ranges matching `(bus, dev, func)` into `slpt_root`
+/// per Intel VT-d Spec §8.4, rejecting any firmware range overlapping Kernel A, SSR, or Pool R3.
+fn map_rmrr_regions_for_bdf(slpt_root: PhysAddr, bus: u8, dev: u8, func: u8) -> u64 {
+    let levels = INTEL_VTD.slpt_levels();
+    let Some(max_iova) = max_iova_exclusive_for_levels(levels) else {
+        return 0;
+    };
+    let snoop = INTEL_VTD.snoop_control_supported();
+    let (rmrrs, count) = INTEL_VTD.matching_rmrrs_for_bdf(0, bus, dev, func);
+    if count == 0 {
+        return 0;
+    }
+
+    let _slpt_guard = SLPT_MUTATION_LOCK.lock();
+    let mut alloc = BuddyIommuFrameAlloc;
+    let mut mapped_pages = 0u64;
+
+    for i in 0..count {
+        let Some(rmrr) = rmrrs[i] else {
+            continue;
+        };
+        if !is_rmrr_safe_for_device_slpt(&rmrr, max_iova) {
+            continue;
+        }
+        let mut addr = rmrr.base_address;
+        while addr < rmrr.end_exclusive {
+            // SAFETY: `slpt_root` is a valid buddy-allocated SLPT root in the kernel physmap;
+            // serialized by `SLPT_MUTATION_LOCK`.
+            if unsafe {
+                iommu_map_levels(
+                    slpt_root,
+                    levels,
+                    IovaAddr::new(addr),
+                    PhysAddr::new(addr),
+                    true,
+                    true,
+                    snoop,
+                    &mut alloc,
+                )
+            }
+            .is_ok()
+            {
+                mapped_pages = mapped_pages.saturating_add(1);
+            }
+            addr = addr.saturating_add(PAGE_SIZE as u64);
+        }
+    }
+
+    mapped_pages
+}
+
+/// Allocates a real 4 KiB-aligned SLPT root for `domain_id` if none is installed yet.
+fn ensure_domain_slpt_root(domain_id: IommuDomainId) -> Option<PhysAddr> {
+    if let Some(Some(existing)) = IOMMU_DOMAINS.with_domain(domain_id, |d| d.page_table_phys()) {
+        return Some(existing);
+    }
+
+    let mut alloc = BuddyIommuFrameAlloc;
+    let root_phys = alloc.alloc_table()?;
+    let root_virt = crate::memory::core::address::phys_to_virt(root_phys);
+    vtd_clflush_if_incoherent(root_virt.as_u64() as *const u8, PAGE_SIZE);
+
+    let installed = IOMMU_DOMAINS.with_domain_mut(domain_id, |dom| {
+        if let Some(existing) = dom.page_table_phys() {
+            return existing;
+        }
+        // SAFETY: `root_phys` is a freshly allocated, zeroed, 4 KiB-aligned SLPT frame.
+        unsafe {
+            dom.set_page_table(root_phys);
+        }
+        root_phys
+    })?;
+
+    if installed != root_phys {
+        alloc.free_table(root_phys);
+    }
+    Some(installed)
+}
+
+/// Attaches a PCI NIC `(bus, dev, func)` to the strict translated NIC VT-d domain,
+/// ensuring its SLPT root exists, mapping any validated ACPI RMRRs for that BDF,
+/// and programming hardware `ContextEntry` in `TT_TRANSLATED` mode (NEVER passthrough).
+pub fn ensure_nic_translated_domain_for_bdf(bus: u8, dev: u8, func: u8) -> Option<IommuDomainId> {
+    if IOMMU_DOMAINS.domain_count() == 0 {
+        IOMMU_DOMAINS.init();
+    }
+
+    let existing_id = NIC_DOMAIN_ID.load(Ordering::Acquire);
+    let domain_id = if existing_id != 0 {
+        IommuDomainId(existing_id)
+    } else {
+        let created = IOMMU_DOMAINS
+            .create_domain(
+                DomainType::Translated,
+                NIC_DMA_WHITELIST_BASE,
+                NIC_DMA_WHITELIST_END_EXCLUSIVE,
+            )
+            .ok()?;
+        match NIC_DOMAIN_ID.compare_exchange(0, created.0, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                NIC_DMA_BASE.store(NIC_DMA_WHITELIST_BASE, Ordering::Release);
+                NIC_DMA_END.store(NIC_DMA_WHITELIST_END_EXCLUSIVE, Ordering::Release);
+                created
+            }
+            Err(winner) => {
+                let _ = IOMMU_DOMAINS.destroy_domain(created);
+                IommuDomainId(winner)
+            }
+        }
+    };
+
+    let slpt_root = ensure_domain_slpt_root(domain_id);
+    let _ = IOMMU_DOMAINS.with_domain_mut(domain_id, |domain| {
+        let _ = domain.attach_device(PciBdf::new(bus, dev, func));
+        domain.activate();
+    });
+
+    if let Some(root_phys) = slpt_root {
+        let rmrr_pages = map_rmrr_regions_for_bdf(root_phys, bus, dev, func);
+        if rmrr_pages > 0 {
+            NIC_RMRR_MAPPED_PAGES.fetch_add(rmrr_pages, Ordering::Relaxed);
+        }
+
+        if INTEL_VTD.is_initialized() && INTEL_VTD.unit_count() > 0 {
+            let expected_hw_did = INTEL_VTD.hw_domain_id(domain_id).unwrap_or(0);
+            let already_attached = INTEL_VTD
+                .context_entry_snapshot(bus, dev, func)
+                .map(|ctx| {
+                    ctx.is_translated()
+                        && ctx.slpt_phys() == root_phys
+                        && ctx.domain_id() == expected_hw_did
+                })
+                .unwrap_or(false);
+            if already_attached {
+                NIC_HW_TRANSLATED.store(true, Ordering::Release);
+            } else {
+                // SAFETY: CPL 0; `root_phys` is a valid SLPT root with matching depth and RMRR mappings.
+                let attached = unsafe {
+                    INTEL_VTD.attach_device_translated(bus, dev, func, domain_id, root_phys)
+                };
+                if attached.is_ok() {
+                    NIC_HW_TRANSLATED.store(true, Ordering::Release);
+                } else if INTEL_VTD.translation_enabled() {
+                    return None;
+                }
+            }
+        }
+    } else if INTEL_VTD.translation_enabled() {
+        return None;
+    }
+
+    NIC_POLICY_REQUIRED.store(true, Ordering::Release);
+    NIC_POLICY_LOCKED.store(true, Ordering::Release);
+    Some(domain_id)
+}
+
 pub fn configure_nic_iommu_policy() {
-    if NIC_POLICY_LOCKED.load(Ordering::Acquire) {
+    let hw_vtd_ready = INTEL_VTD.is_initialized() && INTEL_VTD.unit_count() > 0;
+    if NIC_POLICY_LOCKED.load(Ordering::Acquire)
+        && (!hw_vtd_ready || NIC_HW_TRANSLATED.load(Ordering::Acquire))
+    {
         return;
     }
 
@@ -143,45 +322,78 @@ pub fn configure_nic_iommu_policy() {
         IOMMU_DOMAINS.init();
     }
 
-    let Ok(domain_id) = IOMMU_DOMAINS.create_domain(
-        DomainType::Translated,
-        NIC_DMA_WHITELIST_BASE,
-        NIC_DMA_WHITELIST_END_EXCLUSIVE,
-    ) else {
-        return;
-    };
+    let mut nic_count = 0usize;
+    let mut all_attached = true;
+    let mut attached_domain: Option<IommuDomainId> = None;
 
-    let mut nic_found = false;
-    let _ = IOMMU_DOMAINS.with_domain_mut(domain_id, |domain| {
-        for index in 0..stage0::b_device_count() {
-            let Some(device) = stage0::b_device(index) else {
-                continue;
-            };
-            if device.class_code != 0x02 {
-                continue;
-            }
-
-            let _ = domain.attach_device(PciBdf::new(device.bus, device.device, device.function));
-            nic_found = true;
+    for index in 0..stage0::b_device_count() {
+        let Some(device) = stage0::b_device(index) else {
+            continue;
+        };
+        if !is_pci_network_device(device.vendor_id, device.device_id, device.class_code) {
+            continue;
         }
-
-        if nic_found {
-            domain.activate();
+        nic_count += 1;
+        match ensure_nic_translated_domain_for_bdf(device.bus, device.device, device.function) {
+            Some(dom) => attached_domain = Some(dom),
+            None => all_attached = false,
         }
-    });
+    }
 
-    NIC_POLICY_REQUIRED.store(nic_found, Ordering::Release);
+    NIC_POLICY_REQUIRED.store(nic_count > 0, Ordering::Release);
 
-    if !nic_found {
-        let _ = IOMMU_DOMAINS.destroy_domain(domain_id);
+    if nic_count == 0 {
         return;
     }
 
-    NIC_DOMAIN_ID.store(domain_id.0, Ordering::Release);
-    NIC_DMA_BASE.store(NIC_DMA_WHITELIST_BASE, Ordering::Release);
-    NIC_DMA_END.store(NIC_DMA_WHITELIST_END_EXCLUSIVE, Ordering::Release);
-    NIC_POLICY_LOCKED.store(true, Ordering::Release);
-    exoledger::exo_ledger_append_p0(exoledger::ActionTag::NicIommuLocked);
+    if !all_attached {
+        NIC_POLICY_LOCKED.store(false, Ordering::Release);
+        return;
+    }
+
+    if let Some(domain_id) = attached_domain {
+        NIC_DOMAIN_ID.store(domain_id.0, Ordering::Release);
+        NIC_POLICY_LOCKED.store(true, Ordering::Release);
+        exoledger::exo_ledger_append_p0(exoledger::ActionTag::NicIommuLocked);
+
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            use core::fmt::Write;
+            struct Buf {
+                data: [u8; 192],
+                len: usize,
+            }
+            impl Write for Buf {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let avail = self.data.len().saturating_sub(self.len);
+                    let n = s.len().min(avail);
+                    self.data[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                    self.len += n;
+                    Ok(())
+                }
+            }
+            let slpt_phys = IOMMU_DOMAINS
+                .with_domain(domain_id, |d| d.page_table_phys().map(|p| p.as_u64()).unwrap_or(0))
+                .unwrap_or(0);
+            let hw_did = INTEL_VTD.hw_domain_id(domain_id).unwrap_or(0);
+            let mut b = Buf {
+                data: [0u8; 192],
+                len: 0,
+            };
+            let _ = writeln!(
+                b,
+                "[ExoPhoenix] [VT-d] NIC_STRICT_TRANSLATED domain={} hw_did={} slpt={:#x} levels={} nics={} hw_attached={} rmrr_pages={}",
+                domain_id.0,
+                hw_did,
+                slpt_phys,
+                INTEL_VTD.slpt_levels(),
+                nic_count,
+                u8::from(nic_hardware_translated()),
+                nic_rmrr_mapped_pages(),
+            );
+            crate::arch::x86_64::terminal::debug_write(&b.data[..b.len]);
+        }
+    }
 }
 
 // SAFETY: validated low-level operation — see block documentation.
@@ -251,8 +463,24 @@ pub fn nic_iommu_locked() -> bool {
 }
 
 #[inline]
+pub fn nic_hardware_translated() -> bool {
+    NIC_HW_TRANSLATED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn nic_rmrr_mapped_pages() -> u64 {
+    NIC_RMRR_MAPPED_PAGES.load(Ordering::Acquire)
+}
+
+#[inline]
 pub fn nic_domain_id() -> u32 {
     NIC_DOMAIN_ID.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn active_nic_domain_id() -> Option<IommuDomainId> {
+    let id = NIC_DOMAIN_ID.load(Ordering::Acquire);
+    (id != 0).then_some(IommuDomainId(id))
 }
 
 #[inline]

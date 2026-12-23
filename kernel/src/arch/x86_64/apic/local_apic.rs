@@ -25,7 +25,7 @@ static LAPIC_PHYS_BASE: AtomicUsize = AtomicUsize::new(LAPIC_DEFAULT_BASE as usi
 static LAPIC_MMIO_BASE: AtomicUsize = AtomicUsize::new(LAPIC_DEFAULT_BASE as usize);
 static LAPIC_TIMER_OWNER: AtomicU8 = AtomicU8::new(LapicTimerOwner::None as u8);
 static SCHEDULER_TIMER_USES_TSC_DEADLINE: AtomicU8 = AtomicU8::new(0);
-const SCHEDULER_TICK_US: u64 = 1_000;
+pub const SCHEDULER_TICK_US: u64 = 1_000;
 
 #[inline(always)]
 fn lapic_uses_fixmap() -> bool {
@@ -120,17 +120,26 @@ impl LapicTimerOwner {
 
 // ── MMIO Read / Write ─────────────────────────────────────────────────────────
 
-/// Reads a LAPIC register (xAPIC MMIO)
+/// Reads a LAPIC register, given its xAPIC offset (MMIO, or MSR in x2APIC mode)
 #[inline(always)]
 pub fn lapic_read(reg: u32) -> u32 {
+    if super::is_x2apic() {
+        return super::x2apic::x2apic_read32(super::x2apic::msr_of(reg));
+    }
     let base = LAPIC_MMIO_BASE.load(Ordering::Relaxed);
     // SAFETY: LAPIC base validated during init, register is a known offset
     unsafe { read_volatile((base + reg as usize) as *const u32) }
 }
 
-/// Writes a LAPIC register (xAPIC MMIO)
+/// Writes a LAPIC register, given its xAPIC offset (MMIO, or MSR in x2APIC mode)
+///
+/// The ICR has a different layout in x2APIC mode: use [`write_icr`].
 #[inline(always)]
 pub fn lapic_write(reg: u32, val: u32) {
+    if super::is_x2apic() {
+        super::x2apic::x2apic_write32(super::x2apic::msr_of(reg), val);
+        return;
+    }
     let base = LAPIC_MMIO_BASE.load(Ordering::Relaxed);
     // SAFETY: LAPIC base validated during init, write to known register
     unsafe {
@@ -226,7 +235,12 @@ pub fn init_lapic_fixmap_post_memory() -> bool {
 /// Returns current CPU's LAPIC ID
 #[inline]
 pub fn lapic_id() -> u32 {
-    lapic_read(LAPIC_ID) >> 24
+    let id = lapic_read(LAPIC_ID);
+    if super::is_x2apic() {
+        id
+    } else {
+        id >> 24
+    }
 }
 
 /// Configures spurious interrupt vector and enables LAPIC (soft-enable)
@@ -335,6 +349,11 @@ pub fn claim_lapic_timer(owner: LapicTimerOwner) -> bool {
 /// without rewriting LVT_TIMER.
 pub fn init_scheduler_timer(vector: u8) {
     LAPIC_TIMER_OWNER.store(LapicTimerOwner::SchedulerTick as u8, Ordering::Release);
+    init_timer(vector, SCHEDULER_TICK_US);
+}
+
+/// Routes the current CPU's LAPIC timer to `vector` and arms it once, `us` microseconds ahead.
+pub fn init_timer(vector: u8, us: u64) {
     let uses_tsc_deadline = has_tsc_deadline_timer();
     if uses_tsc_deadline {
         timer_init_tsc_deadline(vector);
@@ -342,27 +361,31 @@ pub fn init_scheduler_timer(vector: u8) {
         timer_init_oneshot(vector);
     }
     SCHEDULER_TIMER_USES_TSC_DEADLINE.store(uses_tsc_deadline as u8, Ordering::Release);
-    rearm_scheduler_timer_tick();
+    rearm_timer_us(us);
 }
 
 /// Rearms the next scheduler tick in one-shot/TSC-deadline mode.
 #[inline]
 pub fn rearm_scheduler_timer_tick() {
-    if !scheduler_timer_active() {
-        return;
+    if scheduler_timer_active() {
+        rearm_timer_us(SCHEDULER_TICK_US);
     }
+}
 
+/// Arms the current CPU's LAPIC timer once, `us` microseconds ahead.
+#[inline]
+pub fn rearm_timer_us(us: u64) {
     if SCHEDULER_TIMER_USES_TSC_DEADLINE.load(Ordering::Acquire) != 0 {
         let hz = tsc::tsc_hz();
         if hz == 0 {
             return;
         }
-        let cycles = ((SCHEDULER_TICK_US as u128) * (hz as u128) / 1_000_000u128)
+        let cycles = ((us as u128) * (hz as u128) / 1_000_000u128)
             .max(1)
             .min(u64::MAX as u128) as u64;
         timer_set_deadline(tsc::read_tsc().wrapping_add(cycles));
     } else {
-        timer_oneshot_us(SCHEDULER_TICK_US);
+        timer_oneshot_us(us);
     }
 }
 
@@ -398,7 +421,7 @@ pub fn calibrate_lapic_timer() {
     TIMER_CALIBRATED.store(true, Ordering::Release);
 }
 
-// ── Send IPI via ICR (xAPIC) ─────────────────────────────────────────────────
+// ── Send IPI via ICR ─────────────────────────────────────────────────────────
 
 /// Waits for previous IPI to be delivered (Poll Delivery Status bit 12)
 #[inline]
@@ -412,46 +435,36 @@ fn icr_wait_delivery() {
     }
 }
 
+/// Sends the interrupt command `low` to `dest_apic_id`.
+fn write_icr(dest_apic_id: u8, low: u32) {
+    if super::is_x2apic() {
+        super::x2apic::x2apic_write_icr(((dest_apic_id as u64) << 32) | low as u64);
+        return;
+    }
+    icr_wait_delivery();
+    // The low half triggers the send: write the destination first.
+    lapic_write(LAPIC_ICR_HIGH, (dest_apic_id as u32) << 24);
+    lapic_write(LAPIC_ICR_LOW, low);
+}
+
 /// Sends an IPI to a specific APIC ID
 pub fn send_ipi(dest_apic_id: u8, vector: u8, delivery_mode: u32) {
-    icr_wait_delivery();
-    // Write high part first (destination)
-    lapic_write(LAPIC_ICR_HIGH, (dest_apic_id as u32) << 24);
-    // Then low part (trigger)
-    lapic_write(
-        LAPIC_ICR_LOW,
-        ICR_LEVEL_ASSERT | delivery_mode | (vector as u32),
-    );
+    write_icr(dest_apic_id, ICR_LEVEL_ASSERT | delivery_mode | (vector as u32));
 }
 
 /// Broadcasts IPI to all CPUs EXCEPT self
 pub fn broadcast_ipi_except_self(vector: u8) {
-    icr_wait_delivery();
-    lapic_write(LAPIC_ICR_HIGH, 0);
-    lapic_write(
-        LAPIC_ICR_LOW,
-        ICR_DEST_OTHER | ICR_LEVEL_ASSERT | ICR_DM_FIXED | (vector as u32),
-    );
+    write_icr(0, ICR_DEST_OTHER | ICR_LEVEL_ASSERT | ICR_DM_FIXED | (vector as u32));
 }
 
 /// Sends INIT IPI (for SMP AP startup)
 pub fn send_init_ipi(dest_apic_id: u8) {
-    icr_wait_delivery();
-    lapic_write(LAPIC_ICR_HIGH, (dest_apic_id as u32) << 24);
-    lapic_write(
-        LAPIC_ICR_LOW,
-        ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL | ICR_DM_INIT,
-    );
+    write_icr(dest_apic_id, ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL | ICR_DM_INIT);
 }
 
 /// Sends STARTUP IPI (for SMP AP startup at address `page`)
 pub fn send_startup_ipi(dest_apic_id: u8, page: u8) {
-    icr_wait_delivery();
-    lapic_write(LAPIC_ICR_HIGH, (dest_apic_id as u32) << 24);
-    lapic_write(
-        LAPIC_ICR_LOW,
-        ICR_LEVEL_ASSERT | ICR_DM_STARTUP | (page as u32),
-    );
+    write_icr(dest_apic_id, ICR_LEVEL_ASSERT | ICR_DM_STARTUP | (page as u32));
 }
 
 /// Initializes complete LAPIC for current CPU

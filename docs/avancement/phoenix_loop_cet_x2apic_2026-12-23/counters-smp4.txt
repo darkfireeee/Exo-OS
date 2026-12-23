@@ -1,0 +1,35 @@
+shell reached after 3 s
+shell round-trip OK before injection
+3653 system call entries sampled over 20 processes
+tasks charged with a lock at entry: none
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  l s   / b i n  
+    | basename  calendar  cat  clear  cp  dd  dirname  echo  exo  exosh  false  grep  ipc-stat  kill  ls  meminfo  mkdir  mv  ps  pwd  rm  rmdir  sleep  stat  sync  syscall-stat  top  touch  tree  true  uname  uptime  wc  whoami
+    | exosh:/$   
+    | exosh:/$  l s   / b i n  
+    | basename  calendar  cat  clear  cp  dd  dirname  echo  exo  exosh  false  grep  ipc-stat  kill  ls  meminfo  mkdir  mv  ps  pwd  rm  rmdir  sleep  stat  sync  syscall-stat  top  touch  tree  true  uname  uptime  wc  whoami
+    | exosh:/$   
+    | exosh:/$  l s   / b i n  
+    | basename  calendar  cat  clear  cp  dd  dirname  echo  exo  exosh  false  grep  ipc-stat  kill  ls  meminfo  mkdir  mv  ps  pwd  rm  rmdir  sleep  stat  sync  syscall-stat  top  touch  tree  true  uname  uptime  wc  whoami
+    | exosh:/$   
+    | exosh:/$  l s   / b i n  
+    | basename  calendar  cat  clear  cp  dd  dirname  echo  exo  exosh  false  grep  ipc-stat  kill  ls  meminfo  mkdir  mv  ps  pwd  rm  rmdir  sleep  stat  sync  syscall-stat  top  touch  tree  true  uname  uptime  wc  whoami
+    | exosh:/$   
+    | exosh:/$  l s   / b i n  
+    | basename  calendar  cat  clear  cp  dd  dirname  echo  exo  exosh  false  grep  ipc-stat  kill  ls  meminfo  mkdir  mv  ps  pwd  rm  rmdir  sleep  stat  sync  syscall-stat  top  touch  tree  true  uname  uptime  wc  whoami
+    | exosh:/$  e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x143d02 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x212db2 ap_entry+0x6b2
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x212cd3 ap_entry+0x5d3
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x212cd3 ap_entry+0x5d3
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 0
+shell answers after injection: True
+VERDICT: SURVIVED

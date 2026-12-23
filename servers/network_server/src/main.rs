@@ -185,7 +185,7 @@ impl NetworkService {
         let mut polls = 0usize;
         while self.iface.poll_one(&mut self.device, &self.pool) {
             polls += 1;
-            if polls >= 32 {
+            if polls >= 64 {
                 break;
             }
         }
@@ -741,7 +741,11 @@ impl NetworkService {
         } else {
             let only_arp_sent = self.iface.poll_egress(&mut self.device, &self.pool);
             self.driver.flush_tx(&mut self.device, &self.pool);
-            if only_arp_sent && !data.is_empty() && data.len() <= NET_INLINE_DATA_MAX {
+            if only_arp_sent
+                && snapshot.kind != SocketKind::Tcp
+                && !data.is_empty()
+                && data.len() <= NET_INLINE_DATA_MAX
+            {
                 self.pending_arp.active = true;
                 self.pending_arp.snapshot = snapshot;
                 self.pending_arp.len = data.len();
@@ -763,7 +767,7 @@ impl NetworkService {
         let mut polls = 0usize;
         while self.iface.poll_one(&mut self.device, &self.pool) {
             polls += 1;
-            if polls >= 16 {
+            if polls >= 64 {
                 break;
             }
         }

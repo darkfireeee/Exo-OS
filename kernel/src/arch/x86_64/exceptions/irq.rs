@@ -70,16 +70,23 @@ pub unsafe extern "C" fn do_irq_timer(frame: *mut ExceptionFrame) {
         return;
     }
 
+    let cpu_id = current_cpu_id_checked();
+    if cpu_id != 0 {
+        // APs do not schedule tasks: their timer only serves the stall watch.
+        crate::exophoenix::stall_watch::on_timer();
+        return;
+    }
+
     crate::arch::x86_64::apic::local_apic::rearm_scheduler_timer_tick();
 
     // 2. Scheduler tick: advances CPU quanta and decides preemption.
-    let cpu_id = current_cpu_id_checked();
     let tcb_ptr = current_tcb_raw_checked();
     // SAFETY: scheduler_tick is thread-safe; implicit cli in IRQ handler.
     unsafe {
         scheduler_tick(cpu_id, tcb_ptr as *mut u8);
     }
     drop(scope);
+    crate::exophoenix::stall_watch::on_bsp_tick(frame);
 
     // 3. If returning to Ring 3: check preemption + signals.
     if frame.from_userspace() {

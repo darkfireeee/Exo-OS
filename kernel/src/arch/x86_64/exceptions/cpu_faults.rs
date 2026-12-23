@@ -48,7 +48,9 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
     EXC_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
     NMI_COUNT.fetch_add(1, Ordering::Relaxed);
 
-    if crate::exophoenix::resurrection::handle_nmi(frame) {
+    if crate::exophoenix::resurrection::handle_nmi(frame)
+        || crate::exophoenix::stall_watch::handle_nmi(frame)
+    {
         return;
     }
 

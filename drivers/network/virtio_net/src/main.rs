@@ -15,7 +15,8 @@ mod virtqueue;
 
 use grant_bridge::VirtioNetGrantBridge;
 use config::{
-    PAGE_SIZE, VIRTIO_F_VERSION_1, VIRTIO_NET_F_MAC, VIRTIO_PCI_COMMON_DEVICE_FEATURE,
+    PAGE_SIZE, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VIRTIO_NET_F_MAC,
+    VIRTIO_PCI_COMMON_DEVICE_FEATURE,
     VIRTIO_PCI_COMMON_DEVICE_FEATURE_SELECT, VIRTIO_PCI_COMMON_DEVICE_STATUS,
     VIRTIO_PCI_COMMON_DRIVER_FEATURE, VIRTIO_PCI_COMMON_DRIVER_FEATURE_SELECT,
     VIRTIO_PCI_COMMON_QUEUE_DESC, VIRTIO_PCI_COMMON_QUEUE_DEVICE, VIRTIO_PCI_COMMON_QUEUE_DRIVER,
@@ -110,8 +111,44 @@ impl VirtioHardware {
         self.irq_line = dev.irq_line;
         debug_write(b"virtio_net_driver: pci capabilities ready\n");
 
+        self.rx_queue = Virtqueue::init(VRING_QUEUE_SIZE).map_err(|_| syscall::ENOMEM)?;
+        self.tx_queue = Virtqueue::init(VRING_QUEUE_SIZE).map_err(|_| syscall::ENOMEM)?;
+        // SAFETY: PCI capabilities and DMA virtqueues are mapped and ready.
+        unsafe {
+            self.configure_device_and_queues()?;
+        }
+        self.irq_reg_id =
+            interrupt::register_irq(self.irq_line, SERVER_ENDPOINT_ID, self.bdf_raw).unwrap_or(0);
+        self.online = true;
+        Ok(())
+    }
+
+    /// Resets the VirtIO-PCI modern device and polls until `device_status == 0`
+    /// per OASIS VirtIO 1.2/1.3 §2.4.1 & §4.1.4.3.2 so all in-flight DMA is quiesced.
+    unsafe fn reset_device(&self) -> Result<(), i64> {
+        // SAFETY: `self.common_cfg` is valid mapped VirtIO common config MMIO.
         unsafe {
             write8(self.common_cfg, VIRTIO_PCI_COMMON_DEVICE_STATUS, 0);
+        }
+        let mut spins = 0usize;
+        while spins < 1_000_000 {
+            // SAFETY: polling status register after reset write.
+            if unsafe { read8(self.common_cfg, VIRTIO_PCI_COMMON_DEVICE_STATUS) } == 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        Err(syscall::EAGAIN)
+    }
+
+    /// Runs the VirtIO 1.2/1.3 §3.1.1 initialization sequence (reset -> ACK -> DRIVER ->
+    /// feature negotiation -> FEATURES_OK read-back -> queue programming -> DRIVER_OK).
+    unsafe fn configure_device_and_queues(&mut self) -> Result<(), i64> {
+        // SAFETY: caller ensures PCI MMIO and virtqueue allocations are valid.
+        unsafe {
+            self.reset_device()?;
+            self.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
             self.set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
             let offered = self.read_features();
@@ -119,7 +156,8 @@ impl VirtioHardware {
                 self.fail_device();
                 return Err(syscall::ENODEV);
             }
-            self.negotiated_features = offered & (VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC);
+            self.negotiated_features =
+                offered & (VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC);
             self.write_features(self.negotiated_features);
             self.set_status(
                 VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
@@ -132,14 +170,9 @@ impl VirtioHardware {
                 return Err(syscall::ENODEV);
             }
 
-            self.rx_queue = Virtqueue::init(VRING_QUEUE_SIZE).map_err(|_| syscall::ENOMEM)?;
-            self.tx_queue = Virtqueue::init(VRING_QUEUE_SIZE).map_err(|_| syscall::ENOMEM)?;
             self.rx_notify = self.setup_queue(RX_QUEUE, &self.rx_queue)?;
             self.tx_notify = self.setup_queue(TX_QUEUE, &self.tx_queue)?;
             self.mac = mac::read_mac(self.device_cfg, self.negotiated_features);
-            self.irq_reg_id =
-                interrupt::register_irq(self.irq_line, SERVER_ENDPOINT_ID, self.bdf_raw)
-                    .unwrap_or(0);
             self.set_status(
                 VIRTIO_STATUS_ACKNOWLEDGE
                     | VIRTIO_STATUS_DRIVER
@@ -147,8 +180,6 @@ impl VirtioHardware {
                     | VIRTIO_STATUS_DRIVER_OK,
             );
         }
-
-        self.online = true;
         Ok(())
     }
 
@@ -240,12 +271,37 @@ impl VirtioHardware {
             return;
         }
         // T12-002: Validation of provided IOVA addresses
-        if init.rx_base_iova == 0 || init.tx_base_iova == 0
+        if init.rx_base_iova == 0
+            || init.tx_base_iova == 0
             || init.rx_base_iova % PAGE_SIZE as u64 != 0
             || init.tx_base_iova % PAGE_SIZE as u64 != 0
             || init.pool_count == 0
         {
             return;
+        }
+        let reinit = self.online && (self.pool_ready || self.rx_queue.free_count < self.rx_queue.queue_size);
+        if reinit {
+            // Re-initializing after network_server restart (e.g., ExoPhoenix COLD_RESPAWN):
+            // quiesce VirtIO device via reset so hardware drops all stale RX/TX descriptors
+            // pointing at the revoked old NetBufPool before rebinding the fresh pool.
+            self.pool_ready = false;
+            // SAFETY: device is online and `common_cfg` / DMA rings are valid.
+            let reconfig_ok = unsafe {
+                if self.reset_device().is_err() {
+                    false
+                } else {
+                    self.rx_queue.reset_rings();
+                    self.tx_queue.reset_rings();
+                    self.rx_pool_for_head = [INVALID_POOL; 256];
+                    self.tx_pool_for_head = [INVALID_POOL; 256];
+                    self.configure_device_and_queues().is_ok()
+                }
+            };
+            if !reconfig_ok {
+                debug_write(b"virtio_net_driver: reinit failed\n");
+                return;
+            }
+            debug_write(b"virtio_net_driver: reinit clean\n");
         }
         state.apply_driver_init(init);
         self.rx_base_iova = init.rx_base_iova;
@@ -260,6 +316,7 @@ impl VirtioHardware {
                 let _ = self.submit_rx_slot(idx as u16);
                 idx += 1;
             }
+            // SAFETY: RX descriptors were submitted via `add_chain` with Release barrier.
             unsafe { Virtqueue::notify(self.rx_notify, RX_QUEUE) };
         }
         self.send_mac_reply();

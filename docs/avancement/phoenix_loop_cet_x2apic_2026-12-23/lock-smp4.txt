@@ -1,0 +1,23 @@
+shell reached after 4 s
+shell round-trip OK before injection
+injection point: OpenFileTable>::close_on_exec = 0x118a90
+vCPU0 stopped in Ring 0, pid 22, at <exo_os_kernel::process::core::pcb::file_table::OpenFileTable>::close_on_exec+0x0
+rip -> 0x10417b, existing `ud2` bytes 0f0b (after __exo_sigreturn_trampoline+0x9); .text untouched
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+    | [ExoPhoenix] Faute Ring 0 : Invalid Opcode kernel pid=0x0000000000000016 rip=0x000000000010417b -> arrêt, verrou noyau tenu
+    | [KERNEL_PANIC_EXC] Invalid Opcode kernel rip=0x000000000010417b cs=0x0000000000000008 err=0x0000000000000000 cr2=0x00007ffffffeb988 cpu=0x0000000000000000
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 0
+shell answers after injection: False
+VERDICT: DID NOT SURVIVE
+EXPECTED HALT: explicit reason given

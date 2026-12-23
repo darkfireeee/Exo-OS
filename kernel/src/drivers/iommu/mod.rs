@@ -19,6 +19,14 @@ pub fn ensure_domain_for_pid(pid: u32) -> Result<IommuDomainId, ()> {
     pid_domain_registry::IOMMU_DOMAIN_REGISTRY.ensure_domain(pid)
 }
 
+pub fn bind_pid_to_nic_domain(
+    pid: u32,
+    domain: IommuDomainId,
+    is_primary: bool,
+) -> Result<IommuDomainId, ()> {
+    pid_domain_registry::IOMMU_DOMAIN_REGISTRY.bind_pid_to_shared_domain(pid, domain, is_primary)
+}
+
 pub fn domain_of_pid(pid: u32) -> Result<IommuDomainId, ()> {
     pid_domain_registry::IOMMU_DOMAIN_REGISTRY.domain_of_pid(pid)
 }
@@ -29,6 +37,20 @@ pub fn pid_of_domain(domain: IommuDomainId) -> Option<u32> {
 
 pub fn release_domain_for_pid(pid: u32) {
     pid_domain_registry::IOMMU_DOMAIN_REGISTRY.release_domain(pid);
+}
+
+pub fn revoke_nic_vtd_for_pid(pid: u32) {
+    let Some(bdf) = crate::drivers::device_claims::bdf_of_pid(pid) else {
+        return;
+    };
+    if crate::drivers::pci_cfg::is_pci_network_bdf(bdf.bus, bdf.dev, bdf.func)
+        && crate::memory::dma::iommu::INTEL_VTD.is_initialized()
+    {
+        let devfn = (bdf.dev << 3) | (bdf.func & 0x7);
+        // SAFETY: Ring 0 driver teardown after bus-master disable; revokes hardware
+        // VT-d ContextEntry before unmapping SLPT entries and freeing DMA frames.
+        let _ = unsafe { crate::memory::dma::iommu::INTEL_VTD.revoke_device_bdf(bdf.bus, devfn) };
+    }
 }
 
 pub fn force_disable_domain(domain: IommuDomainId) {

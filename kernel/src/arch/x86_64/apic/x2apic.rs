@@ -35,6 +35,12 @@ pub const X2APIC_TIMER_CCR: u32 = X2APIC_BASE + 0x39;
 pub const X2APIC_TIMER_DCR: u32 = X2APIC_BASE + 0x3E;
 pub const X2APIC_SELF_IPI: u32 = X2APIC_BASE + 0x3F; // Self-IPI (x2APIC only)
 
+/// MSR of the register found at offset `reg` in xAPIC mode.
+#[inline(always)]
+pub const fn msr_of(reg: u32) -> u32 {
+    X2APIC_BASE + (reg >> 4)
+}
+
 const MSR_IA32_APICBASE: u32 = 0x001B;
 const APICBASE_ENABLE: u64 = 1 << 11;
 const APICBASE_EXTD: u64 = 1 << 10;
@@ -67,6 +73,8 @@ pub fn x2apic_write32(reg: u32, val: u32) {
 /// Writes 64-bit ICR (single IPI send — no waiting for delivery status in x2APIC)
 #[inline(always)]
 pub fn x2apic_write_icr(val: u64) {
+    // Unlike an MMIO write, this WRMSR may overtake the stores the target is about to read.
+    crate::arch::x86_64::memory_barrier();
     // SAFETY: MSR X2APIC_ICR is write-only in x2APIC
     unsafe {
         msr::write_msr(X2APIC_ICR, val);
@@ -82,9 +90,13 @@ pub fn x2apic_write_icr(val: u64) {
 /// deliver interrupts to unregistered IDT vectors → #GP.
 pub fn mask_all_lvt_x2apic() {
     const MASKED: u32 = 0x0001_0000; // bit 16 = mask
-    x2apic_write32(X2APIC_LVT_THERMAL, MASKED);
-    x2apic_write32(X2APIC_LVT_PERF, MASKED);
-    x2apic_write32(X2APIC_LVT_CMCI, MASKED);
+    // Touching an LVT entry the CPU lacks raises #GP in this mode: ask how many it has.
+    let max_lvt = (x2apic_read32(X2APIC_VER) >> 16) & 0xFF;
+    for (msr, index) in [(X2APIC_LVT_PERF, 4), (X2APIC_LVT_THERMAL, 5), (X2APIC_LVT_CMCI, 6)] {
+        if max_lvt >= index {
+            x2apic_write32(msr, MASKED);
+        }
+    }
     x2apic_write32(X2APIC_LVT_LINT0, MASKED);
     x2apic_write32(X2APIC_LVT_LINT1, 0x0000_0400); // NMI, unmasked
     x2apic_write32(X2APIC_LVT_ERROR, 0x0000_00FE); // vector 0xFE, unmasked

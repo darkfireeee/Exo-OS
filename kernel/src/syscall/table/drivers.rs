@@ -666,7 +666,28 @@ pub fn sys_pci_claim(
         caller_pid,
     ) {
         Ok(()) => {
-            if crate::drivers::iommu::ensure_domain_for_pid(owner_pid).is_err() {
+            let bind_res = if let Some(pci_addr) = bdf {
+                if crate::drivers::is_pci_network_bdf(
+                    pci_addr.bus(),
+                    pci_addr.device(),
+                    pci_addr.function(),
+                ) {
+                    crate::security::exoseal::ensure_nic_translated_domain_for_bdf(
+                        pci_addr.bus(),
+                        pci_addr.device(),
+                        pci_addr.function(),
+                    )
+                    .ok_or(())
+                    .and_then(|nic_dom| {
+                        crate::drivers::iommu::bind_pid_to_nic_domain(owner_pid, nic_dom, true)
+                    })
+                } else {
+                    crate::drivers::iommu::ensure_domain_for_pid(owner_pid)
+                }
+            } else {
+                crate::drivers::iommu::ensure_domain_for_pid(owner_pid)
+            };
+            if bind_res.is_err() {
                 let _ = crate::drivers::release_claim_for_owner(owner_pid);
                 return EAGAIN;
             }

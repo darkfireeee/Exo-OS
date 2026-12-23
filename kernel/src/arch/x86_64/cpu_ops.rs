@@ -139,6 +139,21 @@ pub unsafe fn write_cr0(val: u64) {
     core::arch::asm!("mov cr0, {}", in(reg) val, options(nostack, nomem));
 }
 
+/// Gives `CR0` its required value on the current CPU. Every CPU must call it once at startup.
+///
+/// - `WP`: Ring 0 obeys read-only pages. Boot loaders and INIT may leave it clear, and without it
+///   the kernel could overwrite its own code.
+/// - `CD` and `NW` cleared: an AP may leave INIT with its caches off, which suspends coherency.
+///
+/// # Safety
+/// Must be called in Ring 0, before the CPU relies on data shared with another one.
+pub unsafe fn init_cr0() {
+    const WP: u64 = 1 << 16;
+    const NW: u64 = 1 << 29;
+    const CD: u64 = 1 << 30;
+    write_cr0((read_cr0() | WP) & !(CD | NW));
+}
+
 /// Executes `clts` (clears `CR0.TS`).
 ///
 /// # Safety

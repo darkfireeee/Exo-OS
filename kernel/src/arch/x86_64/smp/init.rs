@@ -154,6 +154,7 @@ fn boot_ap(cpu_id: u32, dest_apic_id: u8) -> bool {
 /// Called strictly from trampoline, in single-threaded context for this CPU.
 #[no_mangle]
 pub unsafe extern "C" fn ap_entry(cpu_id: u32, lapic_id: u32, kernel_stack_top: u64) -> ! {
+    super::super::init_cr0();
     while !super::super::arch_initialized() {
         core::hint::spin_loop();
     }
@@ -198,11 +199,16 @@ pub unsafe extern "C" fn ap_entry(cpu_id: u32, lapic_id: u32, kernel_stack_top: 
     write_trampoline_u32(HANDSHAKE_OFFSET, AP_ALIVE_MAGIC);
     core::sync::atomic::fence(Ordering::Release);
 
-    // 9. Enable interrupts and enter IPI-servicing idle loop
-    // SAFETY: all structures are initialized on this AP
-    core::arch::asm!("sti", options(nostack, nomem));
-
+    // 9. IPI-servicing idle loop. The first AP also watches the BSP once boot is complete.
+    let mut watching = false;
     loop {
-        core::arch::asm!("hlt", options(nostack, nomem));
+        // SAFETY: all structures are initialized on this AP. With interrupts off, the wakeup IPI
+        // cannot slip between the test and `hlt`: `sti` only takes effect after `hlt` starts.
+        core::arch::asm!("cli", options(nostack, nomem));
+        if !watching && crate::exophoenix::stall_watch::wants_watcher(cpu_id) {
+            crate::exophoenix::stall_watch::arm_watcher();
+            watching = true;
+        }
+        core::arch::asm!("sti", "hlt", options(nostack, nomem));
     }
 }

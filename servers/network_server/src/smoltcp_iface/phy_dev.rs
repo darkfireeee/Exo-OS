@@ -50,8 +50,10 @@ impl<'dev> Device for ExoSmoltcpDevice<'dev> {
         }
 
         let rx = self.device.borrow_mut().pop_rx_for_stack()?;
-        let tx_idx = self.alloc_tx();
 
+        // Do NOT eagerly allocate a TX pool slot on every incoming frame: pure RX packets
+        // (such as TCP ACKs or data segments) drop the TxToken without consuming it.
+        // Allocate lazily inside `TxToken::consume` only if smoltcp actually emits a reply.
         Some((
             ExoRxToken {
                 device: &self.device,
@@ -61,7 +63,8 @@ impl<'dev> Device for ExoSmoltcpDevice<'dev> {
             ExoTxToken {
                 device: &self.device,
                 pool: self.pool,
-                pool_idx: tx_idx,
+                pool_idx: None,
+                lazy_alloc: true,
             },
         ))
     }
@@ -72,6 +75,7 @@ impl<'dev> Device for ExoSmoltcpDevice<'dev> {
             device: &self.device,
             pool: self.pool,
             pool_idx: Some(pool_idx),
+            lazy_alloc: false,
         })
     }
 
@@ -80,7 +84,7 @@ impl<'dev> Device for ExoSmoltcpDevice<'dev> {
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit =
             ETHERNET_MTU_WITH_HEADER.min(PAGE_SIZE.saturating_sub(self.pool.hdr_size()));
-        caps.max_burst_size = Some(16);
+        caps.max_burst_size = Some(64);
         caps
     }
 }
@@ -97,6 +101,7 @@ impl RxToken for ExoRxToken<'_, '_> {
         F: FnOnce(&[u8]) -> R,
     {
         let len = (self.rx.len as usize).min(PAGE_SIZE.saturating_sub(self.pool.hdr_size()));
+        // SAFETY: `self.rx.pool_idx` is a validated RX pool index owned by network_server until `release_rx`.
         let payload = unsafe {
             core::slice::from_raw_parts(
                 self.pool.rx_payload_ptr_mut(self.rx.pool_idx as usize),
@@ -118,16 +123,33 @@ pub(super) struct ExoTxToken<'a, 'dev> {
     pub(super) device: &'a RefCell<&'dev mut ExoNetDevice>,
     pub(super) pool: &'dev NetBufPool,
     pool_idx: Option<u16>,
+    lazy_alloc: bool,
+}
+
+impl Drop for ExoTxToken<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(pool_idx) = self.pool_idx.take() {
+            self.pool.tx_free(pool_idx);
+        }
+    }
 }
 
 impl TxToken for ExoTxToken<'_, '_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
+    fn consume<R, F>(mut self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
         let max_len = PAGE_SIZE.saturating_sub(self.pool.hdr_size());
         let len = len.min(max_len);
-        if let Some(pool_idx) = self.pool_idx {
+        let pool_idx = self.pool_idx.take().or_else(|| {
+            if self.lazy_alloc && self.pool.ready() {
+                self.pool.tx_alloc()
+            } else {
+                None
+            }
+        });
+        if let Some(pool_idx) = pool_idx {
+            // SAFETY: `pool_idx` was allocated exclusively from `self.pool` and `hdr_size <= PAGE_SIZE`.
             unsafe {
                 core::ptr::write_bytes(
                     self.pool.tx_header_ptr_mut(pool_idx as usize),
@@ -135,6 +157,7 @@ impl TxToken for ExoTxToken<'_, '_> {
                     self.pool.hdr_size(),
                 );
             }
+            // SAFETY: `pool_idx` is exclusively owned and `hdr_size + len <= PAGE_SIZE`.
             let payload = unsafe {
                 core::slice::from_raw_parts_mut(
                     self.pool.tx_payload_ptr_mut(pool_idx as usize),

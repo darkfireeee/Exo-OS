@@ -95,6 +95,9 @@ impl VirtioNet {
         self.rx_base_iova = init.rx_base_iova;
         self.tx_base_iova = init.tx_base_iova;
         self.hdr_size = init.hdr_size as usize;
+        self.mode = TransferMode::Interrupt;
+        self.rx_to_network = LocalRing::new();
+        self.tx_from_network = LocalRing::new();
         self.populate_rx_descriptors();
     }
 

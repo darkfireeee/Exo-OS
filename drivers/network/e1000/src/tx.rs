@@ -1,8 +1,10 @@
+use core::sync::atomic::{fence, Ordering};
+
 use crate::regs::{DESC_STATUS_DD, TX_CMD_EOP, TX_CMD_IFCS, TX_CMD_RS};
 
 pub const TX_RING_SIZE: usize = 256;
 
-#[repr(C, packed)]
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TxDesc {
     pub addr: u64,
@@ -13,6 +15,8 @@ pub struct TxDesc {
     pub csum_start: u8,
     pub special: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<TxDesc>() == 16);
 
 impl TxDesc {
     pub const fn empty() -> Self {
@@ -56,11 +60,13 @@ impl TxRing {
         self.tail = 0;
         let mut idx = 0usize;
         while idx < TX_RING_SIZE {
+            // SAFETY: caller guarantees `virt` covers TX_RING_SIZE DMA descriptors.
             unsafe {
                 core::ptr::write_volatile(self.desc.add(idx), TxDesc::empty());
             }
             idx += 1;
         }
+        fence(Ordering::Release);
     }
 
     pub unsafe fn prepare(&mut self, addr: u64, len: u16) -> Option<usize> {
@@ -68,17 +74,27 @@ impl TxRing {
             return None;
         }
         let idx = self.tail & (TX_RING_SIZE - 1);
-        let desc = unsafe { &mut *self.desc.add(idx) };
-        if desc.status & DESC_STATUS_DD == 0 {
+        // SAFETY: `idx < TX_RING_SIZE`; volatile read checks hardware DD completion bit.
+        let desc_ptr = unsafe { self.desc.add(idx) };
+        let status = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*desc_ptr).status)) };
+        if status & DESC_STATUS_DD == 0 {
             return None;
         }
-        desc.addr = addr;
-        desc.length = len;
-        desc.csum_offset = 0;
-        desc.cmd = TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS;
-        desc.status = 0;
-        desc.csum_start = 0;
-        desc.special = 0;
+        fence(Ordering::Acquire);
+        let next_desc = TxDesc {
+            addr,
+            length: len,
+            csum_offset: 0,
+            cmd: TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS,
+            status: 0,
+            csum_start: 0,
+            special: 0,
+        };
+        // SAFETY: `desc_ptr` is valid; volatile write publishes TX descriptor prior to TDT doorbell.
+        unsafe {
+            core::ptr::write_volatile(desc_ptr, next_desc);
+        }
+        fence(Ordering::Release);
         self.tail = (self.tail + 1) & (TX_RING_SIZE - 1);
         Some(idx)
     }
@@ -87,7 +103,14 @@ impl TxRing {
         if self.desc.is_null() || idx >= TX_RING_SIZE {
             return false;
         }
-        let desc = unsafe { &*self.desc.add(idx) };
-        desc.status & DESC_STATUS_DD != 0
+        // SAFETY: `idx < TX_RING_SIZE`; volatile read prevents compiler hoisting in spin-wait loop.
+        let desc_ptr = unsafe { self.desc.add(idx) };
+        let done = (unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*desc_ptr).status)) }
+            & DESC_STATUS_DD)
+            != 0;
+        if done {
+            fence(Ordering::Acquire);
+        }
+        done
     }
 }
