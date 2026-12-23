@@ -54,6 +54,9 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 
 ## Ce qui reste ouvert
 
+Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
+[MANQUES-PAR-MODULE.md](MANQUES-PAR-MODULE.md).
+
 | Numéro | Sujet |
 |---|---|
 | SEC-05, HW-09 | Racine ExoFS non signée ; introuvable sur NVMe ou SATA par `exo-boot` |
