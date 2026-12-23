@@ -1,6 +1,6 @@
 # Démarrage vérifié — 23 décembre 2026
 
-Corrections SEC-03, SEC-04, FS-01 et HW-04 de
+Corrections SEC-03, SEC-04, HW-10 et HW-04 de
 [`docs/CORRECTIONS-REGISTRE.md`](../../CORRECTIONS-REGISTRE.md).
 
 | Élément | Valeur |

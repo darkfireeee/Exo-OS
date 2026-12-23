@@ -80,7 +80,7 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **SEC-04 · MAJOR · Exécuté — Lancé par `exo-boot`, le noyau recyclait les tables ACPI avant de les lire.** Il ne voyait qu'un cœur sur quatre et pas de VT-d.
   *Corrigé :* cette mémoire n'est plus rendue à l'allocateur (`memory_map.rs`).
 - [ ] **SEC-05 · CRITICAL · Lu — La racine ExoFS n'est pas signée.** La chaîne s'arrête au noyau : qui peut écrire sur le disque peut remplacer `init` ou un serveur. `strict_exec_signatures` ne vérifie que le chemin du fichier, malgré son nom.
-- [x] **FS-01 · MAJOR · Exécuté — La partition ExoFS d'un disque GPT n'était jamais trouvée.** La table était lue en blocs de 4096 octets au lieu de secteurs de 512.
+- [x] **HW-10 · MAJOR · Exécuté — La partition ExoFS d'un disque GPT n'était jamais trouvée** (d'abord notée `FS-01`, un numéro déjà pris dans [CORRECTIONS-EXOFS.md](CORRECTIONS-EXOFS.md)). La table était lue en blocs de 4096 octets au lieu de secteurs de 512.
   *Corrigé :* `partition_scan.rs`, 3 nouveaux tests.
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).

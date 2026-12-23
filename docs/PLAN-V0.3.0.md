@@ -73,10 +73,10 @@ Aucune n'a été trouvée par un test unitaire, alors qu'il y en avait déjà en
 | SEC-03 : `exo-boot` ne savait pas démarrer un noyau valide | Premier essai réel | Démarrage dans QEMU |
 | SEC-04 : tables ACPI écrasées avant d'être lues | Comparaison de deux journaux | Démarrage, en comptant les cœurs |
 | HW-06, HW-07 : plantage en x2APIC et avec CET | Émulation d'un autre processeur | Démarrage sur plusieurs modèles |
-| FS-01 : partition GPT jamais trouvée | Premier disque réel | Unitaire, avec la vraie taille de bloc |
+| HW-10 : partition GPT jamais trouvée | Premier disque réel | Unitaire, avec la vraie taille de bloc |
 | Les 5 défauts ExoFS du §6 | Mesures et QEMU | Panne : coupure à chaque instant |
 
-FS-01 avait pourtant ses tests : le disque simulé utilisait des blocs de 512 octets, le vrai pilote
+HW-10 avait pourtant ses tests : le disque simulé utilisait des blocs de 512 octets, le vrai pilote
 4 096. **Un test doit reprendre les conditions réelles, sinon il rassure à tort.**
 
 ---
@@ -170,18 +170,28 @@ moins un test dans `kernel/src/fs/exofs/tests/test_save.rs` (vu en échec avant 
 | Natif / POSIX | Les deux couches voient les mêmes fichiers |
 | Programme remplacé | Se lance tout de suite dans sa nouvelle version |
 
-**Vérifié à part dans cette session**, sur l'image fusionnée (QEMU 10.2.1, disque VirtIO) :
+**Vérifié à part dans cette session**, sur l'image fusionnée (QEMU 8.2.2, disque VirtIO) :
 
 - 60 coupures de courant au hasard (`blklogwrites`, deux jeux de points), reconstruction partielle du
   disque, redémarrage : 60 sur 60 saines. Le même banc sur `main` juste avant le correctif (`6b31d19`)
-  casse 16 fois sur 24 (fichiers mélangés, déplacements perdus, un `sync` qui répond `errno -5`).
-- Noms conservés après `mv` de dossier, après redémarrage ; place rendue par `rm` ; un `sync` lent de
-  188 Mo n'arrête plus la machine (FS-32).
+  casse 16 fois sur 24 (fichiers mélangés, déplacements perdus).
+- Noms conservés après `mv` de dossier, après redémarrage ; place rendue par `rm` (l'ancien noyau répond
+  `errno -5` au troisième gros fichier).
+- Un `sync` lent, 12 Mo sur un disque bridé à 400 Ko/s, prend 32 s sans arrêter la machine (FS-32). L'essai
+  avec 188 Mo est celui de l'autre session.
+
+**Trouvés ensuite et corrigés :** un fichier de plus de 16 Mo ne se rouvrait pas (FS-33), copier un fichier de
+12 Mo arrêtait la machine (FS-34), `rmdir` sur un gros fichier la figeait (FS-35).
+*Leçon pour les tests :* les essais avec `/dev/zero` ne prouvaient rien, car une page vide n'est pas gardée en
+mémoire. Un test de stockage écrit un contenu qui n'est ni vide ni répété, et le relit octet par octet.
+Les tests sur PC n'ont pas non plus les limites de l'allocateur du noyau : il faut les y reproduire.
+
+**Test instable à réparer avant de compter les tests :** `ipc::rpc::raw::tests::test_call_raw_roundtrip_stress`
+échoue parfois quand le PC est chargé (3 fois sur 24 sur `1c61112`, avant ces corrections ; jamais sur 6 essais
+seul). `recv_raw` abandonne après un nombre de tours de boucle, pas après une durée.
 
 **Restent ouverts** (décision de l'humain) :
 
-- **FS-33 · MAJOR · nouveau :** un fichier de plus de 16 Mo ne se rouvre pas après un redémarrage
-  (`errno -12`) ; il faut le charger page par page. Aucune donnée perdue, le fichier est bien sur le disque.
 - **FS-31 · MINOR :** la mémoire des `mmap` partagés n'est jamais rendue.
 - **FS-20 à FS-25 :** fonctions absentes (réparation `fsck`, chiffrement utilisable, sommes de contrôle
   du contenu, droits et dates persistants, instantanés sur disque, compression).
