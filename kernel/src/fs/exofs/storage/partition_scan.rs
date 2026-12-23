@@ -33,37 +33,49 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::fs::exofs::storage::virtio_adapter;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use exo_partition::{BlockReader, PartError, Scheme};
 
 /// Resolved ExoFS partition: start LBA (on physical disk) + size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedPartition {
-    /// Start LBA of the partition on the physical device.
+    /// First block of the partition on the physical device.
     pub base_lba: u64,
-    /// Number of sectors in the partition.
+    /// Number of device blocks in the partition.
     pub sectors: u64,
 }
 
+/// Sector size of a GPT on every disk that is not 4K-native.
+const GPT_SECTOR: usize = 512;
+
 /// Adapter: exposes a kernel `Arc<dyn BlockDevice>` to the `exo-partition` parser.
 ///
-/// `exo-partition` always reads blocks of size `block_size()` (GPT header,
-/// then each block of the entry table) — exactly what `read_block`
-/// expects (`buf.len() == block_size`).
+/// A GPT counts in sectors of the disk, while drivers expose 4 KiB blocks to ExoFS. The parser
+/// reads sectors of `sector_size` bytes, taken from the device block that holds them.
 struct ArcDiskReader {
     disk: Arc<dyn BlockDevice>,
-    block_size: usize,
-    num_blocks: u64,
+    sector_size: usize,
 }
 
 impl BlockReader for ArcDiskReader {
     fn block_size(&self) -> usize {
-        self.block_size
+        self.sector_size
     }
     fn num_blocks(&self) -> u64 {
-        self.num_blocks
+        let per_block = self.disk.block_size() as u64 / self.sector_size as u64;
+        self.disk.total_blocks().saturating_mul(per_block)
     }
     fn read_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), PartError> {
-        self.disk.read_block(lba, buf).map_err(|_| PartError::Io)
+        let block_size = self.disk.block_size() as usize;
+        let per_block = (block_size / self.sector_size) as u64;
+        let mut block = Vec::new();
+        block.try_reserve_exact(block_size).map_err(|_| PartError::Io)?;
+        block.resize(block_size, 0);
+        self.disk.read_block(lba / per_block, &mut block).map_err(|_| PartError::Io)?;
+        let start = (lba % per_block) as usize * self.sector_size;
+        let sector = block.get(start..start + buf.len()).ok_or(PartError::Io)?;
+        buf.copy_from_slice(sector);
+        Ok(())
     }
 }
 
@@ -130,49 +142,38 @@ impl BlockDevice for PartitionOffsetDevice {
 /// - `Ok(Some(rp))` : valid GPT with ExoFS ROOT partition fitting within `disk`.
 /// - `Ok(None)`     : raw disk, legacy MBR, GPT without ROOT, or parse error
 ///                    (CRC/signature/anti-OOM guard).
-/// - `Err(InvalidSize)` : ExoFS ROOT partition extends past the physical disk
-///                        end or `start_lba + sectors` overflows `u64`.
+/// - `Err(InvalidSize)` : ExoFS ROOT partition extends past the physical disk end, overflows
+///                        `u64`, or does not start on a device block.
+///
+/// The result is in device blocks.
 pub fn scan_root(disk: &Arc<dyn BlockDevice>) -> Result<Option<ResolvedPartition>, ExofsError> {
     let block_size = disk.block_size() as usize;
-    if block_size < 512 {
+    if block_size < GPT_SECTOR || !block_size.is_multiple_of(GPT_SECTOR) {
         return Ok(None);
     }
-    let num_blocks = disk.total_blocks();
-    let mut reader = ArcDiskReader {
-        disk: Arc::clone(disk),
-        block_size,
-        num_blocks,
-    };
-
-    // Any scan error -> fall back to LBA 0 behavior.
-    let table = match exo_partition::scan(&mut reader) {
-        Ok(table) => table,
-        Err(_) => return Ok(None),
-    };
-
-    // Enable the offset ONLY for a real GPT (legacy MBR is not
-    // reinterpreted, to never alter a differently partitioned disk).
-    if table.scheme != Scheme::Gpt {
-        return Ok(None);
+    // A 4K-native disk has a GPT in 4 KiB sectors; all others use 512 bytes.
+    for sector_size in [block_size, GPT_SECTOR] {
+        let mut reader = ArcDiskReader { disk: Arc::clone(disk), sector_size };
+        // Enable the offset ONLY for a real GPT (legacy MBR is not reinterpreted, to never alter a
+        // differently partitioned disk). Any scan error -> fall back to LBA 0 behavior.
+        let Ok(table) = exo_partition::scan(&mut reader) else {
+            continue;
+        };
+        let root = (table.scheme == Scheme::Gpt).then(|| table.exofs_root()).flatten();
+        let Some(root) = root.filter(|r| r.start_lba != 0 && r.sectors != 0) else {
+            continue;
+        };
+        let per_block = (block_size / sector_size) as u64;
+        let end = root.start_lba.checked_add(root.sectors).ok_or(ExofsError::InvalidSize)?;
+        if end > reader.num_blocks() || !root.start_lba.is_multiple_of(per_block) {
+            return Err(ExofsError::InvalidSize);
+        }
+        return Ok(Some(ResolvedPartition {
+            base_lba: root.start_lba / per_block,
+            sectors: root.sectors / per_block,
+        }));
     }
-
-    let Some(root) = table.exofs_root() else {
-        return Ok(None);
-    };
-    if root.start_lba == 0 || root.sectors == 0 {
-        return Ok(None);
-    }
-    let end = root
-        .start_lba
-        .checked_add(root.sectors)
-        .ok_or(ExofsError::InvalidSize)?;
-    if end > num_blocks {
-        return Err(ExofsError::InvalidSize);
-    }
-    Ok(Some(ResolvedPartition {
-        base_lba: root.start_lba,
-        sectors: root.sectors,
-    }))
+    Ok(None)
 }
 
 /// Resolves the ExoFS ROOT partition on the **global disk** and, if found,
@@ -321,6 +322,51 @@ mod tests {
             .expect("partition ExoFS ROOT trouvée");
         assert_eq!(rp.base_lba, 4096);
         assert_eq!(rp.sectors, 2048);
+    }
+
+    /// Same bytes as a [`MemDisk`], read in 4 KiB blocks: what the storage drivers expose to
+    /// ExoFS, whereas the GPT counts in 512-byte sectors.
+    struct Blocks4k(MemDisk);
+    impl BlockDevice for Blocks4k {
+        fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
+            assert_eq!(buf.len(), 4096);
+            self.0.read_block(lba * 8, buf)
+        }
+        fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
+            self.0.write_block(lba * 8, buf)
+        }
+        fn block_size(&self) -> u32 {
+            4096
+        }
+        fn total_blocks(&self) -> u64 {
+            self.0.total_blocks() / 8
+        }
+        fn flush(&self) -> ExofsResult<()> {
+            Ok(())
+        }
+    }
+
+    fn scan_4k(root_start: u64, root_sectors: u64) -> Result<Option<ResolvedPartition>, ExofsError> {
+        let disk = MemDisk::new(8192);
+        write_gpt(&disk, root_start, root_sectors);
+        let arc: Arc<dyn BlockDevice> = Arc::new(Blocks4k(disk));
+        scan_root(&arc)
+    }
+
+    #[test]
+    fn scan_root_reads_a_512_byte_gpt_on_a_4k_block_device() {
+        // The result is in device blocks: 4096 / 8 and 2048 / 8.
+        assert_eq!(scan_4k(4096, 2048), Ok(Some(ResolvedPartition { base_lba: 512, sectors: 256 })));
+    }
+
+    #[test]
+    fn scan_root_refuses_a_partition_not_aligned_on_device_blocks() {
+        assert_eq!(scan_4k(4097, 2048), Err(ExofsError::InvalidSize));
+    }
+
+    #[test]
+    fn scan_root_keeps_bounds_on_a_4k_block_device() {
+        assert_eq!(scan_4k(4096, 8192), Err(ExofsError::InvalidSize));
     }
 
     #[test]

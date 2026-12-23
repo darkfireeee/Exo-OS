@@ -144,7 +144,7 @@ An `EpochRecord` is `104` bytes and ends with a BLAKE3 checksum. It is written t
 
 ### Reading
 
-The whole file is loaded from disk into `BLOB_CACHE`, then reads are served from RAM. The cache holds up to `256 MiB`. Eviction skips entries that are not yet written; if nothing can be evicted, the call returns `NoSpace` rather than dropping data.
+The whole file is loaded from disk into `BLOB_CACHE`, page by page (no single allocation can exceed `16 MiB`), then reads are served from RAM. The cache holds up to `256 MiB`, or a quarter of the RAM if that is less; a larger file cannot be opened. Eviction skips entries that are not yet written; if nothing can be evicted, the call returns `NoSpace` rather than dropping data.
 
 ### Writing
 

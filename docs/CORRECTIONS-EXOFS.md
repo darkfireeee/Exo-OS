@@ -103,9 +103,26 @@ et un disque simulé. `Lu` = lu dans le code, non exécuté.
   20 fois par seconde. Autre défaut vu au même moment : `sync` répondait une erreur après 60 s d'attente d'un enregistrement
   lent ; il n'abandonne plus que si rien n'avance. Les autres programmes attendent toujours la fin d'un gros `sync`.
   Corrigé : `fix(exofs)` du 23 décembre 2026, sur la réunion avec GitHub.
-- [ ] **FS-33 · MAJOR · QEMU — Un fichier de plus de 16 Mo environ ne se rouvre pas après un redémarrage** (`errno -12`).
-  Il est bien enregistré, mais le noyau le charge dans une seule allocation, et la plus grande possible fait 16 Mo
-  (`BUDDY_MAX_ORDER`). Vu avec 45 Mo et 188 Mo. Il faut le charger page par page, comme il est déjà gardé dans le cache.
+- [x] **FS-33 · MAJOR · QEMU — Un fichier de plus de 16 Mo environ ne se rouvre pas après un redémarrage** (`errno -12`).
+  Il est bien enregistré, mais le noyau le chargeait dans une seule allocation, et la plus grande possible fait 16 Mo
+  (`BUDDY_MAX_ORDER`). Vu avec 45 Mo et 188 Mo. Il est maintenant chargé page par page, et `read`, `pread` et `mmap` le
+  copient par morceaux. Cela ne suffisait pas : voir FS-34.
+  Corrigé : `fix(exofs)` du 23 décembre 2026.
+- [x] **FS-34 · CRITICAL · QEMU — Copier un fichier de 12 Mo arrête la machine** (`ALLOC ERROR size=4096`).
+  Le registre des grandes allocations du noyau a 4 096 places pour tout le système, et chaque page du cache de fichiers en
+  prenait une (et 8 Ko de mémoire pour 4) : pas plus de 16 Mo de contenu en mémoire, tous fichiers réunis, au lieu des
+  256 Mo prévus. Une page vide n'est pas gardée : les essais avec `/dev/zero` ne pouvaient pas le voir. Une allocation d'une
+  page prend maintenant directement une page physique. Le cache est aussi limité au quart de la mémoire, et une lecture ou une
+  écriture de fichier qui ne trouve plus de page répond une erreur, sans rien changer au fichier.
+  Corrigé : `fix(memory)` du 23 décembre 2026.
+- [x] **FS-35 · CRITICAL · QEMU — `rmdir` sur un gros fichier fige la machine**, sans aucun droit particulier. Pour savoir si
+  c'était un dossier, le noyau essayait de le lire d'un bloc ; l'échec passait pour un fichier absent du cache, et il
+  recommençait sans fin, interruptions coupées. Même chemin pour `cat gros/x` ou `mkdir gros/x`. Seul l'en-tête est lu
+  maintenant (réponse : `ENOTDIR`), et un manque de mémoire n'est plus pris pour une absence.
+  Corrigé : `fix(exofs)` du 23 décembre 2026.
+- [x] **FS-36 · MAJOR · Lu — Un `mmap` privé donnait des zéros à la place du fichier** quand sa lecture échouait, par exemple
+  au-delà de 16 Mo d'un coup. L'appel échoue maintenant.
+  Corrigé : `fix(exofs)` du 23 décembre 2026.
 - [ ] **FS-31 · MINOR · Lu — Les pages d'un `mmap` partagé ne sont jamais rendues à la mémoire** (`SHARED_BLOB_FRAMES`), même
   quand plus aucun programme ne les utilise. Aucune donnée n'est en jeu. Il faut que la mémoire virtuelle compte les
   utilisateurs de chaque page.

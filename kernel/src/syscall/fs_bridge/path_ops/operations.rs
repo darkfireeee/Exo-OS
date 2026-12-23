@@ -385,7 +385,11 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     check_fs_mutation_access(&normalized_path, pid)?;
     let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
-    let (blob_id, _kind) = path_entry(&normalized_path)?;
+    let (blob_id, kind) = path_entry(&normalized_path)?;
+    // Not loaded to find out: a file may be larger than one allocation.
+    if kind != PATH_INDEX_KIND_DIR && !blob_is_directory_by_id(&blob_id) {
+        return Err(FsBridgeError::NotDir);
+    }
     let data = snapshot_blob(&blob_id)?;
     let entry_count = path_index_entry_count(&data).ok_or(FsBridgeError::NotDir)?;
     if entry_count != 0 {

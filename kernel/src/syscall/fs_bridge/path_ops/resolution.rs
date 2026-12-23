@@ -93,6 +93,13 @@ pub fn ensure_root_directory() -> Result<(), FsBridgeError> {
 
 /// Serialized list of a directory, from the cache or the disk.
 fn directory_list(blob_id: &BlobId) -> Result<alloc::sync::Arc<[u8]>, FsBridgeError> {
+    // The header first: a path may go through a large file, which cannot be loaded in one
+    // piece, and does not have to be.
+    let header = blob_load::read_at(blob_id, 0, size_of::<PathIndexHeader>())
+        .map_err(exofs_to_bridge_error)?;
+    if !blob_is_directory(&header) {
+        return Err(FsBridgeError::NotDir);
+    }
     let list = blob_load::content(blob_id)
         .map_err(exofs_to_bridge_error)?
         .ok_or(FsBridgeError::NotFound)?;
@@ -257,8 +264,7 @@ pub fn ensure_directory_chain(path: &[u8]) -> Result<(), FsBridgeError> {
                     continue;
                 }
 
-                let data = snapshot_blob(&blob_id)?;
-                if !blob_is_directory(&data) {
+                if !blob_is_directory_by_id(&blob_id) {
                     return Err(FsBridgeError::NotDir);
                 }
             }

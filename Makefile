@@ -7,7 +7,7 @@
 #   make qemu    → launch QEMU from the ISO (x86_64, 4 GiB RAM, stdio serial output)
 #   make run     → alias for qemu
 
-.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel keygen-tls-roots keygen-net-pacts sign-kernel verify-kernel _sign_kernel sbom
+.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel keygen-tls-roots keygen-net-pacts sign-kernel verify-kernel _sign_kernel sbom uefi-image test-verified-boot
 
 # ── Tools & Security Profiles (S1: 1 repo, 2 profiles, 0 forks) ──────────────
 EXO_PROFILE ?= pure
@@ -487,6 +487,30 @@ _make_iso:
 	@grub-mkrescue -o $(ISO_OUTPUT) $(ISO_WORKDIR) \
 	    --compress=xz 2>&1 | grep -v "^$$" || true
 	@rm -rf $(ISO_WORKDIR)
+
+# ── Verified boot (UEFI firmware → exo-boot → signed kernel) ──────────────────
+EXO_BOOT_EFI  = exo-boot/target/x86_64-unknown-uefi/release/exo-boot.efi
+KERNEL_PUBKEY = exo-boot/src/kernel_loader/signing_key.rs
+UEFI_IMAGE   ?= exo-os-uefi.img
+# Optional: your own UEFI Secure Boot key and certificate (PEM), enrolled in the firmware `db`.
+EXO_SB_KEY   ?=
+EXO_SB_CERT  ?=
+
+## Build a disk image that boots through exo-boot. Needs the kernel signing key, and mtools.
+uefi-image: iso-release
+	@$(KERNEL_SIGNER) verify $(KERNEL_BIN_REL) --pubkey-rs $(KERNEL_PUBKEY) || { \
+		echo "$(YELLOW)exo-boot would refuse this kernel: it is not signed with the key of $(KERNEL_PUBKEY).$(NC)"; exit 1; }
+	@cd exo-boot && $(CARGO) build --locked --release --target x86_64-unknown-uefi
+	@if [ -n "$(EXO_SB_KEY)" ]; then \
+		sbsign --key "$(EXO_SB_KEY)" --cert "$(EXO_SB_CERT)" --output $(EXO_BOOT_EFI) $(EXO_BOOT_EFI); \
+	else \
+		echo "$(YELLOW)[uefi] exo-boot.efi is not signed: UEFI Secure Boot must stay off (EXO_SB_KEY, EXO_SB_CERT).$(NC)"; \
+	fi
+	@python3 tools/make_uefi_image.py --efi $(EXO_BOOT_EFI) --kernel $(KERNEL_BIN_REL) --rootfs $(ISO_EXOFS_DISK) --out $(UEFI_IMAGE)
+
+## Boot signed, altered and unsigned kernels in QEMU, with and without Secure Boot (throwaway keys).
+test-verified-boot:
+	@python3 scripts/qemu/run_verified_boot.py
 
 # ── QEMU Launch ───────────────────────────────────────────────────────────────
 ## 4. Launch Exo-OS in QEMU (from debug ISO)

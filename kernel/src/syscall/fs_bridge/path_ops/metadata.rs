@@ -24,10 +24,10 @@ pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, 
     }
 
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
-    let data = snapshot_blob(&entry.blob_id)?;
-    if !blob_is_directory(&data) {
+    if !blob_is_directory_by_id(&entry.blob_id) {
         return Err(FsBridgeError::NotDir);
     }
+    let data = snapshot_blob(&entry.blob_id)?;
 
     let index = PathIndex::from_bytes(&data).map_err(exofs_to_bridge_error)?;
     let entries = index.entries();

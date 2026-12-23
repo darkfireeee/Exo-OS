@@ -15,7 +15,7 @@ pub mod font;
 
 pub use framebuffer::{
     Framebuffer, FramebufferFormat, BootWriter, PanicWriter,
-    init_global_framebuffer, try_get_framebuffer,
+    init_global_framebuffer, try_get_framebuffer, enable_serial,
     draw_progress_bar, draw_boot_logo,
 };
 

@@ -133,67 +133,49 @@ impl MemoryRegion {
 /// Static size — no heap allocation required.
 pub struct MemoryMap {
     regions: ArrayVec<MemoryRegion, MAX_MEMORY_REGIONS>,
-    /// Total free RAM available to the kernel (in bytes).
-    total_usable: u64,
-    /// Total number of listed bytes (all types combined).
-    total_detected: u64,
 }
 
 impl MemoryMap {
     fn new() -> Self {
-        Self {
-            regions:        ArrayVec::new(),
-            total_usable:   0,
-            total_detected: 0,
-        }
+        Self { regions: ArrayVec::new() }
     }
 
-    /// Adds a region, merging it with adjacent regions of the same type if possible.
+    /// Adds a region at its place in the sorted map. Real firmware reports hundreds of
+    /// descriptors: a region that continues the previous one is merged with it.
     pub fn add_region(&mut self, region: MemoryRegion) -> Result<(), MemoryMapError> {
-        if !region.is_valid() { return Ok(()); } // Ignore invalid regions
-        if region.length == 0 { return Ok(()); }
+        if !region.is_valid() {
+            return Ok(());
+        }
+        let pos = self.regions.partition_point(|r| r.base < region.base);
+        if let Some(prev) = pos.checked_sub(1).map(|i| &mut self.regions[i]) {
+            if prev.kind == region.kind && prev.end() == region.base {
+                prev.length += region.length;
+                return Ok(());
+            }
+        }
+        self.regions.try_insert(pos, region).map_err(|_| MemoryMapError::TooManyRegions {
+            count: self.regions.len(),
+            max: MAX_MEMORY_REGIONS,
+        })
+    }
 
-        // Sort by base address
-        let insert_pos = self.regions.partition_point(|r| r.base < region.base);
-
-        if self.regions.is_full() {
-            // Try to merge with an adjacent region before inserting
-            if insert_pos > 0 {
-                let prev = &mut self.regions[insert_pos - 1];
-                if prev.kind == region.kind && prev.end() == region.base {
-                    prev.length += region.length;
-                    self.update_totals(&region);
-                    return Ok(());
+    /// Gives `[base, base + length)` its own kind, splitting the regions it crosses.
+    pub fn reserve(&mut self, base: u64, length: u64, kind: MemoryKind) -> Result<(), MemoryMapError> {
+        let end = base + length;
+        for r in core::mem::take(&mut self.regions) {
+            for (start, stop) in [(r.base, r.end().min(base)), (r.base.max(end), r.end())] {
+                if start < stop {
+                    self.add_region(MemoryRegion::new(start, stop - start, r.kind))?;
                 }
             }
-            return Err(MemoryMapError::TooManyRegions {
-                count: self.regions.len(),
-                max:   MAX_MEMORY_REGIONS,
-            });
         }
-
-        self.update_totals(&region);
-        // SAFETY: Verified not full above.
-        self.regions.insert(insert_pos, region);
-        Ok(())
+        self.add_region(MemoryRegion::new(base, length, kind))
     }
 
-    fn update_totals(&mut self, region: &MemoryRegion) {
-        self.total_detected += region.length;
-        if region.kind.is_usable_by_kernel() {
-            self.total_usable += region.length;
-        }
-    }
-
-    /// Returns the slice of regions for BootInfo.
     #[inline]
     pub fn regions_slice(&self) -> &[MemoryRegion] {
         self.regions.as_slice()
     }
-
-    /// Free RAM available to the kernel (bytes).
-    #[inline]
-    pub fn total_usable_bytes(&self) -> u64 { self.total_usable }
 
     /// Number of regions in the map.
     #[inline]
@@ -202,45 +184,20 @@ impl MemoryMap {
 
 // ─── UEFI Memory Map Conversion ──────────────────────────────────────────────
 
-/// Raw UEFI memory map before conversion.
-#[cfg(feature = "uefi-boot")]
-pub struct RawUefiMemoryMap {
-    pub entries: arrayvec::ArrayVec<crate::uefi::services::UefiMemoryDescriptorCompact, 1024>,
-    pub key:     usize,
-}
-
-/// Converts the raw UEFI memory map to an Exo-OS MemoryMap.
-/// Returns the UEFI key (for ExitBootServices) and the MemoryMap.
+/// Converts the memory map returned by ExitBootServices.
 ///
 /// RULE BOOT-04: UEFI types are mapped to Exo-OS types EXACTLY.
 #[cfg(feature = "uefi-boot")]
-pub fn convert_uefi_memory_map(raw: RawUefiMemoryMap) -> (usize, MemoryMap) {
+pub fn convert_uefi_memory_map(raw: &uefi::table::boot::MemoryMap<'_>) -> Result<MemoryMap, MemoryMapError> {
     let mut map = MemoryMap::new();
-
-    for desc in &raw.entries {
-        let kind = uefi_type_to_exo_kind(desc.memory_type);
-        let region = MemoryRegion::new(
-            desc.physical_start,
-            desc.number_of_pages * PAGE_SIZE as u64,
-            kind,
-        );
-        let _ = map.add_region(region);
+    for desc in raw.entries() {
+        map.add_region(MemoryRegion::new(
+            desc.phys_start,
+            desc.page_count * PAGE_SIZE as u64,
+            uefi_type_to_exo_kind(desc.ty.0),
+        ))?;
     }
-
-    (raw.key, map)
-}
-
-/// Collects the UEFI memory map via GetMemoryMap().
-#[cfg(feature = "uefi-boot")]
-pub fn collect_uefi_memory_map(
-    bt: &uefi::table::boot::BootServices,
-) -> Result<RawUefiMemoryMap, MemoryMapError> {
-    let raw_buf = crate::uefi::services::get_memory_map_raw(bt)
-        .map_err(|_| MemoryMapError::CollectFailed)?;
-    Ok(RawUefiMemoryMap {
-        entries: raw_buf.entries,
-        key:     raw_buf.key,
-    })
+    Ok(map)
 }
 
 /// Maps a UEFI memory type (EFI_MEMORY_TYPE) to an Exo-OS MemoryKind.
@@ -368,8 +325,6 @@ pub enum MemoryMapError {
     Empty,
     /// More than MAX_MEMORY_REGIONS regions — extremely fragmented memory configuration.
     TooManyRegions { count: usize, max: usize },
-    /// Error during collection from firmware (UEFI GetMemoryMap failed).
-    CollectFailed,
 }
 
 impl core::fmt::Display for MemoryMapError {
@@ -378,8 +333,6 @@ impl core::fmt::Display for MemoryMapError {
             Self::Empty => write!(f, "Carte mémoire vide — firmware défectueux"),
             Self::TooManyRegions { count, max } =>
                 write!(f, "Trop de régions mémoire : {} > {}", count, max),
-            Self::CollectFailed =>
-                write!(f, "Échec de GetMemoryMap() UEFI"),
         }
     }
 }

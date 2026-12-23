@@ -169,7 +169,7 @@ pub struct BootInfo {
 pub mod boot_flags {
     /// KASLR active (kernel loaded at a randomized address).
     pub const KASLR_ENABLED:       u64 = 1 << 0;
-    /// Secure Boot verified and enabled.
+    /// UEFI Secure Boot is enforcing: the firmware checked the bootloader itself.
     pub const SECURE_BOOT_ACTIVE:  u64 = 1 << 1;
     /// UEFI path (vs BIOS).
     pub const UEFI_BOOT:           u64 = 1 << 2;
@@ -177,6 +177,8 @@ pub mod boot_flags {
     pub const ACPI2_PRESENT:       u64 = 1 << 3;
     /// GOP framebuffer available.
     pub const FRAMEBUFFER_PRESENT: u64 = 1 << 4;
+    /// The kernel signature was checked by the bootloader and is valid.
+    pub const KERNEL_VERIFIED:     u64 = 1 << 5;
 }
 
 impl BootInfo {
@@ -227,65 +229,68 @@ const _BOOT_INFO_SIZE_OK: () = assert!(core::mem::size_of::<BootInfo>() <= 65536
 
 // ─── Handoff to Kernel ──────────────────────────────────────────────────────
 
-/// Transfers control to the kernel.
+/// Null, 64-bit code (0x08) and data (0x10): the selectors expected by `_start_uefi`.
+static HANDOFF_GDT: [u64; 3] = [0, 0x00af_9a00_0000_ffff, 0x00cf_9200_0000_ffff];
+
+#[repr(C, packed)]
+struct Gdtr {
+    limit: u16,
+    base: u64,
+}
+
+/// Stops depending on memory owned by the firmware: interrupts off, own GDT, own page tables.
 ///
-/// This function is the final POINT OF NO RETURN of the bootloader.
-///
-/// PRECONDITIONS (verified by the caller):
-///   1. `crate::uefi::exit::boot_services_active()` == false (RULE BOOT-06)
-///   2. CR3 = page_tables.pml4_phys (identity [0-4GiB] + higher-half PML4[511])
-///   3. 64-bit GDT loaded (CS = 0x08, DS/SS = 0x10)
-///   4. Interrupts disabled (IF = 0)
-///   5. `boot_info` accessible in physical memory (identity-mapped, < 4 GiB)
-///
-/// PARAMETERS:
-///   - `boot_info`   : Reference to the statically allocated BootInfo structure.
-///   - `entry_point` : Physical address (identity-mapped) of `_start_uefi`.
-///   - `_kaslr_base` : Reserved / caller compatibility (unused in ASM).
-///   - `page_tables` : Final page tables (pml4_phys for CR3).
-///
-/// CALLING CONVENTION (matches kernel `_start_uefi`, kernel/src/main.rs):
-///   EAX = EXOBOOT_MAGIC_U32
-///   RBX = BootInfo physical address
-///   `_start_uefi` saves these values then joins `_start64`, which calls
-///   kernel_main(mb2_magic, mb2_info, rsdp_phys=0).
+/// The kernel may then be copied over the memory of the former boot services.
 ///
 /// # Safety
-/// All preconditions MUST be satisfied before the call.
-/// Undefined behavior if the kernel is not properly mapped.
-pub unsafe fn handoff_to_kernel(
-    boot_info:    *const BootInfo,
-    entry_point:  u64,
-    _kaslr_base:  u64,   // Kept for caller compatibility
-    page_tables:  &PageTablesSetup,
-) -> ! {
-    // Load final page tables (identity [0-4GiB] + higher-half PML4[511])
-    // SAFETY: pml4_phys is a valid pre-built PML4 table.
-    unsafe {
-        core::arch::asm!(
-            "mov cr3, {pml4}",
-            pml4 = in(reg) page_tables.pml4_phys,
-            options(nostack, preserves_flags),
-        );
-    }
-
-    // Calling convention matching kernel `_start_uefi`:
-    //   EAX = EXOBOOT_MAGIC_U32, RBX = physical BootInfo. The 64-bit stub
-    //   then joins `_start64` to set up the stack and call kernel_main.
-    //
-    // RULE BOOT-06: point of no return — `jmp`, not `call`.
-    // SAFETY: entry_point is the validated kernel address, boot_info is initialized.
+/// Boot services must be exited. This program, its stack and everything it uses afterwards must
+/// be mapped by `page_tables`, i.e. be below `IDENTITY_MAP_END`.
+pub unsafe fn leave_firmware_environment(page_tables: &PageTablesSetup) {
+    let gdtr = Gdtr {
+        limit: (core::mem::size_of_val(&HANDOFF_GDT) - 1) as u16,
+        base: HANDOFF_GDT.as_ptr() as u64,
+    };
+    // SAFETY: flat segments identical to the firmware's, and an identity mapping of all that is
+    // in use (caller's contract).
     unsafe {
         core::arch::asm!(
             "cli",
-            "mov eax, {magic}",
+            "lgdt [{gdtr}]",
+            "mov ds, {data:x}",
+            "mov es, {data:x}",
+            "mov ss, {data:x}",
+            "push 0x08",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov cr3, {pml4}",
+            gdtr = in(reg) &gdtr,
+            data = in(reg) 0x10u64,
+            pml4 = in(reg) page_tables.pml4_phys,
+            tmp = out(reg) _,
+        );
+    }
+}
+
+/// Transfers control to the kernel: the bootloader's POINT OF NO RETURN.
+///
+/// `_start_uefi` receives EAX = EXOBOOT_MAGIC_U32 and RBX = physical address of BootInfo.
+///
+/// # Safety
+/// [`leave_firmware_environment`] must have been called, the kernel loaded, and `entry_point` be
+/// the physical address of its `_start_uefi`.
+pub unsafe fn handoff_to_kernel(boot_info: *const BootInfo, entry_point: u64) -> ! {
+    // RULE BOOT-06: `jmp`, not `call`.
+    // SAFETY: caller's contract.
+    unsafe {
+        core::arch::asm!(
             "mov rbx, {boot_info}",
-            "xor edx, edx",
             "jmp {entry}",
-            magic     = const EXOBOOT_MAGIC_U32,
             boot_info = in(reg) boot_info as u64,
             entry     = in(reg) entry_point,
-            options(noreturn, nostack),
+            in("eax") EXOBOOT_MAGIC_U32,
+            options(noreturn),
         );
     }
 }

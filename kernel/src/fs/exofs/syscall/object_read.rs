@@ -11,9 +11,9 @@ use super::validation::{
     exofs_err_to_errno, validate_count, validate_fd, validate_offset, write_user_buf,
     CapabilityType, EFAULT, ENOMEM,
 };
+use crate::fs::exofs::cache::blob_cache::BlobSnapshot;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -75,8 +75,8 @@ pub struct ReadResult {
 // Read logic
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn resolve_blob_data(blob_id: BlobId) -> ExofsResult<Arc<[u8]>> {
-    super::blob_load::content(&blob_id)?.ok_or(ExofsError::BlobNotFound)
+fn resolve_blob_data(blob_id: BlobId) -> ExofsResult<BlobSnapshot> {
+    super::blob_load::freeze(&blob_id)?.ok_or(ExofsError::BlobNotFound)
 }
 
 /// Reads `count` bytes from blob `blob_id` starting at `offset`.
@@ -111,12 +111,7 @@ fn read_blob(
         .unwrap_or(blob_size);
     let n = end.saturating_sub(start);
 
-    // Copy into buf (RECUR-01: while).
-    let mut i = 0usize;
-    while i < n {
-        buf[i] = data[start.wrapping_add(i)];
-        i = i.wrapping_add(1);
-    }
+    data.read_into(start, &mut buf[..n]);
 
     let new_offset = start.wrapping_add(n) as u64;
     Ok(ReadResult {

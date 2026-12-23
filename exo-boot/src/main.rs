@@ -8,15 +8,14 @@
 //!   1.  Initialize uefi-services (allocator, minimal logger)
 //!   2.  Read exo-boot.cfg via EFI_FILE_PROTOCOL (FAT32/ESP)
 //!   3.  Initialize the GOP framebuffer (display logo + progress bar)
-//!   4.  Read the UEFI memory map to prepare BootInfo
 //!   5.  Load and verify the Ed25519 signature of the ELF kernel
 //!   6.  Collect 64 bytes of entropy via EFI_RNG_PROTOCOL (KASLR + CSPRNG)
-//!   7.  Parse the ELF, allocate kernel memory, load segments, apply PIE
-//!   8.  Allocate and construct initial page tables
+//!   7.  Parse and check the ELF, claim its load address
+//!   8.  Allocate BootInfo and construct the initial page tables
 //!   9.  Construct BootInfo (formal bootloader-kernel contract, RULE BOOT-03)
 //!  10.  ExitBootServices — POINT OF NO RETURN (RULE BOOT-06)
-//!  11.  Flush TLB, memory barriers
-//!  12.  Transfer control to kernel _start
+//!  11.  Convert the final memory map
+//!  12.  Leave the firmware's GDT and page tables, load the kernel, jump to _start_uefi
 
 #![no_std]
 #![no_main]
@@ -67,6 +66,9 @@ fn efi_main(
 
     // Step 2: Configuration
     let cfg = config::load_config_uefi(boot_services, image_handle);
+    if cfg.serial_debug {
+        display::enable_serial();
+    }
 
     // Step 3: GOP Framebuffer
     let framebuffer = uefi::protocols::graphics::init_gop(boot_services)
@@ -95,11 +97,6 @@ fn efi_main(
     // Step 3c: UEFI NVRAM registration (BootXXXX + BootOrder)
     uefi::nvram::register_boot_entry(&system_table);
 
-    // Step 4: UEFI memory map
-    let uefi_memmap = memory::map::collect_uefi_memory_map(boot_services)
-        .expect("Impossible de récupérer la carte mémoire UEFI");
-    boot_println!("Carte mémoire: {} entrées", uefi_memmap.entries.len());
-
     // Step 5: Load kernel + verify signature (RULE BOOT-02)
     let kernel_data = uefi::protocols::file::load_file(
         boot_services, image_handle, cfg.kernel_path.as_str(),
@@ -111,97 +108,115 @@ fn efi_main(
     //   Verified   → OK; Tampered → ALWAYS rejected; Unsigned/NoVerifierKey →
     //   rejected if strict, otherwise warning (dev). Ed25519 crypto verification +
     //   verify_strict ALWAYS runs (no more fail-open stub).
-    {
-        let uefi_sb_enforcing =
-            uefi::secure_boot::query_secure_boot_status(&system_table).is_enforcing();
-        match kernel_loader::verify::enforce_or_panic(
-            kernel_data.as_bytes(),
-            cfg.secure_boot_required,
-            uefi_sb_enforcing,
-        ) {
-            None => boot_println!("Signature kernel: verifiee (Ed25519)"),
-            Some(warn) => boot_println!("AVERTISSEMENT: {}", warn),
-        }
+    let uefi_sb_enforcing =
+        uefi::secure_boot::query_secure_boot_status(&system_table).is_enforcing();
+    let boot_warning = kernel_loader::verify::enforce_or_panic(
+        kernel_data.as_bytes(),
+        cfg.secure_boot_required,
+        uefi_sb_enforcing,
+    );
+    match boot_warning {
+        None => boot_println!("Signature kernel: verifiee (Ed25519)"),
+        Some(warn) => boot_println!("AVERTISSEMENT: {}", warn),
     }
+    boot_println!("Secure Boot UEFI: {}", if uefi_sb_enforcing { "actif" } else { "inactif" });
 
     // Step 6: Entropy (RULE BOOT-05: 64 bytes)
     let entropy = uefi::protocols::rng::collect_entropy(boot_services, 64)
         .expect("EFI_RNG_PROTOCOL indisponible");
 
-    // Step 7: Allocation + ELF loading + relocations
+    // Step 7: choose the load address and check the image. Nothing may fail after step 10.
     let kernel_phys_dest = {
         use ::uefi::table::boot::{AllocateType, MemoryType};
         let elf = kernel_loader::elf::ElfKernel::parse(kernel_data.as_bytes())
             .expect("Kernel ELF64 invalide");
-        let load_pages = ((elf.load_size() + 0xFFF) / 0x1000 + 1) as usize;
-        let kaslr_alloc = if cfg.kaslr_enabled && elf.is_pie {
-            let (kaslr_phys, _) = kernel_loader::compute_kaslr_base(&entropy);
-            boot_services
-                .allocate_pages(
-                    AllocateType::Address(kaslr_phys),
-                    MemoryType::LOADER_DATA,
-                    load_pages,
-                )
-                .ok()
+        if elf.is_pie {
+            let load_pages = ((elf.load_size() + 0xFFF) / 0x1000 + 1) as usize;
+            let kaslr_alloc = if cfg.kaslr_enabled {
+                let (kaslr_phys, _) = kernel_loader::compute_kaslr_base(&entropy);
+                boot_services
+                    .allocate_pages(
+                        AllocateType::Address(kaslr_phys),
+                        MemoryType::LOADER_DATA,
+                        load_pages,
+                    )
+                    .ok()
+            } else {
+                None
+            };
+            kaslr_alloc.unwrap_or_else(|| {
+                boot_services
+                    .allocate_pages(
+                        AllocateType::MaxAddress(memory::IDENTITY_MAP_END),
+                        MemoryType::LOADER_DATA,
+                        load_pages,
+                    )
+                    .expect("Impossible d'allouer la mémoire kernel")
+            })
         } else {
-            None
-        };
-        kaslr_alloc.unwrap_or_else(|| {
-            boot_services
-                .allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, load_pages)
-                .expect("Impossible d'allouer la mémoire kernel")
-        })
+            // Linked at a fixed physical address: it runs there or not at all.
+            let base = elf.preferred_load_address();
+            let end = base + elf.load_size();
+            uefi::services::claim_fixed_range(boot_services, base, end)
+                .unwrap_or_else(|e| panic!("Adresse du noyau indisponible : {e}"));
+            assert!(
+                !(base..end).contains(&stack_pointer()),
+                "La pile du firmware occupe l'adresse du noyau"
+            );
+            base
+        }
     };
+    assert!(
+        stack_pointer() < memory::IDENTITY_MAP_END && (efi_main as *const () as u64) < memory::IDENTITY_MAP_END,
+        "exo-boot charge au-dela de 4 Gio"
+    );
 
     let params = kernel_loader::KernelLoadParams {
         elf_data:      kernel_data.as_bytes(),
         elf_phys_addr: kernel_data.phys_addr(),
         entropy,
         kaslr_enabled: cfg.kaslr_enabled,
-        secure_boot:   cfg.secure_boot_required,
+        secure_boot:   uefi_sb_enforcing,
     };
-    // SAFETY: kernel_phys_dest is allocated, accessible, and identity-mapped by UEFI.
-    let load_result = unsafe {
-        kernel_loader::load_kernel(&params, kernel_phys_dest)
-    }.expect("Erreur chargement kernel ELF");
-    boot_println!(
-        "Kernel mappé: base={:#x} entry={:#x} handoff64={:#x}",
-        load_result.phys_base,
-        load_result.entry_phys,
-        load_result.handoff64_phys
-    );
+    let prepared = kernel_loader::prepare_kernel(&params, kernel_phys_dest)
+        .unwrap_or_else(|e| panic!("Noyau refuse : {e}"));
+    boot_println!("Noyau pret, chargement a {:#x}", kernel_phys_dest);
 
-    // Step 8: Allocate the page table pool (BEFORE ExitBootServices)
+    // Step 8: Page tables and BootInfo, in memory of their own: the kernel keeps using both.
     let page_table_pool = memory::paging::allocate_page_table_pool(boot_services)
         .expect("Impossible d'allouer le pool de tables de pages");
-
-    // Step 9: Build BootInfo
-    let (_mem_key, mem_map) = memory::map::convert_uefi_memory_map(uefi_memmap);
+    let page_tables = memory::paging::setup_kernel_page_tables(page_table_pool)
+        .expect("Impossible de construire les tables de pages");
+    let boot_info_size = core::mem::size_of::<kernel_loader::handoff::BootInfo>();
+    let boot_info_phys = boot_services
+        .allocate_pages(
+            ::uefi::table::boot::AllocateType::MaxAddress(memory::IDENTITY_MAP_END),
+            ::uefi::table::boot::MemoryType::LOADER_DATA,
+            boot_info_size.div_ceil(memory::PAGE_SIZE),
+        )
+        .expect("Impossible d'allouer BootInfo");
 
     // Find ACPI RSDP BEFORE ExitBootServices (SystemTable still valid)
     let acpi_rsdp_val = memory::regions::find_acpi_rsdp_uefi(&system_table).unwrap_or(0);
 
-    static mut BOOT_INFO: core::mem::MaybeUninit<kernel_loader::handoff::BootInfo> =
-        core::mem::MaybeUninit::uninit();
-    // SAFETY: single-threaded bootloader, BOOT_INFO is initialized here only.
-    // Write via raw pointer to avoid `&mut` to mutable static.
+    // Step 9: Build BootInfo
+    // SAFETY: page-aligned memory of the right size, just allocated for this structure only.
     let boot_info_ref = unsafe {
-        let ptr = core::ptr::addr_of_mut!(BOOT_INFO);
-        (*ptr).write(kernel_loader::handoff::BootInfo::new())
+        let ptr = boot_info_phys as *mut kernel_loader::handoff::BootInfo;
+        ptr.write(kernel_loader::handoff::BootInfo::new());
+        &mut *ptr
     };
-    boot_info_ref.set_memory_regions(mem_map.regions_slice());
     boot_info_ref.framebuffer          = display::get_boot_info_framebuffer();
     boot_info_ref.acpi_rsdp            = acpi_rsdp_val;
     boot_info_ref.entropy              = entropy;
-    boot_info_ref.kernel_physical_base = load_result.phys_base;
-    boot_info_ref.kernel_entry_offset  = load_result.entry_offset;
     boot_info_ref.kernel_elf_phys      = params.elf_phys_addr;
     boot_info_ref.kernel_elf_size      = kernel_data.len() as u64;
     boot_info_ref.boot_flags = {
         use kernel_loader::handoff::boot_flags::*;
         let mut flags = UEFI_BOOT;
         if cfg.kaslr_enabled                       { flags |= KASLR_ENABLED; }
-        if cfg.secure_boot_required                { flags |= SECURE_BOOT_ACTIVE; }
+        if uefi_sb_enforcing                       { flags |= SECURE_BOOT_ACTIVE; }
+        if boot_warning.is_none()                  { flags |= KERNEL_VERIFIED; }
         if boot_info_ref.framebuffer.is_present()  { flags |= FRAMEBUFFER_PRESENT; }
         if boot_info_ref.acpi_rsdp != 0            { flags |= ACPI2_PRESENT; }
         flags
@@ -216,33 +231,47 @@ fn efi_main(
             boot_info_ref.exofs_data_sectors = layout.data_sectors;
         }
     }
-    boot_info_ref.record_tsc();
-    boot_println!("BootInfo: {} régions mémoire", boot_info_ref.memory_region_count);
+    boot_println!("Demarrage du noyau...");
 
     // Step 10: ExitBootServices — POINT OF NO RETURN (RULE BOOT-06)
-    let (_runtime_st, _) = system_table.exit_boot_services(::uefi::table::boot::MemoryType::LOADER_DATA);
+    let (_runtime_st, uefi_map) =
+        system_table.exit_boot_services(::uefi::table::boot::MemoryType::LOADER_DATA);
     crate::uefi::exit::mark_boot_services_exited();
 
-    // Step 10b: Build page tables (AFTER ExitBootServices)
-    // Uses the pre-allocated pool — no BootServices needed.
-    let page_tables = memory::paging::setup_kernel_page_tables(page_table_pool)
-        .expect("Impossible de construire les tables de pages");
-
-    // Step 11: Flush TLB + memory barriers
-    unsafe {
-        core::arch::asm!("mov rax, cr3", "mov cr3, rax", out("rax") _, options(nomem, nostack));
-        core::arch::asm!("mfence", options(nomem, nostack));
+    // Step 11: The final memory map. Loader memory is free for the kernel, except what it uses.
+    let mut mem_map = memory::map::convert_uefi_memory_map(&uefi_map)
+        .expect("Carte mémoire UEFI trop longue");
+    for (base, size) in [
+        (page_tables.pool_phys, page_tables.pool_size),
+        (boot_info_phys, boot_info_size),
+    ] {
+        mem_map
+            .reserve(base, size as u64, memory::MemoryKind::PageTables)
+            .expect("Carte mémoire trop longue");
     }
+    boot_info_ref.set_memory_regions(mem_map.regions_slice());
 
-    // Step 12: Handoff to kernel — never returns
+    // Step 12: Load the kernel and jump into it — never returns
+    // SAFETY: boot services are gone; stack and image were checked to be below 4 GiB and outside
+    // the load range, which holds nothing else that is still needed.
     unsafe {
-        kernel_loader::handoff::handoff_to_kernel(
-            boot_info_ref as *const kernel_loader::handoff::BootInfo,
-            load_result.handoff64_phys,
-            load_result.phys_base,
-            &page_tables,
-        )
+        kernel_loader::handoff::leave_firmware_environment(&page_tables);
+        let kernel = prepared.load().expect("Chargement du noyau");
+        boot_info_ref.kernel_physical_base = kernel.phys_base;
+        boot_info_ref.kernel_entry_offset = kernel.entry_offset;
+        boot_info_ref.record_tsc();
+        kernel_loader::handoff::handoff_to_kernel(boot_info_ref, kernel.handoff64_phys)
     }
+}
+
+/// Address in the current stack.
+#[cfg(feature = "uefi-boot")]
+#[inline(always)]
+fn stack_pointer() -> u64 {
+    let rsp: u64;
+    // SAFETY: only reads a register.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    rsp
 }
 
 //  BIOS PATH
@@ -301,9 +330,11 @@ pub unsafe extern "C" fn exoboot_main_bios(
         secure_boot:   cfg.secure_boot_required,
     };
 
-    let load_result = unsafe {
-        kernel_loader::load_kernel(&bios_params, 0x100_000)
-    }.expect("Erreur chargement kernel");
+    // SAFETY: `prepare_kernel` refuses a load range that covers the file; stage2.asm keeps the
+    // stack and this program below 1 MiB.
+    let load_result = kernel_loader::prepare_kernel(&bios_params, 0x100_000)
+        .and_then(|kernel| unsafe { kernel.load() })
+        .expect("Erreur chargement kernel");
 
     let page_tables = memory::paging::setup_kernel_page_tables(
         memory::paging::BIOS_PAGE_TABLE_POOL,
@@ -356,12 +387,9 @@ pub unsafe extern "C" fn exoboot_main_bios(
 
     let _ = vga.write_str("Handoff kernel...\n");
 
+    // SAFETY: everything in use is below 4 GiB, and the kernel has just been loaded.
     unsafe {
-        kernel_loader::handoff::handoff_to_kernel(
-            boot_info_ref as *const kernel_loader::handoff::BootInfo,
-            load_result.handoff64_phys,
-            load_result.phys_base,
-            &page_tables,
-        )
+        kernel_loader::handoff::leave_firmware_environment(&page_tables);
+        kernel_loader::handoff::handoff_to_kernel(boot_info_ref, load_result.handoff64_phys)
     }
 }
