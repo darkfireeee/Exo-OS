@@ -8,7 +8,7 @@
 
 use spin::RwLock;
 
-use crate::arch::x86_64::irq_save;
+use crate::arch::x86_64::irqs_off;
 
 const MAX_TOPOLOGY_ENTRIES: usize = 1024;
 
@@ -54,10 +54,10 @@ impl PciTopology {
     }
 
     /// Registers a link in the topology.
-    /// DRV-45: irq_save is MANDATORY before acquiring a WRITE lock
+    /// DRV-45: turning interrupts off is MANDATORY before acquiring a WRITE lock
     /// to avoid a deadlock with potential interrupts.
     pub fn register(&self, child: PciBdf, parent: PciBdf) -> Result<(), PciError> {
-        let _irq_guard = irq_save();
+        let _irq_guard = irqs_off();
         let mut table = self.entries.write();
 
         if let Some(slot) = table

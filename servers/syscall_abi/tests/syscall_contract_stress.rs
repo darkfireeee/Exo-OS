@@ -61,34 +61,55 @@ fn parse_sys_u64_consts(path: &Path) -> BTreeMap<String, u64> {
     values
 }
 
-#[test]
-fn syscall_contract_stress_kernel_numbers_are_exported_by_abi() {
-    let root = repo_root();
-    let kernel = parse_sys_u64_consts(&root.join("kernel/src/syscall/numbers.rs"));
-    let abi = parse_sys_u64_consts(&root.join("servers/syscall_abi/src/lib.rs"));
+/// The only file that defines the numbers.
+fn canonical() -> BTreeMap<String, u64> {
+    let numbers = parse_sys_u64_consts(&repo_root().join("libs/exo-abi/src/numbers.rs"));
+    // A moved file would otherwise make every comparison below pass on empty lists.
+    assert!(numbers.len() > 300, "only {} syscall numbers found", numbers.len());
+    numbers
+}
 
-    let mut mismatches = Vec::new();
-    for (name, kernel_value) in &kernel {
-        match abi.get(name) {
-            Some(abi_value) if abi_value == kernel_value => {}
-            Some(abi_value) => {
-                mismatches.push(format!("{name}: kernel={kernel_value}, abi={abi_value}"))
-            }
-            None => mismatches.push(format!("{name}: missing from ABI")),
+#[test]
+fn syscall_contract_stress_numbers_are_defined_once() {
+    let root = repo_root();
+    for facade in ["kernel/src/syscall/numbers.rs", "servers/syscall_abi/src/lib.rs"] {
+        let own = parse_sys_u64_consts(&root.join(facade));
+        assert!(own.is_empty(), "{facade} defines its own numbers: {own:?}");
+    }
+    let size = exo_syscall_abi::SYSCALL_TABLE_SIZE as u64;
+    for (name, value) in canonical() {
+        assert!(value < size, "{name} = {value} is outside the dispatch table");
+    }
+}
+
+/// The C library has its own list, in C.
+#[test]
+fn syscall_contract_stress_musl_agrees() {
+    let header = "libs/musl-exo/arch/x86_64/bits/syscall.h.in";
+    let src = fs::read_to_string(repo_root().join(header)).expect("musl syscall list");
+    let numbers = canonical();
+    let mut compared = 0usize;
+    for line in src.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("#define") {
+            continue;
+        }
+        let name = words.next().and_then(|name| name.strip_prefix("__NR_"));
+        let value = words.next().and_then(|value| value.parse::<u64>().ok());
+        let (Some(name), Some(value)) = (name, value) else { continue };
+        // `__NR_exo_net_resolve` is `SYS_NET_RESOLVE`.
+        let name = format!("SYS_{}", name.trim_start_matches("exo_").to_uppercase());
+        if let Some(canonical) = numbers.get(&name) {
+            assert_eq!(value, *canonical, "{name} differs in musl");
+            compared += 1;
         }
     }
-
-    assert!(
-        mismatches.is_empty(),
-        "kernel/syscall ABI drift:\n{}",
-        mismatches.join("\n")
-    );
+    assert!(compared > 200, "only {compared} numbers compared with musl");
 }
 
 #[test]
 fn syscall_contract_stress_exofs_range_is_complete_and_contiguous() {
-    let root = repo_root();
-    let abi = parse_sys_u64_consts(&root.join("servers/syscall_abi/src/lib.rs"));
+    let abi = canonical();
 
     let expected = [
         ("SYS_EXOFS_PATH_RESOLVE", 500),

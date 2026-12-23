@@ -35,7 +35,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-03", || run_isolated_tier("VAR-03")),
         ("VAR-04", || run_isolated_tier("VAR-04")),
         ("VAR-05", || run_isolated_tier("VAR-05")),
-        ("VAR-06", || run_isolated_tier("VAR-06")),
+        ("VAR-06", test_var06_exo_shield_survives_a_burst),
         ("VAR-07", || run_isolated_tier("VAR-07")),
         ("VAR-08", test_var08_zero_trust_pledge_escape_resistance),
         ("VAR-09", test_var09_exocordon_ipc_violation_containment),
@@ -49,6 +49,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-17", test_var17_prctl_personality_perf_and_ptrace_hardening),
         ("VAR-18", test_var18_wx_atsecure_scm_memfd_wayland_summary),
         ("VAR-21", || run_isolated_tier("VAR-21")),
+        ("VAR-22", test_var22_quarantined_process_can_end),
     ];
 
     let mut pass = 0usize;
@@ -96,12 +97,14 @@ pub fn run_security_helper(args: &[String]) -> ! {
             let tier = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let res = match tier {
                 "S1" => test_s1_wx_exec_and_at_secure(),
+                "S1-anonymous" => s1_anonymous_exec_denied(),
+                "S1-files" => s1_unsigned_files_exec_denied(),
                 "VAR-01" => test_var01_ipc_router_sender_spoof_denied(),
                 "VAR-02" => test_var02_ephemeral_reply_cap_hijack_denied(),
                 "VAR-03" => test_var03_forged_phoenix_wake_entropy_denied(),
                 "VAR-04" => test_var04_ipc_register_endpoint_hijack_denied(),
                 "VAR-05" => test_var05_exokairos_cap_ttl_expiration(),
-                "VAR-06" => test_var06_exo_shield_liveness_under_heartbeat_burst(),
+                "VAR-06" => var06_heartbeat_burst(),
                 "VAR-07" => test_var07_exo_shield_cap_gate_and_drain_isolation(),
                 "VAR-12" => test_var12_network_server_raw_socket_denied_for_ring3(),
                 "VAR-14" => test_var14_fb_server_root_desktop_and_surface1_protected(),
@@ -117,6 +120,23 @@ pub fn run_security_helper(args: &[String]) -> ! {
                     std::process::exit(1);
                 }
             }
+        }
+        Some("sec-var22-quarantined") => {
+            // Three refused executable mappings, no more: exo_shield kills after five.
+            for _ in 0..3 {
+                let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+                let prot = PROT_READ | PROT_EXEC;
+                let _ = unsafe { syscall6(SYS_MMAP, 0, 4096, prot, flags, u64::MAX, 0) };
+            }
+            // In quarantine even `gettid` is refused.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if unsafe { syscall0(SYS_GETTID) } == EPERM {
+                    std::process::exit(42);
+                }
+                thread::yield_now();
+            }
+            std::process::exit(43);
         }
         Some("sec-s1-atsecure") => {
             // Apply NO_RING1_CRITICAL_IPC (flags=0x2) with EXEC(10) + DLOPEN(18) (without INET(5)/PROC(9)),
@@ -411,7 +431,15 @@ pub fn run_security_helper(args: &[String]) -> ! {
 // S1: W^X, anonymous PROT_EXEC denial, runtime/noexec file mmap denial, AT_SECURE
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// exo_shield quarantines a process after three refused executable mappings: the probes run
+/// in processes of their own, below that number, and this one can still start others.
 fn test_s1_wx_exec_and_at_secure() -> Result<(), String> {
+    run_isolated_tier("S1-anonymous")?;
+    run_isolated_tier("S1-files")?;
+    s1_at_secure_and_ledger()
+}
+
+fn s1_anonymous_exec_denied() -> Result<(), String> {
     // 1. Anonymous mmap(PROT_READ | PROT_EXEC) MUST return -EACCES
     let anon_rx = unsafe {
         syscall6(
@@ -451,7 +479,10 @@ fn test_s1_wx_exec_and_at_secure() -> Result<(), String> {
     if mp_rc != EACCES {
         return Err(format!("anon RW->RX mprotect expected EACCES (-13), got {mp_rc}"));
     }
+    Ok(())
+}
 
+fn s1_unsigned_files_exec_denied() -> Result<(), String> {
     // 3. Unsigned runtime-written file in /tmp + /mnt/usb MUST be denied PROT_EXEC
     for probe_path in ["/tmp/s1_unsigned.so", "/mnt/usb/s1_unsigned.so"] {
         fs::write(probe_path, vec![0x90u8; 4096])
@@ -480,7 +511,10 @@ fn test_s1_wx_exec_and_at_secure() -> Result<(), String> {
             return Err(format!("file PROT_EXEC on {probe_path} expected EACCES (-13), got {fm}"));
         }
     }
+    Ok(())
+}
 
+fn s1_at_secure_and_ledger() -> Result<(), String> {
     // 4. AT_SECURE=1 ignores poisoned LD_LIBRARY_PATH=/tmp/libp3a.so
     let poison_path = "/tmp/libp3a.so";
     fs::write(poison_path, b"CORRUPTED_POISON_SO_MUST_BE_IGNORED")
@@ -1233,7 +1267,30 @@ fn test_var05_exokairos_cap_ttl_expiration() -> Result<(), String> {
     Ok(())
 }
 
-fn test_var06_exo_shield_liveness_under_heartbeat_burst() -> Result<(), String> {
+/// True if exo_shield killed the process, as it must after repeated violations.
+fn killed_by_exo_shield(status: std::process::ExitStatus) -> bool {
+    status.to_string().contains("signal: 9") || status.code() == Some(137)
+}
+
+/// The burst comes from another process: refused messages are violations, and exo_shield may
+/// kill their sender. exo_shield itself must stay online; VAR-09 and VAR-22 then need it to
+/// react.
+fn test_var06_exo_shield_survives_a_burst() -> Result<(), String> {
+    let out = Command::new(SELF_BIN)
+        .args(["--sec-helper", "sec-tier", "VAR-06"])
+        .output()
+        .map_err(|e| format!("spawn VAR-06: {e}"))?;
+    if !out.status.success() && !killed_by_exo_shield(out.status) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("burst failed ({}): {}", out.status, stderr.trim()));
+    }
+    if lookup_service_ep(b"exo_shield") <= 0 {
+        return Err("exo_shield went offline after HEARTBEAT burst".into());
+    }
+    Ok(())
+}
+
+fn var06_heartbeat_burst() -> Result<(), String> {
     let ep = lookup_service_ep(b"exo_shield");
     if ep <= 0 {
         return Err(format!("exo_shield endpoint unavailable: {ep}"));
@@ -1384,14 +1441,14 @@ fn test_var09_exocordon_ipc_violation_containment() -> Result<(), String> {
         .args(["--sec-helper", "sec-var09-child"])
         .output()
         .map_err(|e| format!("spawn sec-var09-child: {e}"))?;
-    let st = out.status.to_string();
     // PASS if exo_shield actively quarantined the attacker (exit 0 after confirming SANDBOX_FULL)
     // OR actively terminated the attacker with SIGKILL (signal 9 / exit 137)!
-    if out.status.success() || st.contains("signal: 9") || out.status.code() == Some(137) {
+    if out.status.success() || killed_by_exo_shield(out.status) {
         return Ok(());
     }
     Err(format!(
-        "sec-var09-child failed ({st}): {}",
+        "sec-var09-child failed ({}): {}",
+        out.status,
         String::from_utf8_lossy(&out.stderr).trim()
     ))
 }
@@ -1676,6 +1733,30 @@ fn test_var21_mprotect_keeps_the_rights_of_the_mapping() -> Result<(), String> {
         return Err("a child process changed the data of its parent".into());
     }
     Ok(())
+}
+
+/// A process in quarantine may do nothing, except end: its parent gets its status.
+fn test_var22_quarantined_process_can_end() -> Result<(), String> {
+    let mut child = Command::new(SELF_BIN)
+        .args(["--sec-helper", "sec-var22-quarantined"])
+        .spawn()
+        .map_err(|e| format!("spawn: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("wait: {e}"))? {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("a quarantined process never ended".into());
+            }
+        }
+    };
+    match status.code() {
+        Some(42) => Ok(()),
+        _ => Err(format!("expected exit code 42 from quarantine, got {status}")),
+    }
 }
 
 pub fn run_phoenix_bench(with_strate2_load: bool) -> ! {

@@ -36,7 +36,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [ExoPhoenix](security/exophoenix.md) — Dual-kernel fault tolerance, Stage0 IOMMU blocking, SSR layout, and resurrection flow.
 
 ### Stratum 1 Servers (`servers/`, Hardware DPL 3)
-- [`ipc_router`](servers/ipc-router.md) — Endpoint `2`: ExoCordon 118-edge IPC policy broker, service registry, security gate, and load balancer.
+- [`ipc_router`](servers/ipc-router.md) — Endpoint `2`: ExoCordon 122-edge IPC policy broker, service registry, security gate, and load balancer.
 - [`memory_server`](servers/memory-server.md) — Endpoint `5`: Per-PID memory quotas, strict W^X private regions, ACL-gated SHM, and dead-PID reclamation.
 - [`init_server`](servers/init-server.md) — Endpoint `1`: Service supervision, dependency waves, 3-strike watchdog, PHX-03 BLAKE3 manifest, and ExoPhoenix cold respawn.
 - [`exo_shield`](servers/exo-shield.md) — Endpoint `10`: NGAV/EDR scanning, behavioral heuristics, non-evictable quarantine, and Stratum 1 isolation broadcast.

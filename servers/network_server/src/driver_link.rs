@@ -8,6 +8,8 @@ use crate::protocol::{
 use crate::virtio_device::ExoNetDevice;
 
 const DRIVER_RETRY_TICKS: u16 = 32;
+/// Ticks between two looks at the owner of the driver endpoint (one system call).
+const OWNER_CHECK_TICKS: u16 = 16;
 const HARDWARE_BOOT_WAIT_MS: u64 = 100;
 const HARDWARE_BOOT_POLL_MS: u64 = 10;
 const DRIVER_SEND_TIMEOUT_MS: u64 = 10;
@@ -21,6 +23,9 @@ pub struct DriverLink {
     mac: [u8; 6],
     retry_ticks: u16,
     active_pid: Option<u32>,
+    /// Process that was given the buffers.
+    driver_pid: Option<u32>,
+    owner_check_ticks: u16,
 }
 
 impl DriverLink {
@@ -33,6 +38,8 @@ impl DriverLink {
             mac: [0x02, 0x45, 0x58, 0x4f, 0x00, 0x01],
             retry_ticks: 0,
             active_pid: None,
+            driver_pid: None,
+            owner_check_ticks: 0,
         }
     }
 
@@ -84,6 +91,8 @@ impl DriverLink {
             mac: [0x02, 0x45, 0x58, 0x4f, 0x00, 0x01],
             retry_ticks: 0,
             active_pid: None,
+            driver_pid: syscall::endpoint_owner_pid(endpoint),
+            owner_check_ticks: 0,
         };
         if pool.ready() {
             if !init_single_endpoint(endpoint, pool) {
@@ -131,6 +140,23 @@ impl DriverLink {
     pub fn is_active_sender(&self, _pid: u32) -> bool {
         // Allow both hardware drivers (virtio_net and e1000) to deliver RX frames upstream
         true
+    }
+
+    /// Starts again with the driver if `init` replaced it. The new process has the same
+    /// endpoint number, but knows nothing of the buffers: without this the network stayed
+    /// dead until `network_server` restarted too.
+    pub fn follow_driver(&mut self, device: &mut ExoNetDevice, pool: &NetBufPool) {
+        if !self.ready || self.owner_check_ticks != 0 {
+            self.owner_check_ticks = self.owner_check_ticks.saturating_sub(1);
+            return;
+        }
+        self.owner_check_ticks = OWNER_CHECK_TICKS;
+        let owner = syscall::endpoint_owner_pid(self.endpoint);
+        if owner.is_some() && owner != self.driver_pid {
+            debug_write(b"network_server: driver replaced\n");
+            device.forget_driver(pool);
+            *self = Self::connect_endpoint(self.endpoint, pool, self.hardware);
+        }
     }
 
     pub fn ensure_connected(&mut self, pool: &NetBufPool) {

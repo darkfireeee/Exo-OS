@@ -96,7 +96,7 @@ pub fn apic_timer_read(reg: u32) -> u32 {
 
 /// Step 7: APIC timer calibration via PIT channel 2.
 pub fn calibrate_apic_timer_via_pit_ch2() -> Option<u64> {
-    let irq_flags = x86_64::irq_save();
+    let irqs = x86_64::irqs_off();
     let pit_count: u16 = 11_931; // ~10ms @ 1.193182MHz
 
     pit::setup_ch2_oneshot(pit_count);
@@ -112,7 +112,7 @@ pub fn calibrate_apic_timer_via_pit_ch2() -> Option<u64> {
     pit::disable_ch2();
     let remaining = apic_timer_read(local_apic::LAPIC_TIMER_CCR);
 
-    x86_64::irq_restore(irq_flags);
+    drop(irqs);
 
     if !done {
         return None;

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Checks ExoFS from the outside, in QEMU: large files, names after a reboot, and power cuts.
+
+The contents are random or real programs, never zeros: ExoFS does not store empty pages, so a
+file of zeros proves nothing. Copies are compared on the disk image, byte by byte.
+
+Power cuts: every write and flush of a session is recorded (QEMU `blklogwrites`). For each cut,
+the disk is rebuilt with everything written before the last flush and a random part of what
+came after, then the system starts on it. The tree must be exactly the one after some step
+between the last `sync` that answered and the moment of the cut. A copy in progress may be saved
+on its own by the write-back thread: then the file must be the beginning of the right one.
+
+Usage (after `make iso-release`; needs qemu-system-x86):
+
+    python3 scripts/qemu/run_storage_check.py [--iso exo-os.iso] [--cuts 12] [--seed 1]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from guest import REPO, GuestError, Machine
+
+ENOTDIR = "errno -20"
+LARGE = 45 * 1024 * 1024 + 777  # beyond one kernel allocation (16 MiB)
+# (command, tree under /home once it is done). `sync` answers when the tree is on the disk.
+STEPS = [
+    ("mkdir a", {}), ("mkdir b", {}), ("cp /bin/ls f", {"f": "ls"}), ("sync", None),
+    ("cp /bin/wc a/x", {"f": "ls", "a/x": "wc"}), ("sync", None),
+    ("mv a/x b/x", {"f": "ls", "b/x": "wc"}), ("sync", None),
+    ("cp /bin/exosh f", {"f": "exosh", "b/x": "wc"}), ("sync", None),
+    ("mv b/x a/x", {"f": "exosh", "a/x": "wc"}), ("sync", None),
+    ("cp /bin/ls t", {"f": "exosh", "a/x": "wc", "t": "ls"}),
+    ("mv t f", {"f": "ls", "a/x": "wc"}), ("sync", None),
+    ("mkdir a/d", {"f": "ls", "a/x": "wc"}),
+    ("cp /bin/cat a/d/y", {"f": "ls", "a/x": "wc", "a/d/y": "cat"}), ("sync", None),
+    ("mv a/d b/e", {"f": "ls", "a/x": "wc", "b/e/y": "cat"}), ("sync", None),
+    ("rm f", {"a/x": "wc", "b/e/y": "cat"}), ("sync", None),
+]
+NAMES = ("f", "t", "a/x", "b/x", "a/d/y", "b/e/y")
+
+
+def counts(data: bytes) -> tuple[int, int, int]:
+    """Same numbers as the `wc` of the guest."""
+    return data.count(b"\n"), len(re.findall(rb"[^ \n\r\t]+", data)), len(data)
+
+
+def wc(vm: Machine, name: str) -> tuple[int, int, int] | str:
+    out = vm.run(f"wc {name}")
+    found = re.search(r"(\d+) (\d+) (\d+)", out)
+    return tuple(map(int, found.groups())) if found else out  # type: ignore[return-value]
+
+
+def make_disk(rootfs: Path, image: Path, files: dict[str, bytes], size: int) -> None:
+    with tempfile.TemporaryDirectory(prefix="exo-root-") as tmp:
+        root = Path(tmp) / "root"
+        shutil.copytree(rootfs, root, symlinks=True)
+        for name, data in files.items():
+            (root / "home" / name).write_bytes(data)
+        subprocess.run([REPO / "target/debug/exofs-mkroot", "--image", image, "--size", str(size), "--root", root],
+                       check=True, stdout=subprocess.DEVNULL)
+
+
+# ── Large files ──────────────────────────────────────────────────────────────
+
+
+def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
+    big = os.urandom(LARGE)
+    disk = work / "large.img"
+    make_disk(rootfs, disk, {"big": big, "small": os.urandom(5000)}, 512 << 20)
+    bad = []
+
+    def expect(vm: Machine, command: str, wanted: str) -> None:
+        out = vm.run(command, 90)
+        if wanted not in out:
+            bad.append(f"{command}: expected {wanted!r}, got {out[-200:]!r}")
+
+    with Machine(iso, disk) as vm:
+        vm.boot().run("cd /home")
+        expect(vm, "dd if=big of=copy bs=1048576 count=100", f"{LARGE} bytes copied")
+        # A path through a large file, or `rmdir` on it, only needs to know it is not a directory.
+        for command in ("rmdir big", "cat big/x", "mkdir big/x"):
+            expect(vm, command, ENOTDIR)
+        vm.run("mv copy moved")
+        vm.run("sync", 90)
+    with Machine(iso, disk) as vm:
+        vm.boot().run("cd /home")
+        if (seen := wc(vm, "moved")) != counts(big):
+            bad.append(f"after a reboot: {seen} instead of {counts(big)}")
+    image, at, same = disk.read_bytes(), 0, 0
+    while (at := image.find(big[:64], at)) >= 0:
+        same += image[at:at + LARGE] == big
+        at += 1
+    if same < 2:
+        bad.append(f"{same} identical copies on the disk instead of 2")
+    disk.unlink()
+    return bad
+
+
+# ── Power cuts ───────────────────────────────────────────────────────────────
+
+
+def log_entries(log: Path) -> list[tuple[int, int, int, int]]:
+    """(flags, disk offset, offset in the log, length) of every recorded request."""
+    out, at, size = [], 512, log.stat().st_size
+    with log.open("rb") as f:
+        while at + 32 <= size:
+            f.seek(at)
+            sector, sectors, flags, _ = struct.unpack("<QQQQ", f.read(32))
+            if not (sectors or flags):
+                break
+            at += 512
+            length = 0 if flags & 4 else sectors * 512  # 4: discard, without data
+            out.append((flags, sector * 512, at, length))
+            at += length
+    return out
+
+
+def record(iso: Path, base: Path, log: Path) -> list[int]:
+    """Runs STEPS while recording. Returns the length of the log after each step."""
+    disk = log.with_suffix(".img")
+    shutil.copyfile(base, disk)
+    log.touch()
+    with Machine(iso, disk, write_log=log) as vm:
+        vm.boot().run("cd /home")
+        marks = []
+        for command, _ in STEPS:
+            out = vm.run(command)
+            if "errno" in out:
+                raise GuestError(f"{command}: {out}")
+            marks.append(len(log_entries(log)))
+    disk.unlink()
+    return marks
+
+
+def rebuild(base: Path, log: Path, entries: list, cut: int, rng: random.Random, image: Path) -> None:
+    flushed = max((i + 1 for i in range(cut) if entries[i][0] & 1), default=0)  # 1: flush
+    shutil.copyfile(base, image)
+    with log.open("rb") as src, image.open("r+b") as dst:
+        for i, (_, at, data_at, length) in enumerate(entries[:cut]):
+            for part in range(0, length, 512):
+                # Not flushed yet: each sector may or may not have reached the disk.
+                if i >= flushed and rng.random() < 0.5:
+                    continue
+                src.seek(data_at + part)
+                dst.seek(at + part)
+                dst.write(src.read(512))
+
+
+def is_allowed(tree: dict[str, str], marks: list[int], cut: int) -> bool:
+    """True if a cut after `cut` requests may leave this tree."""
+    allowed, current = [{}], {}
+    for (command, after), end in zip(STEPS, marks):
+        if after is not None:
+            if command.startswith("cp "):
+                target = command.split()[-1]
+                begun = tree.get(target, "")
+                if begun.startswith(after[target] + "[:"):
+                    allowed.append(after | {target: begun})
+            current = after
+            allowed.append(current)
+        elif end <= cut:
+            allowed = [current]  # this `sync` had answered
+        else:
+            break
+    return tree in allowed
+
+
+def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: int) -> list[str]:
+    base, log = work / "base.img", work / "writes.log"
+    make_disk(rootfs, base, {}, 64 << 20)
+    marks = record(iso, base, log)
+    entries = log_entries(log)
+    programs = {name: (rootfs / "bin" / name).read_bytes() for name in ("ls", "wc", "exosh", "cat")}
+
+    def identify(seen: tuple[int, int, int] | str) -> str:
+        if isinstance(seen, str):
+            return seen
+        for name, data in programs.items():
+            if counts(data[:seen[2]]) == seen:
+                return name if seen[2] == len(data) else f"{name}[:{seen[2]}]"
+        return f"mixed {seen}"
+
+    rng = random.Random(seed)
+    # As many cuts in each interval between two answers of `sync`.
+    edges = [0] + [end for (command, _), end in zip(STEPS, marks) if command == "sync"]
+    points = [rng.randrange(edges[i % (len(edges) - 1)], edges[i % (len(edges) - 1) + 1]) for i in range(cuts)]
+
+    def one(job: tuple[int, int]) -> str | None:
+        number, cut = job
+        image = work / f"cut{number}.img"
+        rebuild(base, log, entries, cut, random.Random(seed * 1000 + number), image)
+        try:
+            with Machine(iso, image) as vm:
+                vm.boot().run("cd /home")
+                tree = {name: identify(seen) for name in NAMES if "errno -2" not in str(seen := wc(vm, name))}
+        except GuestError as err:
+            return f"cut {cut}: {err}"
+        finally:
+            image.unlink()
+        return None if is_allowed(tree, marks, cut) else f"cut {cut}: {tree}"
+
+    with ThreadPoolExecutor(jobs) as pool:
+        return [bad for bad in pool.map(one, enumerate(points)) if bad]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--iso", type=Path, default=REPO / "exo-os.iso")
+    ap.add_argument("--rootfs", type=Path, default=REPO / "target/exofs-rootfs", help="staged root directory")
+    ap.add_argument("--cuts", type=int, default=12, help="0: skip the power cuts")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--jobs", type=int, default=3, help="virtual machines at the same time")
+    args = ap.parse_args()
+    failed = 0
+    with tempfile.TemporaryDirectory(prefix="exo-storage-") as tmp:
+        checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp)))]
+        if args.cuts:
+            checks.append((f"{args.cuts} power cuts (seed {args.seed})", lambda: power_cuts(
+                args.iso, args.rootfs, Path(tmp), args.cuts, args.seed, args.jobs)))
+        for name, check in checks:
+            try:
+                bad = check()
+            except GuestError as err:
+                bad = [str(err)]
+            failed += bool(bad)
+            print(f"{'FAIL' if bad else 'PASS'}  {name}" + "".join(f"\n      {line}" for line in bad), flush=True)
+    print(f"storage: {'PASS' if not failed else f'{failed} FAILED'}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

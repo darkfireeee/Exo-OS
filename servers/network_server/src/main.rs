@@ -190,6 +190,7 @@ impl NetworkService {
         let _ = self.iface.poll_loopback();
         self.advance_connecting_sockets();
 
+        self.driver.follow_driver(&mut self.device, &self.pool);
         self.driver.ensure_connected(&self.pool);
         if !self.driver.hardware_ready() {
             self.driver.flush_released(&mut self.device);

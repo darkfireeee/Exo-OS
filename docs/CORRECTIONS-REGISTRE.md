@@ -86,9 +86,19 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* l'écriture retire la marque `EXEC_VERIFIED`.
 - [x] **MEM-01 · MAJOR · Mesuré — `mprotect` et `fork` ne s'entendaient pas.** Après un `mprotect`, les données d'un programme étaient prises pour de la mémoire partagée : parent et enfant écrivaient dans la même page. Et dans un enfant, une zone remise en lecture seule restait modifiable.
   *Corrigé :* les pages d'un programme sont privées, et la lecture seule retire l'autorisation de copie à l'écriture (`VmaDescriptor::flags_with`).
+- [x] **SEC-14 · MAJOR · Exécuté — Un programme en quarantaine ne pouvait plus se terminer.** Le noyau lui refusait tous les appels système, même `exit` : il tournait à vide sans fin, et son parent l'attendait pour toujours.
+  *Corrigé :* `exit` et `exit_group` sont toujours permis, rien d'autre (`verify_syscall`). Palier `VAR-22` : l'ancien noyau échoue au bout de 15 s.
 - [ ] **SEC-13 · MAJOR · Lu — Sceller un `memfd` (`F_SEAL_WRITE`) n'annule pas les partages modifiables déjà ouverts.** Linux refuse le scellement dans ce cas (`EBUSY`). Il faut d'abord savoir quels programmes utilisent chaque page partagée (FS-31).
 - [x] **HW-10 · MAJOR · Exécuté — La partition ExoFS d'un disque GPT n'était jamais trouvée** (d'abord notée `FS-01`, un numéro déjà pris dans [CORRECTIONS-EXOFS.md](CORRECTIONS-EXOFS.md)). La table était lue en blocs de 4096 octets au lieu de secteurs de 512.
   *Corrigé :* `partition_scan.rs`, 3 nouveaux tests.
+- [x] **HW-11 · CRITICAL · Exécuté — Tuer le pilote de la carte réseau arrêtait la machine.** La carte gardait sa ligne d'interruption active, plus personne ne pouvait la faire taire, et le noyau la réactivait sans fin.
+  *Corrigé :* la ligne reste coupée jusqu'à ce qu'un pilote se réinscrive (`irq/routing.rs`). Trouvé par `run_network_check.py`.
+- [x] **HW-12 · MAJOR · Lu — Sept fonctions laissaient les interruptions coupées.** `irq_save()` renvoie un nombre, pris pour un garde qui les rétablirait.
+  *Corrigé :* `irqs_off()` est un vrai garde, et `irq_save()` est devenue privée.
+- [x] **NET-01 · MAJOR · Exécuté — Le réseau ne revenait pas après la mort de son pilote.** `init` le relançait, mais `network_server` ne voyait pas que c'était un nouveau processus et ne lui donnait pas ses tampons.
+  *Corrigé :* `DriverLink::follow_driver`.
+- [x] **NET-02 · MINOR · Exécuté — Un serveur relancé ne pouvait pas reprendre son nom** si son numéro de point d'accès contient son PID (`net_policy_server`).
+  *Corrigé :* le nom d'un processus mort est libéré (`endpoints.rs`).
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
   *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
@@ -145,8 +155,15 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* PR 6.
 - [x] **CI-04 · MINOR —** `CLAIMS.md:47` présente `cargo-deny` comme « non installé localement » alors que le job échoue.
   *Corrigé :* PR 6.
-- [ ] **CI-05 · MAJOR · Exécuté — L'audit de sécurité QEMU (`make qemu-security-audit`) ne dépasse pas son premier palier.** `S1` ne se termine jamais, après la création de `/mnt/usb` : les 23 paliers suivants ne tournent pas. Vu aussi sur `main` à `6b31d19`. Joués un par un, `VAR-01` à `VAR-07`, `VAR-12`, `VAR-14` à `VAR-16` et `VAR-21` passent.
+- [x] **CI-05 · MAJOR · Exécuté — L'audit de sécurité QEMU (`make qemu-security-audit`) ne dépassait pas son premier palier.** Déjà le cas sur `main` à `6b31d19`. `S1` provoque quatre refus d'exécution dans un seul processus ; au troisième, `exo_shield` le met en quarantaine, comme prévu, et il ne pouvait plus se terminer (SEC-14). L'audit complet a ensuite montré un autre échec : `VAR-06` se fait tuer par `exo_shield` avant de vérifier que celui-ci survit.
+  *Corrigé :* ces essais tournent dans des processus séparés, avec les mêmes vérifications. 26 paliers sur 26, à 1 et 3 cœurs. Le résumé n'annonce plus `S0=PASS` quand S0 est sauté.
 
+- [x] **CI-06 · MAJOR · Exécuté — La CI ne lançait aucun test.** Un commit pouvait tout casser et rester vert.
+  *Corrigé :* job `tests` de `audit.yml` : `scripts/verify_base.py --only host`, 18 suites. Une suite qui ne lance aucun test est un échec.
+- [x] **CI-07 · MAJOR · Exécuté — Le contrat des appels système ne vérifiait plus rien.** Les numéros avaient déménagé dans `libs/exo-abi` : un test échouait sans que personne ne le lance, l'autre comparait deux listes vides.
+  *Corrigé :* les tests lisent la vraie liste, et vérifient aussi celle de musl.
+- [x] **CI-08 · MINOR · Exécuté — 29 écarts entre la documentation et le code** après les fusions (118 routes IPC au lieu de 122, TLS dit absent, serveurs oubliés).
+  *Corrigé :* contrôle automatique `tools/check_docs_facts.py`, dans la CI.
 ---
 
 ## 5. Registre : points périmés ou inexacts

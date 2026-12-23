@@ -22,6 +22,7 @@ jobs:
       - run: python3 tools/check_crate_dag.py
       - run: python3 tools/check_arch_asm_border.py
       - run: python3 tools/check_module_hygiene.py
+      - run: python3 tools/check_docs_facts.py
 
   semgrep:
     runs-on: ubuntu-latest
@@ -71,6 +72,23 @@ jobs:
           path: |
             target/sbom/exo-os-sbom.cdx.json
             target/sbom/SHA256SUMS
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-03-19
+          components: rust-src
+      - run: python3 scripts/verify_base.py --only host
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-tests
+          path: |
+            target/verify/REPORT.md
+            target/verify/*.log
 
   cargo-check:
     runs-on: ubuntu-latest

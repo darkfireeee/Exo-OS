@@ -15,13 +15,11 @@ chaque frontière du système a été attaquée.
 
 | Ordre | Travail | État |
 |---|---|---|
-| 1 | Correctif ExoFS (§6) | En cours, autre branche |
-| 2 | PR 10 : démarrage vérifié | Ouverte, à adapter au correctif ExoFS |
-| 3 | Lancer les tests dans la CI (§4, étape 0) | À faire |
-| 4 | Pile réseau, écrite avec ses tests | À faire |
-
-L'étape 3 passe avant la pile réseau : c'est la partie la plus exposée aux attaques, et rien
-n'empêche aujourd'hui un commit de casser les tests.
+| 1 | Correctif ExoFS (§6) | Fait, dans `main` |
+| 2 | PR 10 : démarrage vérifié | Faite, dans `main` |
+| 3 | Lancer les tests dans la CI (§4, étape 0) | Fait : job `tests` de `audit.yml` |
+| 4 | Pile réseau, écrite avec ses tests | Première version dans `main` : politique signée, TLS 1.3 (§7) |
+| 5 | Base commune aux sessions : un seul contrôle pour tout | Fait : `scripts/verify_base.py`, voir [BASE-STABLE.md](BASE-STABLE.md) |
 
 ---
 
@@ -95,7 +93,7 @@ Ordre proposé, du plus exposé au moins exposé :
 
 1. Appels système : **231 servis directement**, plus 20 par la couche POSIX.
 2. Mémoire : pagination, copie sur écriture, `mmap`, partage entre processus.
-3. Messages entre serveurs : 118 routes autorisées, et tous les couples qui doivent être refusés.
+3. Messages entre serveurs : 122 routes autorisées, et tous les couples qui doivent être refusés.
 4. Démarrage : `exo-boot`, carte mémoire, ACPI, plusieurs modèles de processeur.
 5. Réseau, avec la nouvelle pile.
 
@@ -204,9 +202,11 @@ par VT-d, Kernel B qui ne tourne pas (PHX-05).
 
 ## 7. Pile réseau
 
-`servers/network_server` existe déjà et s'appuie sur `smoltcp`.
+Dans `main` depuis le 23 décembre 2026 : `servers/network_server` (sur `smoltcp`), la politique signée
+(`net_policy_server`) et TLS 1.3 client et serveur. `scripts/qemu/run_network_check.py` les vérifie ensemble,
+y compris après une bascule ExoPhoenix et après la mort de chaque processus réseau.
 
-*À développer :* ce qu'on garde, ce qu'on écrit, et le découpage. Exigences dès le premier commit :
+*À développer :* IPv6, mTLS, barrière dans les pilotes. Exigences pour chaque ajout :
 
 - chaque format de paquet lu a son test aléatoire ;
 - aucune taille ni aucun compteur venu du réseau n'est utilisé sans contrôle ;

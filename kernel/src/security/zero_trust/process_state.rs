@@ -537,6 +537,13 @@ mod tests {
         assert_eq!(verify_syscall(&ctx_q, numbers::SYS_PTRACE), Err(AccessError::Denied));
         assert_eq!(verify_syscall(&ctx_q, numbers::SYS_DMA_ALLOC), Err(AccessError::Denied));
 
+        // It can still end: nothing else frees what it holds, nor wakes its parent.
+        assert!(verify_syscall(&ctx_q, numbers::SYS_EXIT).is_ok());
+        assert!(verify_syscall(&ctx_q, numbers::SYS_EXIT_GROUP).is_ok());
+        // Nothing more: neither writing, nor ending someone else.
+        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_WRITE), Err(AccessError::Denied));
+        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_TGKILL), Err(AccessError::Denied));
+
         // 3. Release quarantine -> SANDBOX_FULL lifted, but prior pledge MUST survive!
         assert!(release_process_quarantine(P_VAR08));
         let r_after = process_restrictions(P_VAR08);

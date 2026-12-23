@@ -129,6 +129,13 @@ impl NetBufPool {
         None
     }
 
+    /// Takes back every transmit buffer, those given to the driver included.
+    pub fn tx_free_all(&self) {
+        for used in &self.tx_alloc {
+            used.store(false, Ordering::Release);
+        }
+    }
+
     pub fn tx_free(&self, idx: u16) {
         if (idx as usize) < TX_POOL_SIZE {
             self.tx_alloc[idx as usize].store(false, Ordering::Release);

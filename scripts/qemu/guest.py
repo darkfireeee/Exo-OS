@@ -1,0 +1,143 @@
+"""A QEMU machine driven through its console, shared by the bench scripts.
+
+The guest console is the 0xE9 debug port; commands are typed on the virtual keyboard, and
+their echo is checked before Enter, because a key can be lost while the machine is busy.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
+KEYS = {
+    "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"], "=": ["equal"],
+    "_": ["shift", "minus"], ">": ["shift", "dot"],
+    **{c.upper(): ["shift", c] for c in "abcdefghijklmnopqrstuvwxyz"},
+}
+BLOCK = "disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16"
+PROMPT = re.compile(rb"exosh:[^\r\n]*\$")
+
+
+class GuestError(RuntimeError):
+    pass
+
+
+class Machine:
+    """Boots `iso` with `disk` as root. `disk` is written to: give a copy.
+
+    `write_log`: records every write and flush of the disk (QEMU `blklogwrites`).
+    """
+
+    def __init__(self, iso: Path, disk: Path, *, smp: int = 2, mem: str = "2G",
+                 extra: tuple[str, ...] = (), write_log: Path | None = None) -> None:
+        self.work = Path(tempfile.mkdtemp(prefix="exo-guest-"))
+        self.e9, qmp = self.work / "e9.log", self.work / "qmp.sock"
+        if write_log:
+            drive = [
+                "-blockdev", f"driver=file,node-name=f0,filename={disk}",
+                "-blockdev", f"driver=file,node-name=l0,filename={write_log}",
+                "-blockdev", "driver=blklogwrites,node-name=exofs0,file=f0,log=l0,"
+                "log-sector-size=512,log-super-update-interval=1",
+            ]
+        else:
+            drive = ["-drive", f"if=none,file={disk},format=raw,id=exofs0,cache=writeback"]
+        cmd = [
+            "qemu-system-x86_64", "-machine", "q35",
+            "-device", "intel-iommu,intremap=off,caching-mode=on",
+            "-smp", str(smp), "-m", mem, "-boot", "d", "-vga", "std", "-serial", "null",
+            "-monitor", "none", "-display", "none", "-no-reboot", "-debugcon", f"file:{self.e9}",
+            "-qmp", f"unix:{qmp},server=on,wait=off", *drive,
+            "-device", f"virtio-blk-pci,drive=exofs0,{BLOCK}", "-cdrom", str(iso), *extra,
+        ]
+        with (self.work / "qemu.log").open("wb") as out:
+            self.proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
+        for _ in range(100):
+            if qmp.exists() or self.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        if not qmp.exists():
+            raise GuestError((self.work / "qemu.log").read_text(errors="replace")[-500:])
+        self.qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.qmp.connect(str(qmp))
+        self.qmp.settimeout(10)
+        self.qmp.recv(65536)
+        self._qmp("qmp_capabilities")
+
+    def __enter__(self) -> "Machine":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _qmp(self, command: str, arguments: dict | None = None) -> None:
+        request = {"execute": command} | ({"arguments": arguments} if arguments else {})
+        self.qmp.sendall((json.dumps(request) + "\r\n").encode())
+        self.qmp.recv(65536)
+
+    def log(self) -> bytes:
+        return ANSI.sub(b"", self.e9.read_bytes()) if self.e9.exists() else b""
+
+    def wait(self, needle: bytes, timeout: float, start: int = 0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in self.log()[start:]:
+                return True
+            if self.proc.poll() is not None:
+                return False
+            time.sleep(0.2)
+        return False
+
+    def boot(self, timeout: float = 180) -> "Machine":
+        if not (self.wait(b"Exo-OS userspace console ready", timeout) and self.wait(b"exosh:", 60)):
+            raise GuestError("no shell: " + self.log()[-400:].decode("utf-8", "replace"))
+        time.sleep(2)
+        return self
+
+    def type(self, text: str) -> None:
+        for ch in text:
+            keys = [{"type": "qcode", "data": k} for k in KEYS.get(ch, [ch])]
+            self._qmp("send-key", {"keys": keys, "hold-time": 30})
+            time.sleep(0.09)
+
+    def start(self, text: str) -> int:
+        """Types a command and presses Enter. Returns where its output starts in the log."""
+        for _ in range(5):
+            start = len(self.log())
+            self.type(text)
+            time.sleep(0.25)
+            if re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]).endswith(text.replace(" ", "").encode()):
+                break
+            self.type("\n")
+            time.sleep(0.6)
+        else:
+            raise GuestError(f"console does not echo {text!r}")
+        start = len(self.log())
+        self.type("\n")
+        return start
+
+    def run(self, text: str, timeout: float = 60) -> str:
+        """Runs a command and returns what it printed, once the prompt is back."""
+        start = self.start(text)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            out = self.log()[start:]
+            if PROMPT.search(out):
+                lines = out.decode("utf-8", "replace").replace("\r", "\n").split("\n")
+                return "\n".join(line.strip() for line in lines[:-1] if line.strip())
+            if self.proc.poll() is not None:
+                raise GuestError(f"the machine stopped during {text!r}")
+            time.sleep(0.05)
+        raise GuestError(f"no answer to {text!r}: {self.log()[-300:].decode('utf-8', 'replace')}")
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        shutil.rmtree(self.work, ignore_errors=True)

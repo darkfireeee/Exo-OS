@@ -475,6 +475,20 @@ mod tests {
         assert_eq!(req.reply_ep, Some(reply_ep));
     }
 
+    /// Next request. `recv_raw` gives up after a number of turns, not after a time: on a
+    /// loaded machine that is well before the client had a chance to run.
+    fn next_request(ep: EndpointId, buf: &mut [u8]) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            match channel_raw::recv_raw(ep, buf, 0) {
+                Err(IpcError::Timeout) if start.elapsed().as_secs() < 30 => {
+                    std::thread::yield_now()
+                }
+                result => return result.expect("recv request"),
+            }
+        }
+    }
+
     #[test]
     fn test_call_raw_roundtrip() {
         let server_ep = EndpointId::new(0x4242).unwrap();
@@ -482,7 +496,7 @@ mod tests {
 
         let worker = std::thread::spawn(move || {
             let mut buf = [0u8; MAX_MSG_SIZE];
-            let n = channel_raw::recv_raw(server_ep, &mut buf, 0).expect("recv request");
+            let n = next_request(server_ep, &mut buf);
             let request = parse_call(&buf[..n]).expect("parse request");
             let reply_ep = request.reply_ep.expect("reply endpoint");
             send_reply(reply_ep, request.cookie, request.payload).expect("send reply");
@@ -504,7 +518,7 @@ mod tests {
             let mut iter = 0u32;
             while iter < 128 {
                 let mut buf = [0u8; MAX_MSG_SIZE];
-                let n = channel_raw::recv_raw(server_ep, &mut buf, 0).expect("recv request");
+                let n = next_request(server_ep, &mut buf);
                 let request = parse_call(&buf[..n]).expect("parse request");
                 let reply_ep = request.reply_ep.expect("reply endpoint");
                 send_reply(reply_ep, request.cookie, request.payload).expect("send reply");
