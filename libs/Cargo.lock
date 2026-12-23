@@ -564,6 +564,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-tls"
+version = "0.2.0"
+dependencies = [
+ "exo-syscall",
+]
+
+[[package]]
 name = "exo-types"
 version = "0.2.0"
 dependencies = [

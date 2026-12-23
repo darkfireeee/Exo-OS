@@ -1,0 +1,14 @@
+[package]
+name = "exo-tls"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+description = "Ring 3 TLS support for Exo-OS (phase 0: hardware-entropy and wall-clock gates)"
+
+[lib]
+name = "exo_tls"
+path = "src/lib.rs"
+
+[dependencies]
+exo-syscall = { path = "../exo-syscall" }
