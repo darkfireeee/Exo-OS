@@ -392,13 +392,13 @@ pub fn fs_mmap_file(
     ensure_blob_exists(entry.blob_id).map_err(|_| MmapError::AllocFailed)?;
     let temp_prot = prot | 0x2; // Ensure writable during initial file copy
     let va = do_mmap(addr, len, temp_prot & 0x3, flags | 0x20, -1, 0)?;
-    if let Ok(data) = blob_load::read_at(&entry.blob_id, off as usize, len) {
-        if !data.is_empty() {
-            if copy_to_user(va as *mut u8, data.as_ptr(), data.len()).is_err() {
-                let _ = do_munmap(va as u64, len);
-                return Err(MmapError::InvalidAddress);
-            }
-        }
+    // An unreadable file must not look like a file full of zeros.
+    if let Err(err) = copy_blob_to_user(&entry.blob_id, off as usize, va as u64, len) {
+        let _ = do_munmap(va as u64, len);
+        return Err(match err {
+            FsBridgeError::Fault => MmapError::InvalidAddress,
+            _ => MmapError::AllocFailed,
+        });
     }
     if prot != (temp_prot & 0x3) {
         let res = if (prot & 0x4) != 0 {
@@ -412,6 +412,33 @@ pub fn fs_mmap_file(
         }
     }
     Ok(va)
+}
+
+/// Copies up to `count` bytes of a blob to a program, in steps: a large read does not need
+/// one buffer of the same size. Returns the length copied, less than `count` at the end of
+/// the blob.
+pub(crate) fn copy_blob_to_user(
+    blob_id: &BlobId,
+    offset: usize,
+    dst: u64,
+    count: usize,
+) -> Result<usize, FsBridgeError> {
+    const STEP: usize = 1024 * 1024;
+    let mut done = 0usize;
+    while done < count {
+        let at = offset.checked_add(done).ok_or(FsBridgeError::Invalid)?;
+        let step = (count - done).min(STEP);
+        let data = blob_load::read_at(blob_id, at, step).map_err(exofs_to_bridge_error)?;
+        if !data.is_empty() {
+            copy_to_user((dst + done as u64) as *mut u8, data.as_ptr(), data.len())
+                .map_err(|_| FsBridgeError::Fault)?;
+        }
+        done += data.len();
+        if data.len() < step {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 #[inline]
@@ -433,14 +460,7 @@ pub fn read_blob_at(
     }
 
     sync_shared_frames_to_blob(&blob_id)?;
-    let data =
-        blob_load::read_at(&blob_id, offset as usize, count).map_err(exofs_to_bridge_error)?;
-    if data.is_empty() {
-        return Ok(0);
-    }
-    copy_to_user(buf_ptr as *mut u8, data.as_ptr(), data.len())
-        .map_err(|_| FsBridgeError::Fault)?;
-    Ok(data.len() as i64)
+    copy_blob_to_user(&blob_id, offset as usize, buf_ptr, count).map(|n| n as i64)
 }
 
 #[inline]
@@ -577,16 +597,12 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
 
     sync_shared_frames_to_blob(&entry.blob_id)?;
     let start = entry.cursor as usize;
-    let data = match blob_load::read_at(&entry.blob_id, start, count) {
-        Ok(data) => data,
-        Err(ExofsError::BlobNotFound) if entry.size == 0 => return Ok(0),
-        Err(err) => return Err(exofs_to_bridge_error(err)),
+    let read_len = match copy_blob_to_user(&entry.blob_id, start, buf_ptr, count) {
+        Ok(0) => return Ok(0),
+        Ok(read_len) => read_len,
+        Err(FsBridgeError::NotFound) if entry.size == 0 => return Ok(0),
+        Err(err) => return Err(err),
     };
-    if data.is_empty() {
-        return Ok(0);
-    }
-    let read_len = data.len();
-    copy_to_user(buf_ptr as *mut u8, data.as_ptr(), read_len).map_err(|_| FsBridgeError::Fault)?;
     OBJECT_TABLE
         .advance_cursor(obj_fd, read_len as u64)
         .map_err(exofs_to_bridge_error)?;

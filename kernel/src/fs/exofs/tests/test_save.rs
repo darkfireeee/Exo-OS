@@ -21,9 +21,11 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::path::path_component::validate_component;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
+use crate::fs::exofs::syscall::blob_load;
 use crate::fs::exofs::syscall::epoch_commit::{commit_current_epoch, current_epoch};
 use crate::fs::exofs::syscall::object_fd::open_flags;
 use crate::fs::exofs::syscall::object_store::{self, OBJECT_STORE};
+use crate::syscall::fs_bridge::file_ops::copy_blob_to_user;
 use crate::syscall::fs_bridge::path_ops::resolution::{load_path_index, path_entry};
 use crate::syscall::fs_bridge::{
     fs_bridge_init, fs_close, fs_fsync, fs_ftruncate, fs_link, fs_mkdir, fs_open, fs_pipe2, fs_read,
@@ -2043,4 +2045,94 @@ fn random_histories_survive_every_cut() {
 #[test]
 fn component_names_used_by_the_model_are_valid() {
     assert!(validate_component(b"n0").is_ok());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Files larger than the biggest allocation of the kernel (16 MiB)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const LARGE: usize = 20 * 1024 * 1024 + 12_345;
+
+/// A saved file of `LARGE` bytes, no longer in memory.
+fn large_file_after_reboot(path: &str) -> Vec<u8> {
+    teardown();
+    setup_disk(BS as u32, 4 * BLOCKS_16_MIB);
+    // SAFETY: only sets the "ready" flag; no other thread runs yet.
+    unsafe { fs_bridge_init() };
+    boot_recovery_sequence().expect("first boot");
+    let data = bytes(5, LARGE);
+    let fd = fs_open(path.as_bytes(), open_flags::O_RDWR | open_flags::O_CREAT, 0o644, PID)
+        .expect("create") as u32;
+    for part in data.chunks(1 << 20) {
+        let n = fs_write(fd, part.as_ptr() as u64, part.len(), PID).expect("write");
+        assert_eq!(n as usize, part.len());
+    }
+    fs_close(fd, PID).expect("close");
+    commit();
+    simulate_reboot();
+    data
+}
+
+#[test]
+fn a_large_file_can_be_read_after_a_reboot() {
+    let data = large_file_after_reboot("/big");
+    let fd = fs_open(b"/big", open_flags::O_RDONLY, 0, PID).expect("open") as u32;
+    let mut got = vec![0u8; LARGE + 1];
+    // In one call: the size of a read is the choice of the program.
+    let n = fs_read(fd, got.as_mut_ptr() as u64, got.len(), PID).expect("read");
+    assert_eq!(n as usize, LARGE);
+    assert!(got[..LARGE] == data[..], "content changed");
+    assert_eq!(fs_read(fd, got.as_mut_ptr() as u64, 1, PID).expect("end"), 0);
+    fs_close(fd, PID).expect("close");
+    teardown();
+}
+
+/// What a private `mmap` copies: before, a failure left zeros in the place of the file.
+#[test]
+fn a_large_range_is_copied_whole_or_refused() {
+    let data = large_file_after_reboot("/big");
+    let blob = blob_of("/big");
+    let mut got = vec![0u8; LARGE];
+    let n = copy_blob_to_user(&blob, 4096, got.as_mut_ptr() as u64, LARGE).expect("copy");
+    assert_eq!(n, LARGE - 4096);
+    assert!(got[..n] == data[4096..], "content changed");
+    let missing = BlobId([0x5A; 32]);
+    assert!(copy_blob_to_user(&missing, 0, got.as_mut_ptr() as u64, 10).is_err());
+    teardown();
+}
+
+#[test]
+fn a_large_file_can_be_changed_after_a_reboot() {
+    let mut data = large_file_after_reboot("/big");
+    let fd = fs_open(b"/big", open_flags::O_RDWR | open_flags::O_APPEND, 0, PID).expect("open") as u32;
+    assert_eq!(fs_write(fd, b"end".as_ptr() as u64, 3, PID).expect("append"), 3);
+    fs_close(fd, PID).expect("close");
+    data.extend_from_slice(b"end");
+    commit();
+    simulate_reboot();
+    let mut got = vec![0u8; data.len()];
+    let n = copy_blob_to_user(&blob_of("/big"), 0, got.as_mut_ptr() as u64, got.len()).expect("copy");
+    assert_eq!(n, data.len());
+    assert!(got == data, "content changed");
+    teardown();
+}
+
+/// Neither of these needs the content; both used to try to load it, again and again.
+#[test]
+fn a_large_file_is_not_a_directory() {
+    large_file_after_reboot("/big");
+    assert_eq!(fs_rmdir(b"/big", PID), Err(FsBridgeError::NotDir));
+    assert_eq!(fs_mkdir(b"/big/sub", 0o755, PID), Err(FsBridgeError::NotDir));
+    assert_eq!(fs_open(b"/big/sub", open_flags::O_RDONLY, 0, PID), Err(FsBridgeError::NotDir));
+    teardown();
+}
+
+#[test]
+fn native_calls_read_a_large_file() {
+    let data = large_file_after_reboot("/big");
+    let blob = blob_of("/big");
+    let frozen = blob_load::freeze(&blob).expect("load").expect("exists");
+    assert_eq!(frozen.len(), LARGE);
+    assert_eq!(frozen.content_hash(), BlobId::from_bytes_blake3(&data));
+    teardown();
 }

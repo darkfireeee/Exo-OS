@@ -17,6 +17,8 @@
 
 #![cfg_attr(all(target_os = "none", not(kani)), no_std)]
 #![cfg_attr(all(target_os = "none", not(kani)), feature(alloc_error_handler))]
+// `Arc::try_new`: running out of memory is an error, not the end of the kernel.
+#![feature(allocator_api)]
 #![allow(binary_asm_labels)]
 #![allow(unexpected_cfgs)]
 #![allow(clippy::redundant_field_names)]

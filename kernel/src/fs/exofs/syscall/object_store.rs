@@ -13,7 +13,9 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::fs::exofs::cache::blob_cache::{next_content_version, BlobSnapshot};
+use crate::fs::exofs::cache::blob_cache::{
+    contiguous_buffer, next_content_version, BlobPageWriter, BlobSnapshot,
+};
 use crate::fs::exofs::core::{BlobId, DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::{layout, virtio_adapter};
 use crate::scheduler::sync::spinlock::SpinLock;
@@ -2511,6 +2513,31 @@ impl BlobData for SizeOnly {
 }
 
 pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u8>>> {
+    read_stable(blob_id, |mapping| {
+        let mut out = contiguous_buffer(mapping.size_bytes as usize)?;
+        let found = read_mapped_blob(blob_id, mapping, |bytes| {
+            out.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        Ok(found.then_some(out))
+    })
+}
+
+/// Same as [`load_blob_data_if_available`], in cache pages: the only way to read a file
+/// larger than the biggest allocation.
+pub(crate) fn load_blob_pages_if_available(blob_id: &BlobId) -> ExofsResult<Option<BlobPageWriter>> {
+    read_stable(blob_id, |mapping| {
+        let mut out = BlobPageWriter::new(mapping.size_bytes as usize)?;
+        let found = read_mapped_blob(blob_id, mapping, |bytes| out.push(bytes))?;
+        Ok(found.then_some(out))
+    })
+}
+
+/// Runs `read` on the place of a blob on the disk, again if the blob moved meanwhile.
+fn read_stable<T>(
+    blob_id: &BlobId,
+    read: impl Fn(PersistedBlobMapping) -> ExofsResult<Option<T>>,
+) -> ExofsResult<Option<T>> {
     ensure_catalog_loaded()?;
     // Every save moves the blob. If it moved while it was being read, its former
     // blocks may already hold something else: read it again.
@@ -2520,7 +2547,7 @@ pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u
         let Some((mapping, _)) = state else {
             return Ok(None);
         };
-        let data = read_mapped_blob(blob_id, mapping);
+        let data = read(mapping);
         // The version too: after several saves a blob may be back at the same place.
         if stored_state(blob_id) == state {
             return data;
@@ -2532,15 +2559,17 @@ pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u
     }
 }
 
+/// Gives the content of a blob to `sink`, block after block. `false` without a disk.
 fn read_mapped_blob(
     blob_id: &BlobId,
     mapping: PersistedBlobMapping,
-) -> ExofsResult<Option<Vec<u8>>> {
+    mut sink: impl FnMut(&[u8]) -> ExofsResult<()>,
+) -> ExofsResult<bool> {
     if mapping.size_bytes == 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(true);
     }
     if !virtio_adapter::has_global_disk() {
-        return Ok(None);
+        return Ok(false);
     }
 
     // FIX-F1: GATED decryption-at-rest (symmetric with persist). None -> plaintext.
@@ -2551,18 +2580,11 @@ fn read_mapped_blob(
             return Err(ExofsError::InvalidState);
         }
 
-        let mut out = Vec::new();
-        out.try_reserve(mapping.size_bytes as usize)
-            .map_err(|_| ExofsError::NoMemory)?;
-
         let block_size = mapping.block_size as usize;
         let mut remaining = mapping.size_bytes as usize;
         let mut lba = mapping.base_lba;
         let mut logical_off = 0u64;
-        let mut block = Vec::new();
-        block
-            .try_reserve_exact(block_size)
-            .map_err(|_| ExofsError::NoMemory)?;
+        let mut block = contiguous_buffer(block_size)?;
         block.resize(block_size, 0);
         while remaining > 0 {
             device.read_block(lba, &mut block)?;
@@ -2571,14 +2593,14 @@ fn read_mapped_blob(
                 crate::fs::exofs::crypto::at_rest::xor_block(k, blob_id, logical_off, &mut block);
             }
             let take = core::cmp::min(remaining, block_size);
-            out.extend_from_slice(&block[..take]);
+            sink(&block[..take])?;
             lba = lba.saturating_add(1);
             remaining = remaining.saturating_sub(take);
             logical_off = logical_off.saturating_add(block_size as u64);
             maybe_yield_io();
         }
 
-        Ok(Some(out))
+        Ok(true)
     })
 }
 

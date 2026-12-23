@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::object_store;
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
 /// Brings a blob into the cache. `false` if it exists neither there nor on the disk.
@@ -19,21 +19,34 @@ pub(crate) fn load_into_cache(blob_id: &BlobId) -> ExofsResult<bool> {
             return Ok(true);
         }
         let before = object_store::stored_state(blob_id);
-        let Some(content) = object_store::load_blob_data_if_available(blob_id)? else {
+        let Some(content) = object_store::load_blob_pages_if_available(blob_id)? else {
             return Ok(BLOB_CACHE.contains(blob_id));
         };
         // Saved again since then: what was just read is out of date.
         let up_to_date = || object_store::stored_state(blob_id) == before;
-        if BLOB_CACHE.insert_if_absent(*blob_id, content, false, up_to_date)? {
+        if BLOB_CACHE.insert_pages_if_absent(*blob_id, content, up_to_date)? {
             return Ok(true);
         }
     }
 }
 
-/// Content of a blob, `None` if it does not exist.
+/// Content of a blob in one piece, `None` if it does not exist. `NoMemory` for a large file:
+/// only for small objects, such as directories. See `read_at` and `freeze`.
 pub(crate) fn content(blob_id: &BlobId) -> ExofsResult<Option<Arc<[u8]>>> {
     loop {
-        if let Some(content) = BLOB_CACHE.get(blob_id) {
+        if let Some(content) = BLOB_CACHE.get_checked(blob_id)? {
+            return Ok(Some(content));
+        }
+        if !load_into_cache(blob_id)? {
+            return Ok(None);
+        }
+    }
+}
+
+/// Content of a blob at this instant, whatever its size, `None` if it does not exist.
+pub(crate) fn freeze(blob_id: &BlobId) -> ExofsResult<Option<BlobSnapshot>> {
+    loop {
+        if let Some(content) = BLOB_CACHE.freeze(blob_id)? {
             return Ok(Some(content));
         }
         if !load_into_cache(blob_id)? {
