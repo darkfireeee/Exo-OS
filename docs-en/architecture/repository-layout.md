@@ -70,6 +70,7 @@ Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, 
 - `servers/input_server`
 - `servers/ipc_router`
 - `servers/memory_server`
+- `servers/net_policy_server`
 - `servers/network_server`
 - `servers/scheduler_server`
 - `servers/syscall_abi` (compatibility facade re-exporting `exo-abi`, `exo-wire`, `exo-srv-rt`)
@@ -82,6 +83,8 @@ Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, 
 - `tests/ring1-unit`
 - `tools/exofs_mkroot`
 - `tools/kernel_signer`
+- `tools/net_pacts`
+- `tools/tls_roots`
 
 ### Notable Cryptography & Profile Notes in Root `Cargo.toml`
 - `blake3` is configured with `features = ["pure", "no_avx2", "no_avx512"]` because the kernel runs with `CR4.OSXSAVE = 0` (AVX/YMM disabled, SSE enabled).
@@ -102,6 +105,7 @@ Excluded from `libs/Cargo.toml`: `musl-exo` (C project), `vendors`, `wayland-rs`
 | **Fonts, UI & Formats** | `exo-font`, `exo-ui`, `exo-verity`, `exo-partition`, `exo-fscrypt`, `exo-fs-formats` |
 | **Shared Kernel-Space Libraries** | `exo_types`, `exo_allocator`, `exo_text`, `exo-observability`, `exo-service-catalog` |
 | **ExoPhoenix SSR** | `exo-phoenix-ssr` |
+| **Network policy & TLS 1.3** | `exo-netpolicy`, `exo-tls`, `exo-tls-provider`, `exo-tls-client` |
 | **Held-lock accounting** | `exo-spin` (kernel `spin` replacement) |
 | **Ring 3 Userspace Runtime** | `exo-alloc`, `exo-syscall`, `exo-rt`, `exo-libc`, `generic-rt`, `exo-pkg` |
 
@@ -129,7 +133,7 @@ kernel/src/
 ├── process/            # PCB, lifecycle (fork/exec/exit), signals, cgroup
 ├── scheduler/          # TCB, context switch, runqueues, policies, SMP
 ├── security/           # ExoSeal, ExoCage, Zero-Trust, CapTokens, crypto/RNG, integrity monitor
-└── syscall/            # Dispatch table (0..=549), fs_bridge, net_bridge, ipc_bridge
+└── syscall/            # Dispatch table (0..=550), fs_bridge, net_bridge, ipc_bridge
 ```
 
 ---
@@ -140,7 +144,7 @@ kernel/src/
 - `tools/check_abi_sync.py` — Checks ABI synchronization between Ring 0, logical Stratum 1, and Ring 3.
 - `tools/check_arch_asm_border.py` — Enforces architecture/assembly boundaries.
 - `tools/check_crate_dag.py` — Verifies crate dependency DAG.
-- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency (`118` routes).
+- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency (`122` routes).
 - `tools/check_module_hygiene.py` — Checks module size and structure hygiene.
 - `tools/check_phoenix_strata.py` — Validates ExoPhoenix Strata invariants.
 - `tools/check_service_order.py` — Verifies logical Stratum 1 DAG startup order.

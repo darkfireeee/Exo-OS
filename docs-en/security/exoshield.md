@@ -19,7 +19,7 @@ Exo-OS has **two distinct components** named ExoShield. They are complementary l
 | Credential harvesting | Kernel memory reads | Blocked (PKS domain revocation, constant-time MSR write) |
 | Unauthorized NIC exfiltration | Socket / MMIO / DMA | Policy locked at boot (`exoseal`); hardware translated NIC VT-d domain tracked in Phase 3 |
 | Boot-window attack | Early boot steps | Closed (`exoseal` reverse-order boot seal) |
-| Stratum 1 lateral movement | Unauthorized IPC | Blocked (118-route static `ipc_policy` allowlist) |
+| Stratum 1 lateral movement | Unauthorized IPC | Blocked (122-route static `ipc_policy` allowlist) |
 | Privilege accumulation | Persistent capabilities | Bounded (`exokairos` monotonic budgets & hidden TTLs) |
 | Post-attack trace erasure | Audit log tampering | Blocked (`exoledger` immutable P0 zone + BLAKE3 chain) |
 | Control-flow violation | Any CET fault | Not detected while CET is off; the `#CP` handler (vector 21) exists but cannot fire |
@@ -40,7 +40,7 @@ Explicitly out of scope:
 | **ExoLedger** | `exoledger.rs` | Append-only BLAKE3-chained audit log stored in SSR (`SSR_LOG_AUDIT_OFFSET = 0x8000`, 16 KiB). Contains an immutable P0 zone (`P0_ZONE_ENTRIES = 16`, never overwritten — saturates cleanly) for critical events (`CpViolation`, `IommuFault`, `HandoffTriggered`, `BootSealViolation`, `WatchdogExpired`) plus a circular ring buffer for operational events. ISR-safe (atomics, no allocation). |
 | **ExoArgos** | `exoargos.rs` | Minimal PMC telemetry hook installed on `context_switch` out (`IA32_FIXED_CTR0`, `IA32_FIXED_CTR1`, L3 misses, branch mispredicts, RDTSCP). Uses fixed-point integer math (zero `f64`), comparing against `DECEPTION_THRESHOLD = 3500` (0.35 fixed-point) and logging anomalies to `ExoLedger`. |
 | **ExoNmi** | `exonmi.rs` | Progressive APIC LVT NMI watchdog with 3 strikes before escalation to `ExoLedger` (`WatchdogExpired` P0) and ExoPhoenix handoff, avoiding single-jitter false positives. |
-| **IPC Policy** | `ipc_policy.rs` | Static compile-time **118-route** default-deny `(src_class → dst_class)` allowlist enforced at syscall boundary (`send`/`call`) and mirrored by `servers/ipc_router/src/exocordon.rs`. |
+| **IPC Policy** | `ipc_policy.rs` | Static compile-time **122-route** default-deny `(src_class → dst_class)` allowlist enforced at syscall boundary (`send`/`call`) and mirrored by `servers/ipc_router/src/exocordon.rs`. |
 
 ### 3. Boot Sequence
 
@@ -142,4 +142,4 @@ In `servers/exo_shield/src/main.rs`, the IPC receive loop computes a bounded tim
 ### 5. Known Limitations
 
 - The logical Stratum 1 (hardware DPL 3) `exo_shield` server itself does not have a dedicated formal TLA+ specification (existing TLA+ models cover the abstract kernel ExoShield layer; none constitute a formal proof of the Rust binary).
-- No standard X.509 TLS 1.3 / mTLS stack is deployed across inter-service channels; `crypto_server` exposes an internal key-exchange protocol (**`ExoIPC-KX`**).
+- Channels between services do not use TLS: `crypto_server` exposes an internal key-exchange protocol (**`ExoIPC-KX`**). X.509 TLS 1.3 exists for applications only ([tls](../networking/tls.md)).

@@ -11,10 +11,10 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | Legacy Formulation | Current Verified Formulation |
 | :--- | :--- |
 | Coq formal proofs badge | **Removed** (`0` `.v` Coq files in the repository). |
-| Minimal-TCB microkernel | **Hybrid Rust kernel** (`168,849` non-blank, non-comment lines across `741` non-test `.rs` files in `kernel/src/`; `174,022` across `764` total `.rs` files; release binary `~29.5 MiB`). |
+| Minimal-TCB microkernel | **Hybrid Rust kernel** (about `174,000` non-blank, non-comment lines across `743` non-test `.rs` files in `kernel/src/`; `185,000` across `776` total `.rs` files; release binary `~31.8 MiB`). |
 | Hardware Ring 1 servers | **Logical Stratum 1** — system servers execute in hardware **DPL 3 / Ring 3** via `GDT_USER_CS64` / `GDT_USER_DS` (`kernel/src/arch/x86_64/gdt.rs:42-43`). |
 | 23–30 ms switch, `O(1)`, seamless network | Nominal switch **`~10–12 ms`** (KVM), post-fault resurrection (`COLD_RESPAWN`) **`74–169 ms`**, TCP loopback reconvergence **`~354 ms`**; BLAKE3 verification (`4.10 MiB` uncached) is **bounded**, not `O(1)`. |
-| TLS 1.3 / mTLS termination | Internal key-exchange protocol (**`ExoIPC-KX`**); no standard X.509 TLS 1.3 / mTLS stack is integrated in Ring 3 yet. |
+| TLS 1.3 / mTLS termination | X.509 TLS 1.3 client and server run in the application (`libs/exo-tls-client`), with a signed root store. No mTLS, and no production certificate issuance. Servers still talk to each other over the internal **`ExoIPC-KX`** protocol. |
 | 565 M formally verified states | **12 core TLA+ specification modules** (plus stress/composition variants); full composition simulated via **Monte Carlo (`565,076,967` states, `0` violations)** — **not** a formal proof of the Rust binary. |
 | 100% Rust | **`pure` profile** ships without `libc`/`musl` (Rust + required hardware assembly); **`compat` profile** is kept separate and confined. |
 
@@ -49,11 +49,14 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | **Kernel ExoShield + CapTokens invariants** | — | — | `ExoShield.tla`, `CapTokens.tla` (`107,584` states) | — | `docs/Exo-OS-TLA+/` |
 | **Full TLA+ composition (Monte Carlo)** | — | — | `ExoOS_Full.tla` (`565,076,967` states, `0` violations) | — | `docs/Exo-OS-TLA+/ExoOS_Full.tla` |
 | **Formal proof of the Rust binary (Coq/etc.)** | — | — | — | ❌ Not present (`0` `.v` files) | `find . -name '*.v'` |
-| **Standard X.509 TLS 1.3 / mTLS stack in Ring 3** | — | — | — | ❌ Not implemented (internal `ExoIPC-KX` only) | `servers/crypto_server/`, [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) |
+| **X.509 TLS 1.3 client and server in Ring 3** | — | ✅ QEMU TCG — chain and name verified, unknown authority refused, server key held by `crypto_server` | — | ❌ mTLS, production certificate issuance | `scripts/qemu/run_network_check.py`, [`docs-en/networking/tls.md`](docs-en/networking/tls.md) |
+| **Signed network policy (`net_policy_server`, `enforce` mode)** | — | ✅ QEMU TCG — a refused name is never sent to the DNS server, a refused port is never reached | — | Barrier in the drivers themselves | `scripts/qemu/run_network_check.py`, [`docs-en/networking/netpolicy.md`](docs-en/networking/netpolicy.md) |
+| **Network back after an ExoPhoenix switch or the death of any network process** | — | ✅ QEMU TCG, `virtio-net` — new connections only, open TCP sessions are lost with `network_server` | — | — | `scripts/qemu/run_network_check.py` |
+| **ExoFS across power cuts, and files larger than one kernel allocation** | — | ✅ QEMU TCG — cuts replayed from a recorded write log, contents compared on the disk image | — | — | `scripts/qemu/run_storage_check.py` |
 | **Confined network appliance (Phase 2)** | — | — | — | ❌ Deferred | Deferred until external demo & bare-metal `F10` |
 | **Signed A/B OTA updates & CVE process** | — | — | — | ❌ Not implemented | Out of scope for research platform (`SECURITY.md`) |
 | **33 `std`-powered coreutils binaries** | — | ✅ Built for `x86_64-unknown-exo` | — | — | `ls userspace/apps/coreutils/src/bin/` |
-| **118-route IPC policy mirror (`ipc_policy` ↔ `exocordon`)** | — | ✅ Host audit (`0` diffs) | — | — | `python3 tools/check_ipc_policy_mirror.py` |
+| **122-route IPC policy mirror (`ipc_policy` ↔ `exocordon`)** | — | ✅ Host audit (`0` diffs) | — | — | `python3 tools/check_ipc_policy_mirror.py` |
 | **Static audit suite (8 Python gates + Semgrep)** | — | ✅ Host/CI (`0` errors, `0` warnings) | — | — | `.github/workflows/audit.yml` (`audit-constants`, `semgrep`) |
 | **Locked compilation across all 6 Cargo workspaces** | — | ✅ Host/CI (`31/31` locked checks) | — | — | `.github/workflows/audit.yml` (`cargo-check`) |
 | **`cargo-deny` supply-chain gate (`0.22.2`)** | — | ✅ Host/CI (`advisories/bans/licenses/sources ok`) | — | — | `cargo deny --manifest-path ./Cargo.toml --all-features check all` |

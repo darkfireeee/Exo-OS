@@ -66,7 +66,7 @@ Signing workflow (`tools/kernel_signer` / `Makefile`):
 kernel/src/security/
 ├── mod.rs                # Facade, SECURITY_READY atomic flag, re-exports
 ├── lifecycle.rs          # security_init(), periodic checks, ProductionSecurityStatus
-├── ipc_policy.rs         # 118-route default-deny inter-service IPC allowlist
+├── ipc_policy.rs         # 122-route default-deny inter-service IPC allowlist
 ├── shield_feed.rs        # Non-blocking 256-entry ring buffer kernel → exo_shield
 ├── access_control/       # ObjectKind mapping and access checker
 ├── audit/                # Operational ring-buffer audit logger + syscall audit
@@ -133,7 +133,7 @@ Exo-OS enforces capabilities using two distinct, real tables:
 
 ### IPC Policy Allowlist (`kernel/src/security/ipc_policy.rs`)
 
-- Enforces a compile-time allowlist of **118 authorized `(src_class → dst_class)` routes** (default-deny, verified 1:1 against `servers/ipc_router/src/exocordon.rs` by `tools/check_ipc_policy_mirror.py`).
+- Enforces a compile-time allowlist of **122 authorized `(src_class → dst_class)` routes** (default-deny, verified 1:1 against `servers/ipc_router/src/exocordon.rs` by `tools/check_ipc_policy_mirror.py`).
 - Denials are audited to `ExoLedger` and return `EACCES`.
 - `register_service_class` prevents dynamic PIDs from impersonating `Init` or `Broker`.
 

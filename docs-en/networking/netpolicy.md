@@ -1,7 +1,6 @@
 # Network policy: Pacts, the Arbiter and admissions
 
-Status: network/TLS plan phase 4, first implementation (December 2026), on
-branch `claude/net-phase4-arbiter`. Design: "Arbiter design, version 2".
+Status: network/TLS plan phase 4, first implementation (December 2026). Design: "Arbiter design, version 2".
 
 ## What it does
 

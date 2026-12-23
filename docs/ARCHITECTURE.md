@@ -20,13 +20,13 @@ Ring 0 retains low-level hardware arbitration (memory, SMP scheduler, process/si
 
 ## 2. Privilege & Strata Model
 
-On `x86_64`, hardware privilege levels 1 and 2 are **not** used. System servers execute in **logical Stratum 1** using hardware **DPL 3 / Ring 3** selectors (`GDT_USER_DS = 0x20 | 3`, `GDT_USER_CS64 = 0x28 | 3` in `kernel/src/arch/x86_64/gdt.rs`), separated from Stratum 2 applications by kernel-enforced capabilities, `ServiceClass` attestation, and the 118-route IPC policy.
+On `x86_64`, hardware privilege levels 1 and 2 are **not** used. System servers execute in **logical Stratum 1** using hardware **DPL 3 / Ring 3** selectors (`GDT_USER_DS = 0x20 | 3`, `GDT_USER_CS64 = 0x28 | 3` in `kernel/src/arch/x86_64/gdt.rs`), separated from Stratum 2 applications by kernel-enforced capabilities, `ServiceClass` attestation, and the 122-route IPC policy.
 
 | Layer | Hardware Ring | Runtime | Components |
 | :--- | :---: | :--- | :--- |
 | **Ring 0 (Stratum 0)** | DPL 0 | `#![no_std]`, `panic = "abort"` | `kernel/` (Kernel A + Kernel B ExoPhoenix sentinel) |
 | **Logical Stratum 1** | **DPL 3 (Ring 3)** | `#![no_std]`, `panic = "abort"`, `exo-srv-rt` | `init_server` (PID 1), `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `exo_shield`, `virtio_drivers`, `fat_server`, `ext_server`, hardware drivers |
-| **Stratum 2 / Userspace** | **DPL 3 (Ring 3)** | Rust `std` (`x86_64-unknown-exo.json`, `-Z build-std`) | `exo_compositor`, `exosh`, `userspace/apps/coreutils` (`33` binaries) |
+| **Stratum 2 / Userspace** | **DPL 3 (Ring 3)** | Rust `std` (`x86_64-unknown-exo.json`, `-Z build-std`) | `exo_compositor`, `exosh`, `net_policy_server`, `userspace/apps/coreutils` (`33` binaries) |
 
 ---
 
@@ -37,7 +37,7 @@ Enforced by architecture and audited across `kernel/src/lib.rs`:
 1. **Layer 0 — `memory/`**: `EmergencyPool` (initialized first), physical buddy/frame allocator, SLUB/hybrid heap, CoW, VMA, KPTI, and IOMMU hardware tables (`memory/dma/iommu/`).
 2. **Layer 1 — `scheduler/`**: per-CPU runqueues, TCB, context switch, lazy FPU, SMP load balancing.
 3. **Layer 1.5 — `process/`**: PCB registry, `fork`/`execve`/`exit`, POSIX signals, 0-syscall `SignalTcb` (`AT_SIGNAL_TCB = 51`), cgroups.
-4. **Layer 2a — `security/`**: `ExoSeal`, `ExoVeil`, `ExoCage`, `ExoKairos`, `ExoLedger`, `ExoArgos`, `ExoNmi`, capabilities, Zero-Trust `pledge()`, 118-route `ipc_policy.rs`, kernel CSPRNG & crypto.
+4. **Layer 2a — `security/`**: `ExoSeal`, `ExoVeil`, `ExoCage`, `ExoKairos`, `ExoLedger`, `ExoArgos`, `ExoNmi`, capabilities, Zero-Trust `pledge()`, 122-route `ipc_policy.rs`, kernel CSPRNG & crypto.
 5. **Layer 2b — `ipc/`**: 200-byte fixed `IpcMessage` (`192 B` inline payload, unforgeable kernel `sender_pid`), `SpscRing`, SHM handles, raw mailboxes.
 6. **Layer 3 — `fs/`**: ExoFS object filesystem, `exofs_hal/`, and ELF64 loader (`PT_TLS`, `auxv`).
 7. **Cross-cutting**: `arch/x86_64/`, `drivers/` (GI-03 arbitration), `exophoenix/` (Stage0, SSR v7, Golden RAM Mirror, forge), and `syscall/` (`550` entries, `0..=549`).
@@ -61,7 +61,7 @@ Six lockfile-pinned Cargo workspaces isolate `#![no_std]` bare-metal builds from
 
 | Workspace | Manifest | Lockfile | Scope |
 | :--- | :--- | :--- | :--- |
-| Root | `Cargo.toml` | `Cargo.lock` | `kernel`, `loader`, `drivers/*`, `servers/*`, `tests/ring1-unit`, `tools/{exofs_mkroot,kernel_signer}` |
+| Root | `Cargo.toml` | `Cargo.lock` | `kernel`, `loader`, `drivers/*`, `servers/*`, `tests/ring1-unit`, `tools/{exofs_mkroot,kernel_signer,net_pacts,tls_roots}` |
 | Bootloader | `exo-boot/Cargo.toml` | `exo-boot/Cargo.lock` | UEFI/BIOS `#![no_std]` bootloader |
 | Shared libs | `libs/Cargo.toml` | `libs/Cargo.lock` | ABI (`exo-abi`, `exo-wire`, `exo-srv-rt`), `exo_types`, `exo-verity`, `exo-phoenix-ssr`, `exo-ui`, runtimes |
 | Wayland stack | `libs/wayland-rs/Cargo.toml` | `libs/wayland-rs/Cargo.lock` | Pure-Rust `wayland-rs` crates + `exo-rustix` |

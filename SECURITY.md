@@ -35,7 +35,7 @@ The following implemented mechanisms are explicitly in scope for security report
 - **Hardware & logical privilege separation:** Ring 0 kernel (`kernel/src/`), logical Stratum 1 `#![no_std]` servers executing in hardware **DPL 3 / Ring 3** (`GDT_USER_CS64` / `GDT_USER_DS`), and Stratum 2 / Ring 3 applications.
 - **Kernel & Stratum 1 access control:**
   - Dual capability tables (`pcb.cap_table`, `KERNEL_CAP_TABLE`, constant-time `verify_cap_token()`).
-  - Compile-time **118-route** default-deny IPC allowlist (`kernel/src/security/ipc_policy.rs` mirrored by `servers/ipc_router/src/exocordon.rs`, audited by `tools/check_ipc_policy_mirror.py`).
+  - Compile-time **122-route** default-deny IPC allowlist (`kernel/src/security/ipc_policy.rs` mirrored by `servers/ipc_router/src/exocordon.rs`, audited by `tools/check_ipc_policy_mirror.py`).
   - Zero-Trust monotonic `pledge()` restrictions (`kernel/src/security/zero_trust/`) and Stratum 1 server IPC gates (`crypto_server`, `device_server`, `fb_server`, `input_server`, `init_server`, `memory_server`, `exo_shield`).
 - **ExoPhoenix recovery invariants:** `PHOENIX_WAKE_ENTROPY` restricted to `sender_pid == 0` with `IPC_MANAGE`; immutable `ExoLedger` P0 zone (`kernel/src/security/exoledger.rs`); uncached full BLAKE3 verification of Kernel A `.text`/`.rodata` + 7 Stratum 1 ELFs.
 
@@ -45,7 +45,7 @@ The following implemented mechanisms are explicitly in scope for security report
 
 To avoid wasted triage, the following gaps are **already known, documented in [`CLAIMS.md`](CLAIMS.md), and tracked in the roadmap**:
 
-1. **No standard X.509 TLS 1.3 / mTLS stack yet:** `servers/crypto_server/` implements an internal X25519 + BLAKE3-KDF + XChaCha20-Poly1305 protocol (**`ExoIPC-KX`**), not RFC 8446 / X.509 TLS 1.3.
+1. **TLS 1.3 is recent and not audited:** applications have an X.509 TLS 1.3 client and server ([`docs-en/networking/tls.md`](docs-en/networking/tls.md)). There is no mTLS, no revocation check and no production certificate issuance, and the committed root-store and network-policy keys are **test keys**, to replace with `make keygen-tls-roots` and `make keygen-net-pacts`. System servers use an internal X25519 + BLAKE3-KDF + XChaCha20-Poly1305 protocol (**`ExoIPC-KX`**) between themselves, which is not TLS.
 2. **DMA by non-network devices:** network controllers run in a strict translated VT-d domain limited to `NetGrant` buffers, and ACPI `RMRR` ranges are honoured (verified under QEMU `intel-iommu`). Storage, display, audio, bridge, input, and USB controllers still use VT-d passthrough: a compromised one can read and write all physical memory (`is_boot_trusted_pci_device()` in `kernel/src/memory/dma/iommu/intel_vtd.rs`).
 3. **ExoFS confidentiality & missing checksums:** data is stored **in clear**. `unlock_encrypted_volume()` has no caller, and encryption must not be enabled before its keystream reuse is fixed. File contents carry no checksum, so silent disk corruption of a file is not detected (the object catalog, superblocks and epoch slots are protected by BLAKE3). Power-cut atomicity of saves was fixed in December 2026 (see [`docs/CORRECTIONS-EXOFS.md`](docs/CORRECTIONS-EXOFS.md)): a save now lands whole or not at all. See [`docs-en/kernel/exofs.md`](docs-en/kernel/exofs.md).
 4. **Boot chain:** the UEFI image (`make uefi-image`) verifies firmware → `exo-boot` → kernel when UEFI Secure Boot is on. The GRUB ISO verifies nothing. On both, the ExoFS root filesystem is **not signed**: whoever can write to the disk can replace system programs.
