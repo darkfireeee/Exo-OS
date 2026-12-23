@@ -139,6 +139,7 @@ pub fn is_reserved_service_name(raw: &[u8]) -> bool {
             | b"exo_shield"
             | b"audio_server"
             | b"usb_server"
+            | b"net_policy_serve"
             | b"virtio_drivers"
             | b"exo_compositor"
             | b"exosh"

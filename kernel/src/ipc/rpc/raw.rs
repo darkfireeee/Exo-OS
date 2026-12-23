@@ -293,6 +293,19 @@ pub fn call_raw_for_pids(
     msg: &[u8],
     reply_buf: &mut [u8],
 ) -> Result<usize, IpcError> {
+    call_raw_with_timeout(server_ep, caller_pid, server_pid, msg, reply_buf, CALL_TIMEOUT_NS)
+}
+
+/// [`call_raw_for_pids`] with a caller-chosen reply deadline (`timeout_ns` from now)
+/// instead of the 300 s default, for calls a user is waiting on.
+pub fn call_raw_with_timeout(
+    server_ep: EndpointId,
+    caller_pid: u32,
+    server_pid: u32,
+    msg: &[u8],
+    reply_buf: &mut [u8],
+    timeout_ns: u64,
+) -> Result<usize, IpcError> {
     if msg.len() > MAX_CALL_PAYLOAD {
         return Err(IpcError::MessageTooLarge);
     }
@@ -326,7 +339,7 @@ pub fn call_raw_for_pids(
     call_buf[CALL_HEADER_SIZE..CALL_HEADER_SIZE + msg.len()].copy_from_slice(msg);
 
     // 3. Send to server mailbox.
-    let deadline_ns = monotonic_ns().saturating_add(CALL_TIMEOUT_NS);
+    let deadline_ns = monotonic_ns().saturating_add(timeout_ns);
     let send_result = send_request(
         server_ep,
         &call_buf[..CALL_HEADER_SIZE + msg.len()],

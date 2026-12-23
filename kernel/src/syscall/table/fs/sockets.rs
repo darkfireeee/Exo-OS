@@ -245,3 +245,29 @@ pub fn sys_getsockopt(
         optlen_ptr,
     ))
 }
+
+/// `net_resolve(name, name_len, port, addrs_out, addrs_cap, flags)` — network/TLS
+/// plan phase 4: resolve through the network policy Arbiter, which admits the
+/// returned addresses for the caller.
+pub fn sys_net_resolve(
+    name_ptr: u64,
+    name_len: u64,
+    port: u64,
+    addrs_out: u64,
+    addrs_cap: u64,
+    flags: u64,
+) -> i64 {
+    stat_inc(SYS_NET_RESOLVE);
+    let caller_pid = crate::syscall::fast_path::syscall_current_pid();
+    if caller_pid != 0
+        && (crate::security::zero_trust::process_restrictions(caller_pid)
+            & crate::security::zero_trust::restriction_flags::NO_INET)
+            != 0
+    {
+        return EACCES;
+    }
+    use crate::syscall::net_bridge;
+    net_bridge::bridge_result(net_bridge::net_resolve(
+        name_ptr, name_len, port, addrs_out, addrs_cap, flags,
+    ))
+}

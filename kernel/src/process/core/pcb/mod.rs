@@ -31,6 +31,9 @@ pub struct ProcessControlBlock {
     // ── Identity ──────────────────────────────────────────────────────────────
     pub pid: Pid,
     pub name: SpinLock<[u8; PROCESS_NAME_LEN]>,
+    /// BLAKE3 of the executable loaded by the last `execve` (inherited by `fork`).
+    /// All zero before the first `execve`. Network policy subject.
+    pub image_id: SpinLock<[u8; 32]>,
     pub ppid: AtomicU32,
     pub tgid: Pid,
     pub sid: AtomicU32,

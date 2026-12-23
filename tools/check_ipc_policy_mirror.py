@@ -40,6 +40,7 @@ CLASS_TO_ID = {
     "AudioServer": "Audio",
     "UsbServer": "Usb",
     "ExoCompositor": "ExoCompositor",
+    "NetPolicyServer": "NetPolicy",
 }
 
 KERNEL_PAIR = re.compile(
