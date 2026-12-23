@@ -1,4 +1,4 @@
-//! Canonical Exo-OS x86_64 system call numbers (`0..550`) and classifiers.
+//! Canonical Exo-OS x86_64 system call numbers (`0..=550`) and classifiers.
 //!
 //! Single source of truth shared by Ring 0 (`kernel`), Ring 1 (`servers/syscall_abi`),
 //! Ring 3 (`libs/exo-syscall`, `loader`, `library/std`), and `tests/exo-compliance`.
