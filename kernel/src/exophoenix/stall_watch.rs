@@ -1,18 +1,22 @@
-//! Detects a boot CPU stuck in Ring 0 with interrupts off.
+//! Detects a boot CPU stuck in Ring 0 (all tasks run on the BSP).
 //!
-//! Such a CPU no longer sees its own timer, so another one has to notice. All tasks run on the
-//! BSP; the first AP, otherwise idle, checks every second that the BSP heartbeat moves. After
-//! `STALL_CHECKS` checks without progress it sends an NMI, which `cli` does not mask. The NMI
-//! returns into [`stalled_entry`] on the stuck task's own stack, where the usual policy applies:
-//! kill the task, or halt with a reason (see `task_kill`).
+//! **Interrupts off.** The BSP no longer sees its own timer, so another CPU has to notice. The
+//! first AP, otherwise idle, checks every second that the BSP heartbeat moves. After
+//! `STALL_CHECKS` checks without progress it sends an NMI, which `cli` does not mask. A machine
+//! with a single CPU has no watcher: the boot log says so.
 //!
-//! A machine with a single CPU has no watcher: the boot log says so.
+//! **Interrupts on.** The BSP timer still runs and sees one task stay in the kernel for
+//! `STALL_TICKS` ticks, without a system call, a context switch or a return to user mode.
+//!
+//! Either way the interrupt returns into [`stalled_entry`] on the stuck task's own stack, where
+//! the usual policy applies: kill the task, or halt with a reason (see `task_kill`). With
+//! interrupts on, a task that cannot be killed is reported and left alone, as it may still finish.
 
 use crate::arch::x86_64::apic::{ipi, local_apic};
 use crate::arch::x86_64::exceptions::ExceptionFrame;
 use crate::arch::x86_64::smp::{init::smp_cpu_count, percpu};
 use crate::arch::x86_64::terminal::debug_write;
-use crate::arch::x86_64::{halt_cpu, idt};
+use crate::arch::x86_64::{halt_cpu, idt, syscall};
 use crate::exophoenix::{ssr, task_kill};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
@@ -23,10 +27,16 @@ const CHECK_PERIOD_US: u64 = 1_000_000;
 /// A whole system call runs with interrupts off, so the threshold must exceed the longest one.
 /// 10 s is also the threshold of the Linux hard lockup detector.
 const STALL_CHECKS: u32 = 10;
+/// The same delay in scheduler ticks.
+const STALL_TICKS: u32 = (STALL_CHECKS as u64 * CHECK_PERIOD_US / local_apic::SCHEDULER_TICK_US) as u32;
+
+const DEADLOCK: u64 = 0;
+const KERNEL_LOOP: u64 = 1;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static NMI_PENDING: AtomicBool = AtomicBool::new(false);
 static HEARTBEAT: Mutex<Heartbeat> = Mutex::new(Heartbeat::new());
+static KERNEL_STAY: Mutex<KernelStay> = Mutex::new(KernelStay::new());
 
 /// Progress of the BSP heartbeat, seen by the watcher.
 struct Heartbeat {
@@ -48,6 +58,49 @@ impl Heartbeat {
             Some(_) => self.unchanged = self.unchanged.map(|n| n.saturating_add(1)),
         }
         self.unchanged == Some(STALL_CHECKS)
+    }
+}
+
+/// What changes as soon as the BSP does something else than one endless piece of kernel code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Progress {
+    task: u64,
+    syscalls: u64,
+    switches: u64,
+}
+
+impl Progress {
+    /// `None` when the current CPU is idle.
+    fn current() -> Option<Self> {
+        let task = task_kill::current_tcb()?;
+        (!task.is_idle()).then(|| Self {
+            task: core::ptr::from_ref(task) as u64,
+            syscalls: syscall::syscall_count(),
+            switches: task.switch_count,
+        })
+    }
+}
+
+/// How long the BSP has been in the kernel for the same piece of work.
+struct KernelStay {
+    work: Option<Progress>,
+    ticks: u32,
+}
+
+impl KernelStay {
+    const fn new() -> Self {
+        Self { work: None, ticks: 0 }
+    }
+
+    /// Records one tick; `None` when it found the CPU idle or in user mode.
+    /// Returns `true` once per stall, when the threshold is reached.
+    fn too_long(&mut self, now: Option<Progress>) -> bool {
+        if now.is_none() || now != self.work {
+            *self = Self { work: now, ticks: 0 };
+            return false;
+        }
+        self.ticks = self.ticks.saturating_add(1);
+        self.ticks == STALL_TICKS
     }
 }
 
@@ -96,19 +149,46 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
         return false;
     }
     if frame.from_kernel() {
-        // Killing a task from the NMI stack would leave NMIs blocked and that stack in use.
-        // Return from the NMI into the task's own stack instead: the kernel has no red zone, and
-        // the stack is aligned as after a `call`. Interrupts stay off (only reserved bit 1 set).
-        frame.rdi = frame.rip;
-        frame.rip = stalled_entry as *const () as u64;
-        frame.rsp = (frame.rsp & !0xF) - 8;
-        frame.rflags = 0x2;
+        return_into_stalled_entry(frame, DEADLOCK);
     }
     true
 }
 
-extern "C" fn stalled_entry(rip: u64) -> ! {
-    task_kill::kill_faulting_task("blocage, interruptions coupées", rip);
+/// Timer interrupt of the BSP, called once it has left its `InterruptScope`.
+pub fn on_bsp_tick(frame: &mut ExceptionFrame) {
+    let work = if frame.from_kernel() { Progress::current() } else { None };
+    if !KERNEL_STAY.lock().too_long(work) {
+        return;
+    }
+    match task_kill::can_kill_current() {
+        Ok(()) => return_into_stalled_entry(frame, KERNEL_LOOP),
+        Err(reason) => task_kill::report_left_alone(cause(KERNEL_LOOP), frame.rip, reason),
+    }
+}
+
+/// Makes the interrupt return into [`stalled_entry`] instead of the stuck code.
+///
+/// Killing the task from the handler would leave NMIs blocked and the interrupt stack in use. The
+/// task's own stack is free to use: the kernel has no red zone. It is aligned as after a `call`,
+/// and interrupts stay off (only reserved bit 1 of RFLAGS is set).
+fn return_into_stalled_entry(frame: &mut ExceptionFrame, kind: u64) {
+    frame.rdi = frame.rip;
+    frame.rsi = kind;
+    frame.rip = stalled_entry as *const () as u64;
+    frame.rsp = (frame.rsp & !0xF) - 8;
+    frame.rflags = 0x2;
+}
+
+fn cause(kind: u64) -> &'static str {
+    if kind == DEADLOCK {
+        "blocage, interruptions coupées"
+    } else {
+        "boucle du noyau, interruptions actives"
+    }
+}
+
+extern "C" fn stalled_entry(rip: u64, kind: u64) -> ! {
+    task_kill::kill_faulting_task(cause(kind), rip);
     ipi::broadcast_ipi_panic();
     halt_cpu()
 }
@@ -144,6 +224,42 @@ mod tests {
         assert_eq!(repeat(&mut watch, 2, 50), 1);
         assert!(!watch.stalled(3));
         assert_eq!(repeat(&mut watch, 3, 50), 1);
+    }
+
+    const TASK: Progress = Progress { task: 0x1000, syscalls: 5, switches: 9 };
+
+    /// Ticks spent in the kernel without progress before a report, over `n` ticks.
+    fn first_report(busy: &mut KernelStay, n: u32) -> Option<u32> {
+        (1..=n).find(|_| busy.too_long(Some(TASK)))
+    }
+
+    #[test]
+    fn endless_kernel_loop_is_reported_once() {
+        let mut busy = KernelStay::new();
+        assert_eq!(first_report(&mut busy, STALL_TICKS * 2), Some(STALL_TICKS + 1));
+        assert_eq!(first_report(&mut busy, STALL_TICKS * 2), None);
+    }
+
+    #[test]
+    fn leaving_the_kernel_restarts_the_count() {
+        let mut busy = KernelStay::new();
+        assert_eq!(first_report(&mut busy, STALL_TICKS), None);
+        assert!(!busy.too_long(None));
+        assert_eq!(first_report(&mut busy, STALL_TICKS), None);
+    }
+
+    #[test]
+    fn a_new_system_call_or_switch_is_progress() {
+        for next in [
+            Progress { syscalls: 6, ..TASK },
+            Progress { switches: 10, ..TASK },
+            Progress { task: 0x2000, ..TASK },
+        ] {
+            let mut busy = KernelStay::new();
+            assert_eq!(first_report(&mut busy, STALL_TICKS), None);
+            assert!(!busy.too_long(Some(next)));
+            assert_eq!(first_report(&mut busy, STALL_TICKS), None);
+        }
     }
 
     #[test]

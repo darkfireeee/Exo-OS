@@ -90,14 +90,24 @@ pub fn kill_faulting_task(cause: &str, rip: u64) {
     debug_write(b"\n");
 }
 
-fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
-    // SAFETY: Ring 0; checks the GS base before reading the slot.
-    let tcb_ptr = unsafe { percpu::try_read_current_tcb() }.unwrap_or(0) as *const ThreadControlBlock;
-    if tcb_ptr.is_null() || !held::tracking_enabled() {
-        return Err(HaltReason::NoUserTask);
-    }
-    // SAFETY: a non-null `current_tcb` is the live TCB of the task running on this CPU.
-    let tcb = unsafe { &*tcb_ptr };
+/// Reports a stuck task that cannot be killed but may still finish by itself.
+pub fn report_left_alone(cause: &str, rip: u64, reason: HaltReason) {
+    report(cause, rip);
+    debug_write("tâche laissée en place, ".as_bytes());
+    debug_write(reason.describe().as_bytes());
+    debug_write(b"\n");
+}
+
+/// Task running on this CPU, `None` before the scheduler publishes one.
+pub fn current_tcb() -> Option<&'static ThreadControlBlock> {
+    // SAFETY: Ring 0; checks the GS base before reading the slot. A non-null `current_tcb` is the
+    // live TCB of the task running on this CPU.
+    unsafe { (percpu::try_read_current_tcb()? as *const ThreadControlBlock).as_ref() }
+}
+
+/// `Ok` when the current task can be killed without endangering the rest of the system.
+pub fn can_kill_current() -> Result<(), HaltReason> {
+    let tcb = current_tcb().filter(|_| held::tracking_enabled()).ok_or(HaltReason::NoUserTask)?;
     let user_task = !tcb.is_kthread() && !tcb.is_idle();
     check(&FaultContext {
         pid: if user_task { tcb.pid.0 } else { 0 },
@@ -105,8 +115,12 @@ fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
         preempt_depth: PreemptGuard::depth(),
         held_locks: tcb.held_locks(),
         exiting: tcb.is_exiting(),
-    })?;
+    })
+}
 
+fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
+    can_kill_current()?;
+    let tcb = current_tcb().ok_or(HaltReason::NoUserTask)?;
     let pcb = PROCESS_REGISTRY.find_by_pid(Pid(tcb.pid.0)).ok_or(HaltReason::NoUserTask)?;
     let thread_ptr = pcb.find_thread_by_tid(Tid(tcb.tid as u32));
     if thread_ptr.is_null() {
@@ -145,12 +159,7 @@ fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
 }
 
 fn report(cause: &str, rip: u64) {
-    // SAFETY: Ring 0; a non-null `current_tcb` is the live TCB of the task on this CPU.
-    let pid = unsafe {
-        percpu::try_read_current_tcb()
-            .and_then(|tcb| (tcb as *const ThreadControlBlock).as_ref())
-            .map_or(0, |tcb| tcb.pid.0)
-    };
+    let pid = current_tcb().map_or(0, |tcb| tcb.pid.0);
     debug_write("\n[ExoPhoenix] Faute Ring 0 : ".as_bytes());
     debug_write(cause.as_bytes());
     df_debug_field(b" pid=0x", pid as u64);

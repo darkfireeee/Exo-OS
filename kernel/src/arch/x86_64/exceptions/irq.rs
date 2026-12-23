@@ -86,6 +86,7 @@ pub unsafe extern "C" fn do_irq_timer(frame: *mut ExceptionFrame) {
         scheduler_tick(cpu_id, tcb_ptr as *mut u8);
     }
     drop(scope);
+    crate::exophoenix::stall_watch::on_bsp_tick(frame);
 
     // 3. If returning to Ring 3: check preemption + signals.
     if frame.from_userspace() {
