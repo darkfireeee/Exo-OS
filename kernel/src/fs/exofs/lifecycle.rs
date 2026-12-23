@@ -8,7 +8,7 @@ use crate::fs::exofs::core::error::ExofsError;
 use crate::fs::exofs::platform::boot_trace_pair;
 use crate::fs::exofs::posix_bridge;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
-use crate::fs::exofs::syscall::epoch_commit::{do_shutdown_commit, epoch_flags, EpochCommitArgs};
+use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
 use crate::rust_core::sync::atomic::{AtomicBool, Ordering};
 use crate::scheduler::core::task::Priority;
@@ -163,6 +163,11 @@ pub fn exofs_init() -> Result<(), ExofsError> {
     Ok(())
 }
 
+/// Files changed through shared mappings: nothing else tells that they changed.
+fn collect_mapped_changes() -> Result<(), ExofsError> {
+    crate::syscall::fs_bridge::sync_all_shared_frames().map_err(|_| ExofsError::IoError)
+}
+
 fn exofs_gc_kthread(_arg: usize) -> ! {
     gc_backoff();
 
@@ -190,14 +195,16 @@ fn exofs_writeback_kthread(_arg: usize) -> ! {
     }
 }
 
-fn exofs_writeback_dirty() -> Result<(), ExofsError> {
-    if BLOB_CACHE.collect_dirty().is_empty() {
-        return Ok(());
+pub(crate) fn exofs_writeback_dirty() -> Result<(), ExofsError> {
+    // If a mapped file cannot be read, the others are saved before it is reported.
+    let mapped = collect_mapped_changes();
+    if BLOB_CACHE.has_dirty() {
+        match crate::fs::exofs::syscall::epoch_commit::commit_current_epoch() {
+            Ok(_) | Err(ExofsError::CommitInProgress) => {}
+            Err(e) => return Err(e),
+        }
     }
-    match crate::fs::exofs::syscall::epoch_commit::commit_current_epoch() {
-        Ok(_) | Err(ExofsError::CommitInProgress) => Ok(()),
-        Err(e) => Err(e),
-    }
+    mapped
 }
 
 fn gc_backoff() {
@@ -225,17 +232,11 @@ pub fn exofs_shutdown() -> Result<(), ExofsError> {
         return Ok(());
     }
 
-    let commit_args = EpochCommitArgs {
-        flags: epoch_flags::FORCE,
-        _pad: 0,
-        epoch_id: 0,
-        checksum: 0,
-        hints: 0,
-    };
-    match do_shutdown_commit(&commit_args) {
-        Ok(_) | Err(ExofsError::CommitInProgress) => {}
-        Err(e) => return Err(e),
-    }
+    let mapped = collect_mapped_changes();
+    // A commit already running may have started before the last changes: wait for it,
+    // then save the rest.
+    let _ = commit_and_wait()?;
+    mapped?;
 
     EXOFS_INITIALIZED.store(false, Ordering::Release);
     log_kernel!("[exofs] arrêt propre effectué");

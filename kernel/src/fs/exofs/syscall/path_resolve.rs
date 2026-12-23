@@ -8,6 +8,7 @@
 //! RECUR-01: iterative path resolution (while), no recursion.
 //! ARITH-02: saturating_*/wrapping_* for all index calculations.
 
+use super::named_path;
 use super::validation::{
     exofs_err_to_errno, read_user_path_heap, write_user_struct, EFAULT, ERANGE, EXOFS_NAME_MAX,
     EXOFS_PATH_MAX,
@@ -128,15 +129,9 @@ impl<'a> PathComponents<'a> {
     }
 }
 
-/// Resolves a path to a BlobId via a deterministic hash of its components.
-///
-/// Logic: BlobId = Blake3(normalized canonical path in bytes).
-/// In production, this function queries the ExoFS name tree.
-/// Here it produces a consistent BlobId from the path.
-pub(crate) fn resolve_path_to_blob(
-    path_bytes: &[u8],
-    flags: u32,
-) -> ExofsResult<PathResolveResult> {
+/// Normalized path (without double slashes nor `.`), key of a blob when there is no tree
+/// of names yet.
+fn canonical_path(path_bytes: &[u8]) -> ExofsResult<Vec<u8>> {
     let comps = PathComponents::parse(path_bytes)?;
     if comps.count == 0 && !comps.absolute {
         return Err(ExofsError::InvalidPathComponent);
@@ -178,18 +173,38 @@ pub(crate) fn resolve_path_to_blob(
         ci = ci.wrapping_add(1);
     }
 
-    // BlobId = Blake3(canonical path) — uses the kernel implementation.
-    let blob_id = BlobId::from_bytes_blake3(&canonical);
+    Ok(canonical)
+}
+
+/// Blob derived from the path alone. Only for the programs of the system image, when the
+/// tree of names cannot be read; a file that was moved has another blob.
+pub(crate) fn blob_from_path_alone(path_bytes: &[u8]) -> ExofsResult<BlobId> {
+    canonical_path(path_bytes).map(|path| BlobId::from_bytes_blake3(&path))
+}
+
+/// Finds the blob a path leads to. An unknown path gives the identifier that a file
+/// created there would have, with `link_count == 0`.
+pub(crate) fn resolve_path_to_blob(
+    path_bytes: &[u8],
+    _flags: u32,
+) -> ExofsResult<PathResolveResult> {
+    let canonical = canonical_path(path_bytes)?;
+    let named = if named_path::tree_available() {
+        named_path::find(&canonical)?
+    } else {
+        None
+    };
+    let blob_id = match named {
+        Some(blob_id) => blob_id,
+        None if named_path::tree_available() => named_path::fresh_blob(&canonical)?,
+        None => BlobId::from_bytes_blake3(&canonical),
+    };
     let object_id = object_id_from_blob_id(&blob_id);
     let bid_bytes = blob_id.as_bytes();
     let cached_len = BLOB_CACHE.len(&blob_id).map(|len| len as u64);
     let persisted_len = super::object_store::persisted_size(&blob_id)?;
     let entry = super::object_fd::OBJECT_TABLE.entry_for_blob(&blob_id);
     let exists = cached_len.is_some() || persisted_len.is_some() || entry.is_some();
-    if !exists && flags & resolve_flags::CREATE_IF_ABSENT == 0 {
-        // Resolve remains deterministic for unknown paths, but exposes
-        // link_count=0 instead of fabricating existing file metadata.
-    }
     let size_bytes = cached_len
         .or(persisted_len)
         .or_else(|| entry.map(|e| e.size))

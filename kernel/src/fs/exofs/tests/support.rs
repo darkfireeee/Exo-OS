@@ -10,6 +10,8 @@ use crate::fs::exofs::core::rights::{RIGHT_CREATE, RIGHT_LIST, RIGHT_READ, RIGHT
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::fs::exofs::storage::virtio_adapter;
+use crate::fs::exofs::syscall::object_create::sys_exofs_object_create;
+use crate::fs::exofs::syscall::object_delete::sys_exofs_object_delete;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::object_open::{sys_exofs_object_open, OpenArgs};
 use crate::fs::exofs::syscall::object_read::sys_exofs_object_read;
@@ -38,6 +40,7 @@ pub(crate) enum OrderedOp {
 }
 
 type InterleaveHook = Arc<dyn Fn(OrderedOp) + Send + Sync>;
+type ReadHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 pub(crate) struct MockBlockDevice {
     storage: Mutex<Vec<u8>>,
@@ -48,6 +51,7 @@ pub(crate) struct MockBlockDevice {
     op_log: Mutex<Vec<DiskOp>>,
     ordered_log: Mutex<Vec<OrderedOp>>,
     interleave_hook: Mutex<Option<InterleaveHook>>,
+    read_hook: Mutex<Option<ReadHook>>,
 }
 
 impl MockBlockDevice {
@@ -61,6 +65,7 @@ impl MockBlockDevice {
             op_log: Mutex::new(Vec::new()),
             ordered_log: Mutex::new(Vec::new()),
             interleave_hook: Mutex::new(None),
+            read_hook: Mutex::new(None),
         }
     }
 
@@ -129,6 +134,11 @@ impl MockBlockDevice {
         *self.interleave_hook.lock() = None;
     }
 
+    /// Runs `f` once, right after the next block is read, before the reader goes on.
+    pub(crate) fn after_next_read(&self, f: impl Fn(u64) + Send + Sync + 'static) {
+        *self.read_hook.lock() = Some(Arc::new(f));
+    }
+
     fn has_injected_failure(&self, lba: u64, mode: FailMode) -> bool {
         let ranges = self.fail_ranges.lock();
         for &(start, count, m) in ranges.iter() {
@@ -175,6 +185,11 @@ impl BlockDevice for MockBlockDevice {
             return Err(ExofsError::IoError);
         }
         buf.copy_from_slice(&storage[start..end]);
+        drop(storage);
+        let hook = self.read_hook.lock().take();
+        if let Some(f) = hook {
+            f(lba);
+        }
         Ok(())
     }
 
@@ -253,6 +268,18 @@ fn path_bytes(path: &str) -> Vec<u8> {
     out
 }
 
+/// Same as `open_path`, for paths that may be refused: descriptor or negative errno.
+pub(crate) fn try_open_path(path: &str, flags: u32) -> i64 {
+    let bytes = path_bytes(path);
+    sys_exofs_object_open(bytes.as_ptr() as u64, bytes.len() as u64, flags as u64, 0, 0, 0)
+}
+
+/// `SYS_EXOFS_OBJECT_DELETE`: 0 or a negative errno.
+pub(crate) fn delete_path(path: &str) -> i64 {
+    let bytes = path_bytes(path);
+    sys_exofs_object_delete(bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0, 0)
+}
+
 pub(crate) fn open_path(path: &str, flags: u32) -> u32 {
     let bytes = path_bytes(path);
     let mut fd = 0u32;
@@ -276,6 +303,17 @@ pub(crate) fn open_path(path: &str, flags: u32) -> u32 {
     fd
 }
 
+/// `SYS_EXOFS_OBJECT_CREATE` of a file, open for reading and writing.
+pub(crate) fn create_path(path: &str) -> u32 {
+    let bytes = path_bytes(path);
+    let mut out = [0u64; 11]; // Room for a `CreateResult`, its descriptor first.
+    let out_ptr = out.as_mut_ptr() as u64;
+    let flags = open_flags::O_RDWR as u64;
+    let rc = sys_exofs_object_create(bytes.as_ptr() as u64, bytes.len() as u64, flags, out_ptr, 0, 0);
+    assert!(rc >= 0, "create failed: {rc}");
+    out[0] as u32
+}
+
 pub(crate) fn open_path_atomic(path: &str, flags: u32) -> u32 {
     let bytes = path_bytes(path);
     let rc = sys_exofs_open_by_path(
@@ -291,16 +329,21 @@ pub(crate) fn open_path_atomic(path: &str, flags: u32) -> u32 {
 }
 
 pub(crate) fn write_at(fd: u32, data: &[u8], offset: u64) -> usize {
-    let rc = sys_exofs_object_write(
+    let rc = try_write_at(fd, data, offset);
+    assert!(rc >= 0, "write failed: {rc}");
+    rc as usize
+}
+
+/// Bytes written, or a negative errno.
+pub(crate) fn try_write_at(fd: u32, data: &[u8], offset: u64) -> i64 {
+    sys_exofs_object_write(
         fd as u64,
         data.as_ptr() as u64,
         data.len() as u64,
         offset,
         0,
         RIGHT_WRITE as u64,
-    );
-    assert!(rc >= 0, "write failed: {rc}");
-    rc as usize
+    )
 }
 
 pub(crate) fn read_at(fd: u32, count: usize, offset: u64) -> Vec<u8> {
@@ -322,7 +365,7 @@ pub(crate) fn close_fd(fd: u32) {
     assert!(OBJECT_TABLE.close(fd), "close failed for fd {fd}");
 }
 
-use crate::fs::exofs::syscall::object_create::{sys_exofs_object_create, CreateArgs};
+use crate::fs::exofs::syscall::object_create::CreateArgs;
 
 /// Opens or creates a DIRECTORY object (kind=1) and returns its fd.
 /// Required for readdir — open_rdwr creates an ordinary file (kind=0).

@@ -5,7 +5,6 @@ use super::operations::fs_open;
 use super::resolution::*;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::ExofsError;
 use crate::fs::exofs::path::path_index::PathIndex;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::validation::{copy_to_user, write_user_typed};
@@ -321,17 +320,25 @@ pub fn fs_sync(pid: u32) -> Result<i64, FsBridgeError> {
     }
     let _ = pid;
 
-    if BLOB_CACHE.collect_dirty().is_empty() {
+    save_now()
+}
+
+/// Saves every change made before the call. Success means they are on the disk: a save
+/// already running does not count, since it may have started before the last change.
+pub fn save_now() -> Result<i64, FsBridgeError> {
+    if !crate::fs::exofs::storage::virtio_adapter::has_global_disk() {
         return Ok(0);
     }
-
-    // FIX-EXOFS-CORE-1 (AUDIT-EXOFS §2): `sync()` triggers a transactional epoch
-    // commit (atomic data + metadata durability) instead of raw
-    // blob-by-blob persistence.
-    match crate::fs::exofs::syscall::epoch_commit::commit_current_epoch() {
-        Ok(_) | Err(ExofsError::CommitInProgress) => Ok(0),
-        Err(_) => Err(FsBridgeError::Io),
-    }
+    // If a mapped file cannot be read, the others are saved before it is reported.
+    let mapped = sync_all_shared_frames();
+    let saved = if BLOB_CACHE.has_dirty() {
+        crate::fs::exofs::syscall::epoch_commit::commit_and_wait().map(|_| ())
+    } else {
+        // Saved, but maybe still in the write cache of the disk.
+        crate::fs::exofs::storage::virtio_adapter::flush_global_disk()
+    };
+    saved.map_err(exofs_to_bridge_error)?;
+    mapped.map(|()| 0)
 }
 
 /// `statx(dirfd, path, flags, mask, statxbuf)`.

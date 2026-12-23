@@ -28,8 +28,8 @@ use crate::fs::exofs::syscall::epoch_commit::{
 };
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::fs::exofs::syscall::object_store::{
-    self, is_zero_pending_marker, zero_pending_marker_for_lba, AllocationKind,
-    PersistedBlobMapping, PublishOutcome, OBJECT_STORE,
+    self, is_zero_pending_marker, zero_pending_marker_for_lba, DiskGeometry,
+    PersistedBlobMapping, PublishOutcome, WriteTickets, OBJECT_STORE,
 };
 
 const BS_4K: u32 = 4096;
@@ -54,7 +54,7 @@ const V1_HEADER_SIZE: usize = 32;
 const ENTRY_SIZE: usize = 64;
 const FREE_ENTRY_SIZE: usize = 16;
 
-fn setup_disk(block_size: u32, blocks: usize) -> Arc<MockBlockDevice> {
+pub(super) fn setup_disk(block_size: u32, blocks: usize) -> Arc<MockBlockDevice> {
     reset_state();
     reset_epoch_counter();
     let dev = install_mock_disk(block_size, blocks);
@@ -62,7 +62,7 @@ fn setup_disk(block_size: u32, blocks: usize) -> Arc<MockBlockDevice> {
     dev
 }
 
-fn teardown() {
+pub(super) fn teardown() {
     reset_state();
     reset_epoch_counter();
 }
@@ -72,9 +72,11 @@ fn reset_ram_state() {
     OBJECT_TABLE.reset_all();
     OBJECT_STORE.reset_all();
     reset_epoch_counter();
+    crate::syscall::fs_bridge::forget_ram_state();
+    crate::fs::elf_loader_impl::registry::forget_elf_blobs();
 }
 
-fn simulate_reboot() {
+pub(super) fn simulate_reboot() {
     reset_ram_state();
     boot_recovery_sequence().expect("boot_recovery_sequence failed on reboot");
 }
@@ -119,7 +121,7 @@ fn data_lba_start_expected(heap_end_lba: u64) -> u64 {
 /// - No block is referenced twice or simultaneously occupied and free/deferred/reserved.
 /// - occupied + free + deferred + reserved == next_lba - data_lba_start (excluding reserved end zone).
 /// - When `after_reboot` is true, deferred_free and active_writes are empty.
-fn assert_store_accounting(heap_end_lba: u64, after_reboot: bool) {
+pub(super) fn assert_store_accounting(heap_end_lba: u64, after_reboot: bool) {
     let snap = OBJECT_STORE.test_accounting_snapshot();
     if after_reboot {
         assert!(
@@ -184,8 +186,8 @@ fn assert_store_accounting(heap_end_lba: u64, after_reboot: bool) {
         intervals.push((base, blocks, "deferred"));
     }
 
-    for &(_, _, base, blocks, in_place, _) in &snap.active_writes {
-        if in_place || blocks == 0 {
+    for &(_, _, base, blocks, _) in &snap.active_writes {
+        if blocks == 0 {
             continue;
         }
         assert!(
@@ -237,7 +239,7 @@ fn apply_write(img: &mut [u8], lba: u64, data: &[u8], block_size: usize) {
 /// - Model 2: 512-byte mid-block sector cuts on every write
 /// - Model 3: power set of writes within each flush-delimited interval
 ///   (fails loudly if any interval exceeds 10 writes — never silently truncates).
-fn run_crash_matrix<F>(
+pub(super) fn run_crash_matrix<F>(
     dev: &MockBlockDevice,
     initial_disk: &[u8],
     ops: &[OrderedOp],
@@ -1616,22 +1618,123 @@ fn test_write_data_failure_abort() {
     assert!(snap.active_writes.is_empty());
     assert_store_accounting(HEAP_END_16_MIB, false);
 
-    // Case 2: InPlace write failure leaves size_bytes unchanged and clears active_writes.
+    // Case 2: a failure in the middle of a rewrite of the same size, or of a shorter
+    // one, leaves the previous content readable, bit for bit.
     let id_y = test_blob_id(2302);
     let old_y = make_payload(2302, 2, 1);
     assert!(object_store::persist_blob_data_if_disk(id_y, &old_y, true).expect("seed Y"));
-    let map_y_before = object_store::lookup_mapping(&id_y).expect("lookup Y").expect("present");
+    let map_y = object_store::lookup_mapping(&id_y).expect("lookup Y").expect("present");
+    for new_y in [make_payload(2302, 2, 2), vec![0x77u8; BS_4K_USIZE + 100]] {
+        // First block accepted, every other one refused.
+        let first_write = Arc::new(AtomicBool::new(false));
+        let (seen, d) = (Arc::clone(&first_write), Arc::clone(&dev));
+        dev.set_interleave_hook(move |op| {
+            if matches!(op, OrderedOp::Write(lba, _) if lba >= 2048)
+                && !seen.swap(true, Ordering::AcqRel)
+            {
+                d.inject_failure(2048, 2000, FailMode::FailWrite);
+            }
+        });
+        assert_eq!(
+            object_store::persist_blob_data_if_disk(id_y, &new_y, true),
+            Err(ExofsError::IoError)
+        );
+        dev.clear_interleave_hook();
+        dev.clear_failures();
+        assert!(first_write.load(Ordering::Acquire));
+        assert_eq!(object_store::lookup_mapping(&id_y).expect("lookup Y after"), Some(map_y));
+        assert_eq!(
+            object_store::load_blob_data_if_available(&id_y).expect("load Y after"),
+            Some(old_y.clone())
+        );
+        assert!(OBJECT_STORE.test_accounting_snapshot().active_writes.is_empty());
+        assert_store_accounting(HEAP_END_16_MIB, false);
+    }
 
-    dev.inject_failure(map_y_before.base_lba + 1, 1, FailMode::FailWrite);
-    let shorter_y = vec![0x77u8; BS_4K_USIZE + 100];
-    assert_eq!(
-        object_store::persist_blob_data_if_disk(id_y, &shorter_y, true),
-        Err(ExofsError::IoError)
-    );
-    dev.clear_failures();
+    teardown();
+}
 
-    let map_y_after = object_store::lookup_mapping(&id_y).expect("lookup Y after").expect("present");
-    assert_eq!(map_y_after.size_bytes, map_y_before.size_bytes);
+/// Reserves `blocks` new blocks for one registered blob.
+fn reserve(tickets: &WriteTickets, blocks: u64) -> PersistedBlobMapping {
+    OBJECT_STORE
+        .reserve_blocks(tickets.id(0), blocks * BS_4K as u64, &GEOMETRY_16_MIB)
+        .expect("reserve")
+        .expect("not cancelled")
+}
+
+const GEOMETRY_16_MIB: DiskGeometry = DiskGeometry {
+    block_size: BS_4K,
+    heap_end: HEAP_END_16_MIB,
+    catalog_bytes: COPY_BLOCKS_NORMAL * BS_4K as u64,
+};
+
+fn publish(tickets: &WriteTickets, version: u64, mapping: PersistedBlobMapping) -> PublishOutcome {
+    OBJECT_STORE
+        .publish_writes(&[(tickets.id(0), version, mapping)], &[], &GEOMETRY_16_MIB)
+        .expect("publish")[0]
+}
+
+#[test]
+fn test_publish_table_rows() {
+    let _dev = setup_disk(BS_4K, BLOCKS_16_MIB_4K);
+    boot_recovery_sequence().expect("virgin boot");
+    let register = |id| WriteTickets::register(&[id]).expect("register");
+
+    // Row 2: file absent -> insert.
+    let id1 = test_blob_id(2401);
+    let w1 = register(id1);
+    let k1 = reserve(&w1, 1);
+    assert!(OBJECT_STORE.lookup(&id1).is_none(), "invisible before publication");
+    assert_eq!(publish(&w1, 10, k1), PublishOutcome::Published);
+    drop(w1);
+    let m1 = OBJECT_STORE.lookup(&id1).expect("id1 inserted");
+    assert_eq!(m1, k1);
+    assert_store_accounting(HEAP_END_16_MIB, false);
+
+    // Row 3: two simultaneous writes to the same file, the newer one finishes last.
+    let (w2a, w2b) = (register(id1), register(id1));
+    let (k2a, k2b) = (reserve(&w2a, 2), reserve(&w2b, 3));
+    assert_eq!(publish(&w2a, 20, k2a), PublishOutcome::Published);
+    assert_eq!(publish(&w2b, 21, k2b), PublishOutcome::Published);
+    drop((w2a, w2b));
+    let m_final = OBJECT_STORE.lookup(&id1).expect("id1 present");
+    assert_eq!(m_final.allocated_blocks, 3);
+    assert_ne!(m_final.base_lba, m1.base_lba);
+    assert_store_accounting(HEAP_END_16_MIB, false);
+
+    // Row 4: a rewrite never uses the blocks the table points to, whatever its size.
+    let w4 = register(id1);
+    let k4 = reserve(&w4, 1);
+    assert!(k4.base_lba + 1 <= m_final.base_lba || k4.base_lba >= m_final.base_lba + 3);
+    assert_eq!(OBJECT_STORE.lookup(&id1), Some(m_final), "unchanged before publication");
+    assert_eq!(publish(&w4, 30, k4), PublishOutcome::Published);
+    drop(w4);
+    assert_eq!(OBJECT_STORE.lookup(&id1), Some(k4));
+    assert_store_accounting(HEAP_END_16_MIB, false);
+
+    // Row 5: the older of two simultaneous writes finishes last -> the newer content stays.
+    let (w5_old, w5_new) = (register(id1), register(id1));
+    let (k5_old, k5_new) = (reserve(&w5_old, 1), reserve(&w5_new, 4));
+    assert_eq!(publish(&w5_new, 41, k5_new), PublishOutcome::Published);
+    assert_eq!(publish(&w5_old, 40, k5_old), PublishOutcome::Superseded);
+    drop((w5_old, w5_new));
+    assert_eq!(OBJECT_STORE.lookup(&id1), Some(k5_new));
+    assert_store_accounting(HEAP_END_16_MIB, false);
+
+    // Row 1: cancelled by a deletion, for a new file and for an existing one.
+    let id_c = test_blob_id(2402);
+    for (id, existed) in [(id_c, false), (id1, true)] {
+        let wc = register(id);
+        let kc = reserve(&wc, 1);
+        assert_eq!(OBJECT_STORE.free_lba(&id).expect("delete").is_some(), existed);
+        assert_eq!(publish(&wc, 50, kc), PublishOutcome::Cancelled);
+        assert!(OBJECT_STORE.lookup(&id).is_none());
+    }
+
+    // Row 6: nothing is left behind by a write that is abandoned.
+    let w6 = register(id_c);
+    let _ = reserve(&w6, 5);
+    drop(w6);
     assert!(OBJECT_STORE.test_accounting_snapshot().active_writes.is_empty());
     assert_store_accounting(HEAP_END_16_MIB, false);
 
@@ -1639,144 +1742,35 @@ fn test_write_data_failure_abort() {
 }
 
 #[test]
-fn test_publish_table_rows() {
+fn test_publish_group_is_all_or_nothing() {
     let _dev = setup_disk(BS_4K, BLOCKS_16_MIB_4K);
     boot_recovery_sequence().expect("virgin boot");
+    let (a, b, gone) = (test_blob_id(2411), test_blob_id(2412), test_blob_id(2413));
+    assert!(object_store::persist_blob_data_if_disk(gone, &[1u8; 10], true).expect("seed"));
 
-    // Row 2: NewBlocks, file absent -> insert.
-    let id1 = test_blob_id(2401);
-    let w1 = OBJECT_STORE.begin_active_write(id1).expect("begin w1");
-    let k1 = OBJECT_STORE
-        .allocate_for_write(w1, id1, BS_4K as u64, BS_4K, HEAP_END_16_MIB, false)
-        .expect("alloc w1")
-        .expect("not cancelled");
-    assert!(matches!(k1, AllocationKind::NewBlocks { .. }));
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(w1, id1, k1, HEAP_END_16_MIB)
-            .expect("pub w1"),
-        PublishOutcome::Published
-    );
-    let m1 = OBJECT_STORE.lookup(&id1).expect("id1 inserted");
+    // A catalog too small for the result: the group is refused and changes nothing.
+    let tickets = WriteTickets::register(&[a, b]).expect("register");
+    let mut writes = Vec::new();
+    for i in 0..2 {
+        let mapping = OBJECT_STORE
+            .reserve_blocks(tickets.id(i), 100, &GEOMETRY_16_MIB)
+            .expect("reserve")
+            .expect("not cancelled");
+        writes.push((tickets.id(i), 1u64, mapping));
+    }
+    // Room for the header and two entries; three would be needed without the deletion.
+    let tiny = DiskGeometry { catalog_bytes: 72 + 2 * 64, ..GEOMETRY_16_MIB };
+    assert_eq!(OBJECT_STORE.publish_writes(&writes, &[], &tiny).err(), Some(ExofsError::NoSpace));
+    assert!(OBJECT_STORE.lookup(&a).is_none() && OBJECT_STORE.lookup(&b).is_none());
+    assert!(OBJECT_STORE.lookup(&gone).is_some());
     assert_store_accounting(HEAP_END_16_MIB, false);
 
-    // Row 3 (including two simultaneous writes to same file):
-    // w2a and w2b both allocate NewBlocks for id1; w2a publishes first (moves m1 to
-    // deferred_free), then w2b publishes (moves w2a's blocks to deferred_free -> last wins).
-    let w2a = OBJECT_STORE.begin_active_write(id1).expect("begin w2a");
-    let k2a = OBJECT_STORE
-        .allocate_for_write(w2a, id1, 2 * BS_4K as u64, BS_4K, HEAP_END_16_MIB, true)
-        .expect("alloc w2a")
-        .expect("not cancelled");
-    let w2b = OBJECT_STORE.begin_active_write(id1).expect("begin w2b");
-    let k2b = OBJECT_STORE
-        .allocate_for_write(w2b, id1, 3 * BS_4K as u64, BS_4K, HEAP_END_16_MIB, true)
-        .expect("alloc w2b")
-        .expect("not cancelled");
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(w2a, id1, k2a, HEAP_END_16_MIB)
-            .expect("pub w2a"),
-        PublishOutcome::Published
-    );
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(w2b, id1, k2b, HEAP_END_16_MIB)
-            .expect("pub w2b"),
-        PublishOutcome::Published
-    );
-    let m_final = OBJECT_STORE.lookup(&id1).expect("id1 present");
-    assert_eq!(m_final.allocated_blocks, 3);
-    assert_ne!(m_final.base_lba, m1.base_lba);
+    let outcomes = OBJECT_STORE.publish_writes(&writes, &[gone], &GEOMETRY_16_MIB).expect("publish");
+    assert_eq!(outcomes, [PublishOutcome::Published; 2]);
+    drop(tickets);
+    assert!(OBJECT_STORE.lookup(&a).is_some() && OBJECT_STORE.lookup(&b).is_some());
+    assert!(OBJECT_STORE.lookup(&gone).is_none());
     assert_store_accounting(HEAP_END_16_MIB, false);
-
-    // Row 4: InPlace, same blocks -> updates size_bytes.
-    let w4 = OBJECT_STORE.begin_active_write(id1).expect("begin w4");
-    let k4 = OBJECT_STORE
-        .allocate_for_write(w4, id1, 500, BS_4K, HEAP_END_16_MIB, false)
-        .expect("alloc w4")
-        .expect("not cancelled");
-    assert!(matches!(k4, AllocationKind::InPlace { .. }));
-    // size_bytes must NOT change before publish!
-    assert_eq!(OBJECT_STORE.lookup(&id1).expect("id1").size_bytes, 3 * BS_4K as u64);
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(w4, id1, k4, HEAP_END_16_MIB)
-            .expect("pub w4"),
-        PublishOutcome::Published
-    );
-    assert_eq!(OBJECT_STORE.lookup(&id1).expect("id1").size_bytes, 500);
-    assert_store_accounting(HEAP_END_16_MIB, false);
-
-    // Row 5: InPlace, file moved concurrently -> returns Moved and keeps active write alive.
-    let w5 = OBJECT_STORE.begin_active_write(id1).expect("begin w5");
-    let k5 = OBJECT_STORE
-        .allocate_for_write(w5, id1, 600, BS_4K, HEAP_END_16_MIB, false)
-        .expect("alloc w5")
-        .expect("not cancelled");
-    assert!(matches!(k5, AllocationKind::InPlace { .. }));
-    let w_move = OBJECT_STORE.begin_active_write(id1).expect("begin move");
-    let k_move = OBJECT_STORE
-        .allocate_for_write(w_move, id1, 4 * BS_4K as u64, BS_4K, HEAP_END_16_MIB, true)
-        .expect("alloc move")
-        .expect("not cancelled");
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(w_move, id1, k_move, HEAP_END_16_MIB)
-            .expect("pub move"),
-        PublishOutcome::Published
-    );
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(w5, id1, k5, HEAP_END_16_MIB)
-            .expect("pub w5"),
-        PublishOutcome::Moved
-    );
-    // Retry w5 with force_new_blocks=true succeeds.
-    let k5_retry = OBJECT_STORE
-        .allocate_for_write(w5, id1, 600, BS_4K, HEAP_END_16_MIB, true)
-        .expect("alloc w5 retry")
-        .expect("not cancelled");
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(w5, id1, k5_retry, HEAP_END_16_MIB)
-            .expect("pub w5 retry"),
-        PublishOutcome::Published
-    );
-    assert_store_accounting(HEAP_END_16_MIB, false);
-
-    // Row 1: Cancelled by delete (both NewBlocks and InPlace).
-    let id_c = test_blob_id(2402);
-    let wc_new = OBJECT_STORE.begin_active_write(id_c).expect("begin wc_new");
-    let kc_new = OBJECT_STORE
-        .allocate_for_write(wc_new, id_c, BS_4K as u64, BS_4K, HEAP_END_16_MIB, false)
-        .expect("alloc wc_new")
-        .expect("not cancelled");
-    assert!(OBJECT_STORE.free_lba(&id_c).expect("cancel absent").is_none());
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(wc_new, id_c, kc_new, HEAP_END_16_MIB)
-            .expect("pub wc_new"),
-        PublishOutcome::Cancelled
-    );
-    assert!(OBJECT_STORE.lookup(&id_c).is_none());
-
-    let wc_ip = OBJECT_STORE.begin_active_write(id1).expect("begin wc_ip");
-    let kc_ip = OBJECT_STORE
-        .allocate_for_write(wc_ip, id1, 100, BS_4K, HEAP_END_16_MIB, false)
-        .expect("alloc wc_ip")
-        .expect("not cancelled");
-    assert!(OBJECT_STORE.free_lba(&id1).expect("cancel existing").is_some());
-    assert_eq!(
-        OBJECT_STORE
-            .publish_allocation(wc_ip, id1, kc_ip, HEAP_END_16_MIB)
-            .expect("pub wc_ip"),
-        PublishOutcome::Cancelled
-    );
-    assert!(OBJECT_STORE.lookup(&id1).is_none());
-    assert!(OBJECT_STORE.test_accounting_snapshot().active_writes.is_empty());
-    assert_store_accounting(HEAP_END_16_MIB, false);
-
     teardown();
 }
 
@@ -1862,7 +1856,8 @@ fn test_delete_during_write() {
     assert!(object_store::lookup_mapping(&id_retry).expect("lookup").is_none());
     assert_store_accounting(HEAP_END_2_MIB, false);
 
-    // Sub-case D (§10.8): Delete during Moved retry.
+    // Sub-case D: the file is replaced by another call, then deleted, while a first
+    // rewrite is still running. Nothing of the three contents may come back.
     let dev = setup_disk(BS_4K, BLOCKS_16_MIB_4K);
     boot_recovery_sequence().expect("virgin boot 16m");
     let id_mv = test_blob_id(2506);
@@ -1870,47 +1865,36 @@ fn test_delete_during_write() {
         object_store::persist_blob_data_if_disk(id_mv, &make_payload(2506, 2, 1), true)
             .expect("seed mv")
     );
-    let orig_mv_lba = object_store::lookup_mapping(&id_mv)
-        .expect("lookup mv")
-        .expect("mv present")
-        .base_lba;
     let step = Arc::new(AtomicUsize::new(0));
-    let deleted_in_retry = Arc::new(AtomicBool::new(false));
     let s = Arc::clone(&step);
-    let d_flag = Arc::clone(&deleted_in_retry);
     dev.set_interleave_hook(move |op| {
-        if let OrderedOp::Write(lba, _) = op {
-            if lba >= 2048 {
-                let cur = s.fetch_add(1, Ordering::AcqRel);
-                if cur == 0 {
-                    // During in-place write block 1: relocate id_mv (4 data blocks: cur 1..=4).
-                    assert!(object_store::persist_blob_data_if_disk(
-                        id_mv,
-                        &make_payload(2506, 4, 2),
-                        true
-                    )
-                    .expect("relocate mv"));
-                } else if cur == 6 {
-                    // cur == 5 was block 2 of the in-place write, after which publish returned
-                    // Moved; cur == 6 is block 1 of the forced-new-blocks Moved retry!
-                    assert_ne!(lba, orig_mv_lba);
-                    assert_ne!(lba, orig_mv_lba + 1);
-                    d_flag.store(true, Ordering::Release);
-                    assert!(OBJECT_STORE
-                        .free_lba(&id_mv)
-                        .expect("delete during moved retry")
-                        .is_some());
-                }
+        if matches!(op, OrderedOp::Write(lba, _) if lba >= 2048) {
+            match s.fetch_add(1, Ordering::AcqRel) {
+                // First block of the rewrite: replace the file (4 more data blocks).
+                0 => assert!(object_store::persist_blob_data_if_disk(
+                    id_mv,
+                    &make_payload(2506, 4, 2),
+                    true
+                )
+                .expect("replace mv")),
+                // Second block of the rewrite: delete the replacement.
+                5 => assert!(object_store::free_blob_mapping(&id_mv)
+                    .expect("delete during rewrite")
+                    .is_some()),
+                _ => {}
             }
         }
     });
     let res = object_store::persist_blob_data_if_disk(id_mv, &make_payload(2506, 2, 3), true)
-        .expect("delete during moved retry returns Ok(false)");
+        .expect("delete during rewrite returns Ok(false)");
     dev.clear_interleave_hook();
     assert!(!res);
-    assert!(deleted_in_retry.load(Ordering::Acquire));
+    assert_eq!(step.load(Ordering::Acquire), 6);
     assert!(object_store::lookup_mapping(&id_mv).expect("lookup").is_none());
     assert_store_accounting(HEAP_END_16_MIB, false);
+    simulate_reboot();
+    assert!(object_store::lookup_mapping(&id_mv).expect("lookup").is_none());
+    assert_store_accounting(HEAP_END_16_MIB, true);
 
     teardown();
 }
@@ -1920,8 +1904,9 @@ fn test_delete_during_write() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn test_b7_in_place_vs_move() {
-    // Variant A: In-place write interrupted -> concurrent move + new files + sync persists.
+fn test_b7_write_vs_move_or_delete() {
+    // The blocks being filled by an interrupted write must never be given to another file.
+    // Variant A: rewrite interrupted -> concurrent replacement + new files + sync persists.
     let dev = setup_disk(BS_4K, BLOCKS_16_MIB_4K);
     boot_recovery_sequence().expect("virgin boot");
     let target = test_blob_id(2601);
@@ -1929,16 +1914,15 @@ fn test_b7_in_place_vs_move() {
         object_store::persist_blob_data_if_disk(target, &make_payload(2601, 2, 1), true)
             .expect("seed target")
     );
-    let old_range = object_store::lookup_mapping(&target).expect("lookup").expect("present");
     let bystanders = Arc::new(spin::Mutex::new(Vec::<(BlobId, Vec<u8>)>::new()));
     let bystanders_hook = Arc::clone(&bystanders);
     let fired = Arc::new(AtomicBool::new(false));
     let f = Arc::clone(&fired);
 
     dev.set_interleave_hook(move |op| {
-        if matches!(op, OrderedOp::Write(lba, _) if lba == old_range.base_lba)
-            && !f.swap(true, Ordering::AcqRel)
-        {
+        let OrderedOp::Write(busy, _) = op else { return };
+        // `busy` is the first of the two blocks of the interrupted write.
+        if busy >= 2048 && !f.swap(true, Ordering::AcqRel) {
             // Move target to a 4-block extent, then create 5 files with sync=true persists.
             assert!(object_store::persist_blob_data_if_disk(
                 target,
@@ -1953,17 +1937,20 @@ fn test_b7_in_place_vs_move() {
                 assert!(object_store::persist_blob_data_if_disk(bid, &data, true).expect("bystander"));
                 let m = object_store::lookup_mapping(&bid).expect("lookup").expect("present");
                 assert!(
-                    m.base_lba >= old_range.base_lba + old_range.allocated_blocks
-                        || m.base_lba + m.allocated_blocks <= old_range.base_lba,
-                    "B7 VIOLATION: bystander stole old blocks while in-place write was active"
+                    m.base_lba >= busy + 2
+                        || m.base_lba + m.allocated_blocks <= busy,
+                    "B7 VIOLATION: bystander got blocks that are still being written"
                 );
                 list.push((bid, data));
             }
         }
     });
 
-    let rewritten = make_payload(2601, 2, 3);
-    assert!(object_store::persist_blob_data_if_disk(target, &rewritten, true).expect("in-place"));
+    // The replacement started later: it is the newer content and must win, although the
+    // interrupted write finishes last.
+    let replacement = make_payload(2601, 4, 2);
+    assert!(!object_store::persist_blob_data_if_disk(target, &make_payload(2601, 2, 3), true)
+        .expect("interrupted write"));
     dev.clear_interleave_hook();
     assert!(fired.load(Ordering::Acquire));
 
@@ -1979,10 +1966,10 @@ fn test_b7_in_place_vs_move() {
     }
     assert_eq!(
         object_store::load_blob_data_if_available(&target).expect("load target"),
-        Some(rewritten)
+        Some(replacement)
     );
 
-    // Variant B: In-place write interrupted -> concurrent delete + new files + sync persists.
+    // Variant B: rewrite interrupted -> concurrent delete + new files + sync persists.
     let dev = setup_disk(BS_4K, BLOCKS_16_MIB_4K);
     boot_recovery_sequence().expect("virgin boot B");
     let target2 = test_blob_id(2650);
@@ -1990,16 +1977,15 @@ fn test_b7_in_place_vs_move() {
         object_store::persist_blob_data_if_disk(target2, &make_payload(2650, 2, 1), true)
             .expect("seed target2")
     );
-    let old_range2 = object_store::lookup_mapping(&target2).expect("lookup").expect("present");
     let bystanders2 = Arc::new(spin::Mutex::new(Vec::<(BlobId, Vec<u8>)>::new()));
     let bystanders2_hook = Arc::clone(&bystanders2);
     let fired2 = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&fired2);
 
     dev.set_interleave_hook(move |op| {
-        if matches!(op, OrderedOp::Write(lba, _) if lba == old_range2.base_lba)
-            && !f2.swap(true, Ordering::AcqRel)
-        {
+        let OrderedOp::Write(busy, _) = op else { return };
+        // `busy` is the first of the two blocks of the interrupted write.
+        if busy >= 2048 && !f2.swap(true, Ordering::AcqRel) {
             assert!(object_store::free_blob_mapping(&target2)
                 .expect("delete target2")
                 .is_some());
@@ -2010,9 +1996,9 @@ fn test_b7_in_place_vs_move() {
                 assert!(object_store::persist_blob_data_if_disk(bid, &data, true).expect("bystander2"));
                 let m = object_store::lookup_mapping(&bid).expect("lookup").expect("present");
                 assert!(
-                    m.base_lba >= old_range2.base_lba + old_range2.allocated_blocks
-                        || m.base_lba + m.allocated_blocks <= old_range2.base_lba,
-                    "B7 VIOLATION (delete): bystander stole old blocks during in-place write"
+                    m.base_lba >= busy + 2
+                        || m.base_lba + m.allocated_blocks <= busy,
+                    "B7 VIOLATION (delete): bystander got blocks that are still being written"
                 );
                 list.push((bid, data));
             }
@@ -2020,12 +2006,12 @@ fn test_b7_in_place_vs_move() {
     });
 
     let res = object_store::persist_blob_data_if_disk(target2, &make_payload(2650, 2, 3), true)
-        .expect("cancelled in-place returns Ok(false)");
+        .expect("cancelled write returns Ok(false)");
     dev.clear_interleave_hook();
     assert!(!res);
     assert!(fired2.load(Ordering::Acquire));
 
-    assert!(object_store::persist_catalog_to_global_disk().expect("reclaim old_range2"));
+    assert!(object_store::persist_catalog_to_global_disk().expect("reclaim target2"));
     simulate_reboot();
     assert_store_accounting(HEAP_END_16_MIB, true);
     assert!(object_store::lookup_mapping(&target2).expect("lookup").is_none());
@@ -2139,18 +2125,14 @@ fn test_twenty_sync_false_crash() {
     assert!(object_store::persist_blob_data_if_disk(base_id, &base_data, true).expect("seed B"));
 
     let pending_id = test_blob_id(2899);
-    let wid = OBJECT_STORE.begin_active_write(pending_id).expect("begin");
-    let kind = OBJECT_STORE
-        .allocate_for_write(wid, pending_id, 3 * BS_4K as u64, BS_4K, HEAP_END_16_MIB, false)
-        .expect("alloc")
-        .expect("not cancelled");
-    assert!(matches!(kind, AllocationKind::NewBlocks { .. }));
+    let pending = WriteTickets::register(&[pending_id]).expect("register");
+    let _ = reserve(&pending, 3);
     assert_store_accounting(HEAP_END_16_MIB, false);
 
-    // Another caller persists the catalog while `wid` is reserved and unpublished.
+    // Another caller persists the catalog while these blocks are reserved and unpublished.
     assert!(object_store::persist_catalog_to_global_disk().expect("persist with reservation"));
 
-    // Power cut: reboot without ever publishing or aborting `wid`.
+    // Power cut: reboot without ever publishing or abandoning them.
     simulate_reboot();
     assert_store_accounting(HEAP_END_16_MIB, true);
     assert!(object_store::lookup_mapping(&pending_id).expect("lookup").is_none());

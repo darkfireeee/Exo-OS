@@ -276,6 +276,7 @@ pub fn fs_unix_bind(
             return Err(FsBridgeError::AddrInUse);
         }
     } else {
+        let _names = crate::fs::exofs::syscall::blob_names::lock_names();
         if path_entry(&normalized).is_ok() {
             return Err(FsBridgeError::AddrInUse);
         }
@@ -283,11 +284,10 @@ pub fn fs_unix_bind(
         ensure_directory_exists(&parent_path)?;
         let file_blob = allocate_fresh_file_blob(&normalized)?;
         BLOB_CACHE
-            .insert(file_blob, Vec::new())
+            .insert_dirty(file_blob, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        let _ = BLOB_CACHE.mark_dirty(&file_blob);
         upsert_mode(file_blob, 0o140000 | 0o660);
-        upsert_parent_entry(&parent_path, &leaf, file_blob, PATH_INDEX_KIND_FILE)?;
+        name_new_blob(&parent_path, &leaf, file_blob, PATH_INDEX_KIND_FILE)?;
     }
 
     {

@@ -5,9 +5,7 @@ use super::resolution::*;
 use alloc::vec::Vec;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::ObjectId;
-use crate::fs::exofs::path::path_index::PathIndex;
-use crate::fs::exofs::path::symlink::invalidate_symlink;
+use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::validation::write_user_typed;
 
@@ -94,7 +92,7 @@ fn check_fs_mutation_access_with_root(
     Ok(())
 }
 
-fn check_fs_mutation_access(normalized_path: &[u8], pid: u32) -> Result<(), FsBridgeError> {
+pub(crate) fn check_fs_mutation_access(normalized_path: &[u8], pid: u32) -> Result<(), FsBridgeError> {
     check_fs_mutation_access_with_root(normalized_path, pid, caller_has_root_creds(pid))
 }
 
@@ -117,6 +115,9 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
 
     ensure_root_directory()?;
+    // Until the file is registered as open, no other program changes a name: the file
+    // found here cannot be removed, nor its name be given to another one.
+    let names = blob_names::lock_names();
     // FIX-10: Honor POSIX O_NOFOLLOW — do not dereference terminal symlink, return -ELOOP.
     let nofollow = (fd_flags & open_flags::O_NOFOLLOW) != 0;
     let normalized_path =
@@ -129,7 +130,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     {
         return Err(FsBridgeError::Loop);
     }
-    let blob_id = match existing_entry {
+    let mut blob_id = match existing_entry {
         Some((existing_blob_id, _)) => existing_blob_id,
         None => allocate_fresh_file_blob(&normalized_path)?,
     };
@@ -181,16 +182,16 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
         ensure_directory_exists(&parent_path)?;
         BLOB_CACHE
-            .insert(blob_id, Vec::new())
+            .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        let _ = BLOB_CACHE.mark_dirty(&blob_id);
         upsert_mode(blob_id, effective_mode);
-        upsert_parent_entry(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
+        name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
     }
-    if exists {
-        ensure_blob_exists(blob_id)?;
+    let truncate = fd_flags & open_flags::O_TRUNC != 0;
+    if exists && !is_dir && open_flags::can_write(fd_flags) {
+        blob_id = blob_to_change(&normalized_path, !truncate, pid)?;
     }
-    if fd_flags & open_flags::O_TRUNC != 0 {
+    if truncate {
         if !open_flags::can_write(fd_flags) {
             return Err(FsBridgeError::Invalid);
         }
@@ -201,9 +202,9 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
             return Err(FsBridgeError::IsDir);
         }
         BLOB_CACHE
-            .insert(blob_id, Vec::new())
+            .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        let _ = BLOB_CACHE.mark_dirty(&blob_id);
+        cut_shared_frames(&blob_id, 0);
     }
 
     if existing_entry.map(|(_, kind)| kind == PATH_INDEX_KIND_DIR).unwrap_or(false) {
@@ -234,6 +235,12 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     let fd = OBJECT_TABLE
         .open(blob_id, fd_flags, size, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
+    // The content may take long to read: the other programs do not wait for it.
+    drop(names);
+    if let Err(err) = ensure_blob_exists(blob_id) {
+        close_object_handle_with_cleanup(fd);
+        return Err(err);
+    }
     if fd_flags & open_flags::O_APPEND != 0 {
         OBJECT_TABLE
             .set_cursor(fd, size)
@@ -342,6 +349,8 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
         return Err(FsBridgeError::NotReady);
     }
     ensure_root_directory()?;
+    // From here to the end, no other program changes a name.
+    let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, false, true)?;
     if normalized_path == b"/" {
         return Err(FsBridgeError::Exists);
@@ -352,25 +361,11 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     if path_entry(&normalized_path).is_ok() {
         return Err(FsBridgeError::Exists);
     }
-    let blob_id = blob_id_for_path(&normalized_path)?;
-    if BLOB_CACHE.contains(&blob_id) && OBJECT_TABLE.open_count_for(&blob_id) == 0 {
-        BLOB_CACHE.invalidate(&blob_id);
-    }
+    let blob_id = allocate_fresh_file_blob(&normalized_path)?;
     let effective_mode = S_IFDIR | apply_umask(mode, 0o777, pid);
-
-    let parent_oid = if parent_path == b"/" {
-        ObjectId::default()
-    } else {
-        blob_id_to_object_id(blob_id_for_path(&parent_path)?)
-    };
-    let dir_index = PathIndex::new_with_key(parent_oid, directory_mount_key());
-    let bytes = dir_index.serialize().map_err(exofs_to_bridge_error)?;
-    BLOB_CACHE
-        .insert(blob_id, bytes)
-        .map_err(exofs_to_bridge_error)?;
-    let _ = BLOB_CACHE.mark_dirty(&blob_id);
+    insert_empty_directory(blob_id, &parent_path)?;
     upsert_mode(blob_id, effective_mode);
-    upsert_parent_entry(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_DIR)?;
+    name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_DIR)?;
     crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &normalized_path);
     Ok(0)
 }
@@ -382,6 +377,8 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
         return Err(FsBridgeError::NotReady);
     }
     let _ = pid;
+    // From here to the end, no other program changes a name.
+    let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     if normalized_path == b"/" {
         return Err(FsBridgeError::PermDenied);
@@ -395,13 +392,7 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
         return Err(FsBridgeError::NotEmpty);
     }
     remove_parent_entry(&parent_path, &leaf)?;
-    if OBJECT_TABLE.open_count_for(&blob_id) != 0 {
-        mark_deferred_unlink_for_pid(blob_id, false, pid)?;
-    } else {
-        BLOB_CACHE.invalidate(&blob_id);
-        remove_mode(&blob_id);
-        remove_times(&blob_id);
-    }
+    name_removed(blob_id, PATH_INDEX_KIND_DIR, pid)?;
     Ok(0)
 }
 
@@ -411,6 +402,8 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    // From here to the end, no other program changes a name.
+    let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     if normalized_path == b"/" {
         return Err(FsBridgeError::PermDenied);
@@ -418,21 +411,12 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     check_fs_mutation_access(&normalized_path, pid)?;
     let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
-    let data = snapshot_blob(&blob_id)?;
-    if kind == PATH_INDEX_KIND_DIR || blob_is_directory(&data) {
+    // The content is not needed: a file whose data is missing can still be removed.
+    if kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&blob_id) {
         return Err(FsBridgeError::IsDir);
     }
     remove_parent_entry(&parent_path, &leaf)?;
-    if OBJECT_TABLE.open_count_for(&blob_id) != 0 {
-        mark_deferred_unlink_for_pid(blob_id, kind == PATH_INDEX_KIND_SYMLINK, pid)?;
-    } else {
-        if kind == PATH_INDEX_KIND_SYMLINK {
-            invalidate_symlink(&blob_id_to_object_id(blob_id));
-        }
-        BLOB_CACHE.invalidate(&blob_id);
-        remove_mode(&blob_id);
-        remove_times(&blob_id);
-    }
+    name_removed(blob_id, kind, pid)?;
     Ok(0)
 }
 
@@ -442,6 +426,8 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    // From here to the end, no other program changes a name.
+    let _names = blob_names::lock_names();
     let old_normalized = resolve_path_with_symlinks(old_path, false, false)?;
     let new_normalized = resolve_path_with_symlinks(new_path, false, true)?;
     if old_normalized == new_normalized {
@@ -458,8 +444,7 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     ensure_directory_exists(&new_parent)?;
 
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
-    let src_data = snapshot_blob(&src_blob_id)?;
-    let src_is_dir = src_kind == PATH_INDEX_KIND_DIR || blob_is_directory(&src_data);
+    let src_is_dir = src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id);
     if src_is_dir
         && new_normalized.len() > old_normalized.len()
         && new_normalized.starts_with(&old_normalized)
@@ -468,10 +453,12 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
         return Err(FsBridgeError::Invalid);
     }
 
-    match path_entry(&new_normalized) {
+    let replaced = match path_entry(&new_normalized) {
+        // Two names of the same file: POSIX leaves both in place.
+        Ok((dst_blob_id, _)) if dst_blob_id == src_blob_id => return Ok(0),
         Ok((dst_blob_id, dst_kind)) => {
-            let dst_data = snapshot_blob(&dst_blob_id)?;
-            let dst_is_dir = dst_kind == PATH_INDEX_KIND_DIR || blob_is_directory(&dst_data);
+            let dst_is_dir =
+                dst_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&dst_blob_id);
             if src_is_dir != dst_is_dir {
                 return if src_is_dir {
                     Err(FsBridgeError::NotDir)
@@ -479,32 +466,32 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
                     Err(FsBridgeError::IsDir)
                 };
             }
-            if dst_is_dir && path_index_entry_count(&dst_data).unwrap_or(0) != 0 {
+            if dst_is_dir && !load_path_index(&new_normalized)?.is_empty() {
                 return Err(FsBridgeError::NotEmpty);
             }
-            remove_parent_entry(&new_parent, &new_leaf)?;
-            if OBJECT_TABLE.open_count_for(&dst_blob_id) != 0 {
-                mark_deferred_unlink_for_pid(
-                    dst_blob_id,
-                    dst_kind == PATH_INDEX_KIND_SYMLINK,
-                    pid,
-                )?;
-            } else {
-                if dst_kind == PATH_INDEX_KIND_SYMLINK {
-                    invalidate_symlink(&blob_id_to_object_id(dst_blob_id));
-                }
-                BLOB_CACHE.invalidate(&dst_blob_id);
-                remove_mode(&dst_blob_id);
-                remove_times(&dst_blob_id);
-            }
+            Some((dst_blob_id, dst_kind))
         }
-        Err(FsBridgeError::NotFound) => {}
+        Err(FsBridgeError::NotFound) => None,
         Err(err) => return Err(err),
-    }
+    };
 
-    upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;
-    remove_parent_entry(&old_parent, &old_leaf)?;
-    let _ = BLOB_CACHE.mark_dirty(&src_blob_id);
+    // Whatever the instant at which a save freezes the directories, the file has a name,
+    // and a replaced target is either still there or already the new file.
+    if old_parent == new_parent {
+        change_directory(&new_parent, |index| {
+            index.remove(&old_leaf)?;
+            set_entry(index, &new_leaf, src_blob_id, src_kind)
+        })?;
+    } else {
+        upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;
+        remove_parent_entry(&old_parent, &old_leaf)?;
+    }
+    if src_is_dir {
+        crate::syscall::fs_bridge::cwd::directory_renamed(&old_normalized, &new_normalized);
+    }
+    if let Some((dst_blob_id, dst_kind)) = replaced {
+        name_removed(dst_blob_id, dst_kind, pid)?;
+    }
     Ok(0)
 }
 

@@ -36,6 +36,44 @@ pub fn register_dir_path(blob_id: BlobId, path: &[u8]) {
     }
 }
 
+#[cfg(test)]
+pub fn forget_dir_paths() {
+    *DIR_PATHS.lock() = None;
+}
+
+/// Updates the paths remembered for open directories and working directories after
+/// `old` was renamed to `new`: they follow the directory, not its former name.
+pub fn directory_renamed(old: &[u8], new: &[u8]) {
+    let moved = |path: &[u8]| -> Option<Vec<u8>> {
+        let rest = path.strip_prefix(old)?;
+        if !rest.is_empty() && rest[0] != b'/' {
+            return None;
+        }
+        let mut out = new.to_vec();
+        out.extend_from_slice(rest);
+        Some(out)
+    };
+    if let Some(map) = DIR_PATHS.lock().as_mut() {
+        for path in map.values_mut() {
+            if let Some(updated) = moved(path) {
+                *path = updated;
+            }
+        }
+    }
+    let _guard = CWD_LOCK.lock();
+    // SAFETY: exclusive access guaranteed by CWD_LOCK.
+    let map = unsafe { &mut *core::ptr::addr_of_mut!(CWD_MAP) };
+    for slot in map.slots.iter_mut().filter(|slot| slot.pid != 0) {
+        let updated = moved(&slot.path[..slot.len as usize]);
+        // Too long for the slot: the process keeps a path that no longer exists.
+        if let Some(path) = updated.filter(|path| path.len() < CWD_MAX_LEN) {
+            slot.path = [0u8; CWD_MAX_LEN];
+            slot.path[..path.len()].copy_from_slice(&path);
+            slot.len = path.len() as u32;
+        }
+    }
+}
+
 pub fn dir_path_for_blob(blob_id: &BlobId) -> Option<Vec<u8>> {
     if *blob_id == BlobId::from_bytes_blake3(b"/") {
         return Some(alloc::vec![b'/']);
