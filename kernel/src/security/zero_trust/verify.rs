@@ -19,6 +19,7 @@ use super::context::{PrincipalId, SecurityContext};
 use super::labels::SecurityLabel;
 use super::policy::{global_policy, AccessRequest, PolicyAction, ResourceKind};
 use crate::security::{audit, shield_feed};
+use crate::syscall::numbers;
 
 /// Bitmask of trusted Ring1 PIDs. The compact form covers early PIDs
 /// of canonical servers; PIDs >= 64 take the slow path.
@@ -329,6 +330,11 @@ pub fn verify_dma_access(
 /// Verifies a syscall invocation in a sandboxed context.
 #[inline]
 pub fn verify_syscall(subject: &SecurityContext, syscall_no: u64) -> Result<(), AccessError> {
+    // A process can always end. Refused in quarantine, it spun in user mode for ever, and
+    // its parent never got its status.
+    if matches!(syscall_no, numbers::SYS_EXIT | numbers::SYS_EXIT_GROUP) {
+        return Ok(());
+    }
     // Syscalls have the kernel label — sandbox restriction verification
     let kernel_label = SecurityLabel::kernel();
     verify_access(
