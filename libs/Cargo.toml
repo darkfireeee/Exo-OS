@@ -24,6 +24,7 @@ members = [
     "exo-alloc",
     "exo-syscall",
     "exo-tls",
+    "exo-tls-provider",
     "exo-rt",
     "exo-libc",
     "generic-rt",
