@@ -72,7 +72,7 @@ def input_prompt_ready(data: bytes) -> bool:
 def main() -> int:
     os.chdir(REPO_ROOT)
     base_disk = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO_ROOT / "target" / "qemu" / "exofs-root.img"
-    iso_path = REPO_ROOT / "exo-os.iso"
+    iso_path = Path(sys.argv[2]) if len(sys.argv) > 2 else REPO_ROOT / "exo-os.iso"
 
     if not base_disk.exists():
         print(f"[ERROR] Base disk image not found: {base_disk}", file=sys.stderr)
