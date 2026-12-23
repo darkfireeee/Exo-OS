@@ -995,4 +995,31 @@ pact 4 class:exosh listen proto=tcp ports=8443
             Err(PolicyError::BadSignature)
         );
     }
+
+    /// The policy shipped with the system: only the administration shell goes out.
+    #[test]
+    fn shipped_policy_blocks_what_it_does_not_name() {
+        let policy = Policy::from_source(include_str!("../../../config/exonet/pacts.conf")).unwrap();
+        assert_eq!(policy.mode, POLICY_MODE_ENFORCE);
+        let name = HostName::parse(b"example.com").unwrap();
+        for &(class, wire) in CLASS_NAMES {
+            let req = Requester { class: wire, image_prefix: [0x5a; 16] };
+            let allowed = policy.decide(&req, &name, 443) != Decision::Denied;
+            assert_eq!(allowed, class == "exosh", "{class}");
+        }
+        // An unknown program, and one without identity, which must not match anything.
+        for image_prefix in [[0x5a; 16], [0; 16]] {
+            let req = Requester { class: UNKNOWN_CLASS, image_prefix };
+            assert_eq!(policy.decide(&req, &name, 443), Decision::Denied);
+        }
+        // No permanent opening for anyone but the shell, and the Arbiter to its resolvers.
+        let resolvers: Vec<u32> = policy.resolvers.iter().map(|r| r.ip).collect();
+        for entry in policy.static_admissions() {
+            let shell = entry.subject == subject_from_class(14);
+            let arbiter = entry.subject == subject_from_class(ARBITER_CLASS)
+                && entry.port == 853
+                && resolvers.contains(&entry.ip);
+            assert!(shell || arbiter);
+        }
+    }
 }
