@@ -152,11 +152,45 @@ impl ExoNetDevice {
         }
     }
 
+    /// Forgets the packets exchanged with a driver that died: the next one starts with every
+    /// buffer. TCP sends again what was lost.
+    pub fn forget_driver(&mut self, pool: &NetBufPool) {
+        self.rx_ring = PacketRing::new();
+        self.tx_ring = PacketRing::new();
+        self.released_count = 0;
+        pool.tx_free_all();
+    }
+
     pub fn rx_depth(&self) -> usize {
         self.rx_ring.len()
     }
 
     pub fn tx_depth(&self) -> usize {
         self.tx_ring.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buf_pool::TX_POOL_SIZE;
+
+    #[test]
+    fn a_new_driver_starts_with_every_buffer() {
+        let pool = NetBufPool::empty();
+        let mut device = ExoNetDevice::new();
+        // Buffers queued here, and buffers that the dead driver never gave back.
+        for _ in 0..TX_POOL_SIZE {
+            let idx = pool.tx_alloc().expect("free buffer");
+            let _ = device.queue_tx_idx(idx, 60);
+        }
+        assert!(device.push_rx_from_driver(3, 60));
+        device.release_rx(4);
+        assert_eq!(pool.tx_alloc(), None);
+
+        device.forget_driver(&pool);
+        assert_eq!((device.rx_depth(), device.tx_depth(), device.released_count), (0, 0, 0));
+        let free = core::iter::from_fn(|| pool.tx_alloc()).count();
+        assert_eq!(free, TX_POOL_SIZE);
     }
 }
