@@ -46,12 +46,13 @@ The following implemented mechanisms are explicitly in scope for security report
 To avoid wasted triage, the following gaps are **already known, documented in [`CLAIMS.md`](CLAIMS.md), and tracked in the roadmap**:
 
 1. **No standard X.509 TLS 1.3 / mTLS stack yet:** `servers/crypto_server/` implements an internal X25519 + BLAKE3-KDF + XChaCha20-Poly1305 protocol (**`ExoIPC-KX`**), not RFC 8446 / X.509 TLS 1.3.
-2. **Intel VT-d NIC confinement & ACPI RMRR (Phase 3):** `kernel/src/memory/dma/iommu/intel_vtd.rs` currently enforces hardware default-deny on unenumerated BDFs and QEMU `edu` (`0x1234:0x11e8`), but passes through enumerated boot PCI classes (including `0x02` Network and `0x1AF4` VirtIO) and parses ACPI `DRHD` entries only (no `RMRR` yet). Strict per-NIC `NetGrant` translation is tracked for Phase 3.
-3. **ExoFS encryption-at-rest & catalog durability:** `libs/exo-fscrypt` is not wired into the active mount path (`unlock_encrypted_volume()` is uncalled) and has a documented keystream-reuse blocker; catalog updates are rewritten in place without power-loss checksums (see [`docs-en/kernel/exofs.md`](docs-en/kernel/exofs.md)).
-4. **Boot attestation & module PKI:** `integrity_check::secure_boot::verify_boot_attestation()` is not yet wired to a signed `exo-boot` attestation structure, and module `code_signing` PKI provisioning is deployment-dependent.
+2. **DMA by non-network devices:** network controllers run in a strict translated VT-d domain limited to `NetGrant` buffers, and ACPI `RMRR` ranges are honoured (verified under QEMU `intel-iommu`). Storage, display, audio, bridge, input, and USB controllers still use VT-d passthrough: a compromised one can read and write all physical memory (`is_boot_trusted_pci_device()` in `kernel/src/memory/dma/iommu/intel_vtd.rs`).
+3. **ExoFS confidentiality & file contents:** data is stored **in clear**. `unlock_encrypted_volume()` has no caller, and encryption must not be enabled before its keystream reuse is fixed. File contents carry no checksum, and a power cut during an in-place rewrite can mix old and new blocks. The object catalog itself is protected (two copies, BLAKE3 checksum). See [`docs-en/kernel/exofs.md`](docs-en/kernel/exofs.md).
+4. **Boot chain:** the ISO boots through GRUB, which does not verify the kernel. `exo-boot` checks the Ed25519 kernel signature, but no build target produces an image that uses it yet. Kernel module signing has no caller, since the kernel loads no modules.
 5. **Bare-metal qualification (`F10`) pending:** all ExoPhoenix recovery measurements are currently QEMU/KVM results (see [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md) and [`docs/HARDWARE_COMPATIBILITY.md`](docs/HARDWARE_COMPATIBILITY.md)).
-6. **TLA+ models scope:** TLA+ specifications (`docs/Exo-OS-TLA+/`) verify abstract protocol models via TLC / Monte Carlo simulation; they are **not** formal proofs of the compiled Rust binary (`0` Coq `.v` files).
-7. **Out-of-scope hardware threats:** Rowhammer on non-ECC DRAM, compromised UEFI firmware/SMM/CPU microcode, physical cold-boot attacks, and pre-deployment supply-chain compromise.
+6. **No hardware control-flow integrity:** Intel CET stays off, because the kernel cannot run with it yet (`KERNEL_CET_READY` in `kernel/src/security/exocage.rs`).
+7. **TLA+ models scope:** TLA+ specifications (`docs/Exo-OS-TLA+/`) verify abstract protocol models via TLC / Monte Carlo simulation; they are **not** formal proofs of the compiled Rust binary (`0` Coq `.v` files).
+8. **Out-of-scope hardware threats:** Rowhammer on non-ECC DRAM, compromised UEFI firmware/SMM/CPU microcode, physical cold-boot attacks, and pre-deployment supply-chain compromise.
 
 ---
 
