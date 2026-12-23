@@ -28,6 +28,10 @@ pub const CRYPTO_KEY_REVOKE_OWNER: u32 = 12;
 pub const CRYPTO_KEY_STATS: u32 = 13;
 pub const CRYPTO_TLS_ENCRYPT: u32 = 14;
 pub const CRYPTO_TLS_DECRYPT: u32 = 15;
+/// Returns the TLS server identity public key held by `crypto_server` (32 bytes).
+pub const CRYPTO_TLS_SERVER_PUBKEY: u32 = 16;
+/// Signs a TLS 1.3 server `CertificateVerify` input with that key (64-byte Ed25519 signature).
+pub const CRYPTO_TLS_SERVER_SIGN: u32 = 17;
 pub const PHOENIX_WAKE_ENTROPY: u32 = 255;
 
 pub const CRYPTO_OK: u32 = 0;

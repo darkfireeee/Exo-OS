@@ -682,6 +682,7 @@ dependencies = [
 name = "exo-ring1-unit"
 version = "0.2.0"
 dependencies = [
+ "ed25519-dalek",
  "exo-audio-drivers",
  "exo-audio-server",
  "exo-crypto-server",

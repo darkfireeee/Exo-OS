@@ -1000,6 +1000,7 @@ mod tests_crypto_server {
         cap_check: mock_cap_check_by_rights,
         peer_restrictions: mock_no_restrictions,
         get_random: exo_crypto_server::secure_random,
+        get_hw_random: exo_crypto_server::secure_random,
     };
 
     #[test]
@@ -1698,6 +1699,135 @@ mod tests_crypto_server {
         assert!(pki::is_revoked(7002));
         assert!(pki::unrevoke_certificate(7002));
         assert!(!pki::is_revoked(7002));
+    }
+
+    fn tls13_server_cv_message(hash_len: usize) -> Vec<u8> {
+        let mut msg = vec![0x20u8; 64];
+        msg.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        msg.extend((0..hash_len).map(|i| i as u8));
+        msg
+    }
+
+    #[test]
+    fn test_tls_server_key_signs_only_certificate_verify_for_its_owner() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        use exo_crypto_server::tls_server_key;
+        use exo_crypto_server::wire::{
+            CRYPTO_KEY_REVOKE_OWNER, CRYPTO_TLS_SERVER_PUBKEY, CRYPTO_TLS_SERVER_SIGN,
+        };
+
+        let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
+        RUNTIME_PID.store(10, Ordering::Release);
+        let _ = tls_server_key::revoke_all();
+        let tok = make_token(301, EXO_CAP_RIGHT_IPC_SEND);
+
+        // Without hardware entropy the key is never created.
+        let hooks_no_hw = DispatchHooks {
+            get_hw_random: mock_failing_random,
+            ..TEST_HOOKS_OK
+        };
+        let r = dispatch::handle_request_with(
+            &make_request(21, CRYPTO_TLS_SERVER_PUBKEY, tok, &[]),
+            &hooks_no_hw,
+        );
+        assert_eq!(r.status, CRYPTO_ERR_CRYPTO_FAULT);
+        let cv = tls13_server_cv_message(32);
+        let r = dispatch::handle_request_with(
+            &make_request(21, CRYPTO_TLS_SERVER_SIGN, tok, &cv),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r.status, CRYPTO_ERR_KEY_INVALID);
+
+        // The first caller creates and owns the key; asking again returns the same key.
+        let r_pk = dispatch::handle_request_with(
+            &make_request(21, CRYPTO_TLS_SERVER_PUBKEY, tok, &[]),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r_pk.status, CRYPTO_OK);
+        assert_eq!(r_pk.data_len, 32);
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&r_pk.data[..32]);
+        let r_pk2 = dispatch::handle_request_with(
+            &make_request(21, CRYPTO_TLS_SERVER_PUBKEY, tok, &[]),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(&r_pk2.data[..32], &pk);
+        let vk = VerifyingKey::from_bytes(&pk).unwrap();
+
+        // SHA-256 and SHA-384 CertificateVerify inputs are signed and verify.
+        for hash_len in [32usize, 48] {
+            let msg = tls13_server_cv_message(hash_len);
+            let r = dispatch::handle_request_with(
+                &make_request(21, CRYPTO_TLS_SERVER_SIGN, tok, &msg),
+                &TEST_HOOKS_OK,
+            );
+            assert_eq!(r.status, CRYPTO_OK);
+            assert_eq!(r.data_len, 64);
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(&r.data[..64]);
+            assert!(vk.verify(&msg, &Signature::from_bytes(&sig)).is_ok());
+        }
+
+        // Anything else is refused: arbitrary data, the client context, bad hash sizes.
+        let mut client_cv = vec![0x20u8; 64];
+        client_cv.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
+        client_cv.extend_from_slice(&[7u8; 32]);
+        let mut bad_pad = tls13_server_cv_message(32);
+        bad_pad[3] = 0x21;
+        let not_cv: [&[u8]; 5] = [
+            b"please sign this firmware image",
+            &client_cv,
+            &bad_pad,
+            &tls13_server_cv_message(31),
+            &tls13_server_cv_message(64),
+        ];
+        for msg in not_cv {
+            let r = dispatch::handle_request_with(
+                &make_request(21, CRYPTO_TLS_SERVER_SIGN, tok, msg),
+                &TEST_HOOKS_OK,
+            );
+            assert_eq!(r.status, CRYPTO_ERR_ARGS);
+            assert_eq!(r.data_len, 0);
+        }
+
+        // Another process can neither read nor use the key.
+        let tok_other = make_token(302, EXO_CAP_RIGHT_IPC_SEND);
+        let r = dispatch::handle_request_with(
+            &make_request(22, CRYPTO_TLS_SERVER_PUBKEY, tok_other, &[]),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r.status, CRYPTO_ERR_KEY_INVALID);
+        let r = dispatch::handle_request_with(
+            &make_request(22, CRYPTO_TLS_SERVER_SIGN, tok_other, &cv),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r.status, CRYPTO_ERR_KEY_INVALID);
+
+        // No capability, no key.
+        let r = dispatch::handle_request_with(
+            &make_request(21, CRYPTO_TLS_SERVER_SIGN, ExoCapTokenWire::empty(), &cv),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r.status, CRYPTO_ERR_CAP);
+
+        // Revoking the owner's keys shreds the server key; the next key is a new one.
+        let r = dispatch::handle_request_with(
+            &make_request(21, CRYPTO_KEY_REVOKE_OWNER, tok, &[]),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r.status, CRYPTO_OK);
+        let r = dispatch::handle_request_with(
+            &make_request(21, CRYPTO_TLS_SERVER_SIGN, tok, &cv),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r.status, CRYPTO_ERR_KEY_INVALID);
+        let r_new = dispatch::handle_request_with(
+            &make_request(22, CRYPTO_TLS_SERVER_PUBKEY, tok_other, &[]),
+            &TEST_HOOKS_OK,
+        );
+        assert_eq!(r_new.status, CRYPTO_OK);
+        assert_ne!(&r_new.data[..32], &pk);
+        let _ = tls_server_key::revoke_all();
     }
 }
 
