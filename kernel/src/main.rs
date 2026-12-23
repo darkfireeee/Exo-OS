@@ -102,5 +102,8 @@ pub unsafe extern "C" fn kernel_main(
     kernel::exophoenix::resurrection::trigger_self_destruct();
 
     #[cfg(not(exophoenix_resurrection_test))]
-    kernel::arch::x86_64::run_scheduler_idle()
+    {
+        kernel::exophoenix::stall_watch::start();
+        kernel::arch::x86_64::run_scheduler_idle()
+    }
 }

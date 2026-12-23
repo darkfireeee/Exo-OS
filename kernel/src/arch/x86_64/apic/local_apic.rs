@@ -335,6 +335,11 @@ pub fn claim_lapic_timer(owner: LapicTimerOwner) -> bool {
 /// without rewriting LVT_TIMER.
 pub fn init_scheduler_timer(vector: u8) {
     LAPIC_TIMER_OWNER.store(LapicTimerOwner::SchedulerTick as u8, Ordering::Release);
+    init_timer(vector, SCHEDULER_TICK_US);
+}
+
+/// Routes the current CPU's LAPIC timer to `vector` and arms it once, `us` microseconds ahead.
+pub fn init_timer(vector: u8, us: u64) {
     let uses_tsc_deadline = has_tsc_deadline_timer();
     if uses_tsc_deadline {
         timer_init_tsc_deadline(vector);
@@ -342,27 +347,31 @@ pub fn init_scheduler_timer(vector: u8) {
         timer_init_oneshot(vector);
     }
     SCHEDULER_TIMER_USES_TSC_DEADLINE.store(uses_tsc_deadline as u8, Ordering::Release);
-    rearm_scheduler_timer_tick();
+    rearm_timer_us(us);
 }
 
 /// Rearms the next scheduler tick in one-shot/TSC-deadline mode.
 #[inline]
 pub fn rearm_scheduler_timer_tick() {
-    if !scheduler_timer_active() {
-        return;
+    if scheduler_timer_active() {
+        rearm_timer_us(SCHEDULER_TICK_US);
     }
+}
 
+/// Arms the current CPU's LAPIC timer once, `us` microseconds ahead.
+#[inline]
+pub fn rearm_timer_us(us: u64) {
     if SCHEDULER_TIMER_USES_TSC_DEADLINE.load(Ordering::Acquire) != 0 {
         let hz = tsc::tsc_hz();
         if hz == 0 {
             return;
         }
-        let cycles = ((SCHEDULER_TICK_US as u128) * (hz as u128) / 1_000_000u128)
+        let cycles = ((us as u128) * (hz as u128) / 1_000_000u128)
             .max(1)
             .min(u64::MAX as u128) as u64;
         timer_set_deadline(tsc::read_tsc().wrapping_add(cycles));
     } else {
-        timer_oneshot_us(SCHEDULER_TICK_US);
+        timer_oneshot_us(us);
     }
 }
 
