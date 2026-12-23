@@ -83,7 +83,7 @@ timeout_minutes = 10
 
 [[gates]]
 name = "structure"
-cmd = "python3 tools/check_crate_dag.py && python3 tools/check_ipc_policy_mirror.py && python3 tools/check_abi_sync.py && python3 tools/check_module_hygiene.py && python3 tools/check_arch_asm_border.py"
+cmd = "python3 tools/check_crate_dag.py && python3 tools/check_ipc_policy_mirror.py && python3 tools/check_abi_sync.py && python3 tools/check_module_hygiene.py && python3 tools/check_arch_asm_border.py && python3 tools/check_docs_facts.py"
 blocking = true
 timeout_minutes = 10
 
@@ -98,6 +98,12 @@ timeout_minutes = 40
 [[gates]]
 name = "kernel-tests"
 cmd = "make test"
+blocking = true
+timeout_minutes = 60
+
+[[gates]]
+name = "host-tests"
+cmd = "python3 scripts/verify_base.py --only host"
 blocking = true
 timeout_minutes = 60
 
