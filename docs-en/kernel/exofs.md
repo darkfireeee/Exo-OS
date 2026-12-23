@@ -7,7 +7,7 @@ It contains three top-level modules:
 - `exofs/` — Native object-oriented file system (Ring 0, `no_std`, **ISA-independent core**).
 - `exofs_hal/` — Hardware and platform adapters (`VirtIO-Blk`, `ATA PIO`, `Multiboot2` ramdisk, x86 clock/RNG/trace) isolated outside `exofs/` behind `exofs::platform::ExofsPlatform`.
 
-> **Scope of this page.** It describes the code of `main` at `1b92427e` (2026-12-22), read file by file. It separates what the running kernel uses from what exists in the tree but is not called. A French summary lives in [`docs/archive/kernel/fs/readme.md`](../../docs/archive/kernel/fs/readme.md).
+> **Scope of this page.** It describes the code of `main` at `1b92427e` (2026-12-22), read file by file, updated for the atomic saves and the single tree of names of `979d1875` (2026-12-23). It separates what the running kernel uses from what exists in the tree but is not called. A French summary lives in [`docs/archive/kernel/fs/readme.md`](../../docs/archive/kernel/fs/readme.md).
 
 ---
 
