@@ -1,13 +1,18 @@
 //! cache.rs — Dedicated demand-paging ELF blob cache to avoid SLUB pressure
 
 use alloc::sync::Arc;
+use crate::fs::exofs::cache::BLOB_CACHE;
+use crate::fs::exofs::core::ExofsError;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::syscall::object_store;
-use crate::fs::exofs::syscall::path_resolve::resolve_path_to_blob;
+use crate::fs::exofs::syscall::blob_names;
+use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
+use crate::fs::exofs::syscall::path_resolve::blob_from_path_alone;
 use crate::memory::core::AllocError;
 use crate::process::lifecycle::exec::ElfLoadError;
 use spin::Mutex;
 
+use super::registry::register_elf_blob;
 use super::trace::{trace_blob, trace_path};
 
 pub const ELF_BLOB_CACHE_SLOTS: usize = 32;
@@ -94,18 +99,58 @@ pub fn image_identity(blob_id: &BlobId, data: &Arc<[u8]>) -> [u8; 32] {
     hash
 }
 
-/// Resolves an ExoFS path to BlobId.
-/// Delegates to resolve_path_to_blob() (pub(crate)) which computes Blake3 of canonical path.
+/// Finds the blob of a program through the directories, like every other access to a
+/// file: a renamed or recreated program does not have the blob its path would suggest.
 pub fn resolve_blob_id(path_bytes: &[u8]) -> Result<BlobId, ElfLoadError> {
-    resolve_path_to_blob(path_bytes, 0)
-        .map(|r| BlobId(r.blob_id))
-        .map_err(|_| {
-            trace_path(
-                b"elf: resolve failed ",
-                core::str::from_utf8(path_bytes).unwrap_or("<non-utf8>"),
-            );
-            ElfLoadError::NotFound
-        })
+    use crate::syscall::fs_bridge::{is_fs_ready, path_entry, resolve_path_with_symlinks, FsBridgeError};
+
+    if is_fs_ready() {
+        match resolve_path_with_symlinks(path_bytes, true, false).and_then(|path| path_entry(&path)) {
+            Ok((blob_id, _)) => return Ok(blob_id),
+            Err(FsBridgeError::NotFound) => return Err(ElfLoadError::NotFound),
+            // A directory on the way cannot be read. The programs of the system image
+            // still have the blob derived from their path: let the system start.
+            Err(_) => {}
+        }
+    }
+    blob_from_path_alone(path_bytes).map_err(|_| {
+        trace_path(
+            b"elf: resolve failed ",
+            core::str::from_utf8(path_bytes).unwrap_or("<non-utf8>"),
+        );
+        ElfLoadError::NotFound
+    })
+}
+
+/// Finds a program and registers it as started. From then on its file never changes (see
+/// `fs_bridge::blob_to_change`), because its pages are read from the disk when needed.
+///
+/// A program not saved yet is saved first, for the same reason.
+pub fn start_program(path_bytes: &[u8]) -> Result<(BlobId, u64), ElfLoadError> {
+    // Nobody may replace or change the file between the search and the registration.
+    let _names = blob_names::lock_names();
+    let blob_id = resolve_blob_id(path_bytes)?;
+    if !is_saved(&blob_id)? {
+        // Its result covers every other file too: only this one matters here.
+        let result = commit_and_wait();
+        if !is_saved(&blob_id)? {
+            trace_blob(b"elf: cannot save ", &blob_id);
+            return Err(match result {
+                Err(ExofsError::NoMemory) => ElfLoadError::OutOfMemory,
+                _ => ElfLoadError::NotFound,
+            });
+        }
+    }
+    let file_id = register_elf_blob(blob_id).ok_or(ElfLoadError::OutOfMemory)?;
+    Ok((blob_id, file_id))
+}
+
+/// True if the disk holds the current content of a program.
+fn is_saved(blob_id: &BlobId) -> Result<bool, ElfLoadError> {
+    let on_disk = object_store::lookup_mapping(blob_id)
+        .map_err(|_| ElfLoadError::NotFound)?
+        .is_some();
+    Ok(on_disk && !BLOB_CACHE.is_dirty(blob_id))
 }
 
 /// Reads the full content of a blob from ExoFS disk.

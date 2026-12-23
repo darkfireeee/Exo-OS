@@ -125,16 +125,7 @@ impl ObjectStat {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn stat_blob(blob_id: BlobId, flags: u32) -> ExofsResult<ObjectStat> {
-    let data = match BLOB_CACHE.get(&blob_id) {
-        Some(data) => data,
-        None => match object_store::load_blob_data_if_available(&blob_id)? {
-            Some(data) => {
-                BLOB_CACHE.insert(blob_id, data)?;
-                BLOB_CACHE.get(&blob_id).ok_or(ExofsError::BlobNotFound)?
-            }
-            None => return Err(ExofsError::BlobNotFound),
-        },
-    };
+    let data = super::blob_load::content(&blob_id)?.ok_or(ExofsError::BlobNotFound)?;
     let mut s = ObjectStat::from_blob(blob_id, &data, 0, 0);
     if flags & stat_flags::INCLUDE_HASH != 0 {
         s.fill_hash(&data);

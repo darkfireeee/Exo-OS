@@ -16,7 +16,6 @@
 //! RECUR-01: while, no for.
 
 use super::object_fd::OBJECT_TABLE;
-use super::object_store;
 use super::validation::{
     exofs_err_to_errno, kernel_struct_to_bytes, validate_fd, validate_user_ptr, write_user_buf,
     EINVAL, EXOFS_LIST_MAX, EXOFS_NAME_MAX,
@@ -25,6 +24,7 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::path::path_index::PathIndex;
+use crate::syscall::fs_bridge::{dirent_type_from_kind, PATH_INDEX_KIND_SYMLINK};
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -126,19 +126,16 @@ fn list_dir_entries(fd: u32, max_entries: usize) -> ExofsResult<Vec<ExofsDirEntr
 }
 
 fn load_directory_blob(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
-    if let Some(data) = BLOB_CACHE.get(blob_id) {
+    if let Some(data) = super::blob_load::content(blob_id)? {
         return Ok(data.to_vec());
-    }
-    if let Some(data) = object_store::load_blob_data_if_available(blob_id)? {
-        BLOB_CACHE.insert(*blob_id, data.clone())?;
-        return Ok(data);
     }
     if OBJECT_TABLE.entry_for_blob(blob_id).is_some() {
         let idx = PathIndex::new(object_id_from_blob_id(blob_id));
         let data = idx.serialize()?;
-        BLOB_CACHE.insert(*blob_id, data.clone())?;
-        BLOB_CACHE.mark_dirty(blob_id).ok();
-        return Ok(data);
+        BLOB_CACHE.insert_if_absent(*blob_id, data, true, || true)?;
+        return super::blob_load::content(blob_id)?
+            .map(|data| data.to_vec())
+            .ok_or(ExofsError::ObjectNotFound);
     }
     Err(ExofsError::ObjectNotFound)
 }
@@ -146,6 +143,16 @@ fn load_directory_blob(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
 // ─────────────────────────────────────────────────────────────────────────────
 // Serialization to linux_dirent64
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// `d_type` of an entry. Old lists may hold a `d_type` already, whose values start above
+/// the kinds: it is given back as it is.
+fn dirent_type(kind: u8) -> u8 {
+    if kind <= PATH_INDEX_KIND_SYMLINK {
+        dirent_type_from_kind(kind)
+    } else {
+        kind
+    }
+}
 
 /// Serializes ExoFS entries into linux_dirent64 format in a Vec<u8>.
 ///
@@ -169,7 +176,7 @@ fn serialize_dirents(entries: &[ExofsDirEntry], buf_len: usize) -> ExofsResult<V
             d_ino: entry.ino,
             d_off: (i.saturating_add(1)) as i64,
             d_reclen: reclen as u16,
-            d_type: entry.kind,
+            d_type: dirent_type(entry.kind),
         };
         let hdr_bytes = kernel_struct_to_bytes::<_, HEADER_SIZE>(&hdr);
         out.try_reserve(reclen).map_err(|_| ExofsError::NoMemory)?;

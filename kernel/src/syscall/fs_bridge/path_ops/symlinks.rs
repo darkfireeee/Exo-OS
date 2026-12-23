@@ -5,6 +5,7 @@ use super::resolution::*;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::path::symlink::{is_valid_symlink_target, register_symlink};
+use crate::fs::exofs::syscall::blob_names;
 use crate::syscall::validation::copy_to_user;
 
 /// `symlink(target, linkpath)`.
@@ -18,6 +19,8 @@ pub fn fs_symlink(target: &[u8], linkpath: &[u8], pid: u32) -> Result<i64, FsBri
         return Err(FsBridgeError::Invalid);
     }
 
+    // From here to the end, no other program changes a name.
+    let _names = blob_names::lock_names();
     let normalized_link = resolve_path_with_symlinks(linkpath, false, true)?;
     if normalized_link == b"/" {
         return Err(FsBridgeError::BadPath);
@@ -30,11 +33,10 @@ pub fn fs_symlink(target: &[u8], linkpath: &[u8], pid: u32) -> Result<i64, FsBri
     ensure_directory_exists(&parent_path)?;
     let blob_id = allocate_fresh_file_blob(&normalized_link)?;
     BLOB_CACHE
-        .insert(blob_id, target.to_vec())
+        .insert_dirty(blob_id, target.to_vec())
         .map_err(exofs_to_bridge_error)?;
-    let _ = BLOB_CACHE.mark_dirty(&blob_id);
     register_symlink(&blob_id_to_object_id(blob_id), target).map_err(exofs_to_bridge_error)?;
-    upsert_parent_entry(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_SYMLINK)?;
+    name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_SYMLINK)?;
     Ok(0)
 }
 
