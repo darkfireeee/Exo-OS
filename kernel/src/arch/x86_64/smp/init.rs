@@ -154,6 +154,7 @@ fn boot_ap(cpu_id: u32, dest_apic_id: u8) -> bool {
 /// Called strictly from trampoline, in single-threaded context for this CPU.
 #[no_mangle]
 pub unsafe extern "C" fn ap_entry(cpu_id: u32, lapic_id: u32, kernel_stack_top: u64) -> ! {
+    super::super::init_cr0();
     while !super::super::arch_initialized() {
         core::hint::spin_loop();
     }
