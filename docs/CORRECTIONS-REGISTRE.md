@@ -80,6 +80,13 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **SEC-04 · MAJOR · Exécuté — Lancé par `exo-boot`, le noyau recyclait les tables ACPI avant de les lire.** Il ne voyait qu'un cœur sur quatre et pas de VT-d.
   *Corrigé :* cette mémoire n'est plus rendue à l'allocateur (`memory_map.rs`).
 - [ ] **SEC-05 · CRITICAL · Lu — La racine ExoFS n'est pas signée.** La chaîne s'arrête au noyau : qui peut écrire sur le disque peut remplacer `init` ou un serveur. `strict_exec_signatures` ne vérifie que le chemin du fichier, malgré son nom.
+- [x] **SEC-11 · CRITICAL · Exécuté — `mprotect` rendait modifiable un fichier ouvert en lecture seule.** Le droit d'écrire n'était vérifié qu'au moment du `mmap`. Un programme pouvait mapper en partage un fichier qu'il n'a que le droit de lire, puis demander l'écriture : le noyau acceptait. Depuis FS-14, ce qui est écrit ainsi est aussi enregistré sur le disque (lu). Même trou pour un `memfd` scellé, une zone SHM accordée en lecture, et une zone que `memory_server` a mise en lecture seule.
+  *Corrigé :* chaque partage garde le droit obtenu au départ (`VmaFlags::MAY_WRITE`, `NEVER_WRITE`), contrôlé dans `mprotect` et dans le partage entre processus. Palier `VAR-21` de l'audit : refusé, alors que l'ancien noyau acceptait.
+- [x] **SEC-12 · CRITICAL · Mesuré — Du code vérifié restait « vérifié » après avoir été rendu modifiable.** Passer une page de code en écriture, la changer, puis la remettre en exécution contournait le contrôle des programmes (S2).
+  *Corrigé :* l'écriture retire la marque `EXEC_VERIFIED`.
+- [x] **MEM-01 · MAJOR · Mesuré — `mprotect` et `fork` ne s'entendaient pas.** Après un `mprotect`, les données d'un programme étaient prises pour de la mémoire partagée : parent et enfant écrivaient dans la même page. Et dans un enfant, une zone remise en lecture seule restait modifiable.
+  *Corrigé :* les pages d'un programme sont privées, et la lecture seule retire l'autorisation de copie à l'écriture (`VmaDescriptor::flags_with`).
+- [ ] **SEC-13 · MAJOR · Lu — Sceller un `memfd` (`F_SEAL_WRITE`) n'annule pas les partages modifiables déjà ouverts.** Linux refuse le scellement dans ce cas (`EBUSY`). Il faut d'abord savoir quels programmes utilisent chaque page partagée (FS-31).
 - [x] **HW-10 · MAJOR · Exécuté — La partition ExoFS d'un disque GPT n'était jamais trouvée** (d'abord notée `FS-01`, un numéro déjà pris dans [CORRECTIONS-EXOFS.md](CORRECTIONS-EXOFS.md)). La table était lue en blocs de 4096 octets au lieu de secteurs de 512.
   *Corrigé :* `partition_scan.rs`, 3 nouveaux tests.
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
@@ -138,6 +145,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* PR 6.
 - [x] **CI-04 · MINOR —** `CLAIMS.md:47` présente `cargo-deny` comme « non installé localement » alors que le job échoue.
   *Corrigé :* PR 6.
+- [ ] **CI-05 · MAJOR · Exécuté — L'audit de sécurité QEMU (`make qemu-security-audit`) ne dépasse pas son premier palier.** `S1` ne se termine jamais, après la création de `/mnt/usb` : les 23 paliers suivants ne tournent pas. Vu aussi sur `main` à `6b31d19`. Joués un par un, `VAR-01` à `VAR-07`, `VAR-12`, `VAR-14` à `VAR-16` et `VAR-21` passent.
 
 ---
 
