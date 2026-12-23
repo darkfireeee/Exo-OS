@@ -4,7 +4,8 @@
 The host plays the other side: a DNS server, two HTTPS servers (one with a certificate from an
 unknown authority), a certificate authority and a TCP port the policy does not allow. The
 policy is in `enforce` mode. Then ExoPhoenix switches kernels, and each network process is
-killed in turn: every time the network must come back, with the same rules. Keys, certificates and policy are thrown away: the root image is
+killed in turn: every time the network must come back, with the same rules. A second machine
+does the essential with an e1000 card instead of virtio-net. Keys, certificates and policy are thrown away: the root image is
 built in a copy of the tree, and the project keys are neither read nor needed.
 
 Usage (after `make iso-release`; needs qemu-system-x86 and openssl):
@@ -29,6 +30,8 @@ from guest import REPO, GuestError, Machine
 DNS, TLS, TLS_UNKNOWN, FORBIDDEN, CA_PORT = 15353, 18443, 18444, 18445, 18446
 HOST = "10.0.2.2"  # the host, seen from the guest
 PAGE = b"hello from the host"
+CPU = ("-cpu", "max")  # RDRAND: without it the kernel refuses to seed TLS
+CARD = "netdev=net0,mac=02:45:58:4f:00:01"
 POLICY = f"""mode enforce
 admission_ttl 300 3600
 resolver udp {HOST} {DNS}
@@ -190,6 +193,20 @@ def works_again(vm: Machine, host: Host, timeout: float = 60) -> str | None:
     return None
 
 
+def kill_and_check(vm: Machine, host: Host, victim: str) -> str | None:
+    """Kills a process (`ps` cuts names after 16 characters). None if the network is back."""
+    mark = len(vm.log())
+    pid = re.search(rf"^(\d+)\s+{victim}", vm.run("ps"), re.M)
+    if not pid:
+        return "not running"
+    vm.run(f"kill {pid.group(1)}")
+    time.sleep(1)
+    wrong = works_again(vm, host)
+    if b"cannot register" in vm.log()[mark:]:
+        return "a restarted server could not register its name"
+    return wrong
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--iso", type=Path, default=REPO / "exo-os.iso")
@@ -197,16 +214,16 @@ def main() -> int:
     args = ap.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    disk = work / "disk.img"
-    shutil.copyfile(build(work), disk)
+    root, disk = build(work), work / "disk.img"
+    shutil.copyfile(root, disk)
 
     host = Host(work)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         forwarded = probe.getsockname()[1]
-    # RDRAND: without it the kernel refuses to seed TLS. The card must sit behind the IOMMU.
-    extra = ("-cpu", "max", "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{forwarded}-:8443", "-device",
-             "virtio-net-pci-non-transitional,netdev=net0,mac=02:45:58:4f:00:01,iommu_platform=on")
+    # `iommu_platform`: the card must sit behind the IOMMU.
+    extra = (*CPU, "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{forwarded}-:8443", "-device",
+             f"virtio-net-pci-non-transitional,iommu_platform=on,{CARD}")
     failed = 0
 
     def check(name: str, ok: bool, detail: str) -> None:
@@ -243,21 +260,17 @@ def main() -> int:
                 out = vm.run("exo phoenix switch")
                 wrong = works_again(vm, host) if "switch completed" in out else out
                 check("ExoPhoenix switch: network and policy are back", not wrong, str(wrong))
-            # `ps` cuts names after 16 characters.
             for victim in ("network_server", "net_policy_serve", "crypto_server", "virtio_net_drive"):
-                mark = len(vm.log())
-                pid = re.search(rf"^(\d+)\s+{victim}", vm.run("ps"), re.M)
-                if not pid:
-                    check(f"{victim} killed: network and policy are back", False, "not running")
-                    continue
-                vm.run(f"kill {pid.group(1)}")
-                time.sleep(1)
-                wrong = works_again(vm, host)
-                if b"cannot register" in vm.log()[mark:]:
-                    wrong = "a restarted server could not register its name"
+                wrong = kill_and_check(vm, host, victim)
                 check(f"{victim} killed: network and policy are back", not wrong, str(wrong))
             out = vm.run("uptime")
             check("the machine still answers", bool(out), out)
+        shutil.copyfile(root, disk)
+        with Machine(args.iso, disk, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"e1000,{CARD}")) as vm:
+            wrong = works_again(vm.boot(), host)
+            check("e1000: TLS works, the policy holds", not wrong, str(wrong))
+            wrong = kill_and_check(vm, host, "e1000_driver")
+            check("e1000_driver killed: network and policy are back", not wrong, str(wrong))
     except (GuestError, OSError) as err:
         check("bench", False, str(err))
     disk.unlink(missing_ok=True)

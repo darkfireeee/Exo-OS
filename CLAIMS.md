@@ -51,7 +51,7 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | **Formal proof of the Rust binary (Coq/etc.)** | — | — | — | ❌ Not present (`0` `.v` files) | `find . -name '*.v'` |
 | **X.509 TLS 1.3 client and server in Ring 3** | — | ✅ QEMU TCG — chain and name verified, unknown authority refused, server key held by `crypto_server` | — | ❌ mTLS, production certificate issuance | `scripts/qemu/run_network_check.py`, [`docs-en/networking/tls.md`](docs-en/networking/tls.md) |
 | **Signed network policy (`net_policy_server`, `enforce` mode)** | — | ✅ QEMU TCG — a refused name is never sent to the DNS server, a refused port is never reached | — | Barrier in the drivers themselves | `scripts/qemu/run_network_check.py`, [`docs-en/networking/netpolicy.md`](docs-en/networking/netpolicy.md) |
-| **Network back after an ExoPhoenix switch or the death of any network process** | — | ✅ QEMU TCG, `virtio-net` — new connections only, open TCP sessions are lost with `network_server` | — | — | `scripts/qemu/run_network_check.py` |
+| **Network back after an ExoPhoenix switch or the death of any network process** | — | ✅ QEMU TCG, `virtio-net` and `e1000` — new connections only, open TCP sessions are lost with `network_server` | — | — | `scripts/qemu/run_network_check.py` |
 | **ExoFS across power cuts, and files larger than one kernel allocation** | — | ✅ QEMU TCG — cuts replayed from a recorded write log, contents compared on the disk image | — | — | `scripts/qemu/run_storage_check.py` |
 | **Confined network appliance (Phase 2)** | — | — | — | ❌ Deferred | Deferred until external demo & bare-metal `F10` |
 | **Signed A/B OTA updates & CVE process** | — | — | — | ❌ Not implemented | Out of scope for research platform (`SECURITY.md`) |
