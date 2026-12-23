@@ -94,11 +94,18 @@ QEMU (TCG, `-cpu max`, virtio-net behind intel-iommu, `hostfwd` to port 8443),
 December 23, 2026: `openssl s_client -tls1_3` and `curl` verify the chain and
 name against the test CA (`Peer signature type: Ed25519`, `TLS_AES_256_GCM_SHA384`)
 and receive the page with `close_notify`; `openssl s_client -tls1_2` gets a
-`protocol_version` alert. The `crypto_server` signature round trip took 3.5 to
-13 ms per handshake under TCG. Whole connections took 3.5 to 7 s from accept to
-close, in steps of about 1.77 s, and 2 of 7 connections stalled until the 30 s
-socket timeout (`EAGAIN`); this points at packet delivery in the network stack
-under QEMU, not at TLS, and is not investigated yet.
+`protocol_version` alert. After the LAPIC timer calibration fix (below), ten
+`curl` connections in a row took 40 to 56 ms each (handshake 33 to 50 ms), and the
+`crypto_server` signature round trip took 2 to 4.5 ms of that.
+
+Before that fix, connections took 3.5 to 7 s and some stalled until the 30 s socket
+timeout. The cause was not TLS: the kernel calibrated the LAPIC timer in early boot
+against the provisional TSC frequency and never recalibrated it, so with some CPU
+models under QEMU TCG (`-cpu max`, or Skylake with PKU or MPX added) the 1 ms scheduler
+tick fired about every 2 s. Every timed sleep and IPC timeout then lasted seconds,
+including network_server's 20 ms receive loop, so each incoming TCP segment waited
+for the next tick. The boot-time TSC calibration now recalibrates the LAPIC timer
+before the scheduler arms the tick.
 
 Host measurement (`cargo run --release --example measure_server 300`, local
 Ed25519 signer standing in for `crypto_server`, so the IPC cost is not included;
