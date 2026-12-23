@@ -113,6 +113,36 @@ fn rsa_keys_below_2048_bits_are_refused() {
 }
 
 #[test]
+fn ecdsa_curve_and_hash_mismatch_allowed_for_tls12() {
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
+    use sha2::Digest;
+    let mut seed = [0u8; 32];
+    rng::fill(&mut seed).unwrap();
+    let sk = p256::ecdsa::SigningKey::from_slice(&seed).unwrap();
+    let pk = sk.verifying_key().to_encoded_point(false);
+    let msg = b"ServerKeyExchange params";
+    let sig: p256::ecdsa::Signature = sk.sign_prehash(&sha2::Sha384::digest(msg)).unwrap();
+    let der = sig.to_der();
+    let algs = crate::verify::ALGORITHMS;
+    let (_, p384_sha384_family) = algs
+        .mapping
+        .iter()
+        .find(|(s, _)| *s == rustls::SignatureScheme::ECDSA_NISTP384_SHA384)
+        .unwrap();
+    // One of the algorithms mapped to the SHA-384 scheme accepts a P-256 key.
+    let ok = p384_sha384_family.iter().any(|a| {
+        a.public_key_alg_id() == rustls::pki_types::alg_id::ECDSA_P256
+            && a.verify_signature(pk.as_bytes(), msg, der.as_bytes())
+                .is_ok()
+    });
+    assert!(ok);
+    // Tampered message is refused.
+    assert!(p384_sha384_family.iter().all(|a| a
+        .verify_signature(pk.as_bytes(), b"tampered", der.as_bytes())
+        .is_err()));
+}
+
+#[test]
 fn server_keys_are_not_loaded_by_this_provider() {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(Vec::new()));
     assert!(crate::provider()

@@ -13,6 +13,8 @@ pub(crate) static ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorit
     all: &[
         ECDSA_P256_SHA256,
         ECDSA_P384_SHA384,
+        ECDSA_P256_SHA384,
+        ECDSA_P384_SHA256,
         ED25519,
         RSA_PSS_SHA256,
         RSA_PSS_SHA384,
@@ -22,8 +24,17 @@ pub(crate) static ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorit
         RSA_PKCS1_SHA512,
     ],
     mapping: &[
-        (SignatureScheme::ECDSA_NISTP384_SHA384, &[ECDSA_P384_SHA384]),
-        (SignatureScheme::ECDSA_NISTP256_SHA256, &[ECDSA_P256_SHA256]),
+        // TLS 1.2 ties the ECDSA scheme to the hash only, not the curve: a P-256 key
+        // may sign with SHA-384 (seen with OpenSSL servers). TLS 1.3 forbids the mix,
+        // and rustls checks that itself. Same mapping as the rustls ring provider.
+        (
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            &[ECDSA_P384_SHA384, ECDSA_P256_SHA384],
+        ),
+        (
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            &[ECDSA_P256_SHA256, ECDSA_P384_SHA256],
+        ),
         (SignatureScheme::ED25519, &[ED25519]),
         (SignatureScheme::RSA_PSS_SHA512, &[RSA_PSS_SHA512]),
         (SignatureScheme::RSA_PSS_SHA384, &[RSA_PSS_SHA384]),
@@ -36,6 +47,8 @@ pub(crate) static ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorit
 
 static ECDSA_P256_SHA256: &dyn SignatureVerificationAlgorithm = &EcdsaP256Sha256;
 static ECDSA_P384_SHA384: &dyn SignatureVerificationAlgorithm = &EcdsaP384Sha384;
+static ECDSA_P256_SHA384: &dyn SignatureVerificationAlgorithm = &EcdsaP256Sha384;
+static ECDSA_P384_SHA256: &dyn SignatureVerificationAlgorithm = &EcdsaP384Sha256;
 static ED25519: &dyn SignatureVerificationAlgorithm = &Ed25519;
 static RSA_PSS_SHA256: &dyn SignatureVerificationAlgorithm = &RsaPssSha256;
 static RSA_PSS_SHA384: &dyn SignatureVerificationAlgorithm = &RsaPssSha384;
@@ -93,6 +106,56 @@ impl SignatureVerificationAlgorithm for EcdsaP384Sha384 {
         key.verify(message, &sig).map_err(|_| InvalidSignature)
     }
 }
+
+/// ECDSA over `$curve` with a hash other than the curve's default.
+macro_rules! ecdsa_prehash_verify {
+    ($name:ident, $curve:ident, $key_alg:expr, $sig_alg:expr, $digest:ty) => {
+        #[derive(Debug)]
+        struct $name;
+
+        impl SignatureVerificationAlgorithm for $name {
+            fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+                $key_alg
+            }
+
+            fn signature_alg_id(&self) -> AlgorithmIdentifier {
+                $sig_alg
+            }
+
+            fn verify_signature(
+                &self,
+                public_key: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> Result<(), InvalidSignature> {
+                use sha2::Digest;
+                use signature::hazmat::PrehashVerifier;
+                let key = $curve::ecdsa::VerifyingKey::from_sec1_bytes(public_key)
+                    .map_err(|_| InvalidSignature)?;
+                let sig =
+                    $curve::ecdsa::Signature::from_der(signature).map_err(|_| InvalidSignature)?;
+                let prehash = <$digest>::digest(message);
+                key.verify_prehash(&prehash, &sig)
+                    .map_err(|_| InvalidSignature)
+            }
+        }
+    };
+}
+
+ecdsa_prehash_verify!(
+    EcdsaP256Sha384,
+    p256,
+    alg_id::ECDSA_P256,
+    alg_id::ECDSA_SHA384,
+    sha2::Sha384
+);
+ecdsa_prehash_verify!(
+    EcdsaP384Sha256,
+    p384,
+    alg_id::ECDSA_P384,
+    alg_id::ECDSA_SHA256,
+    sha2::Sha256
+);
 
 #[derive(Debug)]
 struct Ed25519;
