@@ -34,6 +34,7 @@ const SLOT_C_LBA_4K: u64 = 4_094;
 const SB_END_LBA_4K: u64 = 4_095;
 
 const TEST_CATALOG_LBA: u64 = 64;
+const TEST_CATALOG_COPY_B_LBA: u64 = 192;
 const TEST_CATALOG_BLOCKS: usize = 128;
 const TEST_CATALOG_MAGIC: u32 = 0x4558_4F49;
 const TEST_CATALOG_VERSION: u16 = 1;
@@ -225,10 +226,12 @@ fn test_corrupted_catalog_magic() {
     let payload = alloc::vec![0x41u8; BLOCK_SIZE_4K as usize];
     assert!(object_store::persist_blob_data_if_disk(id, &payload, true).expect("persist"));
 
-    // Corrupt the first byte of the catalog magic so it is non-zero and invalid.
-    let mut header_block = read_raw_block(TEST_CATALOG_LBA);
-    header_block[0] ^= 0x01;
-    write_raw_block(TEST_CATALOG_LBA, &header_block);
+    // Corrupt the first byte of the catalog magic in both copies so neither is valid.
+    for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
+        let mut header_block = read_raw_block(lba);
+        header_block[0] ^= 0x01;
+        write_raw_block(lba, &header_block);
+    }
 
     reset_ram_state();
     assert_eq!(boot_recovery_sequence(), Err(ExofsError::InvalidMagic));
@@ -245,10 +248,12 @@ fn test_corrupted_catalog_version() {
     let payload = alloc::vec![0x42u8; BLOCK_SIZE_4K as usize];
     assert!(object_store::persist_blob_data_if_disk(id, &payload, true).expect("persist"));
 
-    // Change the on-disk catalog version (bytes 4..6) to an unsupported value.
-    let mut header_block = read_raw_block(TEST_CATALOG_LBA);
-    header_block[4..6].copy_from_slice(&99u16.to_le_bytes());
-    write_raw_block(TEST_CATALOG_LBA, &header_block);
+    // Change the on-disk catalog version (bytes 4..6) to an unsupported value in both copies.
+    for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
+        let mut header_block = read_raw_block(lba);
+        header_block[4..6].copy_from_slice(&99u16.to_le_bytes());
+        write_raw_block(lba, &header_block);
+    }
 
     reset_ram_state();
     assert_eq!(
@@ -268,10 +273,12 @@ fn test_truncated_catalog_structure() {
     let payload = alloc::vec![0x43u8; BLOCK_SIZE_4K as usize];
     assert!(object_store::persist_blob_data_if_disk(id, &payload, true).expect("persist"));
 
-    // Forge mapping_count (bytes 16..20) so needed > 128 blocks.
-    let mut header_block = read_raw_block(TEST_CATALOG_LBA);
-    header_block[16..20].copy_from_slice(&100_000u32.to_le_bytes());
-    write_raw_block(TEST_CATALOG_LBA, &header_block);
+    // Forge mapping_count (bytes 16..20) in both copies so needed > 128 blocks.
+    for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
+        let mut header_block = read_raw_block(lba);
+        header_block[16..20].copy_from_slice(&100_000u32.to_le_bytes());
+        write_raw_block(lba, &header_block);
+    }
 
     reset_ram_state();
     assert_eq!(
@@ -339,9 +346,11 @@ fn test_lookup_after_failed_catalog() {
     let payload = alloc::vec![0x44u8; BLOCK_SIZE_4K as usize];
     assert!(object_store::persist_blob_data_if_disk(id, &payload, true).expect("persist"));
 
-    let mut header_block = read_raw_block(TEST_CATALOG_LBA);
-    header_block[0] ^= 0x01;
-    write_raw_block(TEST_CATALOG_LBA, &header_block);
+    for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
+        let mut header_block = read_raw_block(lba);
+        header_block[0] ^= 0x01;
+        write_raw_block(lba, &header_block);
+    }
 
     reset_ram_state();
     assert_eq!(boot_recovery_sequence(), Err(ExofsError::InvalidMagic));
@@ -487,9 +496,9 @@ fn test_d2_rewrite_crash_safe() {
     let initial_disk = dev.snapshot_storage();
     let new_data = alloc::vec![0x5Eu8; bs];
 
-    // Verify exact disk operation order with sync = false (PLAN §9.D.3):
-    // data -> flush -> catalog (Phase A) -> flush -> zeros (Phase B) -> flush
-    // -> catalog (Phase C) -> flush.
+    // Verify exact disk operation order with sync = false on a legacy v1 disk:
+    // data -> flush -> Copy B (Phase A + conversion) -> flush -> Copy A -> flush
+    // -> zeros (Phase B) -> flush -> flush (post-snapshot C) -> Copy B (Phase C) -> flush.
     simulate_reboot();
     dev.clear_op_log();
     assert!(
@@ -506,12 +515,15 @@ fn test_d2_rewrite_crash_safe() {
         alloc::vec![
             DiskOp::Write(relocated.base_lba),
             DiskOp::Flush,
+            DiskOp::Write(TEST_CATALOG_COPY_B_LBA),
+            DiskOp::Flush,
             DiskOp::Write(TEST_CATALOG_LBA),
             DiskOp::Flush,
             DiskOp::Write(SLOT_C_LBA_4K),
             DiskOp::Write(SB_END_LBA_4K),
             DiskOp::Flush,
-            DiskOp::Write(TEST_CATALOG_LBA),
+            DiskOp::Flush,
+            DiskOp::Write(TEST_CATALOG_COPY_B_LBA),
             DiskOp::Flush,
         ],
         "unexpected disk op order during reserved-zone relocation with sync=false"
@@ -522,8 +534,8 @@ fn test_d2_rewrite_crash_safe() {
     );
 
     let total_ops = ops.len();
-    let phase_c_write_idx = 7usize;
-    let phase_c_flush_idx = 8usize;
+    let phase_c_write_idx = 10usize;
+    let phase_c_flush_idx = 11usize;
 
     // Replay with a simulated power loss after every single write/flush.
     for n in 0..=total_ops {
@@ -939,7 +951,7 @@ fn test_d0_witness_normal_rewrite() {
     // Cut power right before the catalog write when growing/relocating the file.
     dev.inject_failure(
         TEST_CATALOG_LBA,
-        TEST_CATALOG_BLOCKS as u64,
+        (TEST_CATALOG_BLOCKS * 2) as u64,
         FailMode::FailWrite,
     );
     let new_data = alloc::vec![0x7Bu8; 2 * bs];
@@ -972,10 +984,12 @@ fn test_ensure_no_writes_after_failed_mount() {
     let payload = alloc::vec![0x88u8; bs];
     assert!(object_store::persist_blob_data_if_disk(id, &payload, true).expect("persist"));
 
-    // Corrupt catalog magic and attempt boot.
-    let mut header_block = read_raw_block(TEST_CATALOG_LBA);
-    header_block[0] ^= 0x01;
-    write_raw_block(TEST_CATALOG_LBA, &header_block);
+    // Corrupt catalog magic in both copies and attempt boot.
+    for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
+        let mut header_block = read_raw_block(lba);
+        header_block[0] ^= 0x01;
+        write_raw_block(lba, &header_block);
+    }
 
     reset_ram_state();
     assert_eq!(boot_recovery_sequence(), Err(ExofsError::InvalidMagic));

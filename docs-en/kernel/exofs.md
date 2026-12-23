@@ -20,7 +20,7 @@ It contains three top-level modules:
 | Epoch counter restored at boot from the three slots and the superblock | **In use** |
 | Refusal to mount when the catalog is unreadable | **In use** |
 | Crash-safe zero-fill of the reserved end-of-disk zones | **In use** |
-| Catalog update protected against power loss | **Missing** — rewritten in place, no checksum |
+| Catalog update protected against power loss | **In use** — two alternating copies (v2), BLAKE3 checksum, monotonic generation counter |
 | Checksums on file contents | **Missing** on the disk path |
 | Encryption at rest | **Not reachable** — nothing calls `unlock_encrypted_volume` |
 | Snapshots and object relations | **RAM only** — never written to disk |
@@ -71,7 +71,8 @@ The rest of `storage/` (`blob_writer.rs`, `blob_reader.rs`, `object_*`, `extent_
 | `#I`, `#i` | No ramdisk either: ATA PIO attempted, then registered |
 | `#g` | GPT `ExoFS ROOT` partition resolved, if there is one |
 | `#2` | Flush barrier registered |
-| `#C` | **Mount refused**: catalog unreadable, or an interrupted zero-fill could not be resumed |
+| `#R` | **Degraded catalog recovery**: one v2 catalog copy was damaged, mounted from the other valid v2 copy (not emitted on interrupted v1/virgin conversion) |
+| `#C` | **Mount refused**: catalog unreadable (no valid copy, read error on either copy, unknown version with `"EXOI"` magic, or entry overlapping a catalog zone), or an interrupted zero-fill could not be resumed |
 | `#3` | Boot recovery finished |
 | `#4` | POSIX bridge ready |
 | `#5`, `#6` | `exofs-gc` thread step, then `exofs-writeback` thread step |
@@ -84,7 +85,7 @@ Device rules:
 
 ### Boot recovery (`recovery/boot_recovery.rs`)
 
-1. **Load the catalog.** A blank catalog (magic `0`) is a new volume. Any other magic, an unknown version, or impossible counts fail the mount, and later catalog writes return `InvalidState`.
+1. **Load the catalog.** Both catalog copies (A and B) are read. If both are valid v2 copies, the higher generation wins; if one v2 copy is damaged and the other is valid, the valid copy is mounted (emitting `#R` unless Copy A is v1 or all-zero from an interrupted conversion). A legacy v1 catalog in Copy A is accepted when no v2 copy is valid and converted on the first catalog write. Two all-zero copies (or all-zero Copy A with an incomplete Copy B from an interrupted first write) mount as a virgin volume. Any read I/O error, unknown version with `"EXOI"` magic in either copy, damaged Copy A with all-zero Copy B, both copies damaged, or any mapping/free-extent overlapping a catalog zone refuses the mount with zero writes, and later catalog writes return `InvalidState`.
 2. **Resume interrupted zero-fills** recorded in the catalog (see [Reserved zones](#reserved-zones-at-the-end-of-the-disk)).
 3. **Restore the epoch counter:** the highest value among the valid slots and the superblock's `epoch_current`.
 4. **Free stale epoch blobs** in RAM. Nothing is freed if a slot could not be read.
@@ -103,26 +104,27 @@ Recovery restores a **counter**. It does not replay a journal, and it does not r
 | `4 KiB` | Epoch slot A | `4 KiB` reserved, `104 B` used |
 | `8 KiB` | Epoch slot B | same |
 | `12 KiB` | Superblock mirror | `4 KiB` reserved, `512 B` used |
-| LBA `64` (`256 KiB`) | **Object catalog** | up to `128` blocks (`512 KiB`) |
+| LBA `64` (`256 KiB`) | **Object catalog Copy A** | `128` blocks (`512 KiB`) on normal volumes; `64` blocks (`64..128`) on small volumes (`heap_end_lba <= 769`) |
+| LBA `192` (`768 KiB`) | **Object catalog Copy B** | `128` blocks (`192..320`) on normal volumes; `64` blocks (`128..192`) on small volumes (`heap_end_lba <= 769`) |
 | LBA `2048` (`8 MiB`) | First data block on ordinary disks | up to slot C |
 | `disk_size - 8 KiB` | Epoch slot C (end of the data area) | `4 KiB` reserved, `104 B` used |
 | `disk_size - 4 KiB` | Final superblock mirror | `4 KiB` reserved, `512 B` used |
 
-LBAs are in device blocks; offsets in parentheses assume 4 KiB blocks. When the disk is too small for data to start at LBA `2048`, the store falls back to LBA `769`, then `192`, then `1`. `HEAP_START_OFFSET` (`1 MiB`) is the start of the heap in `layout.rs`; the disk store uses the LBAs above.
+LBAs are in device blocks; offsets in parentheses assume 4 KiB blocks. When the disk is too small for data to start at LBA `2048`, the store falls back to LBA `769`, then `192` (small volume). Volumes with `heap_end_lba <= 192` (below `MIN_DISK_SIZE`) have no room for Copy B and return `NoSpace` on catalog writes. `HEAP_START_OFFSET` (`1 MiB`) is the start of the heap in `layout.rs`; the disk store uses the LBAs above.
 
 ### Object catalog (`syscall/object_store.rs`)
 
-The catalog maps each blob to its place on disk. Losing it means losing access to every file.
+The catalog maps each blob to its place on disk. It uses format **version 2** in two alternating copies (A and B) protected by a BLAKE3 checksum and a monotonic `u64` generation counter.
 
 | Part | Size | Content |
 |---|---|---|
-| Header | `32 B` | magic `0x4558_4F49` (`"EXOI"`), version `1`, next free LBA, entry count, free-extent count |
+| Header (v2) | `72 B` | magic `0x4558_4F49` (`"EXOI"`), version `2`, reserved (`2 B`), `u64` generation (`>= 1`), `u32` entry count, `u32` free-extent count, `u64` next free LBA, `u64` payload length (header included), `32 B` BLAKE3 checksum over `[0..40) \|\| [72..payload_length)` |
 | Entry | `64 B` | `BlobId` (32), first LBA (8), allocated blocks (8), size in bytes (8), block size (4), padding (4) |
 | Free extent | `16 B` | first LBA (8), block count (8) |
 
 - Each file occupies **one contiguous extent**.
-- With 4 KiB blocks, the catalog holds at most **8,191 entries**, shared by files, directories, the namespace, and epoch blobs. Free extents use the same space. A full catalog returns `NoSpace`.
-- The catalog has **no checksum**, and it is rewritten in place.
+- With 4 KiB blocks, one copy holds at most **8,190 entries** on normal volumes (`128` blocks) or **4,094 entries** on small volumes (`64` blocks), shared by files, directories, the namespace, free extents, and epoch blobs. A full catalog returns `NoSpace`.
+- **Legacy v1 compatibility:** existing version 1 disks (header `32 B`, single copy in A) still mount and are converted on the first catalog write (Copy B + flush, then Copy A + flush). Once converted, older kernels that only understand v1 will reject the disk. `tools/exofs_mkroot` writes v2 into both copies (generation 1 in B, generation 2 in A).
 
 ### Epoch slot (`epoch/epoch_record.rs`)
 
@@ -147,18 +149,18 @@ The whole file is loaded from disk into `BLOB_CACHE`, then reads are served from
 ### Writing
 
 - **POSIX writes** (`syscall/fs_bridge/`) change the cached copy and mark it dirty. The `exofs-writeback` thread commits every 5 seconds; `fsync`, `sync`, and a clean shutdown commit at once.
-- **Native `SYS_EXOFS_OBJECT_WRITE`** also writes the file to disk immediately, without a flush.
-- **Creating, renaming, or deleting an entry** rewrites the whole namespace blob (all inodes and names) and the catalog.
+- **Native `SYS_EXOFS_OBJECT_WRITE`** also writes the file to disk immediately, without a final flush (`sync = false`), while still flushing data before writing the inactive catalog copy.
+- **Creating, renaming, or deleting an entry** rewrites the whole namespace blob (all inodes and names) and persists the catalog.
 - In every case the **entire file** is rewritten, even for a one-byte change.
-- If the file still fits in its allocated blocks, it is rewritten **in place**. Otherwise it moves to a new extent and the old one becomes free. The old blocks can be reused **at once**, before the new catalog is on disk.
+- If the file still fits in its allocated blocks, it is rewritten **in place** (and active in-place writes prevent concurrent moves or deletes from reusing those blocks until the write finishes). Otherwise, new blocks are allocated without publishing, written to disk, and published only after the write completes; the catalog update flushes data before writing the inactive copy, and the old blocks enter `deferred_free` and are not reused until a catalog without them is durably flushed.
 
 ### Epoch commit (`syscall/epoch_commit.rs`)
 
 1. Collect the dirty blobs, up to `1024`; the rest wait for the next commit.
-2. Write their contents, then the catalog.
+2. Write their contents (allocating and publishing only after each file's blocks are written), then flush and write the inactive catalog copy.
 3. Write the epoch journal blob, then the epoch root blob, each followed by a flush.
 4. Run the two flush barriers, write the `EpochRecord` to the next slot, and flush again.
-5. Update `epoch_current` in the superblock and free the blobs of the epoch that was overwritten.
+5. Update `epoch_current` in the superblock and mark the blobs of the overwritten epoch for deferred release.
 
 `fdatasync` stops after the file's data and catalog. A commit fails with `NvmeFlushFailed` if a disk is present but no flush function was registered.
 
@@ -184,12 +186,12 @@ After a power cut, the next mount finds the markers, checks all of them, and fin
 | Cut while zeroing reserved zones | Safe: resumed at the next mount |
 | Cut after `fsync` returned | The file, the catalog, and the epoch were flushed |
 | Cut less than about 5 seconds after a write without `fsync` | The write may be lost |
-| Cut while a file is rewritten in place | **The file may mix old and new blocks**, undetected |
-| Cut while the catalog is written | **The catalog may mix old and new entries, and the mount accepts it silently.** Files unrelated to the operation can disappear. Even a one-block catalog is affected if the cut falls inside the block. Only a wrong magic or version, or impossible counts, are refused |
-| Cut during a commit that moves or deletes files | **A file may point to data that was not written yet, or to blocks already reused by another file** |
-| Disk returns wrong data | **Not detected** for file contents or the catalog |
+| Cut while a file is rewritten in place | **Known limit (B6):** the file may mix old and new blocks, undetected |
+| Cut while the catalog is written | **Safe:** alternating v2 copies with BLAKE3 checksum and monotonic generation guarantee that boot recovers either the complete old or complete new catalog (verified on simulated disk for in-order, 512 B mid-block, and reordered-cache cuts) |
+| Cut during a commit that creates, moves, or deletes files | **Safe:** new data is written and flushed before the catalog points to it, and freed blocks are held in `deferred_free` until a catalog without them is durable (verified on simulated disk under all three cut models) |
+| Disk returns wrong data | Detected for superblocks, epoch slots, and the v2 catalog (BLAKE3); **not detected** for file contents |
 
-The catalog and block-reuse cases were reproduced on `1b92427e` with a simulated disk: every mixed catalog tested was accepted at boot. The `exofs-mkroot` system image is already exposed, since its catalog spans two blocks.
+The catalog double-copy, data-before-catalog, deferred-free, and concurrent-write properties are verified on a simulated disk in `tests/test_catalog_v2_crash.rs` across in-order, 512 B mid-block, and reordered-cache models. In-place file rewrites (B6) and silent corruption of file payloads remain known limits.
 
 The TLA+ model listed in [`CLAIMS.md`](../../CLAIMS.md) proves properties of a model of the epoch protocol. It does not cover the catalog or in-place rewrites.
 
@@ -243,8 +245,8 @@ The mechanism is written: an Argon2id passphrase key unwraps a random volume key
 
 - **Hardware isolation:** device and ISA-specific code stays in `fs/exofs_hal/`; `fs/exofs/` goes through `platform::ExofsPlatform`.
 - **Lock ordering between layers:** Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5).
-- **Lock ordering in the disk store:** `OBJECT_LIFECYCLE_LOCK` → `PERSIST_LOCK` → `OBJECT_STORE.inner`. Never persist the catalog while holding `OBJECT_STORE.inner`; `PERSIST_LOCK` is not reentrant.
+- **Lock ordering in the disk store:** `OBJECT_LIFECYCLE_LOCK` → `PERSIST_LOCK` (`SpinLock<CatalogState>`) → `OBJECT_STORE.inner`. Never persist the catalog while holding `OBJECT_STORE.inner`; `PERSIST_LOCK` is not reentrant, and no disk I/O is performed while holding `OBJECT_STORE.inner`.
 - **`BLOB_CACHE.insert()` leaves the entry clean.** Call `mark_dirty()` afterwards, or the data never reaches the disk.
 - **Format changes** must be made in `syscall/object_store.rs` and `tools/exofs_mkroot/src/main.rs` together.
 
-Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite. Power-loss and mount-refusal cases live in `tests/test_catalog_safety.rs`, `test_heap_bound.rs`, `test_epoch_restore.rs`, and `test_mount_size.rs`.
+Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite. Power-loss and mount-refusal cases live in `tests/test_catalog_safety.rs`, `tests/test_catalog_v2_crash.rs`, `test_heap_bound.rs`, `test_epoch_restore.rs`, and `test_mount_size.rs`.
