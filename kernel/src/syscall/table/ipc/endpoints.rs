@@ -58,6 +58,23 @@ mod ipc_service_endpoint_class_tests {
     use super::*;
     use crate::security::ServiceClass;
 
+    /// `net_policy_server` could not register its second endpoint after a restart.
+    #[test]
+    fn restarted_server_gets_its_name_back() {
+        // SAFETY: only sets the "ready" flag.
+        unsafe { crate::ipc::endpoint::registry::init_endpoint_registry() };
+        let of = |pid: u64| EndpointId::new((pid << 32) | 0x77).expect("endpoint");
+        let name = b"restart_test";
+        crate::ipc::endpoint::register_endpoint(name, of(30_001)).expect("first start");
+        // No process has this PID any more.
+        release_name_of_dead_owner(name, of(30_002));
+        assert_eq!(crate::ipc::endpoint::lookup_endpoint(name), None);
+        crate::ipc::endpoint::register_endpoint(name, of(30_002)).expect("second start");
+        // The same endpoint is left alone.
+        release_name_of_dead_owner(name, of(30_002));
+        assert_eq!(crate::ipc::endpoint::lookup_endpoint(name), Some(of(30_002)));
+    }
+
     #[test]
     fn network_driver_service_endpoints_register_driver_class() {
         for name in [
@@ -416,6 +433,8 @@ pub fn sys_exo_ipc_create(
         | ReserveEndpointOwnerOutcome::AlreadyOwned => {}
     }
 
+    release_name_of_dead_owner(name, ep);
+
     let newly_owned = reserve_outcome != ReserveEndpointOwnerOutcome::AlreadyOwned;
     if crate::ipc::channel::raw::mailbox_open(ep) {
         if let Err(err) = crate::ipc::endpoint::register_endpoint(name, ep) {
@@ -437,6 +456,20 @@ pub fn sys_exo_ipc_create(
             let _ = release_ipc_endpoint_owner(endpoint, caller_pid);
         }
         ENOMEM
+    }
+}
+
+/// Frees `name` if the process that registered it is dead. An endpoint number may contain the
+/// PID of its owner: a restarted server then comes with another number, and its own name was
+/// refused to it.
+fn release_name_of_dead_owner(name: &[u8], new_ep: EndpointId) {
+    let Some(old_ep) = crate::ipc::endpoint::lookup_endpoint(name) else {
+        return;
+    };
+    let dead = ipc_endpoint_owner_pid(old_ep.get()).is_some_and(|pid| !crate::process::is_alive(pid));
+    if old_ep != new_ep && dead {
+        crate::ipc::channel::raw::mailbox_close(old_ep);
+        crate::ipc::endpoint::unregister_endpoint_by_id(old_ep);
     }
 }
 
