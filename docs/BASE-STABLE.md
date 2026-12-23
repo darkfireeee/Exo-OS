@@ -1,0 +1,61 @@
+# Base stable : le point de départ commun
+
+Plusieurs sessions (humains et IA) travaillent sur Exo-OS en même temps. Ce document décrit la base commune :
+ce qu'elle garantit, comment le vérifier, et ce qui reste ouvert. Si un module change une garantie, il change
+aussi cette page.
+
+## Vérifier la base
+
+```bash
+python3 scripts/verify_base.py --only audits,host
+```
+
+```bash
+python3 scripts/verify_base.py
+```
+
+La première commande prend environ 8 minutes (sans QEMU), la seconde environ 40 minutes sur 4 cœurs. Le résultat
+est dans `target/verify/REPORT.md`, avec un journal par contrôle. `--list` donne les noms, `--only network` en
+rejoue un seul.
+
+| Groupe | Contenu |
+|---|---|
+| `audits` | Invariants, numéros d'appels système, routes IPC, dépendances, chiffres cités par la documentation |
+| `host` | 18 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
+| `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
+| `qemu` | Le système en marche : voir ci-dessous |
+
+## Ce que la base garantit
+
+Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vraie machine.**
+
+| Domaine | Garantie | Contrôle |
+|---|---|---|
+| ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés | `storage` |
+| ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
+| Réseau | Politique signée appliquée, TLS 1.3 client et serveur | `network` |
+| Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
+| Sécurité | 26 paliers d'attaque, dont `mprotect`, quarantaine et droits IPC | `security-audit` |
+| Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` | `verified-boot` |
+| POSIX | Bibliothèque standard Rust, musl, fichiers, Wayland | `compliance` |
+
+## Règles de travail
+
+1. Partir de `main` à jour, une branche par sujet, et fusionner `main` dans sa branche avant de proposer.
+2. Un défaut se corrige avec un contrôle qui échoue avant et passe après.
+3. Un contrôle qui touche deux domaines va dans un banc QEMU (`scripts/qemu/`), pas seulement dans un test unitaire :
+   les défauts trouvés en réunissant les branches étaient tous **entre** deux modules.
+4. Dans un test de stockage, jamais de fichier de zéros : ExoFS ne garde pas les pages vides.
+5. Les défauts vont dans [CORRECTIONS-REGISTRE.md](CORRECTIONS-REGISTRE.md), ceux d'ExoFS dans
+   [CORRECTIONS-EXOFS.md](CORRECTIONS-EXOFS.md). Un numéro ne sert qu'une fois.
+
+## Ce qui reste ouvert
+
+| Numéro | Sujet |
+|---|---|
+| SEC-05, HW-09 | Racine ExoFS non signée ; introuvable sur NVMe ou SATA par `exo-boot` |
+| SEC-13, FS-31 | Partages `memfd` déjà ouverts après un scellement ; mémoire des `mmap` partagés jamais rendue |
+| FS-20 à FS-25 | Réparation, chiffrement, sommes de contrôle du contenu, droits et dates persistants, instantanés, compression |
+| HW-08 | Protection matérielle du flot de contrôle (CET) coupée |
+| PHX-05, PHX-07 à PHX-09 | Kernel B ne tourne pas ; test F1 peu probant ; reconstruction par la forge ; limites de la mise à mort |
+| Réseau | IPv4 seulement, pas de mTLS, clés publiques de test à remplacer, pas de barrière dans les pilotes |

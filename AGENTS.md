@@ -60,6 +60,9 @@ worktree faite par un agent qui n'en a pas le droit, et le signale.
   `wsl -e bash -lc "cd <chemin WSL du worktree> && <commande>"`. Le chemin WSL d'un
   dossier `C:\Users\...` est `/mnt/c/Users/...`.
 - **Itérer vite** avec `cargo check -p <crate>` ; le kernel seul prend 3 à 4 minutes.
+- **Base commune :** [docs/BASE-STABLE.md](docs/BASE-STABLE.md) dit ce qui est garanti et ce qui reste ouvert.
+  Avant chaque push : `python3 scripts/verify_base.py --only audits,host`. Avant de proposer une fusion : la même
+  commande sans option (tout, QEMU compris).
 - **Suites :** `make test` (invariants et tests unitaires du kernel), `make test-exofs`
   (ExoFS), `make test-drivers`, `make test-loader`, `make test-userspace`.
 - **Audits :** `python3 tools/audit_constants.py`, `tools/check_*.py`,
