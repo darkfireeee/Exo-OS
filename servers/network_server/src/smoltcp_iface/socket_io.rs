@@ -1,10 +1,10 @@
 use super::loopback_dev::LoopbackIpDevice;
 use super::phy_dev::ExoSmoltcpDevice;
 use super::storage::{
-    endpoint_to_v4, ip_addr, ip_address_to_v4, ip_listen_addr, ipv4_from_u32, socket_set,
+    endpoint_to_v4, ip_addr, ip_address_to_v4, ip_listen_addr, ipv4_from_u32, socket_set_for,
     UDP_BUFFER_SIZE,
 };
-use super::{is_loopback_ipv4, SmoltcpIface, TcpConnectStatus};
+use super::{is_loopback_ipv4, SmoltcpIface, SocketDomain, TcpConnectStatus};
 use crate::buf_pool::NetBufPool;
 use crate::socket_table::{SocketKind, SocketSnapshot, SocketState};
 use crate::virtio_device::ExoNetDevice;
@@ -26,16 +26,24 @@ impl SmoltcpIface {
         let Some(slot) = self.socket_slot_by_exo_handle(snapshot.handle) else {
             return Err(syscall::EBADF);
         };
-        let Some(handle) = self.socket_handles[slot] else {
-            return Err(syscall::EBADF);
-        };
         if snapshot.remote_addr == 0
             || (snapshot.remote_port == 0 && snapshot.kind != SocketKind::Raw)
         {
             return Err(syscall::ENOTCONN);
         }
+        if matches!(snapshot.kind, SocketKind::Udp | SocketKind::Raw) && snapshot.local_addr == 0 {
+            let target = if is_loopback_ipv4(snapshot.remote_addr) {
+                SocketDomain::Loopback
+            } else {
+                SocketDomain::External
+            };
+            self.migrate_socket_domain(slot, target);
+        }
+        let Some(handle) = self.socket_handles[slot] else {
+            return Err(syscall::EBADF);
+        };
 
-        let mut sockets = socket_set();
+        let mut sockets = socket_set_for(self.socket_domains[slot]);
         match snapshot.kind {
             SocketKind::Udp => {
                 if data.len() > UDP_BUFFER_SIZE {
@@ -109,7 +117,7 @@ impl SmoltcpIface {
             return Err(syscall::EBADF);
         };
 
-        let mut sockets = socket_set();
+        let mut sockets = socket_set_for(self.socket_domains[slot]);
         match snapshot.kind {
             SocketKind::Udp => {
                 let socket = sockets.get_mut::<udp::Socket>(handle);
@@ -199,7 +207,7 @@ impl SmoltcpIface {
         let Some(handle) = self.socket_handles[slot] else {
             return TcpConnectStatus::Failed;
         };
-        let sockets = socket_set();
+        let sockets = socket_set_for(self.socket_domains[slot]);
         let socket = sockets.get::<tcp::Socket>(handle);
         match socket.state() {
             tcp::State::Established | tcp::State::CloseWait => TcpConnectStatus::Established,

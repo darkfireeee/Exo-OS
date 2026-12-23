@@ -48,6 +48,7 @@ pub enum Error {
 pub struct Virtqueue {
     pub phys_base: u64,
     pub virt_base: *mut u8,
+    pub total_bytes: usize,
     pub queue_size: u16,
     pub desc: *mut VirtqDesc,
     pub avail: *mut VirtqAvail,
@@ -62,6 +63,7 @@ impl Virtqueue {
         Self {
             phys_base: 0,
             virt_base: core::ptr::null_mut(),
+            total_bytes: 0,
             queue_size: 0,
             desc: core::ptr::null_mut(),
             avail: core::ptr::null_mut(),
@@ -80,6 +82,7 @@ impl Virtqueue {
         let used_offset = used_offset(queue_size);
         let bytes = align_up(used_offset + core::mem::size_of::<VirtqUsed>(), PAGE_SIZE);
         let mut virt = 0u64;
+        // SAFETY: `SYS_DMA_ALLOC` with valid stack out-pointer `virt`.
         let iova = unsafe {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
@@ -94,17 +97,49 @@ impl Virtqueue {
             return Err(Error::Dma);
         }
         let base = virt as *mut u8;
-        unsafe {
-            core::ptr::write_bytes(base, 0, bytes);
-        }
         let desc = base as *mut VirtqDesc;
+        // SAFETY: `avail_offset` and `used_offset` are within `bytes` of the DMA allocation.
         let avail = unsafe { base.add(avail_offset) } as *mut VirtqAvail;
+        // SAFETY: `used_offset` + size_of::<VirtqUsed>() <= bytes.
         let used = unsafe { base.add(used_offset) } as *mut VirtqUsed;
+        let mut queue = Self {
+            phys_base: iova as u64,
+            virt_base: base,
+            total_bytes: bytes,
+            queue_size,
+            desc,
+            avail,
+            used,
+            free_head: 0,
+            free_count: queue_size,
+            last_used_idx: 0,
+        };
+        // SAFETY: freshly allocated DMA ring not yet exposed to hardware.
+        unsafe {
+            queue.reset_rings();
+        }
+        Ok(queue)
+    }
+
+    /// Zeros descriptor/avail/used rings and rebuilds the free list.
+    ///
+    /// # Safety
+    /// Caller must reset/quiesce the VirtIO device first so hardware is not actively
+    /// reading or writing this virtqueue's DMA memory.
+    pub unsafe fn reset_rings(&mut self) {
+        if self.virt_base.is_null() || self.queue_size == 0 || self.total_bytes == 0 {
+            return;
+        }
+        // SAFETY: caller guarantees device DMA is quiesced and `virt_base` covers `total_bytes`.
+        unsafe {
+            core::ptr::write_bytes(self.virt_base, 0, self.total_bytes);
+        }
         let mut idx = 0u16;
-        while idx < queue_size {
+        while idx < self.queue_size {
+            // SAFETY: `idx < self.queue_size`; initializes free descriptor chain.
             unsafe {
                 core::ptr::write_volatile(
-                    desc.add(idx as usize),
+                    self.desc.add(idx as usize),
                     VirtqDesc {
                         next: idx + 1,
                         ..VirtqDesc::default()
@@ -113,17 +148,10 @@ impl Virtqueue {
             }
             idx += 1;
         }
-        Ok(Self {
-            phys_base: iova as u64,
-            virt_base: base,
-            queue_size,
-            desc,
-            avail,
-            used,
-            free_head: 0,
-            free_count: queue_size,
-            last_used_idx: 0,
-        })
+        self.free_head = 0;
+        self.free_count = self.queue_size;
+        self.last_used_idx = 0;
+        fence(Ordering::Release);
     }
 
     pub unsafe fn add_chain(&mut self, bufs: &[(u64, u32, u16)]) -> Result<u16, Error> {

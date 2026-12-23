@@ -151,8 +151,14 @@ fn resolve_remote_phys(
 }
 
 pub(super) fn ensure_net_data_window() -> Option<NetDataWindowInfo> {
-    if let Some(info) = *NET_DATA_WINDOW_CACHE.lock() {
-        return Some(info);
+    let cached = *NET_DATA_WINDOW_CACHE.lock();
+    if let Some(info) = cached {
+        if pin_process_as(info.pid).is_some() {
+            return Some(info);
+        }
+        // Cached `network_server` PID exited (e.g., ExoPhoenix COLD_RESPAWN): drop stale
+        // window cache so the handshake immediately rebinds to the respawned server PID.
+        *NET_DATA_WINDOW_CACHE.lock() = None;
     }
     let msg = make_msg_for(current_pid(), NET_OP_HANDSHAKE, 0, 0, 0, 0, 0);
     let reply = call_network(&msg).ok()?;
