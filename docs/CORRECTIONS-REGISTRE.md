@@ -28,10 +28,11 @@ Fautes injectées **depuis l'hôte** par le stub GDB de QEMU, dans l'image `make
 | `heal-cold` | Corruption **avant** la 1re bascule | **Non réparé**, `RESULT=PASS` | **`.text` réparé** (`HEALED=1`) |
 | `text` | Fonction noyau corrompue, puis exécutée | Système mort | **Une seule tâche tuée, `.text` réparé**, la fonction remarche ensuite |
 | `mirror` | Comme `text`, mais la copie de référence est corrompue aussi | Non testé | Arrêt franc, raison affichée (voulu) |
-| `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Inchangé** (PHX-04) |
+| `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Tâche tuée au bout de 10 s, shell vivant** (2 cœurs ou plus) |
+| `deadlock-lock` | Même blocage, avec un verrou noyau tenu | Non testé | Arrêt franc, raison affichée (voulu) |
 
-**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, bascule commandée, réparation du code noyau corrompu, après une faute ou pendant une bascule commandée.
-**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, blocage du noyau, détection immédiate d'une corruption qui ne provoque aucune faute.
+**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, sortie d'un blocage avec interruptions coupées (2 cœurs ou plus), bascule commandée, réparation du code noyau corrompu, après une faute ou pendant une bascule commandée.
+**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, boucle du noyau avec interruptions actives, détection immédiate d'une corruption qui ne provoque aucune faute.
 
 Rejouer un cas :
 
@@ -43,7 +44,7 @@ make iso-release
 python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --smp 4 --out target/qemu/injection
 ```
 
-Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/), [miroir scellé](avancement/phoenix_mirror_seal_2026-12-22/), [réparation](avancement/phoenix_repair_2026-12-23/).
+Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après](avancement/phoenix_task_kill_2026-12-22/), [miroir scellé](avancement/phoenix_mirror_seal_2026-12-22/), [réparation](avancement/phoenix_repair_2026-12-23/), [blocages](avancement/phoenix_stall_2026-12-23/).
 
 **Limites du test :** QEMU en émulation (TCG), pas de KVM ni de matériel réel. Noyau non signé, faute de clé dans l'environnement de test. Les durées en TCG ne sont pas comparables aux mesures KVM. Le coût du comptage des verrous sur les performances n'est pas mesuré.
 
@@ -62,9 +63,10 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **PHX-10 · CRITICAL · Exécuté (test unitaire) — Une référence abîmée était recopiée sur du code sain.**
   Dans l'image livrée, `heal_kernel_a_from_mirror()` réparait à partir du miroir même si son empreinte était mauvaise. La bascule échouait ensuite, mais le code sain était déjà écrasé.
   *Corrigé :* l'empreinte de la référence est vérifiée avant toute écriture (`heal_section()`).
-- [ ] **PHX-04 · MAJOR · Exécuté — Un blocage avec interruptions coupées n'est jamais détecté.**
-  Le chien de garde dépend de l'interruption timer, masquable (`irq.rs:65`). À expiration, il écrit seulement `HANDOFF_FREEZE_REQ` (`exonmi.rs:470`) et boucle ; aucun composant actif ne prend le relais (PHX-05).
-  *Correction :* source NMI indépendante (compteur PMU en NMI, ou IPI NMI envoyée par un autre cœur).
+- [x] **PHX-04 · MAJOR · Exécuté — Un blocage avec interruptions coupées n'était jamais détecté.**
+  *Corrigé :* le cœur 1 surveille le battement du cœur 0 (`stall_watch.rs`). Après 10 s sans progrès, il lui envoie une NMI, et la tâche bloquée suit la même politique qu'une faute : tuée, ou arrêt franc si elle tient un verrou.
+  *Marge :* sous TCG, le plus long silence mesuré du battement est de 63 ms pour des lectures et copies de 2 Mo, et de 214 ms pour une bascule.
+  *Limites :* rien n'est surveillé sur une machine à un seul cœur (le démarrage le signale). Une boucle du noyau avec les interruptions actives n'est pas détectée. Sur un processeur avec la pile fantôme CET active en Ring 0, le retour modifié de la NMI devrait lever `#CP`, donc un arrêt franc au lieu d'une reprise (lu, non testé).
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
   *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
@@ -147,6 +149,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [x] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.
   *Correction :* décider entre F10 sans réseau et une carte PCIe documentée (par exemple i210 ou 82574L, à valider).
   *Corrigé :* la nouvelle checklist (`docs/HARDWARE_COMPATIBILITY.md`, PR 6) vise le NVMe et une seule carte réseau documentée. Le choix de la carte reste ouvert (question 2).
+- [ ] **HW-06 · MAJOR · Lu — En mode x2APIC, le timer local est programmé par l'interface xAPIC.** `init_timer` (`local_apic.rs`) écrit en MMIO, inactif dans ce mode. Si le firmware démarre en x2APIC, ni l'ordonnanceur ni la surveillance des blocages n'auraient d'horloge.
 
 ---
 
@@ -185,7 +188,6 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 ## 10. Ordre proposé
 
-1. **PHX-04** : détecter un blocage avec interruptions coupées.
-2. **PRV-06** : relancer TLC et publier la sortie.
-3. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
-4. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.
+1. **PRV-06** : relancer TLC et publier la sortie.
+2. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
+3. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.
