@@ -261,6 +261,7 @@ The mechanism is written: an Argon2id passphrase key unwraps a random volume key
 - **Lock ordering in the disk store:** `OBJECT_LIFECYCLE_LOCK` → `PERSIST_LOCK` (`SpinLock<CatalogState>`) → `OBJECT_STORE.inner`. Never persist the catalog while holding `OBJECT_STORE.inner`; `PERSIST_LOCK` is not reentrant, and no disk I/O is performed while holding `OBJECT_STORE.inner`.
 - **`BLOB_CACHE.insert()` leaves the entry clean.** Use `insert_dirty()`, or the data never reaches the disk.
 - **Never `insert()` what was just read from the disk.** Another task may have changed the blob meanwhile. Go through `syscall/blob_load.rs`, which never replaces content already in the cache.
+- **Call `maybe_yield_io()` between two blocks of every transfer.** A system call runs with interrupts off; after 10 s without a clock tick, the ExoPhoenix stall watch halts the machine.
 - **Native and POSIX calls share one tree of names.** The native calls look paths up through `syscall/named_path.rs`; hashing a path is only valid before the POSIX layer starts.
 - **Changing names needs `blob_names::lock_names()`**, taken before `OBJECT_LIFECYCLE_LOCK` and held from the lookup to the change. Tasks waiting for it sleep, so never take it with a spinlock held. A commit does not need it.
 - **Never free the blocks of a file directly.** Call `blob_names::request_removal()`; the commit checks the names.

@@ -3,7 +3,7 @@
 //! A task waiting for it sleeps instead of spinning: the holder may itself be waiting
 //! for the disk, and on a single processor it could otherwise never run again.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::scheduler::sync::held::HeldLock;
 
@@ -14,6 +14,42 @@ pub(crate) struct TaskLock {
     busy: AtomicBool,
 }
 
+/// Tasks that have a `TaskLock`, one entry per lock taken; 0 for a free entry. There are
+/// only a few of these locks in the kernel.
+static HOLDERS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Number of `TaskLock` the current task has. Too low, never too high, if `HOLDERS` is full.
+pub(crate) fn held_by_current_task() -> u32 {
+    let task = current_task();
+    HOLDERS
+        .iter()
+        .filter(|holder| task != 0 && holder.load(Ordering::Relaxed) == task)
+        .count() as u32
+}
+
+/// Identifies the current task; 0 before the first one.
+#[cfg(not(test))]
+fn current_task() -> u64 {
+    crate::scheduler::core::switch::current_thread_raw() as u64
+}
+
+#[cfg(test)]
+fn current_task() -> u64 {
+    std::thread_local!(static HERE: u8 = const { 0 });
+    HERE.with(|here| core::ptr::from_ref(here) as u64)
+}
+
+/// Records the current task as a holder. `None` if there is no free entry.
+fn add_holder() -> Option<&'static AtomicU64> {
+    let task = current_task();
+    HOLDERS.iter().find(|holder| {
+        task != 0
+            && holder
+                .compare_exchange(0, task, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    })
+}
+
 /// Released when dropped.
 ///
 /// Reported as a kernel lock: if the task faults while it has it, ExoPhoenix must not
@@ -21,6 +57,7 @@ pub(crate) struct TaskLock {
 #[must_use]
 pub(crate) struct TaskLockGuard<'a> {
     lock: &'a TaskLock,
+    holder: Option<&'static AtomicU64>,
     _held: HeldLock,
 }
 
@@ -37,6 +74,7 @@ impl TaskLock {
             .ok()
             .map(|_| TaskLockGuard {
                 lock: self,
+                holder: add_holder(),
                 _held: HeldLock::new(),
             })
     }
@@ -61,6 +99,9 @@ impl TaskLock {
 
 impl Drop for TaskLockGuard<'_> {
     fn drop(&mut self) {
+        if let Some(holder) = self.holder {
+            holder.store(0, Ordering::Relaxed);
+        }
         self.lock.busy.store(false, Ordering::Release);
     }
 }
@@ -95,6 +136,30 @@ mod tests {
         assert!(!lock.is_locked());
         drop(lock.lock());
         assert!(lock.try_lock().is_some());
+    }
+
+    #[test]
+    fn only_the_locks_of_the_current_task_are_counted() {
+        let (first, second) = (TaskLock::new(), TaskLock::new());
+        assert_eq!(held_by_current_task(), 0);
+        let one = first.lock();
+        let two = second.try_lock();
+        assert_eq!(held_by_current_task(), 2);
+        std::thread::spawn(|| assert_eq!(held_by_current_task(), 0)).join().unwrap();
+        drop(one);
+        assert_eq!(held_by_current_task(), 1);
+        drop(two);
+        assert_eq!(held_by_current_task(), 0);
+    }
+
+    #[test]
+    fn more_locks_than_entries_are_never_counted_twice() {
+        let locks: std::vec::Vec<TaskLock> = (0..HOLDERS.len() + 3).map(|_| TaskLock::new()).collect();
+        let guards: std::vec::Vec<_> = locks.iter().map(TaskLock::lock).collect();
+        assert!(held_by_current_task() as usize <= HOLDERS.len());
+        drop(guards);
+        assert_eq!(held_by_current_task(), 0);
+        assert!(HOLDERS.iter().all(|holder| holder.load(Ordering::Relaxed) != current_task()));
     }
 
     #[test]

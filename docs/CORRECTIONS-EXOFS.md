@@ -97,6 +97,15 @@ et un disque simulé. `Lu` = lu dans le code, non exécuté.
 - [x] **FS-30 · MINOR · Mesuré — Un fichier supprimé pendant qu'il est ouvert gardait ses blocs pour toujours** si le système
   s'arrêtait avant sa fermeture. Les suppressions en attente sont maintenant notées sur le disque et reprises au démarrage.
   Corrigé : `979d1875`.
+- [x] **FS-32 · CRITICAL · QEMU — Un gros `sync` arrête la machine** (2 cœurs ou plus).
+  Un appel système tourne sans interruptions : pendant l'écriture de 188 Mo, l'horloge se fige, et la surveillance des blocages
+  d'ExoPhoenix (`stall_watch`) arrête tout après 10 s, 3 essais sur 3. Le transfert laisse maintenant passer les interruptions
+  20 fois par seconde. Autre défaut vu au même moment : `sync` répondait une erreur après 60 s d'attente d'un enregistrement
+  lent ; il n'abandonne plus que si rien n'avance. Les autres programmes attendent toujours la fin d'un gros `sync`.
+  Corrigé : `fix(exofs)` du 23 décembre 2026, sur la réunion avec GitHub.
+- [ ] **FS-33 · MAJOR · QEMU — Un fichier de plus de 16 Mo environ ne se rouvre pas après un redémarrage** (`errno -12`).
+  Il est bien enregistré, mais le noyau le charge dans une seule allocation, et la plus grande possible fait 16 Mo
+  (`BUDDY_MAX_ORDER`). Vu avec 45 Mo et 188 Mo. Il faut le charger page par page, comme il est déjà gardé dans le cache.
 - [ ] **FS-31 · MINOR · Lu — Les pages d'un `mmap` partagé ne sont jamais rendues à la mémoire** (`SHARED_BLOB_FRAMES`), même
   quand plus aucun programme ne les utilise. Aucune donnée n'est en jeu. Il faut que la mémoire virtuelle compte les
   utilisateurs de chaque page.

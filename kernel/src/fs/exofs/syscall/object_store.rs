@@ -1584,9 +1584,22 @@ fn validate_catalog_entries_against_zones(
     Ok(())
 }
 
+static BLOCKS_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Changes as long as the disk is being read or written: tells slow from stuck.
+pub(crate) fn transfer_progress() -> u64 {
+    BLOCKS_MOVED.load(Ordering::Relaxed)
+}
+
+/// To be called between two blocks of every disk transfer: it lets other tasks run when a
+/// kernel thread does the transfer, and lets interrupts in when a system call does.
 #[inline]
 pub(crate) fn maybe_yield_io() {
+    BLOCKS_MOVED.fetch_add(1, Ordering::Relaxed);
     crate::scheduler::core::switch::maybe_yield_kthread();
+    // No interrupt handler uses a `TaskLock`.
+    let harmless = super::task_lock::held_by_current_task();
+    crate::scheduler::core::switch::let_interrupts_in(harmless);
 }
 
 fn write_catalog_copy(

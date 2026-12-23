@@ -906,18 +906,28 @@ pub fn commit_current_epoch() -> ExofsResult<EpochCommitResult> {
     do_commit(&args)
 }
 
-/// Longest wait for a commit already running (a full cache on a slow disk).
+/// Longest wait for a commit already running that does not move a single block any more.
+/// As long as it does, however slow the disk is, the wait goes on.
+#[cfg(not(test))]
 const COMMIT_WAIT_NS: u64 = 60_000_000_000;
+#[cfg(test)]
+const COMMIT_WAIT_NS: u64 = 1_000_000_000;
 
 /// Saves everything changed before the call; success means it is on the disk.
 ///
 /// If a commit is already running, waits for it, then commits what it did not include.
 pub fn commit_and_wait() -> ExofsResult<EpochCommitResult> {
     let mut waited = 0u64;
+    let mut progress = object_store::transfer_progress();
     loop {
         match commit_current_epoch() {
             Err(ExofsError::CommitInProgress) if waited < COMMIT_WAIT_NS => {
                 waited = waited.saturating_add(wait_for_other_task());
+                let now = object_store::transfer_progress();
+                if now != progress {
+                    progress = now;
+                    waited = 0;
+                }
             }
             result => return result,
         }
@@ -1046,6 +1056,33 @@ use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A commit held by another task during `naps` waits of `commit_and_wait`.
+    fn wait_for_a_long_commit(naps: u32, moving: bool) -> ExofsResult<EpochCommitResult> {
+        let guard = COMMIT_LOCK.lock();
+        let waiting = std::thread::spawn(commit_and_wait);
+        for _ in 0..naps {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            if moving {
+                object_store::maybe_yield_io();
+            }
+        }
+        drop(guard);
+        waiting.join().unwrap()
+    }
+
+    #[test]
+    fn a_slow_commit_is_waited_for_as_long_as_it_moves() {
+        // More than three times the longest wait without progress.
+        let result = wait_for_a_long_commit(1_800, true);
+        assert!(!matches!(result, Err(ExofsError::CommitInProgress)));
+    }
+
+    #[test]
+    fn a_stuck_commit_is_not_waited_for_forever() {
+        let result = wait_for_a_long_commit(1_800, false);
+        assert!(matches!(result, Err(ExofsError::CommitInProgress)));
+    }
 
     fn clean() {
         reset_epoch_counter();

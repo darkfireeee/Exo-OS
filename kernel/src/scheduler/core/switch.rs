@@ -690,6 +690,51 @@ pub fn maybe_yield_kthread() {
     }
 }
 
+/// Lets interrupts in for an instant, 20 times per second, during a long piece of work done
+/// by a system call.
+///
+/// A system call runs with interrupts off from start to end. Without this, saving hundreds
+/// of megabytes stops the clock, and the stall watch of ExoPhoenix halts the machine after
+/// 10 s. No other task runs here: the timer can only ask for a switch, which is done on the
+/// way back to user mode.
+///
+/// `harmless_locks` counts the locks of the caller that no interrupt handler takes. Nothing
+/// happens if it has any other one, since a handler could wait for it forever.
+#[inline]
+pub fn let_interrupts_in(harmless_locks: u32) {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        use crate::scheduler::sync::held;
+        use core::sync::atomic::AtomicU64;
+        // The heartbeat moves every 20 ticks, and each window lets one tick in.
+        const PERIOD_NS: u64 = 50_000_000;
+        static LAST_NS: AtomicU64 = AtomicU64::new(0);
+
+        let interrupts_on = (crate::arch::x86_64::read_rflags() & (1 << 9)) != 0;
+        if interrupts_on
+            || crate::scheduler::core::preempt::PreemptGuard::depth() != 0
+            || !held::tracking_enabled()
+        {
+            return;
+        }
+        let tcb = current_thread_raw();
+        // SAFETY: a non-null `current_thread_raw` is the live TCB of the running task.
+        if tcb.is_null() || unsafe { (*tcb).held_locks() } != harmless_locks {
+            return;
+        }
+        let now = crate::scheduler::timer::clock::monotonic_ns();
+        if now.saturating_sub(LAST_NS.load(Ordering::Relaxed)) < PERIOD_NS {
+            return;
+        }
+        LAST_NS.store(now, Ordering::Relaxed);
+        // SAFETY: Ring 0 with the IDT in place, on the stack of the task; the checks above
+        // show that no lock shared with an interrupt handler is held.
+        unsafe { crate::arch::x86_64::interrupt_window() };
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    let _ = harmless_locks;
+}
+
 /// A scheduling attempt from current CPU's boot idle thread.
 ///
 /// `kernel_main` arrives here on BSP boot stack, with idle TCB already
