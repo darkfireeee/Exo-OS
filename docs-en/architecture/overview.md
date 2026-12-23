@@ -33,7 +33,7 @@ flowchart TD
     L3["Layer 3: fs/ (ExoFS & ELF loader)"]
     DRV["drivers/ (GI-03: IOMMU, DMA, PCI, MSI)"]
     PHX["exophoenix/ (Stage0, SSR, forge)"]
-    SYS["syscall/ (dispatch 0..=549, bridges)"]
+    SYS["syscall/ (dispatch 0..=550, bridges)"]
 
     L0 --> L1
     L1 --> L15

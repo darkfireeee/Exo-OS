@@ -26,45 +26,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::cpu::msr;
 use super::gdt::{GDT_KERNEL_CS, GDT_USER_CS32};
 
-// ── Syscall Numbers ──────────────────────────────────────────────────────────
-
-pub const SYSCALL_READ: u64 = 0;
-pub const SYSCALL_WRITE: u64 = 1;
-pub const SYSCALL_OPEN: u64 = 2;
-pub const SYSCALL_CLOSE: u64 = 3;
-pub const SYSCALL_STAT: u64 = 4;
-pub const SYSCALL_FSTAT: u64 = 5;
-pub const SYSCALL_LSTAT: u64 = 6;
-pub const SYSCALL_POLL: u64 = 7;
-pub const SYSCALL_LSEEK: u64 = 8;
-pub const SYSCALL_MMAP: u64 = 9;
-pub const SYSCALL_MPROTECT: u64 = 10;
-pub const SYSCALL_MUNMAP: u64 = 11;
-pub const SYSCALL_BRK: u64 = 12;
-pub const SYSCALL_RT_SIGACTION: u64 = 13;
-pub const SYSCALL_RT_SIGPROCMASK: u64 = 14;
-pub const SYSCALL_RT_SIGRETURN: u64 = 15;
-pub const SYSCALL_IOCTL: u64 = 16;
-pub const SYSCALL_FORK: u64 = 57;
-pub const SYSCALL_VFORK: u64 = 58;
-pub const SYSCALL_EXECVE: u64 = 59;
-pub const SYSCALL_EXIT: u64 = 60;
-pub const SYSCALL_WAIT4: u64 = 61;
-pub const SYSCALL_KILL: u64 = 62;
-pub const SYSCALL_CLONE: u64 = 56;
-pub const SYSCALL_FUTEX: u64 = 202;
-pub const SYSCALL_SCHED_YIELD: u64 = 24;
-pub const SYSCALL_NANOSLEEP: u64 = 35;
-pub const SYSCALL_GETPID: u64 = 39;
-pub const SYSCALL_SOCKET: u64 = 41;
-pub const SYSCALL_CONNECT: u64 = 42;
-pub const SYSCALL_ACCEPT: u64 = 43;
-pub const SYSCALL_SENDTO: u64 = 44;
-pub const SYSCALL_RECVFROM: u64 = 45;
-
-/// Maximum supported syscall number
-pub const SYSCALL_MAX: u64 = 512;
-
 // ── Syscall Frame ────────────────────────────────────────────────────────────
 
 /// Registers saved at SYSCALL entry

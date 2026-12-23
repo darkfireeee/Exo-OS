@@ -67,8 +67,8 @@ const LINUX_REMOVED: &[u64] = &[
     174, // create_module   (removed Linux 2.6)
     175, // init_module     (unsupported — Exo-OS has its own module mechanism)
     176, // delete_module
-    177, // query_module
-    178, // get_kernel_syms
+    177, // get_kernel_syms
+    178, // query_module
     179, // quotactl        (unsupported v1)
     180, // nfsservctl      (removed Linux 3.1)
     183, // security        (LSM-specific, unsupported)

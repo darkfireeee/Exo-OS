@@ -3,7 +3,7 @@
 //! Single source of truth shared by Ring 0 (`kernel`), Ring 1 (`servers/syscall_abi`),
 //! Ring 3 (`libs/exo-syscall`, `loader`, `library/std`), and `tests/exo-compliance`.
 
-/// Total dispatch table size (`0..=549`).
+/// Total dispatch table size (`0..=550`).
 pub const SYSCALL_TABLE_SIZE: usize = 551;
 
 /// Invalid syscall sentinel (returns `-ENOSYS`).
@@ -200,7 +200,7 @@ pub const SYS_IOPERM: u64 = 173;
 pub const SYS_CREATE_MODULE: u64 = 174;
 pub const SYS_INIT_MODULE: u64 = 175;
 pub const SYS_DELETE_MODULE: u64 = 176;
-pub const SYS_QUERY_MODULE: u64 = 177;
+pub const SYS_QUERY_MODULE: u64 = 178;
 pub const SYS_QUOTACTL: u64 = 179;
 pub const SYS_GETTID: u64 = 186;
 pub const SYS_TKILL: u64 = 200;
