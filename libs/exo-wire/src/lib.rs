@@ -11,6 +11,7 @@ pub mod input;
 pub mod ipc;
 pub mod net;
 pub mod netgrant;
+pub mod netpolicy;
 pub mod storage;
 pub mod tty;
 
@@ -21,5 +22,6 @@ pub use input::*;
 pub use ipc::*;
 pub use net::*;
 pub use netgrant::*;
+pub use netpolicy::*;
 pub use storage::*;
 pub use tty::*;

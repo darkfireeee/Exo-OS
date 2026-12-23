@@ -76,6 +76,16 @@ pub fn parse_driver_ctrl(buf: &[u8]) -> Option<DriverCtrlMsg> {
     }
 }
 
+/// Arbiter policy envelope (`NET_CTRL_POLICY`); the sender is checked by the caller.
+pub fn parse_policy_ctrl(buf: &[u8]) -> Option<DriverCtrlMsg> {
+    if buf.len() < core::mem::size_of::<DriverCtrlMsg>() {
+        return None;
+    }
+    // SAFETY: `buf` holds at least one `DriverCtrlMsg`; plain `repr(C)` data.
+    let ctrl = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const DriverCtrlMsg) };
+    (ctrl.msg_type == syscall::NET_CTRL_POLICY).then_some(ctrl)
+}
+
 pub fn register_endpoint() {
     let name = b"network_server";
     unsafe {

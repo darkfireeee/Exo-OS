@@ -9,6 +9,7 @@
 pub mod buf_pool;
 pub mod dhcp;
 pub mod icmp;
+pub mod policy_gate;
 pub mod protocol;
 pub mod routing;
 pub mod socket_table;

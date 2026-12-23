@@ -107,7 +107,7 @@ fn rsa_keys_below_2048_bits_are_refused() {
     let mut seed = [0u8; 32];
     rng::fill(&mut seed).unwrap();
     let mut prng = TestRng::new(seed);
-    let small = rsa::RsaPrivateKey::new(&mut prng, 1024).unwrap();
+    let small = rsa::PrivateKey::new(&mut prng, 1024).unwrap();
     let der = small.to_public_key().to_pkcs1_der().unwrap();
     assert!(crate::verify::decode_rsa_public_key(der.as_bytes()).is_err());
 }
@@ -119,7 +119,7 @@ fn ecdsa_curve_and_hash_mismatch_allowed_for_tls12() {
     let mut seed = [0u8; 32];
     rng::fill(&mut seed).unwrap();
     let sk = p256::ecdsa::SigningKey::from_slice(&seed).unwrap();
-    let pk = sk.verifying_key().to_encoded_point(false);
+    let pk = sk.verifying_key().to_sec1_point(false);
     let msg = b"ServerKeyExchange params";
     let sig: p256::ecdsa::Signature = sk.sign_prehash(&sha2::Sha384::digest(msg)).unwrap();
     let der = sig.to_der();
@@ -227,7 +227,7 @@ fn rsa_key(bits: usize) -> rcgen::KeyPair {
     use rsa::pkcs8::EncodePrivateKey;
     let mut seed = [0u8; 32];
     rng::fill(&mut seed).unwrap();
-    let key = rsa::RsaPrivateKey::new(&mut TestRng::new(seed), bits).unwrap();
+    let key = rsa::PrivateKey::new(&mut TestRng::new(seed), bits).unwrap();
     let der = key.to_pkcs8_der().unwrap();
     let der = PrivatePkcs8KeyDer::from(der.as_bytes().to_vec());
     rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&der, &rcgen::PKCS_RSA_SHA256).unwrap()
@@ -477,7 +477,7 @@ fn verifier_advertises_our_algorithms_only() {
 }
 
 /// Deterministic ChaCha-free PRNG for RSA key generation in tests only
-/// (seeded from the host OS); `rsa` needs a `CryptoRngCore`.
+/// (seeded from the host OS); `rsa` needs a `TryCryptoRng`.
 struct TestRng(sha2::Sha256, u64);
 
 impl TestRng {
@@ -489,18 +489,8 @@ impl TestRng {
     }
 }
 
-impl rsa::rand_core::RngCore for TestRng {
-    fn next_u32(&mut self) -> u32 {
-        let mut b = [0u8; 4];
-        self.fill_bytes(&mut b);
-        u32::from_le_bytes(b)
-    }
-    fn next_u64(&mut self) -> u64 {
-        let mut b = [0u8; 8];
-        self.fill_bytes(&mut b);
-        u64::from_le_bytes(b)
-    }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+impl TestRng {
+    fn fill(&mut self, dest: &mut [u8]) {
         use sha2::Digest;
         for chunk in dest.chunks_mut(32) {
             let mut h = self.0.clone();
@@ -510,10 +500,24 @@ impl rsa::rand_core::RngCore for TestRng {
             chunk.copy_from_slice(&out[..chunk.len()]);
         }
     }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rsa::rand_core::Error> {
-        self.fill_bytes(dest);
+}
+
+impl rsa::rand_core::TryRng for TestRng {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.fill(&mut b);
+        Ok(u32::from_le_bytes(b))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.fill(&mut b);
+        Ok(u64::from_le_bytes(b))
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.fill(dest);
         Ok(())
     }
 }
 
-impl rsa::rand_core::CryptoRng for TestRng {}
+impl rsa::rand_core::TryCryptoRng for TestRng {}

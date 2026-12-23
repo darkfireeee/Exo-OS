@@ -128,15 +128,19 @@ pub enum CapObjectType {
     CryptoKey = 10,
     /// Capability itself (cap delegation).
     Capability = 11,
-    /// Network Pact (ExoNet V5 K1).
+    // Types 12 to 16 are reserved for the ExoNet V5 kernel lease model and are
+    // unused: network/TLS plan phase 4 enforces Pacts through admissions in the
+    // network server (see docs-en/networking/netpolicy.md). Keep the numbers
+    // so the ABI stays stable if V5 is ever revived.
+    /// Network Pact (ExoNet V5 K1). Reserved, unused.
     NetworkPact = 12,
-    /// Network Lease (ExoNet V5 K1).
+    /// Network Lease (ExoNet V5 K1). Reserved, unused.
     NetworkLease = 13,
-    /// Network Session (ExoNet V5 K1).
+    /// Network Session (ExoNet V5 K1). Reserved, unused.
     NetworkSession = 14,
-    /// Portal Device (ExoNet V5 K1).
+    /// Portal Device (ExoNet V5 K1). Reserved, unused.
     PortalDevice = 15,
-    /// Observation Scope (ExoNet V5 K1).
+    /// Observation Scope (ExoNet V5 K1). Reserved, unused.
     ObservationScope = 16,
 }
 

@@ -324,3 +324,105 @@ fn embedded_key_is_not_a_test_vector() {
         crate::RootsError::Unsigned
     );
 }
+
+/// In-memory DNS-over-TLS-style server: echoes every complete 2-byte-length
+/// frame back with its first payload byte incremented; counts handshakes.
+struct FrameEcho {
+    server: ServerConnection,
+    pending: Vec<u8>,
+    inbox: Vec<u8>,
+}
+
+impl FrameEcho {
+    fn new(p: &Pki) -> Self {
+        let cfg = ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(alloc::vec![p.leaf.clone(), p.ca.clone()], p.key.clone_key())
+            .unwrap();
+        Self {
+            server: ServerConnection::new(Arc::new(cfg)).unwrap(),
+            pending: Vec::new(),
+            inbox: Vec::new(),
+        }
+    }
+}
+
+impl Transport for FrameEcho {
+    fn send(&mut self, data: &[u8]) -> Result<(), i32> {
+        self.server.read_tls(&mut &data[..]).map_err(|_| 5)?;
+        self.server.process_new_packets().map_err(|_| 71)?;
+        let mut buf = [0u8; 512];
+        while let Ok(n) = self.server.reader().read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            self.inbox.extend_from_slice(&buf[..n]);
+        }
+        while let Some(n) = crate::dns_tcp_frame_len(&self.inbox) {
+            let mut frame: Vec<u8> = self.inbox.drain(..n).collect();
+            if frame.len() > 2 {
+                frame[2] = frame[2].wrapping_add(1);
+            }
+            self.server.writer().write_all(&frame).unwrap();
+        }
+        while self.server.wants_write() {
+            self.server.write_tls(&mut self.pending).unwrap();
+        }
+        Ok(())
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        while self.server.wants_write() {
+            self.server.write_tls(&mut self.pending).unwrap();
+        }
+        let n = self.pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        if n == 0 {
+            return Err(11);
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn session_carries_many_framed_exchanges_on_one_handshake() {
+    let p = pki();
+    let mut roots = RootCertStore::empty();
+    roots.add(p.ca.clone()).unwrap();
+    let cfg = Arc::new(config(roots));
+    let name = ServerName::try_from(String::from(NAME)).unwrap();
+    let mut s = crate::ClientSession::connect(cfg, name, FrameEcho::new(&p)).unwrap();
+    for i in 0u8..5 {
+        let req = [0u8, 3, i, 0xAA, 0xBB];
+        let resp = s.roundtrip(&req, &crate::dns_tcp_frame_len).unwrap();
+        assert_eq!(resp, [0, 3, i.wrapping_add(1), 0xAA, 0xBB]);
+    }
+    assert!(s.is_open());
+    let _transport = s.close();
+}
+
+#[test]
+fn session_refuses_a_certificate_for_another_name() {
+    let p = pki();
+    let mut roots = RootCertStore::empty();
+    roots.add(p.ca.clone()).unwrap();
+    let cfg = Arc::new(config(roots));
+    let name = ServerName::try_from(String::from("other.local")).unwrap();
+    match crate::ClientSession::connect(cfg, name, FrameEcho::new(&p)) {
+        Err(Error::Tls(_)) => {}
+        Err(e) => panic!("unexpected error {e:?}"),
+        Ok(_) => panic!("a certificate for another name was accepted"),
+    }
+}
+
+#[test]
+fn dns_tcp_frames_need_their_full_length() {
+    assert_eq!(crate::dns_tcp_frame_len(&[]), None);
+    assert_eq!(crate::dns_tcp_frame_len(&[0]), None);
+    assert_eq!(crate::dns_tcp_frame_len(&[0, 2, 1]), None);
+    assert_eq!(crate::dns_tcp_frame_len(&[0, 2, 1, 2, 3]), Some(4));
+    assert_eq!(crate::dns_tcp_frame_len(&[0, 0]), Some(2));
+}

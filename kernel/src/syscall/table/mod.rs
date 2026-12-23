@@ -146,6 +146,7 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_SOCKETPAIR => sys_socketpair,
         SYS_SETSOCKOPT => sys_setsockopt,
         SYS_GETSOCKOPT => sys_getsockopt,
+        SYS_NET_RESOLVE => sys_net_resolve,
         SYS_PREADV => sys_preadv,
         SYS_PWRITEV => sys_pwritev,
         SYS_PREADV2 => sys_preadv2,

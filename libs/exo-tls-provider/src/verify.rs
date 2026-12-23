@@ -240,18 +240,23 @@ rsa_verify!(
 );
 
 /// `public_key` is the subjectPublicKey content: an `RSAPublicKey ::= SEQUENCE { n, e }`.
-pub(crate) fn decode_rsa_public_key(
-    public_key: &[u8],
-) -> Result<rsa::RsaPublicKey, InvalidSignature> {
+pub(crate) fn decode_rsa_public_key(public_key: &[u8]) -> Result<rsa::PublicKey, InvalidSignature> {
     let mut reader = der::SliceReader::new(public_key).map_err(|_| InvalidSignature)?;
-    let ne: [der::asn1::UintRef<'_>; 2] = reader.decode().map_err(|_| InvalidSignature)?;
-    reader.finish(()).map_err(|_| InvalidSignature)?;
-    let key = rsa::RsaPublicKey::new(
-        rsa::BigUint::from_bytes_be(ne[0].as_bytes()),
-        rsa::BigUint::from_bytes_be(ne[1].as_bytes()),
+    let (n, e) = reader
+        .sequence(|r| {
+            let n: der::asn1::UintRef<'_> = r.decode()?;
+            let e: der::asn1::UintRef<'_> = r.decode()?;
+            Ok::<_, der::Error>((n, e))
+        })
+        .map_err(|_| InvalidSignature)?;
+    reader.finish().map_err(|_| InvalidSignature)?;
+    // Public values: variable-time conversion is fine here.
+    let key = rsa::PublicKey::new(
+        rsa::BoxedUint::from_be_slice_vartime(n.as_bytes()),
+        rsa::BoxedUint::from_be_slice_vartime(e.as_bytes()),
     )
     .map_err(|_| InvalidSignature)?;
-    if key.n().bits() < RSA_MIN_MODULUS_BITS {
+    if (key.n().bit_width_vartime() as usize) < RSA_MIN_MODULUS_BITS {
         return Err(InvalidSignature);
     }
     Ok(key)

@@ -10,7 +10,7 @@ use core::panic::PanicInfo;
 use spin::Mutex;
 
 pub(crate) use exo_network_server::{
-    buf_pool, dhcp, protocol, routing, socket_table, stats, tcp_store,
+    buf_pool, dhcp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
 };
 
 mod driver_link;
@@ -23,7 +23,7 @@ use dhcp::DhcpAction;
 use driver_link::DriverLink;
 use transient_drain::IsolationState;
 use protocol::{
-    parse_driver_ctrl, parse_net_msg, parse_raw_call, recv_raw, register_endpoint, send_rpc_reply,
+    parse_driver_ctrl, parse_net_msg, parse_policy_ctrl, parse_raw_call, recv_raw, register_endpoint, send_rpc_reply,
     send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, RxReadyMsg,
     TxCompleteMsg, NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_TX_COMPLETE,
     NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW, NET_INLINE_DATA_MAX, NET_OP_ACCEPT,
@@ -32,6 +32,7 @@ use protocol::{
     NET_OP_RECVMSG, NET_OP_SENDMSG, NET_OP_SENDTO, NET_OP_SETSOCKOPT, NET_OP_SHUTDOWN,
     NET_OP_SOCKETPAIR, RAW_MSG_SIZE,
 };
+use policy_gate::{PolicyGate, Verdict};
 use routing::RouteTable;
 use smoltcp_iface::{is_loopback_ipv4, SmoltcpIface, TcpConnectStatus};
 use socket_table::{SocketKind, SocketSnapshot, SocketState, SocketTable, MAX_SOCKETS};
@@ -48,6 +49,8 @@ const DEFAULT_PREFIX_LEN: u8 = 24;
 const DEFAULT_GATEWAY: u32 = 0x0a00_0202;
 const DEFAULT_DNS: u32 = 0x0a00_0203;
 const CONNECT_TIMEOUT_TICKS: u64 = 500; // ~10s at 20ms recv timeout
+/// Policy refusal reports allowed per second on the debug console.
+const POLICY_LOG_BURST: u32 = 8;
 
 /// 4 KiB-aligned 16 KiB kernel-mediated data transfer window (owned by network_server).
 /// Ring 0 `net_bridge` copies caller payload into/out of this window under a mutex,
@@ -101,6 +104,13 @@ struct NetworkService {
     unsupported_msg_ops: u64,
     reported_no_hardware_route: bool,
     pending_arp: PendingArpPacket,
+    /// Network policy admissions installed by `net_policy_server` (phase 4).
+    policy: PolicyGate,
+    /// Rate limit for policy refusal reports (refilled once per second).
+    policy_log_budget: u32,
+    policy_log_refill_ms: u64,
+    /// Last refusal logged (pid, ip, port, ms): a retried connect is logged once.
+    policy_log_last: (u32, u32, u16, u64),
 }
 
 impl NetworkService {
@@ -122,6 +132,10 @@ impl NetworkService {
             unsupported_msg_ops: 0,
             reported_no_hardware_route: false,
             pending_arp: PendingArpPacket::empty(),
+            policy: PolicyGate::new(),
+            policy_log_budget: POLICY_LOG_BURST,
+            policy_log_refill_ms: 0,
+            policy_log_last: (0, 0, 0, 0),
         }
     }
 
@@ -444,6 +458,108 @@ impl NetworkService {
             != 0
     }
 
+    /// Network policy gate (phase 4): loopback and kernel-internal callers pass;
+    /// everyone else needs an admission for their executable or service class.
+    fn policy_check(&mut self, msg: &NetMsg, ip: u32, port: u16, proto: u8, kind: u8) -> Result<(), i64> {
+        if msg.sender_pid == 0 || is_loopback_ipv4(ip) && kind != exo_syscall_abi::ADMIT_KIND_LISTEN {
+            return Ok(());
+        }
+        let now = monotonic_ms();
+        let mut verdict = self.policy.decide(&[msg.subject], ip, port, proto, kind, now);
+        if !matches!(verdict, Verdict::Admitted(_)) {
+            let class = exo_syscall_abi::peer_service_class(msg.sender_pid);
+            if class != exo_syscall_abi::SVC_UNKNOWN {
+                verdict = self.policy.decide(
+                    &[exo_syscall_abi::subject_from_class(class)],
+                    ip,
+                    port,
+                    proto,
+                    kind,
+                    now,
+                );
+            }
+        }
+        match verdict {
+            Verdict::Admitted(_) => Ok(()),
+            Verdict::WouldDeny => {
+                self.report_policy(b"netpolicy: observe, would refuse pid=", msg, ip, port, now);
+                Ok(())
+            }
+            Verdict::Deny => {
+                self.report_policy(b"netpolicy: refused pid=", msg, ip, port, now);
+                Err(exo_syscall_abi::EACCES)
+            }
+        }
+    }
+
+    fn report_policy(&mut self, prefix: &[u8], msg: &NetMsg, ip: u32, port: u16, now: u64) {
+        let (lpid, lip, lport, lms) = self.policy_log_last;
+        if lpid == msg.sender_pid && lip == ip && lport == port && now.saturating_sub(lms) < 10_000 {
+            return;
+        }
+        self.policy_log_last = (msg.sender_pid, ip, port, now);
+        if now.saturating_sub(self.policy_log_refill_ms) >= 1_000 {
+            self.policy_log_budget = POLICY_LOG_BURST;
+            self.policy_log_refill_ms = now;
+        }
+        if self.policy_log_budget == 0 {
+            return;
+        }
+        self.policy_log_budget -= 1;
+        let mut line = [0u8; 128];
+        let mut n = 0usize;
+        let put = |bytes: &[u8], line: &mut [u8; 128], n: &mut usize| {
+            for &b in bytes {
+                if *n < line.len() {
+                    line[*n] = b;
+                    *n += 1;
+                }
+            }
+        };
+        put(prefix, &mut line, &mut n);
+        put_dec(&mut line, &mut n, msg.sender_pid as u64);
+        put(b" mode=", &mut line, &mut n);
+        put_dec(&mut line, &mut n, self.policy.mode() as u64);
+        put(b" dst=", &mut line, &mut n);
+        let o = ip.to_be_bytes();
+        for (i, b) in o.iter().enumerate() {
+            put_dec(&mut line, &mut n, *b as u64);
+            if i < 3 {
+                put(b".", &mut line, &mut n);
+            }
+        }
+        put(b":", &mut line, &mut n);
+        put_dec(&mut line, &mut n, port as u64);
+        put(b"\n", &mut line, &mut n);
+        debug_write(&line[..n]);
+    }
+
+    /// Control envelope from the Arbiter: only `net_policy_server` is obeyed.
+    fn handle_policy_ctrl(&mut self, ctrl: DriverCtrlMsg) {
+        if exo_syscall_abi::peer_service_class(ctrl.sender_pid) != exo_syscall_abi::SVC_NET_POLICY_SERVER {
+            debug_write(b"netpolicy: control envelope from a non-Arbiter sender ignored\n");
+            return;
+        }
+        let hdr_size = core::mem::size_of::<exo_syscall_abi::PolicyCtrlHeader>();
+        let entry_size = core::mem::size_of::<exo_syscall_abi::AdmitEntry>();
+        // SAFETY: `PolicyCtrlHeader` is plain `repr(C)` data and the payload is 192 bytes.
+        let hdr = unsafe {
+            core::ptr::read_unaligned(ctrl.payload.as_ptr() as *const exo_syscall_abi::PolicyCtrlHeader)
+        };
+        let mut entries = [exo_syscall_abi::AdmitEntry::default(); exo_syscall_abi::POLICY_CTRL_MAX_ENTRIES];
+        for (i, e) in entries.iter_mut().enumerate() {
+            let off = hdr_size + i * entry_size;
+            // SAFETY: `off + entry_size <= 16 + 7 * 24 <= 192`; plain `repr(C)` data.
+            *e = unsafe {
+                core::ptr::read_unaligned(ctrl.payload[off..].as_ptr() as *const exo_syscall_abi::AdmitEntry)
+            };
+        }
+        let ack = self.policy.apply(&hdr, &entries, monotonic_ms());
+        if hdr.reply_ep != 0 {
+            send_policy_ack(hdr.reply_ep, &ack);
+        }
+    }
+
     fn handle_socketpair(&mut self, msg: NetMsg) -> NetReply {
         if Self::is_sender_unix_blocked(msg.sender_pid) {
             return NetReply::error(exo_syscall_abi::EACCES);
@@ -564,6 +680,19 @@ impl NetworkService {
         let remote_port = msg.arg2 as u16;
         let nonblock = (msg.arg4 & 1) != 0;
 
+        let kind = match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
+            Ok(s) => s.kind,
+            Err(err) => return NetReply::error(err),
+        };
+        if let Err(err) = self.policy_check(
+            &msg,
+            remote_addr,
+            remote_port,
+            policy_gate::proto_of(kind),
+            exo_syscall_abi::ADMIT_KIND_CONNECT,
+        ) {
+            return NetReply::error(err);
+        }
         if let Err(err) = self.require_route(remote_addr) {
             return NetReply::error(err);
         }
@@ -619,6 +748,21 @@ impl NetworkService {
     }
 
     fn handle_listen(&mut self, msg: NetMsg) -> NetReply {
+        let (kind, local_addr, local_port) = match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
+            Ok(s) => (s.kind, s.local_addr, s.local_port),
+            Err(err) => return NetReply::error(err),
+        };
+        if !is_loopback_ipv4(local_addr) {
+            if let Err(err) = self.policy_check(
+                &msg,
+                0,
+                local_port,
+                policy_gate::proto_of(kind),
+                exo_syscall_abi::ADMIT_KIND_LISTEN,
+            ) {
+                return NetReply::error(err);
+            }
+        }
         self.iface.ensure_interface(&mut self.device, &self.pool);
         match self.sockets.listen(msg.sender_pid, msg.fd, msg.arg1 as u32) {
             Ok(snapshot) => {
@@ -694,6 +838,20 @@ impl NetworkService {
         }
 
         let target_addr = if msg.arg2 != 0 {
+            // Explicit destination: checked here. A connected socket was checked at `connect`.
+            let kind = match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
+                Ok(s) => s.kind,
+                Err(err) => return NetReply::error(err),
+            };
+            if let Err(err) = self.policy_check(
+                &msg,
+                msg.arg2 as u32,
+                msg.arg3 as u16,
+                policy_gate::proto_of(kind),
+                exo_syscall_abi::ADMIT_KIND_CONNECT,
+            ) {
+                return NetReply::error(err);
+            }
             msg.arg2 as u32
         } else {
             match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
@@ -967,11 +1125,68 @@ pub extern "C" fn _start() -> ! {
             } else {
                 send_rpc_reply_with_data(call.reply_ep, call.cookie, &reply, &data[..data_len])
             };
+        } else if let Some(ctrl) = parse_policy_ctrl(&raw[..n]) {
+            NETWORK_SERVICE.lock().handle_policy_ctrl(ctrl);
         } else if let Some(ctrl) = parse_driver_ctrl(&raw[..n]) {
             NETWORK_SERVICE.lock().handle_driver_ctrl(ctrl);
         } else {
             NETWORK_SERVICE.lock().tick();
         }
+    }
+}
+
+fn monotonic_ms() -> u64 {
+    let mut ts = [0i64; 2];
+    // SAFETY: `ts` is a valid, writable 16-byte `timespec` on the stack.
+    let rc = unsafe {
+        exo_syscall_abi::syscall2(exo_syscall_abi::SYS_CLOCK_GETTIME, 1, ts.as_mut_ptr() as u64)
+    };
+    if rc != 0 || ts[0] < 0 || ts[1] < 0 {
+        return 0;
+    }
+    (ts[0] as u64).saturating_mul(1_000).saturating_add(ts[1] as u64 / 1_000_000)
+}
+
+fn put_dec(line: &mut [u8; 128], n: &mut usize, mut v: u64) {
+    let mut digits = [0u8; 20];
+    let mut d = 0usize;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 && *n < line.len() {
+        d -= 1;
+        line[*n] = digits[d];
+        *n += 1;
+    }
+}
+
+/// Engine -> Arbiter ack of a policy control envelope (best effort, 10 ms).
+fn send_policy_ack(reply_ep: u64, ack: &exo_syscall_abi::PolicyAck) {
+    let mut out = DriverCtrlMsg::zeroed();
+    out.msg_type = exo_syscall_abi::NET_CTRL_POLICY_ACK;
+    // SAFETY: `PolicyAck` is plain `repr(C)` data, 16 bytes, inside the 192-byte payload.
+    unsafe {
+        core::ptr::write_unaligned(out.payload.as_mut_ptr() as *mut exo_syscall_abi::PolicyAck, *ack);
+    }
+    // SAFETY: `out` is a valid 200-byte envelope on the stack for the duration of the call.
+    let rc = unsafe {
+        exo_syscall_abi::syscall6(
+            exo_syscall_abi::SYS_IPC_SEND,
+            reply_ep,
+            &out as *const DriverCtrlMsg as u64,
+            core::mem::size_of::<DriverCtrlMsg>() as u64,
+            exo_syscall_abi::IPC_FLAG_INJECT_SRC_PID | exo_syscall_abi::ipc_send_timeout_flags(10),
+            0,
+            0,
+        )
+    };
+    if rc < 0 {
+        debug_write(b"netpolicy: ack send failed\n");
     }
 }
 

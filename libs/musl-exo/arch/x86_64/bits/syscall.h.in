@@ -362,3 +362,6 @@
 #define __NR_cachestat		451
 #define __NR_fchmodat2		452
 
+/* Exo-OS: network policy Arbiter resolution (network/TLS plan phase 4). */
+#define __NR_exo_net_resolve	550
+

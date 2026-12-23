@@ -651,6 +651,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         child_pcb.files = alloc::sync::Arc::clone(&parent_pcb.files);
     }
     child_pcb.set_name_bytes(&parent_pcb.name_snapshot());
+    child_pcb.set_image_id(parent_pcb.image_id());
     child_pcb.set_main_thread_ptr(child_thread_ptr);
 
     // Copy namespaces.

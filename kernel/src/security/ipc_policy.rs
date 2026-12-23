@@ -30,6 +30,8 @@ pub enum ServiceClass {
     ExoCompositor = 15,
     AudioServer = 16,
     UsbServer = 17,
+    /// Network policy Arbiter (`net_policy_server`, network/TLS plan phase 4).
+    NetPolicyServer = 18,
     Unknown = 255,
 }
 
@@ -116,6 +118,11 @@ static POLICY: &[(ServiceClass, ServiceClass)] = &[
     (ServiceClass::UsbServer, ServiceClass::VfsServer),
     (ServiceClass::ExoShield, ServiceClass::UsbServer),
     (ServiceClass::UsbServer, ServiceClass::ExoShield),
+    // Network policy Arbiter: supervised by init, pushes admissions to the Engine.
+    (ServiceClass::InitServer, ServiceClass::NetPolicyServer),
+    (ServiceClass::NetPolicyServer, ServiceClass::InitServer),
+    (ServiceClass::NetPolicyServer, ServiceClass::NetworkServer),
+    (ServiceClass::NetworkServer, ServiceClass::NetPolicyServer),
     // Exosh <-> core & UI services (FIX-03: removed direct Exosh <-> MemoryServer,
     // DeviceServer, SchedulerServer, and Exosh -> InitServer edges)
     (ServiceClass::Exosh, ServiceClass::FbServer),
@@ -173,7 +180,7 @@ static POLICY: &[(ServiceClass, ServiceClass)] = &[
 ];
 
 const _: () = assert!(
-    POLICY.len() == 118,
+    POLICY.len() == 122,
     "IPC policy Ring 1 doit rester synchronisée avec Architecture v7"
 );
 
@@ -211,6 +218,7 @@ pub(crate) fn is_ring1_trusted_class(class: ServiceClass) -> bool {
             | ServiceClass::ExoShield
             | ServiceClass::AudioServer
             | ServiceClass::UsbServer
+            | ServiceClass::NetPolicyServer
     )
 }
 

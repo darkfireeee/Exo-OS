@@ -76,7 +76,7 @@ pub(in crate::syscall::net_bridge) fn make_msg_for(
         arg2,
         arg3,
         arg4,
-        _reserved: [0; 8],
+        subject: super::resolve::image_subject_of(sender_pid),
     }
 }
 

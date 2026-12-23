@@ -16,6 +16,7 @@ mod client;
 mod roots;
 mod roots_pubkey;
 mod server;
+mod session;
 mod tcp;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use server::{
     ed25519_spki, serve_one, server_config, server_config_with, ServeSummary, TlsSigner,
     ED25519_SPKI_PREFIX, MAX_REQUEST,
 };
+pub use session::{dns_tcp_frame_len, ClientSession, MAX_PENDING};
 pub use tcp::{ExoTcp, ExoTcpListener};
 
 pub use rustls;

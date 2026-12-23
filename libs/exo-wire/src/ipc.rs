@@ -27,6 +27,8 @@ pub const LOOPBACK_DRIVER_ENDPOINT: u64 = 15;
 pub const AUDIO_SERVER_ENDPOINT: u64 = 16;
 pub const PS2_DRIVER_IRQ_CHANNEL: u64 = 17;
 pub const USB_SERVER_ENDPOINT: u64 = 18;
+/// Network policy Arbiter (`net_policy_server`).
+pub const NET_POLICY_SERVER_ENDPOINT: u64 = 19;
 pub const FB_SERVER_ENDPOINT: u64 = 20;
 pub const E1000_DRIVER_ENDPOINT: u64 = 21;
 

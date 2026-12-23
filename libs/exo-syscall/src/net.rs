@@ -201,3 +201,23 @@ pub fn epoll_wait(epfd: i32, events: &mut [EpollEvent], timeout_ms: i32) -> SysR
     };
     decode_ret(ret)
 }
+
+/// `net_resolve`: resolve `name` through the network policy Arbiter (network/TLS
+/// plan, phase 4). Writes IPv4 addresses (network byte order) into `out` and
+/// returns how many. The addresses are admitted for the caller's next
+/// `connect`; `EACCES` means no Pact covers the name for this program.
+#[inline]
+pub fn resolve(name: &[u8], port: u16, out: &mut [[u8; 4]]) -> SysResult<usize> {
+    let ret = unsafe {
+        abi::syscall6(
+            abi::SYS_NET_RESOLVE,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            port as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+            0,
+        )
+    };
+    decode_ret(ret).map(|n| n as usize)
+}

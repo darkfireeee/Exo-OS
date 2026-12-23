@@ -104,6 +104,7 @@ pub const SVC_EXOSH: u8 = 14;
 pub const SVC_EXO_COMPOSITOR: u8 = 15;
 pub const SVC_AUDIO_SERVER: u8 = 16;
 pub const SVC_USB_SERVER: u8 = 17;
+pub const SVC_NET_POLICY_SERVER: u8 = 18;
 pub const SVC_UNKNOWN: u8 = 255;
 
 /// Encodes a bounded `SYS_IPC_SEND` timeout flag word without colliding with

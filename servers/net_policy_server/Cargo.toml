@@ -1,0 +1,26 @@
+[package]
+name              = "exo-net-policy-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description       = "Exo-OS network policy Arbiter (net_policy_server): signed Pacts, name resolution, admissions (network/TLS plan phase 4)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "exo-net-policy-server"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("exo"))'] }
+
+[dependencies]
+exo-syscall-abi = { path = "../syscall_abi" }
+exo-syscall = { path = "../../libs/exo-syscall" }
+exo-netpolicy = { path = "../../libs/exo-netpolicy" }
+exo-tls-client = { path = "../../libs/exo-tls-client" }

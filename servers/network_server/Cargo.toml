@@ -22,3 +22,4 @@ baremetal-bin = []
 spin.workspace = true
 smoltcp.workspace = true
 exo-syscall-abi = { path = "../syscall_abi" }
+exo-netpolicy = { path = "../../libs/exo-netpolicy", default-features = false }

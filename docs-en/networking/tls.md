@@ -1,7 +1,8 @@
 # TLS for Exo-OS applications
 
 Status: network/TLS plan phases 0–3, 5 and 6 (December 2026). Phase 4
-(`NameBoundTls` Pact in the Arbiter) is not implemented.
+(Pacts, Arbiter and admissions): see [netpolicy.md](netpolicy.md); `tlsget`
+accepts a host name, resolved under the caller's Pact.
 
 ## Layout
 

@@ -42,6 +42,7 @@ members = [
     "servers/ipc_router",
     "servers/memory_server",
     "servers/network_server",
+    "servers/net_policy_server",
     "servers/scheduler_server",
     "servers/syscall_abi",
     "servers/input_server",
@@ -52,6 +53,7 @@ members = [
     "tools/exofs_mkroot",
     "tools/kernel_signer",
     "tools/tls_roots",
+    "tools/net_pacts",
 ]
 # libs/ manages its own Cargo.toml workspace with its std sub-crates.
 # library/std is the rust-lang/rust/library/std fork built via -Z build-std.
