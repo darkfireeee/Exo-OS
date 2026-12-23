@@ -108,7 +108,7 @@ Security initialization is orchestrated by `security_init(kaslr_entropy, phys_ba
 
 `lifecycle::production_security_status()` evaluates three conditions that must all be `true` for `is_hardened()`:
 - `strict_exec_signatures` — Cargo feature `strict_exec_signatures` (rejects unsigned binaries in `do_execve()` instead of warning).
-- `secure_boot_enforced` — `integrity_check::secure_boot::enforcement_enabled()`.
+- `secure_boot_enforced` — `integrity_check::is_chain_verified()`: UEFI Secure Boot is enforcing **and** `exo-boot` checked the kernel signature. Always false when GRUB starts the kernel.
 - `reference_hashes_embedded` — `!exophoenix::forge::kernel_a_hash_is_zero()`.
 
 ---
@@ -175,7 +175,7 @@ ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Arg
 
 ## 6. Known Gaps & Deployment-Dependent Items
 
-- **`secure_boot` attestation wiring** — `verify_boot_attestation()` is implemented in `integrity_check/secure_boot.rs`, but `exo-boot` does not yet pass a signed `BootAttestation` at early boot, so `is_chain_verified()` remains `false` until wired.
+- **Root filesystem** — the boot chain ends at the kernel. Files of the ExoFS root are not signed: `strict_exec_signatures` only restricts execution to system paths.
 - **`code_signing` PKI provisioning** — `verify_module_signature()` is real (BLAKE3 + Ed25519 strict verification) with compile-time guards against test/zero keys, but production key provisioning and loader enforcement remain deployment-dependent.
 - **Default dev build flags** — `strict_exec_signatures` is disabled by default; production builds must pass `--features strict_exec_signatures`.
 - **TLA+ abstract models scope** — TLA+ models (`ExoShield.tla`, `ExoShield_v1.tla`, `SmpBoot.tla`, `ExoPhoenixHandoff.tla`) check abstract kernel/boot invariants via TLC / Monte Carlo simulation, **not** the Rust binary or the logical Stratum 1 `exo_shield` scanning engine.

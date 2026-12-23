@@ -75,6 +75,13 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* ExoFS utilise la copie commune, qui vérifie chaque page (`exofs/syscall/validation.rs`). Cas `uptr` du banc.
 - [x] **SEC-02 · CRITICAL · Exécuté — Le noyau ignorait la lecture seule des pages.** `CR0.WP` valait 0 sur les 4 cœurs : le noyau pouvait écraser son propre code, ou une page partagée entre processus. Sous QEMU, les autres cœurs tournaient aussi avec leurs caches coupés (`CR0.CD = 1`).
   *Corrigé :* `init_cr0()` sur chaque cœur. Vérifié sur les 4 cœurs.
+- [x] **SEC-03 · CRITICAL · Exécuté — Le démarrage vérifié n'existait que sur le papier.** `exo-boot` refusait bien un noyau altéré, mais ne savait pas démarrer un noyau valide : mauvaise adresse de chargement, ni segments ni physmap pour le noyau, tables de pages actives déclarées libres. Aucune commande ne fabriquait d'image. Le noyau se disait pourtant protégé par Secure Boot, même lancé par GRUB.
+  *Corrigé :* `make uefi-image` et `make test-verified-boot` (8 cas, avec et sans Secure Boot). Un noyau non signé est refusé par défaut, et le noyau affiche ce qui a été vérifié. L'attestation signée prévue est retirée : `exo-boot` n'a aucun endroit où cacher une clé privée.
+- [x] **SEC-04 · MAJOR · Exécuté — Lancé par `exo-boot`, le noyau recyclait les tables ACPI avant de les lire.** Il ne voyait qu'un cœur sur quatre et pas de VT-d.
+  *Corrigé :* cette mémoire n'est plus rendue à l'allocateur (`memory_map.rs`).
+- [ ] **SEC-05 · CRITICAL · Lu — La racine ExoFS n'est pas signée.** La chaîne s'arrête au noyau : qui peut écrire sur le disque peut remplacer `init` ou un serveur. `strict_exec_signatures` ne vérifie que le chemin du fichier, malgré son nom.
+- [x] **FS-01 · MAJOR · Exécuté — La partition ExoFS d'un disque GPT n'était jamais trouvée.** La table était lue en blocs de 4096 octets au lieu de secteurs de 512.
+  *Corrigé :* `partition_scan.rs`, 3 nouveaux tests.
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
   *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
@@ -153,7 +160,8 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [ ] **HW-01 · MAJOR · Lu — VT-d ne couvre que les bus PCI 0 à 3** (`STATIC_CONTEXT_BUSES = 4`, `intel_vtd.rs:195`). Sur une vraie machine, un NVMe ou une carte réseau sur un bus supérieur verrait ses DMA bloqués.
 - [ ] **HW-02 · MAJOR · Lu — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB passe en passthrough (`intel_vtd.rs:740` et `:884`).
 - [ ] **HW-03 · MAJOR · Lu — Sans passthrough matériel (`ECAP.PT`), la traduction n'est jamais activée** (`intel_vtd.rs:859`). Seul `tes=0` dans le log le signale.
-- [ ] **HW-04 · MAJOR · Lu — La SSR (`0x0100_0000`) n'est pas réservée auprès de l'UEFI.** `exo-boot` n'alloue à adresse fixe que pour KASLR (`exo-boot/src/main.rs:141`).
+- [x] **HW-04 · MAJOR · Exécuté — La SSR (`0x0100_0000`) n'était pas réservée auprès de l'UEFI.**
+  *Corrigé :* `exo-boot` réserve toute la zone du noyau, SSR comprise (1 à 95 Mio), ou refuse de démarrer en nommant ce que le firmware y garde.
 - [x] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.
   *Correction :* décider entre F10 sans réseau et une carte PCIe documentée (par exemple i210 ou 82574L, à valider).
   *Corrigé :* la nouvelle checklist (`docs/HARDWARE_COMPATIBILITY.md`, PR 6) vise le NVMe et une seule carte réseau documentée. Le choix de la carte reste ouvert (question 2).
@@ -163,6 +171,9 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [x] **HW-07 · CRITICAL · Exécuté — Le noyau plantait au démarrage sur un processeur avec CET.** `#GP` à l'activation, dans Bochs 3.0 (modèle Tiger Lake) ; le même noyau démarre sur un modèle sans CET. La checklist F10 demandait justement un tel processeur.
   *Corrigé :* CET reste éteint (`KERNEL_CET_READY = false`, `exocage.rs`), le démarrage le signale et les documents publics ne le présentent plus comme actif.
 - [ ] **HW-08 · MAJOR · Lu — CET n'est pas réellement pris en charge.** Il manque une pile fantôme valide avant l'activation, `SETSSBSY`/`CLRSSBSY` à l'entrée et à la sortie des appels système, le changement de pile fantôme entre tâches, la table des piles d'interruption, `ENDBR64` et `IA32_PL3_SSP` par thread. La reprise après blocage devra aussi corriger la pile fantôme.
+
+- [ ] **HW-09 · MAJOR · Lu — Par `exo-boot`, le noyau ne trouve sa racine que sur un disque VirtIO ou IDE** (`exofs/lifecycle.rs`). Sur une machine NVMe ou SATA, il s'arrêterait avant le shell. L'ISO GRUB y échappe car elle charge la racine en mémoire.
+  *Correction :* faire charger l'image racine par `exo-boot`, et vérifier sa signature au passage. Cela règle aussi SEC-05.
 
 ---
 

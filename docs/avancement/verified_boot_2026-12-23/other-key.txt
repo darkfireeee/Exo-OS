@@ -1,0 +1,8 @@
+BdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x3,0x0)
+BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x3,0x0)
+Exo-Boot v0.1.0  UEFI 1920x1080
+GPT: ESP@Some(2048) ExoFS-ROOT@Some(264192) (131072 sect) ExoFS-DATA@None
+Kernel: 31469424 bytes
+[PANIC]: panicked at src/kernel_loader/verify.rs:165:38:
+BOOT-02 : image kernel ALTEREE (signature presente mais invalide) — demarrage REFUSE
+--- port 0xE9
