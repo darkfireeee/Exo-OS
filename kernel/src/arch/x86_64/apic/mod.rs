@@ -78,7 +78,8 @@ pub fn init_apic_system() {
 pub fn init_ap_local_apic() {
     match apic_mode() {
         ApicMode::X2Apic => {
-            // AP already in x2APIC if global mode is x2APIC.
+            // Firmware may have switched the BSP only: every CPU must use the same mode.
+            x2apic::enable_x2apic();
             x2apic::mask_all_lvt_x2apic();
         }
         ApicMode::XApic => {
