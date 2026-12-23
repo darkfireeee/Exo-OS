@@ -30,9 +30,12 @@ Fautes injectées **depuis l'hôte** par le stub GDB de QEMU, dans l'image `make
 | `mirror` | Comme `text`, mais la copie de référence est corrompue aussi | Non testé | Arrêt franc, raison affichée (voulu) |
 | `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Tâche tuée au bout de 10 s, shell vivant** (2 cœurs ou plus) |
 | `deadlock-lock` | Même blocage, avec un verrou noyau tenu | Non testé | Arrêt franc, raison affichée (voulu) |
+| `loop` | Boucle infinie, interruptions actives | Système mort, rien détecté | **Tâche tuée au bout de 10 s, shell vivant**, même sur un seul cœur |
+| `loop-lock` | Même boucle, avec un verrou noyau tenu | Non testé | Raison affichée, tâche laissée en place : le système reste figé tant qu'elle boucle (voulu) |
+| `uptr` | Un programme donne à ExoFS une adresse du noyau comme tampon, puis une page en lecture seule | **Les deux sont écrites** | **Refusé (`EFAULT`)**, shell vivant |
 
-**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, sortie d'un blocage avec interruptions coupées (2 cœurs ou plus), bascule commandée, réparation du code noyau corrompu, après une faute ou pendant une bascule commandée.
-**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, boucle du noyau avec interruptions actives, détection immédiate d'une corruption qui ne provoque aucune faute.
+**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, sortie d'un blocage avec interruptions coupées (2 cœurs ou plus) ou d'une boucle avec interruptions actives, bascule commandée, réparation du code noyau corrompu, après une faute ou pendant une bascule commandée.
+**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, intégrité du flot de contrôle par le matériel (CET), détection immédiate d'une corruption qui ne provoque aucune faute.
 
 Rejouer un cas :
 
@@ -66,7 +69,12 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **PHX-04 · MAJOR · Exécuté — Un blocage avec interruptions coupées n'était jamais détecté.**
   *Corrigé :* le cœur 1 surveille le battement du cœur 0 (`stall_watch.rs`). Après 10 s sans progrès, il lui envoie une NMI, et la tâche bloquée suit la même politique qu'une faute : tuée, ou arrêt franc si elle tient un verrou.
   *Marge :* sous TCG, le plus long silence mesuré du battement est de 63 ms pour des lectures et copies de 2 Mo, et de 214 ms pour une bascule.
-  *Limites :* rien n'est surveillé sur une machine à un seul cœur (le démarrage le signale). Une boucle du noyau avec les interruptions actives n'est pas détectée. Sur un processeur avec la pile fantôme CET active en Ring 0, le retour modifié de la NMI devrait lever `#CP`, donc un arrêt franc au lieu d'une reprise (lu, non testé).
+  *Boucle avec interruptions actives :* le timer du cœur 0 la détecte lui-même après 10 s passées dans le noyau sans appel système, changement de tâche ni retour au programme. Même politique, sauf qu'une tâche impossible à tuer est signalée et laissée en place : elle peut encore finir, mais le système reste figé d'ici là.
+  *Limite :* un blocage avec interruptions coupées n'est pas surveillé sur une machine à un seul cœur (le démarrage le signale).
+- [x] **SEC-01 · CRITICAL · Exécuté — Un programme pouvait faire écrire le noyau dans sa propre mémoire.** Les appels système ExoFS (500 et suivants) vérifiaient seulement que l'adresse du tampon était sous 128 To, or le noyau est chargé vers 1 Mo. L'écriture a été démontrée ; la lecture passait par la même vérification (lu). Une adresse non mappée tuait aussi le programme au lieu de renvoyer une erreur.
+  *Corrigé :* ExoFS utilise la copie commune, qui vérifie chaque page (`exofs/syscall/validation.rs`). Cas `uptr` du banc.
+- [x] **SEC-02 · CRITICAL · Exécuté — Le noyau ignorait la lecture seule des pages.** `CR0.WP` valait 0 sur les 4 cœurs : le noyau pouvait écraser son propre code, ou une page partagée entre processus. Sous QEMU, les autres cœurs tournaient aussi avec leurs caches coupés (`CR0.CD = 1`).
+  *Corrigé :* `init_cr0()` sur chaque cœur. Vérifié sur les 4 cœurs.
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
   *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
@@ -149,7 +157,12 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [x] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.
   *Correction :* décider entre F10 sans réseau et une carte PCIe documentée (par exemple i210 ou 82574L, à valider).
   *Corrigé :* la nouvelle checklist (`docs/HARDWARE_COMPATIBILITY.md`, PR 6) vise le NVMe et une seule carte réseau documentée. Le choix de la carte reste ouvert (question 2).
-- [ ] **HW-06 · MAJOR · Lu — En mode x2APIC, le timer local est programmé par l'interface xAPIC.** `init_timer` (`local_apic.rs`) écrit en MMIO, inactif dans ce mode. Si le firmware démarre en x2APIC, ni l'ordonnanceur ni la surveillance des blocages n'auraient d'horloge.
+- [x] **HW-06 · MAJOR · Exécuté — Le noyau ne démarrait pas si le firmware laissait le mode x2APIC actif.** Plus grave que prévu : `#GP` dès l'initialisation de l'APIC, avant même la question de l'horloge.
+  *Corrigé :* tous les accès à l'APIC local passent par les MSR dans ce mode (`local_apic.rs`, `exonmi.rs`), et chaque cœur adopte le mode du premier. Vérifié sous QEMU 10.2.1 TCG, 4 cœurs, jusqu'au shell.
+  *Limite :* les interruptions entre cœurs visent des identifiants sur 8 bits, donc 255 au plus.
+- [x] **HW-07 · CRITICAL · Exécuté — Le noyau plantait au démarrage sur un processeur avec CET.** `#GP` à l'activation, dans Bochs 3.0 (modèle Tiger Lake) ; le même noyau démarre sur un modèle sans CET. La checklist F10 demandait justement un tel processeur.
+  *Corrigé :* CET reste éteint (`KERNEL_CET_READY = false`, `exocage.rs`), le démarrage le signale et les documents publics ne le présentent plus comme actif.
+- [ ] **HW-08 · MAJOR · Lu — CET n'est pas réellement pris en charge.** Il manque une pile fantôme valide avant l'activation, `SETSSBSY`/`CLRSSBSY` à l'entrée et à la sortie des appels système, le changement de pile fantôme entre tâches, la table des piles d'interruption, `ENDBR64` et `IA32_PL3_SSP` par thread. La reprise après blocage devra aussi corriger la pile fantôme.
 
 ---
 

@@ -1,0 +1,24 @@
+shell reached after 5 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x185ed0
+vCPU0 stopped in Ring 0, pid 22, at exo_os_kernel::syscall::handlers::creds_info::sys_uname+0x0
+rip -> 0x10417b, existing `ud2` bytes 0f0b (after __exo_sigreturn_trampoline+0x9); .text untouched
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+    | [ExoPhoenix] Faute Ring 0 : Invalid Opcode kernel pid=0x0000000000000016 rip=0x000000000010417b -> tâche tuée, noyau maintenu
+    | exosh:/$  e c h o   a f t e r 0  
+    | after0
+    | exosh:/$
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x143d02 exo_os_kernel::arch::x86_64::run_scheduler_idle+0x32
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x212db2 ap_entry+0x6b2
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x212cd3 ap_entry+0x5d3
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x212cd3 ap_entry+0x5d3
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 1
+shell answers after injection: True
+VERDICT: SURVIVED

@@ -6,7 +6,7 @@ Exo-OS implements a defense-in-depth security model combining verified boot, har
 >
 > | Component | Location | Privilege / Scope | Responsibility |
 > |---|---|---|---|
-> | **ExoShield v1.0 (kernel)** | `kernel/src/security/exo*.rs` | Ring 0 (boot & runtime) | Hardware invariants (IOMMU, CET, PKS), temporal capabilities, chained P0 ledger, NMI watchdog |
+> | **ExoShield v1.0 (kernel)** | `kernel/src/security/exo*.rs` | Ring 0 (boot & runtime) | Hardware invariants (IOMMU, PKS), temporal capabilities, chained P0 ledger, NMI watchdog |
 > | **`exo_shield` server** | `servers/exo_shield/` | Logical Stratum 1 (DPL 3), IPC endpoint `10` | NGAV scan engine, signature updates, behavioral/ML detection, quarantine, forensics |
 > | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0 dual-kernel (A/B) | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
 
@@ -78,7 +78,7 @@ kernel/src/security/
 ├── zero_trust/           # Per-PID lock-free restriction store + MLS policy engine
 ├── exoseal.rs            # Reverse-order boot seal + static NIC IOMMU policy
 ├── exoveil.rs            # Intel PKS (IA32_PKRS) domain revocation
-├── exocage.rs            # Intel CET Shadow Stack + IBT + #CP trap handler
+├── exocage.rs            # Intel CET Shadow Stack + IBT + #CP trap handler (not enabled yet)
 ├── exokairos.rs          # Hidden-deadline temporal capabilities (HMAC-BLAKE3)
 ├── exoledger.rs          # BLAKE3-chained tamper-evident audit log (immutable P0 zone)
 ├── exoargos.rs           # Fixed-point PMC anomaly snapshot hook on context switch
@@ -89,7 +89,7 @@ kernel/src/security/
 
 Security initialization is orchestrated by `security_init(kaslr_entropy, phys_base)` in strict order (`SEC-INIT-01`, `SEC-INIT-02`). It brackets core initialization between `exoseal_boot_phase0()` and `exoseal_boot_complete()`, publishing `SECURITY_READY` with `Release` semantics (read with `Acquire` by APs and runtime checks):
 
-1. `exoseal::exoseal_boot_phase0()` — locks NIC IOMMU policy, initializes PKS default-deny (`exoveil`), enables global CET (`exocage`), arms boot watchdog, verifies P0 invariants.
+1. `exoseal::exoseal_boot_phase0()` — locks NIC IOMMU policy, initializes PKS default-deny (`exoveil`), leaves CET off until the kernel supports it (`exocage`), arms boot watchdog, verifies P0 invariants.
 2. `integrity_init()` — computes baseline BLAKE3 hashes for `.text` and `.rodata` before IRQs and measures boot sections into `secure_boot`.
 3. `capability::init_capability_subsystem()` — initializes capability tables and revocation tracking.
 4. `crypto_init()` — initializes the multi-source CSPRNG (`RDSEED`/`RDRAND` + TSC jitter + stack pointer, BLAKE3-conditioned).
@@ -100,7 +100,7 @@ Security initialization is orchestrated by `security_init(kaslr_entropy, phys_ba
 9. `exokairos::init_kernel_secret()` — seeds the 32-byte kernel-only HMAC secret from `rng_fill` (falling back to BLAKE3 over `kaslr_entropy || phys_base || tsc` only if RNG fails).
 10. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
 11. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
-12. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active.
+12. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
 13. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
 14. `warn_if_not_production_hardened()` — emits a boot warning if any of the three production hardening flags is inactive.
 

@@ -13,8 +13,8 @@ Exo-OS has **two distinct components** named ExoShield. They are complementary l
 
 | Threat Class | Vector | Outcome |
 |---|---|---|
-| Classic malware / rootkit | DPL 3 execution (Stratum 1–2) | Blocked (Rust isolation + IOMMU + CET) |
-| ROP / JOP / gadget chains | Control-flow hijacking | Structurally prevented (hardware CET Shadow Stack + IBT) |
+| Classic malware / rootkit | DPL 3 execution (Stratum 1–2) | Blocked (Rust isolation + IOMMU) |
+| ROP / JOP / gadget chains | Control-flow hijacking | **Not prevented by hardware**: CET is not enabled yet (see ExoCage) |
 | Driver → kernel escalation | DMA pivoting | Default-deny on unenumerated BDFs & `edu` (`F7`); strict translated NIC domain tracked in Phase 3 (`docs/SECURITY_MODEL.md`) |
 | Credential harvesting | Kernel memory reads | Blocked (PKS domain revocation, constant-time MSR write) |
 | Unauthorized NIC exfiltration | Socket / MMIO / DMA | Policy locked at boot (`exoseal`); hardware translated NIC VT-d domain tracked in Phase 3 |
@@ -22,7 +22,7 @@ Exo-OS has **two distinct components** named ExoShield. They are complementary l
 | Stratum 1 lateral movement | Unauthorized IPC | Blocked (118-route static `ipc_policy` allowlist) |
 | Privilege accumulation | Persistent capabilities | Bounded (`exokairos` monotonic budgets & hidden TTLs) |
 | Post-attack trace erasure | Audit log tampering | Blocked (`exoledger` immutable P0 zone + BLAKE3 chain) |
-| Control-flow violation | Any CET fault | Detected + immediate ExoPhoenix handoff (`#CP` vector 21) |
+| Control-flow violation | Any CET fault | Not detected while CET is off; the `#CP` handler (vector 21) exists but cannot fire |
 
 Explicitly out of scope:
 - Targeted Rowhammer attacks on non-ECC DRAM (ECC recommended).
@@ -35,7 +35,7 @@ Explicitly out of scope:
 |---|---|---|
 | **ExoSeal** | `exoseal.rs` | Reverse-order boot (`exoseal_boot_phase0` / `exoseal_boot_complete`), static NIC IOMMU DMA policy (`0x0A00_0000..0x0B00_0000`, locked against runtime modification), `verify_p0_fixes()`. Failure logs `BootSealViolation` to `ExoLedger` and triggers SSR handoff. |
 | **ExoVeil** | `exoveil.rs` | Intel PKS (`IA32_PKRS`, MSR `0x6E1`) protection keys across domains `Default` (`0`), `Caps` (`1`), `Credentials` (`2`), and `TcbHot` (`4`). Revocation updates the MSR without TLB shootdowns. Active statically at boot and on ExoPhoenix handoff (`exoveil_revoke_all_on_handoff`). |
-| **ExoCage** | `exocage.rs` | Intel CET Shadow Stack + IBT (`CR4.CET`, `IA32_U_CET` `0x6A0`, `IA32_S_CET` `0x6A2`, `IA32_PL0_SSP` `0x6A4`, `IA32_INTERRUPT_SSP_TABLE` `0x6A8`). Allocates shadow stacks with a busy-bit supervisor token (Intel CET §3.4) stored in TCB `_cold_reserve[144]` (preserving hardcoded GI-01 offsets). `#CP` handler logs `CpViolation` to P0 and immediately raises `HANDOFF_FREEZE_REQ`. |
+| **ExoCage** | `exocage.rs` | **Not enabled** (`KERNEL_CET_READY = false`): the kernel has no live supervisor shadow stack, no `SETSSBSY` on system call entry and no `ENDBR64` targets, so turning CET on crashed the CPU at boot. A CET-capable CPU boots with `DEGRADED_NO_CET` recorded. Existing code: Intel CET Shadow Stack + IBT (`CR4.CET`, `IA32_U_CET` `0x6A0`, `IA32_S_CET` `0x6A2`, `IA32_PL0_SSP` `0x6A4`, `IA32_INTERRUPT_SSP_TABLE` `0x6A8`). Allocates shadow stacks with a busy-bit supervisor token (Intel CET §3.4) stored in TCB `_cold_reserve[144]` (preserving hardcoded GI-01 offsets). `#CP` handler logs `CpViolation` to P0 and immediately raises `HANDOFF_FREEZE_REQ`. |
 | **ExoKairos** | `exokairos.rs` | Inline constant-time temporal capabilities (`TemporalCap`). The real `deadline_tsc` is **never** exposed in the token; it lives in a kernel-only table, while the token carries a 16-byte truncated `HMAC-BLAKE3(oid \|\| deadline_tsc \|\| KERNEL_SECRET)` MAC. Atomic call and byte budgets decrement without IPC. Default TTLs: `NETWORK_SEND` 5 s, `FILE_WRITE` 30 s, `EXEC` 1 s, `IPC_CALL` 60 s, default 5 min. |
 | **ExoLedger** | `exoledger.rs` | Append-only BLAKE3-chained audit log stored in SSR (`SSR_LOG_AUDIT_OFFSET = 0x8000`, 16 KiB). Contains an immutable P0 zone (`P0_ZONE_ENTRIES = 16`, never overwritten — saturates cleanly) for critical events (`CpViolation`, `IommuFault`, `HandoffTriggered`, `BootSealViolation`, `WatchdogExpired`) plus a circular ring buffer for operational events. ISR-safe (atomics, no allocation). |
 | **ExoArgos** | `exoargos.rs` | Minimal PMC telemetry hook installed on `context_switch` out (`IA32_FIXED_CTR0`, `IA32_FIXED_CTR1`, L3 misses, branch mispredicts, RDTSCP). Uses fixed-point integer math (zero `f64`), comparing against `DECEPTION_THRESHOLD = 3500` (0.35 fixed-point) and logging anomalies to `ExoLedger`. |
@@ -48,7 +48,7 @@ Explicitly out of scope:
 Phase 0: exoseal_boot_phase0()
   ├─ configure_nic_iommu_policy()     (static DMA whitelist, locked)
   ├─ exoveil_init()                   (PKS domains revoked default-deny)
-  ├─ exocage_global_enable()          (CR4.CET + IA32_S_CET Shadow Stack + IBT)
+  ├─ exocage_global_enable()          (refused: the kernel does not support CET yet)
   ├─ arm_watchdog(500 ms)             (boot-phase watchdog)
   └─ verify_p0_fixes()                (fail → BootSealViolation + SSR handoff)
 

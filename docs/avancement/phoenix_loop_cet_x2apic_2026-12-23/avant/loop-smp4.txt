@@ -1,0 +1,20 @@
+shell reached after 3 s
+shell round-trip OK before injection
+injection point: sys_uname = 0x185c50
+vCPU0 stopped in Ring 0, pid 22, at exo_os_kernel::syscall::handlers::creds_info::sys_uname+0x0
+IF=1, rip -> 0x109ad0 (`jmp $`, core::ptr::drop_in_place::<alloc::collections::btree::map::BTreeMap<exo_os_kernel::fs::exofs::core::types::BlobId, exo_os_kernel::fs::exofs::syscall::object_store::PersistedBlobMapping>>+0x310)
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x109ad0 core::ptr::drop_in_place::<alloc::collections::btree::map::BTreeMap<exo_os_kernel::fs::exofs::core::types::BlobId, exo_os_kernel::fs::exofs::syscall::object_store::PersistedBlobMapping>>+0x310
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x210a52 ap_entry+0x6a2
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2109d3 ap_entry+0x623
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=1 rip=0x2109d3 ap_entry+0x623
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 0
+shell answers after injection: False
+VERDICT: DID NOT SURVIVE

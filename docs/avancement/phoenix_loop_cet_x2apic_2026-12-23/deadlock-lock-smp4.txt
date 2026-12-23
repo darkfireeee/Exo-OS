@@ -1,0 +1,22 @@
+shell reached after 4 s
+shell round-trip OK before injection
+injection point: OpenFileTable>::close_on_exec = 0x118a90
+vCPU0 stopped in Ring 0, pid 22, at <exo_os_kernel::process::core::pcb::file_table::OpenFileTable>::close_on_exec+0x0
+IF=0, rip -> 0x109bb0 (`jmp $`, core::ptr::drop_in_place::<alloc::collections::btree::map::BTreeMap<exo_os_kernel::fs::exofs::core::types::BlobId, exo_os_kernel::fs::exofs::syscall::object_store::PersistedBlobMapping>>+0x310)
+guest 0xE9 output after injection:
+    |  
+    | exosh:/$  u n a m e  
+    | [ExoPhoenix] Faute Ring 0 : blocage, interruptions coupées pid=0x0000000000000016 rip=0x0000000000109bb0 -> arrêt, verrou noyau tenu
+vCPU0: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+vCPU1: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+vCPU2: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+vCPU3: 1 distinct state(s) in 4 samples
+    CPL0 IF=0 rip=0x1444a2 exo_os_kernel::arch::x86_64::halt_cpu+0x2
+RESURRECTION_OK printed: False
+tasks killed by ExoPhoenix: 0
+shell answers after injection: False
+VERDICT: DID NOT SURVIVE
+EXPECTED HALT: explicit reason given
