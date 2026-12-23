@@ -3,15 +3,16 @@
 //! Triggers the ExoFS GC: identifies orphan blobs, frees space.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
+use super::blob_names;
 use super::object_fd::OBJECT_TABLE;
 use super::object_store;
+use super::task_lock::{TaskLock, TaskLockGuard};
 use super::validation::{
     copy_struct_from_user, exofs_err_to_errno, write_user_struct, CapabilityType, EFAULT,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use crate::fs::exofs::path::path_index::PathIndex;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -20,8 +21,6 @@ use alloc::vec::Vec;
 
 pub const GC_MAX_BLOBS_PER_RUN: usize = 4096;
 pub const GC_TOMBSTONE_MAGIC: u32 = 0x54_4F_4D_42; // "TOMB"
-const PATH_INDEX_KIND_DIR: u8 = 0;
-const GC_QUEUE_FLAG_RUNNING: u32 = 0x0001;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public structs
@@ -59,49 +58,38 @@ pub struct GcResult {
 const _: () = assert!(core::mem::size_of::<GcResult>() == 32);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Global GC Queue (protected by an atomic spinlock)
+// Global GC lock
 // ─────────────────────────────────────────────────────────────────────────────
 
-use core::sync::atomic::{AtomicU32, Ordering};
-static GC_LOCK: AtomicU32 = AtomicU32::new(0);
+/// One collection at a time.
+static GC_LOCK: TaskLock = TaskLock::new();
 
-fn gc_lock_acquire() -> bool {
-    GC_LOCK
-        .compare_exchange(
-            0,
-            GC_QUEUE_FLAG_RUNNING,
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        )
-        .is_ok()
-}
-
-fn gc_lock_release() {
-    GC_LOCK.store(0, Ordering::Release);
+fn gc_lock() -> ExofsResult<TaskLockGuard<'static>> {
+    GC_LOCK.try_lock().ok_or(ExofsError::GcQueueFull)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Decides whether a blob is an orphan without losing the ExoFS root.
+/// Returns those of `blobs` that can be deleted: marked as deleted, closed, and without
+/// any name.
 ///
-/// The old heuristic "no open fd == orphan" deleted directories and files
-/// reachable from `/`, because PathIndex entries do not hold an open fd.
-/// The GC now collects only candidates explicitly marked tombstone and unreachable.
-fn is_orphan(blob_id: &BlobId) -> bool {
-    let reachable = match collect_reachable_path_blobs() {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    is_orphan_with_reachable(blob_id, &reachable)
-}
-
-fn is_orphan_with_reachable(blob_id: &BlobId, reachable: &[BlobId]) -> bool {
-    if reachable_contains(reachable, blob_id) || is_open(blob_id) {
-        return false;
+/// The mark is the beginning of the content, so any user file may have it. Only the
+/// names tell: every directory is searched, on disk if it is not in the cache. If one
+/// cannot be read, a name may be hiding in it, so this fails and nothing is deleted.
+fn orphans(blobs: &[BlobId]) -> ExofsResult<Vec<BlobId>> {
+    let mut marked: Vec<BlobId> = Vec::new();
+    for blob in blobs.iter().filter(|b| is_tombstone(b) && !is_open(b)) {
+        marked.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
+        marked.push(*blob);
     }
-    is_explicit_gc_candidate(blob_id)
+    if marked.is_empty() {
+        return Ok(marked);
+    }
+    // A file being moved would be missed if the names changed during the search.
+    let _names = blob_names::lock_names();
+    blob_names::without_name(&marked, blob_names::current_list)
 }
 
 fn is_open(blob_id: &BlobId) -> bool {
@@ -111,64 +99,9 @@ fn is_open(blob_id: &BlobId) -> bool {
         .unwrap_or(true)
 }
 
-fn is_explicit_gc_candidate(blob_id: &BlobId) -> bool {
-    is_tombstone(blob_id)
-}
-
-fn collect_reachable_path_blobs() -> ExofsResult<Vec<BlobId>> {
-    let root = BlobId::from_bytes_blake3(b"/");
-    let mut reachable: Vec<BlobId> = Vec::new();
-    let mut queue: Vec<BlobId> = Vec::new();
-    reachable
-        .try_reserve(16)
-        .map_err(|_| ExofsError::NoMemory)?;
-    queue.try_reserve(16).map_err(|_| ExofsError::NoMemory)?;
-    push_unique_blob(&mut reachable, root)?;
-    push_unique_blob(&mut queue, root)?;
-
-    let mut cursor = 0usize;
-    while cursor < queue.len() && reachable.len() < GC_MAX_BLOBS_PER_RUN {
-        let dir_blob = queue[cursor];
-        cursor = cursor.wrapping_add(1);
-
-        let Some(data) = BLOB_CACHE.get(&dir_blob) else {
-            continue;
-        };
-        let Ok(index) = PathIndex::from_bytes(&data) else {
-            continue;
-        };
-
-        for entry in index.entries() {
-            let child = BlobId(*entry.oid.as_bytes());
-            let inserted = push_unique_blob(&mut reachable, child)?;
-            if inserted && entry.kind == PATH_INDEX_KIND_DIR {
-                push_unique_blob(&mut queue, child)?;
-            }
-            if reachable.len() >= GC_MAX_BLOBS_PER_RUN {
-                break;
-            }
-        }
-    }
-
-    Ok(reachable)
-}
-
-fn push_unique_blob(out: &mut Vec<BlobId>, blob_id: BlobId) -> ExofsResult<bool> {
-    if reachable_contains(out, &blob_id) {
-        return Ok(false);
-    }
-    out.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
-    out.push(blob_id);
-    Ok(true)
-}
-
-fn reachable_contains(haystack: &[BlobId], needle: &BlobId) -> bool {
-    haystack.iter().any(|id| id == needle)
-}
-
 /// Returns the size of a blob as stored in the cache.
 fn blob_size(blob_id: &BlobId) -> u64 {
-    BLOB_CACHE.get(blob_id).map(|d| d.len() as u64).unwrap_or(0)
+    BLOB_CACHE.len(blob_id).unwrap_or(0) as u64
 }
 
 /// Checks whether a blob's epoch exceeds the threshold.
@@ -213,9 +146,7 @@ fn run_gc(args: &GcArgs) -> ExofsResult<GcResult> {
     if args.flags & !gc_flags::VALID_MASK != 0 {
         return Err(ExofsError::InvalidArgument);
     }
-    if !gc_lock_acquire() {
-        return Err(ExofsError::GcQueueFull);
-    }
+    let _guard = gc_lock()?;
 
     let dry = args.flags & gc_flags::DRY_RUN != 0;
     let aggressive = args.flags & gc_flags::AGGRESSIVE != 0;
@@ -225,29 +156,15 @@ fn run_gc(args: &GcArgs) -> ExofsResult<GcResult> {
         (args.max_blobs as usize).min(GC_MAX_BLOBS_PER_RUN)
     };
 
-    let candidates = match collect_candidates(max_blobs) {
-        Ok(v) => v,
-        Err(e) => {
-            gc_lock_release();
-            return Err(e);
-        }
-    };
-    let reachable = match collect_reachable_path_blobs() {
-        Ok(v) => v,
-        Err(e) => {
-            gc_lock_release();
-            return Err(e);
-        }
-    };
+    let candidates = orphans(&collect_candidates(max_blobs)?)?;
 
     let mut res = GcResult::default();
     res.dry_run = if dry { 1 } else { 0 };
     let mut i = 0usize;
     while i < candidates.len() {
         let bid = &candidates[i];
-        let orphan = is_orphan_with_reachable(bid, &reachable);
         let old_epoch = args.epoch_threshold > 0 && blob_epoch(bid) < args.epoch_threshold;
-        let should_collect = orphan && (aggressive || old_epoch || args.epoch_threshold == 0);
+        let should_collect = aggressive || old_epoch || args.epoch_threshold == 0;
         if should_collect {
             res.orphans_found = res.orphans_found.saturating_add(1);
             let sz = blob_size(bid);
@@ -260,7 +177,6 @@ fn run_gc(args: &GcArgs) -> ExofsResult<GcResult> {
         crate::scheduler::core::switch::maybe_yield_kthread();
         i = i.wrapping_add(1);
     }
-    gc_lock_release();
     Ok(res)
 }
 
@@ -306,89 +222,43 @@ pub fn sys_exofs_gc_trigger(
 // Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Counts blobs in the cache (excluding open fds).
+/// Counts the blobs of the cache that can be deleted.
 pub fn count_orphans() -> ExofsResult<usize> {
-    let all = BLOB_CACHE
-        .list_keys()
-        .map_err(|_| ExofsError::GcQueueFull)?;
-    let reachable = collect_reachable_path_blobs()?;
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < all.len() {
-        if is_orphan_with_reachable(&all[i], &reachable) {
-            count = count.saturating_add(1);
-        }
-        i = i.wrapping_add(1);
-    }
-    Ok(count)
+    Ok(list_orphans()?.len())
 }
 
 /// Estimates total reclaimable bytes.
 pub fn estimate_reclaimable() -> ExofsResult<u64> {
-    let all = BLOB_CACHE
-        .list_keys()
-        .map_err(|_| ExofsError::GcQueueFull)?;
-    let reachable = collect_reachable_path_blobs()?;
-    let mut total = 0u64;
-    let mut i = 0usize;
-    while i < all.len() {
-        if is_orphan_with_reachable(&all[i], &reachable) {
-            total = total.saturating_add(blob_size(&all[i]));
-        }
-        i = i.wrapping_add(1);
-    }
+    let total = list_orphans()?.iter().map(blob_size).fold(0u64, u64::saturating_add);
     Ok(total)
 }
 
 /// Returns true if the GC is currently running.
 pub fn gc_running() -> bool {
-    GC_LOCK.load(Ordering::Relaxed) != 0
+    GC_LOCK.is_locked()
 }
 
 /// Forces collection of a specific blob (if orphan).
 pub fn collect_one(blob_id: &BlobId) -> ExofsResult<bool> {
-    if !is_orphan(blob_id) {
+    let _guard = gc_lock()?;
+    if orphans(core::slice::from_ref(blob_id))?.is_empty() {
         return Ok(false);
     }
-    if !gc_lock_acquire() {
-        return Err(ExofsError::GcQueueFull);
-    }
     delete_blob(blob_id)?;
-    gc_lock_release();
     Ok(true)
 }
 
-/// Purges all blobs whose epoch is strictly less than `min_epoch`.
-/// RECUR-01 / OOM-02.
+/// Purges all orphans whose epoch is strictly less than `min_epoch`.
 pub fn purge_old_epochs(min_epoch: u64) -> ExofsResult<u64> {
-    if !gc_lock_acquire() {
-        return Err(ExofsError::GcQueueFull);
-    }
-    let all = match BLOB_CACHE.list_keys() {
-        Ok(v) => v,
-        Err(_) => {
-            gc_lock_release();
-            return Err(ExofsError::GcQueueFull);
-        }
-    };
-    let reachable = match collect_reachable_path_blobs() {
-        Ok(v) => v,
-        Err(e) => {
-            gc_lock_release();
-            return Err(e);
-        }
-    };
+    let _guard = gc_lock()?;
     let mut freed = 0u64;
-    let mut i = 0usize;
-    while i < all.len() {
-        let ep = blob_epoch(&all[i]);
-        if ep > 0 && ep < min_epoch && is_orphan_with_reachable(&all[i], &reachable) {
-            freed = freed.saturating_add(blob_size(&all[i]));
-            delete_blob(&all[i])?;
+    for blob in list_orphans()? {
+        let ep = blob_epoch(&blob);
+        if ep > 0 && ep < min_epoch {
+            freed = freed.saturating_add(blob_size(&blob));
+            delete_blob(&blob)?;
         }
-        i = i.wrapping_add(1);
     }
-    gc_lock_release();
     Ok(freed)
 }
 
@@ -510,6 +380,7 @@ mod tests {
     fn test_gc_keeps_path_reachable_blobs_and_collects_tombstones() {
         use crate::fs::exofs::core::ObjectId;
         use crate::fs::exofs::path::path_component::validate_component;
+        use crate::fs::exofs::path::path_index::PathIndex;
 
         BLOB_CACHE.flush_all_force();
 
@@ -604,22 +475,12 @@ pub fn decode_gc_result(buf: &[u8]) -> Option<GcResult> {
 }
 
 /// Returns the list of orphan BlobIds (non-dry-run).
-/// OOM-02 / RECUR-01.
 pub fn list_orphans() -> ExofsResult<Vec<BlobId>> {
     let all = BLOB_CACHE
         .list_keys()
         .map_err(|_| ExofsError::GcQueueFull)?;
-    let reachable = collect_reachable_path_blobs()?;
-    let mut out: Vec<BlobId> = Vec::new();
-    out.try_reserve(all.len().min(GC_MAX_BLOBS_PER_RUN))
-        .map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < all.len() && out.len() < GC_MAX_BLOBS_PER_RUN {
-        if is_orphan_with_reachable(&all[i], &reachable) {
-            out.push(all[i]);
-        }
-        i = i.wrapping_add(1);
-    }
+    let mut out = orphans(&all)?;
+    out.truncate(GC_MAX_BLOBS_PER_RUN);
     Ok(out)
 }
 
@@ -661,24 +522,13 @@ pub fn cache_usage_percent(max_bytes: u64) -> ExofsResult<u32> {
 }
 
 /// Deletes up to `n` orphans, returns the deleted BlobIds.
-/// OOM-02 / RECUR-01.
 pub fn collect_n_orphans(n: usize) -> ExofsResult<Vec<BlobId>> {
-    let orphans = list_orphans()?;
-    let limit = n.min(orphans.len());
-    let mut removed: Vec<BlobId> = Vec::new();
-    removed
-        .try_reserve(limit)
-        .map_err(|_| ExofsError::NoMemory)?;
-    if !gc_lock_acquire() {
-        return Err(ExofsError::GcQueueFull);
+    let _guard = gc_lock()?;
+    let mut removed = list_orphans()?;
+    removed.truncate(n);
+    for blob in &removed {
+        delete_blob(blob)?;
     }
-    let mut i = 0usize;
-    while i < limit {
-        delete_blob(&orphans[i])?;
-        removed.push(orphans[i]);
-        i = i.wrapping_add(1);
-    }
-    gc_lock_release();
     Ok(removed)
 }
 
@@ -691,34 +541,12 @@ pub fn assert_gc_idle() -> ExofsResult<()> {
     }
 }
 
-/// Marker: returns true if the blob is a tombstone.
+/// Marker: returns true if the blob starts like a tombstone.
 pub fn is_tombstone(blob_id: &BlobId) -> bool {
-    match BLOB_CACHE.get(blob_id) {
-        Some(d) if d.len() >= 4 => {
-            let m = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-            m == GC_TOMBSTONE_MAGIC
-        }
-        _ => false,
-    }
+    BLOB_CACHE.starts_with(blob_id, &GC_TOMBSTONE_MAGIC.to_le_bytes())
 }
 
-/// Deletes all tombstones (unless the TOMBSTONE_KEEP flag is set).
+/// Deletes all tombstones that no directory names (unless the TOMBSTONE_KEEP flag is set).
 pub fn purge_tombstones() -> ExofsResult<usize> {
-    let all = BLOB_CACHE
-        .list_keys()
-        .map_err(|_| ExofsError::GcQueueFull)?;
-    if !gc_lock_acquire() {
-        return Err(ExofsError::GcQueueFull);
-    }
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < all.len() {
-        if is_tombstone(&all[i]) {
-            delete_blob(&all[i])?;
-            count = count.saturating_add(1);
-        }
-        i = i.wrapping_add(1);
-    }
-    gc_lock_release();
-    Ok(count)
+    Ok(collect_n_orphans(usize::MAX)?.len())
 }

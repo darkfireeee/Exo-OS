@@ -65,9 +65,20 @@ pub fn load_blob_cached(blob_id: &BlobId) -> Result<Arc<[u8]>, AllocError> {
     Ok(arc)
 }
 
-/// Resolves an ExoFS path to BlobId.
-/// Delegates to resolve_path_to_blob() (pub(crate)) which computes Blake3 of canonical path.
+/// Finds the blob of a program through the directories, like every other access to a
+/// file: a renamed or recreated program does not have the blob its path would suggest.
 pub fn resolve_blob_id(path_bytes: &[u8]) -> Result<BlobId, ElfLoadError> {
+    use crate::syscall::fs_bridge::{is_fs_ready, path_entry, resolve_path_with_symlinks, FsBridgeError};
+
+    if is_fs_ready() {
+        match resolve_path_with_symlinks(path_bytes, true, false).and_then(|path| path_entry(&path)) {
+            Ok((blob_id, _)) => return Ok(blob_id),
+            Err(FsBridgeError::NotFound) => return Err(ElfLoadError::NotFound),
+            // A directory on the way cannot be read. The programs of the system image
+            // still have the blob derived from their path: let the system start.
+            Err(_) => {}
+        }
+    }
     resolve_path_to_blob(path_bytes, 0)
         .map(|r| BlobId(r.blob_id))
         .map_err(|_| {

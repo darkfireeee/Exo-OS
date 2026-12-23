@@ -44,7 +44,8 @@ kernel/src/syscall/fs_bridge/        kernel/src/fs/exofs/syscall/
 ```
 
 - **Lecture :** le fichier entier est chargé en mémoire, puis servi depuis le cache.
-- **Écriture :** le fichier entier est réécrit, même pour un octet modifié. S'il tient toujours dans sa place, il est réécrit **au même endroit** (les écritures sur place en cours empêchent la réutilisation concurrente de leurs blocs) ; sinon, il est écrit dans de nouveaux blocs avant publication et avant écriture du catalogue, et son ancienne place n'est réutilisée qu'une fois qu'un catalogue qui ne la désigne plus est durable sur le disque.
+- **Écriture :** le fichier entier est réécrit, même pour un octet modifié, et **toujours dans de nouveaux blocs**, jamais au même endroit. Son ancienne place n'est réutilisée qu'une fois qu'un catalogue qui ne la désigne plus est durable sur le disque.
+- **Enregistrement :** tout ce qui a changé (fichiers, dossiers, suppressions) est figé au même instant puis apparaît sur le disque en une seule fois.
 - **Cache plein :** une donnée pas encore écrite n'est jamais jetée. L'appel échoue avec `NoSpace`.
 - **Dossiers :** créer, renommer ou supprimer un élément réécrit toute la liste des noms.
 
@@ -95,11 +96,11 @@ La reprise restaure un **numéro d'époque**. Elle ne rejoue pas de journal et n
 | Pendant la remise à zéro des zones réservées | Sans danger : reprise au montage suivant |
 | Après le retour de `fsync` | Le fichier a été écrit |
 | Dans les 5 secondes environ après une écriture sans `fsync` | L'écriture peut être perdue |
-| Pendant la réécriture d'un fichier au même endroit | **Limite connue (B6) :** mélange possible d'ancien et de nouveau contenu, non détecté (les fichiers n'ont pas de somme de contrôle) |
+| Pendant la réécriture d'un fichier | **Sans danger :** soit l'ancienne version complète, soit la nouvelle |
 | Pendant l'écriture du catalogue | **Sans danger :** les deux copies alternées v2 (génération + BLAKE3) garantissent au démarrage soit l'ancien catalogue complet, soit le nouveau complet (vérifié sur disque simulé : dans l'ordre, au milieu d'un bloc de 4 Kio et cache réordonné) |
 | Pendant un enregistrement qui crée, déplace ou supprime des fichiers | **Sans danger :** les données sont écrites et vidées avant le catalogue, et les blocs libérés restent retenus jusqu'à ce qu'un catalogue qui ne les désigne plus soit durable (vérifié sur disque simulé dans les trois modèles de coupure) |
 
-Ces garanties sont couvertes par la matrice de coupure de `tests/test_catalog_v2_crash.rs`. La réécriture sur place d'un fichier à taille égale ou inférieure (B6) et la corruption silencieuse du contenu d'un fichier restent des limites connues.
+Ces garanties sont couvertes par les matrices de coupure de `tests/test_catalog_v2_crash.rs` et de `tests/test_save.rs`. La corruption silencieuse du contenu d'un fichier reste une limite connue (les fichiers n'ont pas de somme de contrôle). Les défauts restants sont dans [CORRECTIONS-EXOFS.md](../../../CORRECTIONS-EXOFS.md).
 
 ---
 

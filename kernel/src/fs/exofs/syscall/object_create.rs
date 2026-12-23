@@ -113,6 +113,7 @@ fn create_object(
     path_len: usize,
     args: &CreateArgs,
 ) -> ExofsResult<CreateResult> {
+    let _names = super::blob_names::lock_names();
     let _lifecycle = OBJECT_LIFECYCLE_LOCK.lock();
     if args.flags & !0x07FF != 0 {
         return Err(ExofsError::InvalidArgument);
@@ -124,6 +125,9 @@ fn create_object(
     if args.initial_size > super::object_write::WRITE_MAX_BYTES as u64 {
         return Err(ExofsError::NoSpace);
     }
+
+    // An object already on disk is not a new one, even if it is not cached.
+    super::blob_load::load_into_cache(&blob_id)?;
 
     // Propagate creation into the parent directory so readdir can list
     // children. Directories themselves also receive their own empty
@@ -200,15 +204,14 @@ fn object_id_from_blob(blob_id: &BlobId) -> ObjectId {
     object_id_from_blob_id(blob_id)
 }
 
-fn ensure_directory_blob(blob_id: BlobId, parent_oid: ObjectId) -> ExofsResult<()> {
-    if BLOB_CACHE.get(&blob_id).is_some() {
-        return Ok(());
+/// List of the directory `blob_id`, from the cache or the disk; an empty one if the
+/// directory does not exist yet. An unreadable list is an error: starting from an empty
+/// one would erase every name it holds.
+pub(super) fn existing_or_new_list(blob_id: &BlobId, oid: ObjectId) -> ExofsResult<PathIndex> {
+    match super::blob_load::content(blob_id)? {
+        Some(bytes) => PathIndex::from_bytes(&bytes),
+        None => Ok(PathIndex::new(oid)),
     }
-    let idx = PathIndex::new(parent_oid);
-    let bytes = idx.serialize()?;
-    BLOB_CACHE.insert(blob_id, bytes)?;
-    BLOB_CACHE.mark_dirty(&blob_id).ok();
-    Ok(())
 }
 
 fn update_parent_directory_index(
@@ -245,21 +248,12 @@ fn update_parent_directory_index(
 
     let parent_blob = BlobId::from_bytes_blake3(parent_path);
     let parent_oid = object_id_from_blob(&parent_blob);
-    ensure_directory_blob(parent_blob, parent_oid)?;
-
-    let mut index = if let Some(bytes) = BLOB_CACHE.get(&parent_blob) {
-        PathIndex::from_bytes(&bytes).unwrap_or_else(|_| PathIndex::new(parent_oid))
-    } else {
-        PathIndex::new(parent_oid)
-    };
+    let mut index = existing_or_new_list(&parent_blob, parent_oid)?;
 
     let comp = validate_component(name).map_err(|_| ExofsError::InvalidPathComponent)?;
     let child_oid = object_id_from_blob(&blob_id);
     let _ = index.insert(&comp, child_oid, kind as u8);
-    let bytes = index.serialize()?;
-    BLOB_CACHE.insert(parent_blob, bytes)?;
-    BLOB_CACHE.mark_dirty(&parent_blob).ok();
-    Ok(())
+    BLOB_CACHE.insert_dirty(parent_blob, index.serialize()?)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

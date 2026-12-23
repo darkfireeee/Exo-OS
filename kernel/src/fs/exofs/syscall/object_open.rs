@@ -12,7 +12,6 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::path::path_component::validate_component;
-use crate::fs::exofs::path::path_index::PathIndex;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -62,6 +61,7 @@ impl OpenArgs {
 ///
 /// Returns the fd (u32) or an ExofsError.
 pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -> ExofsResult<u32> {
+    let _names = super::blob_names::lock_names();
     let _lifecycle = OBJECT_LIFECYCLE_LOCK.lock();
     // Validate flags.
     if args.flags & !0x07FF != 0 {
@@ -146,22 +146,15 @@ fn ensure_parent_directory_index(
     let parent_blob = BlobId::from_bytes_blake3(parent_path);
     let parent_oid = object_id_from_blob(&parent_blob);
 
-    let mut index =
-        if let Some(bytes) = crate::fs::exofs::cache::blob_cache::BLOB_CACHE.get(&parent_blob) {
-            PathIndex::from_bytes(&bytes).unwrap_or_else(|_| PathIndex::new(parent_oid))
-        } else {
-            PathIndex::new(parent_oid)
-        };
+    let mut index = super::object_create::existing_or_new_list(&parent_blob, parent_oid)?;
 
     let comp = validate_component(name).map_err(|_| ExofsError::InvalidPathComponent)?;
-    let child_oid = object_id_from_blob(&blob_id);
-    let _ = index.insert(&comp, child_oid, 0);
-    let bytes = index.serialize()?;
-    crate::fs::exofs::cache::blob_cache::BLOB_CACHE.insert(parent_blob, bytes)?;
-    crate::fs::exofs::cache::blob_cache::BLOB_CACHE
-        .mark_dirty(&parent_blob)
-        .ok();
-    Ok(())
+    if index.lookup(&comp).is_some() {
+        // Opening a file that is already listed changes nothing.
+        return Ok(());
+    }
+    index.insert(&comp, object_id_from_blob(&blob_id), 0)?;
+    BLOB_CACHE.insert_dirty(parent_blob, index.serialize()?)
 }
 
 /// Reads OpenArgs from userspace (or returns default values if

@@ -2,16 +2,19 @@
 //!
 //! This module segregates filesystem traversal and manipulation logic into submodules:
 //! - `resolution` : Path normalization, Blake3 hashing, traversal and directory indexing.
+//! - `names`      : Hard links, identifiers still in use, removal of the last name.
 //! - `operations` : POSIX VFS primitives (open, stat, lstat, fstat, mkdir, rmdir, unlink, rename, link).
 //! - `symlinks`   : POSIX symbolic link handling and resolution (symlink, readlink).
 //! - `metadata`   : Directory reading (getdents64), permissions, attributes, statx, synchronization.
 
 pub mod metadata;
+pub mod names;
 pub mod operations;
 pub mod resolution;
 pub mod symlinks;
 
 pub use metadata::*;
+pub use names::*;
 pub use operations::*;
 pub use resolution::*;
 pub use symlinks::*;

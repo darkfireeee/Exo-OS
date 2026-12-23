@@ -8,7 +8,7 @@ use crate::fs::exofs::core::error::ExofsError;
 use crate::fs::exofs::platform::boot_trace_pair;
 use crate::fs::exofs::posix_bridge;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
-use crate::fs::exofs::syscall::epoch_commit::{do_shutdown_commit, epoch_flags, EpochCommitArgs};
+use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
 use crate::rust_core::sync::atomic::{AtomicBool, Ordering};
 use crate::scheduler::core::task::Priority;
@@ -191,7 +191,7 @@ fn exofs_writeback_kthread(_arg: usize) -> ! {
 }
 
 fn exofs_writeback_dirty() -> Result<(), ExofsError> {
-    if BLOB_CACHE.collect_dirty().is_empty() {
+    if !BLOB_CACHE.has_dirty() {
         return Ok(());
     }
     match crate::fs::exofs::syscall::epoch_commit::commit_current_epoch() {
@@ -225,17 +225,9 @@ pub fn exofs_shutdown() -> Result<(), ExofsError> {
         return Ok(());
     }
 
-    let commit_args = EpochCommitArgs {
-        flags: epoch_flags::FORCE,
-        _pad: 0,
-        epoch_id: 0,
-        checksum: 0,
-        hints: 0,
-    };
-    match do_shutdown_commit(&commit_args) {
-        Ok(_) | Err(ExofsError::CommitInProgress) => {}
-        Err(e) => return Err(e),
-    }
+    // A commit already running may have started before the last changes: wait for it,
+    // then save the rest.
+    let _ = commit_and_wait()?;
 
     EXOFS_INITIALIZED.store(false, Ordering::Release);
     log_kernel!("[exofs] arrêt propre effectué");

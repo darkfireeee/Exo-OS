@@ -7,12 +7,10 @@
 //! ARITH-02: saturating_*/checked_div for offset calculations.
 
 use super::object_fd::OBJECT_TABLE;
-use super::object_store;
 use super::validation::{
     exofs_err_to_errno, validate_count, validate_fd, validate_offset, write_user_buf,
     CapabilityType, EFAULT, ENOMEM,
 };
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::sync::Arc;
@@ -78,21 +76,7 @@ pub struct ReadResult {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn resolve_blob_data(blob_id: BlobId) -> ExofsResult<Arc<[u8]>> {
-    if let Some(data) = BLOB_CACHE.get(&blob_id) {
-        return Ok(data);
-    }
-
-    if let Some(loaded) = object_store::load_blob_data_if_available(&blob_id)? {
-        let mut cache_copy = Vec::new();
-        cache_copy
-            .try_reserve(loaded.len())
-            .map_err(|_| ExofsError::NoMemory)?;
-        cache_copy.extend_from_slice(&loaded);
-        BLOB_CACHE.insert(blob_id, cache_copy)?;
-        return Ok(Arc::from(loaded.into_boxed_slice()));
-    }
-
-    Err(ExofsError::BlobNotFound)
+    super::blob_load::content(&blob_id)?.ok_or(ExofsError::BlobNotFound)
 }
 
 /// Reads `count` bytes from blob `blob_id` starting at `offset`.

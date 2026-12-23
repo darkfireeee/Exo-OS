@@ -16,7 +16,6 @@
 //! RECUR-01: while, no for.
 
 use super::object_fd::OBJECT_TABLE;
-use super::object_store;
 use super::validation::{
     exofs_err_to_errno, kernel_struct_to_bytes, validate_fd, validate_user_ptr, write_user_buf,
     EINVAL, EXOFS_LIST_MAX, EXOFS_NAME_MAX,
@@ -126,19 +125,16 @@ fn list_dir_entries(fd: u32, max_entries: usize) -> ExofsResult<Vec<ExofsDirEntr
 }
 
 fn load_directory_blob(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
-    if let Some(data) = BLOB_CACHE.get(blob_id) {
+    if let Some(data) = super::blob_load::content(blob_id)? {
         return Ok(data.to_vec());
-    }
-    if let Some(data) = object_store::load_blob_data_if_available(blob_id)? {
-        BLOB_CACHE.insert(*blob_id, data.clone())?;
-        return Ok(data);
     }
     if OBJECT_TABLE.entry_for_blob(blob_id).is_some() {
         let idx = PathIndex::new(object_id_from_blob_id(blob_id));
         let data = idx.serialize()?;
-        BLOB_CACHE.insert(*blob_id, data.clone())?;
-        BLOB_CACHE.mark_dirty(blob_id).ok();
-        return Ok(data);
+        BLOB_CACHE.insert_if_absent(*blob_id, data, true, || true)?;
+        return super::blob_load::content(blob_id)?
+            .map(|data| data.to_vec())
+            .ok_or(ExofsError::ObjectNotFound);
     }
     Err(ExofsError::ObjectNotFound)
 }

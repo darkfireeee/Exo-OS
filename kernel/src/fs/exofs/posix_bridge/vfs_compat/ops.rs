@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::posix_bridge::inode_emulation::{inode_flags, ObjectIno, INODE_EMULATION};
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::syscall::{blob_load, object_store};
 use crate::fs::exofs::syscall::object_write::{persist_cached_blob_if_disk, reject_if_immutable};
 
 use super::*;
@@ -161,7 +161,7 @@ pub fn vfs_write(fd: u64, buf: &[u8], count: usize) -> ExofsResult<usize> {
         .checked_add(written)
         .ok_or(ExofsError::OffsetOverflow)?;
     let new_size = current_len.max(end_offset) as u64;
-    BLOB_CACHE.write_at(blob_id, start_offset, &buf[..written])?;
+    blob_load::write_at(blob_id, start_offset, &buf[..written])?;
     persist_cached_blob_if_disk(blob_id)?;
     let new_offset = end_offset as u64;
     FD_TABLE.update_offset(fd, new_offset);

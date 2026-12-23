@@ -97,6 +97,19 @@ impl BlobId {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// True for kernel objects that only live in RAM (pipes, sockets, eventfd,
+    /// epoll, memfd, inotify): `[tag, "EXO", sequence: u64, zeros]`.
+    ///
+    /// They use the blob cache as a buffer but are not files: they must never be
+    /// saved to disk nor dropped from the cache under memory pressure.
+    #[inline]
+    pub fn is_volatile(&self) -> bool {
+        self.0[1] == b'E'
+            && self.0[2] == b'X'
+            && self.0[3] == b'O'
+            && self.0[12..].iter().all(|&b| b == 0)
+    }
 }
 
 impl Default for BlobId {

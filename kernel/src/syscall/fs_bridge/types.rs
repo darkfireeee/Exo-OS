@@ -1019,6 +1019,8 @@ pub fn fs_link_with_follow(
         return Err(FsBridgeError::NotReady);
     }
     let _ = pid;
+    // From here to the end, no other program changes a name.
+    let _names = crate::fs::exofs::syscall::blob_names::lock_names();
     let old_normalized = resolve_path_with_symlinks(old_path, follow_last, false)?;
     let new_normalized = resolve_path_with_symlinks(new_path, false, true)?;
     if new_normalized == b"/" {
@@ -1029,15 +1031,15 @@ pub fn fs_link_with_follow(
     }
 
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
-    let src_data = snapshot_blob(&src_blob_id)?;
-    if src_kind == PATH_INDEX_KIND_DIR || blob_is_directory(&src_data) {
+    if src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id) {
         return Err(FsBridgeError::PermDenied);
     }
 
     let (new_parent, new_leaf) = split_parent_and_leaf(&new_normalized)?;
     ensure_directory_exists(&new_parent)?;
+    // Recorded first: from now on, removing one name must look for the other.
+    note_hard_link(src_blob_id);
     upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;
-    let _ = BLOB_CACHE.mark_dirty(&src_blob_id);
     Ok(0)
 }
 

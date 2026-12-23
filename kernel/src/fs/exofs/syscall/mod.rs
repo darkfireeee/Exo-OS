@@ -1,5 +1,7 @@
 //! mod.rs — ExoFS syscalls (SYS 500–520) wiring facade.
 
+pub(crate) mod blob_load;
+pub(crate) mod blob_names;
 pub mod captable;
 mod dispatcher;
 pub mod epoch_commit;
@@ -21,6 +23,7 @@ pub mod relation_create;
 pub mod relation_query;
 pub mod snapshot_create;
 pub mod snapshot_mount;
+pub(crate) mod task_lock;
 pub mod validation;
 
 pub use dispatcher::{
