@@ -51,6 +51,7 @@ members = [
     "tests/ring1-unit",
     "tools/exofs_mkroot",
     "tools/kernel_signer",
+    "tools/tls_roots",
 ]
 # libs/ manages its own Cargo.toml workspace with its std sub-crates.
 # library/std is the rust-lang/rust/library/std fork built via -Z build-std.

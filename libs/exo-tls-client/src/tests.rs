@@ -238,3 +238,89 @@ fn pem_bundle_parsing() {
         Err(crate::RootsError::Empty)
     ));
 }
+
+// ── Signed root store (phase 3) ─────────────────────────────────────────────
+
+fn pack(certs: &[&CertificateDer<'static>]) -> Vec<u8> {
+    let mut out = b"EXOROOT1".to_vec();
+    out.extend_from_slice(&(certs.len() as u32).to_le_bytes());
+    for c in certs {
+        out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        out.extend_from_slice(c);
+    }
+    out
+}
+
+fn test_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    rustls::crypto::SecureRandom::fill(&HostRandom, &mut seed).unwrap();
+    seed
+}
+
+#[test]
+fn signed_store_verifies_and_serves_a_handshake() {
+    use crate::roots::load_signed_roots_with_key;
+    let p = pki();
+    let seed = test_seed();
+    let pubkey = exo_verity::public_key_from_seed(&seed);
+    let signed = exo_verity::sign_image(&pack(&[&p.ca]), &seed).unwrap();
+    let (store, ignored) = load_signed_roots_with_key(&signed, &pubkey).unwrap();
+    assert_eq!((store.len(), ignored), (1, 0));
+    let mut t = Loopback::new(&p, b"HTTP/1.1 204 No Content\r\n\r\n", true);
+    exchange(
+        Arc::new(config(store)),
+        ServerName::try_from(NAME).unwrap(),
+        &mut t,
+        b"GET / HTTP/1.1\r\n\r\n",
+        &mut |_| {},
+    )
+    .unwrap();
+}
+
+#[test]
+fn tampered_unsigned_or_foreign_stores_are_refused() {
+    use crate::roots::load_signed_roots_with_key;
+    use crate::RootsError;
+    let p = pki();
+    let seed = test_seed();
+    let pubkey = exo_verity::public_key_from_seed(&seed);
+    let body = pack(&[&p.ca]);
+    let signed = exo_verity::sign_image(&body, &seed).unwrap();
+
+    // One flipped bit inside a certificate.
+    let mut tampered = signed.clone();
+    tampered[20] ^= 0x01;
+    assert_eq!(
+        load_signed_roots_with_key(&tampered, &pubkey).unwrap_err(),
+        RootsError::BadSignature
+    );
+    // Never signed.
+    assert_eq!(
+        load_signed_roots_with_key(&body, &pubkey).unwrap_err(),
+        RootsError::Unsigned
+    );
+    // Signed with another key.
+    let other = exo_verity::public_key_from_seed(&test_seed());
+    assert_eq!(
+        load_signed_roots_with_key(&signed, &other).unwrap_err(),
+        RootsError::BadSignature
+    );
+    // Valid signature over a malformed body.
+    let mut bad = body.clone();
+    bad.push(0);
+    let bad = exo_verity::sign_image(&bad, &seed).unwrap();
+    assert_eq!(
+        load_signed_roots_with_key(&bad, &pubkey).unwrap_err(),
+        RootsError::Malformed
+    );
+}
+
+#[test]
+fn embedded_key_is_not_a_test_vector() {
+    // exo-verity refuses all-zero / RFC 8032 test-vector keys (NoVerifierKey).
+    assert!(crate::TLS_ROOTS_PUBLIC_KEY.iter().any(|&b| b != 0));
+    assert_eq!(
+        crate::load_signed_roots(b"short").unwrap_err(),
+        crate::RootsError::Unsigned
+    );
+}

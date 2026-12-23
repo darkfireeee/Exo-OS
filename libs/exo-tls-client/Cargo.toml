@@ -13,9 +13,11 @@ path = "src/lib.rs"
 [dependencies]
 exo-syscall = { path = "../exo-syscall" }
 exo-tls-provider = { path = "../exo-tls-provider" }
+exo-verity = { path = "../exo-verity" }
 rustls = { version = "0.23", default-features = false, features = ["tls12"] }
 
 # Host tests only: rustls + ring as an independent server peer, rcgen certificates.
 [dev-dependencies]
+exo-verity = { path = "../exo-verity", features = ["std"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

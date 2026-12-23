@@ -11,9 +11,9 @@ use exo_tls_client::rustls::pki_types::{IpAddr, Ipv4Addr, ServerName};
 use super::*;
 use crate::util::*;
 
-/// Trust anchors for phase 2 (PEM bundle staged into the rootfs). Phase 3 moves
-/// the root store into `crypto_server`, signed by its Ed25519 PKI.
-const ROOTS_PATH: &[u8] = b"/etc/exo-tls/roots.pem\0";
+/// Signed trust-anchor store (TLS plan, phase 3): EXOROOT1 body + EXOSIG01
+/// Ed25519 footer, verified against `exo_tls_client::TLS_ROOTS_PUBLIC_KEY`.
+const ROOTS_PATH: &[u8] = b"/etc/exo-tls/roots.signed\0";
 const ROOTS_MAX: usize = 1024 * 1024;
 
 pub fn cmd_tlsget(rest: &[u8]) {
@@ -57,17 +57,29 @@ pub fn cmd_tlsget(rest: &[u8]) {
         }
     };
 
-    let pem = match read_file(ROOTS_PATH) {
+    let signed = match read_file(ROOTS_PATH) {
         Ok(pem) => pem,
         Err(rc) => {
-            print_errno(b"tlsget: /etc/exo-tls/roots.pem", rc);
+            print_errno(b"tlsget: /etc/exo-tls/roots.signed", rc);
             return;
         }
     };
-    let roots = match exo_tls_client::parse_pem_roots(&pem) {
-        Ok((roots, _ignored)) => roots,
-        Err(_) => {
-            write_all(b"tlsget: no usable root certificate in /etc/exo-tls/roots.pem\n");
+    let roots = match exo_tls_client::load_signed_roots(&signed) {
+        Ok((roots, ignored)) => {
+            write_all(
+                format!(
+                    "tlsget: root store signature verified, {} anchors ({} ignored)\n",
+                    roots.len(),
+                    ignored
+                )
+                .as_bytes(),
+            );
+            roots
+        }
+        Err(e) => {
+            write_all(
+                format!("tlsget: refused root store /etc/exo-tls/roots.signed: {e:?}\n").as_bytes(),
+            );
             return;
         }
     };

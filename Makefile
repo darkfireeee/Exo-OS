@@ -7,7 +7,7 @@
 #   make qemu    → launch QEMU from the ISO (x86_64, 4 GiB RAM, stdio serial output)
 #   make run     → alias for qemu
 
-.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel sign-kernel verify-kernel _sign_kernel sbom
+.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel keygen-tls-roots sign-kernel verify-kernel _sign_kernel sbom
 
 # ── Tools & Security Profiles (S1: 1 repo, 2 profiles, 0 forks) ──────────────
 EXO_PROFILE ?= pure
@@ -28,8 +28,10 @@ else
 KERNEL_PROFILE_FEATURES ?=
 endif
 KERNEL_EXTRA_FEATURES ?=
-# PEM bundle of TLS trust anchors staged as /etc/exo-tls/roots.pem (empty: none).
+# PEM bundle of TLS trust anchors, packed and signed into /etc/exo-tls/roots.signed (empty: none).
 EXO_TLS_ROOTS ?=
+EXO_TLS_ROOTS_SEED ?= .secrets/tls_roots.seed
+EXO_TLS_ROOTS_PUBKEY_RS = libs/exo-tls-client/src/roots_pubkey.rs
 KERNEL_ALL_FEATURES = $(strip $(KERNEL_PROFILE_FEATURES) $(KERNEL_EXTRA_FEATURES))
 ifneq ($(KERNEL_ALL_FEATURES),)
 KERNEL_FEATURE_FLAGS = --features "$(KERNEL_ALL_FEATURES)"
@@ -274,9 +276,16 @@ build-rootfs-binaries:
 	fi
 	@rm -rf "$(ROOTFS_STAGING_DIR)" 2>/dev/null || (sleep 1 && rm -rf "$(ROOTFS_STAGING_DIR)") || true
 	@mkdir -p "$(ROOTFS_STAGING_DIR)/sbin" "$(ROOTFS_STAGING_DIR)/bin" "$(ROOTFS_STAGING_DIR)/lib" "$(ROOTFS_STAGING_DIR)/mnt/usb" "$(ROOTFS_STAGING_DIR)/tmp" "$(ROOTFS_STAGING_DIR)/apps" "$(ROOTFS_STAGING_DIR)/run" "$(ROOTFS_STAGING_DIR)/etc/exo-desktop" "$(ROOTFS_STAGING_DIR)/etc/exoshield" "$(ROOTFS_STAGING_DIR)/usr/share/themes/exo-strata" "$(ROOTFS_STAGING_DIR)/usr/share/icons/exo-strata" "$(ROOTFS_STAGING_DIR)/home/user/Desktop" "$(ROOTFS_STAGING_DIR)/home/user/Documents" "$(ROOTFS_STAGING_DIR)/home/user/Notes" "$(ROOTFS_STAGING_DIR)/home/user/Downloads" "$(ROOTFS_STAGING_DIR)/home/user/Pictures" "$(ROOTFS_STAGING_DIR)/home/user/Projects"
-	@# TLS plan phase 2: optional PEM trust-anchor bundle for `tlsget` (phase 3 moves it to crypto_server).
+	@# TLS plan phase 3: signed trust-anchor store (EXOROOT1 + EXOSIG01 Ed25519 footer).
 	@if [ -n "$(EXO_TLS_ROOTS)" ]; then \
-		mkdir -p "$(ROOTFS_STAGING_DIR)/etc/exo-tls" && cp "$(EXO_TLS_ROOTS)" "$(ROOTFS_STAGING_DIR)/etc/exo-tls/roots.pem"; \
+		if [ -f "$(EXO_TLS_ROOTS_SEED)" ]; then \
+			mkdir -p target/exo-tls "$(ROOTFS_STAGING_DIR)/etc/exo-tls" && \
+			$(CARGO) run --locked -q -p exo-tls-roots -- pack "$(EXO_TLS_ROOTS)" target/exo-tls/roots.signed && \
+			$(KERNEL_SIGNER) sign target/exo-tls/roots.signed --seed "$(EXO_TLS_ROOTS_SEED)" && \
+			cp target/exo-tls/roots.signed "$(ROOTFS_STAGING_DIR)/etc/exo-tls/roots.signed" || exit 1; \
+		else \
+			echo "$(YELLOW)[tls] Key missing ($(EXO_TLS_ROOTS_SEED)) — root store NOT staged (make keygen-tls-roots).$(NC)"; \
+		fi; \
 	fi
 	@printf "# Welcome to ExoOS 0.2.0\n\nYour personal workspace /home/user is fully writable.\nYou can create, edit, and save files in Documents, Notes, Desktop, or Projects.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Documents/Welcome.txt"
 	@printf "// ExoOS Notes\nType your text here and press Ctrl+S to save.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Notes/Notes.txt"
@@ -380,6 +389,10 @@ release:
 
 # ── Kernel signature (verified boot — exo-verity / exo-boot) ──────────────────
 ## Generate the kernel signing keypair (private → .secrets/, gitignored).
+## Generate the TLS root-store signing keypair (private → .secrets/, public → exo-tls-client).
+keygen-tls-roots:
+	@$(KERNEL_SIGNER) keygen --seed "$(EXO_TLS_ROOTS_SEED)" --pubkey-rs "$(EXO_TLS_ROOTS_PUBKEY_RS)" --pubkey-const TLS_ROOTS_PUBLIC_KEY
+
 keygen-kernel:
 	@$(KERNEL_SIGNER) keygen
 

@@ -1,0 +1,17 @@
+[package]
+name = "exo-tls-roots"
+version = "0.2.0"
+edition = "2021"
+license.workspace = true
+publish = false
+
+# Host tool: packs a PEM bundle of TLS trust anchors into the EXOROOT1 format
+# read by exo-tls-client. The result is then signed with `kernel-signer sign`
+# (EXOSIG01 footer, same exo-verity code as the kernel signature).
+
+[[bin]]
+name = "tls-roots"
+path = "src/main.rs"
+
+[dependencies]
+rustls-pki-types = { version = "1", features = ["std"] }

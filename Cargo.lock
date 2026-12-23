@@ -777,6 +777,7 @@ version = "0.2.0"
 dependencies = [
  "exo-syscall",
  "exo-tls-provider",
+ "exo-verity",
  "rustls",
 ]
 
@@ -798,6 +799,13 @@ dependencies = [
  "signature",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "exo-tls-roots"
+version = "0.2.0"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]
