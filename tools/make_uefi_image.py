@@ -24,7 +24,7 @@ TABLE_SECTORS = ENTRIES * ENTRY_SIZE // SECTOR
 ESP_SIZE = 128 * MIB
 TYPE_ESP = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 # On-disk bytes. SYNC: GUID_EXOOS_ROOT in libs/exo-partition/src/guid.rs.
-TYPE_EXOFS_ROOT = uuid.UUID(bytes_le=bytes.fromhex("524f58454f4f0053524f4f5400000002"))
+TYPE_EXOFS_ROOT = uuid.UUID(bytes_le=b"ROXEOO\0SROOT\0\0\0\2")
 
 
 def build_esp(out: Path, efi: Path, kernel: Path, config: list[str]) -> None:
