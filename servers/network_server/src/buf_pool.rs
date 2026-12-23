@@ -9,8 +9,8 @@ pub const VIRTIO_NET_HDR_SIZE_LEGACY: usize = 10;
 pub const VIRTIO_NET_HDR_SIZE_MRGBUF: usize = 12;
 pub const VIRTIO_NET_HDR_SIZE_MODERN: usize = 12;
 
+const DMA_DIR_TO_DEVICE: u64 = 0;
 const DMA_DIR_FROM_DEVICE: u64 = 1;
-const DMA_DIR_TO_DEVICE: u64 = 2;
 
 pub struct NetBufPool {
     rx_base_virt: u64,

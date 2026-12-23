@@ -390,6 +390,9 @@ fn stage_soft_revoke_iommu() {
         // SAFETY: CPL0, VT-d initialized.
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked_domain as u16, 0);
+            if let Some(nic_dom) = crate::security::exoseal::active_nic_domain_id() {
+                INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
+            }
         }
     } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
         // SAFETY: CPL0, AMD-Vi initialized (FIX-19).
@@ -413,6 +416,9 @@ fn stage_hard_revoke_iommu(with_drain: bool) {
         unsafe {
             INTEL_VTD.invalidate_context_and_iotlb_global();
             INTEL_VTD.flush_iotlb_domain(blocked_domain as u16, 0);
+            if let Some(nic_dom) = crate::security::exoseal::active_nic_domain_id() {
+                INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
+            }
         }
     } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
         // SAFETY: CPL0, AMD-Vi INVAL_IOMMU_PAGES + COMPLETION_WAIT (FIX-19).

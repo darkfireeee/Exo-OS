@@ -72,6 +72,13 @@ fn main() {
             .unwrap_or("all");
         phoenix_qualification::run_phoenix_qualification(suite, exit_qemu);
     }
+    if args.len() >= 3 && args[1] == "--net-vtd-e2e" {
+        let target = args[2].as_str();
+        let with_soft = args.iter().any(|a| a == "--with-soft-phoenix");
+        let with_cold = args.iter().any(|a| a == "--with-cold-respawn");
+        let exit_qemu = args.iter().any(|a| a == "--exit-qemu");
+        phoenix_qualification::run_net_vtd_e2e(target, with_soft, with_cold, exit_qemu);
+    }
     if args.len() >= 2 && args[1] == "--security-audit" {
         let exit_qemu = args.iter().any(|a| a == "--exit-qemu");
         security_and_phoenix::run_security_audit(exit_qemu);

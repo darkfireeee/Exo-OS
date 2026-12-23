@@ -16,7 +16,7 @@ impl NetBufRef {
 }
 
 pub struct PacketRing {
-    slots: [NetBufRef; 16],
+    slots: [NetBufRef; 128],
     head: usize,
     tail: usize,
     count: usize,
@@ -25,7 +25,7 @@ pub struct PacketRing {
 impl PacketRing {
     pub const fn new() -> Self {
         Self {
-            slots: [NetBufRef::empty(); 16],
+            slots: [NetBufRef::empty(); 128],
             head: 0,
             tail: 0,
             count: 0,
@@ -60,7 +60,7 @@ impl PacketRing {
 pub struct ExoNetDevice {
     rx_ring: PacketRing,
     tx_ring: PacketRing,
-    pub released_buf: [u16; 64],
+    pub released_buf: [u16; 256],
     pub released_count: usize,
     pub dropped_rx: u64,
     pub dropped_tx: u64,
@@ -72,7 +72,7 @@ impl ExoNetDevice {
         Self {
             rx_ring: PacketRing::new(),
             tx_ring: PacketRing::new(),
-            released_buf: [0; 64],
+            released_buf: [0; 256],
             released_count: 0,
             dropped_rx: 0,
             dropped_tx: 0,
@@ -112,6 +112,7 @@ impl ExoNetDevice {
             return Err(exo_syscall_abi::ENOBUFS);
         };
         if pool.ready() {
+            // SAFETY: `idx` was exclusively allocated from `pool` and `hdr_size <= PAGE_SIZE`.
             unsafe {
                 core::ptr::write_bytes(pool.tx_header_ptr_mut(idx as usize), 0, pool.hdr_size());
             }
@@ -153,5 +154,9 @@ impl ExoNetDevice {
 
     pub fn rx_depth(&self) -> usize {
         self.rx_ring.len()
+    }
+
+    pub fn tx_depth(&self) -> usize {
+        self.tx_ring.len()
     }
 }

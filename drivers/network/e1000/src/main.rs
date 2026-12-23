@@ -28,7 +28,8 @@ use syscall::{
     NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_RX_RELEASE, NET_CTRL_TX_COMPLETE,
     NET_CTRL_TX_SUBMIT,
 };
-const IPC_RECV_TIMEOUT_MS: u64 = 50;
+// Must stay EVEN (bit 0 = IPC_FLAG_TIMEOUT)
+const IPC_RECV_TIMEOUT_MS: u64 = 4;
 
 struct DmaRegion {
     virt: u64,
@@ -43,6 +44,8 @@ struct E1000Driver {
     mac: [u8; 6],
     rx: RxRing,
     tx: TxRing,
+    rx_released: [bool; RX_RING_SIZE],
+    rx_tail: usize,
     rx_base_iova: u64,
     tx_base_iova: u64,
     hdr_size: usize,
@@ -64,6 +67,8 @@ impl E1000Driver {
             mac: mac::DEFAULT_MAC,
             rx: RxRing::empty(),
             tx: TxRing::empty(),
+            rx_released: [false; RX_RING_SIZE],
+            rx_tail: 0,
             rx_base_iova: 0,
             tx_base_iova: 0,
             hdr_size: 10,
@@ -187,33 +192,53 @@ impl E1000Driver {
             return;
         }
         // T12-002: Validation of provided IOVA addresses
-        if init.rx_base_iova == 0 || init.tx_base_iova == 0
+        let ring_len = (init.pool_count as usize).min(RX_RING_SIZE) & !7;
+        if init.rx_base_iova == 0
+            || init.tx_base_iova == 0
             || init.rx_base_iova % PAGE_SIZE as u64 != 0
             || init.tx_base_iova % PAGE_SIZE as u64 != 0
-            || init.pool_count == 0
+            || ring_len < 8
         {
             return;
         }
+        self.pool_ready = false;
+        // Quiesce RX hardware before rewriting descriptors or rebinding a new NetBufPool
+        // (e.g., after network_server cold respawn in ExoPhoenix).
+        // SAFETY: `self.mmio` is valid BAR0 MMIO mapped during `init_hardware`.
+        unsafe {
+            interrupt::disable(self.mmio);
+            write32(self.mmio, regs::RCTL, 0);
+            let _ = read32(self.mmio, regs::STATUS);
+            let _ = interrupt::read_cause(self.mmio);
+            write32(
+                self.mmio,
+                regs::RDLEN,
+                (core::mem::size_of::<rx::RxDesc>() * ring_len) as u32,
+            );
+            write32(self.mmio, regs::RDH, 0);
+            write32(self.mmio, regs::RDT, 0);
+            self.rx.reset(ring_len);
+        }
+        self.rx_released = [false; RX_RING_SIZE];
         self.rx_base_iova = init.rx_base_iova;
         self.tx_base_iova = init.tx_base_iova;
         self.hdr_size = init.hdr_size as usize;
-        self.pool_count = (init.pool_count as usize).min(RX_RING_SIZE);
+        self.pool_count = ring_len;
         let mut idx = 0usize;
         while idx < self.pool_count {
+            // SAFETY: `idx < self.pool_count == self.rx.len`; writes volatile descriptor + Release fence.
             unsafe {
                 self.rx
                     .set_buffer(idx, self.rx_iova(idx).saturating_add(self.hdr_size as u64));
             }
             idx += 1;
         }
+        self.rx_tail = self.pool_count.saturating_sub(1);
         self.pool_ready = true;
         debug_write(b"e1000_driver: pool ready\n");
+        // SAFETY: RX descriptors are published with Release fence before programming RDT & RCTL.
         unsafe {
-            write32(
-                self.mmio,
-                regs::RDT,
-                self.pool_count.saturating_sub(1) as u32,
-            );
+            write32(self.mmio, regs::RDT, self.rx_tail as u32);
             self.program_rx();
             interrupt::enable_basic(self.mmio);
         }
@@ -221,7 +246,8 @@ impl E1000Driver {
     }
 
     fn process_rx_releases(&mut self, msg: RxReleaseMsg) {
-        if msg.opcode != NET_CTRL_RX_RELEASE || !self.online || !self.pool_ready {
+        if msg.opcode != NET_CTRL_RX_RELEASE || !self.online || !self.pool_ready || self.pool_count == 0
+        {
             return;
         }
         let count = (msg.count as usize).min(msg.pool_idx.len());
@@ -229,13 +255,30 @@ impl E1000Driver {
         while i < count {
             let idx = msg.pool_idx[i] as usize;
             if idx < self.pool_count {
+                // SAFETY: `idx < self.pool_count`; refills descriptor with volatile write + Release fence.
                 unsafe {
                     self.rx
                         .set_buffer(idx, self.rx_iova(idx).saturating_add(self.hdr_size as u64));
-                    write32(self.mmio, regs::RDT, idx as u32);
                 }
+                self.rx_released[idx] = true;
             }
             i += 1;
+        }
+        let mut advanced = false;
+        loop {
+            let next = (self.rx_tail + 1) % self.pool_count;
+            if !self.rx_released[next] {
+                break;
+            }
+            self.rx_released[next] = false;
+            self.rx_tail = next;
+            advanced = true;
+        }
+        if advanced {
+            // SAFETY: contiguous prefix of released RX descriptors was published before updating RDT.
+            unsafe {
+                write32(self.mmio, regs::RDT, self.rx_tail as u32);
+            }
         }
     }
 
@@ -384,8 +427,25 @@ pub extern "C" fn _start() -> ! {
     loop {
         let rc = recv(&mut request);
         if rc == 9 {
+            // SAFETY: `request` is at least 9 bytes (NetCtrlEnvelope); single-threaded driver loop.
             unsafe {
+                let raw = core::slice::from_raw_parts(
+                    &request as *const NetCtrlEnvelope as *const u8,
+                    9,
+                );
+                let wave_gen = u64::from_le_bytes([
+                    raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
+                ]);
                 DRIVER.poll_rx();
+                if DRIVER.irq_reg_id != 0 {
+                    let _ = interrupt::ack_irq(
+                        DRIVER.irq_line,
+                        DRIVER.irq_reg_id,
+                        0,
+                        wave_gen,
+                        true,
+                    );
+                }
             }
             continue;
         }

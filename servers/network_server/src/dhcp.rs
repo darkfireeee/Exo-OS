@@ -26,6 +26,7 @@ const MSG_DISCOVER: u8 = 1;
 const MSG_OFFER: u8 = 2;
 const MSG_REQUEST: u8 = 3;
 const MSG_ACK: u8 = 5;
+const MSG_NAK: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DhcpPhase {
@@ -58,7 +59,9 @@ pub struct DhcpClient {
     state: DhcpPhase,
     xid: u32,
     offered_ip: u32,
+    bound_ip: u32,
     server_ip: u32,
+    renew_at_tick: u64,
     lease_until_tick: u64,
     mac: [u8; 6],
 }
@@ -69,7 +72,9 @@ impl DhcpClient {
             state: DhcpPhase::Init,
             xid: 0x4558_4f44,
             offered_ip: 0,
+            bound_ip: 0,
             server_ip: 0,
+            renew_at_tick: 0,
             lease_until_tick: 0,
             mac: [0; 6],
         }
@@ -83,8 +88,14 @@ impl DhcpClient {
 
     pub fn start(&mut self, seed: u32) {
         self.xid = seed ^ 0x4558_4f44;
+        self.reset_lease_state();
+    }
+
+    fn reset_lease_state(&mut self) {
         self.offered_ip = 0;
+        self.bound_ip = 0;
         self.server_ip = 0;
+        self.renew_at_tick = 0;
         self.lease_until_tick = 0;
         self.state = DhcpPhase::Init;
     }
@@ -97,9 +108,16 @@ impl DhcpClient {
             }
             DhcpPhase::Selecting => DhcpAction::Discover,
             DhcpPhase::Requesting => DhcpAction::Request,
-            DhcpPhase::Bound if now_ms >= self.lease_until_tick => {
+            DhcpPhase::Bound if now_ms >= self.renew_at_tick => {
                 self.state = DhcpPhase::Renewing;
                 DhcpAction::Renew
+            }
+            DhcpPhase::Renewing if now_ms >= self.lease_until_tick => {
+                // RFC 2131 §4.4.5: lease expired before ACK -> restart DORA discovery.
+                self.xid = self.xid.wrapping_add(1);
+                self.reset_lease_state();
+                self.state = DhcpPhase::Selecting;
+                DhcpAction::Discover
             }
             DhcpPhase::Renewing => DhcpAction::Renew,
             DhcpPhase::Bound => DhcpAction::None,
@@ -117,17 +135,30 @@ impl DhcpClient {
             }
             MSG_ACK if self.state == DhcpPhase::Requesting || self.state == DhcpPhase::Renewing => {
                 let lease_seconds = parsed.lease_seconds.max(60);
-                self.lease_until_tick =
-                    now_ms.saturating_add((lease_seconds as u64).saturating_mul(1000));
+                let lease_ms = (lease_seconds as u64).saturating_mul(1000);
+                // RFC 2131 §4.4.5: T1 defaults to 0.5 * lease_time.
+                self.renew_at_tick = now_ms.saturating_add(lease_ms / 2);
+                self.lease_until_tick = now_ms.saturating_add(lease_ms);
+                self.bound_ip = parsed.yiaddr;
+                self.offered_ip = parsed.yiaddr;
+                if parsed.server_ip != 0 {
+                    self.server_ip = parsed.server_ip;
+                }
                 self.state = DhcpPhase::Bound;
                 Some(DhcpLease {
                     ip: parsed.yiaddr,
                     prefix_len: prefix_from_mask(parsed.subnet_mask),
                     gateway: parsed.router,
                     dns: parsed.dns,
-                    server_ip: parsed.server_ip,
+                    server_ip: self.server_ip,
                     lease_seconds,
                 })
+            }
+            MSG_NAK if self.state == DhcpPhase::Requesting || self.state == DhcpPhase::Renewing => {
+                // RFC 2131 §4.4.1 / §4.4.5: discard lease on DHCPNAK and restart from INIT.
+                self.xid = self.xid.wrapping_add(1);
+                self.reset_lease_state();
+                None
             }
             _ => None,
         }
@@ -147,6 +178,22 @@ impl DhcpClient {
     }
 
     pub fn build_request(&self, out: &mut [u8]) -> Option<usize> {
+        if self.state == DhcpPhase::Renewing {
+            if self.bound_ip == 0 {
+                return None;
+            }
+            // RFC 2131 §4.3.2 Table 4: in RENEWING, set ciaddr and omit Requested IP / Server ID.
+            let opt_start = write_header(out, self.xid, self.mac, self.bound_ip, 0)?;
+            let mut pos = opt_start;
+            pos = push_option(out, pos, OPT_MESSAGE_TYPE, &[MSG_REQUEST])?;
+            pos = push_option(
+                out,
+                pos,
+                OPT_PARAMETER_REQUEST,
+                &[OPT_SUBNET_MASK, OPT_ROUTER, OPT_DNS, OPT_LEASE_TIME],
+            )?;
+            return finish_options(out, pos);
+        }
         if self.offered_ip == 0 || self.server_ip == 0 {
             return None;
         }
@@ -238,7 +285,12 @@ fn parse_packet(packet: &[u8], xid: u32, mac: [u8; 6]) -> Option<ParsedDhcp> {
         pos += len;
     }
 
-    (parsed.message_type != 0 && parsed.yiaddr != 0).then_some(parsed)
+    let valid_payload = match parsed.message_type {
+        MSG_NAK => true,
+        0 => false,
+        _ => parsed.yiaddr != 0,
+    };
+    valid_payload.then_some(parsed)
 }
 
 fn write_header(out: &mut [u8], xid: u32, mac: [u8; 6], ciaddr: u32, yiaddr: u32) -> Option<usize> {

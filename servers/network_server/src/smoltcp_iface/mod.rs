@@ -10,6 +10,7 @@ use crate::socket_table::MAX_SOCKETS;
 use smoltcp::iface::{Interface, SocketHandle};
 
 pub(super) const LISTEN_BACKLOG_SLOTS: usize = 4;
+pub(super) const LISTENER_POOL_SLOTS: usize = LISTEN_BACKLOG_SLOTS * 2;
 pub(super) const EXTRA_SLOTS: usize = 33;
 pub(super) const SOCKET_STORAGE_LEN: usize = MAX_SOCKETS + EXTRA_SLOTS;
 pub(super) const MAX_LISTENERS: usize = 8;
@@ -24,13 +25,19 @@ pub const fn is_loopback_ipv4(ip: u32) -> bool {
     (ip & 0xff00_0000) == 0x7f00_0000
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SocketDomain {
+    External,
+    Loopback,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ListenerPool {
     pub(super) active: bool,
     pub(super) listener_exo_handle: u32,
     pub(super) local_addr: u32,
     pub(super) local_port: u16,
-    pub(super) slots: [Option<usize>; LISTEN_BACKLOG_SLOTS],
+    pub(super) slots: [Option<usize>; LISTENER_POOL_SLOTS],
 }
 
 impl ListenerPool {
@@ -40,7 +47,7 @@ impl ListenerPool {
             listener_exo_handle: 0,
             local_addr: 0,
             local_port: 0,
-            slots: [None; LISTEN_BACKLOG_SLOTS],
+            slots: [None; LISTENER_POOL_SLOTS],
         }
     }
 }
@@ -55,6 +62,7 @@ pub struct SmoltcpIface {
     pub(super) iface: Option<Interface>,
     pub(super) lo_iface: Option<Interface>,
     pub(super) socket_handles: [Option<SocketHandle>; SOCKET_STORAGE_LEN],
+    pub(super) socket_domains: [SocketDomain; SOCKET_STORAGE_LEN],
     pub(super) socket_exo_handles: [u32; SOCKET_STORAGE_LEN],
     pub(super) listener_pools: [ListenerPool; MAX_LISTENERS],
     pub(super) dhcp_slot: Option<usize>,

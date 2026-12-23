@@ -229,8 +229,14 @@ pub const FIXMAP_VTD_BASE: usize = 6;
 /// Fixmap index for QEMU `edu` PCI DMA device BAR0 MMIO (used by F7 fault qualification).
 pub const FIXMAP_EDU_MMIO: usize = 14;
 
+/// Fixmap index for primary NIC MMIO BAR (used by F7 adversarial NIC DMAR qualification).
+pub const FIXMAP_NIC_MMIO: usize = 15;
+
+/// Fixmap index for secondary NIC MMIO page (e.g., VirtIO-Net notify capability page).
+pub const FIXMAP_NIC_MMIO_AUX: usize = 16;
+
 /// Total number of system-reserved fixmap slots.
-pub const FIXMAP_NR_RESERVED: usize = 16;
+pub const FIXMAP_NR_RESERVED: usize = 18;
 
 /// Returns virtual address of a fixmap slot by its index.
 #[inline(always)]

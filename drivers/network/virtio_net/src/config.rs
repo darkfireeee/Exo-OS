@@ -30,6 +30,7 @@ pub const VIRTIO_NET_F_MAC: u64 = 1u64 << 5;
 pub const VIRTIO_NET_F_MRG_RXBUF: u64 = 1u64 << 15;
 pub const VIRTIO_NET_F_STATUS: u64 = 1u64 << 16;
 pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
+pub const VIRTIO_F_ACCESS_PLATFORM: u64 = 1u64 << 33;
 
 pub const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_NET_PCI_DEVICE_LEGACY: u16 = 0x1000;
