@@ -168,6 +168,9 @@ def run(check: Check) -> tuple[bool, str, float]:
         passed, failed, ignored = (sum(int(r[i]) for r in results) for i in range(3))
         ok = ok and passed > 0
         detail = f"{passed} passed, {failed} failed" + (f", {ignored} ignored" if ignored else "")
+        if not ok:  # the logs of the CI go away with its machine
+            reasons = re.findall(r"^test .+ FAILED$|^thread .*panicked at .*\n.*|^error.*", text, re.M)
+            detail += "".join(f"\n      {reason}" for reason in reasons[:8])
     if ok:
         for src, dst in check.copies:
             shutil.copyfile(src, dst)
@@ -220,7 +223,7 @@ def main() -> int:
              "", "| Group | Check | Result | Seconds | Detail |", "|---|---|---|---|---|"]
     for check in todo:
         ok, detail, seconds = results.get(check.name, (False, "not run", 0))
-        lines.append(f"| {check.group} | {check.name} | {'PASS' if ok else 'FAIL'} | {seconds:.0f} | {detail} |")
+        lines.append(f"| {check.group} | {check.name} | {'PASS' if ok else 'FAIL'} | {seconds:.0f} | {detail.splitlines()[0] if detail else ""} |")
     (OUT / "REPORT.md").write_text("\n".join(lines) + "\n")
     print(f"\n{lines[2]}\nReport: target/verify/REPORT.md")
     return 1 if failed else 0
