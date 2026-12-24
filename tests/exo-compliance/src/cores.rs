@@ -318,6 +318,45 @@ fn hidden_tables() -> Result<(), String> {
     Ok(())
 }
 
+static FAULTS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn fault_again(_signal: i32) {
+    // Returns to the same instruction, that is still forbidden.
+    if FAULTS.fetch_add(1, Ordering::Relaxed) == 60_000 {
+        call(SYS_EXIT_GROUP, 7, 0, 0);
+    }
+}
+
+/// Interrupts that come at the very start of an exception, while the GS base is still the one that
+/// the program has chosen. It points here to what looks like the data of the kernel.
+pub fn faults_under_interrupts() -> Result<(), String> {
+    const ARCH_SET_GS: u64 = 0x1001;
+    const SIGILL: u64 = 4;
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        children.push(child(|| {
+            let trap = vec![0x4141_4141_4141u64; 1024];
+            let action = KernelSigAction {
+                sa_handler: fault_again as *const () as usize as u64,
+                sa_flags: SA_RESTORER,
+                sa_restorer: sigreturn_trampoline as *const () as usize as u64,
+                sa_mask: 0,
+            };
+            // SAFETY: `action` is complete, and lives during the call.
+            unsafe { syscall4(SYS_RT_SIGACTION, SIGILL, &action as *const _ as u64, 0, 8) };
+            if call(SYS_ARCH_PRCTL, ARCH_SET_GS, trap.as_ptr() as u64, 0) != 0 {
+                return 1;
+            }
+            // SAFETY: the handler never lets this go on.
+            unsafe { core::arch::asm!("ud2") };
+            2
+        })?);
+    }
+    // Read before the check, so that every child is collected.
+    let statuses: Vec<i64> = children.into_iter().map(wait).collect();
+    if statuses.iter().all(|&status| status == 7 << 8) { Ok(()) } else { Err(format!("statuses {statuses:x?}")) }
+}
+
 pub fn run() -> Result<(), String> {
     hidden_tables()?;
     threads_stay()?;

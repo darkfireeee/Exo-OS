@@ -166,6 +166,14 @@ pub fn queue_signal_for_current(sig: crate::process::signal::Signal) {
 /// Guarded volatile reads: only if address is in plausible user range —
 /// unguarded read would re-fault in kernel and corrupt the dump.
 pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
+    // A program can fault as often as it wants: it must not fill the journal, nor slow the others.
+    const PERIOD_NS: u64 = 1_000_000_000;
+    static NEXT_NS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::scheduler::timer::monotonic_ns();
+    if now < NEXT_NS.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT_NS.store(now + PERIOD_NS, Ordering::Relaxed);
     let out = crate::arch::x86_64::terminal::debug_write;
     let hex = |val: u64| {
         let lut = b"0123456789abcdef";
