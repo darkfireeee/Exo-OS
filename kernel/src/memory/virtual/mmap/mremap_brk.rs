@@ -122,26 +122,25 @@ pub fn do_mremap_zero_copy(
 
     free_removed_vma(user_as, old_start);
 
-    let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
     let old_end_raw = old_start
         .as_u64()
         .checked_add(old_len_aligned as u64)
         .ok_or(MmapError::OutOfVirtualMemory)?;
     let old_end = VirtAddr::new(old_end_raw);
     unsafe {
-        crate::memory::virt::shootdown_sync(
+        crate::memory::virt::shootdown_user(
+            user_as.pml4_phys(),
             crate::memory::virt::TlbFlushType::Range {
                 start: old_start,
                 end: old_end,
             },
-            cpu_count,
         );
-        crate::memory::virt::shootdown_sync(
+        crate::memory::virt::shootdown_user(
+            user_as.pml4_phys(),
             crate::memory::virt::TlbFlushType::Range {
                 start: target_start,
                 end: target_end,
             },
-            cpu_count,
         );
     }
 

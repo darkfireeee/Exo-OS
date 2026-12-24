@@ -84,7 +84,6 @@ fn unmap_and_shootdown_range(
     vma_backing: VmaBacking,
 ) {
     const BATCH: usize = 64; // 64 × 4 KiB = 256 KiB per batch
-    let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
 
     let mut cursor = range_start.as_u64();
     while cursor < range_end.as_u64() {
@@ -93,6 +92,7 @@ fn unmap_and_shootdown_range(
         ); BATCH];
         let mut pinned = [false; BATCH];
         let mut count = 0usize;
+        let first = cursor;
 
         {
             let _pt_guard = user_as.lock_pt();
@@ -117,11 +117,8 @@ fn unmap_and_shootdown_range(
                 continue;
             }
 
-            let batch_start = VirtAddr::new(
-                range_start
-                    .as_u64()
-                    .max(cursor - (count as u64 * PAGE_SIZE as u64)),
-            );
+            // Pages without a frame are counted neither in `count` nor here: all that was looked at.
+            let batch_start = VirtAddr::new(first);
             let batch_end = VirtAddr::new(cursor);
             #[cfg(target_arch = "x86_64")]
             crate::arch::x86_64::exceptions::page_fault::sync_kpti_user_fault_mapping(
@@ -129,12 +126,12 @@ fn unmap_and_shootdown_range(
                 user_as.pml4_phys().as_u64(),
             );
             unsafe {
-                crate::memory::virt::shootdown_sync(
+                crate::memory::virt::shootdown_user(
+                    user_as.pml4_phys(),
                     crate::memory::virt::TlbFlushType::Range {
                         start: batch_start,
                         end: batch_end,
                     },
-                    cpu_count,
                 );
             }
         }

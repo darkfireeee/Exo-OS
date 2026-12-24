@@ -12,7 +12,7 @@
 use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr};
 use crate::memory::cow::tracker::COW_TRACKER;
 use crate::memory::physical::allocator::buddy;
-use crate::memory::virt::address_space::tlb::{shootdown_sync, TlbFlushType};
+use crate::memory::virt::address_space::tlb::{shootdown_user, TlbFlushType};
 use crate::memory::virt::page_table::builder::PageTableBuilder;
 use crate::memory::virt::page_table::walker::FrameAllocatorForWalk;
 use crate::memory::virt::page_table::x86_64::{
@@ -194,13 +194,9 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         })
     }
 
-    fn flush_tlb_after_fork(&self, _parent_cr3: u64) {
-        unsafe {
-            shootdown_sync(
-                TlbFlushType::All,
-                crate::arch::x86_64::smp::percpu::cpu_count(),
-            );
-        }
+    fn flush_tlb_after_fork(&self, parent_cr3: u64) {
+        // SAFETY: forgetting address translations is always allowed.
+        unsafe { shootdown_user(PhysAddr::new(parent_cr3), TlbFlushType::All) };
     }
 
     fn free_addr_space(&self, addr_space_ptr: usize) {
@@ -407,7 +403,7 @@ fn repoint_table_entry(src_entry: PageTableEntry, new_phys: PhysAddr) -> PageTab
 /// # Safety
 /// No thread of the process will run in user mode again, and nobody else reads these tables.
 pub unsafe fn release_user_pages(root_pml4_phys: PhysAddr) {
-    let flush = || shootdown_sync(TlbFlushType::All, crate::arch::x86_64::smp::percpu::cpu_count());
+    let flush = || shootdown_user(root_pml4_phys, TlbFlushType::All);
     let pml4 = phys_to_table_mut(root_pml4_phys);
     // The kernel runs at the bottom of the lower half: its first entry has to stay, and only
     // the user pages next to the kernel go.

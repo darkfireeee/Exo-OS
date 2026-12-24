@@ -239,6 +239,18 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* un signal à `init`, qui arrête les serveurs puis demande au noyau de tout enregistrer. Les valeurs viennent des tables de la machine (`acpi/sleep.rs`). *Reste :* `_PTS` n'est pas appelé, et aucun PC réel n'a été essayé.
 - [x] **LOG-01 · MAJOR · Lu — Rien ne restait d'une panne après le redémarrage.**
   *Corrigé :* `/var/log/system.log` (`kernel/src/journal.rs`) garde les messages du noyau et des serveurs, et dit au démarrage si la machine s'est mal arrêtée. Ce qui est tapé à la console n'y va jamais. Les deux dernières secondes avant une panne manquent.
+- [x] **CPU-01 · MAJOR · Vu — Tout tournait sur le premier cœur.** Les autres dormaient.
+  *Corrigé :* chaque programme va sur le cœur le moins occupé et y reste (`scheduler/smp/placement.rs`). Un seul cœur à la fois est dans le noyau (`arch/x86_64/smp/kernel_lock.rs`), car le noyau a été écrit pour un seul. Trois calculs lancés ensemble : 131 s avant, 55 s après ou moins. Attaque VAR-30 : deux programmes qui se répondent sans appel système, 200 processus tués en plein calcul, un chemin modifié pendant que le noyau le lit.
+- [x] **CPU-02 · MAJOR · Vu — Les autres cœurs n'avaient pas les protections du premier** (SMEP, SMAP, clés de protection, types de mémoire). Sans effet tant qu'ils ne faisaient rien.
+  *Corrigé :* chaque cœur les active, et un cœur qui diffère du premier n'exécute aucun programme (`smp/ready.rs`).
+- [x] **CPU-03 · MAJOR · Lu — `munmap` ne disait aux autres cœurs d'oublier qu'une partie des pages**, et une demande d'oubli pouvait être confirmée avant d'avoir été lue.
+  *Corrigé :* `munmap_shootdown.rs`, `tlb.rs`.
+- [x] **CPU-04 · CRITICAL · Vu — Une instruction interdite dans un programme bloquait le noyau 10 s.** Le noyau relisait sans fin une page fermée par SMAP pour écrire son message. `fixup.rs`, qui devait l'éviter, ne pouvait pas marcher.
+  *Corrigé :* lecture par le chemin habituel, `fixup.rs` supprimé, et une page interdite au noyau est maintenant une faute immédiate.
+- [x] **SYS-03 · MAJOR · Vu — `wait4` était interrompu par la mort d'un autre enfant.** Un signal ignoré ne doit rien interrompre.
+  *Corrigé :* `is_discarded` dans `process/signal/delivery.rs`.
+- [x] **HW-19 · MAJOR · Vu — Le premier cœur était occupé à 100 % sans rien faire** dès qu'une carte réseau partageait sa ligne d'interruption avec un disque lu par le noyau.
+  *Corrigé :* au démarrage, aucune carte PCI ne peut interrompre ; sa ligne s'ouvre quand son pilote le demande et se referme quand il meurt.
 - [x] **NET-04 · CRITICAL · Vu — Ports et numéros de séquence TCP identiques à chaque démarrage.** La graine venait de l'adresse IP. Quelqu'un hors du réseau pouvait deviner une connexion, la couper ou y écrire.
   *Corrigé :* graine et ports tirés du générateur du noyau. `run_link_check.py` compare deux démarrages. *Limite :* qui voit plusieurs connexions de suite peut encore calculer la prochaine (générateur de `smoltcp`) ; TLS protège le contenu.
 - [x] **NET-05 · MAJOR · Vu — Réseau lent, et grands paquets perdus.** Tampons TCP de 16 Kio, aucun contrôle de congestion, fragments IP ignorés.
@@ -267,7 +279,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Démarrer réellement Kernel B (PHX-05) viendra ensuite.
 2. **F10 :** sans réseau d'abord, ou avec une carte PCIe précise ?
-3. **Faut-il ordonnancer les tâches sur les autres cœurs ?** `boot_seq.rs` initialise l'ordonnanceur avec `sched_cpus = 1`, et `ap_entry` finit dans une boucle `hlt`. Dans tous les échantillons, les vCPU 1 à 3 étaient au repos. Si le cœur 0 s'arrête, tout s'arrête.
+3. **Faut-il ordonnancer les tâches sur les autres cœurs ?** Tranché le 24 décembre 2026 : **oui** (CPU-01).
 
 ---
 

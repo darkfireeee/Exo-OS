@@ -9,6 +9,9 @@ use core::concat;
 
 macro_rules! define_exception_handler_errcode {
     ($name:ident, $rust_handler:ident) => {
+        define_exception_handler_errcode!($name, $rust_handler, kernel_lock_enter);
+    };
+    ($name:ident, $rust_handler:ident, $enter:ident) => {
         core::arch::global_asm!(
             concat!(".global ", stringify!($name)),
             concat!(".type ", stringify!($name), ", @function"),
@@ -53,7 +56,15 @@ macro_rules! define_exception_handler_errcode {
             "mov  rdi, rsp",
             "mov  r12, rsp",
             "and  rsp, -16",
+            // r13 is kept by the handler, and by any switch of task that it makes.
+            concat!("call ", stringify!($enter)),
+            "mov  r13d, eax",
+            "mov  rdi, r12",
             concat!("call ", stringify!($rust_handler)),
+            "test r13b, r13b",
+            "jz   5f",
+            "call kernel_lock_leave",
+            "5:",
             "mov  rsp, r12",
             // Restore registers
             "pop  r15",
@@ -99,6 +110,9 @@ macro_rules! define_exception_handler_errcode {
 /// [rsp+16] = CS  ← same offsets as errcode case
 macro_rules! define_exception_handler_no_errcode {
     ($name:ident, $rust_handler:ident) => {
+        define_exception_handler_no_errcode!($name, $rust_handler, kernel_lock_enter);
+    };
+    ($name:ident, $rust_handler:ident, $enter:ident) => {
         core::arch::global_asm!(
             concat!(".global ", stringify!($name)),
             concat!(".type ", stringify!($name), ", @function"),
@@ -135,7 +149,15 @@ macro_rules! define_exception_handler_no_errcode {
             "mov  rdi, rsp",
             "mov  r12, rsp",
             "and  rsp, -16",
+            // r13 is kept by the handler, and by any switch of task that it makes.
+            concat!("call ", stringify!($enter)),
+            "mov  r13d, eax",
+            "mov  rdi, r12",
             concat!("call ", stringify!($rust_handler)),
+            "test r13b, r13b",
+            "jz   5f",
+            "call kernel_lock_leave",
+            "5:",
             "mov  rsp, r12",
             "pop  r15",
             "pop  r14",
@@ -170,16 +192,23 @@ macro_rules! define_exception_handler_no_errcode {
     };
 }
 
+/// For the handlers that never take the lock of the kernel: its owner may be waiting for them, or be
+/// what they are about.
+#[no_mangle]
+extern "C" fn without_kernel_lock() -> bool {
+    false
+}
+
 // ASM stubs for all exceptions
 define_exception_handler_no_errcode!(exc_divide_error_handler, do_divide_error);
 define_exception_handler_no_errcode!(exc_debug_handler, do_debug);
-define_exception_handler_no_errcode!(exc_nmi_handler, do_nmi);
+define_exception_handler_no_errcode!(exc_nmi_handler, do_nmi, without_kernel_lock);
 define_exception_handler_no_errcode!(exc_breakpoint_handler, do_breakpoint);
 define_exception_handler_no_errcode!(exc_overflow_handler, do_overflow);
 define_exception_handler_no_errcode!(exc_bound_range_handler, do_bound_range);
 define_exception_handler_no_errcode!(exc_invalid_opcode_handler, do_invalid_opcode);
 define_exception_handler_no_errcode!(exc_device_not_avail_handler, do_device_not_avail);
-define_exception_handler_errcode!(exc_double_fault_handler, do_double_fault);
+define_exception_handler_errcode!(exc_double_fault_handler, do_double_fault, without_kernel_lock);
 define_exception_handler_errcode!(exc_invalid_tss_handler, do_invalid_tss);
 define_exception_handler_errcode!(exc_segment_not_present_handler, do_segment_not_present);
 define_exception_handler_errcode!(exc_stack_fault_handler, do_stack_fault);
@@ -187,7 +216,7 @@ define_exception_handler_errcode!(exc_general_protection_handler, do_general_pro
 define_exception_handler_errcode!(exc_page_fault_handler, do_page_fault);
 define_exception_handler_no_errcode!(exc_x87_fp_handler, do_x87_fp);
 define_exception_handler_errcode!(exc_alignment_check_handler, do_alignment_check);
-define_exception_handler_no_errcode!(exc_machine_check_handler, do_machine_check);
+define_exception_handler_no_errcode!(exc_machine_check_handler, do_machine_check, without_kernel_lock);
 define_exception_handler_no_errcode!(exc_simd_fp_handler, do_simd_fp);
 define_exception_handler_no_errcode!(exc_virtualization_handler, do_virtualization);
 define_exception_handler_errcode!(exc_ctrl_protection_handler, do_ctrl_protection);
@@ -209,13 +238,13 @@ define_exception_handler_no_errcode!(irq_12_handler, do_irq_12);
 define_exception_handler_no_errcode!(irq_13_handler, do_irq_13);
 define_exception_handler_no_errcode!(irq_14_handler, do_irq_14);
 define_exception_handler_no_errcode!(irq_15_handler, do_irq_15);
-define_exception_handler_no_errcode!(irq_spurious_handler, do_irq_spurious);
+define_exception_handler_no_errcode!(irq_spurious_handler, do_irq_spurious, without_kernel_lock);
 define_exception_handler_no_errcode!(ipi_wakeup_handler, do_ipi_wakeup);
 define_exception_handler_no_errcode!(ipi_reschedule_handler, do_ipi_reschedule);
-define_exception_handler_no_errcode!(ipi_tlb_shootdown_handler, do_ipi_tlb_shootdown);
-define_exception_handler_no_errcode!(ipi_cpu_hotplug_handler, do_ipi_cpu_hotplug);
-define_exception_handler_no_errcode!(ipi_panic_handler, do_ipi_panic);
-define_exception_handler_no_errcode!(exophoenix_freeze_handler, do_exophoenix_freeze);
-define_exception_handler_no_errcode!(exophoenix_pmc_handler, do_exophoenix_pmc);
-define_exception_handler_no_errcode!(exophoenix_tlb_handler, do_exophoenix_tlb);
+define_exception_handler_no_errcode!(ipi_tlb_shootdown_handler, do_ipi_tlb_shootdown, without_kernel_lock);
+define_exception_handler_no_errcode!(ipi_cpu_hotplug_handler, do_ipi_cpu_hotplug, without_kernel_lock);
+define_exception_handler_no_errcode!(ipi_panic_handler, do_ipi_panic, without_kernel_lock);
+define_exception_handler_no_errcode!(exophoenix_freeze_handler, do_exophoenix_freeze, without_kernel_lock);
+define_exception_handler_no_errcode!(exophoenix_pmc_handler, do_exophoenix_pmc, without_kernel_lock);
+define_exception_handler_no_errcode!(exophoenix_tlb_handler, do_exophoenix_tlb, without_kernel_lock);
 

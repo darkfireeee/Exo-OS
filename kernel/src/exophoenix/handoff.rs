@@ -953,9 +953,10 @@ pub fn force_phoenix_switch_cycle_with_mode(
     let self_slot = current_slot();
     #[cfg(not(test))]
     {
+        // First the answers, then the request: a CPU may answer before the interrupt reaches it.
+        reset_freeze_acks_for_targets(self_slot);
         set_handoff_flag_release(HANDOFF_FREEZE_REQ);
         if has_other_mapped_cores(self_slot) {
-            reset_freeze_acks_for_targets(self_slot);
             send_freeze_ipi_broadcast_except_self();
             stage_soft_revoke_iommu();
             if !wait_freeze_ack_and_drain_timeout_corr33(self_slot) {
@@ -1168,8 +1169,8 @@ pub fn begin_isolation_soft() -> Result<(), &'static str> {
     let _ = handoff_flag_acquire();
     let self_slot = current_slot();
 
-    set_handoff_flag_release(HANDOFF_FREEZE_REQ);
     reset_freeze_acks_for_targets(self_slot);
+    set_handoff_flag_release(HANDOFF_FREEZE_REQ);
 
     // G4: freeze IPI + soft revoke in the same critical window.
     send_freeze_ipi_broadcast_except_self();

@@ -114,7 +114,6 @@ pub(super) fn do_mprotect_in_as_inner(
     }
 
     let is_prot_none = prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
-    let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
     let mut cursor = addr;
     while cursor < range_end_raw {
         let (sub_start, sub_end, eff_page_flags, is_shared) = match user_as
@@ -166,12 +165,12 @@ pub(super) fn do_mprotect_in_as_inner(
                 user_as.pml4_phys().as_u64(),
             );
             unsafe {
-                crate::memory::virt::shootdown_sync(
+                crate::memory::virt::shootdown_user(
+                    user_as.pml4_phys(),
                     crate::memory::virt::TlbFlushType::Range {
                         start: sub_start,
                         end: sub_end,
                     },
-                    cpu_count,
                 );
             }
         }

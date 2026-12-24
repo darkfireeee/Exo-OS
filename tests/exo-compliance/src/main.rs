@@ -1,3 +1,4 @@
+mod cores;
 mod phoenix_qualification;
 mod raw;
 mod security_and_phoenix;

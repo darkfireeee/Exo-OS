@@ -202,6 +202,12 @@ kthread_trampoline:
 .type fork_child_trampoline, @function
 
 fork_child_trampoline:
+    movq    %rsp, %rax      // leave the kernel: other processors may enter
+    andq    $-16, %rsp
+    subq    $16, %rsp
+    movq    %rax, (%rsp)
+    call    kernel_lock_leave
+    movq    (%rsp), %rsp
     popq    %rdi            // restore visible registers after syscall
     popq    %rsi
     popq    %rdx
@@ -242,6 +248,12 @@ fork_child_trampoline:
 .type user_entry_trampoline, @function
 
 user_entry_trampoline:
+    movq    %rsp, %rax      // leave the kernel: other processors may enter
+    andq    $-16, %rsp
+    subq    $16, %rsp
+    movq    %rax, (%rsp)
+    call    kernel_lock_leave
+    movq    (%rsp), %rsp
     xor     %eax, %eax      // rax = 0
     mov     %r12, %rdi      // rdi = handoff/boot_info/null for _start()
     xor     %esi, %esi      // rsi = 0

@@ -18,7 +18,7 @@ use crate::memory::dma::core::types::{
 use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 use crate::memory::virt::page_table::{FrameAllocatorForWalk, PageTableWalker, WalkResult};
 use crate::memory::virt::{
-    handle_page_fault, shootdown_sync, FaultAllocator, FaultCause, FaultContext, FaultResult,
+    handle_page_fault, shootdown_user, FaultAllocator, FaultCause, FaultContext, FaultResult,
     TlbFlushType, UserAddressSpace, VmaBacking, VmaDescriptor, VmaFlags,
 };
 use crate::memory::{
@@ -515,16 +515,15 @@ fn unmap_dma_alloc_record(record: &DmaAllocRecord) {
     }
     rollback_mmio_pages(user_as, map_base, map_size / PAGE_SIZE);
 
-    let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
-    // SAFETY: shootdown_sync issues a TLB shootdown IPI to active cores
+    // SAFETY: shootdown_user issues a TLB shootdown IPI to active cores
     // to invalidate TLB entries of the freed DMA pages.
     unsafe {
-        shootdown_sync(
+        shootdown_user(
+            user_as.pml4_phys(),
             TlbFlushType::Range {
                 start: map_base,
                 end: VirtAddr::new(record.virt + map_size as u64),
             },
-            cpu_count,
         );
     }
 }
@@ -547,16 +546,15 @@ fn unmap_mmio_record(record: MmioRecord) {
         let _ = unsafe { user_as.unmap_page(virt) };
     }
 
-    let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
-    // SAFETY: shootdown_sync issues a TLB shootdown IPI to `cpu_count` active
+    // SAFETY: shootdown_user issues a TLB shootdown IPI to `cpu_count` active
     // cores for the unmapped MMIO range; Ring 0, valid virtual range.
     unsafe {
-        shootdown_sync(
+        shootdown_user(
+            user_as.pml4_phys(),
             TlbFlushType::Range {
                 start: VirtAddr::new(record.map_base),
                 end: VirtAddr::new(record.map_base + record.map_size as u64),
             },
-            cpu_count,
         );
     }
 }

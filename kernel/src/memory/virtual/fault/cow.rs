@@ -11,12 +11,10 @@ use crate::memory::virt::address_space::tlb::{shootdown_sync, TlbFlushType};
 use crate::memory::virt::page_table::PageTableEntry;
 use crate::memory::virt::vma::VmaDescriptor;
 
+/// The page belongs to the running process, which never leaves its processor: no other one has it.
 #[inline(always)]
 unsafe fn flush_cow_tlb(page_addr: VirtAddr) {
-    shootdown_sync(
-        TlbFlushType::Single(page_addr),
-        crate::arch::x86_64::smp::smp_cpu_count(),
-    );
+    shootdown_sync(TlbFlushType::Single(page_addr), 1);
 }
 
 /// Handles a CoW fault (write to a read-only page with COW flag).

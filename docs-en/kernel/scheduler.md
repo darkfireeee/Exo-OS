@@ -25,7 +25,7 @@
 | `asm/` | `switch_asm.s` (low-level register/MXCSR/CR3 context switch), `fast_path.s` (fast IRQ return) |
 | `fpu/` | `lazy.rs` (`CR0.TS` / `#NM`), `save_restore.rs` (`XSAVE`/`XRSTOR`), `state.rs` (`FpuState`) |
 | `policies/` | `cfs.rs` (Completely Fair Scheduler), `realtime.rs` (`FIFO`/`RR`), `deadline.rs` (EDF), `idle.rs` (idle loop) *(no `ai_guided.rs` exists in code)* |
-| `smp/` | `affinity.rs`, `load_balance.rs`, `migration.rs`, `topology.rs` |
+| `smp/` | `placement.rs` (which processor runs a program), `affinity.rs`, `load_balance.rs`, `migration.rs`, `topology.rs` |
 | `sync/` | `wait_queue.rs`, `mutex.rs`, `rwlock.rs`, `spinlock.rs`, `seqlock.rs`, `condvar.rs`, `barrier.rs`, `held.rs` |
 | `timer/` | `clock.rs`, `tick.rs`, `hrtimer.rs`, `deadline_timer.rs`, `sleep.rs` (futex sleep hooks) |
 | `energy/` | `c_states.rs`, `frequency.rs`, `power_profile.rs` |
@@ -108,3 +108,18 @@ Each AP then calls `unsafe fn init_ap(cpu_id: u32)`, which enables lazy FPU (`CR
 - **Core scheduling:** `pick_next_task`, `run_queue`, `rq_init_percpu`, `context_switch`, `schedule_block`, `schedule_yield`, `block_current_thread`, `wake_enqueue`, `current_thread_raw`
 - **Guards & timers:** `PreemptGuard`, `IrqGuard`, `monotonic_ns`, `scheduler_tick`
 - **Types:** `ThreadControlBlock`, `ThreadId`, `ProcessId`, `CpuId`, `SchedPolicy`, `TaskState`
+
+---
+
+## Several processors
+
+Programs run on every processor. Two rules keep code that was written for a single one correct:
+
+- **One processor at a time in the kernel** (`arch/x86_64/smp/kernel_lock.rs`). The lock is taken by the entry stubs, from user mode or from `hlt`, and given back on the way out. It belongs to the processor: a switch between two tasks keeps it. It is fair. A processor that waits has its interrupts off, so it answers TLB shootdowns and freeze requests of ExoPhoenix from the waiting loop. The handlers of those requests, of NMIs and of machine errors never take it.
+- **A process never leaves its processor** (`scheduler/smp/placement.rs`), chosen when it starts: the least busy one, and the first one for the servers. Two threads of the same process never run at the same time, so `munmap` or `exit_group` need nothing from the other processors.
+
+`sched_getaffinity` gives the only processor of the process, so `available_parallelism()` is 1. `sched_setaffinity` refuses a mask without it.
+
+A processor runs programs only if its `CR0.WP`, `CR4`, `EFER` and PAT are those of the first one (`smp/ready.rs`).
+
+Not done: threads of one program on several processors, moving a running program, more than one processor in the kernel. `load_balance.rs` and `migration.rs` are not used.

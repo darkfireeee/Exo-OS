@@ -362,6 +362,7 @@ type SyscallFn = fn(u64, u64, u64, u64, u64, u64) -> i64;
 /// on the kernel stack.
 #[no_mangle]
 pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
+    crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter();
     // SAFETY: frame is a valid SyscallFrame built by the entry ASM
     let frame = &mut *frame;
 
@@ -408,6 +409,7 @@ pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
     unsafe {
         write_saved_user_rsp(frame.rsp);
     }
+    crate::arch::x86_64::smp::kernel_lock::kernel_lock_leave();
 }
 
 // ── Syscall Instrumentation ──────────────────────────────────────────────────

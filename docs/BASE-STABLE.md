@@ -21,7 +21,8 @@ rejoue un seul.
 | Groupe | Contenu |
 |---|---|
 | `audits` | Invariants, numéros d'appels système, routes IPC, dépendances, chiffres cités par la documentation |
-| `host` | 18 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
+| `host` | 19 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
+| `wifi` | La partie logicielle du Wi-Fi contre le vrai `hostapd`, sans carte (si `gcc` et le paquet Python `cryptography` sont là) |
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
 
@@ -39,7 +40,10 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
 | Réseau | Politique signée appliquée, TLS 1.3 client et serveur | `network` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
-| Sécurité | 29 paliers d'attaque, dont `mprotect`, quarantaine et droits IPC | `security-audit` |
+| Sécurité | 34 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC et programmes simultanés | `security-audit` |
+| Processeur | Les programmes se répartissent sur tous les cœurs | `security-audit` (VAR-30) |
+| Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |
+| Arrêt | `poweroff` et `reboot` enregistrent tout ; le journal dit si la machine s'est mal arrêtée | `stop-and-journal` |
 | Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` | `verified-boot` |
 | POSIX | Bibliothèque standard Rust, musl, fichiers, Wayland | `compliance` |
 

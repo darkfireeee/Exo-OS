@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
-use crate::memory::core::{VirtAddr, MAX_CPUS, PAGE_SIZE};
+use crate::memory::core::{PhysAddr, VirtAddr, MAX_CPUS, PAGE_SIZE};
 use crate::memory::virt::page_table::x86_64::invlpg;
 
 const TLB_MASK_BITS: usize = u64::BITS as usize;
@@ -186,8 +186,8 @@ impl TlbShootdownQueue {
     /// # Safety
     /// `window_mask` must be a valid mask of active CPUs in
     /// window `[base_cpu, base_cpu + 64)`.
-    pub unsafe fn request(&self, flush_type: TlbFlushType, base_cpu: usize, window_mask: u64) {
-        {
+    pub unsafe fn request(&self, flush_type: TlbFlushType, base_cpu: usize, window_mask: u64) -> u64 {
+        let seq = {
             let mut inner = self.inner.lock();
             let slot = &mut inner.requests[0];
             let can_merge = slot.active && slot.base_cpu == base_cpu;
@@ -212,12 +212,18 @@ impl TlbShootdownQueue {
             inner.head = 0;
             inner.tail = 1;
             self.pending.store(1, Ordering::Release);
-        }
-        // Send IPI (vector will be configured by APIC subsystem).
-        // To avoid creating a circular Layer 0 dependency, the IPI is sent
-        // via a function pointer registered at boot.
+            // Published once the request is complete, and under the same lock: a CPU that reads
+            // this number has read this request.
+            TLB_SHOOTDOWN_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+        };
         Self::send_tlb_ipi(base_cpu, window_mask);
         TLB_STATS.ipi_sent.fetch_add(1, Ordering::Relaxed);
+        seq
+    }
+
+    /// Every CPU has answered the last request.
+    fn finish(&self) {
+        self.inner.lock().requests[0].active = false;
     }
 
     /// Handler executed on each target CPU upon receiving TLB IPI.
@@ -293,7 +299,7 @@ pub static TLB_QUEUE: TlbShootdownQueue = TlbShootdownQueue::new();
 /// # Safety
 /// `cpu_mask` is a valid mask, interrupts not disabled.
 pub unsafe fn shootdown(flush_type: TlbFlushType, cpu_mask: u64) {
-    TLB_QUEUE.request(flush_type, 0, cpu_mask);
+    let _ = TLB_QUEUE.request(flush_type, 0, cpu_mask);
 }
 
 /// Performs a SYNCHRONOUS TLB shootdown across all active CPUs.
@@ -320,9 +326,6 @@ pub unsafe fn shootdown_sync(flush_type: TlbFlushType, cpu_count: u32) {
     let n = (cpu_count as usize).min(MAX_CPUS);
     let current_cpu = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
 
-    // Advance sequence — CPUs must ACK with >= target_seq.
-    let target_seq = TLB_SHOOTDOWN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-
     // TLB-01: sender purges its own TLB first.
     match flush_type {
         TlbFlushType::Single(addr) => flush_single(addr),
@@ -331,25 +334,43 @@ pub unsafe fn shootdown_sync(flush_type: TlbFlushType, cpu_count: u32) {
         TlbFlushType::Global => flush_all_including_global(),
     }
 
-    if current_cpu < n && current_cpu < MAX_CPUS {
-        TLB_SHOOTDOWN_ACK[current_cpu].store(target_seq, Ordering::Release);
-    }
-
     let mut base_cpu = 0usize;
     while base_cpu < n {
         let mut remote_mask = chunk_mask(n, base_cpu);
         if current_cpu >= base_cpu && current_cpu < base_cpu + TLB_MASK_BITS {
             remote_mask &= !(1u64 << (current_cpu - base_cpu));
         }
-
-        // Send IPIs only to remote CPUs in this window.
         if remote_mask != 0 {
-            TLB_QUEUE.request(flush_type, base_cpu, remote_mask);
+            let target_seq = TLB_QUEUE.request(flush_type, base_cpu, remote_mask);
+            wait_for_acks(base_cpu, remote_mask, target_seq);
+            TLB_QUEUE.finish();
         }
-
-        // Wait for current window before reusing coalesce slot.
-        wait_for_acks(base_cpu, n, target_seq);
         base_cpu += TLB_MASK_BITS;
+    }
+}
+
+/// Same, for the user pages of the address space whose top table is `root`.
+///
+/// A process never leaves its processor (`scheduler/smp/placement.rs`): when its address space is
+/// the one in use here, no other processor ever had these translations.
+///
+/// # Safety
+/// Same as [`shootdown_sync`].
+pub unsafe fn shootdown_user(root: PhysAddr, flush_type: TlbFlushType) {
+    let is_alone = !crate::arch::x86_64::smp::kernel_lock::is_used()
+        || crate::memory::virt::page_table::read_cr3().as_u64() == root.as_u64();
+    let cpu_count = if is_alone { 1 } else { crate::arch::x86_64::smp::smp_cpu_count() };
+    // SAFETY: contract of this function.
+    unsafe { shootdown_sync(flush_type, cpu_count) };
+}
+
+/// Does what [`shootdown_sync`] asks from this CPU, if it has not done it yet. For a CPU that waits
+/// with its interrupts off.
+#[inline]
+pub fn answer_pending(cpu_id: u32) {
+    if TLB_SHOOTDOWN_ACK[cpu_id as usize].load(Ordering::Relaxed) != TLB_SHOOTDOWN_SEQ.load(Ordering::Acquire) {
+        // SAFETY: forgetting address translations is always allowed.
+        unsafe { TLB_QUEUE.handle_remote(cpu_id as u8) };
     }
 }
 
@@ -367,14 +388,9 @@ fn chunk_mask(cpu_count: usize, base_cpu: usize) -> u64 {
 }
 
 #[inline]
-fn wait_for_acks(base_cpu: usize, cpu_count: usize, target_seq: u64) {
-    let end = (base_cpu + TLB_MASK_BITS).min(cpu_count).min(MAX_CPUS);
-    for cpu_id in base_cpu..end {
-        loop {
-            let ack = TLB_SHOOTDOWN_ACK[cpu_id].load(Ordering::Acquire);
-            if ack >= target_seq {
-                break;
-            }
+fn wait_for_acks(base_cpu: usize, mask: u64, target_seq: u64) {
+    for cpu_id in (0..TLB_MASK_BITS).filter(|bit| mask >> bit & 1 != 0).map(|bit| base_cpu + bit) {
+        while TLB_SHOOTDOWN_ACK[cpu_id].load(Ordering::Acquire) < target_seq {
             core::hint::spin_loop();
         }
     }

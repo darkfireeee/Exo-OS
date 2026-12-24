@@ -192,6 +192,10 @@ pub unsafe extern "C" fn ap_entry(cpu_id: u32, lapic_id: u32, kernel_stack_top: 
     // 6c. Local AP scheduler initialization (lazy FPU + tick counters).
     crate::scheduler::init_ap(cpu_id);
 
+    // 6d. No-execute pages, SMEP, SMAP, UMIP and protection keys: each processor has its own.
+    crate::memory::protection::init();
+    super::super::cpu::msr::configure_pat();
+
     // 7. Spectre mitigations (IBRS/STIBP/SSBD + KPTI) on this AP.
     crate::arch::x86_64::spectre::apply_mitigations_ap();
 
@@ -199,16 +203,22 @@ pub unsafe extern "C" fn ap_entry(cpu_id: u32, lapic_id: u32, kernel_stack_top: 
     write_trampoline_u32(HANDSHAKE_OFFSET, AP_ALIVE_MAGIC);
     core::sync::atomic::fence(Ordering::Release);
 
-    // 9. IPI-servicing idle loop. The first AP also watches the BSP once boot is complete.
-    let mut watching = false;
-    loop {
+    // 9. Answer IPIs until the BSP has started the system, then run tasks.
+    while !super::kernel_lock::is_used() {
         // SAFETY: all structures are initialized on this AP. With interrupts off, the wakeup IPI
         // cannot slip between the test and `hlt`: `sti` only takes effect after `hlt` starts.
         core::arch::asm!("cli", options(nostack, nomem));
-        if !watching && crate::exophoenix::stall_watch::wants_watcher(cpu_id) {
-            crate::exophoenix::stall_watch::arm_watcher();
-            watching = true;
+        if !super::kernel_lock::is_used() {
+            core::arch::asm!("sti", "hlt", options(nostack, nomem));
         }
-        core::arch::asm!("sti", "hlt", options(nostack, nomem));
     }
+    super::super::disable_interrupts();
+    if !super::ready::check_in() {
+        loop {
+            // SAFETY: as above. This processor still answers the others.
+            core::arch::asm!("sti", "hlt", options(nostack, nomem));
+        }
+    }
+    super::super::apic::local_apic::start_scheduler_timer_ap();
+    super::super::run_scheduler_idle()
 }

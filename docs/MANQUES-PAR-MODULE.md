@@ -40,7 +40,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Réglages : adresse fixe, état des connexions | ❌ | 2 | DHCP seulement ; ni `ip`, ni `netstat` |
 | Client HTTP courant, SSH | ❌ | 2 | `tlsget` est un outil d'essai |
 | Multicast, mDNS | ❌ | 3 | Les options sont acceptées, sans effet |
-| Wi-Fi | ❌ | 3 | Demande un pilote par puce, le chargement de micrologiciels (absent), 802.11 et WPA2/WPA3 |
+| Wi-Fi | ◐ | 3 | La partie logicielle (802.11 et WPA2) est faite et vérifiée contre `hostapd`. **Il manque un pilote de carte**, donc rien ne se connecte : voir [WIFI.md](WIFI.md) |
 | Bluetooth | ❌ | 3 | Demande d'abord l'USB |
 | mTLS, révocation des certificats | ❌ | 3 | |
 | Barrière dans les pilotes | ❌ | 3 | La politique est appliquée dans `network_server` |
@@ -74,7 +74,9 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Utiliser tous les cœurs | 🔌 | 1 | **Tous les programmes tournent sur le cœur 0** (`sched_cpus = 1`). L'équilibrage entre cœurs est écrit |
+| Plusieurs cœurs **pour un même programme** | ❌ | 2 | Depuis le 24 décembre 2026, les programmes se répartissent sur tous les cœurs, mais tous les fils d'un programme restent sur le même |
+| Plusieurs cœurs dans le noyau à la fois | ❌ | 3 | Un seul verrou pour tout le noyau : les programmes qui l'appellent sans cesse s'attendent |
+| Déplacer un programme déjà lancé vers un cœur plus libre | ❌ | 3 | Le cœur est choisi au lancement |
 | Adresse du noyau aléatoire (KASLR) | 🔌 | 1 | `exo-boot` sait le faire, mais le noyau est lié à une adresse fixe. À faire **avec** ExoPhoenix : l'image de secours, la fenêtre partagée à 16 Mio et la réparation du code supposent cette adresse |
 | Mémoire d'échange (swap) | 🔌 | 3 | Aucun disque ne s'y enregistre |
 
@@ -116,8 +118,8 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Module | État | Priorité |
 |---|---|---|
-| `exo-boot` | Aucun test unitaire ; 8 cas sous QEMU | 1 |
-| Pilotes `e1000`, `virtio-net`, `virtio-gpu`, USB | Aucun test unitaire ; le réseau est couvert sous QEMU | 2 |
+| `exo-boot` | Aucun test unitaire ; 15 cas sous QEMU | 1 |
+| Pilotes `e1000`, `virtio-net`, `virtio-gpu` | Aucun test unitaire ; le réseau est couvert sous QEMU | 2 |
 | Bancs QEMU dans la CI | ❌ | 1 |
 | Vraie machine | ❌ | 1 |
 
@@ -125,12 +127,11 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 ## 10. Ordre proposé pour la 0.3.0
 
-1. **Brancher ce qui est déjà écrit :** NVMe et SATA, choix du programme à tuer quand la mémoire est pleine, KASLR,
-   puis tous les cœurs.
-2. **Rendre le PC utilisable :** USB (clavier, souris), puis une carte réseau récente.
-3. **Fermer la chaîne de sécurité :** fait le 24 décembre 2026, sauf l'adresse aléatoire du noyau.
-4. **IPv6**, le contrôle de congestion et l'heure par le réseau.
+1. **Essayer sur un vrai PC.** Tout est mesuré dans des émulateurs : c'est maintenant le plus grand inconnu.
+2. **Lancer les bancs QEMU dans la CI**, pour que rien de ce qui marche ne se perde.
+3. **Réparer un disque abîmé** (`fsck`) et monter une clé USB.
+4. **IPv6** et l'heure par le réseau.
 5. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
+6. **Adresse aléatoire du noyau (KASLR)**, avec ExoPhoenix.
 
-Le Wi-Fi vient après : il a besoin du chargement de micrologiciels et d'un pilote par puce.
-Faire marcher tous les cœurs est le plus risqué : beaucoup de code du noyau n'a jamais tourné en parallèle.
+Le Wi-Fi attend une vraie carte pour écrire et essayer son pilote ([WIFI.md](WIFI.md)).

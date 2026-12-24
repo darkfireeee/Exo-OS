@@ -21,7 +21,6 @@ use crate::scheduler::core::task::{
     CpuId, SchedPolicy, ThreadControlBlock, SCHED_NEED_RESCHED_BIT,
 };
 use crate::scheduler::policies::{rr_tick, tick_check_preempt, timeslice_for};
-use crate::scheduler::smp::load_balance::{balance_cpu, BALANCE_INTERVAL_TICKS};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -57,7 +56,8 @@ pub static TICK_PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 /// The `current` pointer must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControlBlock) {
-    let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    // Each processor ticks, and only the first one counts.
+    let tick = if cpu_id == 0 { TICK_COUNT.fetch_add(1, Ordering::Relaxed) } else { 0 };
 
     let tcb = match NonNull::new(current) {
         Some(p) => &mut *p.as_ptr(),
@@ -141,11 +141,6 @@ pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControl
     if cpu_id == 0 && tick.is_multiple_of(20) {
         let _ = crate::exophoenix::ssr::bump_kernel_a_heartbeat();
         crate::security::exonmi::ping();
-    }
-
-    // ── 6. Load balancing ──────────────────────────────────────────
-    if tick.is_multiple_of(BALANCE_INTERVAL_TICKS) {
-        balance_cpu(CpuId(cpu_id));
     }
 }
 

@@ -117,6 +117,7 @@ pub unsafe extern "C" fn kernel_main(
     #[cfg(not(exophoenix_resurrection_test))]
     {
         kernel::exophoenix::stall_watch::start();
+        kernel::boot_seq::start_other_cpus();
         kernel::arch::x86_64::run_scheduler_idle()
     }
 }

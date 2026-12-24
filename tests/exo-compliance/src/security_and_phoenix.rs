@@ -57,6 +57,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-27", test_var27_a_signal_keeps_the_red_zone),
         ("VAR-28", test_var28_private_files_stay_private),
         ("VAR-29", crate::timers::run),
+        ("VAR-30", crate::cores::run),
     ];
 
     let mut pass = 0usize;
@@ -119,6 +120,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-16" => test_var16_privileged_ring1_control_opcodes_denied(),
                 "VAR-28" => test_var28_private_files_stay_private(),
                 "VAR-29" => crate::timers::run(),
+                "VAR-30" => crate::cores::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };

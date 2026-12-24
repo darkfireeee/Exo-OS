@@ -102,24 +102,20 @@ pub fn halt_cpu() -> ! {
 /// active and attempts explicit scheduling before each `hlt`.
 pub fn run_scheduler_idle() -> ! {
     loop {
-        // SAFETY: at this stage the IDT/LAPIC are initialized. Keeping IF=1 allows
-        // the timer, PS/2 keyboard, and scheduler IPIs to wake the BSP.
+        // With interrupts off, nothing can be made ready between the search and `hlt`: `sti` only
+        // takes effect once `hlt` has started, so the interrupt that tells about it ends `hlt`.
+        disable_interrupts();
+        smp::kernel_lock::kernel_lock_enter();
+        // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
         unsafe {
-            enable_interrupts();
+            while crate::scheduler::core::switch::schedule_idle_cpu_once(
+                crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id()),
+            ) {
+                interrupt_window();
+            }
         }
-
-        let cpu_id = smp::percpu::current_cpu_id();
-        let switched = unsafe {
-            crate::scheduler::core::switch::schedule_idle_cpu_once(
-                crate::scheduler::core::task::CpuId(cpu_id),
-            )
-        };
-        if switched {
-            continue;
-        }
-
-        // SAFETY: interruptible idle wait. `sti` covers the case where a caller
-        // cleared IF right before entering here; HLT wakes up on the next IRQ.
+        smp::kernel_lock::kernel_lock_leave();
+        // SAFETY: idle task: nothing is held, and any interrupt may come.
         unsafe {
             core::arch::asm!("sti", "hlt", options(nomem, nostack));
         }

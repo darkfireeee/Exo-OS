@@ -10,7 +10,7 @@ pub mod page_table;
 pub mod vma;
 
 pub use address_space::{
-    flush_all, flush_range, flush_single, register_tlb_ipi_sender, shootdown, shootdown_sync,
+    flush_all, flush_range, flush_single, register_tlb_ipi_sender, shootdown, shootdown_sync, shootdown_user,
     KernelAddressSpace, Mapper, TlbFlushType, UserAddressSpace, UserAsStats, KERNEL_AS, TLB_QUEUE,
     TLB_STATS,
 };

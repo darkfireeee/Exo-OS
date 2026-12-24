@@ -661,7 +661,10 @@ pub unsafe fn schedule_current_if_needed() -> bool {
 /// # Safety
 /// CPL 0, called outside non-preemptible critical sections.
 pub unsafe fn cooperative_reschedule() -> bool {
-    schedule_current(true)
+    let switched = schedule_current(true);
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::smp::kernel_lock::let_others_in();
+    switched
 }
 
 /// Cooperatively yields CPU from interruptible Ring 0 kthread code when a

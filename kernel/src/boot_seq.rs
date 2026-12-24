@@ -37,6 +37,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("TIME");
 
     // ── Phase 2d: GI-03 drivers (IOMMU queues + kernel notifications) ────────
+    crate::drivers::silence_all_cards();
     crate::drivers::init();
     debug_e9_byte(b'D');
     crate::arch::x86_64::boot_display::stage_ok("DRIVERS");
@@ -58,14 +59,10 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     } else {
         1
     };
-    let sched_cpus = 1;
     crate::scheduler::init(&crate::scheduler::SchedInitParams {
-        nr_cpus: sched_cpus,
+        nr_cpus: total_cpus,
         nr_nodes: 1,
     });
-    if total_cpus > sched_cpus {
-        crate::scheduler::core::runqueue::init_percpu(total_cpus);
-    }
     debug_e9_byte(b'5');
 
     // ── Phase 3b: Bootstrap idle thread (BSP + APs already online) ─────────
@@ -219,6 +216,22 @@ fn debug_e9_usize(mut n: usize) {
     }
     for i in (0..len).rev() {
         debug_e9_byte(buf[i]);
+    }
+}
+
+/// Lets the other processors run programs. The caller goes idle next.
+pub fn start_other_cpus() {
+    use crate::arch::x86_64::{apic::ipi, disable_interrupts, smp};
+    let count = crate::scheduler::smp::nr_cpus();
+    if count <= 1 {
+        return;
+    }
+    smp::ready::remember_first();
+    disable_interrupts();
+    // SAFETY: end of boot: only this processor runs tasks, and its interrupts are off.
+    unsafe { smp::kernel_lock::start() };
+    for cpu in 1..count {
+        ipi::send_ipi_wakeup(smp::per_cpu(cpu).lapic_id as u32);
     }
 }
 

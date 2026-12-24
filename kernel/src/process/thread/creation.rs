@@ -166,6 +166,7 @@ fn validate_and_publish_thread(
         }
         unsafe {
             let tcb_ptr = NonNull::new_unchecked((*thread_ptr).tcb_ptr());
+            tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(target_cpu));
             run_queue(CpuId(target_cpu)).enqueue(tcb_ptr);
         }
     }
