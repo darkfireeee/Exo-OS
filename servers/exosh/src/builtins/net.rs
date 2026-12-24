@@ -3,6 +3,7 @@
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use exo_syscall_abi as syscall;
 
 use super::*;
@@ -15,12 +16,9 @@ pub fn cmd_ping(rest: &[u8]) {
     let (host, tail) = next_arg(rest);
     let (target_host, addr, tail_args) = if host.is_empty() {
         write_all(b"ping: target not specified, pinging QEMU gateway 10.0.2.2 (count 4)...\n");
-        (b"10.0.2.2" as &[u8], [10, 0, 2, 2], tail)
+        (b"10.0.2.2" as &[u8], IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)), tail)
     } else {
-        let Some(parsed_addr) = parse_ipv4(host) else {
-            write_all(b"ping: invalid IPv4 address. Example: ping 10.0.2.2\n");
-            return;
-        };
+        let Some(parsed_addr) = resolve_host(b"ping", host, 0) else { return };
         (host, parsed_addr, tail)
     };
     let (count_arg, _) = next_arg(tail_args);
@@ -34,7 +32,8 @@ pub fn cmd_ping(rest: &[u8]) {
     let mut attempts = 0usize;
     while attempts < 3 {
         fd = unsafe {
-            syscall::syscall3(syscall::SYS_SOCKET, AF_INET as u64, SOCK_RAW, IPPROTO_ICMP)
+            let protocol = if addr.is_ipv4() { IPPROTO_ICMP } else { IPPROTO_ICMPV6 };
+            syscall::syscall3(syscall::SYS_SOCKET, domain_of(addr), SOCK_RAW, protocol)
         };
         if fd >= 0 {
             break;
@@ -50,7 +49,8 @@ pub fn cmd_ping(rest: &[u8]) {
         return;
     }
 
-    let bind_addr = sockaddr_in([0, 0, 0, 0], PING_IDENT);
+    let any = if addr.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    let bind_addr = sockaddr(any, PING_IDENT);
     let bind_rc = unsafe {
         syscall::syscall3(
             syscall::SYS_BIND,
@@ -65,7 +65,7 @@ pub fn cmd_ping(rest: &[u8]) {
         return;
     }
 
-    let sockaddr = sockaddr_in(addr, 0);
+    let sockaddr = sockaddr(addr, 0);
     let rc = unsafe {
         syscall::syscall3(
             syscall::SYS_CONNECT,
@@ -90,7 +90,7 @@ pub fn cmd_ping(rest: &[u8]) {
             write_all(b"ping: clock unavailable\n");
             break;
         };
-        let packet = icmp_echo_request(seq as u16);
+        let packet = icmp_echo_request(seq as u16, addr.is_ipv6());
         let send_rc = unsafe {
             syscall::syscall6(
                 syscall::SYS_SENDTO,
@@ -107,7 +107,7 @@ pub fn cmd_ping(rest: &[u8]) {
             break;
         }
         let mut recv_buf = [0u8; 64];
-        let mut from = [0u8; 16];
+        let mut from = [0u8; 28];
         let mut recv_rc = EAGAIN;
         let mut attempts = 0usize;
         let mut interrupted = false;
@@ -143,7 +143,7 @@ pub fn cmd_ping(rest: &[u8]) {
                     &mut from_len as *mut u32 as u64,
                 )
             };
-            if recv_rc >= 0 && icmp_echo_reply_matches(&recv_buf[..recv_rc as usize], seq as u16) {
+            if recv_rc >= 0 && icmp_echo_reply_matches(&recv_buf[..recv_rc as usize], seq as u16, addr.is_ipv6()) {
                 break;
             }
             recv_rc = EAGAIN;
@@ -170,7 +170,7 @@ pub fn cmd_ping(rest: &[u8]) {
         }
         write_u64(recv_rc as u64);
         write_all(b" bytes from ");
-        write_ipv4(addr);
+        write_display(addr);
         write_all(b": seq=");
         write_u64(seq);
         write_all(b" time=");
@@ -188,24 +188,25 @@ pub fn cmd_ping(rest: &[u8]) {
     let _ = close_fd(fd);
 }
 
-pub fn icmp_echo_request(seq: u16) -> [u8; PING_PACKET_LEN] {
+pub fn icmp_echo_request(seq: u16, is_v6: bool) -> [u8; PING_PACKET_LEN] {
     let mut packet = [0u8; PING_PACKET_LEN];
-    packet[0] = 8;
+    packet[0] = if is_v6 { 128 } else { 8 };
     packet[4..6].copy_from_slice(&PING_IDENT.to_be_bytes());
     packet[6..8].copy_from_slice(&seq.to_be_bytes());
     packet[ICMP_ECHO_HEADER_LEN..].copy_from_slice(PING_PAYLOAD);
-    let checksum = internet_checksum(&packet);
+    // The one of ICMPv6 has the addresses in it: the network server fills it, and checks it in the answers.
+    let checksum = if is_v6 { 0 } else { internet_checksum(&packet) };
     packet[2..4].copy_from_slice(&checksum.to_be_bytes());
     packet
 }
 
-pub fn icmp_echo_reply_matches(packet: &[u8], seq: u16) -> bool {
+pub fn icmp_echo_reply_matches(packet: &[u8], seq: u16, is_v6: bool) -> bool {
     packet.len() >= ICMP_ECHO_HEADER_LEN
-        && packet[0] == 0
+        && packet[0] == if is_v6 { 129 } else { 0 }
         && packet[1] == 0
         && u16::from_be_bytes([packet[4], packet[5]]) == PING_IDENT
         && u16::from_be_bytes([packet[6], packet[7]]) == seq
-        && internet_checksum(packet) == 0
+        && (is_v6 || internet_checksum(packet) == 0)
 }
 
 pub fn internet_checksum(bytes: &[u8]) -> u16 {
@@ -227,7 +228,7 @@ pub fn internet_checksum(bytes: &[u8]) -> u16 {
 pub fn cmd_tcping(rest: &[u8]) {
     let (host, tail) = next_arg(rest);
     if host.is_empty() {
-        write_all(b"tcping: usage: tcping <ipv4|name> [port]\n");
+        write_all(b"tcping: usage: tcping <ip|name> [port]\n");
         return;
     }
     let (port_arg, _) = next_arg(tail);
@@ -251,7 +252,7 @@ pub fn cmd_tcping(rest: &[u8]) {
     let mut fd = -1i64;
     let mut attempts = 0usize;
     while attempts < 3 {
-        fd = unsafe { syscall::syscall3(syscall::SYS_SOCKET, AF_INET as u64, SOCK_STREAM, 0) };
+        fd = unsafe { syscall::syscall3(syscall::SYS_SOCKET, domain_of(addr), SOCK_STREAM, 0) };
         if fd >= 0 {
             break;
         }
@@ -266,7 +267,7 @@ pub fn cmd_tcping(rest: &[u8]) {
         return;
     }
 
-    let sockaddr = sockaddr_in(addr, port);
+    let sockaddr = sockaddr(addr, port);
     let Some(start) = monotonic_ns() else {
         write_all(b"tcping: clock unavailable\n");
         let _ = close_fd(fd);
@@ -283,9 +284,7 @@ pub fn cmd_tcping(rest: &[u8]) {
     let elapsed = monotonic_ns().unwrap_or(start).saturating_sub(start);
     if rc < 0 {
         write_all(b"tcping ");
-        write_ipv4(addr);
-        write_all(b":");
-        write_u64(port as u64);
+        write_display(SocketAddr::new(addr, port));
         write_all(b" failed after ");
         write_u64(elapsed / 1_000);
         write_all(b"us");
@@ -295,9 +294,7 @@ pub fn cmd_tcping(rest: &[u8]) {
     }
 
     write_all(b"tcping ");
-    write_ipv4(addr);
-    write_all(b":");
-    write_u64(port as u64);
+    write_display(SocketAddr::new(addr, port));
     write_all(b" connected time=");
     write_u64(elapsed / 1_000);
     write_all(b"us\n");
@@ -313,16 +310,16 @@ pub fn cmd_netrate(rest: &[u8]) {
     let (mib, _) = next_arg(tail);
     let port = parse_u64(port_arg).and_then(|port| u16::try_from(port).ok()).unwrap_or(0);
     if host.is_empty() || port == 0 {
-        write_all(b"netrate: usage: netrate <ipv4|name> <port> [MiB to send]\n");
+        write_all(b"netrate: usage: netrate <ip|name> <port> [MiB to send]\n");
         return;
     }
     let Some(addr) = resolve_host(b"netrate", host, port) else { return };
     // SAFETY: no pointer.
-    let fd = unsafe { syscall::syscall3(syscall::SYS_SOCKET, AF_INET as u64, SOCK_STREAM, 0) };
+    let fd = unsafe { syscall::syscall3(syscall::SYS_SOCKET, domain_of(addr), SOCK_STREAM, 0) };
     if fd < 0 {
         return print_errno(b"netrate socket", fd);
     }
-    let peer = sockaddr_in(addr, port);
+    let peer = sockaddr(addr, port);
     // SAFETY: `peer` is a valid address of this length.
     let rc = unsafe { syscall::syscall3(syscall::SYS_CONNECT, fd as u64, peer.as_ptr() as u64, peer.len() as u64) };
     if rc < 0 {
@@ -366,7 +363,9 @@ pub fn cmd_netrate(rest: &[u8]) {
 /// Resolves `name` through the network policy Arbiter (`SYS_NET_RESOLVE`,
 /// network/TLS plan phase 4). The returned addresses are admitted for this
 /// process's next `connect` to `port` (0 = every port the Pact allows).
-pub fn net_resolve(name: &[u8], port: u16, out: &mut [[u8; 4]]) -> Result<usize, i64> {
+pub fn net_resolve(name: &[u8], port: u16) -> Result<std::vec::Vec<IpAddr>, i64> {
+    const ALL_KINDS: u64 = 1;
+    let mut out = [[0u8; 16]; 8];
     // SAFETY: `name` and `out` are valid slices whose lengths are passed with them.
     let rc = unsafe {
         syscall::syscall6(
@@ -376,24 +375,23 @@ pub fn net_resolve(name: &[u8], port: u16, out: &mut [[u8; 4]]) -> Result<usize,
             port as u64,
             out.as_mut_ptr() as u64,
             out.len() as u64,
-            0,
+            ALL_KINDS,
         )
     };
     if rc < 0 {
         Err(rc)
     } else {
-        Ok(rc as usize)
+        Ok(out.iter().take(rc as usize).map(|ip| Ipv6Addr::from(*ip).to_canonical()).collect())
     }
 }
 
-/// IPv4 literal, or the first address of a name resolved under the caller's Pact.
-pub fn resolve_host(cmd: &[u8], host: &[u8], port: u16) -> Option<[u8; 4]> {
-    if let Some(addr) = parse_ipv4(host) {
+/// An address, or the first one of a name resolved under the caller's Pact.
+pub fn resolve_host(cmd: &[u8], host: &[u8], port: u16) -> Option<IpAddr> {
+    if let Some(addr) = parse_ip(host) {
         return Some(addr);
     }
-    let mut addrs = [[0u8; 4]; 8];
-    match net_resolve(host, port, &mut addrs) {
-        Ok(n) if n > 0 => Some(addrs[0]),
+    match net_resolve(host, port) {
+        Ok(addrs) if !addrs.is_empty() => Some(addrs[0]),
         Ok(_) => {
             write_all(cmd);
             write_all(b": no address\n");
@@ -429,17 +427,16 @@ pub fn cmd_resolve(rest: &[u8]) {
         }
     };
     let start = monotonic_ns().unwrap_or(0);
-    let mut addrs = [[0u8; 4]; 8];
-    let result = net_resolve(name, port, &mut addrs);
+    let result = net_resolve(name, port);
     let elapsed = monotonic_ns().unwrap_or(start).saturating_sub(start);
     match result {
-        Ok(n) => {
+        Ok(addrs) => {
             write_all(b"resolve ");
             write_all(name);
             write_all(b" ->");
-            for a in &addrs[..n] {
+            for a in addrs {
                 write_all(b" ");
-                write_ipv4(*a);
+                write_display(a);
             }
             write_all(b" (");
             write_u64(elapsed / 1_000);

@@ -1,11 +1,11 @@
-use super::{SocketDomain, SOCKET_STORAGE_LEN};
+use super::SOCKET_STORAGE_LEN;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use exo_syscall_abi as syscall;
-use smoltcp::iface::{SocketSet, SocketStorage};
-use smoltcp::socket::{icmp, tcp, udp};
+use exo_syscall_abi::Ip;
+use smoltcp::socket::{icmp, raw, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpProtocol, IpVersion, Ipv4Address, Ipv6Address};
 
 const CLOCK_MONOTONIC: u64 = 1;
 /// What a peer may send before it hears from us: 13 MB/s from a server 20 ms away. Pages never
@@ -24,24 +24,6 @@ struct Timespec {
     tv_nsec: i64,
 }
 
-
-struct PersistentSocketStorage {
-    slots: UnsafeCell<[MaybeUninit<SocketStorage<'static>>; SOCKET_STORAGE_LEN]>,
-    initialized: UnsafeCell<bool>,
-}
-
-// SAFETY: network_server serializes access to SmoltcpIface under NETWORK_SERVICE.
-unsafe impl Sync for PersistentSocketStorage {}
-
-static EXT_SOCKET_STORAGE: PersistentSocketStorage = PersistentSocketStorage {
-    slots: UnsafeCell::new([const { MaybeUninit::uninit() }; SOCKET_STORAGE_LEN]),
-    initialized: UnsafeCell::new(false),
-};
-
-static LO_SOCKET_STORAGE: PersistentSocketStorage = PersistentSocketStorage {
-    slots: UnsafeCell::new([const { MaybeUninit::uninit() }; SOCKET_STORAGE_LEN]),
-    initialized: UnsafeCell::new(false),
-};
 
 struct TcpBuffers {
     rx: UnsafeCell<[[u8; TCP_RX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
@@ -98,45 +80,6 @@ static ICMP_BUFFERS: IcmpBuffers = IcmpBuffers {
     tx_payload: UnsafeCell::new([[0u8; ICMP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Dedicated External & Loopback SocketSets (prevents cross-interface packet theft)
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn socket_set_from(backing: &'static PersistentSocketStorage) -> SocketSet<'static> {
-    // SAFETY: a single service thread uses this storage under the global NETWORK_SERVICE mutex.
-    unsafe {
-        let slots = &mut *backing.slots.get();
-        if !*backing.initialized.get() {
-            let mut idx = 0usize;
-            while idx < SOCKET_STORAGE_LEN {
-                slots[idx].write(SocketStorage::EMPTY);
-                idx += 1;
-            }
-            *backing.initialized.get() = true;
-        }
-        let storage = core::slice::from_raw_parts_mut(
-            slots.as_mut_ptr() as *mut SocketStorage<'static>,
-            SOCKET_STORAGE_LEN,
-        );
-        SocketSet::new(storage)
-    }
-}
-
-pub(super) fn ext_socket_set() -> SocketSet<'static> {
-    socket_set_from(&EXT_SOCKET_STORAGE)
-}
-
-pub(super) fn lo_socket_set() -> SocketSet<'static> {
-    socket_set_from(&LO_SOCKET_STORAGE)
-}
-
-pub(super) fn socket_set_for(domain: SocketDomain) -> SocketSet<'static> {
-    match domain {
-        SocketDomain::External => ext_socket_set(),
-        SocketDomain::Loopback => lo_socket_set(),
-    }
-}
-
 pub(super) fn smoltcp_now_ms(fallback: u64) -> Instant {
     let mut ts = Timespec::default();
     let rc = unsafe {
@@ -178,32 +121,64 @@ pub(super) fn ipv4_from_u32(ip: u32) -> Ipv4Address {
     )
 }
 
-pub(super) fn ip_addr(ip: u32) -> IpAddress {
-    IpAddress::Ipv4(ipv4_from_u32(ip))
-}
-
-pub(super) fn ip_listen_addr(ip: u32) -> Option<IpAddress> {
-    (ip != 0).then_some(ip_addr(ip))
-}
-
-pub(super) fn endpoint_to_v4(endpoint: IpEndpoint) -> Option<(u32, u16)> {
-    ip_address_to_v4(endpoint.addr).map(|addr| (addr, endpoint.port))
-}
-
-pub(super) fn ip_address_to_v4(addr: IpAddress) -> Option<u32> {
-    match addr {
-        IpAddress::Ipv4(addr) => {
-            let octets = addr.octets();
-            Some(
-                ((octets[0] as u32) << 24)
-                    | ((octets[1] as u32) << 16)
-                    | ((octets[2] as u32) << 8)
-                    | octets[3] as u32,
-            )
-        }
-        #[allow(unreachable_patterns)]
-        _ => None,
+pub(super) fn ip_addr(ip: Ip) -> IpAddress {
+    match ip.as_v4() {
+        Some(v4) => IpAddress::Ipv4(ipv4_from_u32(v4)),
+        None => IpAddress::Ipv6(Ipv6Address::from_octets(ip.0)),
     }
+}
+
+pub(super) fn ip_listen_addr(ip: Ip) -> Option<IpAddress> {
+    (!ip.is_any()).then(|| ip_addr(ip))
+}
+
+pub(super) fn ip_of(addr: IpAddress) -> Ip {
+    match addr {
+        IpAddress::Ipv4(addr) => Ip::v4(addr.to_bits()),
+        IpAddress::Ipv6(addr) => Ip(addr.octets()),
+    }
+}
+
+pub(super) fn endpoint_of(endpoint: IpEndpoint) -> (Ip, u16) {
+    (ip_of(endpoint.addr), endpoint.port)
+}
+
+const NDP_PACKETS: usize = 16;
+
+struct NdpBuffers {
+    rx_meta: UnsafeCell<[raw::PacketMetadata; NDP_PACKETS]>,
+    tx_meta: UnsafeCell<[raw::PacketMetadata; NDP_PACKETS]>,
+    rx_payload: UnsafeCell<[u8; 16 * 1024]>,
+    tx_payload: UnsafeCell<[u8; 1024]>,
+}
+
+// SAFETY: only borrowed under the network service mutex.
+unsafe impl Sync for NdpBuffers {}
+
+static NDP_BUFFERS: NdpBuffers = NdpBuffers {
+    rx_meta: UnsafeCell::new([const { raw::PacketMetadata::EMPTY }; NDP_PACKETS]),
+    tx_meta: UnsafeCell::new([const { raw::PacketMetadata::EMPTY }; NDP_PACKETS]),
+    rx_payload: UnsafeCell::new([0; 16 * 1024]),
+    tx_payload: UnsafeCell::new([0; 1024]),
+};
+
+/// Hears all the ICMPv6 of the link. To be called once.
+pub(super) fn make_ndp_socket() -> raw::Socket<'static> {
+    // SAFETY: the only call, so that nothing else borrows these buffers.
+    let (rx_meta, tx_meta, rx, tx) = unsafe {
+        (
+            &mut *NDP_BUFFERS.rx_meta.get(),
+            &mut *NDP_BUFFERS.tx_meta.get(),
+            &mut *NDP_BUFFERS.rx_payload.get(),
+            &mut *NDP_BUFFERS.tx_payload.get(),
+        )
+    };
+    raw::Socket::new(
+        Some(IpVersion::Ipv6),
+        Some(IpProtocol::Icmpv6),
+        raw::PacketBuffer::new(&mut rx_meta[..], &mut rx[..]),
+        raw::PacketBuffer::new(&mut tx_meta[..], &mut tx[..]),
+    )
 }
 
 pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {

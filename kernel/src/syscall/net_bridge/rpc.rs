@@ -6,6 +6,7 @@ use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::errno::EMSGSIZE;
 use crate::syscall::fs_bridge;
 use exo_abi::errno::{EINVAL, ENETDOWN, ENOSYS, ETIMEDOUT};
+use exo_wire::Ip;
 
 use super::{
     data_window, NetMsg, NetReply, NETWORK_ENDPOINT, NET_INLINE_DATA_MAX, NET_READY,
@@ -77,6 +78,7 @@ pub(in crate::syscall::net_bridge) fn make_msg_for(
         arg3,
         arg4,
         subject: super::resolve::image_subject_of(sender_pid),
+        addr: Ip::ANY,
     }
 }
 
@@ -130,8 +132,11 @@ pub(in crate::syscall::net_bridge) fn dispatch_for(
     arg3: u32,
     arg4: u32,
 ) -> Result<NetReply, i64> {
-    let msg = make_msg_for(sender_pid, opcode, fd, arg1, arg2, arg3, arg4);
-    let reply = call_network(&msg)?;
+    dispatch(&make_msg_for(sender_pid, opcode, fd, arg1, arg2, arg3, arg4))
+}
+
+pub(in crate::syscall::net_bridge) fn dispatch(msg: &NetMsg) -> Result<NetReply, i64> {
+    let reply = call_network(msg)?;
     if reply.status < 0 {
         Err(reply.status)
     } else {
@@ -149,12 +154,6 @@ pub(in crate::syscall::net_bridge) fn reply_u32(reply: &NetReply, offset: usize)
     let mut bytes = [0u8; 4];
     bytes.copy_from_slice(&reply.payload[offset..offset + 4]);
     u32::from_le_bytes(bytes)
-}
-
-pub(in crate::syscall::net_bridge) fn reply_u16(reply: &NetReply, offset: usize) -> u16 {
-    let mut bytes = [0u8; 2];
-    bytes.copy_from_slice(&reply.payload[offset..offset + 2]);
-    u16::from_le_bytes(bytes)
 }
 
 #[inline]

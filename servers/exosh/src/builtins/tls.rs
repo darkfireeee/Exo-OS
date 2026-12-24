@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use exo_syscall_abi as syscall;
 use exo_tls_client::rustls;
-use exo_tls_client::rustls::pki_types::{IpAddr, Ipv4Addr, ServerName};
+use exo_tls_client::rustls::pki_types::{IpAddr, Ipv4Addr, Ipv6Addr, ServerName};
 
 use super::*;
 use crate::util::*;
@@ -19,7 +19,7 @@ const ROOTS_MAX: usize = 1024 * 1024;
 pub fn cmd_tlsget(rest: &[u8]) {
     let (host, tail) = next_arg(rest);
     if host.is_empty() {
-        write_all(b"tlsget: usage: tlsget <ipv4|name> [port] [name] [path]\n");
+        write_all(b"tlsget: usage: tlsget <ip|name> [port] [name] [path]\n");
         return;
     }
     let (port_arg, tail) = next_arg(tail);
@@ -38,7 +38,7 @@ pub fn cmd_tlsget(rest: &[u8]) {
     let (path_arg, _) = next_arg(tail);
     // A host name is resolved under the caller's Pact (phase 4) and is also the
     // certificate name unless one is given.
-    let host_is_ip = parse_ipv4(host).is_some();
+    let host_is_ip = parse_ip(host).is_some();
     let Some(addr) = resolve_host(b"tlsget", host, port) else {
         return;
     };
@@ -50,7 +50,10 @@ pub fn cmd_tlsget(rest: &[u8]) {
     };
 
     let server_name = if name_arg.is_empty() {
-        ServerName::IpAddress(IpAddr::V4(Ipv4Addr::from(addr)))
+        ServerName::IpAddress(match addr {
+            core::net::IpAddr::V4(addr) => IpAddr::V4(Ipv4Addr::from(addr.octets())),
+            core::net::IpAddr::V6(addr) => IpAddr::V6(Ipv6Addr::from(addr.segments())),
+        })
     } else {
         match core::str::from_utf8(name_arg)
             .ok()
@@ -108,7 +111,8 @@ pub fn cmd_tlsget(rest: &[u8]) {
 
     let host_header = match &server_name {
         ServerName::DnsName(d) => String::from(d.as_ref()),
-        _ => format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]),
+        _ if addr.is_ipv6() => format!("[{addr}]"),
+        _ => format!("{addr}"),
     };
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: exo-tlsget/0.2\r\nConnection: close\r\n\r\n",

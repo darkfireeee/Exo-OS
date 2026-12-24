@@ -1,6 +1,6 @@
 //! From a Pact decision and resolved addresses to the admissions to install.
 
-use exo_syscall_abi::{AdmitEntry, ADMIT_KIND_CONNECT};
+use exo_syscall_abi::{AdmitEntry, Ip, ADMIT_KIND_CONNECT};
 
 /// Admissions for `addrs` x `ports` (empty `ports` = any port), at most
 /// `max_admissions`, each living `lifetime_secs`. Addresses beyond the quota
@@ -11,7 +11,7 @@ pub fn admissions_for(
     pact: u16,
     proto: u8,
     ports: &[u16],
-    addrs: &[u32],
+    addrs: &[Ip],
     max_admissions: u16,
     lifetime_secs: u32,
 ) -> (Vec<AdmitEntry>, usize) {
@@ -29,7 +29,7 @@ pub fn admissions_for(
     (out, addrs_kept)
 }
 
-fn entry(subject: u64, pact: u16, proto: u8, ip: u32, port: u16, lifetime_secs: u32) -> AdmitEntry {
+fn entry(subject: u64, pact: u16, proto: u8, ip: Ip, port: u16, lifetime_secs: u32) -> AdmitEntry {
     AdmitEntry {
         subject,
         ip,
@@ -39,6 +39,7 @@ fn entry(subject: u64, pact: u16, proto: u8, ip: u32, port: u16, lifetime_secs: 
         pact,
         _pad: 0,
         lifetime_secs,
+        _pad2: 0,
     }
 }
 
@@ -48,17 +49,17 @@ mod tests {
 
     #[test]
     fn ports_times_addresses_within_the_quota() {
-        let (e, kept) = admissions_for(9, 2, 6, &[443, 8443], &[1, 2, 3], 16, 300);
+        let (e, kept) = admissions_for(9, 2, 6, &[443, 8443], &[1, 2, 3].map(Ip::v4), 16, 300);
         assert_eq!((e.len(), kept), (6, 3));
-        assert_eq!((e[0].ip, e[0].port, e[1].port, e[5].ip), (1, 443, 8443, 3));
+        assert_eq!((e[0].ip, e[0].port, e[1].port, e[5].ip), (Ip::v4(1), 443, 8443, Ip::v4(3)));
         assert!(e
             .iter()
             .all(|x| x.subject == 9 && x.pact == 2 && x.lifetime_secs == 300));
         // Quota 3 with 2 ports: one address only.
-        let (e, kept) = admissions_for(9, 2, 6, &[443, 8443], &[1, 2, 3], 3, 300);
+        let (e, kept) = admissions_for(9, 2, 6, &[443, 8443], &[1, 2, 3].map(Ip::v4), 3, 300);
         assert_eq!((e.len(), kept), (2, 1));
         // Any port: one wildcard entry per address.
-        let (e, kept) = admissions_for(9, 2, 6, &[], &[1, 2], 16, 300);
+        let (e, kept) = admissions_for(9, 2, 6, &[], &[1, 2].map(Ip::v4), 16, 300);
         assert_eq!((e.len(), kept, e[1].port), (2, 2, 0));
     }
 }

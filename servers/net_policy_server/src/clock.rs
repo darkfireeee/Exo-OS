@@ -6,6 +6,7 @@
 //! This runs beside the resolutions, that must not wait for it. It has no right of its own on the
 //! network: the Arbiter opens the way to each server ([`Door`]).
 
+use std::net::{IpAddr, SocketAddr};
 use std::string::String;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -17,8 +18,9 @@ use exo_netpolicy::pacts::TimeServer;
 use exo_nts::choice::{agree, Exchange, Sample};
 use exo_nts::ke::{self, Keys, ALPN, MAX_COOKIES, MAX_MESSAGE};
 use exo_nts::packet::{PacketError, Request, MAX_PACKET, RANDOM};
-use exo_syscall::net::{self, SockAddrIn, Timeval, AF_INET, SOCK_DGRAM, SO_RCVTIMEO};
+use exo_syscall::net::{self, Timeval, SOCK_DGRAM, SO_RCVTIMEO};
 use exo_syscall_abi as sys;
+use exo_syscall_abi::Ip;
 use exo_tls_client::rustls::pki_types::ServerName;
 use exo_tls_client::rustls::{KeyLog, RootCertStore};
 use exo_tls_client::{client_config_with, server_verifier, ClientSession, ExoTcp};
@@ -41,16 +43,16 @@ pub enum Ask {
     /// Addresses of a time server, open for TCP on `port`.
     Find { name: String, port: u16 },
     /// Opens UDP to one address.
-    Admit { ip: u32, port: u16 },
+    Admit { ip: Ip, port: u16 },
 }
 
 pub struct Door {
     pub asks: Sender<Ask>,
-    pub answers: Receiver<Result<Vec<u32>, i32>>,
+    pub answers: Receiver<Result<Vec<Ip>, i32>>,
 }
 
 impl Door {
-    fn ask(&self, ask: Ask) -> Result<Vec<u32>, String> {
+    fn ask(&self, ask: Ask) -> Result<Vec<Ip>, String> {
         self.asks.send(ask).map_err(|_| String::from("the Arbiter has stopped"))?;
         let answer = self.answers.recv().map_err(|_| String::from("the Arbiter has stopped"))?;
         answer.map_err(|errno| format!("errno {errno}"))
@@ -75,7 +77,7 @@ struct Session {
     keys: Keys,
     /// Each one is used once.
     cookies: Vec<Vec<u8>>,
-    ip: u32,
+    ip: Ip,
     port: u16,
     /// To be checked against the date that the server gives.
     certificate: Arc<AnyDate>,
@@ -124,7 +126,7 @@ impl Session {
         let addresses = door.ask(Ask::Find { name: server.name.clone(), port: server.port })?;
         let mut why = String::from("no address");
         for ip in addresses {
-            let answer = ExoTcp::connect(ip.to_be_bytes(), server.port, TLS_TIMEOUT_SECS)
+            let answer = ExoTcp::connect(ip, server.port, TLS_TIMEOUT_SECS)
                 .map_err(|errno| format!("connect: errno {errno}"))
                 .and_then(|tcp| ClientSession::connect(config.clone(), name.clone(), tcp).map_err(|e| format!("TLS: {e:?}")))
                 .and_then(|mut session| {
@@ -144,7 +146,7 @@ impl Session {
             };
             let secret = exporter.0.lock().map(|secret| secret.clone()).unwrap_or_default();
             let keys = Keys::from_exporter_secret(&secret).ok_or("not TLS 1.3")?;
-            let ip = granted.address.map_or(ip, u32::from_be_bytes);
+            let ip = granted.address.map_or(ip, Ip::from);
             door.ask(Ask::Admit { ip, port: granted.port })?;
             return Ok(Self { keys, cookies: granted.cookies, ip, port: granted.port, certificate });
         }
@@ -187,17 +189,12 @@ impl Session {
     }
 }
 
-fn udp_socket(ip: u32, port: u16) -> Result<i32, String> {
+fn udp_socket(ip: Ip, port: u16) -> Result<i32, String> {
     let failed = |e: exo_syscall::SysError| format!("socket: errno {}", e.0);
-    let socket = net::socket(AF_INET, SOCK_DGRAM, 0).map_err(failed)?;
-    let address = SockAddrIn {
-        sin_family: AF_INET as u16,
-        sin_port: port.to_be(),
-        sin_addr: ip.to_be_bytes(),
-        sin_zero: [0; 8],
-    };
+    let server = SocketAddr::new(IpAddr::from(ip), port);
+    let socket = net::socket(net::domain_of(server.ip()), SOCK_DGRAM, 0).map_err(failed)?;
     let ready = net::set_socket_timeout(socket, SO_RCVTIMEO, Timeval { tv_sec: 0, tv_usec: 300_000 })
-        .and_then(|()| net::connect(socket, &address).map(drop));
+        .and_then(|()| net::connect(socket, &server));
     ready.map(|()| socket).map_err(|e| {
         close(socket);
         failed(e)

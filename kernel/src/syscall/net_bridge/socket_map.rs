@@ -20,6 +20,7 @@ pub(super) struct NetSocketMeta {
     server_run: u32,
     pub(super) owner_pid: u32,
     pub(super) sock_type: i32,
+    pub(super) is_v6: bool,
     pub(super) rcv_timeout_ns: u64,
     pub(super) snd_timeout_ns: u64,
 }
@@ -34,6 +35,7 @@ pub(super) struct ResolvedNetSocket {
     pub(super) owner_pid: u32,
     pub(super) nonblock: bool,
     pub(super) sock_type: i32,
+    pub(super) is_v6: bool,
     pub(super) rcv_timeout_ns: u64,
     pub(super) snd_timeout_ns: u64,
 }
@@ -48,8 +50,8 @@ fn current_handle(net_handle: u32, server_run: u32) -> Result<u32, i64> {
 }
 
 impl NetSocketMeta {
-    pub(super) fn new(blob_id: BlobId, net_handle: u32, server_run: u32, owner_pid: u32, sock_type: i32) -> Self {
-        Self { blob_id, net_handle, server_run, owner_pid, sock_type, rcv_timeout_ns: 0, snd_timeout_ns: 0 }
+    pub(super) fn new(blob_id: BlobId, net_handle: u32, server_run: u32, owner_pid: u32, sock_type: i32, is_v6: bool) -> Self {
+        Self { blob_id, net_handle, server_run, owner_pid, sock_type, is_v6, rcv_timeout_ns: 0, snd_timeout_ns: 0 }
     }
 
     /// Its number in the `network_server` that runs, or `ECONNRESET` if that one does not know it.
@@ -65,6 +67,7 @@ impl NetSocketMeta {
             owner_pid: self.owner_pid,
             nonblock,
             sock_type: self.sock_type,
+            is_v6: self.is_v6,
             rcv_timeout_ns: self.rcv_timeout_ns,
             snd_timeout_ns: self.snd_timeout_ns,
         }
@@ -89,6 +92,7 @@ pub(super) fn install_net_socket_fd(
     server_run: u32,
     owner_pid: u32,
     sock_type: i32,
+    is_v6: bool,
     open_flags_raw: u32,
 ) -> Result<i64, i64> {
     if !fs_bridge::is_fs_ready() {
@@ -115,7 +119,7 @@ pub(super) fn install_net_socket_fd(
             let _ = dispatch_for(owner_pid, NET_OP_CLOSE, net_handle, 0, 0, 0, 0);
             return Err(ENOMEM);
         }
-        map.push(NetSocketMeta::new(blob_id, net_handle, server_run, owner_pid, sock_type));
+        map.push(NetSocketMeta::new(blob_id, net_handle, server_run, owner_pid, sock_type, is_v6));
     }
     if fs_bridge::process_has_fd_table(owner_pid) {
         let fd_flags = fs_bridge::fd_table_flags(open_flags_raw, open_flags::O_RDWR);
@@ -164,6 +168,7 @@ pub(super) fn resolve_net_fd(fd: i32, pid: u32) -> Result<ResolvedNetSocket, i64
             owner_pid: pid,
             nonblock: false,
             sock_type: SOCK_STREAM,
+            is_v6: false,
             rcv_timeout_ns: 0,
             snd_timeout_ns: 0,
         });

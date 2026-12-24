@@ -5,6 +5,7 @@
 //! - `rpc`         : `network_server` endpoint cache, wire call & zero-trust permission check
 //! - `data_window` : 16 KiB `NET_DATA_WINDOW` sleepable lock & remote address-space copy
 //! - `socket_map`  : `PSEUDO_NET_SOCKET_TAG` `OBJECT_TABLE` registration & poll readiness
+//! - `sockaddr`    : addresses of the programs, IPv4 and IPv6
 //! - `ops_connect` : `socket`, `bind`, `connect`, `listen`, `accept`, `shutdown`, `socketpair`
 //! - `ops_io`      : `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`, `getsockopt`
 //! - `resolve`     : `net_resolve` through the network policy Arbiter (`net_policy_server`)
@@ -14,6 +15,7 @@ pub mod ops_connect;
 pub mod ops_io;
 pub mod resolve;
 mod rpc;
+mod sockaddr;
 pub mod socket_map;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -34,13 +36,13 @@ pub use socket_map::*;
 pub(super) const NET_DATA_WINDOW_MAX: usize = exo_wire::net::NET_DATA_WINDOW_SIZE;
 pub(super) const AF_UNIX: i32 = exo_abi::AF_UNIX as i32;
 pub(super) const AF_INET: u16 = exo_abi::AF_INET;
+pub(super) const AF_INET6: u16 = 10;
 pub(super) const SOCK_STREAM: i32 = exo_abi::SOCK_STREAM;
 pub(super) const SOCK_DGRAM: i32 = exo_abi::SOCK_DGRAM;
-pub(super) const SOCKADDR_IN_LEN: usize = 16;
 pub(super) const IOV_MAX: u64 = 1024;
 pub(super) const NET_HANDLE_TAG: u32 = 0x4000_0000;
 pub(super) const NET_HANDLE_TAG_MASK: u32 = 0xf000_0000;
-pub(super) const NET_INLINE_DATA_MAX: usize = 128;
+pub(super) const NET_INLINE_DATA_MAX: usize = exo_wire::net::NET_INLINE_DATA_MAX;
 pub(super) const NET_REPLY_DATA_OFFSET: usize = core::mem::size_of::<NetReply>();
 pub(super) const SOL_SOCKET: i32 = exo_abi::SOL_SOCKET;
 pub(super) const SO_RCVTIMEO: i32 = 20;

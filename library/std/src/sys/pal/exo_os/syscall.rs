@@ -32,6 +32,7 @@ pub const SYS_DUP2: u64 = 33;
 pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_SOCKET: u64 = 41;
+pub const SYS_NET_RESOLVE: u64 = 550;
 pub const SYS_CONNECT: u64 = 42;
 pub const SYS_ACCEPT: u64 = 43;
 pub const SYS_SENDTO: u64 = 44;
@@ -450,23 +451,19 @@ impl ExoDirEntry {
     }
 }
 
+/// `sockaddr_in` or `sockaddr_in6`, with its size.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SockAddrIn {
-    pub sin_family: u16,
-    pub sin_port: u16,
-    pub sin_addr: [u8; 4],
-    pub sin_zero: [u8; 8],
+#[derive(Clone, Copy, Debug)]
+pub struct RawSockAddr {
+    pub bytes: [u8; 28],
+    pub size: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SockAddrIn6 {
-    pub sin6_family: u16,
-    pub sin6_port: u16,
-    pub sin6_flowinfo: u32,
-    pub sin6_addr: [u8; 16],
-    pub sin6_scope_id: u32,
+impl Default for RawSockAddr {
+    /// Room for any address.
+    fn default() -> Self {
+        Self { bytes: [0; 28], size: 28 }
+    }
 }
 
 #[repr(C)]
@@ -1192,28 +1189,26 @@ pub fn getsockopt(fd: i32, level: i32, optname: i32, optval: &mut [u8]) -> SysRe
 }
 
 #[inline]
-pub fn getsockname(fd: i32, addr: &mut SockAddrIn) -> SysResult<()> {
-    let mut addrlen = core::mem::size_of::<SockAddrIn>() as u32;
+pub fn getsockname(fd: i32, addr: &mut RawSockAddr) -> SysResult<()> {
     let ret = unsafe {
         syscall3(
             SYS_GETSOCKNAME,
             fd as u64,
-            addr as *mut SockAddrIn as u64,
-            &mut addrlen as *mut u32 as u64,
+            addr.bytes.as_mut_ptr() as u64,
+            &raw mut addr.size as u64,
         )
     };
     decode_ret(ret).map(|_| ())
 }
 
 #[inline]
-pub fn getpeername(fd: i32, addr: &mut SockAddrIn) -> SysResult<()> {
-    let mut addrlen = core::mem::size_of::<SockAddrIn>() as u32;
+pub fn getpeername(fd: i32, addr: &mut RawSockAddr) -> SysResult<()> {
     let ret = unsafe {
         syscall3(
             SYS_GETPEERNAME,
             fd as u64,
-            addr as *mut SockAddrIn as u64,
-            &mut addrlen as *mut u32 as u64,
+            addr.bytes.as_mut_ptr() as u64,
+            &raw mut addr.size as u64,
         )
     };
     decode_ret(ret).map(|_| ())
@@ -1509,29 +1504,48 @@ pub fn fcntl(fd: i32, cmd: i32, arg: u64) -> SysResult<i32> {
 }
 
 #[inline]
-pub fn connect(fd: i32, addr: &SockAddrIn) -> SysResult<()> {
+pub fn connect(fd: i32, addr: &RawSockAddr) -> SysResult<()> {
     let ret = unsafe {
         syscall3(
             SYS_CONNECT,
             fd as u64,
-            addr as *const SockAddrIn as u64,
-            core::mem::size_of::<SockAddrIn>() as u64,
+            addr.bytes.as_ptr() as u64,
+            addr.size as u64,
         )
     };
     decode_ret(ret).map(|_| ())
 }
 
 #[inline]
-pub fn bind(fd: i32, addr: &SockAddrIn) -> SysResult<()> {
+pub fn bind(fd: i32, addr: &RawSockAddr) -> SysResult<()> {
     let ret = unsafe {
         syscall3(
             SYS_BIND,
             fd as u64,
-            addr as *const SockAddrIn as u64,
-            core::mem::size_of::<SockAddrIn>() as u64,
+            addr.bytes.as_ptr() as u64,
+            addr.size as u64,
         )
     };
     decode_ret(ret).map(|_| ())
+}
+
+/// Addresses of a name, that the network policy then lets this program reach on `port`. IPv4 ones are
+/// `::ffff:a.b.c.d`.
+#[inline]
+pub fn net_resolve(name: &str, port: u16, out: &mut [[u8; 16]]) -> SysResult<usize> {
+    const ALL_KINDS: u64 = 1;
+    let ret = unsafe {
+        syscall6(
+            SYS_NET_RESOLVE,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            port as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+            ALL_KINDS,
+        )
+    };
+    decode_ret(ret)
 }
 
 #[inline]
@@ -1541,13 +1555,9 @@ pub fn listen(fd: i32, backlog: i32) -> SysResult<()> {
 }
 
 #[inline]
-pub fn accept(fd: i32, addr_out: Option<&mut SockAddrIn>) -> SysResult<i32> {
-    let mut addrlen = core::mem::size_of::<SockAddrIn>() as u32;
+pub fn accept(fd: i32, addr_out: Option<&mut RawSockAddr>) -> SysResult<i32> {
     let (addr_ptr, len_ptr) = match addr_out {
-        Some(a) => (
-            a as *mut SockAddrIn as u64,
-            &mut addrlen as *mut u32 as u64,
-        ),
+        Some(a) => (a.bytes.as_mut_ptr() as u64, &raw mut a.size as u64),
         None => (0, 0),
     };
     let ret = unsafe { syscall3(SYS_ACCEPT, fd as u64, addr_ptr, len_ptr) };
@@ -1555,12 +1565,9 @@ pub fn accept(fd: i32, addr_out: Option<&mut SockAddrIn>) -> SysResult<i32> {
 }
 
 #[inline]
-pub fn sendto(fd: i32, buf: &[u8], flags: u32, dest: Option<&SockAddrIn>) -> SysResult<usize> {
+pub fn sendto(fd: i32, buf: &[u8], flags: u32, dest: Option<&RawSockAddr>) -> SysResult<usize> {
     let (addr_ptr, addr_len) = match dest {
-        Some(a) => (
-            a as *const SockAddrIn as u64,
-            core::mem::size_of::<SockAddrIn>() as u64,
-        ),
+        Some(a) => (a.bytes.as_ptr() as u64, a.size as u64),
         None => (0, 0),
     };
     let ret = unsafe {
@@ -1582,14 +1589,10 @@ pub fn recvfrom(
     fd: i32,
     buf: &mut [u8],
     flags: u32,
-    src_out: Option<&mut SockAddrIn>,
+    src_out: Option<&mut RawSockAddr>,
 ) -> SysResult<usize> {
-    let mut addrlen = core::mem::size_of::<SockAddrIn>() as u32;
     let (addr_ptr, len_ptr) = match src_out {
-        Some(a) => (
-            a as *mut SockAddrIn as u64,
-            &mut addrlen as *mut u32 as u64,
-        ),
+        Some(a) => (a.bytes.as_mut_ptr() as u64, &raw mut a.size as u64),
         None => (0, 0),
     };
     let ret = unsafe {

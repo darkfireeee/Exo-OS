@@ -1,6 +1,7 @@
 //! Key establishment: one exchange of records inside a TLS 1.3 session (RFC 8915, section 4).
 
 use alloc::vec::Vec;
+use core::net::IpAddr;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha384};
@@ -48,7 +49,7 @@ pub enum KeError {
 pub struct Granted {
     pub cookies: Vec<Vec<u8>>,
     /// Where to ask the time, if it is not the same machine.
-    pub address: Option<[u8; 4]>,
+    pub address: Option<IpAddr>,
     pub port: u16,
 }
 
@@ -91,18 +92,8 @@ fn number(body: &[u8]) -> Result<u16, KeError> {
     body.try_into().map(u16::from_be_bytes).map_err(|_| KeError::Malformed)
 }
 
-/// Reads four decimal numbers.
-fn ipv4(text: &[u8]) -> Option<[u8; 4]> {
-    let mut parts = core::str::from_utf8(text).ok()?.split('.');
-    let mut out = [0; 4];
-    for byte in &mut out {
-        let part = parts.next()?;
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        *byte = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(out)
+fn address(text: &[u8]) -> Option<IpAddr> {
+    core::str::from_utf8(text).ok()?.parse().ok()
 }
 
 /// Reads the whole answer of the server.
@@ -123,7 +114,7 @@ pub fn parse(message: &[u8]) -> Result<Granted, KeError> {
                     granted.cookies.push(body.to_vec());
                 }
             }
-            SERVER if granted.address.is_none() => granted.address = Some(ipv4(body).ok_or(KeError::OtherServer)?),
+            SERVER if granted.address.is_none() => granted.address = Some(address(body).ok_or(KeError::OtherServer)?),
             PORT => granted.port = number(body)?,
             END | NEXT_PROTOCOL | AEAD | COOKIE | SERVER => return Err(KeError::Malformed),
             unknown if kind & CRITICAL != 0 => return Err(KeError::Unknown(unknown)),
@@ -227,7 +218,12 @@ mod tests {
         let mut other = GOOD.to_vec();
         other.splice(2..2, [(0x8006, &b"192.0.2.7"[..]), (0x8007, &[0x2B, 0x67]), (99, b"unknown, not critical")]);
         let granted = parse(&answer(&other)).unwrap();
-        assert_eq!((granted.address, granted.port), (Some([192, 0, 2, 7]), 11111));
+        assert_eq!((granted.address, granted.port), (Some([192, 0, 2, 7].into()), 11111));
+
+        let mut other = GOOD.to_vec();
+        other.insert(2, (0x8006, b"2001:db8::7"));
+        let address: IpAddr = "2001:db8::7".parse().unwrap();
+        assert_eq!(parse(&answer(&other)).unwrap().address, Some(address));
     }
 
     #[test]

@@ -758,6 +758,7 @@ version = "0.2.0"
 name = "exo-network-server"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "exo-netpolicy",
  "exo-syscall-abi",
  "smoltcp",

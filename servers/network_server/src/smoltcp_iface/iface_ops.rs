@@ -1,11 +1,11 @@
+use super::domains::{domain_for, ext_socket_set, socket_set_for, SocketDomain};
 use super::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
 use super::phy_dev::{ExoSmoltcpDevice, LAST_EGRESS_SENT_IPV4, LAST_EGRESS_WAS_ARP};
 use super::storage::{
-    endpoint_to_v4, ext_socket_set, ipv4_from_u32, lo_socket_set,
-    make_icmp_socket, make_tcp_socket, make_udp_socket, smoltcp_now_ms, socket_set_for,
+    endpoint_of, make_icmp_socket, make_tcp_socket, make_udp_socket, smoltcp_now_ms,
 };
 use super::{
-    is_loopback_ipv4, ListenerPool, SmoltcpIface, SocketDomain, EPOLLERR, EPOLLHUP, EPOLLIN,
+    ListenerPool, SmoltcpIface, EPOLLERR, EPOLLHUP, EPOLLIN,
     EPOLLOUT, EPOLLRDHUP, LISTEN_BACKLOG_SLOTS, MAX_LISTENERS,
     SOCKET_STORAGE_LEN,
 };
@@ -13,7 +13,8 @@ use crate::buf_pool::NetBufPool;
 use crate::socket_table::{SocketKind, SocketSnapshot, SocketState};
 use crate::virtio_device::ExoNetDevice;
 use exo_syscall_abi as syscall;
-use smoltcp::iface::{PollIngressSingleResult, PollResult};
+use exo_syscall_abi::Ip;
+use smoltcp::iface::{Interface, PollIngressSingleResult, PollResult};
 use smoltcp::socket::{icmp, tcp, udp, Socket};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 
@@ -34,6 +35,9 @@ impl SmoltcpIface {
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
+            has_ipv4: true,
+            ipv6: None,
+            ndp_slot: None,
         }
     }
 
@@ -53,6 +57,9 @@ impl SmoltcpIface {
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
+            has_ipv4: true,
+            ipv6: None,
+            ndp_slot: None,
         }
     }
 
@@ -144,51 +151,50 @@ impl SmoltcpIface {
         if gateway != 0 {
             self.gateway = gateway;
         }
-        let cidr = self.ip_cidr();
-        let gw = self.gateway;
-        if let Some(iface) = self.iface.as_mut() {
-            iface.update_ip_addrs(|addrs| {
-                addrs.clear();
-                let _ = addrs.push(cidr);
-            });
-            if gw != 0 {
-                let _ = iface
-                    .routes_mut()
-                    .add_default_ipv4_route(ipv4_from_u32(gw));
-            }
-        }
+        self.has_ipv4 = true;
+        self.apply_addresses();
     }
 
     /// Polls the in-process `127.0.0.1/8` loopback interface until quiescent (bounded).
-    /// Operates strictly on `lo_socket_set()` so external Ethernet sockets are never touched.
     pub fn poll_loopback(&mut self) -> bool {
         let now = smoltcp_now_ms(self.egress_ticks.max(self.ingress_ticks));
         self.ensure_lo_iface(now);
         let Some(lo_iface) = self.lo_iface.as_mut() else {
             return false;
         };
-        let mut sockets = lo_socket_set();
-        let mut lo_dev = LoopbackIpDevice;
+        let mut lo_dev = LoopbackIpDevice::default();
         let mut activity = false;
+        let has_only_v6 = !SocketDomain::LoopbackV6.is_empty();
+        let domains = SocketDomain::INSIDE.into_iter().take(1 + usize::from(has_only_v6));
         for _ in 0..32 {
-            let eg = lo_iface.poll_egress(now, &mut lo_dev, &mut sockets);
+            let mut send = |lo_iface: &mut Interface| {
+                domains.clone().fold(false, |has_changed, domain| {
+                    let result = lo_iface.poll_egress(now, &mut lo_dev, &mut socket_set_for(domain));
+                    has_changed | matches!(result, PollResult::SocketStateChanged)
+                })
+            };
+            let eg = send(lo_iface);
             let mut ing_any = false;
             for _ in 0..16 {
-                match lo_iface.poll_ingress_single(now, &mut lo_dev, &mut sockets) {
+                // SAFETY: serialized under NETWORK_SERVICE mutex.
+                let Some(domain) = (unsafe { (*LOOPBACK_QUEUE.queue.get()).first() }).map(|next| domain_for(next, true)) else {
+                    break;
+                };
+                let mut sockets = socket_set_for(domain);
+                match lo_iface.poll_ingress_single(now, &mut LoopbackIpDevice::default(), &mut sockets) {
                     PollIngressSingleResult::None => break,
                     PollIngressSingleResult::PacketProcessed
                     | PollIngressSingleResult::SocketStateChanged => {
                         ing_any = true;
                         activity = true;
+                        refuse_strangers(&self.listener_pools, &self.socket_handles, domain, &mut sockets);
                     }
                 }
             }
-            let eg2 = lo_iface.poll_egress(now, &mut lo_dev, &mut sockets);
+            let eg2 = send(lo_iface);
             // SAFETY: serialized under NETWORK_SERVICE mutex.
             let q_empty = unsafe { (*LOOPBACK_QUEUE.queue.get()).is_empty() };
-            let progressed =
-                ing_any || matches!(eg, PollResult::SocketStateChanged)
-                    || matches!(eg2, PollResult::SocketStateChanged);
+            let progressed = ing_any || eg || eg2;
             if progressed {
                 activity = true;
             }
@@ -207,18 +213,14 @@ impl SmoltcpIface {
         let Some(slot) = self.socket_slot_by_exo_handle(snapshot.handle) else {
             return;
         };
-        // Route TCP connects and bound UDP sockets into the exact domain owning their traffic
-        // before entering smoltcp state transitions.
+        // A connection goes to the domain owning its traffic before entering smoltcp state transitions.
+        // Datagrams stay in the external one: see `local.rs`.
         match snapshot.kind {
             SocketKind::Tcp
                 if snapshot.state == SocketState::Connecting
-                    && snapshot.remote_addr != 0 =>
+                    && !snapshot.remote_addr.is_any() =>
             {
-                let target = if is_loopback_ipv4(snapshot.remote_addr) {
-                    SocketDomain::Loopback
-                } else {
-                    SocketDomain::External
-                };
+                let target = SocketDomain::of(snapshot.remote_addr, snapshot.only_v6);
                 let is_closed = self.socket_handles[slot].is_some_and(|h| {
                     let s = socket_set_for(self.socket_domains[slot]);
                     s.get::<tcp::Socket>(h).state() == tcp::State::Closed
@@ -227,14 +229,7 @@ impl SmoltcpIface {
                     self.migrate_socket_domain(slot, target);
                 }
             }
-            SocketKind::Udp if snapshot.local_addr != 0 => {
-                let target = if is_loopback_ipv4(snapshot.local_addr) {
-                    SocketDomain::Loopback
-                } else {
-                    SocketDomain::External
-                };
-                self.migrate_socket_domain(slot, target);
-            }
+            SocketKind::Udp if snapshot.only_v6 => self.migrate_socket_domain(slot, SocketDomain::ExternalV6),
             _ => {}
         }
         let Some(handle) = self.socket_handles[slot] else {
@@ -278,8 +273,9 @@ impl SmoltcpIface {
             return;
         }
         let desired = (snapshot.backlog as usize).clamp(1, LISTEN_BACKLOG_SLOTS);
-        let listen_ext = snapshot.local_addr == 0 || !is_loopback_ipv4(snapshot.local_addr);
-        let listen_lo = snapshot.local_addr == 0 || is_loopback_ipv4(snapshot.local_addr);
+        let listen_ext = !snapshot.local_addr.is_loopback();
+        let listen_lo = snapshot.local_addr.is_any() || snapshot.local_addr.is_loopback();
+        let [outside, inside] = [Ip::ANY, Ip::LOOPBACK_V6].map(|ip| SocketDomain::of(ip, snapshot.only_v6));
 
         let pool_idx = if let Some(idx) = self
             .listener_pools
@@ -291,16 +287,11 @@ impl SmoltcpIface {
             self.listener_pools[idx] = ListenerPool {
                 active: true,
                 listener_exo_handle: snapshot.handle,
-                local_addr: snapshot.local_addr,
-                local_port: snapshot.local_port,
+                listener: *snapshot,
                 ..ListenerPool::empty()
             };
             if let Some(primary_slot) = self.socket_slot_by_exo_handle(snapshot.handle) {
-                let primary_dom = if listen_ext {
-                    SocketDomain::External
-                } else {
-                    SocketDomain::Loopback
-                };
+                let primary_dom = if listen_ext { outside } else { inside };
                 self.migrate_socket_domain(primary_slot, primary_dom);
                 self.listener_pools[idx].slots[0] = Some(primary_slot);
             }
@@ -309,8 +300,8 @@ impl SmoltcpIface {
             return;
         };
 
-        let external = core::iter::repeat_n(SocketDomain::External, if listen_ext { desired } else { 0 });
-        let loopback = core::iter::repeat_n(SocketDomain::Loopback, if listen_lo { desired } else { 0 });
+        let external = core::iter::repeat_n(outside, if listen_ext { desired } else { 0 });
+        let loopback = core::iter::repeat_n(inside, if listen_lo { desired } else { 0 });
         for (place, domain) in self.listener_pools[pool_idx].domains.iter_mut().zip(external.chain(loopback)) {
             *place = Some(domain);
         }
@@ -350,7 +341,7 @@ impl SmoltcpIface {
         &mut self,
         listener_exo_handle: u32,
         child_exo_handle: u32,
-    ) -> Result<(u32, u16, u32, u16), i64> {
+    ) -> Result<(Ip, u16, Ip, u16), i64> {
         let Some(pool_idx) = self
             .listener_pools
             .iter()
@@ -360,7 +351,7 @@ impl SmoltcpIface {
         };
 
         let mut ready_k: Option<usize> = None;
-        let mut endpoints: (u32, u16, u32, u16) = (0, 0, 0, 0);
+        let mut endpoints = (Ip::ANY, 0, Ip::ANY, 0);
         for (k, slot_opt) in self.listener_pools[pool_idx].slots.iter().enumerate() {
             let Some(slot) = *slot_opt else {
                 continue;
@@ -374,17 +365,9 @@ impl SmoltcpIface {
                 sock.state(),
                 tcp::State::Listen | tcp::State::Closed | tcp::State::SynReceived
             ) {
-                let (la, lp) = sock
-                    .local_endpoint()
-                    .and_then(endpoint_to_v4)
-                    .unwrap_or((
-                        self.listener_pools[pool_idx].local_addr,
-                        self.listener_pools[pool_idx].local_port,
-                    ));
-                let (ra, rp) = sock
-                    .remote_endpoint()
-                    .and_then(endpoint_to_v4)
-                    .unwrap_or((0, 0));
+                let listener = &self.listener_pools[pool_idx].listener;
+                let (la, lp) = sock.local_endpoint().map_or((listener.local_addr, listener.local_port), endpoint_of);
+                let (ra, rp) = sock.remote_endpoint().map_or((Ip::ANY, 0), endpoint_of);
                 endpoints = (la, lp, ra, rp);
                 ready_k = Some(k);
                 break;
@@ -424,7 +407,7 @@ impl SmoltcpIface {
             return (EPOLLHUP, 0);
         };
 
-        let sockets = socket_set_for(self.socket_domains[slot]);
+        let mut sockets = socket_set_for(self.socket_domains[slot]);
         let mut mask = 0u32;
         if snapshot.so_error != 0 {
             mask |= EPOLLERR;
@@ -467,7 +450,8 @@ impl SmoltcpIface {
                 (mask, avail)
             }
             SocketKind::Udp => {
-                let sock = sockets.get::<udp::Socket>(handle);
+                let sock = sockets.get_mut::<udp::Socket>(handle);
+                skip_strangers(sock, snapshot);
                 let mut avail = 0u32;
                 if sock.can_recv() || snapshot.shutdown_rd {
                     mask |= EPOLLIN;
@@ -513,13 +497,10 @@ impl SmoltcpIface {
                         let sock = sockets.get_mut::<tcp::Socket>(handle);
                         sock.close();
                     }
-                    match domain {
-                        SocketDomain::Loopback => {
-                            let _ = self.poll_loopback();
-                        }
-                        SocketDomain::External => {
-                            let _ = self.poll_egress(device, pool);
-                        }
+                    if domain.is_inside() {
+                        let _ = self.poll_loopback();
+                    } else {
+                        let _ = self.poll_egress(device, pool);
                     }
                 }
             }
@@ -535,10 +516,13 @@ impl SmoltcpIface {
         let Some(iface) = self.iface.as_mut() else {
             return false;
         };
-        let mut socket_set = ext_socket_set();
         let mut smol_device = ExoSmoltcpDevice::new(device, pool);
+        let domain = smol_device.next_packet().map_or(SocketDomain::External, |packet| domain_for(packet, false));
+        let mut socket_set = socket_set_for(domain);
+        let result = iface.poll_ingress_single(now, &mut smol_device, &mut socket_set);
+        refuse_strangers(&self.listener_pools, &self.socket_handles, domain, &mut socket_set);
         matches!(
-            iface.poll_ingress_single(now, &mut smol_device, &mut socket_set),
+            result,
             PollIngressSingleResult::PacketProcessed | PollIngressSingleResult::SocketStateChanged
         )
     }
@@ -554,17 +538,19 @@ impl SmoltcpIface {
         self.ensure_iface(device, pool, now);
 
         if let Some(iface) = self.iface.as_mut() {
-            let mut socket_set = ext_socket_set();
             // Loop bounded up to 64 segments per pass so multi-MSS TCP bursts drain cleanly
             // (smoltcp `socket_egress` dispatches at most one segment per socket per call).
-            for _ in 0..64 {
-                if device.tx_depth() >= 96 {
-                    break;
-                }
-                let mut smol_device = ExoSmoltcpDevice::new(device, pool);
-                let res = iface.poll_egress(now, &mut smol_device, &mut socket_set);
-                if !matches!(res, PollResult::SocketStateChanged) {
-                    break;
+            // The first set also has what the interface sends without any socket.
+            for domain in SocketDomain::OUTSIDE.into_iter().filter(|&domain| domain == SocketDomain::External || !domain.is_empty()) {
+                for _ in 0..64 {
+                    if device.tx_depth() >= 96 {
+                        break;
+                    }
+                    let mut smol_device = ExoSmoltcpDevice::new(device, pool);
+                    let res = iface.poll_egress(now, &mut smol_device, &mut socket_set_for(domain));
+                    if !matches!(res, PollResult::SocketStateChanged) {
+                        break;
+                    }
                 }
             }
         }
@@ -649,4 +635,33 @@ impl SmoltcpIface {
         let _ = self.drain_bounded(device, pool, usize::MAX);
     }
 
+}
+
+/// A listener may only speak one of IPv4 and IPv6, which smoltcp does not know. Whoever asks in the other
+/// one is told that nobody is there, before the answer to its question leaves.
+fn refuse_strangers(
+    pools: &[ListenerPool],
+    handles: &[Option<smoltcp::iface::SocketHandle>],
+    domain: SocketDomain,
+    sockets: &mut smoltcp::iface::SocketSet<'static>,
+) {
+    for pool in pools.iter().filter(|pool| pool.active) {
+        for (slot, _) in pool.slots.iter().zip(pool.domains).filter(|(_, of)| *of == Some(domain)) {
+            let Some(handle) = slot.and_then(|slot| handles[slot]) else { continue };
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            if socket.remote_endpoint().map(endpoint_of).is_some_and(|(from, port)| !pool.listener.hears(from, port)) {
+                socket.abort();
+            }
+        }
+    }
+}
+
+/// Forgets the first packets that are not for this socket.
+pub(super) fn skip_strangers(socket: &mut udp::Socket<'static>, snapshot: &SocketSnapshot) {
+    while let Ok((_, meta)) = socket.peek() {
+        let (from, port) = endpoint_of(meta.endpoint);
+        if snapshot.hears(from, port) || socket.recv().is_err() {
+            return;
+        }
+    }
 }

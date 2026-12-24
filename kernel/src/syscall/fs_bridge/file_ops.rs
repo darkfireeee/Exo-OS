@@ -790,12 +790,18 @@ pub fn fs_pwrite64(
 /// `readv(fd, iov, iovcnt)`.
 #[inline]
 pub fn fs_readv(fd: u32, iov_ptr: u64, iovcnt: u32, pid: u32) -> Result<i64, FsBridgeError> {
+    if let Some(result) = crate::syscall::net_bridge::net_vectored(fd, iov_ptr, iovcnt, pid, false) {
+        return result.map_err(errno_to_fs_error);
+    }
     vectored_io(iov_ptr, iovcnt, |base, len| fs_read(fd, base, len, pid))
 }
 
 /// `writev(fd, iov, iovcnt)`.
 #[inline]
 pub fn fs_writev(fd: u32, iov_ptr: u64, iovcnt: u32, pid: u32) -> Result<i64, FsBridgeError> {
+    if let Some(result) = crate::syscall::net_bridge::net_vectored(fd, iov_ptr, iovcnt, pid, true) {
+        return result.map_err(errno_to_fs_error);
+    }
     vectored_io(iov_ptr, iovcnt, |base, len| fs_write(fd, base, len, pid))
 }
 

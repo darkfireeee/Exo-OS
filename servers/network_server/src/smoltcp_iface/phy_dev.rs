@@ -25,6 +25,16 @@ impl<'a> ExoSmoltcpDevice<'a> {
         }
     }
 
+    /// The IP packet that comes next, if it is one.
+    pub(super) fn next_packet(&self) -> Option<&[u8]> {
+        let rx = self.device.borrow().peek_rx_for_stack().filter(|_| self.pool.ready())?;
+        let len = (rx.len as usize).min(PAGE_SIZE.saturating_sub(self.pool.hdr_size()));
+        // SAFETY: `rx.pool_idx` is a validated RX pool index owned by network_server until `release_rx`.
+        let frame = unsafe { core::slice::from_raw_parts(self.pool.rx_payload_ptr_mut(rx.pool_idx as usize), len) };
+        let packet = frame.get(14..)?;
+        matches!(frame[12..14], [0x08, 0x00] | [0x86, 0xDD]).then_some(packet).filter(|packet| !packet.is_empty())
+    }
+
     fn alloc_tx(&self) -> Option<u16> {
         if self.pool.ready() {
             self.pool.tx_alloc()
@@ -103,11 +113,14 @@ impl RxToken for ExoRxToken<'_, '_> {
         let len = (self.rx.len as usize).min(PAGE_SIZE.saturating_sub(self.pool.hdr_size()));
         // SAFETY: `self.rx.pool_idx` is a validated RX pool index owned by network_server until `release_rx`.
         let payload = unsafe {
-            core::slice::from_raw_parts(
+            core::slice::from_raw_parts_mut(
                 self.pool.rx_payload_ptr_mut(self.rx.pool_idx as usize),
                 len,
             )
         };
+        // The stack drops an empty frame.
+        let payload = if crate::martian::is_martian(payload) { &mut [] } else { payload };
+        crate::mss::limit(payload);
         log_first_frame(
             &LOGGED_STACK_RX,
             b"network_server: first stack rx ",
@@ -165,6 +178,7 @@ impl TxToken for ExoTxToken<'_, '_> {
                 )
             };
             let result = f(payload);
+            crate::mss::limit(payload);
             if payload.len() >= 14 {
                 let ethertype = u16::from_be_bytes([payload[12], payload[13]]);
                 if ethertype == 0x0806 {

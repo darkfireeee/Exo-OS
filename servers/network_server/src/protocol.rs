@@ -29,8 +29,7 @@ pub struct RawCallHeader {
 }
 
 pub const RAW_CALL_HEADER_SIZE: usize = core::mem::size_of::<RawCallHeader>();
-pub const NET_INLINE_DATA_MAX: usize =
-    RAW_MSG_SIZE - RAW_CALL_HEADER_SIZE - core::mem::size_of::<NetMsg>();
+pub use syscall::NET_INLINE_DATA_MAX;
 
 pub struct RawCall<'a> {
     pub payload: &'a [u8],

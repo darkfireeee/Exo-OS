@@ -419,6 +419,8 @@ pub const SYS_IOPORT_WRITE: u64 = 549;
 /// addresses (4 bytes each, network order) are admitted for the caller and the
 /// return value is their count; otherwise a negative errno.
 pub const SYS_NET_RESOLVE: u64 = 550;
+/// Flag of `net_resolve`: IPv6 addresses too, and 16 bytes for each.
+pub const NET_RESOLVE_ALL: u64 = 1;
 // ─────────────────────────────────────────────────────────────────────────────
 // Canonical Ring 1 / Runtime Aliases
 // ─────────────────────────────────────────────────────────────────────────────

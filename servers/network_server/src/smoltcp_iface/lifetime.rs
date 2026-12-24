@@ -1,8 +1,9 @@
 //! How long the connections live that no program holds: those that a program has closed, and those that
 //! nobody has accepted yet.
 
-use super::storage::{ip_listen_addr, make_tcp_socket, smoltcp_now_ms, socket_set_for};
-use super::{SmoltcpIface, SocketDomain, LISTENER_POOL_SLOTS, SOCKET_STORAGE_LEN};
+use super::domains::{socket_set_for, SocketDomain};
+use super::storage::{ip_listen_addr, make_tcp_socket, smoltcp_now_ms};
+use super::{SmoltcpIface, LISTENER_POOL_SLOTS, SOCKET_STORAGE_LEN};
 use crate::buf_pool::NetBufPool;
 use crate::socket_table::{SocketKind, SocketSnapshot, SocketState};
 use crate::virtio_device::ExoNetDevice;
@@ -54,13 +55,10 @@ impl SmoltcpIface {
         };
         self.socket_exo_handles[slot] = 0;
         self.deadlines[slot] = Some(Deadline { at: self.now() + CLOSING, left });
-        match domain {
-            SocketDomain::Loopback => {
-                let _ = self.poll_loopback();
-            }
-            SocketDomain::External => {
-                let _ = self.poll_egress(device, pool);
-            }
+        if domain.is_inside() {
+            let _ = self.poll_loopback();
+        } else {
+            let _ = self.poll_egress(device, pool);
         }
         self.end_closed();
     }
@@ -163,25 +161,30 @@ impl SmoltcpIface {
                     }
                 };
                 if let Some(handle) = self.socket_handles[slot] {
-                    self.listen_again(slot, handle, now, listener.local_addr, listener.local_port);
+                    self.listen_again(slot, handle, now, &listener.listener);
                 }
             }
         }
     }
 
-    fn listen_again(&mut self, slot: usize, handle: SocketHandle, now: Instant, addr: u32, port: u16) {
+    fn listen_again(&mut self, slot: usize, handle: SocketHandle, now: Instant, listener: &SocketSnapshot) {
         let mut sockets = socket_set_for(self.socket_domains[slot]);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
         match (socket.state(), self.deadlines[slot]) {
             (tcp::State::SynReceived, None) => {
                 self.deadlines[slot] = Some(Deadline { at: now + HALF_OPEN, left: 0 });
             }
+            // Refused: the peer has not been told yet.
+            (tcp::State::Closed, None) if socket.remote_endpoint().is_some() => {
+                self.deadlines[slot] = Some(Deadline { at: now + Duration::from_secs(1), left: 0 });
+            }
+            (tcp::State::Closed, Some(deadline)) if socket.remote_endpoint().is_some() && now < deadline.at => {}
             (tcp::State::SynReceived, Some(deadline)) if now < deadline.at => {}
             (tcp::State::SynReceived | tcp::State::Closed, _) => {
                 self.deadlines[slot] = None;
                 socket.abort();
                 // Only a port of 0 is refused, and such a listener has no places.
-                let _ = socket.listen(IpListenEndpoint { addr: ip_listen_addr(addr), port });
+                let _ = socket.listen(IpListenEndpoint { addr: ip_listen_addr(listener.local_addr), port: listener.local_port });
             }
             (tcp::State::Listen, _) => self.deadlines[slot] = None,
             _ => {}
