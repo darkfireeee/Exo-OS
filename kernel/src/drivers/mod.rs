@@ -31,7 +31,7 @@ pub use iommu::{
     domain_of_pid, ensure_domain_for_pid, iommu_init, pid_of_domain, release_domain_for_pid,
 };
 pub use pci_cfg::{
-    is_pci_network_bdf, reserve_for_kernel, set_interrupt_line_for_pid, set_kernel_device_active,
+    is_pci_network_bdf, open_registers, reserve_for_kernel, set_interrupt_line_for_pid, set_kernel_device_active,
     silence_all_cards, PciBarInfo, PciDeviceInfo,
 };
 pub use pci_topology::PciError as TopoError;
@@ -202,6 +202,7 @@ pub fn release_claims_for_pid(pid: u32) -> usize {
 }
 
 pub fn release_claim_for_owner(pid: u32) -> usize {
+    iommu::cut_devices_of_pid(pid);
     device_claims::revoke_claims_for_pid(pid);
     iommu::release_domain_for_pid(pid);
     0
@@ -252,7 +253,7 @@ fn revoke_claims(pid: u32) { device_claims::revoke_claims_for_pid(pid); }
 pub fn driver_do_exit(pid: u32) {
     bus_master_disable(pid);
     quiescence(pid);
-    iommu::revoke_nic_vtd_for_pid(pid);
+    iommu::cut_devices_of_pid(pid);
     revoke_dma(pid);
     revoke_alloc(pid);
     revoke_mmio(pid);

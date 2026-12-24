@@ -25,9 +25,9 @@ use pci_types::PciAddress;
 #[inline]
 fn parse_dma_direction(raw: u64) -> Option<DmaDirection> {
     match raw {
-        0 => Some(DmaDirection::ToDevice),
-        1 => Some(DmaDirection::FromDevice),
-        2 => Some(DmaDirection::Bidirection),
+        DMA_TO_DEVICE => Some(DmaDirection::ToDevice),
+        DMA_FROM_DEVICE => Some(DmaDirection::FromDevice),
+        DMA_BOTH_WAYS => Some(DmaDirection::Bidirection),
         3 => Some(DmaDirection::None),
         _ => None,
     }
@@ -791,11 +791,15 @@ pub fn sys_pci_claim(
     ) {
         Ok(()) => {
             let bind_res = if let Some(pci_addr) = bdf {
+                let device = crate::memory::dma::iommu::PciBdf::new(pci_addr.bus(), pci_addr.device(), pci_addr.function());
                 if crate::drivers::is_pci_network_bdf(
                     pci_addr.bus(),
                     pci_addr.device(),
                     pci_addr.function(),
                 ) {
+                    if crate::drivers::device_claims::is_first_claim(owner_pid) {
+                        crate::drivers::iommu::confine::silence(device);
+                    }
                     crate::security::exoseal::ensure_nic_translated_domain_for_bdf(
                         pci_addr.bus(),
                         pci_addr.device(),
@@ -806,7 +810,9 @@ pub fn sys_pci_claim(
                         crate::drivers::iommu::bind_pid_to_nic_domain(owner_pid, nic_dom, true)
                     })
                 } else {
-                    crate::drivers::iommu::ensure_domain_for_pid(owner_pid)
+                    crate::drivers::iommu::ensure_domain_for_pid(owner_pid).and_then(|domain| {
+                        crate::drivers::iommu::confine::confine(device, domain).map(|()| domain).map_err(|_| ())
+                    })
                 }
             } else {
                 crate::drivers::iommu::ensure_domain_for_pid(owner_pid)

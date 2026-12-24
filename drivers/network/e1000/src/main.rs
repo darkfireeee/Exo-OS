@@ -20,7 +20,6 @@ use tx::{TxRing, TX_RING_SIZE};
 const ENDPOINT_ID: u64 = 21;
 const NETWORK_ENDPOINT_ID: u64 = 7;
 const PAGE_SIZE: usize = 4096;
-const DMA_DIR_BIDIR: u64 = 2;
 
 use syscall::{
     DriverCtrlMsg as NetCtrlEnvelope, DriverInitMsg, MacReplyMsg, RxPacketRef, RxReadyMsg,
@@ -91,6 +90,7 @@ impl E1000Driver {
         unsafe {
             self.reset_device()?;
         }
+        pci::start_dma()?;
         let rx_mem = dma_alloc(core::mem::size_of::<rx::RxDesc>() * RX_RING_SIZE)?;
         let tx_mem = dma_alloc(core::mem::size_of::<tx::TxDesc>() * TX_RING_SIZE)?;
         debug_write(b"e1000_driver: rings mapped\n");
@@ -545,7 +545,7 @@ fn dma_alloc(size: usize) -> Result<DmaRegion, i64> {
         syscall::syscall5(
             syscall::SYS_DMA_ALLOC,
             size as u64,
-            DMA_DIR_BIDIR,
+            syscall::DMA_BOTH_WAYS,
             &mut virt as *mut u64 as u64,
             0,
             0,

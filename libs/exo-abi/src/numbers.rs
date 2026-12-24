@@ -394,6 +394,10 @@ pub const SYS_IRQ_ACK: u64 = 531;
 pub const SYS_MMIO_MAP: u64 = 532;
 pub const SYS_MMIO_UNMAP: u64 = 533;
 pub const SYS_DMA_ALLOC: u64 = 534;
+/// What the device does with the memory of `dma_alloc`. The hardware refuses the rest.
+pub const DMA_TO_DEVICE: u64 = 0;
+pub const DMA_FROM_DEVICE: u64 = 1;
+pub const DMA_BOTH_WAYS: u64 = 2;
 pub const SYS_DMA_FREE: u64 = 535;
 pub const SYS_DMA_SYNC: u64 = 536;
 pub const SYS_PCI_CFG_READ: u64 = 537;

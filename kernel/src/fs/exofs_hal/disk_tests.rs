@@ -16,6 +16,8 @@ use core::ptr::NonNull;
 use spin::Mutex;
 
 const DISK_BLOCKS: usize = 300;
+/// A port that runs commands and receives answers.
+const SATA_AT_WORK: u32 = 1 | 1 << 4 | 1 << 14 | 1 << 15;
 
 fn pattern(seed: u8) -> Vec<u8> {
     (0..BLOCK).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect()
@@ -49,6 +51,8 @@ struct Fake {
     late: Option<(bool, u64, usize, u64)>,
     commands: usize,
     resets: usize,
+    /// The controller may reach memory.
+    has_dma: bool,
     // NVMe
     tails: [usize; 2],
     heads: [usize; 2],
@@ -92,6 +96,7 @@ impl Mock {
             late: None,
             commands: 0,
             resets: 0,
+            has_dma: false,
             tails: [0; 2],
             heads: [0; 2],
             phase: [true; 2],
@@ -105,8 +110,11 @@ impl Mock {
         if nvme {
             // 64 entries, 500 ms, standard stride, NVM commands, 4 KiB pages.
             fake.registers.extend([(0x00, 63 | 1 << 24), (0x04, 1 << 5), (0x08, 0x0001_0400)]);
+            // The firmware has left it at work.
+            fake.registers.extend([(0x14, 1), (0x1C, 1)]);
         } else {
             fake.registers.extend([(0x0C, 0b10), (0x24, 1), (0x28, 1), (0x180 + 0x28, 0x123)]);
+            fake.registers.insert(0x198, SATA_AT_WORK);
         }
         change(&mut fake);
         Mock(Arc::new(Mutex::new(fake)), nvme)
@@ -149,6 +157,13 @@ impl DiskHal for Mock {
         let page = NonNull::from(alloc::boxed::Box::leak(alloc::boxed::Box::new(Page([0; BLOCK]))));
         // SAFETY: a leaked page, zeroed, that nobody else uses.
         Some(unsafe { DmaPage::new(page.as_ptr() as u64, page.cast()) })
+    }
+
+    fn start_dma(&self) {
+        let mut fake = self.0.lock();
+        let is_stopped = if self.1 { fake.registers[&0x1C] & 1 == 0 } else { fake.registers[&0x198] & SATA_AT_WORK == 0 };
+        assert!(is_stopped, "it would write where the firmware told it to");
+        fake.has_dma = true;
     }
 
     fn now_ns(&self) -> u64 {
@@ -202,6 +217,7 @@ impl Fake {
     }
 
     fn nvme_run(&mut self, queue: usize, tail: usize) {
+        assert!(self.has_dma);
         while self.tails[queue] != tail {
             let entry = self.queues[queue].0 + self.tails[queue] as u64 * 64;
             self.tails[queue] = (self.tails[queue] + 1) % 64;
@@ -275,15 +291,20 @@ impl Fake {
                 self.registers.insert(0x1A0, 0x50);
             }
             0x1B8 if value & 1 != 0 => self.sata_run(),
-            0x198 if value & 1 == 0 => {
-                self.late = None;
-                self.registers.insert(offset, value);
+            0x198 => {
+                if value & 1 == 0 {
+                    self.late = None;
+                }
+                // It says that it works as long as it is asked to.
+                let at_work = (value & 1) << 15 | (value & 1 << 4) << 10;
+                self.registers.insert(offset, value & !(0b11 << 14) | at_work);
             }
             _ => drop(self.registers.insert(offset, value)),
         }
     }
 
     fn sata_run(&mut self) {
+        assert!(self.has_dma);
         let list = u64::from(self.registers[&0x180]) | u64::from(self.registers[&0x184]) << 32;
         let table = u64::from(word(list + 8)) | u64::from(word(list + 12)) << 32;
         let command = (word(table) >> 16) as u8;

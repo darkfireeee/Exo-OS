@@ -5,14 +5,13 @@
 
 use spin::Mutex;
 
+use super::confine;
+
 use crate::memory::dma::core::types::IommuDomainId;
-use crate::memory::dma::iommu::{DomainType, IOMMU_DOMAINS};
+use crate::memory::dma::iommu::IOMMU_DOMAINS;
 
 const MAX_IOMMU_DOMAINS: usize = 256;
 const MAX_DRIVER_DOMAINS: usize = MAX_IOMMU_DOMAINS - 1;
-/// Disjoint from `exoseal::NIC_DMA_WHITELIST_BASE` (`0x0001_0000_0000..0x0001_1000_0000`).
-const DOMAIN_IOVA_BASE: u64 = 0x0002_0000_0000;
-const DOMAIN_IOVA_SLICE_SIZE: u64 = 0x0000_0100_0000;
 
 #[derive(Clone, Copy, Debug)]
 struct DomainSlot {
@@ -78,8 +77,7 @@ impl IommuDomainRegistry {
                         if inner.domain_to_pid[old_domain.0 as usize] == Some(pid) {
                             inner.domain_to_pid[old_domain.0 as usize] = None;
                         }
-                        let _ = IOMMU_DOMAINS.with_domain_mut(old_domain, |dom| dom.deactivate());
-                        let _ = IOMMU_DOMAINS.destroy_domain(old_domain);
+                        confine::destroy(old_domain);
                     }
                 }
             }
@@ -130,21 +128,10 @@ impl IommuDomainRegistry {
             return Ok(slot.domain);
         }
 
-        let Some((slot_idx, slot)) = inner
-            .pid_to_domain
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| slot.is_none())
-        else {
+        let Some(slot) = inner.pid_to_domain.iter_mut().find(|slot| slot.is_none()) else {
             return Err(());
         };
-        let iova_base = DOMAIN_IOVA_BASE.saturating_add((slot_idx as u64) * DOMAIN_IOVA_SLICE_SIZE);
-        let iova_limit = iova_base.saturating_add(DOMAIN_IOVA_SLICE_SIZE);
-
-        let domain = IOMMU_DOMAINS
-            .create_domain(DomainType::Translated, iova_base, iova_limit)
-            .map_err(|_| ())?;
-        let _ = IOMMU_DOMAINS.with_domain_mut(domain, |dom| dom.activate());
+        let domain = confine::new_domain().map_err(|_| ())?;
 
         if domain.0 == 0 || domain.0 as usize >= MAX_IOMMU_DOMAINS {
             let _ = IOMMU_DOMAINS.with_domain_mut(domain, |dom| dom.deactivate());
@@ -200,8 +187,7 @@ impl IommuDomainRegistry {
                 inner.domain_to_pid[slot.domain.0 as usize] = None;
             }
             if !slot.shared_persistent {
-                let _ = IOMMU_DOMAINS.with_domain_mut(slot.domain, |dom| dom.deactivate());
-                let _ = IOMMU_DOMAINS.destroy_domain(slot.domain);
+                confine::destroy(slot.domain);
             }
         }
     }

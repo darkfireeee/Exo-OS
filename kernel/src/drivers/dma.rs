@@ -768,31 +768,21 @@ pub fn sys_dma_alloc_for_pid(
         }
     };
 
-    // FIX-19: Only set BYPASS_IOMMU for identity/passthrough domains. When an active
-    // Translated IOMMU domain is attached, preserve full IOVA translation so the
-    // hardware IOMMU enforces page-level DMA isolation instead of bypassing it.
-    //
-    // A Translated domain only translates if a hardware IOMMU walks its SLPT. The NIC
-    // domain always gets a software SLPT (exoseal::ensure_nic_translated_domain_for_bdf),
-    // so without VT-d the device received window IOVAs (0x1_0000_0000..) that are not
-    // physical addresses and its DMA never reached the buffers. Without VT-d hardware the
-    // mapping is therefore passthrough (IOVA == phys); sys_dma_alloc refuses it for
-    // network callers under `strict_net_dma`.
+    // A Translated domain gives addresses of its own, which only mean something if a hardware IOMMU
+    // walks its SLPT. The NIC domain always gets a software SLPT
+    // (exoseal::ensure_nic_translated_domain_for_bdf): without VT-d the mapping is therefore passthrough
+    // (IOVA == phys); sys_dma_alloc refuses it for network callers under `strict_net_dma`.
+    // Everybody else has a Confined domain, with physical addresses in every case.
     let vtd = &crate::memory::dma::iommu::intel_vtd::INTEL_VTD;
     let hw_iommu = vtd.is_initialized() && vtd.unit_count() > 0;
-    let domain_is_translated = hw_iommu
-        && crate::memory::dma::iommu::IOMMU_DOMAINS
-            .with_domain(domain, |d| {
-                d.is_active()
-                    && d.domain_type == crate::memory::dma::iommu::DomainType::Translated
-                    && d.page_table_phys().is_some()
-            })
-            .unwrap_or(false);
-    let map_flags = if domain_is_translated {
-        flags
-    } else {
-        flags | DmaMapFlags::BYPASS_IOMMU
-    };
+    let is_ready = crate::memory::dma::iommu::IOMMU_DOMAINS
+        .with_domain(domain, |d| {
+            use crate::memory::dma::iommu::DomainType;
+            d.domain_type == DomainType::Confined
+                || hw_iommu && d.is_active() && d.domain_type == DomainType::Translated && d.page_table_phys().is_some()
+        })
+        .unwrap_or(false);
+    let map_flags = if is_ready { flags } else { flags | DmaMapFlags::BYPASS_IOMMU };
     match IOVA_ALLOCATOR.map(phys, size, direction, map_flags, domain) {
         Ok(iova) => {
             let record = DmaAllocRecord {

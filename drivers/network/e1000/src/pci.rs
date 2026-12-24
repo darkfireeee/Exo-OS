@@ -86,11 +86,6 @@ pub fn discover_and_map() -> Result<PciDevice, i64> {
         return Err(mapped);
     }
 
-    let bus_master = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
-    if bus_master < 0 {
-        return Err(bus_master);
-    }
-
     // TLA+ Invariant S24: SYS_PCI_SET_TOPOLOGY must strictly precede SYS_IRQ_REGISTER
     let _ = unsafe {
         syscall::syscall3(
@@ -108,6 +103,14 @@ pub fn discover_and_map() -> Result<PciDevice, i64> {
         bar0_virt: mapped as u64 as *mut u8,
         irq_line: info.irq_line,
     })
+}
+
+/// Lets the device reach memory, once it is reset: the firmware may have left it at work, and the kernel
+/// stops a driver whose device goes where it may not.
+pub fn start_dma() -> Result<(), i64> {
+    // SAFETY: no pointer; about the device that this process has claimed.
+    let rc = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
+    if rc < 0 { Err(rc) } else { Ok(()) }
 }
 
 pub fn set_topology(bdf_raw: u32, parent_bdf_raw: u32) -> Result<(), i64> {

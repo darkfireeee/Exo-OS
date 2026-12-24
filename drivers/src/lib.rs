@@ -184,7 +184,16 @@ pub struct DeviceHandle {
 }
 
 impl DeviceHandle {
-    /// Initializes and claims a PCI device while upholding TLA+ invariants
+    /// Lets the device reach memory. To be called once it is reset: the firmware may have left it at work,
+    /// and the kernel stops a driver whose device goes where it may not.
+    pub fn start_dma(&self) -> Result<(), DriverError> {
+        // SAFETY: no pointer; about the device that this process has claimed.
+        let rc = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
+        if rc < 0 { Err(DriverError::BusMasterFailed(rc)) } else { Ok(()) }
+    }
+
+    /// Initializes and claims a PCI device while upholding TLA+ invariants. It reaches no memory before
+    /// [`Self::start_dma`].
     pub fn claim_and_map(info: DeviceInfo) -> Result<Self, DriverError> {
         let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
         if pid <= 0 {
@@ -212,13 +221,7 @@ impl DeviceHandle {
             return Err(DriverError::MmioMapFailed(mapped));
         }
 
-        // 3. Enable PCI Bus Master
-        let bm = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
-        if bm < 0 {
-            return Err(DriverError::BusMasterFailed(bm));
-        }
-
-        // 4. TLA+ S24 invariant: Set topology before any IRQ registration
+        // 3. TLA+ S24 invariant: Set topology before any IRQ registration
         let topo = unsafe {
             syscall::syscall3(
                 syscall::SYS_PCI_SET_TOPOLOGY,

@@ -9,6 +9,8 @@ pub trait Hw {
     fn size(&self) -> usize;
     fn read32(&self, offset: usize) -> u32;
     fn write32(&mut self, offset: usize, value: u32);
+    /// The controller may reach memory from now on: it has been reset.
+    fn start_dma(&mut self) -> bool;
     /// Zeroed pages, contiguous for the device. Never given back.
     fn dma(&mut self, pages: usize) -> Option<Dma>;
     fn now_ms(&self) -> u64;

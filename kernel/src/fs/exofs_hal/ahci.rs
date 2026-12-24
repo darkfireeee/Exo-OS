@@ -90,6 +90,10 @@ pub fn start_controller<H: DiskHal>(hal: &H) -> Vec<u32> {
     let implemented = hal.read32(PORTS_IMPLEMENTED);
     let ports: Vec<u32> =
         (0..32).filter(|&p| implemented >> p & 1 != 0 && port_base(p + 1) <= hal.window()).collect();
+    // What the firmware has left at work.
+    if ports.iter().filter(|&&port| !stop_port(hal, port)).count() == 0 {
+        hal.start_dma();
+    }
     for &port in &ports {
         let command = port_base(port) + CMD;
         hal.write32(command, hal.read32(command) | CMD_SPIN_UP | CMD_POWER);
@@ -98,6 +102,14 @@ pub fn start_controller<H: DiskHal>(hal: &H) -> Vec<u32> {
     // The specification gives a link 10 ms to come up.
     wait_until(hal, 100 * MS, || ports.iter().all(|&p| linked(p)));
     ports.into_iter().filter(|&p| linked(p)).collect()
+}
+
+fn stop_port<H: DiskHal>(hal: &H, port: u32) -> bool {
+    let command = port_base(port) + CMD;
+    hal.write32(command, hal.read32(command) & !CMD_START);
+    let stopped = wait_until(hal, 500 * MS, || hal.read32(command) & CMD_RUNNING == 0);
+    hal.write32(command, hal.read32(command) & !CMD_FIS);
+    stopped && wait_until(hal, 500 * MS, || hal.read32(command) & CMD_FIS_RUNNING == 0)
 }
 
 pub struct Ahci<H: DiskHal> {
@@ -137,10 +149,7 @@ impl<H: DiskHal> Ahci<H> {
 
     /// Stops the port: it no longer writes to memory.
     pub fn stop(&self) -> bool {
-        self.write(CMD, self.read(CMD) & !CMD_START);
-        let stopped = wait_until(&self.hal, 500 * MS, || self.read(CMD) & CMD_RUNNING == 0);
-        self.write(CMD, self.read(CMD) & !CMD_FIS);
-        stopped && wait_until(&self.hal, 500 * MS, || self.read(CMD) & CMD_FIS_RUNNING == 0)
+        stop_port(&self.hal, self.port)
     }
 
     /// Starts the port again from nothing.

@@ -100,7 +100,7 @@ impl ExoUserspaceStorageHal {
             syscall::syscall6(
                 syscall::SYS_DMA_ALLOC,
                 size as u64,
-                0, // Bidirectional
+                syscall::DMA_BOTH_WAYS,
                 &mut virt as *mut u64 as u64,
                 0,
                 0,

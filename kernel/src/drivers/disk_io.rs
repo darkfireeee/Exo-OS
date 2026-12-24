@@ -75,6 +75,9 @@ pub trait DiskHal: Send {
     /// Size of the register window.
     fn window(&self) -> usize;
     fn dma_page(&self) -> Option<DmaPage>;
+    /// Lets the controller reach memory. To be called once it is stopped: the firmware may have left it at
+    /// work, on memory that it does not have any more.
+    fn start_dma(&self);
     fn now_ns(&self) -> u64;
 }
 
@@ -104,19 +107,25 @@ pub fn block_of(buf: &mut [u8]) -> ExofsResult<&mut [u8; BLOCK]> {
 pub const MS: u64 = 1_000_000;
 
 #[cfg(target_os = "none")]
-pub use machine::{controllers, KernelHal};
+pub use machine::{controllers, leave, KernelHal};
 
 #[cfg(target_os = "none")]
 mod machine {
     use super::{DiskHal, DmaPage};
+    use crate::drivers::iommu::confine;
     use crate::drivers::PciDeviceInfo;
     use crate::fs::exofs_hal::virtio_adapter::{kernel_dma_alloc, kernel_mmio_phys_to_virt};
+    use crate::memory::dma::core::types::IommuDomainId;
+    use crate::memory::dma::iommu::PciBdf;
     use core::ptr::NonNull;
 
-    /// Registers of a PCI function, mapped uncached for good.
+    /// Registers of a PCI function, mapped uncached for good. The device reaches its DMA pages, and no
+    /// other memory.
     pub struct KernelHal {
         base: NonNull<u8>,
         size: usize,
+        domain: IommuDomainId,
+        device: PciDeviceInfo,
     }
 
     // SAFETY: device registers, used by one owner at a time (the adapter's lock).
@@ -133,9 +142,20 @@ mod machine {
             }
             // SAFETY: a memory BAR reported by the function itself, of at least `size` bytes.
             let base = unsafe { kernel_mmio_phys_to_virt(bar.phys as usize, size) }?;
-            crate::drivers::set_kernel_device_active(device, true);
-            Some(Self { base, size })
+            let domain = confine::confine_for_kernel(bdf_of(device)).ok()?;
+            crate::drivers::open_registers(device);
+            Some(Self { base, size, domain, device: *device })
         }
+    }
+
+    fn bdf_of(device: &PciDeviceInfo) -> PciBdf {
+        PciBdf::new(device.bus, device.device, device.function)
+    }
+
+    /// The kernel does not use this controller: it can neither read nor write memory any more.
+    pub fn leave(device: &PciDeviceInfo) {
+        crate::drivers::set_kernel_device_active(device, false);
+        confine::cut(bdf_of(device));
     }
 
     impl DiskHal for KernelHal {
@@ -157,8 +177,13 @@ mod machine {
 
         fn dma_page(&self) -> Option<DmaPage> {
             let (phys, virt) = kernel_dma_alloc(1)?;
+            confine::allow(self.domain, phys as u64, 1).ok()?;
             // SAFETY: a zeroed page of the DMA allocator, below 4 GiB, never given back.
             Some(unsafe { DmaPage::new(phys as u64, virt) })
+        }
+
+        fn start_dma(&self) {
+            crate::drivers::set_kernel_device_active(&self.device, true);
         }
 
         fn now_ns(&self) -> u64 {

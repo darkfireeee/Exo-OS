@@ -174,7 +174,7 @@ impl HdaDriver {
             }
         }
 
-        Ok(())
+        h.start_dma()
     }
 
     /// Allocates DMA pages required for the PCM buffer and BDL table.
@@ -185,7 +185,7 @@ impl HdaDriver {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
                 HDA_PCM_DMA_SIZE as u64,
-                0, // DMA_BIDIRECTIONAL
+                syscall::DMA_TO_DEVICE,
                 &mut pcm_virt as *mut u64 as u64,
                 0,
                 0,
@@ -201,7 +201,7 @@ impl HdaDriver {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
                 HDA_BDL_DMA_SIZE as u64,
-                0, // DMA_BIDIRECTIONAL
+                syscall::DMA_TO_DEVICE,
                 &mut bdl_virt as *mut u64 as u64,
                 0,
                 0,

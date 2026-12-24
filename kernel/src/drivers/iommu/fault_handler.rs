@@ -33,6 +33,7 @@ fn harvest_vtd_hardware_faults() {
         // Immediately clear the offending device's hardware ContextEntry + flush Context/IOTLB.
         // SAFETY: Ring 0 fault handler; revoking a faulting PCI BDF stops further rogue DMA.
         let _ = unsafe { INTEL_VTD.revoke_device_bdf(bus, devfn) };
+        super::confine::stop(bdf);
 
         let domain_id = IOMMU_DOMAINS
             .find_domain_for_bdf(bdf)
@@ -77,6 +78,7 @@ pub fn process_iommu_faults() {
     }
 
     let mut count = 0;
+    let mut told = None;
     while let Some(fault) = IOMMU_FAULT_QUEUE.pop() {
         count += 1;
 
@@ -85,13 +87,18 @@ pub fn process_iommu_faults() {
         let dom = fault.domain_id;
         let ftype = fault.fault_type;
 
-        log::error!(
-            "IOMMU FAULT DETECTED: device {:#06x} domain {} type {} @ {:#018x}",
-            pci_dev,
-            dom,
-            ftype,
-            fa
-        );
+        if told.replace((pci_dev, dom)) == Some((pci_dev, dom)) {
+            // The same device again, before it stopped. Its driver has its signal.
+            continue;
+        }
+        super::confine::say(format_args!(
+            "{:02x}:{:02x}.{} went to {:#x}, that is not its own (reason {:#x}): it is cut off",
+            pci_dev >> 8,
+            pci_dev >> 3 & 0x1F,
+            pci_dev & 7,
+            fa,
+            ftype
+        ));
 
         // GI-03 §4 implementation: Bind domain_id to owner PID
         // and send SIGKILL (DMA corruption).
@@ -107,10 +114,7 @@ pub fn process_iommu_faults() {
                     malicious_pid.0
                 );
             } else {
-                log::error!(
-                    "Delivered SIGKILL to PID {} due to illegal IOMMU/DMA access",
-                    malicious_pid.0
-                );
+                super::confine::say(format_args!("its driver, process {}, is stopped", malicious_pid.0));
             }
         }
     }

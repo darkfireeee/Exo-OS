@@ -6,16 +6,10 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::exophoenix::{ssr, stage0};
-use crate::memory::core::constants::PAGE_SIZE;
-use crate::memory::core::types::PhysAddr;
-use crate::memory::dma::core::types::{IommuDomainId, IovaAddr};
-use crate::memory::dma::iommu::domain::{PciBdf, SLPT_MUTATION_LOCK};
-use crate::memory::dma::iommu::intel_vtd::{
-    is_pci_network_device, is_rmrr_safe_for_device_slpt, vtd_clflush_if_incoherent, INTEL_VTD,
-};
-use crate::memory::dma::iommu::page_table::{
-    iommu_map_levels, max_iova_exclusive_for_levels, BuddyIommuFrameAlloc, IommuFrameAlloc,
-};
+use crate::drivers::iommu::confine;
+use crate::memory::dma::core::types::IommuDomainId;
+use crate::memory::dma::iommu::domain::PciBdf;
+use crate::memory::dma::iommu::intel_vtd::{is_pci_network_device, INTEL_VTD};
 use crate::memory::dma::iommu::{DomainType, IOMMU_DOMAINS};
 
 use super::{exocage, exoledger, exoveil, SECURITY_READY};
@@ -154,85 +148,6 @@ pub fn verify_p0_fixes() -> Result<(), P0VerifyError> {
     Ok(())
 }
 
-/// Identity-maps validated ACPI `RMRR` ranges matching `(bus, dev, func)` into `slpt_root`
-/// per Intel VT-d Spec §8.4, rejecting any firmware range overlapping Kernel A, SSR, or Pool R3.
-fn map_rmrr_regions_for_bdf(slpt_root: PhysAddr, bus: u8, dev: u8, func: u8) -> u64 {
-    let levels = INTEL_VTD.slpt_levels();
-    let Some(max_iova) = max_iova_exclusive_for_levels(levels) else {
-        return 0;
-    };
-    let snoop = INTEL_VTD.snoop_control_supported();
-    let (rmrrs, count) = INTEL_VTD.matching_rmrrs_for_bdf(0, bus, dev, func);
-    if count == 0 {
-        return 0;
-    }
-
-    let _slpt_guard = SLPT_MUTATION_LOCK.lock();
-    let mut alloc = BuddyIommuFrameAlloc;
-    let mut mapped_pages = 0u64;
-
-    for i in 0..count {
-        let Some(rmrr) = rmrrs[i] else {
-            continue;
-        };
-        if !is_rmrr_safe_for_device_slpt(&rmrr, max_iova) {
-            continue;
-        }
-        let mut addr = rmrr.base_address;
-        while addr < rmrr.end_exclusive {
-            // SAFETY: `slpt_root` is a valid buddy-allocated SLPT root in the kernel physmap;
-            // serialized by `SLPT_MUTATION_LOCK`.
-            if unsafe {
-                iommu_map_levels(
-                    slpt_root,
-                    levels,
-                    IovaAddr::new(addr),
-                    PhysAddr::new(addr),
-                    true,
-                    true,
-                    snoop,
-                    &mut alloc,
-                )
-            }
-            .is_ok()
-            {
-                mapped_pages = mapped_pages.saturating_add(1);
-            }
-            addr = addr.saturating_add(PAGE_SIZE as u64);
-        }
-    }
-
-    mapped_pages
-}
-
-/// Allocates a real 4 KiB-aligned SLPT root for `domain_id` if none is installed yet.
-fn ensure_domain_slpt_root(domain_id: IommuDomainId) -> Option<PhysAddr> {
-    if let Some(Some(existing)) = IOMMU_DOMAINS.with_domain(domain_id, |d| d.page_table_phys()) {
-        return Some(existing);
-    }
-
-    let mut alloc = BuddyIommuFrameAlloc;
-    let root_phys = alloc.alloc_table()?;
-    let root_virt = crate::memory::core::address::phys_to_virt(root_phys);
-    vtd_clflush_if_incoherent(root_virt.as_u64() as *const u8, PAGE_SIZE);
-
-    let installed = IOMMU_DOMAINS.with_domain_mut(domain_id, |dom| {
-        if let Some(existing) = dom.page_table_phys() {
-            return existing;
-        }
-        // SAFETY: `root_phys` is a freshly allocated, zeroed, 4 KiB-aligned SLPT frame.
-        unsafe {
-            dom.set_page_table(root_phys);
-        }
-        root_phys
-    })?;
-
-    if installed != root_phys {
-        alloc.free_table(root_phys);
-    }
-    Some(installed)
-}
-
 /// Attaches a PCI NIC `(bus, dev, func)` to the strict translated NIC VT-d domain,
 /// ensuring its SLPT root exists, mapping any validated ACPI RMRRs for that BDF,
 /// and programming hardware `ContextEntry` in `TT_TRANSLATED` mode (NEVER passthrough).
@@ -265,14 +180,14 @@ pub fn ensure_nic_translated_domain_for_bdf(bus: u8, dev: u8, func: u8) -> Optio
         }
     };
 
-    let slpt_root = ensure_domain_slpt_root(domain_id);
+    let slpt_root = confine::domain_table(domain_id);
     let _ = IOMMU_DOMAINS.with_domain_mut(domain_id, |domain| {
         let _ = domain.attach_device(PciBdf::new(bus, dev, func));
         domain.activate();
     });
 
     if let Some(root_phys) = slpt_root {
-        let rmrr_pages = map_rmrr_regions_for_bdf(root_phys, bus, dev, func);
+        let rmrr_pages = confine::map_firmware_memory(root_phys, PciBdf::new(bus, dev, func));
         if rmrr_pages > 0 {
             NIC_RMRR_MAPPED_PAGES.fetch_add(rmrr_pages, Ordering::Relaxed);
         }

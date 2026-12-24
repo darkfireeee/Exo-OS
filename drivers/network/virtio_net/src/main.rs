@@ -148,6 +148,7 @@ impl VirtioHardware {
         // SAFETY: caller ensures PCI MMIO and virtqueue allocations are valid.
         unsafe {
             self.reset_device()?;
+            pci::start_dma()?;
             self.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
             self.set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 

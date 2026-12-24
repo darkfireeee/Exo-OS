@@ -559,17 +559,17 @@ pub fn reserve_for_kernel(device: &PciDeviceInfo) {
     super::device_claims::reserve_for_kernel(bdf_of(device), &device.bars);
 }
 
-/// Lets a function used by the kernel answer and write to memory, or stops it. Its interrupt
-/// line stays off: the kernel polls its disks.
-pub fn set_kernel_device_active(device: &PciDeviceInfo, active: bool) {
+/// The registers of a device that the kernel drives answer. Its interrupt line stays off: the kernel polls
+/// its disks.
+pub fn open_registers(device: &PciDeviceInfo) {
     let bdf = bdf_of(device);
     let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
-    let command = if active {
-        command | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_OFF
-    } else {
-        command & !PCI_COMMAND_BUS_MASTER
-    };
-    pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command);
+    pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_INTX_OFF);
+}
+
+/// Whether a device that the kernel drives may reach memory.
+pub fn set_kernel_device_active(device: &PciDeviceInfo, active: bool) {
+    set_bus_master(bdf_of(device), active);
 }
 
 pub fn sys_pci_cfg_write_for_pid(pid: u32, offset: u16, value: u32) -> Result<(), PciCfgError> {
@@ -580,22 +580,31 @@ pub fn sys_pci_cfg_write_for_pid(pid: u32, offset: u16, value: u32) -> Result<()
     Ok(())
 }
 
-pub fn sys_pci_bus_master_for_pid(pid: u32, enable: bool) -> Result<(), PciCfgError> {
-    let bdf = claimed_bdf(pid)?;
-    let mut command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
-
-    if enable {
-        command |= PCI_COMMAND_BUS_MASTER;
-    } else {
-        command &= !PCI_COMMAND_BUS_MASTER;
-    }
-
+/// Whether the device may start accesses to memory.
+pub(super) fn set_bus_master(bdf: PciBdf, enable: bool) {
+    let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
+    let command = if enable { command | PCI_COMMAND_BUS_MASTER } else { command & !PCI_COMMAND_BUS_MASTER };
     pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command);
+}
+
+pub fn sys_pci_bus_master_for_pid(pid: u32, enable: bool) -> Result<(), PciCfgError> {
+    set_bus_master(claimed_bdf(pid)?, enable);
     Ok(())
 }
 
+/// The device starts no more accesses to memory, and those that it has started are over. False if it does
+/// not say so in time.
+pub fn silence(bdf: PciBdf) -> bool {
+    const LIMIT_MS: u64 = 20;
+    set_bus_master(bdf, false);
+    wait_quiet(bdf, LIMIT_MS)
+}
+
 pub fn wait_bus_master_quiesced_for_pid(pid: u32, timeout_ms: u64) -> Result<bool, PciCfgError> {
-    let bdf = claimed_bdf(pid)?;
+    Ok(wait_quiet(claimed_bdf(pid)?, timeout_ms))
+}
+
+fn wait_quiet(bdf: PciBdf, timeout_ms: u64) -> bool {
     let pcie_cap = find_capability(bdf, PCI_CAP_ID_EXP);
     let deadline = now_ms().saturating_add(timeout_ms);
 
@@ -607,11 +616,11 @@ pub fn wait_bus_master_quiesced_for_pid(pid: u32, timeout_ms: u64) -> Result<boo
             .unwrap_or(false);
 
         if !master_enabled && !tx_pending {
-            return Ok(true);
+            return true;
         }
 
         if now_ms() >= deadline {
-            return Ok(false);
+            return false;
         }
 
         spin_loop();

@@ -80,9 +80,9 @@ impl IovaAddr {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
 pub enum DmaDirection {
-    /// Device -> RAM (CPU read, device write).
-    ToDevice = 0,
     /// RAM -> Device (device read, CPU write).
+    ToDevice = 0,
+    /// Device -> RAM (CPU read, device write).
     FromDevice = 1,
     /// Bidirectional.
     Bidirection = 2,

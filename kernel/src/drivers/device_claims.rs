@@ -239,6 +239,17 @@ pub fn bdf_of_pid(pid: u32) -> Option<PciBdf> {
         .and_then(|claim| claim.bdf)
 }
 
+/// A driver claims the registers of its device one range after the other.
+pub fn is_first_claim(pid: u32) -> bool {
+    DEVICE_CLAIMS.read().iter().filter(|claim| claim.owner_pid.0 == pid).count() == 1
+}
+
+/// Calls `each` for every PCI function of `pid`. One with several claims may come several times.
+pub fn devices_of_pid(pid: u32, each: impl FnMut(PciBdf)) {
+    let devices: Vec<_> = DEVICE_CLAIMS.read().iter().filter(|claim| claim.owner_pid.0 == pid).filter_map(|claim| claim.bdf).collect();
+    devices.into_iter().for_each(each);
+}
+
 pub fn claim_contains(pid: u32, phys_base: PhysAddr, size: usize) -> bool {
     let Some((start, end)) = checked_range(phys_base, size) else {
         return false;

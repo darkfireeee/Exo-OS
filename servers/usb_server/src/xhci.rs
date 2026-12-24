@@ -176,6 +176,9 @@ impl<H: Hw> Xhci<H> {
         wait(&hw, 100, |hw| hw.read32(op + USBSTS) & HALTED != 0)?;
         hw.write32(op + USBCMD, RESET);
         wait(&hw, 1000, |hw| hw.read32(op + USBCMD) & RESET == 0 && hw.read32(op + USBSTS) & NOT_READY == 0)?;
+        if !hw.start_dma() {
+            return Err(UsbError::Unsupported);
+        }
 
         let scratchpads = (params2 >> 27 | params2 >> 16 & 0x3E0) as usize;
         if scratchpads > MAX_SCRATCHPADS {

@@ -66,7 +66,7 @@ pub fn offer(disk: Arc<dyn BlockDevice>, accepted: &[Content]) -> bool {
 #[cfg(target_os = "none")]
 pub fn find() {
     use super::{ahci, ata_pio, nvme, ramdisk, virtio_adapter};
-    use crate::drivers::{disk_io, find_pci_device, reserve_for_kernel, set_kernel_device_active};
+    use crate::drivers::{disk_io, find_pci_device, reserve_for_kernel};
     use spin::Mutex;
 
     const OWN: &[Content] = &[Content::ExoFs];
@@ -83,7 +83,7 @@ pub fn find() {
         let Some(hal) = disk_io::KernelHal::map(&device, 0, 0x1000) else { continue };
         let Ok(mut disk) = nvme::Nvme::open(hal) else {
             say("none, an NVMe controller does not answer");
-            set_kernel_device_active(&device, false);
+            disk_io::leave(&device);
             continue;
         };
         let namespaces = disk.namespaces();
@@ -95,7 +95,7 @@ pub fn find() {
             }
         }
         disk.0.lock().stop();
-        set_kernel_device_active(&device, false);
+        disk_io::leave(&device);
     }
     for device in disk_io::controllers(0x06, 0x01) {
         let open = || disk_io::KernelHal::map(&device, 5, ahci::MIN_WINDOW);
@@ -109,7 +109,7 @@ pub fn find() {
             }
             disk.0.lock().stop();
         }
-        set_kernel_device_active(&device, false);
+        disk_io::leave(&device);
     }
     let ide = ata_pio::open();
     if ide.clone().is_some_and(|disk| offer(disk, OWN)) {

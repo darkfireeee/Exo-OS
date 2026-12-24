@@ -9,8 +9,6 @@ pub const VIRTIO_NET_HDR_SIZE_LEGACY: usize = 10;
 pub const VIRTIO_NET_HDR_SIZE_MRGBUF: usize = 12;
 pub const VIRTIO_NET_HDR_SIZE_MODERN: usize = 12;
 
-const DMA_DIR_TO_DEVICE: u64 = 0;
-const DMA_DIR_FROM_DEVICE: u64 = 1;
 
 pub struct NetBufPool {
     rx_base_virt: u64,
@@ -41,7 +39,7 @@ impl NetBufPool {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
                 (RX_POOL_SIZE * PAGE_SIZE) as u64,
-                DMA_DIR_FROM_DEVICE,
+                syscall::DMA_FROM_DEVICE,
                 &mut rx_virt as *mut u64 as u64,
                 0,
                 0,
@@ -56,7 +54,7 @@ impl NetBufPool {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
                 (TX_POOL_SIZE * PAGE_SIZE) as u64,
-                DMA_DIR_TO_DEVICE,
+                syscall::DMA_TO_DEVICE,
                 &mut tx_virt as *mut u64 as u64,
                 0,
                 0,

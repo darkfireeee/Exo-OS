@@ -51,12 +51,15 @@ impl Hw for Controller {
         unsafe { self.handle.mmio.write32(offset, value) }
     }
 
+    fn start_dma(&mut self) -> bool {
+        self.handle.start_dma().is_ok()
+    }
+
     fn dma(&mut self, pages: usize) -> Option<Dma> {
-        const BOTH_WAYS: u64 = 0;
         let (size, mut memory) = (pages * PAGE, 0u64);
         // SAFETY: the kernel writes the address of the new mapping in `memory`.
         let bus = unsafe {
-            syscall::syscall5(syscall::SYS_DMA_ALLOC, size as u64, BOTH_WAYS, &mut memory as *mut u64 as u64, 0, 0)
+            syscall::syscall5(syscall::SYS_DMA_ALLOC, size as u64, syscall::DMA_BOTH_WAYS, &mut memory as *mut u64 as u64, 0, 0)
         };
         if bus < 0 || memory == 0 {
             return None;

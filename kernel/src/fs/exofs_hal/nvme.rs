@@ -154,6 +154,7 @@ impl<H: DiskHal> Nvme<H> {
         if !self.wait_ready(false, self.ready_limit) {
             return Err(NvmeError::Dead);
         }
+        self.hal.start_dma();
         self.admin.restart();
         self.io.restart();
         let last = self.admin.depth as u32 - 1;

@@ -104,7 +104,7 @@ impl GpuVirtqueue {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
                 total as u64,
-                2, // DMA_BIDIRECTIONAL
+                syscall::DMA_BOTH_WAYS,
                 &mut virt as *mut u64 as u64,
                 0,
                 0,
