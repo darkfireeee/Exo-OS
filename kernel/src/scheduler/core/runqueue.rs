@@ -46,6 +46,8 @@ pub const RR_TIMESLICE_MS: u64 = 10;
 pub const CFS_MIN_GRANULARITY_US: u64 = 750;
 /// Target CFS latency (ms).
 pub const CFS_TARGET_LATENCY_MS: u64 = 6;
+/// Time that a new thread is supposed to have run already.
+const NEW_THREAD_DEBIT_NS: u64 = CFS_TARGET_LATENCY_MS * 1_000_000;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RtBitmap — O(1) find_first_set for 100 RT levels
@@ -277,13 +279,10 @@ impl CfsRunQueue {
         self.weight_sum = self.weight_sum.saturating_sub(weight);
         unsafe { tcb.as_ref() }.clear_queued();
 
-        // Update min_vruntime monotonically so newly normalized or woken threads
-        // never drag the CFS virtual clock backward.
-        if let Some(first) = self.tasks.first() {
-            // SAFETY: a queued thread is alive.
-            let new_min = unsafe { first.as_ref() }.vruntime.load(Ordering::Relaxed);
-            self.min_vruntime.fetch_max(new_min, Ordering::Release);
-        }
+        // It has run the least of all: the clock of this processor is its own. Also when nobody else
+        // waits, otherwise the next one to come would have hours to catch up.
+        // SAFETY: same invariant as enqueue().
+        self.min_vruntime.fetch_max(unsafe { tcb.as_ref() }.vruntime.load(Ordering::Relaxed), Ordering::Release);
 
         Some(tcb)
     }
@@ -435,6 +434,28 @@ impl PerCpuRunQueue {
     /// Adds a thread to run queue according to its policy.
     ///
     /// INVARIANT: called with preemption disabled.
+    /// Enqueues a thread that has never run. Each processor counts the time from its own start: what
+    /// the parent has used counts only if it runs here (`parent`). The new one comes after those who
+    /// wait, or a program that never stops making others would leave nothing to them.
+    pub fn enqueue_new(&mut self, tcb: NonNull<ThreadControlBlock>, parent: Option<&ThreadControlBlock>) -> bool {
+        let clock = self.cfs.min_vruntime.load(Ordering::Acquire);
+        let start = parent.map_or(0, |parent| parent.vruntime.load(Ordering::Acquire)).max(clock);
+        // SAFETY: tcb is a valid NonNull, not queued yet.
+        unsafe { tcb.as_ref() }.vruntime.store(start.saturating_add(NEW_THREAD_DEBIT_NS), Ordering::Release);
+        self.enqueue(tcb)
+    }
+
+    /// Follows the thread that runs: it is not in the queue. The clock never goes back, and never
+    /// passes the first of those who wait.
+    pub fn follow_running(&self, running: &ThreadControlBlock) {
+        if !matches!(running.policy, SchedPolicy::Normal | SchedPolicy::Batch) || running.is_idle() {
+            return;
+        }
+        // SAFETY: a queued thread is alive.
+        let first = self.cfs.tasks.first().map_or(u64::MAX, |first| unsafe { first.as_ref() }.vruntime.load(Ordering::Relaxed));
+        self.cfs.min_vruntime.fetch_max(running.vruntime.load(Ordering::Relaxed).min(first), Ordering::Release);
+    }
+
     pub fn enqueue(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
         // SAFETY: tcb is a valid NonNull, preemption disabled (invariant).
         let tcb_ref = unsafe { tcb.as_ref() };
@@ -872,5 +893,55 @@ mod tests {
             assert!(queue.cfs.tasks.is_empty() && queue.rt.count == 0 && queue.cfs.weight_sum == 0);
             assert!(!threads.iter().any(queued));
         }
+    }
+
+    const MS: u64 = 1_000_000;
+
+    fn thread_that_has_run(ns: u64) -> &'static ThreadControlBlock {
+        let thread = Box::leak(Box::new(test_thread()));
+        thread.vruntime.store(ns, Ordering::Relaxed);
+        thread.set_state(TaskState::Runnable);
+        thread
+    }
+
+    fn time_of(thread: &ThreadControlBlock) -> u64 {
+        thread.vruntime.load(Ordering::Relaxed)
+    }
+
+    /// Each processor counts the time from its own start: what a program has used on one says nothing
+    /// on another.
+    #[test]
+    fn a_child_of_an_old_program_does_not_wait_for_the_others_to_get_as_old() {
+        let mut queue = PerCpuRunQueue::new(CpuId(1));
+        let young = thread_that_has_run(5 * MS);
+        let child = thread_that_has_run(3_600_000 * MS);
+        assert!(queue.enqueue(young.into()) && queue.enqueue_new(child.into(), None));
+        assert_eq!(queue.cfs.dequeue_min(), Some(young.into()));
+        assert!(time_of(child) <= 5 * MS + 2 * NEW_THREAD_DEBIT_NS, "{}", time_of(child));
+        // On the processor of its parent, it starts after it.
+        let parent = thread_that_has_run(9 * MS);
+        let child = thread_that_has_run(0);
+        assert!(queue.enqueue_new(child.into(), Some(parent)));
+        assert!(time_of(child) > time_of(parent));
+    }
+
+    #[test]
+    fn a_new_program_shares_with_one_that_has_been_alone_for_long() {
+        let mut queue = PerCpuRunQueue::new(CpuId(1));
+        let old = thread_that_has_run(MS);
+        assert!(queue.enqueue(old.into()));
+        assert_eq!(queue.cfs.dequeue_min(), Some(old.into()));
+        old.vruntime.store(3_600_000 * MS, Ordering::Relaxed);
+        queue.follow_running(old);
+        for new in [thread_that_has_run(0), thread_that_has_run(MS)] {
+            assert!(queue.enqueue(new.into()));
+            assert!(time_of(old) - time_of(new) <= CFS_TARGET_LATENCY_MS * MS, "{}", time_of(new));
+        }
+        // The clock never goes back, and never passes somebody who waits.
+        queue.follow_running(thread_that_has_run(MS));
+        queue.follow_running(thread_that_has_run(9_000_000 * MS));
+        let last = thread_that_has_run(0);
+        assert!(queue.enqueue(last.into()));
+        assert!(time_of(last).abs_diff(time_of(old)) <= CFS_TARGET_LATENCY_MS * MS);
     }
 }

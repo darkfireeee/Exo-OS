@@ -97,7 +97,7 @@ fn handle_fork_like_with_clone(
         parent_pcb: pcb,
         flags: fork_flags,
         // SAFETY: a system call runs with the lock of the kernel, long after the scheduler started.
-        target_cpu: unsafe { crate::scheduler::smp::placement::for_new_process(pid.0 <= 1, tcb.current_cpu()) }.0,
+        target_cpu: unsafe { crate::scheduler::smp::placement::for_new_thread(pid.0 <= 1, tcb.current_cpu()) }.0,
         child_rip: frame.rcx,     // Return RIP saved by hw SYSCALL
         child_rsp: extras.child_rsp_override.unwrap_or(frame.rsp),
         parent_rflags: frame.r11, // RFLAGS saved by hw SYSCALL — CORRECTION P2-02
@@ -256,7 +256,13 @@ pub fn handle_clone_inplace(frame: &SyscallFrame) -> i64 {
             },
             tls_base: effective_tls,
             detached: (flags & CLONE_DETACHED) != 0,
-            target_cpu: tcb.current_cpu().0,
+            // SAFETY: same as for `fork`.
+            target_cpu: unsafe {
+                use crate::security::{service_class_of, ServiceClass};
+                let is_server = pcb.pid.0 <= 1 || service_class_of(pcb.pid) != ServiceClass::Unknown;
+                crate::scheduler::smp::placement::for_new_thread(is_server, tcb.current_cpu())
+            }
+            .0,
             ptid_ptr: set_ptid,
             ctid_ptr: set_ctid,
             clear_child_tid: clear_ctid,

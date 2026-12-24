@@ -315,24 +315,14 @@ pub unsafe fn shootdown_sync(flush_type: TlbFlushType, cpu_count: u32) {
         return;
     }
     if cpu_count <= 1 || !crate::arch::x86_64::smp::smp_boot_complete() {
-        match flush_type {
-            TlbFlushType::Single(addr) => flush_single(addr),
-            TlbFlushType::Range { start, end } => flush_range(start, end),
-            TlbFlushType::All => flush_all(),
-            TlbFlushType::Global => flush_all_including_global(),
-        }
+        flush_local(flush_type);
         return;
     }
     let n = (cpu_count as usize).min(MAX_CPUS);
     let current_cpu = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
 
     // TLB-01: sender purges its own TLB first.
-    match flush_type {
-        TlbFlushType::Single(addr) => flush_single(addr),
-        TlbFlushType::Range { start, end } => flush_range(start, end),
-        TlbFlushType::All => flush_all(),
-        TlbFlushType::Global => flush_all_including_global(),
-    }
+    flush_local(flush_type);
 
     let mut base_cpu = 0usize;
     while base_cpu < n {
@@ -340,28 +330,66 @@ pub unsafe fn shootdown_sync(flush_type: TlbFlushType, cpu_count: u32) {
         if current_cpu >= base_cpu && current_cpu < base_cpu + TLB_MASK_BITS {
             remote_mask &= !(1u64 << (current_cpu - base_cpu));
         }
-        if remote_mask != 0 {
-            let target_seq = TLB_QUEUE.request(flush_type, base_cpu, remote_mask);
-            wait_for_acks(base_cpu, remote_mask, target_seq);
-            TLB_QUEUE.finish();
-        }
+        ask_and_wait(flush_type, base_cpu, remote_mask);
         base_cpu += TLB_MASK_BITS;
     }
 }
 
-/// Same, for the user pages of the address space whose top table is `root`.
+/// Top table that each CPU has loaded. A CPU that loads another one forgets the user pages of the
+/// former: only the CPUs that still have it here can remember them.
 ///
-/// A process never leaves its processor (`scheduler/smp/placement.rs`): when its address space is
-/// the one in use here, no other processor ever had these translations.
+/// Changed only with the lock of the kernel (`kernel_lock.rs`), by the CPU itself.
+static ROOT_IN_USE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// To be called by the current CPU when it loads a top table.
+#[inline]
+pub fn note_root(cpu: usize, root: u64) {
+    if let Some(slot) = ROOT_IN_USE.get(cpu) {
+        slot.store(root & !0xFFF, Ordering::Release);
+    }
+}
+
+/// Invalidates user pages of the address space whose top table is `root`, on every CPU that runs one
+/// of its threads. On return, no CPU remembers them any more: their frames can be freed.
 ///
 /// # Safety
-/// Same as [`shootdown_sync`].
+/// The page tables are already as they have to be.
 pub unsafe fn shootdown_user(root: PhysAddr, flush_type: TlbFlushType) {
-    let is_alone = !crate::arch::x86_64::smp::kernel_lock::is_used()
-        || crate::memory::virt::page_table::read_cr3().as_u64() == root.as_u64();
-    let cpu_count = if is_alone { 1 } else { crate::arch::x86_64::smp::smp_cpu_count() };
-    // SAFETY: contract of this function.
-    unsafe { shootdown_sync(flush_type, cpu_count) };
+    let me = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
+    // Also when another process is the target: forgetting a page too much is harmless.
+    flush_local(flush_type);
+    if !crate::arch::x86_64::smp::kernel_lock::is_used() {
+        return;
+    }
+    let count = (crate::arch::x86_64::smp::smp_cpu_count() as usize).min(MAX_CPUS);
+    for base_cpu in (0..count).step_by(TLB_MASK_BITS) {
+        let window = base_cpu..(base_cpu + TLB_MASK_BITS).min(count);
+        let users = window.filter(|&cpu| cpu != me && ROOT_IN_USE[cpu].load(Ordering::Acquire) == root.as_u64());
+        // SAFETY: contract of this function.
+        unsafe { ask_and_wait(flush_type, base_cpu, users.fold(0, |mask, cpu| mask | 1 << (cpu - base_cpu))) };
+    }
+}
+
+/// Has the CPUs of `mask` flush, and waits until all have done it.
+unsafe fn ask_and_wait(flush_type: TlbFlushType, base_cpu: usize, mask: u64) {
+    if mask != 0 {
+        let target_seq = TLB_QUEUE.request(flush_type, base_cpu, mask);
+        wait_for_acks(base_cpu, mask, target_seq);
+        TLB_QUEUE.finish();
+    }
+}
+
+#[inline]
+fn flush_local(flush_type: TlbFlushType) {
+    // SAFETY: forgetting address translations is always allowed.
+    unsafe {
+        match flush_type {
+            TlbFlushType::Single(addr) => flush_single(addr),
+            TlbFlushType::Range { start, end } => flush_range(start, end),
+            TlbFlushType::All => flush_all(),
+            TlbFlushType::Global => flush_all_including_global(),
+        }
+    }
 }
 
 /// Does what [`shootdown_sync`] asks from this CPU, if it has not done it yet. For a CPU that waits

@@ -22,7 +22,6 @@ use crate::process::core::pid::{Tid, TID_ALLOCATOR};
 use crate::process::core::tcb::{ProcessThread, ThreadAddress};
 use crate::process::lifecycle::fork::{init_fork_child_kstack_frame, ForkChildRegs};
 use crate::scheduler::core::preempt::{PreemptGuard, MAX_CPUS};
-use crate::scheduler::core::runqueue::run_queue;
 use crate::scheduler::core::task::{CpuId, Priority, SchedPolicy};
 use alloc::boxed::Box;
 use core::ptr::NonNull;
@@ -166,8 +165,7 @@ fn validate_and_publish_thread(
         }
         unsafe {
             let tcb_ptr = NonNull::new_unchecked((*thread_ptr).tcb_ptr());
-            tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(target_cpu));
-            run_queue(CpuId(target_cpu)).enqueue(tcb_ptr);
+            crate::scheduler::core::switch::start_thread(CpuId(target_cpu), tcb_ptr);
         }
     }
 

@@ -1,13 +1,10 @@
 //! # scheduler/smp/placement.rs — Which processor runs a program
 //!
-//! All the threads of a process run on one processor, chosen when the process starts, until it ends.
-//! Two programs do run at the same time, but never two threads of the same one. So nothing of
-//! what a process owns alone (address space, open files, threads) is used by two processors at
-//! once, not even between two instructions of a program, where the lock of the kernel
-//! (`kernel_lock.rs`) does not protect anything.
+//! A thread runs on one processor, the least busy one when it starts, until it ends. The threads of a
+//! program are spread like the programs themselves.
 //!
 //! The servers stay on the first processor, with the devices and the threads of the kernel: they
-//! talk to each other all the time. Programs go to the least busy of the others.
+//! talk to each other all the time, and their threads were written to run in turns.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -23,11 +20,11 @@ pub const FIRST: CpuId = CpuId(0);
 /// The processor chosen last: among equals, the next one is taken.
 static LAST: AtomicU32 = AtomicU32::new(0);
 
-/// Chooses the processor of a new process, whose parent runs on `parent`.
+/// Chooses the processor of a new process or thread, started by a thread that runs on `parent`.
 ///
 /// # Safety
 /// The run queues are ready, and the caller has the lock of the kernel.
-pub unsafe fn for_new_process(is_server: bool, parent: CpuId) -> CpuId {
+pub unsafe fn for_new_thread(is_server: bool, parent: CpuId) -> CpuId {
     let count = nr_cpus() as u32;
     if is_server || count <= 1 {
         return FIRST;

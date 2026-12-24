@@ -23,7 +23,6 @@ use crate::process::core::pid::{Pid, Tid, PID_ALLOCATOR, TID_ALLOCATOR};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::core::tcb::ProcessThread;
 use crate::scheduler::core::preempt::{PreemptGuard, MAX_CPUS};
-use crate::scheduler::core::runqueue::run_queue;
 use crate::scheduler::core::task::ThreadControlBlock;
 use crate::scheduler::core::task::{CpuId, ThreadId};
 use crate::scheduler::sync::wait_queue::WaitQueue;
@@ -326,10 +325,6 @@ pub(crate) unsafe fn init_fork_child_kstack_frame(
 ) {
     let kstack_top = child_thread.kernel_stack.top_addr();
     let child_tcb = child_thread.tcb_mut();
-    let parent_vruntime = parent_sched.vruntime.load(Ordering::Acquire);
-    child_tcb
-        .vruntime
-        .store(parent_vruntime.saturating_add(6_000_000), Ordering::Release);
 
     #[cfg(target_arch = "x86_64")]
     extern "C" {
@@ -752,9 +747,11 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         // SAFETY: cpu verified, child_thread_ptr valid.
         unsafe {
             let tcb_ptr = core::ptr::NonNull::new_unchecked((*child_thread_ptr).tcb_ptr());
-            tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(ctx.target_cpu));
-            run_queue(CpuId(ctx.target_cpu)).enqueue(tcb_ptr);
-            crate::scheduler::core::switch::notify_cpu_reschedule(ctx.target_cpu as usize);
+            if parent_pcb.pid.0 <= 1 {
+                // A server, that stays with the others.
+                tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(ctx.target_cpu));
+            }
+            crate::scheduler::core::switch::start_thread(CpuId(ctx.target_cpu), tcb_ptr);
         }
     }
     // Child is runnable now, but parent must be able to complete fork() return

@@ -189,6 +189,7 @@ pub fn read_cr3() -> u64 {
 /// and that the return address remains mapped in the new table.
 #[inline(always)]
 pub unsafe fn write_cr3(cr3_val: u64) {
+    crate::memory::virt::address_space::note_root(smp::percpu::try_current_cpu_id().unwrap_or(0) as usize, cr3_val);
     // SAFETY: verification delegated to caller
     unsafe {
         core::arch::asm!("mov cr3, {val}", val = in(reg) cr3_val, options(nostack, nomem));

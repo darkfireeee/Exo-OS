@@ -190,6 +190,7 @@ pub(super) fn rollback_shm_into_process(
             user_as.unmap_page(v);
         }
     }
+    forget_pages(user_as, virt_base, n_pages);
     free_removed_vma(user_as, virt_base);
 }
 
@@ -201,8 +202,16 @@ pub(super) fn rollback_anon_pages(
     for i in 0..n_pages {
         let v = VirtAddr::new(virt_base.as_u64().saturating_add((i * PAGE_SIZE) as u64));
         if let Some(frame) = unsafe { user_as.unmap_page(v) } {
+            // Another thread of the program may already have used it.
+            forget_pages(user_as, v, 1);
             let _ = crate::memory::physical::allocator::buddy::free_pages(frame, 0);
         }
     }
     free_removed_vma(user_as, virt_base);
+}
+
+fn forget_pages(user_as: &UserAddressSpace, start: VirtAddr, n_pages: usize) {
+    let end = VirtAddr::new(start.as_u64().saturating_add((n_pages * PAGE_SIZE) as u64));
+    // SAFETY: the pages are no longer in the tables.
+    unsafe { crate::memory::virt::shootdown_user(user_as.pml4_phys(), crate::memory::virt::TlbFlushType::Range { start, end }) };
 }

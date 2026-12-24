@@ -244,12 +244,12 @@ fn terminate_other_threads_for_exec(pcb: &ProcessControlBlock, survivor: &Proces
         });
         crate::process::thread::join::wake_joiners();
 
-        for _ in 0..8192 {
-            if pcb.thread_count.load(Ordering::Acquire) <= 1 {
-                break;
-            }
-            unsafe {
-                crate::scheduler::core::switch::cooperative_reschedule();
+        // They must all be gone: the address space that they use, maybe on another processor, is
+        // about to go. A thread dies when it next enters the kernel, which its signal makes it do.
+        while pcb.thread_count.load(Ordering::Acquire) > 1 {
+            // SAFETY: a system call that holds no lock.
+            if !unsafe { crate::scheduler::core::switch::cooperative_reschedule() } {
+                crate::scheduler::timer::sleep_ns(50_000);
             }
         }
     }

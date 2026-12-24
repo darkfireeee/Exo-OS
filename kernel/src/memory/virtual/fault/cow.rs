@@ -7,14 +7,14 @@ use super::handler::FaultAllocator;
 use super::{FaultContext, FaultResult};
 use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
 use crate::memory::cow::tracker::COW_TRACKER;
-use crate::memory::virt::address_space::tlb::{shootdown_sync, TlbFlushType};
+use crate::memory::virt::address_space::tlb::{shootdown_user, TlbFlushType};
 use crate::memory::virt::page_table::PageTableEntry;
 use crate::memory::virt::vma::VmaDescriptor;
 
-/// The page belongs to the running process, which never leaves its processor: no other one has it.
+/// The threads of the program that run elsewhere must see the new page too.
 #[inline(always)]
 unsafe fn flush_cow_tlb(page_addr: VirtAddr) {
-    shootdown_sync(TlbFlushType::Single(page_addr), 1);
+    shootdown_user(crate::memory::virt::page_table::read_cr3(), TlbFlushType::Single(page_addr));
 }
 
 /// Handles a CoW fault (write to a read-only page with COW flag).

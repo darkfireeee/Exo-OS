@@ -125,6 +125,21 @@ pub fn current_thread_raw() -> *mut ThreadControlBlock {
     CURRENT_THREAD_PER_CPU[cpu_id].load(Ordering::Acquire) as *mut ThreadControlBlock
 }
 
+/// Gives a thread that has never run to `cpu`, on behalf of the current one.
+///
+/// # Safety
+/// `tcb` is alive, belongs to nobody else yet, and stays on `cpu`; no run queue is locked.
+pub unsafe fn start_thread(cpu: CpuId, tcb: core::ptr::NonNull<ThreadControlBlock>) {
+    // SAFETY: the current thread, if there is one, is alive.
+    let current = unsafe { current_thread_raw().as_ref() };
+    let parent = current.filter(|current| current.current_cpu() == cpu && !current.is_idle());
+    // SAFETY: caller's contract.
+    unsafe {
+        super::runqueue::run_queue(cpu).enqueue_new(tcb, parent);
+        notify_cpu_reschedule(cpu.0 as usize);
+    }
+}
+
 /// Marks `target_cpu`'s current thread for preemption and triggers a reschedule
 /// IPI when `target_cpu` is a remote CPU.
 ///
@@ -380,8 +395,16 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
     // `tcb.cr3_phys`, so demand-paging mapped into wrong table ->
     // #PF instruction-fetch loop. `tcb.cr3_phys` is the ground truth
     // (updated by execve); hardware must follow on each switch.
-    // new_cr3 == 0 => ASM does not reload (kernel threads without user space).
-    let new_cr3 = if next.cr3_phys != 0 { next.cr3_phys } else { 0 };
+    // A thread of the kernel has no table of its own: it takes the one of the kernel rather than keep
+    // the one of the former program, that another processor could free.
+    // new_cr3 == 0 => ASM does not reload (before the memory is ready).
+    let new_cr3 = match next.cr3_phys {
+        0 => crate::memory::virt::address_space::KERNEL_AS.pml4_phys().as_u64(),
+        own => own,
+    };
+    if new_cr3 != 0 {
+        crate::memory::virt::address_space::note_root(percpu::current_cpu_id() as usize, new_cr3);
+    }
 
     // Account for actual time spent in Running by `prev`.
     let now_tsc = tsc::read_tsc();
