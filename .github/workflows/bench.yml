@@ -1,0 +1,126 @@
+name: Benches
+
+# Boots the images in QEMU and Bochs: attacks, power cuts, ExoPhoenix, network, verified boot.
+# The same commands as `python3 scripts/verify_base.py`, spread over several machines.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benches-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOOLCHAIN: nightly-2026-03-19
+
+jobs:
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-common xorriso mtools llvm
+      - run: python3 scripts/verify_base.py --only images
+      # `tar` keeps the rights and the holes of the images, that the artifacts would lose.
+      - run: tar --sparse --zstd -cf images.tar.zst target/verify target/rootfs-pure-staging
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: images
+          path: images.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  bochs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/bochs
+          key: bochs-${{ hashFiles('tools/ci/build_bochs.sh') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash tools/ci/build_bochs.sh ~/bochs
+
+  wifi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: rust-src
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential python3-cryptography
+      - run: /usr/bin/python3 scripts/verify_base.py --only wifi
+
+  qemu:
+    needs: [images, bochs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: attacks, checks: "compliance,pure-hygiene,security-audit" }
+          - { name: load, checks: "load,stop-and-journal,usb-devices" }
+          - { name: boot, checks: "verified-boot,verified-boot-nvme,signed-iso" }
+          - { name: storage, checks: "storage,storage-nvme,storage-sata,storage-ide" }
+          - { name: network, checks: "network,shell" }
+          - { name: bochs, checks: "bochs" }
+          - { name: phoenix, checks: "phoenix-*" }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf sbsigntool grub-pc-bin grub-common xorriso mtools llvm openssl
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+      - run: tar --zstd -xf images.tar.zst
+      - if: matrix.name == 'bochs'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/bochs
+          key: bochs-${{ hashFiles('tools/ci/build_bochs.sh') }}
+          fail-on-cache-miss: true
+      # One bench at a time: each one uses the four processors of the machine.
+      - run: python3 scripts/verify_base.py --jobs 1 --only "${{ matrix.checks }}"
+        env:
+          BOCHS: ${{ matrix.name == 'bochs' && '/home/runner/bochs/bin/bochs' || '' }}
+      # The slow link needs a network card of its own, so root.
+      - if: matrix.name == 'network'
+        run: sudo -E env "PATH=$PATH" python3 scripts/verify_base.py --jobs 1 --only link
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.name }}
+          path: |
+            target/verify/REPORT.md
+            target/verify/*.log

@@ -26,11 +26,12 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "target/verify"
-PURE, COMPAT, FAULT = OUT / "pure.iso", OUT / "compat.iso", OUT / "fault.iso"
+PURE, COMPAT, FAULT, SIGNED = (OUT / f"{name}.iso" for name in ("pure", "compat", "fault", "signed"))
 PURE_KERNEL, PURE_DISK, PURE_ROOT = OUT / "pure-kernel", OUT / "pure-disk.img", OUT / "pure-root.img"
 COMPAT_DISK = OUT / "compat-disk.img"
 QEMU = "scripts/qemu"
@@ -111,6 +112,8 @@ def checks() -> list[Check]:
         return Check(name, "images", ["make", *make], copies=copies)
 
     images = [
+        # First: the images below must not keep its signatures.
+        image("image-signed", [], "iso-signed-test", "EXO_PROFILE=pure", f"SIGNED_ISO={SIGNED}"),
         image("image-pure", [(RELEASE_KERNEL, PURE_KERNEL), (REPO / "target/qemu/exofs-root.img", PURE_DISK),
                              (REPO / "target/iso/exofs-root.img", PURE_ROOT)],
               "iso-release", "rootfs-image", "EXO_PROFILE=pure", f"ISO_OUTPUT={PURE}"),
@@ -129,6 +132,7 @@ def checks() -> list[Check]:
         bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 4, "--disk", COMPAT_DISK, "--iso", COMPAT),
         bench("load", "run_load_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK),
         bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL),
+        bench("signed-iso", "run_signed_iso_check.py", "--iso", SIGNED, "--seed", OUT / "throwaway.seed"),
         bench("storage", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging", "--jobs", 2),
         *(bench(f"storage-{bus}", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging",
                 "--jobs", 2, "--bus", bus, "--cuts", 6 if bus != "ide" else 0) for bus in ("nvme", "sata", "ide")),
@@ -180,15 +184,19 @@ def run(check: Check) -> tuple[bool, str, float]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--only", default="", help="groups or names, separated by commas")
+    ap.add_argument("--only", default="", help="groups or names, separated by commas; `phoenix-*` takes them all")
     ap.add_argument("--jobs", type=int, default=2, help="QEMU benches at the same time")
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args()
     wanted = set(filter(None, args.only.split(",")))
     known = checks()
-    if unknown := wanted - {c.name for c in known} - {c.group for c in known}:
+
+    def takes(pattern: str, check: Check) -> bool:
+        return fnmatch(check.name, pattern) or check.group == pattern
+
+    if unknown := [pattern for pattern in wanted if not any(takes(pattern, c) for c in known)]:
         ap.error(f"unknown: {', '.join(sorted(unknown))} (see --list)")
-    todo = [c for c in known if not wanted or c.name in wanted or c.group in wanted]
+    todo = [c for c in known if not wanted or any(takes(pattern, c) for pattern in wanted)]
     if args.list:
         for check in todo:
             print(f"{check.group:7} {check.name}")
