@@ -32,9 +32,9 @@ pub fn sys_exofs_object_set_meta_abi(
 /// Checks the disk (`fs/exofs/recovery/check.rs`), and repairs it with `DISK_CHECK_REPAIR`: `root` only.
 /// Writes what it finds as lines of text. Returns their length, plus `DISK_CHECK_MORE` if it has to
 /// be called again.
-pub fn sys_exofs_disk_check(flags: u64, buffer: u64, length: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+pub fn sys_disk_check(flags: u64, buffer: u64, length: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     use crate::fs::exofs::recovery::check;
-    stat_inc(SYS_EXOFS_DISK_CHECK);
+    stat_inc(SYS_DISK_CHECK);
     if !fs_bridge::caller_has_root_creds(current_pid_u32()) {
         return EPERM;
     }

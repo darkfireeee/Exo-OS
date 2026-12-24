@@ -361,12 +361,12 @@ pub const SYS_EXOFS_OPEN_BY_PATH: u64 = 519;
 pub const SYS_EXOFS_READDIR: u64 = 520;
 pub const SYS_FRAMEBUFFER_INFO: u64 = 521;
 /// Checks the disk, and repairs it if asked, step after step (`522`).
-pub const SYS_EXOFS_DISK_CHECK: u64 = 522;
-/// `SYS_EXOFS_DISK_CHECK`: starts from the beginning. Without it, goes on.
+pub const SYS_DISK_CHECK: u64 = 522;
+/// `SYS_DISK_CHECK`: starts from the beginning. Without it, goes on.
 pub const DISK_CHECK_START: u64 = 1;
-/// `SYS_EXOFS_DISK_CHECK`, with `DISK_CHECK_START`: also repairs.
+/// `SYS_DISK_CHECK`, with `DISK_CHECK_START`: also repairs.
 pub const DISK_CHECK_REPAIR: u64 = 2;
-/// Added to the result of `SYS_EXOFS_DISK_CHECK` when there is more to do.
+/// Added to the result of `SYS_DISK_CHECK` when there is more to do.
 pub const DISK_CHECK_MORE: u64 = 1 << 32;
 
 /// Canonical ExoPhoenix 3-Strata forced switch / resurrection trigger (`523`).

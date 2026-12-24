@@ -1,4 +1,4 @@
-//! `exo disk check` and `exo disk repair` (`SYS_EXOFS_DISK_CHECK`).
+//! `exo disk check` and `exo disk repair` (`SYS_DISK_CHECK`).
 use exo_syscall_abi as syscall;
 
 use crate::util::{bytes_eq, first_token, write_all, write_i64};
@@ -15,7 +15,7 @@ pub(super) fn handle_exo_disk(args: &[u8]) {
     let mut text = [0u8; 4096];
     loop {
         // SAFETY: `text` is writable for its whole size.
-        let got = unsafe { syscall::syscall3(syscall::SYS_EXOFS_DISK_CHECK, flags, text.as_mut_ptr() as u64, text.len() as u64) };
+        let got = unsafe { syscall::syscall3(syscall::SYS_DISK_CHECK, flags, text.as_mut_ptr() as u64, text.len() as u64) };
         if got < 0 {
             write_all(b"exo disk: errno ");
             write_i64(got);
