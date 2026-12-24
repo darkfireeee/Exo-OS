@@ -37,7 +37,7 @@
 | `protection/` | `protection` | Hardware protections & user-copy helpers: `nx.rs`, `smep.rs`, `smap.rs`, `pku.rs`, `umip.rs` (`copy_from_user`, `copy_to_user`, `zero_user`, `nx_page_flags`) |
 | `integrity/` | `integrity` | `canary.rs`, `guard_pages.rs`, `sanitizer.rs` (KASAN-lite: `kasan_on_alloc`, `kasan_on_free`, `kasan_check_access`) |
 | `numa.rs` | `numa` | Single-file façade re-exporting `physical/numa/` (`NUMA_NODES`, `NumaPolicy`, `closest_node`, `numa_distance`) |
-| `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`), `oom_killer.rs`, `shrinker.rs` |
+| `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`), `shrinker.rs` |
 
 ---
 
@@ -96,7 +96,7 @@ pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u6
 4. **Phase 4 — DMA:** `dma::init()`.
 5. **Phase 5 — Protection:** `protection::init()` (NX / SMEP / SMAP / PKU).
 6. **Phase 6 — Integrity:** `integrity::init()` (canary / guard pages / KASAN-lite).
-7. **Phase 7 — Utils:** `utils::init()` (futex table, OOM killer, shrinkers).
+7. **Phase 7 — Utils:** `utils::init()` (futex table, shrinkers). When user memory runs out, `process/oom.rs` kills the program that holds the most; 1/64 of the memory (8 to 64 MiB) is kept for the kernel.
 8. **Phase 8 — NUMA:** `numa::init()`.
 
 ---

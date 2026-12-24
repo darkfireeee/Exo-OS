@@ -199,6 +199,15 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 - [x] **HW-09 · MAJOR · Exécuté — Le noyau ne trouvait sa racine que sur un disque VirtIO ou IDE.** Avec un disque NVMe ou SATA, les fichiers étaient perdus au redémarrage.
   *Corrigé :* accès NVMe et SATA dans `exofs_hal`, essayés avec coupures de courant, disque en panne, bascule ExoPhoenix et `exo-boot`. La signature de la racine reste à faire (SEC-05).
+- [x] **MEM-02 · CRITICAL · Exécuté — Un programme pouvait arrêter la machine en créant des processus.** Trois tables de taille fixe, communes à tous : 128 minuteries, 512 tâches prêtes, 4 096 grosses allocations du noyau. Une fois pleines, les services tournaient dans le vide, une tâche était perdue, ou le noyau s'arrêtait.
+  *Corrigé :* chaque file a la place de tous les fils possibles, et leur nombre est limité selon la mémoire (`max_threads`, `process/oom.rs`). Attaque VAR-25.
+- [x] **MEM-03 · MAJOR · Exécuté — Quand la mémoire manquait, le premier venu mourait**, pas celui qui avait tout pris.
+  *Corrigé :* le programme qui en tient le plus meurt, un service seulement s'il en tient huit fois plus. Le noyau garde 1/64 de la mémoire. Attaque VAR-23.
+- [x] **MEM-04 · MAJOR · Exécuté — La mémoire d'un programme mort restait prise** jusqu'à ce que son parent demande son code de sortie.
+  *Corrigé :* rendue dès la mort (`release_memory`). Attaque VAR-24.
+- [x] **MEM-05 · CRITICAL · Exécuté — `init` pouvait boucler sans fin, interruptions coupées**, s'il recevait un signal pendant un `vfork`. ExoPhoenix arrêtait alors la machine.
+  *Corrigé :* `wait_for_vfork_completion` attend vraiment.
+- [x] **MEM-06 · MAJOR · Lu — Chaque libération de mémoire du noyau parcourait une table de 4 096 cases.** *Corrigé avec MEM-02 :* une marque dans le descripteur de la page.
 - [x] **HW-13 · CRITICAL · Lu — ExoFS pouvait écrire sur le disque d'un autre système.** Un disque sans volume ExoFS était pris pour un disque neuf.
   *Corrigé :* seul un disque ExoFS est utilisé, ou un disque vide s'il n'y a rien d'autre (`exofs_hal/root_disk.rs`).
 - [x] **HW-14 · MAJOR · Lu — Sur un disque IDE, `sync` ne vidait pas le cache et ne signalait pas les erreurs.** Sans aucun disque IDE, le démarrage pouvait attendre près d'une minute.

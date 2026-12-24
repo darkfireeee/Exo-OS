@@ -39,7 +39,7 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
 | Réseau | Politique signée appliquée, TLS 1.3 client et serveur | `network` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
-| Sécurité | 26 paliers d'attaque, dont `mprotect`, quarantaine et droits IPC | `security-audit` |
+| Sécurité | 29 paliers d'attaque, dont `mprotect`, quarantaine et droits IPC | `security-audit` |
 | Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` | `verified-boot` |
 | POSIX | Bibliothèque standard Rust, musl, fichiers, Wayland | `compliance` |
 

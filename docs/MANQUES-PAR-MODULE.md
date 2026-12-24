@@ -80,7 +80,6 @@ Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC cour
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | Utiliser tous les cœurs | 🔌 | 1 | **Tous les programmes tournent sur le cœur 0** (`sched_cpus = 1`). L'équilibrage entre cœurs est écrit |
-| Agir quand la mémoire est pleine | ◐ | 1 | Le programme qui demande la page de trop est tué, même si un autre a tout pris. Le choix du plus gros (`oom_kill`) est écrit, mais appelé par personne |
 | Adresse du noyau aléatoire (KASLR) | 🔌 | 1 | `exo-boot` sait le faire, mais le noyau est lié à une adresse fixe |
 | Mémoire d'échange (swap) | 🔌 | 3 | Aucun disque ne s'y enregistre |
 
