@@ -469,6 +469,41 @@ pub fn find_virtio_blk_mmio_bar() -> Option<usize> {
     None
 }
 
+/// Turns the interrupt line of a card on or off.
+fn set_interrupt_line(bdf: PciBdf, on: bool) {
+    let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
+    let command = if on { command & !PCI_COMMAND_INTX_OFF } else { command | PCI_COMMAND_INTX_OFF };
+    pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command);
+}
+
+/// No card may interrupt before a driver asks for it. Several cards share one line: a card that
+/// nobody listens to, such as a disk that the kernel polls, would keep it asserted, and the driver
+/// of another card would be called without end.
+pub fn silence_all_cards() {
+    for bus in 0..=u8::MAX {
+        for dev in 0..32 {
+            let first = PciBdf { bus, dev, func: 0 };
+            if pci_cfg_read16(first, 0x00) == u16::MAX {
+                continue;
+            }
+            let count = if pci_cfg_read8(first, PCI_HEADER_TYPE_OFFSET) & 0x80 != 0 { 8 } else { 1 };
+            for bdf in (0..count).map(|func| PciBdf { bus, dev, func }) {
+                if pci_cfg_read16(bdf, 0x00) != u16::MAX {
+                    set_interrupt_line(bdf, false);
+                }
+            }
+        }
+    }
+}
+
+/// The driver `pid` listens to its card, or has stopped to.
+pub fn set_interrupt_line_for_pid(pid: u32, on: bool) {
+    // A driver without a PCI card, such as the one of the keyboard, has nothing to turn on.
+    if let Ok(bdf) = claimed_bdf(pid) {
+        set_interrupt_line(bdf, on);
+    }
+}
+
 pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
     for bus in 0u16..=255 {
         let bus = bus as u8;

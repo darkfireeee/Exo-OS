@@ -225,6 +225,7 @@ pub fn reserve_for_kernel(bdf: PciBdf, bars: &[super::PciBarInfo]) {
 }
 
 pub fn revoke_claims_for_pid(pid: u32) {
+    super::pci_cfg::set_interrupt_line_for_pid(pid, false);
     let _irq = irqs_off();
     let mut claims = DEVICE_CLAIMS.write();
     claims.retain(|c| c.owner_pid.0 != pid);

@@ -289,6 +289,7 @@ pub fn sys_irq_register(
 
     match crate::arch::x86_64::irq::sys_irq_register(vector, endpoint, source_kind, bdf) {
         Ok(reg_id) => {
+            crate::drivers::set_interrupt_line_for_pid(caller_pid, true);
             if vector.as_u8() == ps2_keyboard_vector() && caller_is_ps2_driver(caller_pid) {
                 crate::arch::x86_64::terminal::handoff_keyboard_to_ring1();
                 // Promote PS/2 hardware IRQ driver to interactive RT RoundRobin so

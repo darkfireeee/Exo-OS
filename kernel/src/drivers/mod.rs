@@ -31,7 +31,8 @@ pub use iommu::{
     domain_of_pid, ensure_domain_for_pid, iommu_init, pid_of_domain, release_domain_for_pid,
 };
 pub use pci_cfg::{
-    is_pci_network_bdf, reserve_for_kernel, set_kernel_device_active, PciBarInfo, PciDeviceInfo,
+    is_pci_network_bdf, reserve_for_kernel, set_interrupt_line_for_pid, set_kernel_device_active,
+    silence_all_cards, PciBarInfo, PciDeviceInfo,
 };
 pub use pci_topology::PciError as TopoError;
 
