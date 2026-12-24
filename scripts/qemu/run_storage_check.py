@@ -28,7 +28,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from guest import BUSES, REPO, GuestError, Machine
+from guest import BUSES, REPO, GuestError, Machine, host_tool
 
 ENOTDIR = "errno -20"
 LARGE = 45 * 1024 * 1024 + 777  # beyond one kernel allocation (16 MiB)
@@ -66,7 +66,7 @@ def make_disk(rootfs: Path, image: Path, files: dict[str, bytes], size: int) -> 
         shutil.copytree(rootfs, root, symlinks=True)
         for name, data in files.items():
             (root / "home" / name).write_bytes(data)
-        subprocess.run([REPO / "target/debug/exofs-mkroot", "--image", image, "--size", str(size), "--root", root],
+        subprocess.run([host_tool("exofs-mkroot"), "--image", image, "--size", str(size), "--root", root],
                        check=True, stdout=subprocess.DEVNULL)
 
 
@@ -103,6 +103,24 @@ def large_files(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     if same < 2:
         bad.append(f"{same} identical copies on the disk instead of 2")
     disk.unlink()
+    return bad
+
+
+def in_its_cage(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """The controller only reaches the buffers of the kernel, also when the IOMMU has no simple way to let
+    everything through: some processors do not, and their devices were all free."""
+    disk, data, bad = work / "cage.img", os.urandom(3 << 20), []
+    for iommu in ("", "pt=off"):
+        make_disk(rootfs, disk, {"data": data}, 64 << 20)
+        with Machine(iso, disk, bus=bus, iommu=iommu) as vm:
+            vm.boot().run("cd /home")
+            if (seen := wc(vm, "data")) != counts(data):
+                bad.append(f"{iommu}: {seen}")
+            # The controller of SATA is part of the machine, and that of NVMe was put at 0x10.
+            where = {"nvme": b"00:10.0", "sata": b"00:1f.2"}[bus]
+            log = vm.log()
+            if b"tes=1" not in log or b"IOMMU: " + where + b" only reaches the memory of its driver" not in log:
+                bad.append(f"{iommu}: the controller is free")
     return bad
 
 
@@ -380,7 +398,8 @@ def main() -> int:
         checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp), args.bus))]
         if args.bus in ("nvme", "sata"):
             checks += [(name, lambda check=check: check(args.iso, args.rootfs, Path(tmp), args.bus))
-                       for name, check in (("other disks are found and left as they are", other_disks),
+                       for name, check in (("the controller only reaches its own memory", in_its_cage),
+                                           ("other disks are found and left as they are", other_disks),
                                            ("a broken disk is reported", broken_disk))]
         checks.append(("a full disk is reported at once, and loses nothing",
                        lambda: full_disk(args.iso, args.rootfs, Path(tmp), args.bus)))

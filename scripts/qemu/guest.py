@@ -32,6 +32,14 @@ class GuestError(RuntimeError):
     pass
 
 
+def host_tool(package: str) -> Path:
+    """A program of this repository for the host. The images may have been built on another machine."""
+    path = REPO / "target/debug" / package
+    if not path.exists():
+        subprocess.run(["cargo", "build", "--locked", "-p", package], cwd=REPO, check=True, capture_output=True)
+    return path
+
+
 BUSES = {
     "virtio": f"virtio-blk-pci,drive=exofs0,{BLOCK}",
     "nvme": "nvme,drive=exofs0,serial=exo,addr=0x10",
@@ -49,11 +57,12 @@ class Machine:
     `bus`: how the disk is plugged in (see `BUSES`).
     `ps2`: False for a recent PC, without the old keyboard controller: plug a USB one with `extra`.
     `fault`: every request of this kind fails, `write`, `read` or `flush`.
+    `iommu`: more options of the IOMMU. `pt=off`: it has no way to let a device through.
     """
 
     def __init__(self, iso: Path, disk: Path, *, smp: int = 2, mem: str = "2G",
                  extra: tuple[str, ...] = (), write_log: Path | None = None, bus: str = "virtio",
-                 fault: str | None = None, ps2: bool = True) -> None:
+                 fault: str | None = None, ps2: bool = True, iommu: str = "") -> None:
         self.work = Path(tempfile.mkdtemp(prefix="exo-guest-"))
         self.e9, qmp = self.work / "e9.log", self.work / "qmp.sock"
         if write_log:
@@ -69,7 +78,7 @@ class Machine:
         else:
             drive = ["-drive", f"if=none,file={disk},format=raw,id=exofs0,cache=writeback"]
         # An IDE disk belongs to an older machine, without IOMMU.
-        machine = ["pc"] if bus == "ide" else ["q35" if ps2 else "q35,i8042=off", "-device", "intel-iommu,intremap=off,caching-mode=on"]
+        machine = ["pc"] if bus == "ide" else ["q35" if ps2 else "q35,i8042=off", "-device", f"intel-iommu,intremap=off,caching-mode=on{iommu and ',' + iommu}"]
         cmd = [
             "qemu-system-x86_64", "-machine", *machine,
             "-smp", str(smp), "-m", mem, "-boot", "d", "-vga", "std", "-serial", "null",
@@ -128,13 +137,17 @@ class Machine:
             time.sleep(0.09)
 
     def _type_and_see(self, letters: str) -> bool:
-        start, deadline = len(self.log()), time.time() + 8
-        self.type(letters)
-        while time.time() < deadline:
-            # A server may write something at the same moment.
-            if letters.replace(" ", "").encode() in re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]):
-                return True
-            time.sleep(0.02)
+        with self.e9.open("rb") as console:
+            # A place in the bytes: in the text, it moves when the end of a colour code arrives.
+            console.seek(0, 2)
+            seen, deadline = b"", time.time() + 8
+            self.type(letters)
+            while time.time() < deadline:
+                seen += console.read()
+                # A server may write something at the same moment.
+                if letters.replace(" ", "").encode() in re.sub(rb"[^\x21-\x7e]", b"", ANSI.sub(b"", seen)):
+                    return True
+                time.sleep(0.02)
         return False
 
     def start(self, text: str) -> int:

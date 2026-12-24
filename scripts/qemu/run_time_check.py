@@ -134,11 +134,20 @@ def chronyd(own: Path, name: str, later: int) -> subprocess.Popen:
     state.mkdir(exist_ok=True)
     config.write_text(f"local stratum 2\nallow all\nport {ntp}\nntsport {keys}\nbindaddress {REAL}\ncmdport 0\nbindcmdaddress /\n"
                       f"ntsserverkey {own / name}.key\nntsservercert {own / name}.pem\nntsdumpdir {state}\npidfile {state}/pid\n")
-    command = ["chronyd", "-x", "-d", "-U", "-u", "root", "-f", str(config)]
+    # AppArmor holds the installed one to the settings of the host.
+    program = own / "chronyd"
+    if not program.exists():
+        shutil.copy2(shutil.which("chronyd", path=f"{os.environ['PATH']}:/usr/sbin"), program)
+    command = [str(program), "-x", "-d", "-U", "-u", "root", "-f", str(config)]
     if later:
         command = ["faketime", "-f", f"+{later}s", *command]
     # `faketime` starts another process: a group, to end both.
-    return subprocess.Popen(command, stdout=(own / f"{name}.log").open("w"), stderr=subprocess.STDOUT, start_new_session=True)
+    journal = own / f"{name}.log"
+    server = subprocess.Popen(command, stdout=journal.open("w"), stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(1)
+    if server.poll() is not None:
+        raise SystemExit(f"chronyd does not start: {journal.read_text()[-600:]}")
+    return server
 
 
 def stop(server: subprocess.Popen) -> None:
