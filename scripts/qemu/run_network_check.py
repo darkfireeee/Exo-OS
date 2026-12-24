@@ -15,6 +15,7 @@ Usage (after `make iso-release`; needs qemu-system-x86 and openssl):
 from __future__ import annotations
 
 import argparse
+import fcntl
 import re
 import shutil
 import socket
@@ -80,19 +81,25 @@ def certificate(work: Path, name: str, ca: str | None, host: str) -> None:
        "-CAcreateserial", "-days", "30", "-sha256", "-extfile", ext, "-out", pem)
 
 
-def build(work: Path) -> Path:
-    tree = work / "tree"
-    copy_tree(tree)
-    if not (tree / ".secrets/net_pacts.seed").exists():
-        sh("make", "keygen-tls-roots", "keygen-net-pacts", cwd=tree)
-    certificate(work, "ca", None, "Exo-OS test authority")
-    certificate(work, "other-ca", None, "Unknown authority")
-    certificate(work, "api", "ca", "api.exo.test")
-    certificate(work, "unknown", "other-ca", "unknown.exo.test")
-    (work / "pacts.conf").write_text(POLICY)
-    sh("make", "rootfs-image", "EXO_PROFILE=pure", f"EXO_TLS_ROOTS={work / 'ca.pem'}",
-       f"EXO_NET_PACTS={work / 'pacts.conf'}", cwd=tree)
-    return tree / "target/qemu/exofs-root.img"
+def build(work: Path, own: Path) -> Path:
+    """Compiles in `work`, shared by the benches. The certificates and the image are for one bench: they
+    go to `own`, so that another bench cannot change them while this one runs."""
+    own.mkdir(parents=True, exist_ok=True)
+    with (work / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tree = work / "tree"
+        copy_tree(tree)
+        if not (tree / ".secrets/net_pacts.seed").exists():
+            sh("make", "keygen-tls-roots", "keygen-net-pacts", cwd=tree)
+        certificate(own, "ca", None, "Exo-OS test authority")
+        certificate(own, "other-ca", None, "Unknown authority")
+        certificate(own, "api", "ca", "api.exo.test")
+        certificate(own, "unknown", "other-ca", "unknown.exo.test")
+        (own / "pacts.conf").write_text(POLICY)
+        sh("make", "rootfs-image", "EXO_PROFILE=pure", f"EXO_TLS_ROOTS={own / 'ca.pem'}",
+           f"EXO_NET_PACTS={own / 'pacts.conf'}", cwd=tree)
+        shutil.copyfile(tree / "target/qemu/exofs-root.img", own / "root.img")
+    return own / "root.img"
 
 
 class Host:
@@ -214,10 +221,11 @@ def main() -> int:
     args = ap.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    root, disk = build(work), work / "disk.img"
+    own = work / "network"
+    root, disk = build(work, own), own / "disk.img"
     shutil.copyfile(root, disk)
 
-    host = Host(work)
+    host = Host(own)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         forwarded = probe.getsockname()[1]
@@ -253,7 +261,7 @@ def main() -> int:
                   f"{out} reached={host.reached}")
             start = vm.start(f"tlsserve 8443 {HOST} {CA_PORT} 1")
             listening = vm.wait(b"listening on port", 40, start)
-            page = ask_guest(work, forwarded) if listening else vm.log()[start:].decode("utf-8", "replace")
+            page = ask_guest(own, forwarded) if listening else vm.log()[start:].decode("utf-8", "replace")
             check("TLS server: key in crypto_server, page served",
                   page.startswith("TLSv1.3") and "hello from Exo-OS" in page, page)
             for _ in range(2):

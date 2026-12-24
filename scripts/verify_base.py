@@ -117,7 +117,7 @@ def checks() -> list[Check]:
     qemu = [
         bench("compliance", "run_compliance_matrix.py", COMPAT_DISK, COMPAT),
         bench("pure-hygiene", "run_security_audit.py", "--s0-only", "--pure-kernel", PURE_KERNEL),
-        bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 2, "--disk", COMPAT_DISK, "--iso", COMPAT),
+        bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 4, "--disk", COMPAT_DISK, "--iso", COMPAT),
         bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL),
         bench("storage", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging", "--jobs", 2),
         *(bench(f"storage-{bus}", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging",
@@ -128,7 +128,7 @@ def checks() -> list[Check]:
         *([bench("link", "run_link_check.py", "--iso", PURE)] if can_make_a_link() else []),
         bench("shell", "run_shell_check.py", "--iso", PURE),
         bench("stop-and-journal", "run_journal_check.py", "--iso", PURE, "--root", PURE_ROOT),
-        bench("usb", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
+        bench("usb-devices", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
         *([bench("bochs", "run_bochs_check.py", "--iso", PURE, "--rootfs", PURE_ROOT)] if os.environ.get("BOCHS") else []),
         *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)
           for suite in ("faults", "smp-cold", "gi05")),

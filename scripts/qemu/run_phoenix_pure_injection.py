@@ -407,7 +407,12 @@ def check_user_pointers(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) 
         gdb.hbreak(back, True)
         gdb.cont()
         try:
-            gdb.wait_stop(15)
+            # Every system call returns there, on any processor: wait for this one.
+            while True:
+                stopped = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(15)).group(1)
+                if stopped == tid and gdb.regs(stopped)["rsp"] == regs["rsp"] + 8:
+                    break
+                step_over(gdb, stopped, back)
         except TimeoutError:
             say(f"{name} at {out:#x}: the call never returned")
             gdb.stop()

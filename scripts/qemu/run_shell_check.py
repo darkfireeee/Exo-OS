@@ -126,8 +126,13 @@ def main() -> int:
                 out = vm.run("sleep 3 &")
                 check("a background task", re.search(r"\[1\] \d+", out) is not None, out)
                 check("the shell goes on meanwhile", "sleep 3" in (out := vm.run("jobs")), out)
-                time.sleep(4)
-                check("its end is told", "done: sleep 3" in (out := vm.run("true")), out)
+                mark = len(vm.log())
+                for _ in range(20):  # told before the next prompt
+                    vm.run("true")
+                    if b"done: sleep 3" in vm.log()[mark:]:
+                        break
+                    time.sleep(1)
+                check("its end is told", b"done: sleep 3" in vm.log()[mark:], vm.log()[mark:].decode("utf-8", "replace"))
                 mark = vm.start("while true; do true; done")
                 time.sleep(1.5)
                 vm._qmp("send-key", {"keys": [{"type": "qcode", "data": "ctrl"}, {"type": "qcode", "data": "c"}]})

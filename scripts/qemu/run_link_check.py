@@ -105,7 +105,8 @@ def main() -> int:
     network.POLICY += f"pact 5 class:exosh pinned {link.HOST} ports={SOURCE},{SINK}\n"
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    root, disk = network.build(work), work / "link.img"
+    root = network.build(work, work / "link")
+    disk = root.with_name("disk.img")
     failed = 0
 
     def check(name: str, ok: bool, detail: str) -> None:
