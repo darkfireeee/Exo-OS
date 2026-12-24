@@ -7,14 +7,14 @@
 // Architecture:
 //   • RT queue:     100-bit bitmap (levels 0–99), O(1) via bit-scan
 //   • Normal queue: CFS min-heap (red-black tree simulated by in-place sorted
-//                   array to avoid heap alloc) — 512 threads max per-CPU
+//                   array)
 //   • Idle queue:   single thread (the per-CPU idle_thread)
 //
 // RULES:
-//   • NO-ALLOC: all storage is static (arrays) + indices into a
-//     global TCB pool
+//   • NO-ALLOC after boot: every queue has room for all the threads the system
+//     may have (`max_threads`), so that adding a thread never fails: a thread
+//     that does not fit would be lost for ever
 //   • Run queue is protected by an IRQ-safe spinlock (IrqGuard)
-//   • MAX_TASKS_PER_CPU = 512 -> sufficient for any realistic workload
 //   • Instrumentation: atomic counters for pick_next latency tracking
 //
 // LOCK ORDERING (regle_bonus.md): Memory locks -> Scheduler locks
@@ -22,6 +22,7 @@
 
 use super::preempt::{IrqGuard, MAX_CPUS};
 use super::task::{CpuId, SchedPolicy, TaskState, ThreadControlBlock};
+use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
@@ -31,8 +32,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maximum number of threads per CFS queue per-CPU.
-pub const MAX_TASKS_PER_CPU: usize = 512;
+/// Number of threads that the system may have, from the size of the memory: one for 128 KiB.
+/// The creation of threads stops there, and each queue has that much room.
+pub fn max_threads() -> usize {
+    (crate::memory::physical::stats::total_pages() / 32).clamp(1024, 16384)
+}
+
 /// Number of RT levels (priorities 0–99).
 pub const RT_LEVELS: usize = 100;
 /// RT Round-Robin timeslice (ms).
@@ -95,7 +100,6 @@ struct RtEntry {
     prev: u16, // previous index
 }
 
-const RT_QUEUE_CAPACITY: usize = 256;
 const RT_QUEUE_NONE: u16 = 0xFFFF;
 
 /// Complete RT queue: 100 heads + entry pool.
@@ -103,7 +107,7 @@ struct RtRunQueue {
     /// Head of each level (index in `entries`, RT_QUEUE_NONE if empty).
     heads: [u16; RT_LEVELS],
     /// Doubly-linked entry pool.
-    entries: [RtEntry; RT_QUEUE_CAPACITY],
+    entries: Vec<RtEntry>,
     /// Next free slot in entries.
     free_head: u16,
     /// Bitmap of non-empty levels.
@@ -113,18 +117,12 @@ struct RtRunQueue {
 }
 
 impl RtRunQueue {
-    fn new() -> Self {
-        const ENTRY: RtEntry = RtEntry {
-            tcb: None,
-            next: RT_QUEUE_NONE,
-            prev: RT_QUEUE_NONE,
-        };
-        let mut entries = [ENTRY; RT_QUEUE_CAPACITY];
-        // Initialize free list: 0 -> 1 -> 2 -> ... -> CAPACITY-1 -> NONE
-        for i in 0..(RT_QUEUE_CAPACITY - 1) {
-            entries[i].next = (i + 1) as u16;
-        }
-        entries[RT_QUEUE_CAPACITY - 1].next = RT_QUEUE_NONE;
+    fn new(capacity: usize) -> Self {
+        // Free list: 0 -> 1 -> 2 -> ... -> capacity-1 -> NONE
+        let mut entries: Vec<RtEntry> = (1..=capacity)
+            .map(|next| RtEntry { tcb: None, next: next as u16, prev: RT_QUEUE_NONE })
+            .collect();
+        entries[capacity - 1].next = RT_QUEUE_NONE;
         Self {
             heads: [RT_QUEUE_NONE; RT_LEVELS],
             entries,
@@ -217,17 +215,14 @@ impl RtRunQueue {
 // ─────────────────────────────────────────────────────────────────────────────
 // CFS Run Queue — array sorted by vruntime (O(n) insertion, O(1) pick)
 //
-// To avoid heap allocation, a static array of TCB pointers sorted by
-// ascending vruntime is used (index 0 = smallest vruntime).
+// An array of TCB pointers sorted by ascending vruntime (index 0 = smallest).
 // O(n) insertion is acceptable because pick_next_task is O(1) (priority).
-// - MAX_TASKS_PER_CPU = 512 (realistic per-CPU limit on Exo-OS)
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct CfsRunQueue {
     /// Array of TCB pointers sorted by ascending vruntime.
-    tasks: [Option<NonNull<ThreadControlBlock>>; MAX_TASKS_PER_CPU],
-    /// Number of ready CFS threads.
-    count: usize,
+    /// Never grows past the capacity it got at boot.
+    tasks: Vec<NonNull<ThreadControlBlock>>,
     /// Weight sum for timeslice calculation.
     weight_sum: u64,
     /// Current minimum vruntime (CFS base value).
@@ -235,10 +230,9 @@ struct CfsRunQueue {
 }
 
 impl CfsRunQueue {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
-            tasks: [None; MAX_TASKS_PER_CPU],
-            count: 0,
+            tasks: Vec::with_capacity(capacity),
             weight_sum: 0,
             min_vruntime: AtomicU64::new(0),
         }
@@ -247,9 +241,7 @@ impl CfsRunQueue {
     /// Enqueues a CFS thread maintaining vruntime sorting.
     /// O(log n) bisection insertion + O(n) shift in worst case.
     fn enqueue(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
-        if self.count >= MAX_TASKS_PER_CPU {
-            // Queue full: thread will be retried on next tick.
-            // Practically impossible with 512 per-CPU slots.
+        if self.tasks.len() == self.tasks.capacity() {
             return false;
         }
 
@@ -264,48 +256,21 @@ impl CfsRunQueue {
         );
         let vr = tcb_ref.vruntime.load(Ordering::Acquire);
 
-        // Bisection to find insertion position.
-        let pos = {
-            let mut lo = 0usize;
-            let mut hi = self.count;
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                // SAFETY: tasks[mid] is Some because mid < self.count.
-                let mv = unsafe {
-                    self.tasks[mid]
-                        .unwrap_unchecked()
-                        .as_ref()
-                        .vruntime
-                        .load(Ordering::Acquire)
-                };
-                if mv <= vr {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            lo
-        };
-
-        // Shift elements after `pos` to the right.
-        if pos < self.count {
-            self.tasks.copy_within(pos..self.count, pos + 1);
-        }
-        self.tasks[pos] = Some(tcb);
-        self.count += 1;
+        let pos = self.tasks.partition_point(|task| {
+            // SAFETY: a queued thread is alive.
+            unsafe { task.as_ref() }.vruntime.load(Ordering::Acquire) <= vr
+        });
+        self.tasks.insert(pos, tcb);
         self.weight_sum = self.weight_sum.saturating_add(weight as u64);
         true
     }
 
     /// Dequeues thread with smallest vruntime (head of sorted array).
     fn dequeue_min(&mut self) -> Option<NonNull<ThreadControlBlock>> {
-        if self.count == 0 {
+        if self.tasks.is_empty() {
             return None;
         }
-        let tcb = self.tasks[0].take()?;
-        self.tasks.copy_within(1..self.count, 0);
-        self.tasks[self.count - 1] = None;
-        self.count -= 1;
+        let tcb = self.tasks.remove(0);
 
         // SAFETY: tcb is a valid NonNull — same invariant as enqueue().
         let weight = unsafe { tcb.as_ref() }.priority.cfs_weight() as u64;
@@ -314,15 +279,9 @@ impl CfsRunQueue {
 
         // Update min_vruntime monotonically so newly normalized or woken threads
         // never drag the CFS virtual clock backward.
-        if self.count > 0 {
-            // SAFETY: tasks[0] is Some because self.count > 0.
-            let new_min = unsafe {
-                self.tasks[0]
-                    .unwrap_unchecked()
-                    .as_ref()
-                    .vruntime
-                    .load(Ordering::Relaxed)
-            };
+        if let Some(first) = self.tasks.first() {
+            // SAFETY: a queued thread is alive.
+            let new_min = unsafe { first.as_ref() }.vruntime.load(Ordering::Relaxed);
             self.min_vruntime.fetch_max(new_min, Ordering::Release);
         }
 
@@ -331,24 +290,20 @@ impl CfsRunQueue {
 
     /// Removes a specific thread (wakeup / migration).
     fn remove(&mut self, target: NonNull<ThreadControlBlock>) -> bool {
-        for i in 0..self.count {
-            if self.tasks[i] == Some(target) {
-                // SAFETY: target is a valid NonNull — same invariant as enqueue().
-                let weight = unsafe { target.as_ref() }.priority.cfs_weight() as u64;
-                self.tasks.copy_within(i + 1..self.count, i);
-                self.tasks[self.count - 1] = None;
-                self.count -= 1;
-                self.weight_sum = self.weight_sum.saturating_sub(weight);
-                return true;
-            }
-        }
-        false
+        let Some(i) = self.tasks.iter().position(|&task| task == target) else {
+            return false;
+        };
+        self.tasks.remove(i);
+        // SAFETY: target is a valid NonNull — same invariant as enqueue().
+        let weight = unsafe { target.as_ref() }.priority.cfs_weight() as u64;
+        self.weight_sum = self.weight_sum.saturating_sub(weight);
+        true
     }
 
     /// Calculates timeslice allocated to a given thread (CFS targeting).
     fn timeslice_ns(&self, weight: u32) -> u64 {
-        if self.count == 0 || self.weight_sum == 0 {
-            return CFS_TARGET_LATENCY_MS * 1_000_000 / (self.count.max(1) as u64);
+        if self.tasks.is_empty() || self.weight_sum == 0 {
+            return CFS_TARGET_LATENCY_MS * 1_000_000 / (self.tasks.len().max(1) as u64);
         }
         let target_ns = CFS_TARGET_LATENCY_MS * 1_000_000;
         let slice = target_ns * weight as u64 / self.weight_sum;
@@ -438,8 +393,8 @@ impl PerCpuRunQueue {
         Self {
             stats: RunQueueStats::new(),
             cpu,
-            rt: RtRunQueue::new(),
-            cfs: CfsRunQueue::new(),
+            rt: RtRunQueue::new(max_threads()),
+            cfs: CfsRunQueue::new(max_threads()),
             idle_thread: None,
             current: None,
             clock_task_ns: 0,
@@ -523,7 +478,7 @@ impl PerCpuRunQueue {
         let policy = unsafe { tcb.as_ref() }.policy;
         let removed = match policy {
             SchedPolicy::Fifo | SchedPolicy::RoundRobin => {
-                // Search in RT slots — O(RT_QUEUE_CAPACITY)
+                // Search in the list of its level.
                 // SAFETY: same invariant as for policy.
                 let prio = (unsafe { tcb.as_ref() }.priority.0 as usize).min(RT_LEVELS - 1);
                 let head = self.rt.heads[prio];
@@ -597,7 +552,7 @@ impl PerCpuRunQueue {
         }
 
         // 3. CFS queue (normal / batch).
-        if self.cfs.count > 0 {
+        if !self.cfs.tasks.is_empty() {
             self.stats.picks_cfs.fetch_add(1, Ordering::Relaxed);
             let tcb = self.cfs.dequeue_min()?;
             self.dec_nr_running();
@@ -643,15 +598,8 @@ impl PerCpuRunQueue {
 
     /// Sum of CFS weights of all threads in CFS queue (for timeslice).
     pub fn total_cfs_weight(&self) -> u64 {
-        let mut total = 0u64;
-        for i in 0..self.cfs.count {
-            if let Some(tcb) = self.cfs.tasks[i] {
-                // SAFETY: tasks[i] is Some and valid (CfsRunQueue invariant).
-                let w = unsafe { tcb.as_ref() }.priority.cfs_weight() as u64;
-                total = total.saturating_add(w);
-            }
-        }
-        total
+        // SAFETY: a queued thread is alive.
+        self.cfs.tasks.iter().map(|t| u64::from(unsafe { t.as_ref() }.priority.cfs_weight())).sum()
     }
 
     /// Highest RT priority currently in RT queue (0 = none).
@@ -666,11 +614,7 @@ impl PerCpuRunQueue {
     /// Peeks (without dequeuing) 2nd CFS thread sorted by vruntime.
     /// Used by ai_guided::maybe_prefer() for lightweight comparison.
     pub fn cfs_peek_second(&self) -> Option<NonNull<ThreadControlBlock>> {
-        if self.cfs.count >= 2 {
-            self.cfs.tasks[1]
-        } else {
-            None
-        }
+        self.cfs.tasks.get(1).copied()
     }
 
     /// Dequeues a CFS thread migratable to CPU `dst_cpu`.
@@ -682,39 +626,18 @@ impl PerCpuRunQueue {
     ) -> Option<NonNull<ThreadControlBlock>> {
         // Search from the end of CFS array (descending order of vruntime),
         // skipping `self.current` so a switching thread is never pulled mid-switch.
-        let mut found_idx = None;
-        for i in (0..self.cfs.count).rev() {
-            if let Some(tcb) = self.cfs.tasks[i] {
-                if self.current == Some(tcb) {
-                    continue;
-                }
-                // SAFETY: tasks[i] is Some and valid (CfsRunQueue invariant).
-                if unsafe { tcb.as_ref() }.allowed_on(dst_cpu) {
-                    found_idx = Some(i);
-                    break;
-                }
-            }
-        }
-        let idx = found_idx?;
-        let tcb = self.cfs.tasks[idx];
-        // Remove slot by shifting.
-        let mut j = idx;
-        while j + 1 < self.cfs.count {
-            self.cfs.tasks[j] = self.cfs.tasks[j + 1];
-            j += 1;
-        }
-        self.cfs.tasks[self.cfs.count - 1] = None;
-        self.cfs.count -= 1;
-        // BUG-FIX C: update weight_sum. Without this fix, CFS timeslice
-        // calculation became increasingly erroneous after each migration.
-        if let Some(t) = tcb {
-            // SAFETY: t is a valid NonNull taken from tasks[idx].
-            let weight = unsafe { t.as_ref() }.priority.cfs_weight() as u64;
-            self.cfs.weight_sum = self.cfs.weight_sum.saturating_sub(weight);
-            unsafe { t.as_ref() }.clear_queued();
-        }
+        let idx = self.cfs.tasks.iter().rposition(|&task| {
+            // SAFETY: a queued thread is alive.
+            self.current != Some(task) && unsafe { task.as_ref() }.allowed_on(dst_cpu)
+        })?;
+        let tcb = self.cfs.tasks.remove(idx);
+        // SAFETY: as above.
+        let task = unsafe { tcb.as_ref() };
+        let weight = u64::from(task.priority.cfs_weight());
+        self.cfs.weight_sum = self.cfs.weight_sum.saturating_sub(weight);
+        task.clear_queued();
         self.dec_nr_running();
-        tcb
+        Some(tcb)
     }
 
     /// Returns highest ready RT priority (O(1) via bitmap).
@@ -907,4 +830,47 @@ pub fn init_percpu(nr_cpus: usize) {
     }
     RUNQUEUE_NR_CPUS.store(configured_cpus as u32, Ordering::Release);
     RUNQUEUE_INITIALIZED.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::task::test_thread;
+    use super::*;
+    use alloc::boxed::Box;
+
+    /// Every thread that may exist finds its place, whatever its policy, and comes out once.
+    #[test]
+    fn no_thread_is_lost_when_all_of_them_are_ready() {
+        for policy in [SchedPolicy::Normal, SchedPolicy::RoundRobin] {
+            let mut queue = PerCpuRunQueue::new(CpuId(0));
+            let threads: Vec<_> = (0..max_threads())
+                .map(|i| {
+                    let mut thread = Box::new(test_thread());
+                    thread.policy = policy;
+                    if policy == SchedPolicy::RoundRobin {
+                        thread.priority = super::super::task::Priority(i as u8 % 100);
+                    }
+                    thread.vruntime.store((i as u64 * 7919) % 1000, Ordering::Relaxed);
+                    thread.set_state(TaskState::Runnable);
+                    NonNull::from(Box::leak(thread))
+                })
+                .collect();
+            for &thread in &threads {
+                assert!(queue.enqueue(thread));
+                assert!(!queue.enqueue(thread), "queued twice");
+            }
+            assert_eq!(queue.nr_running_usize(), threads.len());
+            assert!(queue.remove(threads[500]) && !queue.remove(threads[500]));
+            // SAFETY: leaked above.
+            let queued = |t: &NonNull<ThreadControlBlock>| unsafe { t.as_ref() }.is_queued();
+            for _ in 1..threads.len() {
+                assert!(!queued(&match policy {
+                    SchedPolicy::Normal => queue.cfs.dequeue_min().unwrap(),
+                    _ => queue.dequeue_highest_rt().unwrap(),
+                }));
+            }
+            assert!(queue.cfs.tasks.is_empty() && queue.rt.count == 0 && queue.cfs.weight_sum == 0);
+            assert!(!threads.iter().any(queued));
+        }
+    }
 }

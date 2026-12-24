@@ -305,7 +305,7 @@ pub mod task_flags {
 //       [200] affinity_hi[0]     : u64   (CPUs 64..127)
 //       [208] affinity_hi[1]     : u64   (CPUs 128..191)
 //       [216] affinity_hi[2]     : u64   (CPUs 192..255)
-//       [224..232] reserved
+//       [224] sleep_timer        : u64   (place of its timer, timer/hrtimer.rs)
 //   [232] fpu_state_ptr: u64       <- ExoPhoenix HARDCODED OFFSET
 //   [240] rq_next:       u64       intrusive RunQueue
 //   [248] rq_prev:       u64       intrusive RunQueue
@@ -817,6 +817,14 @@ impl ThreadControlBlock {
         }
     }
 
+    /// Place of the timer of this thread, 0 if none: owned by `timer/hrtimer.rs`
+    /// (`_cold_reserve[80..88]`, offset 224).
+    #[inline(always)]
+    pub fn sleep_timer(&self) -> &AtomicU64 {
+        // SAFETY: 8 bytes of the reserve that nothing else uses, aligned (224 = 28 * 8).
+        unsafe { &*self._cold_reserve.as_ptr().add(80).cast::<AtomicU64>() }
+    }
+
     /// Reads and clears NEED_RESCHED atomically.
     #[inline(always)]
     pub fn take_need_resched(&self) -> bool {
@@ -911,6 +919,11 @@ impl ThreadControlBlock {
 // modified only by owning CPU (scheduler invariants).
 unsafe impl Send for ThreadControlBlock {}
 unsafe impl Sync for ThreadControlBlock {}
+
+#[cfg(test)]
+pub(crate) fn test_thread() -> ThreadControlBlock {
+    ThreadControlBlock::new(ThreadId(1), ProcessId(1), SchedPolicy::Normal, Priority::NORMAL_DEFAULT, 0, 0x8000)
+}
 
 #[cfg(test)]
 mod tests {

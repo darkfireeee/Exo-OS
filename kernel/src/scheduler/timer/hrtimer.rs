@@ -1,198 +1,204 @@
 // kernel/src/scheduler/timer/hrtimer.rs
 //
-// ═══════════════════════════════════════════════════════════════════════════════
-// HRTimer — high-resolution timers (ns) based on sorted list
-// ═══════════════════════════════════════════════════════════════════════════════
+// Timers of sleeping threads: one heap per CPU, sorted by expiry.
 //
-// Supports up to MAX_HRTIMERS concurrent timers per CPU.
-// List is sorted by increasing expiry (no red-black tree in
-// no_alloc — fixed array sorted by insertion).
-// ═══════════════════════════════════════════════════════════════════════════════
+// A thread has at most one timer, and each heap has room for all the threads that the system
+// may have: arming a timer never fails for lack of room, however many programs sleep. The
+// thread block holds the place of its timer, so that cancelling does not search.
 
+use crate::scheduler::core::preempt::IrqGuard;
+use crate::scheduler::core::runqueue::max_threads;
+use crate::scheduler::core::task::ThreadControlBlock;
+use crate::scheduler::smp::topology::MAX_CPUS;
 use crate::scheduler::timer::clock::monotonic_ns;
+use alloc::vec::Vec;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-const MAX_HRTIMERS: usize = 128;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Timer structure
-// ─────────────────────────────────────────────────────────────────────────────
-
-type HrTimerCallback = unsafe fn(u32, u64);
+use spin::Mutex;
 
 #[derive(Clone, Copy)]
-struct HrTimerEntry {
+struct Timer {
     expiry_ns: u64,
-    id: u32,
-    data: u64,
-    callback: Option<HrTimerCallback>,
+    thread: NonNull<ThreadControlBlock>,
 }
 
-impl HrTimerEntry {
-    const fn empty() -> Self {
-        Self {
-            expiry_ns: u64::MAX,
-            id: 0,
-            data: 0,
-            callback: None,
-        }
-    }
+/// Binary heap: the first timer to expire is at index 0.
+struct Heap {
+    timers: Vec<Timer>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-CPU timer list
-// ─────────────────────────────────────────────────────────────────────────────
+// SAFETY: the threads outlive their timers (`cancel` on exit), and the heap is behind a lock.
+unsafe impl Send for Heap {}
 
-struct HrTimerList {
-    entries: [HrTimerEntry; MAX_HRTIMERS],
-    count: usize,
-    next_id: u32,
+/// What a thread block says of its timer: CPU + 1 in the high half, index in the low half.
+fn place(cpu: usize, index: usize) -> u64 {
+    (cpu as u64 + 1) << 32 | index as u64
 }
 
-impl HrTimerList {
-    const fn new() -> Self {
-        Self {
-            entries: [HrTimerEntry::empty(); MAX_HRTIMERS],
-            count: 0,
-            next_id: 1,
-        }
+impl Heap {
+    /// Puts `timer` at `index` and tells its thread.
+    fn put(&mut self, cpu: usize, index: usize, timer: Timer) {
+        self.timers[index] = timer;
+        // SAFETY: a thread with a timer is alive.
+        unsafe { timer.thread.as_ref() }.sleep_timer().store(place(cpu, index), Ordering::Release);
     }
 
-    /// Inserts a timer sorted by expiry. Returns its ID or 0 if full.
-    fn insert(&mut self, expiry_ns: u64, data: u64, cb: HrTimerCallback) -> u32 {
-        if self.count >= MAX_HRTIMERS {
-            return 0;
+    /// Moves the timer at `index` to its place, up or down.
+    fn settle(&mut self, cpu: usize, mut index: usize) {
+        let timer = self.timers[index];
+        while index > 0 && self.timers[(index - 1) / 2].expiry_ns > timer.expiry_ns {
+            self.put(cpu, index, self.timers[(index - 1) / 2]);
+            index = (index - 1) / 2;
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-
-        let entry = HrTimerEntry {
-            expiry_ns,
-            id,
-            data,
-            callback: Some(cb),
-        };
-        // Insertion sorted by expiry_ns.
-        let mut pos = self.count;
-        for i in 0..self.count {
-            if self.entries[i].expiry_ns > expiry_ns {
-                pos = i;
+        loop {
+            let left = 2 * index + 1;
+            let Some(child) = (left..self.timers.len().min(left + 2)).min_by_key(|&i| self.timers[i].expiry_ns) else {
+                break;
+            };
+            if self.timers[child].expiry_ns >= timer.expiry_ns {
                 break;
             }
+            self.put(cpu, index, self.timers[child]);
+            index = child;
         }
-        // Shift right.
-        let mut j = self.count;
-        while j > pos {
-            self.entries[j] = self.entries[j - 1];
-            j -= 1;
-        }
-        self.entries[pos] = entry;
-        self.count += 1;
-        id
+        self.put(cpu, index, timer);
     }
 
-    /// Cancels timer by ID.
-    fn cancel(&mut self, id: u32) -> bool {
-        for i in 0..self.count {
-            if self.entries[i].id == id {
-                let mut j = i;
-                while j + 1 < self.count {
-                    self.entries[j] = self.entries[j + 1];
-                    j += 1;
-                }
-                self.entries[self.count - 1] = HrTimerEntry::empty();
-                self.count -= 1;
-                return true;
-            }
+    fn insert(&mut self, cpu: usize, timer: Timer) -> bool {
+        if self.timers.len() == self.timers.capacity() {
+            return false;
         }
-        false
+        self.timers.push(timer);
+        self.settle(cpu, self.timers.len() - 1);
+        true
     }
 
-    /// Fires all expired timers. Returns count.
-    unsafe fn fire_expired(&mut self) -> usize {
-        let now = monotonic_ns();
-        let mut fired = 0usize;
-        while self.count > 0 && self.entries[0].expiry_ns <= now {
-            let e = self.entries[0];
-            // Remove first to prevent reentrancy.
-            let mut j = 0;
-            while j + 1 < self.count {
-                self.entries[j] = self.entries[j + 1];
-                j += 1;
-            }
-            self.entries[self.count - 1] = HrTimerEntry::empty();
-            self.count -= 1;
-            if let Some(cb) = e.callback {
-                cb(e.id, e.data);
-            }
-            fired += 1;
+    fn remove(&mut self, cpu: usize, index: usize) -> Timer {
+        let timer = self.timers.swap_remove(index);
+        if index < self.timers.len() {
+            self.settle(cpu, index);
         }
-        fired
+        // SAFETY: a thread with a timer is alive.
+        unsafe { timer.thread.as_ref() }.sleep_timer().store(0, Ordering::Release);
+        timer
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Global instances (one per CPU — indexed by CPU ID)
-// ─────────────────────────────────────────────────────────────────────────────
-
-use crate::scheduler::smp::topology::MAX_CPUS;
-use core::mem::MaybeUninit;
-
-static mut HR_LISTS: [MaybeUninit<HrTimerList>; MAX_CPUS] =
-    [const { MaybeUninit::uninit() }; MAX_CPUS];
+static HEAPS: [Mutex<Heap>; MAX_CPUS] = [const { Mutex::new(Heap { timers: Vec::new() }) }; MAX_CPUS];
 
 pub static HRTIMER_FIRED: AtomicU64 = AtomicU64::new(0);
 pub static HRTIMER_CANCELLED: AtomicU64 = AtomicU64::new(0);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Initializes hrtimer lists for `nr_cpus` CPUs.
-///
-/// # Safety
-/// Called once from `scheduler::init()`.
-pub unsafe fn init(nr_cpus: usize) {
-    for cpu in 0..nr_cpus.min(MAX_CPUS) {
-        HR_LISTS[cpu].write(HrTimerList::new());
+/// Gives their room to the heaps of `nr_cpus` CPUs. Called at boot.
+pub fn init(nr_cpus: usize) {
+    for heap in &HEAPS[..nr_cpus.min(MAX_CPUS)] {
+        let mut heap = heap.lock();
+        let room = max_threads().saturating_sub(heap.timers.len());
+        heap.timers.reserve_exact(room);
     }
 }
 
-/// Arms a timer on CPU `cpu`, firing `delay_ns` after now.
+/// Wakes `thread` at `expiry_ns`, on the CPU `cpu`. False if this CPU has no timers yet.
 ///
 /// # Safety
-/// Requires preemption disabled; CPU must be initialized.
-pub unsafe fn arm(cpu: usize, delay_ns: u64, data: u64, cb: HrTimerCallback) -> u32 {
-    let _irq = crate::scheduler::core::preempt::IrqGuard::new();
-    let expiry = monotonic_ns().saturating_add(delay_ns);
-    HR_LISTS[cpu].assume_init_mut().insert(expiry, data, cb)
+/// The thread has no other timer, and [`cancel`] is called before its block is freed.
+pub unsafe fn arm(cpu: usize, expiry_ns: u64, thread: NonNull<ThreadControlBlock>) -> bool {
+    let _irq = IrqGuard::new();
+    HEAPS[cpu].lock().insert(cpu, Timer { expiry_ns, thread })
 }
 
-/// Cancels timer `id` on CPU `cpu`.
-///
-/// # Safety
-/// Requires preemption disabled.
-pub unsafe fn cancel(cpu: usize, id: u32) -> bool {
-    let _irq = crate::scheduler::core::preempt::IrqGuard::new();
-    let r = HR_LISTS[cpu].assume_init_mut().cancel(id);
-    if r {
-        HRTIMER_CANCELLED.fetch_add(1, Ordering::Relaxed);
+/// Cancels the timer of `thread`, if it has one. When this returns, the timer is not firing.
+pub fn cancel(thread: &ThreadControlBlock) {
+    let _irq = IrqGuard::new();
+    loop {
+        let seen = thread.sleep_timer().load(Ordering::Acquire);
+        let Some(cpu) = (seen >> 32).checked_sub(1).map(|cpu| cpu as usize) else {
+            return;
+        };
+        let mut heap = HEAPS[cpu].lock();
+        // Under the lock, the place no longer moves.
+        let now = thread.sleep_timer().load(Ordering::Acquire);
+        if now >> 32 == seen >> 32 {
+            heap.remove(cpu, now as u32 as usize);
+            HRTIMER_CANCELLED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
-    r
 }
 
-/// Fires expired timers on CPU `cpu`.
-/// Called from tick handler after each tick.
-///
-/// # Safety
-/// Requires preemption disabled.
-pub unsafe fn fire_expired(cpu: usize) -> usize {
-    let _irq = crate::scheduler::core::preempt::IrqGuard::new();
-    let fired = HR_LISTS[cpu].assume_init_mut().fire_expired();
+/// Wakes the threads whose time has come on the CPU `cpu`. Called by its tick.
+pub fn fire_expired(cpu: usize) -> usize {
+    let _irq = IrqGuard::new();
+    let now = monotonic_ns();
+    let mut fired = 0;
+    let mut heap = HEAPS[cpu].lock();
+    while heap.timers.first().is_some_and(|timer| timer.expiry_ns <= now) {
+        let timer = heap.remove(cpu, 0);
+        // SAFETY: the thread cannot go away while the heap is locked: its exit calls `cancel`.
+        unsafe { super::sleep::wake_expired(timer.thread) };
+        fired += 1;
+    }
     HRTIMER_FIRED.fetch_add(fired as u64, Ordering::Relaxed);
     fired
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::boxed::Box;
+
+    fn thread() -> NonNull<ThreadControlBlock> {
+        NonNull::from(Box::leak(Box::new(crate::scheduler::core::task::test_thread())))
+    }
+
+    fn place_of(thread: NonNull<ThreadControlBlock>) -> u64 {
+        // SAFETY: leaked by `thread`.
+        unsafe { thread.as_ref() }.sleep_timer().load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn thousands_of_threads_sleep_and_wake_in_order() {
+        const THREADS: u64 = 3000;
+        let mut heap = Heap { timers: Vec::with_capacity(THREADS as usize) };
+        let threads: Vec<_> = (0..THREADS).map(|_| thread()).collect();
+        // A permutation: 1009 and 3000 have no common divisor.
+        for (i, &thread) in threads.iter().enumerate() {
+            assert!(heap.insert(3, Timer { expiry_ns: i as u64 * 1009 % THREADS, thread }));
+        }
+        assert!(!heap.insert(3, Timer { expiry_ns: 0, thread: thread() }), "no silent growth");
+        // One out of three is cancelled, wherever it is.
+        for (i, &thread) in threads.iter().enumerate().filter(|(i, _)| i % 3 == 0) {
+            let index = place_of(thread) as u32 as usize;
+            assert_eq!(heap.remove(3, index).expiry_ns, i as u64 * 1009 % THREADS);
+            assert_eq!(place_of(thread), 0);
+        }
+        let mut last = 0;
+        for left in (0..THREADS as usize * 2 / 3).rev() {
+            let timer = heap.remove(3, 0);
+            assert!(timer.expiry_ns >= last);
+            last = timer.expiry_ns;
+            assert_eq!(heap.timers.len(), left);
+            if let Some(next) = heap.timers.first() {
+                assert_eq!(place_of(next.thread), place(3, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_timer_is_gone_and_cancelling_twice_is_harmless() {
+        const CPU: usize = MAX_CPUS - 1;
+        HEAPS[CPU].lock().timers.reserve_exact(4);
+        let (a, b) = (thread(), thread());
+        // SAFETY: leaked threads, one timer each.
+        unsafe {
+            assert!(arm(CPU, u64::MAX, a) && arm(CPU, u64::MAX - 1, b));
+            cancel(a.as_ref());
+            cancel(a.as_ref());
+            assert_eq!(HEAPS[CPU].lock().timers.len(), 1);
+            assert_eq!(place_of(b), place(CPU, 0));
+            cancel(b.as_ref());
+        }
+        assert!(HEAPS[CPU].lock().timers.is_empty());
+        assert_eq!(fire_expired(CPU), 0);
+    }
 }

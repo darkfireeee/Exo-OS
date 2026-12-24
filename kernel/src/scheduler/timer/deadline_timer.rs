@@ -8,88 +8,47 @@
 // Integrates deadline miss detection and reprogramming of the next period.
 // ═══════════════════════════════════════════════════════════════════════════════
 
+use crate::scheduler::core::runqueue::max_threads;
 use crate::scheduler::core::task::ThreadControlBlock;
 use crate::scheduler::policies::deadline::{check_deadline_miss, refresh_deadline};
 use crate::scheduler::smp::topology::MAX_CPUS;
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Per-CPU EDF queue — array sorted by increasing deadline_abs_ns
+// Per-CPU EDF queue — sorted by increasing deadline_abs_ns
 // ─────────────────────────────────────────────────────────────────────────────
 
-const MAX_DL_TASKS: usize = 64;
-
 struct DeadlineQueue {
-    tasks: [Option<NonNull<ThreadControlBlock>>; MAX_DL_TASKS],
-    count: usize,
+    /// Sorted by increasing deadline. Never grows past the capacity it got at boot.
+    tasks: Vec<NonNull<ThreadControlBlock>>,
 }
 
+// SAFETY: a queue is only used under the run queue lock of its CPU.
 unsafe impl Send for DeadlineQueue {}
 unsafe impl Sync for DeadlineQueue {}
 
 impl DeadlineQueue {
-    const fn new() -> Self {
-        Self {
-            tasks: [None; MAX_DL_TASKS],
-            count: 0,
-        }
+    fn new() -> Self {
+        Self { tasks: Vec::with_capacity(max_threads()) }
     }
 
     fn insert(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
-        if self.count >= MAX_DL_TASKS {
+        if self.tasks.len() == self.tasks.capacity() {
             return false;
         }
-        let dl = unsafe {
-            tcb.as_ref()
-                .deadline_abs
-                .load(core::sync::atomic::Ordering::Relaxed)
-        };
-        // Insertion sorted by increasing deadline_abs_ns.
-        let mut pos = self.count;
-        for i in 0..self.count {
-            let d = unsafe {
-                self.tasks[i]
-                    .unwrap_unchecked()
-                    .as_ref()
-                    .deadline_abs
-                    .load(core::sync::atomic::Ordering::Relaxed)
-            };
-            if d > dl {
-                pos = i;
-                break;
-            }
-        }
-        let mut j = self.count;
-        while j > pos {
-            self.tasks[j] = self.tasks[j - 1];
-            j -= 1;
-        }
-        self.tasks[pos] = Some(tcb);
-        self.count += 1;
+        // SAFETY: a queued thread is alive.
+        let deadline = |t: &NonNull<ThreadControlBlock>| unsafe { t.as_ref() }.deadline_abs.load(Ordering::Relaxed);
+        let mine = deadline(&tcb);
+        let pos = self.tasks.partition_point(|task| deadline(task) <= mine);
+        self.tasks.insert(pos, tcb);
         true
     }
 
     /// Extracts thread with earliest deadline.
     fn pop_earliest(&mut self) -> Option<NonNull<ThreadControlBlock>> {
-        if self.count == 0 {
-            return None;
-        }
-        let tcb = self.tasks[0];
-        let mut j = 0;
-        while j + 1 < self.count {
-            self.tasks[j] = self.tasks[j + 1];
-            j += 1;
-        }
-        self.tasks[self.count - 1] = None;
-        self.count -= 1;
-        tcb
-    }
-
-    /// Returns (without extracting) thread with earliest deadline.
-    #[allow(dead_code)]
-    fn peek_earliest(&self) -> Option<NonNull<ThreadControlBlock>> {
-        self.tasks[0]
+        (!self.tasks.is_empty()).then(|| self.tasks.remove(0))
     }
 }
 
@@ -159,20 +118,12 @@ pub unsafe fn dl_pick_next(cpu: usize) -> Option<NonNull<ThreadControlBlock>> {
 /// Requires preemption disabled.
 pub unsafe fn dl_remove(cpu: usize, target: NonNull<ThreadControlBlock>) -> bool {
     let q = DL_QUEUES[cpu].assume_init_mut();
-    for i in 0..q.count {
-        if q.tasks[i] == Some(target) {
-            let mut j = i;
-            while j + 1 < q.count {
-                q.tasks[j] = q.tasks[j + 1];
-                j += 1;
-            }
-            q.tasks[q.count - 1] = None;
-            q.count -= 1;
-            target.as_ref().clear_queued();
-            return true;
-        }
-    }
-    false
+    let Some(i) = q.tasks.iter().position(|&task| task == target) else {
+        return false;
+    };
+    q.tasks.remove(i);
+    target.as_ref().clear_queued();
+    true
 }
 
 /// Checks for deadline misses on CPU `cpu` on every tick.
@@ -181,12 +132,9 @@ pub unsafe fn dl_remove(cpu: usize, target: NonNull<ThreadControlBlock>) -> bool
 /// Requires preemption disabled.
 pub unsafe fn dl_tick(cpu: usize) {
     let q = DL_QUEUES[cpu].assume_init_mut();
-    for i in 0..q.count {
-        if let Some(tcb_ptr) = q.tasks[i] {
-            let tcb = tcb_ptr.as_ref();
-            if check_deadline_miss(tcb) {
-                DL_MISS_EVENTS.fetch_add(1, Ordering::Relaxed);
-            }
+    for task in &q.tasks {
+        if check_deadline_miss(task.as_ref()) {
+            DL_MISS_EVENTS.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -200,5 +148,5 @@ pub unsafe fn dl_has_runnable(cpu: usize) -> bool {
     if cpu >= MAX_CPUS {
         return false;
     }
-    DL_QUEUES[cpu].assume_init_ref().count > 0
+    !DL_QUEUES[cpu].assume_init_ref().tasks.is_empty()
 }
