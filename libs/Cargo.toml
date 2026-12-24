@@ -8,6 +8,7 @@ members = [
     "exo-ui",
     "exo-verity",
     "exo-shell",
+    "exo-wifi",
     "exo-partition",
     "exo-fscrypt",
     "exo-fs-formats",

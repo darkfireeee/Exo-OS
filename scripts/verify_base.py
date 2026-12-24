@@ -6,8 +6,8 @@
     python3 scripts/verify_base.py --only network          # one check, by name
     python3 scripts/verify_base.py --list
 
-Groups, in order: `audits` (invariants, ABI, documentation), `host` (unit tests), `images`
-(the three system images), `qemu` (the running system). A check that ran no test fails: a moved
+Groups, in order: `audits` (invariants, ABI, documentation), `host` (unit tests), `wifi` (the station
+against the real hostapd), `images` (the three system images), `qemu` (the running system). A check that ran no test fails: a moved
 file or a wrong filter must not look like a success. Logs and REPORT.md go to target/verify/.
 
 Needs Linux, the toolchain of rust-toolchain.toml, and for QEMU: qemu-system-x86, xorriso,
@@ -17,6 +17,7 @@ system also runs in Bochs.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import shutil
@@ -65,6 +66,11 @@ def can_make_a_link() -> bool:
     return os.geteuid() == 0 and Path("/dev/net/tun").exists()
 
 
+def can_play_the_air() -> bool:
+    """`run_wifi_check.py` compiles hostapd, and encrypts as its card would."""
+    return shutil.which("gcc") is not None and importlib.util.find_spec("cryptography") is not None
+
+
 def cargo_test(name: str, *args: str, cwd: str = ".") -> Check:
     return Check(name, "host", ["cargo", "test", "--locked", "--no-fail-fast", *args], cwd,
                  {"EXOPHOENIX_BUILD_ROLE": "A"})
@@ -97,6 +103,9 @@ def checks() -> list[Check]:
         cargo_test("libs", "--workspace", cwd="libs"),
         cargo_test("coreutils", "--workspace", cwd="userspace"),
     ]
+
+    if can_play_the_air():
+        audits.append(Check("wifi", "wifi", [PY, "scripts/wifi/run_wifi_check.py"]))
 
     def image(name: str, copies: list[tuple[Path, Path]], *make: str) -> Check:
         return Check(name, "images", ["make", *make], copies=copies)

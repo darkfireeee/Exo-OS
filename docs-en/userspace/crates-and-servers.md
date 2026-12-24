@@ -32,6 +32,7 @@ Exo-OS uses **six separate lockfile-pinned Cargo workspaces** to isolate `#![no_
 | | `exo-ui` | 2D UI toolkit (used by `exo_compositor`; `-O3` in dev profile) |
 | | `exo-verity` | Signed files: kernel, list of programs, security version |
 | | `exo-shell` | Language of the shell: words, variables, patterns, `if`, loops |
+| | `exo-wifi` | Station side of 802.11 with WPA2: checked against `hostapd`, not used yet (no driver for a card) |
 | | `exo-partition` | Partition table parsing |
 | | `exo-fscrypt` | Filesystem encryption primitives |
 | | `exo-fs-formats` | Shared filesystem format definitions |
