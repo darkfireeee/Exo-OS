@@ -215,15 +215,24 @@ impl SocketRecord {
 
 pub struct SocketTable {
     sockets: [SocketRecord; MAX_SOCKETS],
-    next_ephemeral: u16,
+    /// Makes the ports of outgoing connections hard to guess.
+    port_secret: u64,
+    ports_given: u64,
 }
 
 impl SocketTable {
     pub const fn new() -> Self {
         Self {
             sockets: [SocketRecord::empty(); MAX_SOCKETS],
-            next_ephemeral: 49152,
+            port_secret: 0,
+            ports_given: 0,
         }
+    }
+
+    /// Must be called with a random number before the first connection: whoever guesses the port
+    /// and the sequence numbers of a connection can write into it from anywhere.
+    pub fn set_port_secret(&mut self, secret: u64) {
+        self.port_secret = secret;
     }
 
     pub fn open(&mut self, owner_pid: u32, kind: SocketKind) -> Result<SocketSnapshot, i64> {
@@ -825,21 +834,21 @@ impl SocketTable {
     }
 
     fn alloc_ephemeral_unused(&mut self, kind: SocketKind) -> u16 {
-        let mut attempts = 0usize;
-        while attempts < 16384 {
-            let port = self.next_ephemeral;
-            self.next_ephemeral = if self.next_ephemeral == 65535 {
-                49152
-            } else {
-                self.next_ephemeral + 1
-            };
-            if !self.port_in_use(usize::MAX, 0, port, kind, false) {
-                return port;
-            }
-            attempts += 1;
-        }
-        self.next_ephemeral
+        const FIRST: u16 = 49152;
+        const COUNT: u64 = 16384;
+        self.ports_given = self.ports_given.wrapping_add(1);
+        let start = mix(self.port_secret ^ mix(self.ports_given));
+        let port = |i: u64| FIRST + (start.wrapping_add(i) % COUNT) as u16;
+        // There are far fewer sockets than ports: one of them is free.
+        (0..COUNT).map(port).find(|&port| !self.port_in_use(usize::MAX, 0, port, kind, false)).unwrap_or(FIRST)
     }
+}
+
+/// Mixes all the bits of a number (finaliser of SplitMix64).
+const fn mix(value: u64) -> u64 {
+    let value = (value.wrapping_add(0x9E37_79B9_7F4A_7C15) ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
 }
 
 const fn handle_for(idx: usize, generation: u16) -> u32 {

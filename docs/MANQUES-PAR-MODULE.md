@@ -34,13 +34,11 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|---|
 | Pilotes de cartes réelles (Intel récentes, Realtek) | ◐ | 1 | Voir §1 |
 | IPv6 | ❌ | 2 | `AF_INET6` refusé. Demande l'adressage automatique, ICMPv6 et des règles IPv6 dans la politique signée |
-| Contrôle de congestion TCP | ❌ | 2 | Aucun algorithme activé dans `smoltcp` |
-| Débit | ◐ | 2 | Tampons TCP de 16 Kio : au mieux 0,8 Mo/s vers un serveur à 20 ms. Jamais mesuré |
+| Débit | ◐ | 2 | Mesuré à 20 ms d'un serveur Linux : 8 Mo/s reçus, 2,4 Mo/s envoyés (0,7 avant). `smoltcp` ne sait pas renvoyer un seul paquet perdu (SACK) : 0,3 Mo/s envoyés avec 1 % de pertes |
 | Nombre de connexions | ◐ | 2 | 64 sockets, 8 ports en écoute, 4 connexions en attente par port |
 | Heure par le réseau (NTP) | ❌ | 2 | Et aucun appel pour régler l'heure (§7). TLS en dépend |
 | Réglages : adresse fixe, état des connexions | ❌ | 2 | DHCP seulement ; ni `ip`, ni `netstat` |
 | Client HTTP courant, SSH | ❌ | 2 | `tlsget` est un outil d'essai |
-| Grands paquets UDP (fragmentation IP) | ❌ | 3 | Option de `smoltcp` non activée |
 | Multicast, mDNS | ❌ | 3 | Les options sont acceptées, sans effet |
 | Wi-Fi | ❌ | 3 | Demande un pilote par puce, le chargement de micrologiciels (absent), 802.11 et WPA2/WPA3 |
 | Bluetooth | ❌ | 3 | Demande d'abord l'USB |

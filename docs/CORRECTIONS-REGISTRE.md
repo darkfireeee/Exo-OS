@@ -231,6 +231,10 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* jamais de page neuve sur une page présente (`fault/handler.rs`). Attaque VAR-26, réussie sur l'ancien noyau.
 - [x] **MEM-08 · MAJOR · Exécuté — Un signal écrasait jusqu'à 128 octets du programme interrompu**, la « zone rouge » que la norme réserve sous la pile.
   *Corrigé :* `signal/handler.rs`. Attaque VAR-27.
+- [x] **NET-04 · CRITICAL · Vu — Ports et numéros de séquence TCP identiques à chaque démarrage.** La graine venait de l'adresse IP. Quelqu'un hors du réseau pouvait deviner une connexion, la couper ou y écrire.
+  *Corrigé :* graine et ports tirés du générateur du noyau. `run_link_check.py` compare deux démarrages. *Limite :* qui voit plusieurs connexions de suite peut encore calculer la prochaine (générateur de `smoltcp`) ; TLS protège le contenu.
+- [x] **NET-05 · MAJOR · Vu — Réseau lent, et grands paquets perdus.** Tampons TCP de 16 Kio, aucun contrôle de congestion, fragments IP ignorés.
+  *Corrigé :* 256 Kio en réception, CUBIC, fragmentation. Essayé contre la pile TCP de Linux, à 20 ms et avec 1 % de pertes : de 0,7 à 8 Mo/s reçus.
 - [x] **NET-03 · MAJOR · Lu — La politique réseau livrée notait les refus sans rien bloquer.**
   *Corrigé :* `config/exonet/pacts.conf` est en mode `enforce`.
 

@@ -156,3 +156,26 @@ fn accepted_socket_endpoints_and_options_work_honestly() {
         .bind(OWNER, s2.handle, 0x7f00_0001, 8080)
         .expect("bind succeeds with SO_REUSEADDR over shutdown socket");
 }
+
+/// Port chosen for an outgoing connection.
+fn outgoing_port(sockets: &mut SocketTable) -> u16 {
+    let socket = sockets.open(7, SocketKind::Tcp).unwrap();
+    sockets.connect(7, socket.handle, 0x0a00_0202, 443).unwrap();
+    let port = sockets.snapshot_owned(7, socket.handle).unwrap().local_port;
+    sockets.close(7, socket.handle).unwrap();
+    port
+}
+
+#[test]
+fn ports_of_outgoing_connections_cannot_be_guessed() {
+    let ports = |secret| {
+        let mut sockets = SocketTable::new();
+        sockets.set_port_secret(secret);
+        (0..32).map(|_| outgoing_port(&mut sockets)).collect::<Vec<_>>()
+    };
+    let (first, second) = (ports(0x1234_5678_9abc_def0), ports(0x1234_5678_9abc_def1));
+    assert!(first.iter().chain(&second).all(|&port| port >= 49152));
+    // Neither the same at every start, nor one after the other.
+    assert!(first.iter().zip(&second).filter(|(a, b)| a == b).count() < 4);
+    assert!(first.windows(2).filter(|pair| pair[1].wrapping_sub(pair[0]) == 1).count() < 4);
+}

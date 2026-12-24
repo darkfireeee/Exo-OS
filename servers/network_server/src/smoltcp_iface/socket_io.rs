@@ -1,7 +1,7 @@
 use super::loopback_dev::LoopbackIpDevice;
 use super::phy_dev::ExoSmoltcpDevice;
 use super::storage::{
-    endpoint_to_v4, ip_addr, ip_address_to_v4, ip_listen_addr, ipv4_from_u32, socket_set_for,
+    endpoint_to_v4, random_u64, ip_addr, ip_address_to_v4, ip_listen_addr, ipv4_from_u32, socket_set_for,
     UDP_BUFFER_SIZE,
 };
 use super::{is_loopback_ipv4, SmoltcpIface, SocketDomain, TcpConnectStatus};
@@ -222,7 +222,7 @@ impl SmoltcpIface {
         }
         let mut lo_dev = LoopbackIpDevice;
         let mut config = Config::new(HardwareAddress::Ip);
-        config.random_seed = 0x7f00_0001_4558_4f4e;
+        config.random_seed = random_u64();
         let mut iface = Interface::new(config, &mut lo_dev, now);
         iface.update_ip_addrs(|addrs| {
             addrs.clear();
@@ -238,7 +238,8 @@ impl SmoltcpIface {
 
         let mut smol_device = ExoSmoltcpDevice::new(device, pool);
         let mut config = Config::new(EthernetAddress(self.mac).into());
-        config.random_seed = (self.ip as u64) ^ 0x4558_4f4e_4554;
+        // The first sequence number of every TCP connection comes from there.
+        config.random_seed = random_u64();
         let mut iface = Interface::new(config, &mut smol_device, now);
         let ip = self.ip_cidr();
         iface.update_ip_addrs(|addrs| {

@@ -306,6 +306,63 @@ pub fn cmd_tcping(rest: &[u8]) {
 }
 
 
+/// Measures a connection: receives until the other side ends, or sends the given number of MiB.
+pub fn cmd_netrate(rest: &[u8]) {
+    let (host, tail) = next_arg(rest);
+    let (port_arg, tail) = next_arg(tail);
+    let (mib, _) = next_arg(tail);
+    let port = parse_u64(port_arg).and_then(|port| u16::try_from(port).ok()).unwrap_or(0);
+    if host.is_empty() || port == 0 {
+        write_all(b"netrate: usage: netrate <ipv4|name> <port> [MiB to send]\n");
+        return;
+    }
+    let Some(addr) = resolve_host(b"netrate", host, port) else { return };
+    // SAFETY: no pointer.
+    let fd = unsafe { syscall::syscall3(syscall::SYS_SOCKET, AF_INET as u64, SOCK_STREAM, 0) };
+    if fd < 0 {
+        return print_errno(b"netrate socket", fd);
+    }
+    let peer = sockaddr_in(addr, port);
+    // SAFETY: `peer` is a valid address of this length.
+    let rc = unsafe { syscall::syscall3(syscall::SYS_CONNECT, fd as u64, peer.as_ptr() as u64, peer.len() as u64) };
+    if rc < 0 {
+        let _ = close_fd(fd);
+        return print_errno(b"netrate connect", rc);
+    }
+    let start = monotonic_ns().unwrap_or(0);
+    let mut buffer = std::vec![0u8; 64 * 1024];
+    let wanted = parse_u64(mib).map_or(u64::MAX, |mib| mib << 20);
+    let (call, sending) = if mib.is_empty() { (syscall::SYS_READ, false) } else { (syscall::SYS_WRITE, true) };
+    let mut done = 0u64;
+    let end = loop {
+        let step = (wanted - done).min(buffer.len() as u64);
+        if step == 0 {
+            break 0;
+        }
+        // SAFETY: `buffer` holds `step` bytes.
+        let rc = unsafe { syscall::syscall3(call, fd as u64, buffer.as_mut_ptr() as u64, step) };
+        if rc <= 0 {
+            break rc;
+        }
+        done += rc as u64;
+        if check_interrupt_poll() {
+            break 0;
+        }
+    };
+    let us = (monotonic_ns().unwrap_or(start).saturating_sub(start) / 1000).max(1);
+    let _ = close_fd(fd);
+    if end < 0 {
+        print_errno(b"netrate", end);
+    }
+    write_all(if sending { b"sent " } else { b"received " });
+    write_u64(done);
+    write_all(b" bytes in ");
+    write_u64(us / 1000);
+    write_all(b" ms: ");
+    write_u64(done.saturating_mul(1_000_000) / us / 1024);
+    write_all(b" KiB/s\n");
+}
+
 /// Resolves `name` through the network policy Arbiter (`SYS_NET_RESOLVE`,
 /// network/TLS plan phase 4). The returned addresses are admitted for this
 /// process's next `connect` to `port` (0 = every port the Pact allows).

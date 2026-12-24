@@ -115,7 +115,7 @@ xmas-elf = { version = "0.10", default-features = false }
 
 # IPC
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-smoltcp = { version = "0.12", default-features = false, features = ["medium-ethernet", "medium-ip", "proto-ipv4", "proto-dhcpv4", "socket-icmp", "socket-raw", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.12", default-features = false, features = ["medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv4-fragmentation", "fragmentation-buffer-size-16384", "reassembly-buffer-size-16384", "proto-dhcpv4", "socket-tcp-cubic", "socket-icmp", "socket-raw", "socket-tcp", "socket-udp"] }
 
 # Logging
 log = { version = "0.4", default-features = false }

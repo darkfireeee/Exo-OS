@@ -60,6 +60,11 @@ class Check:
     copies: list[tuple[Path, Path]] = field(default_factory=list)  # done after a success
 
 
+def can_make_a_link() -> bool:
+    """The slow link of `run_link_check.py` needs a network card of its own."""
+    return os.geteuid() == 0 and Path("/dev/net/tun").exists()
+
+
 def cargo_test(name: str, *args: str, cwd: str = ".") -> Check:
     return Check(name, "host", ["cargo", "test", "--locked", "--no-fail-fast", *args], cwd,
                  {"EXOPHOENIX_BUILD_ROLE": "A"})
@@ -120,6 +125,7 @@ def checks() -> list[Check]:
         bench("verified-boot-nvme", "run_verified_boot.py", "--bus", "nvme", "--case", "sb-signed", "--timeout", 200,
               "--kernel", PURE_KERNEL),
         bench("network", "run_network_check.py", "--iso", PURE),
+        *([bench("link", "run_link_check.py", "--iso", PURE)] if can_make_a_link() else []),
         bench("usb", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
         *([bench("bochs", "run_bochs_check.py", "--iso", PURE, "--rootfs", PURE_ROOT)] if os.environ.get("BOCHS") else []),
         *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)

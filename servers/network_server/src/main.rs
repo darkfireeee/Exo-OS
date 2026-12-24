@@ -1097,6 +1097,7 @@ pub extern "C" fn _start() -> ! {
     register_endpoint();
     {
         let mut service = NETWORK_SERVICE.lock();
+        service.sockets.set_port_secret(smoltcp_iface::random_u64());
         service.bootstrap();
     }
 

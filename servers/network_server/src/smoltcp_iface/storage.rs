@@ -8,7 +8,10 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
 const CLOCK_MONOTONIC: u64 = 1;
-const TCP_BUFFER_SIZE: usize = 16384;
+/// What a peer may send before it hears from us: 13 MB/s from a server 20 ms away. Pages never
+/// used take no memory.
+const TCP_RX_BUFFER_SIZE: usize = 256 * 1024;
+const TCP_TX_BUFFER_SIZE: usize = 128 * 1024;
 pub(super) const UDP_BUFFER_SIZE: usize = 16384;
 const UDP_PACKET_METADATA_LEN: usize = 8;
 const ICMP_BUFFER_SIZE: usize = 256;
@@ -41,8 +44,8 @@ static LO_SOCKET_STORAGE: PersistentSocketStorage = PersistentSocketStorage {
 };
 
 struct TcpBuffers {
-    rx: UnsafeCell<[[u8; TCP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
-    tx: UnsafeCell<[[u8; TCP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
+    rx: UnsafeCell<[[u8; TCP_RX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
+    tx: UnsafeCell<[[u8; TCP_TX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
 }
 
 struct UdpBuffers {
@@ -69,8 +72,8 @@ unsafe impl Sync for UdpBuffers {}
 unsafe impl Sync for IcmpBuffers {}
 
 static TCP_BUFFERS: TcpBuffers = TcpBuffers {
-    rx: UnsafeCell::new([[0u8; TCP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
-    tx: UnsafeCell::new([[0u8; TCP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
+    rx: UnsafeCell::new([[0u8; TCP_RX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
+    tx: UnsafeCell::new([[0u8; TCP_TX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
 };
 
 static UDP_BUFFERS: UdpBuffers = UdpBuffers {
@@ -153,6 +156,19 @@ pub(super) fn smoltcp_now_ms(fallback: u64) -> Instant {
     }
 }
 
+/// A random number of the kernel, mixed with the time if it has none to give.
+pub(crate) fn random_u64() -> u64 {
+    let mut random = [0u8; 8];
+    // SAFETY: the kernel fills these 8 bytes.
+    let rc = unsafe { syscall::syscall3(syscall::SYS_GETRANDOM, random.as_mut_ptr() as u64, 8, 0) };
+    let mut now = Timespec::default();
+    if rc != 8 {
+        // SAFETY: the kernel fills `now`.
+        unsafe { syscall::syscall2(syscall::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &mut now as *mut Timespec as u64) };
+    }
+    u64::from_le_bytes(random) ^ (now.tv_nsec as u64) << 32 ^ now.tv_sec as u64
+}
+
 pub(super) fn ipv4_from_u32(ip: u32) -> Ipv4Address {
     Ipv4Address::new(
         ((ip >> 24) & 0xff) as u8,
@@ -193,12 +209,15 @@ pub(super) fn ip_address_to_v4(addr: IpAddress) -> Option<u32> {
 pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {
     // SAFETY: each slot is allocated only once while the socket is active.
     unsafe {
-        let rx: &'static mut [u8; TCP_BUFFER_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
-        let tx: &'static mut [u8; TCP_BUFFER_SIZE] = &mut (*TCP_BUFFERS.tx.get())[slot];
-        tcp::Socket::new(
+        let rx: &'static mut [u8; TCP_RX_BUFFER_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
+        let tx: &'static mut [u8; TCP_TX_BUFFER_SIZE] = &mut (*TCP_BUFFERS.tx.get())[slot];
+        let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(&mut rx[..]),
             tcp::SocketBuffer::new(&mut tx[..]),
-        )
+        );
+        // Without it, a slow link is flooded, and loses most of what is sent.
+        socket.set_congestion_control(tcp::CongestionControl::Cubic);
+        socket
     }
 }
 

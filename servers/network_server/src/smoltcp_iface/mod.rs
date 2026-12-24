@@ -6,6 +6,8 @@ mod phy_dev;
 mod socket_io;
 mod storage;
 
+pub(crate) use storage::random_u64;
+
 use crate::socket_table::MAX_SOCKETS;
 use smoltcp::iface::{Interface, SocketHandle};
 
