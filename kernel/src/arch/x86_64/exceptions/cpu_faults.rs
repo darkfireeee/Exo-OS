@@ -110,7 +110,7 @@ pub unsafe extern "C" fn do_invalid_opcode(frame: *mut ExceptionFrame) {
         // DIAG-UD1 (bisect init termination): complete dump BEFORE delivering SIGILL —
         // rip + ripb (in-memory bytes: `0f 0b` = compiled ud2, random bytes
         // = corrupted jump #25) + stack (return address chain).
-        diag_user_exception_dump(b"<UD1 ", frame);
+        diag_user_exception_dump(b"<UD1 ", frame, None);
         // FIX-UD-SIGILL: actually deliver SIGILL. Without this, returning to the
         // faulting RIP as-is → invalid instruction (typically server-side Rust panic
         // `ud2`) re-triggers #UD immediately → kernel livelock
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn do_general_protection(frame: *mut ExceptionFrame) {
 
     if frame.from_userspace() {
         // DIAG-GP1 (bisect init termination): complete dump of userspace #GP.
-        diag_user_exception_dump(b"<GP1 ", frame);
+        diag_user_exception_dump(b"<GP1 ", frame, None);
         // FIX-GP-SIGSEGV: Ring 3 #GP must deliver SIGSEGV. The old code set
         // NO signal and returned to same instruction → #GP in a
         // loop (silent livelock). Same handling as #PF/#UD.

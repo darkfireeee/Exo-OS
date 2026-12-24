@@ -268,6 +268,7 @@ pub struct SyscallFrame {
     pub user_r8: u64,
     pub user_r9: u64,
     pub user_r10: u64,
+    pub user_r11: u64,
     pub user_r12: u64,
     pub user_r13: u64,
     pub user_r14: u64,
@@ -632,6 +633,7 @@ pub unsafe extern "C" fn proc_signal_on_exception_return(tcb_ptr: *mut u8, excfr
         user_r8: exc.r8,
         user_r9: exc.r9,
         user_r10: exc.r10,
+        user_r11: exc.r11,
         user_r12: exc.r12,
         user_r13: exc.r13,
         user_r14: exc.r14,
@@ -661,6 +663,7 @@ pub unsafe extern "C" fn proc_signal_on_exception_return(tcb_ptr: *mut u8, excfr
     exc_mut.r8 = frame.user_r8;
     exc_mut.r9 = frame.user_r9;
     exc_mut.r10 = frame.user_r10;
+    exc_mut.r11 = frame.user_r11;
     exc_mut.r12 = frame.user_r12;
     exc_mut.r13 = frame.user_r13;
     exc_mut.r14 = frame.user_r14;

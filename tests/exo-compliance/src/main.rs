@@ -4,6 +4,7 @@ mod devices;
 mod inet6;
 mod phoenix_qualification;
 mod raw;
+mod registers;
 mod security_and_phoenix;
 mod threads;
 mod timers;

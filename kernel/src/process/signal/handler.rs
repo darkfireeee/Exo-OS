@@ -171,7 +171,7 @@ pub const SIGNAL_FRAME_UC_OFFSET: u64 = 160;
 
 /// Registers restored from UContext on sigreturn.
 ///
-/// Returned by `verify_and_extract_uc()` after verifying magic SIG-13.
+/// Returned by `extract_and_sanitize_sigframe()` after verifying magic SIG-13.
 #[derive(Copy, Clone, Default)]
 pub struct UContextRegs {
     pub rip: u64,
@@ -184,6 +184,7 @@ pub struct UContextRegs {
     pub r8: u64,
     pub r9: u64,
     pub r10: u64,
+    pub r11: u64,
     pub r12: u64,
     pub r13: u64,
     pub r14: u64,
@@ -196,20 +197,12 @@ pub struct UContextRegs {
     pub signal_mask: u64,
 }
 
-/// Verifies magic SIG-13 and extracts registers from userspace UContext.
+/// Verifies magic SIG-13 and extracts both general registers and FPU bytes from userspace UContext.
 ///
 /// ## Security (LAC-01 / SIG-13 / SIG-14)
 /// - CONSTANT-TIME: all data is read BEFORE verifying magic.
 ///   No path allows a timing oracle on magic validity.
 /// - Returns `None` if address is invalid or if `uc_flags != SIGNAL_FRAME_MAGIC`.
-///
-/// # Safety
-/// `uc_ptr` must be a valid userspace address (verified internally).
-pub fn verify_and_extract_uc(uc_ptr: u64) -> Option<UContextRegs> {
-    extract_and_sanitize_sigframe(uc_ptr).map(|(regs, _)| regs)
-}
-
-/// Verifies magic SIG-13 in constant time and extracts both general registers and FPU bytes.
 pub fn extract_and_sanitize_sigframe(uc_ptr: u64) -> Option<(UContextRegs, [u8; 512])> {
     const USER_SPACE_TOP: u64 = 0x0000_7FFF_FFFF_F000;
     if !(0x1000..USER_SPACE_TOP).contains(&uc_ptr) {
@@ -231,6 +224,7 @@ pub fn extract_and_sanitize_sigframe(uc_ptr: u64) -> Option<(UContextRegs, [u8; 
         r8: mc.r8,
         r9: mc.r9,
         r10: mc.r10,
+        r11: mc.r11,
         r12: mc.r12,
         r13: mc.r13,
         r14: mc.r14,
@@ -406,6 +400,7 @@ pub fn setup_signal_frame(
                 r8: frame.user_r8,
                 r9: frame.user_r9,
                 r10: frame.user_r10,
+                r11: frame.user_r11,
                 r12: frame.user_r12,
                 r13: frame.user_r13,
                 r14: frame.user_r14,
@@ -459,106 +454,6 @@ pub fn setup_signal_frame(
     frame.user_rdi = sig_n as u64;
     frame.user_rsi = sig_rsp + offset_of_info();
     frame.user_rdx = sig_rsp + offset_of_uc();
-}
-
-/// Restores context after sigreturn(2).
-/// `uc_ptr` = address of UContext passed by user in rdi.
-/// Modifies `frame` to restore saved registers.
-pub fn restore_signal_frame(thread: &mut ProcessThread, frame: &mut SyscallFrame, uc_ptr: u64) {
-    const USER_SPACE_TOP: u64 = 0x0000_7FFF_FFFF_F000;
-    if !(0x1000..USER_SPACE_TOP).contains(&uc_ptr) {
-        return;
-    }
-
-    // SMAP-safe copy from userspace UContext via validated kernel physmap.
-    let Ok(uc) = crate::syscall::validation::read_user_typed::<UContext>(uc_ptr) else {
-        return;
-    };
-    let mc = &uc.uc_mcontext;
-
-    // SIG-13 (constant-time): extract data BEFORE checking magic.
-    let rip_saved = mc.rip;
-    let rsp_saved = mc.rsp;
-    let rax_saved = mc.rax;
-    let rdi_saved = mc.rdi;
-    let rsi_saved = mc.rsi;
-    let rdx_saved = mc.rdx;
-    let rcx_saved = mc.rcx;
-    let r8_saved = mc.r8;
-    let r9_saved = mc.r9;
-    let r10_saved = mc.r10;
-    let r12_saved = mc.r12;
-    let r13_saved = mc.r13;
-    let r14_saved = mc.r14;
-    let r15_saved = mc.r15;
-    let rbx_saved = mc.rbx;
-    let rbp_saved = mc.rbp;
-    let rflags_saved = mc.eflags;
-    let fs_base_saved = uc.uc_fs_base;
-    let gs_base_saved = uc.uc_gs_base;
-    let mask_saved = uc.uc_sigmask;
-    let fpregs_saved = uc._fpregs_mem;
-
-    // Constant-time magic verification (SIG-13 / SIG-14).
-    // If magic is invalid, restore nothing (sigframe attack).
-    let magic_diff = uc.uc_flags ^ (SIGNAL_FRAME_MAGIC as u64);
-    if magic_diff != 0 {
-        return;
-    }
-
-    restore_fpu_regs_from_bytes(&fpregs_saved);
-
-    // Restore registers.
-    frame.user_rip = rip_saved;
-    frame.user_rsp = rsp_saved;
-    frame.user_rax = rax_saved;
-    frame.user_rdi = rdi_saved;
-    frame.user_rsi = rsi_saved;
-    frame.user_rdx = rdx_saved;
-    frame.user_rcx = rcx_saved;
-    frame.user_r8 = r8_saved;
-    frame.user_r9 = r9_saved;
-    frame.user_r10 = r10_saved;
-    frame.user_r12 = r12_saved;
-    frame.user_r13 = r13_saved;
-    frame.user_r14 = r14_saved;
-    frame.user_r15 = r15_saved;
-    frame.user_rbx = rbx_saved;
-    frame.user_rbp = rbp_saved;
-    const RFLAGS_SAFE_MASK: u64 = 0x0000_0000_0024_0CD5;
-    const RFLAGS_FORCE_SET: u64 = 0x0000_0000_0000_0200;
-    const RFLAGS_FORCE_CLR: u64 = 0x0000_0000_0003_7100;
-    frame.user_rflags = ((rflags_saved & RFLAGS_SAFE_MASK) | RFLAGS_FORCE_SET) & !RFLAGS_FORCE_CLR;
-    frame.user_fs_base = fs_base_saved;
-    frame.user_gs_base = gs_base_saved;
-    thread.sched_tcb.fs_base = fs_base_saved;
-    thread.sched_tcb.user_gs_base = gs_base_saved;
-    thread.tls_gs_base.store(fs_base_saved, Ordering::Release);
-
-    // Restore saved signal mask and handler state on per-thread structures.
-    use super::mask::SigMask;
-    let restored_mask = SigMask::from(mask_saved);
-    thread
-        .sched_tcb
-        .signal_mask
-        .store(restored_mask.0, Ordering::Release);
-    thread.in_handler.store(0, Ordering::Release);
-    if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY
-        .find_by_pid(crate::process::core::pid::Pid(thread.sched_tcb.pid.0))
-    {
-        if pcb.thread_count.load(Ordering::Acquire) <= 1 {
-            let vaddr = pcb.signal_tcb_vaddr.load(Ordering::Acquire);
-            if (0x1000..USER_SPACE_TOP).contains(&vaddr) {
-                if let Ok(alias) =
-                    crate::syscall::validation::resolve_user_page_kernel_alias(vaddr, true)
-                {
-                    let stcb = unsafe { &*(alias as *const super::tcb::SignalTcb) };
-                    stcb.set_mask(restored_mask.0);
-                    stcb.in_handler.store(0, Ordering::Release);
-                }
-            }
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
