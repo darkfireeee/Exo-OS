@@ -49,7 +49,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | USB | ◐ | 1 | Claviers, souris, concentrateurs (HW-15) et clés (HW-22) sur contrôleur xHCI. Pas de son ni de réseau ; pas de contrôleur d'avant 2012 (EHCI, UHCI) |
-| IOMMU sur vrai matériel | ◐ | 1 | Règles permissives (HW-02, HW-03) |
+| IOMMU | ◐ | 1 | Intel VT-d : chaque appareil est enfermé dans les pages de son pilote (HW-02, HW-03). AMD-Vi : code jamais mis en marche. Rien d'essayé sur vrai matériel |
 | Mise en veille, batterie, température | ❌ | 2 | Seulement arrêt et redémarrage |
 | Économie d'énergie du processeur | 🔌 | 2 | `scheduler/energy` : la fréquence n'est jamais changée |
 | Son | ◐ | 2 | Bips et sons système. Les applications ne peuvent pas jouer de son ; ni micro, ni volume |

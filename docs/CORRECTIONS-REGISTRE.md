@@ -180,7 +180,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* `docs/ARCHITECTURE.md` en tient compte (PR 6).
 - [ ] **REG-03 — §3.2, « dépendance circulaire » : argument en partie faux.** L'image de Kernel A est embarquée dans le binaire et n'est jamais mise en cache (`forge.rs:113-122`) ; le rechargement des pilotes est inactif (PHX-08). La vraie dépendance : 7 binaires de services lus depuis ExoFS avant la première bascule (`golden_mirror.rs:154`). La décision peut rester, sa justification est à réécrire, y compris dans `docs/ARCHITECTURE.md:53`.
 - [ ] **REG-04 — §3.2, fusion `exofs/crypto` :** déjà commencée. `xchacha20`, `entropy` et `key_derivation` délèguent à `security/crypto`. Candidats à la suppression, sans référence par nom de module hors de `crypto/` (à confirmer) : `crypto_audit`, `crypto_shredding`, `key_rotation`, `object_key`, soit environ 2 200 lignes.
-- [ ] **REG-05 — §4.2, VT-d.** La lecture de la table DMAR (unités DRHD) existe déjà (`intel_vtd.rs:753`). Il manque **RMRR** (seul le type 0 est lu, `:805`) et la sortie du passthrough.
+- [x] **REG-05 — §4.2, VT-d.** La table DMAR est lue en entier : unités (DRHD) et mémoire réservée par le micrologiciel (RMRR), ouverte au seul appareil concerné. La sortie du passthrough est faite (HW-02).
 - [ ] **REG-06 — §4.1 et §6, phase 2.** La reprise par mise à mort existe maintenant (§1), donc l'injection externe sur l'image `pure` est démontrable. Annoncer ses limites dans la démo.
 - [x] **REG-07 — §2, hygiène.** `CLAIMS.md` et la version `0.2.0` sont faits. À noter comme acquis.
   *Corrigé :* acquis.
@@ -190,8 +190,14 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 ## 6. Bare-metal (F10) : pièges à ajouter
 
 - [x] **HW-01 · MAJOR · Lu — VT-d ne couvrait que les bus PCI 0 à 3.** *Déjà corrigé dans le code :* les tables des autres bus sont créées à la demande (`VTD_DYNAMIC_CONTEXT_BUSES`).
-- [ ] **HW-02 · MAJOR · Lu — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB passe en passthrough (`intel_vtd.rs:740` et `:884`).
-- [ ] **HW-03 · MAJOR · Lu — Sans passthrough matériel (`ECAP.PT`), la traduction n'est jamais activée** (`intel_vtd.rs:859`). Seul `tes=0` dans le log le signale.
+- [x] **HW-02 · MAJOR · Exécuté — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB pouvait lire et écrire toute la mémoire.
+  *Corrigé :* aucun appareil n'est plus laissé libre (`drivers/iommu/confine.rs`). Chacun n'atteint que les pages de son pilote, et rien tant qu'aucun pilote ne l'a pris. Avant de changer de mains, il est arrêté : le micrologiciel peut l'avoir laissé au travail. S'il sort de ses pages, il est coupé, son pilote est arrêté, et le journal le dit.
+  *Preuve :* l'appareil hostile `edu` essaie le noyau, la mémoire d'ExoPhoenix et une page rendue (essai F7) ; NVMe, SATA, USB, son et réseau fonctionnent enfermés.
+  *Limite :* Intel VT-d seulement. Le code AMD-Vi existe, mais n'est jamais mis en marche : sur une machine AMD, les appareils ne sont pas enfermés. Un appareil VirtIO sans `iommu_platform` passe à côté de l'IOMMU.
+- [x] **HW-03 · MAJOR · Exécuté — Sans passthrough matériel (`ECAP.PT`), la traduction n'était jamais activée.** Seul `tes=0` dans le log le signalait.
+  *Corrigé :* la traduction est toujours activée, elle n'a plus besoin de cette fonction. Essayé avec `pt=off`.
+- [x] **HW-23 · MINOR · Exécuté — Trois pilotes demandaient de la mémoire dans le mauvais sens.** USB, son et disques demandaient `0` en croyant dire « dans les deux sens » ; `0` veut dire « l'appareil ne fait que lire ». Sans effet tant que tout était permis ; une fois enfermé, le contrôleur USB était coupé à sa première écriture.
+  *Corrigé :* les sens ont des noms dans l'ABI (`DMA_TO_DEVICE`, `DMA_FROM_DEVICE`, `DMA_BOTH_WAYS`), et les pilotes les utilisent.
 - [x] **HW-04 · MAJOR · Exécuté — La SSR (`0x0100_0000`) n'était pas réservée auprès de l'UEFI.**
   *Corrigé :* `exo-boot` réserve toute la zone du noyau, SSR comprise (1 à 95 Mio), ou refuse de démarrer en nommant ce que le firmware y garde.
 - [x] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.

@@ -61,6 +61,8 @@ The Ring 0 IRQ subsystem enforces these v10 rules:
 - **No ghost, no stale ACK**: a `reg_id` is never used twice, and `wave_gen` names the interrupt that is acknowledged.
 - **Where interrupts go**: `SYS_IRQ_REGISTER` takes a registered endpoint that the driver owns (such as `21`), or one of its private channels in the high half.
 - **Re-registration hygiene**: When a restarted driver calls `SYS_IRQ_REGISTER` with `pending_acks == 0`, `overflow_count` and `handled_count` are reset and a blacklisted IOAPIC line can be unmasked.
+- **What a device may touch**: with Intel VT-d, only the pages that its driver got from `SYS_DMA_ALLOC`, and only in the direction asked for (`DMA_TO_DEVICE`, `DMA_FROM_DEVICE`, `DMA_BOTH_WAYS`). A device that goes elsewhere is cut off and its driver is killed.
+- **Reset first, DMA second**: claiming a device stops it. The driver resets it, and only then calls `SYS_PCI_BUS_MASTER` (`DeviceHandle::start_dma()`): the firmware may have left it at work on memory that it does not have any more.
 - **Teardown**: On process exit, the kernel releases MMIO (`release_all_mmio_for_pid`), DMA (`release_all_dma_for_pid`), MSI leases (`release_all_msi_for_pid`), IRQs (`revoke_all_irq`), and the PID's IOMMU domain (`release_domain_for_pid`).
 
 ---
