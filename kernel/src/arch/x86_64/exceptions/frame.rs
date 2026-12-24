@@ -154,7 +154,7 @@ pub fn queue_signal_for_current(sig: crate::process::signal::Signal) {
     // by scheduler for this CPU, alive during handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     let pid = crate::process::core::pid::Pid(tcb.pid.0);
-    let _ = crate::process::signal::delivery::send_signal_to_pid(pid, sig);
+    crate::process::signal::delivery::force_signal(pid, tcb.tid, sig);
 }
 
 /// DIAG-UD1/GP1 (bisect init termination): complete dump of fatal userspace

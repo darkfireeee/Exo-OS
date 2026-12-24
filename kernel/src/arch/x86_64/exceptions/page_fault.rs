@@ -286,9 +286,7 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
                     // SAFETY: tcb.cr3_phys is a valid PML4 of the current thread;
                     // kernel pages (code/stack/handler) are mapped in all
                     // ASes, so the switch is safe during the handler.
-                    unsafe {
-                        core::arch::asm!("mov cr3, {}", in(reg) tcb.cr3_phys & CR3_MASK, options(nostack, nomem));
-                    }
+                    unsafe { crate::arch::x86_64::write_cr3(tcb.cr3_phys & CR3_MASK) };
                 }
             }
             if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY
@@ -335,7 +333,13 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
         ctx.from_kernel = false;
     }
 
-    let result = if resolve_as_user {
+    // The page table is as it should be: the program has closed the page itself (protection keys), or
+    // the table is damaged. Trying again would never end.
+    const ERROR_RESERVED_BIT: u64 = 1 << 3;
+    const ERROR_PROTECTION_KEY: u64 = 1 << 5;
+    let result = if error_code & (ERROR_RESERVED_BIT | ERROR_PROTECTION_KEY) != 0 && !from_kernel {
+        FaultResult::Segfault { addr: fault_addr }
+    } else if resolve_as_user {
         // SAFETY: resolve_as_user implies non-null user_as_for_fault; points to
         // the UserAddressSpace of the faulting process, alive during the handler.
         let user_as = unsafe { &*user_as_for_fault };
@@ -559,10 +563,20 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
                     // former tail block is removed.)
                     out(b">\n");
                 }
+                // Virtual machines (Java, Go) and memory guards live with such faults: a program that
+                // handles them does not crash.
+                let is_handled = crate::process::core::registry::PROCESS_REGISTRY
+                    .find_by_pid(crate::process::core::pid::Pid(seg_pid))
+                    .is_some_and(|pcb| crate::process::signal::delivery::is_handled(pcb, crate::process::signal::Signal::SIGSEGV));
+                let severity = if is_handled {
+                    crate::security::shield_feed::severity::LOW
+                } else {
+                    crate::security::shield_feed::severity::CRITICAL
+                };
                 crate::security::shield_feed::push_event(
                     seg_pid,
                     crate::security::shield_feed::event_type::MEMORY,
-                    crate::security::shield_feed::severity::CRITICAL,
+                    severity,
                     0xDE, // pseudo-opcode: SIGSEGV
                     fault_addr_raw,
                     0,

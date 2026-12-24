@@ -11,7 +11,7 @@ use crate::memory::core::VirtAddr;
 use crate::memory::phys_to_virt;
 use crate::memory::virt::UserAddressSpace;
 use crate::process::core::pcb::{ProcessControlBlock, ProcessState};
-use crate::process::core::pid::Pid;
+use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::scheduler::core::task::ThreadControlBlock;
 use core::sync::atomic::Ordering;
@@ -41,21 +41,30 @@ fn signal_is_unmasked(thread: &crate::process::core::tcb::ProcessThread, sig_n: 
 /// True for a signal that would do nothing: it must not end a sleep either, nor be kept. A blocked
 /// signal is always kept: `sigtimedwait` or `signalfd` may ask for it.
 fn is_discarded(pcb: &ProcessControlBlock, thread: &crate::process::core::tcb::ProcessThread, sig_n: u8) -> bool {
-    if !signal_is_unmasked(thread, sig_n) || pcb.sig_handlers.lock().get(sig_n).kind != SigActionKind::Ignore {
-        return false;
-    }
-    // A program may also have written a handler in its own page, without telling the kernel.
+    signal_is_unmasked(thread, sig_n)
+        && pcb.sig_handlers.lock().get(sig_n).kind == SigActionKind::Ignore
+        && !has_handler_in_its_page(pcb, sig_n)
+}
+
+/// True if the program handles this signal itself.
+pub fn is_handled(pcb: &ProcessControlBlock, sig: Signal) -> bool {
+    let kind = pcb.sig_handlers.lock().get(sig.number()).kind;
+    kind == SigActionKind::User || has_handler_in_its_page(pcb, sig.number())
+}
+
+/// A program may also write a handler in a page of its own, without telling the kernel.
+fn has_handler_in_its_page(pcb: &ProcessControlBlock, sig_n: u8) -> bool {
     let page = VirtAddr::new(pcb.signal_tcb_vaddr.load(Ordering::Acquire));
     let space = pcb.address_space_ptr() as *const UserAddressSpace;
     if page.as_u64() == 0 || !page.as_u64().is_multiple_of(4096) || !page.is_user() || space.is_null() {
-        return true;
+        return false;
     }
     // SAFETY: the process is alive: its address space exists while its PCB says where it is, and the
     // lock of the kernel keeps both.
-    let Some(frame) = (unsafe { (*space).translate(page) }) else { return true };
+    let Some(frame) = (unsafe { (*space).translate(page) }) else { return false };
     // SAFETY: a whole page of this process, seen through the physmap; its fields are atomics.
     let actions = unsafe { &*(phys_to_virt(frame).as_u64() as *const super::tcb::SignalTcb) };
-    !actions.atomic_get_action(sig_n).is_some_and(|action| action.is_user())
+    actions.atomic_get_action(sig_n).is_some_and(|action| action.is_user())
 }
 
 /// Recomputes `signal_pending` from queued standard + RT signals against `mask`.
@@ -198,6 +207,23 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
         wake_thread_for_signal(&thread.sched_tcb);
     }
     Ok(())
+}
+
+/// Sends a signal caused by an instruction to the thread that ran it: no other one can do anything
+/// about it. Blocked or ignored, it kills: going back to the instruction would never end.
+pub fn force_signal(pid: Pid, tid: u64, sig: Signal) {
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(pid) else { return };
+    let thread_ptr = pcb.find_thread_by_tid(Tid(tid as u32));
+    if thread_ptr.is_null() {
+        return;
+    }
+    // SAFETY: the thread that runs on this processor, inside its own exception.
+    let thread = unsafe { &*thread_ptr };
+    let sig_n = sig.number();
+    let is_ignored = pcb.sig_handlers.lock().get(sig_n).kind == SigActionKind::Ignore;
+    let is_useless = !signal_is_unmasked(thread, sig_n) || is_ignored && !has_handler_in_its_page(pcb, sig_n);
+    let sent = if is_useless { Signal::SIGKILL.number() } else { sig_n };
+    send_signal_to_tcb(thread, sent, SigInfo::kernel(sig_n));
 }
 
 /// Sends a signal directly to a known scheduler TCB.
