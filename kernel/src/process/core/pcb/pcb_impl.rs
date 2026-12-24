@@ -55,7 +55,9 @@ impl ProcessControlBlock {
         cr3: u64,
         addr_space: usize,
     ) -> Option<Box<Self>> {
-        let files = OpenFileTable::try_new(fd_limit)?;
+        // Running out of memory is an error here, not the end of the kernel.
+        let files = Arc::try_new(SpinLock::new(OpenFileTable::try_new(fd_limit)?)).ok()?;
+        let cap_table = try_box_new(CapTable::new())?;
         try_box_new(ProcessControlBlock {
             pid,
             name: SpinLock::new([0u8; PROCESS_NAME_LEN]),
@@ -76,7 +78,7 @@ impl ProcessControlBlock {
             threads: SpinLock::new(Vec::new()),
             creds: SpinLock::new(creds),
             euid_atomic: AtomicU32::new(creds.euid),
-            files: Arc::new(SpinLock::new(files)),
+            files,
             address_space: AtomicUsize::new(addr_space),
             as_lock: SpinLock::new(()),
             cr3: AtomicU64::new(cr3),
@@ -96,7 +98,7 @@ impl ProcessControlBlock {
             net_ns: 0,
             uts_ns: 0,
             user_ns: 0,
-            cap_table: Box::new(CapTable::new()),
+            cap_table,
         })
     }
 

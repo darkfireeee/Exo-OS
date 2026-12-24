@@ -1,0 +1,207 @@
+//! What happens when user memory runs out: the program that holds the most memory dies, not the
+//! one that asks for the last page.
+//!
+//! The page fault handler calls [`relieve`]. While the victim dies, the program that asked runs
+//! its instruction again: it goes on as soon as there is a free page.
+
+use super::core::pcb::{ProcessControlBlock, ProcessState};
+use super::core::pid::{Pid, TID_ALLOCATOR};
+use super::core::registry::PROCESS_REGISTRY;
+use super::signal::default::Signal;
+use super::signal::delivery::send_signal_to_pid;
+use crate::memory::physical::stats;
+use crate::memory::virt::address_space::fork_impl;
+use crate::memory::virt::UserAddressSpace;
+use crate::rust_core::sync::atomic::Ordering;
+use crate::security::ipc_policy::{service_class_of, ServiceClass};
+use spin::Mutex;
+
+/// A victim that still holds its memory after that is left aside for another one.
+const GIVE_UP_NS: u64 = 2_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relief {
+    /// A program is dying: run the instruction again.
+    Retry,
+    /// The caller is the one that has to die.
+    KillCaller,
+}
+
+static VICTIM: Mutex<Option<(Pid, u64)>> = Mutex::new(None);
+
+/// Pages that only the kernel may take, 1/64 of the memory (from 8 to 64 MiB). Without them, a
+/// program could make the kernel fail in the middle of anything.
+pub fn kernel_reserve_pages() -> usize {
+    (stats::total_pages() / 64).clamp(2048, 16384)
+}
+
+/// True if a user program may take one more page.
+#[inline]
+pub fn user_page_available() -> bool {
+    stats::free_pages() > kernel_reserve_pages()
+}
+
+/// Asks for a page to finish a system call. The call cannot wait for a victim to die: it may take
+/// half of the reserve, and memory is freed behind it.
+pub fn page_for_system_call() -> bool {
+    if user_page_available() {
+        return true;
+    }
+    let caller = crate::scheduler::core::switch::current_thread_raw();
+    if caller.is_null() {
+        return true;
+    }
+    // SAFETY: the thread that runs on this CPU.
+    let caller = Pid(unsafe { (*caller).pid.0 });
+    if relieve(caller) == Relief::KillCaller {
+        // It ends on the way back to user mode, whatever this call answers.
+        let _ = send_signal_to_pid(caller, Signal::SIGKILL);
+    }
+    stats::free_pages() > kernel_reserve_pages() / 2
+}
+
+/// True if `parent` may create a process or a thread. Programs leave some room, so that a dead
+/// service can always be started again. When there are many threads, they stop well before the
+/// memory is full: against thousands of small processes, killing the biggest one is useless.
+pub fn may_create_thread(parent: Pid) -> bool {
+    const FOR_SERVICES: u32 = 128;
+    const MANY: u32 = 256;
+    if service_class_of(parent) != ServiceClass::Unknown {
+        return true;
+    }
+    let few = TID_ALLOCATOR.current_count() < MANY;
+    let enough_memory = if few { user_page_available() } else { stats::free_pages() > stats::total_pages() / 8 };
+    TID_ALLOCATOR.has_room(FOR_SERVICES) && enough_memory
+}
+
+pub fn relieve(caller: Pid) -> Relief {
+    let now = crate::scheduler::timer::clock::monotonic_ns();
+    let mut victim = VICTIM.lock();
+    let mut stuck = None;
+    if let Some((pid, since)) = *victim {
+        if holds_memory(pid) {
+            if now.saturating_sub(since) < GIVE_UP_NS {
+                return if pid == caller { Relief::KillCaller } else { Relief::Retry };
+            }
+            stuck = Some(pid);
+        }
+    }
+
+    let mut best = Best::default();
+    PROCESS_REGISTRY.for_each(|pcb| {
+        if pcb.pid.0 > 1 && Some(pcb.pid) != stuck {
+            if let Some(pages) = pages_held(pcb.pid) {
+                best.see(pcb.pid, pages, service_class_of(pcb.pid) != ServiceClass::Unknown);
+            }
+        }
+    });
+    let Some(chosen) = best.pid else {
+        return Relief::KillCaller;
+    };
+    *victim = Some((chosen, now));
+    drop(victim);
+    report(chosen, best.pages);
+    if chosen == caller || send_signal_to_pid(chosen, Signal::SIGKILL).is_err() {
+        return Relief::KillCaller;
+    }
+    Relief::Retry
+}
+
+/// The best victim seen so far.
+#[derive(Default)]
+struct Best {
+    pid: Option<Pid>,
+    pages: u64,
+    weight: u64,
+}
+
+impl Best {
+    fn see(&mut self, pid: Pid, pages: u64, is_service: bool) {
+        // A service is restarted, but every program loses it for a while: it has to hold eight
+        // times more than a program to be chosen.
+        let weight = if is_service { pages / 8 } else { pages };
+        if weight > self.weight {
+            *self = Self { pid: Some(pid), pages, weight };
+        }
+    }
+}
+
+/// The address space of a process that is not dead yet.
+fn space_of(pcb: &ProcessControlBlock) -> Option<&UserAddressSpace> {
+    let space = pcb.address_space.load(Ordering::Acquire) as *const UserAddressSpace;
+    if space.is_null() || matches!(pcb.state(), ProcessState::Zombie | ProcessState::Dead) {
+        return None;
+    }
+    // SAFETY: published by `exec` or `fork`, and freed after the process has become a zombie or
+    // under `as_lock`, which the callers hold.
+    Some(unsafe { &*space })
+}
+
+fn holds_memory(pid: Pid) -> bool {
+    PROCESS_REGISTRY.find_by_pid(pid).is_some_and(|pcb| {
+        let _lock = pcb.as_lock.try_lock();
+        space_of(pcb).is_some()
+    })
+}
+
+/// Pages that the death of the process would free. `None` if it is dead, or if its tables are
+/// being changed: by the caller, or for a moment by another CPU.
+fn pages_held(pid: Pid) -> Option<u64> {
+    let pcb = PROCESS_REGISTRY.find_by_pid(pid)?;
+    let _lock = pcb.as_lock.try_lock()?;
+    let space = space_of(pcb)?;
+    let _tables = space.try_lock_pt()?;
+    // SAFETY: the tables stay as they are, thanks to the two locks.
+    Some(unsafe { fork_impl::count_own_pages(space.pml4_phys()) })
+}
+
+fn report(pid: Pid, pages: u64) {
+    use crate::arch::x86_64::terminal::debug_write;
+    let number = |mut value: u64| {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        debug_write(&digits[at..]);
+    };
+    debug_write(b"\nmemory: none left, killing pid ");
+    number(pid.0.into());
+    debug_write(b" which holds ");
+    number(pages / 256);
+    debug_write(b" MiB\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn victim(processes: &[(u32, u64, bool)]) -> Option<u32> {
+        let mut best = Best::default();
+        for &(pid, pages, service) in processes {
+            best.see(Pid(pid), pages, service);
+        }
+        best.pid.map(|pid| pid.0)
+    }
+
+    #[test]
+    fn the_biggest_program_dies_before_any_service() {
+        assert_eq!(victim(&[(5, 900, true), (40, 200, false), (41, 300, false), (42, 1, false)]), Some(41));
+        // Hidden behind many small ones.
+        let mut many: alloc::vec::Vec<_> = (100..2000).map(|pid| (pid, 2, false)).collect();
+        many.push((2000, 3, false));
+        assert_eq!(victim(&many), Some(2000));
+    }
+
+    #[test]
+    fn a_service_that_leaks_does_not_kill_everyone_else() {
+        assert_eq!(victim(&[(5, 100_000, true), (40, 200, false)]), Some(5));
+        assert_eq!(victim(&[(5, 7, true), (6, 0, false)]), None);
+        assert_eq!(victim(&[]), None);
+    }
+}

@@ -100,7 +100,14 @@ pub fn wait_for_vfork_completion(
     caller_tcb: &mut ThreadControlBlock,
 ) -> Result<(), ()> {
     while !vfork_completion_reached(child_pid) {
-        let _ = unsafe { VFORK_WAIT_QUEUE.wait_interruptible(caller_tcb as *mut _) };
+        // SAFETY: the TCB of the caller, which runs.
+        let woken = unsafe { VFORK_WAIT_QUEUE.wait_interruptible(caller_tcb as *mut _) };
+        if !woken {
+            // A signal is pending: it has to wait, since the child still uses this memory. The
+            // queue does not block with a pending signal, a timer does: without it, the child
+            // would never run.
+            crate::scheduler::timer::sleep_ns(1_000_000);
+        }
     }
     Ok(())
 }
@@ -444,6 +451,10 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         return Err(ForkError::UnsupportedFlag);
     }
 
+    if !crate::process::oom::may_create_thread(parent_pcb.pid) {
+        return Err(ForkError::PidExhausted);
+    }
+
     // 1. Allocate child PID + TID.
     let child_pid_raw = PID_ALLOCATOR.alloc().map_err(|_| ForkError::PidExhausted)?;
     let child_tid_raw = TID_ALLOCATOR.alloc().map_err(|_| {
@@ -673,14 +684,13 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     // (gc/import/snapshot/admin = PRIVILEGED_RIGHTS): these only propagate
     // through explicit grant/delegation. Prevents any fork (shell, app)
     // from inheriting init's FS admin.
-    child_pcb.cap_table =
-        alloc::boxed::Box::new(crate::security::capability::CapTable::inherit_from_masked(
-            &parent_pcb.cap_table,
-            crate::security::capability::Rights::from_bits_truncate(
-                crate::fs::exofs::core::rights::PRIVILEGED_RIGHTS,
-            ),
-            crate::security::capability::CapObjectType::FileInode,
-        ));
+    *child_pcb.cap_table = crate::security::capability::CapTable::inherit_from_masked(
+        &parent_pcb.cap_table,
+        crate::security::capability::Rights::from_bits_truncate(
+            crate::fs::exofs::core::rights::PRIVILEGED_RIGHTS,
+        ),
+        crate::security::capability::CapObjectType::FileInode,
+    );
 
     // FIX-SEC-T1.1: child inherits AT LEAST zero-trust restrictions
     // (sandbox/pledge) from parent — a sandboxed process cannot escape them

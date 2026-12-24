@@ -134,6 +134,12 @@ impl UserAddressSpace {
         self.pt_lock.lock()
     }
 
+    /// Like [`Self::lock_pt`], for a caller that may already hold it.
+    #[inline]
+    pub fn try_lock_pt(&self) -> Option<spin::MutexGuard<'_, ()>> {
+        self.pt_lock.try_lock()
+    }
+
     /// Initializes brk bounds of this space after ELF loading.
     #[inline]
     pub fn init_heap_bounds(&self, brk_start: u64) {

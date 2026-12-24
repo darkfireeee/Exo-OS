@@ -6,6 +6,7 @@
 //! 100% compliant. 0 TODO, 0 STUB.
 
 use crate::drivers;
+use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::core::pcb::{process_flags, ProcessControlBlock, ProcessState};
 use crate::process::core::tcb::ProcessThread;
 use crate::process::signal::default::Signal;
@@ -37,6 +38,39 @@ fn halt_forever() -> ! {
         unsafe {
             crate::arch::x86_64::halt_once();
         }
+    }
+}
+
+/// Gives back the user pages at once: a parent that never collects its dead children must not
+/// keep their memory.
+fn release_memory(pcb: &ProcessControlBlock) {
+    if pcb.flags.load(Ordering::Acquire) & process_flags::VFORK_SHARED_AS != 0 {
+        return;
+    }
+    let _space = pcb.as_lock.lock();
+    let space = pcb.address_space.load(Ordering::Acquire) as *const crate::memory::virt::UserAddressSpace;
+    if space.is_null() {
+        return;
+    }
+    // A `vfork` child may still run in this memory, if its parent was killed: it becomes the
+    // owner, and frees it in its turn.
+    let mut heir = None;
+    PROCESS_REGISTRY.for_each(|other| {
+        let shares = other.flags.load(Ordering::Acquire) & process_flags::VFORK_SHARED_AS != 0;
+        if shares && other.pid != pcb.pid && other.address_space.load(Ordering::Acquire) == space as usize {
+            heir = Some(other.pid);
+        }
+    });
+    if let Some(heir) = heir.and_then(|pid| PROCESS_REGISTRY.find_by_pid(pid)) {
+        pcb.address_space.store(0, Ordering::Release);
+        heir.flags.fetch_and(!process_flags::VFORK_SHARED_AS, Ordering::AcqRel);
+        return;
+    }
+    // SAFETY: freed only when the parent collects this process, which is not a zombie yet. Its
+    // last thread is here for good, and the lock keeps new readers of its memory away.
+    unsafe {
+        (*space).wait_remote_unpinned();
+        crate::memory::virt::address_space::fork_impl::release_user_pages((*space).pml4_phys());
     }
 }
 
@@ -97,6 +131,7 @@ fn mark_exit(
                 data: (pcb.pid.0 as u64) | ((exit_status as u64) << 32),
             },
         );
+        release_memory(pcb);
         let ppid = pcb.ppid();
         if ppid.0 != 0 {
             let _ = send_signal_to_pid(ppid, Signal::SIGCHLD);

@@ -401,6 +401,78 @@ fn repoint_table_entry(src_entry: PageTableEntry, new_phys: PhysAddr) -> PageTab
     PageTableEntry::from_raw(new_phys.as_u64() | (src_entry.raw() & ENTRY_FLAG_MASK))
 }
 
+/// Frees the user pages of a dead process at once. The top table stays: it may be the current
+/// one, and the parent frees it with the descriptor when it collects the exit status.
+///
+/// # Safety
+/// No thread of the process will run in user mode again, and nobody else reads these tables.
+pub unsafe fn release_user_pages(root_pml4_phys: PhysAddr) {
+    let flush = || shootdown_sync(TlbFlushType::All, crate::arch::x86_64::smp::percpu::cpu_count());
+    let pml4 = phys_to_table_mut(root_pml4_phys);
+    // The kernel runs at the bottom of the lower half: its first entry has to stay, and only
+    // the user pages next to the kernel go.
+    if pml4[0].is_present() && !pml4[0].is_huge() {
+        release_user_leaves(pml4[0].phys_addr(), 3);
+        flush();
+    }
+    for l4_idx in 1..256 {
+        let entry = pml4[l4_idx];
+        if entry.is_present() && !entry.is_huge() && entry.is_user() {
+            pml4[l4_idx] = PageTableEntry::from_raw(0);
+            flush();
+            free_pdpt_tree(entry.phys_addr());
+        }
+    }
+}
+
+/// Frees the user pages below a table, and keeps the tables.
+unsafe fn release_user_leaves(table_phys: PhysAddr, level: usize) {
+    let table = phys_to_table_mut(table_phys);
+    for idx in 0..512 {
+        let entry = table[idx];
+        if !entry.is_present() && !(level == 1 && entry.is_prot_none()) {
+            continue;
+        }
+        if level > 1 && !entry.is_huge() {
+            release_user_leaves(entry.phys_addr(), level - 1);
+        } else if entry.is_user() {
+            table[idx] = PageTableEntry::from_raw(0);
+            if level == 1 {
+                release_leaf_frame(entry);
+            } else {
+                release_huge_frame(entry, 9 * (level - 1));
+            }
+        }
+    }
+}
+
+/// Number of pages, tables included, that `release_user_pages` would free: those that no other
+/// process shares.
+///
+/// # Safety
+/// The tables must stay as they are during the call.
+pub unsafe fn count_own_pages(root_pml4_phys: PhysAddr) -> u64 {
+    unsafe fn count(table_phys: PhysAddr, level: u32) -> u64 {
+        let table = phys_to_table_ref(table_phys);
+        let mut pages = 1;
+        for idx in 0..512 {
+            let entry = table[idx];
+            if !entry.is_present() && !(level == 1 && entry.is_prot_none()) {
+                continue;
+            }
+            if level > 1 && !entry.is_huge() {
+                pages += count(entry.phys_addr(), level - 1);
+            } else if entry.is_user() && !entry.is_pinned() {
+                let own = entry.frame_or_prot_none().is_some_and(|f| COW_TRACKER.ref_count(f) <= 1);
+                pages += u64::from(own) << (9 * (level - 1));
+            }
+        }
+        pages
+    }
+    let pml4 = phys_to_table_ref(root_pml4_phys);
+    (0..256).map(|i| pml4[i]).filter(|e| e.is_present() && !e.is_huge()).map(|e| count(e.phys_addr(), 3)).sum()
+}
+
 unsafe fn free_userspace_tables(root_pml4_phys: PhysAddr) {
     let pml4 = phys_to_table_ref(root_pml4_phys);
     for l4_idx in 0..256 {

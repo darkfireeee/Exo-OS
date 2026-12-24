@@ -177,6 +177,23 @@ pub fn debug_user_page_fault(
 }
 
 
+/// No page for the current program: either it dies, or another one does and this one runs its
+/// instruction again after letting the others run.
+fn make_room_or_die() {
+    use crate::process::core::pid::Pid;
+    use crate::process::oom::{relieve, Relief};
+    let tcb_raw = current_tcb_raw_checked();
+    if tcb_raw == 0 {
+        return;
+    }
+    // SAFETY: the thread that runs on this CPU, alive during the handler.
+    let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
+    if relieve(Pid(tcb.pid.0)) == Relief::KillCaller {
+        queue_signal_for_current(crate::process::signal::Signal::SIGKILL);
+    }
+    tcb.request_preemption();
+}
+
 /// #PF Handler — Page Fault
 ///
 /// Dispatcher to memory/ subsystem handlers:
@@ -315,7 +332,7 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
         // SAFETY: resolve_as_user implies non-null user_as_for_fault; points to
         // the UserAddressSpace of the faulting process, alive during the handler.
         let user_as = unsafe { &*user_as_for_fault };
-        let user_alloc = UserFaultAllocator::new(user_as);
+        let user_alloc = UserFaultAllocator::new(user_as, frame.from_userspace());
         crate::memory::virt::fault::handler::handle_page_fault(&ctx, &user_alloc)
     } else {
         crate::memory::virt::fault::handler::handle_page_fault(&ctx, &KERNEL_FAULT_ALLOC)
@@ -550,11 +567,14 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
             }
         }
         FaultResult::Oom { addr } => {
+            let _ = addr;
+            let cpu_id = crate::arch::x86_64::cpu::topology::current_cpu_id().0 as usize;
             if frame.from_userspace() {
-                // Out of memory — OOM killer notified userspace side.
-                let _ = addr;
-                queue_signal_for_current(crate::process::signal::Signal::SIGKILL);
+                make_room_or_die();
                 exception_return_to_user(frame);
+            } else if crate::syscall::fixup::fixup_lookup(cpu_id).is_some() {
+                // A system call copying from or to user memory: it answers EFAULT.
+                crate::syscall::fixup::fixup_signal_fault(cpu_id);
             } else {
                 kernel_fault_exception("#PF kernel : OOM", frame);
             }

@@ -562,7 +562,7 @@ fn resolve_user_page(
         FaultCause::Read
     };
     let ctx = FaultContext::new(page_addr, cause, false).with_vma(vma);
-    let alloc = UserFaultAllocator::new(user_as);
+    let alloc = UserFaultAllocator::new(user_as, false);
     match handle_page_fault(&ctx, &alloc) {
         FaultResult::Handled => {}
         _ => {

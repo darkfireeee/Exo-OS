@@ -102,14 +102,9 @@ fn try_process_thread_box(
 
 /// Kernel stack size per thread.
 ///
-/// Critical userspace paths (fork/exec/IPC) traverse enough kernel
-/// Rust for 16 KiB to be fragile in debug. The `do_fork` path (CoW clone,
-/// fds clone, namespaces, credentials, identity BLAKE3 hash) alone
-/// consumes ~56–64 KiB in debug build: 64 KiB overflowed the guard page by ~360
-/// bytes (kernel overflow → ExoPhoenix). 256 KiB keeps a comfortable margin
-/// for nested forks (fork→execve) while remaining modest (vmalloc, 256
-/// MiB RAM, a few dozen threads).
-pub const KSTACK_SIZE: usize = 256 * 1024;
+/// Measured on the whole attack and compliance suites: 41 KiB at most in release. A debug
+/// build takes much more: 64 KiB were not enough for `do_fork`.
+pub const KSTACK_SIZE: usize = if cfg!(debug_assertions) { 256 * 1024 } else { 128 * 1024 };
 const KSTACK_PAGE_SIZE: usize = crate::memory::core::constants::PAGE_SIZE;
 const KSTACK_USABLE_PAGES: usize = KSTACK_SIZE / KSTACK_PAGE_SIZE;
 const KSTACK_TOTAL_PAGES: usize = KSTACK_USABLE_PAGES + 2;

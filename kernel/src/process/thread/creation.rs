@@ -182,6 +182,9 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
     if params.child_rsp == 0 {
         return Err(ThreadCreateError::StackSetupFailed);
     }
+    if !crate::process::oom::may_create_thread(pcb.pid) {
+        return Err(ThreadCreateError::TidExhausted);
+    }
 
     let tid_raw = TID_ALLOCATOR
         .alloc()
@@ -263,6 +266,9 @@ pub fn create_thread(params: &ThreadCreateParams) -> Result<ThreadHandle, Thread
     // Reject if process is exiting or execing.
     if pcb.is_exiting() || (pcb.flags.load(Ordering::Acquire) & process_flags::EXECING) != 0 {
         return Err(ThreadCreateError::ProcessExiting);
+    }
+    if !crate::process::oom::may_create_thread(pcb.pid) {
+        return Err(ThreadCreateError::TidExhausted);
     }
 
     // 1. Allocate TID.
