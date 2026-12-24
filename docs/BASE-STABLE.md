@@ -40,8 +40,8 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
 | Réseau | Politique signée appliquée, TLS 1.3 client et serveur | `network` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
-| Sécurité | 35 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC et programmes simultanés | `security-audit` |
-| Processeur | Les programmes se répartissent sur tous les cœurs | `security-audit` (VAR-30), `load` |
+| Sécurité | 37 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs | `security-audit` (VAR-30), `load` |
 | Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |
 | Arrêt | `poweroff` et `reboot` enregistrent tout ; le journal dit si la machine s'est mal arrêtée | `stop-and-journal` |
 | Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` | `verified-boot` |

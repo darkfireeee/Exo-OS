@@ -7,7 +7,7 @@ La liste est faite jusqu'au Wi-Fi, avec deux réserves :
 - **Le Wi-Fi ne marche pas encore.** Sa partie logicielle est faite et vérifiée contre le vrai programme des bornes, mais il n'y a aucun pilote de carte. Ni QEMU ni Bochs n'ont de carte Wi-Fi : j'aurais dû l'écrire sans jamais pouvoir l'essayer.
 - **Rien n'a été essayé sur un vrai PC.** QEMU et Bochs restent des émulateurs.
 
-@RESULT@
+Vérification complète de `a59b4e16` : **69 contrôles sur 69**, 2 431 tests unitaires. Un essai long a ensuite montré deux défauts critiques que ces contrôles ne voyaient pas. Ils sont corrigés, et l'essai est devenu un contrôle permanent.
 
 La PR : [darkfireeee/Exo-OS#15](https://github.com/darkfireeee/Exo-OS/pull/15).
 
@@ -20,18 +20,20 @@ La PR : [darkfireeee/Exo-OS#15](https://github.com/darkfireeee/Exo-OS/pull/15).
 | 3 | Mémoire pleine : tuer le plus gros programme | Fait | |
 | 4 | USB : clavier, souris, concentrateurs | Fait | Clés USB |
 | 5 | Cartes réseau de PC récents | Intel seulement | Realtek : aucun émulateur ne l'a. Des Intel ajoutées, seule la 82574L est essayée |
-| 6 | Programmes signés, ancien noyau refusé | Fait | Adresse aléatoire du noyau (KASLR), réglages de `/etc` |
+| 6 | Programmes signés, ancien noyau refusé | Fait | Adresse aléatoire du noyau (KASLR) |
 | 7 | Réseau rapide et connexions non devinables | Fait | IPv6, heure par le réseau, multicast |
 | 8 | Fichiers contrôlés, droits et dates gardés | Fait | Réparer un disque abîmé |
 | 9 | Appels Linux manquants (minuteries, signaux, `pidfd`) | Fait | `clone3`, `getrusage` |
 | 10 | Shell, commandes, journal sur disque | Fait | `$( )`, fonctions, `sed`, `awk`, éditeur de texte |
-| 11 | Utiliser tous les cœurs | Fait | Un seul programme n'utilise encore qu'un cœur |
+| 11 | Utiliser tous les cœurs, aussi pour les fils d'un même programme | Fait | Un seul cœur à la fois dans le noyau |
 | 12 | Wi-Fi | **À moitié** | Pilote d'une carte, WPA3 |
 
 ## Les défauts les plus graves trouvés en attaquant
 
 Aucun n'était dans la liste : ce sont les attaques qui les ont montrés.
 
+- **Un programme pouvait faire prendre au noyau ses propres données à une adresse de son choix**, dès que l'horloge sonnait au mauvais instant. Seule une protection du processeur (SMAP) l'empêchait de prendre le contrôle de la machine.
+- **La machine se figeait** pendant une bascule ExoPhoenix sous forte charge.
 - **Un programme pouvait bloquer toute la machine 10 s** avec une seule instruction interdite.
 - **Une page partagée pouvait être remplacée par des zéros** quand le noyau y écrivait après un `fork`.
 - **`exo-boot` effaçait la première entrée de démarrage du PC** : Windows ou un autre système aurait pu ne plus démarrer.
@@ -43,9 +45,10 @@ Tout est dans [CORRECTIONS-REGISTRE.md](../../CORRECTIONS-REGISTRE.md) et [CORRE
 
 ## Comment chaque correction a été attaquée
 
-- **34 paliers d'attaque** dans le système en marche, sur quatre cœurs. Les cinq derniers sont nouveaux : pages partagées, signaux, fichiers privés, minuteries, programmes simultanés.
+- **37 paliers d'attaque** dans le système en marche, sur quatre cœurs. Les huit derniers sont nouveaux : pages partagées, signaux, fichiers privés, minuteries, programmes simultanés, fautes sous interruptions, appareils demandés par un programme ordinaire, fils simultanés.
+- **Un essai long** : quatre cœurs chargés, des bascules ExoPhoenix et des attaques ensemble.
 - **Coupures de courant** pendant l'écriture, sur quatre sortes de disques.
-- **15 essais de démarrage** : noyau modifié, programme modifié, ancien noyau, etc.
+- **17 essais de démarrage** : noyau modifié, programme ou réglage modifié, ancien noyau, clé USB, etc.
 - **Un vrai Linux en face** pour le réseau, avec 20 ms de distance et 1 % de paquets perdus.
 - **Le vrai `sh`** et les vraies commandes de Linux, pour comparer les résultats du shell.
 - **Le vrai `hostapd`** pour le Wi-Fi, avec un attaquant au milieu.

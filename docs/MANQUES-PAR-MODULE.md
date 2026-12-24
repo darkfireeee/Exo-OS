@@ -74,9 +74,8 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Plusieurs cœurs **pour un même programme** | ❌ | 2 | Depuis le 24 décembre 2026, les programmes se répartissent sur tous les cœurs, mais tous les fils d'un programme restent sur le même |
 | Plusieurs cœurs dans le noyau à la fois | ❌ | 3 | Un seul verrou pour tout le noyau : les programmes qui l'appellent sans cesse s'attendent |
-| Déplacer un programme déjà lancé vers un cœur plus libre | ❌ | 3 | Le cœur est choisi au lancement |
+| Déplacer un fil déjà lancé vers un cœur plus libre | ❌ | 3 | Le cœur est choisi au lancement |
 | Adresse du noyau aléatoire (KASLR) | 🔌 | 1 | `exo-boot` sait le faire, mais le noyau est lié à une adresse fixe. À faire **avec** ExoPhoenix : l'image de secours, la fenêtre partagée à 16 Mio et la réparation du code supposent cette adresse |
 | Mémoire d'échange (swap) | 🔌 | 3 | Aucun disque ne s'y enregistre |
 
@@ -84,7 +83,6 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Fichiers de réglages signés | ❌ | 2 | Les **programmes** du disque sont signés depuis le 24 décembre 2026 (SEC-05). Les réglages de `/etc` ne le sont pas, sauf la politique réseau et les certificats |
 | Protection matérielle des retours (CET) | ❌ | 2 | HW-08 |
 | Puce TPM | ❌ | 2 | Les mesures de démarrage sont simulées en mémoire |
 | Second noyau (Kernel B) | 🔌 | 2 | PHX-05 : le noyau se répare lui-même, le second ne tourne pas |
