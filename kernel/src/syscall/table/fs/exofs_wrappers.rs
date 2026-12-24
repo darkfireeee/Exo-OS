@@ -1,5 +1,10 @@
 //! # syscall/table/fs/exofs_wrappers.rs — Wrappers for native ExoFS calls
 
+use crate::syscall::fs_bridge;
+use crate::syscall::numbers::*;
+use crate::syscall::table::common::*;
+use crate::fs::exofs::syscall::validation::exofs_err_to_errno;
+
 pub use crate::fs::exofs::syscall::{
     sys_exofs_epoch_commit, sys_exofs_gc_trigger, sys_exofs_get_content_hash,
     sys_exofs_object_create,
@@ -22,4 +27,32 @@ pub fn sys_exofs_object_set_meta_abi(
     _a6: u64,
 ) -> i64 {
     sys_exofs_object_set_meta(args_ptr, cap_token)
+}
+
+/// Checks the disk (`fs/exofs/recovery/check.rs`), and repairs it with `DISK_CHECK_REPAIR`: `root` only.
+/// Writes what it finds as lines of text. Returns their length, plus `DISK_CHECK_MORE` if it has to
+/// be called again.
+pub fn sys_exofs_disk_check(flags: u64, buffer: u64, length: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    use crate::fs::exofs::recovery::check;
+    stat_inc(SYS_EXOFS_DISK_CHECK);
+    if !fs_bridge::caller_has_root_creds(current_pid_u32()) {
+        return EPERM;
+    }
+    let start = match flags {
+        0 => None,
+        DISK_CHECK_START => Some(false),
+        flags if flags == DISK_CHECK_START | DISK_CHECK_REPAIR => Some(true),
+        _ => return EINVAL,
+    };
+    if length == 0 || length > u32::MAX as u64 {
+        return EINVAL;
+    }
+    let (text, is_done) = match check::next_text(start, length as usize) {
+        Ok(next) => next,
+        Err(error) => return exofs_err_to_errno(error),
+    };
+    if crate::syscall::validation::copy_to_user(buffer as *mut u8, text.as_ptr(), text.len()).is_err() {
+        return EFAULT;
+    }
+    text.len() as i64 | if is_done { 0 } else { DISK_CHECK_MORE as i64 }
 }

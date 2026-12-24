@@ -254,6 +254,26 @@ pub(crate) fn reset_state() {
     virtio_adapter::clear_global_disk_for_test();
 }
 
+/// Damages every entry of the first block of a catalog: no content can be proved any more.
+pub(crate) fn spoil_entries(first_block: &mut [u8]) {
+    first_block[72..].iter_mut().for_each(|byte| *byte ^= 0x5A);
+}
+
+/// Turns the first block of a catalog into one of a system with another version: its checksum is good.
+pub(crate) fn as_version(first_block: &mut [u8], version: u16) {
+    first_block[4..6].copy_from_slice(&version.to_le_bytes());
+    let length = u64::from_le_bytes(first_block[32..40].try_into().unwrap()) as usize;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&first_block[..40]);
+    hasher.update(&first_block[72..length]);
+    first_block[40..72].copy_from_slice(hasher.finalize().as_bytes());
+}
+
+/// Uses a disk of an earlier start.
+pub(crate) fn use_disk(device: Arc<MockBlockDevice>) {
+    virtio_adapter::set_global_disk_for_test(device);
+}
+
 pub(crate) fn install_mock_disk(block_size: u32, blocks: usize) -> Arc<MockBlockDevice> {
     let device = Arc::new(MockBlockDevice::new(block_size, blocks));
     virtio_adapter::set_global_disk_for_test(device.clone());

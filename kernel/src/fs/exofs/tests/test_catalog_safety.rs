@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::support::{install_mock_disk, reset_state, DiskOp, FailMode, MockBlockDevice};
+use super::support::{as_version, install_mock_disk, reset_state, spoil_entries, DiskOp, FailMode, MockBlockDevice};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{
     BlobId, DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, ObjectId,
@@ -230,6 +230,7 @@ fn test_corrupted_catalog_magic() {
     for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
         let mut header_block = read_raw_block(lba);
         header_block[0] ^= 0x01;
+        spoil_entries(&mut header_block);
         write_raw_block(lba, &header_block);
     }
 
@@ -248,10 +249,20 @@ fn test_corrupted_catalog_version() {
     let payload = alloc::vec![0x42u8; BLOCK_SIZE_4K as usize];
     assert!(object_store::persist_blob_data_if_disk(id, &payload, true).expect("persist"));
 
-    // Change the on-disk catalog version (bytes 4..6) to an unsupported value in both copies.
+    // Only the version is damaged, and the checksum says so: nothing is lost.
     for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
         let mut header_block = read_raw_block(lba);
         header_block[4..6].copy_from_slice(&99u16.to_le_bytes());
+        write_raw_block(lba, &header_block);
+    }
+    reset_ram_state();
+    assert_eq!(boot_recovery_sequence(), Ok(()));
+    assert_eq!(object_store::load_blob_data_if_available(&id).expect("load"), Some(payload));
+
+    // A catalog that another version of the system has written in both copies.
+    for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
+        let mut header_block = read_raw_block(lba);
+        as_version(&mut header_block, 99);
         write_raw_block(lba, &header_block);
     }
 
@@ -277,6 +288,7 @@ fn test_truncated_catalog_structure() {
     for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
         let mut header_block = read_raw_block(lba);
         header_block[16..20].copy_from_slice(&100_000u32.to_le_bytes());
+        spoil_entries(&mut header_block);
         write_raw_block(lba, &header_block);
     }
 
@@ -349,6 +361,7 @@ fn test_lookup_after_failed_catalog() {
     for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
         let mut header_block = read_raw_block(lba);
         header_block[0] ^= 0x01;
+        spoil_entries(&mut header_block);
         write_raw_block(lba, &header_block);
     }
 
@@ -988,6 +1001,7 @@ fn test_ensure_no_writes_after_failed_mount() {
     for lba in [TEST_CATALOG_LBA, TEST_CATALOG_COPY_B_LBA] {
         let mut header_block = read_raw_block(lba);
         header_block[0] ^= 0x01;
+        spoil_entries(&mut header_block);
         write_raw_block(lba, &header_block);
     }
 

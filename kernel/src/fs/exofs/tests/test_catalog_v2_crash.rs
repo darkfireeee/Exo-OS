@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::support::{
+    as_version, spoil_entries,
     install_mock_disk, reset_state, FailMode, MockBlockDevice, OrderedOp,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
@@ -1272,6 +1273,7 @@ fn test_copy_both_damaged_refuse() {
     for lba in [COPY_A_LBA, COPY_B_LBA_NORMAL] {
         let mut blk = read_raw_block(lba);
         blk[45] ^= 0x55;
+        spoil_entries(&mut blk);
         write_raw_blocks(lba, &blk, BS_4K_USIZE);
     }
 
@@ -1297,7 +1299,7 @@ fn test_copy_unknown_version_refuse() {
 
     // Sub-case 1: Copy A valid v2, Copy B has EXOI magic + version 3 -> refused.
     let mut hdr_b = read_raw_block(COPY_B_LBA_NORMAL);
-    hdr_b[4..6].copy_from_slice(&3u16.to_le_bytes());
+    as_version(&mut hdr_b, 3);
     write_raw_blocks(COPY_B_LBA_NORMAL, &hdr_b, BS_4K_USIZE);
     let snap = dev.snapshot_storage();
     dev.clear_ordered_log();
@@ -1312,7 +1314,7 @@ fn test_copy_unknown_version_refuse() {
     // Sub-case 2: Copy A valid v2, Copy B has EXOI magic + version 1 -> refused.
     dev.restore_storage(&good_disk);
     let mut hdr_b1 = read_raw_block(COPY_B_LBA_NORMAL);
-    hdr_b1[4..6].copy_from_slice(&1u16.to_le_bytes());
+    as_version(&mut hdr_b1, 1);
     write_raw_blocks(COPY_B_LBA_NORMAL, &hdr_b1, BS_4K_USIZE);
     reset_ram_state();
     assert_eq!(
@@ -1323,7 +1325,7 @@ fn test_copy_unknown_version_refuse() {
     // Sub-case 3: Copy B valid v2, Copy A has EXOI magic + version 99 -> refused.
     dev.restore_storage(&good_disk);
     let mut hdr_a = read_raw_block(COPY_A_LBA);
-    hdr_a[4..6].copy_from_slice(&99u16.to_le_bytes());
+    as_version(&mut hdr_a, 99);
     write_raw_blocks(COPY_A_LBA, &hdr_a, BS_4K_USIZE);
     reset_ram_state();
     assert_eq!(

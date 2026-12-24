@@ -2201,7 +2201,9 @@ fn a_damaged_list_of_rights_loses_no_file() {
     dev.restore_storage(&image);
     simulate_reboot();
     assert_eq!(read("/kept").as_deref(), Some(&b"content"[..]));
-    assert!(attributes::get(&blob_of("/kept")).is_none());
+    // Still private: its rights are not known any more, and could not be more than that.
+    let rights = attributes::get(&blob_of("/kept")).expect("rights");
+    assert_eq!((rights.mode, rights.uid), (0o100_600, 0));
     // The next save writes a good list again.
     fs_chmod(b"/kept", 0o640, PID).expect("chmod");
     commit();

@@ -150,6 +150,79 @@ def broken_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     return bad
 
 
+# ── Bytes that change on the disk ────────────────────────────────────────────
+
+CATALOGS = (64, 192)  # blocks of the two copies
+BLOCK = 4096
+
+
+def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """Both catalogs are damaged, then a directory and a file. Everything else comes back, and the file is named."""
+    disk, bad = work / "damaged.img", []
+    files = {f"file{i}": os.urandom(9000 + i) for i in range(12)}
+    make_disk(rootfs, disk, files, 64 << 20)
+
+    def look(vm: Machine, turn: str, lost: tuple[str, ...] = ()) -> None:
+        for name, data in files.items():
+            seen = wc(vm, f"/home/{name}")
+            if (seen == counts(data)) == (name in lost):
+                bad.append(f"{turn}: {name}: {seen}")
+        for name in ("ls", "cat", "wc"):
+            if (seen := wc(vm, f"/home/box/{name}")) != counts((rootfs / "bin" / name).read_bytes()):
+                bad.append(f"{turn}: box/{name}: {seen}")
+
+    with Machine(iso, disk, bus=bus) as vm:
+        vm.boot().run("cd /home")
+        vm.run("mkdir box")
+        for name in ("ls", "cat", "wc"):
+            vm.run(f"cp /bin/{name} box/{name}")
+        vm.run("sync")
+    # No checksum proves a catalog any more, and the entry of a file is lost in each copy: another one each time.
+    image = bytearray(disk.read_bytes())
+    for copy, name in zip(CATALOGS, ("file5", "file6")):
+        entry = image.find(struct.pack("<Q", image.find(files[name][:64]) // BLOCK), copy * BLOCK)
+        if image[copy * BLOCK:copy * BLOCK + 4] != b"IOXE" or not copy * BLOCK < entry < (copy + 128) * BLOCK:
+            return [f"the entry of {name} is not where this check looks for it"]
+        image[copy * BLOCK + 41] ^= 1
+        image[entry] ^= 1
+    disk.write_bytes(image)
+    with Machine(iso, disk, bus=bus) as vm:
+        if b"the catalog was damaged" not in vm.boot().log():
+            bad.append("nothing was said about the catalog")
+        look(vm, "damaged catalogs")
+        if "the disk is good" not in (out := vm.run("exo disk check", 120)):
+            bad.append(f"damaged catalogs, then: {out[-600:]!r}")
+        vm.run("sync")
+    # The name of a file in the last list of its directory, and one byte in the middle of another file.
+    image = bytearray(disk.read_bytes())
+    name, content = image.rfind(b"file7"), image.find(files["file4"][:64])
+    if name < 0 or content < 0:
+        return ["the names or the contents are not where this check looks for them"]
+    image[name + 4] ^= ord("7") ^ ord("w")
+    image[content + 5000] ^= 1
+    disk.write_bytes(image)
+    for turn in ("damaged directory and file", "the same, after a reboot"):
+        with Machine(iso, disk, bus=bus) as vm:
+            vm.boot()
+            if turn == "damaged directory and file":
+                out = vm.run("exo disk check", 120)
+                for wanted in ("damaged directory: /home\n", "damaged file: /home/file4\n"):
+                    if wanted not in out:
+                        bad.append(f"check: {wanted!r} is not in {out[-600:]!r}")
+                if "repaired, except 1 damaged files" not in (out := vm.run("exo disk repair", 120)):
+                    bad.append(f"repair: {out[-600:]!r}")
+                vm.run("sync")
+            out = vm.run("exo disk check", 120)
+            if "damaged file: /home/file4" not in out or "damaged directory" in out:
+                bad.append(f"{turn}, once repaired: {out[-600:]!r}")
+            look(vm, turn, ("file4", "file7"))
+            # Nothing says which letter has changed: the file keeps the name that was read.
+            if (seen := wc(vm, "/home/filew")) != counts(files["file7"]):
+                bad.append(f"{turn}: file7 is lost: {seen}")
+    disk.unlink()
+    return bad
+
+
 # ── Power cuts ───────────────────────────────────────────────────────────────
 
 
@@ -275,6 +348,8 @@ def main() -> int:
             checks += [(name, lambda check=check: check(args.iso, args.rootfs, Path(tmp), args.bus))
                        for name, check in (("other disks are found and left as they are", other_disks),
                                            ("a broken disk is reported", broken_disk))]
+        checks.append(("damaged catalogs, directory and file are found and repaired",
+                       lambda: damaged_disk(args.iso, args.rootfs, Path(tmp), args.bus)))
         if args.cuts:
             checks.append((f"{args.cuts} power cuts (seed {args.seed})", lambda: power_cuts(
                 args.iso, args.rootfs, Path(tmp), args.cuts, args.seed, args.jobs, args.bus)))

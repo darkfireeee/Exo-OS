@@ -204,11 +204,31 @@ pub fn boot_recovery_sequence() -> ExofsResult<()> {
     if blob_names::restore_waiting().is_err() {
         crate::fs::exofs::platform::boot_trace_pair(b'#', b'W');
     }
-    // Every file is still there, with the default rights.
-    if attributes::restore().is_err() {
-        crate::fs::exofs::platform::boot_trace_pair(b'#', b'A');
+    let is_catalog_damaged = object_store::contents_salvaged() != 0;
+    let has_all_rights = attributes::restore(is_catalog_damaged)?;
+    if is_catalog_damaged {
+        repair_after_salvage();
+    }
+    if !has_all_rights {
+        // Before anybody runs: a private file must not become everybody's.
+        super::check::lock_files_without_rights()?;
+        crate::arch::x86_64::terminal::debug_write(b"exofs: the rights were damaged: files are kept for their owner, or for root\n");
     }
     Ok(())
+}
+
+/// Both copies of the catalog were damaged, and its contents have been found again one by one: some
+/// names may lead to those that have not.
+fn repair_after_salvage() {
+    let mut text = alloc::format!("exofs: the catalog was damaged, {} contents found again\n", object_store::contents_salvaged()).into_bytes();
+    let mut result = super::check::run(Some(true), &mut text);
+    while matches!(result, Ok(false)) {
+        result = super::check::run(None, &mut text);
+    }
+    if let Err(error) = result {
+        text.extend_from_slice(alloc::format!("exofs: repair stopped: {error:?}\n").as_bytes());
+    }
+    crate::arch::x86_64::terminal::debug_write(&text);
 }
 
 // ── Unit tests ───────────────────────────────────────────────────────────────

@@ -487,6 +487,12 @@ fn flatten_root_pages(pages: &[Vec<u8>]) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
+/// True for the journal and the root of the last epochs, that the slots on the disk may refer to.
+pub(crate) fn is_recent_record(blob: &BlobId) -> bool {
+    let now = current_epoch();
+    (now.saturating_sub(16)..=now.saturating_add(1)).any(|epoch| *blob == journal_blob_id(epoch) || *blob == epoch_root_blob_id(epoch))
+}
+
 pub(crate) fn epoch_root_blob_id(epoch_id: u64) -> BlobId {
     let mut buf = [0u8; 18];
     let ep = epoch_id.to_le_bytes();

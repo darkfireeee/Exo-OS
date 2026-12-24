@@ -39,6 +39,9 @@ pub struct Attributes {
     pub modified: FileTime,
 }
 
+pub(crate) const S_IFDIR: u32 = 0o040_000;
+pub(crate) const S_IFREG: u32 = 0o100_000;
+
 pub const READ: u32 = 4;
 pub const WRITE: u32 = 2;
 
@@ -66,9 +69,14 @@ const MAGIC: [u8; 8] = *b"EXOATTR1";
 const RECORD: usize = 68;
 
 /// System blob holding the list.
-fn list_blob() -> BlobId {
+pub(crate) fn list_blob() -> BlobId {
     // Not a path: no file can have this identifier.
     BlobId::from_bytes_blake3(b"exofs:attributes")
+}
+
+/// True for the blob that holds the list.
+pub(crate) fn is_record(blob: &BlobId) -> bool {
+    *blob == list_blob()
 }
 
 pub fn get(blob: &BlobId) -> Option<Attributes> {
@@ -124,6 +132,24 @@ fn encode(table: &[(BlobId, Attributes)]) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
+fn decode_record(record: &[u8]) -> (BlobId, Attributes) {
+    let mut blob = [0u8; 32];
+    blob.copy_from_slice(&record[..32]);
+    let word = |at: usize| u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
+    let time = |at: usize| FileTime {
+        seconds: (u64::from(word(at)) | u64::from(word(at + 4)) << 32) as i64,
+        nanoseconds: word(at + 8).min(999_999_999),
+    };
+    let attributes = Attributes {
+        mode: word(32) & 0o177_777,
+        uid: word(36),
+        gid: word(40),
+        accessed: time(44),
+        modified: time(56),
+    };
+    (BlobId(blob), attributes)
+}
+
 fn decode(content: &[u8]) -> ExofsResult<Vec<(BlobId, Attributes)>> {
     let records = content.strip_prefix(&MAGIC).ok_or(ExofsError::InvalidMagic)?;
     if records.len() % RECORD != 0 {
@@ -132,24 +158,11 @@ fn decode(content: &[u8]) -> ExofsResult<Vec<(BlobId, Attributes)>> {
     let mut table: Vec<(BlobId, Attributes)> = Vec::new();
     table.try_reserve_exact(records.len() / RECORD).map_err(|_| ExofsError::NoMemory)?;
     for record in records.chunks_exact(RECORD) {
-        let mut blob = [0u8; 32];
-        blob.copy_from_slice(&record[..32]);
-        let word = |at: usize| u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
-        let time = |at: usize| FileTime {
-            seconds: (u64::from(word(at)) | u64::from(word(at + 4)) << 32) as i64,
-            nanoseconds: word(at + 8).min(999_999_999),
-        };
-        let attributes = Attributes {
-            mode: word(32) & 0o177_777,
-            uid: word(36),
-            gid: word(40),
-            accessed: time(44),
-            modified: time(56),
-        };
-        if table.last().is_some_and(|last| last.0 >= BlobId(blob)) {
+        let (blob, attributes) = decode_record(record);
+        if table.last().is_some_and(|last| last.0 >= blob) {
             return Err(ExofsError::CorruptedStructure);
         }
-        table.push((BlobId(blob), attributes));
+        table.push((blob, attributes));
     }
     Ok(table)
 }
@@ -169,14 +182,46 @@ pub(crate) fn save_with_the_rest() {
 
 /// Called at boot, once the catalogue is read. Entries of blobs that are not on the disk are
 /// dropped: they were anonymous files, still open when the machine stopped.
-pub(crate) fn restore() -> ExofsResult<()> {
-    let Some(content) = object_store::load_blob_data_if_available(&list_blob())? else {
-        return Ok(());
+///
+/// `Ok(false)`: the list is damaged, or lost with the catalog. What can be read of it is kept for the
+/// owners only; see [`lock`] for the files that it does not have any more.
+pub(crate) fn restore(is_catalog_damaged: bool) -> ExofsResult<bool> {
+    let on_disk = |blob: &BlobId| matches!(object_store::lookup_mapping(blob), Ok(Some(_)));
+    let (mut table, is_good) = match object_store::load_blob_data_if_available(&list_blob()) {
+        Ok(None) => (Vec::new(), !is_catalog_damaged),
+        Err(ExofsError::NoMemory) => return Err(ExofsError::NoMemory),
+        found => match found.map(|content| decode(content.as_deref().unwrap_or_default())) {
+            Ok(Ok(table)) => (table, true),
+            _ => (decode_damaged(&object_store::load_damaged(&list_blob())?)?, false),
+        },
     };
-    let mut table = decode(&content)?;
-    table.retain(|entry| matches!(object_store::lookup_mapping(&entry.0), Ok(Some(_))));
+    table.retain(|entry| on_disk(&entry.0));
     *TABLE.lock() = table;
-    Ok(())
+    CHANGED.store(!is_good, Ordering::Release);
+    Ok(is_good)
+}
+
+/// The records of a damaged list, without any right for others: nothing proves that they had some.
+fn decode_damaged(content: &[u8]) -> ExofsResult<Vec<(BlobId, Attributes)>> {
+    let mut table: Vec<(BlobId, Attributes)> = Vec::new();
+    for record in content.get(MAGIC.len()..).unwrap_or_default().chunks_exact(RECORD) {
+        let (blob, mut attributes) = decode_record(record);
+        attributes.mode &= !0o7_077;
+        if let Err(at) = table.binary_search_by(|entry| entry.0.cmp(&blob)) {
+            table.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
+            table.insert(at, (blob, attributes));
+        }
+    }
+    Ok(table)
+}
+
+/// Gives a file that has no attributes to `root` alone. `mode` is its type.
+pub(crate) fn lock(blob: BlobId, mode: u32) {
+    update(blob, |attributes| {
+        if attributes.mode == 0 {
+            *attributes = Attributes { mode: mode | if mode == S_IFDIR { 0o700 } else { 0o600 }, ..Attributes::default() };
+        }
+    });
 }
 
 #[cfg(test)]

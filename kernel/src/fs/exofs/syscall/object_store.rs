@@ -34,8 +34,8 @@ const OBJECT_INDEX_MAGIC: u32 = 0x4558_4F49; // "EXOI"
 const OBJECT_INDEX_VERSION: u16 = 1;
 const OBJECT_INDEX_VERSION_V2: u16 = 2;
 const OBJECT_INDEX_HEADER_SIZE: usize = 32;
-const OBJECT_INDEX_HEADER_SIZE_V2: usize = 72;
-const OBJECT_INDEX_ENTRY_SIZE: usize = 64;
+pub(super) const OBJECT_INDEX_HEADER_SIZE_V2: usize = 72;
+pub(super) const OBJECT_INDEX_ENTRY_SIZE: usize = 64;
 const OBJECT_INDEX_FREE_ENTRY_SIZE: usize = 16;
 const ZERO_PENDING_PREFIX: [u8; 24] = [0xFF; 24];
 /// Blocks that files leave to the system on an ordinary disk (128 KiB).
@@ -59,6 +59,13 @@ fn zero_pending_lba_from_marker(blob_id: &BlobId) -> u64 {
 static CATALOG_LOADED: AtomicBool = AtomicBool::new(false);
 static CATALOG_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 static NEXT_ACTIVE_WRITE_ID: AtomicU64 = AtomicU64::new(1);
+/// Contents found one by one because both copies of the catalog were damaged.
+static CONTENTS_SALVAGED: AtomicU64 = AtomicU64::new(0);
+
+/// Number of contents found again at start, 0 if the catalog was good.
+pub fn contents_salvaged() -> u64 {
+    CONTENTS_SALVAGED.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyId {
@@ -76,11 +83,11 @@ impl CopyId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CatalogCopyLayout {
-    lba_a: u64,
-    blocks_a: u64,
-    lba_b: u64,
-    blocks_b: u64,
+pub(super) struct CatalogCopyLayout {
+    pub(super) lba_a: u64,
+    pub(super) blocks_a: u64,
+    pub(super) lba_b: u64,
+    pub(super) blocks_b: u64,
     is_small_volume: bool,
 }
 
@@ -206,9 +213,9 @@ impl ContentSum {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FreeExtent {
-    base_lba: u64,
-    blocks: u64,
+pub(super) struct FreeExtent {
+    pub(super) base_lba: u64,
+    pub(super) blocks: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1123,7 +1130,7 @@ fn current_disk_heap_end_lba() -> Option<u64> {
     }
 }
 
-fn data_lba_start(heap_end_lba: u64) -> u64 {
+pub(super) fn data_lba_start(heap_end_lba: u64) -> u64 {
     if heap_end_lba > DATA_LBA_START {
         DATA_LBA_START
     } else if heap_end_lba > RESERVED_LBA_END {
@@ -1135,7 +1142,7 @@ fn data_lba_start(heap_end_lba: u64) -> u64 {
     }
 }
 
-fn blocks_for(size_bytes: u64, block_size: u64) -> ExofsResult<u64> {
+pub(super) fn blocks_for(size_bytes: u64, block_size: u64) -> ExofsResult<u64> {
     if block_size == 0 {
         return Err(ExofsError::InvalidSize);
     }
@@ -1232,12 +1239,12 @@ fn read_u64(buf: &[u8], off: usize) -> ExofsResult<u64> {
     ]))
 }
 
-struct ParsedCatalog {
-    mappings: Vec<(BlobId, PersistedBlobMapping)>,
-    free_extents: Vec<FreeExtent>,
-    next_lba: u64,
-    generation: u64,
-    raw_len: u64,
+pub(super) struct ParsedCatalog {
+    pub(super) mappings: Vec<(BlobId, PersistedBlobMapping)>,
+    pub(super) free_extents: Vec<FreeExtent>,
+    pub(super) next_lba: u64,
+    pub(super) generation: u64,
+    pub(super) raw_len: u64,
 }
 
 enum CopyStatus {
@@ -1554,7 +1561,15 @@ fn classify_copy(buf: &[u8], allow_v1: bool) -> ExofsResult<CopyStatus> {
             Err(e) => Ok(CopyStatus::Damaged(e)),
         }
     } else {
-        Ok(CopyStatus::UnknownVersion)
+        // One damaged byte is not another version: with the right number, the checksum is good.
+        let mut ours = contiguous_buffer(buf.len())?;
+        ours.extend_from_slice(buf);
+        ours[4..6].copy_from_slice(&OBJECT_INDEX_VERSION_V2.to_le_bytes());
+        match deserialize_catalog_v2(&ours) {
+            Ok(Some(parsed)) => Ok(CopyStatus::ValidV2(parsed)),
+            Err(ExofsError::NoMemory) => Err(ExofsError::NoMemory),
+            _ => Ok(CopyStatus::UnknownVersion),
+        }
     }
 }
 
@@ -2234,20 +2249,28 @@ fn load_catalog_from_global_disk_inner() -> ExofsResult<bool> {
                     false,
                 )
             }
-            (CopyStatus::AllZero, CopyStatus::AllZero | CopyStatus::Damaged(_)) => (
-                None,
-                CatalogState {
+            (status_a @ (CopyStatus::AllZero | CopyStatus::Damaged(_)), CopyStatus::AllZero | CopyStatus::Damaged(_)) => {
+                let salvaged = match heap_end {
+                    Some(heap_end) => super::catalog_salvage::salvage(device, [&buf_a, &buf_b], copy_layout, heap_end)?,
+                    None => None,
+                };
+                if let (CopyStatus::Damaged(error), None) = (&status_a, &salvaged) {
+                    return Err(*error);
+                }
+                if let Some(salvaged) = &salvaged {
+                    CONTENTS_SALVAGED.store(salvaged.mappings.len() as u64, Ordering::Release);
+                }
+                // Both copies are written again by the next save.
+                let next_gen = salvaged.as_ref().map_or(1, |salvaged| salvaged.generation + 1);
+                let state = CatalogState {
                     durable: None,
                     written: None,
-                    next_gen: 1,
+                    next_gen,
                     is_small_volume: copy_layout.is_small_volume,
                     copy_a_outdated: true,
                     v1_raw_len: None,
-                },
-                false,
-            ),
-            (CopyStatus::Damaged(err_a), CopyStatus::AllZero | CopyStatus::Damaged(_)) => {
-                return Err(err_a);
+                };
+                (salvaged, state, false)
             }
             (CopyStatus::UnknownVersion, _)
             | (_, CopyStatus::UnknownVersion)
@@ -2572,6 +2595,35 @@ pub(crate) fn load_blob_pages_if_available(blob_id: &BlobId) -> ExofsResult<Opti
     })
 }
 
+/// Reads a whole content for its checksum only. `Ok(false)` if the disk does not have it.
+pub(crate) fn verify_blob(blob_id: &BlobId) -> ExofsResult<bool> {
+    read_stable(blob_id, |mapping| Ok(read_mapped_blob(blob_id, mapping, |_| Ok(()))?.then_some(()))).map(|found| found.is_some())
+}
+
+/// What can be read of a content, good or not: at least its start. For repairs only.
+pub(crate) fn load_damaged(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
+    ensure_catalog_loaded()?;
+    let Some((mapping, _)) = stored_state(blob_id) else { return Ok(Vec::new()) };
+    let mut out = contiguous_buffer(mapping.size_bytes as usize)?;
+    match read_mapped_blob(blob_id, mapping, |bytes| {
+        out.extend_from_slice(bytes);
+        Ok(())
+    }) {
+        Err(ExofsError::NoMemory) => Err(ExofsError::NoMemory),
+        _ => Ok(out),
+    }
+}
+
+/// Every content that the disk has, with its size.
+pub(crate) fn stored_contents() -> ExofsResult<Vec<(BlobId, u64)>> {
+    ensure_catalog_loaded()?;
+    let inner = OBJECT_STORE.inner.lock();
+    let mut out = Vec::new();
+    out.try_reserve_exact(inner.map.len()).map_err(|_| ExofsError::NoMemory)?;
+    out.extend(inner.map.iter().map(|(blob, mapping)| (*blob, mapping.size_bytes)));
+    Ok(out)
+}
+
 /// Runs `read` on the place of a blob on the disk, again if the blob moved meanwhile.
 fn read_stable<T>(
     blob_id: &BlobId,
@@ -2603,7 +2655,7 @@ fn read_stable<T>(
 fn read_mapped_blob(
     blob_id: &BlobId,
     mapping: PersistedBlobMapping,
-    mut sink: impl FnMut(&[u8]) -> ExofsResult<()>,
+    sink: impl FnMut(&[u8]) -> ExofsResult<()>,
 ) -> ExofsResult<bool> {
     if mapping.size_bytes == 0 {
         return Ok(true);
@@ -2611,43 +2663,47 @@ fn read_mapped_blob(
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
+    virtio_adapter::with_global_disk(|device| read_content(device, blob_id, mapping, sink)).map(|()| true)
+}
 
+/// Same, from a disk that is not used yet.
+pub(super) fn read_content(
+    device: &dyn crate::fs::exofs::recovery::boot_recovery::BlockDevice,
+    blob_id: &BlobId,
+    mapping: PersistedBlobMapping,
+    mut sink: impl FnMut(&[u8]) -> ExofsResult<()>,
+) -> ExofsResult<()> {
+    if device.block_size() != mapping.block_size {
+        return Err(ExofsError::InvalidState);
+    }
     // FIX-F1: GATED decryption-at-rest (symmetric with persist). None -> plaintext.
     let at_rest_key = crate::fs::exofs::crypto::at_rest::blob_at_rest_key(blob_id);
-
-    virtio_adapter::with_global_disk(|device| {
-        if device.block_size() != mapping.block_size {
-            return Err(ExofsError::InvalidState);
+    let block_size = mapping.block_size as usize;
+    let mut remaining = mapping.size_bytes as usize;
+    let mut lba = mapping.base_lba;
+    let mut logical_off = 0u64;
+    let mut sum = ContentSum(0);
+    let mut block = contiguous_buffer(block_size)?;
+    block.resize(block_size, 0);
+    while remaining > 0 {
+        device.read_block(lba, &mut block)?;
+        // FIX-F1: decrypt the full block at its logical offset (same nonce as persist).
+        if let Some(k) = at_rest_key.as_ref() {
+            crate::fs::exofs::crypto::at_rest::xor_block(k, blob_id, logical_off, &mut block);
         }
-
-        let block_size = mapping.block_size as usize;
-        let mut remaining = mapping.size_bytes as usize;
-        let mut lba = mapping.base_lba;
-        let mut logical_off = 0u64;
-        let mut sum = ContentSum(0);
-        let mut block = contiguous_buffer(block_size)?;
-        block.resize(block_size, 0);
-        while remaining > 0 {
-            device.read_block(lba, &mut block)?;
-            // FIX-F1: decrypt the full block at its logical offset (same nonce as persist).
-            if let Some(k) = at_rest_key.as_ref() {
-                crate::fs::exofs::crypto::at_rest::xor_block(k, blob_id, logical_off, &mut block);
-            }
-            let take = core::cmp::min(remaining, block_size);
-            sum.add(&block[..take]);
-            sink(&block[..take])?;
-            lba = lba.saturating_add(1);
-            remaining = remaining.saturating_sub(take);
-            logical_off = logical_off.saturating_add(block_size as u64);
-            maybe_yield_io();
-        }
-
-        if mapping.checksum != 0 && sum.value() != mapping.checksum {
-            // Better no content than a wrong one.
-            return Err(ExofsError::ChecksumMismatch);
-        }
-        Ok(true)
-    })
+        let take = core::cmp::min(remaining, block_size);
+        sum.add(&block[..take]);
+        sink(&block[..take])?;
+        lba = lba.saturating_add(1);
+        remaining = remaining.saturating_sub(take);
+        logical_off = logical_off.saturating_add(block_size as u64);
+        maybe_yield_io();
+    }
+    if mapping.size_bytes != 0 && mapping.checksum != 0 && sum.value() != mapping.checksum {
+        // Better no content than a wrong one.
+        return Err(ExofsError::ChecksumMismatch);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

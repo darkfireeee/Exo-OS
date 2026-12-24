@@ -5,7 +5,7 @@ use super::resolution::*;
 use alloc::vec::Vec;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::BlobId;
+use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::validation::write_user_typed;
@@ -217,7 +217,12 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     // The content may take long to read: the other programs do not wait for it.
     drop(names);
     let reads_a_file = exists && !is_dir && open_flags::can_read(fd_flags);
-    let checked = ensure_blob_exists(blob_id)
+    let checked = if exists && !is_dir && !truncate {
+        content_is_there(&blob_id)
+    } else {
+        ensure_blob_exists(blob_id)
+    };
+    let checked = checked
         .and_then(|()| if reads_a_file { check_setting(path, &normalized_path, &blob_id) } else { Ok(()) });
     if let Err(err) = checked {
         close_object_handle_with_cleanup(fd);
@@ -311,6 +316,15 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     );
     write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
     Ok(0)
+}
+
+/// The name is there: without its content, this is a damaged disk and not an empty file.
+fn content_is_there(blob_id: &BlobId) -> Result<(), FsBridgeError> {
+    match crate::fs::exofs::syscall::blob_load::load_into_cache(blob_id) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(exofs_to_bridge_error(ExofsError::IoError)),
+        Err(error) => Err(exofs_to_bridge_error(error)),
+    }
 }
 
 /// With a signed system, the settings that say what programs may do are only read if they are the

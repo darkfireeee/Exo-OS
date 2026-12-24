@@ -74,6 +74,11 @@ fn waiting_list_blob() -> BlobId {
     BlobId::from_bytes_blake3(b"exofs:waiting-removals")
 }
 
+/// True for the blob that holds this list.
+pub(crate) fn is_record(blob: &BlobId) -> bool {
+    *blob == waiting_list_blob()
+}
+
 /// True if the content of a removed file is still needed: it is open, or it is a program
 /// started since the boot, whose pages are read from the disk when needed.
 pub(crate) fn is_in_use(blob: &BlobId) -> bool {
