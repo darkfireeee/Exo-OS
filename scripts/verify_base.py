@@ -127,6 +127,7 @@ def checks() -> list[Check]:
         bench("compliance", "run_compliance_matrix.py", COMPAT_DISK, COMPAT),
         bench("pure-hygiene", "run_security_audit.py", "--s0-only", "--pure-kernel", PURE_KERNEL),
         bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 4, "--disk", COMPAT_DISK, "--iso", COMPAT),
+        bench("load", "run_load_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK),
         bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL),
         bench("storage", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging", "--jobs", 2),
         *(bench(f"storage-{bus}", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging",
