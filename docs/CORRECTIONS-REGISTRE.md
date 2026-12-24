@@ -165,6 +165,8 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* job `tests` de `audit.yml` : `scripts/verify_base.py --only host`, 18 suites. Une suite qui ne lance aucun test est un échec.
 - [x] **CI-07 · MAJOR · Exécuté — Le contrat des appels système ne vérifiait plus rien.** Les numéros avaient déménagé dans `libs/exo-abi` : un test échouait sans que personne ne le lance, l'autre comparait deux listes vides.
   *Corrigé :* les tests lisent la vraie liste, et vérifient aussi celle de musl.
+- [x] **CI-09 · MAJOR · Vu — Un clone neuf ne se construisait pas.** Les constructions sont hors ligne, et rien ne téléchargeait les dépendances avant. *Trouvé par* le premier passage des bancs sur GitHub.
+  *Corrigé :* `make fetch`, essayé avec un cache vide.
 - [x] **CI-08 · MINOR · Exécuté — 29 écarts entre la documentation et le code** après les fusions (118 routes IPC au lieu de 122, TLS dit absent, serveurs oubliés).
   *Corrigé :* contrôle automatique `tools/check_docs_facts.py`, dans la CI.
 ---
@@ -215,6 +217,12 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* seul un disque ExoFS est utilisé, ou un disque vide s'il n'y a rien d'autre (`exofs_hal/root_disk.rs`).
 - [x] **HW-14 · MAJOR · Lu — Sur un disque IDE, `sync` ne vidait pas le cache et ne signalait pas les erreurs.** Sans aucun disque IDE, le démarrage pouvait attendre près d'une minute.
   *Corrigé :* `exofs_hal/ata_pio.rs`.
+- [x] **HW-22 · MAJOR · Vu — Aucune clé USB n'était lue.**
+  *Corrigé :* FAT12, FAT16, FAT32 et exFAT, en lecture et en écriture, dans `/mnt/usb`, `/mnt/usb2`… Le noyau ne lit jamais
+  le contenu d'une clé : `usb_server` s'en charge, et le noyau lui passe des chemins et des octets. Rien ne s'exécute
+  depuis une clé ; seul `root` y écrit. Jugé par `fsck` et `mtools` de Linux : clé arrachée en pleine copie, deux clés,
+  mort du pilote, bascule ExoPhoenix, clé verrouillée, clé piégée (12 000 images abîmées). *Limites :* une clé arrachée
+  dans la seconde qui suit une écriture perd ce fichier, pas les autres ; ni NTFS ni ext4 ; aucune vraie clé essayée.
 - [x] **HW-15 · MAJOR · Vu — Sur un PC sans prise PS/2, aucune touche n'arrivait, et le processeur était pris à 100 %.**
   `usb_server` démarrait le contrôleur sans chercher d'appareil. Le pilote PS/2, lui, lisait sans fin un contrôleur
   absent (0xFF veut dire « une touche est là »).
@@ -281,6 +289,10 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* tout est fermé avant que le dernier fil soit déclaré mort (`lifecycle/exit.rs`). Attaque VAR-34 : elle fige l'ancien noyau dès le premier essai. *Trouvé par* le banc réseau, quand l'autre côté coupe pendant un envoi.
 - [x] **SYS-08 · MAJOR · Vu — Un serveur qui mourait en traitant une demande faisait attendre 300 s celui qui demandait.** Et plusieurs serveurs, en cas d'erreur interne, tournaient en rond sans rien dire : `init` les croyait vivants.
   *Corrigé :* la mort du serveur est vue en 20 ms (`ipc/rpc/raw.rs`). Un serveur qui échoue écrit où et pourquoi, puis redémarre (`exo-srv-rt`).
+- [x] **SYS-09 · MAJOR · Vu — Un programme lancé partait toujours du dossier `/`, et avec les droits par défaut.** Après `cd /tmp`, `/bin/mkdir a` créait `/a`. Le dossier courant était dans une table à part, jamais transmise ni nettoyée : un numéro de processus réutilisé héritait du dossier d'un mort.
+  *Corrigé :* le dossier courant et l'`umask` sont dans le processus, copiés par `fork` (`fs_bridge/cwd.rs`). *Trouvé par* le banc des clés USB.
+- [x] **SYS-10 · MAJOR · Vu — Les commandes de fichiers se trompaient sans le dire.** Les programmes ne gardaient que 32 arguments : `cp *.jpg dossier` avec 40 photos écrasait la 32ᵉ, prise pour la destination. `mkdir -p a/b` créait un dossier nommé `-p`. `cp a a` vidait `a`. `rm '*'` effaçait tout. Aucune copie de dossier.
+  *Corrigé :* une seule version de `cp`, `mv`, `mkdir`, `rm` et `rmdir` (`coreutils`, `cmds/files.rs`), avec dossiers, plusieurs sources et changement de disque ; une option inconnue est refusée. Celles du shell sont retirées.
 - [x] **NET-06 · CRITICAL · Vu — N'importe quel serveur contacté pouvait éteindre le réseau.** Un octet envoyé après la fin de la fenêtre annoncée suffisait : la bibliothèque TCP l'acceptait, puis s'arrêtait sur une soustraction.
   *Corrigé :* `smoltcp` 0.14. `tests/tcp_window.rs` reproduit le cas exact et échoue avec l'ancienne version. Le banc `link` a maintenant un correspondant qui ne respecte aucune règle (`hostile_peer.py`).
 - [x] **NET-07 · CRITICAL · Vu — La fin de ce qu'un programme envoyait était perdue** sur un lien lent, s'il fermait la connexion juste après. Il croyait avoir tout envoyé.

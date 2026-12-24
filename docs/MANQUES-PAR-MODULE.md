@@ -48,7 +48,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| USB | ◐ | 1 | Claviers, souris et concentrateurs sur contrôleur xHCI (HW-15). Pas de clé USB, de son ni de réseau ; pas de contrôleur d'avant 2012 (EHCI, UHCI) |
+| USB | ◐ | 1 | Claviers, souris, concentrateurs (HW-15) et clés (HW-22) sur contrôleur xHCI. Pas de son ni de réseau ; pas de contrôleur d'avant 2012 (EHCI, UHCI) |
 | IOMMU sur vrai matériel | ◐ | 1 | Règles permissives (HW-02, HW-03) |
 | Mise en veille, batterie, température | ❌ | 2 | Seulement arrêt et redémarrage |
 | Économie d'énergie du processeur | 🔌 | 2 | `scheduler/energy` : la fréquence n'est jamais changée |
@@ -63,7 +63,8 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|---|
 | Chiffrement du disque | 🔌 | 2 | FS-22 : rien ne déverrouille un volume |
 | Monter un disque (`mount`) | ❌ | 2 | Aucun appel système |
-| FAT32, ext4 | 🔌 | 2 | Le décodage existe (`exo-fs-formats`) ; les deux serveurs répondent toujours « aucun volume » et ne sont pas lancés |
+| FAT et exFAT | ✅ | | Clés USB, dans `/mnt/usb` (HW-22) |
+| ext4, NTFS | 🔌 | 2 | Un début de lecture d'ext4 existe (`exo-fs-formats`) ; son serveur répond toujours « aucun volume » et n'est pas lancé |
 | Instantanés | ◐ | 3 | FS-23 : perdus au redémarrage |
 | Compression, déduplication | 🔌 | 3 | FS-25 |
 | Quotas | ❌ | 3 | |
@@ -124,9 +125,8 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 1. **Essayer sur un vrai PC.** Tout est mesuré dans des émulateurs : c'est maintenant le plus grand inconnu.
 2. **Regarder les bancs QEMU et Bochs de la CI** (`bench.yml`), qui tournent à chaque proposition.
-3. **Monter une clé USB.**
-4. **IPv6.**
-5. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
-6. **Adresse aléatoire du noyau (KASLR)**, avec ExoPhoenix.
+3. **IPv6.**
+4. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
+5. **Adresse aléatoire du noyau (KASLR)**, avec ExoPhoenix.
 
 Le Wi-Fi attend une vraie carte pour écrire et essayer son pilote ([WIFI.md](WIFI.md)).

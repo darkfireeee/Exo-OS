@@ -6,6 +6,12 @@ aussi cette page.
 
 ## Vérifier la base
 
+Une fois, après un clone neuf (les constructions n'utilisent jamais le réseau) :
+
+```bash
+make fetch
+```
+
 ```bash
 python3 scripts/verify_base.py --only audits,host
 ```
@@ -35,7 +41,8 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 
 | Domaine | Garantie | Contrôle |
 |---|---|---|
-| ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés | `storage*` |
+| ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés ; un disque plein est annoncé pendant l'écriture | `storage*` |
+| Clés USB | FAT et exFAT, relus par Linux ; une clé arrachée n'abîme que le fichier en cours | `usb-sticks` |
 | Disques | Racine sur VirtIO, NVMe, SATA ou IDE ; un disque d'un autre système n'est jamais modifié ; une panne est signalée ; un disque abîmé est réparé, sauf le contenu perdu | `storage-*` |
 | ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
 | Réseau | Politique signée appliquée, TLS 1.3 client et serveur ; survit à un correspondant qui ne respecte rien, et transmet tout ce qui est envoyé, même avec des pertes | `network`, `link` |

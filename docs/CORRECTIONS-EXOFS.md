@@ -158,6 +158,10 @@ Rien n'est perdu à cause d'elles, mais elles manquent. Chacune demande une déc
 - [x] **FS-39 · CRITICAL · Vu — Si la liste des droits était abîmée, les fichiers privés devenaient lisibles par tous.**
   *Corrigé :* ce qui reste lisible de la liste ne vaut que pour les propriétaires, et les fichiers dont les droits sont perdus reviennent à
   `root`. *Limite :* un fichier privé créé dans `/etc`, `/bin` ou un autre dossier du système reste lisible dans ce cas.
+- [x] **FS-40 · CRITICAL · Vu — Sur un disque plein, une copie « réussie » disparaissait à l'extinction.** L'écriture allait en mémoire sans demander s'il restait de la place ; seul `sync` disait non. Au redémarrage, le fichier était vide.
+  *Corrigé :* l'écriture est refusée tout de suite (`blob_load.rs::with_room`), après avoir récupéré la place des fichiers effacés. `statfs` donne la vraie place. Banc : disque de 64 Mio rempli trois fois, tout ce qui a été accepté est intact après un redémarrage. *Limite :* un fichier est réécrit en entier à chaque enregistrement ; il lui faut donc sa taille en place libre.
+- [x] **FS-41 · MAJOR · Lu — Après 1 024 dossiers visités, le noyau oubliait le chemin des suivants.** `openat` depuis un dossier échouait et `fchdir` menait à `/`.
+  *Corrigé :* seuls les dossiers que plus personne n'a ouverts sont oubliés (`fs_bridge/cwd.rs`).
 - [x] **FS-21 · Lu — Aucune somme de contrôle sur le contenu des fichiers.**
   *Corrigé :* CRC32C de chaque fichier, dans un champ libre du catalogue ; un fichier abîmé donne une erreur au lieu d'un faux contenu. Les disques d'avant restent lisibles, sans contrôle tant que le fichier n'est pas réécrit. Ne protège pas d'une modification voulue : voir SEC-05.
 - [ ] **FS-22 · Lu — Chiffrement inutilisable.** Rien ne déverrouille un volume (`unlock_encrypted_volume` sans appelant), et la
