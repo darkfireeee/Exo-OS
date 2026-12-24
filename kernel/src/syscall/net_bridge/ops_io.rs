@@ -83,15 +83,7 @@ pub fn net_sendto_blob(
     addr_len: u64,
 ) -> Result<i64, i64> {
     let meta = lookup_net_meta_by_blob(blob_id).ok_or(EBADF)?;
-    let sock = ResolvedNetSocket {
-        blob_id: Some(blob_id),
-        net_handle: meta.net_handle,
-        owner_pid: meta.owner_pid,
-        nonblock: (flags & MSG_DONTWAIT) != 0,
-        sock_type: meta.sock_type,
-        rcv_timeout_ns: meta.rcv_timeout_ns,
-        snd_timeout_ns: meta.snd_timeout_ns,
-    };
+    let sock = meta.resolved((flags & MSG_DONTWAIT) != 0);
     net_sendto_resolved(sock, buf_ptr, len, flags, addr_ptr, addr_len)
 }
 
@@ -104,15 +96,7 @@ pub fn net_recvfrom_blob(
     addr_len_ptr: u64,
 ) -> Result<i64, i64> {
     let meta = lookup_net_meta_by_blob(blob_id).ok_or(EBADF)?;
-    let sock = ResolvedNetSocket {
-        blob_id: Some(blob_id),
-        net_handle: meta.net_handle,
-        owner_pid: meta.owner_pid,
-        nonblock: (flags & MSG_DONTWAIT) != 0,
-        sock_type: meta.sock_type,
-        rcv_timeout_ns: meta.rcv_timeout_ns,
-        snd_timeout_ns: meta.snd_timeout_ns,
-    };
+    let sock = meta.resolved((flags & MSG_DONTWAIT) != 0);
     net_recvfrom_resolved(sock, buf_ptr, len, flags, addr_ptr, addr_len_ptr)
 }
 
@@ -211,7 +195,7 @@ fn net_sendto_resolved(
                 let msg = make_msg_for(
                     sock.owner_pid,
                     NET_OP_SENDTO,
-                    sock.net_handle,
+                    sock.handle()?,
                     chunk_len as u64,
                     addr as u64,
                     port as u32,
@@ -290,7 +274,7 @@ fn send_inline_chunk(
     let msg = make_msg_for(
         sock.owner_pid,
         NET_OP_SENDTO,
-        sock.net_handle,
+        sock.handle()?,
         chunk_len as u64,
         addr as u64,
         port as u32,
@@ -397,7 +381,7 @@ fn net_recvfrom_resolved(
                 let msg = make_msg_for(
                     sock.owner_pid,
                     NET_OP_RECVFROM,
-                    sock.net_handle,
+                    sock.handle()?,
                     chunk_len as u64,
                     0,
                     chunk_flags | NET_FLAG_USE_DATA_WINDOW,
@@ -482,7 +466,7 @@ fn recv_inline_chunk(
     let msg = make_msg_for(
         sock.owner_pid,
         NET_OP_RECVFROM,
-        sock.net_handle,
+        sock.handle()?,
         chunk_len as u64,
         0,
         chunk_flags & !NET_FLAG_USE_DATA_WINDOW,
@@ -718,7 +702,7 @@ pub fn net_setsockopt(
     let msg = make_msg_for(
         sock.owner_pid,
         NET_OP_SETSOCKOPT,
-        sock.net_handle,
+        sock.handle()?,
         level as u32 as u64,
         optname as u32 as u64,
         optlen,
@@ -782,7 +766,7 @@ pub fn net_getsockopt(
     let reply = dispatch_for(
         sock.owner_pid,
         NET_OP_GETSOCKOPT,
-        sock.net_handle,
+        sock.handle()?,
         level as u32 as u64,
         optname as u32 as u64,
         0,

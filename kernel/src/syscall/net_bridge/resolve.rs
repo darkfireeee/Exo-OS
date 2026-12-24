@@ -126,7 +126,7 @@ pub fn net_resolve(
     let n = crate::ipc::rpc::call_raw_with_timeout(
         endpoint,
         0,
-        0,
+        crate::syscall::table::ipc::endpoint_owner_pid(endpoint.get()).unwrap_or(0),
         &msg[..req_size + name_len],
         &mut reply_buf,
         RESOLVE_TIMEOUT_NS,

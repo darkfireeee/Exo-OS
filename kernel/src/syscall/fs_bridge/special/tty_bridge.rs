@@ -106,7 +106,8 @@ pub fn tty_call(req: &TtyRequestWire) -> Result<TtyReplyWire, FsBridgeError> {
         )
     };
     let mut reply_buf = [0u8; size_of::<TtyReplyWire>()];
-    match crate::ipc::rpc::call_raw(endpoint, request, &mut reply_buf) {
+    let server = crate::syscall::table::ipc::endpoint_owner_pid(endpoint.get()).unwrap_or(0);
+    match crate::ipc::rpc::call_raw_for_pids(endpoint, 0, server, request, &mut reply_buf) {
         Ok(n) if n >= size_of::<TtyReplyWire>() => {
             Ok(unsafe { core::ptr::read_unaligned(reply_buf.as_ptr() as *const TtyReplyWire) })
         }

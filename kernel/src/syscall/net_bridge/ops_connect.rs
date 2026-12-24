@@ -12,7 +12,7 @@ use super::socket_map::{
 };
 use super::{
     check_net_permission, current_pid, dispatch_for, reply_u16, reply_u32, reply_u64,
-    wait_net_slice, AF_INET, AF_UNIX, CONNECT_TIMEOUT_NS, NET_OP_ACCEPT, NET_OP_BIND,
+    server_run, wait_net_slice, AF_INET, AF_UNIX, CONNECT_TIMEOUT_NS, NET_OP_ACCEPT, NET_OP_BIND,
     NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME, NET_OP_LISTEN,
     NET_OP_OPEN, NET_OP_SHUTDOWN, NET_OP_SOCKETPAIR, SOCKADDR_IN_LEN, SOCK_STREAM,
 };
@@ -73,6 +73,7 @@ pub fn net_socket(domain: i32, ty: i32, protocol: i32) -> Result<i64, i64> {
     let pid = current_pid();
     let clean_ty = ty & !((fs_bridge::O_NONBLOCK | fs_bridge::O_CLOEXEC) as i32);
     let open_flags_raw = (ty as u32) & (fs_bridge::O_NONBLOCK | fs_bridge::O_CLOEXEC);
+    let run = server_run();
     let reply = dispatch_for(
         pid,
         NET_OP_OPEN,
@@ -83,7 +84,7 @@ pub fn net_socket(domain: i32, ty: i32, protocol: i32) -> Result<i64, i64> {
         0,
     )?;
     let net_handle = reply_u64(&reply, 0) as u32;
-    install_net_socket_fd(net_handle, pid, clean_ty, open_flags_raw)
+    install_net_socket_fd(net_handle, run, pid, clean_ty, open_flags_raw)
 }
 
 pub fn net_close(fd: i32) -> Result<i64, i64> {
@@ -109,7 +110,7 @@ pub fn net_bind(fd: i32, addr_ptr: u64, addr_len: u64) -> Result<i64, i64> {
     dispatch_for(
         sock.owner_pid,
         NET_OP_BIND,
-        sock.net_handle,
+        sock.handle()?,
         addr as u64,
         port as u64,
         addr_len as u32,
@@ -137,7 +138,7 @@ pub fn net_connect(fd: i32, addr_ptr: u64, addr_len: u64) -> Result<i64, i64> {
         match dispatch_for(
             sock.owner_pid,
             NET_OP_CONNECT,
-            sock.net_handle,
+            sock.handle()?,
             addr as u64,
             port as u64,
             addr_len as u32,
@@ -174,7 +175,7 @@ pub fn net_listen(fd: i32, backlog: i32) -> Result<i64, i64> {
     dispatch_for(
         sock.owner_pid,
         NET_OP_LISTEN,
-        sock.net_handle,
+        sock.handle()?,
         backlog as u64,
         0,
         0,
@@ -195,7 +196,7 @@ pub fn net_accept(fd: i32, addr_ptr: u64, addr_len_ptr: u64) -> Result<i64, i64>
     check_net_permission(crate::syscall::numbers::SYS_ACCEPT)?;
     let sock = resolve_net_fd(fd, pid)?;
     let reply = loop {
-        match dispatch_for(sock.owner_pid, NET_OP_ACCEPT, sock.net_handle, 0, 0, 0, 0) {
+        match dispatch_for(sock.owner_pid, NET_OP_ACCEPT, sock.handle()?, 0, 0, 0, 0) {
             Ok(r) => break r,
             Err(EAGAIN) if !sock.nonblock => {
                 let _ = wait_net_slice(None)?;
@@ -233,14 +234,7 @@ pub fn net_accept(fd: i32, addr_ptr: u64, addr_len_ptr: u64) -> Result<i64, i64>
             let _ = dispatch_for(sock.owner_pid, NET_OP_CLOSE, child_handle, 0, 0, 0, 0);
             return Err(ENOMEM);
         }
-        map.push(NetSocketMeta {
-            blob_id,
-            net_handle: child_handle,
-            owner_pid: sock.owner_pid,
-            sock_type: SOCK_STREAM,
-            rcv_timeout_ns: 0,
-            snd_timeout_ns: 0,
-        });
+        map.push(NetSocketMeta::new(blob_id, child_handle, sock.server_run(), sock.owner_pid, SOCK_STREAM));
     }
     if fs_bridge::process_has_fd_table(pid) {
         let fd_flags = fs_bridge::fd_table_flags(0, open_flags::O_RDWR);
@@ -265,7 +259,7 @@ pub fn net_shutdown(fd: i32, how: i32) -> Result<i64, i64> {
     dispatch_for(
         sock.owner_pid,
         NET_OP_SHUTDOWN,
-        sock.net_handle,
+        sock.handle()?,
         how as u32 as u64,
         0,
         0,
@@ -288,7 +282,7 @@ pub fn net_getsockname(fd: i32, addr_ptr: u64, addr_len_ptr: u64) -> Result<i64,
     let reply = dispatch_for(
         sock.owner_pid,
         NET_OP_GETSOCKNAME,
-        sock.net_handle,
+        sock.handle()?,
         0,
         0,
         0,
@@ -316,7 +310,7 @@ pub fn net_getpeername(fd: i32, addr_ptr: u64, addr_len_ptr: u64) -> Result<i64,
     let reply = dispatch_for(
         sock.owner_pid,
         NET_OP_GETPEERNAME,
-        sock.net_handle,
+        sock.handle()?,
         0,
         0,
         0,
@@ -345,6 +339,7 @@ pub fn net_socketpair(
     if sv_ptr == 0 {
         return Err(EFAULT);
     }
+    let run = server_run();
     let reply = dispatch_for(
         pid,
         NET_OP_SOCKETPAIR,
@@ -358,8 +353,8 @@ pub fn net_socketpair(
     let b_h = reply_u32(&reply, 4);
     let clean_ty = ty & !((fs_bridge::O_NONBLOCK | fs_bridge::O_CLOEXEC) as i32);
     let open_flags_raw = (ty as u32) & (fs_bridge::O_NONBLOCK | fs_bridge::O_CLOEXEC);
-    let fd_a = install_net_socket_fd(a_h, pid, clean_ty, open_flags_raw)? as i32;
-    let fd_b = match install_net_socket_fd(b_h, pid, clean_ty, open_flags_raw) {
+    let fd_a = install_net_socket_fd(a_h, run, pid, clean_ty, open_flags_raw)? as i32;
+    let fd_b = match install_net_socket_fd(b_h, run, pid, clean_ty, open_flags_raw) {
         Ok(f) => f as i32,
         Err(e) => {
             let _ = fs_bridge::fs_close(fd_a as u32, pid);

@@ -91,12 +91,15 @@ pub enum FsBridgeError {
     TooManyRefs,
     /// Program that may be running (ETXTBSY).
     TextBusy,
+    /// Any other error of a service, such as the network: the program gets the same.
+    Errno(i16),
 }
 
 impl FsBridgeError {
     /// Converts to POSIX errno (negative value).
     pub fn to_errno(self) -> i64 {
         match self {
+            FsBridgeError::Errno(errno) => errno as i64,
             FsBridgeError::NoSuchProcess => -3, // ESRCH
             FsBridgeError::NotReady => -11,   // EAGAIN
             FsBridgeError::BadFd => -9,       // EBADF
@@ -350,6 +353,7 @@ pub fn errno_to_fs_error(errno: i64) -> FsBridgeError {
         -22 => FsBridgeError::Invalid,
         -25 => FsBridgeError::NotTty,
         -32 => FsBridgeError::BrokenPipe,
+        -4095..=-1 => FsBridgeError::Errno(errno as i16),
         _ => FsBridgeError::Io,
     }
 }

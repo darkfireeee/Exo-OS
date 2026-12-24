@@ -16,7 +16,7 @@ pub mod resolve;
 mod rpc;
 pub mod socket_map;
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub use exo_wire::net::{
     NetMsg, NetReply, NET_FLAG_USE_DATA_WINDOW, NET_OP_ACCEPT, NET_OP_BIND, NET_OP_CLOSE,
@@ -53,6 +53,20 @@ pub(super) const NET_WAIT_SLICE_NS: u64 = 2_000_000;
 
 pub(super) static NET_READY: AtomicBool = AtomicBool::new(false);
 pub(super) static NETWORK_ENDPOINT: AtomicU64 = AtomicU64::new(0);
+
+/// Which run of `network_server` this is: it knows nothing of the connections of the run before.
+static SERVER_RUN: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn server_run() -> u32 {
+    SERVER_RUN.load(Ordering::Acquire)
+}
+
+/// `network_server` has opened its endpoint, for the first time or again.
+pub fn server_started() {
+    SERVER_RUN.fetch_add(1, Ordering::AcqRel);
+    NETWORK_ENDPOINT.store(0, Ordering::Release);
+    *data_window::NET_DATA_WINDOW_CACHE.lock() = None;
+}
 
 /// Activates the network bridge after kernel base initialization.
 ///

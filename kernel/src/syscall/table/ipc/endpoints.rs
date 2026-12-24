@@ -447,6 +447,9 @@ pub fn sys_exo_ipc_create(
         if let Some(class) = service_class_for_endpoint_name(name) {
             let _ = crate::security::register_service_class(Pid(caller_pid), class);
         }
+        if name == b"network_server" && newly_owned {
+            crate::syscall::net_bridge::server_started();
+        }
         if name == b"fb_server" {
             crate::arch::x86_64::framebuffer_early::deactivate_for_userspace();
         }

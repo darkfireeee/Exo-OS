@@ -204,8 +204,22 @@ fn yield_to_peer() {
     std::thread::yield_now();
 }
 
-fn send_request(server_ep: EndpointId, data: &[u8], deadline_ns: u64) -> Result<(), IpcError> {
+/// A server that has ended does not answer any more. One that starts again in its place has not got
+/// the request.
+fn server_has_ended(server_pid: u32) -> bool {
+    server_pid != 0 && !crate::process::is_alive(server_pid)
+}
+
+fn send_request(
+    server_ep: EndpointId,
+    server_pid: u32,
+    data: &[u8],
+    deadline_ns: u64,
+) -> Result<(), IpcError> {
     loop {
+        if server_has_ended(server_pid) {
+            return Err(IpcError::Closed);
+        }
         match channel_raw::send_raw(server_ep, data, RAW_NOWAIT) {
             Ok(_) => return Ok(()),
             Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) | Err(IpcError::Full) => {
@@ -221,6 +235,7 @@ fn send_request(server_ep: EndpointId, data: &[u8], deadline_ns: u64) -> Result<
 
 fn recv_reply(
     reply_ep: EndpointId,
+    server_pid: u32,
     raw_reply: &mut [u8; MAX_MSG_SIZE],
     deadline_ns: u64,
 ) -> Result<usize, IpcError> {
@@ -234,9 +249,15 @@ fn recv_reply(
             Ok(Some(n)) => return Ok(n),
             Ok(None) => {
                 let now = monotonic_ns();
-                if now >= deadline_ns {
+                let ended = server_has_ended(server_pid);
+                if ended || now >= deadline_ns {
                     channel_raw::clear_waiter(reply_ep, current_tcb);
-                    return Err(IpcError::Timeout);
+                    // It may have answered just before its end.
+                    return match channel_raw::recv_raw(reply_ep, raw_reply, RAW_NOWAIT) {
+                        Ok(n) => Ok(n),
+                        Err(_) if ended => Err(IpcError::Closed),
+                        Err(_) => Err(IpcError::Timeout),
+                    };
                 }
                 #[cfg(not(test))]
                 unsafe {
@@ -285,7 +306,7 @@ pub fn call_raw(
 }
 
 /// Synchronous RPC call bound to `(caller_pid, server_pid)` for single-use
-/// ephemeral reply capability enforcement (FIX-02).
+/// ephemeral reply capability enforcement (FIX-02). `Closed` as soon as `server_pid` ends.
 pub fn call_raw_for_pids(
     server_ep: EndpointId,
     caller_pid: u32,
@@ -342,6 +363,7 @@ pub fn call_raw_with_timeout(
     let deadline_ns = monotonic_ns().saturating_add(timeout_ns);
     let send_result = send_request(
         server_ep,
+        server_pid,
         &call_buf[..CALL_HEADER_SIZE + msg.len()],
         deadline_ns,
     );
@@ -353,7 +375,7 @@ pub fn call_raw_with_timeout(
 
     // 4. Await reply on ephemeral mailbox.
     let mut raw_reply = [0u8; MAX_MSG_SIZE];
-    let recv_result = recv_reply(reply_ep, &mut raw_reply, deadline_ns);
+    let recv_result = recv_reply(reply_ep, server_pid, &mut raw_reply, deadline_ns);
 
     // 5. Release ephemeral reply capability and mailbox.
     unregister_ephemeral_reply_cap(reply_ep.get());
@@ -539,6 +561,29 @@ mod tests {
         }
 
         worker.join().expect("worker exits");
+    }
+
+    /// Nobody is there to answer: 300 s of waiting would change nothing.
+    #[test]
+    fn a_server_that_has_ended_is_noticed_at_once() {
+        const ENDED: u32 = 3_999_999;
+        let server_ep = EndpointId::new(0x4444).unwrap();
+        assert!(channel_raw::mailbox_open(server_ep));
+        let start = std::time::Instant::now();
+        let mut reply = [0u8; 8];
+        assert_eq!(call_raw_for_pids(server_ep, 0, ENDED, b"exo", &mut reply), Err(IpcError::Closed));
+        // The same for one that ends with the request in its hands.
+        let reply_ep = EndpointId::new((1 << 63) | 0x4444).unwrap();
+        assert!(channel_raw::mailbox_open(reply_ep));
+        let mut raw = [0u8; MAX_MSG_SIZE];
+        let deadline = monotonic_ns() + CALL_TIMEOUT_NS;
+        assert_eq!(recv_reply(reply_ep, ENDED, &mut raw, deadline), Err(IpcError::Closed));
+        // Its last answer is not lost.
+        assert!(channel_raw::send_raw(reply_ep, b"last", RAW_NOWAIT).is_ok());
+        assert_eq!(recv_reply(reply_ep, ENDED, &mut raw, deadline), Ok(4));
+        assert!(start.elapsed().as_secs() < 5);
+        channel_raw::mailbox_close(reply_ep);
+        channel_raw::mailbox_close(server_ep);
     }
 
     #[test]

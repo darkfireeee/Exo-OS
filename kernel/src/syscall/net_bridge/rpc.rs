@@ -107,8 +107,11 @@ pub(in crate::syscall::net_bridge) fn call_network_raw(
     });
     request[core::mem::size_of::<NetMsg>()..core::mem::size_of::<NetMsg>() + data.len()]
         .copy_from_slice(data);
-    match crate::ipc::rpc::call_raw(
+    let server = crate::syscall::table::ipc::endpoint_owner_pid(endpoint.get()).unwrap_or(0);
+    match crate::ipc::rpc::call_raw_for_pids(
         endpoint,
+        0,
+        server,
         &request[..core::mem::size_of::<NetMsg>() + data.len()],
         reply_buf,
     ) {
