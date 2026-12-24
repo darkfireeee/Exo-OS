@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::ExofsError;
+use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::syscall::object_store;
 use crate::fs::exofs::syscall::blob_names;
@@ -10,6 +11,7 @@ use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
 use crate::fs::exofs::syscall::path_resolve::blob_from_path_alone;
 use crate::memory::core::AllocError;
 use crate::process::lifecycle::exec::ElfLoadError;
+use crate::security::integrity_check::system_files;
 use spin::Mutex;
 
 use super::registry::register_elf_blob;
@@ -57,6 +59,11 @@ pub fn load_blob_cached(blob_id: &BlobId) -> Result<Arc<[u8]>, AllocError> {
     let data = object_store::load_blob_data_if_available(blob_id)
         .map_err(|_| AllocError::InvalidParams)?
         .ok_or(AllocError::InvalidParams)?;
+    // Checked at every read: the disk may give something else the second time.
+    let digest = system_files::are_checked().then(|| blake3_hash(&data));
+    if digest.is_some_and(|digest| !system_files::is_known(&digest)) {
+        return Err(AllocError::InvalidParams);
+    }
     let arc: Arc<[u8]> = Arc::from(data.into_boxed_slice());
     // 3. Round-robin insertion (re-checks absence to avoid duplicates).
     {
@@ -68,7 +75,7 @@ pub fn load_blob_cached(blob_id: &BlobId) -> Result<Arc<[u8]>, AllocError> {
         if !already {
             let idx = cache.next % ELF_BLOB_CACHE_SLOTS;
             cache.next = cache.next.wrapping_add(1);
-            cache.slots[idx] = Some((blob_id.clone(), Arc::clone(&arc), None));
+            cache.slots[idx] = Some((blob_id.clone(), Arc::clone(&arc), digest));
         }
     }
     Ok(arc)
@@ -89,7 +96,7 @@ pub fn image_identity(blob_id: &BlobId, data: &Arc<[u8]>) -> [u8; 32] {
         }
     }
     // Hash outside the lock: a large binary must not stall other loaders.
-    let hash = crate::fs::exofs::core::blob_id::blake3_hash(data);
+    let hash = blake3_hash(data);
     let mut cache = ELF_BLOB_CACHE.lock();
     for slot in cache.slots.iter_mut().flatten() {
         if &slot.0 == blob_id && Arc::ptr_eq(&slot.1, data) {
@@ -158,5 +165,25 @@ fn is_saved(blob_id: &BlobId) -> Result<bool, ElfLoadError> {
 /// FIX #25 (Audit 3.4) — We NO LONGER query `BLOB_CACHE.get()` at all.
 pub fn read_blob_from_cache(blob_id: &BlobId) -> Result<Arc<[u8]>, ElfLoadError> {
     trace_blob(b"elf: cache read ", blob_id);
-    load_blob_cached(blob_id).map_err(|_| ElfLoadError::NotFound)
+    load_blob_cached(blob_id).map_err(|_| {
+        // The file was found before: with a signed system, its content is refused.
+        if system_files::are_checked() { ElfLoadError::PermissionDenied } else { ElfLoadError::NotFound }
+    })
+}
+
+/// Bytes and identity of the program at `path`, if it may run there.
+pub fn read_program(path: &[u8], blob_id: &BlobId) -> Result<(Arc<[u8]>, [u8; 32]), ElfLoadError> {
+    let data = read_blob_from_cache(blob_id)?;
+    let identity = image_identity(blob_id, &data);
+    if !system_files::may_run(path, &identity) {
+        trace_blob(b"elf: not a signed program: ", blob_id);
+        return Err(ElfLoadError::PermissionDenied);
+    }
+    Ok((data, identity))
+}
+
+/// The signed list of the programs of the system, as it is on the disk.
+pub fn read_system_list() -> Option<alloc::vec::Vec<u8>> {
+    let blob_id = resolve_blob_id(exo_verity::system_list::LIST_PATH.as_bytes()).ok()?;
+    object_store::load_blob_data_if_available(&blob_id).ok()?
 }

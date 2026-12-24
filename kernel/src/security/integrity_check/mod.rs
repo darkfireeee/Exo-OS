@@ -6,10 +6,12 @@
 //   • code_signing   — Ed25519 signature of kernel modules
 //   • runtime_check  — Periodic BLAKE3 hashing of .text/.rodata
 //   • secure_boot    — Chain of trust exo-boot → kernel
+//   • system_files   — Chain of trust kernel → programs of the root filesystem
 
 pub mod code_signing;
 pub mod runtime_check;
 pub mod secure_boot;
+pub mod system_files;
 
 pub use code_signing::{
     code_sign_stats, register_loaded_module, verify_module_signature, CodeSignError, ModuleHeader,

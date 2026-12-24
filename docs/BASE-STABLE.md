@@ -60,7 +60,6 @@ Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
 
 | Numéro | Sujet |
 |---|---|
-| SEC-05 | Racine ExoFS non signée |
 | SEC-13, FS-31 | Partages `memfd` déjà ouverts après un scellement ; mémoire des `mmap` partagés jamais rendue |
 | FS-20 à FS-25 | Réparation, chiffrement, sommes de contrôle du contenu, droits et dates persistants, instantanés, compression |
 | HW-08 | Protection matérielle du flot de contrôle (CET) coupée |

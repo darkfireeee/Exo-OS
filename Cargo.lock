@@ -639,6 +639,7 @@ dependencies = [
 name = "exo-kernel-signer"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "exo-verity",
  "getrandom",
 ]
@@ -761,6 +762,7 @@ dependencies = [
  "exo-phoenix-ssr",
  "exo-spin",
  "exo-types",
+ "exo-verity",
  "exo-virtio-blk",
  "exo-wire",
  "hashbrown",

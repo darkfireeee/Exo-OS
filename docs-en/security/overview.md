@@ -175,7 +175,7 @@ ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Arg
 
 ## 6. Known Gaps & Deployment-Dependent Items
 
-- **Root filesystem** — the boot chain ends at the kernel. Files of the ExoFS root are not signed: `strict_exec_signatures` only restricts execution to system paths.
+- **Root filesystem** — a kernel verified by `exo-boot` only runs the programs of a signed list (`/etc/exo/system.signed`). Settings in `/etc` are not covered, except the network policy and the certificates. Nothing is checked from the GRUB ISO.
 - **`code_signing` PKI provisioning** — `verify_module_signature()` is real (BLAKE3 + Ed25519 strict verification) with compile-time guards against test/zero keys, but production key provisioning and loader enforcement remain deployment-dependent.
 - **Default dev build flags** — `strict_exec_signatures` is disabled by default; production builds must pass `--features strict_exec_signatures`.
 - **TLA+ abstract models scope** — TLA+ models (`ExoShield.tla`, `ExoShield_v1.tla`, `SmpBoot.tla`, `ExoPhoenixHandoff.tla`) check abstract kernel/boot invariants via TLC / Monte Carlo simulation, **not** the Rust binary or the logical Stratum 1 `exo_shield` scanning engine.

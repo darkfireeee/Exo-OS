@@ -9,6 +9,8 @@ use crate::process::lifecycle::{
     create_init_process_from_elf, load_elf_for_boot, CreateError, ExecError,
 };
 
+use crate::security::integrity_check::system_files::{self, SystemFilesError};
+
 pub const INIT_PATH: &str = "/sbin/exo-init-server";
 
 #[inline(always)]
@@ -20,6 +22,8 @@ fn debug_byte(byte: u8) {
 pub enum BootUserspaceStatus {
     Started { init_pid: u32 },
     AlreadyRunning,
+    /// exo-boot verified this kernel, but the programs on the disk are not the signed ones.
+    SystemFilesRefused(SystemFilesError),
     InitLoadFailed(ExecError),
     InitCreateFailed(CreateError),
 }
@@ -28,6 +32,12 @@ pub fn boot_userspace() -> BootUserspaceStatus {
     debug_byte(b'u');
     if crate::process::is_alive(Pid::INIT.0) {
         return BootUserspaceStatus::AlreadyRunning;
+    }
+
+    match system_files::load(crate::fs::elf_loader_impl::cache::read_system_list) {
+        Ok(None) => {}
+        Ok(Some(_)) => crate::arch::x86_64::boot_display::stage_ok("programmes du systeme : verifies"),
+        Err(error) => return BootUserspaceStatus::SystemFilesRefused(error),
     }
 
     debug_byte(b'L');

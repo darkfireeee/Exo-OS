@@ -160,9 +160,15 @@ pub struct BootInfo {
     pub _pad_v2:              [u8; 7],
     pub nvme_controller_phys: u64,
     pub ahci_controller_phys: u64,
+    // ── Programs of the system ───────────────────────────────────────────
+    /// Key that verified the kernel, and that must verify the list of the programs of the root
+    /// filesystem. Zero: unsigned programs are accepted (`secure_boot_required=false`).
+    pub system_key:           [u8; 32],
+    /// Security version of the kernel. An older list is refused.
+    pub security_version:     u64,
     // ── Reserved ─────────────────────────────────────────────────────────
     /// Reserved fields — MUST be zero (RULE BOOT-03).
-    pub _reserved:            [u64; 16],
+    pub _reserved:            [u64; 11],
 }
 
 /// BootInfo.boot_flags flags

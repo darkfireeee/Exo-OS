@@ -61,6 +61,8 @@ HOST_TEST_OVERRIDES = --target $(HOST_TEST_TARGET)
 # .secrets/ (gitignored); public key is embedded in the bootloader.
 KERNEL_SIGNER_SEED ?= .secrets/kernel_signing.seed
 KERNEL_SIGNER      = $(CARGO) run --locked -q -p exo-kernel-signer --
+# exo-boot refuses a kernel, and a kernel refuses programs, older than this number says.
+SECURITY_VERSION  := $(shell grep -v '^\#' config/security-version)
 
 # Kernel built by cargo (in workspace target/)
 KERNEL_BIN_DBG  = target/x86_64-unknown-none/debug/exo-os-kernel
@@ -382,6 +384,7 @@ build-musl-exo:
 	@bash scripts/build_musl_exo.sh
 
 rootfs-image: build-rootfs-binaries
+	@$(MAKE) --no-print-directory _seal_root
 	@echo "$(BLUE)[rootfs] Creating ExoFS image: $(QEMU_EXOFS_DISK) ($(QEMU_EXOFS_DISK_SIZE))$(NC)"
 	@mkdir -p $(dir $(QEMU_EXOFS_DISK))
 	@$(CARGO) run --locked -p exofs-mkroot -- --image "$(QEMU_EXOFS_DISK)" --size "$(QEMU_EXOFS_DISK_SIZE)" --root "$(ROOTFS_STAGING_DIR)"
@@ -433,11 +436,20 @@ verify-kernel:
 sbom:
 	@python3 tools/generate_sbom.py --include-built-artifacts --check
 
+# Internal: signs the list of the programs in $(ROOTFS_STAGING_DIR) if the private key exists.
+_seal_root:
+	@rm -f "$(ROOTFS_STAGING_DIR)/etc/exo/system.signed"
+	@if [ -f "$(KERNEL_SIGNER_SEED)" ]; then \
+		$(KERNEL_SIGNER) seal-root "$(ROOTFS_STAGING_DIR)" --seed "$(KERNEL_SIGNER_SEED)" --security-version $(SECURITY_VERSION) || exit 1; \
+	else \
+		echo "$(YELLOW)[sign] Key missing ($(KERNEL_SIGNER_SEED)) — programs NOT signed: a kernel verified by exo-boot refuses them.$(NC)"; \
+	fi
+
 # Internal: signs $(KERNEL_BIN) if the private key exists, otherwise warns (permissive dev mode).
 _sign_kernel:
 	@if [ -f "$(KERNEL_SIGNER_SEED)" ]; then \
 		echo "$(BLUE)[sign] Ed25519 signing kernel: $(KERNEL_BIN)$(NC)"; \
-		$(KERNEL_SIGNER) sign "$(KERNEL_BIN)" || exit 1; \
+		$(KERNEL_SIGNER) sign "$(KERNEL_BIN)" --security-version $(SECURITY_VERSION) || exit 1; \
 	else \
 		echo "$(YELLOW)[sign] Key missing ($(KERNEL_SIGNER_SEED)) — kernel UNSIGNED (permissive dev mode).$(NC)"; \
 		echo "$(YELLOW)        Generate it: make keygen-kernel$(NC)"; \
@@ -482,6 +494,7 @@ _make_iso:
 	@cp bootloader/grub.cfg $(ISO_WORKDIR)/boot/grub/grub.cfg
 	@echo "$(BLUE)[rootfs] Creating ExoFS ramdisk image for ISO: $(ISO_EXOFS_DISK) ($(ISO_EXOFS_DISK_SIZE))$(NC)"
 	@mkdir -p target/iso
+	@$(MAKE) --no-print-directory _seal_root
 	@$(CARGO) run --locked -p exofs-mkroot -- --image "$(ISO_EXOFS_DISK)" --size "$(ISO_EXOFS_DISK_SIZE)" --root "$(ROOTFS_STAGING_DIR)"
 	@cp "$(ISO_EXOFS_DISK)" "$(ISO_WORKDIR)/boot/exofs-root.img"
 	@grub-mkrescue -o $(ISO_OUTPUT) $(ISO_WORKDIR) \

@@ -75,6 +75,19 @@ pub unsafe extern "C" fn kernel_main(
                 "Scheduler actif: attente des services Ring1.",
             );
         }
+        kernel::userspace_boot::BootUserspaceStatus::SystemFilesRefused(error) => {
+            use kernel::security::integrity_check::system_files::SystemFilesError;
+            kernel::arch::x86_64::boot_display::userspace_status(
+                "DEMARRAGE REFUSE : PROGRAMMES DU SYSTEME",
+                match error {
+                    SystemFilesError::NotSigned => "La liste signee des programmes est absente du disque.",
+                    SystemFilesError::Altered => "La liste des programmes est alteree, ou signee par une autre cle.",
+                    SystemFilesError::TooOld => "La liste des programmes est plus ancienne que ce noyau.",
+                    SystemFilesError::NoMemory => "Memoire insuffisante pour lire la liste des programmes.",
+                },
+                "Refaire l'image du disque : make uefi-image.",
+            );
+        }
         kernel::userspace_boot::BootUserspaceStatus::InitLoadFailed(_) => {
             kernel::arch::x86_64::boot_display::userspace_status(
                 "USERSPACE HANDOFF: INIT ELF REFUSE",

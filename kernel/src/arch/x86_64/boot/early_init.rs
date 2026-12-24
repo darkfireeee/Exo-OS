@@ -308,6 +308,9 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::security::integrity_check::secure_boot::record_boot_flags(
             core::ptr::read_volatile((mb2_info + 6304) as *const u64),
         );
+        // SAFETY: same BootInfo, already checked by `init_memory_subsystem_exoboot`.
+        let (key, version) = unsafe { super::memory_map::exoboot_system_key(mb2_info) };
+        crate::security::integrity_check::system_files::record_boot_key(key, version);
 
         // exo-boot layout synchronized with docs/exo-boot/BOOTINFO.md:
         // 6160..6199 = FramebufferInfo repr(C).

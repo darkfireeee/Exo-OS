@@ -260,7 +260,9 @@ pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &
 
 /// Verifies Zero-Trust execution integrity (`S2`) for a file-backed `mmap(..., PROT_EXEC)` request.
 fn verify_file_exec_mapping(blob_id: &BlobId, prot: u32, pid: u32) -> Result<(), crate::memory::virt::mmap::MmapError> {
+    use crate::fs::elf_loader_impl::cache::load_blob_cached;
     use crate::memory::virt::mmap::MmapError;
+    use crate::security::integrity_check::system_files;
 
     let deny = |reason: u32| -> Result<(), MmapError> {
         let oid = inode_from_blob_id(blob_id);
@@ -297,6 +299,11 @@ fn verify_file_exec_mapping(blob_id: &BlobId, prot: u32, pid: u32) -> Result<(),
         || (policy & BLOB_EXEC_TRUSTED_SYSTEM) == 0;
     if untrusted_file {
         return deny(0xE003);
+    }
+
+    // A signed system only has signed libraries. Reading one checks it.
+    if system_files::are_checked() && load_blob_cached(blob_id).is_err() {
+        return deny(0xE005);
     }
 
     // Enforce ExoSeal trust chain when verified at boot.

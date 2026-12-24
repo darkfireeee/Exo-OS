@@ -80,15 +80,14 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | Utiliser tous les cœurs | 🔌 | 1 | **Tous les programmes tournent sur le cœur 0** (`sched_cpus = 1`). L'équilibrage entre cœurs est écrit |
-| Adresse du noyau aléatoire (KASLR) | 🔌 | 1 | `exo-boot` sait le faire, mais le noyau est lié à une adresse fixe |
+| Adresse du noyau aléatoire (KASLR) | 🔌 | 1 | `exo-boot` sait le faire, mais le noyau est lié à une adresse fixe. À faire **avec** ExoPhoenix : l'image de secours, la fenêtre partagée à 16 Mio et la réparation du code supposent cette adresse |
 | Mémoire d'échange (swap) | 🔌 | 3 | Aucun disque ne s'y enregistre |
 
 ## 6. ExoPhoenix et sécurité
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Racine ExoFS signée | ❌ | 1 | SEC-05 : qui écrit sur le disque peut remplacer un serveur |
-| Refus d'un ancien noyau signé | ❌ | 1 | Un vieux noyau vulnérable, mais bien signé, démarre |
+| Fichiers de réglages signés | ❌ | 2 | Les **programmes** du disque sont signés depuis le 24 décembre 2026 (SEC-05). Les réglages de `/etc` ne le sont pas, sauf la politique réseau et les certificats |
 | Protection matérielle des retours (CET) | ❌ | 2 | HW-08 |
 | Puce TPM | ❌ | 2 | Les mesures de démarrage sont simulées en mémoire |
 | Second noyau (Kernel B) | 🔌 | 2 | PHX-05 : le noyau se répare lui-même, le second ne tourne pas |
@@ -135,7 +134,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 1. **Brancher ce qui est déjà écrit :** NVMe et SATA, choix du programme à tuer quand la mémoire est pleine, KASLR,
    puis tous les cœurs.
 2. **Rendre le PC utilisable :** USB (clavier, souris), puis une carte réseau récente.
-3. **Fermer la chaîne de sécurité :** racine signée, refus d'un ancien noyau, politique réseau bloquante.
+3. **Fermer la chaîne de sécurité :** fait le 24 décembre 2026, sauf l'adresse aléatoire du noyau.
 4. **IPv6**, le contrôle de congestion et l'heure par le réseau.
 5. **Le quotidien :** journal sur disque, commandes et shell, installation.
 

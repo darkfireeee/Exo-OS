@@ -79,7 +79,10 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* `make uefi-image` et `make test-verified-boot` (8 cas, avec et sans Secure Boot). Un noyau non signé est refusé par défaut, et le noyau affiche ce qui a été vérifié. L'attestation signée prévue est retirée : `exo-boot` n'a aucun endroit où cacher une clé privée.
 - [x] **SEC-04 · MAJOR · Exécuté — Lancé par `exo-boot`, le noyau recyclait les tables ACPI avant de les lire.** Il ne voyait qu'un cœur sur quatre et pas de VT-d.
   *Corrigé :* cette mémoire n'est plus rendue à l'allocateur (`memory_map.rs`).
-- [ ] **SEC-05 · CRITICAL · Lu — La racine ExoFS n'est pas signée.** La chaîne s'arrête au noyau : qui peut écrire sur le disque peut remplacer `init` ou un serveur. `strict_exec_signatures` ne vérifie que le chemin du fichier, malgré son nom.
+- [x] **SEC-05 · CRITICAL · Exécuté — La racine ExoFS n'était pas signée.** Qui pouvait écrire sur le disque pouvait remplacer `init` ou un serveur.
+  *Corrigé :* un noyau vérifié par `exo-boot` n'exécute que les programmes d'une liste signée (`/etc/exo/system.signed`), au bon endroit et avec le bon contenu, bibliothèques comprises. `integrity_check/system_files.rs`. Sept attaques dans `run_verified_boot.py` : liste absente, d'une autre clé, trop ancienne, `init` altéré, programmes échangés, serveur altéré. *Limite :* rien n'est vérifié avec l'ISO GRUB, ni pour les réglages de `/etc`.
+- [x] **SEC-15 · CRITICAL · Exécuté — Un ancien noyau vulnérable, bien signé, démarrait.**
+  *Corrigé :* version de sécurité couverte par la signature (`config/security-version`). `exo-boot` retient la plus haute dans le micrologiciel, hors d'atteinte du système.
 - [x] **SEC-11 · CRITICAL · Exécuté — `mprotect` rendait modifiable un fichier ouvert en lecture seule.** Le droit d'écrire n'était vérifié qu'au moment du `mmap`. Un programme pouvait mapper en partage un fichier qu'il n'a que le droit de lire, puis demander l'écriture : le noyau acceptait. Depuis FS-14, ce qui est écrit ainsi est aussi enregistré sur le disque (lu). Même trou pour un `memfd` scellé, une zone SHM accordée en lecture, et une zone que `memory_server` a mise en lecture seule.
   *Corrigé :* chaque partage garde le droit obtenu au départ (`VmaFlags::MAY_WRITE`, `NEVER_WRITE`), contrôlé dans `mprotect` et dans le partage entre processus. Palier `VAR-21` de l'audit : refusé, alors que l'ancien noyau acceptait.
 - [x] **SEC-12 · CRITICAL · Mesuré — Du code vérifié restait « vérifié » après avoir été rendu modifiable.** Passer une page de code en écriture, la changer, puis la remettre en exécution contournait le contrôle des programmes (S2).
@@ -222,6 +225,12 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   canal privé que le pilote n'écoute pas : le réseau ne marchait que parce que le pilote regarde toutes les 4 ms. Et un
   pilote redémarré ne pouvait plus acquitter : sa ligne restait masquée.
   *Corrigé :* `irq/routing.rs`, `IpcEndpoint::address`. Test `a_driver_started_again_gets_its_interrupts`.
+- [x] **HW-17 · CRITICAL · Vu — `exo-boot` écrasait l'entrée de démarrage n° 1 de la machine**, quel que soit le système qu'elle lançait, par une entrée qui ne marchait pas. Au redémarrage suivant, le micrologiciel ne trouvait plus rien.
+  *Corrigé :* `exo-boot` ne touche plus aux entrées de démarrage.
+- [x] **MEM-07 · CRITICAL · Exécuté — Après un `fork`, le noyau effaçait des données.** Quand il écrivait dans une page encore partagée (`read`, `wait4`, signal), il la remplaçait par une page de zéros au lieu de la copier. Un serveur qui ne démarrait pas suffisait à tuer `init`.
+  *Corrigé :* jamais de page neuve sur une page présente (`fault/handler.rs`). Attaque VAR-26, réussie sur l'ancien noyau.
+- [x] **MEM-08 · MAJOR · Exécuté — Un signal écrasait jusqu'à 128 octets du programme interrompu**, la « zone rouge » que la norme réserve sous la pile.
+  *Corrigé :* `signal/handler.rs`. Attaque VAR-27.
 - [x] **NET-03 · MAJOR · Lu — La politique réseau livrée notait les refus sans rien bloquer.**
   *Corrigé :* `config/exonet/pacts.conf` est en mode `enforce`.
 

@@ -730,6 +730,18 @@ struct ExoBootInfo {
     _pad_v2: [u8; 7],          // offset 6401
     nvme_controller_phys: u64, // offset 6408
     ahci_controller_phys: u64, // offset 6416
+    system_key: [u8; 32],      // offset 6424
+    security_version: u64,     // offset 6456
+}
+
+/// Key and security version for the programs of the system (`security::integrity_check::system_files`).
+///
+/// # Safety
+/// `boot_info_phys` must be the address of a valid, mapped exo-boot BootInfo.
+pub unsafe fn exoboot_system_key(boot_info_phys: u64) -> ([u8; 32], u64) {
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
+    (boot_info.system_key, boot_info.security_version)
 }
 
 /// Converts exo-boot `MemoryKind` (repr u32) to kernel `MemoryRegionType`.

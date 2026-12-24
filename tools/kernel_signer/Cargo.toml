@@ -18,3 +18,4 @@ path = "src/main.rs"
 [dependencies]
 exo-verity = { path = "../../libs/exo-verity", features = ["std"] }
 getrandom = "0.2"
+blake3 = { workspace = true }

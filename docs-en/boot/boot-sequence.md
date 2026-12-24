@@ -26,7 +26,7 @@ Stage 5 : init_server dependency waves → 20 canonical services (exo_shield →
 2. **Load configuration**: `config::load_config_uefi()` reads `\EFI\exo-os\exo-boot.cfg` (flat `key=value` format); falls back to `BootConfig::default_config()` if missing or invalid.
 3. **Initialize GOP framebuffer**: `uefi::protocols::graphics::init_gop()` + `display::init_display_from_gop()`. Falls back to `Framebuffer::absent()` if no GOP is available.
 4. **GPT discovery (non-fatal)**: `disk::gpt::scan_boot_disk()` scans whole physical disks via `EFI_BLOCK_IO_PROTOCOL` using the shared `exo-partition` crate to locate `ESP`, `ExoFS ROOT`, and `ExoFS DATA` by type GUID.
-5. **NVRAM registration (non-fatal)**: `uefi::nvram::register_boot_entry()` writes `Boot0001` (`"ExoOS v0.2.0 — Strata"`, `\EFI\EXOOS\BOOTX64.EFI`) and prepends it to `BootOrder` if missing.
+5. **No boot entry is written**: the firmware finds `\EFI\BOOT\BOOTX64.EFI` by itself. The former `register_boot_entry()` replaced `Boot0001`, whatever system it started.
 6. *(removed: the memory map is now the one returned by `ExitBootServices`)*
 7. **Load & verify kernel (RULE BOOT-02)**:
    - Loads `cfg.kernel_path` (default `/EFI/exo-os/kernel.elf`) from the ESP.

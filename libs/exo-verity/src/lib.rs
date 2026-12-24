@@ -29,6 +29,9 @@
 //! (hash-then-sign). Verification **recomputes** the body hash: an attacker
 //! cannot substitute the body while keeping a compliant stored hash.
 
+pub mod system_list;
+pub mod version;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha512};
 

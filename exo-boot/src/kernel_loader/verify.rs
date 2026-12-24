@@ -59,7 +59,15 @@ pub fn verify_kernel(image: &[u8]) -> KernelVerdict {
 /// Reads ELF64 headers (program + sections) to determine the file's end
 /// byte. Bounds-checked; `None` if the ELF header is invalid/truncated.
 fn elf_signed_end(buf: &[u8]) -> Option<usize> {
-    elf_file_end(buf)?.checked_add(exo_verity::SIG_FOOTER_SIZE)
+    use exo_verity::version::{VERSION_MARKER, VERSION_SIZE};
+    let end = elf_file_end(buf)?;
+    let versioned = buf.get(end..).is_some_and(|rest| rest.starts_with(&VERSION_MARKER));
+    end.checked_add(if versioned { VERSION_SIZE } else { 0 })?.checked_add(exo_verity::SIG_FOOTER_SIZE)
+}
+
+/// Security version of a kernel whose signature is valid, `None` for any other.
+pub fn security_version(image: &[u8]) -> Option<u64> {
+    exo_verity::version::open_signed(image, &KERNEL_SIGNING_PUBLIC_KEY).ok().map(|(_, version)| version)
 }
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {

@@ -5,9 +5,13 @@
 //!       Generates an Ed25519 keypair. Private → `.secrets/kernel_signing.seed`
 //!       (0600, gitignored). Public → Rust file embedded by the bootloader.
 //!       Refuses to overwrite an existing seed without `--force`.
-//!   sign <kernel.elf> [--seed P]
+//!   sign <kernel.elf> [--seed P] [--security-version N]
 //!       Signs the ELF (EXOSIG01 footer = Ed25519 over SHA-512 of the body). Idempotent
-//!       (strips any existing footer before re-signing).
+//!       (strips any existing footer before re-signing). The security version, 0 by default, is
+//!       covered by the signature: exo-boot refuses a kernel older than one it has started.
+//!   seal-root <folder> [--seed P] [--security-version N]
+//!       Writes the signed list of the programs of a root filesystem in `/etc/exo/system.signed`.
+//!       A kernel started by exo-boot runs nothing else.
 //!   verify <kernel.elf> [--seed P | --pubkey-rs P]
 //!       Verifies the ELF using the key derived from the seed, or the public key embedded in the
 //!       bootloader (no private key needed). Exit code ≠ 0 if not `Verified` (useful in CI).
@@ -16,10 +20,13 @@
 //! verifier (bootloader) use the EXACT same format and logic: no divergence
 //! possible.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::exit;
 
+use exo_verity::system_list::{write_list, LIST_PATH, PROGRAM_FOLDERS};
+use exo_verity::version::{split_version, with_version};
 use exo_verity::{
     key_is_usable, public_key_from_seed, sign_image, verify_image, KernelVerdict, SIG_FOOTER_SIZE,
     SIG_MARKER,
@@ -35,6 +42,7 @@ fn main() {
     let code = match cmd {
         "keygen" => cmd_keygen(rest),
         "sign" => cmd_sign(rest),
+        "seal-root" => cmd_seal_root(rest),
         "verify" => cmd_verify(rest),
         _ => {
             usage();
@@ -50,7 +58,8 @@ fn usage() {
          \n\
          Usage:\n\
          \x20 kernel-signer keygen [--force] [--seed P] [--pubkey-rs P] [--pubkey-const NAME]\n\
-         \x20 kernel-signer sign   <kernel.elf> [--seed P]\n\
+         \x20 kernel-signer sign   <kernel.elf> [--seed P] [--security-version N]\n\
+         \x20 kernel-signer seal-root <dossier racine> [--seed P] [--security-version N]\n\
          \x20 kernel-signer verify <kernel.elf> [--seed P | --pubkey-rs P]\n"
     );
 }
@@ -225,10 +234,19 @@ fn cmd_sign(args: &[String]) -> i32 {
         }
     };
 
-    // Idempotency: strip any existing EXOSIG01 footer before re-signing.
+    let version = match security_version(args) {
+        Ok(version) => version,
+        Err(code) => return code,
+    };
+    // Idempotency: strip any existing EXOSIG01 footer before re-signing. The files of the other
+    // tools (network policy, certificates) have no version, and must stay as they are.
     let body = strip_existing_footer(&elf);
+    let body = match version {
+        Some(version) => with_version(body, version),
+        None => split_version(body).0.to_vec(),
+    };
 
-    match sign_image(body, &seed) {
+    match sign_image(&body, &seed) {
         Ok(signed) => {
             if let Err(e) = fs::write(elf_path, &signed) {
                 eprintln!("écriture de '{}' impossible : {e}", elf_path);
@@ -247,6 +265,76 @@ fn cmd_sign(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Value of `--security-version`, if there is one.
+fn security_version(args: &[String]) -> Result<Option<u64>, i32> {
+    let Some(text) = opt(args, "--security-version") else { return Ok(None) };
+    text.parse().map(Some).map_err(|_| {
+        eprintln!("--security-version : un nombre est attendu, pas '{text}'");
+        2
+    })
+}
+
+// ─── seal-root ──────────────────────────────────────────────────────────────
+
+fn cmd_seal_root(args: &[String]) -> i32 {
+    let Some(root) = positional(args) else {
+        eprintln!("seal-root : dossier racine manquant");
+        return 2;
+    };
+    match seal_root(Path::new(root), args) {
+        Ok(count) => {
+            println!("signé : {root}{LIST_PATH} ({count} programmes)");
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+fn seal_root(root: &Path, args: &[String]) -> Result<usize, i32> {
+    let failed = |what: &Path, e: std::io::Error| {
+        eprintln!("'{}' : {e}", what.display());
+        1
+    };
+    let seed = read_seed(opt(args, "--seed").unwrap_or(DEFAULT_SEED_PATH))?;
+    let version = security_version(args)?.unwrap_or(0);
+    let mut files = BTreeMap::new();
+    for folder in PROGRAM_FOLDERS {
+        let mut left = vec![folder.to_string()];
+        while let Some(path) = left.pop() {
+            let host = root.join(&path[1..]);
+            let entries = match fs::read_dir(&host) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(failed(&host, e)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| failed(&host, e))?;
+                let child = format!("{path}/{}", entry.file_name().to_string_lossy());
+                if entry.file_type().map_err(|e| failed(&host, e))?.is_dir() {
+                    left.push(child);
+                } else {
+                    let content = fs::read(entry.path()).map_err(|e| failed(&entry.path(), e))?;
+                    files.insert(child, *blake3::hash(&content).as_bytes());
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        eprintln!("'{}' : aucun programme", root.display());
+        return Err(1);
+    }
+    let signed = sign_image(&with_version(&write_list(&files), version), &seed).map_err(|e| {
+        eprintln!("signature impossible : {e:?}");
+        1
+    })?;
+    let out = root.join(&LIST_PATH[1..]);
+    if let Some(folder) = out.parent() {
+        fs::create_dir_all(folder).map_err(|e| failed(folder, e))?;
+    }
+    fs::write(&out, signed).map_err(|e| failed(&out, e))?;
+    Ok(files.len())
 }
 
 // ─── verify ─────────────────────────────────────────────────────────────────

@@ -11,7 +11,7 @@
 // something when both links hold; a signed statement would add nothing, since exo-boot has
 // nowhere to hide a private key.
 //
-// The chain ends at the kernel: the files of the root filesystem are not signed.
+// The next link, from the kernel to the programs, is in `system_files`.
 //
 // RULE SECBOOT-02: Simulated PCR measurements (without TPM) are based on BLAKE3.
 // ═══════════════════════════════════════════════════════════════════════════════

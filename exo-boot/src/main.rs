@@ -94,9 +94,6 @@ fn efi_main(
         None => boot_println!("GPT: pas de partition ExoFS reconnue (boot via ESP/FAT)"),
     }
 
-    // Step 3c: UEFI NVRAM registration (BootXXXX + BootOrder)
-    uefi::nvram::register_boot_entry(&system_table);
-
     // Step 5: Load kernel + verify signature (RULE BOOT-02)
     let kernel_data = uefi::protocols::file::load_file(
         boot_services, image_handle, cfg.kernel_path.as_str(),
@@ -118,6 +115,16 @@ fn efi_main(
     match boot_warning {
         None => boot_println!("Signature kernel: verifiee (Ed25519)"),
         Some(warn) => boot_println!("AVERTISSEMENT: {}", warn),
+    }
+    let security_version = kernel_loader::verify::security_version(kernel_data.as_bytes());
+    if let Some(version) = security_version {
+        match uefi::nvram::refuse_older_kernel(&system_table, version) {
+            Ok(None) => boot_println!("Version de securite du noyau: {}", version),
+            Ok(Some(warn)) => boot_println!("AVERTISSEMENT: {}", warn),
+            Err(known) => panic!(
+                "BOOT-02 : noyau trop ancien (version de securite {version}, deja vue : {known}) — demarrage REFUSE"
+            ),
+        }
     }
     boot_println!("Secure Boot UEFI: {}", if uefi_sb_enforcing { "actif" } else { "inactif" });
 
@@ -221,6 +228,10 @@ fn efi_main(
         if boot_info_ref.acpi_rsdp != 0            { flags |= ACPI2_PRESENT; }
         flags
     };
+    if let (Some(version), true) = (security_version, cfg.secure_boot_required || uefi_sb_enforcing) {
+        boot_info_ref.system_key = kernel_loader::signing_key::KERNEL_SIGNING_PUBLIC_KEY;
+        boot_info_ref.security_version = version;
+    }
     if let Some(layout) = discovered_layout {
         if let Some(root_lba) = layout.root_lba {
             boot_info_ref.exofs_root_lba = root_lba;
