@@ -19,6 +19,8 @@ from pathlib import Path
 
 from guest import GuestError, Machine
 
+SHIFT = 0xFFE1
+SHIFTED = "<>|&$?*()_:\"!"
 KEYSYMS = {"\n": 0xFF0D}
 # The CD-ROM calls of the BIOS take minutes in Bochs: GRUB reads the drive itself. Its modules
 # come first, since its own files are out of reach after that.
@@ -123,10 +125,18 @@ debug: action=ignore
         return self
 
     def type(self, text: str) -> None:
+        def key(symbol: int, down: int) -> None:
+            self.screen.sendall(struct.pack(">BBHI", 4, down, 0, symbol))
+            time.sleep(0.12)
+
         for ch in text:
+            shift = ch.isupper() or ch in SHIFTED
+            if shift:
+                key(SHIFT, 1)
             for down in (1, 0):
-                self.screen.sendall(struct.pack(">BBHI", 4, down, 0, KEYSYMS.get(ch, ord(ch))))
-                time.sleep(0.12)
+                key(KEYSYMS.get(ch, ord(ch)), down)
+            if shift:
+                key(SHIFT, 0)
 
     def run(self, text: str, timeout: float = 240) -> str:
         return super().run(text, timeout)

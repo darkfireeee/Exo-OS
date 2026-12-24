@@ -12,6 +12,7 @@ Usage (needs Bochs 3 with the `rfb` display and `--enable-usb-xhci`, see `bochs.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 import tempfile
@@ -27,6 +28,7 @@ def main() -> int:
     ap.add_argument("--iso", type=Path, default=REPO / "exo-os.iso")
     ap.add_argument("--rootfs", type=Path, default=REPO / "target/iso/exofs-root.img", help="root image")
     ap.add_argument("--smp", type=int, default=1)
+    ap.add_argument("--attack", type=Path, nargs=2, metavar=("ISO", "DISK"), help="images of the `compat` profile: runs VAR-30")
     args = ap.parse_args()
     failed = 0
 
@@ -70,6 +72,14 @@ def main() -> int:
                         break
                     time.sleep(1)
                 check("poweroff switches the machine off", vm.proc.poll() is not None, "still running")
+            if args.attack:
+                iso = kernel_iso(args.attack[0], Path(tmp) / "attack.iso")
+                shutil.copyfile(args.attack[1], disk)
+                with Bochs(iso, disk, smp=2) as vm:
+                    vm.boot()
+                    out = vm.run("/bin/exo-compliance-runner --sec-helper sec-tier VAR-30", 480)
+                    seen = re.search(r"programs seen on processors \[([^]]+)\]", out)
+                    check("programs on two processors, and none disturbs another", seen and "1" in seen[1], out)
         except GuestError as err:
             check("the machine answers", False, str(err))
     print(f"bochs: {'PASS' if not failed else f'{failed} FAILED'}")
