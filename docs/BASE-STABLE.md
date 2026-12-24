@@ -36,11 +36,12 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | Domaine | Garantie | Contrôle |
 |---|---|---|
 | ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés | `storage*` |
-| Disques | Racine sur VirtIO, NVMe, SATA ou IDE ; un disque d'un autre système n'est jamais modifié ; une panne est signalée | `storage-*` |
+| Disques | Racine sur VirtIO, NVMe, SATA ou IDE ; un disque d'un autre système n'est jamais modifié ; une panne est signalée ; un disque abîmé est réparé, sauf le contenu perdu | `storage-*` |
 | ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
-| Réseau | Politique signée appliquée, TLS 1.3 client et serveur | `network` |
+| Réseau | Politique signée appliquée, TLS 1.3 client et serveur ; survit à un correspondant qui ne respecte rien, et transmet tout ce qui est envoyé, même avec des pertes | `network`, `link` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
-| Sécurité | 37 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |
+| Sécurité | 38 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
 | Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs | `security-audit` (VAR-30), `load` |
 | Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |
 | Arrêt | `poweroff` et `reboot` enregistrent tout ; le journal dit si la machine s'est mal arrêtée | `stop-and-journal` |
@@ -65,7 +66,7 @@ Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
 | Numéro | Sujet |
 |---|---|
 | SEC-13, FS-31 | Partages `memfd` déjà ouverts après un scellement ; mémoire des `mmap` partagés jamais rendue |
-| FS-20, FS-22, FS-23, FS-25 | Réparation, chiffrement, instantanés, compression |
+| FS-22, FS-23, FS-25 | Chiffrement, instantanés, compression |
 | HW-08 | Protection matérielle du flot de contrôle (CET) coupée |
 | PHX-05, PHX-07 à PHX-09 | Kernel B ne tourne pas ; test F1 peu probant ; reconstruction par la forge ; limites de la mise à mort |
 | Réseau | IPv4 seulement, pas de mTLS, clés publiques de test à remplacer, pas de barrière dans les pilotes |

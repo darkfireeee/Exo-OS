@@ -10,7 +10,6 @@
 //! - `time`    : Clocks, timers, nanosleep, and futex.
 //! - `ipc`     : Native Exo-OS IPC, capabilities, ExoCordon, and ExoShield.
 //! - `drivers` : GI-03 drivers, DMA, PCI bus, IRQ and MSI vectors.
-
 pub mod common;
 pub mod drivers;
 pub mod fs;

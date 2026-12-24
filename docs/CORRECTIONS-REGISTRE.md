@@ -277,6 +277,22 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* `is_discarded` dans `process/signal/delivery.rs`.
 - [x] **HW-19 · MAJOR · Vu — Le premier cœur était occupé à 100 % sans rien faire** dès qu'une carte réseau partageait sa ligne d'interruption avec un disque lu par le noyau.
   *Corrigé :* au démarrage, aucune carte PCI ne peut interrompre ; sa ligne s'ouvre quand son pilote le demande et se referme quand il meurt.
+- [x] **SYS-07 · CRITICAL · Vu — Tuer un programme qui avait une connexion ouverte pouvait arrêter la machine.** Le noyau le déclarait mort, puis fermait ses connexions. Fermer une connexion attend le serveur réseau : le mort s'endormait, se réveillait vivant, et le cœur s'arrêtait pour toujours, interruptions coupées. N'importe quel programme pouvait le provoquer.
+  *Corrigé :* tout est fermé avant que le dernier fil soit déclaré mort (`lifecycle/exit.rs`). Attaque VAR-34 : elle fige l'ancien noyau dès le premier essai. *Trouvé par* le banc réseau, quand l'autre côté coupe pendant un envoi.
+- [x] **SYS-08 · MAJOR · Vu — Un serveur qui mourait en traitant une demande faisait attendre 300 s celui qui demandait.** Et plusieurs serveurs, en cas d'erreur interne, tournaient en rond sans rien dire : `init` les croyait vivants.
+  *Corrigé :* la mort du serveur est vue en 20 ms (`ipc/rpc/raw.rs`). Un serveur qui échoue écrit où et pourquoi, puis redémarre (`exo-srv-rt`).
+- [x] **NET-06 · CRITICAL · Vu — N'importe quel serveur contacté pouvait éteindre le réseau.** Un octet envoyé après la fin de la fenêtre annoncée suffisait : la bibliothèque TCP l'acceptait, puis s'arrêtait sur une soustraction.
+  *Corrigé :* `smoltcp` 0.14. `tests/tcp_window.rs` reproduit le cas exact et échoue avec l'ancienne version. Le banc `link` a maintenant un correspondant qui ne respecte aucune règle (`hostile_peer.py`).
+- [x] **NET-07 · CRITICAL · Vu — La fin de ce qu'un programme envoyait était perdue** sur un lien lent, s'il fermait la connexion juste après. Il croyait avoir tout envoyé.
+  *Corrigé :* une connexion fermée continue jusqu'à ce que l'autre côté ait tout reçu (`smoltcp_iface/lifetime.rs`), 60 s au plus sans progrès.
+- [x] **NET-08 · MAJOR · Vu — Une connexion coupée par l'autre côté passait pour une fin normale**, et un nouvel envoi la rouvrait en cachette : la suite partait dans une autre connexion. Un fichier tronqué semblait complet.
+  *Corrigé :* erreur `ECONNRESET` à la lecture, `EPIPE` à l'écriture. Après un redémarrage de `network_server`, les anciennes connexions répondent la même chose ; leur numéro pouvait désigner celle d'un autre.
+- [x] **NET-09 · MAJOR · Vu — Quatre visiteurs qui repartaient aussitôt fermaient un service pour toujours.** Ils prenaient les places d'attente, jamais rendues. Même effet avec des demandes venues d'adresses fausses.
+  *Corrigé :* les places se remettent à écouter ; une demande non confirmée tient 10 s.
+- [x] **NET-10 · MAJOR · Lu — Le réseau s'usait :** chaque place de connexion était perdue à sa 4 096ᵉ utilisation, car son compteur dépassait les 12 bits prévus.
+  *Corrigé :* `next_generation`. Test : 10 000 connexions à la même place.
+- [x] **SEC-22 · MAJOR · Vu — Une mauvaise horloge rendait valables des certificats expirés.** Rien ne la réglait.
+  *Corrigé :* `net_policy_server` demande l'heure à trois serveurs de la politique signée, avec des réponses authentifiées (NTS, RFC 8915). Plus de la moitié de **tous** les serveurs doivent être d'accord, muets compris. L'horloge de la carte mère suit, sauf si elle semble être à l'heure locale d'un autre système. Sans pile, la date part de celle de la construction. Essai contre trois vrais `chronyd`, dont un menteur, et un intermédiaire qui falsifie, répète et retient (`run_time_check.py`).
 - [x] **NET-04 · CRITICAL · Vu — Ports et numéros de séquence TCP identiques à chaque démarrage.** La graine venait de l'adresse IP. Quelqu'un hors du réseau pouvait deviner une connexion, la couper ou y écrire.
   *Corrigé :* graine et ports tirés du générateur du noyau. `run_link_check.py` compare deux démarrages. *Limite :* qui voit plusieurs connexions de suite peut encore calculer la prochaine (générateur de `smoltcp`) ; TLS protège le contenu.
 - [x] **NET-05 · MAJOR · Vu — Réseau lent, et grands paquets perdus.** Tampons TCP de 16 Kio, aucun contrôle de congestion, fragments IP ignorés.

@@ -36,7 +36,6 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | IPv6 | ❌ | 2 | `AF_INET6` refusé. Demande l'adressage automatique, ICMPv6 et des règles IPv6 dans la politique signée |
 | Débit | ◐ | 2 | Mesuré à 20 ms d'un serveur Linux : 8 Mo/s reçus, 2,4 Mo/s envoyés (0,7 avant). `smoltcp` ne sait pas renvoyer un seul paquet perdu (SACK) : 0,3 Mo/s envoyés avec 1 % de pertes |
 | Nombre de connexions | ◐ | 2 | 64 sockets, 8 ports en écoute, 4 connexions en attente par port |
-| Heure par le réseau (NTP) | ❌ | 2 | Et aucun appel pour régler l'heure (§7). TLS en dépend |
 | Réglages : adresse fixe, état des connexions | ❌ | 2 | DHCP seulement ; ni `ip`, ni `netstat` |
 | Client HTTP courant, SSH | ❌ | 2 | `tlsget` est un outil d'essai |
 | Multicast, mDNS | ❌ | 3 | Les options sont acceptées, sans effet |
@@ -62,7 +61,6 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Réparation (`fsck`) | ❌ | 1 | FS-20. Un fichier abîmé est maintenant signalé (FS-21), mais rien ne le répare |
 | Chiffrement du disque | 🔌 | 2 | FS-22 : rien ne déverrouille un volume |
 | Monter un disque (`mount`) | ❌ | 2 | Aucun appel système |
 | FAT32, ext4 | 🔌 | 2 | Le décodage existe (`exo-fs-formats`) ; les deux serveurs répondent toujours « aucun volume » et ne sont pas lancés |
@@ -95,7 +93,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Fuseau horaire, heure réglée gardée au redémarrage | ❌ | 3 | `clock_settime` marche, mais l'horloge de la carte mère n'est pas changée |
+| Fuseau horaire | ❌ | 3 | Tout est en temps universel (UTC) |
 | `clone3`, `waitid` sur un `pidfd` | ❌ | 3 | `timerfd`, `signalfd` et `pidfd` marchent depuis le 24 décembre 2026 |
 | `getrusage`, `mlock`, `chroot`, attributs étendus | ❌ | 3 | |
 | `io_uring`, `rseq` | ❌ | 3 | Les programmes savent s'en passer |
@@ -118,7 +116,6 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|
 | `exo-boot` | Aucun test unitaire ; 15 cas sous QEMU | 1 |
 | Pilotes `e1000`, `virtio-net`, `virtio-gpu` | Aucun test unitaire ; le réseau est couvert sous QEMU | 2 |
-| Bancs QEMU dans la CI | ❌ | 1 |
 | Vraie machine | ❌ | 1 |
 
 ---
@@ -126,9 +123,9 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 ## 10. Ordre proposé pour la 0.3.0
 
 1. **Essayer sur un vrai PC.** Tout est mesuré dans des émulateurs : c'est maintenant le plus grand inconnu.
-2. **Lancer les bancs QEMU dans la CI**, pour que rien de ce qui marche ne se perde.
-3. **Réparer un disque abîmé** (`fsck`) et monter une clé USB.
-4. **IPv6** et l'heure par le réseau.
+2. **Regarder les bancs QEMU et Bochs de la CI** (`bench.yml`), qui tournent à chaque proposition.
+3. **Monter une clé USB.**
+4. **IPv6.**
 5. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
 6. **Adresse aléatoire du noyau (KASLR)**, avec ExoPhoenix.
 
