@@ -96,7 +96,7 @@ pub fn cmd_time(rest: &[u8], state: &mut ShellState) {
     }
 
     let start = monotonic_ns();
-    run_command(command, state);
+    crate::shell::run_text(&std::string::String::from_utf8_lossy(command), state);
     let end = monotonic_ns();
     match (start, end) {
         (Some(a), Some(b)) if b >= a => {
@@ -105,21 +105,6 @@ pub fn cmd_time(rest: &[u8], state: &mut ShellState) {
             write_all(b"\n");
         }
         _ => write_all(b"real unavailable\n"),
-    }
-}
-
-pub fn cmd_sleep(rest: &[u8]) {
-    let (arg, _) = next_arg(rest);
-    if arg.is_empty() {
-        write_all(b"sleep: usage: sleep <ms>\n");
-        return;
-    }
-    let Some(ms) = parse_u64(arg) else {
-        write_all(b"sleep: invalid milliseconds\n");
-        return;
-    };
-    if sleep_ms_interruptible(ms) {
-        write_all(b"^C\n");
     }
 }
 

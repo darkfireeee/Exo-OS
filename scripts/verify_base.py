@@ -126,6 +126,7 @@ def checks() -> list[Check]:
               "--kernel", PURE_KERNEL),
         bench("network", "run_network_check.py", "--iso", PURE),
         *([bench("link", "run_link_check.py", "--iso", PURE)] if can_make_a_link() else []),
+        bench("shell", "run_shell_check.py", "--iso", PURE),
         bench("usb", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
         *([bench("bochs", "run_bochs_check.py", "--iso", PURE, "--rootfs", PURE_ROOT)] if os.environ.get("BOCHS") else []),
         *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)

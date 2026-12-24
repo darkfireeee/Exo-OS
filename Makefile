@@ -126,14 +126,20 @@ ROOTFS_BIN_BINS = \
 	basename \
 	calendar \
 	cat \
+	chmod \
 	clear \
 	cp \
+	cut \
+	date \
 	dd \
 	dirname \
 	echo \
+	env \
 	exo \
 	false \
+	find \
 	grep \
+	head \
 	ipc-stat \
 	kill \
 	ls \
@@ -144,15 +150,21 @@ ROOTFS_BIN_BINS = \
 	pwd \
 	rm \
 	rmdir \
+	seq \
 	sleep \
+	sort \
 	stat \
 	sync \
 	syscall-stat \
+	tail \
+	tee \
 	top \
 	touch \
+	tr \
 	tree \
 	true \
 	uname \
+	uniq \
 	uptime \
 	wc \
 	whoami

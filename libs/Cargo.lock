@@ -782,6 +782,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-shell"
+version = "0.2.0"
+
+[[package]]
 name = "exo-spin"
 version = "0.2.0"
 dependencies = [

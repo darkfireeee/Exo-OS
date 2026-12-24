@@ -564,6 +564,7 @@ name = "exo-exosh"
 version = "0.2.0"
 dependencies = [
  "exo-libc",
+ "exo-shell",
  "exo-syscall-abi",
  "exo-tls-client",
  "wayland-backend",
@@ -840,6 +841,10 @@ version = "0.2.0"
 dependencies = [
  "exo-syscall-abi",
 ]
+
+[[package]]
+name = "exo-shell"
+version = "0.2.0"
 
 [[package]]
 name = "exo-shield"

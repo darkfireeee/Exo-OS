@@ -18,7 +18,9 @@ REPO = Path(__file__).resolve().parents[2]
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 KEYS = {
     "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"], "=": ["equal"],
-    "_": ["shift", "minus"], ">": ["shift", "dot"],
+    "_": ["shift", "minus"], ">": ["shift", "dot"], "<": ["shift", "comma"], ";": ["semicolon"], "'": ["apostrophe"],
+    "&": ["shift", "7"], "|": ["shift", "backslash"], "$": ["shift", "4"], "?": ["shift", "slash"], "*": ["shift", "8"],
+    "(": ["shift", "9"], ")": ["shift", "0"],
     **{c.upper(): ["shift", c] for c in "abcdefghijklmnopqrstuvwxyz"},
 }
 BLOCK = "disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16"

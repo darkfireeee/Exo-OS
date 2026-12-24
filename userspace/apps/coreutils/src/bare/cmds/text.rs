@@ -115,7 +115,7 @@ use exo_syscall_abi as syscall;
         false
     }
 
-    fn grep_fd(fd: u64, pat: &[u8], ignore_case: bool, line_num: bool, invert: bool) -> bool {
+    fn grep_fd(fd: u64, pat: &[u8], ignore_case: bool, line_num: bool, invert: bool, quiet: bool) -> bool {
         let mut buf = [0u8; IO_BUF];
         let mut line_buf = [0u8; 1024];
         let mut line_len = 0usize;
@@ -141,6 +141,9 @@ use exo_syscall_abi as syscall;
                     let has_match = line_contains_sub(&line_buf[..line_len], pat, ignore_case);
                     if has_match ^ invert {
                         matched_any = true;
+                        if quiet {
+                            return true;
+                        }
                         if line_num {
                             write_u64(STDOUT, current_line);
                             write_byte(STDOUT, b':');
@@ -161,6 +164,9 @@ use exo_syscall_abi as syscall;
             let has_match = line_contains_sub(&line_buf[..line_len], pat, ignore_case);
             if has_match ^ invert {
                 matched_any = true;
+                if quiet {
+                    return true;
+                }
                 if line_num {
                     write_u64(STDOUT, current_line);
                     write_byte(STDOUT, b':');
@@ -174,13 +180,14 @@ use exo_syscall_abi as syscall;
 
     pub fn cmd_grep(args: &Args) -> i32 {
         if args.len() < 2 {
-            write_all(STDERR, b"usage: grep [-i] [-n] [-v] PATTERN [FILE...]\n");
+            write_all(STDERR, b"usage: grep [-i] [-n] [-q] [-v] PATTERN [FILE...]\n");
             return 2;
         }
 
         let mut opt_ignore_case = false;
         let mut opt_line_num = false;
         let mut opt_invert = false;
+        let mut opt_quiet = false;
         let mut pattern: Option<&[u8]> = None;
         let mut file_start = args.len();
 
@@ -194,7 +201,11 @@ use exo_syscall_abi as syscall;
                         b'i' => opt_ignore_case = true,
                         b'n' => opt_line_num = true,
                         b'v' => opt_invert = true,
-                        _ => {}
+                        b'q' => opt_quiet = true,
+                        _ => {
+                            write_all(STDERR, b"grep: unknown option\n");
+                            return 2;
+                        }
                     }
                     j += 1;
                 }
@@ -213,7 +224,7 @@ use exo_syscall_abi as syscall;
         let mut match_found = false;
 
         if file_start >= args.len() {
-            if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert) {
+            if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert, opt_quiet) {
                 match_found = true;
             }
         } else {
@@ -221,7 +232,7 @@ use exo_syscall_abi as syscall;
             while f_idx < args.len() {
                 let file_arg = args.get(f_idx);
                 if eq(file_arg, b"-") {
-                    if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert) {
+                    if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert, opt_quiet) {
                         match_found = true;
                     }
                 } else {
@@ -229,7 +240,7 @@ use exo_syscall_abi as syscall;
                     if path_arg(args, file_arg, &mut path).is_some() {
                         let fd = open_path(&path, syscall::O_RDONLY, 0);
                         if fd >= 0 {
-                            if grep_fd(fd as u64, pat, opt_ignore_case, opt_line_num, opt_invert) {
+                            if grep_fd(fd as u64, pat, opt_ignore_case, opt_line_num, opt_invert, opt_quiet) {
                                 match_found = true;
                             }
                             close(fd);

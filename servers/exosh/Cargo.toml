@@ -19,6 +19,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("exo"))'
 [dependencies]
 exo-syscall-abi = { path = "../syscall_abi" }
 exo-libc = { path = "../../libs/exo-libc" }
+exo-shell = { path = "../../libs/exo-shell" }
 exo-tls-client = { path = "../../libs/exo-tls-client" }
 wayland-backend = { path = "../../libs/wayland-rs/wayland-backend" }
 wayland-client = { path = "../../libs/wayland-rs/wayland-client" }

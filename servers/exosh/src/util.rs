@@ -699,6 +699,7 @@ pub fn write_human_u64(mut value: u64) {
 }
 
 pub fn print_errno(prefix: &[u8], rc: i64) {
+    crate::shell::note_failure();
     write_bytes(prefix);
     write_all(b": errno ");
     write_i64(rc);

@@ -10,154 +10,20 @@ use crate::util::*;
 use crate::terminal::*;
 use crate::builtins::*;
 
-pub fn run_pipeline(left: &[u8], right: &[u8], state: &mut ShellState) {
-    let mut fds = [0i32; 2];
-    let pipe_rc = unsafe { syscall::syscall2(syscall::SYS_PIPE2, fds.as_mut_ptr() as u64, 0) };
-    if pipe_rc < 0 {
-        print_errno(b"pipe", pipe_rc);
-        return;
-    }
-    let p_read = fds[0] as u64;
-    let p_write = fds[1] as u64;
+/// Commands that the shell runs itself, without another process.
+const BUILTINS: &[&str] = &[
+    "help", "exo", "pwd", "cd", "ls", "mkdir", "touch", "rm", "cp", "mv", "rmdir", "tree",
+    "stat", "history", "time", "dd", "sync", "meminfo", "syscall-stat", "ipc-stat",
+    "shutdown", "poweroff", "reboot", "ping", "tcping", "netrate", "resolve", "tlsget", "tlsserve",
+    "bench", "top", "ps", "kill", "clear", "beep", "chime", "calendar", "cal", "exo-calendar",
+];
 
-    exo_libc::fflush_all();
-    let child_left = match std::os::exo::fork() {
-        Ok(pid) => pid as i64,
-        Err(e) => -(e as i64),
-    };
-    if child_left < 0 {
-        print_errno(b"fork", child_left);
-        unsafe {
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_read);
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_write);
-        }
-        return;
-    }
-
-    if child_left == 0 {
-        restore_sigint();
-        unsafe {
-            let _ = syscall::syscall2(syscall::SYS_DUP2, p_write, STDOUT);
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_read);
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_write);
-        }
-        run_command(left, state);
-        unsafe {
-            let _ = syscall::syscall1(syscall::SYS_EXIT, 0);
-        }
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-
-    exo_libc::fflush_all();
-    let child_right = match std::os::exo::fork() {
-        Ok(pid) => pid as i64,
-        Err(e) => -(e as i64),
-    };
-    if child_right < 0 {
-        print_errno(b"fork", child_right);
-        unsafe {
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_read);
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_write);
-            // Kill and reap child_left to prevent it from remaining blocked on the orphaned pipe
-            let _ = syscall::syscall2(syscall::SYS_KILL, child_left as u64, 9);
-            let mut status: i32 = 0;
-            let _ = syscall::syscall4(
-                syscall::SYS_WAIT4,
-                child_left as u64,
-                &mut status as *mut i32 as u64,
-                0,
-                0,
-            );
-        }
-        return;
-    }
-
-    if child_right == 0 {
-        restore_sigint();
-        unsafe {
-            let _ = syscall::syscall2(syscall::SYS_DUP2, p_read, STDIN);
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_read);
-            let _ = syscall::syscall1(syscall::SYS_CLOSE, p_write);
-        }
-        run_command(right, state);
-        unsafe {
-            let _ = syscall::syscall1(syscall::SYS_EXIT, 0);
-        }
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-
-    unsafe {
-        let _ = syscall::syscall1(syscall::SYS_CLOSE, p_read);
-        let _ = syscall::syscall1(syscall::SYS_CLOSE, p_write);
-    }
-
-    set_tty_foreground(child_right as u32);
-    let mut st1 = 0i32;
-    let mut st2 = 0i32;
-    unsafe {
-        loop {
-            let rc = syscall::syscall4(
-                syscall::SYS_WAIT4,
-                child_right as u64,
-                &mut st2 as *mut i32 as u64,
-                0,
-                0,
-            );
-            if rc != -4 {
-                break;
-            }
-        }
-        if (st2 & 0x7f) != 0 {
-            let _ = syscall::syscall2(syscall::SYS_KILL, child_left as u64, 2);
-        }
-        loop {
-            let rc = syscall::syscall4(
-                syscall::SYS_WAIT4,
-                child_left as u64,
-                &mut st1 as *mut i32 as u64,
-                0,
-                0,
-            );
-            if rc != -4 {
-                break;
-            }
-        }
-    }
-    set_tty_foreground(0);
-    state.last_status = if (st2 & 0x7f) == 0 { (st2 >> 8) & 0xff } else { 128 + (st2 & 0x7f) };
+pub fn is_builtin(name: &[u8]) -> bool {
+    BUILTINS.iter().any(|builtin| builtin.as_bytes() == name)
 }
 
-pub fn run_commands(line: &[u8], state: &mut ShellState) {
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= line.len() {
-        if i == line.len() || line[i] == b';' {
-            let part = trim(&line[start..i]);
-            if !part.is_empty() {
-                if let Some(pipe_pos) = find_byte(part, b'|') {
-                    let left = trim(&part[..pipe_pos]);
-                    let right = trim(&part[pipe_pos + 1..]);
-                    if !left.is_empty() && !right.is_empty() {
-                        run_pipeline(left, right, state);
-                    } else {
-                        write_all(b"exosh: syntax error near unexpected token '|'\n");
-                    }
-                } else {
-                    run_command(part, state);
-                }
-            }
-            start = i.saturating_add(1);
-        }
-        i = i.saturating_add(1);
-    }
-}
-
-pub fn run_command(line: &[u8], state: &mut ShellState) {
-    let (cmd, rest) = first_token(line);
+/// Runs one of `BUILTINS`. `rest`: the arguments, with quotes around those that need them.
+pub fn run_builtin(cmd: &[u8], rest: &[u8], state: &mut ShellState) {
     if bytes_eq(cmd, b"help") {
         cmd_help();
     } else if bytes_eq(cmd, b"exo") {
@@ -172,10 +38,6 @@ pub fn run_command(line: &[u8], state: &mut ShellState) {
         cmd_mkdir(rest, state);
     } else if bytes_eq(cmd, b"touch") {
         cmd_touch(rest, state);
-    } else if bytes_eq(cmd, b"cat") {
-        cmd_cat(rest, state);
-    } else if bytes_eq(cmd, b"echo") {
-        cmd_echo(rest, state);
     } else if bytes_eq(cmd, b"rm") {
         cmd_rm(rest, state);
     } else if bytes_eq(cmd, b"cp") {
@@ -192,8 +54,6 @@ pub fn run_command(line: &[u8], state: &mut ShellState) {
         cmd_history(state);
     } else if bytes_eq(cmd, b"time") {
         cmd_time(rest, state);
-    } else if bytes_eq(cmd, b"sleep") {
-        cmd_sleep(rest);
     } else if bytes_eq(cmd, b"dd") {
         cmd_dd(rest, state);
     } else if bytes_eq(cmd, b"sync") {
@@ -204,8 +64,6 @@ pub fn run_command(line: &[u8], state: &mut ShellState) {
         cmd_syscall_stat();
     } else if bytes_eq(cmd, b"ipc-stat") {
         cmd_ipc_stat();
-    } else if bytes_eq(cmd, b"grep") {
-        run_external_or_report(line, state);
     } else if bytes_eq(cmd, b"shutdown") || bytes_eq(cmd, b"poweroff") {
         cmd_shutdown();
     } else if bytes_eq(cmd, b"reboot") {
@@ -236,27 +94,7 @@ pub fn run_command(line: &[u8], state: &mut ShellState) {
         cmd_chime(rest);
     } else if bytes_eq(cmd, b"calendar") || bytes_eq(cmd, b"cal") || bytes_eq(cmd, b"exo-calendar") {
         cmd_calendar(rest);
-    } else if bytes_eq(cmd, b"exit") {
-        write_all(b"exosh: exit requested; init_server may restart the shell\n");
-        unsafe {
-            let _ = syscall::syscall1(syscall::SYS_EXIT, 0);
-        }
-    } else {
-        run_external_or_report(line, state);
     }
-}
-
-pub fn run_external_or_report(line: &[u8], state: &mut ShellState) {
-    if let Err(()) = run_external(line, state) {
-        let (cmd, _) = first_token(line);
-        write_all(b"exosh: command not found: ");
-        write_bytes(cmd);
-        write_all(b"\n");
-    }
-}
-
-pub fn run_external(line: &[u8], state: &mut ShellState) -> Result<(), ()> {
-    run_external_with_pledge(line, state, None)
 }
 
 /// Executes an external binary, optionally confining the child via `SYS_EXO_PLEDGE (324)`

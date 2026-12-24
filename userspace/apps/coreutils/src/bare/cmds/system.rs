@@ -3,21 +3,6 @@ use crate::bare::types::*;
 use crate::bare::util::*;
 use exo_syscall_abi as syscall;
 
-    pub fn cmd_sleep(args: &Args) -> i32 {
-        if args.len() < 2 {
-            return print_errno(b"sleep", -22);
-        }
-        let Some(ms) = parse_u64(args.get(1)) else {
-            return print_errno(b"sleep", -22);
-        };
-        let ts = LinuxTimespec {
-            tv_sec: (ms / 1000) as i64,
-            tv_nsec: ((ms % 1000) * 1_000_000) as i64,
-        };
-        let _ = unsafe { syscall::syscall2(syscall::SYS_NANOSLEEP, &ts as *const _ as u64, 0) };
-        0
-    }
-
     fn sysinfo() -> Option<LinuxSysInfo> {
         let mut info = LinuxSysInfo::default();
         let rc =

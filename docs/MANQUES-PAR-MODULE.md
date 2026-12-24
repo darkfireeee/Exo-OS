@@ -95,9 +95,8 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Régler l'heure (`clock_settime`) | ❌ | 2 | Et toujours en UTC |
-| `timerfd`, `signalfd`, `pidfd`, `clone3` | ❌ | 2 | Attendus par beaucoup de programmes récents |
-| Attente de signaux et minuteries POSIX (`sigsuspend`, `sigtimedwait`, `setitimer`, `timer_create`) | ❌ | 2 | |
+| Fuseau horaire, heure réglée gardée au redémarrage | ❌ | 3 | `clock_settime` marche, mais l'horloge de la carte mère n'est pas changée |
+| `clone3`, `waitid` sur un `pidfd` | ❌ | 3 | `timerfd`, `signalfd` et `pidfd` marchent depuis le 24 décembre 2026 |
 | `getrusage`, `mlock`, `chroot`, attributs étendus | ❌ | 3 | |
 | `io_uring`, `rseq` | ❌ | 3 | Les programmes savent s'en passer |
 | Sémaphores et files de messages System V et POSIX | ❌ | 3 | |
@@ -109,8 +108,8 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Applications Wayland courantes (GTK, Qt) | ◐ | 2 | 4 interfaces annoncées. Manquent `wl_output`, le presse-papiers, les sous-surfaces |
 | Installer un programme | 🔌 | 2 | `exo-pkg` vérifie un paquet, aucun outil ne l'utilise |
 | Installer Exo-OS sur un disque, le mettre à jour | ❌ | 2 | |
-| Shell : scripts, variables, `*`, tâches de fond | ❌ | 2 | Un seul `\|` par commande |
-| Commandes de base (`find`, `sort`, `head`, `tail`, `chmod`, `df`, `mount`, éditeur de texte) | ❌ | 2 | |
+| Shell : `$( )`, `$(( ))`, fonctions, `case`, `<<` | ❌ | 3 | Refusés avec un message. Scripts, variables, `*`, `if`, `while`, `for`, tuyaux et tâches de fond marchent depuis le 24 décembre 2026, comparés à `sh` |
+| Commandes : `df`, `mount`, `sed`, `awk`, `tar`, éditeur de texte | ❌ | 2 | `find`, `sort`, `head`, `tail`, `chmod`, `cut`, `uniq`, `tr`, `seq`, `tee`, `date`, `env` existent depuis le 24 décembre 2026 |
 | Journal système gardé sur disque | ❌ | 2 | Après un arrêt brutal, rien ne dit pourquoi |
 
 ## 9. Tests

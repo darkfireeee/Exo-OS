@@ -65,7 +65,6 @@ pub struct RmOptions {
     pub recursive: bool,
 }
 
-#[derive(Clone, Copy)]
 pub struct ShellState {
     pub cwd: [u8; PATH_MAX],
     pub cwd_len: usize,
@@ -76,10 +75,11 @@ pub struct ShellState {
     pub history_len: [usize; HISTORY_MAX],
     pub history_count: usize,
     pub history_next: usize,
+    pub script: crate::shell::ScriptState,
 }
 
 impl ShellState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         let mut cwd = [0u8; PATH_MAX];
         cwd[0] = b'/';
         Self {
@@ -92,6 +92,7 @@ impl ShellState {
             history_len: [0usize; HISTORY_MAX],
             history_count: 0,
             history_next: 0,
+            script: crate::shell::ScriptState::default(),
         }
     }
 

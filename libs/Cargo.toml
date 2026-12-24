@@ -7,6 +7,7 @@ members = [
     "exo-font",
     "exo-ui",
     "exo-verity",
+    "exo-shell",
     "exo-partition",
     "exo-fscrypt",
     "exo-fs-formats",
