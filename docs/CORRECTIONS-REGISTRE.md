@@ -212,6 +212,16 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* seul un disque ExoFS est utilisé, ou un disque vide s'il n'y a rien d'autre (`exofs_hal/root_disk.rs`).
 - [x] **HW-14 · MAJOR · Lu — Sur un disque IDE, `sync` ne vidait pas le cache et ne signalait pas les erreurs.** Sans aucun disque IDE, le démarrage pouvait attendre près d'une minute.
   *Corrigé :* `exofs_hal/ata_pio.rs`.
+- [x] **HW-15 · MAJOR · Vu — Sur un PC sans prise PS/2, aucune touche n'arrivait, et le processeur était pris à 100 %.**
+  `usb_server` démarrait le contrôleur sans chercher d'appareil. Le pilote PS/2, lui, lisait sans fin un contrôleur
+  absent (0xFF veut dire « une touche est là »).
+  *Corrigé :* claviers, souris et concentrateurs xHCI ; le pilote PS/2 reconnaît l'absence. Vérifié sous QEMU (deux
+  contrôleurs, 40 mauvais contacts, touche enfoncée au débranchement, mort du pilote, bascule) et sous Bochs, qui a montré
+  deux erreurs que QEMU laisse passer : courant des ports non remis, bits réservés écrits. `scripts/qemu/run_usb_check.py`.
+- [x] **HW-16 · MAJOR · Vu — Les interruptions des cartes réseau n'arrivaient à personne.** Le noyau les envoyait à un
+  canal privé que le pilote n'écoute pas : le réseau ne marchait que parce que le pilote regarde toutes les 4 ms. Et un
+  pilote redémarré ne pouvait plus acquitter : sa ligne restait masquée.
+  *Corrigé :* `irq/routing.rs`, `IpcEndpoint::address`. Test `a_driver_started_again_gets_its_interrupts`.
 - [x] **NET-03 · MAJOR · Lu — La politique réseau livrée notait les refus sans rien bloquer.**
   *Corrigé :* `config/exonet/pacts.conf` est en mode `enforce`.
 

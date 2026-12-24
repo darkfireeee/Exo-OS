@@ -131,6 +131,12 @@ debug: action=ignore
     def run(self, text: str, timeout: float = 240) -> str:
         return super().run(text, timeout)
 
+    def complaints(self, *devices: str) -> list[str]:
+        """What these devices say about the driver: errors, and notes in several lines."""
+        log = (self.work / "bochs.log").read_text(errors="replace")
+        lines = [line for line in log.splitlines() if re.match(rf"\d+[ei]\[({'|'.join(devices)}) *\]", line)]
+        return [line for line in lines if "e[" in line or "must be" in line]
+
     def close(self) -> None:
         if self.proc.poll() is None:
             self.proc.kill()

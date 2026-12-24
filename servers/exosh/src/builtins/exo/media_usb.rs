@@ -10,7 +10,7 @@ use crate::terminal::*;
 pub(super) fn handle_exo_usb() {
     write_all(b"=== USB Subsystem Status ===\n");
     if ipc_service_online(b"usb_server") {
-        write_all(b"usb_server : online (device enumeration RPC not exposed yet)\n");
+        write_all(b"usb_server : online (keyboards, mice and hubs; see the log for the devices found)\n");
     } else {
         write_all(b"usb_server : offline\n");
     }

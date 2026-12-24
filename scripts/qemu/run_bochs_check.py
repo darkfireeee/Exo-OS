@@ -2,9 +2,10 @@
 """Boots the shipped kernel in Bochs, a second and stricter emulator than QEMU, on an older PC.
 
 The root is on an IDE disk. Files must survive a restart, and an ExoPhoenix switch must work
-as in QEMU.
+as in QEMU. Then a USB keyboard: Bochs says when a driver breaks a rule that real devices or
+controllers rely on, and QEMU does not.
 
-Usage (needs Bochs 3 with the `rfb` display, see `bochs.py`):
+Usage (needs Bochs 3 with the `rfb` display and `--enable-usb-xhci`, see `bochs.py`):
 
     BOCHS=/path/to/bochs python3 scripts/qemu/run_bochs_check.py [--iso exo-os.iso] [--rootfs target/iso/exofs-root.img]
 """
@@ -52,6 +53,15 @@ def main() -> int:
                 for name in ("before", "after"):
                     out = vm.run(f"wc /home/{name}")
                     check(f"file written {name} the switch is there after a restart", out == original, out)
+            with Bochs(iso, disk, smp=args.smp, config="usb_xhci: enabled=1, port3=keyboard") as vm:
+                vm.boot()
+                vm.wait(b"usb_server: keyboard", 60)
+                out = vm.run("uptime")
+                check("USB keyboard", "up " in out, out)
+                out = vm.run("exo phoenix switch")
+                check("USB keyboard after an ExoPhoenix switch", "switch completed" in out and "up " in vm.run("uptime"), out)
+                complaints = vm.complaints("XHCI", "USBHID")
+                check("no rule of USB is broken", not complaints, "\n".join(complaints))
         except GuestError as err:
             check("the machine answers", False, str(err))
     print(f"bochs: {'PASS' if not failed else f'{failed} FAILED'}")

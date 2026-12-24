@@ -83,6 +83,7 @@ def checks() -> list[Check]:
         cargo_test("ahci", "-p", "exo-ahci", "--lib"),
         cargo_test("virtio-blk", "-p", "exo-virtio-blk", "--lib"),
         cargo_test("ps2", "-p", "exo-ps2-input", "--lib"),
+        cargo_test("usb", "-p", "exo-usb-server", "-p", "exo-usb-hid", "--lib"),
         cargo_test("tty", "-p", "exo-tty", "--lib"),
         cargo_test("vga", "-p", "exo-vga-text", "--lib"),
         cargo_test("mkroot", "-p", "exofs-mkroot"),
@@ -120,6 +121,7 @@ def checks() -> list[Check]:
         bench("verified-boot-nvme", "run_verified_boot.py", "--bus", "nvme", "--case", "sb-signed", "--timeout", 200,
               "--kernel", PURE_KERNEL, "--rootfs", PURE_ROOT),
         bench("network", "run_network_check.py", "--iso", PURE),
+        bench("usb", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
         *([bench("bochs", "run_bochs_check.py", "--iso", PURE, "--rootfs", PURE_ROOT)] if os.environ.get("BOCHS") else []),
         *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)
           for suite in ("faults", "smp-cold", "gi05")),

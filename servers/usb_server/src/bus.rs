@@ -46,6 +46,7 @@ struct Device {
 pub struct Bus<H: Hw> {
     pub usb: Xhci<H>,
     devices: [Option<Device>; MAX_SLOTS + 1],
+    started: bool,
 }
 
 /// What happened, for the log.
@@ -60,14 +61,22 @@ pub enum News {
 
 impl<H: Hw> Bus<H> {
     pub fn start(hw: H) -> Result<Self, UsbError> {
-        Ok(Self { usb: Xhci::start(hw)?, devices: [const { None }; MAX_SLOTS + 1] })
+        Ok(Self { usb: Xhci::start(hw)?, devices: [const { None }; MAX_SLOTS + 1], started: false })
     }
 
     /// Handles everything that happened since the last call.
     pub fn work(&mut self, input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
+        if !self.started {
+            self.started = true;
+            for port in 1..=self.usb.ports {
+                self.restart_root_port(port, input, news);
+            }
+        }
         self.usb.poll();
         while let Some(port) = self.usb.next_changed_port() {
-            self.look_at_root_port(port, input, news);
+            if self.usb.has_moved(port, self.is_known((0, port))) {
+                self.restart_root_port(port, input, news);
+            }
         }
         for slot in 1..=MAX_SLOTS as u8 {
             for number in 0..4 {
@@ -76,31 +85,72 @@ impl<H: Hw> Bus<H> {
         }
     }
 
-    fn look_at_root_port(&mut self, port: u8, input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
-        if self.is_known((0, port)) && self.usb.is_settled(port) {
-            return;
-        }
+    fn restart_root_port(&mut self, port: u8, input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
         self.forget((0, port), input, news);
-        if let Some(speed) = self.usb.open_port(port) {
-            let setup = SlotSetup { speed, root_port: port, ..Default::default() };
-            self.welcome(setup, (0, port), 0, news);
+        let describe = |speed| SlotSetup { speed, root_port: port, ..Default::default() };
+        self.start_device((0, port), 0, describe, news);
+    }
+
+    /// Starts the device plugged at `place`, if there is one.
+    fn start_device(
+        &mut self,
+        place: (u8, u8),
+        depth: u8,
+        describe: impl Fn(u32) -> SlotSetup,
+        news: &mut dyn FnMut(News),
+    ) {
+        const ATTEMPTS: u8 = 3;
+        for attempt in 1..=ATTEMPTS {
+            match self.try_device(place, depth, attempt, &describe, news) {
+                Ok(()) => return,
+                Err(error) if attempt == ATTEMPTS => news(News::Failed(error)),
+                Err(_) => {}
+            }
         }
     }
 
-    /// Sets up a device that has just been reset.
-    fn welcome(&mut self, setup: SlotSetup, parent: (u8, u8), depth: u8, news: &mut dyn FnMut(News)) {
-        let slot = match self.usb.new_slot() {
-            Ok(slot) => slot,
-            Err(error) => return news(News::Failed(error)),
-        };
-        match self.set_up(slot, setup, parent, depth, news) {
-            Ok(true) => {}
-            Ok(false) => self.usb.free_slot(slot),
-            Err(error) => {
-                self.devices[usize::from(slot)] = None;
-                self.usb.free_slot(slot);
-                news(News::Failed(error));
+    fn try_device(
+        &mut self,
+        place: (u8, u8),
+        depth: u8,
+        attempt: u8,
+        describe: &impl Fn(u32) -> SlotSetup,
+        news: &mut dyn FnMut(News),
+    ) -> Result<(), UsbError> {
+        let Some(speed) = self.reset_place(place, attempt > 1)? else { return Ok(()) };
+        let setup = describe(speed);
+        // Many devices only know the sequence of Windows: a first question, then another reset.
+        if speed < SPEED_SUPER && attempt != 2 {
+            self.first_question(&setup);
+            if self.reset_place(place, true)?.is_none() {
+                return Ok(());
             }
+        }
+        let slot = self.usb.new_slot()?;
+        let kept = self.set_up(slot, setup, place, depth, news);
+        if kept != Ok(true) {
+            self.devices[usize::from(slot)] = None;
+            self.usb.free_slot(slot);
+        }
+        kept.map(drop)
+    }
+
+    fn reset_place(&mut self, (hub, port): (u8, u8), again: bool) -> Result<Option<u32>, UsbError> {
+        match self.devices[usize::from(hub)].as_ref().map(|hub| hub.setup.speed) {
+            Some(hub_speed) => self.open_hub_port(hub, port, hub_speed),
+            None if hub == 0 => Ok(self.usb.open_port(port, again)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whatever the answer is, it does not matter.
+    fn first_question(&mut self, setup: &SlotSetup) {
+        let size = if setup.speed == SPEED_LOW { 8 } else { 64 };
+        if let Ok(slot) = self.usb.new_slot() {
+            if self.usb.address(slot, setup, size, false).is_ok() {
+                let _ = self.usb.control(slot, [0x80, GET_DESCRIPTOR, 0, 1, 0, 0, 0, 0], &mut [0; 64][..size.into()]);
+            }
+            self.usb.free_slot(slot);
         }
     }
 
@@ -117,7 +167,7 @@ impl<H: Hw> Bus<H> {
             SPEED_HIGH => 64,
             _ => 512,
         };
-        self.usb.address(slot, &setup, guess)?;
+        self.usb.address(slot, &setup, guess, true)?;
         self.usb.hw.pause_ms(10);
         let mut device = [0u8; 18];
         self.read_descriptor(slot, 1, &mut device[..8])?;
@@ -174,7 +224,7 @@ impl<H: Hw> Bus<H> {
             }
             self.usb.hw.pause_ms(200);
             for port in 1..=setup.hub_ports {
-                self.look_at_hub_port(slot, port, &mut |_| (), news);
+                self.restart_hub_port(slot, port, &mut |_| (), news);
             }
         }
         Ok(true)
@@ -233,27 +283,48 @@ impl<H: Hw> Bus<H> {
         input: &mut dyn FnMut(InputEventWire),
         news: &mut dyn FnMut(News),
     ) {
+        let (state, changes) = match self.hub_status(hub, port) {
+            Ok(status) => status,
+            Err(error) => return news(News::Failed(error)),
+        };
+        if changes & 0b11 != 0 || self.is_known((hub, port)) && state & 0b11 != 0b11 {
+            self.restart_hub_port(hub, port, input, news);
+        } else {
+            // The end of our own reset, for example.
+            self.clear_hub_changes(hub, port, changes);
+        }
+    }
+
+    fn restart_hub_port(
+        &mut self,
+        hub: u8,
+        port: u8,
+        input: &mut dyn FnMut(InputEventWire),
+        news: &mut dyn FnMut(News),
+    ) {
+        self.forget((hub, port), input, news);
         let Some((parent, depth)) = self.devices[usize::from(hub)].as_ref().map(|d| (d.setup, d.depth)) else {
             return;
         };
-        match self.hub_status(hub, port) {
-            Ok((state, changes)) if self.is_known((hub, port)) && state & 0b11 == 0b11 && changes & 1 == 0 => return,
-            _ => self.forget((hub, port), input, news),
-        }
-        match self.open_hub_port(hub, port, parent.speed) {
-            Ok(Some(speed)) => {
-                let slow = matches!(speed, SPEED_LOW | SPEED_FULL);
-                let translator = match (slow, parent.speed) {
-                    (true, SPEED_HIGH) => Some((hub, port)),
-                    (true, _) => parent.translator,
-                    _ => None,
-                };
-                let route = parent.route | u32::from(port) << (4 * depth);
-                let setup = SlotSetup { route, speed, root_port: parent.root_port, hub_ports: 0, translator };
-                self.welcome(setup, (hub, port), depth + 1, news);
-            }
-            Ok(None) => {}
-            Err(error) => news(News::Failed(error)),
+        let describe = |speed| {
+            let slow = matches!(speed, SPEED_LOW | SPEED_FULL);
+            let translator = match (slow, parent.speed) {
+                (true, SPEED_HIGH) => Some((hub, port)),
+                (true, _) => parent.translator,
+                _ => None,
+            };
+            let route = parent.route | u32::from(port) << (4 * depth);
+            SlotSetup { route, speed, root_port: parent.root_port, hub_ports: 0, translator }
+        };
+        self.start_device((hub, port), depth + 1, describe, news);
+    }
+
+    fn clear_hub_changes(&mut self, hub: u8, port: u8, changes: u16) {
+        /// `C_PORT_CONNECTION`, and the features after it up to `C_PORT_RESET`.
+        const FIRST_CHANGE: u8 = 16;
+        for bit in (0..5).filter(|bit| changes >> bit & 1 != 0) {
+            // A hub that is gone does not answer. Its own port says so.
+            let _ = self.hub_request(hub, CLEAR_FEATURE, FIRST_CHANGE + bit, port);
         }
     }
 
@@ -262,12 +333,8 @@ impl<H: Hw> Bus<H> {
         const CONNECTED: u16 = 1;
         const ENABLED: u16 = 1 << 1;
         const RESETTING: u16 = 1 << 4;
-        /// `C_PORT_CONNECTION` and the features after it, up to `C_PORT_RESET`.
-        const FIRST_CHANGE: u8 = 16;
         let (state, changes) = self.hub_status(hub, port)?;
-        for bit in (0..5).filter(|bit| changes >> bit & 1 != 0) {
-            self.hub_request(hub, CLEAR_FEATURE, FIRST_CHANGE + bit, port)?;
-        }
+        self.clear_hub_changes(hub, port, changes);
         if state & CONNECTED == 0 {
             return Ok(None);
         }
@@ -277,7 +344,7 @@ impl<H: Hw> Bus<H> {
             self.usb.hw.pause_ms(10);
             let (state, _) = self.hub_status(hub, port)?;
             if state & RESETTING == 0 && state & ENABLED != 0 {
-                self.hub_request(hub, CLEAR_FEATURE, FIRST_CHANGE + 4, port)?;
+                self.clear_hub_changes(hub, port, 1 << 4);
                 self.usb.hw.pause_ms(20);
                 return Ok(Some(match (hub_speed, state >> 9 & 3) {
                     (SPEED_SUPER.., _) => hub_speed,

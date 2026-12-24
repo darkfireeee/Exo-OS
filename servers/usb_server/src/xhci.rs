@@ -28,6 +28,17 @@ const HOST_ERROR: u32 = 1 << 2;
 const EVENT_INTERRUPT: u32 = 1 << 3;
 const NOT_READY: u32 = 1 << 11;
 
+// Bits of a port.
+const CONNECTED: u32 = 1;
+const ENABLED: u32 = 1 << 1;
+const PORT_RESET: u32 = 1 << 4;
+const POWER: u32 = 1 << 9;
+const PLUGGED: u32 = 1 << 17;
+/// Connection, enable, warm reset, over-current, reset, link and configuration changes.
+const CHANGES: u32 = 0x7F << 17;
+/// Bits that keep their value when written back. The others would act.
+const KEPT: u32 = POWER | 3 << 14 | 7 << 25;
+
 // Interrupter 0.
 const IMAN: usize = 0x20;
 const ERSTSZ: usize = 0x28;
@@ -196,8 +207,7 @@ impl<H: Hw> Xhci<H> {
             slots: [const { None }; MAX_SLOTS + 1],
             answer: None,
             control_done: None,
-            // Look at every port once.
-            changed_ports: [u64::MAX; 4],
+            changed_ports: [0; 4],
         };
         usb.hw.write32(op + CONFIG, slots.min(MAX_SLOTS) as u32);
         usb.write64(op + DCBAAP, usb.contexts.bus());
@@ -270,7 +280,7 @@ impl<H: Hw> Xhci<H> {
 
     pub fn command(&mut self, command: Command, slot: u8, address: u64, extra: u32) -> Result<u8, UsbError> {
         self.answer = None;
-        let trb = [address as u32, (address >> 32) as u32, 0, (command as u32) << 10 | extra << 16 | u32::from(slot) << 24];
+        let trb = [address as u32, (address >> 32) as u32, 0, (command as u32) << 10 | extra | u32::from(slot) << 24];
         let sent = self.commands.push(trb);
         self.hw.write32(self.doorbells, 0);
         let end = self.hw.now_ms() + COMMAND_LIMIT_MS;
@@ -339,9 +349,12 @@ impl<H: Hw> Xhci<H> {
         self.input.bus()
     }
 
-    pub fn address(&mut self, slot: u8, setup: &SlotSetup, max_packet: u16) -> Result<(), UsbError> {
+    /// Lets a device answer on its control endpoint. Without `give_address`, it stays at the
+    /// address 0 of a device that was just reset.
+    pub fn address(&mut self, slot: u8, setup: &SlotSetup, max_packet: u16, give_address: bool) -> Result<(), UsbError> {
+        const NO_ADDRESS: u32 = 1 << 9;
         let input = self.fill_input(slot, setup, &[EndpointSetup { index: 1, kind: 4, max_packet, interval: 0 }]);
-        self.command(Command::AddressDevice, slot, input, 0).map(drop)
+        self.command(Command::AddressDevice, slot, input, if give_address { 0 } else { NO_ADDRESS }).map(drop)
     }
 
     /// Tells the controller the real packet size of the control endpoint.
@@ -452,17 +465,17 @@ impl<H: Hw> Xhci<H> {
             Some((endpoint.index as u32, endpoint.ring.position()))
         };
         if let Some((index, position)) = endpoint(self) {
-            let _ = self.command(Command::ResetEndpoint, slot, 0, index);
-            let _ = self.command(Command::SetDequeue, slot, position, index);
+            let _ = self.command(Command::ResetEndpoint, slot, 0, index << 16);
+            let _ = self.command(Command::SetDequeue, slot, position, index << 16);
         }
     }
 
     /// Makes the control endpoint usable again after an error.
     fn recover(&mut self, slot: u8, how: Command) {
         const CONTROL: u32 = 1;
-        let _ = self.command(how, slot, 0, CONTROL);
+        let _ = self.command(how, slot, 0, CONTROL << 16);
         if let Some(position) = self.slots[usize::from(slot)].as_ref().map(|device| device.control.position()) {
-            let _ = self.command(Command::SetDequeue, slot, position, CONTROL);
+            let _ = self.command(Command::SetDequeue, slot, position, CONTROL << 16);
         }
     }
 
@@ -470,39 +483,45 @@ impl<H: Hw> Xhci<H> {
         self.operational + PORTSC + (usize::from(port) - 1) * 16
     }
 
-    /// True if the same device is still there: the port only tells the end of its reset.
-    pub fn is_settled(&mut self, port: u8) -> bool {
-        const CONNECTED_AND_ENABLED: u32 = 0b11;
-        const CONNECTION_CHANGE: u32 = 1 << 17;
-        let state = self.hw.read32(self.port(port));
-        state & (CONNECTED_AND_ENABLED | CONNECTION_CHANGE) == CONNECTED_AND_ENABLED
-    }
-
-    /// Speed of the device on a root port, after a reset if it needs one. `None`: no device.
-    pub fn open_port(&mut self, port: u8) -> Option<u32> {
-        const CONNECTED: u32 = 1;
-        const ENABLED: u32 = 1 << 1;
-        const RESET: u32 = 1 << 4;
-        const POWER: u32 = 1 << 9;
-        /// Connection, enable, warm reset, over-current, reset, link and configuration changes.
-        const CHANGES: u32 = 0x7F << 17;
-        /// Bits that keep their value when written back. The others would act.
-        const KEPT: u32 = POWER | 3 << 14 | 7 << 25;
+    /// True if something was plugged in or out of a root port, or if the port gave up: our own
+    /// resets are events too. Forgets the other changes.
+    pub fn has_moved(&mut self, port: u8, in_use: bool) -> bool {
+        const MOVED: u32 = 0b11 << 17;
         let register = self.port(port);
         let state = self.hw.read32(register);
-        self.hw.write32(register, state & KEPT | CHANGES | POWER);
+        if state & MOVED != 0 || in_use && state & (CONNECTED | ENABLED) != CONNECTED | ENABLED {
+            return true;
+        }
+        self.hw.write32(register, state & (KEPT | CHANGES));
+        false
+    }
+
+    /// Speed of the device on a root port, after a reset if it needs one or if `again`.
+    /// `None`: no device.
+    pub fn open_port(&mut self, port: u8, again: bool) -> Option<u32> {
+        let register = self.port(port);
+        if self.hw.read32(register) & POWER == 0 {
+            // Some controllers cut the power at reset, and see nothing until it is back.
+            let state = self.hw.read32(register);
+            self.hw.write32(register, state & KEPT | POWER);
+            self.hw.pause_ms(20);
+        }
+        // Only the changes that are there: some of these bits must stay 0 on a USB 2 port.
+        let state = self.hw.read32(register);
+        self.hw.write32(register, state & (KEPT | CHANGES));
         if state & CONNECTED == 0 {
             return None;
         }
         // The plug bounces for a while.
         self.hw.pause_ms(100);
-        if self.hw.read32(register) & (CONNECTED | ENABLED) == CONNECTED {
+        if self.hw.read32(register) & (CONNECTED | ENABLED) == CONNECTED || again {
             let state = self.hw.read32(register);
-            self.hw.write32(register, state & KEPT | RESET);
-            let _ = wait(&self.hw, 500, |hw| hw.read32(register) & RESET == 0);
+            self.hw.write32(register, state & KEPT | PORT_RESET);
+            let _ = wait(&self.hw, 500, |hw| hw.read32(register) & PORT_RESET == 0);
             self.hw.pause_ms(20);
+            // Another plug or unplug meanwhile has to be seen.
             let state = self.hw.read32(register);
-            self.hw.write32(register, state & KEPT | CHANGES);
+            self.hw.write32(register, state & (KEPT | CHANGES & !PLUGGED));
         }
         let state = self.hw.read32(register);
         (state & (CONNECTED | ENABLED) == CONNECTED | ENABLED).then_some(state >> 10 & 0xF)

@@ -20,11 +20,11 @@ Essayé sous QEMU avec un matériel de PC récent, à partir de l'ISO :
 
 | Matériel | Résultat |
 |---|---|
-| Clavier USB, sans prise PS/2 | Le système démarre, mais **aucune touche n'arrive** |
+| Clavier et souris USB, sans prise PS/2 | Marchent depuis le 24 décembre 2026 (HW-15) |
 | Disque NVMe ou SATA | Marche depuis le 24 décembre 2026 (HW-09) |
-| Carte réseau d'un PC récent | Aucun pilote : seules `virtio-net` et l'ancienne Intel 82540EM (`e1000`) sont reconnues |
+| Carte réseau Intel d'un PC récent | Reconnue depuis le 24 décembre 2026. Seule la 82574L a été essayée : aucun émulateur ne propose les I217 à I219. Realtek : aucun pilote |
 
-Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC courant.
+Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 ---
 
@@ -32,7 +32,7 @@ Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC cour
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Pilotes de cartes réelles (Intel récentes, Realtek) | ❌ | 1 | Voir §1 |
+| Pilotes de cartes réelles (Intel récentes, Realtek) | ◐ | 1 | Voir §1 |
 | IPv6 | ❌ | 2 | `AF_INET6` refusé. Demande l'adressage automatique, ICMPv6 et des règles IPv6 dans la politique signée |
 | Contrôle de congestion TCP | ❌ | 2 | Aucun algorithme activé dans `smoltcp` |
 | Débit | ◐ | 2 | Tampons TCP de 16 Kio : au mieux 0,8 Mo/s vers un serveur à 20 ms. Jamais mesuré |
@@ -51,7 +51,7 @@ Aujourd'hui, Exo-OS est donc utilisable en machine virtuelle, pas sur un PC cour
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| USB | ◐ | 1 | `usb_server` démarre le contrôleur, puis ne cherche aucun appareil : ni clavier, ni souris, ni clé |
+| USB | ◐ | 1 | Claviers, souris et concentrateurs sur contrôleur xHCI (HW-15). Pas de clé USB, de son ni de réseau ; pas de contrôleur d'avant 2012 (EHCI, UHCI) |
 | IOMMU sur vrai matériel | ◐ | 1 | Règles permissives (HW-02, HW-03) |
 | Mise en veille, batterie, température | ❌ | 2 | Seulement arrêt et redémarrage |
 | Économie d'énergie du processeur | 🔌 | 2 | `scheduler/energy` : la fréquence n'est jamais changée |
