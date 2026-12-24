@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(target_os = "none", no_std)]
 #![no_main]
 
 //! # usb_server — Stratum 1 USB driver (DPL 3)
@@ -334,4 +334,5 @@ fn fail(why: &[u8]) -> ! {
     }
 }
 
+#[cfg(target_os = "none")]
 exo_syscall_abi::ring1_nostd_panic_handler!(b"usb_server: panic!\n");

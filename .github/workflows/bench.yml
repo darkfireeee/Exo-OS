@@ -33,7 +33,7 @@ jobs:
           targets: x86_64-unknown-none,x86_64-unknown-uefi
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-common xorriso mtools llvm
+          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-common xorriso mtools llvm lld
       - run: make fetch
       - run: python3 scripts/verify_base.py --only images
       # `tar` keeps the rights and the holes of the images, that the artifacts would lose.
@@ -100,7 +100,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 ovmf sbsigntool grub-pc-bin grub-common xorriso mtools llvm openssl chrony faketime \
+            qemu-system-x86 ovmf sbsigntool grub-pc-bin grub-common xorriso mtools llvm lld openssl chrony faketime \
             dosfstools exfatprogs
       - uses: actions/download-artifact@v4
         with:
