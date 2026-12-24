@@ -449,6 +449,11 @@ pub fn run() -> Result<(), String> {
         step("path that changes");
         path_that_changes(&shared)?;
     }
-    exo_log_line(&format!("VAR-30: programs seen on processors {processors:?}"));
+    // The children leave the processor of their parent to it.
+    let mut seen = processors.to_vec();
+    seen.push(processor());
+    seen.sort_unstable();
+    seen.dedup();
+    exo_log_line(&format!("VAR-30: programs seen on processors {seen:?}"));
     Ok(())
 }

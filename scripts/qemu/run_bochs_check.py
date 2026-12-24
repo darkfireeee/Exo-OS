@@ -79,7 +79,7 @@ def main() -> int:
                     vm.boot()
                     out = vm.run("/bin/exo-compliance-runner --sec-helper sec-tier VAR-30", 480)
                     seen = re.search(r"programs seen on processors \[([^]]+)\]", out)
-                    check("programs on two processors, and none disturbs another", seen and "1" in seen[1], out)
+                    check("programs on two processors, and none disturbs another", seen and {"0", "1"} <= set(re.findall(r"\d+", seen[1])), out)
         except GuestError as err:
             check("the machine answers", False, str(err))
     print(f"bochs: {'PASS' if not failed else f'{failed} FAILED'}")

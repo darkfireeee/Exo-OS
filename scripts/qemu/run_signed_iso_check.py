@@ -28,6 +28,11 @@ def cargo(package: str) -> Path:
     return REPO / "target/debug"
 
 
+def last_line(out: str) -> str:
+    """What the command says: the console moves its cursor before."""
+    return (out.strip().splitlines() or [""])[-1].strip()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--iso", type=Path, default=REPO / "target/verify/signed.iso")
@@ -84,7 +89,7 @@ def main() -> int:
                 check("signed disk: starts, and says that it was checked", "programmes du systeme : verifies" in log, log)
                 for path, text in (("exoshield/test.conf", "promises=0x1"), ("exonet/test.conf", "good"), ("exo-desktop/test.conf", "light")):
                     out = vm.run(f"cat /etc/{path}")
-                    check(f"signed disk: /etc/{path} is read", out.split() == [text], out)
+                    check(f"signed disk: /etc/{path} is read", last_line(out) == text, out)
             with Machine(args.iso, disk("settings", settings_changed)) as vm:
                 vm.boot()
                 for path in ("exoshield/test.conf", "exonet/added.conf"):
@@ -96,9 +101,9 @@ def main() -> int:
                 out = vm.run("cat /tmp/link")
                 check("changed setting: refused through a link", "promises" not in out, out)
                 out = vm.run("cat /etc/exonet/test.conf")
-                check("the other settings are still read", out.split() == ["good"], out)
+                check("the other settings are still read", last_line(out) == "good", out)
                 out = vm.run("cat /etc/exo-desktop/test.conf")
-                check("a preference belongs to the user", out.split() == ["dark"], out)
+                check("a preference belongs to the user", last_line(out) == "dark", out)
             with Machine(args.iso, disk("server", server_changed)) as vm:
                 vm.boot()
                 log = vm.log().decode("utf-8", "replace")

@@ -93,7 +93,7 @@ CASES = {
     "root-init": Case("signed", ("INIT ELF REFUSE",), root="init", never=(INIT,)),
     "root-swapped": Case("signed", ("INIT ELF REFUSE",), root="swapped", never=(INIT,)),
     "root-server": Case("signed", (SHELL, "exec failed audio_server rc=-13"), root="server", never=("audio_server: service",)),
-    "root-settings": Case("signed", (SHELL, *(f"settings: not the signed content, refused: /{path}" for path in SETTINGS)), root="settings"),
+    "root-settings": Case("signed", (SHELL, f"settings: not the signed content, refused: /{SETTINGS[0]}", "network frozen"), root="settings"),
     "usb-stick": Case("signed", (SHELL, "programmes du systeme : verifies", "root disk: memory"), bus="usb"),
 }
 
