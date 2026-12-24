@@ -1,4 +1,4 @@
-//! Navigation and basic file builtins (`cd`, `pwd`, `mkdir`, `touch`, `cat`, `echo`, `rmdir`, `sync`).
+//! Navigation and basic file builtins (`cd`, `pwd`, `touch`, `sync`).
 #![allow(dead_code, unused_imports)]
 use exo_syscall_abi as syscall;
 use crate::builtins::*;
@@ -45,23 +45,6 @@ pub fn cmd_pwd(state: &ShellState) {
 }
 
 
-pub fn cmd_mkdir(rest: &[u8], state: &ShellState) {
-    let (arg, _) = next_arg(rest);
-    if arg.is_empty() {
-        write_all(b"mkdir: missing path\n");
-        return;
-    }
-    let mut path = [0u8; PATH_MAX];
-    if absolute_path(state.cwd(), arg, &mut path).is_none() {
-        write_all(b"mkdir: path too long\n");
-        return;
-    }
-    let rc = unsafe { syscall::syscall2(syscall::SYS_MKDIR, path.as_ptr() as u64, 0o755) };
-    if rc < 0 {
-        print_errno(b"mkdir", rc);
-    }
-}
-
 pub fn cmd_touch(rest: &[u8], state: &ShellState) {
     let mut args = rest;
     if trim(args).is_empty() {
@@ -100,24 +83,6 @@ pub fn touch_one_arg(arg: &[u8], state: &ShellState) {
         let _ = close_fd(fd);
     }
 }
-
-pub fn cmd_rmdir(rest: &[u8], state: &ShellState) {
-    let (arg, _) = next_arg(rest);
-    if arg.is_empty() {
-        write_all(b"rmdir: missing path\n");
-        return;
-    }
-    let mut path = [0u8; PATH_MAX];
-    if absolute_path(state.cwd(), arg, &mut path).is_none() {
-        write_all(b"rmdir: path too long\n");
-        return;
-    }
-    let rc = unsafe { syscall::syscall1(syscall::SYS_RMDIR, path.as_ptr() as u64) };
-    if rc < 0 {
-        print_errno(b"rmdir", rc);
-    }
-}
-
 
 pub fn cmd_sync() {
     let rc = unsafe { syscall::syscall0(syscall::SYS_SYNC) };

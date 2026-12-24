@@ -34,7 +34,6 @@ pub const DT_DIR: u8 = 4;
 
 pub const TREE_MAX_DEPTH: usize = 4;
 
-pub const RM_MAX_DEPTH: usize = 8;
 
 pub const HISTORY_MAX: usize = 16;
 

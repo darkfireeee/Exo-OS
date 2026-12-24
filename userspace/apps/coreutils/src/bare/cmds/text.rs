@@ -43,40 +43,36 @@ use exo_syscall_abi as syscall;
         (lines, words, bytes, 0)
     }
 
+    /// Lines, words and bytes of each file. Their names are only written if there are several.
     pub fn cmd_wc(args: &Args) -> i32 {
-        if args.len() < 2 || eq(args.get(1), b"-") {
-            let (lines, words, bytes, rc) = count_wc_fd(0);
-            if rc < 0 {
-                return print_errno(b"wc", rc as i64);
+        let several = args.len() > 2;
+        let mut rc = 0;
+        for name in (1..args.len().max(2)).map(|i| args.get(i)) {
+            let mut path = [0u8; PATH_MAX];
+            let is_input = name.is_empty() || name == b"-";
+            let fd = match path_arg(args, name, &mut path) {
+                _ if is_input => 0,
+                Some(_) => open_path(&path, syscall::O_RDONLY, 0),
+                None => -36,
+            };
+            let (lines, words, bytes, error) = if fd < 0 { (0, 0, 0, fd as i32) } else { count_wc_fd(fd as u64) };
+            if !is_input {
+                close(fd);
             }
-            write_u64(STDOUT, lines);
-            write_byte(STDOUT, b' ');
-            write_u64(STDOUT, words);
-            write_byte(STDOUT, b' ');
-            write_u64(STDOUT, bytes);
+            if error < 0 {
+                rc = print_errno(b"wc", error.into());
+                continue;
+            }
+            for (number, end) in [(lines, b" ".as_slice()), (words, b" "), (bytes, if several { b" " } else { b"" })] {
+                write_u64(STDOUT, number);
+                write_all(STDOUT, end);
+            }
+            if several {
+                write_all(STDOUT, name);
+            }
             write_byte(STDOUT, b'\n');
-            return 0;
         }
-        let mut path = [0u8; PATH_MAX];
-        if path_arg(args, args.get(1), &mut path).is_none() {
-            return print_errno(b"wc", -36);
-        }
-        let fd = open_path(&path, syscall::O_RDONLY, 0);
-        if fd < 0 {
-            return print_errno(b"wc", fd);
-        }
-        let (lines, words, bytes, rc) = count_wc_fd(fd as u64);
-        close(fd);
-        if rc < 0 {
-            return print_errno(b"wc", rc as i64);
-        }
-        write_u64(STDOUT, lines);
-        write_byte(STDOUT, b' ');
-        write_u64(STDOUT, words);
-        write_byte(STDOUT, b' ');
-        write_u64(STDOUT, bytes);
-        write_byte(STDOUT, b'\n');
-        0
+        rc
     }
 
     fn to_lower_byte(b: u8) -> u8 {

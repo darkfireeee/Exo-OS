@@ -12,7 +12,7 @@ use crate::builtins::*;
 
 /// Commands that the shell runs itself, without another process.
 const BUILTINS: &[&str] = &[
-    "help", "exo", "pwd", "cd", "ls", "mkdir", "touch", "rm", "cp", "mv", "rmdir", "tree",
+    "help", "exo", "pwd", "cd", "ls", "touch", "tree",
     "stat", "history", "time", "dd", "sync", "meminfo", "syscall-stat", "ipc-stat",
     "shutdown", "poweroff", "reboot", "ping", "tcping", "netrate", "resolve", "tlsget", "tlsserve",
     "bench", "top", "ps", "kill", "clear", "beep", "chime", "calendar", "cal", "exo-calendar",
@@ -34,18 +34,8 @@ pub fn run_builtin(cmd: &[u8], rest: &[u8], state: &mut ShellState) {
         cmd_cd(rest, state);
     } else if bytes_eq(cmd, b"ls") {
         cmd_ls(rest, state);
-    } else if bytes_eq(cmd, b"mkdir") {
-        cmd_mkdir(rest, state);
     } else if bytes_eq(cmd, b"touch") {
         cmd_touch(rest, state);
-    } else if bytes_eq(cmd, b"rm") {
-        cmd_rm(rest, state);
-    } else if bytes_eq(cmd, b"cp") {
-        cmd_cp(rest, state);
-    } else if bytes_eq(cmd, b"mv") {
-        cmd_mv(rest, state);
-    } else if bytes_eq(cmd, b"rmdir") {
-        cmd_rmdir(rest, state);
     } else if bytes_eq(cmd, b"tree") {
         cmd_tree(rest, state);
     } else if bytes_eq(cmd, b"stat") {

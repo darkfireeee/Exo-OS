@@ -59,12 +59,6 @@ pub struct LsOptions {
     pub human: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct RmOptions {
-    pub force: bool,
-    pub recursive: bool,
-}
-
 pub struct ShellState {
     pub cwd: [u8; PATH_MAX],
     pub cwd_len: usize,
