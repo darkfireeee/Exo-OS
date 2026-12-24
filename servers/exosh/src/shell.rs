@@ -51,6 +51,8 @@ pub struct ScriptState {
     leave: Option<Leave>,
     /// True in a process made for one part of a pipeline.
     is_child: bool,
+    /// This process was made for one command only, and becomes it.
+    has_one_command: bool,
     /// Commands come from the keyboard.
     is_typed: bool,
 }
@@ -178,6 +180,9 @@ fn run_steps(steps: &[Step], state: &mut ShellState) {
 }
 
 fn run_node(node: &Node, state: &mut ShellState) {
+    if !matches!(node, Node::Command(_)) {
+        state.script.has_one_command = false;
+    }
     match node {
         Node::Command(command) => run_command(command, state),
         Node::Block(steps) => run_steps(steps, state),
@@ -273,6 +278,7 @@ fn spawn(state: &mut ShellState, work: impl FnOnce(&mut ShellState)) -> Option<i
         Ok(0) => {
             restore_sigint();
             state.script.is_child = true;
+            state.script.has_one_command = true;
             state.script.is_typed = false;
             state.script.jobs.clear();
             work(state);
@@ -463,6 +469,15 @@ fn run_command(command: &Command, state: &mut ShellState) {
     let mut words = expand::many(&command.words, &World(state));
     let assignments: Vec<(String, String)> =
         command.assignments.iter().map(|(name, value)| (name.clone(), expand::one(value, &World(state)))).collect();
+    if words.first().is_some_and(|name| name == "kill") {
+        // `%1` is the first task of the list.
+        for word in &mut words[1..] {
+            let job = word.strip_prefix('%').and_then(|number| state.script.jobs.iter().find(|job| job.number.to_string() == number));
+            if let Some(job) = job {
+                *word = job.pid.to_string();
+            }
+        }
+    }
     // The name that scripts know.
     if let Some(name) = words.first_mut().filter(|name| *name == "sh") {
         *name = "exosh".into();
@@ -486,8 +501,7 @@ fn run_command(command: &Command, state: &mut ShellState) {
             }
         });
     }
-    if state.script.is_child {
-        // This process has nothing else to do.
+    if state.script.has_one_command {
         start_program(&words, &assignments, command, state);
         return;
     }
