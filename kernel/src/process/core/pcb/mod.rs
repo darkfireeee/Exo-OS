@@ -46,6 +46,8 @@ pub struct ProcessControlBlock {
     pub flags: AtomicU32,
     pub exit_code: AtomicU32,
     pub umask: AtomicU32,
+    /// Absolute path of the working directory. `None`: the root.
+    pub working_directory: SpinLock<Option<Arc<Vec<u8>>>>,
     /// FIX-25: PR_SET_PDEATHSIG signal number (cleared on fork).
     pub pdeathsig: AtomicU32,
     /// FIX-25: Process execution domain personality (Linux personality(2)).

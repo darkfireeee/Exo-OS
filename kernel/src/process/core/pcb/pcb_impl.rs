@@ -72,6 +72,7 @@ impl ProcessControlBlock {
             flags: AtomicU32::new(0),
             exit_code: AtomicU32::new(0),
             umask: AtomicU32::new(DEFAULT_UMASK),
+            working_directory: SpinLock::new(None),
             pdeathsig: AtomicU32::new(0),
             personality: AtomicU32::new(0),
             thread_count: AtomicU32::new(1),

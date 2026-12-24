@@ -165,6 +165,58 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_keeps_its_path_after_thousands_of_others() {
+        init_bridge();
+        fs_mkdir(b"/many", 0o755, 17).unwrap();
+        fs_mkdir(b"/many/first", 0o755, 17).unwrap();
+        let first = fs_open(b"/many/first", open_flags::O_RDONLY, 0, 17).unwrap() as i32;
+        for i in 0..2500 {
+            let path = alloc::format!("/many/{i}");
+            fs_mkdir(path.as_bytes(), 0o755, 17).unwrap();
+            let fd = fs_open(path.as_bytes(), open_flags::O_RDONLY, 0, 17).unwrap() as i32;
+            if i % 500 == 499 {
+                for (directory, name) in [(first, b"/many/first/x".to_vec()), (fd, [path.as_bytes(), b"/x"].concat())] {
+                    let file = fs_openat(directory, b"x", open_flags::O_RDWR | open_flags::O_CREAT, 0o644, 17);
+                    fs_close(file.unwrap_or_else(|error| panic!("{i}: {error:?}")) as u32, 17).unwrap();
+                    fs_close(fs_open(&name, open_flags::O_RDONLY, 0, 17).unwrap() as u32, 17).unwrap();
+                }
+            }
+            fs_close(fd as u32, 17).unwrap();
+        }
+        fs_close(first as u32, 17).unwrap();
+    }
+
+    #[test]
+    fn a_working_directory_lives_and_dies_with_its_process() {
+        use crate::process::core::pcb::{Credentials, ProcessControlBlock};
+        use crate::process::core::pid::Pid;
+        use crate::process::core::registry::PROCESS_REGISTRY;
+        init_bridge();
+        // SAFETY: does nothing if it is there already.
+        unsafe { PROCESS_REGISTRY.init(4096) };
+        let start = |pid: u32| {
+            let _ = PROCESS_REGISTRY.remove(Pid(pid));
+            let thread = crate::scheduler::core::task::ThreadId(pid.into());
+            PROCESS_REGISTRY.insert(ProcessControlBlock::new(Pid(pid), Pid::INIT, Pid(pid), thread, Credentials::ROOT, 32, 0, 0)).unwrap();
+        };
+        fs_mkdir(b"/work", 0o755, 17).unwrap();
+        fs_mkdir(b"/work/here", 0o755, 17).unwrap();
+        // One after the other, more of them than the kernel had places for, then a number that comes back.
+        for pid in (1100..1700).chain([1100]) {
+            start(pid);
+            assert_eq!(current_cwd_for_pid(pid), b"/");
+            assert_eq!(fs_chdir(b"/work/here", pid), Ok(0));
+            assert_eq!(current_cwd_for_pid(pid), b"/work/here");
+        }
+        fs_rename(b"/work", b"/moved", 17).unwrap();
+        assert_eq!(current_cwd_for_pid(1100), b"/moved/here");
+        for pid in 1100..1700 {
+            PROCESS_REGISTRY.remove(Pid(pid)).unwrap();
+        }
+        assert!(fs_chdir(b"/moved", 1100).is_err());
+    }
+
+    #[test]
     fn test_fs_open_accepts_linux_descriptor_flags_as_noops() {
         init_bridge();
         assert_eq!(fs_mkdir(b"/flags", 0o755, 18).unwrap(), 0);
