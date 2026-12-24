@@ -129,10 +129,9 @@ fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
 
     // From here on, a nested fault must halt instead of coming back.
     tcb.mark_exiting();
-    // The fault may have cut a user copy short: close its SMAP window and its fixup entry.
+    // The fault may have cut a user copy short: close its SMAP window.
     // SAFETY: Ring 0.
     unsafe { crate::memory::protection::smap::clac() };
-    crate::syscall::fixup::fixup_exit(percpu::current_cpu_id() as usize);
 
     let repaired = golden_mirror::repair_after_fault().map_err(|_| HaltReason::CodeUnrepairable)?;
 

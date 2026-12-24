@@ -252,6 +252,13 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
 
     let fault_addr = VirtAddr::new(fault_addr_raw);
     let from_kernel = frame.from_kernel();
+    // The page is there, but closed to the kernel outside of STAC and CLAC: trying again would
+    // fail for ever.
+    const RFLAGS_AC: u64 = 1 << 18;
+    if from_kernel && is_present && fault_addr.is_user() && frame.rflags & RFLAGS_AC == 0 {
+        kernel_fault_exception("#PF kernel : page interdite au noyau", frame);
+        return;
+    }
     let mut ctx = FaultContext::new(fault_addr, cause, from_kernel).with_present(is_present);
     let mut user_as_for_fault: *const UserAddressSpace = core::ptr::null();
     let mut user_vma_found = false;
@@ -568,30 +575,17 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
         }
         FaultResult::Oom { addr } => {
             let _ = addr;
-            let cpu_id = crate::arch::x86_64::cpu::topology::current_cpu_id().0 as usize;
             if frame.from_userspace() {
                 make_room_or_die();
                 exception_return_to_user(frame);
-            } else if crate::syscall::fixup::fixup_lookup(cpu_id).is_some() {
-                // A system call copying from or to user memory: it answers EFAULT.
-                crate::syscall::fixup::fixup_signal_fault(cpu_id);
             } else {
                 kernel_fault_exception("#PF kernel : OOM", frame);
             }
         }
         FaultResult::KernelFault { addr } => {
-            // Kernel fault — consult fixup table P1-03.
-            // If copy_from/to_user_safe is in progress on this CPU, signal
-            // the fault rather than panic (copy will return EFAULT).
+            // The copies from and to user memory go through the physmap: they never fault.
             let _ = addr;
-            let cpu_id = crate::arch::x86_64::cpu::topology::current_cpu_id().0 as usize;
-            if crate::syscall::fixup::fixup_lookup(cpu_id).is_some() {
-                crate::syscall::fixup::fixup_signal_fault(cpu_id);
-                // Normal return — copy loop will see FAULTED=true
-                // and return false → EFAULT on syscall side.
-            } else {
-                kernel_fault_exception("#PF kernel : non récupérable", frame);
-            }
+            kernel_fault_exception("#PF kernel : non récupérable", frame);
         }
     }
 }

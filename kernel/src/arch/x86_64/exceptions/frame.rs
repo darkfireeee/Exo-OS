@@ -210,12 +210,11 @@ pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
     out(&hex(frame.rip));
     out(b" rsp=");
     out(&hex(frame.rsp));
-    // Bytes at RIP: protected by fixup to avoid nested #PF (T1-025 FIX).
+    // Bytes at RIP: nothing is read if they cannot be.
     let mut rb = 0u64;
-    let cpu = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
     if frame.rip >= 0x1000 && frame.rip < 0x0000_8000_0000_0000 {
         let mut buf = [0u8; 8];
-        if crate::syscall::fixup::copy_from_user_safe(buf.as_mut_ptr(), frame.rip as *const u8, 8, cpu) {
+        if crate::syscall::validation::copy_from_user(buf.as_mut_ptr(), frame.rip as *const u8, 8).is_ok() {
             rb = u64::from_le_bytes(buf);
         }
     }
@@ -253,22 +252,22 @@ pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
     out(&hex(frame.r14));
     out(b" r15=");
     out(&hex(frame.r15));
-    // 8 user stack words at RSP: return address chain — protected by fixup (T1-025 FIX).
+    // 8 user stack words at RSP: return address chain.
     out(b" stk=");
     if frame.rsp >= 0x1000 && frame.rsp < 0x0000_8000_0000_0000 {
         let mut words = [0u64; 8];
-        if crate::syscall::fixup::copy_from_user_safe(words.as_mut_ptr() as *mut u8, frame.rsp as *const u8, 64, cpu) {
+        if crate::syscall::validation::copy_from_user(words.as_mut_ptr() as *mut u8, frame.rsp as *const u8, 64).is_ok() {
             for &w in &words {
                 out(&hex(w));
                 out(b" ");
             }
         }
     }
-    // Extended DIAG-UD1/SEGV (run 5): 16 bytes at RDI — protected by fixup (T1-025 FIX).
+    // Extended DIAG-UD1/SEGV (run 5): 16 bytes at RDI.
     out(b" rdib=");
     if frame.rdi >= 0x1000 && frame.rdi < 0x0000_8000_0000_0000 {
         let mut bytes = [0u8; 16];
-        if crate::syscall::fixup::copy_from_user_safe(bytes.as_mut_ptr(), frame.rdi as *const u8, 16, cpu) {
+        if crate::syscall::validation::copy_from_user(bytes.as_mut_ptr(), frame.rdi as *const u8, 16).is_ok() {
             let lut = b"0123456789abcdef";
             for &byte in &bytes {
                 out(&[lut[(byte >> 4) as usize], lut[(byte & 0xf) as usize]]);
