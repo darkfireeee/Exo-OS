@@ -119,6 +119,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("SECURITY");
 
     crate::security::start_integrity_monitor();
+    crate::process::alarms::start();
 
     // ── Phase 5b: ExoPhoenix Stage0 (IOMMU blocking domain) ─────────────
     let _stage0_summary = crate::exophoenix::stage0::stage0_init_all_steps(true);

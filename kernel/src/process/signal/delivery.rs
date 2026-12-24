@@ -344,12 +344,21 @@ pub fn handle_pending_signals(
         }
     }
 
+    // A call changed the mask for its duration, and no handler will give the former one back.
+    let mask = match super::wait::take_saved_mask(thread) {
+        Some(saved) => {
+            thread.sched_tcb.signal_mask.store(saved, Ordering::Release);
+            saved
+        }
+        None => mask,
+    };
+
     // Clear flag if nothing deliverable remains.
     sync_pending_after_unblock(thread, mask);
 }
 
 #[inline]
-fn rt_mask_from_signal_mask(mask: u64) -> u32 {
+pub(super) fn rt_mask_from_signal_mask(mask: u64) -> u32 {
     (mask >> RT_SIGNAL_MASK_SHIFT) as u32
 }
 

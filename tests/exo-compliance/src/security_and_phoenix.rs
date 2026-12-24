@@ -56,6 +56,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-26", test_var26_the_kernel_keeps_what_is_around_its_writes),
         ("VAR-27", test_var27_a_signal_keeps_the_red_zone),
         ("VAR-28", test_var28_private_files_stay_private),
+        ("VAR-29", crate::timers::run),
     ];
 
     let mut pass = 0usize;
@@ -117,6 +118,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-15" => test_var15_input_keystroke_and_tty_pgrp_hijack_denied(),
                 "VAR-16" => test_var16_privileged_ring1_control_opcodes_denied(),
                 "VAR-28" => test_var28_private_files_stay_private(),
+                "VAR-29" => crate::timers::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };

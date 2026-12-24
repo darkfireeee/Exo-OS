@@ -94,6 +94,9 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         }
         return Ok(TTY_PTS0_HANDLE as i64);
     }
+    if let Some(result) = open_device(path, flags, pid) {
+        return result;
+    }
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
@@ -237,6 +240,10 @@ pub fn fs_stat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeErr
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
+    if let Some(stat) = stat_device(path) {
+        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
+        return Ok(0);
+    }
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
     let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
@@ -254,6 +261,10 @@ pub fn fs_lstat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeEr
     }
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
+    }
+    if let Some(stat) = stat_device(path) {
+        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
+        return Ok(0);
     }
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
@@ -278,6 +289,10 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     }
     let obj_fd = resolve_fd(pid, fd)?.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some(stat) = device_stat(entry.blob_id) {
+        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
+        return Ok(0);
+    }
     let is_dir = blob_is_directory_by_id(&entry.blob_id);
     let kind = if is_dir {
         PATH_INDEX_KIND_DIR

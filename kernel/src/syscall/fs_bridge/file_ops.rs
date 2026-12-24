@@ -578,6 +578,15 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
         return Err(FsBridgeError::WouldBlock);
     }
 
+    if let Some(result) = read_device(entry.blob_id, buf_ptr, count) {
+        return result;
+    }
+
+    let block = ((resolved.flags | entry.flags) & O_NONBLOCK) == 0;
+    if let Some(result) = read_event_fd(entry.blob_id, buf_ptr, count, block, pid) {
+        return result;
+    }
+
     if is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG) {
         let nonblock = ((resolved.flags | entry.flags) & O_NONBLOCK) != 0;
         return socket_read_to_user(entry.blob_id, buf_ptr, count, true, nonblock);
@@ -638,6 +647,10 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
     }
     if blob_is_directory_by_id(&entry.blob_id) {
         return Err(FsBridgeError::IsDir);
+    }
+
+    if let Some(result) = write_device(entry.blob_id, count) {
+        return result;
     }
 
     if is_pseudo_blob(&entry.blob_id, PSEUDO_PIPE_TAG) {
@@ -805,6 +818,7 @@ pub fn fs_lseek(fd: u32, offset: i64, whence: u32, pid: u32) -> Result<i64, FsBr
         || is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_EVENTFD_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG)
+        || matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_))
     {
         return Err(FsBridgeError::IllegalSeek);
     }

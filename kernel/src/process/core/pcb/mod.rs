@@ -30,6 +30,8 @@ use crate::security::capability::table::CapTable;
 pub struct ProcessControlBlock {
     // ── Identity ──────────────────────────────────────────────────────────────
     pub pid: Pid,
+    /// Never given twice, unlike `pid`.
+    pub unique_id: u64,
     pub name: SpinLock<[u8; PROCESS_NAME_LEN]>,
     /// BLAKE3 of the executable loaded by the last `execve` (inherited by `fork`).
     /// All zero before the first `execve`. Network policy subject.

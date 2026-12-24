@@ -121,6 +121,7 @@ fn mark_exit(
             files.close_all_noalloc();
         }
         close_all_pid_vfs(pcb.pid.0);
+        crate::process::alarms::forget(pcb.pid.0, true);
         drivers::driver_do_exit(pcb.pid.0);
         let _ = crate::security::unregister_service(pcb.pid);
         crate::security::zero_trust::clear_process_restrictions(pcb.pid.0);

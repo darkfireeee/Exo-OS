@@ -92,6 +92,7 @@ fn try_process_thread_box(
         core::ptr::addr_of_mut!((*raw).join_result).write(AtomicU64::new(0));
         core::ptr::addr_of_mut!((*raw).clear_child_tid).write(AtomicU64::new(0));
         core::ptr::addr_of_mut!((*raw).in_handler).write(AtomicU32::new(0));
+        core::ptr::addr_of_mut!((*raw).saved_mask).write(AtomicU64::new(crate::process::signal::wait::NO_SAVED_MASK));
         core::ptr::addr_of_mut!((*raw).name)
             .write(crate::scheduler::sync::spinlock::SpinLock::new([0u8; 16]));
         SigQueue::init_at(core::ptr::addr_of_mut!((*raw).sig_queue));
@@ -431,6 +432,8 @@ pub struct ProcessThread {
     pub clear_child_tid: AtomicU64,
     /// Per-thread signal handler nesting flag (0 = outside handler, 1 = inside handler).
     pub in_handler: AtomicU32,
+    /// Mask to give back after the next handler, see `signal::wait::TemporaryMask`.
+    pub saved_mask: AtomicU64,
     /// Per-thread name (16 bytes max, set via `prctl(PR_SET_NAME)`).
     pub name: crate::scheduler::sync::spinlock::SpinLock<[u8; 16]>,
 

@@ -9,6 +9,7 @@ pub mod handler;
 pub mod mask;
 pub mod queue;
 pub mod tcb;
+pub mod wait;
 
 pub use default::{SigAction, SigActionKind, Signal, DEFAULT_ACTIONS};
 pub use delivery::{

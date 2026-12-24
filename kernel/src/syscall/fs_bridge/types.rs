@@ -25,6 +25,8 @@ use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, 
 /// Errors returned by the fs bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsBridgeError {
+    /// No such process (ESRCH).
+    NoSuchProcess,
     /// fs/ not yet initialized (FS_READY = false).
     NotReady,
     /// Invalid file descriptor.
@@ -95,6 +97,7 @@ impl FsBridgeError {
     /// Converts to POSIX errno (negative value).
     pub fn to_errno(self) -> i64 {
         match self {
+            FsBridgeError::NoSuchProcess => -3, // ESRCH
             FsBridgeError::NotReady => -11,   // EAGAIN
             FsBridgeError::BadFd => -9,       // EBADF
             FsBridgeError::BadPath => -22,    // EINVAL
@@ -271,6 +274,14 @@ pub const PSEUDO_PIPE_TAG: u8 = 0xF1;
 pub const PSEUDO_EVENTFD_TAG: u8 = 0xE7;
 
 pub const PSEUDO_EPOLL_TAG: u8 = 0xE9;
+
+pub const PSEUDO_TIMERFD_TAG: u8 = 0xE1;
+
+pub const PSEUDO_DEVICE_TAG: u8 = 0xDE;
+
+pub const PSEUDO_SIGNALFD_TAG: u8 = 0xE3;
+
+pub const PSEUDO_PIDFD_TAG: u8 = 0xE5;
 
 pub const PSEUDO_INOTIFY_TAG: u8 = 0x1D;
 

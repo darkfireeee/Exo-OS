@@ -448,6 +448,7 @@ pub fn do_execve(
     };
     close_exec_handles(pcb.pid.0, &closed_handles);
 
+    crate::process::alarms::forget(pcb.pid.0, false);
     // Reset signals and purge signals from old image.
     reset_signals_on_exec(&thread.sched_tcb);
     thread.sig_queue.clear();

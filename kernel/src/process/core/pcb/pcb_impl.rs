@@ -58,8 +58,10 @@ impl ProcessControlBlock {
         // Running out of memory is an error here, not the end of the kernel.
         let files = Arc::try_new(SpinLock::new(OpenFileTable::try_new(fd_limit)?)).ok()?;
         let cap_table = try_box_new(CapTable::new())?;
+        static NEXT_UNIQUE_ID: AtomicU64 = AtomicU64::new(1);
         try_box_new(ProcessControlBlock {
             pid,
+            unique_id: NEXT_UNIQUE_ID.fetch_add(1, Ordering::Relaxed),
             name: SpinLock::new([0u8; PROCESS_NAME_LEN]),
             image_id: SpinLock::new([0u8; 32]),
             ppid: AtomicU32::new(ppid.0),

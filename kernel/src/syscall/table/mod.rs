@@ -19,6 +19,7 @@ pub mod memory;
 pub mod process;
 pub mod signal;
 pub mod time;
+pub mod timers;
 
 pub use common::*;
 pub use drivers::*;
@@ -287,6 +288,8 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_PCI_SET_TOPOLOGY => sys_pci_set_topology,
         SYS_PCI_FIND_DEVICE => sys_pci_find_device,
         // ── Catch-all with delegation to compatible POSIX handlers ────────
-        _ => crate::syscall::compat::posix::get_posix_handler(nr).unwrap_or(sys_enosys),
+        _ => timers::handler(nr)
+            .or_else(|| crate::syscall::compat::posix::get_posix_handler(nr))
+            .unwrap_or(sys_enosys),
     }
 }

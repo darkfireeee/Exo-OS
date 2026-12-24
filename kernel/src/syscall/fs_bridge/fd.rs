@@ -182,6 +182,10 @@ pub fn fd_readiness_mask(fd: u32, pid: u32) -> Result<u32, FsBridgeError> {
         return Ok(0);
     }
 
+    if let Some(ready) = event_fd_ready(&entry.blob_id, pid) {
+        return Ok(if ready { EPOLLIN } else { 0 });
+    }
+
     if is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG) {
         return Ok(socket_readiness_mask(entry.blob_id));
     }

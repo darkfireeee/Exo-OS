@@ -42,6 +42,7 @@
 //   • unsafe → // SAFETY: mandatory (regle_bonus.md)
 // ═══════════════════════════════════════════════════════════════════════════════
 
+pub mod alarms;
 pub mod auxv;
 pub mod core;
 pub mod group;

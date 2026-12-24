@@ -189,7 +189,11 @@ fn fd_needs_external_poll_slice(fd: u32, pid: u32) -> bool {
     }
     OBJECT_TABLE
         .get(res.handle)
-        .map(|entry| is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG))
+        // Nothing tells when a timer is due, or when a blocked signal or the end of a process comes.
+        .map(|entry| {
+            is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
+                || matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_))
+        })
         .unwrap_or(false)
 }
 

@@ -259,6 +259,11 @@ pub const SYS_EPOLL_CREATE1: u64 = 291;
 pub const SYS_DUP3: u64 = 292;
 pub const SYS_PIPE2: u64 = 293;
 pub const SYS_INOTIFY_INIT1: u64 = 294;
+pub const SYS_SIGNALFD: u64 = 282;
+pub const SYS_TIMERFD_CREATE: u64 = 283;
+pub const SYS_TIMERFD_SETTIME: u64 = 286;
+pub const SYS_TIMERFD_GETTIME: u64 = 287;
+pub const SYS_SIGNALFD4: u64 = 289;
 pub const SYS_PREADV: u64 = 295;
 pub const SYS_PWRITEV: u64 = 296;
 pub const SYS_PERF_EVENT_OPEN: u64 = 298;
@@ -272,6 +277,8 @@ pub const SYS_COPY_FILE_RANGE: u64 = 326;
 pub const SYS_PREADV2: u64 = 327;
 pub const SYS_PWRITEV2: u64 = 328;
 pub const SYS_STATX: u64 = 332;
+pub const SYS_PIDFD_SEND_SIGNAL: u64 = 424;
+pub const SYS_PIDFD_OPEN: u64 = 434;
 pub const SYS_OPENAT2: u64 = 437;
 pub const SYS_EPOLL_PWAIT2: u64 = 441;
 
@@ -430,6 +437,8 @@ pub const fn is_linux_compat(nr: u64) -> bool {
                 | SYS_PREADV2
                 | SYS_PWRITEV2
                 | SYS_STATX
+                | SYS_PIDFD_SEND_SIGNAL
+                | SYS_PIDFD_OPEN
                 | SYS_OPENAT2
                 | SYS_EPOLL_PWAIT2
         )

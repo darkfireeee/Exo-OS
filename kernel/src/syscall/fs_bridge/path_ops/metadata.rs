@@ -6,6 +6,7 @@ use super::resolution::*;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::path::path_index::PathIndex;
+use crate::fs::exofs::syscall::attributes;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::validation::{copy_to_user, write_user_typed};
 
@@ -116,6 +117,9 @@ pub fn fs_access(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError>
     if mode & !0x7 != 0 {
         return Err(FsBridgeError::Invalid);
     }
+    if stat_device(path).is_some() {
+        return if mode & 1 == 0 { Ok(0) } else { Err(FsBridgeError::PermDenied) };
+    }
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
     if mode == 0 {
@@ -141,14 +145,9 @@ pub fn fs_access(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError>
         return Ok(0);
     }
 
-    let perm = ((file_mode >> 6) | file_mode) & 0x7;
-    if (mode & 4 != 0) && (perm & 4 == 0) {
-        return Err(FsBridgeError::PermDenied);
-    }
-    if (mode & 2 != 0) && (perm & 2 == 0) {
-        return Err(FsBridgeError::PermDenied);
-    }
-    if (mode & 1 != 0) && (perm & 1 == 0) {
+    let (uid, gid) = caller_ids(pid);
+    let rights = attributes::Attributes { mode: file_mode, ..attributes::get(&blob_id).unwrap_or_default() };
+    if !rights.permits(uid, gid, mode) {
         return Err(FsBridgeError::PermDenied);
     }
     Ok(0)
@@ -374,6 +373,11 @@ pub fn fs_statx(
     }
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(FsBridgeError::Invalid);
+    }
+
+    if let Some(stat) = stat_device(path) {
+        write_user_typed(statx_ptr, linux_statx_from_stat(stat)).map_err(|_| FsBridgeError::Fault)?;
+        return Ok(0);
     }
 
     if flags & AT_EMPTY_PATH != 0 && path.is_empty() {

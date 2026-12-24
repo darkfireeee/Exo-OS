@@ -144,7 +144,7 @@ impl Default for SigInfoC {
 }
 
 impl SigInfoC {
-    fn from_queue(info: &SigInfo) -> Self {
+    pub fn from_queue(info: &SigInfo) -> Self {
         Self {
             si_signo: info.signo as i32,
             si_code: info.code,
@@ -368,7 +368,8 @@ pub fn setup_signal_frame(
         return;
     }
 
-    let old_mask = thread.sched_tcb.signal_mask.load(Ordering::Acquire);
+    let current_mask = thread.sched_tcb.signal_mask.load(Ordering::Acquire);
+    let old_mask = super::wait::take_saved_mask(thread).unwrap_or(current_mask);
 
     let uc_stack_flags = if alt_top == 0 {
         SS_DISABLE
@@ -434,7 +435,7 @@ pub fn setup_signal_frame(
     }
 
     // Update per-thread mask during handler execution (SA_NODEFER excludes sig_n).
-    let mut new_mask = old_mask | action.mask;
+    let mut new_mask = current_mask | action.mask;
     if action.flags & SigAction::SA_NODEFER == 0 {
         new_mask |= 1u64 << (sig_n - 1);
     }
