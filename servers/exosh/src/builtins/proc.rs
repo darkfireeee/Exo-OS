@@ -281,32 +281,20 @@ pub fn cmd_ipc_stat() {
     }
 }
 
-pub fn reboot_with_cmd(label: &[u8], cmd: u64) {
-    let sync_rc = unsafe { syscall::syscall0(syscall::SYS_SYNC) };
-    if sync_rc < 0 {
-        print_errno(b"sync", sync_rc);
-        return;
-    }
-
-    let rc = unsafe {
-        syscall::syscall4(
-            syscall::SYS_REBOOT,
-            syscall::LINUX_REBOOT_MAGIC1,
-            syscall::LINUX_REBOOT_MAGIC2,
-            cmd,
-            0,
-        )
-    };
+/// Only `init` may stop the machine, after the servers: it is asked by a signal.
+fn ask_init(label: &[u8], signal: u64) {
+    // SAFETY: `SYS_KILL` takes only integers.
+    let rc = unsafe { syscall::syscall2(syscall::SYS_KILL, 1, signal) };
     if rc < 0 {
         print_errno(label, rc);
     }
 }
 
 pub fn cmd_shutdown() {
-    reboot_with_cmd(b"shutdown", syscall::RB_POWER_OFF);
+    ask_init(b"shutdown", SIGTERM);
 }
 
 pub fn cmd_reboot() {
-    reboot_with_cmd(b"reboot", syscall::RB_AUTOBOOT);
+    ask_init(b"reboot", SIGINT);
 }
 

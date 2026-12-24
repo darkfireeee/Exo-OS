@@ -61,6 +61,31 @@ fn halt_forever() -> ! {
     }
 }
 
+/// Ends the servers, last started first, then has the kernel save every file and stop the machine.
+/// If the kernel refuses, this returns and the supervision loop starts the servers again.
+fn stop_machine(stop: sigchld_handler::Stop, service_watchdog: &mut ServiceWatchdog) {
+    let command = match stop {
+        sigchld_handler::Stop::PowerOff => syscall::RB_POWER_OFF,
+        sigchld_handler::Stop::Restart => syscall::RB_AUTOBOOT,
+    };
+    log::line(match stop {
+        sigchld_handler::Stop::PowerOff => b"init_server: the machine stops",
+        sigchld_handler::Stop::Restart => b"init_server: the machine restarts",
+    });
+    for service in SERVICES.iter().rev() {
+        kill_service(service.current_pid(), 15);
+    }
+    // SAFETY: non-blocking reap of the children that have ended.
+    unsafe {
+        reap_children(service_watchdog);
+    }
+    // SAFETY: `SYS_REBOOT` takes only integers.
+    let rc = unsafe {
+        syscall::syscall4(syscall::SYS_REBOOT, syscall::LINUX_REBOOT_MAGIC1, syscall::LINUX_REBOOT_MAGIC2, command, 0)
+    };
+    log::service_error(b"init: the machine does not stop ", "reboot", rc);
+}
+
 /// Sends a non-blocking, zero-reply `IPC_MSG_UNREGISTER(dead_pid)` notification to `ipc_router`
 /// so dead endpoints, routes, quarantine counters, and load-balancer slots are immediately purged.
 ///
@@ -559,32 +584,17 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                 execute_cold_respawn_phoenix(service_watchdog)
             }
             protocol::INIT_MSG_POWER_ACTION => {
-                const RB_AUTOBOOT: u64 = 0x0123_4567;
-                const RB_POWER_OFF: u64 = 0x4321_fedc;
-                let cmd = match payload.first().copied() {
-                    Some(1) => RB_AUTOBOOT,
-                    Some(2) => RB_POWER_OFF,
-                    _ => 0,
+                let stop = match payload.first() {
+                    Some(1) => Some(sigchld_handler::Stop::Restart),
+                    Some(2) => Some(sigchld_handler::Stop::PowerOff),
+                    _ => None,
                 };
-                if cmd != 0 {
-                    log::line(if cmd == RB_AUTOBOOT {
-                        b"init_server: reboot requested by desktop"
-                    } else {
-                        b"init_server: poweroff requested by desktop"
-                    });
-                    // SAFETY: `SYS_REBOOT` takes only magic/command integer arguments.
-                    unsafe {
-                        let _ = syscall::syscall4(
-                            syscall::SYS_REBOOT,
-                            syscall::LINUX_REBOOT_MAGIC1,
-                            syscall::LINUX_REBOOT_MAGIC2,
-                            cmd,
-                            0,
-                        );
+                match stop {
+                    Some(stop) => {
+                        sigchld_handler::request_stop(stop);
+                        protocol::InitReply::ok()
                     }
-                    protocol::InitReply::ok()
-                } else {
-                    protocol::InitReply::error(syscall::EINVAL)
+                    None => protocol::InitReply::error(syscall::EINVAL),
                 }
             }
             _ => protocol::InitReply::error(syscall::EINVAL),
@@ -661,16 +671,8 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
 
     // ── 3. Supervision loop ───────────────────────────────────────────────────
     loop {
-        if sigchld_handler::shutdown_requested() {
-            let mut i = 0usize;
-            while i < SERVICES.len() {
-                let pid = SERVICES[i].current_pid();
-                if pid != 0 {
-                    kill_service(pid, 15);
-                }
-                i += 1;
-            }
-            break;
+        if let Some(stop) = sigchld_handler::take_stop() {
+            stop_machine(stop, &mut service_watchdog);
         }
 
         // Clear coalesced SIGCHLD flag and unconditionally drain non-blocking zombies so
@@ -719,13 +721,6 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
 
         handle_control_plane(&mut service_watchdog);
     }
-
-    // Clean shutdown complete: reap remaining zombies and halt.
-    // SAFETY: non-blocking reap of remaining exited children before PID 1 halts.
-    unsafe {
-        reap_children(&mut service_watchdog);
-    }
-    halt_forever();
 }
 
 exo_syscall_abi::ring1_nostd_panic_handler!(b"init_server: panic\n");

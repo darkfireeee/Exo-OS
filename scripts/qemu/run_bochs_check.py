@@ -15,6 +15,7 @@ import argparse
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from bochs import Bochs, kernel_iso
@@ -62,6 +63,13 @@ def main() -> int:
                 check("USB keyboard after an ExoPhoenix switch", "switch completed" in out and "up " in vm.run("uptime"), out)
                 complaints = vm.complaints("XHCI", "USBHID")
                 check("no rule of USB is broken", not complaints, "\n".join(complaints))
+                vm.start("poweroff")
+                vm.wait(b"init_server: the machine stops", 60)
+                for _ in range(120):
+                    if vm.proc.poll() is not None:
+                        break
+                    time.sleep(1)
+                check("poweroff switches the machine off", vm.proc.poll() is not None, "still running")
         except GuestError as err:
             check("the machine answers", False, str(err))
     print(f"bochs: {'PASS' if not failed else f'{failed} FAILED'}")

@@ -362,7 +362,6 @@ fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
         wait_in_front(last, state);
         let status = state.last_status;
         if status == INTERRUPTED {
-            const SIGINT: u64 = 2;
             for &pid in &children {
                 // SAFETY: no pointer.
                 unsafe { syscall::syscall2(syscall::SYS_KILL, pid as u64, SIGINT) };

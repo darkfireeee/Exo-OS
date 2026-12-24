@@ -362,6 +362,7 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         }
         if fadt_missing_before_memory && acpi_post_memory.fadt_phys != 0 {
             super::super::acpi::pm_timer::init_pm_timer(acpi_post_memory.fadt_phys);
+            super::super::acpi::sleep::init(acpi_post_memory.fadt_phys);
         }
     }
 

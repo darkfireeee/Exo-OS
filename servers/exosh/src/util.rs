@@ -60,6 +60,7 @@ pub const ANSI_EXEC: &[u8] = b"\x1b[1;32m";
 
 pub const ANSI_REVERSE: &[u8] = b"\x1b[7m";
 
+pub const SIGINT: u64 = 2;
 pub const SIGTERM: u64 = 15;
 
 pub const SIGKILL: u64 = 9;
