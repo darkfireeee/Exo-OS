@@ -961,7 +961,7 @@ version = "0.2.0"
 name = "exo-usb-hid"
 version = "0.2.0"
 dependencies = [
- "exo-os-drivers",
+ "exo-ps2-input",
  "exo-srv-rt",
 ]
 
@@ -972,7 +972,6 @@ dependencies = [
  "exo-os-drivers",
  "exo-syscall-abi",
  "exo-usb-hid",
- "spin",
 ]
 
 [[package]]

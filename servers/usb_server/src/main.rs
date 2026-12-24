@@ -1,200 +1,119 @@
 #![no_std]
 #![no_main]
 
-//! # usb_server - Ring 1 xHCI / EHCI USB and Peripherals Server (PID 10, Wave 4)
+//! # usb_server — Stratum 1 USB driver (DPL 3)
 //!
-//! Specifications:
-//! - xHCI 1.2 (Extensible Host Controller Interface) / PCI Class 0x0C, Subclass 0x03, ProgIF 0x30.
-//! - USB HID Boot Protocol (Keyboard and Mouse) -> Routed to input_server via INPUT_MSG_PUSH.
-//! - USB Mass Storage (Bulk-Only Transport BBB and SCSI) -> Audited transfer pipeline (/mnt/usb).
-//! - Resilient fallback: Operates silently without panicking if no USB controller is detected.
+//! Drives the first xHCI controller and sends keys and mouse moves to `input_server`, as the
+//! PS/2 driver does. Without a controller, it only answers that it is there.
 
-use core::cell::UnsafeCell;
 use exo_os_drivers::{DeviceHandle, DeviceInfo};
 use exo_syscall_abi as syscall;
-use exo_usb_hid::{push_input_event, UsbHidKeyboard, UsbHidMouse};
+use exo_usb_hid::push_input_event;
+use exo_usb_server::bus::{Bus, News};
+use exo_usb_server::descriptors::Role;
+use exo_usb_server::hw::{Dma, Hw, PAGE};
 
-// -- xHCI controller registers ------------------------------------------------
-pub const XHCI_CAP_CAPLENGTH: usize = 0x00;
-pub const XHCI_CAP_HCSPARAMS1: usize = 0x04;
-pub const XHCI_CAP_HCSPARAMS2: usize = 0x08;
-pub const XHCI_CAP_HCCPARAMS1: usize = 0x10;
-pub const XHCI_CAP_DBOFF: usize = 0x14;
-pub const XHCI_CAP_RTSOFF: usize = 0x18;
+/// How often the events are read if the interrupt does not come, or there is none.
+const WITH_INTERRUPT_MS: u64 = 250;
+const WITHOUT_INTERRUPT_MS: u64 = 8;
 
-// Operational Registers (relative to op_base)
-pub const XHCI_OP_USBCMD: usize = 0x00;
-pub const XHCI_OP_USBSTS: usize = 0x04;
-pub const XHCI_OP_PAGESIZE: usize = 0x08;
-pub const XHCI_OP_CRCR_LO: usize = 0x18;
-pub const XHCI_OP_CRCR_HI: usize = 0x1C;
-pub const XHCI_OP_DCBAAP_LO: usize = 0x30;
-pub const XHCI_OP_DCBAAP_HI: usize = 0x34;
-pub const XHCI_OP_CONFIG: usize = 0x38;
-
-// USBCMD bits
-pub const XHCI_CMD_RUN_STOP: u32 = 1 << 0;
-pub const XHCI_CMD_HCRST: u32 = 1 << 1;
-pub const XHCI_CMD_INTE: u32 = 1 << 2;
-
-// USBSTS bits
-pub const XHCI_STS_HCH: u32 = 1 << 0; // Host Controller Halted
-
-// Mass Storage SCSI Opcodes
-pub const SCSI_INQUIRY: u8 = 0x12;
-pub const SCSI_READ_CAPACITY_10: u8 = 0x25;
-pub const SCSI_READ_10: u8 = 0x28;
-pub const SCSI_WRITE_10: u8 = 0x2A;
-
-#[allow(dead_code)]
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-pub struct UsbCommandBlockWrapper {
-    pub signature: u32, // 0x43425355 ("USBC")
-    pub tag: u32,
-    pub data_transfer_length: u32,
-    pub flags: u8, // Bit 7: 1 = In, 0 = Out
-    pub lun: u8,
-    pub cb_length: u8,
-    pub cb: [u8; 16],
+struct Controller {
+    handle: DeviceHandle,
 }
 
-#[allow(dead_code)]
-#[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
-pub struct UsbCommandStatusWrapper {
-    pub signature: u32, // 0x53425355 ("USBS")
-    pub tag: u32,
-    pub data_residue: u32,
-    pub status: u8, // 0 = Command Passed, 1 = Failed, 2 = Phase Error
-}
-
-#[allow(dead_code)]
-struct UsbServerState {
-    handle: Option<DeviceHandle>,
-    op_offset: usize,
-    max_slots: u8,
-    max_ports: u8,
-    keyboard: UsbHidKeyboard,
-    mouse: UsbHidMouse,
-    storage_attached: bool,
-    storage_blocks: u64,
-    storage_block_size: u32,
-}
-
-struct StateCell(UnsafeCell<UsbServerState>);
-unsafe impl Sync for StateCell {}
-
-static STATE: StateCell = StateCell(UnsafeCell::new(UsbServerState {
-    handle: None,
-    op_offset: 0,
-    max_slots: 0,
-    max_ports: 0,
-    keyboard: UsbHidKeyboard::new(),
-    mouse: UsbHidMouse::new(),
-    storage_attached: false,
-    storage_blocks: 0,
-    storage_block_size: 512,
-}));
-
-#[inline(always)]
-fn state_mut() -> &'static mut UsbServerState {
-    unsafe { &mut *STATE.0.get() }
-}
-
-fn boot_log(msg: &[u8]) {
-    syscall::boot_log(msg);
-}
-
-/// Discovers and initializes an xHCI or EHCI controller via the PCI interface.
-fn probe_usb_controller() {
-    let s = state_mut();
-
-    // 1. Probe for an xHCI controller (PCI Class 0x0C, Subclass 0x03, ProgIF 0x30)
-    let mut dev_info = syscall::PciDeviceInfo::default();
-    let rc = unsafe {
-        syscall::syscall6(
-            syscall::SYS_PCI_FIND_DEVICE,
-            0,
-            0,
-            0x0C,
-            0x03,
-            0,
-            &mut dev_info as *mut syscall::PciDeviceInfo as u64,
-        )
-    };
-
-    if rc >= 0 && dev_info.bar0_phys != 0 {
-        boot_log(b"usb_server: USB Host Controller discovered (PCI 0x0C:0x03)\n");
-        let bdf = ((dev_info.bus as u32) << 8)
-            | ((dev_info.device as u32) << 3)
-            | (dev_info.function as u32);
-        let info = DeviceInfo {
-            vendor_id: dev_info.vendor_id,
-            device_id: dev_info.device_id,
-            class: dev_info.class_code,
-            subclass: dev_info.subclass,
-            bdf_raw: bdf,
-            bar0_phys: dev_info.bar0_phys,
-            bar0_size: dev_info.bar0_size,
-            irq_line: dev_info.irq_line,
-        };
-
-        if let Ok(handle) = DeviceHandle::claim_and_map(info) {
-            unsafe {
-                let caplength = handle.mmio.read32(XHCI_CAP_CAPLENGTH) & 0xFF;
-                let hcsparams1 = handle.mmio.read32(XHCI_CAP_HCSPARAMS1);
-                s.max_slots = (hcsparams1 & 0xFF) as u8;
-                s.max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
-                s.op_offset = caplength as usize;
-
-                boot_log(b"usb_server: xHCI operational registers mapped\n");
-
-                // Reset the controller (HCRST)
-                let op = s.op_offset;
-                handle.mmio.write32(op + XHCI_OP_USBCMD, XHCI_CMD_HCRST);
-                let mut timeout = 50_000usize;
-                while (handle.mmio.read32(op + XHCI_OP_USBCMD) & XHCI_CMD_HCRST) != 0 && timeout > 0 {
-                    core::hint::spin_loop();
-                    timeout -= 1;
-                }
-
-                // Start the transfer loop
-                handle.mmio.write32(op + XHCI_OP_CONFIG, s.max_slots as u32);
-                handle.mmio.write32(op + XHCI_OP_USBCMD, XHCI_CMD_RUN_STOP | XHCI_CMD_INTE);
-
-                boot_log(b"usb_server: xHCI running, root hub active\n");
-            }
-            s.handle = Some(handle);
-            return;
-        }
+impl Hw for Controller {
+    fn size(&self) -> usize {
+        self.handle.mmio.size
     }
 
-    boot_log(b"usb_server: no physical xHCI controller detected (USB-optional fallback)\n");
+    fn read32(&self, offset: usize) -> u32 {
+        // SAFETY: the registers claimed by this process; `MmioRegion` checks the offset.
+        unsafe { self.handle.mmio.read32(offset) }
+    }
+
+    fn write32(&mut self, offset: usize, value: u32) {
+        // SAFETY: as in `read32`.
+        unsafe { self.handle.mmio.write32(offset, value) }
+    }
+
+    fn dma(&mut self, pages: usize) -> Option<Dma> {
+        const BOTH_WAYS: u64 = 0;
+        let (size, mut memory) = (pages * PAGE, 0u64);
+        // SAFETY: the kernel writes the address of the new mapping in `memory`.
+        let bus = unsafe {
+            syscall::syscall5(syscall::SYS_DMA_ALLOC, size as u64, BOTH_WAYS, &mut memory as *mut u64 as u64, 0, 0)
+        };
+        if bus < 0 || memory == 0 {
+            return None;
+        }
+        // SAFETY: a new mapping of `size` bytes, that only this value uses.
+        let area = unsafe { Dma::new(bus as u64, memory as *mut u8, size) };
+        area.clear();
+        Some(area)
+    }
+
+    fn now_ms(&self) -> u64 {
+        const MONOTONIC: u64 = 1;
+        let mut time = [0u64; 2];
+        // SAFETY: `time` has the layout of a `timespec`.
+        unsafe { syscall::syscall2(syscall::SYS_CLOCK_GETTIME, MONOTONIC, time.as_mut_ptr() as u64) };
+        time[0] * 1000 + time[1] / 1_000_000
+    }
+
+    fn pause_ms(&self, ms: u64) {
+        let time = [ms / 1000, ms % 1000 * 1_000_000];
+        // SAFETY: as above.
+        unsafe { syscall::syscall2(syscall::SYS_NANOSLEEP, time.as_ptr() as u64, 0) };
+    }
 }
 
-/// Simulates / processes a received keyboard packet report
-pub fn handle_keyboard_report(report: &[u8; 8]) {
-    let s = state_mut();
-    s.keyboard.process_report(report, |event| {
-        push_input_event(event);
+fn find_controller() -> Option<Controller> {
+    const SERIAL_BUS: u64 = 0x0C;
+    const USB: u64 = 0x03;
+    const XHCI: u8 = 0x30;
+    for index in 0..8u64 {
+        let mut found = syscall::PciDeviceInfo::default();
+        let to = &mut found as *mut syscall::PciDeviceInfo as u64;
+        // SAFETY: the kernel fills `found`.
+        let rc = unsafe { syscall::syscall6(syscall::SYS_PCI_FIND_DEVICE, 0, 0, SERIAL_BUS, USB, index, to) };
+        if rc < 0 {
+            return None;
+        }
+        if found.prog_if != XHCI || found.bar0_kind != 0 || found.bar0_phys == 0 {
+            continue;
+        }
+        let info = DeviceInfo {
+            vendor_id: found.vendor_id,
+            device_id: found.device_id,
+            class: found.class_code,
+            subclass: found.subclass,
+            bdf_raw: u32::from(found.bus) << 8 | u32::from(found.device) << 3 | u32::from(found.function),
+            bar0_phys: found.bar0_phys,
+            bar0_size: found.bar0_size,
+            irq_line: found.irq_line,
+        };
+        if let Ok(handle) = DeviceHandle::claim_and_map(info) {
+            return Some(Controller { handle });
+        }
+    }
+    None
+}
+
+fn tell(news: News) {
+    syscall::boot_log(match news {
+        News::Found(Role::Keyboard) => b"usb_server: keyboard\n",
+        News::Found(Role::Mouse) => b"usb_server: mouse\n",
+        News::Found(Role::Hub) => b"usb_server: hub\n",
+        News::Ignored { .. } => b"usb_server: device without a driver\n",
+        News::Gone => b"usb_server: device unplugged\n",
+        News::Failed(_) => b"usb_server: device does not answer\n",
     });
 }
 
-/// Simulates / processes a received mouse report
-pub fn handle_mouse_report(report: &[u8]) {
-    let s = state_mut();
-    s.mouse.process_report(report, |event| {
-        push_input_event(event);
-    });
-}
-
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    boot_log(b"usb_server: starting (Ring 1, Vague 4, PID 10)\n");
-
+fn register() {
     let name = b"usb_server";
-    let reg_rc = unsafe {
+    // SAFETY: `name` lives through the call.
+    unsafe {
         syscall::syscall3(
             syscall::SYS_IPC_REGISTER,
             name.as_ptr() as u64,
@@ -202,57 +121,65 @@ pub extern "C" fn _start() -> ! {
             syscall::USB_SERVER_ENDPOINT,
         )
     };
-    if reg_rc < 0 && reg_rc != syscall::EEXIST {
-        boot_log(b"usb_server: failed to register endpoint\n");
-    }
+}
 
-    probe_usb_controller();
-    boot_log(b"usb_server: service online\n");
+/// Waits for an interrupt, at most `limit_ms`. Returns the number that acknowledges it.
+fn wait_for_interrupt(limit_ms: u64) -> Option<u64> {
+    let mut message = [0u8; 64];
+    // SAFETY: `message` lives through the call.
+    let size = unsafe {
+        syscall::syscall4(
+            syscall::SYS_IPC_RECV,
+            syscall::USB_SERVER_ENDPOINT,
+            message.as_mut_ptr() as u64,
+            message.len() as u64,
+            syscall::IPC_FLAG_TIMEOUT | limit_ms,
+        )
+    };
+    // An interrupt is a message of 9 bytes: vector, number. Nothing else is expected here.
+    (size == 9).then(|| u64::from_le_bytes(core::array::from_fn(|i| message[1 + i])))
+}
 
-    let mut buf = [0u8; 64];
-
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    register();
+    syscall::boot_log(b"usb_server: service online\n");
+    let Some(mut controller) = find_controller() else {
+        syscall::boot_log(b"usb_server: no xHCI controller\n");
+        loop {
+            wait_for_interrupt(10_000);
+        }
+    };
+    let interrupt = match controller.handle.register_irq(syscall::USB_SERVER_ENDPOINT) {
+        Ok(()) => Some(controller.handle.irq),
+        Err(_) => None,
+    };
+    let limit = if interrupt.is_some() { WITH_INTERRUPT_MS } else { WITHOUT_INTERRUPT_MS };
+    let mut bus = match Bus::start(controller) {
+        Ok(bus) => bus,
+        Err(_) => fail(b"usb_server: the controller does not start\n"),
+    };
     loop {
-        let rc = unsafe {
-            syscall::syscall4(
-                syscall::SYS_IPC_RECV,
-                syscall::USB_SERVER_ENDPOINT,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-                syscall::IPC_FLAG_TIMEOUT | 1000,
-            )
-        };
-
-        if rc >= 8 {
-            // FIX-15: Canonical IPC envelope header is [0..4] sender_pid, [4..8] msg_type.
-            // Reject synthetic HID injection from any untrusted Ring 3 process.
-            let sender_pid = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-            let msg_type = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
-            if !syscall::peer_is_any_service(
-                sender_pid,
-                &[syscall::SVC_INIT_SERVER, syscall::SVC_USB_SERVER],
-            ) {
-                continue;
-            }
-            match msg_type {
-                0x01 => {
-                    // Simulated HID keyboard packet (8 bytes starting at offset 8)
-                    if rc >= 16 {
-                        let mut report = [0u8; 8];
-                        report.copy_from_slice(&buf[8..16]);
-                        handle_keyboard_report(&report);
-                    }
-                }
-                0x02 => {
-                    // Simulated HID mouse packet (4 bytes starting at offset 8)
-                    if rc >= 12 {
-                        handle_mouse_report(&buf[8..12]);
-                    }
-                }
-                _ => {}
-            }
+        bus.work(&mut push_input_event, &mut tell);
+        if bus.usb.is_dead() {
+            fail(b"usb_server: the controller stopped\n");
+        }
+        if let (Some(number), Some(interrupt)) = (wait_for_interrupt(limit), interrupt) {
+            // The controller lets go of the line before it is acknowledged.
+            bus.usb.poll();
+            let _ = interrupt.ack(number, true);
         }
     }
 }
 
-exo_syscall_abi::ring1_nostd_panic_handler!(b"usb_server: panic!
-");
+/// Ends the server: `init_server` starts it again, with a controller reset from nothing.
+fn fail(why: &[u8]) -> ! {
+    syscall::boot_log(why);
+    // SAFETY: ends this process.
+    unsafe { syscall::syscall1(syscall::SYS_EXIT_GROUP, 1) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+exo_syscall_abi::ring1_nostd_panic_handler!(b"usb_server: panic!\n");

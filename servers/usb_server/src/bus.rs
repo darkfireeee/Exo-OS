@@ -1,0 +1,382 @@
+//! The devices: how they are found, set up, listened to and forgotten.
+
+use crate::descriptors::{parse_configuration, Listener, Role, MAX_CONFIGURATION};
+use crate::hw::Hw;
+use crate::xhci::{EndpointSetup, SlotSetup, UsbError, Xhci, MAX_SLOTS};
+use exo_syscall_abi::InputEventWire;
+use exo_usb_hid::{UsbHidKeyboard, UsbHidMouse};
+
+/// Hubs behind hubs: the specification allows five.
+const MAX_DEPTH: u8 = 5;
+/// Ports used on a hub: a route has four bits for each.
+const MAX_HUB_PORTS: u8 = 15;
+
+const SPEED_FULL: u32 = 1;
+const SPEED_LOW: u32 = 2;
+const SPEED_HIGH: u32 = 3;
+const SPEED_SUPER: u32 = 4;
+
+const GET_STATUS: u8 = 0;
+const CLEAR_FEATURE: u8 = 1;
+const SET_FEATURE: u8 = 3;
+const GET_DESCRIPTOR: u8 = 6;
+const SET_CONFIGURATION: u8 = 9;
+const HID_SET_IDLE: u8 = 0x0A;
+const HID_SET_PROTOCOL: u8 = 0x0B;
+
+const PORT_RESET: u8 = 4;
+const PORT_POWER: u8 = 8;
+
+enum Driver {
+    Keyboard(UsbHidKeyboard),
+    Mouse(UsbHidMouse),
+    /// Which ports changed, as a bitmap.
+    Hub,
+}
+
+struct Device {
+    setup: SlotSetup,
+    /// Slot of the hub it is plugged into, 0 for the controller, and its port there.
+    parent: (u8, u8),
+    depth: u8,
+    drivers: [Option<Driver>; 4],
+    errors: u8,
+}
+
+pub struct Bus<H: Hw> {
+    pub usb: Xhci<H>,
+    devices: [Option<Device>; MAX_SLOTS + 1],
+}
+
+/// What happened, for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    Found(Role),
+    /// A device without a driver here.
+    Ignored { class: u8 },
+    Gone,
+    Failed(UsbError),
+}
+
+impl<H: Hw> Bus<H> {
+    pub fn start(hw: H) -> Result<Self, UsbError> {
+        Ok(Self { usb: Xhci::start(hw)?, devices: [const { None }; MAX_SLOTS + 1] })
+    }
+
+    /// Handles everything that happened since the last call.
+    pub fn work(&mut self, input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
+        self.usb.poll();
+        while let Some(port) = self.usb.next_changed_port() {
+            self.look_at_root_port(port, input, news);
+        }
+        for slot in 1..=MAX_SLOTS as u8 {
+            for number in 0..4 {
+                self.read_report(slot, number, input, news);
+            }
+        }
+    }
+
+    fn look_at_root_port(&mut self, port: u8, input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
+        if self.is_known((0, port)) && self.usb.is_settled(port) {
+            return;
+        }
+        self.forget((0, port), input, news);
+        if let Some(speed) = self.usb.open_port(port) {
+            let setup = SlotSetup { speed, root_port: port, ..Default::default() };
+            self.welcome(setup, (0, port), 0, news);
+        }
+    }
+
+    /// Sets up a device that has just been reset.
+    fn welcome(&mut self, setup: SlotSetup, parent: (u8, u8), depth: u8, news: &mut dyn FnMut(News)) {
+        let slot = match self.usb.new_slot() {
+            Ok(slot) => slot,
+            Err(error) => return news(News::Failed(error)),
+        };
+        match self.set_up(slot, setup, parent, depth, news) {
+            Ok(true) => {}
+            Ok(false) => self.usb.free_slot(slot),
+            Err(error) => {
+                self.devices[usize::from(slot)] = None;
+                self.usb.free_slot(slot);
+                news(News::Failed(error));
+            }
+        }
+    }
+
+    fn set_up(
+        &mut self,
+        slot: u8,
+        mut setup: SlotSetup,
+        parent: (u8, u8),
+        depth: u8,
+        news: &mut dyn FnMut(News),
+    ) -> Result<bool, UsbError> {
+        let guess = match setup.speed {
+            SPEED_LOW | SPEED_FULL => 8,
+            SPEED_HIGH => 64,
+            _ => 512,
+        };
+        self.usb.address(slot, &setup, guess)?;
+        self.usb.hw.pause_ms(10);
+        let mut device = [0u8; 18];
+        self.read_descriptor(slot, 1, &mut device[..8])?;
+        if setup.speed == SPEED_FULL && device[7] != 8 {
+            let size = device[7];
+            if !matches!(size, 16 | 32 | 64) {
+                return Err(UsbError::BadAnswer);
+            }
+            self.usb.set_control_packet(slot, &setup, size.into())?;
+        }
+        self.read_descriptor(slot, 1, &mut device)?;
+
+        let mut bytes = [0u8; MAX_CONFIGURATION];
+        self.read_descriptor(slot, 2, &mut bytes[..9])?;
+        let total = usize::from(u16::from_le_bytes([bytes[2], bytes[3]])).clamp(9, MAX_CONFIGURATION);
+        let read = self.usb.control(slot, [0x80, GET_DESCRIPTOR, 0, 2, 0, 0, 0, 0], &mut bytes[..total])?;
+        let class = device[4];
+        let configuration = parse_configuration(&bytes[..read], class).ok_or(UsbError::BadAnswer)?;
+        if configuration.listeners[0].is_none() {
+            news(News::Ignored { class: if class == 0 { bytes[14] } else { class } });
+            return Ok(false);
+        }
+        self.usb.control(slot, [0, SET_CONFIGURATION, configuration.value, 0, 0, 0, 0, 0], &mut [])?;
+
+        let is_hub = configuration.listeners.iter().flatten().any(|l| l.role == Role::Hub);
+        if is_hub {
+            if depth >= MAX_DEPTH {
+                return Err(UsbError::Unsupported);
+            }
+            setup.hub_ports = self.hub_ports(slot, setup.speed)?;
+        }
+        let mut endpoints = [EndpointSetup { index: 0, kind: 7, max_packet: 0, interval: 0 }; 4];
+        let mut count = 0;
+        let mut drivers = [const { None }; 4];
+        for listener in configuration.listeners.iter().flatten() {
+            endpoints[count] = EndpointSetup {
+                index: usize::from(listener.endpoint) * 2 + 1,
+                kind: 7,
+                max_packet: listener.max_packet,
+                interval: interval(setup.speed, listener.interval),
+            };
+            drivers[count] = Some(self.driver_for(slot, listener));
+            count += 1;
+        }
+        self.usb.configure(slot, &setup, &endpoints[..count])?;
+        self.devices[usize::from(slot)] = Some(Device { setup, parent, depth, drivers, errors: 0 });
+        for (number, listener) in configuration.listeners.iter().flatten().enumerate() {
+            self.usb.listen(slot, number);
+            news(News::Found(listener.role));
+        }
+        if is_hub {
+            for port in 1..=setup.hub_ports {
+                self.hub_request(slot, SET_FEATURE, PORT_POWER, port)?;
+            }
+            self.usb.hw.pause_ms(200);
+            for port in 1..=setup.hub_ports {
+                self.look_at_hub_port(slot, port, &mut |_| (), news);
+            }
+        }
+        Ok(true)
+    }
+
+    fn driver_for(&mut self, slot: u8, listener: &Listener) -> Driver {
+        if listener.role != Role::Hub {
+            // Reports of the fixed format of the specification, and only when something changes.
+            // Some devices refuse the second one, or both.
+            let _ = self.usb.control(slot, [0x21, HID_SET_PROTOCOL, 0, 0, listener.interface, 0, 0, 0], &mut []);
+            let _ = self.usb.control(slot, [0x21, HID_SET_IDLE, 0, 0, listener.interface, 0, 0, 0], &mut []);
+        }
+        match listener.role {
+            Role::Keyboard => Driver::Keyboard(UsbHidKeyboard::new()),
+            Role::Mouse => Driver::Mouse(UsbHidMouse::new()),
+            Role::Hub => Driver::Hub,
+        }
+    }
+
+    fn read_descriptor(&mut self, slot: u8, kind: u8, out: &mut [u8]) -> Result<(), UsbError> {
+        let read = self.usb.control(slot, [0x80, GET_DESCRIPTOR, 0, kind, 0, 0, 0, 0], out)?;
+        (read == out.len() && out[1] == kind).then_some(()).ok_or(UsbError::BadAnswer)
+    }
+
+    fn hub_ports(&mut self, slot: u8, speed: u32) -> Result<u8, UsbError> {
+        let kind = if speed >= SPEED_SUPER { 0x2A } else { 0x29 };
+        let mut hub = [0u8; 7];
+        if speed >= SPEED_SUPER {
+            const SET_HUB_DEPTH: u8 = 12;
+            let depth = 0;
+            self.usb.control(slot, [0x20, SET_HUB_DEPTH, depth, 0, 0, 0, 0, 0], &mut [])?;
+        }
+        let read = self.usb.control(slot, [0xA0, GET_DESCRIPTOR, 0, kind, 0, 0, 0, 0], &mut hub)?;
+        if read < 3 || hub[2] == 0 {
+            return Err(UsbError::BadAnswer);
+        }
+        Ok(hub[2].min(MAX_HUB_PORTS))
+    }
+
+    fn hub_request(&mut self, slot: u8, request: u8, feature: u8, port: u8) -> Result<(), UsbError> {
+        self.usb.control(slot, [0x23, request, feature, 0, port, 0, 0, 0], &mut []).map(drop)
+    }
+
+    /// State and changes of a hub port.
+    fn hub_status(&mut self, slot: u8, port: u8) -> Result<(u16, u16), UsbError> {
+        let mut status = [0u8; 4];
+        let read = self.usb.control(slot, [0xA3, GET_STATUS, 0, 0, port, 0, 0, 0], &mut status)?;
+        let [a, b, c, d] = status;
+        (read == 4).then_some((u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))).ok_or(UsbError::BadAnswer)
+    }
+
+    fn look_at_hub_port(
+        &mut self,
+        hub: u8,
+        port: u8,
+        input: &mut dyn FnMut(InputEventWire),
+        news: &mut dyn FnMut(News),
+    ) {
+        let Some((parent, depth)) = self.devices[usize::from(hub)].as_ref().map(|d| (d.setup, d.depth)) else {
+            return;
+        };
+        match self.hub_status(hub, port) {
+            Ok((state, changes)) if self.is_known((hub, port)) && state & 0b11 == 0b11 && changes & 1 == 0 => return,
+            _ => self.forget((hub, port), input, news),
+        }
+        match self.open_hub_port(hub, port, parent.speed) {
+            Ok(Some(speed)) => {
+                let slow = matches!(speed, SPEED_LOW | SPEED_FULL);
+                let translator = match (slow, parent.speed) {
+                    (true, SPEED_HIGH) => Some((hub, port)),
+                    (true, _) => parent.translator,
+                    _ => None,
+                };
+                let route = parent.route | u32::from(port) << (4 * depth);
+                let setup = SlotSetup { route, speed, root_port: parent.root_port, hub_ports: 0, translator };
+                self.welcome(setup, (hub, port), depth + 1, news);
+            }
+            Ok(None) => {}
+            Err(error) => news(News::Failed(error)),
+        }
+    }
+
+    /// Resets the device on a hub port and returns its speed. `None`: no device.
+    fn open_hub_port(&mut self, hub: u8, port: u8, hub_speed: u32) -> Result<Option<u32>, UsbError> {
+        const CONNECTED: u16 = 1;
+        const ENABLED: u16 = 1 << 1;
+        const RESETTING: u16 = 1 << 4;
+        /// `C_PORT_CONNECTION` and the features after it, up to `C_PORT_RESET`.
+        const FIRST_CHANGE: u8 = 16;
+        let (state, changes) = self.hub_status(hub, port)?;
+        for bit in (0..5).filter(|bit| changes >> bit & 1 != 0) {
+            self.hub_request(hub, CLEAR_FEATURE, FIRST_CHANGE + bit, port)?;
+        }
+        if state & CONNECTED == 0 {
+            return Ok(None);
+        }
+        self.usb.hw.pause_ms(100);
+        self.hub_request(hub, SET_FEATURE, PORT_RESET, port)?;
+        for _ in 0..50 {
+            self.usb.hw.pause_ms(10);
+            let (state, _) = self.hub_status(hub, port)?;
+            if state & RESETTING == 0 && state & ENABLED != 0 {
+                self.hub_request(hub, CLEAR_FEATURE, FIRST_CHANGE + 4, port)?;
+                self.usb.hw.pause_ms(20);
+                return Ok(Some(match (hub_speed, state >> 9 & 3) {
+                    (SPEED_SUPER.., _) => hub_speed,
+                    (_, 0) => SPEED_FULL,
+                    (_, 1) => SPEED_LOW,
+                    _ => SPEED_HIGH,
+                }));
+            }
+        }
+        Err(UsbError::Timeout)
+    }
+
+    fn is_known(&self, place: (u8, u8)) -> bool {
+        self.devices.iter().flatten().any(|device| device.parent == place)
+    }
+
+    /// Forgets the device plugged at `place`, and everything behind it.
+    fn forget(&mut self, place: (u8, u8), input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
+        for slot in 1..=MAX_SLOTS as u8 {
+            if self.devices[usize::from(slot)].as_ref().is_none_or(|device| device.parent != place) {
+                continue;
+            }
+            let Some(device) = self.devices[usize::from(slot)].take() else { continue };
+            for port in 1..=device.setup.hub_ports {
+                self.forget((slot, port), input, news);
+            }
+            // No key stays down after the keyboard is gone.
+            for driver in device.drivers.into_iter().flatten() {
+                match driver {
+                    Driver::Keyboard(mut keyboard) => keyboard.process_report(&[0; 8], &mut *input),
+                    Driver::Mouse(mut mouse) => mouse.process_report(&[0; 3], &mut *input),
+                    Driver::Hub => {}
+                }
+            }
+            self.usb.free_slot(slot);
+            news(News::Gone);
+        }
+    }
+
+    fn read_report(&mut self, slot: u8, number: usize, input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
+        const MAX_ERRORS: u8 = 3;
+        let mut report = [0u8; 64];
+        let Some(result) = self.usb.report(slot, number, &mut report) else { return };
+        let Some(device) = self.devices[usize::from(slot)].as_mut() else { return };
+        let size = match result {
+            Ok(size) => size,
+            Err(error) => {
+                // An unplugged device fails first, then its port changes.
+                device.errors += 1;
+                if device.errors <= MAX_ERRORS {
+                    news(News::Failed(error));
+                    self.usb.revive(slot, number);
+                    self.usb.listen(slot, number);
+                }
+                return;
+            }
+        };
+        device.errors = 0;
+        let mut changed_ports = 0;
+        match device.drivers[number].as_mut() {
+            Some(Driver::Keyboard(keyboard)) => {
+                if let Some(keys) = report[..size].first_chunk() {
+                    keyboard.process_report(keys, &mut *input);
+                }
+            }
+            Some(Driver::Mouse(mouse)) => mouse.process_report(&report[..size], &mut *input),
+            Some(Driver::Hub) => {
+                changed_ports = u16::from(report[0]) | if size > 1 { u16::from(report[1]) << 8 } else { 0 };
+            }
+            None => {}
+        }
+        let ports = device.setup.hub_ports;
+        for port in (1..=ports).filter(|port| changed_ports >> port & 1 != 0) {
+            self.look_at_hub_port(slot, port, input, news);
+        }
+        self.usb.listen(slot, number);
+    }
+}
+
+/// Interval between two reports, as a power of two of 125 µs.
+fn interval(speed: u32, asked: u8) -> u8 {
+    match speed {
+        // In milliseconds.
+        SPEED_LOW | SPEED_FULL => (u32::from(asked.max(1)) * 8).ilog2().clamp(3, 10) as u8,
+        _ => asked.clamp(1, 16) - 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intervals_stay_in_the_range_of_the_controller() {
+        assert_eq!(interval(SPEED_FULL, 10), 6); // 8 ms, not more than asked
+        assert_eq!(interval(SPEED_LOW, 255), 10);
+        assert_eq!(interval(SPEED_FULL, 0), 3);
+        assert_eq!(interval(SPEED_HIGH, 0), 0);
+        assert_eq!(interval(SPEED_HIGH, 7), 6);
+        assert_eq!(interval(SPEED_SUPER, 255), 15);
+    }
+}

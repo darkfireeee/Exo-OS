@@ -108,6 +108,12 @@ impl<P: PortIo> I8042<P> {
         Ok(has_wheel)
     }
 
+    /// True on a machine without this controller: nothing answers, and every bit reads as 1. A
+    /// driver would see an endless flow of keys.
+    pub fn is_absent(&mut self) -> bool {
+        (0..8).all(|_| self.io.read_u8(STATUS_PORT) == 0xFF)
+    }
+
     pub fn poll_byte(&mut self) -> Option<u8> {
         if self.io.read_u8(STATUS_PORT) & STATUS_OUTPUT_FULL != 0 {
             Some(self.io.read_u8(DATA_PORT))
@@ -221,5 +227,13 @@ mod tests {
         };
         let mut ctl = I8042::with_spin_limit(ports, 2);
         assert_eq!(ctl.write_command(0xAE), Err(ControllerError::Timeout));
+    }
+
+    #[test]
+    fn a_machine_without_the_controller_is_not_an_endless_keyboard() {
+        assert!(I8042::new(FakePorts { status: 0xFF, data: 0xFF, ..FakePorts::default() }).is_absent());
+        for status in [0, STATUS_OUTPUT_FULL | 0x14, 0xFE] {
+            assert!(!I8042::new(FakePorts { status, ..FakePorts::default() }).is_absent());
+        }
     }
 }

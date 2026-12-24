@@ -321,6 +321,15 @@ pub extern "C" fn _start() -> ! {
     }
     boot_log(b"ps2_driver: registered\n");
 
+    let mut controller = I8042::new(SyscallPorts);
+    if controller.is_absent() {
+        boot_log(b"ps2_driver: no PS/2 controller on this machine\n");
+        let mut nothing = [0u8; 9];
+        loop {
+            let _ = recv_irq_notification(endpoint, &mut nothing);
+        }
+    }
+
     let irq_reg_id = register_keyboard_irq();
     if irq_reg_id < 0 {
         boot_log(b"ps2_driver: irq keyboard register failed\n");
@@ -335,7 +344,6 @@ pub extern "C" fn _start() -> ! {
         boot_log(b"ps2_driver: irq mouse registered\n");
     }
 
-    let mut controller = I8042::new(SyscallPorts);
     let (mut keyboard, has_wheel) = match controller.init_with_wheel() {
         Ok(wheel) => {
             if wheel {
@@ -364,7 +372,8 @@ pub extern "C" fn _start() -> ! {
             }
         }
         if drained {
-            while drain_controller(&mut controller, &mut keyboard, &mut mouse) {}
+            // A controller that never empties must not keep the processor.
+            let _ = (0..16).find(|_| !drain_controller(&mut controller, &mut keyboard, &mut mouse));
         }
     }
 }
