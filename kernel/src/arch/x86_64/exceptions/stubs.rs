@@ -202,7 +202,75 @@ extern "C" fn without_kernel_lock() -> bool {
 // ASM stubs for all exceptions
 define_exception_handler_no_errcode!(exc_divide_error_handler, do_divide_error);
 define_exception_handler_no_errcode!(exc_debug_handler, do_debug);
-define_exception_handler_no_errcode!(exc_nmi_handler, do_nmi, without_kernel_lock);
+// Nothing holds an NMI back: it can come between the entry of a system call and its `swapgs`, or its
+// change of CR3. The saved CS then says "kernel" while GS and CR3 are still those of the program: this
+// entry looks at the registers themselves, and puts back what it has found.
+core::arch::global_asm!(
+    ".global exc_nmi_handler",
+    ".type exc_nmi_handler, @function",
+    "exc_nmi_handler:",
+    "push 0",
+    "push rax",
+    "push rbx",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push rbp",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov  r12, rsp",
+    "xor  r13d, r13d",
+    "mov  ecx, {gs_base}",
+    "rdmsr",
+    "test edx, edx", // the data of the kernel are in the upper half, those of a program never
+    "js   1f",
+    "swapgs",
+    "mov  r13d, 1",
+    "1:",
+    "mov  r14, cr3",
+    "mov  r15, gs:[0x40]", // kpti_kernel_cr3, 0 if the program has the same tables
+    "test r15, r15",
+    "jz   2f",
+    "mov  cr3, r15",
+    "2:",
+    "mov  rdi, rsp",
+    "and  rsp, -16",
+    "call do_nmi",
+    "mov  rsp, r12",
+    "test r15, r15",
+    "jz   3f",
+    "mov  cr3, r14",
+    "3:",
+    "test r13d, r13d",
+    "jz   4f",
+    "swapgs",
+    "4:",
+    "pop  r15",
+    "pop  r14",
+    "pop  r13",
+    "pop  r12",
+    "pop  r11",
+    "pop  r10",
+    "pop  r9",
+    "pop  r8",
+    "pop  rbp",
+    "pop  rdi",
+    "pop  rsi",
+    "pop  rdx",
+    "pop  rcx",
+    "pop  rbx",
+    "pop  rax",
+    "add  rsp, 8",
+    "iretq",
+    gs_base = const crate::arch::x86_64::cpu::msr::MSR_GS_BASE,
+);
 define_exception_handler_no_errcode!(exc_breakpoint_handler, do_breakpoint);
 define_exception_handler_no_errcode!(exc_overflow_handler, do_overflow);
 define_exception_handler_no_errcode!(exc_bound_range_handler, do_bound_range);
