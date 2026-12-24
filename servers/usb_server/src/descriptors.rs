@@ -25,13 +25,23 @@ pub struct Listener {
     pub interval: u8,
 }
 
+/// The two endpoints of a stick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Storage {
+    pub interface: u8,
+    /// Endpoint numbers, 1 to 15, and their packet sizes: from the stick, then to it.
+    pub input: (u8, u16),
+    pub output: (u8, u16),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Configuration {
     pub value: u8,
+    pub storage: Option<Storage>,
     pub listeners: [Option<Listener>; MAX_ENDPOINTS],
 }
 
-/// Finds in a configuration what this server can use: boot keyboards, boot mice and hubs.
+/// Finds in a configuration what this server can use: boot keyboards, boot mice, hubs and sticks.
 /// `None` if it is not a configuration.
 pub fn parse_configuration(bytes: &[u8], device_class: u8) -> Option<Configuration> {
     const CLASS_HID: u8 = 3;
@@ -40,6 +50,8 @@ pub fn parse_configuration(bytes: &[u8], device_class: u8) -> Option<Configurati
     let mut found = Configuration { value, ..Default::default() };
     let mut count = 0;
     let mut current: Option<(Role, u8)> = None;
+    // Interface of a stick, and the endpoints found so far.
+    let mut stick: Option<(u8, [Option<(u8, u16)>; 2])> = None;
     let mut rest = bytes.get(usize::from(length).max(9)..)?;
     while let &[length, kind, ..] = rest {
         let length = usize::from(length);
@@ -52,6 +64,10 @@ pub fn parse_configuration(bytes: &[u8], device_class: u8) -> Option<Configurati
         match (kind, item) {
             // Only the first alternate setting: it is the one in use after SET_CONFIGURATION.
             (TYPE_INTERFACE, &[_, _, number, 0, _, class, subclass, protocol, ..]) => {
+                const CLASS_STORAGE: u8 = 8;
+                const SCSI: u8 = 6;
+                const BULK_ONLY: u8 = 0x50;
+                stick = ((class, subclass, protocol) == (CLASS_STORAGE, SCSI, BULK_ONLY)).then_some((number, [None; 2]));
                 current = match (class, subclass, protocol) {
                     (CLASS_HID, 1, 1) => Some((Role::Keyboard, number)),
                     (CLASS_HID, 1, 2) => Some((Role::Mouse, number)),
@@ -59,10 +75,17 @@ pub fn parse_configuration(bytes: &[u8], device_class: u8) -> Option<Configurati
                     _ => None,
                 };
             }
-            (TYPE_INTERFACE, _) => current = None,
+            (TYPE_INTERFACE, _) => (current, stick) = (None, None),
             (TYPE_ENDPOINT, &[_, _, address, attributes, size_low, size_high, interval, ..]) => {
                 let (input, interrupt) = (address & 0x80 != 0, attributes & 3 == 3);
                 let max_packet = u16::from_le_bytes([size_low, size_high]) & 0x7FF;
+                let is_bulk = attributes & 3 == 2 && address & 0xF != 0 && matches!(max_packet, 8 | 16 | 32 | 64 | 512 | 1024);
+                if let (Some((interface, places)), true) = (&mut stick, is_bulk) {
+                    places[usize::from(input)].get_or_insert((address & 0xF, max_packet));
+                    if let [Some(output), Some(input)] = *places {
+                        found.storage.get_or_insert(Storage { interface: *interface, input, output });
+                    }
+                }
                 if let (Some((role, interface)), true, true, 1..) = (current, input, interrupt, address & 0xF) {
                     if count < MAX_ENDPOINTS && (1..=1024).contains(&max_packet) {
                         let endpoint = address & 0xF;
@@ -96,12 +119,27 @@ mod tests {
     fn a_keyboard_and_a_receiver_with_a_mouse() {
         let keyboard = Listener { role: Role::Keyboard, interface: 0, endpoint: 1, max_packet: 8, interval: 10 };
         let found = parse_configuration(&KEYBOARD, 0).unwrap();
-        assert_eq!((found.value, found.listeners), (1, [Some(keyboard), None, None, None]));
+        assert_eq!((found.value, found.listeners, found.storage), (1, [Some(keyboard), None, None, None], None));
 
         let mut both = KEYBOARD.to_vec();
         both.extend([9, 4, 1, 0, 1, 3, 1, 2, 0, 7, 5, 0x82, 3, 5, 0, 4]);
         let mouse = Listener { role: Role::Mouse, interface: 1, endpoint: 2, max_packet: 5, interval: 4 };
         assert_eq!(parse_configuration(&both, 0).unwrap().listeners[..2], [Some(keyboard), Some(mouse)]);
+    }
+
+    #[test]
+    fn a_stick_needs_both_endpoints() {
+        let mut bytes = [9, 2, 39, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0].to_vec();
+        bytes.extend([7, 5, 0x81, 2, 0, 2, 0]);
+        assert_eq!(parse_configuration(&bytes, 0).unwrap().storage, None);
+        bytes.extend([7, 5, 0x02, 2, 0, 2, 0]);
+        let stick = Storage { interface: 0, input: (1, 512), output: (2, 512) };
+        assert_eq!(parse_configuration(&bytes, 0).unwrap().storage, Some(stick));
+        // The faster way of recent disks is another setting of the same interface.
+        bytes.extend([9, 4, 0, 1, 4, 8, 6, 0x62, 0, 7, 5, 0x83, 2, 0, 2, 0]);
+        assert_eq!(parse_configuration(&bytes, 0).unwrap().storage, Some(stick));
+        bytes[16] = 0x62;
+        assert_eq!(parse_configuration(&bytes, 0).unwrap().storage, None);
     }
 
     #[test]

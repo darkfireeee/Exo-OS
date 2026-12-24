@@ -18,6 +18,8 @@ bench = false
 [dependencies]
 exo-syscall-abi = { path = "../syscall_abi" }
 exo-os-drivers = { path = "../../drivers" }
+exo-alloc = { path = "../../libs/exo-alloc" }
+exo-fat = { path = "../../libs/exo-fat" }
 exo-usb-hid = { path = "../../drivers/input/usb_hid" }
 
 [features]

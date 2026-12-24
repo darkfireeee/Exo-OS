@@ -221,11 +221,13 @@ pub fn resolve_dirfd_path(
     let entry = crate::fs::exofs::syscall::object_fd::OBJECT_TABLE
         .get(resolved.handle)
         .map_err(exofs_to_bridge_error)?;
-    if !blob_is_directory_by_id(&entry.blob_id) {
-        return Err(FsBridgeError::NotDir);
-    }
-    let base = crate::syscall::fs_bridge::cwd::dir_path_for_blob(&entry.blob_id)
-        .ok_or(FsBridgeError::NotFound)?;
+    let base = match removable::opened(&entry.blob_id) {
+        Some((place, true)) => place.full_path(),
+        Some(_) => return Err(FsBridgeError::NotDir),
+        None if !blob_is_directory_by_id(&entry.blob_id) => return Err(FsBridgeError::NotDir),
+        None => crate::syscall::fs_bridge::cwd::dir_path_for_blob(&entry.blob_id)
+            .ok_or(FsBridgeError::NotFound)?,
+    };
     let mut joined = Vec::new();
     joined
         .try_reserve(base.len() + 1 + path.len())
@@ -418,6 +420,10 @@ pub fn resolve_path_with_symlinks(
 
     while idx < pending.len() {
         let comp = pending.as_slice()[idx].clone();
+        if idx == 1 && removable::is_mount_point(resolved.as_slice()[0].as_bytes(), comp.as_bytes()) {
+            // ExoFS knows nothing of what follows, and there are no links there.
+            return path_buf_to_bytes(&pending);
+        }
         let (blob_id, kind) = match find_in_directory(&directory, &comp)? {
             Some(entry) => entry,
             None => {

@@ -3,15 +3,30 @@
 
 //! # usb_server — Stratum 1 USB driver (DPL 3)
 //!
-//! Drives the first xHCI controller and sends keys and mouse moves to `input_server`, as the
-//! PS/2 driver does. Without a controller, it only answers that it is there.
+//! Drives the first xHCI controller. Keys and mouse moves go to `input_server`, as the PS/2 driver
+//! does. The files of sticks are shown in `/mnt/usb` by the kernel, that asks for them here. Without a
+//! controller, this server only answers that it is there.
+
+extern crate alloc;
+
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use exo_os_drivers::{DeviceHandle, DeviceInfo};
 use exo_syscall_abi as syscall;
 use exo_usb_hid::push_input_event;
-use exo_usb_server::bus::{Bus, News};
+use exo_fat::Volume;
+use exo_usb_server::bus::{Bus, News, StickId, TRANSFER};
 use exo_usb_server::descriptors::Role;
+use exo_usb_server::files::Files;
 use exo_usb_server::hw::{Dma, Hw, PAGE};
+use exo_usb_server::storage::{Pipe, Stick};
+use exo_usb_server::xhci::UsbError;
+use syscall::{FilesReply, FilesRequest, FILES_WINDOW_SIZE};
+
+/// The allocator of the programs of this system.
+use exo_alloc as _;
 
 /// How often the events are read if the interrupt does not come, or there is none.
 const WITH_INTERRUPT_MS: u64 = 250;
@@ -104,6 +119,7 @@ fn tell(news: News) {
         News::Found(Role::Keyboard) => b"usb_server: keyboard\n",
         News::Found(Role::Mouse) => b"usb_server: mouse\n",
         News::Found(Role::Hub) => b"usb_server: hub\n",
+        News::Stick(_) => b"usb_server: stick\n",
         News::Ignored { .. } => b"usb_server: device without a driver\n",
         News::Gone => b"usb_server: device unplugged\n",
         News::Failed(_) => b"usb_server: device does not answer\n",
@@ -123,9 +139,81 @@ fn register() {
     };
 }
 
-/// Waits for an interrupt, at most `limit_ms`. Returns the number that acknowledges it.
-fn wait_for_interrupt(limit_ms: u64) -> Option<u64> {
-    let mut message = [0u8; 64];
+/// The two endpoints of one stick.
+struct Wire {
+    bus: Rc<RefCell<Bus<Controller>>>,
+    stick: StickId,
+}
+
+impl Pipe for Wire {
+    fn send(&mut self, data: &[u8]) -> Result<(), UsbError> {
+        self.bus.borrow_mut().send(self.stick, data, &mut push_input_event)
+    }
+
+    fn receive(&mut self, out: &mut [u8]) -> Result<usize, UsbError> {
+        self.bus.borrow_mut().receive(self.stick, out, &mut push_input_event)
+    }
+
+    fn unblock(&mut self, input: bool) -> Result<(), UsbError> {
+        self.bus.borrow_mut().unblock(self.stick, input)
+    }
+
+    fn reset(&mut self) -> Result<(), UsbError> {
+        self.bus.borrow_mut().reset_stick(self.stick)
+    }
+
+    fn pause_ms(&mut self, ms: u64) {
+        self.bus.borrow().usb.hw.pause_ms(ms);
+    }
+
+    fn most(&self) -> usize {
+        TRANSFER
+    }
+}
+
+/// Paths and contents pass here: the kernel reads and writes it while it waits for an answer, never else.
+#[repr(C, align(4096))]
+struct Window([u8; FILES_WINDOW_SIZE]);
+
+/// Finds the volume of a new stick, and tells the kernel.
+fn add_stick(bus: &Rc<RefCell<Bus<Controller>>>, stick: StickId, files: &mut Files<Stick<Wire>>, window: *const Window) {
+    let last_unit = bus.borrow_mut().last_unit(stick);
+    let Ok(disk) = Stick::open(Wire { bus: Rc::clone(bus), stick }, last_unit) else {
+        return syscall::boot_log(b"usb_server: the stick does not answer\n");
+    };
+    let mut volume = match Volume::mount(disk) {
+        Ok(volume) => volume,
+        Err((exo_fat::Error::Unknown, _)) => return syscall::boot_log(b"usb_server: no FAT nor exFAT volume on the stick\n"),
+        Err(_) => return syscall::boot_log(b"usb_server: the volume of the stick is damaged\n"),
+    };
+    let number = stick.number();
+    // SAFETY: the kernel checks who asks, and that the window is memory of this process.
+    let place = unsafe { syscall::syscall3(syscall::SYS_VOLUME_SET, number, window as u64, FILES_WINDOW_SIZE as u64) };
+    if place < 0 {
+        return syscall::boot_log(if place == syscall::ENOSPC { b"usb_server: no room for another stick\n" } else { b"usb_server: the kernel refuses the stick\n" });
+    }
+    const NAMES: [&[u8]; 4] = [b" in /mnt/usb\n", b" in /mnt/usb2\n", b" in /mnt/usb3\n", b" in /mnt/usb4\n"];
+    let state: &[u8] = match (exo_fat::Disk::is_read_only(volume.disk()), volume.was_dirty()) {
+        (true, _) => b" (read only)",
+        (_, true) => b" (it was pulled out while in use: to be checked)",
+        _ => b"",
+    };
+    syscall::boot_log(&[b"usb_server: ", volume.kind().as_bytes(), state, NAMES[place as usize % 4]].concat());
+    files.add(number, volume);
+}
+
+enum Message {
+    Nothing,
+    /// The number that acknowledges it.
+    Interrupt(u64),
+    Question { request: FilesRequest, cookie: u64, reply_to: u64 },
+}
+
+/// Waits for an interrupt or a question of the kernel, at most `limit_ms`.
+fn wait(limit_ms: u64) -> Message {
+    const HEADER: usize = 24;
+    const QUESTION: usize = HEADER + size_of::<FilesRequest>();
+    let mut message = [0u8; syscall::IPC_ENVELOPE_SIZE];
     // SAFETY: `message` lives through the call.
     let size = unsafe {
         syscall::syscall4(
@@ -136,18 +224,49 @@ fn wait_for_interrupt(limit_ms: u64) -> Option<u64> {
             syscall::IPC_FLAG_TIMEOUT | limit_ms,
         )
     };
-    // An interrupt is a message of 9 bytes: vector, number. Nothing else is expected here.
-    (size == 9).then(|| u64::from_le_bytes(core::array::from_fn(|i| message[1 + i])))
+    let word = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| message[at + i]));
+    match usize::try_from(size) {
+        // An interrupt is a message of 9 bytes: vector, number.
+        Ok(9) => Message::Interrupt(word(1)),
+        Ok(QUESTION) if word(0) == u64::from(syscall::NET_CALL_MAGIC) | (size_of::<FilesRequest>() as u64) << 32 => {
+            // SAFETY: `message` holds as many bytes as the structure has, and any value of them is good.
+            let request = unsafe { message[HEADER..].as_ptr().cast::<FilesRequest>().read_unaligned() };
+            Message::Question { request, cookie: word(8), reply_to: word(16) }
+        }
+        _ => Message::Nothing,
+    }
+}
+
+fn answer(reply: &FilesReply, cookie: u64, reply_to: u64) {
+    const SIZE: usize = size_of::<FilesReply>();
+    let mut message = [0u8; 24 + SIZE];
+    message[..4].copy_from_slice(&syscall::NET_CALL_MAGIC.to_le_bytes());
+    message[4..8].copy_from_slice(&(SIZE as u32).to_le_bytes());
+    message[8..16].copy_from_slice(&cookie.to_le_bytes());
+    message[16..24].copy_from_slice(&reply_to.to_le_bytes());
+    // SAFETY: a structure of integers without padding, read as bytes.
+    message[24..].copy_from_slice(unsafe { core::slice::from_raw_parts((reply as *const FilesReply).cast::<u8>(), SIZE) });
+    // SAFETY: `message` lives through the call. If the program that asked is gone, so is the question.
+    unsafe {
+        syscall::syscall6(syscall::SYS_IPC_SEND, reply_to, message.as_ptr() as u64, message.len() as u64, 0, 0, 0);
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    static mut WINDOW: Window = Window([0; FILES_WINDOW_SIZE]);
+    let window = &raw mut WINDOW;
+    for page in (0..FILES_WINDOW_SIZE).step_by(4096) {
+        // The kernel only uses pages that exist: a first write makes them.
+        // SAFETY: inside of `WINDOW`, that nothing else uses yet.
+        unsafe { window.cast::<u8>().add(page).write_volatile(0) };
+    }
     register();
     syscall::boot_log(b"usb_server: service online\n");
     let Some(mut controller) = find_controller() else {
         syscall::boot_log(b"usb_server: no xHCI controller\n");
         loop {
-            wait_for_interrupt(10_000);
+            wait(10_000);
         }
     };
     let interrupt = match controller.handle.register_irq(syscall::USB_SERVER_ENDPOINT) {
@@ -155,19 +274,52 @@ pub extern "C" fn _start() -> ! {
         Err(_) => None,
     };
     let limit = if interrupt.is_some() { WITH_INTERRUPT_MS } else { WITHOUT_INTERRUPT_MS };
-    let mut bus = match Bus::start(controller) {
-        Ok(bus) => bus,
+    let bus = match Bus::start(controller) {
+        Ok(bus) => Rc::new(RefCell::new(bus)),
         Err(_) => fail(b"usb_server: the controller does not start\n"),
     };
+    let (mut files, mut sticks) = (Files::default(), Vec::new());
     loop {
-        bus.work(&mut push_input_event, &mut tell);
-        if bus.usb.is_dead() {
+        let mut new = Vec::new();
+        bus.borrow_mut().work(&mut push_input_event, &mut |news| {
+            if let News::Stick(stick) = news {
+                new.push(stick);
+            }
+            tell(news);
+        });
+        if bus.borrow().usb.is_dead() {
             fail(b"usb_server: the controller stopped\n");
         }
-        if let (Some(number), Some(interrupt)) = (wait_for_interrupt(limit), interrupt) {
-            // The controller lets go of the line before it is acknowledged.
-            bus.usb.poll();
-            let _ = interrupt.ack(number, true);
+        sticks.retain(|stick: &StickId| {
+            let is_there = bus.borrow().is_plugged(*stick);
+            if !is_there {
+                files.volumes.retain(|mounted| mounted.number != stick.number());
+                // SAFETY: no pointer.
+                unsafe { syscall::syscall3(syscall::SYS_VOLUME_SET, stick.number(), 0, 0) };
+            }
+            is_there
+        });
+        for stick in new {
+            add_stick(&bus, stick, &mut files, window);
+            sticks.push(stick);
+        }
+        let now = bus.borrow().usb.hw.now_ms();
+        files.rest(now);
+        match wait(limit) {
+            Message::Nothing => {}
+            Message::Interrupt(number) => {
+                if let Some(interrupt) = interrupt {
+                    // The controller lets go of the line before it is acknowledged.
+                    bus.borrow_mut().usb.poll();
+                    let _ = interrupt.ack(number, true);
+                }
+            }
+            Message::Question { request, cookie, reply_to } => {
+                // SAFETY: only this thread uses the window, and the kernel does not touch it until the answer.
+                let window = unsafe { &mut (*window).0 };
+                let reply = files.answer(&request, window, now);
+                answer(&reply, cookie, reply_to);
+            }
         }
     }
 }

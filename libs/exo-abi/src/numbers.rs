@@ -378,6 +378,8 @@ pub const SYS_EXO_RESURRECT: u64 = SYS_PHOENIX_FORCE;
 
 /// ExoPhoenix telemetry & ExoLedger verification (`524`).
 pub const SYS_EXOPHOENIX_TEST: u64 = 524;
+/// `volume_set(number, window, size)`: `usb_server` has files to show, or has them no more.
+pub const SYS_VOLUME_SET: u64 = 525;
 
 pub const SYS_EXOFS_FIRST: u64 = SYS_EXOFS_PATH_RESOLVE;
 pub const SYS_EXOFS_LAST: u64 = SYS_EXOFS_READDIR;

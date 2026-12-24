@@ -341,6 +341,13 @@ pub fn sys_phoenix_force(
     0
 }
 
+/// `volume_set(number, window, size)`: see `fs_bridge::removable`.
+pub fn sys_volume_set(number: u64, window: u64, size: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    stat_inc(SYS_VOLUME_SET);
+    let pid = crate::syscall::fast_path::syscall_current_pid();
+    crate::syscall::fs_bridge::removable::volume_set(number, window, size, pid).unwrap_or_else(|error| error.to_errno())
+}
+
 /// `sys_exophoenix_test(subcmd, arg0, arg1, arg2)` (`SYS_EXOPHOENIX_TEST = 524`).
 ///
 /// - `subcmd == 0`: read latest `PhoenixTimingRecord` from SSR v7 `+0xC000` into `(arg0, arg1)`.

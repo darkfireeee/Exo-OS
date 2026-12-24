@@ -72,6 +72,10 @@ fn stop_machine(stop: sigchld_handler::Stop, service_watchdog: &mut ServiceWatch
         sigchld_handler::Stop::PowerOff => b"init_server: the machine stops",
         sigchld_handler::Stop::Restart => b"init_server: the machine restarts",
     });
+    // The files of sticks go through a server: they are saved while it still runs. If one fails, the others
+    // are saved all the same, and the kernel saves its own files below.
+    // SAFETY: no argument.
+    unsafe { syscall::syscall0(syscall::SYS_SYNC) };
     for service in SERVICES.iter().rev() {
         kill_service(service.current_pid(), 15);
     }

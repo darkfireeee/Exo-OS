@@ -139,6 +139,12 @@ pub fn fs_chdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(place) = removable::find(path, true) {
+        if removable::stat(&place)?.st_mode & S_IFMT != S_IFDIR {
+            return Err(FsBridgeError::NotDir);
+        }
+        return set_cwd(pid, place.full_path());
+    }
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
     if kind != PATH_INDEX_KIND_DIR {
@@ -164,6 +170,11 @@ pub fn fs_fchdir(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let entry = OBJECT_TABLE
         .get(resolve_fd(pid, fd)?.handle)
         .map_err(exofs_to_bridge_error)?;
+    match removable::opened(&entry.blob_id) {
+        Some((place, true)) => return set_cwd(pid, place.full_path()),
+        Some(_) => return Err(FsBridgeError::NotDir),
+        None => {}
+    }
     if !blob_is_directory_by_id(&entry.blob_id) {
         return Err(FsBridgeError::NotDir);
     }

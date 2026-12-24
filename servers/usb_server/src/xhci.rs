@@ -74,6 +74,8 @@ pub enum UsbError {
     Failed(u8),
     /// The device answered less than asked, or nonsense.
     BadAnswer,
+    /// It is not there any more.
+    Unplugged,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +111,10 @@ pub struct SlotSetup {
     /// Slot and port of the high-speed hub that translates for a slow device.
     pub translator: Option<(u8, u8)>,
 }
+
+/// Endpoints that move files: they never wait for a report.
+pub const BULK_OUT: u32 = 2;
+pub const BULK_IN: u32 = 6;
 
 /// Rings of one device.
 struct Slot {
@@ -341,10 +347,16 @@ impl<H: Hw> Xhci<H> {
             });
             const RETRIES: u32 = 3 << 1;
             let packet = u32::from(endpoint.max_packet);
+            // Usual size of a transfer, and what an interrupt endpoint needs every time.
+            let load = match endpoint.kind {
+                BULK_OUT | BULK_IN => 3072,
+                _ if endpoint.index == 1 => 8,
+                _ => packet | packet << 16,
+            };
             self.input.write32(at, u32::from(endpoint.interval) << 16);
             self.input.write32(at + 4, RETRIES | endpoint.kind << 3 | packet << 16);
             self.input.write64(at + 8, ring.map_or(0, Ring::position));
-            self.input.write32(at + 16, if endpoint.index == 1 { 8 } else { packet | packet << 16 });
+            self.input.write32(at + 16, load);
         }
         self.input.bus()
     }
@@ -395,6 +407,36 @@ impl<H: Hw> Xhci<H> {
         ]);
         let index = endpoint.index as u32;
         self.hw.write32(self.doorbells + usize::from(slot) * 4, index);
+    }
+
+    /// Starts a transfer of `size` bytes at `address`, on the bus. They do not cross a multiple of 64 KiB.
+    pub fn start_bulk(&mut self, slot: u8, number: usize, address: u64, size: usize) -> Result<(), UsbError> {
+        let device = self.slots[usize::from(slot)].as_mut().ok_or(UsbError::Unplugged)?;
+        let endpoint = device.endpoints[number].as_mut().ok_or(UsbError::Unplugged)?;
+        endpoint.done = None;
+        endpoint.size = size;
+        endpoint.waiting =
+            endpoint.ring.push([address as u32, (address >> 32) as u32, size as u32, TRB_NORMAL | ON_COMPLETION | ON_SHORT]);
+        let index = endpoint.index as u32;
+        self.hw.write32(self.doorbells + usize::from(slot) * 4, index);
+        Ok(())
+    }
+
+    /// How many bytes were moved by the transfer that [`Self::start_bulk`] started, once it is over.
+    pub fn bulk_result(&mut self, slot: u8, number: usize) -> Option<Result<usize, UsbError>> {
+        let Some(endpoint) = self.slots[usize::from(slot)].as_mut().and_then(|slot| slot.endpoints[number].as_mut()) else {
+            return Some(Err(UsbError::Unplugged));
+        };
+        let (code, left) = endpoint.done.take()?;
+        Some(match code {
+            CODE_SUCCESS | CODE_SHORT => Ok(endpoint.size.saturating_sub(left)),
+            code => Err(UsbError::Failed(code)),
+        })
+    }
+
+    /// Gives up a transfer that does not end.
+    pub fn stop_bulk(&mut self, slot: u8, number: usize) {
+        self.restart_endpoint(slot, number, Command::StopEndpoint);
     }
 
     /// The report received by the endpoint `number`, if there is one.
@@ -458,14 +500,18 @@ impl<H: Hw> Xhci<H> {
         }
     }
 
-    /// Makes a listening endpoint usable again after an error.
+    /// Makes an endpoint usable again after an error.
     pub fn revive(&mut self, slot: u8, number: usize) {
+        self.restart_endpoint(slot, number, Command::ResetEndpoint);
+    }
+
+    fn restart_endpoint(&mut self, slot: u8, number: usize, how: Command) {
         let endpoint = |usb: &Self| {
             let endpoint = usb.slots[usize::from(slot)].as_ref()?.endpoints[number].as_ref()?;
             Some((endpoint.index as u32, endpoint.ring.position()))
         };
         if let Some((index, position)) = endpoint(self) {
-            let _ = self.command(Command::ResetEndpoint, slot, 0, index << 16);
+            let _ = self.command(how, slot, 0, index << 16);
             let _ = self.command(Command::SetDequeue, slot, position, index << 16);
         }
     }
@@ -481,6 +527,10 @@ impl<H: Hw> Xhci<H> {
 
     fn port(&self, port: u8) -> usize {
         self.operational + PORTSC + (usize::from(port) - 1) * 16
+    }
+
+    pub fn has_device(&self, port: u8) -> bool {
+        self.hw.read32(self.port(port)) & CONNECTED != 0
     }
 
     /// True if something was plugged in or out of a root port, or if the port gave up: our own

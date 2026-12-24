@@ -101,6 +101,9 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(place) = removable::find(path, flags & open_flags::O_NOFOLLOW == 0) {
+        return removable::open(place, flags, pid);
+    }
     let fd_flags = flags & !O_CLOEXEC;
     if !open_flags::validate(fd_flags) {
         return Err(FsBridgeError::Invalid);
@@ -253,6 +256,9 @@ pub fn fs_stat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeErr
         write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
         return Ok(0);
     }
+    if let Some(place) = removable::find(path, true) {
+        return removable::give_stat(stat_ptr, removable::stat(&place)?);
+    }
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
     let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
@@ -274,6 +280,9 @@ pub fn fs_lstat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeEr
     if let Some(stat) = stat_device(path) {
         write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
         return Ok(0);
+    }
+    if let Some(place) = removable::find(path, false) {
+        return removable::give_stat(stat_ptr, removable::stat(&place)?);
     }
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
@@ -301,6 +310,9 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     if let Some(stat) = device_stat(entry.blob_id) {
         write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
         return Ok(0);
+    }
+    if let Some(stat) = removable::stat_opened(&entry.blob_id) {
+        return removable::give_stat(stat_ptr, stat?);
     }
     let is_dir = blob_is_directory_by_id(&entry.blob_id);
     let kind = if is_dir {
@@ -366,6 +378,9 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(place) = removable::find(path, false) {
+        return removable::create_directory(&place, pid);
+    }
     ensure_root_directory()?;
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
@@ -393,6 +408,9 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
 pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
+    }
+    if let Some(place) = removable::find(path, false) {
+        return removable::remove(&place, true, pid);
     }
     let _ = pid;
     // From here to the end, no other program changes a name.
@@ -424,6 +442,9 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(place) = removable::find(path, false) {
+        return removable::remove(&place, false, pid);
+    }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
@@ -447,6 +468,9 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
 pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
+    }
+    if let Some(result) = removable::rename(old_path, new_path, pid) {
+        return result;
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();

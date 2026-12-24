@@ -66,6 +66,13 @@ impl Dma {
         fence(Ordering::SeqCst);
     }
 
+    pub fn copy_in(&self, offset: usize, data: &[u8]) {
+        assert!(offset + data.len() <= self.size);
+        // SAFETY: inside the area (checked above); `data` is ordinary memory.
+        unsafe { self.memory.add(offset).copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        fence(Ordering::SeqCst);
+    }
+
     pub fn copy_out(&self, offset: usize, out: &mut [u8]) {
         assert!(offset + out.len() <= self.size);
         fence(Ordering::SeqCst);

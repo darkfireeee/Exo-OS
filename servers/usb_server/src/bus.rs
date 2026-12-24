@@ -1,8 +1,8 @@
 //! The devices: how they are found, set up, listened to and forgotten.
 
-use crate::descriptors::{parse_configuration, Listener, Role, MAX_CONFIGURATION};
-use crate::hw::Hw;
-use crate::xhci::{EndpointSetup, SlotSetup, UsbError, Xhci, MAX_SLOTS};
+use crate::descriptors::{parse_configuration, Listener, Role, Storage, MAX_CONFIGURATION};
+use crate::hw::{Dma, Hw, PAGE};
+use crate::xhci::{EndpointSetup, SlotSetup, UsbError, Xhci, BULK_IN, BULK_OUT, MAX_SLOTS};
 use exo_syscall_abi::InputEventWire;
 use exo_usb_hid::{UsbHidKeyboard, UsbHidMouse};
 
@@ -41,18 +41,44 @@ struct Device {
     depth: u8,
     drivers: [Option<Driver>; 4],
     errors: u8,
+    storage: Option<Storage>,
+    /// Never the same twice: another device can get the same slot.
+    number: u64,
+}
+
+/// A stick, for as long as it stays plugged in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StickId {
+    slot: u8,
+    number: u64,
 }
 
 pub struct Bus<H: Hw> {
     pub usb: Xhci<H>,
     devices: [Option<Device>; MAX_SLOTS + 1],
     started: bool,
+    plugged: u64,
+    /// Where the blocks of the sticks pass. Taken when the first one comes.
+    transfer: Option<Dma>,
 }
+
+impl StickId {
+    pub const fn number(self) -> u64 {
+        self.number
+    }
+}
+
+/// Places of the endpoints of a stick in `Xhci::configure`.
+const STICK_INPUT: usize = 0;
+const STICK_OUTPUT: usize = 1;
+/// Largest transfer: a controller cannot cross a multiple of 64 KiB.
+pub const TRANSFER: usize = 64 * 1024;
 
 /// What happened, for the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum News {
     Found(Role),
+    Stick(StickId),
     /// A device without a driver here.
     Ignored { class: u8 },
     Gone,
@@ -61,7 +87,7 @@ pub enum News {
 
 impl<H: Hw> Bus<H> {
     pub fn start(hw: H) -> Result<Self, UsbError> {
-        Ok(Self { usb: Xhci::start(hw)?, devices: [const { None }; MAX_SLOTS + 1], started: false })
+        Ok(Self { usb: Xhci::start(hw)?, devices: [const { None }; MAX_SLOTS + 1], started: false, plugged: 0, transfer: None })
     }
 
     /// Handles everything that happened since the last call.
@@ -83,6 +109,106 @@ impl<H: Hw> Bus<H> {
                 self.read_report(slot, number, input, news);
             }
         }
+    }
+
+    // ── Sticks ───────────────────────────────────────────────────────────────
+
+    fn stick(&self, stick: StickId) -> Result<Storage, UsbError> {
+        let device = self.devices[usize::from(stick.slot)].as_ref().filter(|device| device.number == stick.number);
+        device.and_then(|device| device.storage).ok_or(UsbError::Unplugged)
+    }
+
+    pub fn is_plugged(&self, stick: StickId) -> bool {
+        self.stick(stick).is_ok()
+    }
+
+    /// 64 KiB that start at a multiple of 64 KiB.
+    fn transfer_memory(&mut self) -> Result<Dma, UsbError> {
+        if self.transfer.is_none() {
+            const PAGES: usize = TRANSFER / PAGE;
+            let area = self.usb.hw.dma(2 * PAGES).ok_or(UsbError::NoMemory)?;
+            let skipped = (area.bus().next_multiple_of(TRANSFER as u64) - area.bus()) as usize / PAGE;
+            self.transfer = Some(area.pages(skipped, PAGES));
+        }
+        self.transfer.ok_or(UsbError::NoMemory)
+    }
+
+    /// Moves at most [`TRANSFER`] bytes. The keyboards and the mice are still heard meanwhile.
+    fn bulk(&mut self, stick: StickId, number: usize, size: usize, input: &mut dyn FnMut(InputEventWire)) -> Result<usize, UsbError> {
+        /// A stick that writes can keep its answer for seconds.
+        const LIMIT_MS: u64 = 20_000;
+        const LOOKS_BEFORE_A_PAUSE: u32 = 200;
+        self.stick(stick)?;
+        let memory = self.transfer_memory()?;
+        self.usb.start_bulk(stick.slot, number, memory.bus(), size)?;
+        let (end, mut looks) = (self.usb.hw.now_ms() + LIMIT_MS, 0);
+        loop {
+            self.usb.poll();
+            if let Some(result) = self.usb.bulk_result(stick.slot, number) {
+                return result;
+            }
+            if self.usb.is_dead() {
+                return Err(UsbError::Unplugged);
+            }
+            looks += 1;
+            if looks < LOOKS_BEFORE_A_PAUSE {
+                core::hint::spin_loop();
+                continue;
+            }
+            for slot in 1..=MAX_SLOTS as u8 {
+                if self.devices[usize::from(slot)].as_ref().is_some_and(|device| device.setup.hub_ports == 0 && device.storage.is_none()) {
+                    (0..4).for_each(|number| self.read_report(slot, number, input, &mut |_| ()));
+                }
+            }
+            // Unplugged: its port says so, and no answer will come.
+            let root_port = self.devices[usize::from(stick.slot)].as_ref().map_or(0, |device| device.setup.root_port);
+            if root_port == 0 || !self.usb.has_device(root_port) || self.usb.hw.now_ms() > end {
+                self.usb.stop_bulk(stick.slot, number);
+                return Err(UsbError::Timeout);
+            }
+            self.usb.hw.pause_ms(1);
+        }
+    }
+
+    pub fn send(&mut self, stick: StickId, data: &[u8], input: &mut dyn FnMut(InputEventWire)) -> Result<(), UsbError> {
+        self.transfer_memory()?.copy_in(0, data);
+        let sent = self.bulk(stick, STICK_OUTPUT, data.len(), input)?;
+        if sent == data.len() { Ok(()) } else { Err(UsbError::BadAnswer) }
+    }
+
+    pub fn receive(&mut self, stick: StickId, out: &mut [u8], input: &mut dyn FnMut(InputEventWire)) -> Result<usize, UsbError> {
+        let got = self.bulk(stick, STICK_INPUT, out.len(), input)?.min(out.len());
+        self.transfer_memory()?.copy_out(0, &mut out[..got]);
+        Ok(got)
+    }
+
+    /// Both sides forget that an endpoint has refused.
+    pub fn unblock(&mut self, stick: StickId, is_input: bool) -> Result<(), UsbError> {
+        const ENDPOINT: u8 = 0x02;
+        const HALT: u8 = 0;
+        let storage = self.stick(stick)?;
+        let (number, endpoint) = if is_input { (STICK_INPUT, 0x80 | storage.input.0) } else { (STICK_OUTPUT, storage.output.0) };
+        self.usb.revive(stick.slot, number);
+        self.usb.control(stick.slot, [ENDPOINT, CLEAR_FEATURE, HALT, 0, endpoint, 0, 0, 0], &mut []).map(drop)
+    }
+
+    /// "Reset recovery" of the specification.
+    pub fn reset_stick(&mut self, stick: StickId) -> Result<(), UsbError> {
+        const RESET: u8 = 0xFF;
+        let storage = self.stick(stick)?;
+        let reset = self.usb.control(stick.slot, [0x21, RESET, 0, 0, storage.interface, 0, 0, 0], &mut []);
+        self.unblock(stick, true)?;
+        self.unblock(stick, false)?;
+        reset.map(drop)
+    }
+
+    /// Number of the last unit of a card reader. Many sticks refuse the question: they have one.
+    pub fn last_unit(&mut self, stick: StickId) -> u8 {
+        const LAST_UNIT: u8 = 0xFE;
+        let Ok(storage) = self.stick(stick) else { return 0 };
+        let mut last = [0u8; 1];
+        let answer = self.usb.control(stick.slot, [0xA1, LAST_UNIT, 0, 0, storage.interface, 0, 0, 0], &mut last);
+        if answer == Ok(1) { last[0] } else { 0 }
     }
 
     fn restart_root_port(&mut self, port: u8, input: &mut dyn FnMut(InputEventWire), news: &mut dyn FnMut(News)) {
@@ -186,7 +312,7 @@ impl<H: Hw> Bus<H> {
         let read = self.usb.control(slot, [0x80, GET_DESCRIPTOR, 0, 2, 0, 0, 0, 0], &mut bytes[..total])?;
         let class = device[4];
         let configuration = parse_configuration(&bytes[..read], class).ok_or(UsbError::BadAnswer)?;
-        if configuration.listeners[0].is_none() {
+        if configuration.listeners[0].is_none() && configuration.storage.is_none() {
             news(News::Ignored { class: if class == 0 { bytes[14] } else { class } });
             return Ok(false);
         }
@@ -212,8 +338,27 @@ impl<H: Hw> Bus<H> {
             drivers[count] = Some(self.driver_for(slot, listener));
             count += 1;
         }
+        // A device that is a stick and a keyboard at once is a trap more often than a product: the stick only.
+        let storage = configuration.storage;
+        if let Some(storage) = storage {
+            let bulk = |(endpoint, max_packet): (u8, u16), is_input: bool| EndpointSetup {
+                index: usize::from(endpoint) * 2 + usize::from(is_input),
+                kind: if is_input { BULK_IN } else { BULK_OUT },
+                max_packet,
+                interval: 0,
+            };
+            endpoints[STICK_INPUT] = bulk(storage.input, true);
+            endpoints[STICK_OUTPUT] = bulk(storage.output, false);
+            (drivers, count) = ([const { None }; 4], 2);
+        }
         self.usb.configure(slot, &setup, &endpoints[..count])?;
-        self.devices[usize::from(slot)] = Some(Device { setup, parent, depth, drivers, errors: 0 });
+        self.plugged += 1;
+        let number = self.plugged;
+        self.devices[usize::from(slot)] = Some(Device { setup, parent, depth, drivers, errors: 0, storage, number });
+        if storage.is_some() {
+            news(News::Stick(StickId { slot, number }));
+            return Ok(true);
+        }
         for (number, listener) in configuration.listeners.iter().flatten().enumerate() {
             self.usb.listen(slot, number);
             news(News::Found(listener.role));

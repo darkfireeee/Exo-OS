@@ -7,6 +7,7 @@
 pub mod audio;
 pub mod crypto;
 pub mod display;
+pub mod files;
 pub mod input;
 pub mod ipc;
 pub mod net;
@@ -18,6 +19,7 @@ pub mod tty;
 pub use audio::*;
 pub use crypto::*;
 pub use display::*;
+pub use files::*;
 pub use input::*;
 pub use ipc::*;
 pub use net::*;

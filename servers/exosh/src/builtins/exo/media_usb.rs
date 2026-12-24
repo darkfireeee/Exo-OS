@@ -1,6 +1,6 @@
 //! `exo usb`, `exo beep`/`beep`, and `exo chime`/`chime`.
 #![allow(dead_code, unused_imports)]
-use super::doctor_metrics::{ipc_service_online, path_exists_probe};
+use super::doctor_metrics::ipc_service_online;
 use exo_syscall_abi as syscall;
 use crate::builtins::*;
 use crate::types::*;
@@ -8,17 +8,32 @@ use crate::util::*;
 use crate::terminal::*;
 
 pub(super) fn handle_exo_usb() {
-    write_all(b"=== USB Subsystem Status ===\n");
-    if ipc_service_online(b"usb_server") {
-        write_all(b"usb_server : online (keyboards, mice and hubs; see the log for the devices found)\n");
-    } else {
-        write_all(b"usb_server : offline\n");
+    if !ipc_service_online(b"usb_server") {
+        write_all(b"usb_server does not run: no keyboard, mouse nor stick on USB\n");
+        return;
     }
-    if path_exists_probe(b"/dev/usb0\0") {
-        write_all(b"/dev/usb0  : present\n");
-    } else {
-        write_all(b"/dev/usb0  : not present\n");
+    let mut found = false;
+    for place in [b"/mnt/usb\0".as_slice(), b"/mnt/usb2\0", b"/mnt/usb3\0", b"/mnt/usb4\0"] {
+        // `struct statfs`: size of a block, blocks and free blocks are the numbers 1 to 3.
+        let mut about = [0u64; 15];
+        // SAFETY: `place` ends with a zero, and `about` has the size of the structure.
+        let rc = unsafe { syscall::syscall2(syscall::SYS_STATFS, place.as_ptr() as u64, about.as_mut_ptr() as u64) };
+        if rc == 0 {
+            found = true;
+            let mib = |blocks: u64| blocks.saturating_mul(about[1]) >> 20;
+            write_all(&place[..place.len() - 1]);
+            write_all(b": ");
+            write_u64(mib(about[2]));
+            write_all(b" MiB, ");
+            write_u64(mib(about[3]));
+            write_all(b" MiB free\n");
+        }
     }
+    write_all(if found {
+        b"A stick can be pulled out one second after the last change, or once `sync` has answered.\n".as_slice()
+    } else {
+        b"no stick with a FAT or exFAT volume\n"
+    });
 }
 
 pub fn cmd_beep(rest: &[u8]) {

@@ -4,12 +4,12 @@ use crate::fs::exofs::core::BlobId;
 use crate::process::core::pid::Pid;
 use crate::syscall::errno::EMSGSIZE;
 use crate::syscall::fs_bridge;
+use crate::syscall::server_window::ServerWindow;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use exo_abi::errno::{EAGAIN, EBADF, EFAULT, EINVAL, EPIPE};
 
 use super::data_window::{
-    copy_caller_user_to_net_window, copy_net_window_to_caller_user, ensure_net_data_window,
-    lock_net_data_window,
+    ensure_net_data_window, lock_net_data_window, or_forget,
 };
 use super::ops_connect::{read_sockaddr_in, write_sockaddr_in};
 use super::socket_map::{
@@ -153,7 +153,7 @@ fn net_sendto_resolved(
     let window_opt = ensure_net_data_window();
     let max_chunk = window_opt
         .as_ref()
-        .map(|w| w.len)
+        .map(ServerWindow::size)
         .unwrap_or(NET_INLINE_DATA_MAX);
     if is_dgram && len > max_chunk {
         return Err(EMSGSIZE);
@@ -185,7 +185,7 @@ fn net_sendto_resolved(
                         };
                     }
                 };
-                if let Err(e) = copy_caller_user_to_net_window(win, curr_buf, chunk_len) {
+                if let Err(e) = or_forget(win.write_from_user(0, curr_buf, chunk_len)) {
                     return if total_sent > 0 {
                         Ok(total_sent as i64)
                     } else {
@@ -342,7 +342,7 @@ fn net_recvfrom_resolved(
     let window_opt = ensure_net_data_window();
     let max_chunk = window_opt
         .as_ref()
-        .map(|w| w.len)
+        .map(ServerWindow::size)
         .unwrap_or(NET_INLINE_DATA_MAX);
 
     let mut total_recv: usize = 0;
@@ -399,7 +399,7 @@ fn net_recvfrom_resolved(
                     unsafe { core::ptr::read_unaligned(reply_raw.as_ptr() as *const NetReply) };
                 if r.status > 0 {
                     let n = (r.status as usize).min(chunk_len);
-                    if let Err(e) = copy_net_window_to_caller_user(win, curr_buf, n) {
+                    if let Err(e) = or_forget(win.read_to_user(0, curr_buf, n)) {
                         return if total_recv > 0 {
                             Ok(total_recv as i64)
                         } else {

@@ -293,6 +293,9 @@ pub const PSEUDO_NET_SOCKET_TAG: u8 = 0x5E;
 
 pub const PSEUDO_MEMFD_TAG: u8 = 0xFD;
 
+/// File of a USB stick: see `removable`.
+pub const PSEUDO_REMOVABLE_TAG: u8 = 0xB5;
+
 pub const SOCKET_HEADER_LEN: usize = 32;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -343,6 +346,8 @@ pub fn ipc_to_fs_error(err: IpcError) -> FsBridgeError {
 
 pub fn errno_to_fs_error(errno: i64) -> FsBridgeError {
     match errno {
+        -1 => FsBridgeError::OpNotPermitted,
+        -2 => FsBridgeError::NotFound,
         -4 => FsBridgeError::Interrupted,
         -9 => FsBridgeError::BadFd,
         -11 => FsBridgeError::WouldBlock,
@@ -968,6 +973,9 @@ pub fn fs_link_with_follow(
     let _ = pid;
     // From here to the end, no other program changes a name.
     let _names = crate::fs::exofs::syscall::blob_names::lock_names();
+    if removable::find(old_path, follow_last).or_else(|| removable::find(new_path, false)).is_some() {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
     let old_normalized = resolve_path_with_symlinks(old_path, follow_last, false)?;
     let new_normalized = resolve_path_with_symlinks(new_path, false, true)?;
     if new_normalized == b"/" {

@@ -14,6 +14,9 @@ pub fn fs_symlink(target: &[u8], linkpath: &[u8], pid: u32) -> Result<i64, FsBri
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if removable::find(linkpath, false).is_some() {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
     let _ = pid;
     if !is_valid_symlink_target(target) {
         return Err(FsBridgeError::Invalid);
@@ -60,6 +63,9 @@ pub fn fs_symlinkat(
 pub fn fs_readlink(path: &[u8], buf: u64, bufsize: usize, pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
+    }
+    if let Some(place) = removable::find(path, false) {
+        return Err(removable::stat(&place).err().unwrap_or(FsBridgeError::Invalid));
     }
     let _ = pid;
     if buf == 0 && bufsize != 0 {

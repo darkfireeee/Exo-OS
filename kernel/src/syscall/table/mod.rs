@@ -1,7 +1,6 @@
 //! # syscall/table/mod.rs — O(1) dispatch table and syscall handlers orchestration
 //!
-//! This module indexes and exposes all syscall handlers of Exo-OS,
-//! organized cleanly and segregated by domain of activity:
+//! All syscall handlers of Exo-OS, by domain of activity:
 //! - `common`  : ABI types, call statistics, ENOSYS, and argument validators.
 //! - `fs`      : I/O, file system, descriptors, and VFS.
 //! - `memory`  : Virtual allocations, mmap, brk, mprotect.
@@ -266,6 +265,7 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_DISK_CHECK => sys_disk_check,
         SYS_PHOENIX_FORCE => sys_phoenix_force,
         SYS_EXOPHOENIX_TEST => sys_exophoenix_test,
+        SYS_VOLUME_SET => sys_volume_set,
         // ── GI-03 Drivers (530–549) ──────────────────────────────────────────
         SYS_IRQ_REGISTER => sys_irq_register,
         SYS_IRQ_ACK => sys_irq_ack,

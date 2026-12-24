@@ -25,6 +25,11 @@ pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, 
     }
 
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    match removable::opened(&entry.blob_id) {
+        Some((place, true)) => return removable::list(&place, obj_fd, &entry, dirp, count),
+        Some(_) => return Err(FsBridgeError::NotDir),
+        None => {}
+    }
     if !blob_is_directory_by_id(&entry.blob_id) {
         return Err(FsBridgeError::NotDir);
     }
@@ -32,12 +37,7 @@ pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, 
 
     let index = PathIndex::from_bytes(&data).map_err(exofs_to_bridge_error)?;
     let entries = index.entries();
-    let start_idx = entry.cursor as usize;
-    if start_idx >= entries.len() {
-        return Ok(0);
-    }
-
-    let mut cursor = start_idx;
+    let mut cursor = entry.cursor as usize;
     let mut written = 0usize;
     while cursor < entries.len() {
         let entry_ref = &entries[cursor];
@@ -97,6 +97,17 @@ pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, 
         written = written.saturating_add(reclen);
         cursor += 1;
     }
+    // Then the volumes that are plugged in, if this is the directory where they show.
+    let directory = dir_path_for_blob(&entry.blob_id).unwrap_or_default();
+    for (i, name) in removable::names_in(&directory).enumerate() {
+        if cursor == entries.len() + i {
+            let (to, room) = (dirp.saturating_add(written as u64), count - written);
+            let number = inode_from_blob_id(&blob_id_for_path(name)?);
+            let Some(size) = removable::put_name(to, room, name, PATH_INDEX_KIND_DIR, number, cursor as u64 + 1)? else { break };
+            written += size;
+            cursor += 1;
+        }
+    }
 
     if written == 0 {
         return Ok(0);
@@ -119,6 +130,9 @@ pub fn fs_access(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError>
     }
     if stat_device(path).is_some() {
         return if mode & 1 == 0 { Ok(0) } else { Err(FsBridgeError::PermDenied) };
+    }
+    if let Some(place) = removable::find(path, true) {
+        return removable::access(&place, mode, pid);
     }
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
@@ -163,6 +177,10 @@ pub fn fs_statfs(path: &[u8], statfs_ptr: u64, pid: u32) -> Result<i64, FsBridge
     if statfs_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
+    if let Some(place) = removable::find(path, true) {
+        let space = removable::space(&place)?;
+        return write_user_typed(statfs_ptr, space).map(|()| 0).map_err(|_| FsBridgeError::Fault);
+    }
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
     let _ = path_entry(&normalized_path)?;
     write_user_typed(statfs_ptr, statfs_snapshot()).map_err(|_| FsBridgeError::Fault)?;
@@ -178,9 +196,13 @@ pub fn fs_fstatfs(fd: u32, statfs_ptr: u64, pid: u32) -> Result<i64, FsBridgeErr
     if statfs_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
-    let _ = OBJECT_TABLE
+    let entry = OBJECT_TABLE
         .get(resolve_fd(pid, fd)?.handle)
         .map_err(exofs_to_bridge_error)?;
+    if let Some((place, _)) = removable::opened(&entry.blob_id) {
+        let space = removable::space(&place)?;
+        return write_user_typed(statfs_ptr, space).map(|()| 0).map_err(|_| FsBridgeError::Fault);
+    }
     write_user_typed(statfs_ptr, statfs_snapshot()).map_err(|_| FsBridgeError::Fault)?;
     Ok(0)
 }
@@ -191,6 +213,9 @@ pub fn fs_fstatfs(fd: u32, statfs_ptr: u64, pid: u32) -> Result<i64, FsBridgeErr
 pub fn fs_chmod(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
+    }
+    if let Some(place) = removable::find(path, false) {
+        return removable::keep_rights(&place);
     }
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
@@ -211,6 +236,9 @@ pub fn fs_fchmod(fd: u32, mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let entry = OBJECT_TABLE
         .get(resolve_fd(pid, fd)?.handle)
         .map_err(exofs_to_bridge_error)?;
+    if removable::opened(&entry.blob_id).is_some() {
+        return Ok(0);
+    }
     if !may_change_rights(&entry.blob_id, pid) {
         return Err(FsBridgeError::OpNotPermitted);
     }
@@ -233,6 +261,9 @@ pub fn fs_chown(path: &[u8], uid: u32, gid: u32, pid: u32) -> Result<i64, FsBrid
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(place) = removable::find(path, false) {
+        return removable::keep_rights(&place);
+    }
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     let (blob_id, _) = path_entry(&normalized_path)?;
     // Giving a file away is for `root` only.
@@ -251,6 +282,9 @@ pub fn fs_fchown(fd: u32, uid: u32, gid: u32, pid: u32) -> Result<i64, FsBridgeE
     let entry = OBJECT_TABLE
         .get(resolve_fd(pid, fd)?.handle)
         .map_err(exofs_to_bridge_error)?;
+    if removable::opened(&entry.blob_id).is_some() {
+        return Ok(0);
+    }
     if !caller_has_root_creds(pid) {
         return Err(FsBridgeError::OpNotPermitted);
     }
@@ -331,7 +365,9 @@ pub fn fs_sync(pid: u32) -> Result<i64, FsBridgeError> {
     }
     let _ = pid;
 
-    save_now()
+    let sticks = removable::sync_all();
+    save_now()?;
+    sticks.map(|()| 0)
 }
 
 /// Saves every change made before the call. Success means they are on the disk: a save
@@ -379,11 +415,22 @@ pub fn fs_statx(
         write_user_typed(statx_ptr, linux_statx_from_stat(stat)).map_err(|_| FsBridgeError::Fault)?;
         return Ok(0);
     }
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let give = |stat| write_user_typed(statx_ptr, linux_statx_from_stat(stat)).map(|()| 0).map_err(|_| FsBridgeError::Fault);
+    if !path.is_empty() || dirfd == AT_FDCWD {
+        let path = if path.is_empty() { b".".to_vec() } else { resolve_dirfd_path(dirfd, path, pid)? };
+        if let Some(place) = removable::find(&path, follow) {
+            return give(removable::stat(&place)?);
+        }
+    }
 
     if flags & AT_EMPTY_PATH != 0 && path.is_empty() {
         if dirfd >= 0 {
             let handle = resolve_fd(pid, dirfd as u32)?.handle;
             let entry = OBJECT_TABLE.get(handle).map_err(exofs_to_bridge_error)?;
+            if let Some(stat) = removable::stat_opened(&entry.blob_id) {
+                return give(stat?);
+            }
             let is_dir = blob_is_directory_by_id(&entry.blob_id);
             let kind = if is_dir {
                 PATH_INDEX_KIND_DIR
@@ -419,7 +466,6 @@ pub fn fs_statx(
     }
 
     let resolved_path = resolve_dirfd_path(dirfd, path, pid)?;
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let normalized_path = resolve_path_with_symlinks(&resolved_path, follow, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
     let statx = linux_statx_for_blob_meta(
@@ -458,6 +504,9 @@ pub fn fs_utimensat(
             }
             let handle = resolve_fd(pid, dirfd as u32)?.handle;
             let entry = OBJECT_TABLE.get(handle).map_err(exofs_to_bridge_error)?;
+            if removable::opened(&entry.blob_id).is_some() {
+                return Ok(0);
+            }
             entry.blob_id
         }
         Some(p) => {
@@ -466,6 +515,9 @@ pub fn fs_utimensat(
             }
             let resolved_path = resolve_dirfd_path(dirfd, p, pid)?;
             let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            if let Some(place) = removable::find(&resolved_path, follow) {
+                return removable::keep_rights(&place);
+            }
             let normalized = resolve_path_with_symlinks(&resolved_path, follow, false)?;
             let (bid, _) = path_entry(&normalized)?;
             bid

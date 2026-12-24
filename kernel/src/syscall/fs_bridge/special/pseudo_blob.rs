@@ -15,7 +15,7 @@ use crate::syscall::fs_bridge::{
     removed_blob_closed, take_deferred_unlink, NEXT_PSEUDO_ID,
     PSEUDO_EPOLL_TAG, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG, PSEUDO_MEMFD_TAG,
     PSEUDO_DEVICE_TAG, PSEUDO_PIDFD_TAG, PSEUDO_SIGNALFD_TAG, PSEUDO_TIMERFD_TAG,
-    PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG,
+    PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_REMOVABLE_TAG, PSEUDO_SOCKET_TAG,
 };
 
 /// Typed classification of kernel open file handles (decoupling POSIX pseudo-FDs
@@ -42,6 +42,8 @@ pub enum KernelFdKind {
     Event(u64),
     /// `/dev/null` and the like: the number tells which one.
     Device(u64),
+    /// File or directory of a USB stick.
+    Removable(u64),
 }
 
 impl KernelFdKind {
@@ -62,6 +64,7 @@ impl KernelFdKind {
                 PSEUDO_MEMFD_TAG => return Self::MemFd(seq),
                 PSEUDO_INOTIFY_TAG => return Self::Inotify(seq),
                 PSEUDO_DEVICE_TAG => return Self::Device(seq),
+                PSEUDO_REMOVABLE_TAG => return Self::Removable(seq),
                 PSEUDO_TIMERFD_TAG | PSEUDO_SIGNALFD_TAG | PSEUDO_PIDFD_TAG => return Self::Event(seq),
                 _ => {}
             }
@@ -113,6 +116,7 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
             BLOB_CACHE.invalidate(&blob_id);
         }
         KernelFdKind::Device(_) => {}
+        KernelFdKind::Removable(_) => crate::syscall::fs_bridge::removable::closed(&blob_id),
         KernelFdKind::Epoll(_) => {
             remove_epoll_watches_for_blob(blob_id);
             BLOB_CACHE.invalidate(&blob_id);

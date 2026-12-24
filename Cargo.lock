@@ -620,6 +620,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-fat"
+version = "0.1.0"
+
+[[package]]
 name = "exo-fat-server"
 version = "0.2.0"
 dependencies = [
@@ -1023,6 +1027,8 @@ dependencies = [
 name = "exo-usb-server"
 version = "0.2.0"
 dependencies = [
+ "exo-alloc",
+ "exo-fat",
  "exo-os-drivers",
  "exo-syscall-abi",
  "exo-usb-hid",

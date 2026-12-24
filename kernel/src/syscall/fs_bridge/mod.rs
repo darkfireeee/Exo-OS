@@ -7,6 +7,7 @@
 //! - `special`   : TTY devices, IPC pseudo-files (pipe, socketpair, eventfd, splice)
 //! - `file_ops`  : Direct blob access primitives and I/O operations (read, write, lseek...)
 //! - `path_ops`  : Tree path resolution, indexing, symlinks and metadata
+//! - `removable` : Files of USB sticks, through `usb_server`
 //! - `poll`      : Synchronous and asynchronous I/O multiplexing (poll, select, epoll, inotify)
 //! - `tests`     : Unit and integration test suite
 
@@ -20,6 +21,7 @@ pub mod file_ops;
 pub mod path_ops;
 pub mod journal_file;
 pub mod poll;
+pub mod removable;
 pub mod rights;
 
 #[cfg(test)]

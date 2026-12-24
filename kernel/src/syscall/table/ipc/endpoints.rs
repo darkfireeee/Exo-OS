@@ -450,6 +450,9 @@ pub fn sys_exo_ipc_create(
         if name == b"network_server" && newly_owned {
             crate::syscall::net_bridge::server_started();
         }
+        if name == b"usb_server" && newly_owned {
+            crate::syscall::fs_bridge::removable::server_started();
+        }
         if name == b"fb_server" {
             crate::arch::x86_64::framebuffer_early::deactivate_for_userspace();
         }
