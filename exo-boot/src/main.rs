@@ -94,6 +94,14 @@ fn efi_main(
         None => boot_println!("GPT: pas de partition ExoFS reconnue (boot via ESP/FAT)"),
     }
 
+    // Step 3c: The kernel cannot read a USB stick: its root volume goes to memory.
+    let root_in_memory = discovered_layout.filter(|layout| layout.is_usb).and_then(|layout| {
+        boot_println!("Demarrage depuis une cle USB: chargement de la racine en memoire...");
+        disk::gpt::load_root(boot_services, image_handle, &layout)
+            .inspect_err(|why| boot_println!("AVERTISSEMENT: {}", why))
+            .ok()
+    });
+
     // Step 5: Load kernel + verify signature (RULE BOOT-02)
     let kernel_data = uefi::protocols::file::load_file(
         boot_services, image_handle, cfg.kernel_path.as_str(),
@@ -236,11 +244,18 @@ fn efi_main(
         if let Some(root_lba) = layout.root_lba {
             boot_info_ref.exofs_root_lba = root_lba;
             boot_info_ref.exofs_root_sectors = layout.root_sectors;
+            boot_info_ref.boot_from_usb = layout.is_usb.into();
         }
         if let Some(data_lba) = layout.data_lba {
             boot_info_ref.exofs_data_lba = data_lba;
             boot_info_ref.exofs_data_sectors = layout.data_sectors;
         }
+    }
+    let (root_phys, root_size) = root_in_memory.unwrap_or((0, 0));
+    if root_size != 0 {
+        boot_info_ref.exofs_root_phys = root_phys;
+        // In memory, sectors have 512 bytes, whatever those of the stick are.
+        boot_info_ref.exofs_root_sectors = root_size / 512;
     }
     boot_println!("Demarrage du noyau...");
 
@@ -252,13 +267,14 @@ fn efi_main(
     // Step 11: The final memory map. Loader memory is free for the kernel, except what it uses.
     let mut mem_map = memory::map::convert_uefi_memory_map(&uefi_map)
         .expect("Carte mémoire UEFI trop longue");
-    for (base, size) in [
-        (page_tables.pool_phys, page_tables.pool_size),
-        (boot_info_phys, boot_info_size),
+    for (base, size, kind) in [
+        (page_tables.pool_phys, page_tables.pool_size as u64, memory::MemoryKind::PageTables),
+        (boot_info_phys, boot_info_size as u64, memory::MemoryKind::PageTables),
+        (root_phys, root_size, memory::MemoryKind::Reserved),
     ] {
-        mem_map
-            .reserve(base, size as u64, memory::MemoryKind::PageTables)
-            .expect("Carte mémoire trop longue");
+        if size != 0 {
+            mem_map.reserve(base, size, kind).expect("Carte mémoire trop longue");
+        }
     }
     boot_info_ref.set_memory_regions(mem_map.regions_slice());
 

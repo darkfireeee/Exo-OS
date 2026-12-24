@@ -744,6 +744,20 @@ pub unsafe fn exoboot_system_key(boot_info_phys: u64) -> ([u8; 32], u64) {
     (boot_info.system_key, boot_info.security_version)
 }
 
+/// Root volume that exo-boot has put in memory, because the machine started from a USB stick: first
+/// and last address. Already excluded from the usable memory.
+///
+/// # Safety
+/// As for [`exoboot_system_key`].
+pub unsafe fn exoboot_root_in_memory(boot_info_phys: u64) -> Option<(u64, u64)> {
+    const SECTOR: u64 = 512;
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
+    let size = boot_info.exofs_root_sectors.checked_mul(SECTOR).filter(|&size| size != 0)?;
+    let end = boot_info.exofs_root_phys.checked_add(size)?;
+    (boot_info.boot_from_usb == 1 && boot_info.exofs_root_phys != 0).then_some((boot_info.exofs_root_phys, end))
+}
+
 /// Converts exo-boot `MemoryKind` (repr u32) to kernel `MemoryRegionType`.
 #[inline]
 fn exo_kind_to_region_type(kind: u32) -> MemoryRegionType {

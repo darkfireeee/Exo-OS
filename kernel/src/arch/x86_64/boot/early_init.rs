@@ -311,6 +311,10 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         // SAFETY: same BootInfo, already checked by `init_memory_subsystem_exoboot`.
         let (key, version) = unsafe { super::memory_map::exoboot_system_key(mb2_info) };
         crate::security::integrity_check::system_files::record_boot_key(key, version);
+        // SAFETY: same BootInfo.
+        if let Some((start, end)) = unsafe { super::memory_map::exoboot_root_in_memory(mb2_info) } {
+            super::multiboot2::set_multiboot2_module(start, end);
+        }
 
         // exo-boot layout synchronized with docs/exo-boot/BOOTINFO.md:
         // 6160..6199 = FramebufferInfo repr(C).

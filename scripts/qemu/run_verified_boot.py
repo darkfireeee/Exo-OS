@@ -20,6 +20,8 @@ Cases:
   root-init       one byte of `init` changed: it does not start
   root-swapped    two signed programs exchanged: `init` does not start
   root-server     one byte of a server changed: it does not run, the rest of the system does
+  root-settings   a network policy changed, certificates added: not read, the system starts
+  usb-stick       all of it on a USB stick: runs from memory, checked as usual
 
 Usage (after `make iso-release`; needs qemu-system-x86, ovmf, mtools; sbsigntool for `sb-*`):
 
@@ -49,6 +51,8 @@ SHELL = "Exo-OS userspace console ready"
 DEV = "secure_boot_required=false"
 REFUSED = "DEMARRAGE REFUSE : PROGRAMMES DU SYSTEME"
 INIT = "init: start"
+# Read at each start by `net_policy_server`.
+SETTINGS = ("etc/exonet/pacts.signed", "etc/exo-tls/roots.signed")
 
 
 @dataclass(frozen=True)
@@ -63,6 +67,8 @@ class Case:
     before: str = ""
     # What must not appear.
     never: tuple[str, ...] = ()
+    # How the disk is plugged in, if not as `--bus` says.
+    bus: str = ""
 
     @property
     def boots(self) -> bool:
@@ -71,7 +77,8 @@ class Case:
 
 
 CASES = {
-    "signed": Case("signed", (SHELL, "programmes du systeme : verifies", "noyau verifie par exo-boot, mais Secure Boot UEFI inactif")),
+    "signed": Case("signed", (SHELL, "programmes du systeme : verifies", "noyau verifie par exo-boot, mais Secure Boot UEFI inactif"),
+                   never=("settings: not the signed content",)),
     "tampered": Case("tampered", ("image kernel ALTEREE",)),
     "other-key": Case("other-key", ("image kernel ALTEREE",)),
     "unsigned": Case("unsigned", ("kernel NON signe alors qu'une signature est requise",)),
@@ -86,6 +93,8 @@ CASES = {
     "root-init": Case("signed", ("INIT ELF REFUSE",), root="init", never=(INIT,)),
     "root-swapped": Case("signed", ("INIT ELF REFUSE",), root="swapped", never=(INIT,)),
     "root-server": Case("signed", (SHELL, "exec failed audio_server rc=-13"), root="server", never=("audio_server: service",)),
+    "root-settings": Case("signed", (SHELL, *(f"settings: not the signed content, refused: /{path}" for path in SETTINGS)), root="settings"),
+    "usb-stick": Case("signed", (SHELL, "programmes du systeme : verifies", "root disk: memory"), bus="usb"),
 }
 
 
@@ -129,6 +138,10 @@ def prepare(work: Path, kernel: Path, rootfs: Path) -> None:
         root = work / f"root-{name}"
         shutil.copytree(rootfs, root)
         (root / "etc/exo/system.signed").unlink(missing_ok=True)
+        policy, roots = (root / path for path in SETTINGS)
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("a policy")
+        roots.unlink(missing_ok=True)
         if name != "unsigned":
             seed, version = other if name == "other-key" else key, 0 if name == "old" else 1
             run(signer, "seal-root", root, "--seed", seed, "--security-version", version, stdout=subprocess.DEVNULL)
@@ -139,6 +152,10 @@ def prepare(work: Path, kernel: Path, rootfs: Path) -> None:
             content = bytearray(victim.read_bytes())
             content[len(content) // 2] ^= 1
             victim.write_bytes(content)
+        if name == "settings":
+            policy.write_text("another policy")
+            roots.parent.mkdir(parents=True, exist_ok=True)
+            roots.write_text("certificates")
         if name == "swapped":
             a, b = init.read_bytes(), tty.read_bytes()
             init.write_bytes(b), tty.write_bytes(a)
@@ -177,7 +194,7 @@ def boot(name: str, work: Path, smp: int, timeout: float, out: Path | None, bus:
         if out:
             out.mkdir(parents=True, exist_ok=True)
             (out / f"{name}-before.txt").write_text(first, "utf-8")
-    seen = machine(box, box / "disk.img", box / "console", code, smp, bus, timeout, case.expect, 0 if SHELL in case.expect else 10)
+    seen = machine(box, box / "disk.img", box / "console", code, smp, case.bus or bus, timeout, case.expect, 0 if SHELL in case.expect else 10)
     missing = [want for want in case.expect if want not in seen] + [f"NOT {bad}" for bad in case.never if bad in seen]
     started = "stage ok" in seen
     ok = not missing and started == case.boots
@@ -207,6 +224,7 @@ def machine(box: Path, disk: Path, console: Path, code: str | None, smp: int, bu
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M{'.' + code if code else ''}.fd",
         "-drive", f"if=pflash,format=raw,unit=1,file={box}/vars.fd",
         "-drive", f"if=none,id=disk0,format=raw,file={disk}",
+        *(["-device", "qemu-xhci,id=usb"] if bus == "usb" else []),
         "-device", BUSES[bus].replace("exofs0", "disk0"),
         "-serial", f"file:{serial}", "-debugcon", f"file:{e9}", "-monitor", "none",
     ]
