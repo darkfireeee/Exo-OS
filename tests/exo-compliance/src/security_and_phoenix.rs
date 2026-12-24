@@ -59,6 +59,8 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-29", crate::timers::run),
         ("VAR-30", crate::cores::run),
         ("VAR-31", crate::cores::faults_under_interrupts),
+        ("VAR-32", || run_isolated_tier("VAR-32")),
+        ("VAR-33", crate::threads::run),
     ];
 
     let mut pass = 0usize;
@@ -123,6 +125,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-29" => crate::timers::run(),
                 "VAR-30" => crate::cores::run(),
                 "VAR-31" => crate::cores::faults_under_interrupts(),
+                "VAR-32" => crate::devices::run(),
+                "VAR-33" => crate::threads::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
@@ -196,6 +200,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
             // EAGAIN or ENOMEM.
             std::process::exit(if matches!(refused, -11 | -12) { 0 } else { 46 });
         }
+        Some("sec-threads") => crate::threads::helper(args.get(1).map_or("", |how| how)),
         Some("sec-var23-sly-hog") => {
             // Leaves 8 MiB above what the kernel keeps for itself (1/64 of the memory), then
             // waits for someone else to ask for the last page.

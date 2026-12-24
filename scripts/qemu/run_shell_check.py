@@ -64,6 +64,9 @@ for i in 1 2 3; do echo line $i; done | grep 2
 if echo hidden | grep -q hidden; then echo found; fi
 echo to the file 2>&1 > /tmp/p; cat /tmp/p
 { echo x; echo y; } | while read v; do echo "<$v>"; done
+for i in 1 2 3; do cat /tmp/p; echo $i; done | cat
+{ cat /tmp/p; cat /tmp/p; echo after; } | cat
+echo z | { cat; cat /tmp/p; echo end; }
 echo "a b  c d" | while read first rest; do echo "$first|$rest"; done
 cat /tmp/none 2> /dev/null || echo missing
 rm /tmp/p
@@ -123,6 +126,11 @@ def main() -> int:
                 check("unknown command", "not found" in out, out)
                 out = vm.run("echo a > /tmp/b ; nosuchcommand || echo $? > /tmp/b ; cat /tmp/b")
                 check("status 127", "127" in out, out)
+                vm.run("while true; do sleep 1; echo turn >> /tmp/turns; done &")
+                time.sleep(4)
+                out = vm.run("wc /tmp/turns")
+                check("a loop in the background goes on", (found := re.search(r"(\d+) \d+ \d+", out)) and int(found[1]) >= 2, out)
+                check("and it can be stopped", "while" not in vm.run("kill %1; sleep 1; jobs"), vm.log()[-300:].decode("utf-8", "replace"))
                 out = vm.run("sleep 3 &")
                 check("a background task", re.search(r"\[1\] \d+", out) is not None, out)
                 check("the shell goes on meanwhile", "sleep 3" in (out := vm.run("jobs")), out)

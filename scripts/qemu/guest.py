@@ -20,7 +20,8 @@ KEYS = {
     "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"], "=": ["equal"],
     "_": ["shift", "minus"], ">": ["shift", "dot"], "<": ["shift", "comma"], ";": ["semicolon"], "'": ["apostrophe"],
     "&": ["shift", "7"], "|": ["shift", "backslash"], "$": ["shift", "4"], "?": ["shift", "slash"], "*": ["shift", "8"],
-    "(": ["shift", "9"], ")": ["shift", "0"],
+    "(": ["shift", "9"], ")": ["shift", "0"], "{": ["shift", "bracket_left"], "}": ["shift", "bracket_right"],
+    "[": ["bracket_left"], "]": ["bracket_right"], "%": ["shift", "5"],
     **{c.upper(): ["shift", c] for c in "abcdefghijklmnopqrstuvwxyz"},
 }
 BLOCK = "disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16"
@@ -36,6 +37,8 @@ BUSES = {
     "nvme": "nvme,drive=exofs0,serial=exo,addr=0x10",
     "sata": "ide-hd,drive=exofs0,bus=ide.0",
     "ide": "ide-hd,drive=exofs0,bus=ide.0,unit=0",
+    # A stick: the kernel has no driver for it. The controller is `qemu-xhci,id=usb`.
+    "usb": "usb-storage,drive=exofs0,bus=usb.0,removable=on",
 }
 
 
@@ -129,9 +132,17 @@ class Machine:
         for _ in range(5):
             start = len(self.log())
             self.type(text)
-            time.sleep(0.25)
-            if re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]).endswith(text.replace(" ", "").encode()):
+            wanted = text.replace(" ", "").encode()
+            # At once when the machine has nothing else to do, later under load.
+            for wait in (0.25, 0.25, 0.5, 1, 2, 4):
+                time.sleep(wait)
+                if echoed := re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]).endswith(wanted):
+                    break
+            if echoed:
                 break
+            # On a busy host, the guest may miss that a key went up.
+            self._qmp("send-key", {"keys": [{"type": "qcode", "data": "shift"}], "hold-time": 30})
+            time.sleep(0.3)
             self.type("\n")
             time.sleep(0.6)
         else:

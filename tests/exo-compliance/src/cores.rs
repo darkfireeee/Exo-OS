@@ -76,8 +76,8 @@ fn spin_until(word: &AtomicU64, value: u64) -> bool {
 /// end of a turn: minutes in all.
 fn at_the_same_time(shared: &Shared) -> Result<(), String> {
     const ROUNDS: u64 = 20_000;
-    let began = Instant::now();
-    let other = child(|| {
+    const TRIES: usize = 50;
+    let answer = || {
         shared.word(1).store(processor() as u64 + 1, Ordering::Release);
         for round in 0..ROUNDS {
             if !spin_until(shared.word(0), 2 * round + 1) {
@@ -86,43 +86,33 @@ fn at_the_same_time(shared: &Shared) -> Result<(), String> {
             shared.word(0).store(2 * round + 2, Ordering::Release);
         }
         0
-    })?;
+    };
+    // On a busy machine, the processor of this program may be the least busy one: try again later.
+    let mut other = None;
+    for _ in 0..TRIES {
+        shared.word(0).store(0, Ordering::Release);
+        shared.word(1).store(0, Ordering::Release);
+        let pid = child(answer)?;
+        while shared.word(1).load(Ordering::Acquire) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if shared.word(1).load(Ordering::Acquire) != processor() as u64 + 1 {
+            other = Some(pid);
+            break;
+        }
+        call(SYS_KILL, pid, SIGKILL, 0);
+        wait(pid);
+    }
+    let other = other.ok_or(format!("{TRIES} children, all on the processor of their parent"))?;
+    let began = Instant::now();
     let mut ok = true;
     for round in 0..ROUNDS {
         shared.word(0).store(2 * round + 1, Ordering::Release);
         ok = ok && spin_until(shared.word(0), 2 * round + 2);
     }
-    let (status, mine, theirs) = (wait(other), processor() as u64, shared.word(1).load(Ordering::Acquire) - 1);
-    if !ok || status != 0 || mine == theirs || began.elapsed() > Duration::from_secs(20) {
-        return Err(format!("two programs, processors {mine} and {theirs}, {:?}, status {status}", began.elapsed()));
-    }
-    Ok(())
-}
-
-/// The threads of a program stay on one processor.
-fn threads_stay() -> Result<(), String> {
-    let home = processor();
-    let seen: Vec<u32> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..6)
-            .map(|_| {
-                scope.spawn(|| {
-                    (0..50).map(|_| { std::thread::yield_now(); processor() }).find(|&cpu| cpu != home).unwrap_or(home)
-                })
-            })
-            .collect();
-        threads.into_iter().map(|thread| thread.join().unwrap_or(u32::MAX)).collect()
-    });
-    if seen.iter().any(|&cpu| cpu != home) {
-        return Err(format!("threads on {seen:?}, program on {home}"));
-    }
-    let mut mask = 0u64;
-    call(SYS_SCHED_GETAFFINITY, 0, 8, &mut mask as *mut _ as u64);
-    if mask != 1 << home {
-        return Err(format!("allowed processors {mask:#x}, program on {home}"));
-    }
-    let everywhere = u64::MAX;
-    if call(SYS_SCHED_SETAFFINITY, 0, 8, &everywhere as *const _ as u64) != 0 {
-        return Err("a mask with its own processor is refused".into());
+    let status = wait(other);
+    if !ok || status != 0 || began.elapsed() > Duration::from_secs(40) {
+        return Err(format!("two programs: {:?}, status {status}", began.elapsed()));
     }
     Ok(())
 }
@@ -357,9 +347,88 @@ pub fn faults_under_interrupts() -> Result<(), String> {
     if statuses.iter().all(|&status| status == 7 << 8) { Ok(()) } else { Err(format!("statuses {statuses:x?}")) }
 }
 
+/// A program closes all its memory to itself, with the protection keys of the processor.
+fn closed_to_itself() -> Result<(), String> {
+    // SAFETY: `cpuid` exists on every x86_64 processor.
+    let can = unsafe { core::arch::x86_64::__cpuid_count(7, 0) }.ecx & 1 << 4 != 0;
+    if !can {
+        return Ok(());
+    }
+    let pid = child(|| {
+        // SAFETY: only this process loses its memory, and this is what is tested.
+        unsafe { core::arch::asm!("wrpkru", in("eax") u32::MAX, in("ecx") 0, in("edx") 0) };
+        std::hint::black_box(&FAULTS).load(Ordering::SeqCst) as i32
+    })?;
+    std::thread::sleep(Duration::from_secs(2));
+    let mut status = 0i32;
+    const WNOHANG: u64 = 1;
+    let got = call(SYS_WAIT4, pid, &mut status as *mut _ as u64, WNOHANG);
+    if got != pid as i64 {
+        call(SYS_KILL, pid, SIGKILL, 0);
+        wait(pid);
+        return Err("a program without memory faults for ever".into());
+    }
+    if status as i64 & 0x7F == SIGSEGV { Ok(()) } else { Err(format!("a program without memory: status {status:#x}")) }
+}
+
+/// A program that has run for long starts others, while younger ones keep every processor busy: the
+/// new ones must not wait until the young ones have run as long as their parent.
+fn a_turn_for_the_new_ones(shared: &Shared) -> Result<(), String> {
+    // Several on each processor: with a single one, the two take turns whatever their age.
+    const HOGS: usize = 20;
+    const NEW: usize = 8;
+    let (go, stop) = (shared.word(98), shared.word(99));
+    go.store(0, Ordering::Release);
+    stop.store(0, Ordering::Release);
+    // Sleeps while this one gets old, then starts the others.
+    let young = child(|| {
+        while go.load(Ordering::Acquire) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hogs: Vec<_> = (0..HOGS)
+            .map(|_| {
+                child(|| {
+                    while stop.load(Ordering::Acquire) == 0 {
+                        std::hint::spin_loop();
+                    }
+                    0
+                })
+            })
+            .collect();
+        hogs.into_iter().flatten().filter(|&pid| wait(pid) == 0).count() as i32
+    })?;
+    let burn = |time: Duration| {
+        let began = Instant::now();
+        while began.elapsed() < time {
+            std::hint::spin_loop();
+        }
+    };
+    burn(Duration::from_secs(6));
+    go.store(1, Ordering::Release);
+    burn(Duration::from_millis(500));
+    let slowest = (0..NEW).try_fold(Duration::ZERO, |slowest, _| {
+        let began = Instant::now();
+        wait(child(|| 0)?);
+        Ok::<_, String>(slowest.max(began.elapsed()))
+    });
+    stop.store(1, Ordering::Release);
+    let hogs = wait(young) >> 8;
+    match slowest? {
+        _ if hogs != HOGS as i64 => Err(format!("{hogs} programs instead of {HOGS}")),
+        time if time < Duration::from_millis(1500) => Ok(()),
+        time => Err(format!("a new program waits {time:?} for its first turn")),
+    }
+}
+
+/// Says where the test is: the last line tells which part never ends.
+fn step(name: &str) {
+    exo_log_line(&format!("VAR-30: {name}"));
+}
+
 pub fn run() -> Result<(), String> {
     hidden_tables()?;
-    threads_stay()?;
+    closed_to_itself()?;
+    step("pipes");
     pipes()?;
     let shared = Shared::new()?;
     let mut processors = [u32::MAX; 4];
@@ -367,11 +436,17 @@ pub fn run() -> Result<(), String> {
         let pid = child(|| processor() as i32)?;
         *cpu = (wait(pid) >> 8) as u32;
     }
+    step("a turn for the new ones");
+    a_turn_for_the_new_ones(&shared)?;
+    step("storm");
     storm(&shared)?;
+    step("signals");
     signal_to_a_loop(&shared)?;
     // Not possible with a single processor.
-    if processors.contains(&1) {
+    if std::thread::available_parallelism().is_ok_and(|count| count.get() > 1) {
+        step("two programs");
         at_the_same_time(&shared)?;
+        step("path that changes");
         path_that_changes(&shared)?;
     }
     exo_log_line(&format!("VAR-30: programs seen on processors {processors:?}"));

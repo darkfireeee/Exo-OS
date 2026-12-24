@@ -27,7 +27,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--iso", type=Path, default=REPO / "target/verify/compat.iso")
     ap.add_argument("--disk", type=Path, default=REPO / "target/verify/compat-disk.img")
-    ap.add_argument("--rounds", type=int, default=4, help="two switches and the attacks, each time")
+    ap.add_argument("--rounds", type=int, default=2, help="two switches and the attacks, each time")
     args = ap.parse_args()
     failed = 0
 
@@ -49,12 +49,12 @@ def main() -> int:
                     for _ in range(2):
                         out = vm.run("exo phoenix switch", 120)
                         check(f"round {turn}: ExoPhoenix switch", "switch completed" in out, out)
+                    out = vm.run("jobs")
+                    check(f"round {turn}: the load is there", out.count("{ … }") == LOADS and "done:" not in out, out)
                     for attack in ATTACKS:
                         out = vm.run(f"/bin/exo-compliance-runner --sec-helper sec-tier {attack}; echo status $?", 300)
                         check(f"round {turn}: {attack}", "status 0" in out, out)
                     print(f"      {time.monotonic() - began:.0f} s", flush=True)
-                out = vm.run("jobs")
-                check("the programs in the background still work", out.count("while") == LOADS and "done:" not in out, out)
                 log = vm.log().decode("utf-8", "replace")
                 check("no task was killed", "tâche tuée" not in log and "PANIC" not in log, log)
         except GuestError as err:

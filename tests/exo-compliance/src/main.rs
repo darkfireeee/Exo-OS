@@ -1,7 +1,9 @@
 mod cores;
+mod devices;
 mod phoenix_qualification;
 mod raw;
 mod security_and_phoenix;
+mod threads;
 mod timers;
 
 use raw::*;
