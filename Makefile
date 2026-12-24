@@ -295,7 +295,7 @@ build-rootfs-binaries:
 		$(CARGO) build --locked -p exo-loader --features dynamic_linking --target $(LOADER_TARGET_JSON) $(CARGO_USERSPACE_FLAGS); \
 	fi
 	@rm -rf "$(ROOTFS_STAGING_DIR)" 2>/dev/null || (sleep 1 && rm -rf "$(ROOTFS_STAGING_DIR)") || true
-	@mkdir -p "$(ROOTFS_STAGING_DIR)/sbin" "$(ROOTFS_STAGING_DIR)/bin" "$(ROOTFS_STAGING_DIR)/lib" "$(ROOTFS_STAGING_DIR)/mnt/usb" "$(ROOTFS_STAGING_DIR)/tmp" "$(ROOTFS_STAGING_DIR)/apps" "$(ROOTFS_STAGING_DIR)/run" "$(ROOTFS_STAGING_DIR)/etc/exo-desktop" "$(ROOTFS_STAGING_DIR)/etc/exoshield" "$(ROOTFS_STAGING_DIR)/usr/share/themes/exo-strata" "$(ROOTFS_STAGING_DIR)/usr/share/icons/exo-strata" "$(ROOTFS_STAGING_DIR)/home/user/Desktop" "$(ROOTFS_STAGING_DIR)/home/user/Documents" "$(ROOTFS_STAGING_DIR)/home/user/Notes" "$(ROOTFS_STAGING_DIR)/home/user/Downloads" "$(ROOTFS_STAGING_DIR)/home/user/Pictures" "$(ROOTFS_STAGING_DIR)/home/user/Projects"
+	@mkdir -p "$(ROOTFS_STAGING_DIR)/sbin" "$(ROOTFS_STAGING_DIR)/bin" "$(ROOTFS_STAGING_DIR)/lib" "$(ROOTFS_STAGING_DIR)/mnt" "$(ROOTFS_STAGING_DIR)/tmp" "$(ROOTFS_STAGING_DIR)/apps" "$(ROOTFS_STAGING_DIR)/run" "$(ROOTFS_STAGING_DIR)/etc/exo-desktop" "$(ROOTFS_STAGING_DIR)/etc/exoshield" "$(ROOTFS_STAGING_DIR)/usr/share/themes/exo-strata" "$(ROOTFS_STAGING_DIR)/usr/share/icons/exo-strata" "$(ROOTFS_STAGING_DIR)/home/user/Desktop" "$(ROOTFS_STAGING_DIR)/home/user/Documents" "$(ROOTFS_STAGING_DIR)/home/user/Notes" "$(ROOTFS_STAGING_DIR)/home/user/Downloads" "$(ROOTFS_STAGING_DIR)/home/user/Pictures" "$(ROOTFS_STAGING_DIR)/home/user/Projects"
 	@# TLS plan phase 3: signed trust-anchor store (EXOROOT1 + EXOSIG01 Ed25519 footer).
 	@if [ -n "$(EXO_TLS_ROOTS)" ]; then \
 		if [ -f "$(EXO_TLS_ROOTS_SEED)" ]; then \
@@ -727,9 +727,19 @@ info:
 	@echo "$(BLUE)GRUB : $(shell grub-mkrescue --version 2>/dev/null || echo not installed)$(NC)"
 	@echo "$(BLUE)QEMU : $(shell qemu-system-x86_64 --version 2>/dev/null | head -1 || echo not installed)$(NC)"
 
+# The builds never use the network. After a fresh clone, this downloads what each `Cargo.lock` names, and
+# what the standard library needs: it is built from its sources.
+.PHONY: fetch
+fetch:
+	@for manifest in $(patsubst %.lock,%.toml,$(shell git ls-files '*Cargo.lock')) \
+		$(shell rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml; do \
+		$(CARGO) fetch --locked --manifest-path $$manifest || exit 1; \
+	done
+
 help:
 	@echo "$(CYAN)Exo-OS — Makefile Targets$(NC)"
 	@echo ""
+	@echo "$(GREEN)  make fetch$(NC)         Download the dependencies (once, after a fresh clone)"
 	@echo "$(GREEN)  make build$(NC)         Build the kernel (debug)"
 	@echo "$(GREEN)  make release$(NC)       Build the kernel (optimized release)"
 	@echo "$(GREEN)  make iso$(NC)           Build exo-os.iso (debug)"

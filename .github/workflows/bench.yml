@@ -34,6 +34,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends grub-pc-bin grub-common xorriso mtools llvm
+      - run: make fetch
       - run: python3 scripts/verify_base.py --only images
       # `tar` keeps the rights and the holes of the images, that the artifacts would lose.
       - run: tar --sparse --zstd -cf images.tar.zst target/verify target/rootfs-pure-staging
@@ -82,7 +83,7 @@ jobs:
       matrix:
         include:
           - { name: attacks, checks: "compliance,pure-hygiene,security-audit" }
-          - { name: load, checks: "load,stop-and-journal,usb-devices" }
+          - { name: load, checks: "load,stop-and-journal,usb-devices,usb-sticks" }
           - { name: boot, checks: "verified-boot,verified-boot-nvme,signed-iso" }
           - { name: storage, checks: "storage,storage-nvme,storage-sata,storage-ide" }
           - { name: network, checks: "network,time,shell" }
@@ -99,7 +100,8 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 ovmf sbsigntool grub-pc-bin grub-common xorriso mtools llvm openssl chrony faketime
+            qemu-system-x86 ovmf sbsigntool grub-pc-bin grub-common xorriso mtools llvm openssl chrony faketime \
+            dosfstools exfatprogs
       - uses: actions/download-artifact@v4
         with:
           name: images

@@ -127,26 +127,27 @@ class Machine:
             self._qmp("send-key", {"keys": keys, "hold-time": 30})
             time.sleep(0.09)
 
+    def _type_and_see(self, letters: str) -> bool:
+        start, deadline = len(self.log()), time.time() + 8
+        self.type(letters)
+        while time.time() < deadline:
+            # A server may write something at the same moment.
+            if letters.replace(" ", "").encode() in re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]):
+                return True
+            time.sleep(0.02)
+        return False
+
     def start(self, text: str) -> int:
         """Types a command and presses Enter. Returns where its output starts in the log."""
         for _ in range(5):
-            start = len(self.log())
             # The keyboard of QEMU keeps 16 bytes and forgets the next ones, and a letter with its Shift is
             # six of them: no more than two letters before the machine has shown them.
-            for end in range(2, len(text) + 2, 2):
-                self.type(text[end - 2:end])
-                wanted, deadline = text[:end].replace(" ", "").encode(), time.time() + 8
-                while not (echoed := re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]).endswith(wanted)) and time.time() < deadline:
-                    time.sleep(0.02)
-                if not echoed:
-                    break
-            if echoed:
+            if all(self._type_and_see(text[at:at + 2]) for at in range(0, len(text), 2)):
                 break
-            # On a busy host, the guest may miss that a key went up.
-            self._qmp("send-key", {"keys": [{"type": "qcode", "data": "shift"}], "hold-time": 30})
-            time.sleep(0.3)
-            self.type("\n")
-            time.sleep(0.6)
+            # On a busy host, the guest may miss that a key went up. Half a command must not be run.
+            for keys in (["shift"], ["ctrl", "c"]):
+                self._qmp("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 30})
+                time.sleep(0.5)
         else:
             raise GuestError(f"console does not echo {text!r}: {self.log()[-400:].decode('utf-8', 'replace')}")
         start = len(self.log())
