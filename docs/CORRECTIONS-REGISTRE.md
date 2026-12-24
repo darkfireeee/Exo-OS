@@ -235,6 +235,10 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* `special/devices.rs`, et commandes comparées à celles de Linux (`coreutils/src/filters.rs`).
 - [x] **SYS-02 · MAJOR · Lu — Après `ppoll` ou `epoll_pwait` avec un masque, le signal attendu n'était pas traité.** Le masque revenait avant le traitement.
   *Corrigé :* `process/signal/wait.rs`, avec `sigsuspend`, `sigtimedwait`, `timerfd`, `signalfd`, `pidfd`, `alarm`, `setitimer`, `timer_create` et `clock_settime`. Attaque VAR-29 : 64 minuteries d'une nanoseconde, numéro de processus réutilisé, mauvais pointeurs.
+- [x] **HW-18 · MAJOR · Vu — `poweroff` et `reboot` ne marchaient pas** (« errno -1 ») : seul `init` peut arrêter la machine, et le shell le demandait lui-même. `kill 1` bloquait tout sans rien éteindre. Et les valeurs ACPI étaient écrites en dur pour QEMU : 0, là où beaucoup de PC attendent 7.
+  *Corrigé :* un signal à `init`, qui arrête les serveurs puis demande au noyau de tout enregistrer. Les valeurs viennent des tables de la machine (`acpi/sleep.rs`). *Reste :* `_PTS` n'est pas appelé, et aucun PC réel n'a été essayé.
+- [x] **LOG-01 · MAJOR · Lu — Rien ne restait d'une panne après le redémarrage.**
+  *Corrigé :* `/var/log/system.log` (`kernel/src/journal.rs`) garde les messages du noyau et des serveurs, et dit au démarrage si la machine s'est mal arrêtée. Ce qui est tapé à la console n'y va jamais. Les deux dernières secondes avant une panne manquent.
 - [x] **NET-04 · CRITICAL · Vu — Ports et numéros de séquence TCP identiques à chaque démarrage.** La graine venait de l'adresse IP. Quelqu'un hors du réseau pouvait deviner une connexion, la couper ou y écrire.
   *Corrigé :* graine et ports tirés du générateur du noyau. `run_link_check.py` compare deux démarrages. *Limite :* qui voit plusieurs connexions de suite peut encore calculer la prochaine (générateur de `smoltcp`) ; TLS protège le contenu.
 - [x] **NET-05 · MAJOR · Vu — Réseau lent, et grands paquets perdus.** Tampons TCP de 16 Kio, aucun contrôle de congestion, fragments IP ignorés.

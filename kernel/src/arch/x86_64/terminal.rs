@@ -24,7 +24,14 @@ fn debug_byte(byte: u8) {
     }
 }
 
+/// Writes a message of the system: on the debug port, and in the journal.
 pub fn debug_write(bytes: &[u8]) {
+    crate::journal::say(bytes);
+    debug_write_private(bytes);
+}
+
+/// Same, for what programs and people write: not in the journal.
+pub fn debug_write_private(bytes: &[u8]) {
     for &byte in bytes {
         debug_byte(byte);
     }

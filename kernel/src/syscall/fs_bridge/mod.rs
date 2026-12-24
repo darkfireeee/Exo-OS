@@ -18,6 +18,7 @@ pub mod fd;
 pub mod special;
 pub mod file_ops;
 pub mod path_ops;
+pub mod journal_file;
 pub mod poll;
 pub mod rights;
 

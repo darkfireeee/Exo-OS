@@ -179,6 +179,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
         crate::syscall::net_bridge::net_bridge_preinit();
     }
     debug_e9_byte(b'@');
+    crate::journal::start();
     crate::arch::x86_64::boot_display::stage_ok("FS");
 
     // ── Phase 8: ExoPhoenix reference copy ──────────────────────────────────

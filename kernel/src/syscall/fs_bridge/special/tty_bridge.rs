@@ -144,7 +144,7 @@ pub fn tty_send(req: &TtyRequestWire) -> Result<(), FsBridgeError> {
 
 pub fn tty_write_bytes(pid: u32, bytes: &[u8]) -> Result<i64, FsBridgeError> {
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
-    crate::arch::x86_64::terminal::debug_write(bytes);
+    crate::arch::x86_64::terminal::debug_write_private(bytes);
     let mut written = 0usize;
     while written < bytes.len() {
         let n = (bytes.len() - written).min(TTY_LINE_MAX);
@@ -161,7 +161,7 @@ pub fn tty_write_bytes(pid: u32, bytes: &[u8]) -> Result<i64, FsBridgeError> {
                     if !TTY_E9ONLY_LOGGED.swap(true, Ordering::AcqRel) {
                         crate::arch::x86_64::terminal::debug_write(b"<TTY-E9ONLY>\n");
                     }
-                    crate::arch::x86_64::terminal::debug_write(&bytes[written..]);
+                    crate::arch::x86_64::terminal::debug_write_private(&bytes[written..]);
                 }
                 return Ok(bytes.len() as i64);
             }
@@ -187,7 +187,7 @@ pub fn tty_write_from_user(pid: u32, buf_ptr: u64, count: usize) -> Result<i64, 
             .ok_or(FsBridgeError::Fault)? as *const u8;
         copy_from_user(req.data.as_mut_ptr(), uptr, n).map_err(|_| FsBridgeError::Fault)?;
         #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
-        crate::arch::x86_64::terminal::debug_write(&req.data[..n]);
+        crate::arch::x86_64::terminal::debug_write_private(&req.data[..n]);
 
         match tty_send(&req) {
             Ok(()) => {}
@@ -197,7 +197,7 @@ pub fn tty_write_from_user(pid: u32, buf_ptr: u64, count: usize) -> Result<i64, 
                     if !TTY_E9ONLY_LOGGED.swap(true, Ordering::AcqRel) {
                         crate::arch::x86_64::terminal::debug_write(b"<TTY-E9ONLY>\n");
                     }
-                    crate::arch::x86_64::terminal::debug_write(&req.data[..n]);
+                    crate::arch::x86_64::terminal::debug_write_private(&req.data[..n]);
                     let mut rem = count - written - n;
                     let mut cur = written + n;
                     while rem > 0 {
@@ -209,7 +209,7 @@ pub fn tty_write_from_user(pid: u32, buf_ptr: u64, count: usize) -> Result<i64, 
                         let mut tmp = [0u8; TTY_LINE_MAX];
                         copy_from_user(tmp.as_mut_ptr(), ptr, c)
                             .map_err(|_| FsBridgeError::Fault)?;
-                        crate::arch::x86_64::terminal::debug_write(&tmp[..c]);
+                        crate::arch::x86_64::terminal::debug_write_private(&tmp[..c]);
                         cur += c;
                         rem -= c;
                     }

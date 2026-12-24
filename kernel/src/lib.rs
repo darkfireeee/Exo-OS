@@ -61,6 +61,7 @@ pub mod drivers;
 pub mod exophoenix;
 pub mod fs;
 pub mod ipc;
+pub mod journal;
 pub mod memory;
 pub mod process;
 pub mod scheduler;

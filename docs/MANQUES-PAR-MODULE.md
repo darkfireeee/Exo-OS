@@ -110,7 +110,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Installer Exo-OS sur un disque, le mettre à jour | ❌ | 2 | |
 | Shell : `$( )`, `$(( ))`, fonctions, `case`, `<<` | ❌ | 3 | Refusés avec un message. Scripts, variables, `*`, `if`, `while`, `for`, tuyaux et tâches de fond marchent depuis le 24 décembre 2026, comparés à `sh` |
 | Commandes : `df`, `mount`, `sed`, `awk`, `tar`, éditeur de texte | ❌ | 2 | `find`, `sort`, `head`, `tail`, `chmod`, `cut`, `uniq`, `tr`, `seq`, `tee`, `date`, `env` existent depuis le 24 décembre 2026 |
-| Journal système gardé sur disque | ❌ | 2 | Après un arrêt brutal, rien ne dit pourquoi |
+| Raison d'une panne du noyau dans le journal | ❌ | 3 | `/var/log/system.log` existe depuis le 24 décembre 2026, mais il lui manque les deux dernières secondes |
 
 ## 9. Tests
 
@@ -130,7 +130,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 2. **Rendre le PC utilisable :** USB (clavier, souris), puis une carte réseau récente.
 3. **Fermer la chaîne de sécurité :** fait le 24 décembre 2026, sauf l'adresse aléatoire du noyau.
 4. **IPv6**, le contrôle de congestion et l'heure par le réseau.
-5. **Le quotidien :** journal sur disque, commandes et shell, installation.
+5. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
 
 Le Wi-Fi vient après : il a besoin du chargement de micrologiciels et d'un pilote par puce.
 Faire marcher tous les cœurs est le plus risqué : beaucoup de code du noyau n'a jamais tourné en parallèle.
