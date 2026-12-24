@@ -358,8 +358,11 @@ pub fn setup_signal_frame(
         frame.user_rsp
     };
 
+    // The 128 bytes below the stack pointer belong to the interrupted function (System V ABI).
+    const RED_ZONE: u64 = 128;
+    let red_zone = if target_rsp == frame.user_rsp { RED_ZONE } else { 0 };
     let frame_size = core::mem::size_of::<SignalFrame>() as u64;
-    let sig_rsp = ((target_rsp - frame_size) & !0xFu64) - 8;
+    let sig_rsp = (target_rsp.wrapping_sub(red_zone + frame_size) & !0xFu64).wrapping_sub(8);
 
     if !(0x1000..USER_SPACE_TOP).contains(&sig_rsp) {
         return;

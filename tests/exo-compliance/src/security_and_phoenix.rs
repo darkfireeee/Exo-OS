@@ -53,6 +53,8 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-23", test_var23_a_program_that_takes_all_memory_dies_alone),
         ("VAR-24", test_var24_memory_comes_back_before_the_parent_asks),
         ("VAR-25", test_var25_a_fork_bomb_is_stopped),
+        ("VAR-26", test_var26_the_kernel_keeps_what_is_around_its_writes),
+        ("VAR-27", test_var27_a_signal_keeps_the_red_zone),
     ];
 
     let mut pass = 0usize;
@@ -1924,6 +1926,107 @@ fn test_var25_a_fork_bomb_is_stopped() -> Result<(), String> {
         return Err(format!("{} MiB never came back", lost >> 20));
     }
     Ok(())
+}
+
+/// The kernel writes a few bytes in pages that a `fork` still shares: nothing around may change,
+/// in the program or in its parent.
+fn test_var26_the_kernel_keeps_what_is_around_its_writes() -> Result<(), String> {
+    const PAGE: usize = 4096;
+    const FILL: u8 = 0xA5;
+    let size = 4 * PAGE as u64;
+    let base = unsafe { syscall6(SYS_MMAP, 0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0) };
+    if base <= 0 {
+        return Err(format!("mmap: {base}"));
+    }
+    // SAFETY: the pages were just mapped, for this function only.
+    let pages = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, size as usize) };
+    pages.fill(FILL);
+    let intact = |pages: &[u8], written: std::ops::Range<usize>| {
+        pages.iter().enumerate().find(|(i, byte)| !written.contains(i) && **byte != FILL).map(|(i, _)| i)
+    };
+    std::fs::write("/tmp/var26", [7u8; 16]).map_err(|e| format!("write: {e}"))?;
+    let file = std::fs::File::open("/tmp/var26").map_err(|e| format!("open: {e}"))?;
+
+    let child = unsafe { syscall0(SYS_FORK) };
+    if child == 0 {
+        let at = PAGE + 1000;
+        let read = unsafe { syscall3(SYS_READ, file.as_raw_fd() as u64, pages[at..].as_mut_ptr() as u64, 16) };
+        let good = read == 16 && pages[at..at + 16] == [7; 16] && intact(pages, at..at + 16).is_none();
+        unsafe { syscall1(SYS_EXIT, if good { 0 } else { 45 }) };
+        unreachable!();
+    }
+    if child < 0 {
+        return Err(format!("fork: {child}"));
+    }
+    let at = 2 * PAGE + 2000;
+    let status = unsafe { syscall4(SYS_WAIT4, child as u64, pages[at..].as_mut_ptr() as u64, 0, 0) };
+    let _ = std::fs::remove_file("/tmp/var26");
+    if status != child || pages[at..at + 4] != [0; 4] {
+        return Err(format!("wait4: {status}, child ended with {:?}", &pages[at..at + 4]));
+    }
+    let lost = intact(pages, at..at + 4);
+    unsafe { syscall2(SYS_MUNMAP, base as u64, size) };
+    lost.map_or(Ok(()), |i| Err(format!("byte {i} of the parent was lost")))
+}
+
+/// A signal comes while a function uses the 128 bytes below its stack pointer.
+fn test_var27_a_signal_keeps_the_red_zone() -> Result<(), String> {
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn count(_signal: i32) {
+        HITS.fetch_add(1, Ordering::SeqCst);
+    }
+    let action = KernelSigAction {
+        sa_handler: count as *const () as usize as u64,
+        sa_flags: SA_RESTORER,
+        sa_restorer: crate::sigreturn_trampoline as *const () as usize as u64,
+        sa_mask: 0,
+    };
+    let rc = unsafe { syscall4(SYS_RT_SIGACTION, SIGUSR1, &action as *const _ as u64, 0, 8) };
+    if rc != 0 {
+        return Err(format!("rt_sigaction: {rc}"));
+    }
+    let pid = unsafe { syscall0(SYS_GETPID) } as u64;
+    for turn in 1..=20u64 {
+        let key = turn.wrapping_mul(0x0101_0101_0101_0101);
+        let damaged: u64;
+        // SAFETY: only writes below the stack pointer, where nothing else lives here. `kill` sends
+        // the signal to this very thread, so that it is there when the call returns.
+        unsafe {
+            std::arch::asm!(
+                "mov r8, 16",
+                "2: neg r8",
+                "mov [rsp + r8 * 8], {key}",
+                "neg r8",
+                "dec r8",
+                "jnz 2b",
+                "syscall",
+                "xor {damaged:e}, {damaged:e}",
+                "mov r8, 16",
+                "3: neg r8",
+                "cmp [rsp + r8 * 8], {key}",
+                "je 4f",
+                "inc {damaged}",
+                "4: neg r8",
+                "dec r8",
+                "jnz 3b",
+                key = in(reg) key,
+                damaged = out(reg) damaged,
+                inout("rax") SYS_KILL => _,
+                in("rdi") pid,
+                in("rsi") SIGUSR1,
+                out("rcx") _,
+                out("r11") _,
+                out("r8") _,
+            );
+        }
+        if damaged != 0 {
+            return Err(format!("turn {turn}: {damaged} of 16 words lost"));
+        }
+    }
+    match HITS.load(Ordering::SeqCst) {
+        0 => Err("no signal arrived".into()),
+        _ => Ok(()),
+    }
 }
 
 pub fn run_phoenix_bench(with_strate2_load: bool) -> ! {

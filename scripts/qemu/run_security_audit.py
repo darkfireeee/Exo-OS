@@ -289,7 +289,7 @@ def run_live_security_audit(
             "VAR-01", "VAR-02", "VAR-03", "VAR-04", "VAR-05", "VAR-06",
             "VAR-07", "VAR-08", "VAR-09", "VAR-10", "VAR-11", "VAR-12",
             "VAR-13", "VAR-14", "VAR-15", "VAR-16", "VAR-17", "VAR-18",
-            "VAR-21", "VAR-22", "VAR-23", "VAR-24", "VAR-25",
+            "VAR-21", "VAR-22", "VAR-23", "VAR-24", "VAR-25", "VAR-26", "VAR-27",
         ]
         all_ok = qemu_rc == 33
         for tier in required:
@@ -341,7 +341,7 @@ def main() -> int:
     print(
         f"\n[SECURITY AUDIT SUMMARY] "
         f"S0={'SKIPPED' if args.skip_s0 else 'PASS' if s0_ok else 'FAIL'} "
-        f"LIVE_S1_S6_VAR01_VAR25={'PASS' if live_ok else 'FAIL'} QEMU_RC={qemu_rc}",
+        f"LIVE_S1_S6_VAR01_VAR27={'PASS' if live_ok else 'FAIL'} QEMU_RC={qemu_rc}",
         flush=True,
     )
     return 0 if (s0_ok and live_ok) else 1
