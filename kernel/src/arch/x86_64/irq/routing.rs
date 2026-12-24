@@ -57,7 +57,7 @@ pub fn sys_irq_register_syscall(
         pid: owner_pid.0,
         chan_idx: 0,
         generation: 0,
-        _pad: 0,
+        flags: 0,
     };
     sys_irq_register_common(
         owner_pid,
@@ -185,11 +185,9 @@ fn sys_irq_register_common(
     }
 
     let reg_id = next_reg_id();
-    let generation = route.dispatch_generation.load(Ordering::Relaxed);
 
     let new_handler = IrqHandler {
         reg_id,
-        generation,
         owner_pid,
         endpoint,
     };
@@ -274,7 +272,6 @@ pub fn ack_irq_syscall(vector: IrqVector) -> Result<(), IrqError> {
 pub fn ack_irq_canonical(
     irq_vector: IrqVector,
     reg_id: u64,
-    handler_gen: u64,
     owner_pid: IrqOwnerPid,
     wave_gen: u64,
     result: IrqAckResult,
@@ -293,7 +290,7 @@ pub fn ack_irq_canonical(
         let handlers = route.handlers.read();
         handlers
             .iter()
-            .find(|h| h.reg_id == reg_id && h.generation == handler_gen && h.owner_pid == owner_pid)
+            .find(|h| h.reg_id == reg_id && h.owner_pid == owner_pid)
             .ok_or(IrqError::NotOwner)?;
     }
 
@@ -609,9 +606,8 @@ mod tests {
         for &pid in pids {
             route.handlers.write().push(IrqHandler {
                 reg_id: pid as u64,
-                generation: 0,
                 owner_pid: IrqOwnerPid(pid),
-                endpoint: IpcEndpoint { pid, chan_idx: 0, generation: 0, _pad: 0 },
+                endpoint: IpcEndpoint { pid, chan_idx: 0, generation: 0, flags: 0 },
             });
         }
         route.masked.store(true, Ordering::Release);
@@ -651,5 +647,21 @@ mod tests {
         level_line(0x62, &[904]);
         revoke_all_irq(IrqOwnerPid(905)).expect("revoke");
         assert_eq!(state(0x62), (true, 1, 0));
+    }
+
+    /// A driver that was started again could never acknowledge: the kernel expected a number
+    /// that it had not given. The line stayed masked, and the driver without interrupts.
+    #[test]
+    fn a_driver_started_again_gets_its_interrupts() {
+        level_line(0x63, &[906]);
+        IRQ_TABLE.read().get(IrqVector(0x63)).as_ref().unwrap().dispatch_generation.store(41, Ordering::Release);
+        let ack = |reg_id, pid, wave| {
+            ack_irq_canonical(IrqVector(0x63), reg_id, IrqOwnerPid(pid), wave, IrqAckResult::Handled)
+        };
+        // Neither an older registration nor another process.
+        assert!(ack(905, 906, 41).is_err() && ack(906, 907, 41).is_err());
+        assert_eq!(state(0x63), (true, 1, 41));
+        assert!(ack(906, 906, 41).is_ok());
+        assert_eq!(state(0x63), (false, 0, 41));
     }
 }

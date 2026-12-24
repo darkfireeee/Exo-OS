@@ -170,8 +170,6 @@ impl E1000Driver {
 
     unsafe fn program_rx(&self) {
         let rctl = regs::RCTL_EN
-            | regs::RCTL_SBP
-            | regs::RCTL_UPE
             | regs::RCTL_MPE
             | regs::RCTL_BAM
             | regs::RCTL_BSIZE_2048
@@ -436,6 +434,11 @@ pub extern "C" fn _start() -> ! {
                 let wave_gen = u64::from_le_bytes([
                     raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
                 ]);
+                if DRIVER.irq_reg_id != 0 {
+                    // Lets go of the line, even if there is nowhere to put packets yet:
+                    // otherwise the interrupt comes back for ever.
+                    let _ = interrupt::read_cause(DRIVER.mmio);
+                }
                 DRIVER.poll_rx();
                 if DRIVER.irq_reg_id != 0 {
                     let _ = interrupt::ack_irq(

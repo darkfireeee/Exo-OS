@@ -124,8 +124,7 @@ pub fn send_irq_notification(
     if endpoint.pid == 0 {
         return Err(IpcError::InvalidEndpoint);
     }
-    let endpoint_code = ((endpoint.pid as u64) << 32) | endpoint.chan_idx as u64;
-    let endpoint_id = EndpointId::new(endpoint_code).ok_or(IpcError::NullEndpoint)?;
+    let endpoint_id = EndpointId::new(endpoint.address()).ok_or(IpcError::NullEndpoint)?;
 
     let mut payload = [0u8; 9];
     payload[0] = irq;

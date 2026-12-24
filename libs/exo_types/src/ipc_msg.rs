@@ -161,8 +161,23 @@ pub struct IpcEndpoint {
     pub chan_idx: u32,
     /// Anti-stale generation (complementary CORR-17 on the endpoint side).
     pub generation: u32,
-    /// Alignment padding.
-    pub _pad: u32,
+    /// [`IpcEndpoint::WELL_KNOWN`] or 0.
+    pub flags: u32,
+}
+
+impl IpcEndpoint {
+    /// `chan_idx` is the whole address of an endpoint registered by `pid`, not one of the
+    /// private channels of this process.
+    pub const WELL_KNOWN: u32 = 1;
+
+    /// Address of the endpoint for `SYS_IPC_SEND` and `SYS_IPC_RECV`.
+    pub const fn address(&self) -> u64 {
+        if self.flags & Self::WELL_KNOWN != 0 {
+            self.chan_idx as u64
+        } else {
+            (self.pid as u64) << 32 | self.chan_idx as u64
+        }
+    }
 }
 
 // Copy guarantee — compile-time assertion (CORR-40)
@@ -188,10 +203,17 @@ mod tests {
             pid: 1,
             chan_idx: 0,
             generation: 5,
-            _pad: 0,
+            flags: 0,
         };
         let ep2 = ep; // Copy
         assert_eq!(ep.pid, ep2.pid);
+    }
+
+    #[test]
+    fn a_well_known_endpoint_has_its_own_address() {
+        let own = IpcEndpoint { pid: 9, chan_idx: 21, generation: 0, flags: 0 };
+        assert_eq!(own.address(), 9 << 32 | 21);
+        assert_eq!(IpcEndpoint { flags: IpcEndpoint::WELL_KNOWN, ..own }.address(), 21);
     }
 
     #[test]

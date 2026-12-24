@@ -144,7 +144,6 @@ impl MmioRegion {
 pub struct IrqHandle {
     pub irq_line: u8,
     pub reg_id: u64,
-    pub handler_gen: u64,
 }
 
 impl IrqHandle {
@@ -152,7 +151,6 @@ impl IrqHandle {
         Self {
             irq_line: 0,
             reg_id: 0,
-            handler_gen: 0,
         }
     }
 
@@ -164,7 +162,7 @@ impl IrqHandle {
                 syscall::SYS_IRQ_ACK,
                 self.irq_line as u64 + 32,
                 self.reg_id,
-                self.handler_gen,
+                0,
                 wave_gen,
                 result_raw,
             )
@@ -267,8 +265,9 @@ impl DeviceHandle {
             self.irq = IrqHandle {
                 irq_line: self.info.irq_line,
                 reg_id: rc as u64,
-                handler_gen: 1,
-            };
+                // A handler that has just been registered. Any other number is refused by the
+                // kernel, and the line stays masked.
+                };
             Ok(())
         }
     }

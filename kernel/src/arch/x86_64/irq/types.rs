@@ -110,8 +110,8 @@ impl IrqRouteRegistration {
 
 #[derive(Clone, Copy, Debug)]
 pub struct IrqHandler {
+    /// Never used twice: the acknowledgement of a dead driver matches nothing.
     pub reg_id: u64,
-    pub generation: u64,
     pub owner_pid: IrqOwnerPid,
     pub endpoint: IpcEndpoint,
 }

@@ -24,7 +24,7 @@ Verified against `libs/exo-abi/src/numbers.rs`:
 | Syscall | Number | Purpose |
 | :--- | :---: | :--- |
 | `SYS_IRQ_REGISTER` | `530` | Register a handler endpoint for an IRQ line/vector (`Option<PciBdf>` optional for non-PCI IRQs). |
-| `SYS_IRQ_ACK` | `531` | Acknowledge an IRQ delivery with `(reg_id, handler_gen, wave_gen, IrqAckResult)`. Must be called even for `NotMine`. |
+| `SYS_IRQ_ACK` | `531` | Acknowledge an IRQ delivery with `(irq, reg_id, 0, wave_gen, IrqAckResult)`. Must be called even for `NotMine`. |
 | `SYS_MMIO_MAP` | `532` | Map claimed device MMIO physical memory into the driver's virtual address space. |
 | `SYS_MMIO_UNMAP` | `533` | Unmap a previously mapped MMIO region. |
 | `SYS_DMA_ALLOC` | `534` | Allocate DMA-safe memory backed by an IOMMU-mapped `IoVirtAddr`. |
@@ -58,7 +58,8 @@ The Ring 0 IRQ subsystem enforces these v10 rules:
   - `IoApicEdge`, `Msi`, `MsiX` — sends LAPIC EOI immediately, tracks cumulative `pending_acks` via CAS loop bounded by `MAX_PENDING_ACKS`.
 - **Always EOI on blacklisted IRQs**: If an IRQ has exceeded `MAX_OVERFLOWS`, `dispatch_irq()` still calls `lapic_send_eoi()` before returning so the LAPIC ISR bit cannot stay stuck.
 - **No yielding in ISR context**: Contention in `dispatch_irq()` spins up to `SPIN_THRESHOLD` and drops the wave instead of calling `yield_current_thread()`.
-- **Generation counters**: Both `handler_gen` (anti ghost-handler) and `wave_gen` (anti stale-ACK) protect `SYS_IRQ_ACK`.
+- **No ghost, no stale ACK**: a `reg_id` is never used twice, and `wave_gen` names the interrupt that is acknowledged.
+- **Where interrupts go**: `SYS_IRQ_REGISTER` takes a registered endpoint that the driver owns (such as `21`), or one of its private channels in the high half.
 - **Re-registration hygiene**: When a restarted driver calls `SYS_IRQ_REGISTER` with `pending_acks == 0`, `overflow_count` and `handled_count` are reset and a blacklisted IOAPIC line can be unmasked.
 - **Teardown**: On process exit, the kernel releases MMIO (`release_all_mmio_for_pid`), DMA (`release_all_dma_for_pid`), MSI leases (`release_all_msi_for_pid`), IRQs (`revoke_all_irq`), and the PID's IOMMU domain (`release_domain_for_pid`).
 
