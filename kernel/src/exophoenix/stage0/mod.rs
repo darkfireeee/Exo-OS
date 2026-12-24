@@ -149,7 +149,6 @@ pub fn stage0_init_all_steps(kernel_a_boot: bool) -> Stage0Summary {
     // 9) IOMMU + ACS root-ports + IOTLB flush (no-op without VT-d / domain_count==0)
     setup_iommu_stage0(pool_r3_size);
     crate::security::exoseal::configure_nic_iommu_policy();
-    crate::drivers::iommu::confine::confine_what_the_firmware_uses();
     s0dbg(b'b');
 
     // 10) FACS in RO + MADT hash

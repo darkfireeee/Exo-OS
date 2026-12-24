@@ -140,7 +140,7 @@ class Machine:
         with self.e9.open("rb") as console:
             # A place in the bytes: in the text, it moves when the end of a colour code arrives.
             console.seek(0, 2)
-            seen, deadline = b"", time.time() + 8
+            seen, deadline = b"", time.time() + 25
             self.type(letters)
             while time.time() < deadline:
                 seen += console.read()

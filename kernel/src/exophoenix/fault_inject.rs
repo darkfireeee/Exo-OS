@@ -701,7 +701,7 @@ pub extern "C" fn phoenix_inject_exoveil_and_p0_stress(mode: u64, out_ptr: u64) 
 /// that a device may and may not do. The trapped fault, and whether the second part went well.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn rogue_device() -> (Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault>, bool) {
-    use super::rogue_device::RogueDevice;
+    use crate::drivers::iommu::rogue_device::RogueDevice;
 
     let Some(device) = INTEL_VTD.translation_enabled().then(RogueDevice::find).flatten() else {
         return (None, false);

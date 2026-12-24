@@ -8,8 +8,6 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(feature = "phoenix-fault-injection")]
 pub mod fault_inject;
-#[cfg(all(feature = "phoenix-fault-injection", target_os = "none"))]
-mod rogue_device;
 pub mod forge;
 pub mod golden_mirror;
 pub mod handoff;

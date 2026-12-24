@@ -10,6 +10,8 @@ pub mod confine;
 pub mod fault_handler;
 pub mod fault_queue;
 pub mod pid_domain_registry;
+#[cfg(all(feature = "phoenix-fault-injection", target_os = "none"))]
+pub mod rogue_device;
 pub use pid_domain_registry as domain_registry;
 
 use crate::memory::dma::core::mapping::IOVA_ALLOCATOR;

@@ -245,6 +245,7 @@ pub fn setup_iommu_stage0(pool_r3_size_bytes: u64) {
 
     IOMMU_ACS_ROOT_PORTS.store(root_port_count_from_b_device_table(), Ordering::Release);
     update_iommu_protected_regions(0, pool_r3_size_bytes);
+    crate::drivers::iommu::confine::confine_what_the_firmware_uses();
     IOMMU_POLICY_READY.store(true, Ordering::Release);
 }
 

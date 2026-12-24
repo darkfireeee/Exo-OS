@@ -849,7 +849,12 @@ fn test_f7_dma_quiescence_and_iommu_fault(token: &[u8; CAP_TOKEN_WIRE_SIZE]) -> 
     let nic_dir_tx_write_blocked = (mask & (1 << 7)) != 0;
     let nic_uaf_iotlb_revoked = (mask & (1 << 8)) != 0;
     let nic_ssr_unmapped_trapped = (mask & (1 << 9)) != 0;
+    let in_its_cage = (mask & (1 << 10)) != 0;
     let nic_bus = ((mask >> 16) & 0xFF) as u8;
+
+    if hw_dmar_fault && !in_its_cage {
+        return Err(format!("F7: a device does not stay in the memory of its driver (mask={mask:#x}), see the journal"));
+    }
 
     if vtd_hw
         && nic_translated
@@ -870,9 +875,10 @@ fn test_f7_dma_quiescence_and_iommu_fault(token: &[u8; CAP_TOKEN_WIRE_SIZE]) -> 
     }
 
     Ok(format!(
-        "fault_queue_64_zero_drop=1 dmar_victim_sigkill=1 victim_pid={victim_pid} intel_vtd_hw={} hw_dmar_fault_trapped={} nic_hw_dmar_fault_trapped={} nic_ssr_unmapped_trapped={} nic_dir_rx_read_blocked={} nic_dir_tx_write_blocked={} nic_uaf_iotlb_revoked={} nic_translated={} nic_bus={} pci_devices_ok={}",
+        "fault_queue_64_zero_drop=1 dmar_victim_sigkill=1 victim_pid={victim_pid} intel_vtd_hw={} hw_dmar_fault_trapped={} device_in_its_cage={} nic_hw_dmar_fault_trapped={} nic_ssr_unmapped_trapped={} nic_dir_rx_read_blocked={} nic_dir_tx_write_blocked={} nic_uaf_iotlb_revoked={} nic_translated={} nic_bus={} pci_devices_ok={}",
         u8::from(vtd_hw),
         u8::from(hw_dmar_fault),
+        u8::from(in_its_cage),
         u8::from(nic_hw_dmar_fault),
         u8::from(nic_ssr_unmapped_trapped),
         u8::from(nic_dir_rx_read_blocked),

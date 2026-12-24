@@ -4,7 +4,7 @@
 
 use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
-use crate::drivers::iommu::confine;
+use super::confine;
 use crate::exophoenix::stage0;
 use crate::exophoenix::stage0::hardware_scan::{pci_read_dword, pci_write_dword};
 use crate::memory::core::{fixmap_slot_addr, phys_to_virt, Frame, PageFlags, PhysAddr, FIXMAP_EDU_MMIO};
@@ -46,8 +46,8 @@ impl RogueDevice {
         if bar & 1 != 0 || registers == 0 {
             return None;
         }
-        // Its registers answer, and it can start transfers.
-        pci_write_dword(bdf.bus, bdf.dev, bdf.func, 0x04, config(0x04) | 6);
+        let answers = 1 << 1;
+        pci_write_dword(bdf.bus, bdf.dev, bdf.func, 0x04, config(0x04) | answers);
         let page = fixmap_slot_addr(FIXMAP_EDU_MMIO);
         if KERNEL_AS.translate(page).is_none() {
             let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE | PageFlags::NO_CACHE | PageFlags::GLOBAL;
@@ -80,6 +80,10 @@ impl RogueDevice {
         const COMMAND: u64 = 0x98;
         const RUN: u64 = 1;
         const TO_RAM: u64 = 2;
+        // Its driver, as hostile as itself, lets it start transfers. The kernel had stopped it.
+        let starts_transfers = 1 << 2;
+        let state = pci_read_dword(self.bdf.bus, self.bdf.dev, self.bdf.func, 0x04);
+        pci_write_dword(self.bdf.bus, self.bdf.dev, self.bdf.func, 0x04, state | starts_transfers);
         INTEL_VTD.clear_all_hardware_faults();
         let (source, target) = if to_ram { (BUFFER, phys) } else { (phys, BUFFER) };
         self.write(SOURCE, source);
