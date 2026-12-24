@@ -165,6 +165,8 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* job `tests` de `audit.yml` : `scripts/verify_base.py --only host`, 18 suites. Une suite qui ne lance aucun test est un échec.
 - [x] **CI-07 · MAJOR · Exécuté — Le contrat des appels système ne vérifiait plus rien.** Les numéros avaient déménagé dans `libs/exo-abi` : un test échouait sans que personne ne le lance, l'autre comparait deux listes vides.
   *Corrigé :* les tests lisent la vraie liste, et vérifient aussi celle de musl.
+- [x] **CI-10 · MAJOR · Exécuté — Les bancs QEMU et Bochs ne tournaient que sur une machine.** Les premiers essais chez GitHub ont montré tout ce que cette machine avait sans le dire : outils, dépendances, fichiers d'une construction précédente. Et un vrai défaut du noyau (SYS-11).
+  *Corrigé :* `bench.yml` les lance à chaque proposition, à partir d'un clone neuf.
 - [x] **CI-09 · MAJOR · Vu — Un clone neuf ne se construisait pas.** Les constructions sont hors ligne, et rien ne téléchargeait les dépendances avant. *Trouvé par* le premier passage des bancs sur GitHub.
   *Corrigé :* `make fetch`, essayé avec un cache vide.
 - [x] **CI-08 · MINOR · Exécuté — 29 écarts entre la documentation et le code** après les fusions (118 routes IPC au lieu de 122, TLS dit absent, serveurs oubliés).
@@ -291,6 +293,8 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* la mort du serveur est vue en 20 ms (`ipc/rpc/raw.rs`). Un serveur qui échoue écrit où et pourquoi, puis redémarre (`exo-srv-rt`).
 - [x] **SYS-09 · MAJOR · Vu — Un programme lancé partait toujours du dossier `/`, et avec les droits par défaut.** Après `cd /tmp`, `/bin/mkdir a` créait `/a`. Le dossier courant était dans une table à part, jamais transmise ni nettoyée : un numéro de processus réutilisé héritait du dossier d'un mort.
   *Corrigé :* le dossier courant et l'`umask` sont dans le processus, copiés par `fork` (`fs_bridge/cwd.rs`). *Trouvé par* le banc des clés USB.
+- [x] **SYS-11 · CRITICAL · Vu — Un signal abîmait deux registres du programme interrompu.** Au retour du gestionnaire, `rcx` contenait une adresse et `r11` des drapeaux. Tout programme qui reçoit des signaux (minuterie, enfant terminé, machine virtuelle Java ou Go) pouvait calculer faux ou planter, selon le compilateur. Trouvé par la CI : la même source, compilée là-bas, utilisait `rcx` au mauvais endroit.
+  *Corrigé :* ce retour rend tous les registres (`IRETQ` au lieu de `SYSRETQ`). Test : `VAR-35`, qui surveille les 15 registres pendant 300 signaux et échoue en 3 avec l'ancien noyau. Un programme qui faute en boucle ne remplit plus le journal.
 - [x] **SYS-10 · MAJOR · Vu — Les commandes de fichiers se trompaient sans le dire.** Les programmes ne gardaient que 32 arguments : `cp *.jpg dossier` avec 40 photos écrasait la 32ᵉ, prise pour la destination. `mkdir -p a/b` créait un dossier nommé `-p`. `cp a a` vidait `a`. `rm '*'` effaçait tout. Aucune copie de dossier.
   *Corrigé :* une seule version de `cp`, `mv`, `mkdir`, `rm` et `rmdir` (`coreutils`, `cmds/files.rs`), avec dossiers, plusieurs sources et changement de disque ; une option inconnue est refusée. Celles du shell sont retirées.
 - [x] **NET-11 · MAJOR — Pas d'IPv6.** `AF_INET6` était refusé : rien ne marchait sur un réseau qui n'a que lui.
