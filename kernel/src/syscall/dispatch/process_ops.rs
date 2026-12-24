@@ -97,7 +97,7 @@ fn handle_fork_like_with_clone(
         parent_pcb: pcb,
         flags: fork_flags,
         // SAFETY: a system call runs with the lock of the kernel, long after the scheduler started.
-        target_cpu: unsafe { crate::scheduler::smp::placement::for_new_process(pid.0 <= 1) }.0,
+        target_cpu: unsafe { crate::scheduler::smp::placement::for_new_process(pid.0 <= 1, tcb.current_cpu()) }.0,
         child_rip: frame.rcx,     // Return RIP saved by hw SYSCALL
         child_rsp: extras.child_rsp_override.unwrap_or(frame.rsp),
         parent_rflags: frame.r11, // RFLAGS saved by hw SYSCALL — CORRECTION P2-02
