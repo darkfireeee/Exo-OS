@@ -11,7 +11,8 @@ Groups, in order: `audits` (invariants, ABI, documentation), `host` (unit tests)
 file or a wrong filter must not look like a success. Logs and REPORT.md go to target/verify/.
 
 Needs Linux, the toolchain of rust-toolchain.toml, and for QEMU: qemu-system-x86, xorriso,
-grub-pc-bin, mtools, ovmf, sbsigntool, openssl.
+grub-pc-bin, mtools, ovmf, sbsigntool, openssl. With $BOCHS set to a Bochs 3 binary, the
+system also runs in Bochs.
 """
 from __future__ import annotations
 
@@ -119,6 +120,7 @@ def checks() -> list[Check]:
         bench("verified-boot-nvme", "run_verified_boot.py", "--bus", "nvme", "--case", "sb-signed", "--timeout", 200,
               "--kernel", PURE_KERNEL, "--rootfs", PURE_ROOT),
         bench("network", "run_network_check.py", "--iso", PURE),
+        *([bench("bochs", "run_bochs_check.py", "--iso", PURE, "--rootfs", PURE_ROOT)] if os.environ.get("BOCHS") else []),
         *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)
           for suite in ("faults", "smp-cold", "gi05")),
         *(bench(f"phoenix-{case}-{smp}cpu", "run_phoenix_pure_injection.py", "--case", case, "--smp", smp, "--observe",

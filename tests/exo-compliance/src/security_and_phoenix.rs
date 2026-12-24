@@ -50,6 +50,9 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-18", test_var18_wx_atsecure_scm_memfd_wayland_summary),
         ("VAR-21", || run_isolated_tier("VAR-21")),
         ("VAR-22", test_var22_quarantined_process_can_end),
+        ("VAR-23", test_var23_a_program_that_takes_all_memory_dies_alone),
+        ("VAR-24", test_var24_memory_comes_back_before_the_parent_asks),
+        ("VAR-25", test_var25_a_fork_bomb_is_stopped),
     ];
 
     let mut pass = 0usize;
@@ -137,6 +140,69 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 thread::yield_now();
             }
             std::process::exit(43);
+        }
+        Some("sec-var23-hog") => {
+            let hold = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+            let taken = take_memory(hold);
+            println!("hog: {} MiB", taken >> 20);
+            if let Some(done) = args.get(2) {
+                let _ = std::fs::write(done, "x");
+            }
+            // Dies by a signal, so that nothing of its own cleans up.
+            unsafe { syscall2(SYS_KILL, std::process::id() as u64, 9) };
+            std::process::exit(44);
+        }
+        Some("sec-var25-bomb") => {
+            let mut children = Vec::new();
+            let refused = loop {
+                match unsafe { syscall0(SYS_FORK) } {
+                    0 => loop {
+                        thread::sleep(Duration::from_secs(60));
+                    },
+                    pid if pid > 0 => children.push(pid as u64),
+                    error => break error,
+                }
+                if children.len() == 20_000 {
+                    break 0;
+                }
+            };
+            println!("bomb: {} processes, then {refused}", children.len());
+            for &pid in &children {
+                unsafe { syscall2(SYS_KILL, pid, 9) };
+            }
+            for &pid in &children {
+                unsafe { syscall4(SYS_WAIT4, pid, 0, 0, 0) };
+            }
+            // EAGAIN or ENOMEM.
+            std::process::exit(if matches!(refused, -11 | -12) { 0 } else { 46 });
+        }
+        Some("sec-var23-sly-hog") => {
+            // Leaves 8 MiB above what the kernel keeps for itself (1/64 of the memory), then
+            // waits for someone else to ask for the last page.
+            let left = (2048 << 20) / 64 + (8 << 20);
+            take_memory(free_memory() - left);
+            thread::sleep(Duration::from_secs(8));
+            std::process::exit(45);
+        }
+        Some("sec-var23-bystander") => {
+            // A small program that keeps asking for pages while there are none left.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut turn = 0u8;
+            loop {
+                turn = turn.wrapping_add(1) | 1;
+                let mut memory = vec![0u8; 16 << 20];
+                memory.iter_mut().step_by(4096).for_each(|byte| *byte = turn);
+                if memory.iter().step_by(4096).any(|&byte| byte != turn) {
+                    std::process::exit(3);
+                }
+                drop(memory);
+                if std::path::Path::new("/tmp/var23-end").exists() {
+                    std::process::exit(0);
+                }
+                if Instant::now() > deadline {
+                    std::process::exit(4);
+                }
+            }
         }
         Some("sec-s1-atsecure") => {
             // Apply NO_RING1_CRITICAL_IPC (flags=0x2) with EXEC(10) + DLOPEN(18) (without INET(5)/PROC(9)),
@@ -1757,6 +1823,107 @@ fn test_var22_quarantined_process_can_end() -> Result<(), String> {
         Some(42) => Ok(()),
         _ => Err(format!("expected exit code 42 from quarantine, got {status}")),
     }
+}
+
+/// Maps and writes memory until `limit` bytes, or as much as the system gives.
+fn take_memory(limit: u64) -> u64 {
+    let mut taken = 0;
+    while taken < limit {
+        let chunk = (limit - taken).min(16 << 20);
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+        let base = unsafe { syscall6(SYS_MMAP, 0, chunk, PROT_READ | PROT_WRITE, flags, u64::MAX, 0) };
+        if base <= 0 {
+            break;
+        }
+        for page in (0..chunk).step_by(4096) {
+            // SAFETY: inside the mapping that was just made.
+            unsafe { ((base as u64 + page) as *mut u64).write_volatile(page | 1) };
+        }
+        taken += chunk;
+    }
+    taken
+}
+
+fn free_memory() -> u64 {
+    // struct sysinfo: free memory in the word 5, its unit in the low half of the word 13.
+    let mut info = [0u64; 32];
+    unsafe { syscall1(SYS_SYSINFO, info.as_mut_ptr() as u64) };
+    info[5] * (info[13] & 0xFFFF_FFFF)
+}
+
+fn spawn_helper(args: &[&str]) -> Result<std::process::Child, String> {
+    Command::new(SELF_BIN).arg("--sec-helper").args(args).spawn().map_err(|e| format!("spawn {args:?}: {e}"))
+}
+
+fn test_var23_a_program_that_takes_all_memory_dies_alone() -> Result<(), String> {
+    let _ = std::fs::remove_file("/tmp/var23-end");
+    let before = free_memory();
+    let mut bystander = spawn_helper(&["sec-var23-bystander"])?;
+    for hog in ["sec-var23-hog", "sec-var23-sly-hog", "sec-var23-hog", "sec-var23-sly-hog"] {
+        let status = spawn_helper(&[hog])?.wait().map_err(|e| format!("wait: {e}"))?;
+        if status.code().is_some() {
+            return Err(format!("{hog} should be killed by a signal: {status}"));
+        }
+        if let Some(status) = bystander.try_wait().map_err(|e| format!("try_wait: {e}"))? {
+            return Err(format!("the small program died too: {status}"));
+        }
+    }
+    std::fs::write("/tmp/var23-end", "x").map_err(|e| format!("write after the attack: {e}"))?;
+    let status = bystander.wait().map_err(|e| format!("wait: {e}"))?;
+    let _ = std::fs::remove_file("/tmp/var23-end");
+    if !status.success() {
+        return Err(format!("the small program: {status}"));
+    }
+    let lost = before.saturating_sub(free_memory());
+    if lost > 32 << 20 {
+        return Err(format!("{} MiB never came back", lost >> 20));
+    }
+    Ok(())
+}
+
+fn test_var24_memory_comes_back_before_the_parent_asks() -> Result<(), String> {
+    let before = free_memory();
+    if before < 256 << 20 {
+        return Err(format!("only {before} bytes free before the attack"));
+    }
+    let share = before / 3;
+    // Together, the dead children hold more than there is.
+    let mut children = Vec::new();
+    for turn in 0..5 {
+        let done = format!("/tmp/var24-{turn}");
+        let _ = std::fs::remove_file(&done);
+        children.push(spawn_helper(&["sec-var23-hog", &share.to_string(), &done])?);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !std::path::Path::new(&done).exists() || free_memory() + (64 << 20) < before {
+            if Instant::now() > deadline {
+                return Err(format!("child {turn} is dead, and its memory is still taken"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&done);
+    }
+    for mut child in children {
+        let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+        if status.code().is_some() {
+            return Err(format!("the exit status was lost: {status}"));
+        }
+    }
+    Ok(())
+}
+
+fn test_var25_a_fork_bomb_is_stopped() -> Result<(), String> {
+    let before = free_memory();
+    for _ in 0..2 {
+        let status = spawn_helper(&["sec-var25-bomb"])?.wait().map_err(|e| format!("wait: {e}"))?;
+        if !status.success() {
+            return Err(format!("the bomb: {status}"));
+        }
+    }
+    let lost = before.saturating_sub(free_memory());
+    if lost > 32 << 20 {
+        return Err(format!("{} MiB never came back", lost >> 20));
+    }
+    Ok(())
 }
 
 pub fn run_phoenix_bench(with_strate2_load: bool) -> ! {

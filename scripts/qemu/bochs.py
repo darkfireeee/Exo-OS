@@ -20,7 +20,28 @@ from pathlib import Path
 from guest import GuestError, Machine
 
 KEYSYMS = {"\n": 0xFF0D}
+# The CD-ROM calls of the BIOS take minutes in Bochs: GRUB reads the drive itself. Its modules
+# come first, since its own files are out of reach after that.
+GRUB = """insmod iso9660
+insmod multiboot2
+insmod pata
+set root=ata2
+multiboot2 /boot/exo-os-kernel
+boot
+"""
 BIOS = ("/usr/share/bochs/BIOS-bochs-latest", "/usr/share/vgabios/vgabios.bin")
+
+
+def kernel_iso(iso: Path, out: Path) -> Path:
+    """The kernel of `iso`, unchanged, without the root image: the root is on the IDE disk."""
+    with tempfile.TemporaryDirectory(prefix="exo-bochs-iso-") as tmp:
+        boot = Path(tmp) / "boot"
+        (boot / "grub").mkdir(parents=True)
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/boot/exo-os-kernel",
+                        boot / "exo-os-kernel"], check=True, capture_output=True)
+        (boot / "grub/grub.cfg").write_text(GRUB)
+        subprocess.run(["grub-mkrescue", "-o", out, tmp], check=True, capture_output=True)
+    return out
 
 
 class Bochs(Machine):
