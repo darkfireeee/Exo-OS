@@ -7,7 +7,10 @@
 
 use super::default::{default_action, SigAction, SigActionKind, Signal};
 use super::queue::SigInfo;
-use crate::process::core::pcb::ProcessState;
+use crate::memory::core::VirtAddr;
+use crate::memory::phys_to_virt;
+use crate::memory::virt::UserAddressSpace;
+use crate::process::core::pcb::{ProcessControlBlock, ProcessState};
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::scheduler::core::task::ThreadControlBlock;
@@ -33,6 +36,26 @@ fn signal_is_unmasked(thread: &crate::process::core::tcb::ProcessThread, sig_n: 
     let bit = 1u64 << (sig_n - 1);
     let mask = thread.sched_tcb.signal_mask.load(Ordering::Acquire) & !NON_BLOCKABLE;
     (mask & bit) == 0
+}
+
+/// True for a signal that would do nothing: it must not end a sleep either, nor be kept. A blocked
+/// signal is always kept: `sigtimedwait` or `signalfd` may ask for it.
+fn is_discarded(pcb: &ProcessControlBlock, thread: &crate::process::core::tcb::ProcessThread, sig_n: u8) -> bool {
+    if !signal_is_unmasked(thread, sig_n) || pcb.sig_handlers.lock().get(sig_n).kind != SigActionKind::Ignore {
+        return false;
+    }
+    // A program may also have written a handler in its own page, without telling the kernel.
+    let page = VirtAddr::new(pcb.signal_tcb_vaddr.load(Ordering::Acquire));
+    let space = pcb.address_space_ptr() as *const UserAddressSpace;
+    if page.as_u64() == 0 || !page.as_u64().is_multiple_of(4096) || !page.is_user() || space.is_null() {
+        return true;
+    }
+    // SAFETY: the process is alive: its address space exists while its PCB says where it is, and the
+    // lock of the kernel keeps both.
+    let Some(frame) = (unsafe { (*space).translate(page) }) else { return true };
+    // SAFETY: a whole page of this process, seen through the physmap; its fields are atomics.
+    let actions = unsafe { &*(phys_to_virt(frame).as_u64() as *const super::tcb::SignalTcb) };
+    !actions.atomic_get_action(sig_n).is_some_and(|action| action.is_user())
 }
 
 /// Recomputes `signal_pending` from queued standard + RT signals against `mask`.
@@ -155,6 +178,9 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
     // SAFETY: thread_ptr is valid as long as PCB is alive; under PCB
     // spinlock (write_lock) -- here read-only access to pointer is sufficient.
     let thread = unsafe { &*thread_ptr };
+    if is_discarded(pcb, thread, sig_n) {
+        return Ok(());
+    }
 
     // Enqueue signal.
     if sig_n < RT_SIGNAL_MIN {
