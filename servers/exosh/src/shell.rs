@@ -11,7 +11,7 @@ use exo_shell::{expand, parse, Command, Error, Link, Node, Redirection, Step, Ta
 use exo_syscall_abi as syscall;
 
 use crate::exec::{external_command_path, run_builtin};
-use crate::terminal::{check_ctrl_c_poll, restore_sigint, set_tty_foreground};
+use crate::terminal::{check_ctrl_c_poll, restore_signals, set_tty_foreground};
 use crate::types::*;
 use crate::util::*;
 
@@ -276,7 +276,7 @@ fn spawn(state: &mut ShellState, work: impl FnOnce(&mut ShellState)) -> Option<i
     exo_libc::fflush_all();
     match std::os::exo::fork() {
         Ok(0) => {
-            restore_sigint();
+            restore_signals();
             state.script.is_child = true;
             state.script.has_one_command = true;
             state.script.is_typed = false;

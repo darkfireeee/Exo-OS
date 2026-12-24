@@ -33,7 +33,7 @@ fn main() {
     attach_stdio_to_tty();
     register_readiness_endpoint();
     ensure_input_ready();
-    ignore_sigint();
+    ignore_signals();
     seed_default_wayland_env();
     crate::terminal::register_exosh_wayland_surface();
 

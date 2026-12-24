@@ -246,7 +246,7 @@ pub fn run_external_with_pledge(
         return Ok(());
     }
     if child == 0 {
-        restore_sigint();
+        restore_signals();
         // Apply redirections
         if has_stdin {
             let fd = unsafe {
