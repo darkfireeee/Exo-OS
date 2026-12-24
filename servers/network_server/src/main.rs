@@ -1377,20 +1377,14 @@ fn socket_reply(status: i64, snapshot: &SocketSnapshot) -> NetReply {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    debug_write(b"network_server: panic\n");
+fn panic(info: &PanicInfo) -> ! {
     let _ = unsafe {
         exo_syscall_abi::syscall1(
             exo_syscall_abi::SYS_EXO_PHOENIX_STATE_SET,
             exo_syscall_abi::ExoPhoenixStateWire::Normal.as_syscall_arg(),
         )
     };
-    unsafe {
-        let _ = exo_syscall_abi::syscall1(exo_syscall_abi::SYS_EXIT, 1);
-    }
-    loop {
-        core::hint::spin_loop();
-    }
+    exo_syscall_abi::panic_exit(b"network_server: panic\n", info)
 }
 
 fn debug_write(bytes: &[u8]) {

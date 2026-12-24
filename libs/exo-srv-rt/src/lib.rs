@@ -241,82 +241,87 @@ pub fn send_reply<T>(destination: u64, reply: &T) -> i64 {
     }
 }
 
-/// Declares a canonical Ring 1 `#[panic_handler]` for dual host/`no_std` crates
-/// (`#![cfg_attr(target_os = "none", no_std)]`), logging `banner` and spinning.
+/// Text for one call of the log, cut if it is too long.
+struct LogLine {
+    bytes: [u8; 256],
+    used: usize,
+}
+
+impl core::fmt::Write for LogLine {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let room = &mut self.bytes[self.used..];
+        let size = text.len().min(room.len());
+        room[..size].copy_from_slice(&text.as_bytes()[..size]);
+        self.used += size;
+        Ok(())
+    }
+}
+
+/// Says where and why a server stops. The place is a file of the server or of a library.
+pub fn report_panic(banner: &[u8], info: &core::panic::PanicInfo) {
+    use core::fmt::Write;
+    if !banner.is_empty() {
+        boot_log(banner);
+    }
+    let mut line = LogLine { bytes: [0; 256], used: 0 };
+    let _ = match info.location() {
+        Some(place) => writeln!(line, "panic at {}:{}: {}", place.file(), place.line(), info.message()),
+        None => writeln!(line, "panic: {}", info.message()),
+    };
+    line.bytes[line.used - 1] = b'\n';
+    boot_log(&line.bytes[..line.used]);
+}
+
+/// Ends a server that has panicked, so that `init_server` starts it again.
+pub fn panic_exit(banner: &[u8], info: &core::panic::PanicInfo) -> ! {
+    report_panic(banner, info);
+    loop {
+        // SAFETY: no argument is a pointer.
+        unsafe {
+            let _ = syscall1(SYS_EXIT, 1);
+        }
+    }
+}
+
+/// `#[panic_handler]` of a server for the host and `no_std`
+/// (`#![cfg_attr(target_os = "none", no_std)]`): see [`panic_exit`].
 #[macro_export]
 macro_rules! ring1_panic_handler {
     ($banner:expr) => {
         #[cfg(all(target_os = "none", not(test)))]
         #[panic_handler]
-        fn __exo_ring1_panic(_info: &core::panic::PanicInfo) -> ! {
-            let banner: &[u8] = $banner;
-            if !banner.is_empty() {
-                $crate::boot_log(banner);
-            }
-            loop {
-                core::hint::spin_loop();
-            }
+        fn __exo_ring1_panic(info: &core::panic::PanicInfo) -> ! {
+            $crate::panic_exit($banner, info)
         }
     };
 }
 
-/// Declares a canonical `#![no_std]` Ring 1 `#[panic_handler]` for unconditional
-/// `#![no_std]` binaries, logging `banner` (if non-empty) and spinning.
+/// `#[panic_handler]` of a `#![no_std]` server: see [`panic_exit`].
 #[macro_export]
 macro_rules! ring1_nostd_panic_handler {
     ($banner:expr) => {
         #[cfg(not(test))]
         #[panic_handler]
-        fn __exo_ring1_panic(_info: &core::panic::PanicInfo) -> ! {
-            let banner: &[u8] = $banner;
-            if !banner.is_empty() {
-                $crate::boot_log(banner);
-            }
-            loop {
-                core::hint::spin_loop();
-            }
+        fn __exo_ring1_panic(info: &core::panic::PanicInfo) -> ! {
+            $crate::panic_exit($banner, info)
         }
     };
 }
 
-/// Declares a canonical `#![no_std]` Ring 1 `#[panic_handler]` that logs `banner`
-/// (if non-empty), calls `SYS_EXIT(1)` so `init_server` can respawn the service, and spins.
+/// `#[panic_handler]` of `init_server`, that must never end: it stays, and leaves the processor to
+/// the others.
 #[macro_export]
-macro_rules! ring1_panic_exit_handler {
+macro_rules! init_panic_handler {
     ($banner:expr) => {
         #[cfg(not(test))]
         #[panic_handler]
-        fn __exo_ring1_panic(_info: &core::panic::PanicInfo) -> ! {
-            let banner: &[u8] = $banner;
-            if !banner.is_empty() {
-                $crate::boot_log(banner);
-            }
-            unsafe {
-                let _ = $crate::syscall1($crate::SYS_EXIT, 1);
-            }
+        fn __exo_ring1_panic(info: &core::panic::PanicInfo) -> ! {
+            $crate::report_panic($banner, info);
             loop {
-                core::hint::spin_loop();
-            }
-        }
-    };
-}
-
-/// Dual host/`no_std` variant of [`ring1_panic_exit_handler!`].
-#[macro_export]
-macro_rules! ring1_cfg_panic_exit_handler {
-    ($banner:expr) => {
-        #[cfg(all(target_os = "none", not(test)))]
-        #[panic_handler]
-        fn __exo_ring1_panic(_info: &core::panic::PanicInfo) -> ! {
-            let banner: &[u8] = $banner;
-            if !banner.is_empty() {
-                $crate::boot_log(banner);
-            }
-            unsafe {
-                let _ = $crate::syscall1($crate::SYS_EXIT, 1);
-            }
-            loop {
-                core::hint::spin_loop();
+                // SAFETY: no argument.
+                unsafe {
+                    let _ = $crate::syscall0($crate::SYS_SCHED_YIELD);
+                }
             }
         }
     };

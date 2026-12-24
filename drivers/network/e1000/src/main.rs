@@ -612,4 +612,4 @@ fn debug_errno(prefix: &[u8], err: i64) {
     debug_write(b"\n");
 }
 
-exo_syscall_abi::ring1_panic_exit_handler!(b"");
+exo_syscall_abi::ring1_nostd_panic_handler!(b"");

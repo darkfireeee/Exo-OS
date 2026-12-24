@@ -871,7 +871,7 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
-exo_syscall_abi::ring1_panic_exit_handler!(b"vfs_server: panic
+exo_syscall_abi::ring1_nostd_panic_handler!(b"vfs_server: panic
 ");
 
 fn halt_forever() -> ! {

@@ -129,4 +129,4 @@ pub extern "C" fn _start() -> ! {
 #[cfg(not(target_os = "none"))]
 fn main() {}
 
-exo_syscall_abi::ring1_cfg_panic_exit_handler!(b"crypto_server: panic\n");
+exo_syscall_abi::ring1_panic_handler!(b"crypto_server: panic\n");

@@ -723,4 +723,4 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
     }
 }
 
-exo_syscall_abi::ring1_nostd_panic_handler!(b"init_server: panic\n");
+exo_syscall_abi::init_panic_handler!(b"init_server: panic\n");

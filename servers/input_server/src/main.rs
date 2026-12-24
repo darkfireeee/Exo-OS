@@ -87,4 +87,4 @@ pub extern "C" fn _start() -> ! {
 fn main() {}
 
 #[cfg(target_os = "none")]
-exo_syscall_abi::ring1_panic_exit_handler!(b"input_server: PANIC!\n");
+exo_syscall_abi::ring1_nostd_panic_handler!(b"input_server: PANIC!\n");
