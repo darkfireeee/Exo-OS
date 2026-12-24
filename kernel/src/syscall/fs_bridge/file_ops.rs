@@ -80,7 +80,7 @@ pub fn resize_regular_blob(blob_id: BlobId, length: u64) -> Result<(), FsBridgeE
         }
     }
 
-    blob_load::resize(blob_id, length as usize).map_err(exofs_to_bridge_error)?;
+    blob_load::set_size(blob_id, length as usize).map_err(exofs_to_bridge_error)?;
     cut_shared_frames(&blob_id, length as usize);
     Ok(())
 }
@@ -490,7 +490,7 @@ pub fn write_blob_at(
     note_write(blob_id);
 
     let start = offset as usize;
-    blob_load::write_at(blob_id, start, &input).map_err(exofs_to_bridge_error)?;
+    blob_load::write(blob_id, start, &input).map_err(exofs_to_bridge_error)?;
     sync_blob_write_to_shared_frames(&blob_id, start, &input);
     Ok(count as i64)
 }
@@ -527,7 +527,7 @@ pub fn write_blob_bytes_at(blob_id: BlobId, offset: u64, bytes: &[u8]) -> Result
     note_write(blob_id);
 
     let start = offset as usize;
-    blob_load::write_at(blob_id, start, bytes).map_err(exofs_to_bridge_error)?;
+    blob_load::write(blob_id, start, bytes).map_err(exofs_to_bridge_error)?;
     sync_blob_write_to_shared_frames(&blob_id, start, bytes);
     Ok(bytes.len() as i64)
 }
@@ -694,7 +694,7 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
         entry.cursor as usize
     };
     let end = start.checked_add(count).ok_or(FsBridgeError::NoSpace)?;
-    blob_load::write_at(entry.blob_id, start, &input).map_err(exofs_to_bridge_error)?;
+    blob_load::write(entry.blob_id, start, &input).map_err(exofs_to_bridge_error)?;
     sync_blob_write_to_shared_frames(&entry.blob_id, start, &input);
     OBJECT_TABLE
         .set_cursor(obj_fd, end as u64)

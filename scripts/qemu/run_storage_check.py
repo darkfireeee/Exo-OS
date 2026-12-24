@@ -223,6 +223,40 @@ def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     return bad
 
 
+def full_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """Programs are told that the disk is full while they write, and whatever they were not told about is kept."""
+    disk, bad = work / "full.img", []
+    make_disk(rootfs, disk, {}, 64 << 20)
+    programs = {path.name: "{} {} {}".format(*counts(path.read_bytes())) for path in (rootfs / "bin").iterdir()}
+    refused: dict[int, set[str]] = {}
+    with Machine(iso, disk, bus=bus) as vm:
+        vm.boot()
+        for turn in range(3):
+            out = vm.run(f"cp -r /bin /home/copy{turn}", 300)
+            refused[turn] = set(re.findall(r"cp: /bin/(\S+): errno -28", out))
+            if out.count("errno") != len(refused[turn]):
+                bad.append(f"copy {turn}: {out[-400:]!r}")
+        kept = sorted(set(programs) - refused[0])
+        if len(kept) < 5 or not refused[2]:
+            return [f"files refused in each copy: {[len(names) for names in refused.values()]}"]
+        for command in (f"rm /home/copy0/{kept[0]}", "echo small > /home/small", "sync"):
+            if "errno" in (out := vm.run(command, 120)):
+                bad.append(f"{command}: {out[-300:]!r}")
+    with Machine(iso, disk, bus=bus) as vm:
+        vm.boot()
+        if "small" not in (out := vm.run("cat /home/small")):
+            bad.append(f"a small file: {out[-300:]!r}")
+        for turn, names in refused.items():
+            wanted = {name: count for name, count in programs.items() if name not in names and (turn, name) != (0, kept[0])}
+            out = vm.run(f"cd /home/copy{turn}; wc *", 300) if wanted else ""
+            seen = dict(line.rsplit(" ", 1)[::-1] for line in out.splitlines() if line.count(" ") == 3)
+            if seen != wanted:
+                bad.append(f"copy {turn}: {[(name, seen.get(name)) for name in wanted if seen.get(name) != wanted[name]][:5]}, "
+                           f"and {sorted(set(seen) - set(wanted))[:5]}")
+    disk.unlink()
+    return bad
+
+
 # ── Power cuts ───────────────────────────────────────────────────────────────
 
 
@@ -348,6 +382,8 @@ def main() -> int:
             checks += [(name, lambda check=check: check(args.iso, args.rootfs, Path(tmp), args.bus))
                        for name, check in (("other disks are found and left as they are", other_disks),
                                            ("a broken disk is reported", broken_disk))]
+        checks.append(("a full disk is reported at once, and loses nothing",
+                       lambda: full_disk(args.iso, args.rootfs, Path(tmp), args.bus)))
         checks.append(("damaged catalogs, directory and file are found and repaired",
                        lambda: damaged_disk(args.iso, args.rootfs, Path(tmp), args.bus)))
         if args.cuts:

@@ -253,6 +253,46 @@ pub(crate) struct DiskGeometry {
     pub catalog_bytes: u64,
 }
 
+/// Block size and end of the data area, as last read: a program that writes must not wait for the disk, that
+/// may be busy with a save, to know how much room is left.
+static LAST_GEOMETRY: SpinLock<(u32, u64)> = SpinLock::new((0, 0));
+
+/// Blocks of the disk, for one blob that a program is about to change.
+pub(crate) struct Room {
+    pub block_size: u64,
+    pub total: u64,
+    /// Without a content, or free again after the next save.
+    pub unused: u64,
+    /// Not for files.
+    pub reserve: u64,
+    /// Those of the version of this blob that is on the disk.
+    pub given_back: u64,
+}
+
+/// `None` without a disk.
+pub(crate) fn room_for(blob_id: &BlobId) -> ExofsResult<Option<Room>> {
+    if !virtio_adapter::has_global_disk() {
+        return Ok(None);
+    }
+    ensure_catalog_loaded()?;
+    if LAST_GEOMETRY.lock().0 == 0 {
+        disk_geometry()?;
+    }
+    let (block_size, heap_end) = *LAST_GEOMETRY.lock();
+    let inner = OBJECT_STORE.inner.lock();
+    Ok(Some(Room {
+        block_size: block_size.into(),
+        total: heap_end - data_lba_start(heap_end),
+        unused: inner.unused_blocks(heap_end),
+        reserve: system_reserve(heap_end),
+        given_back: inner.map.get(blob_id).map_or(0, |old| old.allocated_blocks),
+    }))
+}
+
+fn system_reserve(heap_end: u64) -> u64 {
+    SYSTEM_RESERVE_BLOCKS.min((heap_end - data_lba_start(heap_end)) / 32)
+}
+
 fn disk_geometry() -> ExofsResult<DiskGeometry> {
     virtio_adapter::with_global_disk(|device| {
         let block_size = device.block_size();
@@ -263,6 +303,7 @@ fn disk_geometry() -> ExofsResult<DiskGeometry> {
         let heap_end =
             layout::heap_end_lba(disk_size, block_size as u64).ok_or(ExofsError::NoSpace)?;
         let copies = catalog_copy_params(heap_end).ok_or(ExofsError::NoSpace)?;
+        *LAST_GEOMETRY.lock() = (block_size, heap_end);
         Ok(DiskGeometry {
             block_size,
             heap_end,
@@ -519,6 +560,13 @@ impl ObjectStoreInner {
         Ok(())
     }
 
+    /// Without a content, or waiting for a durable catalog to be free again.
+    fn unused_blocks(&self, heap_end: u64) -> u64 {
+        let waiting = self.deferred_free.iter().map(|d| d.extent.blocks);
+        self.free_extents.iter().map(|e| e.blocks).chain(waiting).sum::<u64>()
+            + heap_end.saturating_sub(self.next_lba.max(data_lba_start(heap_end)))
+    }
+
     fn take_free_extent(&mut self, needed_blocks: u64, heap_end: u64) -> Option<u64> {
         if needed_blocks == 0 {
             return None;
@@ -676,12 +724,8 @@ impl ObjectStore {
         deletes: &[BlobId],
         geometry: &DiskGeometry,
     ) -> bool {
-        let first_block = data_lba_start(geometry.heap_end);
-        let reserve = SYSTEM_RESERVE_BLOCKS.min((geometry.heap_end - first_block) / 32);
         let inner = self.inner.lock();
-        let waiting = inner.deferred_free.iter().map(|d| d.extent.blocks);
-        let unused = inner.free_extents.iter().map(|e| e.blocks).chain(waiting).sum::<u64>()
-            + geometry.heap_end.saturating_sub(inner.next_lba.max(first_block));
+        let unused = inner.unused_blocks(geometry.heap_end);
         let taken: u64 = writes
             .iter()
             .filter_map(|w| inner.active_index(w.write_id))
@@ -695,7 +739,7 @@ impl ObjectStore {
             .filter_map(|blob| inner.map.get(blob))
             .map(|old| old.allocated_blocks)
             .sum();
-        given_back >= taken || unused.saturating_add(given_back) >= reserve
+        given_back >= taken || unused.saturating_add(given_back) >= system_reserve(geometry.heap_end)
     }
 
     /// Makes a group of finished writes and deletions visible in one single step.

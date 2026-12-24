@@ -8,9 +8,11 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::epoch_commit::commit_and_wait;
 use super::object_store;
 use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
+use crate::fs::exofs::storage::virtio_adapter::has_global_disk;
 
 /// Brings a blob into the cache. `false` if it exists neither there nor on the disk.
 pub(crate) fn load_into_cache(blob_id: &BlobId) -> ExofsResult<bool> {
@@ -83,6 +85,58 @@ pub(crate) fn resize(blob_id: BlobId, size: usize) -> ExofsResult<()> {
             result => return result,
         }
     }
+}
+
+/// `NoSpace` if the disk cannot take this blob with `size` bytes beside all that is not saved yet. A program
+/// then knows that its file does not fit while it writes it, not once it has ended.
+///
+/// `just_saved`: what is still not saved did not fit, and must not stop the others.
+fn check_room(blob_id: &BlobId, size: usize, just_saved: bool) -> ExofsResult<()> {
+    let grows = BLOB_CACHE.len(blob_id).is_none_or(|len| size > len);
+    if blob_id.is_volatile() || !grows && BLOB_CACHE.is_dirty(blob_id) {
+        return Ok(());
+    }
+    let Some(room) = object_store::room_for(blob_id)? else { return Ok(()) };
+    let own = (size as u64).div_ceil(room.block_size);
+    let fits = |others: u64| {
+        let all = own.saturating_add(others);
+        // The new version is written before the old one gives its blocks back.
+        all <= room.unused && (room.given_back >= own || all + room.reserve <= room.unused + room.given_back)
+    };
+    // First as if nothing in the cache were saved: known without looking at each blob.
+    let cached = BLOB_CACHE.used_bytes() / room.block_size + BLOB_CACHE.n_entries() as u64;
+    if fits(cached) || just_saved && fits(0) || fits(BLOB_CACHE.unsaved_blocks(room.block_size, blob_id)) {
+        Ok(())
+    } else {
+        Err(ExofsError::NoSpace)
+    }
+}
+
+/// Runs `change`, that gives `size` bytes to a blob, if there is room for it.
+fn with_room<T>(blob_id: BlobId, size: usize, change: impl Fn() -> ExofsResult<T>) -> ExofsResult<T> {
+    let attempt = |just_saved| check_room(&blob_id, size, just_saved).and_then(|()| change());
+    match attempt(false) {
+        Err(ExofsError::NoSpace) if has_global_disk() => {
+            // A save gives back the room of what was removed, and what is saved can leave the memory. If it
+            // fails, the second attempt fails as well, and says it.
+            let _ = commit_and_wait();
+            attempt(true)
+        }
+        result => result,
+    }
+}
+
+/// [`write_at`], for a program.
+pub(crate) fn write(blob_id: BlobId, offset: usize, bytes: &[u8]) -> ExofsResult<usize> {
+    load_or_create(blob_id)?;
+    let size = offset.saturating_add(bytes.len()).max(BLOB_CACHE.len(&blob_id).unwrap_or(0));
+    with_room(blob_id, size, || write_at(blob_id, offset, bytes))
+}
+
+/// [`resize`], for a program.
+pub(crate) fn set_size(blob_id: BlobId, size: usize) -> ExofsResult<()> {
+    load_or_create(blob_id)?;
+    with_room(blob_id, size, || resize(blob_id, size))
 }
 
 /// Brings a blob into the cache, empty if it does not exist.

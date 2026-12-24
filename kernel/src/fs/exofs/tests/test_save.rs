@@ -70,6 +70,21 @@ fn write_file(path: &str, data: &[u8]) {
     fs_close(fd, PID).expect("close");
 }
 
+/// As `write_file`, but nobody asks whether the disk has room: so do the pages that programs share.
+fn write_unasked(path: &str, data: &[u8]) {
+    write_file(path, &[]);
+    blob_load::write_at(blob_of(path), 0, data).expect("write");
+}
+
+/// What a program gets when it creates a file. The file is there in any case.
+fn try_to_write(path: &str, data: &[u8]) -> Result<(), FsBridgeError> {
+    let flags = open_flags::O_RDWR | open_flags::O_CREAT;
+    let fd = fs_open(path.as_bytes(), flags, 0o644, PID).expect("open for write") as u32;
+    let written = fs_write(fd, data.as_ptr() as u64, data.len(), PID);
+    fs_close(fd, PID).expect("close");
+    written.map(|n| assert_eq!(n as usize, data.len()))
+}
+
 fn mkdir(path: &str) {
     fs_mkdir(path.as_bytes(), 0o755, PID).expect("mkdir");
 }
@@ -973,7 +988,7 @@ fn a_file_too_big_for_the_disk_does_not_stop_the_others() {
     mkdir("/d");
     write_file("/d/old", &bytes(9, 100));
     commit();
-    write_file("/d/huge", &bytes(1, 2100 * BS));
+    write_unasked("/d/huge", &bytes(1, 2100 * BS));
     write_file("/d/old", &bytes(8, 200));
     for i in 0..20u8 {
         write_file(&format!("/d/p{i}"), &bytes(i, 100));
@@ -997,7 +1012,7 @@ fn an_update_that_does_not_fit_keeps_the_old_version() {
     start();
     write_file("/big", &bytes(1, 1200 * BS));
     commit();
-    write_file("/big", &bytes(2, 1200 * BS));
+    write_unasked("/big", &bytes(2, 1200 * BS));
     assert_eq!(commit_current_epoch().err(), Some(ExofsError::NoSpace));
     assert_eq!(fs_sync(PID), Err(FsBridgeError::NoSpace), "sync must report it");
     assert_store_accounting(HEAP_END, false);
@@ -1018,7 +1033,7 @@ fn files_never_take_the_last_blocks() {
     let mut size = 1024;
     let mut n = 0;
     while size > 0 {
-        write_file(&format!("/d0/f{n}"), &bytes(n as u8, size * BS));
+        write_unasked(&format!("/d0/f{n}"), &bytes(n as u8, size * BS));
         if commit_current_epoch().is_err() {
             fs_unlink(format!("/d0/f{n}").as_bytes(), PID).expect("unlink");
             commit();
@@ -1054,8 +1069,77 @@ fn a_file_can_be_rewritten_with_little_space_left() {
     commit();
     simulate_reboot();
     assert_eq!(read("/conf"), Some(bytes(2, 100)));
-    write_file("/more", &bytes(3, 100));
+    write_unasked("/more", &bytes(3, 100));
     assert_eq!(commit_current_epoch().err(), Some(ExofsError::NoSpace), "but nothing can be added");
+    teardown();
+}
+
+/// A program learns that its file does not fit while it writes it, and whatever was accepted is kept.
+#[test]
+fn a_write_that_the_disk_cannot_take_is_refused_at_once() {
+    start();
+    mkdir("/d");
+    let (mut kept, mut refused) = (BTreeMap::new(), 0);
+    for n in 0..200u32 {
+        let (path, data) = (format!("/d/f{n}"), bytes(n as u8, (n as usize * 7 % 30 + 1) * BS - 50));
+        match try_to_write(&path, &data) {
+            Ok(()) => drop(kept.insert(path, data)),
+            Err(error) => {
+                assert_eq!(error, FsBridgeError::NoSpace);
+                refused += 1;
+                fs_unlink(path.as_bytes(), PID).expect("unlink");
+            }
+        }
+    }
+    assert!(kept.len() > 100 && refused > 20, "{} files, {refused} refused", kept.len());
+    assert!(free_blocks() < 64, "{} blocks left", free_blocks());
+    commit();
+    // One more byte in a file that has filled its last block needs a new version of it.
+    let (path, data) = kept.last_key_value().expect("files");
+    assert_eq!(fs_truncate(path.as_bytes(), 3000 * BS as u64, PID), Err(FsBridgeError::NoSpace));
+    assert_eq!(read(path).as_ref(), Some(data));
+    simulate_reboot();
+    for (path, data) in &kept {
+        assert!(read(path).as_ref() == Some(data), "{path}");
+    }
+    assert_eq!(names("/d").len(), kept.len());
+    teardown();
+}
+
+/// Room is not lost to files that were removed, nor to the ones that are written again and again.
+#[test]
+fn room_comes_back_without_waiting_for_a_save() {
+    start();
+    mkdir("/d");
+    for turn in 0..12u8 {
+        // More than half of the disk each time, and nobody calls `sync`.
+        try_to_write("/d/big", &bytes(turn, 1200 * BS)).unwrap_or_else(|error| panic!("turn {turn}: {error:?}"));
+        fs_unlink(b"/d/big", PID).expect("unlink");
+    }
+    for turn in 0..12u8 {
+        write_file("/d/same", &bytes(turn, 1200 * BS));
+    }
+    commit();
+    simulate_reboot();
+    assert_eq!(read("/d/same"), Some(bytes(11, 1200 * BS)));
+    teardown();
+}
+
+/// `df`: what it says is what fits.
+#[test]
+fn the_room_that_is_told_is_the_room_there_is() {
+    start();
+    write_file("/a", &bytes(1, 300 * BS));
+    let told = |_: ()| crate::syscall::fs_bridge::statfs_snapshot();
+    let before = told(());
+    assert_eq!(before.f_blocks, HEAP_END - DATA_START);
+    commit();
+    assert!(told(()).f_bfree <= before.f_bfree && told(()).f_bfree + 8 > before.f_bfree);
+    let free = told(()).f_bfree as usize;
+    assert_eq!(try_to_write("/too-big", &bytes(2, (free + 1) * BS)), Err(FsBridgeError::NoSpace));
+    assert_eq!(try_to_write("/fits", &bytes(3, (free - 8) * BS)), Ok(()));
+    commit();
+    assert!(told(()).f_bfree <= 8);
     teardown();
 }
 

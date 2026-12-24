@@ -233,7 +233,6 @@ pub const STAT_BLOCK_SIZE: i64 = 4096;
 
 pub const EXOFS_STATFS_MAGIC: u64 = 0x4558_4F46;
 
-pub const EXOFS_STATFS_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const STAT_MODE_DIR: u32 = 0o040000 | 0o755;
 
@@ -734,12 +733,17 @@ pub fn exofs_to_bridge_error(err: ExofsError) -> FsBridgeError {
 
 #[inline]
 pub fn statfs_snapshot() -> LinuxStatFs {
-    let used = BLOB_CACHE.used_bytes();
-    let total = EXOFS_STATFS_TOTAL_BYTES.max(used);
     let bsize = STAT_BLOCK_SIZE as u64;
-    let blocks = total / bsize;
-    let used_blocks = used.saturating_add(bsize - 1) / bsize;
-    let free = blocks.saturating_sub(used_blocks);
+    let nothing = BlobId::ZERO;
+    let (total, free) = match crate::fs::exofs::syscall::object_store::room_for(&nothing) {
+        Ok(Some(room)) => {
+            let taken = room.reserve + BLOB_CACHE.unsaved_blocks(room.block_size, &nothing);
+            (room.total * room.block_size, room.unused.saturating_sub(taken) * room.block_size)
+        }
+        // Without a disk, files live in memory.
+        _ => (BLOB_CACHE.max_bytes(), BLOB_CACHE.max_bytes().saturating_sub(BLOB_CACHE.used_bytes())),
+    };
+    let (blocks, free) = (total / bsize, free / bsize);
 
     LinuxStatFs {
         f_type: EXOFS_STATFS_MAGIC,
