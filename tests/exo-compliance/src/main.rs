@@ -1,6 +1,7 @@
 mod connections;
 mod cores;
 mod devices;
+mod inet6;
 mod phoenix_qualification;
 mod raw;
 mod security_and_phoenix;
@@ -42,6 +43,7 @@ const CASES: &[CaseSpec] = &[
     CaseSpec { tier: "T4", name: "t4_wayland_live_ipc", expect_sigsegv: false },
     CaseSpec { tier: "T5", name: "t5_tcp_loopback_1mb_and_epoll", expect_sigsegv: false },
     CaseSpec { tier: "T5", name: "t5_udp_large_dns_hostname", expect_sigsegv: false },
+    CaseSpec { tier: "T5", name: "t5_inet6", expect_sigsegv: false },
     CaseSpec { tier: "T6", name: "t6_dynamic_loader_and_musl", expect_sigsegv: false },
 ];
 
@@ -250,6 +252,7 @@ fn run_case(name: &str) -> Result<(), String> {
         "t4_wayland_live_ipc" => t4_wayland_live_ipc(),
         "t5_tcp_loopback_1mb_and_epoll" => t5_tcp_loopback_1mb_and_epoll(),
         "t5_udp_large_dns_hostname" => t5_udp_large_dns_hostname(),
+        "t5_inet6" => inet6::t5_inet6(),
         "t6_dynamic_loader_and_musl" => t6_dynamic_loader_and_musl(),
         other => Err(format!("unknown case: {other}")),
     }

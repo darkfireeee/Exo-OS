@@ -75,6 +75,12 @@ def can_make_a_link() -> bool:
     return os.geteuid() == 0 and Path("/dev/net/tun").exists()
 
 
+def linux_peer() -> Path | None:
+    """The kernel that plays the other side of IPv6: see `linux_peer.py`."""
+    path = Path(os.environ.get("EXO_LINUX_PEER", REPO / "target/linux-peer"))
+    return path if any(path.glob("boot/vmlinuz-*")) else None
+
+
 def can_play_the_air() -> bool:
     """`run_wifi_check.py` compiles hostapd, and encrypts as its card would."""
     return shutil.which("gcc") is not None and importlib.util.find_spec("cryptography") is not None
@@ -148,6 +154,7 @@ def checks() -> list[Check]:
               "--kernel", PURE_KERNEL),
         bench("network", "run_network_check.py", "--iso", PURE),
         *([bench("link", "run_link_check.py", "--iso", PURE)] if can_make_a_link() else []),
+        *([bench("ipv6", "run_ipv6_check.py", "--iso", PURE, "--linux", linux_peer())] if linux_peer() else []),
         *([bench("time", "run_time_check.py", "--iso", PURE)] if shutil.which("chronyd") and shutil.which("faketime") else []),
         bench("shell", "run_shell_check.py", "--iso", PURE),
         bench("stop-and-journal", "run_journal_check.py", "--iso", PURE, "--root", PURE_ROOT),

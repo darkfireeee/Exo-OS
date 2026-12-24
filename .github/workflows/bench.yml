@@ -87,6 +87,7 @@ jobs:
           - { name: boot, checks: "verified-boot,verified-boot-nvme,signed-iso" }
           - { name: storage, checks: "storage,storage-nvme,storage-sata,storage-ide" }
           - { name: network, checks: "network,time,shell" }
+          - { name: ipv6, checks: "ipv6" }
           - { name: bochs, checks: "bochs" }
           - { name: phoenix, checks: "phoenix-*" }
     name: ${{ matrix.name }}
@@ -106,12 +107,17 @@ jobs:
         with:
           name: images
       - run: tar --zstd -xf images.tar.zst
+      # Some benches build disks and policies of their own.
+      - run: make fetch
       - if: matrix.name == 'bochs'
         uses: actions/cache/restore@v4
         with:
           path: ~/bochs
           key: bochs-${{ hashFiles('tools/ci/build_bochs.sh') }}
           fail-on-cache-miss: true
+      # The other side of the network: the kernel of Linux, in a machine of its own.
+      - if: matrix.name == 'ipv6'
+        run: bash tools/ci/get_linux_peer.sh target/linux-peer
       # One bench at a time: each one uses the four processors of the machine.
       - run: python3 scripts/verify_base.py --jobs 1 --only "${{ matrix.checks }}"
         env:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import ipaddress
 import re
 import shutil
 import socket
@@ -103,18 +104,20 @@ def build(work: Path, own: Path) -> Path:
 
 
 class Host:
-    """The other side of the network."""
+    """The other side of the network: listens on `address`, that the guest sees as `seen_as`."""
 
-    def __init__(self, work: Path, address: str = "127.0.0.1") -> None:
+    def __init__(self, work: Path, address: str = "127.0.0.1", seen_as: str = HOST) -> None:
         self.work = work
+        self.seen_as = ipaddress.ip_address(seen_as)
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
         self.asked: list[str] = []
         self.reached: list[int] = []
-        self.dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.dns = socket.socket(family, socket.SOCK_DGRAM)
         self.dns.bind((address, DNS))
         threading.Thread(target=self._dns, daemon=True).start()
         for port, handler in ((TLS, lambda s: self._https(s, "api")), (FORBIDDEN, lambda s: None),
                               (TLS_UNKNOWN, lambda s: self._https(s, "unknown")), (CA_PORT, self._sign)):
-            listener = socket.create_server((address, port))
+            listener = socket.create_server((address, port), family=family)
             threading.Thread(target=self._serve, args=(listener, port, handler), daemon=True).start()
 
     def _dns(self) -> None:
@@ -130,10 +133,12 @@ class Host:
         name, end = ".".join(labels).lower(), at + 5
         self.asked.append(name)
         known = name.endswith(".exo.test")
-        answer = b"\xc0\x0c\x00\x01\x00\x01" + (600).to_bytes(4, "big") + b"\x00\x04" + socket.inet_aton(HOST)
-        head = query[:2] + (b"\x81\x80" if known else b"\x81\x83") + b"\x00\x01"
-        head += (b"\x00\x01" if known else b"\x00\x00") + b"\x00\x00\x00\x00"
-        return head + query[12:end] + (answer if known else b"")
+        kind, data = b"\0\1" if self.seen_as.version == 4 else b"\0\x1c", self.seen_as.packed
+        answer = b"\xc0\x0c" + kind + b"\0\1" + (600).to_bytes(4, "big") + len(data).to_bytes(2, "big") + data
+        if not known or query[end - 4:end - 2] != kind:
+            answer = b""
+        head = query[:2] + (b"\x81\x80" if known else b"\x81\x83") + b"\0\1" + bytes([0, bool(answer), 0, 0, 0, 0])
+        return head + query[12:end] + answer
 
     def _serve(self, listener: socket.socket, port: int, handler) -> None:
         while True:
@@ -190,20 +195,20 @@ def ask_guest(work: Path, port: int, address: str = "127.0.0.1") -> str:
             return f"{tls.version()} {page.decode()}"
 
 
-def works_again(vm: Machine, host: Host, timeout: float = 60) -> str | None:
+def works_again(vm: Machine, host: Host, timeout: float = 60, address: str = HOST) -> str | None:
     """Waits for TLS to work, then checks that the policy still holds. None if all is well."""
     deadline = time.time() + timeout
     while "200 OK" not in (out := vm.run(f"tlsget api.exo.test {TLS}")):
         if time.time() > deadline:
             return f"no TLS after {timeout:.0f} s: {out}"
         time.sleep(2)
-    out = vm.run(f"tcping {HOST} {FORBIDDEN}") + vm.run("resolve secret.other.test 443")
+    out = vm.run(f"tcping {address} {FORBIDDEN}") + vm.run("resolve secret.other.test 443")
     if out.count("errno -13") != 2 or FORBIDDEN in host.reached or any("other" in name for name in host.asked):
         return f"the policy no longer holds: {out}"
     return None
 
 
-def kill_and_check(vm: Machine, host: Host, victim: str) -> str | None:
+def kill_and_check(vm: Machine, host: Host, victim: str, address: str = HOST) -> str | None:
     """Kills a process (`ps` cuts names after 16 characters). None if the network is back."""
     mark = len(vm.log())
     pid = re.search(rf"^(\d+)\s+{victim}", vm.run("ps"), re.M)
@@ -211,7 +216,7 @@ def kill_and_check(vm: Machine, host: Host, victim: str) -> str | None:
         return "not running"
     vm.run(f"kill {pid.group(1)}")
     time.sleep(1)
-    wrong = works_again(vm, host)
+    wrong = works_again(vm, host, address=address)
     if b"cannot register" in vm.log()[mark:]:
         return "a restarted server could not register its name"
     return wrong

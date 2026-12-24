@@ -38,11 +38,13 @@ DATA = b"".join(struct.pack("<Q", i * 0x9E3779B97F4A7C15 & (1 << 64) - 1) for i 
 class Peer:
     """Sends or receives on the Linux side, and times it."""
 
-    def __init__(self) -> None:
-        self.received = b""
+    def __init__(self, address: str = link.HOST) -> None:
+        self.received = 0
+        self.largest = 0  # piece of TCP, as both sides have agreed
         self.seconds = 0.0
         self.cut = 0
-        self.listeners = [socket.create_server((link.HOST, port)) for port in (SOURCE, SINK, CUTTER)]
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        self.listeners = [socket.create_server((address, port), family=family) for port in (SOURCE, SINK, CUTTER)]
         for listener, work in zip(self.listeners, (self._send, self._receive, self._cut)):
             threading.Thread(target=self._serve, args=(listener, work), daemon=True).start()
 
@@ -53,6 +55,7 @@ class Peer:
             except OSError:
                 return
             with conn:
+                self.largest = conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
                 conn.settimeout(120)
                 try:
                     work(conn)
