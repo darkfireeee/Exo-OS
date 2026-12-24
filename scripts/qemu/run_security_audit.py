@@ -261,8 +261,12 @@ def run_live_security_audit(
         exit_deadline = time.time() + timeout_s
         qemu_rc: int | None = None
         printed: set[str] = set()
+        said = 0
         while time.time() < exit_deadline:
             chunk = e9_bytes()[start_pos:].decode("utf-8", "replace")
+            if len(chunk) != said:
+                # Some cases fill the memory or the table of processes: slow on a busy host, but never silent.
+                said, exit_deadline = len(chunk), time.time() + timeout_s
             for line in chunk.splitlines():
                 if ("[EXO_SEC]" in line or "[EXO_PHOENIX_SLA]" in line) and line not in printed:
                     printed.add(line)
@@ -320,7 +324,7 @@ def main() -> int:
     ap.add_argument("--skip-s0", action="store_true")
     ap.add_argument("--smp", type=int, default=1)
     ap.add_argument("--accel", default="auto", choices=["auto", "tcg", "kvm"])
-    ap.add_argument("--timeout", type=int, default=240)
+    ap.add_argument("--timeout", type=int, default=240, help="seconds without any output")
     args = ap.parse_args()
 
     os.chdir(REPO_ROOT)
