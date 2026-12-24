@@ -41,6 +41,8 @@ struct Mapping {
     base_lba: u64,
     allocated_blocks: u64,
     size_bytes: u64,
+    /// CRC32C of the content, never 0 (`object_store.rs`).
+    checksum: u32,
 }
 
 struct PayloadBlob {
@@ -498,11 +500,24 @@ fn write_payload_blobs(
             base_lba: next_lba,
             allocated_blocks: blocks,
             size_bytes: payload.data.len() as u64,
+            checksum: if blocks == 0 { 0 } else { content_checksum(&payload.data) },
         });
         next_lba = end_lba;
     }
 
     Ok(mappings)
+}
+
+/// CRC32C, where 0 would mean "unknown".
+fn content_checksum(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
+        }
+    }
+    if crc == u32::MAX { u32::MAX } else { !crc }
 }
 
 fn data_lba_start(heap_end_lba: u64) -> u64 {
@@ -589,7 +604,7 @@ fn serialize_object_catalog_v2(
         push_u64(&mut buf, mapping.allocated_blocks);
         push_u64(&mut buf, mapping.size_bytes);
         push_u32(&mut buf, DEVICE_BLOCK_SIZE as u32);
-        push_u32(&mut buf, 0);
+        push_u32(&mut buf, mapping.checksum);
     }
     debug_assert_eq!(buf.len(), payload_len);
 
@@ -822,18 +837,21 @@ mod tests {
                 base_lba: 2048,
                 allocated_blocks: 1,
                 size_bytes: 123,
+                checksum: 0,
             },
             Mapping {
                 blob_id: [0x22; 32],
                 base_lba: 2049,
                 allocated_blocks: 2,
                 size_bytes: 5000,
+                checksum: 0,
             },
             Mapping {
                 blob_id: [0x33; 32],
                 base_lba: 2051,
                 allocated_blocks: 3,
                 size_bytes: 12288,
+                checksum: 0,
             },
         ];
         let next_lba = 2054u64;
@@ -916,5 +934,12 @@ mod tests {
         reader.read_exact(&mut read_a).unwrap();
         let expected_a = serialize_object_catalog_v2(&mappings, next_lba, 2).unwrap();
         assert_eq!(read_a, expected_a);
+    }
+
+    #[test]
+    fn checksums_are_those_of_the_kernel() {
+        // Test vector of RFC 3720, and the value kept for "unknown".
+        assert_eq!(content_checksum(b"123456789"), 0xE306_9283);
+        assert_ne!(content_checksum(b""), 0);
     }
 }

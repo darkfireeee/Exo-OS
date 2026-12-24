@@ -487,6 +487,7 @@ pub fn write_blob_at(
         return Err(FsBridgeError::OpNotPermitted);
     }
     update_blob_exec_policy(blob_id, BLOB_EXEC_WRITTEN_RUNTIME, BLOB_EXEC_TRUSTED_SYSTEM);
+    note_write(blob_id);
 
     let start = offset as usize;
     blob_load::write_at(blob_id, start, &input).map_err(exofs_to_bridge_error)?;
@@ -523,6 +524,7 @@ pub fn write_blob_bytes_at(blob_id: BlobId, offset: u64, bytes: &[u8]) -> Result
         return Err(FsBridgeError::OpNotPermitted);
     }
     update_blob_exec_policy(blob_id, BLOB_EXEC_WRITTEN_RUNTIME, BLOB_EXEC_TRUSTED_SYSTEM);
+    note_write(blob_id);
 
     let start = offset as usize;
     blob_load::write_at(blob_id, start, bytes).map_err(exofs_to_bridge_error)?;

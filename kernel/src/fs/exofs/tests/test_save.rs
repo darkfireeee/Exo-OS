@@ -21,6 +21,7 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::path::path_component::validate_component;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
+use crate::fs::exofs::syscall::attributes::{self, Attributes};
 use crate::fs::exofs::syscall::blob_load;
 use crate::fs::exofs::syscall::epoch_commit::{commit_current_epoch, current_epoch};
 use crate::fs::exofs::syscall::object_fd::open_flags;
@@ -28,8 +29,9 @@ use crate::fs::exofs::syscall::object_store::{self, OBJECT_STORE};
 use crate::syscall::fs_bridge::file_ops::copy_blob_to_user;
 use crate::syscall::fs_bridge::path_ops::resolution::{load_path_index, path_entry};
 use crate::syscall::fs_bridge::{
-    fs_bridge_init, fs_close, fs_fsync, fs_ftruncate, fs_link, fs_mkdir, fs_open, fs_pipe2, fs_read,
-    fs_rename, fs_rmdir, fs_symlink, fs_sync, fs_truncate, fs_unlink, fs_write, FsBridgeError,
+    fs_bridge_init, fs_chmod, fs_chown, fs_close, fs_fsync, fs_ftruncate, fs_link, fs_mkdir, fs_open, fs_pipe2, fs_read,
+    fs_rename, fs_rmdir, fs_symlink, fs_sync, fs_truncate, fs_unlink, fs_write, upsert_times, FsBridgeError,
+    LinuxTimespec,
 };
 
 const BS: usize = 4096;
@@ -140,8 +142,11 @@ fn check_blocks_after_boot() {
     assert_store_accounting(HEAP_END, false);
 }
 
+/// Blobs on the disk, without the list of rights and dates that is always there.
 fn mapped_blobs() -> usize {
-    OBJECT_STORE.test_accounting_snapshot().mappings.len()
+    let list = BlobId::from_bytes_blake3(b"exofs:attributes");
+    let list = usize::from(object_store::lookup_mapping(&list).expect("lookup").is_some());
+    OBJECT_STORE.test_accounting_snapshot().mappings.len() - list
 }
 
 fn blob_of(path: &str) -> BlobId {
@@ -2134,5 +2139,79 @@ fn native_calls_read_a_large_file() {
     let frozen = blob_load::freeze(&blob).expect("load").expect("exists");
     assert_eq!(frozen.len(), LARGE);
     assert_eq!(frozen.content_hash(), BlobId::from_bytes_blake3(&data));
+    teardown();
+}
+
+/// Content, mode, owner and date of a file.
+fn everything_about(path: &str) -> (Option<Vec<u8>>, Attributes) {
+    (read(path), attributes::get(&blob_of(path)).expect("attributes"))
+}
+
+#[test]
+fn rights_and_dates_survive_a_restart_and_match_the_content_at_every_cut() {
+    let dev = start();
+    let date = |day: i64| Some(LinuxTimespec { tv_sec: day * 86_400, tv_nsec: 5 });
+    write_file("/secret", &bytes(1, 3 * BS));
+    fs_chmod(b"/secret", 0o600, PID).expect("chmod");
+    fs_chown(b"/secret", 1000, 100, PID).expect("chown");
+    upsert_times(blob_of("/secret"), date(3), date(4));
+    write_file("/other", b"untouched");
+    commit();
+    let before = everything_about("/secret");
+    assert_eq!((before.1.mode, before.1.uid, before.1.gid), (0o100_600, 1000, 100));
+    simulate_reboot();
+    assert_eq!(everything_about("/secret"), before);
+    let other = everything_about("/other");
+    assert!(other.1.modified.seconds >= 0 && other.1.uid == 0);
+
+    // New content and new rights, in the same save.
+    let image = dev.snapshot_storage();
+    write_file("/secret", &bytes(2, 2 * BS));
+    fs_chmod(b"/secret", 0o644, PID).expect("chmod");
+    upsert_times(blob_of("/secret"), date(5), date(6));
+    let after = everything_about("/secret");
+    dev.clear_ordered_log();
+    commit();
+    let (mut img, mut seen_after) = (image, false);
+    for op in &dev.take_ordered_log() {
+        let OrderedOp::Write(lba, data) = op else { continue };
+        let at = *lba as usize * BS;
+        img[at..at + BS].copy_from_slice(data);
+        dev.restore_storage(&img);
+        simulate_reboot();
+        let now = everything_about("/secret");
+        assert!(now == before || now == after, "content of one version, rights of the other");
+        assert!(!seen_after || now == after);
+        seen_after = now == after;
+    }
+    assert!(seen_after);
+    teardown();
+}
+
+#[test]
+fn a_damaged_list_of_rights_loses_no_file() {
+    let dev = start();
+    write_file("/kept", b"content");
+    fs_chmod(b"/kept", 0o600, PID).expect("chmod");
+    commit();
+    let list = BlobId::from_bytes_blake3(b"exofs:attributes");
+    let place = object_store::lookup_mapping(&list).expect("lookup").expect("saved").base_lba as usize * BS;
+    let mut image = dev.snapshot_storage();
+    image[place + 20] ^= 4;
+    dev.restore_storage(&image);
+    simulate_reboot();
+    assert_eq!(read("/kept").as_deref(), Some(&b"content"[..]));
+    assert!(attributes::get(&blob_of("/kept")).is_none());
+    // The next save writes a good list again.
+    fs_chmod(b"/kept", 0o640, PID).expect("chmod");
+    commit();
+    simulate_reboot();
+    assert_eq!(everything_about("/kept").1.mode, 0o100_640);
+    // And a removed file leaves nothing in it.
+    let blob = blob_of("/kept");
+    fs_unlink(b"/kept", PID).expect("unlink");
+    commit();
+    simulate_reboot();
+    assert!(attributes::get(&blob).is_none());
     teardown();
 }

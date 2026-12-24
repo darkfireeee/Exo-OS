@@ -196,10 +196,10 @@ pub mod fs {
             1
         }
         fn uid(&self) -> u32 {
-            0
+            self.as_inner().uid
         }
         fn gid(&self) -> u32 {
-            0
+            self.as_inner().gid
         }
         fn rdev(&self) -> u64 {
             0

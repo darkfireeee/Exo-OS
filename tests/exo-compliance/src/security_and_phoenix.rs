@@ -55,6 +55,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-25", test_var25_a_fork_bomb_is_stopped),
         ("VAR-26", test_var26_the_kernel_keeps_what_is_around_its_writes),
         ("VAR-27", test_var27_a_signal_keeps_the_red_zone),
+        ("VAR-28", test_var28_private_files_stay_private),
     ];
 
     let mut pass = 0usize;
@@ -115,6 +116,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-14" => test_var14_fb_server_root_desktop_and_surface1_protected(),
                 "VAR-15" => test_var15_input_keystroke_and_tty_pgrp_hijack_denied(),
                 "VAR-16" => test_var16_privileged_ring1_control_opcodes_denied(),
+                "VAR-28" => test_var28_private_files_stay_private(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
@@ -153,6 +155,16 @@ pub fn run_security_helper(args: &[String]) -> ! {
             // Dies by a signal, so that nothing of its own cleans up.
             unsafe { syscall2(SYS_KILL, std::process::id() as u64, 9) };
             std::process::exit(44);
+        }
+        Some("sec-var28-stranger") => {
+            let uid: u64 = args.get(1).and_then(|uid| uid.parse().ok()).unwrap_or(0);
+            match var28_stranger(uid, args.get(2).map_or("", |path| path)) {
+                Ok(()) => std::process::exit(0),
+                Err(why) => {
+                    eprintln!("VAR-28: {why}");
+                    std::process::exit(1)
+                }
+            }
         }
         Some("sec-var25-bomb") => {
             let mut children = Vec::new();
@@ -2027,6 +2039,61 @@ fn test_var27_a_signal_keeps_the_red_zone() -> Result<(), String> {
         0 => Err("no signal arrived".into()),
         _ => Ok(()),
     }
+}
+
+/// Attacks the private file of someone else, then leaves one of its own.
+fn var28_stranger(uid: u64, victim: &str) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = std::ffi::CString::new(victim).map_err(|e| e.to_string())?;
+    if unsafe { syscall1(SYS_SETGID, uid) } != 0 || unsafe { syscall1(SYS_SETUID, uid) } != 0 {
+        return Err("cannot become another user".into());
+    }
+    let error = |result: std::io::Result<std::fs::File>| result.err().and_then(|e| e.raw_os_error()).unwrap_or(0) as i64;
+    let read = error(std::fs::File::open(victim));
+    let write = error(OpenOptions::new().write(true).open(victim));
+    let truncate = error(OpenOptions::new().write(true).truncate(true).open(victim));
+    if [read, write, truncate] != [EACCES.abs(); 3] {
+        return Err(format!("{victim} opened by {uid}: read {read}, write {write}, truncate {truncate}"));
+    }
+    let chmod = unsafe { syscall2(SYS_CHMOD, path.as_ptr() as u64, 0o666) };
+    let chown = unsafe { syscall3(SYS_CHOWN, path.as_ptr() as u64, uid, uid) };
+    if chmod != -EPERM.abs() || chown != -EPERM.abs() {
+        return Err(format!("{victim} taken by {uid}: chmod {chmod}, chown {chown}"));
+    }
+    let own = format!("/tmp/var28-{uid}");
+    let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&own).map_err(|e| format!("{own}: {e}"))?;
+    file.write_all(b"mine").map_err(|e| e.to_string())?;
+    let about = std::fs::metadata(&own).map_err(|e| e.to_string())?;
+    if about.uid() as u64 != uid || about.mode() & 0o777 != 0o600 || about.mtime() < 1_700_000_000 {
+        return Err(format!("{own}: uid {}, mode {:o}, date {}", about.uid(), about.mode(), about.mtime()));
+    }
+    std::fs::read(&own).map(drop).map_err(|e| format!("its own file: {e}"))
+}
+
+fn test_var28_private_files_stay_private() -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let secret = "/tmp/var28-root";
+    std::fs::write(secret, "secret").map_err(|e| format!("write: {e}"))?;
+    std::fs::set_permissions(secret, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("chmod: {e}"))?;
+    let result = (|| {
+        // The second stranger attacks the file of the first one.
+        for (uid, victim) in [("1234", secret), ("1235", "/tmp/var28-1234")] {
+            let status = spawn_helper(&["sec-var28-stranger", uid, victim])?.wait().map_err(|e| format!("wait: {e}"))?;
+            if !status.success() {
+                return Err(format!("stranger {uid}: {status}"));
+            }
+        }
+        let about = std::fs::metadata(secret).map_err(|e| format!("stat: {e}"))?;
+        let content = std::fs::read_to_string(secret).map_err(|e| format!("read: {e}"))?;
+        if about.uid() != 0 || about.mode() & 0o777 != 0o600 || content != "secret" {
+            return Err(format!("the file: uid {}, mode {:o}, {content:?}", about.uid(), about.mode()));
+        }
+        Ok(())
+    })();
+    for path in [secret, "/tmp/var28-1234", "/tmp/var28-1235"] {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 pub fn run_phoenix_bench(with_strate2_load: bool) -> ! {

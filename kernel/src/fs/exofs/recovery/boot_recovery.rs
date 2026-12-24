@@ -7,7 +7,7 @@ use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 use crate::fs::exofs::storage::{superblock, superblock_backup, virtio_adapter};
 use crate::fs::exofs::syscall::epoch_commit::{self, SlotReadOutcome};
-use crate::fs::exofs::syscall::{blob_names, object_store};
+use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
 
 /// Upper bound of the legacy boot sweep for pre-fix volumes (catalog holds at
 /// most ~8,191 entries at 2 blobs per epoch ≈ 4,095 epochs).
@@ -203,6 +203,10 @@ pub fn boot_recovery_sequence() -> ExofsResult<()> {
     // Only space is at stake: the system starts even if this record cannot be read.
     if blob_names::restore_waiting().is_err() {
         crate::fs::exofs::platform::boot_trace_pair(b'#', b'W');
+    }
+    // Every file is still there, with the default rights.
+    if attributes::restore().is_err() {
+        crate::fs::exofs::platform::boot_trace_pair(b'#', b'A');
     }
     Ok(())
 }

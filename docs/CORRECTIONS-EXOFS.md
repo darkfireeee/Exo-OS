@@ -147,11 +147,13 @@ Rien n'est perdu à cause d'elles, mais elles manquent. Chacune demande une déc
 
 - [ ] **FS-20 · Lu — Aucun outil de réparation (`fsck`).** Un dossier déjà abîmé, ou la place perdue par FS-06 et FS-07 sur un
   disque existant, le reste. Une coupure au moment exact où un fichier est créé peut aussi laisser un contenu vide sans nom.
-- [ ] **FS-21 · Lu — Aucune somme de contrôle sur le contenu des fichiers.** Demande un changement du format du disque.
+- [x] **FS-21 · Lu — Aucune somme de contrôle sur le contenu des fichiers.**
+  *Corrigé :* CRC32C de chaque fichier, dans un champ libre du catalogue ; un fichier abîmé donne une erreur au lieu d'un faux contenu. Les disques d'avant restent lisibles, sans contrôle tant que le fichier n'est pas réécrit. Ne protège pas d'une modification voulue : voir SEC-05.
 - [ ] **FS-22 · Lu — Chiffrement inutilisable.** Rien ne déverrouille un volume (`unlock_encrypted_volume` sans appelant), et la
   même suite chiffrante sert pour deux versions d'un même fichier. **À corriger avant toute activation.**
 - [ ] **FS-23 · Lu — Instantanés et relations entre objets en mémoire seulement**, perdus au redémarrage.
-- [ ] **FS-24 · Lu — Droits et dates des fichiers en mémoire seulement** (`FILE_MODE_TABLE`), perdus au redémarrage.
+- [x] **FS-24 · Exécuté — Droits et dates des fichiers en mémoire seulement**, perdus au redémarrage. Aucune date à l'écriture, le numéro du processus à la place du propriétaire, et un fichier `0600` lisible par un autre utilisateur.
+  *Corrigé :* `exofs/syscall/attributes.rs`, une liste enregistrée dans le même commit que les fichiers. Coupure simulée à chaque écriture : jamais le contenu d'une version avec les droits d'une autre. Attaque VAR-28.
 - [ ] **FS-25 · Lu — Compression, déduplication et arbres d'extents non branchés.**
 
 ## 3. Limites de conception

@@ -61,7 +61,7 @@ Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
 | Numéro | Sujet |
 |---|---|
 | SEC-13, FS-31 | Partages `memfd` déjà ouverts après un scellement ; mémoire des `mmap` partagés jamais rendue |
-| FS-20 à FS-25 | Réparation, chiffrement, sommes de contrôle du contenu, droits et dates persistants, instantanés, compression |
+| FS-20, FS-22, FS-23, FS-25 | Réparation, chiffrement, instantanés, compression |
 | HW-08 | Protection matérielle du flot de contrôle (CET) coupée |
 | PHX-05, PHX-07 à PHX-09 | Kernel B ne tourne pas ; test F1 peu probant ; reconstruction par la forge ; limites de la mise à mort |
 | Réseau | IPv4 seulement, pas de mTLS, clés publiques de test à remplacer, pas de barrière dans les pilotes |

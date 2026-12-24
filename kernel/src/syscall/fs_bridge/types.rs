@@ -343,43 +343,6 @@ pub fn errno_to_fs_error(errno: i64) -> FsBridgeError {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct ModeRecord {
-    pub blob_id: BlobId,
-    pub mode: u32,
-}
-
-pub static FILE_MODE_TABLE: Mutex<Vec<ModeRecord>> = Mutex::new(Vec::new());
-
-pub fn upsert_mode(blob_id: BlobId, mode: u32) {
-    let mut table = FILE_MODE_TABLE.lock();
-    for record in table.iter_mut() {
-        if record.blob_id == blob_id {
-            record.mode = mode;
-            return;
-        }
-    }
-    if table.try_reserve(1).is_ok() {
-        table.push(ModeRecord { blob_id, mode });
-    }
-}
-
-pub fn stored_mode(blob_id: &BlobId) -> Option<u32> {
-    FILE_MODE_TABLE
-        .lock()
-        .iter()
-        .find(|record| record.blob_id == *blob_id)
-        .map(|record| record.mode)
-}
-
-pub fn remove_mode(blob_id: &BlobId) {
-    let mut table = FILE_MODE_TABLE.lock();
-    if let Some(pos) = table.iter().position(|record| record.blob_id == *blob_id) {
-        table.swap_remove(pos);
-    }
-    remove_blob_exec_policy(blob_id);
-}
-
 /// S2: Per-blob execution trust & mount policy metadata for `mmap(PROT_EXEC)`.
 pub const BLOB_EXEC_TRUSTED_SYSTEM: u8 = 1 << 0;
 pub const BLOB_EXEC_NOEXEC_MOUNT: u8 = 1 << 1;
@@ -533,53 +496,6 @@ pub struct LinuxTimespec {
 pub struct LinuxTimeval {
     pub tv_sec: i64,
     pub tv_usec: i64,
-}
-
-#[derive(Clone, Copy)]
-pub struct TimeRecord {
-    pub blob_id: BlobId,
-    pub atim: LinuxTimespec,
-    pub mtim: LinuxTimespec,
-}
-
-pub static FILE_TIMES_TABLE: Mutex<Vec<TimeRecord>> = Mutex::new(Vec::new());
-
-pub fn upsert_times(blob_id: BlobId, atim: Option<LinuxTimespec>, mtim: Option<LinuxTimespec>) {
-    let mut table = FILE_TIMES_TABLE.lock();
-    for record in table.iter_mut() {
-        if record.blob_id == blob_id {
-            if let Some(a) = atim {
-                record.atim = a;
-            }
-            if let Some(m) = mtim {
-                record.mtim = m;
-            }
-            return;
-        }
-    }
-    if table.try_reserve(1).is_ok() {
-        table.push(TimeRecord {
-            blob_id,
-            atim: atim.unwrap_or_default(),
-            mtim: mtim.unwrap_or_default(),
-        });
-    }
-}
-
-pub fn stored_times(blob_id: &BlobId) -> (LinuxTimespec, LinuxTimespec) {
-    FILE_TIMES_TABLE
-        .lock()
-        .iter()
-        .find(|record| record.blob_id == *blob_id)
-        .map(|record| (record.atim, record.mtim))
-        .unwrap_or_default()
-}
-
-pub fn remove_times(blob_id: &BlobId) {
-    let mut table = FILE_TIMES_TABLE.lock();
-    if let Some(pos) = table.iter().position(|record| record.blob_id == *blob_id) {
-        table.swap_remove(pos);
-    }
 }
 
 #[repr(C)]
@@ -874,18 +790,18 @@ pub fn blocks_for_size(size: u64) -> i64 {
 pub fn linux_stat_for_blob_meta(
     blob_id: BlobId,
     size: u64,
-    owner_uid: u32,
     kind: u8,
     is_dir: bool,
 ) -> LinuxStat {
     let (atim, mtim) = stored_times(&blob_id);
+    let owner = crate::fs::exofs::syscall::attributes::get(&blob_id).unwrap_or_default();
     LinuxStat {
         st_dev: 0,
         st_ino: inode_from_blob_id(&blob_id),
         st_nlink: 1,
         st_mode: stat_mode_for_blob(&blob_id, kind, is_dir),
-        st_uid: owner_uid,
-        st_gid: owner_uid,
+        st_uid: owner.uid,
+        st_gid: owner.gid,
         __pad0: 0,
         st_rdev: 0,
         st_size: size as i64,
@@ -902,11 +818,10 @@ pub fn linux_stat_for_blob_meta(
 pub fn linux_statx_for_blob_meta(
     blob_id: BlobId,
     size: u64,
-    owner_uid: u32,
     kind: u8,
     is_dir: bool,
 ) -> LinuxStatx {
-    let stat = linux_stat_for_blob_meta(blob_id, size, owner_uid, kind, is_dir);
+    let stat = linux_stat_for_blob_meta(blob_id, size, kind, is_dir);
     linux_statx_from_stat(stat)
 }
 

@@ -495,7 +495,7 @@ fn heap_bound_free_extent_overflow() {
     // Hand-craft a catalog where next_lba = 4096 (beyond heap_end_lba = 4094)
     // and a single free extent covers 4092..4096 (2 valid blocks + 2 reserved blocks).
     let filler_id = test_blob_id(2_000);
-    let filler_mapping = PersistedBlobMapping {
+    let filler_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
         allocated_blocks: 4092 - 2048,
         size_bytes: (4092 - 2048) * BLOCK_SIZE_4K as u64,
@@ -562,7 +562,7 @@ fn heap_bound_legacy_blob_in_reserved_zone() {
         &raw_bytes,
         BLOCK_SIZE_4K as usize,
     );
-    let legacy_mapping = PersistedBlobMapping {
+    let legacy_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: HEAP_END_LBA_4K,
         allocated_blocks: 2,
         size_bytes: raw_bytes.len() as u64,
@@ -699,7 +699,7 @@ fn heap_bound_fake_epoch_in_reserved_blob() {
         &raw_on_disk,
         BLOCK_SIZE_4K as usize,
     );
-    let legacy_mapping = PersistedBlobMapping {
+    let legacy_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: HEAP_END_LBA_4K,
         allocated_blocks: 2,
         size_bytes: raw_on_disk.len() as u64,
@@ -786,7 +786,7 @@ fn heap_bound_fake_superblock_in_reserved_blob() {
         &raw_on_disk,
         bs,
     );
-    let legacy_mapping = PersistedBlobMapping {
+    let legacy_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: HEAP_END_LBA_4K,
         allocated_blocks: 2,
         size_bytes: raw_on_disk.len() as u64,
@@ -897,7 +897,7 @@ fn heap_bound_cleanup_legacy_zeroes() {
         &raw_on_disk,
         bs,
     );
-    let stale_mapping = PersistedBlobMapping {
+    let stale_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: HEAP_END_LBA_4K,
         allocated_blocks: 2,
         size_bytes: raw_on_disk.len() as u64,

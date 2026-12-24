@@ -19,6 +19,7 @@ pub mod special;
 pub mod file_ops;
 pub mod path_ops;
 pub mod poll;
+pub mod rights;
 
 #[cfg(test)]
 pub mod tests;
@@ -30,6 +31,7 @@ pub use special::*;
 pub use file_ops::*;
 pub use path_ops::*;
 pub use poll::*;
+pub use rights::*;
 
 /// Indicates whether the fs/ subsystem is initialized and ready.
 /// Set to `true` by `fs_bridge_init()` during boot.

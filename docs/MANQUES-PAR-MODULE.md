@@ -62,10 +62,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Réparation (`fsck`) | ❌ | 1 | FS-20 |
-| Somme de contrôle du contenu des fichiers | ❌ | 1 | FS-21 : un disque qui s'abîme ne se voit pas |
-| Droits et dates gardés au redémarrage | ❌ | 2 | FS-24 |
-| Droits selon le propriétaire | ◐ | 2 | À lire un fichier `0600`, un autre utilisateur n'est pas refusé (`path_ops/operations.rs:168`). Sans effet tant que tout tourne en `uid 0` |
+| Réparation (`fsck`) | ❌ | 1 | FS-20. Un fichier abîmé est maintenant signalé (FS-21), mais rien ne le répare |
 | Chiffrement du disque | 🔌 | 2 | FS-22 : rien ne déverrouille un volume |
 | Monter un disque (`mount`) | ❌ | 2 | Aucun appel système |
 | FAT32, ext4 | 🔌 | 2 | Le décodage existe (`exo-fs-formats`) ; les deux serveurs répondent toujours « aucun volume » et ne sont pas lancés |

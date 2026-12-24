@@ -379,7 +379,7 @@ fn test_d3_delete_crash_safe() {
     let raw_on_disk = alloc::vec![0xA5u8; 2 * bs];
     let original_plaintext =
         write_raw_blob_blocks_and_compute_plaintext(&legacy_id, HEAP_END_LBA_4K, &raw_on_disk, bs);
-    let legacy_mapping = PersistedBlobMapping {
+    let legacy_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: HEAP_END_LBA_4K,
         allocated_blocks: 2,
         size_bytes: raw_on_disk.len() as u64,
@@ -481,7 +481,7 @@ fn test_d2_rewrite_crash_safe() {
     let raw_on_disk = alloc::vec![0xB4u8; 2 * bs];
     let original_plaintext =
         write_raw_blob_blocks_and_compute_plaintext(&legacy_id, HEAP_END_LBA_4K, &raw_on_disk, bs);
-    let legacy_mapping = PersistedBlobMapping {
+    let legacy_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: HEAP_END_LBA_4K,
         allocated_blocks: 2,
         size_bytes: raw_on_disk.len() as u64,
@@ -643,13 +643,13 @@ fn test_d3_two_ranges_crash_safe() {
     let plain_sb =
         write_raw_blob_blocks_and_compute_plaintext(&blob_sb, SB_END_LBA_4K, &raw_sb, bs);
 
-    let map_c = PersistedBlobMapping {
+    let map_c = PersistedBlobMapping { checksum: 0,
         base_lba: SLOT_C_LBA_4K,
         allocated_blocks: 1,
         size_bytes: bs as u64,
         block_size: BLOCK_SIZE_4K,
     };
-    let map_sb = PersistedBlobMapping {
+    let map_sb = PersistedBlobMapping { checksum: 0,
         base_lba: SB_END_LBA_4K,
         allocated_blocks: 1,
         size_bytes: bs as u64,
@@ -773,7 +773,7 @@ fn test_forged_epoch_in_reserved_zone_slot_c() {
     let legacy_id = test_blob_id(601);
     let _plain =
         write_raw_blob_blocks_and_compute_plaintext(&legacy_id, SLOT_C_LBA_4K, &raw_on_disk, bs);
-    let legacy_mapping = PersistedBlobMapping {
+    let legacy_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: SLOT_C_LBA_4K,
         allocated_blocks: 1,
         size_bytes: bs as u64,
@@ -857,7 +857,7 @@ fn test_forged_superblock_in_reserved_zone_sb_end() {
     let legacy_id = test_blob_id(602);
     let _plain =
         write_raw_blob_blocks_and_compute_plaintext(&legacy_id, SB_END_LBA_4K, &raw_on_disk, bs);
-    let legacy_mapping = PersistedBlobMapping {
+    let legacy_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: SB_END_LBA_4K,
         allocated_blocks: 1,
         size_bytes: bs as u64,
@@ -1037,7 +1037,7 @@ fn test_marker_out_of_zone_refused() {
     let bs = BLOCK_SIZE_4K as usize;
     let normal_id = test_blob_id(901);
     let write_id = test_blob_id(902);
-    let normal_mapping = PersistedBlobMapping {
+    let normal_mapping = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
         allocated_blocks: 1,
         size_bytes: bs as u64,
@@ -1049,7 +1049,7 @@ fn test_marker_out_of_zone_refused() {
         (
             "superblock_lba_0",
             zero_pending_marker_for_lba(0),
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: 0,
                 allocated_blocks: 1,
                 size_bytes: 0,
@@ -1059,7 +1059,7 @@ fn test_marker_out_of_zone_refused() {
         (
             "catalog_lba_64",
             zero_pending_marker_for_lba(TEST_CATALOG_LBA),
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: TEST_CATALOG_LBA,
                 allocated_blocks: 1,
                 size_bytes: 0,
@@ -1069,7 +1069,7 @@ fn test_marker_out_of_zone_refused() {
         (
             "mismatched_base_lba",
             zero_pending_marker_for_lba(SB_END_LBA_4K),
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: SLOT_C_LBA_4K,
                 allocated_blocks: 1,
                 size_bytes: 0,

@@ -193,9 +193,11 @@ pub fn fs_chmod(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
-    let _ = pid;
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
+    if !may_change_rights(&blob_id, pid) {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
     let is_dir = kind == PATH_INDEX_KIND_DIR;
     let type_bits = default_stat_mode_for_kind(kind, is_dir) & S_IFMT;
     upsert_mode(blob_id, type_bits | (mode & 0o7777));
@@ -210,6 +212,9 @@ pub fn fs_fchmod(fd: u32, mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let entry = OBJECT_TABLE
         .get(resolve_fd(pid, fd)?.handle)
         .map_err(exofs_to_bridge_error)?;
+    if !may_change_rights(&entry.blob_id, pid) {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
     let type_bits = stored_mode(&entry.blob_id)
         .map(|m| m & S_IFMT)
         .filter(|&t| t != 0)
@@ -229,9 +234,13 @@ pub fn fs_chown(path: &[u8], uid: u32, gid: u32, pid: u32) -> Result<i64, FsBrid
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
-    let _ = (uid, gid, pid);
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    let _ = path_entry(&normalized_path)?;
+    let (blob_id, _) = path_entry(&normalized_path)?;
+    // Giving a file away is for `root` only.
+    if !caller_has_root_creds(pid) {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
+    set_owner(blob_id, uid, gid);
     Ok(0)
 }
 
@@ -240,10 +249,13 @@ pub fn fs_fchown(fd: u32, uid: u32, gid: u32, pid: u32) -> Result<i64, FsBridgeE
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
-    let _ = (uid, gid);
-    let _ = OBJECT_TABLE
+    let entry = OBJECT_TABLE
         .get(resolve_fd(pid, fd)?.handle)
         .map_err(exofs_to_bridge_error)?;
+    if !caller_has_root_creds(pid) {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
+    set_owner(entry.blob_id, uid, gid);
     Ok(0)
 }
 
@@ -377,7 +389,6 @@ pub fn fs_statx(
             let statx = linux_statx_for_blob_meta(
                 entry.blob_id,
                 blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
-                pid,
                 kind,
                 is_dir,
             );
@@ -389,7 +400,6 @@ pub fn fs_statx(
             let statx = linux_statx_for_blob_meta(
                 blob_id,
                 blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
-                pid,
                 kind,
                 kind == PATH_INDEX_KIND_DIR,
             );
@@ -411,7 +421,6 @@ pub fn fs_statx(
     let statx = linux_statx_for_blob_meta(
         blob_id,
         blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
-        pid,
         kind,
         kind == PATH_INDEX_KIND_DIR,
     );
@@ -458,6 +467,10 @@ pub fn fs_utimensat(
             bid
         }
     };
+
+    if !may_change_rights(&blob_id, pid) {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
 
     let now_ns = crate::scheduler::timer::clock::realtime_ns();
     let now_ts = LinuxTimespec {

@@ -664,8 +664,16 @@ pub struct Winsize {
     pub ws_ypixel: u16,
 }
 
+/// What `ExoFsFileStat` has no room for.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileExtra {
+    pub atime_ns: u64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 #[inline]
-fn linux_stat_to_exofs(ls: &LinuxStatAbi) -> (ExoFsFileStat, u64) {
+fn linux_stat_to_exofs(ls: &LinuxStatAbi) -> (ExoFsFileStat, FileExtra) {
     let mut object_id = [0u8; 32];
     object_id[..8].copy_from_slice(&ls.st_ino.to_le_bytes());
     let atime_ns = (ls.st_atim.tv_sec.max(0) as u64)
@@ -688,12 +696,12 @@ fn linux_stat_to_exofs(ls: &LinuxStatAbi) -> (ExoFsFileStat, u64) {
             mtime_ns,
             generation: 0,
         },
-        atime_ns,
+        FileExtra { atime_ns, uid: ls.st_uid, gid: ls.st_gid },
     )
 }
 
 #[inline]
-pub fn exofs_stat_with_atime(path_cstr: &[u8], follow_symlinks: bool) -> SysResult<(ExoFsFileStat, u64)> {
+pub fn exofs_stat_with_atime(path_cstr: &[u8], follow_symlinks: bool) -> SysResult<(ExoFsFileStat, FileExtra)> {
     if path_cstr.is_empty() {
         return Err(SysError::ENOENT);
     }
@@ -748,7 +756,7 @@ pub fn exofs_stat_with_atime(path_cstr: &[u8], follow_symlinks: bool) -> SysResu
                 mtime_ns: 0,
                 generation: resolved.epoch_id,
             },
-            0,
+            FileExtra::default(),
         ))
     })
 }
@@ -764,7 +772,7 @@ pub fn exofs_lstat(path_cstr: &[u8]) -> SysResult<ExoFsFileStat> {
 }
 
 #[inline]
-pub fn exofs_fstat_with_atime(fd: i32) -> SysResult<(ExoFsFileStat, u64)> {
+pub fn exofs_fstat_with_atime(fd: i32) -> SysResult<(ExoFsFileStat, FileExtra)> {
     let mut ls = LinuxStatAbi::default();
     let ret_posix = unsafe {
         syscall2(
@@ -785,7 +793,7 @@ pub fn exofs_fstat_with_atime(fd: i32) -> SysResult<(ExoFsFileStat, u64)> {
                     EXOFS_STAT_LEN as u64,
                 )
             };
-            decode_ret(ret_obj).map(|_| (st, st.mtime_ns))
+            decode_ret(ret_obj).map(|_| (st, FileExtra { atime_ns: st.mtime_ns, ..FileExtra::default() }))
         }
         Err(e) => Err(e),
     }

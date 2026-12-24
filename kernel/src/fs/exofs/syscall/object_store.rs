@@ -17,6 +17,7 @@ use crate::fs::exofs::cache::blob_cache::{
     contiguous_buffer, next_content_version, BlobPageWriter, BlobSnapshot,
 };
 use crate::fs::exofs::core::{BlobId, DiskOffset, ExofsError, ExofsResult};
+use crate::fs::exofs::core::blob_id::crc32c::crc32c_update;
 use crate::fs::exofs::storage::{layout, virtio_adapter};
 use crate::scheduler::sync::spinlock::SpinLock;
 
@@ -186,6 +187,22 @@ pub struct PersistedBlobMapping {
     pub allocated_blocks: u64,
     pub size_bytes: u64,
     pub block_size: u32,
+    /// CRC32C of the content, never 0. 0: written by an older system, not checked.
+    pub checksum: u32,
+}
+
+/// Checksum of a content, computed block after block from `ContentSum(0)`.
+struct ContentSum(u32);
+
+impl ContentSum {
+    fn add(&mut self, bytes: &[u8]) {
+        self.0 = crc32c_update(self.0, bytes);
+    }
+
+    fn value(self) -> u32 {
+        // 0 means "unknown" on the disk.
+        if self.0 == 0 { u32::MAX } else { self.0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,6 +635,7 @@ impl ObjectStore {
             allocated_blocks: needed,
             size_bytes,
             block_size: geometry.block_size,
+            checksum: 0,
         };
         if needed == 0 {
             return Ok(Some(mapping));
@@ -867,6 +885,7 @@ impl ObjectStore {
                         allocated_blocks: count,
                         size_bytes: 0,
                         block_size,
+                        checksum: 0,
                     },
                 ));
             }
@@ -1306,7 +1325,7 @@ fn serialize_catalog_v2(
         push_u64(&mut buf, mapping.allocated_blocks);
         push_u64(&mut buf, mapping.size_bytes);
         push_u32(&mut buf, mapping.block_size);
-        push_u32(&mut buf, 0);
+        push_u32(&mut buf, mapping.checksum);
         i = i.wrapping_add(1);
     }
 
@@ -1395,6 +1414,7 @@ fn deserialize_catalog_v2(buf: &[u8]) -> ExofsResult<Option<ParsedCatalog>> {
             allocated_blocks: read_u64(buf, off + 8)?,
             size_bytes: read_u64(buf, off + 16)?,
             block_size: read_u32(buf, off + 24)?,
+            checksum: read_u32(buf, off + 28)?,
         };
         off = off.saturating_add(32);
         mappings.push((BlobId(id), mapping));
@@ -1477,6 +1497,7 @@ fn deserialize_catalog(buf: &[u8]) -> ExofsResult<Option<ParsedCatalog>> {
             allocated_blocks: read_u64(buf, off + 8)?,
             size_bytes: read_u64(buf, off + 16)?,
             block_size: read_u32(buf, off + 24)?,
+            checksum: read_u32(buf, off + 28)?,
         };
         off = off.saturating_add(32);
         mappings.push((BlobId(id), mapping));
@@ -2336,11 +2357,12 @@ fn reserve_or_reclaim(
 }
 
 /// Writes the content of one blob into the blocks reserved for it.
+/// Writes a content, and returns its checksum.
 fn write_blob_blocks(
     write: &BlobWrite<'_>,
     mapping: &PersistedBlobMapping,
     block: &mut [u8],
-) -> ExofsResult<()> {
+) -> ExofsResult<u32> {
     // FIX-F1: GATED encryption-at-rest. `None` if no encrypted volume is mounted ->
     // plaintext path unchanged. `Some(key)` -> each block is encrypted (XChaCha20
     // stream, length-preserving).
@@ -2349,10 +2371,12 @@ fn write_blob_blocks(
         if device.block_size() != mapping.block_size {
             return Err(ExofsError::InvalidState);
         }
+        let mut sum = ContentSum(0);
         let mut pos = 0usize;
         let mut lba = mapping.base_lba;
         while pos < write.data.size() {
             write.data.read_into(pos, block);
+            sum.add(&block[..block.len().min(write.data.size() - pos)]);
             if let Some(key) = key.as_ref() {
                 crate::fs::exofs::crypto::at_rest::xor_block(key, &write.blob_id, pos as u64, block);
             }
@@ -2361,7 +2385,7 @@ fn write_blob_blocks(
             pos = pos.saturating_add(block.len());
             maybe_yield_io();
         }
-        Ok(())
+        Ok(sum.value())
     })
 }
 
@@ -2424,14 +2448,15 @@ fn write_and_publish(
         .map_err(|_| ExofsError::NoMemory)?;
     for (write, mapping) in writes.iter().zip(mappings) {
         // Deleted before its blocks were reserved: published as cancelled.
-        let mapping = mapping.unwrap_or(PersistedBlobMapping {
+        let mut mapping = mapping.unwrap_or(PersistedBlobMapping {
             base_lba: 0,
             allocated_blocks: 0,
             size_bytes: 0,
             block_size: geometry.block_size,
+            checksum: 0,
         });
         if mapping.allocated_blocks > 0 {
-            write_blob_blocks(write, &mapping, &mut block)?;
+            mapping.checksum = write_blob_blocks(write, &mapping, &mut block)?;
         }
         ready.push((write.write_id, write.version, mapping));
     }
@@ -2573,7 +2598,8 @@ fn read_stable<T>(
     }
 }
 
-/// Gives the content of a blob to `sink`, block after block. `false` without a disk.
+/// Gives the content of a blob to `sink`, block after block. `false` without a disk. The content
+/// is only good if there is no error: its checksum is known at the end.
 fn read_mapped_blob(
     blob_id: &BlobId,
     mapping: PersistedBlobMapping,
@@ -2598,6 +2624,7 @@ fn read_mapped_blob(
         let mut remaining = mapping.size_bytes as usize;
         let mut lba = mapping.base_lba;
         let mut logical_off = 0u64;
+        let mut sum = ContentSum(0);
         let mut block = contiguous_buffer(block_size)?;
         block.resize(block_size, 0);
         while remaining > 0 {
@@ -2607,6 +2634,7 @@ fn read_mapped_blob(
                 crate::fs::exofs::crypto::at_rest::xor_block(k, blob_id, logical_off, &mut block);
             }
             let take = core::cmp::min(remaining, block_size);
+            sum.add(&block[..take]);
             sink(&block[..take])?;
             lba = lba.saturating_add(1);
             remaining = remaining.saturating_sub(take);
@@ -2614,6 +2642,10 @@ fn read_mapped_blob(
             maybe_yield_io();
         }
 
+        if mapping.checksum != 0 && sum.value() != mapping.checksum {
+            // Better no content than a wrong one.
+            return Err(ExofsError::ChecksumMismatch);
+        }
         Ok(true)
     })
 }
@@ -2703,6 +2735,41 @@ mod tests {
         assert!(load_catalog_from_global_disk().test_unwrap());
         let reloaded_after_catalog = load_blob_data_if_available(&blob_id).test_unwrap();
         assert_eq!(reloaded_after_catalog.test_unwrap(), payload);
+
+        virtio_adapter::clear_global_disk_for_test();
+        OBJECT_STORE.reset_all();
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_instead_of_read_wrong() {
+        let device = Arc::new(MockBlockDevice::new(512, 256));
+        virtio_adapter::set_global_disk_for_test(device.clone());
+        OBJECT_STORE.reset_all();
+        let blob_id = BlobId([0x5C; 32]);
+        let payload: Vec<u8> = (0..1300u32).map(|i| (i * 31 >> 3) as u8).collect();
+        assert!(persist_blob_data_if_disk(blob_id, &payload, true).test_unwrap());
+        let mapping = lookup_mapping(&blob_id).test_unwrap().test_unwrap();
+        assert_ne!(mapping.checksum, 0);
+        let start = mapping.base_lba as usize * 512;
+
+        // One bit, anywhere, whichever way the file is read.
+        for at in (0..payload.len()).step_by(97).chain([0, 511, 512, payload.len() - 1]) {
+            device.storage.lock()[start + at] ^= 1 << (at % 8);
+            assert!(matches!(load_blob_data_if_available(&blob_id), Err(ExofsError::ChecksumMismatch)), "byte {at}");
+            assert!(matches!(load_blob_pages_if_available(&blob_id), Err(ExofsError::ChecksumMismatch)));
+            device.storage.lock()[start + at] ^= 1 << (at % 8);
+        }
+        assert_eq!(load_blob_data_if_available(&blob_id).test_unwrap().test_unwrap(), payload);
+        // After the end, there is nothing to protect.
+        device.storage.lock()[start + payload.len()] ^= 1;
+        assert!(load_blob_data_if_available(&blob_id).is_ok());
+
+        // The checksum survives a restart.
+        OBJECT_STORE.reset_all();
+        assert!(load_catalog_from_global_disk().test_unwrap());
+        assert_eq!(lookup_mapping(&blob_id).test_unwrap().test_unwrap().checksum, mapping.checksum);
+        device.storage.lock()[start] ^= 1;
+        assert!(load_blob_data_if_available(&blob_id).is_err());
 
         virtio_adapter::clear_global_disk_for_test();
         OBJECT_STORE.reset_all();

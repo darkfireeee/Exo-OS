@@ -32,18 +32,6 @@ pub fn is_protected_system_path(path: &[u8]) -> bool {
         || path.starts_with(b"/proc/")
 }
 
-#[inline]
-fn is_user_writable_prefix(path: &[u8]) -> bool {
-    path == b"/tmp"
-        || path.starts_with(b"/tmp/")
-        || path == b"/home"
-        || path.starts_with(b"/home/")
-        || path == b"/var/tmp"
-        || path.starts_with(b"/var/tmp/")
-        || path == b"/run"
-        || path.starts_with(b"/run/")
-}
-
 /// FIX-10: Checks whether `pid` holds root effective credentials (`euid == 0`).
 /// Kernel context (`pid == 0`) or PID 1 (`init_server`) are root.
 /// In host unit tests without a registered PCB for a synthetic PID, defaults to root
@@ -152,23 +140,9 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if wants_write {
         check_fs_mutation_access(&normalized_path, pid)?;
     }
-    if exists && !caller_has_root_creds(pid) {
-        if let Some(file_mode) = stored_mode(&blob_id) {
-            let perm_bits = file_mode & 0o777;
-            if open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0 {
-                let writable_for_user = if is_user_writable_prefix(&normalized_path) {
-                    (perm_bits & 0o222) != 0
-                } else {
-                    (perm_bits & 0o002) != 0
-                };
-                if !writable_for_user {
-                    return Err(FsBridgeError::PermDenied);
-                }
-            }
-            if open_flags::can_read(fd_flags) && (perm_bits & 0o444) == 0 {
-                return Err(FsBridgeError::PermDenied);
-            }
-        }
+    let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
+    if exists && !may_open(&blob_id, open_flags::can_read(fd_flags), will_write, pid) {
+        return Err(FsBridgeError::PermDenied);
     }
 
     if !exists && fd_flags & open_flags::O_CREAT == 0 {
@@ -184,7 +158,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         BLOB_CACHE
             .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        upsert_mode(blob_id, effective_mode);
+        set_up_new_file(blob_id, effective_mode, pid);
         name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
     }
     let truncate = fd_flags & open_flags::O_TRUNC != 0;
@@ -205,6 +179,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
             .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
         cut_shared_frames(&blob_id, 0);
+        note_write(blob_id);
     }
 
     if existing_entry.map(|(_, kind)| kind == PATH_INDEX_KIND_DIR).unwrap_or(false) {
@@ -255,7 +230,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
 
 /// `stat(path, stat_ptr)`.
 #[inline]
-pub fn fs_stat(path: &[u8], stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
+pub fn fs_stat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
@@ -266,14 +241,14 @@ pub fn fs_stat(path: &[u8], stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeErro
     let (blob_id, kind) = path_entry(&normalized_path)?;
     let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
     let is_dir = kind == PATH_INDEX_KIND_DIR;
-    let stat = linux_stat_for_blob_meta(blob_id, size, pid, kind, is_dir);
+    let stat = linux_stat_for_blob_meta(blob_id, size, kind, is_dir);
     write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
     Ok(0)
 }
 
 /// `lstat(path, stat_ptr)` — does not follow the terminal symlink.
 #[inline]
-pub fn fs_lstat(path: &[u8], stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
+pub fn fs_lstat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
@@ -285,7 +260,6 @@ pub fn fs_lstat(path: &[u8], stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeErr
     let stat = linux_stat_for_blob_meta(
         blob_id,
         blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
-        pid,
         kind,
         kind == PATH_INDEX_KIND_DIR,
     );
@@ -304,11 +278,6 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     }
     let obj_fd = resolve_fd(pid, fd)?.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
-    let owner_uid = if entry.owner_uid == 0 {
-        pid
-    } else {
-        entry.owner_uid as u32
-    };
     let is_dir = blob_is_directory_by_id(&entry.blob_id);
     let kind = if is_dir {
         PATH_INDEX_KIND_DIR
@@ -318,7 +287,6 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     let stat = linux_stat_for_blob_meta(
         entry.blob_id,
         blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
-        owner_uid,
         kind,
         is_dir,
     );
@@ -364,7 +332,7 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     let blob_id = allocate_fresh_file_blob(&normalized_path)?;
     let effective_mode = S_IFDIR | apply_umask(mode, 0o777, pid);
     insert_empty_directory(blob_id, &parent_path)?;
-    upsert_mode(blob_id, effective_mode);
+    set_up_new_file(blob_id, effective_mode, pid);
     name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_DIR)?;
     crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &normalized_path);
     Ok(0)

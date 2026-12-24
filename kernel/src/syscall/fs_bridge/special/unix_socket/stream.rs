@@ -286,7 +286,7 @@ pub fn fs_unix_bind(
         BLOB_CACHE
             .insert_dirty(file_blob, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        upsert_mode(file_blob, 0o140000 | 0o660);
+        set_up_new_file(file_blob, 0o140_000 | 0o660, pid);
         name_new_blob(&parent_path, &leaf, file_blob, PATH_INDEX_KIND_FILE)?;
     }
 

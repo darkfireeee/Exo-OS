@@ -4,7 +4,7 @@
 //! invalidates stale cache entries.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
-use super::blob_names;
+use super::{attributes, blob_names};
 use super::object_store::{self, BlobWrite, PublishOutcome, WriteTickets};
 use super::task_lock::{wait_for_other_task, TaskLock};
 use super::validation::{
@@ -287,6 +287,7 @@ impl SaveSet {
         // changed first, so it is part of what is frozen just below.
         let mut requested = blob_names::take_requested_removals();
         blob_names::remember_waiting(&mut requested);
+        attributes::save_with_the_rest();
         let frozen = BLOB_CACHE.snapshot_dirty(WriteTickets::register);
         let (blobs, tickets) = match frozen {
             Ok(frozen) => frozen,
