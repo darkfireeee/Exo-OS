@@ -1,4 +1,5 @@
-//! List of the programs of the system: which content is allowed under which path.
+//! List of the programs of the system, and of the settings that say what programs may do: which
+//! content is allowed under which path.
 //!
 //! Format: `EXOSYS01`, the number of entries (u32), then for each one the BLAKE3 of the file
 //! (32 bytes), the length of its path (u16) and the path. Sorted by path, without duplicates.
@@ -9,6 +10,18 @@ pub const LIST_MARKER: [u8; 8] = *b"EXOSYS01";
 pub const LIST_PATH: &str = "/etc/exo/system.signed";
 /// Folders whose files are programs or libraries.
 pub const PROGRAM_FOLDERS: [&str; 5] = ["/bin", "/lib", "/sbin", "/usr/bin", "/usr/lib"];
+
+/// Folders whose files decide what programs may do: network, sandbox, certificates. The other files of
+/// `/etc` are preferences, that belong to the user of the machine.
+pub const SETTING_FOLDERS: [&str; 4] = ["/etc/exo", "/etc/exo-tls", "/etc/exonet", "/etc/exoshield"];
+
+/// True for a setting that must be in the list. `path` is absolute, without `.` nor `..`.
+pub fn is_setting(path: &[u8]) -> bool {
+    path != LIST_PATH.as_bytes()
+        && SETTING_FOLDERS.iter().any(|folder| {
+            path.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"))
+        })
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SystemList<'a> {
@@ -54,9 +67,9 @@ impl<'a> SystemList<'a> {
         self.entries().find(|entry| entry.1 == path).map(|entry| entry.0)
     }
 
-    /// True if some file of the list has this content.
+    /// True if some program or library of the list has this content.
     pub fn knows(self, digest: &[u8; 32]) -> bool {
-        self.entries().any(|entry| entry.0 == digest)
+        self.entries().any(|entry| entry.0 == digest && !is_setting(entry.1))
     }
 
     pub fn len(self) -> usize {
@@ -100,6 +113,22 @@ mod tests {
         assert_eq!(list.digest_of(b"/sbin/init"), Some(&[1; 32]));
         assert_eq!(list.digest_of(b"/sbin/other"), None);
         assert!(list.knows(&[2; 32]) && !list.knows(&[4; 32]));
+    }
+
+    #[test]
+    fn a_setting_is_never_a_program() {
+        let files = [("/etc/exoshield/a.policy", [1; 32]), ("/sbin/init", [2; 32])];
+        let body = write_list(&files.iter().map(|(path, digest)| (std::string::String::from(*path), *digest)).collect());
+        let list = SystemList::parse(&body).unwrap();
+        assert!(list.knows(&[2; 32]) && !list.knows(&[1; 32]));
+        assert_eq!(list.digest_of(b"/etc/exoshield/a.policy"), Some(&[1; 32]));
+
+        for path in ["/etc/exo/a", "/etc/exonet/pacts.signed", "/etc/exoshield/a/b", "/etc/exo-tls/roots.signed"] {
+            assert!(is_setting(path.as_bytes()), "{path}");
+        }
+        for path in [LIST_PATH, "/etc/exo", "/etc/exonet2/a", "/etc/exo-desktop/a", "/etc/network.conf", "/bin/etc/exo/a", ""] {
+            assert!(!is_setting(path.as_bytes()), "{path}");
+        }
     }
 
     #[test]

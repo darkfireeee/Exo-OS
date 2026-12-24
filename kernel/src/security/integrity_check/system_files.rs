@@ -4,12 +4,16 @@
 //
 // exo-boot hands over the key that verified this kernel. The same key must have signed the list
 // of the programs of the system (`exo_verity::system_list`), and a program only runs if its
-// content is the one that the list gives for its path. Without a key (GRUB, or
-// `secure_boot_required=false`), nothing is checked: the chain is already broken before.
+// content is the one that the list gives for its path. The settings that say what programs may do
+// are in the list too: another content is not read.
+//
+// GRUB checks nothing and gives no key. The kernel then uses the one that it was built with, if the
+// builder has the private key: the disk is checked, but not the kernel itself. Without any key
+// (`secure_boot_required=false`, or a build without the private key), nothing is checked.
 
 use alloc::vec::Vec;
 
-use exo_verity::system_list::SystemList;
+use exo_verity::system_list::{is_setting, SystemList};
 use exo_verity::version::open_signed;
 use spin::Once;
 
@@ -33,6 +37,29 @@ pub enum SystemFilesError {
 pub fn record_boot_key(key: [u8; 32], security_version: u64) {
     if key != [0; 32] {
         BOOT_KEY.call_once(|| (key, security_version));
+    }
+}
+
+/// What this kernel was built with: `kernel-signer system-key`, or nothing.
+const BUILT_WITH: Option<&str> = option_env!("EXO_SYSTEM_KEY");
+
+/// Reads 64 hexadecimal digits, a colon, and the oldest security version accepted.
+fn built_in_key(text: &str) -> Option<([u8; 32], u64)> {
+    let (digits, version) = text.split_once(':')?;
+    let mut key = [0; 32];
+    if digits.len() != 64 {
+        return None;
+    }
+    for (byte, digits) in key.iter_mut().zip(digits.as_bytes().chunks_exact(2)) {
+        *byte = u8::from_str_radix(core::str::from_utf8(digits).ok()?, 16).ok()?;
+    }
+    Some((key, version.parse().ok()?))
+}
+
+/// To be called before the first program. Does nothing if exo-boot has given its key.
+pub fn use_built_in_key() {
+    if let Some((key, version)) = BUILT_WITH.and_then(built_in_key) {
+        record_boot_key(key, version);
     }
 }
 
@@ -79,6 +106,15 @@ pub fn is_known(digest: &[u8; 32]) -> bool {
     !are_checked() || list().is_some_and(|list| list.knows(digest))
 }
 
+/// True if the setting at `path` may be read with this content. `path` is absolute and normalized.
+pub fn may_read(path: &[u8], content: impl FnOnce() -> Option<Vec<u8>>) -> bool {
+    if !are_checked() || !is_setting(path) {
+        return true;
+    }
+    let Some(expected) = list().and_then(|list| list.digest_of(path)) else { return false };
+    content().is_some_and(|content| crate::fs::exofs::core::blob_id::blake3_hash(&content) == *expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +158,11 @@ mod tests {
         }
         assert_eq!(verify(&file[..file.len() - 1], &key, 0), Err(SystemFilesError::NotSigned));
         assert_eq!(verify(b"", &key, 0), Err(SystemFilesError::NotSigned));
+        let hex = alloc::format!("{}:7", key.iter().map(|byte| alloc::format!("{byte:02x}")).collect::<alloc::string::String>());
+        assert_eq!(built_in_key(&hex), Some((key, 7)));
+        for bad in ["", ":7", &hex[1..], &hex[..64], &hex[..65], &hex.replace(':', "g")] {
+            assert_eq!(built_in_key(bad), None, "{bad}");
+        }
         // A signed kernel is not a list of programs.
         let (kernel, key) = signed(b"\x7fELF and the rest of a kernel", 3, 0x31);
         assert_eq!(verify(&kernel, &key, 0), Err(SystemFilesError::Altered));

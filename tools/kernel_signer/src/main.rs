@@ -10,7 +10,7 @@
 //!       (strips any existing footer before re-signing). The security version, 0 by default, is
 //!       covered by the signature: exo-boot refuses a kernel older than one it has started.
 //!   seal-root <folder> [--seed P] [--security-version N]
-//!       Writes the signed list of the programs of a root filesystem in `/etc/exo/system.signed`.
+//!       Writes the signed list of the programs and settings of a root filesystem in `/etc/exo/system.signed`.
 //!       A kernel started by exo-boot runs nothing else.
 //!   verify <kernel.elf> [--seed P | --pubkey-rs P]
 //!       Verifies the ELF using the key derived from the seed, or the public key embedded in the
@@ -25,7 +25,7 @@ use std::fs;
 use std::path::Path;
 use std::process::exit;
 
-use exo_verity::system_list::{write_list, LIST_PATH, PROGRAM_FOLDERS};
+use exo_verity::system_list::{write_list, LIST_PATH, PROGRAM_FOLDERS, SETTING_FOLDERS};
 use exo_verity::version::{split_version, with_version};
 use exo_verity::{
     key_is_usable, public_key_from_seed, sign_image, verify_image, KernelVerdict, SIG_FOOTER_SIZE,
@@ -43,6 +43,7 @@ fn main() {
         "keygen" => cmd_keygen(rest),
         "sign" => cmd_sign(rest),
         "seal-root" => cmd_seal_root(rest),
+        "system-key" => cmd_system_key(rest),
         "verify" => cmd_verify(rest),
         _ => {
             usage();
@@ -60,6 +61,7 @@ fn usage() {
          \x20 kernel-signer keygen [--force] [--seed P] [--pubkey-rs P] [--pubkey-const NAME]\n\
          \x20 kernel-signer sign   <kernel.elf> [--seed P] [--security-version N]\n\
          \x20 kernel-signer seal-root <dossier racine> [--seed P] [--security-version N]\n\
+         \x20 kernel-signer system-key [--seed P] [--security-version N]\n\
          \x20 kernel-signer verify <kernel.elf> [--seed P | --pubkey-rs P]\n"
     );
 }
@@ -285,7 +287,7 @@ fn cmd_seal_root(args: &[String]) -> i32 {
     };
     match seal_root(Path::new(root), args) {
         Ok(count) => {
-            println!("signé : {root}{LIST_PATH} ({count} programmes)");
+            println!("signé : {root}{LIST_PATH} ({count} fichiers)");
             0
         }
         Err(code) => code,
@@ -300,7 +302,7 @@ fn seal_root(root: &Path, args: &[String]) -> Result<usize, i32> {
     let seed = read_seed(opt(args, "--seed").unwrap_or(DEFAULT_SEED_PATH))?;
     let version = security_version(args)?.unwrap_or(0);
     let mut files = BTreeMap::new();
-    for folder in PROGRAM_FOLDERS {
+    for folder in PROGRAM_FOLDERS.into_iter().chain(SETTING_FOLDERS) {
         let mut left = vec![folder.to_string()];
         while let Some(path) = left.pop() {
             let host = root.join(&path[1..]);
@@ -314,7 +316,7 @@ fn seal_root(root: &Path, args: &[String]) -> Result<usize, i32> {
                 let child = format!("{path}/{}", entry.file_name().to_string_lossy());
                 if entry.file_type().map_err(|e| failed(&host, e))?.is_dir() {
                     left.push(child);
-                } else {
+                } else if child != LIST_PATH {
                     let content = fs::read(entry.path()).map_err(|e| failed(&entry.path(), e))?;
                     files.insert(child, *blake3::hash(&content).as_bytes());
                 }
@@ -322,7 +324,7 @@ fn seal_root(root: &Path, args: &[String]) -> Result<usize, i32> {
         }
     }
     if files.is_empty() {
-        eprintln!("'{}' : aucun programme", root.display());
+        eprintln!("'{}' : aucun fichier à signer", root.display());
         return Err(1);
     }
     let signed = sign_image(&with_version(&write_list(&files), version), &seed).map_err(|e| {
@@ -335,6 +337,18 @@ fn seal_root(root: &Path, args: &[String]) -> Result<usize, i32> {
     }
     fs::write(&out, signed).map_err(|e| failed(&out, e))?;
     Ok(files.len())
+}
+
+/// What a kernel is built with to check the disk by itself (`EXO_SYSTEM_KEY`): public key, version.
+fn cmd_system_key(args: &[String]) -> i32 {
+    let seed = read_seed(opt(args, "--seed").unwrap_or(DEFAULT_SEED_PATH));
+    match (seed, security_version(args)) {
+        (Ok(seed), Ok(version)) => {
+            println!("{}:{}", hex(&public_key_from_seed(&seed)), version.unwrap_or(0));
+            0
+        }
+        (Err(code), _) | (_, Err(code)) => code,
+    }
 }
 
 // ─── verify ─────────────────────────────────────────────────────────────────

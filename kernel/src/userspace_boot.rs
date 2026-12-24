@@ -34,6 +34,7 @@ pub fn boot_userspace() -> BootUserspaceStatus {
         return BootUserspaceStatus::AlreadyRunning;
     }
 
+    system_files::use_built_in_key();
     match system_files::load(crate::fs::elf_loader_impl::cache::read_system_list) {
         Ok(None) => {}
         Ok(Some(_)) => crate::arch::x86_64::boot_display::stage_ok("programmes du systeme : verifies"),

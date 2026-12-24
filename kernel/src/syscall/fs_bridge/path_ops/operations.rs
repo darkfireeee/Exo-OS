@@ -5,6 +5,7 @@ use super::resolution::*;
 use alloc::vec::Vec;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
+use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::validation::write_user_typed;
@@ -215,7 +216,10 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         .map_err(exofs_to_bridge_error)?;
     // The content may take long to read: the other programs do not wait for it.
     drop(names);
-    if let Err(err) = ensure_blob_exists(blob_id) {
+    let reads_a_file = exists && !is_dir && open_flags::can_read(fd_flags);
+    let checked = ensure_blob_exists(blob_id)
+        .and_then(|()| if reads_a_file { check_setting(path, &normalized_path, &blob_id) } else { Ok(()) });
+    if let Err(err) = checked {
         close_object_handle_with_cleanup(fd);
         return Err(err);
     }
@@ -307,6 +311,23 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     );
     write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
     Ok(0)
+}
+
+/// With a signed system, the settings that say what programs may do are only read if they are the
+/// signed ones: at the path that is asked for, and at the one that the links lead to.
+fn check_setting(asked: &[u8], found: &[u8], blob_id: &BlobId) -> Result<(), FsBridgeError> {
+    // The program that asks is not guilty: the disk was changed while the machine was off.
+    use crate::arch::x86_64::terminal::debug_write;
+    use crate::security::integrity_check::system_files::may_read;
+
+    let asked = path_buf_to_bytes(&absolute_path(asked)?)?;
+    if [&asked[..], found].into_iter().all(|path| may_read(path, || snapshot_blob(blob_id).ok())) {
+        return Ok(());
+    }
+    for text in [b"settings: not the signed content, refused: ", found, b"\n"] {
+        debug_write(text);
+    }
+    Err(FsBridgeError::PermDenied)
 }
 
 /// `openat(dirfd, path, flags, mode)`.

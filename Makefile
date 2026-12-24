@@ -7,7 +7,7 @@
 #   make qemu    → launch QEMU from the ISO (x86_64, 4 GiB RAM, stdio serial output)
 #   make run     → alias for qemu
 
-.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel keygen-tls-roots keygen-net-pacts sign-kernel verify-kernel _sign_kernel sbom uefi-image test-verified-boot
+.PHONY: all build build-rootfs-binaries build-musl-exo rootfs-image release iso iso-phoenix-resurrection iso-release-phoenix-resurrection iso-phoenix-fault-test qemu qemu-e1000 qemu-virtio-net qemu-nographic-virtio-net qemu-headless-safe-virtio-net run clean check fmt test test-exofs test-userspace test-drivers test-loader qemu-shell-smoke qemu-compliance qemu-security-audit qemu-phoenix-bench qemu-phoenix-faults qemu-phoenix-smp-cold qemu-phoenix-gi05 qemu-phoenix-kvm info help qemu-headless-safe qemu-phoenix-resurrection qemu-release-phoenix-resurrection keygen-kernel keygen-tls-roots keygen-net-pacts sign-kernel verify-kernel iso-signed-test _sign_kernel _system_key _seal_root sbomuefi-image test-verified-boot
 
 # ── Tools & Security Profiles (S1: 1 repo, 2 profiles, 0 forks) ──────────────
 EXO_PROFILE ?= pure
@@ -402,24 +402,24 @@ rootfs-image: build-rootfs-binaries
 	@$(CARGO) run --locked -p exofs-mkroot -- --image "$(QEMU_EXOFS_DISK)" --size "$(QEMU_EXOFS_DISK_SIZE)" --root "$(ROOTFS_STAGING_DIR)"
 
 ## 1. Debug kernel build (fast, full symbols)
-build:
+build: _system_key
 	@echo "$(BLUE)[1/2] Building clean ExoPhoenix Kernel A (release, profile=$(EXO_PROFILE))...$(NC)"
 	@mkdir -p target/exophoenix
-	@cd $(KERNEL_DIR) && EXOPHOENIX_BUILD_ROLE=A $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
+	@cd $(KERNEL_DIR) && $(WITH_SYSTEM_KEY) EXOPHOENIX_BUILD_ROLE=A $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
 	@cmp -s $(KERNEL_BIN_REL) $(KERNEL_A_DBG) || cp $(KERNEL_BIN_REL) $(KERNEL_A_DBG)
 	@echo "$(BLUE)[2/2] Building Kernel B with embedded Kernel A image (debug, profile=$(EXO_PROFILE))...$(NC)"
-	@cd $(KERNEL_DIR) && KERNEL_A_IMAGE_PATH="$(abspath $(KERNEL_A_DBG))" EXOPHOENIX_RESCUE_TEST="$(EXOPHOENIX_RESCUE_TEST)" $(CARGO) build --locked --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
+	@cd $(KERNEL_DIR) && $(WITH_SYSTEM_KEY) KERNEL_A_IMAGE_PATH="$(abspath $(KERNEL_A_DBG))" EXOPHOENIX_RESCUE_TEST="$(EXOPHOENIX_RESCUE_TEST)" $(CARGO) build --locked --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
 	@echo "$(GREEN)[OK] Kernel built: $(KERNEL_BIN_DBG)$(NC)"
 	@$(MAKE) --no-print-directory _sign_kernel KERNEL_BIN=$(KERNEL_BIN_DBG)
 
 ## 2. Release kernel build (optimized, LTO, smaller)
-release:
+release: _system_key
 	@echo "$(BLUE)[1/2] Building clean ExoPhoenix Kernel A (release, profile=$(EXO_PROFILE))...$(NC)"
 	@mkdir -p target/exophoenix
-	@cd $(KERNEL_DIR) && EXOPHOENIX_BUILD_ROLE=A $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
+	@cd $(KERNEL_DIR) && $(WITH_SYSTEM_KEY) EXOPHOENIX_BUILD_ROLE=A $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
 	@cp $(KERNEL_BIN_REL) $(KERNEL_A_REL)
 	@echo "$(BLUE)[2/2] Building Kernel B with embedded Kernel A image (release, profile=$(EXO_PROFILE))...$(NC)"
-	@cd $(KERNEL_DIR) && KERNEL_A_IMAGE_PATH="$(abspath $(KERNEL_A_REL))" EXOPHOENIX_RESCUE_TEST="$(EXOPHOENIX_RESCUE_TEST)" $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
+	@cd $(KERNEL_DIR) && $(WITH_SYSTEM_KEY) KERNEL_A_IMAGE_PATH="$(abspath $(KERNEL_A_REL))" EXOPHOENIX_RESCUE_TEST="$(EXOPHOENIX_RESCUE_TEST)" $(CARGO) build --locked --release --target $(BAREMETAL_TARGET) $(CARGO_BAREMETAL_FLAGS) $(KERNEL_FEATURE_FLAGS)
 	@echo "$(GREEN)[OK] Kernel built: $(KERNEL_BIN_REL)$(NC)"
 	@$(MAKE) --no-print-directory _sign_kernel KERNEL_BIN=$(KERNEL_BIN_REL)
 
@@ -448,7 +448,19 @@ verify-kernel:
 sbom:
 	@python3 tools/generate_sbom.py --include-built-artifacts --check
 
-# Internal: signs the list of the programs in $(ROOTFS_STAGING_DIR) if the private key exists.
+# Internal: what the kernel is built with to check the disk by itself when GRUB, that checks nothing,
+# has started it. Empty without the private key: the kernel then runs whatever is on the disk.
+SYSTEM_KEY_FILE = $(abspath target/exophoenix/system-key)
+WITH_SYSTEM_KEY = EXO_SYSTEM_KEY="$$(cat $(SYSTEM_KEY_FILE))"
+_system_key:
+	@mkdir -p $(dir $(SYSTEM_KEY_FILE))
+	@if [ -f "$(KERNEL_SIGNER_SEED)" ]; then \
+		$(KERNEL_SIGNER) system-key --seed "$(KERNEL_SIGNER_SEED)" --security-version $(SECURITY_VERSION) > $(SYSTEM_KEY_FILE) || exit 1; \
+	else \
+		printf '' > $(SYSTEM_KEY_FILE); \
+	fi
+
+# Internal: signs the list of the programs and settings in $(ROOTFS_STAGING_DIR) if the private key exists.
 _seal_root:
 	@rm -f "$(ROOTFS_STAGING_DIR)/etc/exo/system.signed"
 	@if [ -f "$(KERNEL_SIGNER_SEED)" ]; then \
@@ -461,7 +473,7 @@ _seal_root:
 _sign_kernel:
 	@if [ -f "$(KERNEL_SIGNER_SEED)" ]; then \
 		echo "$(BLUE)[sign] Ed25519 signing kernel: $(KERNEL_BIN)$(NC)"; \
-		$(KERNEL_SIGNER) sign "$(KERNEL_BIN)" --security-version $(SECURITY_VERSION) || exit 1; \
+		$(KERNEL_SIGNER) sign "$(KERNEL_BIN)" --seed "$(KERNEL_SIGNER_SEED)" --security-version $(SECURITY_VERSION) || exit 1; \
 	else \
 		echo "$(YELLOW)[sign] Key missing ($(KERNEL_SIGNER_SEED)) — kernel UNSIGNED (permissive dev mode).$(NC)"; \
 		echo "$(YELLOW)        Generate it: make keygen-kernel$(NC)"; \
@@ -532,6 +544,14 @@ uefi-image: iso-release
 		echo "$(YELLOW)[uefi] exo-boot.efi is not signed: UEFI Secure Boot must stay off (EXO_SB_KEY, EXO_SB_CERT).$(NC)"; \
 	fi
 	@python3 tools/make_uefi_image.py --efi $(EXO_BOOT_EFI) --kernel $(KERNEL_BIN_REL) --rootfs $(ISO_EXOFS_DISK) --out $(UEFI_IMAGE)
+
+## Release ISO whose kernel checks the disk by itself, with a throwaway key (run_signed_iso_check.py).
+SIGNED_ISO    ?= target/verify/signed.iso
+THROWAWAY_SEED = target/verify/throwaway.seed
+iso-signed-test:
+	@mkdir -p target/verify
+	@$(KERNEL_SIGNER) keygen --force --seed $(THROWAWAY_SEED) --pubkey-rs target/verify/throwaway.rs > /dev/null
+	@$(MAKE) --no-print-directory iso-release KERNEL_SIGNER_SEED=$(THROWAWAY_SEED) ISO_OUTPUT=$(SIGNED_ISO)
 
 ## Boot signed, altered and unsigned kernels in QEMU, with and without Secure Boot (throwaway keys).
 test-verified-boot:

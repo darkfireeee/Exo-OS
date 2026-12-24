@@ -387,23 +387,26 @@ pub fn path_entry(path: &[u8]) -> Result<(BlobId, u8), FsBridgeError> {
     find_in_directory(&directory_blob(&parent_path)?, &leaf)?.ok_or(FsBridgeError::NotFound)
 }
 
+/// The path from the root, without `.` nor `..`. Links are not followed.
+pub fn absolute_path(path: &[u8]) -> Result<PathComponentBuf, FsBridgeError> {
+    if path.starts_with(b"/") {
+        return normalize_path_buf(path);
+    }
+    let pid = crate::syscall::fast_path::syscall_current_pid();
+    let mut full_path = crate::syscall::fs_bridge::cwd::current_cwd_for_pid(pid);
+    if !full_path.ends_with(b"/") {
+        full_path.push(b'/');
+    }
+    full_path.extend_from_slice(path);
+    normalize_path_buf(&full_path)
+}
+
 pub fn resolve_path_with_symlinks(
     path: &[u8],
     follow_last: bool,
     allow_missing_final: bool,
 ) -> Result<Vec<u8>, FsBridgeError> {
-    let mut pending = if !path.starts_with(b"/") {
-        let pid = crate::syscall::fast_path::syscall_current_pid();
-        let cwd = crate::syscall::fs_bridge::cwd::current_cwd_for_pid(pid);
-        let mut full_path = cwd;
-        if !full_path.ends_with(b"/") {
-            full_path.push(b'/');
-        }
-        full_path.extend_from_slice(path);
-        normalize_path_buf(&full_path)?
-    } else {
-        normalize_path_buf(path)?
-    };
+    let mut pending = absolute_path(path)?;
     let root = blob_id_for_path(b"/")?;
     let mut resolved = PathComponentBuf::new();
     // Directory that `resolved` leads to.
