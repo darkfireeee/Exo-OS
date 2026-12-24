@@ -1,12 +1,12 @@
 use super::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
 use super::phy_dev::{ExoSmoltcpDevice, LAST_EGRESS_SENT_IPV4, LAST_EGRESS_WAS_ARP};
 use super::storage::{
-    endpoint_to_v4, ext_socket_set, ip_listen_addr, ipv4_from_u32, lo_socket_set,
+    endpoint_to_v4, ext_socket_set, ipv4_from_u32, lo_socket_set,
     make_icmp_socket, make_tcp_socket, make_udp_socket, smoltcp_now_ms, socket_set_for,
 };
 use super::{
     is_loopback_ipv4, ListenerPool, SmoltcpIface, SocketDomain, EPOLLERR, EPOLLHUP, EPOLLIN,
-    EPOLLOUT, EPOLLRDHUP, LISTEN_BACKLOG_SLOTS, LISTENER_POOL_SLOTS, MAX_LISTENERS,
+    EPOLLOUT, EPOLLRDHUP, LISTEN_BACKLOG_SLOTS, MAX_LISTENERS,
     SOCKET_STORAGE_LEN,
 };
 use crate::buf_pool::NetBufPool;
@@ -31,6 +31,7 @@ impl SmoltcpIface {
             socket_handles: [None; SOCKET_STORAGE_LEN],
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
+            deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
         }
@@ -49,13 +50,10 @@ impl SmoltcpIface {
             socket_handles: [None; SOCKET_STORAGE_LEN],
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
+            deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
         }
-    }
-
-    fn alloc_free_slot(&self) -> Option<usize> {
-        self.socket_handles.iter().position(Option::is_none)
     }
 
     /// Moves an existing socket slot cleanly between the External and Loopback `SocketSet`s
@@ -87,7 +85,7 @@ impl SmoltcpIface {
         if self.socket_slot_by_exo_handle(exo_handle).is_some() {
             return Ok(());
         }
-        let slot = self.alloc_free_slot().ok_or(syscall::ENOBUFS)?;
+        let slot = self.take_free_slot().ok_or(syscall::ENOBUFS)?;
 
         let mut sockets = ext_socket_set();
         let handle = match kind {
@@ -113,6 +111,7 @@ impl SmoltcpIface {
                         }
                         self.socket_domains[slot] = SocketDomain::External;
                         self.socket_exo_handles[slot] = 0;
+                        self.deadlines[slot] = None;
                     }
                 }
                 *pool = ListenerPool::empty();
@@ -122,42 +121,7 @@ impl SmoltcpIface {
         let Some(slot) = self.socket_slot_by_exo_handle(exo_handle) else {
             return;
         };
-        if let Some(handle) = self.socket_handles[slot].take() {
-            let mut sockets = socket_set_for(self.socket_domains[slot]);
-            let _ = sockets.remove(handle);
-        }
-        self.socket_domains[slot] = SocketDomain::External;
-        self.socket_exo_handles[slot] = 0;
-    }
-
-    /// Gracefully closes a TCP socket (sends FIN) and pumps its owning interface before removing.
-    pub fn close_socket_graceful(
-        &mut self,
-        snapshot: &SocketSnapshot,
-        device: &mut ExoNetDevice,
-        pool: &NetBufPool,
-    ) {
-        if snapshot.kind == SocketKind::Tcp && snapshot.state != SocketState::Listening {
-            if let Some(slot) = self.socket_slot_by_exo_handle(snapshot.handle) {
-                if let Some(handle) = self.socket_handles[slot] {
-                    let domain = self.socket_domains[slot];
-                    {
-                        let mut sockets = socket_set_for(domain);
-                        let sock = sockets.get_mut::<tcp::Socket>(handle);
-                        sock.close();
-                    }
-                    match domain {
-                        SocketDomain::Loopback => {
-                            let _ = self.poll_loopback();
-                        }
-                        SocketDomain::External => {
-                            let _ = self.poll_egress(device, pool);
-                        }
-                    }
-                }
-            }
-        }
-        self.unregister_socket(snapshot.handle);
+        self.free_slot(slot);
     }
 
     pub fn ensure_interface(&mut self, device: &mut ExoNetDevice, pool: &NetBufPool) {
@@ -247,7 +211,7 @@ impl SmoltcpIface {
         // before entering smoltcp state transitions.
         match snapshot.kind {
             SocketKind::Tcp
-                if matches!(snapshot.state, SocketState::Connecting | SocketState::Connected)
+                if snapshot.state == SocketState::Connecting
                     && snapshot.remote_addr != 0 =>
             {
                 let target = if is_loopback_ipv4(snapshot.remote_addr) {
@@ -329,7 +293,7 @@ impl SmoltcpIface {
                 listener_exo_handle: snapshot.handle,
                 local_addr: snapshot.local_addr,
                 local_port: snapshot.local_port,
-                slots: [None; LISTENER_POOL_SLOTS],
+                ..ListenerPool::empty()
             };
             if let Some(primary_slot) = self.socket_slot_by_exo_handle(snapshot.handle) {
                 let primary_dom = if listen_ext {
@@ -345,49 +309,12 @@ impl SmoltcpIface {
             return;
         };
 
-        let listen_ep = IpListenEndpoint {
-            addr: ip_listen_addr(snapshot.local_addr),
-            port: snapshot.local_port,
-        };
-
-        let mut cursor = 0usize;
-        let domain_plan = [
-            (listen_ext, SocketDomain::External),
-            (listen_lo, SocketDomain::Loopback),
-        ];
-        for (enabled, domain) in domain_plan {
-            if !enabled {
-                continue;
-            }
-            for _ in 0..desired {
-                if cursor >= LISTENER_POOL_SLOTS {
-                    break;
-                }
-                let slot = if let Some(existing) = self.listener_pools[pool_idx].slots[cursor] {
-                    self.migrate_socket_domain(existing, domain);
-                    existing
-                } else {
-                    let Some(free) = self.alloc_free_slot() else {
-                        break;
-                    };
-                    let mut sockets = socket_set_for(domain);
-                    let h = sockets.add(make_tcp_socket(free));
-                    self.socket_handles[free] = Some(h);
-                    self.socket_domains[free] = domain;
-                    self.socket_exo_handles[free] = snapshot.handle;
-                    self.listener_pools[pool_idx].slots[cursor] = Some(free);
-                    free
-                };
-                if let Some(handle) = self.socket_handles[slot] {
-                    let mut sockets = socket_set_for(self.socket_domains[slot]);
-                    let sock = sockets.get_mut::<tcp::Socket>(handle);
-                    if sock.state() == tcp::State::Closed {
-                        let _ = sock.listen(listen_ep);
-                    }
-                }
-                cursor += 1;
-            }
+        let external = core::iter::repeat_n(SocketDomain::External, if listen_ext { desired } else { 0 });
+        let loopback = core::iter::repeat_n(SocketDomain::Loopback, if listen_lo { desired } else { 0 });
+        for (place, domain) in self.listener_pools[pool_idx].domains.iter_mut().zip(external.chain(loopback)) {
+            *place = Some(domain);
         }
+        self.refresh_listeners();
     }
 
     pub fn has_acceptable_connection(&self, listener_exo_handle: u32) -> bool {
@@ -468,25 +395,10 @@ impl SmoltcpIface {
             return Err(syscall::EAGAIN);
         };
         let accepted_slot = self.listener_pools[pool_idx].slots[k].take().unwrap();
-        let accepted_domain = self.socket_domains[accepted_slot];
         // Reassign the established smoltcp slot directly to `child_exo_handle`.
         self.socket_exo_handles[accepted_slot] = child_exo_handle;
-
-        // Immediately replenish the listener slot in the same domain with a fresh listening TCP socket.
-        if let Some(new_slot) = self.alloc_free_slot() {
-            let listen_ep = IpListenEndpoint {
-                addr: ip_listen_addr(self.listener_pools[pool_idx].local_addr),
-                port: self.listener_pools[pool_idx].local_port,
-            };
-            let mut sockets = socket_set_for(accepted_domain);
-            let mut sock = make_tcp_socket(new_slot);
-            let _ = sock.listen(listen_ep);
-            let h = sockets.add(sock);
-            self.socket_handles[new_slot] = Some(h);
-            self.socket_domains[new_slot] = accepted_domain;
-            self.socket_exo_handles[new_slot] = listener_exo_handle;
-            self.listener_pools[pool_idx].slots[k] = Some(new_slot);
-        }
+        self.deadlines[accepted_slot] = None;
+        self.refresh_listeners();
 
         Ok(endpoints)
     }
@@ -666,7 +578,7 @@ impl SmoltcpIface {
         if self.dhcp_slot.is_some() {
             return true;
         }
-        let Some(slot) = self.alloc_free_slot() else {
+        let Some(slot) = self.take_free_slot() else {
             return false;
         };
         let mut sockets = ext_socket_set();

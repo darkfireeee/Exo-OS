@@ -1,6 +1,7 @@
 //! Modular smoltcp TCP/UDP/ICMP + loopback stack for `network_server`.
 
 mod iface_ops;
+mod lifetime;
 mod loopback_dev;
 mod phy_dev;
 mod socket_io;
@@ -40,6 +41,8 @@ pub(super) struct ListenerPool {
     pub(super) local_addr: u32,
     pub(super) local_port: u16,
     pub(super) slots: [Option<usize>; LISTENER_POOL_SLOTS],
+    /// Where each place listens. `None`: this listener has fewer places.
+    pub(super) domains: [Option<SocketDomain>; LISTENER_POOL_SLOTS],
 }
 
 impl ListenerPool {
@@ -50,6 +53,7 @@ impl ListenerPool {
             local_addr: 0,
             local_port: 0,
             slots: [None; LISTENER_POOL_SLOTS],
+            domains: [None; LISTENER_POOL_SLOTS],
         }
     }
 }
@@ -66,6 +70,8 @@ pub struct SmoltcpIface {
     pub(super) socket_handles: [Option<SocketHandle>; SOCKET_STORAGE_LEN],
     pub(super) socket_domains: [SocketDomain; SOCKET_STORAGE_LEN],
     pub(super) socket_exo_handles: [u32; SOCKET_STORAGE_LEN],
+    /// For connections that no program holds.
+    deadlines: [Option<lifetime::Deadline>; SOCKET_STORAGE_LEN],
     pub(super) listener_pools: [ListenerPool; MAX_LISTENERS],
     pub(super) dhcp_slot: Option<usize>,
 }

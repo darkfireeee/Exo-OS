@@ -188,6 +188,8 @@ impl NetworkService {
         self.ticks = self.ticks.saturating_add(1);
         // Always pump loopback interface first (even without hardware NIC).
         let _ = self.iface.poll_loopback();
+        self.iface.end_closed();
+        self.iface.refresh_listeners();
         self.advance_connecting_sockets();
 
         self.driver.follow_driver(&mut self.device, &self.pool);
@@ -698,9 +700,10 @@ impl NetworkService {
             return NetReply::error(err);
         }
         self.iface.ensure_interface(&mut self.device, &self.pool);
+        let (iface, ticks) = (&self.iface, self.ticks);
         match self
             .sockets
-            .connect_at_tick(msg.sender_pid, msg.fd, remote_addr, remote_port, self.ticks)
+            .connect_at_tick(msg.sender_pid, msg.fd, remote_addr, remote_port, ticks, |port| iface.port_is_closing(port))
         {
             Ok(snapshot) => {
                 if snapshot.kind != SocketKind::Tcp {

@@ -231,15 +231,21 @@ impl SocketTable {
 
     /// Must be called with a random number before the first connection: whoever guesses the port
     /// and the sequence numbers of a connection can write into it from anywhere.
+    ///
+    /// The numbers of the sockets start anywhere too: those that programs still hold from the server
+    /// that ran before are not good here.
     pub fn set_port_secret(&mut self, secret: u64) {
         self.port_secret = secret;
+        for (index, socket) in self.sockets.iter_mut().enumerate() {
+            socket.generation = next_generation(mix(secret ^ mix(!(index as u64))) as u16);
+        }
     }
 
     pub fn open(&mut self, owner_pid: u32, kind: SocketKind) -> Result<SocketSnapshot, i64> {
         let Some(idx) = self.sockets.iter().position(|entry| !entry.active) else {
             return Err(syscall::EMFILE);
         };
-        let generation = self.sockets[idx].generation.wrapping_add(1).max(1);
+        let generation = next_generation(self.sockets[idx].generation);
         self.sockets[idx] = SocketRecord {
             active: true,
             generation,
@@ -262,7 +268,7 @@ impl SocketTable {
         let Some(idx) = self.sockets.iter().position(|entry| !entry.active) else {
             return Err(syscall::EMFILE);
         };
-        let generation = self.sockets[idx].generation.wrapping_add(1).max(1);
+        let generation = next_generation(self.sockets[idx].generation);
         self.sockets[idx] = SocketRecord {
             active: true,
             generation,
@@ -304,7 +310,7 @@ impl SocketTable {
     ) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
         let port = if local_port == 0 {
-            self.alloc_ephemeral_unused(self.sockets[idx].kind)
+            self.alloc_ephemeral_unused(self.sockets[idx].kind, |_| false)
         } else {
             local_port
         };
@@ -349,9 +355,11 @@ impl SocketTable {
         remote_addr: u32,
         remote_port: u16,
     ) -> Result<SocketSnapshot, i64> {
-        self.connect_at_tick(owner_pid, handle, remote_addr, remote_port, 0)
+        self.connect_at_tick(owner_pid, handle, remote_addr, remote_port, 0, |_| false)
     }
 
+    /// `port_is_closing` tells the ports of connections that are closed here and not on the network yet:
+    /// a new one from there to the same server would be taken for them.
     pub fn connect_at_tick(
         &mut self,
         owner_pid: u32,
@@ -359,6 +367,7 @@ impl SocketTable {
         remote_addr: u32,
         remote_port: u16,
         now_tick: u64,
+        port_is_closing: impl Fn(u16) -> bool,
     ) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
         let raw = self.sockets[idx].kind == SocketKind::Raw;
@@ -381,7 +390,7 @@ impl SocketTable {
             } else {
                 0
             };
-            self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind);
+            self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind, port_is_closing);
         }
         let already_connecting = self.sockets[idx].state == SocketState::Connecting;
         self.sockets[idx].remote_addr = remote_addr;
@@ -491,7 +500,7 @@ impl SocketTable {
                 } else {
                     0
                 };
-                self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind);
+                self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind, |_| false);
             }
             let mut snap = self.snapshot(idx);
             snap.remote_addr = addr;
@@ -833,14 +842,15 @@ impl SocketTable {
         })
     }
 
-    fn alloc_ephemeral_unused(&mut self, kind: SocketKind) -> u16 {
+    fn alloc_ephemeral_unused(&mut self, kind: SocketKind, taken: impl Fn(u16) -> bool) -> u16 {
         const FIRST: u16 = 49152;
         const COUNT: u64 = 16384;
         self.ports_given = self.ports_given.wrapping_add(1);
         let start = mix(self.port_secret ^ mix(self.ports_given));
         let port = |i: u64| FIRST + (start.wrapping_add(i) % COUNT) as u16;
         // There are far fewer sockets than ports: one of them is free.
-        (0..COUNT).map(port).find(|&port| !self.port_in_use(usize::MAX, 0, port, kind, false)).unwrap_or(FIRST)
+        let free = |port: &u16| !taken(*port) && !self.port_in_use(usize::MAX, 0, *port, kind, false);
+        (0..COUNT).map(port).find(free).unwrap_or(FIRST)
     }
 }
 
@@ -849,6 +859,12 @@ const fn mix(value: u64) -> u64 {
     let value = (value.wrapping_add(0x9E37_79B9_7F4A_7C15) ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     let value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     value ^ (value >> 31)
+}
+
+/// A handle has room for these bits only: a larger number would never be found again.
+const fn next_generation(generation: u16) -> u16 {
+    let next = generation.wrapping_add(1) & HANDLE_GENERATION_MASK as u16;
+    if next == 0 { 1 } else { next }
 }
 
 const fn handle_for(idx: usize, generation: u16) -> u32 {

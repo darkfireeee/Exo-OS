@@ -137,11 +137,7 @@ impl SmoltcpIface {
             }
             SocketKind::Tcp => {
                 let socket = sockets.get_mut::<tcp::Socket>(handle);
-                if !socket.can_recv() {
-                    if !socket.may_recv() {
-                        // Peer closed / FIN received -> clean TCP EOF (0 bytes).
-                        return Ok((0, snapshot.remote_addr, snapshot.remote_port));
-                    }
+                if !socket.can_recv() && socket.may_recv() {
                     return Err(syscall::EAGAIN);
                 }
                 let res = if peek {
@@ -154,20 +150,12 @@ impl SmoltcpIface {
                     Err(tcp::RecvError::Finished) => {
                         Ok((0, snapshot.remote_addr, snapshot.remote_port))
                     }
-                    Err(tcp::RecvError::InvalidState) => {
-                        if matches!(
-                            socket.state(),
-                            tcp::State::Closed
-                                | tcp::State::TimeWait
-                                | tcp::State::CloseWait
-                                | tcp::State::LastAck
-                                | tcp::State::Closing
-                        ) {
-                            Ok((0, snapshot.remote_addr, snapshot.remote_port))
-                        } else {
-                            Err(syscall::ENOTCONN)
-                        }
-                    }
+                    // The peer has not said that it was done: what has been received may be cut,
+                    // and only the program can say what that means.
+                    Err(tcp::RecvError::InvalidState) => match snapshot.state {
+                        SocketState::Connected | SocketState::Shutdown => Err(syscall::ECONNRESET),
+                        _ => Err(syscall::ENOTCONN),
+                    },
                 }
             }
             SocketKind::Raw => {
@@ -283,7 +271,8 @@ impl SmoltcpIface {
                     });
                 }
             }
-            SocketState::Connecting | SocketState::Connected
+            // Never for a connection that was open: what follows would go to another one, and nobody would know.
+            SocketState::Connecting
                 if snapshot.remote_port != 0 && snapshot.local_port != 0 =>
             {
                 if socket.state() == tcp::State::Closed {

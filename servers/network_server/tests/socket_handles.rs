@@ -122,7 +122,7 @@ fn accepted_socket_endpoints_and_options_work_honestly() {
     // Failed connect surfaces via SO_ERROR once and clears on read
     let cli = sockets.open(OWNER, SocketKind::Tcp).expect("cli open");
     sockets
-        .connect_at_tick(OWNER, cli.handle, 0x7f00_0001, 9999, 10)
+        .connect_at_tick(OWNER, cli.handle, 0x7f00_0001, 9999, 10, |_| false)
         .expect("connect");
     sockets.fail_tcp_connect_by_handle(cli.handle, 111 /* ECONNREFUSED */);
     let (_, raw, _) = sockets
@@ -178,4 +178,37 @@ fn ports_of_outgoing_connections_cannot_be_guessed() {
     // Neither the same at every start, nor one after the other.
     assert!(first.iter().zip(&second).filter(|(a, b)| a == b).count() < 4);
     assert!(first.windows(2).filter(|pair| pair[1].wrapping_sub(pair[0]) == 1).count() < 4);
+}
+
+/// A handle has twelve bits for the number of times that its place has been used.
+#[test]
+fn ten_thousand_connections_in_the_same_place() {
+    for secret in [None, Some(1), Some(u64::MAX)] {
+        let mut table = SocketTable::new();
+        if let Some(secret) = secret {
+            table.set_port_secret(secret);
+        }
+        let mut before = 0;
+        for i in 0..10_000 {
+            let socket = table.open(7, SocketKind::Tcp).expect("a free place");
+            assert_ne!(socket.handle, before);
+            assert!(table.snapshot_owned(7, socket.handle).is_ok(), "connection {i}");
+            table.close(7, socket.handle).expect("close");
+            assert!(table.snapshot_owned(7, socket.handle).is_err());
+            before = socket.handle;
+        }
+    }
+}
+
+/// A program that holds a socket of the server that ran before must not get one of this server.
+#[test]
+fn two_runs_of_the_server_do_not_give_the_same_numbers() {
+    let handles = |secret| {
+        let mut table = SocketTable::new();
+        table.set_port_secret(secret);
+        core::array::from_fn::<u32, 32, _>(|_| table.open(7, SocketKind::Tcp).expect("a free place").handle)
+    };
+    let (first, second) = (handles(1), handles(2));
+    let same = first.iter().filter(|handle| second.contains(handle)).count();
+    assert!(same <= 1, "{same} of 32");
 }

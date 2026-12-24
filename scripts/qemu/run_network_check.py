@@ -105,32 +105,35 @@ def build(work: Path, own: Path) -> Path:
 class Host:
     """The other side of the network."""
 
-    def __init__(self, work: Path) -> None:
+    def __init__(self, work: Path, address: str = "127.0.0.1") -> None:
         self.work = work
         self.asked: list[str] = []
         self.reached: list[int] = []
         self.dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.dns.bind(("127.0.0.1", DNS))
+        self.dns.bind((address, DNS))
         threading.Thread(target=self._dns, daemon=True).start()
         for port, handler in ((TLS, lambda s: self._https(s, "api")), (FORBIDDEN, lambda s: None),
                               (TLS_UNKNOWN, lambda s: self._https(s, "unknown")), (CA_PORT, self._sign)):
-            listener = socket.create_server(("127.0.0.1", port))
+            listener = socket.create_server((address, port))
             threading.Thread(target=self._serve, args=(listener, port, handler), daemon=True).start()
 
     def _dns(self) -> None:
         while True:
             query, peer = self.dns.recvfrom(1500)
-            labels, at = [], 12
-            while query[at]:
-                labels.append(query[at + 1:at + 1 + query[at]].decode())
-                at += 1 + query[at]
-            name, end = ".".join(labels).lower(), at + 5
-            self.asked.append(name)
-            known = name.endswith(".exo.test")
-            answer = b"\xc0\x0c\x00\x01\x00\x01" + (600).to_bytes(4, "big") + b"\x00\x04" + socket.inet_aton(HOST)
-            head = query[:2] + (b"\x81\x80" if known else b"\x81\x83") + b"\x00\x01"
-            head += (b"\x00\x01" if known else b"\x00\x00") + b"\x00\x00\x00\x00"
-            self.dns.sendto(head + query[12:end] + (answer if known else b""), peer)
+            self.dns.sendto(self.resolve(query), peer)
+
+    def resolve(self, query: bytes) -> bytes:
+        labels, at = [], 12
+        while query[at]:
+            labels.append(query[at + 1:at + 1 + query[at]].decode())
+            at += 1 + query[at]
+        name, end = ".".join(labels).lower(), at + 5
+        self.asked.append(name)
+        known = name.endswith(".exo.test")
+        answer = b"\xc0\x0c\x00\x01\x00\x01" + (600).to_bytes(4, "big") + b"\x00\x04" + socket.inet_aton(HOST)
+        head = query[:2] + (b"\x81\x80" if known else b"\x81\x83") + b"\x00\x01"
+        head += (b"\x00\x01" if known else b"\x00\x00") + b"\x00\x00\x00\x00"
+        return head + query[12:end] + (answer if known else b"")
 
     def _serve(self, listener: socket.socket, port: int, handler) -> None:
         while True:
@@ -172,10 +175,10 @@ class Host:
         conn.sendall(out.read_bytes())
 
 
-def ask_guest(work: Path, port: int) -> str:
+def ask_guest(work: Path, port: int, address: str = "127.0.0.1") -> str:
     """Connects to the HTTPS server of the guest and checks its certificate."""
     context = ssl.create_default_context(cafile=work / "ca.pem")
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as raw:
+    with socket.create_connection((address, port), timeout=30) as raw:
         with context.wrap_socket(raw, server_hostname="guest.exo.test") as tls:
             tls.sendall(b"GET / HTTP/1.1\r\nHost: guest.exo.test\r\n\r\n")
             page = b""

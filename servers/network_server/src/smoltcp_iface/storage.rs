@@ -216,7 +216,7 @@ pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {
             tcp::SocketBuffer::new(&mut tx[..]),
         );
         // Without it, a slow link is flooded, and loses most of what is sent.
-        socket.set_congestion_control(tcp::CongestionControl::Cubic);
+        socket.set_congestion_control(tcp::CongestionControl::Reno);
         socket
     }
 }

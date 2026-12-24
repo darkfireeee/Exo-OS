@@ -48,6 +48,8 @@ class Link:
         self.guest.setblocking(False)
         self.qemu = (f"dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port={self.peer[1]},"
                      f"remote.type=inet,remote.host=127.0.0.1,remote.port={self.guest.getsockname()[1]}")
+        # Gets each frame of the guest first: see `hostile_peer.py`.
+        self.intercept = None
         self.stopped = False
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -66,10 +68,19 @@ class Link:
                     self.frames += 1
                     if not to_guest and len(self.seen) < 100_000:
                         self.seen.append(frame[:64])
+                    answers = None if to_guest or not self.intercept else self.intercept(frame)
+                    if answers is not None:
+                        waiting += [(time.monotonic(), self.frames, True, answer) for answer in answers]
+                        heapq.heapify(waiting)
+                        continue
                     if self.random.random() < self.loss:
                         self.lost += 1
                     else:
                         heapq.heappush(waiting, (time.monotonic() + self.delay, self.frames, to_guest, frame))
+            if self.intercept:
+                for frame in self.intercept.tick():
+                    self.frames += 1
+                    heapq.heappush(waiting, (time.monotonic(), self.frames, True, frame))
             while waiting and waiting[0][0] <= time.monotonic():
                 _, _, to_guest, frame = heapq.heappop(waiting)
                 try:
