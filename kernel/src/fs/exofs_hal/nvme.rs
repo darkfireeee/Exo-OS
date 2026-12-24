@@ -93,6 +93,8 @@ pub struct Nvme<H: DiskHal> {
     sector_shift: u32,
     blocks: u64,
     last_id: u16,
+    /// A command was given up: until a reset, the controller may still use `data`.
+    is_stuck: bool,
 }
 
 impl<H: DiskHal> Nvme<H> {
@@ -118,6 +120,7 @@ impl<H: DiskHal> Nvme<H> {
             sector_shift: 0,
             blocks: 0,
             last_id: 0,
+            is_stuck: false,
             hal,
         };
         if let Err(error) = disk.reset() {
@@ -170,7 +173,9 @@ impl<H: DiskHal> Nvme<H> {
         let (id, size) = (self.io.id as u32, self.io.depth as u32 - 1);
         let contiguous = 1;
         self.admin(ADMIN_CREATE_CQ, 0, self.io.completions.phys(), [size << 16 | id, contiguous])?;
-        self.admin(ADMIN_CREATE_SQ, 0, self.io.submissions.phys(), [size << 16 | id, id << 16 | contiguous])
+        self.admin(ADMIN_CREATE_SQ, 0, self.io.submissions.phys(), [size << 16 | id, id << 16 | contiguous])?;
+        self.is_stuck = false;
+        Ok(())
     }
 
     fn admin(&mut self, opcode: u32, namespace: u32, address: u64, args: [u32; 2]) -> Result<(), NvmeError> {
@@ -215,9 +220,9 @@ impl<H: DiskHal> Nvme<H> {
         Ok(())
     }
 
-    /// Runs an I/O command. After an error, the controller is reset if needed, and the command
-    /// is tried once more: `self.data` is untouched by a reset.
-    fn io(&mut self, opcode: u32, block: u64) -> ExofsResult<()> {
+    /// Runs an I/O command, with the bytes of a write. After an error, the controller is reset if
+    /// needed, and the command is tried once more.
+    fn io(&mut self, opcode: u32, block: u64, bytes: Option<&[u8; BLOCK]>) -> ExofsResult<()> {
         if self.namespace == 0 || opcode != IO_FLUSH && block >= self.blocks {
             return Err(ExofsError::OffsetOverflow);
         }
@@ -228,15 +233,21 @@ impl<H: DiskHal> Nvme<H> {
             _ => (self.data.phys(), [sector as u32, (sector >> 32) as u32, last]),
         };
         let command = command(opcode, self.namespace, address, args);
-        let first = run(&self.hal, self.stride, &mut self.io, &mut self.last_id, command, IO_LIMIT);
-        let again = match first {
-            Ok(()) => return Ok(()),
-            Err(NvmeError::Status(_)) => Ok(()),
-            Err(_) => self.reset(),
-        };
-        again
-            .and_then(|()| run(&self.hal, self.stride, &mut self.io, &mut self.last_id, command, RETRY_LIMIT))
-            .map_err(|_| ExofsError::IoError)
+        for limit in [IO_LIMIT, RETRY_LIMIT] {
+            // The time of the first try has been spent by the call that has found it stuck.
+            if self.is_stuck && (limit == IO_LIMIT || self.reset().is_err()) {
+                continue;
+            }
+            // Only now: the controller no longer reads or writes this page for an older command.
+            if let Some(bytes) = bytes {
+                self.data.copy_from(bytes);
+            }
+            match run(&self.hal, self.stride, &mut self.io, &mut self.last_id, command, limit) {
+                Ok(()) => return Ok(()),
+                Err(error) => self.is_stuck = !matches!(error, NvmeError::Status(_)),
+            }
+        }
+        Err(ExofsError::IoError)
     }
 }
 
@@ -296,16 +307,14 @@ impl<H: DiskHal> BlockDevice for NvmeDisk<H> {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
         let buf = block_of(buf)?;
         let mut disk = self.0.lock();
-        disk.io(IO_READ, lba)?;
+        disk.io(IO_READ, lba, None)?;
         disk.data.copy_to(buf);
         Ok(())
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
         let buf: &[u8; BLOCK] = buf.try_into().map_err(|_| ExofsError::InvalidSize)?;
-        let mut disk = self.0.lock();
-        disk.data.copy_from(buf);
-        disk.io(IO_WRITE, lba)
+        self.0.lock().io(IO_WRITE, lba, Some(buf))
     }
 
     fn block_size(&self) -> u32 {
@@ -317,6 +326,6 @@ impl<H: DiskHal> BlockDevice for NvmeDisk<H> {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        self.0.lock().io(IO_FLUSH, 0)
+        self.0.lock().io(IO_FLUSH, 0, None)
     }
 }

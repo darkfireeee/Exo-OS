@@ -45,6 +45,8 @@ struct Fake {
     sectors: u64,
     /// What the next I/O commands do; empty: they work.
     faults: Vec<Fault>,
+    /// See [`Fault::Late`]: what [`Fake::transfer`] is asked.
+    late: Option<(bool, u64, usize, u64)>,
     commands: usize,
     resets: usize,
     // NVMe
@@ -70,6 +72,8 @@ enum Fault {
     OldAnswerFirst,
     /// Says it worked, but moved less.
     Short,
+    /// No answer, and the data move only after those of the next command, unless a reset forgets it.
+    Late,
 }
 
 #[derive(Clone)]
@@ -85,6 +89,7 @@ impl Mock {
             sector: 512,
             sectors: (DISK_BLOCKS * 8) as u64,
             faults: Vec::new(),
+            late: None,
             commands: 0,
             resets: 0,
             tails: [0; 2],
@@ -172,10 +177,17 @@ impl Fake {
         true
     }
 
+    fn late_ones(&mut self) {
+        if let Some((write, sector, bytes, address)) = self.late.take() {
+            assert!(self.transfer(write, sector, bytes, address));
+        }
+    }
+
     fn nvme_write(&mut self, offset: usize, value: u32) {
         self.registers.insert(offset, value);
         match offset {
             0x14 => {
+                self.late = None;
                 self.registers.insert(0x1C, value & 1);
                 if value & 1 != 0 {
                     self.resets += 1;
@@ -212,9 +224,14 @@ impl Fake {
                     continue;
                 }
                 Some(Fault::OldAnswerFirst) => self.nvme_answer(1, id.wrapping_sub(7) & 0xFFFF, 0),
+                Some(Fault::Late) => {
+                    self.late = Some((command[0] & 0xFF == 1, sector, bytes, address));
+                    continue;
+                }
                 Some(Fault::Short) | None => {}
             }
             let good = command[0] & 0xFF == 0 || self.transfer(command[0] & 0xFF == 1, sector, bytes, address);
+            self.late_ones();
             self.nvme_answer(1, id, if good { 0 } else { 0x80 });
         }
     }
@@ -258,6 +275,10 @@ impl Fake {
                 self.registers.insert(0x1A0, 0x50);
             }
             0x1B8 if value & 1 != 0 => self.sata_run(),
+            0x198 if value & 1 == 0 => {
+                self.late = None;
+                self.registers.insert(offset, value);
+            }
             _ => drop(self.registers.insert(offset, value)),
         }
     }
@@ -295,6 +316,10 @@ impl Fake {
                     return;
                 }
                 Some(Fault::Short) => moved = 512,
+                Some(Fault::Late) => {
+                    self.late = Some((command == 0x35, sector, bytes, address));
+                    return;
+                }
                 Some(Fault::OldAnswerFirst) | None => {}
             }
             if command != 0xEA && !self.transfer(command == 0x35, sector, moved, address) {
@@ -302,6 +327,7 @@ impl Fake {
                 return;
             }
         }
+        self.late_ones();
         set_word(list + 4, moved as u32);
         self.registers.insert(0x1A0, 0x50);
         self.registers.insert(0x1B8, 0);
@@ -399,6 +425,23 @@ fn a_broken_disk_gives_an_error_in_less_than_ten_seconds() {
             disk.write_block(1, &pattern(4)).unwrap();
             assert_eq!(read(disk.as_ref(), 1).unwrap(), pattern(4));
         }
+    }
+}
+
+#[test]
+fn a_command_given_up_never_touches_the_next_one() {
+    for (mock, disk) in both() {
+        disk.write_block(5, &pattern(9)).unwrap();
+        disk.write_block(6, &pattern(3)).unwrap();
+        mock.state(|f| f.faults = vec![Fault::Late; 2]);
+        assert_eq!(read(disk.as_ref(), 5), Err(ExofsError::IoError));
+        assert!(read(disk.as_ref(), 6).unwrap() == pattern(3), "bytes of another block");
+
+        mock.state(|f| f.faults = vec![Fault::Late; 2]);
+        assert_eq!(disk.write_block(5, &pattern(1)), Err(ExofsError::IoError));
+        disk.write_block(6, &pattern(2)).unwrap();
+        assert!(read(disk.as_ref(), 5).unwrap() == pattern(9), "written with the bytes of another block");
+        assert_eq!(read(disk.as_ref(), 6).unwrap(), pattern(2));
     }
 }
 

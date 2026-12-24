@@ -110,6 +110,8 @@ pub struct Ahci<H: DiskHal> {
     /// log2 of the sectors in a block.
     sector_shift: u32,
     blocks: u64,
+    /// A command was given up: until the port starts again, the disk may still use `data`.
+    is_stuck: bool,
 }
 
 impl<H: DiskHal> Ahci<H> {
@@ -117,7 +119,7 @@ impl<H: DiskHal> Ahci<H> {
     pub fn open(hal: H, port: u32) -> Result<Self, AhciError> {
         let page = || hal.dma_page().ok_or(AhciError::NoMemory);
         let mut disk =
-            Self { port, commands: page()?, received: page()?, table: page()?, data: page()?, sector_shift: 0, blocks: 0, hal };
+            Self { port, commands: page()?, received: page()?, table: page()?, data: page()?, sector_shift: 0, blocks: 0, is_stuck: false, hal };
         if let Err(error) = disk.restart(SPIN_UP_LIMIT).and_then(|()| disk.identify()) {
             disk.stop();
             return Err(error);
@@ -165,6 +167,7 @@ impl<H: DiskHal> Ahci<H> {
             return Err(AhciError::Timeout);
         }
         self.write(CMD, self.read(CMD) | CMD_START);
+        self.is_stuck = false;
         Ok(())
     }
 
@@ -232,9 +235,9 @@ impl<H: DiskHal> Ahci<H> {
         Ok(())
     }
 
-    /// Runs an I/O command. After an error, the port is started again and the command is tried
-    /// once more: `self.data` is untouched by a restart.
-    fn io(&mut self, command: u8, block: u64) -> ExofsResult<()> {
+    /// Runs an I/O command, with the bytes of a write. After an error, the port is started again and
+    /// the command is tried once more.
+    fn io(&mut self, command: u8, block: u64, content: Option<&[u8; BLOCK]>) -> ExofsResult<()> {
         if command != ATA_FLUSH && block >= self.blocks {
             return Err(ExofsError::OffsetOverflow);
         }
@@ -242,12 +245,21 @@ impl<H: DiskHal> Ahci<H> {
             ATA_FLUSH => (0, 0, 0),
             _ => (block << self.sector_shift, 1 << self.sector_shift, BLOCK as u32),
         };
-        if self.run(command, sector, sectors, bytes, IO_LIMIT).is_ok() {
-            return Ok(());
+        for limit in [IO_LIMIT, RETRY_LIMIT] {
+            // The time of the first try has been spent by the call that has found it stuck.
+            if self.is_stuck && (limit == IO_LIMIT || self.restart(RETRY_LIMIT).is_err()) {
+                continue;
+            }
+            // Only now: the disk no longer reads or writes this page for an older command.
+            if let Some(content) = content {
+                self.data.copy_from(content);
+            }
+            if self.run(command, sector, sectors, bytes, limit).is_ok() {
+                return Ok(());
+            }
+            self.is_stuck = true;
         }
-        self.restart(RETRY_LIMIT)
-            .and_then(|()| self.run(command, sector, sectors, bytes, RETRY_LIMIT))
-            .map_err(|_| ExofsError::IoError)
+        Err(ExofsError::IoError)
     }
 }
 
@@ -257,16 +269,14 @@ impl<H: DiskHal> BlockDevice for AhciDisk<H> {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
         let buf = block_of(buf)?;
         let mut disk = self.0.lock();
-        disk.io(ATA_READ, lba)?;
+        disk.io(ATA_READ, lba, None)?;
         disk.data.copy_to(buf);
         Ok(())
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
         let buf: &[u8; BLOCK] = buf.try_into().map_err(|_| ExofsError::InvalidSize)?;
-        let mut disk = self.0.lock();
-        disk.data.copy_from(buf);
-        disk.io(ATA_WRITE, lba)
+        self.0.lock().io(ATA_WRITE, lba, Some(buf))
     }
 
     fn block_size(&self) -> u32 {
@@ -278,6 +288,6 @@ impl<H: DiskHal> BlockDevice for AhciDisk<H> {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        self.0.lock().io(ATA_FLUSH, 0)
+        self.0.lock().io(ATA_FLUSH, 0, None)
     }
 }
