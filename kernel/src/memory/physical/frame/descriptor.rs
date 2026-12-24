@@ -43,8 +43,8 @@ impl FrameFlags {
     pub const IN_CPU_POOL: FrameFlags = FrameFlags(1 << 10);
     /// Frame shared across multiple processes (SHM/mmap).
     pub const SHARED: FrameFlags = FrameFlags(1 << 11);
-    /// Frame currently migrating across NUMA nodes.
-    pub const MIGRATING: FrameFlags = FrameFlags(1 << 12);
+    /// Frame that holds the header of a large kernel allocation (`heap/large/vmalloc.rs`).
+    pub const HEAP_HEADER: FrameFlags = FrameFlags(1 << 12);
     /// Frame reserved by firmware/BIOS (never allocated).
     pub const RESERVED: FrameFlags = FrameFlags(1 << 13);
     /// Frame in active LRU list (LRU policy).
