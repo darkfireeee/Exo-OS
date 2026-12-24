@@ -383,7 +383,14 @@ def check_user_pointers(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) 
     for name in ("own buffer", "kernel memory", "read-only page"):
         # Stopping at every system call would lose keys: start once the command is typed.
         guest.command("uname", lambda: (gdb.stop(), gdb.hbreak(entry, True), gdb.cont()))
+        again = [time.time() + 20 * i for i in (1, 2, 3)]
         while True:
+            if time.time() > again[0]:
+                # A key can be lost while GDB stops the machine.
+                if len(again) == 1:
+                    raise HarnessError("the shell never ran `uname`")
+                again.pop(0)
+                guest.type("\n")
             tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(30)).group(1)
             regs = gdb.regs(tid)
             saved = gdb.read(regs["rdi"], 128)

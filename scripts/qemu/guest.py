@@ -131,12 +131,14 @@ class Machine:
         """Types a command and presses Enter. Returns where its output starts in the log."""
         for _ in range(5):
             start = len(self.log())
-            self.type(text)
-            wanted = text.replace(" ", "").encode()
-            # At once when the machine has nothing else to do, later under load.
-            for wait in (0.25, 0.25, 0.5, 1, 2, 4):
-                time.sleep(wait)
-                if echoed := re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]).endswith(wanted):
+            # The keyboard of QEMU keeps 16 bytes and forgets the next ones, and a letter with its Shift is
+            # six of them: no more than two letters before the machine has shown them.
+            for end in range(2, len(text) + 2, 2):
+                self.type(text[end - 2:end])
+                wanted, deadline = text[:end].replace(" ", "").encode(), time.time() + 8
+                while not (echoed := re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]).endswith(wanted)) and time.time() < deadline:
+                    time.sleep(0.02)
+                if not echoed:
                     break
             if echoed:
                 break

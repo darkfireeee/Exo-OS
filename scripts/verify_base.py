@@ -21,6 +21,7 @@ import importlib.util
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -160,10 +161,14 @@ def run(check: Check) -> tuple[bool, str, float]:
     start = time.time()
     log = OUT / f"{check.name}.log"
     with log.open("w") as out:
+        # A group of its own: a virtual machine must not outlive the bench that started it.
+        process = subprocess.Popen(check.command, cwd=REPO / check.cwd, env=os.environ | check.env, stdout=out,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            code = subprocess.run(check.command, cwd=REPO / check.cwd, env=os.environ | check.env, stdout=out,
-                                  stderr=subprocess.STDOUT, timeout=check.timeout).returncode
+            code = process.wait(check.timeout)
         except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
             code = -1
     text = log.read_text(errors="replace")
     ok, detail = code == 0, "" if code >= 0 else f"no answer after {check.timeout} s"
