@@ -1,5 +1,6 @@
 //! The same words must give the same arguments as in the `sh` of the machine that runs the tests.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -23,16 +24,34 @@ impl expand::World for Folder {
         let entries = std::fs::read_dir(self.0.join(directory)).ok()?;
         entries.map(|entry| entry.ok()?.file_name().into_string().ok()).collect()
     }
+
+    fn is_directory(&self, path: &str) -> Option<bool> {
+        std::fs::metadata(self.0.join(path)).ok().map(|about| about.is_dir())
+    }
 }
 
 fn folder(name: &str) -> Folder {
     let folder = std::env::temp_dir().join(format!("exo-shell-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("d")).unwrap();
+    for closed in ["bc", "bd"] {
+        std::fs::create_dir(folder.join(closed)).unwrap();
+        std::fs::write(folder.join(closed).join("a"), "").unwrap();
+    }
     for name in ["a", "b", "ab", "abc", ".h", "d/a", "d/x y"] {
         std::fs::write(folder.join(name), "").unwrap();
     }
+    // Whoever is not root cannot list the first one, nor even look for a file in the second one.
+    std::fs::set_permissions(folder.join("bc"), std::fs::Permissions::from_mode(0o111)).unwrap();
+    std::fs::set_permissions(folder.join("bd"), std::fs::Permissions::from_mode(0)).unwrap();
     Folder(folder)
+}
+
+fn remove(folder: Folder) {
+    for closed in ["bc", "bd"] {
+        std::fs::set_permissions(folder.0.join(closed), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::remove_dir_all(&folder.0).unwrap();
 }
 
 /// What `sh` gives, `None` if it refuses the line.
@@ -88,7 +107,17 @@ fn words_are_those_of_sh() {
         }
     }
     assert!(same > 500 && refused > 100, "{same} lines compared, {refused} refused");
-    std::fs::remove_dir_all(&folder.0).unwrap();
+    remove(folder);
+}
+
+#[test]
+fn folders_that_this_user_cannot_read() {
+    let folder = folder("closed");
+    std::os::unix::fs::symlink("nothing", folder.0.join("link")).unwrap();
+    for line in ["*/", "*/a", "b*/a", "bc/*", "bd/*", "b?/", "b?/a/", "l*", "link*/", "*/nothing", "d/*", "./*/a", "b[cd]/[a]", "*/../a"] {
+        assert_eq!(ours(line, &folder).ok(), sh(line, &folder.0), "{line:?}");
+    }
+    remove(folder);
 }
 
 #[test]

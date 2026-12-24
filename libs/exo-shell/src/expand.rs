@@ -8,6 +8,9 @@ pub trait World {
     fn variable(&self, name: &str) -> Option<String>;
     /// Names in a directory, `None` if it cannot be read.
     fn names(&self, directory: &str) -> Option<Vec<String>>;
+    /// Whether this path is a directory, `None` if there is nothing there. The directory itself may
+    /// be closed to this user.
+    fn is_directory(&self, path: &str) -> Option<bool>;
 }
 
 /// The value of a word that stays in one piece: a file name after `>`, or a value after `=`.
@@ -95,22 +98,34 @@ fn fields(word: &Word, world: &impl World) -> Vec<Field> {
 fn matching_files(pattern: &str, world: &impl World) -> Vec<String> {
     let absolute = pattern.starts_with('/');
     let mut found = vec![if absolute { "/".to_string() } else { String::new() }];
+    let mut is_plain = false;
     for part in pattern.split('/').filter(|part| !part.is_empty()) {
         let mut next = Vec::new();
+        is_plain = !part.contains(['*', '?', '[', '\\']);
         for directory in &found {
+            let separator = if directory.is_empty() || directory.ends_with('/') { "" } else { "/" };
+            if is_plain {
+                // A name that is known needs no list, that this user may not be allowed to read.
+                next.push(format!("{directory}{separator}{part}"));
+                continue;
+            }
             let mut names = world.names(if directory.is_empty() { "." } else { directory }).unwrap_or_default();
             // Hidden files have to be asked for.
             names.retain(|name| matches(part, name) && (part.starts_with('.') || !name.starts_with('.')));
             names.sort();
-            let separator = if directory.is_empty() || directory.ends_with('/') { "" } else { "/" };
             next.extend(names.iter().map(|name| format!("{directory}{separator}{name}")));
         }
         found = next;
     }
-    found.retain(|path| path != "/");
-    if pattern.ends_with('/') {
-        // Only folders have something after them.
-        found.retain(|path| world.names(path).is_some());
+    // Only folders have something after them.
+    let has_end = pattern.ends_with('/');
+    found.retain(|path| match (has_end, is_plain) {
+        (true, _) => path != "/" && world.is_directory(path) == Some(true),
+        (false, true) => world.is_directory(path).is_some(),
+        // Found in a list: a link to nothing is there too.
+        (false, false) => path != "/",
+    });
+    if has_end {
         found.iter_mut().for_each(|path| path.push('/'));
     }
     found

@@ -75,6 +75,10 @@ impl expand::World for World<'_> {
         let entries = std::fs::read_dir(path_from(self.0, directory)).ok()?;
         Some(entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect())
     }
+
+    fn is_directory(&self, path: &str) -> Option<bool> {
+        std::fs::metadata(path_from(self.0, path)).ok().map(|about| about.is_dir())
+    }
 }
 
 fn path_from(state: &ShellState, path: &str) -> PathBuf {
