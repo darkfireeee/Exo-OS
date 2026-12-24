@@ -7,7 +7,7 @@ pub mod file_table;
 mod pcb_impl;
 pub mod types;
 
-pub use file_table::{FileDescriptor, OpenFileTable};
+pub use file_table::{close_all_files, FileDescriptor, OpenFileTable};
 pub use types::{
     process_flags, Credentials, ProcessFlags, ProcessState, DEFAULT_UMASK, PROCESS_NAME_LEN,
 };

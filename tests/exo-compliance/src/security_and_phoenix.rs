@@ -61,6 +61,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-31", crate::cores::faults_under_interrupts),
         ("VAR-32", || run_isolated_tier("VAR-32")),
         ("VAR-33", crate::threads::run),
+        ("VAR-34", crate::connections::run),
     ];
 
     let mut pass = 0usize;
@@ -127,6 +128,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-31" => crate::cores::faults_under_interrupts(),
                 "VAR-32" => crate::devices::run(),
                 "VAR-33" => crate::threads::run(),
+                "VAR-34" => crate::connections::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };

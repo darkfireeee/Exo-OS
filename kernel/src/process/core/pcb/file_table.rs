@@ -9,6 +9,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Once;
 
+use crate::scheduler::sync::spinlock::SpinLock;
+
 pub type ForkDupHandleHook = fn(handle: u64) -> Option<u64>;
 pub type CloseHandleHook = fn(handle: u64);
 
@@ -21,6 +23,17 @@ pub fn register_fork_dup_handle_hook(hook: ForkDupHandleHook) {
 
 pub fn register_close_handle_hook(hook: CloseHandleHook) {
     let _ = CLOSE_HANDLE_HOOK.call_once(|| hook);
+}
+
+/// Closes all the descriptors of a program that ends, without allocation. The table is free each time a
+/// file is closed: closing a connection waits for another program.
+pub fn close_all_files(files: &SpinLock<OpenFileTable>) {
+    loop {
+        let Some(taken) = files.lock().take_any() else { return };
+        if let Some(close) = CLOSE_HANDLE_HOOK.get() {
+            close(taken.handle);
+        }
+    }
 }
 
 /// A file descriptor: opaque (managed by fs/ via integer handle).
@@ -247,18 +260,12 @@ impl OpenFileTable {
         Ok(closed_handles)
     }
 
-    /// Closes all descriptors without allocation, for exit/reap paths.
-    pub fn close_all_noalloc(&mut self) {
-        let hook = CLOSE_HANDLE_HOOK.get().copied();
-        for slot in &mut self.descriptors {
-            if let Some(entry) = slot.take() {
-                if let Some(h) = hook {
-                    h(entry.handle);
-                }
-                self.close_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    /// Takes any descriptor out of the table.
+    fn take_any(&mut self) -> Option<FileDescriptor> {
+        let taken = self.descriptors.iter_mut().find_map(Option::take)?;
+        self.close_count.fetch_add(1, Ordering::Relaxed);
         self.next_hint = 3;
+        Some(taken)
     }
 
     /// Clones table for fork() (handles are duplicated).

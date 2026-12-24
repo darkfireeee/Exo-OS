@@ -1,3 +1,4 @@
+mod connections;
 mod cores;
 mod devices;
 mod phoenix_qualification;

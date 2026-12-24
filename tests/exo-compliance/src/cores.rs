@@ -6,11 +6,11 @@ use exo_abi::numbers::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-const SIGKILL: u64 = 9;
+pub const SIGKILL: u64 = 9;
 const SIGSEGV: i64 = 11;
 const LIMIT: Duration = Duration::from_secs(60);
 
-fn call(nr: u64, a: u64, b: u64, c: u64) -> i64 {
+pub fn call(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     // SAFETY: the kernel checks every pointer.
     unsafe { syscall4(nr, a, b, c, 0) }
 }
@@ -39,7 +39,7 @@ impl Shared {
 }
 
 /// Runs `work` in a child, whose status is what `work` returns.
-fn child(work: impl FnOnce() -> i32) -> Result<u64, String> {
+pub fn child(work: impl FnOnce() -> i32) -> Result<u64, String> {
     match call(SYS_FORK, 0, 0, 0) {
         0 => {
             let status = work();
@@ -52,7 +52,7 @@ fn child(work: impl FnOnce() -> i32) -> Result<u64, String> {
 }
 
 /// Status of a child as `wait4` gives it.
-fn wait(pid: u64) -> i64 {
+pub fn wait(pid: u64) -> i64 {
     let mut status = 0i32;
     let got = call(SYS_WAIT4, pid, &mut status as *mut _ as u64, 0);
     if got == pid as i64 { status as i64 } else { got.min(-1) }

@@ -211,8 +211,7 @@ fn reap_zombie_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Optio
     let pcb_flags = pcb_box.flags.load(Ordering::Acquire);
     let is_vfork_shared = pcb_flags & crate::process::core::pcb::process_flags::VFORK_SHARED_AS != 0;
     if alloc::sync::Arc::strong_count(&pcb_box.files) == 1 {
-        let mut files = pcb_box.files.lock();
-        files.close_all_noalloc();
+        crate::process::core::pcb::close_all_files(&pcb_box.files);
     }
     pcb_box.set_state(ProcessState::Dead);
     drop(pcb_box);

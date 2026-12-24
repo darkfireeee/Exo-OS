@@ -96,19 +96,11 @@ fn mark_exit(
     thread.join_done.store(true, Ordering::Release);
     // FIX-PROC-JOIN-01: wake up threads blocked in pthread_join.
     crate::process::thread::join::wake_joiners();
-    crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&thread.sched_tcb);
-    thread.sched_tcb.mark_exiting();
-    thread.set_state(TaskState::Dead);
-    unsafe {
-        crate::scheduler::fpu::free_fpu_state(&mut thread.sched_tcb);
-        // FIX-21: Release per-thread CET Shadow Stack pages (no-op if CET inactive for thread).
-        crate::security::exocage::disable_cet_for_thread(&mut thread.sched_tcb);
-    }
 
     // T6-003 FIX: Distinguish thread-exit and process-exit.
     // Only destroy global resources (files, VFS, drivers, VFORK) if this was the last thread.
-    let remaining_threads = pcb.dec_threads();
-    if remaining_threads == 0 {
+    let last = pcb.dec_threads() == 0;
+    if last {
         pcb.set_exiting();
         if (pcb.flags.load(Ordering::Acquire) & process_flags::GROUP_EXITING) == 0 {
             pcb.exit_code.store(exit_status, Ordering::Release);
@@ -117,15 +109,28 @@ fn mark_exit(
             .fetch_or(process_flags::VFORK_DONE, Ordering::Release);
 
         if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
-            let mut files = pcb.files.lock();
-            files.close_all_noalloc();
+            crate::process::core::pcb::close_all_files(&pcb.files);
         }
         close_all_pid_vfs(pcb.pid.0);
         crate::process::alarms::forget(pcb.pid.0, true);
         drivers::driver_do_exit(pcb.pid.0);
         let _ = crate::security::unregister_service(pcb.pid);
         crate::security::zero_trust::clear_process_restrictions(pcb.pid.0);
+    }
 
+    // Only now: closing a connection waits for `network_server`. A dead thread that sleeps comes back
+    // alive, and the scheduler then returned to it for ever, with interrupts off.
+    crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&thread.sched_tcb);
+    thread.sched_tcb.mark_exiting();
+    thread.set_state(TaskState::Dead);
+    // SAFETY: this thread runs here and never goes back to user mode, the only place that uses both.
+    unsafe {
+        crate::scheduler::fpu::free_fpu_state(&mut thread.sched_tcb);
+        // FIX-21: Release per-thread CET Shadow Stack pages (no-op if CET inactive for thread).
+        crate::security::exocage::disable_cet_for_thread(&mut thread.sched_tcb);
+    }
+
+    if last {
         crate::security::exoledger::exo_ledger_append(
             crate::security::exoledger::ActionTag::Custom {
                 tag: 0x4558_4954, // "EXIT"
