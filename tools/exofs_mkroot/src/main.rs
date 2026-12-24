@@ -34,6 +34,7 @@ const DEFAULT_VOLUME_NAME: &[u8] = b"ExoOS-root";
 struct InputFile {
     image_path: String,
     host_path: PathBuf,
+    is_folder: bool,
 }
 
 struct Mapping {
@@ -95,7 +96,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let files = collect_files(&args.root)?;
-    if files.is_empty() {
+    if files.iter().all(|file| file.is_folder) {
         return Err(format!("no regular files found under {}", args.root.display()).into());
     }
     let payloads = build_payload_blobs(&files)?;
@@ -229,15 +230,17 @@ fn collect_files_inner(
         let entry = entry?;
         let path = entry.path();
         let ty = entry.file_type()?;
+        if !ty.is_dir() && !ty.is_file() {
+            continue;
+        }
+        // Folders too: `/tmp` is empty, and programs expect it.
+        out.push(InputFile {
+            image_path: image_path_for(path.strip_prefix(root)?)?,
+            host_path: path.clone(),
+            is_folder: ty.is_dir(),
+        });
         if ty.is_dir() {
             collect_files_inner(root, &path, out)?;
-        } else if ty.is_file() {
-            let rel = path.strip_prefix(root)?;
-            let image_path = image_path_for(rel)?;
-            out.push(InputFile {
-                image_path,
-                host_path: path,
-            });
         }
     }
     Ok(())
@@ -285,7 +288,7 @@ fn build_payload_blobs(files: &[InputFile]) -> Result<Vec<PayloadBlob>, Box<dyn 
 
         let mut parent = "/".to_string();
         for (idx, component) in components.iter().enumerate() {
-            let is_last = idx + 1 == components.len();
+            let is_last = idx + 1 == components.len() && !file.is_folder;
             let kind = if is_last {
                 NodeKind::File
             } else {
@@ -313,7 +316,7 @@ fn build_payload_blobs(files: &[InputFile]) -> Result<Vec<PayloadBlob>, Box<dyn 
             data: serialize_path_index(dir, children)?,
         });
     }
-    for file in files {
+    for file in files.iter().filter(|file| !file.is_folder) {
         payloads.push(PayloadBlob {
             image_path: file.image_path.clone(),
             data: fs::read(&file.host_path)?,
@@ -934,6 +937,23 @@ mod tests {
         reader.read_exact(&mut read_a).unwrap();
         let expected_a = serialize_object_catalog_v2(&mappings, next_lba, 2).unwrap();
         assert_eq!(read_a, expected_a);
+    }
+
+    #[test]
+    fn empty_folders_are_kept() {
+        let root = std::env::temp_dir().join(format!("exofs-mkroot-empty-{}", std::process::id()));
+        fs::create_dir_all(root.join("tmp/deep")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/ls"), "x").unwrap();
+        let files = collect_files(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        // The file can no longer be read: only the folders are looked at.
+        let folders: Vec<InputFile> = files.into_iter().filter(|file| file.is_folder).collect();
+        let payloads = build_payload_blobs(&folders).unwrap();
+        let paths: Vec<&str> = payloads.iter().map(|payload| payload.image_path.as_str()).collect();
+        assert_eq!(paths, ["/", "/bin", "/tmp", "/tmp/deep"]);
+        let has = |folder: usize, name: &[u8]| payloads[folder].data.windows(name.len()).any(|bytes| bytes == name);
+        assert!(has(0, b"tmp") && has(0, b"bin") && has(2, b"deep"));
     }
 
     #[test]

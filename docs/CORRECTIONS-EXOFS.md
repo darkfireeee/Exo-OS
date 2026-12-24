@@ -120,6 +120,8 @@ et un disque simulé. `Lu` = lu dans le code, non exécuté.
   recommençait sans fin, interruptions coupées. Même chemin pour `cat gros/x` ou `mkdir gros/x`. Seul l'en-tête est lu
   maintenant (réponse : `ENOTDIR`), et un manque de mémoire n'est plus pris pour une absence.
   Corrigé : `fix(exofs)` du 23 décembre 2026.
+- [x] **FS-37 · MAJOR · Bochs — `/tmp` n'existait pas tant que le bureau ne l'avait pas créé.** L'outil qui fabrique le disque
+  (`tools/exofs_mkroot`) oubliait les dossiers vides. *Corrigé :* ils y sont.
 - [x] **FS-36 · MAJOR · Lu — Un `mmap` privé donnait des zéros à la place du fichier** quand sa lecture échouait, par exemple
   au-delà de 16 Mo d'un coup. L'appel échoue maintenant.
   Corrigé : `fix(exofs)` du 23 décembre 2026.
