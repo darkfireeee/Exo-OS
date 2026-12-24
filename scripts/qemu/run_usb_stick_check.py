@@ -103,8 +103,8 @@ def counts(data: bytes) -> str:
 
 
 class Bench:
-    def __init__(self, iso: Path, root: Path, work: Path) -> None:
-        self.iso, self.root, self.work, self.failed = iso, root, work, 0
+    def __init__(self, iso: Path, root: Path, staged: Path, work: Path) -> None:
+        self.iso, self.root, self.staged, self.work, self.failed = iso, root, staged, work, 0
         self.random = random.Random(1)
 
     def check(self, name: str, ok: bool, detail: object = "") -> None:
@@ -117,7 +117,7 @@ class Bench:
         return Machine(self.iso, disk, ps2=False, extra=("-device", "qemu-xhci,id=usb", "-device", "usb-kbd,id=kbd,bus=usb.0,port=1"))
 
     def rootfs(self, name: str) -> bytes:
-        return (REPO / "target/exofs-rootfs/bin" / name).read_bytes()
+        return (self.staged / "bin" / name).read_bytes()
 
     # ── Daily use ────────────────────────────────────────────────────────────
 
@@ -259,10 +259,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--iso", type=Path, default=REPO / "exo-os.iso")
     ap.add_argument("--root", type=Path, default=REPO / "target/iso/exofs-root.img", help="root image")
+    ap.add_argument("--rootfs", type=Path, default=REPO / "target/exofs-rootfs", help="the files of that image")
     ap.add_argument("--only", default="", help="run the parts whose name contains this")
     args = ap.parse_args()
     with tempfile.TemporaryDirectory(prefix="exo-stick-") as tmp:
-        bench = Bench(args.iso, args.root, Path(tmp))
+        bench = Bench(args.iso, args.root, args.rootfs, Path(tmp))
         for body in (bench.fat32, bench.exfat, bench.pulled_out, bench.two_and_a_dead_server, bench.not_to_be_written):
             if args.only in body.__name__:
                 try:

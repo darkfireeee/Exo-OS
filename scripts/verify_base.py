@@ -159,9 +159,9 @@ def checks() -> list[Check]:
         bench("shell", "run_shell_check.py", "--iso", PURE),
         bench("stop-and-journal", "run_journal_check.py", "--iso", PURE, "--root", PURE_ROOT),
         bench("usb-devices", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
-        *([bench("usb-sticks", "run_usb_stick_check.py", "--iso", PURE, "--root", PURE_ROOT)] if can_make_sticks() else []),
+        *([bench("usb-sticks", "run_usb_stick_check.py", "--iso", PURE, "--root", PURE_ROOT, "--rootfs", "target/rootfs-pure-staging")] if can_make_sticks() else []),
         *([bench("bochs", "run_bochs_check.py", "--smp", 2, "--iso", PURE, "--rootfs", PURE_ROOT, "--attack", COMPAT, COMPAT_DISK)] if os.environ.get("BOCHS") else []),
-        *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)
+        *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT, "--disk", COMPAT_DISK)
           for suite in ("faults", "smp-cold", "gi05")),
         *(bench(f"phoenix-{case}-{smp}cpu", "run_phoenix_pure_injection.py", "--case", case, "--smp", smp, "--observe",
                 seconds, "--iso", PURE, "--disk", PURE_DISK, "--kernel", PURE_KERNEL, timeout=600,
