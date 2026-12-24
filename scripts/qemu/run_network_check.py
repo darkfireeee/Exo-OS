@@ -5,7 +5,7 @@ The host plays the other side: a DNS server, two HTTPS servers (one with a certi
 unknown authority), a certificate authority and a TCP port the policy does not allow. The
 policy is in `enforce` mode. Then ExoPhoenix switches kernels, and each network process is
 killed in turn: every time the network must come back, with the same rules. A second machine
-does the essential with an e1000 card instead of virtio-net. Keys, certificates and policy are thrown away: the root image is
+does the essential with Intel cards instead of virtio-net. Keys, certificates and policy are thrown away: the root image is
 built in a copy of the tree, and the project keys are neither read nor needed.
 
 Usage (after `make iso-release`; needs qemu-system-x86 and openssl):
@@ -265,12 +265,14 @@ def main() -> int:
                 check(f"{victim} killed: network and policy are back", not wrong, str(wrong))
             out = vm.run("uptime")
             check("the machine still answers", bool(out), out)
-        shutil.copyfile(root, disk)
-        with Machine(args.iso, disk, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"e1000,{CARD}")) as vm:
-            wrong = works_again(vm.boot(), host)
-            check("e1000: TLS works, the policy holds", not wrong, str(wrong))
-            wrong = kill_and_check(vm, host, "e1000_driver")
-            check("e1000_driver killed: network and policy are back", not wrong, str(wrong))
+        # An old card, and the one of many PCs (82574L).
+        for card in ("e1000", "e1000e"):
+            shutil.copyfile(root, disk)
+            with Machine(args.iso, disk, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"{card},{CARD}")) as vm:
+                wrong = works_again(vm.boot(), host)
+                check(f"{card}: TLS works, the policy holds", not wrong, str(wrong))
+                wrong = kill_and_check(vm, host, "e1000_driver")
+                check(f"{card}: driver killed, network and policy are back", not wrong, str(wrong))
     except (GuestError, OSError) as err:
         check("bench", False, str(err))
     disk.unlink(missing_ok=True)

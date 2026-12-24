@@ -42,12 +42,13 @@ class Machine:
 
     `write_log`: records every write and flush of the disk (QEMU `blklogwrites`).
     `bus`: how the disk is plugged in (see `BUSES`).
+    `ps2`: False for a recent PC, without the old keyboard controller: plug a USB one with `extra`.
     `fault`: every request of this kind fails, `write`, `read` or `flush`.
     """
 
     def __init__(self, iso: Path, disk: Path, *, smp: int = 2, mem: str = "2G",
                  extra: tuple[str, ...] = (), write_log: Path | None = None, bus: str = "virtio",
-                 fault: str | None = None) -> None:
+                 fault: str | None = None, ps2: bool = True) -> None:
         self.work = Path(tempfile.mkdtemp(prefix="exo-guest-"))
         self.e9, qmp = self.work / "e9.log", self.work / "qmp.sock"
         if write_log:
@@ -63,7 +64,7 @@ class Machine:
         else:
             drive = ["-drive", f"if=none,file={disk},format=raw,id=exofs0,cache=writeback"]
         # An IDE disk belongs to an older machine, without IOMMU.
-        machine = ["pc"] if bus == "ide" else ["q35", "-device", "intel-iommu,intremap=off,caching-mode=on"]
+        machine = ["pc"] if bus == "ide" else ["q35" if ps2 else "q35,i8042=off", "-device", "intel-iommu,intremap=off,caching-mode=on"]
         cmd = [
             "qemu-system-x86_64", "-machine", *machine,
             "-smp", str(smp), "-m", mem, "-boot", "d", "-vga", "std", "-serial", "null",
@@ -132,7 +133,7 @@ class Machine:
             self.type("\n")
             time.sleep(0.6)
         else:
-            raise GuestError(f"console does not echo {text!r}")
+            raise GuestError(f"console does not echo {text!r}: {self.log()[-400:].decode('utf-8', 'replace')}")
         start = len(self.log())
         self.type("\n")
         return start
