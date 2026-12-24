@@ -170,7 +170,7 @@ fn normalize_driver_irq(
 }
 
 use crate::drivers::device_claims::{
-    caller_is_ps2_driver, ps2_ioport_allowed, ps2_keyboard_vector,
+    caller_is_ps2_driver, drives_a_device, may_listen, ps2_ioport_allowed, ps2_keyboard_vector,
 };
 
 /// Simplified ABI 32-bit BDF encode/decode:
@@ -279,6 +279,10 @@ pub fn sys_irq_register(
         Ok(vector) => vector,
         Err(errno) => return errno,
     };
+
+    if !may_listen(caller_pid, vector.as_u8()) {
+        return EPERM;
+    }
 
     let endpoint = match irq_endpoint(endpoint, caller_pid) {
         Ok(endpoint) => endpoint,
@@ -456,6 +460,9 @@ pub fn sys_dma_alloc(
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     if caller_pid == 0 {
         return EACCES;
+    }
+    if !drives_a_device(caller_pid) {
+        return EPERM;
     }
 
     let requested_domain = IommuDomainId(domain_hint as u32);
@@ -830,6 +837,9 @@ pub fn sys_dma_map(vaddr: u64, size: u64, direction: u64, _a4: u64, _a5: u64, _a
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     if caller_pid == 0 {
         return EACCES;
+    }
+    if !drives_a_device(caller_pid) {
+        return EPERM;
     }
 
     match crate::drivers::sys_dma_map(caller_pid, vaddr as usize, size as usize, direction) {

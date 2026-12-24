@@ -266,6 +266,20 @@ pub fn caller_is_ps2_driver(caller_pid: u32) -> bool {
     )
 }
 
+/// True if this process drives a device: nobody else has a use for memory that a card can reach.
+pub fn drives_a_device(pid: u32) -> bool {
+    bdf_of_pid(pid).is_some()
+        // It prepares the buffers of the network cards.
+        || crate::security::service_class_of(Pid(pid)) == crate::security::ServiceClass::NetworkServer
+}
+
+/// True if `pid` may be told about this interrupt: only the device that it drives. Whoever listens to
+/// another line learns when its device works, and stops it by never answering.
+pub fn may_listen(pid: u32, vector: u8) -> bool {
+    let line = vector.wrapping_sub(crate::arch::x86_64::irq::IrqVector::VECTOR_IRQ_BASE);
+    if caller_is_ps2_driver(pid) { matches!(line, 1 | 12) } else { super::pci_cfg::interrupt_line_of_pid(pid) == Some(line) }
+}
+
 #[inline]
 pub fn ps2_ioport_allowed(port: u64, width: u64) -> bool {
     width == 1 && matches!(port, 0x60 | 0x64)

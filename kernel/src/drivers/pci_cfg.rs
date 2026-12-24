@@ -496,6 +496,13 @@ pub fn silence_all_cards() {
     }
 }
 
+/// Number of the interrupt line of the card that `pid` drives.
+pub fn interrupt_line_of_pid(pid: u32) -> Option<u8> {
+    let line = pci_cfg_read8(claimed_bdf(pid).ok()?, PCI_INTERRUPT_LINE_OFFSET);
+    // The firmware writes 255 for a card without a line.
+    (line != u8::MAX).then_some(line)
+}
+
 /// The driver `pid` listens to its card, or has stopped to.
 pub fn set_interrupt_line_for_pid(pid: u32, on: bool) {
     // A driver without a PCI card, such as the one of the keyboard, has nothing to turn on.
