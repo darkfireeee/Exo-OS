@@ -33,7 +33,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | Pilotes de cartes réelles (Intel récentes, Realtek) | ◐ | 1 | Voir §1 |
-| IPv6 | ❌ | 2 | `AF_INET6` refusé. Demande l'adressage automatique, ICMPv6 et des règles IPv6 dans la politique signée |
+| IPv6 | ✅ | — | Fait le 24 décembre 2026, essayé contre un noyau Linux. Manquent les fragments (rares : UDP de plus de 1 452 octets), DHCPv6, et l'outil de diagnostic du bureau, encore en IPv4 seulement |
 | Débit | ◐ | 2 | Mesuré à 20 ms d'un serveur Linux : 8 Mo/s reçus, 2,4 Mo/s envoyés (0,7 avant). `smoltcp` ne sait pas renvoyer un seul paquet perdu (SACK) : 0,3 Mo/s envoyés avec 1 % de pertes |
 | Nombre de connexions | ◐ | 2 | 64 sockets, 8 ports en écoute, 4 connexions en attente par port |
 | Réglages : adresse fixe, état des connexions | ❌ | 2 | DHCP seulement ; ni `ip`, ni `netstat` |
@@ -125,8 +125,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 1. **Essayer sur un vrai PC.** Tout est mesuré dans des émulateurs : c'est maintenant le plus grand inconnu.
 2. **Regarder les bancs QEMU et Bochs de la CI** (`bench.yml`), qui tournent à chaque proposition.
-3. **IPv6.**
-4. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
-5. **Adresse aléatoire du noyau (KASLR)**, avec ExoPhoenix.
+3. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
+4. **Adresse aléatoire du noyau (KASLR)**, avec ExoPhoenix.
 
 Le Wi-Fi attend une vraie carte pour écrire et essayer son pilote ([WIFI.md](WIFI.md)).

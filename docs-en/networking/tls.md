@@ -39,7 +39,7 @@ whose private seed was never distributed: replace it with `make keygen-tls-roots
 
 ## Running `tlsget`
 
-`tlsget <ipv4> [port] [name] [path]` in exosh. QEMU needs RDRAND (`-cpu max`
+`tlsget <ip|name> [port] [name] [path]` in exosh. QEMU needs RDRAND (`-cpu max`
 under TCG, or KVM `-cpu host`); without it the entropy gate refuses TLS:
 
 ```
@@ -85,7 +85,7 @@ The server's private key never leaves `crypto_server`:
   owner, on ExoPhoenix wake, and when `crypto_server` restarts.
 
 It is a per-boot key, so its certificate is issued after boot. In the
-development setup, `tlsserve <port> <ca-ipv4> <ca-port> [count]` in exosh prints
+development setup, `tlsserve <port> <ca-ip> <ca-port> [count]` in exosh prints
 the public key, sends it in hex to a development CA over plain TCP, gets a PEM
 chain back (leaf first), checks that the leaf carries the key, then serves
 `count` HTTPS connections with a fixed response. There is no production

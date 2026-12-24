@@ -68,11 +68,14 @@ There are **4 workspace crates** under `drivers/network/`:
 The logical Stratum 1 (hardware DPL 3) `exo-network-server` crate (`#![no_std]` with `baremetal-bin` feature) depends on `spin`, `smoltcp` (`workspace = true`), and `exo-syscall-abi`. Its actual source modules under `servers/network_server/src/` are:
 
 - `main.rs`, `lib.rs` — Server entry point and library exports
-- `smoltcp_iface/` — `mod.rs`, `iface_ops.rs`, `loopback_dev.rs`, `phy_dev.rs`, `socket_io.rs`, `storage.rs`
+- `smoltcp_iface/` — `mod.rs`, `domains.rs`, `iface_ops.rs`, `ipv6.rs`, `lifetime.rs`, `local.rs`, `loopback_dev.rs`, `phy_dev.rs`, `socket_io.rs`, `storage.rs`
 - `buf_pool.rs` — Packet buffer pool
 - `dhcp.rs` — DHCPv4 client
 - `driver_link.rs` — IPC link to network drivers
 - `icmp.rs` — ICMP support
+- `martian.rs` — Refuses frames that claim to come from inside the machine
+- `mss.rs` — Size of the segments of TCP over IPv6
+- `ndp.rs` — IPv6 addresses, routers and name servers of the link
 - `protocol.rs` — Control/data wire protocol
 - `routing.rs` — IPv4 routing table
 - `socket_table.rs` — Active socket table
@@ -81,7 +84,29 @@ The logical Stratum 1 (hardware DPL 3) `exo-network-server` crate (`#![no_std]` 
 - `transient_drain.rs` — Transient drain handling
 - `virtio_device.rs` — VirtIO device adapter
 
-### 2.3 Verification of `BYPASS_IOMMU` Removal
+### 2.3 IPv6
+
+One type holds every address, `exo_wire::Ip`: 16 bytes, with IPv4 as `::ffff:a.b.c.d`. The kernel, the
+Engine, the Arbiter and the policy compare addresses only in this form, so a rule cannot be avoided by
+writing an address in the other way.
+
+- **Addresses** (`ndp.rs`): found from the announcements of the routers (RFC 4861, 4862), without DHCPv6.
+  The last 64 bits depend on the network and on a secret of the machine (RFC 7217): the same after a
+  restart, unrelated from one network to the next, and never the number of the card. An address is used once
+  nobody else on the link has claimed it; otherwise another one is made. Name servers come from RFC 8106.
+- **IPv4 beside it**: without a DHCP server the IPv4 address is only a guess, dropped as soon as IPv6 works.
+- **Sockets**: `AF_INET6` hears both kinds unless `IPV6_V6ONLY`, as on Linux. A connected UDP socket only
+  hears its peer.
+- **Which address speaks**: RFC 6724, so never one of a network that is being given up if there is another.
+- **Sizes**: TCP pieces are at most 1220 bytes, which every link carries. Fragments are not supported in
+  IPv6: a datagram of more than 1452 bytes is refused with `EMSGSIZE`.
+- **Not trusted**: neighbour messages that crossed a router (hop limit below 255), announcements that do not
+  come from a link-local address, and any frame from or to `::1`, `127.0.0.0/8` or `::ffff:0:0/96`.
+  As on every system without a filtering switch, a machine of the same link can still pose as the router.
+
+Checked against the kernel of Linux by `scripts/qemu/run_ipv6_check.py`.
+
+### 2.4 Verification of `BYPASS_IOMMU` Removal
 
 In the current checkout, a search across `servers/network_server/src/` and `drivers/network/` returns **zero occurrences** of `BYPASS_IOMMU`, confirming its removal from the network stack and driver code paths.
 

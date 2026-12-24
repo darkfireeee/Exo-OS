@@ -76,4 +76,4 @@ Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
 | FS-22, FS-23, FS-25 | Chiffrement, instantanés, compression |
 | HW-08 | Protection matérielle du flot de contrôle (CET) coupée |
 | PHX-05, PHX-07 à PHX-09 | Kernel B ne tourne pas ; test F1 peu probant ; reconstruction par la forge ; limites de la mise à mort |
-| Réseau | IPv4 seulement, pas de mTLS, clés publiques de test à remplacer, pas de barrière dans les pilotes |
+| Réseau | Pas de mTLS, pas de fragments en IPv6, clés publiques de test à remplacer, pas de barrière dans les pilotes |

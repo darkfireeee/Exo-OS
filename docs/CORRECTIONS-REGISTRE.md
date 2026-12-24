@@ -293,6 +293,20 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* le dossier courant et l'`umask` sont dans le processus, copiés par `fork` (`fs_bridge/cwd.rs`). *Trouvé par* le banc des clés USB.
 - [x] **SYS-10 · MAJOR · Vu — Les commandes de fichiers se trompaient sans le dire.** Les programmes ne gardaient que 32 arguments : `cp *.jpg dossier` avec 40 photos écrasait la 32ᵉ, prise pour la destination. `mkdir -p a/b` créait un dossier nommé `-p`. `cp a a` vidait `a`. `rm '*'` effaçait tout. Aucune copie de dossier.
   *Corrigé :* une seule version de `cp`, `mv`, `mkdir`, `rm` et `rmdir` (`coreutils`, `cmds/files.rs`), avec dossiers, plusieurs sources et changement de disque ; une option inconnue est refusée. Celles du shell sont retirées.
+- [x] **NET-11 · MAJOR — Pas d'IPv6.** `AF_INET6` était refusé : rien ne marchait sur un réseau qui n'a que lui.
+  *Corrigé :* adresses et routeurs trouvés seuls, sans jamais montrer le numéro de la carte ; noms, TLS, politique signée, shell et bibliothèque standard Rust. Essayé contre un vrai noyau Linux, avec un voisin qui envoie tout ce qui est faux (`run_ipv6_check.py`). *Limites :* pas de fragments en IPv6, pas de DHCPv6.
+- [x] **NET-12 · MAJOR · Lu — Une socket UDP connectée acceptait les paquets de n'importe qui.** Un inconnu pouvait répondre à la place du serveur choisi, à un programme qui se fiait à la connexion.
+  *Corrigé :* elle n'entend que son correspondant. Test : `t5_inet6`.
+- [x] **NET-13 · MAJOR · Lu — Le noyau écrivait une adresse de 16 octets sans regarder la place annoncée** par le programme (`recvfrom`, `accept`, `getsockname`) : ses variables voisines étaient écrasées.
+  *Corrigé :* jamais plus que la place, et la vraie taille est rendue. Test : `t5_inet6`.
+- [x] **NET-14 · MAJOR · Lu — `sendmsg` et `writev` coupaient un message UDP** en autant de paquets que de morceaux, et `recvmsg` en mélangeait plusieurs.
+  *Corrigé :* un appel, un paquet. Test : `t5_inet6`.
+- [x] **NET-16 · MAJOR · Vu — Un service UDP n'entendait qu'un côté :** les programmes de la machine ou le réseau, selon le dernier à qui il avait parlé.
+  *Corrigé :* un message local est remis directement à la socket, qui reste aussi sur le réseau (`smoltcp_iface/local.rs`). Deux programmes peuvent avoir le même port, l'un en IPv4, l'autre en IPv6 seulement (`domains.rs`).
+- [x] **NET-17 · MAJOR · Vu — Un message UDP plus grand que la place prévue était perdu en entier**, et le programme attendait sans fin.
+  *Corrigé :* il est coupé, comme partout. Un programme ne peut plus non plus envoyer d'autres messages ICMP qu'un écho : les autres détournent les paquets des voisins.
+- [x] **NET-15 · MAJOR · Lu — Un paquet venu du câble pouvait se dire envoyé par `127.0.0.1`,** l'adresse à qui les programmes locaux font confiance.
+  *Corrigé :* `martian.rs` jette ces paquets, et leurs équivalents en IPv6.
 - [x] **NET-06 · CRITICAL · Vu — N'importe quel serveur contacté pouvait éteindre le réseau.** Un octet envoyé après la fin de la fenêtre annoncée suffisait : la bibliothèque TCP l'acceptait, puis s'arrêtait sur une soustraction.
   *Corrigé :* `smoltcp` 0.14. `tests/tcp_window.rs` reproduit le cas exact et échoue avec l'ancienne version. Le banc `link` a maintenant un correspondant qui ne respecte aucune règle (`hostile_peer.py`).
 - [x] **NET-07 · CRITICAL · Vu — La fin de ce qu'un programme envoyait était perdue** sur un lien lent, s'il fermait la connexion juste après. Il croyait avoir tout envoyé.
