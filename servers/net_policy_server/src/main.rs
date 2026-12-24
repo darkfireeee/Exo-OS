@@ -7,24 +7,29 @@
 //! 3. Serves `net_resolve` calls made by the kernel bridge: Pact decision, DNS
 //!    (DNS over TLS by default, through a persistent session), admissions
 //!    installed in the Engine *before* the caller gets the addresses.
-//! 4. Keeps the reference copy of every admission and re-pushes it when the
+//! 4. Keeps the date right, with the time servers of the policy ([`clock`]).
+//! 5. Keeps the reference copy of every admission and re-pushes it when the
 //!    Engine restarts.
 
+mod clock;
+
 use std::string::String;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::vec::Vec;
 
+use exo_net_policy_server::any_date::AnyDate;
 use exo_net_policy_server::cache::DnsCache;
 use exo_net_policy_server::plan::admissions_for;
 use exo_netpolicy::admissions::{Admission, AdmissionTable};
 use exo_netpolicy::dns::{self, DnsError};
 use exo_netpolicy::name::HostName;
-use exo_netpolicy::pacts::{Decision, Policy, PolicyError, Requester, Transport, POLICY_PATH};
+use exo_netpolicy::pacts::{Decision, Policy, PolicyError, Requester, Transport, ARBITER_CLASS, POLICY_PATH};
 use exo_netpolicy::NET_PACTS_PUBLIC_KEY;
 use exo_syscall::net::{self, SockAddrIn, Timeval, AF_INET, SOCK_DGRAM, SO_RCVTIMEO, SO_SNDTIMEO};
 use exo_syscall_abi as sys;
 use exo_tls_client::rustls::pki_types::ServerName;
-use exo_tls_client::rustls::ClientConfig;
+use exo_tls_client::rustls::{ClientConfig, RootCertStore};
 use exo_tls_client::{ClientSession, ExoTcp};
 
 const ENDPOINT: u64 = sys::NET_POLICY_SERVER_ENDPOINT;
@@ -135,12 +140,16 @@ struct Arbiter {
     policy: Option<Policy>,
     upstreams: Vec<Upstream>,
     tls: Option<Arc<ClientConfig>>,
+    /// For the names of the time servers only.
+    tls_any_date: Option<Arc<ClientConfig>>,
     cache: DnsCache,
     mirror: Box<AdmissionTable<MIRROR_CAPACITY>>,
     static_entries: Vec<sys::AdmitEntry>,
     ack_ep: u64,
     engine_pid: Option<u32>,
     seq: u32,
+    /// Questions of the clock, and where their answers go.
+    clock: Option<(mpsc::Receiver<clock::Ask>, mpsc::Sender<Result<Vec<u32>, i32>>)>,
 }
 
 impl Arbiter {
@@ -149,13 +158,75 @@ impl Arbiter {
             policy: None,
             upstreams: Vec::new(),
             tls: None,
+            tls_any_date: None,
             cache: DnsCache::new(),
             mirror: Box::new(AdmissionTable::new()),
             static_entries: Vec::new(),
             ack_ep,
             engine_pid: None,
             seq: 0,
+            clock: None,
         }
+    }
+
+    // ── Clock ───────────────────────────────────────────────────────────────
+
+    /// Starts to follow the time servers of the policy, if it has some.
+    fn start_clock(&mut self) {
+        let servers = self.policy.as_ref().map(|p| p.time_servers.clone()).unwrap_or_default();
+        if servers.is_empty() {
+            return;
+        }
+        let Some(roots) = load_roots() else { return };
+        // The name of a time server is asked before the date is known. A wrong answer leads to a server
+        // without the right certificate, and to no date.
+        self.tls_any_date = exo_tls_client::server_verifier(roots.clone())
+            .and_then(|verifier| exo_tls_client::client_config_with(AnyDate::new(verifier)))
+            .ok()
+            .map(Arc::new);
+        let ((asks, asked), (answer, answers)) = (mpsc::channel(), mpsc::channel());
+        let door = clock::Door { asks, answers };
+        match std::thread::Builder::new().spawn(move || clock::keep(servers, roots, door)) {
+            Ok(_) => self.clock = Some((asked, answer)),
+            Err(e) => log(&format!("cannot start the clock: {e}")),
+        }
+    }
+
+    fn serve_clock(&mut self) {
+        while let Some(ask) = self.clock.as_ref().and_then(|(asked, _)| asked.try_recv().ok()) {
+            let answer = self.open_for_clock(ask);
+            if let Some((_, answers)) = &self.clock {
+                if answers.send(answer).is_err() {
+                    self.clock = None;
+                }
+            }
+        }
+    }
+
+    fn take_sessions(&mut self) -> Vec<Option<ClientSession<ExoTcp>>> {
+        self.upstreams.iter_mut().map(|upstream| upstream.session.take()).collect()
+    }
+
+    /// The time servers are in the signed policy: the Arbiter reaches them in its own name.
+    fn open_for_clock(&mut self, ask: clock::Ask) -> Result<Vec<u32>, i32> {
+        let (addresses, port, proto) = match ask {
+            clock::Ask::Find { name, port } => {
+                let name = HostName::parse(name.as_bytes()).map_err(|_| EINVAL)?;
+                // Not with the sessions of the others, that need certificates good today.
+                let usual = (core::mem::replace(&mut self.tls, self.tls_any_date.clone()), self.take_sessions());
+                let answer = self.query_upstreams(&name);
+                (self.tls, _) = (usual.0, self.take_sessions());
+                self.upstreams.iter_mut().zip(usual.1).for_each(|(upstream, session)| upstream.session = session);
+                let answer = answer?;
+                (answer.addrs().to_vec(), port, sys::ADMIT_PROTO_TCP)
+            }
+            clock::Ask::Admit { ip, port } => (vec![ip], port, sys::ADMIT_PROTO_UDP),
+        };
+        const ADMITTED_SECS: u32 = 300;
+        let arbiter = sys::subject_from_class(ARBITER_CLASS);
+        let (entries, kept) = admissions_for(arbiter, 0, proto, &[port], &addresses, sys::RESOLVE_MAX_ADDRS as u16, ADMITTED_SECS);
+        self.install(&entries, monotonic_ms())?;
+        Ok(addresses[..kept].to_vec())
     }
 
     fn load_policy(&mut self) {
@@ -181,9 +252,10 @@ impl Arbiter {
             }
         };
         log(&format!(
-            "policy verified: {} pacts, {} resolvers, mode {}, admissions {}..{} s",
+            "policy verified: {} pacts, {} resolvers, {} time servers, mode {}, admissions {}..{} s",
             policy.pacts.len(),
             policy.resolvers.len(),
+            policy.time_servers.len(),
             if policy.mode == sys::POLICY_MODE_ENFORCE {
                 "enforce"
             } else {
@@ -582,24 +654,25 @@ fn query_udp(
     result
 }
 
-fn load_tls_config() -> Option<Arc<ClientConfig>> {
+fn load_roots() -> Option<RootCertStore> {
     let signed = match read_file(ROOTS_PATH, 1024 * 1024) {
         Ok(s) => s,
         Err(rc) => {
-            log(&format!("no TLS root store /etc/exo-tls/roots.signed (errno {rc}): DNS over TLS unavailable"));
+            log(&format!("no TLS root store /etc/exo-tls/roots.signed (errno {rc}): neither DNS over TLS nor time"));
             return None;
         }
     };
-    let roots = match exo_tls_client::load_signed_roots(&signed) {
-        Ok((roots, _)) => roots,
+    match exo_tls_client::load_signed_roots(&signed) {
+        Ok((roots, _)) => Some(roots),
         Err(e) => {
-            log(&format!(
-                "TLS root store refused ({e:?}): DNS over TLS unavailable"
-            ));
-            return None;
+            log(&format!("TLS root store refused ({e:?}): neither DNS over TLS nor time"));
+            None
         }
-    };
-    match exo_tls_client::client_config(roots) {
+    }
+}
+
+fn load_tls_config() -> Option<Arc<ClientConfig>> {
+    match exo_tls_client::client_config(load_roots()?) {
         Ok(c) => Some(Arc::new(c)),
         Err(e) => {
             log(&format!("TLS config: {e}"));
@@ -651,6 +724,7 @@ fn main() {
     let mut arbiter = Arbiter::new(ack_ep);
     arbiter.load_policy();
     arbiter.sync_engine(true);
+    arbiter.start_clock();
     let mut buf = [0u8; RECV_BUF];
     let mut last_purge = monotonic_ms();
     loop {
@@ -668,6 +742,7 @@ fn main() {
             arbiter.handle_message(&buf[..rc as usize]);
         }
         arbiter.sync_engine(false);
+        arbiter.serve_clock();
         let now = monotonic_ms();
         if now.saturating_sub(last_purge) > 30_000 {
             arbiter.mirror.purge_expired(now);

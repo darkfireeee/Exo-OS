@@ -56,6 +56,11 @@ impl<T: Transport> ClientSession<T> {
         self.open
     }
 
+    /// The protocol chosen by the server among those of the configuration.
+    pub fn alpn(&self) -> Option<&[u8]> {
+        self.conn.alpn_protocol()
+    }
+
     /// Send `request`, then read until `frame_len` reports a complete response
     /// at the start of the received bytes; return exactly that response.
     /// Bytes after it stay buffered for the next call.

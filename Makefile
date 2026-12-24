@@ -28,6 +28,8 @@ else
 KERNEL_PROFILE_FEATURES ?=
 endif
 KERNEL_EXTRA_FEATURES ?=
+# Day of these sources: no clock can be right before it. The day only: a commit does not build all again.
+export EXO_BUILD_DATE ?= $(shell echo $$(( $$(git log -1 --format=%ct 2>/dev/null || echo 1767225600) / 86400 * 86400 )))
 # PEM bundle of TLS trust anchors, packed and signed into /etc/exo-tls/roots.signed (empty: none).
 EXO_TLS_ROOTS ?=
 EXO_TLS_ROOTS_SEED ?= .secrets/tls_roots.seed

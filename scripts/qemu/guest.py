@@ -21,7 +21,7 @@ KEYS = {
     "_": ["shift", "minus"], ">": ["shift", "dot"], "<": ["shift", "comma"], ";": ["semicolon"], "'": ["apostrophe"],
     "&": ["shift", "7"], "|": ["shift", "backslash"], "$": ["shift", "4"], "?": ["shift", "slash"], "*": ["shift", "8"],
     "(": ["shift", "9"], ")": ["shift", "0"], "{": ["shift", "bracket_left"], "}": ["shift", "bracket_right"],
-    "[": ["bracket_left"], "]": ["bracket_right"], "%": ["shift", "5"],
+    "+": ["shift", "equal"], ":": ["shift", "semicolon"], "[": ["bracket_left"], "]": ["bracket_right"], "%": ["shift", "5"],
     **{c.upper(): ["shift", c] for c in "abcdefghijklmnopqrstuvwxyz"},
 }
 BLOCK = "disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16"

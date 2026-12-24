@@ -29,6 +29,7 @@ members = [
     "exo-tls-provider",
     "exo-tls-client",
     "exo-netpolicy",
+    "exo-nts",
     "exo-rt",
     "exo-libc",
     "generic-rt",

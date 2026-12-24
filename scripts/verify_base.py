@@ -60,6 +60,7 @@ class Check:
     timeout: int = 1800
     expect: str | None = None  # text that the output must contain
     copies: list[tuple[Path, Path]] = field(default_factory=list)  # done after a success
+    alone: bool = False  # keeps four processors busy, and measures time
 
 
 def can_make_a_link() -> bool:
@@ -129,8 +130,8 @@ def checks() -> list[Check]:
     qemu = [
         bench("compliance", "run_compliance_matrix.py", COMPAT_DISK, COMPAT),
         bench("pure-hygiene", "run_security_audit.py", "--s0-only", "--pure-kernel", PURE_KERNEL),
-        bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 4, "--disk", COMPAT_DISK, "--iso", COMPAT),
-        bench("load", "run_load_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK),
+        bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 4, "--disk", COMPAT_DISK, "--iso", COMPAT, alone=True),
+        bench("load", "run_load_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK, alone=True),
         bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL),
         bench("signed-iso", "run_signed_iso_check.py", "--iso", SIGNED, "--seed", OUT / "throwaway.seed"),
         bench("storage", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging", "--jobs", 2),
@@ -140,6 +141,7 @@ def checks() -> list[Check]:
               "--kernel", PURE_KERNEL),
         bench("network", "run_network_check.py", "--iso", PURE),
         *([bench("link", "run_link_check.py", "--iso", PURE)] if can_make_a_link() else []),
+        *([bench("time", "run_time_check.py", "--iso", PURE)] if shutil.which("chronyd") and shutil.which("faketime") else []),
         bench("shell", "run_shell_check.py", "--iso", PURE),
         bench("stop-and-journal", "run_journal_check.py", "--iso", PURE, "--root", PURE_ROOT),
         bench("usb-devices", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
@@ -216,8 +218,12 @@ def main() -> int:
     if any(not results[c.name][0] for c in todo if c.group == "images"):
         print("      an image is missing: QEMU benches not run")
     else:
+        benches = [c for c in todo if c.group == "qemu"]
+        for check in benches:
+            if check.alone:
+                do(check)
         with ThreadPoolExecutor(args.jobs) as pool:
-            list(pool.map(do, [c for c in todo if c.group == "qemu"]))
+            list(pool.map(do, [c for c in benches if not c.alone]))
 
     def git(*command: str) -> str:
         return subprocess.run(["git", *command], cwd=REPO, capture_output=True, text=True).stdout.strip()

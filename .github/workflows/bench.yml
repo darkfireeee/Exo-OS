@@ -85,7 +85,7 @@ jobs:
           - { name: load, checks: "load,stop-and-journal,usb-devices" }
           - { name: boot, checks: "verified-boot,verified-boot-nvme,signed-iso" }
           - { name: storage, checks: "storage,storage-nvme,storage-sata,storage-ide" }
-          - { name: network, checks: "network,shell" }
+          - { name: network, checks: "network,time,shell" }
           - { name: bochs, checks: "bochs" }
           - { name: phoenix, checks: "phoenix-*" }
     name: ${{ matrix.name }}
@@ -99,7 +99,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 ovmf sbsigntool grub-pc-bin grub-common xorriso mtools llvm openssl
+            qemu-system-x86 ovmf sbsigntool grub-pc-bin grub-common xorriso mtools llvm openssl chrony faketime
       - uses: actions/download-artifact@v4
         with:
           name: images

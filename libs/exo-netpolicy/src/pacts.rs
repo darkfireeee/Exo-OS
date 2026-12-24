@@ -22,10 +22,12 @@ use crate::name::{pattern_is_valid, pattern_matches, HostName};
 pub const POLICY_PATH: &[u8] = b"/etc/exonet/pacts.signed\0";
 
 const MAGIC: &[u8; 8] = b"EXOPACT1";
-const VERSION: u16 = 1;
+/// 2 adds the time servers, after the resolvers.
+const VERSION: u16 = 2;
 
 pub const MAX_PACTS: usize = 256;
 pub const MAX_RESOLVERS: usize = 8;
+pub const MAX_TIME_SERVERS: usize = 8;
 pub const MAX_PORTS: usize = 16;
 pub const MAX_PATTERNS: usize = 32;
 pub const MAX_ADMISSIONS_PER_PACT: u16 = 1024;
@@ -121,6 +123,13 @@ pub struct Resolver {
     pub tls_name: String,
 }
 
+/// Server that gives the time with NTS (RFC 8915), its certificate checked for `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeServer {
+    pub name: String,
+    pub port: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     /// `POLICY_MODE_OBSERVE` or `POLICY_MODE_ENFORCE`.
@@ -129,6 +138,8 @@ pub struct Policy {
     pub ttl_floor: u32,
     pub ttl_ceiling: u32,
     pub resolvers: Vec<Resolver>,
+    /// May be empty: the clock is then only the one of the machine.
+    pub time_servers: Vec<TimeServer>,
     pub pacts: Vec<Pact>,
 }
 
@@ -311,6 +322,12 @@ impl Policy {
             o.push(r.tls_name.len() as u8);
             o.extend_from_slice(r.tls_name.as_bytes());
         }
+        o.push(self.time_servers.len() as u8);
+        for server in &self.time_servers {
+            o.extend_from_slice(&server.port.to_le_bytes());
+            o.push(server.name.len() as u8);
+            o.extend_from_slice(server.name.as_bytes());
+        }
         for p in &self.pacts {
             o.extend_from_slice(&p.id.to_le_bytes());
             o.push(match p.kind {
@@ -359,7 +376,8 @@ impl Policy {
         if r.take(8)? != MAGIC {
             return Err(PolicyError::Malformed);
         }
-        if r.u16()? != VERSION {
+        let version = r.u16()?;
+        if !(1..=VERSION).contains(&version) {
             return Err(PolicyError::Malformed);
         }
         let mode = r.u8()?;
@@ -390,6 +408,13 @@ impl Policy {
                 port,
                 tls_name,
             });
+        }
+        let mut time_servers = Vec::new();
+        for _ in 0..if version >= 2 { r.u8()? } else { 0 } {
+            let port = r.u16()?;
+            let length = r.u8()? as usize;
+            let name = core::str::from_utf8(r.take(length)?).map_err(|_| PolicyError::Malformed)?;
+            time_servers.push(TimeServer { name: String::from(name), port });
         }
         let mut pacts = Vec::with_capacity(n_pacts);
         for _ in 0..n_pacts {
@@ -453,6 +478,7 @@ impl Policy {
             ttl_floor,
             ttl_ceiling,
             resolvers,
+            time_servers,
             pacts,
         };
         policy.validate().map_err(|_| PolicyError::Malformed)?;
@@ -491,6 +517,15 @@ impl Policy {
                         return Err("UDP resolver takes no certificate name");
                     }
                 }
+            }
+        }
+        if self.time_servers.len() > MAX_TIME_SERVERS {
+            return Err("at most 8 time servers");
+        }
+        for server in &self.time_servers {
+            let is_name = HostName::parse(server.name.as_bytes()).is_ok_and(|name| name.as_bytes() == server.name.as_bytes());
+            if !is_name || server.port == 0 {
+                return Err("a time server is a lowercase name and a port");
             }
         }
         if self.pacts.len() > MAX_PACTS {
@@ -568,6 +603,7 @@ impl Policy {
     /// mode enforce                               # or observe
     /// admission_ttl 300 3600                     # floor and ceiling, seconds
     /// resolver dot 9.9.9.9 853 dns.quad9.net     # or: resolver udp 10.0.2.3 53
+    /// time nts time.example.org                  # port 4460 unless another one follows
     /// pact 1 class:exosh any
     /// pact 2 image:<64 hex> name_tls ports=443 names=*.example.org,example.org
     /// pact 3 class:exosh pinned 10.0.2.2 proto=icmp
@@ -580,6 +616,7 @@ impl Policy {
         let mut mode = None;
         let mut ttl = None;
         let mut resolvers = Vec::new();
+        let mut time_servers = Vec::new();
         let mut pacts = Vec::new();
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;
@@ -620,6 +657,17 @@ impl Policy {
                         port,
                         tls_name,
                     });
+                }
+                "time" => {
+                    if words.next() != Some("nts") {
+                        return Err(err("time nts <name> [port]"));
+                    }
+                    let name = String::from(words.next().ok_or(err("time nts <name> [port]"))?);
+                    let port = match words.next() {
+                        None => 4460,
+                        word => parse_port(word).ok_or(err("bad time server port"))?,
+                    };
+                    time_servers.push(TimeServer { name, port });
                 }
                 "pact" => {
                     let id = words
@@ -699,6 +747,7 @@ impl Policy {
             ttl_floor,
             ttl_ceiling,
             resolvers,
+            time_servers,
             pacts,
         };
         policy.validate().map_err(|m| (0, m))?;

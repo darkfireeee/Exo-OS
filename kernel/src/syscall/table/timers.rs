@@ -360,14 +360,15 @@ pub fn sys_pidfd_send_signal(fd: u64, signal: u64, info: u64, flags: u64, _a5: u
 
 // ── Setting the clock ───────────────────────────────────────────────────────
 
-/// Sets the time for everybody: `root` only. Lost at the next start, which reads the clock of
-/// the machine.
+/// Sets the time for everybody, and the clock of the machine for the next start: `root` only.
 fn set_clock(ns: u64) -> i64 {
     if !fs_bridge::caller_has_root_creds(current_pid_u32()) {
         return EPERM;
     }
     // SAFETY: the clock has its own lock.
     unsafe { clock::set_realtime_from_epoch(ns) };
+    #[cfg(target_os = "none")]
+    crate::arch::x86_64::time::rtc::follow(ns / 1_000_000_000);
     0
 }
 

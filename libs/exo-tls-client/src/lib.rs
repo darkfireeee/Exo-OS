@@ -24,7 +24,7 @@ mod server_tests;
 #[cfg(test)]
 mod tests;
 
-pub use client::{client_config, exchange, Error, Summary, Transport};
+pub use client::{client_config, client_config_with, exchange, server_verifier, Error, Summary, Transport};
 pub use roots::{load_signed_roots, parse_pem_certs, parse_pem_roots, RootsError};
 pub use roots_pubkey::TLS_ROOTS_PUBLIC_KEY;
 pub use server::{
