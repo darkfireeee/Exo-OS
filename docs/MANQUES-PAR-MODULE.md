@@ -35,7 +35,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|---|
 | Pilotes de cartes réelles (Intel récentes, Realtek) | ◐ | 1 | Voir §1 |
 | IPv6 | ✅ | — | Fait le 24 décembre 2026, essayé contre un noyau Linux. Manquent les fragments (rares : UDP de plus de 1 452 octets), DHCPv6, et l'outil de diagnostic du bureau, encore en IPv4 seulement |
-| Débit | ◐ | 2 | Mesuré à 20 ms d'un serveur Linux, dans un émulateur : 4,9 Mo/s reçus, 5 Mo/s envoyés (0,7 au départ). `smoltcp` ne sait pas renvoyer un seul paquet perdu (SACK) : 0,3 Mo/s envoyés avec 1 % de pertes |
+| Débit | ◐ | 2 | Mesuré contre Linux, dans un émulateur : 46 à 65 Mio/s de près, 25 à 38 à 20 ms, 11 à 18 à 80 ms. Manquent : plusieurs cœurs pour un même serveur réseau, le découpage par la carte (TSO), les interruptions MSI, et une mesure sur un vrai PC. Une connexion **acceptée** par la machine garde 256 Kio dans chaque sens |
 | Nombre de connexions | ◐ | 2 | 64 sockets, 8 ports en écoute, 4 connexions en attente par port |
 | Réglages : adresse fixe, état des connexions | ❌ | 2 | DHCP seulement ; ni `ip`, ni `netstat` |
 | Client HTTP courant, SSH | ❌ | 2 | `tlsget` est un outil d'essai |

@@ -281,7 +281,9 @@ def main() -> int:
                 vm.boot()
                 deadline = time.time() + args.hostile
                 while time.time() < deadline and b"network_server: panic" not in vm.log():
-                    vm.run(f"netrate {hostile_peer.ADDRESS} {SOURCE}")
+                    # In turn, the guest receives and sends.
+                    way = " 1" if wire.intercept.connections // 2 % 2 else ""
+                    vm.run(f"netrate {hostile_peer.ADDRESS} {SOURCE}{way}")
                 evil = wire.intercept
                 log = vm.log().decode("utf-8", "replace")
                 where = log[log.find("network_server: panic"):][:300] if "network_server: panic" in log else ""
@@ -297,7 +299,7 @@ def main() -> int:
             peer.close()
     except (GuestError, OSError) as err:
         check("a hostile peer", False, str(err))
-    first, second = opened
+    first, second, *_ = opened
     check("ports and sequence numbers change at every start", bool(first and second) and not
           {port for port, _ in first} & {port for port, _ in second} | {n for _, n in first} & {n for _, n in second},
           f"{first[:3]} then {second[:3]}")

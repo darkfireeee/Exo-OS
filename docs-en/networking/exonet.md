@@ -100,6 +100,20 @@ What keeps this safe:
 
 - No program sees this memory. None can change it while the server reads it.
 - The kernel checks every counter against the size of the buffer: a server that lies only harms its own connections.
+- **Sizes**: 256 KiB each way. The first eight connections that a program opens to another machine have 4 MiB to receive and 2 MiB to send (`places.rs`), given back once they are over: what can be on its way at a time decides how fast a far computer can send. The others stay small, so that computers that send to programs that do not read cannot fill the memory. The link says where the buffers of its connection are.
+
+### Between the server and the driver of the card
+
+One message, `PacketsMsg` (`libs/exo-wire/src/net.rs`), goes both ways: up to 30 packets, and 28 buffers that are free again. A driver sends it when packets have come (`NET_CTRL_RX_READY`), and the server when some have to leave (`NET_CTRL_TX_SUBMIT`). Each message wakes whoever gets it, so that:
+
+- free buffers wait for the next packets, or to be sixteen; the server gives the last ones back when nothing else happens;
+- the server takes all the messages that wait before it works, up to 64 packets;
+- a driver tells its card once for all the packets of a message. Those that have no place in the ring of the card wait in the driver (`Waiting`);
+- the server only listens to the process that it gave the buffers to, and only takes back those that it has lent.
+
+### Losses
+
+`smoltcp` is in the repository (`libs/vendors/smoltcp`, changes in its `EXO-OS.md`): it repairs all the losses of a round trip together, with selective acknowledgements (RFC 6675), and uses CUBIC. `servers/network_server/tests/far_and_lossy.rs` runs it on a simulated link, and `lying_peer.rs` against a computer that lies about what it has received.
 - The memory of a connection goes to another one only once the kernel has stopped copying from it (`busy`). Otherwise a program could read the bytes of somebody else.
 - The kernel refuses what a process may not send any more, whoever opened the connection.
 
