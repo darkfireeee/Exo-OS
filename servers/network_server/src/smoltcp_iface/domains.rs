@@ -10,6 +10,7 @@ use core::mem::MaybeUninit;
 use exo_syscall_abi::Ip;
 use smoltcp::iface::{SocketSet, SocketStorage};
 use smoltcp::socket::Socket;
+use smoltcp::time::Duration;
 
 const TCP: u8 = 6;
 const UDP: u8 = 17;
@@ -43,6 +44,12 @@ impl SocketDomain {
 
     pub(super) const fn is_inside(self) -> bool {
         matches!(self, Self::Loopback | Self::LoopbackV6)
+    }
+
+    /// How long a small piece may wait for its acknowledgement, in the hope that an answer carries it. The other side
+    /// often sends nothing more meanwhile. Inside, a packet costs less than this wait.
+    pub(super) const fn acknowledgement_delay(self) -> Option<Duration> {
+        if self.is_inside() { None } else { Some(Duration::from_millis(10)) }
     }
 
     pub(super) fn is_empty(self) -> bool {

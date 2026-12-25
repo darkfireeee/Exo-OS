@@ -1,5 +1,5 @@
 use super::domains::{domain_for, ext_socket_set, socket_set_for, SocketDomain};
-use super::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
+use crate::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
 use super::phy_dev::{ExoSmoltcpDevice, LAST_EGRESS_SENT_IPV4, LAST_EGRESS_WAS_ARP};
 use super::storage::{
     endpoint_of, make_icmp_socket, make_tcp_socket, make_udp_socket, smoltcp_now_ms,
@@ -79,7 +79,10 @@ impl SmoltcpIface {
         };
         let mut to_set = socket_set_for(target);
         let new_handle = match sock {
-            Socket::Tcp(s) => to_set.add(s),
+            Socket::Tcp(mut s) => {
+                s.set_ack_delay(target.acknowledgement_delay());
+                to_set.add(s)
+            }
             Socket::Udp(s) => to_set.add(s),
             Socket::Icmp(s) => to_set.add(s),
             Socket::Raw(s) => to_set.add(s),
@@ -96,7 +99,7 @@ impl SmoltcpIface {
 
         let mut sockets = ext_socket_set();
         let handle = match kind {
-            SocketKind::Tcp => sockets.add(make_tcp_socket(slot)),
+            SocketKind::Tcp => sockets.add(make_tcp_socket(slot, SocketDomain::External)),
             SocketKind::Udp => sockets.add(make_udp_socket(slot)),
             SocketKind::Raw => sockets.add(make_icmp_socket(slot)),
         };

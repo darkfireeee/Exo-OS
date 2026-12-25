@@ -2,7 +2,7 @@
 #![no_main]
 #![allow(dead_code)]
 
-//! network_server V5 -- ExoNet IPC network server + 16 KiB window + 127.0.0.1 loopback + DHCP.
+//! network_server V5 -- ExoNet IPC network server + 64 KiB window + 127.0.0.1 loopback + DHCP.
 
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
@@ -10,7 +10,7 @@ use core::panic::PanicInfo;
 use spin::Mutex;
 
 pub(crate) use exo_network_server::{
-    buf_pool, dhcp, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
+    buf_pool, dhcp, loopback_dev, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
 };
 
 mod driver_link;
@@ -53,7 +53,7 @@ const CONNECT_TIMEOUT_TICKS: u64 = 500; // ~10s at 20ms recv timeout
 /// Policy refusal reports allowed per second on the debug console.
 const POLICY_LOG_BURST: u32 = 8;
 
-/// 4 KiB-aligned 16 KiB kernel-mediated data transfer window (owned by network_server).
+/// 4 KiB-aligned 64 KiB kernel-mediated data transfer window (owned by network_server).
 /// Ring 0 `net_bridge` copies caller payload into/out of this window under a mutex,
 /// avoiding the 128-byte inline IPC cap without exposing client address spaces to Ring 1.
 #[repr(C, align(4096))]
@@ -151,7 +151,7 @@ impl NetworkService {
         if self.bootstrapped {
             return;
         }
-        // Demand-fault and zero every page of NET_DATA_WINDOW so all 4 PTEs are present & writable.
+        // Demand-fault and zero every page of NET_DATA_WINDOW so all its PTEs are present & writable.
         unsafe {
             let win = &mut *NET_DATA_WINDOW.buf.get();
             let mut off = 0usize;

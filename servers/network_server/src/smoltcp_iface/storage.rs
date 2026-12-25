@@ -1,3 +1,4 @@
+use super::domains::SocketDomain;
 use super::SOCKET_STORAGE_LEN;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -193,7 +194,7 @@ pub(super) fn make_ndp_socket() -> raw::Socket<'static> {
     )
 }
 
-pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {
+pub(super) fn make_tcp_socket(slot: usize, domain: SocketDomain) -> tcp::Socket<'static> {
     // SAFETY: each slot is allocated only once while the socket is active.
     unsafe {
         let rx: &'static mut [u8; TCP_RX_BUFFER_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
@@ -204,6 +205,7 @@ pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {
         );
         // Without it, a slow link is flooded, and loses most of what is sent.
         socket.set_congestion_control(tcp::CongestionControl::Reno);
+        socket.set_ack_delay(domain.acknowledgement_delay());
         socket
     }
 }

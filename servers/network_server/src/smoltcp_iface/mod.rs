@@ -5,7 +5,6 @@ mod iface_ops;
 mod ipv6;
 mod lifetime;
 mod local;
-mod loopback_dev;
 mod phy_dev;
 mod socket_io;
 mod storage;

@@ -69,12 +69,13 @@ There are **5 workspace crates** under `drivers/network/`:
 The logical Stratum 1 (hardware DPL 3) `exo-network-server` crate (`#![no_std]` with `baremetal-bin` feature) depends on `spin`, `smoltcp` (`workspace = true`), and `exo-syscall-abi`. Its actual source modules under `servers/network_server/src/` are:
 
 - `main.rs`, `lib.rs` — Server entry point and library exports
-- `smoltcp_iface/` — `mod.rs`, `domains.rs`, `iface_ops.rs`, `ipv6.rs`, `lifetime.rs`, `local.rs`, `loopback_dev.rs`, `phy_dev.rs`, `socket_io.rs`, `storage.rs`
+- `smoltcp_iface/` — `mod.rs`, `domains.rs`, `iface_ops.rs`, `ipv6.rs`, `lifetime.rs`, `local.rs`, `phy_dev.rs`, `socket_io.rs`, `storage.rs`
 - `buf_pool.rs` — Packet buffer pool
 - `dhcp.rs` — DHCPv4 client
 - `driver_link.rs` — IPC link to network drivers
 - `icmp.rs` — ICMP support
 - `martian.rs` — Refuses frames that claim to come from inside the machine
+- `loopback_dev.rs` — Packets from this machine to itself, read where they were written
 - `mss.rs` — Size of the segments of TCP over IPv6
 - `ndp.rs` — IPv6 addresses, routers and name servers of the link
 - `protocol.rs` — Control/data wire protocol

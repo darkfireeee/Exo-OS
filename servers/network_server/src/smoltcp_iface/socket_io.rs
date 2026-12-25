@@ -1,4 +1,4 @@
-use super::loopback_dev::LoopbackIpDevice;
+use crate::loopback_dev::LoopbackIpDevice;
 use super::phy_dev::ExoSmoltcpDevice;
 use super::iface_ops::skip_strangers;
 use super::domains::socket_set_for;

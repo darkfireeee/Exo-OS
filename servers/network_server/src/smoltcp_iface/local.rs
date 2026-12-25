@@ -5,7 +5,7 @@
 //! in a queue whose next packet may be for the cable.
 
 use super::domains::{domain_for, socket_set_for};
-use super::loopback_dev::{Given, LoopbackIpDevice, LOOPBACK_MTU};
+use crate::loopback_dev::{Given, LoopbackIpDevice};
 use super::storage::{ip_addr, smoltcp_now_ms, UDP_BUFFER_SIZE};
 use super::SmoltcpIface;
 use crate::dhcp::DHCP_CLIENT_PORT;
@@ -46,8 +46,9 @@ fn write(snapshot: &SocketSnapshot, data: &[u8], out: &mut [u8]) -> Result<usize
     };
     let header = IpRepr::new(source, target, protocol, size, HOPS);
     let start = header.header_len();
-    // The answer to an echo goes through the queue.
-    let largest = if protocol == IpProtocol::Udp { out.len() } else { LOOPBACK_MTU };
+    // What the sockets of ICMP have room for.
+    const LARGEST_ECHO: usize = 2048;
+    let largest = if protocol == IpProtocol::Udp { out.len() } else { LARGEST_ECHO };
     let whole = out.get_mut(..start + size).filter(|whole| whole.len() <= largest && data.len() <= UDP_BUFFER_SIZE);
     let whole = whole.ok_or(syscall::EMSGSIZE)?;
     let checksums = ChecksumCapabilities::default();

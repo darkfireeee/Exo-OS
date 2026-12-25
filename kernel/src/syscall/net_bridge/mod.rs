@@ -3,7 +3,7 @@
 //!
 //! Segregates the Ring 0 network bridge into:
 //! - `rpc`         : `network_server` endpoint cache, wire call & zero-trust permission check
-//! - `data_window` : 16 KiB `NET_DATA_WINDOW` sleepable lock & remote address-space copy
+//! - `data_window` : 64 KiB `NET_DATA_WINDOW` sleepable lock & remote address-space copy
 //! - `socket_map`  : `PSEUDO_NET_SOCKET_TAG` `OBJECT_TABLE` registration & poll readiness
 //! - `sockaddr`    : addresses of the programs, IPv4 and IPv6
 //! - `ops_connect` : `socket`, `bind`, `connect`, `listen`, `accept`, `shutdown`, `socketpair`

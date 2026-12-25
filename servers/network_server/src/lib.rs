@@ -9,6 +9,7 @@
 pub mod buf_pool;
 pub mod dhcp;
 pub mod icmp;
+pub mod loopback_dev;
 pub mod martian;
 pub mod mss;
 pub mod ndp;

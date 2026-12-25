@@ -24,7 +24,7 @@ pub const NET_OP_HANDSHAKE: u32 = 0x4E10;
 pub const NET_OP_POLL: u32 = 0x4E11;
 
 pub const NET_FLAG_USE_DATA_WINDOW: u32 = 0x8000_0000;
-pub const NET_DATA_WINDOW_SIZE: usize = 16384;
+pub const NET_DATA_WINDOW_SIZE: usize = 65536;
 
 pub const NET_CTRL_DRIVER_INIT: u32 = 0x4F00;
 pub const NET_CTRL_RX_RELEASE: u32 = 0x4F01;

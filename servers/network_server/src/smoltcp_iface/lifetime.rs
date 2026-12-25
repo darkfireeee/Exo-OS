@@ -152,7 +152,7 @@ impl SmoltcpIface {
                         let Some(slot) = self.take_free_slot() else {
                             continue;
                         };
-                        self.socket_handles[slot] = Some(socket_set_for(domain).add(make_tcp_socket(slot)));
+                        self.socket_handles[slot] = Some(socket_set_for(domain).add(make_tcp_socket(slot, domain)));
                         self.socket_domains[slot] = domain;
                         self.socket_exo_handles[slot] = listener.listener_exo_handle;
                         self.deadlines[slot] = None;

@@ -1,4 +1,4 @@
-//! # syscall/net_bridge/data_window.rs — Ring 0 <-> `network_server` 16 KiB `NET_DATA_WINDOW`
+//! # syscall/net_bridge/data_window.rs — Ring 0 <-> `network_server` 64 KiB `NET_DATA_WINDOW`
 
 use spin::Mutex;
 
