@@ -47,6 +47,7 @@ alloc = [
     "defmt?/alloc",
 ]
 assembler-max-segment-count-1 = []
+assembler-max-segment-count-128 = []
 assembler-max-segment-count-16 = []
 assembler-max-segment-count-2 = []
 assembler-max-segment-count-3 = []

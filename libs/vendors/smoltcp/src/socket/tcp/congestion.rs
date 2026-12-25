@@ -10,6 +10,12 @@ pub(super) mod cubic;
 #[cfg(feature = "socket-tcp-reno")]
 pub(super) mod reno;
 
+/// Exo-OS: ten segments at the start (RFC 6928), as everybody does. The connection has just agreed on their size.
+#[cfg(any(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+fn initial_window(mss: usize) -> usize {
+    (10 * mss).min((2 * mss).max(14600))
+}
+
 #[allow(unused_variables)]
 pub(super) trait Controller {
     /// Returns the number of bytes that can be sent.

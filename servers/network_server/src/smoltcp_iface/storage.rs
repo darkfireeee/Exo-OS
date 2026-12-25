@@ -227,8 +227,8 @@ pub(super) fn make_tcp_socket(memory: Memory, domain: SocketDomain) -> tcp::Sock
             .map(|(start, size)| &mut *core::ptr::slice_from_raw_parts_mut(start, size))
     };
     let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
-    // Without it, a slow link is flooded, and loses most of what is sent.
-    socket.set_congestion_control(tcp::CongestionControl::Reno);
+    // Without it, a slow link is flooded, and loses most of what is sent. This one is that of Linux.
+    socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket.set_ack_delay(domain.acknowledgement_delay());
     socket
 }

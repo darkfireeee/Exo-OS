@@ -117,6 +117,7 @@ def checks() -> list[Check]:
         cargo_test("kernel-signer", "-p", "exo-kernel-signer"),
         cargo_test("loader", cwd="loader"),
         cargo_test("libs", "--workspace", cwd="libs"),
+        cargo_test("smoltcp", "--lib", cwd="libs/vendors/smoltcp"),
         cargo_test("coreutils", "--workspace", cwd="userspace"),
     ]
 

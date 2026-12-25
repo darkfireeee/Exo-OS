@@ -101,6 +101,7 @@ impl Controller for Reno {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        self.cwnd = self.cwnd.max(super::initial_window(mss));
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
