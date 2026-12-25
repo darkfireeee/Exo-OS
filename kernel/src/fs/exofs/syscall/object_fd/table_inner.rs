@@ -13,6 +13,8 @@ pub struct ObjectFdTableInner {
     pub slots: [ObjectFdEntry; MAX_FDS],
     /// Number of open fds.
     pub open_count: u32,
+    /// No open fd from this slot on. The table is filled from its start: searches read a few slots, not all of them.
+    end: usize,
 }
 
 impl ObjectFdTableInner {
@@ -20,7 +22,31 @@ impl ObjectFdTableInner {
         Self {
             slots: [const { ObjectFdEntry::empty() }; MAX_FDS],
             open_count: 0,
+            end: 0,
         }
+    }
+
+    /// All the slots that may be open.
+    pub fn used(&self) -> &[ObjectFdEntry] {
+        &self.slots[..self.end]
+    }
+
+    fn fill(&mut self, idx: usize, entry: ObjectFdEntry) {
+        self.slots[idx] = entry;
+        self.end = self.end.max(idx + 1);
+    }
+
+    fn empty(&mut self, idx: usize) {
+        self.slots[idx] = ObjectFdEntry::empty();
+        while self.end > 0 && self.slots[self.end - 1].is_free() {
+            self.end -= 1;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.slots.fill(ObjectFdEntry::empty());
+        self.open_count = 0;
+        self.end = 0;
     }
 
     /// Finds a free slot (RECUR-01: while).
@@ -90,7 +116,7 @@ impl ObjectFdTableInner {
     ) -> ExofsResult<u32> {
         let idx = self.find_free_slot().ok_or(ExofsError::NoSpace)?;
         let fd = FD_RESERVED.saturating_add(idx as u32);
-        self.slots[idx] = ObjectFdEntry {
+        let entry = ObjectFdEntry {
             fd,
             shared_fd: fd,
             blob_id,
@@ -101,6 +127,7 @@ impl ObjectFdTableInner {
             epoch_id,
             owner_uid,
         };
+        self.fill(idx, entry);
         self.open_count = self.open_count.saturating_add(1);
         Ok(fd)
     }
@@ -117,21 +144,21 @@ impl ObjectFdTableInner {
                 let rc = self.slots[canon_idx].ref_count;
                 self.slots[canon_idx].ref_count = rc.saturating_sub(1);
             }
-            self.slots[idx] = ObjectFdEntry::empty();
+            self.empty(idx);
             self.open_count = self.open_count.saturating_sub(1);
             return true;
         }
 
         let rc = self.slots[idx].ref_count;
         if rc <= 1 {
-            self.slots[idx] = ObjectFdEntry::empty();
+            self.empty(idx);
             self.open_count = self.open_count.saturating_sub(1);
             return true;
         }
 
         let mut promote_idx = None;
         let mut i = 0usize;
-        while i < MAX_FDS {
+        while i < self.end {
             if i != idx && !self.slots[i].is_free() && self.slots[i].shared_fd == fd {
                 promote_idx = Some(i);
                 break;
@@ -151,7 +178,7 @@ impl ObjectFdTableInner {
             self.slots[new_idx] = replacement;
 
             let mut j = 0usize;
-            while j < MAX_FDS {
+            while j < self.end {
                 if j != idx
                     && j != new_idx
                     && !self.slots[j].is_free()
@@ -162,7 +189,7 @@ impl ObjectFdTableInner {
                 j = j.wrapping_add(1);
             }
 
-            self.slots[idx] = ObjectFdEntry::empty();
+            self.empty(idx);
             self.open_count = self.open_count.saturating_sub(1);
             return true;
         }
@@ -224,7 +251,7 @@ impl ObjectFdTableInner {
         duplicate.shared_fd = self.slots[canon_idx].fd;
         duplicate.ref_count = 0;
         duplicate.owner_uid = owner_uid;
-        self.slots[new_idx] = duplicate;
+        self.fill(new_idx, duplicate);
         self.slots[canon_idx].ref_count = self.slots[canon_idx].ref_count.saturating_add(1);
         self.open_count = self.open_count.saturating_add(1);
         Ok(new_fd)
@@ -261,7 +288,7 @@ impl ObjectFdTableInner {
         duplicate.shared_fd = self.slots[canon_idx].fd;
         duplicate.ref_count = 0;
         duplicate.owner_uid = slot_owner;
-        self.slots[new_idx] = duplicate;
+        self.fill(new_idx, duplicate);
         self.slots[canon_idx].ref_count = self.slots[canon_idx].ref_count.saturating_add(1);
         self.open_count = self.open_count.saturating_add(1);
         Ok(newfd)

@@ -35,6 +35,11 @@ pub fn ensure_blob_exists(blob_id: BlobId) -> Result<(), FsBridgeError> {
     blob_load::load_or_create(blob_id).map_err(exofs_to_bridge_error)
 }
 
+/// `ESPIPE` for a pipe, a socket, an `eventfd`…: what the kernel keeps for them must not be read or written as a file.
+fn refuse_stream(blob_id: &BlobId) -> Result<(), FsBridgeError> {
+    if KernelFdKind::classify(*blob_id).is_stream() { Err(FsBridgeError::IllegalSeek) } else { Ok(()) }
+}
+
 #[inline]
 pub fn snapshot_blob(blob_id: &BlobId) -> Result<Vec<u8>, FsBridgeError> {
     blob_load::content(blob_id)
@@ -45,6 +50,7 @@ pub fn snapshot_blob(blob_id: &BlobId) -> Result<Vec<u8>, FsBridgeError> {
 
 #[inline]
 pub fn resize_regular_blob(blob_id: BlobId, length: u64) -> Result<(), FsBridgeError> {
+    refuse_stream(&blob_id)?;
     if length > i64::MAX as u64 || length > usize::MAX as u64 {
         return Err(FsBridgeError::Invalid);
     }
@@ -375,6 +381,10 @@ pub fn fs_mmap_file(
         verify_file_exec_mapping(&entry.blob_id, prot, pid)?;
     }
 
+    if KernelFdKind::classify(entry.blob_id).is_stream() {
+        return Err(MmapError::InvalidAddress);
+    }
+
     let n_pages = (len + 4095) / 4096;
     if flags & 0x01 != 0 {
         let mut frames = Vec::new();
@@ -452,6 +462,7 @@ pub fn read_blob_at(
     buf_ptr: u64,
     count: usize,
 ) -> Result<i64, FsBridgeError> {
+    refuse_stream(&blob_id)?;
     if buf_ptr == 0 && count != 0 {
         return Err(FsBridgeError::Fault);
     }
@@ -474,6 +485,7 @@ pub fn write_blob_at(
     buf_ptr: u64,
     count: usize,
 ) -> Result<i64, FsBridgeError> {
+    refuse_stream(&blob_id)?;
     if buf_ptr == 0 && count != 0 {
         return Err(FsBridgeError::Fault);
     }
@@ -505,6 +517,7 @@ pub fn read_blob_bytes_at(
     offset: u64,
     count: usize,
 ) -> Result<Vec<u8>, FsBridgeError> {
+    refuse_stream(&blob_id)?;
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -517,6 +530,7 @@ pub fn read_blob_bytes_at(
 
 #[inline]
 pub fn write_blob_bytes_at(blob_id: BlobId, offset: u64, bytes: &[u8]) -> Result<i64, FsBridgeError> {
+    refuse_stream(&blob_id)?;
     if bytes.is_empty() {
         return Ok(0);
     }
@@ -971,6 +985,9 @@ pub fn fs_copy_file_range(
         // Programs then read and write.
         return Err(FsBridgeError::Errno(exo_abi::errno::EXDEV as i16));
     }
+    if [&in_entry, &out_entry].into_iter().any(|entry| KernelFdKind::classify(entry.blob_id).is_stream()) {
+        return Err(FsBridgeError::Invalid);
+    }
 
     let in_offset = if off_in_ptr == 0 {
         in_entry.cursor
@@ -1032,7 +1049,8 @@ pub fn fs_sendfile(
     if !in_entry.can_read() || !out_entry.can_write() {
         return Err(FsBridgeError::PermDenied);
     }
-    if [&in_entry, &out_entry].into_iter().any(|entry| removable::opened(&entry.blob_id).is_some()) {
+    let not_a_file = |blob: &BlobId| removable::opened(blob).is_some() || KernelFdKind::classify(*blob).is_stream();
+    if not_a_file(&in_entry.blob_id) || not_a_file(&out_entry.blob_id) {
         // Programs then read and write.
         return Err(FsBridgeError::Invalid);
     }
@@ -1090,6 +1108,7 @@ pub fn fs_fallocate(
     if removable::opened(&entry.blob_id).is_some() {
         return Err(FsBridgeError::OpNotSupp);
     }
+    refuse_stream(&entry.blob_id)?;
     let end = offset.checked_add(len).ok_or(FsBridgeError::Invalid)?;
     if mode & FALLOC_FL_KEEP_SIZE == 0
         && end > blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64
@@ -1267,7 +1286,7 @@ pub fn fs_ioctl(fd: u32, request: u64, arg: u64, pid: u32) -> Result<i64, FsBrid
                     .map(|(value, _)| if value == 0 { 0 } else { 8 })
                     .unwrap_or(0)
             } else if is_pseudo_blob(&entry.blob_id, PSEUDO_PIPE_TAG) {
-                blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)?
+                byte_queue::len(&entry.blob_id)
             } else if is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG) {
                 if socket_is_dgram(entry.blob_id) {
                     dgram_next_packet_len(entry.blob_id)

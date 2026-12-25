@@ -296,7 +296,6 @@ pub const PSEUDO_MEMFD_TAG: u8 = 0xFD;
 /// File of a USB stick: see `removable`.
 pub const PSEUDO_REMOVABLE_TAG: u8 = 0xB5;
 
-pub const SOCKET_HEADER_LEN: usize = 32;
 
 pub const S_IFMT: u32 = 0o170000;
 
@@ -836,6 +835,18 @@ pub fn linux_stat_for_blob_meta(
         st_ctim: mtim,
         __unused: [0; 3],
     }
+}
+
+/// What `fstat` says of a pipe, a socket or an `eventfd`. `None` for a file.
+pub fn stream_stat(blob_id: BlobId) -> Option<LinuxStat> {
+    const S_IFSOCK: u32 = 0o140_000;
+    let mode = match KernelFdKind::classify(blob_id) {
+        KernelFdKind::Pipe(_) => S_IFIFO | 0o600,
+        KernelFdKind::UnixSocket(_) | KernelFdKind::NetSocket(_) => S_IFSOCK | 0o777,
+        kind if kind.is_stream() => 0o600,
+        _ => return None,
+    };
+    Some(LinuxStat { st_mode: mode, ..linux_stat_for_blob_meta(blob_id, 0, PATH_INDEX_KIND_FILE, false) })
 }
 
 #[inline]

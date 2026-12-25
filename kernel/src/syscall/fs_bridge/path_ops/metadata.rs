@@ -431,6 +431,10 @@ pub fn fs_statx(
             if let Some(stat) = removable::stat_opened(&entry.blob_id) {
                 return give(stat?);
             }
+            if let Some(stat) = device_stat(entry.blob_id).or_else(|| stream_stat(entry.blob_id)) {
+                write_user_typed(statx_ptr, linux_statx_from_stat(stat)).map_err(|_| FsBridgeError::Fault)?;
+                return Ok(0);
+            }
             let is_dir = blob_is_directory_by_id(&entry.blob_id);
             let kind = if is_dir {
                 PATH_INDEX_KIND_DIR

@@ -27,7 +27,8 @@ use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, 
 // ─────────────────────────────────────────────────────────────────────────────
 
 static IO_WAIT_GEN: AtomicU64 = AtomicU64::new(0);
-static IO_WAITERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Threads that wait, and what each one waits for. `None`: anything.
+static IO_WAITERS: Mutex<Vec<(u64, Option<BlobId>)>> = Mutex::new(Vec::new());
 static BLOB_EDGE_SEQ: Mutex<Vec<(BlobId, u64)>> = Mutex::new(Vec::new());
 
 /// Monotonic generation counter incremented on every kernel I/O readiness transition.
@@ -54,7 +55,7 @@ pub fn remove_blob_edge(blob_id: &BlobId) {
     }
 }
 
-/// Notifies all threads sleeping on `epoll_wait`, `poll`, `select`, pipes, or sockets.
+/// Wakes the threads that wait for `blob_id`, or for anything (`epoll_wait`, `poll`, `select`). `None` wakes all.
 /// If `blob_id` is provided, also advances its per-blob edge sequence for `EPOLLET`.
 pub fn notify_io_event(blob_id: Option<BlobId>) {
     if let Some(b) = blob_id {
@@ -66,15 +67,37 @@ pub fn notify_io_event(blob_id: Option<BlobId>) {
         }
     }
     IO_WAIT_GEN.fetch_add(1, Ordering::AcqRel);
-    let to_wake: Vec<u64> = {
-        let mut waiters = IO_WAITERS.lock();
-        let mut out = Vec::new();
-        core::mem::swap(&mut out, &mut *waiters);
-        out
-    };
-    for tcb_raw in to_wake {
-        crate::scheduler::timer::sleep::wake_sleeping_tcb(tcb_raw);
+    // A few at a time, to wake them without the lock and without memory.
+    loop {
+        let mut woken = [0u64; 16];
+        let count = take_waiters(&mut IO_WAITERS.lock(), blob_id, &mut woken);
+        woken[..count].iter().for_each(|&tcb| crate::scheduler::timer::sleep::wake_sleeping_tcb(tcb));
+        if count < woken.len() {
+            return;
+        }
     }
+}
+
+/// Moves to `woken` the threads that an event of `blob_id` concerns, and returns how many.
+fn take_waiters(waiters: &mut Vec<(u64, Option<BlobId>)>, blob_id: Option<BlobId>, woken: &mut [u64]) -> usize {
+    let (mut i, mut count) = (0, 0);
+    while i < waiters.len() && count < woken.len() {
+        let (tcb, wanted) = waiters[i];
+        if blob_id.is_none() || wanted.is_none() || wanted == blob_id {
+            waiters.swap_remove(i);
+            woken[count] = tcb;
+            count += 1;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// [`wait_for_io_event`] for a thread that only needs what [`notify_io_event`] says about `blob_id`. Without it, each
+/// byte in a pipe would wake every program that waits for something.
+pub fn wait_for_io_event_of(blob_id: BlobId, observed_gen: u64) -> Result<bool, FsBridgeError> {
+    wait_for_event(Some(blob_id), observed_gen, None, 1_000_000_000)
 }
 
 /// Event-driven wait on `IO_WAIT_HUB` until `IO_WAIT_GEN` changes from `observed_gen`,
@@ -82,6 +105,15 @@ pub fn notify_io_event(blob_id: Option<BlobId>) {
 ///
 /// Returns `Ok(true)` if woken or before deadline, `Ok(false)` if `deadline_ns` has elapsed.
 pub fn wait_for_io_event(
+    observed_gen: u64,
+    deadline_ns: Option<u64>,
+    max_slice_ns: u64,
+) -> Result<bool, FsBridgeError> {
+    wait_for_event(None, observed_gen, deadline_ns, max_slice_ns)
+}
+
+fn wait_for_event(
+    wanted: Option<BlobId>,
     observed_gen: u64,
     deadline_ns: Option<u64>,
     max_slice_ns: u64,
@@ -116,9 +148,9 @@ pub fn wait_for_io_event(
         if IO_WAIT_GEN.load(Ordering::Acquire) != observed_gen {
             return Ok(true);
         }
-        if !waiters.contains(&tcb) {
+        if !waiters.iter().any(|&(waiter, _)| waiter == tcb) {
             if waiters.try_reserve(1).is_ok() {
-                waiters.push(tcb);
+                waiters.push((tcb, wanted));
             }
         }
     }
@@ -128,7 +160,7 @@ pub fn wait_for_io_event(
             let now = crate::scheduler::timer::clock::monotonic_ns();
             if now >= dl {
                 let mut waiters = IO_WAITERS.lock();
-                if let Some(pos) = waiters.iter().position(|&w| w == tcb) {
+                if let Some(pos) = waiters.iter().position(|&(waiter, _)| waiter == tcb) {
                     waiters.swap_remove(pos);
                 }
                 return Ok(false);
@@ -144,7 +176,7 @@ pub fn wait_for_io_event(
 
     {
         let mut waiters = IO_WAITERS.lock();
-        if let Some(pos) = waiters.iter().position(|&w| w == tcb) {
+        if let Some(pos) = waiters.iter().position(|&(waiter, _)| waiter == tcb) {
             waiters.swap_remove(pos);
         }
     }
@@ -827,4 +859,32 @@ pub fn fs_select_ns(
             .map_err(|_| FsBridgeError::Fault)?;
     }
     Ok(ready)
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn an_event_wakes_those_it_concerns() {
+        let (a, b) = (BlobId([1; 32]), BlobId([2; 32]));
+        let all = || vec![(1, Some(a)), (2, None), (3, Some(b)), (4, Some(a)), (5, Some(b))];
+        let woken_by = |event| {
+            let (mut waiters, mut woken) = (all(), [0; 16]);
+            let count = take_waiters(&mut waiters, event, &mut woken);
+            let mut woken = woken[..count].to_vec();
+            woken.sort();
+            assert_eq!(waiters.len() + count, 5);
+            assert!(waiters.iter().all(|(thread, _)| !woken.contains(thread)));
+            woken
+        };
+        assert_eq!(woken_by(Some(a)), [1, 2, 4]);
+        assert_eq!(woken_by(Some(b)), [2, 3, 5]);
+        assert_eq!(woken_by(Some(BlobId([9; 32]))), [2]);
+        assert_eq!(woken_by(None), [1, 2, 3, 4, 5]);
+        // More threads than places: the others stay for the next turn.
+        let (mut waiters, mut woken) = (all(), [0; 2]);
+        assert_eq!(take_waiters(&mut waiters, None, &mut woken), 2);
+        assert_eq!(waiters.len(), 3);
+    }
 }

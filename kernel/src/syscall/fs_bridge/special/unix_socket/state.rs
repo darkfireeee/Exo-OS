@@ -3,7 +3,6 @@
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
@@ -17,32 +16,13 @@ pub static CLOSED_SOCKETS: Mutex<Vec<BlobId>> = Mutex::new(Vec::new());
 pub const SOCKET_MAX_CAPACITY: usize = 131072;
 
 #[inline]
-pub(super) fn parse_socket_peer_bytes(data: &[u8]) -> Result<BlobId, FsBridgeError> {
-    if data.len() < SOCKET_HEADER_LEN {
-        return Err(FsBridgeError::Invalid);
-    }
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&data[..SOCKET_HEADER_LEN]);
-    Ok(BlobId(bytes))
-}
-
-#[inline]
 pub fn is_socket_closed(blob_id: BlobId) -> bool {
     CLOSED_SOCKETS.lock().iter().any(|b| *b == blob_id)
 }
 
 #[inline]
 pub(super) fn is_socket_peer_closed_locked(blob_id: BlobId) -> bool {
-    let Ok(data) = snapshot_blob(&blob_id) else {
-        return false;
-    };
-    let Ok(peer) = parse_socket_peer_bytes(&data) else {
-        return false;
-    };
-    if peer == BlobId([0u8; 32]) {
-        return false;
-    }
-    is_socket_closed(peer)
+    byte_queue::peer(&blob_id).is_ok_and(|peer| peer != BlobId([0u8; 32]) && is_socket_closed(peer))
 }
 
 #[inline]
@@ -223,11 +203,8 @@ pub fn on_socket_blob_closed(blob_id: BlobId) {
     {
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
         for &s_blob in &to_close {
-            let peer = snapshot_blob(&s_blob)
-                .ok()
-                .and_then(|d| parse_socket_peer_bytes(&d).ok())
-                .unwrap_or(BlobId([0u8; 32]));
-            BLOB_CACHE.invalidate(&s_blob);
+            let peer = byte_queue::peer(&s_blob).unwrap_or(BlobId([0u8; 32]));
+            byte_queue::remove(&s_blob);
             remove_unix_socket_meta(s_blob);
 
             {
@@ -282,93 +259,29 @@ pub fn on_socket_blob_closed(blob_id: BlobId) {
 }
 
 #[inline]
-pub fn socket_blob_with_peer(peer: BlobId) -> Vec<u8> {
-    let mut data = Vec::new();
-    data.extend_from_slice(peer.as_bytes());
-    data
-}
-
-#[inline]
 pub fn socket_peer_blob(blob_id: BlobId) -> Result<BlobId, FsBridgeError> {
-    let _guard = SOCKET_PAYLOAD_LOCK.lock();
-    let data = snapshot_blob(&blob_id)?;
-    parse_socket_peer_bytes(&data)
+    byte_queue::peer(&blob_id)
 }
 
 #[inline]
 pub fn socket_payload_len(blob_id: BlobId) -> usize {
+    byte_queue::len(&blob_id)
+}
+
+/// The next bytes of a socket, at most `count`. If `consume`, they leave it.
+pub fn read_socket_payload(blob_id: BlobId, count: usize, consume: bool) -> Result<Vec<u8>, FsBridgeError> {
     let _guard = SOCKET_PAYLOAD_LOCK.lock();
-    BLOB_CACHE
-        .get(&blob_id)
-        .map(|data| data.len().saturating_sub(SOCKET_HEADER_LEN))
-        .unwrap_or(0)
+    byte_queue::read_to_vec(&blob_id, count, consume)
 }
 
-#[inline]
-pub(super) fn read_socket_payload_locked(
-    blob_id: BlobId,
-    count: usize,
-    consume: bool,
-) -> Result<Vec<u8>, FsBridgeError> {
-    let data = snapshot_blob(&blob_id)?;
-    if data.len() <= SOCKET_HEADER_LEN {
-        return Ok(Vec::new());
-    }
-    let read_len = count.min(data.len() - SOCKET_HEADER_LEN);
-    let out = data[SOCKET_HEADER_LEN..SOCKET_HEADER_LEN + read_len].to_vec();
-    if consume {
-        let mut next = data[..SOCKET_HEADER_LEN].to_vec();
-        next.extend_from_slice(&data[SOCKET_HEADER_LEN + read_len..]);
-        BLOB_CACHE
-            .insert(blob_id, next)
-            .map_err(exofs_to_bridge_error)?;
-        let _ = BLOB_CACHE.mark_dirty(&blob_id);
-    }
-    Ok(out)
-}
-
-#[inline]
-pub fn read_socket_payload(
-    blob_id: BlobId,
-    count: usize,
-    consume: bool,
-) -> Result<Vec<u8>, FsBridgeError> {
-    let _guard = SOCKET_PAYLOAD_LOCK.lock();
-    read_socket_payload_locked(blob_id, count, consume)
-}
-
-#[inline]
-pub(super) fn append_socket_payload_locked(
-    blob_id: BlobId,
-    bytes: &[u8],
-) -> Result<i64, FsBridgeError> {
+pub(super) fn append_socket_payload_locked(blob_id: BlobId, bytes: &[u8]) -> Result<i64, FsBridgeError> {
     if blob_id == BlobId([0u8; 32]) {
         return Err(FsBridgeError::NotConnected);
     }
     if is_socket_closed(blob_id) {
         return Err(FsBridgeError::BrokenPipe);
     }
-    if bytes.is_empty() {
-        let _ = snapshot_blob(&blob_id)?;
-        return Ok(0);
-    }
-    let mut data = snapshot_blob(&blob_id)?;
-    if data.len() < SOCKET_HEADER_LEN {
-        return Err(FsBridgeError::Invalid);
-    }
-    let cur_payload = data.len() - SOCKET_HEADER_LEN;
-    if cur_payload >= SOCKET_MAX_CAPACITY {
-        return Err(FsBridgeError::WouldBlock);
-    }
-    let to_write = bytes.len().min(SOCKET_MAX_CAPACITY - cur_payload);
-    data.try_reserve(to_write)
-        .map_err(|_| FsBridgeError::NoSpace)?;
-    data.extend_from_slice(&bytes[..to_write]);
-    BLOB_CACHE
-        .insert(blob_id, data)
-        .map_err(exofs_to_bridge_error)?;
-    let _ = BLOB_CACHE.mark_dirty(&blob_id);
-    Ok(to_write as i64)
+    byte_queue::append(&blob_id, bytes, SOCKET_MAX_CAPACITY).map(|written| written as i64)
 }
 
 #[inline]
@@ -464,7 +377,7 @@ pub fn socket_readiness_mask(blob_id: BlobId) -> u32 {
         mask |= EPOLLHUP;
     }
     if !shut_wr && peer != BlobId([0u8; 32]) && !peer_closed {
-        if socket_payload_len(peer) < SOCKET_MAX_CAPACITY {
+        if byte_queue::has_room(&peer, SOCKET_MAX_CAPACITY) {
             mask |= EPOLLOUT;
         }
     }

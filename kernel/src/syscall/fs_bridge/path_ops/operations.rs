@@ -307,7 +307,7 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     }
     let obj_fd = resolve_fd(pid, fd)?.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
-    if let Some(stat) = device_stat(entry.blob_id) {
+    if let Some(stat) = device_stat(entry.blob_id).or_else(|| stream_stat(entry.blob_id)) {
         write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
         return Ok(0);
     }

@@ -374,6 +374,10 @@ pub fn blob_is_directory(data: &[u8]) -> bool {
 
 #[inline]
 pub fn blob_is_directory_by_id(blob_id: &BlobId) -> bool {
+    // Asked for each read and write: a pipe or a socket is not even looked for on the disk.
+    if !KernelFdKind::classify(*blob_id).is_exofs_storage() {
+        return false;
+    }
     let header_len = size_of::<PathIndexHeader>();
     blob_load::read_at(blob_id, 0, header_len)
         .is_ok_and(|prefix| prefix.len() == header_len && blob_is_directory(&prefix))
