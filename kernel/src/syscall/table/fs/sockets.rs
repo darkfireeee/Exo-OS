@@ -271,3 +271,10 @@ pub fn sys_net_resolve(
         name_ptr, name_len, port, addrs_out, addrs_cap, flags,
     ))
 }
+
+/// `net_ready(handles, count)`: see `net_bridge::sockets_ready`.
+pub fn sys_net_ready(handles: u64, count: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    stat_inc(SYS_NET_READY);
+    use crate::syscall::net_bridge;
+    net_bridge::bridge_result(net_bridge::sockets_ready(handles, count).map(|()| 0))
+}

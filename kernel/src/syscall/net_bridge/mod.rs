@@ -18,6 +18,7 @@ mod rpc;
 mod sockaddr;
 pub mod socket_map;
 
+use crate::syscall::fs_bridge;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub use exo_wire::net::{
@@ -51,7 +52,6 @@ pub(super) const MSG_PEEK: u32 = 0x02;
 pub(super) const MSG_DONTWAIT: u32 = 0x40;
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
 pub(super) const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
-pub(super) const NET_WAIT_SLICE_NS: u64 = 2_000_000;
 
 pub(super) static NET_READY: AtomicBool = AtomicBool::new(false);
 pub(super) static NETWORK_ENDPOINT: AtomicU64 = AtomicU64::new(0);
@@ -68,6 +68,8 @@ pub fn server_started() {
     SERVER_RUN.fetch_add(1, Ordering::AcqRel);
     NETWORK_ENDPOINT.store(0, Ordering::Release);
     *data_window::NET_DATA_WINDOW_CACHE.lock() = None;
+    // Those that wait for the former one learn that it is gone.
+    fs_bridge::notify_io_event(None);
 }
 
 /// Activates the network bridge after kernel base initialization.

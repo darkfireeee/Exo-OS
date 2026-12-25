@@ -11,6 +11,7 @@ use spin::Mutex;
 
 pub(crate) use exo_network_server::{
     buf_pool, dhcp, loopback_dev, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
+    watched,
 };
 
 mod driver_link;
@@ -94,6 +95,9 @@ struct NetworkService {
     driver: DriverLink,
     device: ExoNetDevice,
     iface: SmoltcpIface,
+    watched: watched::Watched,
+    /// The kernel has refused to wake the programs: it is said once.
+    is_unheard: bool,
     routes: RouteTable,
     dhcp: dhcp::DhcpClient,
     dhcp_last_tx_tick: u64,
@@ -126,6 +130,8 @@ impl NetworkService {
             driver: DriverLink::empty(),
             device: ExoNetDevice::new(),
             iface: SmoltcpIface::empty(),
+            watched: watched::Watched::new(),
+            is_unheard: false,
             routes: RouteTable::new(),
             dhcp: dhcp::DhcpClient::new(),
             dhcp_last_tx_tick: 0,
@@ -202,6 +208,32 @@ impl NetworkService {
     }
 
     fn tick(&mut self) {
+        self.work();
+        self.tell_ready();
+    }
+
+    /// Wakes the programs that wait for a socket that has changed.
+    fn tell_ready(&mut self) {
+        const _: () = assert!(MAX_SOCKETS <= exo_syscall_abi::NET_READY_MAX);
+        let mut handles = [0u32; MAX_SOCKETS];
+        let mut count = 0;
+        let (sockets, iface) = (&self.sockets, &self.iface);
+        let now = |handle| sockets.find(handle).map(|(_, snapshot)| iface.state_worth_waking(&snapshot));
+        self.watched.take_new(now, |handle| {
+            handles[count] = handle;
+            count += 1;
+        });
+        if count != 0 {
+            // SAFETY: the kernel reads `count` numbers.
+            let answer = unsafe { exo_syscall_abi::syscall2(exo_syscall_abi::SYS_NET_READY, handles.as_ptr() as u64, count as u64) };
+            if answer < 0 && !self.is_unheard {
+                self.is_unheard = true;
+                debug_errno(b"network_server: the programs wait too long, net_ready says ", answer);
+            }
+        }
+    }
+
+    fn work(&mut self) {
         self.last_tick_ms = monotonic_ms();
         // Of 20 ms each, whatever the number of messages.
         self.ticks = (self.last_tick_ms / 20).max(1);
@@ -436,8 +468,14 @@ impl NetworkService {
     }
 
     /// Sends, and does all that the last request needs. The program has its answer, and may already run.
-    fn after_answer(&mut self, payload: &[u8]) {
-        match parse_net_msg(payload).map(|msg| msg.opcode) {
+    fn after_answer(&mut self, payload: &[u8], status: i64) {
+        let msg = parse_net_msg(payload);
+        // The program may now sleep until this changes.
+        let waits = |msg: &NetMsg| msg.opcode == NET_OP_POLL || matches!(status, exo_syscall_abi::EAGAIN | exo_syscall_abi::EINPROGRESS);
+        if let Some((place, snapshot)) = msg.filter(waits).and_then(|msg| self.sockets.find(msg.fd)) {
+            self.watched.add(place, snapshot.handle, self.iface.poll_socket(&snapshot));
+        }
+        match msg.map(|msg| msg.opcode) {
             Some(NET_OP_HANDSHAKE | NET_OP_POLL | NET_OP_GETSOCKNAME | NET_OP_GETPEERNAME | NET_OP_GETSOCKOPT) | None => {
                 self.tick_if_late();
             }
@@ -1127,7 +1165,7 @@ pub extern "C" fn _start() -> ! {
             } else {
                 send_rpc_reply_with_data(call.reply_ep, call.cookie, &reply, &data[..data_len])
             };
-            NETWORK_SERVICE.lock().after_answer(call.payload);
+            NETWORK_SERVICE.lock().after_answer(call.payload, reply.status);
         } else if let Some(ctrl) = parse_policy_ctrl(&raw[..n]) {
             NETWORK_SERVICE.lock().handle_policy_ctrl(ctrl);
         } else if let Some(ctrl) = parse_driver_ctrl(&raw[..n]) {

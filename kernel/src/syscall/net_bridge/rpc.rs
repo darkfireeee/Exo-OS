@@ -8,9 +8,9 @@ use crate::syscall::fs_bridge;
 use exo_abi::errno::{EINVAL, ENETDOWN, ENOSYS, ETIMEDOUT};
 use exo_wire::Ip;
 
+use super::socket_map::ResolvedNetSocket;
 use super::{
     data_window, NetMsg, NetReply, NETWORK_ENDPOINT, NET_INLINE_DATA_MAX, NET_READY,
-    NET_WAIT_SLICE_NS,
 };
 
 pub(in crate::syscall::net_bridge) fn current_pid() -> u32 {
@@ -168,9 +168,14 @@ pub(in crate::syscall::net_bridge) fn check_net_permission(syscall_no: u64) -> R
     Ok(())
 }
 
-pub(in crate::syscall::net_bridge) fn wait_net_slice(
+/// Sleeps until `network_server` has something new for this socket, or until the deadline: `false`. `seen` is
+/// [`fs_bridge::io_wait_gen`] from before the last question: what has come since is not missed.
+pub(in crate::syscall::net_bridge) fn wait_net(
+    sock: &ResolvedNetSocket,
+    seen: u64,
     deadline_ns: Option<u64>,
 ) -> Result<bool, i64> {
-    let gen = fs_bridge::io_wait_gen();
-    fs_bridge::wait_for_io_event(gen, deadline_ns, NET_WAIT_SLICE_NS).map_err(|e| e.to_errno())
+    // Without files, sockets have no name of their own: nobody can say that this one has something new.
+    let longest = if sock.blob_id.is_some() { fs_bridge::LONGEST_NET_SLEEP_NS } else { 2_000_000 };
+    fs_bridge::wait_for_event(sock.blob_id, seen, deadline_ns, longest).map_err(|e| e.to_errno())
 }

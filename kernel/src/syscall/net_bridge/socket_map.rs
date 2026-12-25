@@ -5,8 +5,12 @@ use spin::Mutex;
 
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::process::core::pid::Pid;
+use crate::security::{service_class_of, ServiceClass};
 use crate::syscall::fs_bridge;
-use exo_abi::errno::{EBADF, ECONNRESET, ENOMEM, ENOTSOCK};
+use crate::syscall::validation::copy_from_user;
+use exo_abi::errno::{EBADF, ECONNRESET, EFAULT, EINVAL, ENOMEM, ENOTSOCK, EPERM};
+use exo_abi::numbers::NET_READY_MAX;
 
 use super::{
     dispatch_for, reply_u32, NET_HANDLE_TAG, NET_HANDLE_TAG_MASK, NET_OP_CLOSE, NET_OP_POLL,
@@ -197,6 +201,25 @@ pub fn on_net_socket_blob_closed(blob_id: BlobId) {
         let _ = dispatch_for(owner_pid, NET_OP_CLOSE, handle, 0, 0, 0, 0);
     }
     fs_bridge::notify_io_event(Some(blob_id));
+}
+
+/// `network_server` has something new for these sockets: whoever waits for them asks again.
+pub fn sockets_ready(handles: u64, count: u64) -> Result<(), i64> {
+    if service_class_of(Pid(super::current_pid())) != ServiceClass::NetworkServer {
+        return Err(EPERM);
+    }
+    let mut taken = [0u32; NET_READY_MAX];
+    let taken = usize::try_from(count).ok().and_then(|count| taken.get_mut(..count)).ok_or(EINVAL)?;
+    copy_from_user(taken.as_mut_ptr().cast(), handles as *const u8, core::mem::size_of_val(taken)).map_err(|_| EFAULT)?;
+    let run = super::server_run();
+    for &mut handle in taken {
+        let of_this_one = |meta: &&NetSocketMeta| meta.net_handle == handle && meta.server_run == run;
+        let blob_id = NET_SOCKET_MAP.lock().iter().find(of_this_one).map(|meta| meta.blob_id);
+        if blob_id.is_some() {
+            fs_bridge::notify_io_event(blob_id);
+        }
+    }
+    Ok(())
 }
 
 /// Returns real Linux `poll`/`epoll` readiness bitmask from `network_server`.

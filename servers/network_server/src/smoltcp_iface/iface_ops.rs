@@ -390,6 +390,19 @@ impl SmoltcpIface {
     }
 
     /// Computes real Linux `poll`/`epoll` readiness mask + available RX bytes for `snapshot`.
+    /// [`Self::poll_socket`], for a program that sleeps until it changes. One that waits for room is not woken for
+    /// each packet that leaves, but once a third of its queue is empty.
+    pub fn state_worth_waking(&self, snapshot: &SocketSnapshot) -> (u32, u32) {
+        let (mask, available) = self.poll_socket(snapshot);
+        let handle = self.socket_slot_by_exo_handle(snapshot.handle).and_then(|slot| Some((slot, self.socket_handles[slot]?)));
+        let is_crowded = snapshot.kind == SocketKind::Tcp && snapshot.state == SocketState::Connected && handle.is_some_and(|(slot, handle)| {
+            let sockets = socket_set_for(self.socket_domains[slot]);
+            let socket = sockets.get::<tcp::Socket>(handle);
+            socket.may_send() && (socket.send_capacity() - socket.send_queue()) * 3 < socket.send_capacity()
+        });
+        (if is_crowded { mask & !EPOLLOUT } else { mask }, available)
+    }
+
     pub fn poll_socket(&self, snapshot: &SocketSnapshot) -> (u32, u32) {
         if snapshot.kind == SocketKind::Tcp && snapshot.state == SocketState::Listening {
             return if self.has_acceptable_connection(snapshot.handle) {

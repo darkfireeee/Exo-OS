@@ -112,7 +112,8 @@ pub fn wait_for_io_event(
     wait_for_event(None, observed_gen, deadline_ns, max_slice_ns)
 }
 
-fn wait_for_event(
+/// [`wait_for_io_event`], only for what concerns `wanted` if there is one.
+pub fn wait_for_event(
     wanted: Option<BlobId>,
     observed_gen: u64,
     deadline_ns: Option<u64>,
@@ -212,21 +213,26 @@ pub fn fdset_bit(set: &[u8], fd: usize) -> bool {
     byte < set.len() && (set[byte] & (1u8 << bit)) != 0
 }
 
-fn fd_needs_external_poll_slice(fd: u32, pid: u32) -> bool {
+/// The longest sleep of a program that waits for a network socket. `network_server` says when something comes: this is
+/// for the day when it cannot.
+pub const LONGEST_NET_SLEEP_NS: u64 = 100_000_000;
+
+/// How long a program that waits for `fd` may sleep before it looks again. [`notify_io_event`] wakes it before.
+fn longest_sleep_ns(fd: u32, pid: u32) -> u64 {
+    const NOBODY_TELLS: u64 = 2_000_000;
+    const SOMEBODY_TELLS: u64 = 1_000_000_000;
     let Ok(res) = resolve_fd(pid, fd) else {
-        return false;
+        return SOMEBODY_TELLS;
     };
     if is_tty_handle(res.handle) {
-        return true;
+        return NOBODY_TELLS;
     }
-    OBJECT_TABLE
-        .get(res.handle)
+    match OBJECT_TABLE.get(res.handle) {
+        Ok(entry) if is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG) => LONGEST_NET_SLEEP_NS,
         // Nothing tells when a timer is due, or when a blocked signal or the end of a process comes.
-        .map(|entry| {
-            is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
-                || matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_))
-        })
-        .unwrap_or(false)
+        Ok(entry) if matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_)) => NOBODY_TELLS,
+        _ => SOMEBODY_TELLS,
+    }
 }
 
 fn fd_blob_id(fd: u32, pid: u32) -> Option<BlobId> {
@@ -501,16 +507,14 @@ pub fn fs_epoll_wait_ns(
 
         let mut ready = 0usize;
         let max_out = (maxevents as usize).min(1024);
-        let mut has_external = false;
+        let mut longest = u64::MAX;
         let mut updates: Vec<(u32, bool, u32, u64)> = Vec::new();
 
         for w in snapshot {
             if !w.armed {
                 continue;
             }
-            if fd_needs_external_poll_slice(w.fd, pid) {
-                has_external = true;
-            }
+            longest = longest.min(longest_sleep_ns(w.fd, pid));
             match fd_readiness_mask(w.fd, pid) {
                 Ok(mask) => {
                     let interest =
@@ -590,12 +594,7 @@ pub fn fs_epoll_wait_ns(
             return Ok(ready as i64);
         }
 
-        let max_slice = if has_external {
-            2_000_000 // 2 ms for Ring 1 network_server / TTY descriptors
-        } else {
-            1_000_000_000 // 1 s — purely event-driven wakeup via notify_io_event
-        };
-        if !wait_for_io_event(gen, deadline_ns, max_slice)? {
+        if !wait_for_io_event(gen, deadline_ns, longest.min(1_000_000_000))? {
             return Ok(0);
         }
     }
@@ -680,7 +679,7 @@ pub fn fs_poll_ns(
     loop {
         let gen = io_wait_gen();
         let mut ready = 0i64;
-        let mut has_external = false;
+        let mut longest = u64::MAX;
         let mut i = 0usize;
         while i < nfds {
             let addr = fds_ptr
@@ -689,9 +688,7 @@ pub fn fs_poll_ns(
             let mut pfd = read_user_typed::<LinuxPollFd>(addr).map_err(|_| FsBridgeError::Fault)?;
             pfd.revents = 0;
             if pfd.fd >= 0 {
-                if fd_needs_external_poll_slice(pfd.fd as u32, pid) {
-                    has_external = true;
-                }
+                longest = longest.min(longest_sleep_ns(pfd.fd as u32, pid));
                 match fd_readiness_mask(pfd.fd as u32, pid) {
                     Ok(mask) => {
                         if (mask & EPOLLIN) != 0 && (pfd.events & POLLIN) != 0 {
@@ -724,12 +721,7 @@ pub fn fs_poll_ns(
         if ready > 0 || timeout_ns == Some(0) {
             return Ok(ready);
         }
-        let max_slice = if has_external {
-            2_000_000
-        } else {
-            1_000_000_000
-        };
-        if !wait_for_io_event(gen, deadline_ns, max_slice)? {
+        if !wait_for_io_event(gen, deadline_ns, longest.min(1_000_000_000))? {
             return Ok(0);
         }
     }
@@ -807,16 +799,14 @@ pub fn fs_select_ns(
         out_write.fill(0);
         out_except.fill(0);
         let mut ready = 0i64;
-        let mut has_external = false;
+        let mut longest = u64::MAX;
         let mut fd = 0usize;
         while fd < nfds {
             let check_r = readfds_ptr != 0 && fdset_bit(&orig_read, fd);
             let check_w = writefds_ptr != 0 && fdset_bit(&orig_write, fd);
             let check_e = exceptfds_ptr != 0 && fdset_bit(&orig_except, fd);
             if check_r || check_w || check_e {
-                if fd_needs_external_poll_slice(fd as u32, pid) {
-                    has_external = true;
-                }
+                longest = longest.min(longest_sleep_ns(fd as u32, pid));
                 let mask = fd_readiness_mask(fd as u32, pid)?;
                 if check_r && (mask & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
                     set_fdset_bit(&mut out_read, fd, true);
@@ -836,12 +826,7 @@ pub fn fs_select_ns(
         if ready > 0 || timeout_ns == Some(0) {
             break ready;
         }
-        let max_slice = if has_external {
-            2_000_000
-        } else {
-            1_000_000_000
-        };
-        if !wait_for_io_event(gen, deadline_ns, max_slice)? {
+        if !wait_for_io_event(gen, deadline_ns, longest.min(1_000_000_000))? {
             break 0;
         }
     };

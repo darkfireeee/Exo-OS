@@ -20,3 +20,4 @@ pub mod socket_table;
 pub mod stats;
 pub mod tcp_store;
 pub mod virtio_device;
+pub mod watched;

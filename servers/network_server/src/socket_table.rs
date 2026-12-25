@@ -815,6 +815,11 @@ impl SocketTable {
         Ok(self.snapshot(idx))
     }
 
+    /// Place and state of a socket, whoever has it.
+    pub fn find(&self, handle: u32) -> Option<(usize, SocketSnapshot)> {
+        self.lookup_any(handle).map(|idx| (idx, self.snapshot(idx)))
+    }
+
     pub fn accept(&mut self, owner_pid: u32, handle: u32) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
         if self.sockets[idx].state != SocketState::Listening {

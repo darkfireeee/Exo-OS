@@ -41,8 +41,7 @@ use crate::syscall::numbers::*;
 /// Performance: O(1) — a single indirect load from `.rodata`.
 #[inline]
 pub fn get_handler(nr: u64) -> SyscallHandler {
-    // Lower bound: verified by dispatch.rs prior to this call.
-    // Here we trust dispatch.rs for the bound.
+    // The bound has been verified by dispatch.rs.
     match nr {
         // ── I/O, Files ──────────────────────────────────────────────────
         SYS_READ => sys_read,
@@ -146,6 +145,7 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_SETSOCKOPT => sys_setsockopt,
         SYS_GETSOCKOPT => sys_getsockopt,
         SYS_NET_RESOLVE => sys_net_resolve,
+        SYS_NET_READY => sys_net_ready,
         SYS_PREADV => sys_preadv,
         SYS_PWRITEV => sys_pwritev,
         SYS_PREADV2 => sys_preadv2,

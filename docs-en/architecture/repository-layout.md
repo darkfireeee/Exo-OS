@@ -133,7 +133,7 @@ kernel/src/
 ├── process/            # PCB, lifecycle (fork/exec/exit), signals, cgroup
 ├── scheduler/          # TCB, context switch, runqueues, policies, SMP
 ├── security/           # ExoSeal, ExoCage, Zero-Trust, CapTokens, crypto/RNG, integrity monitor
-└── syscall/            # Dispatch table (0..=550), fs_bridge, net_bridge, ipc_bridge
+└── syscall/            # Dispatch table (0..=551), fs_bridge, net_bridge, ipc_bridge
 ```
 
 ---
