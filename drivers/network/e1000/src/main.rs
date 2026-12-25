@@ -282,10 +282,7 @@ impl E1000Driver {
         }
     }
 
-    fn process_tx_submit(&mut self, msg: TxSubmitMsg) {
-        if msg.opcode != NET_CTRL_TX_SUBMIT {
-            return;
-        }
+    fn send(&mut self, msg: RxPacketRef) {
         let idx = msg.pool_idx as usize;
         if !self.online || !self.pool_ready || idx >= TX_RING_SIZE || msg.len == 0 {
             send_tx_complete(msg.pool_idx);
@@ -430,7 +427,7 @@ pub extern "C" fn _start() -> ! {
                         let msg = core::ptr::read_unaligned(
                             request.payload.as_ptr() as *const TxSubmitMsg
                         );
-                        DRIVER.process_tx_submit(msg);
+                        msg.packets().iter().for_each(|&packet| DRIVER.send(packet));
                     }
                     _ => {}
                 }

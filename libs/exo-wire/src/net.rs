@@ -167,14 +167,21 @@ pub struct RxReadyMsg {
 const _: () = assert!(core::mem::size_of::<RxReadyMsg>() == 88);
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct TxSubmitMsg {
     pub opcode: u32,
-    pub pool_idx: u16,
-    pub len: u16,
+    pub count: u32,
+    pub entries: [RxPacketRef; 20],
 }
 
-const _: () = assert!(core::mem::size_of::<TxSubmitMsg>() == 8);
+const _: () = assert!(core::mem::size_of::<TxSubmitMsg>() == 88);
+
+impl TxSubmitMsg {
+    /// The packets to send, whatever `count` says.
+    pub fn packets(&self) -> &[RxPacketRef] {
+        &self.entries[..self.entries.len().min(self.count as usize)]
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

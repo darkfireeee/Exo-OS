@@ -2,7 +2,7 @@ use exo_syscall_abi as syscall;
 
 use crate::buf_pool::{NetBufPool, PACKET_OFFSET, RX_POOL_SIZE};
 use crate::protocol::{
-    DriverInitMsg, RxReleaseMsg, TxSubmitMsg, NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY,
+    DriverInitMsg, RxPacketRef, RxReleaseMsg, TxSubmitMsg, NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY,
     NET_CTRL_RX_RELEASE, NET_CTRL_TX_SUBMIT,
 };
 use crate::virtio_device::ExoNetDevice;
@@ -192,13 +192,18 @@ impl DriverLink {
     }
 
     pub fn flush_tx(&self, device: &mut ExoNetDevice, pool: &NetBufPool) {
-        while let Some(tx) = device.pop_tx_for_driver() {
+        loop {
+            // As many as possible in a message: each one is a switch to the driver and back.
+            let mut msg = TxSubmitMsg { opcode: NET_CTRL_TX_SUBMIT, count: 0, entries: [RxPacketRef::default(); 20] };
+            for (entry, tx) in msg.entries.iter_mut().zip(core::iter::from_fn(|| device.pop_tx_for_driver())) {
+                *entry = RxPacketRef { pool_idx: tx.pool_idx, len: tx.len };
+                msg.count += 1;
+            }
+            if msg.count == 0 {
+                return;
+            }
+            let forget = || msg.packets().iter().for_each(|packet| pool.tx_free(packet.pool_idx));
             if self.ready {
-                let msg = TxSubmitMsg {
-                    opcode: NET_CTRL_TX_SUBMIT,
-                    pool_idx: tx.pool_idx,
-                    len: tx.len,
-                };
                 let payload = unsafe {
                     core::slice::from_raw_parts(
                         &msg as *const TxSubmitMsg as *const u8,
@@ -212,11 +217,11 @@ impl DriverLink {
                     -1
                 };
                 if rc1 < 0 && rc2 < 0 {
-                    pool.tx_free(tx.pool_idx);
+                    forget();
                 }
             } else {
-                device.dropped_tx = device.dropped_tx.saturating_add(1);
-                pool.tx_free(tx.pool_idx);
+                device.dropped_tx = device.dropped_tx.saturating_add(msg.count.into());
+                forget();
             }
         }
     }

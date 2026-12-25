@@ -382,9 +382,16 @@ impl VirtioHardware {
             if !self.saw_tx {
                 self.saw_tx = true;
             }
-            Virtqueue::notify(self.tx_notify, TX_QUEUE);
         }
         Ok(())
+    }
+
+    /// Tells the card that there are packets to send, once for all of them.
+    fn start_sending(&self) {
+        if self.online {
+            // SAFETY: the card is online, so its register is mapped.
+            unsafe { Virtqueue::notify(self.tx_notify, TX_QUEUE) };
+        }
     }
 
     fn poll(&mut self, state: &mut net::VirtioNet) {
@@ -556,12 +563,15 @@ pub extern "C" fn _start() -> ! {
                             request.payload.as_ptr() as *const TxSubmitMsg
                         );
                         if msg.opcode == NET_CTRL_TX_SUBMIT {
-                            let _ = VIRTIO_NET.queue_tx_from_network(msg.pool_idx, msg.len);
-                            while let Some(tx) = VIRTIO_NET.pop_tx_pending() {
-                                if VIRTIO_HW.submit_tx(tx.pool_idx, tx.len).is_err() {
-                                    send_single_tx_complete(tx.pool_idx);
+                            for packet in msg.packets() {
+                                let _ = VIRTIO_NET.queue_tx_from_network(packet.pool_idx, packet.len);
+                                while let Some(tx) = VIRTIO_NET.pop_tx_pending() {
+                                    if VIRTIO_HW.submit_tx(tx.pool_idx, tx.len).is_err() {
+                                        send_single_tx_complete(tx.pool_idx);
+                                    }
                                 }
                             }
+                            VIRTIO_HW.start_sending();
                         }
                     }
                     _ => {}

@@ -134,10 +134,12 @@ impl Realtek {
     }
 
     pub fn send(&mut self, message: TxSubmitMsg) {
-        self.finish_sending();
-        if !self.card.send(message.pool_idx, message.len) {
-            // Lost: whoever sent it finds out, as with a cable.
-            send_tx_complete(message.pool_idx);
+        for packet in message.packets() {
+            self.finish_sending();
+            if !self.card.send(packet.pool_idx, packet.len) {
+                // Lost: whoever sent it finds out, as with a cable.
+                send_tx_complete(packet.pool_idx);
+            }
         }
     }
 
