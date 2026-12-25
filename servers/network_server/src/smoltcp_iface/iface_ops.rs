@@ -1,4 +1,5 @@
 use super::domains::{domain_for, ext_socket_set, socket_set_for, SocketDomain};
+use crate::links::Side;
 use crate::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
 use super::phy_dev::{ExoSmoltcpDevice, LAST_EGRESS_SENT_IPV4, LAST_EGRESS_WAS_ARP};
 use super::storage::{
@@ -32,6 +33,7 @@ impl SmoltcpIface {
             socket_handles: [None; SOCKET_STORAGE_LEN],
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
+            sides: [Side::new(); SOCKET_STORAGE_LEN],
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
@@ -54,6 +56,7 @@ impl SmoltcpIface {
             socket_handles: [None; SOCKET_STORAGE_LEN],
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
+            sides: [Side::new(); SOCKET_STORAGE_LEN],
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,

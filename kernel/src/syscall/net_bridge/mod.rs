@@ -8,9 +8,11 @@
 //! - `sockaddr`    : addresses of the programs, IPv4 and IPv6
 //! - `ops_connect` : `socket`, `bind`, `connect`, `listen`, `accept`, `shutdown`, `socketpair`
 //! - `ops_io`      : `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`, `getsockopt`
+//! - `link`        : the bytes of the TCP connections, without any message
 //! - `resolve`     : `net_resolve` through the network policy Arbiter (`net_policy_server`)
 
 pub mod data_window;
+mod link;
 pub mod ops_connect;
 pub mod ops_io;
 pub mod resolve;
@@ -68,6 +70,7 @@ pub fn server_started() {
     SERVER_RUN.fetch_add(1, Ordering::AcqRel);
     NETWORK_ENDPOINT.store(0, Ordering::Release);
     *data_window::NET_DATA_WINDOW_CACHE.lock() = None;
+    link::close();
     // Those that wait for the former one learn that it is gone.
     fs_bridge::notify_io_event(None);
 }

@@ -93,7 +93,8 @@ impl SmoltcpIface {
                 if !socket.may_send() {
                     return Err(syscall::EPIPE);
                 }
-                if !socket.can_send() {
+                // The bytes of a link do not come this way: the kernel looks at it again.
+                if !socket.can_send() || self.is_linked(slot) {
                     return Err(syscall::EAGAIN);
                 }
                 match socket.send_slice(data) {
@@ -170,7 +171,7 @@ impl SmoltcpIface {
             }
             SocketKind::Tcp => {
                 let socket = sockets.get_mut::<tcp::Socket>(handle);
-                if !socket.can_recv() && socket.may_recv() {
+                if !socket.can_recv() && socket.may_recv() || socket.can_recv() && self.is_linked(slot) {
                     return Err(syscall::EAGAIN);
                 }
                 let res = if peek {

@@ -97,23 +97,19 @@ pub fn register_endpoint() {
     }
 }
 
-pub fn recv_raw(buf: &mut [u8; RAW_MSG_SIZE]) -> Result<usize, i64> {
-    let rc = unsafe {
-        syscall::syscall4(
-            syscall::SYS_IPC_RECV,
-            SERVER_ENDPOINT_ID,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-            syscall::IPC_FLAG_TIMEOUT | IPC_RECV_TIMEOUT_MS,
-        )
+/// The next message, or 0 if there is none. `may_sleep`: waits for it, for a while.
+pub fn recv_raw(buf: &mut [u8; RAW_MSG_SIZE], may_sleep: bool) -> Result<usize, i64> {
+    let (call, flags) = match may_sleep {
+        true => (syscall::SYS_IPC_RECV, syscall::IPC_FLAG_TIMEOUT | IPC_RECV_TIMEOUT_MS),
+        false => (syscall::SYS_EXO_IPC_RECV_NB, 0),
     };
-    if rc == syscall::ETIMEDOUT {
-        return Ok(0);
+    // SAFETY: the kernel writes at most the size of `buf`.
+    let size = unsafe { syscall::syscall4(call, SERVER_ENDPOINT_ID, buf.as_mut_ptr() as u64, buf.len() as u64, flags) };
+    match size {
+        syscall::ETIMEDOUT | syscall::EAGAIN => Ok(0),
+        size if size < 0 => Err(size),
+        size => Ok((size as usize).min(RAW_MSG_SIZE)),
     }
-    if rc < 0 {
-        return Err(rc);
-    }
-    Ok(rc as usize)
 }
 
 pub fn send_rpc_reply(reply_ep: u64, cookie: u64, reply: &NetReply) -> i64 {

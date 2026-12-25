@@ -41,6 +41,9 @@ impl SmoltcpIface {
             self.unregister_socket(snapshot.handle);
             return;
         };
+        // What the program has written before goes, and what it has read is not lost.
+        self.settle(slot);
+        self.close_link(slot);
         let domain = self.socket_domains[slot];
         let left = {
             let mut sockets = socket_set_for(domain);
@@ -72,6 +75,7 @@ impl SmoltcpIface {
     }
 
     pub(super) fn free_slot(&mut self, slot: usize) {
+        self.close_link(slot);
         if let Some(handle) = self.socket_handles[slot].take() {
             let _ = socket_set_for(self.socket_domains[slot]).remove(handle);
         }
@@ -109,10 +113,10 @@ impl SmoltcpIface {
 
     /// A free place, if need be that of the closed connection that has the least to lose.
     pub(super) fn take_free_slot(&mut self) -> Option<usize> {
-        if let Some(slot) = self.socket_handles.iter().position(Option::is_none) {
+        if let Some(slot) = (0..SOCKET_STORAGE_LEN).find(|&slot| self.socket_handles[slot].is_none() && !Self::is_in_use(slot)) {
             return Some(slot);
         }
-        let slot = (0..SOCKET_STORAGE_LEN).filter(|&slot| self.is_closing(slot)).min_by_key(|&slot| {
+        let slot = (0..SOCKET_STORAGE_LEN).filter(|&slot| self.is_closing(slot) && !Self::is_in_use(slot)).min_by_key(|&slot| {
             let left = self.closing_socket(slot, |socket| (socket.state() != tcp::State::TimeWait, socket.send_queue()));
             (left, self.deadlines[slot].map(|deadline| deadline.at))
         })?;

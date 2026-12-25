@@ -6,11 +6,12 @@
 
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
+use core::sync::atomic::Ordering;
 
 use spin::Mutex;
 
 pub(crate) use exo_network_server::{
-    buf_pool, dhcp, loopback_dev, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
+    buf_pool, dhcp, links, loopback_dev, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
     watched,
 };
 
@@ -217,12 +218,15 @@ impl NetworkService {
         const _: () = assert!(MAX_SOCKETS <= exo_syscall_abi::NET_READY_MAX);
         let mut handles = [0u32; MAX_SOCKETS];
         let mut count = 0;
-        let (sockets, iface) = (&self.sockets, &self.iface);
-        let now = |handle| sockets.find(handle).map(|(_, snapshot)| iface.state_worth_waking(&snapshot));
-        self.watched.take_new(now, |handle| {
-            handles[count] = handle;
-            count += 1;
-        });
+        let now = |handle| self.sockets.find(handle).map(|(_, snapshot)| self.iface.state_worth_waking(&snapshot));
+        let mut tell = |handle| {
+            if !handles[..count].contains(&handle) {
+                handles[count] = handle;
+                count += 1;
+            }
+        };
+        self.watched.take_new(now, &mut tell);
+        self.iface.publish_links(&self.sockets, &mut tell);
         if count != 0 {
             // SAFETY: the kernel reads `count` numbers.
             let answer = unsafe { exo_syscall_abi::syscall2(exo_syscall_abi::SYS_NET_READY, handles.as_ptr() as u64, count as u64) };
@@ -447,12 +451,50 @@ impl NetworkService {
         }
     }
 
+    /// Does what the kernel asks for by the links, without any message.
+    fn serve_links(&mut self) {
+        let (mut inside, mut outside) = (false, false);
+        for number in smoltcp_iface::LINKS.bells.answer() {
+            match self.iface.settle(number) {
+                Some(is_inside) if is_inside => inside = true,
+                Some(_) => outside = true,
+                None => {}
+            }
+        }
+        if inside {
+            let _ = self.iface.poll_loopback();
+        }
+        if outside {
+            let _ = self.iface.poll_egress(&mut self.device, &self.pool);
+            self.driver.flush_tx(&mut self.device, &self.pool);
+            self.driver.flush_released(&mut self.device);
+        }
+        if inside || outside {
+            self.tell_ready();
+        }
+    }
+
     /// Answers a program. What it asked for goes on in [`Self::after_answer`], once it has its answer.
     fn dispatch_raw_call(&mut self, payload: &[u8]) -> (NetReply, [u8; NET_INLINE_DATA_MAX], usize) {
-        let nothing = [0; NET_INLINE_DATA_MAX];
         let Some(msg) = parse_net_msg(payload) else {
-            return (NetReply::error(exo_syscall_abi::EINVAL), nothing, 0);
+            return (NetReply::error(exo_syscall_abi::EINVAL), [0; NET_INLINE_DATA_MAX], 0);
         };
+        // What programs have written before asking comes first.
+        self.iface.settle_socket(msg.fd);
+        let (mut reply, data, size) = self.dispatch_with_data(msg, payload);
+        let handle = match msg.opcode {
+            NET_OP_ACCEPT if reply.status >= 0 => reply.status as u32,
+            NET_OP_CONNECT | NET_OP_SENDTO | NET_OP_RECVFROM | NET_OP_POLL => msg.fd,
+            _ => return (reply, data, size),
+        };
+        if let Some(number) = self.sockets.find(handle).and_then(|(_, snapshot)| self.iface.link_of(&snapshot)) {
+            reply = reply.with_link(number);
+        }
+        (reply, data, size)
+    }
+
+    fn dispatch_with_data(&mut self, msg: NetMsg, payload: &[u8]) -> (NetReply, [u8; NET_INLINE_DATA_MAX], usize) {
+        let nothing = [0; NET_INLINE_DATA_MAX];
         let data = payload.get(core::mem::size_of::<NetMsg>()..).unwrap_or(&[]);
         match msg.opcode {
             NET_OP_RECVFROM | NET_OP_RECVMSG => {
@@ -490,6 +532,7 @@ impl NetworkService {
             .with_u32(0, my_pid)
             .with_u64(8, window_va)
             .with_u32(16, NET_DATA_WINDOW_SIZE as u32)
+            .with_u64(24, &raw const smoltcp_iface::LINKS as u64)
     }
 
     fn handle_poll(&mut self, msg: NetMsg) -> NetReply {
@@ -1137,9 +1180,17 @@ pub extern "C" fn _start() -> ! {
         service.bootstrap();
     }
 
+    let (received, sent) = smoltcp_iface::link_memory();
+    smoltcp_iface::LINKS.bells.rx_memory.store(received, Ordering::Relaxed);
+    smoltcp_iface::LINKS.bells.tx_memory.store(sent, Ordering::Release);
+
     let mut raw = [0u8; RAW_MSG_SIZE];
     loop {
-        let received = recv_raw(&mut raw);
+        NETWORK_SERVICE.lock().serve_links();
+        // A message does not wait behind links that never stop ringing.
+        let may_sleep = smoltcp_iface::LINKS.bells.sleep();
+        let received = recv_raw(&mut raw, may_sleep);
+        smoltcp_iface::LINKS.bells.wake();
         smoltcp_iface::read_clock();
         let n = match received {
             Ok(n) => n,
@@ -1150,8 +1201,9 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
         };
-        if n == 0 {
-            NETWORK_SERVICE.lock().tick();
+        if n == 0 || raw[..n] == *exo_syscall_abi::LINK_BELL {
+            let mut service = NETWORK_SERVICE.lock();
+            if n == 0 && may_sleep { service.tick() } else { service.tick_if_late() }
             continue;
         }
 

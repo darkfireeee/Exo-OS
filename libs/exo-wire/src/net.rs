@@ -34,6 +34,9 @@ pub const NET_CTRL_RX_READY: u32 = 0x4F04;
 pub const NET_CTRL_TX_SUBMIT: u32 = 0x4F05;
 pub const NET_CTRL_TX_COMPLETE: u32 = 0x4F06;
 
+/// Wakes `network_server`: a link has changed ([`crate::link::Links::ring`]).
+pub const LINK_BELL: &[u8] = b"link";
+
 pub const NET_CALL_MAGIC: u32 = 0x4558_4F43;
 
 /// Header of a call: magic, size, cookie, endpoint of the answer.
@@ -110,6 +113,20 @@ impl NetReply {
         let mut reply = Self::ok(status).with_u64(0, handle.into()).with_u16(24, port);
         reply.payload[8..24].copy_from_slice(&addr.0);
         reply
+    }
+
+    /// Adds that the bytes of this connection go by link `number`: see [`crate::link`].
+    #[inline]
+    pub fn with_link(self, number: usize) -> Self {
+        self.with_u32(28, number as u32 + 1)
+    }
+
+    /// Number of the link of [`Self::with_link`].
+    #[inline]
+    pub fn link(&self) -> Option<usize> {
+        let mut number = [0; 4];
+        number.copy_from_slice(&self.payload[28..32]);
+        (u32::from_le_bytes(number) as usize).checked_sub(1).filter(|&number| number < crate::link::LINKS)
     }
 
     /// The address and the port of [`Self::socket`].

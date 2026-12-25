@@ -3,17 +3,15 @@ use super::SOCKET_STORAGE_LEN;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
+use crate::links::Memory;
 use exo_syscall_abi as syscall;
+use exo_syscall_abi::link::{RX_SIZE, TX_SIZE};
 use exo_syscall_abi::Ip;
 use smoltcp::socket::{icmp, raw, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpProtocol, IpVersion, Ipv4Address, Ipv6Address};
 
 const CLOCK_MONOTONIC: u64 = 1;
-/// What a peer may send before it hears from us: 13 MB/s from a server 20 ms away. Pages never
-/// used take no memory.
-const TCP_RX_BUFFER_SIZE: usize = 256 * 1024;
-const TCP_TX_BUFFER_SIZE: usize = 128 * 1024;
 pub(super) const UDP_BUFFER_SIZE: usize = 16384;
 const UDP_PACKET_METADATA_LEN: usize = 8;
 const ICMP_BUFFER_SIZE: usize = 256;
@@ -27,9 +25,10 @@ struct Timespec {
 }
 
 
+#[repr(C, align(4096))]
 struct TcpBuffers {
-    rx: UnsafeCell<[[u8; TCP_RX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
-    tx: UnsafeCell<[[u8; TCP_TX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
+    rx: UnsafeCell<[[u8; RX_SIZE]; SOCKET_STORAGE_LEN]>,
+    tx: UnsafeCell<[[u8; TX_SIZE]; SOCKET_STORAGE_LEN]>,
 }
 
 struct UdpBuffers {
@@ -56,8 +55,8 @@ unsafe impl Sync for UdpBuffers {}
 unsafe impl Sync for IcmpBuffers {}
 
 static TCP_BUFFERS: TcpBuffers = TcpBuffers {
-    rx: UnsafeCell::new([[0u8; TCP_RX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
-    tx: UnsafeCell::new([[0u8; TCP_TX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
+    rx: UnsafeCell::new([[0u8; RX_SIZE]; SOCKET_STORAGE_LEN]),
+    tx: UnsafeCell::new([[0u8; TX_SIZE]; SOCKET_STORAGE_LEN]),
 };
 
 static UDP_BUFFERS: UdpBuffers = UdpBuffers {
@@ -194,11 +193,22 @@ pub(super) fn make_ndp_socket() -> raw::Socket<'static> {
     )
 }
 
+/// The queues of the connection in this place.
+pub(super) fn memory_of(slot: usize) -> Memory {
+    // SAFETY: only makes pointers, inside the two arrays: `slot` is checked.
+    unsafe { Memory { rx: &raw mut (*TCP_BUFFERS.rx.get())[slot], tx: &raw mut (*TCP_BUFFERS.tx.get())[slot] } }
+}
+
+/// Where the kernel finds these queues, the received bytes first.
+pub(crate) fn link_memory() -> (u64, u64) {
+    (TCP_BUFFERS.rx.get() as u64, TCP_BUFFERS.tx.get() as u64)
+}
+
 pub(super) fn make_tcp_socket(slot: usize, domain: SocketDomain) -> tcp::Socket<'static> {
     // SAFETY: each slot is allocated only once while the socket is active.
     unsafe {
-        let rx: &'static mut [u8; TCP_RX_BUFFER_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
-        let tx: &'static mut [u8; TCP_TX_BUFFER_SIZE] = &mut (*TCP_BUFFERS.tx.get())[slot];
+        let rx: &'static mut [u8; RX_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
+        let tx: &'static mut [u8; TX_SIZE] = &mut (*TCP_BUFFERS.tx.get())[slot];
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(&mut rx[..]),
             tcp::SocketBuffer::new(&mut tx[..]),

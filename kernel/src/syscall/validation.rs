@@ -767,6 +767,26 @@ pub fn resolve_user_page_kernel_alias(uaddr: u64, write: bool) -> Result<u64, Sy
     }
 }
 
+/// Bytes of the current program at `address`: where the kernel sees them, and how many of the `len` follow in the same
+/// page. The page is there, with the right to `write` if asked. This may sleep.
+pub fn user_piece(address: u64, len: usize, write: bool) -> Result<(*mut u8, usize), SyscallError> {
+    validate_user_range(address, len, 1)?;
+    #[cfg(target_os = "none")]
+    {
+        let user_as = current_user_address_space().ok_or_else(|| {
+            record_fault();
+            SyscallError::Fault
+        })?;
+        let page = crate::memory::core::phys_to_virt(resolve_user_page(user_as, address, write)?);
+        Ok((page.as_u64() as *mut u8, len.min(4096 - (address as usize & 4095))))
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = write;
+        Ok((address as *mut u8, len))
+    }
+}
+
 /// Validates a buffer `(ptr, len)` and copies data into a kernel `Vec`.
 ///
 /// `max` is the allowed size limit (e.g. `IO_BUF_MAX` for `read()`).
