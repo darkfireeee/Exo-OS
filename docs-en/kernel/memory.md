@@ -54,13 +54,17 @@ All boundaries are verified at compile time with `const _: () = assert!(...)`.
 | **Physmap** (`PHYS_MAP_BASE`) | `0xFFFF_8000_0000_0000` | `0xFFFF_C000_0000_0000` | 64 TiB (`1 GiB` initial boot coverage) |
 | **vmalloc** (`VMALLOC_BASE`) | `0xFFFF_C000_0000_0000` | `0xFFFF_E000_0000_0000` | 32 TiB |
 | **Modules** (`MODULES_BASE`) | `0xFFFF_E000_0000_0000` | `0xFFFF_E800_0000_0000` | 8 TiB |
-| **Fixmap** (`FIXMAP_BASE`) | `0xFFFF_E800_0000_0000` | `0xFFFF_F000_0000_0000` | 1 TiB (16 reserved slots, allocated top-down) |
+| **Fixmap** (`FIXMAP_BASE`) | `0xFFFF_E800_0000_0000` | `0xFFFF_F000_0000_0000` | 1 TiB (26 reserved slots, allocated top-down) |
 | **Kernel heap** (`KERNEL_HEAP_START`) | `0xFFFF_F000_0000_0000` | `0xFFFF_F100_0000_0000` | 1 TiB |
 | **IPC ring map** (`IPC_RING_MAP_BASE`) | `0xFFFF_F100_0000_0000` | `0xFFFF_F200_0000_0000` | 256 GiB |
 | **DMA map** (`DMA_MAP_BASE`) | `0xFFFF_F200_0000_0000` | `0xFFFF_F300_0000_0000` | 256 GiB |
-| **Kernel image** (`KERNEL_START`) | `0xFFFF_FFFF_8000_0000` | `0xFFFF_FFFF_FFFF_F000` | 2 GiB max (loaded at phys `0x0010_0000`) |
+| **Kernel image** (`KERNEL_REGION_START`) | `0xFFFF_FF80_0000_0000` | end | 512 GiB: the image is at a random multiple of 2 MiB in it (loaded and linked at phys `0x0010_0000`, 128 MiB max) |
 
-**Reserved fixmap slots:** `0` LAPIC, `1` IOAPIC, `2..3` ACPI, `4` HPET, `5` temporary page-table mapping, `6..13` Intel VT-d DRHD units, `14` QEMU `edu` MMIO.
+**Reserved fixmap slots:** `0` LAPIC, `2..3` ACPI, `4` HPET, `5` temporary page-table mapping, `6..13` Intel VT-d DRHD units, `14` QEMU `edu` MMIO, `15..16` NIC under test, `18..25` I/O APICs.
+
+**Where the kernel runs.** `arch/x86_64/boot/high_half.rs` moves the kernel before anything else: it draws a place, makes the page tables that the kernel keeps, and adds the same amount (the *slide*) to each pointer of `.relr.dyn`. Memory does not move, so a physical address in the image is `kernel_virt_to_phys(address)`. The code and the constants are read-only, and nothing else can be executed. Once every processor has started, `leave_low_addresses()` gives the whole low half to programs: a physical address used as a pointer faults.
+
+**What a program has of the kernel (KPTI).** While a program runs, its thread has a table of its own (`page_table/kpti_split.rs`): the memory of the program, the last page of its kernel stack, and the *entry area* that all threads share: `.text.entry`, the IDT, and for each processor its GDT, TSS, per-CPU data and the last page of its interrupt stacks. Code that runs with this table must be in the section `.text.entry`: the kernel refuses to start otherwise.
 
 ---
 

@@ -32,9 +32,9 @@ Stage 5 : init_server dependency waves → 20 canonical services (exo_shield →
    - Loads `cfg.kernel_path` (default `/EFI/exo-os/kernel.elf`) from the ESP.
    - Queries UEFI Secure Boot state (`SecureBoot == 1 && SetupMode == 0`).
    - Runs `kernel_loader::verify::enforce_or_panic()` (`exo-verity` Ed25519 + SHA-512 `verify_strict`). **Tampered images always panic**, even in dev mode.
-8. **Collect entropy (RULE BOOT-05)**: `uefi::protocols::rng::collect_entropy(boot_services, 64)` collects 64 bytes before KASLR.
+8. **Collect entropy (RULE BOOT-05)**: `uefi::protocols::rng::collect_entropy(boot_services, 64)` collects 64 bytes; the kernel draws its place with them.
 9. **Choose the load address and check the image**:
-   - The kernel is linked at a fixed address (1 MiB) and is not PIE, so it runs there or not at all: `uefi::services::claim_fixed_range()` reserves the whole range, or refuses to boot and names what the firmware keeps there. KASLR only applies to a PIE kernel.
+   - The kernel is linked at 1 MiB and starts there or not at all; it then moves itself (`kernel/src/arch/x86_64/boot/high_half.rs`): `uefi::services::claim_fixed_range()` reserves the whole range, or refuses to boot and names what the firmware keeps there.
    - `kernel_loader::prepare_kernel()` re-checks `refuse_if_tampered()`, every `PT_LOAD` segment, and the `_start_uefi` symbol. Nothing may fail after `ExitBootServices`.
 10. **Build the page tables**: 32 pages of `LOADER_DATA` below 4 GiB, mapping `0–4 GiB` at address 0 and in the kernel physmap (`PML4[256]`).
 11. **Build `BootInfo` v2 (RULE BOOT-03)**, in pages of its own: framebuffer, ACPI RSDP, entropy, `boot_flags` (`KERNEL_VERIFIED`, `SECURE_BOOT_ACTIVE`…), ExoFS partitions.
@@ -156,7 +156,7 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 ## Key Sequencing Invariants
 
 1. **Tamper rejection before loading** (`BOOT-02`): `exo-verity` runs before ELF segment loading in both UEFI and BIOS paths; tampered images always panic.
-2. **Entropy before KASLR** (`BOOT-05` / `BOOT-07`): 64 bytes of entropy are collected prior to computing the randomized kernel base.
+2. **Entropy before the kernel** (`BOOT-05` / `BOOT-07`): the kernel gets 64 bytes of entropy, and draws its virtual address with them.
 3. **No Boot Services after `ExitBootServices`** (`BOOT-06`): Page table pool is allocated before exit; tables are built after exit.
 4. **`EmergencyPool` first** (`EMERGENCY-01`): Initialized before heap/SLUB allocators.
 5. **`cgroup::init()` before runqueues** (`CORR-77`): Executed in Phase 2f before Phase 3 scheduler initialization.

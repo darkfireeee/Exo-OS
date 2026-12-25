@@ -81,7 +81,7 @@ After `arch_boot_init()` completes early `x86_64` setup, `kernel_init(cpu_count)
 6. **Phase 2f — Resource Root**: `process::resource::cgroup::init()`.
 7. **Phase 3 — Scheduler**: `scheduler::init()`, optional per-CPU runqueues, bootstrap idle threads, and address-space cloner registration (`SCHEDULER`).
 8. **Phase 4 — Process**: `process::init()` under an IRQ-saved guard (`PROCESS`).
-9. **Phase 5 — Security**: `security_init()` with TSC/RDRAND-mixed KASLR entropy, SipHash futex seed, and `start_integrity_monitor()` (`SECURITY`).
+9. **Phase 5 — Security**: `security_init()`, SipHash futex seed, and `start_integrity_monitor()` (`SECURITY`).
 10. **Phase 5b — ExoPhoenix Stage0**: `exophoenix::stage0::stage0_init_all_steps(true)` (`STAGE0`).
 11. **Phase 6 — IPC**: `init_spsc_rings()`, 1 MiB zeroed SHM pool (`order = 8`), `ipc_init()`, scheduler blocking hooks, and VMM SHM map/unmap hooks (`IPC`).
 12. **Phase 7 — FS & Bridges**: `exofs_init()`, optional Kernel A blob seeding, ELF loader & `FileFaultProvider` registration, `fs_bridge_init()`, and `net_bridge_preinit()` (`FS`).

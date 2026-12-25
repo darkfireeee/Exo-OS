@@ -9,7 +9,7 @@
 | Boundary | Mechanism in Code | Evidence Level |
 | :--- | :--- | :--- |
 | **Bootloader → Kernel** | `libs/exo-verity/` (`verify_image`, `ed25519_dalek::verify_strict` + SHA-512 over `EXOSIG01` 256-byte footer) called by `exo-boot/src/kernel_loader/verify.rs`. `Tampered` is refused even in dev mode; `Unsigned`/`NoVerifierKey` refused in strict mode. | Host tests + `make verify-kernel` |
-| **Kernel → Stratum 1 / Stratum 2** | Hardware Ring 0 vs Hardware **DPL 3 / Ring 3** (`GDT_USER_CS64`, `GDT_USER_DS`), KPTI, `SMEP`, `SMAP` (verified under QEMU KVM `-cpu host`). | Measured QEMU/KVM |
+| **Kernel → Stratum 1 / Stratum 2** | Hardware Ring 0 vs Hardware **DPL 3 / Ring 3** (`GDT_USER_CS64`, `GDT_USER_DS`), kernel at a random place of the upper half, KPTI, `SMEP`, `SMAP` (verified under QEMU KVM `-cpu host`). | Measured QEMU/KVM |
 | **Inter-Service IPC** | Kernel-populated unforgeable `IpcMessage.sender_pid`, constant-time `verify_cap_token()` (`subtle::ConstantTimeEq`), and compile-time **122-route** default-deny allowlist (`kernel/src/security/ipc_policy.rs` mirrored 1:1 by `servers/ipc_router/src/exocordon.rs`). | Audited by `check_ipc_policy_mirror.py` + unit tests |
 | **Process Confinement** | Lock-free per-PID monotonic restriction store (`kernel/src/security/zero_trust/process_state.rs`) + `SYS_EXO_PLEDGE (324)` (`NO_FORK`, `NO_EXEC`, `NO_NETWORK`, `NO_PROCESS_CREATE`, `SANDBOX_FULL`, `NO_RING1_CRITICAL_IPC`). | Unit tests + QEMU audit |
 | **Build Profile Confinement** | `EXO_PROFILE=pure` enables `strict_exec_signatures`, strips `libc`/`musl`/`ld-exo.so`, and excludes `phoenix-fault-injection` (`0` `phoenix_inject_*`, `0` `out 0xf4`). | `F0`/`S0` audit (`run_security_audit.py --s0-only`) |

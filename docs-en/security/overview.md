@@ -72,7 +72,7 @@ kernel/src/security/
 ├── audit/                # Operational ring-buffer audit logger + syscall audit
 ├── capability/           # CapTable, CapToken, delegation, revocation, service_tokens
 ├── crypto/               # Pure-Rust no_std cryptographic primitives
-├── exploit_mitigations/  # CET, CFG, KASLR, safe stack, stack protector
+├── exploit_mitigations/  # CET, CFG, safe stack, stack protector
 ├── integrity_check/      # runtime_check (.text/.rodata BLAKE3), secure_boot, code_signing
 ├── isolation/            # Security domains, namespaces, pledge, sandbox policy
 ├── zero_trust/           # Per-PID lock-free restriction store + MLS policy engine
@@ -87,17 +87,17 @@ kernel/src/security/
 
 ### Boot Initialization Order (`lifecycle.rs::security_init`)
 
-Security initialization is orchestrated by `security_init(kaslr_entropy, phys_base)` in strict order (`SEC-INIT-01`, `SEC-INIT-02`). It brackets core initialization between `exoseal_boot_phase0()` and `exoseal_boot_complete()`, publishing `SECURITY_READY` with `Release` semantics (read with `Acquire` by APs and runtime checks):
+Security initialization is orchestrated by `security_init(entropy)` in strict order (`SEC-INIT-01`, `SEC-INIT-02`). It brackets core initialization between `exoseal_boot_phase0()` and `exoseal_boot_complete()`, publishing `SECURITY_READY` with `Release` semantics (read with `Acquire` by APs and runtime checks):
 
 1. `exoseal::exoseal_boot_phase0()` — locks NIC IOMMU policy, initializes PKS default-deny (`exoveil`), leaves CET off until the kernel supports it (`exocage`), arms boot watchdog, verifies P0 invariants.
 2. `integrity_init()` — computes baseline BLAKE3 hashes for `.text` and `.rodata` before IRQs and measures boot sections into `secure_boot`.
 3. `capability::init_capability_subsystem()` — initializes capability tables and revocation tracking.
 4. `crypto_init()` — initializes the multi-source CSPRNG (`RDSEED`/`RDRAND` + TSC jitter + stack pointer, BLAKE3-conditioned).
-5. `mitigations_init(kaslr_entropy, phys_base)` — configures frozen KASLR and global stack canary.
+5. `mitigations_init()` — configures the global stack canary. The kernel has had its random address since its first instructions (`arch/x86_64/boot/high_half.rs`).
 6. `audit_init()` — initializes the operational audit ring buffer and default rules.
 7. `access_control::init()` — registers `ObjectKind` mappings.
 8. `exoledger::exo_ledger_init()` — initializes the BLAKE3-chained audit ledger in SSR.
-9. `exokairos::init_kernel_secret()` — seeds the 32-byte kernel-only HMAC secret from `rng_fill` (falling back to BLAKE3 over `kaslr_entropy || phys_base || tsc` only if RNG fails).
+9. `exokairos::init_kernel_secret()` — seeds the 32-byte kernel-only HMAC secret from `rng_fill` (falling back to BLAKE3 over the boot entropy, the slide of the kernel and the TSC, only if RNG fails).
 10. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
 11. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
 12. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).

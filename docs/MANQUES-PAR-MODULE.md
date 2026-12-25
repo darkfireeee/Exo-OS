@@ -22,7 +22,8 @@ Essayé sous QEMU avec un matériel de PC récent, à partir de l'ISO :
 |---|---|
 | Clavier et souris USB, sans prise PS/2 | Marchent depuis le 24 décembre 2026 (HW-15) |
 | Disque NVMe ou SATA | Marche depuis le 24 décembre 2026 (HW-09) |
-| Carte réseau Intel d'un PC récent | Reconnue depuis le 24 décembre 2026. Seule la 82574L a été essayée : aucun émulateur ne propose les I217 à I219. Realtek : aucun pilote |
+| Carte réseau Intel d'un PC récent | Reconnue depuis le 24 décembre 2026. Seule la 82574L a été essayée : aucun émulateur ne propose les I217 à I219 |
+| Carte réseau Realtek | Pilote écrit le 25 décembre 2026 (HW-25). Seule la RTL8139C+ a été essayée ; les RTL8168 et RTL8111 des vrais PC sont à essayer en premier. RTL8125 : non prise en charge |
 
 Rien de tout cela n'a encore été essayé sur un vrai PC.
 
@@ -61,6 +62,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
+| Fichier en plusieurs morceaux, défragmentation | ❌ | 2 | FS-34 : un fichier est d'un seul tenant. Sur un disque usé, un gros fichier peut être refusé alors qu'il reste de la place |
 | Chiffrement du disque | 🔌 | 2 | FS-22 : rien ne déverrouille un volume |
 | Monter un disque (`mount`) | ❌ | 2 | Aucun appel système |
 | FAT et exFAT | ✅ | | Clés USB, dans `/mnt/usb` (HW-22) |
@@ -75,7 +77,6 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|---|
 | Plusieurs cœurs dans le noyau à la fois | ❌ | 3 | Un seul verrou pour tout le noyau : les programmes qui l'appellent sans cesse s'attendent |
 | Déplacer un fil déjà lancé vers un cœur plus libre | ❌ | 3 | Le cœur est choisi au lancement |
-| Adresse du noyau aléatoire (KASLR) | 🔌 | 1 | `exo-boot` sait le faire, mais le noyau est lié à une adresse fixe. À faire **avec** ExoPhoenix : l'image de secours, la fenêtre partagée à 16 Mio et la réparation du code supposent cette adresse |
 | Mémoire d'échange (swap) | 🔌 | 3 | Aucun disque ne s'y enregistre |
 
 ## 6. ExoPhoenix et sécurité
@@ -126,6 +127,5 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 1. **Essayer sur un vrai PC.** Tout est mesuré dans des émulateurs : c'est maintenant le plus grand inconnu.
 2. **Regarder les bancs QEMU et Bochs de la CI** (`bench.yml`), qui tournent à chaque proposition.
 3. **Le quotidien :** éditeur de texte, archives, installation sur un disque.
-4. **Adresse aléatoire du noyau (KASLR)**, avec ExoPhoenix.
 
 Le Wi-Fi attend une vraie carte pour écrire et essayer son pilote ([WIFI.md](WIFI.md)).

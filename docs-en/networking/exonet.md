@@ -54,12 +54,13 @@ Stratum 1 (DPL 3)        ▼
 
 ### 2.1 Network Drivers (`drivers/network/`)
 
-There are **4 workspace crates** under `drivers/network/`:
+There are **5 workspace crates** under `drivers/network/`:
 
 | Crate / Directory | Role | Key Modules (`src/`) |
 | :--- | :--- | :--- |
 | `drivers/network/common` | Shared low-level framing, DMA helpers, and ExoNet V5 `NetGrant` contracts | `arp.rs`, `checksum.rs`, `dma_buf.rs`, `ether.rs`, `ipv4.rs`, `lib.rs`, `netgrant.rs`, `pci_scan.rs`, `ring_channel.rs` |
-| `drivers/network/e1000` | Intel 82540EM Gigabit Ethernet driver | `grant_adapter.rs`, `interrupt.rs`, `mac.rs`, `main.rs`, `pci.rs`, `regs.rs`, `rx.rs`, `tx.rs` |
+| `drivers/network/realtek` | Realtek RTL8139C+ and gigabit cards (RTL8168, RTL8111, RTL8169), used by the process below | `card.rs`, `chip.rs`, `ring.rs` |
+| `drivers/network/e1000` | Intel gigabit cards, or one of Realtek when there is none | `grant_adapter.rs`, `interrupt.rs`, `mac.rs`, `main.rs`, `pci.rs`, `regs.rs`, `rx.rs`, `tx.rs` |
 | `drivers/network/loopback` | Virtual local loopback interface (`127.0.0.1`) | `echo.rs`, `grant_loop.rs`, `main.rs`, `state.rs` |
 | `drivers/network/virtio_net` | VirtIO-Net PCI driver | `config.rs`, `grant_bridge.rs`, `interrupt.rs`, `mac.rs`, `main.rs`, `net.rs`, `pci.rs`, `virtqueue.rs` |
 

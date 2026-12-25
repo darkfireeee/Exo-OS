@@ -27,7 +27,7 @@ rejoue un seul.
 | Groupe | Contenu |
 |---|---|
 | `audits` | Invariants, numéros d'appels système, routes IPC, dépendances, chiffres cités par la documentation |
-| `host` | 19 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
+| `host` | 20 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
 | `wifi` | La partie logicielle du Wi-Fi contre le vrai `hostapd`, sans carte (si `gcc` et le paquet Python `cryptography` sont là) |
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
@@ -48,7 +48,8 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | Réseau | Politique signée appliquée, TLS 1.3 client et serveur ; survit à un correspondant qui ne respecte rien, et transmet tout ce qui est envoyé, même avec des pertes | `network`, `link` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
 | Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |
-| Sécurité | 38 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Sécurité | 39 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Place du noyau | Différente à chaque démarrage, dans la moitié haute ; rien n'est à la fois modifiable et exécutable ; la table d'un programme n'a que l'entrée du noyau | `kernel-place`, `security-audit` (VAR-36) |
 | Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs | `security-audit` (VAR-30), `load` |
 | Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |
 | Arrêt | `poweroff` et `reboot` enregistrent tout ; le journal dit si la machine s'est mal arrêtée | `stop-and-journal` |
