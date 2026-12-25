@@ -68,9 +68,12 @@ core::arch::global_asm!(
     ".global _boot_gdtr",
     "_boot_gdtr:",
     ".short 23",        // limit = 3*8 - 1 = 23
-    ".long  _boot_gdt", // base (32-bit physical — kernel < 4 GiB)
+    ".long  _boot_gdt_at", // base (32-bit physical — kernel < 4 GiB)
 );
 
+// The kernel can be moved, so the linker refuses a 32-bit address of something in it. This code runs where the
+// kernel was loaded: the linker script gives it these addresses as plain numbers, `<name>_at`.
+//
 // ── Boot trampoline: 32-bit → 64-bit (long mode) ──────────────────────────────
 core::arch::global_asm!(
     ".section .text.boot",
@@ -80,10 +83,10 @@ core::arch::global_asm!(
     "_start:",
     "cli",
     "cld",
-    "mov dword ptr [_mb2_saved_magic], eax",
-    "mov dword ptr [_mb2_saved_info],  ebx",
-    "mov dword ptr [_mb2_saved_info + 4], 0",
-    "lea esp, [_exo_boot_stack_top]",
+    "mov dword ptr [_mb2_saved_magic_at], eax",
+    "mov dword ptr [_mb2_saved_info_at],  ebx",
+    "mov dword ptr [_mb2_saved_info_at + 4], 0",
+    "lea esp, [_exo_boot_stack_top_at]",
     "and esp, -16",
     "xor ecx, ecx",
     "_pd_loop:",
@@ -92,7 +95,7 @@ core::arch::global_asm!(
     "  mov eax, ecx",
     "  shl eax, 21",
     "  or  eax, 0x83",
-    "  lea edi, [_boot_pd]",
+    "  lea edi, [_boot_pd_at]",
     "  mov ebx, ecx",
     "  shl ebx, 3",
     "  add edi, ebx",
@@ -101,37 +104,37 @@ core::arch::global_asm!(
     "  inc ecx",
     "  jmp _pd_loop",
     "_pd_done:",
-    "lea eax, [_boot_pd]",
+    "lea eax, [_boot_pd_at]",
     "or  eax, 0x03",
-    "mov dword ptr [_boot_pdpt],     eax",
-    "mov dword ptr [_boot_pdpt + 4], 0",
+    "mov dword ptr [_boot_pdpt_at],     eax",
+    "mov dword ptr [_boot_pdpt_at + 4], 0",
     // Write PD_high[502] = 0xFEC0009B (IOAPIC 2 MiB page, P+R/W+PS+PWT+PCD UC)
-    "lea edi, [_boot_pd_high]",
+    "lea edi, [_boot_pd_high_at]",
     "add edi, 4016",
     "mov dword ptr [edi],     0xFEC0009B",
     "mov dword ptr [edi + 4], 0",
     // Write PD_high[503] = 0xFEE0009B (LAPIC 2 MiB page, P+R/W+PS+PWT+PCD UC)
-    "lea edi, [_boot_pd_high]",
+    "lea edi, [_boot_pd_high_at]",
     "add edi, 4024",
     "mov dword ptr [edi],     0xFEE0009B",
     "mov dword ptr [edi + 4], 0",
     // PDPT[3] -> _boot_pd_high (MMIO APIC region); offset = 3*8 = 24
-    "lea eax, [_boot_pd_high]",
+    "lea eax, [_boot_pd_high_at]",
     "or  eax, 0x03",
-    "mov dword ptr [_boot_pdpt + 24],     eax",
-    "mov dword ptr [_boot_pdpt + 28], 0",
+    "mov dword ptr [_boot_pdpt_at + 24],     eax",
+    "mov dword ptr [_boot_pdpt_at + 28], 0",
     // PML4[256] -> _boot_pdpt (physmap 0xFFFF_8000_0000_0000)
-    "lea eax, [_boot_pdpt]",
+    "lea eax, [_boot_pdpt_at]",
     "or  eax, 0x03",
-    "mov dword ptr [_boot_pml4 + 2048],     eax",
-    "mov dword ptr [_boot_pml4 + 2052], 0",
+    "mov dword ptr [_boot_pml4_at + 2048],     eax",
+    "mov dword ptr [_boot_pml4_at + 2052], 0",
     // PML4[0] -> PDPT
-    "lea eax, [_boot_pdpt]",
+    "lea eax, [_boot_pdpt_at]",
     "or  eax, 0x03",
-    "mov dword ptr [_boot_pml4],     eax",
-    "mov dword ptr [_boot_pml4 + 4], 0",
-    "lgdt [_boot_gdtr]",
-    "lea eax, [_boot_pml4]",
+    "mov dword ptr [_boot_pml4_at],     eax",
+    "mov dword ptr [_boot_pml4_at + 4], 0",
+    "lgdt [_boot_gdtr_at]",
+    "lea eax, [_boot_pml4_at]",
     "mov cr3, eax",
     "mov eax, cr4",
     "or  eax, 0x00000020",
@@ -143,7 +146,7 @@ core::arch::global_asm!(
     "mov eax, cr0",
     "or  eax, 0x80000000",
     "mov cr0, eax",
-    "lea eax, [_start64]",
+    "lea eax, [_start64_at]",
     "push dword ptr 0x08",
     "push eax",
     "retf",
@@ -176,15 +179,23 @@ core::arch::global_asm!(
     "mov gs, ax",
     "lea rsp, [rip + _exo_boot_stack_top]",
     "and rsp, -16",
+    // From where the kernel was loaded to where it runs: the stack, then the code.
+    "mov edi, dword ptr [rip + _mb2_saved_magic]",
+    "mov rsi, qword ptr [rip + _mb2_saved_info]",
+    "call {rise}",
+    "add rsp, rax",
+    "lea rcx, [rip + kernel_main]",
+    "add rcx, rax",
     "mov edi, dword ptr [rip + _mb2_saved_magic]",
     "mov rsi, qword ptr [rip + _mb2_saved_info]",
     "xor edx, edx",
-    "call kernel_main",
+    "call rcx",
     "cli",
     "_start64_halt:",
     "hlt",
     "jmp _start64_halt",
     ".size _start, . - _start",
+    rise = sym super::high_half::rise,
 );
 
 // ── BSP Boot Stack ──────────────────────────────────────────────────────────

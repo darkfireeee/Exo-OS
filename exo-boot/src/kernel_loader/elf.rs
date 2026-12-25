@@ -1,9 +1,8 @@
 //! elf.rs — ELF64 parser and kernel segment loader.
 //!
 //! RULE BOOT-07 (DOC10):
-//!   "The kernel is compiled as PIE. The bootloader loads PT_LOAD segments at
-//!    the randomized physical address kaslr_base + offset.
-//!    R_X86_64_RELATIVE relocations are applied afterwards."
+//!   "The kernel moves itself." It is loaded at its link address, 1 MiB, and gives itself a random
+//!   place in the last 512 GiB of the address space (kernel/src/arch/x86_64/boot/high_half.rs).
 //!
 //! This module:
 //!   1. Validates the ELF64 header (magic, architecture, type)
@@ -19,10 +18,9 @@ const ELF_MAGIC:    [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64:   u8      = 2;
 const ELFDATA2LSB:  u8      = 1;    // Little-endian
 const ET_EXEC:      u16     = 2;    // Executable
-const ET_DYN:       u16     = 3;    // Shared object (PIE kernel)
+const ET_DYN:       u16     = 3;    // Shared object, or a program that can move
 const EM_X86_64:    u16     = 62;
 const PT_LOAD:      u32     = 1;
-const PT_DYNAMIC:   u32     = 2;
 #[allow(dead_code)]
 const PT_GNU_RELRO: u32     = 0x6474_E552;
 const SHT_SYMTAB:   u32     = 2;
@@ -112,10 +110,8 @@ pub struct ElfKernel<'a> {
     virt_base:      u64,
     /// Maximum end virtual address of PT_LOAD segments.
     virt_end:       u64,
-    /// Virtual entry point (relative to virt_base for PIE).
+    /// Entry point, as linked.
     entry_virt:     u64,
-    /// `true` if the kernel is PIE (ET_DYN).
-    pub is_pie:     bool,
 }
 
 impl<'a> ElfKernel<'a> {
@@ -147,12 +143,10 @@ impl<'a> ElfKernel<'a> {
             return Err(ElfError::WrongEndianness);
         }
 
-        // 3. Check type (executable or PIE)
-        let is_pie = match header.e_type {
-            ET_EXEC => false,
-            ET_DYN  => true,
-            other   => return Err(ElfError::WrongType { got: other }),
-        };
+        // 3. Check type (a kernel that moves itself has the type of a shared object)
+        if !matches!(header.e_type, ET_EXEC | ET_DYN) {
+            return Err(ElfError::WrongType { got: header.e_type });
+        }
 
         // 4. Check architecture
         if header.e_machine != EM_X86_64 {
@@ -192,7 +186,6 @@ impl<'a> ElfKernel<'a> {
             header,
             virt_base,
             virt_end,
-            is_pie,
         })
     }
 
@@ -203,7 +196,7 @@ impl<'a> ElfKernel<'a> {
     }
 
     /// Offset of the entry point from virt_base.
-    /// For a PIE kernel: kernel_load_addr + entry_offset = execution address.
+    /// kernel_load_addr + entry_offset = execution address.
     pub fn entry_offset(&self) -> u64 {
         self.entry_virt.saturating_sub(self.virt_base)
     }
@@ -276,8 +269,7 @@ impl<'a> ElfKernel<'a> {
     /// The kernel is copied from the ELF data to physical memory.
     /// Bytes `filesz..memsz` are zero-filled (BSS).
     ///
-    /// `phys_load_base`: target physical address (after KASLR for PIE,
-    ///                   or fixed address for executables).
+    /// `phys_load_base`: target physical address.
     ///
     /// # Safety
     /// `phys_load_base` must point to accessible physical memory
@@ -383,26 +375,9 @@ impl<'a> ElfKernel<'a> {
         Ok(&self.data[start..end])
     }
 
-    /// Returns the `.dynamic` segment (PT_DYNAMIC) if present.
-    /// Used by `relocations.rs` to find the relocation table.
-    pub(crate) fn dynamic_segment(&self) -> Option<Elf64ProgramHeader> {
-        self.program_headers()
-            .iter()
-            .find(|ph| ph.p_type == PT_DYNAMIC)
-            .copied()
-    }
-
     /// Returns the raw ELF image data.
     #[inline]
     pub fn raw_data(&self) -> &[u8] { self.data }
-
-    /// Returns virt_base (for computing relocation offsets).
-    #[inline]
-    pub fn virt_base(&self) -> u64 { self.virt_base }
-
-    /// Returns virt_end (upper bound of the ELF image for relocation validation).
-    #[inline]
-    pub fn virt_end(&self) -> u64 { self.virt_end }
 }
 
 fn cstr_eq(raw: &[u8], expected: &[u8]) -> bool {

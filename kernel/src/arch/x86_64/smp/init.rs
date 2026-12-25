@@ -23,6 +23,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub const TRAMPOLINE_PHYS: u64 = 0x6000;
 pub const TRAMPOLINE_PAGE: u8 = 6; // SIPI vector = address / 4096
 
+/// The page of the trampoline, as the kernel sees it.
+pub(in crate::arch::x86_64) fn trampoline_page() -> u64 {
+    crate::memory::core::phys_to_virt(crate::memory::core::PhysAddr::new(TRAMPOLINE_PHYS)).as_u64()
+}
+
 /// ACPI SMP delays (Intel MP Spec Section B.4)
 const INIT_IPI_DELAY_MS: u64 = 10; // 10ms after INIT IPI
 const STARTUP_IPI_DELAY_MS: u64 = 1; // 1ms between the two SIPIs
@@ -57,22 +62,22 @@ static mut AP_BOOT_STACKS: [ApBootStack; MAX_BOOT_APS] =
     [const { ApBootStack([0u8; AP_STACK_SIZE]) }; MAX_BOOT_APS];
 
 fn write_trampoline_u32(offset: u64, val: u32) {
-    // SAFETY: identity-mapped trampoline, validated offset
+    // SAFETY: the page of the trampoline, validated offset
     unsafe {
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + offset) as *mut u32, val);
+        core::ptr::write_volatile((trampoline_page() + offset) as *mut u32, val);
     }
 }
 
 fn write_trampoline_u64(offset: u64, val: u64) {
-    // SAFETY: identity-mapped trampoline, validated offset
+    // SAFETY: the page of the trampoline, validated offset
     unsafe {
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + offset) as *mut u64, val);
+        core::ptr::write_volatile((trampoline_page() + offset) as *mut u64, val);
     }
 }
 
 fn read_trampoline_u32(offset: u64) -> u32 {
-    // SAFETY: identity-mapped trampoline
-    unsafe { core::ptr::read_volatile((TRAMPOLINE_PHYS + offset) as *const u32) }
+    // SAFETY: the page of the trampoline
+    unsafe { core::ptr::read_volatile((trampoline_page() + offset) as *const u32) }
 }
 
 // ── AP Startup ────────────────────────────────────────────────────────────────

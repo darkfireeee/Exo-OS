@@ -9,12 +9,10 @@
 //   3. Copies userspace pages and marks them CoW
 //   4. Provides release primitives for error paths
 
-use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr};
+use crate::memory::core::{Frame, PhysAddr};
 use crate::memory::cow::tracker::COW_TRACKER;
 use crate::memory::physical::allocator::buddy;
 use crate::memory::virt::address_space::tlb::{shootdown_user, TlbFlushType};
-use crate::memory::virt::page_table::builder::PageTableBuilder;
-use crate::memory::virt::page_table::walker::FrameAllocatorForWalk;
 use crate::memory::virt::page_table::x86_64::{
     phys_to_table_mut, phys_to_table_ref, PageTableEntry,
 };
@@ -47,18 +45,6 @@ fn track_cow_frame(frame: Frame) -> Result<(), AddrSpaceCloneError> {
         .try_inc(frame)
         .map(|_| ())
         .map_err(|_| AddrSpaceCloneError::OutOfMemory)
-}
-
-struct ForkWalkAllocator;
-
-impl FrameAllocatorForWalk for ForkWalkAllocator {
-    fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, AllocError> {
-        buddy::alloc_pages(0, flags)
-    }
-
-    fn free_frame(&self, frame: Frame) {
-        let _ = buddy::free_pages(frame, 0);
-    }
 }
 
 /// Result of CoW address space duplication.
@@ -118,21 +104,6 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
                 dst_pml4[i] = src_pml4[i];
             }
             if clone_userspace_tables(PhysAddr::new(src_cr3), child_pml4_phys).is_err() {
-                free_userspace_tables(child_pml4_phys);
-                return Err(AddrSpaceCloneError::OutOfMemory);
-            }
-            let fork_alloc = ForkWalkAllocator;
-            if PageTableBuilder::from_existing(PhysAddr::new(src_cr3), &fork_alloc)
-                .remap_low_kernel_identity()
-                .is_err()
-            {
-                free_userspace_tables(child_pml4_phys);
-                return Err(AddrSpaceCloneError::OutOfMemory);
-            }
-            if PageTableBuilder::from_existing(child_pml4_phys, &fork_alloc)
-                .remap_low_kernel_identity()
-                .is_err()
-            {
                 free_userspace_tables(child_pml4_phys);
                 return Err(AddrSpaceCloneError::OutOfMemory);
             }

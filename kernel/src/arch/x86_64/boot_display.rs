@@ -32,15 +32,7 @@ fn draw_vga_shell() {
     vga_early::clear(vga_early::BLACK);
 
     let title = vga_early::attr(vga_early::WHITE, vga_early::BLUE);
-    for col in 0..80 {
-        // SAFETY: standard 80x25 VGA access via the identity-mapped text buffer.
-        unsafe {
-            let offset = col * 2;
-            let ptr = (0xB8000 + offset) as *mut u8;
-            core::ptr::write_volatile(ptr, b' ');
-            core::ptr::write_volatile(ptr.add(1), title);
-        }
-    }
+    vga_early::blank_row(0, title);
 
     vga_early::set_cursor(0, 0);
     vga_early::write_centered("  Exo-OS  --  Boot verification path  ", title);

@@ -176,7 +176,7 @@ const SYSRETQ_SAFE_RSP: u64 = crate::memory::core::layout::USER_STACK_TOP.as_u64
 // 11. SWAPGS (restore userspace GS)
 // 12. SYSRETQ or fallback IRETQ
 core::arch::global_asm!(
-    ".section .text",
+    ".section .text.entry, \"ax\"",
     ".global syscall_entry_asm",
     ".type   syscall_entry_asm, @function",
     "syscall_entry_asm:",
@@ -316,6 +316,7 @@ core::arch::global_asm!(
     "swapgs",
     "iretq",
     ".size syscall_entry_asm, . - syscall_entry_asm",
+    ".section .text",
     user_cs = const SYSRETQ_USER_CS64,
     user_ds = const SYSRETQ_USER_DS,
     safe_rsp = const SYSRETQ_SAFE_RSP,
@@ -323,7 +324,7 @@ core::arch::global_asm!(
 
 // CSTAR noop for compat mode SYSCALL (unsupported)
 core::arch::global_asm!(
-    ".section .text",
+    ".section .text.entry, \"ax\"",
     ".global syscall_cstar_noop",
     ".type   syscall_cstar_noop, @function",
     "syscall_cstar_noop:",
@@ -360,6 +361,7 @@ core::arch::global_asm!(
     // unlike `sysretq` which forces 64-bit return and would cause #GP.
     "sysret",
     ".size syscall_cstar_noop, . - syscall_cstar_noop",
+    ".section .text",
 );
 
 extern "C" {

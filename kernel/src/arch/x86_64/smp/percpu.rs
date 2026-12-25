@@ -141,18 +141,8 @@ static PER_CPU_TABLE: PerCpuTable = PerCpuTable(
 
 #[inline(always)]
 fn per_cpu_ptr(cpu_id: usize) -> *mut PerCpuData {
-    let low_ptr = unsafe { (*PER_CPU_TABLE.0.get()).as_mut_ptr().add(cpu_id) };
-
-    #[cfg(target_os = "none")]
-    {
-        crate::memory::phys_to_virt(crate::memory::PhysAddr::new(low_ptr as u64)).as_u64()
-            as *mut PerCpuData
-    }
-
-    #[cfg(not(target_os = "none"))]
-    {
-        low_ptr
-    }
+    // SAFETY: a pointer in the table, that nothing dereferences here.
+    unsafe { (*PER_CPU_TABLE.0.get()).as_mut_ptr().add(cpu_id) }
 }
 
 // ── Access by CPU ID ──────────────────────────────────────────────────────────
@@ -499,7 +489,7 @@ pub fn init_percpu_for_bsp(kernel_stack_top: u64, lapic_id: u32) {
     data.online = true;
     data.bsp = true;
 
-    // Point GS_BASE to physmap alias of this structure.
+    // Point GS_BASE to this structure.
     let addr = data as *const PerCpuData as u64;
     // SAFETY: MSR_GS_BASE write from Ring 0
     unsafe {

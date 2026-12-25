@@ -635,27 +635,12 @@ fn checklist_facs_ro() -> Result<(), ForgeError> {
 }
 
 fn checklist_madt_hash() -> Result<(), ForgeError> {
-    // Verify that MADT hash stored at Stage 0 has not changed
-    // [ADAPT]: compare stage0::MADT_HASH with recalculated hash
-    // Expected pattern:
-    //   let current = stage0::hash_madt_current();
-    //   if current != stage0::MADT_HASH.load(Ordering::Acquire) {
-    //       return Err(ForgeError::ChecklistFailed("madt_hash_mismatch"));
-    //   }
+    // The MADT that Stage 0 has read has not changed since.
     let acpi = stage0::parse_stage0_acpi();
     if acpi.madt_phys == 0 {
         return Err(ForgeError::ChecklistFailed("madt_missing"));
     }
-
-    // MADT SDT length at +4.
-    let madt_len =
-        unsafe { core::ptr::read_unaligned((acpi.madt_phys as usize + 4) as *const u32) } as usize;
-    if !(36..=256 * 1024).contains(&madt_len) {
-        return Err(ForgeError::ChecklistFailed("madt_len_invalid"));
-    }
-
-    let madt_bytes = unsafe { core::slice::from_raw_parts(acpi.madt_phys as *const u8, madt_len) };
-    let current = crate::security::crypto::blake3::blake3_hash(madt_bytes);
+    let current = stage0::hash_madt(acpi.madt_phys).ok_or(ForgeError::ChecklistFailed("madt_len_invalid"))?;
     let expected = stage0::madt_hash();
     if current != expected {
         return Err(ForgeError::ChecklistFailed("madt_hash_mismatch"));

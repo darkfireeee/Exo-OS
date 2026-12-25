@@ -381,16 +381,13 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
     // The call is idempotent on the boot flow side: kernel_init() also checks this flag.
     probe!(b'g');
     if !crate::security::is_security_ready() {
-        let mut kaslr_entropy =
+        let mut entropy =
             super::super::cpu::tsc::read_tsc() ^ ((mb2_magic as u64) << 32) ^ mb2_info ^ rsdp;
         let mut rdrand = [0u8; 8];
         if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            kaslr_entropy ^= u64::from_le_bytes(rdrand);
+            entropy ^= u64::from_le_bytes(rdrand);
         }
-        crate::security::security_init(
-            kaslr_entropy,
-            crate::memory::core::layout::KERNEL_LOAD_PHYS_ADDR,
-        );
+        crate::security::security_init(entropy);
     }
     super::super::mark_arch_initialized();
 

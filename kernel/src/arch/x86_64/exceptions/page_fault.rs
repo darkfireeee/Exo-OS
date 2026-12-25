@@ -20,11 +20,6 @@ pub fn sync_kpti_user_fault_mapping(_fault_addr: u64, source_cr3: u64) {
     if user_cr3 == 0 {
         user_cr3 = crate::arch::x86_64::spectre::kpti::current_user_cr3();
     }
-    if user_cr3 == 0 {
-        let cpu_id = crate::arch::x86_64::cpu::topology::current_cpu_id().0 as usize;
-        user_cr3 =
-            crate::memory::virt::page_table::kpti_split::user_cr3_for_cpu(cpu_id).unwrap_or(0);
-    }
     let kernel_cr3 = if source_cr3 != 0 {
         source_cr3
     } else {

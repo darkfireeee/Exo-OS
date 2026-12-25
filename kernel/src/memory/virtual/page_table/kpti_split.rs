@@ -1,17 +1,21 @@
 // kernel/src/memory/virtual/page_table/kpti_split.rs
 //
-// KPTI (Kernel Page-Table Isolation) — separated kernel/user page tables.
-// Meltdown mitigation: the kernel has two distinct PML4s.
-//   - kernel_pml4: full kernel PML4 (active during syscalls/interrupts)
-//   - user_pml4:   minimal user PML4 (active in user space, without kernel mappings)
-// Layer 0 — no external dependency except `spin`.
+// KPTI (Meltdown): while a program runs, its thread has a table of its own. It has the memory of the program,
+// and of the kernel only what the processor needs to enter it:
+//   - the entry area, the same for all threads: the entry code, the interrupt table, and for each processor its
+//     segments, its data and the last page of its interrupt stacks;
+//   - the last page of the kernel stack of the thread.
+// The entry code changes table before it goes any further.
+//
+// `arch/x86_64/spectre/kpti.rs` tells each processor which tables its thread has.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::x86_64::cpu::features::{cpu_features_or_none, CpuVendor};
-use crate::memory::core::{AllocError, AllocFlags, PhysAddr, PAGE_SIZE};
+use crate::arch::x86_64::{gdt, idt, smp::percpu, tss};
+use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::buddy;
-use crate::memory::virt::page_table::x86_64::{write_cr3, PageTable, PageTableEntry};
+use crate::memory::virt::address_space::KERNEL_AS;
+use crate::memory::virt::page_table::x86_64::{PageTable, PageTableEntry};
 use crate::memory::virt::page_table::{phys_to_table_mut, phys_to_table_ref};
 
 extern "C" {
@@ -19,411 +23,155 @@ extern "C" {
     fn syscall_cstar_noop();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// KPTI STATE
-// ─────────────────────────────────────────────────────────────────────────────
+/// The kernel image, and so the entry area, is all in this entry of the first level.
+const IMAGE: usize = 511;
+/// The table of the entry area under that entry.
+static ENTRY_AREA: AtomicU64 = AtomicU64::new(0);
 
-/// Per-CPU KPTI state.
-#[repr(C, align(64))]
-pub struct KptiState {
-    /// Kernel PML4 (used during exceptions/syscalls).
-    pub kernel_pml4: PhysAddr,
-    /// Minimal user PML4 (used in user space).
-    pub user_pml4: PhysAddr,
-    /// Interprocessor return stub (trampoline).
-    pub trampoline_phys: PhysAddr,
-}
-
-impl KptiState {
-    pub const fn empty() -> Self {
-        KptiState {
-            kernel_pml4: PhysAddr::NULL,
-            user_pml4: PhysAddr::NULL,
-            trampoline_phys: PhysAddr::NULL,
-        }
-    }
-}
-
-/// Global KPTI table (one entry per CPU, MAX_CPUS=256).
-pub struct KptiTable {
-    states: [KptiState; 256],
-    enabled: AtomicBool,
-}
-
-// SAFETY: KptiTable accesses states non-concurrently (each CPU
-//         only accesses its own entry).
-unsafe impl Sync for KptiTable {}
-
-impl Default for KptiTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl KptiTable {
-    pub const fn new() -> Self {
-        KptiTable {
-            states: {
-                const EMPTY: KptiState = KptiState::empty();
-                [EMPTY; 256]
-            },
-            enabled: AtomicBool::new(false),
-        }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
-    }
-
-    pub fn enable(&self) {
-        self.enabled.store(true, Ordering::Release);
-    }
-
-    /// Registers the PML4s for a given CPU.
-    ///
-    /// # Safety
-    /// `cpu_id < 256`, `kernel_pml4` and `user_pml4` are valid PML4s
-    /// allocated before this call.
-    pub unsafe fn register_cpu(
-        &self,
-        cpu_id: usize,
-        kernel_pml4: PhysAddr,
-        user_pml4: PhysAddr,
-        trampoline: PhysAddr,
-    ) {
-        debug_assert!(cpu_id < 256);
-        // SAFETY: Exclusive access during CPU init (single-CPU path).
-        let state = &self.states[cpu_id] as *const KptiState as *mut KptiState;
-        (*state).kernel_pml4 = kernel_pml4;
-        (*state).user_pml4 = user_pml4;
-        (*state).trampoline_phys = trampoline;
-    }
-
-    /// Switches to the kernel PML4 for this CPU.
-    ///
-    /// # Safety
-    /// Must be called at syscall/exception entry with KPTI active.
-    #[inline]
-    pub unsafe fn switch_to_kernel(&self, cpu_id: usize) {
-        if !self.is_enabled() {
-            return;
-        }
-        let pml4 = self.states[cpu_id].kernel_pml4;
-        if pml4.as_u64() == 0 {
-            log::warn!("KPTI: kernel_pml4 non initialisee pour le CPU {}", cpu_id);
-            return;
-        }
-        write_cr3(pml4);
-    }
-
-    /// Switches to the user PML4 for this CPU.
-    ///
-    /// # Safety
-    /// Must be called at syscall/exception exit (before iret/sysret).
-    #[inline]
-    pub unsafe fn switch_to_user(&self, cpu_id: usize) {
-        if !self.is_enabled() {
-            return;
-        }
-        let pml4 = self.states[cpu_id].user_pml4;
-        if pml4.as_u64() == 0 {
-            log::warn!("KPTI: user_pml4 non initialisee pour le CPU {}", cpu_id);
-            return;
-        }
-        write_cr3(pml4);
-    }
-
-    /// Returns the PML4s for a CPU.
-    pub fn get_pml4s(&self, cpu_id: usize) -> Option<(PhysAddr, PhysAddr)> {
-        if cpu_id >= 256 {
-            return None;
-        }
-        let s = &self.states[cpu_id];
-        if s.kernel_pml4.as_u64() == 0 {
-            None
-        } else {
-            Some((s.kernel_pml4, s.user_pml4))
-        }
-    }
-
-    /// Returns the user CR3 (physical) for a given CPU.
-    #[inline]
-    pub fn user_cr3_for_cpu(&self, cpu_id: usize) -> Option<u64> {
-        if cpu_id >= 256 {
-            return None;
-        }
-        let user = self.states[cpu_id].user_pml4.as_u64();
-        if user == 0 {
-            None
-        } else {
-            Some(user)
-        }
-    }
-}
-
-/// Global KPTI table.
-pub static KPTI: KptiTable = KptiTable::new();
-
-/// Public helper: returns the user CR3 (physical) of the given CPU.
-#[inline]
-pub fn user_cr3_for_cpu(cpu_id: usize) -> Option<u64> {
-    KPTI.user_cr3_for_cpu(cpu_id)
-}
-
-/// Synchronizes the user PML4 entry covering `virt` into a KPTI shadow.
-///
-/// Lower levels remain shared with the source table for user space.
-/// This operation is therefore sufficient when demand paging creates
-/// a new PML4 entry after the initial construction of the shadow.
+/// Puts what `cpu_id` needs in the entry area. To be done again if its interrupt stacks change.
 ///
 /// # Safety
-/// `source_pml4_phys` and `user_pml4_phys` must point to valid PML4s.
-pub unsafe fn sync_user_pml4_entry(
-    source_pml4_phys: PhysAddr,
-    user_pml4_phys: PhysAddr,
-    virt: u64,
-) -> Result<(), AllocError> {
-    let (pml4_i, _, _, _) = virt_indices(virt);
-    if pml4_i >= 256 {
-        return Ok(());
+/// Ring 0, one processor at a time, once `KERNEL_AS` and the segments of `cpu_id` are ready.
+pub unsafe fn share_entry_area(cpu_id: usize) -> Result<(), AllocError> {
+    extern "C" {
+        static __entry_text_start: u8;
+        static __entry_text_end: u8;
     }
-
-    let source_pml4 = phys_to_table_ref(source_pml4_phys);
-    let user_pml4 = phys_to_table_mut(user_pml4_phys);
-    user_pml4[pml4_i] = source_pml4[pml4_i];
-    Ok(())
+    let code = (&raw const __entry_text_start as u64, &raw const __entry_text_end as u64);
+    // With the table of a program, a processor only ever goes there: none may be missing.
+    let handlers = (0..=255).filter_map(idt::get_handler_addr).filter(|&handler| handler != 0);
+    let others = [syscall_entry_asm as *const () as u64, syscall_cstar_noop as *const () as u64];
+    if !handlers.chain(others).all(|entry| (code.0..code.1).contains(&entry)) {
+        return Err(AllocError::InvalidParams);
+    }
+    if ENTRY_AREA.load(Ordering::Acquire) == 0 {
+        let table = buddy::alloc_page(AllocFlags::ZEROED)?;
+        ENTRY_AREA.store(table.start_address().as_u64(), Ordering::Release);
+    }
+    let level_3 = phys_to_table_mut(PhysAddr::new(ENTRY_AREA.load(Ordering::Acquire)));
+    let mut share = |(start, size): (u64, usize), writable, executable| {
+        if index(start, 4) != IMAGE || index(start + size as u64 - 1, 4) != IMAGE {
+            return Err(AllocError::InvalidParams);
+        }
+        map_range(level_3, 3, start, size, writable, executable)
+    };
+    share((code.0, (code.1 - code.0) as usize), false, true)?;
+    share(idt::idt_range(), false, false)?;
+    // The processor writes there which segments are in use.
+    share(gdt::gdt_range(cpu_id), true, false)?;
+    let own_data = percpu::per_cpu(cpu_id);
+    share((own_data as *const _ as u64, size_of_val(own_data)), true, false)?;
+    let tss = tss::tss_ptr(cpu_id);
+    share((tss as u64, size_of_val(&*tss)), true, false)?;
+    let stacks: [u64; 7] = core::ptr::addr_of!((*tss).ist).read_unaligned();
+    stacks.into_iter().filter(|&top| top != 0).try_for_each(|top| share(last_page(top), true, false))
 }
 
-/// Synchronizes ALL PML4 entries in the user half (0..255) from the process PML4
-/// to the per-CPU KPTI shadow.
+/// Makes the table that a thread has while its program runs, for the kernel stack that ends at `stack_top`.
+/// The memory of the program comes with [`sync_user_region_to_shadow`].
 ///
-/// Because the user shadow is SHARED across all processes on a CPU, its user
-/// entries must reflect the current process at each CR3 change. Without this
-/// resynchronization upon switching, a page demand-paged for process A
-/// disappears from the shadow as soon as process B runs and yields back to A
-/// → #PF loop (cf. init bootstrap after fork).
+/// # Safety
+/// The entry area is ready, and the stack lives as long as the table.
+pub unsafe fn new_user_shadow(stack_top: u64) -> Result<u64, AllocError> {
+    let area = ENTRY_AREA.load(Ordering::Acquire);
+    if area == 0 {
+        return Err(AllocError::NotInitialized);
+    }
+    let root = buddy::alloc_page(AllocFlags::ZEROED)?.start_address();
+    let table = phys_to_table_mut(root);
+    table[IMAGE] = PageTableEntry::from_raw(area | TABLE_FLAGS);
+    let (start, size) = last_page(stack_top);
+    if let Err(error) = map_range(table, 4, start, size, true, false) {
+        free_user_shadow(root.as_u64());
+        return Err(error);
+    }
+    Ok(root.as_u64())
+}
+
+/// Gives back a table made by [`new_user_shadow`]. 0 is no table.
+///
+/// # Safety
+/// No thread goes back to its program with this table any more.
+pub unsafe fn free_user_shadow(shadow: u64) {
+    unsafe fn free_under(table: &PageTable, entries: core::ops::Range<usize>, level: usize) {
+        for entry in entries.map(|index| table[index]).filter(|entry| entry.is_present()) {
+            if level > 2 {
+                free_under(phys_to_table_ref(entry.phys_addr()), 0..512, level - 1);
+            }
+            free_table(entry.phys_addr());
+        }
+    }
+    fn free_table(table: PhysAddr) {
+        let freed = buddy::free_pages(Frame::containing(table), 0);
+        debug_assert!(freed.is_ok(), "a page table was freed twice");
+    }
+    if shadow != 0 {
+        let root = PhysAddr::new(shadow);
+        // The low half belongs to the program, and the last entry to everybody.
+        free_under(phys_to_table_ref(root), 256..IMAGE, 4);
+        free_table(root);
+    }
+}
+
+/// Gives a thread the memory of its program as it is now in `source_pml4_phys`. The lower levels are the same
+/// tables: only a new entry of the first level needs this.
 ///
 /// # Safety
 /// `source_pml4_phys` and `user_pml4_phys` point to valid PML4s (ring0).
 #[inline]
 pub unsafe fn sync_user_region_to_shadow(source_pml4_phys: PhysAddr, user_pml4_phys: PhysAddr) {
-    if source_pml4_phys.as_u64() == 0 || user_pml4_phys.as_u64() == 0 {
-        return;
-    }
-    if source_pml4_phys.as_u64() == user_pml4_phys.as_u64() {
+    if source_pml4_phys.as_u64() == 0 || user_pml4_phys.as_u64() == 0 || source_pml4_phys == user_pml4_phys {
         return;
     }
     let source_pml4 = phys_to_table_ref(source_pml4_phys);
     let user_pml4 = phys_to_table_mut(user_pml4_phys);
-    let mut i = 0usize;
-    while i < 256 {
-        user_pml4[i] = source_pml4[i];
-        i += 1;
-    }
-}
-
-/// Builds a shadow user PML4 from the thread's source PML4.
-///
-/// The user table retains:
-/// - the user half (PML4 entries 0..255)
-/// - the minimal supervisor pages necessary for ring3→ring0 transitions
-///
-/// No full upper kernel entry (including PML4[511]) is copied: only the
-/// syscall/exception entry pages, IDT/TSS/per-CPU and strictly necessary
-/// entry stacks are explicitly remapped, without the USER bit.
-///
-/// # Safety
-/// Must be called in ring0 when `source_pml4_phys` references a valid PML4.
-pub unsafe fn build_user_shadow_pml4(
-    source_pml4_phys: PhysAddr,
-    cpu_id: usize,
-    trampoline_phys: PhysAddr,
-    entry_stack_top: u64,
-) -> Result<PhysAddr, AllocError> {
-    let frame = buddy::alloc_page(AllocFlags::ZEROED)?;
-    let user_pml4_phys = frame.start_address();
-
-    let kernel_pml4 = phys_to_table_ref(source_pml4_phys);
-    let user_pml4 = phys_to_table_mut(user_pml4_phys);
-
-    // Copy user-space entries (0..255)
     for i in 0..256 {
-        user_pml4[i] = kernel_pml4[i];
+        user_pml4[i] = source_pml4[i];
     }
-
-    map_transition_page(
-        source_pml4_phys,
-        user_pml4,
-        syscall_entry_asm as *const () as u64,
-        false,
-        true,
-    )?;
-    map_transition_page(
-        source_pml4_phys,
-        user_pml4,
-        syscall_cstar_noop as *const () as u64,
-        false,
-        true,
-    )?;
-    // All handlers installed in the IDT must be executable while
-    // CR3 still points to the user PML4: exceptions 0..31, IRQ 32..47,
-    // IPIs, spurious IRQ and ExoPhoenix vectors. The canonical source is the IDT,
-    // avoiding forgetting a new stub when adding a vector.
-    map_idt_handler_pages(source_pml4_phys, user_pml4)?;
-
-    map_transition_page(
-        source_pml4_phys,
-        user_pml4,
-        crate::arch::x86_64::idt::idt_base_addr_for_kpti(),
-        false,
-        false,
-    )?;
-    map_transition_page(
-        source_pml4_phys,
-        user_pml4,
-        crate::arch::x86_64::smp::percpu::current_per_cpu() as *const _ as u64,
-        true,
-        false,
-    )?;
-
-    let tss_ptr = crate::arch::x86_64::tss::tss_ptr(cpu_id) as u64;
-    map_transition_page(source_pml4_phys, user_pml4, tss_ptr, true, false)?;
-    map_current_entry_stacks(source_pml4_phys, user_pml4, cpu_id, entry_stack_top)?;
-
-    if trampoline_phys.as_u64() != 0 {
-        map_phys_page(
-            user_pml4,
-            trampoline_phys.as_u64(),
-            trampoline_phys,
-            false,
-            true,
-        )?;
-    }
-
-    Ok(user_pml4_phys)
 }
 
 const TABLE_FLAGS: u64 = PageTableEntry::FLAG_PRESENT | PageTableEntry::FLAG_WRITABLE;
 
-fn virt_indices(virt: u64) -> (usize, usize, usize, usize) {
-    (
-        ((virt >> 39) & 0x1ff) as usize,
-        ((virt >> 30) & 0x1ff) as usize,
-        ((virt >> 21) & 0x1ff) as usize,
-        ((virt >> 12) & 0x1ff) as usize,
-    )
+/// Place of `virt` in its table of this level.
+fn index(virt: u64, level: usize) -> usize {
+    (virt >> (12 + 9 * (level - 1)) & 0x1FF) as usize
 }
 
-unsafe fn ensure_next_table(
+/// The end of a stack: what an entry pushes before it changes table.
+fn last_page(top: u64) -> (u64, usize) {
+    (top - PAGE_SIZE as u64, PAGE_SIZE)
+}
+
+/// Every page of `size` bytes from `start`, as the kernel has them, under `table`, which is of level `level`.
+unsafe fn map_range(
     table: &mut PageTable,
-    index: usize,
-) -> Result<&'static mut PageTable, AllocError> {
-    if !table[index].is_present() {
-        let frame = buddy::alloc_page(AllocFlags::ZEROED)?;
-        table[index] = PageTableEntry::from_raw(frame.start_address().as_u64() | TABLE_FLAGS);
-    }
-    if table[index].is_huge() {
-        return Err(AllocError::InvalidParams);
-    }
-    Ok(phys_to_table_mut(table[index].phys_addr()))
-}
-
-unsafe fn map_phys_page(
-    user_pml4: &mut PageTable,
-    virt: u64,
-    phys: PhysAddr,
+    level: usize,
+    start: u64,
+    size: usize,
     writable: bool,
     executable: bool,
 ) -> Result<(), AllocError> {
-    let virt_page = virt & !(PAGE_SIZE as u64 - 1);
-    let phys_page = PhysAddr::new(phys.as_u64() & !(PAGE_SIZE as u64 - 1));
-    let (pml4_i, pdpt_i, pd_i, pt_i) = virt_indices(virt_page);
-
-    let pdpt = ensure_next_table(user_pml4, pml4_i)?;
-    let pd = ensure_next_table(pdpt, pdpt_i)?;
-    let pt = ensure_next_table(pd, pd_i)?;
-
-    let mut flags = PageTableEntry::FLAG_PRESENT | PageTableEntry::FLAG_GLOBAL;
-    if writable {
-        flags |= PageTableEntry::FLAG_WRITABLE;
-    }
-    if !executable {
-        flags |= PageTableEntry::FLAG_NO_EXECUTE;
-    }
-    pt[pt_i] = PageTableEntry::from_raw(phys_page.as_u64() | flags);
-    Ok(())
-}
-
-unsafe fn map_transition_page(
-    kernel_pml4_phys: PhysAddr,
-    user_pml4: &mut PageTable,
-    virt: u64,
-    writable: bool,
-    executable: bool,
-) -> Result<(), AllocError> {
-    let phys = kernel_virt_to_phys(kernel_pml4_phys, virt).ok_or(AllocError::InvalidParams)?;
-    map_phys_page(user_pml4, virt, phys, writable, executable)
-}
-
-unsafe fn map_idt_handler_pages(
-    kernel_pml4_phys: PhysAddr,
-    user_pml4: &mut PageTable,
-) -> Result<(), AllocError> {
-    for vector in 0u16..=255 {
-        if let Some(handler) = crate::arch::x86_64::idt::get_handler_addr(vector as u8) {
-            if handler != 0 {
-                map_transition_page(kernel_pml4_phys, user_pml4, handler, false, true)?;
+    let first = start & !(PAGE_SIZE as u64 - 1);
+    for virt in (first..start + size as u64).step_by(PAGE_SIZE) {
+        let phys = kernel_virt_to_phys(KERNEL_AS.pml4_phys(), virt).ok_or(AllocError::InvalidParams)?;
+        let mut pages = &mut *(table as *mut PageTable);
+        for level in (2..=level).rev() {
+            let entry = &mut pages[index(virt, level)];
+            if !entry.is_present() {
+                *entry = PageTableEntry::from_raw(buddy::alloc_page(AllocFlags::ZEROED)?.start_address().as_u64() | TABLE_FLAGS);
             }
+            pages = phys_to_table_mut(entry.phys_addr());
         }
-    }
-    Ok(())
-}
-
-unsafe fn map_stack_window(
-    kernel_pml4_phys: PhysAddr,
-    user_pml4: &mut PageTable,
-    stack_top: u64,
-    pages: usize,
-) -> Result<(), AllocError> {
-    for page in 1..=pages {
-        let Some(virt) = stack_top.checked_sub((page * PAGE_SIZE) as u64) else {
-            break;
-        };
-        map_transition_page(kernel_pml4_phys, user_pml4, virt, true, false)?;
-    }
-    Ok(())
-}
-
-unsafe fn map_current_entry_stacks(
-    kernel_pml4_phys: PhysAddr,
-    user_pml4: &mut PageTable,
-    cpu_id: usize,
-    entry_stack_top: u64,
-) -> Result<(), AllocError> {
-    let tss = crate::arch::x86_64::tss::tss_ptr(cpu_id);
-    let rsp: [u64; 3] = core::ptr::addr_of!((*tss).rsp).read_unaligned();
-    if rsp[0] != 0 {
-        map_stack_window(kernel_pml4_phys, user_pml4, rsp[0], 4)?;
-    }
-    let ist: [u64; 7] = core::ptr::addr_of!((*tss).ist).read_unaligned();
-    for top in ist {
-        if top != 0 {
-            map_stack_window(kernel_pml4_phys, user_pml4, top, 4)?;
-        }
-    }
-
-    let kernel_rsp = crate::arch::x86_64::smp::percpu::read_kernel_rsp();
-    if kernel_rsp != 0 {
-        map_stack_window(kernel_pml4_phys, user_pml4, kernel_rsp, 4)?;
-    }
-    if entry_stack_top != 0 && entry_stack_top != kernel_rsp && entry_stack_top != rsp[0] {
-        map_stack_window(kernel_pml4_phys, user_pml4, entry_stack_top, 4)?;
+        let mut rights = PageTableEntry::FLAG_PRESENT | PageTableEntry::FLAG_GLOBAL;
+        rights |= if writable { PageTableEntry::FLAG_WRITABLE } else { 0 };
+        rights |= if executable { 0 } else { PageTableEntry::FLAG_NO_EXECUTE };
+        pages[index(virt, 1)] = PageTableEntry::from_raw(phys.as_u64() | rights);
     }
     Ok(())
 }
 
 unsafe fn kernel_virt_to_phys(kernel_pml4_phys: PhysAddr, virt: u64) -> Option<PhysAddr> {
-    let (pml4_i, pdpt_i, pd_i, pt_i) = virt_indices(virt);
+    let (pml4_i, pdpt_i, pd_i, pt_i) = (index(virt, 4), index(virt, 3), index(virt, 2), index(virt, 1));
     let kernel_pml4 = phys_to_table_ref(kernel_pml4_phys);
     let pml4e = kernel_pml4[pml4_i];
     if !pml4e.is_present() {
@@ -458,22 +206,4 @@ unsafe fn kernel_virt_to_phys(kernel_pml4_phys: PhysAddr, virt: u64) -> Option<P
     Some(PhysAddr::new(
         pte.phys_addr().as_u64() + (virt & (PAGE_SIZE as u64 - 1)),
     ))
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// HELPER: KPTI CPU verification
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks if the current CPU supports and requires KPTI.
-/// Returns false if Meltdown does not affect this CPU (AMD, post-2018 Intel).
-pub fn should_enable_kpti() -> bool {
-    let Some(features) = cpu_features_or_none() else {
-        return true;
-    };
-
-    match features.vendor {
-        CpuVendor::Amd => !(features.rdcl_no() || features.amd_noreplay()),
-        CpuVendor::Intel => !(features.has_arch_cap() && features.rdcl_no()),
-        CpuVendor::Unknown => true,
-    }
 }

@@ -256,7 +256,8 @@ fn kernel_physical_end() -> u64 {
     }
     // &raw const does not dereference the pointer — no value access.
     // No unsafe needed: operation does not read memory.
-    let top = &raw const _exo_boot_stack_top as u64;
+    let top = crate::memory::VirtAddr::new(&raw const _exo_boot_stack_top as u64);
+    let top = crate::memory::core::kernel_virt_to_phys(top).as_u64();
     // Round up to next page (keeps a safety margin).
     (top + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1)
 }
@@ -732,6 +733,16 @@ struct ExoBootInfo {
     ahci_controller_phys: u64, // offset 6416
     system_key: [u8; 32],      // offset 6424
     security_version: u64,     // offset 6456
+}
+
+/// The random numbers that exo-boot has collected, for the place of the kernel.
+///
+/// # Safety
+/// `boot_info_phys` must be the address of a valid, mapped exo-boot BootInfo.
+pub unsafe fn exoboot_random(boot_info_phys: u64) -> u64 {
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
+    boot_info.entropy.as_chunks().0.iter().fold(0, |all, part| all ^ u64::from_le_bytes(*part))
 }
 
 /// Key and security version for the programs of the system (`security::integrity_check::system_files`).

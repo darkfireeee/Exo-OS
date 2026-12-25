@@ -8,7 +8,6 @@
 //! ```
 //! # Exo-OS bootloader configuration
 //! kernel_path=/EFI/exo-os/kernel.elf
-//! kaslr=true
 //! secure_boot_required=true
 //! boot_delay=0
 //! verbose=false
@@ -81,12 +80,6 @@ fn parse_key_value(
             cfg.kernel_path.clear();
             cfg.kernel_path.try_push_str(value)
                 .map_err(|_| ConfigError::PathTooLong { len: value.len() })?;
-        }
-        "kaslr" | "kaslr_enabled" => {
-            cfg.kaslr_enabled = parse_bool(value).ok_or(ConfigError::InvalidValue {
-                key: "kaslr",
-                reason: "Valeur attendue : true/false/1/0",
-            })?;
         }
         "secure_boot_required" | "secure_boot" => {
             cfg.secure_boot_required = parse_bool(value).ok_or(ConfigError::InvalidValue {

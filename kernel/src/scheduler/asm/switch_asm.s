@@ -197,7 +197,7 @@ kthread_trampoline:
 // RULE PROC-08: Parent TLB flushed in do_fork() — no flush needed here.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-.section .text
+.section .text.entry, "ax"
 .global fork_child_trampoline
 .type fork_child_trampoline, @function
 
@@ -243,7 +243,7 @@ fork_child_trampoline:
 // Unlike fork(), this path must not inherit parent registers.
 // r12 conveys the optional ABI argument provided by ElfLoadResult::entry_arg0.
 
-.section .text
+.section .text.entry, "ax"
 .global user_entry_trampoline
 .type user_entry_trampoline, @function
 
@@ -269,3 +269,4 @@ user_entry_trampoline:
     iretq
 
 .size user_entry_trampoline, . - user_entry_trampoline
+.section .text

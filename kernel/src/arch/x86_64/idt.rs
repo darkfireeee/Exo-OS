@@ -656,8 +656,8 @@ pub fn get_handler_addr(vector: u8) -> Option<u64> {
 }
 
 #[inline(always)]
-pub fn idt_base_addr_for_kpti() -> u64 {
-    idt_entries_ptr() as u64
+pub fn idt_range() -> (u64, usize) {
+    (idt_entries_ptr() as u64, core::mem::size_of::<InterruptDescriptorTable>())
 }
 
 #[inline(always)]

@@ -16,8 +16,8 @@ pub use address_space::{
 };
 
 pub use page_table::{
-    invlpg, read_cr3, should_enable_kpti, write_cr3, FrameAllocatorForWalk, PageTable,
-    PageTableBuilder, PageTableEntry, PageTableLevel, PageTableWalker, WalkResult, KPTI,
+    invlpg, read_cr3, write_cr3, FrameAllocatorForWalk, PageTable,
+    PageTableBuilder, PageTableEntry, PageTableLevel, PageTableWalker, WalkResult,
 };
 
 pub use vma::{

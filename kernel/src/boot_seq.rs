@@ -27,7 +27,9 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     // ── Phase 2b: Heap allocator (SLUB + large) ────────────────────────────
     crate::memory::heap::allocator::hybrid::init();
     crate::memory::cow::init();
-    let _ = crate::arch::x86_64::apic::local_apic::init_lapic_fixmap_post_memory();
+    let has_controllers = crate::arch::x86_64::apic::local_apic::init_lapic_fixmap_post_memory()
+        && crate::arch::x86_64::apic::io_apic::move_to_fixmap();
+    assert!(has_controllers, "no memory to reach the interrupt controllers");
     debug_e9_byte(b'3');
     crate::arch::x86_64::boot_display::stage_ok("MEMORY");
 
@@ -35,6 +37,9 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::time::time_init();
     debug_e9_byte(b'4');
     crate::arch::x86_64::boot_display::stage_ok("TIME");
+    // Every processor has started, and every device that the kernel uses has an address of the kernel.
+    #[cfg(target_os = "none")]
+    crate::arch::x86_64::boot::high_half::leave_low_addresses();
 
     // ── Phase 2d: GI-03 drivers (IOMMU queues + kernel notifications) ────────
     crate::drivers::silence_all_cards();
@@ -92,16 +97,12 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 5: Security ──────────────────────────────────────────────────
     if !crate::security::is_security_ready() {
-        let mut kaslr_entropy = crate::arch::x86_64::cpu::tsc::read_tsc()
-            ^ crate::memory::core::layout::KERNEL_LOAD_PHYS_ADDR.rotate_left(17);
+        let mut entropy = crate::arch::x86_64::cpu::tsc::read_tsc();
         let mut rdrand = [0u8; 8];
         if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            kaslr_entropy ^= u64::from_le_bytes(rdrand);
+            entropy ^= u64::from_le_bytes(rdrand);
         }
-        crate::security::security_init(
-            kaslr_entropy,
-            crate::memory::core::layout::KERNEL_LOAD_PHYS_ADDR,
-        );
+        crate::security::security_init(entropy);
     }
     debug_e9_byte(b'7');
 

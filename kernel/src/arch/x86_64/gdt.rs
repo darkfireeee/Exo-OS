@@ -215,6 +215,12 @@ impl Gdt {
 // ── Static Per-CPU GDTs ──────────────────────────────────────────────────────
 
 static mut CPU_GDTS: [Gdt; MAX_CPUS] = [Gdt::new(); MAX_CPUS];
+/// Start and size of the table of a processor.
+pub fn gdt_range(cpu_id: usize) -> (u64, usize) {
+    // SAFETY: an address only.
+    (unsafe { &raw const CPU_GDTS[cpu_id] } as u64, core::mem::size_of::<Gdt>())
+}
+
 static GDT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 // ── Public API ───────────────────────────────────────────────────────────────

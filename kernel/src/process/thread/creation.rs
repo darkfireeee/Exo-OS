@@ -211,9 +211,6 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
             params.parent_rflags,
             &params.regs,
         );
-        thread
-            .tcb_mut()
-            .set_kpti_user_cr3(params.parent.sched_tcb.kpti_user_cr3());
         thread.addresses = ThreadAddress {
             stack_base: params.child_rsp.saturating_sub(8 * 1024 * 1024),
             stack_size: 8 * 1024 * 1024,
@@ -278,14 +275,6 @@ pub fn create_thread(params: &ThreadCreateParams) -> Result<ThreadHandle, Thread
 
     // 2. Create ProcessThread.
     let cr3 = pcb.cr3.load(Ordering::Relaxed);
-    let leader_kpti = {
-        let alive = pcb.find_alive_thread();
-        if alive.is_null() {
-            0
-        } else {
-            unsafe { (*alive).sched_tcb.kpti_user_cr3() }
-        }
-    };
     let thread = ProcessThread::new(tid, pcb.pid, cr3, params.attr.policy, params.attr.priority)
         .ok_or_else(|| {
             TID_ALLOCATOR.free(tid_raw);
@@ -325,7 +314,6 @@ pub fn create_thread(params: &ThreadCreateParams) -> Result<ThreadHandle, Thread
         *frame.add(10) = initial_rsp; // RSP userspace
         *frame.add(11) = GDT_USER_DS as u64; // SS
         (*thread_ptr).sched_tcb.kstack_ptr = kernel_rsp;
-        (*thread_ptr).tcb_mut().set_kpti_user_cr3(leader_kpti);
 
         // Userspace addresses.
         (*thread_ptr).addresses = ThreadAddress {

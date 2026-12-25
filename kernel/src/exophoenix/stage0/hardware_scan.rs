@@ -243,37 +243,13 @@ pub fn driver_blob_id(bdf_key: u32) -> Option<BlobId> {
 }
 
 pub fn parse_facs_from_fadt(fadt_phys: u64) -> u64 {
-    if fadt_phys < 0x1000 || fadt_phys >= 0x4000_0000 {
+    let Some(length) = acpi_table_len(fadt_phys) else {
         return 0;
-    }
-
-    // SdtHeader.length at offset +4.
-    // SAFETY: ACPI zone identity-mapped and roughly validated above.
-    let fadt_len =
-        unsafe { core::ptr::read_unaligned((fadt_phys as usize + 4) as *const u32) } as usize;
-
-    if fadt_len < 40 {
-        return 0;
-    }
-
-    // ACPI 1.0 FACS 32-bit (firmware_ctrl) at offset 36.
-    // SAFETY: fadt_len verified >= 40.
-    let facs32 =
-        unsafe { core::ptr::read_unaligned((fadt_phys as usize + 36) as *const u32) } as u64;
-
-    // ACPI 2.0+ X_FIRMWARE_CTRL at offset 132 (if table is large enough).
-    let facs64 = if fadt_len >= 140 {
-        // SAFETY: fadt_len verified >= 140.
-        unsafe { core::ptr::read_unaligned((fadt_phys as usize + 132) as *const u64) }
-    } else {
-        0
     };
-
-    if facs64 != 0 {
-        facs64
-    } else {
-        facs32
-    }
+    // ACPI 1.0 FACS 32-bit (firmware_ctrl) at offset 36, ACPI 2.0+ X_FIRMWARE_CTRL at offset 132.
+    let facs32 = || parser::acpi_read_unaligned::<u32>(fadt_phys + 36).filter(|_| length >= 40).map(u64::from);
+    let facs64 = parser::acpi_read_unaligned::<u64>(fadt_phys + 132).filter(|&facs| length >= 140 && facs != 0);
+    facs64.or_else(facs32).unwrap_or(0)
 }
 
 /// Step 5: parse ACPI MADT/FADT/FACS.
@@ -308,17 +284,8 @@ pub fn parse_stage0_acpi() -> Stage0AcpiSnapshot {
 }
 
 pub fn acpi_table_len(table_phys: u64) -> Option<usize> {
-    if table_phys < 0x1000 || table_phys >= 0x4000_0000 {
-        return None;
-    }
-    // SAFETY: ACPI identity-map bootstrap; reading SDT length header @ +4.
-    let len =
-        unsafe { core::ptr::read_unaligned((table_phys as usize + 4) as *const u32) } as usize;
-    if len < 36 || len > ACPI_MAX_TABLE_LEN {
-        None
-    } else {
-        Some(len)
-    }
+    let length = parser::acpi_read_unaligned::<u32>(table_phys.checked_add(4)?)? as usize;
+    ((36..=ACPI_MAX_TABLE_LEN).contains(&length) && parser::acpi_phys_accessible(table_phys, length)).then_some(length)
 }
 
 pub fn store_madt_hash(hash: [u8; 32]) {
@@ -338,12 +305,17 @@ pub fn load_madt_hash() -> [u8; 32] {
     out
 }
 
-/// Step 10: calculates and stores MADT hash (BLAKE3, 32 bytes).
+/// The hash of the MADT as it is now (BLAKE3, 32 bytes).
+pub fn hash_madt(madt_phys: u64) -> Option<[u8; 32]> {
+    let length = acpi_table_len(madt_phys)?;
+    let table = parser::acpi_phys_ptr::<u8>(madt_phys)?;
+    // SAFETY: `acpi_table_len` has checked that all of the table can be read.
+    Some(blake3_hash(unsafe { core::slice::from_raw_parts(table, length) }))
+}
+
+/// Step 10: calculates and stores MADT hash.
 pub fn hash_and_store_madt(madt_phys: u64) -> Option<[u8; 32]> {
-    let len = acpi_table_len(madt_phys)?;
-    // SAFETY: ACPI table identity-mapped; length bounded and validated above.
-    let bytes = unsafe { core::slice::from_raw_parts(madt_phys as *const u8, len) };
-    let hash = blake3_hash(bytes);
+    let hash = hash_madt(madt_phys)?;
     store_madt_hash(hash);
     Some(hash)
 }

@@ -30,33 +30,6 @@ use crate::process::signal::mask::reset_signals_on_exec;
 use core::sync::atomic::Ordering;
 use spin::Once;
 
-#[cfg(target_os = "none")]
-fn build_exec_kpti_shadow(kstack_top: u64, cr3: u64) -> Result<u64, ExecError> {
-    if !crate::arch::x86_64::spectre::kpti::kpti_enabled() {
-        return Ok(0);
-    }
-
-    let cpu_id = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
-    let trampoline_phys =
-        crate::memory::core::PhysAddr::new(crate::arch::x86_64::smp::init::TRAMPOLINE_PHYS);
-    let user_cr3 = unsafe {
-        crate::memory::virt::page_table::kpti_split::build_user_shadow_pml4(
-            crate::memory::core::PhysAddr::new(cr3),
-            cpu_id,
-            trampoline_phys,
-            kstack_top,
-        )
-    }
-    .map_err(|_| ExecError::OutOfMemory)?;
-
-    Ok(user_cr3.as_u64())
-}
-
-#[cfg(not(target_os = "none"))]
-fn build_exec_kpti_shadow(_kstack_top: u64, _cr3: u64) -> Result<u64, ExecError> {
-    Ok(0)
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Trait ElfLoader — RULE PROC-01: fs/ layer abstraction
 // ─────────────────────────────────────────────────────────────────────────────
@@ -395,22 +368,6 @@ pub fn do_execve(
             .sync_kernel_half_into(crate::memory::core::PhysAddr::new(elf_result.cr3));
     }
 
-    let exec_kpti_user_cr3 =
-        match build_exec_kpti_shadow(thread.sched_tcb.kstack_top(), elf_result.cr3) {
-            Ok(cr3) => cr3,
-            Err(err) => {
-                thread
-                    .sched_tcb
-                    .signal_mask
-                    .store(saved_signal_mask, Ordering::Release);
-                if elf_result.addr_space_ptr != 0 && elf_result.addr_space_ptr != old_as_ptr {
-                    crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER
-                        .free_addr_space(elf_result.addr_space_ptr);
-                }
-                return Err(err);
-            }
-        };
-
     // PROC-VMA (V-17): mark SignalTcb VMA as DONTEXPAND (and not DONTCOPY to
     // preserve the SignalTcb page in CoW during a subsequent fork()).
     // Prevents an attacker from using mremap to expand the SignalTcb VMA.
@@ -460,24 +417,6 @@ pub fn do_execve(
 
     // Update address space in scheduler TCB.
     thread.sched_tcb.cr3_phys = elf_result.cr3;
-    // FIX #25 (Audit 6.1) — Free old KPTI shadow PML4 before
-    // overwriting it. Without this cleanup, each `fork()`+`execve()` orphans
-    // a 4 KiB physical page.
-    {
-        let old_kpti_cr3 = thread.sched_tcb.kpti_user_cr3();
-        if old_kpti_cr3 != 0 && old_kpti_cr3 != exec_kpti_user_cr3 {
-            // SAFETY: old shadow PML4 was allocated via
-            // `build_user_shadow_pml4` (itself `buddy::alloc_page(ZEROED)`).
-            // It is no longer referenced anywhere after this point.
-            let _ = crate::memory::physical::allocator::buddy::free_pages(
-                crate::memory::core::Frame::containing(crate::memory::core::PhysAddr::new(
-                    old_kpti_cr3,
-                )),
-                0,
-            );
-        }
-    }
-    thread.sched_tcb.set_kpti_user_cr3(exec_kpti_user_cr3);
     thread.sched_tcb.fs_base = elf_result.tls_base;
     thread.sched_tcb.user_gs_base = 0;
 
@@ -519,7 +458,7 @@ pub fn do_execve(
         crate::arch::x86_64::smp::percpu::set_kernel_rsp(kstack_top);
         crate::arch::x86_64::tss::update_rsp0(cpu_id, kstack_top);
         if crate::arch::x86_64::spectre::kpti::kpti_enabled() {
-            crate::arch::x86_64::spectre::kpti::set_current_cr3(elf_result.cr3, exec_kpti_user_cr3);
+            crate::arch::x86_64::spectre::kpti::set_current_cr3(elf_result.cr3, thread.sched_tcb.kpti_user_cr3());
         }
         crate::arch::x86_64::write_cr3(elf_result.cr3);
     }

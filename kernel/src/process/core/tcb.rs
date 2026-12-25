@@ -350,6 +350,27 @@ impl KernelStack {
     }
 }
 
+/// The table that a new thread has while its program runs (KPTI), 0 if programs do not need one. None without
+/// memory: better now than in the middle of a switch to this thread.
+fn new_user_shadow(stack_top: u64) -> Option<u64> {
+    if !crate::arch::x86_64::spectre::kpti_enabled() {
+        return Some(0);
+    }
+    // SAFETY: KPTI is on, so the entry area is ready. The stack belongs to the thread, like this table.
+    unsafe { crate::memory::virt::page_table::kpti_split::new_user_shadow(stack_top) }.ok()
+}
+
+fn free_user_shadow(shadow: u64) {
+    // SAFETY: the table of a thread that is over, or that has never run.
+    unsafe { crate::memory::virt::page_table::kpti_split::free_user_shadow(shadow) };
+}
+
+impl Drop for ProcessThread {
+    fn drop(&mut self) {
+        free_user_shadow(self.sched_tcb.kpti_user_cr3());
+    }
+}
+
 impl Drop for KernelStack {
     fn drop(&mut self) {
         match self.backing {
@@ -491,7 +512,13 @@ impl ProcessThread {
         }
         tcb_trace(b"thread_new: cet\n");
 
-        let thread = try_process_thread_box(sched_tcb, kstack, pid, tid)?;
+        let shadow = new_user_shadow(stack_top)?;
+        sched_tcb.set_kpti_user_cr3(shadow);
+        // From here on, the thread owns this table.
+        let Some(thread) = try_process_thread_box(sched_tcb, kstack, pid, tid) else {
+            free_user_shadow(shadow);
+            return None;
+        };
         sync_thread_kernel_half(cr3);
         tcb_trace(b"thread_new: final sync\n");
 

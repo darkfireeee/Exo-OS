@@ -95,11 +95,8 @@ impl ElfLoader for ExoFsElfLoader {
 
         let alloc = ElfWalkAllocator;
         let mut builder = PageTableBuilder::new(&alloc).map_err(|_| ElfLoadError::OutOfMemory)?;
-        unsafe {
-            builder
-                .copy_kernel_entries()
-                .map_err(|_| ElfLoadError::OutOfMemory)?;
-        }
+        // SAFETY: the active table is complete, and this one is new.
+        unsafe { builder.copy_kernel_entries() };
         let pml4_phys = builder.pml4_phys();
         let child_as = Box::new(UserAddressSpace::new(pml4_phys, 0));
 
@@ -313,10 +310,6 @@ impl ElfLoader for ExoFsElfLoader {
             envp,
             &auxv_cfg,
         )?;
-
-        builder
-            .remap_low_kernel_identity()
-            .map_err(|_| ElfLoadError::OutOfMemory)?;
 
         let child_cr3 = pml4_phys.as_u64();
         let addr_space_ptr = Box::into_raw(child_as) as usize;

@@ -45,9 +45,6 @@ pub const PAGE_SIZE: usize = 4096;
 /// First canonical address of the kernel high-half.
 pub use crate::arch::constants::KERNEL_BASE;
 
-/// Link address of the kernel image.
-pub const KERNEL_IMAGE_BASE: u64 = 0xFFFF_FFFF_8000_0000;
-
 /// Upper limit of addressable physical memory (48 bits PA)
 pub const MAX_PHYS_ADDR: u64 = (1u64 << 48) - 1;
 

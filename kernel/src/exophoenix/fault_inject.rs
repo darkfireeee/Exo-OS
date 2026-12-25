@@ -1504,10 +1504,11 @@ fn run_nic_vtd_adversarial_suite() -> NicVtdAdversarialReport {
     let ring_virt = phys_to_virt(ring_phys).as_u64();
 
     // ── Vector 1: Unmapped Kernel A (`0x0010_0000`) ──────────────────────────────
+    let kernel_a = phys_to_virt(PhysAddr::new(TARGET_KERNEL_A_PHYS)).as_u64();
     let mut kernel_a_pre = [0u8; 64];
     for (i, slot) in kernel_a_pre.iter_mut().enumerate() {
-        // SAFETY: Kernel A physical load base `0x0010_0000` is identity-mapped in Ring 0.
-        *slot = unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) };
+        // SAFETY: the start of the kernel image, seen through the physmap.
+        *slot = unsafe { core::ptr::read_volatile((kernel_a + i as u64) as *const u8) };
     }
     INTEL_VTD.clear_all_hardware_faults();
     if hw.kick_tx_read(ring_virt, ring_iova.as_u64(), TARGET_KERNEL_A_PHYS) {
@@ -1521,8 +1522,8 @@ fn run_nic_vtd_adversarial_suite() -> NicVtdAdversarialReport {
         hw.quiesce();
         let mut intact = true;
         for (i, &orig) in kernel_a_pre.iter().enumerate() {
-            // SAFETY: Kernel A physical load base `0x0010_0000` is identity-mapped in Ring 0.
-            if unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) }
+            // SAFETY: as above.
+            if unsafe { core::ptr::read_volatile((kernel_a + i as u64) as *const u8) }
                 != orig
             {
                 intact = false;

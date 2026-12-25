@@ -314,16 +314,11 @@ impl PageTable {
         if virt >= PHYS_MAP_BASE.as_u64() {
             PhysAddr::new(virt - PHYS_MAP_BASE.as_u64())
         } else {
-            // Fallback for tables in the kernel .bss segment.
-            PhysAddr::new(
-                virt - crate::memory::core::layout::KERNEL_START.as_u64() + KERNEL_PHYS_BASE,
-            )
+            // A table in the image of the kernel.
+            crate::memory::core::kernel_virt_to_phys(VirtAddr::new(virt))
         }
     }
 }
-
-/// Physical base of the kernel (assumed 1 MiB for standard x86_64).
-const KERNEL_PHYS_BASE: u64 = 0x0010_0000;
 
 impl Index<usize> for PageTable {
     type Output = PageTableEntry;

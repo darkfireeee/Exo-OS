@@ -9,8 +9,7 @@
 //!    the bootloader can no longer call UEFI services."
 //!
 //! RULE BOOT-07:
-//!   "KASLR: the kernel is loaded at a randomized address.
-//!    exo-boot computes kaslr_base, applies relocations, then jumps."
+//!   "KASLR: the kernel draws its own address, with the entropy that exo-boot gives it."
 //!
 //! The kernel receives `BootInfo` via its first argument (RDI register in SysV ABI).
 //! The structure must reside in accessible physical memory (identity-mapped).
@@ -131,10 +130,10 @@ pub struct BootInfo {
     // ── Entropy ─────────────────────────────────────────────────────────
     /// 64 bytes of hardware entropy (EFI_RNG + RDRAND/RDSEED + TSC mixed).
     /// Used by the kernel for its internal PRNG.
-    /// RULE BOOT-07: Collected BEFORE kaslr (uncontaminated).
+    /// RULE BOOT-07: the kernel draws its place with it.
     pub entropy:             [u8; 64],
     // ── Kernel load info ─────────────────────────────────────────────────
-    /// Physical base address where the kernel is loaded (after KASLR).
+    /// Physical base address where the kernel is loaded.
     pub kernel_physical_base: u64,
     /// Offset of the entry point from `kernel_physical_base`.
     pub kernel_entry_offset:  u64,
@@ -143,7 +142,7 @@ pub struct BootInfo {
     /// Size of the ELF image in bytes.
     pub kernel_elf_size:      u64,
     // ── Boot configuration ───────────────────────────────────────────────
-    /// Boot flags (bit 0: KASLR active, bit 1: Secure Boot active).
+    /// Boot flags: see `boot_flags`.
     pub boot_flags:           u64,
     /// TSC timestamp at collection time (useful for profiling).
     pub boot_tsc:             u64,
@@ -173,8 +172,7 @@ pub struct BootInfo {
 
 /// BootInfo.boot_flags flags
 pub mod boot_flags {
-    /// KASLR active (kernel loaded at a randomized address).
-    pub const KASLR_ENABLED:       u64 = 1 << 0;
+    // Bit 0 is not used any more.
     /// UEFI Secure Boot is enforcing: the firmware checked the bootloader itself.
     pub const SECURE_BOOT_ACTIVE:  u64 = 1 << 1;
     /// UEFI path (vs BIOS).

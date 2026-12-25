@@ -14,5 +14,4 @@ pub use x86_64::{
 };
 
 pub use builder::PageTableBuilder;
-pub use kpti_split::{should_enable_kpti, KptiState, KptiTable, KPTI};
 pub use walker::{FrameAllocatorForWalk, PageTableWalker, WalkResult};

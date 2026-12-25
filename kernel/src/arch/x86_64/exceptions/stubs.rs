@@ -13,6 +13,7 @@ macro_rules! define_exception_handler_errcode {
     };
     ($name:ident, $rust_handler:ident, $enter:ident) => {
         core::arch::global_asm!(
+            ".section .text.entry, \"ax\"",
             concat!(".global ", stringify!($name)),
             concat!(".type ", stringify!($name), ", @function"),
             concat!(stringify!($name), ":"),
@@ -98,6 +99,7 @@ macro_rules! define_exception_handler_errcode {
             "swapgs",
             "2:",
             "iretq",
+            ".section .text",
         );
     };
 }
@@ -114,6 +116,7 @@ macro_rules! define_exception_handler_no_errcode {
     };
     ($name:ident, $rust_handler:ident, $enter:ident) => {
         core::arch::global_asm!(
+            ".section .text.entry, \"ax\"",
             concat!(".global ", stringify!($name)),
             concat!(".type ", stringify!($name), ", @function"),
             concat!(stringify!($name), ":"),
@@ -188,6 +191,7 @@ macro_rules! define_exception_handler_no_errcode {
             "swapgs",
             "2:",
             "iretq",
+            ".section .text",
         );
     };
 }
@@ -206,6 +210,7 @@ define_exception_handler_no_errcode!(exc_debug_handler, do_debug);
 // change of CR3. The saved CS then says "kernel" while GS and CR3 are still those of the program: this
 // entry looks at the registers themselves, and puts back what it has found.
 core::arch::global_asm!(
+    ".section .text.entry, \"ax\"",
     ".global exc_nmi_handler",
     ".type exc_nmi_handler, @function",
     "exc_nmi_handler:",
@@ -269,6 +274,7 @@ core::arch::global_asm!(
     "pop  rax",
     "add  rsp, 8",
     "iretq",
+    ".section .text",
     gs_base = const crate::arch::x86_64::cpu::msr::MSR_GS_BASE,
 );
 define_exception_handler_no_errcode!(exc_breakpoint_handler, do_breakpoint);

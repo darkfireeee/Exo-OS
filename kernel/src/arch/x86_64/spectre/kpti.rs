@@ -6,7 +6,7 @@
 //!
 //! ## Implementation
 //! CR3 switching is performed in `switch_asm.s` (between register PUSH/POP).
-//! This module exclusively handles detection, global state, and switch helpers.
+//! This module holds the global state, and which tables each processor has now.
 
 use crate::arch::x86_64::smp::percpu;
 use crate::arch::x86_64::smp::percpu::MAX_CPUS;
@@ -24,10 +24,7 @@ pub fn kpti_enabled() -> bool {
 // ── PCID Bits ─────────────────────────────────────────────────────────────────
 
 const CR3_PCID_MASK: u64 = 0xFFF;
-const CR3_NO_FLUSH_BIT: u64 = 1u64 << 63;
 
-pub const PCID_KERNEL: u64 = 0;
-pub const PCID_USER: u64 = 1;
 
 // ── Per-CPU CR3 — FIX-KPTI-01: replaces the two global AtomicU64s ────────────
 //
@@ -76,31 +73,12 @@ pub fn set_current_cr3(cr3_kernel: u64, cr3_user: u64) {
     slot.user.store(cr3_user, Ordering::Release);
     percpu::set_kpti_cr3_slots(cr3_kernel & !CR3_PCID_MASK, cr3_user & !CR3_PCID_MASK);
 
-    // FIX-KPTI-SHADOW-SYNC: the KPTI user shadow is SHARED per CPU; its user
-    // half must reflect the current process at each switch, otherwise a page
-    // demand-paged for process A disappears as soon as B executes then returns
-    // control to A → #PF loop (bootstrap init after fork).
-    //
-    // Target = the ACTUAL per-CPU shadow used by entry trampoline
-    // (kpti_split::user_cr3_for_cpu); TCB's `cr3_user` can be 0 (PID 1).
-    const PML4_PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let k = cr3_kernel & PML4_PHYS_MASK;
-    let cpu_id = percpu::current_cpu_id() as usize;
-    let shadow = crate::memory::virt::page_table::kpti_split::user_cr3_for_cpu(cpu_id).unwrap_or(0)
-        & PML4_PHYS_MASK;
-    let candidates = [cr3_user & PML4_PHYS_MASK, shadow];
-    let mut synced: u64 = 0;
-    for u in candidates {
-        if k != 0 && u != 0 && k != u && u != synced {
-            synced = u;
-            // SAFETY: k/u reference valid PML4s (process / per-CPU shadow).
-            unsafe {
-                crate::memory::virt::page_table::kpti_split::sync_user_region_to_shadow(
-                    crate::memory::core::PhysAddr::new(k),
-                    crate::memory::core::PhysAddr::new(u),
-                );
-            }
-        }
+    // SAFETY: the table of the process and the one of this thread, or 0 for a thread of the kernel.
+    unsafe {
+        crate::memory::virt::page_table::kpti_split::sync_user_region_to_shadow(
+            crate::memory::core::PhysAddr::new(cr3_kernel & !CR3_PCID_MASK),
+            crate::memory::core::PhysAddr::new(cr3_user & !CR3_PCID_MASK),
+        );
     }
 }
 
@@ -112,56 +90,6 @@ pub fn set_current_cr3(cr3_kernel: u64, cr3_user: u64) {
 #[inline]
 pub fn current_user_cr3() -> u64 {
     current_cpu_slot().user.load(Ordering::Acquire) & !CR3_PCID_MASK
-}
-
-// ── Kernel → User CR3 Switch ─────────────────────────────────────────────────
-
-/// Switches to user page tables (to execute before IRETQ to Ring 3)
-///
-/// # Safety
-/// Executable strictly from Ring 0 right before returning to userspace.
-#[inline]
-pub unsafe fn kpti_switch_to_user() {
-    if !KPTI_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    let slot = current_cpu_slot();
-    let cr3_user = slot.user.load(Ordering::Acquire);
-    if cr3_user == 0 {
-        log::warn!("KPTI actif mais aucun CR3 user n'est publie pour ce CPU");
-        return;
-    }
-    let features = super::super::cpu::features::cpu_features();
-    let cr3 = if features.has_pcid() {
-        cr3_user | PCID_USER | CR3_NO_FLUSH_BIT
-    } else {
-        cr3_user & !CR3_PCID_MASK
-    };
-    core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, nomem));
-}
-
-/// Switches to kernel page tables (on return to Ring 0)
-///
-/// # Safety
-/// Executable strictly from Ring 0 upon entering kernel.
-#[inline]
-pub unsafe fn kpti_switch_to_kernel() {
-    if !KPTI_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    let slot = current_cpu_slot();
-    let cr3_kernel = slot.kernel.load(Ordering::Acquire);
-    if cr3_kernel == 0 {
-        log::warn!("KPTI actif mais aucun CR3 kernel n'est publie pour ce CPU");
-        return;
-    }
-    let features = super::super::cpu::features::cpu_features();
-    let cr3 = if features.has_pcid() {
-        cr3_kernel | PCID_KERNEL | CR3_NO_FLUSH_BIT
-    } else {
-        cr3_kernel & !CR3_PCID_MASK
-    };
-    core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, nomem));
 }
 
 // ── Initialization ────────────────────────────────────────────────────────────
@@ -198,40 +126,20 @@ pub fn init_kpti() {
         }
     }
 
-    let cpu_id = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
-    let kernel_pml4_phys = crate::memory::virt::page_table::read_cr3();
-    let trampoline_phys =
-        crate::memory::core::PhysAddr::new(crate::arch::x86_64::smp::init::TRAMPOLINE_PHYS);
+    KPTI_ENABLED.store(true, Ordering::Release);
+    share_entry_area();
+}
 
-    let user_shadow = unsafe {
-        crate::memory::virt::page_table::kpti_split::build_user_shadow_pml4(
-            kernel_pml4_phys,
-            cpu_id,
-            trampoline_phys,
-            crate::arch::x86_64::smp::percpu::read_kernel_rsp(),
-        )
-    };
-
-    match user_shadow {
-        Ok(user_pml4_phys) => {
-            unsafe {
-                crate::memory::virt::page_table::kpti_split::KPTI.register_cpu(
-                    cpu_id,
-                    kernel_pml4_phys,
-                    user_pml4_phys,
-                    trampoline_phys,
-                );
-            }
-            crate::memory::virt::page_table::kpti_split::KPTI.enable();
-            KPTI_ENABLED.store(true, Ordering::Release);
-            // FIX-KPTI-01: initialize per-CPU slot upon activation.
-            set_current_cr3(kernel_pml4_phys.as_u64(), user_pml4_phys.as_u64());
-        }
-        Err(_) => {
-            log::warn!(
-                "KPTI: impossible d'allouer la user_pml4 shadow sur CPU {}",
-                cpu_id
-            );
-        }
+/// Tells the tables of the programs what this processor needs to enter the kernel. Without KPTI, programs have
+/// all of the kernel in their tables, without the right to use it.
+pub fn share_entry_area() {
+    if !kpti_enabled() {
+        return;
+    }
+    let cpu_id = percpu::current_cpu_id() as usize;
+    // SAFETY: ring 0, on the processor itself; processors start one after the other.
+    if unsafe { crate::memory::virt::page_table::kpti_split::share_entry_area(cpu_id) }.is_err() {
+        crate::arch::x86_64::terminal::debug_write(b"KPTI: the entry area of this processor cannot be made\n");
+        crate::arch::x86_64::halt_cpu();
     }
 }

@@ -545,11 +545,6 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
             ctx.parent_rflags,
             &regs,
         );
-        if shares_address_space {
-            (*child_thread_ptr)
-                .tcb_mut()
-                .set_kpti_user_cr3(parent.sched_tcb.kpti_user_cr3());
-        }
     }
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_child_frame", parent, parent_pcb);

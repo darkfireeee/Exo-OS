@@ -87,10 +87,12 @@ fn exoargos_context_switch_snapshot(tcb: &crate::scheduler::core::task::ThreadCo
 /// 3. **zero_trust** — MLS policy tables, initial trust context.
 /// 4. **crypto** — CSPRNG via RDRAND + ChaCha20 (required by stack_protector).
 /// 5. **isolation** — Domains, sandbox, namespaces, pledge.
-/// 6. **exploit_mitigations** — Frozen KASLR (bootloader entropy), global canary.
+/// 6. **exploit_mitigations** — global canary, SafeStack.
 /// 7. **audit** — Ring-buffer logger, installs default rules.
 /// 8. **access_control** — ObjectKind mapping registration (v6, step 18).
-pub fn security_init(kaslr_entropy: u64, phys_base: u64) {
+///
+/// `entropy` only counts on a machine without any random generator.
+pub fn security_init(entropy: u64) {
     #[inline(always)]
     fn probe(byte: u8) {
         crate::arch::x86_64::debug_e9_byte(byte);
@@ -122,7 +124,7 @@ pub fn security_init(kaslr_entropy: u64, phys_base: u64) {
     // Isolation domains/namespaces/sandbox/pledge initialize via their statics.
     probe(b'p');
 
-    mitigations_init(kaslr_entropy, phys_base);
+    mitigations_init();
     probe(b'q');
 
     audit_init();
@@ -139,11 +141,11 @@ pub fn security_init(kaslr_entropy: u64, phys_base: u64) {
         if rng_fill(&mut secret).is_err() {
             let mut fallback_material = [0u8; 32];
             let tsc = crate::arch::x86_64::cpu::tsc::read_tsc();
-            fallback_material[0..8].copy_from_slice(&kaslr_entropy.to_le_bytes());
-            fallback_material[8..16].copy_from_slice(&phys_base.to_le_bytes());
+            fallback_material[0..8].copy_from_slice(&entropy.to_le_bytes());
+            fallback_material[8..16].copy_from_slice(&crate::memory::core::layout::kernel_slide().to_le_bytes());
             fallback_material[16..24].copy_from_slice(&tsc.to_le_bytes());
             fallback_material[24..32].copy_from_slice(
-                &(kaslr_entropy.rotate_left(17) ^ phys_base.rotate_left(9) ^ tsc).to_le_bytes(),
+                &(entropy.rotate_left(17) ^ tsc).to_le_bytes(),
             );
             secret = blake3_hash(&fallback_material);
         }

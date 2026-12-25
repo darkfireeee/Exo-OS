@@ -142,44 +142,18 @@ fn efi_main(
 
     // Step 7: choose the load address and check the image. Nothing may fail after step 10.
     let kernel_phys_dest = {
-        use ::uefi::table::boot::{AllocateType, MemoryType};
         let elf = kernel_loader::elf::ElfKernel::parse(kernel_data.as_bytes())
             .expect("Kernel ELF64 invalide");
-        if elf.is_pie {
-            let load_pages = ((elf.load_size() + 0xFFF) / 0x1000 + 1) as usize;
-            let kaslr_alloc = if cfg.kaslr_enabled {
-                let (kaslr_phys, _) = kernel_loader::compute_kaslr_base(&entropy);
-                boot_services
-                    .allocate_pages(
-                        AllocateType::Address(kaslr_phys),
-                        MemoryType::LOADER_DATA,
-                        load_pages,
-                    )
-                    .ok()
-            } else {
-                None
-            };
-            kaslr_alloc.unwrap_or_else(|| {
-                boot_services
-                    .allocate_pages(
-                        AllocateType::MaxAddress(memory::IDENTITY_MAP_END),
-                        MemoryType::LOADER_DATA,
-                        load_pages,
-                    )
-                    .expect("Impossible d'allouer la mémoire kernel")
-            })
-        } else {
-            // Linked at a fixed physical address: it runs there or not at all.
-            let base = elf.preferred_load_address();
-            let end = base + elf.load_size();
-            uefi::services::claim_fixed_range(boot_services, base, end)
-                .unwrap_or_else(|e| panic!("Adresse du noyau indisponible : {e}"));
-            assert!(
-                !(base..end).contains(&stack_pointer()),
-                "La pile du firmware occupe l'adresse du noyau"
-            );
-            base
-        }
+        // It starts at its link address or not at all, then gives itself its place.
+        let base = elf.preferred_load_address();
+        let end = base + elf.load_size();
+        uefi::services::claim_fixed_range(boot_services, base, end)
+            .unwrap_or_else(|e| panic!("Adresse du noyau indisponible : {e}"));
+        assert!(
+            !(base..end).contains(&stack_pointer()),
+            "La pile du firmware occupe l'adresse du noyau"
+        );
+        base
     };
     assert!(
         stack_pointer() < memory::IDENTITY_MAP_END && (efi_main as *const () as u64) < memory::IDENTITY_MAP_END,
@@ -189,8 +163,6 @@ fn efi_main(
     let params = kernel_loader::KernelLoadParams {
         elf_data:      kernel_data.as_bytes(),
         elf_phys_addr: kernel_data.phys_addr(),
-        entropy,
-        kaslr_enabled: cfg.kaslr_enabled,
         secure_boot:   uefi_sb_enforcing,
     };
     let prepared = kernel_loader::prepare_kernel(&params, kernel_phys_dest)
@@ -229,7 +201,6 @@ fn efi_main(
     boot_info_ref.boot_flags = {
         use kernel_loader::handoff::boot_flags::*;
         let mut flags = UEFI_BOOT;
-        if cfg.kaslr_enabled                       { flags |= KASLR_ENABLED; }
         if uefi_sb_enforcing                       { flags |= SECURE_BOOT_ACTIVE; }
         if boot_warning.is_none()                  { flags |= KERNEL_VERIFIED; }
         if boot_info_ref.framebuffer.is_present()  { flags |= FRAMEBUFFER_PRESENT; }
@@ -352,8 +323,6 @@ pub unsafe extern "C" fn exoboot_main_bios(
     let bios_params = kernel_loader::KernelLoadParams {
         elf_data:      kernel_data,
         elf_phys_addr: STAGE2_DISK_SHADOW_BASE,
-        entropy,
-        kaslr_enabled: cfg.kaslr_enabled,
         secure_boot:   cfg.secure_boot_required,
     };
 

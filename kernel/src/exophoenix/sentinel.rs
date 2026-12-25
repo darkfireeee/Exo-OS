@@ -13,7 +13,7 @@ use crate::arch::x86_64::apic::{local_apic, x2apic};
 use crate::arch::x86_64::cpu::msr;
 use crate::arch::x86_64::time::ktime_get_ns;
 use crate::exophoenix::{handoff, ssr, stage0, PhoenixState, PHOENIX_STATE};
-use crate::memory::core::{KERNEL_IMAGE_MAX_SIZE, KERNEL_LOAD_PHYS_ADDR, PAGE_SIZE, PHYS_MAP_BASE};
+use crate::memory::core::{kernel_virt_to_phys, phys_to_virt, PhysAddr, VirtAddr, KERNEL_IMAGE_MAX_SIZE, KERNEL_LOAD_PHYS_ADDR, PAGE_SIZE, PHYS_MAP_BASE};
 use crate::memory::virt::page_table::{phys_to_table_ref, read_cr3};
 
 const T_DETECTION_US: u64 = 10_000;
@@ -29,14 +29,7 @@ const SCORE_PMC_ANOMALY: u32 = 10;
 const THREAT_THRESHOLD: u32 = 100;
 
 const B_REGION_PHYS_BASE: u64 = KERNEL_LOAD_PHYS_ADDR;
-// FIX #25 (Audit 6.2) — `KERNEL_IMAGE_MAX_SIZE` (2 GiB) is an upper bound of
-// link budget, NOT the actual loaded image size. The legacy code
-// returned `true` for any physical address between 1 MiB and ~2049 MiB, meaning
-// almost the entire RAM allocated by buddy allocator. We now compute the
-// actual size via the linker symbol `__kernel_end` (lazy-init in
-// `b_region_phys_end()`). We maintain a conservative ceiling on
-// `KERNEL_IMAGE_MAX_SIZE` only if `__kernel_end` is missing or invalid
-// (defensive fallback).
+// The size of the image really loaded, not its limit: what follows it is memory of programs.
 static B_REGION_PHYS_END: AtomicU64 = AtomicU64::new(0);
 
 const SSR_CMD_PHYS_START: u64 = ssr::SSR_BASE + ssr::SSR_CMD_B2A as u64;
@@ -59,31 +52,13 @@ static PMC_BASELINE: [AtomicU64; 4] = [
 ];
 static PMC_BASELINE_SET: AtomicBool = AtomicBool::new(false);
 
-/// FIX #25 (Audit 6.2) — Computes ACTUAL size of loaded kernel image
-/// via linker symbol `__kernel_end`. Returns size in bytes, bounded
-/// by `KERNEL_IMAGE_MAX_SIZE` for safety (defensive fallback if the symbol
-/// is missing or inconsistent).
+/// Size of the kernel image in memory, up to the end of its `.bss`.
 fn real_kernel_image_size() -> usize {
-    // Linker symbol provided by kernel linker script.
     extern "C" {
         static __kernel_end: u8;
     }
-    // Purely address reading — no dereferencing.
-    let end_addr = (&raw const __kernel_end) as usize as u64;
-    let start_addr = KERNEL_LOAD_PHYS_ADDR;
-    if end_addr > start_addr {
-        let size = (end_addr - start_addr) as usize;
-        // Defensive ceiling to prevent regression if linker symbol
-        // resolves improperly (upper bound of link budget).
-        if size < KERNEL_IMAGE_MAX_SIZE {
-            size
-        } else {
-            KERNEL_IMAGE_MAX_SIZE
-        }
-    } else {
-        // Fallback: conservative upper bound.
-        KERNEL_IMAGE_MAX_SIZE
-    }
+    let end = kernel_virt_to_phys(VirtAddr::new(&raw const __kernel_end as u64));
+    (end.as_u64().saturating_sub(KERNEL_LOAD_PHYS_ADDR) as usize).min(KERNEL_IMAGE_MAX_SIZE)
 }
 
 /// Returns `B_REGION_PHYS_END`, lazily initializing it on the first
@@ -335,7 +310,7 @@ fn pmc_anomaly_score() -> u32 {
         return score_pmc_anomalies(0, argos_anomaly, &PMC_CONSECUTIVE_ANOMALIES);
     }
 
-    let base = ssr::SSR_BASE as usize + ssr::pmc_snapshot_offset(0);
+    let base = phys_to_virt(PhysAddr::new(ssr::SSR_BASE)).as_u64() as usize + ssr::pmc_snapshot_offset(0);
     let mut ctrs = [0u64; 4];
 
     // PMC snapshot layout: [evtsel0, ctr0, evtsel1, ctr1, ...]

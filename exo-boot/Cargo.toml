@@ -26,7 +26,6 @@ default      = ["uefi-boot"]
 # (scan() + BlockReader), since the UEFI path has an allocator (uefi-services) + Block I/O.
 uefi-boot    = ["exo-partition/alloc"]
 bios-boot    = []
-kaslr        = []        # Enable KASLR (kernel address randomization)
 # NOTE: there is NO LONGER a `secure-boot`/`dev-skip-sig` feature. The
 # Ed25519+SHA-512 (exo-verity) verification is ALWAYS compiled and executed — it
 # cannot be "turned off". Only the POLICY (reject vs warn on an unsigned kernel)

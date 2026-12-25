@@ -15,7 +15,7 @@
 //   CORR-11: FS/GS base saved via rdmsr/wrmsr in context_switch()
 //   V7-C-03: TSS.RSP0 updated after each switch (otherwise IRQ on wrong stack)
 //   NO-ALLOC ZONE: no recurring allocation in this hot path
-//                  (shadow KPTI built once per TCB if required)
+//                  (shadow KPTI made with the thread)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::preempt::MAX_CPUS;
@@ -32,8 +32,6 @@ use crate::arch::x86_64::{
     smp::percpu,
     tss,
 };
-use crate::memory::core::PhysAddr;
-use crate::memory::virt::page_table::kpti_split::{build_user_shadow_pml4, user_cr3_for_cpu};
 use crate::scheduler::fpu;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -436,39 +434,8 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
     let next_kstack_top = next.kstack_top();
 
     if crate::arch::x86_64::spectre::kpti::kpti_enabled() {
-        let mut user_cr3 = next.kpti_user_cr3();
-        if user_cr3 == 0 && next.pid.0 != 0 && next.cr3_phys != 0 {
-            let trampoline_phys = PhysAddr::new(crate::arch::x86_64::smp::init::TRAMPOLINE_PHYS);
-            // SAFETY: builds KPTI shadow PML4 for `next` from its kernel CR3
-            // (non-null, pid != 0 checked above), SMP physical trampoline, and
-            // valid kernel stack top. Ring 0, mappings controlled by table walker;
-            // failure -> halt CPU.
-            user_cr3 = unsafe {
-                match build_user_shadow_pml4(
-                    PhysAddr::new(next.cr3_phys),
-                    cpu_idx,
-                    trampoline_phys,
-                    next_kstack_top,
-                ) {
-                    Ok(cr3) => cr3.as_u64(),
-                    Err(_err) => {
-                        crate::arch::x86_64::terminal::debug_write(
-                            b"KPTI: echec construction user shadow\n",
-                        );
-                        crate::arch::x86_64::halt_cpu();
-                    }
-                }
-            };
-            next.set_kpti_user_cr3(user_cr3);
-        }
-        if user_cr3 == 0 {
-            user_cr3 = user_cr3_for_cpu(cpu_idx).unwrap_or(next.cr3_phys);
-        }
-        if user_cr3 == 0 {
-            crate::arch::x86_64::terminal::debug_write(b"KPTI: user CR3 absent\n");
-            crate::arch::x86_64::halt_cpu();
-        }
-        crate::arch::x86_64::spectre::kpti::set_current_cr3(next.cr3_phys, user_cr3);
+        // Made with the thread. A thread of the kernel has none: it has no program to go back to.
+        crate::arch::x86_64::spectre::kpti::set_current_cr3(next.cr3_phys, next.kpti_user_cr3());
     }
 
     if has_pks {

@@ -5,7 +5,7 @@
 
 use super::constants::{HUGE_PAGE_SHIFT, HUGE_PAGE_SIZE, PAGE_SHIFT, PAGE_SIZE};
 use super::layout::{
-    KERNEL_HEAP_SIZE, KERNEL_HEAP_START, KERNEL_PHYS_OFFSET, PHYS_MAP_BASE, PHYS_MAP_SIZE,
+    kernel_slide, KERNEL_HEAP_SIZE, KERNEL_HEAP_START, KERNEL_IMAGE_MAX_SIZE, PHYS_MAP_BASE, PHYS_MAP_SIZE,
 };
 use super::types::{Frame, Page, PhysAddr, VirtAddr};
 
@@ -47,26 +47,15 @@ pub fn virt_to_phys_physmap(virt: VirtAddr) -> PhysAddr {
     PhysAddr::new(virt.as_u64() - PHYS_MAP_BASE.as_u64())
 }
 
-/// Translates a kernel virtual address (.text/.data/.bss section) to physical.
-/// Only applicable for addresses in the direct kernel mapping.
-///
-/// # Panics
-/// In debug mode, panics if the address precedes KERNEL_PHYS_OFFSET.
+/// Physical address of something in the kernel image: code, constant or static.
 #[inline(always)]
 pub fn kernel_virt_to_phys(virt: VirtAddr) -> PhysAddr {
     debug_assert!(
-        virt.as_u64() >= KERNEL_PHYS_OFFSET.as_u64(),
-        "kernel_virt_to_phys: adresse 0x{:016x} avant KERNEL_PHYS_OFFSET",
+        virt.as_u64().wrapping_sub(kernel_slide()) < KERNEL_IMAGE_MAX_SIZE as u64 || cfg!(not(target_os = "none")),
+        "kernel_virt_to_phys: 0x{:016x} is not in the image",
         virt.as_u64()
     );
-    PhysAddr::new(virt.as_u64() - KERNEL_PHYS_OFFSET.as_u64())
-}
-
-/// Translates a kernel physical address to a .text/.data virtual address.
-#[inline(always)]
-pub fn kernel_phys_to_virt(phys: PhysAddr) -> VirtAddr {
-    // SAFETY: Arithmetic on the canonical address space.
-    unsafe { VirtAddr::new_unchecked(phys.as_u64() + KERNEL_PHYS_OFFSET.as_u64()) }
+    PhysAddr::new(virt.as_u64() - kernel_slide())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
