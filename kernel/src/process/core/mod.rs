@@ -6,6 +6,7 @@
 pub mod pcb;
 pub mod pid;
 pub mod registry;
+pub mod stack_ranges;
 pub mod tcb;
 
 pub use pcb::{OpenFileTable, ProcessControlBlock, ProcessFlags, ProcessState};

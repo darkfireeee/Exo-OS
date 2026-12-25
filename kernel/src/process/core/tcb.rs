@@ -17,6 +17,7 @@
 //   • PROC-04: signal_pending is WRITTEN here (process/signal/), READ by scheduler.
 // ═══════════════════════════════════════════════════════════════════════════════
 
+use super::stack_ranges;
 use super::pid::{Pid, Tid};
 use crate::process::signal::queue::{RTSigQueue, SigQueue};
 use crate::scheduler::core::task::{
@@ -263,21 +264,16 @@ impl KernelStack {
         }
         tcb_trace(b"kstack: frames\n");
 
-        let reserved = match crate::memory::virt::address_space::KERNEL_AS
-            .reserve_vmalloc_pages(KSTACK_TOTAL_PAGES)
-        {
-            Ok(start) => start,
-            Err(_) => {
-                for frame in frames {
-                    let _ = crate::memory::physical::free_page(frame);
-                }
-                return None;
+        let Some(reserved) = stack_ranges::take(KSTACK_TOTAL_PAGES) else {
+            for frame in frames {
+                let _ = crate::memory::physical::free_page(frame);
             }
+            return None;
         };
         tcb_trace(b"kstack: reserved\n");
 
         let stack_base_virt =
-            VirtAddr::new(reserved.as_u64().saturating_add(KSTACK_PAGE_SIZE as u64));
+            VirtAddr::new(reserved.saturating_add(KSTACK_PAGE_SIZE as u64));
         for (i, frame) in frames.iter().copied().enumerate() {
             tcb_trace(b"kstack: map page\n");
             let virt = VirtAddr::new(stack_base_virt.as_u64() + (i * KSTACK_PAGE_SIZE) as u64);
@@ -302,6 +298,7 @@ impl KernelStack {
                 for frame in frames.iter().copied().skip(i) {
                     let _ = crate::memory::physical::free_page(frame);
                 }
+                stack_ranges::give(reserved);
                 return None;
             }
         }
@@ -398,6 +395,8 @@ impl Drop for KernelStack {
                         let _ = crate::memory::physical::free_page(frames[i]);
                     }
                 }
+                // The guard page comes first.
+                stack_ranges::give(self.base as u64 - KSTACK_PAGE_SIZE as u64);
             }
         }
     }
