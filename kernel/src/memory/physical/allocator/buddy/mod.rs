@@ -16,9 +16,11 @@
 //!   - Never any external fragmentation beyond 1 block of each order.
 
 pub mod node;
+mod pages;
 pub mod stats;
 pub mod zone;
 
+pub use pages::{alloc_page, alloc_pages, free_page, free_pages};
 pub use stats::BuddyZoneStats;
 pub use zone::{reserve_frame_descriptor, unreserve_frame_descriptor, BuddyZone};
 
@@ -90,6 +92,13 @@ impl GlobalBuddyAllocator {
             }
         }
         Err(AllocError::ZoneUnavailable)
+    }
+
+    /// True for a page of the zone that serves the ordinary requests first. The low memory of a machine that has more
+    /// stays available for the devices.
+    fn is_ordinary(&self, frame: Frame) -> bool {
+        let zone = zones_for(AllocFlags::NONE).iter().map(|&zone| &self.zones[zone]).find(|zone| zone.is_initialized());
+        zone.is_some_and(|zone| (zone.phys_start..zone.phys_end).contains(&frame.start_address()))
     }
 
     /// Allocates near a NUMA node if possible, else anywhere that suits the request.
@@ -223,30 +232,6 @@ fn zones_for(flags: AllocFlags) -> &'static [usize] {
 
 /// Global buddy allocator.
 pub static BUDDY: GlobalBuddyAllocator = GlobalBuddyAllocator::new();
-
-/// Allocates `2^order` contiguous physical pages.
-#[inline(always)]
-pub fn alloc_pages(order: usize, flags: AllocFlags) -> Result<Frame, AllocError> {
-    BUDDY.alloc_pages(order, flags)
-}
-
-/// Frees a block of `2^order` pages.
-#[inline(always)]
-pub fn free_pages(frame: Frame, order: usize) -> Result<(), AllocError> {
-    BUDDY.free_pages(frame, order)
-}
-
-/// Allocates exactly 1 physical page (order 0).
-#[inline(always)]
-pub fn alloc_page(flags: AllocFlags) -> Result<Frame, AllocError> {
-    alloc_pages(0, flags)
-}
-
-/// Frees exactly 1 physical page.
-#[inline(always)]
-pub fn free_page(frame: Frame) -> Result<(), AllocError> {
-    free_pages(frame, 0)
-}
 
 /// Reserves a physical frame against any buddy freeing/reallocation.
 #[inline(always)]

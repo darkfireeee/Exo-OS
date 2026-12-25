@@ -1,356 +1,234 @@
 // kernel/src/memory/physical/frame/pool.rs
 //
-// Per-CPU frame pools + EmergencyPool tie-in.
-// Per-CPU pools accelerate frame allocations by
-// avoiding contention on the global buddy (512 frames per CPU).
+// A few free pages in the hands of each CPU.
 // Layer 0 — no external dependencies.
+//
+// The buddy allocator has one lock, and joins each page that comes back with its neighbours, to cut the block again
+// for the next one. A program that gets and gives back a few pages does this for nothing, and the others wait.
+//
+// A page here belongs to the buddy allocator as if it were in use: never given twice, never joined. Its descriptor
+// says that it is free, so that nobody can give it back once more.
 
-use crate::memory::core::{
-    AllocError, AllocFlags, Frame, PhysAddr, MAX_CPUS, PER_CPU_DRAIN_THRESHOLD, PER_CPU_POOL_SIZE,
-    PER_CPU_REFILL_THRESHOLD,
-};
+use crate::arch::x86_64::smp::{kernel_lock, percpu};
+use crate::memory::core::{Frame, PhysAddr, MAX_CPUS, PER_CPU_POOL_BATCH, PER_CPU_POOL_SIZE};
+use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PER-CPU FRAME POOL
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-CPU frame pool — lock-free, fixed size.
-///
-/// Principle:
-///   Each CPU maintains a circular buffer of `PER_CPU_POOL_SIZE` frames.
-///   Local allocation: O(1), lockless, no cross-CPU cache misses.
-///   When the pool drops below `PER_CPU_REFILL_THRESHOLD`, it is refilled
-///   from the global buddy.
-///   When the pool exceeds `PER_CPU_DRAIN_THRESHOLD`, the excess is returned to buddy.
-///
-/// Thread-safety:
-///   A single thread (owning CPU) accesses this pool in normal mode.
-///   The `count` counter is atomic for observer stats threads.
-///
-/// RULE NO-ALLOC: This code is called with preemption potentially disabled
-///   -> no `Vec`, `Box`, `Arc` — only static arrays.
-#[repr(C, align(64))]
-pub struct PerCpuFramePool {
-    /// Circular buffer of available frames (PFNs).
-    /// UnsafeCell because modified only by owning CPU.
-    frames: UnsafeCell<[u64; PER_CPU_POOL_SIZE]>,
-    /// Production index (next free slot).
-    head: AtomicUsize,
-    /// Consumption index (next frame to allocate).
-    tail: AtomicUsize,
-    /// Available frames count snapshot (approximation).
+/// The last page that has come back is the first to leave: it is still in the cache of the CPU.
+#[repr(align(64))]
+pub struct FramePool {
+    /// Only read by the others.
     count: AtomicUsize,
-    /// CPU ID owning this pool (usize::MAX = uninitialized).
-    cpu_id: AtomicUsize,
-    /// Allocation hits statistics from this pool.
-    alloc_hits: AtomicU64,
-    /// Allocation misses statistics (empty pool -> fallback buddy).
-    alloc_misses: AtomicU64,
-    /// Refills statistics.
-    refills: AtomicU64,
-    /// Drains statistics.
-    drains: AtomicU64,
-    /// Padding to occupy exactly 2 cache lines (128 bytes).
-    _pad: [u8; 64],
+    /// Numbers of pages.
+    frames: UnsafeCell<[u64; PER_CPU_POOL_SIZE]>,
 }
 
-// Padding calculation: adjusted for 128 bytes total alignment.
-// The compiler checks the size via the static assertion below.
-// Note: UnsafeCell<[u64; 512]> = 4096 bytes — struct will be large.
+// SAFETY: `frames` is only used by the CPU that the pool belongs to, with its interrupts off, or by one that is alone
+// in the kernel: see `with_own` and `empty_all`.
+unsafe impl Sync for FramePool {}
 
-// SAFETY: PerCpuFramePool is accessed only by its owning CPU
-// in normal mode. Atomic counters allow external observation.
-unsafe impl Sync for PerCpuFramePool {}
-unsafe impl Send for PerCpuFramePool {}
-
-impl PerCpuFramePool {
-    /// Creates an empty uninitialized pool.
-    pub const fn new_uninit() -> Self {
-        PerCpuFramePool {
-            frames: UnsafeCell::new([0u64; PER_CPU_POOL_SIZE]),
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            count: AtomicUsize::new(0),
-            cpu_id: AtomicUsize::new(usize::MAX),
-            alloc_hits: AtomicU64::new(0),
-            alloc_misses: AtomicU64::new(0),
-            refills: AtomicU64::new(0),
-            drains: AtomicU64::new(0),
-            _pad: [0u8; _PAD_POOL],
-        }
+impl FramePool {
+    const fn new() -> Self {
+        Self { count: AtomicUsize::new(0), frames: UnsafeCell::new([0; PER_CPU_POOL_SIZE]) }
     }
 
-    /// Initializes pool for a given CPU.
+    /// # Safety
+    /// Nobody else uses this pool.
+    unsafe fn pop(&self) -> Option<Frame> {
+        let count = self.count.load(Ordering::Relaxed).checked_sub(1)?;
+        // SAFETY: contract of this function; `count` is below the size.
+        let number = unsafe { (*self.frames.get())[count] };
+        self.count.store(count, Ordering::Relaxed);
+        let frame = Frame::containing(PhysAddr::new(number << 12));
+        FRAME_DESCRIPTORS.get(frame).clear_flag(FrameFlags::FREE);
+        Some(frame)
+    }
+
+    /// `false` if there is no room.
     ///
     /// # Safety
-    /// Must be called once, only by CPU `cpu_id`,
-    /// during SMP init before any concurrent access.
-    pub unsafe fn init(&self, cpu_id: usize) {
-        self.cpu_id.store(cpu_id, Ordering::Release);
-        self.head.store(0, Ordering::Relaxed);
-        self.tail.store(0, Ordering::Relaxed);
-        self.count.store(0, Ordering::Relaxed);
-    }
-
-    /// Allocates a frame from the pool.
-    /// Returns `None` if pool is empty (fallback to buddy).
-    ///
-    /// RULE NO-ALLOC: called from hot path, no allocation.
-    #[inline(always)]
-    pub fn pop(&self) -> Option<Frame> {
+    /// Nobody else uses this pool, and nobody uses this page any more.
+    unsafe fn push(&self, frame: Frame) -> bool {
         let count = self.count.load(Ordering::Relaxed);
-        if count == 0 {
-            self.alloc_misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-
-        // SAFETY: count > 0 -> head != tail, exclusive access by this CPU.
-        let frames_ptr = self.frames.get();
-        let tail = self.tail.load(Ordering::Relaxed);
-        let pfn = unsafe { (*frames_ptr)[tail % PER_CPU_POOL_SIZE] };
-        self.tail
-            .store((tail + 1) & (PER_CPU_POOL_SIZE - 1), Ordering::Relaxed);
-        self.count.fetch_sub(1, Ordering::Relaxed);
-        self.alloc_hits.fetch_add(1, Ordering::Relaxed);
-        Some(Frame::containing(PhysAddr::new(pfn << 12)))
-    }
-
-    /// Deposits a freed frame into the pool (return from buddy or kfree).
-    /// Returns `false` if pool is full (fallback to global buddy).
-    #[inline(always)]
-    pub fn push(&self, frame: Frame) -> bool {
-        let count = self.count.load(Ordering::Relaxed);
-        if count >= PER_CPU_POOL_SIZE {
+        if count == PER_CPU_POOL_SIZE {
             return false;
         }
-
-        let frames_ptr = self.frames.get();
-        let head = self.head.load(Ordering::Relaxed);
-        // SAFETY: count < PER_CPU_POOL_SIZE => access within [0,SIZE); no other producer.
-        unsafe {
-            (*frames_ptr)[head % PER_CPU_POOL_SIZE] = frame.pfn();
-        }
-        self.head
-            .store((head + 1) & (PER_CPU_POOL_SIZE - 1), Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
+        FRAME_DESCRIPTORS.get(frame).swap_flags(FrameFlags::FREE);
+        // SAFETY: contract of this function; `count` is below the size.
+        unsafe { (*self.frames.get())[count] = frame.pfn() };
+        self.count.store(count + 1, Ordering::Relaxed);
         true
     }
 
-    /// Checks whether the pool requires refilling.
-    #[inline(always)]
-    pub fn needs_refill(&self) -> bool {
-        self.count.load(Ordering::Relaxed) < PER_CPU_REFILL_THRESHOLD
-    }
-
-    /// Checks whether the pool should be partially drained.
-    #[inline(always)]
-    pub fn needs_drain(&self) -> bool {
-        self.count.load(Ordering::Relaxed) > PER_CPU_DRAIN_THRESHOLD
-    }
-
-    /// Returns current number of available frames.
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
-    }
-
-    /// Returns `true` if pool is empty.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.count.load(Ordering::Relaxed) == 0
-    }
-
-    /// Returns `true` if pool is full.
-    #[inline(always)]
-    pub fn is_full(&self) -> bool {
-        self.count.load(Ordering::Relaxed) >= PER_CPU_POOL_SIZE
-    }
-
-    /// Returns statistics for this pool.
-    pub fn stats(&self) -> PerCpuPoolStats {
-        PerCpuPoolStats {
-            cpu_id: self.cpu_id.load(Ordering::Relaxed),
-            count: self.count.load(Ordering::Relaxed),
-            capacity: PER_CPU_POOL_SIZE,
-            alloc_hits: self.alloc_hits.load(Ordering::Relaxed),
-            alloc_misses: self.alloc_misses.load(Ordering::Relaxed),
-            refills: self.refills.load(Ordering::Relaxed),
-            drains: self.drains.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Refills pool from an iterator of frames.
-    /// Stops when pool is full or iterator exhausted.
-    /// Returns number of added frames.
-    pub fn refill(&self, frames: impl Iterator<Item = Frame>) -> usize {
-        let mut count = 0;
-        for frame in frames {
-            if self.is_full() {
-                break;
-            }
-            if self.push(frame) {
-                count += 1;
-            }
-        }
-        if count > 0 {
-            self.refills.fetch_add(1, Ordering::Relaxed);
-        }
-        count
-    }
-
-    /// Partially drains the pool (returns excess frames).
-    /// Calls `drain_fn` for each frame to return to buddy.
-    /// Returns number of drained frames.
-    pub fn drain(&self, drain_fn: impl FnMut(Frame)) -> usize {
-        let target = PER_CPU_POOL_SIZE / 2; // Drain down to 50% full
-        let current = self.count.load(Ordering::Relaxed);
-        if current <= target {
-            return 0;
-        }
-
-        let mut drain_fn = drain_fn;
-        let to_drain = current - target;
-        let mut drained = 0;
-
-        for _ in 0..to_drain {
-            match self.pop() {
-                Some(frame) => {
-                    drain_fn(frame);
-                    drained += 1;
-                }
-                None => break,
-            }
-        }
-
-        if drained > 0 {
-            self.drains.fetch_add(1, Ordering::Relaxed);
-        }
-        drained
-    }
-}
-
-/// Padding constant calculation.
-const _PAD_POOL: usize = {
-    // We target 128 bytes for non-frame fields
-    // frames (UnsafeCell<[u64; 512]>) = 4096 bytes — outside padding
-    // Remaining fields: head, tail, count, cpu_id (4x8) + stats (4x8) = 64 bytes
-    // Padding to align to 128 bytes = 128 - 64 = 64 bytes
-    64
-};
-
-/// Per-CPU pool statistics.
-#[derive(Copy, Clone, Debug)]
-pub struct PerCpuPoolStats {
-    pub cpu_id: usize,
-    pub count: usize,
-    pub capacity: usize,
-    pub alloc_hits: u64,
-    pub alloc_misses: u64,
-    pub refills: u64,
-    pub drains: u64,
-}
-
-impl PerCpuPoolStats {
-    /// Cache hit rate (0.0 - 1.0).
-    pub fn hit_rate(&self) -> f64 {
-        let total = self.alloc_hits + self.alloc_misses;
-        if total == 0 {
-            1.0
-        } else {
-            self.alloc_hits as f64 / total as f64
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// GLOBAL PER-CPU POOLS TABLE
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Global table of per-CPU pools — MAX_CPUS static entries.
-pub struct PerCpuPoolTable {
-    pools: [PerCpuFramePool; MAX_CPUS],
-    nr_cpus: AtomicUsize,
-    initialized: AtomicUsize, // bitmask (atomic, max 256 CPUs on u64x4)
-}
-
-// SAFETY: PerCpuPoolTable is thread-safe via its internal AtomicUsize
-// and exclusive per-CPU access protocol.
-unsafe impl Sync for PerCpuPoolTable {}
-unsafe impl Send for PerCpuPoolTable {}
-
-impl Default for PerCpuPoolTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PerCpuPoolTable {
-    pub const fn new() -> Self {
-        PerCpuPoolTable {
-            pools: [const { PerCpuFramePool::new_uninit() }; MAX_CPUS],
-            nr_cpus: AtomicUsize::new(0),
-            initialized: AtomicUsize::new(0),
-        }
-    }
-
-    /// Initializes a CPU's pool.
+    /// Takes a page. If there is none, `more` gives the first of [`PER_CPU_POOL_BATCH`] pages in a row.
     ///
     /// # Safety
-    /// See `PerCpuFramePool::init()`. Must be called during CPU `cpu_id` initialization.
-    pub unsafe fn init_cpu(&self, cpu_id: usize) {
-        debug_assert!(cpu_id < MAX_CPUS, "cpu_id hors limites");
-        self.pools[cpu_id].init(cpu_id);
-        self.nr_cpus.fetch_max(cpu_id + 1, Ordering::Relaxed);
-        // Mark as initialized (single-word bitmask: covers CPUs 0..usize::BITS)
-        // TODO: switch to [AtomicUsize; MAX_CPUS/usize::BITS] to support MAX_CPUS > 64
-        // Safety note: CPUs >= usize::BITS won't be marked in bitmask
-        // but their pool will still be empty (count = 0) and therefore safe.
-        if cpu_id < usize::BITS as usize {
-            self.initialized.fetch_or(1 << cpu_id, Ordering::Release);
+    /// Nobody else uses this pool.
+    unsafe fn take(&self, more: impl FnOnce() -> Option<Frame>) -> Option<Frame> {
+        // SAFETY: contract of this function. Nobody has the new pages yet.
+        unsafe {
+            if self.count.load(Ordering::Relaxed) == 0 {
+                let first = more()?;
+                // The first one leaves first.
+                for i in (0..PER_CPU_POOL_BATCH as u64).rev() {
+                    self.push(Frame::containing(PhysAddr::new(first.start_address().as_u64() + (i << 12))));
+                }
+            }
+            self.pop()
         }
     }
 
-    /// Access to a given CPU's pool.
+    /// Keeps a page that comes back. If there is no room, `less` gets [`PER_CPU_POOL_BATCH`] others.
     ///
-    /// # Panics (debug)
-    /// Panics if `cpu_id >= MAX_CPUS`.
-    #[inline(always)]
-    pub fn get(&self, cpu_id: usize) -> &PerCpuFramePool {
-        debug_assert!(cpu_id < MAX_CPUS);
-        &self.pools[cpu_id]
-    }
-
-    /// Allocates from current CPU's pool.
-    /// `cpu_id` must be the ID of the currently executing CPU.
-    #[inline(always)]
-    pub fn alloc_from_cpu(&self, cpu_id: usize, _flags: AllocFlags) -> Result<Frame, AllocError> {
-        self.get(cpu_id).pop().ok_or(AllocError::WouldBlock) // Signals need for buddy fallback
-    }
-
-    /// Releases a frame to current CPU's pool.
-    /// Returns `false` if pool is full (frame must return to buddy).
-    #[inline(always)]
-    pub fn free_to_cpu(&self, cpu_id: usize, frame: Frame) -> bool {
-        self.get(cpu_id).push(frame)
-    }
-
-    /// Returns the number of initialized CPUs.
-    #[inline(always)]
-    pub fn nr_cpus(&self) -> usize {
-        self.nr_cpus.load(Ordering::Relaxed)
+    /// # Safety
+    /// Nobody else uses this pool, and nobody uses this page any more.
+    unsafe fn keep(&self, frame: Frame, less: impl FnMut(Frame)) {
+        // SAFETY: contract of this function.
+        unsafe {
+            if !self.push(frame) {
+                (0..PER_CPU_POOL_BATCH).filter_map(|_| self.pop()).for_each(less);
+                self.push(frame);
+            }
+        }
     }
 }
 
-/// Global table of per-CPU pools.
-/// Initialized during SMP init, before scheduling.
-pub static PER_CPU_POOLS: PerCpuPoolTable = PerCpuPoolTable::new();
+static POOLS: [FramePool; MAX_CPUS] = [const { FramePool::new() }; MAX_CPUS];
 
-/// Initializes CPU `cpu_id`'s pool.
-///
-/// # Safety
-/// Same as `PerCpuFramePool::init()`. Must be called during CPU `cpu_id` initialization.
-pub unsafe fn init_cpu_pool(cpu_id: usize) {
-    PER_CPU_POOLS.init_cpu(cpu_id);
+/// False until every CPU knows its number.
+static IS_USED: AtomicBool = AtomicBool::new(false);
+
+/// To be called at the end of the boot.
+pub fn start() {
+    IS_USED.store(true, Ordering::Release);
+}
+
+/// Runs `work` with the pool of this CPU. `None` during the boot.
+fn with_own<T>(work: impl FnOnce(&FramePool) -> T) -> Option<T> {
+    if !IS_USED.load(Ordering::Acquire) {
+        return None;
+    }
+    let _interrupts_off = crate::arch::x86_64::irqs_off();
+    Some(work(&POOLS[percpu::current_cpu_id() as usize]))
+}
+
+/// A free page for any use. `more`: see [`FramePool::take`].
+pub fn take(more: impl FnOnce() -> Option<Frame>) -> Option<Frame> {
+    // SAFETY: the pool of this CPU, with its interrupts off.
+    with_own(|pool| unsafe { pool.take(more) }).flatten()
+}
+
+/// Keeps a page that nobody uses any more. `false` if it is not in order, or if this CPU has no pool yet: the buddy
+/// allocator has to look at it. `less`: see [`FramePool::keep`].
+pub fn keep(frame: Frame, less: impl FnMut(Frame)) -> bool {
+    // In one step: two CPUs could give the same page back at the same time.
+    if !IS_USED.load(Ordering::Acquire) {
+        return false;
+    }
+    let entry = FRAME_DESCRIPTORS.get(frame);
+    let flags = entry.swap_flags(FrameFlags::FREE);
+    if flags.contains(FrameFlags::FREE) || flags.contains(FrameFlags::RESERVED) {
+        entry.swap_flags(flags);
+        return false;
+    }
+    // SAFETY: as above, and the caller gives the page.
+    with_own(|pool| unsafe { pool.keep(frame, less) }).is_some()
+}
+
+/// The memory is full: gives all the pages of this CPU to `back`, and those of the others if it is alone in the kernel.
+/// `true` if there were some.
+pub fn empty_all(mut back: impl FnMut(Frame)) -> bool {
+    if !IS_USED.load(Ordering::Acquire) {
+        return false;
+    }
+    let _interrupts_off = crate::arch::x86_64::irqs_off();
+    let me = percpu::current_cpu_id();
+    let is_alone = !kernel_lock::is_used() || kernel_lock::owner() == Some(me);
+    let mut count = 0;
+    for (_, pool) in in_use().iter().enumerate().filter(|&(cpu, _)| is_alone || cpu == me as usize) {
+        // SAFETY: the pool of this CPU, or nobody else is in the kernel, where pages are asked for and given back.
+        while let Some(frame) = unsafe { pool.pop() } {
+            back(frame);
+            count += 1;
+        }
+    }
+    count != 0
+}
+
+/// The pools of the CPUs that there are. Looking at the others for each page would take longer than giving it.
+fn in_use() -> &'static [FramePool] {
+    &POOLS[..(crate::arch::x86_64::smp::smp_cpu_count() as usize).clamp(1, MAX_CPUS)]
+}
+
+/// Free pages in the hands of all the CPUs.
+pub fn count() -> usize {
+    in_use().iter().map(|pool| pool.count.load(Ordering::Relaxed)).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pages that no other test uses.
+    fn page(number: u64) -> Frame {
+        Frame::containing(PhysAddr::new(0x1_9000_0000 + number * 4096))
+    }
+
+    fn is_free(frame: Frame) -> bool {
+        FRAME_DESCRIPTORS.get(frame).flags().contains(FrameFlags::FREE)
+    }
+
+    #[test]
+    fn pages_go_round_without_the_allocator() {
+        let pool = FramePool::new();
+        let mut asked = 0;
+        // SAFETY: a pool of this test, and pages that nobody uses.
+        unsafe {
+            let first = pool.take(|| {
+                asked += 1;
+                Some(page(0))
+            });
+            assert_eq!(first, Some(page(0)));
+            for number in 1..PER_CPU_POOL_BATCH as u64 {
+                assert!(is_free(page(number)));
+                assert_eq!(pool.take(|| panic!("there are some left")), Some(page(number)));
+                assert!(!is_free(page(number)));
+            }
+            assert_eq!(pool.take(|| None), None);
+            // The last one that comes back leaves first.
+            pool.keep(page(5), |_| panic!("there is room"));
+            pool.keep(page(3), |_| panic!("there is room"));
+            assert_eq!([pool.pop(), pool.pop(), pool.pop()], [Some(page(3)), Some(page(5)), None]);
+        }
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_full_pool_gives_some_back_and_loses_none() {
+        let pool = FramePool::new();
+        let mut back = std::vec::Vec::new();
+        const COUNT: u64 = 3 * PER_CPU_POOL_SIZE as u64;
+        for number in 0..COUNT {
+            // SAFETY: a pool of this test, and pages that nobody uses.
+            unsafe { pool.keep(page(1000 + number), |frame| back.push(frame)) };
+        }
+        // Those that go back are no longer marked free: the allocator would refuse them.
+        assert!(!back.is_empty() && back.iter().all(|&frame| !is_free(frame)));
+        // SAFETY: as above.
+        back.extend(core::iter::from_fn(|| unsafe { pool.pop() }));
+        back.sort_by_key(|frame| frame.pfn());
+        assert!(back.iter().copied().eq((0..COUNT).map(|number| page(1000 + number))));
+    }
+
+    #[test]
+    fn a_page_given_back_twice_is_refused() {
+        let frame = page(9000);
+        start();
+        FRAME_DESCRIPTORS.get(frame).swap_flags(FrameFlags::FREE);
+        assert!(!keep(frame, |_| {}));
+        FRAME_DESCRIPTORS.get(frame).swap_flags(FrameFlags::RESERVED);
+        assert!(!keep(frame, |_| {}));
+        FRAME_DESCRIPTORS.get(frame).swap_flags(FrameFlags::FREE);
+    }
 }
