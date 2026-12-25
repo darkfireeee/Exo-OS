@@ -218,10 +218,15 @@ pub fn run_security_helper(args: &[String]) -> ! {
         }
         Some("sec-threads") => crate::threads::helper(args.get(1).map_or("", |how| how)),
         Some("sec-var23-sly-hog") => {
-            // Leaves 8 MiB above what the kernel keeps for itself (1/64 of the memory), then
-            // waits for someone else to ask for the last page.
-            let left = (2048 << 20) / 64 + (8 << 20);
-            take_memory(free_memory() - left);
+            // Leaves 8 MiB above what the kernel keeps for itself (1/64 of the memory, from 8 to 64 MiB),
+            // then waits for the small program to ask for its 16 MiB. That one comes and goes: what counts is
+            // the memory that is free while it holds nothing.
+            let reserve = (memory(TOTAL) / 64).clamp(8 << 20, 64 << 20);
+            let free = (0..100).map(|_| {
+                thread::sleep(Duration::from_millis(1));
+                free_memory()
+            });
+            take_memory(free.max().unwrap_or(0) - reserve - (8 << 20));
             thread::sleep(Duration::from_secs(8));
             std::process::exit(45);
         }

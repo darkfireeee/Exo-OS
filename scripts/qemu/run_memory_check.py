@@ -38,8 +38,10 @@ def counts(size: str, iso: Path, root: Path, work: Path, large: bool = False) ->
     disk = work / f"{size}.img"
     shutil.copyfile(root, disk)
     given = int(size[:-1]) * UNITS[size[-1]]
+    # This computer only has to give what the machine uses.
+    memory = ("-object", f"memory-backend-ram,id=memory,size={size},reserve=off", "-machine", "memory-backend=memory")
     try:
-        with Machine(iso, disk, mem=size, extra=("-cpu", "max")) as vm:
+        with Machine(iso, disk, mem=size, extra=("-cpu", "max", *memory)) as vm:
             vm.boot()
             seen = seen_by(vm)
             # The kernel and the disk in memory take 160 MiB, the table of pages and the firmware 1 %.
@@ -66,8 +68,8 @@ def main() -> int:
         work = Path(tmp)
         # 3 GiB: only one is above 4 GiB, as large as the hole.
         with ThreadPoolExecutor(2) as pool:
-            small = list(pool.map(lambda size: counts(size, args.iso, args.disk, work), ("512M", "3G")))
-        ok = all([*small, counts("6G", args.iso, args.disk, work, large=True)])
+            others = list(pool.map(lambda size: counts(size, args.iso, args.disk, work), ("512M", "3G", "64G")))
+        ok = all([*others, counts("6G", args.iso, args.disk, work, large=True)])
     print(f"memory: {'PASS' if ok else 'FAILED'}")
     return 0 if ok else 1
 
