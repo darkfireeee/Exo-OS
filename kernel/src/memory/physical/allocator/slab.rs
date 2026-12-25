@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::memory::core::layout::PHYS_MAP_BASE;
-use crate::memory::core::{AllocError, AllocFlags, PhysAddr, CACHE_LINE_SIZE, PAGE_SIZE};
+use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr, CACHE_LINE_SIZE, PAGE_SIZE};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SLAB SIZE CLASSES
@@ -82,6 +82,11 @@ pub(crate) fn alloc_slab_backing_page() -> Result<PhysAddr, AllocError> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Gives back a page of [`alloc_slab_backing_page`], that nothing uses any more.
+pub(crate) fn free_slab_backing_page(page: PhysAddr) -> Result<(), AllocError> {
+    crate::memory::physical::allocator::buddy::free_page(Frame::from_phys_addr(page))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
