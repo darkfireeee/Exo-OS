@@ -185,44 +185,12 @@ impl RawSlot {
     /// (receiver was already served or no waiter was registered).
     #[inline]
     fn wake_waiter(waiter: *mut ThreadControlBlock) {
-        if !waiter.is_null() {
+        if let Some(waiter) = core::ptr::NonNull::new(waiter) {
             // SAFETY: pointer was published by receiver under ring lock
             // and extracted atomically (swap) under the same lock: it
             // remains live until wake-up (receiver cannot free its TCB
             // without re-acquiring lock, and waiter has already been removed).
-            unsafe { wake_receiver(waiter) };
-        }
-    }
-}
-
-/// Transition Sleeping -> Runnable + enqueue of blocked IPC receiver.
-///
-/// If receiver is not (yet) sleeping, call is a no-op: it will
-/// re-probe ring at the latest when its bounded sleep expires.
-unsafe fn wake_receiver(tcb: *mut ThreadControlBlock) {
-    use crate::scheduler::core::preempt::{IrqGuard, MAX_CPUS};
-    use crate::scheduler::core::runqueue::run_queue;
-    use crate::scheduler::core::task::{CpuId, TaskState};
-    use core::ptr::NonNull;
-
-    let Some(nn) = NonNull::new(tcb) else {
-        return;
-    };
-    let t = &*tcb;
-    let cpu_raw = t.cpu_id.load(Ordering::Relaxed) as usize;
-    if cpu_raw >= MAX_CPUS {
-        return;
-    }
-    let _irq = IrqGuard::new();
-    if !t.try_transition(TaskState::Sleeping, TaskState::Runnable) {
-        return;
-    }
-    run_queue(CpuId(cpu_raw as u32)).enqueue(nn);
-    let current = crate::scheduler::core::switch::current_thread_raw();
-    if !current.is_null() {
-        let cur = &*current;
-        if cur.current_cpu().0 as usize == cpu_raw {
-            cur.request_preemption();
+            unsafe { crate::scheduler::timer::wake_thread(waiter) };
         }
     }
 }

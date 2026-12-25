@@ -23,8 +23,6 @@
 use core::ptr::NonNull;
 
 use crate::scheduler::core::preempt::IrqGuard;
-use crate::scheduler::core::preempt::MAX_CPUS;
-use crate::scheduler::core::runqueue::run_queue;
 use crate::scheduler::core::switch::current_thread_raw;
 use crate::scheduler::core::task::{TaskState, ThreadControlBlock};
 use crate::scheduler::sync::spinlock::SpinLock;
@@ -283,21 +281,8 @@ pub fn wake_thread(tid: u64) {
         SLEEP_REGISTRY.lock().wake(tid)
     };
 
-    if tcb_ptr.is_null() {
-        return;
-    }
-    // SAFETY: tcb_ptr non-null (tested above); TCB in static pool, not freed during execution.
-    unsafe {
-        let tcb = &mut *tcb_ptr;
-        let cpu_id = tcb.current_cpu();
-        if (cpu_id.0 as usize) < MAX_CPUS {
-            let _irq = IrqGuard::new();
-            let mut rq = run_queue(cpu_id);
-            // CAS Sleeping -> Runnable protects against double wakeups.
-            if tcb.try_transition(TaskState::Sleeping, TaskState::Runnable) {
-                // SAFETY: tcb_ptr is valid (lives in static pool of TCBs).
-                rq.enqueue(NonNull::new_unchecked(tcb_ptr));
-            }
-        }
+    if let Some(thread) = NonNull::new(tcb_ptr) {
+        // SAFETY: a thread of the registry is alive: it leaves it before its end.
+        unsafe { crate::scheduler::timer::wake_thread(thread) };
     }
 }

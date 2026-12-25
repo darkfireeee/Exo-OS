@@ -135,7 +135,7 @@ pub fn fire_expired(cpu: usize) -> usize {
     while heap.timers.first().is_some_and(|timer| timer.expiry_ns <= now) {
         let timer = heap.remove(cpu, 0);
         // SAFETY: the thread cannot go away while the heap is locked: its exit calls `cancel`.
-        unsafe { super::sleep::wake_expired(timer.thread) };
+        unsafe { super::sleep::wake_thread(timer.thread) };
         fired += 1;
     }
     HRTIMER_FIRED.fetch_add(fired as u64, Ordering::Relaxed);
