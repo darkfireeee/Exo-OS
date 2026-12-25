@@ -3,7 +3,10 @@
 use crate::cores::{call, child, wait, Shared};
 use crate::raw::*;
 use exo_abi::numbers::*;
-use std::io::{Read, Seek, Write};
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{PipeReader, PipeWriter, Read, Seek, Write};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -40,17 +43,42 @@ fn memory(_: usize) {
     call(SYS_MUNMAP, at, 32 * 4096, 0);
 }
 
-fn file(who: usize) {
-    use std::cell::RefCell;
-    thread_local!(static FILE: RefCell<Option<std::fs::File>> = const { RefCell::new(None) });
+/// A file of its own for each program, of 16 KiB.
+fn with_file(who: usize, work: impl FnOnce(&mut File) -> std::io::Result<()>) {
+    thread_local!(static FILE: RefCell<Option<File>> = const { RefCell::new(None) });
     FILE.with_borrow_mut(|file| {
         let file = file.get_or_insert_with(|| {
             let path = format!("/tmp/scaling-{who}");
-            let mut file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(path).expect("a file");
+            let mut file = File::options().read(true).write(true).create(true).truncate(true).open(path).expect("a file");
             file.write_all(&[7; 16384]).expect("to write");
             file
         });
-        file.rewind().and_then(|()| file.read_exact(&mut [0; 16384])).expect("to read");
+        file.rewind().and_then(|()| work(file)).expect("a file that works");
+    });
+}
+
+fn read_file(who: usize) {
+    with_file(who, |file| file.read_exact(&mut [0; 16384]));
+}
+
+fn write_file(who: usize) {
+    with_file(who, |file| file.write_all(&[9; 16384]));
+}
+
+/// 512 bytes that come back at once.
+fn pipe(_: usize) {
+    thread_local!(static ENDS: (PipeReader, PipeWriter) = std::io::pipe().expect("a pipe"));
+    ENDS.with(|(from, to)| {
+        let (mut from, mut to) = (from, to);
+        to.write_all(&[5; 512]).and_then(|()| from.read_exact(&mut [0; 512])).expect("a pipe that works");
+    });
+}
+
+fn socket(_: usize) {
+    thread_local!(static ENDS: (UnixStream, UnixStream) = UnixStream::pair().expect("a pair"));
+    ENDS.with(|(a, b)| {
+        let (mut from, mut to) = (a, b);
+        to.write_all(&[5; 512]).and_then(|()| from.read_exact(&mut [0; 512])).expect("a socket that works");
     });
 }
 
@@ -96,24 +124,31 @@ fn turns(count: usize, work: Work) -> Result<u64, String> {
 pub fn repeat(what: &str) -> Result<(), String> {
     match what {
         "memory" => memory(0),
-        "file" => file(0),
+        "file" => read_file(0),
+        "write" => write_file(0),
+        "pipe" => pipe(0),
+        "socket" => socket(0),
         "process" => process(0),
         _ => return Err(format!("{what}: unknown")),
     }
     Ok(())
 }
 
-pub fn show() -> Result<(), String> {
-    let works: [(&str, Work); 7] = [
+/// All of them, or only those whose name has `what` in it.
+pub fn show(what: &str) -> Result<(), String> {
+    let works: [(&str, Work); 10] = [
         ("compute", compute),
         ("small system call", small_call),
         ("clock", clock),
         ("32 pages of memory", memory),
-        ("16 KiB of a file", file),
+        ("16 KiB from a file", read_file),
+        ("16 KiB to a file", write_file),
+        ("512 bytes through a pipe", pipe),
+        ("512 bytes through a socket", socket),
         ("a process", process),
         ("compute again", compute),
     ];
-    for (name, work) in works {
+    for (name, work) in works.into_iter().filter(|(name, _)| name.contains(what)) {
         let counts = [1, 2, 3].map(|count| turns(count, work));
         let [one, two, three] = [counts[0].clone()?, counts[1].clone()?, counts[2].clone()?];
         let gain = |many: u64| many as f64 / one as f64;

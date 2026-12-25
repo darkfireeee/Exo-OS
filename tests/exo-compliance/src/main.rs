@@ -18,6 +18,7 @@ mod short_calls;
 mod streams;
 mod threads;
 mod timers;
+mod together;
 
 use raw::*;
 use std::collections::{BTreeMap, BTreeSet};
