@@ -284,7 +284,9 @@ def main() -> int:
         # An old card, and the one of many PCs (82574L).
         for card in ("e1000", "e1000e", "rtl8139"):
             shutil.copyfile(root, disk)
-            with Machine(args.iso, disk, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"{card},{CARD}")) as vm:
+            # Most PCs have memory above 4 GiB, where some cards cannot write.
+            mem = "6G" if card == "rtl8139" else "2G"
+            with Machine(args.iso, disk, mem=mem, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"{card},{CARD}")) as vm:
                 wrong = works_again(vm.boot(), host)
                 check(f"{card}: TLS works, the policy holds", not wrong, str(wrong))
                 wrong = kill_and_check(vm, host, "e1000_driver")
