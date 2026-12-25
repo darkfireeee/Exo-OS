@@ -52,9 +52,9 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |
 | Messages | Un message réveille tout de suite son destinataire, même sur un autre cœur ; celui qui attend le réseau est prévenu ; le travail du noyau pour chacun est compté et borné | `ipc-speed`, `security-audit` (VAR-39, VAR-40) |
 | Mémoire | Toute la mémoire sert, au-delà de 4 Gio aussi ; un programme peut en prendre la plus grande part et faire un `fork` | `memory` |
-| Sécurité | 47 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Sécurité | 48 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
 | Place du noyau | Différente à chaque démarrage, dans la moitié haute ; rien n'est à la fois modifiable et exécutable ; la table d'un programme n'a que l'entrée du noyau | `kernel-place`, `security-audit` (VAR-36) |
-| Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs, et changent de cœur plutôt que d'attendre ; le contrôle des appels système ne se fait plus un cœur à la fois | `security-audit` (VAR-30, VAR-42, VAR-43), `load` |
+| Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs, et changent de cœur plutôt que d'attendre ; plusieurs cœurs travaillent ensemble dans le noyau : mémoire, fichiers déjà lus, tubes, sockets, messages | `security-audit` (VAR-30, VAR-42 à VAR-44), `load` |
 | Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |
 | Arrêt | `poweroff` et `reboot` enregistrent tout ; le journal dit si la machine s'est mal arrêtée | `stop-and-journal` |
 | Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` | `verified-boot` |
