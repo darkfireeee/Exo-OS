@@ -102,6 +102,7 @@ struct NetworkService {
     isolation: IsolationState,
     bootstrapped: bool,
     ticks: u64,
+    last_tick_ms: u64,
     unsupported_msg_ops: u64,
     reported_no_hardware_route: bool,
     pending_arp: PendingArpPacket,
@@ -133,6 +134,7 @@ impl NetworkService {
             isolation: IsolationState::new(),
             bootstrapped: false,
             ticks: 0,
+            last_tick_ms: 0,
             unsupported_msg_ops: 0,
             reported_no_hardware_route: false,
             pending_arp: PendingArpPacket::empty(),
@@ -190,8 +192,19 @@ impl NetworkService {
         self.bootstrapped = true;
     }
 
+    /// [`Self::tick`], if there has been none for a while: questions that change nothing must not stop the clocks of
+    /// the connections, whatever their number.
+    fn tick_if_late(&mut self) {
+        const LATE_MS: u64 = 5;
+        if monotonic_ms().saturating_sub(self.last_tick_ms) >= LATE_MS {
+            self.tick();
+        }
+    }
+
     fn tick(&mut self) {
-        self.ticks = self.ticks.saturating_add(1);
+        self.last_tick_ms = monotonic_ms();
+        // Of 20 ms each, whatever the number of messages.
+        self.ticks = (self.last_tick_ms / 20).max(1);
         // Always pump loopback interface first (even without hardware NIC).
         let _ = self.iface.poll_loopback();
         self.iface.end_closed();
@@ -402,50 +415,33 @@ impl NetworkService {
         }
     }
 
-    fn dispatch_raw_call(
-        &mut self,
-        payload: &[u8],
-    ) -> (NetReply, [u8; NET_INLINE_DATA_MAX], usize) {
+    /// Answers a program. What it asked for goes on in [`Self::after_answer`], once it has its answer.
+    fn dispatch_raw_call(&mut self, payload: &[u8]) -> (NetReply, [u8; NET_INLINE_DATA_MAX], usize) {
+        let nothing = [0; NET_INLINE_DATA_MAX];
         let Some(msg) = parse_net_msg(payload) else {
-            return (
-                NetReply::error(exo_syscall_abi::EINVAL),
-                [0; NET_INLINE_DATA_MAX],
-                0,
-            );
+            return (NetReply::error(exo_syscall_abi::EINVAL), nothing, 0);
         };
-        let data = if payload.len() > core::mem::size_of::<NetMsg>() {
-            &payload[core::mem::size_of::<NetMsg>()..]
-        } else {
-            &[]
-        };
+        let data = payload.get(core::mem::size_of::<NetMsg>()..).unwrap_or(&[]);
         match msg.opcode {
-            NET_OP_SENDTO | NET_OP_SENDMSG => {
-                let reply = self.handle_sendto_data(msg, data);
-                self.tick();
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
-            }
             NET_OP_RECVFROM | NET_OP_RECVMSG => {
-                self.tick();
-                let result = self.handle_recvfrom_data(msg);
-                self.tick();
-                result
+                self.tick_if_late();
+                self.handle_recvfrom_data(msg)
             }
-            NET_OP_POLL => {
-                self.tick();
-                let reply = self.handle_poll(msg);
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
+            NET_OP_POLL | NET_OP_ACCEPT => {
+                self.tick_if_late();
+                (self.dispatch(msg, data), nothing, 0)
             }
-            NET_OP_ACCEPT => {
-                self.tick();
-                let reply = self.handle_accept(msg);
-                self.tick();
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
+            _ => (self.dispatch(msg, data), nothing, 0),
+        }
+    }
+
+    /// Sends, and does all that the last request needs. The program has its answer, and may already run.
+    fn after_answer(&mut self, payload: &[u8]) {
+        match parse_net_msg(payload).map(|msg| msg.opcode) {
+            Some(NET_OP_HANDSHAKE | NET_OP_POLL | NET_OP_GETSOCKNAME | NET_OP_GETPEERNAME | NET_OP_GETSOCKOPT) | None => {
+                self.tick_if_late();
             }
-            _ => {
-                let reply = self.dispatch(msg, data);
-                self.tick();
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
-            }
+            Some(_) => self.tick(),
         }
     }
 
@@ -1096,6 +1092,7 @@ static NETWORK_SERVICE: Mutex<NetworkService> = Mutex::new(NetworkService::new()
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     register_endpoint();
+    smoltcp_iface::read_clock();
     {
         let mut service = NETWORK_SERVICE.lock();
         service.sockets.set_port_secret(smoltcp_iface::random_u64());
@@ -1104,7 +1101,9 @@ pub extern "C" fn _start() -> ! {
 
     let mut raw = [0u8; RAW_MSG_SIZE];
     loop {
-        let n = match recv_raw(&mut raw) {
+        let received = recv_raw(&mut raw);
+        smoltcp_iface::read_clock();
+        let n = match received {
             Ok(n) => n,
             Err(_) => {
                 let mut service = NETWORK_SERVICE.lock();
@@ -1128,6 +1127,7 @@ pub extern "C" fn _start() -> ! {
             } else {
                 send_rpc_reply_with_data(call.reply_ep, call.cookie, &reply, &data[..data_len])
             };
+            NETWORK_SERVICE.lock().after_answer(call.payload);
         } else if let Some(ctrl) = parse_policy_ctrl(&raw[..n]) {
             NETWORK_SERVICE.lock().handle_policy_ctrl(ctrl);
         } else if let Some(ctrl) = parse_driver_ctrl(&raw[..n]) {
@@ -1138,16 +1138,9 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
+/// The time when the last message arrived.
 fn monotonic_ms() -> u64 {
-    let mut ts = [0i64; 2];
-    // SAFETY: `ts` is a valid, writable 16-byte `timespec` on the stack.
-    let rc = unsafe {
-        exo_syscall_abi::syscall2(exo_syscall_abi::SYS_CLOCK_GETTIME, 1, ts.as_mut_ptr() as u64)
-    };
-    if rc != 0 || ts[0] < 0 || ts[1] < 0 {
-        return 0;
-    }
-    (ts[0] as u64).saturating_mul(1_000).saturating_add(ts[1] as u64 / 1_000_000)
+    smoltcp_iface::now_ms()
 }
 
 /// A line of the journal, cut if it is too long.

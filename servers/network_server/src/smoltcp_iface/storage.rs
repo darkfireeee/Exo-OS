@@ -1,6 +1,7 @@
 use super::SOCKET_STORAGE_LEN;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU64, Ordering};
 use exo_syscall_abi as syscall;
 use exo_syscall_abi::Ip;
 use smoltcp::socket::{icmp, raw, tcp, udp};
@@ -80,23 +81,34 @@ static ICMP_BUFFERS: IcmpBuffers = IcmpBuffers {
     tx_payload: UnsafeCell::new([[0u8; ICMP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
 };
 
-pub(super) fn smoltcp_now_ms(fallback: u64) -> Instant {
+/// Milliseconds since the start, when the last message arrived.
+static NOW_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads the clock, once for each message: the work that follows takes less than a millisecond, and used to read it
+/// for each packet. Gives the time in milliseconds.
+pub(crate) fn read_clock() -> u64 {
     let mut ts = Timespec::default();
-    let rc = unsafe {
-        syscall::syscall2(
-            syscall::SYS_CLOCK_GETTIME,
-            CLOCK_MONOTONIC,
-            &mut ts as *mut Timespec as u64,
-        )
-    };
+    // SAFETY: the kernel fills `ts`.
+    let rc = unsafe { syscall::syscall2(syscall::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &mut ts as *mut Timespec as u64) };
     if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        let ms = (ts.tv_sec as u64)
-            .saturating_mul(1_000)
-            .saturating_add((ts.tv_nsec as u64) / 1_000_000);
-        Instant::from_millis(ms.min(i64::MAX as u64) as i64)
-    } else {
-        Instant::from_millis(fallback.min(i64::MAX as u64) as i64)
+        let ms = (ts.tv_sec as u64).saturating_mul(1_000).saturating_add((ts.tv_nsec as u64) / 1_000_000);
+        NOW_MS.store(ms, Ordering::Relaxed);
     }
+    NOW_MS.load(Ordering::Relaxed)
+}
+
+/// The time of the last [`read_clock`].
+pub(crate) fn now_ms() -> u64 {
+    NOW_MS.load(Ordering::Relaxed)
+}
+
+/// The time of [`read_clock`], or `fallback` if there is no clock.
+pub(super) fn smoltcp_now_ms(fallback: u64) -> Instant {
+    let ms = match NOW_MS.load(Ordering::Relaxed) {
+        0 => fallback,
+        ms => ms,
+    };
+    Instant::from_millis(ms.min(i64::MAX as u64) as i64)
 }
 
 /// A random number of the kernel, mixed with the time if it has none to give.

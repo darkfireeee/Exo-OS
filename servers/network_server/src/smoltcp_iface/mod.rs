@@ -10,7 +10,7 @@ mod phy_dev;
 mod socket_io;
 mod storage;
 
-pub(crate) use storage::random_u64;
+pub(crate) use storage::{now_ms, random_u64, read_clock};
 
 use crate::ndp::Autoconf;
 use crate::socket_table::{SocketSnapshot, MAX_SOCKETS};
