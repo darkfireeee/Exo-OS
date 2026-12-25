@@ -23,8 +23,16 @@ LIMITS = {
     "question to a server": 32.0,
     "two programs, two processors": 30.0,
     "through a pipe": 20.0,
+    "TCP, a question in two parts": 600.0,
+    # Nine others hold the four processors, and ask the same server.
+    "question among the selfish": 50.0,
 }
-LEAST_MIB_PER_SECOND = 30.0
+# In MiB per second, at least.
+SPEEDS = {"TCP inside the machine": 110.0, "TCP, 16 KiB at a time": 100.0, "TCP, 1 KiB at a time": 11.0}
+# Ways to wait for the network, and the time to see what comes: nobody looks from time to time.
+WAKES = ("a connection for accept", "bytes for a read", "bytes for poll", "more bytes for epoll", "two readers",
+         "room for a write", "the end for a read", "a datagram")
+LONGEST_WAKE = 900
 
 
 def measure(iso: Path, disk: Path, cores: int) -> str:
@@ -54,12 +62,19 @@ def main() -> int:
         ok = half <= limit and most <= 2 * limit
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {half} us, 95 % under {most} (limit {limit})")
-    found = re.search(r"ipc: TCP inside the machine: ([0-9.]+) MiB/s", out)
-    speed = float(found[1]) if found else 0.0
-    failed += speed < LEAST_MIB_PER_SECOND
-    print(f"{'PASS' if speed >= LEAST_MIB_PER_SECOND else 'FAIL'}  TCP inside the machine: {speed} MiB/s (at least {LEAST_MIB_PER_SECOND})")
+    for name, least in SPEEDS.items():
+        found = re.search(rf"ipc: {name}: ([0-9.]+) MiB/s", out)
+        speed = float(found[1]) if found else 0.0
+        failed += speed < least
+        print(f"{'PASS' if speed >= least else 'FAIL'}  {name}: {speed} MiB/s (at least {least})")
+    for name in WAKES:
+        found = re.search(rf"ipc: wake, {name}: ([0-9]+) us", out)
+        time = int(found[1]) if found else None
+        ok = time is not None and time <= LONGEST_WAKE
+        failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  wake, {name}: {time} us (limit {LONGEST_WAKE})")
     if failed:
-        print(out[-1500:])
+        print(out[-2500:])
     print(f"ipc speed: {'PASS' if not failed else f'{failed} FAILED'}")
     return 1 if failed else 0
 

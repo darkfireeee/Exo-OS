@@ -1,5 +1,6 @@
 mod connections;
 mod cores;
+mod crowd;
 mod devices;
 mod inet6;
 mod ipc_speed;
