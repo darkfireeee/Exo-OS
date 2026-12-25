@@ -22,7 +22,7 @@ pub use rules::{
 
 pub use syscall_audit::{
     audit_capability_deny, audit_file_deny, audit_syscall_entry, audit_syscall_exit,
-    syscall_audit_stats, AuditVerdict,
+    syscall_audit_stats, AuditVerdict, AuditedCall,
 };
 
 /// Initializes the audit subsystem.

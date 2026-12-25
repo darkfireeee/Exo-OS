@@ -36,7 +36,7 @@ use crate::arch::x86_64::cpu::tsc::read_tsc;
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::scheduler::core::switch::current_thread_raw;
 use crate::security::audit::syscall_audit::{
-    audit_syscall_entry, audit_syscall_exit, AuditVerdict,
+    audit_syscall_entry, audit_syscall_exit, AuditVerdict, AuditedCall,
 };
 use crate::syscall::compat::linux::translate_linux_nr;
 use crate::syscall::fast_path::try_fast_path;
@@ -47,17 +47,10 @@ use crate::syscall::table::get_handler;
 // Main dispatch entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Pairs `audit_syscall_exit` with ExoLedger process-lifecycle auditing so
-/// fast-path and early-return paths (`fork`/`vfork`/`clone`/`execve`) never leak context slots.
+/// Pairs `audit_syscall_exit` with the audit of the life of processes.
 #[inline]
-fn finish_audited_syscall(
-    effective_nr: u64,
-    caller_pid: u32,
-    caller_tid: u32,
-    caller_uid: u16,
-    result: i64,
-) {
-    audit_syscall_exit(caller_tid, result);
+fn finish_audited_syscall(effective_nr: u64, call: &AuditedCall, result: i64) {
+    audit_syscall_exit(call, result);
     let is_critical_syscall = effective_nr == crate::syscall::numbers::SYS_EXECVE
         || effective_nr == crate::syscall::numbers::SYS_CLONE
         || effective_nr == crate::syscall::numbers::SYS_FORK
@@ -71,9 +64,9 @@ fn finish_audited_syscall(
         };
         log_event(
             AuditCategory::Process,
-            caller_pid,
-            caller_tid,
-            caller_uid,
+            call.pid,
+            call.tid,
+            call.uid,
             effective_nr as u32,
             result as i32,
             outcome,
@@ -138,7 +131,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             (pid, tcb.tid as u32, uid)
         }
     };
-    match audit_syscall_entry(nr as u32, caller_pid, caller_tid, caller_uid) {
+    let (verdict, call) = audit_syscall_entry(nr as u32, caller_pid, caller_tid, caller_uid);
+    match verdict {
         AuditVerdict::Allow => {}
         AuditVerdict::DenyEperm => {
             frame.rax = crate::syscall::numbers::EPERM as u64;
@@ -186,7 +180,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
                 0,
             );
             frame.rax = crate::syscall::numbers::EPERM as u64;
-            audit_syscall_exit(caller_tid, crate::syscall::numbers::EPERM as i64);
+            audit_syscall_exit(&call, crate::syscall::numbers::EPERM as i64);
             post_dispatch(frame, tsc_start);
             return;
         }
@@ -197,7 +191,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if let Some(result) = try_fast_path(nr, arg1, arg2, arg3, arg4, arg5, arg6) {
         stats::inc_fast_path();
         frame.rax = result as u64;
-        audit_syscall_exit(caller_tid, result);
+        audit_syscall_exit(&call, result);
         post_dispatch(frame, tsc_start);
         return;
     }
@@ -214,7 +208,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [5] Special case rt_sigreturn — needs access to arch frame ────────
     if effective_nr == crate::syscall::numbers::SYS_RT_SIGRETURN {
         handle_sigreturn_inplace(frame);
-        audit_syscall_exit(caller_tid, frame.rax as i64);
+        audit_syscall_exit(&call, frame.rax as i64);
         post_dispatch(frame, tsc_start);
         return;
     }
@@ -226,7 +220,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             handle_fork_like_inplace(frame, crate::process::lifecycle::fork::ForkFlags::default());
         stats::syscall_trace(b"sys_fork: result\n");
         frame.rax = result as u64;
-        finish_audited_syscall(effective_nr, caller_pid, caller_tid, caller_uid, result);
+        finish_audited_syscall(effective_nr, &call, result);
         post_dispatch_defer_resched(frame, tsc_start);
         stats::syscall_trace(b"sys_fork: post\n");
         return;
@@ -240,7 +234,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             ),
         );
         frame.rax = result as u64;
-        finish_audited_syscall(effective_nr, caller_pid, caller_tid, caller_uid, result);
+        finish_audited_syscall(effective_nr, &call, result);
         post_dispatch_defer_resched(frame, tsc_start);
         return;
     }
@@ -248,7 +242,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if effective_nr == crate::syscall::numbers::SYS_CLONE {
         let result = handle_clone_inplace(frame);
         frame.rax = result as u64;
-        finish_audited_syscall(effective_nr, caller_pid, caller_tid, caller_uid, result);
+        finish_audited_syscall(effective_nr, &call, result);
         post_dispatch_defer_resched(frame, tsc_start);
         return;
     }
@@ -256,13 +250,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [5c] Special case execve — modifies frame to jump to new binary ────
     if effective_nr == crate::syscall::numbers::SYS_EXECVE {
         handle_execve_inplace(frame);
-        finish_audited_syscall(
-            effective_nr,
-            caller_pid,
-            caller_tid,
-            caller_uid,
-            frame.rax as i64,
-        );
+        finish_audited_syscall(effective_nr, &call, frame.rax as i64);
         // No post_dispatch after successful execve (new image). On
         // failure, the process continues in the old image and must deliver
         // its pending signals before returning to userspace.
@@ -288,7 +276,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     frame.rax = result as u64;
 
     // ── [8b] + [8c] Audit syscall exit & ExoLedger critical syscall logging ─
-    finish_audited_syscall(effective_nr, caller_pid, caller_tid, caller_uid, result);
+    finish_audited_syscall(effective_nr, &call, result);
 
     // ── [9] Post-dispatch: signal pending + instrumentation ───────────────
     post_dispatch(frame, tsc_start);
