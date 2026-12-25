@@ -241,8 +241,9 @@ pub fn run_security_helper(args: &[String]) -> ! {
         }
         Some("sec-var23-bystander") => {
             // A small program that keeps asking for pages while there are none left.
-            // Four programs fill the whole memory: the more there is, the longer it takes.
-            let deadline = Instant::now() + Duration::from_secs(60 + 30 * (memory(TOTAL) >> 30));
+            // Four programs fill the whole memory: the more there is, the longer it takes. Only there to end one day:
+            // a slow computer needs 90 seconds for 2 GiB.
+            let deadline = Instant::now() + Duration::from_secs(120 + 60 * (memory(TOTAL) >> 30));
             let mut turn = 0u8;
             loop {
                 turn = turn.wrapping_add(1) | 1;
