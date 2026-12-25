@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -26,6 +27,10 @@ KEYS = {
 }
 BLOCK = "disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16"
 PROMPT = re.compile(rb"exosh:[^\r\n]*\$")
+
+
+# `verify_base.py` looks for these words.
+QEMU_CRASHED = "QEMU itself crashed"
 
 
 class GuestError(RuntimeError):
@@ -127,8 +132,12 @@ class Machine:
 
     def _qmp(self, command: str, arguments: dict | None = None) -> None:
         request = {"execute": command} | ({"arguments": arguments} if arguments else {})
-        self.qmp.sendall((json.dumps(request) + "\r\n").encode())
-        self.qmp.recv(65536)
+        try:
+            self.qmp.sendall((json.dumps(request) + "\r\n").encode())
+            self.qmp.recv(65536)
+        except OSError as err:
+            time.sleep(0.5)
+            raise GuestError("the machine stopped" if self.is_off() else f"QEMU does not answer: {err}") from err
 
     def monitor(self, line: str) -> str:
         return monitor(self.qmp, line)
@@ -136,12 +145,21 @@ class Machine:
     def log(self) -> bytes:
         return ANSI.sub(b"", self.e9.read_bytes()) if self.e9.exists() else b""
 
+    def is_off(self) -> bool:
+        """The machine has stopped. A crash of QEMU is not a machine that stops: whatever a guest does, QEMU must
+        not follow a wrong pointer."""
+        code = self.proc.poll()
+        if code in (-signal.SIGSEGV, -signal.SIGABRT):
+            raise GuestError(f"{QEMU_CRASHED} ({signal.Signals(-code).name}): "
+                             + (self.work / "qemu.log").read_text(errors="replace")[-300:])
+        return code is not None
+
     def wait(self, needle: bytes, timeout: float, start: int = 0) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if needle in self.log()[start:]:
                 return True
-            if self.proc.poll() is not None:
+            if self.is_off():
                 return False
             time.sleep(0.2)
         return False
@@ -198,7 +216,7 @@ class Machine:
             if PROMPT.search(out):
                 lines = out.decode("utf-8", "replace").replace("\r", "\n").split("\n")
                 return "\n".join(line.strip() for line in lines[:-1] if line.strip())
-            if self.proc.poll() is not None:
+            if self.is_off():
                 raise GuestError(f"the machine stopped during {text!r}")
             time.sleep(0.05)
         raise GuestError(f"no answer to {text!r}: {self.log()[-300:].decode('utf-8', 'replace')}")

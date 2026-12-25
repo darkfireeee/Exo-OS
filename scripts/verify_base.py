@@ -174,6 +174,16 @@ def checks() -> list[Check]:
 
 
 def run(check: Check) -> tuple[bool, str, float]:
+    """Runs a check. A crash of QEMU says nothing of Exo-OS: the check is run once more, and the report says so."""
+    ok, detail, seconds = run_once(check)
+    crash = re.search(r"QEMU itself crashed \(\w+\)", (OUT / f"{check.name}.log").read_text(errors="replace"))
+    if ok or not crash:
+        return ok, detail, seconds
+    ok, detail, more = run_once(check)
+    return ok, f"{detail} [second try: {crash[0]} during the first one]".strip(), seconds + more
+
+
+def run_once(check: Check) -> tuple[bool, str, float]:
     start = time.time()
     log = OUT / f"{check.name}.log"
     with log.open("w") as out:
