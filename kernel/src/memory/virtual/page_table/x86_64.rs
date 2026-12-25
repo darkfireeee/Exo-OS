@@ -269,6 +269,11 @@ impl Default for PageTable {
 }
 
 impl PageTable {
+    /// Takes the entries of programs from another table of the first level.
+    pub fn copy_user_half(&mut self, source: &Self) {
+        self.entries[..256].copy_from_slice(&source.entries[..256]);
+    }
+
     /// Creates an empty table (all entries = 0).
     pub const fn new() -> Self {
         PageTable {

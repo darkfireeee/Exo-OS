@@ -125,9 +125,7 @@ pub unsafe fn sync_user_region_to_shadow(source_pml4_phys: PhysAddr, user_pml4_p
     }
     let source_pml4 = phys_to_table_ref(source_pml4_phys);
     let user_pml4 = phys_to_table_mut(user_pml4_phys);
-    for i in 0..256 {
-        user_pml4[i] = source_pml4[i];
-    }
+    user_pml4.copy_user_half(source_pml4);
 }
 
 const TABLE_FLAGS: u64 = PageTableEntry::FLAG_PRESENT | PageTableEntry::FLAG_WRITABLE;

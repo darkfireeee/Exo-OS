@@ -8,9 +8,10 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::size_classes::{heap_size_class_for, HEAP_LARGE_THRESHOLD, HEAP_SIZE_CLASSES};
+use super::size_classes::HEAP_LARGE_THRESHOLD;
 use crate::memory::core::constants::PAGE_SIZE;
 use crate::memory::core::{AllocError, AllocFlags};
+use crate::memory::physical::allocator::slab::size_class_for;
 use crate::memory::physical::allocator::slub::SLUB_CACHES;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -105,8 +106,7 @@ pub fn alloc(size: usize, align: usize, flags: AllocFlags) -> Result<NonNull<u8>
     let backend = backend_for(user_size, align);
     if backend == AllocBackend::Slub {
         // Small allocation via SLUB
-        let sc_entry = heap_size_class_for(user_size).ok_or(AllocError::InvalidParams)?;
-        let slab_idx = HEAP_SIZE_CLASSES[sc_entry].slab_idx;
+        let slab_idx = size_class_for(user_size).ok_or(AllocError::InvalidParams)?;
         match SLUB_CACHES[slab_idx].alloc(flags) {
             Ok(ptr) => {
                 HEAP_STATS.small_allocs.fetch_add(1, Ordering::Relaxed);
@@ -189,11 +189,9 @@ pub unsafe fn free(ptr: NonNull<u8>, size: usize, align: usize) {
     }
 
     if user_size <= HEAP_LARGE_THRESHOLD {
-        let sc_entry = match heap_size_class_for(user_size) {
-            Some(i) => i,
-            None => return,
+        let Some(slab_idx) = size_class_for(user_size) else {
+            return;
         };
-        let slab_idx = HEAP_SIZE_CLASSES[sc_entry].slab_idx;
         SLUB_CACHES[slab_idx].free(ptr);
         HEAP_STATS.small_frees.fetch_add(1, Ordering::Relaxed);
         // Decrement simply; stats may briefly underestimate under

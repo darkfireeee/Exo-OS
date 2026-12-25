@@ -9,6 +9,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
+use crate::memory::core::constants::{SLAB_MAX_OBJ_SIZE, SLAB_MIN_OBJ_SIZE};
 use crate::memory::core::layout::PHYS_MAP_BASE;
 use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr, CACHE_LINE_SIZE, PAGE_SIZE};
 
@@ -58,14 +59,22 @@ pub const N_SIZE_CLASSES: usize = 9;
 /// Returns size class index for `size` bytes,
 /// or `None` if `size` exceeds 2 KiB.
 #[inline]
-pub fn size_class_for(size: usize) -> Option<usize> {
-    for (i, sc) in SIZE_CLASSES.iter().enumerate() {
-        if size <= sc.size {
-            return Some(i);
-        }
+pub const fn size_class_for(size: usize) -> Option<usize> {
+    if size > SLAB_MAX_OBJ_SIZE {
+        return None;
     }
-    None
+    let size = if size < SLAB_MIN_OBJ_SIZE { SLAB_MIN_OBJ_SIZE } else { size };
+    Some((size.next_power_of_two().trailing_zeros() - SLAB_MIN_OBJ_SIZE.trailing_zeros()) as usize)
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < N_SIZE_CLASSES {
+        assert!(SIZE_CLASSES[i].size == SLAB_MIN_OBJ_SIZE << i, "each size is twice the one before");
+        i += 1;
+    }
+    assert!(SIZE_CLASSES.len() == N_SIZE_CLASSES && SIZE_CLASSES[N_SIZE_CLASSES - 1].size == SLAB_MAX_OBJ_SIZE);
+};
 
 /// Allocates a backing page for slab/slub.
 ///
