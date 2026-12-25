@@ -593,6 +593,7 @@ name = "exo-e1000-driver"
 version = "0.2.0"
 dependencies = [
  "exo-network-common",
+ "exo-realtek",
  "exo-srv-rt",
 ]
 
@@ -854,6 +855,10 @@ version = "0.2.0"
 dependencies = [
  "exo-srv-rt",
 ]
+
+[[package]]
+name = "exo-realtek"
+version = "0.2.0"
 
 [[package]]
 name = "exo-ring1-unit"

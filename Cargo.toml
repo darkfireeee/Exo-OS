@@ -21,6 +21,7 @@ members = [
     "drivers/network/common",
     "drivers/network/e1000",
     "drivers/network/loopback",
+    "drivers/network/realtek",
     "drivers/network/virtio_net",
     "drivers/storage/virtio_blk",
     "drivers/storage/nvme",

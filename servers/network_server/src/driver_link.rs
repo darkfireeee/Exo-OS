@@ -1,6 +1,6 @@
 use exo_syscall_abi as syscall;
 
-use crate::buf_pool::{NetBufPool, RX_POOL_SIZE, VIRTIO_NET_HDR_SIZE_MODERN};
+use crate::buf_pool::{NetBufPool, PACKET_OFFSET, RX_POOL_SIZE};
 use crate::protocol::{
     DriverInitMsg, RxReleaseMsg, TxSubmitMsg, NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY,
     NET_CTRL_RX_RELEASE, NET_CTRL_TX_SUBMIT,
@@ -257,7 +257,7 @@ fn init_single_endpoint(endpoint: u64, pool: &NetBufPool) -> bool {
         pool_count: RX_POOL_SIZE as u32,
         rx_base_iova: pool.rx_base_iova(),
         tx_base_iova: pool.tx_base_iova(),
-        hdr_size: VIRTIO_NET_HDR_SIZE_MODERN as u32,
+        hdr_size: PACKET_OFFSET as u32,
         _pad: 0,
     };
     let payload = unsafe {

@@ -20,14 +20,15 @@ pub const E1000_MMIO_SIZE_FALLBACK: u64 = 128 * 1024;
 #[derive(Clone, Copy)]
 pub struct PciDevice {
     pub bdf_raw: u32,
+    /// The window of registers that the driver uses.
     pub bar0_phys: u64,
     pub bar0_size: u64,
     pub bar0_virt: *mut u8,
     pub irq_line: u8,
 }
 
-/// The first Ethernet card of the machine that this driver knows.
-fn find_card() -> Option<syscall::PciDeviceInfo> {
+/// The first Ethernet card of a vendor for which `wanted` answers: with what, and the card.
+pub fn find_card<T>(vendor: u16, wanted: impl Fn(&syscall::PciDeviceInfo) -> Option<T>) -> Option<(T, syscall::PciDeviceInfo)> {
     const NETWORK: u64 = 2;
     const ETHERNET: u64 = 0;
     for index in 0..16u64 {
@@ -35,21 +36,29 @@ fn find_card() -> Option<syscall::PciDeviceInfo> {
         let to = &mut info as *mut syscall::PciDeviceInfo as u64;
         // SAFETY: the kernel fills `info`.
         let rc = unsafe {
-            syscall::syscall6(syscall::SYS_PCI_FIND_DEVICE, E1000_VENDOR_ID as u64, 0, NETWORK, ETHERNET, index, to)
+            syscall::syscall6(syscall::SYS_PCI_FIND_DEVICE, vendor.into(), 0, NETWORK, ETHERNET, index, to)
         };
         if rc < 0 {
             return None;
         }
-        if E1000_DEVICES.contains(&info.device_id) {
-            return Some(info);
+        if let Some(answer) = wanted(&info) {
+            return Some((answer, info));
         }
     }
     None
 }
 
 pub fn discover_and_map() -> Result<PciDevice, i64> {
-    let info = find_card().ok_or(syscall::ENOENT)?;
-    if info.bar0_phys == 0 || info.bar0_kind != 0 {
+    let known = |info: &syscall::PciDeviceInfo| E1000_DEVICES.contains(&info.device_id).then_some(());
+    let ((), info) = find_card(E1000_VENDOR_ID, known).ok_or(syscall::ENOENT)?;
+    let size = if info.bar0_size == 0 { E1000_MMIO_SIZE_FALLBACK } else { info.bar0_size };
+    claim_and_map(&info, syscall::PciBarInfo { size, ..info.bars[0] })
+}
+
+/// Takes the card for this process, with this window of registers.
+pub fn claim_and_map(info: &syscall::PciDeviceInfo, window: syscall::PciBarInfo) -> Result<PciDevice, i64> {
+    const MEMORY: u8 = 0;
+    if window.phys == 0 || window.kind != MEMORY {
         return Err(syscall::ENODEV);
     }
 
@@ -57,11 +66,6 @@ pub fn discover_and_map() -> Result<PciDevice, i64> {
         | ((info.bus as u32) << 8)
         | ((info.device as u32) << 3)
         | info.function as u32;
-    let size = if info.bar0_size == 0 {
-        E1000_MMIO_SIZE_FALLBACK
-    } else {
-        info.bar0_size
-    };
     let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
     if pid <= 0 {
         return Err(syscall::EACCES);
@@ -70,8 +74,8 @@ pub fn discover_and_map() -> Result<PciDevice, i64> {
     let claim = unsafe {
         syscall::syscall5(
             syscall::SYS_PCI_CLAIM,
-            info.bar0_phys,
-            size,
+            window.phys,
+            window.size,
             pid as u64,
             bdf_raw as u64,
             1,
@@ -81,7 +85,7 @@ pub fn discover_and_map() -> Result<PciDevice, i64> {
         return Err(claim);
     }
 
-    let mapped = unsafe { syscall::syscall2(syscall::SYS_MMIO_MAP, info.bar0_phys, size) };
+    let mapped = unsafe { syscall::syscall2(syscall::SYS_MMIO_MAP, window.phys, window.size) };
     if mapped < 0 {
         return Err(mapped);
     }
@@ -98,8 +102,8 @@ pub fn discover_and_map() -> Result<PciDevice, i64> {
 
     Ok(PciDevice {
         bdf_raw,
-        bar0_phys: info.bar0_phys,
-        bar0_size: size,
+        bar0_phys: window.phys,
+        bar0_size: window.size,
         bar0_virt: mapped as u64 as *mut u8,
         irq_line: info.irq_line,
     })

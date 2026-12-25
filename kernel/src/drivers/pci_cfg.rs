@@ -550,6 +550,28 @@ pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
     None
 }
 
+/// True if the pages of these registers have those of another function too: small windows can be packed.
+pub fn has_registers_of_another(own: PciBdf, start: u64, size: u64) -> bool {
+    use crate::exophoenix::stage0;
+    let pages = start & !0xFFF..(start + size).next_multiple_of(4096);
+    let all = (0..stage0::b_device_count()).filter_map(stage0::b_device);
+    let others = all.map(|device| (PciBdf { bus: device.bus, dev: device.device, func: device.function }, device.header_type));
+    others.filter(|&(bdf, header)| bdf != own && header & 0x7F == 0).any(|(bdf, _)| {
+        let window = |index: u16| u64::from(pci_cfg_read32(bdf, 0x10 + 4 * index));
+        let mut index = 0;
+        core::iter::from_fn(|| {
+            const PORTS: u64 = 1;
+            const WIDE: u64 = 0b100;
+            let low = (index < 6).then(|| window(index))?;
+            let is_wide = low & (PORTS | 0b110) == WIDE && index < 5;
+            let base = low & !0xF | if is_wide { window(index + 1) << 32 } else { 0 };
+            index += 1 + u16::from(is_wide);
+            Some(low & PORTS == 0 && base != 0 && pages.contains(&base))
+        })
+        .any(|is_there| is_there)
+    })
+}
+
 fn bdf_of(device: &PciDeviceInfo) -> PciBdf {
     PciBdf { bus: device.bus, dev: device.device, func: device.function }
 }

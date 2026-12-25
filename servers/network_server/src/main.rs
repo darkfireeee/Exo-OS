@@ -18,7 +18,7 @@ mod smoltcp_iface;
 mod transient_drain;
 mod virtio_device;
 
-use buf_pool::{NetBufPool, VIRTIO_NET_HDR_SIZE_MODERN};
+use buf_pool::{NetBufPool, PACKET_OFFSET};
 use dhcp::DhcpAction;
 use driver_link::DriverLink;
 use transient_drain::IsolationState;
@@ -159,7 +159,7 @@ impl NetworkService {
             }
         }
 
-        self.pool = match NetBufPool::init(VIRTIO_NET_HDR_SIZE_MODERN) {
+        self.pool = match NetBufPool::init(PACKET_OFFSET) {
             Ok(pool) => {
                 debug_write(b"network_server: pool ready\n");
                 pool

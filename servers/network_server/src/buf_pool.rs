@@ -5,10 +5,9 @@ use exo_syscall_abi as syscall;
 pub const PAGE_SIZE: usize = 4096;
 pub const RX_POOL_SIZE: usize = 256;
 pub const TX_POOL_SIZE: usize = 256;
-pub const VIRTIO_NET_HDR_SIZE_LEGACY: usize = 10;
-pub const VIRTIO_NET_HDR_SIZE_MRGBUF: usize = 12;
-pub const VIRTIO_NET_HDR_SIZE_MODERN: usize = 12;
-
+/// Where a packet starts in its page: the cards of Realtek want a multiple of 8, and VirtIO puts a header of
+/// 12 bytes just before.
+pub const PACKET_OFFSET: usize = 16;
 
 pub struct NetBufPool {
     rx_base_virt: u64,
@@ -27,7 +26,7 @@ impl NetBufPool {
             rx_base_iova: 0,
             tx_base_virt: 0,
             tx_base_iova: 0,
-            hdr_size: VIRTIO_NET_HDR_SIZE_MODERN,
+            hdr_size: PACKET_OFFSET,
             ready: false,
             tx_alloc: [const { AtomicBool::new(false) }; TX_POOL_SIZE],
         }

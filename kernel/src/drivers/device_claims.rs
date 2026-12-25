@@ -11,7 +11,7 @@ use spin::RwLock;
 
 use crate::arch::x86_64::boot::memory_map::{MemoryRegionType, MEMORY_MAP, MEMORY_REGION_COUNT};
 use crate::arch::x86_64::irqs_off;
-use crate::memory::core::types::PhysAddr;
+use crate::memory::core::{types::PhysAddr, PAGE_SIZE};
 use crate::process::core::pid::Pid;
 use crate::process::PROCESS_REGISTRY;
 
@@ -155,6 +155,11 @@ pub fn sys_pci_claim(
     }
 
     if is_taken(&claims, phys_base, size, bdf, d_pid) {
+        return Err(ClaimError::AlreadyClaimed);
+    }
+    // A driver sees whole pages: the registers of another card must not be there, whoever drives it.
+    let is_packed = |own| super::pci_cfg::has_registers_of_another(own, phys_base.as_u64(), size as u64);
+    if !size.is_multiple_of(PAGE_SIZE) && bdf.is_some_and(is_packed) {
         return Err(ClaimError::AlreadyClaimed);
     }
 
