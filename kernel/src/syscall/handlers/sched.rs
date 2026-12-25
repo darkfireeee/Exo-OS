@@ -2,6 +2,7 @@
 //!
 //! RULE SYS-03: THIN WRAPPERS ONLY.
 
+use crate::scheduler::smp::CpuSet;
 use crate::syscall::errno::{EFAULT, EINVAL, EPERM, ESRCH};
 use crate::syscall::validation::USER_ADDR_MAX;
 
@@ -377,66 +378,61 @@ pub fn sys_sched_rr_get_interval(
     0
 }
 
-/// `sched_getaffinity(pid, cpusetsize, mask_ptr)` -> bytes written or errno.
-pub fn sys_sched_getaffinity(
-    pid: u64,
-    cpusetsize: u64,
-    mask_ptr: u64,
-    _a4: u64,
-    _a5: u64,
-    _a6: u64,
-) -> i64 {
-    if cpusetsize < 8 || (cpusetsize & 7) != 0 {
-        return EINVAL;
+/// Words of a mask that this machine needs, and that the program gives or has room for.
+fn affinity_words(cpusetsize: u64) -> Result<usize, i64> {
+    let needed = crate::scheduler::smp::nr_cpus().div_ceil(64).clamp(1, 4);
+    match cpusetsize / 8 {
+        words if cpusetsize % 8 != 0 || words == 0 => Err(EINVAL),
+        words => Ok(needed.min(words as usize)),
     }
-    if mask_ptr == 0 || mask_ptr >= USER_ADDR_MAX {
-        return EFAULT;
-    }
-    let online_bits = crate::scheduler::smp::affinity::CpuSet::full().bits[0];
-    let mask = match with_target_tcb(pid, |_pcb, tcb| {
-        Ok(tcb.cpu_affinity_mask().bits[0] & online_bits)
-    }) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    if crate::syscall::validation::write_user_typed::<u64>(mask_ptr, mask).is_err() {
-        return EFAULT;
-    }
-    8
 }
 
-/// `sched_setaffinity(pid, cpusetsize, mask_ptr)` -> 0 or errno.
-pub fn sys_sched_setaffinity(
-    pid: u64,
-    cpusetsize: u64,
-    mask_ptr: u64,
-    _a4: u64,
-    _a5: u64,
-    _a6: u64,
-) -> i64 {
-    if cpusetsize < 8 || (cpusetsize & 7) != 0 {
-        return EINVAL;
-    }
-    if mask_ptr == 0 || mask_ptr >= USER_ADDR_MAX {
-        return EFAULT;
-    }
-    let Ok(mask) = crate::syscall::validation::read_user_typed::<u64>(mask_ptr) else {
-        return EFAULT;
+/// `sched_getaffinity(pid, cpusetsize, mask_ptr)` -> bytes written or errno.
+pub fn sys_sched_getaffinity(pid: u64, cpusetsize: u64, mask_ptr: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let get = || {
+        let words = affinity_words(cpusetsize)?;
+        if words < crate::scheduler::smp::nr_cpus().div_ceil(64) {
+            return Err(EINVAL);
+        }
+        if mask_ptr == 0 || mask_ptr >= USER_ADDR_MAX {
+            return Err(EFAULT);
+        }
+        let mask = with_target_tcb(pid, |_pcb, tcb| Ok(tcb.cpu_affinity_mask().and(&CpuSet::full())))?;
+        for (i, &word) in mask.bits[..words].iter().enumerate() {
+            crate::syscall::validation::write_user_typed::<u64>(mask_ptr + 8 * i as u64, word).map_err(|_| EFAULT)?;
+        }
+        Ok(8 * words as i64)
     };
-    let requested = crate::scheduler::smp::affinity::CpuSet::new([mask, 0, 0, 0])
-        .and(&crate::scheduler::smp::affinity::CpuSet::full());
-    if requested.is_empty() {
-        return EINVAL;
-    }
-    let (caller_pid, caller_euid, caller_priv) = caller_credentials();
-    match with_target_tcb(pid, |pcb, tcb| {
-        check_modify_permission(caller_pid, caller_euid, caller_priv, pcb)?;
-        // A thread stays on its processor (`scheduler/smp/placement.rs`).
-        if requested.test(tcb.current_cpu()) { Ok(0) } else { Err(EINVAL) }
-    }) {
-        Ok(v) => v,
-        Err(e) => e,
-    }
+    get().unwrap_or_else(|errno| errno)
+}
+
+/// `sched_setaffinity(pid, cpusetsize, mask_ptr)` -> 0 or errno. The thread is where it may be when this returns, if it
+/// is the one that asks.
+pub fn sys_sched_setaffinity(pid: u64, cpusetsize: u64, mask_ptr: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    let set = || {
+        let words = affinity_words(cpusetsize)?;
+        if mask_ptr == 0 || mask_ptr >= USER_ADDR_MAX {
+            return Err(EFAULT);
+        }
+        let mut bits = [0u64; 4];
+        for (i, word) in bits[..words].iter_mut().enumerate() {
+            *word = crate::syscall::validation::read_user_typed::<u64>(mask_ptr + 8 * i as u64).map_err(|_| EFAULT)?;
+        }
+        let requested = CpuSet::new(bits).and(&CpuSet::full());
+        if requested.is_empty() {
+            return Err(EINVAL);
+        }
+        let (caller_pid, caller_euid, caller_priv) = caller_credentials();
+        with_target_tcb(pid, |pcb, tcb| {
+            check_modify_permission(caller_pid, caller_euid, caller_priv, pcb)?;
+            tcb.set_cpu_affinity_mask(requested);
+            // SAFETY: the thread belongs to a process of the registry, a system call has the lock of the kernel, and
+            // no queue is locked.
+            unsafe { crate::scheduler::smp::placement::obey_affinity(core::ptr::NonNull::from(tcb)) };
+            Ok(0)
+        })
+    };
+    set().unwrap_or_else(|errno| errno)
 }
 
 /// `sched_yield()` -> 0 (yields CPU to next ready thread).

@@ -8,6 +8,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::arch::x86_64::syscall::SyscallFrame;
+use crate::scheduler::smp::placement;
 use super::stats::{exec_trace, syscall_trace};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -97,7 +98,7 @@ fn handle_fork_like_with_clone(
         parent_pcb: pcb,
         flags: fork_flags,
         // SAFETY: a system call runs with the lock of the kernel, long after the scheduler started.
-        target_cpu: unsafe { crate::scheduler::smp::placement::for_new_thread(pid.0 <= 1, tcb.current_cpu()) }.0,
+        target_cpu: unsafe { placement::for_new_thread(pid.0 <= 1, tcb.current_cpu(), &placement::inherited(tcb, pcb.ppid().0 <= 1)) }.0,
         child_rip: frame.rcx,     // Return RIP saved by hw SYSCALL
         child_rsp: extras.child_rsp_override.unwrap_or(frame.rsp),
         parent_rflags: frame.r11, // RFLAGS saved by hw SYSCALL — CORRECTION P2-02
@@ -260,7 +261,7 @@ pub fn handle_clone_inplace(frame: &SyscallFrame) -> i64 {
             target_cpu: unsafe {
                 use crate::security::{service_class_of, ServiceClass};
                 let is_server = pcb.pid.0 <= 1 || service_class_of(pcb.pid) != ServiceClass::Unknown;
-                crate::scheduler::smp::placement::for_new_thread(is_server, tcb.current_cpu())
+                placement::for_new_thread(is_server, tcb.current_cpu(), &placement::inherited(tcb, false))
             }
             .0,
             ptid_ptr: set_ptid,

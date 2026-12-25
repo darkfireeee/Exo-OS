@@ -83,6 +83,11 @@ pub fn inc_ticks(cpu: usize) {
     }
 }
 
+/// How many times the clock of this processor has ticked.
+pub fn ticks(cpu: usize) -> u64 {
+    CPU_STATS.get(cpu).map_or(0, |s| s.ticks.load(Ordering::Relaxed))
+}
+
 pub fn inc_migrations_sent(cpu: usize) {
     if let Some(s) = CPU_STATS.get(cpu) {
         s.migrations_sent.fetch_add(1, Ordering::Relaxed);

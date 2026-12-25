@@ -430,7 +430,11 @@ fn send_raw_inner(
         if let (true, Some(thread)) = (flags & SENDER_SLEEPS != 0, core::ptr::NonNull::new(w)) {
             // SAFETY: it waited for this message, so it is alive and asleep; the caller says that it is the only
             // thread of a server. A system call has the lock of the kernel.
-            unsafe { crate::scheduler::smp::placement::bring_here(thread) };
+            if unsafe { crate::scheduler::smp::placement::bring_here(thread) } {
+                // SAFETY: as above. It is where it has to run.
+                unsafe { crate::scheduler::timer::sleep::wake_thread_there(thread) };
+                return Ok(alloc_message_id());
+            }
         }
         wake_waiter_outside_lock(w);
         return Ok(alloc_message_id());

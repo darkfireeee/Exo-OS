@@ -79,7 +79,6 @@ pub unsafe fn pick_next_task(
     assert_preempt_disabled();
 
     PICK_NEXT_TOTAL.fetch_add(1, Ordering::Relaxed);
-    rq.drain_migrations();
 
     // Fast path: if the current thread is RT and still the highest priority,
     // do not switch unless an equal-priority SCHED_RR thread needs to rotate.

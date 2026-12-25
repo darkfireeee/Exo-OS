@@ -70,7 +70,6 @@ pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControl
     // ── 2. Snapshot runqueue state & drain incoming migrations ───────────────
     let (ready_nr, tw, highest_rt_prio, has_dl_runnable) = {
         let mut rq = runqueue::run_queue(CpuId(cpu_id));
-        rq.drain_migrations();
         (
             rq.nr_running_usize(),
             rq.total_cfs_weight(),
@@ -123,6 +122,14 @@ pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControl
             .fetch_or(SCHED_NEED_RESCHED_BIT, Ordering::Release);
         ELAPSED_NS[cpu_idx].store(0, Ordering::Relaxed);
         TICK_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Now and then, at different times: nobody is moved twice in a row.
+    const BALANCE_TICKS: u64 = 64;
+    let own_ticks = crate::scheduler::stats::per_cpu::ticks(cpu_id as usize);
+    if (own_ticks + 7 * u64::from(cpu_id)) % BALANCE_TICKS == 0 {
+        // SAFETY: an interrupt of the clock has the lock of the kernel, and no queue is locked here.
+        unsafe { crate::scheduler::smp::placement::take_from_the_busiest(2) };
     }
 
     // ── 5. Hrtimers ───────────────────────────────────────────────────────

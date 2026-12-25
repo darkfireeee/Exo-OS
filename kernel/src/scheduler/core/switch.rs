@@ -521,7 +521,6 @@ pub unsafe fn schedule_yield(
     let ptr = NonNull::new_unchecked(current as *mut ThreadControlBlock);
     let selected = {
         let mut rq = crate::scheduler::core::runqueue::run_queue(cpu_id);
-        rq.drain_migrations();
 
         if current.state() != TaskState::Running {
             return false;
@@ -632,6 +631,10 @@ unsafe fn schedule_current(force: bool) -> bool {
     }
 
     let _ = current.take_need_resched();
+    if !force && !current.allowed_on(cpu_id) {
+        crate::scheduler::smp::placement::leave_forbidden_processor(current);
+        return true;
+    }
     schedule_yield(cpu_id, current)
 }
 
@@ -762,7 +765,6 @@ pub unsafe fn schedule_idle_cpu_once(cpu_id: CpuId) -> bool {
 
     let selected = {
         let mut rq = run_queue(cpu_id);
-        rq.drain_migrations();
         let current = &mut *current_nn.as_ptr();
 
         if rq.nr_running_usize() == 0 && !current.need_resched() {
@@ -857,7 +859,6 @@ pub unsafe fn schedule_block(
     let current_ptr = NonNull::new_unchecked(current as *mut ThreadControlBlock);
     let selected = {
         let mut rq = crate::scheduler::core::runqueue::run_queue(cpu_id);
-        rq.drain_migrations();
         match current.state() {
             TaskState::Runnable => {
                 let _ = rq.remove(current_ptr);

@@ -746,10 +746,12 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         // SAFETY: cpu verified, child_thread_ptr valid.
         unsafe {
             let tcb_ptr = core::ptr::NonNull::new_unchecked((*child_thread_ptr).tcb_ptr());
-            if parent_pcb.pid.0 <= 1 {
+            use crate::scheduler::smp::{placement::inherited, CpuSet};
+            tcb_ptr.as_ref().set_cpu_affinity_mask(match parent_pcb.pid.0 {
                 // A server, that stays with the others.
-                tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(ctx.target_cpu));
-            }
+                0 | 1 => CpuSet::single(CpuId(ctx.target_cpu)),
+                _ => inherited(&parent.sched_tcb, parent_pcb.ppid().0 <= 1),
+            });
             crate::scheduler::core::switch::start_thread(CpuId(ctx.target_cpu), tcb_ptr);
         }
     }

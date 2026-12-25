@@ -406,22 +406,6 @@ impl PerCpuRunQueue {
         self.update_load_avg(prev.saturating_sub(1) as u64);
     }
 
-    /// Drains pending cross-CPU migrations targeting this CPU into its local run queue.
-    ///
-    /// # Safety
-    /// Caller holds this CPU's run queue lock.
-    pub unsafe fn drain_migrations(&mut self) {
-        while let Some(tcb) = crate::scheduler::smp::migration::pop_pending_migration(self.cpu) {
-            if !self.enqueue(tcb) {
-                let state = tcb.as_ref().state();
-                debug_assert!(
-                    state != TaskState::Runnable,
-                    "drain_migrations: failed to enqueue runnable migrated TCB"
-                );
-            }
-        }
-    }
-
     /// Registers this CPU's idle thread (called once at boot).
     pub fn set_idle_thread(&mut self, idle: NonNull<ThreadControlBlock>) {
         // SAFETY: idle is valid, run queue owns it.
@@ -643,27 +627,15 @@ impl PerCpuRunQueue {
         self.cfs.tasks.get(1).copied()
     }
 
-    /// Dequeues a CFS thread migratable to CPU `dst_cpu`.
-    /// Searches from the end (highest vruntime = lowest priority = best candidate to migrate).
-    /// NEVER moves RT threads.
-    pub fn cfs_dequeue_for_migration(
-        &mut self,
-        dst_cpu: CpuId,
-    ) -> Option<NonNull<ThreadControlBlock>> {
-        // Search from the end of CFS array (descending order of vruntime),
-        // skipping `self.current` so a switching thread is never pulled mid-switch.
-        let idx = self.cfs.tasks.iter().rposition(|&task| {
+    /// Takes out a program that waits here and may run on `cpu`: the one that would have waited the longest.
+    pub fn take_for(&mut self, cpu: CpuId) -> Option<NonNull<ThreadControlBlock>> {
+        let tcb = self.cfs.tasks.iter().rev().copied().find(|&task| {
             // SAFETY: a queued thread is alive.
-            self.current != Some(task) && unsafe { task.as_ref() }.allowed_on(dst_cpu)
+            let thread = unsafe { task.as_ref() };
+            // One that runs here may be in the queue for an instant, as it wakes.
+            self.current != Some(task) && !thread.is_kthread() && thread.allowed_on(cpu)
         })?;
-        let tcb = self.cfs.tasks.remove(idx);
-        // SAFETY: as above.
-        let task = unsafe { tcb.as_ref() };
-        let weight = u64::from(task.priority.cfs_weight());
-        self.cfs.weight_sum = self.cfs.weight_sum.saturating_sub(weight);
-        task.clear_queued();
-        self.dec_nr_running();
-        Some(tcb)
+        self.remove(tcb).then_some(tcb)
     }
 
     /// Returns highest ready RT priority (O(1) via bitmap).
@@ -781,52 +753,6 @@ impl Drop for RunQueueGuard {
     fn drop(&mut self) {
         release_rq_spinlock(self.cpu_idx);
     }
-}
-
-/// Pairwise RAII lock guard acquiring `min(a, b)` then `max(a, b)` (RULE LB-01).
-pub struct TwoRunQueuesGuard {
-    first_idx: usize,
-    second_idx: usize,
-    _irq: IrqGuard,
-}
-
-impl Drop for TwoRunQueuesGuard {
-    fn drop(&mut self) {
-        release_rq_spinlock(self.second_idx);
-        release_rq_spinlock(self.first_idx);
-    }
-}
-
-/// Executes with two run queues locked in strict increasing CPU order (`RULE LB-01`).
-///
-/// # Safety
-/// Both CPUs must be initialized and no run queue lock may already be held on this CPU.
-pub unsafe fn with_two_run_queues<R>(
-    a: CpuId,
-    b: CpuId,
-    f: impl FnOnce(&mut PerCpuRunQueue, &mut PerCpuRunQueue) -> R,
-) -> Option<R> {
-    if a == b {
-        return None;
-    }
-    let a_idx = validate_cpu_rq(a);
-    let b_idx = validate_cpu_rq(b);
-    let (first_idx, second_idx) = if a_idx < b_idx {
-        (a_idx, b_idx)
-    } else {
-        (b_idx, a_idx)
-    };
-    let irq = IrqGuard::new();
-    acquire_rq_spinlock(first_idx);
-    acquire_rq_spinlock(second_idx);
-    let _guard = TwoRunQueuesGuard {
-        first_idx,
-        second_idx,
-        _irq: irq,
-    };
-    let ptr_a = PER_CPU_RQ[a_idx].as_mut_ptr();
-    let ptr_b = PER_CPU_RQ[b_idx].as_mut_ptr();
-    Some(f(&mut *ptr_a, &mut *ptr_b))
 }
 
 /// Acquires the IRQ-safe per-CPU spinlock and returns an exclusive guard for `cpu`'s run queue.
@@ -948,5 +874,21 @@ mod tests {
         let last = thread_that_has_run(0);
         assert!(queue.enqueue(last.into()));
         assert!(time_of(last).abs_diff(time_of(old)) <= CFS_TARGET_LATENCY_MS * MS);
+    }
+
+    #[test]
+    fn only_a_program_that_waits_and_may_move_is_taken() {
+        let mut queue = PerCpuRunQueue::new(CpuId(1));
+        let programs = [1, 2, 3, 4].map(|ms| thread_that_has_run(ms * MS));
+        for (thread, cpus) in programs.iter().zip([0b1111, 0b1111, 0b0010, 0b1111u64]) {
+            thread.cpu_affinity.store(cpus, Ordering::Relaxed);
+            assert!(queue.enqueue((*thread).into()));
+        }
+        // As it falls asleep, and is woken before it has left.
+        queue.current = Some(programs[3].into());
+        assert_eq!(queue.take_for(CpuId(2)), Some(programs[1].into()));
+        assert_eq!(queue.take_for(CpuId(2)), Some(programs[0].into()));
+        assert_eq!((queue.take_for(CpuId(2)), queue.nr_running_usize()), (None, 2));
+        assert!(!programs[1].is_queued() && programs[2].is_queued());
     }
 }

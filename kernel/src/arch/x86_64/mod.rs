@@ -105,9 +105,10 @@ pub fn run_scheduler_idle() -> ! {
         smp::kernel_lock::kernel_lock_enter();
         // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
         unsafe {
-            while crate::scheduler::core::switch::schedule_idle_cpu_once(
-                crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id()),
-            ) {
+            let here = crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id());
+            while crate::scheduler::core::switch::schedule_idle_cpu_once(here)
+                || crate::scheduler::smp::placement::take_from_the_busiest(1)
+            {
                 interrupt_window();
             }
         }

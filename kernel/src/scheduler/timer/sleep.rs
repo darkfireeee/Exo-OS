@@ -26,6 +26,18 @@ pub fn cancel_sleep_timer_for_tcb(tcb: &ThreadControlBlock) {
 /// The thread is alive, and no run queue is locked.
 pub unsafe fn wake_thread(tcb_nn: NonNull<ThreadControlBlock>) {
     // SAFETY: contract of this function.
+    unsafe {
+        crate::scheduler::smp::placement::wake(tcb_nn);
+        wake_thread_there(tcb_nn);
+    }
+}
+
+/// [`wake_thread`], on the processor that the thread has.
+///
+/// # Safety
+/// The same.
+pub unsafe fn wake_thread_there(tcb_nn: NonNull<ThreadControlBlock>) {
+    // SAFETY: contract of this function.
     let tcb_ref = unsafe { tcb_nn.as_ref() };
     if tcb_ref.is_exiting() {
         return;
