@@ -4,14 +4,15 @@ use super::frame::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
 
-pub fn sync_kpti_user_fault_mapping(_fault_addr: u64, source_cr3: u64) {
+/// The tables of the program that the current thread has, for the kernel and for itself. `None` without KPTI.
+fn both_tables(source_cr3: u64) -> Option<(crate::memory::core::PhysAddr, crate::memory::core::PhysAddr)> {
+    const PML4_PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
     if !crate::arch::x86_64::spectre::kpti::kpti_enabled() {
-        return;
+        return None;
     }
-
     let tcb_raw = current_tcb_raw_checked();
     if tcb_raw == 0 {
-        return;
+        return None;
     }
     // SAFETY: tcb_raw != 0 verified; points to the current thread's TCB published
     // by the scheduler for this CPU, alive during the handler.
@@ -20,26 +21,26 @@ pub fn sync_kpti_user_fault_mapping(_fault_addr: u64, source_cr3: u64) {
     if user_cr3 == 0 {
         user_cr3 = crate::arch::x86_64::spectre::kpti::current_user_cr3();
     }
-    let kernel_cr3 = if source_cr3 != 0 {
-        source_cr3
-    } else {
-        tcb.cr3_phys
-    };
-    const PML4_PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let k = kernel_cr3 & PML4_PHYS_MASK;
-    let u = user_cr3 & PML4_PHYS_MASK;
-    if k == 0 || u == 0 || k == u {
-        return;
-    }
-    // SAFETY: k/u = valid PML4s (ring0).
-    unsafe {
-        crate::memory::virt::page_table::kpti_split::sync_user_region_to_shadow(
-            crate::memory::core::PhysAddr::new(k),
-            crate::memory::core::PhysAddr::new(u),
-        );
+    let kernel_cr3 = if source_cr3 != 0 { source_cr3 } else { tcb.cr3_phys };
+    let (k, u) = (kernel_cr3 & PML4_PHYS_MASK, user_cr3 & PML4_PHYS_MASK);
+    (k != 0 && u != 0 && k != u).then(|| (crate::memory::core::PhysAddr::new(k), crate::memory::core::PhysAddr::new(u)))
+}
+
+/// Gives the current thread the memory of its program as it is now.
+pub fn sync_kpti_user_mappings(source_cr3: u64) {
+    if let Some((kernel, user)) = both_tables(source_cr3) {
+        // SAFETY: valid PML4s (ring0).
+        unsafe { crate::memory::virt::page_table::kpti_split::sync_user_region_to_shadow(kernel, user) };
     }
 }
 
+/// The same after a page has been given at `fault_addr`.
+pub fn sync_kpti_user_fault_mapping(fault_addr: u64, source_cr3: u64) {
+    if let Some((kernel, user)) = both_tables(source_cr3) {
+        // SAFETY: valid PML4s (ring0).
+        unsafe { crate::memory::virt::page_table::kpti_split::sync_user_page_to_shadow(kernel, user, fault_addr) };
+    }
+}
 
 #[cfg(all(debug_assertions, exo_kernel_trace))]
 pub fn debug_user_page_fault(
@@ -207,8 +208,13 @@ fn make_room_or_die() {
 /// of the current process. Currently, `KernelFaultAllocator` is used.
 /// # Safety
 /// `frame` must be a valid pointer to an ExceptionFrame allocated by the ASM stub.
+///
+/// ## The lock of the kernel
+/// The stub does not take it. Most faults only concern the memory of their own program:
+/// see `give_page_together`. The others are dealt with alone.
 #[no_mangle]
 pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
+    use crate::arch::x86_64::smp::kernel_lock::{kernel_lock_enter, kernel_lock_leave};
     // SAFETY: `frame` is a non-null pointer passed by the ASM stub, 16-byte aligned,
     // unique for this exception context.
     let frame = unsafe { &mut *frame };
@@ -219,7 +225,54 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
     crate::arch::x86_64::paging::inc_page_fault();
 
     // CR2 contains the virtual address that caused the fault.
-    let fault_addr_raw = crate::arch::x86_64::read_cr2();
+    let address = crate::arch::x86_64::read_cr2();
+    let is_given = frame.from_userspace() && give_page_together(address, frame.error_code);
+    if is_given && !has_signal() {
+        return;
+    }
+    let has_entered = kernel_lock_enter();
+    if is_given {
+        exception_return_to_user_after_recovered_fault(frame);
+    } else {
+        // SAFETY: contract of this function.
+        unsafe { page_fault_alone(frame, address) };
+    }
+    if has_entered {
+        kernel_lock_leave();
+    }
+}
+
+fn has_signal() -> bool {
+    let thread = current_tcb_raw_checked() as *const crate::scheduler::core::task::ThreadControlBlock;
+    // SAFETY: the current thread is alive.
+    unsafe { thread.as_ref() }.is_some_and(|thread| thread.has_signal_pending())
+}
+
+/// Gives the program the page that it has just touched, while other processors do the same. `false`: nothing is
+/// done, somebody has to look at it alone.
+fn give_page_together(address: u64, error_code: u64) -> bool {
+    use crate::arch::x86_64::together;
+    const PRESENT: u64 = 1;
+    const WRITE: u64 = 1 << 1;
+    const USER: u64 = 1 << 2;
+    const TABLE: u64 = 0x000F_FFFF_FFFF_F000;
+
+    // Neither a fetch of instructions, nor a damaged table, nor a protection key.
+    if error_code & !(PRESENT | WRITE | USER) != 0 || !crate::memory::core::VirtAddr::new(address).is_user() {
+        return false;
+    }
+    let _together = smp::kernel_lock::share();
+    let table = read_cr3() & TABLE;
+    together::memory()
+        .filter(|space| space.pml4_phys().as_u64() == table)
+        .is_some_and(|space| together::give_page(space, address, error_code & WRITE != 0))
+}
+
+/// A fault that somebody has to look at alone.
+///
+/// # Safety
+/// That of [`do_page_fault`]; the calling processor is alone in the kernel.
+unsafe fn page_fault_alone(frame: &mut ExceptionFrame, fault_addr_raw: u64) {
     let error_code = frame.error_code;
     // Decomposition of the x86_64 error code:
     // bit 0 = P  (page present — protection violation)

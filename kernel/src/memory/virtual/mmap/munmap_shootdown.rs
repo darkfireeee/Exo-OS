@@ -121,10 +121,7 @@ fn unmap_and_shootdown_range(
             let batch_start = VirtAddr::new(first);
             let batch_end = VirtAddr::new(cursor);
             #[cfg(target_arch = "x86_64")]
-            crate::arch::x86_64::exceptions::page_fault::sync_kpti_user_fault_mapping(
-                batch_start.as_u64(),
-                user_as.pml4_phys().as_u64(),
-            );
+            crate::arch::x86_64::exceptions::page_fault::sync_kpti_user_mappings(user_as.pml4_phys().as_u64());
             unsafe {
                 crate::memory::virt::shootdown_user(
                     user_as.pml4_phys(),

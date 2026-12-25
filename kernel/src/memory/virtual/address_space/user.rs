@@ -134,6 +134,19 @@ impl UserAddressSpace {
         self.pt_lock.lock()
     }
 
+    /// Like [`Self::lock_pt`], for one that shares the kernel: the others give it back soon, but a task that sleeps
+    /// with it only does once it is alone.
+    #[inline]
+    pub fn lock_pt_briefly(&self) -> Option<spin::MutexGuard<'_, ()>> {
+        const TRIES: usize = 20_000;
+        self.pt_lock.try_lock().or_else(|| {
+            (0..TRIES).find_map(|_| {
+                core::hint::spin_loop();
+                self.pt_lock.try_lock()
+            })
+        })
+    }
+
     /// Like [`Self::lock_pt`], for a caller that may already hold it.
     #[inline]
     pub fn try_lock_pt(&self) -> Option<spin::MutexGuard<'_, ()>> {

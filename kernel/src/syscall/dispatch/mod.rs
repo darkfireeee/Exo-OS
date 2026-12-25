@@ -45,6 +45,7 @@ use crate::syscall::compat::linux::translate_linux_nr;
 use crate::syscall::fast_path::{try_fast_path, try_without_lock};
 use crate::syscall::numbers::{is_valid_syscall, ENOSYS};
 use crate::syscall::table::get_handler;
+use crate::syscall::together::try_together;
 use finish::{finish, finish_audited_syscall};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -63,7 +64,7 @@ use finish::{finish, finish_audited_syscall};
 /// ## The lock of the kernel
 /// The numbers, the audit and the rights are checked before it is taken: these only use counters and locks of their
 /// own. Several processors do this at the same time. So do the calls that only look at the program itself
-/// ([`try_without_lock`]). From then on, and as soon as something is refused, the lock is held; it is given back
+/// ([`try_without_lock`]). Those of `syscall/together` share the lock. From then on, and as soon as something is refused, the lock is held; it is given back
 /// before the end of the call is noted, unless a signal or another program waits.
 #[no_mangle]
 pub fn dispatch(frame: &mut SyscallFrame) {
@@ -175,6 +176,11 @@ pub fn dispatch(frame: &mut SyscallFrame) {
 
     if let Some(result) = try_without_lock(nr, arg1, arg2) {
         stats::inc_fast_path();
+        frame.rax = result as u64;
+        finish(frame, nr, &call, result, tsc_start);
+        return;
+    }
+    if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6]) {
         frame.rax = result as u64;
         finish(frame, nr, &call, result, tsc_start);
         return;

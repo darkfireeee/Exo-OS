@@ -287,7 +287,8 @@ define_exception_handler_errcode!(exc_invalid_tss_handler, do_invalid_tss);
 define_exception_handler_errcode!(exc_segment_not_present_handler, do_segment_not_present);
 define_exception_handler_errcode!(exc_stack_fault_handler, do_stack_fault);
 define_exception_handler_errcode!(exc_general_protection_handler, do_general_protection);
-define_exception_handler_errcode!(exc_page_fault_handler, do_page_fault);
+// It takes the lock itself: most of its work does not need it.
+define_exception_handler_errcode!(exc_page_fault_handler, do_page_fault, without_kernel_lock);
 define_exception_handler_no_errcode!(exc_x87_fp_handler, do_x87_fp);
 define_exception_handler_errcode!(exc_alignment_check_handler, do_alignment_check);
 define_exception_handler_no_errcode!(exc_machine_check_handler, do_machine_check, without_kernel_lock);

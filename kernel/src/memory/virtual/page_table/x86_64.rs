@@ -274,6 +274,14 @@ impl PageTable {
         self.entries[..256].copy_from_slice(&source.entries[..256]);
     }
 
+    /// The same, only for the entry of `address`.
+    pub fn copy_user_entry(&mut self, source: &Self, address: u64) {
+        let place = (address >> 39 & 0x1FF) as usize;
+        if place < 256 && self.entries[place].raw() != source.entries[place].raw() {
+            self.entries[place] = source.entries[place];
+        }
+    }
+
     /// Creates an empty table (all entries = 0).
     pub const fn new() -> Self {
         PageTable {
