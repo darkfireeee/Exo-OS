@@ -75,6 +75,7 @@ The logical Stratum 1 (hardware DPL 3) `exo-network-server` crate (`#![no_std]` 
 - `driver_link.rs` — IPC link to network drivers
 - `icmp.rs` — ICMP support
 - `martian.rs` — Refuses frames that claim to come from inside the machine
+- `links.rs`, `smoltcp_iface/link.rs` — The memory of the TCP connections, shared with the kernel (below)
 - `loopback_dev.rs` — Packets from this machine to itself, read where they were written
 - `mss.rs` — Size of the segments of TCP over IPv6
 - `ndp.rs` — IPv6 addresses, routers and name servers of the link
@@ -86,7 +87,23 @@ The logical Stratum 1 (hardware DPL 3) `exo-network-server` crate (`#![no_std]` 
 - `transient_drain.rs` — Transient drain handling
 - `virtio_device.rs` — VirtIO device adapter
 
-### 2.3 IPv6
+### 2.3 The bytes of the TCP connections
+
+A `read`, `write` or `poll` of a TCP connection that goes well is no message (`libs/exo-wire/src/link.rs`, `kernel/src/syscall/net_bridge/link.rs`). The buffers of `smoltcp` are in the memory of the server. The kernel copies the bytes of a program straight into the one that sends, and those that have come straight out of the other one. Both sides only exchange counters, in a `Link` of 64 bytes for each connection.
+
+- **Receiving**: the server says how many bytes have come, the kernel how many it has read.
+- **Sending**: the server lends a piece of its buffer, and takes it back in one atomic operation. `smoltcp` starts again from the beginning of a buffer that has emptied: the server then takes the piece back, and moves what the kernel had just written.
+- **Bells**: the kernel rings the server when it sleeps, by a message of 4 bytes. The server tells the kernel when a program waits for what has changed (`SYS_NET_READY`).
+- **Everything else** is still asked by message: the first bytes of a connection, its end, its errors, `shutdown`.
+
+What keeps this safe:
+
+- No program sees this memory. None can change it while the server reads it.
+- The kernel checks every counter against the size of the buffer: a server that lies only harms its own connections.
+- The memory of a connection goes to another one only once the kernel has stopped copying from it (`busy`). Otherwise a program could read the bytes of somebody else.
+- The kernel refuses what a process may not send any more, whoever opened the connection.
+
+### 2.4 IPv6
 
 One type holds every address, `exo_wire::Ip`: 16 bytes, with IPv4 as `::ffff:a.b.c.d`. The kernel, the
 Engine, the Arbiter and the policy compare addresses only in this form, so a rule cannot be avoided by
@@ -108,7 +125,7 @@ writing an address in the other way.
 
 Checked against the kernel of Linux by `scripts/qemu/run_ipv6_check.py`.
 
-### 2.4 Verification of `BYPASS_IOMMU` Removal
+### 2.5 Verification of `BYPASS_IOMMU` Removal
 
 In the current checkout, a search across `servers/network_server/src/` and `drivers/network/` returns **zero occurrences** of `BYPASS_IOMMU`, confirming its removal from the network stack and driver code paths.
 

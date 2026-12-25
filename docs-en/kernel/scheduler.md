@@ -25,7 +25,7 @@
 | `asm/` | `switch_asm.s` (low-level register/MXCSR/CR3 context switch), `fast_path.s` (fast IRQ return) |
 | `fpu/` | `lazy.rs` (`CR0.TS` / `#NM`), `save_restore.rs` (`XSAVE`/`XRSTOR`), `state.rs` (`FpuState`) |
 | `policies/` | `cfs.rs` (Completely Fair Scheduler), `realtime.rs` (`FIFO`/`RR`), `deadline.rs` (EDF), `idle.rs` (idle loop) *(no `ai_guided.rs` exists in code)* |
-| `smp/` | `placement.rs` (which processor runs a program), `affinity.rs`, `load_balance.rs`, `migration.rs`, `topology.rs` |
+| `smp/` | `placement.rs` (which processor runs a program, and when it changes), `affinity.rs`, `topology.rs` |
 | `sync/` | `wait_queue.rs`, `mutex.rs`, `rwlock.rs`, `spinlock.rs`, `seqlock.rs`, `condvar.rs`, `barrier.rs`, `held.rs` |
 | `timer/` | `clock.rs`, `tick.rs`, `hrtimer.rs`, `deadline_timer.rs`, `sleep.rs` (futex sleep hooks) |
 | `energy/` | `c_states.rs`, `frequency.rs`, `power_profile.rs` |
@@ -113,13 +113,22 @@ Each AP then calls `unsafe fn init_ap(cpu_id: u32)`, which enables lazy FPU (`CR
 
 ## Several processors
 
-Programs run on every processor. Two rules keep code that was written for a single one correct:
+Programs run on every processor. One rule keeps code that was written for a single one correct: **one processor at a time works on what the kernel shares** (`arch/x86_64/smp/kernel_lock.rs`).
 
-- **One processor at a time in the kernel** (`arch/x86_64/smp/kernel_lock.rs`). The lock is taken by the entry stubs, from user mode or from `hlt`, and given back on the way out. It belongs to the processor: a switch between two tasks keeps it. It is fair. A processor that waits has its interrupts off, so it answers TLB shootdowns and freeze requests of ExoPhoenix from the waiting loop. The handlers of those requests, of NMIs and of machine errors never take it.
-- **A process never leaves its processor** (`scheduler/smp/placement.rs`), chosen when it starts: the least busy one, and the first one for the servers. Two threads of the same process never run at the same time, so `munmap` or `exit_group` need nothing from the other processors.
+- The lock belongs to the processor: a switch between two tasks keeps it. It is fair. It is taken by the entry stubs of interrupts and faults, from user mode or from `hlt`, and given back on the way out. The handlers of TLB shootdowns, of freeze requests of ExoPhoenix, of NMIs and of machine errors never take it.
+- A system call takes it later, and gives it back earlier (`syscall/dispatch`). Its number, its audit and its rights are checked before: this only uses counters and locks of their own. The end of the call is noted after, unless a signal or another program waits.
+- The calls that only look at their own program or at the clock never take it (`try_without_lock`): `getpid` and the like, `clock_gettime`, `getcpu`. They store their result at the address of the program itself (`arch/x86_64/user_store.rs`), because the tables of its pages belong to whoever has the lock. If anything is wrong, they start again with the lock.
+- A processor that waits has its interrupts off, so it answers TLB shootdowns and freeze requests of ExoPhoenix from the waiting loop.
 
-`sched_getaffinity` gives the only processor of the process, so `available_parallelism()` is 1. `sched_setaffinity` refuses a mask without it.
+A thread goes where it waits the least (`scheduler/smp/placement.rs`), and only changes while it does not run:
+
+- a new one goes to the least busy processor, beside others of its program or not;
+- as it wakes, it goes elsewhere if somebody else has its processor and another one does nothing;
+- a processor with nothing left to do takes a program that waits for another one, and so does one with two tasks fewer, every 64 ms;
+- a server goes to the processor of the program that asks it something, if nobody else waits there, and finishes before this program goes on.
+
+Each processor counts the time from its own start, so the turn of a thread is converted when it moves. `sched_setaffinity` is obeyed: before it returns for the caller, and at once or at the next wake-up for another thread. Children and threads inherit it. The drivers and the threads of the kernel stay on the first processor.
 
 A processor runs programs only if its `CR0.WP`, `CR4`, `EFER` and PAT are those of the first one (`smp/ready.rs`).
 
-Not done: threads of one program on several processors, moving a running program, more than one processor in the kernel. `load_balance.rs` and `migration.rs` are not used.
+Not done: page faults, files and messages still work one processor at a time.
