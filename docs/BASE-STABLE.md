@@ -50,8 +50,9 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | Réseau | Politique signée appliquée, TLS 1.3 client et serveur ; survit à un correspondant qui ne respecte rien, et transmet tout ce qui est envoyé, même avec des pertes | `network`, `link` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
 | Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |
+| Messages | Un message réveille tout de suite son destinataire, même sur un autre cœur ; le travail du noyau pour chacun est compté et borné | `ipc-speed`, `security-audit` (VAR-39) |
 | Mémoire | Toute la mémoire sert, au-delà de 4 Gio aussi ; un programme peut en prendre la plus grande part et faire un `fork` | `memory` |
-| Sécurité | 42 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Sécurité | 43 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
 | Place du noyau | Différente à chaque démarrage, dans la moitié haute ; rien n'est à la fois modifiable et exécutable ; la table d'un programme n'a que l'entrée du noyau | `kernel-place`, `security-audit` (VAR-36) |
 | Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs | `security-audit` (VAR-30), `load` |
 | Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |

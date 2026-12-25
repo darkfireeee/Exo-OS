@@ -273,6 +273,19 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* le compte est dans la fiche de chaque page (`cow/tracker.rs`) ; il y en a une par page, donc jamais de table pleine. Test : `VAR-37`, qui arrête l'ancien noyau.
 - [x] **MEM-10 · MAJOR · Vu — La mémoire au-delà de 4 Gio n'était pas utilisée.** Un PC de 16 Gio n'en utilisait qu'environ 3.
   *Corrigé :* une seconde zone au-dessus de 4 Gio, et une fiche par page de mémoire réellement présente, sans plafond. Les programmes prennent d'abord la mémoire haute. Celle des pilotes vient toujours d'en dessous de 4 Gio, car plusieurs appareils n'écrivent pas plus haut. Banc : `run_memory_check.py` (512 Mio, 3 Gio, 6 Gio, 64 Gio).
+- [x] **SEC-27 · CRITICAL · Exécuté — N'importe quel programme pouvait se glisser dans la conversation privée de deux autres.** Un socket local était un fichier du noyau, dont les 32 premiers octets disent qui est à l'autre bout. `pwrite`, `sendfile`, `copy_file_range`, `mmap` et `fallocate` ne vérifiaient pas qu'il s'agissait d'un fichier : un programme pouvait y écrire l'adresse d'un autre socket et parler à sa place. Présent dans `main`.
+  *Corrigé :* un tube, un socket ou un `eventfd` n'est plus jamais lu ni écrit comme un fichier (`refuse_stream`), et ses octets ne sont plus dans les fichiers (IPC-02). Test : `VAR-39`, où l'attaque réussissait avant.
+- [x] **IPC-01 · MAJOR · Mesuré — Chaque message entre deux cœurs attendait un battement d'horloge.** L'IPC réveillait un programme sans prévenir son cœur : endormi, il ne le voyait qu'au battement suivant. Une question à un serveur prenait 990 µs avec quatre cœurs, et 35 avec un seul. C'est aussi pourquoi l'envoi réseau plafonnait à un paquet par milliseconde (NET-18).
+  *Corrigé :* un seul réveil pour tout le noyau, qui prévient toujours (`scheduler::timer::wake_thread`). Banc `ipc-speed`, dont l'horloge compte les instructions : même résultat sur tout ordinateur. L'ancien noyau y échoue.
+- [x] **IPC-02 · MAJOR · Mesuré — Chaque octet dans un tube ou un socket local recopiait deux fois tout ce qui attendait**, dans le cache des fichiers, et réveillait tous les programmes en attente de quoi que ce soit.
+  *Corrigé :* une file d'octets en mémoire (`special/byte_queue.rs`), et un réveil pour ceux que l'événement concerne. Avec MEM-15 : 152 → 17 µs pour un octet entre deux programmes, 171 → 5 µs dans un tube.
+- [x] **IPC-03 · MAJOR · Exécuté — `splice` perdait des octets** quand la destination était presque pleine, et une ligne de moins de 4 Kio pouvait être coupée en deux dans un tube presque plein, puis mélangée à celle d'un autre programme.
+  *Corrigé :* rien ne quitte la source avant d'avoir sa place, et une petite ligne passe entière ou attend. `fstat` dit aussi qu'un tube est un tube. Test : `VAR-39`.
+- [x] **MEM-15 · MAJOR · Mesuré — Chaque libération de mémoire du noyau relisait tous les objets libres de sa page**, jusqu'à 500, pour voir si l'objet n'y était pas déjà. C'était la moitié du travail d'un échange entre deux programmes.
+  *Corrigé :* un bit par objet, libre ou pris (`slub.rs`). Une double libération est toujours refusée. Tests : `every_object_has_one_owner_at_a_time`, `a_second_free_is_refused`.
+- [x] **CPU-09 · MINOR · Mesuré — L'audit lisait 64 cases de règles à chaque appel système**, pour deux règles. *Corrigé :* il s'arrête à la dernière. Test contre la définition : `no_rule_is_forgotten`.
+- [x] **NET-19 · MAJOR · Lu + mesuré — Le serveur réseau faisait tout son ménage avant de répondre**, et demandait l'heure pour chaque paquet. Son horloge avançait aussi à chaque message : sur une machine occupée, une connexion était abandonnée après 500 messages au lieu de 10 secondes.
+  *Corrigé :* il répond d'abord, lit l'heure une fois par message, et compte en vraies millisecondes. Avec IPC-01 : 990 → 15 µs par question, et TCP dans la machine de 7 à 46 Mio/s.
 - [x] **MEM-11 · CRITICAL · Lu + test unitaire — Quand toute la mémoire était prise, le noyau pouvait donner deux fois la même page.** L'allocateur répondait « pas encore prêt » au lieu de « plein », et le noyau reprenait alors des pages à l'allocateur du démarrage, déjà données. La réserve du noyau rendait ce cas rare.
   *Corrigé :* il répond « plein ». Test : `a_small_machine_that_is_full_says_so`.
 - [x] **MEM-12 · MINOR · Lu — Les blocs de 2 Mio et plus n'étaient pas alignés sur leur taille**, ce qu'exigent les grandes pages : la zone basse commençait à 1 Mio. *Corrigé :* elle commence à zéro.
@@ -369,7 +382,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [x] **NET-04 · CRITICAL · Vu — Ports et numéros de séquence TCP identiques à chaque démarrage.** La graine venait de l'adresse IP. Quelqu'un hors du réseau pouvait deviner une connexion, la couper ou y écrire.
   *Corrigé :* graine et ports tirés du générateur du noyau. `run_link_check.py` compare deux démarrages. *Limite :* qui voit plusieurs connexions de suite peut encore calculer la prochaine (générateur de `smoltcp`) ; TLS protège le contenu.
 - [x] **NET-05 · MAJOR · Vu — Réseau lent, et grands paquets perdus.** Tampons TCP de 16 Kio, aucun contrôle de congestion, fragments IP ignorés.
-  *Corrigé :* 256 Kio en réception, CUBIC, fragmentation. Essayé contre la pile TCP de Linux, à 20 ms et avec 1 % de pertes : de 0,7 à 8 Mo/s reçus.
+  *Corrigé :* 256 Kio en réception, Reno, fragmentation. Essayé contre la pile TCP de Linux, à 20 ms et avec 1 % de pertes : de 0,7 à 8 Mo/s reçus.
 - [x] **NET-03 · MAJOR · Lu — La politique réseau livrée notait les refus sans rien bloquer.**
   *Corrigé :* `config/exonet/pacts.conf` est en mode `enforce`.
 
