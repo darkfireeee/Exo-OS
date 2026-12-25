@@ -212,12 +212,24 @@ static OPEN_COUNT: AtomicUsize = AtomicUsize::new(0);
 // Internal functions
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// How far from its ideal place a mailbox has ever been: a search stops there, instead of reading the whole table
+/// to say that there is none, as for the reply of each call.
+static FURTHEST: AtomicUsize = AtomicUsize::new(0);
+
+/// Ideal place of a mailbox. All the bits count: the numbers of the servers only differ by their high half.
+#[inline]
+fn ideal_slot(ep_id: u64) -> usize {
+    const _: () = assert!(MAX_RAW_SLOTS.is_power_of_two());
+    let mixed = (ep_id ^ ep_id >> 32).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mixed = (mixed ^ mixed >> 32).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (mixed >> (64 - MAX_RAW_SLOTS.trailing_zeros())) as usize
+}
+
 /// Internal lookup: returns slot index for `ep_id` or `None`.
 #[inline]
 fn find_slot(ep_id: u64) -> Option<usize> {
-    // Linear probe from ideal position.
-    let start = (ep_id as usize).wrapping_mul(2654435761) % MAX_RAW_SLOTS;
-    for i in 0..MAX_RAW_SLOTS {
+    let start = ideal_slot(ep_id);
+    for i in 0..=FURTHEST.load(Ordering::Acquire) {
         let idx = (start + i) % MAX_RAW_SLOTS;
         if RAW_TABLE[idx].endpoint_id.load(Ordering::Acquire) == ep_id {
             return Some(idx);
@@ -249,9 +261,14 @@ pub fn mailbox_open(ep_id: EndpointId) -> bool {
         return true;
     }
     // Find a free slot.
-    let start = (id as usize).wrapping_mul(2654435761) % MAX_RAW_SLOTS;
+    let start = ideal_slot(id);
     for i in 0..MAX_RAW_SLOTS {
         let idx = (start + i) % MAX_RAW_SLOTS;
+        if RAW_TABLE[idx].endpoint_id.load(Ordering::Acquire) != 0 {
+            continue;
+        }
+        // Before the mailbox can be seen, so that no search stops short of it.
+        FURTHEST.fetch_max(i, Ordering::AcqRel);
         match RAW_TABLE[idx]
             .endpoint_id
             .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
@@ -738,8 +755,49 @@ pub fn recv_raw_checked(
 
 #[cfg(test)]
 mod tests {
-    use super::{mailbox_close, mailbox_open, recv_raw, send_raw};
+    use super::{find_slot, mailbox_close, mailbox_open, mailbox_open_count, recv_raw, send_raw, FURTHEST, MAX_RAW_SLOTS, RAW_TABLE};
+    use core::sync::atomic::Ordering;
     use crate::ipc::core::types::EndpointId;
+
+    /// Mailboxes come and go in a table that is often full: each one is found, and none that is closed.
+    #[test]
+    fn a_mailbox_is_found_wherever_it_is() {
+        let mut open: Vec<u64> = Vec::new();
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut full, mut empty) = (0, 0);
+        for turn in 0..40_000u64 {
+            random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+            // Half of them as those of servers, that only differ by their high half.
+            let id = if random & 1 == 0 { (random >> 40 << 32) | 1 } else { random | 1 << 63 };
+            // Mostly opens, then mostly closes.
+            if (random >> 8) % 8 < if turn / 1000 % 2 == 0 { 6 } else { 2 } {
+                if !open.contains(&id) {
+                    let is_open = mailbox_open(EndpointId::new(id).unwrap());
+                    assert_eq!(is_open, open.len() < MAX_RAW_SLOTS);
+                    if is_open { open.push(id) } else { full += 1 }
+                }
+            } else if !open.is_empty() {
+                let id = open.swap_remove(random as usize / 512 % open.len());
+                mailbox_close(EndpointId::new(id).unwrap());
+                assert!(find_slot(id).is_none());
+            } else {
+                empty += 1;
+            }
+            if turn % 16 == 0 {
+                assert!(open.iter().all(|&id| find_slot(id).is_some_and(|slot| RAW_TABLE[slot].endpoint_id.load(Ordering::Acquire) == id)));
+                assert_eq!(mailbox_open_count(), open.len());
+            }
+        }
+        assert!(full > 100 && empty > 100);
+    }
+
+    /// The table must not be read from end to end to find the servers.
+    #[test]
+    fn servers_do_not_pile_up() {
+        let servers: Vec<u64> = (3..35u64).map(|pid| pid << 32 | 1).collect();
+        assert!(servers.iter().all(|&id| mailbox_open(EndpointId::new(id).unwrap())));
+        assert!(FURTHEST.load(Ordering::Acquire) < 8, "{}", FURTHEST.load(Ordering::Acquire));
+    }
 
     #[test]
     fn test_raw_mailbox_open_send_recv_roundtrip() {
