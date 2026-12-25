@@ -66,6 +66,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-36", crate::place::run),
         ("VAR-37", crate::large::run),
         ("VAR-38", test_var38_numbers_in_a_small_program),
+        ("VAR-39", crate::streams::run),
     ];
 
     let mut pass = 0usize;
@@ -138,6 +139,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-36" => crate::place::run(),
                 "VAR-37" => crate::large::run(),
                 "VAR-38" => crate::numbers::run(),
+                "VAR-39" => crate::streams::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
@@ -150,6 +152,11 @@ pub fn run_security_helper(args: &[String]) -> ! {
             }
         }
         // For `scripts/qemu/run_memory_check.py`.
+        Some("ipc-speed") => {
+            let result = args.get(1).map_or_else(crate::ipc_speed::show, |what| crate::ipc_speed::repeat(what));
+            result.iter().for_each(|()| exo_log_line("ipc: done"));
+            std::process::exit(result.map_or_else(|why| { eprintln!("ipc: {why}"); 1 }, |()| 0));
+        }
         Some("memory-size") => {
             exo_log_line(&format!("memory: {} bytes", memory(TOTAL)));
             std::process::exit(0);
@@ -222,11 +229,13 @@ pub fn run_security_helper(args: &[String]) -> ! {
             // then waits for the small program to ask for its 16 MiB. That one comes and goes: what counts is
             // the memory that is free while it holds nothing.
             let reserve = (memory(TOTAL) / 64).clamp(8 << 20, 64 << 20);
-            let free = (0..100).map(|_| {
+            // On a slow computer, it needs most of a second to come and go.
+            let (began, mut most) = (Instant::now(), 0);
+            while began.elapsed() < Duration::from_secs(2) {
+                most = free_memory().max(most);
                 thread::sleep(Duration::from_millis(1));
-                free_memory()
-            });
-            take_memory(free.max().unwrap_or(0) - reserve - (8 << 20));
+            }
+            take_memory(most - reserve - (8 << 20));
             thread::sleep(Duration::from_secs(8));
             std::process::exit(45);
         }

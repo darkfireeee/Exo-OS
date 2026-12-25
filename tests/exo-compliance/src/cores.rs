@@ -15,7 +15,7 @@ pub fn call(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     unsafe { syscall4(nr, a, b, c, 0) }
 }
 
-fn processor() -> u32 {
+pub fn processor() -> u32 {
     let mut cpu = u32::MAX;
     call(SYS_GETCPU, &mut cpu as *mut _ as u64, 0, 0);
     cpu

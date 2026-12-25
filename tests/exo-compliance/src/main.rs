@@ -2,6 +2,7 @@ mod connections;
 mod cores;
 mod devices;
 mod inet6;
+mod ipc_speed;
 mod large;
 mod numbers;
 mod phoenix_qualification;
@@ -9,6 +10,7 @@ mod place;
 mod raw;
 mod registers;
 mod security_and_phoenix;
+mod streams;
 mod threads;
 mod timers;
 
