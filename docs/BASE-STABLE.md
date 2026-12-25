@@ -20,7 +20,7 @@ python3 scripts/verify_base.py --only audits,host
 python3 scripts/verify_base.py
 ```
 
-La première commande prend environ 8 minutes (sans QEMU), la seconde environ 35 minutes sur 4 cœurs. Le résultat
+La première commande prend environ 5 minutes (sans QEMU), la seconde environ une heure sur 4 cœurs. Le résultat
 est dans `target/verify/REPORT.md`, avec un journal par contrôle. `--list` donne les noms, `--only network` en
 rejoue un seul.
 
@@ -32,8 +32,10 @@ rejoue un seul.
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
 
-Dernière vérification complète : 23 décembre 2026, 57 contrôles sur 57, 2 371 tests unitaires
-([rapport](avancement/base_2026-12-23/README.md)).
+Dernière vérification complète : 25 décembre 2026, commit `354e6b85`, 77 contrôles sur 77, 2 521 tests unitaires
+([rapport](avancement/nuit_2026-12-24/README.md)). GitHub lance les mêmes bancs à chaque envoi.
+
+Si QEMU lui-même plante, le contrôle est rejoué une fois, et le rapport le dit (`second try`).
 
 ## Ce que la base garantit
 

@@ -10,7 +10,7 @@ La PR : [darkfireeee/Exo-OS#15](https://github.com/darkfireeee/Exo-OS/pull/15).
 - **Un PC de plus de 4 Gio démarre, mais n'en utilise qu'environ 3.** C'est la prochaine chose à faire, avant ou après l'essai sur un vrai PC.
 - **`main` a une faille critique que cette PR corrige** : n'importe quel programme peut prendre la place du noyau en mémoire (SEC-23). C'est la première raison de fusionner.
 
-Le résultat de la vérification complète est dans la description de la PR, avec le commit exact.
+Vérification complète de `354e6b85` : **77 contrôles sur 77**, 2 521 tests unitaires. Les bancs de GitHub passent tous sur le même commit.
 
 ## La liste, point par point
 
