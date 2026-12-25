@@ -303,33 +303,47 @@ pub fn cmd_tcping(rest: &[u8]) {
 }
 
 
-/// Measures a connection: receives until the other side ends, or sends the given number of MiB.
-pub fn cmd_netrate(rest: &[u8]) {
-    let (host, tail) = next_arg(rest);
-    let (port_arg, tail) = next_arg(tail);
-    let (mib, _) = next_arg(tail);
-    let port = parse_u64(port_arg).and_then(|port| u16::try_from(port).ok()).unwrap_or(0);
-    if host.is_empty() || port == 0 {
-        write_all(b"netrate: usage: netrate <ip|name> <port> [MiB to send]\n");
-        return;
-    }
-    let Some(addr) = resolve_host(b"netrate", host, port) else { return };
+fn open_connection(cmd: &[u8], addr: IpAddr, port: u16) -> Option<i64> {
     // SAFETY: no pointer.
     let fd = unsafe { syscall::syscall3(syscall::SYS_SOCKET, domain_of(addr), SOCK_STREAM, 0) };
     if fd < 0 {
-        return print_errno(b"netrate socket", fd);
+        write_all(cmd);
+        print_errno(b" socket", fd);
+        return None;
     }
     let peer = sockaddr(addr, port);
     // SAFETY: `peer` is a valid address of this length.
     let rc = unsafe { syscall::syscall3(syscall::SYS_CONNECT, fd as u64, peer.as_ptr() as u64, peer.len() as u64) };
     if rc < 0 {
         let _ = close_fd(fd);
-        return print_errno(b"netrate connect", rc);
+        write_all(cmd);
+        print_errno(b" connect", rc);
+        return None;
     }
+    Some(fd)
+}
+
+/// Measures a connection: receives until the other side ends, or sends the given number of MiB. `check` receives by
+/// one or several connections in turn, and says the Adler-32 sum of what each one gave.
+pub fn cmd_netrate(rest: &[u8]) {
+    let (host, tail) = next_arg(rest);
+    let (port_arg, tail) = next_arg(tail);
+    let (what, tail) = next_arg(tail);
+    let (connections, _) = next_arg(tail);
+    let port = parse_u64(port_arg).and_then(|port| u16::try_from(port).ok()).unwrap_or(0);
+    if host.is_empty() || port == 0 {
+        write_all(b"netrate: usage: netrate <ip|name> <port> [MiB to send | check [connections]]\n");
+        return;
+    }
+    let Some(addr) = resolve_host(b"netrate", host, port) else { return };
+    if what == b"check" {
+        return check_streams(addr, port, parse_u64(connections).unwrap_or(1).clamp(1, 60) as usize);
+    }
+    let Some(fd) = open_connection(b"netrate", addr, port) else { return };
     let start = monotonic_ns().unwrap_or(0);
     let mut buffer = std::vec![0u8; 64 * 1024];
-    let wanted = parse_u64(mib).map_or(u64::MAX, |mib| mib << 20);
-    let (call, sending) = if mib.is_empty() { (syscall::SYS_READ, false) } else { (syscall::SYS_WRITE, true) };
+    let wanted = parse_u64(what).map_or(u64::MAX, |mib| mib << 20);
+    let (call, sending) = if what.is_empty() { (syscall::SYS_READ, false) } else { (syscall::SYS_WRITE, true) };
     let mut done = 0u64;
     let end = loop {
         let step = (wanted - done).min(buffer.len() as u64);
@@ -358,6 +372,47 @@ pub fn cmd_netrate(rest: &[u8]) {
     write_all(b" ms: ");
     write_u64(done.saturating_mul(1_000_000) / us / 1024);
     write_all(b" KiB/s\n");
+}
+
+fn check_streams(addr: IpAddr, port: u16, connections: usize) {
+    struct Stream {
+        fd: i64,
+        size: u64,
+        sum: (u32, u32),
+        is_open: bool,
+    }
+    let mut streams = std::vec::Vec::new();
+    for _ in 0..connections {
+        let Some(fd) = open_connection(b"netrate", addr, port) else { break };
+        streams.push(Stream { fd, size: 0, sum: (1, 0), is_open: true });
+    }
+    let mut buffer = std::vec![0u8; 64 * 1024];
+    while streams.iter().any(|stream| stream.is_open) && !check_interrupt_poll() {
+        for stream in streams.iter_mut().filter(|stream| stream.is_open) {
+            // SAFETY: `buffer` holds as many bytes.
+            let got = unsafe { syscall::syscall3(syscall::SYS_READ, stream.fd as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64) };
+            if got <= 0 {
+                stream.is_open = false;
+                if got < 0 {
+                    print_errno(b"netrate", got);
+                }
+                continue;
+            }
+            stream.size += got as u64;
+            // Short enough for the sums to fit in 32 bits.
+            for piece in buffer[..got as usize].chunks(4096) {
+                for &byte in piece {
+                    stream.sum.0 += u32::from(byte);
+                    stream.sum.1 += stream.sum.0;
+                }
+                stream.sum = (stream.sum.0 % 65521, stream.sum.1 % 65521);
+            }
+        }
+    }
+    for stream in streams {
+        let _ = close_fd(stream.fd);
+        write_all(std::format!("checked {} bytes, sum {:08x}\n", stream.size, stream.sum.1 << 16 | stream.sum.0).as_bytes());
+    }
 }
 
 /// Resolves `name` through the network policy Arbiter (`SYS_NET_RESOLVE`,
