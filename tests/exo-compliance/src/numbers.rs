@@ -78,6 +78,10 @@ pub fn run() -> Result<(), String> {
     let mut seen = 0;
     for turn in 0..NUMBERS + NUMBERS / 4 {
         let number = use_a_number()?;
+        // For whoever waits: this takes a minute, more on a slow computer.
+        if turn % (NUMBERS / 8) == 0 {
+            println!("VAR-38: {turn} of {NUMBERS} processes");
+        }
         // The kernel keeps some memory for the next ones: not counted.
         if turn == 1000 {
             before = free_memory();

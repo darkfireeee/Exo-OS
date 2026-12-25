@@ -65,7 +65,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-35", crate::registers::run),
         ("VAR-36", crate::place::run),
         ("VAR-37", crate::large::run),
-        ("VAR-38", crate::numbers::run),
+        ("VAR-38", test_var38_numbers_in_a_small_program),
     ];
 
     let mut pass = 0usize;
@@ -1917,6 +1917,13 @@ pub(crate) fn free_memory() -> u64 {
 
 fn spawn_helper(args: &[&str]) -> Result<std::process::Child, String> {
     Command::new(SELF_BIN).arg("--sec-helper").args(args).spawn().map_err(|e| format!("spawn {args:?}: {e}"))
+}
+
+/// `vfork` copies the page tables of the program that asks: this one has grown with all the tests before, and
+/// 32,768 copies would take three times longer than those of a new program.
+fn test_var38_numbers_in_a_small_program() -> Result<(), String> {
+    let status = spawn_helper(&["sec-tier", "VAR-38"])?.wait().map_err(|e| format!("wait: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{status}: see the line before")) }
 }
 
 fn test_var23_a_program_that_takes_all_memory_dies_alone() -> Result<(), String> {
