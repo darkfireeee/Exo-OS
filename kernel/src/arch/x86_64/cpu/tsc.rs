@@ -107,19 +107,18 @@ pub fn read_tsc_end() -> (u64, u32) {
     }
 }
 
+/// Frequency of the TSC until it is measured.
+const PROVISIONAL_HZ: u64 = 1_000_000_000;
+
 /// TSC delay in nanoseconds
 ///
 /// Waits `ns` nanoseconds using TSC as reference.
-/// Requires `TSC_HZ` to be calibrated.
+/// Before `TSC_HZ` is known, with a frequency that is not far.
 pub fn tsc_delay_ns(ns: u64) {
-    let hz = TSC_HZ.load(Ordering::Relaxed);
-    if hz == 0 {
-        // Uncalibrated TSC — simple loop fallback
-        for _ in 0..ns * 10 {
-            core::hint::spin_loop();
-        }
-        return;
-    }
+    let hz = match TSC_HZ.load(Ordering::Relaxed) {
+        0 => PROVISIONAL_HZ,
+        hz => hz,
+    };
     // cycles = ns * hz / 1_000_000_000
     // Uses 128-bit multiplication to avoid overflow
     let cycles = (ns as u128 * hz as u128) / 1_000_000_000;
@@ -242,46 +241,6 @@ pub fn calibrate_tsc_with_pit() -> u64 {
     (tsc_delta as u128 * PIT_BASE_HZ as u128 / PIT_CALIBRATE_COUNT as u128) as u64
 }
 
-/// TSC calibration via CPUID (Intel only — leaf 0x15)
-///
-/// On modern Intel CPUs, CPUID 0x15 gives the exact TSC/bus clock ratio.
-/// Returns `Some(hz)` if supported, `None` otherwise.
-pub fn calibrate_tsc_cpuid() -> Option<u64> {
-    let (eax, ebx, ecx, _) = {
-        let (eax, ecx, edx): (u32, u32, u32);
-        let ebx_r: u64;
-        // SAFETY: CPUID unprivileged; xchg to preserve rbx
-        unsafe {
-            core::arch::asm!(
-                "xchg {tmp:r}, rbx",
-                "cpuid",
-                "xchg {tmp:r}, rbx",
-                inout("eax") 0x15u32 => eax,
-                inout("ecx") 0u32    => ecx,
-                out("edx") edx,
-                tmp = inout(reg) 0u64 => ebx_r,
-                options(nostack, nomem)
-            );
-        }
-        (eax, ebx_r as u32, ecx, edx)
-    };
-
-    if eax == 0 || ebx == 0 {
-        return None;
-    }
-
-    // TSC frequency = ecx * ebx / eax (Hz)
-    // ecx = crystal clock Hz (or 0 → use standard value)
-    let crystal_hz: u64 = if ecx != 0 {
-        ecx as u64
-    } else {
-        // Intel recommends 24 MHz for recent CPUs without crystal Hz in CPUID
-        24_000_000
-    };
-
-    Some(crystal_hz * ebx as u64 / eax as u64)
-}
-
 /// Initializes the TSC: calibration, verification, TSC_AUX configuration
 ///
 /// Called from `early_init.rs` after CPU features and PIC/APIC init.
@@ -319,7 +278,8 @@ pub fn init_tsc(cpu_logical_id: u32) {
     // during the busy-poll wait loop (common behavior in TCG/KVM
     // prior to APIC init). It can be re-enabled post-boot once APIC timer
     // or HPET is initialized, via recalibrate_tsc_with_hpet().
-    let hz = calibrate_tsc_cpuid().unwrap_or(1_000_000_000); // 1 GHz: safe fallback; will be recalibrated post-APIC
+    let nominal = crate::arch::x86_64::time::calibration::cpuid_nominal::cpuid_tsc_hz();
+    let hz = nominal.unwrap_or(PROVISIONAL_HZ); // will be recalibrated post-APIC
 
     // Round to multiple of 100 kHz for stability
     let hz_rounded = (hz + 50_000) / 100_000 * 100_000;
