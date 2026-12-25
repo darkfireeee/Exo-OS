@@ -73,8 +73,8 @@ fn spin_until(word: &AtomicU64, value: u64) -> bool {
 }
 
 /// Two programs answer each other 20,000 times. On one processor, each answer would wait for the
-/// end of a turn: minutes in all.
-fn at_the_same_time(shared: &Shared) -> Result<(), String> {
+/// end of a turn: minutes in all. Gives the processor of the other one.
+fn at_the_same_time(shared: &Shared) -> Result<u32, String> {
     const ROUNDS: u64 = 20_000;
     const TRIES: usize = 50;
     let answer = || {
@@ -106,6 +106,7 @@ fn at_the_same_time(shared: &Shared) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     let other = other.ok_or(format!("{TRIES} children, all on the processor of their parent"))?;
+    let its_processor = shared.word(1).load(Ordering::Acquire) as u32 - 1;
     let began = Instant::now();
     let mut ok = true;
     for round in 0..ROUNDS {
@@ -116,7 +117,7 @@ fn at_the_same_time(shared: &Shared) -> Result<(), String> {
     if !ok || status != 0 || began.elapsed() > Duration::from_secs(40) {
         return Err(format!("two programs: {:?}, status {status}", began.elapsed()));
     }
-    Ok(())
+    Ok(its_processor)
 }
 
 /// Children that compute, call the kernel, die on their own or are killed, everywhere at once.
@@ -444,15 +445,15 @@ pub fn run() -> Result<(), String> {
     storm(&shared)?;
     step("signals");
     signal_to_a_loop(&shared)?;
+    let mut seen = processors.to_vec();
     // Not possible with a single processor.
     if std::thread::available_parallelism().is_ok_and(|count| count.get() > 1) {
         step("two programs");
-        at_the_same_time(&shared)?;
+        seen.push(at_the_same_time(&shared)?);
         step("path that changes");
         path_that_changes(&shared)?;
     }
-    // The children leave the processor of their parent to it.
-    let mut seen = processors.to_vec();
+    // The children leave the processor of their parent to it, unless the others have more to do.
     seen.push(processor());
     seen.sort_unstable();
     seen.dedup();
