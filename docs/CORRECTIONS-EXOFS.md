@@ -162,6 +162,9 @@ Rien n'est perdu à cause d'elles, mais elles manquent. Chacune demande une déc
   *Corrigé :* l'écriture est refusée tout de suite (`blob_load.rs::with_room`), après avoir récupéré la place des fichiers effacés. `statfs` donne la vraie place. Banc : disque de 64 Mio rempli trois fois, tout ce qui a été accepté est intact après un redémarrage. *Limite :* un fichier est réécrit en entier à chaque enregistrement ; il lui faut donc sa taille en place libre.
 - [x] **FS-41 · MAJOR · Lu — Après 1 024 dossiers visités, le noyau oubliait le chemin des suivants.** `openat` depuis un dossier échouait et `fchdir` menait à `/`.
   *Corrigé :* seuls les dossiers que plus personne n'a ouverts sont oubliés (`fs_bridge/cwd.rs`).
+- [x] **FS-42 · MAJOR · Exécuté — Sur un disque presque plein et morcelé, un fichier accepté pouvait être perdu.** Un fichier est d'un seul tenant sur le disque ; le noyau comptait les blocs libres sans regarder s'ils se suivaient. Le programme n'était pas prévenu, seul `sync` le disait. Trouvé par la CI, sur un disque IDE.
+  *Corrigé :* avant d'accepter une écriture, le noyau place tout ce qui attend d'être enregistré, du plus grand au plus petit, comme il le fera (`could_save`). Tests : un disque troué, et 12 disques usés au hasard ; les deux échouent sur l'ancien code.
+  *Limite :* un fichier plus grand que le plus grand trou est refusé, même s'il reste assez de place en tout. Rien ne rassemble les morceaux libres.
 - [x] **FS-21 · Lu — Aucune somme de contrôle sur le contenu des fichiers.**
   *Corrigé :* CRC32C de chaque fichier, dans un champ libre du catalogue ; un fichier abîmé donne une erreur au lieu d'un faux contenu. Les disques d'avant restent lisibles, sans contrôle tant que le fichier n'est pas réécrit. Ne protège pas d'une modification voulue : voir SEC-05.
 - [ ] **FS-22 · Lu — Chiffrement inutilisable.** Rien ne déverrouille un volume (`unlock_encrypted_volume` sans appelant), et la

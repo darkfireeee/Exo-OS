@@ -35,7 +35,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|---|
 | Pilotes de cartes réelles (Intel récentes, Realtek) | ◐ | 1 | Voir §1 |
 | IPv6 | ✅ | — | Fait le 24 décembre 2026, essayé contre un noyau Linux. Manquent les fragments (rares : UDP de plus de 1 452 octets), DHCPv6, et l'outil de diagnostic du bureau, encore en IPv4 seulement |
-| Débit | ◐ | 2 | Mesuré à 20 ms d'un serveur Linux : 8 Mo/s reçus, 2,4 Mo/s envoyés (0,7 avant). `smoltcp` ne sait pas renvoyer un seul paquet perdu (SACK) : 0,3 Mo/s envoyés avec 1 % de pertes |
+| Débit | ◐ | 2 | Mesuré à 20 ms d'un serveur Linux, dans un émulateur : de 2,5 à 8 Mo/s reçus selon l'ordinateur, 4,8 Mo/s envoyés (0,7 au départ). `smoltcp` ne sait pas renvoyer un seul paquet perdu (SACK) : 0,3 Mo/s envoyés avec 1 % de pertes |
 | Nombre de connexions | ◐ | 2 | 64 sockets, 8 ports en écoute, 4 connexions en attente par port |
 | Réglages : adresse fixe, état des connexions | ❌ | 2 | DHCP seulement ; ni `ip`, ni `netstat` |
 | Client HTTP courant, SSH | ❌ | 2 | `tlsget` est un outil d'essai |
@@ -62,7 +62,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Fichier en plusieurs morceaux, défragmentation | ❌ | 2 | FS-34 : un fichier est d'un seul tenant. Sur un disque usé, un gros fichier peut être refusé alors qu'il reste de la place |
+| Fichier en plusieurs morceaux, défragmentation | ❌ | 2 | FS-42 : un fichier est d'un seul tenant. Sur un disque usé, un gros fichier peut être refusé alors qu'il reste de la place |
 | Chiffrement du disque | 🔌 | 2 | FS-22 : rien ne déverrouille un volume |
 | Monter un disque (`mount`) | ❌ | 2 | Aucun appel système |
 | FAT et exFAT | ✅ | | Clés USB, dans `/mnt/usb` (HW-22) |
@@ -75,6 +75,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
+| Mémoire au-delà de 4 Gio | ❌ | 1 | Un PC de 16 Gio démarre, mais n'en utilise qu'environ 3. Avant de l'ajouter, les pilotes devront demander de la mémoire basse : plusieurs appareils ne savent pas écrire plus haut |
 | Plusieurs cœurs dans le noyau à la fois | ❌ | 3 | Un seul verrou pour tout le noyau : les programmes qui l'appellent sans cesse s'attendent |
 | Déplacer un fil déjà lancé vers un cœur plus libre | ❌ | 3 | Le cœur est choisi au lancement |
 | Mémoire d'échange (swap) | 🔌 | 3 | Aucun disque ne s'y enregistre |

@@ -269,11 +269,10 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [x] **HW-25 · MAJOR · Vu — Aucune carte réseau de Realtek n'était reconnue**, alors que beaucoup de PC en ont une.
   *Corrigé :* pilote pour la RTL8139C+ et les cartes gigabit RTL8168, RTL8111 et RTL8169 (`drivers/network/realtek`), dans le même processus que les cartes Intel. Essais : `run_network_check.py` et `run_link_check.py` avec la carte de QEMU (TLS, politique, pilote tué, 8 Mio dans chaque sens), et 6 tests contre une fausse carte.
   *Limite :* QEMU n'a que la RTL8139C+. Le mécanisme des paquets est le même, mais ce qui est propre aux cartes gigabit (réveil du câble, version de la puce) n'a **jamais été essayé sur une vraie carte**. La RTL8125 (2,5 Gbit/s) n'est pas prise en charge.
+- [x] **NET-18 · MAJOR · Vu — Chaque paquet envoyé coûtait un aller-retour entre deux processus.** L'envoi plafonnait à un paquet par milliseconde, quelle que soit la distance. Vu parce qu'un banc de la CI est passé sous son seuil.
+  *Corrigé :* les paquets partent vers le pilote par 20, comme ceux qui arrivent, et la carte n'est prévenue qu'une fois. De 1,6 à 4,8 Mo/s, mesuré en alternance avec le même noyau.
 - [x] **HW-26 · MINOR · Lu — Un pilote pouvait voir les registres d'une autre carte**, quand le micrologiciel en range deux dans la même page.
   *Corrigé :* le noyau refuse de donner une telle fenêtre (`has_registers_of_another`).
-- [x] **FS-34 · MAJOR · Exécuté — Sur un disque presque plein et morcelé, un fichier accepté pouvait être perdu.** Un fichier est d'un seul tenant sur le disque ; le noyau comptait les blocs libres sans regarder s'ils se suivaient. Le programme n'était pas prévenu, seul `sync` le disait. Trouvé par la CI, sur un disque IDE.
-  *Corrigé :* avant d'accepter une écriture, le noyau place tout ce qui attend d'être enregistré, du plus grand au plus petit, comme il le fera (`could_save`). Tests : un disque troué, et 12 disques usés au hasard ; les deux échouent sur l'ancien code.
-  *Limite :* un fichier plus grand que le plus grand trou est refusé, même s'il reste assez de place en tout. Rien ne rassemble les morceaux libres.
 - [x] **PHX-20 · MINOR · Exécuté — Un processeur déclaré muet pendant une bascule pouvait répondre trop tard et effacer cette marque.** Le rapport de la bascule perdait alors l'information.
   *Corrigé :* seule la première réponse compte.
 - [x] **HW-24 · MINOR · Exécuté — Chaque contrôleur d'interruptions était enregistré deux fois**, à la seconde lecture de la table ACPI.
