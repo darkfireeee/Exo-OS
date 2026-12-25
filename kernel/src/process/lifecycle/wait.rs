@@ -230,6 +230,7 @@ fn reap_zombie_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Optio
     // recycling PID — a future process reusing this number must start without
     // restrictions inherited from the deceased.
     crate::security::zero_trust::clear_process_restrictions(candidate.pid.0);
+    crate::security::shield_feed::forget(candidate.pid.0);
     PID_ALLOCATOR.free(candidate.pid.0);
 
     let raw_code = candidate.code;

@@ -182,6 +182,7 @@ pub fn handle_event_report(_req: &ShieldRequest, payload: &[u8]) -> ShieldReply 
         severity,
     };
 
+    follow_process(target_pid);
     let hook_result = process_security_hooks(&event, payload);
     let result = engine::submit_event(&event, tick);
     let ml_classification = classify_event_ml(&event, &hook_result);
@@ -772,6 +773,7 @@ pub fn handle_pmc_anomaly_report(_req: &ShieldRequest, payload: &[u8]) -> Shield
         timestamp: tick,
         severity: level,
     };
+    follow_process(target_pid);
     let result = engine::submit_event(&event, tick);
 
     forensics::record_timeline_event(

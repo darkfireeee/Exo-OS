@@ -452,6 +452,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
 
     // 1. Allocate child PID + TID.
     let child_pid_raw = PID_ALLOCATOR.alloc().map_err(|_| ForkError::PidExhausted)?;
+    crate::security::shield_feed::forget(child_pid_raw);
     let child_tid_raw = TID_ALLOCATOR.alloc().map_err(|_| {
         PID_ALLOCATOR.free(child_pid_raw);
         ForkError::TidExhausted

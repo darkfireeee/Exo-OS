@@ -679,6 +679,15 @@ pub fn get_process_score(pid: u32) -> Option<ProcessScore> {
     None
 }
 
+/// Gives back the place of a process that has ended.
+pub fn remove_process_score(pid: u32) {
+    let mut engine = HEURISTIC_ENGINE.lock();
+    let count = engine.score_count;
+    for score in engine.process_scores[..count].iter_mut().filter(|score| score.valid && score.pid == pid) {
+        *score = ProcessScore::empty();
+    }
+}
+
 /// Resets the score of a process.
 pub fn reset_process_score(pid: u32) -> bool {
     let mut engine = HEURISTIC_ENGINE.lock();

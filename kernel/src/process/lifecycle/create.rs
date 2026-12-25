@@ -175,6 +175,7 @@ unsafe impl Send for ProcessHandle {}
 pub fn create_process(params: &CreateParams) -> Result<ProcessHandle, CreateError> {
     // 1. Allocate PID and TID.
     let pid_raw = PID_ALLOCATOR.alloc()?;
+    crate::security::shield_feed::forget(pid_raw);
     let tid_raw = TID_ALLOCATOR.alloc().map_err(|_| {
         // Free already allocated PID before returning error.
         PID_ALLOCATOR.free(pid_raw);

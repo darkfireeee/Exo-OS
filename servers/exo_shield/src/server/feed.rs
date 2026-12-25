@@ -39,6 +39,9 @@ impl KShieldEvent {
 
 pub const SHIELD_FEED_BATCH: usize = 64;
 
+/// The process has ended (kernel `shield_feed::event_type::GONE`).
+const KERNEL_GONE: u8 = 6;
+
 /// Maps the kernel feed event category to `engine::EventType`
 /// (different values — see shield_feed::event_type on the kernel side).
 pub fn map_kernel_event_type(et: u8) -> engine::EventType {
@@ -78,6 +81,10 @@ pub fn drain_shield_feed() {
 
         for ev in &buf[..count] {
             if ev.pid == 0 {
+                continue;
+            }
+            if ev.event_type == KERNEL_GONE {
+                forget_process(ev.pid);
                 continue;
             }
             let event = engine::MonitoredEvent {
