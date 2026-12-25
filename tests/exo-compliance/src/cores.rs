@@ -22,16 +22,16 @@ pub fn processor() -> u32 {
 }
 
 /// Memory shared with the children: each word is used by one test at a time.
-struct Shared(*const AtomicU64);
+pub struct Shared(*const AtomicU64);
 
 impl Shared {
-    fn new() -> Result<Self, String> {
+    pub fn new() -> Result<Self, String> {
         // SAFETY: a new mapping, that nothing else uses.
         let at = unsafe { syscall6(SYS_MMAP, 0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0) };
         if at < 0 { Err(format!("mmap: {at}")) } else { Ok(Self(at as *const AtomicU64)) }
     }
 
-    fn word(&self, i: usize) -> &AtomicU64 {
+    pub fn word(&self, i: usize) -> &AtomicU64 {
         assert!(i < 512);
         // SAFETY: inside the page mapped by `new`, never unmapped.
         unsafe { &*self.0.add(i) }

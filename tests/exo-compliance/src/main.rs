@@ -1,4 +1,5 @@
 mod connections;
+mod balance;
 mod cores;
 mod crowd;
 mod devices;
@@ -11,6 +12,7 @@ mod phoenix_qualification;
 mod place;
 mod raw;
 mod registers;
+mod scaling;
 mod security_and_phoenix;
 mod streams;
 mod threads;

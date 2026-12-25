@@ -29,8 +29,8 @@ impl Times {
     }
 
     fn show(&self, name: &str) {
-        let [half, most, all] = [50, 95, 100].map(|percent| self.at(percent).as_nanos() as f64 / 1000.0);
-        println!("ipc: {name}: {half:.1} us, 95 % under {most:.1}, longest {all:.1}");
+        let [half, many, most, all] = [50, 90, 95, 100].map(|percent| self.at(percent).as_nanos() as f64 / 1000.0);
+        println!("ipc: {name}: {half:.1} us, 90 % under {many:.1}, 95 % under {most:.1}, longest {all:.1}");
     }
 }
 
@@ -167,9 +167,14 @@ fn every_wait() -> Result<(), String> {
     // The queue is full until the other side reads.
     let block = vec![1u8; 64 << 10];
     a.set_nonblocking(true).map_err(io)?;
-    let mut written = 0;
-    while let Ok(size) = a.write(&block) {
-        written += size;
+    let (mut written, mut quiet) = (0, 0);
+    // Full for good, once what is on the way has arrived.
+    while quiet < 3 {
+        match a.write(&block) {
+            Ok(size) => (written, quiet) = (written + size, 0),
+            Err(_) => quiet += 1,
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
     a.set_nonblocking(false).map_err(io)?;
     wakes("room for a write", || a.write_all(b"end").is_ok(), || b.read_exact(&mut vec![0; written]).is_ok())?;
@@ -228,9 +233,9 @@ pub fn repeat(what: &str) -> Result<(), String> {
             "ask" => drop(socket.local_addr()),
             "pong" => drop(ping_pong(1000)?),
             "tcp" => drop(loopback(4 << 20, 4 << 20)?),
-            "selfish" => question_among_the_selfish(300)?.show("question among the selfish"),
+            "selfish" => return question_among_the_selfish(300).map(|times| times.show("question among the selfish")),
             "pieces" => drop(loopback(1 << 20, 1 << 10)?),
-            _ => return Err(format!("{what}: unknown")),
+            what => crate::scaling::repeat(what)?,
         }
     }
 }

@@ -69,6 +69,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-39", crate::streams::run),
         ("VAR-40", crate::crowd::run),
         ("VAR-41", crate::links::run),
+        ("VAR-42", crate::balance::run),
     ];
 
     let mut pass = 0usize;
@@ -144,6 +145,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-39" => crate::streams::run(),
                 "VAR-40" => crate::crowd::run(),
                 "VAR-41" => crate::links::run(),
+                "VAR-42" => crate::balance::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
@@ -160,6 +162,10 @@ pub fn run_security_helper(args: &[String]) -> ! {
             let result = args.get(1).map_or_else(crate::ipc_speed::show, |what| crate::ipc_speed::repeat(what));
             result.iter().for_each(|()| exo_log_line("ipc: done"));
             std::process::exit(result.map_or_else(|why| { eprintln!("ipc: {why}"); 1 }, |()| 0));
+        }
+        Some("scaling") => {
+            let result = crate::scaling::show();
+            std::process::exit(result.map_or_else(|why| { eprintln!("scaling: {why}"); 1 }, |()| 0));
         }
         Some("memory-size") => {
             exo_log_line(&format!("memory: {} bytes", memory(TOTAL)));
