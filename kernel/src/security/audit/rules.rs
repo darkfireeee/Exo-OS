@@ -192,6 +192,8 @@ const NONE_RULE: Option<AuditRule> = None;
 pub struct RuleSet {
     rules: [Option<AuditRule>; MAX_RULES],
     count: usize,
+    /// No rule from this place on: every system call reads the ones before.
+    end: usize,
 }
 
 impl RuleSet {
@@ -199,6 +201,7 @@ impl RuleSet {
         Self {
             rules: [NONE_RULE; MAX_RULES],
             count: 0,
+            end: 0,
         }
     }
 
@@ -214,6 +217,7 @@ impl RuleSet {
             if self.rules[i].is_none() {
                 self.rules[i] = Some(rule);
                 self.count += 1;
+                self.end = self.end.max(i + 1);
                 return Ok(i);
             }
         }
@@ -229,6 +233,7 @@ impl RuleSet {
         if self.count > 0 {
             self.count -= 1;
         }
+        self.end = self.rules.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
         true
     }
 
@@ -260,8 +265,8 @@ impl RuleSet {
         let mut best_action = RuleAction::Log;
         let mut best_idx = usize::MAX;
 
-        for i in 0..MAX_RULES {
-            if let Some(r) = &mut self.rules[i] {
+        for (i, rule) in self.rules[..self.end].iter().enumerate() {
+            if let Some(r) = rule {
                 if r.matches(pid, uid, syscall_nr, category, outcome) {
                     if r.priority < best_priority {
                         best_priority = r.priority;
@@ -339,5 +344,63 @@ pub fn rule_stats() -> RuleStats {
         evaluations: RULE_EVALS.load(Ordering::Relaxed),
         matches: RULE_MATCHES.load(Ordering::Relaxed),
         rule_count: GLOBAL_RULES.lock().count(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rule that wins, as the definition says: all the places are read.
+    fn by_definition(set: &RuleSet, pid: u32, uid: u32, nr: u32) -> RuleAction {
+        let matching = set.rules.iter().flatten().filter(|rule| rule.matches(pid, uid, nr, AuditCategory::Syscall, 0));
+        // `min_by_key` gives the first of the equal ones, and a rule of priority 255 never wins.
+        matching.min_by_key(|rule| rule.priority).filter(|rule| rule.priority < u8::MAX).map_or(RuleAction::Log, |rule| rule.action)
+    }
+
+    /// Rules come and go anywhere, and none is ever forgotten.
+    #[test]
+    fn no_rule_is_forgotten() {
+        let mut set = RuleSet::new();
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |below: u64| {
+            random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+            (random >> 8) % below
+        };
+        let mut denied = 0;
+        for _ in 0..20_000 {
+            if next(3) == 0 {
+                set.remove_rule(next(70) as usize);
+            } else {
+                let mut rule = match next(4) {
+                    0 => AuditRule::new_deny_pid(next(4) as u32),
+                    1 => AuditRule::new_alert_uid(next(4) as u32),
+                    2 => AuditRule::new_deny_syscall(next(4) as u32),
+                    _ => AuditRule::new_log_all(),
+                };
+                rule.priority = next(256) as u8;
+                let _ = set.add_rule(rule);
+            }
+            assert_eq!(set.count(), set.rules.iter().flatten().count());
+            let (pid, uid, nr) = (next(5) as u32, next(5) as u32, next(5) as u32);
+            let expected = by_definition(&set, pid, uid, nr);
+            assert_eq!(set.evaluate(pid, uid, nr, AuditCategory::Syscall, 0).0, expected);
+            denied += usize::from(expected == RuleAction::Deny);
+        }
+        assert!(denied > 1000);
+    }
+
+    #[test]
+    fn the_last_place_counts() {
+        let mut set = RuleSet::new();
+        for _ in 0..MAX_RULES - 1 {
+            set.add_rule(AuditRule::new_log_all()).unwrap();
+        }
+        let last = set.add_rule(AuditRule::new_deny_syscall(101)).unwrap();
+        assert!(set.add_rule(AuditRule::new_log_all()).is_err());
+        (0..last).for_each(|i| assert!(set.remove_rule(i)));
+        assert_eq!(set.evaluate(1, 1, 101, AuditCategory::Syscall, 0).0, RuleAction::Deny);
+        assert!(set.remove_rule(last) && !set.remove_rule(last));
+        assert_eq!(set.evaluate(1, 1, 101, AuditCategory::Syscall, 0), (RuleAction::Log, usize::MAX));
     }
 }
