@@ -28,6 +28,8 @@ const BLOB_ALLOC_PAGE_BYTES: usize = 4096;
 const ARC_HEADER_BYTES: usize = core::mem::size_of::<usize>() * 2;
 const BLOB_PAGE_SIZE: usize = BLOB_ALLOC_PAGE_BYTES - ARC_HEADER_BYTES;
 
+type Page = Arc<[u8; BLOB_PAGE_SIZE]>;
+
 /// Largest buffer the kernel can allocate in one piece: a buddy block, less its header page.
 const MAX_CONTIGUOUS_BYTES: usize = BUDDY_MAX_BYTES - PAGE_SIZE;
 
@@ -210,45 +212,30 @@ impl BlobEntry {
         Ok(())
     }
 
-    fn write_range(&mut self, offset: usize, bytes: &[u8]) -> ExofsResult<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let end = offset.checked_add(bytes.len()).ok_or(ExofsError::NoSpace)?;
-        let last_page = (end - 1) / BLOB_PAGE_SIZE;
-        self.ensure_page(last_page)?;
+    /// The pages of which a write in `[offset, end)` keeps a part: the first one and the last one.
+    fn kept_pages(&self, offset: usize, end: usize) -> [Option<Page>; 2] {
+        let kept = |at: usize| self.pages.get(at / BLOB_PAGE_SIZE).filter(|_| at % BLOB_PAGE_SIZE != 0).cloned().flatten();
+        [kept(offset), kept(end)]
+    }
 
-        // Installed all together at the end: if memory runs out, nothing has changed.
-        let mut changed = contiguous_buffer(last_page - offset / BLOB_PAGE_SIZE + 1)?;
-        let mut copied = 0usize;
-        while copied < bytes.len() {
-            let pos = offset + copied;
-            let page_idx = pos / BLOB_PAGE_SIZE;
-            let page_off = pos % BLOB_PAGE_SIZE;
-            let n = (bytes.len() - copied).min(BLOB_PAGE_SIZE - page_off);
-            let chunk = &bytes[copied..copied + n];
-            if Self::is_zero_slice(chunk) && self.pages[page_idx].is_none() {
-                copied = copied.wrapping_add(n);
-                continue;
-            }
-
-            let mut page = Self::zero_page()?;
-            let page_mut = Arc::get_mut(&mut page).ok_or(ExofsError::InternalError)?;
-            if let Some(existing) = &self.pages[page_idx] {
-                page_mut.copy_from_slice(&existing[..]);
-            }
-            page_mut[page_off..page_off + n].copy_from_slice(chunk);
-            let is_hole = Self::is_zero_slice(page_mut);
-            changed.push((page_idx, (!is_hole).then_some(page)));
-            copied = copied.wrapping_add(n);
-        }
-        for (page_idx, page) in changed {
-            self.pages[page_idx] = page;
+    /// Installs all together the pages of [`changed_pages`]: until then, nothing has changed.
+    fn install(&mut self, offset: usize, end: usize, changed: Vec<Option<Page>>) -> ExofsResult<()> {
+        let first = offset / BLOB_PAGE_SIZE;
+        self.ensure_page(first + changed.len() - 1)?;
+        for (place, page) in self.pages[first..].iter_mut().zip(changed) {
+            *place = page;
         }
         self.len = self.len.max(end);
         self.snapshot = None;
         self.version = next_content_version();
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn write_range(&mut self, offset: usize, bytes: &[u8]) -> ExofsResult<()> {
+        let end = offset + bytes.len();
+        let changed = changed_pages(self.kept_pages(offset, end), offset, bytes)?;
+        self.install(offset, end, changed)
     }
 
     fn resize(&mut self, new_len: usize) -> ExofsResult<()> {
@@ -281,6 +268,35 @@ impl BlobEntry {
         self.snapshot = None;
         Ok(())
     }
+}
+
+/// The pages of a blob once `bytes`, that are not empty, are written at `offset`. `kept`: see
+/// [`BlobEntry::kept_pages`]. None of this needs the cache.
+fn changed_pages(kept: [Option<Page>; 2], offset: usize, bytes: &[u8]) -> ExofsResult<Vec<Option<Page>>> {
+    let end = offset + bytes.len();
+    let (first, last) = (offset / BLOB_PAGE_SIZE, (end - 1) / BLOB_PAGE_SIZE);
+    let mut changed = contiguous_buffer(last - first + 1)?;
+    let mut copied = 0;
+    while copied < bytes.len() {
+        let from = (offset + copied) % BLOB_PAGE_SIZE;
+        let size = (bytes.len() - copied).min(BLOB_PAGE_SIZE - from);
+        let piece = &bytes[copied..copied + size];
+        // The same page if the write is inside a single one.
+        let former = if from != 0 { &kept[0] } else if from + size != BLOB_PAGE_SIZE { &kept[1] } else { &None };
+        let mut page = None;
+        if former.is_some() || !BlobEntry::is_zero_slice(piece) {
+            let mut new = BlobEntry::zero_page()?;
+            let content = Arc::get_mut(&mut new).ok_or(ExofsError::InternalError)?;
+            if let Some(former) = former {
+                content.copy_from_slice(&former[..]);
+            }
+            content[from..from + size].copy_from_slice(piece);
+            page = (!BlobEntry::is_zero_slice(content)).then_some(new);
+        }
+        changed.push(page);
+        copied += size;
+    }
+    Ok(changed)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -415,6 +431,49 @@ impl BlobSnapshot {
     }
 }
 
+/// The bytes of a blob that follow a place, without copying them. As in a [`BlobSnapshot`], what changes later is not
+/// seen, and the cache may be used by others meanwhile.
+pub struct BlobPieces {
+    pages: [Option<Page>; Self::MOST],
+    /// Of the first page.
+    start: usize,
+    len: usize,
+}
+
+impl BlobPieces {
+    const MOST: usize = 17;
+    /// It has all the bytes asked for, up to this many.
+    pub const SIZE: usize = (Self::MOST - 1) * BLOB_PAGE_SIZE;
+
+    fn of(entry: &BlobEntry, offset: usize, count: usize) -> Self {
+        let len = entry.len.saturating_sub(offset).min(count).min(Self::SIZE);
+        let (first, start) = (offset / BLOB_PAGE_SIZE, offset % BLOB_PAGE_SIZE);
+        let used = (start + len).div_ceil(BLOB_PAGE_SIZE);
+        let page = |i: usize| entry.pages.get(first + i).filter(|_| i < used).cloned().flatten();
+        Self { pages: core::array::from_fn(page), start, len }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Calls `take` with each piece and its place, until it says no. True if it has taken all of them.
+    pub fn each(&self, mut take: impl FnMut(usize, &[u8]) -> bool) -> bool {
+        static HOLE: [u8; BLOB_PAGE_SIZE] = [0; BLOB_PAGE_SIZE];
+        let mut done = 0;
+        while done < self.len {
+            let at = self.start + done;
+            let (page, from) = (&self.pages[at / BLOB_PAGE_SIZE], at % BLOB_PAGE_SIZE);
+            let size = (self.len - done).min(BLOB_PAGE_SIZE - from);
+            if !take(done, &page.as_deref().unwrap_or(&HOLE)[from..from + size]) {
+                return false;
+            }
+            done += size;
+        }
+        true
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // BlobCacheInner
 // ─────────────────────────────────────────────────────────────────────────────
@@ -528,6 +587,20 @@ impl BlobCache {
     /// Frozen content of a blob, without copying it; `None` if absent.
     pub fn freeze(&self, id: &BlobId) -> ExofsResult<Option<BlobSnapshot>> {
         self.inner.lock().map.get(id).map(|entry| BlobSnapshot::of(*id, entry)).transpose()
+    }
+
+    /// The bytes that follow `offset`, `count` at most, or fewer than that: see [`BlobPieces::SIZE`]. `None` if the
+    /// blob is absent.
+    pub fn pieces(&self, id: &BlobId, offset: usize, count: usize) -> Option<BlobPieces> {
+        let mut inner = self.inner.lock();
+        let entry = inner.map.get_mut(id)?;
+        entry.touch(crate::arch::time::read_ticks());
+        let pieces = BlobPieces::of(entry, offset, count);
+        inner.eviction.touch(id);
+        drop(inner);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        CACHE_STATS.record_hit();
+        Some(pieces)
     }
 
     /// Returns the size of a blob without cloning its content.
@@ -698,20 +771,47 @@ impl BlobCache {
     /// it here would lose the rest of its content. See `blob_load::write_at`.
     #[track_caller]
     pub fn write_at(&self, id: BlobId, offset: usize, bytes: &[u8]) -> ExofsResult<usize> {
+        self.write_at_if(id, offset, bytes, |_| true).map(|written| written.unwrap_or(0))
+    }
+
+    /// [`Self::write_at`] if `is_right` accepts the length that the blob has at this instant, otherwise `None`.
+    #[track_caller]
+    pub fn write_at_if(
+        &self,
+        id: BlobId,
+        offset: usize,
+        bytes: &[u8],
+        is_right: impl FnOnce(usize) -> bool,
+    ) -> ExofsResult<Option<usize>> {
         if bytes.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
 
         let end = offset.checked_add(bytes.len()).ok_or(ExofsError::NoSpace)?;
         let now = crate::arch::time::read_ticks();
         let max = self.max_bytes();
-        let mut inner = self.inner.lock();
+        // The bytes are copied without the lock: other files are used meanwhile. If this one changes, start again.
+        let (mut inner, changed) = loop {
+            let (version, kept) = {
+                let inner = self.inner.lock();
+                let entry = inner.map.get(&id).ok_or(ExofsError::BlobNotFound)?;
+                (entry.version, entry.kept_pages(offset, end))
+            };
+            let changed = changed_pages(kept, offset, bytes)?;
+            let inner = self.inner.lock();
+            if inner.map.get(&id).is_some_and(|entry| entry.version == version) {
+                break (inner, changed);
+            }
+        };
 
         let old_size = inner
             .map
             .get(&id)
             .map(|e| e.len())
             .ok_or(ExofsError::BlobNotFound)?;
+        if !is_right(old_size as usize) {
+            return Ok(None);
+        }
         let new_size = (end as u64).max(old_size);
         let growth = new_size.saturating_sub(old_size);
         if growth > 0 {
@@ -722,7 +822,7 @@ impl BlobCache {
         {
             let entry = inner.map.get_mut(&id).ok_or(ExofsError::InternalError)?;
             was_dirty = entry.dirty;
-            entry.write_range(offset, bytes)?;
+            entry.install(offset, end, changed)?;
             entry.dirty = true;
             entry.touch(now);
         }
@@ -747,7 +847,7 @@ impl BlobCache {
             CACHE_STATS.record_dirty_add(dirty_delta);
         }
         CACHE_STATS.record_insert(final_size);
-        Ok(bytes.len())
+        Ok(Some(bytes.len()))
     }
 
     /// Resizes a blob without materializing its content into a contiguous block.
@@ -1108,6 +1208,88 @@ mod tests {
         assert!(contiguous_buffer::<u8>(MAX_CONTIGUOUS_BYTES).is_ok());
         assert!(contiguous_buffer::<u8>(MAX_CONTIGUOUS_BYTES + 1).is_err());
         assert!(contiguous_buffer::<u64>(MAX_CONTIGUOUS_BYTES / 8 + 1).is_err());
+    }
+
+    /// Writes of every size and place, against a simple model.
+    #[test]
+    fn a_write_changes_its_bytes_and_no_other() {
+        let mut entry = BlobEntry::new(Vec::new(), 0).test_unwrap();
+        let (mut model, mut random): (Vec<u8>, u64) = (Vec::new(), 0x9E37_79B9_7F4A_7C15);
+        for turn in 0..4000 {
+            random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+            let edge = (random >> 40) as usize % 5 * BLOB_PAGE_SIZE;
+            let offset = (edge + (random >> 20) as usize % 9).saturating_sub(4);
+            let size = 1 + (random >> 8) as usize % [6, BLOB_PAGE_SIZE + 5, 3 * BLOB_PAGE_SIZE][turn % 3];
+            // Zeros now and then: they leave holes.
+            let bytes: Vec<u8> = (0..size).map(|i| if random & 3 == 0 { 0 } else { (i + turn) as u8 }).collect();
+            entry.write_range(offset, &bytes).test_unwrap();
+            model.resize(model.len().max(offset + size), 0);
+            model[offset..offset + size].copy_from_slice(&bytes);
+            assert_eq!(entry.len, model.len());
+            // A hole is never kept as a page of zeros.
+            assert!(entry.pages.iter().flatten().all(|page| !BlobEntry::is_zero_slice(&page[..])));
+            let from = (random >> 30) as usize % (model.len() + 10);
+            let (pieces, want) = (BlobPieces::of(&entry, from, size), model.get(from..).unwrap_or(&[]));
+            let mut got = Vec::new();
+            assert!(pieces.each(|at, piece| {
+                assert_eq!(at, got.len());
+                got.extend_from_slice(piece);
+                true
+            }));
+            assert_eq!(got, want[..want.len().min(size).min(BlobPieces::SIZE)]);
+            if turn % 50 == 49 {
+                assert_eq!(entry.to_vec().test_unwrap(), model);
+                (entry, model) = (BlobEntry::new(Vec::new(), 0).test_unwrap(), Vec::new());
+            }
+        }
+    }
+
+    /// Writers of the same blob at the same time: each one adds to its own bytes, and none is lost.
+    #[test]
+    fn writers_together_lose_nothing() {
+        const WRITERS: usize = 4;
+        const TURNS: usize = 300;
+        let cache = BlobCache::new_const();
+        cache.insert(blob(1), Vec::new()).test_unwrap();
+        std::thread::scope(|scope| {
+            for who in 0..WRITERS {
+                let cache = &cache;
+                scope.spawn(move || {
+                    for turn in 0..TURNS {
+                        // All in the same page.
+                        cache.write_at(blob(1), (turn * WRITERS + who) * 2, &[who as u8 + 1; 2]).test_unwrap();
+                        // At the end, wherever it is.
+                        while cache.write_at_if(blob(1), 9000 + turn, &[7], |_| turn % 2 == 0).test_unwrap().is_some() != (turn % 2 == 0) {}
+                    }
+                });
+            }
+        });
+        let bytes = cache.read_at(&blob(1), 0, TURNS * WRITERS * 2).test_unwrap();
+        assert!(bytes.chunks(2).enumerate().all(|(i, pair)| pair == [(i % WRITERS) as u8 + 1; 2]));
+    }
+
+    /// Two programs add lines to the same file: each line finds its own place.
+    #[test]
+    fn what_is_added_at_the_end_is_never_covered() {
+        let cache = BlobCache::new_const();
+        cache.insert(blob(1), Vec::new()).test_unwrap();
+        std::thread::scope(|scope| {
+            for who in 1..=3u8 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    for _ in 0..400 {
+                        let add = || {
+                            let end = cache.len(&blob(1)).test_unwrap();
+                            cache.write_at_if(blob(1), end, &[who; 7], |len| len == end).test_unwrap()
+                        };
+                        while add().is_none() {}
+                    }
+                });
+            }
+        });
+        let bytes = cache.read_at(&blob(1), 0, usize::MAX).test_unwrap();
+        assert_eq!(bytes.len(), 3 * 400 * 7);
+        assert!(bytes.chunks(7).all(|line| line == [line[0]; 7]));
     }
 
     /// A blob cut in the middle of a page, then extended: zeros after the cut.

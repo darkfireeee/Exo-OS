@@ -119,6 +119,7 @@ pub fn wait_for_event(
     deadline_ns: Option<u64>,
     max_slice_ns: u64,
 ) -> Result<bool, FsBridgeError> {
+    crate::arch::x86_64::smp::kernel_lock::be_alone();
     if let Some(dl) = deadline_ns {
         if crate::scheduler::timer::clock::monotonic_ns() >= dl {
             return Ok(false);

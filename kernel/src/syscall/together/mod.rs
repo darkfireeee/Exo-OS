@@ -5,6 +5,7 @@
 //! (`kernel_lock::be_alone`). Whenever something else is out of the ordinary, they answer `None`: nothing has changed,
 //! and the call starts again alone.
 
+mod files;
 mod memory;
 
 use crate::arch::x86_64::smp::kernel_lock::share;
@@ -26,6 +27,14 @@ pub fn try_together(nr: u64, args: [u64; 6]) -> Option<i64> {
         SYS_MPROTECT if memory::is_ordinary_mprotect(&args) => {
             let _together = share();
             memory::mprotect(args)
+        }
+        SYS_READ | SYS_PREAD64 if files::is_ordinary(nr, &args) => {
+            let _together = share();
+            files::read(nr, args)
+        }
+        SYS_WRITE if files::is_ordinary(nr, &args) => {
+            let _together = share();
+            files::write(args)
         }
         _ => None,
     }

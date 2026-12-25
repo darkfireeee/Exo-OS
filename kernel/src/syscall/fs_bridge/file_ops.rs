@@ -724,6 +724,7 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
         entry.cursor as usize
     };
     let end = start.checked_add(count).ok_or(FsBridgeError::NoSpace)?;
+    note_write(entry.blob_id);
     blob_load::write(entry.blob_id, start, &input).map_err(exofs_to_bridge_error)?;
     sync_blob_write_to_shared_frames(&entry.blob_id, start, &input);
     OBJECT_TABLE

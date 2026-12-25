@@ -167,6 +167,15 @@ impl ObjectFdTable {
         r
     }
 
+    /// A number that the descriptors of the same opened file have in common: they share its cursor.
+    pub fn place(&self, fd: u32) -> Option<usize> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let place = unsafe { &*self.inner.get() }.canonical_slot_of_fd(fd).ok();
+        self.release();
+        place
+    }
+
     pub fn advance_cursor(&self, fd: u32, n: u64) -> ExofsResult<u64> {
         self.get(fd)?;
         self.acquire();

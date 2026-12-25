@@ -1265,6 +1265,12 @@ pub fn mapping_disk_offset(
     }))
 }
 
+/// True once [`room_for`] has nothing to read from the disk any more.
+pub(crate) fn is_ready() -> bool {
+    !virtio_adapter::has_global_disk()
+        || CATALOG_LOADED.load(Ordering::Acquire) && !CATALOG_LOAD_FAILED.load(Ordering::Acquire) && LAST_GEOMETRY.lock().0 != 0
+}
+
 fn ensure_catalog_loaded() -> ExofsResult<()> {
     if CATALOG_LOAD_FAILED.load(Ordering::Acquire) {
         return Err(ExofsError::InvalidState);
