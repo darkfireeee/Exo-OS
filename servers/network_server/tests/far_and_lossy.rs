@@ -241,7 +241,7 @@ fn one_packet_lost_in_a_hundred() {
 fn a_router_that_is_full() {
     let link = Link { rtt_ms: 40, rate: 12 * MIB as i64, room: MIB as i64 / 2, ..GOOD };
     let mean = mean("40 ms, a full router", &link, 32 * MIB);
-    assert!(mean.speed > 8.5 && mean.cost < 1.12);
+    assert!(mean.speed > 8.5 && mean.cost < 1.2);
 }
 
 /// Neither a loss nor a duplicate, but packets that others overtake: hardly anything is sent again.

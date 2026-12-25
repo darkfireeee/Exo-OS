@@ -9,8 +9,9 @@
 
 use crate::time::{Duration, Instant};
 
-/// More pieces than this are forgotten: what they hold is sent again for nothing.
-const PIECES: usize = 32;
+/// More pieces than this are forgotten: what they hold is sent again for nothing. A router that is full loses one packet
+/// in two, for as long as the window.
+const PIECES: usize = 256;
 const DUPLICATES: u8 = 3;
 
 /// From the first byte to the one after the last.
@@ -291,7 +292,7 @@ mod test {
         recovery.start(1000, true, Instant::ZERO, Duration::from_millis(100));
         assert_eq!((recovery.next_loss(100), recovery.absent(1000)), (None, 1000));
         recovery = Recovery::new();
-        assert_eq!((0..100).filter(|i| recovery.hear(0, &[Some((i * 4 + 1, i * 4 + 2))], 1000)).count(), PIECES);
+        assert_eq!((0..1000).filter(|i| recovery.hear(0, &[Some((i * 4 + 1, i * 4 + 2))], 10_000)).count(), PIECES);
     }
 
     #[test]

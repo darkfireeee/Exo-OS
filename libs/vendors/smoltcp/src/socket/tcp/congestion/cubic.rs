@@ -78,7 +78,9 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
+        // Exo-OS: all that is acknowledged, as RFC 9438 says, and two segments at most at the start (RFC 3465).
+        // Most acknowledgements are for two segments: counted for one, the window grows half as fast.
+        let segment = if self.cwnd < self.ssthresh { len.min(2 * self.mss) } else { len.min(self.cwnd) };
 
         self.absorb_idle(now);
 

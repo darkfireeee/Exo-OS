@@ -9,7 +9,7 @@ benches, and with these changes. `[patch.crates-io]` in the `Cargo.toml` of the 
 | Up to three ranges in the acknowledgements | One before: the remote could not repair its losses together either. |
 | At least 200 ms before a timeout | One second before. Linux does the same. |
 | Ten segments at the start (RFC 6928) | Two before. |
-| CUBIC without the standard library | It used `powi` and `mul_add`. |
+| CUBIC without the standard library, and counting all that is acknowledged | It used `powi` and `mul_add`. Most acknowledgements are for two segments: counted for one, the window grew half as fast. |
 | `reset` forgets the losses, the duplicates and the congestion of the former connection | They stayed for the next one. |
 | Feature `assembler-max-segment-count-128` | A full router loses many packets, here and there. |
 
