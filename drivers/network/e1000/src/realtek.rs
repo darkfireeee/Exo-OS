@@ -125,7 +125,12 @@ impl Realtek {
 
     pub fn release(&mut self, message: RxReleaseMsg) {
         let count = (message.count as usize).min(message.pool_idx.len());
-        message.pool_idx[..count].iter().for_each(|&buffer| drop(self.card.release(buffer)));
+        for &buffer in &message.pool_idx[..count] {
+            if !self.card.release(buffer) {
+                // Nothing to give back: the card keeps what it has.
+                debug_write(b"realtek_driver: not a buffer of the network server\n");
+            }
+        }
     }
 
     pub fn send(&mut self, message: TxSubmitMsg) {

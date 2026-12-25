@@ -166,9 +166,10 @@ impl<R: Registers> Card<R> {
         self.receive.give(slot, self.slots() - 1, pool.received + slot as u64 * PAGE + pool.offset, BUFFER);
     }
 
-    /// Sends `size` bytes of a buffer. False if the ring is full: the buffer stays with the caller.
+    /// Sends `size` bytes of a buffer. False if the ring is full, or if there is no such buffer or size: the
+    /// buffer stays with the caller.
     pub fn send(&mut self, buffer: u16, size: u16) -> bool {
-        let Some(pool) = self.pool else { return false };
+        let Some(pool) = self.pool.filter(|pool| usize::from(buffer) < pool.count) else { return false };
         let next = (self.given + 1) % MAX_SLOTS;
         if next == self.finished || !(SMALLEST..=LARGEST - CHECKSUM).contains(&usize::from(size)) {
             return false;

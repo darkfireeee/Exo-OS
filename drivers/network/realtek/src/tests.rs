@@ -1,7 +1,7 @@
 //! A card made of memory: it checks the order in which it is prepared, and moves packets as the real ones do.
 
 use super::*;
-use crate::ring::RING_BYTES;
+use crate::ring::{OWNED, RING_BYTES};
 use core::ptr::NonNull;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -235,6 +235,16 @@ fn packets_leave_in_order() {
         assert_eq!(card.sent(), None);
         assert!(card.send((i % 200) as u16, 100));
     }
+}
+
+#[test]
+fn only_reads_the_buffers_of_the_pool() {
+    let (mut card, hardware) = started(Family::Fast, 0x74);
+    for buffer in [POOL.count as u16, u16::MAX] {
+        assert!(!card.send(buffer, 100), "buffer {buffer}");
+    }
+    assert_eq!(Hardware::slot(hardware.send, 0)[0] & OWNED, 0, "nothing was given to the card");
+    assert!(card.send(POOL.count as u16 - 1, 100));
 }
 
 #[test]
