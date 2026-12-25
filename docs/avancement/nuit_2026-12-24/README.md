@@ -78,10 +78,10 @@ Tout est dans [CORRECTIONS-REGISTRE.md](../../CORRECTIONS-REGISTRE.md) et [CORRE
 | | Avant | Après |
 |---|---|---|
 | Trois calculs lancés ensemble (4 cœurs) | 131 s | 55 s |
-| Envoi réseau à 20 ms de distance | 1,6 Mo/s | 4,8 Mo/s |
-| Réception réseau à 20 ms de distance | 0,7 Mo/s | 2,5 à 8 Mo/s selon l'ordinateur |
+| Envoi réseau à 20 ms de distance | 0,7 Mo/s | 5 Mo/s |
+| Réception réseau à 20 ms de distance | 0,7 Mo/s | 4,9 Mo/s |
 
-Ces mesures viennent d'un émulateur : seul le rapport entre les deux compte. Déplacer le noyau n'a pas de coût visible sur le réseau.
+Ces mesures viennent d'un émulateur : seul le rapport entre les deux compte. Une partie du gain profite à tout le système : chaque appel au noyau parcourait une table de 1 024 cases pour rien (CPU-08). Déplacer le noyau n'a pas de coût visible sur le réseau.
 
 Un cas est plus lent : remplir toute la mémoire à plusieurs programmes prend 38 s au lieu de 18, car un seul cœur à la fois peut être dans le noyau.
 
