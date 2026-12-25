@@ -56,6 +56,7 @@ pub static TICK_PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 /// The `current` pointer must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControlBlock) {
+    crate::arch::x86_64::smp::kernel_lock::must_be_alone();
     // Each processor ticks, and only the first one counts.
     let tick = if cpu_id == 0 { TICK_COUNT.fetch_add(1, Ordering::Relaxed) } else { 0 };
 
@@ -69,7 +70,7 @@ pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControl
 
     // ── 2. Snapshot runqueue state & drain incoming migrations ───────────────
     let (ready_nr, tw, highest_rt_prio, has_dl_runnable) = {
-        let mut rq = runqueue::run_queue(CpuId(cpu_id));
+        let rq = runqueue::run_queue(CpuId(cpu_id));
         (
             rq.nr_running_usize(),
             rq.total_cfs_weight(),

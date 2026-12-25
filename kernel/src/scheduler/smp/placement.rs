@@ -154,9 +154,8 @@ pub unsafe fn take_from_the_busiest(gap: usize) -> bool {
         return false;
     }
     // SAFETY: this processor is ready, and the queue is locked until the end of the line only.
-    let Some(thread) = (unsafe { run_queue(CpuId(from)) }.take_for(CpuId(here))) else {
-        return false;
-    };
+    let taken = unsafe { run_queue(CpuId(from)) }.take_for(CpuId(here));
+    let Some(thread) = taken else { return false };
     // SAFETY: it was waiting: it is alive, runs nowhere, and is in no queue any more.
     unsafe {
         give(thread.as_ref(), CpuId(here));

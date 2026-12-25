@@ -295,6 +295,8 @@ pub fn check_signal_pending(tcb: &ThreadControlBlock) -> bool {
 /// This function MUST NEVER call `process::signal::*`.
 /// It only reads `signal_pending` via `check_signal_pending()`.
 pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadControlBlock) {
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::smp::kernel_lock::must_be_alone();
     // It gives its place now: asked for before it fell asleep, it would give it once more as soon as it is back.
     let _ = prev.take_need_resched();
     let features = cpu_features_or_none();
@@ -710,6 +712,8 @@ pub fn let_interrupts_in(harmless_locks: u32) {
 
         let interrupts_on = (crate::arch::x86_64::read_rflags() & (1 << 9)) != 0;
         if interrupts_on
+            // The handlers expect to be alone.
+            || crate::arch::x86_64::smp::kernel_lock::shares_now()
             || crate::scheduler::core::preempt::PreemptGuard::depth() != 0
             || !held::tracking_enabled()
         {

@@ -25,18 +25,59 @@ pub fn cancel_sleep_timer_for_tcb(tcb: &ThreadControlBlock) {
 /// # Safety
 /// The thread is alive, and no run queue is locked.
 pub unsafe fn wake_thread(tcb_nn: NonNull<ThreadControlBlock>) {
+    let _waking = Waking::start();
+    // SAFETY: contract of this function.
+    unsafe { wake_anywhere(tcb_nn) };
+}
+
+/// # Safety
+/// That of [`wake_thread`], with [`Waking`].
+unsafe fn wake_anywhere(tcb_nn: NonNull<ThreadControlBlock>) {
     // SAFETY: contract of this function.
     unsafe {
         crate::scheduler::smp::placement::wake(tcb_nn);
-        wake_thread_there(tcb_nn);
+        wake_where_it_is(tcb_nn);
     }
 }
 
-/// [`wake_thread`], on the processor that the thread has.
+/// Several processors that share the kernel may wake threads, even the same one: one after the other. Nothing else moves
+/// a thread meanwhile, as the rest of the scheduler is alone in the kernel.
+struct Waking {
+    _lock: spin::MutexGuard<'static, ()>,
+    _interrupts_off: crate::scheduler::core::preempt::IrqGuard,
+}
+
+impl Waking {
+    fn start() -> Self {
+        static LOCK: spin::Mutex<()> = spin::Mutex::new(());
+        // First: a handler that wakes somebody would wait for ever.
+        let interrupts_off = crate::scheduler::core::preempt::IrqGuard::new();
+        Self { _lock: LOCK.lock(), _interrupts_off: interrupts_off }
+    }
+}
+
+/// Wakes a server for the program that runs here and is about to sleep until its answer, on this processor if nobody
+/// else waits for it.
 ///
 /// # Safety
-/// The same.
-pub unsafe fn wake_thread_there(tcb_nn: NonNull<ThreadControlBlock>) {
+/// That of [`wake_thread`] and of `placement::bring_here`.
+pub unsafe fn wake_server_here(tcb_nn: NonNull<ThreadControlBlock>) {
+    let _waking = Waking::start();
+    // SAFETY: contract of this function.
+    unsafe {
+        if crate::scheduler::smp::placement::bring_here(tcb_nn) {
+            wake_where_it_is(tcb_nn);
+        } else {
+            wake_anywhere(tcb_nn);
+        }
+    }
+}
+
+/// On the processor that the thread has.
+///
+/// # Safety
+/// That of [`wake_thread`], with [`Waking`].
+unsafe fn wake_where_it_is(tcb_nn: NonNull<ThreadControlBlock>) {
     // SAFETY: contract of this function.
     let tcb_ref = unsafe { tcb_nn.as_ref() };
     if tcb_ref.is_exiting() {
@@ -145,9 +186,9 @@ fn futex_wake_hook(tcb_raw: u64, _wake_code: i32) {
     };
     // SAFETY: tcb_nn points to a valid ThreadControlBlock of a waiting thread.
     unsafe {
-        let tcb_ref = &*tcb_nn.as_ptr();
-        cancel_sleep_timer_for_tcb(tcb_ref);
-        wake_thread(tcb_nn);
+        let _waking = Waking::start();
+        cancel_sleep_timer_for_tcb(tcb_nn.as_ref());
+        wake_anywhere(tcb_nn);
     }
 }
 

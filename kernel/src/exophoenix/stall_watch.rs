@@ -94,13 +94,13 @@ pub fn stop() {
     ENABLED.store(false, Ordering::Release);
 }
 
-/// Called again and again by a processor that waits for the one in the kernel.
+/// Called again and again by a processor that waits since `since` (TSC) for the one in the kernel.
 #[inline]
-pub fn check_owner() {
-    if kernel_lock::silence() < tsc::tsc_ms_to_cycles(STALL_MS) || !ENABLED.load(Ordering::Acquire) {
+pub fn check_owner(since: u64) {
+    if kernel_lock::silence(since) < tsc::tsc_ms_to_cycles(STALL_MS) || !ENABLED.load(Ordering::Acquire) {
         return;
     }
-    if let Some(cpu) = kernel_lock::owner() {
+    if let Some(cpu) = kernel_lock::who_is_inside() {
         // The next one, if this is not enough, in `STALL_MS`.
         kernel_lock::sign_of_life();
         NMI_TARGET.store(cpu, Ordering::Release);
@@ -115,7 +115,7 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
         return false;
     }
     // It may have left the kernel in the meantime.
-    if frame.from_kernel() && kernel_lock::owner() == Some(me) {
+    if frame.from_kernel() && (kernel_lock::owner() == Some(me) || kernel_lock::is_sharing(me)) {
         return_into_stalled_entry(frame, DEADLOCK);
     }
     true

@@ -1,11 +1,18 @@
-//! # arch/x86_64/smp/kernel_lock.rs — One processor at a time in the kernel
+//! # arch/x86_64/smp/kernel_lock.rs — One processor at a time in the kernel, or several that share it
 //!
 //! Programs run on every processor, but the kernel was written for one: its system calls expect
 //! that nothing else happens in the kernel until they sleep or yield. This lock keeps that true.
 //!
+//! Some pieces of work were made for several processors at once ([`share`]). They are together in
+//! the kernel, but never with one that wants it alone. So each of them only has to get on with the
+//! others of the list: `arch/x86_64/together.rs`, `syscall/together`. Before it sleeps, it goes on
+//! alone ([`be_alone`]): a change of task, a tick of the clock or a request to forget addresses never
+//! happens otherwise, which [`must_be_alone`] checks.
+//!
 //! - It belongs to a processor, not to a task. It is taken on the way in, from user mode or from
 //!   `hlt`, and given back on the way out. A switch between two tasks keeps it.
-//! - It is fair: processors enter in the order in which they came.
+//! - It is fair: processors enter in the order in which they came, those that share one after the
+//!   other without waiting for each other.
 //! - A system call takes it once it has been checked, and only if it needs more than its own program
 //!   and the clock (`syscall/dispatch`).
 //! - A processor that waits has its interrupts off, so it does here what the others need from it:
@@ -25,9 +32,61 @@ const NOBODY: u32 = u32::MAX;
 
 /// False while a single processor runs tasks: there is then nothing to protect.
 static IS_USED: AtomicBool = AtomicBool::new(false);
-static NEXT_TICKET: AtomicU32 = AtomicU32::new(0);
-static SERVED_TICKET: AtomicU32 = AtomicU32::new(0);
+static DOOR: Door = Door::new();
+/// The processor that is alone in the kernel.
 static OWNER: AtomicU32 = AtomicU32::new(NOBODY);
+/// The processors that share it.
+static SHARES: [Share; percpu::MAX_CPUS] = [const { Share(AtomicBool::new(false)) }; percpu::MAX_CPUS];
+
+/// Who may enter, in the order in which they came.
+struct Door {
+    next: AtomicU32,
+    /// Tickets that have left: one that wants to be alone waits for all those before it.
+    served: AtomicU32,
+    /// The ticket that may enter now if it shares. Moves on as soon as it has, or once one that was alone leaves.
+    sharing: AtomicU32,
+}
+
+impl Door {
+    const fn new() -> Self {
+        Self { next: AtomicU32::new(0), served: AtomicU32::new(0), sharing: AtomicU32::new(0) }
+    }
+
+    /// `wait` waits until the counter that it gets has the value that it gets.
+    fn enter_alone(&self, wait: impl FnOnce(&AtomicU32, u32)) {
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        wait(&self.served, ticket);
+    }
+
+    fn leave_alone(&self) {
+        // Both have the ticket of the one that leaves, and nobody else is inside. One that shares may enter, and
+        // leave, between the two: it adds to the second as well.
+        self.sharing.store(self.served.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+        self.served.fetch_add(1, Ordering::Release);
+    }
+
+    /// `inside` runs before the next one may enter.
+    fn enter_shared(&self, wait: impl FnOnce(&AtomicU32, u32), inside: impl FnOnce()) {
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        wait(&self.sharing, ticket);
+        inside();
+        self.sharing.store(ticket.wrapping_add(1), Ordering::Release);
+    }
+
+    fn leave_shared(&self) {
+        self.served.fetch_add(1, Ordering::Release);
+    }
+
+    /// Asked by one that is alone inside.
+    fn has_others(&self) -> bool {
+        self.next.load(Ordering::Relaxed) != self.served.load(Ordering::Relaxed).wrapping_add(1)
+    }
+}
+
+/// Alone in its cache line: only its own processor writes it, at every entry.
+#[repr(align(64))]
+struct Share(AtomicBool);
+
 /// Last time (TSC) the owner showed that it was not stuck.
 static LAST_SIGN: AtomicU64 = AtomicU64::new(0);
 
@@ -36,8 +95,7 @@ static LAST_SIGN: AtomicU64 = AtomicU64::new(0);
 /// # Safety
 /// Once, by the only processor that runs tasks, with its interrupts off.
 pub unsafe fn start() {
-    NEXT_TICKET.store(1, Ordering::Relaxed);
-    SERVED_TICKET.store(0, Ordering::Relaxed);
+    DOOR.enter_alone(|_, _| {});
     OWNER.store(percpu::current_cpu_id(), Ordering::Relaxed);
     sign_of_life();
     IS_USED.store(true, Ordering::Release);
@@ -48,9 +106,32 @@ pub fn is_used() -> bool {
     IS_USED.load(Ordering::Acquire)
 }
 
-/// The processor that is in the kernel.
+/// The processor that is alone in the kernel.
 pub fn owner() -> Option<u32> {
     Some(OWNER.load(Ordering::Acquire)).filter(|&cpu| cpu != NOBODY)
+}
+
+/// True if `cpu` shares the kernel with others.
+pub fn is_sharing(cpu: u32) -> bool {
+    SHARES[cpu as usize].0.load(Ordering::Acquire)
+}
+
+/// True if the calling processor shares the kernel with others.
+#[inline]
+pub fn shares_now() -> bool {
+    is_used() && is_sharing(percpu::current_cpu_id())
+}
+
+/// A processor that keeps the others out.
+pub fn who_is_inside() -> Option<u32> {
+    owner().or_else(|| (0..percpu::MAX_CPUS as u32).find(|&cpu| is_sharing(cpu)))
+}
+
+/// To be called by what changes task, or anything that those that share the kernel rely on.
+#[inline]
+#[track_caller]
+pub fn must_be_alone() {
+    assert!(!shares_now(), "a processor that shares the kernel wants it alone");
 }
 
 /// Called by the owner when its clock ticks: it works, even if this takes long.
@@ -58,12 +139,70 @@ pub fn sign_of_life() {
     LAST_SIGN.store(tsc::read_tsc(), Ordering::Release);
 }
 
-/// Time (TSC cycles) since the owner showed that it was not stuck.
-pub fn silence() -> u64 {
-    tsc::read_tsc().saturating_sub(LAST_SIGN.load(Ordering::Acquire))
+/// Time (TSC cycles) since the owner showed that it was not stuck, for one that waits since `since`: those that share
+/// the kernel give no sign.
+pub fn silence(since: u64) -> u64 {
+    tsc::read_tsc().saturating_sub(LAST_SIGN.load(Ordering::Acquire).max(since))
 }
 
-/// Enters the kernel. Returns true if [`kernel_lock_leave`] must be called on the way out, and
+/// Waits until `counter` has come to `ticket`.
+fn wait_for(counter: &AtomicU32, ticket: u32, me: u32) {
+    if counter.load(Ordering::Acquire) != ticket {
+        let since = tsc::read_tsc();
+        while counter.load(Ordering::Acquire) != ticket {
+            answer_others(me, since);
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// The kernel, shared with other processors, until it is dropped.
+#[must_use]
+pub struct Together {
+    /// Not if the processor was already in the kernel, or if there is a single one.
+    has_entered: bool,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+/// Enters the kernel with the other processors that share it. For work that is on the list above.
+///
+/// Interrupts must be off, and stay so until this is dropped.
+pub fn share() -> Together {
+    let me = percpu::current_cpu_id();
+    let has_entered = is_used() && OWNER.load(Ordering::Acquire) != me && !is_sharing(me);
+    if has_entered {
+        let come_in = || SHARES[me as usize].0.store(true, Ordering::Release);
+        DOOR.enter_shared(|counter, ticket| wait_for(counter, ticket, me), come_in);
+    }
+    Together { has_entered, _not_send: core::marker::PhantomData }
+}
+
+impl Drop for Together {
+    fn drop(&mut self) {
+        if self.has_entered {
+            stop_sharing();
+        }
+    }
+}
+
+fn stop_sharing() {
+    // Already done if the task was stopped meanwhile: see `be_alone`.
+    if SHARES[percpu::current_cpu_id() as usize].0.swap(false, Ordering::AcqRel) {
+        DOOR.leave_shared();
+    }
+}
+
+/// Goes on alone, if the kernel was shared: to sleep, or to deal with an error. The caller has no lock.
+///
+/// Others may have done anything meanwhile: what the caller was about to wait for may be there already.
+pub fn be_alone() {
+    if shares_now() {
+        stop_sharing();
+        kernel_lock_enter();
+    }
+}
+
+/// Enters the kernel alone. Returns true if [`kernel_lock_leave`] must be called on the way out, and
 /// false if this processor was already in the kernel.
 ///
 /// Interrupts must be off.
@@ -73,14 +212,10 @@ pub extern "C" fn kernel_lock_enter() -> bool {
         return false;
     }
     let me = percpu::current_cpu_id();
-    if OWNER.load(Ordering::Acquire) == me {
+    if OWNER.load(Ordering::Acquire) == me || is_sharing(me) {
         return false;
     }
-    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-    while SERVED_TICKET.load(Ordering::Acquire) != ticket {
-        answer_others(me);
-        core::hint::spin_loop();
-    }
+    DOOR.enter_alone(|counter, ticket| wait_for(counter, ticket, me));
     OWNER.store(me, Ordering::Release);
     sign_of_life();
     true
@@ -93,8 +228,7 @@ pub extern "C" fn kernel_lock_enter() -> bool {
 pub extern "C" fn kernel_lock_leave() {
     if is_used() && OWNER.load(Ordering::Acquire) == percpu::current_cpu_id() {
         OWNER.store(NOBODY, Ordering::Release);
-        // Only the owner writes here.
-        SERVED_TICKET.store(SERVED_TICKET.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+        DOOR.leave_alone();
     }
 }
 
@@ -103,8 +237,7 @@ pub extern "C" fn kernel_lock_leave() {
 ///
 /// To be called only where another task could run: what the kernel keeps may change here.
 pub fn let_others_in() {
-    let is_awaited = NEXT_TICKET.load(Ordering::Relaxed) != SERVED_TICKET.load(Ordering::Relaxed).wrapping_add(1);
-    if !is_used() || owner() != Some(percpu::current_cpu_id()) || !is_awaited {
+    if !is_used() || owner() != Some(percpu::current_cpu_id()) || !DOOR.has_others() {
         return;
     }
     let _interrupts_off = crate::arch::x86_64::irqs_off();
@@ -114,10 +247,10 @@ pub fn let_others_in() {
 
 /// What the owner may be waiting for, done without the interrupt that asks for it.
 #[inline]
-fn answer_others(me: u32) {
+fn answer_others(me: u32, since: u64) {
     tlb::answer_pending(me);
     interrupts::answer_pending_freeze();
-    stall_watch::check_owner();
+    stall_watch::check_owner(since);
 }
 
 #[cfg(test)]
@@ -129,6 +262,83 @@ mod tests {
         assert!(!kernel_lock_enter());
         kernel_lock_leave();
         let_others_in();
-        assert_eq!(owner(), None);
+        drop(share());
+        must_be_alone();
+        assert_eq!((owner(), who_is_inside()), (None, None));
+    }
+
+    fn wait(counter: &AtomicU32, ticket: u32) {
+        while counter.load(Ordering::Acquire) != ticket {
+            std::thread::yield_now();
+        }
+    }
+
+    /// One that is alone changes two numbers that must stay equal, without any other protection. Those that share add
+    /// to a counter that one alone must never see move.
+    #[test]
+    fn one_alone_is_really_alone() {
+        struct Numbers(core::cell::UnsafeCell<(u64, u64)>);
+        // SAFETY: what this test checks.
+        unsafe impl Sync for Numbers {}
+        const TURNS: u32 = 20_000;
+        // The numbers of the tickets start again from zero on the way.
+        let start = u32::MAX - 3 * TURNS;
+        let door = Door { next: AtomicU32::new(start), served: AtomicU32::new(start), sharing: AtomicU32::new(start) };
+        let (numbers, together) = (Numbers(Default::default()), AtomicU32::new(0));
+        let (door, shared_numbers, inside) = (&door, &numbers, &together);
+        std::thread::scope(|scope| {
+            for who in 0..4u32 {
+                scope.spawn(move || {
+                    for turn in 0..TURNS {
+                        let numbers = shared_numbers.0.get();
+                        if (turn + who) % 4 == 0 {
+                            door.enter_alone(wait);
+                            assert_eq!(inside.load(Ordering::Relaxed), 0, "somebody else is there");
+                            // SAFETY: nobody else is inside, if the lock works.
+                            unsafe {
+                                (*numbers).0 += 1;
+                                core::hint::spin_loop();
+                                (*numbers).1 += 1;
+                            }
+                            assert_eq!(inside.load(Ordering::Relaxed), 0, "somebody else has come");
+                            door.leave_alone();
+                        } else {
+                            door.enter_shared(wait, || {
+                                inside.fetch_add(1, Ordering::Relaxed);
+                            });
+                            // SAFETY: nobody writes while somebody shares, if the lock works.
+                            let (a, b) = unsafe { *numbers };
+                            assert_eq!(a, b);
+                            inside.fetch_sub(1, Ordering::Relaxed);
+                            door.leave_shared();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(numbers.0.into_inner(), (u64::from(TURNS), u64::from(TURNS)));
+    }
+
+    #[test]
+    fn those_that_share_do_not_wait_for_each_other() {
+        let door = Door::new();
+        let is_there = |counter: &AtomicU32, ticket| assert_eq!(counter.load(Ordering::Relaxed), ticket, "it would wait");
+        for _ in 0..3 {
+            door.enter_shared(is_there, || {});
+        }
+        // One that wants to be alone waits for the three, and those behind it wait for it.
+        let ticket = core::cell::Cell::new(0);
+        door.enter_alone(|_, mine| ticket.set(mine));
+        assert_eq!((ticket.get(), door.served.load(Ordering::Relaxed)), (3, 0));
+        door.next.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert_ne!(door.served.load(Ordering::Relaxed), ticket.get());
+            door.leave_shared();
+        }
+        assert_eq!(door.served.load(Ordering::Relaxed), ticket.get());
+        assert_ne!(door.sharing.load(Ordering::Relaxed), 4);
+        assert!(door.has_others());
+        door.leave_alone();
+        assert_eq!(door.sharing.load(Ordering::Relaxed), 4);
     }
 }

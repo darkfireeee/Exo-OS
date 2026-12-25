@@ -51,8 +51,7 @@ pub fn store(to: u64, bytes: &[u8]) -> bool {
 
 /// For the handler of page faults: ends the store that caused this one, if it was one.
 pub fn gave_up(frame: &mut ExceptionFrame) -> bool {
-    // SAFETY: only their addresses are taken.
-    let (here, failed) = unsafe { (&raw const user_store_here as u64, &raw const user_store_failed as u64) };
+    let (here, failed) = (&raw const user_store_here as u64, &raw const user_store_failed as u64);
     if !frame.from_kernel() || frame.rip != here {
         return false;
     }
