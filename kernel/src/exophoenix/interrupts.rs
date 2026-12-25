@@ -121,11 +121,11 @@ pub unsafe fn handle_freeze_ipi() {
         let stall_this_ap = false;
 
         if !stall_this_ap {
+            // Only the first answer counts: this one may come after the processor was declared dead, or be the
+            // interrupt of a request that `answer_pending_freeze` has already answered.
             // SAFETY: fixed/reserved physical SSR; offset bounded via slot map.
-            unsafe {
-                ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot))
-                    .store(ssr::FREEZE_ACK_DONE, Ordering::Release);
-            }
+            let answer = unsafe { ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)) };
+            let _ = answer.compare_exchange(0, ssr::FREEZE_ACK_DONE, Ordering::AcqRel, Ordering::Acquire);
             crate::arch::x86_64::store_fence();
         }
     }
