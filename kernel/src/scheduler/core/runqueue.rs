@@ -611,6 +611,11 @@ impl PerCpuRunQueue {
         self.clock_task_ns = self.clock_task_ns.wrapping_add(delta_ns);
     }
 
+    /// The time that its threads have had: a new one starts from there.
+    pub fn clock(&self) -> u64 {
+        self.cfs.min_vruntime.load(Ordering::Acquire)
+    }
+
     /// Returns number of active threads (RT + CFS) as `usize`.
     #[inline(always)]
     pub fn nr_running_usize(&self) -> usize {

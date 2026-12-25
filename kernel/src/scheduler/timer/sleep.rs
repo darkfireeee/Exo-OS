@@ -39,7 +39,9 @@ pub unsafe fn wake_thread(tcb_nn: NonNull<ThreadControlBlock>) {
         // SAFETY: a processor of the scheduler, whose queue nobody here has locked.
         unsafe {
             run_queue(CpuId(cpu_raw as u32)).enqueue(tcb_nn);
-            crate::scheduler::core::switch::notify_cpu_reschedule(cpu_raw);
+            if crate::scheduler::smp::placement::takes_over(tcb_ref, cpu_raw) {
+                crate::scheduler::core::switch::notify_cpu_reschedule(cpu_raw);
+            }
         }
     }
 }

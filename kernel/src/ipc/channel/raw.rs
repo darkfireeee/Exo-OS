@@ -345,6 +345,10 @@ pub fn count_mailboxes_for_pid(pid: u32) -> usize {
 // Main API — send_raw / recv_raw
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The sender sleeps as soon as the message has left, until the answer. The one that receives it is a server of a single
+/// thread, and may answer on the same processor.
+pub const SENDER_SLEEPS: u32 = 0x0002;
+
 /// Sends `data` into mailbox of `ep_id`.
 ///
 /// If slot does not exist yet, it is created automatically (auto-open).
@@ -352,6 +356,7 @@ pub fn count_mailboxes_for_pid(pid: u32) -> usize {
 /// `send_raw_no_auto_open` unless an explicit owner-bounded reply slot is authorized.
 /// `flags`: bitmask
 ///   - `0x0001` (NOWAIT) — returns `Err(WouldBlock)` if ring is full.
+///   - [`SENDER_SLEEPS`].
 ///
 /// Returns unique kernel-allocated `MessageId`.
 pub fn send_raw(ep_id: EndpointId, data: &[u8], flags: u32) -> Result<MessageId, IpcError> {
@@ -422,6 +427,11 @@ fn send_raw_inner(
     };
     if let Some(w) = waiter {
         // Wake-up OUTSIDE lock & IRQ guard (FIX-IPC-LOCKORD-01).
+        if let (true, Some(thread)) = (flags & SENDER_SLEEPS != 0, core::ptr::NonNull::new(w)) {
+            // SAFETY: it waited for this message, so it is alive and asleep; the caller says that it is the only
+            // thread of a server. A system call has the lock of the kernel.
+            unsafe { crate::scheduler::smp::placement::bring_here(thread) };
+        }
         wake_waiter_outside_lock(w);
         return Ok(alloc_message_id());
     }

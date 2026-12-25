@@ -21,7 +21,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::ipc::channel::raw as channel_raw;
 use crate::ipc::core::constants::MAX_MSG_SIZE;
 use crate::ipc::core::types::{EndpointId, IpcError};
+use crate::process::core::pid::Pid;
 use crate::scheduler::sync::spinlock::SpinLock;
+use crate::security::{service_class_of, ServiceClass};
 
 const RAW_NOWAIT: u32 = 0x0001;
 const CALL_TIMEOUT_NS: u64 = 300_000_000_000;
@@ -216,11 +218,16 @@ fn send_request(
     data: &[u8],
     deadline_ns: u64,
 ) -> Result<(), IpcError> {
+    let is_server = service_class_of(Pid(server_pid)) != ServiceClass::Unknown;
+    let flags = match is_server && crate::process::has_one_thread(server_pid) {
+        true => RAW_NOWAIT | channel_raw::SENDER_SLEEPS,
+        false => RAW_NOWAIT,
+    };
     loop {
         if server_has_ended(server_pid) {
             return Err(IpcError::Closed);
         }
-        match channel_raw::send_raw(server_ep, data, RAW_NOWAIT) {
+        match channel_raw::send_raw(server_ep, data, flags) {
             Ok(_) => return Ok(()),
             Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) | Err(IpcError::Full) => {
                 if monotonic_ns() >= deadline_ns {

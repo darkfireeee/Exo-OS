@@ -119,3 +119,11 @@ pub fn is_alive(pid: u32) -> bool {
         .find_by_pid(crate::process::core::pid::Pid(pid))
         .is_some()
 }
+
+/// True if this process is there, with a single thread.
+pub fn has_one_thread(pid: u32) -> bool {
+    use crate::rust_core::sync::atomic::Ordering;
+    PROCESS_REGISTRY
+        .find_by_pid(crate::process::core::pid::Pid(pid))
+        .is_some_and(|pcb| pcb.thread_count.load(Ordering::Acquire) == 1)
+}
