@@ -213,6 +213,9 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
     // unique for this exception context.
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[14].fetch_add(1, Ordering::Relaxed);
+    if crate::arch::x86_64::user_store::gave_up(frame) {
+        return;
+    }
     crate::arch::x86_64::paging::inc_page_fault();
 
     // CR2 contains the virtual address that caused the fault.

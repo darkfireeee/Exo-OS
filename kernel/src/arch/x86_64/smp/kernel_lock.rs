@@ -6,6 +6,8 @@
 //! - It belongs to a processor, not to a task. It is taken on the way in, from user mode or from
 //!   `hlt`, and given back on the way out. A switch between two tasks keeps it.
 //! - It is fair: processors enter in the order in which they came.
+//! - A system call takes it once it has been checked, and only if it needs more than its own program
+//!   and the clock (`syscall/dispatch`).
 //! - A processor that waits has its interrupts off, so it does here what the others need from it:
 //!   forgetting address translations, and stopping for ExoPhoenix.
 //! - Handlers of those same requests, and of errors of the machine, never take it (`stubs.rs`).

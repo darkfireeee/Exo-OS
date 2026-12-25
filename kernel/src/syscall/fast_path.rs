@@ -348,16 +348,18 @@ pub fn sys_getcpu(cpu_ptr: u64, node_ptr: u64, _tcache: u64) -> i64 {
 /// Performance: ~120–150 cycles (RDTSC + multiply + write_user).
 pub fn sys_clock_gettime(clkid: u64, ts_ptr: u64) -> i64 {
     FP_CLOCKGET_COUNT.fetch_add(1, Ordering::Relaxed);
-
     if ts_ptr == 0 {
         return super::numbers::EFAULT;
     }
+    let result = read_clock(clkid).and_then(|now| {
+        crate::syscall::validation::write_user_typed::<Timespec>(ts_ptr, now).map_err(|e| e.to_errno())
+    });
+    result.map_or_else(|errno| errno, |()| 0)
+}
 
-    let clock_id = match crate::syscall::validation::validate_clockid(clkid) {
-        Ok(id) => id,
-        Err(e) => return e.to_errno(),
-    };
-
+/// The time of a clock, or an errno.
+fn read_clock(clkid: u64) -> Result<Timespec, i64> {
+    let clock_id = crate::syscall::validation::validate_clockid(clkid).map_err(|e| e.to_errno())?;
     let ns: u64 = match clock_id {
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME | CLOCK_MONOTONIC_COARSE => {
             monotonic_ns()
@@ -373,14 +375,10 @@ pub fn sys_clock_gettime(clkid: u64, ts_ptr: u64) -> i64 {
             // Returns 0 pending TaskStats pointer in extended TCB.
             0u64
         }
-        _ => return super::numbers::EINVAL,
+        _ => return Err(super::numbers::EINVAL),
     };
 
-    let ts = Timespec::from_ns(ns);
-    match crate::syscall::validation::write_user_typed::<Timespec>(ts_ptr, ts) {
-        Ok(_) => 0,
-        Err(e) => e.to_errno(),
-    }
+    Ok(Timespec::from_ns(ns))
 }
 
 /// `gettimeofday(tv_ptr, tz_ptr)` — returns time and (optionally) timezone.
@@ -462,6 +460,41 @@ pub struct Timezone {
 // ─────────────────────────────────────────────────────────────────────────────
 // Fast dispatcher — entry point for dispatch.rs
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Answers the calls that only look at the program that makes them, or at the clock. The lock of the kernel is not held.
+/// `None`: the usual way, that also knows what to say about a wrong address.
+#[inline]
+pub fn try_without_lock(nr: u64, arg1: u64, arg2: u64) -> Option<i64> {
+    use super::numbers::*;
+    use crate::arch::x86_64::user_store::store;
+    match nr {
+        SYS_GETPID => Some(sys_getpid()),
+        SYS_GETTID => Some(sys_gettid()),
+        SYS_GETPPID => Some(sys_getppid()),
+        SYS_GETUID => Some(sys_getuid()),
+        SYS_GETEUID => Some(sys_geteuid()),
+        SYS_GETGID => Some(sys_getgid()),
+        SYS_GETEGID => Some(sys_getegid()),
+        SYS_CLOCK_GETTIME => {
+            let now = read_clock(arg1).ok()?;
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&now.tv_sec.to_ne_bytes());
+            bytes[8..].copy_from_slice(&now.tv_nsec.to_ne_bytes());
+            store(arg2, &bytes).then(|| {
+                FP_CLOCKGET_COUNT.fetch_add(1, Ordering::Relaxed);
+                0
+            })
+        }
+        SYS_GETCPU => {
+            let is_given = |to: u64, number: u32| to == 0 || store(to, &number.to_ne_bytes());
+            (is_given(arg1, current_cpu_id()) && is_given(arg2, 0)).then(|| {
+                FP_GETCPU_COUNT.fetch_add(1, Ordering::Relaxed);
+                0
+            })
+        }
+        _ => None,
+    }
+}
 
 /// Attempts to satisfy a syscall via fast-path.
 ///

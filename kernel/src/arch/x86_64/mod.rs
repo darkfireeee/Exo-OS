@@ -23,6 +23,7 @@ pub mod sched_iface; // FFI bridge arch → scheduler (C ABI exports)
 pub mod smp;
 pub mod spectre;
 pub mod syscall;
+pub mod user_store;
 pub mod terminal;
 pub mod time;
 pub mod tss;
