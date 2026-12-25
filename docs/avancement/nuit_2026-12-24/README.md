@@ -36,7 +36,7 @@ Vérification complète de `354e6b85` : **77 contrôles sur 77**, 2 521 tests un
 | Cartes Realtek, IPv6, heure par le réseau, clés USB, réparation de disque | Faits |
 | Adresse aléatoire du noyau (KASLR) | Faite : 260 000 places, une nouvelle à chaque démarrage |
 | Réglages de `/etc` non signés, ISO GRUB qui ne vérifie rien | Signés, et vérifiés aussi après GRUB |
-| Mémoire au-delà de 4 Gio inutilisée | Toute la mémoire sert, essayé avec 6 et 12 Gio |
+| Mémoire au-delà de 4 Gio inutilisée | Toute la mémoire sert, essayé avec 6, 12 et 64 Gio |
 | Un appareil pouvait écrire partout en mémoire | Chaque appareil n'atteint que les pages de son pilote (Intel VT-d ; pas AMD) |
 
 ## Les choix d'architecture
@@ -53,6 +53,7 @@ Aucun n'était dans la liste.
 
 - **N'importe quel programme pouvait remplacer le noyau par sa propre mémoire** (SEC-23). La machine se figeait ; un programme malveillant pouvait sans doute prendre le contrôle. Présent dans `main`.
 - **Un programme pouvait faire prendre au noyau ses propres données à une adresse de son choix** (SEC-17). Présent dans `main`.
+- **`exo-boot` refusait de démarrer un PC de plus de 4 Gio** (HW-28), donc presque tous. Présent dans `main`.
 - **Un programme de plus de 256 Mio pouvait arrêter la machine avec un seul `fork`** (MEM-09). Présent dans `main`.
 - **La protection contre Meltdown ne cachait rien, et l'adresse aléatoire était factice** (SEC-24, SEC-25).
 - **N'importe quel serveur contacté pouvait éteindre le réseau** d'un seul octet (NET-06).

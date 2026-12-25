@@ -219,7 +219,7 @@ Implemented in `exo-boot/src/memory/paging.rs` and `exo-boot/src/memory/map.rs`.
 - **BIOS pool**: Fixed `0x0007_0000`–`0x0007_8000` (`32 KiB`, 8 pages) reserved by `stage2.asm`.
 - **Table construction**: `setup_kernel_page_tables()` fills the pool before `ExitBootServices`. The kernel keeps these tables: they are reserved in the memory map.
 - **Initial mappings** (2 MiB huge pages, `PRESENT | WRITABLE | HUGE`):
-  - **Identity map**: `PML4[0]` → PDPT → 4 PDs covering `0x0000_0000`–`0xFFFF_FFFF` (`0–4 GiB`).
+  - **Identity map**: `PML4[0]` → PDPT → one PD per GiB, over all the memory (at least 4 GiB, at most 512 GiB): on most PCs the firmware puts `exo-boot` and its stack above 4 GiB.
   - **Physmap**: `PML4[256]` → the same PDPT at `0xFFFF_8000_0000_0000` (`PHYS_MAP_BASE`), which the kernel uses from its first allocation.
 - No recursive self-map is installed; the kernel installs its own address space (`KERNEL_AS`) during memory initialization.
 

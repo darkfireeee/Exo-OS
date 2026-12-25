@@ -36,7 +36,7 @@ Stage 5 : init_server dependency waves → 20 canonical services (exo_shield →
 9. **Choose the load address and check the image**:
    - The kernel is linked at 1 MiB and starts there or not at all; it then moves itself (`kernel/src/arch/x86_64/boot/high_half.rs`): `uefi::services::claim_fixed_range()` reserves the whole range, or refuses to boot and names what the firmware keeps there.
    - `kernel_loader::prepare_kernel()` re-checks `refuse_if_tampered()`, every `PT_LOAD` segment, and the `_start_uefi` symbol. Nothing may fail after `ExitBootServices`.
-10. **Build the page tables**: 32 pages of `LOADER_DATA` below 4 GiB, mapping `0–4 GiB` at address 0 and in the kernel physmap (`PML4[256]`).
+10. **Build the page tables**: `LOADER_DATA` below 4 GiB, mapping all the memory (at least `0–4 GiB`, at most 512 GiB) at address 0 and in the kernel physmap (`PML4[256]`).
 11. **Build `BootInfo` v2 (RULE BOOT-03)**, in pages of its own: framebuffer, ACPI RSDP, entropy, `boot_flags` (`KERNEL_VERIFIED`, `SECURE_BOOT_ACTIVE`…), ExoFS partitions.
 12. **`ExitBootServices` (RULE BOOT-06 — point of no return)**. The memory map it returns goes into `BootInfo`, with the page tables and `BootInfo` itself marked as reserved: the kernel keeps using both.
 13. **Leave the firmware environment**: `leave_firmware_environment()` disables interrupts and installs the loader's own GDT and page tables, so that memory of the former boot services can be overwritten.
