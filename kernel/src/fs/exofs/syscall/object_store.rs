@@ -263,6 +263,8 @@ pub(crate) struct Room {
     pub total: u64,
     /// Without a content, or free again after the next save.
     pub unused: u64,
+    /// The largest content that has a place now.
+    pub largest: u64,
     /// Not for files.
     pub reserve: u64,
     /// Those of the version of this blob that is on the disk.
@@ -284,6 +286,7 @@ pub(crate) fn room_for(blob_id: &BlobId) -> ExofsResult<Option<Room>> {
         block_size: block_size.into(),
         total: heap_end - data_lba_start(heap_end),
         unused: inner.unused_blocks(heap_end),
+        largest: inner.free_extents.iter().map(|extent| extent.blocks).max().unwrap_or(0).max(inner.tail(heap_end)),
         reserve: system_reserve(heap_end),
         given_back: inner.map.get(blob_id).map_or(0, |old| old.allocated_blocks),
     }))
@@ -563,36 +566,72 @@ impl ObjectStoreInner {
     /// Without a content, or waiting for a durable catalog to be free again.
     fn unused_blocks(&self, heap_end: u64) -> u64 {
         let waiting = self.deferred_free.iter().map(|d| d.extent.blocks);
-        self.free_extents.iter().map(|e| e.blocks).chain(waiting).sum::<u64>()
-            + heap_end.saturating_sub(self.next_lba.max(data_lba_start(heap_end)))
+        self.free_extents.iter().map(|e| e.blocks).chain(waiting).sum::<u64>() + self.tail(heap_end)
     }
 
-    fn take_free_extent(&mut self, needed_blocks: u64, heap_end: u64) -> Option<u64> {
-        if needed_blocks == 0 {
-            return None;
-        }
-        let mut i = 0usize;
-        while i < self.free_extents.len() {
-            let extent = self.free_extents[i];
-            if extent.blocks >= needed_blocks {
-                if let Some(alloc_end) = extent.base_lba.checked_add(needed_blocks) {
-                    if alloc_end <= heap_end {
-                        let base = extent.base_lba;
-                        if extent.blocks == needed_blocks {
-                            self.free_extents.remove(i);
-                        } else {
-                            self.free_extents[i].base_lba = alloc_end;
-                            self.free_extents[i].blocks =
-                                self.free_extents[i].blocks.saturating_sub(needed_blocks);
-                        }
-                        return Some(base);
-                    }
-                }
-            }
-            i = i.wrapping_add(1);
-        }
-        None
+    /// Free blocks after the last content.
+    fn tail(&self, heap_end: u64) -> u64 {
+        heap_end.saturating_sub(self.next_lba.max(data_lba_start(heap_end)))
     }
+
+    /// Takes the smallest free extent where `needed_blocks` fit, so that large ones stay whole.
+    fn take_free_extent(&mut self, needed_blocks: u64, heap_end: u64) -> Option<u64> {
+        let usable = |extent: &FreeExtent| {
+            extent.blocks >= needed_blocks
+                && extent.base_lba.checked_add(needed_blocks).is_some_and(|end| end <= heap_end)
+        };
+        let extents = self.free_extents.iter().enumerate().filter(|(_, extent)| usable(extent));
+        let (at, _) = extents.min_by_key(|(_, extent)| extent.blocks)?;
+        let extent = &mut self.free_extents[at];
+        let base = extent.base_lba;
+        extent.base_lba += needed_blocks;
+        extent.blocks -= needed_blocks;
+        if extent.blocks == 0 {
+            self.free_extents.remove(at);
+        }
+        Some(base)
+    }
+}
+
+/// True if each of `sizes`, in blocks, finds a place in one piece: the largest first, each in the smallest of
+/// `holes` where it fits, or in the `tail` of the disk. [`reserve_all`] does the same.
+fn all_find_a_place(sizes: &mut [u64], holes: &mut Vec<u64>, mut tail: u64) -> bool {
+    holes.sort_unstable();
+    sizes.sort_unstable_by_key(|&size| core::cmp::Reverse(size));
+    sizes.iter().take_while(|&&size| size > 0).all(|&size| {
+        let at = holes.partition_point(|&hole| hole < size);
+        if at == holes.len() {
+            let fits = size <= tail;
+            tail = tail.saturating_sub(size);
+            return fits;
+        }
+        let left = holes.remove(at) - size;
+        if left > 0 {
+            // One was just removed: there is room.
+            holes.insert(holes.partition_point(|&hole| hole < left), left);
+        }
+        true
+    })
+}
+
+/// True if contents of these sizes, in blocks, could all be saved now, each one in one piece.
+pub(crate) fn could_save(sizes: &mut [u64]) -> ExofsResult<bool> {
+    let (_, heap_end) = *LAST_GEOMETRY.lock();
+    let (mut extents, tail) = {
+        let inner = OBJECT_STORE.inner.lock();
+        let waiting = inner.deferred_free.iter().map(|d| d.extent);
+        let mut extents = Vec::new();
+        extents
+            .try_reserve_exact(inner.free_extents.len() + inner.deferred_free.len())
+            .map_err(|_| ExofsError::NoMemory)?;
+        extents.extend(inner.free_extents.iter().copied().chain(waiting));
+        (extents, inner.tail(heap_end))
+    };
+    merge_free_extents_vec(&mut extents);
+    let mut holes = Vec::new();
+    holes.try_reserve_exact(extents.len()).map_err(|_| ExofsError::NoMemory)?;
+    holes.extend(extents.iter().map(|extent| extent.blocks));
+    Ok(all_find_a_place(sizes, &mut holes, tail))
 }
 
 pub struct ObjectStore {
@@ -2396,9 +2435,16 @@ fn reserve_all(
     let mut out = Vec::new();
     out.try_reserve_exact(writes.len())
         .map_err(|_| ExofsError::NoMemory)?;
-    for write in writes {
+    out.resize(writes.len(), None);
+    // The largest first: what `could_save` has told programs depends on it.
+    let mut order = Vec::new();
+    order.try_reserve_exact(writes.len()).map_err(|_| ExofsError::NoMemory)?;
+    order.extend(0..writes.len());
+    order.sort_unstable_by_key(|&i: &usize| core::cmp::Reverse(writes[i].data.size()));
+    for i in order {
+        let write = &writes[i];
         match OBJECT_STORE.reserve_blocks(write.write_id, write.data.size() as u64, geometry) {
-            Ok(mapping) => out.push(mapping),
+            Ok(mapping) => out[i] = mapping,
             Err(e) => {
                 OBJECT_STORE.release_reservations(writes.iter().map(|w| w.write_id));
                 return Err(e);

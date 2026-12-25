@@ -1125,6 +1125,85 @@ fn room_comes_back_without_waiting_for_a_save() {
     teardown();
 }
 
+/// A content is in one piece on the disk. Enough blocks here and there are no room for a large file: the
+/// program is told while it writes, not by a `sync` that comes later, or never.
+#[test]
+fn a_disk_in_pieces_refuses_what_has_no_place() {
+    start();
+    mkdir("/d");
+    let name = |i: usize| format!("/d/f{i}");
+    for i in 0..60 {
+        write_file(&name(i), &bytes(i as u8, 32 * BS));
+    }
+    commit();
+    (0..60).step_by(2).for_each(|i| drop(fs_unlink(name(i).as_bytes(), PID).expect("unlink")));
+    commit();
+    commit();
+    assert!(free_blocks() > 900, "{} blocks left", free_blocks());
+    assert_eq!(try_to_write("/d/large", &bytes(99, 500 * BS)), Err(FsBridgeError::NoSpace));
+    assert_eq!(read("/d/large"), Some(vec![]));
+    let fitting = (100..130).filter(|&i| try_to_write(&name(i), &bytes(i as u8, 32 * BS)).is_ok()).count();
+    assert!(fitting >= 28, "{fitting} files in 30 holes");
+    commit();
+    simulate_reboot();
+    let kept = (100..130).filter(|&i| read(&name(i)) == Some(bytes(i as u8, 32 * BS))).count();
+    assert_eq!(kept, fitting);
+    teardown();
+}
+
+/// Files of all sizes come and go on a disk that is nearly full: all that was accepted can be saved, always.
+#[test]
+fn what_is_accepted_is_saved_on_a_worn_disk() {
+    let mut refused = 0;
+    for seed in 1..=12u64 {
+        start();
+        mkdir("/d");
+        commit();
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        let mut files = BTreeMap::new();
+        for step in 0..260u32 {
+            let path = format!("/d/f{}", random(40));
+            match random(10) {
+                0..=2 if files.remove(&path).is_some() => drop(fs_unlink(path.as_bytes(), PID).expect("unlink")),
+                3 => {
+                    commit_current_epoch().unwrap_or_else(|error| panic!("seed {seed}, step {step}: {error:?}"));
+                }
+                _ => {
+                    let blocks = if random(4) == 0 { random(300) } else { random(40) } as usize;
+                    let data = bytes(step as u8, blocks * BS + random(BS as u64) as usize);
+                    // A new file: a refused write leaves what was there before.
+                    if files.contains_key(&path) {
+                        continue;
+                    }
+                    match try_to_write(&path, &data) {
+                        Ok(()) => drop(files.insert(path, data)),
+                        Err(error) => {
+                            assert_eq!(error, FsBridgeError::NoSpace);
+                            refused += 1;
+                            fs_unlink(path.as_bytes(), PID).expect("unlink");
+                        }
+                    }
+                }
+            }
+        }
+        commit_current_epoch().unwrap_or_else(|error| panic!("seed {seed}, at the end: {error:?}"));
+        assert!(files.len() > 10, "seed {seed}: {} files", files.len());
+        assert_store_accounting(HEAP_END, false);
+        simulate_reboot();
+        for (path, data) in &files {
+            assert!(read(path).as_ref() == Some(data), "seed {seed}: {path}");
+        }
+        teardown();
+    }
+    assert!(refused > 20, "{refused} files refused");
+}
+
 /// `df`: what it says is what fits.
 #[test]
 fn the_room_that_is_told_is_the_room_there_is() {

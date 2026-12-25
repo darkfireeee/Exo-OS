@@ -98,14 +98,25 @@ fn check_room(blob_id: &BlobId, size: usize, just_saved: bool) -> ExofsResult<()
     }
     let Some(room) = object_store::room_for(blob_id)? else { return Ok(()) };
     let own = (size as u64).div_ceil(room.block_size);
-    let fits = |others: u64| {
+    let is_room_for = |others: u64| {
         let all = own.saturating_add(others);
         // The new version is written before the old one gives its blocks back.
         all <= room.unused && (room.given_back >= own || all + room.reserve <= room.unused + room.given_back)
     };
-    // First as if nothing in the cache were saved: known without looking at each blob.
+    // First as if nothing in the cache were saved, and all of it went to the same place: known without looking
+    // at each blob.
     let cached = BLOB_CACHE.used_bytes() / room.block_size + BLOB_CACHE.n_entries() as u64;
-    if fits(cached) || just_saved && fits(0) || fits(BLOB_CACHE.unsaved_blocks(room.block_size, blob_id)) {
+    if is_room_for(cached) && own.saturating_add(cached) <= room.largest {
+        return Ok(());
+    }
+    // A content is in one piece on the disk: enough free blocks here and there are no room for a large one.
+    let fits = |mut sizes: Vec<u64>| {
+        let others = sizes.iter().sum();
+        sizes.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
+        sizes.push(own);
+        Ok(is_room_for(others) && object_store::could_save(&mut sizes)?)
+    };
+    if just_saved && fits(Vec::new())? || fits(BLOB_CACHE.unsaved_sizes(room.block_size, blob_id)?)? {
         Ok(())
     } else {
         Err(ExofsError::NoSpace)
