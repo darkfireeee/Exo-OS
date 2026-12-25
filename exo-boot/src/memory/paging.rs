@@ -2,7 +2,7 @@
 //!
 //! RULE ARCH-01 (DOC1):
 //!   "The bootloader establishes an initial mapping:
-//!    - Identity: 0–4 GiB (for the bootloader itself and MMIO)
+//!    - Identity: all the memory, at least 0–4 GiB (for the bootloader itself and MMIO)
 //!    - Higher-half: FFFF_FFFF_8000_0000 → 0 (for the kernel — PML4 index 511)"
 //!
 //! SYNCHRONIZATION: KERNEL_HIGHER_HALF_BASE = 0xFFFF_FFFF_8000_0000 (PML4[511]).
@@ -150,24 +150,34 @@ pub struct PageTablesSetup {
 
 // ─── UEFI Construction ────────────────────────────────────────────────────────
 
-/// Number of pages for the page table pool (UEFI).
-/// 32 tables × 4096 bytes = 128 KiB, enough for 4 GiB identity + higher-half.
-const UEFI_PAGE_TABLE_POOL_PAGES: usize = 32;
+/// End of what the tables map: all the memory, since the firmware puts the loader and its stack where it wants, above
+/// 4 GiB on most PCs. At least the memory and the registers below 4 GiB, that the kernel expects.
+pub const fn mapped_end(memory_end: u64) -> u64 {
+    let end = if memory_end < super::IDENTITY_MAP_END { super::IDENTITY_MAP_END } else { memory_end };
+    if end > super::MAX_PHYS_ADDR { super::MAX_PHYS_ADDR } else { end.next_multiple_of(GIB) }
+}
+
+const GIB: u64 = 1 << 30;
+
+/// Pages of the tables: the two upper ones, then one for each GiB.
+const fn pool_pages(mapped_end: u64) -> usize {
+    2 + (mapped_end / GIB) as usize
+}
 
 /// Builds the final page tables for handoff (UEFI path).
 ///
 /// Mapping:
-///   - Identity [0, 4 GiB]   → 2 MiB large pages (512 entries in 4 PDPT entries)
-///   - Higher-half [FFFF_FFFF_8000_0000, +4 GiB] → same physical mapping (PML4[511])
+///   - Identity [0, `mapped_end`), with 2 MiB pages
+///   - The same at `PHYS_MAP_BASE`, where the kernel expects the memory
 ///
 /// RULES:
 ///   - BOOT-06: This function must be called AFTER ExitBootServices
 ///     (it allocates from the memory map, not via BootServices).
-///   - ARCH-01: Identity mapping 0–4 GiB + higher-half required.
+///   - ARCH-01: Identity mapping of at least 0–4 GiB required.
 ///
-/// `pool_phys`: physical address of the 128 KiB pool pre-allocated by caller.
-pub fn setup_kernel_page_tables(pool_phys: u64) -> Result<PageTablesSetup, PageTablesError> {
-    let pool_size = UEFI_PAGE_TABLE_POOL_PAGES * PAGE_SIZE;
+/// `pool_phys`: physical address of a pool of `pool_pages(mapped_end)` pages. `mapped_end` comes from [`mapped_end`].
+pub fn setup_kernel_page_tables(pool_phys: u64, mapped_end: u64) -> Result<PageTablesSetup, PageTablesError> {
+    let pool_size = pool_pages(mapped_end) * PAGE_SIZE;
     let mut alloc = TableAllocator::new(pool_phys, pool_size);
 
     // ── PML4 ──────────────────────────────────────────────────────────────
@@ -178,8 +188,8 @@ pub fn setup_kernel_page_tables(pool_phys: u64) -> Result<PageTablesSetup, PageT
     let pdpt_identity_phys = alloc.allocate_table()?;
     let mut pdpt_identity = unsafe { PageTable::from_phys(pdpt_identity_phys) };
 
-    // Map 4 PDPT entries each with a PD of 512 × 2 MiB large pages = 4 × 1 GiB = 4 GiB
-    for i in 0..4usize {
+    // Each PDPT entry has a PD of 512 × 2 MiB large pages = 1 GiB
+    for i in 0..(mapped_end / GIB) as usize {
         let pd_phys = alloc.allocate_table()?;
         let mut pd  = unsafe { PageTable::from_phys(pd_phys) };
 
@@ -212,10 +222,11 @@ pub fn setup_kernel_page_tables(pool_phys: u64) -> Result<PageTablesSetup, PageT
 #[cfg(feature = "uefi-boot")]
 pub fn allocate_page_table_pool(
     bt: &uefi::table::boot::BootServices,
+    mapped_end: u64,
 ) -> Result<u64, PageTablesError> {
     use uefi::table::boot::{AllocateType, MemoryType};
 
-    let pages = UEFI_PAGE_TABLE_POOL_PAGES;
+    let pages = pool_pages(mapped_end);
     let addr  = bt
         .allocate_pages(
             AllocateType::MaxAddress(super::IDENTITY_MAP_END),
@@ -252,7 +263,9 @@ pub fn setup_kernel_page_tables_bios() -> Result<PageTablesSetup, PageTablesErro
             BIOS_PAGE_TABLE_POOL_SIZE,
         )
     };
-    setup_kernel_page_tables(BIOS_PAGE_TABLE_POOL)
+    const END: u64 = mapped_end(0);
+    const _: () = assert!(pool_pages(END) * PAGE_SIZE <= BIOS_PAGE_TABLE_POOL_SIZE);
+    setup_kernel_page_tables(BIOS_PAGE_TABLE_POOL, END)
 }
 
 // ─── TLB Invalidation ─────────────────────────────────────────────────────────

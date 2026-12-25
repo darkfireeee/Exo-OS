@@ -155,9 +155,10 @@ fn efi_main(
         );
         base
     };
+    let mapped_end = memory::paging::mapped_end(uefi::services::end_of_memory(boot_services).expect("Carte memoire illisible"));
     assert!(
-        stack_pointer() < memory::IDENTITY_MAP_END && (efi_main as *const () as u64) < memory::IDENTITY_MAP_END,
-        "exo-boot charge au-dela de 4 Gio"
+        stack_pointer() < mapped_end && (efi_main as *const () as u64) < mapped_end,
+        "exo-boot charge au-dela de {} Gio", mapped_end >> 30
     );
 
     let params = kernel_loader::KernelLoadParams {
@@ -170,9 +171,9 @@ fn efi_main(
     boot_println!("Noyau pret, chargement a {:#x}", kernel_phys_dest);
 
     // Step 8: Page tables and BootInfo, in memory of their own: the kernel keeps using both.
-    let page_table_pool = memory::paging::allocate_page_table_pool(boot_services)
+    let page_table_pool = memory::paging::allocate_page_table_pool(boot_services, mapped_end)
         .expect("Impossible d'allouer le pool de tables de pages");
-    let page_tables = memory::paging::setup_kernel_page_tables(page_table_pool)
+    let page_tables = memory::paging::setup_kernel_page_tables(page_table_pool, mapped_end)
         .expect("Impossible de construire les tables de pages");
     let boot_info_size = core::mem::size_of::<kernel_loader::handoff::BootInfo>();
     let boot_info_phys = boot_services
@@ -250,7 +251,7 @@ fn efi_main(
     boot_info_ref.set_memory_regions(mem_map.regions_slice());
 
     // Step 12: Load the kernel and jump into it — never returns
-    // SAFETY: boot services are gone; stack and image were checked to be below 4 GiB and outside
+    // SAFETY: boot services are gone; stack and image were checked to be mapped and outside
     // the load range, which holds nothing else that is still needed.
     unsafe {
         kernel_loader::handoff::leave_firmware_environment(&page_tables);
@@ -334,6 +335,7 @@ pub unsafe extern "C" fn exoboot_main_bios(
 
     let page_tables = memory::paging::setup_kernel_page_tables(
         memory::paging::BIOS_PAGE_TABLE_POOL,
+        memory::paging::mapped_end(0),
     ).expect("Impossible de construire les tables de pages");
 
     static mut BOOT_INFO_BIOS: kernel_loader::handoff::BootInfo =

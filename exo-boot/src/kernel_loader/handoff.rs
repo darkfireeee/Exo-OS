@@ -248,7 +248,7 @@ struct Gdtr {
 ///
 /// # Safety
 /// Boot services must be exited. This program, its stack and everything it uses afterwards must
-/// be mapped by `page_tables`, i.e. be below `IDENTITY_MAP_END`.
+/// be mapped by `page_tables`.
 pub unsafe fn leave_firmware_environment(page_tables: &PageTablesSetup) {
     let gdtr = Gdtr {
         limit: (core::mem::size_of_val(&HANDOFF_GDT) - 1) as u16,

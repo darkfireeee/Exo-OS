@@ -105,6 +105,15 @@ pub fn claim_fixed_range(bt: &BootServices, base: u64, end: u64) -> Result<(), U
     Ok(())
 }
 
+/// End of the memory of the machine. The firmware can put this program and its stack anywhere below.
+pub fn end_of_memory(bt: &BootServices) -> Result<u64, UefiServiceError> {
+    const NOT_MEMORY: [MemoryType; 4] =
+        [MemoryType::RESERVED, MemoryType::UNUSABLE, MemoryType::MMIO, MemoryType::MMIO_PORT_SPACE];
+    let map = get_memory_map_raw(bt)?;
+    let memory = map.entries.iter().filter(|desc| !NOT_MEMORY.contains(&MemoryType(desc.memory_type)));
+    Ok(memory.map(|desc| desc.physical_start + desc.number_of_pages * 4096).max().unwrap_or(0))
+}
+
 /// Retrieves the complete UEFI Memory Map with retry if the buffer is too small.
 ///
 /// Returns the raw buffer + MemoryMapKey (required for ExitBootServices).
