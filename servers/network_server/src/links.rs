@@ -1,7 +1,7 @@
 //! The side of the server of the links: see `exo_wire::link`. It lends the free room of a connection to the kernel, and
 //! keeps the counters of the TCP stack and those of the link together.
 
-use exo_syscall_abi::link::{Link, RX_SIZE, TX_SIZE};
+use exo_syscall_abi::link::{Buffers, Link};
 use smoltcp::socket::tcp;
 
 /// The queues of a connection. Each function gives its bytes in one piece, that ends where the memory of the queue
@@ -31,8 +31,9 @@ pub struct Broken;
 /// Memory of the two queues of a connection.
 #[derive(Clone, Copy)]
 pub struct Memory {
-    pub rx: *mut [u8; RX_SIZE],
-    pub tx: *mut [u8; TX_SIZE],
+    pub buffers: Buffers,
+    pub rx: *mut u8,
+    pub tx: *mut u8,
 }
 
 /// What the server knows of a link.
@@ -43,12 +44,12 @@ pub struct Side {
     /// Where the grant starts, and how much of it the TCP stack already has.
     at: usize,
     done: usize,
-    /// Pages of the memory to send that exist: the kernel does not make them.
-    pages: u32,
+    /// Pages at the start of the memory to send that exist: the kernel does not make them. A queue only goes forward
+    /// in its memory, or back to its start, so that they are all there before its next free byte.
+    pages: usize,
 }
 
 const PAGE: usize = 4096;
-const _: () = assert!(TX_SIZE / PAGE <= 32);
 /// Lent at once. More would only take memory: it is lent again before the kernel needs it.
 const MOST_LENT: usize = 64 * 1024;
 
@@ -70,8 +71,9 @@ impl Side {
         let Some(start) = queues.free(|bytes| (0, bytes.as_ptr() as usize - memory.rx as usize)) else {
             return false;
         };
-        link.open(handle, start % RX_SIZE);
-        (self.handle, self.has_grant) = (handle, false);
+        link.open(handle, &memory.buffers, start % memory.buffers.rx_size);
+        // Maybe another memory than before.
+        (self.handle, self.has_grant, self.pages) = (handle, false, 0);
         true
     }
 
@@ -96,7 +98,7 @@ impl Side {
     fn settle_received(&mut self, link: &Link, queues: &mut impl Queues, memory: Memory) -> Result<(), Broken> {
         let mut left = link.just_read(queues.received());
         while left != 0 {
-            let start = link.rx_start();
+            let start = link.rx_start(memory.buffers.rx_size);
             let freed = queues.free(|bytes| {
                 let is_there = bytes.as_ptr() as usize == memory.rx as usize + start;
                 let size = if is_there { left.min(bytes.len()) } else { 0 };
@@ -137,7 +139,7 @@ impl Side {
                 let size = (new - moved).min(free.len());
                 // SAFETY: both places are in the memory to send of this connection, which outlives this. The kernel
                 // no longer writes there, or only after these bytes.
-                unsafe { core::ptr::copy(memory.tx.cast::<u8>().add(next + moved), free.as_mut_ptr(), size) };
+                unsafe { core::ptr::copy(memory.tx.add(next + moved), free.as_mut_ptr(), size) };
                 (size, size)
             });
             moved += size.filter(|&size| size != 0).ok_or(Broken)?;
@@ -153,13 +155,12 @@ impl Side {
         if size == 0 {
             return;
         }
-        for page in at / PAGE..(at + size).div_ceil(PAGE) {
-            if self.pages & 1 << page == 0 {
-                // SAFETY: a free byte of the memory to send, that the kernel does not use yet.
-                unsafe { memory.tx.cast::<u8>().add(at.max(page * PAGE)).write_volatile(0) };
-                self.pages |= 1 << page;
-            }
+        let end = (at + size).div_ceil(PAGE);
+        for page in self.pages.max(at / PAGE)..end {
+            // SAFETY: a free byte of the memory to send, that the kernel does not use yet.
+            unsafe { memory.tx.add(at.max(page * PAGE)).write_volatile(0) };
         }
+        self.pages = self.pages.max(end);
         if self.has_grant {
             link.extend(self.done + size);
         } else {
@@ -179,6 +180,7 @@ impl Default for Side {
 mod tests {
     extern crate std;
     use super::*;
+    use exo_syscall_abi::link::{LARGE_LINKS, LINKS, RX_MEMORY, TX_MEMORY};
     use smoltcp::storage::RingBuffer;
     use std::boxed::Box;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -221,15 +223,20 @@ mod tests {
         }
     }
 
-    fn new_memory() -> Memory {
-        let rx: &'static mut [u8; RX_SIZE] = vec![0; RX_SIZE].leak().try_into().unwrap();
-        let tx: &'static mut [u8; TX_SIZE] = vec![0; TX_SIZE].leak().try_into().unwrap();
-        Memory { rx, tx }
+    /// The memory of all the connections, that of one of them, and where the kernel sees it all.
+    fn new_memory(buffers: Buffers) -> (Memory, [usize; 2]) {
+        let [rx, tx] = [RX_MEMORY, TX_MEMORY].map(|size| vec![0u8; size].leak().as_mut_ptr());
+        // SAFETY: inside.
+        (unsafe { Memory { buffers, rx: rx.add(buffers.rx_at), tx: tx.add(buffers.tx_at) } }, [rx as usize, tx as usize])
     }
 
     fn model(memory: Memory) -> Model {
         // SAFETY: leaked, and only used through raw pointers elsewhere.
-        unsafe { Model { rx: RingBuffer::new(&mut (&mut *memory.rx)[..]), tx: RingBuffer::new(&mut (&mut *memory.tx)[..]) } }
+        let [rx, tx] = unsafe {
+            [(memory.rx, memory.buffers.rx_size), (memory.tx, memory.buffers.tx_size)]
+                .map(|(start, size)| &mut *core::ptr::slice_from_raw_parts_mut(start, size))
+        };
+        Model { rx: RingBuffer::new(rx), tx: RingBuffer::new(tx) }
     }
 
     /// Byte number `i` of a stream: a byte that is lost, moved or sent twice shows at once.
@@ -273,15 +280,19 @@ mod tests {
     /// byte arrives once, in order, both ways.
     #[test]
     fn no_byte_is_lost_or_moved_between_two_processors() {
-        const TOTAL: usize = 24 << 20;
-        let (link, memory) = (Box::leak(Box::new(Link::default())) as &'static Link, new_memory());
+        both_ways(Buffers::usual(3), 24 << 20);
+        both_ways(Buffers::large(LARGE_LINKS - 1), 48 << 20);
+    }
+
+    fn both_ways(buffers: Buffers, total: usize) {
+        let link: &'static Link = Box::leak(Box::default());
+        let (memory, places) = new_memory(buffers);
         link.take_back();
         let (mut queues, mut side, mut random) = (model(memory), Side::new(), Random(7));
         assert!(side.open(link, 5, &mut queues, memory));
-        let places = [memory.rx as usize, memory.tx as usize];
-        let other = thread::spawn(move || kernel(link, 5, places, TOTAL, 11));
+        let other = thread::spawn(move || kernel(link, 5, places, total, 11));
         let (mut left, mut came) = (0, 0);
-        while left < TOTAL || !other.is_finished() {
+        while left < total || !other.is_finished() {
             side.settle(link, &mut queues, memory).unwrap();
             // The peer acknowledges what it wants, often everything.
             let acknowledged = if random.below(3) == 0 { queues.tx.len() } else { random.below(queues.tx.len() + 1) };
@@ -295,13 +306,13 @@ mod tests {
             }
             left += got;
             // And sends what fits.
-            let size = random.below(60_000).min(TOTAL - came);
+            let size = random.below(60_000).min(total - came);
             let bytes: Vec<u8> = (0..size).map(|i| byte(came + i)).collect();
             came += queues.receive(&bytes);
             link.set_received(queues.received());
         }
         other.join().unwrap();
-        assert_eq!((left, came), (TOTAL, TOTAL));
+        assert_eq!((left, came), (total, total));
         side.settle(link, &mut queues, memory).unwrap();
         assert_eq!(queues.received(), 0);
     }
@@ -310,11 +321,11 @@ mod tests {
     /// a connection that is not the one that it has entered.
     #[test]
     fn a_reader_never_sees_the_bytes_of_the_next_connection() {
-        let (link, memory) = (Box::leak(Box::new(Link::default())) as &'static Link, new_memory());
+        let link: &'static Link = Box::leak(Box::default());
+        let (memory, [rx, _]) = new_memory(Buffers::usual(LINKS - 1));
         link.take_back();
         static NOW: AtomicUsize = AtomicUsize::new(0);
         static OVER: AtomicBool = AtomicBool::new(false);
-        let rx = memory.rx as usize;
         let reader = thread::spawn(move || {
             let mut seen = 0;
             while !OVER.load(Ordering::Relaxed) {
@@ -361,7 +372,7 @@ mod tests {
 
     #[test]
     fn numbers_that_make_no_sense_end_the_connection() {
-        let (link, memory) = (Link::default(), new_memory());
+        let (link, (memory, _)) = (Link::default(), new_memory(Buffers::usual(0)));
         link.take_back();
         let (mut queues, mut side) = (model(memory), Side::new());
         assert!(side.open(&link, 9, &mut queues, memory));

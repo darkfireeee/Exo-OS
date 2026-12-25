@@ -11,9 +11,10 @@ mod socket_io;
 mod storage;
 
 pub(crate) use link::LINKS;
-pub(crate) use storage::{link_memory, now_ms, random_u64, read_clock};
+pub(crate) use storage::{make_tcp_memory, now_ms, random_u64, read_clock};
 
 use crate::links::Side;
+use crate::places::Places;
 use crate::ndp::Autoconf;
 use crate::socket_table::{SocketSnapshot, MAX_SOCKETS};
 use domains::SocketDomain;
@@ -65,6 +66,7 @@ pub struct SmoltcpIface {
     socket_domains: [SocketDomain; SOCKET_STORAGE_LEN],
     pub(super) socket_exo_handles: [u32; SOCKET_STORAGE_LEN],
     sides: [Side; SOCKET_STORAGE_LEN],
+    places: Places,
     /// For connections that no program holds.
     deadlines: [Option<lifetime::Deadline>; SOCKET_STORAGE_LEN],
     pub(super) listener_pools: [ListenerPool; MAX_LISTENERS],

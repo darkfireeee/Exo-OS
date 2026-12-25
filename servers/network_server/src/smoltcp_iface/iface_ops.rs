@@ -1,9 +1,10 @@
 use super::domains::{domain_for, ext_socket_set, socket_set_for, SocketDomain};
 use crate::links::Side;
+use crate::places::Places;
 use crate::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
 use super::phy_dev::{ExoSmoltcpDevice, LAST_EGRESS_SENT_IPV4, LAST_EGRESS_WAS_ARP};
 use super::storage::{
-    endpoint_of, make_icmp_socket, make_tcp_socket, make_udp_socket, smoltcp_now_ms,
+    endpoint_of, make_icmp_socket, make_tcp_socket, make_udp_socket, memory_of, smoltcp_now_ms,
 };
 use super::{
     ListenerPool, SmoltcpIface, EPOLLERR, EPOLLHUP, EPOLLIN,
@@ -34,6 +35,7 @@ impl SmoltcpIface {
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
             sides: [Side::new(); SOCKET_STORAGE_LEN],
+            places: Places::new(),
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
@@ -57,6 +59,7 @@ impl SmoltcpIface {
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
             sides: [Side::new(); SOCKET_STORAGE_LEN],
+            places: Places::new(),
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
@@ -94,6 +97,18 @@ impl SmoltcpIface {
         self.socket_domains[slot] = target;
     }
 
+    /// Gives a TCP socket that has not started its new buffers.
+    fn make_tcp_again(&mut self, slot: usize, snapshot: &SocketSnapshot) {
+        if let Some(former) = self.socket_handles[slot].take() {
+            let domain = self.socket_domains[slot];
+            let mut sockets = socket_set_for(domain);
+            sockets.remove(former);
+            self.socket_handles[slot] = Some(sockets.add(make_tcp_socket(memory_of(self.places.of(slot)), domain)));
+            drop(sockets);
+            self.apply_socket_options(snapshot);
+        }
+    }
+
     pub fn register_socket(&mut self, exo_handle: u32, kind: SocketKind) -> Result<(), i64> {
         if self.socket_slot_by_exo_handle(exo_handle).is_some() {
             return Ok(());
@@ -102,7 +117,7 @@ impl SmoltcpIface {
 
         let mut sockets = ext_socket_set();
         let handle = match kind {
-            SocketKind::Tcp => sockets.add(make_tcp_socket(slot, SocketDomain::External)),
+            SocketKind::Tcp => sockets.add(make_tcp_socket(memory_of(self.places.of(slot)), SocketDomain::External)),
             SocketKind::Udp => sockets.add(make_udp_socket(slot)),
             SocketKind::Raw => sockets.add(make_icmp_socket(slot)),
         };
@@ -233,6 +248,9 @@ impl SmoltcpIface {
                 });
                 if is_closed {
                     self.migrate_socket_domain(slot, target);
+                    if !target.is_inside() && self.enlarge(slot) {
+                        self.make_tcp_again(slot, snapshot);
+                    }
                 }
             }
             SocketKind::Udp if snapshot.only_v6 => self.migrate_socket_domain(slot, SocketDomain::ExternalV6),

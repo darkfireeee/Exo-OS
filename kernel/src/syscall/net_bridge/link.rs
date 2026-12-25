@@ -5,7 +5,8 @@
 
 use exo_abi::errno::{EACCES, EFAULT, EINTR};
 use exo_wire::link::{
-    Bells, Link, Links, ASK_AT_THE_END, ASK_TO_READ, ASK_TO_SEND, FIRST_LINK, LINKS, RX_SIZE, TX_SIZE, WAITS_TO_READ, WAITS_TO_SEND,
+    Bells, Link, Links, ASK_AT_THE_END, ASK_TO_READ, ASK_TO_SEND, FIRST_LINK, LINKS, RX_MEMORY, TX_MEMORY, WAITS_TO_READ,
+    WAITS_TO_SEND,
 };
 use exo_wire::net::LINK_BELL;
 use spin::Mutex;
@@ -46,8 +47,8 @@ pub(super) fn open(pid: u32, address: u64) {
         let [received, sent] = [0, 8].map(|at| u64::from_le_bytes(core::array::from_fn(|i| memory[at + i])));
         Some(Places {
             links,
-            received: ServerWindow::new(pid, received, LINKS * RX_SIZE)?,
-            sent: ServerWindow::new(pid, sent, LINKS * TX_SIZE)?,
+            received: ServerWindow::new(pid, received, RX_MEMORY)?,
+            sent: ServerWindow::new(pid, sent, TX_MEMORY)?,
         })
     };
     *PLACES.lock() = places();
@@ -170,7 +171,7 @@ impl Entered {
             }
             if let Some(room) = room.filter(|room| room.size != 0) {
                 let size = room.size.min(len);
-                self.places.sent.write_from_user(self.number * TX_SIZE + room.at, from, size)?;
+                self.places.sent.write_from_user(room.at, from, size)?;
                 // Otherwise the server has taken this room back: another one is needed.
                 if self.with(|link| link.give(room, size))? {
                     self.ring()?;
@@ -196,7 +197,7 @@ impl Entered {
             };
             if waiting != 0 {
                 let size = waiting.min(len);
-                self.places.received.read_to_user(self.number * RX_SIZE + at, to, size)?;
+                self.places.received.read_to_user(at, to, size)?;
                 if !peek && self.with(|link| link.take(size))? {
                     self.ring()?;
                 }

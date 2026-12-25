@@ -36,7 +36,7 @@ impl SmoltcpIface {
             let handle = self.socket_handles[slot]?;
             let mut sockets = socket_set_for(self.socket_domains[slot]);
             let socket = sockets.get_mut::<tcp::Socket>(handle);
-            if !self.sides[slot].open(&LINKS.links[slot], snapshot.handle, socket, memory_of(slot)) {
+            if !self.sides[slot].open(&LINKS.links[slot], snapshot.handle, socket, memory_of(self.places.of(slot))) {
                 return None;
             }
             drop(sockets);
@@ -62,7 +62,7 @@ impl SmoltcpIface {
         let domain = self.socket_domains[slot];
         let mut sockets = socket_set_for(domain);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
-        if self.sides[slot].settle(&LINKS.links[slot], socket, memory_of(slot)).is_err() {
+        if self.sides[slot].settle(&LINKS.links[slot], socket, memory_of(self.places.of(slot))).is_err() {
             // It cannot happen, and these bytes would not be the right ones.
             socket.abort();
             self.close_link(slot);

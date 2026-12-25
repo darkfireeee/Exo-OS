@@ -5,7 +5,7 @@
 //! counters, in a [`Link`]. No program ever sees this memory.
 //!
 //! - **To receive**, the server says how many bytes have come since the start (`rx_ready`), and the kernel how many it
-//!   has read (`rx_read`): a byte is always at its number modulo [`RX_SIZE`].
+//!   has read (`rx_read`): a byte is always at its number modulo the size of the buffer.
 //! - **To send**, the server lends a piece of its buffer: a grant. The kernel fills it from its start, and adds to the
 //!   count. The server takes a grant back in one operation, after which the kernel can add nothing to it.
 //!
@@ -15,10 +15,45 @@ use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 /// Connections that can have a link.
 pub const LINKS: usize = 97;
-/// What a peer may send before it hears from us: 13 MB/s from a server 20 ms away. Pages never used take no memory.
+/// Buffers of a connection: what can be on its way at a time, 13 MB/s with a computer 20 ms away. Pages never used
+/// take no memory.
 pub const RX_SIZE: usize = 256 * 1024;
-pub const TX_SIZE: usize = 128 * 1024;
-const _: () = assert!(RX_SIZE.is_power_of_two() && TX_SIZE.is_power_of_two());
+pub const TX_SIZE: usize = 256 * 1024;
+/// Those of the first [`LARGE_LINKS`] connections with other computers: 200 and 100 MB/s at 20 ms.
+pub const LARGE_LINKS: usize = 8;
+pub const LARGE_RX_SIZE: usize = 4 * 1024 * 1024;
+pub const LARGE_TX_SIZE: usize = 2 * 1024 * 1024;
+const _: () = assert!(RX_SIZE.is_power_of_two() && LARGE_RX_SIZE.is_power_of_two());
+/// Memory of all the buffers.
+pub const RX_MEMORY: usize = LINKS * RX_SIZE + LARGE_LINKS * LARGE_RX_SIZE;
+pub const TX_MEMORY: usize = LINKS * TX_SIZE + LARGE_LINKS * LARGE_TX_SIZE;
+const PAGE: usize = 4096;
+
+/// Where the buffers of a connection are in this memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Buffers {
+    pub rx_at: usize,
+    pub rx_size: usize,
+    pub tx_at: usize,
+    pub tx_size: usize,
+}
+
+impl Buffers {
+    pub const fn usual(number: usize) -> Self {
+        assert!(number < LINKS);
+        Self { rx_at: number * RX_SIZE, rx_size: RX_SIZE, tx_at: number * TX_SIZE, tx_size: TX_SIZE }
+    }
+
+    pub const fn large(number: usize) -> Self {
+        assert!(number < LARGE_LINKS);
+        Self {
+            rx_at: LINKS * RX_SIZE + number * LARGE_RX_SIZE,
+            rx_size: LARGE_RX_SIZE,
+            tx_at: LINKS * TX_SIZE + number * LARGE_TX_SIZE,
+            tx_size: LARGE_TX_SIZE,
+        }
+    }
+}
 
 /// Reasons to ask the server, that knows the details.
 pub const ASK_TO_SEND: u32 = 1;
@@ -50,6 +85,10 @@ pub struct Link {
     waits: AtomicU32,
     /// Copies in progress: the buffers cannot go to another connection.
     busy: AtomicU32,
+    // Written by the server when the link opens. In pages, but for the size.
+    rx_place: AtomicU32,
+    rx_size: AtomicU32,
+    tx_place: AtomicU32,
 }
 
 const _: () = assert!(core::mem::size_of::<Link>() == 64);
@@ -57,7 +96,7 @@ const _: () = assert!(core::mem::size_of::<Link>() == 64);
 /// What is common to all the links. In a single page.
 #[repr(C, align(64))]
 pub struct Bells {
-    /// Where the buffers are, for the kernel: [`LINKS`] times [`RX_SIZE`], and [`LINKS`] times [`TX_SIZE`].
+    /// Where the buffers are, for the kernel: [`RX_MEMORY`] and [`TX_MEMORY`] bytes.
     pub rx_memory: AtomicU64,
     pub tx_memory: AtomicU64,
     asleep: AtomicU32,
@@ -79,7 +118,7 @@ const _: () = assert!(FIRST_LINK == 64 && core::mem::size_of::<Bells>() == 64);
 pub struct Room {
     grant: u32,
     written: u32,
-    /// Place of the first free byte in the buffer.
+    /// Place of the first free byte in the memory of all the buffers.
     pub at: usize,
     pub size: usize,
 }
@@ -110,18 +149,26 @@ impl Link {
         self.state.load(Ordering::Acquire)
     }
 
-    /// Place and number of the bytes that wait, up to the end of the buffer. `None`: the numbers make no sense.
+    fn rx_size(&self) -> usize {
+        self.rx_size.load(Ordering::Acquire) as usize
+    }
+
+    /// Place in the memory of all the buffers, and number, of the bytes that wait, up to the end of the buffer.
+    /// `None`: the numbers make no sense.
     pub fn received(&self) -> Option<(usize, usize)> {
-        let read = self.rx_read.load(Ordering::Acquire);
+        let (read, size) = (self.rx_read.load(Ordering::Acquire), self.rx_size());
         let waiting = self.rx_ready.load(Ordering::Acquire).wrapping_sub(read) as usize;
-        let at = read as usize % RX_SIZE;
-        (waiting <= RX_SIZE).then_some((at, waiting.min(RX_SIZE - at)))
+        if !size.is_power_of_two() || size > LARGE_RX_SIZE || waiting > size {
+            return None;
+        }
+        let at = read as usize % size;
+        Some((self.rx_place.load(Ordering::Acquire) as usize * PAGE + at, waiting.min(size - at)))
     }
 
     /// Bytes that wait in all.
     pub fn waiting(&self) -> usize {
         let waiting = self.rx_ready.load(Ordering::Acquire).wrapping_sub(self.rx_read.load(Ordering::Acquire));
-        (waiting as usize).min(RX_SIZE)
+        (waiting as usize).min(self.rx_size())
     }
 
     /// `size` bytes given by [`Self::received`] have been read. `true`: the server should know, it has room again.
@@ -129,7 +176,7 @@ impl Link {
     pub fn take(&self, size: usize) -> bool {
         let read = self.rx_read.load(Ordering::Acquire).wrapping_add(size as u32);
         self.rx_read.store(read, Ordering::Release);
-        read.wrapping_sub(self.rx_taken.load(Ordering::Acquire)) as usize >= RX_SIZE / 4
+        read.wrapping_sub(self.rx_taken.load(Ordering::Acquire)) as usize >= self.rx_size() / 4
     }
 
     /// The room that is left in the grant.
@@ -144,9 +191,10 @@ impl Link {
             fence(Ordering::Acquire);
             // Otherwise these are the numbers of another grant.
             if (self.tx.load(Ordering::Relaxed) >> 32) as u32 == grant {
-                let end = at.checked_add(room).filter(|&end| end <= TX_SIZE)?;
+                let end = at.checked_add(room).filter(|&end| end <= LARGE_TX_SIZE)?;
                 let at = at.checked_add(written as usize).filter(|&at| at <= end)?;
-                return Some(Room { grant, written, at, size: end - at });
+                let place = self.tx_place.load(Ordering::Acquire) as usize * PAGE;
+                return Some(Room { grant, written, at: place + at, size: end - at });
             }
         }
         None
@@ -174,9 +222,12 @@ impl Link {
         self.busy.load(Ordering::SeqCst) != 0
     }
 
-    /// The bytes that come next will be at `rx_at`. There is no room to send yet.
-    pub fn open(&self, handle: u32, rx_at: usize) {
-        debug_assert!(self.handle.load(Ordering::Relaxed) == 0);
+    /// The bytes that come next will be at `rx_at` in their buffer. There is no room to send yet.
+    pub fn open(&self, handle: u32, buffers: &Buffers, rx_at: usize) {
+        debug_assert!(self.handle.load(Ordering::Relaxed) == 0 && buffers.rx_at % PAGE == 0 && buffers.tx_at % PAGE == 0);
+        self.rx_place.store((buffers.rx_at / PAGE) as u32, Ordering::Relaxed);
+        self.rx_size.store(buffers.rx_size as u32, Ordering::Relaxed);
+        self.tx_place.store((buffers.tx_at / PAGE) as u32, Ordering::Relaxed);
         self.state.store(0, Ordering::Relaxed);
         self.waits.store(0, Ordering::Relaxed);
         for count in [&self.rx_ready, &self.rx_taken, &self.rx_read] {
@@ -201,9 +252,9 @@ impl Link {
         (read as usize).min(most)
     }
 
-    /// Where the bytes start that the server has not freed.
-    pub fn rx_start(&self) -> usize {
-        self.rx_taken.load(Ordering::Relaxed) as usize % RX_SIZE
+    /// Where the bytes start that the server has not freed, in a buffer of `size` bytes.
+    pub fn rx_start(&self, size: usize) -> usize {
+        self.rx_taken.load(Ordering::Relaxed) as usize % size
     }
 
     /// `size` bytes have been freed.
@@ -235,10 +286,10 @@ impl Link {
         0
     }
 
-    /// Lends another piece. The former one must have been taken back.
+    /// Lends another piece, at `at` in its buffer. The former one must have been taken back.
     pub fn grant(&self, at: usize, room: usize) {
         let grant = (self.tx.load(Ordering::Relaxed) >> 32) as u32;
-        debug_assert!(grant % 2 == 1 && at + room <= TX_SIZE);
+        debug_assert!(grant % 2 == 1 && at + room <= LARGE_TX_SIZE);
         fence(Ordering::Release);
         self.tx_at.store(at as u32, Ordering::Relaxed);
         self.tx_room.store(room as u32, Ordering::Relaxed);
@@ -277,6 +328,9 @@ impl Links {
             rx_read: AtomicU32::new(0),
             waits: AtomicU32::new(0),
             busy: AtomicU32::new(0),
+            rx_place: AtomicU32::new(0),
+            rx_size: AtomicU32::new(0),
+            tx_place: AtomicU32::new(0),
         };
         let bells = Bells {
             rx_memory: AtomicU64::new(0),

@@ -14,6 +14,7 @@ pub mod loopback_dev;
 pub mod martian;
 pub mod mss;
 pub mod ndp;
+pub mod places;
 pub mod policy_gate;
 pub mod protocol;
 pub mod routing;

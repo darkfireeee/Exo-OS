@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::links::Memory;
 use exo_syscall_abi as syscall;
-use exo_syscall_abi::link::{RX_SIZE, TX_SIZE};
+use exo_syscall_abi::link::{Buffers, RX_MEMORY, TX_MEMORY};
 use exo_syscall_abi::Ip;
 use smoltcp::socket::{icmp, raw, tcp, udp};
 use smoltcp::time::Instant;
@@ -24,12 +24,6 @@ struct Timespec {
     tv_nsec: i64,
 }
 
-
-#[repr(C, align(4096))]
-struct TcpBuffers {
-    rx: UnsafeCell<[[u8; RX_SIZE]; SOCKET_STORAGE_LEN]>,
-    tx: UnsafeCell<[[u8; TX_SIZE]; SOCKET_STORAGE_LEN]>,
-}
 
 struct UdpBuffers {
     rx_meta: UnsafeCell<
@@ -50,14 +44,8 @@ struct IcmpBuffers {
 }
 
 // SAFETY: buffers are only borrowed under the network service mutex.
-unsafe impl Sync for TcpBuffers {}
 unsafe impl Sync for UdpBuffers {}
 unsafe impl Sync for IcmpBuffers {}
-
-static TCP_BUFFERS: TcpBuffers = TcpBuffers {
-    rx: UnsafeCell::new([[0u8; RX_SIZE]; SOCKET_STORAGE_LEN]),
-    tx: UnsafeCell::new([[0u8; TX_SIZE]; SOCKET_STORAGE_LEN]),
-};
 
 static UDP_BUFFERS: UdpBuffers = UdpBuffers {
     rx_meta: UnsafeCell::new(
@@ -193,31 +181,56 @@ pub(super) fn make_ndp_socket() -> raw::Socket<'static> {
     )
 }
 
-/// The queues of the connection in this place.
-pub(super) fn memory_of(slot: usize) -> Memory {
-    // SAFETY: only makes pointers, inside the two arrays: `slot` is checked.
-    unsafe { Memory { rx: &raw mut (*TCP_BUFFERS.rx.get())[slot], tx: &raw mut (*TCP_BUFFERS.tx.get())[slot] } }
-}
-
-/// Where the kernel finds these queues, the received bytes first.
-pub(crate) fn link_memory() -> (u64, u64) {
-    (TCP_BUFFERS.rx.get() as u64, TCP_BUFFERS.tx.get() as u64)
-}
-
-pub(super) fn make_tcp_socket(slot: usize, domain: SocketDomain) -> tcp::Socket<'static> {
-    // SAFETY: each slot is allocated only once while the socket is active.
-    unsafe {
-        let rx: &'static mut [u8; RX_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
-        let tx: &'static mut [u8; TX_SIZE] = &mut (*TCP_BUFFERS.tx.get())[slot];
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut rx[..]),
-            tcp::SocketBuffer::new(&mut tx[..]),
-        );
-        // Without it, a slow link is flooded, and loses most of what is sent.
-        socket.set_congestion_control(tcp::CongestionControl::Reno);
-        socket.set_ack_delay(domain.acknowledgement_delay());
-        socket
+/// Makes the memory of the TCP connections, and tells the kernel where it is. Its pages come when they are used.
+pub(crate) fn make_tcp_memory() -> Result<(), i64> {
+    let bells = &super::LINKS.bells;
+    for (place, size) in [(&bells.rx_memory, RX_MEMORY), (&bells.tx_memory, TX_MEMORY)] {
+        place.store(new_memory(0, size)?, Ordering::Release);
     }
+    Ok(())
+}
+
+/// `size` bytes of 0, at `address`, in place of what was there, or anywhere if it is 0.
+fn new_memory(address: u64, size: usize) -> Result<u64, i64> {
+    const READ_WRITE: u64 = 1 | 2;
+    const PRIVATE_ANONYMOUS: u64 = 0x02 | 0x20;
+    const FIXED: u64 = 0x10;
+    let flags = PRIVATE_ANONYMOUS | if address != 0 { FIXED } else { 0 };
+    let nothing = u64::MAX;
+    // SAFETY: new memory, or that of a connection that nobody uses any more (see `give_back`).
+    let place = unsafe { syscall::syscall6(syscall::SYS_MMAP, address, size as u64, READ_WRITE, flags, nothing, 0) };
+    if place > 0 { Ok(place as u64) } else { Err(place) }
+}
+
+/// The memory of these buffers. [`make_tcp_memory`] has made it.
+pub(super) fn memory_of(buffers: Buffers) -> Memory {
+    let bells = &super::LINKS.bells;
+    let start = |place: &AtomicU64, at| (place.load(Ordering::Relaxed) + at as u64) as *mut u8;
+    Memory { buffers, rx: start(&bells.rx_memory, buffers.rx_at), tx: start(&bells.tx_memory, buffers.tx_at) }
+}
+
+/// Gives the pages of these buffers back to the machine. Neither a connection nor the kernel uses them any more.
+pub(super) fn give_back(buffers: Buffers) {
+    let memory = memory_of(buffers);
+    for (start, size) in [(memory.rx, buffers.rx_size), (memory.tx, buffers.tx_size)] {
+        if let Err(errno) = new_memory(start as u64, size) {
+            // The former pages are still there, and will do.
+            crate::log_line(format_args!("network_server: memory not given back, errno {errno}\n"));
+        }
+    }
+}
+
+pub(super) fn make_tcp_socket(memory: Memory, domain: SocketDomain) -> tcp::Socket<'static> {
+    // SAFETY: only one connection at a time has these buffers: see `crate::places`.
+    let [rx, tx] = unsafe {
+        [(memory.rx, memory.buffers.rx_size), (memory.tx, memory.buffers.tx_size)]
+            .map(|(start, size)| &mut *core::ptr::slice_from_raw_parts_mut(start, size))
+    };
+    let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
+    // Without it, a slow link is flooded, and loses most of what is sent.
+    socket.set_congestion_control(tcp::CongestionControl::Reno);
+    socket.set_ack_delay(domain.acknowledgement_delay());
+    socket
 }
 
 pub(super) fn make_udp_socket(slot: usize) -> udp::Socket<'static> {

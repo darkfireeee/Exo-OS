@@ -6,12 +6,11 @@
 
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
-use core::sync::atomic::Ordering;
 
 use spin::Mutex;
 
 pub(crate) use exo_network_server::{
-    buf_pool, dhcp, links, loopback_dev, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
+    buf_pool, dhcp, links, loopback_dev, martian, mss, ndp, places, policy_gate, protocol, routing, socket_table, stats, tcp_store,
     watched,
 };
 
@@ -1158,16 +1157,17 @@ static NETWORK_SERVICE: Mutex<NetworkService> = Mutex::new(NetworkService::new()
 pub extern "C" fn _start() -> ! {
     register_endpoint();
     smoltcp_iface::read_clock();
+    if let Err(errno) = smoltcp_iface::make_tcp_memory() {
+        debug_errno(b"network_server: no memory for the connections, errno ", errno);
+        // `init` starts it again.
+        panic!("no memory");
+    }
     {
         let mut service = NETWORK_SERVICE.lock();
         service.sockets.set_port_secret(smoltcp_iface::random_u64());
         service.bootstrap();
     }
 
-
-    let (received, sent) = smoltcp_iface::link_memory();
-    smoltcp_iface::LINKS.bells.rx_memory.store(received, Ordering::Relaxed);
-    smoltcp_iface::LINKS.bells.tx_memory.store(sent, Ordering::Release);
 
     let mut raw = [0u8; RAW_MSG_SIZE];
     // The driver has said something, and what it needs is not done yet. Its next messages first: all the rest is done
