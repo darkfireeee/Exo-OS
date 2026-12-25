@@ -24,10 +24,8 @@ const NETWORK_ENDPOINT_ID: u64 = 7;
 const PAGE_SIZE: usize = 4096;
 
 use syscall::{
-    DriverCtrlMsg as NetCtrlEnvelope, DriverInitMsg, MacReplyMsg, RxPacketRef, RxReadyMsg,
-    RxReleaseMsg, TxCompleteMsg, TxSubmitMsg, NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY,
-    NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_RX_RELEASE, NET_CTRL_TX_COMPLETE,
-    NET_CTRL_TX_SUBMIT,
+    DriverCtrlMsg as NetCtrlEnvelope, DriverInitMsg, MacReplyMsg, Outbox, PacketsMsg, Waiting,
+    NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY, NET_CTRL_MAC_REPLY, NET_CTRL_TX_SUBMIT,
 };
 // Must stay EVEN (bit 0 = IPC_FLAG_TIMEOUT)
 const IPC_RECV_TIMEOUT_MS: u64 = 4;
@@ -45,6 +43,7 @@ struct E1000Driver {
     mac: [u8; 6],
     rx: RxRing,
     tx: TxRing,
+    tx_ring_iova: u64,
     rx_released: [bool; RX_RING_SIZE],
     rx_tail: usize,
     rx_base_iova: u64,
@@ -53,8 +52,8 @@ struct E1000Driver {
     pool_count: usize,
     online: bool,
     pool_ready: bool,
-    saw_tx: bool,
-    saw_rx: bool,
+    outbox: Outbox,
+    waiting: Waiting,
     grant_adapter: E1000GrantAdapter,
 }
 
@@ -68,6 +67,7 @@ impl E1000Driver {
             mac: mac::DEFAULT_MAC,
             rx: RxRing::empty(),
             tx: TxRing::empty(),
+            tx_ring_iova: 0,
             rx_released: [false; RX_RING_SIZE],
             rx_tail: 0,
             rx_base_iova: 0,
@@ -76,8 +76,8 @@ impl E1000Driver {
             pool_count: 0,
             online: false,
             pool_ready: false,
-            saw_tx: false,
-            saw_rx: false,
+            outbox: Outbox::new(),
+            waiting: Waiting::new(),
             grant_adapter: E1000GrantAdapter::new(),
         }
     }
@@ -100,7 +100,8 @@ impl E1000Driver {
         unsafe {
             interrupt::disable(self.mmio);
             self.rx.init(rx_mem.virt, rx_mem.iova);
-            self.tx.init(tx_mem.virt, tx_mem.iova);
+            self.tx.init(tx_mem.virt);
+            self.tx_ring_iova = tx_mem.iova;
             debug_write(b"e1000_driver: rings initialized\n");
             self.program_rings();
             self.mac = mac::read_mac(self.mmio);
@@ -147,8 +148,8 @@ impl E1000Driver {
             write32(self.mmio, regs::RDH, 0);
             write32(self.mmio, regs::RDT, 0);
 
-            write32(self.mmio, regs::TDBAL, self.tx.iova as u32);
-            write32(self.mmio, regs::TDBAH, (self.tx.iova >> 32) as u32);
+            write32(self.mmio, regs::TDBAL, self.tx_ring_iova as u32);
+            write32(self.mmio, regs::TDBAH, (self.tx_ring_iova >> 32) as u32);
             write32(
                 self.mmio,
                 regs::TDLEN,
@@ -187,7 +188,7 @@ impl E1000Driver {
         }
     }
 
-    fn apply_driver_init(&mut self, init: DriverInitMsg) {
+    fn start_with(&mut self, init: DriverInitMsg) {
         if init.opcode != NET_CTRL_DRIVER_INIT || !self.online {
             return;
         }
@@ -202,6 +203,9 @@ impl E1000Driver {
             return;
         }
         self.pool_ready = false;
+        self.outbox.forget();
+        self.waiting.forget();
+        self.tx.forget();
         // Quiesce RX hardware before rewriting descriptors or rebinding a new NetBufPool
         // (e.g., after network_server cold respawn in ExoPhoenix).
         // SAFETY: `self.mmio` is valid BAR0 MMIO mapped during `init_hardware`.
@@ -245,15 +249,9 @@ impl E1000Driver {
         self.send_mac_reply();
     }
 
-    fn process_rx_releases(&mut self, msg: RxReleaseMsg) {
-        if msg.opcode != NET_CTRL_RX_RELEASE || !self.online || !self.pool_ready || self.pool_count == 0
-        {
-            return;
-        }
-        let count = (msg.count as usize).min(msg.pool_idx.len());
-        let mut i = 0usize;
-        while i < count {
-            let idx = msg.pool_idx[i] as usize;
+    fn refill(&mut self, buffers: &[u16]) {
+        for &buffer in buffers {
+            let idx = usize::from(buffer);
             if idx < self.pool_count {
                 // SAFETY: `idx < self.pool_count`; refills descriptor with volatile write + Release fence.
                 unsafe {
@@ -262,7 +260,6 @@ impl E1000Driver {
                 }
                 self.rx_released[idx] = true;
             }
-            i += 1;
         }
         let mut advanced = false;
         loop {
@@ -282,50 +279,25 @@ impl E1000Driver {
         }
     }
 
-    fn send(&mut self, msg: RxPacketRef) {
-        let idx = msg.pool_idx as usize;
-        if !self.online || !self.pool_ready || idx >= TX_RING_SIZE || msg.len == 0 {
-            send_tx_complete(msg.pool_idx);
-            return;
+    /// Takes the buffers whose packet has left, and gives to the card the packets that have a place in its ring: it
+    /// is told once for all of them.
+    fn send_waiting(&mut self) {
+        while let Some(buffer) = self.tx.sent() {
+            self.outbox.free(buffer, send_packets);
         }
-        let addr = self.tx_iova(idx).saturating_add(self.hdr_size as u64);
-        unsafe {
-            if let Some(desc_idx) = self.tx.prepare(addr, msg.len) {
-                if !self.saw_tx {
-                    self.saw_tx = true;
-                }
-                write32(self.mmio, regs::TDT, self.tx.tail as u32);
-                let mut spins = 0usize;
-                while spins < 100_000 {
-                    if self.tx.completed(desc_idx) {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                    spins += 1;
-                }
-            }
-        }
-        send_tx_complete(msg.pool_idx);
-    }
-
-    fn poll_rx(&mut self) {
-        if !self.online || !self.pool_ready {
-            return;
-        }
-        unsafe {
-            let _ = interrupt::read_cause(self.mmio);
-        }
-        let mut packets = RxPackets::new();
-        loop {
-            let Some((pool_idx, len)) = (unsafe { self.rx.poll_one() }) else {
+        let mut is_new = false;
+        while let Some(packet) = self.waiting.first() {
+            let address = self.tx_iova(packet.buffer.into()).saturating_add(self.hdr_size as u64);
+            if !self.tx.add(packet.buffer, address, packet.len) {
                 break;
-            };
-            if !self.saw_rx {
-                self.saw_rx = true;
             }
-            packets.push(pool_idx, len);
+            self.waiting.pass();
+            is_new = true;
         }
-        packets.send();
+        if is_new {
+            // SAFETY: a register of the card, that is online; the descriptors have been written before.
+            unsafe { write32(self.mmio, regs::TDT, self.tx.tail() as u32) };
+        }
     }
 
     fn send_mac_reply(&self) {
@@ -343,10 +315,63 @@ impl E1000Driver {
     }
 }
 
-fn send_tx_complete(buffer: u16) {
-    let mut complete = TxCompleteMsg { opcode: NET_CTRL_TX_COMPLETE, count: 1, pool_idx: [0; 20] };
-    complete.pool_idx[0] = buffer;
-    send_message(NET_CTRL_TX_COMPLETE, &complete);
+impl Card for E1000Driver {
+    fn interrupt(&self) -> Option<(u8, u64)> {
+        (self.irq_reg_id != 0).then_some((self.irq_line, self.irq_reg_id))
+    }
+
+    fn quiet(&self) {
+        if self.online {
+            // SAFETY: a register of the card, that is online. Reading it is enough.
+            let _causes = unsafe { interrupt::read_cause(self.mmio) };
+        }
+    }
+
+    fn use_pool(&mut self, init: DriverInitMsg) {
+        self.start_with(init);
+    }
+
+    fn tell_address(&self) {
+        self.send_mac_reply();
+    }
+
+    fn serve(&mut self, message: &PacketsMsg) {
+        if message.opcode != NET_CTRL_TX_SUBMIT || !self.online || !self.pool_ready {
+            return;
+        }
+        self.refill(message.free());
+        for &packet in message.packets() {
+            if usize::from(packet.buffer) >= TX_RING_SIZE || packet.len == 0 || !self.waiting.add(packet) {
+                self.outbox.free(packet.buffer, send_packets);
+            }
+        }
+        self.send_waiting();
+    }
+
+    fn poll(&mut self) {
+        if !self.online || !self.pool_ready {
+            return;
+        }
+        self.quiet();
+        // SAFETY: the ring has its memory, that nobody else reads.
+        while let Some((buffer, len)) = unsafe { self.rx.poll_one() } {
+            self.outbox.packet(buffer, len, send_packets);
+        }
+        self.send_waiting();
+    }
+
+    fn go_on(&mut self) {
+        self.send_waiting();
+    }
+
+    fn flush(&mut self) {
+        self.outbox.flush(send_packets);
+    }
+}
+
+/// `message` is made of plain numbers, without a hole.
+fn send_packets(message: &PacketsMsg) {
+    send_message(message.opcode, message);
 }
 
 static mut DRIVER: E1000Driver = E1000Driver::new();
@@ -369,75 +394,71 @@ pub extern "C" fn _start() -> ! {
     }
     // This process drives one card: one of Realtek if there is none of Intel.
     // SAFETY: only this thread uses the driver.
-    let has_intel = unsafe { DRIVER.online };
-    let mut realtek = if has_intel { None } else { find_realtek() };
+    let intel = unsafe { &mut *(&raw mut DRIVER) };
+    let realtek = if intel.online { None } else { find_realtek() };
+    match realtek {
+        Some(mut card) => drive(&mut card),
+        None => drive(intel),
+    }
+}
 
+/// What the cards of the two makers have in common.
+trait Card {
+    /// The line and the number of its interrupt, if it has one.
+    fn interrupt(&self) -> Option<(u8, u64)>;
+    /// Lets go of the line.
+    fn quiet(&self);
+    fn use_pool(&mut self, init: DriverInitMsg);
+    fn tell_address(&self);
+    /// What `network_server` asks for: packets to send, and buffers to fill again.
+    fn serve(&mut self, message: &PacketsMsg);
+    /// Takes all that the card has done.
+    fn poll(&mut self);
+    /// Takes what it has sent, and goes on with what waits.
+    fn go_on(&mut self);
+    /// Nothing more to tell for now.
+    fn flush(&mut self);
+}
+
+fn drive(card: &mut impl Card) -> ! {
+    /// Vector, then number of the wave to acknowledge.
+    const INTERRUPT: i64 = 9;
     let mut request = NetCtrlEnvelope::zeroed();
     loop {
-        let rc = recv(&mut request);
-        if let Some(card) = realtek.as_mut() {
-            serve(card, rc, &request);
-            continue;
-        }
-        if rc == 9 {
-            // SAFETY: `request` is at least 9 bytes (NetCtrlEnvelope); single-threaded driver loop.
-            unsafe {
-                let raw = core::slice::from_raw_parts(
-                    &request as *const NetCtrlEnvelope as *const u8,
-                    9,
-                );
-                let wave_gen = u64::from_le_bytes([
-                    raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
-                ]);
-                if DRIVER.irq_reg_id != 0 {
-                    // Lets go of the line, even if there is nowhere to put packets yet:
-                    // otherwise the interrupt comes back for ever.
-                    let _ = interrupt::read_cause(DRIVER.mmio);
-                }
-                DRIVER.poll_rx();
-                if DRIVER.irq_reg_id != 0 {
-                    let _ = interrupt::ack_irq(
-                        DRIVER.irq_line,
-                        DRIVER.irq_reg_id,
-                        0,
-                        wave_gen,
-                        true,
-                    );
-                }
+        let received = recv(&mut request);
+        let payload = request.payload.as_ptr();
+        if received == INTERRUPT {
+            // SAFETY: `NetCtrlEnvelope` is larger than nine bytes, and made of plain numbers.
+            let bytes: [u8; 9] = unsafe { (&raw const request).cast::<[u8; 9]>().read() };
+            let mut wave = [0; 8];
+            wave.copy_from_slice(&bytes[1..]);
+            // The card lets go of the line first, even if there is nowhere to put packets yet: otherwise the
+            // interrupt comes back for ever.
+            card.quiet();
+            card.poll();
+            if let Some((line, number)) = card.interrupt() {
+                let _ = interrupt::ack_irq(line, number, 0, u64::from_le_bytes(wave), true);
             }
-            continue;
-        }
-        if rc > 0 {
-            unsafe {
-                match request.msg_type {
-                    NET_CTRL_DRIVER_INIT => {
-                        let init = core::ptr::read_unaligned(
-                            request.payload.as_ptr() as *const DriverInitMsg
-                        );
-                        DRIVER.apply_driver_init(init);
-                    }
-                    NET_CTRL_RX_RELEASE => {
-                        let msg = core::ptr::read_unaligned(
-                            request.payload.as_ptr() as *const RxReleaseMsg
-                        );
-                        DRIVER.process_rx_releases(msg);
-                    }
-                    NET_CTRL_MAC_QUERY => DRIVER.send_mac_reply(),
-                    NET_CTRL_TX_SUBMIT => {
-                        let msg = core::ptr::read_unaligned(
-                            request.payload.as_ptr() as *const TxSubmitMsg
-                        );
-                        msg.packets().iter().for_each(|&packet| DRIVER.send(packet));
-                    }
-                    _ => {}
+        } else if received > 0 {
+            match request.msg_type {
+                // SAFETY: each message is made of plain numbers, and fits in the payload.
+                NET_CTRL_DRIVER_INIT => card.use_pool(unsafe { payload.cast::<DriverInitMsg>().read_unaligned() }),
+                NET_CTRL_MAC_QUERY => card.tell_address(),
+                NET_CTRL_TX_SUBMIT => {
+                    card.go_on();
+                    // SAFETY: as above.
+                    card.serve(unsafe { &payload.cast::<PacketsMsg>().read_unaligned() });
                 }
-                DRIVER.poll_rx();
+                _ => {}
+            }
+            // The interrupt says when packets come: looked for here too, they would leave by twos and threes.
+            if card.interrupt().is_none() {
+                card.poll();
             }
         } else {
-            unsafe {
-                DRIVER.poll_rx();
-            }
+            card.poll();
         }
+        card.flush();
     }
 }
 
@@ -452,63 +473,6 @@ fn find_realtek() -> Option<Realtek> {
                 debug_errno(b"realtek_driver: hardware unavailable errno ", errno);
             }
             None
-        }
-    }
-}
-
-/// One turn of the loop, with a card of Realtek. `received` is what `recv` has returned.
-fn serve(card: &mut Realtek, received: i64, request: &NetCtrlEnvelope) {
-    /// Vector, then number of the wave to acknowledge.
-    const INTERRUPT: i64 = 9;
-    if received == INTERRUPT {
-        // SAFETY: `NetCtrlEnvelope` is larger than nine bytes, and made of plain numbers.
-        let bytes: [u8; 9] = unsafe { (request as *const NetCtrlEnvelope).cast::<[u8; 9]>().read() };
-        let mut wave = [0; 8];
-        wave.copy_from_slice(&bytes[1..]);
-        // The card lets go of the line first: otherwise the interrupt comes back for ever.
-        card.causes();
-        card.poll();
-        if card.irq_reg_id != 0 {
-            let _ = interrupt::ack_irq(card.irq_line, card.irq_reg_id, 0, u64::from_le_bytes(wave), true);
-        }
-        return;
-    }
-    if received > 0 {
-        let payload = request.payload.as_ptr();
-        // SAFETY: each message is made of plain numbers, and fits in the payload.
-        unsafe {
-            match request.msg_type {
-                NET_CTRL_DRIVER_INIT => card.use_pool(payload.cast::<DriverInitMsg>().read_unaligned()),
-                NET_CTRL_RX_RELEASE => card.release(payload.cast::<RxReleaseMsg>().read_unaligned()),
-                NET_CTRL_TX_SUBMIT => card.send(payload.cast::<TxSubmitMsg>().read_unaligned()),
-                NET_CTRL_MAC_QUERY => card.tell_address(),
-                _ => {}
-            }
-        }
-    }
-    card.poll();
-}
-
-/// Packets for the network server, several in a message.
-struct RxPackets(RxReadyMsg);
-
-impl RxPackets {
-    fn new() -> Self {
-        Self(RxReadyMsg { opcode: NET_CTRL_RX_READY, count: 0, entries: [RxPacketRef { pool_idx: 0, len: 0 }; 20] })
-    }
-
-    fn push(&mut self, buffer: u16, size: u16) {
-        self.0.entries[self.0.count as usize] = RxPacketRef { pool_idx: buffer, len: size };
-        self.0.count += 1;
-        if self.0.count as usize == self.0.entries.len() {
-            self.send();
-        }
-    }
-
-    fn send(&mut self) {
-        if self.0.count != 0 {
-            send_message(NET_CTRL_RX_READY, &self.0);
-            self.0.count = 0;
         }
     }
 }
@@ -556,9 +520,9 @@ fn recv(request: &mut NetCtrlEnvelope) -> i64 {
 }
 
 fn send_ctrl(endpoint: u64, msg_type: u32, payload: &[u8]) {
-    let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) }.max(0) as u32;
     let mut msg = NetCtrlEnvelope {
-        sender_pid: pid,
+        // Written by the kernel.
+        sender_pid: 0,
         msg_type,
         payload: [0; syscall::IPC_INLINE_PAYLOAD_SIZE],
     };

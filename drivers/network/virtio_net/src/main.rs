@@ -28,8 +28,7 @@ use config::{
 use virtqueue::{Virtqueue, VIRTQ_DESC_F_WRITE};
 
 use syscall::{
-    DriverCtrlMsg as DriverRequest, MacReplyMsg, RxPacketRef, RxReadyMsg, TxCompleteMsg,
-    TxSubmitMsg, NET_CTRL_RX_READY, NET_CTRL_TX_COMPLETE, NET_CTRL_TX_SUBMIT,
+    DriverCtrlMsg as DriverRequest, MacReplyMsg, Outbox, PacketsMsg, NET_CTRL_TX_SUBMIT,
 };
 const SERVER_ENDPOINT_ID: u64 = 14;
 const NETWORK_ENDPOINT_ID: u64 = 7;
@@ -64,9 +63,7 @@ struct VirtioHardware {
     pool_count: usize,
     online: bool,
     pool_ready: bool,
-    saw_tx: bool,
-    saw_tx_complete: bool,
-    saw_rx: bool,
+    outbox: Outbox,
     grant_bridge: VirtioNetGrantBridge,
 }
 
@@ -96,9 +93,7 @@ impl VirtioHardware {
             pool_count: 0,
             online: false,
             pool_ready: false,
-            saw_tx: false,
-            saw_tx_complete: false,
-            saw_rx: false,
+            outbox: Outbox::new(),
             grant_bridge: VirtioNetGrantBridge::new(config::VIRTIO_NET_HDR_SIZE_MODERN),
         }
     }
@@ -176,6 +171,8 @@ impl VirtioHardware {
 
             self.rx_notify = self.setup_queue(RX_QUEUE, &self.rx_queue)?;
             self.tx_notify = self.setup_queue(TX_QUEUE, &self.tx_queue)?;
+            // The buffers that have been sent come back with the next message or packet, or at the end of the wait.
+            self.tx_queue.be_silent();
             self.mac = mac::read_mac(self.device_cfg, self.negotiated_features);
             self.set_status(
                 VIRTIO_STATUS_ACKNOWLEDGE
@@ -286,6 +283,7 @@ impl VirtioHardware {
         }
         // The header of VirtIO comes just before the packet, wherever the packet starts in its page.
         self.skipped = init.hdr_size as usize - config::VIRTIO_NET_HDR_SIZE_MODERN;
+        self.outbox.forget();
         init.rx_base_iova += self.skipped as u64;
         init.tx_base_iova += self.skipped as u64;
         init.hdr_size = config::VIRTIO_NET_HDR_SIZE_MODERN as u32;
@@ -313,7 +311,7 @@ impl VirtioHardware {
             }
             debug_write(b"virtio_net_driver: reinit clean\n");
         }
-        state.apply_driver_init(init);
+        state.start();
         self.rx_base_iova = init.rx_base_iova;
         self.tx_base_iova = init.tx_base_iova;
         self.hdr_size = init.hdr_size as usize;
@@ -327,25 +325,35 @@ impl VirtioHardware {
                 idx += 1;
             }
             // SAFETY: RX descriptors were submitted via `add_chain` with Release barrier.
-            unsafe { Virtqueue::notify(self.rx_notify, RX_QUEUE) };
+            unsafe { self.rx_queue.notify(self.rx_notify, RX_QUEUE) };
         }
         self.send_mac_reply();
     }
 
-    fn process_rx_releases(&mut self, msg: &net::RxReleaseMsg, state: &mut net::VirtioNet) {
-        let count = state.process_rx_releases(msg);
-        if !self.pool_ready || count == 0 {
+    /// What `network_server` asks for: packets to send, and buffers to fill again.
+    fn serve(&mut self, message: &PacketsMsg, state: &mut net::VirtioNet) {
+        if message.opcode != NET_CTRL_TX_SUBMIT || !self.online || !self.pool_ready {
             return;
         }
-        let mut i = 0usize;
-        while i < (msg.count as usize).min(msg.pool_idx.len()) {
-            let pool_idx = msg.pool_idx[i];
-            if (pool_idx as usize) < self.pool_count {
-                let _ = self.submit_rx_slot(pool_idx);
+        let mut is_refilled = false;
+        for &buffer in message.free() {
+            if usize::from(buffer) < self.pool_count && state.give(buffer) {
+                is_refilled |= self.submit_rx_slot(buffer).is_ok();
             }
-            i += 1;
         }
-        unsafe { Virtqueue::notify(self.rx_notify, RX_QUEUE) };
+        if is_refilled {
+            // SAFETY: the card is online, so that its register is mapped.
+            unsafe { self.rx_queue.notify(self.rx_notify, RX_QUEUE) };
+        }
+        for packet in message.packets() {
+            if self.submit_tx(packet.buffer, packet.len).is_err() {
+                self.outbox.free(packet.buffer, send_packets);
+            }
+        }
+        if !message.packets().is_empty() {
+            // SAFETY: as above.
+            unsafe { self.tx_queue.notify(self.tx_notify, TX_QUEUE) };
+        }
     }
 
     fn submit_rx_slot(&mut self, pool_idx: u16) -> Result<(), i64> {
@@ -367,6 +375,9 @@ impl VirtioHardware {
         if !self.online || self.tx_base_iova == 0 {
             return Err(syscall::ENODEV);
         }
+        if usize::from(pool_idx) >= self.pool_count {
+            return Err(syscall::EINVAL);
+        }
         let total_len = (len as usize)
             .saturating_add(self.hdr_size)
             .min(PAGE_SIZE - self.skipped)
@@ -379,108 +390,49 @@ impl VirtioHardware {
                 .add_chain(&bufs)
                 .map_err(|_| syscall::ENOBUFS)?;
             self.tx_pool_for_head[head as usize] = pool_idx;
-            if !self.saw_tx {
-                self.saw_tx = true;
-            }
         }
         Ok(())
     }
 
-    /// Tells the card that there are packets to send, once for all of them.
-    fn start_sending(&self) {
-        if self.online {
-            // SAFETY: the card is online, so its register is mapped.
-            unsafe { Virtqueue::notify(self.tx_notify, TX_QUEUE) };
-        }
-    }
-
+    /// Takes all that the card has done.
     fn poll(&mut self, state: &mut net::VirtioNet) {
         if !self.online {
             return;
         }
-        unsafe {
-            let _ = interrupt::ack_pending(self.isr_cfg);
-        }
-        self.poll_rx(state);
-        self.poll_tx();
-    }
-
-    fn poll_rx(&mut self, state: &mut net::VirtioNet) {
-        if !self.pool_ready {
-            return;
-        }
-        let mut ready = RxReadyMsg {
-            opcode: NET_CTRL_RX_READY,
-            count: 0,
-            entries: [RxPacketRef {
-                pool_idx: 0,
-                len: 0,
-            }; 20],
-        };
-
-        loop {
-            let Some((head, total_len)) = (unsafe { self.rx_queue.poll_used() }) else {
-                break;
-            };
-            let pool_idx = self.rx_pool_for_head[head as usize];
-            self.rx_pool_for_head[head as usize] = INVALID_POOL;
-            unsafe { self.rx_queue.recycle_desc(head) };
-            if pool_idx != INVALID_POOL && state.handle_rx_used(pool_idx, total_len) {
-                if !self.saw_rx {
-                    self.saw_rx = true;
-                }
-                while let Some(pkt) = state.pop_rx_ready() {
-                    if ready.count as usize == ready.entries.len() {
-                        send_rx_ready(&ready);
-                        ready.count = 0;
-                    }
-                    ready.entries[ready.count as usize] = RxPacketRef {
-                        pool_idx: pkt.pool_idx,
-                        len: pkt.len,
-                    };
-                    ready.count += 1;
+        // SAFETY: a register of the card, that is online.
+        let _causes = unsafe { interrupt::ack_pending(self.isr_cfg) };
+        if self.pool_ready {
+            // SAFETY: the queue has its memory, that nobody else reads.
+            while let Some((head, size)) = unsafe { self.rx_queue.poll_used() } {
+                let buffer = Self::finish(&mut self.rx_queue, &mut self.rx_pool_for_head, head);
+                if let Some(buffer) = buffer.filter(|&buffer| state.take_filled(buffer)) {
+                    let size = size.saturating_sub(self.hdr_size as u32).min(u16::MAX.into()) as u16;
+                    self.outbox.packet(buffer, size, send_packets);
                 }
             }
         }
+        self.finish_sending();
+    }
 
-        if ready.count != 0 {
-            send_rx_ready(&ready);
+    /// Takes the buffers whose packet has left.
+    fn finish_sending(&mut self) {
+        // SAFETY: as above.
+        while let Some((head, _)) = unsafe { self.tx_queue.poll_used() } {
+            if let Some(buffer) = Self::finish(&mut self.tx_queue, &mut self.tx_pool_for_head, head) {
+                self.outbox.free(buffer, send_packets);
+            }
         }
     }
 
-    fn poll_tx(&mut self) {
-        if !self.online {
-            return;
+    /// The buffer of a descriptor that the card has finished with. `None`: it did not have it.
+    fn finish(queue: &mut Virtqueue, buffers: &mut [u16; 256], head: u16) -> Option<u16> {
+        let buffer = core::mem::replace(buffers.get_mut(usize::from(head))?, INVALID_POOL);
+        if buffer == INVALID_POOL {
+            return None;
         }
-        let mut complete = TxCompleteMsg {
-            opcode: NET_CTRL_TX_COMPLETE,
-            count: 0,
-            pool_idx: [0; 20],
-        };
-        while let Some((head, _len)) = unsafe { self.tx_queue.poll_used() } {
-            let pool_idx = if (head as usize) < self.tx_pool_for_head.len() {
-                let pool_idx = self.tx_pool_for_head[head as usize];
-                self.tx_pool_for_head[head as usize] = INVALID_POOL;
-                pool_idx
-            } else {
-                INVALID_POOL
-            };
-            unsafe { self.tx_queue.recycle_desc(head) };
-            if pool_idx != INVALID_POOL {
-                if !self.saw_tx_complete {
-                    self.saw_tx_complete = true;
-                }
-                complete.pool_idx[complete.count as usize] = pool_idx;
-                complete.count += 1;
-                if complete.count as usize == complete.pool_idx.len() {
-                    send_tx_complete(&complete);
-                    complete.count = 0;
-                }
-            }
-        }
-        if complete.count != 0 {
-            send_tx_complete(&complete);
-        }
+        // SAFETY: the card has given this descriptor back.
+        unsafe { queue.recycle_desc(head) };
+        Some(buffer)
     }
 
     fn send_mac_reply(&self) {
@@ -522,63 +474,43 @@ pub extern "C" fn _start() -> ! {
     let mut request = DriverRequest::zeroed();
     loop {
         let rc = recv(&mut request);
-        unsafe {
-            if rc == 9 {
-                let raw = core::slice::from_raw_parts(
-                    &request as *const DriverRequest as *const u8,
-                    9,
-                );
-                let wave_gen = u64::from_le_bytes([
-                    raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
-                ]);
-                VIRTIO_HW.poll(&mut VIRTIO_NET);
-                if VIRTIO_HW.irq_reg_id != 0 {
-                    let _ = interrupt::ack_irq(
-                        VIRTIO_HW.irq_line,
-                        VIRTIO_HW.irq_reg_id,
-                        0,
-                        wave_gen,
-                        true,
-                    );
-                }
-                continue;
+        // SAFETY: only this thread uses them.
+        let (card, state) = unsafe { (&mut *(&raw mut VIRTIO_HW), &mut *(&raw mut VIRTIO_NET)) };
+        /// Vector, then number of the wave to acknowledge.
+        const INTERRUPT: i64 = 9;
+        if rc == INTERRUPT {
+            // SAFETY: `DriverRequest` is larger than nine bytes, and made of plain numbers.
+            let bytes: [u8; 9] = unsafe { (&raw const request).cast::<[u8; 9]>().read() };
+            let mut wave = [0; 8];
+            wave.copy_from_slice(&bytes[1..]);
+            card.poll(state);
+            if card.irq_reg_id != 0 {
+                let _ = interrupt::ack_irq(card.irq_line, card.irq_reg_id, 0, u64::from_le_bytes(wave), true);
             }
-            if rc > 0 {
-                match request.msg_type {
-                    net::NET_CTRL_DRIVER_INIT => {
-                        let init = core::ptr::read_unaligned(
-                            request.payload.as_ptr() as *const net::DriverInitMsg
-                        );
-                        VIRTIO_HW.apply_driver_init(init, &mut VIRTIO_NET);
-                    }
-                    net::NET_CTRL_RX_RELEASE => {
-                        let msg = core::ptr::read_unaligned(
-                            request.payload.as_ptr() as *const net::RxReleaseMsg
-                        );
-                        VIRTIO_HW.process_rx_releases(&msg, &mut VIRTIO_NET);
-                    }
-                    net::NET_CTRL_MAC_QUERY => VIRTIO_HW.send_mac_reply(),
-                    NET_CTRL_TX_SUBMIT => {
-                        let msg = core::ptr::read_unaligned(
-                            request.payload.as_ptr() as *const TxSubmitMsg
-                        );
-                        if msg.opcode == NET_CTRL_TX_SUBMIT {
-                            for packet in msg.packets() {
-                                let _ = VIRTIO_NET.queue_tx_from_network(packet.pool_idx, packet.len);
-                                while let Some(tx) = VIRTIO_NET.pop_tx_pending() {
-                                    if VIRTIO_HW.submit_tx(tx.pool_idx, tx.len).is_err() {
-                                        send_single_tx_complete(tx.pool_idx);
-                                    }
-                                }
-                            }
-                            VIRTIO_HW.start_sending();
-                        }
-                    }
-                    _ => {}
+        } else if rc > 0 {
+            // SAFETY: each message is made of plain numbers, and fits in the payload.
+            match request.msg_type {
+                net::NET_CTRL_DRIVER_INIT => {
+                    let init = unsafe { request.payload.as_ptr().cast::<net::DriverInitMsg>().read_unaligned() };
+                    card.apply_driver_init(init, state);
                 }
+                net::NET_CTRL_MAC_QUERY => card.send_mac_reply(),
+                NET_CTRL_TX_SUBMIT => {
+                    // SAFETY: as above.
+                    let message = unsafe { request.payload.as_ptr().cast::<PacketsMsg>().read_unaligned() };
+                    card.finish_sending();
+                    card.serve(&message, state);
+                }
+                _ => {}
             }
-            VIRTIO_HW.poll(&mut VIRTIO_NET);
+            // The interrupt says when packets come: looked for here too, they would leave by twos and threes.
+            if card.irq_reg_id == 0 {
+                card.poll(state);
+            }
+        } else {
+            card.poll(state);
         }
+        card.outbox.flush(send_packets);
     }
 }
 
@@ -614,9 +546,9 @@ fn recv(request: &mut DriverRequest) -> i64 {
 }
 
 fn send_ctrl(endpoint: u64, msg_type: u32, payload: &[u8]) {
-    let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) }.max(0) as u32;
     let mut msg = DriverRequest {
-        sender_pid: pid,
+        // Written by the kernel.
+        sender_pid: 0,
         msg_type,
         payload: [0; syscall::IPC_INLINE_PAYLOAD_SIZE],
     };
@@ -635,37 +567,10 @@ fn send_ctrl(endpoint: u64, msg_type: u32, payload: &[u8]) {
     };
 }
 
-fn send_rx_ready(ready: &RxReadyMsg) {
-    let payload = unsafe {
-        core::slice::from_raw_parts(
-            ready as *const RxReadyMsg as *const u8,
-            core::mem::size_of::<RxReadyMsg>(),
-        )
-    };
-    send_ctrl(NETWORK_ENDPOINT_ID, NET_CTRL_RX_READY, payload);
-}
-
-fn send_tx_complete(complete: &TxCompleteMsg) {
-    let payload = unsafe {
-        core::slice::from_raw_parts(
-            complete as *const TxCompleteMsg as *const u8,
-            core::mem::size_of::<TxCompleteMsg>(),
-        )
-    };
-    send_ctrl(NETWORK_ENDPOINT_ID, NET_CTRL_TX_COMPLETE, payload);
-}
-
-fn send_single_tx_complete(pool_idx: u16) {
-    let complete = TxCompleteMsg {
-        opcode: NET_CTRL_TX_COMPLETE,
-        count: 1,
-        pool_idx: {
-            let mut slots = [0; 20];
-            slots[0] = pool_idx;
-            slots
-        },
-    };
-    send_tx_complete(&complete);
+fn send_packets(message: &PacketsMsg) {
+    // SAFETY: the bytes of `message`, made of plain numbers without a hole.
+    let bytes = unsafe { core::slice::from_raw_parts((message as *const PacketsMsg).cast(), size_of::<PacketsMsg>()) };
+    send_ctrl(NETWORK_ENDPOINT_ID, message.opcode, bytes);
 }
 
 #[inline]

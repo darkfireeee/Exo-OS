@@ -1,6 +1,6 @@
 use exo_syscall_abi as syscall;
 
-use crate::regs::{ICR, IMC, IMS, IRQ_LSC, IRQ_RXDMT0, IRQ_RXO, IRQ_RXT0, IRQ_TXDW};
+use crate::regs::{ICR, IMC, IMS, IRQ_LSC, IRQ_RXDMT0, IRQ_RXO, IRQ_RXT0};
 
 pub const IRQ_SOURCE_IOAPIC_LEVEL: u64 = 1;
 
@@ -18,12 +18,13 @@ pub unsafe fn disable(mmio: *mut u8) {
     unsafe { write32(mmio, IMC, u32::MAX) };
 }
 
+/// Packets that have come, and the state of the cable. Those that have left are looked for with the next message.
 pub unsafe fn enable_basic(mmio: *mut u8) {
     unsafe {
         write32(
             mmio,
             IMS,
-            IRQ_TXDW | IRQ_LSC | IRQ_RXDMT0 | IRQ_RXO | IRQ_RXT0,
+            IRQ_LSC | IRQ_RXDMT0 | IRQ_RXO | IRQ_RXT0,
         )
     };
 }

@@ -210,11 +210,31 @@ impl Virtqueue {
         self.phys_base + used_offset(self.queue_size) as u64
     }
 
-    pub unsafe fn notify(notify: *mut u8, queue_idx: u16) {
-        fence(Ordering::Release);
-        unsafe {
-            core::ptr::write_volatile(notify as *mut u16, queue_idx);
+    /// Tells the card that there is something new in this queue, unless it says that it is looking already: this
+    /// write stops the whole virtual machine.
+    ///
+    /// # Safety
+    /// The queue is that of `queue_idx`, and `notify` its register.
+    pub unsafe fn notify(&self, notify: *mut u8, queue_idx: u16) {
+        const LOOKS_ALREADY: u16 = 1;
+        // The card sees what is new, or this sees that it has stopped looking.
+        fence(Ordering::SeqCst);
+        // SAFETY: the ring is there as long as the driver.
+        let flags = unsafe { core::ptr::read_volatile(&raw const (*self.used).flags) };
+        if flags & LOOKS_ALREADY == 0 {
+            // SAFETY: as the caller says.
+            unsafe { core::ptr::write_volatile(notify as *mut u16, queue_idx) };
         }
+    }
+
+    /// The card does not interrupt for this queue any more.
+    ///
+    /// # Safety
+    /// The queue has its memory.
+    pub unsafe fn be_silent(&mut self) {
+        const NO_INTERRUPT: u16 = 1;
+        // SAFETY: as the caller says.
+        unsafe { core::ptr::write_volatile(&raw mut (*self.avail).flags, NO_INTERRUPT) };
     }
 
     pub unsafe fn poll_used(&mut self) -> Option<(u16, u32)> {

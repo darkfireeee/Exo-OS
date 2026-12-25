@@ -218,11 +218,11 @@ fn a_wrong_packet_is_dropped_and_its_buffer_serves_again() {
 #[test]
 fn packets_leave_in_order() {
     let (mut card, hardware) = started(Family::Gigabit, 0x541);
-    assert!(!card.send(1, 5) && !card.send(1, 1600), "not a packet");
+    assert_eq!([card.send(1, 5), card.send(1, 1600)], [Sending::Refused; 2], "not a packet");
     for buffer in 0..MAX_SLOTS as u16 - 1 {
-        assert!(card.send(buffer * 3, 60 + buffer));
+        assert_eq!(card.send(buffer * 3, 60 + buffer), Sending::Started);
     }
-    assert!(!card.send(200, 60), "the ring is full");
+    assert_eq!(card.send(200, 60), Sending::Full);
     assert_eq!(card.sent(), None);
     for i in 0..500usize {
         let slot = Hardware::slot(hardware.send, i % MAX_SLOTS);
@@ -233,7 +233,7 @@ fn packets_leave_in_order() {
         slot[0] &= !(1 << 31);
         assert_eq!(card.sent(), Some(buffer as u16));
         assert_eq!(card.sent(), None);
-        assert!(card.send((i % 200) as u16, 100));
+        assert_eq!(card.send((i % 200) as u16, 100), Sending::Started);
     }
 }
 
@@ -241,10 +241,10 @@ fn packets_leave_in_order() {
 fn only_reads_the_buffers_of_the_pool() {
     let (mut card, hardware) = started(Family::Fast, 0x74);
     for buffer in [POOL.count as u16, u16::MAX] {
-        assert!(!card.send(buffer, 100), "buffer {buffer}");
+        assert_eq!(card.send(buffer, 100), Sending::Refused, "buffer {buffer}");
     }
     assert_eq!(Hardware::slot(hardware.send, 0)[0] & OWNED, 0, "nothing was given to the card");
-    assert!(card.send(POOL.count as u16 - 1, 100));
+    assert_eq!(card.send(POOL.count as u16 - 1, 100), Sending::Started);
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn a_new_pool_forgets_the_former_one() {
     let (mut card, mut hardware) = started(Family::Fast, 0);
     hardware.arrive(100, WHOLE).unwrap();
     let (slot, _) = card.receive().unwrap();
-    assert!(card.send(3, 100));
+    assert_eq!(card.send(3, 100), Sending::Started);
     card.use_pool(Pool { received: 0x50_0000, sent: 0x60_0000, offset: 16, count: 10 });
     assert!(!card.release(slot), "a buffer of the former pool");
     assert_eq!((card.sent(), card.receive()), (None, None));

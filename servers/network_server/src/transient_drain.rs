@@ -55,7 +55,7 @@ impl IsolationState {
         self.phase = PhoenixPhase::Draining;
         Self::sync_kernel_phase(self.phase);
         let drained = iface.drain_bounded(device, pool, PHOENIX_DRAIN_MAX_POLLS);
-        driver.flush_released(device);
+        driver.flush(device, pool, true);
         if !drained {
             self.phase = PhoenixPhase::Normal;
             Self::sync_kernel_phase(self.phase);

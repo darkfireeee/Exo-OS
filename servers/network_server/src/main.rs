@@ -26,8 +26,8 @@ use driver_link::DriverLink;
 use transient_drain::IsolationState;
 use protocol::{
     parse_driver_ctrl, parse_net_msg, parse_policy_ctrl, parse_raw_call, recv_raw, register_endpoint, send_rpc_reply,
-    send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, RxReadyMsg,
-    TxCompleteMsg, NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_TX_COMPLETE,
+    send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, PacketsMsg,
+    NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY,
     NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW, NET_INLINE_DATA_MAX, NET_OP_ACCEPT,
     NET_OP_BIND, NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME,
     NET_OP_GETSOCKOPT, NET_OP_HANDSHAKE, NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM,
@@ -52,6 +52,8 @@ const DEFAULT_PREFIX_LEN: u8 = 24;
 const DEFAULT_GATEWAY: u32 = 0x0a00_0202;
 const DEFAULT_DNS: u32 = 0x0a00_0203;
 const CONNECT_TIMEOUT_TICKS: u64 = 500; // ~10s at 20ms recv timeout
+/// Packets looked at before anything else is done.
+const PACKETS_AT_ONCE: usize = 64;
 /// Policy refusal reports allowed per second on the debug console.
 const POLICY_LOG_BURST: u32 = 8;
 
@@ -250,14 +252,14 @@ impl NetworkService {
         self.driver.follow_driver(&mut self.device, &self.pool);
         self.driver.ensure_connected(&self.pool);
         if !self.driver.hardware_ready() {
-            self.driver.flush_released(&mut self.device);
+            self.driver.flush(&mut self.device, &self.pool, true);
             return;
         }
 
         let mut polls = 0usize;
         while self.iface.poll_one(&mut self.device, &self.pool) {
             polls += 1;
-            if polls >= 64 {
+            if polls >= PACKETS_AT_ONCE {
                 break;
             }
         }
@@ -272,8 +274,7 @@ impl NetworkService {
         self.poll_dhcp();
         self.poll_ipv6();
         let _ = self.iface.poll_egress(&mut self.device, &self.pool);
-        self.driver.flush_tx(&mut self.device, &self.pool);
-        self.driver.flush_released(&mut self.device);
+        self.driver.flush(&mut self.device, &self.pool, false);
         self.advance_connecting_sockets();
     }
 
@@ -363,12 +364,13 @@ impl NetworkService {
         write_resolv_conf(v4.into_iter().chain(self.iface.ipv6().into_iter().flat_map(ndp::Autoconf::name_servers)));
     }
 
-    fn flush_released(&mut self) {
-        self.driver.flush_released(&mut self.device);
+    /// Nothing happens now: the driver gets all that it is owed.
+    fn flush_all(&mut self) {
+        self.driver.flush(&mut self.device, &self.pool, true);
     }
 
     fn handle_driver_ctrl(&mut self, ctrl: DriverCtrlMsg) {
-        if !self.driver.is_active_sender(ctrl.sender_pid) {
+        if !self.driver.is_driver(ctrl.sender_pid) {
             return;
         }
         match ctrl.msg_type {
@@ -378,7 +380,6 @@ impl NetworkService {
                         core::ptr::read_unaligned(ctrl.payload.as_ptr() as *const MacReplyMsg)
                     };
                     if msg.opcode == NET_CTRL_MAC_REPLY {
-                        self.driver.set_active_pid(ctrl.sender_pid);
                         self.driver.set_mac(msg.mac);
                         self.dhcp.configure_mac(msg.mac);
                         self.iface.set_mac(msg.mac);
@@ -387,45 +388,29 @@ impl NetworkService {
                 }
             }
             NET_CTRL_RX_READY => {
-                self.driver.set_active_pid(ctrl.sender_pid);
-                if ctrl.payload.len() >= core::mem::size_of::<RxReadyMsg>() {
-                    let msg = unsafe {
-                        core::ptr::read_unaligned(ctrl.payload.as_ptr() as *const RxReadyMsg)
-                    };
-                    if msg.opcode == NET_CTRL_RX_READY {
-                        let count = (msg.count as usize).min(msg.entries.len());
-                        let mut idx = 0usize;
-                        while idx < count {
-                            let entry = msg.entries[idx];
-                            if self.device.push_rx_from_driver(entry.pool_idx, entry.len) {
-                                self.stats.note_rx(entry.len as u64);
-                            } else {
-                                self.stats.note_rx_drop();
-                            }
-                            idx += 1;
-                        }
+                const _: () = assert!(size_of::<PacketsMsg>() <= exo_syscall_abi::IPC_INLINE_PAYLOAD_SIZE);
+                // SAFETY: plain numbers, that fit in the payload.
+                let message = unsafe { ctrl.payload.as_ptr().cast::<PacketsMsg>().read_unaligned() };
+                if message.opcode != NET_CTRL_RX_READY {
+                    return;
+                }
+                for packet in message.packets() {
+                    if self.device.push_rx_from_driver(packet.buffer, packet.len) {
+                        self.stats.note_rx(packet.len as u64);
+                    } else {
+                        self.stats.note_rx_drop();
                     }
                 }
-            }
-            NET_CTRL_TX_COMPLETE => {
-                self.driver.set_active_pid(ctrl.sender_pid);
-                if ctrl.payload.len() >= core::mem::size_of::<TxCompleteMsg>() {
-                    let msg = unsafe {
-                        core::ptr::read_unaligned(ctrl.payload.as_ptr() as *const TxCompleteMsg)
-                    };
-                    if msg.opcode == NET_CTRL_TX_COMPLETE {
-                        let count = (msg.count as usize).min(msg.pool_idx.len());
-                        let mut idx = 0usize;
-                        while idx < count {
-                            self.pool.tx_free(msg.pool_idx[idx]);
-                            idx += 1;
-                        }
-                    }
-                }
+                message.free().iter().for_each(|&buffer| self.pool.tx_return(buffer));
             }
             _ => {}
         }
-        self.tick();
+    }
+
+    /// Whether more packets can be taken from the driver before those that have come are looked at: [`Self::work`]
+    /// looks at `PACKETS_AT_ONCE`.
+    fn has_room_for_packets(&self) -> bool {
+        self.device.rx_depth() + PacketsMsg::PACKETS <= PACKETS_AT_ONCE
     }
 
     fn dispatch(&mut self, msg: NetMsg, data: &[u8]) -> NetReply {
@@ -466,8 +451,7 @@ impl NetworkService {
         }
         if outside {
             let _ = self.iface.poll_egress(&mut self.device, &self.pool);
-            self.driver.flush_tx(&mut self.device, &self.pool);
-            self.driver.flush_released(&mut self.device);
+            self.driver.flush(&mut self.device, &self.pool, false);
         }
         if inside || outside {
             self.tell_ready();
@@ -818,7 +802,7 @@ impl NetworkService {
                     let _ = self.iface.poll_loopback();
                 } else {
                     let _ = self.iface.poll_egress(&mut self.device, &self.pool);
-                    self.driver.flush_tx(&mut self.device, &self.pool);
+                    self.driver.flush(&mut self.device, &self.pool, false);
                 }
 
                 match self.iface.tcp_connect_status(&snapshot) {
@@ -988,7 +972,7 @@ impl NetworkService {
             let _ = self.iface.poll_loopback();
         } else {
             let only_arp_sent = self.iface.poll_egress(&mut self.device, &self.pool);
-            self.driver.flush_tx(&mut self.device, &self.pool);
+            self.driver.flush(&mut self.device, &self.pool, false);
             if only_arp_sent
                 && snapshot.kind != SocketKind::Tcp
                 && !data.is_empty()
@@ -1015,7 +999,7 @@ impl NetworkService {
         let mut polls = 0usize;
         while self.iface.poll_one(&mut self.device, &self.pool) {
             polls += 1;
-            if polls >= 64 {
+            if polls >= PACKETS_AT_ONCE {
                 break;
             }
         }
@@ -1027,7 +1011,7 @@ impl NetworkService {
             self.pending_arp.active = false;
             let _ = self.iface.send_socket_data(&snap, &pbuf[..plen]);
             let _ = self.iface.poll_egress(&mut self.device, &self.pool);
-            self.driver.flush_tx(&mut self.device, &self.pool);
+            self.driver.flush(&mut self.device, &self.pool, false);
         }
 
         let before = match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
@@ -1090,7 +1074,7 @@ impl NetworkService {
             Ok(snapshot) => {
                 self.iface
                     .shutdown_tcp(&snapshot, how, &mut self.device, &self.pool);
-                self.driver.flush_tx(&mut self.device, &self.pool);
+                self.driver.flush(&mut self.device, &self.pool, false);
                 socket_reply(0, &snapshot)
             }
             Err(err) => NetReply::error(err),
@@ -1160,7 +1144,7 @@ impl NetworkService {
             Ok(snapshot) => {
                 self.iface
                     .close_socket_graceful(&snapshot, &mut self.device, &self.pool);
-                self.driver.flush_tx(&mut self.device, &self.pool);
+                self.driver.flush(&mut self.device, &self.pool, false);
                 socket_reply(0, &snapshot)
             }
             Err(err) => NetReply::error(err),
@@ -1180,34 +1164,52 @@ pub extern "C" fn _start() -> ! {
         service.bootstrap();
     }
 
+
     let (received, sent) = smoltcp_iface::link_memory();
     smoltcp_iface::LINKS.bells.rx_memory.store(received, Ordering::Relaxed);
     smoltcp_iface::LINKS.bells.tx_memory.store(sent, Ordering::Release);
 
     let mut raw = [0u8; RAW_MSG_SIZE];
+    // The driver has said something, and what it needs is not done yet. Its next messages first: all the rest is done
+    // once for all of them.
+    let mut is_behind = false;
     loop {
-        NETWORK_SERVICE.lock().serve_links();
+        if !is_behind {
+            NETWORK_SERVICE.lock().serve_links();
+        }
         // A message does not wait behind links that never stop ringing.
-        let may_sleep = smoltcp_iface::LINKS.bells.sleep();
+        let may_sleep = !is_behind && smoltcp_iface::LINKS.bells.sleep();
         let received = recv_raw(&mut raw, may_sleep);
         smoltcp_iface::LINKS.bells.wake();
-        smoltcp_iface::read_clock();
-        let n = match received {
-            Ok(n) => n,
-            Err(_) => {
-                let mut service = NETWORK_SERVICE.lock();
-                service.tick();
-                service.flush_released();
-                continue;
-            }
-        };
+        // An error of the kernel: nothing has come.
+        let n = received.unwrap_or(0);
         if n == 0 || raw[..n] == *exo_syscall_abi::LINK_BELL {
+            smoltcp_iface::read_clock();
             let mut service = NETWORK_SERVICE.lock();
-            if n == 0 && may_sleep { service.tick() } else { service.tick_if_late() }
+            let is_quiet = n == 0 && may_sleep;
+            if core::mem::take(&mut is_behind) || is_quiet { service.tick() } else { service.tick_if_late() }
+            if is_quiet {
+                service.flush_all();
+            }
             continue;
         }
 
-        if let Some(call) = parse_raw_call(&raw[..n]) {
+        let call = parse_raw_call(&raw[..n]);
+        if let Some(ctrl) = parse_driver_ctrl(&raw[..n]).filter(|_| call.is_none()) {
+            let mut service = NETWORK_SERVICE.lock();
+            service.handle_driver_ctrl(ctrl);
+            is_behind = service.has_room_for_packets();
+            if !is_behind {
+                smoltcp_iface::read_clock();
+                service.tick();
+            }
+            continue;
+        }
+        smoltcp_iface::read_clock();
+        if core::mem::take(&mut is_behind) {
+            NETWORK_SERVICE.lock().tick();
+        }
+        if let Some(call) = call {
             let (reply, data, data_len) = {
                 let mut service = NETWORK_SERVICE.lock();
                 service.dispatch_raw_call(call.payload)
@@ -1220,8 +1222,6 @@ pub extern "C" fn _start() -> ! {
             NETWORK_SERVICE.lock().after_answer(call.payload, reply.status);
         } else if let Some(ctrl) = parse_policy_ctrl(&raw[..n]) {
             NETWORK_SERVICE.lock().handle_policy_ctrl(ctrl);
-        } else if let Some(ctrl) = parse_driver_ctrl(&raw[..n]) {
-            NETWORK_SERVICE.lock().handle_driver_ctrl(ctrl);
         } else {
             NETWORK_SERVICE.lock().tick();
         }

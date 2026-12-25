@@ -13,7 +13,7 @@ mod card;
 mod chip;
 mod ring;
 
-pub use card::{Card, CardError, Pool};
+pub use card::{Card, CardError, Pool, Sending};
 pub use chip::Family;
 pub use ring::{Ring, MAX_SLOTS, RING_BYTES};
 
