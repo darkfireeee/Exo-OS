@@ -220,7 +220,8 @@ def machine(box: Path, disk: Path, console: Path, code: str | None, smp: int, bu
         "-global", "ICH9-LPC.disable_s3=1",
         "-global", "driver=cfi.pflash01,property=secure,value=on",
         "-device", "intel-iommu,intremap=off,caching-mode=on",
-        "-smp", str(smp), "-m", "2G", "-display", "none", "-vga", "std", "-no-reboot",
+        # Most PCs have more than 4 GiB: the firmware then has memory above, and may use it.
+        "-smp", str(smp), "-m", "2G" if bus == "virtio" else "6G", "-display", "none", "-vga", "std", "-no-reboot",
         "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M{'.' + code if code else ''}.fd",
         "-drive", f"if=pflash,format=raw,unit=1,file={box}/vars.fd",
         "-drive", f"if=none,id=disk0,format=raw,file={disk}",

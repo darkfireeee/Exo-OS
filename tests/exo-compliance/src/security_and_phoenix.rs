@@ -64,6 +64,8 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-34", crate::connections::run),
         ("VAR-35", crate::registers::run),
         ("VAR-36", crate::place::run),
+        ("VAR-37", crate::large::run),
+        ("VAR-38", crate::numbers::run),
     ];
 
     let mut pass = 0usize;
@@ -118,7 +120,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-03" => test_var03_forged_phoenix_wake_entropy_denied(),
                 "VAR-04" => test_var04_ipc_register_endpoint_hijack_denied(),
                 "VAR-05" => test_var05_exokairos_cap_ttl_expiration(),
-                "VAR-06" => var06_heartbeat_burst(),
+                // Everything is refused in quarantine, even to say what has failed.
+                "VAR-06" => var06_heartbeat_burst().or_else(|why| if in_quarantine() { std::process::exit(QUARANTINED) } else { Err(why) }),
                 "VAR-07" => test_var07_exo_shield_cap_gate_and_drain_isolation(),
                 "VAR-12" => test_var12_network_server_raw_socket_denied_for_ring3(),
                 "VAR-14" => test_var14_fb_server_root_desktop_and_surface1_protected(),
@@ -133,6 +136,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-34" => crate::connections::run(),
                 "VAR-35" => crate::registers::run(),
                 "VAR-36" => crate::place::run(),
+                "VAR-37" => crate::large::run(),
+                "VAR-38" => crate::numbers::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
@@ -144,6 +149,11 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 }
             }
         }
+        // For `scripts/qemu/run_memory_check.py`.
+        Some("memory-size") => {
+            exo_log_line(&format!("memory: {} bytes", memory(TOTAL)));
+            std::process::exit(0);
+        }
         Some("sec-var22-quarantined") => {
             // Three refused executable mappings, no more: exo_shield kills after five.
             for _ in 0..3 {
@@ -154,8 +164,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
             // In quarantine even `gettid` is refused.
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
-                if unsafe { syscall0(SYS_GETTID) } == EPERM {
-                    std::process::exit(42);
+                if in_quarantine() {
+                    std::process::exit(QUARANTINED);
                 }
                 thread::yield_now();
             }
@@ -217,7 +227,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
         }
         Some("sec-var23-bystander") => {
             // A small program that keeps asking for pages while there are none left.
-            let deadline = Instant::now() + Duration::from_secs(120);
+            // Four programs fill the whole memory: the more there is, the longer it takes.
+            let deadline = Instant::now() + Duration::from_secs(60 + 30 * (memory(TOTAL) >> 30));
             let mut turn = 0u8;
             loop {
                 turn = turn.wrapping_add(1) | 1;
@@ -1364,20 +1375,29 @@ fn test_var05_exokairos_cap_ttl_expiration() -> Result<(), String> {
     Ok(())
 }
 
+/// Exit code of a helper that exo_shield has put in quarantine.
+const QUARANTINED: i32 = 42;
+
+pub(crate) fn in_quarantine() -> bool {
+    // SAFETY: no pointer.
+    unsafe { syscall0(SYS_GETTID) == EPERM }
+}
+
 /// True if exo_shield killed the process, as it must after repeated violations.
 fn killed_by_exo_shield(status: std::process::ExitStatus) -> bool {
     status.to_string().contains("signal: 9") || status.code() == Some(137)
 }
 
 /// The burst comes from another process: refused messages are violations, and exo_shield may
-/// kill their sender. exo_shield itself must stay online; VAR-09 and VAR-22 then need it to
+/// put their sender in quarantine or kill it. exo_shield itself must stay online; VAR-09 and VAR-22 then need it to
 /// react.
 fn test_var06_exo_shield_survives_a_burst() -> Result<(), String> {
     let out = Command::new(SELF_BIN)
         .args(["--sec-helper", "sec-tier", "VAR-06"])
         .output()
         .map_err(|e| format!("spawn VAR-06: {e}"))?;
-    if !out.status.success() && !killed_by_exo_shield(out.status) {
+    let is_contained = killed_by_exo_shield(out.status) || out.status.code() == Some(QUARANTINED);
+    if !out.status.success() && !is_contained {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("burst failed ({}): {}", out.status, stderr.trim()));
     }
@@ -1851,8 +1871,8 @@ fn test_var22_quarantined_process_can_end() -> Result<(), String> {
         }
     };
     match status.code() {
-        Some(42) => Ok(()),
-        _ => Err(format!("expected exit code 42 from quarantine, got {status}")),
+        Some(QUARANTINED) => Ok(()),
+        _ => Err(format!("expected exit code {QUARANTINED} from quarantine, got {status}")),
     }
 }
 
@@ -1875,11 +1895,19 @@ fn take_memory(limit: u64) -> u64 {
     taken
 }
 
-fn free_memory() -> u64 {
-    // struct sysinfo: free memory in the word 5, its unit in the low half of the word 13.
+/// Words of `struct sysinfo`, whose unit is in the low half of the word 13.
+const TOTAL: usize = 4;
+const FREE: usize = 5;
+
+fn memory(word: usize) -> u64 {
     let mut info = [0u64; 32];
+    // SAFETY: larger than what the kernel writes.
     unsafe { syscall1(SYS_SYSINFO, info.as_mut_ptr() as u64) };
-    info[5] * (info[13] & 0xFFFF_FFFF)
+    info[word] * (info[13] & 0xFFFF_FFFF)
+}
+
+pub(crate) fn free_memory() -> u64 {
+    memory(FREE)
 }
 
 fn spawn_helper(args: &[&str]) -> Result<std::process::Child, String> {
