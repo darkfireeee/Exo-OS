@@ -7,6 +7,8 @@
 
 mod files;
 mod memory;
+mod messages;
+mod net;
 
 use crate::arch::x86_64::smp::kernel_lock::share;
 use crate::syscall::numbers::*;
@@ -31,6 +33,14 @@ pub fn try_together(nr: u64, args: [u64; 6]) -> Option<i64> {
         SYS_READ | SYS_PREAD64 if files::is_ordinary(nr, &args) => {
             let _together = share();
             files::read(nr, args)
+        }
+        SYS_EXO_IPC_SEND | SYS_EXO_IPC_CALL | SYS_EXO_IPC_RECV | SYS_EXO_IPC_RECV_NB if messages::is_worth_it(nr, &args) => {
+            let _together = share();
+            messages::call(nr, args)
+        }
+        SYS_SENDTO | SYS_RECVFROM | SYS_NET_READY if files::is_socket_size(nr, &args) => {
+            let _together = share();
+            net::call(nr, args)
         }
         SYS_WRITE if files::is_ordinary(nr, &args) => {
             let _together = share();

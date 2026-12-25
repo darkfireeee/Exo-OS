@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::syscall::table::common::*;
 use super::endpoints::*;
+use crate::arch::x86_64::smp::kernel_lock::be_alone;
 use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::numbers::*;
 use crate::syscall::validation::{copy_from_user, copy_to_user, UserBuf};
@@ -323,7 +324,12 @@ pub(super) fn enforce_direct_ipc_policy(endpoint: u64) -> Result<(), i64> {
     }
 }
 
-pub(super) fn normalize_ipc_recv_args(a1: u64, a2: u64, a3: u64, flags: u64) -> (u64, u64, u64, u64) {
+/// True if [`sys_exo_ipc_recv`] would find a message at this instant.
+pub fn is_message_waiting(endpoint: u64) -> bool {
+    EndpointId::new(endpoint).is_some_and(crate::ipc::channel::raw::is_message_waiting)
+}
+
+pub fn normalize_ipc_recv_args(a1: u64, a2: u64, a3: u64, flags: u64) -> (u64, u64, u64, u64) {
     let shorthand_len = a2 <= 65_536;
     let user_buf = a1 >= 0x1000
         && a1 < crate::syscall::validation::USER_ADDR_MAX
@@ -392,6 +398,8 @@ pub(super) fn recv_ipc_message(endpoint: u64, buf_ptr: u64, buf_len: u64, flags:
                         break Err(IpcError::Timeout);
                     }
                     let nap_ns = deadline.saturating_sub(now).min(IPC_RECV_IDLE_NAP_NS);
+                    // A message that comes meanwhile takes the waiter away.
+                    be_alone();
                     let slept = crate::scheduler::timer::sleep_ns_if(nap_ns, || {
                         crate::ipc::channel::raw::has_registered_waiter(endpoint_id, current_tcb)
                     });
@@ -419,6 +427,8 @@ pub(super) fn recv_ipc_message(endpoint: u64, buf_ptr: u64, buf_len: u64, flags:
             ) {
                 Ok(Some(n)) => break Ok(n),
                 Ok(None) => {
+                    // A message that comes meanwhile takes the waiter away.
+                    be_alone();
                     let slept = crate::scheduler::timer::sleep_ns_if(IPC_RECV_IDLE_NAP_NS, || {
                         crate::ipc::channel::raw::has_registered_waiter(endpoint_id, current_tcb)
                     });
@@ -627,6 +637,7 @@ pub fn sys_exo_ipc_send(
                         return ipc_error_to_errno(IpcError::Timeout);
                     }
                     let nap_ns = deadline.saturating_sub(now).min(IPC_RECV_IDLE_NAP_NS);
+                    be_alone();
                     if !crate::scheduler::timer::sleep_ns(nap_ns) {
                         return ipc_error_to_errno(IpcError::Interrupted);
                     }

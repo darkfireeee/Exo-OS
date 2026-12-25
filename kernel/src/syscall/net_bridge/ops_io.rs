@@ -237,6 +237,7 @@ fn send_stream(sock: &ResolvedNetSocket, buf_ptr: u64, len: usize, flags: u32, t
             Ok(Some(EPIPE)) if done == 0 => {
                 if flags & MSG_NOSIGNAL == 0 {
                     use crate::process::signal::{default::Signal, delivery::send_signal_to_pid};
+                    crate::arch::x86_64::smp::kernel_lock::be_alone();
                     // The error says it as well, to those that do not listen to signals.
                     let _has_signal = send_signal_to_pid(Pid(current_pid()), Signal::SIGPIPE).is_ok();
                 }

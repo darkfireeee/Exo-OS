@@ -438,7 +438,8 @@ fn send_raw_inner(
         return Ok(alloc_message_id());
     }
 
-    // Short spin wait with lock release.
+    // Short spin wait with lock release. It changes task, which is done alone.
+    crate::arch::x86_64::smp::kernel_lock::be_alone();
     let mut spins: u32 = 0;
     loop {
         core::hint::spin_loop();
@@ -539,6 +540,17 @@ pub fn try_send_raw_nowait(ep_id: EndpointId, data: &[u8]) -> Result<MessageId, 
 
     slot.drop_count.fetch_add(1, Ordering::Relaxed);
     Err(IpcError::WouldBlock)
+}
+
+/// True if a message waits in this mailbox at this instant.
+pub fn is_message_waiting(ep_id: EndpointId) -> bool {
+    let id = ep_id.get();
+    find_slot(id).is_some_and(|idx| {
+        let slot = &RAW_TABLE[idx];
+        let _irq = crate::scheduler::core::preempt::IrqGuard::new();
+        let ring = slot.ring.lock();
+        slot.endpoint_id.load(Ordering::Acquire) == id && !ring.is_empty()
+    })
 }
 
 /// Attempts to receive a message; if ring is empty and TCB is provided,

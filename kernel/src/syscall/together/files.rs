@@ -16,7 +16,8 @@ use crate::fs::exofs::syscall::{blob_load, object_store};
 use crate::syscall::fs_bridge as fs;
 use crate::syscall::fs_bridge::{FsBridgeError, KernelFdKind};
 use crate::syscall::net_bridge::socket_handle_from_raw;
-use crate::syscall::numbers::{SYS_PREAD64, SYS_READ};
+use crate::syscall::numbers::{SYS_NET_READY, SYS_PREAD64, SYS_READ};
+use super::net;
 use spin::Mutex;
 
 /// Larger ones are made alone: the others would wait for them anyway, to get the memory.
@@ -28,6 +29,11 @@ static PLACES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 /// `read`, `write` or `pread64`, for a size that is worth it.
 pub fn is_ordinary(nr: u64, &[fd, buffer, count, offset, ..]: &[u64; 6]) -> bool {
     buffer != 0 && (1..=MOST as u64).contains(&count) && (nr != SYS_PREAD64 || offset <= i64::MAX as u64) && socket_handle_from_raw(fd).is_none()
+}
+
+/// `sendto` or `recvfrom` of a size that is worth it, on a network socket.
+pub fn is_socket_size(nr: u64, args: &[u64; 6]) -> bool {
+    nr == SYS_NET_READY || is_ordinary(nr, args)
 }
 
 /// A descriptor of the current program.
@@ -82,6 +88,7 @@ pub fn read(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {
         KernelFdKind::UnixSocket(_) if nr == SYS_READ && !fs::socket_is_dgram(blob) => {
             answer(fs::socket_read_to_user(blob, buffer, count, true, is_nonblocking))
         }
+        KernelFdKind::NetSocket(_) if nr == SYS_READ => net::read(blob, buffer, count, is_nonblocking),
         _ => None,
     }
 }
@@ -138,6 +145,7 @@ pub fn write([fd, buffer, count, ..]: [u64; 6]) -> Option<i64> {
             let bytes = fs::read_user_bytes(buffer, count).ok()?;
             answer(fs::write_unix_socket_bytes(blob, &bytes, 0, is_nonblocking, pid))
         }
+        KernelFdKind::NetSocket(_) => net::write(blob, buffer, count, is_nonblocking),
         _ => None,
     }
 }

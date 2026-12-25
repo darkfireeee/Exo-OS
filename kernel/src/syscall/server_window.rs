@@ -34,6 +34,7 @@ impl WindowLock {
                 crate::scheduler::sync::held::lock_acquired();
                 return Ok(WindowGuard(self));
             }
+            crate::arch::x86_64::smp::kernel_lock::be_alone();
             let observed = self.generation.load(Ordering::Acquire);
             let tcb = crate::scheduler::core::switch::current_thread_raw() as u64;
             if tcb == 0 {

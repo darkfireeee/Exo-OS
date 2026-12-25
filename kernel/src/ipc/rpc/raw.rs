@@ -195,6 +195,8 @@ fn monotonic_ns() -> u64 {
 #[cfg(not(test))]
 #[inline]
 fn yield_to_peer() {
+    crate::arch::x86_64::smp::kernel_lock::be_alone();
+    // SAFETY: no lock is held here.
     unsafe {
         let _ = crate::scheduler::core::switch::cooperative_reschedule();
     }
@@ -269,7 +271,10 @@ fn recv_reply(
                 #[cfg(not(test))]
                 unsafe {
                     let nap_ns = deadline_ns.saturating_sub(now).min(20_000_000);
-                    if !crate::scheduler::timer::sleep_ns(nap_ns) {
+                    crate::arch::x86_64::smp::kernel_lock::be_alone();
+                    // The answer may have come since.
+                    let is_still_awaited = || channel_raw::has_registered_waiter(reply_ep, current_tcb);
+                    if !crate::scheduler::timer::sleep_ns_if(nap_ns, is_still_awaited) {
                         let _ = crate::scheduler::core::switch::cooperative_reschedule();
                     }
                     channel_raw::clear_waiter(reply_ep, current_tcb);
