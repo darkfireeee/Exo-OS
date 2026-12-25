@@ -161,37 +161,3 @@ pub fn reset_tick_counters(cpu_id: usize) {
     ELAPSED_NS[idx].store(0, Ordering::Relaxed);
     LAST_TCB_PTR[idx].store(0, Ordering::Relaxed);
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// C ABI EXPORT — bridge for arch/x86_64/exceptions.rs (reschedule IPI handler)
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// Response to IPI 0xF1 (reschedule_ipi) sent by another CPU via
-// `arch_send_reschedule_ipi()` in arch/x86_64/sched_iface.rs.
-//
-// Action: set NEED_RESCHED on current TCB + EOI is handled by arch.
-// Effective reschedule will take place upon return from interrupt handler,
-// during NEED_RESCHED flags check in kernel mode (or IRET to
-// user space if kernel preemption is supported).
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// C ABI bridge for `do_ipi_reschedule` (arch/x86_64/exceptions.rs).
-///
-/// `tcb_ptr`: pointer to current `ThreadControlBlock` (read from GS:[0x20]).
-///   - If null: IPI received before scheduler init — silently ignored.
-///   - Else: sets `NEED_RESCHED` flag on this thread to
-///     trigger a reschedule upon return from interrupt.
-///
-/// # Safety
-/// Called from interrupt handler, preemption implicitly disabled.
-/// `tcb_ptr`, if non-null, MUST point to a valid TCB.
-#[no_mangle]
-pub unsafe extern "C" fn sched_ipi_reschedule(tcb_ptr: *mut u8) {
-    let tcb = match NonNull::new(tcb_ptr as *mut ThreadControlBlock) {
-        Some(p) => &mut *p.as_ptr(),
-        None => return, // boot or idle without TCB — ignore
-    };
-    tcb.sched_state
-        .fetch_or(SCHED_NEED_RESCHED_BIT, Ordering::Release);
-    TICK_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
-}

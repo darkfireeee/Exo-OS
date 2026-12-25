@@ -109,13 +109,7 @@ pub unsafe extern "C" fn do_irq_spurious(_frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_ipi_wakeup(_frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
     crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_IPI_WAKEUP);
-    // Reuse sched_ipi_reschedule: sets NEED_RESCHED on current
-    // thread (RULE IPI-01) — actual reschedule occurs at IRET.
-    let tcb_ptr = current_tcb_raw_checked();
-    // SAFETY: sched_ipi_reschedule is thread-safe for current CPU.
-    unsafe {
-        sched_ipi_reschedule(tcb_ptr as *mut u8);
-    }
+    // Nothing else to do: see `do_ipi_reschedule`.
     // Local APIC EOI — acknowledge IPI before interrupt return.
     // SAFETY: LAPIC initialized prior to any SMP IPI.
     crate::arch::x86_64::apic::eoi();
@@ -131,16 +125,9 @@ pub unsafe extern "C" fn do_ipi_reschedule(frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
     crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_IPI_RESCHEDULE);
 
-    let tcb_ptr = current_tcb_raw_checked();
-
-    // Set NEED_RESCHED on current thread (RULE IPI-01 DOC3).
-    // The actual reschedule will take place at interrupt return when kernel
-    // code checks the flag (or at IRET to Ring 3).
-    // If scheduler is not yet initialized (tcb_ptr == 0), ignored.
-    // SAFETY: sched_ipi_reschedule() is thread-safe for current CPU.
-    unsafe {
-        sched_ipi_reschedule(tcb_ptr as *mut u8);
-    }
+    // The sender has set NEED_RESCHED on the thread that ran here: the way back to user mode, or the end of `hlt`, sees
+    // it. If another thread runs since, the switch is done: to ask this one as well would take from it the processor
+    // that it has just been given.
 
     // Local APIC EOI — acknowledge IPI before interrupt return.
     // SAFETY: LAPIC initialized prior to any SMP IPI.

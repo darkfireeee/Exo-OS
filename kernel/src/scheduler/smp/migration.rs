@@ -99,14 +99,6 @@ static MIGRATION_QUEUES: [MigrationQueue; MAX_CPUS] =
     [const { MigrationQueue::new() }; MAX_CPUS];
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FFI to arch (IPI sending)
-// ─────────────────────────────────────────────────────────────────────────────
-
-extern "C" {
-    fn arch_send_reschedule_ipi(target_cpu: u32);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Metrics
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -149,7 +141,7 @@ pub unsafe fn request_migration(tcb: NonNull<ThreadControlBlock>, target: CpuId)
         return;
     }
     MIGRATIONS_SENT.fetch_add(1, Ordering::Relaxed);
-    arch_send_reschedule_ipi(target.0);
+    crate::scheduler::core::switch::notify_cpu_reschedule(target_idx);
 }
 
 /// Pops one pending migrated TCB targeting `cpu`, updating its `cpu_id`.

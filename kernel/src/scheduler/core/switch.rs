@@ -295,6 +295,8 @@ pub fn check_signal_pending(tcb: &ThreadControlBlock) -> bool {
 /// This function MUST NEVER call `process::signal::*`.
 /// It only reads `signal_pending` via `check_signal_pending()`.
 pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadControlBlock) {
+    // It gives its place now: asked for before it fell asleep, it would give it once more as soon as it is back.
+    let _ = prev.take_need_resched();
     let features = cpu_features_or_none();
     let has_pks = features.is_some_and(|cpu| cpu.has_pks());
     let has_cet_ss = features.is_some_and(|cpu| cpu.has_cet_ss());

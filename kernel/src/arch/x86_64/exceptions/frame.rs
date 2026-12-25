@@ -11,15 +11,11 @@ use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, r
 // time.
 //
 // sched_fpu_handle_nm   — scheduler/fpu/lazy.rs     — #NM handler (lazy FPU)
-// sched_ipi_reschedule  — scheduler/timer/tick.rs   — reschedule IPI
 extern "C" {
     /// Handles the #NM (Device Not Available) exception for current TCB.
     /// Clears CR0.TS and restores FPU context via xrstor.
     /// `tcb_ptr` = GS:[0x20] (current_tcb). If null → simple clts.
     pub fn sched_fpu_handle_nm(tcb_ptr: *mut u8);
-    /// Sets NEED_RESCHED on current thread following a reschedule IPI.
-    /// `tcb_ptr` = GS:[0x20] (current_tcb). If null → ignored.
-    pub fn sched_ipi_reschedule(tcb_ptr: *mut u8);
     /// Scheduler timer tick: advances quanta, decides preemption.
     /// `cpu_id` = GS:[0x10], `current` = GS:[0x20].
     pub fn scheduler_tick(cpu_id: u32, current: *mut u8);
