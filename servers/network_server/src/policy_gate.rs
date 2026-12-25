@@ -10,7 +10,7 @@
 
 use exo_netpolicy::admissions::{Admission, AdmissionTable, InsertError};
 use exo_syscall_abi::{
-    AdmitEntry, PolicyAck, PolicyCtrlHeader, ADMIT_PROTO_ICMP, ADMIT_PROTO_TCP, ADMIT_PROTO_UDP,
+    AdmitEntry, Ip, PolicyAck, PolicyCtrlHeader, ADMIT_PROTO_ICMP, ADMIT_PROTO_TCP, ADMIT_PROTO_UDP,
     POLICY_CTRL_MAX_ENTRIES, POLICY_MODE_ENFORCE, POLICY_MODE_FROZEN, POLICY_MODE_OBSERVE,
     POLICY_OP_ADMIT, POLICY_OP_RESET, POLICY_OP_REVOKE_PACTS, POLICY_OP_SET_MODE,
 };
@@ -65,7 +65,7 @@ impl PolicyGate {
     pub fn decide(
         &self,
         subjects: &[u64],
-        ip: u32,
+        ip: Ip,
         port: u16,
         proto: u8,
         kind: u8,
@@ -97,7 +97,7 @@ impl PolicyGate {
             seq: hdr.seq,
             status: 0,
             applied: 0,
-            _pad: 0,
+            reaches: 0,
         };
         if hdr.count as usize > POLICY_CTRL_MAX_ENTRIES || hdr.count as usize > entries.len() {
             ack.status = EINVAL;
@@ -173,13 +173,14 @@ mod tests {
     fn entry(subject: u64, ip: u32, port: u16, kind: u8, lifetime_secs: u32) -> AdmitEntry {
         AdmitEntry {
             subject,
-            ip,
+            ip: if ip == 0 { Ip::ANY } else { Ip::v4(ip) },
             port,
             proto: ADMIT_PROTO_TCP,
             kind,
             pact: 3,
             _pad: 0,
             lifetime_secs,
+            _pad2: 0,
         }
     }
 
@@ -187,7 +188,7 @@ mod tests {
     fn frozen_until_the_arbiter_sets_a_mode() {
         let g = PolicyGate::new();
         assert_eq!(
-            g.decide(&[5], 1, 2, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 0),
+            g.decide(&[5], Ip::v4(1), 2, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 0),
             Verdict::Deny
         );
     }
@@ -211,25 +212,25 @@ mod tests {
             1
         );
         assert_eq!(
-            g.decide(&[0, s], 10, 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 2_000),
+            g.decide(&[0, s], Ip::v4(10), 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 2_000),
             Verdict::Admitted(3)
         );
         assert_eq!(
-            g.decide(&[s], 11, 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 2_000),
+            g.decide(&[s], Ip::v4(11), 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 2_000),
             Verdict::Deny
         );
         assert_eq!(
-            g.decide(&[s], 0, 8443, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 2_000),
+            g.decide(&[s], Ip::ANY, 8443, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 2_000),
             Verdict::Admitted(3)
         );
         // Expired after 300 s.
         assert_eq!(
-            g.decide(&[s], 10, 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 301_001),
+            g.decide(&[s], Ip::v4(10), 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 301_001),
             Verdict::Deny
         );
         g.apply(&hdr(POLICY_OP_SET_MODE, 0, POLICY_MODE_OBSERVE), &[], 0);
         assert_eq!(
-            g.decide(&[s], 11, 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 2_000),
+            g.decide(&[s], Ip::v4(11), 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 2_000),
             Verdict::WouldDeny
         );
         assert_eq!(

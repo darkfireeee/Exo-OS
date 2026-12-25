@@ -4,7 +4,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustls::client::UnbufferedClientConnection;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::client::{UnbufferedClientConnection, WebPkiServerVerifier};
 use rustls::pki_types::ServerName;
 use rustls::unbuffered::{
     AppDataRecord, ConnectionState, EncodeError, EncryptError, UnbufferedStatus,
@@ -57,6 +58,24 @@ pub fn client_config(roots: RootCertStore) -> Result<ClientConfig, rustls::Error
     )
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
+    .with_no_client_auth())
+}
+
+/// Checks the certificates of servers against `roots`.
+pub fn server_verifier(roots: RootCertStore) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(exo_tls_provider::provider())).build();
+    verifier.map(|v| v as Arc<dyn ServerCertVerifier>).map_err(|e| rustls::Error::General(alloc::format!("{e}")))
+}
+
+/// Like [`client_config`], with another way to check certificates.
+pub fn client_config_with(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig, rustls::Error> {
+    Ok(ClientConfig::builder_with_details(
+        Arc::new(exo_tls_provider::provider()),
+        Arc::new(exo_tls_provider::ExoTimeProvider),
+    )
+    .with_safe_default_protocol_versions()?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
     .with_no_client_auth())
 }
 

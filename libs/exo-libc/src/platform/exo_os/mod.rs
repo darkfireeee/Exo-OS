@@ -8,6 +8,7 @@
 
 use crate::fflush_all;
 use crate::platform::{Pal, PalSignal, PalSocket, PalThread};
+use core::net::SocketAddr;
 use exo_phoenix_ssr::{PhoenixError, PhoenixRecovery, PhoenixSafe};
 use exo_rt::SigActionSlot;
 use exo_syscall::exofs::{
@@ -15,9 +16,8 @@ use exo_syscall::exofs::{
     EXOFS_OPEN_EXCL, EXOFS_OPEN_RDONLY, EXOFS_OPEN_RDWR, EXOFS_OPEN_TRUNC, EXOFS_OPEN_WRONLY,
     EXOFS_SEEK_CUR, EXOFS_SEEK_END, EXOFS_SEEK_SET,
 };
-use exo_syscall::net::{self, SockAddrIn};
 use exo_syscall::process::{self, Timespec};
-use exo_syscall::{EpollEvent, SysError, SysResult};
+use exo_syscall::{net, EpollEvent, SysError, SysResult};
 
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
@@ -250,12 +250,12 @@ impl PalSocket for ExoOs {
     }
 
     #[inline]
-    fn connect(fd: i32, addr: &SockAddrIn) -> SysResult<()> {
+    fn connect(fd: i32, addr: &SocketAddr) -> SysResult<()> {
         net::connect(fd, addr)
     }
 
     #[inline]
-    fn bind(fd: i32, addr: &SockAddrIn) -> SysResult<()> {
+    fn bind(fd: i32, addr: &SocketAddr) -> SysResult<()> {
         net::bind(fd, addr)
     }
 
@@ -265,12 +265,12 @@ impl PalSocket for ExoOs {
     }
 
     #[inline]
-    fn accept(fd: i32, addr_out: Option<&mut SockAddrIn>) -> SysResult<i32> {
-        net::accept(fd, addr_out)
+    fn accept(fd: i32) -> SysResult<(i32, SocketAddr)> {
+        net::accept(fd)
     }
 
     #[inline]
-    fn sendto(fd: i32, buf: &[u8], flags: u32, dest: Option<&SockAddrIn>) -> SysResult<usize> {
+    fn sendto(fd: i32, buf: &[u8], flags: u32, dest: Option<&SocketAddr>) -> SysResult<usize> {
         net::sendto(fd, buf, flags, dest)
     }
 
@@ -279,7 +279,7 @@ impl PalSocket for ExoOs {
         fd: i32,
         buf: &mut [u8],
         flags: u32,
-        src_out: Option<&mut SockAddrIn>,
+        src_out: Option<&mut SocketAddr>,
     ) -> SysResult<usize> {
         net::recvfrom(fd, buf, flags, src_out)
     }

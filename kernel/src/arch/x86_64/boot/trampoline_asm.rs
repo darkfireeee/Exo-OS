@@ -22,7 +22,7 @@
 //! 0x0080 : 64-bit code
 //! ```
 
-use super::super::smp::init::TRAMPOLINE_PHYS;
+use super::super::smp::init::{trampoline_page, TRAMPOLINE_PHYS};
 
 // ── Trampoline Binary Image ───────────────────────────────────────────────
 
@@ -130,9 +130,10 @@ pub fn install_trampoline() {
     let end: *const u8 = unsafe { &trampoline_end };
     let size = unsafe { end.offset_from(src) as usize };
 
-    let dst = TRAMPOLINE_PHYS as *mut u8;
+    let page = trampoline_page();
+    let dst = page as *mut u8;
 
-    // SAFETY: 0x6000 is in free low memory, identity-mapped
+    // SAFETY: 0x6000 is in free low memory, mapped by the physmap
     unsafe {
         core::ptr::write_bytes(dst, 0, 0x200);
         core::ptr::copy_nonoverlapping(src, dst, size);
@@ -146,18 +147,18 @@ pub fn install_trampoline() {
     }
     // SAFETY: write PML4 and temporary GDT/GDTR into 0x6020..0x6066
     unsafe {
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + 0x20) as *mut u64, pml4_phys & 0xFFFF_FFFF_F000);
+        core::ptr::write_volatile((page + 0x20) as *mut u64, pml4_phys & 0xFFFF_FFFF_F000);
         // Temporary GDT at 0x6040:
         //   0x00: null
         //   0x08: 32-bit code (0x00CF_9A00_0000_FFFF)
         //   0x10: 32/64-bit data (0x00CF_9200_0000_FFFF)
         //   0x18: 64-bit code (0x00AF_9A00_0000_FFFF)
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + 0x40) as *mut u64, 0);
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + 0x48) as *mut u64, 0x00CF_9A00_0000_FFFF);
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + 0x50) as *mut u64, 0x00CF_9200_0000_FFFF);
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + 0x58) as *mut u64, 0x00AF_9A00_0000_FFFF);
+        core::ptr::write_volatile((page + 0x40) as *mut u64, 0);
+        core::ptr::write_volatile((page + 0x48) as *mut u64, 0x00CF_9A00_0000_FFFF);
+        core::ptr::write_volatile((page + 0x50) as *mut u64, 0x00CF_9200_0000_FFFF);
+        core::ptr::write_volatile((page + 0x58) as *mut u64, 0x00AF_9A00_0000_FFFF);
         // Temporary GDTR at 0x6060 (limit = 31, base = 0x6040 — 2-byte aligned u32 at +0x62)
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + 0x60) as *mut u16, 31);
-        core::ptr::write_unaligned((TRAMPOLINE_PHYS + 0x62) as *mut u32, (TRAMPOLINE_PHYS + 0x40) as u32);
+        core::ptr::write_volatile((page + 0x60) as *mut u16, 31);
+        core::ptr::write_unaligned((page + 0x62) as *mut u32, (TRAMPOLINE_PHYS + 0x40) as u32);
     }
 }

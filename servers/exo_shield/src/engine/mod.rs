@@ -6,7 +6,7 @@ pub mod scanner;
 
 pub use core::{
     active_threat_count, assess_pid, compute_threat_score, contain_threat, containment_for_level,
-    core_init, core_is_init, count_threats_at_level, get_core_stats, get_risk_profile, get_threat,
+    core_init, core_is_init, count_threats_at_level, forget_process, get_core_stats, get_risk_profile, get_threat,
     get_threats_by_pid, mark_process_contained, record_threat, release_process, resolve_threat,
     score_to_level, stat_assessments_inc, stat_containments_inc, stat_critical_inc,
     stat_resolved_inc, stat_threats_inc, update_risk_profile, ContainmentAction, CoreStats,

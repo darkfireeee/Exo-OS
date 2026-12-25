@@ -220,6 +220,9 @@ impl VirtioGpuDevice {
         unsafe {
             // VirtIO 1.2 Device Initialization Sequence
             write8(pci.common_cfg, COMMON_DEVICE_STATUS, 0);
+            if pci::start_dma().is_err() {
+                return false;
+            }
             write8(
                 pci.common_cfg,
                 COMMON_DEVICE_STATUS,
@@ -286,7 +289,7 @@ impl VirtioGpuDevice {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
                 DMA_ARENA_BYTES as u64,
-                2, // DMA_BIDIRECTIONAL
+                syscall::DMA_BOTH_WAYS,
                 &mut virt_out as *mut u64 as u64,
                 0,
                 0,

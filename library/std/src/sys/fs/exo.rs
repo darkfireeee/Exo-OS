@@ -17,6 +17,8 @@ use crate::vec::Vec;
 pub struct FileAttr {
     pub(crate) stat: ExoFsFileStat,
     pub(crate) atime_ns: u64,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
 }
 
 impl FileAttr {
@@ -207,9 +209,9 @@ impl File {
     }
 
     pub fn file_attr(&self) -> io::Result<FileAttr> {
-        let (stat, atime_ns) =
+        let (stat, extra) =
             syscall::exofs_fstat_with_atime(self.as_raw_fd()).map_err(map_exo_err)?;
-        Ok(FileAttr { stat, atime_ns })
+        Ok(FileAttr { stat, atime_ns: extra.atime_ns, uid: extra.uid, gid: extra.gid })
     }
 
     pub fn fsync(&self) -> io::Result<()> {
@@ -414,14 +416,14 @@ pub fn link(src: &Path, dst: &Path) -> io::Result<()> {
 
 pub fn stat(p: &Path) -> io::Result<FileAttr> {
     let cpath = cstr_bytes(p.as_os_str().as_bytes())?;
-    let (stat, atime_ns) = syscall::exofs_stat_with_atime(&cpath, true).map_err(map_exo_err)?;
-    Ok(FileAttr { stat, atime_ns })
+    let (stat, extra) = syscall::exofs_stat_with_atime(&cpath, true).map_err(map_exo_err)?;
+    Ok(FileAttr { stat, atime_ns: extra.atime_ns, uid: extra.uid, gid: extra.gid })
 }
 
 pub fn lstat(p: &Path) -> io::Result<FileAttr> {
     let cpath = cstr_bytes(p.as_os_str().as_bytes())?;
-    let (stat, atime_ns) = syscall::exofs_stat_with_atime(&cpath, false).map_err(map_exo_err)?;
-    Ok(FileAttr { stat, atime_ns })
+    let (stat, extra) = syscall::exofs_stat_with_atime(&cpath, false).map_err(map_exo_err)?;
+    Ok(FileAttr { stat, atime_ns: extra.atime_ns, uid: extra.uid, gid: extra.gid })
 }
 
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {

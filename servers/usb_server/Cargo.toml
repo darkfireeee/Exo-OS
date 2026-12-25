@@ -5,6 +5,10 @@ edition = "2021"
 license.workspace = true
 publish = false
 
+[lib]
+name = "exo_usb_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "exo-usb-server"
 path = "src/main.rs"
@@ -12,9 +16,10 @@ test = false
 bench = false
 
 [dependencies]
-spin = { workspace = true }
 exo-syscall-abi = { path = "../syscall_abi" }
 exo-os-drivers = { path = "../../drivers" }
+exo-alloc = { path = "../../libs/exo-alloc" }
+exo-fat = { path = "../../libs/exo-fat" }
 exo-usb-hid = { path = "../../drivers/input/usb_hid" }
 
 [features]

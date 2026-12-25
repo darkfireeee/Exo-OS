@@ -45,9 +45,6 @@ pub const PAGE_SIZE: usize = 4096;
 /// First canonical address of the kernel high-half.
 pub use crate::arch::constants::KERNEL_BASE;
 
-/// Link address of the kernel image.
-pub const KERNEL_IMAGE_BASE: u64 = 0xFFFF_FFFF_8000_0000;
-
 /// Upper limit of addressable physical memory (48 bits PA)
 pub const MAX_PHYS_ADDR: u64 = (1u64 << 48) - 1;
 
@@ -102,24 +99,20 @@ pub fn halt_cpu() -> ! {
 /// active and attempts explicit scheduling before each `hlt`.
 pub fn run_scheduler_idle() -> ! {
     loop {
-        // SAFETY: at this stage the IDT/LAPIC are initialized. Keeping IF=1 allows
-        // the timer, PS/2 keyboard, and scheduler IPIs to wake the BSP.
+        // With interrupts off, nothing can be made ready between the search and `hlt`: `sti` only
+        // takes effect once `hlt` has started, so the interrupt that tells about it ends `hlt`.
+        disable_interrupts();
+        smp::kernel_lock::kernel_lock_enter();
+        // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
         unsafe {
-            enable_interrupts();
+            while crate::scheduler::core::switch::schedule_idle_cpu_once(
+                crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id()),
+            ) {
+                interrupt_window();
+            }
         }
-
-        let cpu_id = smp::percpu::current_cpu_id();
-        let switched = unsafe {
-            crate::scheduler::core::switch::schedule_idle_cpu_once(
-                crate::scheduler::core::task::CpuId(cpu_id),
-            )
-        };
-        if switched {
-            continue;
-        }
-
-        // SAFETY: interruptible idle wait. `sti` covers the case where a caller
-        // cleared IF right before entering here; HLT wakes up on the next IRQ.
+        smp::kernel_lock::kernel_lock_leave();
+        // SAFETY: idle task: nothing is held, and any interrupt may come.
         unsafe {
             core::arch::asm!("sti", "hlt", options(nomem, nostack));
         }
@@ -193,6 +186,7 @@ pub fn read_cr3() -> u64 {
 /// and that the return address remains mapped in the new table.
 #[inline(always)]
 pub unsafe fn write_cr3(cr3_val: u64) {
+    crate::memory::virt::address_space::note_root(smp::percpu::try_current_cpu_id().unwrap_or(0) as usize, cr3_val);
     // SAFETY: verification delegated to caller
     unsafe {
         core::arch::asm!("mov cr3, {val}", val = in(reg) cr3_val, options(nostack, nomem));

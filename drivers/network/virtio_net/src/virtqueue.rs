@@ -87,7 +87,7 @@ impl Virtqueue {
             syscall::syscall5(
                 syscall::SYS_DMA_ALLOC,
                 bytes as u64,
-                2,
+                syscall::DMA_BOTH_WAYS,
                 &mut virt as *mut u64 as u64,
                 0,
                 0,

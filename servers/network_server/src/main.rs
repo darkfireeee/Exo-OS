@@ -10,7 +10,7 @@ use core::panic::PanicInfo;
 use spin::Mutex;
 
 pub(crate) use exo_network_server::{
-    buf_pool, dhcp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
+    buf_pool, dhcp, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
 };
 
 mod driver_link;
@@ -18,7 +18,7 @@ mod smoltcp_iface;
 mod transient_drain;
 mod virtio_device;
 
-use buf_pool::{NetBufPool, VIRTIO_NET_HDR_SIZE_MODERN};
+use buf_pool::{NetBufPool, PACKET_OFFSET};
 use dhcp::DhcpAction;
 use driver_link::DriverLink;
 use transient_drain::IsolationState;
@@ -34,7 +34,8 @@ use protocol::{
 };
 use policy_gate::{PolicyGate, Verdict};
 use routing::RouteTable;
-use smoltcp_iface::{is_loopback_ipv4, SmoltcpIface, TcpConnectStatus};
+use exo_syscall_abi::Ip;
+use smoltcp_iface::{SmoltcpIface, TcpConnectStatus};
 use socket_table::{SocketKind, SocketSnapshot, SocketState, SocketTable, MAX_SOCKETS};
 use stats::NetStats;
 use tcp_store::TcpStateStore;
@@ -110,7 +111,10 @@ struct NetworkService {
     policy_log_budget: u32,
     policy_log_refill_ms: u64,
     /// Last refusal logged (pid, ip, port, ms): a retried connect is logged once.
-    policy_log_last: (u32, u32, u16, u64),
+    policy_log_last: (u32, Ip, u16, u64),
+    /// Given by the server of the network, not guessed.
+    has_lease: bool,
+    dns_v4: u32,
 }
 
 impl NetworkService {
@@ -135,7 +139,9 @@ impl NetworkService {
             policy: PolicyGate::new(),
             policy_log_budget: POLICY_LOG_BURST,
             policy_log_refill_ms: 0,
-            policy_log_last: (0, 0, 0, 0),
+            policy_log_last: (0, Ip::ANY, 0, 0),
+            has_lease: false,
+            dns_v4: 0,
         }
     }
 
@@ -153,7 +159,7 @@ impl NetworkService {
             }
         }
 
-        self.pool = match NetBufPool::init(VIRTIO_NET_HDR_SIZE_MODERN) {
+        self.pool = match NetBufPool::init(PACKET_OFFSET) {
             Ok(pool) => {
                 debug_write(b"network_server: pool ready\n");
                 pool
@@ -188,6 +194,8 @@ impl NetworkService {
         self.ticks = self.ticks.saturating_add(1);
         // Always pump loopback interface first (even without hardware NIC).
         let _ = self.iface.poll_loopback();
+        self.iface.end_closed();
+        self.iface.refresh_listeners();
         self.advance_connecting_sockets();
 
         self.driver.follow_driver(&mut self.device, &self.pool);
@@ -213,6 +221,7 @@ impl NetworkService {
             let _ = self.iface.send_socket_data(&snap, &buf[..len]);
         }
         self.poll_dhcp();
+        self.poll_ipv6();
         let _ = self.iface.poll_egress(&mut self.device, &self.pool);
         self.driver.flush_tx(&mut self.device, &self.pool);
         self.driver.flush_released(&mut self.device);
@@ -259,8 +268,10 @@ impl NetworkService {
                 let on_link = lease.ip & routing::mask(lease.prefix_len);
                 let _ = self.routes.add(on_link, lease.prefix_len, 0, 1);
                 let _ = self.routes.add(0, 0, gw, 10);
+                self.has_lease = true;
                 if lease.dns != 0 {
-                    write_resolv_conf(lease.dns);
+                    self.dns_v4 = lease.dns;
+                    self.write_name_servers();
                 }
             }
         }
@@ -279,6 +290,28 @@ impl NetworkService {
                 self.dhcp_last_tx_tick = self.ticks;
             }
         }
+    }
+
+    /// Addresses and routes of IPv6, that the routers of the link announce.
+    fn poll_ipv6(&mut self) {
+        const DHCP_HAS_FAILED_TICKS: u64 = 10_000 / 20;
+        if self.iface.poll_ipv6() {
+            self.write_name_servers();
+            let addresses = self.iface.ipv6().into_iter().flat_map(|ipv6| ipv6.addresses(monotonic_ms()));
+            for (ip, _) in addresses.filter(|(ip, _)| !ip.is_link_local()) {
+                log_line(format_args!("network_server: IPv6 address {ip}\n"));
+            }
+        }
+        if !self.has_lease && self.ticks > DHCP_HAS_FAILED_TICKS && self.iface.drop_ipv4_guess() {
+            self.routes.clear();
+            let _ = self.routes.add(0x7f00_0000, 8, 0, 0);
+            debug_write(b"network_server: no IPv4 on this network\n");
+        }
+    }
+
+    fn write_name_servers(&self) {
+        let v4 = (self.dns_v4 != 0).then(|| Ip::v4(self.dns_v4));
+        write_resolv_conf(v4.into_iter().chain(self.iface.ipv6().into_iter().flat_map(ndp::Autoconf::name_servers)));
     }
 
     fn flush_released(&mut self) {
@@ -461,8 +494,8 @@ impl NetworkService {
 
     /// Network policy gate (phase 4): loopback and kernel-internal callers pass;
     /// everyone else needs an admission for their executable or service class.
-    fn policy_check(&mut self, msg: &NetMsg, ip: u32, port: u16, proto: u8, kind: u8) -> Result<(), i64> {
-        if msg.sender_pid == 0 || is_loopback_ipv4(ip) && kind != exo_syscall_abi::ADMIT_KIND_LISTEN {
+    fn policy_check(&mut self, msg: &NetMsg, ip: Ip, port: u16, proto: u8, kind: u8) -> Result<(), i64> {
+        if msg.sender_pid == 0 || ip.is_loopback() && kind != exo_syscall_abi::ADMIT_KIND_LISTEN {
             return Ok(());
         }
         let now = monotonic_ms();
@@ -483,17 +516,17 @@ impl NetworkService {
         match verdict {
             Verdict::Admitted(_) => Ok(()),
             Verdict::WouldDeny => {
-                self.report_policy(b"netpolicy: observe, would refuse pid=", msg, ip, port, now);
+                self.report_policy("netpolicy: observe, would refuse", msg, ip, port, now);
                 Ok(())
             }
             Verdict::Deny => {
-                self.report_policy(b"netpolicy: refused pid=", msg, ip, port, now);
+                self.report_policy("netpolicy: refused", msg, ip, port, now);
                 Err(exo_syscall_abi::EACCES)
             }
         }
     }
 
-    fn report_policy(&mut self, prefix: &[u8], msg: &NetMsg, ip: u32, port: u16, now: u64) {
+    fn report_policy(&mut self, prefix: &str, msg: &NetMsg, ip: Ip, port: u16, now: u64) {
         let (lpid, lip, lport, lms) = self.policy_log_last;
         if lpid == msg.sender_pid && lip == ip && lport == port && now.saturating_sub(lms) < 10_000 {
             return;
@@ -507,32 +540,9 @@ impl NetworkService {
             return;
         }
         self.policy_log_budget -= 1;
-        let mut line = [0u8; 128];
-        let mut n = 0usize;
-        let put = |bytes: &[u8], line: &mut [u8; 128], n: &mut usize| {
-            for &b in bytes {
-                if *n < line.len() {
-                    line[*n] = b;
-                    *n += 1;
-                }
-            }
-        };
-        put(prefix, &mut line, &mut n);
-        put_dec(&mut line, &mut n, msg.sender_pid as u64);
-        put(b" mode=", &mut line, &mut n);
-        put_dec(&mut line, &mut n, self.policy.mode() as u64);
-        put(b" dst=", &mut line, &mut n);
-        let o = ip.to_be_bytes();
-        for (i, b) in o.iter().enumerate() {
-            put_dec(&mut line, &mut n, *b as u64);
-            if i < 3 {
-                put(b".", &mut line, &mut n);
-            }
-        }
-        put(b":", &mut line, &mut n);
-        put_dec(&mut line, &mut n, port as u64);
-        put(b"\n", &mut line, &mut n);
-        debug_write(&line[..n]);
+        let (pid, mode) = (msg.sender_pid, self.policy.mode());
+        let end = core::net::SocketAddr::new(ip.into(), port);
+        log_line(format_args!("{prefix} pid={pid} mode={mode} dst={end}\n"));
     }
 
     /// Control envelope from the Arbiter: only `net_policy_server` is obeyed.
@@ -555,7 +565,8 @@ impl NetworkService {
                 core::ptr::read_unaligned(ctrl.payload[off..].as_ptr() as *const exo_syscall_abi::AdmitEntry)
             };
         }
-        let ack = self.policy.apply(&hdr, &entries, monotonic_ms());
+        let mut ack = self.policy.apply(&hdr, &entries, monotonic_ms());
+        ack.reaches = self.iface.reaches();
         if hdr.reply_ep != 0 {
             send_policy_ack(hdr.reply_ep, &ack);
         }
@@ -577,11 +588,11 @@ impl NetworkService {
             SOCK_STREAM_T | SOCK_DGRAM_T => SocketKind::Udp,
             _ => return NetReply::error(exo_syscall_abi::EINVAL),
         };
-        let snap_a = match self.sockets.open(msg.sender_pid, kind) {
+        let snap_a = match self.sockets.open(msg.sender_pid, kind, SocketKind::is_v6(msg.arg1 as u32)) {
             Ok(s) => s,
             Err(e) => return NetReply::error(e),
         };
-        let snap_b = match self.sockets.open(msg.sender_pid, kind) {
+        let snap_b = match self.sockets.open(msg.sender_pid, kind, SocketKind::is_v6(msg.arg1 as u32)) {
             Ok(s) => s,
             Err(e) => {
                 let _ = self.sockets.close(msg.sender_pid, snap_a.handle);
@@ -590,7 +601,7 @@ impl NetworkService {
         };
         let _ = self.iface.register_socket(snap_a.handle, kind);
         let _ = self.iface.register_socket(snap_b.handle, kind);
-        let loopback: u32 = 0x7f00_0001;
+        let loopback = Ip::LOOPBACK_V4;
         let bound_a = match self.sockets.bind(msg.sender_pid, snap_a.handle, loopback, 0) {
             Ok(s) => s,
             Err(e) => return NetReply::error(e),
@@ -611,11 +622,15 @@ impl NetworkService {
         reply
     }
 
-    fn require_route(&mut self, remote_addr: u32) -> Result<(), i64> {
-        if remote_addr == 0 || is_loopback_ipv4(remote_addr) {
+    fn require_route(&mut self, remote_addr: Ip) -> Result<(), i64> {
+        if remote_addr.is_any() || remote_addr.is_loopback() {
             return Ok(());
         }
-        if self.routes.lookup(remote_addr).is_none() {
+        let is_known = match remote_addr.as_v4() {
+            Some(v4) => self.routes.lookup(v4).is_some(),
+            None => self.iface.reaches_ipv6(remote_addr),
+        };
+        if !is_known {
             return Err(exo_syscall_abi::ENETUNREACH);
         }
         if self.driver.probe_hardware_now(&self.pool) {
@@ -643,7 +658,7 @@ impl NetworkService {
             Ok(kind) => kind,
             Err(err) => return NetReply::error(err),
         };
-        match self.sockets.open(msg.sender_pid, kind) {
+        match self.sockets.open(msg.sender_pid, kind, SocketKind::is_v6(msg.arg1 as u32)) {
             Ok(snapshot) => match self.iface.register_socket(snapshot.handle, kind) {
                 Ok(()) => socket_reply(0, &snapshot),
                 Err(err) => {
@@ -662,7 +677,7 @@ impl NetworkService {
         self.iface.ensure_interface(&mut self.device, &self.pool);
         match self
             .sockets
-            .bind(msg.sender_pid, msg.fd, msg.arg1 as u32, msg.arg2 as u16)
+            .bind(msg.sender_pid, msg.fd, msg.addr, msg.arg2 as u16)
         {
             Ok(snapshot) => {
                 self.iface.apply_socket_state(&snapshot);
@@ -677,7 +692,12 @@ impl NetworkService {
         if Self::is_sender_inet_blocked(msg.sender_pid) {
             return NetReply::error(exo_syscall_abi::EACCES);
         }
-        let remote_addr = msg.arg1 as u32;
+        // As Linux does: nobody in particular is this machine.
+        let remote_addr = match msg.addr {
+            Ip::ANY => Ip::LOOPBACK_V6,
+            Ip::ANY_V4 => Ip::LOOPBACK_V4,
+            addr => addr,
+        };
         let remote_port = msg.arg2 as u16;
         let nonblock = (msg.arg4 & 1) != 0;
 
@@ -698,9 +718,10 @@ impl NetworkService {
             return NetReply::error(err);
         }
         self.iface.ensure_interface(&mut self.device, &self.pool);
+        let (iface, ticks) = (&self.iface, self.ticks);
         match self
             .sockets
-            .connect_at_tick(msg.sender_pid, msg.fd, remote_addr, remote_port, self.ticks)
+            .connect_at_tick(msg.sender_pid, msg.fd, remote_addr, remote_port, ticks, |port| iface.port_is_closing(port))
         {
             Ok(snapshot) => {
                 if snapshot.kind != SocketKind::Tcp {
@@ -716,7 +737,7 @@ impl NetworkService {
 
                 // Pump loopback immediately (3-way handshake on 127.0.0.1 completes synchronously)
                 // or flush SYN egress to hardware NIC.
-                if is_loopback_ipv4(remote_addr) {
+                if remote_addr.is_loopback() {
                     let _ = self.iface.poll_loopback();
                 } else {
                     let _ = self.iface.poll_egress(&mut self.device, &self.pool);
@@ -753,10 +774,10 @@ impl NetworkService {
             Ok(s) => (s.kind, s.local_addr, s.local_port),
             Err(err) => return NetReply::error(err),
         };
-        if !is_loopback_ipv4(local_addr) {
+        if !local_addr.is_loopback() {
             if let Err(err) = self.policy_check(
                 &msg,
-                0,
+                Ip::ANY,
                 local_port,
                 policy_gate::proto_of(kind),
                 exo_syscall_abi::ADMIT_KIND_LISTEN,
@@ -786,13 +807,7 @@ impl NetworkService {
             return NetReply::error(exo_syscall_abi::EAGAIN);
         }
         // Allocate child handle in SocketTable, transfer established smoltcp slot to it.
-        let child = match self.sockets.open_accepted(
-            msg.sender_pid,
-            listener.local_addr,
-            listener.local_port,
-            0,
-            0,
-        ) {
+        let child = match self.sockets.open_accepted(&listener) {
             Ok(s) => s,
             Err(err) => return NetReply::error(err),
         };
@@ -812,10 +827,7 @@ impl NetworkService {
             remote_addr,
             remote_port,
         ) {
-            Ok(updated) => NetReply::ok(updated.handle as i64)
-                .with_u64(0, updated.handle as u64)
-                .with_u32(8, remote_addr)
-                .with_u16(12, remote_port),
+            Ok(updated) => NetReply::socket(updated.handle as i64, updated.handle, remote_addr, remote_port),
             Err(err) => {
                 self.iface.unregister_socket(child.handle);
                 let _ = self.sockets.close(msg.sender_pid, child.handle);
@@ -838,7 +850,7 @@ impl NetworkService {
             return NetReply::error(exo_syscall_abi::EINVAL);
         }
 
-        let target_addr = if msg.arg2 != 0 {
+        let target_addr = if !msg.addr.is_any() {
             // Explicit destination: checked here. A connected socket was checked at `connect`.
             let kind = match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
                 Ok(s) => s.kind,
@@ -846,14 +858,14 @@ impl NetworkService {
             };
             if let Err(err) = self.policy_check(
                 &msg,
-                msg.arg2 as u32,
+                msg.addr,
                 msg.arg3 as u16,
                 policy_gate::proto_of(kind),
                 exo_syscall_abi::ADMIT_KIND_CONNECT,
             ) {
                 return NetReply::error(err);
             }
-            msg.arg2 as u32
+            msg.addr
         } else {
             match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
                 Ok(snapshot) => snapshot.remote_addr,
@@ -867,7 +879,7 @@ impl NetworkService {
             msg.sender_pid,
             msg.fd,
             len as u32,
-            msg.arg2 as u32,
+            msg.addr,
             msg.arg3 as u16,
         ) {
             Ok(snapshot) => snapshot,
@@ -895,7 +907,7 @@ impl NetworkService {
             0
         };
 
-        if is_loopback_ipv4(snapshot.remote_addr) {
+        if snapshot.remote_addr.is_loopback() {
             let _ = self.iface.poll_loopback();
         } else {
             let only_arp_sent = self.iface.poll_egress(&mut self.device, &self.pool);
@@ -983,13 +995,13 @@ impl NetworkService {
         };
 
         // Pump loopback ACKs / window updates right after draining TCP RX buffer!
-        if delivered > 0 && is_loopback_ipv4(snapshot.remote_addr) {
+        if delivered > 0 && snapshot.remote_addr.is_loopback() {
             let _ = self.iface.poll_loopback();
         }
 
         let mut reply = socket_reply(delivered as i64, &snapshot);
-        if peer_addr != 0 {
-            reply = reply.with_u32(8, peer_addr).with_u16(12, peer_port);
+        if !peer_addr.is_any() {
+            reply = NetReply::socket(delivered as i64, snapshot.handle, peer_addr, peer_port);
         }
         let inline_len = if use_window { 0 } else { delivered };
         (reply, inline_out, inline_len)
@@ -1011,19 +1023,12 @@ impl NetworkService {
     fn handle_getsockname(&mut self, msg: NetMsg) -> NetReply {
         match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
             Ok(snapshot) => {
-                let local_addr = if snapshot.local_addr != 0 {
-                    snapshot.local_addr
-                } else if is_loopback_ipv4(snapshot.remote_addr) {
-                    0x7f00_0001
-                } else if snapshot.state == SocketState::Connected {
-                    self.iface.ip()
+                let local_addr = if snapshot.local_addr.is_any() && snapshot.state == SocketState::Connected {
+                    self.iface.source_for(snapshot.remote_addr)
                 } else {
-                    0
+                    snapshot.local_addr
                 };
-                NetReply::ok(0)
-                    .with_u64(0, snapshot.handle as u64)
-                    .with_u32(8, local_addr)
-                    .with_u16(12, snapshot.local_port)
+                NetReply::socket(0, snapshot.handle, local_addr, snapshot.local_port)
             }
             Err(err) => NetReply::error(err),
         }
@@ -1032,13 +1037,10 @@ impl NetworkService {
     fn handle_getpeername(&mut self, msg: NetMsg) -> NetReply {
         match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
             Ok(snapshot)
-                if snapshot.remote_addr != 0
+                if !snapshot.remote_addr.is_any()
                     && (snapshot.remote_port != 0 || snapshot.kind == SocketKind::Raw) =>
             {
-                NetReply::ok(0)
-                    .with_u64(0, snapshot.handle as u64)
-                    .with_u32(8, snapshot.remote_addr)
-                    .with_u16(12, snapshot.remote_port)
+                NetReply::socket(0, snapshot.handle, snapshot.remote_addr, snapshot.remote_port)
             }
             Ok(_) => NetReply::error(exo_syscall_abi::ENOTCONN),
             Err(err) => NetReply::error(err),
@@ -1067,10 +1069,9 @@ impl NetworkService {
             .sockets
             .get_option(msg.sender_pid, msg.fd, level, optname)
         {
-            Ok((snapshot, val_bytes, val_len)) => {
-                let mut reply = socket_reply(0, &snapshot);
-                reply.payload[16..24].copy_from_slice(&val_bytes);
-                reply = reply.with_u32(24, val_len as u32);
+            Ok((_, val_bytes, val_len)) => {
+                let mut reply = NetReply::ok(0).with_u32(8, val_len as u32);
+                reply.payload[..8].copy_from_slice(&val_bytes);
                 reply
             }
             Err(err) => NetReply::error(err),
@@ -1097,6 +1098,7 @@ pub extern "C" fn _start() -> ! {
     register_endpoint();
     {
         let mut service = NETWORK_SERVICE.lock();
+        service.sockets.set_port_secret(smoltcp_iface::random_u64());
         service.bootstrap();
     }
 
@@ -1148,22 +1150,27 @@ fn monotonic_ms() -> u64 {
     (ts[0] as u64).saturating_mul(1_000).saturating_add(ts[1] as u64 / 1_000_000)
 }
 
-fn put_dec(line: &mut [u8; 128], n: &mut usize, mut v: u64) {
-    let mut digits = [0u8; 20];
-    let mut d = 0usize;
-    loop {
-        digits[d] = b'0' + (v % 10) as u8;
-        d += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+/// A line of the journal, cut if it is too long.
+struct Line {
+    bytes: [u8; 256],
+    size: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let room = &mut self.bytes[self.size..];
+        let size = text.len().min(room.len());
+        room[..size].copy_from_slice(&text.as_bytes()[..size]);
+        self.size += size;
+        Ok(())
     }
-    while d > 0 && *n < line.len() {
-        d -= 1;
-        line[*n] = digits[d];
-        *n += 1;
-    }
+}
+
+fn log_line(text: core::fmt::Arguments) {
+    let mut line = Line { bytes: [0; 256], size: 0 };
+    // Never fails.
+    let _ = core::fmt::write(&mut line, text);
+    debug_write(&line.bytes[..line.size]);
 }
 
 /// Engine -> Arbiter ack of a policy control envelope (best effort, 10 ms).
@@ -1199,10 +1206,10 @@ fn seed_default_resolv_conf(dns_ip: u32) {
         let _ = unsafe { exo_syscall_abi::syscall1(exo_syscall_abi::SYS_CLOSE, fd as u64) };
         return;
     }
-    write_resolv_conf(dns_ip);
+    write_resolv_conf([Ip::v4(dns_ip)]);
 }
 
-fn write_resolv_conf(dns_ip: u32) {
+fn write_resolv_conf(servers: impl IntoIterator<Item = Ip>) {
     // Ensure /etc exists (ignore EEXIST).
     let etc = b"/etc\0";
     let _ = unsafe { exo_syscall_abi::syscall2(exo_syscall_abi::SYS_MKDIR, etc.as_ptr() as u64, 0o755) };
@@ -1219,44 +1226,15 @@ fn write_resolv_conf(dns_ip: u32) {
     if fd < 0 {
         return;
     }
-    let mut line = [0u8; 48];
-    let prefix = b"nameserver ";
-    line[..prefix.len()].copy_from_slice(prefix);
-    let mut pos = prefix.len();
-    let octets = dns_ip.to_be_bytes();
-    for (i, &oct) in octets.iter().enumerate() {
-        pos += fmt_u8(oct, &mut line[pos..]);
-        if i < 3 {
-            line[pos] = b'.';
-            pos += 1;
-        }
+    let mut text = Line { bytes: [0; 256], size: 0 };
+    for server in servers {
+        // Never fails.
+        let _ = core::fmt::write(&mut text, format_args!("nameserver {server}\n"));
     }
-    line[pos] = b'\n';
-    pos += 1;
-    let _ = unsafe {
-        exo_syscall_abi::syscall3(
-            exo_syscall_abi::SYS_WRITE,
-            fd as u64,
-            line.as_ptr() as u64,
-            pos as u64,
-        )
-    };
-    let _ = unsafe { exo_syscall_abi::syscall1(exo_syscall_abi::SYS_CLOSE, fd as u64) };
-}
-
-fn fmt_u8(v: u8, out: &mut [u8]) -> usize {
-    if v >= 100 {
-        out[0] = b'0' + (v / 100);
-        out[1] = b'0' + ((v / 10) % 10);
-        out[2] = b'0' + (v % 10);
-        3
-    } else if v >= 10 {
-        out[0] = b'0' + (v / 10);
-        out[1] = b'0' + (v % 10);
-        2
-    } else {
-        out[0] = b'0' + v;
-        1
+    // SAFETY: `text` lives through the call, and `fd` is ours.
+    unsafe {
+        exo_syscall_abi::syscall3(exo_syscall_abi::SYS_WRITE, fd as u64, text.bytes.as_ptr() as u64, text.size as u64);
+        exo_syscall_abi::syscall1(exo_syscall_abi::SYS_CLOSE, fd as u64);
     }
 }
 
@@ -1351,45 +1329,25 @@ fn parse_ipv4_cidr(buf: &[u8]) -> Option<(u32, u8)> {
     ))
 }
 
+/// About its peer, or itself if it has none.
 fn socket_reply(status: i64, snapshot: &SocketSnapshot) -> NetReply {
-    NetReply::ok(status)
-        .with_u64(0, snapshot.handle as u64)
-        .with_u32(
-            8,
-            if snapshot.remote_addr != 0 {
-                snapshot.remote_addr
-            } else {
-                snapshot.local_addr
-            },
-        )
-        .with_u16(
-            12,
-            if snapshot.remote_port != 0 {
-                snapshot.remote_port
-            } else {
-                snapshot.local_port
-            },
-        )
-        .with_u64(16, snapshot.tx_bytes)
-        .with_u64(24, snapshot.rx_bytes)
-        .with_u32(32, snapshot.pending_rx)
+    let (addr, port) = if snapshot.remote_addr.is_any() {
+        (snapshot.local_addr, snapshot.local_port)
+    } else {
+        (snapshot.remote_addr, snapshot.remote_port)
+    };
+    NetReply::socket(status, snapshot.handle, addr, port)
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    debug_write(b"network_server: panic\n");
+fn panic(info: &PanicInfo) -> ! {
     let _ = unsafe {
         exo_syscall_abi::syscall1(
             exo_syscall_abi::SYS_EXO_PHOENIX_STATE_SET,
             exo_syscall_abi::ExoPhoenixStateWire::Normal.as_syscall_arg(),
         )
     };
-    unsafe {
-        let _ = exo_syscall_abi::syscall1(exo_syscall_abi::SYS_EXIT, 1);
-    }
-    loop {
-        core::hint::spin_loop();
-    }
+    exo_syscall_abi::panic_exit(b"network_server: panic\n", info)
 }
 
 fn debug_write(bytes: &[u8]) {

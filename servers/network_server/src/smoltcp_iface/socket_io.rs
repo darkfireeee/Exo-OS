@@ -1,18 +1,35 @@
 use super::loopback_dev::LoopbackIpDevice;
 use super::phy_dev::ExoSmoltcpDevice;
-use super::storage::{
-    endpoint_to_v4, ip_addr, ip_address_to_v4, ip_listen_addr, ipv4_from_u32, socket_set_for,
-    UDP_BUFFER_SIZE,
-};
-use super::{is_loopback_ipv4, SmoltcpIface, SocketDomain, TcpConnectStatus};
+use super::iface_ops::skip_strangers;
+use super::domains::socket_set_for;
+use super::storage::{endpoint_of, ip_addr, ip_listen_addr, ip_of, random_u64, UDP_BUFFER_SIZE};
+use super::{SmoltcpIface, TcpConnectStatus};
 use crate::buf_pool::NetBufPool;
 use crate::socket_table::{SocketKind, SocketSnapshot, SocketState};
 use crate::virtio_device::ExoNetDevice;
 use exo_syscall_abi as syscall;
+use exo_syscall_abi::Ip;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{icmp, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv6Address};
+
+/// The largest datagram in one IPv6 packet: nobody cuts them, neither smoltcp nor the routers.
+const MAX_UDP_V6: usize = 1500 - 48;
+
+/// Programs may only ask for an echo, or answer one: the other messages of ICMP tell machines where to send
+/// their packets.
+fn is_echo(to: Ip, data: &[u8]) -> bool {
+    let kinds = if to.is_v4() { [8, 0] } else { [128, 129] };
+    data.len() >= 8 && kinds.contains(&data[0]) && data[1] == 0
+}
+
+/// Copies what fits, and returns how much.
+fn copy_start(from: &[u8], to: &mut [u8]) -> usize {
+    let size = from.len().min(to.len());
+    to[..size].copy_from_slice(&from[..size]);
+    size
+}
 
 impl SmoltcpIface {
     pub fn send_socket_data(
@@ -26,43 +43,47 @@ impl SmoltcpIface {
         let Some(slot) = self.socket_slot_by_exo_handle(snapshot.handle) else {
             return Err(syscall::EBADF);
         };
-        if snapshot.remote_addr == 0
+        if snapshot.remote_addr.is_any()
             || (snapshot.remote_port == 0 && snapshot.kind != SocketKind::Raw)
         {
             return Err(syscall::ENOTCONN);
         }
-        if matches!(snapshot.kind, SocketKind::Udp | SocketKind::Raw) && snapshot.local_addr == 0 {
-            let target = if is_loopback_ipv4(snapshot.remote_addr) {
-                SocketDomain::Loopback
-            } else {
-                SocketDomain::External
-            };
-            self.migrate_socket_domain(slot, target);
+        if snapshot.kind == SocketKind::Raw && !is_echo(snapshot.remote_addr, data) {
+            return Err(syscall::EPERM);
+        }
+        if snapshot.kind != SocketKind::Tcp {
+            if snapshot.remote_addr.is_loopback() {
+                self.open_datagrams(slot, snapshot, data)?;
+                return self.send_inside(snapshot, data);
+            }
+            // What has the address of the inside cannot go out.
+            if snapshot.local_addr.is_loopback() {
+                return Err(syscall::EINVAL);
+            }
+            self.open_datagrams(slot, snapshot, data)?;
         }
         let Some(handle) = self.socket_handles[slot] else {
             return Err(syscall::EBADF);
         };
 
+        let from = self.speaks_from(snapshot);
         let mut sockets = socket_set_for(self.socket_domains[slot]);
         match snapshot.kind {
             SocketKind::Udp => {
-                if data.len() > UDP_BUFFER_SIZE {
+                if data.len() > if snapshot.remote_addr.is_v4() { UDP_BUFFER_SIZE } else { MAX_UDP_V6 } {
                     return Err(syscall::EMSGSIZE);
                 }
                 let socket = sockets.get_mut::<udp::Socket>(handle);
-                if !socket.is_open() && snapshot.local_port != 0 {
-                    let _ = socket.bind(IpListenEndpoint {
-                        addr: ip_listen_addr(snapshot.local_addr),
-                        port: snapshot.local_port,
-                    });
-                }
                 if !socket.can_send() {
                     return Err(syscall::EAGAIN);
                 }
                 socket
                     .send_slice(
                         data,
-                        IpEndpoint::new(ip_addr(snapshot.remote_addr), snapshot.remote_port),
+                        udp::UdpMetadata {
+                            local_address: from,
+                            ..IpEndpoint::new(ip_addr(snapshot.remote_addr), snapshot.remote_port).into()
+                        },
                     )
                     .map_err(|_| syscall::EAGAIN)?;
                 Ok(data.len())
@@ -83,16 +104,6 @@ impl SmoltcpIface {
             }
             SocketKind::Raw => {
                 let socket = sockets.get_mut::<icmp::Socket>(handle);
-                let icmp_ident = if data.len() >= 6 {
-                    u16::from_be_bytes([data[4], data[5]])
-                } else {
-                    snapshot.local_port.max(1)
-                };
-                if !socket.is_open() {
-                    socket
-                        .bind(icmp::Endpoint::Ident(icmp_ident))
-                        .map_err(|_| syscall::EINVAL)?;
-                }
                 socket
                     .send_slice(data, ip_addr(snapshot.remote_addr))
                     .map_err(|_| syscall::EAGAIN)?;
@@ -101,12 +112,38 @@ impl SmoltcpIface {
         }
     }
 
+    /// The address of this machine for a packet of this socket. `None`: any will do.
+    fn speaks_from(&self, snapshot: &SocketSnapshot) -> Option<IpAddress> {
+        let to = snapshot.remote_addr;
+        ip_listen_addr(snapshot.local_addr).or_else(|| ip_listen_addr(self.source_for(to)).filter(|_| !to.is_v4()))
+    }
+
+    /// A socket hears once it has a port, or for ICMP the number of its first question.
+    fn open_datagrams(&self, slot: usize, snapshot: &SocketSnapshot, data: &[u8]) -> Result<(), i64> {
+        let handle = self.socket_handles[slot].ok_or(syscall::EBADF)?;
+        let mut sockets = socket_set_for(self.socket_domains[slot]);
+        if snapshot.kind == SocketKind::Udp {
+            let socket = sockets.get_mut::<udp::Socket>(handle);
+            if !socket.is_open() && snapshot.local_port != 0 {
+                let place = IpListenEndpoint { addr: ip_listen_addr(snapshot.local_addr), port: snapshot.local_port };
+                socket.bind(place).map_err(|_| syscall::EINVAL)?;
+            }
+        } else {
+            let socket = sockets.get_mut::<icmp::Socket>(handle);
+            if !socket.is_open() {
+                let number = u16::from_be_bytes([data[4], data[5]]);
+                socket.bind(icmp::Endpoint::Ident(number)).map_err(|_| syscall::EINVAL)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn recv_socket_data(
         &mut self,
         snapshot: &SocketSnapshot,
         out: &mut [u8],
         peek: bool,
-    ) -> Result<(usize, u32, u16), i64> {
+    ) -> Result<(usize, Ip, u16), i64> {
         if out.is_empty() || snapshot.shutdown_rd {
             return Ok((0, snapshot.remote_addr, snapshot.remote_port));
         }
@@ -121,27 +158,19 @@ impl SmoltcpIface {
         match snapshot.kind {
             SocketKind::Udp => {
                 let socket = sockets.get_mut::<udp::Socket>(handle);
-                if peek {
-                    let (payload, meta) = socket.peek().map_err(|_| syscall::EAGAIN)?;
-                    let n = payload.len().min(out.len());
-                    out[..n].copy_from_slice(&payload[..n]);
-                    let (addr, port) = endpoint_to_v4(meta.endpoint)
-                        .unwrap_or((snapshot.remote_addr, snapshot.remote_port));
-                    Ok((n, addr, port))
+                skip_strangers(socket, snapshot);
+                // `recv_slice` would lose the whole packet if a part of it does not fit.
+                let (payload, from) = if peek {
+                    socket.peek().map(|(payload, meta)| (payload, meta.endpoint)).map_err(|_| syscall::EAGAIN)?
                 } else {
-                    let (n, meta) = socket.recv_slice(out).map_err(|_| syscall::EAGAIN)?;
-                    let (addr, port) = endpoint_to_v4(meta.endpoint)
-                        .unwrap_or((snapshot.remote_addr, snapshot.remote_port));
-                    Ok((n, addr, port))
-                }
+                    socket.recv().map(|(payload, meta)| (payload, meta.endpoint)).map_err(|_| syscall::EAGAIN)?
+                };
+                let (addr, port) = endpoint_of(from);
+                Ok((copy_start(payload, out), addr, port))
             }
             SocketKind::Tcp => {
                 let socket = sockets.get_mut::<tcp::Socket>(handle);
-                if !socket.can_recv() {
-                    if !socket.may_recv() {
-                        // Peer closed / FIN received -> clean TCP EOF (0 bytes).
-                        return Ok((0, snapshot.remote_addr, snapshot.remote_port));
-                    }
+                if !socket.can_recv() && socket.may_recv() {
                     return Err(syscall::EAGAIN);
                 }
                 let res = if peek {
@@ -154,26 +183,22 @@ impl SmoltcpIface {
                     Err(tcp::RecvError::Finished) => {
                         Ok((0, snapshot.remote_addr, snapshot.remote_port))
                     }
-                    Err(tcp::RecvError::InvalidState) => {
-                        if matches!(
-                            socket.state(),
-                            tcp::State::Closed
-                                | tcp::State::TimeWait
-                                | tcp::State::CloseWait
-                                | tcp::State::LastAck
-                                | tcp::State::Closing
-                        ) {
-                            Ok((0, snapshot.remote_addr, snapshot.remote_port))
-                        } else {
-                            Err(syscall::ENOTCONN)
-                        }
-                    }
+                    // The peer has not said that it was done: what has been received may be cut,
+                    // and only the program can say what that means.
+                    Err(tcp::RecvError::InvalidState) => match snapshot.state {
+                        SocketState::Connected | SocketState::Shutdown => Err(syscall::ECONNRESET),
+                        _ => Err(syscall::ENOTCONN),
+                    },
                 }
             }
             SocketKind::Raw => {
                 let socket = sockets.get_mut::<icmp::Socket>(handle);
-                let (n, addr) = socket.recv_slice(out).map_err(|_| syscall::EAGAIN)?;
-                Ok((n, ip_address_to_v4(addr).unwrap_or(snapshot.remote_addr), 0))
+                loop {
+                    let (payload, addr) = socket.recv().map_err(|_| syscall::EAGAIN)?;
+                    if snapshot.hears(ip_of(addr), 0) {
+                        return Ok((copy_start(payload, out), ip_of(addr), 0));
+                    }
+                }
             }
         }
     }
@@ -194,6 +219,7 @@ impl SmoltcpIface {
         if let Some(iface) = self.iface.as_mut() {
             iface.set_hardware_addr(EthernetAddress(mac).into());
         }
+        self.restart_ipv6();
     }
 
     pub const fn prefix_len(&self) -> u8 {
@@ -220,13 +246,14 @@ impl SmoltcpIface {
         if self.lo_iface.is_some() {
             return;
         }
-        let mut lo_dev = LoopbackIpDevice;
+        let mut lo_dev = LoopbackIpDevice::default();
         let mut config = Config::new(HardwareAddress::Ip);
-        config.random_seed = 0x7f00_0001_4558_4f4e;
+        config.random_seed = random_u64();
         let mut iface = Interface::new(config, &mut lo_dev, now);
         iface.update_ip_addrs(|addrs| {
             addrs.clear();
             let _ = addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::LOCALHOST), 128));
         });
         self.lo_iface = Some(iface);
     }
@@ -238,26 +265,11 @@ impl SmoltcpIface {
 
         let mut smol_device = ExoSmoltcpDevice::new(device, pool);
         let mut config = Config::new(EthernetAddress(self.mac).into());
-        config.random_seed = (self.ip as u64) ^ 0x4558_4f4e_4554;
-        let mut iface = Interface::new(config, &mut smol_device, now);
-        let ip = self.ip_cidr();
-        iface.update_ip_addrs(|addrs| {
-            addrs.clear();
-            let _ = addrs.push(ip);
-        });
-        let gw = if self.gateway != 0 {
-            self.gateway
-        } else {
-            0x0a00_0202
-        };
-        let _ = iface
-            .routes_mut()
-            .add_default_ipv4_route(ipv4_from_u32(gw));
-        self.iface = Some(iface);
-    }
-
-    pub(super) fn ip_cidr(&self) -> IpCidr {
-        IpCidr::new(ip_addr(self.ip), self.prefix_len)
+        // The first sequence number of every TCP connection comes from there.
+        config.random_seed = random_u64();
+        self.iface = Some(Interface::new(config, &mut smol_device, now));
+        self.restart_ipv6();
+        self.apply_addresses();
     }
 
     pub(super) fn socket_slot_by_exo_handle(&self, exo_handle: u32) -> Option<usize> {
@@ -282,11 +294,13 @@ impl SmoltcpIface {
                     });
                 }
             }
-            SocketState::Connecting | SocketState::Connected
+            // Never for a connection that was open: what follows would go to another one, and nobody would know.
+            SocketState::Connecting
                 if snapshot.remote_port != 0 && snapshot.local_port != 0 =>
             {
                 if socket.state() == tcp::State::Closed {
-                    let use_loopback = is_loopback_ipv4(snapshot.remote_addr);
+                    let from = self.speaks_from(snapshot);
+                    let use_loopback = snapshot.remote_addr.is_loopback();
                     let target_iface = if use_loopback {
                         self.lo_iface.as_mut()
                     } else {
@@ -295,14 +309,11 @@ impl SmoltcpIface {
                     if let Some(iface) = target_iface {
                         let local_ep = if use_loopback {
                             IpListenEndpoint {
-                                addr: Some(IpAddress::v4(127, 0, 0, 1)),
+                                addr: Some(ip_addr(if snapshot.remote_addr.is_v4() { Ip::LOOPBACK_V4 } else { Ip::LOOPBACK_V6 })),
                                 port: snapshot.local_port,
                             }
                         } else {
-                            IpListenEndpoint {
-                                addr: ip_listen_addr(snapshot.local_addr),
-                                port: snapshot.local_port,
-                            }
+                            IpListenEndpoint { addr: from, port: snapshot.local_port }
                         };
                         let _ = socket.connect(
                             iface.context(),

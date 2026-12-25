@@ -20,10 +20,11 @@ rustflags = [
   # The linker script is provided by the kernel crate's build.rs (absolute path).
   # Do not set it here without an absolute path — the linker is invoked from a
   # temporary directory and would not find linker.ld without a full path.
-  "-C", "link-arg=--no-pie",
   "-C", "link-arg=--allow-multiple-definition",
-  "-C", "relocation-model=static",
-  "-C", "code-model=kernel",
+  # The kernel moves itself at boot (kernel/src/arch/x86_64/boot/high_half.rs): its code has no address
+  # in it, which is the default of this target, and `.relr.dyn` lists the pointers of its data.
+  "-C", "link-arg=--pack-dyn-relocs=relr",
+  "-C", "relro-level=off",
   "-C", "debuginfo=1",
   # Disable CPU extensions unavailable in bare-metal kernel context.
   # sha / aes: SHA-NI and AES-NI emit SIMD code that LLVM cannot lower

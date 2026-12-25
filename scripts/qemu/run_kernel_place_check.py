@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Where the kernel is, and who sees it, read from outside the machine.
+
+The kernel draws its place at each start. The emulator shows the page tables of each processor:
+  - no page can be both written and executed, whoever it belongs to;
+  - with the tables of the kernel, nothing of the kernel is in the half of the programs;
+  - with those of a program, only what the processor needs to enter the kernel is there (Meltdown): a few
+    pages, and nothing of the memory of the machine.
+
+  python3 scripts/qemu/run_kernel_place_check.py --iso exo-os.iso --root target/iso/exofs-root.img \\
+      --kernel target/x86_64-unknown-none/release/exo-os-kernel
+"""
+
+import argparse
+import re
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from guest import GuestError, Machine, slide_of
+
+UPPER_HALF, PHYSMAP_END = 0xFFFF_8000_0000_0000, 0xFFFF_C000_0000_0000
+REGION, STEP = 0xFFFF_FF80_0000_0000, 2 << 20
+# Entry code, interrupt table, data and interrupt stacks of two processors, the stack of the thread.
+MAX_VISIBLE, MAX_CODE = 40, 3
+LINE = re.compile(r"^([0-9a-f]{16}): [0-9a-f]{16} (\S+)\s*$", re.M)
+
+
+def pages(tlb: str) -> list[tuple[int, bool, bool, bool]]:
+    """(address, a program may use it, writable, executable) of each page of the active tables."""
+    return [(int(at, 16), "U" in rights, "W" in rights, "X" not in rights) for at, rights in LINE.findall(tlb)]
+
+
+def faults(tables: list[tuple[int, bool, bool, bool]], of_a_program: bool) -> list[str]:
+    bad = [f"{at:#x} can be written and executed" for at, _, writable, executable in tables if writable and executable]
+    hidden = [page for page in tables if not page[1]]
+    bad += [f"{at:#x} is the kernel's, in the half of the programs" for at, *_ in hidden if at < UPPER_HALF]
+    bad += [f"{at:#x} is open to programs, in the half of the kernel" for at, user, *_ in tables if user and at >= UPPER_HALF]
+    if not tables:
+        bad.append("the emulator shows no page")
+    if of_a_program:
+        code = [at for at, _, _, executable in hidden if executable]
+        bad += [f"a program has {at:#x}, of the memory of the machine" for at, *_ in hidden if UPPER_HALF <= at < PHYSMAP_END][:3]
+        if len(hidden) > MAX_VISIBLE or len(code) > MAX_CODE:
+            bad.append(f"a program has {len(hidden)} pages of the kernel, {len(code)} of them code")
+    elif not any(executable for *_, executable in hidden):
+        bad.append("no code of the kernel: these are not its tables")
+    return bad
+
+
+def look(vm: Machine) -> dict[bool, list[str]]:
+    """Faults seen in the tables of the kernel (False) and of a program (True)."""
+    seen: dict[bool, list[str]] = {}
+    deadline = time.time() + 40
+    while len(seen) < 2 and time.time() < deadline:
+        vm.monitor("stop")
+        for cpu, level in enumerate(re.findall(r"CPL=(\d)", vm.monitor("info registers -a"))):
+            of_a_program = level == "3"
+            if of_a_program not in seen:
+                vm.monitor(f"cpu {cpu}")
+                seen[of_a_program] = faults(pages(vm.monitor("info tlb")), of_a_program)
+        vm.monitor("cont")
+        time.sleep(0.05)
+    return seen
+
+
+def check(name: str, iso: Path, root: Path, kernel: Path, work: Path, model: str) -> tuple[list[str], int]:
+    disk = work / "disk.img"
+    shutil.copyfile(root, disk)
+    with Machine(iso, disk, extra=("-cpu", model)) as vm:
+        vm.boot()
+        bad = []
+        slide = slide_of(vm.monitor("info registers"), kernel)
+        if slide % STEP or not REGION <= slide < REGION + (1 << 39) - (1 << 30):
+            bad.append(f"the kernel has moved by {slide:#x}")
+        if leaks := re.findall(rb"(?i)[^\n]*ffffff[89a-f][0-9a-f]{9}[^\n]*", vm.log()):
+            bad.append(f"the journal says where the kernel is: {leaks[:2]}")
+        # A program that never waits, so that a processor is found with its tables.
+        vm.start("while true; do x=1; done")
+        seen = look(vm)
+        for of_a_program, what in ((False, "the kernel"), (True, "a program")):
+            if of_a_program not in seen:
+                bad.append(f"no processor was found with the tables of {what}")
+            bad += seen.get(of_a_program, [])[:5]
+    print(f"{'FAIL' if bad else 'PASS'}  {name}: the kernel moved by {slide:#x}" + "".join(f"\n      {line}" for line in bad), flush=True)
+    return bad, slide
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--iso", type=Path, required=True)
+    ap.add_argument("--root", type=Path, required=True, help="root filesystem image")
+    ap.add_argument("--kernel", type=Path, required=True, help="the kernel of the image, with its symbols")
+    args = ap.parse_args()
+    failed, slides = 0, []
+    with tempfile.TemporaryDirectory(prefix="exo-place-") as tmp:
+        # The first model has no random generator: only the time since the start differs.
+        for name, model in (("old processor", "qemu64"), ("old processor again", "qemu64"),
+                            ("Intel processor", "Skylake-Client-v1"), ("everything QEMU has", "max")):
+            try:
+                bad, slide = check(name, args.iso, args.root, args.kernel, Path(tmp), model)
+                slides.append(slide)
+            except GuestError as err:
+                bad = [str(err)]
+                print(f"FAIL  {name}: {err}", flush=True)
+            failed += bool(bad)
+    if len(set(slides)) != len(slides):
+        failed += 1
+        print("FAIL  the same place twice")
+    print(f"kernel place: {'PASS' if not failed else f'{failed} FAILED'}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -62,6 +62,7 @@ pub fn handle_sigreturn_inplace(frame: &mut SyscallFrame) {
     // Restore general registers into arch frame (read by SYSRETQ).
     frame.rcx = regs.rip;
     frame.r11 = sanitize_user_rflags(regs.rflags);
+    frame.keep_rcx_r11(regs.rcx, regs.r11);
     frame.rax = regs.rax;
     frame.rdi = regs.rdi;
     frame.rsi = regs.rsi;
@@ -202,6 +203,7 @@ pub fn check_and_deliver_signals(frame: &mut SyscallFrame) {
     // SAFETY: thread_ptr maintained by pcb, valid in this context.
     let thread = unsafe { &mut *thread_ptr };
 
+    let (user_rcx, user_r11) = frame.user_rcx_r11();
     let mut d_frame = DeliveryFrame {
         user_rip: frame.rcx,    // Return RIP (saved by hw SYSCALL in RCX)
         user_rflags: frame.r11, // RFLAGS (saved by hw SYSCALL in R11)
@@ -210,7 +212,8 @@ pub fn check_and_deliver_signals(frame: &mut SyscallFrame) {
         user_rdi: frame.rdi,
         user_rsi: frame.rsi,
         user_rdx: frame.rdx,
-        user_rcx: frame.rcx, // userspace RCX = same as return RIP (SYSCALL)
+        user_rcx,
+        user_r11,
         user_r8: frame.r8,
         user_r9: frame.r9,
         user_r10: frame.r10,
@@ -231,6 +234,9 @@ pub fn check_and_deliver_signals(frame: &mut SyscallFrame) {
     // Propagate potential modifications (e.g. redirected RIP, RSP to sigaltstack).
     frame.rcx = d_frame.user_rip;
     frame.r11 = sanitize_user_rflags(d_frame.user_rflags);
+    if frame.keeps_all != 0 {
+        frame.keep_rcx_r11(d_frame.user_rcx, d_frame.user_r11);
+    }
     frame.rax = d_frame.user_rax;
     frame.rdi = d_frame.user_rdi;
     frame.rsi = d_frame.user_rsi;

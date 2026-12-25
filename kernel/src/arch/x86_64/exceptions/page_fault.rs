@@ -20,11 +20,6 @@ pub fn sync_kpti_user_fault_mapping(_fault_addr: u64, source_cr3: u64) {
     if user_cr3 == 0 {
         user_cr3 = crate::arch::x86_64::spectre::kpti::current_user_cr3();
     }
-    if user_cr3 == 0 {
-        let cpu_id = crate::arch::x86_64::cpu::topology::current_cpu_id().0 as usize;
-        user_cr3 =
-            crate::memory::virt::page_table::kpti_split::user_cr3_for_cpu(cpu_id).unwrap_or(0);
-    }
     let kernel_cr3 = if source_cr3 != 0 {
         source_cr3
     } else {
@@ -177,6 +172,23 @@ pub fn debug_user_page_fault(
 }
 
 
+/// No page for the current program: either it dies, or another one does and this one runs its
+/// instruction again after letting the others run.
+fn make_room_or_die() {
+    use crate::process::core::pid::Pid;
+    use crate::process::oom::{relieve, Relief};
+    let tcb_raw = current_tcb_raw_checked();
+    if tcb_raw == 0 {
+        return;
+    }
+    // SAFETY: the thread that runs on this CPU, alive during the handler.
+    let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
+    if relieve(Pid(tcb.pid.0)) == Relief::KillCaller {
+        queue_signal_for_current(crate::process::signal::Signal::SIGKILL);
+    }
+    tcb.request_preemption();
+}
+
 /// #PF Handler — Page Fault
 ///
 /// Dispatcher to memory/ subsystem handlers:
@@ -235,6 +247,13 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
 
     let fault_addr = VirtAddr::new(fault_addr_raw);
     let from_kernel = frame.from_kernel();
+    // The page is there, but closed to the kernel outside of STAC and CLAC: trying again would
+    // fail for ever.
+    const RFLAGS_AC: u64 = 1 << 18;
+    if from_kernel && is_present && fault_addr.is_user() && frame.rflags & RFLAGS_AC == 0 {
+        kernel_fault_exception("#PF kernel : page interdite au noyau", frame);
+        return;
+    }
     let mut ctx = FaultContext::new(fault_addr, cause, from_kernel).with_present(is_present);
     let mut user_as_for_fault: *const UserAddressSpace = core::ptr::null();
     let mut user_vma_found = false;
@@ -262,9 +281,7 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
                     // SAFETY: tcb.cr3_phys is a valid PML4 of the current thread;
                     // kernel pages (code/stack/handler) are mapped in all
                     // ASes, so the switch is safe during the handler.
-                    unsafe {
-                        core::arch::asm!("mov cr3, {}", in(reg) tcb.cr3_phys & CR3_MASK, options(nostack, nomem));
-                    }
+                    unsafe { crate::arch::x86_64::write_cr3(tcb.cr3_phys & CR3_MASK) };
                 }
             }
             if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY
@@ -311,11 +328,17 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
         ctx.from_kernel = false;
     }
 
-    let result = if resolve_as_user {
+    // The page table is as it should be: the program has closed the page itself (protection keys), or
+    // the table is damaged. Trying again would never end.
+    const ERROR_RESERVED_BIT: u64 = 1 << 3;
+    const ERROR_PROTECTION_KEY: u64 = 1 << 5;
+    let result = if error_code & (ERROR_RESERVED_BIT | ERROR_PROTECTION_KEY) != 0 && !from_kernel {
+        FaultResult::Segfault { addr: fault_addr }
+    } else if resolve_as_user {
         // SAFETY: resolve_as_user implies non-null user_as_for_fault; points to
         // the UserAddressSpace of the faulting process, alive during the handler.
         let user_as = unsafe { &*user_as_for_fault };
-        let user_alloc = UserFaultAllocator::new(user_as);
+        let user_alloc = UserFaultAllocator::new(user_as, frame.from_userspace());
         crate::memory::virt::fault::handler::handle_page_fault(&ctx, &user_alloc)
     } else {
         crate::memory::virt::fault::handler::handle_page_fault(&ctx, &KERNEL_FAULT_ALLOC)
@@ -354,191 +377,21 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
                 } else {
                     0u32
                 };
-                // DIAG-25: trace userspace segfault (PID + CR2 + RIP) to
-                // confirm/locate post-fork crash in ipc_router (#25).
-                {
-                    let out = crate::arch::x86_64::terminal::debug_write;
-                    out(b"<SEGV pid=");
-                    let mut v = seg_pid as u64;
-                    if v == 0 {
-                        out(b"0");
-                    } else {
-                        let mut d = [0u8; 20];
-                        let mut i = d.len();
-                        while v != 0 && i > 0 {
-                            i -= 1;
-                            d[i] = b'0' + (v % 10) as u8;
-                            v /= 10;
-                        }
-                        out(&d[i..]);
-                    }
-                    let hex = |val: u64| {
-                        let lut = b"0123456789abcdef";
-                        let mut hb = [0u8; 16];
-                        let mut x = val;
-                        let mut k = 16;
-                        while k > 0 {
-                            k -= 1;
-                            hb[k] = lut[(x & 0xf) as usize];
-                            x >>= 4;
-                        }
-                        hb
-                    };
-                    out(b" cr2=");
-                    out(&hex(fault_addr_raw));
-                    out(b" rip=");
-                    out(&hex(frame.rip));
-                    out(b" rsp=");
-                    out(&hex(frame.rsp));
-                    out(b" err=");
-                    out(&hex(error_code));
-                    // DIAG-25: in-memory bytes at RIP — read via PageTableWalker + physmap so
-                    // unmapped RIP/RSP/RDX never cause a nested kernel #PF inside the SEGV dump.
-                    let walk_cr3 = read_cr3() & 0x000F_FFFF_FFFF_F000;
-                    let walker = crate::memory::virt::page_table::PageTableWalker::new(
-                        crate::memory::core::PhysAddr::new(walk_cr3),
-                    );
-                    let read_user_u8_safe = |addr: u64| -> Option<u8> {
-                        if !(0x1000..0x0000_8000_0000_0000).contains(&addr) {
-                            return None;
-                        }
-                        let pte = walker.read_pte_raw(VirtAddr::new(addr));
-                        if (pte & 1) == 0 || (pte & 4) == 0 || (pte & 0x80) != 0 {
-                            return None;
-                        }
-                        let phys = (pte & 0x000F_FFFF_FFFF_F000) | (addr & 0xFFF);
-                        let kvirt = crate::memory::phys_to_virt(
-                            crate::memory::core::PhysAddr::new(phys),
-                        );
-                        // SAFETY: verified PRESENT+USER 4K PTE mapped in active CR3.
-                        Some(unsafe { core::ptr::read_volatile(kvirt.as_u64() as *const u8) })
-                    };
-                    let read_user_u64_safe = |addr: u64| -> Option<u64> {
-                        let mut bytes = [0u8; 8];
-                        for bi in 0..8u64 {
-                            bytes[bi as usize] = read_user_u8_safe(addr.checked_add(bi)?)?;
-                        }
-                        Some(u64::from_le_bytes(bytes))
-                    };
-
-                    out(b" ripb=");
-                    let mut rb = 0u64;
-                    let mut rip_ok = true;
-                    for bi in 0..8u64 {
-                        if let Some(byte) = read_user_u8_safe(frame.rip.saturating_add(bi)) {
-                            rb |= (byte as u64) << (bi * 8);
-                        } else {
-                            rip_ok = false;
-                            break;
-                        }
-                    }
-                    if rip_ok {
-                        out(&hex(rb));
-                    } else {
-                        out(b"unmapped");
-                    }
-                    // DIAG-25: full GP context — reveals if init registers
-                    // are corrupted (zero / stale / shifted) at post-fork resume.
-                    out(b" rax=");
-                    out(&hex(frame.rax));
-                    out(b" rbx=");
-                    out(&hex(frame.rbx));
-                    out(b" rcx=");
-                    out(&hex(frame.rcx));
-                    out(b" rdx=");
-                    out(&hex(frame.rdx));
-                    out(b" rsi=");
-                    out(&hex(frame.rsi));
-                    out(b" rdi=");
-                    out(&hex(frame.rdi));
-                    out(b" rbp=");
-                    out(&hex(frame.rbp));
-                    // DIAG-V8 (SEGV run 9): r8-r15 absent from dump — the
-                    // BASE register of the faulting instruction is probably
-                    // among them (e.g.: mov rax,[rbx-0x82] with rbx reloaded to 0
-                    // from a stolen/cleared stack page).
-                    out(b" r8=");
-                    out(&hex(frame.r8));
-                    out(b" r9=");
-                    out(&hex(frame.r9));
-                    out(b" r10=");
-                    out(&hex(frame.r10));
-                    out(b" r11=");
-                    out(&hex(frame.r11));
-                    out(b" r12=");
-                    out(&hex(frame.r12));
-                    out(b" r13=");
-                    out(&hex(frame.r13));
-                    out(b" r14=");
-                    out(&hex(frame.r14));
-                    out(b" r15=");
-                    out(&hex(frame.r15));
-                    out(b" cs=");
-                    out(&hex(frame.cs));
-                    out(b" ss=");
-                    out(&hex(frame.ss));
-                    out(b" rfl=");
-                    out(&hex(frame.rflags));
-                    // DIAG-V9 (SEGV run 10 — lossy console): run 10 dump
-                    // LOST its tail (words 8-15 of stk + ret0= + cs16=) because the
-                    // E9 console drops characters at the end of long lines. ret0 is
-                    // THE decisive datum (return address of the call/jmp to NULL,
-                    // directly addr2line-able) → printed RIGHT NOW, before the 16
-                    // stack words, so it survives any truncation.
-                    if frame.rip == 0 {
-                        if let Some(ret0) = read_user_u64_safe(frame.rsp) {
-                            out(b" ret0=");
-                            out(&hex(ret0));
-                            if (0x1000_0000_0000..0x1001_0000_0000).contains(&ret0) {
-                                out(b" cs16=");
-                                let base = ret0.saturating_sub(16);
-                                for bi in 0..16u64 {
-                                    if let Some(byte) = read_user_u8_safe(base.saturating_add(bi)) {
-                                        let lut = b"0123456789abcdef";
-                                        out(&[lut[(byte >> 4) as usize], lut[(byte & 0xf) as usize]]);
-                                    } else {
-                                        out(b"??");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // DIAG-V9: run 10 rdx = 0x1000001ce5b (.text address) —
-                    // if rdx points into the binary, dump 8 bytes at rdx: decoding
-                    // these bytes identifies if the instruction stream was already
-                    // corrupted (garbage) when jumping to 0.
-                    if (0x1000_0000_0000..0x1001_0000_0000).contains(&frame.rdx) {
-                        out(b" rdx8=");
-                        for bi in 0..8u64 {
-                            if let Some(byte) = read_user_u8_safe(frame.rdx.saturating_add(bi)) {
-                                let lut = b"0123456789abcdef";
-                                out(&[lut[(byte >> 4) as usize], lut[(byte & 0xf) as usize]]);
-                            } else {
-                                out(b"??");
-                            }
-                        }
-                    }
-                    // DIAG-25: 8 words from user stack at RSP — reveals the return
-                    // chain (where the jump to corrupted RIP originates).
-                    out(b" stk=");
-                    for wi in 0..16u64 {
-                        if let Some(w) = read_user_u64_safe(frame.rsp.saturating_add(wi * 8)) {
-                            out(&hex(w));
-                            out(b" ");
-                        } else {
-                            out(b"<unmapped>");
-                            break;
-                        }
-                    }
-                    // (DIAG-NULLCALL bisect run 6 — ret0/cs16 moved to the HEAD of the
-                    // dump by FIX-V9 above to survive truncation on lossy consoles;
-                    // former tail block is removed.)
-                    out(b">\n");
-                }
+                diag_user_exception_dump(b"<SEGV pid=", frame, Some(fault_addr_raw));
+                // Virtual machines (Java, Go) and memory guards live with such faults: a program that
+                // handles them does not crash.
+                let is_handled = crate::process::core::registry::PROCESS_REGISTRY
+                    .find_by_pid(crate::process::core::pid::Pid(seg_pid))
+                    .is_some_and(|pcb| crate::process::signal::delivery::is_handled(pcb, crate::process::signal::Signal::SIGSEGV));
+                let severity = if is_handled {
+                    crate::security::shield_feed::severity::LOW
+                } else {
+                    crate::security::shield_feed::severity::CRITICAL
+                };
                 crate::security::shield_feed::push_event(
                     seg_pid,
                     crate::security::shield_feed::event_type::MEMORY,
-                    crate::security::shield_feed::severity::CRITICAL,
+                    severity,
                     0xDE, // pseudo-opcode: SIGSEGV
                     fault_addr_raw,
                     0,
@@ -550,28 +403,18 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
             }
         }
         FaultResult::Oom { addr } => {
+            let _ = addr;
             if frame.from_userspace() {
-                // Out of memory — OOM killer notified userspace side.
-                let _ = addr;
-                queue_signal_for_current(crate::process::signal::Signal::SIGKILL);
+                make_room_or_die();
                 exception_return_to_user(frame);
             } else {
                 kernel_fault_exception("#PF kernel : OOM", frame);
             }
         }
         FaultResult::KernelFault { addr } => {
-            // Kernel fault — consult fixup table P1-03.
-            // If copy_from/to_user_safe is in progress on this CPU, signal
-            // the fault rather than panic (copy will return EFAULT).
+            // The copies from and to user memory go through the physmap: they never fault.
             let _ = addr;
-            let cpu_id = crate::arch::x86_64::cpu::topology::current_cpu_id().0 as usize;
-            if crate::syscall::fixup::fixup_lookup(cpu_id).is_some() {
-                crate::syscall::fixup::fixup_signal_fault(cpu_id);
-                // Normal return — copy loop will see FAULTED=true
-                // and return false → EFAULT on syscall side.
-            } else {
-                kernel_fault_exception("#PF kernel : non récupérable", frame);
-            }
+            kernel_fault_exception("#PF kernel : non récupérable", frame);
         }
     }
 }

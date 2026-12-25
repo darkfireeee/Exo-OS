@@ -80,7 +80,7 @@ pub fn resize_regular_blob(blob_id: BlobId, length: u64) -> Result<(), FsBridgeE
         }
     }
 
-    blob_load::resize(blob_id, length as usize).map_err(exofs_to_bridge_error)?;
+    blob_load::set_size(blob_id, length as usize).map_err(exofs_to_bridge_error)?;
     cut_shared_frames(&blob_id, length as usize);
     Ok(())
 }
@@ -260,7 +260,9 @@ pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &
 
 /// Verifies Zero-Trust execution integrity (`S2`) for a file-backed `mmap(..., PROT_EXEC)` request.
 fn verify_file_exec_mapping(blob_id: &BlobId, prot: u32, pid: u32) -> Result<(), crate::memory::virt::mmap::MmapError> {
+    use crate::fs::elf_loader_impl::cache::load_blob_cached;
     use crate::memory::virt::mmap::MmapError;
+    use crate::security::integrity_check::system_files;
 
     let deny = |reason: u32| -> Result<(), MmapError> {
         let oid = inode_from_blob_id(blob_id);
@@ -297,6 +299,11 @@ fn verify_file_exec_mapping(blob_id: &BlobId, prot: u32, pid: u32) -> Result<(),
         || (policy & BLOB_EXEC_TRUSTED_SYSTEM) == 0;
     if untrusted_file {
         return deny(0xE003);
+    }
+
+    // A signed system only has signed libraries. Reading one checks it.
+    if system_files::are_checked() && load_blob_cached(blob_id).is_err() {
+        return deny(0xE005);
     }
 
     // Enforce ExoSeal trust chain when verified at boot.
@@ -347,6 +354,10 @@ pub fn fs_mmap_file(
     let entry = OBJECT_TABLE
         .get(resolved.handle)
         .map_err(|_| MmapError::InvalidAddress)?;
+    if removable::opened(&entry.blob_id).is_some() {
+        // A stick is pulled out at any time, and nothing on it may be executed.
+        return Err(MmapError::PermissionDenied);
+    }
     if !open_flags::can_read(entry.flags) {
         return Err(MmapError::PermissionDenied);
     }
@@ -480,9 +491,10 @@ pub fn write_blob_at(
         return Err(FsBridgeError::OpNotPermitted);
     }
     update_blob_exec_policy(blob_id, BLOB_EXEC_WRITTEN_RUNTIME, BLOB_EXEC_TRUSTED_SYSTEM);
+    note_write(blob_id);
 
     let start = offset as usize;
-    blob_load::write_at(blob_id, start, &input).map_err(exofs_to_bridge_error)?;
+    blob_load::write(blob_id, start, &input).map_err(exofs_to_bridge_error)?;
     sync_blob_write_to_shared_frames(&blob_id, start, &input);
     Ok(count as i64)
 }
@@ -516,9 +528,10 @@ pub fn write_blob_bytes_at(blob_id: BlobId, offset: u64, bytes: &[u8]) -> Result
         return Err(FsBridgeError::OpNotPermitted);
     }
     update_blob_exec_policy(blob_id, BLOB_EXEC_WRITTEN_RUNTIME, BLOB_EXEC_TRUSTED_SYSTEM);
+    note_write(blob_id);
 
     let start = offset as usize;
-    blob_load::write_at(blob_id, start, bytes).map_err(exofs_to_bridge_error)?;
+    blob_load::write(blob_id, start, bytes).map_err(exofs_to_bridge_error)?;
     sync_blob_write_to_shared_frames(&blob_id, start, bytes);
     Ok(bytes.len() as i64)
 }
@@ -546,6 +559,12 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
 
     let obj_fd = resolved.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some((place, is_directory)) = removable::opened(&entry.blob_id) {
+        if is_directory {
+            return Err(FsBridgeError::IsDir);
+        }
+        return removable::read(&place, obj_fd, &entry, buf_ptr, count, None);
+    }
     if !entry.can_read() {
         return Err(FsBridgeError::PermDenied);
     }
@@ -567,6 +586,15 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
 
     if is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG) {
         return Err(FsBridgeError::WouldBlock);
+    }
+
+    if let Some(result) = read_device(entry.blob_id, buf_ptr, count) {
+        return result;
+    }
+
+    let block = ((resolved.flags | entry.flags) & O_NONBLOCK) == 0;
+    if let Some(result) = read_event_fd(entry.blob_id, buf_ptr, count, block, pid) {
+        return result;
     }
 
     if is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG) {
@@ -624,11 +652,21 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
 
     let obj_fd = resolved.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some((place, is_directory)) = removable::opened(&entry.blob_id) {
+        if is_directory {
+            return Err(FsBridgeError::IsDir);
+        }
+        return removable::write(&place, obj_fd, &entry, buf_ptr, count, None);
+    }
     if !entry.can_write() {
         return Err(FsBridgeError::PermDenied);
     }
     if blob_is_directory_by_id(&entry.blob_id) {
         return Err(FsBridgeError::IsDir);
+    }
+
+    if let Some(result) = write_device(entry.blob_id, count) {
+        return result;
     }
 
     if is_pseudo_blob(&entry.blob_id, PSEUDO_PIPE_TAG) {
@@ -672,7 +710,7 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
         entry.cursor as usize
     };
     let end = start.checked_add(count).ok_or(FsBridgeError::NoSpace)?;
-    blob_load::write_at(entry.blob_id, start, &input).map_err(exofs_to_bridge_error)?;
+    blob_load::write(entry.blob_id, start, &input).map_err(exofs_to_bridge_error)?;
     sync_blob_write_to_shared_frames(&entry.blob_id, start, &input);
     OBJECT_TABLE
         .set_cursor(obj_fd, end as u64)
@@ -699,6 +737,12 @@ pub fn fs_pread64(
     let _ = pid;
     let obj_fd = resolve_fd(pid, fd)?.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some((place, is_directory)) = removable::opened(&entry.blob_id) {
+        if is_directory {
+            return Err(FsBridgeError::IsDir);
+        }
+        return removable::read(&place, obj_fd, &entry, buf_ptr, count, Some(offset));
+    }
     if !entry.can_read() {
         return Err(FsBridgeError::PermDenied);
     }
@@ -723,6 +767,12 @@ pub fn fs_pwrite64(
     let _ = pid;
     let obj_fd = resolve_fd(pid, fd)?.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some((place, is_directory)) = removable::opened(&entry.blob_id) {
+        if is_directory {
+            return Err(FsBridgeError::IsDir);
+        }
+        return removable::write(&place, obj_fd, &entry, buf_ptr, count, Some(offset));
+    }
     if !entry.can_write() {
         return Err(FsBridgeError::PermDenied);
     }
@@ -740,12 +790,18 @@ pub fn fs_pwrite64(
 /// `readv(fd, iov, iovcnt)`.
 #[inline]
 pub fn fs_readv(fd: u32, iov_ptr: u64, iovcnt: u32, pid: u32) -> Result<i64, FsBridgeError> {
+    if let Some(result) = crate::syscall::net_bridge::net_vectored(fd, iov_ptr, iovcnt, pid, false) {
+        return result.map_err(errno_to_fs_error);
+    }
     vectored_io(iov_ptr, iovcnt, |base, len| fs_read(fd, base, len, pid))
 }
 
 /// `writev(fd, iov, iovcnt)`.
 #[inline]
 pub fn fs_writev(fd: u32, iov_ptr: u64, iovcnt: u32, pid: u32) -> Result<i64, FsBridgeError> {
+    if let Some(result) = crate::syscall::net_bridge::net_vectored(fd, iov_ptr, iovcnt, pid, true) {
+        return result.map_err(errno_to_fs_error);
+    }
     vectored_io(iov_ptr, iovcnt, |base, len| fs_write(fd, base, len, pid))
 }
 
@@ -796,13 +852,17 @@ pub fn fs_lseek(fd: u32, offset: i64, whence: u32, pid: u32) -> Result<i64, FsBr
         || is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_EVENTFD_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG)
+        || matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_))
     {
         return Err(FsBridgeError::IllegalSeek);
     }
     let base = match whence {
         SEEK_SET => 0i64,
         SEEK_CUR => entry.cursor as i64,
-        SEEK_END => blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as i64,
+        SEEK_END => match removable::stat_opened(&entry.blob_id) {
+            Some(stat) => stat?.st_size,
+            None => blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as i64,
+        },
         _ => return Err(FsBridgeError::Invalid),
     };
     let new_pos = base.checked_add(offset).ok_or(FsBridgeError::Invalid)?;
@@ -821,6 +881,9 @@ pub fn fs_truncate(path: &[u8], length: u64, pid: u32) -> Result<i64, FsBridgeEr
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(place) = removable::find(path, true) {
+        return removable::set_size(&place, length, pid);
+    }
     let _ = pid;
     let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
@@ -837,6 +900,12 @@ pub fn fs_ftruncate(fd: u32, length: u64, pid: u32) -> Result<i64, FsBridgeError
     }
     let obj_fd = resolve_fd(pid, fd)?.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some((place, is_directory)) = removable::opened(&entry.blob_id) {
+        if is_directory {
+            return Err(FsBridgeError::IsDir);
+        }
+        return if entry.can_write() { removable::set_size(&place, length, pid) } else { Err(FsBridgeError::Invalid) };
+    }
     if !entry.can_write() {
         return Err(FsBridgeError::PermDenied);
     }
@@ -865,9 +934,12 @@ pub fn fs_fsync(fd: u32, data_only: bool, pid: u32) -> Result<i64, FsBridgeError
         return Err(FsBridgeError::NotReady);
     }
     let _ = data_only;
-    OBJECT_TABLE
+    let entry = OBJECT_TABLE
         .get(resolve_fd(pid, fd)?.handle)
         .map_err(exofs_to_bridge_error)?;
+    if let Some((place, _)) = removable::opened(&entry.blob_id) {
+        return removable::sync(&place);
+    }
     save_now()
 }
 
@@ -894,6 +966,10 @@ pub fn fs_copy_file_range(
     let out_entry = OBJECT_TABLE.get(out_fd).map_err(exofs_to_bridge_error)?;
     if !in_entry.can_read() || !out_entry.can_write() {
         return Err(FsBridgeError::PermDenied);
+    }
+    if [&in_entry, &out_entry].into_iter().any(|entry| removable::opened(&entry.blob_id).is_some()) {
+        // Programs then read and write.
+        return Err(FsBridgeError::Errno(exo_abi::errno::EXDEV as i16));
     }
 
     let in_offset = if off_in_ptr == 0 {
@@ -956,6 +1032,10 @@ pub fn fs_sendfile(
     if !in_entry.can_read() || !out_entry.can_write() {
         return Err(FsBridgeError::PermDenied);
     }
+    if [&in_entry, &out_entry].into_iter().any(|entry| removable::opened(&entry.blob_id).is_some()) {
+        // Programs then read and write.
+        return Err(FsBridgeError::Invalid);
+    }
     let in_offset = if offset_ptr == 0 {
         in_entry.cursor
     } else {
@@ -1006,6 +1086,9 @@ pub fn fs_fallocate(
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
     if !entry.can_write() {
         return Err(FsBridgeError::PermDenied);
+    }
+    if removable::opened(&entry.blob_id).is_some() {
+        return Err(FsBridgeError::OpNotSupp);
     }
     let end = offset.checked_add(len).ok_or(FsBridgeError::Invalid)?;
     if mode & FALLOC_FL_KEEP_SIZE == 0

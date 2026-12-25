@@ -7,7 +7,7 @@ pub mod file_table;
 mod pcb_impl;
 pub mod types;
 
-pub use file_table::{FileDescriptor, OpenFileTable};
+pub use file_table::{close_all_files, FileDescriptor, OpenFileTable};
 pub use types::{
     process_flags, Credentials, ProcessFlags, ProcessState, DEFAULT_UMASK, PROCESS_NAME_LEN,
 };
@@ -30,6 +30,8 @@ use crate::security::capability::table::CapTable;
 pub struct ProcessControlBlock {
     // ── Identity ──────────────────────────────────────────────────────────────
     pub pid: Pid,
+    /// Never given twice, unlike `pid`.
+    pub unique_id: u64,
     pub name: SpinLock<[u8; PROCESS_NAME_LEN]>,
     /// BLAKE3 of the executable loaded by the last `execve` (inherited by `fork`).
     /// All zero before the first `execve`. Network policy subject.
@@ -44,6 +46,8 @@ pub struct ProcessControlBlock {
     pub flags: AtomicU32,
     pub exit_code: AtomicU32,
     pub umask: AtomicU32,
+    /// Absolute path of the working directory. `None`: the root.
+    pub working_directory: SpinLock<Option<Arc<Vec<u8>>>>,
     /// FIX-25: PR_SET_PDEATHSIG signal number (cleared on fork).
     pub pdeathsig: AtomicU32,
     /// FIX-25: Process execution domain personality (Linux personality(2)).

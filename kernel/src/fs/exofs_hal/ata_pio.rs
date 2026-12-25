@@ -9,7 +9,6 @@ use crate::arch::x86_64::{inb, inw, outb, outw};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 const ATA_IO: u16 = 0x1F0;
@@ -49,13 +48,26 @@ unsafe fn io_wait() {
     }
 }
 
-unsafe fn wait_bsy_clear() {
+/// Returns the status once the disk is no longer busy, or 0xFF if it stays so.
+unsafe fn wait_bsy_clear() -> u8 {
     let mut spins = 0u32;
-    while inb(ATA_IO + REG_STATUS) & ST_BSY != 0 {
+    loop {
+        let status = inb(ATA_IO + REG_STATUS);
+        if status & ST_BSY == 0 {
+            return status;
+        }
         spins += 1;
         if spins > SPIN_TIMEOUT {
-            break;
+            return 0xFF;
         }
+    }
+}
+
+unsafe fn wait_success() -> Result<(), ()> {
+    if wait_bsy_clear() & (ST_BSY | ST_ERR | ST_DF) == 0 {
+        Ok(())
+    } else {
+        Err(())
     }
 }
 
@@ -129,12 +141,15 @@ unsafe fn ata_write_sectors(lba: u32, count: u8, buf: &[u8]) -> Result<(), ()> {
         }
         s += 1;
     }
-    outb(ATA_IO + REG_CMD, CMD_CACHE_FLUSH);
-    wait_bsy_clear();
-    Ok(())
+    io_wait();
+    wait_success()
 }
 
 unsafe fn ata_identify() -> u64 {
+    // Nothing on the bus: every read gives 0xFF, which looks like a busy disk.
+    if inb(ATA_IO + REG_STATUS) == 0xFF {
+        return 0;
+    }
     wait_bsy_clear();
     outb(ATA_IO + REG_DRIVE, 0xE0);
     io_wait();
@@ -197,24 +212,25 @@ impl BlockDevice for AtaPioDisk {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        Ok(())
+        let _g = self.lock.lock();
+        // SAFETY: the lock gives the only access to the ports of the disk.
+        unsafe {
+            wait_bsy_clear();
+            outb(ATA_IO + REG_DRIVE, 0xE0);
+            io_wait();
+            outb(ATA_IO + REG_CMD, CMD_CACHE_FLUSH);
+            io_wait();
+            wait_success()
+        }
+        .map_err(|_| ExofsError::IoError)
     }
 }
 
-static ATA_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-/// Probes the legacy primary-master IDE disk (PIO) and registers it as `GLOBAL_DISK`.
-pub fn init_global_disk_ata() -> bool {
-    if ATA_REGISTERED.swap(true, Ordering::AcqRel) {
-        return false;
-    }
+/// Opens the legacy primary-master IDE disk (PIO), without registering it.
+pub fn open() -> Option<Arc<dyn BlockDevice>> {
+    // SAFETY: called once at boot, before anything else uses these ports.
     let sectors = unsafe { ata_identify() };
-    if sectors == 0 {
-        return false;
-    }
-    let disk: Arc<dyn BlockDevice> = Arc::new(AtaPioDisk {
-        total_sectors: sectors,
-        lock: Mutex::new(()),
-    });
-    super::virtio_adapter::register_global_disk(disk)
+    (sectors >= SECTORS_PER_BLOCK).then(|| {
+        Arc::new(AtaPioDisk { total_sectors: sectors, lock: Mutex::new(()) }) as Arc<dyn BlockDevice>
+    })
 }

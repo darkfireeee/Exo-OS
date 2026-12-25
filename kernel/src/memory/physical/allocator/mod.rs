@@ -64,69 +64,27 @@ pub fn init_phase2_free_region(start: PhysAddr, end: PhysAddr) {
     }
 }
 
-/// Initializes DMA32 zone of buddy allocator (covers RAM < 4 GiB).
-///
-/// Must be called AFTER init_phase1_bitmap+init_phase2_free_region,
-/// and BEFORE init_phase3_slab_slub. Physmap must be mapped.
-///
-/// `bitmap_buf` / `bitmap_words`: static buffer provided by caller
-/// to store availability bitmap (1 bit per zone page).
-/// To cover 4 GiB: 16384 u64 × 8 = 128 KiB.
+/// Gives a range of free memory to the zones, without the pages that the boot has already used.
 ///
 /// # Safety
-/// - Single-CPU, operational physmap, called only once.
-pub unsafe fn init_phase2b_buddy_zone(
-    phys_start: PhysAddr,
-    phys_end: PhysAddr,
-    bitmap_buf: *mut u64,
-    bitmap_words: usize,
-) {
-    use crate::memory::core::constants::ZONE_DMA32_END;
-    use crate::memory::core::ZoneType;
-    // Clamp to DMA32 limit (< 4 GiB)
-    let dma32_end = PhysAddr::new(phys_end.as_u64().min(ZONE_DMA32_END as u64));
-    if phys_start >= dma32_end {
-        return;
-    }
-    BUDDY.init_zone(
-        ZoneType::Dma32,
-        phys_start,
-        dma32_end,
-        bitmap_buf,
-        bitmap_words,
-    );
-    BUDDY.mark_initialized();
-}
-
-/// Adds a free RAM region to buddy allocator (phase 2b).
-/// Call for each usable E820/UEFI region, after init_phase2b_buddy_zone.
-///
-/// # Safety
-/// - Buddy zone initialized, physmap operational, single-CPU.
+/// - Buddy zones initialized, physmap operational, single-CPU.
+/// - Nobody uses this memory.
 pub unsafe fn init_phase2b_buddy_free_region(start: PhysAddr, end: PhysAddr) {
-    let mut cursor = start.as_u64();
-    let end = end.as_u64();
-    let mut run_start: Option<u64> = None;
-
-    while cursor < end {
-        let frame = Frame::containing(PhysAddr::new(cursor));
-        let free_for_buddy = BOOTSTRAP_BITMAP.tracked_is_free(frame).unwrap_or(true);
-
-        match (run_start, free_for_buddy) {
-            (None, true) => run_start = Some(cursor),
-            (Some(s), false) => {
-                BUDDY.add_free_zone_region(PhysAddr::new(s), PhysAddr::new(cursor));
-                run_start = None;
-            }
-            _ => {}
+    let (mut run, end) = (start.as_u64(), end.as_u64());
+    let give = |from: u64, to: u64| {
+        if from < to {
+            // SAFETY: contract of this function.
+            unsafe { BUDDY.add_free_zone_region(PhysAddr::new(from), PhysAddr::new(to)) };
         }
-
-        cursor = cursor.saturating_add(PAGE_SIZE as u64);
+    };
+    // The boot only takes pages in the window of its bitmap: beyond, everything is free.
+    for page in (run..end.min(BOOTSTRAP_BITMAP.window_end())).step_by(PAGE_SIZE) {
+        if BOOTSTRAP_BITMAP.tracked_is_free(Frame::containing(PhysAddr::new(page))) == Some(false) {
+            give(run, page);
+            run = page + PAGE_SIZE as u64;
+        }
     }
-
-    if let Some(s) = run_start {
-        BUDDY.add_free_zone_region(PhysAddr::new(s), PhysAddr::new(end));
-    }
+    give(run, end);
 }
 
 /// Initializes SLUB/Slab after buddy is operational.

@@ -7,7 +7,6 @@
 // listens on IPC endpoint b"ext_server", and provides read/write/browsing
 // operations for Linux ext4 disks.
 
-use core::panic::PanicInfo;
 use exo_syscall_abi as syscall;
 
 const SERVER_ENDPOINT_ID: u64 = 13;
@@ -110,9 +109,4 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        unsafe { syscall::syscall0(syscall::SYS_SCHED_YIELD) };
-    }
-}
+exo_syscall_abi::ring1_nostd_panic_handler!(b"ext_server: panic\n");

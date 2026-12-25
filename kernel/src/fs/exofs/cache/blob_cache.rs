@@ -828,6 +828,23 @@ impl BlobCache {
             .collect()
     }
 
+    /// Blocks that the next save needs, without those of `except`.
+    pub fn unsaved_blocks(&self, block_size: u64, except: &BlobId) -> u64 {
+        let inner = self.inner.lock();
+        let unsaved = inner.map.iter().filter(|(k, e)| e.dirty && !k.is_volatile() && *k != except);
+        unsaved.map(|(_, e)| (e.len() as u64).div_ceil(block_size)).sum()
+    }
+
+    /// Same, blob by blob, with room for one more.
+    pub fn unsaved_sizes(&self, block_size: u64, except: &BlobId) -> ExofsResult<Vec<u64>> {
+        let inner = self.inner.lock();
+        let unsaved = || inner.map.iter().filter(|(k, e)| e.dirty && !k.is_volatile() && *k != except);
+        let mut sizes = Vec::new();
+        sizes.try_reserve_exact(unsaved().count() + 1).map_err(|_| ExofsError::NoMemory)?;
+        sizes.extend(unsaved().map(|(_, e)| (e.len() as u64).div_ceil(block_size)));
+        Ok(sizes)
+    }
+
     /// True if at least one entry still has to be saved.
     pub fn has_dirty(&self) -> bool {
         let inner = self.inner.lock();

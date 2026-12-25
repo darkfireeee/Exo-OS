@@ -93,6 +93,8 @@ exo-fscrypt      = { path = "../libs/exo-fscrypt" }
 # Real GPT/MBR parser (equiv. redox partitionlib), SINGLE source shared with
 # the bootloader — no_std + alloc, no external dependencies. Locates the ExoFS ROOT
 # partition by type-GUID instead of a hardcoded LBA. Cf. storage/partition_scan.rs.
+# Signed files: same format and same check as exo-boot and the signing tool.
+exo-verity       = { path = "../libs/exo-verity", default-features = false }
 exo-partition    = { path = "../libs/exo-partition" }
 
 [dev-dependencies]

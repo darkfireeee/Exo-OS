@@ -18,7 +18,7 @@
 //   ├── protection/   — NX, SMEP, SMAP, PKU
 //   ├── integrity/    — canary, guard pages, KASAN-lite
 //   ├── numa/         — nodes, distances, policy, migration
-//   └── utils/        — futex table (UNIQUE), OOM killer, shrinker
+//   └── utils/        — futex table (UNIQUE), shrinker
 //
 // Architecture rules (docs/recast/regle_bonus.md):
 //   • LAYER 0: no scheduler/process/ipc/fs dependencies.
@@ -104,10 +104,9 @@ pub use integrity::{
 pub use numa::policy::NumaPolicy;
 pub use numa::{closest_node, numa_distance, NUMA_NODES};
 
-// Utils (UNIQUE futex table + OOM killer + shrinker).
+// Utils (UNIQUE futex table + shrinker). Who dies when memory runs out: `process::oom`.
 pub use utils::{
-    futex_cancel, futex_wait, futex_wake, futex_wake_n, oom_kill, register_oom_candidate_provider,
-    register_oom_kill_sender, register_shrinker, run_shrinkers, OomKillCandidate, OomScorer,
+    futex_cancel, futex_wait, futex_wake, futex_wake_n, register_shrinker, run_shrinkers,
     FUTEX_TABLE,
 };
 
@@ -148,7 +147,6 @@ pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u6
     }
     // Phase 1c — SLUB / slab
     physical::init_phase3_slab_slub();
-    cow::init();
     // Phase 1d — NUMA topology (0xFF = all 8 nodes active by default)
     physical::init_phase4_numa(0xFF);
 

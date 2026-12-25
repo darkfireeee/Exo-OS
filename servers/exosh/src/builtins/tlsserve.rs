@@ -205,7 +205,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Asks the development CA at `ca:port` for a chain for `public_key`.
-fn fetch_chain(ca: [u8; 4], port: u16, public_key: &[u8; 32]) -> Result<Vec<u8>, String> {
+fn fetch_chain(ca: core::net::IpAddr, port: u16, public_key: &[u8; 32]) -> Result<Vec<u8>, String> {
     let mut tcp = exo_tls_client::ExoTcp::connect(ca, port, 10)
         .map_err(|e| format!("connect to the CA failed (errno {e})"))?;
     let line = format!("{}\n", hex(public_key));
@@ -235,16 +235,16 @@ fn parse_port(arg: &[u8]) -> Option<u16> {
     }
 }
 
-/// `tlsserve <port> <ca-ipv4> <ca-port> [count]`
+/// `tlsserve <port> <ca-ip> <ca-port> [count]`
 pub fn cmd_tlsserve(rest: &[u8]) {
-    const USAGE: &[u8] = b"tlsserve: usage: tlsserve <port> <ca-ipv4> <ca-port> [count]\n";
+    const USAGE: &[u8] = b"tlsserve: usage: tlsserve <port> <ca-ip> <ca-port> [count]\n";
     let (port_arg, tail) = next_arg(rest);
     let (ca_arg, tail) = next_arg(tail);
     let (ca_port_arg, tail) = next_arg(tail);
     let (count_arg, _) = next_arg(tail);
     let (Some(port), Some(ca), Some(ca_port)) = (
         parse_port(port_arg),
-        parse_ipv4(ca_arg),
+        parse_ip(ca_arg),
         parse_port(ca_port_arg),
     ) else {
         write_all(USAGE);
@@ -309,7 +309,7 @@ pub fn cmd_tlsserve(rest: &[u8]) {
     write_all(format!("tlsserve: listening on port {port}, TLS 1.3 only\n").as_bytes());
 
     for i in 1..=count {
-        let (mut conn, peer, peer_port) = match listener.accept(30) {
+        let (mut conn, peer) = match listener.accept(30) {
             Ok(c) => c,
             Err(errno) => {
                 print_errno(b"tlsserve accept", -(errno as i64));
@@ -330,17 +330,13 @@ pub fn cmd_tlsserve(rest: &[u8]) {
         match served {
             Ok(s) => write_all(
                 format!(
-                    "tlsserve: [{i}] {}.{}.{}.{}:{peer_port} {:?} {:?}, request {} bytes, response sent, close_notify, {total_us} us from accept to close, {sign_us} us of it in the crypto_server signature round trip\n",
-                    peer[0], peer[1], peer[2], peer[3], s.version, s.suite, s.request_len
+                    "tlsserve: [{i}] {peer} {:?} {:?}, request {} bytes, response sent, close_notify, {total_us} us from accept to close, {sign_us} us of it in the crypto_server signature round trip\n",
+                    s.version, s.suite, s.request_len
                 )
                 .as_bytes(),
             ),
             Err(e) => write_all(
-                format!(
-                    "tlsserve: [{i}] {}.{}.{}.{}:{peer_port} failed: {e:?}\n",
-                    peer[0], peer[1], peer[2], peer[3]
-                )
-                .as_bytes(),
+                format!("tlsserve: [{i}] {peer} failed: {e:?}\n").as_bytes(),
             ),
         }
     }

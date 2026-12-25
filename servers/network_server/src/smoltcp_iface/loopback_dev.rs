@@ -2,7 +2,7 @@ use core::cell::UnsafeCell;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
-const LOOPBACK_MTU: usize = 2048;
+pub(super) const LOOPBACK_MTU: usize = 2048;
 const LOOPBACK_RING_LEN: usize = 64;
 
 pub(super) struct LoopbackQueue {
@@ -48,6 +48,12 @@ impl LoopbackQueue {
         Some((copy, len))
     }
 
+    /// The next packet to come out.
+    pub(super) fn first(&self) -> Option<&[u8]> {
+        let at = self.head & (LOOPBACK_RING_LEN - 1);
+        (self.count != 0).then(|| &self.frames[at][..self.lens[at]])
+    }
+
     pub(super) const fn is_empty(&self) -> bool {
         self.count == 0
     }
@@ -64,21 +70,37 @@ pub(super) static LOOPBACK_QUEUE: LoopbackStorage = LoopbackStorage {
     queue: UnsafeCell::new(LoopbackQueue::new()),
 };
 
-pub(super) struct LoopbackIpDevice;
+/// The queue, or one packet that is not in it.
+#[derive(Default)]
+pub(super) struct LoopbackIpDevice<'g> {
+    given: Option<Given<'g>>,
+}
 
-pub(super) struct LoopbackRxToken {
-    buf: [u8; LOOPBACK_MTU],
-    len: usize,
+impl<'g> LoopbackIpDevice<'g> {
+    /// Brings `packet`, and what is answered goes to the queue.
+    pub(super) const fn giving(packet: Given<'g>) -> Self {
+        Self { given: Some(packet) }
+    }
+}
+
+pub(super) struct Given<'g>(pub(super) &'g [u8]);
+
+pub(super) enum LoopbackRxToken<'g> {
+    Given(Given<'g>),
+    Queued([u8; LOOPBACK_MTU], usize),
 }
 
 pub(super) struct LoopbackTxToken;
 
-impl RxToken for LoopbackRxToken {
+impl RxToken for LoopbackRxToken<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.buf[..self.len])
+        match self {
+            Self::Given(packet) => f(packet.0),
+            Self::Queued(bytes, size) => f(&bytes[..size]),
+        }
     }
 }
 
@@ -99,14 +121,24 @@ impl TxToken for LoopbackTxToken {
     }
 }
 
-impl Device for LoopbackIpDevice {
-    type RxToken<'a> = LoopbackRxToken;
-    type TxToken<'a> = LoopbackTxToken;
+impl<'g> Device for LoopbackIpDevice<'g> {
+    type RxToken<'a>
+        = LoopbackRxToken<'g>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = LoopbackTxToken
+    where
+        Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if let Some(packet) = self.given.take() {
+            return Some((LoopbackRxToken::Given(packet), LoopbackTxToken));
+        }
+        // SAFETY: access serialized by NETWORK_SERVICE.
         let q = unsafe { &mut *LOOPBACK_QUEUE.queue.get() };
-        let (buf, len) = q.pop_frame()?;
-        Some((LoopbackRxToken { buf, len }, LoopbackTxToken))
+        let (bytes, size) = q.pop_frame()?;
+        Some((LoopbackRxToken::Queued(bytes, size), LoopbackTxToken))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {

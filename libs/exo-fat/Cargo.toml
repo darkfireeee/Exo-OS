@@ -1,0 +1,9 @@
+[package]
+name = "exo-fat"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish = false
+description = "FAT12, FAT16, FAT32 and exFAT volumes of removable disks"
+
+[dependencies]

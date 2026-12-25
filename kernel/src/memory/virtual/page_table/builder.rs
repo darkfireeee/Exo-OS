@@ -99,126 +99,17 @@ impl<'a, A: FrameAllocatorForWalk> PageTableBuilder<'a, A> {
         Ok(self)
     }
 
-    /// Clones kernel entries (PML4[256..512]) from the active PML4.
-    /// Used to create user space sharing the kernel.
-    ///
-    /// The current kernel is still linked and executed in the low identity-map
-    /// window (starting at 1 MiB). Userspace CR3s must therefore also
-    /// contain the low kernel image in supervisor pages, otherwise the first
-    /// `context_switch_asm` faults immediately after `mov cr3`.
+    /// Shares the kernel half (PML4[256..512]) of the active table: the same kernel everywhere.
     ///
     /// # Safety
     /// Must be called when the active PML4 is complete and valid.
-    pub unsafe fn copy_kernel_entries(&mut self) -> Result<&mut Self, AllocError> {
-        let current_pml4_phys = read_cr3();
-        let current_pml4 = phys_to_table_mut(current_pml4_phys);
+    pub unsafe fn copy_kernel_entries(&mut self) -> &mut Self {
+        let current_pml4 = phys_to_table_mut(read_cr3());
         let new_pml4 = phys_to_table_mut(self.pml4_phys);
-        // Kernel entries: indices 256..512 (upper half of the 48-bit address space)
         for i in 256..512 {
             new_pml4[i] = current_pml4[i];
         }
-
-        self.remap_low_kernel_identity()?;
-        Ok(self)
-    }
-
-    /// Reinstalls supervisor mappings for the low kernel image in this PML4.
-    ///
-    /// The kernel still executes its syscall/IRQ paths in the low identity-map
-    /// window. This primitive is deliberately idempotent: it rewrites
-    /// the expected kernel PTEs without touching user segments placed
-    /// outside the kernel image.
-    pub fn remap_low_kernel_identity(&mut self) -> Result<&mut Self, AllocError> {
-        self.map_low_kernel_identity()?;
-        Ok(self)
-    }
-
-    #[cfg(target_os = "none")]
-    fn map_low_kernel_identity(&mut self) -> Result<(), AllocError> {
-        unsafe extern "C" {
-            static __text_start: u8;
-            static __text_end: u8;
-            static __rodata_start: u8;
-            static __rodata_end: u8;
-            static __data_start: u8;
-            static __data_end: u8;
-            static __bss_start: u8;
-            static __bss_end: u8;
-            static __kernel_end: u8;
-        }
-
-        let image_start = crate::memory::core::layout::KERNEL_LOAD_PHYS_ADDR;
-        let text_start = (&raw const __text_start) as u64;
-        let text_end = (&raw const __text_end) as u64;
-        let rodata_start = (&raw const __rodata_start) as u64;
-        let rodata_end = (&raw const __rodata_end) as u64;
-        let data_start = (&raw const __data_start) as u64;
-        let data_end = (&raw const __data_end) as u64;
-        let bss_start = (&raw const __bss_start) as u64;
-        let bss_end = (&raw const __bss_end) as u64;
-        let kernel_end = (&raw const __kernel_end) as u64;
-
-        let kernel_ro = PageFlags::PRESENT | PageFlags::GLOBAL | PageFlags::NO_EXECUTE;
-        let text_end_page = Self::page_align_up(text_end);
-        let rodata_end_page = Self::page_align_up(rodata_end);
-        let data_end_page = Self::page_align_up(data_end);
-        let bss_end_page = Self::page_align_up(bss_end);
-
-        // Header before .text mapped as data (non-executable, respecting W^X).
-        self.map_identity_range(image_start, text_start, PageFlags::KERNEL_DATA)?;
-        self.map_identity_range(text_start, text_end, PageFlags::KERNEL_CODE)?;
-        self.map_identity_range(text_end_page, rodata_start, PageFlags::KERNEL_DATA)?;
-        self.map_identity_range(rodata_start, rodata_end, kernel_ro)?;
-        self.map_identity_range(rodata_end_page, data_start, PageFlags::KERNEL_DATA)?;
-        self.map_identity_range(data_start, data_end, PageFlags::KERNEL_DATA)?;
-        self.map_identity_range(data_end_page, bss_start, PageFlags::KERNEL_DATA)?;
-        self.map_identity_range(bss_start, bss_end, PageFlags::KERNEL_DATA)?;
-
-        if bss_end < kernel_end {
-            self.map_identity_range(bss_end_page, kernel_end, PageFlags::KERNEL_DATA)?;
-        }
-
-        // The current kernel still uses the low MMIO windows inherited from
-        // boot for LAPIC/IOAPIC, and some timer paths remain active under
-        // userspace CR3 before a potential full KPTI switch.
-        self.map_identity_range(0xFEC0_0000, 0xFEC0_1000, PageFlags::KERNEL_DMA)?;
-        self.map_identity_range(0xFED0_0000, 0xFED0_1000, PageFlags::KERNEL_DMA)?;
-        self.map_identity_range(0xFEE0_0000, 0xFEE0_1000, PageFlags::KERNEL_DMA)?;
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "none"))]
-    fn map_low_kernel_identity(&mut self) -> Result<(), AllocError> {
-        Ok(())
-    }
-
-    #[cfg(target_os = "none")]
-    fn map_identity_range(
-        &mut self,
-        start: u64,
-        end: u64,
-        flags: PageFlags,
-    ) -> Result<(), AllocError> {
-        if end <= start {
-            return Ok(());
-        }
-
-        let page_mask = PAGE_SIZE as u64 - 1;
-        let mut addr = start & !page_mask;
-        let end_aligned = end.saturating_add(page_mask) & !page_mask;
-        while addr < end_aligned {
-            let phys = PhysAddr::new(addr);
-            self.map_page(VirtAddr::new(addr), Frame::containing(phys), flags)?;
-            addr = addr.saturating_add(PAGE_SIZE as u64);
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "none")]
-    #[inline]
-    fn page_align_up(addr: u64) -> u64 {
-        let page_mask = PAGE_SIZE as u64 - 1;
-        addr.saturating_add(page_mask) & !page_mask
+        self
     }
 
     /// Clears the user half of the PML4 (indices 0..256).

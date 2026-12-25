@@ -45,6 +45,11 @@ def check_rustup_sysroot_purity() -> tuple[bool, str]:
     if pal_exo.exists():
         return False, f"global rustup sysroot was mutated: {pal_exo} exists"
     staged = REPO_ROOT / "target" / "exo-rust-src" / "library" / "std" / "src" / "sys" / "pal" / "exo_os"
+    if not staged.exists():  # the images were built elsewhere
+        library = REPO_ROOT / "target" / "exo-rust-src" / "library"
+        subprocess.run(["bash", str(REPO_ROOT / "scripts/prepare_exo_rust_src.sh"), str(library)], check=False)
+        if pal_exo.exists():
+            return False, f"preparing the sources has changed the global rustup sysroot: {pal_exo}"
     if not staged.exists():
         return False, f"staged exo-rust-src missing at {staged}"
     return True, f"sysroot clean ({out}), staged tree active"

@@ -17,7 +17,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::preempt::assert_preempt_disabled;
-use super::runqueue::{PerCpuRunQueue, MAX_TASKS_PER_CPU};
+use super::runqueue::PerCpuRunQueue;
 use super::task::{TaskState, ThreadControlBlock};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +34,6 @@ pub static PICK_SAME_CURRENT: AtomicU64 = AtomicU64::new(0);
 pub static PICK_RT_RT: AtomicU64 = AtomicU64::new(0);
 /// Number of times an ineligible thread was skipped.
 pub static PICK_SKIP_INELIGIBLE: AtomicU64 = AtomicU64::new(0);
-
-const MAX_PICK_SKIP_SCAN: usize = MAX_TASKS_PER_CPU + 256 + 32;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // pick_next result
@@ -115,7 +113,7 @@ pub unsafe fn pick_next_task(
     // Standard selection. A runqueue may transiently contain a stale entry
     // after concurrent wakeup/preemption; pop it and continue
     // instead of falling back to idle when a runnable parent is waiting behind.
-    for _ in 0..MAX_PICK_SKIP_SCAN {
+    for _ in 0..rq.nr_running_usize() + 32 {
         match rq.pick_next() {
             None => return PickResult::GoIdle,
             Some(next) => {

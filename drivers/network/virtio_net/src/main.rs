@@ -59,6 +59,8 @@ struct VirtioHardware {
     rx_base_iova: u64,
     tx_base_iova: u64,
     hdr_size: usize,
+    /// Unused bytes at the start of each page.
+    skipped: usize,
     pool_count: usize,
     online: bool,
     pool_ready: bool,
@@ -90,6 +92,7 @@ impl VirtioHardware {
             rx_base_iova: 0,
             tx_base_iova: 0,
             hdr_size: config::VIRTIO_NET_HDR_SIZE_MODERN,
+            skipped: 0,
             pool_count: 0,
             online: false,
             pool_ready: false,
@@ -148,6 +151,7 @@ impl VirtioHardware {
         // SAFETY: caller ensures PCI MMIO and virtqueue allocations are valid.
         unsafe {
             self.reset_device()?;
+            pci::start_dma()?;
             self.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
             self.set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
@@ -266,7 +270,7 @@ impl VirtioHardware {
         }
     }
 
-    fn apply_driver_init(&mut self, init: net::DriverInitMsg, state: &mut net::VirtioNet) {
+    fn apply_driver_init(&mut self, mut init: net::DriverInitMsg, state: &mut net::VirtioNet) {
         if init.opcode != net::NET_CTRL_DRIVER_INIT {
             return;
         }
@@ -276,9 +280,15 @@ impl VirtioHardware {
             || init.rx_base_iova % PAGE_SIZE as u64 != 0
             || init.tx_base_iova % PAGE_SIZE as u64 != 0
             || init.pool_count == 0
+            || !(config::VIRTIO_NET_HDR_SIZE_MODERN..PAGE_SIZE / 2).contains(&(init.hdr_size as usize))
         {
             return;
         }
+        // The header of VirtIO comes just before the packet, wherever the packet starts in its page.
+        self.skipped = init.hdr_size as usize - config::VIRTIO_NET_HDR_SIZE_MODERN;
+        init.rx_base_iova += self.skipped as u64;
+        init.tx_base_iova += self.skipped as u64;
+        init.hdr_size = config::VIRTIO_NET_HDR_SIZE_MODERN as u32;
         let reinit = self.online && (self.pool_ready || self.rx_queue.free_count < self.rx_queue.queue_size);
         if reinit {
             // Re-initializing after network_server restart (e.g., ExoPhoenix COLD_RESPAWN):
@@ -343,7 +353,7 @@ impl VirtioHardware {
             return Err(syscall::ENODEV);
         }
         let addr = self.rx_base_iova + (pool_idx as usize * PAGE_SIZE) as u64;
-        let bufs = [(addr, PAGE_SIZE as u32, VIRTQ_DESC_F_WRITE)];
+        let bufs = [(addr, (PAGE_SIZE - self.skipped) as u32, VIRTQ_DESC_F_WRITE)];
         let head = unsafe {
             self.rx_queue
                 .add_chain(&bufs)
@@ -359,7 +369,7 @@ impl VirtioHardware {
         }
         let total_len = (len as usize)
             .saturating_add(self.hdr_size)
-            .min(PAGE_SIZE)
+            .min(PAGE_SIZE - self.skipped)
             .max(self.hdr_size);
         let addr = self.tx_base_iova + (pool_idx as usize * PAGE_SIZE) as u64;
         let bufs = [(addr, total_len as u32, 0)];
@@ -372,9 +382,16 @@ impl VirtioHardware {
             if !self.saw_tx {
                 self.saw_tx = true;
             }
-            Virtqueue::notify(self.tx_notify, TX_QUEUE);
         }
         Ok(())
+    }
+
+    /// Tells the card that there are packets to send, once for all of them.
+    fn start_sending(&self) {
+        if self.online {
+            // SAFETY: the card is online, so its register is mapped.
+            unsafe { Virtqueue::notify(self.tx_notify, TX_QUEUE) };
+        }
     }
 
     fn poll(&mut self, state: &mut net::VirtioNet) {
@@ -546,12 +563,15 @@ pub extern "C" fn _start() -> ! {
                             request.payload.as_ptr() as *const TxSubmitMsg
                         );
                         if msg.opcode == NET_CTRL_TX_SUBMIT {
-                            let _ = VIRTIO_NET.queue_tx_from_network(msg.pool_idx, msg.len);
-                            while let Some(tx) = VIRTIO_NET.pop_tx_pending() {
-                                if VIRTIO_HW.submit_tx(tx.pool_idx, tx.len).is_err() {
-                                    send_single_tx_complete(tx.pool_idx);
+                            for packet in msg.packets() {
+                                let _ = VIRTIO_NET.queue_tx_from_network(packet.pool_idx, packet.len);
+                                while let Some(tx) = VIRTIO_NET.pop_tx_pending() {
+                                    if VIRTIO_HW.submit_tx(tx.pool_idx, tx.len).is_err() {
+                                        send_single_tx_complete(tx.pool_idx);
+                                    }
                                 }
                             }
+                            VIRTIO_HW.start_sending();
                         }
                     }
                     _ => {}
@@ -724,4 +744,4 @@ fn debug_errno(prefix: &[u8], err: i64) {
     debug_write(b"\n");
 }
 
-exo_syscall_abi::ring1_panic_exit_handler!(b"");
+exo_syscall_abi::ring1_nostd_panic_handler!(b"");

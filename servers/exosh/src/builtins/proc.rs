@@ -96,7 +96,7 @@ pub fn cmd_time(rest: &[u8], state: &mut ShellState) {
     }
 
     let start = monotonic_ns();
-    run_command(command, state);
+    crate::shell::run_text(&std::string::String::from_utf8_lossy(command), state);
     let end = monotonic_ns();
     match (start, end) {
         (Some(a), Some(b)) if b >= a => {
@@ -105,21 +105,6 @@ pub fn cmd_time(rest: &[u8], state: &mut ShellState) {
             write_all(b"\n");
         }
         _ => write_all(b"real unavailable\n"),
-    }
-}
-
-pub fn cmd_sleep(rest: &[u8]) {
-    let (arg, _) = next_arg(rest);
-    if arg.is_empty() {
-        write_all(b"sleep: usage: sleep <ms>\n");
-        return;
-    }
-    let Some(ms) = parse_u64(arg) else {
-        write_all(b"sleep: invalid milliseconds\n");
-        return;
-    };
-    if sleep_ms_interruptible(ms) {
-        write_all(b"^C\n");
     }
 }
 
@@ -296,32 +281,20 @@ pub fn cmd_ipc_stat() {
     }
 }
 
-pub fn reboot_with_cmd(label: &[u8], cmd: u64) {
-    let sync_rc = unsafe { syscall::syscall0(syscall::SYS_SYNC) };
-    if sync_rc < 0 {
-        print_errno(b"sync", sync_rc);
-        return;
-    }
-
-    let rc = unsafe {
-        syscall::syscall4(
-            syscall::SYS_REBOOT,
-            syscall::LINUX_REBOOT_MAGIC1,
-            syscall::LINUX_REBOOT_MAGIC2,
-            cmd,
-            0,
-        )
-    };
+/// Only `init` may stop the machine, after the servers: it is asked by a signal.
+fn ask_init(label: &[u8], signal: u64) {
+    // SAFETY: `SYS_KILL` takes only integers.
+    let rc = unsafe { syscall::syscall2(syscall::SYS_KILL, 1, signal) };
     if rc < 0 {
         print_errno(label, rc);
     }
 }
 
 pub fn cmd_shutdown() {
-    reboot_with_cmd(b"shutdown", syscall::RB_POWER_OFF);
+    ask_init(b"shutdown", SIGTERM);
 }
 
 pub fn cmd_reboot() {
-    reboot_with_cmd(b"reboot", syscall::RB_AUTOBOOT);
+    ask_init(b"reboot", SIGINT);
 }
 

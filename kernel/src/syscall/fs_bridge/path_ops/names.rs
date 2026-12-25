@@ -20,7 +20,7 @@ use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::path::path_component::PathComponent;
 use crate::fs::exofs::path::symlink::invalidate_symlink;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
-use crate::fs::exofs::syscall::{blob_names, object_store};
+use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
 
 /// Files that were given a second name since the boot.
 static LINKED_BLOBS: Mutex<BTreeSet<BlobId>> = Mutex::new(BTreeSet::new());
@@ -32,8 +32,7 @@ pub fn forget_ram_state() {
     DEFERRED_UNLINK_BLOBS.lock().clear();
     NEXT_UNLINK_GEN.store(1, core::sync::atomic::Ordering::Relaxed);
     SHARED_BLOB_FRAMES.lock().clear();
-    FILE_MODE_TABLE.lock().clear();
-    FILE_TIMES_TABLE.lock().clear();
+    crate::fs::exofs::syscall::attributes::forget_all();
     BLOB_EXEC_POLICY.lock().clear();
     crate::syscall::fs_bridge::cwd::forget_dir_paths();
 }
@@ -52,8 +51,7 @@ pub fn name_new_blob(
 /// Removes everything known in RAM about a blob.
 fn forget_content(blob: &BlobId) {
     BLOB_CACHE.invalidate(blob);
-    remove_mode(blob);
-    remove_times(blob);
+    forget_rights(blob);
 }
 
 /// Blob to change when the file `path` is about to be written.
@@ -76,8 +74,8 @@ pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobI
     let content = if keep_content { snapshot_blob(&blob)? } else { Vec::new() };
     let new = allocate_fresh_file_blob(path)?;
     BLOB_CACHE.insert_dirty(new, content).map_err(exofs_to_bridge_error)?;
-    if let Some(mode) = stored_mode(&blob) {
-        upsert_mode(new, mode);
+    if let Some(rights) = attributes::get(&blob) {
+        attributes::update(new, |new| *new = rights);
     }
     note_written_file(path, new);
     name_new_blob(&parent, &leaf, new, kind)?;

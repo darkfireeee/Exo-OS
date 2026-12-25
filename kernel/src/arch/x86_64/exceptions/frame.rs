@@ -154,18 +154,27 @@ pub fn queue_signal_for_current(sig: crate::process::signal::Signal) {
     // by scheduler for this CPU, alive during handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     let pid = crate::process::core::pid::Pid(tcb.pid.0);
-    let _ = crate::process::signal::delivery::send_signal_to_pid(pid, sig);
+    crate::process::signal::delivery::force_signal(pid, tcb.tid, sig);
 }
 
-/// DIAG-UD1/GP1 (bisect init termination): complete dump of fatal userspace
-/// exception — same format as <SEGV> DIAG-25 marker from do_page_fault:
-/// pid, rip, rsp, ripb (8 IN-MEMORY bytes at RIP: leading `0f 0b` = genuine
-/// compiled `ud2`; random bytes = corrupted indirect jump #25), key
-/// registers, and 8 user stack words (return address chain).
+/// Reports the fault of a program: who, where, the 8 bytes there, the registers and the top of the stack.
+/// `address`: that of a page fault.
 ///
-/// Guarded volatile reads: only if address is in plausible user range —
-/// unguarded read would re-fault in kernel and corrupt the dump.
-pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
+/// Reads go through the page tables of the program: what is not there is not shown, and never faults.
+pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame, address: Option<u64>) {
+    // A program can fault as often as it wants: it must not fill the journal, nor slow the others.
+    const PERIOD_NS: u64 = 1_000_000_000;
+    const PER_PERIOD: u64 = 8;
+    static NEXT_NS: AtomicU64 = AtomicU64::new(0);
+    static REPORTS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::scheduler::timer::monotonic_ns();
+    if now >= NEXT_NS.load(Ordering::Relaxed) {
+        NEXT_NS.store(now + PERIOD_NS, Ordering::Relaxed);
+        REPORTS.store(0, Ordering::Relaxed);
+    }
+    if REPORTS.fetch_add(1, Ordering::Relaxed) >= PER_PERIOD {
+        return;
+    }
     let out = crate::arch::x86_64::terminal::debug_write;
     let hex = |val: u64| {
         let lut = b"0123456789abcdef";
@@ -206,16 +215,21 @@ pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
         out(&d[i..]);
     }
 
+    if let Some(address) = address {
+        out(b" cr2=");
+        out(&hex(address));
+        out(b" err=");
+        out(&hex(frame.error_code));
+    }
     out(b" rip=");
     out(&hex(frame.rip));
     out(b" rsp=");
     out(&hex(frame.rsp));
-    // Bytes at RIP: protected by fixup to avoid nested #PF (T1-025 FIX).
+    // Bytes at RIP: nothing is read if they cannot be.
     let mut rb = 0u64;
-    let cpu = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
     if frame.rip >= 0x1000 && frame.rip < 0x0000_8000_0000_0000 {
         let mut buf = [0u8; 8];
-        if crate::syscall::fixup::copy_from_user_safe(buf.as_mut_ptr(), frame.rip as *const u8, 8, cpu) {
+        if crate::syscall::validation::copy_from_user(buf.as_mut_ptr(), frame.rip as *const u8, 8).is_ok() {
             rb = u64::from_le_bytes(buf);
         }
     }
@@ -223,6 +237,8 @@ pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
     out(&hex(rb));
     out(b" rax=");
     out(&hex(frame.rax));
+    out(b" rbx=");
+    out(&hex(frame.rbx));
     out(b" rcx=");
     out(&hex(frame.rcx));
     out(b" rdx=");
@@ -233,10 +249,6 @@ pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
     out(&hex(frame.rdi));
     out(b" rbp=");
     out(&hex(frame.rbp));
-    // DIAG-V8 (SEGV run 9): r8-r15 were missing from dump — faulting
-    // instruction BASE register ([rbx-0x82]/[rbp-0x82]/[r8..15+disp]) is
-    // likely among them. Without them, impossible to distinguish between "dereferenced
-    // syscall return -11" and "pointer reloaded from zeroed stack".
     out(b" r8=");
     out(&hex(frame.r8));
     out(b" r9=");
@@ -253,22 +265,22 @@ pub fn diag_user_exception_dump(tag: &[u8], frame: &ExceptionFrame) {
     out(&hex(frame.r14));
     out(b" r15=");
     out(&hex(frame.r15));
-    // 8 user stack words at RSP: return address chain — protected by fixup (T1-025 FIX).
+    // 8 user stack words at RSP: return address chain.
     out(b" stk=");
     if frame.rsp >= 0x1000 && frame.rsp < 0x0000_8000_0000_0000 {
         let mut words = [0u64; 8];
-        if crate::syscall::fixup::copy_from_user_safe(words.as_mut_ptr() as *mut u8, frame.rsp as *const u8, 64, cpu) {
+        if crate::syscall::validation::copy_from_user(words.as_mut_ptr() as *mut u8, frame.rsp as *const u8, 64).is_ok() {
             for &w in &words {
                 out(&hex(w));
                 out(b" ");
             }
         }
     }
-    // Extended DIAG-UD1/SEGV (run 5): 16 bytes at RDI — protected by fixup (T1-025 FIX).
+    // 16 bytes at RDI.
     out(b" rdib=");
     if frame.rdi >= 0x1000 && frame.rdi < 0x0000_8000_0000_0000 {
         let mut bytes = [0u8; 16];
-        if crate::syscall::fixup::copy_from_user_safe(bytes.as_mut_ptr(), frame.rdi as *const u8, 16, cpu) {
+        if crate::syscall::validation::copy_from_user(bytes.as_mut_ptr(), frame.rdi as *const u8, 16).is_ok() {
             let lut = b"0123456789abcdef";
             for &byte in &bytes {
                 out(&[lut[(byte >> 4) as usize], lut[(byte & 0xf) as usize]]);

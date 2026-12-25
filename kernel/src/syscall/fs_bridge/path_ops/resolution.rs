@@ -221,11 +221,13 @@ pub fn resolve_dirfd_path(
     let entry = crate::fs::exofs::syscall::object_fd::OBJECT_TABLE
         .get(resolved.handle)
         .map_err(exofs_to_bridge_error)?;
-    if !blob_is_directory_by_id(&entry.blob_id) {
-        return Err(FsBridgeError::NotDir);
-    }
-    let base = crate::syscall::fs_bridge::cwd::dir_path_for_blob(&entry.blob_id)
-        .ok_or(FsBridgeError::NotFound)?;
+    let base = match removable::opened(&entry.blob_id) {
+        Some((place, true)) => place.full_path(),
+        Some(_) => return Err(FsBridgeError::NotDir),
+        None if !blob_is_directory_by_id(&entry.blob_id) => return Err(FsBridgeError::NotDir),
+        None => crate::syscall::fs_bridge::cwd::dir_path_for_blob(&entry.blob_id)
+            .ok_or(FsBridgeError::NotFound)?,
+    };
     let mut joined = Vec::new();
     joined
         .try_reserve(base.len() + 1 + path.len())
@@ -387,23 +389,26 @@ pub fn path_entry(path: &[u8]) -> Result<(BlobId, u8), FsBridgeError> {
     find_in_directory(&directory_blob(&parent_path)?, &leaf)?.ok_or(FsBridgeError::NotFound)
 }
 
+/// The path from the root, without `.` nor `..`. Links are not followed.
+pub fn absolute_path(path: &[u8]) -> Result<PathComponentBuf, FsBridgeError> {
+    if path.starts_with(b"/") {
+        return normalize_path_buf(path);
+    }
+    let pid = crate::syscall::fast_path::syscall_current_pid();
+    let mut full_path = crate::syscall::fs_bridge::cwd::current_cwd_for_pid(pid);
+    if !full_path.ends_with(b"/") {
+        full_path.push(b'/');
+    }
+    full_path.extend_from_slice(path);
+    normalize_path_buf(&full_path)
+}
+
 pub fn resolve_path_with_symlinks(
     path: &[u8],
     follow_last: bool,
     allow_missing_final: bool,
 ) -> Result<Vec<u8>, FsBridgeError> {
-    let mut pending = if !path.starts_with(b"/") {
-        let pid = crate::syscall::fast_path::syscall_current_pid();
-        let cwd = crate::syscall::fs_bridge::cwd::current_cwd_for_pid(pid);
-        let mut full_path = cwd;
-        if !full_path.ends_with(b"/") {
-            full_path.push(b'/');
-        }
-        full_path.extend_from_slice(path);
-        normalize_path_buf(&full_path)?
-    } else {
-        normalize_path_buf(path)?
-    };
+    let mut pending = absolute_path(path)?;
     let root = blob_id_for_path(b"/")?;
     let mut resolved = PathComponentBuf::new();
     // Directory that `resolved` leads to.
@@ -415,6 +420,10 @@ pub fn resolve_path_with_symlinks(
 
     while idx < pending.len() {
         let comp = pending.as_slice()[idx].clone();
+        if idx == 1 && removable::is_mount_point(resolved.as_slice()[0].as_bytes(), comp.as_bytes()) {
+            // ExoFS knows nothing of what follows, and there are no links there.
+            return path_buf_to_bytes(&pending);
+        }
         let (blob_id, kind) = match find_in_directory(&directory, &comp)? {
             Some(entry) => entry,
             None => {

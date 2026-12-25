@@ -1,11 +1,11 @@
-//! Detects a boot CPU stuck in Ring 0 (all tasks run on the BSP).
+//! Detects a processor stuck in the kernel.
 //!
-//! **Interrupts off.** The BSP no longer sees its own timer, so another CPU has to notice. The
-//! first AP, otherwise idle, checks every second that the BSP heartbeat moves. After
-//! `STALL_CHECKS` checks without progress it sends an NMI, which `cli` does not mask. A machine
-//! with a single CPU has no watcher: the boot log says so.
+//! **Interrupts off.** It no longer sees its own timer, so another one has to notice. All the
+//! others soon wait for it to leave the kernel (`kernel_lock.rs`): the first that has seen no sign
+//! of life for `STALL_MS` sends it an NMI, which `cli` does not mask. A machine with a single
+//! processor has nobody to notice: the boot log says so.
 //!
-//! **Interrupts on.** The BSP timer still runs and sees one task stay in the kernel for
+//! **Interrupts on.** Its timer still runs and sees one task stay in the kernel for
 //! `STALL_TICKS` ticks, without a system call, a context switch or a return to user mode.
 //!
 //! Either way the interrupt returns into [`stalled_entry`] on the stuck task's own stack, where
@@ -13,55 +13,31 @@
 //! interrupts on, a task that cannot be killed is reported and left alone, as it may still finish.
 
 use crate::arch::x86_64::apic::{ipi, local_apic};
+use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::exceptions::ExceptionFrame;
-use crate::arch::x86_64::smp::{init::smp_cpu_count, percpu};
+use crate::arch::x86_64::smp::{init::smp_cpu_count, kernel_lock, percpu};
 use crate::arch::x86_64::terminal::debug_write;
-use crate::arch::x86_64::{halt_cpu, idt, syscall};
-use crate::exophoenix::{ssr, task_kill};
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::arch::x86_64::{halt_cpu, syscall};
+use crate::exophoenix::task_kill;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
-const WATCHED_CPU: u32 = 0;
-const WATCHER_CPU: u32 = 1;
-const CHECK_PERIOD_US: u64 = 1_000_000;
 /// A whole system call runs with interrupts off, so the threshold must exceed the longest one.
 /// 10 s is also the threshold of the Linux hard lockup detector.
-const STALL_CHECKS: u32 = 10;
+const STALL_MS: u64 = 10_000;
 /// The same delay in scheduler ticks.
-const STALL_TICKS: u32 = (STALL_CHECKS as u64 * CHECK_PERIOD_US / local_apic::SCHEDULER_TICK_US) as u32;
+const STALL_TICKS: u32 = (STALL_MS * 1_000 / local_apic::SCHEDULER_TICK_US) as u32;
 
 const DEADLOCK: u64 = 0;
 const KERNEL_LOOP: u64 = 1;
+const NOBODY: u32 = u32::MAX;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static NMI_PENDING: AtomicBool = AtomicBool::new(false);
-static HEARTBEAT: Mutex<Heartbeat> = Mutex::new(Heartbeat::new());
-static KERNEL_STAY: Mutex<KernelStay> = Mutex::new(KernelStay::new());
+/// The processor that the NMI on its way is for.
+static NMI_TARGET: AtomicU32 = AtomicU32::new(NOBODY);
+static KERNEL_STAY: [Mutex<KernelStay>; percpu::MAX_CPUS] = [const { Mutex::new(KernelStay::new()) }; percpu::MAX_CPUS];
 
-/// Progress of the BSP heartbeat, seen by the watcher.
-struct Heartbeat {
-    last: Option<u64>,
-    /// `None` until the heartbeat moves for the first time.
-    unchanged: Option<u32>,
-}
-
-impl Heartbeat {
-    const fn new() -> Self {
-        Self { last: None, unchanged: None }
-    }
-
-    /// Records one check. Returns `true` once per stall, when the threshold is reached.
-    fn stalled(&mut self, beat: u64) -> bool {
-        match self.last.replace(beat) {
-            None => {}
-            Some(last) if last != beat => self.unchanged = Some(0),
-            Some(_) => self.unchanged = self.unchanged.map(|n| n.saturating_add(1)),
-        }
-        self.unchanged == Some(STALL_CHECKS)
-    }
-}
-
-/// What changes as soon as the BSP does something else than one endless piece of kernel code.
+/// What changes as soon as a processor does something else than one endless piece of kernel code.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Progress {
     task: u64,
@@ -81,7 +57,7 @@ impl Progress {
     }
 }
 
-/// How long the BSP has been in the kernel for the same piece of work.
+/// How long a processor has been in the kernel for the same piece of work.
 struct KernelStay {
     work: Option<Progress>,
     ticks: u32,
@@ -104,14 +80,13 @@ impl KernelStay {
     }
 }
 
-/// Starts the watch. Called by the BSP at the end of boot.
+/// Starts the watch. Called by the first processor at the end of boot.
 pub fn start() {
-    if smp_cpu_count() <= WATCHER_CPU {
+    if smp_cpu_count() <= 1 {
         debug_write("[ExoPhoenix] un seul cœur : blocages non surveillés\n".as_bytes());
         return;
     }
     ENABLED.store(true, Ordering::Release);
-    ipi::send_ipi_wakeup(percpu::per_cpu(WATCHER_CPU as usize).lapic_id as u32);
 }
 
 /// Ends the watch: the kernel is about to halt on purpose.
@@ -119,45 +94,38 @@ pub fn stop() {
     ENABLED.store(false, Ordering::Release);
 }
 
-/// True when `cpu_id` must start its watch timer.
-pub fn wants_watcher(cpu_id: u32) -> bool {
-    cpu_id == WATCHER_CPU && ENABLED.load(Ordering::Acquire)
-}
-
-/// Arms the first check on the current CPU.
-pub fn arm_watcher() {
-    local_apic::init_timer(idt::VEC_IRQ_TIMER, CHECK_PERIOD_US);
-}
-
-/// Timer interrupt of the watcher CPU.
-pub fn on_timer() {
-    if !ENABLED.load(Ordering::Acquire) {
+/// Called again and again by a processor that waits for the one in the kernel.
+#[inline]
+pub fn check_owner() {
+    if kernel_lock::silence() < tsc::tsc_ms_to_cycles(STALL_MS) || !ENABLED.load(Ordering::Acquire) {
         return;
     }
-    if HEARTBEAT.lock().stalled(ssr::read_kernel_a_heartbeat()) {
-        NMI_PENDING.store(true, Ordering::Release);
-        ipi::send_ipi_nmi(percpu::per_cpu(WATCHED_CPU as usize).lapic_id as u32);
+    if let Some(cpu) = kernel_lock::owner() {
+        // The next one, if this is not enough, in `STALL_MS`.
+        kernel_lock::sign_of_life();
+        NMI_TARGET.store(cpu, Ordering::Release);
+        ipi::send_ipi_nmi(percpu::per_cpu(cpu as usize).lapic_id as u32);
     }
-    local_apic::rearm_timer_us(CHECK_PERIOD_US);
 }
 
-/// NMI hook. Returns `true` when the NMI came from the watcher.
+/// NMI hook. Returns `true` when the NMI came from [`check_owner`].
 pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
-    if percpu::try_current_cpu_id() != Some(WATCHED_CPU)
-        || !NMI_PENDING.swap(false, Ordering::AcqRel)
-    {
+    let Some(me) = percpu::try_current_cpu_id() else { return false };
+    if NMI_TARGET.compare_exchange(me, NOBODY, Ordering::AcqRel, Ordering::Relaxed).is_err() {
         return false;
     }
-    if frame.from_kernel() {
+    // It may have left the kernel in the meantime.
+    if frame.from_kernel() && kernel_lock::owner() == Some(me) {
         return_into_stalled_entry(frame, DEADLOCK);
     }
     true
 }
 
-/// Timer interrupt of the BSP, called once it has left its `InterruptScope`.
-pub fn on_bsp_tick(frame: &mut ExceptionFrame) {
+/// Timer interrupt of the processor `cpu`, called once it has left its `InterruptScope`.
+pub fn on_tick(cpu: u32, frame: &mut ExceptionFrame) {
+    kernel_lock::sign_of_life();
     let work = if frame.from_kernel() { Progress::current() } else { None };
-    if !KERNEL_STAY.lock().too_long(work) {
+    if !KERNEL_STAY[cpu as usize].lock().too_long(work) {
         return;
     }
     match task_kill::can_kill_current() {
@@ -197,35 +165,6 @@ extern "C" fn stalled_entry(rip: u64, kind: u64) -> ! {
 mod tests {
     use super::*;
 
-    /// Feeds the same heartbeat `n` times and returns how many times a stall was reported.
-    fn repeat(watch: &mut Heartbeat, beat: u64, n: u32) -> usize {
-        (0..n).filter(|_| watch.stalled(beat)).count()
-    }
-
-    #[test]
-    fn moving_heartbeat_is_never_a_stall() {
-        let mut watch = Heartbeat::new();
-        assert_eq!((0..100).filter(|&beat| watch.stalled(beat)).count(), 0);
-    }
-
-    #[test]
-    fn frozen_heartbeat_is_reported_once_at_the_threshold() {
-        let mut watch = Heartbeat::new();
-        assert!(!watch.stalled(1) && !watch.stalled(2));
-        assert_eq!(repeat(&mut watch, 2, STALL_CHECKS - 1), 0);
-        assert!(watch.stalled(2));
-        assert_eq!(repeat(&mut watch, 2, 100), 0);
-    }
-
-    #[test]
-    fn a_second_stall_is_reported_after_a_recovery() {
-        let mut watch = Heartbeat::new();
-        assert!(!watch.stalled(1) && !watch.stalled(2));
-        assert_eq!(repeat(&mut watch, 2, 50), 1);
-        assert!(!watch.stalled(3));
-        assert_eq!(repeat(&mut watch, 3, 50), 1);
-    }
-
     const TASK: Progress = Progress { task: 0x1000, syscalls: 5, switches: 9 };
 
     /// Ticks spent in the kernel without progress before a report, over `n` ticks.
@@ -260,12 +199,5 @@ mod tests {
             assert!(!busy.too_long(Some(next)));
             assert_eq!(first_report(&mut busy, STALL_TICKS), None);
         }
-    }
-
-    #[test]
-    fn heartbeat_that_never_started_is_not_a_stall() {
-        // Whatever the SSR held before the scheduler timer started.
-        let mut watch = Heartbeat::new();
-        assert_eq!(repeat(&mut watch, 0xDEAD_BEEF, 100), 0);
     }
 }

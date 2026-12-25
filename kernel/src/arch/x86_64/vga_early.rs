@@ -2,8 +2,7 @@
 //
 // Minimal 80×25 VGA text display — available from boot (before drivers).
 //
-// Direct access to physical VGA buffer 0xB8000 via the 0..1 GiB identity map
-// set up by the bootloader trampoline. No initialization required.
+// Direct access to physical VGA buffer 0xB8000 via the physmap. No initialization required.
 //
 // Used for:
 //   - Displaying boot status on screen (Phase 1 "graphical tester")
@@ -16,8 +15,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-/// Physical 0xB8000 VGA text buffer — accessible via identity map.
-const VGA_BASE: usize = 0xB8000;
+/// The VGA text buffer, in the physmap: both boot loaders map its first GiB.
+#[inline(always)]
+fn vga_base() -> *mut u8 {
+    crate::memory::core::phys_to_virt(crate::memory::core::PhysAddr::new(0xB8000)).as_u64() as *mut u8
+}
 const VGA_COLS: usize = 80;
 const VGA_ROWS: usize = 25;
 
@@ -53,16 +55,14 @@ static VGA_ROW: AtomicUsize = AtomicUsize::new(0);
 
 /// Writes a VGA cell (char + attribute) at position (col, row).
 ///
-/// SAFETY: VGA_BASE is in the identity map (trampoline 0..1 GiB) always
-///         active during boot. Valid from `_start64` until the first
-///         explicit remap of this region (never done in Phase 1).
+/// SAFETY: the place is checked below, and the buffer stays mapped.
 #[inline(always)]
 unsafe fn put_cell(col: usize, row: usize, ch: u8, attribute: u8) {
     if col >= VGA_COLS || row >= VGA_ROWS {
         return;
     }
     let offset = (row * VGA_COLS + col) * 2;
-    let ptr = (VGA_BASE + offset) as *mut u8;
+    let ptr = vga_base().add(offset);
     core::ptr::write_volatile(ptr, ch);
     core::ptr::write_volatile(ptr.add(1), attribute);
 }
@@ -84,9 +84,9 @@ pub fn clear(background: u8) {
 
 /// Scrolls the screen up by one line and clears the last line.
 fn scroll(attribute: u8) {
-    // SAFETY: VGA_BASE accessible via identity map
+    // SAFETY: inside the text buffer.
     unsafe {
-        let base = VGA_BASE as *mut u8;
+        let base = vga_base();
         // Copy lines 1..ROWS to 0..ROWS-1
         core::ptr::copy(base.add(VGA_COLS * 2), base, (VGA_ROWS - 1) * VGA_COLS * 2);
         // Clear the last line
@@ -166,6 +166,14 @@ pub fn write_centered(s: &str, attribute: u8) {
     write_str(s, attribute);
     // Move to next line
     write_char(b'\n', attribute);
+}
+
+/// Fills a line with spaces.
+pub fn blank_row(row: usize, attribute: u8) {
+    for col in 0..VGA_COLS {
+        // SAFETY: `put_cell` checks the place.
+        unsafe { put_cell(col, row, b' ', attribute) };
+    }
 }
 
 /// Writes a horizontal line (character '─' = 0xC4 in CP437).

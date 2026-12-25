@@ -25,6 +25,8 @@ chaque frontière du système a été attaquée.
 
 ## 2. Point de départ, mesuré
 
+Ce qui manque à chaque module, avec les priorités : [MANQUES-PAR-MODULE.md](MANQUES-PAR-MODULE.md).
+
 Mesure du 23 décembre 2026 au commit `332ca5f`, **avant la fusion du correctif ExoFS** (qui a ajouté
 environ 85 tests au système de fichiers). Sur les fichiers Rust suivis par git, hors code
 importé (`libs/vendors`, `libs/wayland-rs`, `library`). Un test est une fonction `#[test]`. Un fichier
@@ -206,7 +208,7 @@ Dans `main` depuis le 23 décembre 2026 : `servers/network_server` (sur `smoltcp
 (`net_policy_server`) et TLS 1.3 client et serveur. `scripts/qemu/run_network_check.py` les vérifie ensemble,
 y compris après une bascule ExoPhoenix et après la mort de chaque processus réseau.
 
-*À développer :* IPv6, mTLS, barrière dans les pilotes. Exigences pour chaque ajout :
+*À développer :* mTLS, barrière dans les pilotes. Exigences pour chaque ajout :
 
 - chaque format de paquet lu a son test aléatoire ;
 - aucune taille ni aucun compteur venu du réseau n'est utilisé sans contrôle ;

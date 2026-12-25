@@ -136,6 +136,7 @@ pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, arg: u64, _a5: u64, _a6: u
     }
 
     use crate::syscall::fs_bridge;
+    crate::journal::stop();
     // Best-effort filesystem sync: never abort a legitimate PID 1 shutdown/reboot on sync failure.
     let _ = fs_bridge::fs_sync(caller);
 

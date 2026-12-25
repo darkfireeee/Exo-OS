@@ -26,6 +26,8 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
+use crate::process::core::pid::PID_BITMAP_WORDS;
+
 /// Ring capacity (power of 2). 256 events awaiting drain.
 const RING_SIZE: usize = 256;
 
@@ -38,6 +40,8 @@ pub mod event_type {
     pub const NETWORK: u8 = 3;
     pub const IPC: u8 = 4;
     pub const CAPABILITY: u8 = 5;
+    /// The process has ended: its number will be given to another one.
+    pub const GONE: u8 = 6;
 }
 
 /// Threat level — mirrors `engine::ThreatLevel` on exo_shield side.
@@ -118,29 +122,55 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Total pushed events.
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 
+/// The processes that exo_shield has heard of, one bit each. Only their end is told: programs that start and end by
+/// thousands must not fill the ring.
+static KNOWN: [AtomicU64; PID_BITMAP_WORDS] = [const { AtomicU64::new(0) }; PID_BITMAP_WORDS];
+
+fn known(pid: u32) -> Option<(&'static AtomicU64, u64)> {
+    KNOWN.get(pid as usize / 64).map(|word| (word, 1 << (pid % 64)))
+}
+
+/// exo_shield has a reason to remember this process.
+pub fn remember(pid: u32) {
+    if let Some((word, bit)) = known(pid) {
+        word.fetch_or(bit, Ordering::Relaxed);
+    }
+}
+
+/// Tells exo_shield to forget a process, before its number serves again: the next one has done nothing. Called at
+/// the end of a process, and again when its number is given, in case the ring was full.
+pub fn forget(pid: u32) {
+    if let Some((word, bit)) = known(pid).filter(|(word, bit)| word.load(Ordering::Relaxed) & bit != 0) {
+        if push(ShieldEvent::new(pid, event_type::GONE, severity::LOW, 0, 0, 0)) {
+            word.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Pushes a security event to the shield. **Non-blocking, best-effort**:
-/// if ring is full, the newest event is DROPPED (counted). Never panics
+/// if ring is full, the newest event is DROPPED (counted), and the answer is false. Never panics
 /// (RULE SHIELDFEED-01). Safe from any non-NMI context.
-pub fn push(mut ev: ShieldEvent) {
+pub fn push(mut ev: ShieldEvent) -> bool {
     let mut ring = RING.lock();
     let head = HEAD.load(Ordering::Relaxed);
     let tail = TAIL.load(Ordering::Acquire);
     if head.wrapping_sub(tail) >= RING_SIZE {
         DROPPED.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
     ev.seq = SEQ.fetch_add(1, Ordering::Relaxed);
     ring[head % RING_SIZE] = ev;
     HEAD.store(head.wrapping_add(1), Ordering::Release);
     PUSHED.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Push shortcut (avoids constructing a `ShieldEvent` at call site).
 #[inline]
 pub fn push_event(pid: u32, event_type: u8, severity: u8, opcode: u32, arg0: u64, arg1: u64) {
-    push(ShieldEvent::new(
-        pid, event_type, severity, opcode, arg0, arg1,
-    ));
+    if push(ShieldEvent::new(pid, event_type, severity, opcode, arg0, arg1)) {
+        remember(pid);
+    }
 }
 
 /// Drains up to `out.len()` events into `out`. Returns the number of copied items.
@@ -228,6 +258,28 @@ mod tests {
         assert_eq!(b.pid, 43);
         assert_eq!(b.severity, severity::CRITICAL);
         assert!(b.seq > a.seq, "seq monotone");
+    }
+
+    #[test]
+    fn the_end_of_a_known_process_is_told_once() {
+        reset();
+        forget(1234);
+        push_event(1234, event_type::MEMORY, severity::CRITICAL, 0, 0, 0);
+        forget(1234);
+        forget(1234);
+        forget(u32::MAX);
+        let mut out = [ShieldEvent::zero(); RING_SIZE];
+        let n = drain(&mut out);
+        let ends = out[..n].iter().filter(|e| e.pid == 1234).map(|e| e.event_type);
+        assert!(ends.eq([event_type::MEMORY, event_type::GONE]));
+        // With a full ring, it is told the next time.
+        push_event(1235, event_type::MEMORY, severity::CRITICAL, 0, 0, 0);
+        while push(ShieldEvent::zero()) {}
+        forget(1235);
+        reset();
+        forget(1235);
+        let n = drain(&mut out);
+        assert!(out[..n].iter().any(|e| (e.pid, e.event_type) == (1235, event_type::GONE)));
     }
 
     #[test]

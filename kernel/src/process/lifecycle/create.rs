@@ -38,7 +38,7 @@ use crate::process::lifecycle::exec::ElfLoadResult;
 use crate::scheduler::core::preempt::{PreemptGuard, MAX_CPUS};
 use crate::scheduler::core::runqueue::run_queue;
 use crate::scheduler::core::task::{CpuId, Priority, SchedPolicy, TaskState, ThreadId};
-use crate::scheduler::smp::topology::nr_cpus;
+use crate::scheduler::smp::placement::FIRST;
 
 #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
 fn debug_hex64(value: u64) {
@@ -144,24 +144,6 @@ impl Default for CreateParams {
     }
 }
 
-fn least_loaded_cpu() -> u32 {
-    let n = nr_cpus().clamp(1, MAX_CPUS);
-    let mut best_cpu = 0u32;
-    let mut best_load = usize::MAX;
-    let mut cpu = 0usize;
-    while cpu < n {
-        // SAFETY: cpu < nr_cpus() <= MAX_CPUS and run queues are initialized
-        // before process creation is allowed to enqueue user threads.
-        let load = unsafe { run_queue(CpuId(cpu as u32)) }.nr_running_usize();
-        if load < best_load {
-            best_load = load;
-            best_cpu = cpu as u32;
-        }
-        cpu += 1;
-    }
-    best_cpu
-}
-
 /// Creation handle — groups created objects to pass them atomically.
 pub struct ProcessHandle {
     /// Created process PID.
@@ -193,6 +175,7 @@ unsafe impl Send for ProcessHandle {}
 pub fn create_process(params: &CreateParams) -> Result<ProcessHandle, CreateError> {
     // 1. Allocate PID and TID.
     let pid_raw = PID_ALLOCATOR.alloc()?;
+    crate::security::shield_feed::forget(pid_raw);
     let tid_raw = TID_ALLOCATOR.alloc().map_err(|_| {
         // Free already allocated PID before returning error.
         PID_ALLOCATOR.free(pid_raw);
@@ -247,11 +230,7 @@ pub fn create_process(params: &CreateParams) -> Result<ProcessHandle, CreateErro
     // 5. Register TCB into target CPU run queue.
     {
         let _preempt = PreemptGuard::new();
-        let cpu_id = if params.target_cpu == 0 {
-            least_loaded_cpu()
-        } else {
-            params.target_cpu
-        };
+        let cpu_id = params.target_cpu;
         if cpu_id as usize >= MAX_CPUS {
             // Invalid CPU — clean up and return error.
             // Removing PCB from registry and dropping it frees thread_ptr and tid_raw.
@@ -262,6 +241,7 @@ pub fn create_process(params: &CreateParams) -> Result<ProcessHandle, CreateErro
         // SAFETY: cpu_id verified, thread_ptr valid, lifetime managed by lifecycle.
         unsafe {
             let tcb_ptr = NonNull::new_unchecked((*thread_ptr).tcb_ptr());
+            tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(cpu_id));
             run_queue(CpuId(cpu_id)).enqueue(tcb_ptr);
         }
     }
@@ -421,7 +401,8 @@ pub fn create_init_process_from_elf(elf: ElfLoadResult) -> Result<ProcessHandle,
         let _preempt = PreemptGuard::new();
         unsafe {
             let tcb_ptr = NonNull::new_unchecked((*thread_ptr).tcb_ptr());
-            run_queue(CpuId(least_loaded_cpu())).enqueue(tcb_ptr);
+            tcb_ptr.as_ref().set_cpu_affinity_single(FIRST);
+            run_queue(FIRST).enqueue(tcb_ptr);
         }
     }
 

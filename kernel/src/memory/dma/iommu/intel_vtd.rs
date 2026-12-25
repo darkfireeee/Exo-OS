@@ -75,7 +75,7 @@ pub mod vtd_fault_reason {
     pub const SLPT_RESERVED_BIT: u8 = 0x0C;
 }
 
-/// Reserved hardware VT-d Domain ID used exclusively for boot-essential passthrough devices.
+/// Reserved hardware VT-d Domain ID of passthrough devices. There are none: nothing gets it.
 /// Translated `IommuDomainId(d)` domains map to `d + VTD_TRANSLATED_DID_OFFSET` (`>= 2`)
 /// so translated domains never collide with Domain ID `0` or passthrough Domain ID `1`.
 pub const VTD_PASSTHROUGH_DOMAIN_ID: u16 = 1;
@@ -619,17 +619,6 @@ impl ContextEntry {
         self.lo = (sl_phys.as_u64() & 0xFFFF_FFFF_FFFF_F000) | Self::TT_TRANSLATED | Self::PRESENT;
         // hi[23:8] = Domain ID, hi[2:0] = AW
         self.hi = ((domain_id as u64) << 8) | (aw as u64 & 0x7);
-    }
-
-    /// Configures passthrough mode with a valid `CAP.SAGAW` Address Width (`aw`) and `domain_id`.
-    pub fn set_passthrough_with_aw(&mut self, domain_id: u16, aw: u8) {
-        self.lo = Self::TT_PASSTHROUGH | Self::PRESENT;
-        self.hi = ((domain_id as u64) << 8) | (aw as u64 & 0x7);
-    }
-
-    pub fn set_passthrough(&mut self) {
-        // Default 39-bit AGAW (AW=1) + Passthrough Domain ID 1.
-        self.set_passthrough_with_aw(VTD_PASSTHROUGH_DOMAIN_ID, 1);
     }
 }
 
@@ -1772,44 +1761,11 @@ impl IntelVtd {
 
 /// Identifies PCI network controllers (class `0x02` or VirtIO-Net legacy/modern IDs).
 ///
-/// Network controllers are NEVER permitted in VT-d boot passthrough; they must be
-/// confined inside a strict translated SLPT domain (`TT_TRANSLATED`) limited to
-/// authorized `NetGrant` DMA buffers (+ validated ACPI RMRR if any).
+/// They share one translated SLPT domain (`TT_TRANSLATED`), limited to authorized `NetGrant` DMA
+/// buffers (+ validated ACPI RMRR if any). Every other device has its own: `drivers/iommu/confine.rs`.
 #[inline]
 pub const fn is_pci_network_device(vendor_id: u16, device_id: u16, class_code: u8) -> bool {
     class_code == 0x02 || (vendor_id == 0x1AF4 && (device_id == 0x1000 || device_id == 0x1041))
-}
-
-/// Strict PCI device whitelist for VT-d boot passthrough.
-///
-/// Under deny-by-default hardware IOMMU policy:
-/// - EVERY unenumerated or unrecognized PCI BDF remains `ContextEntry::EMPTY`.
-/// - QEMU's `edu` DMA test device (`0x1234:0x11e8`) ALWAYS remains `ContextEntry::EMPTY`.
-/// - ALL PCI Network Controllers (`class_code == 0x02`, VirtIO-Net `0x1AF4:0x1000`/`0x1041`,
-///   Intel e1000 `0x8086:0x100E`, etc.) are EXCLUDED from passthrough and placed exclusively
-///   into a strict translated SLPT domain (`TT_TRANSLATED`) limited to `NetGrant` buffers.
-/// - Only boot-essential non-network devices (storage, display, bridges, audio, input, USB)
-///   receive boot passthrough while their Ring 1 translated domains are phased in.
-#[inline]
-pub const fn is_boot_trusted_pci_device(vendor_id: u16, device_id: u16, class_code: u8) -> bool {
-    if vendor_id == 0x0000 || vendor_id == 0xFFFF {
-        return false;
-    }
-    // Explicitly deny QEMU `edu` DMA attack-surface test device.
-    if vendor_id == 0x1234 && device_id == 0x11e8 {
-        return false;
-    }
-    // NEVER allow network controllers in hardware VT-d passthrough.
-    if is_pci_network_device(vendor_id, device_id, class_code) {
-        return false;
-    }
-    // Allow boot-essential non-network VirtIO PCI devices (blk, gpu, input, snd).
-    if vendor_id == 0x1AF4 {
-        return true;
-    }
-    // Allow standard boot-essential non-network PCI classes:
-    // 0x01=Mass Storage, 0x03=Display, 0x04=Audio, 0x06=Bridge, 0x09=Input, 0x0C=USB/Serial Bus.
-    matches!(class_code, 0x01 | 0x03 | 0x04 | 0x06 | 0x09 | 0x0C)
 }
 
 pub static INTEL_VTD: IntelVtd = IntelVtd::new();
@@ -1833,8 +1789,9 @@ fn resolve_pci_bridge_buses(bus: u8, dev: u8, func: u8) -> Option<(u8, u8)> {
 
 /// Parses the ACPI `DMAR` table (`DRHD` + `RMRR` + PCI Device Scopes), maps every DRHD MMIO
 /// page into `FIXMAP_VTD_BASE + idx`, installs static 4 KiB-aligned `RootTable` + `ContextTable`s
-/// (keeping `edu`, unknown BDFs, AND all PCI NICs out of passthrough), enables hardware DMA
-/// translation (`GCMD.SRTP` + `GCMD.TE`), and initializes `INTEL_VTD`.
+/// where no device is present, enables hardware DMA translation (`GCMD.SRTP` + `GCMD.TE`), and
+/// initializes `INTEL_VTD`. From then on a device reaches nothing, until somebody confines it to what
+/// it needs. None is let through: hardware that cannot do it (`ECAP.PT` clear) loses nothing.
 ///
 /// Returns the number of hardware DRHD units registered.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -1844,7 +1801,6 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
         acpi_phys_accessible, acpi_phys_ptr, acpi_read_unaligned, SdtHeader,
     };
     use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
-    use crate::exophoenix::stage0::{b_device, b_device_count};
     use crate::memory::core::{
         fixmap_slot_addr, Frame, PageFlags, VirtAddr, FIXMAP_VTD_BASE,
     };
@@ -1930,29 +1886,16 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
     let pt_ok = (0..registered).all(|i| INTEL_VTD.units[i].supports_passthrough());
     let aw = INTEL_VTD.preferred_aw();
 
-    // Locate any QEMU `edu` PCI DMA device (`0x1234:0x11e8`) so its ContextEntry stays
-    // strictly Not-Present (deny-by-default hardware DMA trap in `F7`).
-    let mut edu_bdf: Option<(u8, u8)> = None;
-    for idx in 0..b_device_count() {
-        if let Some(dev) = b_device(idx) {
-            if dev.vendor_id == 0x1234 && dev.device_id == 0x11e8 {
-                edu_bdf = Some((dev.bus, (dev.device << 3) | (dev.function & 0x7)));
-                break;
-            }
-        }
-    }
-
     let mut tes_enabled = false;
-    if pt_ok {
+    {
         // SAFETY: single-threaded Stage0 bootstrap before `INTEL_VTD.global_init()`.
         unsafe {
             let rt = &mut *core::ptr::addr_of_mut!(VTD_ROOT_TABLE);
             let ctxs = &mut *core::ptr::addr_of_mut!(VTD_CONTEXT_TABLES);
             rt.zero();
 
-            // True hardware DENY-BY-DEFAULT across all 256 PCI buses (`0..=255`).
-            // Every unpopulated/untrusted BDF (`edu` 0x1234:0x11e8) AND every PCI NIC
-            // starts as `ContextEntry::EMPTY` until the NIC attaches to its translated SLPT.
+            // True hardware DENY-BY-DEFAULT across all 256 PCI buses (`0..=255`): every device
+            // starts as `ContextEntry::EMPTY`.
             for bus in 0..STATIC_CONTEXT_BUSES {
                 ctxs[bus].zero();
                 let ctx_va = VirtAddr::new(&ctxs[bus] as *const ContextTable as u64);
@@ -1960,26 +1903,6 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
                     .translate(ctx_va)
                     .unwrap_or(PhysAddr::new(ctx_va.as_u64()));
                 rt.entries[bus].set_context_table(ctx_pa);
-            }
-
-            // Selectively grant boot-essential non-network PCI devices ONLY (across all 256 buses).
-            for idx in 0..b_device_count() {
-                let Some(dev) = b_device(idx) else {
-                    continue;
-                };
-                let devfn = ((dev.device << 3) | (dev.function & 0x7)) as usize;
-                if edu_bdf != Some((dev.bus, devfn as u8))
-                    && is_boot_trusted_pci_device(dev.vendor_id, dev.device_id, dev.class_code)
-                {
-                    if let Some((ctx_ptr, _)) = ensure_context_table_for_bus(dev.bus) {
-                        (*ctx_ptr).entries[devfn]
-                            .set_passthrough_with_aw(VTD_PASSTHROUGH_DOMAIN_ID, aw);
-                        vtd_clflush_if_incoherent(
-                            &(*ctx_ptr).entries[devfn] as *const ContextEntry as *const u8,
-                            core::mem::size_of::<ContextEntry>(),
-                        );
-                    }
-                }
             }
 
             for bus in 0..STATIC_CONTEXT_BUSES {
@@ -2039,7 +1962,7 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
     };
     let _ = writeln!(
         msg,
-        "[ExoPhoenix] [VT-d] DRHD={} rmrr={} phys={:#x} ver={:#x} aw={} pt={} sc={} cm={} coh={} rwbf={} tes={} edu_blocked={} nic_passthrough=0",
+        "[ExoPhoenix] [VT-d] DRHD={} rmrr={} phys={:#x} ver={:#x} aw={} pt={} sc={} cm={} coh={} rwbf={} tes={} let_through=0",
         registered,
         INTEL_VTD.rmrr_count(),
         first_drhd_phys,
@@ -2051,7 +1974,6 @@ pub fn init_from_acpi_dmar(dmar_phys: u64) -> usize {
         u8::from(INTEL_VTD.all_units_coherent()),
         u8::from((0..registered).any(|i| INTEL_VTD.units[i].requires_write_buffer_flush())),
         u8::from(tes_enabled),
-        u8::from(edu_bdf.is_some()),
     );
     crate::arch::x86_64::terminal::debug_write(&msg.buf[..msg.len]);
 
@@ -2268,27 +2190,6 @@ mod vtd_rmrr_and_nic_confinement_tests {
             table_phys = entry.phys();
             level -= 1;
         }
-    }
-
-    #[test]
-    fn var19_vtd_denies_edu_nics_and_unknown_pci_devices_from_boot_passthrough() {
-        // QEMU edu DMA test device MUST ALWAYS be denied.
-        assert!(!is_boot_trusted_pci_device(0x1234, 0x11e8, 0x00));
-        assert!(!is_boot_trusted_pci_device(0x1234, 0x11e8, 0xFF));
-        // Unpopulated / arbitrary unknown PCI vendor/class MUST be denied.
-        assert!(!is_boot_trusted_pci_device(0xFFFF, 0xFFFF, 0xFF));
-        assert!(!is_boot_trusted_pci_device(0xDEAD, 0xBEEF, 0xFF));
-        // ALL NICs (VirtIO-Net modern/legacy, Intel e1000, generic class 0x02) MUST NEVER be passthrough.
-        assert!(!is_boot_trusted_pci_device(0x1AF4, 0x1041, 0x02)); // virtio-net modern
-        assert!(!is_boot_trusted_pci_device(0x1AF4, 0x1000, 0x02)); // virtio-net legacy
-        assert!(!is_boot_trusted_pci_device(0x8086, 0x100E, 0x02)); // Intel e1000
-        assert!(!is_boot_trusted_pci_device(0x8086, 0x15B8, 0x02)); // Intel I219-V bare-metal
-        assert!(is_pci_network_device(0x1AF4, 0x1041, 0x02));
-        assert!(is_pci_network_device(0x8086, 0x100E, 0x02));
-        // Boot-essential non-network VirtIO & storage/display/bridge classes remain allowed.
-        assert!(is_boot_trusted_pci_device(0x1AF4, 0x1001, 0x01)); // virtio-blk
-        assert!(is_boot_trusted_pci_device(0x1AF4, 0x1050, 0x03)); // virtio-gpu
-        assert!(is_boot_trusted_pci_device(0x8086, 0x29C0, 0x06)); // Q35 host bridge
     }
 
     #[test]

@@ -308,6 +308,13 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::security::integrity_check::secure_boot::record_boot_flags(
             core::ptr::read_volatile((mb2_info + 6304) as *const u64),
         );
+        // SAFETY: same BootInfo, already checked by `init_memory_subsystem_exoboot`.
+        let (key, version) = unsafe { super::memory_map::exoboot_system_key(mb2_info) };
+        crate::security::integrity_check::system_files::record_boot_key(key, version);
+        // SAFETY: same BootInfo.
+        if let Some((start, end)) = unsafe { super::memory_map::exoboot_root_in_memory(mb2_info) } {
+            super::multiboot2::set_multiboot2_module(start, end);
+        }
 
         // exo-boot layout synchronized with docs/exo-boot/BOOTINFO.md:
         // 6160..6199 = FramebufferInfo repr(C).
@@ -359,6 +366,7 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         }
         if fadt_missing_before_memory && acpi_post_memory.fadt_phys != 0 {
             super::super::acpi::pm_timer::init_pm_timer(acpi_post_memory.fadt_phys);
+            super::super::acpi::sleep::init(acpi_post_memory.fadt_phys);
         }
     }
 
@@ -373,16 +381,13 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
     // The call is idempotent on the boot flow side: kernel_init() also checks this flag.
     probe!(b'g');
     if !crate::security::is_security_ready() {
-        let mut kaslr_entropy =
+        let mut entropy =
             super::super::cpu::tsc::read_tsc() ^ ((mb2_magic as u64) << 32) ^ mb2_info ^ rsdp;
         let mut rdrand = [0u8; 8];
         if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            kaslr_entropy ^= u64::from_le_bytes(rdrand);
+            entropy ^= u64::from_le_bytes(rdrand);
         }
-        crate::security::security_init(
-            kaslr_entropy,
-            crate::memory::core::layout::KERNEL_LOAD_PHYS_ADDR,
-        );
+        crate::security::security_init(entropy);
     }
     super::super::mark_arch_initialized();
 

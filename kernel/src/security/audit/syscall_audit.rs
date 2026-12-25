@@ -8,7 +8,7 @@
 //   • Called by SYSCALL/SYSENTER handler, before and after execution
 //   • `audit_syscall_entry`: decides if call must be logged/blocked
 //   • `audit_syscall_exit`: completes record with result
-//   • Correlates entry+exit via per-thread context (SyscallContext)
+//   • The dispatcher keeps the `AuditedCall` of the entry, and gives it back at the exit
 //
 // RULE SAU-01: audit_syscall_entry/exit must not trigger recursive syscall
 //              (no FS access, no network).
@@ -37,114 +37,17 @@ pub enum AuditVerdict {
     Kill,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-thread syscall context (to correlate entry/exit)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Context of an in-flight syscall.
-#[derive(Clone, Copy)]
-struct SyscallContext {
-    thread_id: u32,
-    pid: u32,
-    uid: u16,
+/// A call that comes in, to note how it ends. It stays on the stack of the call: finding it costs nothing, and
+/// a call that never comes back (`exit`, a killed thread) leaves nothing behind.
+#[derive(Clone, Copy, Debug)]
+#[must_use]
+pub struct AuditedCall {
+    pub pid: u32,
+    pub tid: u32,
+    pub uid: u16,
     syscall_nr: u32,
-    #[allow(dead_code)]
-    entry_tsc: u64,
-    #[allow(dead_code)]
-    verdict: AuditVerdict,
-    active: bool,
+    is_noted: bool,
 }
-
-impl SyscallContext {
-    const fn empty() -> Self {
-        Self {
-            thread_id: 0,
-            pid: 0,
-            uid: 0,
-            syscall_nr: 0,
-            entry_tsc: 0,
-            verdict: AuditVerdict::Allow,
-            active: false,
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-thread context table
-// ─────────────────────────────────────────────────────────────────────────────
-
-const MAX_CONCURRENT_SYSCALLS: usize = 1024;
-
-struct ContextTable {
-    entries: [SyscallContext; MAX_CONCURRENT_SYSCALLS],
-}
-
-impl ContextTable {
-    const fn new() -> Self {
-        Self {
-            entries: [SyscallContext::empty(); MAX_CONCURRENT_SYSCALLS],
-        }
-    }
-
-    #[inline]
-    fn start_slot(tid: u32) -> usize {
-        (tid as usize).wrapping_mul(2654435761) % MAX_CONCURRENT_SYSCALLS
-    }
-
-    /// FIX-09: Linear-probing open addressing prevents `tid` and `tid + 1024`
-    /// from silently overwriting each other's in-flight syscall context.
-    fn set(&mut self, ctx: SyscallContext) -> bool {
-        let start = Self::start_slot(ctx.thread_id);
-        let mut first_free: Option<usize> = None;
-        for step in 0..MAX_CONCURRENT_SYSCALLS {
-            let idx = (start + step) % MAX_CONCURRENT_SYSCALLS;
-            let entry = &self.entries[idx];
-            if entry.active && entry.thread_id == ctx.thread_id {
-                self.entries[idx] = ctx;
-                return false;
-            }
-            if !entry.active && first_free.is_none() {
-                first_free = Some(idx);
-            }
-        }
-        if let Some(idx) = first_free {
-            self.entries[idx] = ctx;
-            true
-        } else {
-            // Table completely full — overwrite start slot as last resort.
-            self.entries[start] = ctx;
-            false
-        }
-    }
-
-    fn get(&self, tid: u32) -> Option<&SyscallContext> {
-        let start = Self::start_slot(tid);
-        for step in 0..MAX_CONCURRENT_SYSCALLS {
-            let idx = (start + step) % MAX_CONCURRENT_SYSCALLS;
-            let e = &self.entries[idx];
-            if e.active && e.thread_id == tid {
-                return Some(e);
-            }
-        }
-        None
-    }
-
-    fn clear(&mut self, tid: u32) -> bool {
-        let start = Self::start_slot(tid);
-        for step in 0..MAX_CONCURRENT_SYSCALLS {
-            let idx = (start + step) % MAX_CONCURRENT_SYSCALLS;
-            if self.entries[idx].active && self.entries[idx].thread_id == tid {
-                self.entries[idx].active = false;
-                self.entries[idx].thread_id = 0;
-                return true;
-            }
-        }
-        false
-    }
-}
-
-static CTX_TABLE: spin::Mutex<ContextTable> = spin::Mutex::new(ContextTable::new());
-static CTX_ACTIVE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // User syscall bound
@@ -161,16 +64,6 @@ static ENTRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static EXITS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DENIALS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static KILLS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static ORPHAN_EXITS: AtomicU64 = AtomicU64::new(0);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Timestamp
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[inline]
-fn rdtsc() -> u64 {
-    crate::arch::x86_64::cpu::tsc::read_tsc()
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public API
@@ -178,7 +71,7 @@ fn rdtsc() -> u64 {
 
 /// Called BEFORE syscall execution.
 ///
-/// Returns verdict that must be used by the dispatcher.
+/// Returns the verdict that the dispatcher must follow, and what [`audit_syscall_exit`] needs.
 ///
 /// # Arguments
 /// - `syscall_nr`: syscall number
@@ -187,10 +80,11 @@ fn rdtsc() -> u64 {
 /// - `uid`: caller effective UID
 ///
 /// RULE SAU-03: internal kernel syscalls not audited.
-pub fn audit_syscall_entry(syscall_nr: u32, pid: u32, tid: u32, uid: u16) -> AuditVerdict {
+pub fn audit_syscall_entry(syscall_nr: u32, pid: u32, tid: u32, uid: u16) -> (AuditVerdict, AuditedCall) {
+    let mut call = AuditedCall { pid, tid, uid, syscall_nr, is_noted: false };
     // RULE SAU-03
     if syscall_nr > MAX_USER_SYSCALL {
-        return AuditVerdict::Allow;
+        return (AuditVerdict::Allow, call);
     }
 
     ENTRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -242,20 +136,8 @@ pub fn audit_syscall_entry(syscall_nr: u32, pid: u32, tid: u32, uid: u16) -> Aud
         }
     };
 
-    // Log entry and track context only when audited (avoids CTX_TABLE lock + spurious orphan exits on Skip)
     if matches!(action, RuleAction::Log | RuleAction::Alert) {
-        let newly_active = CTX_TABLE.lock().set(SyscallContext {
-            thread_id: tid,
-            pid,
-            uid,
-            syscall_nr,
-            entry_tsc: rdtsc(),
-            verdict,
-            active: true,
-        });
-        if newly_active {
-            CTX_ACTIVE_COUNT.fetch_add(1, Ordering::Release);
-        }
+        call.is_noted = true;
         log_event(
             AuditCategory::Syscall,
             pid,
@@ -268,31 +150,17 @@ pub fn audit_syscall_entry(syscall_nr: u32, pid: u32, tid: u32, uid: u16) -> Aud
         );
     }
 
-    verdict
+    (verdict, call)
 }
 
 /// Called AFTER syscall execution, with its result.
 ///
 /// RULE SAU-01: No recursive syscall in this function.
-pub fn audit_syscall_exit(tid: u32, result: i64) {
+pub fn audit_syscall_exit(call: &AuditedCall, result: i64) {
     EXITS_TOTAL.fetch_add(1, Ordering::Relaxed);
-    if CTX_ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+    if !call.is_noted {
         return;
     }
-
-    let ctx_data = {
-        let mut table = CTX_TABLE.lock();
-        let data = table.get(tid).copied();
-        if data.is_some() && table.clear(tid) {
-            CTX_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
-        }
-        data
-    };
-
-    let ctx = match ctx_data {
-        Some(c) => c,
-        None => return,
-    };
 
     let outcome = if result < 0 {
         AuditOutcome::Error
@@ -303,13 +171,13 @@ pub fn audit_syscall_exit(tid: u32, result: i64) {
     // Record exit with result
     log_event(
         AuditCategory::Syscall,
-        ctx.pid,
-        ctx.thread_id,
-        ctx.uid,
-        ctx.syscall_nr,
+        call.pid,
+        call.tid,
+        call.uid,
+        call.syscall_nr,
         result as i32,
         outcome,
-        encode_syscall_data(ctx.syscall_nr, "exit"),
+        encode_syscall_data(call.syscall_nr, "exit"),
     );
 }
 
@@ -358,7 +226,6 @@ pub struct SyscallAuditStats {
     pub exits_total: u64,
     pub denials_total: u64,
     pub kills_total: u64,
-    pub orphan_exits: u64,
 }
 
 pub fn syscall_audit_stats() -> SyscallAuditStats {
@@ -367,55 +234,41 @@ pub fn syscall_audit_stats() -> SyscallAuditStats {
         exits_total: EXITS_TOTAL.load(Ordering::Relaxed),
         denials_total: DENIALS_TOTAL.load(Ordering::Relaxed),
         kills_total: KILLS_TOTAL.load(Ordering::Relaxed),
-        orphan_exits: ORPHAN_EXITS.load(Ordering::Relaxed),
     }
 }
 
 #[cfg(test)]
 mod fix09_audit_tests {
+    extern crate std;
+    use super::super::logger::{flush_to_userspace, AuditRecord};
     use super::*;
 
+    /// Many threads in the middle of a call, some with numbers that are equal modulo 1024 (FIX-09).
     #[test]
-    fn ctx_table_handles_tid_modulo_collision_without_overwrite() {
-        let mut table = ContextTable::new();
-        let tid_a = 42u32;
-        let tid_b = tid_a + (MAX_CONCURRENT_SYSCALLS as u32);
-
-        let ctx_a = SyscallContext {
-            thread_id: tid_a,
-            pid: 100,
-            uid: 1000,
-            syscall_nr: 1,
-            entry_tsc: 111,
-            verdict: AuditVerdict::Allow,
-            active: true,
-        };
-        let ctx_b = SyscallContext {
-            thread_id: tid_b,
-            pid: 200,
-            uid: 1001,
-            syscall_nr: 2,
-            entry_tsc: 222,
-            verdict: AuditVerdict::Allow,
-            active: true,
-        };
-
-        assert!(table.set(ctx_a));
-        assert!(table.set(ctx_b));
-        assert_eq!(table.get(tid_a).map(|c| c.pid), Some(100));
-        assert_eq!(table.get(tid_b).map(|c| c.pid), Some(200));
-
-        assert!(table.clear(tid_a));
-        assert!(table.get(tid_a).is_none());
-        assert_eq!(table.get(tid_b).map(|c| c.pid), Some(200));
-        assert!(table.clear(tid_b));
-        assert!(table.get(tid_b).is_none());
+    fn each_call_ends_under_its_own_name() {
+        const CALLS: u32 = 3000;
+        const PIDS: u32 = 7_000_000;
+        const READ: u32 = 0;
+        crate::security::audit::audit_init();
+        let calls: std::vec::Vec<_> = (0..CALLS).map(|i| audit_syscall_entry(READ, PIDS + i, i, 1000)).collect();
+        for (i, (verdict, call)) in calls.iter().enumerate().rev() {
+            assert_eq!(*verdict, AuditVerdict::Allow);
+            audit_syscall_exit(call, 100_000 + i as i64);
+        }
+        let mut log = std::vec![AuditRecord::zeroed(); 65536];
+        let size = flush_to_userspace(&mut log);
+        let ends = log[..size].iter().filter(|r| (PIDS..PIDS + CALLS).contains(&r.pid) && r.result != 0);
+        let seen = ends.map(|r| {
+            assert_eq!((r.pid - PIDS, r.result - 100_000), (r.thread_id, r.thread_id as i32));
+            r.pid
+        });
+        assert_eq!(seen.collect::<std::collections::HashSet<_>>().len(), CALLS as usize);
     }
 
     #[test]
     fn default_audit_rules_deny_ptrace() {
         crate::security::audit::audit_init();
-        let verdict = audit_syscall_entry(
+        let (verdict, _) = audit_syscall_entry(
             crate::syscall::numbers::SYS_PTRACE as u32,
             42,
             42,

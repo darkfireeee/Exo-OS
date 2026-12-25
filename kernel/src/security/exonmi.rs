@@ -206,19 +206,10 @@ fn get_apic_timer_frequency() -> u64 {
     }
 
     // Method 1: CPUID leaf 0x15 (Intel)
-    // ECX = crystal clock frequency (Hz)
-    // EAX = denominator, EBX = numerator
-    // Core crystal clock ratio = EBX/EAX
-    // APIC timer frequency ≈ crystal_clock * EBX / EAX
-    let (eax, ebx, ecx, _) = crate::arch::x86_64::cpuid_ex(0x15, 0);
-
-    if eax != 0 && ebx != 0 {
-        let crystal_hz = if ecx != 0 { ecx as u64 } else { 24_000_000 };
-        let freq = crystal_hz * ebx as u64 / eax as u64;
-        if freq > 0 {
-            CACHED_APIC_FREQ_HZ.store(freq, Ordering::Release);
-            return freq;
-        }
+    // APIC timer frequency ≈ crystal clock * EBX / EAX
+    if let Some(freq) = crate::arch::x86_64::time::calibration::cpuid_nominal::cpuid_tsc_hz() {
+        CACHED_APIC_FREQ_HZ.store(freq, Ordering::Release);
+        return freq;
     }
 
     if local_apic::lapic_timer_owner() != LapicTimerOwner::ExoNmiWatchdog {

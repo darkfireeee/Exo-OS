@@ -186,6 +186,12 @@ impl BitmapAllocator {
         self.tracked_is_free(frame).unwrap_or(false)
     }
 
+    /// End of the memory that this bitmap can give.
+    pub fn window_end(&self) -> u64 {
+        let inner = self.inner.lock();
+        inner.phys_end.min(inner.phys_start + (BOOTSTRAP_MAX_FRAMES * PAGE_SIZE) as u64)
+    }
+
     /// Returns frame state if this frame belongs to the window tracked
     /// by the bootstrap bitmap.
     pub fn tracked_is_free(&self, frame: Frame) -> Option<bool> {

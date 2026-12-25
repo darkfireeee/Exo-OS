@@ -26,17 +26,17 @@ Stage 5 : init_server dependency waves → 20 canonical services (exo_shield →
 2. **Load configuration**: `config::load_config_uefi()` reads `\EFI\exo-os\exo-boot.cfg` (flat `key=value` format); falls back to `BootConfig::default_config()` if missing or invalid.
 3. **Initialize GOP framebuffer**: `uefi::protocols::graphics::init_gop()` + `display::init_display_from_gop()`. Falls back to `Framebuffer::absent()` if no GOP is available.
 4. **GPT discovery (non-fatal)**: `disk::gpt::scan_boot_disk()` scans whole physical disks via `EFI_BLOCK_IO_PROTOCOL` using the shared `exo-partition` crate to locate `ESP`, `ExoFS ROOT`, and `ExoFS DATA` by type GUID.
-5. **NVRAM registration (non-fatal)**: `uefi::nvram::register_boot_entry()` writes `Boot0001` (`"ExoOS v0.2.0 — Strata"`, `\EFI\EXOOS\BOOTX64.EFI`) and prepends it to `BootOrder` if missing.
+5. **No boot entry is written**: the firmware finds `\EFI\BOOT\BOOTX64.EFI` by itself. The former `register_boot_entry()` replaced `Boot0001`, whatever system it started.
 6. *(removed: the memory map is now the one returned by `ExitBootServices`)*
 7. **Load & verify kernel (RULE BOOT-02)**:
    - Loads `cfg.kernel_path` (default `/EFI/exo-os/kernel.elf`) from the ESP.
    - Queries UEFI Secure Boot state (`SecureBoot == 1 && SetupMode == 0`).
    - Runs `kernel_loader::verify::enforce_or_panic()` (`exo-verity` Ed25519 + SHA-512 `verify_strict`). **Tampered images always panic**, even in dev mode.
-8. **Collect entropy (RULE BOOT-05)**: `uefi::protocols::rng::collect_entropy(boot_services, 64)` collects 64 bytes before KASLR.
+8. **Collect entropy (RULE BOOT-05)**: `uefi::protocols::rng::collect_entropy(boot_services, 64)` collects 64 bytes; the kernel draws its place with them.
 9. **Choose the load address and check the image**:
-   - The kernel is linked at a fixed address (1 MiB) and is not PIE, so it runs there or not at all: `uefi::services::claim_fixed_range()` reserves the whole range, or refuses to boot and names what the firmware keeps there. KASLR only applies to a PIE kernel.
+   - The kernel is linked at 1 MiB and starts there or not at all; it then moves itself (`kernel/src/arch/x86_64/boot/high_half.rs`): `uefi::services::claim_fixed_range()` reserves the whole range, or refuses to boot and names what the firmware keeps there.
    - `kernel_loader::prepare_kernel()` re-checks `refuse_if_tampered()`, every `PT_LOAD` segment, and the `_start_uefi` symbol. Nothing may fail after `ExitBootServices`.
-10. **Build the page tables**: 32 pages of `LOADER_DATA` below 4 GiB, mapping `0–4 GiB` at address 0 and in the kernel physmap (`PML4[256]`).
+10. **Build the page tables**: `LOADER_DATA` below 4 GiB, mapping all the memory (at least `0–4 GiB`, at most 512 GiB) at address 0 and in the kernel physmap (`PML4[256]`).
 11. **Build `BootInfo` v2 (RULE BOOT-03)**, in pages of its own: framebuffer, ACPI RSDP, entropy, `boot_flags` (`KERNEL_VERIFIED`, `SECURE_BOOT_ACTIVE`…), ExoFS partitions.
 12. **`ExitBootServices` (RULE BOOT-06 — point of no return)**. The memory map it returns goes into `BootInfo`, with the page tables and `BootInfo` itself marked as reserved: the kernel keeps using both.
 13. **Leave the firmware environment**: `leave_firmware_environment()` disables interrupts and installs the loader's own GDT and page tables, so that memory of the former boot services can be overwritten.
@@ -76,7 +76,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 1. Detect CPU features & hypervisor.
 2. Initialize BSP GDT, IDT, TSS + IST stacks, and per-CPU/GS state.
 3. Initialize TSC, FPU/SSE/AVX, and Spectre/Meltdown mitigations.
-4. Parse bootloader memory map (`init_memory_subsystem_exoboot` / `init_memory_subsystem_uefi` / deprecated `init_memory_subsystem_multiboot2`).
+4. Parse bootloader memory map (`init_memory_subsystem_exoboot` or `init_memory_subsystem_multiboot2`).
 5. Initialize ACPI (RSDP → MADT, HPET, FADT) and APIC.
 6. Boot APs (SMP).
 7. Return `BootInfo` to `kernel_main()`, which then attaches the early framebuffer (`boot_display::attach_framebuffer`) and prints `ARCH` OK.
@@ -86,7 +86,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 | Phase | Subsystems Initialized | Key Invariants / Notes |
 |-------|------------------------|------------------------|
 | **2a** | `memory::physical::frame::emergency_pool::init()` | **Must run first** (RULE `EMERGENCY-01`) |
-| **2b** | `memory::heap::allocator::hybrid::init()`, `memory::cow::init()`, `init_lapic_fixmap_post_memory()` | Prints `MEMORY` OK |
+| **2b** | `memory::heap::allocator::hybrid::init()`, `init_lapic_fixmap_post_memory()` | Prints `MEMORY` OK |
 | **2c** | `arch::x86_64::time::time_init()` | HPET + TSC calibration + ktime seqlock; prints `TIME` OK |
 | **2d** | `drivers::init()` | IOMMU queues + kernel notifications; prints `DRIVERS` OK |
 | **2e** | `security::exoseal::exoseal_boot_phase0()` | Pre-scheduler ExoSeal/ExoCage (`CORR-82` / `S-03`); prints `EXOSEAL0` OK |
@@ -156,7 +156,7 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 ## Key Sequencing Invariants
 
 1. **Tamper rejection before loading** (`BOOT-02`): `exo-verity` runs before ELF segment loading in both UEFI and BIOS paths; tampered images always panic.
-2. **Entropy before KASLR** (`BOOT-05` / `BOOT-07`): 64 bytes of entropy are collected prior to computing the randomized kernel base.
+2. **Entropy before the kernel** (`BOOT-05` / `BOOT-07`): the kernel gets 64 bytes of entropy, and draws its virtual address with them.
 3. **No Boot Services after `ExitBootServices`** (`BOOT-06`): Page table pool is allocated before exit; tables are built after exit.
 4. **`EmergencyPool` first** (`EMERGENCY-01`): Initialized before heap/SLUB allocators.
 5. **`cgroup::init()` before runqueues** (`CORR-77`): Executed in Phase 2f before Phase 3 scheduler initialization.

@@ -148,24 +148,33 @@ pub const DMA_MAP_END: VirtAddr = VirtAddr::new(0xFFFF_F300_0000_0000);
 // KERNEL IMAGE — text, data, BSS, rodata of linked ELF kernel
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Virtual LOAD address of kernel image (link address).
-pub const KERNEL_START: VirtAddr = VirtAddr::new(0xFFFF_FFFF_8000_0000);
+/// The kernel image is somewhere in this region: the last entry of the first level of the page tables.
+/// `arch/x86_64/boot/high_half.rs` draws its place at each start.
+pub const KERNEL_REGION_START: VirtAddr = VirtAddr::new(0xFFFF_FF80_0000_0000);
 
-/// Reserved size for kernel image (2 GiB max).
-pub const KERNEL_IMAGE_MAX_SIZE: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
+/// Size of the region of the kernel image (512 GiB).
+pub const KERNEL_REGION_SIZE: u64 = 1 << 39;
 
-/// Reserved end for kernel image.
-pub const KERNEL_IMAGE_END: VirtAddr = VirtAddr::new(0xFFFF_FFFF_FFFF_F000);
+/// The image, with its `.bss`, ends below this physical address: the linker script checks it.
+pub const KERNEL_IMAGE_MAX_SIZE: usize = 128 * 1024 * 1024;
 
-/// Physical offset where kernel image is loaded by bootloader.
-/// Image is loaded at physical address 0x100000 (1 MiB) by GRUB.
+/// Physical address where the boot loader puts the kernel image, and where it is linked.
 pub const KERNEL_LOAD_PHYS_ADDR: u64 = 0x0010_0000; // 1 MiB
 
-/// Translation offset KERNEL_START -> physical address.
-/// virt = KERNEL_START + phys - KERNEL_LOAD_PHYS_ADDR
-/// phys = virt - KERNEL_START + KERNEL_LOAD_PHYS_ADDR
-pub const KERNEL_PHYS_OFFSET: VirtAddr =
-    VirtAddr::new(KERNEL_START.as_u64() - KERNEL_LOAD_PHYS_ADDR);
+/// What the image has moved by: a physical address in the image, plus the slide, is where it is seen.
+/// 0 before the move, and in unit tests.
+static KERNEL_SLIDE: AtomicU64 = AtomicU64::new(0);
+
+/// See [`KERNEL_SLIDE`]. Not for anything that a program can read: it is a secret.
+#[inline]
+pub fn kernel_slide() -> u64 {
+    KERNEL_SLIDE.load(Ordering::Relaxed)
+}
+
+/// Called once, by the code that moves the kernel.
+pub fn set_kernel_slide(slide: u64) {
+    KERNEL_SLIDE.store(slide, Ordering::Relaxed);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // USER SPACE — limits of user address space
@@ -210,9 +219,6 @@ pub const USER_STACK_BASE: VirtAddr =
 /// Fixmap index for local LAPIC.
 pub const FIXMAP_LAPIC: usize = 0;
 
-/// Fixmap index for I/O APIC.
-pub const FIXMAP_IOAPIC: usize = 1;
-
 /// Fixmap index for ACPI tables.
 pub const FIXMAP_ACPI_0: usize = 2;
 pub const FIXMAP_ACPI_1: usize = 3;
@@ -235,8 +241,12 @@ pub const FIXMAP_NIC_MMIO: usize = 15;
 /// Fixmap index for secondary NIC MMIO page (e.g., VirtIO-Net notify capability page).
 pub const FIXMAP_NIC_MMIO_AUX: usize = 16;
 
+/// Fixmap index of the first I/O APIC, and how many there can be.
+pub const FIXMAP_IOAPIC_BASE: usize = 18;
+pub const FIXMAP_IOAPIC_COUNT: usize = 8;
+
 /// Total number of system-reserved fixmap slots.
-pub const FIXMAP_NR_RESERVED: usize = 18;
+pub const FIXMAP_NR_RESERVED: usize = FIXMAP_IOAPIC_BASE + FIXMAP_IOAPIC_COUNT;
 
 /// Returns virtual address of a fixmap slot by its index.
 #[inline(always)]
@@ -275,8 +285,8 @@ const _: () = assert!(
     "DMA_MAP_BASE doit suivre IPC_RING_MAP"
 );
 const _: () = assert!(
-    KERNEL_START.as_u64() >= DMA_MAP_END.as_u64(),
-    "KERNEL_START doit suivre DMA_MAP"
+    KERNEL_REGION_START.as_u64() >= DMA_MAP_END.as_u64(),
+    "KERNEL_REGION_START doit suivre DMA_MAP"
 );
 const _: () = assert!(
     USER_END.as_u64() < PHYS_MAP_BASE.as_u64(),
@@ -287,6 +297,6 @@ const _: () = assert!(
     "USER_STACK_TOP doit être dans l'espace utilisateur"
 );
 const _: () = assert!(
-    KERNEL_IMAGE_MAX_SIZE <= 2 * 1024 * 1024 * 1024,
-    "Image noyau ne peut dépasser 2 GiB"
+    KERNEL_REGION_START.as_u64().wrapping_add(KERNEL_REGION_SIZE) == 0,
+    "KERNEL_REGION doit finir l'espace d'adressage"
 );

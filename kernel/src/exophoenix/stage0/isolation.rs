@@ -6,7 +6,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::arch::x86_64;
-use crate::memory::core::{AllocFlags, PageFlags, VirtAddr, PAGE_SIZE};
+use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
+use crate::memory::core::{phys_to_virt, AllocFlags, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::dma::iommu::domain::{DomainType, PciBdf, IOMMU_DOMAINS};
 use crate::memory::dma::iommu::{AMD_IOMMU, IDENTITY_DOMAIN_ID, INTEL_VTD};
 use crate::memory::integrity::{register_guard_region, GuardRegionKind};
@@ -110,6 +111,8 @@ pub fn init_b_tss(stack_top: u64) {
     unsafe {
         crate::arch::x86_64::tss::load_tss(crate::arch::x86_64::gdt::GDT_TSS_SEL);
     }
+    // Its interrupt stacks are new ones.
+    crate::arch::x86_64::spectre::kpti::share_entry_area();
 }
 
 /// Step 4: IDT stubs (F1/F2/F3/#PF/NMI) — keep ExoPhoenix vectors inactive.
@@ -245,38 +248,31 @@ pub fn setup_iommu_stage0(pool_r3_size_bytes: u64) {
 
     IOMMU_ACS_ROOT_PORTS.store(root_port_count_from_b_device_table(), Ordering::Release);
     update_iommu_protected_regions(0, pool_r3_size_bytes);
+    crate::drivers::iommu::confine::confine_what_the_firmware_uses();
     IOMMU_POLICY_READY.store(true, Ordering::Release);
 }
 
-/// Step 10: mark FACS as read-only in shared A/B PTEs.
+/// Step 10: the kernel cannot write to the FACS any more. The firmware reads there where to wake the machine
+/// up. True if no page table lets anybody write to it.
 pub fn mark_facs_ro_in_a_pts(facs_phys: u64) -> bool {
-    if facs_phys == 0 {
-        FACS_RO_MARKED.store(false, Ordering::Release);
-        return false;
-    }
-
-    let facs_virt = VirtAddr::new(facs_phys).page_align_down();
-    let mut walker = PageTableWalker::new(KERNEL_AS.pml4_phys());
-    let updated = match walker.walk_read(facs_virt) {
-        WalkResult::Leaf { entry, .. } => {
-            let mut flags = entry.to_page_flags();
-            flags = flags.clear(PageFlags::WRITABLE);
-            flags = flags.set(PageFlags::NO_EXECUTE);
-            flags = flags.set(PageFlags::PRESENT);
-            walker.remap_flags(facs_virt, flags).is_ok()
-        }
-        _ => false,
+    let is_protected = facs_phys != 0 && {
+        let page = phys_to_virt(PhysAddr::new(facs_phys)).page_align_down();
+        let mut walker = PageTableWalker::new(KERNEL_AS.pml4_phys());
+        // The physmap has large pages.
+        let is_split = walker.split_large_page(page, &KERNEL_FAULT_ALLOC).is_ok();
+        let is_read_only = match walker.walk_read(page) {
+            WalkResult::NotMapped => true,
+            WalkResult::Leaf { entry, .. } => {
+                walker.remap_flags(page, entry.to_page_flags().clear(PageFlags::WRITABLE)).is_ok()
+            }
+            _ => false,
+        };
+        // SAFETY: ring 0; the old rights of the 2 MiB around must go.
+        unsafe { tlb::flush_all_including_global() };
+        is_split && is_read_only
     };
-
-    if updated {
-        // SAFETY: local invalidation of a single page after remap flags.
-        unsafe {
-            tlb::flush_single(facs_virt);
-        }
-    }
-
-    FACS_RO_MARKED.store(updated, Ordering::Release);
-    updated
+    FACS_RO_MARKED.store(is_protected, Ordering::Release);
+    is_protected
 }
 
 #[inline(always)]

@@ -120,6 +120,8 @@ et un disque simulé. `Lu` = lu dans le code, non exécuté.
   recommençait sans fin, interruptions coupées. Même chemin pour `cat gros/x` ou `mkdir gros/x`. Seul l'en-tête est lu
   maintenant (réponse : `ENOTDIR`), et un manque de mémoire n'est plus pris pour une absence.
   Corrigé : `fix(exofs)` du 23 décembre 2026.
+- [x] **FS-37 · MAJOR · Bochs — `/tmp` n'existait pas tant que le bureau ne l'avait pas créé.** L'outil qui fabrique le disque
+  (`tools/exofs_mkroot`) oubliait les dossiers vides. *Corrigé :* ils y sont.
 - [x] **FS-36 · MAJOR · Lu — Un `mmap` privé donnait des zéros à la place du fichier** quand sa lecture échouait, par exemple
   au-delà de 16 Mo d'un coup. L'appel échoue maintenant.
   Corrigé : `fix(exofs)` du 23 décembre 2026.
@@ -145,13 +147,31 @@ et un disque simulé. `Lu` = lu dans le code, non exécuté.
 
 Rien n'est perdu à cause d'elles, mais elles manquent. Chacune demande une décision avant d'être écrite.
 
-- [ ] **FS-20 · Lu — Aucun outil de réparation (`fsck`).** Un dossier déjà abîmé, ou la place perdue par FS-06 et FS-07 sur un
-  disque existant, le reste. Une coupure au moment exact où un fichier est créé peut aussi laisser un contenu vide sans nom.
-- [ ] **FS-21 · Lu — Aucune somme de contrôle sur le contenu des fichiers.** Demande un changement du format du disque.
+- [x] **FS-20 · Lu — Aucun outil de réparation (`fsck`).** Un dossier abîmé le restait, et avec les deux copies du catalogue abîmées le
+  système refusait le disque.
+  *Corrigé :* au démarrage, les contenus sont retrouvés un par un, chacun prouvé par sa propre somme de contrôle. `exo disk check` nomme ce
+  qui est abîmé ; `exo disk repair` réécrit les dossiers avec les noms lisibles et range dans `/lost+found` ce qui a perdu le sien. *Limites :*
+  un fichier abîmé ne peut pas être réparé, il est nommé ; si le catalogue **et** un dossier sont abîmés, les fichiers de ce dossier vont dans
+  `/lost+found`. Essayé dans QEMU sur VirtIO, NVMe et SATA (`run_storage_check.py --only damaged`).
+- [x] **FS-38 · MAJOR · Vu — Un nom dont le contenu avait disparu s'ouvrait comme un fichier vide.** Un programme pouvait alors le croire neuf.
+  *Corrigé :* c'est une erreur d'entrée-sortie.
+- [x] **FS-39 · CRITICAL · Vu — Si la liste des droits était abîmée, les fichiers privés devenaient lisibles par tous.**
+  *Corrigé :* ce qui reste lisible de la liste ne vaut que pour les propriétaires, et les fichiers dont les droits sont perdus reviennent à
+  `root`. *Limite :* un fichier privé créé dans `/etc`, `/bin` ou un autre dossier du système reste lisible dans ce cas.
+- [x] **FS-40 · CRITICAL · Vu — Sur un disque plein, une copie « réussie » disparaissait à l'extinction.** L'écriture allait en mémoire sans demander s'il restait de la place ; seul `sync` disait non. Au redémarrage, le fichier était vide.
+  *Corrigé :* l'écriture est refusée tout de suite (`blob_load.rs::with_room`), après avoir récupéré la place des fichiers effacés. `statfs` donne la vraie place. Banc : disque de 64 Mio rempli trois fois, tout ce qui a été accepté est intact après un redémarrage. *Limite :* un fichier est réécrit en entier à chaque enregistrement ; il lui faut donc sa taille en place libre.
+- [x] **FS-41 · MAJOR · Lu — Après 1 024 dossiers visités, le noyau oubliait le chemin des suivants.** `openat` depuis un dossier échouait et `fchdir` menait à `/`.
+  *Corrigé :* seuls les dossiers que plus personne n'a ouverts sont oubliés (`fs_bridge/cwd.rs`).
+- [x] **FS-42 · MAJOR · Exécuté — Sur un disque presque plein et morcelé, un fichier accepté pouvait être perdu.** Un fichier est d'un seul tenant sur le disque ; le noyau comptait les blocs libres sans regarder s'ils se suivaient. Le programme n'était pas prévenu, seul `sync` le disait. Trouvé par la CI, sur un disque IDE.
+  *Corrigé :* avant d'accepter une écriture, le noyau place tout ce qui attend d'être enregistré, du plus grand au plus petit, comme il le fera (`could_save`). Tests : un disque troué, et 12 disques usés au hasard ; les deux échouent sur l'ancien code.
+  *Limite :* un fichier plus grand que le plus grand trou est refusé, même s'il reste assez de place en tout. Rien ne rassemble les morceaux libres.
+- [x] **FS-21 · Lu — Aucune somme de contrôle sur le contenu des fichiers.**
+  *Corrigé :* CRC32C de chaque fichier, dans un champ libre du catalogue ; un fichier abîmé donne une erreur au lieu d'un faux contenu. Les disques d'avant restent lisibles, sans contrôle tant que le fichier n'est pas réécrit. Ne protège pas d'une modification voulue : voir SEC-05.
 - [ ] **FS-22 · Lu — Chiffrement inutilisable.** Rien ne déverrouille un volume (`unlock_encrypted_volume` sans appelant), et la
   même suite chiffrante sert pour deux versions d'un même fichier. **À corriger avant toute activation.**
 - [ ] **FS-23 · Lu — Instantanés et relations entre objets en mémoire seulement**, perdus au redémarrage.
-- [ ] **FS-24 · Lu — Droits et dates des fichiers en mémoire seulement** (`FILE_MODE_TABLE`), perdus au redémarrage.
+- [x] **FS-24 · Exécuté — Droits et dates des fichiers en mémoire seulement**, perdus au redémarrage. Aucune date à l'écriture, le numéro du processus à la place du propriétaire, et un fichier `0600` lisible par un autre utilisateur.
+  *Corrigé :* `exofs/syscall/attributes.rs`, une liste enregistrée dans le même commit que les fichiers. Coupure simulée à chaque écriture : jamais le contenu d'une version avec les droits d'une autre. Attaque VAR-28.
 - [ ] **FS-25 · Lu — Compression, déduplication et arbres d'extents non branchés.**
 
 ## 3. Limites de conception

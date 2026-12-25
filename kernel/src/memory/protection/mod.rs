@@ -60,4 +60,11 @@ pub unsafe fn init() {
     smap::init();
     umip::init();
     pku::init();
+    // A program must not give itself a GS base in the upper half with `wrgsbase`: the entry of an NMI
+    // knows by its sign whose base it is. A firmware could have left the instruction allowed.
+    const CR4_FSGSBASE: u64 = 1 << 16;
+    let cr4 = crate::arch::x86_64::read_cr4();
+    if cr4 & CR4_FSGSBASE != 0 {
+        crate::arch::x86_64::write_cr4(cr4 & !CR4_FSGSBASE);
+    }
 }

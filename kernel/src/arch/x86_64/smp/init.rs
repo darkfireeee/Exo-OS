@@ -23,6 +23,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub const TRAMPOLINE_PHYS: u64 = 0x6000;
 pub const TRAMPOLINE_PAGE: u8 = 6; // SIPI vector = address / 4096
 
+/// The page of the trampoline, as the kernel sees it.
+pub(in crate::arch::x86_64) fn trampoline_page() -> u64 {
+    crate::memory::core::phys_to_virt(crate::memory::core::PhysAddr::new(TRAMPOLINE_PHYS)).as_u64()
+}
+
 /// ACPI SMP delays (Intel MP Spec Section B.4)
 const INIT_IPI_DELAY_MS: u64 = 10; // 10ms after INIT IPI
 const STARTUP_IPI_DELAY_MS: u64 = 1; // 1ms between the two SIPIs
@@ -57,22 +62,22 @@ static mut AP_BOOT_STACKS: [ApBootStack; MAX_BOOT_APS] =
     [const { ApBootStack([0u8; AP_STACK_SIZE]) }; MAX_BOOT_APS];
 
 fn write_trampoline_u32(offset: u64, val: u32) {
-    // SAFETY: identity-mapped trampoline, validated offset
+    // SAFETY: the page of the trampoline, validated offset
     unsafe {
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + offset) as *mut u32, val);
+        core::ptr::write_volatile((trampoline_page() + offset) as *mut u32, val);
     }
 }
 
 fn write_trampoline_u64(offset: u64, val: u64) {
-    // SAFETY: identity-mapped trampoline, validated offset
+    // SAFETY: the page of the trampoline, validated offset
     unsafe {
-        core::ptr::write_volatile((TRAMPOLINE_PHYS + offset) as *mut u64, val);
+        core::ptr::write_volatile((trampoline_page() + offset) as *mut u64, val);
     }
 }
 
 fn read_trampoline_u32(offset: u64) -> u32 {
-    // SAFETY: identity-mapped trampoline
-    unsafe { core::ptr::read_volatile((TRAMPOLINE_PHYS + offset) as *const u32) }
+    // SAFETY: the page of the trampoline
+    unsafe { core::ptr::read_volatile((trampoline_page() + offset) as *const u32) }
 }
 
 // ── AP Startup ────────────────────────────────────────────────────────────────
@@ -192,6 +197,10 @@ pub unsafe extern "C" fn ap_entry(cpu_id: u32, lapic_id: u32, kernel_stack_top: 
     // 6c. Local AP scheduler initialization (lazy FPU + tick counters).
     crate::scheduler::init_ap(cpu_id);
 
+    // 6d. No-execute pages, SMEP, SMAP, UMIP and protection keys: each processor has its own.
+    crate::memory::protection::init();
+    super::super::cpu::msr::configure_pat();
+
     // 7. Spectre mitigations (IBRS/STIBP/SSBD + KPTI) on this AP.
     crate::arch::x86_64::spectre::apply_mitigations_ap();
 
@@ -199,16 +208,22 @@ pub unsafe extern "C" fn ap_entry(cpu_id: u32, lapic_id: u32, kernel_stack_top: 
     write_trampoline_u32(HANDSHAKE_OFFSET, AP_ALIVE_MAGIC);
     core::sync::atomic::fence(Ordering::Release);
 
-    // 9. IPI-servicing idle loop. The first AP also watches the BSP once boot is complete.
-    let mut watching = false;
-    loop {
+    // 9. Answer IPIs until the BSP has started the system, then run tasks.
+    while !super::kernel_lock::is_used() {
         // SAFETY: all structures are initialized on this AP. With interrupts off, the wakeup IPI
         // cannot slip between the test and `hlt`: `sti` only takes effect after `hlt` starts.
         core::arch::asm!("cli", options(nostack, nomem));
-        if !watching && crate::exophoenix::stall_watch::wants_watcher(cpu_id) {
-            crate::exophoenix::stall_watch::arm_watcher();
-            watching = true;
+        if !super::kernel_lock::is_used() {
+            core::arch::asm!("sti", "hlt", options(nostack, nomem));
         }
-        core::arch::asm!("sti", "hlt", options(nostack, nomem));
     }
+    super::super::disable_interrupts();
+    if !super::ready::check_in() {
+        loop {
+            // SAFETY: as above. This processor still answers the others.
+            core::arch::asm!("sti", "hlt", options(nostack, nomem));
+        }
+    }
+    super::super::apic::local_apic::start_scheduler_timer_ap();
+    super::super::run_scheduler_idle()
 }

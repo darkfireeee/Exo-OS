@@ -22,7 +22,6 @@ use crate::process::core::pid::{Tid, TID_ALLOCATOR};
 use crate::process::core::tcb::{ProcessThread, ThreadAddress};
 use crate::process::lifecycle::fork::{init_fork_child_kstack_frame, ForkChildRegs};
 use crate::scheduler::core::preempt::{PreemptGuard, MAX_CPUS};
-use crate::scheduler::core::runqueue::run_queue;
 use crate::scheduler::core::task::{CpuId, Priority, SchedPolicy};
 use alloc::boxed::Box;
 use core::ptr::NonNull;
@@ -166,7 +165,7 @@ fn validate_and_publish_thread(
         }
         unsafe {
             let tcb_ptr = NonNull::new_unchecked((*thread_ptr).tcb_ptr());
-            run_queue(CpuId(target_cpu)).enqueue(tcb_ptr);
+            crate::scheduler::core::switch::start_thread(CpuId(target_cpu), tcb_ptr);
         }
     }
 
@@ -181,6 +180,9 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
     }
     if params.child_rsp == 0 {
         return Err(ThreadCreateError::StackSetupFailed);
+    }
+    if !crate::process::oom::may_create_thread(pcb.pid) {
+        return Err(ThreadCreateError::TidExhausted);
     }
 
     let tid_raw = TID_ALLOCATOR
@@ -209,9 +211,6 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
             params.parent_rflags,
             &params.regs,
         );
-        thread
-            .tcb_mut()
-            .set_kpti_user_cr3(params.parent.sched_tcb.kpti_user_cr3());
         thread.addresses = ThreadAddress {
             stack_base: params.child_rsp.saturating_sub(8 * 1024 * 1024),
             stack_size: 8 * 1024 * 1024,
@@ -264,6 +263,9 @@ pub fn create_thread(params: &ThreadCreateParams) -> Result<ThreadHandle, Thread
     if pcb.is_exiting() || (pcb.flags.load(Ordering::Acquire) & process_flags::EXECING) != 0 {
         return Err(ThreadCreateError::ProcessExiting);
     }
+    if !crate::process::oom::may_create_thread(pcb.pid) {
+        return Err(ThreadCreateError::TidExhausted);
+    }
 
     // 1. Allocate TID.
     let tid_raw = TID_ALLOCATOR
@@ -273,14 +275,6 @@ pub fn create_thread(params: &ThreadCreateParams) -> Result<ThreadHandle, Thread
 
     // 2. Create ProcessThread.
     let cr3 = pcb.cr3.load(Ordering::Relaxed);
-    let leader_kpti = {
-        let alive = pcb.find_alive_thread();
-        if alive.is_null() {
-            0
-        } else {
-            unsafe { (*alive).sched_tcb.kpti_user_cr3() }
-        }
-    };
     let thread = ProcessThread::new(tid, pcb.pid, cr3, params.attr.policy, params.attr.priority)
         .ok_or_else(|| {
             TID_ALLOCATOR.free(tid_raw);
@@ -320,7 +314,6 @@ pub fn create_thread(params: &ThreadCreateParams) -> Result<ThreadHandle, Thread
         *frame.add(10) = initial_rsp; // RSP userspace
         *frame.add(11) = GDT_USER_DS as u64; // SS
         (*thread_ptr).sched_tcb.kstack_ptr = kernel_rsp;
-        (*thread_ptr).tcb_mut().set_kpti_user_cr3(leader_kpti);
 
         // Userspace addresses.
         (*thread_ptr).addresses = ThreadAddress {

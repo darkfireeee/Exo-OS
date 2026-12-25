@@ -11,13 +11,19 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::memory::core::constants::{SLAB_MAX_OBJ_SIZE, SLAB_MIN_OBJ_SIZE};
-use crate::memory::core::{AllocError, AllocFlags, PAGE_SIZE};
+use crate::memory::core::{AllocError, AllocFlags, PhysAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::slab::{
-    alloc_slab_backing_page, size_class_for, SizeClassInfo, N_SIZE_CLASSES,
+    alloc_slab_backing_page, free_slab_backing_page, size_class_for, SizeClassInfo, N_SIZE_CLASSES,
 };
 
 const SLUB_FREE_POISON: u8 = 0xCC;
 const SLUB_FREELIST_WORD: usize = mem::size_of::<*mut u8>();
+
+/// Empty pages that each cache keeps for its next objects. The others go back to programs: after a moment with
+/// thousands of processes, the kernel would keep tens of MiB for ever.
+const KEPT_EMPTY: usize = 16;
+/// Content of a page that goes back: no header has it, so a late `free` in this page is refused.
+const SLUB_GONE_POISON: u8 = 0xAB;
 
 const _: () = assert!(
     SLAB_MIN_OBJ_SIZE >= SLUB_FREELIST_WORD,
@@ -63,6 +69,12 @@ impl SlubHeader {
     #[inline]
     fn encode_ptr(ptr: *mut u8, key: usize) -> *mut u8 {
         ((ptr as usize) ^ key) as *mut u8
+    }
+
+    /// Key of the page at this address.
+    #[inline]
+    fn key_of(page: usize) -> usize {
+        page.wrapping_mul(0x9e3779b97f4a7c15)
     }
 
     /// Reads next element from freelist (XOR-decodes).
@@ -209,6 +221,23 @@ impl SlubCache {
     /// # Safety
     /// `ptr` must have been allocated via this cache and no longer be used.
     pub unsafe fn free(&self, ptr: NonNull<u8>) {
+        // SAFETY: contract of this function.
+        let Some(page) = (unsafe { self.put(ptr) }) else {
+            return;
+        };
+        let phys = page.as_ptr() as u64 - crate::memory::core::layout::PHYS_MAP_BASE.as_u64();
+        match free_slab_backing_page(PhysAddr::new(phys)) {
+            Ok(()) => self.stats.slubs_reaped.fetch_add(1, Ordering::Relaxed),
+            // The page is lost, but nobody uses it.
+            Err(_) => self.stats.invalid_frees.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    /// Takes back an object. Returns its page when this cache does not need it any more.
+    ///
+    /// # Safety
+    /// As [`Self::free`].
+    unsafe fn put(&self, ptr: NonNull<u8>) -> Option<NonNull<u8>> {
         let mut inner = self.inner.lock();
         let page_start = ptr.as_ptr() as usize & !(PAGE_SIZE - 1);
         let header = page_start as *mut SlubHeader;
@@ -216,12 +245,12 @@ impl SlubCache {
         if !self.object_belongs_to_slub(header, ptr.as_ptr()) {
             self.stats.invalid_frees.fetch_add(1, Ordering::Relaxed);
             debug_assert!(false, "SLUB free outside cache object layout: {:p}", ptr);
-            return;
+            return None;
         }
         if (*header).inuse == 0 || self.freelist_contains(&*header, ptr.as_ptr()) {
             self.stats.double_frees.fetch_add(1, Ordering::Relaxed);
             debug_assert!(false, "SLUB double free detected: {:p}", ptr);
-            return;
+            return None;
         }
 
         // Poison before writing the encoded link so stale payload reads and writes
@@ -237,6 +266,7 @@ impl SlubCache {
         let total = (*header).total;
         let was_full = inuse + 1 == total;
 
+        let mut leaves = None;
         let r = &mut *inner;
         if inuse == 0 {
             // SAFETY: valid header ptr; lists manipulated under cache lock.
@@ -249,7 +279,13 @@ impl SlubCache {
                 } else {
                     slub_list_remove(header, &mut r.partial, &mut r.partial_count);
                 }
-                slub_list_push_front(header, &mut r.empty, &mut r.empty_count);
+                if r.empty_count < KEPT_EMPTY {
+                    slub_list_push_front(header, &mut r.empty, &mut r.empty_count);
+                } else {
+                    // In no list any more, and none of its objects is used: nobody else knows this page.
+                    core::ptr::write_bytes(header.cast::<u8>(), SLUB_GONE_POISON, PAGE_SIZE);
+                    leaves = NonNull::new(header.cast());
+                }
             }
             self.stats.current_inuse.fetch_sub(1, Ordering::Relaxed);
             self.stats.frees.fetch_add(1, Ordering::Relaxed);
@@ -266,6 +302,7 @@ impl SlubCache {
             self.stats.current_inuse.fetch_sub(1, Ordering::Relaxed);
             self.stats.frees.fetch_add(1, Ordering::Relaxed);
         }
+        leaves
     }
 
     // ─── private helpers ────────────────────────────────────────────────────
@@ -362,10 +399,17 @@ impl SlubCache {
         // Virtual address = direct physmap (PHYS_MAP_BASE + phys).
         // Physmap covers all physical RAM without additional mapping.
         let virt_base = crate::memory::core::layout::PHYS_MAP_BASE.as_u64() + phys.as_u64();
-        let _ = phys; // phys is now encoded in virt_base
+        // SAFETY: a new page, all of it in the physmap.
+        unsafe { self.add_page(inner, virt_base) }?;
+        self.alloc_partial(inner).ok_or(AllocError::OutOfMemory)
+    }
 
-        // Generate pseudo-random XOR key based on virtual address
-        let key = (virt_base as usize).wrapping_mul(0x9e3779b97f4a7c15);
+    /// Cuts a page into objects.
+    ///
+    /// # Safety
+    /// `virt_base` is a whole page that belongs to this cache from now on.
+    unsafe fn add_page(&self, inner: &mut SlubCacheInner, virt_base: u64) -> Result<(), AllocError> {
+        let key = SlubHeader::key_of(virt_base as usize);
 
         let header_end = mem::size_of::<SlubHeader>();
         let first_off = align_up_slub(header_end, self.info.alignment);
@@ -409,8 +453,7 @@ impl SlubCache {
             slub_list_push_front(header, &mut inner.partial, &mut inner.partial_count);
         }
 
-        let ptr = self.alloc_partial(inner).ok_or(AllocError::OutOfMemory)?;
-        Ok(ptr)
+        Ok(())
     }
 
     unsafe fn object_belongs_to_slub(&self, header: *const SlubHeader, obj: *mut u8) -> bool {
@@ -422,7 +465,8 @@ impl SlubCache {
         let Some(class_idx) = size_class_for(self.info.size) else {
             return false;
         };
-        if header.class_idx as usize != class_idx
+        if header.freelist_key != SlubHeader::key_of(header as *const SlubHeader as usize)
+            || header.class_idx as usize != class_idx
             || header.total == 0
             || header.inuse > header.total
         {
@@ -556,5 +600,69 @@ pub fn alloc(size: usize, flags: AllocFlags) -> Result<NonNull<u8>, AllocError> 
 pub unsafe fn free(ptr: NonNull<u8>, size: usize) {
     if let Some(idx) = size_class_for(size) {
         SLUB_CACHES[idx].free(ptr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[repr(align(4096))]
+    struct Page([u8; PAGE_SIZE]);
+
+    /// `N` pages in a cache of objects of `size` bytes, and all these objects.
+    fn full(cache: &SlubCache, pages: &mut [Page]) -> Vec<NonNull<u8>> {
+        let mut inner = cache.inner.lock();
+        for page in pages {
+            // SAFETY: the page lives longer than the cache, that is the only one to use it.
+            unsafe { cache.add_page(&mut inner, page.0.as_mut_ptr() as u64) }.unwrap();
+        }
+        core::iter::from_fn(|| cache.alloc_partial(&mut inner)).collect()
+    }
+
+    fn pages(n: usize) -> Vec<Page> {
+        (0..n).map(|_| Page([0; PAGE_SIZE])).collect()
+    }
+
+    #[test]
+    fn empty_pages_go_back_but_a_few() {
+        // 2048: a page has only one object, so it is never in the partial list.
+        for size in [64, 512, 2048] {
+            let mut memory = pages(KEPT_EMPTY + 5);
+            let cache = SlubCache::new(SizeClassInfo::new(size, 64));
+            let objects = full(&cache, &mut memory);
+            // SAFETY: each object is given back once.
+            let gone: Vec<_> = objects.iter().filter_map(|&object| unsafe { cache.put(object) }).collect();
+            assert_eq!(gone.len(), 5, "objects of {size} bytes");
+            let inner = cache.inner.lock();
+            assert_eq!((inner.empty_count, inner.partial_count, inner.full_count), (KEPT_EMPTY, 0, 0));
+        }
+    }
+
+    #[test]
+    fn a_page_with_one_object_left_stays() {
+        let mut memory = pages(KEPT_EMPTY + 2);
+        let cache = SlubCache::new(SizeClassInfo::new(512, 64));
+        let objects = full(&cache, &mut memory);
+        let page_of = |object: NonNull<u8>| object.as_ptr() as usize & !(PAGE_SIZE - 1);
+        let kept = objects[0];
+        // SAFETY: each object is given back once.
+        let gone: Vec<_> = objects[1..].iter().filter_map(|&object| unsafe { cache.put(object) }).collect();
+        assert!(gone.len() == 1 && page_of(gone[0]) != page_of(kept));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside cache object layout")]
+    fn a_late_free_in_a_page_that_is_gone_is_refused() {
+        let mut memory = pages(KEPT_EMPTY + 1);
+        let cache = SlubCache::new(SizeClassInfo::new(2048, 64));
+        let objects = full(&cache, &mut memory);
+        for &object in &objects {
+            // SAFETY: each object is given back once.
+            unsafe { cache.put(object) };
+        }
+        // SAFETY: the page is still there in this test. This is the mistake that has to be seen.
+        unsafe { cache.put(objects[objects.len() - 1]) };
     }
 }

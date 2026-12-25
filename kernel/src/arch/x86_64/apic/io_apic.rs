@@ -10,6 +10,7 @@
 //! - INDEX (base + 0x00): register number
 //! - DATA  (base + 0x10): 32-bit data
 
+use crate::memory::virt::address_space::kernel::KERNEL_AS;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -48,7 +49,7 @@ pub const IOAPIC_DEST_LOGICAL: u64 = 1 << 11;
 
 // ── IOAPIC Table (multi-APIC supported) ───────────────────────────────────────
 
-const MAX_IOAPICS: usize = 8;
+const MAX_IOAPICS: usize = crate::memory::core::FIXMAP_IOAPIC_COUNT;
 
 #[allow(dead_code)]
 struct IoApicEntry {
@@ -81,13 +82,37 @@ unsafe fn ioapic_write(base: usize, reg: u8, val: u32) {
 /// Registers an I/O APIC detected from ACPI MADT
 ///
 /// Called by `acpi::madt::parse_ioapic()`.
+/// The MADT is read again later: an I/O APIC that is already known stays as it is.
 pub fn register_ioapic(phys_base: u64, gsi_base: u32) {
+    let known = IOAPIC_COUNT.load(Ordering::Acquire).min(MAX_IOAPICS);
+    if IOAPIC_GSI_BASE[..known].iter().any(|base| u32::from(base.load(Ordering::Relaxed)) == gsi_base) {
+        return;
+    }
     let idx = IOAPIC_COUNT.fetch_add(1, Ordering::AcqRel);
     if idx >= MAX_IOAPICS {
         return;
     }
     IOAPIC_BASES[idx].store(phys_base as usize, Ordering::Release);
     IOAPIC_GSI_BASE[idx].store(gsi_base as u8, Ordering::Release);
+}
+
+/// Gives the I/O APICs an address of the kernel, once it has its page tables: until then, they are at their
+/// physical address, that a program could have for itself.
+pub fn move_to_fixmap() -> bool {
+    use crate::memory::core::{fixmap_slot_addr, Frame, PageFlags, PhysAddr, FIXMAP_IOAPIC_BASE};
+    let flags = PageFlags::KERNEL_DMA | PageFlags::WRITE_THROUGH;
+    let count = IOAPIC_COUNT.load(Ordering::Acquire).min(MAX_IOAPICS);
+    IOAPIC_BASES[..count].iter().enumerate().all(|(index, base)| {
+        let phys = base.load(Ordering::Acquire) as u64;
+        let slot = fixmap_slot_addr(FIXMAP_IOAPIC_BASE + index);
+        let frame = Frame::containing(PhysAddr::new(phys));
+        // SAFETY: the registers that the firmware has named, in a slot kept for them.
+        let is_mapped = unsafe {
+            KERNEL_AS.map(slot, frame, flags, &crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC).is_ok()
+        };
+        base.store((slot.as_u64() + phys % 4096) as usize, Ordering::Release);
+        is_mapped
+    })
 }
 
 /// Index of the IOAPIC responsible for specified GSI

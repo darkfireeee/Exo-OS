@@ -261,8 +261,12 @@ def run_live_security_audit(
         exit_deadline = time.time() + timeout_s
         qemu_rc: int | None = None
         printed: set[str] = set()
+        said = 0
         while time.time() < exit_deadline:
             chunk = e9_bytes()[start_pos:].decode("utf-8", "replace")
+            if len(chunk) != said:
+                # Some cases fill the memory or the table of processes: slow on a busy host, but never silent.
+                said, exit_deadline = len(chunk), time.time() + timeout_s
             for line in chunk.splitlines():
                 if ("[EXO_SEC]" in line or "[EXO_PHOENIX_SLA]" in line) and line not in printed:
                     printed.add(line)
@@ -289,7 +293,8 @@ def run_live_security_audit(
             "VAR-01", "VAR-02", "VAR-03", "VAR-04", "VAR-05", "VAR-06",
             "VAR-07", "VAR-08", "VAR-09", "VAR-10", "VAR-11", "VAR-12",
             "VAR-13", "VAR-14", "VAR-15", "VAR-16", "VAR-17", "VAR-18",
-            "VAR-21", "VAR-22",
+            "VAR-21", "VAR-22", "VAR-23", "VAR-24", "VAR-25", "VAR-26", "VAR-27", "VAR-28", "VAR-29", "VAR-30", "VAR-31", "VAR-32", "VAR-33", "VAR-34", "VAR-35", "VAR-36",
+            "VAR-37", "VAR-38",
         ]
         all_ok = qemu_rc == 33
         for tier in required:
@@ -320,7 +325,7 @@ def main() -> int:
     ap.add_argument("--skip-s0", action="store_true")
     ap.add_argument("--smp", type=int, default=1)
     ap.add_argument("--accel", default="auto", choices=["auto", "tcg", "kvm"])
-    ap.add_argument("--timeout", type=int, default=240)
+    ap.add_argument("--timeout", type=int, default=240, help="seconds without any output")
     args = ap.parse_args()
 
     os.chdir(REPO_ROOT)
@@ -341,7 +346,7 @@ def main() -> int:
     print(
         f"\n[SECURITY AUDIT SUMMARY] "
         f"S0={'SKIPPED' if args.skip_s0 else 'PASS' if s0_ok else 'FAIL'} "
-        f"LIVE_S1_S6_VAR01_VAR22={'PASS' if live_ok else 'FAIL'} QEMU_RC={qemu_rc}",
+        f"LIVE_S1_S6_VAR01_VAR33={'PASS' if live_ok else 'FAIL'} QEMU_RC={qemu_rc}",
         flush=True,
     )
     return 0 if (s0_ok and live_ok) else 1

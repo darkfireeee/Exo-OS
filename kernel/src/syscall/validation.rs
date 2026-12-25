@@ -171,8 +171,7 @@ impl<T: Copy> ValidatedUserPtr<T> {
     /// Uses volatile reads to prevent compiler optimizations.
     ///
     /// # Errors
-    /// Returns [`SyscallError::Fault`] if a page fault occurs
-    /// (in a full kernel, handled via fixup table).
+    /// Returns [`SyscallError::Fault`] if the program has no such page.
     pub fn read(&self) -> Result<T, SyscallError> {
         let mut value = mem::MaybeUninit::<T>::uninit();
         copy_from_user(
@@ -562,7 +561,7 @@ fn resolve_user_page(
         FaultCause::Read
     };
     let ctx = FaultContext::new(page_addr, cause, false).with_vma(vma);
-    let alloc = UserFaultAllocator::new(user_as);
+    let alloc = UserFaultAllocator::new(user_as, false);
     match handle_page_fault(&ctx, &alloc) {
         FaultResult::Handled => {}
         _ => {

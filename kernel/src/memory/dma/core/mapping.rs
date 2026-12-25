@@ -193,7 +193,9 @@ impl IovaAllocator {
         flags: DmaMapFlags,
         domain: IommuDomainId,
     ) -> Result<IovaAddr, DmaError> {
-        use crate::memory::dma::iommu::domain::{DomainType, IOMMU_DOMAINS, SLPT_MUTATION_LOCK};
+        use crate::memory::dma::iommu::domain::{
+            DomainType, IDENTITY_DOMAIN_ID, IOMMU_DOMAINS, SLPT_MUTATION_LOCK,
+        };
         use crate::memory::dma::iommu::intel_vtd::{
             is_phys_range_protected_from_device_dma, INTEL_VTD,
         };
@@ -228,14 +230,15 @@ impl IovaAllocator {
             None
         } else {
             IOMMU_DOMAINS.with_domain(domain, |d| {
-                if d.domain_type == DomainType::Translated {
-                    Some((d.is_active(), d.page_table_phys(), d.iova_limit != 0))
-                } else {
-                    None
-                }
+                let has_table = matches!(d.domain_type, DomainType::Translated | DomainType::Confined);
+                has_table.then(|| (d.is_active(), d.page_table_phys(), d.iova_limit != 0))
             })
             .flatten()
         };
+        let is_confined = IOMMU_DOMAINS.with_domain(domain, |d| d.domain_type == DomainType::Confined);
+        if is_confined.is_none() && domain != IDENTITY_DOMAIN_ID {
+            return Err(DmaError::InvalidParams);
+        }
 
         // Enforce strict SLPT invariants when mapping into a Translated domain with a real SLPT.
         let mut slpt_root_to_map: Option<(PhysAddr, bool, bool)> = None;
@@ -279,7 +282,7 @@ impl IovaAllocator {
 
             if let Some(allocated) = domain_iova {
                 allocated
-            } else if flags.contains(DmaMapFlags::BYPASS_IOMMU) {
+            } else if flags.contains(DmaMapFlags::BYPASS_IOMMU) || is_confined == Some(true) {
                 IovaAddr::new(phys.as_u64())
             } else {
                 let next_end = inner.next.checked_add(size_aligned as u64).ok_or(DmaError::OutOfMemory)?;
@@ -446,11 +449,8 @@ impl IovaAllocator {
         } else {
             IOMMU_DOMAINS
                 .with_domain(m_domain, |d| {
-                    if d.domain_type == DomainType::Translated {
-                        d.page_table_phys()
-                    } else {
-                        None
-                    }
+                    let has_table = matches!(d.domain_type, DomainType::Translated | DomainType::Confined);
+                    d.page_table_phys().filter(|_| has_table)
                 })
                 .flatten()
         };
@@ -477,7 +477,9 @@ impl IovaAllocator {
             }
 
             let _ = IOMMU_DOMAINS.with_domain(m_domain, |d| {
-                d.free_iova(m_iova, m_size);
+                if d.iova_limit != 0 {
+                    d.free_iova(m_iova, m_size);
+                }
                 d.stats.mappings_freed.fetch_add(1, Ordering::Relaxed);
                 d.stats.tlb_invalidations.fetch_add(1, Ordering::Relaxed);
             });

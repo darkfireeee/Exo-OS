@@ -9,10 +9,7 @@ use crate::arch::x86_64::apic::{self, local_apic, x2apic};
 use crate::arch::x86_64::cpu::msr;
 use crate::arch::x86_64::idt;
 use crate::exophoenix::{ssr, stage0};
-use crate::memory::core::{PageFlags, VirtAddr, KERNEL_IMAGE_MAX_SIZE, PAGE_SIZE};
 use crate::memory::dma::iommu::{AMD_IOMMU, INTEL_VTD};
-use crate::memory::virt::address_space::kernel::KERNEL_AS;
-use crate::memory::virt::page_table::{PageTableWalker, WalkResult};
 
 // ── MARKERS FOR GPT-5.3-CODEX ─────────────────────────────────────────
 // Lines marked with [ADAPT] require substitution of actual API names.
@@ -82,35 +79,7 @@ fn all_tlb_acks_observed(self_slot: Option<usize>) -> bool {
     all_ok
 }
 
-// ── 1. Mark pages of A as !PRESENT ─────────────────────────────
-
-fn mark_a_pages_not_present() {
-    let kernel_start = crate::memory::core::layout::KERNEL_START;
-    let kernel_end_va = VirtAddr::new(
-        kernel_start
-            .as_u64()
-            .saturating_add(KERNEL_IMAGE_MAX_SIZE as u64),
-    );
-
-    let mut walker = PageTableWalker::new(KERNEL_AS.pml4_phys());
-    let mut va = kernel_start;
-    while va.as_u64() < kernel_end_va.as_u64() {
-        match walker.walk_read(va) {
-            WalkResult::Leaf { entry, .. } => {
-                let flags = entry.to_page_flags().clear(PageFlags::PRESENT);
-                let _ = walker.remap_flags(va, flags);
-            }
-            WalkResult::NotMapped => {}
-            WalkResult::HugePage { .. } => {
-                log::warn!("isolate: huge page détectée à {:#x} — skip", va.as_u64());
-            }
-            WalkResult::AllocError(_) => break,
-        }
-        va = VirtAddr::new(va.as_u64().saturating_add(PAGE_SIZE as u64));
-    }
-}
-
-// ── 2. TLB shootdown (S8 — mandatory IPI 0xF3) ─────────────────────────
+// ── 1. TLB shootdown (S8 — mandatory IPI 0xF3) ─────────────────────────
 
 fn tlb_shootdown_all_a_cores() {
     // S8: INVPCID invalidates only the local core.
@@ -141,7 +110,7 @@ fn tlb_shootdown_all_a_cores() {
     }
 }
 
-// ── 3. IOMMU hard revoke + IOTLB flush (S-N1) ────────────────────────────
+// ── 2. IOMMU hard revoke + IOTLB flush (S-N1) ────────────────────────────
 
 fn iommu_hard_revoke_and_flush() {
     let blocked = stage0::blocked_domain_id();
@@ -159,7 +128,7 @@ fn iommu_hard_revoke_and_flush() {
     }
 }
 
-// ── 4. Override IDT of A ──────────────────────────────────────────────────
+// ── 3. Override IDT of A ──────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_current_idtr() -> (u64, u16) {
@@ -213,19 +182,17 @@ fn override_a_idt_with_b_handlers() {
 
 // ── Main Entry Point ──────────────────────────────────────────────
 
-/// Applies the full memory cage to Kernel A.
+/// Applies the memory cage to Kernel A. Its own pages stay present: Kernel B runs from the same image, and
+/// `golden_mirror.rs` puts back what has changed in its code and constants.
 /// Called by handoff.rs after confirmation of freeze ACKs and IOMMU drain.
 /// Strict order — do not modify.
 pub fn isolate_kernel_a_memory() {
-    // 1. Mark pages of A !PRESENT
-    mark_a_pages_not_present();
-
-    // 2. TLB shootdown across all cores of A (S8)
+    // 1. TLB shootdown across all cores of A (S8)
     tlb_shootdown_all_a_cores();
 
-    // 3. Hard revoke IOMMU + IOTLB flush (S-N1)
+    // 2. Hard revoke IOMMU + IOTLB flush (S-N1)
     iommu_hard_revoke_and_flush();
 
-    // 4. Override IDT of A
+    // 3. Override IDT of A
     override_a_idt_with_b_handlers();
 }

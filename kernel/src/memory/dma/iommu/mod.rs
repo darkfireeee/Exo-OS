@@ -15,7 +15,7 @@ pub use domain::{
     MAX_DOMAINS,
 };
 pub use intel_vtd::{
-    is_boot_trusted_pci_device, is_pci_network_device, is_phys_range_protected_from_device_dma,
+    is_pci_network_device, is_phys_range_protected_from_device_dma,
     is_rmrr_safe_for_device_slpt, parse_dmar_table_bytes, ContextEntry, ContextTable,
     DmarDeviceScope, DmarDrhdEntry, DmarRmrrRegion, DmarUnit, IntelVtd, ParsedDmarTable,
     RootEntry, RootTable, VtdHardwareFault, INTEL_VTD,

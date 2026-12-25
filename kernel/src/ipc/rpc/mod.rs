@@ -31,7 +31,7 @@ pub use server::{
 };
 
 // Re-exports: raw RPC (call_raw / parse_call / send_reply)
-pub use raw::{call_raw, call_raw_with_timeout, parse_call, send_reply, CallRequest, CALL_MAGIC, MAX_CALL_PAYLOAD};
+pub use raw::{call_raw, call_raw_for_pids, call_raw_with_timeout, parse_call, send_reply, CallRequest, CALL_MAGIC, MAX_CALL_PAYLOAD};
 
 // Re-exports: client
 pub use client::{

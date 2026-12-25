@@ -115,12 +115,7 @@ pub(crate) fn acpi_phys_ptr<T>(phys: u64) -> Option<*const T> {
     if !acpi_phys_accessible(phys, core::mem::size_of::<T>()) {
         return None;
     }
-    let virt = if phys < crate::arch::constants::PHYSMAP_INITIAL_COVERAGE_BYTES {
-        phys
-    } else {
-        phys_to_virt(PhysAddr::new(phys)).as_u64()
-    };
-    Some(virt as *const T)
+    Some(phys_to_virt(PhysAddr::new(phys)).as_u64() as *const T)
 }
 
 #[inline]
@@ -152,20 +147,11 @@ const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 fn find_rsdp_in_range(start: u64, end: u64) -> Option<u64> {
     let mut addr = start & !15; // 16-byte aligned
     while addr + 20 <= end {
-        let ptr = addr as *const [u8; 8];
-        // SAFETY: address in Low Memory (EBDA / ROM BIOS) — identity mapped
-        let sig = unsafe { read_volatile(ptr) };
-        if &sig == RSDP_SIGNATURE {
-            // SAFETY: addr is 16-byte aligned and in identity-mapped Low Memory;
-            // signature was just verified, the Rsdp structure begins here.
-            let _rsdp = unsafe { &*(addr as *const Rsdp) };
-            // Validate checksum of first 20 bytes
-            // SAFETY: same invariant — 20 B starting at `addr` are readable (addr+20 <= end checked).
-            let bytes20 = unsafe { core::slice::from_raw_parts(addr as *const u8, 20) };
-            let sum = bytes20.iter().fold(0u8, |a, b| a.wrapping_add(*b));
-            if sum == 0 {
-                return Some(addr);
-            }
+        // SAFETY: address in Low Memory (EBDA / ROM BIOS), that the physmap always covers; `addr + 20 <= end`.
+        let bytes: [u8; 20] = unsafe { read_volatile(phys_to_virt(PhysAddr::new(addr)).as_u64() as *const [u8; 20]) };
+        let sum = bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        if bytes.starts_with(RSDP_SIGNATURE) && sum == 0 {
+            return Some(addr);
         }
         addr += 16;
     }
@@ -175,8 +161,8 @@ fn find_rsdp_in_range(start: u64, end: u64) -> Option<u64> {
 /// Locates RSDP in EBDA and BIOS ROM area
 pub fn find_rsdp() -> Option<u64> {
     // 1. Search in EBDA (Extended BIOS Data Area)
-    // SAFETY: Low Memory access — identity-mapped by boot
-    let ebda_segment = unsafe { read_volatile(0x40E as *const u16) } as u64;
+    // SAFETY: Low Memory, that the physmap always covers.
+    let ebda_segment = unsafe { read_volatile(phys_to_virt(PhysAddr::new(0x40E)).as_u64() as *const u16) } as u64;
     let ebda_base = ebda_segment << 4;
     if (0x80000..0xA0000).contains(&ebda_base) {
         if let Some(a) = find_rsdp_in_range(ebda_base, ebda_base + 1024) {

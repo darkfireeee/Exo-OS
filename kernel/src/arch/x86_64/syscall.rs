@@ -70,7 +70,31 @@ pub struct SyscallFrame {
     pub rbp: u64, // offset 104
     pub r11: u64, // offset 112 — userspace RFLAGS (saved by SYSCALL hw)
     pub rcx: u64, // offset 120 — userspace return RIP (first push)
+    /// Offset 128. Zero: SYSRETQ, which leaves RIP in `rcx` and RFLAGS in `r11`, as a system call may.
+    /// Otherwise IRETQ, and the two registers below: a signal can come anywhere in a program, whose
+    /// registers must all be as before when its handler returns.
+    pub keeps_all: u64,
+    pub kept_r11: u64, // offset 136 — not set if `keeps_all` is zero
+    pub kept_rcx: u64, // offset 144 — same
 }
+
+impl SyscallFrame {
+    /// What the program will find in `rcx` and in `r11`.
+    pub fn user_rcx_r11(&self) -> (u64, u64) {
+        if self.keeps_all != 0 { (self.kept_rcx, self.kept_r11) } else { (self.rcx, self.r11) }
+    }
+
+    pub fn keep_rcx_r11(&mut self, rcx: u64, r11: u64) {
+        (self.keeps_all, self.kept_rcx, self.kept_r11) = (1, rcx, r11);
+    }
+}
+
+const FULL_RETURN_OFFSETS: (usize, usize, usize) = (
+    core::mem::offset_of!(SyscallFrame, keeps_all),
+    core::mem::offset_of!(SyscallFrame, kept_r11),
+    core::mem::offset_of!(SyscallFrame, kept_rcx),
+);
+const _: () = assert!(matches!(FULL_RETURN_OFFSETS, (128, 136, 144)));
 
 // ── SYSCALL/SYSRET Initialization ────────────────────────────────────────────
 
@@ -152,7 +176,7 @@ const SYSRETQ_SAFE_RSP: u64 = crate::memory::core::layout::USER_STACK_TOP.as_u64
 // 11. SWAPGS (restore userspace GS)
 // 12. SYSRETQ or fallback IRETQ
 core::arch::global_asm!(
-    ".section .text",
+    ".section .text.entry, \"ax\"",
     ".global syscall_entry_asm",
     ".type   syscall_entry_asm, @function",
     "syscall_entry_asm:",
@@ -176,6 +200,8 @@ core::arch::global_asm!(
     // ── 4. Build SyscallFrame on kernel stack ───────────────────────────────────
     // Push order: first → high address, last → low address = [rsp]
     // MUST match SyscallFrame field order exactly
+    "sub   rsp, 16",             // [rsp+136] kept_r11, kept_rcx: set with keeps_all
+    "push  0",                   // [rsp+128] keeps_all
     "push  rcx",                 // [rsp+120] return RIP (SYSCALL saves in rcx)
     "push  r11",                 // [rsp+112] userspace RFLAGS (SYSCALL saves in r11)
     "push  rbp",                 // [rsp+104]
@@ -198,8 +224,6 @@ core::arch::global_asm!(
     // rbx can thus be freely used as frame pointer until pop.
     "mov   rbx, rsp",
     // ── 6. Align stack to 16 bytes for AMD64 ABI ────────────────────────────────
-    // After 16 pushes of 8 bytes = 128 bytes (multiple of 16), rsp is already aligned.
-    // This instruction is a safeguard in case initial kernel_rsp was unaligned.
     "and   rsp, -16",
     // ── 7. Call Rust handler with SyscallFrame* as first argument ───────────────
     "mov   rdi, rbx",
@@ -226,6 +250,8 @@ core::arch::global_asm!(
     "mov   rbp, [rsp + 104]",
     "mov   r11, [rsp + 112]",
     "mov   rcx, [rsp + 120]",
+    "cmp   qword ptr [rsp + 128], 0",
+    "jne   995f",
     // ── 10. Prepare userspace RSP and verify SYSRETQ return ──────────────────────
     "mov   qword ptr gs:[0x50], rax",
     "mov   rax, [rsp +  56]",
@@ -271,7 +297,26 @@ core::arch::global_asm!(
     "mov   rax, qword ptr gs:[0x50]",
     "swapgs",
     "iretq",
+    "995:",
+    // The end of a signal handler. `syscall_rust_handler` has checked RIP and RSP.
+    "push  {user_ds}",
+    "push  qword ptr [rsp +  8 +  56]", // RSP
+    "push  r11",                        // RFLAGS
+    "push  {user_cs}",
+    "push  rcx",                        // RIP
+    "mov   r11, [rsp + 40 + 136]",
+    "mov   rcx, [rsp + 40 + 144]",
+    "mov   qword ptr gs:[0x50], rax",
+    "mov   rax, qword ptr gs:[0x48]",
+    "test  rax, rax",
+    "jz    994f",
+    "mov   cr3, rax",
+    "994:",
+    "mov   rax, qword ptr gs:[0x50]",
+    "swapgs",
+    "iretq",
     ".size syscall_entry_asm, . - syscall_entry_asm",
+    ".section .text",
     user_cs = const SYSRETQ_USER_CS64,
     user_ds = const SYSRETQ_USER_DS,
     safe_rsp = const SYSRETQ_SAFE_RSP,
@@ -279,7 +324,7 @@ core::arch::global_asm!(
 
 // CSTAR noop for compat mode SYSCALL (unsupported)
 core::arch::global_asm!(
-    ".section .text",
+    ".section .text.entry, \"ax\"",
     ".global syscall_cstar_noop",
     ".type   syscall_cstar_noop, @function",
     "syscall_cstar_noop:",
@@ -316,6 +361,7 @@ core::arch::global_asm!(
     // unlike `sysretq` which forces 64-bit return and would cause #GP.
     "sysret",
     ".size syscall_cstar_noop, . - syscall_cstar_noop",
+    ".section .text",
 );
 
 extern "C" {
@@ -362,6 +408,7 @@ type SyscallFn = fn(u64, u64, u64, u64, u64, u64) -> i64;
 /// on the kernel stack.
 #[no_mangle]
 pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
+    crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter();
     // SAFETY: frame is a valid SyscallFrame built by the entry ASM
     let frame = &mut *frame;
 
@@ -392,14 +439,14 @@ pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
     if !is_user_return_addr(frame.rcx) {
         #[cfg(debug_assertions)]
         crate::arch::x86_64::terminal::debug_write(b"syscall: bad rcx\n");
-        if is_canonical(frame.rcx) {
+        if is_canonical(frame.rcx) || frame.keeps_all != 0 {
             frame.rcx = 0; // address 0 = unmapped → userspace #PF, not kernel
         }
     }
     if !is_user_return_addr(frame.rsp) {
         #[cfg(debug_assertions)]
         crate::arch::x86_64::terminal::debug_write(b"syscall: bad rsp\n");
-        if is_canonical(frame.rsp) {
+        if is_canonical(frame.rsp) || frame.keeps_all != 0 {
             frame.rsp = SYSRETQ_SAFE_RSP;
         }
     }
@@ -408,6 +455,7 @@ pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
     unsafe {
         write_saved_user_rsp(frame.rsp);
     }
+    crate::arch::x86_64::smp::kernel_lock::kernel_lock_leave();
 }
 
 // ── Syscall Instrumentation ──────────────────────────────────────────────────

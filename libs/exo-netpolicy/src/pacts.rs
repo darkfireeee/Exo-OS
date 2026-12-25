@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use exo_verity::{verify_image, KernelVerdict, SIG_FOOTER_SIZE};
+use exo_wire::ip::Ip;
 use exo_wire::netpolicy::{
     subject_from_class, subject_from_image, AdmitEntry, ADMIT_KIND_ANY, ADMIT_KIND_CONNECT,
     ADMIT_KIND_LISTEN, ADMIT_NO_EXPIRY, ADMIT_PROTO_ANY, ADMIT_PROTO_ICMP, ADMIT_PROTO_TCP,
@@ -22,10 +23,12 @@ use crate::name::{pattern_is_valid, pattern_matches, HostName};
 pub const POLICY_PATH: &[u8] = b"/etc/exonet/pacts.signed\0";
 
 const MAGIC: &[u8; 8] = b"EXOPACT1";
-const VERSION: u16 = 1;
+/// 2 adds the time servers, after the resolvers. In 3, every address has 16 bytes.
+const VERSION: u16 = 3;
 
 pub const MAX_PACTS: usize = 256;
 pub const MAX_RESOLVERS: usize = 8;
+pub const MAX_TIME_SERVERS: usize = 8;
 pub const MAX_PORTS: usize = 16;
 pub const MAX_PATTERNS: usize = 32;
 pub const MAX_ADMISSIONS_PER_PACT: u16 = 1024;
@@ -82,8 +85,8 @@ pub enum PactKind {
     /// `NameBoundTls`: names matching `patterns`, TCP, `ports` (empty = any port).
     /// The application validates the certificate for the name (no SNI sniffing).
     NameTls { patterns: Vec<String> },
-    /// `PinnedAddress`: one IPv4 address.
-    Pinned { ip: u32 },
+    /// `PinnedAddress`: one address.
+    Pinned { ip: Ip },
     /// Listening on local `ports`.
     Listen,
     /// Any destination: for trusted administration subjects only.
@@ -114,11 +117,17 @@ pub enum Transport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolver {
     pub transport: Transport,
-    /// IPv4, host byte order.
-    pub ip: u32,
+    pub ip: Ip,
     pub port: u16,
     /// Certificate name for DNS over TLS (empty for UDP).
     pub tls_name: String,
+}
+
+/// Server that gives the time with NTS (RFC 8915), its certificate checked for `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeServer {
+    pub name: String,
+    pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +138,8 @@ pub struct Policy {
     pub ttl_floor: u32,
     pub ttl_ceiling: u32,
     pub resolvers: Vec<Resolver>,
+    /// May be empty: the clock is then only the one of the machine.
+    pub time_servers: Vec<TimeServer>,
     pub pacts: Vec<Pact>,
 }
 
@@ -248,11 +259,12 @@ impl Policy {
                 pact: 0,
                 _pad: 0,
                 lifetime_secs: ADMIT_NO_EXPIRY,
+                _pad2: 0,
             });
         }
         for pact in &self.pacts {
             let subject = pact.subject.wire();
-            let mut push = |ip: u32, port: u16, kind: u8| {
+            let mut push = |ip: Ip, port: u16, kind: u8| {
                 out.push(AdmitEntry {
                     subject,
                     ip,
@@ -262,10 +274,11 @@ impl Policy {
                     pact: pact.id,
                     _pad: 0,
                     lifetime_secs: ADMIT_NO_EXPIRY,
+                    _pad2: 0,
                 });
             };
             match pact.kind {
-                PactKind::Any => push(0, 0, ADMIT_KIND_ANY),
+                PactKind::Any => push(Ip::ANY, 0, ADMIT_KIND_ANY),
                 PactKind::Pinned { ip } => {
                     if pact.ports.is_empty() {
                         push(ip, 0, ADMIT_KIND_CONNECT);
@@ -276,10 +289,10 @@ impl Policy {
                 }
                 PactKind::Listen => {
                     if pact.ports.is_empty() {
-                        push(0, 0, ADMIT_KIND_LISTEN);
+                        push(Ip::ANY, 0, ADMIT_KIND_LISTEN);
                     }
                     for &p in &pact.ports {
-                        push(0, p, ADMIT_KIND_LISTEN);
+                        push(Ip::ANY, p, ADMIT_KIND_LISTEN);
                     }
                 }
                 PactKind::NameTls { .. } => {}
@@ -306,10 +319,16 @@ impl Policy {
                 Transport::Dot => 1,
                 Transport::Udp => 2,
             });
-            o.extend_from_slice(&r.ip.to_le_bytes());
+            o.extend_from_slice(&r.ip.0);
             o.extend_from_slice(&r.port.to_le_bytes());
             o.push(r.tls_name.len() as u8);
             o.extend_from_slice(r.tls_name.as_bytes());
+        }
+        o.push(self.time_servers.len() as u8);
+        for server in &self.time_servers {
+            o.extend_from_slice(&server.port.to_le_bytes());
+            o.push(server.name.len() as u8);
+            o.extend_from_slice(server.name.as_bytes());
         }
         for p in &self.pacts {
             o.extend_from_slice(&p.id.to_le_bytes());
@@ -345,7 +364,7 @@ impl Policy {
                         o.extend_from_slice(pat.as_bytes());
                     }
                 }
-                PactKind::Pinned { ip } => o.extend_from_slice(&ip.to_le_bytes()),
+                PactKind::Pinned { ip } => o.extend_from_slice(&ip.0),
                 PactKind::Listen | PactKind::Any => {}
             }
         }
@@ -359,7 +378,8 @@ impl Policy {
         if r.take(8)? != MAGIC {
             return Err(PolicyError::Malformed);
         }
-        if r.u16()? != VERSION {
+        let version = r.u16()?;
+        if !(1..=VERSION).contains(&version) {
             return Err(PolicyError::Malformed);
         }
         let mode = r.u8()?;
@@ -378,7 +398,7 @@ impl Policy {
                 2 => Transport::Udp,
                 _ => return Err(PolicyError::Malformed),
             };
-            let ip = r.u32()?;
+            let ip = r.ip(version)?;
             let port = r.u16()?;
             let name_len = r.u8()? as usize;
             let name = r.take(name_len)?;
@@ -390,6 +410,13 @@ impl Policy {
                 port,
                 tls_name,
             });
+        }
+        let mut time_servers = Vec::new();
+        for _ in 0..if version >= 2 { r.u8()? } else { 0 } {
+            let port = r.u16()?;
+            let length = r.u8()? as usize;
+            let name = core::str::from_utf8(r.take(length)?).map_err(|_| PolicyError::Malformed)?;
+            time_servers.push(TimeServer { name: String::from(name), port });
         }
         let mut pacts = Vec::with_capacity(n_pacts);
         for _ in 0..n_pacts {
@@ -431,7 +458,7 @@ impl Policy {
                     }
                     PactKind::NameTls { patterns }
                 }
-                2 => PactKind::Pinned { ip: r.u32()? },
+                2 => PactKind::Pinned { ip: r.ip(version)? },
                 3 => PactKind::Listen,
                 4 => PactKind::Any,
                 _ => return Err(PolicyError::Malformed),
@@ -453,6 +480,7 @@ impl Policy {
             ttl_floor,
             ttl_ceiling,
             resolvers,
+            time_servers,
             pacts,
         };
         policy.validate().map_err(|_| PolicyError::Malformed)?;
@@ -474,7 +502,7 @@ impl Policy {
             return Err("between 1 and 8 resolvers");
         }
         for r in &self.resolvers {
-            if r.ip == 0 || r.port == 0 {
+            if r.ip.is_any() || r.port == 0 {
                 return Err("resolver address and port must be set");
             }
             match r.transport {
@@ -491,6 +519,15 @@ impl Policy {
                         return Err("UDP resolver takes no certificate name");
                     }
                 }
+            }
+        }
+        if self.time_servers.len() > MAX_TIME_SERVERS {
+            return Err("at most 8 time servers");
+        }
+        for server in &self.time_servers {
+            let is_name = HostName::parse(server.name.as_bytes()).is_ok_and(|name| name.as_bytes() == server.name.as_bytes());
+            if !is_name || server.port == 0 {
+                return Err("a time server is a lowercase name and a port");
             }
         }
         if self.pacts.len() > MAX_PACTS {
@@ -540,7 +577,7 @@ impl Policy {
                     }
                 }
                 PactKind::Pinned { ip } => {
-                    if *ip == 0 {
+                    if ip.is_any() {
                         return Err("pinned pact needs an address");
                     }
                 }
@@ -568,9 +605,10 @@ impl Policy {
     /// mode enforce                               # or observe
     /// admission_ttl 300 3600                     # floor and ceiling, seconds
     /// resolver dot 9.9.9.9 853 dns.quad9.net     # or: resolver udp 10.0.2.3 53
+    /// time nts time.example.org                  # port 4460 unless another one follows
     /// pact 1 class:exosh any
     /// pact 2 image:<64 hex> name_tls ports=443 names=*.example.org,example.org
-    /// pact 3 class:exosh pinned 10.0.2.2 proto=icmp
+    /// pact 3 class:exosh pinned 10.0.2.2 proto=icmp     # or an IPv6 address
     /// pact 4 class:exosh listen proto=tcp ports=8443
     /// ```
     /// Options: `proto=tcp|udp|icmp|any` (default tcp; `any` pacts default to
@@ -580,6 +618,7 @@ impl Policy {
         let mut mode = None;
         let mut ttl = None;
         let mut resolvers = Vec::new();
+        let mut time_servers = Vec::new();
         let mut pacts = Vec::new();
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;
@@ -609,9 +648,9 @@ impl Policy {
                     let transport = match words.next() {
                         Some("dot") => Transport::Dot,
                         Some("udp") => Transport::Udp,
-                        _ => return Err(err("resolver dot|udp <ipv4> <port> [tls-name]")),
+                        _ => return Err(err("resolver dot|udp <address> <port> [tls-name]")),
                     };
-                    let ip = parse_ipv4(words.next()).ok_or(err("bad resolver address"))?;
+                    let ip = parse_ip(words.next()).ok_or(err("bad resolver address"))?;
                     let port = parse_port(words.next()).ok_or(err("bad resolver port"))?;
                     let tls_name = String::from(words.next().unwrap_or(""));
                     resolvers.push(Resolver {
@@ -620,6 +659,17 @@ impl Policy {
                         port,
                         tls_name,
                     });
+                }
+                "time" => {
+                    if words.next() != Some("nts") {
+                        return Err(err("time nts <name> [port]"));
+                    }
+                    let name = String::from(words.next().ok_or(err("time nts <name> [port]"))?);
+                    let port = match words.next() {
+                        None => 4460,
+                        word => parse_port(word).ok_or(err("bad time server port"))?,
+                    };
+                    time_servers.push(TimeServer { name, port });
                 }
                 "pact" => {
                     let id = words
@@ -631,7 +681,7 @@ impl Policy {
                     let kind_word = words.next().ok_or(err("missing pact kind"))?;
                     let mut pinned_ip = None;
                     if kind_word == "pinned" {
-                        pinned_ip = Some(parse_ipv4(words.next()).ok_or(err("pinned <ipv4>"))?);
+                        pinned_ip = Some(parse_ip(words.next()).ok_or(err("pinned <address>"))?);
                     }
                     let mut proto = if kind_word == "any" {
                         ADMIT_PROTO_ANY
@@ -675,7 +725,7 @@ impl Policy {
                     let kind = match kind_word {
                         "name_tls" => PactKind::NameTls { patterns: names },
                         "pinned" => PactKind::Pinned {
-                            ip: pinned_ip.unwrap_or(0),
+                            ip: pinned_ip.unwrap_or_default(),
                         },
                         "listen" => PactKind::Listen,
                         "any" => PactKind::Any,
@@ -699,6 +749,7 @@ impl Policy {
             ttl_floor,
             ttl_ceiling,
             resolvers,
+            time_servers,
             pacts,
         };
         policy.validate().map_err(|m| (0, m))?;
@@ -716,21 +767,8 @@ fn parse_port(w: Option<&str>) -> Option<u16> {
 }
 
 /// Dotted quad to host-order `u32`.
-pub fn parse_ipv4(w: Option<&str>) -> Option<u32> {
-    let mut out = 0u32;
-    let mut n = 0;
-    for part in w?.split('.') {
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let v = part.parse::<u16>().ok()?;
-        if v > 255 {
-            return None;
-        }
-        out = (out << 8) | v as u32;
-        n += 1;
-    }
-    (n == 4).then_some(out)
+pub fn parse_ip(w: Option<&str>) -> Option<Ip> {
+    w?.parse::<core::net::IpAddr>().ok().map(Ip::from)
 }
 
 fn parse_subject(w: Option<&str>) -> Option<Subject> {
@@ -779,6 +817,12 @@ impl<'a> Reader<'a> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
+    fn ip(&mut self, version: u16) -> Result<Ip, PolicyError> {
+        if version < 3 {
+            return self.u32().map(Ip::v4);
+        }
+        self.take(16)?.try_into().map(Ip).map_err(|_| PolicyError::Malformed)
+    }
 }
 
 #[cfg(test)]
@@ -813,7 +857,7 @@ pact 4 class:exosh listen proto=tcp ports=8443
         let p = Policy::from_source(SRC).unwrap();
         assert_eq!(p.mode, POLICY_MODE_ENFORCE);
         assert_eq!(p.resolvers.len(), 2);
-        assert_eq!(p.resolvers[0].ip, 0x0909_0909);
+        assert_eq!(p.resolvers[0].ip, Ip::v4(0x0909_0909));
         assert_eq!(p.pacts.len(), 4);
         let body = p.encode();
         assert_eq!(Policy::parse_body(&body).unwrap(), p);
@@ -904,11 +948,11 @@ pact 4 class:exosh listen proto=tcp ports=8443
         assert_eq!(s[0].subject, subject_from_class(ARBITER_CLASS));
         assert_eq!(
             (s[0].ip, s[0].port, s[0].proto),
-            (0x0909_0909, 853, ADMIT_PROTO_TCP)
+            (Ip::v4(0x0909_0909), 853, ADMIT_PROTO_TCP)
         );
         assert_eq!(
             (s[2].ip, s[2].port, s[2].proto, s[2].kind),
-            (0x0a00_0202, 0, ADMIT_PROTO_ICMP, ADMIT_KIND_CONNECT)
+            (Ip::v4(0x0a00_0202), 0, ADMIT_PROTO_ICMP, ADMIT_KIND_CONNECT)
         );
         assert_eq!((s[3].port, s[3].kind), (8443, ADMIT_KIND_LISTEN));
         assert!(s.iter().all(|e| e.lifetime_secs == ADMIT_NO_EXPIRY));
@@ -994,5 +1038,62 @@ pact 4 class:exosh listen proto=tcp ports=8443
             Policy::load_signed(&tampered, &key),
             Err(PolicyError::BadSignature)
         );
+    }
+
+    /// The policy shipped with the system: only the administration shell goes out.
+    #[test]
+    fn shipped_policy_blocks_what_it_does_not_name() {
+        let policy = Policy::from_source(include_str!("../../../config/exonet/pacts.conf")).unwrap();
+        assert_eq!(policy.mode, POLICY_MODE_ENFORCE);
+        let name = HostName::parse(b"example.com").unwrap();
+        for &(class, wire) in CLASS_NAMES {
+            let req = Requester { class: wire, image_prefix: [0x5a; 16] };
+            let allowed = policy.decide(&req, &name, 443) != Decision::Denied;
+            assert_eq!(allowed, class == "exosh", "{class}");
+        }
+        // An unknown program, and one without identity, which must not match anything.
+        for image_prefix in [[0x5a; 16], [0; 16]] {
+            let req = Requester { class: UNKNOWN_CLASS, image_prefix };
+            assert_eq!(policy.decide(&req, &name, 443), Decision::Denied);
+        }
+        // No permanent opening for anyone but the shell, and the Arbiter to its resolvers.
+        let resolvers: Vec<Ip> = policy.resolvers.iter().map(|r| r.ip).collect();
+        for entry in policy.static_admissions() {
+            let shell = entry.subject == subject_from_class(14);
+            let arbiter = entry.subject == subject_from_class(ARBITER_CLASS)
+                && entry.port == 853
+                && resolvers.contains(&entry.ip);
+            assert!(shell || arbiter);
+        }
+    }
+
+    #[test]
+    fn ipv6_in_the_policy() {
+        let source = "mode enforce\nresolver dot 2620:fe::fe 853 dns.quad9.net\nresolver udp fec0::3 53\n\
+                      pact 3 class:exosh pinned 2001:db8::2 proto=icmp\n";
+        let policy = Policy::from_source(source).unwrap();
+        assert_eq!(Policy::parse_body(&policy.encode()).as_ref(), Ok(&policy));
+        let entries = policy.static_admissions();
+        let ips: Vec<_> = entries.iter().map(|entry| std::format!("{}", entry.ip)).collect();
+        assert_eq!(ips, ["2620:fe::fe", "fec0::3", "2001:db8::2"]);
+        for bad in ["resolver udp :: 53", "resolver udp fe80::1%eth0 53", "resolver udp 1.2.3 53", "resolver udp 2001:db8::1::2 53"] {
+            assert!(Policy::from_source(&source.replace("resolver udp fec0::3 53", bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// A machine can keep a policy that was signed before IPv6.
+    #[test]
+    fn a_policy_of_the_old_format() {
+        let source = "mode enforce\nresolver udp 10.0.2.3 53\npact 3 class:exosh pinned 10.0.2.2 proto=icmp\n";
+        let policy = Policy::from_source(source).unwrap();
+        let mut body = policy.encode();
+        body[8] = 2;
+        for address in ["10.0.2.3", "10.0.2.2"] {
+            let ip = Ip::from(address.parse::<core::net::IpAddr>().unwrap());
+            let at = body.windows(16).position(|bytes| bytes == ip.0).unwrap();
+            let old = ip.as_v4().unwrap().to_le_bytes();
+            body.splice(at..at + 16, old);
+        }
+        assert_eq!(Policy::parse_body(&body), Ok(policy));
     }
 }

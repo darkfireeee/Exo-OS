@@ -14,7 +14,7 @@ pub use pick_next::{account_time, pick_next_task, PickResult};
 pub use preempt::{
     assert_preempt_disabled, assert_preempt_enabled, IrqGuard, PreemptGuard, MAX_CPUS,
 };
-pub use runqueue::{init_percpu, run_queue, PerCpuRunQueue, RunQueueStats, MAX_TASKS_PER_CPU};
+pub use runqueue::{init_percpu, max_threads, run_queue, PerCpuRunQueue, RunQueueStats};
 pub use switch::{check_signal_pending, context_switch, schedule_yield};
 pub use task::{
     task_flags, CpuId, DeadlineParams, Priority, ProcessId, SchedPolicy, TaskState, TaskStats,

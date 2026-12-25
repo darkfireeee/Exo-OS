@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -18,25 +19,74 @@ REPO = Path(__file__).resolve().parents[2]
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 KEYS = {
     "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"], "=": ["equal"],
-    "_": ["shift", "minus"], ">": ["shift", "dot"],
+    "_": ["shift", "minus"], ">": ["shift", "dot"], "<": ["shift", "comma"], ";": ["semicolon"], "'": ["apostrophe"],
+    "&": ["shift", "7"], "|": ["shift", "backslash"], "$": ["shift", "4"], "?": ["shift", "slash"], "*": ["shift", "8"],
+    "(": ["shift", "9"], ")": ["shift", "0"], "{": ["shift", "bracket_left"], "}": ["shift", "bracket_right"],
+    "+": ["shift", "equal"], ":": ["shift", "semicolon"], "[": ["bracket_left"], "]": ["bracket_right"], "%": ["shift", "5"],
     **{c.upper(): ["shift", c] for c in "abcdefghijklmnopqrstuvwxyz"},
 }
 BLOCK = "disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16"
 PROMPT = re.compile(rb"exosh:[^\r\n]*\$")
 
 
+# `verify_base.py` looks for these words.
+QEMU_CRASHED = "QEMU itself crashed"
+
+
 class GuestError(RuntimeError):
     pass
+
+
+def monitor(qmp: socket.socket, line: str) -> str:
+    """The answer of QEMU to a line of its monitor."""
+    request = {"execute": "human-monitor-command", "arguments": {"command-line": line}}
+    qmp.sendall((json.dumps(request) + "\r\n").encode())
+    received = b""
+    while True:
+        received += qmp.recv(1 << 20)
+        for answer in received.split(b"\r\n")[:-1]:
+            if b'"return"' in answer:
+                return json.loads(answer)["return"]
+
+
+def slide_of(registers: str, kernel: Path) -> int:
+    """How far the kernel is from where it was linked: its interrupt table is in its image."""
+    names = subprocess.run(["nm", "-C", kernel], capture_output=True, text=True, check=True).stdout
+    linked = int(re.search(r"^([0-9a-f]+) \w \S+::idt::IDT$", names, re.M).group(1), 16)
+    return int(re.search(r"IDT= *([0-9a-f]+)", registers).group(1), 16) - linked
+
+
+def host_tool(package: str) -> Path:
+    """A program of this repository for the host. The images may have been built on another machine."""
+    path = REPO / "target/debug" / package
+    if not path.exists():
+        subprocess.run(["cargo", "build", "--locked", "-p", package], cwd=REPO, check=True, capture_output=True)
+    return path
+
+
+BUSES = {
+    "virtio": f"virtio-blk-pci,drive=exofs0,{BLOCK}",
+    "nvme": "nvme,drive=exofs0,serial=exo,addr=0x10",
+    "sata": "ide-hd,drive=exofs0,bus=ide.0",
+    "ide": "ide-hd,drive=exofs0,bus=ide.0,unit=0",
+    # A stick: the kernel has no driver for it. The controller is `qemu-xhci,id=usb`.
+    "usb": "usb-storage,drive=exofs0,bus=usb.0,removable=on",
+}
 
 
 class Machine:
     """Boots `iso` with `disk` as root. `disk` is written to: give a copy.
 
     `write_log`: records every write and flush of the disk (QEMU `blklogwrites`).
+    `bus`: how the disk is plugged in (see `BUSES`).
+    `ps2`: False for a recent PC, without the old keyboard controller: plug a USB one with `extra`.
+    `fault`: every request of this kind fails, `write`, `read` or `flush`.
+    `iommu`: more options of the IOMMU. `pt=off`: it has no way to let a device through.
     """
 
     def __init__(self, iso: Path, disk: Path, *, smp: int = 2, mem: str = "2G",
-                 extra: tuple[str, ...] = (), write_log: Path | None = None) -> None:
+                 extra: tuple[str, ...] = (), write_log: Path | None = None, bus: str = "virtio",
+                 fault: str | None = None, ps2: bool = True, iommu: str = "") -> None:
         self.work = Path(tempfile.mkdtemp(prefix="exo-guest-"))
         self.e9, qmp = self.work / "e9.log", self.work / "qmp.sock"
         if write_log:
@@ -46,15 +96,19 @@ class Machine:
                 "-blockdev", "driver=blklogwrites,node-name=exofs0,file=f0,log=l0,"
                 "log-sector-size=512,log-super-update-interval=1",
             ]
+        elif fault:
+            drive = ["-blockdev", f"driver=blkdebug,node-name=exofs0,image.driver=file,image.filename={disk},"
+                     f"inject-error.0.event=none,inject-error.0.iotype={fault},inject-error.0.errno=5"]
         else:
             drive = ["-drive", f"if=none,file={disk},format=raw,id=exofs0,cache=writeback"]
+        # An IDE disk belongs to an older machine, without IOMMU.
+        machine = ["pc"] if bus == "ide" else ["q35" if ps2 else "q35,i8042=off", "-device", f"intel-iommu,intremap=off,caching-mode=on{iommu and ',' + iommu}"]
         cmd = [
-            "qemu-system-x86_64", "-machine", "q35",
-            "-device", "intel-iommu,intremap=off,caching-mode=on",
+            "qemu-system-x86_64", "-machine", *machine,
             "-smp", str(smp), "-m", mem, "-boot", "d", "-vga", "std", "-serial", "null",
             "-monitor", "none", "-display", "none", "-no-reboot", "-debugcon", f"file:{self.e9}",
             "-qmp", f"unix:{qmp},server=on,wait=off", *drive,
-            "-device", f"virtio-blk-pci,drive=exofs0,{BLOCK}", "-cdrom", str(iso), *extra,
+            "-device", BUSES[bus], "-cdrom", str(iso), *extra,
         ]
         with (self.work / "qemu.log").open("wb") as out:
             self.proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
@@ -78,18 +132,34 @@ class Machine:
 
     def _qmp(self, command: str, arguments: dict | None = None) -> None:
         request = {"execute": command} | ({"arguments": arguments} if arguments else {})
-        self.qmp.sendall((json.dumps(request) + "\r\n").encode())
-        self.qmp.recv(65536)
+        try:
+            self.qmp.sendall((json.dumps(request) + "\r\n").encode())
+            self.qmp.recv(65536)
+        except OSError as err:
+            time.sleep(0.5)
+            raise GuestError("the machine stopped" if self.is_off() else f"QEMU does not answer: {err}") from err
+
+    def monitor(self, line: str) -> str:
+        return monitor(self.qmp, line)
 
     def log(self) -> bytes:
         return ANSI.sub(b"", self.e9.read_bytes()) if self.e9.exists() else b""
+
+    def is_off(self) -> bool:
+        """The machine has stopped. A crash of QEMU is not a machine that stops: whatever a guest does, QEMU must
+        not follow a wrong pointer."""
+        code = self.proc.poll()
+        if code in (-signal.SIGSEGV, -signal.SIGABRT):
+            raise GuestError(f"{QEMU_CRASHED} ({signal.Signals(-code).name}): "
+                             + (self.work / "qemu.log").read_text(errors="replace")[-300:])
+        return code is not None
 
     def wait(self, needle: bytes, timeout: float, start: int = 0) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if needle in self.log()[start:]:
                 return True
-            if self.proc.poll() is not None:
+            if self.is_off():
                 return False
             time.sleep(0.2)
         return False
@@ -106,18 +176,33 @@ class Machine:
             self._qmp("send-key", {"keys": keys, "hold-time": 30})
             time.sleep(0.09)
 
+    def _type_and_see(self, letters: str) -> bool:
+        with self.e9.open("rb") as console:
+            # A place in the bytes: in the text, it moves when the end of a colour code arrives.
+            console.seek(0, 2)
+            seen, deadline = b"", time.time() + 25
+            self.type(letters)
+            while time.time() < deadline:
+                seen += console.read()
+                # A server may write something at the same moment.
+                if letters.replace(" ", "").encode() in re.sub(rb"[^\x21-\x7e]", b"", ANSI.sub(b"", seen)):
+                    return True
+                time.sleep(0.02)
+        return False
+
     def start(self, text: str) -> int:
         """Types a command and presses Enter. Returns where its output starts in the log."""
         for _ in range(5):
-            start = len(self.log())
-            self.type(text)
-            time.sleep(0.25)
-            if re.sub(rb"[^\x21-\x7e]", b"", self.log()[start:]).endswith(text.replace(" ", "").encode()):
+            # The keyboard of QEMU keeps 16 bytes and forgets the next ones, and a letter with its Shift is
+            # six of them: no more than two letters before the machine has shown them.
+            if all(self._type_and_see(text[at:at + 2]) for at in range(0, len(text), 2)):
                 break
-            self.type("\n")
-            time.sleep(0.6)
+            # On a busy host, the guest may miss that a key went up. Half a command must not be run.
+            for keys in (["shift"], ["ctrl", "c"]):
+                self._qmp("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 30})
+                time.sleep(0.5)
         else:
-            raise GuestError(f"console does not echo {text!r}")
+            raise GuestError(f"console does not echo {text!r}: {self.log()[-400:].decode('utf-8', 'replace')}")
         start = len(self.log())
         self.type("\n")
         return start
@@ -131,7 +216,7 @@ class Machine:
             if PROMPT.search(out):
                 lines = out.decode("utf-8", "replace").replace("\r", "\n").split("\n")
                 return "\n".join(line.strip() for line in lines[:-1] if line.strip())
-            if self.proc.poll() is not None:
+            if self.is_off():
                 raise GuestError(f"the machine stopped during {text!r}")
             time.sleep(0.05)
         raise GuestError(f"no answer to {text!r}: {self.log()[-300:].decode('utf-8', 'replace')}")

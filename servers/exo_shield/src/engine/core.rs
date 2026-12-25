@@ -667,6 +667,24 @@ pub fn release_process(pid: u32) -> bool {
     false
 }
 
+/// Forgets a process that has ended. Its threats stay in the history, but no longer count.
+pub fn forget_process(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut risks = RISK_PROFILES.lock();
+    if let Some(profile) = risks.get_mut(pid) {
+        *profile = ProcessRiskProfile::empty();
+        risks.count = risks.count.saturating_sub(1);
+    }
+    drop(risks);
+    let mut threats = THREAT_STORE.lock();
+    for record in threats.records.iter_mut().filter(|record| record.id != 0 && record.pid == pid) {
+        record.resolved = true;
+        record.pid = 0;
+    }
+}
+
 // ── Statistics ──────────────────────────────────────────────────────────────
 
 static STATS_TOTAL_ASSESSMENTS: AtomicU64 = AtomicU64::new(0);
@@ -754,5 +772,31 @@ pub fn get_core_stats() -> CoreStats {
         resolved: STATS_RESOLVED.load(Ordering::Relaxed),
         critical_alerts: STATS_CRITICAL_ALERTS.load(Ordering::Relaxed),
         active_threats: active_threat_count(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a process has done stays in the history, and says nothing of the next one with its number.
+    #[test]
+    fn the_next_process_with_this_number_is_innocent() {
+        use crate::engine::{record_violation_escalation, reset_violation_escalation};
+        const PID: u32 = 31_337;
+        let threat = ThreatRecord { pid: PID, level: ThreatLevel::Critical, ..ThreatRecord::empty() };
+        let id = record_threat(&threat).unwrap();
+        assert!(mark_process_contained(PID, 1));
+        assert!(record_violation_escalation(PID, ThreatLevel::Critical).1 == ContainmentAction::Quarantine);
+
+        forget_process(PID);
+        reset_violation_escalation(PID);
+        assert!(get_risk_profile(PID).is_none());
+        assert!(!release_process(PID), "it was still contained");
+        assert_eq!(assess_pid(PID, 2).active_threats, 0);
+        assert!(get_threat(id).is_some());
+        // One refused call, as any program may do: far from the quarantine.
+        assert!(record_violation_escalation(PID, ThreatLevel::High) == (1, ContainmentAction::Throttle));
+        reset_violation_escalation(PID);
     }
 }

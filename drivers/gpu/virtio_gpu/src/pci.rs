@@ -88,6 +88,14 @@ impl BarMapping {
     }
 }
 
+/// Lets the device reach memory, once it is reset: the firmware may have left it at work, and the kernel
+/// stops a driver whose device goes where it may not.
+pub fn start_dma() -> Result<(), i64> {
+    // SAFETY: no pointer; about the device that this process has claimed.
+    let rc = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
+    if rc < 0 { Err(rc) } else { Ok(()) }
+}
+
 pub fn discover_and_map() -> Result<VirtioGpuPci, i64> {
     let mut info = syscall::PciDeviceInfo::default();
     let rc = unsafe {
@@ -126,10 +134,6 @@ pub fn discover_and_map() -> Result<VirtioGpuPci, i64> {
         .ok_or(syscall::ENODEV)?;
     map_bar(&info, seed_bar, pid as u64, bdf_raw, &mut bars)?;
 
-    let bm = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
-    if bm < 0 {
-        return Err(bm);
-    }
     let _ = unsafe { syscall::syscall3(syscall::SYS_PCI_SET_TOPOLOGY, bdf_raw as u64, 0, 1) };
 
     if cfg_read16(PCI_STATUS_OFFSET)? & PCI_STATUS_CAP_LIST == 0 {

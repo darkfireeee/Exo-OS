@@ -21,6 +21,7 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::path::path_component::validate_component;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
+use crate::fs::exofs::syscall::attributes::{self, Attributes};
 use crate::fs::exofs::syscall::blob_load;
 use crate::fs::exofs::syscall::epoch_commit::{commit_current_epoch, current_epoch};
 use crate::fs::exofs::syscall::object_fd::open_flags;
@@ -28,8 +29,9 @@ use crate::fs::exofs::syscall::object_store::{self, OBJECT_STORE};
 use crate::syscall::fs_bridge::file_ops::copy_blob_to_user;
 use crate::syscall::fs_bridge::path_ops::resolution::{load_path_index, path_entry};
 use crate::syscall::fs_bridge::{
-    fs_bridge_init, fs_close, fs_fsync, fs_ftruncate, fs_link, fs_mkdir, fs_open, fs_pipe2, fs_read,
-    fs_rename, fs_rmdir, fs_symlink, fs_sync, fs_truncate, fs_unlink, fs_write, FsBridgeError,
+    fs_bridge_init, fs_chmod, fs_chown, fs_close, fs_fsync, fs_ftruncate, fs_link, fs_mkdir, fs_open, fs_pipe2, fs_read,
+    fs_rename, fs_rmdir, fs_symlink, fs_sync, fs_truncate, fs_unlink, fs_write, upsert_times, FsBridgeError,
+    LinuxTimespec,
 };
 
 const BS: usize = 4096;
@@ -66,6 +68,21 @@ fn write_file(path: &str, data: &[u8]) {
         assert_eq!(n as usize, data.len());
     }
     fs_close(fd, PID).expect("close");
+}
+
+/// As `write_file`, but nobody asks whether the disk has room: so do the pages that programs share.
+fn write_unasked(path: &str, data: &[u8]) {
+    write_file(path, &[]);
+    blob_load::write_at(blob_of(path), 0, data).expect("write");
+}
+
+/// What a program gets when it creates a file. The file is there in any case.
+fn try_to_write(path: &str, data: &[u8]) -> Result<(), FsBridgeError> {
+    let flags = open_flags::O_RDWR | open_flags::O_CREAT;
+    let fd = fs_open(path.as_bytes(), flags, 0o644, PID).expect("open for write") as u32;
+    let written = fs_write(fd, data.as_ptr() as u64, data.len(), PID);
+    fs_close(fd, PID).expect("close");
+    written.map(|n| assert_eq!(n as usize, data.len()))
 }
 
 fn mkdir(path: &str) {
@@ -140,8 +157,11 @@ fn check_blocks_after_boot() {
     assert_store_accounting(HEAP_END, false);
 }
 
+/// Blobs on the disk, without the list of rights and dates that is always there.
 fn mapped_blobs() -> usize {
-    OBJECT_STORE.test_accounting_snapshot().mappings.len()
+    let list = BlobId::from_bytes_blake3(b"exofs:attributes");
+    let list = usize::from(object_store::lookup_mapping(&list).expect("lookup").is_some());
+    OBJECT_STORE.test_accounting_snapshot().mappings.len() - list
 }
 
 fn blob_of(path: &str) -> BlobId {
@@ -968,7 +988,7 @@ fn a_file_too_big_for_the_disk_does_not_stop_the_others() {
     mkdir("/d");
     write_file("/d/old", &bytes(9, 100));
     commit();
-    write_file("/d/huge", &bytes(1, 2100 * BS));
+    write_unasked("/d/huge", &bytes(1, 2100 * BS));
     write_file("/d/old", &bytes(8, 200));
     for i in 0..20u8 {
         write_file(&format!("/d/p{i}"), &bytes(i, 100));
@@ -992,7 +1012,7 @@ fn an_update_that_does_not_fit_keeps_the_old_version() {
     start();
     write_file("/big", &bytes(1, 1200 * BS));
     commit();
-    write_file("/big", &bytes(2, 1200 * BS));
+    write_unasked("/big", &bytes(2, 1200 * BS));
     assert_eq!(commit_current_epoch().err(), Some(ExofsError::NoSpace));
     assert_eq!(fs_sync(PID), Err(FsBridgeError::NoSpace), "sync must report it");
     assert_store_accounting(HEAP_END, false);
@@ -1013,7 +1033,7 @@ fn files_never_take_the_last_blocks() {
     let mut size = 1024;
     let mut n = 0;
     while size > 0 {
-        write_file(&format!("/d0/f{n}"), &bytes(n as u8, size * BS));
+        write_unasked(&format!("/d0/f{n}"), &bytes(n as u8, size * BS));
         if commit_current_epoch().is_err() {
             fs_unlink(format!("/d0/f{n}").as_bytes(), PID).expect("unlink");
             commit();
@@ -1049,8 +1069,156 @@ fn a_file_can_be_rewritten_with_little_space_left() {
     commit();
     simulate_reboot();
     assert_eq!(read("/conf"), Some(bytes(2, 100)));
-    write_file("/more", &bytes(3, 100));
+    write_unasked("/more", &bytes(3, 100));
     assert_eq!(commit_current_epoch().err(), Some(ExofsError::NoSpace), "but nothing can be added");
+    teardown();
+}
+
+/// A program learns that its file does not fit while it writes it, and whatever was accepted is kept.
+#[test]
+fn a_write_that_the_disk_cannot_take_is_refused_at_once() {
+    start();
+    mkdir("/d");
+    let (mut kept, mut refused) = (BTreeMap::new(), 0);
+    for n in 0..200u32 {
+        let (path, data) = (format!("/d/f{n}"), bytes(n as u8, (n as usize * 7 % 30 + 1) * BS - 50));
+        match try_to_write(&path, &data) {
+            Ok(()) => drop(kept.insert(path, data)),
+            Err(error) => {
+                assert_eq!(error, FsBridgeError::NoSpace);
+                refused += 1;
+                fs_unlink(path.as_bytes(), PID).expect("unlink");
+            }
+        }
+    }
+    assert!(kept.len() > 100 && refused > 20, "{} files, {refused} refused", kept.len());
+    assert!(free_blocks() < 64, "{} blocks left", free_blocks());
+    commit();
+    // One more byte in a file that has filled its last block needs a new version of it.
+    let (path, data) = kept.last_key_value().expect("files");
+    assert_eq!(fs_truncate(path.as_bytes(), 3000 * BS as u64, PID), Err(FsBridgeError::NoSpace));
+    assert_eq!(read(path).as_ref(), Some(data));
+    simulate_reboot();
+    for (path, data) in &kept {
+        assert!(read(path).as_ref() == Some(data), "{path}");
+    }
+    assert_eq!(names("/d").len(), kept.len());
+    teardown();
+}
+
+/// Room is not lost to files that were removed, nor to the ones that are written again and again.
+#[test]
+fn room_comes_back_without_waiting_for_a_save() {
+    start();
+    mkdir("/d");
+    for turn in 0..12u8 {
+        // More than half of the disk each time, and nobody calls `sync`.
+        try_to_write("/d/big", &bytes(turn, 1200 * BS)).unwrap_or_else(|error| panic!("turn {turn}: {error:?}"));
+        fs_unlink(b"/d/big", PID).expect("unlink");
+    }
+    for turn in 0..12u8 {
+        write_file("/d/same", &bytes(turn, 1200 * BS));
+    }
+    commit();
+    simulate_reboot();
+    assert_eq!(read("/d/same"), Some(bytes(11, 1200 * BS)));
+    teardown();
+}
+
+/// A content is in one piece on the disk. Enough blocks here and there are no room for a large file: the
+/// program is told while it writes, not by a `sync` that comes later, or never.
+#[test]
+fn a_disk_in_pieces_refuses_what_has_no_place() {
+    start();
+    mkdir("/d");
+    let name = |i: usize| format!("/d/f{i}");
+    for i in 0..60 {
+        write_file(&name(i), &bytes(i as u8, 32 * BS));
+    }
+    commit();
+    (0..60).step_by(2).for_each(|i| drop(fs_unlink(name(i).as_bytes(), PID).expect("unlink")));
+    commit();
+    commit();
+    assert!(free_blocks() > 900, "{} blocks left", free_blocks());
+    assert_eq!(try_to_write("/d/large", &bytes(99, 500 * BS)), Err(FsBridgeError::NoSpace));
+    assert_eq!(read("/d/large"), Some(vec![]));
+    let fitting = (100..130).filter(|&i| try_to_write(&name(i), &bytes(i as u8, 32 * BS)).is_ok()).count();
+    assert!(fitting >= 28, "{fitting} files in 30 holes");
+    commit();
+    simulate_reboot();
+    let kept = (100..130).filter(|&i| read(&name(i)) == Some(bytes(i as u8, 32 * BS))).count();
+    assert_eq!(kept, fitting);
+    teardown();
+}
+
+/// Files of all sizes come and go on a disk that is nearly full: all that was accepted can be saved, always.
+#[test]
+fn what_is_accepted_is_saved_on_a_worn_disk() {
+    let mut refused = 0;
+    for seed in 1..=12u64 {
+        start();
+        mkdir("/d");
+        commit();
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        let mut files = BTreeMap::new();
+        for step in 0..260u32 {
+            let path = format!("/d/f{}", random(40));
+            match random(10) {
+                0..=2 if files.remove(&path).is_some() => drop(fs_unlink(path.as_bytes(), PID).expect("unlink")),
+                3 => {
+                    commit_current_epoch().unwrap_or_else(|error| panic!("seed {seed}, step {step}: {error:?}"));
+                }
+                _ => {
+                    let blocks = if random(4) == 0 { random(300) } else { random(40) } as usize;
+                    let data = bytes(step as u8, blocks * BS + random(BS as u64) as usize);
+                    // A new file: a refused write leaves what was there before.
+                    if files.contains_key(&path) {
+                        continue;
+                    }
+                    match try_to_write(&path, &data) {
+                        Ok(()) => drop(files.insert(path, data)),
+                        Err(error) => {
+                            assert_eq!(error, FsBridgeError::NoSpace);
+                            refused += 1;
+                            fs_unlink(path.as_bytes(), PID).expect("unlink");
+                        }
+                    }
+                }
+            }
+        }
+        commit_current_epoch().unwrap_or_else(|error| panic!("seed {seed}, at the end: {error:?}"));
+        assert!(files.len() > 10, "seed {seed}: {} files", files.len());
+        assert_store_accounting(HEAP_END, false);
+        simulate_reboot();
+        for (path, data) in &files {
+            assert!(read(path).as_ref() == Some(data), "seed {seed}: {path}");
+        }
+        teardown();
+    }
+    assert!(refused > 20, "{refused} files refused");
+}
+
+/// `df`: what it says is what fits.
+#[test]
+fn the_room_that_is_told_is_the_room_there_is() {
+    start();
+    write_file("/a", &bytes(1, 300 * BS));
+    let told = |_: ()| crate::syscall::fs_bridge::statfs_snapshot();
+    let before = told(());
+    assert_eq!(before.f_blocks, HEAP_END - DATA_START);
+    commit();
+    assert!(told(()).f_bfree <= before.f_bfree && told(()).f_bfree + 8 > before.f_bfree);
+    let free = told(()).f_bfree as usize;
+    assert_eq!(try_to_write("/too-big", &bytes(2, (free + 1) * BS)), Err(FsBridgeError::NoSpace));
+    assert_eq!(try_to_write("/fits", &bytes(3, (free - 8) * BS)), Ok(()));
+    commit();
+    assert!(told(()).f_bfree <= 8);
     teardown();
 }
 
@@ -2134,5 +2302,81 @@ fn native_calls_read_a_large_file() {
     let frozen = blob_load::freeze(&blob).expect("load").expect("exists");
     assert_eq!(frozen.len(), LARGE);
     assert_eq!(frozen.content_hash(), BlobId::from_bytes_blake3(&data));
+    teardown();
+}
+
+/// Content, mode, owner and date of a file.
+fn everything_about(path: &str) -> (Option<Vec<u8>>, Attributes) {
+    (read(path), attributes::get(&blob_of(path)).expect("attributes"))
+}
+
+#[test]
+fn rights_and_dates_survive_a_restart_and_match_the_content_at_every_cut() {
+    let dev = start();
+    let date = |day: i64| Some(LinuxTimespec { tv_sec: day * 86_400, tv_nsec: 5 });
+    write_file("/secret", &bytes(1, 3 * BS));
+    fs_chmod(b"/secret", 0o600, PID).expect("chmod");
+    fs_chown(b"/secret", 1000, 100, PID).expect("chown");
+    upsert_times(blob_of("/secret"), date(3), date(4));
+    write_file("/other", b"untouched");
+    commit();
+    let before = everything_about("/secret");
+    assert_eq!((before.1.mode, before.1.uid, before.1.gid), (0o100_600, 1000, 100));
+    simulate_reboot();
+    assert_eq!(everything_about("/secret"), before);
+    let other = everything_about("/other");
+    assert!(other.1.modified.seconds >= 0 && other.1.uid == 0);
+
+    // New content and new rights, in the same save.
+    let image = dev.snapshot_storage();
+    write_file("/secret", &bytes(2, 2 * BS));
+    fs_chmod(b"/secret", 0o644, PID).expect("chmod");
+    upsert_times(blob_of("/secret"), date(5), date(6));
+    let after = everything_about("/secret");
+    dev.clear_ordered_log();
+    commit();
+    let (mut img, mut seen_after) = (image, false);
+    for op in &dev.take_ordered_log() {
+        let OrderedOp::Write(lba, data) = op else { continue };
+        let at = *lba as usize * BS;
+        img[at..at + BS].copy_from_slice(data);
+        dev.restore_storage(&img);
+        simulate_reboot();
+        let now = everything_about("/secret");
+        assert!(now == before || now == after, "content of one version, rights of the other");
+        assert!(!seen_after || now == after);
+        seen_after = now == after;
+    }
+    assert!(seen_after);
+    teardown();
+}
+
+#[test]
+fn a_damaged_list_of_rights_loses_no_file() {
+    let dev = start();
+    write_file("/kept", b"content");
+    fs_chmod(b"/kept", 0o600, PID).expect("chmod");
+    commit();
+    let list = BlobId::from_bytes_blake3(b"exofs:attributes");
+    let place = object_store::lookup_mapping(&list).expect("lookup").expect("saved").base_lba as usize * BS;
+    let mut image = dev.snapshot_storage();
+    image[place + 20] ^= 4;
+    dev.restore_storage(&image);
+    simulate_reboot();
+    assert_eq!(read("/kept").as_deref(), Some(&b"content"[..]));
+    // Still private: its rights are not known any more, and could not be more than that.
+    let rights = attributes::get(&blob_of("/kept")).expect("rights");
+    assert_eq!((rights.mode, rights.uid), (0o100_600, 0));
+    // The next save writes a good list again.
+    fs_chmod(b"/kept", 0o640, PID).expect("chmod");
+    commit();
+    simulate_reboot();
+    assert_eq!(everything_about("/kept").1.mode, 0o100_640);
+    // And a removed file leaves nothing in it.
+    let blob = blob_of("/kept");
+    fs_unlink(b"/kept", PID).expect("unlink");
+    commit();
+    simulate_reboot();
+    assert!(attributes::get(&blob).is_none());
     teardown();
 }

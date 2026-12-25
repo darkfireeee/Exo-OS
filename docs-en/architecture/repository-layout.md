@@ -102,10 +102,10 @@ Excluded from `libs/Cargo.toml`: `musl-exo` (C project), `vendors`, `wayland-rs`
 | Group | Crates |
 | :--- | :--- |
 | **Leaf ABI, Wire & Stratum 1 Runtime** | `exo-abi`, `exo-wire`, `exo-srv-rt` |
-| **Fonts, UI & Formats** | `exo-font`, `exo-ui`, `exo-verity`, `exo-partition`, `exo-fscrypt`, `exo-fs-formats` |
+| **Fonts, UI & Formats** | `exo-font`, `exo-ui`, `exo-verity`, `exo-shell`, `exo-wifi`, `exo-partition`, `exo-fscrypt`, `exo-fs-formats`, `exo-fat` |
 | **Shared Kernel-Space Libraries** | `exo_types`, `exo_allocator`, `exo_text`, `exo-observability`, `exo-service-catalog` |
 | **ExoPhoenix SSR** | `exo-phoenix-ssr` |
-| **Network policy & TLS 1.3** | `exo-netpolicy`, `exo-tls`, `exo-tls-provider`, `exo-tls-client` |
+| **Network policy & TLS 1.3** | `exo-netpolicy`, `exo-nts`, `exo-tls`, `exo-tls-provider`, `exo-tls-client` |
 | **Held-lock accounting** | `exo-spin` (kernel `spin` replacement) |
 | **Ring 3 Userspace Runtime** | `exo-alloc`, `exo-syscall`, `exo-rt`, `exo-libc`, `generic-rt`, `exo-pkg` |
 

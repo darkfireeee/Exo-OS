@@ -21,6 +21,7 @@ members = [
     "drivers/network/common",
     "drivers/network/e1000",
     "drivers/network/loopback",
+    "drivers/network/realtek",
     "drivers/network/virtio_net",
     "drivers/storage/virtio_blk",
     "drivers/storage/nvme",
@@ -115,7 +116,7 @@ xmas-elf = { version = "0.10", default-features = false }
 
 # IPC
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-smoltcp = { version = "0.12", default-features = false, features = ["medium-ethernet", "medium-ip", "proto-ipv4", "proto-dhcpv4", "socket-icmp", "socket-raw", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.14", default-features = false, features = ["auto-icmp-echo-reply", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "multicast", "iface-max-addr-count-8", "iface-max-route-count-4", "iface-max-multicast-group-count-8", "iface-neighbor-cache-count-64", "proto-ipv4-fragmentation", "fragmentation-buffer-size-16384", "reassembly-buffer-size-16384", "proto-dhcpv4", "socket-tcp-reno", "socket-icmp", "socket-raw", "socket-tcp", "socket-udp"] }
 
 # Logging
 log = { version = "0.4", default-features = false }

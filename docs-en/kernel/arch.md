@@ -34,12 +34,13 @@
 | `x86_64/idt.rs` | Interrupt Descriptor Table (IDT) setup |
 | `x86_64/tss.rs` | Task State Segment (TSS) and IST stacks |
 | `x86_64/irq/` | Legacy PIC & IRQ management: `pic.rs`, `routing.rs`, `types.rs`, `watchdog.rs` |
-| `x86_64/paging.rs` | 4-level page tables, CR3 switching, KPTI support |
+| `x86_64/paging.rs` | TLB flush and page fault counters |
+| `x86_64/boot/high_half.rs` | Gives the kernel its random place and its page tables |
 | `x86_64/syscall.rs` | `SYSCALL`/`SYSRET` MSR setup and entry |
 | `x86_64/ipc_asm.rs` | Low-level x86_64 IPC assembly stubs |
 | `x86_64/memory_iface.rs` | Bridge between `arch/` and `memory/` |
 | `x86_64/sched_iface.rs` | C-ABI FFI bridge between `arch/` and `scheduler/` |
-| `x86_64/smp/` | Multi-core bring-up & per-CPU data: `init.rs`, `percpu.rs`, `hotplug.rs` |
+| `x86_64/smp/` | Multi-core bring-up & per-CPU data: `init.rs`, `percpu.rs`, `hotplug.rs`, `kernel_lock.rs` (one processor at a time in the kernel), `ready.rs` (which processors may run programs) |
 | `x86_64/spectre/` | Mitigations: `kpti.rs`, `ibrs.rs`, `retpoline.rs`, `ssbd.rs` |
 | `x86_64/time/` | Full timekeeping subsystem: `ktime.rs`, `calibration/` (`chain.rs`, `cpuid_nominal.rs`, `validation.rs`, `window.rs`), `drift/` (`periodic.rs`, `pll.rs`), `percpu/` (`sync.rs`), `sources/` (`hpet.rs`, `pit.rs`, `pm_timer.rs`, `tsc.rs`) |
 | `x86_64/virt/` | Hypervisor detection & paravirt: `detect.rs`, `paravirt.rs`, `stolen_time.rs` |
@@ -68,7 +69,6 @@ pub struct ArchInfo {
 |---|---|---|
 | `PAGE_SIZE` | `4096` | Standard 4 KiB page |
 | `KERNEL_BASE` | `memory::core::layout::PHYS_MAP_BASE` | Re-exported from `arch::constants` (canonical high half, `>= 0xFFFF_8000_0000_0000`) |
-| `KERNEL_IMAGE_BASE` | `0xFFFF_FFFF_8000_0000` | Link address of the kernel image |
 | `MAX_PHYS_ADDR` | `(1 << 48) - 1` | 48-bit physical address limit |
 | `PAGE_TABLE_LEVELS` | `4` | PML4 → PDPT → PD → PT |
 | `PHYSMAP_INITIAL_COVERAGE` | `1 << 30` (1 GiB) | Initial boot direct-physmap coverage |
@@ -98,7 +98,7 @@ Defined in `kernel/src/arch/x86_64/boot/early_init.rs`:
 pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> BootInfo
 ```
 
-**Entry preconditions:** Ring 0, 64-bit long mode, identity paging over the boot region (typically first 4 GiB), temporary bootloader GDT, interrupts disabled (`IF = 0`), BSP boot stack (`_exo_boot_stack_top`, 64 KiB in `.boot_stack`) loaded in `RSP`.
+**Entry preconditions:** Ring 0, 64-bit long mode, the kernel at its final place (`boot/high_half.rs`), the first GiB also at address 0 until `leave_low_addresses()`, temporary bootloader GDT, interrupts disabled (`IF = 0`), BSP boot stack (`_exo_boot_stack_top`, 64 KiB in `.boot_stack`) loaded in `RSP`.
 
 **`BootInfo`** carries `rsdp_phys`, Multiboot2/UEFI memory-map descriptors, `total_memory_kb`, `cpu_count`, `lapic_base` (default `0xFEE0_0000`), and early framebuffer metadata (`BootFramebufferFormat::{Rgbx, Bgrx, Unknown, None}`).
 

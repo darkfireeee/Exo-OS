@@ -4,7 +4,7 @@
 
 `init_server` (`exo-init-server`, `#![no_std]`, zero heap allocation) is the root userspace process (PID 1) executing in hardware Ring 3 (DPL 3, logical Stratum 1) on canonical endpoint `1`. It owns:
 
-1. **Boot validation & signal setup** (`boot_info.rs`, `sigchld_handler.rs`): validates kernel-provided `BootInfo` (magic, version, zero padding/reserved fields, CPU count, heap bounds, IPC broker `CapToken`), registers endpoint `1`, and installs `SIGCHLD` + `SIGTERM` handlers with `SA_RESTORER` and `sigsetsize = 8`.
+1. **Boot validation & signal setup** (`boot_info.rs`, `sigchld_handler.rs`): validates kernel-provided `BootInfo` (magic, version, zero padding/reserved fields, CPU count, heap bounds, IPC broker `CapToken`), registers endpoint `1`, and installs `SIGCHLD`, `SIGTERM` (stop the machine) and `SIGINT` (restart it) handlers with `SA_RESTORER` and `sigsetsize = 8`.
 2. **PHX-03 boot-time BLAKE3 binary sealing** (`phx03.rs`, `boot_sequence.rs`): reads each tracked Stratum 1 ELF64-LE binary from ExoFS **before first launch at boot**, verifies its ELF64 header (`\x7fELF`, class 64, little-endian, `>= 64` bytes), seals its 32-byte BLAKE3 digest in `Phx03Manifest` (8 slots: `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`, `init_server`, `exo_shield`), and enforces an exact match on every subsequent respawn (`start_service()` and `execute_cold_respawn_phoenix()`).
 3. **Parallel wave boot & dependency DAG** (`service_table.rs`, `dependency.rs`, `boot_sequence.rs`): boots the 20 canonical services in dependency waves (with `exo_shield` strictly preceding `exosh`, CI-checked by `tools/check_service_order.py`).
 4. **Supervision, exponential backoff & dead-PID cleanup** (`service.rs`, `supervisor.rs`, `watchdog.rs`, `main.rs`): unconditionally reaps zombies via `wait4(-1, WNOHANG)` each loop iteration, runs a 3-strike liveness watchdog (`InitWatchdog`), escalates rapid-crash restart backoff across `2 -> 4 -> 8 -> 16 -> 32` ticks (resetting to `1` after `SERVICE_STABLE_MS = 5_000` ms), performs graceful `SIGTERM` -> `SIGKILL` shutdown in `stop_service()` before re-spawning in `restart_service()`, and emits non-blocking zero-reply `IPC_MSG_UNREGISTER(dead_pid)` notifications to `ipc_router` (endpoint `2`).
@@ -27,7 +27,7 @@
 | `servers/init_server/src/watchdog.rs` | 3-strike liveness watchdog (`InitWatchdog::check_with()` / `check()`). |
 | `servers/init_server/src/protocol.rs` | Control-plane opcodes (`0..=10`), 200-byte `InitRequest`, 64-byte `InitReply`, stale-payload-safe `recv_request()`, bounded bit-1-safe `send_reply()` / `send_reply_endpoint()`, `authorize_request()`, and checked little-endian payload decoders. |
 | `servers/init_server/src/boot_info.rs` | `BootInfo` and `CapToken` structural validation (`PhoenixSafe::Stateless`). |
-| `servers/init_server/src/sigchld_handler.rs` & `log.rs` | `rt_sigaction` installation (`SIGCHLD`, `SIGTERM`) with error logging, and quiet-aware serial/kernel logging. |
+| `servers/init_server/src/sigchld_handler.rs` & `log.rs` | `rt_sigaction` installation (`SIGCHLD`, `SIGTERM`, `SIGINT`) with error logging, and quiet-aware serial/kernel logging. |
 
 ---
 
@@ -46,7 +46,7 @@ Requests arrive in a 200-byte `InitRequest` (`[sender_pid: u32 LE, msg_type: u32
 | `6` | `INIT_MSG_PREPARE_ISOLATION` | Empty | Kernel (`0`), PID `1`, `ExoShield` | `data[0..32]` BLAKE3 checkpoint tag, `[32..36]` count, `[36..44]` bitmask, `[44..48]` `ACK (7)` |
 | `8` | `INIT_MSG_RELAUNCH_STRATE2` | Empty | Kernel (`0`), PID `1`, `ExoShield` | Clears backoff on enabled Stratum 2 services; replies scheduled count & bitmask |
 | `9` | `INIT_MSG_COLD_RESPAWN_PHOENIX` | `[0..8]` `reply_ep: u64` (when `sender_pid == 0`) | Kernel (`0`), PID `1` | Kills Stratum 1/2 targets, parallel Waves R0/R1 + Wave R2 PHX-03 (`init_server`, `ipc_router`, `fb_server`), replies `[0..4]` respawned count, `[4..20]` PIDs, `[20..24]` `phx03_ok`; relaunches Stratum 2 after reply |
-| `10` | `INIT_MSG_POWER_ACTION` | `[0]` action (`1` = Reboot, `2` = PowerOff) | Kernel (`0`), PID `1`, `ExoCompositor`, `Exosh` (non-confined) | Invokes `SYS_REBOOT` with Linux reboot magic |
+| `10` | `INIT_MSG_POWER_ACTION` | `[0]` action (`1` = Reboot, `2` = PowerOff) | Kernel (`0`), PID `1`, `ExoCompositor`, `Exosh` (non-confined) | Ends the servers, then invokes `SYS_REBOOT`; same path as `SIGTERM` and `SIGINT` |
 
 ---
 

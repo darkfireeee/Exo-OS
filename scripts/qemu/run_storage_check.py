@@ -12,7 +12,7 @@ on its own by the write-back thread: then the file must be the beginning of the 
 
 Usage (after `make iso-release`; needs qemu-system-x86):
 
-    python3 scripts/qemu/run_storage_check.py [--iso exo-os.iso] [--cuts 12] [--seed 1]
+    python3 scripts/qemu/run_storage_check.py [--iso exo-os.iso] [--bus nvme] [--cuts 12] [--seed 1]
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from guest import REPO, GuestError, Machine
+from guest import BUSES, REPO, GuestError, Machine, host_tool
 
 ENOTDIR = "errno -20"
 LARGE = 45 * 1024 * 1024 + 777  # beyond one kernel allocation (16 MiB)
@@ -66,14 +66,14 @@ def make_disk(rootfs: Path, image: Path, files: dict[str, bytes], size: int) -> 
         shutil.copytree(rootfs, root, symlinks=True)
         for name, data in files.items():
             (root / "home" / name).write_bytes(data)
-        subprocess.run([REPO / "target/debug/exofs-mkroot", "--image", image, "--size", str(size), "--root", root],
+        subprocess.run([host_tool("exofs-mkroot"), "--image", image, "--size", str(size), "--root", root],
                        check=True, stdout=subprocess.DEVNULL)
 
 
 # ── Large files ──────────────────────────────────────────────────────────────
 
 
-def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
+def large_files(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     big = os.urandom(LARGE)
     disk = work / "large.img"
     make_disk(rootfs, disk, {"big": big, "small": os.urandom(5000)}, 512 << 20)
@@ -84,7 +84,7 @@ def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
         if wanted not in out:
             bad.append(f"{command}: expected {wanted!r}, got {out[-200:]!r}")
 
-    with Machine(iso, disk) as vm:
+    with Machine(iso, disk, bus=bus) as vm:
         vm.boot().run("cd /home")
         expect(vm, "dd if=big of=copy bs=1048576 count=100", f"{LARGE} bytes copied")
         # A path through a large file, or `rmdir` on it, only needs to know it is not a directory.
@@ -92,7 +92,7 @@ def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
             expect(vm, command, ENOTDIR)
         vm.run("mv copy moved")
         vm.run("sync", 90)
-    with Machine(iso, disk) as vm:
+    with Machine(iso, disk, bus=bus) as vm:
         vm.boot().run("cd /home")
         if (seen := wc(vm, "moved")) != counts(big):
             bad.append(f"after a reboot: {seen} instead of {counts(big)}")
@@ -102,6 +102,175 @@ def large_files(iso: Path, rootfs: Path, work: Path) -> list[str]:
         at += 1
     if same < 2:
         bad.append(f"{same} identical copies on the disk instead of 2")
+    disk.unlink()
+    return bad
+
+
+def in_its_cage(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """The controller only reaches the buffers of the kernel, also when the IOMMU has no simple way to let
+    everything through: some processors do not, and their devices were all free."""
+    disk, data, bad = work / "cage.img", os.urandom(3 << 20), []
+    for iommu in ("", "pt=off"):
+        make_disk(rootfs, disk, {"data": data}, 64 << 20)
+        with Machine(iso, disk, bus=bus, iommu=iommu) as vm:
+            vm.boot().run("cd /home")
+            if (seen := wc(vm, "data")) != counts(data):
+                bad.append(f"{iommu}: {seen}")
+            # The controller of SATA is part of the machine, and that of NVMe was put at 0x10.
+            where = {"nvme": b"00:10.0", "sata": b"00:1f.2"}[bus]
+            log = vm.log()
+            if b"tes=1" not in log or b"IOMMU: " + where + b" only reaches the memory of its driver" not in log:
+                bad.append(f"{iommu}: the controller is free")
+    return bad
+
+
+# ── Disks of someone else, and disks that break ──────────────────────────────
+
+
+def other_disks(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """ExoFS finds its own disk behind others, and does not change one byte of them."""
+    root, bad, others = work / "root.img", [], []
+    make_disk(rootfs, root, {}, 64 << 20)
+    partitioned = bytearray(os.urandom(8 << 20))  # an MBR, then the data of another system
+    partitioned[:512] = bytes(446) + bytes.fromhex("80202100 07 fef8ff 00080000 00380000") + bytes(48) + b"\x55\xaa"
+    late = bytes(1000 << 10) + os.urandom(7 << 20)  # nothing in the first sectors
+    extra: list[str] = []
+    for i, (data, device) in enumerate([(bytes(partitioned), "nvme,serial=a,addr=3"), (late, "nvme,serial=b,addr=4"),
+                                        (bytes(partitioned), "ide-hd,bus=ide.1"), (late, "ide-hd,bus=ide.3")]):
+        path = work / f"other{i}.img"
+        path.write_bytes(data)
+        others.append((path, data))
+        extra += ["-drive", f"if=none,id=other{i},format=raw,file={path}", "-device", f"{device},drive=other{i}"]
+    for turn in ("first boot", "after a reboot"):
+        with Machine(iso, root, bus=bus, extra=tuple(extra)) as vm:
+            vm.boot().run("cd /home")
+            if turn == "first boot":
+                vm.run("cp /bin/ls kept")
+                vm.run("sync")
+            elif (seen := wc(vm, "kept")) != counts((rootfs / "bin/ls").read_bytes()):
+                bad.append(f"{turn}: {seen}")
+    return bad + [f"{path.name} was changed" for path, data in others if path.read_bytes() != data]
+
+
+def broken_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """Every write, then every flush, fails: the user is told, and the machine goes on."""
+    bad = []
+    for fault in ("write", "flush"):
+        root = work / f"{fault}.img"
+        make_disk(rootfs, root, {}, 64 << 20)
+        with Machine(iso, root, bus=bus, fault=fault) as vm:
+            vm.boot().run("cd /home")
+            vm.run("cp /bin/ls lost", 120)
+            if "errno" not in (out := vm.run("sync", 120)):
+                bad.append(f"{fault}: `sync` says nothing: {out!r}")
+            if "up" not in (out := vm.run("uptime", 60)):
+                bad.append(f"{fault}: the machine does not answer any more: {out!r}")
+    return bad
+
+
+# ── Bytes that change on the disk ────────────────────────────────────────────
+
+CATALOGS = (64, 192)  # blocks of the two copies
+BLOCK = 4096
+
+
+def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """Both catalogs are damaged, then a directory and a file. Everything else comes back, and the file is named."""
+    disk, bad = work / "damaged.img", []
+    files = {f"file{i}": os.urandom(9000 + i) for i in range(12)}
+    make_disk(rootfs, disk, files, 64 << 20)
+
+    def look(vm: Machine, turn: str, lost: tuple[str, ...] = ()) -> None:
+        for name, data in files.items():
+            seen = wc(vm, f"/home/{name}")
+            if (seen == counts(data)) == (name in lost):
+                bad.append(f"{turn}: {name}: {seen}")
+        for name in ("ls", "cat", "wc"):
+            if (seen := wc(vm, f"/home/box/{name}")) != counts((rootfs / "bin" / name).read_bytes()):
+                bad.append(f"{turn}: box/{name}: {seen}")
+
+    with Machine(iso, disk, bus=bus) as vm:
+        vm.boot().run("cd /home")
+        vm.run("mkdir box")
+        for name in ("ls", "cat", "wc"):
+            vm.run(f"cp /bin/{name} box/{name}")
+        vm.run("sync")
+    # No checksum proves a catalog any more, and the entry of a file is lost in each copy: another one each time.
+    image = bytearray(disk.read_bytes())
+    for copy, name in zip(CATALOGS, ("file5", "file6")):
+        entry = image.find(struct.pack("<Q", image.find(files[name][:64]) // BLOCK), copy * BLOCK)
+        if image[copy * BLOCK:copy * BLOCK + 4] != b"IOXE" or not copy * BLOCK < entry < (copy + 128) * BLOCK:
+            return [f"the entry of {name} is not where this check looks for it"]
+        image[copy * BLOCK + 41] ^= 1
+        image[entry] ^= 1
+    disk.write_bytes(image)
+    with Machine(iso, disk, bus=bus) as vm:
+        if b"the catalog was damaged" not in vm.boot().log():
+            bad.append("nothing was said about the catalog")
+        look(vm, "damaged catalogs")
+        if "the disk is good" not in (out := vm.run("exo disk check", 120)):
+            bad.append(f"damaged catalogs, then: {out[-600:]!r}")
+        vm.run("sync")
+    # The name of a file in the last list of its directory, and one byte in the middle of another file.
+    image = bytearray(disk.read_bytes())
+    name, content = image.rfind(b"file7"), image.find(files["file4"][:64])
+    if name < 0 or content < 0:
+        return ["the names or the contents are not where this check looks for them"]
+    image[name + 4] ^= ord("7") ^ ord("w")
+    image[content + 5000] ^= 1
+    disk.write_bytes(image)
+    for turn in ("damaged directory and file", "the same, after a reboot"):
+        with Machine(iso, disk, bus=bus) as vm:
+            vm.boot()
+            if turn == "damaged directory and file":
+                out = vm.run("exo disk check", 120)
+                for wanted in ("damaged directory: /home\n", "damaged file: /home/file4\n"):
+                    if wanted not in out:
+                        bad.append(f"check: {wanted!r} is not in {out[-600:]!r}")
+                if "repaired, except 1 damaged files" not in (out := vm.run("exo disk repair", 120)):
+                    bad.append(f"repair: {out[-600:]!r}")
+                vm.run("sync")
+            out = vm.run("exo disk check", 120)
+            if "damaged file: /home/file4" not in out or "damaged directory" in out:
+                bad.append(f"{turn}, once repaired: {out[-600:]!r}")
+            look(vm, turn, ("file4", "file7"))
+            # Nothing says which letter has changed: the file keeps the name that was read.
+            if (seen := wc(vm, "/home/filew")) != counts(files["file7"]):
+                bad.append(f"{turn}: file7 is lost: {seen}")
+    disk.unlink()
+    return bad
+
+
+def full_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """Programs are told that the disk is full while they write, and whatever they were not told about is kept."""
+    disk, bad = work / "full.img", []
+    make_disk(rootfs, disk, {}, 64 << 20)
+    programs = {path.name: "{} {} {}".format(*counts(path.read_bytes())) for path in (rootfs / "bin").iterdir()}
+    refused: dict[int, set[str]] = {}
+    with Machine(iso, disk, bus=bus) as vm:
+        vm.boot()
+        for turn in range(3):
+            out = vm.run(f"cp -r /bin /home/copy{turn}", 300)
+            refused[turn] = set(re.findall(r"cp: /bin/(\S+): errno -28", out))
+            if out.count("errno") != len(refused[turn]):
+                bad.append(f"copy {turn}: {out[-400:]!r}")
+        kept = sorted(set(programs) - refused[0])
+        if len(kept) < 5 or not refused[2]:
+            return [f"files refused in each copy: {[len(names) for names in refused.values()]}"]
+        for command in (f"rm /home/copy0/{kept[0]}", "echo small > /home/small", "sync"):
+            if "errno" in (out := vm.run(command, 120)):
+                bad.append(f"{command}: {out[-300:]!r}")
+    with Machine(iso, disk, bus=bus) as vm:
+        vm.boot()
+        if "small" not in (out := vm.run("cat /home/small")):
+            bad.append(f"a small file: {out[-300:]!r}")
+        for turn, names in refused.items():
+            wanted = {name: count for name, count in programs.items() if name not in names and (turn, name) != (0, kept[0])}
+            out = vm.run(f"cd /home/copy{turn}; wc *", 300) if wanted else ""
+            seen = dict(line.rsplit(" ", 1)[::-1] for line in out.splitlines() if line.count(" ") == 3)
+            if seen != wanted:
+                bad.append(f"copy {turn}: {[(name, seen.get(name)) for name in wanted if seen.get(name) != wanted[name]][:5]}, "
+                           f"and {sorted(set(seen) - set(wanted))[:5]}")
     disk.unlink()
     return bad
 
@@ -125,12 +294,12 @@ def log_entries(log: Path) -> list[tuple[int, int, int, int]]:
     return out
 
 
-def record(iso: Path, base: Path, log: Path) -> list[int]:
+def record(iso: Path, base: Path, log: Path, bus: str) -> list[int]:
     """Runs STEPS while recording. Returns the length of the log after each step."""
     disk = log.with_suffix(".img")
     shutil.copyfile(base, disk)
     log.touch()
-    with Machine(iso, disk, write_log=log) as vm:
+    with Machine(iso, disk, write_log=log, bus=bus) as vm:
         vm.boot().run("cd /home")
         marks = []
         for command, _ in STEPS:
@@ -175,10 +344,11 @@ def is_allowed(tree: dict[str, str], marks: list[int], cut: int) -> bool:
     return tree in allowed
 
 
-def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: int) -> list[str]:
+def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: int,
+               bus: str) -> list[str]:
     base, log = work / "base.img", work / "writes.log"
     make_disk(rootfs, base, {}, 64 << 20)
-    marks = record(iso, base, log)
+    marks = record(iso, base, log, bus)
     entries = log_entries(log)
     programs = {name: (rootfs / "bin" / name).read_bytes() for name in ("ls", "wc", "exosh", "cat")}
 
@@ -200,7 +370,7 @@ def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: 
         image = work / f"cut{number}.img"
         rebuild(base, log, entries, cut, random.Random(seed * 1000 + number), image)
         try:
-            with Machine(iso, image) as vm:
+            with Machine(iso, image, bus=bus) as vm:
                 vm.boot().run("cd /home")
                 tree = {name: identify(seen) for name in NAMES if "errno -2" not in str(seen := wc(vm, name))}
         except GuestError as err:
@@ -217,17 +387,28 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--iso", type=Path, default=REPO / "exo-os.iso")
     ap.add_argument("--rootfs", type=Path, default=REPO / "target/exofs-rootfs", help="staged root directory")
+    ap.add_argument("--bus", choices=BUSES, default="virtio", help="how the disk is plugged in")
+    ap.add_argument("--only", default="", help="run the checks whose name contains this")
     ap.add_argument("--cuts", type=int, default=12, help="0: skip the power cuts")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=3, help="virtual machines at the same time")
     args = ap.parse_args()
     failed = 0
     with tempfile.TemporaryDirectory(prefix="exo-storage-") as tmp:
-        checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp)))]
+        checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp), args.bus))]
+        if args.bus in ("nvme", "sata"):
+            checks += [(name, lambda check=check: check(args.iso, args.rootfs, Path(tmp), args.bus))
+                       for name, check in (("the controller only reaches its own memory", in_its_cage),
+                                           ("other disks are found and left as they are", other_disks),
+                                           ("a broken disk is reported", broken_disk))]
+        checks.append(("a full disk is reported at once, and loses nothing",
+                       lambda: full_disk(args.iso, args.rootfs, Path(tmp), args.bus)))
+        checks.append(("damaged catalogs, directory and file are found and repaired",
+                       lambda: damaged_disk(args.iso, args.rootfs, Path(tmp), args.bus)))
         if args.cuts:
             checks.append((f"{args.cuts} power cuts (seed {args.seed})", lambda: power_cuts(
-                args.iso, args.rootfs, Path(tmp), args.cuts, args.seed, args.jobs)))
-        for name, check in checks:
+                args.iso, args.rootfs, Path(tmp), args.cuts, args.seed, args.jobs, args.bus)))
+        for name, check in (c for c in checks if args.only in c[0]):
             try:
                 bad = check()
             except GuestError as err:

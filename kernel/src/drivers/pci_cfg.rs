@@ -30,6 +30,7 @@ const PCI_INTERRUPT_PIN_OFFSET: u16 = 0x3D;
 const PCI_COMMAND_IO_SPACE: u16 = 1 << 0;
 const PCI_COMMAND_MEMORY_SPACE: u16 = 1 << 1;
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+const PCI_COMMAND_INTX_OFF: u16 = 1 << 10;
 const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
 const PCI_BRIDGE_CTL_BUS_RESET: u16 = 1 << 6;
 
@@ -468,6 +469,48 @@ pub fn find_virtio_blk_mmio_bar() -> Option<usize> {
     None
 }
 
+/// Turns the interrupt line of a card on or off.
+fn set_interrupt_line(bdf: PciBdf, on: bool) {
+    let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
+    let command = if on { command & !PCI_COMMAND_INTX_OFF } else { command | PCI_COMMAND_INTX_OFF };
+    pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command);
+}
+
+/// No card may interrupt before a driver asks for it. Several cards share one line: a card that
+/// nobody listens to, such as a disk that the kernel polls, would keep it asserted, and the driver
+/// of another card would be called without end.
+pub fn silence_all_cards() {
+    for bus in 0..=u8::MAX {
+        for dev in 0..32 {
+            let first = PciBdf { bus, dev, func: 0 };
+            if pci_cfg_read16(first, 0x00) == u16::MAX {
+                continue;
+            }
+            let count = if pci_cfg_read8(first, PCI_HEADER_TYPE_OFFSET) & 0x80 != 0 { 8 } else { 1 };
+            for bdf in (0..count).map(|func| PciBdf { bus, dev, func }) {
+                if pci_cfg_read16(bdf, 0x00) != u16::MAX {
+                    set_interrupt_line(bdf, false);
+                }
+            }
+        }
+    }
+}
+
+/// Number of the interrupt line of the card that `pid` drives.
+pub fn interrupt_line_of_pid(pid: u32) -> Option<u8> {
+    let line = pci_cfg_read8(claimed_bdf(pid).ok()?, PCI_INTERRUPT_LINE_OFFSET);
+    // The firmware writes 255 for a card without a line.
+    (line != u8::MAX).then_some(line)
+}
+
+/// The driver `pid` listens to its card, or has stopped to.
+pub fn set_interrupt_line_for_pid(pid: u32, on: bool) {
+    // A driver without a PCI card, such as the one of the keyboard, has nothing to turn on.
+    if let Ok(bdf) = claimed_bdf(pid) {
+        set_interrupt_line(bdf, on);
+    }
+}
+
 pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
     for bus in 0u16..=255 {
         let bus = bus as u8;
@@ -507,6 +550,50 @@ pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
     None
 }
 
+/// True if the pages of these registers have those of another function too: small windows can be packed.
+pub fn has_registers_of_another(own: PciBdf, start: u64, size: u64) -> bool {
+    use crate::exophoenix::stage0;
+    let pages = start & !0xFFF..(start + size).next_multiple_of(4096);
+    let all = (0..stage0::b_device_count()).filter_map(stage0::b_device);
+    let others = all.map(|device| (PciBdf { bus: device.bus, dev: device.device, func: device.function }, device.header_type));
+    others.filter(|&(bdf, header)| bdf != own && header & 0x7F == 0).any(|(bdf, _)| {
+        let window = |index: u16| u64::from(pci_cfg_read32(bdf, 0x10 + 4 * index));
+        let mut index = 0;
+        core::iter::from_fn(|| {
+            const PORTS: u64 = 1;
+            const WIDE: u64 = 0b100;
+            let low = (index < 6).then(|| window(index))?;
+            let is_wide = low & (PORTS | 0b110) == WIDE && index < 5;
+            let base = low & !0xF | if is_wide { window(index + 1) << 32 } else { 0 };
+            index += 1 + u16::from(is_wide);
+            Some(low & PORTS == 0 && base != 0 && pages.contains(&base))
+        })
+        .any(|is_there| is_there)
+    })
+}
+
+fn bdf_of(device: &PciDeviceInfo) -> PciBdf {
+    PciBdf { bus: device.bus, dev: device.device, func: device.function }
+}
+
+/// Gives the function to the kernel for good: no process can claim it any more.
+pub fn reserve_for_kernel(device: &PciDeviceInfo) {
+    super::device_claims::reserve_for_kernel(bdf_of(device), &device.bars);
+}
+
+/// The registers of a device that the kernel drives answer. Its interrupt line stays off: the kernel polls
+/// its disks.
+pub fn open_registers(device: &PciDeviceInfo) {
+    let bdf = bdf_of(device);
+    let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
+    pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command | PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_INTX_OFF);
+}
+
+/// Whether a device that the kernel drives may reach memory.
+pub fn set_kernel_device_active(device: &PciDeviceInfo, active: bool) {
+    set_bus_master(bdf_of(device), active);
+}
+
 pub fn sys_pci_cfg_write_for_pid(pid: u32, offset: u16, value: u32) -> Result<(), PciCfgError> {
     if offset > 0xFC || offset & 0x3 != 0 {
         return Err(PciCfgError::InvalidParams);
@@ -515,22 +602,31 @@ pub fn sys_pci_cfg_write_for_pid(pid: u32, offset: u16, value: u32) -> Result<()
     Ok(())
 }
 
-pub fn sys_pci_bus_master_for_pid(pid: u32, enable: bool) -> Result<(), PciCfgError> {
-    let bdf = claimed_bdf(pid)?;
-    let mut command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
-
-    if enable {
-        command |= PCI_COMMAND_BUS_MASTER;
-    } else {
-        command &= !PCI_COMMAND_BUS_MASTER;
-    }
-
+/// Whether the device may start accesses to memory.
+pub(super) fn set_bus_master(bdf: PciBdf, enable: bool) {
+    let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
+    let command = if enable { command | PCI_COMMAND_BUS_MASTER } else { command & !PCI_COMMAND_BUS_MASTER };
     pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command);
+}
+
+pub fn sys_pci_bus_master_for_pid(pid: u32, enable: bool) -> Result<(), PciCfgError> {
+    set_bus_master(claimed_bdf(pid)?, enable);
     Ok(())
 }
 
+/// The device starts no more accesses to memory, and those that it has started are over. False if it does
+/// not say so in time.
+pub fn silence(bdf: PciBdf) -> bool {
+    const LIMIT_MS: u64 = 20;
+    set_bus_master(bdf, false);
+    wait_quiet(bdf, LIMIT_MS)
+}
+
 pub fn wait_bus_master_quiesced_for_pid(pid: u32, timeout_ms: u64) -> Result<bool, PciCfgError> {
-    let bdf = claimed_bdf(pid)?;
+    Ok(wait_quiet(claimed_bdf(pid)?, timeout_ms))
+}
+
+fn wait_quiet(bdf: PciBdf, timeout_ms: u64) -> bool {
     let pcie_cap = find_capability(bdf, PCI_CAP_ID_EXP);
     let deadline = now_ms().saturating_add(timeout_ms);
 
@@ -542,11 +638,11 @@ pub fn wait_bus_master_quiesced_for_pid(pid: u32, timeout_ms: u64) -> Result<boo
             .unwrap_or(false);
 
         if !master_enabled && !tx_pending {
-            return Ok(true);
+            return true;
         }
 
         if now_ms() >= deadline {
-            return Ok(false);
+            return false;
         }
 
         spin_loop();

@@ -10,14 +10,14 @@ pub mod page_table;
 pub mod vma;
 
 pub use address_space::{
-    flush_all, flush_range, flush_single, register_tlb_ipi_sender, shootdown, shootdown_sync,
+    flush_all, flush_range, flush_single, register_tlb_ipi_sender, shootdown, shootdown_sync, shootdown_user,
     KernelAddressSpace, Mapper, TlbFlushType, UserAddressSpace, UserAsStats, KERNEL_AS, TLB_QUEUE,
     TLB_STATS,
 };
 
 pub use page_table::{
-    invlpg, read_cr3, should_enable_kpti, write_cr3, FrameAllocatorForWalk, PageTable,
-    PageTableBuilder, PageTableEntry, PageTableLevel, PageTableWalker, WalkResult, KPTI,
+    invlpg, read_cr3, write_cr3, FrameAllocatorForWalk, PageTable,
+    PageTableBuilder, PageTableEntry, PageTableLevel, PageTableWalker, WalkResult,
 };
 
 pub use vma::{

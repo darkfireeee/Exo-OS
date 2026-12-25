@@ -8,7 +8,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use exo_abi::errno::{EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ETIMEDOUT};
+use exo_abi::errno::{EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ETIMEDOUT};
+use exo_abi::NET_RESOLVE_ALL;
 use exo_wire::netpolicy::{
     subject_from_image, ResolveReply, ResolveRequest, RESOLVE_MAGIC, RESOLVE_MAX_ADDRS,
     RESOLVE_NAME_MAX, RESOLVE_VERSION,
@@ -60,8 +61,9 @@ fn arbiter_errno(err: IpcError) -> i64 {
 
 /// `net_resolve(name, name_len, port, addrs_out, addrs_cap, flags)`.
 ///
-/// Writes up to `addrs_cap` IPv4 addresses (4 bytes each, network byte order) to
-/// `addrs_out` and returns how many were written.
+/// Writes up to `addrs_cap` addresses to `addrs_out` and returns how many were written. Without a flag, the
+/// IPv4 ones only, of 4 bytes each. With [`NET_RESOLVE_ALL`], all of them, of 16 bytes each, where the IPv4
+/// ones are `::ffff:a.b.c.d`. Both in the order of the network.
 pub fn net_resolve(
     name_ptr: u64,
     name_len: u64,
@@ -71,7 +73,7 @@ pub fn net_resolve(
     flags: u64,
 ) -> Result<i64, i64> {
     check_net_permission(crate::syscall::numbers::SYS_NET_RESOLVE)?;
-    if flags != 0 || port > u16::MAX as u64 || addrs_out == 0 || addrs_cap == 0 {
+    if flags & !NET_RESOLVE_ALL != 0 || port > u16::MAX as u64 || addrs_out == 0 || addrs_cap == 0 {
         return Err(EINVAL);
     }
     if name_len == 0 {
@@ -126,7 +128,7 @@ pub fn net_resolve(
     let n = crate::ipc::rpc::call_raw_with_timeout(
         endpoint,
         0,
-        0,
+        crate::syscall::table::ipc::endpoint_owner_pid(endpoint.get()).unwrap_or(0),
         &msg[..req_size + name_len],
         &mut reply_buf,
         RESOLVE_TIMEOUT_NS,
@@ -141,13 +143,20 @@ pub fn net_resolve(
     if reply.status < 0 {
         return Err(reply.status as i64);
     }
-    let count = (reply.count as usize).min(RESOLVE_MAX_ADDRS).min(cap);
-    let mut out = [0u8; RESOLVE_MAX_ADDRS * 4];
-    for i in 0..count {
-        out[i * 4..i * 4 + 4].copy_from_slice(&reply.addrs[i].to_be_bytes());
+    let all = flags & NET_RESOLVE_ALL != 0;
+    let found = reply.addrs.iter().take(reply.count as usize).filter(|ip| all || ip.is_v4());
+    let (mut out, mut size, mut count) = ([0u8; RESOLVE_MAX_ADDRS * 16], 0, 0);
+    for ip in found.take(cap) {
+        let bytes = if all { &ip.0[..] } else { &ip.0[12..] };
+        out[size..size + bytes.len()].copy_from_slice(bytes);
+        (size, count) = (size + bytes.len(), count + 1);
     }
-    if count > 0 && copy_to_user(addrs_out as *mut u8, out.as_ptr(), count * 4).is_err() {
+    if count == 0 {
+        // The name exists, with addresses that this program does not know.
+        return Err(ENOENT);
+    }
+    if copy_to_user(addrs_out as *mut u8, out.as_ptr(), size).is_err() {
         return Err(EFAULT);
     }
-    Ok(count as i64)
+    Ok(count)
 }

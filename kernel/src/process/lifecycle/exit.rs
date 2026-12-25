@@ -6,6 +6,7 @@
 //! 100% compliant. 0 TODO, 0 STUB.
 
 use crate::drivers;
+use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::core::pcb::{process_flags, ProcessControlBlock, ProcessState};
 use crate::process::core::tcb::ProcessThread;
 use crate::process::signal::default::Signal;
@@ -40,6 +41,39 @@ fn halt_forever() -> ! {
     }
 }
 
+/// Gives back the user pages at once: a parent that never collects its dead children must not
+/// keep their memory.
+fn release_memory(pcb: &ProcessControlBlock) {
+    if pcb.flags.load(Ordering::Acquire) & process_flags::VFORK_SHARED_AS != 0 {
+        return;
+    }
+    let _space = pcb.as_lock.lock();
+    let space = pcb.address_space.load(Ordering::Acquire) as *const crate::memory::virt::UserAddressSpace;
+    if space.is_null() {
+        return;
+    }
+    // A `vfork` child may still run in this memory, if its parent was killed: it becomes the
+    // owner, and frees it in its turn.
+    let mut heir = None;
+    PROCESS_REGISTRY.for_each(|other| {
+        let shares = other.flags.load(Ordering::Acquire) & process_flags::VFORK_SHARED_AS != 0;
+        if shares && other.pid != pcb.pid && other.address_space.load(Ordering::Acquire) == space as usize {
+            heir = Some(other.pid);
+        }
+    });
+    if let Some(heir) = heir.and_then(|pid| PROCESS_REGISTRY.find_by_pid(pid)) {
+        pcb.address_space.store(0, Ordering::Release);
+        heir.flags.fetch_and(!process_flags::VFORK_SHARED_AS, Ordering::AcqRel);
+        return;
+    }
+    // SAFETY: freed only when the parent collects this process, which is not a zombie yet. Its
+    // last thread is here for good, and the lock keeps new readers of its memory away.
+    unsafe {
+        (*space).wait_remote_unpinned();
+        crate::memory::virt::address_space::fork_impl::release_user_pages((*space).pml4_phys());
+    }
+}
+
 fn mark_exit(
     thread: &mut ProcessThread,
     pcb: &ProcessControlBlock,
@@ -62,19 +96,11 @@ fn mark_exit(
     thread.join_done.store(true, Ordering::Release);
     // FIX-PROC-JOIN-01: wake up threads blocked in pthread_join.
     crate::process::thread::join::wake_joiners();
-    crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&thread.sched_tcb);
-    thread.sched_tcb.mark_exiting();
-    thread.set_state(TaskState::Dead);
-    unsafe {
-        crate::scheduler::fpu::free_fpu_state(&mut thread.sched_tcb);
-        // FIX-21: Release per-thread CET Shadow Stack pages (no-op if CET inactive for thread).
-        crate::security::exocage::disable_cet_for_thread(&mut thread.sched_tcb);
-    }
 
     // T6-003 FIX: Distinguish thread-exit and process-exit.
     // Only destroy global resources (files, VFS, drivers, VFORK) if this was the last thread.
-    let remaining_threads = pcb.dec_threads();
-    if remaining_threads == 0 {
+    let last = pcb.dec_threads() == 0;
+    if last {
         pcb.set_exiting();
         if (pcb.flags.load(Ordering::Acquire) & process_flags::GROUP_EXITING) == 0 {
             pcb.exit_code.store(exit_status, Ordering::Release);
@@ -83,20 +109,35 @@ fn mark_exit(
             .fetch_or(process_flags::VFORK_DONE, Ordering::Release);
 
         if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
-            let mut files = pcb.files.lock();
-            files.close_all_noalloc();
+            crate::process::core::pcb::close_all_files(&pcb.files);
         }
         close_all_pid_vfs(pcb.pid.0);
+        crate::process::alarms::forget(pcb.pid.0, true);
         drivers::driver_do_exit(pcb.pid.0);
         let _ = crate::security::unregister_service(pcb.pid);
         crate::security::zero_trust::clear_process_restrictions(pcb.pid.0);
+    }
 
+    // Only now: closing a connection waits for `network_server`. A dead thread that sleeps comes back
+    // alive, and the scheduler then returned to it for ever, with interrupts off.
+    crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&thread.sched_tcb);
+    thread.sched_tcb.mark_exiting();
+    thread.set_state(TaskState::Dead);
+    // SAFETY: this thread runs here and never goes back to user mode, the only place that uses both.
+    unsafe {
+        crate::scheduler::fpu::free_fpu_state(&mut thread.sched_tcb);
+        // FIX-21: Release per-thread CET Shadow Stack pages (no-op if CET inactive for thread).
+        crate::security::exocage::disable_cet_for_thread(&mut thread.sched_tcb);
+    }
+
+    if last {
         crate::security::exoledger::exo_ledger_append(
             crate::security::exoledger::ActionTag::Custom {
                 tag: 0x4558_4954, // "EXIT"
                 data: (pcb.pid.0 as u64) | ((exit_status as u64) << 32),
             },
         );
+        release_memory(pcb);
         let ppid = pcb.ppid();
         if ppid.0 != 0 {
             let _ = send_signal_to_pid(ppid, Signal::SIGCHLD);

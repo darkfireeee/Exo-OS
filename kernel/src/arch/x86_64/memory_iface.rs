@@ -235,11 +235,24 @@ pub unsafe fn init_memory_integration() {
 /// FaultAllocator bound to the current process address space.
 pub struct UserFaultAllocator<'a> {
     user_as: &'a UserAddressSpace,
+    /// The program itself touched the page; otherwise, a system call did it for the program.
+    from_user: bool,
 }
 
 impl<'a> UserFaultAllocator<'a> {
-    pub fn new(user_as: &'a UserAddressSpace) -> Self {
-        Self { user_as }
+    pub fn new(user_as: &'a UserAddressSpace, from_user: bool) -> Self {
+        Self { user_as, from_user }
+    }
+
+    /// The last pages belong to the kernel.
+    fn check_reserve(&self) -> Result<(), AllocError> {
+        use crate::process::oom;
+        let allowed = if self.from_user {
+            oom::user_page_available()
+        } else {
+            oom::page_for_system_call()
+        };
+        allowed.then_some(()).ok_or(AllocError::OutOfMemory)
     }
 }
 
@@ -256,11 +269,13 @@ impl FrameAllocatorForWalk for UserFaultAllocator<'_> {
 impl FaultAllocator for UserFaultAllocator<'_> {
     #[inline]
     fn alloc_zeroed(&self) -> Result<Frame, AllocError> {
+        self.check_reserve()?;
         alloc_page(AllocFlags::ZEROED)
     }
 
     #[inline]
     fn alloc_nonzeroed(&self) -> Result<Frame, AllocError> {
+        self.check_reserve()?;
         alloc_page(AllocFlags::NONE)
     }
 

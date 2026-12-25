@@ -37,6 +37,8 @@ pub enum DomainType {
     Hybrid = 2,
     /// Blocked domain: all DMA accesses are denied.
     Blocked = 3,
+    /// IOVA == PhysAddr, but only for the memory that was given (`drivers/iommu/confine.rs`).
+    Confined = 4,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -504,13 +506,13 @@ impl IommuDomainTable {
     }
 
     /// Looks up the owning domain for PCI device `bdf`, preferring an active
-    /// `DomainType::Translated` domain over a fallback `Blocked` domain.
+    /// domain with a table over a fallback `Blocked` domain.
     pub fn find_domain_for_bdf(&self, bdf: PciBdf) -> Option<IommuDomainId> {
         let inner = self.domains.lock();
         let mut fallback: Option<IommuDomainId> = None;
         for dom in inner.slots.iter().flatten() {
             if dom.contains_device(bdf) {
-                if dom.domain_type == DomainType::Translated && dom.is_active() {
+                if matches!(dom.domain_type, DomainType::Translated | DomainType::Confined) && dom.is_active() {
                     return Some(dom.id);
                 }
                 if fallback.is_none() {

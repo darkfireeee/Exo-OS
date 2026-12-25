@@ -3,6 +3,8 @@
 //! Segregates TTY IPC, pseudo-blob lifecycle, `eventfd`, anonymous pipes,
 //! zero-copy `splice`/`tee`/`vmsplice`, and `AF_UNIX` stream/datagram/`SCM_RIGHTS` sockets.
 
+pub mod devices;
+pub mod event_fds;
 pub mod eventfd;
 pub mod pipe;
 pub mod pseudo_blob;
@@ -10,6 +12,8 @@ pub mod splice;
 pub mod tty_bridge;
 pub mod unix_socket;
 
+pub use devices::*;
+pub use event_fds::*;
 pub use eventfd::*;
 pub use pipe::*;
 pub use pseudo_blob::*;

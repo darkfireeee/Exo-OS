@@ -187,8 +187,7 @@ pub fn sys_exit_group(status: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: 
             core::sync::atomic::Ordering::Release,
         );
         if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
-            let mut files = pcb.files.lock();
-            files.close_all_noalloc();
+            crate::process::core::pcb::close_all_files(&pcb.files);
         }
         crate::process::lifecycle::exit::close_all_pid_vfs(pcb.pid.0);
         crate::drivers::driver_do_exit(pcb.pid.0);

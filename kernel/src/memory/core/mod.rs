@@ -28,7 +28,7 @@ pub use types::{
 pub use address::{
     align_down, align_up, assert_invariants as assert_address_invariants, bytes_to_pages,
     canonicalize, frame_containing, huge_pages_for, in_kernel_heap, is_aligned, is_canonical,
-    is_kernel_canonical, is_power_of_two, is_user_canonical, kernel_phys_to_virt,
+    is_kernel_canonical, is_power_of_two, is_user_canonical,
     kernel_virt_to_phys, page_align_down, page_align_up, page_containing, pages_for,
     pages_to_bytes, pfn_to_phys, phys_to_pfn, phys_to_virt, virt_to_phys_physmap, PhysRange,
     VirtRange,
@@ -36,12 +36,11 @@ pub use address::{
 
 pub use layout::{
     fixmap_slot_addr, DMA_MAP_BASE, DMA_MAP_END, DMA_MAP_SIZE, FIXMAP_ACPI_0, FIXMAP_ACPI_1,
-    FIXMAP_BASE, FIXMAP_EDU_MMIO, FIXMAP_END, FIXMAP_HPET, FIXMAP_IOAPIC, FIXMAP_LAPIC,
+    FIXMAP_BASE, FIXMAP_EDU_MMIO, FIXMAP_END, FIXMAP_HPET, FIXMAP_IOAPIC_BASE, FIXMAP_IOAPIC_COUNT, FIXMAP_LAPIC,
     FIXMAP_NIC_MMIO, FIXMAP_NIC_MMIO_AUX, FIXMAP_NR_RESERVED, FIXMAP_SIZE, FIXMAP_TEMP_MAP,
     FIXMAP_VTD_BASE, IPC_RING_MAP_BASE,
     IPC_RING_MAP_END, IPC_RING_MAP_SIZE, KERNEL_HEAP_END, KERNEL_HEAP_SIZE, KERNEL_HEAP_START,
-    KERNEL_IMAGE_END, KERNEL_IMAGE_MAX_SIZE, KERNEL_LOAD_PHYS_ADDR, KERNEL_PHYS_OFFSET,
-    KERNEL_START, MODULES_BASE, MODULES_END, MODULES_SIZE, PHYS_MAP_BASE, PHYS_MAP_END,
+    KERNEL_IMAGE_MAX_SIZE, KERNEL_LOAD_PHYS_ADDR, KERNEL_REGION_SIZE, KERNEL_REGION_START, MODULES_BASE, MODULES_END, MODULES_SIZE, PHYS_MAP_BASE, PHYS_MAP_END,
     PHYS_MAP_SIZE, USER_ADDR_SPACE_SIZE, USER_END, USER_MMAP_BASE, USER_STACK_BASE,
     USER_STACK_DEFAULT_SIZE, USER_STACK_TOP, USER_START, VMALLOC_BASE, VMALLOC_END, VMALLOC_SIZE,
 };

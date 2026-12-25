@@ -25,6 +25,8 @@ use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, 
 /// Errors returned by the fs bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsBridgeError {
+    /// No such process (ESRCH).
+    NoSuchProcess,
     /// fs/ not yet initialized (FS_READY = false).
     NotReady,
     /// Invalid file descriptor.
@@ -89,12 +91,16 @@ pub enum FsBridgeError {
     TooManyRefs,
     /// Program that may be running (ETXTBSY).
     TextBusy,
+    /// Any other error of a service, such as the network: the program gets the same.
+    Errno(i16),
 }
 
 impl FsBridgeError {
     /// Converts to POSIX errno (negative value).
     pub fn to_errno(self) -> i64 {
         match self {
+            FsBridgeError::Errno(errno) => errno as i64,
+            FsBridgeError::NoSuchProcess => -3, // ESRCH
             FsBridgeError::NotReady => -11,   // EAGAIN
             FsBridgeError::BadFd => -9,       // EBADF
             FsBridgeError::BadPath => -22,    // EINVAL
@@ -227,7 +233,6 @@ pub const STAT_BLOCK_SIZE: i64 = 4096;
 
 pub const EXOFS_STATFS_MAGIC: u64 = 0x4558_4F46;
 
-pub const EXOFS_STATFS_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const STAT_MODE_DIR: u32 = 0o040000 | 0o755;
 
@@ -272,6 +277,14 @@ pub const PSEUDO_EVENTFD_TAG: u8 = 0xE7;
 
 pub const PSEUDO_EPOLL_TAG: u8 = 0xE9;
 
+pub const PSEUDO_TIMERFD_TAG: u8 = 0xE1;
+
+pub const PSEUDO_DEVICE_TAG: u8 = 0xDE;
+
+pub const PSEUDO_SIGNALFD_TAG: u8 = 0xE3;
+
+pub const PSEUDO_PIDFD_TAG: u8 = 0xE5;
+
 pub const PSEUDO_INOTIFY_TAG: u8 = 0x1D;
 
 pub const PSEUDO_SOCKET_TAG: u8 = 0x5C;
@@ -279,6 +292,9 @@ pub const PSEUDO_SOCKET_TAG: u8 = 0x5C;
 pub const PSEUDO_NET_SOCKET_TAG: u8 = 0x5E;
 
 pub const PSEUDO_MEMFD_TAG: u8 = 0xFD;
+
+/// File of a USB stick: see `removable`.
+pub const PSEUDO_REMOVABLE_TAG: u8 = 0xB5;
 
 pub const SOCKET_HEADER_LEN: usize = 32;
 
@@ -330,6 +346,8 @@ pub fn ipc_to_fs_error(err: IpcError) -> FsBridgeError {
 
 pub fn errno_to_fs_error(errno: i64) -> FsBridgeError {
     match errno {
+        -1 => FsBridgeError::OpNotPermitted,
+        -2 => FsBridgeError::NotFound,
         -4 => FsBridgeError::Interrupted,
         -9 => FsBridgeError::BadFd,
         -11 => FsBridgeError::WouldBlock,
@@ -339,45 +357,9 @@ pub fn errno_to_fs_error(errno: i64) -> FsBridgeError {
         -22 => FsBridgeError::Invalid,
         -25 => FsBridgeError::NotTty,
         -32 => FsBridgeError::BrokenPipe,
+        -4095..=-1 => FsBridgeError::Errno(errno as i16),
         _ => FsBridgeError::Io,
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct ModeRecord {
-    pub blob_id: BlobId,
-    pub mode: u32,
-}
-
-pub static FILE_MODE_TABLE: Mutex<Vec<ModeRecord>> = Mutex::new(Vec::new());
-
-pub fn upsert_mode(blob_id: BlobId, mode: u32) {
-    let mut table = FILE_MODE_TABLE.lock();
-    for record in table.iter_mut() {
-        if record.blob_id == blob_id {
-            record.mode = mode;
-            return;
-        }
-    }
-    if table.try_reserve(1).is_ok() {
-        table.push(ModeRecord { blob_id, mode });
-    }
-}
-
-pub fn stored_mode(blob_id: &BlobId) -> Option<u32> {
-    FILE_MODE_TABLE
-        .lock()
-        .iter()
-        .find(|record| record.blob_id == *blob_id)
-        .map(|record| record.mode)
-}
-
-pub fn remove_mode(blob_id: &BlobId) {
-    let mut table = FILE_MODE_TABLE.lock();
-    if let Some(pos) = table.iter().position(|record| record.blob_id == *blob_id) {
-        table.swap_remove(pos);
-    }
-    remove_blob_exec_policy(blob_id);
 }
 
 /// S2: Per-blob execution trust & mount policy metadata for `mmap(PROT_EXEC)`.
@@ -533,53 +515,6 @@ pub struct LinuxTimespec {
 pub struct LinuxTimeval {
     pub tv_sec: i64,
     pub tv_usec: i64,
-}
-
-#[derive(Clone, Copy)]
-pub struct TimeRecord {
-    pub blob_id: BlobId,
-    pub atim: LinuxTimespec,
-    pub mtim: LinuxTimespec,
-}
-
-pub static FILE_TIMES_TABLE: Mutex<Vec<TimeRecord>> = Mutex::new(Vec::new());
-
-pub fn upsert_times(blob_id: BlobId, atim: Option<LinuxTimespec>, mtim: Option<LinuxTimespec>) {
-    let mut table = FILE_TIMES_TABLE.lock();
-    for record in table.iter_mut() {
-        if record.blob_id == blob_id {
-            if let Some(a) = atim {
-                record.atim = a;
-            }
-            if let Some(m) = mtim {
-                record.mtim = m;
-            }
-            return;
-        }
-    }
-    if table.try_reserve(1).is_ok() {
-        table.push(TimeRecord {
-            blob_id,
-            atim: atim.unwrap_or_default(),
-            mtim: mtim.unwrap_or_default(),
-        });
-    }
-}
-
-pub fn stored_times(blob_id: &BlobId) -> (LinuxTimespec, LinuxTimespec) {
-    FILE_TIMES_TABLE
-        .lock()
-        .iter()
-        .find(|record| record.blob_id == *blob_id)
-        .map(|record| (record.atim, record.mtim))
-        .unwrap_or_default()
-}
-
-pub fn remove_times(blob_id: &BlobId) {
-    let mut table = FILE_TIMES_TABLE.lock();
-    if let Some(pos) = table.iter().position(|record| record.blob_id == *blob_id) {
-        table.swap_remove(pos);
-    }
 }
 
 #[repr(C)]
@@ -803,12 +738,17 @@ pub fn exofs_to_bridge_error(err: ExofsError) -> FsBridgeError {
 
 #[inline]
 pub fn statfs_snapshot() -> LinuxStatFs {
-    let used = BLOB_CACHE.used_bytes();
-    let total = EXOFS_STATFS_TOTAL_BYTES.max(used);
     let bsize = STAT_BLOCK_SIZE as u64;
-    let blocks = total / bsize;
-    let used_blocks = used.saturating_add(bsize - 1) / bsize;
-    let free = blocks.saturating_sub(used_blocks);
+    let nothing = BlobId::ZERO;
+    let (total, free) = match crate::fs::exofs::syscall::object_store::room_for(&nothing) {
+        Ok(Some(room)) => {
+            let taken = room.reserve + BLOB_CACHE.unsaved_blocks(room.block_size, &nothing);
+            (room.total * room.block_size, room.unused.saturating_sub(taken) * room.block_size)
+        }
+        // Without a disk, files live in memory.
+        _ => (BLOB_CACHE.max_bytes(), BLOB_CACHE.max_bytes().saturating_sub(BLOB_CACHE.used_bytes())),
+    };
+    let (blocks, free) = (total / bsize, free / bsize);
 
     LinuxStatFs {
         f_type: EXOFS_STATFS_MAGIC,
@@ -874,18 +814,18 @@ pub fn blocks_for_size(size: u64) -> i64 {
 pub fn linux_stat_for_blob_meta(
     blob_id: BlobId,
     size: u64,
-    owner_uid: u32,
     kind: u8,
     is_dir: bool,
 ) -> LinuxStat {
     let (atim, mtim) = stored_times(&blob_id);
+    let owner = crate::fs::exofs::syscall::attributes::get(&blob_id).unwrap_or_default();
     LinuxStat {
         st_dev: 0,
         st_ino: inode_from_blob_id(&blob_id),
         st_nlink: 1,
         st_mode: stat_mode_for_blob(&blob_id, kind, is_dir),
-        st_uid: owner_uid,
-        st_gid: owner_uid,
+        st_uid: owner.uid,
+        st_gid: owner.gid,
         __pad0: 0,
         st_rdev: 0,
         st_size: size as i64,
@@ -902,11 +842,10 @@ pub fn linux_stat_for_blob_meta(
 pub fn linux_statx_for_blob_meta(
     blob_id: BlobId,
     size: u64,
-    owner_uid: u32,
     kind: u8,
     is_dir: bool,
 ) -> LinuxStatx {
-    let stat = linux_stat_for_blob_meta(blob_id, size, owner_uid, kind, is_dir);
+    let stat = linux_stat_for_blob_meta(blob_id, size, kind, is_dir);
     linux_statx_from_stat(stat)
 }
 
@@ -1034,6 +973,9 @@ pub fn fs_link_with_follow(
     let _ = pid;
     // From here to the end, no other program changes a name.
     let _names = crate::fs::exofs::syscall::blob_names::lock_names();
+    if removable::find(old_path, follow_last).or_else(|| removable::find(new_path, false)).is_some() {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
     let old_normalized = resolve_path_with_symlinks(old_path, follow_last, false)?;
     let new_normalized = resolve_path_with_symlinks(new_path, false, true)?;
     if new_normalized == b"/" {

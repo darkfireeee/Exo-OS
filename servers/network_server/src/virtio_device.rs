@@ -52,6 +52,10 @@ impl PacketRing {
         Some(item)
     }
 
+    fn first(&self) -> Option<NetBufRef> {
+        (self.count != 0).then(|| self.slots[self.head & (self.slots.len() - 1)])
+    }
+
     pub const fn len(&self) -> usize {
         self.count
     }
@@ -100,6 +104,11 @@ impl ExoNetDevice {
         };
         self.release_rx(buf.pool_idx);
         true
+    }
+
+    /// What `pop_rx_for_stack` will give.
+    pub fn peek_rx_for_stack(&self) -> Option<NetBufRef> {
+        self.rx_ring.first()
     }
 
     pub fn pop_rx_for_stack(&mut self) -> Option<NetBufRef> {

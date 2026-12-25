@@ -197,11 +197,17 @@ kthread_trampoline:
 // RULE PROC-08: Parent TLB flushed in do_fork() — no flush needed here.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-.section .text
+.section .text.entry, "ax"
 .global fork_child_trampoline
 .type fork_child_trampoline, @function
 
 fork_child_trampoline:
+    movq    %rsp, %rax      // leave the kernel: other processors may enter
+    andq    $-16, %rsp
+    subq    $16, %rsp
+    movq    %rax, (%rsp)
+    call    kernel_lock_leave
+    movq    (%rsp), %rsp
     popq    %rdi            // restore visible registers after syscall
     popq    %rsi
     popq    %rdx
@@ -237,11 +243,17 @@ fork_child_trampoline:
 // Unlike fork(), this path must not inherit parent registers.
 // r12 conveys the optional ABI argument provided by ElfLoadResult::entry_arg0.
 
-.section .text
+.section .text.entry, "ax"
 .global user_entry_trampoline
 .type user_entry_trampoline, @function
 
 user_entry_trampoline:
+    movq    %rsp, %rax      // leave the kernel: other processors may enter
+    andq    $-16, %rsp
+    subq    $16, %rsp
+    movq    %rax, (%rsp)
+    call    kernel_lock_leave
+    movq    (%rsp), %rsp
     xor     %eax, %eax      // rax = 0
     mov     %r12, %rdi      // rdi = handoff/boot_info/null for _start()
     xor     %esi, %esi      // rsi = 0
@@ -257,3 +269,4 @@ user_entry_trampoline:
     iretq
 
 .size user_entry_trampoline, . - user_entry_trampoline
+.section .text

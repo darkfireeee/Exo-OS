@@ -69,6 +69,23 @@ unsafe fn save_current_fpu_before_freeze_ack() {
     crate::scheduler::fpu::lazy::cr0_set_ts();
 }
 
+/// Answers a freeze request that this CPU has not seen, because it waits with its interrupts off.
+#[inline]
+pub fn answer_pending_freeze() {
+    // SAFETY: valid words of the SSR window, only read.
+    let is_asked = unsafe { ssr::ssr_atomic(ssr::SSR_HANDOFF_FLAG).load(Ordering::Acquire) } == ssr::HANDOFF_FREEZE_REQ;
+    let is_answered = |slot| {
+        // SAFETY: same.
+        let ack = unsafe { ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)).load(Ordering::Acquire) };
+        ack != 0
+    };
+    if is_asked && !current_slot().is_none_or(is_answered) {
+        // SAFETY: ring 0 with interrupts off, as in the interrupt. Its later delivery does nothing
+        // more than a second answer.
+        unsafe { handle_freeze_ipi() };
+    }
+}
+
 /// ExoPhoenix Freeze IPI (`VEC_EXOPHOENIX_FREEZE = 0xF0`).
 ///
 /// - CLI (maskable IRQs off; NMI remains possible by x86 design)
@@ -104,11 +121,11 @@ pub unsafe fn handle_freeze_ipi() {
         let stall_this_ap = false;
 
         if !stall_this_ap {
+            // Only the first answer counts: this one may come after the processor was declared dead, or be the
+            // interrupt of a request that `answer_pending_freeze` has already answered.
             // SAFETY: fixed/reserved physical SSR; offset bounded via slot map.
-            unsafe {
-                ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot))
-                    .store(ssr::FREEZE_ACK_DONE, Ordering::Release);
-            }
+            let answer = unsafe { ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)) };
+            let _ = answer.compare_exchange(0, ssr::FREEZE_ACK_DONE, Ordering::AcqRel, Ordering::Acquire);
             crate::arch::x86_64::store_fence();
         }
     }

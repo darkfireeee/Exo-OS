@@ -309,6 +309,31 @@ impl PageTableWalker {
         Ok(())
     }
 
+    /// Gives each page of the 2 MiB page at `virt` an entry of its own, with the same rights. Nothing changes
+    /// if there is no such page.
+    pub fn split_large_page<A: FrameAllocatorForWalk>(&mut self, virt: VirtAddr, alloc: &A) -> Result<(), AllocError> {
+        let WalkResult::HugePage { entry, level: PageTableLevel::L2 } = self.walk_read(virt) else {
+            return Ok(());
+        };
+        let table = alloc.alloc_frame(crate::memory::core::AllocFlags::ZEROED)?.start_address();
+        let rights = entry.to_page_flags().clear(PageFlags::HUGE_PAGE);
+        // SAFETY: a new frame, that only this table is in.
+        for (page, slot) in unsafe { phys_to_table_mut(table) }.iter_mut().enumerate() {
+            let phys = PhysAddr::new(entry.phys_addr().as_u64() + (page * crate::memory::core::PAGE_SIZE) as u64);
+            *slot = PageTableEntry::from_page_flags(Frame::containing(phys), rights);
+        }
+        // SAFETY: `walk_read` has just gone through these levels.
+        let pd = unsafe {
+            let pdpt = phys_to_table_ref(phys_to_table_ref(self.pml4_phys)[virt.p4_index()].phys_addr());
+            phys_to_table_mut(pdpt[virt.p3_index()].phys_addr())
+        };
+        // The rights are those of the last level.
+        let user = entry.raw() & PageTableEntry::FLAG_USER;
+        let link = table.as_u64() | PageTableEntry::FLAG_PRESENT | PageTableEntry::FLAG_WRITABLE | user;
+        pd[virt.p2_index()] = PageTableEntry::from_raw(link);
+        Ok(())
+    }
+
     /// Moves a 4 KiB leaf PTE from `src` to `dst` without copying the frame.
     ///
     /// Destination intermediate levels are allocated before modifying

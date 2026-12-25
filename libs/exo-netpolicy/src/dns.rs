@@ -1,15 +1,17 @@
-//! DNS query encoding and bounded response parsing (RFC 1035): A records,
-//! following CNAMEs inside the answer section.
+//! DNS query encoding and bounded response parsing (RFC 1035, RFC 3596): A and AAAA
+//! records, following CNAMEs inside the answer section.
 //!
 //! Everything here reads untrusted bytes from the network: every offset is
 //! bounds-checked, compression pointers must point strictly backwards (so a
 //! loop is impossible), and the number of records and CNAME hops is capped.
 
 use crate::name::{HostName, NAME_MAX};
+use exo_wire::ip::Ip;
 
 pub const HEADER_LEN: usize = 12;
 pub const TYPE_A: u16 = 1;
 pub const TYPE_CNAME: u16 = 5;
+pub const TYPE_AAAA: u16 = 28;
 pub const CLASS_IN: u16 = 1;
 /// Largest query: header + encoded name (255) + type + class.
 pub const QUERY_MAX: usize = HEADER_LEN + 255 + 4;
@@ -32,7 +34,7 @@ pub enum DnsError {
     ServerFailure(u8),
     /// The answer was truncated (TC bit); retry over TCP.
     Truncated,
-    /// The name exists but has no A record (after CNAMEs).
+    /// The name exists but has no such address (after CNAMEs).
     NoAddress,
     /// The output buffer is too small.
     BufferTooSmall,
@@ -41,20 +43,56 @@ pub enum DnsError {
 /// Addresses of an answer and the smallest TTL along the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
-    /// IPv4 addresses, host byte order.
-    pub addrs: [u32; MAX_ADDRS],
+    pub addrs: [Ip; MAX_ADDRS],
     pub count: usize,
     pub ttl: u32,
 }
 
 impl Answer {
-    pub fn addrs(&self) -> &[u32] {
+    pub fn addrs(&self) -> &[Ip] {
         &self.addrs[..self.count]
+    }
+
+    /// The addresses of both answers, those of `self` first. When there are too many, each keeps half.
+    pub fn and(&self, other: &Self) -> Self {
+        let kept = self.count.min(MAX_ADDRS - other.count.min(MAX_ADDRS / 2));
+        let mut both = Self { count: kept, ttl: self.ttl.min(other.ttl), ..*self };
+        for &address in other.addrs().iter().take(MAX_ADDRS - kept) {
+            both.addrs[both.count] = address;
+            both.count += 1;
+        }
+        both
     }
 }
 
-/// Encode a recursive A query for `name` with `id`. Returns the length.
-pub fn encode_query(id: u16, name: &HostName, out: &mut [u8]) -> Result<usize, DnsError> {
+/// What is asked about a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Its IPv4 addresses.
+    A,
+    /// Its IPv6 addresses.
+    Aaaa,
+}
+
+impl Kind {
+    const fn number(self) -> u16 {
+        match self {
+            Kind::A => TYPE_A,
+            Kind::Aaaa => TYPE_AAAA,
+        }
+    }
+
+    fn address(self, data: &[u8]) -> Result<Ip, DnsError> {
+        match self {
+            Kind::A => data.try_into().map(|bytes| Ip::v4(u32::from_be_bytes(bytes))),
+            Kind::Aaaa => data.try_into().map(Ip),
+        }
+        .map_err(|_| DnsError::Malformed)
+    }
+}
+
+/// Encode a recursive query for `name` with `id`. Returns the length.
+pub fn encode_query(id: u16, name: &HostName, kind: Kind, out: &mut [u8]) -> Result<usize, DnsError> {
     let need = HEADER_LEN + name.as_bytes().len() + 2 + 4;
     if out.len() < need {
         return Err(DnsError::BufferTooSmall);
@@ -72,7 +110,7 @@ pub fn encode_query(id: u16, name: &HostName, out: &mut [u8]) -> Result<usize, D
     }
     out[pos] = 0;
     pos += 1;
-    out[pos..pos + 2].copy_from_slice(&TYPE_A.to_be_bytes());
+    out[pos..pos + 2].copy_from_slice(&kind.number().to_be_bytes());
     out[pos + 2..pos + 4].copy_from_slice(&CLASS_IN.to_be_bytes());
     Ok(pos + 4)
 }
@@ -166,8 +204,8 @@ struct Record {
     rdlen: usize,
 }
 
-/// Parse the answer to the A query `id` for `name`.
-pub fn parse_response(id: u16, name: &HostName, msg: &[u8]) -> Result<Answer, DnsError> {
+/// Parse the answer to the query `id` for `name`.
+pub fn parse_response(id: u16, name: &HostName, kind: Kind, msg: &[u8]) -> Result<Answer, DnsError> {
     if msg.len() < HEADER_LEN {
         return Err(DnsError::Malformed);
     }
@@ -194,7 +232,7 @@ pub fn parse_response(id: u16, name: &HostName, msg: &[u8]) -> Result<Answer, Dn
     if qname.as_bytes() != name.as_bytes() {
         return Err(DnsError::Mismatch);
     }
-    if be16(msg, off)? != TYPE_A || be16(msg, off + 2)? != CLASS_IN {
+    if be16(msg, off)? != kind.number() || be16(msg, off + 2)? != CLASS_IN {
         return Err(DnsError::Mismatch);
     }
     off += 4;
@@ -244,7 +282,7 @@ pub fn parse_response(id: u16, name: &HostName, msg: &[u8]) -> Result<Answer, Dn
     let mut min_ttl = u32::MAX;
     for _ in 0..=MAX_CNAME_HOPS {
         let mut answer = Answer {
-            addrs: [0; MAX_ADDRS],
+            addrs: [Ip::ANY; MAX_ADDRS],
             count: 0,
             ttl: min_ttl,
         };
@@ -255,9 +293,10 @@ pub fn parse_response(id: u16, name: &HostName, msg: &[u8]) -> Result<Answer, Dn
                 continue;
             }
             match r.rtype {
-                TYPE_A if r.rdlen == 4 => {
-                    if answer.count < MAX_ADDRS {
-                        let ip = be32(msg, r.rdata_off)?;
+                found if found == kind.number() => {
+                    let ip = kind.address(&msg[r.rdata_off..r.rdata_off + r.rdlen])?;
+                    // `::ffff:a.b.c.d` in an AAAA record would go around what is decided for IPv4.
+                    if answer.count < MAX_ADDRS && (kind == Kind::A || !ip.is_v4()) {
                         if !answer.addrs[..answer.count].contains(&ip) {
                             answer.addrs[answer.count] = ip;
                             answer.count += 1;
@@ -265,7 +304,6 @@ pub fn parse_response(id: u16, name: &HostName, msg: &[u8]) -> Result<Answer, Dn
                     }
                     answer.ttl = answer.ttl.min(r.ttl);
                 }
-                TYPE_A => return Err(DnsError::Malformed),
                 TYPE_CNAME if next.is_none() => {
                     let (target, end) = read_name(msg, r.rdata_off)?;
                     if end != r.rdata_off + r.rdlen {
@@ -328,7 +366,7 @@ mod tests {
 
     fn query(name: &[u8]) -> Vec<u8> {
         let mut q = [0u8; QUERY_MAX];
-        let n = encode_query(0x1234, &host(name), &mut q).unwrap();
+        let n = encode_query(0x1234, &host(name), Kind::A, &mut q).unwrap();
         q[..n].to_vec()
     }
 
@@ -350,8 +388,8 @@ mod tests {
                 (PTR_Q, TYPE_A, 120, vec![93, 184, 216, 35]),
             ],
         );
-        let a = parse_response(0x1234, &host(b"www.example.org"), &r).unwrap();
-        assert_eq!(a.addrs(), &[0x5db8_d822, 0x5db8_d823]);
+        let a = parse_response(0x1234, &host(b"www.example.org"), Kind::A, &r).unwrap();
+        assert_eq!(a.addrs(), &[Ip::v4(0x5db8_d822), Ip::v4(0x5db8_d823)]);
         assert_eq!(a.ttl, 120);
     }
 
@@ -370,8 +408,8 @@ mod tests {
                 (&owner2, TYPE_A, 600, vec![10, 0, 0, 1]),
             ],
         );
-        let a = parse_response(0x1234, &host(b"www.example.org"), &r).unwrap();
-        assert_eq!(a.addrs(), &[0x0a00_0001]);
+        let a = parse_response(0x1234, &host(b"www.example.org"), Kind::A, &r).unwrap();
+        assert_eq!(a.addrs(), &[Ip::v4(0x0a00_0001)]);
         assert_eq!(a.ttl, 60);
     }
 
@@ -382,7 +420,7 @@ mod tests {
         enc_name(&mut other, "evil.example");
         let r = response(&q, 0, &[(&other, TYPE_A, 300, vec![6, 6, 6, 6])]);
         assert_eq!(
-            parse_response(0x1234, &host(b"www.example.org"), &r),
+            parse_response(0x1234, &host(b"www.example.org"), Kind::A, &r),
             Err(DnsError::NoAddress)
         );
     }
@@ -392,18 +430,18 @@ mod tests {
         let q = query(b"nope.example.org");
         let nx = response(&q, 3, &[]);
         assert_eq!(
-            parse_response(0x1234, &host(b"nope.example.org"), &nx),
+            parse_response(0x1234, &host(b"nope.example.org"), Kind::A, &nx),
             Err(DnsError::NoSuchName)
         );
         let fail = response(&q, 2, &[]);
         assert_eq!(
-            parse_response(0x1234, &host(b"nope.example.org"), &fail),
+            parse_response(0x1234, &host(b"nope.example.org"), Kind::A, &fail),
             Err(DnsError::ServerFailure(2))
         );
         let mut tc = response(&q, 0, &[]);
         tc[2] |= 0x02;
         assert_eq!(
-            parse_response(0x1234, &host(b"nope.example.org"), &tc),
+            parse_response(0x1234, &host(b"nope.example.org"), Kind::A, &tc),
             Err(DnsError::Truncated)
         );
     }
@@ -413,17 +451,17 @@ mod tests {
         let q = query(b"www.example.org");
         let r = response(&q, 0, &[(PTR_Q, TYPE_A, 300, vec![1, 2, 3, 4])]);
         assert_eq!(
-            parse_response(0x9999, &host(b"www.example.org"), &r),
+            parse_response(0x9999, &host(b"www.example.org"), Kind::A, &r),
             Err(DnsError::Mismatch)
         );
         assert_eq!(
-            parse_response(0x1234, &host(b"other.example.org"), &r),
+            parse_response(0x1234, &host(b"other.example.org"), Kind::A, &r),
             Err(DnsError::Mismatch)
         );
         let mut not_resp = r.clone();
         not_resp[2] &= 0x7F;
         assert_eq!(
-            parse_response(0x1234, &host(b"www.example.org"), &not_resp),
+            parse_response(0x1234, &host(b"www.example.org"), Kind::A, &not_resp),
             Err(DnsError::Mismatch)
         );
     }
@@ -456,20 +494,20 @@ mod tests {
             4,
         ]);
         assert_eq!(
-            parse_response(0x1234, &host(b"www.example.org"), &looped),
+            parse_response(0x1234, &host(b"www.example.org"), Kind::A, &looped),
             Err(DnsError::Malformed)
         );
         // A record with a wrong length.
         let bad_len = response(&q, 0, &[(PTR_Q, TYPE_A, 300, vec![1, 2, 3])]);
         assert_eq!(
-            parse_response(0x1234, &host(b"www.example.org"), &bad_len),
+            parse_response(0x1234, &host(b"www.example.org"), Kind::A, &bad_len),
             Err(DnsError::Malformed)
         );
         // Count claims more records than present, and every truncation of a valid answer.
         let ok = response(&q, 0, &[(PTR_Q, TYPE_A, 300, vec![1, 2, 3, 4])]);
         for n in 0..ok.len() {
             assert!(
-                parse_response(0x1234, &host(b"www.example.org"), &ok[..n]).is_err(),
+                parse_response(0x1234, &host(b"www.example.org"), Kind::A, &ok[..n]).is_err(),
                 "len {n}"
             );
         }
@@ -485,7 +523,7 @@ mod tests {
                     *b = x as u8;
                 }
             }
-            let _ = parse_response(0x1234, &host(b"www.example.org"), &m);
+            let _ = parse_response(0x1234, &host(b"www.example.org"), Kind::A, &m);
         }
     }
 
@@ -502,7 +540,7 @@ mod tests {
             &[(PTR_Q, TYPE_CNAME, 60, b.clone()), (&b, TYPE_CNAME, 60, a)],
         );
         assert_eq!(
-            parse_response(0x1234, &host(b"a.example"), &r),
+            parse_response(0x1234, &host(b"a.example"), Kind::A, &r),
             Err(DnsError::NoAddress)
         );
     }
@@ -512,10 +550,49 @@ mod tests {
         let q = query(b"www.example.org");
         let r = response(&q, 0, &[(PTR_Q, TYPE_A, 0x8000_0001, vec![1, 2, 3, 4])]);
         assert_eq!(
-            parse_response(0x1234, &host(b"www.example.org"), &r)
+            parse_response(0x1234, &host(b"www.example.org"), Kind::A, &r)
                 .unwrap()
                 .ttl,
             0
         );
+    }
+
+    #[test]
+    fn ipv6_addresses() {
+        let name = host(b"www.example.org");
+        let mut q = [0u8; QUERY_MAX];
+        let size = encode_query(7, &name, Kind::Aaaa, &mut q).unwrap();
+        assert_eq!(&q[size - 4..size], &[0, 28, 0, 1]);
+        let mut target = Vec::new();
+        enc_name(&mut target, "cdn.example.net");
+        let real = [0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        let r = response(
+            &q[..size],
+            0,
+            &[
+                (PTR_Q, TYPE_CNAME, 60, target.clone()),
+                (&target, TYPE_AAAA, 600, real.to_vec()),
+                // Not what was asked, and an IPv4 address in disguise.
+                (&target, TYPE_A, 600, vec![10, 0, 0, 1]),
+                (&target, TYPE_AAAA, 600, Ip::v4(0x0A00_0001).0.to_vec()),
+            ],
+        );
+        let a = parse_response(7, &name, Kind::Aaaa, &r).unwrap();
+        assert_eq!((a.addrs(), a.ttl), (&[Ip(real)][..], 60));
+        assert_eq!(parse_response(7, &name, Kind::A, &r), Err(DnsError::Mismatch));
+        let short = response(&q[..size], 0, &[(PTR_Q, TYPE_AAAA, 600, real[..15].to_vec())]);
+        assert_eq!(parse_response(7, &name, Kind::Aaaa, &short), Err(DnsError::Malformed));
+    }
+
+    #[test]
+    fn both_kinds_share_the_room() {
+        let make = |first: u32, count: usize, ttl| {
+            Answer { addrs: core::array::from_fn(|i| Ip::v4(first + i as u32)), count, ttl }
+        };
+        for (left, right, wanted) in [(8, 8, (4, 4)), (8, 0, (8, 0)), (0, 8, (0, 8)), (8, 1, (7, 1)), (1, 8, (1, 7)), (3, 2, (3, 2))] {
+            let both = make(100, left, 60).and(&make(200, right, 50));
+            let old = both.addrs().iter().filter(|ip| **ip < Ip::v4(200)).count();
+            assert_eq!((old, both.count - old, both.ttl), (wanted.0, wanted.1, 50), "{left} and {right}");
+        }
     }
 }

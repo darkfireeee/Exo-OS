@@ -4,7 +4,7 @@
 //! invalidates stale cache entries.
 //! RECUR-01 / OOM-02 / ARITH-02.
 
-use super::blob_names;
+use super::{attributes, blob_names};
 use super::object_store::{self, BlobWrite, PublishOutcome, WriteTickets};
 use super::task_lock::{wait_for_other_task, TaskLock};
 use super::validation::{
@@ -287,6 +287,7 @@ impl SaveSet {
         // changed first, so it is part of what is frozen just below.
         let mut requested = blob_names::take_requested_removals();
         blob_names::remember_waiting(&mut requested);
+        attributes::save_with_the_rest();
         let frozen = BLOB_CACHE.snapshot_dirty(WriteTickets::register);
         let (blobs, tickets) = match frozen {
             Ok(frozen) => frozen,
@@ -484,6 +485,12 @@ fn flatten_root_pages(pages: &[Vec<u8>]) -> ExofsResult<Vec<u8>> {
         i = i.wrapping_add(1);
     }
     Ok(out)
+}
+
+/// True for the journal and the root of the last epochs, that the slots on the disk may refer to.
+pub(crate) fn is_recent_record(blob: &BlobId) -> bool {
+    let now = current_epoch();
+    (now.saturating_sub(16)..=now.saturating_add(1)).any(|epoch| *blob == journal_blob_id(epoch) || *blob == epoch_root_blob_id(epoch))
 }
 
 pub(crate) fn epoch_root_blob_id(epoch_id: u64) -> BlobId {

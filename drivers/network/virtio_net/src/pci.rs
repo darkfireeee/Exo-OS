@@ -61,6 +61,14 @@ impl CapabilityRegions {
     }
 }
 
+/// Lets the device reach memory, once it is reset: the firmware may have left it at work, and the kernel
+/// stops a driver whose device goes where it may not.
+pub fn start_dma() -> Result<(), i64> {
+    // SAFETY: no pointer; about the device that this process has claimed.
+    let rc = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
+    if rc < 0 { Err(rc) } else { Ok(()) }
+}
+
 pub fn discover_and_map() -> Result<PciDevice, i64> {
     match find_one(VIRTIO_NET_PCI_DEVICE_MODERN) {
         Ok(device) => Ok(device),
@@ -107,12 +115,6 @@ fn find_one(device_id: u16) -> Result<PciDevice, i64> {
         debug_errno(b"virtio_net_driver: pci seed map errno ", err);
         err
     })?;
-    let bus_master = unsafe { syscall::syscall1(syscall::SYS_PCI_BUS_MASTER, 1) };
-    if bus_master < 0 {
-        debug_errno(b"virtio_net_driver: pci bus master errno ", bus_master);
-        return Err(bus_master);
-    }
-
     let regions = parse_capabilities(&info, pid as u64, bdf_raw, &mut bars).map_err(|err| {
         debug_errno(b"virtio_net_driver: pci caps errno ", err);
         err

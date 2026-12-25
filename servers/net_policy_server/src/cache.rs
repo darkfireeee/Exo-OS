@@ -1,13 +1,15 @@
 //! Bounded DNS answer cache. Lifetimes are the admission lifetimes (DNS TTL
 //! clamped by the policy), so a cached answer and its admissions expire together.
 
+use exo_syscall_abi::Ip;
+
 /// Most names kept.
 pub const CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     name: Vec<u8>,
-    addrs: Vec<u32>,
+    addrs: Vec<Ip>,
     expires_ms: u64,
 }
 
@@ -22,7 +24,7 @@ impl DnsCache {
     }
 
     /// Addresses for `name` and the seconds left, if cached and not expired.
-    pub fn get(&self, name: &[u8], now_ms: u64) -> Option<(Vec<u32>, u32)> {
+    pub fn get(&self, name: &[u8], now_ms: u64) -> Option<(Vec<Ip>, u32)> {
         self.entries
             .iter()
             .find(|e| e.name == name && e.expires_ms > now_ms)
@@ -36,7 +38,7 @@ impl DnsCache {
 
     /// Insert or replace. When full, drop expired entries, then the one that
     /// expires soonest.
-    pub fn insert(&mut self, name: &[u8], addrs: &[u32], lifetime_secs: u32, now_ms: u64) {
+    pub fn insert(&mut self, name: &[u8], addrs: &[Ip], lifetime_secs: u32, now_ms: u64) {
         let expires_ms = now_ms.saturating_add(lifetime_secs as u64 * 1000);
         if let Some(e) = self.entries.iter_mut().find(|e| e.name == name) {
             e.addrs = addrs.to_vec();
@@ -80,15 +82,17 @@ impl DnsCache {
 mod tests {
     use super::*;
 
+    const V6: Ip = Ip([0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+
     #[test]
     fn hit_expiry_and_replacement() {
         let mut c = DnsCache::new();
-        c.insert(b"a.example", &[1, 2], 300, 1_000);
-        assert_eq!(c.get(b"a.example", 1_000), Some((vec![1, 2], 300)));
-        assert_eq!(c.get(b"a.example", 250_500), Some((vec![1, 2], 51)));
+        c.insert(b"a.example", &[Ip::v4(1), V6], 300, 1_000);
+        assert_eq!(c.get(b"a.example", 1_000), Some((vec![Ip::v4(1), V6], 300)));
+        assert_eq!(c.get(b"a.example", 250_500), Some((vec![Ip::v4(1), V6], 51)));
         assert_eq!(c.get(b"a.example", 301_000), None);
-        c.insert(b"a.example", &[3], 60, 400_000);
-        assert_eq!(c.get(b"a.example", 400_000), Some((vec![3], 60)));
+        c.insert(b"a.example", &[Ip::v4(3)], 60, 400_000);
+        assert_eq!(c.get(b"a.example", 400_000), Some((vec![Ip::v4(3)], 60)));
         assert_eq!(c.len(), 1);
         assert_eq!(c.get(b"b.example", 0), None);
     }
@@ -99,7 +103,7 @@ mod tests {
         for i in 0..CACHE_CAPACITY + 10 {
             c.insert(
                 format!("h{i}.example").as_bytes(),
-                &[i as u32],
+                &[Ip::v4(i as u32)],
                 300 + i as u32,
                 0,
             );

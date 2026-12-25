@@ -15,7 +15,7 @@
 //   CORR-11: FS/GS base saved via rdmsr/wrmsr in context_switch()
 //   V7-C-03: TSS.RSP0 updated after each switch (otherwise IRQ on wrong stack)
 //   NO-ALLOC ZONE: no recurring allocation in this hot path
-//                  (shadow KPTI built once per TCB if required)
+//                  (shadow KPTI made with the thread)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::preempt::MAX_CPUS;
@@ -32,8 +32,6 @@ use crate::arch::x86_64::{
     smp::percpu,
     tss,
 };
-use crate::memory::core::PhysAddr;
-use crate::memory::virt::page_table::kpti_split::{build_user_shadow_pml4, user_cr3_for_cpu};
 use crate::scheduler::fpu;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -123,6 +121,21 @@ pub fn current_thread_raw() -> *mut ThreadControlBlock {
     }
 
     CURRENT_THREAD_PER_CPU[cpu_id].load(Ordering::Acquire) as *mut ThreadControlBlock
+}
+
+/// Gives a thread that has never run to `cpu`, on behalf of the current one.
+///
+/// # Safety
+/// `tcb` is alive, belongs to nobody else yet, and stays on `cpu`; no run queue is locked.
+pub unsafe fn start_thread(cpu: CpuId, tcb: core::ptr::NonNull<ThreadControlBlock>) {
+    // SAFETY: the current thread, if there is one, is alive.
+    let current = unsafe { current_thread_raw().as_ref() };
+    let parent = current.filter(|current| current.current_cpu() == cpu && !current.is_idle());
+    // SAFETY: caller's contract.
+    unsafe {
+        super::runqueue::run_queue(cpu).enqueue_new(tcb, parent);
+        notify_cpu_reschedule(cpu.0 as usize);
+    }
 }
 
 /// Marks `target_cpu`'s current thread for preemption and triggers a reschedule
@@ -380,8 +393,16 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
     // `tcb.cr3_phys`, so demand-paging mapped into wrong table ->
     // #PF instruction-fetch loop. `tcb.cr3_phys` is the ground truth
     // (updated by execve); hardware must follow on each switch.
-    // new_cr3 == 0 => ASM does not reload (kernel threads without user space).
-    let new_cr3 = if next.cr3_phys != 0 { next.cr3_phys } else { 0 };
+    // A thread of the kernel has no table of its own: it takes the one of the kernel rather than keep
+    // the one of the former program, that another processor could free.
+    // new_cr3 == 0 => ASM does not reload (before the memory is ready).
+    let new_cr3 = match next.cr3_phys {
+        0 => crate::memory::virt::address_space::KERNEL_AS.pml4_phys().as_u64(),
+        own => own,
+    };
+    if new_cr3 != 0 {
+        crate::memory::virt::address_space::note_root(percpu::current_cpu_id() as usize, new_cr3);
+    }
 
     // Account for actual time spent in Running by `prev`.
     let now_tsc = tsc::read_tsc();
@@ -413,39 +434,8 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
     let next_kstack_top = next.kstack_top();
 
     if crate::arch::x86_64::spectre::kpti::kpti_enabled() {
-        let mut user_cr3 = next.kpti_user_cr3();
-        if user_cr3 == 0 && next.pid.0 != 0 && next.cr3_phys != 0 {
-            let trampoline_phys = PhysAddr::new(crate::arch::x86_64::smp::init::TRAMPOLINE_PHYS);
-            // SAFETY: builds KPTI shadow PML4 for `next` from its kernel CR3
-            // (non-null, pid != 0 checked above), SMP physical trampoline, and
-            // valid kernel stack top. Ring 0, mappings controlled by table walker;
-            // failure -> halt CPU.
-            user_cr3 = unsafe {
-                match build_user_shadow_pml4(
-                    PhysAddr::new(next.cr3_phys),
-                    cpu_idx,
-                    trampoline_phys,
-                    next_kstack_top,
-                ) {
-                    Ok(cr3) => cr3.as_u64(),
-                    Err(_err) => {
-                        crate::arch::x86_64::terminal::debug_write(
-                            b"KPTI: echec construction user shadow\n",
-                        );
-                        crate::arch::x86_64::halt_cpu();
-                    }
-                }
-            };
-            next.set_kpti_user_cr3(user_cr3);
-        }
-        if user_cr3 == 0 {
-            user_cr3 = user_cr3_for_cpu(cpu_idx).unwrap_or(next.cr3_phys);
-        }
-        if user_cr3 == 0 {
-            crate::arch::x86_64::terminal::debug_write(b"KPTI: user CR3 absent\n");
-            crate::arch::x86_64::halt_cpu();
-        }
-        crate::arch::x86_64::spectre::kpti::set_current_cr3(next.cr3_phys, user_cr3);
+        // Made with the thread. A thread of the kernel has none: it has no program to go back to.
+        crate::arch::x86_64::spectre::kpti::set_current_cr3(next.cr3_phys, next.kpti_user_cr3());
     }
 
     if has_pks {
@@ -661,7 +651,10 @@ pub unsafe fn schedule_current_if_needed() -> bool {
 /// # Safety
 /// CPL 0, called outside non-preemptible critical sections.
 pub unsafe fn cooperative_reschedule() -> bool {
-    schedule_current(true)
+    let switched = schedule_current(true);
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::smp::kernel_lock::let_others_in();
+    switched
 }
 
 /// Cooperatively yields CPU from interruptible Ring 0 kthread code when a

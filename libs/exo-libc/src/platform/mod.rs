@@ -5,7 +5,7 @@ pub mod exo_os;
 
 use exo_rt::SigActionSlot;
 use exo_syscall::exofs::{ExoDirEntry, ExoFsFileStat};
-use exo_syscall::net::SockAddrIn;
+use core::net::SocketAddr;
 use exo_syscall::process::Timespec;
 use exo_syscall::{EpollEvent, SysResult};
 
@@ -62,16 +62,16 @@ pub trait PalThread {
 
 pub trait PalSocket {
     fn socket(domain: i32, ty: i32, protocol: i32) -> SysResult<i32>;
-    fn connect(fd: i32, addr: &SockAddrIn) -> SysResult<()>;
-    fn bind(fd: i32, addr: &SockAddrIn) -> SysResult<()>;
+    fn connect(fd: i32, addr: &SocketAddr) -> SysResult<()>;
+    fn bind(fd: i32, addr: &SocketAddr) -> SysResult<()>;
     fn listen(fd: i32, backlog: i32) -> SysResult<()>;
-    fn accept(fd: i32, addr_out: Option<&mut SockAddrIn>) -> SysResult<i32>;
-    fn sendto(fd: i32, buf: &[u8], flags: u32, dest: Option<&SockAddrIn>) -> SysResult<usize>;
+    fn accept(fd: i32) -> SysResult<(i32, SocketAddr)>;
+    fn sendto(fd: i32, buf: &[u8], flags: u32, dest: Option<&SocketAddr>) -> SysResult<usize>;
     fn recvfrom(
         fd: i32,
         buf: &mut [u8],
         flags: u32,
-        src_out: Option<&mut SockAddrIn>,
+        src_out: Option<&mut SocketAddr>,
     ) -> SysResult<usize>;
     fn shutdown(fd: i32, how: i32) -> SysResult<()>;
     fn epoll_create1(flags: u32) -> SysResult<i32>;

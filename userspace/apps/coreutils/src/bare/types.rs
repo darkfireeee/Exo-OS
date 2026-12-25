@@ -1,4 +1,7 @@
 #![allow(unused_imports, dead_code)]
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use exo_syscall_abi as syscall;
 
@@ -7,9 +10,7 @@ use exo_syscall_abi as syscall;
     pub const STDERR: u64 = 2;
     pub const AT_FDCWD: u64 = (-100i64) as u64;
     pub const PATH_MAX: usize = 256;
-    pub const ARG_MAX: usize = 32;
-    pub const ENV_MAX: usize = 16;
-    pub const IO_BUF: usize = 4096;
+    pub const IO_BUF: usize = 64 * 1024;
     pub const DIRENT64_HEADER_SIZE: usize = 19;
     pub const DT_DIR: u8 = 4;
     pub const S_IFMT: u32 = 0o170000;
@@ -17,7 +18,6 @@ use exo_syscall_abi as syscall;
     pub const S_IFREG: u32 = 0o100000;
     pub const SIGTERM: u64 = 15;
     pub const CLOCK_MONOTONIC: u64 = 1;
-    pub const RM_MAX_DEPTH: usize = 8;
     pub const EXDEV: i64 = -18;
     pub const EISDIR: i64 = -21;
     pub const ANSI_RESET: &[u8] = b"\x1b[0m";
@@ -96,105 +96,49 @@ use exo_syscall_abi as syscall;
     }
 
     pub struct Args<'a> {
-        pub argv: [&'a [u8]; ARG_MAX],
-        pub argc: usize,
-        pub envp: [&'a [u8]; ENV_MAX],
-        pub envc: usize,
+        argv: Vec<&'a [u8]>,
+        envp: Vec<&'a [u8]>,
     }
 
     impl<'a> Args<'a> {
+        /// All of them: whoever forgot the end of `cp a b c directory` would write into `c`.
+        ///
+        /// # Safety
+        /// `stack` is the address of what the kernel gives to a new program: the number of arguments, their
+        /// addresses, zero, the addresses of the environment, zero.
         pub unsafe fn from_stack(stack: usize) -> Self {
-            let mut argv = [&[][..]; ARG_MAX];
-            let mut envp = [&[][..]; ENV_MAX];
-            let mut argc = *(stack as *const u64) as usize;
-            if argc > ARG_MAX {
-                argc = ARG_MAX;
-            }
-            let mut ptr = (stack as *const u64).add(1);
-            let mut i = 0usize;
-            while i < argc {
-                let raw = *ptr;
-                argv[i] = cstr_slice(raw as *const u8, 4096);
-                ptr = ptr.add(1);
-                i += 1;
-            }
-            if *ptr == 0 {
-                ptr = ptr.add(1);
-            }
-            let mut envc = 0usize;
-            while envc < ENV_MAX {
-                let raw = *ptr;
-                if raw == 0 {
-                    break;
+            let stack = stack as *const u64;
+            let texts = |mut at: *const u64| {
+                let mut texts = Vec::new();
+                // SAFETY: the list ends with a zero, and each address is the one of a text that ends with a zero.
+                unsafe {
+                    while *at != 0 {
+                        texts.push(core::ffi::CStr::from_ptr(*at as *const _).to_bytes());
+                        at = at.add(1);
+                    }
                 }
-                envp[envc] = cstr_slice(raw as *const u8, 4096);
-                ptr = ptr.add(1);
-                envc += 1;
-            }
-            Self {
-                argv,
-                argc,
-                envp,
-                envc,
-            }
+                texts
+            };
+            // SAFETY: as the caller says.
+            let environment = unsafe { stack.add(*stack as usize + 2) };
+            Self { argv: texts(stack.wrapping_add(1)), envp: texts(environment) }
         }
 
         pub fn from_slices(arg_slices: &[&'a [u8]], env_slices: &[&'a [u8]]) -> Self {
-            let mut argv = [&[][..]; ARG_MAX];
-            let mut envp = [&[][..]; ENV_MAX];
-            let argc = arg_slices.len().min(ARG_MAX);
-            let mut i = 0usize;
-            while i < argc {
-                argv[i] = arg_slices[i];
-                i += 1;
-            }
-            let envc = env_slices.len().min(ENV_MAX);
-            let mut j = 0usize;
-            while j < envc {
-                envp[j] = env_slices[j];
-                j += 1;
-            }
-            Self {
-                argv,
-                argc,
-                envp,
-                envc,
-            }
+            Self { argv: arg_slices.to_vec(), envp: env_slices.to_vec() }
         }
 
         pub fn len(&self) -> usize {
-            self.argc
+            self.argv.len()
         }
 
         pub fn get(&self, idx: usize) -> &'a [u8] {
-            if idx < self.argc {
-                self.argv[idx]
-            } else {
-                &[]
-            }
+            self.argv.get(idx).copied().unwrap_or_default()
         }
 
         pub fn pwd(&self) -> &'a [u8] {
-            let mut i = 0usize;
-            while i < self.envc {
-                if self.envp[i].starts_with(b"PWD=") && self.envp[i].len() > 4 {
-                    return &self.envp[i][4..];
-                }
-                i += 1;
-            }
-            b"/"
+            self.envp.iter().find_map(|text| text.strip_prefix(b"PWD=")).filter(|path| !path.is_empty()).unwrap_or(b"/")
         }
-    }
-
-    pub unsafe fn cstr_slice<'a>(ptr: *const u8, max: usize) -> &'a [u8] {
-        if ptr.is_null() {
-            return &[];
-        }
-        let mut len = 0usize;
-        while len < max && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        core::slice::from_raw_parts(ptr, len)
     }
 
     pub fn exit(code: i32) -> ! {

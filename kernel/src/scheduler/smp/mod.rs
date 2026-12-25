@@ -3,6 +3,7 @@
 pub mod affinity;
 pub mod load_balance;
 pub mod migration;
+pub mod placement;
 pub mod topology;
 
 pub use affinity::{cpu_allowed, sanitize_affinity, CpuMask, CpuSet};

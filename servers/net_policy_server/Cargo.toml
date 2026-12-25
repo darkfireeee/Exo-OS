@@ -23,4 +23,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("exo"))'
 exo-syscall-abi = { path = "../syscall_abi" }
 exo-syscall = { path = "../../libs/exo-syscall" }
 exo-netpolicy = { path = "../../libs/exo-netpolicy" }
+exo-nts = { path = "../../libs/exo-nts" }
 exo-tls-client = { path = "../../libs/exo-tls-client" }

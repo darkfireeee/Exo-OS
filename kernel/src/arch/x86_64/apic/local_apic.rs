@@ -352,6 +352,11 @@ pub fn init_scheduler_timer(vector: u8) {
     init_timer(vector, SCHEDULER_TICK_US);
 }
 
+/// Starts the ticks of the scheduler on another processor than the first.
+pub fn start_scheduler_timer_ap() {
+    init_timer(super::super::idt::VEC_IRQ_TIMER, SCHEDULER_TICK_US);
+}
+
 /// Routes the current CPU's LAPIC timer to `vector` and arms it once, `us` microseconds ahead.
 pub fn init_timer(vector: u8, us: u64) {
     let uses_tsc_deadline = has_tsc_deadline_timer();

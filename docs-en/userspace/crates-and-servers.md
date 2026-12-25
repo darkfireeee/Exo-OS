@@ -30,7 +30,9 @@ Exo-OS uses **six separate lockfile-pinned Cargo workspaces** to isolate `#![no_
 | | `exo-srv-rt` | Logical Stratum 1 (DPL 3) server runtime ABI helpers |
 | | `exo-font` | Shared bitmap/font rendering (used by `fb_server`) |
 | | `exo-ui` | 2D UI toolkit (used by `exo_compositor`; `-O3` in dev profile) |
-| | `exo-verity` | Ed25519 + SHA-512 verified-boot checks |
+| | `exo-verity` | Signed files: kernel, list of programs, security version |
+| | `exo-shell` | Language of the shell: words, variables, patterns, `if`, loops |
+| | `exo-wifi` | Station side of 802.11 with WPA2: checked against `hostapd`, not used yet (no driver for a card) |
 | | `exo-partition` | Partition table parsing |
 | | `exo-fscrypt` | Filesystem encryption primitives |
 | | `exo-fs-formats` | Shared filesystem format definitions |
@@ -97,12 +99,12 @@ Every directory under `servers/` is a member of the root `Cargo.toml` workspace 
 
 ## 4. Actual Coreutils Binaries (`userspace/apps/coreutils/src/bin/`)
 
-Package `exo-coreutils` (`userspace/apps/coreutils/Cargo.toml`) compiles against Rust `std` on `target_os = "exo"`. There are **33 actual binaries** in `userspace/apps/coreutils/src/bin/`:
+Package `exo-coreutils` (`userspace/apps/coreutils/Cargo.toml`) compiles against Rust `std` on `target_os = "exo"`. There are **45 actual binaries** in `userspace/apps/coreutils/src/bin/`:
 
 | Category | Binaries |
 | :--- | :--- |
-| **Files & Directories (14)** | `basename`, `cat`, `cp`, `dd`, `dirname`, `ls`, `mkdir`, `mv`, `pwd`, `rm`, `rmdir`, `stat`, `touch`, `tree` |
-| **Text & Shell Utilities (7)** | `clear`, `echo`, `false`, `grep`, `sleep`, `true`, `wc` |
-| **System, Process & Diagnostics (12)** | `calendar`, `exo`, `ipc-stat`, `kill`, `meminfo`, `ps`, `sync`, `syscall-stat`, `top`, `uname`, `uptime`, `whoami` |
+| **Files & Directories (16)** | `basename`, `cat`, `chmod`, `cp`, `dd`, `dirname`, `find`, `ls`, `mkdir`, `mv`, `pwd`, `rm`, `rmdir`, `stat`, `touch`, `tree` |
+| **Text & Shell Utilities (16)** | `clear`, `cut`, `echo`, `env`, `false`, `grep`, `head`, `seq`, `sleep`, `sort`, `tail`, `tee`, `tr`, `true`, `uniq`, `wc` |
+| **System, Process & Diagnostics (13)** | `calendar`, `date`, `exo`, `ipc-stat`, `kill`, `meminfo`, `ps`, `sync`, `syscall-stat`, `top`, `uname`, `uptime`, `whoami` |
 
-> **Doc-vs-code correction:** Legacy `docs/archive/std_integration.md` stated **35** coreutils binaries. The actual count of `.rs` entry points in `userspace/apps/coreutils/src/bin/` is **33**.
+> **Doc-vs-code correction:** Legacy `docs/archive/std_integration.md` stated **35** coreutils binaries. The actual count of `.rs` entry points in `userspace/apps/coreutils/src/bin/` is **45**.

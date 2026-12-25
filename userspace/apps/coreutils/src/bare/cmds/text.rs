@@ -43,40 +43,36 @@ use exo_syscall_abi as syscall;
         (lines, words, bytes, 0)
     }
 
+    /// Lines, words and bytes of each file. Their names are only written if there are several.
     pub fn cmd_wc(args: &Args) -> i32 {
-        if args.len() < 2 || eq(args.get(1), b"-") {
-            let (lines, words, bytes, rc) = count_wc_fd(0);
-            if rc < 0 {
-                return print_errno(b"wc", rc as i64);
+        let several = args.len() > 2;
+        let mut rc = 0;
+        for name in (1..args.len().max(2)).map(|i| args.get(i)) {
+            let mut path = [0u8; PATH_MAX];
+            let is_input = name.is_empty() || name == b"-";
+            let fd = match path_arg(args, name, &mut path) {
+                _ if is_input => 0,
+                Some(_) => open_path(&path, syscall::O_RDONLY, 0),
+                None => -36,
+            };
+            let (lines, words, bytes, error) = if fd < 0 { (0, 0, 0, fd as i32) } else { count_wc_fd(fd as u64) };
+            if !is_input {
+                close(fd);
             }
-            write_u64(STDOUT, lines);
-            write_byte(STDOUT, b' ');
-            write_u64(STDOUT, words);
-            write_byte(STDOUT, b' ');
-            write_u64(STDOUT, bytes);
+            if error < 0 {
+                rc = print_errno(b"wc", error.into());
+                continue;
+            }
+            for (number, end) in [(lines, b" ".as_slice()), (words, b" "), (bytes, if several { b" " } else { b"" })] {
+                write_u64(STDOUT, number);
+                write_all(STDOUT, end);
+            }
+            if several {
+                write_all(STDOUT, name);
+            }
             write_byte(STDOUT, b'\n');
-            return 0;
         }
-        let mut path = [0u8; PATH_MAX];
-        if path_arg(args, args.get(1), &mut path).is_none() {
-            return print_errno(b"wc", -36);
-        }
-        let fd = open_path(&path, syscall::O_RDONLY, 0);
-        if fd < 0 {
-            return print_errno(b"wc", fd);
-        }
-        let (lines, words, bytes, rc) = count_wc_fd(fd as u64);
-        close(fd);
-        if rc < 0 {
-            return print_errno(b"wc", rc as i64);
-        }
-        write_u64(STDOUT, lines);
-        write_byte(STDOUT, b' ');
-        write_u64(STDOUT, words);
-        write_byte(STDOUT, b' ');
-        write_u64(STDOUT, bytes);
-        write_byte(STDOUT, b'\n');
-        0
+        rc
     }
 
     fn to_lower_byte(b: u8) -> u8 {
@@ -115,7 +111,7 @@ use exo_syscall_abi as syscall;
         false
     }
 
-    fn grep_fd(fd: u64, pat: &[u8], ignore_case: bool, line_num: bool, invert: bool) -> bool {
+    fn grep_fd(fd: u64, pat: &[u8], ignore_case: bool, line_num: bool, invert: bool, quiet: bool) -> bool {
         let mut buf = [0u8; IO_BUF];
         let mut line_buf = [0u8; 1024];
         let mut line_len = 0usize;
@@ -141,6 +137,9 @@ use exo_syscall_abi as syscall;
                     let has_match = line_contains_sub(&line_buf[..line_len], pat, ignore_case);
                     if has_match ^ invert {
                         matched_any = true;
+                        if quiet {
+                            return true;
+                        }
                         if line_num {
                             write_u64(STDOUT, current_line);
                             write_byte(STDOUT, b':');
@@ -161,6 +160,9 @@ use exo_syscall_abi as syscall;
             let has_match = line_contains_sub(&line_buf[..line_len], pat, ignore_case);
             if has_match ^ invert {
                 matched_any = true;
+                if quiet {
+                    return true;
+                }
                 if line_num {
                     write_u64(STDOUT, current_line);
                     write_byte(STDOUT, b':');
@@ -174,13 +176,14 @@ use exo_syscall_abi as syscall;
 
     pub fn cmd_grep(args: &Args) -> i32 {
         if args.len() < 2 {
-            write_all(STDERR, b"usage: grep [-i] [-n] [-v] PATTERN [FILE...]\n");
+            write_all(STDERR, b"usage: grep [-i] [-n] [-q] [-v] PATTERN [FILE...]\n");
             return 2;
         }
 
         let mut opt_ignore_case = false;
         let mut opt_line_num = false;
         let mut opt_invert = false;
+        let mut opt_quiet = false;
         let mut pattern: Option<&[u8]> = None;
         let mut file_start = args.len();
 
@@ -194,7 +197,11 @@ use exo_syscall_abi as syscall;
                         b'i' => opt_ignore_case = true,
                         b'n' => opt_line_num = true,
                         b'v' => opt_invert = true,
-                        _ => {}
+                        b'q' => opt_quiet = true,
+                        _ => {
+                            write_all(STDERR, b"grep: unknown option\n");
+                            return 2;
+                        }
                     }
                     j += 1;
                 }
@@ -213,7 +220,7 @@ use exo_syscall_abi as syscall;
         let mut match_found = false;
 
         if file_start >= args.len() {
-            if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert) {
+            if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert, opt_quiet) {
                 match_found = true;
             }
         } else {
@@ -221,7 +228,7 @@ use exo_syscall_abi as syscall;
             while f_idx < args.len() {
                 let file_arg = args.get(f_idx);
                 if eq(file_arg, b"-") {
-                    if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert) {
+                    if grep_fd(0, pat, opt_ignore_case, opt_line_num, opt_invert, opt_quiet) {
                         match_found = true;
                     }
                 } else {
@@ -229,7 +236,7 @@ use exo_syscall_abi as syscall;
                     if path_arg(args, file_arg, &mut path).is_some() {
                         let fd = open_path(&path, syscall::O_RDONLY, 0);
                         if fd >= 0 {
-                            if grep_fd(fd as u64, pat, opt_ignore_case, opt_line_num, opt_invert) {
+                            if grep_fd(fd as u64, pat, opt_ignore_case, opt_line_num, opt_invert, opt_quiet) {
                                 match_found = true;
                             }
                             close(fd);

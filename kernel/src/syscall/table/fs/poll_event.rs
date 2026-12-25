@@ -1,52 +1,20 @@
 //! # syscall/table/fs/poll_event.rs — I/O multiplexing, pipes, and event handlers
 
+use crate::process::signal::wait::TemporaryMask;
 use crate::syscall::numbers::*;
 use crate::syscall::table::common::*;
-use crate::syscall::validation::{read_user_typed, validate_fd, USER_ADDR_MAX};
+use crate::syscall::validation::{read_user_typed, validate_fd};
 
-struct TempSigMaskGuard {
-    tcb: *const crate::scheduler::core::task::ThreadControlBlock,
-    old_mask: u64,
-}
-
-impl TempSigMaskGuard {
-    fn enter(sigmask_ptr: u64, sigsetsize: u64) -> Result<Option<Self>, i64> {
-        if sigmask_ptr == 0 {
-            return Ok(None);
-        }
-        if sigsetsize != 8 {
-            return Err(EINVAL);
-        }
-        if sigmask_ptr >= USER_ADDR_MAX {
-            return Err(EFAULT);
-        }
-        let new_mask = read_user_typed::<u64>(sigmask_ptr).map_err(|_| EFAULT)?;
-        let safe_mask = crate::process::signal::mask::SigMask::from(new_mask).0;
-        let tcb = crate::scheduler::core::switch::current_thread_raw();
-        if tcb.is_null() {
-            return Ok(None);
-        }
-        // SAFETY: `current_thread_raw()` returns the live current thread's TCB.
-        let old_mask = unsafe {
-            (*tcb)
-                .signal_mask
-                .swap(safe_mask, core::sync::atomic::Ordering::AcqRel)
-        };
-        Ok(Some(Self { tcb, old_mask }))
+/// The mask of `ppoll`, `pselect6` and `epoll_pwait`, for the duration of the call.
+fn temporary_mask(sigmask_ptr: u64, sigsetsize: u64) -> Result<Option<TemporaryMask<'static>>, i64> {
+    if sigmask_ptr == 0 {
+        return Ok(None);
     }
-}
-
-impl Drop for TempSigMaskGuard {
-    fn drop(&mut self) {
-        if !self.tcb.is_null() {
-            // SAFETY: restoring signal mask of the same live current thread before returning to userspace.
-            unsafe {
-                (*self.tcb)
-                    .signal_mask
-                    .store(self.old_mask, core::sync::atomic::Ordering::Release);
-            }
-        }
+    if sigsetsize != 8 {
+        return Err(EINVAL);
     }
+    let mask = read_user_typed::<u64>(sigmask_ptr).map_err(|_| EFAULT)?;
+    Ok(Some(TemporaryMask::enter(crate::syscall::table::timers::thread()?, mask)))
 }
 
 fn read_optional_timespec_ns(timeout_ptr: u64) -> Result<Option<u64>, i64> {
@@ -157,7 +125,7 @@ pub fn sys_ppoll(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let _sig_guard = match TempSigMaskGuard::enter(sigmask_ptr, sigsetsize) {
+    let _sig_guard = match temporary_mask(sigmask_ptr, sigsetsize) {
         Ok(g) => g,
         Err(e) => return e,
     };
@@ -222,7 +190,7 @@ pub fn sys_pselect6(
     } else {
         (0, 0)
     };
-    let _sig_guard = match TempSigMaskGuard::enter(sigmask_ptr, sigsetsize) {
+    let _sig_guard = match temporary_mask(sigmask_ptr, sigsetsize) {
         Ok(g) => g,
         Err(e) => return e,
     };
@@ -318,7 +286,7 @@ pub fn sys_epoll_pwait(
         Ok(f) => f,
         Err(e) => return e.to_errno(),
     };
-    let _sig_guard = match TempSigMaskGuard::enter(sigmask_ptr, sigsetsize) {
+    let _sig_guard = match temporary_mask(sigmask_ptr, sigsetsize) {
         Ok(g) => g,
         Err(e) => return e,
     };
@@ -351,7 +319,7 @@ pub fn sys_epoll_pwait2(
         Ok(f) => f,
         Err(e) => return e.to_errno(),
     };
-    let _sig_guard = match TempSigMaskGuard::enter(sigmask_ptr, sigsetsize) {
+    let _sig_guard = match temporary_mask(sigmask_ptr, sigsetsize) {
         Ok(g) => g,
         Err(e) => return e,
     };

@@ -25,9 +25,9 @@ use pci_types::PciAddress;
 #[inline]
 fn parse_dma_direction(raw: u64) -> Option<DmaDirection> {
     match raw {
-        0 => Some(DmaDirection::ToDevice),
-        1 => Some(DmaDirection::FromDevice),
-        2 => Some(DmaDirection::Bidirection),
+        DMA_TO_DEVICE => Some(DmaDirection::ToDevice),
+        DMA_FROM_DEVICE => Some(DmaDirection::FromDevice),
+        DMA_BOTH_WAYS => Some(DmaDirection::Bidirection),
         3 => Some(DmaDirection::None),
         _ => None,
     }
@@ -131,14 +131,20 @@ fn parse_irq_ack_result(raw: u64) -> Option<IrqAckResult> {
     }
 }
 
-#[inline]
-fn parse_ipc_endpoint_packed(lo: u64, hi: u64) -> IpcEndpoint {
-    IpcEndpoint {
-        pid: lo as u32,
-        chan_idx: (lo >> 32) as u32,
-        generation: hi as u32,
-        _pad: (hi >> 32) as u32,
+/// Where the interrupts of a driver go: a registered endpoint that it owns, such as 21, or one
+/// of its private channels, given in the high half.
+fn irq_endpoint(asked: u64, caller_pid: u32) -> Result<IpcEndpoint, i64> {
+    let (low, high) = (asked as u32, (asked >> 32) as u32);
+    let well_known = high == 0 && low != 0;
+    if well_known && super::ipc::endpoint_owner_pid(asked) != Some(caller_pid) {
+        return Err(EACCES);
     }
+    Ok(IpcEndpoint {
+        pid: caller_pid,
+        chan_idx: if well_known { low } else { high },
+        generation: 0,
+        flags: if well_known { IpcEndpoint::WELL_KNOWN } else { 0 },
+    })
 }
 
 #[inline]
@@ -164,7 +170,7 @@ fn normalize_driver_irq(
 }
 
 use crate::drivers::device_claims::{
-    caller_is_ps2_driver, ps2_ioport_allowed, ps2_keyboard_vector,
+    caller_is_ps2_driver, drives_a_device, may_listen, ps2_ioport_allowed, ps2_keyboard_vector,
 };
 
 /// Simplified ABI 32-bit BDF encode/decode:
@@ -252,8 +258,8 @@ fn msi_error_to_errno(err: MsiError) -> i64 {
 /// `endpoint_lo = pid | (chan_idx << 32)`, `endpoint_hi = generation | (_pad << 32)`.
 pub fn sys_irq_register(
     irq: u64,
-    endpoint_lo: u64,
-    endpoint_hi: u64,
+    endpoint: u64,
+    _reserved: u64,
     source_kind: u64,
     bdf_raw: u64,
     has_bdf: u64,
@@ -274,13 +280,20 @@ pub fn sys_irq_register(
         Err(errno) => return errno,
     };
 
-    let mut endpoint = parse_ipc_endpoint_packed(endpoint_lo, endpoint_hi);
-    endpoint.pid = caller_pid;
+    if !may_listen(caller_pid, vector.as_u8()) {
+        return EPERM;
+    }
+
+    let endpoint = match irq_endpoint(endpoint, caller_pid) {
+        Ok(endpoint) => endpoint,
+        Err(errno) => return errno,
+    };
 
     let bdf = if has_bdf != 0 { Some(bdf_raw) } else { None };
 
     match crate::arch::x86_64::irq::sys_irq_register(vector, endpoint, source_kind, bdf) {
         Ok(reg_id) => {
+            crate::drivers::set_interrupt_line_for_pid(caller_pid, true);
             if vector.as_u8() == ps2_keyboard_vector() && caller_is_ps2_driver(caller_pid) {
                 crate::arch::x86_64::terminal::handoff_keyboard_to_ring1();
                 // Promote PS/2 hardware IRQ driver to interactive RT RoundRobin so
@@ -303,11 +316,11 @@ pub fn sys_irq_register(
 }
 
 /// Canonical GI-03 ABI:
-/// `sys_irq_ack(irq, reg_id, handler_gen, wave_gen, result)`.
+/// `sys_irq_ack(irq, reg_id, reserved, wave_gen, result)`.
 pub fn sys_irq_ack(
     irq: u64,
     reg_id: u64,
-    handler_gen: u64,
+    _reserved: u64,
     wave_gen: u64,
     result_raw: u64,
     _a6: u64,
@@ -335,7 +348,6 @@ pub fn sys_irq_ack(
     match crate::arch::x86_64::irq::ack_irq(
         vector,
         reg_id,
-        handler_gen,
         IrqOwnerPid(caller_pid),
         wave_gen,
         result,
@@ -448,6 +460,9 @@ pub fn sys_dma_alloc(
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     if caller_pid == 0 {
         return EACCES;
+    }
+    if !drives_a_device(caller_pid) {
+        return EPERM;
     }
 
     let requested_domain = IommuDomainId(domain_hint as u32);
@@ -776,11 +791,15 @@ pub fn sys_pci_claim(
     ) {
         Ok(()) => {
             let bind_res = if let Some(pci_addr) = bdf {
+                let device = crate::memory::dma::iommu::PciBdf::new(pci_addr.bus(), pci_addr.device(), pci_addr.function());
                 if crate::drivers::is_pci_network_bdf(
                     pci_addr.bus(),
                     pci_addr.device(),
                     pci_addr.function(),
                 ) {
+                    if crate::drivers::device_claims::is_first_claim(owner_pid) {
+                        crate::drivers::iommu::confine::silence(device);
+                    }
                     crate::security::exoseal::ensure_nic_translated_domain_for_bdf(
                         pci_addr.bus(),
                         pci_addr.device(),
@@ -791,7 +810,9 @@ pub fn sys_pci_claim(
                         crate::drivers::iommu::bind_pid_to_nic_domain(owner_pid, nic_dom, true)
                     })
                 } else {
-                    crate::drivers::iommu::ensure_domain_for_pid(owner_pid)
+                    crate::drivers::iommu::ensure_domain_for_pid(owner_pid).and_then(|domain| {
+                        crate::drivers::iommu::confine::confine(device, domain).map(|()| domain).map_err(|_| ())
+                    })
                 }
             } else {
                 crate::drivers::iommu::ensure_domain_for_pid(owner_pid)
@@ -822,6 +843,9 @@ pub fn sys_dma_map(vaddr: u64, size: u64, direction: u64, _a4: u64, _a5: u64, _a
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     if caller_pid == 0 {
         return EACCES;
+    }
+    if !drives_a_device(caller_pid) {
+        return EPERM;
     }
 
     match crate::drivers::sys_dma_map(caller_pid, vaddr as usize, size as usize, direction) {

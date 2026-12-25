@@ -79,6 +79,16 @@ fn handle_present_permission_fault<A: FaultAllocator>(
         };
     }
 
+    let in_order = match ctx.cause {
+        FaultCause::Read => true,
+        FaultCause::Write => pte.is_writable(),
+        FaultCause::Execute => !pte.is_no_execute(),
+    };
+    if pte.is_present() && pte.is_user() && in_order {
+        // Another thread was faster. The processor forgets a translation that has just faulted.
+        return FaultResult::Handled;
+    }
+
     if !pte.is_present() {
         FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
         return FaultResult::Segfault {
@@ -170,13 +180,15 @@ pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> Fa
         }
     }
 
-    if ctx.present {
-        return handle_present_permission_fault(ctx, vma, alloc);
-    }
-
     let page_addr =
         VirtAddr::new(ctx.fault_addr.as_u64() & !(crate::memory::core::PAGE_SIZE as u64 - 1));
     let raw_pte = alloc.read_pte_raw(page_addr);
+
+    // Never put a new page over one that is there: its content would be lost. The kernel comes
+    // here for its own writes, and after a `fork` the page is there, but shared.
+    if ctx.present || PageTableEntry::from_raw(raw_pte).is_present() {
+        return handle_present_permission_fault(ctx, vma, alloc);
+    }
 
     if crate::memory::integrity::guard_pages::is_guard_pte(raw_pte)
         || crate::memory::virt::page_table::PageTableEntry::from_raw(raw_pte).is_prot_none()
@@ -259,6 +271,7 @@ mod tests {
     struct MockFaultAllocator {
         pte_raw: AtomicU64,
         alloc_calls: AtomicUsize,
+        out_of_memory: bool,
     }
 
     impl MockFaultAllocator {
@@ -266,6 +279,7 @@ mod tests {
             Self {
                 pte_raw: AtomicU64::new(pte_raw),
                 alloc_calls: AtomicUsize::new(0),
+                out_of_memory: false,
             }
         }
     }
@@ -278,6 +292,9 @@ mod tests {
 
         fn alloc_nonzeroed(&self) -> Result<Frame, AllocError> {
             self.alloc_calls.fetch_add(1, Ordering::Relaxed);
+            if self.out_of_memory {
+                return Err(AllocError::OutOfMemory);
+            }
             Ok(Frame::containing(PhysAddr::new(0x10_000)))
         }
 
@@ -358,5 +375,33 @@ mod tests {
             }
             assert_eq!(alloc.alloc_calls.load(Ordering::Relaxed), 0);
         }
+    }
+
+    /// After a `fork`, a `read` into a page still shared replaced it with zeros.
+    #[test]
+    fn a_page_that_is_there_is_never_replaced_by_zeros() {
+        let vaddr = VirtAddr::new(0x4000_0000);
+        let vma = crate::memory::virt::vma::VmaDescriptor::new(
+            vaddr,
+            VirtAddr::new(0x4000_1000),
+            VmaFlags::ANONYMOUS | VmaFlags::READ | VmaFlags::WRITE,
+            PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
+            VmaBacking::Anonymous,
+        );
+        let page = |flags| PageTableEntry::from_page_flags(Frame::containing(PhysAddr::new(0x20_000)), flags).raw();
+        let user = PageFlags::PRESENT | PageFlags::USER | PageFlags::NO_EXECUTE;
+        // Already in order: brought by another thread.
+        for (flags, cause) in [(user, FaultCause::Read), (user | PageFlags::WRITABLE, FaultCause::Write)] {
+            let alloc = MockFaultAllocator::new(page(flags));
+            let ctx = FaultContext::new(vaddr, cause, false).with_vma(&vma);
+            assert!(handle_page_fault(&ctx, &alloc).is_handled());
+            assert_eq!(alloc.alloc_calls.load(Ordering::Relaxed), 0);
+        }
+        // Shared: the way that copies it, and not the one of a new page. The copy itself needs a
+        // real page table: it stops here.
+        let breaks = FAULT_STATS.cow_breaks.load(Ordering::Relaxed);
+        let alloc = MockFaultAllocator { out_of_memory: true, ..MockFaultAllocator::new(page(user | PageFlags::COW)) };
+        let _ = handle_page_fault(&FaultContext::new(vaddr, FaultCause::Write, false).with_vma(&vma), &alloc);
+        assert!(FAULT_STATS.cow_breaks.load(Ordering::Relaxed) > breaks);
     }
 }

@@ -103,8 +103,9 @@ impl TaskStateSegment {
 
 // ── Per-CPU IST Stacks ────────────────────────────────────────────────────────
 
-/// IST stacks for a CPU (statically allocated)
-#[repr(C, align(16))]
+/// IST stacks for a CPU (statically allocated). Each has its own pages: programs have the last one in their
+/// tables (KPTI), and nothing else may be there.
+#[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 struct PerCpuStacks {
     /// Double Fault stack

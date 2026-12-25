@@ -5,7 +5,8 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* The kernel starts at 1 MB (standard multiboot physical address) */
+    /* The kernel starts at 1 MB (standard multiboot physical address). It is linked where it is loaded, and
+     * moves itself: see kernel/src/arch/x86_64/boot/high_half.rs. */
     . = 1M;
 
     /* ── Multiboot2 header (must be within the first 32 KiB) ── */
@@ -31,6 +32,12 @@ SECTIONS
     _text_start = .;
     .text :
     {
+        /* What runs with the page tables of a program, on the way in and out of the kernel: the only code
+         * of the kernel that these tables have (kpti_split.rs). */
+        __entry_text_start = .;
+        *(.text.entry)
+        . = ALIGN(4K);
+        __entry_text_end = .;
         *(.text .text.*)
     }
     __text_end = .;
@@ -47,14 +54,34 @@ SECTIONS
     __rodata_end = .;
     _rodata_end = .;
 
+    /* ── Constants that hold addresses: they change once, when the kernel moves ── */
+    . = ALIGN(4K);
+    .data.rel.ro :
+    {
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.*)
+        *(.got.plt .got.plt.*)
+    }
+    .relr.dyn : ALIGN(8)
+    {
+        __relr_start = .;
+        *(.relr.dyn)
+        __relr_end = .;
+    }
+    .rela.dyn : { *(.rela.dyn) }
+    .dynamic : { *(.dynamic) }
+    .dynsym : { *(.dynsym) }
+    .gnu.hash : { *(.gnu.hash) }
+    .hash : { *(.hash) }
+    .dynstr : { *(.dynstr) }
+    __relro_end = .;
+
     /* ── Initialized data ── */
     . = ALIGN(4K);
     __data_start = .;
     _data_start = .;
     .data :
     {
-        *(.got .got.*)
-        *(.got.plt .got.plt.*)
         *(.data .data.*)
     }
     __data_end = .;
@@ -98,6 +125,18 @@ SECTIONS
     . = ALIGN(4K);
     __kernel_end = .;
 
+    /* ── Numbers for the 32-bit code, that runs where the kernel is loaded ── */
+    _boot_pml4_at = ABSOLUTE(_boot_pml4);
+    _boot_pdpt_at = ABSOLUTE(_boot_pdpt);
+    _boot_pd_at = ABSOLUTE(_boot_pd);
+    _boot_pd_high_at = ABSOLUTE(_boot_pd_high);
+    _boot_gdt_at = ABSOLUTE(_boot_gdt);
+    _boot_gdtr_at = ABSOLUTE(_boot_gdtr);
+    _mb2_saved_magic_at = ABSOLUTE(_mb2_saved_magic);
+    _mb2_saved_info_at = ABSOLUTE(_mb2_saved_info);
+    _exo_boot_stack_top_at = ABSOLUTE(_exo_boot_stack_top);
+    _start64_at = ABSOLUTE(_start64);
+
     /* ── Discarded sections ── */
     /DISCARD/ :
     {
@@ -107,4 +146,6 @@ SECTIONS
     }
 }
 
+ASSERT(__kernel_end <= 0x08000000, "ERROR: the kernel exceeds KERNEL_IMAGE_MAX_SIZE (128 MiB)");
+ASSERT(SIZEOF(.rela.dyn) == 0, "ERROR: a pointer that .relr.dyn cannot name: it is not aligned, or refers to nothing in the kernel");
 ASSERT(__data_end <= 0x01000000, "ERROR: .text + .rodata + .data exceed SSR_PHYS_BASE (0x01000000)");

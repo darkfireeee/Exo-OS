@@ -18,7 +18,7 @@ use crate::memory::dma::core::types::{
 use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 use crate::memory::virt::page_table::{FrameAllocatorForWalk, PageTableWalker, WalkResult};
 use crate::memory::virt::{
-    handle_page_fault, shootdown_sync, FaultAllocator, FaultCause, FaultContext, FaultResult,
+    handle_page_fault, shootdown_user, FaultAllocator, FaultCause, FaultContext, FaultResult,
     TlbFlushType, UserAddressSpace, VmaBacking, VmaDescriptor, VmaFlags,
 };
 use crate::memory::{
@@ -515,16 +515,15 @@ fn unmap_dma_alloc_record(record: &DmaAllocRecord) {
     }
     rollback_mmio_pages(user_as, map_base, map_size / PAGE_SIZE);
 
-    let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
-    // SAFETY: shootdown_sync issues a TLB shootdown IPI to active cores
+    // SAFETY: shootdown_user issues a TLB shootdown IPI to active cores
     // to invalidate TLB entries of the freed DMA pages.
     unsafe {
-        shootdown_sync(
+        shootdown_user(
+            user_as.pml4_phys(),
             TlbFlushType::Range {
                 start: map_base,
                 end: VirtAddr::new(record.virt + map_size as u64),
             },
-            cpu_count,
         );
     }
 }
@@ -547,16 +546,15 @@ fn unmap_mmio_record(record: MmioRecord) {
         let _ = unsafe { user_as.unmap_page(virt) };
     }
 
-    let cpu_count = crate::arch::x86_64::acpi::madt::madt_cpu_count();
-    // SAFETY: shootdown_sync issues a TLB shootdown IPI to `cpu_count` active
+    // SAFETY: shootdown_user issues a TLB shootdown IPI to `cpu_count` active
     // cores for the unmapped MMIO range; Ring 0, valid virtual range.
     unsafe {
-        shootdown_sync(
+        shootdown_user(
+            user_as.pml4_phys(),
             TlbFlushType::Range {
                 start: VirtAddr::new(record.map_base),
                 end: VirtAddr::new(record.map_base + record.map_size as u64),
             },
-            cpu_count,
         );
     }
 }
@@ -711,15 +709,10 @@ pub fn revoke_all_map_for_pid(pid: u32) -> usize {
 }
 
 fn alloc_flags_from_dma_flags(flags: DmaMapFlags) -> AllocFlags {
-    let mut alloc_flags = AllocFlags::ZEROED;
-
-    if flags.contains(DmaMapFlags::DMA16) {
-        alloc_flags = alloc_flags | AllocFlags::DMA;
-    } else if flags.contains(DmaMapFlags::DMA32) {
-        alloc_flags = alloc_flags | AllocFlags::DMA32;
-    }
-
-    alloc_flags
+    // Always below 4 GiB, whether the driver thinks of it or not: many devices cannot write above, and would
+    // silently write somewhere else.
+    let reach = if flags.contains(DmaMapFlags::DMA16) { AllocFlags::DMA } else { AllocFlags::DMA32 };
+    AllocFlags::ZEROED | reach
 }
 
 fn order_for_size(size: usize) -> usize {
@@ -770,31 +763,21 @@ pub fn sys_dma_alloc_for_pid(
         }
     };
 
-    // FIX-19: Only set BYPASS_IOMMU for identity/passthrough domains. When an active
-    // Translated IOMMU domain is attached, preserve full IOVA translation so the
-    // hardware IOMMU enforces page-level DMA isolation instead of bypassing it.
-    //
-    // A Translated domain only translates if a hardware IOMMU walks its SLPT. The NIC
-    // domain always gets a software SLPT (exoseal::ensure_nic_translated_domain_for_bdf),
-    // so without VT-d the device received window IOVAs (0x1_0000_0000..) that are not
-    // physical addresses and its DMA never reached the buffers. Without VT-d hardware the
-    // mapping is therefore passthrough (IOVA == phys); sys_dma_alloc refuses it for
-    // network callers under `strict_net_dma`.
+    // A Translated domain gives addresses of its own, which only mean something if a hardware IOMMU
+    // walks its SLPT. The NIC domain always gets a software SLPT
+    // (exoseal::ensure_nic_translated_domain_for_bdf): without VT-d the mapping is therefore passthrough
+    // (IOVA == phys); sys_dma_alloc refuses it for network callers under `strict_net_dma`.
+    // Everybody else has a Confined domain, with physical addresses in every case.
     let vtd = &crate::memory::dma::iommu::intel_vtd::INTEL_VTD;
     let hw_iommu = vtd.is_initialized() && vtd.unit_count() > 0;
-    let domain_is_translated = hw_iommu
-        && crate::memory::dma::iommu::IOMMU_DOMAINS
-            .with_domain(domain, |d| {
-                d.is_active()
-                    && d.domain_type == crate::memory::dma::iommu::DomainType::Translated
-                    && d.page_table_phys().is_some()
-            })
-            .unwrap_or(false);
-    let map_flags = if domain_is_translated {
-        flags
-    } else {
-        flags | DmaMapFlags::BYPASS_IOMMU
-    };
+    let is_ready = crate::memory::dma::iommu::IOMMU_DOMAINS
+        .with_domain(domain, |d| {
+            use crate::memory::dma::iommu::DomainType;
+            d.domain_type == DomainType::Confined
+                || hw_iommu && d.is_active() && d.domain_type == DomainType::Translated && d.page_table_phys().is_some()
+        })
+        .unwrap_or(false);
+    let map_flags = if is_ready { flags } else { flags | DmaMapFlags::BYPASS_IOMMU };
     match IOVA_ALLOCATOR.map(phys, size, direction, map_flags, domain) {
         Ok(iova) => {
             let record = DmaAllocRecord {
@@ -1003,5 +986,19 @@ pub fn revoke_all_mmio(_pid: u32) {
 
     for record in drained {
         unmap_mmio_record(record);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::core::ZoneType;
+
+    #[test]
+    fn the_memory_of_a_driver_is_always_below_4_gib() {
+        for flags in [DmaMapFlags::NONE, DmaMapFlags::DMA32, DmaMapFlags::CONTIGUOUS, DmaMapFlags(!DmaMapFlags::DMA16.0)] {
+            assert_eq!(alloc_flags_from_dma_flags(flags).required_zone(), ZoneType::Dma32);
+        }
+        assert_eq!(alloc_flags_from_dma_flags(DmaMapFlags::DMA16).required_zone(), ZoneType::Dma);
     }
 }

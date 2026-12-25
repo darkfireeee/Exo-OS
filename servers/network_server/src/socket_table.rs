@@ -1,4 +1,5 @@
 use exo_syscall_abi as syscall;
+use exo_syscall_abi::Ip;
 
 pub const MAX_SOCKETS: usize = 64;
 const HANDLE_TAG: u32 = 0x4000_0000;
@@ -6,6 +7,8 @@ const HANDLE_TAG_MASK: u32 = 0xf000_0000;
 const HANDLE_GENERATION_MASK: u32 = 0x0fff;
 const HANDLE_INDEX_MASK: u32 = 0xffff;
 const AF_INET: u32 = 2;
+const AF_INET6: u32 = 10;
+const IPPROTO_ICMPV6: u32 = 58;
 const SOCK_STREAM: u32 = 1;
 const SOCK_DGRAM: u32 = 2;
 const SOCK_RAW: u32 = 3;
@@ -22,9 +25,9 @@ pub const fn service_allows_raw_socket(sender_pid: u32, service_class: u8, proto
         || service_class == syscall::SVC_INIT_SERVER
         || service_class == syscall::SVC_NETWORK_SERVER
     {
-        return protocol == 0 || protocol == 1;
+        return matches!(protocol, 0 | 1 | IPPROTO_ICMPV6);
     }
-    if protocol == 1
+    if matches!(protocol, 1 | IPPROTO_ICMPV6)
         && (service_class == syscall::SVC_EXO_COMPOSITOR || service_class == syscall::SVC_EXOSH)
     {
         return true;
@@ -47,13 +50,15 @@ impl SocketKind {
         sender_pid: u32,
         service_class: u8,
     ) -> Result<Self, i64> {
-        if domain != AF_INET {
-            return Err(syscall::EAFNOSUPPORT);
-        }
+        let icmp = match domain {
+            AF_INET => 1,
+            AF_INET6 => IPPROTO_ICMPV6,
+            _ => return Err(syscall::EAFNOSUPPORT),
+        };
         match ty & SOCK_TYPE_MASK {
             SOCK_STREAM => Ok(Self::Tcp),
             SOCK_DGRAM => Ok(Self::Udp),
-            SOCK_RAW if protocol == 0 || protocol == 1 => {
+            SOCK_RAW if protocol == 0 || protocol == icmp => {
                 if service_allows_raw_socket(sender_pid, service_class, protocol) {
                     Ok(Self::Raw)
                 } else {
@@ -79,6 +84,11 @@ impl SocketKind {
         Self::from_domain_type_for_service(domain, ty, protocol, sender_pid, class)
     }
 
+    /// For the domains that this function has accepted.
+    pub const fn is_v6(domain: u32) -> bool {
+        domain == AF_INET6
+    }
+
     pub fn from_domain_type(domain: u32, ty: u32, protocol: u32) -> Result<Self, i64> {
         Self::from_domain_type_privileged(domain, ty, protocol, 1)
     }
@@ -101,9 +111,12 @@ pub struct SocketSnapshot {
     pub owner_pid: u32,
     pub kind: SocketKind,
     pub state: SocketState,
-    pub local_addr: u32,
+    /// An IPv6 socket, that also speaks IPv4 unless `only_v6`.
+    pub is_v6: bool,
+    pub only_v6: bool,
+    pub local_addr: Ip,
     pub local_port: u16,
-    pub remote_addr: u32,
+    pub remote_addr: Ip,
     pub remote_port: u16,
     pub pending_rx: u32,
     pub tx_bytes: u64,
@@ -129,9 +142,11 @@ impl SocketSnapshot {
             owner_pid: 0,
             kind: SocketKind::Udp,
             state: SocketState::Closed,
-            local_addr: 0,
+            is_v6: false,
+            only_v6: false,
+            local_addr: Ip::ANY,
             local_port: 0,
-            remote_addr: 0,
+            remote_addr: Ip::ANY,
             remote_port: 0,
             pending_rx: 0,
             tx_bytes: 0,
@@ -152,6 +167,19 @@ impl SocketSnapshot {
     }
 }
 
+/// Whether a socket of this kind has anything to do with an address.
+const fn speaks(is_v6: bool, only_v6: bool, ip: Ip) -> bool {
+    if ip.is_v4() { !is_v6 || !only_v6 } else { is_v6 }
+}
+
+impl SocketSnapshot {
+    /// Whether what comes from there is for this socket. Once connected, it only hears its peer.
+    pub fn hears(&self, from: Ip, port: u16) -> bool {
+        let is_peer = self.remote_addr == from && (self.remote_port == port || self.kind == SocketKind::Raw);
+        speaks(self.is_v6, self.only_v6, from) && (self.state != SocketState::Connected || is_peer)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SocketRecord {
     active: bool,
@@ -159,9 +187,11 @@ struct SocketRecord {
     owner_pid: u32,
     kind: SocketKind,
     state: SocketState,
-    local_addr: u32,
+    is_v6: bool,
+    only_v6: bool,
+    local_addr: Ip,
     local_port: u16,
-    remote_addr: u32,
+    remote_addr: Ip,
     remote_port: u16,
     pending_rx: u32,
     tx_bytes: u64,
@@ -189,9 +219,11 @@ impl SocketRecord {
             owner_pid: 0,
             kind: SocketKind::Udp,
             state: SocketState::Closed,
-            local_addr: 0,
+            is_v6: false,
+            only_v6: false,
+            local_addr: Ip::ANY,
             local_port: 0,
-            remote_addr: 0,
+            remote_addr: Ip::ANY,
             remote_port: 0,
             pending_rx: 0,
             tx_bytes: 0,
@@ -213,57 +245,79 @@ impl SocketRecord {
     }
 }
 
+impl SocketRecord {
+    /// Whether what goes to one place could be for the other.
+    fn overlaps(&self, other: &Self) -> bool {
+        let same = self.local_addr.is_any() || other.local_addr.is_any() || self.local_addr == other.local_addr;
+        let of_kind = |record: &Self, example: Ip| {
+            let own = record.local_addr;
+            speaks(record.is_v6, record.only_v6, example) && (own.is_any() || own.is_v4() == example.is_v4())
+        };
+        same && [Ip::LOOPBACK_V4, Ip::LOOPBACK_V6].into_iter().any(|example| of_kind(self, example) && of_kind(other, example))
+    }
+}
+
 pub struct SocketTable {
     sockets: [SocketRecord; MAX_SOCKETS],
-    next_ephemeral: u16,
+    /// Makes the ports of outgoing connections hard to guess.
+    port_secret: u64,
+    ports_given: u64,
 }
 
 impl SocketTable {
     pub const fn new() -> Self {
         Self {
             sockets: [SocketRecord::empty(); MAX_SOCKETS],
-            next_ephemeral: 49152,
+            port_secret: 0,
+            ports_given: 0,
         }
     }
 
-    pub fn open(&mut self, owner_pid: u32, kind: SocketKind) -> Result<SocketSnapshot, i64> {
+    /// Must be called with a random number before the first connection: whoever guesses the port
+    /// and the sequence numbers of a connection can write into it from anywhere.
+    ///
+    /// The numbers of the sockets start anywhere too: those that programs still hold from the server
+    /// that ran before are not good here.
+    pub fn set_port_secret(&mut self, secret: u64) {
+        self.port_secret = secret;
+        for (index, socket) in self.sockets.iter_mut().enumerate() {
+            socket.generation = next_generation(mix(secret ^ mix(!(index as u64))) as u16);
+        }
+    }
+
+    pub fn open(&mut self, owner_pid: u32, kind: SocketKind, is_v6: bool) -> Result<SocketSnapshot, i64> {
         let Some(idx) = self.sockets.iter().position(|entry| !entry.active) else {
             return Err(syscall::EMFILE);
         };
-        let generation = self.sockets[idx].generation.wrapping_add(1).max(1);
+        let generation = next_generation(self.sockets[idx].generation);
         self.sockets[idx] = SocketRecord {
             active: true,
             generation,
             owner_pid,
             kind,
+            is_v6,
             state: SocketState::Open,
             ..SocketRecord::empty()
         };
         Ok(self.snapshot(idx))
     }
 
-    pub fn open_accepted(
-        &mut self,
-        owner_pid: u32,
-        local_addr: u32,
-        local_port: u16,
-        remote_addr: u32,
-        remote_port: u16,
-    ) -> Result<SocketSnapshot, i64> {
+    /// The socket of a connection that `listener` has received. Its addresses come with it.
+    pub fn open_accepted(&mut self, listener: &SocketSnapshot) -> Result<SocketSnapshot, i64> {
         let Some(idx) = self.sockets.iter().position(|entry| !entry.active) else {
             return Err(syscall::EMFILE);
         };
-        let generation = self.sockets[idx].generation.wrapping_add(1).max(1);
+        let generation = next_generation(self.sockets[idx].generation);
         self.sockets[idx] = SocketRecord {
             active: true,
             generation,
-            owner_pid,
+            owner_pid: listener.owner_pid,
             kind: SocketKind::Tcp,
             state: SocketState::Connected,
-            local_addr,
-            local_port,
-            remote_addr,
-            remote_port,
+            is_v6: listener.is_v6,
+            only_v6: listener.only_v6,
+            local_addr: listener.local_addr,
+            local_port: listener.local_port,
             ..SocketRecord::empty()
         };
         Ok(self.snapshot(idx))
@@ -273,9 +327,9 @@ impl SocketTable {
         &mut self,
         owner_pid: u32,
         handle: u32,
-        local_addr: u32,
+        local_addr: Ip,
         local_port: u16,
-        remote_addr: u32,
+        remote_addr: Ip,
         remote_port: u16,
     ) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
@@ -290,22 +344,17 @@ impl SocketTable {
         &mut self,
         owner_pid: u32,
         handle: u32,
-        local_addr: u32,
+        local_addr: Ip,
         local_port: u16,
     ) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
+        self.check_kind(idx, local_addr)?;
         let port = if local_port == 0 {
-            self.alloc_ephemeral_unused(self.sockets[idx].kind)
+            self.alloc_ephemeral_unused(self.sockets[idx].kind, |_| false)
         } else {
             local_port
         };
-        if self.port_in_use(
-            idx,
-            local_addr,
-            port,
-            self.sockets[idx].kind,
-            self.sockets[idx].reuseaddr,
-        ) {
+        if self.port_in_use(idx, &SocketRecord { local_addr, local_port: port, ..self.sockets[idx] }) {
             return Err(syscall::EADDRINUSE);
         }
         let socket = &mut self.sockets[idx];
@@ -337,23 +386,27 @@ impl SocketTable {
         &mut self,
         owner_pid: u32,
         handle: u32,
-        remote_addr: u32,
+        remote_addr: Ip,
         remote_port: u16,
     ) -> Result<SocketSnapshot, i64> {
-        self.connect_at_tick(owner_pid, handle, remote_addr, remote_port, 0)
+        self.connect_at_tick(owner_pid, handle, remote_addr, remote_port, 0, |_| false)
     }
 
+    /// `port_is_closing` tells the ports of connections that are closed here and not on the network yet:
+    /// a new one from there to the same server would be taken for them.
     pub fn connect_at_tick(
         &mut self,
         owner_pid: u32,
         handle: u32,
-        remote_addr: u32,
+        remote_addr: Ip,
         remote_port: u16,
         now_tick: u64,
+        port_is_closing: impl Fn(u16) -> bool,
     ) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
         let raw = self.sockets[idx].kind == SocketKind::Raw;
-        if remote_addr == 0 || (remote_port == 0 && !raw) {
+        self.check_kind(idx, remote_addr)?;
+        if remote_addr.is_any() || (remote_port == 0 && !raw) {
             return Err(syscall::EINVAL);
         }
         if self.sockets[idx].kind == SocketKind::Tcp
@@ -367,12 +420,8 @@ impl SocketTable {
             return Err(syscall::EINVAL);
         }
         if self.sockets[idx].local_port == 0 {
-            self.sockets[idx].local_addr = if (remote_addr & 0xff00_0000) == 0x7f00_0000 {
-                0x7f00_0001
-            } else {
-                0
-            };
-            self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind);
+            self.sockets[idx].local_addr = local_for(remote_addr);
+            self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind, port_is_closing);
         }
         let already_connecting = self.sockets[idx].state == SocketState::Connecting;
         self.sockets[idx].remote_addr = remote_addr;
@@ -454,7 +503,7 @@ impl SocketTable {
         owner_pid: u32,
         handle: u32,
         len: u32,
-        addr: u32,
+        addr: Ip,
         port: u16,
     ) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
@@ -471,18 +520,15 @@ impl SocketTable {
                 syscall::EPIPE
             });
         }
-        if addr != 0 && (port != 0 || self.sockets[idx].kind == SocketKind::Raw) {
+        if !addr.is_any() && (port != 0 || self.sockets[idx].kind == SocketKind::Raw) {
+            self.check_kind(idx, addr)?;
             if self.sockets[idx].kind == SocketKind::Tcp {
                 const EISCONN: i64 = -106;
                 return Err(EISCONN);
             }
             if self.sockets[idx].local_port == 0 {
-                self.sockets[idx].local_addr = if (addr & 0xff00_0000) == 0x7f00_0000 {
-                    0x7f00_0001
-                } else {
-                    0
-                };
-                self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind);
+                self.sockets[idx].local_addr = local_for(addr);
+                self.sockets[idx].local_port = self.alloc_ephemeral_unused(self.sockets[idx].kind, |_| false);
             }
             let mut snap = self.snapshot(idx);
             snap.remote_addr = addr;
@@ -558,6 +604,11 @@ impl SocketTable {
         const IP_TTL: i32 = 2;
         const IP_MULTICAST_TTL: i32 = 33;
         const IP_MULTICAST_LOOP: i32 = 34;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_UNICAST_HOPS: i32 = 16;
+        const IPV6_MULTICAST_HOPS: i32 = 18;
+        const IPV6_MULTICAST_LOOP: i32 = 19;
+        const IPV6_V6ONLY: i32 = 26;
         const ENOPROTOOPT: i64 = -92;
 
         let idx = self.lookup_owned(owner_pid, handle)?;
@@ -613,6 +664,29 @@ impl SocketTable {
             (IPPROTO_IP, IP_MULTICAST_LOOP) => {
                 self.sockets[idx].multicast_loop = read_i32()? != 0;
             }
+            (IPPROTO_IPV6, _) if !self.sockets[idx].is_v6 => return Err(ENOPROTOOPT),
+            (IPPROTO_IPV6, IPV6_V6ONLY) => {
+                // Too late once it has a place.
+                if self.sockets[idx].local_port != 0 {
+                    return Err(syscall::EINVAL);
+                }
+                self.sockets[idx].only_v6 = read_i32()? != 0;
+            }
+            (IPPROTO_IPV6, IPV6_UNICAST_HOPS | IPV6_MULTICAST_HOPS) => {
+                // -1: the usual number.
+                let hops = match (read_i32()?, optname) {
+                    (-1, IPV6_UNICAST_HOPS) => 64,
+                    (-1, _) => 1,
+                    (hops, _) => u8::try_from(hops).map_err(|_| syscall::EINVAL)?,
+                };
+                match optname {
+                    IPV6_UNICAST_HOPS => self.sockets[idx].ttl = hops,
+                    _ => self.sockets[idx].multicast_ttl = hops,
+                }
+            }
+            (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => {
+                self.sockets[idx].multicast_loop = read_i32()? != 0;
+            }
             _ => return Err(ENOPROTOOPT),
         }
         Ok(self.snapshot(idx))
@@ -639,6 +713,11 @@ impl SocketTable {
         const IP_TTL: i32 = 2;
         const IP_MULTICAST_TTL: i32 = 33;
         const IP_MULTICAST_LOOP: i32 = 34;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_UNICAST_HOPS: i32 = 16;
+        const IPV6_MULTICAST_HOPS: i32 = 18;
+        const IPV6_MULTICAST_LOOP: i32 = 19;
+        const IPV6_V6ONLY: i32 = 26;
         const ENOPROTOOPT: i64 = -92;
 
         let idx = self.lookup_owned(owner_pid, handle)?;
@@ -702,6 +781,19 @@ impl SocketTable {
                 out[0..4].copy_from_slice(&v.to_ne_bytes());
                 4
             }
+            (IPPROTO_IPV6, _) => {
+                let socket = &self.sockets[idx];
+                let v = match optname {
+                    _ if !socket.is_v6 => return Err(ENOPROTOOPT),
+                    IPV6_V6ONLY => socket.only_v6.into(),
+                    IPV6_UNICAST_HOPS => socket.ttl.into(),
+                    IPV6_MULTICAST_HOPS => socket.multicast_ttl.into(),
+                    IPV6_MULTICAST_LOOP => socket.multicast_loop.into(),
+                    _ => return Err(ENOPROTOOPT),
+                };
+                out[0..4].copy_from_slice(&i32::to_ne_bytes(v));
+                4
+            }
             _ => return Err(ENOPROTOOPT),
         };
         Ok((self.snapshot(idx), out, len))
@@ -738,6 +830,8 @@ impl SocketTable {
             owner_pid: s.owner_pid,
             kind: s.kind,
             state: s.state,
+            is_v6: s.is_v6,
+            only_v6: s.only_v6,
             local_addr: s.local_addr,
             local_port: s.local_port,
             remote_addr: s.remote_addr,
@@ -795,26 +889,29 @@ impl SocketTable {
         Ok(idx)
     }
 
-    fn port_in_use(
-        &self,
-        skip_idx: usize,
-        local_addr: u32,
-        port: u16,
-        kind: SocketKind,
-        reuseaddr: bool,
-    ) -> bool {
+    /// An IPv4 socket does not know the addresses of IPv6. The other way, it depends.
+    fn check_kind(&self, idx: usize, ip: Ip) -> Result<(), i64> {
+        let socket = &self.sockets[idx];
+        match speaks(socket.is_v6, socket.only_v6, ip) || (socket.is_v6 && ip == Ip::ANY) {
+            true => Ok(()),
+            false if socket.is_v6 => Err(syscall::ENETUNREACH),
+            false => Err(syscall::EAFNOSUPPORT),
+        }
+    }
+
+    /// Whether another socket than `skip_idx` keeps `wanted` from its place.
+    fn port_in_use(&self, skip_idx: usize, wanted: &SocketRecord) -> bool {
         self.sockets.iter().enumerate().any(|(idx, entry)| {
-            if idx == skip_idx || !entry.active || entry.kind != kind || entry.local_port != port {
+            if idx == skip_idx || !entry.active || entry.kind != wanted.kind || entry.local_port != wanted.local_port {
                 return false;
             }
             if matches!(entry.state, SocketState::Closed) {
                 return false;
             }
-            // Different specific local IPs do not conflict.
-            if local_addr != 0 && entry.local_addr != 0 && local_addr != entry.local_addr {
+            if !wanted.overlaps(entry) {
                 return false;
             }
-            if reuseaddr
+            if wanted.reuseaddr
                 && (entry.state == SocketState::Shutdown
                     || (entry.reuseaddr && entry.state != SocketState::Listening))
             {
@@ -824,22 +921,39 @@ impl SocketTable {
         })
     }
 
-    fn alloc_ephemeral_unused(&mut self, kind: SocketKind) -> u16 {
-        let mut attempts = 0usize;
-        while attempts < 16384 {
-            let port = self.next_ephemeral;
-            self.next_ephemeral = if self.next_ephemeral == 65535 {
-                49152
-            } else {
-                self.next_ephemeral + 1
-            };
-            if !self.port_in_use(usize::MAX, 0, port, kind, false) {
-                return port;
-            }
-            attempts += 1;
-        }
-        self.next_ephemeral
+    fn alloc_ephemeral_unused(&mut self, kind: SocketKind, taken: impl Fn(u16) -> bool) -> u16 {
+        const FIRST: u16 = 49152;
+        const COUNT: u64 = 16384;
+        self.ports_given = self.ports_given.wrapping_add(1);
+        let start = mix(self.port_secret ^ mix(self.ports_given));
+        let port = |i: u64| FIRST + (start.wrapping_add(i) % COUNT) as u16;
+        // There are far fewer sockets than ports: one of them is free.
+        let any = SocketRecord { kind, is_v6: true, ..SocketRecord::empty() };
+        let free = |port: &u16| !taken(*port) && !self.port_in_use(usize::MAX, &SocketRecord { local_port: *port, ..any });
+        (0..COUNT).map(port).find(free).unwrap_or(FIRST)
     }
+}
+
+/// The local address of a socket that goes there without having chosen one.
+const fn local_for(remote: Ip) -> Ip {
+    match (remote.is_loopback(), remote.is_v4()) {
+        (true, true) => Ip::LOOPBACK_V4,
+        (true, false) => Ip::LOOPBACK_V6,
+        _ => Ip::ANY,
+    }
+}
+
+/// Mixes all the bits of a number (finaliser of SplitMix64).
+const fn mix(value: u64) -> u64 {
+    let value = (value.wrapping_add(0x9E37_79B9_7F4A_7C15) ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+/// A handle has room for these bits only: a larger number would never be found again.
+const fn next_generation(generation: u16) -> u16 {
+    let next = generation.wrapping_add(1) & HANDLE_GENERATION_MASK as u16;
+    if next == 0 { 1 } else { next }
 }
 
 const fn handle_for(idx: usize, generation: u16) -> u32 {

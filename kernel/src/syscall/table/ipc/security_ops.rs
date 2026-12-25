@@ -245,6 +245,10 @@ pub fn sys_exo_shield_drain(
         let ok = match cmd {
             1 => crate::security::zero_trust::quarantine_process(target_pid),
             2 => crate::security::zero_trust::release_process_quarantine(target_pid),
+            3 => {
+                crate::security::shield_feed::remember(target_pid);
+                true
+            }
             _ => return EINVAL,
         };
         return if ok { 0 } else { EINVAL };

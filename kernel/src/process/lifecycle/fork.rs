@@ -23,7 +23,6 @@ use crate::process::core::pid::{Pid, Tid, PID_ALLOCATOR, TID_ALLOCATOR};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::core::tcb::ProcessThread;
 use crate::scheduler::core::preempt::{PreemptGuard, MAX_CPUS};
-use crate::scheduler::core::runqueue::run_queue;
 use crate::scheduler::core::task::ThreadControlBlock;
 use crate::scheduler::core::task::{CpuId, ThreadId};
 use crate::scheduler::sync::wait_queue::WaitQueue;
@@ -100,7 +99,14 @@ pub fn wait_for_vfork_completion(
     caller_tcb: &mut ThreadControlBlock,
 ) -> Result<(), ()> {
     while !vfork_completion_reached(child_pid) {
-        let _ = unsafe { VFORK_WAIT_QUEUE.wait_interruptible(caller_tcb as *mut _) };
+        // SAFETY: the TCB of the caller, which runs.
+        let woken = unsafe { VFORK_WAIT_QUEUE.wait_interruptible(caller_tcb as *mut _) };
+        if !woken {
+            // A signal is pending: it has to wait, since the child still uses this memory. The
+            // queue does not block with a pending signal, a timer does: without it, the child
+            // would never run.
+            crate::scheduler::timer::sleep_ns(1_000_000);
+        }
     }
     Ok(())
 }
@@ -319,10 +325,6 @@ pub(crate) unsafe fn init_fork_child_kstack_frame(
 ) {
     let kstack_top = child_thread.kernel_stack.top_addr();
     let child_tcb = child_thread.tcb_mut();
-    let parent_vruntime = parent_sched.vruntime.load(Ordering::Acquire);
-    child_tcb
-        .vruntime
-        .store(parent_vruntime.saturating_add(6_000_000), Ordering::Release);
 
     #[cfg(target_arch = "x86_64")]
     extern "C" {
@@ -444,8 +446,13 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         return Err(ForkError::UnsupportedFlag);
     }
 
+    if !crate::process::oom::may_create_thread(parent_pcb.pid) {
+        return Err(ForkError::PidExhausted);
+    }
+
     // 1. Allocate child PID + TID.
     let child_pid_raw = PID_ALLOCATOR.alloc().map_err(|_| ForkError::PidExhausted)?;
+    crate::security::shield_feed::forget(child_pid_raw);
     let child_tid_raw = TID_ALLOCATOR.alloc().map_err(|_| {
         PID_ALLOCATOR.free(child_pid_raw);
         ForkError::TidExhausted
@@ -539,11 +546,6 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
             ctx.parent_rflags,
             &regs,
         );
-        if shares_address_space {
-            (*child_thread_ptr)
-                .tcb_mut()
-                .set_kpti_user_cr3(parent.sched_tcb.kpti_user_cr3());
-        }
     }
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_child_frame", parent, parent_pcb);
@@ -652,6 +654,9 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     }
     child_pcb.set_name_bytes(&parent_pcb.name_snapshot());
     child_pcb.set_image_id(parent_pcb.image_id());
+    child_pcb.swap_umask(parent_pcb.umask());
+    let working_directory = parent_pcb.working_directory.lock().clone();
+    *child_pcb.working_directory.lock() = working_directory;
     child_pcb.set_main_thread_ptr(child_thread_ptr);
 
     // Copy namespaces.
@@ -673,14 +678,13 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     // (gc/import/snapshot/admin = PRIVILEGED_RIGHTS): these only propagate
     // through explicit grant/delegation. Prevents any fork (shell, app)
     // from inheriting init's FS admin.
-    child_pcb.cap_table =
-        alloc::boxed::Box::new(crate::security::capability::CapTable::inherit_from_masked(
-            &parent_pcb.cap_table,
-            crate::security::capability::Rights::from_bits_truncate(
-                crate::fs::exofs::core::rights::PRIVILEGED_RIGHTS,
-            ),
-            crate::security::capability::CapObjectType::FileInode,
-        ));
+    *child_pcb.cap_table = crate::security::capability::CapTable::inherit_from_masked(
+        &parent_pcb.cap_table,
+        crate::security::capability::Rights::from_bits_truncate(
+            crate::fs::exofs::core::rights::PRIVILEGED_RIGHTS,
+        ),
+        crate::security::capability::CapObjectType::FileInode,
+    );
 
     // FIX-SEC-T1.1: child inherits AT LEAST zero-trust restrictions
     // (sandbox/pledge) from parent — a sandboxed process cannot escape them
@@ -742,7 +746,11 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         // SAFETY: cpu verified, child_thread_ptr valid.
         unsafe {
             let tcb_ptr = core::ptr::NonNull::new_unchecked((*child_thread_ptr).tcb_ptr());
-            run_queue(CpuId(ctx.target_cpu)).enqueue(tcb_ptr);
+            if parent_pcb.pid.0 <= 1 {
+                // A server, that stays with the others.
+                tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(ctx.target_cpu));
+            }
+            crate::scheduler::core::switch::start_thread(CpuId(ctx.target_cpu), tcb_ptr);
         }
     }
     // Child is runnable now, but parent must be able to complete fork() return

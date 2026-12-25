@@ -47,7 +47,7 @@ impl state::LoopbackState {
             let msg = unsafe {
                 core::ptr::read_unaligned(request.payload.as_ptr() as *const TxSubmitMsg)
             };
-            if msg.opcode == NET_CTRL_TX_SUBMIT {
+            for packet in msg.packets() {
                 // Loopback echo accounting & RX ready notification before TX completion.
                 self.note_echo();
                 let rx_idx = unsafe {
@@ -56,10 +56,10 @@ impl state::LoopbackState {
                     NEXT_RX_IDX = cur.wrapping_add(1) % max;
                     cur
                 };
-                if msg.len > 0 {
-                    send_single_rx_ready(rx_idx, msg.len);
+                if packet.len > 0 {
+                    send_single_rx_ready(rx_idx, packet.len);
                 }
-                send_single_tx_complete(msg.pool_idx);
+                send_single_tx_complete(packet.pool_idx);
             }
         } else {
             self.note_echo();

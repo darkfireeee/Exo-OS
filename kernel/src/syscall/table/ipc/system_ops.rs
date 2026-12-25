@@ -12,9 +12,15 @@ use crate::syscall::validation::{copy_to_user, UserBuf};
 pub fn sys_exo_log(buf_ptr: u64, len: u64, level: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_EXO_LOG);
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
+    let class = crate::security::service_class_of(Pid(caller_pid));
+    // The console of the user goes through this server.
+    let write = if class == crate::security::ServiceClass::TtyServer {
+        crate::arch::x86_64::terminal::debug_write_private
+    } else {
+        crate::arch::x86_64::terminal::debug_write
+    };
     if caller_pid > 1 {
-        let is_service = crate::security::service_class_of(Pid(caller_pid))
-            != crate::security::ServiceClass::Unknown;
+        let is_service = class != crate::security::ServiceClass::Unknown;
         let is_root = PROCESS_REGISTRY
             .find_by_pid(Pid(caller_pid))
             .map(|pcb| {
@@ -46,7 +52,7 @@ pub fn sys_exo_log(buf_ptr: u64, len: u64, level: u64, _a4: u64, _a5: u64, _a6: 
         {
             return EFAULT;
         }
-        crate::arch::x86_64::terminal::debug_write(&kbuf[..chunk]);
+        write(&kbuf[..chunk]);
         offset += chunk;
     }
     let _ = level;
@@ -333,6 +339,13 @@ pub fn sys_phoenix_force(
     }
 
     0
+}
+
+/// `volume_set(number, window, size)`: see `fs_bridge::removable`.
+pub fn sys_volume_set(number: u64, window: u64, size: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    stat_inc(SYS_VOLUME_SET);
+    let pid = crate::syscall::fast_path::syscall_current_pid();
+    crate::syscall::fs_bridge::removable::volume_set(number, window, size, pid).unwrap_or_else(|error| error.to_errno())
 }
 
 /// `sys_exophoenix_test(subcmd, arg0, arg1, arg2)` (`SYS_EXOPHOENIX_TEST = 524`).

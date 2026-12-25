@@ -5,11 +5,13 @@
 //! - MADT (SMP topology, LAPIC IDs, IOAPIC)
 //! - HPET (High Precision Event Timer)
 //! - PM Timer (ACPI power management timer)
+//! - Values that switch the machine off
 
 pub mod hpet;
 pub mod madt;
 pub mod parser;
 pub mod pm_timer;
+pub mod sleep;
 
 pub use hpet::{hpet_read_counter, init_hpet, HpetInfo};
 pub use madt::{parse_madt, MadtInfo};

@@ -191,6 +191,8 @@ pub struct PidAllocator {
     total_capacity: u32,
     /// Rotating allocation hint to avoid immediate PID reuse on cold respawn.
     rover: AtomicU32,
+    /// Most IDs in use at the same time.
+    limit: AtomicU32,
     /// Number of successful allocations since boot.
     alloc_count: AtomicU64,
     /// Number of frees since boot.
@@ -221,6 +223,7 @@ pub static PID_ALLOCATOR: PidAllocator = PidAllocator {
     first_usable: PID_FIRST_USABLE,
     total_capacity: PID_MAX,
     rover: AtomicU32::new(PID_FIRST_USABLE),
+    limit: AtomicU32::new(PID_MAX),
     alloc_count: AtomicU64::new(0),
     free_count: AtomicU64::new(0),
     current_used: AtomicU32::new(0),
@@ -235,6 +238,7 @@ pub static TID_ALLOCATOR: PidAllocator = PidAllocator {
     first_usable: TID_FIRST_USABLE,
     total_capacity: TID_MAX,
     rover: AtomicU32::new(TID_FIRST_USABLE),
+    limit: AtomicU32::new(TID_MAX),
     alloc_count: AtomicU64::new(0),
     free_count: AtomicU64::new(0),
     current_used: AtomicU32::new(0),
@@ -260,6 +264,10 @@ impl PidAllocator {
     /// Returns `Err(Exhausted)` if all IDs are in use.
     #[inline]
     pub fn alloc(&self) -> Result<u32, PidAllocError> {
+        if self.current_count() >= self.limit.load(Ordering::Relaxed) {
+            self.exhausted.fetch_add(1, Ordering::Relaxed);
+            return Err(PidAllocError::Exhausted);
+        }
         let hint = self.rover.load(Ordering::Relaxed);
         match self.bitmap.alloc_from(self.first_usable, hint) {
             Some(id) => {
@@ -291,6 +299,11 @@ impl PidAllocator {
                 Err(PidAllocError::Exhausted)
             }
         }
+    }
+
+    /// True if `spare` more IDs than one are left.
+    pub fn has_room(&self, spare: u32) -> bool {
+        self.current_count().saturating_add(spare) < self.limit.load(Ordering::Relaxed)
     }
 
     /// Frees a previously allocated PID/TID.
@@ -333,11 +346,14 @@ impl PidAllocator {
 }
 
 /// Initializes PID and TID allocators.
-/// Reserves PID 0 (idle) and PID 1 (init) as used.
+/// Reserves PID 0 (idle) and PID 1 (init) as used. No more than `max_pids` processes and
+/// `max_tids` threads will exist at the same time.
 ///
 /// # Safety
 /// Called once from the BSP at boot.
-pub unsafe fn init(_max_pids: usize, _max_tids: usize) {
+pub unsafe fn init(max_pids: usize, max_tids: usize) {
+    PID_ALLOCATOR.limit.store(max_pids as u32, Ordering::Relaxed);
+    TID_ALLOCATOR.limit.store(max_tids as u32, Ordering::Relaxed);
     // Reserve PID 0 = idle.
     PID_BITMAP_STORAGE.words[0].fetch_and(!(1u64 << 0), Ordering::Relaxed);
     // Reserve PID 1 = init.

@@ -7,8 +7,11 @@
 
 use super::default::{default_action, SigAction, SigActionKind, Signal};
 use super::queue::SigInfo;
-use crate::process::core::pcb::ProcessState;
-use crate::process::core::pid::Pid;
+use crate::memory::core::VirtAddr;
+use crate::memory::phys_to_virt;
+use crate::memory::virt::UserAddressSpace;
+use crate::process::core::pcb::{ProcessControlBlock, ProcessState};
+use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::scheduler::core::task::ThreadControlBlock;
 use core::sync::atomic::Ordering;
@@ -33,6 +36,35 @@ fn signal_is_unmasked(thread: &crate::process::core::tcb::ProcessThread, sig_n: 
     let bit = 1u64 << (sig_n - 1);
     let mask = thread.sched_tcb.signal_mask.load(Ordering::Acquire) & !NON_BLOCKABLE;
     (mask & bit) == 0
+}
+
+/// True for a signal that would do nothing: it must not end a sleep either, nor be kept. A blocked
+/// signal is always kept: `sigtimedwait` or `signalfd` may ask for it.
+fn is_discarded(pcb: &ProcessControlBlock, thread: &crate::process::core::tcb::ProcessThread, sig_n: u8) -> bool {
+    signal_is_unmasked(thread, sig_n)
+        && pcb.sig_handlers.lock().get(sig_n).kind == SigActionKind::Ignore
+        && !has_handler_in_its_page(pcb, sig_n)
+}
+
+/// True if the program handles this signal itself.
+pub fn is_handled(pcb: &ProcessControlBlock, sig: Signal) -> bool {
+    let kind = pcb.sig_handlers.lock().get(sig.number()).kind;
+    kind == SigActionKind::User || has_handler_in_its_page(pcb, sig.number())
+}
+
+/// A program may also write a handler in a page of its own, without telling the kernel.
+fn has_handler_in_its_page(pcb: &ProcessControlBlock, sig_n: u8) -> bool {
+    let page = VirtAddr::new(pcb.signal_tcb_vaddr.load(Ordering::Acquire));
+    let space = pcb.address_space_ptr() as *const UserAddressSpace;
+    if page.as_u64() == 0 || !page.as_u64().is_multiple_of(4096) || !page.is_user() || space.is_null() {
+        return false;
+    }
+    // SAFETY: the process is alive: its address space exists while its PCB says where it is, and the
+    // lock of the kernel keeps both.
+    let Some(frame) = (unsafe { (*space).translate(page) }) else { return false };
+    // SAFETY: a whole page of this process, seen through the physmap; its fields are atomics.
+    let actions = unsafe { &*(phys_to_virt(frame).as_u64() as *const super::tcb::SignalTcb) };
+    actions.atomic_get_action(sig_n).is_some_and(|action| action.is_user())
 }
 
 /// Recomputes `signal_pending` from queued standard + RT signals against `mask`.
@@ -155,6 +187,9 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
     // SAFETY: thread_ptr is valid as long as PCB is alive; under PCB
     // spinlock (write_lock) -- here read-only access to pointer is sufficient.
     let thread = unsafe { &*thread_ptr };
+    if is_discarded(pcb, thread, sig_n) {
+        return Ok(());
+    }
 
     // Enqueue signal.
     if sig_n < RT_SIGNAL_MIN {
@@ -172,6 +207,23 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
         wake_thread_for_signal(&thread.sched_tcb);
     }
     Ok(())
+}
+
+/// Sends a signal caused by an instruction to the thread that ran it: no other one can do anything
+/// about it. Blocked or ignored, it kills: going back to the instruction would never end.
+pub fn force_signal(pid: Pid, tid: u64, sig: Signal) {
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(pid) else { return };
+    let thread_ptr = pcb.find_thread_by_tid(Tid(tid as u32));
+    if thread_ptr.is_null() {
+        return;
+    }
+    // SAFETY: the thread that runs on this processor, inside its own exception.
+    let thread = unsafe { &*thread_ptr };
+    let sig_n = sig.number();
+    let is_ignored = pcb.sig_handlers.lock().get(sig_n).kind == SigActionKind::Ignore;
+    let is_useless = !signal_is_unmasked(thread, sig_n) || is_ignored && !has_handler_in_its_page(pcb, sig_n);
+    let sent = if is_useless { Signal::SIGKILL.number() } else { sig_n };
+    send_signal_to_tcb(thread, sent, SigInfo::kernel(sig_n));
 }
 
 /// Sends a signal directly to a known scheduler TCB.
@@ -216,6 +268,7 @@ pub struct SyscallFrame {
     pub user_r8: u64,
     pub user_r9: u64,
     pub user_r10: u64,
+    pub user_r11: u64,
     pub user_r12: u64,
     pub user_r13: u64,
     pub user_r14: u64,
@@ -344,12 +397,21 @@ pub fn handle_pending_signals(
         }
     }
 
+    // A call changed the mask for its duration, and no handler will give the former one back.
+    let mask = match super::wait::take_saved_mask(thread) {
+        Some(saved) => {
+            thread.sched_tcb.signal_mask.store(saved, Ordering::Release);
+            saved
+        }
+        None => mask,
+    };
+
     // Clear flag if nothing deliverable remains.
     sync_pending_after_unblock(thread, mask);
 }
 
 #[inline]
-fn rt_mask_from_signal_mask(mask: u64) -> u32 {
+pub(super) fn rt_mask_from_signal_mask(mask: u64) -> u32 {
     (mask >> RT_SIGNAL_MASK_SHIFT) as u32
 }
 
@@ -571,6 +633,7 @@ pub unsafe extern "C" fn proc_signal_on_exception_return(tcb_ptr: *mut u8, excfr
         user_r8: exc.r8,
         user_r9: exc.r9,
         user_r10: exc.r10,
+        user_r11: exc.r11,
         user_r12: exc.r12,
         user_r13: exc.r13,
         user_r14: exc.r14,
@@ -600,6 +663,7 @@ pub unsafe extern "C" fn proc_signal_on_exception_return(tcb_ptr: *mut u8, excfr
     exc_mut.r8 = frame.user_r8;
     exc_mut.r9 = frame.user_r9;
     exc_mut.r10 = frame.user_r10;
+    exc_mut.r11 = frame.user_r11;
     exc_mut.r12 = frame.user_r12;
     exc_mut.r13 = frame.user_r13;
     exc_mut.r14 = frame.user_r14;

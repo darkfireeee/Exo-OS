@@ -1,7 +1,6 @@
 //! # syscall/table/mod.rs — O(1) dispatch table and syscall handlers orchestration
 //!
-//! This module indexes and exposes all syscall handlers of Exo-OS,
-//! organized cleanly and segregated by domain of activity:
+//! All syscall handlers of Exo-OS, by domain of activity:
 //! - `common`  : ABI types, call statistics, ENOSYS, and argument validators.
 //! - `fs`      : I/O, file system, descriptors, and VFS.
 //! - `memory`  : Virtual allocations, mmap, brk, mprotect.
@@ -10,7 +9,6 @@
 //! - `time`    : Clocks, timers, nanosleep, and futex.
 //! - `ipc`     : Native Exo-OS IPC, capabilities, ExoCordon, and ExoShield.
 //! - `drivers` : GI-03 drivers, DMA, PCI bus, IRQ and MSI vectors.
-
 pub mod common;
 pub mod drivers;
 pub mod fs;
@@ -19,6 +17,7 @@ pub mod memory;
 pub mod process;
 pub mod signal;
 pub mod time;
+pub mod timers;
 
 pub use common::*;
 pub use drivers::*;
@@ -263,8 +262,10 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_EXOFS_OPEN_BY_PATH => sys_exofs_open_by_path,
         SYS_EXOFS_READDIR => sys_exofs_readdir,
         SYS_FRAMEBUFFER_INFO => sys_framebuffer_info,
+        SYS_DISK_CHECK => sys_disk_check,
         SYS_PHOENIX_FORCE => sys_phoenix_force,
         SYS_EXOPHOENIX_TEST => sys_exophoenix_test,
+        SYS_VOLUME_SET => sys_volume_set,
         // ── GI-03 Drivers (530–549) ──────────────────────────────────────────
         SYS_IRQ_REGISTER => sys_irq_register,
         SYS_IRQ_ACK => sys_irq_ack,
@@ -287,6 +288,8 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_PCI_SET_TOPOLOGY => sys_pci_set_topology,
         SYS_PCI_FIND_DEVICE => sys_pci_find_device,
         // ── Catch-all with delegation to compatible POSIX handlers ────────
-        _ => crate::syscall::compat::posix::get_posix_handler(nr).unwrap_or(sys_enosys),
+        _ => timers::handler(nr)
+            .or_else(|| crate::syscall::compat::posix::get_posix_handler(nr))
+            .unwrap_or(sys_enosys),
     }
 }

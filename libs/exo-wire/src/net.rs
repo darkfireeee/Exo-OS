@@ -1,6 +1,7 @@
 //! Canonical ExoNet V5 BSD-socket RPC (`net_bridge` ↔ `network_server`) and
 //! Ring 1 NIC driver control-plane (`e1000`, `virtio_net`, `loopback` ↔ `network_server`) wire types.
 
+use crate::ip::Ip;
 use crate::ipc::{IPC_ENVELOPE_SIZE, IPC_HEADER_SIZE, IPC_INLINE_PAYLOAD_SIZE};
 
 pub const NET_OP_OPEN: u32 = 0x4E00;
@@ -35,6 +36,11 @@ pub const NET_CTRL_TX_COMPLETE: u32 = 0x4F06;
 
 pub const NET_CALL_MAGIC: u32 = 0x4558_4F43;
 
+/// Header of a call: magic, size, cookie, endpoint of the answer.
+const CALL_HEADER_SIZE: usize = 24;
+/// Bytes of a program that fit in the message itself.
+pub const NET_INLINE_DATA_MAX: usize = IPC_ENVELOPE_SIZE - CALL_HEADER_SIZE - core::mem::size_of::<NetMsg>();
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NetMsg {
@@ -49,14 +55,17 @@ pub struct NetMsg {
     /// Network policy subject of the caller, stamped by the kernel bridge from the
     /// caller's executable identity (`netpolicy::subject_from_image`). `0` = none.
     pub subject: u64,
+    /// The one that the caller names. [`Ip::ANY`]: none.
+    pub addr: Ip,
 }
 
-const _: () = assert!(core::mem::size_of::<NetMsg>() == 48);
+const _: () = assert!(core::mem::size_of::<NetMsg>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NetReply {
     pub status: i64,
+    /// For a socket: its number (0..8), an address (8..24) and its port (24..26).
     pub payload: [u8; 40],
 }
 
@@ -93,6 +102,22 @@ impl NetReply {
     pub fn with_u16(mut self, offset: usize, value: u16) -> Self {
         self.payload[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
         self
+    }
+
+    /// Answer about a socket.
+    #[inline]
+    pub fn socket(status: i64, handle: u32, addr: Ip, port: u16) -> Self {
+        let mut reply = Self::ok(status).with_u64(0, handle.into()).with_u16(24, port);
+        reply.payload[8..24].copy_from_slice(&addr.0);
+        reply
+    }
+
+    /// The address and the port of [`Self::socket`].
+    #[inline]
+    pub fn endpoint(&self) -> (Ip, u16) {
+        let mut addr = Ip::ANY;
+        addr.0.copy_from_slice(&self.payload[8..24]);
+        (addr, u16::from_le_bytes([self.payload[24], self.payload[25]]))
     }
 }
 
@@ -142,14 +167,21 @@ pub struct RxReadyMsg {
 const _: () = assert!(core::mem::size_of::<RxReadyMsg>() == 88);
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct TxSubmitMsg {
     pub opcode: u32,
-    pub pool_idx: u16,
-    pub len: u16,
+    pub count: u32,
+    pub entries: [RxPacketRef; 20],
 }
 
-const _: () = assert!(core::mem::size_of::<TxSubmitMsg>() == 8);
+const _: () = assert!(core::mem::size_of::<TxSubmitMsg>() == 88);
+
+impl TxSubmitMsg {
+    /// The packets to send, whatever `count` says.
+    pub fn packets(&self) -> &[RxPacketRef] {
+        &self.entries[..self.entries.len().min(self.count as usize)]
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

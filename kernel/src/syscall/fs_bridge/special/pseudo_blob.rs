@@ -14,7 +14,8 @@ use crate::syscall::fs_bridge::{
     on_socket_blob_closed, remove_blob_edge, remove_epoll_watches_for_blob, remove_memfd_seals,
     removed_blob_closed, take_deferred_unlink, NEXT_PSEUDO_ID,
     PSEUDO_EPOLL_TAG, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG, PSEUDO_MEMFD_TAG,
-    PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG,
+    PSEUDO_DEVICE_TAG, PSEUDO_PIDFD_TAG, PSEUDO_SIGNALFD_TAG, PSEUDO_TIMERFD_TAG,
+    PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_REMOVABLE_TAG, PSEUDO_SOCKET_TAG,
 };
 
 /// Typed classification of kernel open file handles (decoupling POSIX pseudo-FDs
@@ -37,6 +38,12 @@ pub enum KernelFdKind {
     MemFd(u64),
     /// `inotify` watcher instance.
     Inotify(u64),
+    /// `timerfd`, `signalfd` or `pidfd`.
+    Event(u64),
+    /// `/dev/null` and the like: the number tells which one.
+    Device(u64),
+    /// File or directory of a USB stick.
+    Removable(u64),
 }
 
 impl KernelFdKind {
@@ -56,6 +63,9 @@ impl KernelFdKind {
                 PSEUDO_EPOLL_TAG => return Self::Epoll(seq),
                 PSEUDO_MEMFD_TAG => return Self::MemFd(seq),
                 PSEUDO_INOTIFY_TAG => return Self::Inotify(seq),
+                PSEUDO_DEVICE_TAG => return Self::Device(seq),
+                PSEUDO_REMOVABLE_TAG => return Self::Removable(seq),
+                PSEUDO_TIMERFD_TAG | PSEUDO_SIGNALFD_TAG | PSEUDO_PIDFD_TAG => return Self::Event(seq),
                 _ => {}
             }
         }
@@ -105,6 +115,8 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
             crate::syscall::net_bridge::on_net_socket_blob_closed(blob_id);
             BLOB_CACHE.invalidate(&blob_id);
         }
+        KernelFdKind::Device(_) => {}
+        KernelFdKind::Removable(_) => crate::syscall::fs_bridge::removable::closed(&blob_id),
         KernelFdKind::Epoll(_) => {
             remove_epoll_watches_for_blob(blob_id);
             BLOB_CACHE.invalidate(&blob_id);
@@ -113,7 +125,7 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
             remove_memfd_seals(&blob_id);
             BLOB_CACHE.invalidate(&blob_id);
         }
-        KernelFdKind::Pipe(_) | KernelFdKind::EventFd(_) | KernelFdKind::Inotify(_) => {
+        KernelFdKind::Pipe(_) | KernelFdKind::EventFd(_) | KernelFdKind::Inotify(_) | KernelFdKind::Event(_) => {
             BLOB_CACHE.invalidate(&blob_id);
         }
         KernelFdKind::ExoFsObject(_) => {

@@ -6,6 +6,12 @@ aussi cette page.
 
 ## Vérifier la base
 
+Une fois, après un clone neuf (les constructions n'utilisent jamais le réseau) :
+
+```bash
+make fetch
+```
+
 ```bash
 python3 scripts/verify_base.py --only audits,host
 ```
@@ -14,19 +20,22 @@ python3 scripts/verify_base.py --only audits,host
 python3 scripts/verify_base.py
 ```
 
-La première commande prend environ 8 minutes (sans QEMU), la seconde environ 35 minutes sur 4 cœurs. Le résultat
+La première commande prend environ 5 minutes (sans QEMU), la seconde environ une heure sur 4 cœurs. Le résultat
 est dans `target/verify/REPORT.md`, avec un journal par contrôle. `--list` donne les noms, `--only network` en
 rejoue un seul.
 
 | Groupe | Contenu |
 |---|---|
 | `audits` | Invariants, numéros d'appels système, routes IPC, dépendances, chiffres cités par la documentation |
-| `host` | 18 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
+| `host` | 20 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
+| `wifi` | La partie logicielle du Wi-Fi contre le vrai `hostapd`, sans carte (si `gcc` et le paquet Python `cryptography` sont là) |
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
 
-Dernière vérification complète : 23 décembre 2026, 57 contrôles sur 57, 2 371 tests unitaires
-([rapport](avancement/base_2026-12-23/README.md)).
+Dernière vérification complète : 25 décembre 2026, commit `354e6b85`, 77 contrôles sur 77, 2 521 tests unitaires
+([rapport](avancement/nuit_2026-12-24/README.md)). GitHub lance les mêmes bancs à chaque envoi.
+
+Si QEMU lui-même plante, le contrôle est rejoué une fois, et le rapport le dit (`second try`).
 
 ## Ce que la base garantit
 
@@ -34,11 +43,19 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 
 | Domaine | Garantie | Contrôle |
 |---|---|---|
-| ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés | `storage` |
+| ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés ; un disque plein est annoncé pendant l'écriture | `storage*` |
+| Clés USB | FAT et exFAT, relus par Linux ; une clé arrachée n'abîme que le fichier en cours | `usb-sticks` |
+| Disques | Racine sur VirtIO, NVMe, SATA ou IDE ; un disque d'un autre système n'est jamais modifié ; une panne est signalée ; un disque abîmé est réparé, sauf le contenu perdu | `storage-*` |
 | ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
-| Réseau | Politique signée appliquée, TLS 1.3 client et serveur | `network` |
+| Réseau | Politique signée appliquée, TLS 1.3 client et serveur ; survit à un correspondant qui ne respecte rien, et transmet tout ce qui est envoyé, même avec des pertes | `network`, `link` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
-| Sécurité | 26 paliers d'attaque, dont `mprotect`, quarantaine et droits IPC | `security-audit` |
+| Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |
+| Mémoire | Toute la mémoire sert, au-delà de 4 Gio aussi ; un programme peut en prendre la plus grande part et faire un `fork` | `memory` |
+| Sécurité | 42 paliers d'attaque sur quatre cœurs, dont `mprotect`, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Place du noyau | Différente à chaque démarrage, dans la moitié haute ; rien n'est à la fois modifiable et exécutable ; la table d'un programme n'a que l'entrée du noyau | `kernel-place`, `security-audit` (VAR-36) |
+| Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs | `security-audit` (VAR-30), `load` |
+| Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |
+| Arrêt | `poweroff` et `reboot` enregistrent tout ; le journal dit si la machine s'est mal arrêtée | `stop-and-journal` |
 | Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` | `verified-boot` |
 | POSIX | Bibliothèque standard Rust, musl, fichiers, Wayland | `compliance` |
 
@@ -54,11 +71,13 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 
 ## Ce qui reste ouvert
 
+Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
+[MANQUES-PAR-MODULE.md](MANQUES-PAR-MODULE.md).
+
 | Numéro | Sujet |
 |---|---|
-| SEC-05, HW-09 | Racine ExoFS non signée ; introuvable sur NVMe ou SATA par `exo-boot` |
 | SEC-13, FS-31 | Partages `memfd` déjà ouverts après un scellement ; mémoire des `mmap` partagés jamais rendue |
-| FS-20 à FS-25 | Réparation, chiffrement, sommes de contrôle du contenu, droits et dates persistants, instantanés, compression |
+| FS-22, FS-23, FS-25 | Chiffrement, instantanés, compression |
 | HW-08 | Protection matérielle du flot de contrôle (CET) coupée |
 | PHX-05, PHX-07 à PHX-09 | Kernel B ne tourne pas ; test F1 peu probant ; reconstruction par la forge ; limites de la mise à mort |
-| Réseau | IPv4 seulement, pas de mTLS, clés publiques de test à remplacer, pas de barrière dans les pilotes |
+| Réseau | Pas de mTLS, pas de fragments en IPv6, clés publiques de test à remplacer, pas de barrière dans les pilotes |

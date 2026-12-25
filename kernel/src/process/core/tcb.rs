@@ -17,6 +17,7 @@
 //   • PROC-04: signal_pending is WRITTEN here (process/signal/), READ by scheduler.
 // ═══════════════════════════════════════════════════════════════════════════════
 
+use super::stack_ranges;
 use super::pid::{Pid, Tid};
 use crate::process::signal::queue::{RTSigQueue, SigQueue};
 use crate::scheduler::core::task::{
@@ -92,6 +93,7 @@ fn try_process_thread_box(
         core::ptr::addr_of_mut!((*raw).join_result).write(AtomicU64::new(0));
         core::ptr::addr_of_mut!((*raw).clear_child_tid).write(AtomicU64::new(0));
         core::ptr::addr_of_mut!((*raw).in_handler).write(AtomicU32::new(0));
+        core::ptr::addr_of_mut!((*raw).saved_mask).write(AtomicU64::new(crate::process::signal::wait::NO_SAVED_MASK));
         core::ptr::addr_of_mut!((*raw).name)
             .write(crate::scheduler::sync::spinlock::SpinLock::new([0u8; 16]));
         SigQueue::init_at(core::ptr::addr_of_mut!((*raw).sig_queue));
@@ -102,14 +104,9 @@ fn try_process_thread_box(
 
 /// Kernel stack size per thread.
 ///
-/// Critical userspace paths (fork/exec/IPC) traverse enough kernel
-/// Rust for 16 KiB to be fragile in debug. The `do_fork` path (CoW clone,
-/// fds clone, namespaces, credentials, identity BLAKE3 hash) alone
-/// consumes ~56–64 KiB in debug build: 64 KiB overflowed the guard page by ~360
-/// bytes (kernel overflow → ExoPhoenix). 256 KiB keeps a comfortable margin
-/// for nested forks (fork→execve) while remaining modest (vmalloc, 256
-/// MiB RAM, a few dozen threads).
-pub const KSTACK_SIZE: usize = 256 * 1024;
+/// Measured on the whole attack and compliance suites: 41 KiB at most in release. A debug
+/// build takes much more: 64 KiB were not enough for `do_fork`.
+pub const KSTACK_SIZE: usize = if cfg!(debug_assertions) { 256 * 1024 } else { 128 * 1024 };
 const KSTACK_PAGE_SIZE: usize = crate::memory::core::constants::PAGE_SIZE;
 const KSTACK_USABLE_PAGES: usize = KSTACK_SIZE / KSTACK_PAGE_SIZE;
 const KSTACK_TOTAL_PAGES: usize = KSTACK_USABLE_PAGES + 2;
@@ -267,21 +264,16 @@ impl KernelStack {
         }
         tcb_trace(b"kstack: frames\n");
 
-        let reserved = match crate::memory::virt::address_space::KERNEL_AS
-            .reserve_vmalloc_pages(KSTACK_TOTAL_PAGES)
-        {
-            Ok(start) => start,
-            Err(_) => {
-                for frame in frames {
-                    let _ = crate::memory::physical::free_page(frame);
-                }
-                return None;
+        let Some(reserved) = stack_ranges::take(KSTACK_TOTAL_PAGES) else {
+            for frame in frames {
+                let _ = crate::memory::physical::free_page(frame);
             }
+            return None;
         };
         tcb_trace(b"kstack: reserved\n");
 
         let stack_base_virt =
-            VirtAddr::new(reserved.as_u64().saturating_add(KSTACK_PAGE_SIZE as u64));
+            VirtAddr::new(reserved.saturating_add(KSTACK_PAGE_SIZE as u64));
         for (i, frame) in frames.iter().copied().enumerate() {
             tcb_trace(b"kstack: map page\n");
             let virt = VirtAddr::new(stack_base_virt.as_u64() + (i * KSTACK_PAGE_SIZE) as u64);
@@ -306,6 +298,7 @@ impl KernelStack {
                 for frame in frames.iter().copied().skip(i) {
                     let _ = crate::memory::physical::free_page(frame);
                 }
+                stack_ranges::give(reserved);
                 return None;
             }
         }
@@ -354,6 +347,27 @@ impl KernelStack {
     }
 }
 
+/// The table that a new thread has while its program runs (KPTI), 0 if programs do not need one. None without
+/// memory: better now than in the middle of a switch to this thread.
+fn new_user_shadow(stack_top: u64) -> Option<u64> {
+    if !crate::arch::x86_64::spectre::kpti_enabled() {
+        return Some(0);
+    }
+    // SAFETY: KPTI is on, so the entry area is ready. The stack belongs to the thread, like this table.
+    unsafe { crate::memory::virt::page_table::kpti_split::new_user_shadow(stack_top) }.ok()
+}
+
+fn free_user_shadow(shadow: u64) {
+    // SAFETY: the table of a thread that is over, or that has never run.
+    unsafe { crate::memory::virt::page_table::kpti_split::free_user_shadow(shadow) };
+}
+
+impl Drop for ProcessThread {
+    fn drop(&mut self) {
+        free_user_shadow(self.sched_tcb.kpti_user_cr3());
+    }
+}
+
 impl Drop for KernelStack {
     fn drop(&mut self) {
         match self.backing {
@@ -381,6 +395,8 @@ impl Drop for KernelStack {
                         let _ = crate::memory::physical::free_page(frames[i]);
                     }
                 }
+                // The guard page comes first.
+                stack_ranges::give(self.base as u64 - KSTACK_PAGE_SIZE as u64);
             }
         }
     }
@@ -436,6 +452,8 @@ pub struct ProcessThread {
     pub clear_child_tid: AtomicU64,
     /// Per-thread signal handler nesting flag (0 = outside handler, 1 = inside handler).
     pub in_handler: AtomicU32,
+    /// Mask to give back after the next handler, see `signal::wait::TemporaryMask`.
+    pub saved_mask: AtomicU64,
     /// Per-thread name (16 bytes max, set via `prctl(PR_SET_NAME)`).
     pub name: crate::scheduler::sync::spinlock::SpinLock<[u8; 16]>,
 
@@ -493,7 +511,13 @@ impl ProcessThread {
         }
         tcb_trace(b"thread_new: cet\n");
 
-        let thread = try_process_thread_box(sched_tcb, kstack, pid, tid)?;
+        let shadow = new_user_shadow(stack_top)?;
+        sched_tcb.set_kpti_user_cr3(shadow);
+        // From here on, the thread owns this table.
+        let Some(thread) = try_process_thread_box(sched_tcb, kstack, pid, tid) else {
+            free_user_shadow(shadow);
+            return None;
+        };
         sync_thread_kernel_half(cr3);
         tcb_trace(b"thread_new: final sync\n");
 

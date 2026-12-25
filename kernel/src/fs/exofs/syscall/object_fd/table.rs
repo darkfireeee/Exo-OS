@@ -319,6 +319,17 @@ impl ObjectFdTable {
         Ok(self)
     }
 
+    /// The files that descriptors lead to, once for each descriptor.
+    pub fn for_each_open(&self, mut look: impl FnMut(&BlobId)) {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let inner = unsafe { &*self.inner.get() };
+        for slot in inner.slots.iter().filter(|slot| !slot.is_free()) {
+            look(&slot.blob_id);
+        }
+        self.release();
+    }
+
     pub fn open_count_for(&self, id: &BlobId) -> usize {
         self.acquire();
         let inner = unsafe { &*self.inner.get() };

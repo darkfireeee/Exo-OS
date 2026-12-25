@@ -14,12 +14,13 @@
 //! ([`subject_from_class`]). Bit 63 clear and non-zero: the first 8 bytes of the
 //! BLAKE3 identity of the caller's executable ([`subject_from_image`]).
 
+use crate::ip::Ip;
 use crate::ipc::{IPC_INLINE_PAYLOAD_SIZE, IPC_KERNEL_MAX_MSG_SIZE};
 
 /// `ResolveRequest.magic` ("NRSV").
 pub const RESOLVE_MAGIC: u32 = 0x5653_524E;
 /// Wire version of [`ResolveRequest`] / [`ResolveReply`].
-pub const RESOLVE_VERSION: u16 = 1;
+pub const RESOLVE_VERSION: u16 = 2;
 /// Raw-call header size used by `call_raw` (magic, len, cookie, reply_ep).
 pub const RESOLVE_CALL_HEADER_SIZE: usize = 24;
 /// Longest name the single-envelope resolve call can carry.
@@ -29,7 +30,7 @@ pub const RESOLVE_CALL_HEADER_SIZE: usize = 24;
 /// are refused with `ENAMETOOLONG` until a data-window path exists.
 pub const RESOLVE_NAME_MAX: usize =
     IPC_KERNEL_MAX_MSG_SIZE - RESOLVE_CALL_HEADER_SIZE - core::mem::size_of::<ResolveRequest>();
-/// Most IPv4 addresses returned by one resolution.
+/// Most addresses returned by one resolution.
 pub const RESOLVE_MAX_ADDRS: usize = 8;
 
 /// `ResolveRequest.flags`: only report what the policy would decide (no DNS).
@@ -69,11 +70,11 @@ pub struct ResolveReply {
     pub _pad: u16,
     /// Seconds the returned addresses stay admitted.
     pub admitted_secs: u32,
-    /// IPv4 addresses, host byte order.
-    pub addrs: [u32; RESOLVE_MAX_ADDRS],
+    /// The best one first.
+    pub addrs: [Ip; RESOLVE_MAX_ADDRS],
 }
 
-const _: () = assert!(core::mem::size_of::<ResolveReply>() == 44);
+const _: () = assert!(core::mem::size_of::<ResolveReply>() == 140);
 
 /// `DriverCtrlMsg.msg_type` of Arbiter -> Engine policy control envelopes.
 pub const NET_CTRL_POLICY: u32 = 0x4F10;
@@ -131,8 +132,8 @@ const _: () = assert!(core::mem::size_of::<PolicyCtrlHeader>() == 16);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AdmitEntry {
     pub subject: u64,
-    /// Remote IPv4 (host byte order) for `ADMIT_KIND_CONNECT`.
-    pub ip: u32,
+    /// Remote address for `ADMIT_KIND_CONNECT`.
+    pub ip: Ip,
     /// Remote port (connect) or local port (listen); 0 = any port.
     pub port: u16,
     pub proto: u8,
@@ -141,15 +142,16 @@ pub struct AdmitEntry {
     pub _pad: u16,
     /// Seconds from installation, or [`ADMIT_NO_EXPIRY`].
     pub lifetime_secs: u32,
+    pub _pad2: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<AdmitEntry>() == 24);
+const _: () = assert!(core::mem::size_of::<AdmitEntry>() == 40);
 
 pub const POLICY_CTRL_MAX_ENTRIES: usize = (IPC_INLINE_PAYLOAD_SIZE
     - core::mem::size_of::<PolicyCtrlHeader>())
     / core::mem::size_of::<AdmitEntry>();
 
-const _: () = assert!(POLICY_CTRL_MAX_ENTRIES == 7);
+const _: () = assert!(POLICY_CTRL_MAX_ENTRIES == 4);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -159,8 +161,12 @@ pub struct PolicyAck {
     pub status: i32,
     /// Entries installed or removed.
     pub applied: u32,
-    pub _pad: u32,
+    /// Kinds of addresses that this machine can speak to now: `REACHES_V4`, `REACHES_V6`.
+    pub reaches: u32,
 }
+
+pub const REACHES_V4: u32 = 1;
+pub const REACHES_V6: u32 = 2;
 
 const _: () = assert!(core::mem::size_of::<PolicyAck>() == 16);
 

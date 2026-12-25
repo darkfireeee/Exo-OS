@@ -5,7 +5,7 @@ The host plays the other side: a DNS server, two HTTPS servers (one with a certi
 unknown authority), a certificate authority and a TCP port the policy does not allow. The
 policy is in `enforce` mode. Then ExoPhoenix switches kernels, and each network process is
 killed in turn: every time the network must come back, with the same rules. A second machine
-does the essential with an e1000 card instead of virtio-net. Keys, certificates and policy are thrown away: the root image is
+does the essential with Intel cards instead of virtio-net. Keys, certificates and policy are thrown away: the root image is
 built in a copy of the tree, and the project keys are neither read nor needed.
 
 Usage (after `make iso-release`; needs qemu-system-x86 and openssl):
@@ -15,6 +15,8 @@ Usage (after `make iso-release`; needs qemu-system-x86 and openssl):
 from __future__ import annotations
 
 import argparse
+import fcntl
+import ipaddress
 import re
 import shutil
 import socket
@@ -80,50 +82,63 @@ def certificate(work: Path, name: str, ca: str | None, host: str) -> None:
        "-CAcreateserial", "-days", "30", "-sha256", "-extfile", ext, "-out", pem)
 
 
-def build(work: Path) -> Path:
-    tree = work / "tree"
-    copy_tree(tree)
-    if not (tree / ".secrets/net_pacts.seed").exists():
-        sh("make", "keygen-tls-roots", "keygen-net-pacts", cwd=tree)
-    certificate(work, "ca", None, "Exo-OS test authority")
-    certificate(work, "other-ca", None, "Unknown authority")
-    certificate(work, "api", "ca", "api.exo.test")
-    certificate(work, "unknown", "other-ca", "unknown.exo.test")
-    (work / "pacts.conf").write_text(POLICY)
-    sh("make", "rootfs-image", "EXO_PROFILE=pure", f"EXO_TLS_ROOTS={work / 'ca.pem'}",
-       f"EXO_NET_PACTS={work / 'pacts.conf'}", cwd=tree)
-    return tree / "target/qemu/exofs-root.img"
+def build(work: Path, own: Path) -> Path:
+    """Compiles in `work`, shared by the benches. The certificates and the image are for one bench: they
+    go to `own`, so that another bench cannot change them while this one runs."""
+    own.mkdir(parents=True, exist_ok=True)
+    with (work / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tree = work / "tree"
+        copy_tree(tree)
+        if not (tree / ".secrets/net_pacts.seed").exists():
+            sh("make", "keygen-tls-roots", "keygen-net-pacts", cwd=tree)
+        certificate(own, "ca", None, "Exo-OS test authority")
+        certificate(own, "other-ca", None, "Unknown authority")
+        certificate(own, "api", "ca", "api.exo.test")
+        certificate(own, "unknown", "other-ca", "unknown.exo.test")
+        (own / "pacts.conf").write_text(POLICY)
+        sh("make", "rootfs-image", "EXO_PROFILE=pure", f"EXO_TLS_ROOTS={own / 'ca.pem'}",
+           f"EXO_NET_PACTS={own / 'pacts.conf'}", cwd=tree)
+        shutil.copyfile(tree / "target/qemu/exofs-root.img", own / "root.img")
+    return own / "root.img"
 
 
 class Host:
-    """The other side of the network."""
+    """The other side of the network: listens on `address`, that the guest sees as `seen_as`."""
 
-    def __init__(self, work: Path) -> None:
+    def __init__(self, work: Path, address: str = "127.0.0.1", seen_as: str = HOST) -> None:
         self.work = work
+        self.seen_as = ipaddress.ip_address(seen_as)
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
         self.asked: list[str] = []
         self.reached: list[int] = []
-        self.dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.dns.bind(("127.0.0.1", DNS))
+        self.dns = socket.socket(family, socket.SOCK_DGRAM)
+        self.dns.bind((address, DNS))
         threading.Thread(target=self._dns, daemon=True).start()
         for port, handler in ((TLS, lambda s: self._https(s, "api")), (FORBIDDEN, lambda s: None),
                               (TLS_UNKNOWN, lambda s: self._https(s, "unknown")), (CA_PORT, self._sign)):
-            listener = socket.create_server(("127.0.0.1", port))
+            listener = socket.create_server((address, port), family=family)
             threading.Thread(target=self._serve, args=(listener, port, handler), daemon=True).start()
 
     def _dns(self) -> None:
         while True:
             query, peer = self.dns.recvfrom(1500)
-            labels, at = [], 12
-            while query[at]:
-                labels.append(query[at + 1:at + 1 + query[at]].decode())
-                at += 1 + query[at]
-            name, end = ".".join(labels).lower(), at + 5
-            self.asked.append(name)
-            known = name.endswith(".exo.test")
-            answer = b"\xc0\x0c\x00\x01\x00\x01" + (600).to_bytes(4, "big") + b"\x00\x04" + socket.inet_aton(HOST)
-            head = query[:2] + (b"\x81\x80" if known else b"\x81\x83") + b"\x00\x01"
-            head += (b"\x00\x01" if known else b"\x00\x00") + b"\x00\x00\x00\x00"
-            self.dns.sendto(head + query[12:end] + (answer if known else b""), peer)
+            self.dns.sendto(self.resolve(query), peer)
+
+    def resolve(self, query: bytes) -> bytes:
+        labels, at = [], 12
+        while query[at]:
+            labels.append(query[at + 1:at + 1 + query[at]].decode())
+            at += 1 + query[at]
+        name, end = ".".join(labels).lower(), at + 5
+        self.asked.append(name)
+        known = name.endswith(".exo.test")
+        kind, data = b"\0\1" if self.seen_as.version == 4 else b"\0\x1c", self.seen_as.packed
+        answer = b"\xc0\x0c" + kind + b"\0\1" + (600).to_bytes(4, "big") + len(data).to_bytes(2, "big") + data
+        if not known or query[end - 4:end - 2] != kind:
+            answer = b""
+        head = query[:2] + (b"\x81\x80" if known else b"\x81\x83") + b"\0\1" + bytes([0, bool(answer), 0, 0, 0, 0])
+        return head + query[12:end] + answer
 
     def _serve(self, listener: socket.socket, port: int, handler) -> None:
         while True:
@@ -165,10 +180,10 @@ class Host:
         conn.sendall(out.read_bytes())
 
 
-def ask_guest(work: Path, port: int) -> str:
+def ask_guest(work: Path, port: int, address: str = "127.0.0.1") -> str:
     """Connects to the HTTPS server of the guest and checks its certificate."""
     context = ssl.create_default_context(cafile=work / "ca.pem")
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as raw:
+    with socket.create_connection((address, port), timeout=30) as raw:
         with context.wrap_socket(raw, server_hostname="guest.exo.test") as tls:
             tls.sendall(b"GET / HTTP/1.1\r\nHost: guest.exo.test\r\n\r\n")
             page = b""
@@ -180,20 +195,20 @@ def ask_guest(work: Path, port: int) -> str:
             return f"{tls.version()} {page.decode()}"
 
 
-def works_again(vm: Machine, host: Host, timeout: float = 60) -> str | None:
+def works_again(vm: Machine, host: Host, timeout: float = 60, address: str = HOST) -> str | None:
     """Waits for TLS to work, then checks that the policy still holds. None if all is well."""
     deadline = time.time() + timeout
     while "200 OK" not in (out := vm.run(f"tlsget api.exo.test {TLS}")):
         if time.time() > deadline:
             return f"no TLS after {timeout:.0f} s: {out}"
         time.sleep(2)
-    out = vm.run(f"tcping {HOST} {FORBIDDEN}") + vm.run("resolve secret.other.test 443")
+    out = vm.run(f"tcping {address} {FORBIDDEN}") + vm.run("resolve secret.other.test 443")
     if out.count("errno -13") != 2 or FORBIDDEN in host.reached or any("other" in name for name in host.asked):
         return f"the policy no longer holds: {out}"
     return None
 
 
-def kill_and_check(vm: Machine, host: Host, victim: str) -> str | None:
+def kill_and_check(vm: Machine, host: Host, victim: str, address: str = HOST) -> str | None:
     """Kills a process (`ps` cuts names after 16 characters). None if the network is back."""
     mark = len(vm.log())
     pid = re.search(rf"^(\d+)\s+{victim}", vm.run("ps"), re.M)
@@ -201,7 +216,7 @@ def kill_and_check(vm: Machine, host: Host, victim: str) -> str | None:
         return "not running"
     vm.run(f"kill {pid.group(1)}")
     time.sleep(1)
-    wrong = works_again(vm, host)
+    wrong = works_again(vm, host, address=address)
     if b"cannot register" in vm.log()[mark:]:
         return "a restarted server could not register its name"
     return wrong
@@ -214,10 +229,11 @@ def main() -> int:
     args = ap.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    root, disk = build(work), work / "disk.img"
+    own = work / "network"
+    root, disk = build(work, own), own / "disk.img"
     shutil.copyfile(root, disk)
 
-    host = Host(work)
+    host = Host(own)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         forwarded = probe.getsockname()[1]
@@ -253,7 +269,7 @@ def main() -> int:
                   f"{out} reached={host.reached}")
             start = vm.start(f"tlsserve 8443 {HOST} {CA_PORT} 1")
             listening = vm.wait(b"listening on port", 40, start)
-            page = ask_guest(work, forwarded) if listening else vm.log()[start:].decode("utf-8", "replace")
+            page = ask_guest(own, forwarded) if listening else vm.log()[start:].decode("utf-8", "replace")
             check("TLS server: key in crypto_server, page served",
                   page.startswith("TLSv1.3") and "hello from Exo-OS" in page, page)
             for _ in range(2):
@@ -265,12 +281,16 @@ def main() -> int:
                 check(f"{victim} killed: network and policy are back", not wrong, str(wrong))
             out = vm.run("uptime")
             check("the machine still answers", bool(out), out)
-        shutil.copyfile(root, disk)
-        with Machine(args.iso, disk, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"e1000,{CARD}")) as vm:
-            wrong = works_again(vm.boot(), host)
-            check("e1000: TLS works, the policy holds", not wrong, str(wrong))
-            wrong = kill_and_check(vm, host, "e1000_driver")
-            check("e1000_driver killed: network and policy are back", not wrong, str(wrong))
+        # An old card, and the one of many PCs (82574L).
+        for card in ("e1000", "e1000e", "rtl8139"):
+            shutil.copyfile(root, disk)
+            # Most PCs have memory above 4 GiB, where some cards cannot write.
+            mem = "6G" if card == "rtl8139" else "2G"
+            with Machine(args.iso, disk, mem=mem, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"{card},{CARD}")) as vm:
+                wrong = works_again(vm.boot(), host)
+                check(f"{card}: TLS works, the policy holds", not wrong, str(wrong))
+                wrong = kill_and_check(vm, host, "e1000_driver")
+                check(f"{card}: driver killed, network and policy are back", not wrong, str(wrong))
     except (GuestError, OSError) as err:
         check("bench", False, str(err))
     disk.unlink(missing_ok=True)

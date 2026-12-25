@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 exo_syscall_abi = { package = "exo-srv-rt", path = "../../../libs/exo-srv-rt" }
-exo-os-drivers = { path = "../.." }
+exo-ps2-input = { path = "../ps2" }
 
 [features]
 default = []

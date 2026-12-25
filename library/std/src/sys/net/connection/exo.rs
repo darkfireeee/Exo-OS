@@ -1,15 +1,19 @@
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
-use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, ToSocketAddrs};
+use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sys::fd::FileDesc;
 use crate::sys::pal::syscall::{
     self, AF_INET, CLOCK_MONOTONIC, IP_MULTICAST_LOOP, IP_MULTICAST_TTL, IP_TTL, IPPROTO_IP,
     IPPROTO_TCP, POLLOUT, PollFd, RawTimeval, SO_BROADCAST, SO_ERROR, SO_LINGER, SO_RCVTIMEO,
-    SO_SNDTIMEO, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SockAddrIn, SysError, TCP_NODELAY,
+    SO_SNDTIMEO, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, RawSockAddr, SysError, TCP_NODELAY,
 };
 
 const SO_REUSEADDR: i32 = 2;
+const AF_INET6: i32 = 10;
+const IPPROTO_IPV6: i32 = 41;
+const IPV6_MULTICAST_LOOP: i32 = 19;
+const IPV6_V6ONLY: i32 = 26;
 use crate::sys::pal::{map_exo_err, unsupported};
 use crate::sys::{AsInner, FromInner, IntoInner};
 use crate::time::Duration;
@@ -123,23 +127,56 @@ impl Socket {
     }
 }
 
-fn to_sockaddr_in(addr: &SocketAddr) -> io::Result<SockAddrIn> {
-    match addr {
-        SocketAddr::V4(v4) => Ok(SockAddrIn {
-            sin_family: AF_INET as u16,
-            sin_port: v4.port().to_be(),
-            sin_addr: v4.ip().octets(),
-            sin_zero: [0u8; 8],
-        }),
-        SocketAddr::V6(_) => unsupported(),
-    }
+fn domain(addr: &SocketAddr) -> i32 {
+    if addr.is_ipv4() { AF_INET } else { AF_INET6 }
 }
 
-fn from_sockaddr_in(raw: &SockAddrIn) -> SocketAddr {
-    SocketAddr::V4(SocketAddrV4::new(
-        Ipv4Addr::from(raw.sin_addr),
-        u16::from_be(raw.sin_port),
-    ))
+fn to_raw(addr: &SocketAddr) -> RawSockAddr {
+    let mut raw = RawSockAddr::default();
+    raw.bytes[..2].copy_from_slice(&(domain(addr) as u16).to_ne_bytes());
+    raw.bytes[2..4].copy_from_slice(&addr.port().to_be_bytes());
+    match addr {
+        SocketAddr::V4(addr) => {
+            raw.bytes[4..8].copy_from_slice(&addr.ip().octets());
+            raw.size = 16;
+        }
+        SocketAddr::V6(addr) => {
+            raw.bytes[4..8].copy_from_slice(&addr.flowinfo().to_ne_bytes());
+            raw.bytes[8..24].copy_from_slice(&addr.ip().octets());
+            raw.bytes[24..].copy_from_slice(&addr.scope_id().to_ne_bytes());
+        }
+    }
+    raw
+}
+
+fn from_raw(raw: &RawSockAddr) -> SocketAddr {
+    let bytes = &raw.bytes;
+    let word = |at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    if u16::from_ne_bytes([bytes[0], bytes[1]]) != AF_INET6 as u16 {
+        return SocketAddrV4::new(Ipv4Addr::from(word(4)), port).into();
+    }
+    let mut ip = [0; 16];
+    ip.copy_from_slice(&bytes[8..24]);
+    SocketAddrV6::new(ip.into(), port, u32::from_ne_bytes(word(4)), u32::from_ne_bytes(word(24))).into()
+}
+
+/// Does `one` for each address, until it works. The error is the last one.
+fn first_good<A: ToSocketAddrs, T>(addr: A, mut one: impl FnMut(&SocketAddr) -> io::Result<T>) -> io::Result<T> {
+    let mut last_err = None;
+    for a in addr.to_socket_addrs()? {
+        match one(&a) {
+            Ok(done) => return Ok(done),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::InvalidInput)))
+}
+
+fn new_socket(addr: &SocketAddr, kind: i32) -> io::Result<Socket> {
+    let fd = syscall::socket(domain(addr), kind, 0).map_err(map_exo_err)?;
+    // SAFETY: a new descriptor, that nothing else owns.
+    Ok(unsafe { Socket::from_raw_fd(fd) })
 }
 
 #[derive(Debug)]
@@ -157,27 +194,11 @@ impl TcpStream {
     }
 
     pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
-        let mut last_err = None;
-        for a in addr.to_socket_addrs()? {
-            match to_sockaddr_in(&a) {
-                Ok(raw) => {
-                    let fd = match syscall::socket(AF_INET, SOCK_STREAM, 0) {
-                        Ok(fd) => fd,
-                        Err(e) => {
-                            last_err = Some(map_exo_err(e));
-                            continue;
-                        }
-                    };
-                    let sock = unsafe { Socket::from_raw_fd(fd) };
-                    match syscall::connect(sock.as_raw_fd(), &raw) {
-                        Ok(()) => return Ok(Self { inner: sock }),
-                        Err(e) => last_err = Some(map_exo_err(e)),
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::InvalidInput)))
+        first_good(addr, |a| {
+            let inner = new_socket(a, SOCK_STREAM)?;
+            syscall::connect(inner.as_raw_fd(), &to_raw(a)).map_err(map_exo_err)?;
+            Ok(Self { inner })
+        })
     }
 
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
@@ -187,11 +208,9 @@ impl TcpStream {
                 "cannot set a 0 duration timeout"
             ));
         }
-        let raw = to_sockaddr_in(addr)?;
-        let fd = syscall::socket(AF_INET, SOCK_STREAM, 0).map_err(map_exo_err)?;
-        let sock = unsafe { Socket::from_raw_fd(fd) };
+        let sock = new_socket(addr, SOCK_STREAM)?;
         sock.fd.set_nonblocking(true)?;
-        match syscall::connect(sock.as_raw_fd(), &raw) {
+        match syscall::connect(sock.as_raw_fd(), &to_raw(addr)) {
             Ok(()) => {}
             Err(e) if e == SysError::EINPROGRESS || e == SysError::EAGAIN => {
                 let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
@@ -267,15 +286,15 @@ impl TcpStream {
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        let mut raw = SockAddrIn::default();
+        let mut raw = RawSockAddr::default();
         syscall::getpeername(self.inner.as_raw_fd(), &mut raw).map_err(map_exo_err)?;
-        Ok(from_sockaddr_in(&raw))
+        Ok(from_raw(&raw))
     }
 
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-        let mut raw = SockAddrIn::default();
+        let mut raw = RawSockAddr::default();
         syscall::getsockname(self.inner.as_raw_fd(), &mut raw).map_err(map_exo_err)?;
-        Ok(from_sockaddr_in(&raw))
+        Ok(from_raw(&raw))
     }
 
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
@@ -374,54 +393,30 @@ impl TcpListener {
     }
 
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
-        let mut last_err = None;
-        for a in addr.to_socket_addrs()? {
-            match to_sockaddr_in(&a) {
-                Ok(raw) => {
-                    let fd = match syscall::socket(AF_INET, SOCK_STREAM, 0) {
-                        Ok(fd) => fd,
-                        Err(e) => {
-                            last_err = Some(map_exo_err(e));
-                            continue;
-                        }
-                    };
-                    let sock = unsafe { Socket::from_raw_fd(fd) };
-                    let reuse: i32 = 1;
-                    let _ = syscall::setsockopt(
-                        sock.as_raw_fd(),
-                        SOL_SOCKET,
-                        SO_REUSEADDR,
-                        &reuse.to_ne_bytes(),
-                    );
-                    if let Err(e) = syscall::bind(sock.as_raw_fd(), &raw) {
-                        last_err = Some(map_exo_err(e));
-                        continue;
-                    }
-                    if let Err(e) = syscall::listen(sock.as_raw_fd(), 128) {
-                        last_err = Some(map_exo_err(e));
-                        continue;
-                    }
-                    return Ok(Self { inner: sock });
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::InvalidInput)))
+        first_good(addr, |a| {
+            let inner = new_socket(a, SOCK_STREAM)?;
+            let fd = inner.as_raw_fd();
+            // Without it, the port may only have to wait for the connections of before.
+            let _ = syscall::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &1i32.to_ne_bytes());
+            syscall::bind(fd, &to_raw(a)).map_err(map_exo_err)?;
+            syscall::listen(fd, 128).map_err(map_exo_err)?;
+            Ok(Self { inner })
+        })
     }
 
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-        let mut raw = SockAddrIn::default();
+        let mut raw = RawSockAddr::default();
         syscall::getsockname(self.inner.as_raw_fd(), &mut raw).map_err(map_exo_err)?;
-        Ok(from_sockaddr_in(&raw))
+        Ok(from_raw(&raw))
     }
 
     pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        let mut peer = SockAddrIn::default();
+        let mut peer = RawSockAddr::default();
         let cfd = syscall::accept(self.inner.as_raw_fd(), Some(&mut peer)).map_err(map_exo_err)?;
         let stream = TcpStream {
             inner: unsafe { Socket::from_raw_fd(cfd) },
         };
-        Ok((stream, from_sockaddr_in(&peer)))
+        Ok((stream, from_raw(&peer)))
     }
 
     pub fn duplicate(&self) -> io::Result<TcpListener> {
@@ -446,12 +441,15 @@ impl TcpListener {
         Ok(self.inner.ttl.load(Ordering::Acquire))
     }
 
-    pub fn set_only_v6(&self, _only_v6: bool) -> io::Result<()> {
-        unsupported()
+    pub fn set_only_v6(&self, only_v6: bool) -> io::Result<()> {
+        let value = i32::from(only_v6).to_ne_bytes();
+        syscall::setsockopt(self.inner.as_raw_fd(), IPPROTO_IPV6, IPV6_V6ONLY, &value).map_err(map_exo_err)
     }
 
     pub fn only_v6(&self) -> io::Result<bool> {
-        unsupported()
+        let mut value = [0u8; 4];
+        syscall::getsockopt(self.inner.as_raw_fd(), IPPROTO_IPV6, IPV6_V6ONLY, &mut value).map_err(map_exo_err)?;
+        Ok(value != [0; 4])
     }
 
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
@@ -478,57 +476,41 @@ impl UdpSocket {
     }
 
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
-        let mut last_err = None;
-        for a in addr.to_socket_addrs()? {
-            match to_sockaddr_in(&a) {
-                Ok(raw) => {
-                    let fd = match syscall::socket(AF_INET, SOCK_DGRAM, 0) {
-                        Ok(fd) => fd,
-                        Err(e) => {
-                            last_err = Some(map_exo_err(e));
-                            continue;
-                        }
-                    };
-                    let sock = unsafe { Socket::from_raw_fd(fd) };
-                    match syscall::bind(sock.as_raw_fd(), &raw) {
-                        Ok(()) => return Ok(Self { inner: sock }),
-                        Err(e) => last_err = Some(map_exo_err(e)),
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::InvalidInput)))
+        first_good(addr, |a| {
+            let inner = new_socket(a, SOCK_DGRAM)?;
+            syscall::bind(inner.as_raw_fd(), &to_raw(a)).map_err(map_exo_err)?;
+            Ok(Self { inner })
+        })
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        let mut raw = SockAddrIn::default();
+        let mut raw = RawSockAddr::default();
         syscall::getpeername(self.inner.as_raw_fd(), &mut raw).map_err(map_exo_err)?;
-        Ok(from_sockaddr_in(&raw))
+        Ok(from_raw(&raw))
     }
 
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-        let mut raw = SockAddrIn::default();
+        let mut raw = RawSockAddr::default();
         syscall::getsockname(self.inner.as_raw_fd(), &mut raw).map_err(map_exo_err)?;
-        Ok(from_sockaddr_in(&raw))
+        Ok(from_raw(&raw))
     }
 
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut src = SockAddrIn::default();
+        let mut src = RawSockAddr::default();
         let n = syscall::recvfrom(self.inner.as_raw_fd(), buf, 0, Some(&mut src))
             .map_err(map_exo_err)?;
-        Ok((n, from_sockaddr_in(&src)))
+        Ok((n, from_raw(&src)))
     }
 
     pub fn peek_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut src = SockAddrIn::default();
+        let mut src = RawSockAddr::default();
         let n = syscall::recvfrom(self.inner.as_raw_fd(), buf, 2 /* MSG_PEEK */, Some(&mut src))
             .map_err(map_exo_err)?;
-        Ok((n, from_sockaddr_in(&src)))
+        Ok((n, from_raw(&src)))
     }
 
     pub fn send_to(&self, buf: &[u8], addr: &SocketAddr) -> io::Result<usize> {
-        let raw = to_sockaddr_in(addr)?;
+        let raw = to_raw(addr);
         syscall::sendto(self.inner.as_raw_fd(), buf, 0, Some(&raw)).map_err(map_exo_err)
     }
 
@@ -604,12 +586,15 @@ impl UdpSocket {
         Ok(self.inner.multicast_ttl_v4.load(Ordering::Acquire))
     }
 
-    pub fn set_multicast_loop_v6(&self, _val: bool) -> io::Result<()> {
-        unsupported()
+    pub fn set_multicast_loop_v6(&self, val: bool) -> io::Result<()> {
+        let value = i32::from(val).to_ne_bytes();
+        syscall::setsockopt(self.inner.as_raw_fd(), IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &value).map_err(map_exo_err)
     }
 
     pub fn multicast_loop_v6(&self) -> io::Result<bool> {
-        unsupported()
+        let mut value = [0u8; 4];
+        syscall::getsockopt(self.inner.as_raw_fd(), IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &mut value).map_err(map_exo_err)?;
+        Ok(value != [0; 4])
     }
 
     pub fn join_multicast_v4(&self, _addr: &Ipv4Addr, _iface: &Ipv4Addr) -> io::Result<()> {
@@ -665,17 +650,7 @@ impl UdpSocket {
     }
 
     pub fn connect<A: ToSocketAddrs>(&self, addr: A) -> io::Result<()> {
-        let mut last_err = None;
-        for a in addr.to_socket_addrs()? {
-            match to_sockaddr_in(&a) {
-                Ok(raw) => match syscall::connect(self.inner.as_raw_fd(), &raw) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => last_err = Some(map_exo_err(e)),
-                },
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::InvalidInput)))
+        first_good(addr, |a| syscall::connect(self.inner.as_raw_fd(), &to_raw(a)).map_err(map_exo_err))
     }
 }
 
@@ -685,6 +660,7 @@ pub struct LookupHost {
 
 const DNS_PORT: u16 = 53;
 const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_AAAA: u16 = 28;
 const DNS_CLASS_IN: u16 = 1;
 const DNS_FLAG_QR: u16 = 0x8000;
 const DNS_FLAG_TC: u16 = 0x0200;
@@ -707,13 +683,13 @@ fn lookup_etc_hosts(host: &str, port: u16) -> Vec<SocketAddr> {
         let Some(ip_tok) = tokens.next() else {
             continue;
         };
-        let Ok(ip) = ip_tok.parse::<Ipv4Addr>() else {
+        let Ok(ip) = ip_tok.parse::<IpAddr>() else {
             continue;
         };
         for alias in tokens {
             let trimmed_alias = alias.strip_suffix('.').unwrap_or(alias);
             if trimmed_alias.eq_ignore_ascii_case(host) {
-                let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
+                let sa = SocketAddr::new(ip, port);
                 if !out.contains(&sa) {
                     out.push(sa);
                 }
@@ -724,7 +700,7 @@ fn lookup_etc_hosts(host: &str, port: u16) -> Vec<SocketAddr> {
     out
 }
 
-fn load_resolv_nameservers() -> Vec<Ipv4Addr> {
+fn load_resolv_nameservers() -> Vec<IpAddr> {
     let mut servers = Vec::new();
     if let Ok(contents) = crate::fs::read_to_string("/etc/resolv.conf") {
         for raw_line in contents.lines() {
@@ -733,7 +709,7 @@ fn load_resolv_nameservers() -> Vec<Ipv4Addr> {
             let mut tokens = line.split_ascii_whitespace();
             if tokens.next() == Some("nameserver") {
                 if let Some(ip_str) = tokens.next() {
-                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                    if let Ok(ip) = ip_str.parse::<IpAddr>() {
                         if !servers.contains(&ip) {
                             servers.push(ip);
                             if servers.len() >= 4 {
@@ -747,7 +723,7 @@ fn load_resolv_nameservers() -> Vec<Ipv4Addr> {
     }
     if servers.is_empty() {
         // QEMU SLIRP default resolver fallback when /etc/resolv.conf is absent/empty.
-        servers.push(Ipv4Addr::new(10, 0, 2, 3));
+        servers.push(Ipv4Addr::new(10, 0, 2, 3).into());
     }
     servers
 }
@@ -765,7 +741,7 @@ fn next_dns_txid() -> u16 {
     if mixed == 0 { 0x4558 } else { mixed }
 }
 
-fn build_dns_a_query(host: &str, txid: u16) -> io::Result<Vec<u8>> {
+fn build_dns_query(host: &str, txid: u16, kind: u16) -> io::Result<Vec<u8>> {
     let trimmed = host.strip_suffix('.').unwrap_or(host);
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -787,7 +763,7 @@ fn build_dns_a_query(host: &str, txid: u16) -> io::Result<Vec<u8>> {
         pkt.extend_from_slice(bytes);
     }
     pkt.push(0); // Root label terminator
-    pkt.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+    pkt.extend_from_slice(&kind.to_be_bytes());
     pkt.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
     Ok(pkt)
 }
@@ -833,7 +809,7 @@ enum DnsParseOutcome {
     Malformed,
 }
 
-fn parse_dns_a_response(resp: &[u8], expected_txid: u16, port: u16) -> DnsParseOutcome {
+fn parse_dns_response(resp: &[u8], expected_txid: u16, port: u16) -> DnsParseOutcome {
     if resp.len() < 12 {
         return DnsParseOutcome::Malformed;
     }
@@ -885,14 +861,14 @@ fn parse_dns_a_response(resp: &[u8], expected_txid: u16, port: u16) -> DnsParseO
         if rdata_end > resp.len() {
             return DnsParseOutcome::Malformed;
         }
-        if rtype == DNS_TYPE_A && rclass == DNS_CLASS_IN && rdlen == 4 {
-            let ip = Ipv4Addr::new(
-                resp[rdata_start],
-                resp[rdata_start + 1],
-                resp[rdata_start + 2],
-                resp[rdata_start + 3],
-            );
-            let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
+        let data = &resp[rdata_start..rdata_end];
+        let ip = match rtype {
+            DNS_TYPE_A => <[u8; 4]>::try_from(data).ok().map(IpAddr::from),
+            DNS_TYPE_AAAA => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),
+            _ => None,
+        };
+        if let Some(ip) = ip.filter(|_| rclass == DNS_CLASS_IN) {
+            let sa = SocketAddr::new(ip, port);
             if !addrs.contains(&sa) {
                 addrs.push(sa);
             }
@@ -924,8 +900,8 @@ fn tcp_read_exact(stream: &TcpStream, mut buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn dns_query_tcp(server: Ipv4Addr, query: &[u8], txid: u16, port: u16) -> io::Result<Vec<SocketAddr>> {
-    let addr = SocketAddr::V4(SocketAddrV4::new(server, DNS_PORT));
+fn dns_query_tcp(server: IpAddr, query: &[u8], txid: u16, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let addr = SocketAddr::new(server, DNS_PORT);
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -941,7 +917,7 @@ fn dns_query_tcp(server: Ipv4Addr, query: &[u8], txid: u16, port: u16) -> io::Re
     }
     let mut resp = crate::vec![0u8; rx_len];
     tcp_read_exact(&stream, &mut resp)?;
-    match parse_dns_a_response(&resp, txid, port) {
+    match parse_dns_response(&resp, txid, port) {
         DnsParseOutcome::Addresses(addrs) if !addrs.is_empty() => Ok(addrs),
         _ => Err(io::Error::new(
             io::ErrorKind::Other,
@@ -950,12 +926,12 @@ fn dns_query_tcp(server: Ipv4Addr, query: &[u8], txid: u16, port: u16) -> io::Re
     }
 }
 
-fn dns_query_udp_or_tcp(server: Ipv4Addr, query: &[u8], txid: u16, port: u16) -> io::Result<Vec<SocketAddr>> {
-    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-    let sock = UdpSocket::bind(bind_addr)?;
+fn dns_query_udp_or_tcp(server: IpAddr, query: &[u8], txid: u16, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let any = if server.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    let sock = UdpSocket::bind(SocketAddr::new(any, 0))?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(1500)));
     let _ = sock.set_write_timeout(Some(Duration::from_millis(1500)));
-    let target = SocketAddr::V4(SocketAddrV4::new(server, DNS_PORT));
+    let target = SocketAddr::new(server, DNS_PORT);
     let mut resp = [0u8; DNS_MAX_UDP_PACKET];
 
     for _attempt in 0..2 {
@@ -963,7 +939,7 @@ fn dns_query_udp_or_tcp(server: Ipv4Addr, query: &[u8], txid: u16, port: u16) ->
             continue;
         }
         match sock.recv_from(&mut resp) {
-            Ok((n, _src)) => match parse_dns_a_response(&resp[..n], txid, port) {
+            Ok((n, _src)) => match parse_dns_response(&resp[..n], txid, port) {
                 DnsParseOutcome::Addresses(addrs) if !addrs.is_empty() => return Ok(addrs),
                 DnsParseOutcome::Truncated => return dns_query_tcp(server, query, txid, port),
                 DnsParseOutcome::NxDomain => {
@@ -983,11 +959,27 @@ fn dns_query_udp_or_tcp(server: Ipv4Addr, query: &[u8], txid: u16, port: u16) ->
     ))
 }
 
+/// Asks the network policy, that also lets this program reach what it answers. `None` if it has no say
+/// about this name: the servers of `/etc/resolv.conf` may still be allowed, or be on this machine.
+fn lookup_by_policy(host: &str, port: u16) -> Option<io::Result<Vec<SocketAddr>>> {
+    let mut found = [[0u8; 16]; 8];
+    match syscall::net_resolve(host, port, &mut found) {
+        Ok(count) => {
+            let ips = found.iter().take(count).map(|ip| Ipv6Addr::from(*ip).to_canonical());
+            Some(Ok(ips.map(|ip| SocketAddr::new(ip, port)).collect()))
+        }
+        Err(SysError::ENOENT) => Some(Err(io::Error::new(
+            io::ErrorKind::Other,
+            "failed to lookup address information: Name or service not known",
+        ))),
+        Err(_) => None,
+    }
+}
+
 pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        let mut v = Vec::with_capacity(1);
-        v.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-        return Ok(LookupHost { iter: v.into_iter() });
+    let found = |addrs: Vec<SocketAddr>| Ok(LookupHost { iter: addrs.into_iter() });
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return found(crate::vec![SocketAddr::new(ip, port)]);
     }
 
     let trimmed = host.strip_suffix('.').unwrap_or(host);
@@ -997,30 +989,27 @@ pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
 
     let hosts_matches = lookup_etc_hosts(trimmed, port);
     if !hosts_matches.is_empty() {
-        return Ok(LookupHost {
-            iter: hosts_matches.into_iter(),
-        });
+        return found(hosts_matches);
     }
 
     if trimmed.eq_ignore_ascii_case("localhost") {
-        let mut v = Vec::with_capacity(1);
-        v.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
-        return Ok(LookupHost { iter: v.into_iter() });
+        let local = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+        return found(local.map(|ip| SocketAddr::new(ip, port)).to_vec());
     }
 
-    let txid = next_dns_txid();
-    let query = build_dns_a_query(trimmed, txid)?;
-    let servers = load_resolv_nameservers();
+    if let Some(result) = lookup_by_policy(trimmed, port) {
+        return result.and_then(found);
+    }
+
     let mut last_err = None;
-    for server in servers {
-        match dns_query_udp_or_tcp(server, &query, txid, port) {
-            Ok(addrs) if !addrs.is_empty() => {
-                return Ok(LookupHost {
-                    iter: addrs.into_iter(),
-                });
+    for server in load_resolv_nameservers() {
+        for kind in [DNS_TYPE_A, DNS_TYPE_AAAA] {
+            let txid = next_dns_txid();
+            match dns_query_udp_or_tcp(server, &build_dns_query(trimmed, txid, kind)?, txid, port) {
+                Ok(addrs) if !addrs.is_empty() => return found(addrs),
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
             }
-            Ok(_) => {}
-            Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -1042,6 +1031,7 @@ impl TryFrom<&str> for LookupHost {
         let (host, port_str) = host_port
             .rsplit_once(':')
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
         let port: u16 = port_str
             .parse()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;

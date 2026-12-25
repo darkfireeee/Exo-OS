@@ -112,28 +112,28 @@ pub struct Sigaction {
     pub sa_mask: u64,
 }
 
-pub fn ignore_sigint() {
+/// Ctrl+C is for the program that runs, not for the shell. A command of the shell that writes to a
+/// connection or a pipe that nobody reads any more gets an error: the signal would end the shell.
+const SHELL_IGNORES: [u8; 2] = [2, 13]; // SIGINT, SIGPIPE
+
+fn set_disposition(signal: u8, handler: u64, flags: u32) {
     let _ = std::os::exo::sigaction_0syscall(
-        2,
+        signal,
         Some(std::os::exo::SigActionSlot {
-            handler_vaddr: 1, // SIG_IGN
-            flags: 0x1000_0000,
+            handler_vaddr: handler,
+            flags,
             _pad: 0,
             mask: 0,
             restorer: 0,
         }),
         None,
     );
-    let act = Sigaction {
-        sa_handler: 1, // SIG_IGN
-        sa_flags: 0x1000_0000, // SA_RESTART
-        sa_restorer: 0,
-        sa_mask: 0,
-    };
+    let act = Sigaction { sa_handler: handler, sa_flags: flags.into(), sa_restorer: 0, sa_mask: 0 };
+    // SAFETY: `act` is a `struct sigaction` of the kernel.
     unsafe {
         let _ = syscall::syscall4(
             syscall::SYS_RT_SIGACTION,
-            2, // SIGINT
+            signal.into(),
             &act as *const Sigaction as u64,
             0,
             8,
@@ -141,32 +141,16 @@ pub fn ignore_sigint() {
     }
 }
 
-pub fn restore_sigint() {
-    let _ = std::os::exo::sigaction_0syscall(
-        2,
-        Some(std::os::exo::SigActionSlot {
-            handler_vaddr: 0, // SIG_DFL
-            flags: 0,
-            _pad: 0,
-            mask: 0,
-            restorer: 0,
-        }),
-        None,
-    );
-    let act = Sigaction {
-        sa_handler: 0, // SIG_DFL
-        sa_flags: 0,
-        sa_restorer: 0,
-        sa_mask: 0,
-    };
-    unsafe {
-        let _ = syscall::syscall4(
-            syscall::SYS_RT_SIGACTION,
-            2, // SIGINT
-            &act as *const Sigaction as u64,
-            0,
-            8,
-        );
+pub fn ignore_signals() {
+    for signal in SHELL_IGNORES {
+        set_disposition(signal, 1, 0x1000_0000); // SIG_IGN, SA_RESTART
+    }
+}
+
+/// For a program that the shell starts.
+pub fn restore_signals() {
+    for signal in SHELL_IGNORES {
+        set_disposition(signal, 0, 0); // SIG_DFL
     }
 }
 

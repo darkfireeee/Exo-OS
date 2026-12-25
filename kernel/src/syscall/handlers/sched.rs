@@ -431,16 +431,8 @@ pub fn sys_sched_setaffinity(
     let (caller_pid, caller_euid, caller_priv) = caller_credentials();
     match with_target_tcb(pid, |pcb, tcb| {
         check_modify_permission(caller_pid, caller_euid, caller_priv, pcb)?;
-        tcb.set_cpu_affinity_mask(requested);
-        if !requested.test(tcb.current_cpu()) {
-            let cur_cpu = tcb.current_cpu();
-            tcb.request_preemption();
-            // SAFETY: scheduler per-CPU state is initialized before user syscalls run.
-            unsafe {
-                crate::scheduler::core::switch::notify_cpu_reschedule(cur_cpu.0 as usize);
-            }
-        }
-        Ok(0)
+        // A thread stays on its processor (`scheduler/smp/placement.rs`).
+        if requested.test(tcb.current_cpu()) { Ok(0) } else { Err(EINVAL) }
     }) {
         Ok(v) => v,
         Err(e) => e,

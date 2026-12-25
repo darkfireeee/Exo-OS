@@ -599,8 +599,29 @@ pub fn for_each_raw_entry(data: &[u8], mut f: impl FnMut(ObjectId, u8)) -> Exofs
     for_each_raw_name(data, |_, object, kind| f(object, kind))
 }
 
+/// Finds the names that a damaged directory list still has: `is_known` tells the identifiers of what
+/// exists. An identifier has 32 bytes: one that is known is not there by chance.
+pub fn salvage_names(data: &[u8], is_known: impl Fn(&ObjectId) -> bool) -> Vec<(&[u8], ObjectId, u8)> {
+    let mut names = Vec::new();
+    let mut at = size_of::<PathIndexHeader>();
+    while let Ok(entry) = read_entry(data.get(at..).unwrap_or_default()) {
+        let start = at + size_of::<PathIndexEntry>();
+        let name = data.get(start..start + usize::from(entry.name_len));
+        let object = ObjectId(entry.object_id);
+        match name.filter(|name| validate_component(name).is_ok() && is_known(&object)) {
+            Some(name) if names.try_reserve(1).is_ok() => {
+                names.push((name, object, entry.kind));
+                at = start + name.len();
+            }
+            // The length of this entry may be wrong: the next one can start anywhere.
+            _ => at += 1,
+        }
+    }
+    names
+}
+
 /// Same validity rules as `PathIndex::from_bytes`.
-fn for_each_raw_name(data: &[u8], mut f: impl FnMut(&[u8], ObjectId, u8)) -> ExofsResult<()> {
+pub(crate) fn for_each_raw_name(data: &[u8], mut f: impl FnMut(&[u8], ObjectId, u8)) -> ExofsResult<()> {
     let header = read_header(data)?;
     header.validate()?;
     let mut offset = size_of::<PathIndexHeader>();

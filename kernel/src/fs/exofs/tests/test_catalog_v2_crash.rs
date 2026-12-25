@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::support::{
+    as_version, spoil_entries,
     install_mock_disk, reset_state, FailMode, MockBlockDevice, OrderedOp,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
@@ -903,7 +904,7 @@ fn test_v1_conversion_crash_matrix() {
         write_blob_blocks_plaintext(&id, lba, &data, BS_4K_USIZE);
         mappings.push((
             id,
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: lba,
                 allocated_blocks: 1,
                 size_bytes: BS_4K_USIZE as u64,
@@ -965,7 +966,7 @@ fn test_v1_conversion_pending_zeros() {
         &[
             (
                 keep_id,
-                PersistedBlobMapping {
+                PersistedBlobMapping { checksum: 0,
                     base_lba: 2048,
                     allocated_blocks: 1,
                     size_bytes: BS_4K_USIZE as u64,
@@ -974,7 +975,7 @@ fn test_v1_conversion_pending_zeros() {
             ),
             (
                 marker_id,
-                PersistedBlobMapping {
+                PersistedBlobMapping { checksum: 0,
                     base_lba: SLOT_C_LBA_16_MIB,
                     allocated_blocks: 1,
                     size_bytes: 0,
@@ -1017,7 +1018,7 @@ fn test_v1_conversion_pending_zeros() {
     write_raw_v1_catalog(
         &[(
             legacy_id,
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: SLOT_C_LBA_16_MIB,
                 allocated_blocks: 1,
                 size_bytes: BS_4K_USIZE as u64,
@@ -1097,13 +1098,13 @@ fn test_copy_selection_a_newer() {
     write_blob_blocks_plaintext(&id_a, 2048, &data_a, BS_4K_USIZE);
     write_blob_blocks_plaintext(&id_b, 2049, &data_b, BS_4K_USIZE);
 
-    let map_a = PersistedBlobMapping {
+    let map_a = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
         allocated_blocks: 1,
         size_bytes: BS_4K_USIZE as u64,
         block_size: BS_4K,
     };
-    let map_b = PersistedBlobMapping {
+    let map_b = PersistedBlobMapping { checksum: 0,
         base_lba: 2049,
         allocated_blocks: 1,
         size_bytes: BS_4K_USIZE as u64,
@@ -1149,13 +1150,13 @@ fn test_copy_selection_b_newer() {
     write_blob_blocks_plaintext(&id_a, 2048, &data_a, BS_4K_USIZE);
     write_blob_blocks_plaintext(&id_b, 2049, &data_b, BS_4K_USIZE);
 
-    let map_a = PersistedBlobMapping {
+    let map_a = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
         allocated_blocks: 1,
         size_bytes: BS_4K_USIZE as u64,
         block_size: BS_4K,
     };
-    let map_b = PersistedBlobMapping {
+    let map_b = PersistedBlobMapping { checksum: 0,
         base_lba: 2049,
         allocated_blocks: 1,
         size_bytes: BS_4K_USIZE as u64,
@@ -1201,13 +1202,13 @@ fn test_copy_newest_damaged() {
     write_blob_blocks_plaintext(&id_a, 2048, &data_a, BS_4K_USIZE);
     write_blob_blocks_plaintext(&id_b, 2049, &data_b, BS_4K_USIZE);
 
-    let map_a = PersistedBlobMapping {
+    let map_a = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
         allocated_blocks: 1,
         size_bytes: BS_4K_USIZE as u64,
         block_size: BS_4K,
     };
-    let map_b = PersistedBlobMapping {
+    let map_b = PersistedBlobMapping { checksum: 0,
         base_lba: 2049,
         allocated_blocks: 1,
         size_bytes: BS_4K_USIZE as u64,
@@ -1272,6 +1273,7 @@ fn test_copy_both_damaged_refuse() {
     for lba in [COPY_A_LBA, COPY_B_LBA_NORMAL] {
         let mut blk = read_raw_block(lba);
         blk[45] ^= 0x55;
+        spoil_entries(&mut blk);
         write_raw_blocks(lba, &blk, BS_4K_USIZE);
     }
 
@@ -1297,7 +1299,7 @@ fn test_copy_unknown_version_refuse() {
 
     // Sub-case 1: Copy A valid v2, Copy B has EXOI magic + version 3 -> refused.
     let mut hdr_b = read_raw_block(COPY_B_LBA_NORMAL);
-    hdr_b[4..6].copy_from_slice(&3u16.to_le_bytes());
+    as_version(&mut hdr_b, 3);
     write_raw_blocks(COPY_B_LBA_NORMAL, &hdr_b, BS_4K_USIZE);
     let snap = dev.snapshot_storage();
     dev.clear_ordered_log();
@@ -1312,7 +1314,7 @@ fn test_copy_unknown_version_refuse() {
     // Sub-case 2: Copy A valid v2, Copy B has EXOI magic + version 1 -> refused.
     dev.restore_storage(&good_disk);
     let mut hdr_b1 = read_raw_block(COPY_B_LBA_NORMAL);
-    hdr_b1[4..6].copy_from_slice(&1u16.to_le_bytes());
+    as_version(&mut hdr_b1, 1);
     write_raw_blocks(COPY_B_LBA_NORMAL, &hdr_b1, BS_4K_USIZE);
     reset_ram_state();
     assert_eq!(
@@ -1323,7 +1325,7 @@ fn test_copy_unknown_version_refuse() {
     // Sub-case 3: Copy B valid v2, Copy A has EXOI magic + version 99 -> refused.
     dev.restore_storage(&good_disk);
     let mut hdr_a = read_raw_block(COPY_A_LBA);
-    hdr_a[4..6].copy_from_slice(&99u16.to_le_bytes());
+    as_version(&mut hdr_a, 99);
     write_raw_blocks(COPY_A_LBA, &hdr_a, BS_4K_USIZE);
     reset_ram_state();
     assert_eq!(
@@ -2225,7 +2227,7 @@ fn test_v2_reference_bytes() {
     let mappings = [
         (
             BlobId([0x11; 32]),
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: 2048,
                 allocated_blocks: 1,
                 size_bytes: 123,
@@ -2234,7 +2236,7 @@ fn test_v2_reference_bytes() {
         ),
         (
             BlobId([0x22; 32]),
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: 2049,
                 allocated_blocks: 2,
                 size_bytes: 5000,
@@ -2243,7 +2245,7 @@ fn test_v2_reference_bytes() {
         ),
         (
             BlobId([0x33; 32]),
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: 2051,
                 allocated_blocks: 3,
                 size_bytes: 12288,
@@ -2318,7 +2320,7 @@ fn test_v1_small_volume_too_big() {
     for i in 0..4_100u64 {
         mappings.push((
             test_blob_id(31_000 + i),
-            PersistedBlobMapping {
+            PersistedBlobMapping { checksum: 0,
                 base_lba: 192,
                 allocated_blocks: 0,
                 size_bytes: 0,
@@ -2356,7 +2358,7 @@ fn test_v1_damaged_copy_b_zero_refused() {
     // Copy A has a damaged v1 catalog (magic, version, or impossible counts) and
     // Copy B is all zero -> mount must be refused with zero disk writes.
     let id = test_blob_id(3201);
-    let map = PersistedBlobMapping {
+    let map = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
         allocated_blocks: 1,
         size_bytes: BS_4K as u64,
@@ -2422,7 +2424,7 @@ fn test_entry_overlaps_catalog_zone_refused() {
             "mapping_on_copy_a",
             vec![(
                 bad_id,
-                PersistedBlobMapping {
+                PersistedBlobMapping { checksum: 0,
                     base_lba: COPY_A_LBA + 10,
                     allocated_blocks: 2,
                     size_bytes: BS_4K as u64,
@@ -2435,7 +2437,7 @@ fn test_entry_overlaps_catalog_zone_refused() {
             "mapping_on_copy_b",
             vec![(
                 bad_id,
-                PersistedBlobMapping {
+                PersistedBlobMapping { checksum: 0,
                     base_lba: COPY_B_LBA_NORMAL + 5,
                     allocated_blocks: 2,
                     size_bytes: BS_4K as u64,

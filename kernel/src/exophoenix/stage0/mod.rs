@@ -33,7 +33,7 @@ pub use features::{
 };
 pub use hardware_scan::{
     b_device, b_device_count, calc_pool_r3_size, driver_blob_id, enumerate_pci_devices,
-    hash_and_store_madt, madt_hash, parse_facs_from_fadt, parse_stage0_acpi,
+    hash_and_store_madt, hash_madt, madt_hash, parse_facs_from_fadt, parse_stage0_acpi,
     PciDeviceRecord, Stage0AcpiSnapshot, MAX_B_DEVICES,
 };
 pub use isolation::{

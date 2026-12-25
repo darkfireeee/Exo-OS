@@ -38,8 +38,8 @@ pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 /// Synchronized with kernel/src/arch/x86_64/mod.rs::KERNEL_BASE.
 pub const KERNEL_HIGHER_HALF_BASE: u64 = 0xFFFF_FFFF_8000_0000;
 
-/// End of the memory mapped by the loader's page tables. Everything used after the switch to
-/// them (loader image, stack, kernel file, BootInfo) must be below.
+/// End of the memory that the kernel can read when it starts. All that is left for it (its file, BootInfo, page
+/// tables, root volume) must be below. The loader itself can be anywhere: see `paging::mapped_end`.
 pub const IDENTITY_MAP_END: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Maximum supported physical address (512 GB — practical x86_64 48-bit limit).

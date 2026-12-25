@@ -19,16 +19,15 @@
 //   5. KernelAddressSpace::init()      — kernel PML4
 //   6. memory_iface::init_memory_integration() — IPI TLB sender
 
-use crate::arch::x86_64::boot::multiboot2::{MmapEntry, Multiboot2Info, MMAP_AVAILABLE};
-use crate::arch::x86_64::boot::uefi::UefiMemoryMap;
+use crate::arch::x86_64::boot::multiboot2::{MmapEntry, Multiboot2Info};
 use crate::exophoenix::ssr;
 use crate::memory::core::AllocError;
-use crate::memory::core::{AllocFlags, Frame, PageFlags, PhysAddr, HUGE_PAGE_SIZE, PAGE_SIZE};
+use crate::memory::core::{AllocFlags, Frame, PageFlags, PhysAddr, ZoneType, HUGE_PAGE_SIZE, PAGE_SIZE, ZONE_DMA32_END};
 use crate::memory::physical::allocator::{
-    alloc_page, free_page, init_phase1_bitmap, init_phase2_free_region,
-    init_phase2b_buddy_free_region, init_phase2b_buddy_zone, init_phase3_slab_slub,
-    init_phase4_numa, register_slab_page_provider, SlabPageProvider, BOOTSTRAP_BITMAP,
+    alloc_page, free_page, init_phase1_bitmap, init_phase2_free_region, init_phase2b_buddy_free_region,
+    init_phase3_slab_slub, init_phase4_numa, register_slab_page_provider, SlabPageProvider, BOOTSTRAP_BITMAP, BUDDY,
 };
+use crate::memory::physical::frame::descriptor::{FrameDescriptorTable, FRAME_DESCRIPTORS};
 use crate::memory::virt::page_table::{
     phys_to_table_mut, read_cr3, write_cr3, FrameAllocatorForWalk, PageTableEntry,
 };
@@ -38,25 +37,6 @@ const _: () = assert!(
         >= crate::arch::constants::PHYSMAP_INITIAL_COVERAGE_BYTES,
     "physmap must cover at least CORR-76 initial memory"
 );
-
-// ─────────────────────────────────────────────────────────────────────────────
-// STATIC BITMAP FOR BUDDY ALLOCATOR (DMA32 zone — <4 GiB)
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// Covers up to 4 GiB of RAM:
-//   - Max pages: 4 GiB / 4 KiB = 1,048,576 pages
-//   - u64 words: ceil(1,048,576 / 64) = 16,384 → 128 KiB in .bss
-//
-// Allocated in .bss (zero-initialized by bootloader). BuddyZone::init()
-// resets it to 0xFF…FF (all-allocated) then add_free_range() clears
-// bits of genuinely free pages.
-const BUDDY_DMA32_BITMAP_WORDS: usize = 16_384;
-static mut BUDDY_DMA32_BITMAP: [u64; BUDDY_DMA32_BITMAP_WORDS] = [0u64; BUDDY_DMA32_BITMAP_WORDS];
-
-#[inline(always)]
-fn buddy_dma32_bitmap_ptr() -> *mut u64 {
-    core::ptr::addr_of_mut!(BUDDY_DMA32_BITMAP).cast::<u64>()
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PHYSICAL PAGE PROVIDER FOR SLAB (bootstrap)
@@ -106,16 +86,6 @@ impl FrameAllocatorForWalk for BootPageTableAllocator {
     fn free_frame(&self, frame: Frame) {
         BOOTSTRAP_BITMAP.free_frame(frame);
     }
-}
-
-#[inline]
-fn assert_buddy_has_free_frames(origin: &str) {
-    let free = crate::memory::physical::allocator::BUDDY.total_free_frames();
-    assert!(
-        free > 0,
-        "{}: buddy initialise sans aucune frame libre",
-        origin
-    );
 }
 
 fn install_extended_physmap(phys_end: PhysAddr) {
@@ -237,9 +207,6 @@ fn table_pointer_entry(phys: PhysAddr) -> PageTableEntry {
 /// Reserved up to 1 MiB for legacy BIOS/ISA.
 pub const PHYS_MEMORY_START: u64 = 0x0010_0000; // 1 MiB
 
-/// Maximum supported physical address (48-bit x86_64 PA).
-pub const PHYS_MEMORY_MAX: u64 = (1u64 << 48) - 1;
-
 // ── Physical kernel end (binary + boot stack) ─────────────────────────────────
 /// Returns page-aligned physical address immediately following BSP boot stack.
 ///
@@ -256,7 +223,8 @@ fn kernel_physical_end() -> u64 {
     }
     // &raw const does not dereference the pointer — no value access.
     // No unsafe needed: operation does not read memory.
-    let top = &raw const _exo_boot_stack_top as u64;
+    let top = crate::memory::VirtAddr::new(&raw const _exo_boot_stack_top as u64);
+    let top = crate::memory::core::kernel_virt_to_phys(top).as_u64();
     // Round up to next page (keeps a safety margin).
     (top + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1)
 }
@@ -331,243 +299,118 @@ pub unsafe fn init_memory_subsystem_multiboot2(info: &Multiboot2Info) {
     debug_assert!(info.mmap_count > 0, "Multiboot2 : mmap vide");
     debug_assert!(info.mmap_ptr != 0, "Multiboot2 : mmap_ptr nul");
 
-    // ── Phase 1: detect total physical range ──────────────────────────────────
-
     // SAFETY: mmap_ptr and mmap_count validated by multiboot2 parser.
     let entries =
         core::slice::from_raw_parts(info.mmap_ptr as *const MmapEntry, info.mmap_count as usize);
-
-    let mut phys_start = u64::MAX;
-    let mut phys_end = 0u64;
-    let mut region_count = 0usize;
-
-    for entry in entries {
-        let base = entry.base_addr;
-        let end = base + entry.length;
-
-        // Filter regions below 1 MiB (legacy BIOS / ISA)
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-        let base_adj = base.max(PHYS_MEMORY_START);
-
-        if base_adj < phys_start {
-            phys_start = base_adj;
-        }
-        if end > phys_end {
-            phys_end = end;
-        }
-
-        // Populate MEMORY_MAP
-        if region_count < MAX_MEMORY_REGIONS {
-            let rtype = e820_type_to_region_type(entry.entry_type);
-            MEMORY_MAP[region_count] = MemoryRegion {
-                base: base_adj,
-                size: end.saturating_sub(base_adj),
-                region_type: rtype,
-            };
-            region_count += 1;
-        }
-    }
-
-    MEMORY_REGION_COUNT = region_count;
-
-    if phys_start == u64::MAX || phys_end == 0 {
-        // No RAM found — unrecoverable condition
-        crate::arch::x86_64::halt_cpu();
-    }
-
-    // Align to pages
-    let phys_start_pa = PhysAddr::new(align_up(phys_start, PAGE_SIZE as u64));
-    let phys_end_pa = PhysAddr::new(align_down(phys_end, PAGE_SIZE as u64));
-
-    // ── Phase 1: initialize allocator bitmap ──────────────────────────────────
-    init_phase1_bitmap(phys_start_pa, phys_end_pa);
-
-    let (mod_start_raw, mod_end_raw) =
-        super::multiboot2::get_multiboot2_module().unwrap_or((0, 0));
-    let mod_start = align_down(mod_start_raw, PAGE_SIZE as u64);
-    let mod_end = align_up(mod_end_raw, PAGE_SIZE as u64);
-
-    // ── Phase 2: free all usable regions ──────────────────────────────────────
-    for entry in entries {
-        if entry.entry_type != MMAP_AVAILABLE {
-            continue;
-        }
-
-        let base = entry.base_addr;
-        let end = base + entry.length;
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-
-        let base_adj = align_up(base.max(kernel_physical_end()), PAGE_SIZE as u64);
-        let end_adj = align_down(end.min(PHYS_MEMORY_MAX), PAGE_SIZE as u64);
-        if base_adj >= end_adj {
-            continue;
-        }
-
-        for_each_usable_subrange_excluding_reserved(base_adj, end_adj, mod_start, mod_end, |s, e| {
-            init_phase2_free_region(PhysAddr::new(s), PhysAddr::new(e));
-        });
-    }
-    install_extended_physmap(phys_end_pa);
-
-    // ── Phase 2b: Initialize buddy allocator (DMA32 zone, < 4 GiB) ───────────
-    // Required by vmalloc/kalloc (allocations > 2 KiB: kernel stacks, etc.).
-    // Physmap must be operational (mapped in main.rs trampoline).
-    // SAFETY: Single-CPU. BUDDY_DMA32_BITMAP is 'static (BSS, infinite lifetime).
-    //         init_phase2b_buddy_zone initializes zone then mark_initialized().
-    init_phase2b_buddy_zone(
-        phys_start_pa,
-        phys_end_pa,
-        // SAFETY: mutable static in BSS, 'static lifetime ≥ buddy lifetime.
-        buddy_dma32_bitmap_ptr(),
-        BUDDY_DMA32_BITMAP_WORDS,
-    );
-    // Populate buddy with same free regions as bitmap.
-    for entry in entries {
-        if entry.entry_type != MMAP_AVAILABLE {
-            continue;
-        }
-
-        let base = entry.base_addr;
-        let end = base + entry.length;
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-
-        let base_adj = align_up(base.max(kernel_physical_end()), PAGE_SIZE as u64);
-        let end_adj = align_down(end.min(PHYS_MEMORY_MAX), PAGE_SIZE as u64);
-        if base_adj >= end_adj {
-            continue;
-        }
-
-        for_each_usable_subrange_excluding_reserved(base_adj, end_adj, mod_start, mod_end, |s, e| {
-            init_phase2b_buddy_free_region(PhysAddr::new(s), PhysAddr::new(e));
-        });
-    }
-    assert_buddy_has_free_frames("multiboot2");
-
-    // ── Phase 2.5: Register page provider for slab/slub ───────────────────────
-    // SAFETY: provider is 'static and Sync.
-    //         It uses buddy as soon as ready, and only falls back
-    //         to bootstrap bitmap prior to buddy initialization.
-    //         Must be called BEFORE init_phase3_slab_slub().
-    register_slab_page_provider(&KERNEL_SLAB_PROVIDER as *const dyn SlabPageProvider);
-    // ── Phase 3: Slab / SLUB ──────────────────────────────────────────────────
-    init_phase3_slab_slub();
-
-    // ── Phase 4: NUMA (node 0 by default if no ACPI topology yet) ─────────────
-    init_phase4_numa(0b0000_0001); // node 0 active
+    let regions = entries.iter().map(|e| (e.base_addr, e.length, e820_type_to_region_type(e.entry_type)));
+    // SAFETY: contract of this function.
+    unsafe { init_from_regions(regions, super::multiboot2::get_multiboot2_module()) };
 }
 
-/// Initializes the memory subsystem from an UEFI memory map.
-///
-/// Converts EFI descriptors into memory regions and calls buddy
-/// allocator init phases.
+/// All the phases of the allocators, whoever has started the machine. `regions` gives an address, a size and a
+/// type; `module` is what the boot loader has put in memory for the kernel.
 ///
 /// # Safety
-/// Same constraints as `init_memory_subsystem_multiboot2`.
-pub unsafe fn init_memory_subsystem_uefi(uefi_map: &UefiMemoryMap) {
-    let mut phys_start = u64::MAX;
-    let mut phys_end = 0u64;
-    let mut region_count = 0usize;
+/// As for [`init_memory_subsystem_multiboot2`]: once, with the real map of the machine.
+unsafe fn init_from_regions(regions: impl Iterator<Item = (u64, u64, MemoryRegionType)>, module: Option<(u64, u64)>) {
+    const PAGE: u64 = PAGE_SIZE as u64;
+    let kept = regions.filter_map(|(base, size, region_type)| {
+        let end = base.saturating_add(size);
+        let base = base.max(PHYS_MEMORY_START);
+        (base < end).then(|| MemoryRegion { base, size: end - base, region_type })
+    });
+    // SAFETY: a single processor, and nobody reads the map yet.
+    let map = unsafe { &mut *(&raw mut MEMORY_MAP) };
+    let count = map.iter_mut().zip(kept).map(|(place, region)| *place = region).count();
+    // SAFETY: as above.
+    unsafe { MEMORY_REGION_COUNT = count };
+    let map = &map[..count];
 
-    // ── First pass: detect bounds and populate MEMORY_MAP ─────────────────────
-    for desc in uefi_map.iter() {
-        let base = desc.physical_start;
-        let end = base + desc.number_of_pages * PAGE_SIZE as u64;
-
-        if end <= PHYS_MEMORY_START {
-            continue;
+    let mut ram_end = align_down(map.iter().filter(|r| r.is_usable()).map(MemoryRegion::end).max().unwrap_or(0), PAGE);
+    // What belongs to somebody already: all that is not usable, even where the firmware says both, the kernel,
+    // the window of ExoPhoenix, and the module.
+    let taken = |table: Option<(u64, u64)>| {
+        let ssr = (ssr::SSR_BASE, ssr::SSR_BASE + ssr::SSR_SIZE as u64);
+        let others = map.iter().filter(|r| !r.is_usable()).map(|r| (r.base, r.end()));
+        others.chain([Some((0, kernel_physical_end())), Some(ssr), module, table].into_iter().flatten())
+    };
+    let each_free = |ram_end: u64, table: Option<(u64, u64)>, f: &mut dyn FnMut(u64, u64)| {
+        for region in map.iter().filter(|r| r.is_usable()) {
+            for_each_hole(region.base, region.end().min(ram_end), || taken(table), &mut *f);
         }
-        let base_adj = base.max(PHYS_MEMORY_START);
+    };
 
-        if base_adj < phys_start {
-            phys_start = base_adj;
-        }
-        if end > phys_end {
-            phys_end = end;
-        }
-
-        if region_count < MAX_MEMORY_REGIONS {
-            let rtype = uefi_type_to_region_type(desc.mem_type);
-            MEMORY_MAP[region_count] = MemoryRegion {
-                base: base_adj,
-                size: end.saturating_sub(base_adj),
-                region_type: rtype,
-            };
-            region_count += 1;
-        }
-    }
-
-    MEMORY_REGION_COUNT = region_count;
-
-    if phys_start == u64::MAX || phys_end == 0 {
-        crate::arch::x86_64::halt_cpu();
-    }
-
-    let phys_start_pa = PhysAddr::new(align_up(phys_start, PAGE_SIZE as u64));
-    let phys_end_pa = PhysAddr::new(align_down(phys_end, PAGE_SIZE as u64));
-
-    // ── Phase 1: allocator bitmap ─────────────────────────────────────────────
-    init_phase1_bitmap(phys_start_pa, phys_end_pa);
-
-    // ── Phase 2: free conventional regions ────────────────────────────────────
-    for desc in uefi_map.iter() {
-        if !desc.is_usable() {
-            continue;
-        }
-
-        let base = desc.physical_start;
-        let end = base + desc.number_of_pages * PAGE_SIZE as u64;
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-
-        let base_adj = align_up(base.max(kernel_physical_end()), PAGE_SIZE as u64);
-        let end_adj = align_down(end.min(PHYS_MEMORY_MAX), PAGE_SIZE as u64);
-        if base_adj >= end_adj {
-            continue;
-        }
-
-        for_each_usable_subrange_excluding_ssr(base_adj, end_adj, |s, e| {
-            init_phase2_free_region(PhysAddr::new(s), PhysAddr::new(e));
+    // The table of pages, and one bit per page for each zone, at the end of the highest place that is large
+    // enough: the low memory is for the devices.
+    let (table_size, size, place) = loop {
+        let table_size = FrameDescriptorTable::size_for(ram_end);
+        let size = align_up(table_size + ram_end / PAGE / 8 + 16, PAGE);
+        let mut place = None;
+        each_free(ram_end, None, &mut |start, end| {
+            if end - start >= size && place.is_none_or(|(_, last)| end > last) {
+                place = Some((end - size, end));
+            }
         });
+        if let Some(place) = place {
+            break (table_size, size, place);
+        }
+        // A piece of memory is so far that the table would not fit: better without it than not at all.
+        ram_end = align_down(ram_end / 2, PAGE);
+        if ram_end == 0 {
+            // No memory: nothing can be done, and nobody to tell.
+            crate::arch::x86_64::halt_cpu();
+        }
+    };
+
+    init_phase1_bitmap(PhysAddr::new(PHYS_MEMORY_START), PhysAddr::new(ram_end));
+    each_free(ram_end, Some(place), &mut |start, end| init_phase2_free_region(PhysAddr::new(start), PhysAddr::new(end)));
+    // The tables of the firmware can be after the memory, and the registers of devices up to 4 GiB.
+    let is_read = |r: &&MemoryRegion| !matches!(r.region_type, MemoryRegionType::Reserved | MemoryRegionType::Bad);
+    let seen_end = map.iter().filter(is_read).map(MemoryRegion::end).fold(ZONE_DMA32_END as u64, u64::max);
+    install_extended_physmap(PhysAddr::new(align_up(seen_end, PAGE)));
+
+    let table = crate::memory::core::phys_to_virt(PhysAddr::new(place.0)).as_u64() as *mut u8;
+    // SAFETY: free memory, seen through the physical map, that `each_free` gives to nobody else.
+    unsafe {
+        core::ptr::write_bytes(table, 0, size as usize);
+        FRAME_DESCRIPTORS.init(table.cast(), (ram_end / PAGE) as usize);
     }
-    install_extended_physmap(phys_end_pa);
-    // ── Phase 2b: Buddy allocator (DMA32 zone, < 4 GiB) ──────────────────────
-    init_phase2b_buddy_zone(
-        phys_start_pa,
-        phys_end_pa,
-        buddy_dma32_bitmap_ptr(),
-        BUDDY_DMA32_BITMAP_WORDS,
-    );
-    for desc in uefi_map.iter() {
-        if !desc.is_usable() {
-            continue;
+    // Each zone starts at a multiple of its largest block, so that every block is aligned.
+    let low_end = ram_end.min(ZONE_DMA32_END as u64);
+    let mut bits = table.wrapping_add(table_size as usize).cast::<u64>();
+    for (zone, start, end) in [(ZoneType::Dma32, 0, low_end), (ZoneType::Normal, low_end, ram_end)] {
+        let words = ((end - start) / PAGE).div_ceil(64) as usize;
+        if words != 0 {
+            // SAFETY: inside the place taken above, `size` counts the bits of both zones.
+            unsafe { BUDDY.init_zone(zone, PhysAddr::new(start), PhysAddr::new(end), bits, words) };
+            bits = bits.wrapping_add(words);
         }
-        let base = desc.physical_start;
-        let end = base + desc.number_of_pages * PAGE_SIZE as u64;
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-        let base_adj = align_up(base.max(kernel_physical_end()), PAGE_SIZE as u64);
-        let end_adj = align_down(end.min(PHYS_MEMORY_MAX), PAGE_SIZE as u64);
-        if base_adj >= end_adj {
-            continue;
-        }
-        for_each_usable_subrange_excluding_ssr(base_adj, end_adj, |s, e| {
-            init_phase2b_buddy_free_region(PhysAddr::new(s), PhysAddr::new(e));
-        });
     }
-    assert_buddy_has_free_frames("uefi");
-    // ── Phase 2.5: Register page provider for slab/slub ───────────────────────
+    BUDDY.mark_initialized();
+    // SAFETY: the zones are ready, and this memory is free.
+    each_free(ram_end, Some(place), &mut |start, end| unsafe { init_phase2b_buddy_free_region(PhysAddr::new(start), PhysAddr::new(end)) });
+    assert!(BUDDY.total_free_frames() > 0, "no free memory");
+
+    // It uses the zones, and only falls back to the bitmap of the boot before they are ready.
     register_slab_page_provider(&KERNEL_SLAB_PROVIDER as *const dyn SlabPageProvider);
-    // ── Phase 3 & 4 ───────────────────────────────────────────────────────────
     init_phase3_slab_slub();
-    init_phase4_numa(0b0000_0001);
+    const FIRST_NODE: u8 = 1;
+    init_phase4_numa(FIRST_NODE);
+}
+
+/// Calls `f` with each part of `start..end` that no range of `taken` touches, in whole pages.
+fn for_each_hole<I: Iterator<Item = (u64, u64)>>(start: u64, end: u64, taken: impl Fn() -> I, f: &mut dyn FnMut(u64, u64)) {
+    const PAGE: u64 = PAGE_SIZE as u64;
+    let (mut start, end) = (align_up(start, PAGE), align_down(end, PAGE));
+    while start < end {
+        // The first range that is not entirely behind.
+        let next = taken().filter(|&(from, to)| from < to && to > start && from < end).min().unwrap_or((end, end));
+        let free_end = align_down(next.0, PAGE).min(end);
+        if start < free_end {
+            f(start, free_end);
+        }
+        start = align_up(next.1.min(end), PAGE);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -587,19 +430,6 @@ fn e820_type_to_region_type(e820_type: u32) -> MemoryRegionType {
     }
 }
 
-/// Converts an UEFI type to MemoryRegionType.
-#[inline]
-fn uefi_type_to_region_type(uefi_type: u32) -> MemoryRegionType {
-    // UEFI Memory types (EFI_MEMORY_TYPE)
-    match uefi_type {
-        7 => MemoryRegionType::Usable,          // EfiConventionalMemory
-        9 => MemoryRegionType::AcpiReclaimable, // EfiACPIReclaimMemory
-        10 => MemoryRegionType::AcpiNvs,        // EfiACPIMemoryNVS
-        11 => MemoryRegionType::Bad,            // EfiMemoryMappedIO → reserved
-        _ => MemoryRegionType::Reserved,
-    }
-}
-
 /// Rounds `n` up to alignment `align` (must be a power of 2).
 #[inline]
 const fn align_up(n: u64, align: u64) -> u64 {
@@ -611,62 +441,6 @@ const fn align_up(n: u64, align: u64) -> u64 {
 const fn align_down(n: u64, align: u64) -> u64 {
     n & !(align - 1)
 }
-
-/// Applies `f(start, end)` on usable subranges, explicitly excluding
-/// the ExoPhoenix SSR [SSR_BASE, SSR_BASE + SSR_SIZE).
-///
-/// Doc rule: this exclusion must be applied BEFORE any insertion into
-/// bitmap/buddy allocators to avoid accidental allocation of the SSR.
-#[inline]
-fn for_each_usable_subrange_excluding_ssr(start: u64, end: u64, mut f: impl FnMut(u64, u64)) {
-    if start >= end {
-        return;
-    }
-
-    let ssr_start = ssr::SSR_BASE;
-    let ssr_end = ssr::SSR_BASE + ssr::SSR_SIZE as u64;
-
-    // No overlap with SSR
-    if end <= ssr_start || start >= ssr_end {
-        f(start, end);
-        return;
-    }
-
-    // Lower part before SSR
-    if start < ssr_start {
-        f(start, ssr_start);
-    }
-
-    // Upper part after SSR
-    if end > ssr_end {
-        f(ssr_end, end);
-    }
-}
-
-/// Applies `f(start, end)` on usable subranges, excluding both
-/// the ExoPhoenix SSR and the Multiboot2 module range (rootfs ramdisk).
-#[inline]
-fn for_each_usable_subrange_excluding_reserved(
-    start: u64,
-    end: u64,
-    mod_start: u64,
-    mod_end: u64,
-    mut f: impl FnMut(u64, u64),
-) {
-    for_each_usable_subrange_excluding_ssr(start, end, |s1, e1| {
-        if mod_start >= mod_end || e1 <= mod_start || s1 >= mod_end {
-            f(s1, e1);
-        } else {
-            if s1 < mod_start {
-                f(s1, mod_start);
-            }
-            if e1 > mod_end {
-                f(mod_end, e1);
-            }
-        }
-    });
-}
-
 
 // ─────────────────────────────────────────────────────────────────────────────
 // INIT FROM EXO-BOOT (native UEFI)
@@ -730,6 +504,42 @@ struct ExoBootInfo {
     _pad_v2: [u8; 7],          // offset 6401
     nvme_controller_phys: u64, // offset 6408
     ahci_controller_phys: u64, // offset 6416
+    system_key: [u8; 32],      // offset 6424
+    security_version: u64,     // offset 6456
+}
+
+/// The random numbers that exo-boot has collected, for the place of the kernel.
+///
+/// # Safety
+/// `boot_info_phys` must be the address of a valid, mapped exo-boot BootInfo.
+pub unsafe fn exoboot_random(boot_info_phys: u64) -> u64 {
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
+    boot_info.entropy.as_chunks().0.iter().fold(0, |all, part| all ^ u64::from_le_bytes(*part))
+}
+
+/// Key and security version for the programs of the system (`security::integrity_check::system_files`).
+///
+/// # Safety
+/// `boot_info_phys` must be the address of a valid, mapped exo-boot BootInfo.
+pub unsafe fn exoboot_system_key(boot_info_phys: u64) -> ([u8; 32], u64) {
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
+    (boot_info.system_key, boot_info.security_version)
+}
+
+/// Root volume that exo-boot has put in memory, because the machine started from a USB stick: first
+/// and last address. Already excluded from the usable memory.
+///
+/// # Safety
+/// As for [`exoboot_system_key`].
+pub unsafe fn exoboot_root_in_memory(boot_info_phys: u64) -> Option<(u64, u64)> {
+    const SECTOR: u64 = 512;
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
+    let size = boot_info.exofs_root_sectors.checked_mul(SECTOR).filter(|&size| size != 0)?;
+    let end = boot_info.exofs_root_phys.checked_add(size)?;
+    (boot_info.boot_from_usb == 1 && boot_info.exofs_root_phys != 0).then_some((boot_info.exofs_root_phys, end))
 }
 
 /// Converts exo-boot `MemoryKind` (repr u32) to kernel `MemoryRegionType`.
@@ -769,126 +579,35 @@ pub unsafe fn init_memory_subsystem_exoboot(boot_info_phys: u64) {
         crate::arch::x86_64::halt_cpu();
     }
 
-    let count = (bi.memory_region_count as usize).min(MAX_MEMORY_REGIONS);
-    let mut phys_start = u64::MAX;
-    let mut phys_end = 0u64;
-    let mut region_count = 0usize;
+    let count = (bi.memory_region_count as usize).min(bi.memory_regions.len());
+    let regions = bi.memory_regions[..count].iter().map(|r| (r.base, r.length, exo_kind_to_region_type(r.kind)));
+    // SAFETY: contract of this function.
+    unsafe { init_from_regions(regions, None) };
+}
 
-    // ── First pass: physical bounds + populating MEMORY_MAP ────────────────────
-    for i in 0..count {
-        let r = &bi.memory_regions[i];
-        if r.length == 0 {
-            continue;
-        }
+#[cfg(test)]
+mod tests {
+    use super::for_each_hole;
+    extern crate std;
+    use std::vec::Vec;
 
-        let base = r.base;
-        let end = base + r.length;
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-
-        let base_adj = base.max(PHYS_MEMORY_START);
-
-        if base_adj < phys_start {
-            phys_start = base_adj;
-        }
-        if end > phys_end {
-            phys_end = end;
-        }
-
-        if region_count < MAX_MEMORY_REGIONS {
-            MEMORY_MAP[region_count] = MemoryRegion {
-                base: base_adj,
-                size: end.saturating_sub(base_adj),
-                region_type: exo_kind_to_region_type(r.kind),
-            };
-            region_count += 1;
-        }
+    fn holes(start: u64, end: u64, taken: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut found = Vec::new();
+        for_each_hole(start, end, || taken.iter().copied(), &mut |from, to| found.push((from, to)));
+        found
     }
 
-    MEMORY_REGION_COUNT = region_count;
-
-    if phys_start == u64::MAX || phys_end == 0 {
-        crate::arch::x86_64::halt_cpu();
+    #[test]
+    fn what_is_taken_is_never_given() {
+        const P: u64 = 4096;
+        assert_eq!(holes(0, 10 * P, &[]), [(0, 10 * P)]);
+        assert_eq!(holes(100, 10 * P - 1, &[]), [(P, 9 * P)], "only whole pages");
+        // In any order, one inside the other, and with a part of a page.
+        let taken = [(6 * P, 7 * P), (2 * P + 8, 3 * P + 8), (P, 5 * P), (4 * P, 4 * P)];
+        assert_eq!(holes(0, 10 * P, &taken), [(0, P), (5 * P, 6 * P), (7 * P, 10 * P)]);
+        assert_eq!(holes(0, 4 * P, &[(2 * P + 1, 2 * P + 2)]), [(0, 2 * P), (3 * P, 4 * P)]);
+        // Before, after, and all of it.
+        assert_eq!(holes(4 * P, 8 * P, &[(0, 4 * P), (8 * P, 9 * P)]), [(4 * P, 8 * P)]);
+        assert_eq!(holes(4 * P, 8 * P, &[(3 * P, u64::MAX)]), []);
     }
-
-    let phys_start_pa = PhysAddr::new(align_up(phys_start, PAGE_SIZE as u64));
-    let phys_end_pa = PhysAddr::new(align_down(phys_end, PAGE_SIZE as u64));
-
-    // ── Phase 1: allocator bitmap ─────────────────────────────────────────────
-    init_phase1_bitmap(phys_start_pa, phys_end_pa);
-
-    // ── Phase 2: free usable regions ──────────────────────────────────────────
-    for i in 0..count {
-        let r = &bi.memory_regions[i];
-        if r.length == 0 {
-            continue;
-        }
-
-        // ACPI tables stay where they are: they are parsed after this function, then read again.
-        if exo_kind_to_region_type(r.kind) != MemoryRegionType::Usable {
-            continue;
-        }
-
-        let base = r.base;
-        let end = base + r.length;
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-
-        let base_adj = align_up(base.max(kernel_physical_end()), PAGE_SIZE as u64);
-        let end_adj = align_down(end.min(PHYS_MEMORY_MAX), PAGE_SIZE as u64);
-        if base_adj >= end_adj {
-            continue;
-        }
-
-        for_each_usable_subrange_excluding_ssr(base_adj, end_adj, |s, e| {
-            init_phase2_free_region(PhysAddr::new(s), PhysAddr::new(e));
-        });
-    }
-    install_extended_physmap(phys_end_pa);
-
-    // ── Phase 2b: Buddy allocator (DMA32 zone, < 4 GiB) ──────────────────────
-    init_phase2b_buddy_zone(
-        phys_start_pa,
-        phys_end_pa,
-        buddy_dma32_bitmap_ptr(),
-        BUDDY_DMA32_BITMAP_WORDS,
-    );
-    for i in 0..count {
-        let r = &bi.memory_regions[i];
-        if r.length == 0 {
-            continue;
-        }
-        // ACPI tables stay where they are: they are parsed after this function, then read again.
-        if exo_kind_to_region_type(r.kind) != MemoryRegionType::Usable {
-            continue;
-        }
-        let base = r.base;
-        let end = base + r.length;
-        if end <= PHYS_MEMORY_START {
-            continue;
-        }
-        let base_adj = align_up(base.max(kernel_physical_end()), PAGE_SIZE as u64);
-        let end_adj = align_down(end.min(PHYS_MEMORY_MAX), PAGE_SIZE as u64);
-        if base_adj >= end_adj {
-            continue;
-        }
-        for_each_usable_subrange_excluding_ssr(base_adj, end_adj, |s, e| {
-            init_phase2b_buddy_free_region(PhysAddr::new(s), PhysAddr::new(e));
-        });
-    }
-    assert_buddy_has_free_frames("boot-info");
-
-    // ── Phase 2.5: Register page provider for slab/slub ───────────────────────
-    // SAFETY: provider is 'static and Sync.
-    //         It uses buddy as soon as ready, and only falls back
-    //         to bootstrap bitmap prior to buddy initialization.
-    register_slab_page_provider(&KERNEL_SLAB_PROVIDER as *const dyn SlabPageProvider);
-
-    // ── Phase 3: Slab / SLUB ──────────────────────────────────────────────────
-    init_phase3_slab_slub();
-
-    // ── Phase 4: NUMA (node 0 by default, topology refined after ACPI) ────────
-    init_phase4_numa(0b0000_0001);
 }

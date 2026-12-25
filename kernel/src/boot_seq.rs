@@ -26,8 +26,9 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 2b: Heap allocator (SLUB + large) ────────────────────────────
     crate::memory::heap::allocator::hybrid::init();
-    crate::memory::cow::init();
-    let _ = crate::arch::x86_64::apic::local_apic::init_lapic_fixmap_post_memory();
+    let has_controllers = crate::arch::x86_64::apic::local_apic::init_lapic_fixmap_post_memory()
+        && crate::arch::x86_64::apic::io_apic::move_to_fixmap();
+    assert!(has_controllers, "no memory to reach the interrupt controllers");
     debug_e9_byte(b'3');
     crate::arch::x86_64::boot_display::stage_ok("MEMORY");
 
@@ -35,8 +36,12 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::time::time_init();
     debug_e9_byte(b'4');
     crate::arch::x86_64::boot_display::stage_ok("TIME");
+    // Every processor has started, and every device that the kernel uses has an address of the kernel.
+    #[cfg(target_os = "none")]
+    crate::arch::x86_64::boot::high_half::leave_low_addresses();
 
     // ── Phase 2d: GI-03 drivers (IOMMU queues + kernel notifications) ────────
+    crate::drivers::silence_all_cards();
     crate::drivers::init();
     debug_e9_byte(b'D');
     crate::arch::x86_64::boot_display::stage_ok("DRIVERS");
@@ -58,14 +63,10 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     } else {
         1
     };
-    let sched_cpus = 1;
     crate::scheduler::init(&crate::scheduler::SchedInitParams {
-        nr_cpus: sched_cpus,
+        nr_cpus: total_cpus,
         nr_nodes: 1,
     });
-    if total_cpus > sched_cpus {
-        crate::scheduler::core::runqueue::init_percpu(total_cpus);
-    }
     debug_e9_byte(b'5');
 
     // ── Phase 3b: Bootstrap idle thread (BSP + APs already online) ─────────
@@ -95,16 +96,12 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 5: Security ──────────────────────────────────────────────────
     if !crate::security::is_security_ready() {
-        let mut kaslr_entropy = crate::arch::x86_64::cpu::tsc::read_tsc()
-            ^ crate::memory::core::layout::KERNEL_LOAD_PHYS_ADDR.rotate_left(17);
+        let mut entropy = crate::arch::x86_64::cpu::tsc::read_tsc();
         let mut rdrand = [0u8; 8];
         if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            kaslr_entropy ^= u64::from_le_bytes(rdrand);
+            entropy ^= u64::from_le_bytes(rdrand);
         }
-        crate::security::security_init(
-            kaslr_entropy,
-            crate::memory::core::layout::KERNEL_LOAD_PHYS_ADDR,
-        );
+        crate::security::security_init(entropy);
     }
     debug_e9_byte(b'7');
 
@@ -119,6 +116,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("SECURITY");
 
     crate::security::start_integrity_monitor();
+    crate::process::alarms::start();
 
     // ── Phase 5b: ExoPhoenix Stage0 (IOMMU blocking domain) ─────────────
     let _stage0_summary = crate::exophoenix::stage0::stage0_init_all_steps(true);
@@ -178,6 +176,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
         crate::syscall::net_bridge::net_bridge_preinit();
     }
     debug_e9_byte(b'@');
+    crate::journal::start();
     crate::arch::x86_64::boot_display::stage_ok("FS");
 
     // ── Phase 8: ExoPhoenix reference copy ──────────────────────────────────
@@ -217,6 +216,22 @@ fn debug_e9_usize(mut n: usize) {
     }
     for i in (0..len).rev() {
         debug_e9_byte(buf[i]);
+    }
+}
+
+/// Lets the other processors run programs. The caller goes idle next.
+pub fn start_other_cpus() {
+    use crate::arch::x86_64::{apic::ipi, disable_interrupts, smp};
+    let count = crate::scheduler::smp::nr_cpus();
+    if count <= 1 {
+        return;
+    }
+    smp::ready::remember_first();
+    disable_interrupts();
+    // SAFETY: end of boot: only this processor runs tasks, and its interrupts are off.
+    unsafe { smp::kernel_lock::start() };
+    for cpu in 1..count {
+        ipi::send_ipi_wakeup(smp::per_cpu(cpu).lapic_id as u32);
     }
 }
 

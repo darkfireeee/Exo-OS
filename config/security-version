@@ -1,0 +1,5 @@
+# Security version of the kernel and of the programs of the system, covered by their signature.
+#
+# Add 1 when a published version must never start again because of a flaw, and only then: once
+# a machine has started this version through exo-boot, it refuses every older one for good.
+1

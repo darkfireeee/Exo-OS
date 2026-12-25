@@ -3,13 +3,14 @@
 //! `listen`, and by the Arbiter as the reference copy it re-pushes after an
 //! Engine restart.
 
+use exo_wire::ip::Ip;
 use exo_wire::netpolicy::{AdmitEntry, ADMIT_KIND_ANY, ADMIT_NO_EXPIRY, ADMIT_PROTO_ANY};
 
 /// One admission. `expires_ms == u64::MAX` never expires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
     pub subject: u64,
-    pub ip: u32,
+    pub ip: Ip,
     pub port: u16,
     pub proto: u8,
     pub kind: u8,
@@ -54,6 +55,7 @@ impl Admission {
             pact: self.pact,
             _pad: 0,
             lifetime_secs,
+            _pad2: 0,
         })
     }
 
@@ -90,9 +92,11 @@ pub struct AdmissionTable<const N: usize> {
 }
 
 #[inline]
-fn hash(subject: u64, ip: u32, port: u16, proto: u8, kind: u8) -> u64 {
+fn hash(subject: u64, ip: Ip, port: u16, proto: u8, kind: u8) -> u64 {
+    let address = u128::from_ne_bytes(ip.0);
     let mut h = subject ^ 0x9E37_79B9_7F4A_7C15;
-    h = (h ^ ip as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ h >> 32 ^ (address >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h = (h ^ ((port as u64) << 16 | (proto as u64) << 8 | kind as u64))
         .wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^ (h >> 29)
@@ -106,7 +110,7 @@ impl<const N: usize> AdmissionTable<N> {
         }
     }
 
-    fn find(&self, subject: u64, ip: u32, port: u16, proto: u8, kind: u8) -> Option<usize> {
+    fn find(&self, subject: u64, ip: Ip, port: u16, proto: u8, kind: u8) -> Option<usize> {
         let mut i = hash(subject, ip, port, proto, kind) as usize & (N - 1);
         for _ in 0..N {
             match &self.slots[i] {
@@ -158,7 +162,7 @@ impl<const N: usize> AdmissionTable<N> {
     pub fn check(
         &self,
         subject: u64,
-        ip: u32,
+        ip: Ip,
         port: u16,
         proto: u8,
         kind: u8,
@@ -187,7 +191,7 @@ impl<const N: usize> AdmissionTable<N> {
                 break;
             }
         }
-        probe(0, 0, ADMIT_PROTO_ANY, ADMIT_KIND_ANY)
+        probe(Ip::ANY, 0, ADMIT_PROTO_ANY, ADMIT_KIND_ANY)
     }
 
     /// Remove every admission of `pact`. Returns how many were removed.
@@ -258,7 +262,7 @@ mod tests {
     fn adm(subject: u64, ip: u32, port: u16, proto: u8, kind: u8, expires_ms: u64) -> Admission {
         Admission {
             subject,
-            ip,
+            ip: if ip == 0 { Ip::ANY } else { Ip::v4(ip) },
             port,
             proto,
             kind,
@@ -288,48 +292,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            t.check(1, 10, 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
+            t.check(1, Ip::v4(10), 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
             Some(7)
         );
         assert_eq!(
-            t.check(1, 10, 80, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
+            t.check(1, Ip::v4(10), 80, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
             None
         );
         assert_eq!(
-            t.check(1, 10, 443, ADMIT_PROTO_UDP, ADMIT_KIND_CONNECT, 10),
+            t.check(1, Ip::v4(10), 443, ADMIT_PROTO_UDP, ADMIT_KIND_CONNECT, 10),
             None
         );
         assert_eq!(
-            t.check(1, 11, 0, ADMIT_PROTO_ICMP, ADMIT_KIND_CONNECT, 10),
+            t.check(1, Ip::v4(11), 0, ADMIT_PROTO_ICMP, ADMIT_KIND_CONNECT, 10),
             Some(7)
         );
         assert_eq!(
-            t.check(1, 11, 5, ADMIT_PROTO_ICMP, ADMIT_KIND_CONNECT, 10),
+            t.check(1, Ip::v4(11), 5, ADMIT_PROTO_ICMP, ADMIT_KIND_CONNECT, 10),
             Some(7)
         );
         assert_eq!(
-            t.check(2, 99, 1, ADMIT_PROTO_UDP, ADMIT_KIND_CONNECT, 10),
+            t.check(2, Ip::v4(99), 1, ADMIT_PROTO_UDP, ADMIT_KIND_CONNECT, 10),
             Some(7)
         );
         assert_eq!(
-            t.check(2, 0, 9, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 10),
+            t.check(2, Ip::ANY, 9, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 10),
             Some(7)
         );
         assert_eq!(
-            t.check(1, 0, 8443, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 10),
+            t.check(1, Ip::ANY, 8443, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 10),
             Some(7)
         );
         assert_eq!(
-            t.check(1, 0, 8444, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 10),
+            t.check(1, Ip::ANY, 8444, ADMIT_PROTO_TCP, ADMIT_KIND_LISTEN, 10),
             None
         );
         assert_eq!(
-            t.check(3, 10, 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
+            t.check(3, Ip::v4(10), 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
             None,
             "other subject"
         );
         assert_eq!(
-            t.check(0, 10, 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
+            t.check(0, Ip::v4(10), 443, ADMIT_PROTO_TCP, ADMIT_KIND_CONNECT, 10),
             None,
             "no subject"
         );
@@ -339,12 +343,12 @@ mod tests {
     fn expiry_refresh_and_reuse() {
         let mut t = AdmissionTable::<4>::new();
         t.insert(adm(1, 10, 443, 6, 0, 100), 0).unwrap();
-        assert_eq!(t.check(1, 10, 443, 6, 0, 99), Some(7));
-        assert_eq!(t.check(1, 10, 443, 6, 0, 100), None);
+        assert_eq!(t.check(1, Ip::v4(10), 443, 6, 0, 99), Some(7));
+        assert_eq!(t.check(1, Ip::v4(10), 443, 6, 0, 100), None);
         // Refresh keeps the later expiry.
         t.insert(adm(1, 10, 443, 6, 0, 500), 50).unwrap();
         t.insert(adm(1, 10, 443, 6, 0, 200), 60).unwrap();
-        assert_eq!(t.check(1, 10, 443, 6, 0, 400), Some(7));
+        assert_eq!(t.check(1, Ip::v4(10), 443, 6, 0, 400), Some(7));
         // Full table refuses, never evicts a live entry, but reuses expired ones.
         for ip in 11..14 {
             t.insert(adm(1, ip, 443, 6, 0, 1000), 0).unwrap();
@@ -354,7 +358,7 @@ mod tests {
             Err(InsertError::Full)
         );
         assert!(t.insert(adm(1, 20, 443, 6, 0, 2000), 1500).is_ok());
-        assert_eq!(t.check(1, 20, 443, 6, 0, 1600), Some(7));
+        assert_eq!(t.check(1, Ip::v4(20), 443, 6, 0, 1600), Some(7));
     }
 
     #[test]
@@ -368,9 +372,9 @@ mod tests {
         t.insert(other, 0).unwrap();
         assert_eq!(t.count_for(1, 7, 0), 5);
         assert_eq!(t.revoke_pact(7), 5);
-        assert_eq!(t.check(1, 1, 443, 6, 0, 0), None);
+        assert_eq!(t.check(1, Ip::v4(1), 443, 6, 0, 0), None);
         assert_eq!(
-            t.check(1, 50, 443, 6, 0, 0),
+            t.check(1, Ip::v4(50), 443, 6, 0, 0),
             Some(9),
             "a tombstone does not break the probe chain"
         );
@@ -381,13 +385,14 @@ mod tests {
     fn wire_round_trip_keeps_remaining_lifetime() {
         let e = AdmitEntry {
             subject: 5,
-            ip: 1,
+            ip: Ip([7; 16]),
             port: 2,
             proto: 6,
             kind: 0,
             pact: 3,
             _pad: 0,
             lifetime_secs: 300,
+            _pad2: 0,
         };
         let a = Admission::from_entry(&e, 1_000);
         assert_eq!(a.expires_ms, 301_000);
@@ -404,5 +409,25 @@ mod tests {
             forever.to_entry(u64::MAX - 1).unwrap().lifetime_secs,
             ADMIT_NO_EXPIRY
         );
+    }
+
+    /// The low bits of an IPv6 address must not be the only ones that count, nor an IPv4 address be taken
+    /// for the IPv6 one that ends in the same way.
+    #[test]
+    fn every_bit_of_an_address_counts() {
+        let good = Ip([0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1]);
+        let mut t = AdmissionTable::<256>::new();
+        let entry = Admission { ip: good, ..adm(1, 1, 443, 6, 0, u64::MAX) };
+        t.insert(entry, 0).unwrap();
+        assert_eq!(t.check(1, good, 443, 6, 0, 0), Some(7));
+        assert_eq!(t.check(1, Ip::v4(0x0A00_0001), 443, 6, 0, 0), None);
+        for bit in 0..128 {
+            let mut other = good;
+            other.0[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(t.check(1, other, 443, 6, 0, 0), None, "bit {bit}");
+            t.insert(Admission { ip: other, pact: 100 + bit as u16, ..entry }, 0).unwrap();
+        }
+        assert_eq!(t.check(1, good, 443, 6, 0, 0), Some(7));
+        assert_eq!(t.live(0).count(), 129);
     }
 }

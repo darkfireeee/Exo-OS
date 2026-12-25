@@ -3,6 +3,7 @@
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::net::IpAddr;
 use exo_syscall_abi as syscall;
 
 use crate::types::*;
@@ -34,7 +35,6 @@ pub const DT_DIR: u8 = 4;
 
 pub const TREE_MAX_DEPTH: usize = 4;
 
-pub const RM_MAX_DEPTH: usize = 8;
 
 pub const HISTORY_MAX: usize = 16;
 
@@ -60,17 +60,20 @@ pub const ANSI_EXEC: &[u8] = b"\x1b[1;32m";
 
 pub const ANSI_REVERSE: &[u8] = b"\x1b[7m";
 
+pub const SIGINT: u64 = 2;
 pub const SIGTERM: u64 = 15;
 
 pub const SIGKILL: u64 = 9;
 
 pub const AF_INET: u16 = 2;
+pub const AF_INET6: u16 = 10;
 
 pub const SOCK_STREAM: u64 = 1;
 
 pub const SOCK_RAW: u64 = 3;
 
 pub const IPPROTO_ICMP: u64 = 1;
+pub const IPPROTO_ICMPV6: u64 = 58;
 
 pub const EAGAIN: i64 = -11;
 
@@ -430,38 +433,25 @@ pub fn parse_u64(input: &[u8]) -> Option<u64> {
     Some(value)
 }
 
-pub fn parse_ipv4(input: &[u8]) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut part = 0usize;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= input.len() {
-        if i == input.len() || input[i] == b'.' {
-            if part >= out.len() || start == i {
-                return None;
-            }
-            let value = parse_u32(&input[start..i])?;
-            if value > 255 {
-                return None;
-            }
-            out[part] = value as u8;
-            part += 1;
-            start = i.saturating_add(1);
-        }
-        i += 1;
-    }
-    if part == 4 {
-        Some(out)
-    } else {
-        None
-    }
+/// `192.0.2.1` or `2001:db8::1`.
+pub fn parse_ip(input: &[u8]) -> Option<IpAddr> {
+    core::str::from_utf8(input).ok()?.parse().ok()
 }
 
-pub fn sockaddr_in(addr: [u8; 4], port: u16) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
+/// The domain of the sockets that reach an address.
+pub fn domain_of(addr: IpAddr) -> u64 {
+    if addr.is_ipv4() { AF_INET.into() } else { AF_INET6.into() }
+}
+
+/// `sockaddr_in` or `sockaddr_in6`.
+pub fn sockaddr(addr: IpAddr, port: u16) -> std::vec::Vec<u8> {
+    let mut out = std::vec![0u8; if addr.is_ipv4() { 16 } else { 28 }];
+    out[..2].copy_from_slice(&(domain_of(addr) as u16).to_ne_bytes());
     out[2..4].copy_from_slice(&port.to_be_bytes());
-    out[4..8].copy_from_slice(&addr);
+    match addr {
+        IpAddr::V4(addr) => out[4..8].copy_from_slice(&addr.octets()),
+        IpAddr::V6(addr) => out[8..24].copy_from_slice(&addr.octets()),
+    }
     out
 }
 
@@ -543,14 +533,8 @@ pub fn write_u32(mut value: u32) {
     write_bytes(&buf[pos..]);
 }
 
-pub fn write_ipv4(addr: [u8; 4]) {
-    write_u32(addr[0] as u32);
-    write_all(b".");
-    write_u32(addr[1] as u32);
-    write_all(b".");
-    write_u32(addr[2] as u32);
-    write_all(b".");
-    write_u32(addr[3] as u32);
+pub fn write_display(what: impl core::fmt::Display) {
+    write_all(std::format!("{what}").as_bytes());
 }
 
 pub fn push_u32(out: &mut [u8], len: &mut usize, mut value: u32) {
@@ -699,6 +683,7 @@ pub fn write_human_u64(mut value: u64) {
 }
 
 pub fn print_errno(prefix: &[u8], rc: i64) {
+    crate::shell::note_failure();
     write_bytes(prefix);
     write_all(b": errno ");
     write_i64(rc);

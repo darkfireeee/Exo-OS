@@ -49,6 +49,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-siv"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e08d0cdb774acd1e4dac11478b1a0c0d203134b2aab0ba25eb430de9b18f8b9"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "cmac",
+ "ctr",
+ "dbl",
+ "digest 0.10.7",
+ "zeroize",
+]
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -207,6 +223,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmac"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8543454e3c3f5126effff9cd44d562af4e31fb8ce1cc0d3dcd8f084515dbc1aa"
+dependencies = [
+ "cipher",
+ "dbl",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -286,6 +313,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -353,6 +381,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "dbl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd2735a791158376708f9347fe8faba9667589d82427ef3aed6794a8981de3d9"
+dependencies = [
+ "generic-array",
 ]
 
 [[package]]
@@ -556,6 +593,7 @@ name = "exo-e1000-driver"
 version = "0.2.0"
 dependencies = [
  "exo-network-common",
+ "exo-realtek",
  "exo-srv-rt",
 ]
 
@@ -564,6 +602,7 @@ name = "exo-exosh"
 version = "0.2.0"
 dependencies = [
  "exo-libc",
+ "exo-shell",
  "exo-syscall-abi",
  "exo-tls-client",
  "wayland-backend",
@@ -580,6 +619,10 @@ dependencies = [
  "exo-syscall-abi",
  "spin",
 ]
+
+[[package]]
+name = "exo-fat"
+version = "0.1.0"
 
 [[package]]
 name = "exo-fat-server"
@@ -639,6 +682,7 @@ dependencies = [
 name = "exo-kernel-signer"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "exo-verity",
  "getrandom",
 ]
@@ -693,6 +737,7 @@ name = "exo-net-policy-server"
 version = "0.2.0"
 dependencies = [
  "exo-netpolicy",
+ "exo-nts",
  "exo-syscall",
  "exo-syscall-abi",
  "exo-tls-client",
@@ -714,10 +759,20 @@ version = "0.2.0"
 name = "exo-network-server"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "exo-netpolicy",
  "exo-syscall-abi",
  "smoltcp",
  "spin",
+]
+
+[[package]]
+name = "exo-nts"
+version = "0.2.0"
+dependencies = [
+ "aes-siv",
+ "hmac 0.13.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -761,6 +816,7 @@ dependencies = [
  "exo-phoenix-ssr",
  "exo-spin",
  "exo-types",
+ "exo-verity",
  "exo-virtio-blk",
  "exo-wire",
  "hashbrown",
@@ -801,6 +857,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "exo-realtek"
+version = "0.2.0"
+
+[[package]]
 name = "exo-ring1-unit"
 version = "0.2.0"
 dependencies = [
@@ -838,6 +898,10 @@ version = "0.2.0"
 dependencies = [
  "exo-syscall-abi",
 ]
+
+[[package]]
+name = "exo-shell"
+version = "0.2.0"
 
 [[package]]
 name = "exo-shield"
@@ -961,7 +1025,7 @@ version = "0.2.0"
 name = "exo-usb-hid"
 version = "0.2.0"
 dependencies = [
- "exo-os-drivers",
+ "exo-ps2-input",
  "exo-srv-rt",
 ]
 
@@ -969,10 +1033,11 @@ dependencies = [
 name = "exo-usb-server"
 version = "0.2.0"
 dependencies = [
+ "exo-alloc",
+ "exo-fat",
  "exo-os-drivers",
  "exo-syscall-abi",
  "exo-usb-hid",
- "spin",
 ]
 
 [[package]]
@@ -1135,9 +1200,9 @@ checksum = "43a3c133739dddd0d2990f9a4bdf8eb4b21ef50e4851ca85ab661199821d510e"
 
 [[package]]
 name = "heapless"
-version = "0.8.0"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
  "hash32",
  "stable_deref_trait",
@@ -1763,9 +1828,9 @@ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
 name = "smoltcp"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dad095989c1533c1c266d9b1e8d70a1329dd3723c3edac6d03bbd67e7bf6f4bb"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",

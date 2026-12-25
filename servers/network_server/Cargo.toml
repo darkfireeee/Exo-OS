@@ -21,5 +21,6 @@ baremetal-bin = []
 [dependencies]
 spin.workspace = true
 smoltcp.workspace = true
+blake3.workspace = true
 exo-syscall-abi = { path = "../syscall_abi" }
 exo-netpolicy = { path = "../../libs/exo-netpolicy", default-features = false }

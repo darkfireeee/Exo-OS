@@ -15,6 +15,9 @@ pub use host::{cat, echo, ls, mkdir, rm, rmdir, touch};
 #[cfg(any(target_os = "none", target_os = "exo"))]
 pub mod bare;
 
+#[cfg(not(target_os = "none"))]
+pub mod filters;
+
 #[cfg(target_os = "none")]
 #[macro_export]
 macro_rules! exo_command {

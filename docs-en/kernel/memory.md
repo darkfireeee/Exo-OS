@@ -37,7 +37,7 @@
 | `protection/` | `protection` | Hardware protections & user-copy helpers: `nx.rs`, `smep.rs`, `smap.rs`, `pku.rs`, `umip.rs` (`copy_from_user`, `copy_to_user`, `zero_user`, `nx_page_flags`) |
 | `integrity/` | `integrity` | `canary.rs`, `guard_pages.rs`, `sanitizer.rs` (KASAN-lite: `kasan_on_alloc`, `kasan_on_free`, `kasan_check_access`) |
 | `numa.rs` | `numa` | Single-file façade re-exporting `physical/numa/` (`NUMA_NODES`, `NumaPolicy`, `closest_node`, `numa_distance`) |
-| `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`), `oom_killer.rs`, `shrinker.rs` |
+| `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`), `shrinker.rs` |
 
 ---
 
@@ -54,13 +54,17 @@ All boundaries are verified at compile time with `const _: () = assert!(...)`.
 | **Physmap** (`PHYS_MAP_BASE`) | `0xFFFF_8000_0000_0000` | `0xFFFF_C000_0000_0000` | 64 TiB (`1 GiB` initial boot coverage) |
 | **vmalloc** (`VMALLOC_BASE`) | `0xFFFF_C000_0000_0000` | `0xFFFF_E000_0000_0000` | 32 TiB |
 | **Modules** (`MODULES_BASE`) | `0xFFFF_E000_0000_0000` | `0xFFFF_E800_0000_0000` | 8 TiB |
-| **Fixmap** (`FIXMAP_BASE`) | `0xFFFF_E800_0000_0000` | `0xFFFF_F000_0000_0000` | 1 TiB (16 reserved slots, allocated top-down) |
+| **Fixmap** (`FIXMAP_BASE`) | `0xFFFF_E800_0000_0000` | `0xFFFF_F000_0000_0000` | 1 TiB (26 reserved slots, allocated top-down) |
 | **Kernel heap** (`KERNEL_HEAP_START`) | `0xFFFF_F000_0000_0000` | `0xFFFF_F100_0000_0000` | 1 TiB |
 | **IPC ring map** (`IPC_RING_MAP_BASE`) | `0xFFFF_F100_0000_0000` | `0xFFFF_F200_0000_0000` | 256 GiB |
 | **DMA map** (`DMA_MAP_BASE`) | `0xFFFF_F200_0000_0000` | `0xFFFF_F300_0000_0000` | 256 GiB |
-| **Kernel image** (`KERNEL_START`) | `0xFFFF_FFFF_8000_0000` | `0xFFFF_FFFF_FFFF_F000` | 2 GiB max (loaded at phys `0x0010_0000`) |
+| **Kernel image** (`KERNEL_REGION_START`) | `0xFFFF_FF80_0000_0000` | end | 512 GiB: the image is at a random multiple of 2 MiB in it (loaded and linked at phys `0x0010_0000`, 128 MiB max) |
 
-**Reserved fixmap slots:** `0` LAPIC, `1` IOAPIC, `2..3` ACPI, `4` HPET, `5` temporary page-table mapping, `6..13` Intel VT-d DRHD units, `14` QEMU `edu` MMIO.
+**Reserved fixmap slots:** `0` LAPIC, `2..3` ACPI, `4` HPET, `5` temporary page-table mapping, `6..13` Intel VT-d DRHD units, `14` QEMU `edu` MMIO, `15..16` NIC under test, `18..25` I/O APICs.
+
+**Where the kernel runs.** `arch/x86_64/boot/high_half.rs` moves the kernel before anything else: it draws a place, makes the page tables that the kernel keeps, and adds the same amount (the *slide*) to each pointer of `.relr.dyn`. Memory does not move, so a physical address in the image is `kernel_virt_to_phys(address)`. The code and the constants are read-only, and nothing else can be executed. Once every processor has started, `leave_low_addresses()` gives the whole low half to programs: a physical address used as a pointer faults.
+
+**What a program has of the kernel (KPTI).** While a program runs, its thread has a table of its own (`page_table/kpti_split.rs`): the memory of the program, the last page of its kernel stack, and the *entry area* that all threads share: `.text.entry`, the IDT, and for each processor its GDT, TSS, per-CPU data and the last page of its interrupt stacks. Code that runs with this table must be in the section `.text.entry`: the kernel refuses to start otherwise.
 
 ---
 
@@ -90,13 +94,13 @@ All boundaries are verified at compile time with `const _: () = assert!(...)`.
 pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u64)])
 ```
 
-1. **Phase 1 — Physical:** `init_phase1_bitmap` (activates `EmergencyPool` first) → `init_phase2_free_region` per free range → `init_phase3_slab_slub` → `cow::init()` → `init_phase4_numa(0xFF)`.
+1. **Phase 1 — Physical:** done by `arch/x86_64/boot/memory_map.rs::init_from_regions`: it takes room for the table of pages (8 bytes per page) and for the bitmaps at the end of the highest free range, maps the memory, then gives the free ranges to two zones, below and above 4 GiB. Programs start with the memory above; the memory of drivers (`SYS_DMA_ALLOC`) always comes from below, because many devices cannot write above.
 2. **Phase 2 — Virtual (external):** `arch/` calls `virt::address_space::kernel::KERNEL_AS.init(pml4_phys)` after the boot PML4 is ready, then registers the swap-in provider via `virt::fault::swap_in::register_backend_swap_provider()`.
 3. **Phase 3 — Heap:** `#[global_allocator]` (`KernelAllocator`) is statically linked; delegates allocations up to `2 KiB` to SLUB, up to `4 KiB` to one physical page, and larger ones to `vmalloc` (at most `4096` live blocks, `16 MiB` each).
 4. **Phase 4 — DMA:** `dma::init()`.
 5. **Phase 5 — Protection:** `protection::init()` (NX / SMEP / SMAP / PKU).
 6. **Phase 6 — Integrity:** `integrity::init()` (canary / guard pages / KASAN-lite).
-7. **Phase 7 — Utils:** `utils::init()` (futex table, OOM killer, shrinkers).
+7. **Phase 7 — Utils:** `utils::init()` (futex table, shrinkers). When user memory runs out, `process/oom.rs` kills the program that holds the most; 1/64 of the memory (8 to 64 MiB) is kept for the kernel.
 8. **Phase 8 — NUMA:** `numa::init()`.
 
 ---

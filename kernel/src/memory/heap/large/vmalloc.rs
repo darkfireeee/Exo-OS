@@ -2,7 +2,7 @@
 //
 // Allocator for large kernel allocations (> 2048 bytes).
 // Uses the space VMALLOC_BASE -> VMALLOC_BASE + VMALLOC_SIZE.
-// Each allocation is prefixed by a VmallocHeader (64 bytes, cacheline-aligned).
+// Each allocation is preceded by a VmallocHeader (64 bytes, cacheline-aligned).
 //
 // LAYER 0 — no dependencies on scheduler/ipc/fs/process.
 // Only internal dependency: physical::allocator::buddy, core::layout, core::types.
@@ -16,7 +16,7 @@ use crate::memory::core::layout::PHYS_MAP_BASE;
 use crate::memory::core::types::{AllocError, AllocFlags, Frame, PhysAddr};
 use crate::memory::core::BUDDY_MAX_ORDER;
 use crate::memory::physical::allocator::buddy::{alloc_pages, free_pages};
-use spin::Mutex;
+use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VMALLOC ALLOCATION HEADER
@@ -54,81 +54,22 @@ pub struct VmallocHeader {
 const _: () = assert!(core::mem::size_of::<VmallocHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<VmallocHeader>() == 64);
 
-const VMALLOC_REGISTRY_CAP: usize = 4096;
-
-#[derive(Clone, Copy)]
-struct VmallocRegistryEntry {
-    user_addr: u64,
-    header_addr: u64,
+/// Finds the header of an allocation, which is always just before the pointer given to the
+/// caller. The page of the header is marked in `FRAME_DESCRIPTORS`: no other memory passes for
+/// an allocation, whatever it contains, and a pointer is only good once.
+fn header_of(user_addr: u64) -> Option<(NonNull<VmallocHeader>, Frame)> {
+    let header_addr = user_addr.checked_sub(core::mem::size_of::<VmallocHeader>() as u64)?;
+    let phys = header_addr.checked_sub(PHYS_MAP_BASE.as_u64())?;
+    let frame = Frame::from_phys_addr(PhysAddr::new(phys));
+    if user_addr % 64 != 0
+        || !FRAME_DESCRIPTORS.find(frame).is_some_and(|entry| entry.flags().contains(FrameFlags::HEAP_HEADER))
+    {
+        return None;
+    }
+    let header = NonNull::new(header_addr as *mut VmallocHeader)?;
+    // SAFETY: a page of a live allocation, aligned (checked above).
+    header_metadata_valid(unsafe { header.as_ref() }, user_addr).then_some((header, frame))
 }
-
-impl VmallocRegistryEntry {
-    const EMPTY: Self = Self {
-        user_addr: 0,
-        header_addr: 0,
-    };
-
-    #[inline]
-    fn is_empty(self) -> bool {
-        self.user_addr == 0
-    }
-}
-
-struct VmallocRegistry {
-    entries: [VmallocRegistryEntry; VMALLOC_REGISTRY_CAP],
-}
-
-impl VmallocRegistry {
-    const fn new() -> Self {
-        Self {
-            entries: [VmallocRegistryEntry::EMPTY; VMALLOC_REGISTRY_CAP],
-        }
-    }
-
-    fn insert(&mut self, user_addr: u64, header_addr: u64) -> bool {
-        let mut free_slot = None;
-        for idx in 0..self.entries.len() {
-            let entry = self.entries[idx];
-            if entry.user_addr == user_addr {
-                self.entries[idx].header_addr = header_addr;
-                return true;
-            }
-            if entry.is_empty() && free_slot.is_none() {
-                free_slot = Some(idx);
-            }
-        }
-        if let Some(idx) = free_slot {
-            self.entries[idx] = VmallocRegistryEntry {
-                user_addr,
-                header_addr,
-            };
-            return true;
-        }
-        false
-    }
-
-    fn lookup(&self, user_addr: u64) -> Option<u64> {
-        for entry in &self.entries {
-            if entry.user_addr == user_addr {
-                return Some(entry.header_addr);
-            }
-        }
-        None
-    }
-
-    fn remove(&mut self, user_addr: u64) -> Option<u64> {
-        for entry in &mut self.entries {
-            if entry.user_addr == user_addr {
-                let header_addr = entry.header_addr;
-                *entry = VmallocRegistryEntry::EMPTY;
-                return Some(header_addr);
-            }
-        }
-        None
-    }
-}
-
-static VMALLOC_REGISTRY: Mutex<VmallocRegistry> = Mutex::new(VmallocRegistry::new());
 
 // ─────────────────────────────────────────────────────────────────────────────
 // INTERNAL VMALLOC ALLOCATOR
@@ -197,7 +138,7 @@ fn order_for_pages(pages: usize) -> u32 {
 }
 
 #[inline]
-fn header_metadata_valid(header: &VmallocHeader, header_addr: u64) -> bool {
+fn header_metadata_valid(header: &VmallocHeader, user_addr: u64) -> bool {
     if header.magic != VMALLOC_MAGIC || header.state != HEADER_ALIVE {
         return false;
     }
@@ -212,7 +153,8 @@ fn header_metadata_valid(header: &VmallocHeader, header_addr: u64) -> bool {
     if header.phys_base & (PAGE_SIZE as u64 - 1) != 0 {
         return false;
     }
-    if PHYS_MAP_BASE.as_u64().saturating_add(header.phys_base) != header_addr {
+    let block = PHYS_MAP_BASE.as_u64().saturating_add(header.phys_base);
+    if block.saturating_add(user_offset_for(header.alignment) as u64) != user_addr {
         return false;
     }
     let expected_pages = pages_needed(header.user_size, header.alignment);
@@ -265,12 +207,12 @@ pub fn kalloc_aligned(
     // Obtain virtual address via physmap.
     let virt_base = phys_to_virt(phys_base);
 
-    // SAFETY: The physmap completely covers physical RAM.
-    // `virt_base` is the start of the mapped region for these frames.
-    let header_ptr = virt_base.as_u64() as *mut VmallocHeader;
+    // The user object starts at the requested alignment, the header just before it.
+    let user_ptr = virt_base.as_u64() + user_offset_for(eff_align) as u64;
+    let header_ptr = (user_ptr - core::mem::size_of::<VmallocHeader>() as u64) as *mut VmallocHeader;
 
-    // Initialize header.
-    // SAFETY: Region is freshly allocated, uninitialized -> safe to write.
+    // SAFETY: the physmap covers all the RAM, these frames belong to this call, and
+    // `user_offset_for` leaves room for the header.
     unsafe {
         header_ptr.write(VmallocHeader {
             magic: VMALLOC_MAGIC,
@@ -284,14 +226,10 @@ pub fn kalloc_aligned(
         });
     }
 
-    // User object starts at the requested alignment after VmallocHeader.
-    let user_ptr = virt_base.as_u64() + user_offset_for(eff_align) as u64;
-
-    if !VMALLOC_REGISTRY.lock().insert(user_ptr, virt_base.as_u64()) {
-        let _ = free_pages(frame, order as usize);
-        VMALLOC_STATS.oom_count.fetch_add(1, Ordering::Relaxed);
-        return Err(AllocError::OutOfMemory);
-    }
+    let header_phys = header_ptr as u64 - PHYS_MAP_BASE.as_u64();
+    FRAME_DESCRIPTORS
+        .get(Frame::from_phys_addr(PhysAddr::new(header_phys)))
+        .set_flag(FrameFlags::HEAP_HEADER);
 
     // Update statistics.
     VMALLOC_STATS.alloc_count.fetch_add(1, Ordering::Relaxed);
@@ -324,35 +262,13 @@ pub fn kalloc_aligned(
 pub unsafe fn kfree(ptr: NonNull<u8>, _hint_size: usize) {
     // Find the header preceding the user area.
     let user_addr = ptr.as_ptr() as u64;
-    if user_addr < core::mem::size_of::<VmallocHeader>() as u64 {
-        VMALLOC_STATS.corruption.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let Some(header_addr) = VMALLOC_REGISTRY.lock().lookup(user_addr) else {
+    let Some((mut header, header_frame)) = header_of(user_addr) else {
+        // Not an allocation, or already freed: a leak is better than a corrupt heap.
         VMALLOC_STATS.corruption.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let header_ptr = header_addr as *mut VmallocHeader;
-
-    // SAFETY: The header is at expected address in physmap.
-    let header = &mut *header_ptr;
-
-    // Verify magic.
-    if header.magic != VMALLOC_MAGIC {
-        VMALLOC_STATS.corruption.fetch_add(1, Ordering::Relaxed);
-        // Do not continue: corrupt heap, leave leak rather than panic.
-        return;
-    }
-
-    // Verify state.
-    if header.state == HEADER_FREED {
-        VMALLOC_STATS.double_free.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    if header.state != HEADER_ALIVE || !header_metadata_valid(header, header_addr) {
-        VMALLOC_STATS.corruption.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    // SAFETY: the header of a live allocation, which the caller gives back.
+    let header = unsafe { header.as_mut() };
 
     let user_size = header.user_size;
     let page_count = header.page_count;
@@ -362,7 +278,7 @@ pub unsafe fn kfree(ptr: NonNull<u8>, _hint_size: usize) {
     // Mark as freed before calling buddy (memory fence).
     header.state = HEADER_FREED;
     core::sync::atomic::fence(Ordering::Release);
-    let _ = VMALLOC_REGISTRY.lock().remove(user_addr);
+    FRAME_DESCRIPTORS.get(header_frame).clear_flag(FrameFlags::HEAP_HEADER);
 
     // Poison user zone (helps detect UAF).
     core::ptr::write_bytes(user_addr as *mut u8, 0xAB, user_size);
@@ -399,15 +315,9 @@ pub unsafe fn krealloc(
     }
 
     let user_addr = ptr.as_ptr() as u64;
-    let header_addr = VMALLOC_REGISTRY
-        .lock()
-        .lookup(user_addr)
-        .ok_or(AllocError::InvalidParams)?;
-    let header = &mut *(header_addr as *mut VmallocHeader);
-    if !header_metadata_valid(header, header_addr) {
-        VMALLOC_STATS.corruption.fetch_add(1, Ordering::Relaxed);
-        return Err(AllocError::InvalidParams);
-    }
+    let (mut header, _) = header_of(user_addr).ok_or(AllocError::InvalidParams)?;
+    // SAFETY: the header of a live allocation, used by its owner.
+    let header = unsafe { header.as_mut() };
     let old_user_size = header.user_size;
     let old_pages = header.page_count;
     let old_align = header.alignment;
@@ -436,19 +346,11 @@ pub unsafe fn krealloc(
 }
 
 /// Returns user size of allocation pointed to by `ptr`,
-/// or `None` if header is corrupt.
+/// or `None` if it was not made by `kalloc`.
 ///
 /// # Safety
 /// `ptr` must be an address returned by `kalloc`.
 pub unsafe fn kalloc_usable_size(ptr: NonNull<u8>) -> Option<usize> {
-    let user_addr = ptr.as_ptr() as u64;
-    if user_addr < core::mem::size_of::<VmallocHeader>() as u64 {
-        return None;
-    }
-    let header_addr = VMALLOC_REGISTRY.lock().lookup(user_addr)?;
-    let header = &*(header_addr as *const VmallocHeader);
-    if !header_metadata_valid(header, header_addr) {
-        return None;
-    }
-    Some(header.user_size)
+    // SAFETY: the header of a live allocation.
+    header_of(ptr.as_ptr() as u64).map(|(header, _)| unsafe { header.as_ref() }.user_size)
 }

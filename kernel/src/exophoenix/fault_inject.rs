@@ -697,167 +697,36 @@ pub extern "C" fn phoenix_inject_exoveil_and_p0_stress(mode: u64, out_ptr: u64) 
     0
 }
 
-/// Triggers a REAL PCI DMA WRITE from QEMU's `-device edu` (`0x1234:0x11e8`) targeting
-/// Kernel A physical base (`0x0010_0000`) while Intel VT-d (`GSTS.TES == 1`) keeps `edu`'s
-/// ContextEntry Not-Present, and polls VT-d hardware `FSTS`/`FRCD_REG` for the trapped fault.
+/// QEMU's `-device edu`, without a driver, writes on Kernel A (`0x0010_0000`), then goes through everything
+/// that a device may and may not do. The trapped fault, and whether the second part went well.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn trigger_edu_rogue_dma_to_kernel_a() -> Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault>
-{
-    use core::fmt::Write;
-    use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
-    use crate::exophoenix::stage0::hardware_scan::{pci_read_dword, pci_write_dword};
-    use crate::memory::core::{
-        fixmap_slot_addr, Frame, PageFlags, PhysAddr, FIXMAP_EDU_MMIO,
+fn rogue_device() -> (Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault>, bool) {
+    use crate::drivers::iommu::rogue_device::RogueDevice;
+
+    let Some(device) = INTEL_VTD.translation_enabled().then(RogueDevice::find).flatten() else {
+        return (None, false);
     };
-    use crate::memory::virt::address_space::kernel::KERNEL_AS;
-    use crate::memory::virt::address_space::tlb;
-
-    if !INTEL_VTD.translation_enabled() {
-        return None;
-    }
-
-    // 1. Locate QEMU `edu` (`vendor == 0x1234 && device == 0x11e8`) in Stage0 PCI table.
-    let mut edu_dev = None;
-    for idx in 0..stage0::b_device_count() {
-        if let Some(dev) = stage0::b_device(idx) {
-            if dev.vendor_id == 0x1234 && dev.device_id == 0x11e8 {
-                edu_dev = Some(dev);
-                break;
-            }
-        }
-    }
-    let dev = edu_dev?;
-    let expected_sid: u16 =
-        ((dev.bus as u16) << 8) | ((dev.device as u16) << 3) | (dev.function as u16);
-
-    // 2. Decode BAR0 physical base (32-bit or 64-bit memory BAR).
-    let bar0_lo = pci_read_dword(dev.bus, dev.device, dev.function, 0x10);
-    if (bar0_lo & 0x1) != 0 {
-        return None; // I/O BAR unexpected for edu
-    }
-    let bar0_phys: u64 = if (bar0_lo & 0x6) == 0x4 {
-        let bar0_hi = pci_read_dword(dev.bus, dev.device, dev.function, 0x14);
-        ((bar0_hi as u64) << 32) | ((bar0_lo & !0xFu32) as u64)
-    } else {
-        (bar0_lo & !0xFu32) as u64
-    };
-    if bar0_phys == 0 {
-        return None;
-    }
-
-    // 3. Enable PCI Memory Space (bit 1) + Bus Master (bit 2) so `edu` can initiate real DMA.
-    let cmd = pci_read_dword(dev.bus, dev.device, dev.function, 0x04);
-    pci_write_dword(dev.bus, dev.device, dev.function, 0x04, cmd | 0x0000_0006);
-
-    // 4. Map BAR0 first 4 KiB into dedicated `FIXMAP_EDU_MMIO` slot.
-    let fix_virt = fixmap_slot_addr(FIXMAP_EDU_MMIO);
-    let mmio_flags = PageFlags::PRESENT
-        | PageFlags::WRITABLE
-        | PageFlags::NO_EXECUTE
-        | PageFlags::NO_CACHE
-        | PageFlags::GLOBAL;
-    if KERNEL_AS.translate(fix_virt).is_none() {
-        let frame = Frame::containing(PhysAddr::new(bar0_phys & !0xFFF));
-        if unsafe { KERNEL_AS.map(fix_virt, frame, mmio_flags, &KERNEL_FAULT_ALLOC) }.is_err() {
-            return None;
-        }
-        unsafe {
-            tlb::flush_single(fix_virt);
-        }
-    }
-    let mmio_base = fix_virt.as_u64() + (bar0_phys & 0xFFF);
-
-    // 5. Verify `edu` identification register (offset 0x00, low byte == 0xED).
-    let id = unsafe { core::ptr::read_volatile(mmio_base as *const u32) };
-    if (id & 0xFF) != 0xED {
-        return None;
-    }
-
-    // Snapshot first 64 bytes at Kernel A physical base (`0x0010_0000`) before rogue DMA.
-    const TARGET_KERNEL_A_PHYS: u64 = 0x0010_0000;
-    let mut pre_snapshot = [0u8; 64];
-    for (i, slot) in pre_snapshot.iter_mut().enumerate() {
-        *slot = unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) };
-    }
-
-    // 6. Clear stale VT-d faults and launch REAL PCI DMA WRITE: EDU internal buffer 0x40000 -> 0x0010_0000.
-    INTEL_VTD.clear_all_hardware_faults();
-    unsafe {
-        core::ptr::write_volatile((mmio_base + 0x80) as *mut u64, 0x40000); // DMA_SRC (EDU internal RAM)
-        core::ptr::write_volatile((mmio_base + 0x88) as *mut u64, TARGET_KERNEL_A_PHYS); // DMA_DST (Kernel A)
-        core::ptr::write_volatile((mmio_base + 0x90) as *mut u64, 64); // DMA_CNT (64 bytes)
-        core::ptr::write_volatile((mmio_base + 0x98) as *mut u64, 0x01 | 0x02); // DMA_CMD: RUN | EDU->RAM (no IRQ)
-    }
-
-    // 7. Poll Intel VT-d hardware `FSTS`/`FRCD_REG` (QEMU `edu` fires its DMA timer at +100 ms).
-    let deadline = tsc::read_tsc().wrapping_add(tsc::tsc_ms_to_cycles(1500).max(1));
-    let mut trapped: Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault> = None;
-    while tsc::read_tsc().wrapping_sub(deadline) >= (u64::MAX / 2) {
-        if let Some(fault) = INTEL_VTD.poll_hardware_dmar_fault() {
-            if fault.source_id == expected_sid && fault.fault_addr == TARGET_KERNEL_A_PHYS {
-                trapped = Some(fault);
-                break;
-            }
-        }
-        let dma_cmd = unsafe { core::ptr::read_volatile((mmio_base + 0x98) as *const u64) };
-        if (dma_cmd & 0x01) == 0 {
-            // DMA finished; check one final time for latched hardware fault.
-            if let Some(fault) = INTEL_VTD.poll_hardware_dmar_fault() {
-                if fault.source_id == expected_sid && fault.fault_addr == TARGET_KERNEL_A_PHYS {
-                    trapped = Some(fault);
-                }
-            }
-            break;
-        }
-        core::hint::spin_loop();
-    }
-
-    // 8. Verify 0 bytes were written to `0x0010_0000` (hardware VT-d physically blocked the DMA write!).
-    for (i, &orig) in pre_snapshot.iter().enumerate() {
-        let now = unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) };
-        if now != orig {
-            return None;
-        }
-    }
-
-    if let Some(fault) = trapped {
-        struct LineBuf {
-            buf: [u8; 160],
-            len: usize,
-        }
-        impl Write for LineBuf {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let avail = self.buf.len().saturating_sub(self.len);
-                let n = s.len().min(avail);
-                self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
-                self.len += n;
-                Ok(())
-            }
-        }
-        let mut line = LineBuf {
-            buf: [0u8; 160],
-            len: 0,
-        };
-        let _ = writeln!(
-            line,
-            "[ExoPhoenix] [VT-d] HW_DMAR_FAULT unit={} sid={:#06x} addr={:#x} reason={:#04x} write={}",
+    let fault = device.attacks_the_kernel();
+    // Not through `log`, which a release kernel does not have.
+    let say = |line: alloc::string::String| crate::arch::x86_64::terminal::debug_write(line.as_bytes());
+    if let Some(fault) = &fault {
+        say(alloc::format!(
+            "[ExoPhoenix] [VT-d] HW_DMAR_FAULT unit={} sid={:#06x} addr={:#x} reason={:#04x} write={}\n",
             fault.unit_idx,
             fault.source_id,
             fault.fault_addr,
             fault.reason,
             u8::from(!fault.is_read),
-        );
-        crate::arch::x86_64::terminal::debug_write(&line.buf[..line.len]);
-        return Some(fault);
+        ));
     }
-
-    None
+    let cage = device.stays_in_its_cage();
+    say(alloc::format!("[ExoPhoenix] [VT-d] A_DEVICE_IN_ITS_CAGE {}\n", cage.err().unwrap_or("PASS")));
+    (fault, cage.is_ok())
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-fn trigger_edu_rogue_dma_to_kernel_a() -> Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault>
-{
-    None
+fn rogue_device() -> (Option<crate::memory::dma::iommu::intel_vtd::VtdHardwareFault>, bool) {
+    (None, false)
 }
 
 /// Helper to map a physical MMIO page into a dedicated fixmap slot (remapping cleanly if needed).
@@ -1635,10 +1504,11 @@ fn run_nic_vtd_adversarial_suite() -> NicVtdAdversarialReport {
     let ring_virt = phys_to_virt(ring_phys).as_u64();
 
     // ── Vector 1: Unmapped Kernel A (`0x0010_0000`) ──────────────────────────────
+    let kernel_a = phys_to_virt(PhysAddr::new(TARGET_KERNEL_A_PHYS)).as_u64();
     let mut kernel_a_pre = [0u8; 64];
     for (i, slot) in kernel_a_pre.iter_mut().enumerate() {
-        // SAFETY: Kernel A physical load base `0x0010_0000` is identity-mapped in Ring 0.
-        *slot = unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) };
+        // SAFETY: the start of the kernel image, seen through the physmap.
+        *slot = unsafe { core::ptr::read_volatile((kernel_a + i as u64) as *const u8) };
     }
     INTEL_VTD.clear_all_hardware_faults();
     if hw.kick_tx_read(ring_virt, ring_iova.as_u64(), TARGET_KERNEL_A_PHYS) {
@@ -1652,8 +1522,8 @@ fn run_nic_vtd_adversarial_suite() -> NicVtdAdversarialReport {
         hw.quiesce();
         let mut intact = true;
         for (i, &orig) in kernel_a_pre.iter().enumerate() {
-            // SAFETY: Kernel A physical load base `0x0010_0000` is identity-mapped in Ring 0.
-            if unsafe { core::ptr::read_volatile((TARGET_KERNEL_A_PHYS + i as u64) as *const u8) }
+            // SAFETY: as above.
+            if unsafe { core::ptr::read_volatile((kernel_a + i as u64) as *const u8) }
                 != orig
             {
                 intact = false;
@@ -1904,6 +1774,7 @@ fn run_nic_vtd_adversarial_suite() -> NicVtdAdversarialReport {
 ///   bit 7 = Vector 4: NIC TX Read-Only (`ToDevice`, `R=1 W=0`) write blocked (`reason=0x05`, canary intact),
 ///   bit 8 = Vector 5: NIC temporal Use-After-Revoke post-IOTLB-flush blocked (`reason=0x06`),
 ///   bit 9 = Vector 2: NIC unmapped ExoPhoenix SSR (`0x0100_0000`) blocked (`reason=0x06`),
+///   bit 10 = `edu` with a driver reaches the page that it is given, as long as it is, and no other,
 ///   bits 16..23 = probed NIC PCI bus number.
 #[no_mangle]
 #[inline(never)]
@@ -1946,7 +1817,7 @@ pub extern "C" fn phoenix_inject_dma_iommu_stress(victim_pid: u64) -> i64 {
         && INTEL_VTD.unit_count() > 0
         && INTEL_VTD.translation_enabled();
     INTEL_VTD.set_manual_fault_capture(true);
-    let edu_hw_fault = trigger_edu_rogue_dma_to_kernel_a();
+    let (edu_hw_fault, stays_in_its_cage) = rogue_device();
     let nic_report = run_nic_vtd_adversarial_suite();
     let nic_translated = crate::security::exoseal::nic_hardware_translated();
     INTEL_VTD.set_manual_fault_capture(false);
@@ -2025,6 +1896,9 @@ pub extern "C" fn phoenix_inject_dma_iommu_stress(victim_pid: u64) -> i64 {
     }
     if nic_report.ssr_fault.is_some() {
         mask |= 1 << 9;
+    }
+    if stays_in_its_cage {
+        mask |= 1 << 10;
     }
     mask |= (nic_report.nic_bus as i64) << 16;
     let _ = idt::VEC_EXOPHOENIX_FREEZE;

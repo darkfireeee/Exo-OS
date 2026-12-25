@@ -104,12 +104,14 @@ pub const VEC_SPURIOUS: u8 = 0xFF;
 pub struct IdtEntryFlags(u8);
 
 impl IdtEntryFlags {
-    /// 64-bit interrupt gate (IF=0 on entry — interrupts disabled)
+    /// 64-bit interrupt gate (IF=0 on entry — interrupts disabled).
+    ///
+    /// There is no trap gate, that would leave interrupts on. One that comes before the `swapgs` of
+    /// the entry stub finds a kernel `CS` and keeps the GS base of the program, which the program
+    /// chooses: the kernel would take its own data where the program says.
     pub const INTERRUPT_GATE: Self = Self(0x8E); // P=1, DPL=0, Type=0xE
-    /// 64-bit trap gate (IF unchanged — interrupts remain enabled)
-    pub const TRAP_GATE: Self = Self(0x8F); // P=1, DPL=0, Type=0xF
-    /// Trap gate accessible from Ring 3 (for INT3, software syscall)
-    pub const TRAP_GATE_USER: Self = Self(0xEF); // P=1, DPL=3, Type=0xF
+    /// Same, for the instructions of a program that ask for it (`int3`, `into`).
+    pub const INTERRUPT_GATE_USER: Self = Self(0xEE); // P=1, DPL=3, Type=0xE
 }
 
 /// 64-bit IDT entry (16 bytes)
@@ -304,7 +306,7 @@ pub fn init_idt() {
         EXC_DIVIDE_ERROR,
         exc_divide_error_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_DEBUG,
@@ -322,31 +324,31 @@ pub fn init_idt() {
         EXC_BREAKPOINT,
         exc_breakpoint_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE_USER,
+        IdtEntryFlags::INTERRUPT_GATE_USER,
     );
     idt.set_handler(
         EXC_OVERFLOW,
         exc_overflow_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE_USER,
+        IdtEntryFlags::INTERRUPT_GATE_USER,
     );
     idt.set_handler(
         EXC_BOUND_RANGE,
         exc_bound_range_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_INVALID_OPCODE,
         exc_invalid_opcode_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_DEVICE_NOT_AVAIL,
         exc_device_not_avail_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_DOUBLE_FAULT,
@@ -363,25 +365,25 @@ pub fn init_idt() {
         EXC_INVALID_TSS,
         exc_invalid_tss_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_SEGMENT_NOT_PRES,
         exc_segment_not_present_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_STACK_FAULT,
         exc_stack_fault_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_GENERAL_PROT,
         exc_general_protection_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     // FIX-25 (CRITICAL): #PF uses the current thread's kernel stack (rsp0),
     // NOT a shared IST.
@@ -412,13 +414,13 @@ pub fn init_idt() {
         EXC_X87_FP,
         exc_x87_fp_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_ALIGNMENT_CHECK,
         exc_alignment_check_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_MACHINE_CHECK,
@@ -430,19 +432,19 @@ pub fn init_idt() {
         EXC_SIMD_FP,
         exc_simd_fp_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_VIRT,
         exc_virtualization_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
     idt.set_handler(
         EXC_CTRL_PROT,
         exc_ctrl_protection_handler as *const () as u64,
         0,
-        IdtEntryFlags::TRAP_GATE,
+        IdtEntryFlags::INTERRUPT_GATE,
     );
 
     // ── Hardware IRQs (vectors 32+) ───────────────────────────────────────────
@@ -654,8 +656,8 @@ pub fn get_handler_addr(vector: u8) -> Option<u64> {
 }
 
 #[inline(always)]
-pub fn idt_base_addr_for_kpti() -> u64 {
-    idt_entries_ptr() as u64
+pub fn idt_range() -> (u64, usize) {
+    (idt_entries_ptr() as u64, core::mem::size_of::<InterruptDescriptorTable>())
 }
 
 #[inline(always)]

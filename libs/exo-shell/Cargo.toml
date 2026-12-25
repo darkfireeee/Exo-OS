@@ -1,0 +1,12 @@
+[package]
+name = "exo-shell"
+version = "0.2.0"
+edition = "2021"
+license.workspace = true
+publish.workspace = true
+
+# Language of the Exo-OS shell: reads a line or a script, and replaces variables and patterns.
+# It runs nothing and never touches the system: `servers/exosh` does.
+
+[lib]
+path = "src/lib.rs"

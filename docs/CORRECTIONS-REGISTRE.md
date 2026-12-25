@@ -79,7 +79,10 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* `make uefi-image` et `make test-verified-boot` (8 cas, avec et sans Secure Boot). Un noyau non signé est refusé par défaut, et le noyau affiche ce qui a été vérifié. L'attestation signée prévue est retirée : `exo-boot` n'a aucun endroit où cacher une clé privée.
 - [x] **SEC-04 · MAJOR · Exécuté — Lancé par `exo-boot`, le noyau recyclait les tables ACPI avant de les lire.** Il ne voyait qu'un cœur sur quatre et pas de VT-d.
   *Corrigé :* cette mémoire n'est plus rendue à l'allocateur (`memory_map.rs`).
-- [ ] **SEC-05 · CRITICAL · Lu — La racine ExoFS n'est pas signée.** La chaîne s'arrête au noyau : qui peut écrire sur le disque peut remplacer `init` ou un serveur. `strict_exec_signatures` ne vérifie que le chemin du fichier, malgré son nom.
+- [x] **SEC-05 · CRITICAL · Exécuté — La racine ExoFS n'était pas signée.** Qui pouvait écrire sur le disque pouvait remplacer `init` ou un serveur.
+  *Corrigé :* un noyau vérifié par `exo-boot` n'exécute que les programmes d'une liste signée (`/etc/exo/system.signed`), au bon endroit et avec le bon contenu, bibliothèques comprises. `integrity_check/system_files.rs`. Sept attaques dans `run_verified_boot.py` : liste absente, d'une autre clé, trop ancienne, `init` altéré, programmes échangés, serveur altéré. *Suite :* les réglages (SEC-20) et l'ISO GRUB (SEC-21).
+- [x] **SEC-15 · CRITICAL · Exécuté — Un ancien noyau vulnérable, bien signé, démarrait.**
+  *Corrigé :* version de sécurité couverte par la signature (`config/security-version`). `exo-boot` retient la plus haute dans le micrologiciel, hors d'atteinte du système.
 - [x] **SEC-11 · CRITICAL · Exécuté — `mprotect` rendait modifiable un fichier ouvert en lecture seule.** Le droit d'écrire n'était vérifié qu'au moment du `mmap`. Un programme pouvait mapper en partage un fichier qu'il n'a que le droit de lire, puis demander l'écriture : le noyau acceptait. Depuis FS-14, ce qui est écrit ainsi est aussi enregistré sur le disque (lu). Même trou pour un `memfd` scellé, une zone SHM accordée en lecture, et une zone que `memory_server` a mise en lecture seule.
   *Corrigé :* chaque partage garde le droit obtenu au départ (`VmaFlags::MAY_WRITE`, `NEVER_WRITE`), contrôlé dans `mprotect` et dans le partage entre processus. Palier `VAR-21` de l'audit : refusé, alors que l'ancien noyau acceptait.
 - [x] **SEC-12 · CRITICAL · Mesuré — Du code vérifié restait « vérifié » après avoir été rendu modifiable.** Passer une page de code en écriture, la changer, puis la remettre en exécution contournait le contrôle des programmes (S2).
@@ -162,6 +165,10 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* job `tests` de `audit.yml` : `scripts/verify_base.py --only host`, 18 suites. Une suite qui ne lance aucun test est un échec.
 - [x] **CI-07 · MAJOR · Exécuté — Le contrat des appels système ne vérifiait plus rien.** Les numéros avaient déménagé dans `libs/exo-abi` : un test échouait sans que personne ne le lance, l'autre comparait deux listes vides.
   *Corrigé :* les tests lisent la vraie liste, et vérifient aussi celle de musl.
+- [x] **CI-10 · MAJOR · Exécuté — Les bancs QEMU et Bochs ne tournaient que sur une machine.** Les premiers essais chez GitHub ont montré tout ce que cette machine avait sans le dire : outils, dépendances, fichiers d'une construction précédente. Et un vrai défaut du noyau (SYS-11).
+  *Corrigé :* `bench.yml` les lance à chaque proposition, à partir d'un clone neuf.
+- [x] **CI-09 · MAJOR · Vu — Un clone neuf ne se construisait pas.** Les constructions sont hors ligne, et rien ne téléchargeait les dépendances avant. *Trouvé par* le premier passage des bancs sur GitHub.
+  *Corrigé :* `make fetch`, essayé avec un cache vide.
 - [x] **CI-08 · MINOR · Exécuté — 29 écarts entre la documentation et le code** après les fusions (118 routes IPC au lieu de 122, TLS dit absent, serveurs oubliés).
   *Corrigé :* contrôle automatique `tools/check_docs_facts.py`, dans la CI.
 ---
@@ -173,7 +180,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* `docs/ARCHITECTURE.md` en tient compte (PR 6).
 - [ ] **REG-03 — §3.2, « dépendance circulaire » : argument en partie faux.** L'image de Kernel A est embarquée dans le binaire et n'est jamais mise en cache (`forge.rs:113-122`) ; le rechargement des pilotes est inactif (PHX-08). La vraie dépendance : 7 binaires de services lus depuis ExoFS avant la première bascule (`golden_mirror.rs:154`). La décision peut rester, sa justification est à réécrire, y compris dans `docs/ARCHITECTURE.md:53`.
 - [ ] **REG-04 — §3.2, fusion `exofs/crypto` :** déjà commencée. `xchacha20`, `entropy` et `key_derivation` délèguent à `security/crypto`. Candidats à la suppression, sans référence par nom de module hors de `crypto/` (à confirmer) : `crypto_audit`, `crypto_shredding`, `key_rotation`, `object_key`, soit environ 2 200 lignes.
-- [ ] **REG-05 — §4.2, VT-d.** La lecture de la table DMAR (unités DRHD) existe déjà (`intel_vtd.rs:753`). Il manque **RMRR** (seul le type 0 est lu, `:805`) et la sortie du passthrough.
+- [x] **REG-05 — §4.2, VT-d.** La table DMAR est lue en entier : unités (DRHD) et mémoire réservée par le micrologiciel (RMRR), ouverte au seul appareil concerné. La sortie du passthrough est faite (HW-02).
 - [ ] **REG-06 — §4.1 et §6, phase 2.** La reprise par mise à mort existe maintenant (§1), donc l'injection externe sur l'image `pure` est démontrable. Annoncer ses limites dans la démo.
 - [x] **REG-07 — §2, hygiène.** `CLAIMS.md` et la version `0.2.0` sont faits. À noter comme acquis.
   *Corrigé :* acquis.
@@ -182,9 +189,15 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 ## 6. Bare-metal (F10) : pièges à ajouter
 
-- [ ] **HW-01 · MAJOR · Lu — VT-d ne couvre que les bus PCI 0 à 3** (`STATIC_CONTEXT_BUSES = 4`, `intel_vtd.rs:195`). Sur une vraie machine, un NVMe ou une carte réseau sur un bus supérieur verrait ses DMA bloqués.
-- [ ] **HW-02 · MAJOR · Lu — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB passe en passthrough (`intel_vtd.rs:740` et `:884`).
-- [ ] **HW-03 · MAJOR · Lu — Sans passthrough matériel (`ECAP.PT`), la traduction n'est jamais activée** (`intel_vtd.rs:859`). Seul `tes=0` dans le log le signale.
+- [x] **HW-01 · MAJOR · Lu — VT-d ne couvrait que les bus PCI 0 à 3.** *Déjà corrigé dans le code :* les tables des autres bus sont créées à la demande (`VTD_DYNAMIC_CONTEXT_BUSES`).
+- [x] **HW-02 · MAJOR · Exécuté — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB pouvait lire et écrire toute la mémoire.
+  *Corrigé :* aucun appareil n'est plus laissé libre (`drivers/iommu/confine.rs`). Chacun n'atteint que les pages de son pilote, et rien tant qu'aucun pilote ne l'a pris. Avant de changer de mains, il est arrêté : le micrologiciel peut l'avoir laissé au travail. S'il sort de ses pages, il est coupé, son pilote est arrêté, et le journal le dit.
+  *Preuve :* l'appareil hostile `edu` essaie le noyau, la mémoire d'ExoPhoenix et une page rendue (essai F7) ; NVMe, SATA, USB, son et réseau fonctionnent enfermés.
+  *Limite :* Intel VT-d seulement. Le code AMD-Vi existe, mais n'est jamais mis en marche : sur une machine AMD, les appareils ne sont pas enfermés. Un appareil VirtIO sans `iommu_platform` passe à côté de l'IOMMU.
+- [x] **HW-03 · MAJOR · Exécuté — Sans passthrough matériel (`ECAP.PT`), la traduction n'était jamais activée.** Seul `tes=0` dans le log le signalait.
+  *Corrigé :* la traduction est toujours activée, elle n'a plus besoin de cette fonction. Essayé avec `pt=off`.
+- [x] **HW-23 · MINOR · Exécuté — Trois pilotes demandaient de la mémoire dans le mauvais sens.** USB, son et disques demandaient `0` en croyant dire « dans les deux sens » ; `0` veut dire « l'appareil ne fait que lire ». Sans effet tant que tout était permis ; une fois enfermé, le contrôleur USB était coupé à sa première écriture.
+  *Corrigé :* les sens ont des noms dans l'ABI (`DMA_TO_DEVICE`, `DMA_FROM_DEVICE`, `DMA_BOTH_WAYS`), et les pilotes les utilisent.
 - [x] **HW-04 · MAJOR · Exécuté — La SSR (`0x0100_0000`) n'était pas réservée auprès de l'UEFI.**
   *Corrigé :* `exo-boot` réserve toute la zone du noyau, SSR comprise (1 à 95 Mio), ou refuse de démarrer en nommant ce que le firmware y garde.
 - [x] **HW-05 · MAJOR — La checklist demande l'impossible.** `BM-04` exige un FLR PCIe sur `e1000`, or le pilote ne reconnaît que `0x100E` (82540EM), une carte PCI classique sans FLR. Une carte « VirtIO » physique (`:14`) n'est pas non plus un choix réaliste.
@@ -197,8 +210,168 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* CET reste éteint (`KERNEL_CET_READY = false`, `exocage.rs`), le démarrage le signale et les documents publics ne le présentent plus comme actif.
 - [ ] **HW-08 · MAJOR · Lu — CET n'est pas réellement pris en charge.** Il manque une pile fantôme valide avant l'activation, `SETSSBSY`/`CLRSSBSY` à l'entrée et à la sortie des appels système, le changement de pile fantôme entre tâches, la table des piles d'interruption, `ENDBR64` et `IA32_PL3_SSP` par thread. La reprise après blocage devra aussi corriger la pile fantôme.
 
-- [ ] **HW-09 · MAJOR · Lu — Par `exo-boot`, le noyau ne trouve sa racine que sur un disque VirtIO ou IDE** (`exofs/lifecycle.rs`). Sur une machine NVMe ou SATA, il s'arrêterait avant le shell. L'ISO GRUB y échappe car elle charge la racine en mémoire.
-  *Correction :* faire charger l'image racine par `exo-boot`, et vérifier sa signature au passage. Cela règle aussi SEC-05.
+- [x] **HW-09 · MAJOR · Exécuté — Le noyau ne trouvait sa racine que sur un disque VirtIO ou IDE.** Avec un disque NVMe ou SATA, les fichiers étaient perdus au redémarrage.
+  *Corrigé :* accès NVMe et SATA dans `exofs_hal`, essayés avec coupures de courant, disque en panne, bascule ExoPhoenix et `exo-boot`. La signature de la racine reste à faire (SEC-05).
+- [x] **MEM-02 · CRITICAL · Exécuté — Un programme pouvait arrêter la machine en créant des processus.** Trois tables de taille fixe, communes à tous : 128 minuteries, 512 tâches prêtes, 4 096 grosses allocations du noyau. Une fois pleines, les services tournaient dans le vide, une tâche était perdue, ou le noyau s'arrêtait.
+  *Corrigé :* chaque file a la place de tous les fils possibles, et leur nombre est limité selon la mémoire (`max_threads`, `process/oom.rs`). Attaque VAR-25.
+- [x] **MEM-03 · MAJOR · Exécuté — Quand la mémoire manquait, le premier venu mourait**, pas celui qui avait tout pris.
+  *Corrigé :* le programme qui en tient le plus meurt, un service seulement s'il en tient huit fois plus. Le noyau garde 1/64 de la mémoire. Attaque VAR-23.
+- [x] **MEM-04 · MAJOR · Exécuté — La mémoire d'un programme mort restait prise** jusqu'à ce que son parent demande son code de sortie.
+  *Corrigé :* rendue dès la mort (`release_memory`). Attaque VAR-24.
+- [x] **MEM-05 · CRITICAL · Exécuté — `init` pouvait boucler sans fin, interruptions coupées**, s'il recevait un signal pendant un `vfork`. ExoPhoenix arrêtait alors la machine.
+  *Corrigé :* `wait_for_vfork_completion` attend vraiment.
+- [x] **MEM-06 · MAJOR · Lu — Chaque libération de mémoire du noyau parcourait une table de 4 096 cases.** *Corrigé avec MEM-02 :* une marque dans le descripteur de la page.
+- [x] **HW-13 · CRITICAL · Lu — ExoFS pouvait écrire sur le disque d'un autre système.** Un disque sans volume ExoFS était pris pour un disque neuf.
+  *Corrigé :* seul un disque ExoFS est utilisé, ou un disque vide s'il n'y a rien d'autre (`exofs_hal/root_disk.rs`).
+- [x] **HW-14 · MAJOR · Lu — Sur un disque IDE, `sync` ne vidait pas le cache et ne signalait pas les erreurs.** Sans aucun disque IDE, le démarrage pouvait attendre près d'une minute.
+  *Corrigé :* `exofs_hal/ata_pio.rs`.
+- [x] **HW-22 · MAJOR · Vu — Aucune clé USB n'était lue.**
+  *Corrigé :* FAT12, FAT16, FAT32 et exFAT, en lecture et en écriture, dans `/mnt/usb`, `/mnt/usb2`… Le noyau ne lit jamais
+  le contenu d'une clé : `usb_server` s'en charge, et le noyau lui passe des chemins et des octets. Rien ne s'exécute
+  depuis une clé ; seul `root` y écrit. Jugé par `fsck` et `mtools` de Linux : clé arrachée en pleine copie, deux clés,
+  mort du pilote, bascule ExoPhoenix, clé verrouillée, clé piégée (12 000 images abîmées). *Limites :* une clé arrachée
+  dans la seconde qui suit une écriture perd ce fichier, pas les autres ; ni NTFS ni ext4 ; aucune vraie clé essayée.
+- [x] **HW-15 · MAJOR · Vu — Sur un PC sans prise PS/2, aucune touche n'arrivait, et le processeur était pris à 100 %.**
+  `usb_server` démarrait le contrôleur sans chercher d'appareil. Le pilote PS/2, lui, lisait sans fin un contrôleur
+  absent (0xFF veut dire « une touche est là »).
+  *Corrigé :* claviers, souris et concentrateurs xHCI ; le pilote PS/2 reconnaît l'absence. Vérifié sous QEMU (deux
+  contrôleurs, 40 mauvais contacts, touche enfoncée au débranchement, mort du pilote, bascule) et sous Bochs, qui a montré
+  deux erreurs que QEMU laisse passer : courant des ports non remis, bits réservés écrits. `scripts/qemu/run_usb_check.py`.
+- [x] **HW-16 · MAJOR · Vu — Les interruptions des cartes réseau n'arrivaient à personne.** Le noyau les envoyait à un
+  canal privé que le pilote n'écoute pas : le réseau ne marchait que parce que le pilote regarde toutes les 4 ms. Et un
+  pilote redémarré ne pouvait plus acquitter : sa ligne restait masquée.
+  *Corrigé :* `irq/routing.rs`, `IpcEndpoint::address`. Test `a_driver_started_again_gets_its_interrupts`.
+- [x] **HW-17 · CRITICAL · Vu — `exo-boot` écrasait l'entrée de démarrage n° 1 de la machine**, quel que soit le système qu'elle lançait, par une entrée qui ne marchait pas. Au redémarrage suivant, le micrologiciel ne trouvait plus rien.
+  *Corrigé :* `exo-boot` ne touche plus aux entrées de démarrage.
+- [x] **MEM-07 · CRITICAL · Exécuté — Après un `fork`, le noyau effaçait des données.** Quand il écrivait dans une page encore partagée (`read`, `wait4`, signal), il la remplaçait par une page de zéros au lieu de la copier. Un serveur qui ne démarrait pas suffisait à tuer `init`.
+  *Corrigé :* jamais de page neuve sur une page présente (`fault/handler.rs`). Attaque VAR-26, réussie sur l'ancien noyau.
+- [x] **MEM-08 · MAJOR · Exécuté — Un signal écrasait jusqu'à 128 octets du programme interrompu**, la « zone rouge » que la norme réserve sous la pile.
+  *Corrigé :* `signal/handler.rs`. Attaque VAR-27.
+- [x] **SYS-01 · MAJOR · Vu — `/dev/null` n'existait pas**, ni `/dev/zero`, `/dev/full` ou `/dev/urandom`. `cat` du shell ne lisait qu'un fichier, `grep -q` était ignoré, `sleep 3` durait 3 millisecondes.
+  *Corrigé :* `special/devices.rs`, et commandes comparées à celles de Linux (`coreutils/src/filters.rs`).
+- [x] **SYS-02 · MAJOR · Lu — Après `ppoll` ou `epoll_pwait` avec un masque, le signal attendu n'était pas traité.** Le masque revenait avant le traitement.
+  *Corrigé :* `process/signal/wait.rs`, avec `sigsuspend`, `sigtimedwait`, `timerfd`, `signalfd`, `pidfd`, `alarm`, `setitimer`, `timer_create` et `clock_settime`. Attaque VAR-29 : 64 minuteries d'une nanoseconde, numéro de processus réutilisé, mauvais pointeurs.
+- [x] **HW-18 · MAJOR · Vu — `poweroff` et `reboot` ne marchaient pas** (« errno -1 ») : seul `init` peut arrêter la machine, et le shell le demandait lui-même. `kill 1` bloquait tout sans rien éteindre. Et les valeurs ACPI étaient écrites en dur pour QEMU : 0, là où beaucoup de PC attendent 7.
+  *Corrigé :* un signal à `init`, qui arrête les serveurs puis demande au noyau de tout enregistrer. Les valeurs viennent des tables de la machine (`acpi/sleep.rs`). *Reste :* `_PTS` n'est pas appelé, et aucun PC réel n'a été essayé.
+- [x] **LOG-01 · MAJOR · Lu — Rien ne restait d'une panne après le redémarrage.**
+  *Corrigé :* `/var/log/system.log` (`kernel/src/journal.rs`) garde les messages du noyau et des serveurs, et dit au démarrage si la machine s'est mal arrêtée. Ce qui est tapé à la console n'y va jamais. Les deux dernières secondes avant une panne manquent.
+- [x] **SEC-17 · CRITICAL · Vu — Un programme pouvait faire lire au noyau ses propres données à l'adresse de son choix.** Treize exceptions entraient dans le noyau sans couper les interruptions. Si l'horloge sonnait à cet instant précis, avant l'échange du registre GS, le noyau prenait la page du programme pour la sienne. Seul SMAP transformait cela en arrêt de la machine. Présent aussi avec un seul cœur, et depuis longtemps.
+  *Corrigé :* toutes les exceptions coupent les interruptions (`idt.rs`). Attaque VAR-31 : elle arrête l'ancien noyau en quelques secondes, à un ou quatre cœurs.
+- [x] **SEC-18 · MAJOR · Lu — Le même instant existait pour une NMI**, que rien ne coupe. Un programme ne peut pas en provoquer : ExoPhoenix n'en envoie qu'à un cœur bloqué depuis 10 s.
+  *Corrigé :* l'entrée d'une NMI regarde elle-même les registres GS et CR3, et remet ce qu'elle a trouvé (`exceptions/stubs.rs`). L'instruction `wrgsbase`, qui permettrait à un programme de la tromper, est coupée sur chaque cœur.
+- [x] **SEC-23 · CRITICAL · Exécuté — N'importe quel programme pouvait remplacer le noyau par sa propre mémoire.** Le noyau vivait aux adresses basses (1 à 95 Mio), dans la moitié réservée aux programmes. Un `mmap` à adresse imposée y posait les pages du programme : la machine se figeait à l'appel suivant, et un programme malveillant pouvait sans doute y faire exécuter son code par le noyau.
+  *Corrigé :* le noyau est dans la moitié haute, et plus rien de lui n'est dans celle des programmes (`arch/x86_64/boot/high_half.rs`). Test : `VAR-36`, qui fige l'ancien noyau ; il prend toutes les anciennes places du noyau, puis essaie de lire, d'écrire et d'exécuter 31 endroits de la moitié haute.
+- [x] **SEC-24 · MAJOR · Exécuté — La protection contre Meltdown (KPTI) ne cachait pas le noyau.** La table des programmes contenait tout le noyau, puisqu'il était dans leur moitié. Cela masquait trois erreurs : la table des segments, la fin de la pile et la pile des fils suivants n'y étaient pas.
+  *Corrigé :* une zone d'entrée commune (code d'entrée, tables du processeur, dernière page des piles d'interruption), et pour chaque fil sa table avec la dernière page de sa pile, faite à sa création et rendue à sa fin (`kpti_split.rs`). Avant, chaque programme perdait une page de mémoire en se terminant, et un manque de mémoire en plein changement de tâche arrêtait la machine. Test : `run_kernel_place_check.py` lit les tables de l'extérieur, dans l'émulateur.
+- [x] **SEC-25 · MAJOR · Lu — L'adresse aléatoire du noyau (KASLR) était annoncée, mais factice.** `kaslr.rs` tirait un nombre au sort et ne déplaçait rien ; `exo-boot` savait déplacer un noyau, mais pas celui-ci.
+  *Corrigé :* le noyau se déplace lui-même au démarrage, avec GRUB comme avec `exo-boot` : 260 000 places possibles, tirées avec le générateur du processeur et celui du micrologiciel. Le code et les constantes ne peuvent plus être modifiés, le reste ne peut pas être exécuté, y compris pour les tâches du noyau. ExoPhoenix vérifie et répare le code à sa nouvelle place. Le code mort a été retiré.
+  *Limite :* sans générateur de nombres (processeur d'avant 2012, démarrage par GRUB), la place ne dépend que de l'horloge depuis l'allumage.
+- [x] **HW-25 · MAJOR · Vu — Aucune carte réseau de Realtek n'était reconnue**, alors que beaucoup de PC en ont une.
+  *Corrigé :* pilote pour la RTL8139C+ et les cartes gigabit RTL8168, RTL8111 et RTL8169 (`drivers/network/realtek`), dans le même processus que les cartes Intel. Essais : `run_network_check.py` et `run_link_check.py` avec la carte de QEMU (TLS, politique, pilote tué, 8 Mio dans chaque sens), et 6 tests contre une fausse carte.
+  *Limite :* QEMU n'a que la RTL8139C+. Le mécanisme des paquets est le même, mais ce qui est propre aux cartes gigabit (réveil du câble, version de la puce) n'a **jamais été essayé sur une vraie carte**. La RTL8125 (2,5 Gbit/s) n'est pas prise en charge.
+- [x] **MEM-09 · CRITICAL · Exécuté — Un programme de plus de 256 Mio pouvait arrêter la machine avec un seul `fork`.** Les pages partagées étaient comptées dans une table de 65 536 cases. Une fois pleine, elle était relue en entier pour chaque page, interruptions coupées, jusqu'à ce qu'ExoPhoenix arrête la machine. Ses cases effacées ralentissaient aussi tout le système avec le temps.
+  *Corrigé :* le compte est dans la fiche de chaque page (`cow/tracker.rs`) ; il y en a une par page, donc jamais de table pleine. Test : `VAR-37`, qui arrête l'ancien noyau.
+- [x] **MEM-10 · MAJOR · Vu — La mémoire au-delà de 4 Gio n'était pas utilisée.** Un PC de 16 Gio n'en utilisait qu'environ 3.
+  *Corrigé :* une seconde zone au-dessus de 4 Gio, et une fiche par page de mémoire réellement présente, sans plafond. Les programmes prennent d'abord la mémoire haute. Celle des pilotes vient toujours d'en dessous de 4 Gio, car plusieurs appareils n'écrivent pas plus haut. Banc : `run_memory_check.py` (512 Mio, 3 Gio, 6 Gio, 64 Gio).
+- [x] **MEM-11 · CRITICAL · Lu + test unitaire — Quand toute la mémoire était prise, le noyau pouvait donner deux fois la même page.** L'allocateur répondait « pas encore prêt » au lieu de « plein », et le noyau reprenait alors des pages à l'allocateur du démarrage, déjà données. La réserve du noyau rendait ce cas rare.
+  *Corrigé :* il répond « plein ». Test : `a_small_machine_that_is_full_says_so`.
+- [x] **MEM-12 · MINOR · Lu — Les blocs de 2 Mio et plus n'étaient pas alignés sur leur taille**, ce qu'exigent les grandes pages : la zone basse commençait à 1 Mio. *Corrigé :* elle commence à zéro.
+- [x] **SEC-26 · MAJOR · Exécuté — Un programme innocent pouvait être puni pour un autre.** Les numéros de processus resservent après 32 768 programmes, mais `exo_shield` gardait pour toujours ce que l'ancien avait fait : le nouveau partait avec ses fautes, sa quarantaine ou son blocage réseau. Les 512 places de quarantaine n'étaient jamais rendues non plus. Trouvé en remplissant une machine de 6 Gio de processus.
+  *Corrigé :* le noyau annonce à `exo_shield` la fin des processus qu'il connaît, et seulement de ceux-là, pour qu'une rafale de programmes ne noie pas son journal (`shield_feed::forget`). Test : `VAR-38`, qui fait le tour des numéros.
+- [x] **HW-28 · CRITICAL · Exécuté — `exo-boot` refusait de démarrer un PC de plus de 4 Gio**, donc presque tous. Le micrologiciel le charge en mémoire haute, et ses tables de pages s'arrêtaient à 4 Gio : il s'arrêtait en disant « exo-boot charge au-delà de 4 Gio ». Présent dans `main`. Mes bancs n'avaient que 2 Gio.
+  *Corrigé :* ses tables couvrent toute la mémoire, jusqu'à 512 Gio. Bancs : `verified-boot` et `verified-boot-nvme`, avec 6 Gio pour la clé USB et le disque NVMe.
+- [x] **HW-27 · MAJOR · Mesuré — Le démarrage perdait environ 15 s par processeur** dans l'émulateur, et sans doute sur les PC Intel d'avant 2015. Le noyau lisait la fréquence du processeur dans une fiche CPUID (0x15) sans vérifier qu'elle existe ; un processeur Intel répond alors avec une autre fiche. La fréquence tombait à zéro, et « attendre 10 ms » faisait 100 millions de tours. La surveillance `exonmi` lisait la même fiche sans vérifier.
+  *Corrigé :* une seule lecture, celle qui vérifie (`cpuid_nominal.rs`). Quatre processeurs démarrent en 3,6 s au lieu de 45.
+- [x] **MEM-14 · MAJOR · Exécuté — Le noyau ne rendait jamais la mémoire de ses petits objets.** Après un moment avec des milliers de programmes, il gardait leurs pages vides : 33 Mio avec 2 Gio de mémoire, 102 Mio avec 6 Gio, plus jamais disponibles pour les programmes. Vu quand `VAR-25` a dépassé sa limite de 32 Mio.
+  *Corrigé :* chaque taille d'objet garde 16 pages vides et rend les autres (`slub.rs`). Une page rendue est effacée, et une libération tardive dans cette page est refusée. Trois tests unitaires, et `VAR-25` avec la même limite.
+- [x] **MEM-13 · MAJOR · Mesuré — Chaque programme lancé faisait perdre environ 250 octets pour toujours**, soit 9 Mio pour 33 000 programmes. La pile du noyau de chaque fil recevait des adresses neuves, et leurs tables de pages restaient.
+  *Corrigé :* ces adresses resservent, une fois oubliées par tous les cœurs (`stack_ranges.rs`). Test : `VAR-38` mesure la mémoire après 32 768 programmes.
+- [x] **CPU-08 · MAJOR · Mesuré — Chaque appel système parcourait une table de 1 024 cases.** Le journal d'audit y notait les appels en cours, et cherchait d'abord partout si le fil y était déjà. Un fil tué pendant un appel y laissait sa case pour toujours ; au-delà de 1 024, les appels se mélangeaient.
+  *Corrigé :* ces informations restent sur la pile de l'appel (`AuditedCall`), et la table a disparu. Réception réseau : de 3,0 à 4,9 Mo/s, mesuré en alternance. Le test de la table (FIX-09) est remplacé par un test plus large : 3 000 appels en cours à la fois, chacun finit sous son nom.
+- [x] **NET-18 · MAJOR · Vu — Chaque paquet envoyé coûtait un aller-retour entre deux processus.** L'envoi plafonnait à un paquet par milliseconde, quelle que soit la distance. Vu parce qu'un banc de la CI est passé sous son seuil.
+  *Corrigé :* les paquets partent vers le pilote par 20, comme ceux qui arrivent, et la carte n'est prévenue qu'une fois. De 1,6 à 4,8 Mo/s, mesuré en alternance avec le même noyau.
+- [x] **HW-26 · MINOR · Lu — Un pilote pouvait voir les registres d'une autre carte**, quand le micrologiciel en range deux dans la même page.
+  *Corrigé :* le noyau refuse de donner une telle fenêtre (`has_registers_of_another`).
+- [x] **PHX-20 · MINOR · Exécuté — Un processeur déclaré muet pendant une bascule pouvait répondre trop tard et effacer cette marque.** Le rapport de la bascule perdait alors l'information.
+  *Corrigé :* seule la première réponse compte.
+- [x] **HW-24 · MINOR · Exécuté — Chaque contrôleur d'interruptions était enregistré deux fois**, à la seconde lecture de la table ACPI.
+  *Corrigé :* un contrôleur déjà connu est gardé tel quel.
+- [x] **SEC-19 · MAJOR · Vu — N'importe quel programme pouvait recevoir les interruptions d'un appareil et obtenir de la mémoire DMA.** Le noyau ne demandait pas s'il était pilote.
+  *Corrigé :* seul le pilote qui possède une carte reçoit la ligne de cette carte et de la mémoire DMA (`device_claims.rs`). Attaque VAR-32 : elle réussissait sur l'ancien noyau.
+- [x] **SEC-20 · MAJOR · Vu — Les réglages de `/etc` n'étaient pas signés.** Qui peut écrire sur le disque pouvait remettre une ancienne politique réseau, bien signée, ou donner plus de droits aux programmes.
+  *Corrigé :* les réglages qui décident de ce que les programmes peuvent faire sont dans la liste signée (`/etc/exo`, `/etc/exo-tls`, `/etc/exonet`, `/etc/exoshield`). Un fichier modifié ou ajouté n'est pas lu, même par un lien, et le journal le dit. Les autres (adresse IP, bureau) restent libres : ce sont des préférences.
+- [x] **SEC-21 · MAJOR · Vu — Avec l'ISO GRUB, rien n'était vérifié.**
+  *Corrigé en partie :* le noyau connaît la clé publique de celui qui l'a construit et vérifie lui-même le disque. *Limite :* GRUB ne vérifie toujours pas le noyau ; pour toute la chaîne, il faut `make uefi-image`. Essai : `run_signed_iso_check.py`.
+- [x] **HW-21 · MAJOR · Lu — Exo-OS ne pouvait pas démarrer d'une clé USB sur un PC UEFI.** Le noyau ne sait pas lire une clé, et `exo-boot` ne lui donnait pas la racine.
+  *Corrigé :* `exo-boot` copie la racine en mémoire. Les fichiers créés sont perdus à l'arrêt. Essai `usb-stick` de `run_verified_boot.py`.
+- [x] **HW-20 · MAJOR · Vu — Un disque NVMe ou SATA très lent pouvait rendre le contenu d'un autre bloc, sans erreur.** Après deux abandons, la commande suivante utilisait la même page que l'ancienne, encore en cours.
+  *Corrigé :* le disque est remis à zéro avant qu'on touche à cette page. Test : `a_command_given_up_never_touches_the_next_one`.
+- [x] **CPU-06 · MAJOR · Vu — Tous les fils d'un programme restaient sur un seul cœur.**
+  *Corrigé :* chaque fil va sur le cœur le moins occupé. Quand un fil change la mémoire du programme, les autres cœurs l'oublient avant que le noyau réponde (`tlb.rs`, `shootdown_user`). Les serveurs restent sur le premier cœur. Attaque VAR-33 : page retirée ou fermée pendant qu'un autre fil l'utilise, copie après `fork`, programme tué ou remplacé pendant que ses fils calculent. Un noyau saboté exprès est vu par ces attaques.
+- [x] **CPU-07 · MAJOR · Vu — Un programme pouvait attendre des dizaines de secondes son premier tour.** Chaque cœur compte le temps depuis son propre départ, mais un nouveau programme y arrivait avec le compteur de son parent. Lancé par un programme ancien sur un cœur occupé par des programmes jeunes, il attendait que tous aient l'âge du parent. À l'inverse, un nouveau venu pouvait garder le cœur contre un programme resté longtemps seul.
+  *Corrigé :* un nouveau programme part de l'horloge du cœur où il va (`enqueue_new`), et cette horloge suit le programme en cours (`follow_running`). Mesuré avec cinq occupants par cœur : 23,8 s avant, 0,03 s après. Ajouté à VAR-30. *Trouvé par* un essai long qui semblait bloqué une fois sur dix.
+- [x] **SYS-04 · MAJOR · Vu — Un fil qui commettait une faute pouvait la refaire sans fin.** Le signal partait au premier fil du programme, qui n'y pouvait rien. Même effet pour un programme qui se ferme sa mémoire avec les clés de protection.
+  *Corrigé :* le signal va au fil fautif ; s'il est bloqué ou ignoré, le programme meurt, comme sous Linux (`force_signal`).
+- [x] **SYS-05 · MAJOR · Vu — `exo_shield` tuait un programme qui traite lui-même ses accès interdits.** Les machines virtuelles (Java, Go) en vivent.
+  *Corrigé :* une faute traitée par le programme n'est plus comptée comme une attaque.
+- [x] **SYS-06 · MAJOR · Vu — Dans le shell, une boucle en arrière-plan s'arrêtait après sa première commande.** Même chose pour `for … | commande`. Mon premier essai long n'était donc pas vraiment chargé : refait.
+  *Corrigé :* `servers/exosh/src/shell.rs`, avec `kill %1`. Comparé au vrai `sh`.
+- [x] **CPU-05 · CRITICAL · Vu — La machine se figeait pendant une bascule ExoPhoenix sous forte charge**, à plusieurs cœurs. Même cause que SEC-17 : un cœur interrompu pendant qu'il attendait le noyau s'attendait lui-même.
+  *Trouvé par* un essai long : trois programmes en boucle, des bascules et VAR-30 ensemble. Aucun des 69 contrôles ne le montrait.
+- [x] **CPU-01 · MAJOR · Vu — Tout tournait sur le premier cœur.** Les autres dormaient.
+  *Corrigé :* chaque programme va sur le cœur le moins occupé et y reste (`scheduler/smp/placement.rs`). Un seul cœur à la fois est dans le noyau (`arch/x86_64/smp/kernel_lock.rs`), car le noyau a été écrit pour un seul. Trois calculs lancés ensemble : 131 s avant, 55 s après ou moins. Attaque VAR-30 : deux programmes qui se répondent sans appel système, 200 processus tués en plein calcul, un chemin modifié pendant que le noyau le lit.
+- [x] **CPU-02 · MAJOR · Vu — Les autres cœurs n'avaient pas les protections du premier** (SMEP, SMAP, clés de protection, types de mémoire). Sans effet tant qu'ils ne faisaient rien.
+  *Corrigé :* chaque cœur les active, et un cœur qui diffère du premier n'exécute aucun programme (`smp/ready.rs`).
+- [x] **CPU-03 · MAJOR · Lu — `munmap` ne disait aux autres cœurs d'oublier qu'une partie des pages**, et une demande d'oubli pouvait être confirmée avant d'avoir été lue.
+  *Corrigé :* `munmap_shootdown.rs`, `tlb.rs`.
+- [x] **CPU-04 · CRITICAL · Vu — Une instruction interdite dans un programme bloquait le noyau 10 s.** Le noyau relisait sans fin une page fermée par SMAP pour écrire son message. `fixup.rs`, qui devait l'éviter, ne pouvait pas marcher.
+  *Corrigé :* lecture par le chemin habituel, `fixup.rs` supprimé, et une page interdite au noyau est maintenant une faute immédiate.
+- [x] **SYS-03 · MAJOR · Vu — `wait4` était interrompu par la mort d'un autre enfant.** Un signal ignoré ne doit rien interrompre.
+  *Corrigé :* `is_discarded` dans `process/signal/delivery.rs`.
+- [x] **HW-19 · MAJOR · Vu — Le premier cœur était occupé à 100 % sans rien faire** dès qu'une carte réseau partageait sa ligne d'interruption avec un disque lu par le noyau.
+  *Corrigé :* au démarrage, aucune carte PCI ne peut interrompre ; sa ligne s'ouvre quand son pilote le demande et se referme quand il meurt.
+- [x] **SYS-07 · CRITICAL · Vu — Tuer un programme qui avait une connexion ouverte pouvait arrêter la machine.** Le noyau le déclarait mort, puis fermait ses connexions. Fermer une connexion attend le serveur réseau : le mort s'endormait, se réveillait vivant, et le cœur s'arrêtait pour toujours, interruptions coupées. N'importe quel programme pouvait le provoquer.
+  *Corrigé :* tout est fermé avant que le dernier fil soit déclaré mort (`lifecycle/exit.rs`). Attaque VAR-34 : elle fige l'ancien noyau dès le premier essai. *Trouvé par* le banc réseau, quand l'autre côté coupe pendant un envoi.
+- [x] **SYS-08 · MAJOR · Vu — Un serveur qui mourait en traitant une demande faisait attendre 300 s celui qui demandait.** Et plusieurs serveurs, en cas d'erreur interne, tournaient en rond sans rien dire : `init` les croyait vivants.
+  *Corrigé :* la mort du serveur est vue en 20 ms (`ipc/rpc/raw.rs`). Un serveur qui échoue écrit où et pourquoi, puis redémarre (`exo-srv-rt`).
+- [x] **SYS-09 · MAJOR · Vu — Un programme lancé partait toujours du dossier `/`, et avec les droits par défaut.** Après `cd /tmp`, `/bin/mkdir a` créait `/a`. Le dossier courant était dans une table à part, jamais transmise ni nettoyée : un numéro de processus réutilisé héritait du dossier d'un mort.
+  *Corrigé :* le dossier courant et l'`umask` sont dans le processus, copiés par `fork` (`fs_bridge/cwd.rs`). *Trouvé par* le banc des clés USB.
+- [x] **SYS-11 · CRITICAL · Vu — Un signal abîmait deux registres du programme interrompu.** Au retour du gestionnaire, `rcx` contenait une adresse et `r11` des drapeaux. Tout programme qui reçoit des signaux (minuterie, enfant terminé, machine virtuelle Java ou Go) pouvait calculer faux ou planter, selon le compilateur. Trouvé par la CI : la même source, compilée là-bas, utilisait `rcx` au mauvais endroit.
+  *Corrigé :* ce retour rend tous les registres (`IRETQ` au lieu de `SYSRETQ`). Test : `VAR-35`, qui surveille les 15 registres pendant 300 signaux et échoue en 3 avec l'ancien noyau. Un programme qui faute en boucle ne remplit plus le journal.
+- [x] **SYS-10 · MAJOR · Vu — Les commandes de fichiers se trompaient sans le dire.** Les programmes ne gardaient que 32 arguments : `cp *.jpg dossier` avec 40 photos écrasait la 32ᵉ, prise pour la destination. `mkdir -p a/b` créait un dossier nommé `-p`. `cp a a` vidait `a`. `rm '*'` effaçait tout. Aucune copie de dossier.
+  *Corrigé :* une seule version de `cp`, `mv`, `mkdir`, `rm` et `rmdir` (`coreutils`, `cmds/files.rs`), avec dossiers, plusieurs sources et changement de disque ; une option inconnue est refusée. Celles du shell sont retirées.
+- [x] **NET-11 · MAJOR — Pas d'IPv6.** `AF_INET6` était refusé : rien ne marchait sur un réseau qui n'a que lui.
+  *Corrigé :* adresses et routeurs trouvés seuls, sans jamais montrer le numéro de la carte ; noms, TLS, politique signée, shell et bibliothèque standard Rust. Essayé contre un vrai noyau Linux, avec un voisin qui envoie tout ce qui est faux (`run_ipv6_check.py`). *Limites :* pas de fragments en IPv6, pas de DHCPv6.
+- [x] **NET-12 · MAJOR · Lu — Une socket UDP connectée acceptait les paquets de n'importe qui.** Un inconnu pouvait répondre à la place du serveur choisi, à un programme qui se fiait à la connexion.
+  *Corrigé :* elle n'entend que son correspondant. Test : `t5_inet6`.
+- [x] **NET-13 · MAJOR · Lu — Le noyau écrivait une adresse de 16 octets sans regarder la place annoncée** par le programme (`recvfrom`, `accept`, `getsockname`) : ses variables voisines étaient écrasées.
+  *Corrigé :* jamais plus que la place, et la vraie taille est rendue. Test : `t5_inet6`.
+- [x] **NET-14 · MAJOR · Lu — `sendmsg` et `writev` coupaient un message UDP** en autant de paquets que de morceaux, et `recvmsg` en mélangeait plusieurs.
+  *Corrigé :* un appel, un paquet. Test : `t5_inet6`.
+- [x] **NET-16 · MAJOR · Vu — Un service UDP n'entendait qu'un côté :** les programmes de la machine ou le réseau, selon le dernier à qui il avait parlé.
+  *Corrigé :* un message local est remis directement à la socket, qui reste aussi sur le réseau (`smoltcp_iface/local.rs`). Deux programmes peuvent avoir le même port, l'un en IPv4, l'autre en IPv6 seulement (`domains.rs`).
+- [x] **NET-17 · MAJOR · Vu — Un message UDP plus grand que la place prévue était perdu en entier**, et le programme attendait sans fin.
+  *Corrigé :* il est coupé, comme partout. Un programme ne peut plus non plus envoyer d'autres messages ICMP qu'un écho : les autres détournent les paquets des voisins.
+- [x] **NET-15 · MAJOR · Lu — Un paquet venu du câble pouvait se dire envoyé par `127.0.0.1`,** l'adresse à qui les programmes locaux font confiance.
+  *Corrigé :* `martian.rs` jette ces paquets, et leurs équivalents en IPv6.
+- [x] **NET-06 · CRITICAL · Vu — N'importe quel serveur contacté pouvait éteindre le réseau.** Un octet envoyé après la fin de la fenêtre annoncée suffisait : la bibliothèque TCP l'acceptait, puis s'arrêtait sur une soustraction.
+  *Corrigé :* `smoltcp` 0.14. `tests/tcp_window.rs` reproduit le cas exact et échoue avec l'ancienne version. Le banc `link` a maintenant un correspondant qui ne respecte aucune règle (`hostile_peer.py`).
+- [x] **NET-07 · CRITICAL · Vu — La fin de ce qu'un programme envoyait était perdue** sur un lien lent, s'il fermait la connexion juste après. Il croyait avoir tout envoyé.
+  *Corrigé :* une connexion fermée continue jusqu'à ce que l'autre côté ait tout reçu (`smoltcp_iface/lifetime.rs`), 60 s au plus sans progrès.
+- [x] **NET-08 · MAJOR · Vu — Une connexion coupée par l'autre côté passait pour une fin normale**, et un nouvel envoi la rouvrait en cachette : la suite partait dans une autre connexion. Un fichier tronqué semblait complet.
+  *Corrigé :* erreur `ECONNRESET` à la lecture, `EPIPE` à l'écriture. Après un redémarrage de `network_server`, les anciennes connexions répondent la même chose ; leur numéro pouvait désigner celle d'un autre.
+- [x] **NET-09 · MAJOR · Vu — Quatre visiteurs qui repartaient aussitôt fermaient un service pour toujours.** Ils prenaient les places d'attente, jamais rendues. Même effet avec des demandes venues d'adresses fausses.
+  *Corrigé :* les places se remettent à écouter ; une demande non confirmée tient 10 s.
+- [x] **NET-10 · MAJOR · Lu — Le réseau s'usait :** chaque place de connexion était perdue à sa 4 096ᵉ utilisation, car son compteur dépassait les 12 bits prévus.
+  *Corrigé :* `next_generation`. Test : 10 000 connexions à la même place.
+- [x] **SEC-22 · MAJOR · Vu — Une mauvaise horloge rendait valables des certificats expirés.** Rien ne la réglait.
+  *Corrigé :* `net_policy_server` demande l'heure à trois serveurs de la politique signée, avec des réponses authentifiées (NTS, RFC 8915). Plus de la moitié de **tous** les serveurs doivent être d'accord, muets compris. L'horloge de la carte mère suit, sauf si elle semble être à l'heure locale d'un autre système. Sans pile, la date part de celle de la construction. Essai contre trois vrais `chronyd`, dont un menteur, et un intermédiaire qui falsifie, répète et retient (`run_time_check.py`).
+- [x] **NET-04 · CRITICAL · Vu — Ports et numéros de séquence TCP identiques à chaque démarrage.** La graine venait de l'adresse IP. Quelqu'un hors du réseau pouvait deviner une connexion, la couper ou y écrire.
+  *Corrigé :* graine et ports tirés du générateur du noyau. `run_link_check.py` compare deux démarrages. *Limite :* qui voit plusieurs connexions de suite peut encore calculer la prochaine (générateur de `smoltcp`) ; TLS protège le contenu.
+- [x] **NET-05 · MAJOR · Vu — Réseau lent, et grands paquets perdus.** Tampons TCP de 16 Kio, aucun contrôle de congestion, fragments IP ignorés.
+  *Corrigé :* 256 Kio en réception, CUBIC, fragmentation. Essayé contre la pile TCP de Linux, à 20 ms et avec 1 % de pertes : de 0,7 à 8 Mo/s reçus.
+- [x] **NET-03 · MAJOR · Lu — La politique réseau livrée notait les refus sans rien bloquer.**
+  *Corrigé :* `config/exonet/pacts.conf` est en mode `enforce`.
 
 ---
 
@@ -221,7 +394,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Démarrer réellement Kernel B (PHX-05) viendra ensuite.
 2. **F10 :** sans réseau d'abord, ou avec une carte PCIe précise ?
-3. **Faut-il ordonnancer les tâches sur les autres cœurs ?** `boot_seq.rs` initialise l'ordonnanceur avec `sched_cpus = 1`, et `ap_entry` finit dans une boucle `hlt`. Dans tous les échantillons, les vCPU 1 à 3 étaient au repos. Si le cœur 0 s'arrête, tout s'arrête.
+3. **Faut-il ordonnancer les tâches sur les autres cœurs ?** Tranché le 24 décembre 2026 : **oui** (CPU-01).
 
 ---
 

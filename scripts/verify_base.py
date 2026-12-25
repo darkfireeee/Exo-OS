@@ -6,29 +6,33 @@
     python3 scripts/verify_base.py --only network          # one check, by name
     python3 scripts/verify_base.py --list
 
-Groups, in order: `audits` (invariants, ABI, documentation), `host` (unit tests), `images`
-(the three system images), `qemu` (the running system). A check that ran no test fails: a moved
+Groups, in order: `audits` (invariants, ABI, documentation), `host` (unit tests), `wifi` (the station
+against the real hostapd), `images` (the three system images), `qemu` (the running system). A check that ran no test fails: a moved
 file or a wrong filter must not look like a success. Logs and REPORT.md go to target/verify/.
 
 Needs Linux, the toolchain of rust-toolchain.toml, and for QEMU: qemu-system-x86, xorriso,
-grub-pc-bin, mtools, ovmf, sbsigntool, openssl.
+grub-pc-bin, mtools, ovmf, sbsigntool, openssl. With $BOCHS set to a Bochs 3 binary, the
+system also runs in Bochs.
 """
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "target/verify"
-PURE, COMPAT, FAULT = OUT / "pure.iso", OUT / "compat.iso", OUT / "fault.iso"
+PURE, COMPAT, FAULT, SIGNED = (OUT / f"{name}.iso" for name in ("pure", "compat", "fault", "signed"))
 PURE_KERNEL, PURE_DISK, PURE_ROOT = OUT / "pure-kernel", OUT / "pure-disk.img", OUT / "pure-root.img"
 COMPAT_DISK = OUT / "compat-disk.img"
 QEMU = "scripts/qemu"
@@ -57,6 +61,29 @@ class Check:
     timeout: int = 1800
     expect: str | None = None  # text that the output must contain
     copies: list[tuple[Path, Path]] = field(default_factory=list)  # done after a success
+    alone: bool = False  # keeps four processors busy, and measures time
+
+
+def can_make_sticks() -> bool:
+    """`mkfs` is often outside of the path of a user."""
+    path = f"{os.environ['PATH']}:/usr/sbin:/sbin"
+    return all(shutil.which(tool, path=path) for tool in ("mkfs.fat", "mkfs.exfat", "mcopy"))
+
+
+def can_make_a_link() -> bool:
+    """The slow link of `run_link_check.py` needs a network card of its own."""
+    return os.geteuid() == 0 and Path("/dev/net/tun").exists()
+
+
+def linux_peer() -> Path | None:
+    """The kernel that plays the other side of IPv6: see `linux_peer.py`."""
+    path = Path(os.environ.get("EXO_LINUX_PEER", REPO / "target/linux-peer"))
+    return path if any(path.glob("boot/vmlinuz-*")) else None
+
+
+def can_play_the_air() -> bool:
+    """`run_wifi_check.py` compiles hostapd, and encrypts as its card would."""
+    return shutil.which("gcc") is not None and importlib.util.find_spec("cryptography") is not None
 
 
 def cargo_test(name: str, *args: str, cwd: str = ".") -> Check:
@@ -82,6 +109,8 @@ def checks() -> list[Check]:
         cargo_test("ahci", "-p", "exo-ahci", "--lib"),
         cargo_test("virtio-blk", "-p", "exo-virtio-blk", "--lib"),
         cargo_test("ps2", "-p", "exo-ps2-input", "--lib"),
+        cargo_test("realtek", "-p", "exo-realtek", "--lib"),
+        cargo_test("usb", "-p", "exo-usb-server", "-p", "exo-usb-hid", "--lib"),
         cargo_test("tty", "-p", "exo-tty", "--lib"),
         cargo_test("vga", "-p", "exo-vga-text", "--lib"),
         cargo_test("mkroot", "-p", "exofs-mkroot"),
@@ -91,10 +120,15 @@ def checks() -> list[Check]:
         cargo_test("coreutils", "--workspace", cwd="userspace"),
     ]
 
+    if can_play_the_air():
+        audits.append(Check("wifi", "wifi", [PY, "scripts/wifi/run_wifi_check.py"]))
+
     def image(name: str, copies: list[tuple[Path, Path]], *make: str) -> Check:
         return Check(name, "images", ["make", *make], copies=copies)
 
     images = [
+        # First: the images below must not keep its signatures.
+        image("image-signed", [], "iso-signed-test", "EXO_PROFILE=pure", f"SIGNED_ISO={SIGNED}"),
         image("image-pure", [(RELEASE_KERNEL, PURE_KERNEL), (REPO / "target/qemu/exofs-root.img", PURE_DISK),
                              (REPO / "target/iso/exofs-root.img", PURE_ROOT)],
               "iso-release", "rootfs-image", "EXO_PROFILE=pure", f"ISO_OUTPUT={PURE}"),
@@ -110,12 +144,27 @@ def checks() -> list[Check]:
     qemu = [
         bench("compliance", "run_compliance_matrix.py", COMPAT_DISK, COMPAT),
         bench("pure-hygiene", "run_security_audit.py", "--s0-only", "--pure-kernel", PURE_KERNEL),
-        bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 2, "--disk", COMPAT_DISK, "--iso", COMPAT),
-        bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL, "--rootfs",
-              PURE_ROOT),
+        bench("security-audit", "run_security_audit.py", "--skip-s0", "--smp", 4, "--disk", COMPAT_DISK, "--iso", COMPAT, alone=True),
+        bench("memory", "run_memory_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK, alone=True),
+        bench("load", "run_load_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK, alone=True),
+        bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL),
+        bench("signed-iso", "run_signed_iso_check.py", "--iso", SIGNED, "--seed", OUT / "throwaway.seed"),
         bench("storage", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging", "--jobs", 2),
+        *(bench(f"storage-{bus}", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging",
+                "--jobs", 2, "--bus", bus, "--cuts", 6 if bus != "ide" else 0) for bus in ("nvme", "sata", "ide")),
+        bench("verified-boot-nvme", "run_verified_boot.py", "--bus", "nvme", "--case", "sb-signed", "--timeout", 200,
+              "--kernel", PURE_KERNEL),
         bench("network", "run_network_check.py", "--iso", PURE),
-        *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT)
+        *([bench("link", "run_link_check.py", "--iso", PURE)] if can_make_a_link() else []),
+        *([bench("ipv6", "run_ipv6_check.py", "--iso", PURE, "--linux", linux_peer())] if linux_peer() else []),
+        *([bench("time", "run_time_check.py", "--iso", PURE)] if shutil.which("chronyd") and shutil.which("faketime") else []),
+        bench("kernel-place", "run_kernel_place_check.py", "--iso", PURE, "--root", PURE_ROOT, "--kernel", PURE_KERNEL),
+        bench("shell", "run_shell_check.py", "--iso", PURE),
+        bench("stop-and-journal", "run_journal_check.py", "--iso", PURE, "--root", PURE_ROOT),
+        bench("usb-devices", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
+        *([bench("usb-sticks", "run_usb_stick_check.py", "--iso", PURE, "--root", PURE_ROOT, "--rootfs", "target/rootfs-pure-staging")] if can_make_sticks() else []),
+        *([bench("bochs", "run_bochs_check.py", "--smp", 2, "--iso", PURE, "--rootfs", PURE_ROOT, "--attack", COMPAT, COMPAT_DISK)] if os.environ.get("BOCHS") else []),
+        *(bench(f"phoenix-{suite}", "run_phoenix_qualification.py", "--suite", suite, "--skip-f0", "--iso", FAULT, "--disk", COMPAT_DISK)
           for suite in ("faults", "smp-cold", "gi05")),
         *(bench(f"phoenix-{case}-{smp}cpu", "run_phoenix_pure_injection.py", "--case", case, "--smp", smp, "--observe",
                 seconds, "--iso", PURE, "--disk", PURE_DISK, "--kernel", PURE_KERNEL, timeout=600,
@@ -126,13 +175,27 @@ def checks() -> list[Check]:
 
 
 def run(check: Check) -> tuple[bool, str, float]:
+    """Runs a check. A crash of QEMU says nothing of Exo-OS: the check is run once more, and the report says so."""
+    ok, detail, seconds = run_once(check)
+    crash = re.search(r"QEMU itself crashed \(\w+\)", (OUT / f"{check.name}.log").read_text(errors="replace"))
+    if ok or not crash:
+        return ok, detail, seconds
+    ok, detail, more = run_once(check)
+    return ok, f"{detail} [second try: {crash[0]} during the first one]".strip(), seconds + more
+
+
+def run_once(check: Check) -> tuple[bool, str, float]:
     start = time.time()
     log = OUT / f"{check.name}.log"
     with log.open("w") as out:
+        # A group of its own: a virtual machine must not outlive the bench that started it.
+        process = subprocess.Popen(check.command, cwd=REPO / check.cwd, env=os.environ | check.env, stdout=out,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            code = subprocess.run(check.command, cwd=REPO / check.cwd, env=os.environ | check.env, stdout=out,
-                                  stderr=subprocess.STDOUT, timeout=check.timeout).returncode
+            code = process.wait(check.timeout)
         except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
             code = -1
     text = log.read_text(errors="replace")
     ok, detail = code == 0, "" if code >= 0 else f"no answer after {check.timeout} s"
@@ -144,6 +207,11 @@ def run(check: Check) -> tuple[bool, str, float]:
         passed, failed, ignored = (sum(int(r[i]) for r in results) for i in range(3))
         ok = ok and passed > 0
         detail = f"{passed} passed, {failed} failed" + (f", {ignored} ignored" if ignored else "")
+        if not ok:  # the logs of the CI go away with its machine
+            reasons = re.findall(r"^test .+ FAILED$|^thread .*panicked at .*\n.*|^error.*", text, re.M)
+            detail += "".join(f"\n      {reason}" for reason in reasons[:8])
+    elif not ok:
+        print(f"---- end of {log.name}\n{text[-2500:]}\n----", flush=True)
     if ok:
         for src, dst in check.copies:
             shutil.copyfile(src, dst)
@@ -152,15 +220,19 @@ def run(check: Check) -> tuple[bool, str, float]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--only", default="", help="groups or names, separated by commas")
+    ap.add_argument("--only", default="", help="groups or names, separated by commas; `phoenix-*` takes them all")
     ap.add_argument("--jobs", type=int, default=2, help="QEMU benches at the same time")
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args()
     wanted = set(filter(None, args.only.split(",")))
     known = checks()
-    if unknown := wanted - {c.name for c in known} - {c.group for c in known}:
+
+    def takes(pattern: str, check: Check) -> bool:
+        return fnmatch(check.name, pattern) or check.group == pattern
+
+    if unknown := [pattern for pattern in wanted if not any(takes(pattern, c) for c in known)]:
         ap.error(f"unknown: {', '.join(sorted(unknown))} (see --list)")
-    todo = [c for c in known if not wanted or c.name in wanted or c.group in wanted]
+    todo = [c for c in known if not wanted or any(takes(pattern, c) for pattern in wanted)]
     if args.list:
         for check in todo:
             print(f"{check.group:7} {check.name}")
@@ -180,8 +252,12 @@ def main() -> int:
     if any(not results[c.name][0] for c in todo if c.group == "images"):
         print("      an image is missing: QEMU benches not run")
     else:
+        benches = [c for c in todo if c.group == "qemu"]
+        for check in benches:
+            if check.alone:
+                do(check)
         with ThreadPoolExecutor(args.jobs) as pool:
-            list(pool.map(do, [c for c in todo if c.group == "qemu"]))
+            list(pool.map(do, [c for c in benches if not c.alone]))
 
     def git(*command: str) -> str:
         return subprocess.run(["git", *command], cwd=REPO, capture_output=True, text=True).stdout.strip()
@@ -196,7 +272,7 @@ def main() -> int:
              "", "| Group | Check | Result | Seconds | Detail |", "|---|---|---|---|---|"]
     for check in todo:
         ok, detail, seconds = results.get(check.name, (False, "not run", 0))
-        lines.append(f"| {check.group} | {check.name} | {'PASS' if ok else 'FAIL'} | {seconds:.0f} | {detail} |")
+        lines.append(f"| {check.group} | {check.name} | {'PASS' if ok else 'FAIL'} | {seconds:.0f} | {detail.splitlines()[0] if detail else ""} |")
     (OUT / "REPORT.md").write_text("\n".join(lines) + "\n")
     print(f"\n{lines[2]}\nReport: target/verify/REPORT.md")
     return 1 if failed else 0

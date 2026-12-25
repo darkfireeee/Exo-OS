@@ -14,7 +14,7 @@ use crate::memory::virt::UserAddressSpace;
 use crate::memory::{Frame, PAGE_SIZE};
 use crate::process::lifecycle::exec::{ElfLoadError, ElfLoadResult, ElfLoader};
 
-use super::cache::{image_identity, load_blob_cached, read_blob_from_cache, start_program};
+use super::cache::{load_blob_cached, read_program, start_program};
 use super::image::{install_anon_rw_vma, install_elf_image, install_stack_vma};
 use super::parser::{
     compute_et_dyn_span, elf_type, read_interpreter_path, validate_elf_header,
@@ -89,18 +89,14 @@ impl ElfLoader for ExoFsElfLoader {
         trace_blob(b"elf: resolved ", &blob_id);
         clear_elf_segments(file_id);
 
-        let elf_data = read_blob_from_cache(&blob_id)?;
+        let (elf_data, image_id) = read_program(path.as_bytes(), &blob_id)?;
         validate_elf_header(&elf_data)?;
-        let image_id = image_identity(&blob_id, &elf_data);
         let interp_path = read_interpreter_path(&elf_data)?;
 
         let alloc = ElfWalkAllocator;
         let mut builder = PageTableBuilder::new(&alloc).map_err(|_| ElfLoadError::OutOfMemory)?;
-        unsafe {
-            builder
-                .copy_kernel_entries()
-                .map_err(|_| ElfLoadError::OutOfMemory)?;
-        }
+        // SAFETY: the active table is complete, and this one is new.
+        unsafe { builder.copy_kernel_entries() };
         let pml4_phys = builder.pml4_phys();
         let child_as = Box::new(UserAddressSpace::new(pml4_phys, 0));
 
@@ -151,7 +147,7 @@ impl ElfLoader for ExoFsElfLoader {
                 }
             })?;
             clear_elf_segments(interp_file_id);
-            let interp_data = read_blob_from_cache(&interp_blob)?;
+            let (interp_data, _) = read_program(_interp.as_bytes(), &interp_blob)?;
             validate_elf_header(&interp_data)?;
             let interp_bias = if elf_type(&interp_data)? == ET_DYN {
                 let (bias, _) = choose_et_dyn_load_bias(
@@ -314,10 +310,6 @@ impl ElfLoader for ExoFsElfLoader {
             envp,
             &auxv_cfg,
         )?;
-
-        builder
-            .remap_low_kernel_identity()
-            .map_err(|_| ElfLoadError::OutOfMemory)?;
 
         let child_cr3 = pml4_phys.as_u64();
         let addr_space_ptr = Box::into_raw(child_as) as usize;

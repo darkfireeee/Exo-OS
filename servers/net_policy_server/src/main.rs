@@ -7,24 +7,31 @@
 //! 3. Serves `net_resolve` calls made by the kernel bridge: Pact decision, DNS
 //!    (DNS over TLS by default, through a persistent session), admissions
 //!    installed in the Engine *before* the caller gets the addresses.
-//! 4. Keeps the reference copy of every admission and re-pushes it when the
+//! 4. Keeps the date right, with the time servers of the policy ([`clock`]).
+//! 5. Keeps the reference copy of every admission and re-pushes it when the
 //!    Engine restarts.
 
+mod clock;
+
+use std::net::{IpAddr, SocketAddr};
 use std::string::String;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::vec::Vec;
 
+use exo_net_policy_server::any_date::AnyDate;
 use exo_net_policy_server::cache::DnsCache;
 use exo_net_policy_server::plan::admissions_for;
 use exo_netpolicy::admissions::{Admission, AdmissionTable};
-use exo_netpolicy::dns::{self, DnsError};
+use exo_netpolicy::dns::{self, Answer, DnsError, Kind};
 use exo_netpolicy::name::HostName;
-use exo_netpolicy::pacts::{Decision, Policy, PolicyError, Requester, Transport, POLICY_PATH};
+use exo_netpolicy::pacts::{Decision, Policy, PolicyError, Requester, Transport, ARBITER_CLASS, POLICY_PATH};
 use exo_netpolicy::NET_PACTS_PUBLIC_KEY;
-use exo_syscall::net::{self, SockAddrIn, Timeval, AF_INET, SOCK_DGRAM, SO_RCVTIMEO, SO_SNDTIMEO};
+use exo_syscall::net::{self, Timeval, SOCK_DGRAM, SO_RCVTIMEO, SO_SNDTIMEO};
 use exo_syscall_abi as sys;
+use exo_syscall_abi::Ip;
 use exo_tls_client::rustls::pki_types::ServerName;
-use exo_tls_client::rustls::ClientConfig;
+use exo_tls_client::rustls::{ClientConfig, RootCertStore};
 use exo_tls_client::{ClientSession, ExoTcp};
 
 const ENDPOINT: u64 = sys::NET_POLICY_SERVER_ENDPOINT;
@@ -135,12 +142,18 @@ struct Arbiter {
     policy: Option<Policy>,
     upstreams: Vec<Upstream>,
     tls: Option<Arc<ClientConfig>>,
+    /// For the names of the time servers only.
+    tls_any_date: Option<Arc<ClientConfig>>,
     cache: DnsCache,
     mirror: Box<AdmissionTable<MIRROR_CAPACITY>>,
     static_entries: Vec<sys::AdmitEntry>,
     ack_ep: u64,
     engine_pid: Option<u32>,
+    /// Kinds of addresses that the machine can speak to, as the Engine said last.
+    reaches: u32,
     seq: u32,
+    /// Questions of the clock, and where their answers go.
+    clock: Option<(mpsc::Receiver<clock::Ask>, mpsc::Sender<Result<Vec<Ip>, i32>>)>,
 }
 
 impl Arbiter {
@@ -149,13 +162,76 @@ impl Arbiter {
             policy: None,
             upstreams: Vec::new(),
             tls: None,
+            tls_any_date: None,
             cache: DnsCache::new(),
             mirror: Box::new(AdmissionTable::new()),
             static_entries: Vec::new(),
             ack_ep,
             engine_pid: None,
+            reaches: 0,
             seq: 0,
+            clock: None,
         }
+    }
+
+    // ── Clock ───────────────────────────────────────────────────────────────
+
+    /// Starts to follow the time servers of the policy, if it has some.
+    fn start_clock(&mut self) {
+        let servers = self.policy.as_ref().map(|p| p.time_servers.clone()).unwrap_or_default();
+        if servers.is_empty() {
+            return;
+        }
+        let Some(roots) = load_roots() else { return };
+        // The name of a time server is asked before the date is known. A wrong answer leads to a server
+        // without the right certificate, and to no date.
+        self.tls_any_date = exo_tls_client::server_verifier(roots.clone())
+            .and_then(|verifier| exo_tls_client::client_config_with(AnyDate::new(verifier)))
+            .ok()
+            .map(Arc::new);
+        let ((asks, asked), (answer, answers)) = (mpsc::channel(), mpsc::channel());
+        let door = clock::Door { asks, answers };
+        match std::thread::Builder::new().spawn(move || clock::keep(servers, roots, door)) {
+            Ok(_) => self.clock = Some((asked, answer)),
+            Err(e) => log(&format!("cannot start the clock: {e}")),
+        }
+    }
+
+    fn serve_clock(&mut self) {
+        while let Some(ask) = self.clock.as_ref().and_then(|(asked, _)| asked.try_recv().ok()) {
+            let answer = self.open_for_clock(ask);
+            if let Some((_, answers)) = &self.clock {
+                if answers.send(answer).is_err() {
+                    self.clock = None;
+                }
+            }
+        }
+    }
+
+    fn take_sessions(&mut self) -> Vec<Option<ClientSession<ExoTcp>>> {
+        self.upstreams.iter_mut().map(|upstream| upstream.session.take()).collect()
+    }
+
+    /// The time servers are in the signed policy: the Arbiter reaches them in its own name.
+    fn open_for_clock(&mut self, ask: clock::Ask) -> Result<Vec<Ip>, i32> {
+        let (addresses, port, proto) = match ask {
+            clock::Ask::Find { name, port } => {
+                let name = HostName::parse(name.as_bytes()).map_err(|_| EINVAL)?;
+                // Not with the sessions of the others, that need certificates good today.
+                let usual = (core::mem::replace(&mut self.tls, self.tls_any_date.clone()), self.take_sessions());
+                let answer = self.query_upstreams(&name);
+                (self.tls, _) = (usual.0, self.take_sessions());
+                self.upstreams.iter_mut().zip(usual.1).for_each(|(upstream, session)| upstream.session = session);
+                let answer = answer?;
+                (answer.addrs().to_vec(), port, sys::ADMIT_PROTO_TCP)
+            }
+            clock::Ask::Admit { ip, port } => (vec![ip], port, sys::ADMIT_PROTO_UDP),
+        };
+        const ADMITTED_SECS: u32 = 300;
+        let arbiter = sys::subject_from_class(ARBITER_CLASS);
+        let (entries, kept) = admissions_for(arbiter, 0, proto, &[port], &addresses, sys::RESOLVE_MAX_ADDRS as u16, ADMITTED_SECS);
+        self.install(&entries, monotonic_ms())?;
+        Ok(addresses[..kept].to_vec())
     }
 
     fn load_policy(&mut self) {
@@ -181,9 +257,10 @@ impl Arbiter {
             }
         };
         log(&format!(
-            "policy verified: {} pacts, {} resolvers, mode {}, admissions {}..{} s",
+            "policy verified: {} pacts, {} resolvers, {} time servers, mode {}, admissions {}..{} s",
             policy.pacts.len(),
             policy.resolvers.len(),
+            policy.time_servers.len(),
             if policy.mode == sys::POLICY_MODE_ENFORCE {
                 "enforce"
             } else {
@@ -296,6 +373,7 @@ impl Arbiter {
                         core::ptr::read_unaligned(ack.payload.as_ptr() as *const sys::PolicyAck)
                     };
                     if a.seq == self.seq {
+                        self.reaches = a.reaches;
                         return if a.status < 0 {
                             Err(a.status)
                         } else {
@@ -388,6 +466,7 @@ impl Arbiter {
             } => (subject, pact, proto, ports, max_admissions),
         };
         let now = monotonic_ms();
+        self.ask_what_is_reached();
         let (addrs, secs) = match self.cache.get(name.as_bytes(), now) {
             Some(hit) => hit,
             None => match self.query_upstreams(&name) {
@@ -444,38 +523,69 @@ impl Arbiter {
         Ok(())
     }
 
-    fn query_upstreams(&mut self, name: &HostName) -> Result<dns::Answer, i32> {
-        let mut last = EAGAIN;
+    /// The machine may have gone to another network since the last question.
+    fn ask_what_is_reached(&mut self) {
+        let before = self.reaches;
+        if let Err(errno) = self.send_ctrl(sys::POLICY_OP_ADMIT, 0, &[]) {
+            log(&format!("the engine does not answer ({errno})"));
+        }
+        if self.reaches != before {
+            self.cache.clear();
+        }
+    }
+
+    /// Whether an address can be of use now. All of them, as long as nothing is known.
+    fn is_reached(&self, ip: Ip) -> bool {
+        let kind = if ip.is_v4() { sys::REACHES_V4 } else { sys::REACHES_V6 };
+        self.reaches == 0 || self.reaches & kind != 0
+    }
+
+    /// The addresses of the kinds that this machine can speak to, IPv4 first.
+    fn query_upstreams(&mut self, name: &HostName) -> Result<Answer, i32> {
+        let mut found: Option<Answer> = None;
+        let mut result = Err(ENOENT);
+        for (kind, any) in [(Kind::A, Ip::ANY_V4), (Kind::Aaaa, Ip::ANY)] {
+            if !self.is_reached(any) {
+                continue;
+            }
+            match self.query_kind(name, kind, found.is_some()) {
+                Ok(answer) => found = Some(found.map_or(answer, |first| first.and(&answer))),
+                Err(QueryError::Dns(DnsError::NoSuchName)) => return Err(ENOENT),
+                Err(QueryError::Dns(DnsError::NoAddress)) => {}
+                Err(QueryError::Timeout) => result = Err(ETIMEDOUT),
+                Err(_) => result = Err(EAGAIN),
+            }
+        }
+        found.map_or(result, Ok)
+    }
+
+    /// Asks each resolver, until one answers. `is_optional`: something was already found.
+    fn query_kind(&mut self, name: &HostName, kind: Kind, is_optional: bool) -> Result<Answer, QueryError> {
+        let mut last = QueryError::Config;
         for i in 0..self.upstreams.len() {
+            if !self.is_reached(self.upstreams[i].cfg.ip) {
+                continue;
+            }
             let r = match self.upstreams[i].cfg.transport {
-                Transport::Dot => self.query_dot(i, name),
-                Transport::Udp => query_udp(&self.upstreams[i].cfg, name),
+                Transport::Dot => self.query_dot(i, name, kind),
+                Transport::Udp => query_udp(&self.upstreams[i].cfg, name, kind, if is_optional { 1 } else { 2 }),
             };
             match r {
-                Ok(a) => return Ok(a),
-                // The name does not exist: asking another resolver will not change that.
-                Err(QueryError::Dns(DnsError::NoSuchName)) => return Err(ENOENT),
-                Err(QueryError::Dns(DnsError::NoAddress)) => return Err(ENOENT),
+                // What it says is so: asking another resolver will not change that.
+                Ok(_) | Err(QueryError::Dns(DnsError::NoSuchName | DnsError::NoAddress)) => return r,
                 Err(e) => {
-                    log(&format!(
-                        "resolver {} failed: {e}",
-                        ipv4(self.upstreams[i].cfg.ip)
-                    ));
-                    last = if matches!(e, QueryError::Timeout) {
-                        ETIMEDOUT
-                    } else {
-                        EAGAIN
-                    };
+                    log(&format!("resolver {} failed: {e}", self.upstreams[i].cfg.ip));
+                    last = e;
                 }
             }
         }
         Err(last)
     }
 
-    fn query_dot(&mut self, i: usize, name: &HostName) -> Result<dns::Answer, QueryError> {
+    fn query_dot(&mut self, i: usize, name: &HostName, kind: Kind) -> Result<Answer, QueryError> {
         let id = random_u16();
         let mut q = [0u8; 2 + dns::QUERY_MAX];
-        let n = dns::encode_query(id, name, &mut q[2..]).map_err(QueryError::Dns)?;
+        let n = dns::encode_query(id, name, kind, &mut q[2..]).map_err(QueryError::Dns)?;
         q[..2].copy_from_slice(&(n as u16).to_be_bytes());
         // One reconnect if the kept-open session was closed by the server.
         for attempt in 0..2 {
@@ -484,7 +594,7 @@ impl Arbiter {
                 let cfg = &self.upstreams[i].cfg;
                 let server_name = ServerName::try_from(String::from(cfg.tls_name.as_str()))
                     .map_err(|_| QueryError::Config)?;
-                let tcp = ExoTcp::connect(cfg.ip.to_be_bytes(), cfg.port, DNS_TIMEOUT_SECS)
+                let tcp = ExoTcp::connect(cfg.ip, cfg.port, DNS_TIMEOUT_SECS)
                     .map_err(QueryError::Connect)?;
                 let s = ClientSession::connect(tls, server_name, tcp)
                     .map_err(|e| QueryError::Tls(format!("{e:?}")))?;
@@ -496,7 +606,7 @@ impl Arbiter {
                 .ok_or(QueryError::Config)?;
             match session.roundtrip(&q[..2 + n], &exo_tls_client::dns_tcp_frame_len) {
                 Ok(resp) => {
-                    return dns::parse_response(id, name, &resp[2..]).map_err(QueryError::Dns)
+                    return dns::parse_response(id, name, kind, &resp[2..]).map_err(QueryError::Dns)
                 }
                 Err(e) => {
                     self.upstreams[i].session = None;
@@ -534,16 +644,14 @@ impl core::fmt::Display for QueryError {
     }
 }
 
-fn ipv4(ip: u32) -> String {
-    let b = ip.to_be_bytes();
-    format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
-}
-
 fn query_udp(
     cfg: &exo_netpolicy::pacts::Resolver,
     name: &HostName,
-) -> Result<dns::Answer, QueryError> {
-    let fd = net::socket(AF_INET, SOCK_DGRAM, 0).map_err(|e| QueryError::Io(e.0))?;
+    kind: Kind,
+    tries: u32,
+) -> Result<Answer, QueryError> {
+    let server = SocketAddr::new(IpAddr::from(cfg.ip), cfg.port);
+    let fd = net::socket(net::domain_of(server.ip()), SOCK_DGRAM, 0).map_err(|e| QueryError::Io(e.0))?;
     let result = (|| {
         let tv = Timeval {
             tv_sec: DNS_TIMEOUT_SECS / 2,
@@ -551,23 +659,17 @@ fn query_udp(
         };
         net::set_socket_timeout(fd, SO_RCVTIMEO, tv).map_err(|e| QueryError::Io(e.0))?;
         net::set_socket_timeout(fd, SO_SNDTIMEO, tv).map_err(|e| QueryError::Io(e.0))?;
-        let sa = SockAddrIn {
-            sin_family: AF_INET as u16,
-            sin_port: cfg.port.to_be(),
-            sin_addr: cfg.ip.to_be_bytes(),
-            sin_zero: [0; 8],
-        };
-        net::connect(fd, &sa).map_err(|e| QueryError::Connect(e.0))?;
-        for _ in 0..2 {
+        net::connect(fd, &server).map_err(|e| QueryError::Connect(e.0))?;
+        for _ in 0..tries {
             let id = random_u16();
             let mut q = [0u8; dns::QUERY_MAX];
-            let n = dns::encode_query(id, name, &mut q).map_err(QueryError::Dns)?;
+            let n = dns::encode_query(id, name, kind, &mut q).map_err(QueryError::Dns)?;
             net::sendto(fd, &q[..n], 0, None).map_err(|e| QueryError::Io(e.0))?;
             let mut resp = [0u8; 1500];
             let Ok(m) = net::recvfrom(fd, &mut resp, 0, None) else {
                 continue;
             };
-            match dns::parse_response(id, name, &resp[..m]) {
+            match dns::parse_response(id, name, kind, &resp[..m]) {
                 // A stray datagram is not an answer: wait for the next try.
                 Err(DnsError::Mismatch) => continue,
                 other => return other.map_err(QueryError::Dns),
@@ -582,24 +684,25 @@ fn query_udp(
     result
 }
 
-fn load_tls_config() -> Option<Arc<ClientConfig>> {
+fn load_roots() -> Option<RootCertStore> {
     let signed = match read_file(ROOTS_PATH, 1024 * 1024) {
         Ok(s) => s,
         Err(rc) => {
-            log(&format!("no TLS root store /etc/exo-tls/roots.signed (errno {rc}): DNS over TLS unavailable"));
+            log(&format!("no TLS root store /etc/exo-tls/roots.signed (errno {rc}): neither DNS over TLS nor time"));
             return None;
         }
     };
-    let roots = match exo_tls_client::load_signed_roots(&signed) {
-        Ok((roots, _)) => roots,
+    match exo_tls_client::load_signed_roots(&signed) {
+        Ok((roots, _)) => Some(roots),
         Err(e) => {
-            log(&format!(
-                "TLS root store refused ({e:?}): DNS over TLS unavailable"
-            ));
-            return None;
+            log(&format!("TLS root store refused ({e:?}): neither DNS over TLS nor time"));
+            None
         }
-    };
-    match exo_tls_client::client_config(roots) {
+    }
+}
+
+fn load_tls_config() -> Option<Arc<ClientConfig>> {
+    match exo_tls_client::client_config(load_roots()?) {
         Ok(c) => Some(Arc::new(c)),
         Err(e) => {
             log(&format!("TLS config: {e}"));
@@ -651,6 +754,7 @@ fn main() {
     let mut arbiter = Arbiter::new(ack_ep);
     arbiter.load_policy();
     arbiter.sync_engine(true);
+    arbiter.start_clock();
     let mut buf = [0u8; RECV_BUF];
     let mut last_purge = monotonic_ms();
     loop {
@@ -668,6 +772,7 @@ fn main() {
             arbiter.handle_message(&buf[..rc as usize]);
         }
         arbiter.sync_engine(false);
+        arbiter.serve_clock();
         let now = monotonic_ms();
         if now.saturating_sub(last_purge) > 30_000 {
             arbiter.mirror.purge_expired(now);

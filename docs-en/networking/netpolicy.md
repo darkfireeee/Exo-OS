@@ -32,21 +32,26 @@ package names are not used yet: exec does not go through exo-pkg.
 ## Policy file
 
 Source syntax: `Policy::from_source` in `libs/exo-netpolicy/src/pacts.rs`;
-default source: `config/exonet/pacts.conf` (observe mode, Quad9 over TLS,
+default source: `config/exonet/pacts.conf` (enforce mode, Quad9 over TLS,
 exosh unrestricted).
 
 ```
 mode enforce
 admission_ttl 300 3600
 resolver dot 9.9.9.9 853 dns.quad9.net
+resolver dot 2620:fe::fe 853 dns.quad9.net
 pact 1 class:exosh any
 pact 10 image:<64 hex> name_tls ports=443 names=api.example.org,*.example.org
 pact 11 class:exosh pinned 10.0.2.2 proto=icmp
 ```
 
 Kinds: `name_tls` (names, resolved only through the Arbiter), `pinned`
-(a fixed address), `listen`, `any`. Admission lifetime = DNS TTL clamped to
+(a fixed address, IPv4 or IPv6), `listen` (both kinds), `any`. Admission lifetime = DNS TTL clamped to
 `admission_ttl` (5 min to 1 h by default).
+
+A name is resolved to the kinds of addresses that the machine can speak to at
+that moment (the Engine says so in each acknowledgement): `A`, `AAAA`, or both,
+IPv4 first. Resolvers of a kind that the network does not carry are skipped.
 
 Build: `net-pacts pack` compiles the source (EXOPACT1), `kernel-signer sign`
 adds the EXOSIG01 Ed25519 footer; `make iso` stages it at
@@ -69,6 +74,5 @@ replace it with `make keygen-net-pacts`.
 - Pacts are read at start; a new policy needs a restart of the Arbiter.
 - The Engine trusts the drivers: a driver that sent frames on its own would
   bypass admissions. A barrier in the drivers is remaining work.
-- IPv4 only.
 - Capability types 12 to 16 (`NetworkPact` .. `ObservationScope`) are kept,
   reserved for the V5 kernel lease model and unused.

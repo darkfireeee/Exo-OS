@@ -24,7 +24,7 @@ kernel/src/exophoenix/
 ├── isolate.rs          # Core isolation and DMA quiescence
 ├── forge.rs            # Kernel A verification and reconstruction orchestration
 ├── golden_mirror.rs    # RO Golden RAM Mirror (<= 8 MiB) & CR0.WP=0 physical self-healing
-├── stall_watch.rs      # CPU 1 watches CPU 0: NMI after 10 s without heartbeat
+├── stall_watch.rs      # NMI to a processor stuck in the kernel for 10 s
 ├── task_kill.rs        # Real Ring 0 fault: kill the faulting task, or halt with an explicit reason
 ├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
 ├── sentinel.rs         # Kernel B monitoring loop
@@ -144,10 +144,10 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
   - Limits: what the task owned is leaked, corruption that never faults is only found at the next switch, `SeqLock` writers and `Once` initialisers are not counted, and `#CP`, `#TS`, `#DB`, `#VE`, `#DF`, `#MC` always halt.
   - Evidence: `scripts/qemu/run_phoenix_pure_injection.py` on the unmodified `pure` image (QEMU TCG only).
 - **Controlled resurrection test (`resurrection.rs`)**: `recover_kernel_a()` and its landing pad exist only in `EXOPHOENIX_RESCUE_TEST=1` builds. The landing pad halts the CPU: it does not restart Kernel A.
-- **Deadlock with interrupts off (`stall_watch.rs`)**: all tasks run on CPU 0, so CPU 1, otherwise idle, checks its heartbeat every second. After 10 checks without progress it sends an NMI, which `cli` does not mask. The NMI returns into `stalled_entry()` on the stuck task's own stack, and `task_kill` applies: the task is killed, or the kernel halts if it holds a lock.
+- **Deadlock with interrupts off (`stall_watch.rs`)**: one processor at a time is in the kernel (`arch/x86_64/smp/kernel_lock.rs`), and the others soon wait for it. When one of them has seen no sign of life from the owner for 10 s (no entry into the kernel, no timer tick), it sends it an NMI, which `cli` does not mask. The NMI returns into `stalled_entry()` on the stuck task's own stack, and `task_kill` applies: the task is killed, or the kernel halts if it holds a lock.
   - A whole system call runs with interrupts off, so the threshold must exceed the longest one. Longest silence measured under TCG: 63 ms during 2 MB reads and copies, 214 ms during a switch.
   - Limit: no watch on a single-CPU machine (the boot log says so).
-- **Kernel loop with interrupts on (`stall_watch.rs`)**: the timer of CPU 0 still runs. When it finds the same task in the kernel for 10 s, without a system call, a context switch or a return to user mode, the timer interrupt returns into `stalled_entry()` too. This works on a single CPU. A task that cannot be killed (kernel lock held, kernel thread) is reported once and left alone, since it may still finish; until then the system stays stuck.
+- **Kernel loop with interrupts on (`stall_watch.rs`)**: the timer of the processor still runs. When it finds the same task in the kernel for 10 s, without a system call, a context switch or a return to user mode, the timer interrupt returns into `stalled_entry()` too. This works on a single CPU. A task that cannot be killed (kernel lock held, kernel thread) is reported once and left alone, since it may still finish; until then the system stays stuck.
 - **Hardware `#NMI` (`IST_NMI`)**: `do_nmi()` executes on a dedicated TSS `IST_NMI` stack.
 - **Fault injection isolation**: `fault_inject.rs` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
 - **Post-restore crypto reseed (`PHOENIX_WAKE_ENTROPY`)**: `servers/crypto_server/src/dispatch.rs` implements the `PHOENIX_WAKE_ENTROPY` handler, gated on Ring 0-minted `IPC_SEND | IPC_MANAGE` capabilities and `sender_pid == 0`. Ring 3 spoofing attempts are rejected with `CRYPTO_ERR_CAP` and audited in `ExoLedger`.

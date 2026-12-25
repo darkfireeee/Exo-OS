@@ -234,6 +234,11 @@ pub fn classify_event_ml(
     ml::ensemble_classify(event.pid, et_raw, &fv).classification
 }
 
+/// Orders to the kernel (`sys_exo_shield_drain`).
+const CONTAIN: u32 = 1;
+const RELEASE: u32 = 2;
+const FOLLOW: u32 = 3;
+
 #[cfg(target_os = "none")]
 fn notify_kernel_containment(cmd: u32, pid: u32) -> bool {
     if is_protected_pid(pid) {
@@ -257,7 +262,7 @@ pub fn apply_containment(pid: u32, tick: u64) -> bool {
     let engine_ok = engine::mark_process_contained(pid, tick);
     let sandbox_ok = sandbox::quarantine_pid(pid);
     let firewall_ok = network::block_pid(pid);
-    let kernel_ok = notify_kernel_containment(1, pid);
+    let kernel_ok = notify_kernel_containment(CONTAIN, pid);
     if engine_ok || sandbox_ok || firewall_ok || kernel_ok {
         forensics::record_timeline_event(
             forensics::TimelineEventType::ThreatDetected,
@@ -301,12 +306,35 @@ pub fn apply_kill_containment(pid: u32, tick: u64) -> bool {
     contained || killed
 }
 
+/// Forgets everything about a process that has ended: its number will be given to another one, that has done nothing.
+/// What counts events in a short window is left alone.
+pub fn forget_process(pid: u32) {
+    if is_protected_pid(pid) {
+        return;
+    }
+    engine::reset_violation_escalation(pid);
+    engine::forget_process(pid);
+    network::unblock_pid(pid);
+    behavioral::heuristic::remove_process_score(pid);
+    behavioral::profiler::remove_profile(pid);
+    ml::markov_clear_pid(pid);
+    if sandbox::release_quarantine(pid) {
+        // The kernel has forgotten as well, unless an event seen too late has confined the new process.
+        notify_kernel_containment(RELEASE, pid);
+    }
+}
+
+/// Asks the kernel to tell when this process ends, for one that it has not reported itself.
+pub fn follow_process(pid: u32) {
+    notify_kernel_containment(FOLLOW, pid);
+}
+
 pub fn release_containment(pid: u32) -> bool {
     engine::reset_violation_escalation(pid);
     let engine_ok = engine::release_process(pid);
     let sandbox_ok = sandbox::release_quarantine(pid);
     let firewall_ok = network::unblock_pid(pid);
-    let kernel_ok = notify_kernel_containment(2, pid);
+    let kernel_ok = notify_kernel_containment(RELEASE, pid);
     if engine_ok || sandbox_ok || firewall_ok || kernel_ok {
         forensics::record_timeline_event(
             forensics::TimelineEventType::PolicyChange,

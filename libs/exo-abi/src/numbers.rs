@@ -259,6 +259,11 @@ pub const SYS_EPOLL_CREATE1: u64 = 291;
 pub const SYS_DUP3: u64 = 292;
 pub const SYS_PIPE2: u64 = 293;
 pub const SYS_INOTIFY_INIT1: u64 = 294;
+pub const SYS_SIGNALFD: u64 = 282;
+pub const SYS_TIMERFD_CREATE: u64 = 283;
+pub const SYS_TIMERFD_SETTIME: u64 = 286;
+pub const SYS_TIMERFD_GETTIME: u64 = 287;
+pub const SYS_SIGNALFD4: u64 = 289;
 pub const SYS_PREADV: u64 = 295;
 pub const SYS_PWRITEV: u64 = 296;
 pub const SYS_PERF_EVENT_OPEN: u64 = 298;
@@ -272,6 +277,8 @@ pub const SYS_COPY_FILE_RANGE: u64 = 326;
 pub const SYS_PREADV2: u64 = 327;
 pub const SYS_PWRITEV2: u64 = 328;
 pub const SYS_STATX: u64 = 332;
+pub const SYS_PIDFD_SEND_SIGNAL: u64 = 424;
+pub const SYS_PIDFD_OPEN: u64 = 434;
 pub const SYS_OPENAT2: u64 = 437;
 pub const SYS_EPOLL_PWAIT2: u64 = 441;
 
@@ -353,6 +360,14 @@ pub const SYS_EXOFS_EPOCH_COMMIT: u64 = 518;
 pub const SYS_EXOFS_OPEN_BY_PATH: u64 = 519;
 pub const SYS_EXOFS_READDIR: u64 = 520;
 pub const SYS_FRAMEBUFFER_INFO: u64 = 521;
+/// Checks the disk, and repairs it if asked, step after step (`522`).
+pub const SYS_DISK_CHECK: u64 = 522;
+/// `SYS_DISK_CHECK`: starts from the beginning. Without it, goes on.
+pub const DISK_CHECK_START: u64 = 1;
+/// `SYS_DISK_CHECK`, with `DISK_CHECK_START`: also repairs.
+pub const DISK_CHECK_REPAIR: u64 = 2;
+/// Added to the result of `SYS_DISK_CHECK` when there is more to do.
+pub const DISK_CHECK_MORE: u64 = 1 << 32;
 
 /// Canonical ExoPhoenix 3-Strata forced switch / resurrection trigger (`523`).
 pub const SYS_PHOENIX_FORCE: u64 = 523;
@@ -363,6 +378,8 @@ pub const SYS_EXO_RESURRECT: u64 = SYS_PHOENIX_FORCE;
 
 /// ExoPhoenix telemetry & ExoLedger verification (`524`).
 pub const SYS_EXOPHOENIX_TEST: u64 = 524;
+/// `volume_set(number, window, size)`: `usb_server` has files to show, or has them no more.
+pub const SYS_VOLUME_SET: u64 = 525;
 
 pub const SYS_EXOFS_FIRST: u64 = SYS_EXOFS_PATH_RESOLVE;
 pub const SYS_EXOFS_LAST: u64 = SYS_EXOFS_READDIR;
@@ -377,6 +394,10 @@ pub const SYS_IRQ_ACK: u64 = 531;
 pub const SYS_MMIO_MAP: u64 = 532;
 pub const SYS_MMIO_UNMAP: u64 = 533;
 pub const SYS_DMA_ALLOC: u64 = 534;
+/// What the device does with the memory of `dma_alloc`. The hardware refuses the rest.
+pub const DMA_TO_DEVICE: u64 = 0;
+pub const DMA_FROM_DEVICE: u64 = 1;
+pub const DMA_BOTH_WAYS: u64 = 2;
 pub const SYS_DMA_FREE: u64 = 535;
 pub const SYS_DMA_SYNC: u64 = 536;
 pub const SYS_PCI_CFG_READ: u64 = 537;
@@ -402,6 +423,8 @@ pub const SYS_IOPORT_WRITE: u64 = 549;
 /// addresses (4 bytes each, network order) are admitted for the caller and the
 /// return value is their count; otherwise a negative errno.
 pub const SYS_NET_RESOLVE: u64 = 550;
+/// Flag of `net_resolve`: IPv6 addresses too, and 16 bytes for each.
+pub const NET_RESOLVE_ALL: u64 = 1;
 // ─────────────────────────────────────────────────────────────────────────────
 // Canonical Ring 1 / Runtime Aliases
 // ─────────────────────────────────────────────────────────────────────────────
@@ -430,6 +453,8 @@ pub const fn is_linux_compat(nr: u64) -> bool {
                 | SYS_PREADV2
                 | SYS_PWRITEV2
                 | SYS_STATX
+                | SYS_PIDFD_SEND_SIGNAL
+                | SYS_PIDFD_OPEN
                 | SYS_OPENAT2
                 | SYS_EPOLL_PWAIT2
         )

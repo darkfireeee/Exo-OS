@@ -123,6 +123,7 @@ pub fn quarantine_process(pid: u32) -> bool {
     {
         return false;
     }
+    crate::security::shield_feed::remember(pid);
     let _ = set_process_trust(pid, Some(TrustLevel::Untrusted));
     restrict_process(
         pid,
