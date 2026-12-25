@@ -709,15 +709,10 @@ pub fn revoke_all_map_for_pid(pid: u32) -> usize {
 }
 
 fn alloc_flags_from_dma_flags(flags: DmaMapFlags) -> AllocFlags {
-    let mut alloc_flags = AllocFlags::ZEROED;
-
-    if flags.contains(DmaMapFlags::DMA16) {
-        alloc_flags = alloc_flags | AllocFlags::DMA;
-    } else if flags.contains(DmaMapFlags::DMA32) {
-        alloc_flags = alloc_flags | AllocFlags::DMA32;
-    }
-
-    alloc_flags
+    // Always below 4 GiB, whether the driver thinks of it or not: many devices cannot write above, and would
+    // silently write somewhere else.
+    let reach = if flags.contains(DmaMapFlags::DMA16) { AllocFlags::DMA } else { AllocFlags::DMA32 };
+    AllocFlags::ZEROED | reach
 }
 
 fn order_for_size(size: usize) -> usize {
@@ -991,5 +986,19 @@ pub fn revoke_all_mmio(_pid: u32) {
 
     for record in drained {
         unmap_mmio_record(record);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::core::ZoneType;
+
+    #[test]
+    fn the_memory_of_a_driver_is_always_below_4_gib() {
+        for flags in [DmaMapFlags::NONE, DmaMapFlags::DMA32, DmaMapFlags::CONTIGUOUS, DmaMapFlags(!DmaMapFlags::DMA16.0)] {
+            assert_eq!(alloc_flags_from_dma_flags(flags).required_zone(), ZoneType::Dma32);
+        }
+        assert_eq!(alloc_flags_from_dma_flags(DmaMapFlags::DMA16).required_zone(), ZoneType::Dma);
     }
 }

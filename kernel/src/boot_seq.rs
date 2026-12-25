@@ -26,7 +26,6 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 2b: Heap allocator (SLUB + large) ────────────────────────────
     crate::memory::heap::allocator::hybrid::init();
-    crate::memory::cow::init();
     let has_controllers = crate::arch::x86_64::apic::local_apic::init_lapic_fixmap_post_memory()
         && crate::arch::x86_64::apic::io_apic::move_to_fixmap();
     assert!(has_controllers, "no memory to reach the interrupt controllers");

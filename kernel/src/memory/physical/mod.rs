@@ -17,7 +17,7 @@ pub mod zone;
 pub use frame::{
     AtomicRefCount, EmergencyPool, EmergencyPoolStats, FrameDesc, FrameDescEntry,
     FrameDescriptorTable, FrameFlags, PerCpuFramePool, PerCpuPoolStats, PerCpuPoolTable,
-    RefCountDecResult, WaitNode, EMERGENCY_POOL, FRAME_DESCRIPTORS, MAX_PHYS_FRAMES, PER_CPU_POOLS,
+    RefCountDecResult, WaitNode, EMERGENCY_POOL, FRAME_DESCRIPTORS, PER_CPU_POOLS,
 };
 
 // Zones

@@ -39,14 +39,6 @@ fn try_box_new<T>(value: T) -> Option<Box<T>> {
     }
 }
 
-#[inline]
-fn track_cow_frame(frame: Frame) -> Result<(), AddrSpaceCloneError> {
-    COW_TRACKER
-        .try_inc(frame)
-        .map(|_| ())
-        .map_err(|_| AddrSpaceCloneError::OutOfMemory)
-}
-
 /// Result of CoW address space duplication.
 pub struct ClonedAddressSpace {
     /// CR3 of the new address space (child).
@@ -223,7 +215,7 @@ unsafe fn clone_pdpt(
         if src_entry.is_huge() {
             if !src_entry.is_pinned() {
                 if let Some(frame) = src_entry.frame() {
-                    track_cow_frame(frame)?;
+                    COW_TRACKER.inc(frame);
                 }
             }
             let shared = shared_leaf_entry(src_entry);
@@ -258,7 +250,7 @@ unsafe fn clone_pd(
         if src_entry.is_huge() {
             if !src_entry.is_pinned() {
                 if let Some(frame) = src_entry.frame() {
-                    track_cow_frame(frame)?;
+                    COW_TRACKER.inc(frame);
                 }
             }
             let shared = shared_leaf_entry(src_entry);
@@ -268,23 +260,16 @@ unsafe fn clone_pd(
         }
 
         let dst_pt_phys = alloc_zeroed_table()?;
-        if let Err(err) = clone_pt(src_entry.phys_addr(), dst_pt_phys) {
-            free_pt_tree(dst_pt_phys);
-            return Err(err);
-        }
+        clone_pt(src_entry.phys_addr(), dst_pt_phys);
         dst_pd[l2_idx] = repoint_table_entry(src_entry, dst_pt_phys);
     }
 
     Ok(())
 }
 
-unsafe fn clone_pt(
-    src_pt_phys: PhysAddr,
-    dst_pt_phys: PhysAddr,
-) -> Result<(), AddrSpaceCloneError> {
+unsafe fn clone_pt(src_pt_phys: PhysAddr, dst_pt_phys: PhysAddr) {
     let src_pt = phys_to_table_mut(src_pt_phys);
     let dst_pt = phys_to_table_mut(dst_pt_phys);
-    let mut cleared_writable = [false; 512];
 
     for l1_idx in 0..512 {
         let src_entry = src_pt[l1_idx];
@@ -292,45 +277,16 @@ unsafe fn clone_pt(
             if !src_entry.is_user() {
                 continue;
             }
-            let is_pinned = src_entry.is_pinned();
-            if !is_pinned {
+            if !src_entry.is_pinned() {
                 if let Some(frame) = src_entry.frame_or_prot_none() {
-                    if let Err(err) = track_cow_frame(frame) {
-                        for j in 0..l1_idx {
-                            let dst_e = dst_pt[j];
-                            if (!dst_e.is_present() && !dst_e.is_prot_none())
-                                || !dst_e.is_user()
-                                || dst_e.is_pinned()
-                            {
-                                dst_pt[j] = PageTableEntry::from_raw(0);
-                                continue;
-                            }
-                            if let Some(f) = dst_e.frame_or_prot_none() {
-                                let rem = COW_TRACKER.dec(f);
-                                if rem == 1 && cleared_writable[j] {
-                                    let _ = COW_TRACKER.dec(f);
-                                }
-                            }
-                            if cleared_writable[j] {
-                                src_pt[j] = PageTableEntry::from_raw(
-                                    (src_pt[j].raw() & !PageTableEntry::FLAG_COW)
-                                        | PageTableEntry::FLAG_WRITABLE,
-                                );
-                            }
-                            dst_pt[j] = PageTableEntry::from_raw(0);
-                        }
-                        return Err(err);
-                    }
+                    COW_TRACKER.inc(frame);
                 }
             }
-            cleared_writable[l1_idx] =
-                !is_pinned && src_entry.is_writable() && !src_entry.is_cow();
             let shared = shared_leaf_entry(src_entry);
             src_pt[l1_idx] = shared;
             dst_pt[l1_idx] = shared;
         }
     }
-    Ok(())
 }
 
 #[inline]

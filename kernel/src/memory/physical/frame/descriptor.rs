@@ -375,43 +375,29 @@ impl FrameDesc {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GLOBAL FRAME DESCRIPTOR TABLE (FRAME_DESCRIPTORS)
+// GLOBAL TABLE — what the kernel knows of each page of memory
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// Each physical frame has exactly one FrameDescEntry in this table.
-// Indexed by PFN (Physical Frame Number).
-//
-// Size: MAX_PHYS_FRAMES x 2 bytes = 4 MiB (for 8 GiB max RAM).
-// Stored in BSS — zero-initialized at boot.
-//
-// Typical accesses:
-//   FRAME_DESCRIPTORS.get(frame).flags()           -> read flags
-//   FRAME_DESCRIPTORS.get(frame).set_flag(f)       -> set flag
-//   FRAME_DESCRIPTORS.get(frame).clear_flag(f)     -> clear flag
-//   FRAME_DESCRIPTORS.get(frame).test_and_clear(f) -> atomic CAS
-//
-// RULE: Always check that pfn < MAX_PHYS_FRAMES before access.
-//       Frames beyond 8 GiB physical are not covered.
-//       These frames must not be allocated (zone guard).
+// One entry for each page, from address 0 to the end of the memory: 8 bytes for 4 KiB. The boot code takes
+// the room in the memory itself, so that the table is as large as the machine needs.
 
 use crate::memory::core::types::Frame;
+use crate::memory::core::PAGE_SIZE;
+use core::sync::atomic::{AtomicPtr, AtomicUsize};
 
-/// Maximum number of frames covered by the global table.
-/// 2^21 frames x 4 KiB/frame = 8 GiB RAM max.
-pub const MAX_PHYS_FRAMES: usize = 1 << 21;
-
-/// Compact entry of the global table — 2 bytes per frame.
-/// Contains only LRU/CoW/DIRTY/PINNED/DMA flags.
-#[repr(transparent)]
+/// What the kernel knows of a page. All zeros: nothing.
+#[repr(C)]
 pub struct FrameDescEntry {
     flags: AtomicU16,
+    /// Programs that share this page since a `fork`, 0 if it was never shared. See `memory/cow/tracker.rs`.
+    pub(in crate::memory) sharers: AtomicU32,
 }
+
+const _: () = assert!(core::mem::size_of::<FrameDescEntry>() == 8);
 
 impl FrameDescEntry {
     const fn new() -> Self {
-        FrameDescEntry {
-            flags: AtomicU16::new(0),
-        }
+        FrameDescEntry { flags: AtomicU16::new(0), sharers: AtomicU32::new(0) }
     }
 
     /// Returns current flags.
@@ -447,48 +433,54 @@ impl FrameDescEntry {
     }
 }
 
-/// Global table of all lightweight physical frame descriptors.
 pub struct FrameDescriptorTable {
-    entries: [FrameDescEntry; MAX_PHYS_FRAMES],
+    entries: AtomicPtr<FrameDescEntry>,
+    count: AtomicUsize,
 }
-
-// SAFETY: FrameDescEntry only contains an AtomicU16,
-// which is Send + Sync by nature. The table is therefore Send + Sync.
-unsafe impl Sync for FrameDescriptorTable {}
-unsafe impl Send for FrameDescriptorTable {}
 
 impl FrameDescriptorTable {
-    /// Returns a reference to the entry for the given frame.
-    ///
-    /// # Panics (debug)
-    /// If `frame.pfn() >= MAX_PHYS_FRAMES`, panics in debug mode,
-    /// saturates to `MAX_PHYS_FRAMES - 1` in release mode.
-    #[inline]
-    pub fn get(&self, frame: Frame) -> &FrameDescEntry {
-        let pfn = frame.pfn() as usize;
-        debug_assert!(
-            pfn < MAX_PHYS_FRAMES,
-            "FrameDescriptorTable::get: PFN {} hors limites (max {})",
-            pfn,
-            MAX_PHYS_FRAMES
-        );
-        // SAFETY: table[pfn] is valid for pfn < MAX_PHYS_FRAMES.
-        &self.entries[pfn.min(MAX_PHYS_FRAMES - 1)]
+    /// Bytes for a machine whose memory ends at `end`.
+    pub const fn size_for(end: u64) -> u64 {
+        end.div_ceil(PAGE_SIZE as u64) * core::mem::size_of::<FrameDescEntry>() as u64
     }
 
-    /// Returns a direct reference (unsafe, without bounds checking).
+    /// Puts the table in place.
     ///
     /// # Safety
-    /// Caller must guarantee `pfn < MAX_PHYS_FRAMES`.
-    #[inline(always)]
-    pub unsafe fn get_unchecked(&self, pfn: u64) -> &FrameDescEntry {
-        &*self.entries.as_ptr().add(pfn as usize)
+    /// `entries` is valid for `count` entries for ever, full of zeros, and nobody else uses it. Called once,
+    /// before the other processors start.
+    pub unsafe fn init(&self, entries: *mut FrameDescEntry, count: usize) {
+        self.entries.store(entries, Ordering::Release);
+        self.count.store(count, Ordering::Release);
+    }
+
+    /// The entry of a page, None if it is not memory: the registers of a device, for example.
+    #[inline]
+    pub fn find(&self, frame: Frame) -> Option<&FrameDescEntry> {
+        let index = frame.pfn() as usize;
+        // SAFETY: inside the table (contract of `init`), and only made of atomics.
+        (index < self.count.load(Ordering::Acquire)).then(|| unsafe { &*self.entries.load(Ordering::Acquire).add(index) })
+    }
+
+    /// The entry of a page. All that is not memory shares a single one, for which nothing is ever noted.
+    #[inline]
+    pub fn get(&self, frame: Frame) -> &FrameDescEntry {
+        static NOT_MEMORY: FrameDescEntry = FrameDescEntry::new();
+        self.find(frame).unwrap_or_else(|| {
+            NOT_MEMORY.flags.store(0, Ordering::Relaxed);
+            &NOT_MEMORY
+        })
     }
 }
 
-/// Global frame descriptor table.
-/// In BSS — zero-initialized (all flags at 0 = EMPTY).
-/// Upon frame allocation, `mark_allocated()` sets the appropriate flags.
-pub static FRAME_DESCRIPTORS: FrameDescriptorTable = FrameDescriptorTable {
-    entries: [const { FrameDescEntry::new() }; MAX_PHYS_FRAMES],
+#[cfg(not(test))]
+pub static FRAME_DESCRIPTORS: FrameDescriptorTable =
+    FrameDescriptorTable { entries: AtomicPtr::new(core::ptr::null_mut()), count: AtomicUsize::new(0) };
+
+/// The tests have a memory of 8 GiB, of which the host only gives what they touch.
+#[cfg(test)]
+pub static FRAME_DESCRIPTORS: FrameDescriptorTable = {
+    const COUNT: usize = 1 << 21;
+    static ENTRIES: [FrameDescEntry; COUNT] = [const { FrameDescEntry::new() }; COUNT];
+    FrameDescriptorTable { entries: AtomicPtr::new((&raw const ENTRIES).cast_mut().cast()), count: AtomicUsize::new(COUNT) }
 };

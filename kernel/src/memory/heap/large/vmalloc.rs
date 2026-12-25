@@ -16,7 +16,7 @@ use crate::memory::core::layout::PHYS_MAP_BASE;
 use crate::memory::core::types::{AllocError, AllocFlags, Frame, PhysAddr};
 use crate::memory::core::BUDDY_MAX_ORDER;
 use crate::memory::physical::allocator::buddy::{alloc_pages, free_pages};
-use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS, MAX_PHYS_FRAMES};
+use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VMALLOC ALLOCATION HEADER
@@ -62,8 +62,7 @@ fn header_of(user_addr: u64) -> Option<(NonNull<VmallocHeader>, Frame)> {
     let phys = header_addr.checked_sub(PHYS_MAP_BASE.as_u64())?;
     let frame = Frame::from_phys_addr(PhysAddr::new(phys));
     if user_addr % 64 != 0
-        || frame.pfn() as usize >= MAX_PHYS_FRAMES
-        || !FRAME_DESCRIPTORS.get(frame).flags().contains(FrameFlags::HEAP_HEADER)
+        || !FRAME_DESCRIPTORS.find(frame).is_some_and(|entry| entry.flags().contains(FrameFlags::HEAP_HEADER))
     {
         return None;
     }

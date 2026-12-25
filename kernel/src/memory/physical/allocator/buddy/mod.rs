@@ -60,39 +60,23 @@ impl GlobalBuddyAllocator {
         }
     }
 
-    /// Allocates `2^order` contiguous pages according to flags.
-    /// Automatically selects appropriate zone.
+    /// Allocates `2^order` contiguous pages, in the best zone that has some (see [`zones_for`]).
     #[inline]
     pub fn alloc_pages(&self, order: usize, flags: AllocFlags) -> Result<Frame, AllocError> {
-        debug_assert!(
-            self.initialized.load(Ordering::Acquire),
-            "GlobalBuddyAllocator non initialisé"
-        );
-
-        let zone_idx = self.zone_index_for(flags);
-        let result = self.zones[zone_idx].alloc_pages(order, flags);
-
-        // Fallback to higher zone if target zone is exhausted
-        if result.is_err() && !flags.contains(AllocFlags::DMA) {
-            for fallback_idx in (zone_idx + 1)..4 {
-                let r = self.zones[fallback_idx].alloc_pages(order, flags);
-                if r.is_ok() {
-                    return r;
-                }
+        if !self.initialized.load(Ordering::Acquire) {
+            return Err(AllocError::NotInitialized);
+        }
+        // `NotInitialized` would send the kernel back to the allocator of the boot, whose pages now belong to
+        // others: a small machine has no zone above 4 GiB, and that is not what it says.
+        let mut refusal = AllocError::OutOfMemory;
+        for &zone in zones_for(flags) {
+            match self.zones[zone].alloc_pages(order, flags) {
+                Err(AllocError::NotInitialized | AllocError::OutOfMemory) => {}
+                Err(other) => refusal = other,
+                given => return given,
             }
         }
-
-        // Fallback to lower zone (Normal -> DMA32 on systems with < 4 GiB RAM).
-        if result.is_err() && zone_idx > 1 {
-            for fallback_idx in (1..zone_idx).rev() {
-                let r = self.zones[fallback_idx].alloc_pages(order, flags);
-                if r.is_ok() {
-                    return r;
-                }
-            }
-        }
-
-        result
+        Err(refusal)
     }
 
     /// Frees a block of `2^order` pages.
@@ -108,43 +92,15 @@ impl GlobalBuddyAllocator {
         Err(AllocError::ZoneUnavailable)
     }
 
-    /// Allocates from requested NUMA node.
-    pub fn alloc_on_node(
-        &self,
-        order: usize,
-        flags: AllocFlags,
-        numa_node: u8,
-    ) -> Result<Frame, AllocError> {
-        debug_assert!(
-            self.initialized.load(Ordering::Acquire),
-            "GlobalBuddyAllocator non initialisé"
-        );
-
-        // Phase 1: attempt in NUMA-local zones.
-        for zone in &self.zones {
-            if !zone.is_initialized() {
-                continue;
-            }
-            if zone.numa_node != numa_node {
-                continue;
-            }
+    /// Allocates near a NUMA node if possible, else anywhere that suits the request.
+    pub fn alloc_on_node(&self, order: usize, flags: AllocFlags, numa_node: u8) -> Result<Frame, AllocError> {
+        let near = zones_for(flags).iter().map(|&zone| &self.zones[zone]).filter(|zone| zone.numa_node == numa_node);
+        for zone in near {
             if let Ok(frame) = zone.alloc_pages(order, flags) {
                 return Ok(frame);
             }
         }
-
-        // Phase 2: global fallback (cross-NUMA allocation).
         self.alloc_pages(order, flags)
-    }
-
-    #[inline]
-    fn zone_index_for(&self, flags: AllocFlags) -> usize {
-        match flags.required_zone() {
-            ZoneType::Dma => 0,
-            ZoneType::Dma32 => 1,
-            ZoneType::Movable => 3,
-            _ => 2, // Normal by default
-        }
     }
 
     /// Returns total number of free frames across all zones.
@@ -156,7 +112,7 @@ impl GlobalBuddyAllocator {
             .sum()
         }
 
-    /// Returns total number of managed physical frames (free + used).
+    /// Pages that the boot has given to the zones, whether they are free or not. Holes do not count.
     pub fn total_frames(&self) -> usize {
         self.zones
             .iter()
@@ -248,6 +204,23 @@ impl GlobalBuddyAllocator {
     }
 }
 
+/// Zones that can serve a request, the best one first.
+///
+/// A device that only knows 32 bits of address gets nothing above 4 GiB, even when nothing is left below: it
+/// would write somewhere else. The others start with the high memory, and keep the low one for the devices.
+fn zones_for(flags: AllocFlags) -> &'static [usize] {
+    const ISA: usize = 0;
+    const BELOW_4_GIB: usize = 1;
+    const ABOVE: usize = 2;
+    const MOVABLE: usize = 3;
+    match flags.required_zone() {
+        ZoneType::Dma => &[ISA],
+        ZoneType::Dma32 => &[BELOW_4_GIB, ISA],
+        ZoneType::Movable => &[MOVABLE, ABOVE, BELOW_4_GIB],
+        _ => &[ABOVE, BELOW_4_GIB],
+    }
+}
+
 /// Global buddy allocator.
 pub static BUDDY: GlobalBuddyAllocator = GlobalBuddyAllocator::new();
 
@@ -302,3 +275,7 @@ pub fn unreserve_frames(frames: &[Frame]) {
         unreserve_frame_descriptor(frame);
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

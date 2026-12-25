@@ -137,19 +137,25 @@ impl BuddyOrderLevel {
 // INTERNAL UTILITIES (direct physmap bridge)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Where the physical memory is seen.
+#[cfg(not(test))]
+#[inline(always)]
+fn physmap() -> usize {
+    crate::memory::core::layout::PHYS_MAP_BASE.as_usize()
+}
+#[cfg(test)]
+use super::tests::physmap;
+
 /// Translates a physical address to a virtual pointer to access FreeNodes.
-/// Uses direct physmap (PHYS_MAP_BASE + phys).
 #[inline(always)]
 pub fn phys_to_virt_buddy(phys: PhysAddr) -> usize {
-    use crate::memory::core::layout::PHYS_MAP_BASE;
-    PHYS_MAP_BASE.as_usize() + phys.as_usize()
+    physmap() + phys.as_usize()
 }
 
 /// Translates a virtual pointer (in physmap) to a physical address.
 #[inline(always)]
 pub fn virt_to_phys_buddy(virt: usize) -> PhysAddr {
-    use crate::memory::core::layout::PHYS_MAP_BASE;
-    PhysAddr::new((virt - PHYS_MAP_BASE.as_usize()) as u64)
+    PhysAddr::new((virt - physmap()) as u64)
 }
 
 /// Fills a page range with zeroes.

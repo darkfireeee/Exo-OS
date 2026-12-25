@@ -149,7 +149,8 @@ pub struct BuddyZone {
     pub numa_node: u8,
     pub phys_start: PhysAddr,
     pub phys_end: PhysAddr,
-    pub total_frames: usize,
+    /// Pages that belong to it, without the holes.
+    pub total_frames: AtomicUsize,
     pub inner: Mutex<BuddyZoneInner>,
     pub free_frames: AtomicUsize,
     pub alloc_count: AtomicUsize,
@@ -167,7 +168,7 @@ impl BuddyZone {
             numa_node: 0,
             phys_start: PhysAddr::new(0),
             phys_end: PhysAddr::new(0),
-            total_frames: 0,
+            total_frames: AtomicUsize::new(0),
             inner: Mutex::new(BuddyZoneInner::new()),
             free_frames: AtomicUsize::new(0),
             alloc_count: AtomicUsize::new(0),
@@ -198,7 +199,6 @@ impl BuddyZone {
         (*s).numa_node = numa_node;
         (*s).phys_start = phys_start;
         (*s).phys_end = phys_end;
-        (*s).total_frames = ((phys_end.as_u64() - phys_start.as_u64()) / PAGE_SIZE as u64) as usize;
 
         let mut inner = self.inner.lock();
         for order in &mut inner.orders {
@@ -286,6 +286,7 @@ impl BuddyZone {
         }
         self.mark_descriptors_free(pfn, count);
         self.free_frames.fetch_add(count, Ordering::Relaxed);
+        self.total_frames.fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn alloc_pages(&self, order: usize, flags: AllocFlags) -> Result<Frame, AllocError> {
@@ -595,7 +596,7 @@ impl BuddyZone {
 
     #[inline(always)]
     pub fn total_frames_count(&self) -> usize {
-        self.total_frames
+        self.total_frames.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> BuddyZoneStats {
@@ -607,7 +608,7 @@ impl BuddyZone {
         BuddyZoneStats {
             zone_type: self.zone_type,
             numa_node: self.numa_node,
-            total_frames: self.total_frames,
+            total_frames: self.total_frames_count(),
             free_frames: self.free_frames.load(Ordering::Relaxed),
             alloc_count: self.alloc_count.load(Ordering::Relaxed),
             free_count: self.free_count.load(Ordering::Relaxed),

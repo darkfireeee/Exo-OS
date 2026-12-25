@@ -147,7 +147,6 @@ pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u6
     }
     // Phase 1c — SLUB / slab
     physical::init_phase3_slab_slub();
-    cow::init();
     // Phase 1d — NUMA topology (0xFF = all 8 nodes active by default)
     physical::init_phase4_numa(0xFF);
 

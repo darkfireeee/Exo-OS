@@ -27,8 +27,8 @@ pub mod uefi;
 
 pub use early_init::arch_boot_init;
 pub use memory_map::{
-    init_memory_subsystem_exoboot, init_memory_subsystem_uefi, MemoryRegion, MemoryRegionType,
-    EXOBOOT_BOOT_INFO_MAGIC, EXOBOOT_MAGIC_U32, MEMORY_MAP, MEMORY_REGION_COUNT, PHYS_MEMORY_MAX,
+    init_memory_subsystem_exoboot, MemoryRegion, MemoryRegionType,
+    EXOBOOT_BOOT_INFO_MAGIC, EXOBOOT_MAGIC_U32, MEMORY_MAP, MEMORY_REGION_COUNT,
     PHYS_MEMORY_START,
 };
 // PATCH-P2-BOOT: exports multiboot2 gates.

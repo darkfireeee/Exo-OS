@@ -7,7 +7,7 @@ pub mod reclaim;
 pub mod ref_count;
 
 pub use descriptor::{
-    FrameDesc, FrameDescEntry, FrameDescriptorTable, FrameFlags, FRAME_DESCRIPTORS, MAX_PHYS_FRAMES,
+    FrameDesc, FrameDescEntry, FrameDescriptorTable, FrameFlags, FRAME_DESCRIPTORS,
 };
 pub use emergency_pool::{
     acquire as acquire_wait_node, init as init_emergency_pool, release as release_wait_node,
