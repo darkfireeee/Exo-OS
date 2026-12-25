@@ -32,6 +32,25 @@ class GuestError(RuntimeError):
     pass
 
 
+def monitor(qmp: socket.socket, line: str) -> str:
+    """The answer of QEMU to a line of its monitor."""
+    request = {"execute": "human-monitor-command", "arguments": {"command-line": line}}
+    qmp.sendall((json.dumps(request) + "\r\n").encode())
+    received = b""
+    while True:
+        received += qmp.recv(1 << 20)
+        for answer in received.split(b"\r\n")[:-1]:
+            if b'"return"' in answer:
+                return json.loads(answer)["return"]
+
+
+def slide_of(registers: str, kernel: Path) -> int:
+    """How far the kernel is from where it was linked: its interrupt table is in its image."""
+    names = subprocess.run(["nm", "-C", kernel], capture_output=True, text=True, check=True).stdout
+    linked = int(re.search(r"^([0-9a-f]+) \w \S+::idt::IDT$", names, re.M).group(1), 16)
+    return int(re.search(r"IDT= *([0-9a-f]+)", registers).group(1), 16) - linked
+
+
 def host_tool(package: str) -> Path:
     """A program of this repository for the host. The images may have been built on another machine."""
     path = REPO / "target/debug" / package
@@ -110,6 +129,9 @@ class Machine:
         request = {"execute": command} | ({"arguments": arguments} if arguments else {})
         self.qmp.sendall((json.dumps(request) + "\r\n").encode())
         self.qmp.recv(65536)
+
+    def monitor(self, line: str) -> str:
+        return monitor(self.qmp, line)
 
     def log(self) -> bytes:
         return ANSI.sub(b"", self.e9.read_bytes()) if self.e9.exists() else b""

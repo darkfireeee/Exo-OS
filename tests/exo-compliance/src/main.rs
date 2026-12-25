@@ -3,6 +3,7 @@ mod cores;
 mod devices;
 mod inet6;
 mod phoenix_qualification;
+mod place;
 mod raw;
 mod registers;
 mod security_and_phoenix;

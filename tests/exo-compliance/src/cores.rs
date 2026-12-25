@@ -102,6 +102,8 @@ fn at_the_same_time(shared: &Shared) -> Result<(), String> {
         }
         call(SYS_KILL, pid, SIGKILL, 0);
         wait(pid);
+        // On a slow machine, what keeps the other processor busy lasts longer than all the tries in a row.
+        std::thread::sleep(Duration::from_millis(100));
     }
     let other = other.ok_or(format!("{TRIES} children, all on the processor of their parent"))?;
     let began = Instant::now();

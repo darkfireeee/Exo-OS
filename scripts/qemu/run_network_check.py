@@ -282,7 +282,7 @@ def main() -> int:
             out = vm.run("uptime")
             check("the machine still answers", bool(out), out)
         # An old card, and the one of many PCs (82574L).
-        for card in ("e1000", "e1000e"):
+        for card in ("e1000", "e1000e", "rtl8139"):
             shutil.copyfile(root, disk)
             with Machine(args.iso, disk, extra=(*CPU, "-netdev", "user,id=net0", "-device", f"{card},{CARD}")) as vm:
                 wrong = works_again(vm.boot(), host)

@@ -183,8 +183,10 @@ def main() -> int:
         return (int(found[1]), int(found[2])) if found else (0, 0)
 
     opened = []
-    # Name, loss, and the least that is acceptable in KiB/s, both ways. Buffers of 16 KiB gave 700.
-    for name, loss, down, up in (("20 ms", 0.0, 3000, 1500), ("20 ms, 1 % lost", 0.01, 1000, 100)):
+    # Name, loss, and the least that is acceptable in KiB/s, both ways. Buffers of 16 KiB gave 700. With one
+    # frame lost in a hundred, the usual formula (segment / round trip x 1.22 / square root of the loss) gives
+    # 870 for a sender that follows the rules.
+    for name, loss, down, up in (("20 ms", 0.0, 3000, 1500), ("20 ms, 1 % lost", 0.01, 400, 100)):
         shutil.copyfile(root, disk)
         try:
             with link.Link(delay=0.010, loss=loss) as wire:
@@ -199,7 +201,10 @@ def main() -> int:
                     got, speed = rate(out)
                     check(f"{name}: receives {SIZE // MIB} MiB", got == SIZE and speed >= down, out)
                     out = vm.run(f"netrate {link.HOST} {SINK} {SIZE // MIB}", 180)
-                    time.sleep(1)
+                    # The end can be lost as well, and sent again.
+                    deadline = time.monotonic() + 30
+                    while not peer.received and time.monotonic() < deadline:
+                        time.sleep(0.1)
                     speed = int(SIZE / max(peer.seconds, 0.001) / 1024)
                     check(f"{name}: sends {SIZE // MIB} MiB", peer.received == SIZE and speed >= up,
                           f"Linux got {peer.received} bytes, {speed} KiB/s")
@@ -213,6 +218,30 @@ def main() -> int:
         except (GuestError, OSError) as err:
             check(name, False, str(err))
             opened.append([])
+    # The same with a card of Realtek, whose driver has its own rings: a real one, not a paravirtual one.
+    shutil.copyfile(root, disk)
+    try:
+        with link.Link(delay=0.002) as wire:
+            peer = Peer()
+            card = ("-netdev", wire.qemu, "-device", f"rtl8139,{network.CARD}")
+            with Machine(args.iso, disk, extra=(*network.CPU, *card)) as vm:
+                vm.boot()
+                deadline = time.time() + 60
+                while "connected" not in vm.run(f"tcping {link.HOST} {SOURCE}") and time.time() < deadline:
+                    time.sleep(2)
+                out = vm.run(f"netrate {link.HOST} {SOURCE}", 180)
+                check(f"Realtek: receives {SIZE // MIB} MiB", rate(out)[0] == SIZE and rate(out)[1] >= 1000, out)
+                vm.run(f"netrate {link.HOST} {SINK} {SIZE // MIB}", 180)
+                deadline = time.monotonic() + 30
+                while not peer.received and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                speed = int(SIZE / max(peer.seconds, 0.001) / 1024)
+                check(f"Realtek: sends {SIZE // MIB} MiB", peer.received == SIZE and speed >= 1000, f"Linux got {peer.received} bytes, {speed} KiB/s")
+                wrong = large_ping(GUEST, 8000)
+                check("Realtek: a ping of 8000 bytes", not wrong, wrong or "answered")
+            peer.close()
+    except (GuestError, OSError) as err:
+        check("Realtek", False, str(err))
     # The other side follows no rule: the network must survive, and still work with the others.
     shutil.copyfile(root, disk)
     try:

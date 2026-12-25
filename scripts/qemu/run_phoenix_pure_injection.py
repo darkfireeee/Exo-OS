@@ -48,6 +48,8 @@ import sys
 import tempfile
 import time
 
+from guest import monitor, slide_of
+
 KEYS = {
     "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"],
     "_": ["shift", "minus"],
@@ -74,6 +76,7 @@ class Gdb:
             raise HarnessError("GDB stub unreachable")
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = b""
+        self.slide = 0
         # Ask for the target description so QEMU exposes the full x86-64 register file.
         self.cmd("qSupported:multiprocess-;vContSupported+;xmlRegisters=i386")
         self.cmd("qXfer:features:read:target.xml:0,ffb")
@@ -139,14 +142,25 @@ class Gdb:
         if self.cmd(f"P{number:x}={value.to_bytes(size, 'little').hex()}") != "OK":
             raise HarnessError(f"cannot write register {number}")
 
+    def _memory(self, addr: int, request: str) -> str:
+        """A processor that runs a program does not see the kernel: its image and the physmap are read as
+        physical memory."""
+        for start, size in ((self.slide, 128 << 20), (0xFFFF_8000_0000_0000, 64 << 40)):
+            if self.slide and start <= addr < start + size:
+                self.cmd("Qqemu.PhyMemMode:1")
+                reply = self.cmd(request.format(addr - start))
+                self.cmd("Qqemu.PhyMemMode:0")
+                return reply
+        return self.cmd(request.format(addr))
+
     def read(self, addr: int, size: int) -> bytes:
-        reply = self.cmd(f"m{addr:x},{size:x}")
+        reply = self._memory(addr, f"m{{:x}},{size:x}")
         if reply.startswith("E"):
             raise HarnessError(f"cannot read {addr:#x}: {reply}")
         return bytes.fromhex(reply)
 
     def write(self, addr: int, data: bytes) -> None:
-        if self.cmd(f"M{addr:x},{len(data):x}:{data.hex()}") != "OK":
+        if self._memory(addr, f"M{{:x}},{len(data):x}:{data.hex()}") != "OK":
             raise HarnessError(f"cannot write {addr:#x}")
 
     def hbreak(self, addr: int, on: bool) -> None:
@@ -157,6 +171,7 @@ class Gdb:
 class Symbols:
     def __init__(self, elf: Path) -> None:
         self.elf = elf
+        self.slide = 0
         self.table: list[tuple[int, int, str]] = []
         out = subprocess.run(
             ["nm", "-S", "-C", "--defined-only", str(elf)], capture_output=True, text=True, check=True
@@ -168,6 +183,11 @@ class Symbols:
             elif len(parts) >= 3 and len(parts[1]) == 1 and parts[1].lower() in "tdbr":
                 self.table.append((int(parts[0], 16), 0, " ".join(parts[2:])))
         self.table.sort()
+
+    def move(self, slide: int) -> None:
+        """The kernel draws its place at each start."""
+        self.slide = slide
+        self.table = [(start + slide, size, name) for start, size, name in self.table]
 
     def find(self, suffix: str) -> int:
         hits = [a for a, _, n in self.table if n == suffix or n.endswith("::" + suffix) or (">::" in suffix and n.endswith(suffix))]
@@ -191,7 +211,7 @@ class Symbols:
         match = re.search(r"^\s*([0-9a-f]+):\s+" + pattern, dis, re.M)
         if not match:
             raise HarnessError(f"no kernel instruction matches {pattern!r}")
-        return int(match.group(1), 16)
+        return int(match.group(1), 16) + self.slide
 
 
 class Guest:
@@ -500,7 +520,7 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
         say("rip -> 0xffffdead00000000 (unmapped)")
         gdb.set_reg(tid, 16, 0xFFFF_DEAD_0000_0000)
     elif case == "panic":
-        callee = f"{sym.find('option::unwrap_failed'):x}"
+        callee = f"{sym.find('option::unwrap_failed') - sym.slide:x}"
         dest = sym.existing_code(rf"(?:lea|mov) .*%[re]di.*\n\s*[0-9a-f]+:\s+call\s+{callee}\b")
         say(f"rip -> {dest:#x}, existing `unwrap()` on None ({sym.at(dest)})")
         gdb.set_reg(tid, 16, dest)
@@ -588,6 +608,8 @@ def main() -> int:
         say("shell round-trip OK before injection")
 
         gdb = Gdb(guest.port)
+        gdb.slide = slide_of(monitor(guest.qmp, "info registers"), args.kernel)
+        sym.move(gdb.slide)
         gdb.cont()
         mark = len(guest.log())
         text_clean = True
