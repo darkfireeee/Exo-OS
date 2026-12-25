@@ -94,7 +94,7 @@ All boundaries are verified at compile time with `const _: () = assert!(...)`.
 pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u64)])
 ```
 
-1. **Phase 1 — Physical:** `init_phase1_bitmap` (activates `EmergencyPool` first) → `init_phase2_free_region` per free range → `init_phase3_slab_slub` → `cow::init()` → `init_phase4_numa(0xFF)`.
+1. **Phase 1 — Physical:** done by `arch/x86_64/boot/memory_map.rs::init_from_regions`: it takes room for the table of pages (8 bytes per page) and for the bitmaps at the end of the highest free range, maps the memory, then gives the free ranges to two zones, below and above 4 GiB. Programs start with the memory above; the memory of drivers (`SYS_DMA_ALLOC`) always comes from below, because many devices cannot write above.
 2. **Phase 2 — Virtual (external):** `arch/` calls `virt::address_space::kernel::KERNEL_AS.init(pml4_phys)` after the boot PML4 is ready, then registers the swap-in provider via `virt::fault::swap_in::register_backend_swap_provider()`.
 3. **Phase 3 — Heap:** `#[global_allocator]` (`KernelAllocator`) is statically linked; delegates allocations up to `2 KiB` to SLUB, up to `4 KiB` to one physical page, and larger ones to `vmalloc` (at most `4096` live blocks, `16 MiB` each).
 4. **Phase 4 — DMA:** `dma::init()`.

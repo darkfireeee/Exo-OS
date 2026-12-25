@@ -76,7 +76,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 1. Detect CPU features & hypervisor.
 2. Initialize BSP GDT, IDT, TSS + IST stacks, and per-CPU/GS state.
 3. Initialize TSC, FPU/SSE/AVX, and Spectre/Meltdown mitigations.
-4. Parse bootloader memory map (`init_memory_subsystem_exoboot` / `init_memory_subsystem_uefi` / deprecated `init_memory_subsystem_multiboot2`).
+4. Parse bootloader memory map (`init_memory_subsystem_exoboot` or `init_memory_subsystem_multiboot2`).
 5. Initialize ACPI (RSDP → MADT, HPET, FADT) and APIC.
 6. Boot APs (SMP).
 7. Return `BootInfo` to `kernel_main()`, which then attaches the early framebuffer (`boot_display::attach_framebuffer`) and prints `ARCH` OK.
@@ -86,7 +86,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 | Phase | Subsystems Initialized | Key Invariants / Notes |
 |-------|------------------------|------------------------|
 | **2a** | `memory::physical::frame::emergency_pool::init()` | **Must run first** (RULE `EMERGENCY-01`) |
-| **2b** | `memory::heap::allocator::hybrid::init()`, `memory::cow::init()`, `init_lapic_fixmap_post_memory()` | Prints `MEMORY` OK |
+| **2b** | `memory::heap::allocator::hybrid::init()`, `init_lapic_fixmap_post_memory()` | Prints `MEMORY` OK |
 | **2c** | `arch::x86_64::time::time_init()` | HPET + TSC calibration + ktime seqlock; prints `TIME` OK |
 | **2d** | `drivers::init()` | IOMMU queues + kernel notifications; prints `DRIVERS` OK |
 | **2e** | `security::exoseal::exoseal_boot_phase0()` | Pre-scheduler ExoSeal/ExoCage (`CORR-82` / `S-03`); prints `EXOSEAL0` OK |

@@ -7,7 +7,6 @@ La PR : [darkfireeee/Exo-OS#15](https://github.com/darkfireeee/Exo-OS/pull/15).
 - **La liste est faite jusqu'au Wi-Fi**, et les limites de la première version de la PR sont levées, sauf deux :
   - **Le Wi-Fi ne marche pas encore.** Sa partie logicielle est vérifiée contre le vrai programme des bornes, mais il n'y a aucun pilote de carte. Aucun émulateur n'a de carte Wi-Fi.
   - **Rien n'a été essayé sur un vrai PC.** QEMU et Bochs restent des émulateurs.
-- **Un PC de plus de 4 Gio démarre, mais n'en utilise qu'environ 3.** C'est la prochaine chose à faire, avant ou après l'essai sur un vrai PC.
 - **`main` a une faille critique que cette PR corrige** : n'importe quel programme peut prendre la place du noyau en mémoire (SEC-23). C'est la première raison de fusionner.
 
 Vérification complète de `354e6b85` : **77 contrôles sur 77**, 2 521 tests unitaires. Les bancs de GitHub passent tous sur le même commit.
@@ -37,6 +36,7 @@ Vérification complète de `354e6b85` : **77 contrôles sur 77**, 2 521 tests un
 | Cartes Realtek, IPv6, heure par le réseau, clés USB, réparation de disque | Faits |
 | Adresse aléatoire du noyau (KASLR) | Faite : 260 000 places, une nouvelle à chaque démarrage |
 | Réglages de `/etc` non signés, ISO GRUB qui ne vérifie rien | Signés, et vérifiés aussi après GRUB |
+| Mémoire au-delà de 4 Gio inutilisée | Toute la mémoire sert, essayé avec 6 et 12 Gio |
 | Un appareil pouvait écrire partout en mémoire | Chaque appareil n'atteint que les pages de son pilote (Intel VT-d ; pas AMD) |
 
 ## Les choix d'architecture
@@ -53,6 +53,7 @@ Aucun n'était dans la liste.
 
 - **N'importe quel programme pouvait remplacer le noyau par sa propre mémoire** (SEC-23). La machine se figeait ; un programme malveillant pouvait sans doute prendre le contrôle. Présent dans `main`.
 - **Un programme pouvait faire prendre au noyau ses propres données à une adresse de son choix** (SEC-17). Présent dans `main`.
+- **Un programme de plus de 256 Mio pouvait arrêter la machine avec un seul `fork`** (MEM-09). Présent dans `main`.
 - **La protection contre Meltdown ne cachait rien, et l'adresse aléatoire était factice** (SEC-24, SEC-25).
 - **N'importe quel serveur contacté pouvait éteindre le réseau** d'un seul octet (NET-06).
 - **Tuer un programme qui avait une connexion ouverte pouvait arrêter la machine** (SYS-07).
@@ -64,7 +65,7 @@ Tout est dans [CORRECTIONS-REGISTRE.md](../../CORRECTIONS-REGISTRE.md) et [CORRE
 
 ## Comment chaque correction a été attaquée
 
-- **40 paliers d'attaque** dans le système en marche, sur quatre cœurs.
+- **42 paliers d'attaque** dans le système en marche, sur quatre cœurs.
 - **Un essai long** : quatre cœurs chargés, des bascules ExoPhoenix et des attaques ensemble.
 - **Coupures de courant** pendant l'écriture, sur quatre sortes de disques, et des disques abîmés au hasard.
 - **Un vrai Linux en face** pour le réseau, avec 20 ms de distance et 1 % de paquets perdus, puis un correspondant qui ne respecte aucune règle.

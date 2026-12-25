@@ -75,7 +75,6 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
-| Mémoire au-delà de 4 Gio | ❌ | 1 | Un PC de 16 Gio démarre, mais n'en utilise qu'environ 3. Avant de l'ajouter, les pilotes devront demander de la mémoire basse : plusieurs appareils ne savent pas écrire plus haut |
 | Plusieurs cœurs dans le noyau à la fois | ❌ | 3 | Un seul verrou pour tout le noyau : les programmes qui l'appellent sans cesse s'attendent |
 | Déplacer un fil déjà lancé vers un cœur plus libre | ❌ | 3 | Le cœur est choisi au lancement |
 | Mémoire d'échange (swap) | 🔌 | 3 | Aucun disque ne s'y enregistre |
