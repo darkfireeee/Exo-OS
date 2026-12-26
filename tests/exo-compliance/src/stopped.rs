@@ -63,7 +63,51 @@ fn until(counters: &[AtomicU64; THREADS], expected: bool) -> Result<(), String> 
     Ok(())
 }
 
+/// Whoever waits for somebody that is not their child has an answer at once. A shell did it, and never came back.
+fn nobody_waits_for_nobody() -> Result<(), String> {
+    const ECHILD: i64 = -10;
+    let own = child(|| {
+        let ended = match child(|| 0) {
+            Ok(pid) => pid as i64,
+            Err(_) => return 1,
+        };
+        // Another child is there all the time: it does not count.
+        let Ok(other) = child(|| {
+            std::thread::sleep(Duration::from_secs(8));
+            0
+        }) else {
+            return 1;
+        };
+        if wait4(ended, 0).0 != ended {
+            return 2;
+        }
+        for nobody in [ended, 1, i64::from(std::process::id()), 32_000, -ended, -32_000] {
+            for options in [0, UNTRACED, NOHANG, CONTINUED] {
+                if wait4(nobody, options).0 != ECHILD {
+                    return 3;
+                }
+            }
+        }
+        kill(other as i64, SIGKILL);
+        i32::from(wait4(-1, 0).0 != other as i64 || wait4(-1, 0).0 != ECHILD) * 4
+    })? as i64;
+    let end = Instant::now() + Duration::from_secs(6);
+    loop {
+        match wait4(own, NOHANG) {
+            (0, _) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            (0, _) => {
+                kill(own, SIGKILL);
+                wait4(own, 0);
+                return Err("it waits for ever for somebody that is not its child".into());
+            }
+            (_, 0) => return Ok(()),
+            other => return Err(format!("somebody that is not a child: {other:x?}")),
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
+    nobody_waits_for_nobody()?;
     let shared = Shared::new()?;
     // SAFETY: the first words of a page that lives as long as this program.
     let counters = unsafe { &*(&raw const *shared.word(0)).cast::<[AtomicU64; THREADS]>() };

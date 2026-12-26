@@ -124,38 +124,25 @@ pub fn do_waitpid(
     if let Some(r) = news() {
         return Ok(r);
     }
-    // No Zombie child found.
-    if opts.has(WaitOptions::WNOHANG) {
-        // Check if at least one child exists.
-        if has_children(caller_pid, wait_pid) {
-            return Err(WaitError::WouldBlock);
-        } else {
+    loop {
+        // One that is not there, or is the child of somebody else, will never say anything.
+        if !has_children(caller_pid, wait_pid) {
             return Err(WaitError::NoChild);
         }
-    }
-    // Block — wait for notification via SIGCHLD/wait_queue.
-    // NOTE: wait_queue uses EmergencyPool (RULE WAITQ-01).
-    // Loop: spurious wakeups are tolerated.
-    loop {
-        // Attempt to reap immediately before interrupting on pending signal
-        if let Some(r) = news() {
-            return Ok(r);
+        if opts.has(WaitOptions::WNOHANG) {
+            return Err(WaitError::WouldBlock);
         }
-        // Check pending signal (EINTR if non-SIGCHLD signal).
+        // Any signal but SIGCHLD.
         if caller_tcb.has_signal_pending() {
             return Err(WaitError::Interrupted);
         }
-        // Put self on wait in WAIT_TABLE.
-        // SAFETY: WaitQueue EmergencyPool (WAITQ-01); caller_tcb current TCB, no active &mut alias.
+        // SAFETY: the TCB of the caller, that is not used elsewhere while it sleeps.
         unsafe {
             WAIT_TABLE.wait_interruptible(caller_tcb as *const _ as *mut _);
         }
-        // Retry.
+        // Another child may have woken it up.
         if let Some(r) = news() {
             return Ok(r);
-        }
-        if !has_children(caller_pid, wait_pid) {
-            return Err(WaitError::NoChild);
         }
     }
 }
