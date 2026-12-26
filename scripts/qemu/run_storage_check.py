@@ -46,6 +46,8 @@ STEPS = [
     ("mv a/d b/e", {"f": "ls", "a/x": "wc", "b/e/y": "cat"}), ("sync", None),
     ("rm f", {"a/x": "wc", "b/e/y": "cat"}), ("sync", None),
 ]
+# The beginning of any program: nothing says of which one.
+EMPTY = "empty"
 NAMES = ("f", "t", "a/x", "b/x", "a/d/y", "b/e/y")
 
 
@@ -333,7 +335,7 @@ def is_allowed(tree: dict[str, str], marks: list[int], cut: int) -> bool:
             if command.startswith("cp "):
                 target = command.split()[-1]
                 begun = tree.get(target, "")
-                if begun.startswith(after[target] + "[:"):
+                if begun == EMPTY or begun.startswith(after[target] + "[:"):
                     allowed.append(after | {target: begun})
             current = after
             allowed.append(current)
@@ -355,6 +357,8 @@ def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: 
     def identify(seen: tuple[int, int, int] | str) -> str:
         if isinstance(seen, str):
             return seen
+        if seen[2] == 0:
+            return EMPTY
         for name, data in programs.items():
             if counts(data[:seen[2]]) == seen:
                 return name if seen[2] == len(data) else f"{name}[:{seen[2]}]"

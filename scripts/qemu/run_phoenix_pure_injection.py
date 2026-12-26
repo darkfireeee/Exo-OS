@@ -349,9 +349,10 @@ def cpu_report(gdb: Gdb, sym: Symbols, samples: int = 4) -> list[str]:
 
 
 def voluntary_switch(guest: Guest) -> None:
-    start = len(guest.log())
-    guest.command("admin switch")
-    if b"switch completed" not in answer(guest, start, 60):
+    typed: list[int] = []
+    # The prompts before the command are not the answer to it.
+    guest.command("admin switch", lambda: typed.append(len(guest.log())))
+    if b"switch completed" not in answer(guest, typed[0], 60):
         raise HarnessError("voluntary switch did not complete")
 
 
