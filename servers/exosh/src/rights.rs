@@ -113,6 +113,13 @@ pub fn what_is_wanted(wanted: u32, is_folder: bool) -> &'static str {
     }
 }
 
+/// A program may ask for a word, and then for a file: what was typed for the first is no answer to the second.
+const TIME_TO_READ_MS: u64 = 700;
+
+fn forget_what_was_typed() {
+    while read_shell_key_poll().is_some() {}
+}
+
 fn ask(question: &Question) -> u8 {
     let (name, path) = (text_in(&question.name), text_in(&question.path));
     let is_folder = question.is(Question::IS_FOLDER);
@@ -127,8 +134,12 @@ fn ask(question: &Question) -> u8 {
     if question.may_be_kept() {
         text += &format!("  [a] always, all of {}", if is_folder { path.as_str() } else { folder });
     }
-    write_all(format!("{text}  [N] no: ").as_bytes());
     set_tty_echo(false);
+    forget_what_was_typed();
+    write_all(format!("{text}  [N] no: ").as_bytes());
+    // Whoever was typing something else has not read it yet.
+    std::thread::sleep(std::time::Duration::from_millis(TIME_TO_READ_MS));
+    forget_what_was_typed();
     let answer = loop {
         match read_shell_key_poll() {
             Some(ShellKey::Char(b'y' | b'Y')) => break syscall::ANSWER_YES,

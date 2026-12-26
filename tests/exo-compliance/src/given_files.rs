@@ -274,6 +274,23 @@ fn nonsense_gives_nothing() -> Answer {
     }
 }
 
+/// A list in a list in a list: the kernel says no before it has no room left, and nobody loses anything when they all go.
+fn lists_without_end() -> Answer {
+    let pid = child(|| {
+        if !close_itself_in() {
+            return 1;
+        }
+        let deeper = || files(EXO_FILES_BEGIN, "", 0) == 0 && files(EXO_FILES_SEAL, "", 0) == 0;
+        let depth = (0..200_000).take_while(|_| deeper()).count();
+        // It has given itself nothing: it has nothing.
+        i32::from(depth > 1000) * 2 + i32::from(fs::read("/tmp/var50/given").is_ok()) * 4
+    })?;
+    match wait(pid) {
+        0 => Ok(()),
+        status => Err(format!("lists without end: status {status:#x}")),
+    }
+}
+
 /// The files of `root` belong to the system, that the levels protect: these belong to a person.
 pub fn run() -> Answer {
     const PERSON: u64 = 1000;
@@ -302,7 +319,7 @@ fn as_a_person() -> Answer {
     wrong.extend(unchanged());
     build()?;
     wrong.extend(push(&RIGHTS, true)?.into_iter().map(|name| format!("no longer {name}")));
-    for test in [another_program_has_no_more, what_a_person_writes_later_is_theirs, an_open_file_is_a_token, nonsense_gives_nothing] {
+    for test in [another_program_has_no_more, what_a_person_writes_later_is_theirs, an_open_file_is_a_token, nonsense_gives_nothing, lists_without_end] {
         build()?;
         wrong.extend(test().err());
         wrong.extend(unchanged());

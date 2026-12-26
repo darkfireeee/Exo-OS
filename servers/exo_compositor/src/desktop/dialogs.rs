@@ -20,6 +20,23 @@ pub enum ActiveDialog {
     },
 }
 
+/// A question is not answered before a person can have read it.
+const TIME_TO_READ_NS: u64 = 700_000_000;
+
+/// A long name on several lines, each one as long as `fits` says.
+fn in_lines(text: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    let (mut lines, mut line) = (Vec::new(), String::new());
+    for letter in text.chars() {
+        line.push(letter);
+        if !fits(&line) && line.chars().count() > 1 {
+            line.pop();
+            lines.push(std::mem::replace(&mut line, letter.into()));
+        }
+    }
+    lines.push(line);
+    lines
+}
+
 impl ActiveDialog {
     pub fn new_file_picker(target_win_id: u32, app_name: String) -> Self {
         let _ = std::fs::create_dir_all("/home/user/Notes");
@@ -176,6 +193,7 @@ impl DesktopShell {
         }
         if let Some(asked) = shield::question() {
             self.dialog = Some(ActiveDialog::Asked(asked));
+            self.asked_at_ns = crate::bench::now_ns();
             self.dirty = true;
         }
     }
@@ -265,9 +283,13 @@ impl DesktopShell {
                 let r = self.held_dialog();
                 cv.draw_panel(r, 14, pal.menu_bg, pal.border_strong, false, true);
                 cv.draw_text_ellipsis(&self.fonts.lg_bold, r.x + 20, r.y + 18, &format!("« {} » {}", asked.name, asked.what(lang)), r.w - 40, pal.text_primary);
-                cv.draw_text_ellipsis(&self.fonts.md, r.x + 20, r.y + 52, &asked.path, r.w - 40, pal.warning);
-                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 86, lang.pick("Vous ne lui avez pas donné ce fichier. Il attend votre réponse.", "You have not given it this file. It waits for your answer."), r.w - 40, pal.text_secondary);
-                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 110, &format!("{} {}", lang.pick("Le dossier :", "The folder:"), asked.folder()), r.w - 40, pal.text_muted);
+                // All of it: nobody says yes to a file whose name they have only seen in part.
+                let lines = in_lines(&asked.path, |text| self.fonts.sm.measure_width(text) <= r.w - 40);
+                for (i, line) in lines.iter().enumerate() {
+                    cv.draw_text(&self.fonts.sm, r.x + 20, r.y + 48 + 18 * i as i32, line, pal.warning);
+                }
+                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 110, lang.pick("Vous ne lui avez pas donné ce fichier. Il attend votre réponse.", "You have not given it this file. It waits for your answer."), r.w - 40, pal.text_secondary);
+                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 134, &format!("{} {}", lang.pick("Le dossier :", "The folder:"), asked.folder()), r.w - 40, pal.text_muted);
                 for (button, text, answer) in self.asked_buttons(asked).into_iter().flatten() {
                     draw_button(cv, button, text, answer == exo_syscall_abi::ANSWER_NO, button.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
                 }
@@ -328,6 +350,8 @@ impl DesktopShell {
                 self.dirty = true;
                 true
             }
+            // A click that was on its way to something else is no answer.
+            ActiveDialog::Asked(_) if crate::bench::now_ns().saturating_sub(self.asked_at_ns) < TIME_TO_READ_NS => true,
             ActiveDialog::Asked(asked) => {
                 let chosen = self.asked_buttons(&asked).into_iter().flatten().find(|(button, ..)| button.contains(mx, my));
                 if let Some((.., answer)) = chosen {
@@ -484,5 +508,20 @@ impl DesktopShell {
             let black_a = (black_t * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             cv.fill_rect(full, Color::rgba(0x00, 0x00, 0x00, black_a));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_lines;
+
+    #[test]
+    fn a_long_name_is_shown_to_its_end() {
+        let long = "/home/user/é".repeat(20);
+        let lines = in_lines(&long, |line| line.chars().count() <= 7);
+        assert!(lines.concat() == long && lines.iter().all(|line| (1..=7).contains(&line.chars().count())));
+        assert_eq!(in_lines("short", |_| true), ["short"]);
+        // Nothing fits: a letter on each line, and an end.
+        assert_eq!(in_lines("abc", |_| false), ["a", "b", "c"]);
     }
 }

@@ -54,6 +54,8 @@ impl Token {
 }
 
 const TOKENS: usize = 256;
+/// Room that a program cannot take: what a person says has its place.
+const ANSWERS: usize = 256;
 /// Files that a program has made are its own.
 const MADE: usize = 1 << 16;
 
@@ -80,7 +82,12 @@ pub struct Files {
     from: Option<Arc<Files>>,
     /// It has all that `from` has: nobody has said less.
     has_the_same: bool,
+    /// How many there are before this one.
+    depth: usize,
 }
+
+/// A script that starts a script, and so on. Whoever goes further has nothing at all, and asks nobody.
+const DEEPEST: usize = 32;
 
 /// What a program is that was started by another one: neither of them alone. An answer for a script is not for the program
 /// that somebody has put in the place of one that it starts.
@@ -113,11 +120,24 @@ impl Files {
             (state.code, state.last, state.name, state.is_silent) = (from.code, from.last, from.name, from.is_silent);
         }
         LIMITED.fetch_add(1, Ordering::AcqRel);
-        Self { state: SpinLock::new(state), from, has_the_same: false }
+        let depth = from.as_ref().map_or(0, |from| from.depth + 1);
+        Self { state: SpinLock::new(state), from, has_the_same: false, depth }
     }
 
     /// The list of a program that `from` starts and that has the same files.
     fn next(from: Arc<Self>) -> Self {
+        if from.depth >= DEEPEST {
+            let nothing = Self::new(None);
+            let (code, last) = {
+                let state = from.state.lock();
+                (state.code, state.last)
+            };
+            {
+                let mut state = nothing.state.lock();
+                (state.is_silent, state.code, state.last) = (true, code, last);
+            }
+            return nothing;
+        }
         let mut files = Self::new(Some(from));
         files.has_the_same = true;
         files
@@ -182,23 +202,29 @@ impl Files {
     }
 
     fn give(&self, path: &[u8], is_folder: bool, rights: Rights) -> bool {
+        self.give_up_to(TOKENS, path, is_folder, rights)
+    }
+
+    fn give_up_to(&self, most: usize, path: &[u8], is_folder: bool, rights: Rights) -> bool {
         let mut state = self.state.lock();
         let token = Token { path: path.into(), is_folder, rights };
         if state.tokens.contains(&token) {
             return true;
         }
-        let has_room = state.tokens.len() < TOKENS && state.tokens.try_reserve(1).is_ok();
+        let has_room = state.tokens.len() < most && state.tokens.try_reserve(1).is_ok();
         if has_room {
             state.tokens.push(token);
         }
         has_room
     }
 
-    /// The answer of a person, for this program and for whoever has started it.
-    pub fn answer(&self, path: &[u8], is_folder: bool, rights: Rights, is_yes: bool) {
+    /// The answer of a person, for this program and for whoever has started it. `false`: the program does not have the file, and
+    /// asking again would change nothing.
+    pub fn answer(&self, path: &[u8], is_folder: bool, rights: Rights, is_yes: bool) -> bool {
+        let mut has_it = is_yes;
         for files in self.chain() {
             if is_yes {
-                files.give(path, is_folder, rights);
+                has_it &= files.give_up_to(TOKENS + ANSWERS, path, is_folder, rights) || !core::ptr::eq(files, self);
             } else {
                 let mut state = files.state.lock();
                 if state.refused.len() < MOST_REFUSALS && state.refused.try_reserve(1).is_ok() {
@@ -206,6 +232,7 @@ impl Files {
                 }
             }
         }
+        has_it
     }
 
     pub fn code_and_name(&self) -> ([u8; 32], [u8; NAME]) {
@@ -339,6 +366,9 @@ pub fn begin(pcb: &ProcessControlBlock, is_silent: bool) -> bool {
     let mut own = pcb.given_files.lock();
     if own.as_ref().is_some_and(|files| !files.state.lock().is_sealed) {
         // Twice: the first list was not finished.
+        return false;
+    }
+    if own.as_ref().is_some_and(|files| files.depth >= DEEPEST) {
         return false;
     }
     let files = Files::new(own.take());
@@ -548,6 +578,26 @@ mod tests {
         assert!(next.has(b"/home/u/d/x", None, READ) && !next.has(b"/home/u/d/x", None, READ.union(CHANGE)));
         assert!(first.give(b"/home/u/d", true, CHANGE) && next.has(b"/home/u/d/x", None, READ.union(CHANGE)));
         assert!(!Files::new(Some(first)).has(b"/home/u/d/x", None, READ));
+    }
+
+    #[test]
+    fn lists_have_an_end() {
+        // Scripts in scripts: the last one has nothing, and dropping them all does not use the stack up.
+        let mut last = Arc::new(Files::new(None));
+        assert!(last.give(b"/home/u", true, READ));
+        for depth in 1..=DEEPEST {
+            last = Arc::new(Files::next(last));
+            last.state.lock().is_sealed = true;
+            assert!(last.depth == depth && last.has(b"/home/u/a", None, READ) && last.may_ask(b"/home/u/b"));
+        }
+        let beyond = Files::next(last);
+        beyond.state.lock().is_sealed = true;
+        assert!(beyond.depth == 0 && !beyond.has(b"/home/u/a", None, READ) && !beyond.may_ask(b"/home/u/b"));
+        // A program that fills its own list still hears the answer of a person, up to a point where it is a no.
+        let full = Files::new(None);
+        assert!((0..TOKENS).all(|i| full.give(&i.to_le_bytes(), false, READ)) && !full.give(b"/one more", false, READ));
+        assert!((0..ANSWERS).all(|i| full.answer(&(TOKENS + i).to_le_bytes(), false, READ, true)) && !full.answer(b"/one more", false, READ, true));
+        assert!(!Files::new(None).answer(b"/a", false, READ, false));
     }
 
     #[test]

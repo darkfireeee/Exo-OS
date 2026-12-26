@@ -64,7 +64,7 @@ pub fn end(number: &str, state: &mut ShellState) {
     match answer {
         Ok(reply) => match (reply.u32(0), reply.u32(4)) {
             (back, 0) => write_all(format!("{back} files given back\n").as_bytes()),
-            (back, not) => write_all(format!("{back} files given back, {not} could not be: something else has their place\n").as_bytes()),
+            (back, not) => write_all(format!("{back} files given back, {not} could not be: make some room on the disk and try again\n").as_bytes()),
         },
         Err(syscall::ESRCH) => write_all(b"exo shield: this program is not held\n"),
         Err(error) => print_errno(b"exo shield", error),

@@ -158,9 +158,8 @@ pub fn answer(number: u32, verdict: u64) -> bool {
         _ => return false,
     };
     let Some(path) = path else { return false };
-    let is_yes = verdict != 0;
     // Whoever makes one file and is told yes for its folder makes others there.
-    question.files.answer(path, is_folder, question.wanted, is_yes);
+    let is_yes = question.files.answer(path, is_folder, question.wanted, verdict != 0);
     question.step = Step::Answered(is_yes);
     true
 }

@@ -86,6 +86,8 @@ pub struct DesktopShell {
     pub locked: bool,
     pub(crate) lock: Option<Lock>,
     pub dialog: Option<ActiveDialog>,
+    /// When a program has asked for a file.
+    pub(crate) asked_at_ns: u64,
     /// Programs that are held, and that the person knows of.
     pub(crate) told: Vec<u32>,
     ticks_since_the_shield: u8,
@@ -174,6 +176,7 @@ impl DesktopShell {
             locked: false,
             lock: None,
             dialog: None,
+            asked_at_ns: 0,
             told: Vec::new(),
             ticks_since_the_shield: 0,
             mouse_x: (w / 2) as i32,
