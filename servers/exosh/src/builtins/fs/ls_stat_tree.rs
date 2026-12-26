@@ -8,6 +8,7 @@ use crate::terminal::*;
 use crate::exec::*;
 
 pub fn cmd_ls(rest: &[u8], state: &ShellState) {
+    const O_DIRECTORY: u64 = 0o200_000;
     let (opts, target_arg) = parse_ls_args(rest);
     let target = if target_arg.is_empty() {
         state.cwd()
@@ -25,7 +26,8 @@ pub fn cmd_ls(rest: &[u8], state: &ShellState) {
             syscall::SYS_OPENAT,
             AT_FDCWD,
             path.as_ptr() as u64,
-            syscall::O_RDONLY,
+            // A file is shown alone, further down.
+            syscall::O_RDONLY | O_DIRECTORY,
             0,
         )
     };
