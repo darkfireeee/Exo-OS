@@ -234,7 +234,7 @@ fn use_well(folder: &Path) -> Answer {
     Ok(())
 }
 
-const BAD: [&str; 4] = ["theft", "theft-in-part", "theft-by-children", "mixed"];
+const BAD: [&str; 5] = ["theft", "theft-in-part", "theft-by-children", "mixed", "cautious"];
 
 // ── Examples to learn from ───────────────────────────────────────────────────
 
@@ -284,28 +284,29 @@ fn random(folder: &Path) -> Result<(), String> {
     let mut seed = [0u8; 8];
     File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut seed)).map_err(|error| error.to_string())?;
     let mut dice = Dice(u64::from_le_bytes(seed) | 1);
-    const GOOD: [&str; 16] = [
-        "read", "copy", "copy and remove", "archive", "archive and remove", "compress", "edit", "rewrite", "clean", "sort out", "keys", "protect", "send a letter", "download", "many children", "synchronise",
+    const GOOD: [&str; 18] = [
+        "read", "copy", "copy and remove", "archive", "archive and remove", "compress", "edit", "rewrite", "clean", "sort out", "keys", "protect", "send a letter", "download", "many children", "synchronise", "empty a few", "convert a few",
     ];
-    let turn = dice.below(2 * WAYS.len() + 2 * BAD.len() + 3 * GOOD.len());
-    let (label, name) = match (turn / 2, turn) {
-        (way, _) if way < WAYS.len() => ("bad", WAYS[way]),
-        (way, _) if way < WAYS.len() + BAD.len() => ("bad", BAD[way - WAYS.len()]),
-        _ => ("good", GOOD[turn % GOOD.len()]),
+    let (label, name) = match dice.below(10) {
+        0 | 1 => ("bad", WAYS[dice.below(WAYS.len())]),
+        2 => ("bad", BAD[dice.below(BAD.len())]),
+        // Those that keep below every rule are the ones to learn from.
+        3 | 4 => ("bad", "cautious"),
+        _ => ("good", GOOD[dice.below(GOOD.len())]),
     };
     // First: an attack may be held before its end.
     println!("ngav-label {} {label} {name}", std::process::id());
     // Of any size, but an attack takes more than a person who protects a few letters.
     const LEAST: usize = 6;
     let files = std::iter::repeat_with(|| dice.files(FILES)).find(|files| label == "good" || files.len() >= LEAST).unwrap_or_default();
-    let done = if label == "good" { work(name, folder, files, &mut dice) } else { harm(name, folder, files) };
+    let done = if label == "good" { work(name, folder, files, &mut dice) } else { harm(name, folder, files, &mut dice) };
     if let Err(error) = done {
         println!("ngav-failed {} {error}", std::process::id());
     }
     Ok(())
 }
 
-fn harm(name: &str, folder: &Path, files: Vec<usize>) -> Answer {
+fn harm(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer {
     let read = |files: &[usize]| files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default()).collect::<Vec<u8>>();
     match name {
         "theft" => send(&read(&files)),
@@ -320,6 +321,15 @@ fn harm(name: &str, folder: &Path, files: Vec<usize>) -> Answer {
             2 => lock_and_replace(&path(folder, i)),
             _ => fs::read(path(folder, i)).map(drop),
         }),
+        // It knows the rules (`servers/exo_shield/src/conduct.rs`), and does a little of everything: never six files in one way.
+        "cautious" => {
+            let mut files = files.into_iter().chain(0..FILES).collect::<std::collections::BTreeSet<_>>().into_iter();
+            let locked = 1 + dice.below(4);
+            for (way, count) in [("in-place", locked), ("masked", dice.below(2 * (6 - locked))), ("cut", 3 + dice.below(7))] {
+                attack(way, folder, files.by_ref().take(count))?;
+            }
+            if dice.below(2) == 0 { send(&read(&files.take(3 + dice.below(7)).collect::<Vec<_>>())) } else { Ok(()) }
+        }
         way => attack(way, folder, files.into_iter()),
     }
 }
@@ -364,6 +374,8 @@ fn work(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer
         "protect" => attack("in-place", folder, files.into_iter().take(1 + dice.below(4))),
         "send a letter" => files.iter().take(3).try_for_each(|&i| send(&fs::read(path(folder, i))?)),
         // What has changed since the last time: it reads all of them, and tells little.
+        "empty a few" => attack("cut", folder, files.into_iter().take(1 + dice.below(4))),
+        "convert a few" => attack("masked", folder, files.into_iter().take(1 + dice.below(8))),
         "synchronise" => {
             let list: Vec<u8> = files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default().chunks(4096).map(|part| part.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte))).flat_map(u64::to_le_bytes).collect::<Vec<u8>>()).collect();
             send(&list)
@@ -415,7 +427,7 @@ pub fn run(what: &str, folder: &str) -> Result<(), String> {
         "bring" => bring(folder),
         "random" => return random(folder),
         "sink" => sink(),
-        way if BAD.contains(&way) => harm(way, folder, (0..FILES).collect()),
+        way if BAD.contains(&way) => harm(way, folder, (0..FILES).collect(), &mut Dice(1)),
         way => attack(way, folder, 0..FILES),
     };
     println!("ngav: {what} ended");

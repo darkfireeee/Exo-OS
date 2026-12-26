@@ -83,6 +83,10 @@ class Stick:
         return None if done.returncode == 0 else done.stdout + done.stderr
 
 
+def can_make_sticks() -> bool:
+    return all(shutil.which(name, path=ENV["PATH"]) for name in ("mkfs.fat", "mkfs.exfat", "mcopy"))
+
+
 def plug(vm: Machine, stick: Path, name: str = "stick", port: int = 3, read_only: bool = False) -> int:
     start = len(vm.log())
     vm._qmp("blockdev-add", {"driver": "raw", "node-name": f"{name}-disk", "read-only": read_only, "file": {"driver": "file", "filename": str(stick)}})

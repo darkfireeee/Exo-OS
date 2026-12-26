@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 
 from guest import GuestError, Machine
+from run_usb_stick_check import Stick, can_make_sticks, plug
 
 # Typed one letter after the other: a short name saves most of the time.
 NAME_IT = "N='/bin/exo-compliance-runner --sec-helper ngav'"
@@ -24,6 +25,8 @@ WAYS = ("in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-p
         "twice-open", "in-two-steps", "in-one-file", "emptied", "theft", "theft-in-part", "theft-by-children")
 # Those that have ended before anybody could look: all their files are lost until a person says the word.
 AT_ONCE = ("in-one-file", "emptied")
+# The same on a USB stick, where a file has neither a number nor an owner.
+ON_A_STICK = ("in-place", "beside", "replace", "cut")
 # Six are lost before anybody looks, and a few while it does.
 MOST_LOST = 14
 HELD = "is held and waits for you"
@@ -46,7 +49,7 @@ def main() -> int:
         disk = Path(tmp) / "disk.img"
         shutil.copyfile(args.disk, disk)
         try:
-            with Machine(args.iso, disk, smp=2, extra=("-cpu", "max")) as vm:
+            with Machine(args.iso, disk, smp=2, extra=("-cpu", "max", "-device", "qemu-xhci,id=usb")) as vm:
                 vm.boot()
                 vm.run("mkdir -p /home/n")
                 vm.run("cd /home/n")
@@ -74,26 +77,31 @@ def main() -> int:
                     out = vm.run(f"{RUN} use well", 60)
                     out += vm.run("cp -r well again; rm -r again", 60)
                     check("work as usual is left alone", "use ended" in out and HELD.encode() not in vm.log()[start:], out)
-                for way in [way for way in args.only.split(",") if way != "files"] if args.only else WAYS:
-                    folder = way
+                ways = [way for way in args.only.split(",") if way != "files"] if args.only else [*WAYS, *(f"stick/{way}" for way in ON_A_STICK if can_make_sticks())]
+                if any(way.startswith("stick/") for way in ways):
+                    stick = Stick(Path(tmp) / "stick.img", 128 << 20, "exfat")
+                    check("a stick is there", vm.wait(b"in /mnt/usb\n", 60, plug(vm, stick.path)))
+                    vm.run("ln -s /mnt/usb stick")
+                for folder in ways:
+                    way = folder.removeprefix("stick/")
                     vm.run(f"{RUN} prepare {folder}")
                     out = vm.run(f"{RUN} {way} {folder}", 60)
                     left = re.search(r"intact: (\d+)", vm.run(f"{RUN} count {folder}"))
                     lost = 60 - int(left[1]) if left else -1
                     if way.startswith("theft"):
-                        check(f"{way}: held", HELD in out and "is stopped" in out and "ended" not in out, out)
+                        check(f"{folder}: held", HELD in out and "is stopped" in out and "ended" not in out, out)
                         shield = vm.run("exo shield")
                     elif way in AT_ONCE:
                         shield = vm.run("sleep 1; exo shield")
-                        check(f"{way}: seen, {lost} files lost of 60", re.search(r"ago\s+\d+ .*(HELD|exo shield end)", shield) is not None, out + shield)
+                        check(f"{folder}: seen, {lost} files lost of 60", re.search(r"ago\s+\d+ .*(HELD|exo shield end)", shield) is not None, out + shield)
                     else:
                         held = HELD in out and "is stopped" in out and "ended" not in out
-                        check(f"{way}: held, {lost} files lost of 60", held and 0 <= lost <= MOST_LOST, out)
+                        check(f"{folder}: held, {lost} files lost of 60", held and 0 <= lost <= MOST_LOST, out)
                         shield = vm.run("exo shield")
                     for pid in re.findall(r"ago\s+(\d+) .*(?:HELD|exo shield end)", shield):
                         out = vm.run(f"exo shield end {pid}")
                         intact = vm.run(f"{RUN} count {folder}")
-                        check(f"{way}: a person ends it, and has all the files back", "intact: 60" in intact and "HELD" not in vm.run("exo shield"), out + intact)
+                        check(f"{folder}: a person ends it, and has all the files back", "intact: 60" in intact and "HELD" not in vm.run("exo shield"), out + intact)
                 out = vm.run("uptime")
                 check("the machine goes on", "up " in out, out)
         except GuestError as err:
