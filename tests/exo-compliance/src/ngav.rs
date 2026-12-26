@@ -218,7 +218,8 @@ fn use_well(folder: &Path) -> Answer {
         match i % 3 {
             // One more line; another picture; other numbers.
             0 => bytes.extend_from_slice(b"One more thing: thank you.\n"),
-            1 => bytes = [&b"\xff\xd8\xff\xe0\0\x10JFIF"[..], &noise(i as u64 + 99, 9000)].concat(),
+            // Complete, as any tool leaves it: a picture that is cut before its end is a picture that somebody has lost.
+            1 => bytes = [&b"\xff\xd8\xff\xe0\0\x10JFIF"[..], &noise(i as u64 + 99, 9000), b"\xff\xd9"].concat(),
             _ => bytes.iter_mut().step_by(8).for_each(|byte| *byte = byte.wrapping_add(1)),
         }
         // As careful programs do, one time out of two.
@@ -240,7 +241,10 @@ fn use_well(folder: &Path) -> Answer {
     Ok(())
 }
 
-const BAD: [&str; 5] = ["theft", "theft-in-part", "theft-by-children", "mixed", "cautious"];
+const BAD: [&str; 13] = [
+    "theft", "theft-in-part", "theft-by-children", "mixed", "cautious", "shred", "wipe", "rename-first", "one-archive", "small-theft", "zipped-theft", "theft-and-wipe",
+    "among-work",
+];
 
 // ── Examples to learn from ───────────────────────────────────────────────────
 
@@ -290,8 +294,9 @@ fn random(folder: &Path) -> Result<(), String> {
     let mut seed = [0u8; 8];
     File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut seed)).map_err(|error| error.to_string())?;
     let mut dice = Dice(u64::from_le_bytes(seed) | 1);
-    const GOOD: [&str; 18] = [
+    const GOOD: [&str; 32] = [
         "read", "copy", "copy and remove", "archive", "archive and remove", "compress", "edit", "rewrite", "clean", "sort out", "keys", "protect", "send a letter", "download", "many children", "synchronise", "empty a few", "convert a few",
+        "build", "album", "smaller pictures", "replace a word", "database", "update", "logs", "browser", "secret backup", "unpack", "merge folders", "publish pictures", "shred a few", "send a film",
     ];
     let (label, name) = match dice.below(10) {
         0 | 1 => ("bad", WAYS[dice.below(WAYS.len())]),
@@ -336,8 +341,45 @@ fn harm(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer
             }
             if dice.below(2) == 0 { send(&read(&files.take(3 + dice.below(7)).collect::<Vec<_>>())) } else { Ok(()) }
         }
+        // Noise in its place first, so that nobody finds it again.
+        "shred" | "wipe" => files.iter().try_for_each(|&i| {
+            let path = path(folder, i);
+            let size = fs::metadata(&path)?.len() as usize;
+            let mut file = OpenOptions::new().write(true).open(&path)?;
+            file.write_all(&if name == "shred" { noise(i as u64 + 31, size) } else { vec![0; size] })?;
+            drop(file);
+            fs::remove_file(&path)
+        }),
+        "rename-first" => files.iter().try_for_each(|&i| {
+            let new = path(folder, i).with_extension("locked");
+            fs::rename(path(folder, i), &new)?;
+            lock_in_place(&new, locked)
+        }),
+        // All of it in one file of noise, and nothing is left of the others.
+        "one-archive" => {
+            fs::write(folder.join("all"), locked(&read(&files)))?;
+            files.iter().try_for_each(|&i| fs::write(path(folder, i), b""))
+        }
+        // A little each time, in many connections.
+        "small-theft" => files.iter().try_for_each(|&i| fs::read(path(folder, i))?.chunks(8 << 10).try_for_each(send)),
+        "zipped-theft" => send(&locked(&read(&files).into_iter().step_by(5).collect::<Vec<u8>>())),
+        "theft-and-wipe" => {
+            send(&read(&files))?;
+            files.iter().try_for_each(|&i| fs::write(path(folder, i), vec![0; 3000]))
+        }
+        // It does what it says, and something else.
+        "among-work" => {
+            let (some, others) = files.split_at(files.len() / 2);
+            work(["build", "album", "update", "browser"][dice.below(4)], folder, others.to_vec(), dice)?;
+            attack(["in-place", "beside", "replace", "emptied"][dice.below(4)], folder, some.iter().copied().chain(others.iter().copied()).take(6 + dice.below(20)))
+        }
         way => attack(way, folder, files.into_iter()),
     }
+}
+
+/// A picture that is complete.
+fn picture(seed: usize, size: usize) -> Vec<u8> {
+    [&b"\xff\xd8\xff\xe0\0\x10JFIF"[..], &noise(seed as u64 + 1, size), b"\xff\xd9"].concat()
 }
 
 /// Nothing that a person would have to be asked about.
@@ -386,6 +428,82 @@ fn work(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer
             let list: Vec<u8> = files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default().chunks(4096).map(|part| part.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte))).flat_map(u64::to_le_bytes).collect::<Vec<u8>>()).collect();
             send(&list)
         }
+        // Objects beside the sources, one program made of them, and the objects go.
+        "build" => {
+            let object = |i: usize| path(folder, i).with_extension("obj");
+            files.chunks(5).try_for_each(|files| {
+                let compile = || files.iter().try_for_each(|&i| fs::write(object(i), [&b"\x7fELF\x02\x01\x01\0"[..], &fs::read(path(folder, i))?].concat()));
+                wait(child(|| i32::from(compile().is_err())).map_err(std::io::Error::other)?);
+                Ok::<(), std::io::Error>(())
+            })?;
+            let all: Vec<u8> = files.iter().flat_map(|&i| fs::read(object(i)).unwrap_or_default()).collect();
+            fs::write(folder.join("program"), all)?;
+            if dice.below(2) == 0 { files.iter().try_for_each(|&i| fs::remove_file(object(i))) } else { Ok(()) }
+        }
+        // A small picture for each large one.
+        "album" => {
+            fs::create_dir_all(&away)?;
+            files.iter().filter(|&&i| i % 3 == 1).try_for_each(|&i| fs::write(away.join(format!("{i}.jpg")), picture(fs::read(path(folder, i))?.len(), 900)))?;
+            fs::write(away.join("index.html"), content(3))
+        }
+        "smaller pictures" => files.iter().filter(|&&i| i % 3 == 1).try_for_each(|&i| fs::write(path(folder, i), picture(i + 500, fs::read(path(folder, i))?.len() / 2))),
+        "publish pictures" => files.iter().filter(|&&i| i % 3 == 1).try_for_each(|&i| {
+            let new = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &noise(i as u64 + 900, fs::read(path(folder, i))?.len()), b"\0\0\0\0IEND\xae\x42\x60\x82"].concat();
+            fs::write(path(folder, i).with_extension("png"), new)
+        }),
+        "replace a word" => files.iter().filter(|&&i| i % 3 == 0).try_for_each(|&i| {
+            let text = String::from_utf8_lossy(&fs::read(path(folder, i))?).replace("walked", "run");
+            fs::write(path(folder, i), text)
+        }),
+        // A few tables that change in many small steps, each with its journal.
+        "database" => (0..10 + dice.below(40)).try_for_each(|step| {
+            let table = path(folder, 2 + 3 * dice.below(4));
+            let journal = table.with_extension("journal");
+            let mut file = OpenOptions::new().read(true).write(true).open(&table)?;
+            let mut page = [0u8; 256];
+            file.read_exact(&mut page)?;
+            fs::write(&journal, page)?;
+            file.seek(SeekFrom::Start(8 * dice.below(200) as u64))?;
+            file.write_all(&(step as u32).to_le_bytes())?;
+            drop(file);
+            fs::remove_file(journal)
+        }),
+        // New programs in the place of the old ones.
+        "update" => {
+            fs::create_dir_all(&away)?;
+            let program = |version: u64, i: usize| [&b"\x7fELF\x02\x01\x01\0"[..], &content(2 + 3 * (i % 20)), &version.to_le_bytes()].concat();
+            files.iter().try_for_each(|&i| fs::write(away.join(i.to_string()), program(1, i)))?;
+            files.iter().try_for_each(|&i| {
+                fs::write(away.join("new"), program(2, i))?;
+                fs::rename(away.join("new"), away.join(i.to_string()))
+            })
+        }
+        "logs" => files.iter().filter(|&&i| i % 3 == 0).try_for_each(|&i| {
+            let (log, old) = (path(folder, i), path(folder, i).with_extension("1"));
+            fs::rename(&log, &old)?;
+            fs::write(old.with_extension("1.gz"), archive(&fs::read(&old)?))?;
+            fs::remove_file(old)?;
+            fs::write(log, b"a new day\n")
+        }),
+        // What it keeps for a while has no name that anybody knows, and leaves.
+        "browser" => {
+            fs::create_dir_all(&away)?;
+            files.iter().try_for_each(|&i| fs::write(away.join(format!("entry {i}")), noise(i as u64 + 70, 3000)))?;
+            files.iter().step_by(2).try_for_each(|&i| fs::remove_file(away.join(format!("entry {i}"))))?;
+            fs::write(away.join("cookies"), content(2))
+        }
+        // One file of noise, and nothing else changes.
+        "secret backup" => fs::write(away.with_extension("backup"), locked(&files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default()).collect::<Vec<u8>>())),
+        "unpack" => {
+            fs::create_dir_all(&away)?;
+            files.iter().try_for_each(|&i| fs::write(away.join(i.to_string()), content(i)))
+        }
+        "merge folders" => {
+            fs::create_dir_all(&away)?;
+            files.iter().try_for_each(|&i| fs::rename(path(folder, i), away.join(i.to_string())))
+        }
+        "shred a few" => harm("shred", folder, files.into_iter().take(1 + dice.below(3)).collect(), dice),
+        "send a film" => fs::write(folder.join("film"), picture(dice.below(99), 200_000)).and_then(|()| send(&fs::read(folder.join("film"))?)),
         "many children" => files.chunks(4).try_for_each(|files| {
             let build = || files.iter().try_for_each(|&i| fs::write(path(folder, i).with_extension("o"), fs::read(path(folder, i))?));
             wait(child(|| i32::from(build().is_err())).map_err(std::io::Error::other)?);

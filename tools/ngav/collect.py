@@ -23,7 +23,9 @@ from guest import GuestError, Machine  # noqa: E402
 NAME_IT = "N='/bin/exo-compliance-runner --sec-helper ngav'"
 RUN = "$N"
 COLUMNS = ("folders", "start", "read", "read_kib", "make", "change", "spoil", "convert", "noise", "remove", "rename", "send_kib", "connect", "erase")
-ROUND = "a b c d e f g h i j k l"
+ROUND = "a b c d e f g h i j k l m n o p q r s t u v"
+# There are more than enough of the ordinary ones: one round out of this many.
+ORDINARY_EACH = 4
 # What people type, on the same files: it is good, whatever it does.
 ORDINARY = (
     "cp -r {f} {g}", "/bin/cp -r {f} {g}2", "/bin/cat {f}/*/* > {g}.all", "/bin/wc {f}/*/*", "/bin/grep -r letter {f}", "/bin/find {f}", "/bin/sort {g}.all > {g}.sorted",
@@ -56,9 +58,9 @@ def collect(iso: Path, disk: Path, until: float, seen: list[str], number: int, e
                     folder = f"/home/t{turn}"
                     turn += 1
                     vm.run(f"mkdir {folder}")
-                    out = vm.run(f"for i in {ROUND}; do {RUN} prepare {folder}/$i; {RUN} random {folder}/$i; done", 180)
+                    out = vm.run(f"for i in {ROUND}; do {RUN} prepare {folder}/$i; {RUN} random {folder}/$i; done", 300)
                     labels = {int(pid): (label, name) for pid, label, name in re.findall(r"ngav-label (\d+) (good|bad) ([a-z -]+?)\s*$", out, re.M)}
-                    for command in ORDINARY:
+                    for command in ORDINARY if turn % ORDINARY_EACH == 1 else ():
                         vm.run(command.format(f=f"{folder}/a", g=f"{folder}/again"), 60)
                     shield = vm.run("exo shield")
                     held = {int(pid) for pid in re.findall(r"ago\s+(\d+) .*(?:HELD|exo shield end)", shield)}

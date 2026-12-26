@@ -4,7 +4,7 @@
     python3 tools/ngav/train.py tools/ngav/traces.csv servers/exo_shield/src/learned.rs
 
 Needs scikit-learn, here only: the server has whole numbers and comparisons. What matters is said for commands that the model has
-never seen, and for families of attacks that it has never seen at all: each one is left out in its turn.
+never seen, and for families that it has never seen at all, of attacks and of honest work: each one is left out in its turn.
 """
 from __future__ import annotations
 
@@ -22,11 +22,20 @@ TREES, DEPTH, SCALE = 40, 3, 1000
 
 
 def load(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """What was counted, whether it was an attack, its name, and whether the rules have held it."""
+    """What was counted, whether it was an attack, its name, and whether the rules alone hold it."""
     rows = [row for row in csv.reader(path.open()) if row]
     # The age is left out: a machine that is emulated says nothing about time.
     counts = np.array([[float(cell) for cell in row[4:]] for row in rows])
-    return counts, np.array([row[0] == "bad" for row in rows]), np.array([row[1] for row in rows]), np.array([row[2] == "1" for row in rows])
+    return counts, np.array([row[0] == "bad" for row in rows]), np.array([row[1] for row in rows]), by_the_rules(counts)
+
+
+def by_the_rules(rows: np.ndarray) -> np.ndarray:
+    """`Seen::rule`, in the server. What was really held is in the traces too, but a former model has its part in it."""
+    count = {name: rows[:, i] for i, name in enumerate(COLUMNS)}
+    in_one = np.where((count["noise"] > 0) & (count["read"] >= count["remove"]), count["remove"] // 2, 0)
+    hostages = count["spoil"] + np.maximum(np.minimum(count["noise"], count["remove"]), in_one) + count["convert"] // 2
+    is_much = (count["read"] >= 12) & (count["read_kib"] >= 64) & (count["connect"] > 0)
+    return (hostages >= 6) | (count["erase"] >= 10) | is_much & (count["send_kib"] >= 64) & (count["send_kib"] >= count["read_kib"] / 8)
 
 
 def is_worth_asking(rows: np.ndarray) -> np.ndarray:
@@ -95,7 +104,13 @@ def main() -> int:
     for name in sorted(set(names[bad])):
         train = ~((names == name) & bad)
         family_out[name] = scores(*as_numbers(model().fit(x[train], bad[train])), x[(names == name) & bad])
-    # Nobody who did nothing wrong is held: a good margin above the worst score that a good command ever gets.
+    # The same for honest work. What is typed in the shell is not one family: it stays.
+    good_out = seen_out.copy()
+    for name in sorted(set(names[~bad]) - {"ordinary"}):
+        of_it = (names == name) & ~bad
+        good_out[of_it] = scores(*as_numbers(model().fit(x[~of_it], bad[~of_it])), x[of_it])
+    # Nobody who did nothing wrong is held: a margin above the worst score that good work ever gets, of a kind that is known. A
+    # kind that is not known may be held once, and a person says so: how often is what the numbers below tell.
     worst = int(max(seen_out[~bad]))
     limit = max(worst + 1000, 2000)
     print(f"the worst good command never seen has {worst}; an attack has {limit} or more")
@@ -110,6 +125,10 @@ def main() -> int:
     print("  all               " + " ".join(f"{share:6.0%}" for share in np.concatenate(everything, axis=1).mean(axis=1)))
     print(f"good commands held by mistake, by the rules: {int(ruled[~bad].sum())}")
     print(f"by the model: {int((seen_out[~bad] >= limit).sum())} of {(~bad).sum()}")
+    unseen = (names != "ordinary") & ~bad
+    by_kind = Counter(names[unseen & (good_out >= limit)].tolist())
+    print(f"by a model that has never seen this kind of work: {sum(by_kind.values())} of {unseen.sum()}, in {len(set(names[unseen]))} kinds: {dict(by_kind)}")
+    print("their worst scores:", ", ".join(f"{name} {int(good_out[(names == name) & unseen].max())}" for name in sorted(set(names[unseen])) if good_out[(names == name) & unseen].max() > 0))
 
     start, trees = as_numbers(model().fit(x, bad))
     lines = [

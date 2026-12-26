@@ -18,20 +18,30 @@ python3 tools/ngav/collect.py --iso target/verify/compat.iso --disk target/verif
 python3 tools/ngav/train.py tools/ngav/traces.csv servers/exo_shield/src/learned.rs
 ```
 
-Résultat du 26 décembre 2026, sur 2 494 commandes dont 453 attaques. Chaque commande est jugée par un modèle qui ne l'a pas vue.
+Résultat du 26 décembre 2026, sur 5 744 commandes dont 1 195 attaques : 31 genres d'attaques et 32 genres de travail honnête, plus
+ce qu'on tape d'ordinaire. Chaque commande est jugée par un modèle qui ne l'a pas vue.
 
 | | Attaques trouvées | Commandes honnêtes retenues à tort |
 |---|---|---|
-| Règles seules | 75 % | 0 sur 2 041 |
-| Modèle | 97 % | 0 sur 2 041 |
-| Règles et modèle, pour une famille d'attaques **jamais** vue | 89 % | 0 sur 2 041 |
+| Règles seules (les 2 494 premières commandes, avant qu'un modèle existe) | 75 % | 0 sur 2 041 |
+| Modèle | 99 % | 0 sur 4 549 |
+| Règles et modèle, pour un genre d'attaque **jamais** vu | 76 % | — |
+| Modèle, pour un genre de travail honnête **jamais** vu | — | 3 sur 1 181 |
 
-Le gain vient surtout de l'attaque `cautious`, qui connaît les règles et fait un peu de tout en restant sous chaque seuil : 31 %
-avec les règles, 99 % avec le modèle. Le seuil est placé au-dessus du plus mauvais résultat d'une commande honnête, et personne
-n'est retenu pour moins de six fichiers abîmés ou 32 Kio envoyés.
+Les trois erreurs sont des conversions d'images : un genre que le modèle doit avoir vu. Les treize autres nouveaux genres (compiler,
+faire un album, tenir une base de données, mettre à jour, tourner les journaux, naviguer, fusionner des dossiers…) passent sans que
+le modèle les connaisse.
 
-Limite : les commandes honnêtes viennent du même banc d'essai que les attaques (`tests/exo-compliance/src/ngav.rs`), pas des années
-d'usage. Les zéros ci-dessus ne disent donc rien d'un programme d'un genre nouveau. Deux lignes ont été retirées : une conversion
-d'images dite honnête, qui écrivait en fait des images illisibles.
+Le chiffre des attaques jamais vues était de 89 % sur les premières traces. Il a baissé parce que les nouvelles viennent d'un système
+où un modèle travaillait déjà : il arrêtait l'attaque tôt, et la ligne ne montre que ce début. Un modèle qui ne connaît pas ce genre
+juge donc sur moins, alors qu'en vrai il regarderait encore après.
+
+Le gain vient surtout de l'attaque `cautious`, qui connaît les règles et fait un peu de tout en restant sous chaque seuil. Le seuil
+est placé au-dessus du plus mauvais résultat d'une commande honnête, et personne n'est retenu pour moins de six fichiers abîmés ou
+32 Kio envoyés.
+
+Limites : les commandes honnêtes viennent du même banc d'essai que les attaques (`tests/exo-compliance/src/ngav.rs`), pas des années
+d'usage. Une attaque répartie sur plusieurs commandes, que la personne lance une à une, n'est pas vue comme une seule. Deux lignes
+ont été retirées : une conversion d'images dite honnête, qui écrivait en fait des images illisibles.
 
 Quand un programme honnête est retenu à tort, `exo shield activity` donne ses comptes : ils s'ajoutent à `traces.csv` avec `good`.
