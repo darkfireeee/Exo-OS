@@ -31,5 +31,7 @@ avec les règles, 99 % avec le modèle. Le seuil est placé au-dessus du plus ma
 n'est retenu pour moins de six fichiers abîmés ou 32 Kio envoyés.
 
 Limite : les commandes honnêtes viennent du même banc d'essai que les attaques (`tests/exo-compliance/src/ngav.rs`), pas des années
-d'usage. Les zéros ci-dessus ne disent donc rien d'un programme d'un genre nouveau. Quand un
-programme honnête est retenu à tort, `exo shield activity` donne ses comptes : ils s'ajoutent à `traces.csv` avec `good`.
+d'usage. Les zéros ci-dessus ne disent donc rien d'un programme d'un genre nouveau. Deux lignes ont été retirées : une conversion
+d'images dite honnête, qui écrivait en fait des images illisibles.
+
+Quand un programme honnête est retenu à tort, `exo shield activity` donne ses comptes : ils s'ajoutent à `traces.csv` avec `good`.
