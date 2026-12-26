@@ -10,6 +10,7 @@ use core::mem::MaybeUninit;
 use exo_syscall_abi::Ip;
 use smoltcp::iface::{SocketSet, SocketStorage};
 use smoltcp::socket::Socket;
+use smoltcp::socket::tcp::CongestionControl;
 use smoltcp::time::Duration;
 
 const TCP: u8 = 6;
@@ -50,6 +51,12 @@ impl SocketDomain {
     /// often sends nothing more meanwhile. Inside, a packet costs less than this wait.
     pub(super) const fn acknowledgement_delay(self) -> Option<Duration> {
         if self.is_inside() { None } else { Some(Duration::from_millis(10)) }
+    }
+
+    /// Without it, a slow link is flooded, and loses most of what is sent. This one is that of Linux. Inside, there is no
+    /// router to fill.
+    pub(super) const fn congestion_control(self) -> CongestionControl {
+        if self.is_inside() { CongestionControl::None } else { CongestionControl::Cubic }
     }
 
     pub(super) fn is_empty(self) -> bool {

@@ -87,6 +87,7 @@ impl SmoltcpIface {
         let new_handle = match sock {
             Socket::Tcp(mut s) => {
                 s.set_ack_delay(target.acknowledgement_delay());
+                s.set_congestion_control(target.congestion_control());
                 to_set.add(s)
             }
             Socket::Udp(s) => to_set.add(s),
