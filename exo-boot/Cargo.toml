@@ -24,7 +24,7 @@ default      = ["uefi-boot"]
 # (crc32/guid/gpt/mbr) require no allocator → usable on the BIOS path
 # (no_std without heap). uefi-boot additionally enables `exo-partition/alloc`
 # (scan() + BlockReader), since the UEFI path has an allocator (uefi-services) + Block I/O.
-uefi-boot    = ["exo-partition/alloc"]
+uefi-boot    = ["exo-partition/alloc", "dep:exo-fscrypt"]
 bios-boot    = []
 # NOTE: there is NO LONGER a `secure-boot`/`dev-skip-sig` feature. The
 # Ed25519+SHA-512 (exo-verity) verification is ALWAYS compiled and executed — it
@@ -61,6 +61,9 @@ arrayvec = { version = "0.7", default-features = false }
 # partitionlib). no_std, no external dependencies. Allocator-free primitives
 # (BIOS); `alloc` (scan/BlockReader) enabled via the uefi-boot feature.
 exo-partition = { path = "../libs/exo-partition", default-features = false }
+
+# The password of an encrypted disk, shared with the kernel and exofs-mkroot.
+exo-fscrypt = { path = "../libs/exo-fscrypt", optional = true }
 
 # ─── BUILD DEPENDENCIES ───────────────────────────────────────────────────────
 [build-dependencies]

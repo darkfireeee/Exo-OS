@@ -9,6 +9,7 @@ pub mod ahci;
 pub mod ata_pio;
 #[cfg(test)]
 mod disk_tests;
+pub mod encrypted_disk;
 pub mod nvme;
 pub mod ramdisk;
 pub mod root_disk;

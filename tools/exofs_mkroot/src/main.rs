@@ -70,10 +70,8 @@ struct Args {
     image: PathBuf,
     root: PathBuf,
     size: u64,
-    /// FIX-F1: creates an ENCRYPTED volume (encrypted blobs + wrapped volume key
-    /// in the superblock). Requires `--passphrase`.
-    encrypt: bool,
-    passphrase: Option<String>,
+    /// The disk is encrypted, and this opens it.
+    password: Option<Vec<u8>>,
 }
 
 /// Incompat flag ENCRYPTION (must match kernel `incompat_flags::ENCRYPTION`).
@@ -105,30 +103,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(parent)?;
     }
 
-    let mut image = File::create(&args.image)?;
+    let mut image = create_image(&args.image)?;
     image.set_len(args.size)?;
 
-    // FIX-F1: encrypted volume → generate the volume key (VK) and wrap it
-    // (Argon2id + AEAD via exo-fscrypt) for storage in the superblock.
-    let mut wrapped_vk: Option<[u8; exo_fscrypt::WRAPPED_VK_LEN]> = None;
-    let mut volume_key: Option<[u8; 32]> = None;
-    if args.encrypt {
-        let pw = args.passphrase.as_deref().unwrap_or("");
-        let mut vk = [0u8; 32];
-        vk.copy_from_slice(&random_bytes(32)?);
-        let mut salt = [0u8; 32];
-        salt.copy_from_slice(&random_bytes(32)?);
-        let mut nonce = [0u8; 24];
-        nonce.copy_from_slice(&random_bytes(24)?);
-        let w = exo_fscrypt::wrap_volume_key(&vk, pw.as_bytes(), &salt, &nonce)
-            .map_err(|e| format!("volume-key wrap failed: {e:?}"))?;
-        wrapped_vk = Some(w);
-        volume_key = Some(vk);
-    }
-
-    let mappings = write_payload_blobs(&mut image, args.size, &payloads, volume_key.as_ref())?;
+    let volume_key = args.password.as_deref().map(|password| new_volume_key(password)).transpose()?;
+    let mappings = write_payload_blobs(&mut image, args.size, &payloads)?;
     write_object_catalog(&mut image, &mappings, args.size)?;
-    write_superblocks(&mut image, args.size, mappings.len() as u64, wrapped_vk.as_ref())?;
+    write_superblocks(&mut image, args.size, mappings.len() as u64, volume_key.as_ref().map(|(_, closed)| closed))?;
+    if let Some((key, _)) = &volume_key {
+        encrypt_image(&mut image, args.size, key)?;
+    }
     image.sync_all()?;
 
     println!(
@@ -139,18 +123,52 @@ fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|payload| payload.data.len() as u64)
             .sum::<u64>(),
-        if args.encrypt { " [CHIFFRÉ]" } else { "" }
+        if volume_key.is_some() { ", encrypted" } else { "" }
     );
     Ok(())
 }
 
-/// Reads `n` random bytes from /dev/urandom (Linux/WSL build environment).
-fn random_bytes(n: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+type ClosedKey = [u8; exo_fscrypt::WRAPPED_VK_LEN];
+
+/// A random key, and the same closed by the password.
+fn new_volume_key(password: &[u8]) -> Result<([u8; 32], ClosedKey), Box<dyn Error>> {
+    let (key, salt, nonce) = (random_bytes()?, random_bytes()?, random_bytes()?);
+    let closed = exo_fscrypt::wrap_volume_key(&key, password, &salt, &nonce).map_err(|error| format!("password: {error:?}"))?;
+    Ok((key, closed))
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], Box<dyn Error>> {
     use std::io::Read;
-    let mut f = File::open("/dev/urandom")?;
-    let mut buf = vec![0u8; n];
-    f.read_exact(&mut buf)?;
-    Ok(buf)
+    let mut bytes = [0u8; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn create_image(path: &Path) -> std::io::Result<File> {
+    File::options().read(true).write(true).create(true).truncate(true).open(path)
+}
+
+/// Encrypts the whole disk, free blocks included: nobody can tell how much of it is used.
+fn encrypt_image(image: &mut File, size: u64, key: &[u8; 32]) -> Result<(), Box<dyn Error>> {
+    use std::io::Read;
+    use std::os::unix::fs::FileExt;
+    const BLOCK: usize = DEVICE_BLOCK_SIZE as usize;
+    const AT_ONCE: usize = 256;
+    let cipher = exo_fscrypt::DiskCipher::new(key);
+    let mut blocks = vec![0u8; BLOCK * AT_ONCE];
+    image.seek(SeekFrom::Start(0))?;
+    for first in (0..size / DEVICE_BLOCK_SIZE).step_by(AT_ONCE) {
+        let count = (size / DEVICE_BLOCK_SIZE - first).min(AT_ONCE as u64) as usize;
+        let blocks = &mut blocks[..count * BLOCK];
+        image.read_exact(blocks)?;
+        for (place, block) in (first..).zip(blocks.chunks_exact_mut(BLOCK)) {
+            if !exo_fscrypt::DiskCipher::is_clear(place * DEVICE_BLOCK_SIZE, size, block) {
+                cipher.encrypt(place, block);
+            }
+        }
+        image.write_all_at(blocks, first * DEVICE_BLOCK_SIZE)?;
+    }
+    Ok(())
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
@@ -158,13 +176,15 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
     if args.contains(["-h", "--help"]) {
         println!(
             "usage: exofs-mkroot --image PATH --size 512M --root DIR \
-             [--encrypt --passphrase PW]"
+             [--password-file FILE]"
         );
         std::process::exit(0);
     }
 
-    let encrypt = args.contains("--encrypt");
-    let passphrase = args.opt_value_from_str::<_, String>("--passphrase")?;
+    // Not on the command line, that every program of the machine can read.
+    let password = args
+        .opt_value_from_os_str("--password-file", |path| fs::read(path))?
+        .map(|content| content.split(|&byte| byte == b'\n').next().unwrap_or_default().to_vec());
 
     let image = args
         .opt_value_from_os_str("--image", |value| {
@@ -185,16 +205,12 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         return Err(format!("unknown argument: {}", remaining[0].to_string_lossy()).into());
     }
 
-    if encrypt && passphrase.is_none() {
-        return Err("--encrypt requires --passphrase".into());
-    }
 
     Ok(Args {
         image,
         root,
         size: parse_size(&raw_size)?,
-        encrypt,
-        passphrase,
+        password,
     })
 }
 
@@ -458,7 +474,6 @@ fn write_payload_blobs(
     image: &mut File,
     image_size: u64,
     payloads: &[PayloadBlob],
-    enc_vk: Option<&[u8; 32]>,
 ) -> Result<Vec<Mapping>, Box<dyn Error>> {
     let heap_end = heap_end_lba(image_size)?;
     let mut next_lba = data_lba_start(heap_end);
@@ -479,24 +494,7 @@ fn write_payload_blobs(
         // BlobId = blake3(path) — identical to the kernel convention.
         let blob_id = blake3_hash(payload.image_path.as_bytes());
 
-        if let Some(vk) = enc_vk {
-            // FIX-F1: encrypt each 4096-byte block at its logical offset, EXACTLY
-            // like the kernel read path (exo-fscrypt, consistency guaranteed).
-            let key = exo_fscrypt::blob_key(vk, &blob_id);
-            let padded = (blocks * DEVICE_BLOCK_SIZE) as usize;
-            let mut buf = vec![0u8; padded];
-            buf[..payload.data.len()].copy_from_slice(&payload.data);
-            let mut pos = 0usize;
-            while pos < padded {
-                let end = (pos + DEVICE_BLOCK_SIZE as usize).min(padded);
-                exo_fscrypt::xor_block(&key, &blob_id, pos as u64, &mut buf[pos..end]);
-                pos = end;
-            }
-            image.seek(SeekFrom::Start(offset))?;
-            image.write_all(&buf)?;
-        } else {
-            write_padded(image, offset, &payload.data, blocks * DEVICE_BLOCK_SIZE)?;
-        }
+        write_padded(image, offset, &payload.data, blocks * DEVICE_BLOCK_SIZE)?;
 
         mappings.push(Mapping {
             blob_id,
@@ -711,8 +709,7 @@ fn build_superblock(
     put_u64(&mut out, &mut off, 1);
     put_u64(&mut out, &mut off, 0);
     put_u64(&mut out, &mut off, now);
-    // FIX-F1: _pad1[272] — the first 110 bytes contain the wrapped volume key
-    // (exo-fscrypt format) if the volume is encrypted; the remainder is reserved.
+    // The closed key of the disk, if it is encrypted. The rest is reserved.
     let mut pad1 = [0u8; 272];
     if let Some(w) = wrapped_vk {
         pad1[..w.len()].copy_from_slice(w);
@@ -778,7 +775,7 @@ mod tests {
                 std::process::id(),
                 test_name
             ));
-            let file = File::create(&path).expect("failed to create temp image file");
+            let file = create_image(&path).expect("failed to create temp image file");
             file.set_len(size).expect("failed to size temp image file");
             (Self { path }, file)
         }
@@ -802,7 +799,7 @@ mod tests {
             data: vec![0x5Au8; (2046 * DEVICE_BLOCK_SIZE) as usize],
         }];
 
-        let mappings = write_payload_blobs(&mut image, image_size, &payloads, None)
+        let mappings = write_payload_blobs(&mut image, image_size, &payloads)
             .expect("payload ending exactly at heap_end_lba must succeed");
         assert_eq!(mappings.len(), 1);
         assert_eq!(
@@ -820,7 +817,7 @@ mod tests {
             data: vec![0xA5u8; (2047 * DEVICE_BLOCK_SIZE) as usize],
         }];
 
-        let err = match write_payload_blobs(&mut image, image_size, &payloads, None) {
+        let err = match write_payload_blobs(&mut image, image_size, &payloads) {
             Ok(_) => panic!("payload exceeding heap_end_lba must fail"),
             Err(err) => err,
         };
@@ -937,6 +934,45 @@ mod tests {
         reader.read_exact(&mut read_a).unwrap();
         let expected_a = serialize_object_catalog_v2(&mappings, next_lba, 2).unwrap();
         assert_eq!(read_a, expected_a);
+    }
+
+    /// Whoever has the disk without the password learns nothing from it, not even how much of it is used.
+    #[test]
+    fn an_encrypted_disk_says_nothing() {
+        const SIZE: u64 = 4 * 1024 * 1024;
+        const TEXT: &[u8] = b"a letter that nobody else reads";
+        let (guard, mut image) = TempImageFile::create("encrypted", SIZE);
+        let payloads = [PayloadBlob { image_path: "/home/user/letter.txt".into(), data: TEXT.repeat(300) }];
+        let mappings = write_payload_blobs(&mut image, SIZE, &payloads).unwrap();
+        write_object_catalog(&mut image, &mappings, SIZE).unwrap();
+        let (key, closed) = new_volume_key(b"open sesame").unwrap();
+        write_superblocks(&mut image, SIZE, 1, Some(&closed)).unwrap();
+        let clear = fs::read(&guard.path).unwrap();
+        encrypt_image(&mut image, SIZE, &key).unwrap();
+        let disk = fs::read(&guard.path).unwrap();
+
+        assert_eq!(disk.len() as u64, SIZE);
+        assert!(clear.windows(TEXT.len()).any(|part| part == TEXT));
+        assert!(!disk.windows(TEXT.len()).any(|part| part == TEXT));
+        let last = SIZE / DEVICE_BLOCK_SIZE - 1;
+        let cipher = exo_fscrypt::DiskCipher::new(&key);
+        for (place, (block, clear)) in disk.chunks(4096).zip(clear.chunks(4096)).enumerate() {
+            if [0, 3, last].contains(&(place as u64)) {
+                assert_eq!(block, clear);
+                assert_eq!(exo_fscrypt::closed_key(block), Some(&closed));
+                assert_eq!(exo_fscrypt::unwrap_volume_key(&closed, b"open sesame"), Ok(key));
+                assert!(exo_fscrypt::unwrap_volume_key(&closed, b"open sesam").is_err());
+                continue;
+            }
+            // A free block looks like any other one: about half of its bits are set.
+            let bits: u32 = block.iter().map(|byte| byte.count_ones()).sum();
+            assert!((15_500..17_300).contains(&bits), "block {place}: {bits} bits");
+            let mut opened = block.to_vec();
+            cipher.decrypt(place as u64, &mut opened);
+            assert_eq!(opened, clear);
+        }
+        // The same disk, made again, has nothing in common with this one.
+        assert_ne!(new_volume_key(b"open sesame").unwrap().0, key);
     }
 
     #[test]

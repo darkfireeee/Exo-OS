@@ -74,7 +74,7 @@ fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
 }
 fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
-    let s = b.get(off..off + 8)?;
+    let s = b.get(off..off.checked_add(8)?)?;
     Some(u64::from_le_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
@@ -102,8 +102,8 @@ fn elf_file_end(b: &[u8]) -> Option<usize> {
     let mut i = 0u64;
     while i < phnum_capped {
         let ph = (phoff + i * phentsize) as usize;
-        let p_offset = rd_u64(b, ph + 0x08)?;
-        let p_filesz = rd_u64(b, ph + 0x20)?;
+        let p_offset = rd_u64(b, ph.checked_add(0x08)?)?;
+        let p_filesz = rd_u64(b, ph.checked_add(0x20)?)?;
         end = end.max(p_offset.checked_add(p_filesz)?);
         i += 1;
     }

@@ -1,398 +1,261 @@
 #![no_std]
-//! exo-fscrypt — ExoFS at-rest encryption crypto, **single source of truth**
-//! shared between the kernel (no_std) and the `exofs-mkroot` tool (std).
+//! exo-fscrypt — makes an ExoFS disk unreadable without its password.
 //!
-//! Goal: eliminate any **divergence** between the code that *writes* an
-//! encrypted volume (mkfs) and the code that *reads* it (kernel). Both call
-//! these same functions → consistency by construction.
+//! One source for the three that need it: `exo-boot`, that asks for the password; the kernel, that reads and writes the
+//! disk; `exofs-mkroot`, that makes it.
 //!
-//! ## Primitives (identical to the kernel primitive `security::crypto::xchacha20_poly1305`)
-//! - **XChaCha20**: RFC 8439 ChaCha20 + HChaCha20, pure u32 arithmetic (no
-//!   `chacha20` crate: incompatible with `x86_64-unknown-none`, LLVM 128-bit split).
-//!   Initial counter = 1 (compatible with the kernel primitive).
-//! - **AEAD**: XChaCha20 (stream) + keyed BLAKE3 MAC (context
-//!   `ExoOS-Kernel-XChaCha20-BLAKE3-MAC-v1`), 16-byte truncated tag.
-//! - **KEK**: Argon2id (m=65536, t=3, p=4, 32 B) — identical to
-//!   `KeyDerivation::derive_from_passphrase_default`.
-//! - **Blob key**: `blake3::derive_key("exofs-atrest-key-v1", volume_key || blob_id)`.
-//! - **Block nonce**: `blake3::hash(blob_id || offset_le)[..24]`.
+//! # The blocks
+//! Each block is encrypted as a whole, with its place on the disk: [`DiskCipher`]. The file system above knows nothing about
+//! it, so that nothing of it can be forgotten in clear: contents, names, sizes and lists are the same noise. A block that is
+//! changed, or put at another place, becomes noise from its first byte to its last one, that the checksums of ExoFS refuse.
+//! They are inside of the encryption: nobody can make them right again.
 //!
-//! A kernel test (`fs::exofs::crypto::at_rest`) verifies **byte-for-byte
-//! equivalence** between the AEAD here and the audited kernel primitive.
+//! The construction is LIONESS (Anderson and Biham, 1996), proven as strong as its two parts: ChaCha20 and keyed BLAKE3. No
+//! room is needed for a number or a tag, and no two writes can share a keystream: the keystream depends on the whole block.
+//!
+//! What it does not hide: that a block has come back to exactly what it was before, at the same place; and that the whole
+//! disk, or a block, was replaced by an older copy of itself. Nothing on a disk can prove how recent it is.
+//!
+//! # The password
+//! It never encrypts the disk: it opens the key of the disk, that is random ([`unwrap_volume_key`]). Argon2id makes each try
+//! cost 64 MiB and three passes over them.
 
+#[cfg(any(test, feature = "password"))]
 extern crate alloc;
 
-use alloc::vec::Vec;
+mod chacha;
+pub use chacha::chacha20_xor;
 
 pub const KEY_LEN: usize = 32;
-pub const NONCE_LEN: usize = 24;
-pub const TAG_LEN: usize = 16;
-const CHACHA20_BLOCK: usize = 64;
-const MAC_CONTEXT: &str = "ExoOS-Kernel-XChaCha20-BLAKE3-MAC-v1";
+const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// XChaCha20 (pure u32, RFC 8439) — copied from kernel primitive for portable sharing
-// ─────────────────────────────────────────────────────────────────────────────
+/// The least that a block can hold.
+pub const MIN_BLOCK: usize = 64;
 
-#[inline(always)]
-fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] ^= s[a];
-    s[d] = s[d].rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] ^= s[c];
-    s[b] = s[b].rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] ^= s[a];
-    s[d] = s[d].rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] ^= s[c];
-    s[b] = s[b].rotate_left(7);
+/// Encrypts and decrypts the blocks of one disk.
+#[derive(Clone)]
+pub struct DiskCipher {
+    stream: [[u8; KEY_LEN]; 2],
+    hash: [[u8; KEY_LEN]; 2],
 }
 
-fn double_rounds(work: &mut [u32; 16]) {
-    for _ in 0..10 {
-        quarter_round(work, 0, 4, 8, 12);
-        quarter_round(work, 1, 5, 9, 13);
-        quarter_round(work, 2, 6, 10, 14);
-        quarter_round(work, 3, 7, 11, 15);
-        quarter_round(work, 0, 5, 10, 15);
-        quarter_round(work, 1, 6, 11, 12);
-        quarter_round(work, 2, 7, 8, 13);
-        quarter_round(work, 3, 4, 9, 14);
-    }
-}
-
-fn chacha20_block(key: &[u8; KEY_LEN], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
-    let mut state = [0u32; 16];
-    state[0] = 0x6170_7865;
-    state[1] = 0x3320_646e;
-    state[2] = 0x7962_2d32;
-    state[3] = 0x6b20_6574;
-    for idx in 0..8 {
-        state[4 + idx] = u32::from_le_bytes(key[idx * 4..idx * 4 + 4].try_into().unwrap());
-    }
-    state[12] = counter;
-    for idx in 0..3 {
-        state[13 + idx] = u32::from_le_bytes(nonce[idx * 4..idx * 4 + 4].try_into().unwrap());
-    }
-    let mut work = state;
-    double_rounds(&mut work);
-    for (idx, word) in work.iter_mut().enumerate() {
-        *word = word.wrapping_add(state[idx]);
-    }
-    let mut out = [0u8; 64];
-    for (idx, word) in work.iter().enumerate() {
-        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    out
-}
-
-fn hchacha20(key: &[u8; KEY_LEN], nonce: &[u8; 16]) -> [u8; KEY_LEN] {
-    let mut state = [0u32; 16];
-    state[0] = 0x6170_7865;
-    state[1] = 0x3320_646e;
-    state[2] = 0x7962_2d32;
-    state[3] = 0x6b20_6574;
-    for idx in 0..8 {
-        state[4 + idx] = u32::from_le_bytes(key[idx * 4..idx * 4 + 4].try_into().unwrap());
-    }
-    for idx in 0..4 {
-        state[12 + idx] = u32::from_le_bytes(nonce[idx * 4..idx * 4 + 4].try_into().unwrap());
-    }
-    let mut work = state;
-    double_rounds(&mut work);
-    let words = [
-        work[0], work[1], work[2], work[3], work[12], work[13], work[14], work[15],
-    ];
-    let mut out = [0u8; KEY_LEN];
-    for (idx, word) in words.iter().enumerate() {
-        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    out
-}
-
-/// Length-preserving XChaCha20 stream cipher (XOR keystream).
-/// `encrypt == decrypt`. Initial counter = 1 (kernel primitive compatible).
-pub fn xchacha20_xor(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
-    let subkey = hchacha20(key, nonce[..16].try_into().unwrap());
-    let mut chacha_nonce = [0u8; 12];
-    chacha_nonce[4..].copy_from_slice(&nonce[16..]);
-    let mut counter = 1u32;
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let keystream = chacha20_block(&subkey, &chacha_nonce, counter);
-        let chunk = (data.len() - offset).min(CHACHA20_BLOCK);
-        for idx in 0..chunk {
-            data[offset + idx] ^= keystream[idx];
+impl DiskCipher {
+    pub fn new(volume_key: &[u8; KEY_LEN]) -> Self {
+        let key = |context| blake3::derive_key(context, volume_key);
+        Self {
+            stream: [key("Exo-OS disk v1 stream 1"), key("Exo-OS disk v1 stream 2")],
+            hash: [key("Exo-OS disk v1 hash 1"), key("Exo-OS disk v1 hash 2")],
         }
-        counter = counter.wrapping_add(1);
-        offset += chunk;
+    }
+
+    /// The right part is changed by a keystream that the left one gives.
+    fn mix_right(&self, step: usize, left: &[u8], right: &mut [u8]) {
+        let mut key = self.stream[step];
+        key.iter_mut().zip(left).for_each(|(key, left)| *key ^= left);
+        chacha20_xor(&key, right);
+    }
+
+    /// The left part is changed by a hash of the right one and of the place.
+    fn mix_left(&self, step: usize, place: u64, left: &mut [u8], right: &[u8]) {
+        let mut hasher = blake3::Hasher::new_keyed(&self.hash[step]);
+        hasher.update(&place.to_le_bytes()).update(right);
+        left.iter_mut().zip(hasher.finalize().as_bytes()).for_each(|(left, hash)| *left ^= hash);
+    }
+
+    /// `place`: the number of the block on the disk. `block` has at least [`MIN_BLOCK`] bytes.
+    pub fn encrypt(&self, place: u64, block: &mut [u8]) {
+        assert!(block.len() >= MIN_BLOCK);
+        let (left, right) = block.split_at_mut(KEY_LEN);
+        self.mix_right(0, left, right);
+        self.mix_left(0, place, left, right);
+        self.mix_right(1, left, right);
+        self.mix_left(1, place, left, right);
+    }
+
+    pub fn decrypt(&self, place: u64, block: &mut [u8]) {
+        assert!(block.len() >= MIN_BLOCK);
+        let (left, right) = block.split_at_mut(KEY_LEN);
+        self.mix_left(1, place, left, right);
+        self.mix_right(1, left, right);
+        self.mix_left(0, place, left, right);
+        self.mix_right(0, left, right);
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AEAD: XChaCha20 + keyed BLAKE3 MAC (identical to kernel compute_tag)
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn compute_tag(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], ct: &[u8]) -> [u8; TAG_LEN] {
-    let mut ikm = [0u8; KEY_LEN + NONCE_LEN];
-    ikm[..KEY_LEN].copy_from_slice(key);
-    ikm[KEY_LEN..].copy_from_slice(nonce);
-    let mac_key = blake3::derive_key(MAC_CONTEXT, &ikm);
-
-    let mut hasher = blake3::Hasher::new_keyed(&mac_key);
-    hasher.update(&(aad.len() as u64).to_le_bytes());
-    hasher.update(aad);
-    hasher.update(&(ct.len() as u64).to_le_bytes());
-    hasher.update(ct);
-    let full = hasher.finalize();
-    let mut tag = [0u8; TAG_LEN];
-    tag.copy_from_slice(&full.as_bytes()[..TAG_LEN]);
-    tag
-}
-
-/// Seals `plaintext` (encrypted in place via XOR) and returns the tag.
-pub fn aead_seal(
-    key: &[u8; KEY_LEN],
-    nonce: &[u8; NONCE_LEN],
-    aad: &[u8],
-    buf: &mut [u8],
-) -> [u8; TAG_LEN] {
-    xchacha20_xor(key, nonce, buf);
-    compute_tag(key, nonce, aad, buf)
-}
-
-/// Verifies the tag (constant time via BLAKE3) then decrypts in place.
-/// Returns `false` if authentication fails (buffer left untouched).
-#[must_use]
-pub fn aead_open(
-    key: &[u8; KEY_LEN],
-    nonce: &[u8; NONCE_LEN],
-    aad: &[u8],
-    buf: &mut [u8],
-    tag: &[u8; TAG_LEN],
-) -> bool {
-    let expected = compute_tag(key, nonce, aad, buf);
-    // Constant-time comparison.
-    let mut diff = 0u8;
-    for i in 0..TAG_LEN {
-        diff |= expected[i] ^ tag[i];
+impl Drop for DiskCipher {
+    fn drop(&mut self) {
+        self.stream.iter_mut().chain(&mut self.hash).for_each(wipe);
     }
-    if diff != 0 {
-        return false;
+}
+
+/// Erases a key, for real.
+pub fn wipe(key: &mut [u8; KEY_LEN]) {
+    for byte in key {
+        // SAFETY: a valid reference.
+        unsafe { core::ptr::write_volatile(byte, 0) };
     }
-    xchacha20_xor(key, nonce, buf);
-    true
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// KEK (Argon2id) — parameters identical to derive_from_passphrase_default
-// ─────────────────────────────────────────────────────────────────────────────
+/// Magic (4), version (1), 0 (1), salt (32), nonce (24), key (32), tag (16).
+pub const WRAPPED_VK_LEN: usize = 4 + 1 + 1 + 32 + NONCE_LEN + KEY_LEN + TAG_LEN;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FsCryptError {
-    EmptyPassphrase,
-    KdfFailure,
-    BadFormat,
-    AuthFailed,
+/// Where the superblock of ExoFS has what the others need to know: its magic number, the bit that says that the disk is
+/// encrypted, and the closed key. The kernel checks that its own structure agrees.
+pub mod superblock {
+    pub const SIZE: usize = 512;
+    pub const MAGIC: [u8; 4] = 0x4558_4F46u32.to_le_bytes();
+    pub const FLAGS_AT: usize = 8;
+    pub const ENCRYPTED: u64 = 1 << 2;
+    pub const KEY_AT: usize = 208;
 }
 
-/// Derives the 32-byte KEK: Argon2id(m=65536, t=3, p=4) over (passphrase, salt).
-pub fn derive_kek(passphrase: &[u8], salt: &[u8; 32]) -> Result<[u8; 32], FsCryptError> {
-    if passphrase.is_empty() {
-        return Err(FsCryptError::EmptyPassphrase);
+impl DiskCipher {
+    /// Whether this block stays readable: a superblock, at one of its three places. They hold the closed key.
+    ///
+    /// Anything else that would be put there is encrypted: only the content tells, for a reader as for a writer.
+    pub fn is_clear(offset: u64, disk_size: u64, block: &[u8]) -> bool {
+        const SECOND: u64 = 12 * 1024;
+        const LAST_FROM_END: u64 = 4 * 1024;
+        block.starts_with(&superblock::MAGIC) && [0, SECOND, disk_size.saturating_sub(LAST_FROM_END)].contains(&offset)
     }
-    let params = argon2::Params::new(65_536, 3, 4, Some(32)).map_err(|_| FsCryptError::KdfFailure)?;
-    let a2 = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut out = [0u8; 32];
-    let mut memory: Vec<argon2::Block> = Vec::new();
-    memory
-        .try_reserve(a2.params().block_count())
-        .map_err(|_| FsCryptError::KdfFailure)?;
-    memory.resize(a2.params().block_count(), argon2::Block::default());
-    a2.hash_password_into_with_memory(passphrase, salt, &mut out, memory.as_mut_slice())
-        .map_err(|_| FsCryptError::KdfFailure)?;
-    Ok(out)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Volume key wrap / unwrap (superblock format, 110 bytes)
-// ─────────────────────────────────────────────────────────────────────────────
-
-const VK_WRAP_MAGIC: [u8; 4] = *b"EXVK";
-const VK_WRAP_VERSION: u8 = 1;
-const VK_SOURCE_PASSPHRASE: u8 = 0;
-const VK_WRAP_AAD: &[u8] = b"exofs-volume-key-wrap-v1";
-
-/// Wrapped volume key size: magic(4)+ver(1)+source(1)+salt(32)+
-/// nonce(24)+ct(32)+tag(16) = 110.
-pub const WRAPPED_VK_LEN: usize = 4 + 1 + 1 + 32 + 24 + 32 + 16;
-
-/// Wraps `vk` with a passphrase KEK. `salt`/`nonce` provided by caller
-/// (kernel entropy or OsRng depending on context) → pure and testable function.
-pub fn wrap_volume_key(
-    vk: &[u8; 32],
-    passphrase: &[u8],
-    salt: &[u8; 32],
-    nonce: &[u8; 24],
-) -> Result<[u8; WRAPPED_VK_LEN], FsCryptError> {
-    let kek = derive_kek(passphrase, salt)?;
-    let mut ct = *vk;
-    let tag = aead_seal(&kek, nonce, VK_WRAP_AAD, &mut ct);
-
-    let mut out = [0u8; WRAPPED_VK_LEN];
-    out[0..4].copy_from_slice(&VK_WRAP_MAGIC);
-    out[4] = VK_WRAP_VERSION;
-    out[5] = VK_SOURCE_PASSPHRASE;
-    out[6..38].copy_from_slice(salt);
-    out[38..62].copy_from_slice(nonce);
-    out[62..94].copy_from_slice(&ct);
-    out[94..110].copy_from_slice(&tag);
-    Ok(out)
+/// The closed key of the disk that starts with these bytes. `None`: it is not encrypted, or not ours.
+pub fn closed_key(first_block: &[u8]) -> Option<&[u8; WRAPPED_VK_LEN]> {
+    use superblock::*;
+    let flags = first_block.get(FLAGS_AT..FLAGS_AT + 8)?.try_into().map(u64::from_le_bytes).ok()?;
+    let is_encrypted = first_block.starts_with(&MAGIC) && flags & ENCRYPTED != 0;
+    first_block.get(KEY_AT..KEY_AT + WRAPPED_VK_LEN).filter(|_| is_encrypted)?.try_into().ok()
 }
 
-/// Unwraps a volume key. Fails (`AuthFailed`) on wrong passphrase or tampered
-/// data.
-pub fn unwrap_volume_key(wrapped: &[u8], passphrase: &[u8]) -> Result<[u8; 32], FsCryptError> {
-    if wrapped.len() < WRAPPED_VK_LEN
-        || wrapped[0..4] != VK_WRAP_MAGIC
-        || wrapped[4] != VK_WRAP_VERSION
-    {
-        return Err(FsCryptError::BadFormat);
-    }
-    let mut salt = [0u8; 32];
-    salt.copy_from_slice(&wrapped[6..38]);
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&wrapped[38..62]);
-    let mut ct = [0u8; 32];
-    ct.copy_from_slice(&wrapped[62..94]);
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&wrapped[94..110]);
-
-    let kek = derive_kek(passphrase, &salt)?;
-    if !aead_open(&kek, &nonce, VK_WRAP_AAD, &mut ct, &tag) {
-        return Err(FsCryptError::AuthFailed);
-    }
-    Ok(ct)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Blob encryption (identical to at_rest.rs)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Blob encryption key: `blake3::derive_key("exofs-atrest-key-v1",
-/// volume_key || blob_id)`.
-pub fn blob_key(volume_key: &[u8; 32], blob_id: &[u8; 32]) -> [u8; 32] {
-    let mut material = [0u8; 64];
-    material[..32].copy_from_slice(volume_key);
-    material[32..].copy_from_slice(blob_id);
-    blake3::derive_key("exofs-atrest-key-v1", &material)
-}
-
-/// Deterministic nonce per (blob, disk offset).
-pub fn block_nonce(blob_id: &[u8; 32], disk_offset: u64) -> [u8; 24] {
-    let mut material = [0u8; 40];
-    material[..32].copy_from_slice(blob_id);
-    material[32..40].copy_from_slice(&disk_offset.to_le_bytes());
-    let h = blake3::hash(&material);
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&h.as_bytes()[..24]);
-    nonce
-}
-
-/// Encrypts/decrypts a blob block in place (involution).
-pub fn xor_block(key: &[u8; 32], blob_id: &[u8; 32], disk_offset: u64, buf: &mut [u8]) {
-    let nonce = block_nonce(blob_id, disk_offset);
-    xchacha20_xor(key, &nonce, buf);
-}
+#[cfg(feature = "password")]
+mod password;
+#[cfg(feature = "password")]
+pub use password::{unwrap_volume_key, wrap_volume_key, FsCryptError};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
-    /// RFC 8439 §2.3.2 test vector: proves ChaCha20 is compliant (and thus
-    /// equivalent to the kernel primitive, which is also RFC-compliant).
+    const KEY: [u8; 32] = [7; 32];
+
+    fn different_bits(a: &[u8], b: &[u8]) -> u32 {
+        a.iter().zip(b).map(|(a, b)| (a ^ b).count_ones()).sum()
+    }
+
     #[test]
-    fn chacha20_block_matches_rfc8439() {
-        let mut key = [0u8; 32];
-        for (i, b) in key.iter_mut().enumerate() {
-            *b = i as u8;
+    fn every_size_comes_back() {
+        let cipher = DiskCipher::new(&KEY);
+        for size in [64, 65, 512, 4095, 4096, 65_536] {
+            let clear: Vec<u8> = (0..size).map(|i| (i * 7) as u8).collect();
+            let mut block = clear.clone();
+            cipher.encrypt(5, &mut block);
+            assert!(different_bits(&clear, &block) > size as u32 * 3);
+            cipher.decrypt(5, &mut block);
+            assert_eq!(block, clear);
         }
-        let nonce = [
-            0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let block = chacha20_block(&key, &nonce, 1);
-        // First bytes of RFC 8439 §2.3.2 keystream.
-        assert_eq!(block[0], 0x10);
-        assert_eq!(block[1], 0xf1);
-        assert_eq!(block[2], 0xe7);
-        assert_eq!(block[3], 0xe4);
+    }
+
+    /// Somebody who has the disk changes one bit, moves a block, or puts half of another one. Nothing of what they wanted is
+    /// left: each bit of the block is a coin toss.
+    #[test]
+    fn a_change_makes_noise_of_the_whole_block() {
+        let cipher = DiskCipher::new(&KEY);
+        let clear = vec![0u8; 4096];
+        let mut block = clear.clone();
+        cipher.encrypt(9, &mut block);
+        let is_noise = |changed: &[u8]| {
+            // Each 64 bytes on their own: about 256 bits of 512.
+            changed.chunks(64).all(|part| (170..=342).contains(&different_bits(part, &clear[..64])))
+        };
+        for at in [0, 31, 32, 33, 2000, 4095] {
+            for bit in [0, 7] {
+                let mut other = block.clone();
+                other[at] ^= 1 << bit;
+                cipher.decrypt(9, &mut other);
+                assert!(is_noise(&other), "byte {at}");
+            }
+        }
+        let mut moved = block.clone();
+        cipher.decrypt(10, &mut moved);
+        assert!(is_noise(&moved));
+        let mut newer = vec![1u8; 4096];
+        cipher.encrypt(9, &mut newer);
+        newer[2048..].copy_from_slice(&block[2048..]);
+        cipher.decrypt(9, &mut newer);
+        assert!(is_noise(&newer));
+    }
+
+    /// What ruined the format before this one: two contents at the same place had the same keystream, and their difference
+    /// was the difference of the contents.
+    #[test]
+    fn two_writes_at_the_same_place_tell_nothing_about_each_other() {
+        let cipher = DiskCipher::new(&KEY);
+        let (mut a, mut b) = (vec![0u8; 4096], vec![0u8; 4096]);
+        b[4095] = 1;
+        cipher.encrypt(3, &mut a);
+        cipher.encrypt(3, &mut b);
+        for (a, b) in a.chunks(64).zip(b.chunks(64)) {
+            assert!((170..=342).contains(&different_bits(a, b)));
+        }
+        // Nor do two blocks that are the same.
+        let mut c = vec![0u8; 4096];
+        cipher.encrypt(4, &mut c);
+        assert!(a.chunks(32).all(|part| !c.chunks(32).any(|other| part == other)));
+        assert!(a.chunks(32).enumerate().all(|(i, part)| !a.chunks(32).skip(i + 1).any(|other| part == other)));
     }
 
     #[test]
-    fn xchacha20_xor_is_involution() {
-        let key = [0x42u8; 32];
-        let nonce = [0x24u8; 24];
-        let plain = b"exo-fscrypt at-rest payload, immutable content-addressed blob".to_vec();
-        let mut buf = plain.clone();
-        xchacha20_xor(&key, &nonce, &mut buf);
-        assert_ne!(buf, plain);
-        xchacha20_xor(&key, &nonce, &mut buf);
-        assert_eq!(buf, plain);
+    fn another_key_opens_nothing() {
+        let mut block = vec![0u8; 512];
+        DiskCipher::new(&KEY).encrypt(0, &mut block);
+        let mut key = KEY;
+        key[31] ^= 0x80;
+        DiskCipher::new(&key).decrypt(0, &mut block);
+        assert!(block.iter().any(|&byte| byte != 0));
+        assert!((1700..=2400).contains(&different_bits(&block, &[0; 512])));
+    }
+
+    /// The disks that exist must stay readable: this answer never changes.
+    #[test]
+    fn the_format_does_not_change() {
+        let mut block = [0u8; 64];
+        DiskCipher::new(&[0; 32]).encrypt(1, &mut block);
+        let first = u64::from_le_bytes(core::array::from_fn(|i| block[i]));
+        let last = u64::from_le_bytes(core::array::from_fn(|i| block[56 + i]));
+        assert_eq!((first, last), FORMAT);
+    }
+    const FORMAT: (u64, u64) = (6_522_298_332_751_166_640, 8_549_661_097_634_858_884);
+
+    #[test]
+    fn only_superblocks_stay_readable() {
+        const SIZE: u64 = 1 << 20;
+        let superblock = superblock::MAGIC;
+        for offset in [0, 12 * 1024, SIZE - 4096] {
+            assert!(DiskCipher::is_clear(offset, SIZE, &superblock));
+            assert!(!DiskCipher::is_clear(offset, SIZE, b"secret"));
+        }
+        // A file that starts like a superblock is a file.
+        for offset in [512, 4096, 8192, 16 * 1024, SIZE - 8192, SIZE] {
+            assert!(!DiskCipher::is_clear(offset, SIZE, &superblock));
+        }
     }
 
     #[test]
-    fn aead_roundtrip_and_tamper() {
-        let key = [0x11u8; 32];
-        let nonce = [0x22u8; 24];
-        let aad = b"context";
-        let mut buf = [0xABu8; 48];
-        let orig = buf;
-        let tag = aead_seal(&key, &nonce, aad, &mut buf);
-        assert_ne!(buf, orig);
-        // Tamper → auth fails.
-        let mut bad = buf;
-        bad[0] ^= 1;
-        assert!(!aead_open(&key, &nonce, aad, &mut bad, &tag));
-        // Valid → restores.
-        assert!(aead_open(&key, &nonce, aad, &mut buf, &tag));
-        assert_eq!(buf, orig);
+    fn the_closed_key_is_found_in_a_superblock_only() {
+        let mut block = [0u8; superblock::SIZE];
+        block[superblock::KEY_AT] = 9;
+        assert!(closed_key(&block).is_none());
+        block[..4].copy_from_slice(&superblock::MAGIC);
+        assert!(closed_key(&block).is_none());
+        block[superblock::FLAGS_AT] = superblock::ENCRYPTED as u8;
+        assert_eq!(closed_key(&block).map(|key| key[0]), Some(9));
+        assert!(closed_key(&block[..200]).is_none() && closed_key(&[]).is_none());
+        block[0] ^= 1;
+        assert!(closed_key(&block).is_none());
     }
 
-    #[test]
-    fn volume_key_wrap_unwrap_roundtrip() {
-        let vk = [0x5Au8; 32];
-        let salt = [0x01u8; 32];
-        let nonce = [0x02u8; 24];
-        let wrapped = wrap_volume_key(&vk, b"correct horse", &salt, &nonce).unwrap();
-        assert_eq!(wrapped.len(), WRAPPED_VK_LEN);
-        assert_eq!(unwrap_volume_key(&wrapped, b"correct horse").unwrap(), vk);
-        assert_eq!(
-            unwrap_volume_key(&wrapped, b"wrong"),
-            Err(FsCryptError::AuthFailed)
-        );
-    }
-
-    #[test]
-    fn blob_cipher_roundtrip_and_distinct() {
-        let vk = [0x7Au8; 32];
-        let bid_a = [0xAAu8; 32];
-        let bid_b = [0xBBu8; 32];
-        let ka = blob_key(&vk, &bid_a);
-        let kb = blob_key(&vk, &bid_b);
-        assert_ne!(ka, kb, "clés de blobs distinctes");
-        let plain = [0x33u8; 100];
-        let mut a = plain;
-        xor_block(&ka, &bid_a, 0, &mut a);
-        assert_ne!(a, plain);
-        xor_block(&ka, &bid_a, 0, &mut a);
-        assert_eq!(a, plain, "roundtrip");
-        // Distinct offsets → distinct keystream.
-        let mut o0 = plain;
-        let mut o1 = plain;
-        xor_block(&ka, &bid_a, 0, &mut o0);
-        xor_block(&ka, &bid_a, 512, &mut o1);
-        assert_ne!(o0, o1);
-    }
 }

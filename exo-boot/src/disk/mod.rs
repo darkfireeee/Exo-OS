@@ -4,3 +4,5 @@
 //!   (same code as the kernel) + `EFI_BLOCK_IO_PROTOCOL` adapter.
 
 pub mod gpt;
+/// The password of an encrypted root disk.
+pub mod password;

@@ -165,9 +165,13 @@ pub struct BootInfo {
     pub system_key:           [u8; 32],
     /// Security version of the kernel. An older list is refused.
     pub security_version:     u64,
+    // ── Encrypted root disk ─────────────────────────────────────────────────
+    /// 1: `disk_key` opens the root disk. The kernel erases both.
+    pub has_disk_key:         u64,
+    pub disk_key:             [u8; 32],
     // ── Reserved ─────────────────────────────────────────────────────────
     /// Reserved fields — MUST be zero (RULE BOOT-03).
-    pub _reserved:            [u64; 11],
+    pub _reserved:            [u64; 6],
 }
 
 /// BootInfo.boot_flags flags

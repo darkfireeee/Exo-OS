@@ -136,6 +136,12 @@ fn efi_main(
     }
     boot_println!("Secure Boot UEFI: {}", if uefi_sb_enforcing { "actif" } else { "inactif" });
 
+    // Step 5b: the password of an encrypted disk, now that the kernel is known to be the right one.
+    // SAFETY: a second view of the table, for the keyboard only: the boot services are not left before the end of this step.
+    let mut keyboard = unsafe { system_table.unsafe_clone() };
+    let disk_key = discovered_layout
+        .and_then(|layout| disk::password::open_root(boot_services, keyboard.stdin(), image_handle, &layout));
+
     // Step 6: Entropy (RULE BOOT-05: 64 bytes)
     let entropy = uefi::protocols::rng::collect_entropy(boot_services, 64)
         .expect("EFI_RNG_PROTOCOL indisponible");
@@ -222,6 +228,10 @@ fn efi_main(
             boot_info_ref.exofs_data_lba = data_lba;
             boot_info_ref.exofs_data_sectors = layout.data_sectors;
         }
+    }
+    if let Some(key) = disk_key {
+        boot_info_ref.has_disk_key = 1;
+        boot_info_ref.disk_key = key;
     }
     let (root_phys, root_size) = root_in_memory.unwrap_or((0, 0));
     if root_size != 0 {
