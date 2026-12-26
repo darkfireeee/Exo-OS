@@ -46,6 +46,8 @@ The rights are `READ`, `CHANGE` (the content, the name and the rights) and `MAKE
 3. Otherwise all that was started with it is stopped, and whoever has started it shows the question: the shell, or a window of the desktop.
 4. The answer goes to the program and to those that have started it, and the call begins again.
 
+Of a folder, yes gives the names that are in it, and not the files. The next answer gives all of them.
+
 What was typed before the question, or in the first 0.7 second, is no answer to it: a program may have asked for a word just before.
 
 After three times no, a program is not heard any more: everything else is refused at once. What the administrator starts never asks, since nobody would see it. The native calls of ExoFS do not ask either: they are refused.
@@ -61,7 +63,6 @@ exo rights forget NUMBER takes it back
 ## 4. What It Does Not Do
 
 - The network has its own rules (`NetGrant`, `pledge`): a program that may read a file and go out may send it. `exo_shield` watches for that.
-- To list a folder, a program needs to read all of it: there is no right for the names alone.
 - A program sees whether a file is there, its size and its dates.
 - On a system made for tests, where the session belongs to `root`, nothing is limited.
 - A program may draw a false question. Its answer is worth nothing, but a password typed in it is lost.

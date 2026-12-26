@@ -530,6 +530,7 @@ ExoShield n'entendait que les refus. Or un programme qui prend en otage les fich
 - [x] **SEC-73 · MAJOR · Lu — Une réponse « toujours » coupait toute surveillance de la commande** : un programme accepté pour ses envois pouvait ensuite chiffrer des fichiers. *Corrigé :* une réponse vaut pour une raison, et les copies sont gardées.
 - [x] **SEC-74 · MAJOR · Exécuté — Un enregistrement pendant la remise des fichiers oubliait les copies** ; une coupure à ce moment les perdait. *Corrigé :* chaque copie reste jusqu'au retour de son fichier.
 - [x] **SEC-75 · MINOR · Exécuté — Un fichier qui ne pouvait pas revenir était oublié** (disque plein, dossier disparu). *Corrigé :* il revient à côté si c'est possible, sinon il attend que la personne fasse de la place et recommence.
+- [x] **SEC-76 · MAJOR · Exécuté — Quand l'attaque avait effacé aussi les dossiers, les fichiers ne revenaient pas** : la remise cherchait un lien piégé sur un chemin qui n'existait plus. *Corrigé :* les dossiers sont refaits, réservés à leur propriétaire, et un lien mis à leur place est toujours refusé.
 
 **Code retiré**
 
@@ -538,7 +539,6 @@ ExoShield n'entendait que les refus. Or un programme qui prend en otage les fich
 **Limites connues**
 
 - Un programme qui peut lire un fichier et sortir sur le réseau peut l'envoyer : ExoShield le retient s'il en envoie beaucoup, pas pour un seul.
-- Pour lister un dossier, un programme doit pouvoir le lire en entier : il n'y a pas de droit pour les seuls noms.
 - Les copies s'arrêtent à 4 Mio par fichier, 1 Mio sur une clé USB. Celles d'une clé restent en mémoire.
 - Les serveurs rangent encore des objets sous le numéro d'un processus. Il ne ressert qu'après 32 768 autres, et seuls les services peuvent leur écrire.
 - Une promesse de `pledge` faite après l'ouverture d'un socket ne ferme pas ce socket.
