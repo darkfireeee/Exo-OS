@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 
 use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::UserAddressSpace;
-use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
+use crate::memory::virt::vma::{FilePages, VmaBacking, VmaDescriptor, VmaFlags};
 
 use super::munmap_shootdown::do_munmap_range_in_as;
 use super::{
@@ -195,6 +195,7 @@ pub fn do_mmap_shared_frames(
     prot: u32,
     flags: u32,
     frames: &[crate::memory::core::Frame],
+    file: Arc<dyn FilePages>,
     may_write: bool,
 ) -> Result<usize, MmapError> {
     if len == 0 || frames.is_empty() {
@@ -222,13 +223,15 @@ pub fn do_mmap_shared_frames(
     let page_flags = prot_to_page_flags(prot) | PageFlags::PINNED;
     let vma_flags = shared_vma_flags(prot, flags, may_write);
 
-    let vma = Box::new(VmaDescriptor::new(
+    let mut vma = Box::new(VmaDescriptor::new(
         start,
         end,
         vma_flags,
         page_flags,
         VmaBacking::Shared,
     ));
+    // Its pages stay as long as an area keeps this.
+    vma.file = Some(file);
     let vma_ptr = Box::into_raw(vma);
     insert_vma_replacing_fixed(user_as, start, len_aligned, flags, vma_ptr)?;
 
@@ -321,6 +324,7 @@ pub fn do_share_range_between_as(
             let mut vma = VmaDescriptor::new(place(cursor), place(to), vma_flags, page_flags, VmaBacking::Shared);
             vma.file_offset = source.offset_of(cursor);
             vma.pages.clone_from(&source.pages);
+            vma.file.clone_from(&source.file);
             (to, vma)
         });
         let Some((to, vma)) = area else {

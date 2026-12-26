@@ -65,7 +65,7 @@ fn opened(fd: u64) -> Option<Opened> {
 /// own memory, needs more care.
 fn is_plain(blob: &BlobId) -> bool {
     let is_directory = BLOB_CACHE.starts_with(blob, &PATH_INDEX_MAGIC.to_le_bytes());
-    !is_directory && !fs::SHARED_BLOB_FRAMES.lock().iter().any(|page| page.blob_id == *blob)
+    !is_directory && !fs::SHARED_BLOB_FRAMES.lock().has_any_of(blob)
 }
 
 pub fn read(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {

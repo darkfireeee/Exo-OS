@@ -16,6 +16,7 @@ mod raw;
 mod registers;
 mod scaling;
 mod security_and_phoenix;
+mod shared_files;
 mod short_calls;
 mod side_doors;
 mod standing;

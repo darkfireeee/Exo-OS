@@ -682,12 +682,13 @@ fn map_shared_page(path: &str, page_idx: u64) -> &'static mut Page {
     let end = (start + 4096).min(content.len());
     page.0[..end - start].copy_from_slice(&content[start..end]);
     let page = Box::leak(page);
-    SHARED_BLOB_FRAMES.lock().push(SharedBlobPage {
+    SHARED_BLOB_FRAMES.lock().add(SharedBlobPage {
         blob_id: blob_of(path),
         page_idx,
         frame: Frame::containing(PhysAddr::new(page.0.as_ptr() as u64)),
         first_mapper_pid: PID,
         multi_mapped: false,
+        users: 1,
     });
     page
 }

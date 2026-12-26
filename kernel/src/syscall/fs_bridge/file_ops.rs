@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;
@@ -64,8 +65,8 @@ pub fn resize_regular_blob(blob_id: BlobId, length: u64) -> Result<(), FsBridgeE
                 return Err(FsBridgeError::OpNotPermitted);
             }
             let caller_pid = crate::syscall::fast_path::syscall_current_pid();
-            let shared_by_other = SHARED_BLOB_FRAMES.lock().iter().any(|p| {
-                p.blob_id == blob_id && (p.multi_mapped || (p.first_mapper_pid != 0 && p.first_mapper_pid != caller_pid))
+            let shared_by_other = SHARED_BLOB_FRAMES.lock().of(&blob_id).any(|p| {
+                p.multi_mapped || (p.first_mapper_pid != 0 && p.first_mapper_pid != caller_pid)
             });
             if shared_by_other {
                 return Err(FsBridgeError::OpNotPermitted);
@@ -88,9 +89,117 @@ pub struct SharedBlobPage {
     pub frame: crate::memory::core::Frame,
     pub first_mapper_pid: u32,
     pub multi_mapped: bool,
+    /// How many areas show it. Without any, it goes back to the machine.
+    pub users: u32,
 }
 
-pub static SHARED_BLOB_FRAMES: Mutex<Vec<SharedBlobPage>> = Mutex::new(Vec::new());
+/// Pages of a file that an area of a program shows. The last one lets them go.
+struct PagesInUse {
+    blob: BlobId,
+    first: u64,
+    count: u64,
+}
+
+/// Pages that nobody uses any more: they are written in their file, then given back, by the next one who maps a file or saves.
+static UNUSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Files whose pages somebody is reading, without the table: these pages stay.
+static BEING_SAVED: Mutex<Vec<BlobId>> = Mutex::new(Vec::new());
+
+struct Saving(BlobId);
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let mut all = BEING_SAVED.lock();
+        if let Some(place) = all.iter().position(|blob| *blob == self.0) {
+            all.swap_remove(place);
+        }
+    }
+}
+
+impl Drop for PagesInUse {
+    fn drop(&mut self) {
+        let mut table = SHARED_BLOB_FRAMES.lock();
+        for (_, page) in table.0.range_mut((self.blob, self.first)..(self.blob, self.first + self.count)) {
+            page.users = page.users.saturating_sub(1);
+            if page.users == 0 {
+                UNUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl crate::memory::virt::vma::FilePages for PagesInUse {
+    /// Never asked: an area that is shared has all its pages from the start.
+    fn fill(&self, offset: u64, page: &mut [u8; 4096]) {
+        page.fill(0);
+        if let Ok(bytes) = read_with_memory(&self.blob, offset as usize, page.len()) {
+            page[..bytes.len()].copy_from_slice(&bytes);
+        }
+    }
+}
+
+/// Gives back the pages that no program shows any more. What was written in them is in the file first.
+fn let_go_of_unused_pages() {
+    use core::sync::atomic::Ordering;
+    if UNUSED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    UNUSED.store(0, Ordering::Relaxed);
+    let mut blobs: Vec<BlobId> = Vec::new();
+    for page in SHARED_BLOB_FRAMES.lock().0.values().filter(|page| page.users == 0) {
+        // In the order of the files.
+        if blobs.last() != Some(&page.blob_id) && blobs.try_reserve(1).is_ok() {
+            blobs.push(page.blob_id);
+        }
+    }
+    for blob in blobs {
+        // Without its file, a page has no content that anybody could ask for.
+        let is_gone = matches!(blob_len(&blob), Err(ExofsError::BlobNotFound));
+        if !is_gone && sync_shared_frames_to_blob(&blob).is_err() {
+            // Not written: it stays, until the next time.
+            UNUSED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let mut table = SHARED_BLOB_FRAMES.lock();
+        if BEING_SAVED.lock().contains(&blob) {
+            UNUSED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let unused: Vec<u64> = table.of(&blob).filter(|page| page.users == 0).map(|page| page.page_idx).collect();
+        for page in unused.iter().filter_map(|&index| table.0.remove(&(blob, index))) {
+            // One page, taken alone: the allocator has no reason to refuse it.
+            let _is_back = crate::memory::physical::allocator::buddy::free_pages(page.frame, 0).is_ok();
+        }
+    }
+}
+
+/// Pages of files that programs show in their memory, by file and by place. There may be as many as the machine has: nothing
+/// goes through all of them for one file.
+pub struct SharedFrames(BTreeMap<(BlobId, u64), SharedBlobPage>);
+
+pub static SHARED_BLOB_FRAMES: Mutex<SharedFrames> = Mutex::new(SharedFrames(BTreeMap::new()));
+
+impl SharedFrames {
+    /// Those of one file, the first one first.
+    pub fn of(&self, blob: &BlobId) -> impl Iterator<Item = &SharedBlobPage> {
+        self.0.range((*blob, 0)..=(*blob, u64::MAX)).map(|(_, page)| page)
+    }
+
+    pub fn has_any_of(&self, blob: &BlobId) -> bool {
+        self.of(blob).next().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn add(&mut self, page: SharedBlobPage) {
+        self.0.insert((page.blob_id, page.page_idx), page);
+    }
+
+    #[cfg(test)]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 /// Kernel address of the first byte of a physical page.
 #[cfg(not(test))]
@@ -116,15 +225,13 @@ pub fn get_or_alloc_shared_blob_frame(
         // Before the lock is taken, since it may take long.
         let exists = blob_load::load_into_cache(&blob_id).map_err(|_| MmapError::AllocFailed)?;
         let mut table = SHARED_BLOB_FRAMES.lock();
-        if let Some(entry) = table
-            .iter_mut()
-            .find(|p| p.blob_id == blob_id && p.page_idx == page_idx)
-        {
+        if let Some(entry) = table.0.get_mut(&(blob_id, page_idx)) {
             if mapper_pid != 0 && entry.first_mapper_pid != 0 && entry.first_mapper_pid != mapper_pid {
                 entry.multi_mapped = true;
             } else if entry.first_mapper_pid == 0 {
                 entry.first_mapper_pid = mapper_pid;
             }
+            entry.users += 1;
             return Ok(entry.frame);
         }
         // Under the lock: a `write` made from now on also updates the page. An error stops
@@ -137,10 +244,6 @@ pub fn get_or_alloc_shared_blob_frame(
             Err(_) => return Err(MmapError::AllocFailed),
         }
     };
-
-    if table.try_reserve(1).is_err() {
-        return Err(crate::memory::virt::mmap::MmapError::AllocFailed);
-    }
 
     let frame = crate::memory::physical::allocator::buddy::alloc_pages(
         0,
@@ -155,12 +258,13 @@ pub fn get_or_alloc_shared_blob_frame(
         }
     }
 
-    table.push(SharedBlobPage {
+    table.0.insert((blob_id, page_idx), SharedBlobPage {
         blob_id,
         page_idx,
         frame,
         first_mapper_pid: mapper_pid,
         multi_mapped: false,
+        users: 1,
     });
     Ok(frame)
 }
@@ -168,17 +272,22 @@ pub fn get_or_alloc_shared_blob_frame(
 /// Brings into a file what programs changed through its shared mappings. Bytes past the
 /// end of the file are not part of it.
 pub fn sync_shared_frames_to_blob(blob_id: &BlobId) -> Result<(), FsBridgeError> {
-    let pages: Vec<(u64, crate::memory::core::Frame)> = {
+    let (pages, _saving) = {
         let table = SHARED_BLOB_FRAMES.lock();
-        table
-            .iter()
-            .filter(|p| p.blob_id == *blob_id)
-            .map(|p| (p.page_idx, p.frame))
-            .collect()
+        let mut pages: Vec<(u64, crate::memory::core::Frame)> = Vec::new();
+        for page in table.of(blob_id) {
+            pages.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
+            pages.push((page.page_idx, page.frame));
+        }
+        if pages.is_empty() {
+            return Ok(());
+        }
+        // Said before the table is free: from then on, somebody else may look for pages to give back.
+        let mut all = BEING_SAVED.lock();
+        all.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
+        all.push(*blob_id);
+        (pages, Saving(*blob_id))
     };
-    if pages.is_empty() {
-        return Ok(());
-    }
     let len = blob_len(blob_id).map_err(exofs_to_bridge_error)?;
     for (page_idx, frame) in pages {
         let start = (page_idx as usize).saturating_mul(4096);
@@ -201,7 +310,9 @@ pub fn sync_shared_frames_to_blob(blob_id: &BlobId) -> Result<(), FsBridgeError>
 /// A small part of a file with what programs have changed in it through their memory, that is not in the file yet.
 pub fn read_with_memory(blob_id: &BlobId, offset: usize, count: usize) -> Result<Vec<u8>, FsBridgeError> {
     let mut bytes = blob_load::read_at(blob_id, offset, count).map_err(exofs_to_bridge_error)?;
-    for page in SHARED_BLOB_FRAMES.lock().iter().filter(|page| page.blob_id == *blob_id) {
+    let first = (offset / 4096) as u64;
+    let last = (offset.saturating_add(count) / 4096) as u64;
+    for (_, page) in SHARED_BLOB_FRAMES.lock().0.range((*blob_id, first)..=(*blob_id, last)) {
         let start = (page.page_idx as usize).saturating_mul(4096);
         let (from, to) = (start.max(offset), (start.saturating_add(4096)).min(offset + bytes.len()));
         if from < to {
@@ -216,11 +327,13 @@ pub fn read_with_memory(blob_id: &BlobId, offset: usize, count: usize) -> Result
 /// Same for every file, before a save. Pseudo files are never saved. A file that cannot
 /// be brought up to date does not prevent the others: the error is returned at the end.
 pub fn sync_all_shared_frames() -> Result<(), FsBridgeError> {
+    let_go_of_unused_pages();
     let mut blobs: Vec<BlobId> = Vec::new();
     {
         let table = SHARED_BLOB_FRAMES.lock();
-        for page in table.iter().filter(|p| !p.blob_id.is_volatile()) {
-            if !blobs.contains(&page.blob_id) {
+        for page in table.0.values().filter(|p| !p.blob_id.is_volatile()) {
+            // In the order of the files.
+            if blobs.last() != Some(&page.blob_id) {
                 blobs.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
                 blobs.push(page.blob_id);
             }
@@ -236,7 +349,7 @@ pub fn sync_all_shared_frames() -> Result<(), FsBridgeError> {
 /// content would come back if the file gets longer again.
 pub fn cut_shared_frames(blob_id: &BlobId, len: usize) {
     let table = SHARED_BLOB_FRAMES.lock();
-    for page in table.iter().filter(|p| p.blob_id == *blob_id) {
+    for page in table.of(blob_id) {
         let start = (page.page_idx as usize).saturating_mul(4096);
         let keep = len.saturating_sub(start).min(4096);
         // SAFETY: a pinned 4 KiB physical frame, mapped in the kernel physmap; `keep` is
@@ -251,7 +364,8 @@ pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &
     }
     let end = start.saturating_add(bytes.len());
     let table = SHARED_BLOB_FRAMES.lock();
-    for entry in table.iter().filter(|p| p.blob_id == *blob_id) {
+    let (first, last) = ((start / 4096) as u64, (end / 4096) as u64);
+    for (_, entry) in table.0.range((*blob_id, first)..=(*blob_id, last)) {
         let page_start = (entry.page_idx as usize).saturating_mul(4096);
         let page_end = page_start.saturating_add(4096);
         let overlap_start = start.max(page_start);
@@ -396,17 +510,18 @@ pub fn fs_mmap_file(
         frames
             .try_reserve_exact(n_pages)
             .map_err(|_| MmapError::AllocFailed)?;
-        let base_page = off / 4096;
+        let_go_of_unused_pages();
+        let mut in_use = PagesInUse { blob: entry.blob_id, first: off / 4096, count: 0 };
         for i in 0..n_pages {
-            let frame =
-                get_or_alloc_shared_blob_frame(entry.blob_id, base_page + i as u64, pid)?;
-            frames.push(frame);
+            frames.push(get_or_alloc_shared_blob_frame(entry.blob_id, in_use.first + i as u64, pid)?);
+            in_use.count += 1;
         }
+        let in_use = alloc::sync::Arc::try_new(in_use).map_err(|_| MmapError::AllocFailed)?;
         if let Some(was) = entry.was.filter(|_| may_write) {
             use crate::security::activity::{mapped, shape::Shape};
             mapped(entry.blob_id, Shape::from_number(was), pid);
         }
-        return do_mmap_shared_frames(addr, len, prot, flags, &frames, may_write);
+        return do_mmap_shared_frames(addr, len, prot, flags, &frames, in_use, may_write);
     }
 
     // MAP_PRIVATE file-backed mapping: map anonymous pages temporarily writable, populate from file,
@@ -914,10 +1029,15 @@ pub fn fs_truncate(path: &[u8], length: u64, pid: u32) -> Result<i64, FsBridgeEr
     }
     let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    check_content_change(&normalized_path, &path_entry(&normalized_path)?.0, pid)?;
+    let existing = path_entry(&normalized_path)?.0;
+    check_content_change(&normalized_path, &existing, pid)?;
+    let was = crate::security::activity::opening(&normalized_path, Some(&existing), false, true, pid);
     let blob_id = blob_to_change(&normalized_path, true, pid)?;
-    resize_regular_blob(blob_id, length)?;
-    Ok(0)
+    let done = resize_regular_blob(blob_id, length);
+    if let Some(was) = was {
+        crate::security::activity::closed(&blob_id, was, pid);
+    }
+    done.map(|()| 0)
 }
 
 /// `ftruncate(fd, length)`.

@@ -143,7 +143,7 @@ pub struct VmaDescriptor {
     pub backing: VmaBacking,
 
     // ── Where the pages come from ────────────────────────────────────────────
-    /// The file of a `File` area.
+    /// The file of a `File` area, or of a `Shared` one that has no `pages`.
     pub file: Option<Arc<dyn FilePages>>,
     /// Offset within the file, or within `pages`.
     pub file_offset: u64,
