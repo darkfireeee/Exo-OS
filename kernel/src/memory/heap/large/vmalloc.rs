@@ -168,16 +168,6 @@ fn header_metadata_valid(header: &VmallocHeader, user_addr: u64) -> bool {
     header.page_count <= (1usize << header.buddy_order)
 }
 
-/// Allocates `size` bytes with `alignment` (power of 2, minimum 8).
-/// Allocation is bounded by full pages.
-///
-/// # Errors
-/// - `AllocError::OutOfMemory` — no frames available.
-/// - `AllocError::InvalidParams` — zero size or alignment not a power of 2.
-pub fn kalloc(size: usize, flags: AllocFlags) -> Result<NonNull<u8>, AllocError> {
-    kalloc_aligned(size, 8, flags)
-}
-
 /// Allocates `size` bytes honoring power-of-2 `align` (clamped at least to 8, or `PAGE_SIZE` for DMA).
 pub fn kalloc_aligned(
     size: usize,
@@ -297,52 +287,6 @@ pub unsafe fn kfree(ptr: NonNull<u8>, _hint_size: usize) {
     VMALLOC_STATS
         .pages_inuse
         .fetch_sub(page_count as u64, Ordering::Relaxed);
-}
-
-/// Reallocates `ptr` with a new size.
-///
-/// # Safety
-/// `ptr` must be valid (returned by `kalloc`).
-pub unsafe fn krealloc(
-    ptr: NonNull<u8>,
-    _old_size: usize,
-    new_size: usize,
-    flags: AllocFlags,
-) -> Result<NonNull<u8>, AllocError> {
-    if new_size == 0 {
-        kfree(ptr, _old_size);
-        return Err(AllocError::InvalidParams);
-    }
-
-    let user_addr = ptr.as_ptr() as u64;
-    let (mut header, _) = header_of(user_addr).ok_or(AllocError::InvalidParams)?;
-    // SAFETY: the header of a live allocation, used by its owner.
-    let header = unsafe { header.as_mut() };
-    let old_user_size = header.user_size;
-    let old_pages = header.page_count;
-    let old_align = header.alignment;
-    let new_pages = pages_needed(new_size, old_align);
-    if old_pages == new_pages {
-        // Update user_size in header.
-        header.user_size = new_size;
-        if new_size >= old_user_size {
-            VMALLOC_STATS
-                .bytes_inuse
-                .fetch_add((new_size - old_user_size) as u64, Ordering::Relaxed);
-        } else {
-            VMALLOC_STATS
-                .bytes_inuse
-                .fetch_sub((old_user_size - new_size) as u64, Ordering::Relaxed);
-        }
-        return Ok(ptr);
-    }
-
-    // Allocate + copy + free, preserving original alignment.
-    let new_ptr = kalloc_aligned(new_size, old_align, flags)?;
-    let copy_len = old_user_size.min(new_size);
-    core::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_ptr(), copy_len);
-    kfree(ptr, old_user_size);
-    Ok(new_ptr)
 }
 
 /// Returns user size of allocation pointed to by `ptr`,

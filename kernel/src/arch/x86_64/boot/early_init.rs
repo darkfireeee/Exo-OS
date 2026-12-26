@@ -308,7 +308,11 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::security::integrity_check::secure_boot::record_boot_flags(
             core::ptr::read_volatile((mb2_info + 6304) as *const u64),
         );
-        // SAFETY: same BootInfo, already checked by `init_memory_subsystem_exoboot`.
+        // SAFETY: same BootInfo, already checked by `init_memory_subsystem_exoboot`, and nobody else uses it yet.
+        unsafe { super::memory_map::take_exoboot_random(mb2_info) };
+        // SAFETY: same BootInfo, and still nobody else uses it.
+        unsafe { super::memory_map::take_exoboot_disk_key(mb2_info) };
+        // SAFETY: same BootInfo.
         let (key, version) = unsafe { super::memory_map::exoboot_system_key(mb2_info) };
         crate::security::integrity_check::system_files::record_boot_key(key, version);
         // SAFETY: same BootInfo.
@@ -381,13 +385,7 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
     // The call is idempotent on the boot flow side: kernel_init() also checks this flag.
     probe!(b'g');
     if !crate::security::is_security_ready() {
-        let mut entropy =
-            super::super::cpu::tsc::read_tsc() ^ ((mb2_magic as u64) << 32) ^ mb2_info ^ rsdp;
-        let mut rdrand = [0u8; 8];
-        if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            entropy ^= u64::from_le_bytes(rdrand);
-        }
-        crate::security::security_init(entropy);
+        crate::security::security_init();
     }
     super::super::mark_arch_initialized();
 

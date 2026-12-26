@@ -42,6 +42,7 @@ impl CowTracker {
         FRAME_DESCRIPTORS.find(frame).map(|entry| entry.sharers.load(Ordering::Acquire)).filter(|&count| count != 0)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_shared(&self, frame: Frame) -> bool {
         self.ref_count(frame) >= 2

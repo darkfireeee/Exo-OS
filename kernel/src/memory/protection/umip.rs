@@ -68,15 +68,6 @@ pub unsafe fn enable_umip() {
     UMIP_ACTIVE.store(true, Ordering::Release);
 }
 
-/// Returns true when CR4.UMIP is active on the current CPU.
-///
-/// # Safety
-/// Must run at CPL 0.
-#[inline]
-pub unsafe fn umip_active() -> bool {
-    read_cr4() & CR4_UMIP_BIT != 0
-}
-
 /// Initializes UMIP on the current CPU.
 ///
 /// # Safety

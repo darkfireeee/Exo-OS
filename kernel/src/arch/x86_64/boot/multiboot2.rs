@@ -23,24 +23,12 @@ const TAG_BASIC_MEMINFO: u32 = 4;
 const TAG_MMAP: u32 = 6;
 #[allow(dead_code)]
 const TAG_FRAMEBUFFER: u32 = 8;
-#[allow(dead_code)]
-const TAG_ELF_SECTIONS: u32 = 9;
-#[allow(dead_code)]
-const TAG_APM_TABLE: u32 = 10;
 const TAG_RSDP_V1: u32 = 14; // ACPI 1.0 RSDP
 const TAG_RSDP_V2: u32 = 15; // ACPI 2.0+ RSDP
-#[allow(dead_code)]
-const TAG_EFI_MMAP: u32 = 17;
-#[allow(dead_code)]
-const TAG_EFI64_IMAGE: u32 = 18;
 
 // ── Memory map entry types ────────────────────────────────────────────────────
 
 pub const MMAP_AVAILABLE: u32 = 1;
-pub const MMAP_RESERVED: u32 = 2;
-pub const MMAP_ACPI: u32 = 3;
-pub const MMAP_HIBERNATE: u32 = 4;
-pub const MMAP_DEFECTIVE: u32 = 5;
 
 // ── Structures ────────────────────────────────────────────────────────────────
 
@@ -283,17 +271,6 @@ pub fn parse_multiboot2(mb2_phys: u64) -> Multiboot2Info {
     info
 }
 
-/// Returns a slice of memory map entries from a `Multiboot2Info`
-pub fn mmap_entries(info: &Multiboot2Info) -> &'static [MmapEntry] {
-    if info.mmap_ptr == 0 || info.mmap_count == 0 {
-        return &[];
-    }
-    // SAFETY: addresses validated during parsing
-    unsafe {
-        core::slice::from_raw_parts(info.mmap_ptr as *const MmapEntry, info.mmap_count as usize)
-    }
-}
-
 static MULTIBOOT2_MODULE: spin::Mutex<Option<(u64, u64)>> = spin::Mutex::new(None);
 
 pub fn set_multiboot2_module(start: u64, end: u64) {
@@ -305,4 +282,3 @@ pub fn set_multiboot2_module(start: u64, end: u64) {
 pub fn get_multiboot2_module() -> Option<(u64, u64)> {
     *MULTIBOOT2_MODULE.lock()
 }
-

@@ -14,27 +14,17 @@ pub mod slub;
 // MAIN RE-EXPORTS
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub use numa_hints::{cpu_numa_node, numa_distance, set_numa_topology, NumaNode, SizeClass};
+pub use bitmap::BOOTSTRAP_BITMAP;
 
-pub use bitmap::{BitmapAllocator, BOOTSTRAP_BITMAP};
-
-pub use buddy::{alloc_page, alloc_pages, free_page, free_pages, GlobalBuddyAllocator, BUDDY};
+pub use buddy::{alloc_page, alloc_pages, free_page, free_pages, BUDDY};
 
 pub use numa_aware::{
-    get_current_policy, set_current_policy, NumaAllocContext, NumaAllocator, NumaPolicy,
-    PageAllocator, NUMA_ALLOCATOR, NUMA_STATS,
-};
+    NUMA_ALLOCATOR};
 
 pub use slab::{
-    alloc as slab_alloc, free as slab_free, init_all as slab_init_all, register_slab_page_provider,
-    size_class_for, SizeClassInfo, SlabCache, SlabCacheStats, SlabPageProvider, N_SIZE_CLASSES,
-    SIZE_CLASSES, SLAB_CACHES,
-};
+    init_all as slab_init_all, register_slab_page_provider, SlabPageProvider};
 
-pub use slub::{
-    alloc as slub_alloc, free as slub_free, init_all as slub_init_all, SlubCache, SlubCacheStats,
-    SLUB_CACHES,
-};
+pub use slub::init_all as slub_init_all;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GLOBAL ALLOCATOR INIT

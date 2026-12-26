@@ -46,10 +46,6 @@ pub type CurrentAsGetterFn = fn() -> *mut UserAddressSpace;
 
 static CURRENT_AS_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
-pub fn register_current_as_getter(f: CurrentAsGetterFn) {
-    CURRENT_AS_FN.store(f as *mut (), Ordering::Release);
-}
-
 pub(super) fn get_current_user_as() -> Option<*mut UserAddressSpace> {
     let ptr = CURRENT_AS_FN.load(Ordering::Acquire);
     if !ptr.is_null() {
@@ -81,8 +77,6 @@ pub(super) const PROT_EXEC: u32 = 4;
 const KNOWN_PROT: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 
 pub(super) const MAP_SHARED: u32 = 0x01;
-#[allow(dead_code)]
-pub(super) const MAP_PRIVATE: u32 = 0x02;
 pub(super) const MAP_FIXED: u32 = 0x10;
 pub(super) const MAP_ANON: u32 = 0x20;
 pub(super) const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
@@ -94,9 +88,6 @@ impl crate::memory::virt::page_table::FrameAllocatorForWalk for PtAllocOnly {
         flags: crate::memory::AllocFlags,
     ) -> Result<crate::memory::Frame, crate::memory::AllocError> {
         crate::memory::physical::allocator::buddy::alloc_pages(0, flags)
-    }
-    fn free_frame(&self, f: crate::memory::Frame) {
-        let _ = crate::memory::physical::allocator::buddy::free_pages(f, 0);
     }
 }
 
@@ -191,22 +182,6 @@ pub(super) fn rollback_shm_into_process(
         }
     }
     forget_pages(user_as, virt_base, n_pages);
-    free_removed_vma(user_as, virt_base);
-}
-
-pub(super) fn rollback_anon_pages(
-    user_as: &UserAddressSpace,
-    virt_base: VirtAddr,
-    n_pages: usize,
-) {
-    for i in 0..n_pages {
-        let v = VirtAddr::new(virt_base.as_u64().saturating_add((i * PAGE_SIZE) as u64));
-        if let Some(frame) = unsafe { user_as.unmap_page(v) } {
-            // Another thread of the program may already have used it.
-            forget_pages(user_as, v, 1);
-            let _ = crate::memory::physical::allocator::buddy::free_pages(frame, 0);
-        }
-    }
     free_removed_vma(user_as, virt_base);
 }
 

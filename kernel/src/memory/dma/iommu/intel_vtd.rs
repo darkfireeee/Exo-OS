@@ -39,39 +39,30 @@ pub mod vtd_regs {
     pub const CCMD: usize = 0x028;
     /// Fault status register (32-bit).
     pub const FSTS: usize = 0x034;
-    /// Fault event control register (32-bit).
-    pub const FECTL: usize = 0x038;
-    /// Invalidation queue head register.
-    pub const IQH: usize = 0x080;
-    /// Invalidation queue tail register.
-    pub const IQT: usize = 0x088;
-    /// Invalidation queue address register.
-    pub const IQA: usize = 0x090;
-    /// Invalidation completion status register.
-    pub const ICS: usize = 0x09C;
 }
 
 /// GCMD register bits (Intel VT-d Spec §10.4.4).
 pub mod gcmd_bits {
     pub const TE: u32 = 1 << 31; // Translation Enable
     pub const SRTP: u32 = 1 << 30; // Set Root Table Pointer (one-shot)
-    pub const SFL: u32 = 1 << 29; // Set Fault Log (one-shot)
-    pub const EAFL: u32 = 1 << 28; // Enable Advanced Fault Logging
     pub const WBF: u32 = 1 << 27; // Write Buffer Flush (one-shot)
-    pub const QIE: u32 = 1 << 26; // Queued Invalidation Enable
-    pub const IRE: u32 = 1 << 25; // Interrupt Remapping Enable
-    pub const SIRTP: u32 = 1 << 24; // Set Interrupt Remapping Table Pointer (one-shot)
     /// Preserves persistent GSTS status bits when writing GCMD (masks out one-shot bits).
     pub const GSTS_PRESERVE_MASK: u32 = 0x96FF_FFFF;
 }
 
 /// Hardware VT-d fault reason codes (Intel VT-d Spec Rev 3.4 Appendix A).
 pub mod vtd_fault_reason {
+    #[cfg(test)]
     pub const ROOT_ENTRY_NOT_PRESENT: u8 = 0x01;
+    #[cfg(test)]
     pub const CONTEXT_ENTRY_NOT_PRESENT: u8 = 0x02;
+    #[cfg(test)]
     pub const ADDR_OUT_OF_RANGE: u8 = 0x03;
+    #[cfg(test)]
     pub const SLPT_WRITE_FAULT: u8 = 0x05;
+    #[cfg(test)]
     pub const SLPT_READ_FAULT: u8 = 0x06;
+    #[cfg(test)]
     pub const SLPT_RESERVED_BIT: u8 = 0x0C;
 }
 
@@ -200,13 +191,8 @@ impl DmarRmrrRegion {
         false
     }
 
-    /// Returns `true` if this RMRR overlaps `[start, end_exclusive)`.
-    #[inline]
-    pub const fn overlaps(&self, start: u64, end_exclusive: u64) -> bool {
-        self.base_address < end_exclusive && start < self.end_exclusive
-    }
-
     /// Number of 4 KiB pages covered by `[base_address, end_exclusive)`.
+    #[cfg(test)]
     #[inline]
     pub const fn page_count(&self) -> u64 {
         self.end_exclusive.saturating_sub(self.base_address) / PAGE_SIZE as u64
@@ -522,10 +508,12 @@ impl RootEntry {
     pub const EMPTY: Self = RootEntry { lo: 0, hi: 0 };
     pub const PRESENT: u64 = 1;
 
+    #[cfg(test)]
     #[inline]
     pub const fn is_present(self) -> bool {
         self.lo & Self::PRESENT != 0
     }
+    #[cfg(test)]
     #[inline]
     pub const fn context_table_phys(self) -> PhysAddr {
         PhysAddr::new(self.lo & 0xFFFF_FFFF_FFFF_F000)
@@ -573,6 +561,7 @@ impl ContextEntry {
     /// Translation type: 00 = untranslated (SLPT), 01 = translated (ATS), 10 = passthrough.
     pub const TT_MASK: u64 = 0b11 << 2;
     pub const TT_TRANSLATED: u64 = 0b00 << 2;
+    #[cfg(test)]
     pub const TT_PASSTHROUGH: u64 = 0b10 << 2;
 
     #[inline]
@@ -592,6 +581,7 @@ impl ContextEntry {
             && self.slpt_phys().as_u64() != 0
     }
 
+    #[cfg(test)]
     #[inline]
     pub const fn is_passthrough(self) -> bool {
         self.is_present() && self.translation_type() == Self::TT_PASSTHROUGH
@@ -607,6 +597,7 @@ impl ContextEntry {
         ((self.hi >> 8) & 0xFFFF) as u16
     }
 
+    #[cfg(test)]
     #[inline]
     pub const fn aw(self) -> u8 {
         (self.hi & 0x7) as u8
@@ -1224,22 +1215,6 @@ impl IntelVtd {
         }
     }
 
-    /// Registers a hardware DRHD unit.
-    ///
-    /// # Safety
-    /// Called from the ACPI DMAR parser, before `global_init()`.
-    pub unsafe fn register_drhd(&self, mmio_base: u64, mmio_size: u64) -> Result<(), DmaError> {
-        let idx = self.count.load(Ordering::Relaxed) as usize;
-        if idx >= MAX_DRHD {
-            return Err(DmaError::OutOfMemory);
-        }
-
-        let unit_ptr = &self.units[idx] as *const DmarUnit as *mut DmarUnit;
-        (*unit_ptr).init(mmio_base, mmio_size);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
     /// Registers a hardware DRHD unit together with its ACPI segment/scope metadata.
     ///
     /// # Safety
@@ -1295,14 +1270,6 @@ impl IntelVtd {
     /// Number of ACPI RMRR regions parsed from DMAR.
     pub fn rmrr_count(&self) -> usize {
         self.rmrr_count.load(Ordering::Acquire) as usize
-    }
-
-    /// Returns the `idx`-th registered ACPI RMRR region, if present.
-    pub fn rmrr_region(&self, idx: usize) -> Option<DmarRmrrRegion> {
-        if idx >= MAX_RMRR {
-            return None;
-        }
-        self.rmrrs.lock()[idx]
     }
 
     /// Copies all registered ACPI RMRR regions whose Device Scope matches `(segment, bus, dev, func)`.
@@ -2601,4 +2568,3 @@ mod vtd_rmrr_and_nic_confinement_tests {
         }
     }
 }
-

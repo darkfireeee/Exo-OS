@@ -44,10 +44,6 @@ pub mod iommu_entry_flags {
     pub const PRESENT_MASK: u64 = READ | WRITE;
     /// Superpage (Bit 7 — `PS`, 2 MiB at L2 / 1 GiB at L3).
     pub const HUGE: u64 = 1 << 7;
-    /// Accessed (Bit 8 — hardware).
-    pub const ACCESSED: u64 = 1 << 8;
-    /// Dirty (Bit 9 — hardware).
-    pub const DIRTY: u64 = 1 << 9;
     /// Snoop Control (Bit 11 — `DMA_PTE_SNP`, leaf only when `ECAP.SC == 1`).
     pub const SNOOP: u64 = 1 << 11;
     /// Physical frame address mask (bits `[51:12]`, 4 KiB-aligned).
@@ -81,11 +77,6 @@ pub struct IommuEntry(u64);
 
 impl IommuEntry {
     pub const EMPTY: Self = IommuEntry(0);
-
-    #[inline]
-    pub const fn from_raw(raw: u64) -> Self {
-        IommuEntry(raw)
-    }
 
     #[inline]
     pub const fn is_present(self) -> bool {
@@ -156,12 +147,7 @@ impl IommuEntry {
         IommuEntry((phys.as_u64() & iommu_entry_flags::PHYS_MASK) | flags)
     }
 
-    /// Constructs a 4 KiB SLPT leaf entry with `SNOOP = 0` (safe when `ECAP.SC == 0`).
-    #[inline]
-    pub const fn leaf_entry(phys: PhysAddr, read: bool, write: bool) -> Self {
-        Self::leaf_entry_with_snoop(phys, read, write, false)
-    }
-
+    #[cfg(test)]
     #[inline]
     pub const fn raw(self) -> u64 {
         self.0
@@ -179,17 +165,11 @@ pub struct IommuPageTable {
 }
 
 impl IommuPageTable {
+    #[cfg(test)]
     pub const fn new_zeroed() -> Self {
         Self {
             entries: [IommuEntry::EMPTY; 512],
         }
-    }
-
-    /// Returns the physical address of this table via the physmap.
-    pub fn phys_addr(&self) -> PhysAddr {
-        use crate::memory::core::address::virt_to_phys_physmap;
-        let virt = crate::memory::core::types::VirtAddr::new(self as *const _ as u64);
-        virt_to_phys_physmap(virt)
     }
 
     /// IOMMU index of IOVA at level `level` (0=L1, 1=L2, 2=L3, 3=L4).
@@ -589,51 +569,6 @@ pub unsafe fn iommu_free_tree_levels<A: IommuFrameAlloc>(
     }
 }
 
-/// Configures a 4-level IOVA → PhysAddr mapping (compatibility wrapper, `snoop = false`).
-///
-/// # Safety
-/// `root` must point to a valid 4-level IOMMU page table mapped in the physmap.
-pub unsafe fn iommu_map<A: IommuFrameAlloc>(
-    root: PhysAddr,
-    iova: IovaAddr,
-    phys: PhysAddr,
-    read: bool,
-    write: bool,
-    alloc: &mut A,
-) -> Result<(), DmaError> {
-    // SAFETY: delegates to 4-level physmap mapper.
-    unsafe {
-        iommu_map_levels(
-            root,
-            SLPT_LEVELS_48BIT,
-            iova,
-            phys,
-            read,
-            write,
-            false,
-            alloc,
-        )
-    }
-}
-
-/// Removes an IOVA mapping from a 4-level table (compatibility wrapper).
-///
-/// # Safety
-/// `root` must point to a valid 4-level IOMMU page table mapped in the physmap.
-pub unsafe fn iommu_unmap(root: PhysAddr, iova: IovaAddr) -> Result<(), DmaError> {
-    // SAFETY: delegates to 4-level physmap unmapper.
-    unsafe { iommu_unmap_levels(root, SLPT_LEVELS_48BIT, iova) }
-}
-
-/// Walks a 4-level table read-only for `iova` (compatibility wrapper).
-///
-/// # Safety
-/// `root` must point to a valid 4-level IOMMU page table mapped in the physmap.
-pub unsafe fn iommu_walk(root: PhysAddr, iova: IovaAddr) -> IommuWalkResult {
-    // SAFETY: delegates to 4-level physmap walker.
-    unsafe { iommu_walk_levels(root, SLPT_LEVELS_48BIT, iova) }
-}
-
 #[cfg(test)]
 mod slpt_spec_tests {
     extern crate std;
@@ -845,4 +780,3 @@ mod slpt_spec_tests {
         }
     }
 }
-

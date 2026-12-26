@@ -118,12 +118,8 @@ fn resolve_mmap_range_and_fixed_noreplace_respect_bounds() {
         .unmap_vma_range_next(VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000))
         .unwrap();
     assert_eq!(
-        unmapped,
-        Some((
-            VirtAddr::new(0x2000_1000),
-            VirtAddr::new(0x2000_3000),
-            VmaBacking::Anonymous
-        ))
+        unmapped.map(|part| (part.start, part.end, part.backing)),
+        Some((VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000), VmaBacking::Anonymous))
     );
     assert!(user_as.verify_vma_range_covered(VirtAddr::new(0x2000_0000), VirtAddr::new(0x2000_1000)));
     assert!(!user_as.verify_vma_range_covered(VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000)));

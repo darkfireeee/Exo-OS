@@ -14,9 +14,6 @@ pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFF;
 /// Signature of the wake-up function provided by the scheduler.
 pub type WakeFn = fn(tid: u64, code: i32);
 
-#[allow(dead_code)]
-fn nop_wake(_tid: u64, _code: i32) {}
-
 /// A thread waiting on a futex address.
 #[repr(C)]
 pub struct FutexWaiter {
@@ -260,11 +257,6 @@ impl FutexBucket {
             inner: Mutex::new(BucketInner::new()),
         }
     }
-
-    #[inline]
-    pub fn count(&self) -> u32 {
-        self.inner.lock().count
-    }
 }
 
 #[repr(C)]
@@ -366,6 +358,7 @@ fn siphash13(k0: u64, k1: u64, data: u64) -> u64 {
     v0 ^ v1 ^ v2 ^ v3
 }
 
+#[cfg(test)]
 pub(super) const KERNEL_SPACE_ID: u64 = 0;
 pub(super) const SHARED_SPACE_ID: u64 = 1;
 const PRIVATE_SPACE_BIT: u64 = 1u64 << 63;

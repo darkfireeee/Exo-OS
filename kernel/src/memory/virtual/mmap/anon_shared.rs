@@ -1,6 +1,7 @@
 //! Anonymous, shared-frame, and cross-address-space `mmap` operations.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
@@ -10,7 +11,7 @@ use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 use super::munmap_shootdown::do_munmap_range_in_as;
 use super::{
     get_current_user_as, prot_to_page_flags, prot_to_vma_flags, record_exec_mapping_denied,
-    rollback_anon_pages, rollback_shm_into_process, shared_vma_flags, validate_prot, MmapError,
+    rollback_shm_into_process, shared_vma_flags, validate_prot, MmapError,
     PtAllocOnly, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC, PROT_WRITE,
 };
 
@@ -90,8 +91,53 @@ pub fn do_mmap(
     do_mmap_in_as(user_as, addr, len, prot, flags)
 }
 
-/// Explicit variant for Ring1 servers authorized to manage a target AS.
-pub fn do_mmap_in_as(
+/// Explicit variant for Ring1 servers authorized to manage a target AS. Shared memory has all its pages at once:
+/// the servers read them through the tables of the target.
+pub fn do_mmap_for_server(
+    user_as: &UserAddressSpace,
+    addr: u64,
+    len: usize,
+    prot: u32,
+    flags: u32,
+) -> Result<usize, MmapError> {
+    let start = do_mmap_in_as(user_as, addr, len, prot, flags)?;
+    if flags & MAP_SHARED != 0 {
+        let end = VirtAddr::new(start as u64 + (len as u64).next_multiple_of(PAGE_SIZE as u64));
+        if let Err(error) = show_shared_pages(user_as, VirtAddr::new(start as u64), end) {
+            let _ = do_munmap_range_in_as(user_as, start as u64, len);
+            return Err(error);
+        }
+    }
+    Ok(start)
+}
+
+/// Puts the pages of the shared areas of `start..end` in the tables.
+fn show_shared_pages(user_as: &UserAddressSpace, start: VirtAddr, end: VirtAddr) -> Result<(), MmapError> {
+    let mut cursor = start;
+    while cursor < end {
+        let (to, offset, page_flags, pages) = user_as
+            .with_vma(cursor, |vma| (vma.end.min(end), vma.offset_of(cursor), vma.page_flags, vma.pages.clone()))
+            .ok_or(MmapError::NotMapped)?;
+        // Those of a file are always there.
+        let Some(pages) = pages else {
+            cursor = to;
+            continue;
+        };
+        for page in 0..(to.as_u64() - cursor.as_u64()) / PAGE_SIZE as u64 {
+            let at = VirtAddr::new(cursor.as_u64() + page * PAGE_SIZE as u64);
+            if user_as.translate(at).is_some() {
+                continue;
+            }
+            let frame = pages.page(offset / PAGE_SIZE as u64 + page).ok_or(MmapError::AllocFailed)?;
+            // SAFETY: inside an area of this program, whose pages these are.
+            unsafe { user_as.map_page(at, frame, page_flags, &PtAllocOnly) }.map_err(|_| MmapError::AllocFailed)?;
+        }
+        cursor = to;
+    }
+    Ok(())
+}
+
+fn do_mmap_in_as(
     user_as: &UserAddressSpace,
     addr: u64,
     len: usize,
@@ -133,29 +179,10 @@ pub fn do_mmap_in_as(
         VmaBacking::Anonymous
     };
 
-    let vma = Box::new(VmaDescriptor::new(start, end, vma_flags, page_flags, backing));
-    let vma_ptr = Box::into_raw(vma);
-    insert_vma_replacing_fixed(user_as, start, len_aligned, flags, vma_ptr)?;
-
-    if is_shared {
-        let pt_alloc = PtAllocOnly;
-        let n_pages = len_aligned / PAGE_SIZE;
-        for i in 0..n_pages {
-            let Ok(frame) = crate::memory::physical::allocator::buddy::alloc_pages(
-                0,
-                crate::memory::AllocFlags::ZEROED,
-            ) else {
-                rollback_anon_pages(user_as, start, i);
-                return Err(MmapError::AllocFailed);
-            };
-            let virt = VirtAddr::new(start.as_u64() + (i * PAGE_SIZE) as u64);
-            if unsafe { user_as.map_page(virt, frame, page_flags, &pt_alloc) }.is_err() {
-                let _ = crate::memory::physical::allocator::buddy::free_pages(frame, 0);
-                rollback_anon_pages(user_as, start, i);
-                return Err(MmapError::AllocFailed);
-            }
-        }
-    }
+    let mut vma = Box::new(VmaDescriptor::new(start, end, vma_flags, page_flags, backing));
+    // Taken at the first use, by any of those who share them.
+    vma.pages = is_shared.then(Arc::default);
+    insert_vma_replacing_fixed(user_as, start, len_aligned, flags, Box::into_raw(vma))?;
 
     Ok(start.as_u64() as usize)
 }
@@ -276,7 +303,6 @@ pub fn do_share_range_between_as(
     if dst_start.as_u64() < PAGE_SIZE as u64 || dst_end_raw > user_end {
         return Err(MmapError::InvalidAddress);
     }
-    let dst_end = VirtAddr::new(dst_end_raw);
 
     let page_flags = prot_to_page_flags(prot) | PageFlags::PINNED;
     let vma_flags = if writable || !changeable {
@@ -285,53 +311,71 @@ pub fn do_share_range_between_as(
         // Read-only for now: the memory server may change it, not the process.
         prot_to_vma_flags(prot, MAP_SHARED) | VmaFlags::SHARED
     };
-    let vma = Box::new(VmaDescriptor::new(
-        dst_start,
-        dst_end,
-        vma_flags,
-        page_flags,
-        VmaBacking::Shared,
-    ));
-    let vma_ptr = Box::into_raw(vma);
-    if !unsafe { dst_as.insert_vma(vma_ptr) } {
-        let _ = unsafe { Box::from_raw(vma_ptr) };
-        return Err(MmapError::InvalidAddress);
+    show_shared_pages(src_as, src_start, src_end)?;
+    // One area for each of the source: every one keeps the pages that it shows.
+    let mut cursor = src_start;
+    while cursor < src_end {
+        let place = |at: VirtAddr| VirtAddr::new(dst_start.as_u64() + (at.as_u64() - src_start.as_u64()));
+        let area = src_as.with_vma(cursor, |source| {
+            let to = source.end.min(src_end);
+            let mut vma = VmaDescriptor::new(place(cursor), place(to), vma_flags, page_flags, VmaBacking::Shared);
+            vma.file_offset = source.offset_of(cursor);
+            vma.pages.clone_from(&source.pages);
+            (to, vma)
+        });
+        let Some((to, vma)) = area else {
+            let _ = do_munmap_range_in_as(dst_as, dst_start.as_u64(), len_aligned);
+            return Err(MmapError::NotMapped);
+        };
+        let vma = Box::into_raw(Box::new(vma));
+        // SAFETY: a new area, that the tree takes.
+        if !unsafe { dst_as.insert_vma(vma) } {
+            // SAFETY: the tree did not take it.
+            drop(unsafe { Box::from_raw(vma) });
+            if cursor > src_start {
+                let _ = do_munmap_range_in_as(dst_as, dst_start.as_u64(), (cursor.as_u64() - src_start.as_u64()) as usize);
+            }
+            return Err(MmapError::InvalidAddress);
+        }
+        cursor = to;
     }
 
-    let pt_alloc = PtAllocOnly;
+    if let Err(error) = show_the_same_pages(src_as, src_start, dst_as, dst_start, len_aligned / PAGE_SIZE, page_flags) {
+        let _ = do_munmap_range_in_as(dst_as, dst_start.as_u64(), len_aligned);
+        return Err(error);
+    }
+    Ok(dst_start.as_u64() as usize)
+}
 
-    let same_as = core::ptr::eq(src_as, dst_as);
-    let (_g1, _g2) = if same_as {
+/// Copies the entries of shared pages from the tables of `src_as` to those of `dst_as`.
+fn show_the_same_pages(
+    src_as: &UserAddressSpace,
+    src_start: VirtAddr,
+    dst_as: &UserAddressSpace,
+    dst_start: VirtAddr,
+    n_pages: usize,
+    page_flags: PageFlags,
+) -> Result<(), MmapError> {
+    use crate::memory::virt::page_table::{PageTableEntry, PageTableWalker};
+    // Always in the same order.
+    let _locks = if core::ptr::eq(src_as, dst_as) {
         (Some(src_as.lock_pt()), None)
     } else if src_as.pid <= dst_as.pid {
         (Some(src_as.lock_pt()), Some(dst_as.lock_pt()))
     } else {
-        let d = dst_as.lock_pt();
-        let s = src_as.lock_pt();
-        (Some(s), Some(d))
+        let destination = dst_as.lock_pt();
+        (Some(src_as.lock_pt()), Some(destination))
     };
-
-    let src_walker = crate::memory::virt::page_table::PageTableWalker::new(src_as.pml4_phys());
-    let n_pages = len_aligned / PAGE_SIZE;
-    for i in 0..n_pages {
-        let src_va = VirtAddr::new(src_addr + (i * PAGE_SIZE) as u64);
-        let dst_va = VirtAddr::new(dst_start.as_u64() + (i * PAGE_SIZE) as u64);
-        let src_pte = crate::memory::virt::page_table::PageTableEntry::from_raw(
-            src_walker.read_pte_raw(src_va),
-        );
-        if !src_pte.is_present() || !src_pte.is_user() || !src_pte.is_pinned() {
-            rollback_shm_into_process(dst_as, dst_start, i);
+    let walker = PageTableWalker::new(src_as.pml4_phys());
+    for offset in (0..n_pages).map(|page| (page * PAGE_SIZE) as u64) {
+        let entry = PageTableEntry::from_raw(walker.read_pte_raw(VirtAddr::new(src_start.as_u64() + offset)));
+        if !entry.is_present() || !entry.is_user() || !entry.is_pinned() {
             return Err(MmapError::PermissionDenied);
         }
-        let Some(frame) = src_pte.frame() else {
-            rollback_shm_into_process(dst_as, dst_start, i);
-            return Err(MmapError::NotMapped);
-        };
-        if unsafe { dst_as.map_page(dst_va, frame, page_flags, &pt_alloc) }.is_err() {
-            rollback_shm_into_process(dst_as, dst_start, i);
-            return Err(MmapError::AllocFailed);
-        }
+        let frame = entry.frame().ok_or(MmapError::NotMapped)?;
+        // SAFETY: inside the areas that were just made for these pages.
+        unsafe { dst_as.map_page(VirtAddr::new(dst_start.as_u64() + offset), frame, page_flags, &PtAllocOnly) }
+            .map_err(|_| MmapError::AllocFailed)?;
     }
-
-    Ok(dst_start.as_u64() as usize)
+    Ok(())
 }

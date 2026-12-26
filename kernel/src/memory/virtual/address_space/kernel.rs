@@ -124,42 +124,6 @@ impl KernelAddressSpace {
         result
     }
 
-    /// Allocates a vmalloc range and maps `n_pages` provided frames into it.
-    ///
-    /// Returns the starting virtual address.
-    ///
-    /// # Safety
-    /// Frames must be valid and uncorrupted.
-    pub unsafe fn vmalloc<A: FrameAllocatorForWalk>(
-        &self,
-        frames: &[Frame],
-        flags: PageFlags,
-        alloc: &A,
-    ) -> Result<VirtAddr, AllocError> {
-        let mut inner = self.inner.lock();
-        let start = inner.vmalloc_ptr;
-        let end = VirtAddr::new(start.as_u64() + (frames.len() * PAGE_SIZE) as u64);
-        // Verify that the range is within vmalloc space
-        if end.as_u64() > crate::memory::core::layout::MODULES_BASE.as_u64() {
-            return Err(AllocError::OutOfMemory);
-        }
-        inner.vmalloc_ptr = end;
-        inner.stats.vmalloc_allocs += 1;
-        drop(inner);
-
-        let mut walker = PageTableWalker::new(self.pml4_phys);
-        for (i, &frame) in frames.iter().enumerate() {
-            let v = VirtAddr::new(start.as_u64() + (i * PAGE_SIZE) as u64);
-            walker.map(v, frame, flags, alloc)?;
-        }
-        self.sync_active_kernel_half();
-        for i in 0..frames.len() {
-            let v = VirtAddr::new(start.as_u64() + (i * PAGE_SIZE) as u64);
-            flush_single(v);
-        }
-        Ok(start)
-    }
-
     /// Reserves a vmalloc range without mapping it.
     ///
     /// Used by guarded kernel stacks: guard pages remain

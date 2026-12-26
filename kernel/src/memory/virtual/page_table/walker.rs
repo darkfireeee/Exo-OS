@@ -41,7 +41,6 @@ pub enum WalkResult {
 /// directly on the buddy allocator (dependency inversion).
 pub trait FrameAllocatorForWalk {
     fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, AllocError>;
-    fn free_frame(&self, frame: Frame);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -158,43 +157,6 @@ impl PageTableWalker {
         let entry = &mut pt[idx];
         let new_entry = PageTableEntry::from_page_flags(frame, flags);
         *entry = new_entry;
-        Ok(())
-    }
-
-    /// Maps a 2 MiB huge page at the PD level.
-    ///
-    /// Used for kernel physmap: intermediate tables are created
-    /// normally, but the leaf is a PD entry with the PS bit.
-    pub fn map_huge_2m<A: FrameAllocatorForWalk>(
-        &mut self,
-        virt: VirtAddr,
-        phys: PhysAddr,
-        flags: PageFlags,
-        alloc: &A,
-    ) -> Result<(), AllocError> {
-        const HUGE_2M: u64 = 2 * 1024 * 1024;
-        if (virt.as_u64() & (HUGE_2M - 1)) != 0 || !phys.is_aligned(HUGE_2M) {
-            return Err(AllocError::InvalidParams);
-        }
-
-        let table_flags = flags.clear(PageFlags::HUGE_PAGE);
-        let huge_flags = flags.set(PageFlags::HUGE_PAGE);
-        // SAFETY: pml4_phys is a valid PML4.
-        let pml4 = unsafe { phys_to_table_mut(self.pml4_phys) };
-
-        let l3_phys = self.ensure_table(pml4, virt.p4_index(), alloc, table_flags)?;
-        // SAFETY: l3_phys points to a valid or freshly allocated PDPT.
-        let pdpt = unsafe { phys_to_table_mut(l3_phys) };
-
-        let l2_phys = self.ensure_table(pdpt, virt.p3_index(), alloc, table_flags)?;
-        // SAFETY: l2_phys points to a valid or freshly allocated PD.
-        let pd = unsafe { phys_to_table_mut(l2_phys) };
-
-        let entry = &mut pd[virt.p2_index()];
-        if entry.is_present() && !entry.is_huge() {
-            return Err(AllocError::InvalidParams);
-        }
-        *entry = PageTableEntry::from_page_flags(Frame::containing(phys), huge_flags);
         Ok(())
     }
 

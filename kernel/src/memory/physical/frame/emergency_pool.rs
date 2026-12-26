@@ -66,6 +66,7 @@ impl WaitNode {
     }
 
     /// Checks whether this node is free (not used by a wait queue).
+    #[cfg(test)]
     #[inline(always)]
     pub fn is_free(&self) -> bool {
         self.thread_id.load(Ordering::Acquire) == 0
@@ -73,6 +74,7 @@ impl WaitNode {
 
     /// Marks node as allocated for thread `tid`.
     /// Returns false if node was already allocated (CAS failure).
+    #[cfg(test)]
     #[inline(always)]
     pub fn try_acquire(&self, tid: usize) -> bool {
         debug_assert_ne!(tid, 0, "thread_id 0 est réservé pour 'libre'");
@@ -84,6 +86,7 @@ impl WaitNode {
     /// Frees node (resets thread_id to 0).
     /// SAFETY: Caller must guarantee no wait queue
     ///         references this node anymore.
+    #[cfg(test)]
     #[inline(always)]
     pub unsafe fn release(&self) {
         self.next.store(Self::NULL_PTR, Ordering::Release);
@@ -91,30 +94,6 @@ impl WaitNode {
         self.enqueue_ts.store(0, Ordering::Release);
         // Release thread_id last so that is_free() is consistent
         self.thread_id.store(0, Ordering::Release);
-    }
-
-    /// Signals waiting thread (wakes up, result code = 0 = OK).
-    #[inline(always)]
-    pub fn signal_ok(&self) {
-        self.wakeup_result.store(0, Ordering::Release);
-    }
-
-    /// Signals thread with an error code.
-    #[inline(always)]
-    pub fn signal_err(&self, code: usize) {
-        self.wakeup_result.store(code, Ordering::Release);
-    }
-
-    /// Returns wakeup result code.
-    #[inline(always)]
-    pub fn result(&self) -> usize {
-        self.wakeup_result.load(Ordering::Acquire)
-    }
-
-    /// Returns address of this node as usize (for lock-free linked lists).
-    #[inline(always)]
-    pub fn as_usize_ptr(&self) -> usize {
-        self as *const WaitNode as usize
     }
 }
 
@@ -190,6 +169,7 @@ impl EmergencyPool {
     ///
     /// # Panics
     /// In debug mode, panics if the pool is not initialized.
+    #[cfg(test)]
     pub fn acquire(&self, thread_id: usize) -> Option<&WaitNode> {
         debug_assert!(
             self.initialized.load(Ordering::Acquire),
@@ -239,6 +219,7 @@ impl EmergencyPool {
     /// # Safety
     /// The node MUST have been obtained via `acquire()` from this pool.
     /// No wait queue must reference this node at the time of call.
+    #[cfg(test)]
     pub unsafe fn release(&self, node: &WaitNode) {
         debug_assert!(
             self.initialized.load(Ordering::Acquire),
@@ -255,6 +236,7 @@ impl EmergencyPool {
     }
 
     /// Checks whether a `WaitNode` belongs to this pool.
+    #[cfg(test)]
     #[inline]
     pub fn owns(&self, node: &WaitNode) -> bool {
         let pool_start = self.nodes.get() as usize;
@@ -264,37 +246,29 @@ impl EmergencyPool {
         node_addr >= pool_start && node_addr < pool_end
     }
 
-    /// Returns pool statistics (telemetry).
-    #[inline]
-    pub fn stats(&self) -> EmergencyPoolStats {
-        EmergencyPoolStats {
-            capacity: EMERGENCY_POOL_SIZE,
-            allocated: self.alloc_count.load(Ordering::Relaxed),
-            peak_allocated: self.peak_alloc.load(Ordering::Relaxed),
-            exhausted_count: self.exhausted_count.load(Ordering::Relaxed),
-            initialized: self.initialized.load(Ordering::Relaxed),
-        }
-    }
-
     /// Returns number of currently allocated nodes.
+    #[cfg(test)]
     #[inline(always)]
     pub fn allocated_count(&self) -> usize {
         self.alloc_count.load(Ordering::Relaxed)
     }
 
     /// Returns `true` if pool is initialized.
+    #[cfg(test)]
     #[inline(always)]
     pub fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::Acquire)
     }
 
     /// Returns `true` if pool is exhausted (no free nodes left).
+    #[cfg(test)]
     #[inline(always)]
     pub fn is_full(&self) -> bool {
         self.alloc_count.load(Ordering::Relaxed) >= EMERGENCY_POOL_SIZE
     }
 
     /// Counts available free nodes (O(n) — use only for diagnostics).
+    #[cfg(test)]
     pub fn free_count(&self) -> usize {
         if !self.initialized.load(Ordering::Acquire) {
             return 0;
@@ -310,16 +284,6 @@ impl EmergencyPool {
             .filter(|n| n.is_free())
             .count()
     }
-}
-
-/// EmergencyPool statistics for telemetry/debug.
-#[derive(Copy, Clone, Debug)]
-pub struct EmergencyPoolStats {
-    pub capacity: usize,
-    pub allocated: usize,
-    pub peak_allocated: usize,
-    pub exhausted_count: usize,
-    pub initialized: bool,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -345,6 +309,7 @@ pub unsafe fn init() {
 
 /// Allocates a WaitNode from the global pool.
 /// Returns `None` if pool is exhausted (critical situation, kernel warning).
+#[cfg(test)]
 #[inline]
 pub fn acquire(thread_id: usize) -> Option<&'static WaitNode> {
     EMERGENCY_POOL.acquire(thread_id)
@@ -352,15 +317,10 @@ pub fn acquire(thread_id: usize) -> Option<&'static WaitNode> {
 
 /// Releases a WaitNode to the global pool.
 /// SAFETY: See `EmergencyPool::release()`.
+#[cfg(test)]
 #[inline]
 pub unsafe fn release(node: &'static WaitNode) {
     EMERGENCY_POOL.release(node)
-}
-
-/// Returns global pool statistics.
-#[inline]
-pub fn stats() -> EmergencyPoolStats {
-    EMERGENCY_POOL.stats()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -45,6 +45,7 @@ impl PageTableEntry {
     /// Physical address bitmask.
     const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
+    #[cfg(test)]
     #[inline]
     pub fn new(frame: Frame, flags: u64) -> Self {
         PageTableEntry(frame.start_address().as_u64() | flags)
@@ -75,10 +76,6 @@ impl PageTableEntry {
         self.0 & Self::FLAG_HUGE_PAGE != 0
     }
     #[inline]
-    pub fn is_global(self) -> bool {
-        self.0 & Self::FLAG_GLOBAL != 0
-    }
-    #[inline]
     pub fn is_no_execute(self) -> bool {
         self.0 & Self::FLAG_NO_EXECUTE != 0
     }
@@ -93,14 +90,6 @@ impl PageTableEntry {
     #[inline]
     pub fn is_prot_none(self) -> bool {
         !self.is_present() && (self.0 & Self::FLAG_PROT_NONE != 0)
-    }
-    #[inline]
-    pub fn is_accessed(self) -> bool {
-        self.0 & Self::FLAG_ACCESSED != 0
-    }
-    #[inline]
-    pub fn is_dirty(self) -> bool {
-        self.0 & Self::FLAG_DIRTY != 0
     }
 
     /// Physical address encoded in this entry.
@@ -133,11 +122,6 @@ impl PageTableEntry {
     #[inline]
     pub fn set_flag(&mut self, flag: u64) {
         self.0 |= flag;
-    }
-    /// Disables a flag.
-    #[inline]
-    pub fn clear_flag(&mut self, flag: u64) {
-        self.0 &= !flag;
     }
 
     /// Clears the entry completely.
@@ -289,47 +273,9 @@ impl PageTable {
         }
     }
 
-    /// Clears all entries.
-    pub fn zero(&mut self) {
-        for e in &mut self.entries {
-            e.clear();
-        }
-    }
-
-    /// Clears user entries (indices 0..256).
-    pub fn zero_user_half(&mut self) {
-        for e in &mut self.entries[0..256] {
-            e.clear();
-        }
-    }
-
-    #[inline]
-    pub fn iter(&self) -> core::slice::Iter<'_, PageTableEntry> {
-        self.entries.iter()
-    }
     #[inline]
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, PageTableEntry> {
         self.entries.iter_mut()
-    }
-    #[inline]
-    pub fn len(&self) -> usize {
-        512
-    }
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-
-    /// Physical address of this table (via physmap).
-    pub fn phys_addr(&self) -> PhysAddr {
-        // SAFETY: self is in physical memory mapped via PHYS_MAP_BASE.
-        let virt = self as *const _ as u64;
-        if virt >= PHYS_MAP_BASE.as_u64() {
-            PhysAddr::new(virt - PHYS_MAP_BASE.as_u64())
-        } else {
-            // A table in the image of the kernel.
-            crate::memory::core::kernel_virt_to_phys(VirtAddr::new(virt))
-        }
     }
 }
 
@@ -364,26 +310,6 @@ pub enum PageTableLevel {
 }
 
 impl PageTableLevel {
-    /// Returns the index in VirtAddr for this level.
-    #[inline]
-    pub fn index_of(self, addr: VirtAddr) -> usize {
-        match self {
-            PageTableLevel::L4 => addr.p4_index(),
-            PageTableLevel::L3 => addr.p3_index(),
-            PageTableLevel::L2 => addr.p2_index(),
-            PageTableLevel::L1 => addr.p1_index(),
-        }
-    }
-
-    /// Lower level.
-    pub fn descend(self) -> Option<PageTableLevel> {
-        match self {
-            PageTableLevel::L4 => Some(PageTableLevel::L3),
-            PageTableLevel::L3 => Some(PageTableLevel::L2),
-            PageTableLevel::L2 => Some(PageTableLevel::L1),
-            PageTableLevel::L1 => None,
-        }
-    }
 
     /// Page size mapped at this level (huge page).
     pub fn page_size(self) -> usize {

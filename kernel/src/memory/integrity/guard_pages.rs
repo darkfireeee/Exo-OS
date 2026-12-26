@@ -33,9 +33,6 @@ const GUARD_PTE_MASK: u64 = 0b111 << 9;
 /// A guard page entry: PRESENT=0, tag=0b111. Must be non-present.
 pub const GUARD_PTE_VALUE: u64 = GUARD_PTE_TAG;
 
-/// Vmalloc threshold above which guard pages are inserted.
-pub const VMALLOC_GUARD_THRESHOLD: usize = 4 * PAGE_SIZE;
-
 /// Maximum number of tracked guard regions.
 const MAX_GUARD_REGIONS: usize = 4096;
 
@@ -112,20 +109,6 @@ pub struct GuardRegion {
     pub active: bool,
 }
 
-impl GuardRegion {
-    #[allow(dead_code)]
-    const fn inactive() -> Self {
-        Self {
-            low_guard: 0,
-            high_guard: 0,
-            region_start: 0,
-            region_size: 0,
-            kind: GuardRegionKind::Generic,
-            active: false,
-        }
-    }
-}
-
 struct GuardRegionTable {
     regions: [GuardRegion; MAX_GUARD_REGIONS],
     count: usize,
@@ -161,6 +144,7 @@ impl GuardRegionTable {
     }
 
     /// Checks if `virt` falls into a registered guard page.
+    #[cfg(test)]
     fn lookup(&self, virt: u64) -> Option<usize> {
         for i in 0..MAX_GUARD_REGIONS {
             let r = &self.regions[i];
@@ -200,14 +184,6 @@ pub unsafe fn write_guard_pte(pte_ptr: *mut u64) {
 pub fn is_guard_pte(pte: u64) -> bool {
     // PRESENT = 0 AND bits 11:9 = 0b111.
     (pte & 1 == 0) && (pte & GUARD_PTE_MASK == GUARD_PTE_TAG)
-}
-
-/// Clears a guard PTE (resets to 0).
-///
-/// # Safety
-/// `pte_ptr` must be valid.
-pub unsafe fn clear_guard_pte(pte_ptr: *mut u64) {
-    pte_ptr.write_volatile(0);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -285,6 +261,7 @@ pub fn unregister_guard_region(id: GuardRegionId) -> bool {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Result of a guard verification in fault handler.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub enum GuardFaultResult {
     /// Confirmed guard page -> kernel panic.
@@ -301,6 +278,7 @@ pub enum GuardFaultResult {
 ///
 /// `fault_virt`: CR2 (faulting linear address).
 /// `pte_value`: PTE value read from page table (0 if absent).
+#[cfg(test)]
 pub fn check_guard_fault(fault_virt: u64, pte_value: u64) -> GuardFaultResult {
     // Fast check on PTE tag.
     if pte_value != 0 && !is_guard_pte(pte_value) {
@@ -322,64 +300,9 @@ pub fn check_guard_fault(fault_virt: u64, pte_value: u64) -> GuardFaultResult {
     }
 }
 
-/// Guard page violation handler — triggers a kernel panic.
-pub fn guard_page_violation_handler(virt: u64, kind: GuardRegionKind) -> ! {
-    GUARD_STATS
-        .violations_detected
-        .fetch_add(1, Ordering::Relaxed);
-    match kind {
-        GuardRegionKind::KernelStack { cpu_id } => panic!(
-            "GUARD PAGE VIOLATION: kernel stack overflow cpu={} virt={:#x}",
-            cpu_id, virt
-        ),
-        GuardRegionKind::KernelThreadStack { tid } => panic!(
-            "GUARD PAGE VIOLATION: kernel thread stack overflow tid={} virt={:#x}",
-            tid, virt
-        ),
-        GuardRegionKind::UserStack { tid } => panic!(
-            "GUARD PAGE VIOLATION: user stack overflow tid={} virt={:#x}",
-            tid, virt
-        ),
-        GuardRegionKind::Vmalloc => {
-            panic!("GUARD PAGE VIOLATION: vmalloc overflow virt={:#x}", virt)
-        }
-        GuardRegionKind::Generic => panic!("GUARD PAGE VIOLATION: generic region virt={:#x}", virt),
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CPU Stack Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Canonical address of a kernel stack for `cpu_id`.
-/// Reserves 1 low guard page + 64 KiB stack + 1 high guard page per CPU so
-/// adjacent CPU stacks never share a guard page.
-const KERNEL_STACK_BASE: u64 = 0xFFFF_FF80_0000_0000;
-const KERNEL_STACK_SIZE: u64 = 64 * 1024; // 64 KiB per CPU
-
-/// Returns (stack_base, stack_size) for `cpu_id`.
-pub fn cpu_stack_range(cpu_id: u32) -> (u64, u64) {
-    let guard = PAGE_SIZE as u64;
-    let stride = KERNEL_STACK_SIZE + 2 * guard;
-    let base = KERNEL_STACK_BASE + guard + cpu_id as u64 * stride;
-    (base, KERNEL_STACK_SIZE)
-}
-
-/// Registers guard pages for CPU `cpu_id`'s stack.
-/// Returns `GuardRegionId` or `None` if table full.
-pub fn register_cpu_stack_guards(cpu_id: u32) -> Option<GuardRegionId> {
-    let (base, size) = cpu_stack_range(cpu_id);
-    register_guard_region(base, size, GuardRegionKind::KernelStack { cpu_id })
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Initialization
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Init guard pages — registers guard pages for BSP (cpu_id=0).
-pub fn init() {
-    register_cpu_stack_guards(0);
-}
 
 #[cfg(test)]
 mod tests {

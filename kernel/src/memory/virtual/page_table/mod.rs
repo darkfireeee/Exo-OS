@@ -9,9 +9,8 @@ pub mod walker;
 pub mod x86_64;
 
 pub use x86_64::{
-    invlpg, phys_to_table, phys_to_table_mut, phys_to_table_ref, read_cr3, write_cr3, PageTable,
-    PageTableEntry, PageTableLevel,
+    phys_to_table_mut, phys_to_table_ref, read_cr3, write_cr3,
+    PageTableEntry,
 };
 
-pub use builder::PageTableBuilder;
 pub use walker::{FrameAllocatorForWalk, PageTableWalker, WalkResult};

@@ -12,14 +12,9 @@ pub(crate) mod wait_wake;
 mod tests;
 
 pub use bucket_table::{
-    init_futex_seed, FutexBucket, FutexHashTable, FutexStats, FutexWaiter, WakeFn,
-    FUTEX_BITSET_MATCH_ANY, FUTEX_STATS, FUTEX_TABLE,
+    init_futex_seed, FutexWaiter,
 };
 pub use syscall_ops::{
-    register_sleep_hook, register_tid_hook, register_wake_hook, sys_futex, sys_futex_with_timeout,
-    FutexError, FutexSleepHook, FutexTidHook,
-};
-pub use wait_wake::{
-    futex_cancel, futex_requeue, futex_wait, futex_wake, futex_wake_in_space,
-    futex_wake_in_space_bitset, futex_wake_n, init, wake_clear_child_tid, FutexWaitResult,
-};
+    register_sleep_hook, register_tid_hook, register_wake_hook, sys_futex_with_timeout};
+
+pub use wait_wake::wake_clear_child_tid;

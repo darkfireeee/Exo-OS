@@ -4,7 +4,7 @@
 // Layer 0 — no external dependencies except `spin`.
 
 use crate::memory::core::{
-    layout::{USER_END, USER_STACK_TOP},
+    layout::{USER_END, USER_START},
     AllocError, Frame, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use crate::memory::virt::address_space::tlb::flush_single;
@@ -14,6 +14,7 @@ use crate::memory::virt::vma::{
     MAX_VMAS_PER_PROCESS,
 };
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
@@ -21,9 +22,14 @@ use spin::Mutex;
 // USER ADDRESS SPACE
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Default layout constants for user space.
-pub const USER_MMAP_BASE: u64 = 0x0000_7F00_0000_0000;
-pub const USER_STACK_SIZE: u64 = 8 * 1024 * 1024; // 8 MiB
+/// Below: the program and its heap. Above: what `mmap` gives, from a place that is drawn for each program.
+pub const USER_MMAP_BASE: u64 = 0x0000_7000_0000_0000;
+
+/// How far a part of the memory of a program is moved: any page of 1 TiB, so that somebody who can only try has one chance
+/// in 268 million, and is seen long before.
+pub fn random_slide() -> u64 {
+    (crate::security::crypto::rng_u64() & 0x0FFF_FFFF) * PAGE_SIZE as u64
+}
 
 /// Statistics of user address space.
 pub struct UserAsStats {
@@ -59,6 +65,8 @@ pub struct UserAddressSpace {
     pt_lock: Mutex<()>,
     /// Active remote address-space borrows (prevents `exec`/`wait` UAF).
     remote_refs: AtomicU32,
+    /// Processes that have this memory: more than one after `clone(CLONE_VM)`. The last one frees it.
+    owners: AtomicU32,
     pub stats: UserAsStats,
     pml4_phys: PhysAddr,
     /// Associated process ID (for targeted TLB shootdown).
@@ -73,8 +81,8 @@ pub struct UserAddressSpace {
 #[allow(dead_code)]
 struct UserAsInner {
     vma_tree: VmaTree,
-    mmap_hint: VirtAddr, // Hint for mmap (bump)
-    stack_bottom: VirtAddr,
+    /// Where the search for a free place starts.
+    mmap_hint: VirtAddr,
 }
 
 // SAFETY: UserAddressSpace is thread-safe via its internal Mutex.
@@ -86,15 +94,14 @@ impl UserAddressSpace {
     ///
     /// `pml4_phys` must have already been constructed (cloned kernel entries).
     pub fn new(pml4_phys: PhysAddr, pid: u64) -> Self {
-        let stack_bottom = VirtAddr::new(USER_STACK_TOP.as_u64() - USER_STACK_SIZE);
         UserAddressSpace {
             inner: Mutex::new(UserAsInner {
                 vma_tree: VmaTree::new(),
-                mmap_hint: VirtAddr::new(USER_MMAP_BASE),
-                stack_bottom,
+                mmap_hint: VirtAddr::new(USER_MMAP_BASE + random_slide()),
             }),
             pt_lock: Mutex::new(()),
             remote_refs: AtomicU32::new(0),
+            owners: AtomicU32::new(1),
             stats: UserAsStats::new(),
             pml4_phys,
             pid,
@@ -106,6 +113,16 @@ impl UserAddressSpace {
     /// Physical address of this space's PML4.
     pub fn pml4_phys(&self) -> PhysAddr {
         self.pml4_phys
+    }
+
+    /// One more process has this memory.
+    pub fn share(&self) {
+        self.owners.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A process leaves this memory. `false`: it was the last one, and still has it.
+    pub fn leave_to_others(&self) -> bool {
+        self.owners.fetch_update(Ordering::AcqRel, Ordering::Acquire, |owners| (owners > 1).then(|| owners - 1)).is_ok()
     }
 
     /// Pins this address space against concurrent teardown (`exec`/`wait`).
@@ -264,6 +281,11 @@ impl UserAddressSpace {
         inner.vma_tree.find(addr).map(|v| v as *const _)
     }
 
+    /// What `look` says of the area that contains `address`.
+    pub fn with_vma<T>(&self, address: VirtAddr, look: impl FnOnce(&VmaDescriptor) -> T) -> Option<T> {
+        self.inner.lock().vma_tree.find(address).map(|vma| look(vma))
+    }
+
     /// Adds flags to the VMA containing `addr` (PROC-VMA / V-17).
     pub fn set_vma_flags(&self, addr: VirtAddr, extra: VmaFlags) -> bool {
         let mut inner = self.inner.lock();
@@ -301,7 +323,6 @@ impl UserAddressSpace {
         let mut dst = child.inner.lock();
         dst.vma_tree = cloned_tree;
         dst.mmap_hint = src.mmap_hint;
-        dst.stack_bottom = src.stack_bottom;
         child.stats.vma_count.store(cloned_count, Ordering::Relaxed);
         true
     }
@@ -330,52 +351,25 @@ impl UserAddressSpace {
         result
     }
 
-    /// Atomically removes the VMA starting at `start` only if its mapped
-    /// range equals `[start, start + expected_len)`.
-    /// Returns `Err(true)` if no VMA covers `start`, or `Err(false)` on length mismatch.
-    pub fn remove_vma_exact(
-        &self,
-        start: VirtAddr,
-        expected_len: u64,
-    ) -> Result<*mut VmaDescriptor, bool> {
-        let mut inner = self.inner.lock();
-        let Some(vma) = inner.vma_tree.find(start) else {
-            return Err(true);
-        };
-        if vma.start != start || vma.end.as_u64().saturating_sub(vma.start.as_u64()) != expected_len
-        {
-            return Err(false);
-        }
-        let result = inner.vma_tree.remove(start).ok_or(true)?;
-        self.stats.vma_count.fetch_sub(1, Ordering::Relaxed);
-        Ok(result)
-    }
-
     /// Removes or splits the next VMA overlapping `[range_start, range_end)` under the VMA lock.
-    /// Returns `Ok(Some((overlap_start, overlap_end, backing)))` for the unmapped chunk,
-    /// `Ok(None)` when no more VMAs overlap the range, or `Err(true)` on OOM/limit.
+    /// Returns `Ok(None)` when no more VMAs overlap the range, or `Err(true)` on OOM/limit.
+    ///
+    /// The part that is returned keeps its shared pages: it is dropped once no processor has their addresses.
     pub fn unmap_vma_range_next(
         &self,
         range_start: VirtAddr,
         range_end: VirtAddr,
-    ) -> Result<Option<(VirtAddr, VirtAddr, VmaBacking)>, bool> {
+    ) -> Result<Option<VmaDescriptor>, bool> {
         let mut inner = self.inner.lock();
-        let Some(vma_ref) = inner.vma_tree.find_first_overlapping(range_start, range_end) else {
+        let Some(vma) = inner.vma_tree.find_first_overlapping(range_start, range_end) else {
             return Ok(None);
         };
-
-        let v_start = vma_ref.start;
-        let v_end = vma_ref.end;
-        let v_backing = vma_ref.backing;
-        let v_flags = vma_ref.flags;
-        let v_page_flags = vma_ref.page_flags;
-        let v_inode = vma_ref.inode_id;
-        let v_off = vma_ref.file_offset;
-
+        let (v_start, v_end) = (vma.start, vma.end);
         let overlap_start = VirtAddr::new(v_start.as_u64().max(range_start.as_u64()));
         let overlap_end = VirtAddr::new(v_end.as_u64().min(range_end.as_u64()));
         let has_left = v_start.as_u64() < overlap_start.as_u64();
         let has_right = overlap_end.as_u64() < v_end.as_u64();
+        let removed = vma.part(overlap_start, overlap_end);
 
         match (has_left, has_right) {
             (false, false) => {
@@ -392,8 +386,8 @@ impl UserAddressSpace {
                 let ptr = inner.vma_tree.remove(v_start).ok_or(true)?;
                 // SAFETY: exclusive tree lock held and `ptr` is uniquely owned here.
                 unsafe {
+                    (*ptr).file_offset = (*ptr).offset_of(overlap_end);
                     (*ptr).start = overlap_end;
-                    (*ptr).file_offset = v_off + (overlap_end.as_u64() - v_start.as_u64());
                     if !inner.vma_tree.insert(ptr) {
                         let _ = Box::from_raw(ptr);
                         return Err(true);
@@ -401,14 +395,11 @@ impl UserAddressSpace {
                 }
             }
             (true, true) => {
+                let right = vma.part(overlap_end, v_end);
                 if inner.vma_tree.len() >= MAX_VMAS_PER_PROCESS {
                     return Err(true);
                 }
-                let mut right_desc =
-                    VmaDescriptor::new(overlap_end, v_end, v_flags, v_page_flags, v_backing);
-                right_desc.inode_id = v_inode;
-                right_desc.file_offset = v_off + (overlap_end.as_u64() - v_start.as_u64());
-                let right_ptr = Box::into_raw(Box::new(right_desc));
+                let right_ptr = Box::into_raw(Box::new(right));
 
                 let Some(vma_mut) = inner.vma_tree.find_mut(v_start) else {
                     let _ = unsafe { Box::from_raw(right_ptr) };
@@ -424,7 +415,21 @@ impl UserAddressSpace {
             }
         }
 
-        Ok(Some((overlap_start, overlap_end, v_backing)))
+        Ok(Some(removed))
+    }
+
+    /// Forgets every area: the process has ended. The shared pages that nobody else has go back to the machine.
+    pub fn forget_areas(&self) {
+        let areas = core::mem::take(&mut self.inner.lock().vma_tree);
+        self.stats.vma_count.store(0, Ordering::Relaxed);
+        drop(areas);
+    }
+
+    /// Pages shared with others that the end of this process would help to free.
+    pub fn shared_pages(&self) -> u64 {
+        let inner = self.inner.lock();
+        let share = |vma: &VmaDescriptor| vma.pages.as_ref().map_or(0, |pages| pages.used() / Arc::strong_count(pages) as u64);
+        inner.vma_tree.iter().map(share).sum()
     }
 
     /// Returns `true` iff `[start, end)` is completely covered by VMAs with no holes.
@@ -480,13 +485,7 @@ impl UserAddressSpace {
         }
         let effective_vma_flags = vma_ref.flags_with(new_perm_vma, by);
         let is_shared = vma_ref.is_shared();
-        let v_start = vma_ref.start;
-        let v_end = vma_ref.end;
-        let v_flags = vma_ref.flags;
-        let v_page_flags = vma_ref.page_flags;
-        let v_backing = vma_ref.backing;
-        let v_inode = vma_ref.inode_id;
-        let v_off = vma_ref.file_offset;
+        let (v_start, v_end, v_page_flags) = (vma_ref.start, vma_ref.end, vma_ref.page_flags);
 
         let sub_start = cursor;
         let sub_end = VirtAddr::new(v_end.as_u64().min(range_end.as_u64()));
@@ -504,26 +503,16 @@ impl UserAddressSpace {
             return Err(ProtectError::TooManyVmas);
         }
 
+        let mut middle_desc = vma_ref.part(sub_start, sub_end);
         let after_ptr = if has_after {
-            let mut after_desc =
-                VmaDescriptor::new(sub_end, v_end, v_flags, v_page_flags, v_backing);
-            after_desc.inode_id = v_inode;
-            after_desc.file_offset = v_off + (sub_end.as_u64() - v_start.as_u64());
-            Some(Box::into_raw(Box::new(after_desc)))
+            Some(Box::into_raw(Box::new(vma_ref.part(sub_end, v_end))))
         } else {
             None
         };
 
         if has_before {
-            let mut middle_desc = VmaDescriptor::new(
-                sub_start,
-                sub_end,
-                effective_vma_flags,
-                effective_page_flags,
-                v_backing,
-            );
-            middle_desc.inode_id = v_inode;
-            middle_desc.file_offset = v_off + (sub_start.as_u64() - v_start.as_u64());
+            middle_desc.flags = effective_vma_flags;
+            middle_desc.page_flags = effective_page_flags;
             let middle_ptr = Box::into_raw(Box::new(middle_desc));
 
             let Some(vma_mut) = inner.vma_tree.find_mut(cursor) else {
@@ -581,7 +570,7 @@ impl UserAddressSpace {
             &inner.vma_tree,
             size,
             hint_addr,
-            VirtAddr::new(PAGE_SIZE as u64), // min = 4 KiB (avoid NULL)
+            USER_START,
             USER_END,
         )
     }
@@ -589,15 +578,5 @@ impl UserAddressSpace {
     /// Increments page faults counter.
     pub fn record_fault(&self) {
         self.stats.page_faults.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Increments CoW breaks counter.
-    pub fn record_cow_break(&self) {
-        self.stats.cow_breaks.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Number of VMAs in this space.
-    pub fn vma_count(&self) -> usize {
-        self.inner.lock().vma_tree.len()
     }
 }

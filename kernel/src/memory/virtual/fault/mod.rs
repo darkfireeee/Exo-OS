@@ -95,5 +95,4 @@ impl FaultResult {
     }
 }
 
-pub use handler::{handle_page_fault, FaultAllocator, FAULT_STATS};
-pub use swap_in::SwapInProvider;
+pub use handler::{handle_page_fault, FaultAllocator};

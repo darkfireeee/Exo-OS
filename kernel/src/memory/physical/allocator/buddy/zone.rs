@@ -15,7 +15,6 @@ use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 use super::node::{
     phys_to_virt_buddy, virt_to_phys_buddy, zero_pages, BuddyOrderLevel, FreeNode,
 };
-use super::stats::BuddyZoneStats;
 
 pub struct BuddyZoneInner {
     /// Free-lists per order (0..=BUDDY_MAX_ORDER).
@@ -126,21 +125,6 @@ impl BuddyZoneInner {
     pub unsafe fn bitmap_range_is_allocated(&self, pfn: usize, count: usize) -> bool {
         (0..count).all(|i| self.bitmap_is_allocated(pfn + i))
     }
-}
-
-#[inline(always)]
-pub fn reserve_frame_descriptor(frame: Frame) {
-    let desc = FRAME_DESCRIPTORS.get(frame);
-    desc.set_flag(FrameFlags::PINNED);
-    desc.set_flag(FrameFlags::RESERVED);
-    desc.clear_flag(FrameFlags::FREE);
-}
-
-#[inline(always)]
-pub fn unreserve_frame_descriptor(frame: Frame) {
-    let desc = FRAME_DESCRIPTORS.get(frame);
-    desc.clear_flag(FrameFlags::PINNED);
-    desc.clear_flag(FrameFlags::RESERVED);
 }
 
 /// Buddy allocator for a given memory zone.
@@ -597,31 +581,6 @@ impl BuddyZone {
     #[inline(always)]
     pub fn total_frames_count(&self) -> usize {
         self.total_frames.load(Ordering::Relaxed)
-    }
-
-    pub fn stats(&self) -> BuddyZoneStats {
-        let inner = self.inner.lock();
-        let mut free_by_order = [0usize; BUDDY_ORDER_COUNT];
-        for (i, order) in inner.orders.iter().enumerate() {
-            free_by_order[i] = order.count.load(Ordering::Relaxed);
-        }
-        BuddyZoneStats {
-            zone_type: self.zone_type,
-            numa_node: self.numa_node,
-            total_frames: self.total_frames_count(),
-            free_frames: self.free_frames.load(Ordering::Relaxed),
-            alloc_count: self.alloc_count.load(Ordering::Relaxed),
-            free_count: self.free_count.load(Ordering::Relaxed),
-            fail_count: self.fail_count.load(Ordering::Relaxed),
-            split_count: self.split_count.load(Ordering::Relaxed),
-            merge_count: self.merge_count.load(Ordering::Relaxed),
-            free_by_order,
-        }
-    }
-
-    #[inline(always)]
-    pub fn manages_zone(&self, zone: ZoneType) -> bool {
-        self.zone_type == zone
     }
 
     #[inline(always)]

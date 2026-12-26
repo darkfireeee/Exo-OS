@@ -116,14 +116,6 @@ pub unsafe fn flush_range(start: VirtAddr, end: VirtAddr) {
 // TLB SHOOTDOWN IPI
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Pending TLB shootdown — an operation to execute on target CPUs.
-pub struct TlbShootdownRequest {
-    pub flush_type: TlbFlushType,
-    pub base_cpu: usize,      // Logical CPU corresponding to mask bit 0
-    pub window_mask: u64,     // Window of 64 target CPUs
-    pub completed: AtomicU64, // Bitmask of CPUs that finished
-}
-
 /// Global TLB shootdown queue.
 pub struct TlbShootdownQueue {
     inner: Mutex<TlbShootdownInner>,
@@ -298,14 +290,6 @@ pub unsafe fn register_tlb_ipi_sender(func: unsafe fn(usize, u64)) {
 
 /// Global TLB shootdown queue.
 pub static TLB_QUEUE: TlbShootdownQueue = TlbShootdownQueue::new();
-
-/// Performs asynchronous TLB shootdown on given CPUs (fire-and-forget).
-///
-/// # Safety
-/// `cpu_mask` is a valid mask, interrupts not disabled.
-pub unsafe fn shootdown(flush_type: TlbFlushType, cpu_mask: u64) {
-    let _ = TLB_QUEUE.request(flush_type, 0, cpu_mask);
-}
 
 /// Performs a SYNCHRONOUS TLB shootdown across all active CPUs.
 ///

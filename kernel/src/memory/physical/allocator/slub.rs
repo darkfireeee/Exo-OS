@@ -609,21 +609,6 @@ pub fn init_all() {
     }
 }
 
-pub fn alloc(size: usize, flags: AllocFlags) -> Result<NonNull<u8>, AllocError> {
-    let idx = size_class_for(size).ok_or(AllocError::InvalidParams)?;
-    SLUB_CACHES[idx].alloc(flags)
-}
-
-/// Frees an object previously allocated via `alloc()`.
-///
-/// # Safety
-/// `ptr` must have been allocated via `alloc()` with the same `size`.
-pub unsafe fn free(ptr: NonNull<u8>, size: usize) {
-    if let Some(idx) = size_class_for(size) {
-        SLUB_CACHES[idx].free(ptr);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

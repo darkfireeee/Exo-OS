@@ -10,7 +10,6 @@ use spin::Mutex;
 
 use crate::memory::core::constants::PAGE_SIZE;
 use crate::memory::core::types::PhysAddr;
-use crate::memory::dma::core::descriptor::SgEntry;
 use crate::memory::dma::core::types::{
     DmaDirection, DmaError, DmaMapFlags, IommuDomainId, IovaAddr,
 };
@@ -74,24 +73,8 @@ impl DmaMapping {
     }
 
     #[inline]
-    pub fn iova_end(&self) -> IovaAddr {
-        IovaAddr::new(self.iova_base.as_u64() + self.size as u64)
-    }
-    #[inline]
-    pub fn phys_end(&self) -> PhysAddr {
-        PhysAddr::new(self.phys_base.as_u64() + self.size as u64)
-    }
-    #[inline]
-    pub fn inc_ref(&self) -> usize {
-        self.ref_count.fetch_add(1, Ordering::Relaxed) + 1
-    }
-    #[inline]
     pub fn dec_ref(&self) -> usize {
         self.ref_count.fetch_sub(1, Ordering::Release) - 1
-    }
-    #[inline]
-    pub fn ref_count(&self) -> usize {
-        self.ref_count.load(Ordering::Relaxed)
     }
 }
 
@@ -494,30 +477,6 @@ impl IovaAllocator {
         Ok(())
     }
 
-    /// Maps a scatter-gather list into contiguous IOVA.
-    pub fn map_sg(
-        &self,
-        entries: &[SgEntry],
-        direction: DmaDirection,
-        flags: DmaMapFlags,
-        domain: IommuDomainId,
-        out_iovas: &mut [IovaAddr],
-    ) -> Result<usize, DmaError> {
-        if entries.len() > out_iovas.len() {
-            return Err(DmaError::InvalidParams);
-        }
-        let mut mapped = 0usize;
-        for (entry, iova_out) in entries.iter().zip(out_iovas.iter_mut()) {
-            if entry.is_empty() {
-                break;
-            }
-            let iova = self.map(entry.phys, entry.len as usize, direction, flags, domain)?;
-            *iova_out = iova;
-            mapped += 1;
-        }
-        Ok(mapped)
-    }
-
     /// Synchronizes CPU cache for a mapping (for_cpu or for_device).
     ///
     /// On x86_64 with coherent DMA (Intel / AMD-Vi): no-op.
@@ -532,15 +491,6 @@ impl IovaAllocator {
     #[inline]
     pub fn sync_for_device(&self, _iova: IovaAddr, _size: usize) {
         core::sync::atomic::fence(Ordering::Release);
-    }
-
-    /// IOVA allocator statistics.
-    pub fn stats(&self) -> (u64, u64, u64) {
-        (
-            self.stats_allocs.load(Ordering::Relaxed),
-            self.stats_frees.load(Ordering::Relaxed),
-            self.stats_bytes.load(Ordering::Relaxed),
-        )
     }
 }
 

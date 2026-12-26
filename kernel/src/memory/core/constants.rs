@@ -23,14 +23,8 @@ pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 /// Huge page shift (21 bits)
 pub const HUGE_PAGE_SHIFT: usize = 21;
 
-/// Mask to extract offset within a huge page
-pub const HUGE_PAGE_MASK: usize = HUGE_PAGE_SIZE - 1;
-
 /// Gigapage size (1 GiB)
 pub const GIGA_PAGE_SIZE: usize = 1024 * 1024 * 1024;
-
-/// Gigapage shift (30 bits)
-pub const GIGA_PAGE_SHIFT: usize = 30;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CACHE LINE
@@ -38,12 +32,6 @@ pub const GIGA_PAGE_SHIFT: usize = 30;
 
 /// x86_64 cache line size (64 bytes)
 pub const CACHE_LINE_SIZE: usize = 64;
-
-/// Cache line shift
-pub const CACHE_LINE_SHIFT: usize = 6;
-
-/// Cache line alignment mask
-pub const CACHE_LINE_MASK: usize = CACHE_LINE_SIZE - 1;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // BUDDY ALLOCATOR
@@ -65,17 +53,11 @@ pub const BUDDY_MAX_BYTES: usize = BUDDY_MAX_PAGES * PAGE_SIZE;
 // SLAB ALLOCATOR
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Number of size classes in slab allocator
-pub const SLAB_NR_SIZE_CLASSES: usize = 16;
-
 /// Minimum slab object size (8-byte aligned)
 pub const SLAB_MIN_OBJ_SIZE: usize = 8;
 
 /// Maximum slab object size (2 KiB — beyond this -> buddy)
 pub const SLAB_MAX_OBJ_SIZE: usize = 2048;
-
-/// Maximum number of objects per slab page
-pub const SLAB_MAX_OBJS_PER_PAGE: usize = PAGE_SIZE / SLAB_MIN_OBJ_SIZE;
 
 /// Threshold: above this size, slab dispatches directly to buddy
 pub const SLAB_LARGE_THRESHOLD: usize = SLAB_MAX_OBJ_SIZE;
@@ -104,14 +86,8 @@ pub const EMERGENCY_POOL_SIZE: usize = 256;
 // TLB SHOOTDOWN
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// TLB shootdown IPI timeout (cycles ~100µs at 3 GHz)
-pub const TLB_SHOOTDOWN_TIMEOUT_CYCLES: u64 = 300_000;
-
 /// Maximum number of supported CPUs
 pub const MAX_CPUS: usize = 256;
-
-/// Maximum number of supported NUMA nodes
-pub const MAX_NUMA_NODES: usize = 8;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MEMORY ZONES
@@ -123,24 +99,12 @@ pub const ZONE_DMA_END: usize = 16 * 1024 * 1024;
 /// End of DMA32 zone (<4 GiB — 32-bit PCIe devices)
 pub const ZONE_DMA32_END: usize = 4 * 1024 * 1024 * 1024;
 
-/// Start of NORMAL zone (>= 4 GiB on 64-bit systems)
-pub const ZONE_NORMAL_START: usize = ZONE_DMA32_END;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // DMA
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Size of DMA ring (512 descriptors, power of two mandatory)
 pub const DMA_RING_SIZE: usize = 512;
-
-/// DMA ring mask
-pub const DMA_RING_MASK: usize = DMA_RING_SIZE - 1;
-
-/// DMA completion timeout (cycles ~500ns at 3 GHz)
-pub const DMA_COMPLETION_TIMEOUT_CYCLES: u64 = 1_500;
-
-/// Maximum size of continuous DMA transfer
-pub const DMA_MAX_TRANSFER_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 
 // ─────────────────────────────────────────────────────────────────────────────
 // IPC RING (shared with ipc/ via memory/utils/)
@@ -150,36 +114,12 @@ pub const DMA_MAX_TRANSFER_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 pub const IPC_RING_SIZE: usize = 4096;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KERNEL HEAP
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Kernel heap TLS cache size (hot path <25 cycles)
-pub const HEAP_TLS_CACHE_SIZE: usize = 64;
-
-/// Magazine size (batch alloc/free)
-pub const HEAP_MAGAZINE_SIZE: usize = 128;
-
-/// TLS cache drain threshold to global pool
-pub const HEAP_TLS_DRAIN_COUNT: usize = HEAP_TLS_CACHE_SIZE / 2;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// STACK CANARY
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Initial value of kernel stack canary (compiled random pattern)
-/// Replaced at boot by a value read from RDRAND or RDSEED
-pub const STACK_CANARY_INITIAL: u64 = 0x_DEAD_BEEF_CAFE_BABE;
-
-// ─────────────────────────────────────────────────────────────────────────────
 // FUTEX
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Number of buckets in futex hash table (must be power of two).
 /// RULE MEM-FUTEX (V-34): >= 4096 + SipHash-keyed — anti-DoS via collision.
 pub const FUTEX_HASH_BUCKETS: usize = 4096;
-
-/// Mask for futex table hash
-pub const FUTEX_HASH_MASK: usize = FUTEX_HASH_BUCKETS - 1;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // STATIC CHECKS

@@ -115,18 +115,6 @@ pub unsafe fn register_swap_provider(data_ptr: *const (), vtable: *const ()) {
     SWAP_PROVIDER_VTABLE.store(vtable as *mut (), Ordering::Release);
 }
 
-/// Unregisters the swap provider (for tests or hot-unplug).
-pub fn unregister_swap_provider() {
-    SWAP_PROVIDER_DATA.store(core::ptr::null_mut(), Ordering::Release);
-    SWAP_PROVIDER_VTABLE.store(core::ptr::null_mut(), Ordering::Release);
-}
-
-/// Returns `true` if a swap provider is registered.
-#[inline]
-pub fn swap_provider_present() -> bool {
-    !SWAP_PROVIDER_DATA.load(Ordering::Acquire).is_null()
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // STATISTICS
 // ─────────────────────────────────────────────────────────────────────────────

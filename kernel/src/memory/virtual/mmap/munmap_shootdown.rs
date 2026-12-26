@@ -1,6 +1,5 @@
 //! `munmap` and batched synchronous SMP TLB shootdown + frame reclaim.
 
-use alloc::boxed::Box;
 use core::sync::atomic::Ordering;
 
 use crate::memory::core::{VirtAddr, PAGE_SIZE};
@@ -14,26 +13,6 @@ pub fn do_munmap(addr: u64, len: usize) -> Result<(), MmapError> {
     let user_as_ptr = get_current_user_as().ok_or(MmapError::NoAddressSpace)?;
     let user_as: &UserAddressSpace = unsafe { &*user_as_ptr };
     do_munmap_range_in_as(user_as, addr, len)
-}
-
-/// Unmaps a full VMA starting at `addr` in an explicit address space.
-pub fn do_munmap_in_as(user_as: &UserAddressSpace, addr: u64) -> Result<(), MmapError> {
-    if addr < PAGE_SIZE as u64 || !addr.is_multiple_of(PAGE_SIZE as u64) {
-        return Err(MmapError::InvalidAddress);
-    }
-
-    user_as.stats.munmap_calls.fetch_add(1, Ordering::Relaxed);
-
-    let removed_vma = user_as
-        .remove_vma(VirtAddr::new(addr))
-        .ok_or(MmapError::NotMapped)?;
-    let (vma_start, vma_end, vma_backing) = unsafe {
-        let vma = &*removed_vma;
-        (vma.start, vma.end, vma.backing)
-    };
-    let _ = unsafe { Box::from_raw(removed_vma) };
-    unmap_and_shootdown_range(user_as, vma_start, vma_end, vma_backing);
-    Ok(())
 }
 
 /// Unmaps `[addr, addr + align_up(len))` in an explicit address space,
@@ -66,9 +45,9 @@ pub fn do_munmap_range_in_as(
     let mut cursor = addr;
     while cursor < end_raw {
         match user_as.unmap_vma_range_next(VirtAddr::new(cursor), range_end) {
-            Ok(Some((sub_start, sub_end, vma_backing))) => {
-                unmap_and_shootdown_range(user_as, sub_start, sub_end, vma_backing);
-                cursor = sub_end.as_u64();
+            Ok(Some(removed)) => {
+                unmap_and_shootdown_range(user_as, removed.start, removed.end, removed.backing);
+                cursor = removed.end.as_u64();
             }
             Ok(None) => break,
             Err(_) => return Err(MmapError::AllocFailed),

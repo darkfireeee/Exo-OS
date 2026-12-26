@@ -4,7 +4,9 @@
 // Represents a region of a process's virtual address space.
 // Layer 0 — no external dependency except `spin`.
 
-use crate::memory::core::{PageFlags, VirtAddr, VirtRange};
+use super::shared::SharedPages;
+use crate::memory::core::{PageFlags, VirtAddr};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -26,14 +28,10 @@ impl VmaFlags {
     pub const STACK: VmaFlags = VmaFlags(1 << 5);
     pub const HEAP: VmaFlags = VmaFlags(1 << 6);
     pub const FIXED: VmaFlags = VmaFlags(1 << 7); // Fixed address (MAP_FIXED)
-    pub const GROWSDOWN: VmaFlags = VmaFlags(1 << 8); // Stack that grows downward
     pub const COW: VmaFlags = VmaFlags(1 << 9); // Active Copy-on-Write
     pub const LOCKED: VmaFlags = VmaFlags(1 << 10); // mlock
-    pub const HUGETLB: VmaFlags = VmaFlags(1 << 11); // Huge pages TLB
     pub const IO: VmaFlags = VmaFlags(1 << 12); // I/O mapping (non-cacheable)
-    pub const KERNEL: VmaFlags = VmaFlags(1 << 13); // Kernel VMA
     pub const DONTEXPAND: VmaFlags = VmaFlags(1 << 14); // Non-expandable
-    pub const WIPEONFORK: VmaFlags = VmaFlags(1 << 15); // Clear on fork
     pub const DONTCOPY: VmaFlags = VmaFlags(1 << 16); // Not copied on fork (SignalTcb)
     pub const EXEC_VERIFIED: VmaFlags = VmaFlags(1 << 17); // Verified code backing allowed to execute (S2)
     /// Shared mapping that the process may make writable by itself with `mprotect`.
@@ -48,6 +46,7 @@ impl VmaFlags {
     pub const fn contains(self, other: VmaFlags) -> bool {
         (self.0 & other.0) == other.0
     }
+    #[cfg(test)]
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -77,6 +76,12 @@ impl core::fmt::Debug for VmaFlags {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "VmaFlags({:#010x})", self.0)
     }
+}
+
+/// What a file shows in memory. It is kept as long as an area shows it.
+pub trait FilePages: Send + Sync {
+    /// Writes a whole page: what the file has at `offset`, and zeros after its end.
+    fn fill(&self, offset: u64, page: &mut [u8; crate::memory::core::PAGE_SIZE]);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -137,11 +142,13 @@ pub struct VmaDescriptor {
     pub page_flags: PageFlags,
     pub backing: VmaBacking,
 
-    // ── Backing file (if VmaBacking::File) ───────────────────────────────────
-    /// Inode ID (0 = no file).
-    pub inode_id: u64,
-    /// Offset within the file.
+    // ── Where the pages come from ────────────────────────────────────────────
+    /// The file of a `File` area.
+    pub file: Option<Arc<dyn FilePages>>,
+    /// Offset within the file, or within `pages`.
     pub file_offset: u64,
+    /// Where the pages of a `Shared` area come from. `None`: from a file, which has them all.
+    pub pages: Option<Arc<SharedPages>>,
 
     // ── Statistics ──────────────────────────────────────────────────────────
     pub pages_resident: AtomicU32,
@@ -178,8 +185,9 @@ impl VmaDescriptor {
             flags,
             page_flags,
             backing,
-            inode_id: 0,
+            file: None,
             file_offset: 0,
+            pages: None,
             pages_resident: AtomicU32::new(0),
             pages_swapped: AtomicU32::new(0),
             page_faults: AtomicU64::new(0),
@@ -207,12 +215,6 @@ impl VmaDescriptor {
     #[inline]
     pub fn contains(&self, addr: VirtAddr) -> bool {
         addr.as_u64() >= self.start.as_u64() && addr.as_u64() < self.end.as_u64()
-    }
-
-    /// Returns the virtual range of this VMA.
-    #[inline]
-    pub fn range(&self) -> VirtRange {
-        VirtRange::from_range(self.start, self.end)
     }
 
     /// Increments the page fault counter.
@@ -272,26 +274,23 @@ impl VmaDescriptor {
         }
     }
 
-    /// Checks whether this VMA can be merged with `other` (adjacency + identical flags).
-    pub fn can_merge_with(&self, other: &VmaDescriptor) -> bool {
-        self.end == other.start
-            && self.flags == other.flags
-            && self.page_flags == other.page_flags
-            && self.backing == other.backing
-            && self.inode_id == other.inode_id
+    /// The part `start..end` of this area, not in any tree yet.
+    pub fn part(&self, start: VirtAddr, end: VirtAddr) -> Self {
+        let mut part = VmaDescriptor::new(start, end, self.flags, self.page_flags, self.backing);
+        part.file.clone_from(&self.file);
+        part.file_offset = self.offset_of(start);
+        part.pages.clone_from(&self.pages);
+        part
+    }
+
+    /// Where `address` is in the file, or in `pages`.
+    pub fn offset_of(&self, address: VirtAddr) -> u64 {
+        self.file_offset + (address.as_u64() - self.start.as_u64())
     }
 
     /// Clone only the VMA metadata, resetting intrusive tree links.
     pub fn clone_metadata(&self) -> Self {
-        let mut cloned = VmaDescriptor::new(
-            self.start,
-            self.end,
-            self.flags,
-            self.page_flags,
-            self.backing,
-        );
-        cloned.inode_id = self.inode_id;
-        cloned.file_offset = self.file_offset;
+        let cloned = self.part(self.start, self.end);
         cloned.pages_resident.store(
             self.pages_resident.load(Ordering::Relaxed),
             Ordering::Relaxed,

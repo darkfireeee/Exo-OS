@@ -4,7 +4,7 @@
 // No external dependencies to the kernel.
 // All types are statically tested for size/alignment.
 
-use super::constants::{HUGE_PAGE_SIZE, PAGE_MASK, PAGE_SHIFT};
+use super::constants::{PAGE_MASK, PAGE_SHIFT};
 use core::fmt;
 use core::ops::{Add, AddAssign, BitAnd, BitOr, Not, Sub, SubAssign};
 
@@ -28,16 +28,6 @@ impl PhysAddr {
         PhysAddr(addr)
     }
 
-    /// Creates a PhysAddr without any verification (unsafe).
-    ///
-    /// # Safety
-    /// Caller guarantees that the address is physically valid
-    /// and within the hardware's addressable range.
-    #[inline(always)]
-    pub const unsafe fn new_unchecked(addr: u64) -> Self {
-        PhysAddr(addr)
-    }
-
     /// Returns the raw value of the address.
     #[inline(always)]
     pub const fn as_u64(self) -> u64 {
@@ -57,67 +47,8 @@ impl PhysAddr {
         (self.0 & (align - 1)) == 0
     }
 
-    /// Aligns the address down to `align` bytes.
-    #[inline(always)]
-    pub const fn align_down(self, align: u64) -> Self {
-        PhysAddr(self.0 & !(align - 1))
-    }
-
-    /// Aligns the address up to `align` bytes.
-    #[inline(always)]
-    pub const fn align_up(self, align: u64) -> Self {
-        PhysAddr((self.0 + align - 1) & !(align - 1))
-    }
-
-    /// Returns the physical frame index (PFN = Physical Frame Number).
-    #[inline(always)]
-    pub const fn pfn(self) -> u64 {
-        self.0 >> PAGE_SHIFT as u64
-    }
-
-    /// Aligns down to page boundary.
-    #[inline(always)]
-    pub const fn page_align_down(self) -> Self {
-        PhysAddr(self.0 & !(PAGE_MASK as u64))
-    }
-
-    /// Aligns up to page boundary.
-    #[inline(always)]
-    pub const fn page_align_up(self) -> Self {
-        PhysAddr((self.0 + PAGE_MASK as u64) & !(PAGE_MASK as u64))
-    }
-
-    /// Returns `true` if aligned to a page.
-    #[inline(always)]
-    pub const fn is_page_aligned(self) -> bool {
-        (self.0 & PAGE_MASK as u64) == 0
-    }
-
-    /// Adds an offset in bytes.
-    #[inline(always)]
-    pub const fn add(self, offset: u64) -> Self {
-        PhysAddr(self.0.wrapping_add(offset))
-    }
-
-    /// Subtracts an offset in bytes.
-    #[inline(always)]
-    pub const fn sub(self, offset: u64) -> Self {
-        PhysAddr(self.0.wrapping_sub(offset))
-    }
-
-    /// Difference between two physical addresses (self - other).
-    /// Panics (debug) if self < other.
-    #[inline(always)]
-    pub fn offset_from(self, base: PhysAddr) -> u64 {
-        debug_assert!(self >= base, "PhysAddr::offset_from: self < base");
-        self.0 - base.0
-    }
-
     /// Null address (invalid, used as a sentinel).
     pub const NULL: PhysAddr = PhysAddr(0);
-
-    /// Maximum representable value.
-    pub const MAX: PhysAddr = PhysAddr(u64::MAX);
 }
 
 impl Add<u64> for PhysAddr {
@@ -207,15 +138,6 @@ impl VirtAddr {
         VirtAddr(addr)
     }
 
-    /// Creates from a raw pointer.
-    ///
-    /// # Safety
-    /// The pointer must be a valid canonical virtual address.
-    #[inline(always)]
-    pub unsafe fn from_ptr<T>(ptr: *const T) -> Self {
-        VirtAddr(ptr as u64)
-    }
-
     /// Returns the raw value.
     #[inline(always)]
     pub const fn as_u64(self) -> u64 {
@@ -226,34 +148,6 @@ impl VirtAddr {
     #[inline(always)]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
-    }
-
-    /// Converts to raw pointer *const T.
-    ///
-    /// # Safety
-    /// The caller must ensure that the page is mapped,
-    /// properly aligned, and that the lifetime is valid.
-    #[inline(always)]
-    pub const unsafe fn as_ptr<T>(self) -> *const T {
-        debug_assert!(self.is_canonical());
-        self.0 as *const T
-    }
-
-    /// Converts to raw pointer *mut T.
-    ///
-    /// # Safety
-    /// Like as_ptr, plus: the page must be writable.
-    #[inline(always)]
-    pub const unsafe fn as_mut_ptr<T>(self) -> *mut T {
-        debug_assert!(self.is_canonical());
-        self.0 as *mut T
-    }
-
-    /// Checks if the address is canonical (x86_64: bits 48..63 = sign-extend 47).
-    #[inline(always)]
-    pub const fn is_canonical(self) -> bool {
-        let high = self.0 >> 48;
-        high == 0 || high == 0xFFFF
     }
 
     /// Checks if the address is in user space (< 0x0000_8000_0000_0000).
@@ -268,34 +162,10 @@ impl VirtAddr {
         self.0 >= 0xFFFF_8000_0000_0000
     }
 
-    /// Aligns down to `align` bytes (power of 2).
-    #[inline(always)]
-    pub const fn align_down(self, align: u64) -> Self {
-        VirtAddr::new(self.0 & !(align - 1))
-    }
-
-    /// Aligns up to `align` bytes (power of 2).
-    #[inline(always)]
-    pub const fn align_up(self, align: u64) -> Self {
-        VirtAddr::new((self.0 + align - 1) & !(align - 1))
-    }
-
     /// Aligns down to page boundary.
     #[inline(always)]
     pub const fn page_align_down(self) -> Self {
         VirtAddr::new(self.0 & !(PAGE_MASK as u64))
-    }
-
-    /// Aligns up to page boundary.
-    #[inline(always)]
-    pub const fn page_align_up(self) -> Self {
-        VirtAddr::new((self.0 + PAGE_MASK as u64) & !(PAGE_MASK as u64))
-    }
-
-    /// Page index (virtual page number).
-    #[inline(always)]
-    pub const fn vpn(self) -> u64 {
-        self.0 >> PAGE_SHIFT as u64
     }
 
     /// Extracts PML4 index (bits 39..48).
@@ -322,26 +192,6 @@ impl VirtAddr {
         ((self.0 >> 12) & 0x1FF) as usize
     }
 
-    /// Extracts offset within the page (bits 0..12).
-    #[inline(always)]
-    pub const fn page_offset(self) -> usize {
-        (self.0 & PAGE_MASK as u64) as usize
-    }
-
-    /// Extracts offset within the huge page (bits 0..21).
-    #[inline(always)]
-    pub const fn huge_page_offset(self) -> usize {
-        (self.0 & (HUGE_PAGE_SIZE - 1) as u64) as usize
-    }
-
-    /// Difference between self and base (self - base).
-    #[inline(always)]
-    pub fn offset_from(self, base: VirtAddr) -> u64 {
-        self.0.wrapping_sub(base.0)
-    }
-
-    pub const NULL: VirtAddr = VirtAddr(0);
-    pub const KERNEL_HIGH_HALF_BASE: VirtAddr = VirtAddr(0xFFFF_8000_0000_0000);
 }
 
 impl Add<u64> for VirtAddr {
@@ -403,71 +253,6 @@ impl fmt::Display for VirtAddr {
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Page(u64);
 
-impl Page {
-    /// Creates a Page from a VirtAddr (rounds down to page boundary).
-    #[inline(always)]
-    pub const fn containing(addr: VirtAddr) -> Self {
-        Page(addr.as_u64() >> PAGE_SHIFT as u64)
-    }
-
-    /// Returns the raw VPN.
-    #[inline(always)]
-    pub const fn vpn(self) -> u64 {
-        self.0
-    }
-
-    /// Returns the start virtual address of this page.
-    #[inline(always)]
-    pub const fn start_address(self) -> VirtAddr {
-        VirtAddr::new(self.0 << PAGE_SHIFT as u64)
-    }
-
-    /// Returns the next Page.
-    #[inline(always)]
-    pub const fn next(self) -> Self {
-        Page(self.0 + 1)
-    }
-
-    /// Returns an iterator over the range [self, end).
-    #[inline(always)]
-    pub fn range(self, end: Page) -> PageRange {
-        PageRange { current: self, end }
-    }
-
-    /// Number of pages separating self from `end`.
-    #[inline(always)]
-    pub fn pages_until(self, end: Page) -> u64 {
-        end.0 - self.0
-    }
-}
-
-/// Iterator over a range of virtual pages.
-pub struct PageRange {
-    current: Page,
-    end: Page,
-}
-
-impl Iterator for PageRange {
-    type Item = Page;
-    #[inline(always)]
-    fn next(&mut self) -> Option<Page> {
-        if self.current < self.end {
-            let p = self.current;
-            self.current = self.current.next();
-            Some(p)
-        } else {
-            None
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let count = (self.end.0 - self.current.0) as usize;
-        (count, Some(count))
-    }
-}
-
-impl ExactSizeIterator for PageRange {}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // FRAME — Physical frame
 // ─────────────────────────────────────────────────────────────────────────────
@@ -496,24 +281,6 @@ impl Frame {
         PhysAddr::new(self.0 << PAGE_SHIFT as u64)
     }
 
-    /// Returns the next Frame.
-    #[inline(always)]
-    pub const fn next(self) -> Self {
-        Frame(self.0 + 1)
-    }
-
-    /// Iterator over the range [self, end).
-    #[inline(always)]
-    pub fn range(self, end: Frame) -> FrameRange {
-        FrameRange { current: self, end }
-    }
-
-    /// Number of frames until `end`.
-    #[inline(always)]
-    pub fn frames_until(self, end: Frame) -> u64 {
-        end.0 - self.0
-    }
-
     /// Returns the start physical address of this frame.
     /// Alias for `start_address()` — provided for API consistency.
     #[inline(always)]
@@ -531,33 +298,6 @@ impl Frame {
     /// Frame corresponding to PFN 0 (null frame, never allocated).
     pub const NULL: Frame = Frame(0);
 }
-
-/// Iterator over a range of physical frames.
-pub struct FrameRange {
-    current: Frame,
-    end: Frame,
-}
-
-impl Iterator for FrameRange {
-    type Item = Frame;
-    #[inline(always)]
-    fn next(&mut self) -> Option<Frame> {
-        if self.current < self.end {
-            let f = self.current;
-            self.current = self.current.next();
-            Some(f)
-        } else {
-            None
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let count = (self.end.0 - self.current.0) as usize;
-        (count, Some(count))
-    }
-}
-
-impl ExactSizeIterator for FrameRange {}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PAGE FLAGS — Page protection flags / attributes
@@ -613,12 +353,12 @@ impl PageFlags {
 
     // ── Common combinations ────────────────────────────────────────────────
 
-    /// Executable kernel page: P + RW + G + NX disabled.
-    pub const KERNEL_CODE: PageFlags = PageFlags(Self::PRESENT.0 | Self::GLOBAL.0);
-
     /// R/W kernel data page, non-executable.
     pub const KERNEL_DATA: PageFlags =
         PageFlags(Self::PRESENT.0 | Self::WRITABLE.0 | Self::GLOBAL.0 | Self::NO_EXECUTE.0);
+
+    /// Kernel page that is only read.
+    pub const KERNEL_CONSTANTS: PageFlags = PageFlags(Self::PRESENT.0 | Self::GLOBAL.0 | Self::NO_EXECUTE.0);
 
     /// R/W user page, non-executable.
     pub const USER_DATA: PageFlags =
@@ -640,28 +380,11 @@ impl PageFlags {
     /// Empty page (not present).
     pub const EMPTY: PageFlags = PageFlags(0);
 
-    // ── Constructor ────────────────────────────────────────────────────────
-
-    #[inline(always)]
-    pub const fn new(bits: u64) -> Self {
-        PageFlags(bits)
-    }
-
-    #[inline(always)]
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-
     // ── Boolean operations ─────────────────────────────────────────────────
 
     #[inline(always)]
     pub const fn contains(self, other: PageFlags) -> bool {
         (self.0 & other.0) == other.0
-    }
-
-    #[inline(always)]
-    pub const fn intersects(self, other: PageFlags) -> bool {
-        (self.0 & other.0) != 0
     }
 
     #[inline(always)]
@@ -672,53 +395,6 @@ impl PageFlags {
     #[inline(always)]
     pub const fn clear(self, flag: PageFlags) -> Self {
         PageFlags(self.0 & !flag.0)
-    }
-
-    #[inline(always)]
-    pub const fn toggle(self, flag: PageFlags) -> Self {
-        PageFlags(self.0 ^ flag.0)
-    }
-
-    /// Checks if the page is present.
-    #[inline(always)]
-    pub const fn is_present(self) -> bool {
-        self.contains(Self::PRESENT)
-    }
-
-    /// Checks if the page is writable.
-    #[inline(always)]
-    pub const fn is_writable(self) -> bool {
-        self.contains(Self::WRITABLE)
-    }
-
-    /// Checks if the page is accessible from userspace.
-    #[inline(always)]
-    pub const fn is_user(self) -> bool {
-        self.contains(Self::USER)
-    }
-
-    /// Checks if the page is executable (NX not set).
-    #[inline(always)]
-    pub const fn is_executable(self) -> bool {
-        !self.contains(Self::NO_EXECUTE)
-    }
-
-    /// Checks if this is a huge page.
-    #[inline(always)]
-    pub const fn is_huge(self) -> bool {
-        self.contains(Self::HUGE_PAGE)
-    }
-
-    /// Checks if the page is CoW.
-    #[inline(always)]
-    pub const fn is_cow(self) -> bool {
-        self.contains(Self::COW)
-    }
-
-    /// Checks if the page is pinned in RAM.
-    #[inline(always)]
-    pub const fn is_pinned(self) -> bool {
-        self.contains(Self::PINNED)
     }
 }
 
@@ -819,40 +495,11 @@ pub enum ZoneType {
 }
 
 impl ZoneType {
-    /// Returns the total number of known zones.
-    pub const COUNT: usize = 5;
 
     /// Returns the numerical index of the zone.
     #[inline(always)]
     pub const fn index(self) -> usize {
         self as usize
-    }
-
-    /// Converts an index to ZoneType (None if invalid).
-    #[inline(always)]
-    pub const fn from_index(idx: usize) -> Option<ZoneType> {
-        match idx {
-            0 => Some(ZoneType::Dma),
-            1 => Some(ZoneType::Dma32),
-            2 => Some(ZoneType::Normal),
-            3 => Some(ZoneType::High),
-            4 => Some(ZoneType::Movable),
-            _ => None,
-        }
-    }
-
-    /// Determines the appropriate zone for a given physical address.
-    #[inline]
-    pub fn for_phys_addr(addr: PhysAddr) -> ZoneType {
-        use super::constants::{ZONE_DMA32_END, ZONE_DMA_END};
-        let a = addr.as_usize();
-        if a < ZONE_DMA_END {
-            ZoneType::Dma
-        } else if a < ZONE_DMA32_END {
-            ZoneType::Dma32
-        } else {
-            ZoneType::Normal
-        }
     }
 }
 
@@ -868,38 +515,20 @@ pub struct AllocFlags(u32);
 impl AllocFlags {
     /// No special flags.
     pub const NONE: AllocFlags = AllocFlags(0);
-    /// Do not block if memory is exhausted — returns Err immediately.
-    pub const NO_WAIT: AllocFlags = AllocFlags(1 << 0);
     /// Allocation for DMA (DMA zone < 16 MiB required).
     pub const DMA: AllocFlags = AllocFlags(1 << 1);
     /// DMA32 allocation (DMA32 zone < 4 GiB).
     pub const DMA32: AllocFlags = AllocFlags(1 << 2);
     /// Zero initialize pages before returning them.
     pub const ZEROED: AllocFlags = AllocFlags(1 << 3);
-    /// Urgent allocation (use emergency pool if needed).
-    pub const EMERGENCY: AllocFlags = AllocFlags(1 << 4);
-    /// Execute from an atomic context (no blocking allowed).
-    pub const ATOMIC: AllocFlags = AllocFlags(Self::NO_WAIT.0 | 1 << 5);
-    /// Guard page (never map into global TLB cache).
-    pub const GUARD: AllocFlags = AllocFlags(1 << 6);
     /// MOVABLE allocation (eligible for inter-node migration).
     pub const MOVABLE: AllocFlags = AllocFlags(1 << 7);
     /// Pin page in RAM (do not allow swap).
     pub const PIN: AllocFlags = AllocFlags(1 << 8);
 
     #[inline(always)]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    #[inline(always)]
     pub const fn contains(self, f: AllocFlags) -> bool {
         (self.0 & f.0) == f.0
-    }
-
-    #[inline(always)]
-    pub const fn set(self, f: AllocFlags) -> Self {
-        AllocFlags(self.0 | f.0)
     }
 
     /// Zone required by these flags.

@@ -66,8 +66,8 @@ pub trait AddressSpaceCloner: Send + Sync {
     /// Flushes TLB of an address space after CoW marking.
     fn flush_tlb_after_fork(&self, cr3: u64);
 
-    /// Releases a cloned address space (called on post-clone error).
-    fn free_addr_space(&self, addr_space_ptr: usize);
+    /// A process leaves its address space. The last one frees it.
+    fn leave_addr_space(&self, addr_space_ptr: usize);
 }
 
 pub struct KernelAddressSpaceCloner;
@@ -162,11 +162,19 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         unsafe { shootdown_user(PhysAddr::new(parent_cr3), TlbFlushType::All) };
     }
 
-    fn free_addr_space(&self, addr_space_ptr: usize) {
+    fn leave_addr_space(&self, addr_space_ptr: usize) {
         if addr_space_ptr == 0 {
             return;
         }
-        let addr_space = unsafe { Box::from_raw(addr_space_ptr as *mut UserAddressSpace) };
+        // SAFETY: from `Box::into_raw`, and alive as long as a process has it: the caller did until now.
+        let addr_space = unsafe {
+            if (*(addr_space_ptr as *const UserAddressSpace)).leave_to_others() {
+                return;
+            }
+            Box::from_raw(addr_space_ptr as *mut UserAddressSpace)
+        };
+        // Nobody can find it any more. Whoever has found it before may still copy.
+        addr_space.wait_remote_unpinned();
         unsafe {
             free_userspace_tables(addr_space.pml4_phys());
         }
@@ -478,6 +486,7 @@ fn release_leaf_frame(entry: PageTableEntry) {
 
 /// A teardown must never reduce to zero the count of a leaf
 /// still marked CoW.
+#[cfg(test)]
 #[inline]
 #[allow(dead_code)]
 fn cow_teardown_underflow(entry: PageTableEntry, remaining: u32) -> bool {

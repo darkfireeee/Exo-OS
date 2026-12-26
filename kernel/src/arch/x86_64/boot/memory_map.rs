@@ -24,7 +24,7 @@ use crate::exophoenix::ssr;
 use crate::memory::core::AllocError;
 use crate::memory::core::{AllocFlags, Frame, PageFlags, PhysAddr, ZoneType, HUGE_PAGE_SIZE, PAGE_SIZE, ZONE_DMA32_END};
 use crate::memory::physical::allocator::{
-    alloc_page, free_page, init_phase1_bitmap, init_phase2_free_region, init_phase2b_buddy_free_region,
+    init_phase1_bitmap, init_phase2_free_region, init_phase2b_buddy_free_region,
     init_phase3_slab_slub, init_phase4_numa, register_slab_page_provider, SlabPageProvider, BOOTSTRAP_BITMAP, BUDDY,
 };
 use crate::memory::physical::frame::descriptor::{FrameDescriptorTable, FRAME_DESCRIPTORS};
@@ -54,23 +54,6 @@ struct KernelSlabProvider;
 unsafe impl Sync for KernelSlabProvider {}
 
 impl SlabPageProvider for KernelSlabProvider {
-    fn get_page(&self) -> Result<PhysAddr, AllocError> {
-        match alloc_page(crate::memory::core::AllocFlags::NONE) {
-            Ok(frame) => Ok(frame.start_address()),
-            Err(AllocError::NotInitialized) => {
-                let frame = BOOTSTRAP_BITMAP.alloc_frame(crate::memory::core::AllocFlags::NONE)?;
-                Ok(frame.start_address())
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn put_page(&self, phys: PhysAddr) {
-        let frame = Frame::containing(phys);
-        if matches!(free_page(frame), Err(AllocError::NotInitialized)) {
-            BOOTSTRAP_BITMAP.free_frame(frame);
-        }
-    }
 }
 
 /// Static provider instance ('static lifetime required by slab).
@@ -82,16 +65,16 @@ impl FrameAllocatorForWalk for BootPageTableAllocator {
     fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, AllocError> {
         BOOTSTRAP_BITMAP.alloc_frame(flags)
     }
-
-    fn free_frame(&self, frame: Frame) {
-        BOOTSTRAP_BITMAP.free_frame(frame);
-    }
 }
 
 fn install_extended_physmap(phys_end: PhysAddr) {
     let pt_alloc = BootPageTableAllocator;
     let active = read_cr3();
-    let result = unsafe { install_fresh_high_physmap(active, phys_end.as_u64(), &pt_alloc) };
+    #[cfg(target_os = "none")]
+    let is_constant = super::high_half::constants();
+    #[cfg(not(target_os = "none"))]
+    let is_constant = |_| false;
+    let result = unsafe { install_fresh_high_physmap(active, phys_end.as_u64(), &pt_alloc, is_constant) };
     if result.is_err() {
         crate::arch::x86_64::halt_cpu();
     }
@@ -102,10 +85,13 @@ fn install_extended_physmap(phys_end: PhysAddr) {
     crate::memory::core::layout::set_physmap_limit(phys_end.as_u64());
 }
 
+/// `is_constant`: this page of the kernel cannot be written here either. Otherwise the map of the memory would be a second
+/// address, writable, for its code.
 unsafe fn install_fresh_high_physmap<A: FrameAllocatorForWalk>(
     active_pml4: PhysAddr,
     phys_size: u64,
     alloc: &A,
+    is_constant: impl Fn(u64) -> bool,
 ) -> Result<(), AllocError> {
     let pml4 = phys_to_table_mut(active_pml4);
     let mut offset = 0u64;
@@ -145,6 +131,7 @@ unsafe fn install_fresh_high_physmap<A: FrameAllocatorForWalk>(
                 if remaining >= HUGE_PAGE_SIZE as u64
                     && (virt & (HUGE_PAGE_SIZE as u64 - 1)) == 0
                     && phys.is_aligned(HUGE_PAGE_SIZE as u64)
+                    && !(offset..offset + HUGE_PAGE_SIZE as u64).step_by(PAGE_SIZE).any(&is_constant)
                 {
                     pd[vaddr.p2_index()] = PageTableEntry::from_page_flags(
                         Frame::containing(phys),
@@ -166,10 +153,9 @@ unsafe fn install_fresh_high_physmap<A: FrameAllocatorForWalk>(
                             break;
                         }
                         let tail_phys = PhysAddr::new(offset);
-                        pt[tail_vaddr.p1_index()] = PageTableEntry::from_page_flags(
-                            Frame::containing(tail_phys),
-                            PageFlags::KERNEL_DATA,
-                        );
+                        let rights = if is_constant(offset) { PageFlags::KERNEL_CONSTANTS } else { PageFlags::KERNEL_DATA };
+                        pt[tail_vaddr.p1_index()] =
+                            PageTableEntry::from_page_flags(Frame::containing(tail_phys), rights);
                         offset = offset.saturating_add(PAGE_SIZE as u64);
                     }
                 }
@@ -506,6 +492,8 @@ struct ExoBootInfo {
     ahci_controller_phys: u64, // offset 6416
     system_key: [u8; 32],      // offset 6424
     security_version: u64,     // offset 6456
+    has_disk_key: u64,         // offset 6464
+    disk_key: [u8; 32],        // offset 6472
 }
 
 /// The random numbers that exo-boot has collected, for the place of the kernel.
@@ -516,6 +504,32 @@ pub unsafe fn exoboot_random(boot_info_phys: u64) -> u64 {
     // SAFETY: caller's contract.
     let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
     boot_info.entropy.as_chunks().0.iter().fold(0, |all, part| all ^ u64::from_le_bytes(*part))
+}
+
+/// Gives them to the random generator, then erases them: they also tell where the kernel is.
+///
+/// # Safety
+/// As for [`exoboot_random`], and nobody else uses the structure.
+pub unsafe fn take_exoboot_random(boot_info_phys: u64) {
+    // SAFETY: caller's contract.
+    let entropy = unsafe { &mut (*(boot_info_phys as *mut ExoBootInfo)).entropy };
+    crate::security::crypto::rng_mix(entropy);
+    // SAFETY: a valid reference.
+    unsafe { core::ptr::write_volatile(entropy, [0; 64]) };
+}
+
+/// Takes the key of an encrypted root disk, and leaves nothing of it there.
+///
+/// # Safety
+/// As for [`take_exoboot_random`].
+pub unsafe fn take_exoboot_disk_key(boot_info_phys: u64) {
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &mut *(boot_info_phys as *mut ExoBootInfo) };
+    if boot_info.has_disk_key == 1 {
+        crate::fs::exofs_hal::encrypted_disk::keep_key(boot_info.disk_key);
+    }
+    boot_info.has_disk_key = 0;
+    exo_fscrypt::wipe(&mut boot_info.disk_key);
 }
 
 /// Key and security version for the programs of the system (`security::integrity_check::system_files`).

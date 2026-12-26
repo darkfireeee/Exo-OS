@@ -6,11 +6,10 @@
 pub mod cow;
 pub mod descriptor;
 pub mod operations;
+pub mod shared;
 pub mod tree;
 
-pub use cow::{cow_break, mark_vma_cow, CowBreakResult, CowFrameAllocator, COW_STATS};
-pub use descriptor::{ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags};
-pub use operations::{
-    find_gap, mprotect_vma, split_vma, validate_vma, MprotectResult, SplitResult, VmaAllocParams,
-};
-pub use tree::{VmaTree, VmaTreeIter, MAX_VMAS_PER_PROCESS};
+pub use cow::{mark_vma_cow};
+pub use descriptor::{FilePages, ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags};
+pub use operations::find_gap;
+pub use tree::{VmaTree, MAX_VMAS_PER_PROCESS};
