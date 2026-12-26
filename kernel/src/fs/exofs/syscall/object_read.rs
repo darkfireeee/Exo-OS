@@ -8,7 +8,7 @@
 
 use super::object_fd::OBJECT_TABLE;
 use super::validation::{
-    exofs_err_to_errno, validate_count, validate_fd, validate_offset, write_user_buf,
+    exofs_err_to_errno, validate_count, validate_offset, write_user_buf,
     CapabilityType, EFAULT, ENOMEM,
 };
 use crate::fs::exofs::cache::blob_cache::BlobSnapshot;
@@ -179,7 +179,7 @@ pub fn sys_exofs_object_read(
     cap_rights: u64,
 ) -> i64 {
     // 1. Validate basic arguments.
-    let fd_u32 = match validate_fd(fd) {
+    let fd_u32 = match super::validation::own_handle(fd) {
         Ok(f) => f,
         Err(e) => return e,
     };

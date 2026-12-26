@@ -73,10 +73,12 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
     let blob_id;
     if named_path::tree_available() {
         let create = args.flags & open_flags::O_CREAT != 0;
-        if create || open_flags::can_write(args.flags) {
-            named_path::check_may_change(path)?;
+        let found = named_path::find(path)?;
+        if let Some(found) = &found {
+            let write = open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0;
+            named_path::check_may_open(path, found, open_flags::can_read(args.flags), write)?;
         }
-        blob_id = match named_path::find(path)? {
+        blob_id = match found {
             Some(found) if named_path::is_directory(&found) => {
                 if open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0 {
                     return Err(ExofsError::WrongObjectKind);
@@ -87,7 +89,7 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
                 named_path::open_for_change(path, args.flags & open_flags::O_TRUNC == 0)?
             }
             Some(found) => found,
-            None if create => named_path::create(path, ObjectKind::File, 0)?,
+            None if create => named_path::create(path, ObjectKind::File, 0, args.mode)?,
             None => return Err(ExofsError::ObjectNotFound),
         };
     } else {
@@ -109,7 +111,8 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
         args.flags,
         persisted_size,
         args.epoch_id,
-        args.owner_uid,
+        // The program that asks: it does not open for somebody else.
+        0,
     )?;
 
     if args.flags & open_flags::O_TRUNC != 0 {
@@ -213,19 +216,16 @@ pub fn sys_exofs_object_open(
         }
     }
 
-    // 6. Write the fd to userspace if requested.
+    let fd = match super::validation::give_to_caller(fd, open_args.flags) {
+        Ok(fd) => fd,
+        Err(e) => return e,
+    };
+
+    // 6. Write the fd to userspace if requested. Without it, the file stays open for the program, as `pipe` does.
     if out_fd_ptr != 0 {
         if let Err(e) = super::validation::write_user_buf(out_fd_ptr, &fd.to_le_bytes()) {
-            // Close the fd before returning the error.
-            OBJECT_TABLE.close(fd);
             return e;
         }
-    }
-
-    let pid = crate::syscall::fast_path::syscall_current_pid();
-    if pid != 0 {
-        let fd_flags = crate::syscall::fs_bridge::fd::fd_table_flags(open_args.flags, open_args.flags);
-        let _ = crate::syscall::fs_bridge::fd::install_process_fd_at(pid, fd, fd as u64, fd_flags);
     }
 
     fd as i64

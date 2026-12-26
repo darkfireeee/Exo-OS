@@ -903,9 +903,9 @@ pub fn fs_truncate(path: &[u8], length: u64, pid: u32) -> Result<i64, FsBridgeEr
     if let Some(place) = removable::find(path, true) {
         return removable::set_size(&place, length, pid);
     }
-    let _ = pid;
     let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
+    check_content_change(&normalized_path, &path_entry(&normalized_path)?.0, pid)?;
     let blob_id = blob_to_change(&normalized_path, true, pid)?;
     resize_regular_blob(blob_id, length)?;
     Ok(0)

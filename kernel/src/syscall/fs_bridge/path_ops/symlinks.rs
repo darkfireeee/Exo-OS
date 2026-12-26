@@ -4,6 +4,7 @@ use super::super::*;
 use super::resolution::*;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
+use crate::fs::exofs::posix_bridge::file_mode::S_IFLNK;
 use crate::fs::exofs::path::symlink::{is_valid_symlink_target, register_symlink};
 use crate::fs::exofs::syscall::blob_names;
 use crate::syscall::validation::copy_to_user;
@@ -17,7 +18,6 @@ pub fn fs_symlink(target: &[u8], linkpath: &[u8], pid: u32) -> Result<i64, FsBri
     if removable::find(linkpath, false).is_some() {
         return Err(FsBridgeError::OpNotPermitted);
     }
-    let _ = pid;
     if !is_valid_symlink_target(target) {
         return Err(FsBridgeError::Invalid);
     }
@@ -34,10 +34,12 @@ pub fn fs_symlink(target: &[u8], linkpath: &[u8], pid: u32) -> Result<i64, FsBri
 
     let (parent_path, leaf) = split_parent_and_leaf(&normalized_link)?;
     ensure_directory_exists(&parent_path)?;
+    check_name_change(&normalized_link, None, pid)?;
     let blob_id = allocate_fresh_file_blob(&normalized_link)?;
     BLOB_CACHE
         .insert_dirty(blob_id, target.to_vec())
         .map_err(exofs_to_bridge_error)?;
+    set_up_new_file(blob_id, S_IFLNK | 0o777, pid);
     register_symlink(&blob_id_to_object_id(blob_id), target).map_err(exofs_to_bridge_error)?;
     name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_SYMLINK)?;
     Ok(0)

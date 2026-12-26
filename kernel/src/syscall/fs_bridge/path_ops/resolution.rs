@@ -421,6 +421,7 @@ pub fn resolve_path_with_symlinks(
     let mut idx = 0usize;
 
     ensure_root_directory()?;
+    let walker = Walker::new(crate::syscall::fast_path::syscall_current_pid());
 
     while idx < pending.len() {
         let comp = pending.as_slice()[idx].clone();
@@ -428,6 +429,7 @@ pub fn resolve_path_with_symlinks(
             // ExoFS knows nothing of what follows, and there are no links there.
             return path_buf_to_bytes(&pending);
         }
+        walker.enter(&directory)?;
         let (blob_id, kind) = match find_in_directory(&directory, &comp)? {
             Some(entry) => entry,
             None => {

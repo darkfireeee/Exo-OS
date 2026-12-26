@@ -16,6 +16,7 @@ mod registers;
 mod scaling;
 mod security_and_phoenix;
 mod short_calls;
+mod side_doors;
 mod streams;
 mod threads;
 mod timers;

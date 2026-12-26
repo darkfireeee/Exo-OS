@@ -981,7 +981,6 @@ pub fn fs_link_with_follow(
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
-    let _ = pid;
     // From here to the end, no other program changes a name.
     let _names = crate::fs::exofs::syscall::blob_names::lock_names();
     if removable::find(old_path, follow_last).or_else(|| removable::find(new_path, false)).is_some() {
@@ -1003,6 +1002,11 @@ pub fn fs_link_with_follow(
 
     let (new_parent, new_leaf) = split_parent_and_leaf(&new_normalized)?;
     ensure_directory_exists(&new_parent)?;
+    check_name_change(&new_normalized, None, pid)?;
+    // A name keeps the file for ever, even once its owner has removed it.
+    if !may_change_rights(&src_blob_id, pid) {
+        check_open(&src_blob_id, true, true, pid)?;
+    }
     // Recorded first: from now on, removing one name must look for the other.
     note_hard_link(src_blob_id);
     upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;

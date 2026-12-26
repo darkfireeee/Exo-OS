@@ -229,8 +229,11 @@ pub fn sys_exofs_relation_query(
             Err(_) => return EFAULT,
         };
 
-    // FIX-SEC-T0.4: fake verify_cap removed; relation query, gated in TIER 1.
     let _ = cap_rights;
+    let source = crate::fs::exofs::core::BlobId(args.source_id);
+    if let Err(e) = super::captable::check_object_cap_blob(&source, crate::fs::exofs::core::rights::RIGHT_READ) {
+        return e;
+    }
 
     let rels = match query_relations(&args) {
         Ok(v) => v,

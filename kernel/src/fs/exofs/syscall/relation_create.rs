@@ -9,6 +9,7 @@ use super::validation::{
     EFAULT,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+use crate::fs::exofs::core::rights;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
@@ -316,8 +317,12 @@ pub fn sys_exofs_relation_create(
             return e;
         }
     }
-    // FIX-SEC-T0.4: fake verify_cap removed; relation by path, gated in TIER 1.
     let _ = cap_rights;
+    // Both ends are identifiers that anybody can write: the program must have opened them.
+    let may = |id: &[u8; 32], right| super::captable::check_object_cap_blob(&BlobId(*id), right);
+    if let Err(e) = may(&args.source_id, rights::RIGHT_WRITE).and_then(|()| may(&args.target_id, rights::RIGHT_READ)) {
+        return e;
+    }
     let rel = match create_relation(
         &args.source_id,
         &args.target_id,

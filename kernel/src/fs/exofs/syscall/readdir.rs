@@ -17,7 +17,7 @@
 
 use super::object_fd::OBJECT_TABLE;
 use super::validation::{
-    exofs_err_to_errno, kernel_struct_to_bytes, validate_fd, validate_user_ptr, write_user_buf,
+    exofs_err_to_errno, kernel_struct_to_bytes, validate_user_ptr, write_user_buf,
     EINVAL, EXOFS_LIST_MAX, EXOFS_NAME_MAX,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
@@ -237,13 +237,12 @@ pub fn sys_exofs_readdir(
         return e;
     }
     // Validate fd
-    let fd32 = match validate_fd(fd) {
+    let fd32 = match super::validation::own_handle(fd) {
         Ok(f) => f,
         Err(e) => return e,
     };
 
-    // FIX-SEC-T0.4: fake conditional verify_cap removed (bypassable with cap_rights=0);
-    // directory listing, gated in TIER 1 (default-deny policy).
+    // The directory was opened by the program itself: that is where its rights were looked at.
     let _ = cap_rights;
 
     // Compute max number of entries (bounded by EXOFS_LIST_MAX)

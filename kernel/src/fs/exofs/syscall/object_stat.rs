@@ -213,7 +213,10 @@ pub fn sys_exofs_object_stat(
     // FIX-SEC-T0.4: the bogus `cap_rights` arg is ignored; authority comes from the cap.
     let _ = cap_rights;
     let result = if f & stat_flags::USE_FD != 0 {
-        let fd = fd_or_path as u32;
+        let fd = match super::validation::own_handle(fd_or_path) {
+            Ok(fd) => fd,
+            Err(e) => return e,
+        };
         // STAT cap required on the fd's object (always present after an open).
         if let Err(e) = super::captable::check_fd(fd, CapabilityType::ExoFsObjectStat) {
             return e;

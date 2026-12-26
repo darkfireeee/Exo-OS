@@ -4,6 +4,7 @@
 //! handled by `syscall/fs_bridge`. Until that layer is started (early boot, tests of the
 //! object store alone) there is no tree, and a path is only the key of a blob.
 
+use super::attributes;
 use super::object_create::ObjectKind;
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
@@ -69,11 +70,14 @@ pub(super) fn fresh_blob(path: &[u8]) -> ExofsResult<BlobId> {
     fs_bridge::allocate_fresh_file_blob(path).map_err(from_bridge)
 }
 
-/// Refuses changes in the directories of the system to ordinary programs, like the
-/// POSIX calls do.
-pub(super) fn check_may_change(path: &[u8]) -> ExofsResult<()> {
-    let path = fs_bridge::resolve_path_with_symlinks(path, true, true).map_err(from_bridge)?;
-    fs_bridge::check_fs_mutation_access(&path, syscall_current_pid()).map_err(from_bridge)
+/// Refuses to open an existing object to those who may not, like the POSIX calls do.
+pub(super) fn check_may_open(path: &[u8], blob: &BlobId, read: bool, write: bool) -> ExofsResult<()> {
+    let pid = syscall_current_pid();
+    if write {
+        let path = fs_bridge::resolve_path_with_symlinks(path, true, false).map_err(from_bridge)?;
+        fs_bridge::check_fs_mutation_access(&path, pid).map_err(from_bridge)?;
+    }
+    fs_bridge::check_open(blob, read, write, pid).map_err(from_bridge)
 }
 
 /// Blob to change when an existing file is opened for writing, see
@@ -86,12 +90,14 @@ pub(super) fn open_for_change(path: &[u8], keep_content: bool) -> ExofsResult<Bl
     Ok(blob_id)
 }
 
-/// Creates an object under a new name. The names must be locked, and the name must not
-/// exist. A symbolic link gets its target when it is written.
-pub(super) fn create(path: &[u8], kind: ObjectKind, size: usize) -> ExofsResult<BlobId> {
+/// Creates an object under a new name, for the program that asks. The names must be locked, and the name must not
+/// exist. A symbolic link gets its target when it is written. `mode`: as for `open`, 0 for the usual one.
+pub(super) fn create(path: &[u8], kind: ObjectKind, size: usize, mode: u32) -> ExofsResult<BlobId> {
     let path = fs_bridge::resolve_path_with_symlinks(path, true, true).map_err(from_bridge)?;
     let (parent, leaf) = fs_bridge::split_parent_and_leaf(&path).map_err(from_bridge)?;
     fs_bridge::ensure_directory_exists(&parent).map_err(from_bridge)?;
+    let pid = syscall_current_pid();
+    fs_bridge::check_name_change(&path, None, pid).map_err(from_bridge)?;
     let blob_id = fresh_blob(&path)?;
     if kind == ObjectKind::Directory {
         fs_bridge::insert_empty_directory(blob_id, &parent).map_err(from_bridge)?;
@@ -103,6 +109,11 @@ pub(super) fn create(path: &[u8], kind: ObjectKind, size: usize) -> ExofsResult<
         content.resize(size, 0);
         BLOB_CACHE.insert_dirty(blob_id, content)?;
     }
+    let mode = match kind {
+        ObjectKind::Directory => attributes::S_IFDIR | fs_bridge::cwd::apply_umask(mode, 0o777, pid),
+        _ => attributes::S_IFREG | fs_bridge::cwd::apply_umask(mode, 0o666, pid),
+    };
+    fs_bridge::set_up_new_file(blob_id, mode, pid);
     fs_bridge::name_new_blob(&parent, &leaf, blob_id, entry_kind(kind)).map_err(from_bridge)?;
     if kind != ObjectKind::Directory {
         fs_bridge::note_written_file(&path, blob_id);

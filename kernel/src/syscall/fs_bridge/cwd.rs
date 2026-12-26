@@ -150,6 +150,7 @@ pub fn fs_chdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if kind != PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::NotDir);
     }
+    Walker::new(pid).enter(&blob_id)?;
     register_dir_path(blob_id, &normalized_path);
     set_cwd(pid, normalized_path)
 }
