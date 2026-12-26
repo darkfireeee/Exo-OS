@@ -9,13 +9,13 @@
 //! - `dispatch.rs`: Zero-Trust confinement, capability validation, opcode dispatch, and ExoPhoenix wake.
 //! - `owners.rs`: Clients under a name that never serves twice; keys of those that ended or are in quarantine are destroyed.
 //! - `keystore.rs`: Opaque generation-tagged key storage with DoD 5220.22-M shredding.
-//! - `xchacha20.rs`: XChaCha20-Poly1305 AEAD (`chacha20poly1305`) with BLAKE3-conditioned reseeding.
+//! - `derive.rs`: Keys made from what a client gives, bound to the server, to the client and to their use.
+//! - `xchacha20.rs`: XChaCha20-Poly1305 AEAD (`chacha20poly1305`) with random nonces.
 //! - `verify.rs`: Streaming strict Ed25519 verification (`verify_strict`) with timeout eviction.
-//! - `tls.rs` & `tls_handler.rs`: `ExoIPC-KX` internal X25519 + BLAKE3-KDF + XChaCha20-Poly1305 sessions.
-//! - `pki.rs`: Internal Ed25519 PKI chain and CRL validation anchored at `ROOT_CERTIFICATE`.
+//! - `tls_server_key.rs`: The key of the TLS server, that signs nothing else.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use exo_crypto_server::{dispatch, keystore, owners, tls, verify, wire, xchacha20};
+use exo_crypto_server::{dispatch, keystore, owners, verify, wire};
 use exo_syscall_abi as syscall;
 
 use dispatch::{handle_request, runtime_pid, send_reply, IPC_RECV_TIMEOUTS, RUNTIME_PID};
@@ -45,7 +45,6 @@ fn run_periodic_maintenance() {
         let _ = owners::forget_lost(&dispatch::LIVE_HOOKS);
     }
     let _ = keystore::expire_check();
-    let _ = tls::cleanup_expired_sessions();
     let _ = verify::expire_verify_contexts();
 }
 
@@ -60,9 +59,7 @@ pub extern "C" fn _start() -> ! {
     if pid > 0 {
         RUNTIME_PID.store(pid as u32, Ordering::Release);
     }
-    xchacha20::xchacha20_init();
     keystore::keystore_init();
-    tls::tls_init();
     verify::clear_all_verify_contexts();
 
     if !syscall::register_endpoint(b"crypto_server", CRYPTO_SERVER_ENDPOINT) {
@@ -114,14 +111,14 @@ pub extern "C" fn _start() -> ! {
             if recv_bytes >= 16 && req.reply_endpoint != 0 {
                 let mut err_reply = CryptoReply::new(CRYPTO_ERR_ARGS);
                 err_reply.sender_pid = runtime_pid();
-                send_reply(req.reply_endpoint, &err_reply);
+                send_reply(&req, &err_reply);
             }
             wipe_crypto_request(&mut req);
             continue;
         }
 
         let mut reply = handle_request(&req);
-        send_reply(req.reply_endpoint, &reply);
+        send_reply(&req, &reply);
         wipe_crypto_reply_data(&mut reply);
         wipe_crypto_request(&mut req);
 
