@@ -65,20 +65,18 @@ Exo-OS uses **six separate lockfile-pinned Cargo workspaces** to isolate `#![no_
 
 ---
 
-## 3. Actual Servers in `servers/` (21 crates)
+## 3. Actual Servers in `servers/` (19 crates)
 
 Every directory under `servers/` is a member of the root `Cargo.toml` workspace (system servers run in logical Stratum 1 / hardware DPL 3):
 
 | Server Directory | Role |
 | :--- | :--- |
 | `audio_server` | Intel HDA audio server (Stratum 1 Wave 4) |
-| `crypto_server` | Cryptographic primitives (XChaCha20-Poly1305, Ed25519, BLAKE3, internal `ExoIPC-KX`) |
+| `crypto_server` | Cryptographic primitives (XChaCha20-Poly1305, Ed25519, BLAKE3) |
 | `device_server` | Hardware device enumeration and management |
 | `exo_compositor` | Stratum 2 isolated Wayland & desktop compositor (`std`, zero MMIO) |
-| `exo_shield` | NGAV module, AI containment, behavioral monitoring & forensics |
+| `exo_shield` | Confines the programs that look for a hole, and tells people |
 | `exosh` | Interactive user console and shell (`std` + `wayland-rs`) |
-| `ext_server` | ext filesystem server |
-| `fat_server` | FAT filesystem server |
 | `fb_server` | Stratum 1 framebuffer MMIO guardian & emergency VT100 console |
 | `init_server` | PID 1 root supervisor, DAG service orchestration, fault recovery |
 | `input_server` | Keyboard and mouse event multiplexer |
@@ -93,7 +91,7 @@ Every directory under `servers/` is a member of the root `Cargo.toml` workspace 
 | `vfs_server` | Virtual File System bridged over ExoFS |
 | `virtio_drivers` | VirtIO control plane & VirtIO-GPU scanout/flush |
 
-*(Note: `syscall_abi` is a shared ABI library crate under `servers/`, while the remaining 20 entries are server/shell binaries. `ps2_driver`, `loopback_driver`, `e1000_driver`, and `virtio_net_driver` live under `drivers/` rather than `servers/`.)*
+*(Note: `syscall_abi` is a shared ABI library crate under `servers/`, while the remaining 18 entries are server/shell binaries. `ps2_driver`, `loopback_driver`, `e1000_driver`, and `virtio_net_driver` live under `drivers/` rather than `servers/`.)*
 
 ---
 

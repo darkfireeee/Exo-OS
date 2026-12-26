@@ -95,7 +95,7 @@ Ordre proposé, du plus exposé au moins exposé :
 
 1. Appels système : **231 servis directement**, plus 20 par la couche POSIX.
 2. Mémoire : pagination, copie sur écriture, `mmap`, partage entre processus.
-3. Messages entre serveurs : 122 routes autorisées, et tous les couples qui doivent être refusés.
+3. Messages entre serveurs : 101 routes autorisées, et tous les couples qui doivent être refusés.
 4. Démarrage : `exo-boot`, carte mémoire, ACPI, plusieurs modèles de processeur.
 5. Réseau, avec la nouvelle pile.
 

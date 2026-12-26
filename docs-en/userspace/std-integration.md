@@ -25,22 +25,24 @@ The compiler target specification (`x86_64-unknown-exo.json`, replicated in `tar
 - **`has-thread-local`**: `true` (native `#[thread_local]` via `%fs`, `initial-exec` model)
 - **`panic-strategy`**: `"abort"`
 - **Linker flags (`rust-lld`)**:
-  - `--no-pie`
+  - `--pie`, `--pack-dyn-relocs=relr`: the kernel draws the place of each program, that puts the real addresses in its constants before its first line, then closes them (`runtime::settle`; `exo-srv-rt/src/entry.rs` for the servers)
   - `--gc-sections`
   - `-z separate-loadable-segments` (ensures every `PT_LOAD` segment has a 4 KiB-aligned file offset for safe demand paging)
-  - `--image-base=0x0000010000000000`
+- **Stacks**: every function that has an array ends with a guard (`-Z stack-protector=strong` in `.cargo/config.toml`) whose value the kernel draws for each program, and a page that nobody can touch ends each stack.
+
+`targets/x86_64-unknown-exo-fixed.json` makes programs that cannot be moved. Nothing of the system is one: it tests that the kernel starts them.
 
 ---
 
 ## 3. Kernel (Ring 0) Support for `std`
 
 1. **Static TLS (`PT_TLS`) and `GenericTcb` (`%fs:0`)** (`kernel/src/fs/elf_loader_impl/mod.rs`):
-   - The ELF loader allocates the initial TLS region at `0x0000_7FFF_FF50_0000`.
+   - The ELF loader draws the place of the initial TLS region, as it does for the program, the stack and what `mmap` gives (`loader.rs`).
    - `.tdata` and `.tbss` live at negative offsets from `tls_base` (x86_64 Variant II ABI).
    - `GenericTcb` at `tls_base` (`MSR_FS_BASE`) holds `tls_end` (`%fs:0`), `tls_len` (`%fs:8`), self-pointer `tcb_ptr` (`%fs:16`), `tcb_len` (`%fs:24` = 4096), and `os_specific` (`%fs:32` = `SignalTcb` virtual address).
 
 2. **Shared `SignalTcb` Page (`AT_SIGNAL_TCB = 51`)**:
-   - Mapped per process with `VmaFlags::DONTEXPAND` at `0x0000_7FFF_FF60_0000 + kaslr_offset`.
+   - Mapped per process with `VmaFlags::DONTEXPAND`, at a random distance below the TLS region.
    - Enables **0-syscall `sigaction`** via `LOCK CMPXCHG16B` on 16-byte-aligned `SigActionSlot` entries.
    - Enables **0-syscall `sigprocmask`** via `AtomicU64`.
    - Ring 0 signal delivery (`kernel/src/process/signal/delivery.rs`) saves/restores FPU/SSE state (`fxsave64`/`fxrstor64`) before invoking `exo_sigreturn_trampoline` (`SYS_RT_SIGRETURN = 15`).

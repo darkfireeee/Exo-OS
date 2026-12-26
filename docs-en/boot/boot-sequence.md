@@ -124,7 +124,7 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 
 ### Effective Dependency Waves (from `service_table.rs`)
 
-> **Doc vs. Code Note**: `BOOT_SEQUENCE_STRATA.md` listed 18 services with older names (`ipc_broker`, `ahci_server`, `nvme_server`, `fat_server`). The actual `CANONICAL_SERVICES` table contains **20** services (`SERVICE_COUNT = 20`) and includes `fb_server`, `ps2_driver`, `e1000_driver`, `virtio_net_driver`, `loopback_driver`, and `exo_compositor`. Note also that `STRATA-SEC-01` is enforced: `exosh` explicitly depends on `exo_shield`.
+> **Doc vs. Code Note**: `BOOT_SEQUENCE_STRATA.md` listed 18 services with older names. The actual `CANONICAL_SERVICES` table contains **20** services (`SERVICE_COUNT = 20`) and includes `fb_server`, `ps2_driver`, `e1000_driver`, `virtio_net_driver`, `loopback_driver`, and `exo_compositor`. Note also that `STRATA-SEC-01` is enforced: `exosh` explicitly depends on `exo_shield`.
 
 | Wave | Service | Binary | Critical | Timeout | Required Dependencies | Optional Dependencies |
 |------|---------|--------|----------|---------|-----------------------|-----------------------|

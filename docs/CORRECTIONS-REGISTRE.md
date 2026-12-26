@@ -442,6 +442,61 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 
 ---
 
+### Sécurité en tout point (décembre 2026)
+
+Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le démarrage ont été relus, l'attaque d'abord. Les attaques vivent dans `VAR-46`, `VAR-47`, `run_user_session_check.py` et `run_verified_boot.py`.
+
+**Plus de compte tout-puissant**
+
+- [x] **SEC-36 · CRITICAL · Exécuté — Tous les programmes tournaient avec l'utilisateur 0**, serveurs compris : un programme pouvait remplacer un serveur, l'arrêter, ou prendre son rôle.
+  *Corrigé :* chaque serveur a son utilisateur, la console celui d'une personne, et l'utilisateur 0 n'a plus aucun pouvoir dans un noyau normal. Le rôle d'un serveur est annoncé par `init` avant son lancement (`SYS_EXO_SERVICE_BEGIN`), et ne passe jamais à un autre programme.
+- [x] **SEC-37 · MAJOR · Exécuté — Changer le système demandait d'être `root`.**
+  *Corrigé :* `admin` donne un jeton à une commande, pour un seul droit (réglages, programmes ou disque) et 15 minutes au plus. Mot de passe : Argon2id, et une attente après trois erreurs. Un programme de l'utilisateur lancé avec le jeton ne l'a pas.
+- [x] **SEC-38 · MAJOR · Exécuté — Bell-LaPadula et Biba étaient calculés sur des niveaux inventés.**
+  *Corrigé :* le niveau est enregistré avec chaque fichier, et vérifié à chaque ouverture : on ne lit pas plus secret que soi, on n'écrit pas plus sûr que soi (`fs_bridge/rights.rs`).
+- [x] **SEC-39 · MINOR · Exécuté — N'importe quel programme voyait la liste et le temps de travail de tous les autres.** *Corrigé :* un programme voit ceux de son utilisateur ; la console et le bureau montrent tout aux personnes.
+
+**Noyau**
+
+- [x] **CPU-17 · CRITICAL · Exécuté — Un programme pouvait faire revenir le noyau à une adresse impossible** (gestionnaire de signal, pile de `rt_sigreturn`), et l'arrêter. *Corrigé :* un seul point de retour, qui vérifie.
+- [x] **MEM-21 · CRITICAL · Exécuté — `clone` avec la mémoire partagée laissait un programme utiliser une mémoire déjà rendue**, et la mémoire partagée anonyme n'était jamais rendue. *Corrigé :* la mémoire a un compteur de propriétaires.
+- [x] **MEM-22 · MAJOR · Lu + test unitaire — Le code du noyau, protégé à son adresse, restait modifiable par la carte de toute la mémoire.** *Corrigé :* il est en lecture seule là aussi (`high_half.rs`, `memory_map.rs`).
+- [x] **MEM-23 · MAJOR · Exécuté — Les programmes étaient toujours aux mêmes adresses**, sans témoin de pile ni tables figées. *Corrigé :* places tirées au sort pour tout (programme, pile, `mmap`, zone de fil), témoins dans chaque programme, tables en lecture seule après le lancement, page de garde sous chaque pile.
+- [x] **SEC-40 · MAJOR · Exécuté — Un jeton retiré pouvait revenir à la vie, et en cacher d'autres**, dans la table des droits. *Corrigé :* une place rendue reste marquée. Test : `a_table_that_has_lost_tokens_still_finds_the_others`.
+- [x] **SEC-41 · MAJOR · Exécuté — Les tables partagées (messages, sockets, verrous, `epoll`) pouvaient être remplies par un seul programme.** *Corrigé :* un quota par programme, et les dernières places gardées pour les services.
+- [x] **SEC-42 · MAJOR · Lu — Sans générateur dans le processeur, les nombres « aléatoires » venaient de l'horloge seule.** *Corrigé :* un seul générateur, nourri aussi par `exo-boot` et par une graine gardée d'un démarrage à l'autre.
+- [x] **SEC-47 · MINOR · Exécuté — Un fichier qui n'est pas un programme répondait `EINVAL`** au lieu de `ENOEXEC`, et le shell lançait des scripts depuis `/tmp`, où rien ne doit se lancer. *Corrigé.*
+
+**Fichiers**
+
+- [x] **FS-45 · CRITICAL · Exécuté — Un dossier pouvait être ouvert en écriture et réécrit**, un lien donnait accès à un fichier du système, et un message mal formé bloquait un socket. *Corrigé.* Attaques : `VAR-46`.
+- [x] **FS-46 · MAJOR · Test unitaire — Les droits d'un objet ouvert par les appels d'ExoFS restaient après sa fermeture**, et l'ouvrir une seconde fois pour lire retirait à la première le droit d'écrire. *Corrigé :* les droits s'ajoutent tant que l'objet est ouvert, et partent avec le dernier fichier (`captable.rs`).
+- [x] **FS-47 · MAJOR · Exécuté — Avec les deux copies du catalogue abîmées, un dossier pouvait perdre son nom** alors que l'autre copie le connaissait : ses fichiers partaient dans `/lost+found`. *Corrigé :* entre deux identifiants, le bon est celui qu'un dossier cite. Test : chaque identifiant abîmé tour à tour.
+- [x] **FS-48 · MINOR · Lu — Les réglages signés n'étaient vérifiés qu'à l'ouverture POSIX.** *Corrigé :* les appels d'ExoFS les vérifient aussi.
+
+**ExoShield**
+
+- [x] **SEC-43 · MAJOR · Lu — 27 000 lignes d'ExoShield ne recevaient aucune donnée** : antivirus, apprentissage, pare-feu, DNS, bac à sable. Les règles restantes punissaient aussi le shell pour les erreurs de ses enfants. *Corrigé :* environ 900 lignes, une règle par danger réel (`judge.rs`) : portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, programme non signé. Les points s'oublient avec le temps, les serveurs ne sont jamais punis pour autrui, et `exo shield` montre pourquoi un programme est enfermé.
+
+**Réseau et pilotes**
+
+- [x] **SEC-44 · MAJOR · Test unitaire — Un programme entendait tous les inconnus du réseau** dès qu'il ouvrait un port UDP. *Corrigé :* il entend ceux à qui il a le droit d'écrire ; les autres seulement s'il a le droit d'écouter (`PolicyGate::may_hear`).
+- [x] **SEC-45 · MINOR · Lu — Les pilotes des cartes réseau obéissaient à tout service.** *Corrigé :* au serveur réseau seulement (`OnlyFrom`).
+- [x] **SEC-46 · MINOR · Lu — Le terminal du bureau affichait des adresses réseau inventées**, et un programme sans fin le bloquait. *Corrigé.*
+
+**Code retiré**
+
+- [x] **Le noyau passe de 260 000 à 149 000 lignes.** Tout ce que rien n'appelait est parti, avec 13 bibliothèques externes ; le compilateur a fait la liste, et chaque test retiré a été rapproché de la fonction disparue qu'il testait. Sont partis aussi : les pilotes NVMe, SATA et VGA jamais lancés (le noyau a les siens), `fat_server`, `ext_server`, et 186 vieux scripts de débogage.
+
+**Limites connues**
+
+- Les serveurs rangent encore des objets sous le numéro d'un processus. Il ne ressert qu'après 32 768 autres, et seuls les services peuvent leur écrire.
+- Une promesse de `pledge` faite après l'ouverture d'un socket ne ferme pas ce socket.
+- Un programme peut afficher une fausse question de mot de passe : rien ne la distingue de celle du shell.
+- Les clés de protection (`exoveil.rs`) et les piles fantômes (`exocage.rs`) ne protègent encore aucune page.
+
+---
+
 ## 7. Documentation
 
 - [x] **DOC-01 · MAJOR —** `docs/PITCH_ONE_PAGER.md:3` annonce encore « A formally verified, capability-based microkernel ».

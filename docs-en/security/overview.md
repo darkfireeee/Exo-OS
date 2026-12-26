@@ -7,7 +7,7 @@ Exo-OS implements a defense-in-depth security model combining verified boot, har
 > | Component | Location | Privilege / Scope | Responsibility |
 > |---|---|---|---|
 > | **ExoShield v1.0 (kernel)** | `kernel/src/security/exo*.rs` | Ring 0 (boot & runtime) | Hardware invariants (IOMMU, PKS), temporal capabilities, chained P0 ledger, NMI watchdog |
-> | **`exo_shield` server** | `servers/exo_shield/` | Logical Stratum 1 (DPL 3), IPC endpoint `10` | NGAV scan engine, signature updates, behavioral/ML detection, quarantine, forensics |
+> | **`exo_shield` server** | `servers/exo_shield/` | Logical Stratum 1 (DPL 3), IPC endpoint `10` | Remembers who is refused things, confines the programs that look for a hole, and tells people |
 > | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0 dual-kernel (A/B) | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
 
 See also:
@@ -66,7 +66,7 @@ Signing workflow (`tools/kernel_signer` / `Makefile`):
 kernel/src/security/
 ├── mod.rs                # Facade, SECURITY_READY atomic flag, re-exports
 ├── lifecycle.rs          # security_init(), periodic checks, ProductionSecurityStatus
-├── ipc_policy.rs         # 122-route default-deny inter-service IPC allowlist
+├── ipc_policy.rs         # 101-route default-deny inter-service IPC allowlist
 ├── shield_feed.rs        # Non-blocking 256-entry ring buffer kernel → exo_shield
 ├── access_control/       # ObjectKind mapping and access checker
 ├── audit/                # Operational ring-buffer audit logger + syscall audit
@@ -126,13 +126,13 @@ Exo-OS enforces capabilities using two distinct, real tables:
 ### Zero Trust & `pledge()`
 
 - `kernel/src/security/zero_trust/process_state.rs` maintains a lock-free `[AtomicU64; 1024]` per-PID restriction store (monotonic, inherited on `fork()`, cleared on PID recycle).
-- `syscall/dispatch.rs` calls `context_for_caller(pid, tid)` instead of using a static permissive context.
+- The dispatcher (`syscall/dispatch/`) calls `context_for_caller(pid, tid)` instead of using a static permissive context.
 - Enforced syscall restrictions map to `NO_FORK`, `NO_EXEC`, `NO_NETWORK`, and `NO_PROCESS_CREATE`, returning `DenyAndAudit` and logging to `security::audit`.
 - `SYS_EXO_PLEDGE` (`324`) lets userspace processes monotonically drop `PROC`, `EXEC`, and `INET` promises.
 
 ### IPC Policy Allowlist (`kernel/src/security/ipc_policy.rs`)
 
-- Enforces a compile-time allowlist of **122 authorized `(src_class → dst_class)` routes** (default-deny, verified 1:1 against `servers/ipc_router/src/exocordon.rs` by `tools/check_ipc_policy_mirror.py`).
+- Enforces a compile-time allowlist of **101 authorized `(src_class → dst_class)` routes** (default-deny, verified 1:1 against `servers/ipc_router/src/exocordon.rs` by `tools/check_ipc_policy_mirror.py`).
 - Denials are audited to `ExoLedger` and return `EACCES`.
 - `register_service_class` prevents dynamic PIDs from impersonating `Init` or `Broker`.
 
@@ -142,25 +142,19 @@ Exo-OS enforces capabilities using two distinct, real tables:
 
 ### Kernel Cryptography (`kernel/src/security/crypto/`)
 
-Submodules:
-- `blake3.rs` — 256-bit BLAKE3 hash, keyed MAC, and `derive_key` mode (`blake3` crate).
-- `kdf.rs` — HKDF-BLAKE3 and RFC 5869 HKDF helpers (`hkdf`, `hmac`, `sha2` with `force-soft`).
-- `x25519.rs` — X25519 Diffie-Hellman (`x25519-dalek`).
-- `ed25519.rs` — Ed25519 signing and strict verification (`ed25519-dalek`, `verify_strict`).
-- `rng.rs` — Multi-source CSPRNG (`RDSEED × 4`, `RDRAND × 6`, TSC jitter, stack pointer) conditioned with BLAKE3 and expanded via ChaCha20.
-- `xchacha20_poly1305.rs` — Pure-`u32` RFC 8439 ChaCha20/XChaCha20 stream cipher + BLAKE3 MAC.
-- `aes_gcm.rs` — Software AES-256-GCM fallback with runtime AES-NI detection.
+- `blake3.rs` — BLAKE3: hash, keyed MAC and `derive_key` (`blake3` crate).
+- `rng.rs` — the only random generator: `RDSEED` and `RDRAND`, what `exo-boot` has collected, the seed kept from the last start and uneven delays, mixed with BLAKE3; ChaCha20 gives the numbers, and its key changes each time.
 
-ExoFS at-rest encryption uses the shared `libs/exo-fscrypt/` crate (`argon2` Argon2id KDF + pure-`u32` XChaCha20 + BLAKE3 MAC), shared identically with `exofs-mkroot`. The MAC protects the wrapped volume key only, not file contents. **It is not active today:** nothing calls `unlock_encrypted_volume()`, and a keystream reuse issue must be fixed first. See [ExoFS](../kernel/exofs.md#encryption-at-rest).
+Signatures are checked by `libs/exo-verity` (Ed25519, strict), and encrypted disks by `libs/exo-fscrypt` (ChaCha20 and BLAKE3; Argon2id for the password, in `exo-boot` only). Both are shared with the boot program and with the tools: one format, one check. See [ExoFS](../kernel/exofs.md#encryption).
 
-> **Target constraint (`x86_64-unknown-none`, `-sse2`)** — As documented in `kernel/Cargo.toml`, the `poly1305` and `polyval` RustCrypto crates trigger LLVM 128-bit split errors when SSE2 is disabled. Consequently, the `chacha20`, `chacha20poly1305`, and `aes-gcm` crates are **not** linked into the kernel binary. Full RustCrypto AEAD crates are used in Ring 3 userspace where SSE2 is available, while the kernel uses pure-`u32` ChaCha20/XChaCha20 (validated against RFC 8439 §2.3.2 KAT) paired with BLAKE3 MAC. `sha2` is compiled with `force-soft` to avoid SHA-NI LLVM crashes.
+> **No SSE in the kernel** — the usual crates for ChaCha20-Poly1305 and AES-GCM do not compile without these registers. ChaCha20 is written with 32-bit numbers, and checked against the examples of RFC 8439.
 
 ### Logical Stratum 1 Cryptography Service (`servers/crypto_server/`, Hardware DPL 3)
 
 `crypto_server` (public IPC endpoint **`4`**, static policy PID **`5`**, dynamic runtime PID resolved via `SYS_GETPID`) is the sole logical Stratum 1 service (running in hardware **DPL 3 / Ring 3**) authorized to hold key material and expose cryptographic operations:
 
 - **Opaque key handles** — raw key bytes are never exported across IPC; `keystore.rs` provides 64 slots, per-owner quota (8), 300 s TTL, DoD 5220.22-M 3-pass volatile shredding on drop/revoke, and **HKDF-BLAKE3** key rotation (`derive_key_hkdf`).
-- **CSPRNG-backed internal key exchange (`ExoIPC-KX`) & PKI** — ephemeral X25519 keys (`tls.rs`) and the Root CA key (`pki.rs`) are generated from the kernel CSPRNG (`SYS_GETRANDOM`) and fail closed if entropy is unavailable. **Important:** this is an internal key-exchange protocol (`ExoIPC-KX`), **not** a standard X.509 TLS 1.3 / mTLS implementation (see [`../../CLAIMS.md`](../../CLAIMS.md)).
+- **Keys of `crypto_server`**: made from the random numbers of the kernel, one use for each, and destroyed with their owner.
 - **Protocol v3** — supports `CRYPTO_DERIVE_KEY`, `CRYPTO_RANDOM`, `CRYPTO_ENCRYPT`, `CRYPTO_DECRYPT`, `CRYPTO_HASH`, `CRYPTO_SIGN`, streaming `CRYPTO_VERIFY`, `CRYPTO_TLS_{INIT,HANDSHAKE,ENCRYPT,DECRYPT,CLOSE}`, `CRYPTO_KEY_{REVOKE,REVOKE_OWNER,ROTATE,STATS}`, and `PHOENIX_WAKE_ENTROPY`.
 - **Capability gating (`CAP-01`)** — every request passes through `dispatch::authorize_request()` → `exo_cap_check(IPC_SEND, target_pid, IpcEndpoint)`. `PHOENIX_WAKE_ENTROPY` additionally requires `IPC_MANAGE` and `sender_pid == 0`; Ring 3 spoofing attempts fail with `CRYPTO_ERR_CAP` and are audited in `ExoLedger`.
 

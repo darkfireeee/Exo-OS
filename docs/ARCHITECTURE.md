@@ -20,12 +20,12 @@ Ring 0 retains low-level hardware arbitration (memory, SMP scheduler, process/si
 
 ## 2. Privilege & Strata Model
 
-On `x86_64`, hardware privilege levels 1 and 2 are **not** used. System servers execute in **logical Stratum 1** using hardware **DPL 3 / Ring 3** selectors (`GDT_USER_DS = 0x20 | 3`, `GDT_USER_CS64 = 0x28 | 3` in `kernel/src/arch/x86_64/gdt.rs`), separated from Stratum 2 applications by kernel-enforced capabilities, `ServiceClass` attestation, and the 122-route IPC policy.
+On `x86_64`, hardware privilege levels 1 and 2 are **not** used. System servers execute in **logical Stratum 1** using hardware **DPL 3 / Ring 3** selectors (`GDT_USER_DS = 0x20 | 3`, `GDT_USER_CS64 = 0x28 | 3` in `kernel/src/arch/x86_64/gdt.rs`), separated from Stratum 2 applications by kernel-enforced capabilities, `ServiceClass` attestation, and the 101-route IPC policy.
 
 | Layer | Hardware Ring | Runtime | Components |
 | :--- | :---: | :--- | :--- |
 | **Ring 0 (Stratum 0)** | DPL 0 | `#![no_std]`, `panic = "abort"` | `kernel/` (Kernel A + Kernel B ExoPhoenix sentinel) |
-| **Logical Stratum 1** | **DPL 3 (Ring 3)** | `#![no_std]`, `panic = "abort"`, `exo-srv-rt` | `init_server` (PID 1), `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `exo_shield`, `virtio_drivers`, `fat_server`, `ext_server`, hardware drivers |
+| **Logical Stratum 1** | **DPL 3 (Ring 3)** | `#![no_std]`, `panic = "abort"`, `exo-srv-rt` | `init_server` (PID 1), `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `exo_shield`, `virtio_drivers`, hardware drivers |
 | **Stratum 2 / Userspace** | **DPL 3 (Ring 3)** | Rust `std` (`x86_64-unknown-exo.json`, `-Z build-std`) | `exo_compositor`, `exosh`, `net_policy_server`, `userspace/apps/coreutils` (`33` binaries) |
 
 ---
@@ -37,7 +37,7 @@ Enforced by architecture and audited across `kernel/src/lib.rs`:
 1. **Layer 0 — `memory/`**: `EmergencyPool` (initialized first), physical buddy/frame allocator, SLUB/hybrid heap, CoW, VMA, KPTI, and IOMMU hardware tables (`memory/dma/iommu/`).
 2. **Layer 1 — `scheduler/`**: per-CPU runqueues, TCB, context switch, lazy FPU, SMP load balancing.
 3. **Layer 1.5 — `process/`**: PCB registry, `fork`/`execve`/`exit`, POSIX signals, 0-syscall `SignalTcb` (`AT_SIGNAL_TCB = 51`), cgroups.
-4. **Layer 2a — `security/`**: `ExoSeal`, `ExoVeil`, `ExoCage`, `ExoKairos`, `ExoLedger`, `ExoArgos`, `ExoNmi`, capabilities, Zero-Trust `pledge()`, 122-route `ipc_policy.rs`, kernel CSPRNG & crypto.
+4. **Layer 2a — `security/`**: `ExoSeal`, `ExoVeil`, `ExoCage`, `ExoKairos`, `ExoLedger`, `ExoArgos`, `ExoNmi`, capabilities, Zero-Trust `pledge()`, 101-route `ipc_policy.rs`, kernel CSPRNG & crypto.
 5. **Layer 2b — `ipc/`**: 200-byte fixed `IpcMessage` (`192 B` inline payload, unforgeable kernel `sender_pid`), `SpscRing`, SHM handles, raw mailboxes.
 6. **Layer 3 — `fs/`**: ExoFS object filesystem, `exofs_hal/`, and ELF64 loader (`PT_TLS`, `auxv`).
 7. **Cross-cutting**: `arch/x86_64/`, `drivers/` (GI-03 arbitration), `exophoenix/` (Stage0, SSR v7, Golden RAM Mirror, forge), and `syscall/` (`550` entries, `0..=549`).
@@ -50,9 +50,9 @@ Locks are ordered strictly from Layer 0 (`memory/`) down to Layer 3 (`fs/`); FS 
 
 - **Shared Status Region (SSR v7, `libs/exo-phoenix-ssr/src/lib.rs`):** `64 KiB` (`0x1_0000`) physical region at `SSR_BASE_PHYS = 0x0100_0000` (`SSR_MAGIC = "EXPH"`, `v7.0`, `SSR_MAX_CORES_LAYOUT = 256`).
 - **Golden RAM Mirror (`kernel/src/exophoenix/golden_mirror.rs`):** Read-only RAM copy (`<= 8 MiB` budget, `~2.69 MiB` used) holding Kernel A `.text`, `.rodata`, and the **7 critical Stratum 1 `#![no_std]` ELFs** (`init_server`, `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`).
-- **Why ExoFS remains in Ring 0:** `kernel/src/exophoenix/forge.rs` and `golden_mirror.rs` load Kernel A and driver images from `BLOB_CACHE` / `BlobId`. Moving ExoFS wholesale to Stratum 1 creates a circular recovery dependency with ExoPhoenix. Ongoing consolidation therefore keeps the minimal core in Ring 0 while pruning dead code (dead modules `numa/`, `relation/`, `observability/`, `quota/`, `audit/`, `export/`, `snapshot/`, `compress/`, `dedup/`, `io/`, and `fsck` have already been removed; `exofs/crypto/` consolidation and dead `gc/`/`objects/` cleanup remain in Phase 3).
+- **Why ExoFS remains in Ring 0:** `kernel/src/exophoenix/forge.rs` and `golden_mirror.rs` load Kernel A and driver images from `BLOB_CACHE` / `BlobId`. Moving ExoFS wholesale to Stratum 1 creates a circular recovery dependency with ExoPhoenix. Ongoing consolidation therefore keeps the minimal core in Ring 0 while pruning dead code (what the kernel never reached is gone, all over the kernel: 260,000 lines became 149,000).
 - **Why the NVMe, SATA and VirtIO disk adapters are in Ring 0 (`kernel/src/fs/exofs_hal/`):** the disk holds the drivers, the last log lines before a fault, and the files that ExoPhoenix needs while the servers are down. A driver in Stratum 1 would have to be loaded from the disk that it drives. The adapters stay small (about 900 lines, one queue, no interrupt), and take everything read from the controller as hostile. The IOMMU does not confine a disk yet (`HW-02` in the register): a disk whose firmware is hostile can reach the memory. Network cards, USB, sound and video stay in Stratum 1.
-- **Why one processor at a time runs in the kernel (`arch/x86_64/smp/kernel_lock.rs`):** the kernel was written for one processor. A single lock makes the programs run everywhere at once without a hidden race in the 170,000 lines below. Programs that call the kernel without end wait for each other: this is the price, and the lock can later be split one subsystem at a time.
+- **Why one processor at a time runs in the kernel (`arch/x86_64/smp/kernel_lock.rs`):** the kernel was written for one processor. A single lock makes the programs run everywhere at once without a hidden race in the lines below. Programs that call the kernel without end wait for each other: this is the price, and the lock can later be split one subsystem at a time.
 - **Network recovery model (Option A):** ExoPhoenix assumes **documented fast reconvergence** (stateless UDP recovery + client-side TCP reconnect). In-SSR TCP state survival is explicitly rejected: `TcpStateStore` (`64 × 6,176 B = 386 KiB` in `servers/network_server/src/tcp_store.rs`) does not fit in the `64 KiB` SSR, excludes `smoltcp` internal state, and `transient_drain.rs` clears `store` on drain.
 
 ---

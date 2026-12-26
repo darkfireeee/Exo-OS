@@ -21,41 +21,31 @@ It contains three top-level modules:
 | Refusal to mount when the catalog is unreadable | **In use** |
 | Crash-safe zero-fill of the reserved end-of-disk zones | **In use** |
 | Catalog update protected against power loss | **In use** — two alternating copies (v2), BLAKE3 checksum, monotonic generation counter |
-| Checksums on file contents | **Missing** on the disk path |
-| Encryption at rest | **Not reachable** — nothing calls `unlock_encrypted_volume` |
+| Checksums on file contents | **In use** — CRC32C of each file, in the catalog |
+| Encryption of the whole disk | **In use** when the disk was made with a password (`exofs-mkroot --password-file`) and starts through `exo-boot` |
 | Snapshots and object relations | **RAM only** — never written to disk |
-| Compression, deduplication, extent trees | **Not wired** to the disk path |
-| Repair tool (`fsck`) | **None** — the former modules were removed |
+| Repair (`exo disk check`, `admin disk repair`) | **In use** — `recovery/check.rs`, `syscall/catalog_salvage.rs` |
 
 ---
 
 ## Module Map (`kernel/src/fs/`)
 
-The last column lists what the running kernel can reach by following real imports from outside `exofs/` and from `lifecycle.rs` (tests excluded).
+Everything here is reached by the running kernel: what was not has been removed.
 
-| Path | Role | Used by the running kernel |
-|---|---|---|
-| `mod.rs` | Layer 3 root exporting `elf_loader_impl`, `exofs`, and `exofs_hal` | Yes |
-| `elf_loader_impl/` | `parser.rs`, `loader.rs`, `image.rs`, `stack.rs`, `cache.rs`, `registry.rs`, `trace.rs`, `tests.rs` | Yes |
-| `exofs_hal/` | `virtio_adapter.rs` (global disk registry), `ramdisk.rs`, `ata_pio.rs`, `x86_platform.rs` | Yes |
-| `exofs/lifecycle.rs` | Mount, shutdown, volume unlock, background threads | Yes |
-| `exofs/platform.rs` | `ExofsPlatform` hardware/platform abstraction trait | Yes |
-| `exofs/core/` | Types, errors, flags, rights, identifiers, constants | Yes |
-| `exofs/syscall/` | Native syscall handlers, open-object table, **disk store** (`object_store.rs`), **epoch commit** (`epoch_commit.rs`), **live garbage collector** (`gc_trigger.rs`) | Yes |
-| `exofs/posix_bridge/` | Inodes, directories, locks, `mmap`, namespace persistence (`vfs_compat/persist.rs`) | Yes |
-| `exofs/recovery/` | `boot_recovery.rs` only: `BlockDevice` trait and boot sequence | Yes |
-| `exofs/cache/` | RAM caches | Partly: `blob_cache.rs` (`BLOB_CACHE`), `cache_eviction.rs`, `cache_stats.rs` |
-| `exofs/path/` | Path index, components, symlinks | Partly: `path_index.rs`, `path_index_tree.rs`, `path_component.rs`, `symlink.rs` |
-| `exofs/epoch/` | Epoch records, roots, slots, barriers, statistics | Partly: `epoch_commit`, `epoch_commit_lock`, `epoch_barriers`, `epoch_checksum`, `epoch_delta`, `epoch_record`, `epoch_root`, `epoch_root_chain`, `epoch_stats` |
-| `exofs/crypto/` | Encryption at rest, key storage, secret blobs | Partly: `at_rest`, `volume_secret`, `key_storage`, `key_derivation`, `secret_reader`, `secret_writer`, `xchacha20`, `entropy` |
-| `exofs/storage/` | Layout, superblock, partitions, and a complete I/O pipeline | Partly: `layout.rs`, `superblock.rs`, `superblock_backup.rs`, `partition_scan.rs`, `storage_stats.rs`. `ata_pio.rs`, `ramdisk.rs`, and `virtio_adapter.rs` are 3-line re-exports of `exofs_hal/` |
-| `exofs/gc/` | Tri-color garbage collector | **No**: nothing outside the directory calls it |
-| `exofs/objects/` | Logical objects, extents, inline data, physical blobs | **No**: nothing outside the directory calls it |
-| `exofs/tests/` | Unit and integration tests, gated by `#[cfg(test)]` | Tests only |
-
-The rest of `storage/` (`blob_writer.rs`, `blob_reader.rs`, `object_*`, `extent_*`, `checksum_*`, `compression_*`, `dedup_*`, `heap*`, `block_allocator.rs`, `block_cache.rs`, `io_batch.rs`) compiles and has unit tests, but no code outside `storage/` calls it. **A passing test in those files says nothing about the data path described below.**
-
-`dedup/`, `compress/`, `snapshot/`, `quota/`, `numa/`, `relation/`, `observability/`, and the `fsck*`, `checkpoint`, `epoch_replay`, `slot_recovery`, `recovery_log`, `recovery_audit`, `ondisk`, and `block_io` files do not exist.
+| Path | Role |
+|---|---|
+| `mod.rs` | Layer 3 root exporting `elf_loader_impl`, `exofs`, and `exofs_hal` |
+| `elf_loader_impl/` | Programs: `parser.rs`, `loader.rs`, `image.rs`, `stack.rs`, `cache.rs`, `registry.rs` |
+| `exofs_hal/` | Disks: `virtio_adapter.rs` (and the registry of the root disk), `nvme.rs`, `ahci.rs`, `ata_pio.rs`, `ramdisk.rs`, `encrypted_disk.rs`, `root_disk.rs` |
+| `exofs/lifecycle.rs` | Mount, background threads |
+| `exofs/core/` | Types, errors, flags, rights, identifiers, constants |
+| `exofs/syscall/` | Native calls, table of open objects, **disk store** (`object_store.rs`), **epoch commit** (`epoch_commit.rs`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`), garbage collector (`gc_trigger.rs`) |
+| `exofs/posix_bridge/` | Locks of `fcntl` |
+| `exofs/recovery/` | Start (`boot_recovery.rs`) and check of the disk (`check.rs`) |
+| `exofs/cache/` | Contents in memory (`blob_cache.rs`) |
+| `exofs/path/` | Directories and links |
+| `exofs/epoch/` | Records and roots of the epochs |
+| `exofs/storage/` | Layout, superblocks, partitions |
 
 ---
 
@@ -82,7 +72,7 @@ Device rules:
 - **GPT with `ExoFS ROOT`:** every access is shifted to the partition (`PartitionOffsetDevice`).
 - **`ExoFS ROOT` larger than the disk:** the disk is not used, so nothing can overwrite its partition table.
 - `exofs_hal/root_disk.rs` looks for the root in this order: VirtIO, NVMe, SATA (AHCI), IDE, then the image loaded in memory by the boot loader. A disk is taken only if it holds an ExoFS volume (superblock, catalog, or GPT partition); a disk with anything else is never registered, so nothing writes to it. Once chosen, no driver can claim it.
-- These adapters (`nvme.rs`, `ahci.rs`, `ata_pio.rs`) are small, polled and part of the kernel. The Ring 3 drivers `exo-nvme` and `exo-ahci` are separate. See [Storage Drivers](../guides/storage-drivers.md).
+- These adapters (`nvme.rs`, `ahci.rs`, `ata_pio.rs`) are small, polled and part of the kernel. See [Storage Drivers](../guides/storage-drivers.md).
 
 ### Boot recovery (`recovery/boot_recovery.rs`)
 
@@ -213,18 +203,26 @@ The TLA+ model listed in [`CLAIMS.md`](../../CLAIMS.md) proves properties of a m
 
 ## Garbage Collection
 
-The live collector is `syscall/gc_trigger.rs` (`run_gc_two_phase`), run by the `exofs-gc` thread every 5 seconds and by `SYS_EXOFS_GC_TRIGGER`. It deletes only blobs that are explicitly marked as deleted (tombstones), are not open, have no name left, and are older than two epochs, at most `4096` per run. The mark is the first four bytes of the content, so any user file may have it: every directory is therefore searched, on disk if needed, and nothing is deleted if one cannot be read. Nothing in the kernel writes this mark today; removed files are freed by the commit (see above). A dry run comes first. The tri-color engine in `exofs/gc/` is not used.
+The live collector is `syscall/gc_trigger.rs` (`run_gc_two_phase`), run by the `exofs-gc` thread every 5 seconds and by `SYS_EXOFS_GC_TRIGGER`. It deletes only blobs that are explicitly marked as deleted (tombstones), are not open, have no name left, and are older than two epochs, at most `4096` per run. The mark is the first four bytes of the content, so any user file may have it: every directory is therefore searched, on disk if needed, and nothing is deleted if one cannot be read. Nothing in the kernel writes this mark today; removed files are freed by the commit (see above). A dry run comes first.
 
 ---
 
-## Encryption at Rest
+## Encryption
 
-The mechanism is written: an Argon2id passphrase key unwraps a random volume key, which derives one XChaCha20 key per blob (`libs/exo-fscrypt`, shared with `exofs-mkroot --encrypt`). It is **not usable today**:
+A disk is encrypted as a whole, below ExoFS: `exofs_hal/encrypted_disk.rs` stands between the file system and the disk, and `libs/exo-fscrypt` does the work. Names, contents, sizes, lists and free blocks are the same noise. Only the superblock stays readable, at its three places: it holds the closed key.
 
-- **Nothing unlocks a volume.** `unlock_encrypted_volume()` has no caller, so files of an encrypted image are read as ciphertext.
-- **The keystream repeats.** It depends only on the blob identifier and the offset. `at_rest.rs` assumes blobs never change, but the disk store rewrites blobs under the same identifier. Someone holding two versions of the disk could learn the difference between them. **Fix this before enabling encryption.**
-- **File contents are not authenticated.** Only the wrapped volume key carries a MAC.
-- TPM and Secure Boot key sources return `NotSupported`.
+**Blocks.** Each block of 4096 bytes is encrypted as one piece, with its place (LIONESS: ChaCha20 and keyed BLAKE3). One bit changed, or a block put elsewhere, makes noise of the whole block, that the checksums of ExoFS refuse. They are inside of the encryption: nobody can make them right again. No keystream ever serves twice: it depends on the whole block.
+
+**Password.** It never encrypts the disk: Argon2id (64 MiB, three passes) makes from it the key that opens the key of the disk, that is random. `exo-boot` asks for it, once the kernel is known to be the right one, with the keyboard of the firmware; it gives the key of the disk to the kernel in `BootInfo`, that erases it once taken. The kernel never sees the password.
+
+**Without the key**, the kernel leaves the disk alone, and says so: it would look like an empty one, and be written over. GRUB cannot ask for a password: an encrypted disk needs `exo-boot`.
+
+**What it does not do.** Nothing on a disk proves how recent it is: somebody who had it in hand may put back an older copy of the whole disk, or of one block at its own place. The key is in the memory of the kernel while the machine runs.
+
+```bash
+exofs-mkroot --image disk.img --size 512M --root DIR --password-file FILE
+python3 scripts/qemu/run_verified_boot.py --case encrypted --case enc-no-key --case enc-changed --case enc-flag --case enc-usb
+```
 
 ---
 
@@ -233,7 +231,6 @@ The mechanism is written: an Argon2id passphrase key unwraps a random volume key
 - `SYS_EXOFS_SNAPSHOT_CREATE` copies the contents of **one open file** into a new cached blob. It is not a volume snapshot, and it is not copy-on-write.
 - The copy is never marked dirty, so it is **not written to disk**: it disappears at reboot and may be evicted earlier. The source must already be in the cache.
 - Object relations are stored the same way and have the same limit.
-- `epoch/epoch_snapshot.rs` holds a separate in-memory registry that nothing outside `epoch/` uses.
 
 ---
 

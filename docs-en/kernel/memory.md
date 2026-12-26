@@ -25,19 +25,16 @@
 | Path | Public Module | Role |
 |---|---|---|
 | `mod.rs` | `memory` | Public façade, top-level re-exports, and `unsafe fn init(phys_start, phys_end, regions)` |
-| `arch_iface.rs` | `arch_iface` | Bridge between `memory/` and `arch/` |
 | `core/` | `core` | `address.rs`, `constants.rs`, `layout.rs`, `types.rs` (zero external dependencies) |
-| `physical/` | `physical` | Buddy allocator (`allocator/buddy/`), bitmap/SLAB/SLUB/NUMA-aware allocators, zones (`dma`, `dma32`, `normal`, `high`, `movable`), frames (`descriptor`, `emergency_pool`, `pool`, `reclaim`, `ref_count`), NUMA (`node`, `distance`, `policy`, `migration`), `stats.rs` |
-| `virtual/` | `virt` | `address_space/` (`kernel`, `user`, `mapper`, `tlb`, `fork_impl`), `page_table/` (`builder`, `walker`, `x86_64`, `kpti_split`), `vma/` (`descriptor`, `tree`, `operations`, `cow`), `fault/` (`handler`, `demand_paging`, `cow`, `swap_in`), `mmap/` (`anon_shared`, `ipc_shm`, `mprotect`, `mremap_brk`, `munmap_shootdown`, `helpers`, `tests`) |
-| `heap/` | `heap` | Global allocator (`#[global_allocator]`): `allocator/` (`global`, `hybrid`, `size_classes`), `large/` (`page`, `vmalloc`), `thread_local/` (`cache`, `drain`, `magazine`) |
-| `dma/` | `dma` | `core/` (`descriptor`, `error`, `mapping`, `types`, `wakeup_iface`), `channels/` (`affinity`, `channel`, `manager`, `priority`), `completion/` (`handler`, `polling`, `wakeup`), `engines/` (`ahci_dma`, `idxd`, `ioat`, `nvme_dma`, `virtio_dma`), `iommu/` (`amd_iommu`, `arm_smmu`, `intel_vtd`, `domain`, `page_table`), `ops/` (`cyclic`, `interleaved`, `memcpy`, `memset`, `scatter_gather`), `stats/` |
-| `swap/` | `swap` | `backend.rs`, `cluster.rs`, `compress.rs`, `policy.rs` (`SwapDevice`, `SwapPte`, `SwapSlot`, `is_critical`, `should_swap`) |
-| `cow/` | `cow` | Lock-free CoW tracker (`tracker.rs`, `breaker.rs`, `COW_TRACKER`) |
-| `huge_pages/` | `huge_pages` | 2 MiB THP & HugeTLB (`thp.rs`, `hugetlbfs.rs`, `split.rs`) |
+| `physical/` | `physical` | Buddy allocator (`allocator/buddy/`), bitmap, SLAB and SLUB allocators, frames (`descriptor`, `emergency_pool`, `pool`, `reclaim`), `stats.rs` |
+| `virtual/` | `virt` | `address_space/` (`kernel`, `user`, `tlb`, `fork_impl`), `page_table/` (`builder`, `walker`, `x86_64`, `kpti_split`), `vma/` (`descriptor`, `tree`, `operations`, `cow`), `fault/` (`handler`, `demand_paging`, `cow`, `swap_in`), `mmap/` (`anon_shared`, `ipc_shm`, `mprotect`, `mremap_brk`, `munmap_shootdown`, `helpers`, `tests`) |
+| `heap/` | `heap` | Global allocator (`#[global_allocator]`): `allocator/` (`global`, `hybrid`, `size_classes`), `large/` (`page`, `vmalloc`), `thread_local/` (`cache`) |
+| `dma/` | `dma` | `core/` (`mapping`, `types`, `wakeup_iface`), `iommu/` (`amd_iommu`, `intel_vtd`, `domain`, `page_table`) |
+| `swap/` | `swap` | `backend.rs`: the interface of a swap device. There is none yet |
+| `cow/` | `cow` | Lock-free CoW tracker (`tracker.rs`, `COW_TRACKER`) |
 | `protection/` | `protection` | Hardware protections & user-copy helpers: `nx.rs`, `smep.rs`, `smap.rs`, `pku.rs`, `umip.rs` (`copy_from_user`, `copy_to_user`, `zero_user`, `nx_page_flags`) |
-| `integrity/` | `integrity` | `canary.rs`, `guard_pages.rs`, `sanitizer.rs` (KASAN-lite: `kasan_on_alloc`, `kasan_on_free`, `kasan_check_access`) |
-| `numa.rs` | `numa` | Single-file façade re-exporting `physical/numa/` (`NUMA_NODES`, `NumaPolicy`, `closest_node`, `numa_distance`) |
-| `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`), `shrinker.rs` |
+| `integrity/` | `integrity` | `canary.rs`, `guard_pages.rs` |
+| `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`) |
 
 ---
 

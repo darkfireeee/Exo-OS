@@ -18,15 +18,14 @@
 | Path | Role |
 |---|---|
 | `mod.rs` | Public façade, `ipc_init()`, hook installers, `send_irq_notification()`, re-exports |
-| `core/` | `types.rs` (`ChannelId`, `EndpointId`, `IpcError`, `MessageFlags`, `MessageType`, `ProcessId`), `constants.rs`, `sequence.rs`, `transfer.rs`, `fastcall_asm.s` |
-| `ring/` | `spsc.rs`, `mpmc.rs`, `fusion.rs`, `slot.rs`, `batch.rs`, `zerocopy.rs` |
-| `channel/` | `sync.rs`, `async.rs`, `mpmc.rs`, `broadcast.rs`, `typed.rs`, `streaming.rs`, `raw.rs` |
-| `shared_memory/` | `page.rs` (`NO_COW + PINNED`), `pool.rs`, `descriptor.rs`, `mapping.rs`, `allocator.rs`, `numa_aware.rs`, `memory_bridge.rs` |
-| `capability_bridge/` | `check.rs`, `mod.rs` (`check_channel_access`, `check_endpoint_access`, `check_shm_access`, `capability_to_ipc_error`) |
-| `endpoint/` | `descriptor.rs`, `registry.rs`, `connection.rs`, `lifecycle.rs` |
-| `sync/` | `futex.rs` (shim to `memory::utils::futex_table`), `wait_queue.rs`, `event.rs`, `barrier.rs`, `rendezvous.rs`, `sched_hooks.rs` |
-| `message/` | `builder.rs` (`IpcMessage`, `IpcMessageBuilder`), `serializer.rs`, `router.rs`, `priority.rs` |
-| `rpc/` | `protocol.rs` (`MethodId`, `RpcStatus`, `RPC_MAGIC`), `server.rs`, `client.rs`, `timeout.rs`, `raw.rs` |
+| `core/` | `types.rs` (`ChannelId`, `EndpointId`, `IpcError`, `MessageFlags`, `MessageType`, `ProcessId`), `constants.rs`, `transfer.rs`, `fastcall_asm.s` |
+| `ring/` | `spsc.rs`, `slot.rs` |
+| `channel/` | `raw.rs`: the mailboxes behind every message |
+| `shared_memory/` | `page.rs` (`NO_COW + PINNED`), `pool.rs`, `descriptor.rs`, `mapping.rs`, `numa_aware.rs`, `memory_bridge.rs` |
+| `endpoint/` | `registry.rs` |
+| `sync/` | `sched_hooks.rs` |
+| `message/` | `builder.rs` (`IpcMessage`, `IpcMessageBuilder`) |
+| `rpc/` | `raw.rs` |
 | `stats/` | `counters.rs` (`IPC_STATS`, `IpcStatsSnapshot`, `StatEvent`) |
 
 ---

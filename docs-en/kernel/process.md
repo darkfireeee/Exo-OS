@@ -28,11 +28,10 @@
 | `auxv.rs` | ELF auxiliary vector (`auxv`) construction |
 | `core/` | `pid.rs` (`Pid`, `Tid`, `PID_ALLOCATOR`, `TID_ALLOCATOR`), `pcb/` (`types.rs`, `pcb_impl.rs`, `file_table.rs`, `mod.rs`), `tcb.rs` (`ProcessThread`, `ThreadAddress`, `KSTACK_SIZE`), `registry.rs` (`PROCESS_REGISTRY`) |
 | `lifecycle/` | `create.rs`, `fork.rs`, `exec.rs` (`ElfLoader`, `ExecError`, `load_elf_for_boot`), `exit.rs`, `wait.rs`, `reap.rs` (dedicated reaper kthread) |
-| `thread/` | `creation.rs`, `join.rs`, `detach.rs`, `local_storage.rs` (TLS / `GS.base`), `pthread_compat.rs` |
+| `thread/` | `creation.rs`, `join.rs` |
 | `signal/` | `default.rs` (`Signal`), `handler.rs`, `mask.rs`, `queue.rs`, `delivery.rs` (`send_signal_to_pid`, `handle_pending_signals`), `tcb.rs` |
-| `state/` | `transitions.rs` (PCB state machine), `wakeup.rs` (`PROCESS_WAKEUP_HANDLER: DmaWakeupHandler`) |
-| `group/` | `session.rs`, `pgrp.rs`, `job_control.rs` |
-| `resource/` | `rlimit.rs`, `usage.rs`, `cgroup.rs` |
+| `state/` | `wakeup.rs` (`PROCESS_WAKEUP_HANDLER: DmaWakeupHandler`) |
+| `resource/` | `cgroup.rs` |
 
 ---
 

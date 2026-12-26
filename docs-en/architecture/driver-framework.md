@@ -88,8 +88,8 @@ The shared driver crate provides `#![no_std]` traits for hardware drivers (with 
 
 | Category | Workspace Crates |
 | :--- | :--- |
-| **Storage** | `drivers/storage/common_hal`, `drivers/storage/virtio_blk`, `drivers/storage/nvme`, `drivers/storage/ahci` |
+| **Storage** | `drivers/storage/virtio_blk` (a library of the kernel, that has its own NVMe, SATA and IDE adapters) |
 | **Network** | `drivers/network/common`, `drivers/network/loopback`, `drivers/network/e1000`, `drivers/network/virtio_net` |
 | **Input** | `drivers/input/ps2`, `drivers/input/usb_hid` |
-| **Display & GPU** | `drivers/display/vga`, `drivers/gpu/virtio_gpu`, `servers/virtio_drivers` |
+| **Display & GPU** | `drivers/gpu/virtio_gpu`, `servers/virtio_drivers` |
 | **Audio & TTY** | `drivers/audio`, `drivers/tty` |

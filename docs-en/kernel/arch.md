@@ -26,7 +26,7 @@
 | `x86_64/mod.rs` | x86_64 entry point, global constants, CR/IRQ/port-I/O/barrier primitives, `run_scheduler_idle()`, `pub use cpu_ops::*` |
 | `x86_64/acpi/` | ACPI parsing: `parser.rs`, `madt.rs`, `hpet.rs`, `pm_timer.rs` |
 | `x86_64/apic/` | Interrupt controllers & IPIs: `local_apic.rs`, `io_apic.rs`, `x2apic.rs`, `ipi.rs` |
-| `x86_64/boot/` | BSP & AP boot: `early_init.rs`, `memory_map.rs`, `multiboot2.rs`, `multiboot2_trampoline.rs`, `uefi.rs`, `trampoline_asm.rs` |
+| `x86_64/boot/` | BSP & AP boot: `early_init.rs`, `memory_map.rs`, `multiboot2.rs`, `multiboot2_trampoline.rs`, `trampoline_asm.rs` |
 | `x86_64/cpu/` | CPU internals: `features.rs`, `fpu.rs`, `msr.rs`, `topology.rs`, `tsc.rs` |
 | `x86_64/cpu_ops.rs` | Additional low-level CPU operations (re-exported by `x86_64/mod.rs`) |
 | `x86_64/exceptions/` | Exception & fault handling directory: `cpu_faults.rs`, `frame.rs`, `irq.rs`, `page_fault.rs`, `stubs.rs`, `mod.rs` |
@@ -43,7 +43,7 @@
 | `x86_64/smp/` | Multi-core bring-up & per-CPU data: `init.rs`, `percpu.rs`, `hotplug.rs`, `kernel_lock.rs` (one processor at a time works on what the kernel shares), `ready.rs` (which processors may run programs) |
 | `x86_64/spectre/` | Mitigations: `kpti.rs`, `ibrs.rs`, `retpoline.rs`, `ssbd.rs` |
 | `x86_64/time/` | Full timekeeping subsystem: `ktime.rs`, `calibration/` (`chain.rs`, `cpuid_nominal.rs`, `validation.rs`, `window.rs`), `drift/` (`periodic.rs`, `pll.rs`), `percpu/` (`sync.rs`), `sources/` (`hpet.rs`, `pit.rs`, `pm_timer.rs`, `tsc.rs`) |
-| `x86_64/virt/` | Hypervisor detection & paravirt: `detect.rs`, `paravirt.rs`, `stolen_time.rs` |
+| `x86_64/virt/` | Hypervisor detection & paravirt: `detect.rs`, `stolen_time.rs` |
 | `x86_64/power.rs` | Power-management helpers |
 | `x86_64/boot_display.rs`, `framebuffer_early.rs`, `vga_early.rs`, `terminal.rs` | Early boot display, framebuffer, VGA, and terminal output |
 

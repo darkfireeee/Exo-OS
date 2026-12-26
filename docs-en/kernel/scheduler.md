@@ -24,12 +24,12 @@
 | `core/` | `task.rs` (`ThreadControlBlock`, `SchedPolicy`, `Priority`, `CpuId`, `ThreadId`, `ProcessId`, `TaskState`), `switch.rs`, `preempt.rs`, `runqueue.rs`, `pick_next.rs`, `boot_idle.rs` |
 | `asm/` | `switch_asm.s` (low-level register/MXCSR/CR3 context switch), `fast_path.s` (fast IRQ return) |
 | `fpu/` | `lazy.rs` (`CR0.TS` / `#NM`), `save_restore.rs` (`XSAVE`/`XRSTOR`), `state.rs` (`FpuState`) |
-| `policies/` | `cfs.rs` (Completely Fair Scheduler), `realtime.rs` (`FIFO`/`RR`), `deadline.rs` (EDF), `idle.rs` (idle loop) *(no `ai_guided.rs` exists in code)* |
+| `policies/` | `cfs.rs` (Completely Fair Scheduler), `realtime.rs` (`FIFO`/`RR`), `deadline.rs` (EDF), `idle.rs` (idle loop) |
 | `smp/` | `placement.rs` (which processor runs a program, and when it changes), `affinity.rs`, `topology.rs` |
-| `sync/` | `wait_queue.rs`, `mutex.rs`, `rwlock.rs`, `spinlock.rs`, `seqlock.rs`, `condvar.rs`, `barrier.rs`, `held.rs` |
+| `sync/` | `wait_queue.rs`, `spinlock.rs`, `held.rs` |
 | `timer/` | `clock.rs`, `tick.rs`, `hrtimer.rs`, `deadline_timer.rs`, `sleep.rs` (futex sleep hooks) |
-| `energy/` | `c_states.rs`, `frequency.rs`, `power_profile.rs` |
-| `stats/` | `per_cpu.rs`, `latency.rs` |
+| `energy/` | `c_states.rs`, `frequency.rs` |
+| `stats/` | `per_cpu.rs` |
 
 ---
 
