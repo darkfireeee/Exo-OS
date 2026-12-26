@@ -493,13 +493,28 @@ Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le dé
 - [x] **SEC-45 · MINOR · Lu — Les pilotes des cartes réseau obéissaient à tout service.** *Corrigé :* au serveur réseau seulement (`OnlyFrom`).
 - [x] **SEC-46 · MINOR · Lu — Le terminal du bureau affichait des adresses réseau inventées**, et un programme sans fin le bloquait. *Corrigé.*
 
+**Ce que les programmes font avec leurs droits**
+
+ExoShield n'entendait que les refus. Or un programme qui prend en otage les fichiers d'une personne utilise les droits de cette personne : rien ne lui est refusé. Banc : `scripts/qemu/run_ngav_check.py`, vingt attaques avec 60 fichiers chacune.
+
+- [x] **SEC-51 · CRITICAL · Exécuté — Un rançongiciel prenait tous les fichiers d'une personne, sans une alerte.** *Corrigé :* le noyau compte ce que chaque commande fait avec tout ce qu'elle lance, et regarde trois petits morceaux de chaque fichier avant et après, dont deux à des endroits secrets (`kernel/src/security/activity`). Après six fichiers perdus, l'appel suivant attend le regard d'ExoShield, qui arrête la commande sur place ; une personne décide. Chiffrement sur place, à côté, dans un autre dossier, par la mémoire, par les appels d'ExoFS, par des enfants, en partie, déguisé en image ou en texte, vidage : toutes sont vues.
+- [x] **SEC-52 · CRITICAL · Exécuté — Les fichiers perdus avant l'arrêt l'étaient pour toujours.** *Corrigé :* le noyau garde en mémoire ce que chaque fichier était, avec son propriétaire et ses niveaux (`activity/before.rs`). `exo shield end` arrête le programme et rend les fichiers.
+- [x] **SEC-53 · MAJOR · Exécuté — Rien ne regardait le contenu des fichiers.** *Corrigé :* une base de règles signée avec le système (`config/exoshield/rules`). Un fichier dangereux est fermé à tout le monde, même après un redémarrage ; un programme étranger au système attend ce contrôle avant de démarrer.
+- [x] **SEC-54 · MAJOR · Exécuté — Un programme pouvait lire tous les fichiers et les envoyer**, s'il avait le droit de sortir ou en passant par un autre programme de la machine. *Corrigé :* il est arrêté dès 64 Kio envoyés.
+- [x] **SEC-55 · MAJOR · Exécuté — Sur un système signé, le mot de passe de l'administrateur était oublié aussitôt choisi** : `admin` ne servait à rien. *Corrigé :* il est gardé dans `/var/lib/exo`. Un fichier illisible n'est pas pris pour une absence de mot de passe.
+- [x] **SEC-56 · MINOR · Lu — Un programme nommé avec des caractères de commande pouvait changer l'écran de `exo shield`** et le journal. *Corrigé.*
+- [x] **MEM-24 · CRITICAL · Exécuté — Les pages des fichiers partagés par `mmap` n'étaient jamais rendues.** Un programme sans droit usait la mémoire de la machine, même après sa fin, et ralentissait le noyau à chaque page : l'attaque ne répondait plus en 90 s. *Corrigé :* elles reviennent dès que personne ne les montre, et une table triée les retrouve. Attaque : `VAR-48`, 23 s et toute la mémoire rendue.
+- [x] **SYS-12 · MAJOR · Exécuté — `SIGSTOP` n'arrêtait qu'un fil, et le parent n'en savait rien** : le shell restait bloqué. *Corrigé :* tous les fils s'arrêtent, `wait` le dit (`WUNTRACED`, `WCONTINUED`).
+- [x] **SYS-13 · MINOR · Exécuté — `ls` d'un fichier répondait par une erreur.** *Corrigé.*
+
 **Code retiré**
 
 - [x] **Le noyau passe de 260 000 à 149 000 lignes.** Tout ce que rien n'appelait est parti, avec 13 bibliothèques externes ; le compilateur a fait la liste, et chaque test retiré a été rapproché de la fonction disparue qu'il testait. Sont partis aussi : les pilotes NVMe, SATA et VGA jamais lancés (le noyau a les siens), `fat_server`, `ext_server`, et 186 vieux scripts de débogage.
 
 **Limites connues**
 
-- ExoShield n'entend que ce qui est refusé, les plantages et les connexions sans réponse. Un programme qui abuse des droits qu'il a (chiffrer tous les fichiers de la personne, envoyer ses données vers une adresse permise) n'est pas vu. Il n'a ni signatures ni modèle appris.
+- Un programme de sauvegarde ressemble à un vol de fichiers : ExoShield l'arrête une fois, et `admin release` le laisse continuer.
+- ExoShield ne compte pas les fichiers des clés USB. Les copies qui servent à rendre les fichiers sont en mémoire : elles sont perdues si la machine s'arrête avant la décision.
 - Un programme lancé par une personne a tous ses droits sur ses fichiers : les appels POSIX regardent l'utilisateur et les niveaux, pas un jeton par fichier.
 - Les serveurs rangent encore des objets sous le numéro d'un processus. Il ne ressert qu'après 32 768 autres, et seuls les services peuvent leur écrire.
 - Une promesse de `pledge` faite après l'ouverture d'un socket ne ferme pas ce socket.

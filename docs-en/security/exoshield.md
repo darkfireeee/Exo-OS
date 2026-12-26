@@ -3,7 +3,7 @@
 Exo-OS has **two distinct components** named ExoShield. They are complementary layers, not the same codebase or specification:
 
 1. **Kernel ExoShield v1.0** (`kernel/src/security/exo*.rs`) — Ring 0 boot sealing, hardware exploit mitigations, temporal capabilities, tamper-evident audit ledger, PMC telemetry, and NMI watchdog.
-2. **ExoShield Server v1** (`servers/exo_shield/`) — Logical Stratum 1 (hardware DPL 3) server that confines the programs that look for a hole, on IPC endpoint `10`.
+2. **ExoShield Server v1** (`servers/exo_shield/`) — Logical Stratum 1 (hardware DPL 3) server that watches what programs do with their rights and what files hold, on IPC endpoint `10`.
 
 ---
 
@@ -76,4 +76,4 @@ The kernel layer is modeled in `docs/Exo-OS-TLA+/ExoShield.tla` and `ExoShield_v
 
 ## Part B — The `exo_shield` server (Logical Stratum 1 / DPL 3, Endpoint 10)
 
-It remembers which programs are refused things, confines those that look for a hole, and shows people what happened. See [`exo_shield`](../servers/exo-shield.md).
+It holds a program that takes files hostage or sends them away, gives the files back, closes dangerous files, and confines a program that looks for a hole. See [`exo_shield`](../servers/exo-shield.md).

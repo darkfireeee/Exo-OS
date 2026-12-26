@@ -86,7 +86,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Protection matérielle des retours (CET) | ❌ | 2 | HW-08 |
 | Puce TPM | ❌ | 2 | Les mesures de démarrage sont simulées en mémoire |
 | Clés de protection de la mémoire (ExoVeil, PKS) | 🔌 | 2 | Les droits sont réglés, mais aucune page n'a de clé : rien n'est protégé |
-| ExoShield | 🔌 | 2 | Fait : portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, refus répétés, programmes non signés. Manque : voir ce qu'un programme fait avec les droits qu'il a (chiffrer tous les fichiers, faire sortir des données), des signatures, un historique gardé sur disque |
+| ExoShield | ◐ | 2 | Fait : ce que chaque commande fait de ses droits (prise en otage de fichiers, vidage, vol), fichiers rendus après une attaque, règles signées sur le contenu, modèle appris sur de vraies commandes, refus répétés, portes du réseau, plantages en série. Manque : fichiers des clés USB, copies gardées sur disque, règles tenues à jour par le réseau |
 | Jetons (CapToken) pour les fichiers d'une personne | ❌ | 2 | Un programme a tous les droits de la personne sur ses fichiers. Les jetons servent aux messages, à la crypto, aux appels d'ExoFS et à l'administrateur |
 | `pledge` : promesses `id`, `shm`, `signal`, `tty`, `dns` | ❌ | 3 | Acceptées, sans effet. Fichiers, réseau, `fork` et `exec` sont appliqués |
 | Second noyau (Kernel B) | 🔌 | 2 | PHX-05 : le noyau se répare lui-même, le second ne tourne pas |
