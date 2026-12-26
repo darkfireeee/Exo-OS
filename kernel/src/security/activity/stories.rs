@@ -727,27 +727,23 @@ pub fn pause(story: u32, why: u8) -> bool {
     if let Some(held) = last_of(&CHANGED, story) {
         held.why.store(why, Ordering::Relaxed);
         on_disk::there_is_something_to_save();
-        let another = no_longer_held(story).filter(|its| !Arc::ptr_eq(its, &held));
+        let another = last_of(&HELD, story).filter(|its| !Arc::ptr_eq(its, &held));
         if let Some(another) = another {
             // Its processes have ended long ago, and a new one has its number: a person could not tell one from the other.
             give_back(&another);
         }
         held.is_held.store(true, Ordering::Release);
-        let mut all = HELD.lock();
-        if all.len() >= MOST {
-            // One that has ended and has lost nothing for anybody has nothing to wait for.
-            if let Some(ended) = all.iter().position(|its| !is_alive(its.pid) && its.kept.with_all(|files| files.is_empty())) {
-                all.remove(ended).is_held.store(false, Ordering::Release);
-            }
-        }
-        let has_room = all.len() < MOST && all.try_reserve(1).is_ok();
         SOME_ARE_HELD.store(true, Ordering::Release);
-        if has_room {
+        let mut all = HELD.lock();
+        // One that has ended and has lost nothing for anybody has nothing to wait for.
+        all.retain(|its| Arc::ptr_eq(its, &held) || its.pid != story && is_alive(its.pid) || !its.kept.with_all(|files| files.is_empty()));
+        if !all.iter().any(|its| Arc::ptr_eq(its, &held)) && all.try_reserve(1).is_ok() {
             all.push(held);
-        } else {
+        }
+        if all.len() > MOST {
             drop(all);
             // Nobody looks at that many of them, and none of those that wait is forgotten because of others: this one ends now.
-            let given = end_it(&held, story);
+            let given = end(story).unwrap_or_default();
             log::warn!("activity: too many commands are held, {story} was ended: {} files back, {} not", given.back, given.not);
             return true;
         }
@@ -768,28 +764,31 @@ pub fn is_held(pcb: &ProcessControlBlock) -> bool {
     pcb.story.get().is_some_and(|story| story.is_held.load(Ordering::Acquire))
 }
 
-/// Ends all of them, and gives back what they have spoiled.
+/// Ends all of them, and gives back what they have spoiled. It stays on the list until its files are back, so that a save that
+/// comes in between keeps the copies. One whose files could not all come back stays there: a person may try again.
 pub fn end(story: u32) -> Option<Given> {
-    let held = no_longer_held(story)?;
-    Some(end_it(&held, story))
-}
-
-fn end_it(held: &Arc<Story>, story: u32) -> Given {
     const LONGEST_NS: u64 = 3_000_000_000;
     const SHORT_NS: u64 = 1_000_000;
+    let held = last_of(&HELD, story)?;
+    held.is_held.store(false, Ordering::Release);
     signal(story, crate::process::signal::default::Signal::SIGKILL);
     // None of them may write after that.
     let end = now_ns() + LONGEST_NS;
     while is_alive(story) && now_ns() < end {
         crate::scheduler::timer::sleep::sleep_ns(SHORT_NS);
     }
-    give_back(held)
+    Some(give_back(&held))
 }
 
 fn give_back(held: &Arc<Story>) -> Given {
     held.is_allowed.store(true, Ordering::Release);
     on_disk::there_is_something_to_save();
-    held.kept.give_back(|blob| was_made_by(secret_of(blob), held))
+    let given = held.kept.give_back(|blob| was_made_by(secret_of(blob), held));
+    if held.kept.with_all(|files| files.is_empty()) {
+        HELD.lock().retain(|its| !Arc::ptr_eq(its, held));
+    }
+    on_disk::there_is_something_to_save();
+    given
 }
 
 /// Those whose copies go to the disk, and whether each one waits for a person.

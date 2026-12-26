@@ -304,10 +304,6 @@ fn watch_the_stories(judge: &mut Judge) {
         for story in &seen[..count] {
             let accepts = |why| KEPT.lock().decisions.accepts(&code_of(story.pid), why);
             let verdict = judge.watch(story, monotonic_ms(), || name_of(story.pid), accepts);
-            if verdict == Verdict::Told {
-                // A person has accepted it for ever.
-                order(ALLOW, story.pid);
-            }
             carry_out(judge, verdict, story.pid);
             // Only now: one that waits must find what was decided.
             order(LOOKED, story.pid);
@@ -508,9 +504,12 @@ fn answer(judge: &mut Judge, request: &Request) -> Reply {
         },
         // Whoever is at the console or at the desktop may end what they have started, without a password.
         SHIELD_END if ![SVC_EXOSH, SVC_EXO_COMPOSITOR].contains(&class) => Reply::new(syscall::EPERM),
-        SHIELD_END if judge.end(number) => {
+        SHIELD_END if judge.waits(number) => {
             // Two halves: how many files are back, and how many are not.
             let given = u32::try_from(order(END, number)).unwrap_or(0);
+            if given & 0xFFFF == 0 {
+                judge.end(number);
+            }
             reply.data[..4].copy_from_slice(&(given >> 16).to_le_bytes());
             reply.data[4..8].copy_from_slice(&(given & 0xFFFF).to_le_bytes());
             reply

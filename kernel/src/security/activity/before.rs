@@ -108,9 +108,7 @@ impl Kept {
     }
 
     fn copy(path: &[u8], blob: &BlobId, size: usize) -> Option<Before> {
-        let mut own_path = Vec::new();
-        own_path.try_reserve_exact(path.len()).ok()?;
-        own_path.extend_from_slice(path);
+        let own_path = copy_bytes(path)?;
         let bytes = read_file(blob, 0, size)?;
         USED.fetch_add(bytes.len(), Ordering::Relaxed);
         Some(Before { path: own_path, blob: *blob, rights: attributes::get(blob), bytes, is_lost: false, theirs: None, is_newer: false, saved: None })
@@ -165,31 +163,60 @@ impl Kept {
     }
 
     /// Puts back all that has changed, where it was. `is_theirs`: a file that the attack has made, that nobody will miss.
+    ///
+    /// Each copy stays until its file is back: a save may come in between, and then the power may go. One that cannot come back
+    /// stays too, and a person may try again.
     pub fn give_back(&self, is_theirs: impl Fn(&BlobId) -> bool) -> Given {
-        let kept = core::mem::take(&mut *self.0.lock());
+        use crate::syscall::fs_bridge::path_ops::{give_back, give_back_beside};
         let mut given = Given::default();
-        for mut before in kept {
-            let size = before.bytes.len();
-            let bytes = core::mem::take(&mut before.bytes);
-            USED.fetch_sub(size, Ordering::Relaxed);
-            let is_theirs = |blob: &BlobId| before.theirs == Some(*blob) || is_theirs(blob);
-            let result = if before.is_newer {
-                crate::syscall::fs_bridge::path_ops::give_back_beside(&before.path, before.rights, bytes)
-            } else {
-                crate::syscall::fs_bridge::path_ops::give_back(&before.path, &before.blob, before.rights, bytes, is_theirs)
-            };
+        let mut place = 0;
+        while let Some(before) = self.copy_of(place) {
+            let Before { path, blob, rights, bytes, theirs, is_newer, .. } = &before;
+            let content = || copy_bytes(bytes);
+            let is_theirs = |blob: &BlobId| *theirs == Some(*blob) || is_theirs(blob);
+            let in_its_place = content().filter(|_| !is_newer).and_then(|bytes| give_back(path, blob, *rights, bytes, is_theirs).ok());
+            // Something else is there, or its folder is a file now.
+            let result = in_its_place.or_else(|| content().and_then(|bytes| give_back_beside(path, *rights, bytes).ok()));
             match result {
-                Ok(is_changed) => given.back += u32::from(is_changed),
-                Err(_) => given.not += 1,
+                Some(is_changed) => {
+                    given.back += u32::from(is_changed);
+                    self.0.lock().retain(|kept| kept.path != *path || kept.blob != *blob);
+                    #[cfg(test)]
+                    if let Some(act) = *tests::AFTER_EACH_FILE.lock() {
+                        act();
+                    }
+                }
+                None => {
+                    given.not += 1;
+                    place += 1;
+                }
             }
         }
         given
     }
+
+    fn copy_of(&self, place: usize) -> Option<Before> {
+        let kept = self.0.lock();
+        let before = kept.get(place)?;
+        let (path, bytes) = (copy_bytes(&before.path)?, copy_bytes(&before.bytes)?);
+        USED.fetch_add(bytes.len(), Ordering::Relaxed);
+        Some(Before { path, bytes, ..*before })
+    }
+}
+
+fn copy_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len()).ok()?;
+    out.extend_from_slice(bytes);
+    Some(out)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// What happens between two files that come back.
+    pub static AFTER_EACH_FILE: SpinLock<Option<fn()>> = SpinLock::new(None);
 
     fn before(number: u8, size: usize, is_lost: bool) -> Before {
         USED.fetch_add(size, Ordering::Relaxed);

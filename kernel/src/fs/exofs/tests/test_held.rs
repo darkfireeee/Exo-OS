@@ -17,7 +17,7 @@ use crate::process::core::{pcb::{Credentials, ProcessControlBlock}, pid::Pid, re
 use crate::security::activity::{self, before::Given, on_disk};
 use crate::syscall::fs_bridge::file_ops::read_with_memory;
 use crate::syscall::fs_bridge::path_ops::resolution::path_entry;
-use crate::syscall::fs_bridge::{fs_bridge_init, fs_close, fs_mkdir, fs_open, fs_rename, fs_unlink, fs_write};
+use crate::syscall::fs_bridge::{fs_bridge_init, fs_close, fs_mkdir, fs_open, fs_rename, fs_rmdir, fs_symlink, fs_unlink, fs_write};
 use alloc::sync::Arc;
 
 const BS: usize = 4096;
@@ -247,6 +247,106 @@ fn a_file_that_a_person_has_made_since_is_not_replaced() {
     assert_eq!([2, 1, 0].map(|i| read(&path(i)).unwrap()), [&b"written again"[..], b"written again too", b"from my own copy"]);
     assert!((0..3).all(|i| read(&format!("{}.before", path(i))) == Some(letter(i))));
     assert!((3..FILES).all(|i| read(&path(i)) == Some(letter(i))));
+    on_disk::forget_all();
+    teardown();
+}
+
+/// The machine saves by itself every few seconds, and the power may go right after.
+#[test]
+fn a_save_while_the_files_come_back_forgets_none_of_them() {
+    use crate::security::activity::before::tests::AFTER_EACH_FILE;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static STOP_AFTER: AtomicUsize = AtomicUsize::new(0);
+    static SAVED: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+    static DISK: spin::Mutex<Option<Arc<MockBlockDevice>>> = spin::Mutex::new(None);
+    for files in 1..FILES {
+        let dev = start();
+        with_an_attack(|| {
+            (0..FILES).for_each(spoil);
+            assert!(activity::pause(BAD, 12));
+            commit();
+        });
+        simulate_reboot();
+        STOP_AFTER.store(files, Ordering::Relaxed);
+        *DISK.lock() = Some(Arc::clone(&dev));
+        *AFTER_EACH_FILE.lock() = Some(|| {
+            if STOP_AFTER.fetch_sub(1, Ordering::Relaxed) == 1 {
+                commit();
+                *SAVED.lock() = DISK.lock().as_ref().map(|disk| disk.snapshot_storage());
+            }
+        });
+        let (number, _) = on_disk::waiting(0).expect("it waits");
+        assert!(activity::end(number).is_some() && are_good());
+        *AFTER_EACH_FILE.lock() = None;
+        // The power had gone just after that save.
+        dev.restore_storage(&SAVED.lock().take().expect("a save"));
+        simulate_reboot();
+        assert!(all_comes_back(&format!("after {files} files")));
+        on_disk::forget_all();
+        teardown();
+    }
+}
+
+/// The attack removes the folders too, or puts a link to somewhere else in their place.
+#[test]
+fn removed_folders_come_back_with_their_files() {
+    let _dev = start();
+    fs_mkdir(b"/home/a", 0o755, PERSON).expect("mkdir");
+    fs_mkdir(b"/home/a/b", 0o755, PERSON).expect("mkdir");
+    fs_mkdir(b"/elsewhere", 0o755, PERSON).expect("mkdir");
+    write(PERSON, "/home/a/b/one", &letter(1));
+    let attack = || {
+        with_an_attack(|| {
+            write(BAD, "/home/a/b/one", &noise(1));
+            fs_unlink(b"/home/a/b/one", BAD).expect("unlink");
+            fs_rmdir(b"/home/a/b", BAD).expect("rmdir");
+            fs_rmdir(b"/home/a", BAD).expect("rmdir");
+            assert!(activity::pause(BAD, 12));
+        });
+    };
+    attack();
+    assert_eq!(activity::end(BAD), Some(Given { back: 1, not: 0 }));
+    assert_eq!(read("/home/a/b/one"), Some(letter(1)));
+    attack();
+    fs_symlink(b"/elsewhere", b"/home/a", BAD).expect("symlink");
+    assert_eq!(activity::end(BAD), Some(Given { back: 0, not: 1 }));
+    assert!(read("/elsewhere/b/one").is_none());
+    fs_unlink(b"/home/a", PERSON).expect("unlink");
+    assert_eq!(activity::end(BAD), Some(Given { back: 1, not: 0 }));
+    assert_eq!(read("/home/a/b/one"), Some(letter(1)));
+    on_disk::forget_all();
+    teardown();
+}
+
+#[test]
+fn a_file_that_cannot_come_back_is_not_forgotten() {
+    let _dev = start();
+    fs_mkdir(b"/home/folder", 0o755, PERSON).expect("mkdir");
+    write(PERSON, "/home/folder/one", &letter(1));
+    commit();
+    with_an_attack(|| {
+        (0..3).for_each(spoil);
+        write(BAD, "/home/folder/one", &noise(1));
+        fs_unlink(b"/home/folder/one", BAD).expect("unlink");
+        assert!(activity::pause(BAD, 12));
+    });
+    // Its folder is a file now, and a folder has the place of another file.
+    fs_rmdir(b"/home/folder", PERSON).expect("rmdir");
+    write(PERSON, "/home/folder", b"a file");
+    fs_unlink(path(0).as_bytes(), PERSON).expect("unlink");
+    fs_mkdir(path(0).as_bytes(), 0o755, PERSON).expect("mkdir");
+    assert_eq!(activity::end(BAD), Some(Given { back: 3, not: 1 }));
+    assert_eq!(read(&format!("{}.before", path(0))), Some(letter(0)));
+    // Even after a restart, it is still there for the person, who makes room for it.
+    commit();
+    simulate_reboot();
+    let (number, _) = on_disk::waiting(0).expect("it waits");
+    assert_eq!(activity::end(number), Some(Given { back: 0, not: 1 }));
+    fs_unlink(b"/home/folder", PERSON).expect("unlink");
+    assert_eq!(activity::end(number), Some(Given { back: 1, not: 0 }));
+    assert!(read("/home/folder/one") == Some(letter(1)) && on_disk::waiting(0).is_none() && activity::end(number).is_none());
+    commit();
+    disk_is_good();
     on_disk::forget_all();
     teardown();
 }

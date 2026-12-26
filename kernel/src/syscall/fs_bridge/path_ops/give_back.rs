@@ -24,9 +24,7 @@ pub fn give_back(
         return removable::give_back(&place, former, &bytes, is_theirs);
     }
     let _names = blob_names::lock_names();
-    if resolve_path_with_symlinks(path, false, true)? != path {
-        return Err(FsBridgeError::Loop);
-    }
+    check_no_link_on(path)?;
     let (parent, leaf) = split_parent_and_leaf(path)?;
     give_back_folders(&parent, rights.as_ref())?;
     match path_entry(path) {
@@ -78,6 +76,21 @@ pub fn give_back_beside(path: &[u8], rights: Option<Attributes>, bytes: Vec<u8>)
         }
     }
     Err(FsBridgeError::Exists)
+}
+
+/// What is left of the way to `path` is what its name says: its folders may have been removed with it.
+fn check_no_link_on(path: &[u8]) -> Result<(), FsBridgeError> {
+    let mut there = path;
+    loop {
+        match resolve_path_with_symlinks(there, false, true) {
+            Ok(real) => return if real == there { Ok(()) } else { Err(FsBridgeError::Loop) },
+            Err(FsBridgeError::NotFound) => {
+                let end = there.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
+                there = if end == 0 { b"/" } else { &there[..end] };
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn put(blob: BlobId, rights: Option<Attributes>, bytes: Vec<u8>) -> Result<(), FsBridgeError> {

@@ -313,15 +313,15 @@ impl Judge {
     }
 
     /// What a command does with its rights: see `conduct.rs`. It is paused once: whoever lets it go on knows what it does.
-    /// `accepts`: whether a person has accepted this for ever, of this program. The answer is then `Told`.
+    /// `accepts`: whether a person has accepted this for ever, of this program. The answer is then `Told`, and all the rest is
+    /// still looked at.
     pub fn watch(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME], accepts: impl Fn(Why) -> bool) -> Verdict {
         let is_decided = self.note_story(seen, now, &name);
-        let Some(why) = seen.attack().filter(|_| seen.pid > 1 && !is_decided) else { return Verdict::Nothing };
-        if accepts(why) {
-            self.tell(seen.pid, why, Verdict::Told, now, name);
-            self.stories.iter_mut().filter(|story| story.seen.pid == seen.pid && story.at_ms == now).for_each(|story| story.is_decided = true);
+        let Some(first) = seen.attack().filter(|_| seen.pid > 1 && !is_decided) else { return Verdict::Nothing };
+        let Some(why) = seen.attack_but(accepts) else {
+            self.tell(seen.pid, first, Verdict::Told, now, name);
             return Verdict::Told;
-        }
+        };
         let record = self.record(seen.pid, now);
         if record.is_paused {
             return Verdict::Nothing;
@@ -420,6 +420,11 @@ impl Judge {
         *record = Record::NONE;
         self.decide(pid, held_by, GOES_ON);
         Some(held_by)
+    }
+
+    /// Whether a person may end it: it is held, or has ended on its own and its files wait.
+    pub fn waits(&self, pid: u32) -> bool {
+        self.alerts.iter().any(|alert| alert.pid == pid && alert.verdict == Verdict::Pause as u8 && [WAITS, HAS_ENDED].contains(&alert.is_over))
     }
 
     /// A person ends a program that is held, or one that has ended on its own: its files wait to be given back.
@@ -649,11 +654,13 @@ mod tests {
         judge.is_held_already(1_000_000, Why::Destroys as u8, 90, nobody);
         judge.is_held_already(1_000_001, 0, 90, nobody);
         assert_eq!([1_000_000, 1_000_001].map(|pid| judge.last_about(pid).map(|alert| alert.why)), [Some(Why::Destroys as u8), Some(Why::WasCut as u8)]);
-        assert!(judge.end(1_000_000) && judge.release(1_000_001) == Some(Verdict::Pause) && judge.release(1_000_001).is_none());
+        assert!(judge.waits(1_000_000) && judge.end(1_000_000) && !judge.waits(1_000_000) && judge.release(1_000_001) == Some(Verdict::Pause) && judge.release(1_000_001).is_none());
         // Accepted for ever: told, and not held. For something else, it is.
         let known = Seen { pid: 73, ..hostages };
         assert_eq!(judge.watch(&known, 91, nobody, |why| why == Why::TakesHostages), Verdict::Told);
-        assert_eq!(judge.watch(&known, 92, nobody, never), Verdict::Nothing);
+        // It is an answer for ever, and not only for this command: taken back, it is held.
+        assert_eq!(judge.watch(&known, 92, nobody, never), Verdict::Pause);
+        assert!(judge.release(73).is_some());
         assert_eq!(judge.watch(&Seen { pid: 74, ..hostages }, 93, nobody, |why| why == Why::SendsFilesAway), Verdict::Pause);
         assert!(judge.release(74).is_some());
         // What each command has done, the last one first.

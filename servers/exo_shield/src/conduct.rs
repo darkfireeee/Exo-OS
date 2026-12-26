@@ -66,24 +66,29 @@ impl Seen {
 
     /// What an attack looks like in there, if there is one: a rule has a name that people understand, and speaks first.
     pub fn attack(&self) -> Option<Why> {
-        let by_the_model = || (self.has_done_harm() && score(&self.columns()) >= LIMIT).then_some(Why::LooksLikeAnAttack);
-        self.rule().or_else(by_the_model)
+        self.attack_but(|_| false)
     }
 
-    fn rule(&self) -> Option<Why> {
-        if self.hostages() >= HOSTAGES {
-            return Some(Why::TakesHostages);
+    /// The same, but for what a person has accepted of this program. The rest is judged as before.
+    pub fn attack_but(&self, accepts: impl Fn(Why) -> bool) -> Option<Why> {
+        let rules = self.rules();
+        if rules == [None; 3] {
+            let is_one = self.has_done_harm() && score(&self.columns()) >= LIMIT;
+            return is_one.then_some(Why::LooksLikeAnAttack).filter(|&why| !accepts(why));
         }
-        if self.count(Did::Erase) >= ERASED {
-            return Some(Why::Destroys);
-        }
+        rules.into_iter().flatten().find(|&why| !accepts(why))
+    }
+
+    fn rules(&self) -> [Option<Why>; 3] {
         let (read, sent) = (self.count(Did::ReadBytes), self.count(Did::Send));
         let is_much = self.count(Did::Read) >= STOLEN_FILES && read >= STOLEN_BYTES;
         // Compressed first, it is still a good part of what was read.
-        if is_much && self.count(Did::Connect) != 0 && sent >= STOLEN_BYTES && sent >= read / 8 {
-            return Some(Why::SendsFilesAway);
-        }
-        None
+        let is_theft = is_much && self.count(Did::Connect) != 0 && sent >= STOLEN_BYTES && sent >= read / 8;
+        [
+            (self.hostages() >= HOSTAGES).then_some(Why::TakesHostages),
+            (self.count(Did::Erase) >= ERASED).then_some(Why::Destroys),
+            is_theft.then_some(Why::SendsFilesAway),
+        ]
     }
 
     /// Whatever the model says, nobody is held for less than this. `tools/ngav/train.py` counts the same way.
@@ -167,7 +172,7 @@ mod tests {
     #[test]
     fn whoever_empties_every_file_is_seen() {
         assert_eq!(did(&[(Did::Change, 10), (Did::Erase, 10)]).attack(), Some(Why::Destroys));
-        assert_eq!(did(&[(Did::Change, 90), (Did::Erase, 9)]).rule(), None);
+        assert_eq!(did(&[(Did::Change, 90), (Did::Erase, 9)]).rules(), [None; 3]);
     }
 
     #[test]
@@ -177,8 +182,17 @@ mod tests {
         for missing in 0..theft.len() {
             let mut rest = theft;
             rest[missing].1 = 0;
-            assert_eq!(did(&rest).rule(), None, "without {:?}", rest[missing].0);
+            assert_eq!(did(&rest).rules(), [None; 3], "without {:?}", rest[missing].0);
         }
+    }
+
+    #[test]
+    fn what_is_accepted_is_one_thing_and_not_the_others() {
+        let both = did(&[(Did::Read, 40), (Did::ReadBytes, 4 << 20), (Did::Connect, 1), (Did::Send, 1 << 20), (Did::Spoil, 40)]);
+        assert_eq!(both.attack(), Some(Why::TakesHostages));
+        assert_eq!(both.attack_but(|why| why == Why::SendsFilesAway), Some(Why::TakesHostages));
+        assert_eq!(both.attack_but(|why| why == Why::TakesHostages), Some(Why::SendsFilesAway));
+        assert_eq!(both.attack_but(|why| why != Why::Destroys), None);
     }
 
     #[test]
