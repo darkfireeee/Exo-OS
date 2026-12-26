@@ -88,7 +88,7 @@ impl Image {
 }
 
 #[cfg(target_os = "none")]
-pub use machine::{leave_low_addresses, rise};
+pub use machine::{leave_low_addresses, random, rise};
 
 #[cfg(target_os = "none")]
 mod machine {
@@ -134,7 +134,7 @@ mod machine {
     }
 
     /// What nobody can guess. The firmware may have a better source than the processor.
-    fn random(magic: u32, info: u64) -> u64 {
+    pub fn random(magic: u32, info: u64) -> u64 {
         let mut random = crate::arch::x86_64::cpu::tsc::read_tsc();
         let has_generator = crate::arch::x86_64::cpuid(1).2 >> 30 & 1 != 0;
         if has_generator {

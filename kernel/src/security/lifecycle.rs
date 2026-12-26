@@ -85,9 +85,9 @@ fn exoargos_context_switch_snapshot(tcb: &crate::scheduler::core::task::ThreadCo
 ///    `.text/.rodata` while sections are intact (prior to any IRQ).
 /// 2. **capability** — Capability tables, init of revocation mechanism.
 /// 3. **zero_trust** — MLS policy tables, initial trust context.
-/// 4. **crypto** — CSPRNG via RDRAND + ChaCha20 (required by stack_protector).
+/// 4. **crypto** — CSPRNG via RDRAND + ChaCha20.
 /// 5. **isolation** — Domains, sandbox, namespaces, pledge.
-/// 6. **exploit_mitigations** — global canary, SafeStack.
+/// 6. **exploit_mitigations** — checks the guard of the stacks; CET if the processor and the kernel can.
 /// 7. **audit** — Ring-buffer logger, installs default rules.
 /// 8. **access_control** — ObjectKind mapping registration (v6, step 18).
 ///
