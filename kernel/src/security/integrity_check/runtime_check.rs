@@ -206,14 +206,6 @@ pub fn check_kernel_integrity() -> Result<(), IntegrityError> {
     Ok(())
 }
 
-/// Verifies integrity and panics if compromised.
-pub fn assert_kernel_integrity() {
-    if let Err(e) = check_kernel_integrity() {
-        // In no_std kernel: panic with error message
-        panic!("KERNEL INTEGRITY VIOLATION: {:?}", e);
-    }
-}
-
 /// Active remediation policy: when `true`, a detected `.text`/`.rodata` corruption
 /// triggers an `ExoLedger` P0 alert AND requests an ExoPhoenix Kernel B handoff via
 /// `SSR_HANDOFF_FLAG` (FIX-18).
@@ -229,6 +221,7 @@ pub fn reference_hashes() -> Option<([u8; 32], [u8; 32])> {
 }
 
 /// Enables or disables automatic ExoPhoenix handoff escalation on runtime integrity failure.
+#[cfg(test)]
 pub fn set_enforce_handoff_on_violation(enabled: bool) {
     ENFORCE_HANDOFF_ON_VIOLATION.store(enabled, Ordering::Release);
 }
@@ -276,27 +269,6 @@ pub fn security_periodic_check_observe() {
     }
     if let Err(e) = check_kernel_integrity() {
         let _ = handle_integrity_violation(e);
-    }
-}
-
-/// Returns true if the integrity system is initialized.
-pub fn is_initialized() -> bool {
-    INITIALIZED.load(Ordering::Acquire)
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct IntegrityStats {
-    pub checks_performed: u64,
-    pub violations_detected: u64,
-    pub last_ok_tsc: u64,
-}
-
-pub fn integrity_stats() -> IntegrityStats {
-    let state = INTEGRITY_STATE.lock();
-    IntegrityStats {
-        checks_performed: CHECKS_PERFORMED.load(Ordering::Relaxed),
-        violations_detected: VIOLATIONS_DETECTED.load(Ordering::Relaxed),
-        last_ok_tsc: state.last_ok_tsc,
     }
 }
 

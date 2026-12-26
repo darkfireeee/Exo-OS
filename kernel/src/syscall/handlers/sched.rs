@@ -35,12 +35,10 @@ fn caller_credentials() -> (u32, u32, bool) {
         return (0, u32::MAX, false);
     };
     let pid = cur.pid.0;
-    let euid = crate::process::core::registry::PROCESS_REGISTRY
-        .find_by_pid(crate::process::core::pid::Pid(pid))
-        .map(|pcb| pcb.euid_fast())
-        .unwrap_or(u32::MAX);
-    // Root (euid == 0) or core Ring-1 system services (PID 1..=10).
-    (pid, euid, euid == 0 || (1..=10).contains(&pid))
+    let caller = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(crate::process::core::pid::Pid(pid));
+    let (euid, is_root) = caller.map_or((u32::MAX, false), |pcb| (pcb.euid_fast(), pcb.is_root()));
+    let class = crate::security::service_class_of(crate::process::core::pid::Pid(pid));
+    (pid, euid, is_root || class == crate::security::ServiceClass::SchedulerServer)
 }
 
 fn with_target_tcb<R>(
@@ -65,39 +63,28 @@ fn with_target_tcb<R>(
         return f(pcb, tcb);
     }
 
-    let mut f_opt = Some(f);
+    // Processes and threads have numbers of their own, that can be the same: a thread of the caller comes first, and a
+    // thread of another process is never taken for one.
+    let own_tid = crate::process::core::pid::Tid(target);
+    let own = current_tcb_mut()
+        .and_then(|tcb| crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(crate::process::core::pid::Pid(tcb.pid.0)))
+        .map(|pcb| (pcb, pcb.find_thread_by_tid(own_tid)))
+        .filter(|(_, thread)| !thread.is_null());
+    if let Some((pcb, thread)) = own {
+        // SAFETY: a thread of the process that calls, whose slot is alive.
+        return f(pcb, unsafe { &mut *(*thread).tcb_ptr() });
+    }
+
     if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY
         .find_by_pid(crate::process::core::pid::Pid(target))
     {
-        let mut tptr = pcb.find_thread_by_tid(crate::process::core::pid::Tid(target));
-        if tptr.is_null() {
-            tptr = pcb.find_alive_thread();
-        }
+        let tptr = pcb.find_alive_thread();
         if !tptr.is_null() {
-            if let Some(cb) = f_opt.take() {
-                // SAFETY: thread slot belongs to live PCB in registry.
-                let tcb = unsafe { &mut *(*tptr).tcb_ptr() };
-                return cb(pcb, tcb);
-            }
+            // SAFETY: thread slot belongs to live PCB in registry.
+            return f(pcb, unsafe { &mut *(*tptr).tcb_ptr() });
         }
     }
-
-    let target_tid = crate::process::core::pid::Tid(target);
-    let mut out: Option<Result<R, i64>> = None;
-    crate::process::core::registry::PROCESS_REGISTRY.for_each(|pcb| {
-        if out.is_some() {
-            return;
-        }
-        let tptr = pcb.find_thread_by_tid(target_tid);
-        if !tptr.is_null() {
-            if let Some(cb) = f_opt.take() {
-                // SAFETY: thread slot belongs to live PCB in registry.
-                let tcb = unsafe { &mut *(*tptr).tcb_ptr() };
-                out = Some(cb(pcb, tcb));
-            }
-        }
-    });
-    out.unwrap_or(Err(ESRCH))
+    Err(ESRCH)
 }
 
 fn check_modify_permission(

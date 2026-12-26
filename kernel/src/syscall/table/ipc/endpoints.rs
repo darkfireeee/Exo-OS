@@ -31,9 +31,8 @@ pub(super) fn service_class_for_endpoint_name(name: &[u8]) -> Option<crate::secu
         b"vfs_server" => Some(crate::security::ServiceClass::VfsServer),
         b"crypto_server" => Some(crate::security::ServiceClass::CryptoServer),
         b"device_server" => Some(crate::security::ServiceClass::DeviceServer),
-        b"virtio_drivers" | b"e1000_driver" | b"virtio_net_driver" | b"loopback_driver" => {
-            Some(crate::security::ServiceClass::VirtioDriver)
-        }
+        b"virtio_drivers" | b"e1000_driver" | b"virtio_net_driver" | b"loopback_driver" | b"virtio_net" | b"e1000_net"
+        | b"loopback_net" => Some(crate::security::ServiceClass::VirtioDriver),
         b"ps2_driver" => Some(crate::security::ServiceClass::Ps2Driver),
         b"network_server" => Some(crate::security::ServiceClass::NetworkServer),
         b"scheduler_server" => Some(crate::security::ServiceClass::SchedulerServer),
@@ -76,6 +75,29 @@ mod ipc_service_endpoint_class_tests {
     }
 
     #[test]
+    fn a_dead_process_leaves_nothing_but_the_fixed_numbers() {
+        use crate::ipc::channel::raw::{has_mailbox, mailbox_open};
+        // SAFETY: only sets the "ready" flag.
+        unsafe { crate::ipc::endpoint::registry::init_endpoint_registry() };
+        let [dead, alive] = [40_001u32, 40_002];
+        let of = |pid: u32, number: u64| EndpointId::new(u64::from(pid) << 32 | number).expect("endpoint");
+        let fixed = EndpointId::new(9_999).expect("endpoint");
+        let own = EndpointId::new(dead.into()).expect("endpoint");
+        for (endpoint, pid, name) in [(of(dead, 1), dead, b"left_1"), (of(alive, 1), alive, b"left_2"), (fixed, dead, b"left_3")] {
+            reserve_ipc_endpoint_owner(endpoint.get(), pid, true).expect("free place");
+            crate::ipc::endpoint::register_endpoint(name, endpoint).expect("new name");
+            assert!(mailbox_open(endpoint));
+        }
+        assert!(mailbox_open(own) && mailbox_open(of(dead, 2)));
+        forget_process(dead);
+        assert!(!has_mailbox(of(dead, 1)) && !has_mailbox(of(dead, 2)) && !has_mailbox(own));
+        assert!(has_mailbox(of(alive, 1)) && has_mailbox(fixed));
+        assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_1"), None);
+        assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_2"), Some(of(alive, 1)));
+        assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_3"), Some(fixed));
+    }
+
+    #[test]
     fn network_driver_service_endpoints_register_driver_class() {
         for name in [
             b"virtio_drivers".as_slice(),
@@ -96,63 +118,6 @@ pub(super) enum ReserveEndpointOwnerOutcome {
     ReservedNew { evicted_dead_endpoint: Option<u64> },
     ReplacedDead,
     AlreadyOwned,
-}
-
-/// FIX-03: Validates that a process's normalized PCB binary name matches the
-/// canonical Ring 1 / system binary allowed to claim `class`.
-#[cfg_attr(test, allow(dead_code))]
-fn pcb_name_matches_service_class(
-    name_snap: &[u8; crate::process::core::pcb::PROCESS_NAME_LEN],
-    class: crate::security::ServiceClass,
-) -> bool {
-    let mut len = 0usize;
-    while len < name_snap.len() && name_snap[len] != 0 {
-        len += 1;
-    }
-    let n = &name_snap[..len];
-    use crate::security::ServiceClass;
-    match class {
-        ServiceClass::IpcBroker => n.starts_with(b"ipc-router") || n.starts_with(b"ipc_router"),
-        ServiceClass::MemoryServer => {
-            n.starts_with(b"memory_server") || n.starts_with(b"memory-server")
-        }
-        ServiceClass::VfsServer => n.starts_with(b"vfs_server") || n.starts_with(b"vfs-server"),
-        ServiceClass::CryptoServer => {
-            n.starts_with(b"crypto_server") || n.starts_with(b"crypto-server")
-        }
-        ServiceClass::DeviceServer => {
-            n.starts_with(b"device_server") || n.starts_with(b"device-server")
-        }
-        ServiceClass::VirtioDriver => {
-            n.starts_with(b"virtio") || n.starts_with(b"e1000") || n.starts_with(b"loopback")
-        }
-        ServiceClass::Ps2Driver => n.starts_with(b"ps2"),
-        ServiceClass::NetworkServer => {
-            n.starts_with(b"network_server") || n.starts_with(b"network-server")
-        }
-        ServiceClass::SchedulerServer => {
-            n.starts_with(b"scheduler_serv") || n.starts_with(b"scheduler-serv")
-        }
-        ServiceClass::InputServer => {
-            n.starts_with(b"input_server") || n.starts_with(b"input-server")
-        }
-        ServiceClass::TtyServer => n.starts_with(b"tty_server") || n.starts_with(b"tty-server"),
-        ServiceClass::FbServer => n.starts_with(b"fb_server") || n.starts_with(b"fb-server"),
-        ServiceClass::ExoShield => n.starts_with(b"exo-shield") || n.starts_with(b"exo_shield"),
-        ServiceClass::Exosh => n.starts_with(b"exosh"),
-        ServiceClass::ExoCompositor => {
-            n.starts_with(b"exo_compositor") || n.starts_with(b"exo-compositor")
-        }
-        ServiceClass::AudioServer => {
-            n.starts_with(b"audio_server") || n.starts_with(b"audio-server")
-        }
-        ServiceClass::UsbServer => n.starts_with(b"usb_server") || n.starts_with(b"usb-server"),
-        // PROCESS_NAME_LEN (16) truncates "net_policy_server".
-        ServiceClass::NetPolicyServer => {
-            n.starts_with(b"net_policy_serv") || n.starts_with(b"net-policy-serv")
-        }
-        ServiceClass::InitServer | ServiceClass::Unknown => false,
-    }
 }
 
 pub(super) fn reserve_ipc_endpoint_owner(
@@ -270,6 +235,22 @@ pub(crate) fn force_release_named_endpoint(ep_name: &[u8]) {
     let _ = crate::ipc::endpoint::unregister_endpoint(ep_name);
 }
 
+/// Gives back what a process that has ended had here: nobody else can answer in its place. The next server takes over the
+/// endpoints that have a fixed number, with the messages that wait there.
+pub(crate) fn forget_process(pid: u32) {
+    let mut own = [0u64; IPC_ENDPOINT_OWNER_SLOTS];
+    for (entry, own) in IPC_ENDPOINT_OWNERS.lock().iter_mut().zip(&mut own) {
+        if entry.owner_pid == pid && entry.endpoint >> 32 != 0 {
+            *own = entry.endpoint;
+            *entry = IpcEndpointOwner::EMPTY;
+        }
+    }
+    for endpoint in own.into_iter().filter_map(EndpointId::new) {
+        crate::ipc::endpoint::unregister_endpoint_by_id(endpoint);
+    }
+    crate::ipc::channel::raw::close_mailboxes_of(pid);
+}
+
 pub(super) fn ipc_endpoint_owner_pid(endpoint: u64) -> Option<u32> {
     let packed_pid = (endpoint >> 32) as u32;
     if packed_pid != 0 {
@@ -360,45 +341,15 @@ pub fn sys_exo_ipc_create(
         return EFAULT;
     }
 
-    let reserved_class = service_class_for_endpoint_name(name);
-
-    let is_system = if cfg!(test) {
-        true
-    } else if caller_pid == 1 {
-        true
-    } else {
-        crate::process::core::registry::PROCESS_REGISTRY
-            .find_by_pid(Pid(caller_pid))
-            .map(|pcb| {
-                let is_init_root = pcb.ppid().0 == 1 && pcb.creds.lock().euid == 0;
-                if !is_init_root {
-                    return false;
-                }
-                // FIX-03: Reserved Ring 1 / system service classes require canonical
-                // binary identity attestation (prevents rogue root/init children like
-                // test runners from hijacking reserved service classes).
-                if let Some(class) = reserved_class {
-                    pcb_name_matches_service_class(&pcb.name_snapshot(), class)
-                } else {
-                    true
-                }
-            })
-            .unwrap_or(false)
-    };
-
-    if let Some(class) = reserved_class {
-        let _ = class;
-        if !is_system {
-            return EPERM;
-        }
-        // FIX-03: Prevent a second live process from claiming an already-active
-        // single-instance reserved service class (VirtioDriver is multi-driver).
-        #[cfg(not(test))]
-        if class != crate::security::ServiceClass::VirtioDriver
-            && crate::security::ipc_policy::class_has_other_live_owner(class, caller_pid)
-        {
-            return EEXIST;
-        }
+    // Messages only go between services: nobody could send anything to the endpoint of another program, and there are
+    // few places. The reserved names are for those that `init` has announced.
+    let class = crate::security::service_class_of(Pid(caller_pid));
+    if class == crate::security::ServiceClass::Unknown && !cfg!(test) {
+        return EPERM;
+    }
+    let is_system = cfg!(test) || crate::security::can_inject_src_pid(Pid(caller_pid));
+    if service_class_for_endpoint_name(name).is_some_and(|reserved| reserved != class && !cfg!(test)) {
+        return EPERM;
     }
 
     // FIX-03: Never overwrite a live endpoint name owned by another live process.
@@ -443,9 +394,6 @@ pub fn sys_exo_ipc_create(
                 let _ = release_ipc_endpoint_owner(endpoint, caller_pid);
             }
             return super::channel::ipc_error_to_errno(err);
-        }
-        if let Some(class) = service_class_for_endpoint_name(name) {
-            let _ = crate::security::register_service_class(Pid(caller_pid), class);
         }
         if name == b"network_server" && newly_owned {
             crate::syscall::net_bridge::server_started();

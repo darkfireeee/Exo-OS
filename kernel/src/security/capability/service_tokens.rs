@@ -1,10 +1,10 @@
 //! Kernel capability table, Ring 1 IPC service token registry, and syscall wrappers.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::scheduler::sync::spinlock::SpinLock;
 
-use super::{revocation, rights::Rights, table, token, verify};
+use super::{rights::Rights, table, token, verify};
 
 static CAP_INIT_DONE: AtomicBool = AtomicBool::new(false);
 static KERNEL_CAP_TABLE: SpinLock<Option<table::CapTable>> = SpinLock::new(None);
@@ -38,32 +38,84 @@ impl ServiceCapMeta {
 static SERVICE_CAP_META: SpinLock<[ServiceCapMeta; SERVICE_CAP_META_CAPACITY]> =
     SpinLock::new([ServiceCapMeta::empty(); SERVICE_CAP_META_CAPACITY]);
 
-static OBJ_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Tokens that one process may hold at the same time, out of [`SERVICE_CAP_META_CAPACITY`].
+const TOKENS_PER_OWNER: usize = 16;
 
-#[inline]
+/// A number that a program cannot guess from its own tokens. Never 0. It fits in the handle that `revoke` takes.
 fn alloc_object_id() -> token::ObjectId {
-    token::ObjectId::from_raw(OBJ_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
-}
-
-fn insert_service_cap_meta(
-    object_id: token::ObjectId,
-    owner_pid: u32,
-    target_pid: u32,
-    type_tag: token::CapObjectType,
-) -> Result<(), KernelCapError> {
-    let mut metas = SERVICE_CAP_META.lock();
-    for slot in metas.iter_mut() {
-        if slot.is_free() {
-            *slot = ServiceCapMeta {
-                object_id,
-                owner_pid,
-                target_pid,
-                type_tag,
-            };
-            return Ok(());
+    loop {
+        let id = token::ObjectId::from_raw(crate::security::crypto::rng_u64() >> 32);
+        if id.as_u64() != 0 && id != token::ObjectId::INVALID && lookup_service_cap_meta(id).is_none() {
+            return id;
         }
     }
-    Err(KernelCapError::InvalidArg)
+}
+
+/// Takes the tokens that `is_lost` designates back from everybody.
+fn revoke_all(is_lost: impl Fn(&ServiceCapMeta) -> bool) {
+    for index in 0..SERVICE_CAP_META_CAPACITY {
+        let meta = SERVICE_CAP_META.lock()[index];
+        if !meta.is_free() && is_lost(&meta) {
+            forget(meta.object_id);
+        }
+    }
+}
+
+/// The end of a token: nothing of it stays anywhere.
+fn forget(object_id: token::ObjectId) {
+    if let Some(table) = KERNEL_CAP_TABLE.lock().as_ref() {
+        // Unknown there if it could not be created.
+        let _is_known = table.remove(object_id).is_ok();
+    }
+    crate::security::exokairos::cap_deadline_table::remove(object_id);
+    remove_service_cap_meta(object_id);
+}
+
+/// Called when a process has ended: its tokens, and those that let others speak to it.
+pub fn forget_process(pid: u32) {
+    if pid != 0 {
+        revoke_all(|meta| meta.owner_pid == pid || meta.target_pid == pid);
+    }
+}
+
+/// Room for one more token of this process: those that time has ended go first, then its oldest ones would have to be
+/// given back by the process itself.
+fn has_room(owner_pid: u32) -> bool {
+    let is_full = || {
+        let metas = SERVICE_CAP_META.lock();
+        let own = metas.iter().filter(|meta| owner_pid != 0 && !meta.is_free() && meta.owner_pid == owner_pid).count();
+        own >= TOKENS_PER_OWNER || !metas.iter().any(|meta| meta.is_free())
+    };
+    if is_full() {
+        revoke_all(|meta| crate::security::exokairos::verify_cap_deadline(meta.object_id).is_err());
+    }
+    !is_full()
+}
+
+/// Makes a token, that ends by itself unless the kernel holds it.
+fn issue(
+    owner_pid: u32,
+    target_pid: u32,
+    rights: Rights,
+    type_tag: token::CapObjectType,
+) -> Result<token::CapToken, KernelCapError> {
+    if !has_room(owner_pid) {
+        return Err(KernelCapError::NoRoom);
+    }
+    let object_id = alloc_object_id();
+    let granted = KERNEL_CAP_TABLE.lock().as_ref().ok_or(KernelCapError::NotSupported)?.grant(object_id, rights, type_tag);
+    let token = granted.map_err(|_| KernelCapError::NoRoom)?;
+    let is_noted = {
+        let mut metas = SERVICE_CAP_META.lock();
+        let free = metas.iter_mut().find(|meta| meta.is_free());
+        free.map(|slot| *slot = ServiceCapMeta { object_id, owner_pid, target_pid, type_tag }).is_some()
+    };
+    // A token without a term would last for ever.
+    if !is_noted || owner_pid != 0 && !crate::security::exokairos::register_ttl_for_cap(object_id, rights) {
+        forget(object_id);
+        return Err(KernelCapError::NoRoom);
+    }
+    Ok(token)
 }
 
 fn lookup_service_cap_meta(object_id: token::ObjectId) -> Option<ServiceCapMeta> {
@@ -108,6 +160,8 @@ pub enum KernelCapError {
     InvalidArg,
     NotSupported,
     Expired,
+    /// This process has too many, or all of them together.
+    NoRoom,
 }
 
 impl KernelCapError {
@@ -119,6 +173,7 @@ impl KernelCapError {
             Self::InvalidArg => -22,      // EINVAL
             Self::NotSupported => -38,    // ENOSYS
             Self::Expired => -110,        // ETIMEDOUT
+            Self::NoRoom => -11,          // EAGAIN
         }
     }
 }
@@ -166,24 +221,7 @@ pub fn create(
         }
     }
 
-    let oid = alloc_object_id();
-    let mut guard = KERNEL_CAP_TABLE.lock();
-    let table = guard.as_mut().ok_or(KernelCapError::NotSupported)?;
-    let token = table
-        .grant(oid, rights_val, obj_type)
-        .map_err(|_| KernelCapError::InvalidArg)?;
-    drop(guard);
-
-    if let Err(err) = insert_service_cap_meta(oid, owner_pid, target_pid, obj_type) {
-        let guard = KERNEL_CAP_TABLE.lock();
-        if let Some(table) = guard.as_ref() {
-            revocation::revoke(table, oid);
-        }
-        return Err(err);
-    }
-
-    crate::security::exokairos::register_ttl_for_cap(oid, rights_val);
-    Ok(token)
+    issue(owner_pid, target_pid, rights_val, obj_type)
 }
 
 /// Mints a Ring 0 kernel-authenticated IPC capability token (`T20-001`).
@@ -198,24 +236,7 @@ pub fn mint_kernel_ipc_token(
         return Err(KernelCapError::InvalidArg);
     }
 
-    let oid = alloc_object_id();
-    let mut guard = KERNEL_CAP_TABLE.lock();
-    let table = guard.as_mut().ok_or(KernelCapError::NotSupported)?;
-    let token = table
-        .grant(oid, rights, token::CapObjectType::IpcEndpoint)
-        .map_err(|_| KernelCapError::InvalidArg)?;
-    drop(guard);
-
-    if let Err(err) = insert_service_cap_meta(oid, 0, target_pid, token::CapObjectType::IpcEndpoint)
-    {
-        let guard = KERNEL_CAP_TABLE.lock();
-        if let Some(table) = guard.as_ref() {
-            revocation::revoke(table, oid);
-        }
-        return Err(err);
-    }
-
-    Ok(token)
+    issue(0, target_pid, rights, token::CapObjectType::IpcEndpoint)
 }
 
 #[cfg(feature = "phoenix-fault-injection")]
@@ -227,24 +248,7 @@ pub fn mint_phoenix_fault_inject_token(owner_pid: u32) -> Result<token::CapToken
         return Err(KernelCapError::InvalidArg);
     }
     let rights = Rights::IPC_SEND | Rights::IPC_MANAGE;
-    let oid = alloc_object_id();
-    let mut guard = KERNEL_CAP_TABLE.lock();
-    let table = guard.as_mut().ok_or(KernelCapError::NotSupported)?;
-    let token = table
-        .grant(oid, rights, token::CapObjectType::IpcEndpoint)
-        .map_err(|_| KernelCapError::InvalidArg)?;
-    drop(guard);
-
-    if let Err(err) =
-        insert_service_cap_meta(oid, owner_pid, owner_pid, token::CapObjectType::IpcEndpoint)
-    {
-        let guard = KERNEL_CAP_TABLE.lock();
-        if let Some(table) = guard.as_ref() {
-            revocation::revoke(table, oid);
-        }
-        return Err(err);
-    }
-    Ok(token)
+    issue(owner_pid, owner_pid, rights, token::CapObjectType::IpcEndpoint)
 }
 
 #[cfg(feature = "phoenix-fault-injection")]
@@ -302,14 +306,7 @@ pub fn check_token(
                 rights: required_rights,
             },
         );
-        crate::security::shield_feed::push_event(
-            meta.owner_pid,
-            crate::security::shield_feed::event_type::CAPABILITY,
-            crate::security::shield_feed::severity::HIGH,
-            0x4B41,
-            meta.object_id.as_u64(),
-            expected_target_pid as u64,
-        );
+        // Not told to the shield: whoever shows the token of someone else would have them punished.
         return Err(KernelCapError::Expired);
     }
 
@@ -360,21 +357,74 @@ pub fn revoke_handle_by_caller(caller_pid: u32, handle: u32) -> Result<(), Kerne
         }
     }
 
-    let guard = KERNEL_CAP_TABLE.lock();
-    let tbl = guard.as_ref().ok_or(KernelCapError::NotSupported)?;
-    revocation::revoke(tbl, object_id);
-    drop(guard);
-    crate::security::exokairos::cap_deadline_table::remove(object_id);
-    remove_service_cap_meta(object_id);
+    forget(object_id);
     Ok(())
 }
 
-#[inline]
-pub fn capget(_hdrp: u64, _datap: u64) -> Result<(), KernelCapError> {
-    Err(KernelCapError::NotSupported)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[inline]
-pub fn capset(_hdrp: u64, _datap: u64) -> Result<(), KernelCapError> {
-    Err(KernelCapError::NotSupported)
+    const OWNER: u32 = 51_001;
+    const OTHER: u32 = 51_002;
+    const SERVER: u32 = 51_003;
+    static ONE_AT_A_TIME: spin::Mutex<()> = spin::Mutex::new(());
+
+    fn token_of(owner: u32) -> Result<token::CapToken, KernelCapError> {
+        issue(owner, SERVER, Rights::IPC_SEND, token::CapObjectType::IpcEndpoint)
+    }
+
+    fn is_good(token: token::CapToken) -> bool {
+        check_token(token, Rights::IPC_SEND.bits(), SERVER, token::CapObjectType::IpcEndpoint as u32).is_ok()
+    }
+
+    fn started() -> spin::MutexGuard<'static, ()> {
+        let guard = ONE_AT_A_TIME.lock();
+        init_capability_subsystem();
+        crate::security::exokairos::set_test_clock_ns(1_000_000_000);
+        [OWNER, OTHER, SERVER].into_iter().for_each(forget_process);
+        guard
+    }
+
+    /// The table of the kernel kept a place for each token that had ever existed.
+    #[test]
+    fn a_token_that_is_given_back_leaves_no_trace() {
+        let _guard = started();
+        for _ in 0..5_000 {
+            let token = token_of(OWNER).expect("room for one");
+            assert!(is_good(token));
+            revoke_handle_by_caller(OWNER, token.object_id().as_u64() as u32).expect("its own token");
+            assert!(!is_good(token));
+        }
+        assert!(token_of(OTHER).is_ok());
+    }
+
+    #[test]
+    fn one_process_does_not_take_them_all() {
+        let _guard = started();
+        let held = core::iter::repeat_with(|| token_of(OWNER)).take(500).filter(Result::is_ok).count();
+        assert_eq!(held, TOKENS_PER_OWNER);
+        assert!(token_of(OTHER).is_ok_and(is_good));
+        // They end by themselves.
+        crate::security::exokairos::set_test_clock_ns(1_000_000_000_000);
+        assert!(token_of(OWNER).is_ok());
+    }
+
+    #[test]
+    fn the_tokens_of_a_dead_process_die_with_it() {
+        let _guard = started();
+        let [lost, kept] = [OWNER, OTHER].map(|owner| token_of(owner).expect("room"));
+        forget_process(OWNER);
+        assert!(!is_good(lost) && is_good(kept));
+        // Nobody may speak to the next process that has the number of a server that has ended.
+        forget_process(SERVER);
+        assert!(!is_good(kept));
+    }
+
+    #[test]
+    fn tokens_cannot_be_guessed_from_others() {
+        let _guard = started();
+        let ids: [u64; 8] = core::array::from_fn(|_| token_of(OWNER).expect("room").object_id().as_u64());
+        assert!(ids.windows(2).all(|pair| pair[0].abs_diff(pair[1]) > 1_000), "{ids:?}");
+    }
 }

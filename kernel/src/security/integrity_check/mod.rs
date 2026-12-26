@@ -13,17 +13,12 @@ pub mod runtime_check;
 pub mod secure_boot;
 pub mod system_files;
 
-pub use code_signing::{
-    code_sign_stats, register_loaded_module, verify_module_signature, CodeSignError, ModuleHeader,
-};
-
 pub use runtime_check::{
-    assert_kernel_integrity, check_kernel_integrity, init_runtime_integrity, integrity_stats,
-    security_periodic_check_observe, IntegrityError,
-};
+    init_runtime_integrity,
+    security_periodic_check_observe};
 
 pub use secure_boot::{
-    check_chain_of_trust, extend_pcr, is_chain_verified, read_pcr, SecureBootError,
+    check_chain_of_trust, is_chain_verified,
 };
 
 /// Initializes the integrity subsystem.

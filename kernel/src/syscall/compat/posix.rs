@@ -24,12 +24,12 @@
 //! ## POSIX Reference
 //! POSIX.1-2017 (IEEE Std 1003.1-2017)
 
-use crate::process::core::pcb::process_flags;
+use crate::process::core::pcb::{process_flags, Groups};
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::syscall::fast_path::syscall_current_pid;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{read_user_typed, write_user_typed, SyscallError};
+use crate::syscall::validation::{read_user_typed, write_user_typed};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -42,10 +42,6 @@ static POSIX_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
 fn inc_posix() {
     POSIX_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
 }
-/// Returns the number of POSIX syscalls processed by this module.
-pub fn posix_call_count() -> u64 {
-    POSIX_CALL_COUNT.load(Ordering::Relaxed)
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POSIX constants — Flags open(2) / lseek(2) / mmap(2) / etc.
@@ -53,158 +49,10 @@ pub fn posix_call_count() -> u64 {
 
 /// Flags `open(2)` / `openat(2)` — POSIX.1-2017 compliant + Linux extras.
 pub mod open_flags {
+    #[cfg(test)]
     pub const O_RDONLY: u32 = 0x0000;
-    pub const O_WRONLY: u32 = 0x0001;
+    #[cfg(test)]
     pub const O_RDWR: u32 = 0x0002;
-    pub const O_CREAT: u32 = 0x0040;
-    pub const O_EXCL: u32 = 0x0080;
-    pub const O_NOCTTY: u32 = 0x0100;
-    pub const O_TRUNC: u32 = 0x0200;
-    pub const O_APPEND: u32 = 0x0400;
-    pub const O_NONBLOCK: u32 = 0x0800;
-    pub const O_DSYNC: u32 = 0x1000;
-    pub const O_DIRECT: u32 = 0x4000;
-    pub const O_LARGEFILE: u32 = 0x8000;
-    pub const O_DIRECTORY: u32 = 0x0001_0000;
-    pub const O_NOFOLLOW: u32 = 0x0002_0000;
-    pub const O_NOATIME: u32 = 0x0004_0000;
-    pub const O_CLOEXEC: u32 = 0x0008_0000;
-    pub const O_SYNC: u32 = 0x0010_1000;
-    pub const O_PATH: u32 = 0x0020_0000;
-    pub const O_TMPFILE: u32 = 0x0040_0000;
-    /// Mask of all allowed flags (for validate_flags)
-    // FIX-SYSCALL-OPENFLAGS-01 : includes O_DIRECTORY|O_NOFOLLOW|O_NOATIME|O_CLOEXEC|O_SYNC|O_DIRECT|O_LARGEFILE|O_PATH|O_TMPFILE (T9-008)
-    pub const ALLOWED_MASK: u64 = 0x007F_FFFFu64;
-}
-
-/// `whence` values for `lseek(2)`.
-pub mod seek_whence {
-    pub const SEEK_SET: u32 = 0;
-    pub const SEEK_CUR: u32 = 1;
-    pub const SEEK_END: u32 = 2;
-    /// Linux extension : seek to next data
-    pub const SEEK_DATA: u32 = 3;
-    /// Linux extension : seek to next hole
-    pub const SEEK_HOLE: u32 = 4;
-}
-
-/// Flags `mmap(2)`.
-pub mod mmap_flags {
-    pub const MAP_SHARED: u32 = 0x01;
-    pub const MAP_PRIVATE: u32 = 0x02;
-    pub const MAP_FIXED: u32 = 0x10;
-    pub const MAP_ANONYMOUS: u32 = 0x20;
-    pub const MAP_GROWSDOWN: u32 = 0x0100;
-    pub const MAP_DENYWRITE: u32 = 0x0800;
-    pub const MAP_EXECUTABLE: u32 = 0x1000;
-    pub const MAP_LOCKED: u32 = 0x2000;
-    pub const MAP_NORESERVE: u32 = 0x4000;
-    pub const MAP_POPULATE: u32 = 0x0000_8000;
-    pub const MAP_NONBLOCK: u32 = 0x0001_0000;
-    pub const MAP_STACK: u32 = 0x0002_0000;
-    pub const MAP_HUGETLB: u32 = 0x0004_0000;
-}
-
-/// Flags `mprotect(2)` / mmap `prot`.
-pub mod prot_flags {
-    pub const PROT_NONE: u32 = 0x0;
-    pub const PROT_READ: u32 = 0x1;
-    pub const PROT_WRITE: u32 = 0x2;
-    pub const PROT_EXEC: u32 = 0x4;
-    pub const PROT_SEM: u32 = 0x8;
-    pub const PROT_GROWSDOWN: u32 = 0x0100_0000;
-    pub const PROT_GROWSUP: u32 = 0x0200_0000;
-}
-
-/// Signals POSIX (identical to Linux for glibc compatibility).
-pub mod signals {
-    pub const SIGHUP: u32 = 1;
-    pub const SIGINT: u32 = 2;
-    pub const SIGQUIT: u32 = 3;
-    pub const SIGILL: u32 = 4;
-    pub const SIGTRAP: u32 = 5;
-    pub const SIGABRT: u32 = 6;
-    pub const SIGBUS: u32 = 7;
-    pub const SIGFPE: u32 = 8;
-    pub const SIGKILL: u32 = 9;
-    pub const SIGUSR1: u32 = 10;
-    pub const SIGSEGV: u32 = 11;
-    pub const SIGUSR2: u32 = 12;
-    pub const SIGPIPE: u32 = 13;
-    pub const SIGALRM: u32 = 14;
-    pub const SIGTERM: u32 = 15;
-    pub const SIGCHLD: u32 = 17;
-    pub const SIGCONT: u32 = 18;
-    pub const SIGSTOP: u32 = 19;
-    pub const SIGTSTP: u32 = 20;
-    pub const SIGTTIN: u32 = 21;
-    pub const SIGTTOU: u32 = 22;
-    pub const SIGURG: u32 = 23;
-    pub const SIGXCPU: u32 = 24;
-    pub const SIGXFSZ: u32 = 25;
-    pub const SIGVTALRM: u32 = 26;
-    pub const SIGPROF: u32 = 27;
-    pub const SIGWINCH: u32 = 28;
-    pub const SIGIO: u32 = 29;
-    pub const SIGPWR: u32 = 30;
-    pub const SIGSYS: u32 = 31;
-    /// First real-time signal
-    pub const SIGRTMIN: u32 = 32;
-    /// Last real-time signal
-    pub const SIGRTMAX: u32 = 64;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// POSIX validation helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Validates `open()` / `openat()` flags.
-/// Returns cleaned flags or EINVAL if reserved bits are set.
-#[inline]
-pub fn validate_open_flags(flags: u32) -> Result<u32, SyscallError> {
-    // Bits beyond ALLOWED_MASK are reserved → EINVAL
-    if (flags as u64) & !open_flags::ALLOWED_MASK != 0 {
-        return Err(SyscallError::Invalid);
-    }
-    // O_RDONLY=0 is valid even if value is 0
-    Ok(flags)
-}
-
-/// Validates mmap protections.
-#[inline]
-pub fn validate_prot(prot: u32) -> Result<u32, SyscallError> {
-    use prot_flags::*;
-    let known =
-        PROT_NONE | PROT_READ | PROT_WRITE | PROT_EXEC | PROT_SEM | PROT_GROWSDOWN | PROT_GROWSUP;
-    if prot & !known != 0 {
-        return Err(SyscallError::Invalid);
-    }
-    if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
-        return Err(SyscallError::Access);
-    }
-    Ok(prot)
-}
-
-/// Validates `mmap()` flags.
-#[inline]
-pub fn validate_mmap_flags(flags: u32) -> Result<u32, SyscallError> {
-    // MAP_SHARED XOR MAP_PRIVATE is required
-    let shared = flags & mmap_flags::MAP_SHARED != 0;
-    let private = flags & mmap_flags::MAP_PRIVATE != 0;
-    if shared == private {
-        // Neither or both → EINVAL
-        return Err(SyscallError::Invalid);
-    }
-    Ok(flags)
-}
-
-/// Validates `lseek()` `whence` value.
-#[inline]
-pub fn validate_lseek_whence(whence: u64) -> Result<u32, SyscallError> {
-    match whence {
-        0 | 1 | 2 | 3 | 4 => Ok(whence as u32),
-        _ => Err(SyscallError::Invalid),
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -215,6 +63,9 @@ pub fn validate_lseek_whence(whence: u64) -> Result<u32, SyscallError> {
 pub fn sys_setuid(uid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     inc_posix();
     let uid32 = uid as u32;
+    if uid32 == u32::MAX {
+        return EINVAL;
+    }
     let caller = Pid(syscall_current_pid());
     match PROCESS_REGISTRY.find_by_pid(caller) {
         None => EINVAL,
@@ -222,7 +73,7 @@ pub fn sys_setuid(uid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
             let c = pcb.get_creds();
             // POSIX.1-2017: root updates real, effective and saved uid.
             // Non-privileged: updates only effective uid if uid32 == uid or suid.
-            if c.is_root() {
+            if pcb.is_root() {
                 pcb.set_uid(uid32);
                 pcb.set_euid(uid32);
                 pcb.creds.lock().suid = uid32;
@@ -241,6 +92,9 @@ pub fn sys_setuid(uid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
 pub fn sys_setgid(gid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     inc_posix();
     let gid32 = gid as u32;
+    if gid32 == u32::MAX {
+        return EINVAL;
+    }
     let caller = Pid(syscall_current_pid());
     match PROCESS_REGISTRY.find_by_pid(caller) {
         None => EINVAL,
@@ -248,7 +102,7 @@ pub fn sys_setgid(gid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
             let c = pcb.get_creds();
             // POSIX.1-2017: root updates real, effective and saved gid.
             // Non-privileged: updates only effective gid if gid32 == gid or sgid.
-            if c.is_root() {
+            if pcb.is_root() {
                 pcb.set_gid(gid32);
                 pcb.set_egid(gid32);
                 pcb.creds.lock().sgid = gid32;
@@ -277,7 +131,7 @@ pub fn sys_setresuid(ruid: u64, euid: u64, suid: u64, _a4: u64, _a5: u64, _a6: u
             let c = pcb.get_creds();
             // Each value must be u32::MAX (do not change), or one of current IDs, or 0 if root.
             let ok_uid =
-                |v: u32| v == u32::MAX || c.is_root() || v == c.uid || v == c.euid || v == c.suid;
+                |v: u32| v == u32::MAX || pcb.is_root() || v == c.uid || v == c.euid || v == c.suid;
             if ok_uid(r32) && ok_uid(e32) && ok_uid(s32) {
                 pcb.set_resuid(r32, e32, s32);
                 0
@@ -327,7 +181,7 @@ pub fn sys_setresgid(rgid: u64, egid: u64, sgid: u64, _a4: u64, _a5: u64, _a6: u
         Some(pcb) => {
             let c = pcb.get_creds();
             let ok_gid =
-                |v: u32| v == u32::MAX || c.is_root() || v == c.gid || v == c.egid || v == c.sgid;
+                |v: u32| v == u32::MAX || pcb.is_root() || v == c.gid || v == c.egid || v == c.sgid;
             if ok_gid(r32) && ok_gid(e32) && ok_gid(s32) {
                 pcb.set_resgid(r32, e32, s32);
                 0
@@ -400,17 +254,34 @@ pub fn sys_getsid(pid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
     }
 }
 
-/// `setpgid(pid, pgid)` — delegates to process::group::pgrp::setpgid.
+/// `setpgid(pid, pgid)` — for itself, or for a child that still runs the same program. A group lives as long as one
+/// process has its number: nothing to register.
 pub fn sys_setpgid(pid: u64, pgid: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     inc_posix();
-    use crate::process::core::pid::Pid;
-    use crate::process::group::pgrp::{setpgid, PgId};
-    let caller = syscall_current_pid();
-    let target_pid = if pid == 0 { caller } else { pid as u32 };
-    match setpgid(Pid(target_pid), PgId(pgid as u32)) {
-        Ok(_) => 0,
-        Err(_) => EINVAL,
+    let caller = Pid(syscall_current_pid());
+    let target = if pid == 0 { caller } else { Pid(pid as u32) };
+    let (Some(us), Some(them)) = (PROCESS_REGISTRY.find_by_pid(caller), PROCESS_REGISTRY.find_by_pid(target)) else { return ESRCH };
+    if target != caller && them.ppid() != caller {
+        return ESRCH;
     }
+    if target != caller && them.flags.load(Ordering::Acquire) & process_flags::EXEC_DONE != 0 {
+        return EACCES;
+    }
+    let session = us.session_id();
+    if them.is_session_leader() || them.session_id() != session {
+        return EPERM;
+    }
+    let group = match pgid as u32 {
+        0 => target.0,
+        1..=0x7FFF_FFFF => pgid as u32,
+        _ => return EINVAL,
+    };
+    let is_there = || PROCESS_REGISTRY.find(|pcb| (pcb.pgroup_id() == group && pcb.session_id() == session).then_some(())).is_some();
+    if group != target.0 && !is_there() {
+        return EPERM;
+    }
+    them.set_pgroup_id(group);
+    0
 }
 
 /// `getpgid(pid)` — returns the PGID of process `pid` (or current process if pid=0).
@@ -501,25 +372,43 @@ pub fn sys_times(tbuf_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
 // POSIX handlers — Group identification
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `getgroups(size, list_ptr)` — wired during credentials integration.
+/// `getgroups(size, list)` — the other groups of the process. `size` 0: only how many there are.
 pub fn sys_getgroups(size: u64, list_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     inc_posix();
-    if size != 0 && list_ptr == 0 {
-        return EFAULT;
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(syscall_current_pid())) else { return EINVAL };
+    let groups = pcb.get_creds().groups;
+    let list = groups.list();
+    if size != 0 && size < list.len() as u64 {
+        return EINVAL;
     }
-    0
+    if size != 0 {
+        for (i, group) in list.iter().enumerate() {
+            if write_user_typed(list_ptr.wrapping_add(4 * i as u64), *group).is_err() {
+                return EFAULT;
+            }
+        }
+    }
+    list.len() as i64
 }
 
-/// `setgroups(size, list_ptr)` — wired during credentials integration.
+/// `setgroups(size, list)` — for `root` only.
 pub fn sys_setgroups(size: u64, list_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     inc_posix();
-    if size != 0 && list_ptr == 0 {
-        return EFAULT;
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(syscall_current_pid())) else { return EINVAL };
+    if !pcb.is_root() {
+        return EPERM;
     }
-    if size == 0 {
-        return 0;
+    let mut list = [0u32; Groups::MAX];
+    let Some(asked) = usize::try_from(size).ok().and_then(|size| list.get_mut(..size)) else { return EINVAL };
+    for (i, group) in asked.iter_mut().enumerate() {
+        match read_user_typed::<u32>(list_ptr.wrapping_add(4 * i as u64)) {
+            Ok(id) => *group = id,
+            Err(_) => return EFAULT,
+        }
     }
-    EPERM
+    let Some(groups) = Groups::new(asked) else { return EINVAL };
+    pcb.creds.lock().groups = groups;
+    0
 }
 
 #[repr(C)]

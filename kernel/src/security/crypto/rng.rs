@@ -1,480 +1,298 @@
-// kernel/src/security/crypto/rng.rs
-//
-// ═══════════════════════════════════════════════════════════════════════════════
-// CSPRNG — Cryptographically secure pseudo-random number generator
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// Architecture:
-//   • Primary source: RDRAND (Intel) — hardware CPU instruction
-//   • Generator: ChaCha20 block function (RFC 8439) imported from
-//     xchacha20_poly1305.rs — pure u32 arithmetic, zero SIMD/SSE2.
-//   • Reseed: every 4096 ChaCha20 blocks generated, RDRAND mixing.
-//   • Fallback: TSC + stack address when RDRAND fails.
-//
-// RULE CRYPTO-CRATES: ChaCha20 is the ONLY allowed in-house crypto primitive
-// (the chacha20 crate triggers LLVM ERROR: split 128-bit on
-// x86_64-unknown-none without SSE2). The implementation conforms to RFC 8439.
-//
-// RULE RNG-01: NEVER call rng_fill() from an NMI context (no lock).
-// RULE RNG-02: Always check RDRAND return (CF flag).
-// RULE RNG-03: In case of RDRAND failure after 10 attempts → fallback to TSC+stack.
-// ═══════════════════════════════════════════════════════════════════════════════
+//! The only random generator of the kernel.
+//!
+//! What goes in: the generator of the processor (RDSEED, then RDRAND), the 64 bytes that exo-boot has collected, what
+//! programs write to `/dev/urandom` (`init` gives back what it has kept from the last start), and the time that small
+//! pieces of work take. Each one is mixed into the key with BLAKE3: a bad source never makes the others worse.
+//!
+//! What comes out is ChaCha20. Each time that it runs, the first bytes replace the key, and the others are erased once
+//! given: whoever reads the memory of the kernel learns nothing about the numbers that were given before.
+//!
+//! Not for the NMI handlers: there is a lock.
 
-use super::xchacha20_poly1305::chacha20_block;
+use super::blake3::Blake3Hasher;
 use crate::arch::x86_64::cpu::features::cpu_features_or_none;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{compiler_fence, Ordering};
+use exo_fscrypt::chacha20_xor;
 use spin::Mutex;
 
-/// Number of ChaCha20 blocks before mandatory reseed.
-const RESEED_INTERVAL_BLOCKS: u64 = 4096;
+const BLOCK: usize = 64;
+const BLOCKS: usize = 8;
+const KEY: usize = 32;
+const STOCK: usize = BLOCKS * BLOCK - KEY;
+/// The sources are asked again after this many times that ChaCha20 has run: 240 KiB.
+const RUNS_BEFORE_SOURCES: u32 = 512;
+/// Pieces of work whose time is measured on a machine without any generator, and how many must be uneven.
+const TIMED: u32 = 2048;
+const UNEVEN_ENOUGH: u32 = 512;
 
-/// ChaCha20 block size in bytes.
-const CHACHA20_BLOCK_SIZE: usize = 64;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// RdrandError
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy)]
-pub enum RngError {
-    /// RDRAND failed after the maximum number of attempts.
-    RdrandExhausted,
-    /// RNG not initialized.
-    NotInitialized,
-    /// Insufficient entropy at startup.
-    InsufficientEntropy,
+/// Not elided: the bytes are never read again.
+fn erase(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: a valid reference.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// RDRAND — hardware read
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Attempts to read a 64-bit value from RDRAND.
-/// Returns Ok(value) or Err if CF=0 (retries exhausted).
-#[inline]
-fn rdrand64() -> Result<u64, RngError> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // Avoids #UD if the RDRAND instruction is not supported by CPU/VM.
-        if !cpu_features_or_none().map_or(false, |features| features.has_rdrand()) {
-            return Err(RngError::RdrandExhausted);
-        }
-
-        for _ in 0..10 {
-            // SAFETY: CPUID confirmed RDRAND support above.
-            if let Some(val) = unsafe { crate::arch::x86_64::rdrand64_once() } {
-                return Ok(val);
-            }
-            crate::arch::x86_64::cpu_pause();
-        }
-        Err(RngError::RdrandExhausted)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    Err(RngError::RdrandExhausted)
+struct Generator {
+    key: [u8; KEY],
+    /// Bytes not given yet: the last `left` ones. Those before are erased.
+    stock: [u8; STOCK],
+    left: usize,
+    runs: u32,
+    is_started: bool,
+    has_hardware: bool,
 }
 
-/// Attempts to read a 64-bit value from RDSEED.
-///
-/// RDSEED exposes the raw HARDWARE entropy source (vs RDRAND = reseeded
-/// hardware CSPRNG), hence superior entropy quality for seeding.
-/// Returns `Err` if unsupported or CF=0 after 10 attempts.
-#[inline]
-fn rdseed64() -> Result<u64, RngError> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if !cpu_features_or_none().map_or(false, |features| features.has_rdseed()) {
-            return Err(RngError::RdrandExhausted);
-        }
-        for _ in 0..10 {
-            // SAFETY: CPUID confirmed RDSEED support above.
-            if let Some(val) = unsafe { crate::arch::x86_64::rdseed64_once() } {
-                return Ok(val);
-            }
-            crate::arch::x86_64::cpu_pause();
-        }
-        Err(RngError::RdrandExhausted)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    Err(RngError::RdrandExhausted)
-}
-
-/// Reads n bytes from RDRAND into a buffer.
-pub fn rdrand_fill(buf: &mut [u8]) -> Result<(), RngError> {
-    let mut pos = 0;
-    while pos + 8 <= buf.len() {
-        let val = rdrand64()?;
-        buf[pos..pos + 8].copy_from_slice(&val.to_le_bytes());
-        pos += 8;
-    }
-    if pos < buf.len() {
-        let val = rdrand64()?;
-        let bytes = val.to_le_bytes();
-        let remaining = buf.len() - pos;
-        buf[pos..].copy_from_slice(&bytes[..remaining]);
-    }
-    Ok(())
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers — TSC and stack pointer (entropy fallback)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Reads the TSC (Time Stamp Counter).
-#[inline]
-fn read_tsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::arch::x86_64::cpu::tsc::read_tsc()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    0
-}
-
-/// Reads current stack pointer (additional entropy source).
-#[inline]
-fn read_sp() -> u64 {
-    crate::arch::x86_64::read_rsp()
-}
-
-/// Gathers entropy from **all** available sources into a pool,
-/// then **conditions it via Blake3** → 32-byte seed. Returns `true` if at
-/// least one HARDWARE source (RDSEED/RDRAND) contributed.
-///
-/// Robustness (hardened RULE RNG-03): the previous seed fallback derived ONLY
-/// from TSC+SP via ad-hoc mixing (predictable, unwhitened). Here:
-///   1. RDSEED (true hardware entropy) ×4, then RDRAND ×6;
-///   2. **TSC jitter** — repeated reads interleaved with PAUSE; lower
-///      bits vary (clock jitter) = real source of temporal randomness;
-///   3. stack pointer (addressing entropy / KASLR);
-///   4. **Blake3 conditioning** of the entire pool → 32 bytes whitened.
-/// Even without RDRAND, the seed is cryptographically conditioned and aggregates
-/// multiple sources (raised entropy floor vs raw TSC).
-fn gather_seed(out: &mut [u8; 32]) -> bool {
-    fn push(pool: &mut [u8; 160], off: &mut usize, v: u64) {
-        if *off + 8 <= pool.len() {
-            pool[*off..*off + 8].copy_from_slice(&v.to_le_bytes());
-            *off += 8;
-        }
-    }
-
-    let mut pool = [0u8; 160];
-    let mut off = 0usize;
-    let mut hw = false;
-
-    // 1. RDSEED — "true" hardware entropy.
-    for _ in 0..4 {
-        if let Ok(v) = rdseed64() {
-            push(&mut pool, &mut off, v);
-            hw = true;
-        }
-    }
-    // 2. RDRAND — hardware CSPRNG.
-    for _ in 0..6 {
-        if let Ok(v) = rdrand64() {
-            push(&mut pool, &mut off, v);
-            hw = true;
-        }
-    }
-    // 3. TSC Jitter (temporal randomness) + 4. stack pointer.
-    for _ in 0..8 {
-        push(&mut pool, &mut off, read_tsc());
-        crate::arch::x86_64::cpu_pause();
-    }
-    push(&mut pool, &mut off, read_sp());
-
-    // 5. Blake3 conditioning → 32 whitened bytes.
-    let conditioned = super::blake3::blake3_hash(&pool[..off]);
-    out.copy_from_slice(&conditioned);
-
-    // Clear pool (may contain sensitive residual entropy).
-    for b in pool.iter_mut() {
-        // SAFETY: write_volatile prevents erasure elision.
-        unsafe {
-            core::ptr::write_volatile(b, 0);
-        }
-    }
-    core::sync::atomic::fence(Ordering::SeqCst);
-
-    hw
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ChaCha20 CSPRNG — Generator based on ChaCha20 block function
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// CSPRNG based on ChaCha20 block function (RFC 8439).
-///
-/// Generates a ChaCha20 keystream from a 256-bit key and a 96-bit nonce
-/// + counter. Each call to `chacha20_block` produces 64 bytes
-/// of cryptographically secure random data.
-struct ChaCha20Csprng {
-    /// ChaCha20 key (256 bits).
-    key: [u8; 32],
-    /// ChaCha20 nonce (96 bits).
-    nonce: [u8; 12],
-    /// Current ChaCha20 block counter.
-    counter: u32,
-    /// Buffer of last generated ChaCha20 block (64 bytes).
-    buffer: [u8; CHACHA20_BLOCK_SIZE],
-    /// Consumption position in buffer.
-    buffer_pos: usize,
-    /// Total number of blocks generated since last reseed.
-    blocks_since_reseed: u64,
-}
-
-impl ChaCha20Csprng {
+impl Generator {
     const fn new() -> Self {
-        Self {
-            key: [0u8; 32],
-            nonce: [0u8; 12],
-            counter: 0,
-            buffer: [0u8; CHACHA20_BLOCK_SIZE],
-            buffer_pos: CHACHA20_BLOCK_SIZE, // Forces generation on first call
-            blocks_since_reseed: 0,
-        }
+        Self { key: [0; KEY], stock: [0; STOCK], left: 0, runs: 0, is_started: false, has_hardware: false }
     }
 
-    /// Initializes CSPRNG with a 32-byte seed.
-    fn seed(&mut self, entropy: &[u8; 32]) {
-        self.key.copy_from_slice(entropy);
-        // Derives a nonce from the seed using last 12 bytes XOR
-        for i in 0..12 {
-            self.nonce[i] = entropy[i]
-                .wrapping_add(entropy[i + 20])
-                .wrapping_add(entropy[(i + 7) % 32]);
-        }
-        self.counter = 0;
-        self.buffer_pos = CHACHA20_BLOCK_SIZE; // Forces regeneration
-        self.blocks_since_reseed = 0;
+    fn mix(&mut self, input: &[u8]) {
+        let mut hasher = Blake3Hasher::new_keyed(&self.key);
+        hasher.update(input);
+        hasher.finalize(&mut self.key);
+        erase(&mut self.stock);
+        self.left = 0;
     }
 
-    /// Reseeds the CSPRNG with new entropy data.
-    ///
-    /// XORs new entropy into key and advances nonce to
-    /// guarantee a different keystream after reseed.
-    fn reseed(&mut self, extra: &[u8; 32]) {
-        for i in 0..32 {
-            self.key[i] ^= extra[i];
-        }
-        // Advances nonce to guarantee a new keystream
-        self.nonce[11] = self.nonce[11].wrapping_add(1);
-        if self.nonce[11] == 0 {
-            self.nonce[10] = self.nonce[10].wrapping_add(1);
-        }
-        self.counter = 0;
-        self.buffer_pos = CHACHA20_BLOCK_SIZE; // Forces regeneration
-        self.blocks_since_reseed = 0;
+    fn run(&mut self) {
+        let mut bytes = [0u8; BLOCKS * BLOCK];
+        chacha20_xor(&self.key, &mut bytes);
+        self.key.copy_from_slice(&bytes[..KEY]);
+        self.stock.copy_from_slice(&bytes[KEY..]);
+        erase(&mut bytes);
+        self.left = STOCK;
+        self.runs += 1;
     }
 
-    /// Generates a new ChaCha20 block and refills buffer.
-    #[inline]
-    fn refill_buffer(&mut self) {
-        self.buffer = chacha20_block(&self.key, &self.nonce, self.counter);
-        self.counter = self.counter.wrapping_add(1);
-        self.buffer_pos = 0;
-        self.blocks_since_reseed += 1;
-    }
-
-    /// Fills a buffer with random bytes from the ChaCha20 keystream.
-    fn fill(&mut self, buf: &mut [u8]) {
-        let mut pos = 0;
-        while pos < buf.len() {
-            if self.buffer_pos >= CHACHA20_BLOCK_SIZE {
-                self.refill_buffer();
+    fn give(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            if self.left == 0 {
+                self.run();
             }
-            let remaining = buf.len() - pos;
-            let available = CHACHA20_BLOCK_SIZE - self.buffer_pos;
-            let to_copy = remaining.min(available);
-            buf[pos..pos + to_copy]
-                .copy_from_slice(&self.buffer[self.buffer_pos..self.buffer_pos + to_copy]);
-            self.buffer_pos += to_copy;
-            pos += to_copy;
+            let size = out.len().min(self.left);
+            let given = &mut self.stock[STOCK - self.left..][..size];
+            let (now, later) = out.split_at_mut(size);
+            now.copy_from_slice(given);
+            erase(given);
+            self.left -= size;
+            out = later;
         }
     }
 
-    /// Returns the number of blocks generated since last reseed.
-    #[inline]
-    fn blocks_since_reseed(&self) -> u64 {
-        self.blocks_since_reseed
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// KernelRng — global singleton
-// ─────────────────────────────────────────────────────────────────────────────
-
-struct KernelRng {
-    prng: ChaCha20Csprng,
-    initialized: bool,
-    /// True if seed (initial or reseed) received HARDWARE entropy
-    /// (RDSEED/RDRAND). False = conditioned seed but degraded entropy.
-    hw_seeded: bool,
-    bytes_generated: u64,
-    reseed_count: u64,
-}
-
-impl KernelRng {
-    const fn new() -> Self {
-        Self {
-            prng: ChaCha20Csprng::new(),
-            initialized: false,
-            hw_seeded: false,
-            bytes_generated: 0,
-            reseed_count: 0,
+    fn ask_sources(&mut self) {
+        let hardware = [rdseed64 as fn() -> Option<u64>, rdrand64].map(from_hardware);
+        for values in hardware.iter().flatten() {
+            self.mix(values.map(u64::to_le_bytes).as_flattened());
+            self.has_hardware = true;
         }
-    }
-
-    fn init(&mut self) {
-        let mut seed = [0u8; 32];
-        // Seed = multi-source pool (RDSEED+RDRAND+TSC jitter+SP) Blake3 conditioned.
-        self.hw_seeded = gather_seed(&mut seed);
-        self.prng.seed(&seed);
-        // Zeroize seed on stack (write_volatile to prevent elision).
-        for b in seed.iter_mut() {
-            // SAFETY: bounded erasure of local buffer.
-            unsafe {
-                core::ptr::write_volatile(b, 0);
-            }
-        }
-        core::sync::atomic::fence(Ordering::SeqCst);
-        self.initialized = true;
-    }
-
-    fn fill(&mut self, buf: &mut [u8]) -> Result<(), RngError> {
-        if !self.initialized {
-            return Err(RngError::NotInitialized);
-        }
-
-        // Reseed every RESEED_INTERVAL_BLOCKS blocks — same multi-source pool
-        // Blake3 conditioned (never weak unwhitened fallback).
-        if self.prng.blocks_since_reseed() >= RESEED_INTERVAL_BLOCKS {
-            let mut extra = [0u8; 32];
-            let hw = gather_seed(&mut extra);
-            self.prng.reseed(&extra);
-            self.hw_seeded = self.hw_seeded || hw;
-            for b in extra.iter_mut() {
-                // SAFETY: bounded erasure of local buffer.
-                unsafe {
-                    core::ptr::write_volatile(b, 0);
+        let stack = crate::arch::x86_64::read_rsp();
+        self.mix([read_tsc(), stack].map(u64::to_le_bytes).as_flattened());
+        if !self.has_hardware && !self.is_started {
+            // An even clock gives little each time.
+            let mut uneven = 0;
+            for _ in 0..8 {
+                let (mut digest, more) = from_time(read_tsc);
+                self.mix(&digest);
+                erase(&mut digest);
+                uneven += more;
+                if uneven >= UNEVEN_ENOUGH {
+                    break;
                 }
             }
-            core::sync::atomic::fence(Ordering::SeqCst);
-            self.reseed_count += 1;
         }
+        self.runs = 0;
+        self.is_started = true;
+    }
 
-        self.prng.fill(buf);
-        self.bytes_generated += buf.len() as u64;
-        Ok(())
+    fn fill(&mut self, out: &mut [u8]) {
+        if !self.is_started || self.runs >= RUNS_BEFORE_SOURCES {
+            self.ask_sources();
+        }
+        self.give(out);
     }
 }
 
-static KERNEL_RNG: Mutex<KernelRng> = Mutex::new(KernelRng::new());
-static RNG_INIT: AtomicBool = AtomicBool::new(false);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Initializes the kernel random number generator.
-/// Must be called after CPU initialization (RDRAND available).
-pub fn rng_init() {
-    if RNG_INIT.swap(true, Ordering::SeqCst) {
-        return; // Already initialized
+/// Four numbers of the processor. `None` if it has no such generator, or a broken one: some always answer the same after
+/// they have slept.
+fn from_hardware(read: impl Fn() -> Option<u64>) -> Option<[u64; 4]> {
+    let mut values = [0; 4];
+    for value in &mut values {
+        // Too many programs may ask it at the same time.
+        *value = (0..64).find_map(|_| read().or_else(|| { crate::arch::x86_64::cpu_pause(); None }))?;
     }
-    KERNEL_RNG.lock().init();
+    values.windows(2).all(|pair| pair[0] != pair[1]).then_some(values)
 }
 
-/// Fills a buffer with cryptographically random bytes.
-pub fn rng_fill(buf: &mut [u8]) -> Result<(), RngError> {
-    KERNEL_RNG.lock().fill(buf)
+/// Times small pieces of work, whose size depends on those before. Returns what comes out of all of them, and how many
+/// took a time that the last ones did not tell.
+fn from_time(clock: impl Fn() -> u64) -> ([u8; KEY], u32) {
+    let mut digest = [0u8; KEY];
+    let (mut before, mut steps, mut uneven) = (clock(), [0u64; 2], 0);
+    for _ in 0..TIMED {
+        let mut hasher = Blake3Hasher::new_keyed(&digest);
+        for _ in 0..1 + digest[0] % 8 {
+            hasher.update(&digest);
+        }
+        let now = clock();
+        hasher.update(&now.to_le_bytes());
+        hasher.finalize(&mut digest);
+        let step = now.wrapping_sub(before);
+        let change = step.wrapping_sub(steps[0]);
+        uneven += u32::from(step != 0 && change != 0 && change != steps[1]);
+        steps = [step, change];
+        before = now;
+    }
+    (digest, uneven)
 }
 
-/// Generates a random u64.
-pub fn rng_u64() -> Result<u64, RngError> {
-    let mut buf = [0u8; 8];
-    rng_fill(&mut buf)?;
-    Ok(u64::from_le_bytes(buf))
+fn rdrand64() -> Option<u64> {
+    if !cpu_features_or_none().is_some_and(|features| features.has_rdrand()) {
+        return None;
+    }
+    // SAFETY: the processor has the instruction.
+    unsafe { crate::arch::x86_64::rdrand64_once() }
 }
 
-/// Generates a random u32.
-pub fn rng_u32() -> Result<u32, RngError> {
-    let mut buf = [0u8; 4];
-    rng_fill(&mut buf)?;
-    Ok(u32::from_le_bytes(buf))
+fn rdseed64() -> Option<u64> {
+    if !cpu_features_or_none().is_some_and(|features| features.has_rdseed()) {
+        return None;
+    }
+    // SAFETY: the processor has the instruction.
+    unsafe { crate::arch::x86_64::rdseed64_once() }
 }
 
-/// Generates an array of 32 random bytes (cryptographic key).
-pub fn rng_key32() -> Result<[u8; 32], RngError> {
-    let mut key = [0u8; 32];
-    rng_fill(&mut key)?;
-    Ok(key)
+fn read_tsc() -> u64 {
+    crate::arch::x86_64::cpu::tsc::read_tsc()
 }
 
-/// Generates a 24-byte nonce (XChaCha20).
-pub fn rng_nonce24() -> Result<[u8; 24], RngError> {
-    let mut nonce = [0u8; 24];
-    rng_fill(&mut nonce)?;
-    Ok(nonce)
+static GENERATOR: Mutex<Generator> = Mutex::new(Generator::new());
+
+/// Fills `out` with numbers that nobody can guess. Never fails: the first call starts the generator.
+pub fn rng_fill(out: &mut [u8]) {
+    GENERATOR.lock().fill(out);
 }
 
-/// Returns true if RNG is initialized and operational.
-#[inline(always)]
-pub fn rng_is_ready() -> bool {
-    RNG_INIT.load(Ordering::Acquire) && KERNEL_RNG.lock().initialized
+pub fn rng_u64() -> u64 {
+    let mut bytes = [0; 8];
+    rng_fill(&mut bytes);
+    u64::from_le_bytes(bytes)
 }
 
-/// Returns true if RNG was seeded with HARDWARE entropy
-/// (RDSEED/RDRAND). False = Blake3 conditioned seed but without hardware source
-/// (degraded entropy — a caller generating a critical long-term key may
-/// choose to defer/alert on this basis).
-#[inline(always)]
+/// Mixes in what someone else has collected. It never makes the numbers easier to guess, whoever has chosen it.
+pub fn rng_mix(input: &[u8]) {
+    GENERATOR.lock().mix(input);
+}
+
+/// Whether the processor has a random generator that works. Without one, a key that lasts is not made.
 pub fn rng_hw_seeded() -> bool {
-    KERNEL_RNG.lock().hw_seeded
-}
-
-/// RNG statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct RngStats {
-    pub bytes_generated: u64,
-    pub reseed_count: u64,
-    /// Hardware entropy obtained at seeding (RDSEED/RDRAND).
-    pub hw_seeded: bool,
-}
-
-pub fn rng_stats() -> RngStats {
-    let rng = KERNEL_RNG.lock();
-    RngStats {
-        bytes_generated: rng.bytes_generated,
-        reseed_count: rng.reseed_count,
-        hw_seeded: rng.hw_seeded,
+    let mut generator = GENERATOR.lock();
+    if !generator.is_started {
+        generator.ask_sources();
     }
+    generator.has_hardware
+}
+
+/// For whoever may not wait for the lock. `false` if someone else has it: `out` is left as it is.
+pub fn rng_try_fill(out: &mut [u8]) -> bool {
+    let generator = GENERATOR.try_lock();
+    generator.map(|mut generator| generator.fill(out)).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
 
-    /// Seed is Blake3 conditioned (never all-zero) and varies between two
-    /// calls (TSC jitter + hardware sources) — no constant weak seed.
-    #[test]
-    fn gather_seed_is_conditioned_and_varies() {
-        let mut a = [0u8; 32];
-        let mut b = [0u8; 32];
-        let _ = gather_seed(&mut a);
-        let _ = gather_seed(&mut b);
-        assert_ne!(a, [0u8; 32], "seed conditionné ne doit pas être tout-zéro");
-        assert_ne!(a, b, "deux seeds successifs doivent différer (TSC/HW)");
+    fn started(key: u8) -> Generator {
+        Generator { key: [key; KEY], is_started: true, ..Generator::new() }
     }
 
-    /// After init, CSPRNG produces a non-zero stream that varies from one draw to another.
+    fn numbers(generator: &mut Generator, size: usize) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec![0; size];
+        generator.fill(&mut out);
+        out
+    }
+
+    fn holds(memory: &[u8], number: &[u8]) -> bool {
+        memory.windows(number.len()).any(|part| part == number)
+    }
+
     #[test]
-    fn rng_fill_is_nonzero_and_varies() {
-        rng_init();
-        let mut x = [0u8; 32];
-        let mut y = [0u8; 32];
-        rng_fill(&mut x).expect("rng ready");
-        rng_fill(&mut y).expect("rng ready");
-        assert_ne!(x, [0u8; 32]);
-        assert_ne!(x, y);
+    fn numbers_do_not_come_twice() {
+        let mut all = [[0u8; 32]; 64];
+        all.iter_mut().for_each(|out| rng_fill(out));
+        for (i, one) in all.iter().enumerate() {
+            assert!(!all[..i].contains(one) && *one != [0; 32]);
+        }
+    }
+
+    /// An attacker who reads the whole state after a key was drawn does not find it again.
+    #[test]
+    fn the_state_does_not_tell_what_was_given() {
+        for before in [0, 5, STOCK - 20, STOCK, 3 * STOCK + 7] {
+            let mut generator = started(7);
+            numbers(&mut generator, before);
+            let secret = numbers(&mut generator, 32);
+            // Those of the next run cannot come from its key either.
+            let Generator { key, stock, .. } = &generator;
+            assert!(!holds(stock, &secret[..8]) && !holds(stock, &secret[24..]) && !holds(key, &secret[..8]));
+            let mut later = Generator { key: *key, ..started(0) };
+            assert!(!holds(&numbers(&mut later, 64 * STOCK), &secret[..8]));
+        }
+    }
+
+    #[test]
+    fn what_is_mixed_in_changes_all_that_follows() {
+        let [mut same, mut other, mut third] = [1, 1, 1].map(started);
+        [&mut same, &mut other, &mut third].into_iter().for_each(|generator| assert_eq!(numbers(generator, 100), numbers(&mut started(1), 100)));
+        other.mix(b"a");
+        third.mix(b"b");
+        let [same, other, third] = [&mut same, &mut other, &mut third].map(|generator| numbers(generator, 64));
+        assert!(same != other && other != third && same != third);
+    }
+
+    /// What someone chooses does not let him choose the numbers: the key still counts.
+    #[test]
+    fn what_an_attacker_mixes_in_does_not_tell_the_numbers() {
+        let [mut one, mut other] = [1, 2].map(started);
+        [&mut one, &mut other].into_iter().for_each(|generator| generator.mix(&[0; 64]));
+        assert_ne!(numbers(&mut one, 32), numbers(&mut other, 32));
+    }
+
+    #[test]
+    fn a_broken_processor_is_not_believed() {
+        assert_eq!(from_hardware(|| None), None);
+        assert_eq!(from_hardware(|| Some(u64::MAX)), None);
+        assert_eq!(from_hardware(|| Some(0)), None);
+        let next = Cell::new(0);
+        // Busy half of the time.
+        let read = || { next.set(next.get() + 1); (next.get() % 2 == 0).then_some(next.get()) };
+        assert_eq!(from_hardware(read), Some([2, 4, 6, 8]));
+    }
+
+    #[test]
+    fn an_even_clock_counts_for_nothing() {
+        for step in [0, 1, 1000] {
+            let now = Cell::new(0);
+            let (_, uneven) = from_time(|| { now.set(now.get() + step); now.get() });
+            assert!(uneven <= 2, "{step}: {uneven}");
+        }
+        assert!(from_time(read_tsc).1 > 0);
+    }
+
+    #[test]
+    fn the_sources_are_asked_again() {
+        let mut generator = started(3);
+        let expected = numbers(&mut started(3), STOCK * 4);
+        numbers(&mut generator, STOCK * RUNS_BEFORE_SOURCES as usize);
+        assert_eq!(generator.runs, RUNS_BEFORE_SOURCES);
+        let key = generator.key;
+        numbers(&mut generator, 1);
+        assert_eq!(generator.runs, 1);
+        assert_ne!(numbers(&mut generator, 64), numbers(&mut Generator { key, ..started(0) }, 64));
+        assert_eq!(numbers(&mut started(3), STOCK * 4), expected);
     }
 }

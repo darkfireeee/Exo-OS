@@ -310,7 +310,7 @@ pub(super) fn enforce_direct_ipc_policy(endpoint: u64) -> Result<(), i64> {
                     dst_pid,
                 },
             );
-            // TIER 3.1 : forwarder au feed NGAV exo_shield (Ipc, High).
+            // Tells `exo_shield`.
             crate::security::shield_feed::push_event(
                 caller_pid,
                 crate::security::shield_feed::event_type::IPC,
@@ -762,9 +762,11 @@ pub fn sys_exo_ipc_call(
 
 #[cfg(test)]
 mod p0_security_tests {
+    #[cfg(test)]
+    use crate::security::ipc_policy::register_service_class;
     use super::*;
     use crate::process::core::pid::Pid;
-    use crate::security::{register_service_class, unregister_service, ServiceClass};
+    use crate::security::{unregister_service, ServiceClass};
 
     #[test]
     fn fix02_reserved_phoenix_wake_blocked_on_pid_encoded_crypto_endpoint() {

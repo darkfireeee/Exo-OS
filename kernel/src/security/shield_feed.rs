@@ -1,27 +1,8 @@
-// kernel/src/security/shield_feed.rs
-//
-// ═══════════════════════════════════════════════════════════════════════════════
-// ShieldFeed — security event ring kernel → exo_shield (TIER 3.1)
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// The NGAV server `exo_shield` (Ring 1) is reactive: it processes EVENT_REPORT
-// and PMC_ANOMALY events sent to it. Without a feed, it is BLIND.
-//
-// This module provides the FEED: the kernel PUSHES (non-blocking, best-effort)
-// security events into a bounded ring; the server DRAINS them via the
-// `SYS_EXO_SHIELD_DRAIN` syscall and feeds them into its engine.
-//
-// DESIGN: ASYNCHRONOUS feed (ring + drain) rather than synchronous IPC per event —
-//   • push cost ≈ short lock + 40-byte copy (never IPC in hot-path);
-//   • no kernel→userspace deadlock (kernel never waits for the server);
-//   • best-effort: if ring is full (server lagging), we DROP and count
-//     (`DROPPED`) — kernel security (capability/zero_trust/exoledger) remains
-//     the authority; the shield is a complementary detection layer.
-//
-// RULE SHIELDFEED-01: `push` NEVER blocks and NEVER panics.
-// RULE SHIELDFEED-02: push sites are REAL security events (capability/IPC/syscall
-//   denials, exec) — already logged elsewhere (exoledger).
-// ═══════════════════════════════════════════════════════════════════════════════
+//! What the kernel tells `exo_shield` (`servers/exo_shield`): who was refused something, who has crashed, who has ended.
+//!
+//! The kernel does not wait for the server, and does not need it: it has refused already. An event is put in a list of 256,
+//! that the server empties by itself (`SYS_EXO_SHIELD_DRAIN`). When the list is full, the new event is lost, and counted.
+//! `push` never blocks and never panics.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
@@ -31,8 +12,7 @@ use crate::process::core::pid::PID_BITMAP_WORDS;
 /// Ring capacity (power of 2). 256 events awaiting drain.
 const RING_SIZE: usize = 256;
 
-/// Event category — mirrors `engine::EventType` on exo_shield side.
-/// Stable values (feed ABI).
+/// Event category: `judge::kind` in `exo_shield`.
 pub mod event_type {
     pub const PROCESS: u8 = 0;
     pub const SYSCALL: u8 = 1;
@@ -56,7 +36,7 @@ pub mod file_refusal {
     pub const NOT_SIGNED: u32 = 3;
 }
 
-/// Threat level — mirrors `engine::ThreatLevel` on exo_shield side.
+/// `judge.rs` in `exo_shield` says how many points each one is worth.
 pub mod severity {
     pub const LOW: u8 = 0;
     pub const MEDIUM: u8 = 1;
@@ -167,7 +147,7 @@ fn share_of_one(severity: u8) -> usize {
 
 /// Pushes a security event to the shield. **Non-blocking, best-effort**:
 /// if ring is full, the newest event is DROPPED (counted), and the answer is false. Never panics
-/// (RULE SHIELDFEED-01). Safe from any non-NMI context.
+/// Safe from any non-NMI context.
 pub fn push(mut ev: ShieldEvent) -> bool {
     let mut ring = RING.lock();
     let head = HEAD.load(Ordering::Relaxed);
@@ -194,6 +174,14 @@ pub fn push_event(pid: u32, event_type: u8, severity: u8, opcode: u32, arg0: u64
     }
 }
 
+/// Who has started this process, if it can be judged for it: a program may have its children do what it does not want to be
+/// seen doing. 0 for `init`, and for the tests of conformity, whose children do everything that is wrong.
+pub fn parent_of(pid: u32) -> u64 {
+    use crate::process::core::{pid::Pid, registry::PROCESS_REGISTRY};
+    let parent = PROCESS_REGISTRY.find_by_pid(Pid(pid)).map(|pcb| pcb.shown_ppid());
+    parent.and_then(|parent| PROCESS_REGISTRY.find_by_pid(parent)).filter(|pcb| !pcb.is_root()).map_or(0, |pcb| pcb.pid.0.into())
+}
+
 /// Tells that `pid` was refused a file.
 pub fn file_refused(pid: u32, why: u32, severity: u8) {
     if pid > 1 {
@@ -203,6 +191,7 @@ pub fn file_refused(pid: u32, why: u32, severity: u8) {
 
 /// Drains up to `out.len()` events into `out`. Returns the number of copied items.
 /// Called by drain syscall (exo_shield server).
+#[cfg(test)]
 pub fn drain(out: &mut [ShieldEvent]) -> usize {
     let n = peek(out);
     advance(n);

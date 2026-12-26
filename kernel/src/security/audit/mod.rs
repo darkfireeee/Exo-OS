@@ -11,18 +11,10 @@ pub mod logger;
 pub mod rules;
 pub mod syscall_audit;
 
-pub use logger::{
-    audit_logger_stats, flush_to_userspace, log_event, log_security_violation, pending_events,
-    set_filter, AuditCategory, AuditOutcome, AuditRecord,
-};
+pub use logger::log_security_violation;
 
 pub use rules::{
-    add_global_rule, evaluate_global, remove_global_rule, rule_stats, AuditRule, RuleAction,
-};
-
-pub use syscall_audit::{
-    audit_capability_deny, audit_file_deny, audit_syscall_entry, audit_syscall_exit,
-    syscall_audit_stats, AuditVerdict, AuditedCall,
+    add_global_rule, AuditRule,
 };
 
 /// Initializes the audit subsystem.

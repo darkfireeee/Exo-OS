@@ -153,6 +153,7 @@ impl AuditRing {
     }
 
     /// Reads up to `max` entries from tail, returns number read.
+    #[cfg(test)]
     fn drain(&mut self, out: &mut [AuditRecord]) -> usize {
         let mut count = 0usize;
         while count < out.len() {
@@ -168,12 +169,6 @@ impl AuditRing {
             count += 1;
         }
         count
-    }
-
-    fn pending(&self) -> usize {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Relaxed);
-        head.wrapping_sub(tail).min(RING_SIZE)
     }
 }
 
@@ -266,50 +261,8 @@ pub fn log_security_violation(pid: u32, tid: u32, uid: u16, syscall_nr: u32, dat
 /// Flushes pending events into `out`.
 ///
 /// Returns number of copied events.
+#[cfg(test)]
 pub fn flush_to_userspace(out: &mut [AuditRecord]) -> usize {
     let _irq = crate::scheduler::IrqGuard::new();
     AUDIT_RING.lock().drain(out)
-}
-
-/// Number of events pending read.
-pub fn pending_events() -> usize {
-    let _irq = crate::scheduler::IrqGuard::new();
-    AUDIT_RING.lock().pending()
-}
-
-/// Enables/disables an audit category (except SecurityViolation, always enabled).
-pub fn set_filter(category: AuditCategory, enabled: bool) {
-    if category == AuditCategory::SecurityViolation {
-        return;
-    } // RULE AUDIT-02
-    let bit = 1u64 << (category as u8);
-    if enabled {
-        FILTER_MASK.fetch_or(bit, Ordering::Relaxed);
-    } else {
-        FILTER_MASK.fetch_and(!bit, Ordering::Relaxed);
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AuditLoggerStats {
-    pub events_logged: u64,
-    pub events_dropped: u64,
-    pub events_critical: u64,
-    pub overflow_count: u64,
-    pub pending: usize,
-}
-
-pub fn audit_logger_stats() -> AuditLoggerStats {
-    let _irq = crate::scheduler::IrqGuard::new();
-    let ring = AUDIT_RING.lock();
-    let overflow_count = ring.overflow.load(Ordering::Relaxed);
-    let pending = ring.pending();
-    drop(ring);
-    AuditLoggerStats {
-        events_logged: EVENTS_LOGGED.load(Ordering::Relaxed),
-        events_dropped: EVENTS_DROPPED.load(Ordering::Relaxed),
-        events_critical: EVENTS_CRITICAL.load(Ordering::Relaxed),
-        overflow_count,
-        pending,
-    }
 }

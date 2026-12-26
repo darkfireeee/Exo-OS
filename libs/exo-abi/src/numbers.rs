@@ -294,7 +294,6 @@ pub const SYS_EXO_IPC_CREATE: u64 = 304;
 pub const SYS_EXO_IPC_DESTROY: u64 = 305;
 pub const SYS_EXO_IPC_LOOKUP: u64 = 306;
 pub const SYS_EXO_MEM_COPY_FROM_PID: u64 = 307;
-pub const SYS_EXO_MEM_COPY_TO_PID: u64 = 308;
 pub const SYS_EXO_MEM_SHARE: u64 = 310;
 pub const SYS_EXO_MEM_REVOKE: u64 = 311;
 pub const SYS_EXO_MEM_MAP_PID: u64 = 312;
@@ -315,6 +314,11 @@ pub const SYS_EXO_LOG: u64 = 350;
 pub const SYS_EXO_PROCESS_LIST: u64 = 351;
 pub const SYS_EXO_PHOENIX_STATE_SET: u64 = 352;
 pub const SYS_EXO_PHOENIX_STATE_GET: u64 = 353;
+/// `exo_service_begin(class, uid, gid)` — the child of `init`, before it starts its program.
+pub const SYS_EXO_SERVICE_BEGIN: u64 = 354;
+/// `(place, seconds)`: a token to change one part of the system. As the call before, only for a child of `init` that has not
+/// started its program yet.
+pub const SYS_EXO_PLACE_GRANT: u64 = 355;
 pub const SYS_EXO_BPF: u64 = 360;
 
 // Telemetry counter IDs (`SYS_EXO_PERF_READ`)

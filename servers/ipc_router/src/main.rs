@@ -78,19 +78,9 @@ fn read_u64_le(payload: &[u8], offset: usize) -> Option<u64> {
     ]))
 }
 
-/// Validates that `requested` belongs to `sender_pid` (either `sender_pid` directly
-/// or an ephemeral channel `(sender_pid << 32) | tag`), blocking reflector attacks.
-#[inline]
+/// Where to answer, if the client may be answered there.
 fn validated_reply_endpoint(sender_pid: u32, requested: u64) -> Option<u64> {
-    if sender_pid == 0 || requested == 0 {
-        return None;
-    }
-    let packed_pid = (requested >> 32) as u32;
-    if requested == sender_pid as u64 || packed_pid == sender_pid {
-        Some(requested)
-    } else {
-        None
-    }
+    (requested != 0 && syscall::validate_reply_endpoint(sender_pid, requested)).then_some(requested)
 }
 
 /// Sends a reply using `ipc_send_timeout_flags` so bit 1 (`IPC_FLAG_INJECT_SRC_PID`)

@@ -45,7 +45,7 @@ pub fn handle_sigreturn_inplace(frame: &mut SyscallFrame) {
 
     // Handler's `ret` popped `pretcode` → userspace RSP = sig_rsp + 8.
     let sig_rsp = frame.rsp.wrapping_sub(8);
-    let uc_ptr = sig_rsp + SIGNAL_FRAME_UC_OFFSET;
+    let uc_ptr = sig_rsp.wrapping_add(SIGNAL_FRAME_UC_OFFSET);
 
     let (regs, fpregs) = match extract_and_sanitize_sigframe(uc_ptr) {
         Some(v) => v,

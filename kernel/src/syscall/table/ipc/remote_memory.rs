@@ -4,85 +4,23 @@ use crate::syscall::table::common::*;
 use crate::memory::core::{phys_to_virt, PhysAddr, VirtAddr};
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
+use crate::security::ServiceClass;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_from_user, copy_to_user};
+use crate::syscall::validation::copy_to_user;
 
-#[allow(dead_code)]
-pub(super) fn process_name_eq(name: &[u8; 16], expected: &[u8]) -> bool {
-    let mut len = 0usize;
-    while len < name.len() && name[len] != 0 {
-        len += 1;
-    }
-    if len != expected.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < len {
-        if name[i] != expected[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+/// The servers that work on the memory of the others, as `init` has announced them. `init` may do everything.
+fn caller_is_one_of(caller_pid: u32, classes: &[ServiceClass]) -> bool {
+    caller_pid == 1 || classes.contains(&crate::security::service_class_of(Pid(caller_pid)))
 }
 
 fn caller_can_manage_target_memory(caller_pid: u32) -> bool {
-    if caller_pid == 1 {
-        return true;
-    }
-    match PROCESS_REGISTRY.find_by_pid(Pid(caller_pid)) {
-        Some(pcb) => {
-            // T9-003 FIX: Strict authentication — must be a direct child of init (PID 1),
-            // root (euid 0) AND have the reserved service class verified.
-            if pcb.ppid().0 != 1 || pcb.creds.lock().euid != 0 {
-                return false;
-            }
-            let class = crate::security::service_class_of(Pid(caller_pid));
-            class == crate::security::ServiceClass::MemoryServer
-                || class == crate::security::ServiceClass::FbServer
-        }
-        None => false,
-    }
+    caller_is_one_of(caller_pid, &[ServiceClass::MemoryServer, ServiceClass::FbServer])
 }
 
+/// `FbServer` copies the images of the windows, and `ExoShield` looks at what it suspects. Nobody writes in the memory of
+/// another program.
 fn caller_can_read_target_memory(caller_pid: u32) -> bool {
-    if caller_pid == 1 {
-        return true;
-    }
-    match PROCESS_REGISTRY.find_by_pid(Pid(caller_pid)) {
-        Some(pcb) => {
-            // T9-003 + FIX-23: Must be direct child of init (PID 1), root (euid 0),
-            // and an authorized Ring 1 service (`ExoShield` gets READ-ONLY inspection).
-            if pcb.ppid().0 != 1 || pcb.creds.lock().euid != 0 {
-                return false;
-            }
-            let class = crate::security::service_class_of(Pid(caller_pid));
-            class == crate::security::ServiceClass::MemoryServer
-                || class == crate::security::ServiceClass::VfsServer
-                || class == crate::security::ServiceClass::FbServer
-                || class == crate::security::ServiceClass::ExoShield
-        }
-        None => false,
-    }
-}
-
-fn caller_can_copy_target_memory(caller_pid: u32) -> bool {
-    if caller_pid == 1 {
-        return true;
-    }
-    match PROCESS_REGISTRY.find_by_pid(Pid(caller_pid)) {
-        Some(pcb) => {
-            // T9-003 FIX: Write-capable remote memory copy NEVER includes ExoShield.
-            if pcb.ppid().0 != 1 || pcb.creds.lock().euid != 0 {
-                return false;
-            }
-            let class = crate::security::service_class_of(Pid(caller_pid));
-            class == crate::security::ServiceClass::MemoryServer
-                || class == crate::security::ServiceClass::VfsServer
-                || class == crate::security::ServiceClass::FbServer
-        }
-        None => false,
-    }
+    caller_is_one_of(caller_pid, &[ServiceClass::FbServer, ServiceClass::ExoShield])
 }
 
 struct PinnedUserAddressSpace {
@@ -144,7 +82,6 @@ fn validate_remote_user_range(addr: u64, len: usize) -> Result<(), i64> {
 fn remote_user_phys(
     user_as: &crate::memory::virt::UserAddressSpace,
     addr: u64,
-    write: bool,
 ) -> Result<(u64, usize), i64> {
     use crate::memory::virt::page_table::{PageTableWalker, WalkResult};
 
@@ -154,7 +91,7 @@ fn remote_user_phys(
         WalkResult::Leaf { entry, level } | WalkResult::HugePage { entry, level } => (entry, level),
         _ => return Err(EFAULT),
     };
-    if !entry.is_user() || (write && (!entry.is_writable() || entry.is_cow())) {
+    if !entry.is_user() {
         return Err(EFAULT);
     }
     let page_size = level.page_size();
@@ -228,7 +165,7 @@ pub fn sys_exo_mem_copy_from_pid(
         let src = remote_src + copied as u64;
         let n = {
             let _pt_guard = user_as.lock_pt();
-            let (phys, page_avail) = match remote_user_phys(&user_as, src, false) {
+            let (phys, page_avail) = match remote_user_phys(&user_as, src) {
                 Ok(v) => v,
                 Err(e) => return if copied == 0 { e } else { copied as i64 },
             };
@@ -244,81 +181,6 @@ pub fn sys_exo_mem_copy_from_pid(
         if copy_to_user((local_dst + copied as u64) as *mut u8, scratch.as_ptr(), n).is_err() {
             return if copied == 0 { EFAULT } else { copied as i64 };
         }
-        copied += n;
-    }
-    copied as i64
-}
-
-/// `exo_mem_copy_to_pid(target_pid, remote_dst, local_src, len, flags)`.
-pub fn sys_exo_mem_copy_to_pid(
-    target_pid: u64,
-    remote_dst: u64,
-    local_src: u64,
-    len: u64,
-    flags: u64,
-    _a6: u64,
-) -> i64 {
-    stat_inc(SYS_EXO_MEM_COPY_TO_PID);
-    if flags != 0 {
-        return EINVAL;
-    }
-    let caller_pid = current_pid_u32();
-    // FIX-23: Write access NEVER includes ExoShield (strictly read-only inspection).
-    if !caller_can_copy_target_memory(caller_pid) {
-        return EPERM;
-    }
-    let target_pid = match checked_u32_sysarg(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let len = match checked_usize_sysarg(len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if let Err(e) = validate_remote_user_range(remote_dst, len) {
-        return e;
-    }
-    if let Err(e) = validate_remote_user_range(local_src, len) {
-        return e;
-    }
-    let user_as = match user_as_for_pid(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-
-    let mut copied = 0usize;
-    let mut scratch = [0u8; 2048];
-    while copied < len {
-        let dst = remote_dst + copied as u64;
-        let max_chunk = (len - copied).min(scratch.len()).min(
-            crate::memory::core::PAGE_SIZE
-                - ((dst as usize) & (crate::memory::core::PAGE_SIZE - 1)),
-        );
-        if copy_from_user(
-            scratch.as_mut_ptr(),
-            (local_src + copied as u64) as *const u8,
-            max_chunk,
-        )
-        .is_err()
-        {
-            return if copied == 0 { EFAULT } else { copied as i64 };
-        }
-        let n = {
-            let _pt_guard = user_as.lock_pt();
-            let (phys, page_avail) = match remote_user_phys(&user_as, dst, true) {
-                Ok(v) => v,
-                Err(e) => return if copied == 0 { e } else { copied as i64 },
-            };
-            let n = max_chunk.min(page_avail);
-            let dst_ptr = phys_to_virt(PhysAddr::new(phys)).as_u64() as *mut u8;
-            // SAFETY: `remote_user_phys(..., write=true)` under `user_as.lock_pt()`
-            // guarantees a present writable user page that cannot be unmapped/protected
-            // while copying from `scratch`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(scratch.as_ptr(), dst_ptr, n);
-            }
-            n
-        };
         copied += n;
     }
     copied as i64
@@ -358,7 +220,7 @@ pub fn sys_exo_mem_map_pid(
         Ok(v) => v,
         Err(e) => return e,
     };
-    match crate::memory::virt::mmap::do_mmap_in_as(&user_as, hint, len, prot, flags) {
+    match crate::memory::virt::mmap::do_mmap_for_server(&user_as, hint, len, prot, flags) {
         Ok(addr) => addr as i64,
         Err(e) => e.to_kernel_errno() as i64,
     }

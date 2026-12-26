@@ -47,9 +47,6 @@ pub const STRING_MAX: usize = 65536;
 /// Maximum size of an I/O buffer in a single syscall (256 MiB)
 pub const IO_BUF_MAX: usize = 256 * 1024 * 1024;
 
-/// Maximum number of argv/envp parameters in execve
-pub const ARGV_MAX: usize = 1024;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Instrumentation counters
 // ─────────────────────────────────────────────────────────────────────────────
@@ -58,27 +55,6 @@ static VALIDATION_COUNT: AtomicU64 = AtomicU64::new(0);
 static VALIDATION_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 static COPY_FROM_USER_BYTES: AtomicU64 = AtomicU64::new(0);
 static COPY_TO_USER_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// Returns total number of validations performed
-#[inline]
-pub fn validation_count() -> u64 {
-    VALIDATION_COUNT.load(Ordering::Relaxed)
-}
-/// Returns number of validation faults (EFAULT raised)
-#[inline]
-pub fn validation_fault_count() -> u64 {
-    VALIDATION_FAULT_COUNT.load(Ordering::Relaxed)
-}
-/// Returns total bytes copied from userspace
-#[inline]
-pub fn copy_from_user_bytes_total() -> u64 {
-    COPY_FROM_USER_BYTES.load(Ordering::Relaxed)
-}
-/// Returns total bytes copied to userspace
-#[inline]
-pub fn copy_to_user_bytes_total() -> u64 {
-    COPY_TO_USER_BYTES.load(Ordering::Relaxed)
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // UserPtr<T> — typed pointer from user space
@@ -111,13 +87,8 @@ impl<T> UserPtr<T> {
         }
     }
 
-    /// Returns the raw address without validation.
-    #[inline]
-    pub fn as_raw(&self) -> u64 {
-        self.addr
-    }
-
     /// Returns `true` if the pointer is null.
+    #[cfg(test)]
     #[inline]
     pub fn is_null(&self) -> bool {
         self.addr == 0
@@ -137,14 +108,6 @@ impl<T> UserPtr<T> {
             addr: self.addr,
             _phantom: core::marker::PhantomData,
         })
-    }
-
-    /// Validates a nullable pointer (`NULL` is accepted → returns `None`).
-    pub fn validate_nullable(&self) -> Result<Option<ValidatedUserPtr<T>>, SyscallError> {
-        if self.addr == 0 {
-            return Ok(None);
-        }
-        self.validate().map(Some)
     }
 }
 
@@ -193,14 +156,6 @@ impl<T: Copy> ValidatedUserPtr<T> {
     }
 }
 
-impl<T> ValidatedUserPtr<T> {
-    /// Returns the validated address.
-    #[inline]
-    pub fn as_raw(&self) -> u64 {
-        self.addr
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // UserBuf — validated userspace byte slice
 // ─────────────────────────────────────────────────────────────────────────────
@@ -227,35 +182,8 @@ impl UserBuf {
         Ok(Self { addr: ptr, len })
     }
 
-    /// Copies the user buffer content into `dst`.
-    ///
-    /// `dst` must have length exactly equal to `self.len`.
-    pub fn read_into(&self, dst: &mut [u8]) -> Result<(), SyscallError> {
-        if dst.len() != self.len {
-            return Err(SyscallError::Invalid);
-        }
-        copy_from_user(dst.as_mut_ptr(), self.addr as *const u8, self.len)
-    }
-
-    /// Copies `src` into the user buffer.
-    pub fn write_from(&self, src: &[u8]) -> Result<(), SyscallError> {
-        if src.len() > self.len {
-            return Err(SyscallError::TooBig);
-        }
-        copy_to_user(self.addr as *mut u8, src.as_ptr(), src.len())
-    }
-
-    /// Returns the validated length.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    /// Returns true if the buffer is empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
     /// Returns the validated address.
+    #[cfg(test)]
     #[inline]
     pub fn addr(&self) -> u64 {
         self.addr
@@ -799,23 +727,6 @@ pub fn user_piece(address: u64, len: usize, write: bool) -> Result<(*mut u8, usi
     }
 }
 
-/// Validates a buffer `(ptr, len)` and copies data into a kernel `Vec`.
-///
-/// `max` is the allowed size limit (e.g. `IO_BUF_MAX` for `read()`).
-pub fn read_user_buf_to_vec(
-    ptr: u64,
-    len: usize,
-    max: usize,
-) -> Result<alloc::vec::Vec<u8>, SyscallError> {
-    let buf = UserBuf::validate(ptr, len, max)?;
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(len)
-        .map_err(|_| SyscallError::NoMemory)?;
-    vec.resize(len, 0);
-    buf.read_into(&mut vec)?;
-    Ok(vec)
-}
-
 /// Validates a null-terminated C file path from userspace.
 ///
 /// Maximum length: [`PATH_MAX`] (4096 bytes).
@@ -842,6 +753,7 @@ pub fn validate_flags(raw: u64, allowed_mask: u64) -> Result<u64, SyscallError> 
 }
 
 /// Validates a PID (must be > 0 and < 4194304).
+#[cfg(test)]
 #[inline]
 pub fn validate_pid(raw: u64) -> Result<u32, SyscallError> {
     if raw == 0 || raw >= 4194304 {

@@ -3,6 +3,7 @@
 use core::sync::atomic::Ordering;
 
 use crate::syscall::table::common::*;
+use crate::process::core::pcb::ProcessControlBlock;
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::syscall::numbers::*;
@@ -23,10 +24,7 @@ pub fn sys_exo_log(buf_ptr: u64, len: u64, level: u64, _a4: u64, _a5: u64, _a6: 
         let is_service = class != crate::security::ServiceClass::Unknown;
         let is_root = PROCESS_REGISTRY
             .find_by_pid(Pid(caller_pid))
-            .map(|pcb| {
-                let creds = pcb.get_creds();
-                creds.is_root() || creds.euid == 0
-            })
+            .map(|pcb| pcb.is_root())
             .unwrap_or(false);
         if !is_service && !is_root {
             return EPERM;
@@ -87,6 +85,12 @@ fn ensure_not_full_sandbox() -> Result<(), i64> {
     Ok(())
 }
 
+/// Whom a program sees: those of its own user. When a server works, and for how long, tells what others do with it. The
+/// services of the system see everybody: among them the shell of the console and the desktop, that show the list to people.
+fn sees_everybody(caller: Pid) -> bool {
+    caller.0 == 1 || crate::security::service_class_of(caller) != crate::security::ServiceClass::Unknown
+}
+
 /// `exo_process_list(buf, capacity, entry_size)` — snapshot of the PCB registry.
 pub fn sys_exo_process_list(
     buf_ptr: u64,
@@ -104,8 +108,15 @@ pub fn sys_exo_process_list(
     if entry_size != expected as u64 {
         return EINVAL;
     }
+    let caller = Pid(crate::syscall::fast_path::syscall_current_pid());
+    let user_of = |pcb: &ProcessControlBlock| pcb.creds.lock().uid;
+    let own = PROCESS_REGISTRY.find_by_pid(caller).map(|pcb| user_of(&pcb));
+    let everybody = sees_everybody(caller);
+    let is_shown = |pcb: &ProcessControlBlock| everybody || own == Some(user_of(pcb));
     if capacity == 0 {
-        return PROCESS_REGISTRY.count() as i64;
+        let mut count = 0;
+        PROCESS_REGISTRY.for_each(|pcb| count += i64::from(is_shown(pcb)));
+        return count;
     }
     if capacity > EXO_PROCESS_LIST_MAX as u64 {
         return E2BIG;
@@ -122,12 +133,12 @@ pub fn sys_exo_process_list(
     let mut written = 0usize;
     let mut fault = false;
     PROCESS_REGISTRY.for_each(|pcb| {
-        if written >= capacity || fault {
+        if written >= capacity || fault || !is_shown(pcb) {
             return;
         }
         let entry = ExoProcessInfo {
             pid: pcb.pid.0,
-            ppid: pcb.ppid.load(Ordering::Acquire),
+            ppid: pcb.shown_ppid().0,
             state: pcb.state.load(Ordering::Acquire),
             threads: pcb.thread_count.load(Ordering::Acquire),
             name: pcb.name_snapshot(),
@@ -190,16 +201,7 @@ pub fn sys_exo_perf_read(metric: u64, index: u64, _a3: u64, _a4: u64, _a5: u64, 
 
 fn caller_is_privileged_perf_controller() -> bool {
     let caller = current_pid_u32();
-    if caller <= 1 {
-        return true;
-    }
-    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(caller)) else {
-        return false;
-    };
-    if !pcb.is_root() || pcb.has_no_new_privs() {
-        return false;
-    }
-    crate::security::service_class_of(Pid(caller)) != crate::security::ServiceClass::Unknown
+    caller <= 1 || crate::security::can_inject_src_pid(Pid(caller))
 }
 
 pub fn sys_exo_perf_enable(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -236,17 +238,8 @@ pub fn sys_exo_phoenix_state_set(
         return EINVAL;
     }
     let caller = current_pid_u32();
-    if caller != 1 {
-        let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(caller)) else {
-            return EPERM;
-        };
-        if !pcb.is_root() || pcb.ppid().0 != 1 {
-            return EPERM;
-        }
-        let class = crate::security::service_class_of(Pid(caller));
-        if class != crate::security::ServiceClass::NetworkServer {
-            return EPERM;
-        }
+    if caller != 1 && crate::security::service_class_of(Pid(caller)) != crate::security::ServiceClass::NetworkServer {
+        return EPERM;
     }
     if crate::exophoenix::try_set_state_raw(state as u8) {
         0
@@ -299,14 +292,10 @@ pub fn sys_phoenix_force(
             class,
             crate::security::ServiceClass::InitServer
                 | crate::security::ServiceClass::ExoShield
-                | crate::security::ServiceClass::Exosh
         );
         let is_root = PROCESS_REGISTRY
             .find_by_pid(Pid(caller))
-            .map(|pcb| {
-                let creds = pcb.get_creds();
-                creds.is_root() || creds.euid == 0
-            })
+            .map(|pcb| pcb.is_root())
             .unwrap_or(false);
         if !privileged_class && !is_root {
             return EPERM;

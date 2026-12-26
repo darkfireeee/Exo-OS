@@ -118,23 +118,23 @@ pub fn may_read(path: &[u8], content: impl FnOnce() -> Option<Vec<u8>>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::crypto::ed25519::{ed25519_keypair_from_seed, ed25519_sign};
     use alloc::vec;
+    use ed25519_dalek::{Signer, SigningKey};
 
     /// Signs like `kernel-signer seal-root`.
     fn signed(body: &[u8], version: u64, seed: u8) -> (Vec<u8>, [u8; 32]) {
-        let key = ed25519_keypair_from_seed(&[seed; 32]).expect("key");
+        let key = SigningKey::from_bytes(&[seed; 32]);
         let mut file = body.to_vec();
         file.extend_from_slice(&exo_verity::version::VERSION_MARKER);
         file.extend_from_slice(&version.to_le_bytes());
         let hash = exo_verity::sha512_of(&file);
-        let signature = ed25519_sign(&key, &hash).expect("signature");
+        let signature = key.sign(&hash).to_bytes();
         let mut footer = vec![0u8; exo_verity::SIG_FOOTER_SIZE];
         footer[..8].copy_from_slice(&exo_verity::SIG_MARKER);
         footer[8..72].copy_from_slice(&signature);
         footer[72..136].copy_from_slice(&hash);
         file.extend_from_slice(&footer);
-        (file, key.public_key)
+        (file, key.verifying_key().to_bytes())
     }
 
     fn body() -> Vec<u8> {

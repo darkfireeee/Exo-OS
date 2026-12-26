@@ -109,7 +109,7 @@ pub fn sys_set_tid_address(tidptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, 
             return tcb.tid as i64;
         }
     }
-    super::creds_info::sys_gettid(0, 0, 0, 0, 0, 0)
+    crate::syscall::fast_path::sys_gettid()
 }
 
 /// FIX-25: Reserved Ring 1 server names that an unprivileged (`ServiceClass::Unknown`)

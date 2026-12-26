@@ -240,9 +240,14 @@ pub fn sys_exo_shield_drain(
         return EPERM;
     }
     let class = crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(caller_pid));
-    if class == crate::security::ipc_policy::ServiceClass::CryptoServer && cmd_and_pid >> 32 == 4 {
-        use crate::security::shield_feed::{event_type, push_event, severity};
-        push_event(cmd_and_pid as u32, event_type::CAPABILITY, severity::HIGH, count as u32, caller_pid.into(), 0);
+    if cmd_and_pid >> 32 == 4 {
+        use crate::security::{ipc_policy::ServiceClass, shield_feed::{event_type, parent_of, push_event, severity}};
+        let client = cmd_and_pid as u32;
+        match class {
+            ServiceClass::CryptoServer => push_event(client, event_type::CAPABILITY, severity::HIGH, 0, caller_pid.into(), 0),
+            ServiceClass::NetworkServer => push_event(client, event_type::NETWORK, severity::LOW, 0, count, parent_of(client)),
+            _ => return EACCES,
+        }
         return 0;
     }
     // Only exo_shield drains the feed or issues kernel containment updates.
@@ -254,11 +259,23 @@ pub fn sys_exo_shield_drain(
         let cmd = (cmd_and_pid >> 32) as u32;
         let target_pid = (cmd_and_pid & 0xFFFF_FFFF) as u32;
         let ok = match cmd {
+            // A server without rights is a server that is missing: it is stopped, and `init` starts a new one.
+            1 if crate::security::service_class_of(crate::process::core::pid::Pid(target_pid)) != crate::security::ServiceClass::Unknown => {
+                return EPERM;
+            }
             1 => crate::security::zero_trust::quarantine_process(target_pid),
             2 => crate::security::zero_trust::release_process_quarantine(target_pid),
-            3 => {
-                crate::security::shield_feed::remember(target_pid);
-                true
+            5 => return crate::security::shield_feed::stats().dropped as i64,
+            // The name of a process, for people.
+            6 => {
+                let pid = crate::process::core::pid::Pid(target_pid);
+                let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(pid) else { return ESRCH };
+                let name = pcb.name_snapshot();
+                let size = name.len().min(count as usize);
+                if UserBuf::validate(buf_ptr, size, name.len()).is_err() || copy_to_user(buf_ptr as *mut u8, name.as_ptr(), size).is_err() {
+                    return EFAULT;
+                }
+                return size as i64;
             }
             _ => return EINVAL,
         };
@@ -322,4 +339,63 @@ mod capability_syscall_arg_tests {
         assert_eq!(checked_usize_sysarg(0), Ok(0));
         assert_eq!(checked_usize_sysarg(usize::MAX as u64), Ok(usize::MAX));
     }
+}
+
+/// The process that calls, if it is a child of `init` that still runs its code: nobody else speaks for `init`.
+fn child_that_still_runs_init() -> Result<&'static crate::process::core::pcb::ProcessControlBlock, i64> {
+    use crate::process::core::{pcb::process_flags, pid::Pid, registry::PROCESS_REGISTRY};
+    let pcb = PROCESS_REGISTRY.find_by_pid(Pid(current_pid_u32())).ok_or(ESRCH)?;
+    let flags = pcb.flags.load(core::sync::atomic::Ordering::Acquire);
+    let still_runs_init = flags & process_flags::FORKED != 0 && flags & process_flags::EXEC_DONE == 0;
+    if pcb.ppid() == Pid::INIT && still_runs_init { Ok(pcb) } else { Err(EPERM) }
+}
+
+/// `exo_place_grant(place, seconds)`: see `security/capability/places.rs`.
+pub fn sys_exo_place_grant(place: u64, seconds: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    use crate::security::capability::places;
+    stat_inc(SYS_EXO_PLACE_GRANT);
+    let pcb = match child_that_still_runs_init() {
+        Ok(pcb) => pcb,
+        Err(error) => return error,
+    };
+    match places::Place::from_number(place) {
+        Some(place) if seconds != 0 && places::grant(pcb, place, seconds) => 0,
+        Some(_) if seconds != 0 => EAGAIN,
+        _ => EINVAL,
+    }
+}
+
+/// `exo_service_begin(class, uid, gid)` — the child of `init`, before it starts its program: which service it is going
+/// to be, and as which user. `class` 255: none, only the user.
+///
+/// This is the only way to become a service. The child still runs the code of `init`: nobody else can call this.
+pub fn sys_exo_service_begin(class: u64, uid: u64, gid: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    use crate::process::core::pcb::Credentials;
+    use crate::security::ipc_policy::{class_has_other_live_owner, ServiceClass};
+    use core::sync::atomic::Ordering;
+    stat_inc(SYS_EXO_SERVICE_BEGIN);
+    let pcb = match child_that_still_runs_init() {
+        Ok(pcb) => pcb,
+        Err(error) => return error,
+    };
+    let (Some(class), Ok(uid), Ok(gid)) = (ServiceClass::from_number(class), u32::try_from(uid), u32::try_from(gid)) else {
+        return EINVAL;
+    };
+    if class == ServiceClass::InitServer || uid == u32::MAX || gid == u32::MAX {
+        return EINVAL;
+    }
+    if uid == 0 && !crate::process::core::pcb::ROOT_IS_A_USER {
+        // Everything belongs to it. Nothing else than `init` runs as this user.
+        return EPERM;
+    }
+    // One of each, but for the drivers.
+    if !matches!(class, ServiceClass::Unknown | ServiceClass::VirtioDriver) && class_has_other_live_owner(class, pcb.pid.0) {
+        return EEXIST;
+    }
+    if class == ServiceClass::Exosh {
+        crate::security::ipc_policy::note_console_user(uid);
+    }
+    pcb.next_service.store(class as u8, Ordering::Release);
+    pcb.set_credentials(Credentials::new(uid, gid));
+    0
 }

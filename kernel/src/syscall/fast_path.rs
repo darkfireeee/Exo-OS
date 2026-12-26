@@ -32,11 +32,6 @@ use crate::scheduler::timer::clock::monotonic_ns;
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// RFLAGS mask — only allowed flags can be restored from userspace.
-/// IF(9), DF(10), TF(8), AC(18) are filtered by SFMASK (see arch/syscall.rs).
-#[allow(dead_code)]
-const RFLAGS_USER_MASK: u64 = 0x003F_FFFF;
-
 /// POSIX CLOCK IDs
 pub const CLOCK_REALTIME: u32 = 0;
 pub const CLOCK_MONOTONIC: u32 = 1;
@@ -59,33 +54,6 @@ static FP_GETPPID_COUNT: AtomicU64 = AtomicU64::new(0);
 static FP_GETCPU_COUNT: AtomicU64 = AtomicU64::new(0);
 static FP_CLOCKGET_COUNT: AtomicU64 = AtomicU64::new(0);
 static FP_YIELD_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Fast-path statistics returned by [`fast_path_stats`].
-#[derive(Copy, Clone, Debug, Default)]
-pub struct FastPathStats {
-    pub getpid: u64,
-    pub gettid: u64,
-    pub getuid: u64,
-    pub getgid: u64,
-    pub getppid: u64,
-    pub getcpu: u64,
-    pub clockget: u64,
-    pub yield_cnt: u64,
-}
-
-/// Returns a snapshot of fast-path counters.
-pub fn fast_path_stats() -> FastPathStats {
-    FastPathStats {
-        getpid: FP_GETPID_COUNT.load(Ordering::Relaxed),
-        gettid: FP_GETTID_COUNT.load(Ordering::Relaxed),
-        getuid: FP_GETUID_COUNT.load(Ordering::Relaxed),
-        getgid: FP_GETGID_COUNT.load(Ordering::Relaxed),
-        getppid: FP_GETPPID_COUNT.load(Ordering::Relaxed),
-        getcpu: FP_GETCPU_COUNT.load(Ordering::Relaxed),
-        clockget: FP_CLOCKGET_COUNT.load(Ordering::Relaxed),
-        yield_cnt: FP_YIELD_COUNT.load(Ordering::Relaxed),
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Access to current thread TCB via GS:[0x20]
@@ -191,7 +159,7 @@ fn current_creds() -> Credentials {
                 gid: creds.gid,
                 euid: creds.euid,
                 egid: creds.egid,
-                ppid: pcb.ppid.load(Ordering::Relaxed),
+                ppid: pcb.shown_ppid().0,
             }
         }
         // Fail-closed: if non-zero PID has no PCB, deny root privileges (AUDIT-SEC)

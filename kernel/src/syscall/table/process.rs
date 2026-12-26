@@ -72,58 +72,23 @@ pub fn sys_execve(
 /// `exit(status)` — terminates the calling thread; marks process as zombie only if last thread.
 pub fn sys_exit(status: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_EXIT);
-    let exit_code = (status & 0xFF) as u32;
-    // SAFETY: GS:[0x20] is current thread TCB initialized by context_switch.
-    // Call is valid from syscall context (kernel GS active after SWAPGS).
-    unsafe {
-        let tcb_ptr = crate::arch::x86_64::smp::percpu::read_current_tcb();
-        if tcb_ptr != 0 {
-            let tcb = &*(tcb_ptr as *const crate::scheduler::core::task::ThreadControlBlock);
-            let pid = crate::process::core::pid::Pid(tcb.pid.0);
-            let tid = crate::process::core::pid::Tid(tcb.tid as u32);
-            if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(pid) {
-                let thread_ptr = pcb.find_thread_by_tid(tid);
-                if !thread_ptr.is_null() {
-                    crate::process::lifecycle::exit::do_exit(&mut *thread_ptr, pcb, exit_code);
-                } else {
-                    use core::sync::atomic::Ordering;
-                    let remaining = pcb.dec_threads();
-                    if remaining == 0 {
-                        let ppid = pcb.ppid();
-                        pcb.set_exiting();
-                        pcb.exit_code.store(exit_code, Ordering::Release);
-                        pcb.flags.fetch_or(
-                            crate::process::core::pcb::process_flags::VFORK_DONE,
-                            Ordering::Release,
-                        );
-                        pcb.set_state(crate::process::core::pcb::ProcessState::Zombie);
-                        if ppid.0 != 0 {
-                            let _ = crate::process::signal::delivery::send_signal_to_pid(
-                                ppid,
-                                crate::process::signal::default::Signal::SIGCHLD,
-                            );
-                        }
-                        crate::process::lifecycle::wait::wake_waiting_parents(pcb.pid, ppid);
-                        crate::process::lifecycle::fork::notify_vfork_completion(pid);
-                    }
-                }
-            }
-
-            // Transition Dead -> pick_next_task will ignore this thread.
-            tcb.mark_exiting();
-            tcb.set_state(crate::scheduler::core::task::TaskState::Dead);
-            let cpu_id = tcb.current_cpu();
-            // schedule_block selects next thread and performs context switch.
-            crate::scheduler::core::switch::schedule_block(cpu_id, &mut *(tcb_ptr as *mut _));
-        }
+    // SAFETY: GS:[0x20] is the current TCB during a system call.
+    let tcb_ptr = unsafe { crate::arch::x86_64::smp::percpu::read_current_tcb() };
+    if tcb_ptr == 0 {
+        return EFAULT;
     }
-    // Unreachable after schedule_block with Dead state (satisfies -> i64 type).
-    #[allow(clippy::empty_loop)]
-    loop {
-        unsafe {
-            crate::arch::x86_64::halt_once();
-        }
+    // SAFETY: that of the thread that calls: alive.
+    let tcb = unsafe { &*(tcb_ptr as *const crate::scheduler::core::task::ThreadControlBlock) };
+    let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(crate::process::core::pid::Pid(tcb.pid.0)) else {
+        return ESRCH;
+    };
+    let thread = pcb.find_thread_by_tid(crate::process::core::pid::Tid(tcb.tid as u32));
+    if thread.is_null() {
+        return ESRCH;
     }
+    // SAFETY: the current thread, that nobody else changes. It never comes back.
+    crate::process::lifecycle::exit::do_exit(unsafe { &mut *thread }, pcb, (status & 0xFF) as u32);
+    0
 }
 
 /// `exit_group(status)` — terminates all threads in process group.
@@ -141,7 +106,7 @@ pub fn sys_exit_group(status: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: 
         let pid = crate::process::core::pid::Pid(current_tcb.pid.0);
         let tid = crate::process::core::pid::Tid(current_tcb.tid as u32);
         let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(pid) else {
-            return -3;
+            return ESRCH;
         };
 
         pcb.set_exiting();
@@ -177,47 +142,13 @@ pub fn sys_exit_group(status: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: 
         });
         crate::process::thread::join::wake_joiners();
 
-        if !self_thread_ptr.is_null() {
-            crate::process::lifecycle::exit::do_exit(&mut *self_thread_ptr, pcb, exit_code);
+        if self_thread_ptr.is_null() {
+            return ESRCH;
         }
-
-        // Fallback when current TCB has no registered ProcessThread slot.
-        pcb.flags.fetch_or(
-            crate::process::core::pcb::process_flags::VFORK_DONE,
-            core::sync::atomic::Ordering::Release,
-        );
-        if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
-            crate::process::core::pcb::close_all_files(&pcb.files);
-        }
-        crate::process::lifecycle::exit::close_all_pid_vfs(pcb.pid.0);
-        crate::drivers::driver_do_exit(pcb.pid.0);
-        let _ = crate::security::unregister_service(pcb.pid);
-        crate::security::zero_trust::clear_process_restrictions(pcb.pid.0);
-
-        current_tcb.mark_exiting();
-        current_tcb.set_state(crate::scheduler::core::task::TaskState::Dead);
-        pcb.thread_count
-            .store(0, core::sync::atomic::Ordering::Release);
-        pcb.set_state(crate::process::core::pcb::ProcessState::Zombie);
-        let ppid = pcb.ppid();
-        if ppid.0 != 0 {
-            let _ = crate::process::signal::delivery::send_signal_to_pid(
-                ppid,
-                crate::process::signal::default::Signal::SIGCHLD,
-            );
-        }
-        crate::process::lifecycle::wait::wake_waiting_parents(pcb.pid, ppid);
-        crate::process::lifecycle::fork::notify_vfork_completion(pcb.pid);
-
-        let cpu_id = current_tcb.current_cpu();
-        crate::scheduler::core::switch::schedule_block(cpu_id, current_tcb);
+        // It never comes back.
+        crate::process::lifecycle::exit::do_exit(&mut *self_thread_ptr, pcb, exit_code);
     }
-
-    loop {
-        unsafe {
-            crate::arch::x86_64::halt_once();
-        }
-    }
+    0
 }
 
 /// `wait4(pid, wstatus, options, rusage)`.
@@ -246,4 +177,3 @@ pub fn sys_waitid(
     stat_inc(SYS_WAITID);
     crate::syscall::handlers::process::sys_waitid(idtype, id, infop, options, rusage_ptr, 0)
 }
-

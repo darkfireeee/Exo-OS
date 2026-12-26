@@ -29,10 +29,10 @@ pub mod stats;
 
 pub use finish::{post_dispatch, post_dispatch_defer_resched};
 pub use process_ops::{
-    copy_userspace_argv, handle_clone_inplace, handle_execve_inplace, handle_fork_like_inplace,
+    handle_clone_inplace, handle_execve_inplace, handle_fork_like_inplace,
 };
-pub use signals::{check_and_deliver_signals, handle_sigreturn_inplace};
-pub use stats::{dispatch_stats, reset_dispatch_stats, DispatchStats};
+pub use signals::handle_sigreturn_inplace;
+pub use stats::dispatch_stats;
 
 use crate::arch::x86_64::cpu::tsc::read_tsc;
 use crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter;
@@ -159,16 +159,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             verify_syscall(&ctx, nr).is_ok()
         };
         if !zt_ok {
+            // `verify_syscall` has told `exo_shield`.
             kernel_lock_enter();
-            // TIER 3.1: forward syscall denial to exo_shield NGAV feed.
-            crate::security::shield_feed::push_event(
-                caller_pid,
-                crate::security::shield_feed::event_type::SYSCALL,
-                crate::security::shield_feed::severity::HIGH,
-                nr as u32,
-                0,
-                0,
-            );
             frame.rax = crate::syscall::numbers::EPERM as u64;
             audit_syscall_exit(&call, crate::syscall::numbers::EPERM as i64);
             post_dispatch(frame, tsc_start);

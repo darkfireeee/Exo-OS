@@ -112,14 +112,17 @@ const GLOBAL_FIXED_CTR1_EN: u64 = 1 << 33;
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Fixed-point scale factor for discordance computation (4 decimal places).
+#[cfg(test)]
 const FP_SCALE: u64 = 10000;
 
 /// Deception threshold in fixed-point (0.35 × 10000 = 3500).
 /// If the snapshot-level discordance exceeds this threshold, an anomaly
 /// is flagged.
+#[cfg(test)]
 pub const DECEPTION_THRESHOLD: u32 = 3500;
 
 /// Number of PMC metrics used in the snapshot-level discordance.
+#[cfg(test)]
 const NUM_METRICS: u64 = 5;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -167,16 +170,6 @@ const _: () = assert!(
 /// PMU initialized and functional.
 static PMU_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Baseline snapshot (oracle) — one per core max.
-/// For minimal monitoring, a single global baseline is stored.
-static BASELINE_SNAPSHOT: PmcSnapshotInner = PmcSnapshotInner::new();
-
-/// Whether the baseline has been established (at least one snapshot recorded).
-static BASELINE_ESTABLISHED: AtomicBool = AtomicBool::new(false);
-
-/// Total anomalies detected.
-static ANOMALY_COUNT: AtomicU64 = AtomicU64::new(0);
-
 /// Total snapshots captured.
 static SNAPSHOT_COUNT: AtomicU64 = AtomicU64::new(0);
 const PMC_TCB_MISMATCH_TAG: u64 = 0x504d_435f_4d49_534d;
@@ -199,50 +192,6 @@ fn validate_snapshot_subject_ptrs(
         return Err(SnapshotSubjectError::TcbMismatch);
     }
     Ok(())
-}
-
-/// Inner storage for the baseline snapshot using individual atomics
-/// (ISR-safe: no locks, no allocation).
-struct PmcSnapshotInner {
-    inst_retired: AtomicU64,
-    clk_unhalted: AtomicU64,
-    l3_miss: AtomicU64,
-    br_mispredict: AtomicU64,
-    tsc: AtomicU64,
-}
-
-impl PmcSnapshotInner {
-    const fn new() -> Self {
-        Self {
-            inst_retired: AtomicU64::new(0),
-            clk_unhalted: AtomicU64::new(0),
-            l3_miss: AtomicU64::new(0),
-            br_mispredict: AtomicU64::new(0),
-            tsc: AtomicU64::new(0),
-        }
-    }
-
-    fn store(&self, snap: &PmcSnapshot) {
-        self.inst_retired
-            .store(snap.inst_retired, Ordering::Release);
-        self.clk_unhalted
-            .store(snap.clk_unhalted, Ordering::Release);
-        self.l3_miss.store(snap.l3_miss, Ordering::Release);
-        self.br_mispredict
-            .store(snap.br_mispredict, Ordering::Release);
-        self.tsc.store(snap.tsc, Ordering::Release);
-    }
-
-    fn load(&self) -> PmcSnapshot {
-        PmcSnapshot {
-            inst_retired: self.inst_retired.load(Ordering::Acquire),
-            clk_unhalted: self.clk_unhalted.load(Ordering::Acquire),
-            l3_miss: self.l3_miss.load(Ordering::Acquire),
-            br_mispredict: self.br_mispredict.load(Ordering::Acquire),
-            tsc: self.tsc.load(Ordering::Acquire),
-            _reserved: [0u64; 3],
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -404,28 +353,6 @@ fn write_snapshot_to_ssr(snap: &PmcSnapshot) {
     }
 }
 
-/// Computes the discordance between two individual counter values.
-///
-/// Returns the absolute difference |oracle − pmc| as a u32.
-/// This is the primitive building block for anomaly scoring:
-/// higher-level logic normalizes and aggregates per-metric discordances
-/// into a fixed-point composite score.
-///
-/// # Arguments
-/// * `oracle` — Baseline (expected) counter value, truncated to u32.
-/// * `pmc`    — Observed counter value, truncated to u32.
-///
-/// # Returns
-/// `|oracle − pmc|` as u32. Saturates on overflow (impossible for u32 diff).
-#[inline(always)]
-pub fn compute_discordance(oracle: u32, pmc: u32) -> u32 {
-    if oracle >= pmc {
-        oracle - pmc
-    } else {
-        pmc - oracle
-    }
-}
-
 /// Computes the composite fixed-point discordance between two full snapshots.
 ///
 /// For each of the 5 metrics, computes the normalized per-metric discordance:
@@ -439,6 +366,7 @@ pub fn compute_discordance(oracle: u32, pmc: u32) -> u32 {
 ///
 /// Returns the discordance as u32 in fixed-point (scale 10000).
 /// Example: 3500 = 0.35 composite discordance.
+#[cfg(test)]
 fn compute_snapshot_discordance(oracle: &PmcSnapshot, pmc: &PmcSnapshot) -> u32 {
     let metrics: [(u64, u64); NUM_METRICS as usize] = [
         (oracle.inst_retired, pmc.inst_retired),
@@ -466,107 +394,16 @@ fn compute_snapshot_discordance(oracle: &PmcSnapshot, pmc: &PmcSnapshot) -> u32 
 
 /// FIX-22: Pure testable composite discordance evaluation against `DECEPTION_THRESHOLD`.
 /// Returns `(discordance_fp10000, is_anomalous)`.
+#[cfg(test)]
 #[inline]
 pub fn evaluate_snapshot_anomaly(oracle: &PmcSnapshot, current: &PmcSnapshot) -> (u32, bool) {
     let discordance = compute_snapshot_discordance(oracle, current);
     (discordance, discordance > DECEPTION_THRESHOLD)
 }
 
-/// Checks whether the current behaviour is anomalous relative to the baseline.
-///
-/// Captures a PMC snapshot, compares it to the stored baseline, and returns
-/// `true` if the composite discordance exceeds DECEPTION_THRESHOLD.
-///
-/// If the baseline has not yet been established, the first snapshot becomes
-/// the baseline and `false` is returned.
-///
-/// Uses integer-only fixed-point arithmetic (scale 10000, threshold 3500).
-pub fn check_anomaly() -> bool {
-    // Capture a snapshot without a TCB reference (system-wide check)
-    if !PMU_INITIALIZED.load(Ordering::Acquire) {
-        return false;
-    }
-
-    // SAFETY: validated low-level operation — see block documentation.
-    let inst_retired = unsafe { msr::read_msr(MSR_IA32_FIXED_CTR0) };
-    let clk_unhalted = unsafe { msr::read_msr(MSR_IA32_FIXED_CTR1) };
-    let l3_miss = unsafe { msr::read_msr(MSR_IA32_PMC0) };
-    // SAFETY: validated low-level operation — see block documentation.
-    let br_mispredict = unsafe { msr::read_msr(MSR_IA32_PMC1) };
-    let tsc_val = tsc::read_tsc();
-
-    let current = PmcSnapshot {
-        inst_retired,
-        clk_unhalted,
-        l3_miss,
-        br_mispredict,
-        tsc: tsc_val,
-        _reserved: [0u64; 3],
-    };
-
-    SNAPSHOT_COUNT.fetch_add(1, Ordering::Relaxed);
-
-    // If the baseline is not yet established, store this snapshot as baseline
-    if !BASELINE_ESTABLISHED.load(Ordering::Acquire) {
-        BASELINE_SNAPSHOT.store(&current);
-        BASELINE_ESTABLISHED.store(true, Ordering::Release);
-        return false;
-    }
-
-    let oracle = BASELINE_SNAPSHOT.load();
-    let discordance = compute_snapshot_discordance(&oracle, &current);
-
-    if discordance > DECEPTION_THRESHOLD {
-        ANOMALY_COUNT.fetch_add(1, Ordering::Relaxed);
-        true
-    } else {
-        false
-    }
-}
-
-/// Updates the baseline with the given snapshot.
-///
-/// Used after a verified-safe context to adjust the baseline to
-/// legitimate workload changes.
-pub fn update_baseline(snap: &PmcSnapshot) {
-    BASELINE_SNAPSHOT.store(snap);
-    BASELINE_ESTABLISHED.store(true, Ordering::Release);
-}
-
-/// Returns the current baseline snapshot.
-pub fn get_baseline() -> PmcSnapshot {
-    BASELINE_SNAPSHOT.load()
-}
-
-/// Returns whether the baseline has been established.
-#[inline(always)]
-pub fn baseline_established() -> bool {
-    BASELINE_ESTABLISHED.load(Ordering::Relaxed)
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Statistics
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Snapshot of ExoArgos statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct ExoArgosStats {
-    /// Total anomalies detected.
-    pub anomaly_count: u64,
-    /// Total snapshots captured.
-    pub snapshot_count: u64,
-    /// Whether the baseline has been established.
-    pub baseline_established: bool,
-}
-
-/// Returns a snapshot of ExoArgos statistics.
-pub fn exoargos_stats() -> ExoArgosStats {
-    ExoArgosStats {
-        anomaly_count: ANOMALY_COUNT.load(Ordering::Relaxed),
-        snapshot_count: SNAPSHOT_COUNT.load(Ordering::Relaxed),
-        baseline_established: BASELINE_ESTABLISHED.load(Ordering::Relaxed),
-    }
-}
 
 #[cfg(test)]
 mod tests {

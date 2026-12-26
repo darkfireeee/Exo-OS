@@ -6,98 +6,10 @@
 //! RULE BUG-04: do_exec() must initialize %fs (TLS) before jump_to_entry.
 //! RULE BUG-09: block_all_except_kill() during exec to avoid inter-exec signal.
 
-use crate::syscall::errno::{ECHILD, EFAULT, EINTR, EINVAL, ENOSYS};
+use crate::syscall::errno::{ECHILD, EFAULT, EINTR, EINVAL};
 use crate::syscall::validation::{
-    copy_to_user, read_user_path, write_user_typed, USER_ADDR_MAX,
+    copy_to_user, write_user_typed, USER_ADDR_MAX,
 };
-
-// ─────────────────────────────────────────────────────────────────────────────
-// fork() — Ring3 -> kernel CoW
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `fork()` -> child PID in parent, 0 in child, or errno.
-///
-/// FORK-02: page_table_lock held during mark_all_pages_cow + TLB shootdown.
-/// FORK-03: TLB shootdown IPI to ALL active CPUs of the process.
-/// FORK-05: child.SignalTcb.pending = 0.
-/// FORK-09: FORBIDDEN to flush userspace write buffers here — handled by exo-libc (fflush).
-pub fn sys_fork(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // Delegates -> process::lifecycle::fork::do_fork()
-    // do_fork(): clone PCB, CoW page tables, caps, TLB shootdown, child TCB.
-    // NOTE: exo-rt setup_child_stack + TCB + atfork handlers are Ring3.
-    // IMPORTANT NOTE (2026-03): the active syscall path for fork goes through
-    // `syscall::dispatch::handle_fork_inplace()` (special case SYS_FORK), as
-    // it requires direct access to `frame.rcx`/`frame.rsp`. This legacy wrapper
-    // is preserved for table compatibility, but is not the primary path.
-    ENOSYS
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// execve() — image replacement
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `execve(path, argv, envp)` -> does not return on success, errno otherwise.
-///
-/// EXEC-01: copy_from_user() for path, argv, envp BEFORE any use.
-/// EXEC-02: check ObjectKind::Code — Blob/Secret not executable.
-/// EXEC-04: FD_CLOEXEC automatically revoked — POSIX mandatory.
-/// EXEC-07: initial stack aligned to 16 bytes (rsp % 16 == 0) before entry call.
-/// EXEC-08: AT_PHDR, AT_PHNUM, AT_ENTRY, AT_RANDOM, AT_SIGNAL_TCB, AT_SYSINFO_EHDR.
-/// BUG-04: arch::set_fs_base(tls_initial_addr) before jump_to_entry — PROC-10.
-/// BUG-09: block_all_except_kill() BEFORE ELF loading — PROC-03.
-pub fn sys_execve(
-    path_ptr: u64,
-    argv_ptr: u64,
-    envp_ptr: u64,
-    _a4: u64,
-    _a5: u64,
-    _a6: u64,
-) -> i64 {
-    // SYS-01: copy_from_user for path (MANDATORY before any access)
-    let path = match read_user_path(path_ptr) {
-        Ok(p) => p,
-        Err(e) => return e.to_errno(),
-    };
-    // Validate argv_ptr and envp_ptr (userspace pointers)
-    if argv_ptr != 0 && argv_ptr >= USER_ADDR_MAX {
-        return EFAULT;
-    }
-    if envp_ptr != 0 && envp_ptr >= USER_ADDR_MAX {
-        return EFAULT;
-    }
-    // Delegates -> process::lifecycle::exec::do_execve()
-    // do_execve() follows the mandatory sequence of document §4.3:
-    //   1. copy_from_user path/argv/envp
-    //   2. path_resolve + verify ObjectKind::Code
-    //   3. block_all_except_kill() <- BUG-09 fix
-    //   4. validate_and_load ELF (magic 0x7F ELF first — EXEC-11)
-    //   5. revoke_cloexec() <- EXEC-04
-    //   6. apply_exec_policy (caps)
-    //   7. reset_for_exec() (TCB signals -> SIG_DFL)
-    //   8. setup_initial_stack + push_auxv
-    //   9. set_fs_base(tls_initial_addr) <- BUG-04 fix, PROC-10
-    //  10. jump_to_entry (never returns)
-    // IMPORTANT NOTE (2026-03): the active syscall path for execve goes through
-    // `syscall::dispatch::handle_execve_inplace()` (special case SYS_EXECVE),
-    // to directly update the SyscallFrame (userspace RIP/RSP).
-    // This legacy wrapper intentionally remains an unwired fallback.
-    let _ = (path, argv_ptr, envp_ptr);
-    ENOSYS
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// exit() / exit_group()
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `exit(status)` — terminates the calling thread; marks process as zombie only if last thread.
-pub fn sys_exit(status: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    crate::syscall::table::process::sys_exit(status, 0, 0, 0, 0, 0)
-}
-
-/// `exit_group(status)` — terminates all threads in the group.
-pub fn sys_exit_group(status: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    crate::syscall::table::process::sys_exit_group(status, 0, 0, 0, 0, 0)
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // wait4() / waitid()
@@ -166,10 +78,11 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage: u64, 
     let caller_pid = Pid(tcb.pid.0);
 
     // idtype: P_ALL=0, P_PID=1, P_PGID=2
-    let wait_pid: i32 = match idtype {
-        0 => -1,           // P_ALL: any child
-        1 => id as i32,    // P_PID: specific child
-        2 => -(id as i32), // P_PGID: process group (approx.)
+    // The program chooses the number: one that no process can have is not a wish for all of them.
+    let wait_pid: i32 = match (idtype, i32::try_from(id)) {
+        (0, _) => -1,
+        (1, Ok(id @ 1..)) => id,
+        (2, Ok(id)) if id != 1 => -id,
         _ => return EINVAL,
     };
 

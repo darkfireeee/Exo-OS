@@ -1,77 +1,10 @@
-//! # syscall/handlers/creds_info.rs — Process identity & system info thin wrappers
+//! # syscall/handlers/creds_info.rs — System info thin wrappers (`fast_path.rs` answers for the identity)
 //!
 //! RULE SYS-03: THIN WRAPPERS ONLY.
 //! ABI-03: FORBIDDEN to return a kernel pointer in rax.
 
-use crate::arch::x86_64::smp::percpu::read_current_tcb;
 use crate::syscall::errno::EFAULT;
 use crate::syscall::validation::USER_ADDR_MAX;
-
-/// `getpid()` -> PID of the current process.
-pub fn sys_getpid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // Fast-path has already intercepted getpid — this handler is the fallback.
-    let pid_val: u32 = unsafe {
-        let ptr = read_current_tcb();
-        if ptr == 0 {
-            return 1;
-        }
-        (*(ptr as *const crate::scheduler::core::task::ThreadControlBlock))
-            .pid
-            .0
-    };
-    pid_val as i64
-}
-
-/// `getppid()` -> PID of parent.
-pub fn sys_getppid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    let pid_val: u32 = unsafe {
-        let ptr = read_current_tcb();
-        if ptr == 0 {
-            return 0;
-        }
-        (*(ptr as *const crate::scheduler::core::task::ThreadControlBlock))
-            .pid
-            .0
-    };
-    let pid = crate::process::core::pid::Pid(pid_val);
-    match crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(pid) {
-        Some(pcb) => pcb.ppid.load(core::sync::atomic::Ordering::Acquire) as i64,
-        None => 0,
-    }
-}
-
-/// `gettid()` -> TID of current thread.
-pub fn sys_gettid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    let tid_val: u64 = unsafe {
-        let ptr = read_current_tcb();
-        if ptr == 0 {
-            return 1;
-        }
-        (*(ptr as *const crate::scheduler::core::task::ThreadControlBlock)).tid
-    };
-    tid_val as i64
-}
-
-/// `getuid()` -> real UID.
-pub fn sys_getuid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    // ABI-03: return UID value, not a kernel pointer.
-    0
-}
-
-/// `getgid()` -> real GID.
-pub fn sys_getgid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    0
-}
-
-/// `geteuid()` -> effective UID.
-pub fn sys_geteuid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    0
-}
-
-/// `getegid()` -> effective GID.
-pub fn sys_getegid(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    0
-}
 
 /// `uname(utsname_ptr)` -> 0 or errno.
 ///
@@ -126,8 +59,9 @@ pub fn sys_sysinfo(info_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u
         totalhigh: u64,
         freehigh: u64,
         mem_unit: u32,
-        _pad3: [u8; 8],
+        _pad3: u32,
     }
+    const _: () = assert!(core::mem::size_of::<SysInfo>() == 112, "as for Linux: the program has no more room");
 
     let uptime_ns = crate::scheduler::timer::clock::monotonic_ns();
     let info = SysInfo {

@@ -24,11 +24,9 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 pub mod checker;
-pub mod object_types;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public re-exports
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub use checker::{check_access, init, AccessError};
-pub use object_types::ObjectKind;
+pub use checker::{init};

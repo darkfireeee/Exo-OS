@@ -327,56 +327,49 @@ pub fn handle_clone_inplace(frame: &SyscallFrame) -> i64 {
 
 /// Copies a null-terminated array of strings from user space.
 ///
-/// `argv_ptr` points to an array of `char*` pointers terminated by NULL.
-/// Returns `Some(Vec<String>)` or `None` if an address is invalid.
+/// `argv_ptr` points to an array of `char*` pointers terminated by NULL. `room` is what the arguments and the environment may
+/// take together: it is asked before each copy, so that a program never makes the kernel hold more than what the new stack
+/// can take.
 ///
 /// EXEC-01: only function authorized to read argv/envp from userspace.
 pub fn copy_userspace_argv(
     argv_ptr: u64,
-    max_args: usize,
-) -> Option<Vec<String>> {
-    use crate::syscall::validation::{copy_from_user, UserStr, USER_ADDR_MAX};
+    room: &mut usize,
+) -> Result<Vec<String>, i64> {
+    use crate::syscall::errno::{E2BIG, EFAULT};
+    use crate::syscall::validation::{copy_from_user, SyscallError, UserStr, USER_ADDR_MAX};
 
     if argv_ptr == 0 {
-        return Some(Vec::new());
-    }
-    if argv_ptr >= USER_ADDR_MAX {
-        return None;
+        return Ok(Vec::new());
     }
 
     let mut result: Vec<String> = Vec::new();
-    let mut saw_null = false;
-
-    for i in 0..max_args {
+    for i in 0.. {
         // Read the i-th pointer (u64) from the array.
         let ptr_addr = match argv_ptr.checked_add(i as u64 * 8) {
             Some(a) if a <= USER_ADDR_MAX.saturating_sub(8) => a,
-            _ => return None,
+            _ => return Err(EFAULT),
         };
 
         let mut raw = [0u8; core::mem::size_of::<u64>()];
-        copy_from_user(raw.as_mut_ptr(), ptr_addr as *const u8, raw.len()).ok()?;
+        copy_from_user(raw.as_mut_ptr(), ptr_addr as *const u8, raw.len()).map_err(|_| EFAULT)?;
         let str_ptr = u64::from_ne_bytes(raw);
-
+        // The pointer, and the 0 at the end of the text.
+        *room = room.checked_sub(raw.len() + 1).ok_or(E2BIG)?;
         if str_ptr == 0 {
-            saw_null = true;
             break;
-        } // NULL terminator of the array
-        if str_ptr >= USER_ADDR_MAX {
-            return None;
         }
 
-        let user_str = UserStr::from_user(str_ptr, 4096).ok()?;
+        let user_str = UserStr::from_user(str_ptr, (*room).min(4096)).map_err(|error| match error {
+            SyscallError::TooBig => E2BIG,
+            _ => EFAULT,
+        })?;
+        *room -= user_str.as_bytes().len();
 
         // Permissive UTF-8 conversion (replaces invalid bytes with U+FFFD).
         result.push(String::from_utf8_lossy(user_str.as_bytes()).into_owned());
     }
-
-    if saw_null {
-        Some(result)
-    } else {
-        None
-    }
+    Ok(result)
 }
 
 /// Processes `SYS_EXECVE` directly from the arch frame.
@@ -465,21 +458,22 @@ pub fn handle_execve_inplace(frame: &mut SyscallFrame) {
     // ARGV-01 (EXEC-01): copy argv/envp from userspace before do_execve().
     // frame.rsi = argv_ptr (null-terminated array of char*)
     // frame.rdx = envp_ptr (null-terminated array of char*)
-    let argv_strings = match copy_userspace_argv(frame.rsi, 1024) {
-        Some(v) => v,
-        None => {
+    let mut room = crate::memory::core::layout::USER_STACK_BOOTSTRAP_SIZE;
+    let argv_strings = match copy_userspace_argv(frame.rsi, &mut room) {
+        Ok(v) => v,
+        Err(error) => {
             exec_trace(b"execve: argv fault\n");
-            frame.rax = EFAULT as u64;
+            frame.rax = error as u64;
             return;
         }
     };
     let argv_refs: Vec<&str> = argv_strings.iter().map(|s| s.as_str()).collect();
 
-    let envp_strings = match copy_userspace_argv(frame.rdx, 4096) {
-        Some(v) => v,
-        None => {
+    let envp_strings = match copy_userspace_argv(frame.rdx, &mut room) {
+        Ok(v) => v,
+        Err(error) => {
             exec_trace(b"execve: env fault\n");
-            frame.rax = EFAULT as u64;
+            frame.rax = error as u64;
             return;
         }
     };
@@ -568,7 +562,8 @@ pub fn handle_execve_inplace(frame: &mut SyscallFrame) {
                 ExecError::ElfLoadFailed(ElfLoadError::PermissionDenied)
                 | ExecError::PermissionDenied => EACCES,
                 ExecError::ElfLoadFailed(ElfLoadError::OutOfMemory) => ENOMEM,
-                ExecError::ElfLoadFailed(ElfLoadError::InvalidElf) => EINVAL,
+                ExecError::ElfLoadFailed(ElfLoadError::InvalidElf) => ENOEXEC,
+                ExecError::ElfLoadFailed(ElfLoadError::Busy) => crate::syscall::fs_bridge::FsBridgeError::TextBusy.to_errno(),
                 ExecError::ArgListTooLong => E2BIG,
                 ExecError::NameTooLong => EINVAL,
                 ExecError::OutOfMemory => ENOMEM,

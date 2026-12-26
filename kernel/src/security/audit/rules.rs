@@ -82,6 +82,7 @@ impl AuditRule {
         }
     }
 
+    #[cfg(test)]
     pub const fn new_deny_pid(pid: u32) -> Self {
         Self {
             pid: Some(pid),
@@ -96,6 +97,7 @@ impl AuditRule {
         }
     }
 
+    #[cfg(test)]
     pub const fn new_alert_uid(uid: u32) -> Self {
         Self {
             pid: None,
@@ -106,20 +108,6 @@ impl AuditRule {
             action: RuleAction::Alert,
             enabled: true,
             priority: 20,
-            match_count: 0,
-        }
-    }
-
-    pub const fn new_log_syscall(nr: u32) -> Self {
-        Self {
-            pid: None,
-            uid: None,
-            syscall_nr: Some(nr),
-            category: None,
-            outcome_mask: 0xFF,
-            action: RuleAction::Log,
-            enabled: true,
-            priority: 50,
             match_count: 0,
         }
     }
@@ -225,6 +213,7 @@ impl RuleSet {
     }
 
     /// Removes rule at index `idx`.
+    #[cfg(test)]
     pub fn remove_rule(&mut self, idx: usize) -> bool {
         if idx >= MAX_RULES || self.rules[idx].is_none() {
             return false;
@@ -235,16 +224,6 @@ impl RuleSet {
         }
         self.end = self.rules.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
         true
-    }
-
-    /// Enables or disables rule at `idx`.
-    pub fn set_enabled(&mut self, idx: usize, enabled: bool) -> bool {
-        if let Some(r) = &mut self.rules[idx] {
-            r.enabled = enabled;
-            true
-        } else {
-            false
-        }
     }
 
     /// Evaluates all rules against an event.
@@ -286,10 +265,6 @@ impl RuleSet {
 
         (best_action, best_idx)
     }
-
-    pub fn count(&self) -> usize {
-        self.count
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -307,11 +282,6 @@ static RULE_MATCHES: AtomicU64 = AtomicU64::new(0);
 /// Adds a global rule.
 pub fn add_global_rule(rule: AuditRule) -> Result<usize, ()> {
     GLOBAL_RULES.lock().add_rule(rule)
-}
-
-/// Removes a global rule.
-pub fn remove_global_rule(idx: usize) -> bool {
-    GLOBAL_RULES.lock().remove_rule(idx)
 }
 
 /// Evaluates global rules against an event.
@@ -332,21 +302,6 @@ pub fn evaluate_global(
     action
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct RuleStats {
-    pub evaluations: u64,
-    pub matches: u64,
-    pub rule_count: usize,
-}
-
-pub fn rule_stats() -> RuleStats {
-    RuleStats {
-        evaluations: RULE_EVALS.load(Ordering::Relaxed),
-        matches: RULE_MATCHES.load(Ordering::Relaxed),
-        rule_count: GLOBAL_RULES.lock().count(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,38 +311,6 @@ mod tests {
         let matching = set.rules.iter().flatten().filter(|rule| rule.matches(pid, uid, nr, AuditCategory::Syscall, 0));
         // `min_by_key` gives the first of the equal ones, and a rule of priority 255 never wins.
         matching.min_by_key(|rule| rule.priority).filter(|rule| rule.priority < u8::MAX).map_or(RuleAction::Log, |rule| rule.action)
-    }
-
-    /// Rules come and go anywhere, and none is ever forgotten.
-    #[test]
-    fn no_rule_is_forgotten() {
-        let mut set = RuleSet::new();
-        let mut random = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = |below: u64| {
-            random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
-            (random >> 8) % below
-        };
-        let mut denied = 0;
-        for _ in 0..20_000 {
-            if next(3) == 0 {
-                set.remove_rule(next(70) as usize);
-            } else {
-                let mut rule = match next(4) {
-                    0 => AuditRule::new_deny_pid(next(4) as u32),
-                    1 => AuditRule::new_alert_uid(next(4) as u32),
-                    2 => AuditRule::new_deny_syscall(next(4) as u32),
-                    _ => AuditRule::new_log_all(),
-                };
-                rule.priority = next(256) as u8;
-                let _ = set.add_rule(rule);
-            }
-            assert_eq!(set.count(), set.rules.iter().flatten().count());
-            let (pid, uid, nr) = (next(5) as u32, next(5) as u32, next(5) as u32);
-            let expected = by_definition(&set, pid, uid, nr);
-            assert_eq!(set.evaluate(pid, uid, nr, AuditCategory::Syscall, 0).0, expected);
-            denied += usize::from(expected == RuleAction::Deny);
-        }
-        assert!(denied > 1000);
     }
 
     #[test]

@@ -360,9 +360,13 @@ pub fn sys_pidfd_send_signal(fd: u64, signal: u64, info: u64, flags: u64, _a5: u
 
 // ── Setting the clock ───────────────────────────────────────────────────────
 
-/// Sets the time for everybody, and the clock of the machine for the next start: `root` only.
+/// Sets the time for everybody, and the clock of the machine for the next start: `root`, and the server that asks the
+/// time servers.
 fn set_clock(ns: u64) -> i64 {
-    if !fs_bridge::caller_has_root_creds(current_pid_u32()) {
+    use crate::security::{service_class_of, ServiceClass};
+    let caller = current_pid_u32();
+    let keeps_time = service_class_of(crate::process::core::pid::Pid(caller)) == ServiceClass::NetPolicyServer;
+    if !keeps_time && !fs_bridge::caller_has_root_creds(caller) {
         return EPERM;
     }
     // SAFETY: the clock has its own lock.

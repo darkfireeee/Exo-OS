@@ -11,7 +11,6 @@ pub fn sys_gettimeofday(tv_ptr: u64, tz_ptr: u64, _a3: u64, _a4: u64, _a5: u64, 
     crate::syscall::fast_path::sys_gettimeofday(tv_ptr, tz_ptr)
 }
 
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Scheduler handlers (delay, nanosleep, futex)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -233,9 +232,6 @@ pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6
         return 0;
     }
 
-    if !crate::security::crypto::rng_is_ready() {
-        crate::security::crypto::rng_init();
-    }
     if let Err(e) = getrandom_flags_check(flags, crate::security::crypto::rng_hw_seeded()) {
         return e;
     }
@@ -244,9 +240,7 @@ pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6
     while written < len {
         let mut chunk = [0u8; 64];
         let n = core::cmp::min(chunk.len(), len.saturating_sub(written));
-        if crate::security::crypto::rng_fill(&mut chunk[..n]).is_err() {
-            return EAGAIN;
-        }
+        crate::security::crypto::rng_fill(&mut chunk[..n]);
         let dst = match buf_ptr.checked_add(written as u64) {
             Some(addr) => addr,
             None => return EFAULT,

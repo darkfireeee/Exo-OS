@@ -29,7 +29,6 @@
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use super::context::{restriction_flags, PrincipalId, SecurityContext, TrustLevel};
-use super::verify::ring1_trusted_mask;
 use crate::syscall::numbers;
 
 /// Number of trackable PIDs without lock. Covers the entirety of Exo-OS PID space
@@ -206,12 +205,7 @@ pub fn trust_for_pid(pid: u32) -> TrustLevel {
             _ => {}
         }
     }
-    if pid < 64 && (ring1_trusted_mask() & (1u64 << pid)) != 0 {
-        return TrustLevel::Trusted;
-    }
-    if pid >= 64
-        && crate::security::ipc_policy::can_inject_src_pid(crate::process::core::pid::Pid(pid))
-    {
+    if crate::security::ipc_policy::can_inject_src_pid(crate::process::core::pid::Pid(pid)) {
         return TrustLevel::Trusted;
     }
     TrustLevel::Normal

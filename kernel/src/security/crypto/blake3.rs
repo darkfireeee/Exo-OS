@@ -26,8 +26,6 @@
 
 extern crate alloc;
 
-use subtle::ConstantTimeEq;
-
 /// Wrapper around `blake3::Hasher`.
 ///
 /// The API is intentionally kept identical to the old interface
@@ -45,18 +43,6 @@ impl Blake3Hasher {
     #[inline]
     pub fn new_keyed(key: &[u8; 32]) -> Self {
         Self(blake3::Hasher::new_keyed(key))
-    }
-
-    /// New hasher in key derivation mode.
-    ///
-    /// `context` must be a unique, static ASCII string describing the
-    /// domain context (e.g.: `b"Exo-OS 2025 Volume Encryption"`).
-    /// If `context` is not valid UTF-8, the context is replaced
-    /// with `"ExoOS-KDF-Blake3"` (safe fallback).
-    #[inline]
-    pub fn new_derive_key(context: &[u8]) -> Self {
-        let ctx = core::str::from_utf8(context).unwrap_or("ExoOS-KDF-Blake3");
-        Self(blake3::Hasher::new_derive_key(ctx))
     }
 
     /// Adds data to the hasher. Returns `&mut Self` for chaining.
@@ -78,18 +64,6 @@ impl Blake3Hasher {
             let mut reader = self.0.finalize_xof();
             reader.fill(out);
         }
-    }
-
-    /// Full slice hash — returns 32 bytes.
-    #[inline]
-    pub fn hash(input: &[u8]) -> [u8; 32] {
-        blake3_hash(input)
-    }
-
-    /// BLAKE3 MAC (keyed hash) — returns 32 bytes.
-    #[inline]
-    pub fn mac(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
-        blake3_mac(key, input)
     }
 }
 
@@ -114,6 +88,7 @@ pub fn blake3_hash(input: &[u8]) -> [u8; 32] {
 
 /// BLAKE3 MAC (keyed hash) of a message with a 32-byte key.
 /// Uses `blake3::keyed_hash`.
+#[cfg(test)]
 #[inline]
 pub fn blake3_mac(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
     *blake3::keyed_hash(key, input).as_bytes()
@@ -124,6 +99,7 @@ pub fn blake3_mac(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
 /// `context` must be a unique, static ASCII string.
 /// `out` can receive up to N bytes via XOF mode if len > 32.
 /// Uses `blake3::derive_key` (native BLAKE3 mode, faster than HKDF).
+#[cfg(test)]
 pub fn blake3_derive_key(context: &[u8], material: &[u8], out: &mut [u8]) {
     let ctx = core::str::from_utf8(context).unwrap_or("ExoOS-KDF-Blake3");
     if out.len() <= 32 {
@@ -136,22 +112,6 @@ pub fn blake3_derive_key(context: &[u8], material: &[u8], out: &mut [u8]) {
         let mut reader = hasher.finalize_xof();
         reader.fill(out);
     }
-}
-
-/// Constant-time comparison of two digests (timing attack resistance).
-/// Returns `true` iff `a == b` byte for byte.
-///
-/// Uses `subtle` crate (RustCrypto) to guarantee execution time
-/// independent of compared data — replaces previous in-house implementation.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc = subtle::Choice::from(1);
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc &= x.ct_eq(&y);
-    }
-    bool::from(acc)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -178,14 +138,6 @@ mod tests {
         let h = blake3_hash(b"test");
         let m = blake3_mac(&key, b"test");
         assert_ne!(h, m, "MAC et hash ne doivent pas être identiques");
-    }
-
-    #[test]
-    fn test_constant_time_eq() {
-        assert!(constant_time_eq(b"", b""));
-        assert!(constant_time_eq(b"hello", b"hello"));
-        assert!(!constant_time_eq(b"hello", b"world"));
-        assert!(!constant_time_eq(b"a", b"ab"));
     }
 
     #[test]

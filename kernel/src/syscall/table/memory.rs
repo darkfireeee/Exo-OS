@@ -153,4 +153,3 @@ fn sync_current_pcb_brk(new_brk: u64) {
         pcb.brk_current.store(new_brk, Ordering::Release);
     }
 }
-

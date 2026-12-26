@@ -49,15 +49,6 @@ const MSR_IA32_S_CET: u32 = 0x6A2;
 const MSR_IA32_PL0_SSP: u32 = 0x6A4;
 /// MSR IA32_PL1_SSP — Ring 1 Shadow Stack Pointer.
 const MSR_IA32_PL1_SSP: u32 = 0x6A5;
-/// MSR IA32_PL2_SSP — Ring 2 Shadow Stack Pointer.
-#[allow(dead_code)]
-const MSR_IA32_PL2_SSP: u32 = 0x6A6;
-/// MSR IA32_PL3_SSP — Ring 3 Shadow Stack Pointer (userspace).
-#[allow(dead_code)]
-const MSR_IA32_PL3_SSP: u32 = 0x6A7;
-/// MSR IA32_INTERRUPT_SSP_TABLE — SSP table for interrupt shadow stack.
-#[allow(dead_code)]
-const MSR_IA32_INTERRUPT_SSP_TABLE: u32 = 0x6A8;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CET control bits (MSR IA32_S_CET / IA32_U_CET)
@@ -69,15 +60,6 @@ const CET_SHSTK_EN: u64 = 1 << 0;
 const CET_WR_SHSTK_EN: u64 = 1 << 1;
 /// Bit 2 — ENDBRANCH enforcement (IBT).
 const CET_ENDBR_EN: u64 = 1 << 2;
-/// Bit 3 — Legacy Shadow Stack compatibility (IBT only when set).
-#[allow(dead_code)]
-const CET_LEG_IW_EN: u64 = 1 << 3;
-/// Bit 4 — No Track for indirect CALL/JMP (suppress IBT when set).
-#[allow(dead_code)]
-const CET_NO_TRACK_EN: u64 = 1 << 4;
-/// Bit 5 — Suppress Shadow Stack error on WRSS.
-#[allow(dead_code)]
-const CET_SUPPRESS_DIS: u64 = 1 << 5;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CR4.CET (bit 23) — Feature Enable
@@ -539,109 +521,4 @@ pub unsafe fn exocage_global_enable() -> Result<(), ExoCageError> {
 #[inline(always)]
 pub fn is_cet_global_enabled() -> bool {
     EXOCAGE_GLOBAL_ENABLED.load(Ordering::Acquire)
-}
-
-/// Returns true if IBT is globally enabled.
-#[inline(always)]
-pub fn is_ibt_global_enabled() -> bool {
-    EXOCAGE_IBT_ENABLED.load(Ordering::Acquire)
-}
-
-/// Reads shadow_stack_token of a TCB.
-///
-/// # Safety
-/// TCB must be valid and aligned. Read-only, ISR-safe.
-#[inline(always)]
-// SAFETY: validated low-level operation — see block documentation.
-pub unsafe fn get_shadow_stack_token(tcb: &ThreadControlBlock) -> u64 {
-    tcb_read_cold_u64(tcb, OFF_SHADOW_STACK_TOKEN)
-}
-
-/// Reads cet_flags of a TCB.
-#[inline(always)]
-// SAFETY: validated low-level operation — see block documentation.
-pub unsafe fn get_cet_flags(tcb: &ThreadControlBlock) -> u8 {
-    tcb_read_cold_u8(tcb, OFF_CET_FLAGS)
-}
-
-/// Reads threat_score of a TCB.
-#[inline(always)]
-// SAFETY: validated low-level operation — see block documentation.
-pub unsafe fn get_threat_score(tcb: &ThreadControlBlock) -> u8 {
-    tcb_read_cold_u8(tcb, OFF_THREAT_SCORE)
-}
-
-/// Writes threat_score of a TCB.
-///
-/// # Safety
-/// TCB must be valid. Thread must not be executing on another CPU
-/// (exclusive access).
-#[inline(always)]
-// SAFETY: validated low-level operation — see block documentation.
-pub unsafe fn set_threat_score(tcb: &mut ThreadControlBlock, score: u8) {
-    debug_assert!(score <= 100, "threat_score must be 0..=100");
-    tcb_write_cold_u8(tcb, OFF_THREAT_SCORE, score.min(100));
-}
-
-/// Total number of #CP violations since boot.
-#[inline(always)]
-pub fn cp_violation_count() -> u64 {
-    CP_VIOLATION_COUNT.load(Ordering::Relaxed)
-}
-
-/// Number of threads with active CET.
-#[inline(always)]
-pub fn cet_thread_count() -> u64 {
-    CET_THREAD_COUNT.load(Ordering::Relaxed)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ExoCage statistics
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Snapshot of ExoCage statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct ExoCageStats {
-    /// CET Shadow Stack enabled globally.
-    pub global_enabled: bool,
-    /// IBT enabled globally.
-    pub ibt_enabled: bool,
-    /// Number of threads with active CET.
-    pub thread_count: u64,
-    /// Total number of #CP violations.
-    pub cp_violations: u64,
-}
-
-/// Returns a snapshot of ExoCage statistics.
-pub fn exocage_stats() -> ExoCageStats {
-    ExoCageStats {
-        global_enabled: EXOCAGE_GLOBAL_ENABLED.load(Ordering::Relaxed),
-        ibt_enabled: EXOCAGE_IBT_ENABLED.load(Ordering::Relaxed),
-        thread_count: CET_THREAD_COUNT.load(Ordering::Relaxed),
-        cp_violations: CP_VIOLATION_COUNT.load(Ordering::Relaxed),
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CET validation for context_switch
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies that TCB shadow stack token is valid prior to a context switch.
-///
-/// Called from `switch_context()` to validate that the next thread
-/// has a valid CET token (ROP/JOP prevention).
-///
-/// Returns `true` if thread has CET enabled AND a valid token.
-#[inline(always)]
-pub fn validate_thread_cet(tcb: &ThreadControlBlock) -> bool {
-    // SAFETY: read-only access to _cold_reserve, no modification.
-    unsafe {
-        let flags = tcb_read_cold_u8(tcb, OFF_CET_FLAGS);
-        if flags & CET_FLAG_ENABLED == 0 {
-            return true; // CET not enabled for this thread — acceptable (kthreads, etc.)
-        }
-        // CET enabled: verify that token is present
-        let token = tcb_read_cold_u64(tcb, OFF_SHADOW_STACK_TOKEN);
-        token != 0 && (token & 0x1) != 0 // busy bit must be 1
-    }
 }

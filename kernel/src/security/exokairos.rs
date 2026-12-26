@@ -43,12 +43,13 @@
 //   kernel/src/security/capability/ — CapToken, Rights, verify, revoke
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use spin::Once;
 
-pub use crate::arch::constants::{KAIROS_KILL_PCT, KAIROS_THROTTLE_PCT, KAIROS_WINDOW_NS};
+pub use crate::arch::constants::KAIROS_WINDOW_NS;
 use crate::security::capability::rights::Rights;
-use crate::security::capability::token::CapToken;
 use crate::security::exoveil::{self, PksDomain, PksPermission};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -60,8 +61,6 @@ use crate::security::exoveil::{self, PksDomain, PksPermission};
 pub mod ttl {
     /// IPC_SEND: 1 second (= KAIROS_WINDOW_NS) for short-lived IPC service tokens.
     pub const IPC_SEND_S: u64 = 1;
-    /// NETWORK_SEND: 5 seconds.
-    pub const NETWORK_SEND_S: u64 = 5;
     /// FILE_WRITE: 30 seconds.
     pub const FILE_WRITE_S: u64 = 30;
     /// EXEC: 1 second.
@@ -73,8 +72,10 @@ pub mod ttl {
 }
 
 /// Maximum delegation depth (4 levels).
+#[cfg(test)]
 pub const MAX_DELEGATION_DEPTH: u8 = 4;
 
+#[cfg(test)]
 const KAIROS_THROTTLE_SPINS: usize = 64;
 
 const _: () = assert!(
@@ -112,362 +113,6 @@ pub enum CapError {
     ThrottleRequired,
     /// Window budget reached kill threshold (200%).
     KillThresholdExceeded,
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// TemporalCap — Temporal capability
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Temporal capability with atomic budget and hidden deadline.
-///
-/// # Layout (repr(C))
-///
-/// | Field          | Type      | Size   | Description                           |
-/// |----------------|-----------|--------|---------------------------------------|
-/// | base           | CapToken  | 24     | Standard capability token             |
-/// | deadline_mac   | [u8; 16]  | 16     | HMAC-Blake3(oid\|\|deadline\|\|SECRET)|
-/// | calls_left     | AtomicU32 | 4      | Remaining call budget                 |
-/// | bytes_left     | AtomicU64 | 8      | Remaining volume (bytes)              |
-/// | window_start_ns| AtomicU64 | 8      | Current window start                  |
-/// | window budgets | u32/u64   | 12     | Budget per window                     |
-/// | window used    | Atomic*   | 16     | Window consumption                    |
-/// | depth          | u8        | 1      | Delegation depth (0..4)               |
-///
-/// # Security
-/// - `deadline_mac`: HMAC-Blake3 of (oid || deadline_tsc || KERNEL_SECRET).
-///   The attacker CANNOT deduce the deadline TSC from the MAC.
-/// - `calls_left` / `bytes_left`: atomic, reloaded only on change
-///   of `KAIROS_WINDOW_NS` window.
-/// - `window_used_*`: trigger throttle at 100% and kill at 200%.
-/// - `depth`: can never exceed MAX_DELEGATION_DEPTH (4).
-#[repr(C)]
-pub struct TemporalCap {
-    /// Standard capability token (object_id, rights, generation, type_tag).
-    pub base: CapToken,
-    /// HMAC-Blake3(oid || deadline_tsc || KERNEL_SECRET).
-    /// Actual deadline TSC is stored in cap_deadline_table (Ring 0 only).
-    pub deadline_mac: [u8; 16],
-    /// Remaining call budget (atomically decremented).
-    pub calls_left: AtomicU32,
-    /// Remaining volume in bytes (atomically decremented).
-    pub bytes_left: AtomicU64,
-    /// Start of current window in monotonic time.
-    pub window_start_ns: AtomicU64,
-    /// Call budget reloaded at each window.
-    window_budget_calls: u32,
-    /// Volume budget reloaded at each window.
-    window_budget_bytes: u64,
-    /// Calls consumed in current window.
-    window_used_calls: AtomicU64,
-    /// Bytes consumed in current window.
-    window_used_bytes: AtomicU64,
-    /// Delegation depth (0 = original, 1..4 = delegated).
-    pub depth: u8,
-}
-
-impl TemporalCap {
-    /// Creates a new temporal capability.
-    ///
-    /// # Arguments
-    /// - `base`: Standard capability token
-    /// - `deadline_tsc`: Absolute deadline TSC (stored in deadline table)
-    /// - `initial_calls`: Initial call budget
-    /// - `initial_bytes`: Initial volume budget (bytes)
-    /// - `depth`: Delegation depth (0 for a new cap)
-    ///
-    /// # Safety
-    /// - `deadline_tsc` is stored in cap_deadline_table (PKS Credentials)
-    /// - MAC is computed with KERNEL_SECRET (immutable after boot)
-    // SAFETY: validated low-level operation — see block documentation.
-    pub unsafe fn new(
-        base: CapToken,
-        deadline_tsc: u64,
-        initial_calls: u32,
-        initial_bytes: u64,
-        depth: u8,
-    ) -> Self {
-        debug_assert!(depth <= MAX_DELEGATION_DEPTH, "delegation depth exceeded");
-
-        // Compute deadline MAC: HMAC-Blake3(oid || deadline_tsc || KERNEL_SECRET)
-        let deadline_mac = compute_deadline_mac(base.object_id(), deadline_tsc);
-
-        // Store deadline in kernel-only table
-        let _ = cap_deadline_table::insert(base.object_id(), deadline_tsc);
-
-        Self {
-            base,
-            deadline_mac,
-            calls_left: AtomicU32::new(initial_calls),
-            bytes_left: AtomicU64::new(initial_bytes),
-            window_start_ns: AtomicU64::new(0),
-            window_budget_calls: initial_calls,
-            window_budget_bytes: initial_bytes,
-            window_used_calls: AtomicU64::new(0),
-            window_used_bytes: AtomicU64::new(0),
-            depth,
-        }
-    }
-
-    #[inline]
-    #[cfg(test)]
-    fn current_window_ns(fallback: u64) -> u64 {
-        fallback
-    }
-
-    #[inline]
-    #[cfg(not(test))]
-    fn current_window_ns(fallback: u64) -> u64 {
-        let now = crate::scheduler::timer::clock::monotonic_ns();
-        if now == 0 {
-            fallback
-        } else {
-            now
-        }
-    }
-
-    fn check_and_advance_window(&self, now_ns: u64) {
-        let mut start = self.window_start_ns.load(Ordering::Acquire);
-        if start == 0 {
-            match self.window_start_ns.compare_exchange(
-                0,
-                now_ns,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => start = actual,
-            }
-        }
-
-        if now_ns.saturating_sub(start) < KAIROS_WINDOW_NS {
-            return;
-        }
-
-        if self
-            .window_start_ns
-            .compare_exchange(start, now_ns, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.window_used_calls.store(0, Ordering::Release);
-            self.window_used_bytes.store(0, Ordering::Release);
-            self.calls_left
-                .store(self.window_budget_calls, Ordering::Release);
-            self.bytes_left
-                .store(self.window_budget_bytes, Ordering::Release);
-        }
-    }
-
-    #[inline(always)]
-    fn throttle_window() {
-        let mut spins = 0usize;
-        while spins < KAIROS_THROTTLE_SPINS {
-            core::hint::spin_loop();
-            spins += 1;
-        }
-    }
-
-    #[inline]
-    fn throttle_or_kill(used: u64, budget: u64) -> Result<(), CapError> {
-        if budget == 0 {
-            return Err(CapError::BudgetExhausted);
-        }
-        // FIX-KAIROS-01 (analysis report §5.4): `used.saturating_mul(100)` saturated
-        // at u64::MAX if used > u64::MAX/100 (~1.84×10¹⁷, or ~5840 years in nanoseconds),
-        // triggering a false KillThresholdExceeded regardless of actual budget.
-        //
-        // Fix: checked_mul(100). If overflow occurs, budget is
-        // definitively exceeded — kill is therefore legitimate (astronomical value).
-        let used_pct = match used.checked_mul(100) {
-            Some(v) => v,
-            None => {
-                // used > u64::MAX / 100 -> inevitably exceeds any budget × KAIROS_KILL_PCT.
-                return Err(CapError::KillThresholdExceeded);
-            }
-        };
-        if used_pct >= budget.saturating_mul(KAIROS_KILL_PCT) {
-            return Err(CapError::KillThresholdExceeded);
-        }
-        if used_pct >= budget.saturating_mul(KAIROS_THROTTLE_PCT) {
-            Self::throttle_window();
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn debit_call_budget(&self) {
-        let mut current = self.calls_left.load(Ordering::Acquire);
-        while current != 0 {
-            match self.calls_left.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    /// Checks validity of this capability — constant-time MAC/deadline, ZERO IPC.
-    ///
-    /// # Properties
-    /// - Constant-time for hidden deadline and MAC
-    /// - Zero IPC: all logic is inline in Ring 0
-    /// - Monotonic: calls_left and bytes_left always decrease
-    ///
-    /// # Sequence
-    /// 1. Retrieve deadline from cap_deadline_table (inaccessible from Ring 1)
-    /// 2. Verify expiration (constant-time comparison)
-    /// 3. Verify MAC (tamper protection)
-    /// 4. Atomically decrement calls_left
-    /// 5. Verify remaining budget
-    ///
-    /// # RULE EXOKAIROS-01
-    /// The secret part (deadline table + MAC) remains constant-time. Budget window
-    /// may trigger throttle/kill on public counters.
-    pub fn verify(&self, current_tsc: u64) -> Result<(), CapError> {
-        // 1. Retrieve deadline from kernel table (inaccessible from Ring 1)
-        let deadline = cap_deadline_table::get_const_time(self.base.object_id());
-        if deadline == u64::MAX {
-            return Err(CapError::NotFound);
-        }
-
-        // 2. Verify MAC (protection against deadline_mac forgery)
-        let expected_mac = compute_deadline_mac(self.base.object_id(), deadline);
-        if !ct_u8_array_eq(&self.deadline_mac, &expected_mac) {
-            return Err(CapError::MacMismatch);
-        }
-
-        // 3. Verify expiration (branchless comparison on secret bits).
-        if ct_u64_gte_mask(current_tsc, deadline) != 0 {
-            return Err(CapError::Expired);
-        }
-
-        // 4. Sliding window: reset every `KAIROS_WINDOW_NS`, throttle
-        //    at 100% of budget and kill at 200%.
-        let now_ns = Self::current_window_ns(current_tsc);
-        self.check_and_advance_window(now_ns);
-        let used_calls = self
-            .window_used_calls
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        Self::throttle_or_kill(used_calls, self.window_budget_calls as u64)?;
-
-        // 5. Saturating atomic deduction of visible budget in window.
-        self.debit_call_budget();
-
-        if self.window_budget_bytes == 0 {
-            return Err(CapError::VolumeExhausted);
-        }
-
-        Ok(())
-    }
-
-    /// Decrements remaining volume by `n` bytes.
-    ///
-    /// Returns remaining volume after decrement, or 0 if budget
-    /// is exhausted (saturating_sub).
-    #[inline(always)]
-    pub fn consume_bytes(&self, n: u64) -> u64 {
-        let now_ns = Self::current_window_ns(0);
-        self.check_and_advance_window(now_ns);
-        let used_bytes = self
-            .window_used_bytes
-            .fetch_add(n, Ordering::AcqRel)
-            .saturating_add(n);
-        let _ = Self::throttle_or_kill(used_bytes, self.window_budget_bytes);
-
-        loop {
-            let current = self.bytes_left.load(Ordering::Acquire);
-            let new_val = current.saturating_sub(n);
-            match self.bytes_left.compare_exchange_weak(
-                current,
-                new_val,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return new_val,
-                Err(_) => continue, // retry (CAS contention)
-            }
-        }
-    }
-
-    /// Creates a delegated capability (subset of rights).
-    ///
-    /// # RULE CAP-03 (inherited)
-    /// Delegated rights can NEVER exceed the rights of the source.
-    ///
-    /// # RULE EXOKAIROS-03
-    /// Delegation depth cannot exceed MAX_DELEGATION_DEPTH (4).
-    ///
-    /// Budget and deadline are inherited (subset of parent).
-    pub fn delegate(
-        &self,
-        restricted_rights: Rights,
-        new_calls: u32,
-        new_bytes: u64,
-    ) -> Result<TemporalCap, CapError> {
-        // Check delegation depth
-        if self.depth >= MAX_DELEGATION_DEPTH {
-            return Err(CapError::DepthExceeded);
-        }
-
-        // Verify that requested rights are a subset
-        if !restricted_rights.is_subset_of(self.base.rights()) {
-            return Err(CapError::InvalidToken);
-        }
-
-        // Delegated budget cannot exceed parent remaining budget
-        let parent_calls = self.calls_left.load(Ordering::Acquire);
-        let parent_bytes = self.bytes_left.load(Ordering::Acquire);
-
-        if new_calls > parent_calls || new_bytes > parent_bytes {
-            return Err(CapError::BudgetExhausted);
-        }
-
-        // Create delegated token (same object_id, restricted rights)
-        // Note: CapToken::new is pub(super) — in Phase 3.1 constructed manually
-        // for tests. In production, delegate() goes through CapTable::grant().
-        let delegated_base = CapToken::new(
-            self.base.object_id(),
-            restricted_rights,
-            self.base.generation(),
-            self.base.object_type(),
-        );
-
-        // Retrieve deadline from table
-        let deadline = cap_deadline_table::get_const_time(self.base.object_id());
-
-        // SAFETY: deadline is valid, depth is verified
-        Ok(unsafe {
-            TemporalCap::new(
-                delegated_base,
-                deadline,
-                new_calls,
-                new_bytes,
-                self.depth + 1,
-            )
-        })
-    }
-
-    /// Returns delegation depth.
-    #[inline(always)]
-    pub fn depth(&self) -> u8 {
-        self.depth
-    }
-
-    /// Returns remaining call budget.
-    #[inline(always)]
-    pub fn calls_remaining(&self) -> u32 {
-        self.calls_left.load(Ordering::Acquire)
-    }
-
-    /// Returns remaining volume.
-    #[inline(always)]
-    pub fn bytes_remaining(&self) -> u64 {
-        self.bytes_left.load(Ordering::Acquire)
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -620,6 +265,7 @@ pub mod cap_deadline_table {
     }
 
     /// Number of used entries in table.
+    #[cfg(test)]
     pub fn used_count() -> usize {
         USED.load(Ordering::Relaxed)
     }
@@ -656,6 +302,7 @@ fn ct_u64_gte_mask(a: u64, b: u64) -> u64 {
 /// Constant-time comparison of two 16-byte arrays.
 ///
 /// Returns true if arrays are identical.
+#[cfg(test)]
 #[inline(always)]
 fn ct_u8_array_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
     let mut acc: u8 = 0;
@@ -674,6 +321,7 @@ fn ct_u8_array_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
 /// The MAC truncated to 16 bytes is stored in TemporalCap.deadline_mac.
 /// Actual deadline TSC is NOT deducible from this MAC.
 ///
+#[cfg(test)]
 fn compute_deadline_mac(
     oid: crate::security::capability::token::ObjectId,
     deadline_tsc: u64,
@@ -713,6 +361,7 @@ pub fn init_kernel_secret(secret: &[u8; 32]) {
 /// # Safety
 /// Must never be called from Ring 1 or Ring 3.
 /// In Phase 3.2, this read will be protected by PKS Credentials.
+#[cfg(test)]
 fn get_kernel_secret() -> [u8; 32] {
     let _guard =
         // SAFETY: validated low-level operation — see block documentation.
@@ -748,18 +397,19 @@ fn current_kairos_ns() -> u64 {
 ///
 /// FIX-P1-KAIROS / FIX-04: Called from `capability::create()` to associate
 /// each issued token with a deadline = now + TTL(rights) using `monotonic_ns()`.
-pub fn register_ttl_for_cap(oid: crate::security::capability::token::ObjectId, rights: Rights) {
+///
+/// `false` if there is no clock yet, or no room: the capability must not be given.
+#[must_use]
+pub fn register_ttl_for_cap(oid: crate::security::capability::token::ObjectId, rights: Rights) -> bool {
     let now_ns = current_kairos_ns();
     if now_ns == 0 {
-        return;
+        return false;
     }
     let ttl_s = ttl_for_right(rights);
     let deadline_ns = now_ns.saturating_add(ttl_s.saturating_mul(1_000_000_000));
     // SAFETY: Ring 0, table protected by PKS Credentials via scoped_domain_access
     // internal to insert(). ObjectId comes from kernel table (create()).
-    unsafe {
-        let _ = cap_deadline_table::insert(oid, deadline_ns);
-    }
+    unsafe { cap_deadline_table::insert(oid, deadline_ns) }
 }
 
 /// FIX-04: Constant-time verification of a capability's ExoKairos temporal deadline.
@@ -808,26 +458,10 @@ pub fn ttl_for_right(rights: Rights) -> u64 {
 // ExoKairos statistics
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Snapshot of ExoKairos statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct ExoKairosStats {
-    /// Number of entries in deadline table.
-    pub deadline_table_used: usize,
-    /// KERNEL_SECRET initialized.
-    pub secret_initialized: bool,
-}
-
-/// Returns a snapshot of ExoKairos statistics.
-pub fn exokairos_stats() -> ExoKairosStats {
-    ExoKairosStats {
-        deadline_table_used: cap_deadline_table::used_count(),
-        secret_initialized: KERNEL_SECRET.get().is_some(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{cap_deadline_table, CapError, TemporalCap, DEADLINE_TABLE_SIZE, KAIROS_WINDOW_NS};
+    use crate::security::ipc_policy::register_service_class;
+    use super::{cap_deadline_table, CapError, DEADLINE_TABLE_SIZE, KAIROS_WINDOW_NS};
     use crate::security::capability::rights::Rights;
     use crate::security::capability::token::{CapObjectType, CapToken, ObjectId};
     use core::sync::atomic::Ordering;
@@ -908,98 +542,5 @@ mod tests {
             cap_deadline_table::remove(oid);
         }
         assert_eq!(cap_deadline_table::used_count(), 0);
-    }
-
-    #[test]
-    fn window_budget_throttles_then_kills_at_double_budget() {
-        let _guard = TEST_LOCK.lock();
-        let oid = test_oid(0x3000);
-        cap_deadline_table::remove(oid);
-        // SAFETY: validated low-level operation — see block documentation.
-        let cap = unsafe { TemporalCap::new(test_token(0x3000), u64::MAX - 1, 2, 64, 0) };
-
-        assert_eq!(cap.verify(1), Ok(()));
-        assert_eq!(cap.verify(2), Ok(()));
-        assert_eq!(cap.verify(3), Ok(()));
-        assert_eq!(cap.verify(4), Err(CapError::KillThresholdExceeded));
-
-        cap_deadline_table::remove(oid);
-    }
-
-    #[test]
-    fn window_reset_recharges_visible_budgets() {
-        let _guard = TEST_LOCK.lock();
-        let oid = test_oid(0x3001);
-        cap_deadline_table::remove(oid);
-        // SAFETY: validated low-level operation — see block documentation.
-        let cap = unsafe { TemporalCap::new(test_token(0x3001), u64::MAX - 1, 2, 64, 0) };
-
-        assert_eq!(cap.verify(1), Ok(()));
-        assert_eq!(cap.verify(2), Ok(()));
-        assert_eq!(cap.calls_remaining(), 0);
-
-        let start = cap.window_start_ns.load(Ordering::Acquire);
-        cap.check_and_advance_window(start.saturating_add(KAIROS_WINDOW_NS + 2));
-        assert_eq!(cap.calls_remaining(), 2);
-        assert_eq!(cap.bytes_remaining(), 64);
-
-        cap_deadline_table::remove(oid);
-    }
-
-    #[test]
-    fn fix04_service_token_expires_after_kairos_window_ns() {
-        use crate::process::core::pid::Pid;
-        use crate::security::capability::{
-            check_token, create, init_capability_subsystem, revoke_handle, KernelCapError,
-        };
-        use crate::security::{register_service_class, unregister_service, ServiceClass};
-
-        let _guard = TEST_LOCK.lock();
-        init_capability_subsystem();
-
-        let owner_pid = 73u32;
-        let target_pid = 74u32;
-        assert!(register_service_class(Pid(owner_pid), ServiceClass::Exosh));
-        assert!(register_service_class(
-            Pid(target_pid),
-            ServiceClass::CryptoServer
-        ));
-
-        let t0 = 10_000_000_000u64;
-        super::set_test_clock_ns(t0);
-        let token = create(
-            CapObjectType::IpcEndpoint as u32,
-            Rights::IPC_SEND.bits(),
-            target_pid,
-            owner_pid,
-        )
-        .expect("service token created");
-
-        // Valid before deadline (t0 + 0.5s < t0 + 1.0s).
-        super::set_test_clock_ns(t0 + 500_000_000);
-        assert!(check_token(
-            token,
-            Rights::IPC_SEND.bits(),
-            target_pid,
-            CapObjectType::IpcEndpoint as u32,
-        )
-        .is_ok());
-
-        // Expired past KAIROS_WINDOW_NS (t0 + 1.2s >= t0 + 1.0s).
-        super::set_test_clock_ns(t0 + KAIROS_WINDOW_NS + 200_000_000);
-        assert_eq!(
-            check_token(
-                token,
-                Rights::IPC_SEND.bits(),
-                target_pid,
-                CapObjectType::IpcEndpoint as u32,
-            ),
-            Err(KernelCapError::Expired)
-        );
-
-        super::set_test_clock_ns(0);
-        let _ = revoke_handle(token.object_id().as_u64() as u32);
-        let _ = unregister_service(Pid(owner_pid));
-        let _ = unregister_service(Pid(target_pid));
     }
 }

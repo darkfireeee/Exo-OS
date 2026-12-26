@@ -41,21 +41,6 @@ pub enum TrustLevel {
     System = 5,
 }
 
-impl TrustLevel {
-    /// Returns the maximum level granted to a child thread (inheritance).
-    pub fn inherit(self) -> Self {
-        // A child cannot be more trusted than its parent
-        match self {
-            Self::System => Self::Trusted, // child of System = max Trusted
-            Self::Kernel => Self::Trusted,
-            Self::Trusted => Self::Normal,
-            Self::Normal => Self::Normal,
-            Self::Restricted => Self::Restricted,
-            Self::Untrusted => Self::Untrusted,
-        }
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // PrincipalId — principal identity
 // ─────────────────────────────────────────────────────────────────────────────
@@ -73,20 +58,6 @@ pub struct PrincipalId {
     pub tid: u32,
     /// PID namespace (namespace isolation).
     pub ns_id: u32,
-}
-
-impl PrincipalId {
-    pub const ROOT: Self = Self {
-        uid: 0,
-        gid: 0,
-        pid: 0,
-        tid: 0,
-        ns_id: 0,
-    };
-
-    pub fn is_root(&self) -> bool {
-        self.uid == 0
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -148,23 +119,12 @@ unsafe impl Sync for SecurityContext {}
 
 impl SecurityContext {
     /// Creates a context for a normal thread.
+    #[cfg(test)]
     pub fn new_normal(principal: PrincipalId) -> Self {
         Self {
             principal,
             trust_level: AtomicU32::new(TrustLevel::Normal as u32),
             label: SecurityLabel::user_default(),
-            restrictions: AtomicU64::new(0),
-            denied_count: AtomicU64::new(0),
-            allowed_count: AtomicU64::new(0),
-        }
-    }
-
-    /// Creates a context for a kernel thread.
-    pub fn new_kernel(principal: PrincipalId) -> Self {
-        Self {
-            principal,
-            trust_level: AtomicU32::new(TrustLevel::Kernel as u32),
-            label: SecurityLabel::kernel(),
             restrictions: AtomicU64::new(0),
             denied_count: AtomicU64::new(0),
             allowed_count: AtomicU64::new(0),
@@ -211,37 +171,10 @@ impl SecurityContext {
         }
     }
 
-    /// Downgrades the trust level — RULE ZT-02.
-    /// Can NOT increase the level (race-free atomic CAS).
-    pub fn downgrade(&self, new_level: TrustLevel) {
-        let target = new_level as u32;
-        let _ = self.trust_level.fetch_update(
-            Ordering::Release,
-            Ordering::Acquire,
-            |curr| {
-                if target < curr {
-                    Some(target)
-                } else {
-                    None
-                }
-            },
-        );
-    }
-
     /// Returns the security label.
     #[inline(always)]
     pub fn label(&self) -> SecurityLabel {
         self.label
-    }
-
-    /// Enables a restriction.
-    pub fn add_restriction(&self, flag: u64) {
-        self.restrictions.fetch_or(flag, Ordering::Release);
-    }
-
-    /// Removes a restriction (reserved for authorized escalation operations).
-    pub fn remove_restriction(&self, flag: u64) {
-        self.restrictions.fetch_and(!flag, Ordering::Release);
     }
 
     /// Checks if a restriction is active.
@@ -261,32 +194,4 @@ impl SecurityContext {
     pub(super) fn record_allow(&self) {
         self.allowed_count.fetch_add(1, Ordering::Relaxed);
     }
-
-    /// Creates a child context with inherited level (RULE ZT-03).
-    pub fn derive_child(&self, child_principal: PrincipalId) -> SecurityContext {
-        let child_trust = self.trust_level().inherit();
-        SecurityContext {
-            principal: child_principal,
-            trust_level: AtomicU32::new(child_trust as u32),
-            label: self.label.inherit(),
-            restrictions: AtomicU64::new(self.restrictions.load(Ordering::Relaxed)),
-            denied_count: AtomicU64::new(0),
-            allowed_count: AtomicU64::new(0),
-        }
-    }
-
-    /// Statistics snapshot.
-    pub fn stats(&self) -> ContextStats {
-        ContextStats {
-            denied: self.denied_count.load(Ordering::Relaxed),
-            allowed: self.allowed_count.load(Ordering::Relaxed),
-        }
-    }
-}
-
-/// Context statistics snapshot.
-#[derive(Debug, Clone, Copy)]
-pub struct ContextStats {
-    pub denied: u64,
-    pub allowed: u64,
 }

@@ -15,10 +15,6 @@ use crate::syscall::validation::write_user_typed;
 use pci_types::PciAddress;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Handlers GI-03 Drivers (530–549)
-// ─────────────────────────────────────────────────────────────────────────────
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Helpers for DMA/PCI (reusable)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1034,13 +1030,10 @@ pub use exo_wire::display::FramebufferInfoWire;
 static FB_INFO_AUTHORIZED_PID: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-#[inline]
 fn is_framebuffer_info_authorized(
     caller_pid: u32,
     caller_class: crate::security::ServiceClass,
     caller_restrictions: u64,
-    is_init_root_child: bool,
-    pcb_name: &[u8],
 ) -> Result<(), i64> {
     use crate::security::zero_trust::restriction_flags;
     use crate::security::ServiceClass;
@@ -1052,27 +1045,10 @@ fn is_framebuffer_info_authorized(
     if (caller_restrictions & forbidden) != 0 {
         return Err(EPERM);
     }
-    if matches!(
-        caller_class,
-        ServiceClass::FbServer | ServiceClass::InitServer
-    ) {
-        return Ok(());
+    match caller_class {
+        ServiceClass::FbServer | ServiceClass::InitServer => Ok(()),
+        _ => Err(EACCES),
     }
-    if is_init_root_child {
-        let len = pcb_name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(pcb_name.len());
-        let n = &pcb_name[..len];
-        if n.starts_with(b"fb_server")
-            || n.starts_with(b"fb-server")
-            || n.starts_with(b"exo-fb-server")
-            || n.starts_with(b"exo_fb_server")
-        {
-            return Ok(());
-        }
-    }
-    Err(EACCES)
 }
 
 pub fn sys_framebuffer_info(out_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -1080,22 +1056,7 @@ pub fn sys_framebuffer_info(out_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     let caller_class = crate::security::service_class_of(Pid(caller_pid));
     let caller_restrictions = crate::security::zero_trust::process_restrictions(caller_pid);
-    let (is_init_root_child, name_snap) = crate::process::core::registry::PROCESS_REGISTRY
-        .find_by_pid(Pid(caller_pid))
-        .map(|pcb| {
-            (
-                pcb.ppid().0 <= 1 && pcb.creds.lock().euid == 0,
-                pcb.name_snapshot(),
-            )
-        })
-        .unwrap_or((false, [0u8; crate::process::core::pcb::PROCESS_NAME_LEN]));
-    if let Err(errno) = is_framebuffer_info_authorized(
-        caller_pid,
-        caller_class,
-        caller_restrictions,
-        is_init_root_child,
-        &name_snap,
-    ) {
+    if let Err(errno) = is_framebuffer_info_authorized(caller_pid, caller_class, caller_restrictions) {
         return errno;
     }
     // Authorize only the live fb_server; allow a restarted server to reclaim if the old owner died.
@@ -1350,45 +1311,17 @@ mod gi03_alignment_tests {
     }
 
     #[test]
-    fn framebuffer_info_alignment_restricts_pre_register_callers_to_fb_server_binary() {
-        // Registered FbServer and InitServer are authorized.
-        assert_eq!(
-            is_framebuffer_info_authorized(13, ServiceClass::FbServer, 0, false, b""),
-            Ok(())
-        );
-        assert_eq!(
-            is_framebuffer_info_authorized(1, ServiceClass::InitServer, 0, false, b""),
-            Ok(())
-        );
-        // Pre-registration boot path: only direct init root child named fb_server / exo-fb-server.
-        assert_eq!(
-            is_framebuffer_info_authorized(13, ServiceClass::Unknown, 0, true, b"exo-fb-server\0"),
-            Ok(())
-        );
-        assert_eq!(
-            is_framebuffer_info_authorized(13, ServiceClass::Unknown, 0, true, b"fb_server\0"),
-            Ok(())
-        );
-        // Other root children of init (e.g. exosh, audio_server, rogue helper) MUST NOT steal FB_INFO!
-        assert_eq!(
-            is_framebuffer_info_authorized(14, ServiceClass::Unknown, 0, true, b"exosh\0"),
-            Err(EACCES)
-        );
-        assert_eq!(
-            is_framebuffer_info_authorized(16, ServiceClass::AudioServer, 0, true, b"audio_server\0"),
-            Err(EACCES)
-        );
-        // Confined callers rejected with EPERM even if FbServer.
-        assert_eq!(
-            is_framebuffer_info_authorized(
-                13,
-                ServiceClass::FbServer,
-                restriction_flags::SANDBOX_FULL,
-                true,
-                b"fb_server\0"
-            ),
-            Err(EPERM)
-        );
+    fn framebuffer_info_goes_to_the_announced_server_only() {
+        use crate::security::zero_trust::restriction_flags;
+        use crate::security::ServiceClass;
+        assert_eq!(is_framebuffer_info_authorized(13, ServiceClass::FbServer, 0), Ok(()));
+        assert_eq!(is_framebuffer_info_authorized(1, ServiceClass::InitServer, 0), Ok(()));
+        // Whatever the name, the parent or the user of the program is.
+        for class in [ServiceClass::Unknown, ServiceClass::AudioServer, ServiceClass::ExoCompositor] {
+            assert_eq!(is_framebuffer_info_authorized(16, class, 0), Err(EACCES));
+        }
+        for flag in [restriction_flags::SANDBOX_FULL, restriction_flags::NO_RING1_CRITICAL_IPC] {
+            assert_eq!(is_framebuffer_info_authorized(13, ServiceClass::FbServer, flag), Err(EPERM));
+        }
     }
 }
-

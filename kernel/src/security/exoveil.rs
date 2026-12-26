@@ -49,10 +49,6 @@ const MSR_IA32_PKRS: u32 = 0x6E1;
 /// Maximum number of PKS pkeys (pkey 0..15). Intel SDM: 4 bits in PTE bits [62:59].
 const MAX_PKS_KEYS: usize = 16;
 
-/// Default PKRS value: all accessible (all domains = RWX = 0b00).
-#[allow(dead_code)]
-const PKRS_DEFAULT_ALL_ACCESS: u64 = 0x0000_0000_0000_0000;
-
 /// PKRS value with all revoked: all domains = 0b11 (Access Disabled + Write Disabled).
 /// In PKS, each pkey domain has 2 bits (AD=bit0, WD=bit1): 0b11 = 0xF per nibble.
 const PKRS_ALL_REVOKED: u64 = 0xFFFF_FFFF_FFFF_FFFF; // each pair = 0b11 (AUDIT-SEC1)
@@ -144,18 +140,22 @@ impl PksPermission {
 const MAX_EXOVEIL_CPUS: usize = 64;
 
 /// PTE bit shift for Intel PKS 4-bit protection key (bits [62:59]).
+#[cfg(test)]
 pub const PTE_PKEY_SHIFT: u32 = 59;
 /// PTE mask for Intel PKS 4-bit protection key (bits [62:59]).
+#[cfg(test)]
 pub const PTE_PKEY_MASK: u64 = 0xFu64 << PTE_PKEY_SHIFT;
 
 /// FIX-20: Tags a supervisor PTE with the 4-bit PKS protection key of `domain`
 /// (PTE bits `[62:59]`, Intel SDM Vol. 3A §4.6.2.2).
+#[cfg(test)]
 #[inline(always)]
 pub const fn pte_with_pks_domain(pte: u64, domain: PksDomain) -> u64 {
     (pte & !PTE_PKEY_MASK) | (((domain as u32 as u64) & 0xF) << PTE_PKEY_SHIFT)
 }
 
 /// Extracts the 4-bit PKS protection key stored in PTE bits `[62:59]`.
+#[cfg(test)]
 #[inline(always)]
 pub const fn pte_pks_domain(pte: u64) -> u32 {
     ((pte & PTE_PKEY_MASK) >> PTE_PKEY_SHIFT) as u32
@@ -355,25 +355,6 @@ pub unsafe fn restore_domain(domain: PksDomain) {
     }
 }
 
-/// Restores a PKS domain with a specific permission.
-///
-/// # Safety
-/// Same requirements as `restore_domain()`.
-// SAFETY: validated low-level operation — see block documentation.
-pub unsafe fn restore_domain_with_permission(domain: PksDomain, perm: PksPermission) {
-    if !PKS_AVAILABLE.load(Ordering::Acquire) {
-        return;
-    }
-
-    let cur = load_cpu_pkrs(current_cpu_slot());
-    let new_val = apply_domain_permission(cur, domain, perm);
-
-    // SAFETY: Ring 0, PKS supported, valid PKRS value.
-    unsafe {
-        write_pkrs_shadowed(new_val);
-    }
-}
-
 /// Momentarily restores a PKS domain and automatically restores PKRS
 /// on scope exit.
 ///
@@ -520,18 +501,6 @@ pub fn pks_available() -> bool {
     PKS_AVAILABLE.load(Ordering::Acquire)
 }
 
-/// Returns true if ExoVeil has been initialized.
-#[inline(always)]
-pub fn exoveil_initialized() -> bool {
-    EXOVEIL_INITIALIZED.load(Ordering::Acquire)
-}
-
-/// Reads current CPU's PKRS value (per-CPU software shadow, not RDMSR).
-#[inline(always)]
-pub fn current_pkrs() -> u64 {
-    load_cpu_pkrs(current_cpu_slot())
-}
-
 /// Checks if a specific domain is revoked on the current CPU.
 #[inline(always)]
 pub fn is_domain_revoked(domain: PksDomain) -> bool {
@@ -540,79 +509,9 @@ pub fn is_domain_revoked(domain: PksDomain) -> bool {
     perm_bits == PksPermission::Disabled as u64
 }
 
-/// Returns revocation count for a domain (instrumentation).
-#[inline(always)]
-pub fn revoke_count(domain: PksDomain) -> u64 {
-    REVOKE_COUNT[domain.pkey() as usize].load(Ordering::Relaxed)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// TCB Integration — PKRS write into TCB
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Saves current CPU's PKRS value in thread TCB.
-///
-/// Called on context switch OUT (thread preemption).
-///
-/// # Safety
-/// TCB must be valid. Thread is being descheduled.
-#[inline(always)]
-// SAFETY: validated low-level operation — see block documentation.
-pub unsafe fn save_pkrs_to_tcb(tcb: &mut crate::scheduler::core::task::ThreadControlBlock) {
-    tcb.pkrs = load_cpu_pkrs(current_cpu_slot()) as u32;
-}
-
-/// Restores PKRS value from thread TCB.
-///
-/// Called on context switch IN (thread resumption).
-///
-/// # Safety
-/// TCB must be valid. Thread is about to be scheduled.
-#[inline(always)]
-// SAFETY: validated low-level operation — see block documentation.
-pub unsafe fn restore_pkrs_from_tcb(tcb: &crate::scheduler::core::task::ThreadControlBlock) {
-    if !PKS_AVAILABLE.load(Ordering::Acquire) {
-        return;
-    }
-    let pkrs_val = tcb.pkrs as u64;
-    // SAFETY: validated low-level operation — see block documentation.
-    unsafe {
-        write_pkrs_shadowed(pkrs_val);
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // ExoVeil statistics
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Snapshot of ExoVeil statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct ExoVeilStats {
-    /// PKS supported by CPU.
-    pub pks_available: bool,
-    /// ExoVeil initialized.
-    pub initialized: bool,
-    /// Current PKRS value.
-    pub current_pkrs: u64,
-    /// Revocations of Caps domain.
-    pub caps_revokes: u64,
-    /// Revocations of Credentials domain.
-    pub creds_revokes: u64,
-    /// Revocations of TcbHot domain.
-    pub tcbhot_revokes: u64,
-}
-
-/// Returns a snapshot of ExoVeil statistics.
-pub fn exoveil_stats() -> ExoVeilStats {
-    ExoVeilStats {
-        pks_available: PKS_AVAILABLE.load(Ordering::Relaxed),
-        initialized: EXOVEIL_INITIALIZED.load(Ordering::Relaxed),
-        current_pkrs: load_cpu_pkrs(current_cpu_slot()),
-        caps_revokes: REVOKE_COUNT[PksDomain::Caps.pkey() as usize].load(Ordering::Relaxed),
-        creds_revokes: REVOKE_COUNT[PksDomain::Credentials.pkey() as usize].load(Ordering::Relaxed),
-        tcbhot_revokes: REVOKE_COUNT[PksDomain::TcbHot.pkey() as usize].load(Ordering::Relaxed),
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -97,14 +97,3 @@ pub fn dispatch_stats() -> DispatchStats {
         latency_cyc: DISPATCH_LATENCY_CYC.load(Ordering::Relaxed),
     }
 }
-
-/// Resets all dispatch counters to zero.
-/// Used by tests and profiling startup.
-pub fn reset_dispatch_stats() {
-    DISPATCH_TOTAL.store(0, Ordering::Relaxed);
-    DISPATCH_FAST_PATH.store(0, Ordering::Relaxed);
-    DISPATCH_SLOW_PATH.store(0, Ordering::Relaxed);
-    DISPATCH_ENOSYS.store(0, Ordering::Relaxed);
-    DISPATCH_COMPAT.store(0, Ordering::Relaxed);
-    DISPATCH_LATENCY_CYC.store(0, Ordering::Relaxed);
-}

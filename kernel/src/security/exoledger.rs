@@ -62,12 +62,6 @@ const ENTRIES_OF_ONE: usize = 16;
 ///   + prev_hash: [u8;32] (32) + hash: [u8;32] (32) = 136 bytes
 const LEDGER_ENTRY_SIZE: usize = 136;
 
-/// Offset of audit zone in SSR (+0x8000).
-pub const SSR_LOG_AUDIT_OFFSET: u64 = 0x8000;
-
-/// Total size of audit zone (16 KiB).
-pub const SSR_LOG_AUDIT_SIZE: usize = 16 * 1024;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // ActionTag — Audited event types
 // ─────────────────────────────────────────────────────────────────────────────
@@ -111,17 +105,6 @@ pub enum ActionTag {
 }
 
 impl ActionTag {
-    /// Returns true if this action is a P0 event (critical).
-    pub fn is_p0(&self) -> bool {
-        matches!(
-            self,
-            ActionTag::CpViolation { .. }
-                | ActionTag::IommuFault { .. }
-                | ActionTag::HandoffTriggered { .. }
-                | ActionTag::BootSealViolation { .. }
-                | ActionTag::WatchdogExpired { .. }
-        )
-    }
 
     /// Serializes ActionTag into 24 bytes for Blake3 hash.
     /// Format: [type_tag: u64 | field1: u64 | field2: u64]
@@ -229,8 +212,6 @@ pub struct LedgerEntry {
 }
 
 impl LedgerEntry {
-    /// Total entry size (136 bytes).
-    pub const SIZE: usize = LEDGER_ENTRY_SIZE;
 
     /// Creates an empty/zero entry.
     pub const fn zeroed() -> Self {
@@ -271,25 +252,6 @@ const _: () = assert!(
     core::mem::size_of::<LedgerEntry>() == LEDGER_ENTRY_SIZE,
     "LedgerEntry: taille inattendue — doit être 136 bytes"
 );
-
-// ─────────────────────────────────────────────────────────────────────────────
-// AuditHeader — Audit zone header
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// SSR.LOG_AUDIT audit zone header.
-///
-/// Placed at start of zone (+0x0000), before P0 entries.
-#[repr(C)]
-pub struct AuditHeader {
-    /// Format version (1 = v1.0).
-    pub version: u64,
-    /// Total entries written (P0 + ring buffer).
-    pub total_count: u64,
-    /// Last computed Merkle root (for Kernel B verification).
-    pub last_merkle_root: [u8; 32],
-    /// Alignment padding (total header ≈ 48 bytes).
-    pub _reserved: [u8; 16],
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Memory storage — P0 Zone + Ring Buffer
@@ -591,42 +553,11 @@ pub fn exo_ledger_init() {
 // Integrity verification (Kernel B)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Verifies integrity of P0 chain.
-///
-/// Traverses P0 entries and checks that each hash matches
-/// Blake3(entry || prev_hash). Returns the number of valid P0 entries.
-///
-/// Called by Kernel B to verify integrity of P0 zone.
-pub fn verify_p0_integrity() -> Result<usize, LedgerIntegrityError> {
-    let p0_used = P0_USED.load(Ordering::Acquire);
-
-    let mut prev_hash = [0u8; 32]; // genesis hash = zero
-
-    for i in 0..p0_used.min(P0_ZONE_ENTRIES) {
-        // SAFETY: i < p0_used <= P0_ZONE_ENTRIES, read-only.
-        let entry = unsafe { core::ptr::read_volatile(p0_zone_ptr().add(i) as *const LedgerEntry) };
-
-        // Verify chaining: entry prev_hash must match
-        if entry.prev_hash != prev_hash {
-            return Err(LedgerIntegrityError::ChainBroken { entry_idx: i });
-        }
-
-        // Verify entry hash
-        let computed_hash = entry.compute_hash();
-        if entry.hash != computed_hash {
-            return Err(LedgerIntegrityError::HashMismatch { entry_idx: i });
-        }
-
-        prev_hash = entry.hash;
-    }
-
-    Ok(p0_used.min(P0_ZONE_ENTRIES))
-}
-
 /// Verifies the hash of every entry of the ring buffer. The order between them is the business of
 /// [`verify_chain_integrity`].
 ///
 /// Returns number of valid entries in ring buffer.
+#[cfg(test)]
 pub fn verify_ring_integrity() -> Result<usize, LedgerIntegrityError> {
     let mut valid = 0;
     for entry_idx in 0..RING_BUFFER_ENTRIES {
@@ -756,12 +687,14 @@ pub fn p0_entry_hash(idx: usize) -> Option<[u8; 32]> {
 }
 
 /// Total entries written (P0 + ring buffer).
+#[cfg(test)]
 #[inline(always)]
 pub fn total_written() -> u64 {
     TOTAL_WRITTEN.load(Ordering::Acquire)
 }
 
 /// Current global sequence number.
+#[cfg(test)]
 #[inline(always)]
 pub fn current_seq() -> u64 {
     GLOBAL_SEQ.load(Ordering::Acquire)
@@ -770,6 +703,7 @@ pub fn current_seq() -> u64 {
 /// Reads a P0 entry by index.
 ///
 /// Returns None if index is out of bounds or if entry was not written.
+#[cfg(test)]
 pub fn read_p0_entry(idx: usize) -> Option<LedgerEntry> {
     if idx >= P0_USED.load(Ordering::Acquire).min(P0_ZONE_ENTRIES) {
         return None;
@@ -779,6 +713,7 @@ pub fn read_p0_entry(idx: usize) -> Option<LedgerEntry> {
 }
 
 /// Reads a ring buffer entry by index.
+#[cfg(test)]
 pub fn read_ring_entry(idx: usize) -> Option<LedgerEntry> {
     if idx >= RING_BUFFER_ENTRIES {
         return None;
@@ -795,35 +730,6 @@ pub fn read_ring_entry(idx: usize) -> Option<LedgerEntry> {
 // ─────────────────────────────────────────────────────────────────────────────
 // ExoLedger statistics
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Snapshot of ExoLedger statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct ExoLedgerStats {
-    /// Number of used P0 entries.
-    pub p0_used: usize,
-    /// Maximum P0 capacity.
-    pub p0_capacity: usize,
-    /// Total entries written.
-    pub total_written: u64,
-    /// Current global sequence.
-    pub current_seq: u64,
-    /// Ring buffer head.
-    pub ring_head: usize,
-    /// Ring buffer capacity.
-    pub ring_capacity: usize,
-}
-
-/// Returns a snapshot of ExoLedger statistics.
-pub fn exoledger_stats() -> ExoLedgerStats {
-    ExoLedgerStats {
-        p0_used: P0_USED.load(Ordering::Relaxed),
-        p0_capacity: P0_ZONE_ENTRIES,
-        total_written: TOTAL_WRITTEN.load(Ordering::Relaxed),
-        current_seq: GLOBAL_SEQ.load(Ordering::Relaxed),
-        ring_head: RING_HEAD.load(Ordering::Relaxed),
-        ring_capacity: RING_BUFFER_ENTRIES,
-    }
-}
 
 #[cfg(test)]
 mod tests {

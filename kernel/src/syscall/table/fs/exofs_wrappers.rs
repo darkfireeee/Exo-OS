@@ -29,13 +29,14 @@ pub fn sys_exofs_object_set_meta_abi(
     sys_exofs_object_set_meta(args_ptr, cap_token)
 }
 
-/// Checks the disk (`fs/exofs/recovery/check.rs`), and repairs it with `DISK_CHECK_REPAIR`: `root` only.
+/// Checks the disk (`fs/exofs/recovery/check.rs`), and repairs it with `DISK_CHECK_REPAIR`: only with a token for the disk.
 /// Writes what it finds as lines of text. Returns their length, plus `DISK_CHECK_MORE` if it has to
 /// be called again.
 pub fn sys_disk_check(flags: u64, buffer: u64, length: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     use crate::fs::exofs::recovery::check;
     stat_inc(SYS_DISK_CHECK);
-    if !fs_bridge::caller_has_root_creds(current_pid_u32()) {
+    use crate::security::capability::places::{holds, Place};
+    if !fs_bridge::caller_has_root_creds(current_pid_u32()) && !holds(current_pid_u32(), Place::Disk) {
         return EPERM;
     }
     let start = match flags {

@@ -76,11 +76,6 @@ impl ObjectId {
     pub fn as_u64(self) -> u64 {
         self.0
     }
-
-    #[inline(always)]
-    pub fn is_valid(self) -> bool {
-        self.0 != u64::MAX
-    }
 }
 
 impl fmt::Debug for ObjectId {
@@ -142,6 +137,8 @@ pub enum CapObjectType {
     PortalDevice = 15,
     /// Observation Scope (ExoNet V5 K1). Reserved, unused.
     ObservationScope = 16,
+    /// The right to change one part of the system: see `places.rs`.
+    SystemPlace = 17,
 }
 
 impl CapObjectType {
@@ -165,6 +162,7 @@ impl CapObjectType {
             14 => Self::NetworkSession,
             15 => Self::PortalDevice,
             16 => Self::ObservationScope,
+            17 => Self::SystemPlace,
             _ => Self::Invalid,
         }
     }
@@ -248,6 +246,7 @@ impl CapToken {
     }
 
     /// Returns granted rights.
+    #[cfg(test)]
     #[inline(always)]
     pub fn rights(self) -> Rights {
         self.rights
@@ -260,15 +259,10 @@ impl CapToken {
     }
 
     /// Returns object type.
+    #[cfg(test)]
     #[inline(always)]
     pub fn object_type(self) -> CapObjectType {
         self.type_tag
-    }
-
-    /// True if token holds at least requested rights.
-    #[inline(always)]
-    pub fn has_rights(self, required: Rights) -> bool {
-        self.rights.contains(required)
     }
 
     /// True if token is manifestly invalid (ObjectId::INVALID).
@@ -332,14 +326,6 @@ impl Default for CapToken {
 // Global statistics — instrumentation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Snapshot of token statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct TokenStats {
-    pub issued: u64,
-    pub verified: u64,
-    pub denied: u64,
-}
-
 /// Increments verification counter — called from revocation::verify().
 #[inline(always)]
 pub(super) fn stat_verified() {
@@ -350,15 +336,6 @@ pub(super) fn stat_verified() {
 #[inline(always)]
 pub(super) fn stat_denied() {
     TOKENS_DENIED.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Reads a coherent snapshot (each counter read independently — acceptable for perf monitoring).
-pub fn read_stats() -> TokenStats {
-    TokenStats {
-        issued: TOKENS_ISSUED.load(Ordering::Relaxed),
-        verified: TOKENS_VERIFIED.load(Ordering::Relaxed),
-        denied: TOKENS_DENIED.load(Ordering::Relaxed),
-    }
 }
 
 #[cfg(test)]

@@ -130,22 +130,6 @@ impl SecurityLabel {
         }
     }
 
-    /// Public label: Public + Low integrity.
-    pub const fn public() -> Self {
-        Self {
-            confidentiality: ConfidentialityLevel::Public,
-            integrity: IntegrityLevel::Low,
-        }
-    }
-
-    /// Label for a system driver: Confidential + High.
-    pub const fn driver() -> Self {
-        Self {
-            confidentiality: ConfidentialityLevel::Confidential,
-            integrity: IntegrityLevel::High,
-        }
-    }
-
     /// Creates a label with specified levels.
     pub const fn new(c: ConfidentialityLevel, i: IntegrityLevel) -> Self {
         Self {
@@ -167,27 +151,6 @@ impl SecurityLabel {
     pub fn can_write(self, object: SecurityLabel) -> bool {
         ConfidentialityLevel::can_write(self.confidentiality, object.confidentiality)
             && IntegrityLevel::can_write(self.integrity, object.integrity)
-    }
-
-    /// Domination: self dominates object (≥ on both axes).
-    #[inline(always)]
-    pub fn dominates(self, other: SecurityLabel) -> bool {
-        self.confidentiality >= other.confidentiality && self.integrity >= other.integrity
-    }
-
-    /// Inherited label for a child — conservative (takes the minimum).
-    pub fn inherit(self) -> Self {
-        // Child takes the minimum on both axes (principle of least privilege)
-        Self {
-            confidentiality: match self.confidentiality {
-                ConfidentialityLevel::TopSecret => ConfidentialityLevel::Secret,
-                other => other,
-            },
-            integrity: match self.integrity {
-                IntegrityLevel::Critical => IntegrityLevel::High,
-                other => other,
-            },
-        }
     }
 
     /// Compact encoding into u16 for storage.

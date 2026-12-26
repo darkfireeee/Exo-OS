@@ -177,6 +177,28 @@ pub fn peer_restrictions(pid: u32) -> u32 {
     }
 }
 
+/// A server that takes its orders from one other server. The kernel lets others write to it too: `init`, that looks after it,
+/// or those of another driver of the same class.
+pub struct OnlyFrom {
+    class: u8,
+    /// Who has been recognized: the kernel is not asked at each message.
+    known: u32,
+}
+
+impl OnlyFrom {
+    pub const fn new(class: u8) -> Self {
+        Self { class, known: 0 }
+    }
+
+    /// `is_first`: this message starts a conversation. The number of a server that has ended may belong to another one now.
+    pub fn accepts(&mut self, sender_pid: u32, is_first: bool) -> bool {
+        if is_first || sender_pid != self.known {
+            self.known = if sender_pid != 0 && peer_service_class(sender_pid) == self.class { sender_pid } else { 0 };
+        }
+        self.known != 0
+    }
+}
+
 /// A number that the process `pid` has and that no other one ever gets, unlike `pid`. `None` once it has ended, and for
 /// callers that are not services of the system.
 #[inline]
@@ -193,19 +215,26 @@ pub fn peer_identity(pid: u32) -> Option<u64> {
     }
 }
 
-/// Order `4` of `SYS_EXO_SHIELD_DRAIN`: a service tells `exo_shield` about one of its clients.
-const SHIELD_REPORT: u64 = 4;
-/// It has used the key of another client.
-pub const SHIELD_REPORT_KEY_OF_ANOTHER: u32 = 0xC401;
+/// `exo_shield`, for the shell of the console, the desktop and `init`. Its answers have a status, then 56 bytes.
+pub const SHIELD_ENDPOINT: u64 = 10;
+/// How many alerts there are, how many programs are confined, how many events were heard and lost, and the time.
+pub const SHIELD_STATUS: u32 = 1;
+/// The alert of this rank, the newest first (`exo_shield::judge::Alert`).
+pub const SHIELD_LINE: u32 = 2;
+/// Gives its rights back to a program. Only for `init`, that asks for the password of the administrator.
+pub const SHIELD_RELEASE: u32 = 3;
 
 /// Tells `exo_shield` what the client `pid` has tried, through the kernel: it never waits, and the report cannot be
-/// forged by a program. Only the crypto server may.
+/// forged by a program. From the crypto server: it has used the key of another client. From the network server: nobody
+/// answers at the place `what`, a number made from the address and the port.
 #[inline]
-pub fn report_to_shield(pid: u32, what: u32) {
+pub fn report_to_shield(pid: u32, what: u64) {
     #[cfg(any(target_os = "none", target_os = "exo"))]
     {
-        // SAFETY: scalar arguments. A refusal changes nothing for the caller, that has already said no to its client.
-        let _ = unsafe { syscall3(SYS_EXO_SHIELD_DRAIN, 0, what as u64, SHIELD_REPORT << 32 | pid as u64) };
+        /// A service tells `exo_shield` about one of its clients.
+        const SHIELD_REPORT: u64 = 4;
+        // SAFETY: scalar arguments. A refusal changes nothing for the caller, that has already answered its client.
+        let _ = unsafe { syscall3(SYS_EXO_SHIELD_DRAIN, 0, what, SHIELD_REPORT << 32 | pid as u64) };
     }
     #[cfg(not(any(target_os = "none", target_os = "exo")))]
     let _ = (pid, what);
@@ -236,6 +265,45 @@ pub fn endpoint_owner_pid(endpoint: u64) -> Option<u32> {
     }
 }
 
+/// Sees that a server has been started again: it knows nothing any more about this program, which has to introduce itself again.
+pub struct ServerWatch {
+    endpoint: u64,
+    identity: u64,
+    next_look_ms: u64,
+}
+
+impl ServerWatch {
+    pub const fn new(endpoint: u64) -> Self {
+        Self { endpoint, identity: 0, next_look_ms: 0 }
+    }
+
+    /// To be asked in each turn of a loop: it looks once a second.
+    pub fn has_restarted(&mut self) -> bool {
+        let now = monotonic_ms();
+        if now < self.next_look_ms {
+            return false;
+        }
+        self.next_look_ms = now + 1000;
+        let Some(identity) = endpoint_owner_pid(self.endpoint).and_then(peer_identity) else { return false };
+        let before = core::mem::replace(&mut self.identity, identity);
+        before != 0 && before != identity
+    }
+}
+
+/// Milliseconds since the start of the machine.
+pub fn monotonic_ms() -> u64 {
+    const CLOCK_MONOTONIC: u64 = 1;
+    let mut time = [0i64; 2];
+    #[cfg(any(target_os = "none", target_os = "exo"))]
+    // SAFETY: `time` has the two words that the kernel writes.
+    unsafe {
+        syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, time.as_mut_ptr() as u64);
+    }
+    #[cfg(not(any(target_os = "none", target_os = "exo")))]
+    let _ = (&mut time, CLOCK_MONOTONIC);
+    time[0] as u64 * 1000 + time[1] as u64 / 1_000_000
+}
+
 /// Returns `true` iff `pid` holds one of the kernel-attested `ServiceClass` IDs in `allowed`.
 #[inline]
 pub fn peer_is_any_service(pid: u32, allowed: &[u8]) -> bool {
@@ -251,6 +319,21 @@ pub fn peer_is_any_service(pid: u32, allowed: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+/// Whether a server may answer the process `sender_pid` at the endpoint that it gives, or does not have to answer (0).
+///
+/// The endpoint must be its own. Otherwise a program has a server send a message to another server, which obeys it.
+#[inline]
+pub const fn validate_reply_endpoint(sender_pid: u32, reply_endpoint: u64) -> bool {
+    if reply_endpoint == 0 {
+        return true;
+    }
+    let packed_pid = (reply_endpoint >> 32) as u32;
+    // The highest bit is for the answers to the kernel itself, that has a list of those it waits for.
+    sender_pid != 0
+        && reply_endpoint >> 63 == 0
+        && (packed_pid == sender_pid || reply_endpoint == sender_pid as u64)
 }
 
 /// Sends a fixed-size `#[repr(C)]` reply to `destination` (PID or reply endpoint).
@@ -270,6 +353,70 @@ pub fn send_reply<T>(destination: u64, reply: &T) -> i64 {
             0,
         )
     }
+}
+
+/// What a message to a server that asks for a token can carry: the token takes the end of it.
+pub const TOKEN_MESSAGE_SIZE: usize = IPC_INLINE_PAYLOAD_SIZE - cap::EXO_CAP_TOKEN_WIRE_SIZE;
+
+/// Writes to a server that only listens to those who have a token for it, whose content it wipes once it is sent.
+///
+/// The kernel gives such a token to the services of the system only, for one server and for a second or so. This one is given
+/// back at once. Returns 0, or the error.
+pub fn send_with_token(endpoint: u64, msg_type: u32, content: &[u8], timeout_ms: u64) -> i64 {
+    #[repr(C)]
+    struct Message {
+        sender_pid: u32,
+        msg_type: u32,
+        payload: [u8; TOKEN_MESSAGE_SIZE],
+        token: cap::ExoCapTokenWire,
+    }
+    const _: () = assert!(size_of::<Message>() == IPC_ENVELOPE_SIZE);
+    let mut message = Message { sender_pid: 0, msg_type, payload: [0; TOKEN_MESSAGE_SIZE], token: cap::ExoCapTokenWire::empty() };
+    let Some(place) = message.payload.get_mut(..content.len()) else { return E2BIG };
+    // SAFETY: a question with numbers only: who has this endpoint. The kernel answers to services, and refuses the others.
+    let server = match unsafe { syscall3(SYS_EXO_PLEDGE, 0, 4, endpoint) } {
+        error @ ..0 => return error,
+        server => server as u32,
+    };
+    place.copy_from_slice(content);
+    // SAFETY: the kernel writes one token.
+    let made = unsafe { syscall_arch::exo_cap_create(cap::EXO_CAP_TYPE_IPC_ENDPOINT, cap::EXO_CAP_RIGHT_IPC_SEND, server, &mut message.token) };
+    if made < 0 {
+        return made;
+    }
+    let (from, size, flags) = (&raw const message as u64, size_of::<Message>() as u64, ipc_send_timeout_flags(timeout_ms));
+    // SAFETY: `message` lives through the call, with its size. The kernel writes who sends it.
+    let sent = unsafe { syscall6(SYS_IPC_SEND, endpoint, from, size, flags, 0, 0) };
+    // SAFETY: only a number.
+    unsafe { syscall_arch::exo_cap_revoke(message.token.object_id() as u32) };
+    for byte in &mut message.payload {
+        // SAFETY: a valid reference.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    sent.min(0)
+}
+
+/// Makes the mailbox of this process ready for the answer to a question that is about to be asked, and throws away an answer
+/// that came too late to the question before.
+///
+/// Nobody can open the mailbox of another process: an answer that comes before it is there is lost. Returns 0, or the error.
+pub fn wait_for_answers(own_pid: u32) -> i64 {
+    let mut old = [0u8; IPC_ENVELOPE_SIZE];
+    loop {
+        match recv_ipc_timeout(own_pid.into(), &mut old, 2) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(error) => return error,
+        }
+    }
+}
+
+/// Asks `init` to stop the machine, after its servers. It only listens to the desktop and to the shell of the console.
+/// Returns 0, or the error.
+pub fn request_power_action(restart: bool) -> i64 {
+    const INIT_ENDPOINT: u64 = 1;
+    const POWER_ACTION: u32 = 10;
+    send_with_token(INIT_ENDPOINT, POWER_ACTION, &[if restart { 1 } else { 2 }], 200)
 }
 
 /// Text for one call of the log, cut if it is too long.

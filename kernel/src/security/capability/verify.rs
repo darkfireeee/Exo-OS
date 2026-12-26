@@ -143,21 +143,6 @@ pub fn verify(table: &CapTable, token: CapToken, required_rights: Rights) -> Res
     Ok(())
 }
 
-/// Variant returning effective rights on success.
-/// Used when caller needs to know exact rights.
-#[inline]
-pub fn verify_and_get_rights(
-    table: &CapTable,
-    token: CapToken,
-    required_rights: Rights,
-) -> Result<Rights, CapError> {
-    verify(table, token, required_rights)?;
-    let entry = table
-        .get(token.object_id())
-        .ok_or(CapError::ObjectNotFound)?;
-    Ok(entry.rights)
-}
-
 /// Verifies token AND expected object type in a single call.
 #[inline]
 pub fn verify_typed(
@@ -175,32 +160,4 @@ pub fn verify_typed(
         return Err(CapError::InsufficientRights);
     }
     Ok(())
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Shortcuts — Frequent hot paths
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Read access (common hot path).
-#[inline(always)]
-pub fn verify_read(table: &CapTable, token: CapToken) -> Result<(), CapError> {
-    verify(table, token, Rights::READ)
-}
-
-/// Read + write access.
-#[inline(always)]
-pub fn verify_read_write(table: &CapTable, token: CapToken) -> Result<(), CapError> {
-    verify(table, token, Rights::READ_WRITE)
-}
-
-/// IPC send.
-#[inline(always)]
-pub fn verify_ipc_send(table: &CapTable, token: CapToken) -> Result<(), CapError> {
-    verify(table, token, Rights::IPC_SEND)
-}
-
-/// IPC receive.
-#[inline(always)]
-pub fn verify_ipc_recv(table: &CapTable, token: CapToken) -> Result<(), CapError> {
-    verify(table, token, Rights::IPC_RECV)
 }

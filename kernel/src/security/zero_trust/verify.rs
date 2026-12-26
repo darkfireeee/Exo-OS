@@ -13,57 +13,19 @@
 //   triggers an immediate alert to the security monitor (Ring 1).
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
-use super::context::{PrincipalId, SecurityContext};
+use super::context::SecurityContext;
 use super::labels::SecurityLabel;
 use super::policy::{global_policy, AccessRequest, PolicyAction, ResourceKind};
 use crate::security::{audit, shield_feed};
 use crate::syscall::numbers;
 
-/// Bitmask of trusted Ring1 PIDs. The compact form covers early PIDs
-/// of canonical servers; PIDs >= 64 take the slow path.
-static RING1_TRUSTED_MASK: AtomicU64 = AtomicU64::new((1u64 << 1) | (1u64 << 2));
-
-#[inline(always)]
-fn ring1_bit(pid: u32) -> Option<u64> {
-    if pid < 64 {
-        Some(1u64 << pid)
-    } else {
-        None
-    }
-}
-
-pub fn register_ring1_pid(pid: u32) {
-    if let Some(bit) = ring1_bit(pid) {
-        RING1_TRUSTED_MASK.fetch_or(bit, Ordering::Release);
-    }
-}
-
-pub fn unregister_ring1_pid(pid: u32) {
-    if let Some(bit) = ring1_bit(pid) {
-        RING1_TRUSTED_MASK.fetch_and(!bit, Ordering::Release);
-    }
-}
-
-pub fn ring1_trusted_mask() -> u64 {
-    RING1_TRUSTED_MASK.load(Ordering::Acquire)
-}
-
-#[inline]
+/// True for the servers of the system: see `ipc_policy.rs`.
+#[cfg(test)]
 fn is_ring1_pid_trusted(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    if let Some(bit) = ring1_bit(pid) {
-        if (RING1_TRUSTED_MASK.load(Ordering::Acquire) & bit) != 0 {
-            return true;
-        }
-    }
-    pid >= 64
-        && crate::security::ipc_policy::can_inject_src_pid(crate::process::core::pid::Pid(pid))
+    crate::security::ipc_policy::can_inject_src_pid(crate::process::core::pid::Pid(pid))
 }
 
+#[cfg(test)]
 #[inline]
 pub fn ring1_pair_trusted(sender_pid: u32, receiver_pid: u32) -> bool {
     use super::context::{restriction_flags, TrustLevel};
@@ -212,39 +174,8 @@ pub fn verify_access(
     }
 }
 
-/// Shortcut: verifies a file read access.
-#[inline(always)]
-pub fn verify_file_read(
-    subject: &SecurityContext,
-    object_label: SecurityLabel,
-    inode_id: u64,
-) -> Result<(), AccessError> {
-    verify_access(
-        subject,
-        ResourceKind::FileInode,
-        object_label,
-        false,
-        inode_id,
-    )
-}
-
-/// Shortcut: verifies a file write access.
-#[inline(always)]
-pub fn verify_file_write(
-    subject: &SecurityContext,
-    object_label: SecurityLabel,
-    inode_id: u64,
-) -> Result<(), AccessError> {
-    verify_access(
-        subject,
-        ResourceKind::FileInode,
-        object_label,
-        true,
-        inode_id,
-    )
-}
-
 /// Shortcut: verifies an IPC access.
+#[cfg(test)]
 #[inline(always)]
 pub fn verify_ipc_access(
     subject: &SecurityContext,
@@ -263,18 +194,7 @@ pub fn verify_ipc_access(
     verify_ipc_peer_access(subject, None, ep_label, endpoint_id, is_send)
 }
 
-/// Verifies an IPC access when receiver PID is known to the caller.
-#[inline(always)]
-pub fn verify_ipc_access_between(
-    subject: &SecurityContext,
-    receiver: PrincipalId,
-    ep_label: SecurityLabel,
-    endpoint_id: u64,
-    is_send: bool,
-) -> Result<(), AccessError> {
-    verify_ipc_peer_access(subject, Some(receiver.pid), ep_label, endpoint_id, is_send)
-}
-
+#[cfg(test)]
 #[inline]
 fn verify_ipc_peer_access(
     subject: &SecurityContext,
@@ -298,32 +218,6 @@ fn verify_ipc_peer_access(
         ep_label,
         is_send,
         endpoint_id,
-    )
-}
-
-/// Shortcut: verifies a cryptographic key access.
-#[inline(always)]
-pub fn verify_crypto_key_access(
-    subject: &SecurityContext,
-    key_label: SecurityLabel,
-    key_id: u64,
-) -> Result<(), AccessError> {
-    verify_access(subject, ResourceKind::CryptoKey, key_label, false, key_id)
-}
-
-/// Shortcut: verifies a DMA access.
-#[inline(always)]
-pub fn verify_dma_access(
-    subject: &SecurityContext,
-    chan_label: SecurityLabel,
-    channel_id: u64,
-) -> Result<(), AccessError> {
-    verify_access(
-        subject,
-        ResourceKind::DmaChannel,
-        chan_label,
-        true,
-        channel_id,
     )
 }
 
@@ -356,6 +250,7 @@ pub fn verify_syscall(subject: &SecurityContext, syscall_no: u64) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use crate::security::zero_trust::context::PrincipalId;
     use super::*;
 
     fn principal(pid: u32) -> PrincipalId {
@@ -368,32 +263,32 @@ mod tests {
         }
     }
 
+    use crate::process::core::pid::Pid;
+    use crate::security::ipc_policy::{register_service_class, unregister_service, ServiceClass};
+
     #[test]
     fn ring1_pair_bypasses_full_mls_check() {
-        register_ring1_pid(40);
-        register_ring1_pid(41);
-        let subject = SecurityContext::new_normal(principal(40));
-        let endpoint_id = (41u64 << 32) | 7;
+        assert!(register_service_class(Pid(140), ServiceClass::VfsServer) && register_service_class(Pid(141), ServiceClass::CryptoServer));
+        let subject = SecurityContext::new_normal(principal(140));
+        let endpoint_id = (141u64 << 32) | 7;
 
         assert_eq!(
             verify_ipc_access(&subject, SecurityLabel::kernel(), endpoint_id, true),
             Ok(())
         );
 
-        unregister_ring1_pid(40);
-        unregister_ring1_pid(41);
+        assert!(unregister_service(Pid(140)) && unregister_service(Pid(141)));
     }
 
     #[test]
     fn unregister_removes_ring1_fast_path() {
-        register_ring1_pid(42);
-        register_ring1_pid(43);
-        assert!(ring1_pair_trusted(42, 43));
+        assert!(register_service_class(Pid(142), ServiceClass::VfsServer) && register_service_class(Pid(143), ServiceClass::CryptoServer));
+        assert!(ring1_pair_trusted(142, 143));
 
-        unregister_ring1_pid(42);
-        assert!(!ring1_pair_trusted(42, 43));
+        assert!(unregister_service(Pid(142)));
+        assert!(!ring1_pair_trusted(142, 143));
 
-        unregister_ring1_pid(43);
+        assert!(unregister_service(Pid(143)));
     }
 
     /// TIER 1.1 — `verify_syscall` TRULY enforces context restrictions:

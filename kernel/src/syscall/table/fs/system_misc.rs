@@ -97,7 +97,7 @@ pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, arg: u64, _a5: u64, _a6: u
         let is_root = caller <= 1
             || crate::process::core::registry::PROCESS_REGISTRY
                 .find_by_pid(crate::process::core::pid::Pid(caller))
-                .map(|pcb| pcb.creds.lock().euid == 0)
+                .map(|pcb| pcb.is_root())
                 .unwrap_or(false);
         if !is_root {
             crate::security::shield_feed::push_event(

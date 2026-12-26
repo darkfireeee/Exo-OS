@@ -1,6 +1,6 @@
 //! ExoCordon IPC authorization DAG for `ipc_router`.
 //!
-//! Strictly mirrors `kernel/src/security/ipc_policy.rs::POLICY` (122 directed pairs)
+//! Strictly mirrors `kernel/src/security/ipc_policy.rs::POLICY` (100 directed pairs)
 //! and separates **sender PID classification** (kernel-attested via `peer_service_class`)
 //! from **destination endpoint classification** (dynamic registry + canonical endpoints
 //! from `libs/exo-wire/src/ipc.rs`).
@@ -180,7 +180,7 @@ impl AuthEdge {
     }
 }
 
-/// ExoCordon DAG — EXACT mirror of `kernel/src/security/ipc_policy.rs::POLICY` (122 pairs).
+/// ExoCordon DAG — EXACT mirror of `kernel/src/security/ipc_policy.rs::POLICY` (101 pairs).
 ///
 /// Checked in CI by `tools/check_ipc_policy_mirror.py`.
 /// Quota conventions (router-local QoS):
@@ -188,7 +188,7 @@ impl AuthEdge {
 ///   50_000   — infrastructure services (fs, crypto, network)
 ///   100_000  — display/input services (tty, fb, input)
 ///   500_000+ — drivers and shell (high throughput)
-static AUTHORIZED_GRAPH: [AuthEdge; 122] = [
+static AUTHORIZED_GRAPH: [AuthEdge; 101] = [
     // ── Init <-> core services (requests + replies) ──────────────────────────
     AuthEdge::new(ServiceId::Init,      ServiceId::Memory,        4, 10_000),
     AuthEdge::new(ServiceId::Memory,    ServiceId::Init,          2, 50_000),
@@ -233,13 +233,6 @@ static AUTHORIZED_GRAPH: [AuthEdge; 122] = [
     AuthEdge::new(ServiceId::Tty,       ServiceId::Vfs,           2, 100_000),
     AuthEdge::new(ServiceId::Vfs,       ServiceId::Tty,           2, 100_000),
 
-    // ── ExoShield <-> monitored services ─────────────────────────────────────
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Crypto,        2, 50_000),
-    AuthEdge::new(ServiceId::Crypto,    ServiceId::ExoShield,     2, 50_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Input,         2, 100_000),
-    AuthEdge::new(ServiceId::Input,     ServiceId::ExoShield,     2, 100_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Tty,           2, 100_000),
-    AuthEdge::new(ServiceId::Tty,       ServiceId::ExoShield,     2, 100_000),
 
     // ── exosh shell <-> authorized services ──────────────────────────────────
     AuthEdge::new(ServiceId::Exosh,     ServiceId::IpcBroker,     4, 500_000),
@@ -263,8 +256,6 @@ static AUTHORIZED_GRAPH: [AuthEdge; 122] = [
     AuthEdge::new(ServiceId::Audio,     ServiceId::Init,          2, 10_000),
     AuthEdge::new(ServiceId::Tty,       ServiceId::Audio,         2, 100_000),
     AuthEdge::new(ServiceId::Audio,     ServiceId::Tty,           2, 100_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Audio,         2, 50_000),
-    AuthEdge::new(ServiceId::Audio,     ServiceId::ExoShield,     2, 50_000),
 
     // ── USB <-> authorized services ──────────────────────────────────────────
     AuthEdge::new(ServiceId::Init,      ServiceId::Usb,           2, 10_000),
@@ -275,8 +266,6 @@ static AUTHORIZED_GRAPH: [AuthEdge; 122] = [
     AuthEdge::new(ServiceId::Usb,       ServiceId::Input,         2, 100_000),
     AuthEdge::new(ServiceId::Vfs,       ServiceId::Usb,           2, 100_000),
     AuthEdge::new(ServiceId::Usb,       ServiceId::Vfs,           2, 100_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Usb,           2, 50_000),
-    AuthEdge::new(ServiceId::Usb,       ServiceId::ExoShield,     2, 50_000),
 
     // ── Input <-> Fb ─────────────────────────────────────────────────────────
     AuthEdge::new(ServiceId::Input,     ServiceId::Fb,            2, 100_000),
@@ -308,20 +297,8 @@ static AUTHORIZED_GRAPH: [AuthEdge; 122] = [
     AuthEdge::new(ServiceId::Init,      ServiceId::VirtioDrivers, 4, 10_000),
     AuthEdge::new(ServiceId::VirtioDrivers, ServiceId::Init,      2, 50_000),
     AuthEdge::new(ServiceId::Init,      ServiceId::Exosh,         4, 10_000),
+    AuthEdge::new(ServiceId::Exosh,     ServiceId::Init,          2, 10_000),
 
-    // ── ExoShield <-> monitored Stratum 1 services ───────────────────────────
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Network,       2, 50_000),
-    AuthEdge::new(ServiceId::Network,   ServiceId::ExoShield,     2, 50_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Vfs,           2, 50_000),
-    AuthEdge::new(ServiceId::Vfs,       ServiceId::ExoShield,     2, 50_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Memory,        2, 50_000),
-    AuthEdge::new(ServiceId::Memory,    ServiceId::ExoShield,     2, 50_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Device,        2, 50_000),
-    AuthEdge::new(ServiceId::Device,    ServiceId::ExoShield,     2, 50_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Scheduler,     2, 50_000),
-    AuthEdge::new(ServiceId::Scheduler, ServiceId::ExoShield,     2, 50_000),
-    AuthEdge::new(ServiceId::ExoShield, ServiceId::Fb,            2, 50_000),
-    AuthEdge::new(ServiceId::Fb,        ServiceId::ExoShield,     2, 50_000),
     AuthEdge::new(ServiceId::Fb,        ServiceId::VirtioDrivers, 2, 100_000),
     AuthEdge::new(ServiceId::VirtioDrivers, ServiceId::Fb,        2, 100_000),
 
@@ -350,8 +327,8 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    AUTHORIZED_GRAPH.len() == 122,
-    "ExoCordon DAG must remain an exact mirror of the 122 kernel ipc_policy.rs pairs"
+    AUTHORIZED_GRAPH.len() == 101,
+    "ExoCordon DAG must remain an exact mirror of the 101 kernel ipc_policy.rs pairs"
 );
 
 /// Refill interval for per-edge quotas (1 second in monotonic nanoseconds).

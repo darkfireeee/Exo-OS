@@ -181,60 +181,11 @@ pub fn audit_syscall_exit(call: &AuditedCall, result: i64) {
     );
 }
 
-/// Logs a capability denial (called by capability::verify).
-pub fn audit_capability_deny(pid: u32, tid: u32, uid: u16, cap_right: u32) {
-    let mut data = [0u8; 8];
-    data[..4].copy_from_slice(&cap_right.to_le_bytes());
-    log_event(
-        AuditCategory::Capability,
-        pid,
-        tid,
-        uid,
-        0,
-        -1,
-        AuditOutcome::Deny,
-        data,
-    );
-}
-
-/// Logs a denied file access.
-pub fn audit_file_deny(pid: u32, tid: u32, uid: u16, path_hash: u32) {
-    let mut data = [0u8; 8];
-    data[..4].copy_from_slice(&path_hash.to_le_bytes());
-    log_event(
-        AuditCategory::FileAccess,
-        pid,
-        tid,
-        uid,
-        0,
-        -1,
-        AuditOutcome::Deny,
-        data,
-    );
-}
-
 /// Encodes context data into 8 bytes.
 fn encode_syscall_data(syscall_nr: u32, _tag: &str) -> [u8; 8] {
     let mut d = [0u8; 8];
     d[..4].copy_from_slice(&syscall_nr.to_le_bytes());
     d
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SyscallAuditStats {
-    pub entries_total: u64,
-    pub exits_total: u64,
-    pub denials_total: u64,
-    pub kills_total: u64,
-}
-
-pub fn syscall_audit_stats() -> SyscallAuditStats {
-    SyscallAuditStats {
-        entries_total: ENTRIES_TOTAL.load(Ordering::Relaxed),
-        exits_total: EXITS_TOTAL.load(Ordering::Relaxed),
-        denials_total: DENIALS_TOTAL.load(Ordering::Relaxed),
-        kills_total: KILLS_TOTAL.load(Ordering::Relaxed),
-    }
 }
 
 #[cfg(test)]

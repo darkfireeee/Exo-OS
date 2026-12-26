@@ -272,29 +272,12 @@ impl ZeroTrustPolicy {
             _ => PolicyAction::Allow,
         }
     }
-
-    /// Engine statistics.
-    pub fn stats(&self) -> PolicyStats {
-        PolicyStats {
-            evaluations: self.evaluations.load(Ordering::Relaxed),
-            denials: self.denials.load(Ordering::Relaxed),
-            alerts: self.alerts.load(Ordering::Relaxed),
-        }
-    }
 }
 
 impl Default for ZeroTrustPolicy {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Policy engine statistics snapshot.
-#[derive(Debug, Clone, Copy)]
-pub struct PolicyStats {
-    pub evaluations: u64,
-    pub denials: u64,
-    pub alerts: u64,
 }
 
 // Global singleton

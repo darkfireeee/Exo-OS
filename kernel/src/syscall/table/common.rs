@@ -22,11 +22,6 @@ pub fn syscall_table_stat(nr: usize) -> u64 {
     }
 }
 
-#[inline]
-pub fn syscall_stats_for(nr: u64) -> u64 {
-    syscall_table_stat(nr as usize)
-}
-
 #[inline(always)]
 pub(crate) fn stat_inc(nr: u64) {
     if (nr as usize) < SYSCALL_TABLE_SIZE {
@@ -78,4 +73,3 @@ pub fn current_pid_u32() -> u32 {
             .0
     }
 }
-
