@@ -447,6 +447,44 @@ pub fn wait_for_answers(own_pid: u32) -> i64 {
     }
 }
 
+/// What a server answers: a number that is not negative, and what goes with it.
+#[repr(C)]
+pub struct Answer {
+    pub status: i64,
+    pub data: [u8; 56],
+}
+
+impl Answer {
+    pub fn u32(&self, at: usize) -> u32 {
+        u32::from_le_bytes([0, 1, 2, 3].map(|i| self.data[at + i]))
+    }
+
+    pub fn u64(&self, at: usize) -> u64 {
+        u64::from(self.u32(at)) | u64::from(self.u32(at + 4)) << 32
+    }
+}
+
+/// Asks a server that answers in the mailbox of who asks, and waits `patience_ms`. An error is one of the server, or of the way.
+pub fn ask(endpoint: u64, kind: u32, content: &[u8], patience_ms: u64) -> Result<Answer, i64> {
+    // SAFETY: no argument.
+    let own = unsafe { syscall0(SYS_GETPID) };
+    let is_ready = wait_for_answers(own as u32);
+    if is_ready < 0 {
+        return Err(is_ready);
+    }
+    let sent = send_with_token(endpoint, kind, content, 1000);
+    if sent < 0 {
+        return Err(sent);
+    }
+    let mut answer = Answer { status: 0, data: [0; 56] };
+    match recv_ipc_timeout(own as u64, &mut answer, patience_ms) {
+        Ok(true) if answer.status >= 0 => Ok(answer),
+        Ok(true) => Err(answer.status),
+        Ok(false) => Err(ETIMEDOUT),
+        Err(error) => Err(error),
+    }
+}
+
 /// Asks `init` to stop the machine, after its servers. It only listens to the desktop and to the shell of the console.
 /// Returns 0, or the error.
 pub fn request_power_action(restart: bool) -> i64 {

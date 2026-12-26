@@ -10,6 +10,7 @@ use crate::apps::{AppAction, AppKind};
 use crate::assets::FontSet;
 use crate::bench::BenchSuite;
 use crate::desktop::dialogs::ActiveDialog;
+use crate::telemetry::shield::Lock;
 use crate::desktop::window::{AppInstance, Window};
 use crate::i18n::Lang;
 use crate::telemetry::TelemetryState;
@@ -83,7 +84,11 @@ pub struct DesktopShell {
     pub quick_settings_open: bool,
     pub calendar_open: bool,
     pub locked: bool,
+    pub(crate) lock: Option<Lock>,
     pub dialog: Option<ActiveDialog>,
+    /// Programs that are held, and that the person knows of.
+    pub(crate) told: Vec<u32>,
+    ticks_since_the_shield: u8,
 
     pub mouse_x: i32,
     pub mouse_y: i32,
@@ -167,7 +172,10 @@ impl DesktopShell {
             quick_settings_open: false,
             calendar_open: false,
             locked: false,
+            lock: None,
             dialog: None,
+            told: Vec::new(),
+            ticks_since_the_shield: 0,
             mouse_x: (w / 2) as i32,
             mouse_y: (h / 2) as i32,
             left_down: false,
@@ -238,6 +246,7 @@ impl DesktopShell {
         self.close_popovers();
         self.dialog = None;
         self.locked = false;
+        self.lock = None;
         self.drag_win = None;
         self.drag_max_win = None;
         self.resize_win = None;
@@ -276,7 +285,8 @@ impl DesktopShell {
     pub fn needs_kbd_grab(&self) -> bool {
         self.locked
             || self.launcher_open
-            || self.dialog.is_some()
+            // Nobody has asked for the window of `exo_shield`: whoever was typing goes on.
+            || self.dialog.as_ref().is_some_and(|dialog| !matches!(dialog, ActiveDialog::Held(_)))
             || self.windows.iter().any(|w| !w.minimized && w.focused)
     }
 
@@ -406,6 +416,12 @@ impl DesktopShell {
             || self.desk_marquee_active
         {
             return;
+        }
+        const TICKS_OF_THE_SHIELD: u8 = 2;
+        self.ticks_since_the_shield += 1;
+        if self.ticks_since_the_shield >= TICKS_OF_THE_SHIELD {
+            self.ticks_since_the_shield = 0;
+            self.look_at_the_shield();
         }
         let prev_min = self.telemetry.clock.minute;
         let prev_hr = self.telemetry.clock.hour;
@@ -746,10 +762,7 @@ impl DesktopShell {
                     self.dirty = true;
                 }
             }
-            AppAction::RequestAdminElevation { reason } => {
-                self.dialog = Some(ActiveDialog::AdminElevation { reason });
-                self.dirty = true;
-            }
+            AppAction::EndHeld(pid) => self.end_held(pid),
             AppAction::ShowContextMenu { x, y, items } => {
                 self.context_target_win = source_win;
                 self.context_menu.show(x, y, items, self.width as i32, self.height as i32);
@@ -818,6 +831,7 @@ impl DesktopShell {
             },
             AppAction::LockScreen => {
                 self.close_popovers();
+                self.lock = Some(Lock::close());
                 self.locked = true;
                 self.dirty = true;
             }

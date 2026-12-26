@@ -4,43 +4,12 @@ use crate::types::ShellState;
 use crate::util::{print_errno, write_all};
 use exo_syscall_abi as syscall;
 
-#[repr(C)]
-struct Reply {
-    status: i64,
-    data: [u8; 56],
-}
-
-impl Reply {
-    fn u32(&self, at: usize) -> u32 {
-        u32::from_le_bytes([0, 1, 2, 3].map(|i| self.data[at + i]))
-    }
-
-    fn u64(&self, at: usize) -> u64 {
-        u64::from(self.u32(at)) | u64::from(self.u32(at + 4)) << 32
-    }
-}
-
-fn ask(kind: u32, number: u32) -> Result<Reply, i64> {
+fn ask(kind: u32, number: u32) -> Result<syscall::Answer, i64> {
     ask_and_wait(kind, number, 1000)
 }
 
-fn ask_and_wait(kind: u32, number: u32, patience_ms: u64) -> Result<Reply, i64> {
-    let own = std::process::id();
-    let is_ready = syscall::wait_for_answers(own);
-    if is_ready < 0 {
-        return Err(is_ready);
-    }
-    let sent = syscall::send_with_token(syscall::SHIELD_ENDPOINT, kind, &number.to_le_bytes(), 1000);
-    if sent < 0 {
-        return Err(sent);
-    }
-    let mut reply = Reply { status: 0, data: [0; 56] };
-    match syscall::recv_ipc_timeout(own.into(), &mut reply, patience_ms) {
-        Ok(true) if reply.status == 0 => Ok(reply),
-        Ok(true) => Err(reply.status),
-        Ok(false) => Err(syscall::ETIMEDOUT),
-        Err(error) => Err(error),
-    }
+fn ask_and_wait(kind: u32, number: u32, patience_ms: u64) -> Result<syscall::Answer, i64> {
+    syscall::ask(syscall::SHIELD_ENDPOINT, kind, &number.to_le_bytes(), patience_ms)
 }
 
 /// A name that a program has chosen: nothing in it changes the terminal.

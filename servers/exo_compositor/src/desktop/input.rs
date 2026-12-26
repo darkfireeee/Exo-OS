@@ -5,6 +5,7 @@ use crate::assets::{WALLPAPER_NAMES_EN, WALLPAPER_NAMES_FR};
 use crate::desktop::render::DESKTOP_SHORTCUTS;
 use crate::desktop::state::{DesktopShell, TOP_BAR_H};
 use crate::desktop::window::{AppInstance, MIN_WIN_H, MIN_WIN_W};
+use crate::desktop::dialogs::ActiveDialog;
 use exo_syscall_abi as syscall;
 use exo_ui::widgets::ContextMenuItem;
 use exo_ui::{Rect, TextField, ThemeMode};
@@ -472,12 +473,28 @@ impl DesktopShell {
         let sc = self.cfg.keymap.logical_shortcut_key(code);
 
         if self.locked {
-            if code == 0x0028 || code == 0x002c { self.locked = false; self.dirty = true; }
+            const ENTER: u16 = 0x28;
+            const BACKSPACE: u16 = 0x2A;
+            match (code, self.lock.as_mut()) {
+                (ENTER, _) => self.try_to_unlock(),
+                (BACKSPACE, Some(lock)) => lock.remove_last(),
+                (_, Some(lock)) if !ctrl && !alt && !meta => lock.add(ch, ev.ascii),
+                _ => {}
+            }
+            self.dirty = true;
             return;
         }
-        if self.dialog.is_some() {
-            if code == 0x0029 { self.dialog = None; self.dirty = true; }
-            return;
+        if let Some(dialog) = &self.dialog {
+            const ESCAPE: u16 = 0x29;
+            // Nobody has asked for this one: whoever was typing goes on where they were.
+            let takes_the_keyboard = !matches!(dialog, ActiveDialog::Held(_));
+            if code == ESCAPE {
+                self.dialog = None;
+                self.dirty = true;
+            }
+            if takes_the_keyboard || code == ESCAPE {
+                return;
+            }
         }
 
         // Spec §3.10 Global Shortcuts

@@ -21,9 +21,7 @@ pub struct SystemConfig {
     pub mouse_speed: u8,
     pub swap_mouse_buttons: bool,
     pub dev_mode: bool,
-    pub admin_unlocked: bool,
     pub dnd_enabled: bool,
-    pub net_policies: [u8; 3],
     pub screen_w: u32,
     pub screen_h: u32,
 }
@@ -40,9 +38,7 @@ impl Default for SystemConfig {
             mouse_speed: 2,
             swap_mouse_buttons: false,
             dev_mode: false,
-            admin_unlocked: false,
             dnd_enabled: false,
-            net_policies: [1, 0, 2],
             screen_w: 1920,
             screen_h: 1080,
         }
@@ -86,8 +82,8 @@ impl SettingsCategory {
             (Self::Locale, Lang::En) => "Date, Time & Language",
             (Self::Network, Lang::Fr) => "Réseau (ExoNet)",
             (Self::Network, Lang::En) => "Network (ExoNet)",
-            (Self::Accounts, Lang::Fr) => "Comptes & ExoAuth",
-            (Self::Accounts, Lang::En) => "Accounts & ExoAuth",
+            (Self::Accounts, Lang::Fr) => "Session",
+            (Self::Accounts, Lang::En) => "Session",
             (Self::SecurityStorage, Lang::Fr) => "Sécurité & Stockage",
             (Self::SecurityStorage, Lang::En) => "Security & Storage",
             (Self::PowerDev, Lang::Fr) => "Alimentation & Dev",
@@ -241,7 +237,7 @@ impl SettingsApp {
             SettingsCategory::Input => self.draw_input(cv, scrolled, mx, my, theme, &pal, cfg, fonts),
             SettingsCategory::Locale => self.draw_locale(cv, scrolled, mx, my, &pal, cfg, fonts, telemetry),
             SettingsCategory::Network => self.draw_network(cv, scrolled, mx, my, &pal, cfg, fonts, telemetry),
-            SettingsCategory::Accounts => self.draw_accounts(cv, scrolled, mx, my, &pal, cfg, fonts, telemetry),
+            SettingsCategory::Accounts => self.draw_accounts(cv, scrolled, mx, my, &pal, cfg, fonts),
             SettingsCategory::SecurityStorage => self.draw_security_storage(cv, scrolled, mx, my, &pal, cfg, fonts, telemetry),
             SettingsCategory::PowerDev => self.draw_power_dev(cv, scrolled, mx, my, theme, &pal, cfg, fonts, telemetry),
         }
@@ -296,9 +292,9 @@ impl SettingsApp {
             SettingsCategory::Personalization => self.click_personalization(scrolled, mx, my, theme, cfg.lang),
             SettingsCategory::Input => self.click_input(scrolled, mx, my, theme, cfg),
             SettingsCategory::Locale => self.click_locale(scrolled, mx, my, cfg, telemetry),
-            SettingsCategory::Network => self.click_network(scrolled, mx, my, cfg, telemetry),
-            SettingsCategory::Accounts => self.click_accounts(scrolled, mx, my, cfg, telemetry),
-            SettingsCategory::SecurityStorage => self.click_security_storage(scrolled, mx, my, cfg),
+            SettingsCategory::Network => self.click_network(scrolled, mx, my),
+            SettingsCategory::Accounts => self.click_accounts(scrolled, mx, my),
+            SettingsCategory::SecurityStorage => self.click_security_storage(scrolled, mx, my, telemetry),
             SettingsCategory::PowerDev => self.click_power_dev(scrolled, mx, my, theme, cfg),
         }
     }
@@ -381,7 +377,6 @@ impl SettingsApp {
             }
             SettingsCategory::Input => { cfg.keymap = KeyboardLayout::AzertyFr; cfg.mouse_speed = 2; cfg.swap_mouse_buttons = false; theme.high_contrast = false; }
             SettingsCategory::Locale => { cfg.lang = Lang::En; cfg.tz_idx = 0; cfg.use_24h = true; t.tz_idx = 0; t.poll(); }
-            SettingsCategory::Network => cfg.net_policies = [1, 0, 2],
             _ => {}
         }
     }

@@ -95,6 +95,16 @@ fn check(password: &[u8]) -> Result<bool, i64> {
     if is_right { Ok(true) } else { Err(syscall::EACCES) }
 }
 
+/// Whether this password opens the screen of the desktop. `ENOENT`: nobody has chosen one yet.
+pub fn may_open(payload: &[u8]) -> i64 {
+    let Some((password, _)) = read_request(payload) else { return syscall::EINVAL };
+    match check(password) {
+        Ok(true) => 0,
+        Ok(false) => syscall::ENOENT,
+        Err(error) => error,
+    }
+}
+
 /// The old password, if there is one, then the new one instead of a command.
 pub fn set_password(payload: &[u8]) -> i64 {
     let Some((old, new)) = read_request(payload) else { return syscall::EINVAL };

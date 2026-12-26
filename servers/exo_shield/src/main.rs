@@ -345,8 +345,8 @@ fn answer(judge: &mut Judge, request: &Request) -> Reply {
             }
             None => Reply::new(syscall::ENOENT),
         },
-        // Whoever is at the console may end what they have started, without a password.
-        SHIELD_END if class != SVC_EXOSH => Reply::new(syscall::EPERM),
+        // Whoever is at the console or at the desktop may end what they have started, without a password.
+        SHIELD_END if ![SVC_EXOSH, SVC_EXO_COMPOSITOR].contains(&class) => Reply::new(syscall::EPERM),
         SHIELD_END if judge.end(number) => {
             // Two halves: how many files are back, and how many are not.
             let given = u32::try_from(order(END, number)).unwrap_or(0);

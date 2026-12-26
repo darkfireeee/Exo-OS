@@ -103,7 +103,8 @@ pub enum AppAction {
     OpenFilesNewWindow(String),
     OpenSettingsCategory(usize),
     RequestFilePicker { app_name: String },
-    RequestAdminElevation { reason: String },
+    /// A program that `exo_shield` holds: end it, and give the files back.
+    EndHeld(u32),
     ShowContextMenu { x: i32, y: i32, items: Vec<ContextMenuItem> },
     TriggerPhoenixSwitch,
     CreateSnapshot(String),

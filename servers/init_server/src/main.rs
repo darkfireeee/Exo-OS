@@ -599,6 +599,10 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                 0 => protocol::InitReply::ok(),
                 error => protocol::InitReply::error(error),
             },
+            protocol::INIT_MSG_UNLOCK => match console::may_open(without_token(payload)) {
+                0 => protocol::InitReply::ok(),
+                error => protocol::InitReply::error(error),
+            },
             protocol::INIT_MSG_ADMIN_RUN => match console::run(without_token(payload), sender_pid) {
                 console::Answer::Later => return,
                 console::Answer::Now(error) => protocol::InitReply::error(error),

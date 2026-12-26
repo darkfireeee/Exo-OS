@@ -87,6 +87,7 @@ pub struct TelemetryState {
     pub exofs_snapshots: Vec<String>,
     pub services: Vec<ServiceProbe>,
     pub processes: Vec<ProcessEntry>,
+    pub shield: super::shield::Shield,
 }
 
 const MONITORED_SERVICES: [(&str, bool); 13] = [
@@ -154,6 +155,7 @@ impl TelemetryState {
                 .map(|&(name, critical)| ServiceProbe { name, critical, online: false })
                 .collect(),
             processes: Vec::new(),
+            shield: super::shield::Shield::default(),
         };
         s.poll();
         s
@@ -183,8 +185,11 @@ impl TelemetryState {
         let ipc_s = if self.ipc_dropped == 0 { 0.96 } else { 0.72 };
         let fs_s = (1.0 - (self.exofs_used_kb as f32 / self.exofs_total_kb.max(1) as f32) * 0.5)
             .clamp(0.5, 0.97);
-        let shield_up = self.services.iter().any(|s| s.name == "exo_shield" && s.online);
-        let shield_s = if shield_up { 0.95 } else { 0.45 };
+        let shield_s = match (self.shield.is_there, self.shield.held.is_empty()) {
+            (false, _) => 0.35,
+            (true, false) => 0.55,
+            (true, true) => 0.95,
+        };
         let phx_s = if self.phoenix_state >= 1 && up == tot { 0.98 } else { 0.75 };
         [
             ("CPU", cpu_s),

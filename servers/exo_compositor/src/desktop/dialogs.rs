@@ -1,16 +1,15 @@
-//! System Dialogs: Lock Screen (§3.2), ExoAuth Admin Elevation (§1.1), and Capability File Picker (§2.9).
+//! System Dialogs: Lock Screen (§3.2), a program that `exo_shield` holds, and File Picker (§2.9).
 
 use crate::assets::ICON_START_64;
 use crate::desktop::state::{DesktopShell, PowerRequest};
 use crate::desktop::window::AppInstance;
+use crate::telemetry::shield::{self, Held, Password};
 use exo_ui::widgets::draw_button;
 use exo_ui::{Canvas, Color, Rect};
 
 #[derive(Clone, Debug)]
 pub enum ActiveDialog {
-    AdminElevation {
-        reason: String,
-    },
+    Held(Held),
     FilePicker {
         target_win_id: u32,
         app_name: String,
@@ -124,6 +123,23 @@ impl DesktopShell {
         cv.draw_text(&self.fonts.md, cx - uw / 2, cy + 32, &self.cfg.username, Color::WHITE);
 
         let pal = self.theme.palette();
+        let lang = self.cfg.lang;
+        let (text, letters) = self.lock.as_ref().map_or((None, 0), |lock| {
+            let text = match lock.last {
+                _ if !lock.is_protected => lang.pick("Aucun mot de passe n'a été choisi : cette session n'est pas protégée (`admin --password`)", "Nobody has chosen a password: this session is not protected (`admin --password`)"),
+                Some(Password::Wrong) => lang.pick("Ce n'est pas le bon mot de passe", "This is not the password"),
+                Some(Password::TooSoon) => lang.pick("Trop d'essais : attendez un peu", "Too many tries: wait a while"),
+                _ => lang.pick("Mot de passe de l'administrateur", "Password of the administrator"),
+            };
+            (Some(text), lock.letters())
+        });
+        if let Some(text) = text {
+            let tw = self.fonts.sm.measure_width(text);
+            cv.draw_text(&self.fonts.sm, cx - tw / 2, cy + 116, text, Color::rgb(0xD1, 0xD5, 0xDB));
+        }
+        for i in 0..letters.min(32) as i32 {
+            cv.fill_circle_aa((cx - 5 * (letters.min(32) as i32 - 1) + 10 * i) as f32, (cy + 146) as f32, 3.0, Color::WHITE);
+        }
         let btn = Rect::new(cx - 104, cy + 68, 208, 38);
         draw_button(
             cv,
@@ -140,9 +156,60 @@ impl DesktopShell {
         let cx = self.width as i32 / 2;
         let cy = self.height as i32 / 2;
         if Rect::new(cx - 104, cy + 68, 208, 38).contains(mx, my) {
-            self.locked = false;
-            self.dirty = true;
+            self.try_to_unlock();
         }
+    }
+
+    pub(crate) fn try_to_unlock(&mut self) {
+        if self.lock.as_mut().is_none_or(|lock| lock.try_it()) {
+            self.locked = false;
+            self.lock = None;
+        }
+        self.dirty = true;
+    }
+
+    /// Once a second: a program that is held is told once, and stays in the settings.
+    pub(crate) fn look_at_the_shield(&mut self) {
+        let shield = shield::poll();
+        if shield == self.telemetry.shield {
+            return;
+        }
+        self.telemetry.shield = shield;
+        self.told.retain(|pid| self.telemetry.shield.held.iter().any(|held| held.pid == *pid));
+        let new = self.telemetry.shield.held.iter().find(|held| !self.told.contains(&held.pid));
+        if let Some(held) = new.filter(|_| !self.locked && self.dialog.is_none()).cloned() {
+            self.told.push(held.pid);
+            self.dialog = Some(ActiveDialog::Held(held));
+            self.dirty = true;
+        } else if new.is_some() {
+            // Later: the same question is asked again.
+            self.telemetry.shield = shield::Shield::default();
+        }
+    }
+
+    pub(crate) fn end_held(&mut self, pid: u32) {
+        let lang = self.cfg.lang;
+        let text = match shield::end(pid) {
+            Ok((back, 0)) => format!("{back} {}", lang.pick("fichiers rendus", "files given back")),
+            Ok((back, not)) => format!("{back} {}, {not} {}", lang.pick("fichiers rendus", "files given back"), lang.pick("non : autre chose a pris leur place", "not: something else has their place")),
+            Err(_) => lang.pick("Ce programme n'est plus retenu", "This program is not held any more").into(),
+        };
+        self.toast_text = text;
+        self.toast_ttl = 12;
+        self.telemetry.shield = shield::poll();
+        self.invalidate_all_window_caches();
+        self.dirty = true;
+    }
+
+    fn held_dialog(&self) -> Rect {
+        let (w, h) = (680, 212);
+        Rect::new((self.width as i32 - w) / 2, (self.height as i32 - h) / 2, w, h)
+    }
+
+    /// What its two buttons are: later, and end.
+    fn held_buttons(&self) -> [Rect; 2] {
+        let r = self.held_dialog();
+        [Rect::new(r.right() - 410, r.bottom() - 48, 110, 32), Rect::new(r.right() - 288, r.bottom() - 48, 268, 32)]
     }
 
     pub(crate) fn draw_active_dialog(&self, cv: &mut Canvas<'_>) {
@@ -152,20 +219,23 @@ impl DesktopShell {
         cv.fill_rect(Rect::new(0, 0, self.width as i32, self.height as i32), Color::rgba(0, 0, 0, 0x72));
 
         match dlg {
-            ActiveDialog::AdminElevation { reason } => {
-                let w = 440;
-                let h = 210;
-                let r = Rect::new((self.width as i32 - w) / 2, (self.height as i32 - h) / 2, w, h);
+            ActiveDialog::Held(held) => {
+                let r = self.held_dialog();
                 cv.draw_panel(r, 14, pal.menu_bg, pal.border_strong, false, true);
-                cv.draw_text(&self.fonts.lg_bold, r.x + 20, r.y + 18, lang.pick("Autorisation administrateur", "Administrator Authorization"), pal.text_primary);
-                cv.draw_text(&self.fonts.sm, r.x + 20, r.y + 46, "ExoAuth — Élévation explicite requise", pal.warning);
-                cv.draw_text_ellipsis(&self.fonts.md, r.x + 20, r.y + 82, reason, r.w - 40, pal.text_secondary);
-                cv.draw_text(&self.fonts.sm, r.x + 20, r.y + 112, &format!("Session : {} (Propriétaire)", self.cfg.username), pal.text_muted);
-
-                let cancel = Rect::new(r.right() - 252, r.bottom() - 48, 108, 32);
-                let ok = Rect::new(r.right() - 134, r.bottom() - 48, 114, 32);
-                draw_button(cv, cancel, lang.pick("Refuser", "Deny"), false, cancel.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
-                draw_button(cv, ok, lang.pick("Autoriser", "Authorize"), true, ok.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
+                let title = if held.has_ended { lang.pick("ExoShield a vu une attaque", "ExoShield has seen an attack") } else { lang.pick("ExoShield a arrêté un programme", "ExoShield has stopped a program") };
+                cv.draw_text(&self.fonts.lg_bold, r.x + 20, r.y + 18, title, pal.text_primary);
+                cv.draw_text_ellipsis(&self.fonts.md, r.x + 20, r.y + 50, &format!("« {} » {}.", held.name, held.reason(lang)), r.w - 40, pal.warning);
+                let state = if held.has_ended {
+                    lang.pick("Il a fini. Ce qu'il a abîmé peut encore être rendu.", "It has ended. What it has spoiled can still be given back.")
+                } else {
+                    lang.pick("Il ne touche plus à rien, et il attend votre décision.", "It touches nothing any more, and waits for what you decide.")
+                };
+                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 84, state, r.w - 40, pal.text_secondary);
+                let release = format!("{} admin release {}", lang.pick("S'il est honnête, dans la console :", "If it is honest, in the console:"), held.pid);
+                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 108, &release, r.w - 40, pal.text_muted);
+                let [later, end] = self.held_buttons();
+                draw_button(cv, later, lang.pick("Plus tard", "Later"), false, later.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
+                draw_button(cv, end, lang.pick("Terminer et rendre les fichiers", "End it and give the files back"), true, end.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
             }
             ActiveDialog::FilePicker { app_name, cwd, entries, selected, .. } => {
                 let w = 520;
@@ -177,7 +247,7 @@ impl DesktopShell {
                     &self.fonts.sm,
                     r.x + 20,
                     r.y + 42,
-                    &format!("« {} » demande l'accès en lecture au fichier sélectionné", app_name),
+                    &format!("« {} » ouvre le fichier choisi", app_name),
                     r.w - 40,
                     pal.accent,
                 );
@@ -204,7 +274,7 @@ impl DesktopShell {
                 let cancel = Rect::new(r.right() - 294, r.bottom() - 48, 100, 32);
                 let grant = Rect::new(r.right() - 184, r.bottom() - 48, 164, 32);
                 draw_button(cv, cancel, lang.pick("Annuler", "Cancel"), false, cancel.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
-                draw_button(cv, grant, lang.pick("Accorder et ouvrir", "Grant & Open"), true, grant.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
+                draw_button(cv, grant, lang.pick("Ouvrir", "Open"), true, grant.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
             }
         }
     }
@@ -212,16 +282,13 @@ impl DesktopShell {
     pub(crate) fn click_active_dialog(&mut self, mx: i32, my: i32) -> bool {
         let Some(dlg) = self.dialog.clone() else { return false; };
         match dlg {
-            ActiveDialog::AdminElevation { .. } => {
-                let r = Rect::new((self.width as i32 - 440) / 2, (self.height as i32 - 210) / 2, 440, 210);
-                if Rect::new(r.right() - 252, r.bottom() - 48, 108, 32).contains(mx, my) {
+            ActiveDialog::Held(held) => {
+                let [later, end] = self.held_buttons();
+                if later.contains(mx, my) {
                     self.dialog = None;
-                    self.show_toast("Élévation refusée");
-                } else if Rect::new(r.right() - 134, r.bottom() - 48, 114, 32).contains(mx, my) {
-                    self.cfg.admin_unlocked = true;
+                } else if end.contains(mx, my) {
                     self.dialog = None;
-                    self.invalidate_all_window_caches();
-                    self.show_toast("Session administrateur autorisée (ExoAuth)");
+                    self.end_held(held.pid);
                 }
                 self.dirty = true;
                 true
@@ -263,7 +330,7 @@ impl DesktopShell {
                                 }
                             }
                             self.dialog = None;
-                            self.show_toast(format!("Capacité lecture accordée : {}", path));
+                            self.show_toast(format!("Ouvert : {}", path));
                         }
                     }
                     self.dirty = true;

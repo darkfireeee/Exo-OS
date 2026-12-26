@@ -21,7 +21,7 @@ pub use exo_abi::*;
 pub use exo_srv_rt::{
     boot_log, endpoint_owner_pid, ipc_send_timeout_flags, lookup_endpoint, peer_is_any_service, validate_reply_endpoint, request_power_action,
     peer_identity, peer_restrictions, peer_service_class, recv_ipc_timeout, register_endpoint, report_to_shield,
-    monotonic_ms, send_with_token, wait_for_answers, ServerWatch, TOKEN_MESSAGE_SIZE, SHIELD_END, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_LOOK, SHIELD_RELEASE, SHIELD_RULE, SHIELD_STATUS, SHIELD_STORY, SHIELD_COLUMNS, shield_reason,
+    monotonic_ms, send_with_token, wait_for_answers, ServerWatch, TOKEN_MESSAGE_SIZE, SHIELD_END, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_LOOK, SHIELD_RELEASE, SHIELD_RULE, SHIELD_STATUS, SHIELD_STORY, SHIELD_COLUMNS, ask, Answer, shield_reason,
     init_panic_handler, panic_exit, report_panic, ring1_nostd_panic_handler, ring1_panic_handler, send_reply, sigreturn_trampoline, EXO_RESTRICT_NO_INET,
     EXO_RESTRICT_NO_NETWORK, EXO_RESTRICT_NO_PROCESS_CREATE, EXO_RESTRICT_NO_RING1_CRITICAL_IPC,
     EXO_RESTRICT_SANDBOX_FULL, SVC_AUDIO_SERVER, SVC_CRYPTO_SERVER, SVC_DEVICE_SERVER, SVC_EXOSH,

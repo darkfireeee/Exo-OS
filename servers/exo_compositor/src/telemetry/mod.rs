@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod collector;
 pub mod exofs;
+pub mod shield;
 
 pub use collector::TelemetryState;
 pub use exofs::{inspect_exofs_object, ExoFsObjectInfo};

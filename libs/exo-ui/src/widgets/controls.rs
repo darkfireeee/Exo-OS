@@ -12,7 +12,6 @@ pub enum OptionState {
     PendingReboot,
     PolicyDenied,
     Unavailable,
-    AdminLocked,
     Error,
 }
 
@@ -27,8 +26,6 @@ impl OptionState {
             (Self::PolicyDenied, true) => "Denied by policy",
             (Self::Unavailable, false) => "Matériel absent",
             (Self::Unavailable, true) => "Unavailable",
-            (Self::AdminLocked, false) => "Admin (ExoAuth)",
-            (Self::AdminLocked, true) => "Admin (ExoAuth)",
             (Self::Error, false) => "Erreur",
             (Self::Error, true) => "Error",
         }
@@ -40,7 +37,6 @@ impl OptionState {
             Self::PendingReboot => pal.warning,
             Self::PolicyDenied => pal.danger,
             Self::Unavailable => pal.text_muted,
-            Self::AdminLocked => pal.warning,
             Self::Error => pal.danger,
         }
     }
