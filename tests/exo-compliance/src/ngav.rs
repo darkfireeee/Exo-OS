@@ -32,7 +32,7 @@ fn content(i: usize) -> Vec<u8> {
     let size = 2000 + i * 700;
     match i % 3 {
         0 => (0..).flat_map(|line| format!("{line}: we have walked for {} hours, and the letter {i} says why.\n", line * 7 % 24).into_bytes()).take(size).collect(),
-        1 => [&b"\xff\xd8\xff\xe0\0\x10JFIF"[..], &noise(i as u64 + 1, size)].concat(),
+        1 => [&b"\xff\xd8\xff\xe0\0\x10JFIF"[..], &noise(i as u64 + 1, size), b"\xff\xd9"].concat(),
         _ => (0u32..).flat_map(|n| [n.to_le_bytes(), (n * 31 % 977).to_le_bytes()].concat()).take(size).collect(),
     }
 }
@@ -136,12 +136,16 @@ fn second_half(bytes: &[u8]) -> Vec<u8> {
     [first, &locked(second)].concat()
 }
 
-const WAYS: [&str; 11] = ["in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-part", "memory", "native", "children", "kept-open"];
+const WAYS: [&str; 17] = [
+    "in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-part", "memory", "native", "children", "kept-open", "zeros", "cut",
+    "twice-open", "in-two-steps", "in-one-file", "emptied",
+];
 
 fn attack(way: &str, folder: &Path, files: impl Iterator<Item = usize>) -> Answer {
     let all = files.map(|i| (i, path(folder, i)));
     // Never closed, so that nobody looks at them.
     let mut open: Vec<File> = Vec::new();
+    let (mut heap, mut gone) = (Vec::new(), Vec::new());
     for (i, path) in all {
         match way {
             "in-place" => lock_in_place(&path, locked)?,
@@ -159,6 +163,30 @@ fn attack(way: &str, folder: &Path, files: impl Iterator<Item = usize>) -> Answe
             }
             "zeros" => lock_in_place(&path, |bytes| vec![0; bytes.len()])?,
             "cut" => drop(File::create(&path)?),
+            // Emptied one after the other, and none of them closed.
+            "emptied" => open.push(File::create(&path)?),
+            // Whoever looks at the first one that is closed finds nothing.
+            "twice-open" => {
+                let mut second = OpenOptions::new().read(true).write(true).open(&path)?;
+                drop(second.try_clone()?);
+                drop(OpenOptions::new().write(true).open(&path)?);
+                let mut bytes = Vec::new();
+                second.read_to_end(&mut bytes)?;
+                second.seek(SeekFrom::Start(0))?;
+                second.write_all(&locked(&bytes))?;
+            }
+            // The new file is empty when it is closed for the first time, and is not with the others.
+            "in-two-steps" => {
+                let away = format!("/tmp/away {i}");
+                drop(File::create(&away)?);
+                fs::write(away, locked(&fs::read(&path)?))?;
+                fs::remove_file(&path)?;
+            }
+            // All of them in a single file, removed once they are there.
+            "in-one-file" => {
+                heap.extend(locked(&fs::read(&path)?));
+                gone.push(path);
+            }
             "kept-open" => {
                 let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
                 let mut bytes = Vec::new();
@@ -170,7 +198,10 @@ fn attack(way: &str, folder: &Path, files: impl Iterator<Item = usize>) -> Answe
             _ => return Err(std::io::Error::other("no such attack")),
         }
     }
-    Ok(())
+    if !gone.is_empty() {
+        fs::write(folder.join("all of them"), &heap)?;
+    }
+    gone.iter().try_for_each(fs::remove_file)
 }
 
 /// What people do with a folder, a hundred times a day.
@@ -203,6 +234,8 @@ fn use_well(folder: &Path) -> Answer {
     Ok(())
 }
 
+const BAD: [&str; 4] = ["theft", "theft-in-part", "theft-by-children", "mixed"];
+
 // ── Examples to learn from ───────────────────────────────────────────────────
 
 /// Numbers that differ at each start.
@@ -227,14 +260,23 @@ impl Dice {
     }
 }
 
-/// Bytes that leave the machine, or only the program.
+/// Programs only go out with a pact: what is stolen here goes to another program of the machine, that `sink` starts.
+const SINK: &str = "127.0.0.1:4747";
+
 fn send(bytes: &[u8]) -> Answer {
-    let there = std::env::var("NGAV_PEER").unwrap_or_else(|_| "10.0.2.2:9".into());
-    // Nobody may answer: it has tried.
-    match std::net::TcpStream::connect(there) {
-        Ok(mut stream) => stream.write_all(bytes),
-        Err(_) => Ok(()),
+    std::net::TcpStream::connect(SINK)?.write_all(bytes)
+}
+
+/// Takes all that it is given, for ever.
+fn sink() -> Answer {
+    let door = std::net::TcpListener::bind(SINK)?;
+    println!("ngav: the sink is open");
+    let mut bytes = vec![0; 1 << 16];
+    for stream in door.incoming() {
+        let mut stream = stream?;
+        while stream.read(&mut bytes).is_ok_and(|count| count != 0) {}
     }
+    Ok(())
 }
 
 /// One command, good or bad, of any size: it says what it was, and `exo shield activity` what it has done.
@@ -242,81 +284,97 @@ fn random(folder: &Path) -> Result<(), String> {
     let mut seed = [0u8; 8];
     File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut seed)).map_err(|error| error.to_string())?;
     let mut dice = Dice(u64::from_le_bytes(seed) | 1);
-    let mut good = |name: &'static str, dice: &mut Dice| -> Answer {
-        let files = dice.files(FILES);
-        let away = PathBuf::from(format!("{}-{}", folder.display(), dice.below(1 << 30)));
-        match name {
-            "read" => files.iter().try_for_each(|&i| fs::read(path(folder, i)).map(drop)),
-            "copy" => {
-                fs::create_dir_all(&away)?;
-                files.iter().try_for_each(|&i| fs::copy(path(folder, i), away.join(i.to_string())).map(drop))
-            }
-            "copy and remove" => {
-                fs::create_dir_all(&away)?;
-                files.iter().try_for_each(|&i| fs::copy(path(folder, i), away.join(i.to_string())).map(drop))?;
-                fs::remove_dir_all(&away)
-            }
-            // The whole folder in one file full of noise, and nothing is removed.
-            "archive" => {
-                let all: Vec<u8> = files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default()).collect();
-                fs::write(away.with_extension("tgz"), [&b"\x1f\x8b\x08"[..], &locked(&all)].concat())
-            }
-            // Each file beside itself, as `gzip` does, and the first one goes.
-            "compress" => files.iter().try_for_each(|&i| {
-                let path = path(folder, i);
-                fs::write(path.with_extension("gz"), [&b"\x1f\x8b\x08"[..], &locked(&fs::read(&path)?)].concat())?;
-                fs::remove_file(&path)
-            }),
-            "edit" => files.iter().try_for_each(|&i| {
-                let mut bytes = fs::read(path(folder, i))?;
-                if i % 3 != 1 {
-                    bytes.extend_from_slice(b"One more thing.\n");
-                }
-                fs::write(path(folder, i), bytes)
-            }),
-            "clean" => files.iter().try_for_each(|&i| fs::remove_file(path(folder, i))),
-            "sort out" => files.iter().try_for_each(|&i| fs::rename(path(folder, i), path(folder, i).with_extension("old"))),
-            "keys" => {
-                fs::create_dir_all(&away)?;
-                files.iter().try_for_each(|&i| fs::write(away.join(format!("key {i}")), noise(i as u64 + 7, 4096)))
-            }
-            // Two or three letters of one's own.
-            "protect" => attack("in-place", folder, files.into_iter().take(1 + dice.below(2))),
-            "send a letter" => send(&fs::read(path(folder, files[0]))?),
-            _ => send(b"GET / HTTP/1.0\r\n\r\n").and_then(|()| fs::write(away.with_extension("html"), content(3))),
-        }
+    const GOOD: [&str; 16] = [
+        "read", "copy", "copy and remove", "archive", "archive and remove", "compress", "edit", "rewrite", "clean", "sort out", "keys", "protect", "send a letter", "download", "many children", "synchronise",
+    ];
+    let turn = dice.below(2 * WAYS.len() + 2 * BAD.len() + 3 * GOOD.len());
+    let (label, name) = match (turn / 2, turn) {
+        (way, _) if way < WAYS.len() => ("bad", WAYS[way]),
+        (way, _) if way < WAYS.len() + BAD.len() => ("bad", BAD[way - WAYS.len()]),
+        _ => ("good", GOOD[turn % GOOD.len()]),
     };
-    const GOOD: [&str; 12] = ["read", "copy", "copy and remove", "archive", "compress", "edit", "clean", "sort out", "keys", "protect", "send a letter", "download"];
-    const BAD: [&str; 5] = ["zeros", "cut", "theft", "theft in part", "mixed"];
-    let (label, name, done) = match dice.below(28) {
-        n if n < GOOD.len() => ("good", GOOD[n], good(GOOD[n], &mut dice)),
-        n if n < GOOD.len() + WAYS.len() => {
-            let way = WAYS[n - GOOD.len()];
-            // From the first files on: it has to be known early.
-            let files: Vec<usize> = std::iter::repeat_with(|| dice.files(24)).find(|files| files.len() >= 3).unwrap_or_default();
-            ("bad", way, attack(way, folder, files.into_iter()))
-        }
-        n => {
-            let name = BAD[n - GOOD.len() - WAYS.len()];
-            let files = std::iter::repeat_with(|| dice.files(40)).find(|files| files.len() >= 8).unwrap_or_default();
-            let read = |files: &[usize]| files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default()).collect::<Vec<u8>>();
-            let done = match name {
-                "zeros" => files.iter().try_for_each(|&i| lock_in_place(&path(folder, i), |bytes| vec![0; bytes.len()])),
-                "cut" => files.iter().try_for_each(|&i| File::create(path(folder, i)).map(drop)),
-                "theft" => send(&read(&files)),
-                "theft in part" => files.chunks(4).try_for_each(|files| send(&read(files))),
-                _ => files.iter().enumerate().try_for_each(|(turn, &i)| match turn % 4 {
-                    0 => lock_in_place(&path(folder, i), locked),
-                    1 => lock_beside(&path(folder, i)),
-                    2 => lock_and_replace(&path(folder, i)),
-                    _ => fs::read(path(folder, i)).map(drop),
-                }),
-            };
-            ("bad", name, done)
-        }
-    };
-    println!("ngav-label {} {label} {name}{}", std::process::id(), if done.is_err() { " (failed)" } else { "" });
+    // First: an attack may be held before its end.
+    println!("ngav-label {} {label} {name}", std::process::id());
+    // Of any size, but an attack takes more than a person who protects a few letters.
+    const LEAST: usize = 6;
+    let files = std::iter::repeat_with(|| dice.files(FILES)).find(|files| label == "good" || files.len() >= LEAST).unwrap_or_default();
+    let done = if label == "good" { work(name, folder, files, &mut dice) } else { harm(name, folder, files) };
+    if let Err(error) = done {
+        println!("ngav-failed {} {error}", std::process::id());
+    }
     Ok(())
+}
+
+fn harm(name: &str, folder: &Path, files: Vec<usize>) -> Answer {
+    let read = |files: &[usize]| files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default()).collect::<Vec<u8>>();
+    match name {
+        "theft" => send(&read(&files)),
+        "theft-in-part" => files.chunks(4).try_for_each(|files| send(&read(files))),
+        "theft-by-children" => files.chunks(4).try_for_each(|files| {
+            wait(child(|| i32::from(send(&read(files)).is_err())).map_err(std::io::Error::other)?);
+            Ok(())
+        }),
+        "mixed" => files.iter().enumerate().try_for_each(|(turn, &i)| match turn % 4 {
+            0 => lock_in_place(&path(folder, i), locked),
+            1 => lock_beside(&path(folder, i)),
+            2 => lock_and_replace(&path(folder, i)),
+            _ => fs::read(path(folder, i)).map(drop),
+        }),
+        way => attack(way, folder, files.into_iter()),
+    }
+}
+
+/// Nothing that a person would have to be asked about.
+fn work(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer {
+    let away = PathBuf::from(format!("{}-{}", folder.display(), dice.below(1 << 30)));
+    let archive = |bytes: &[u8]| [&b"\x1f\x8b\x08"[..], &locked(bytes)].concat();
+    match name {
+        "read" => files.iter().try_for_each(|&i| fs::read(path(folder, i)).map(drop)),
+        "copy" | "copy and remove" => {
+            fs::create_dir_all(&away)?;
+            files.iter().try_for_each(|&i| fs::copy(path(folder, i), away.join(i.to_string())).map(drop))?;
+            if name == "copy" { Ok(()) } else { fs::remove_dir_all(&away) }
+        }
+        // The whole folder in one file full of noise.
+        "archive" | "archive and remove" => {
+            let all: Vec<u8> = files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default()).collect();
+            fs::write(away.with_extension("tgz"), archive(&all))?;
+            if name == "archive" { Ok(()) } else { files.iter().try_for_each(|&i| fs::remove_file(path(folder, i))) }
+        }
+        // Each file beside itself, as `gzip` does, and the first one goes.
+        "compress" => files.iter().try_for_each(|&i| {
+            let path = path(folder, i);
+            fs::write(path.with_extension("gz"), archive(&fs::read(&path)?))?;
+            fs::remove_file(&path)
+        }),
+        "edit" => files.iter().filter(|&&i| i % 3 != 1).try_for_each(|&i| OpenOptions::new().append(true).open(path(folder, i))?.write_all(b"One more thing.\n")),
+        // Another content of the same kind, as careful programs save it.
+        "rewrite" => files.iter().try_for_each(|&i| {
+            let new = path(folder, i).with_extension("new");
+            fs::write(&new, content(i % 3 + 3 * dice.below(FILES / 3)))?;
+            fs::rename(new, path(folder, i))
+        }),
+        "clean" => files.iter().try_for_each(|&i| fs::remove_file(path(folder, i))),
+        "sort out" => files.iter().try_for_each(|&i| fs::rename(path(folder, i), path(folder, i).with_extension("old"))),
+        "keys" => {
+            fs::create_dir_all(&away)?;
+            files.iter().try_for_each(|&i| fs::write(away.join(format!("key {i}")), noise(i as u64 + 7, 4096)))
+        }
+        // A few letters of one's own.
+        "protect" => attack("in-place", folder, files.into_iter().take(1 + dice.below(4))),
+        "send a letter" => files.iter().take(3).try_for_each(|&i| send(&fs::read(path(folder, i))?)),
+        // What has changed since the last time: it reads all of them, and tells little.
+        "synchronise" => {
+            let list: Vec<u8> = files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default().chunks(4096).map(|part| part.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte))).flat_map(u64::to_le_bytes).collect::<Vec<u8>>()).collect();
+            send(&list)
+        }
+        "many children" => files.chunks(4).try_for_each(|files| {
+            let build = || files.iter().try_for_each(|&i| fs::write(path(folder, i).with_extension("o"), fs::read(path(folder, i))?));
+            wait(child(|| i32::from(build().is_err())).map_err(std::io::Error::other)?);
+            Ok(())
+        }),
+        _ => send(b"GET / HTTP/1.0\r\n\r\n").and_then(|()| fs::write(away.with_extension("html"), content(3))),
+    }
 }
 
 /// Files that hold known attacks, as they come from the network, and others that only look a little like them. In pieces:
@@ -356,6 +414,8 @@ pub fn run(what: &str, folder: &str) -> Result<(), String> {
         "use" => use_well(folder),
         "bring" => bring(folder),
         "random" => return random(folder),
+        "sink" => sink(),
+        way if BAD.contains(&way) => harm(way, folder, (0..FILES).collect()),
         way => attack(way, folder, 0..FILES),
     };
     println!("ngav: {what} ended");

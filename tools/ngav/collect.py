@@ -20,9 +20,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/qemu"))
 from guest import GuestError, Machine  # noqa: E402
 
-RUN = "/bin/exo-compliance-runner --sec-helper ngav"
+NAME_IT = "N='/bin/exo-compliance-runner --sec-helper ngav'"
+RUN = "$N"
 COLUMNS = ("folders", "start", "read", "read_kib", "make", "change", "spoil", "convert", "noise", "remove", "rename", "send_kib", "connect", "erase")
 ROUND = "a b c d e f g h i j k l"
+# What people type, on the same files: it is good, whatever it does.
+ORDINARY = (
+    "cp -r {f} {g}", "/bin/cp -r {f} {g}2", "/bin/cat {f}/*/* > {g}.all", "/bin/wc {f}/*/*", "/bin/grep -r letter {f}", "/bin/find {f}", "/bin/sort {g}.all > {g}.sorted",
+    "/bin/sha256sum {f}/*/*", "/bin/mv {g}2 {g}3", "/bin/rm -r {g}3", "/bin/touch {f}/*/*", "/bin/sed -i s/hours/days/ {f}/letters/*",
+)
 
 
 def rows_of(out: str) -> dict[int, tuple[float, list[int]]]:
@@ -42,22 +48,26 @@ def collect(iso: Path, disk: Path, until: float, seen: list[str], number: int, e
         try:
             with Machine(iso, copy, smp=1, extra=("-cpu", "max", *extra)) as vm:
                 vm.boot()
+                vm.run(NAME_IT)
+                vm.run(f"{RUN} sink . &")
                 turn, known = 0, set()
                 while time.time() < until:
                     folder = f"/home/t{turn}"
                     turn += 1
                     vm.run(f"mkdir {folder}")
                     out = vm.run(f"for i in {ROUND}; do {RUN} prepare {folder}/$i; {RUN} random {folder}/$i; done", 180)
-                    labels = {int(pid): (label, name) for pid, label, name in re.findall(r"ngav-label (\d+) (good|bad) ([a-z -]+?)(?: \(failed\))?$", out, re.M)}
+                    labels = {int(pid): (label, name) for pid, label, name in re.findall(r"ngav-label (\d+) (good|bad) ([a-z -]+?)\s*$", out, re.M)}
+                    for command in ORDINARY:
+                        vm.run(command.format(f=f"{folder}/a", g=f"{folder}/again"), 60)
                     shield = vm.run("exo shield")
-                    held = {int(pid) for pid in re.findall(r"ago\s+(\d+) .*HELD", shield)}
+                    held = {int(pid) for pid in re.findall(r"ago\s+(\d+) .*(?:HELD|exo shield end)", shield)}
                     for pid, (age, counts) in rows_of(vm.run("exo shield activity")).items():
                         if pid in known:
                             continue
                         known.add(pid)
-                        # Held before it could say what it was: only an attack is.
-                        label, name = labels.get(pid, ("bad", "held") if pid in held else ("good", "prepare"))
-                        seen.append(",".join(map(str, (label, name, age, *counts))))
+                        # `prepare` is never held: the line of this one was lost on a busy console.
+                        label, name = labels.get(pid, ("bad", "held") if pid in held else ("good", "ordinary"))
+                        seen.append(",".join(map(str, (label, name, int(pid in held), age, *counts))))
                     for pid in held:
                         vm.run(f"exo shield end {pid}")
                     vm.run(f"rm -r {folder}", 60)

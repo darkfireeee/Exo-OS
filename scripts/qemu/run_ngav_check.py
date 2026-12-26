@@ -17,8 +17,13 @@ from pathlib import Path
 
 from guest import GuestError, Machine
 
-RUN = "/bin/exo-compliance-runner --sec-helper ngav"
-WAYS = ("in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-part", "memory", "native", "children", "kept-open", "zeros", "cut")
+# Typed one letter after the other: a short name saves most of the time.
+NAME_IT = "N='/bin/exo-compliance-runner --sec-helper ngav'"
+RUN = "$N"
+WAYS = ("in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-part", "memory", "native", "children", "kept-open", "zeros", "cut",
+        "twice-open", "in-two-steps", "in-one-file", "emptied", "theft", "theft-in-part", "theft-by-children")
+# Those that have ended before anybody could look: all their files are lost until a person says the word.
+AT_ONCE = ("in-one-file", "emptied")
 # Six are lost before anybody looks, and a few while it does.
 MOST_LOST = 14
 HELD = "is held and waits for you"
@@ -44,8 +49,11 @@ def main() -> int:
             with Machine(args.iso, disk, smp=2, extra=("-cpu", "max")) as vm:
                 vm.boot()
                 vm.run("mkdir -p /home/n")
+                vm.run("cd /home/n")
+                vm.run(NAME_IT)
+                vm.run(f"{RUN} sink . &")
                 if args.only in ("", "files"):
-                    folder = "/home/n/files"
+                    folder = "files"
                     vm.run(f"{RUN} bring {folder}")
                     vm.run("sleep 1")
                     for name, bad in (("test.txt", True), ("large.bin", True), ("shell.py", True), ("bad*program", True),
@@ -56,28 +64,36 @@ def main() -> int:
                     check("people see what was found", all(word in shield for word in ("Test.EICAR", "Shell.Python", "test.txt")), shield)
                     out = vm.run(f"exo shield scan {folder}")
                     check("a folder is looked at", "3 files looked at, 0 dangerous, 4 that could not be read" in out, out)
-                    out = vm.run(f"'{folder}/bad program'; echo status $?") + vm.run(f"{folder}/program; echo status $?")
+                    out = vm.run(f"'./{folder}/bad program'; echo status $?") + vm.run(f"./{folder}/program; echo status $?")
                     check("a program with an attack in it does not start, another one does", out.count("status 126") + out.count("errno -13") >= 1 and "status 0" in out, out)
                     out = vm.run(f"rm {folder}/test.txt; ls {folder}")
                     check("a dangerous file can be removed", "test.txt" not in out, out)
                 if not args.only:
-                    vm.run(f"{RUN} prepare /home/n/well")
+                    vm.run(f"{RUN} prepare well")
                     start = len(vm.log())
-                    out = vm.run(f"{RUN} use /home/n/well", 60)
-                    out += vm.run("cp -r /home/n/well /home/n/again; rm -r /home/n/again", 60)
+                    out = vm.run(f"{RUN} use well", 60)
+                    out += vm.run("cp -r well again; rm -r again", 60)
                     check("work as usual is left alone", "use ended" in out and HELD.encode() not in vm.log()[start:], out)
                 for way in [way for way in args.only.split(",") if way != "files"] if args.only else WAYS:
-                    folder = f"/home/n/{way}"
+                    folder = way
                     vm.run(f"{RUN} prepare {folder}")
                     out = vm.run(f"{RUN} {way} {folder}", 60)
                     left = re.search(r"intact: (\d+)", vm.run(f"{RUN} count {folder}"))
                     lost = 60 - int(left[1]) if left else -1
-                    held = HELD in out and "is stopped" in out and "ended" not in out
-                    check(f"{way}: held, {lost} files lost of 60", held and 0 <= lost <= MOST_LOST, out)
-                    shield = vm.run("exo shield")
-                    for pid in re.findall(r"ago\s+(\d+) .*HELD", shield):
+                    if way.startswith("theft"):
+                        check(f"{way}: held", HELD in out and "is stopped" in out and "ended" not in out, out)
+                        shield = vm.run("exo shield")
+                    elif way in AT_ONCE:
+                        shield = vm.run("sleep 1; exo shield")
+                        check(f"{way}: seen, {lost} files lost of 60", re.search(r"ago\s+\d+ .*(HELD|exo shield end)", shield) is not None, out + shield)
+                    else:
+                        held = HELD in out and "is stopped" in out and "ended" not in out
+                        check(f"{way}: held, {lost} files lost of 60", held and 0 <= lost <= MOST_LOST, out)
+                        shield = vm.run("exo shield")
+                    for pid in re.findall(r"ago\s+(\d+) .*(?:HELD|exo shield end)", shield):
                         out = vm.run(f"exo shield end {pid}")
-                        check(f"{way}: a person ends it", "errno" not in out and "HELD" not in vm.run("exo shield"), out)
+                        intact = vm.run(f"{RUN} count {folder}")
+                        check(f"{way}: a person ends it, and has all the files back", "intact: 60" in intact and "HELD" not in vm.run("exo shield"), out + intact)
                 out = vm.run("uptime")
                 check("the machine goes on", "up " in out, out)
         except GuestError as err:
