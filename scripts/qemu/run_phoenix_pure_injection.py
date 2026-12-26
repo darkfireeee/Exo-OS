@@ -7,7 +7,7 @@ port 0xE9 log, shell round-trips typed through QMP, and vCPU registers read over
 
 Cases:
   control   no fault: proves the harness and the shell round-trip work
-  switch    voluntary `exo phoenix switch` (SYS_PHOENIX_FORCE): positive control of the cycle
+  switch    voluntary `admin switch` (SYS_PHOENIX_FORCE): positive control of the cycle
   ud2       one vCPU is diverted, inside a system call, to an existing `ud2` of the kernel .text
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
   deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0; needs --smp 2 or more, and
@@ -48,7 +48,7 @@ import sys
 import tempfile
 import time
 
-from guest import monitor, slide_of
+from guest import answer, monitor, slide_of
 
 KEYS = {
     "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"],
@@ -350,8 +350,8 @@ def cpu_report(gdb: Gdb, sym: Symbols, samples: int = 4) -> list[str]:
 
 def voluntary_switch(guest: Guest) -> None:
     start = len(guest.log())
-    guest.command("exo phoenix switch")
-    if not guest.wait(b"switch completed", 30, start):
+    guest.command("admin switch")
+    if b"switch completed" not in answer(guest, start, 60):
         raise HarnessError("voluntary switch did not complete")
 
 

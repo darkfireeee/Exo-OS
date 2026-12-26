@@ -42,7 +42,7 @@ def main() -> int:
                 vm.boot()
                 vm.run("echo secretword")
                 time.sleep(5)
-                text = vm.run(f"cat {LOG}")
+                text = vm.admin("log")
                 check("the start of the servers is in it", text.count("=== start") == 1 and "boot_display: stage ok FS" in text and "init: ready exosh" in text, text)
                 check("a first start is not a bad stop", WRONG not in text, text)
                 check("what is typed is not in it", "secretword" not in text and "s e c r e t" not in text, text)
@@ -50,7 +50,7 @@ def main() -> int:
             with Machine(args.iso, disk) as vm:
                 vm.boot()
                 time.sleep(4)
-                text = vm.run(f"cat {LOG}")
+                text = vm.admin("log")
                 check("the messages before the cut are still there", text.count("=== start") == 2, text)
                 check("the bad stop is told", text.count(WRONG) >= 1, text)
                 vm.start("poweroff")
@@ -58,7 +58,7 @@ def main() -> int:
             with Machine(args.iso, disk) as vm:
                 vm.boot()
                 time.sleep(4)
-                text = vm.run(f"cat {LOG}")
+                text = vm.admin("log")
                 check("a proper stop is recognised", "=== clean stop ===" in text and WRONG not in text.split("=== clean stop ===")[-1], text)
                 owner = vm.run(f"find {LOG} -type f")
                 vm.start("reboot")

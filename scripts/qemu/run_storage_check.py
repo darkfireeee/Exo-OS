@@ -32,7 +32,7 @@ from guest import BUSES, REPO, GuestError, Machine, host_tool
 
 ENOTDIR = "errno -20"
 LARGE = 45 * 1024 * 1024 + 777  # beyond one kernel allocation (16 MiB)
-# (command, tree under /home once it is done). `sync` answers when the tree is on the disk.
+# (command, tree under /home/user once it is done). `sync` answers when the tree is on the disk.
 STEPS = [
     ("mkdir a", {}), ("mkdir b", {}), ("cp /bin/ls f", {"f": "ls"}), ("sync", None),
     ("cp /bin/wc a/x", {"f": "ls", "a/x": "wc"}), ("sync", None),
@@ -65,7 +65,7 @@ def make_disk(rootfs: Path, image: Path, files: dict[str, bytes], size: int) -> 
         root = Path(tmp) / "root"
         shutil.copytree(rootfs, root, symlinks=True)
         for name, data in files.items():
-            (root / "home" / name).write_bytes(data)
+            (root / "home/user" / name).write_bytes(data)
         subprocess.run([host_tool("exofs-mkroot"), "--image", image, "--size", str(size), "--root", root],
                        check=True, stdout=subprocess.DEVNULL)
 
@@ -85,7 +85,7 @@ def large_files(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
             bad.append(f"{command}: expected {wanted!r}, got {out[-200:]!r}")
 
     with Machine(iso, disk, bus=bus) as vm:
-        vm.boot().run("cd /home")
+        vm.boot().run("cd /home/user")
         expect(vm, "dd if=big of=copy bs=1048576 count=100", f"{LARGE} bytes copied")
         # A path through a large file, or `rmdir` on it, only needs to know it is not a directory.
         for command in ("rmdir big", "cat big/x", "mkdir big/x"):
@@ -93,7 +93,7 @@ def large_files(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
         vm.run("mv copy moved")
         vm.run("sync", 90)
     with Machine(iso, disk, bus=bus) as vm:
-        vm.boot().run("cd /home")
+        vm.boot().run("cd /home/user")
         if (seen := wc(vm, "moved")) != counts(big):
             bad.append(f"after a reboot: {seen} instead of {counts(big)}")
     image, at, same = disk.read_bytes(), 0, 0
@@ -113,7 +113,7 @@ def in_its_cage(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     for iommu in ("", "pt=off"):
         make_disk(rootfs, disk, {"data": data}, 64 << 20)
         with Machine(iso, disk, bus=bus, iommu=iommu) as vm:
-            vm.boot().run("cd /home")
+            vm.boot().run("cd /home/user")
             if (seen := wc(vm, "data")) != counts(data):
                 bad.append(f"{iommu}: {seen}")
             # The controller of SATA is part of the machine, and that of NVMe was put at 0x10.
@@ -143,7 +143,7 @@ def other_disks(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
         extra += ["-drive", f"if=none,id=other{i},format=raw,file={path}", "-device", f"{device},drive=other{i}"]
     for turn in ("first boot", "after a reboot"):
         with Machine(iso, root, bus=bus, extra=tuple(extra)) as vm:
-            vm.boot().run("cd /home")
+            vm.boot().run("cd /home/user")
             if turn == "first boot":
                 vm.run("cp /bin/ls kept")
                 vm.run("sync")
@@ -159,7 +159,7 @@ def broken_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
         root = work / f"{fault}.img"
         make_disk(rootfs, root, {}, 64 << 20)
         with Machine(iso, root, bus=bus, fault=fault) as vm:
-            vm.boot().run("cd /home")
+            vm.boot().run("cd /home/user")
             vm.run("cp /bin/ls lost", 120)
             if "errno" not in (out := vm.run("sync", 120)):
                 bad.append(f"{fault}: `sync` says nothing: {out!r}")
@@ -182,15 +182,15 @@ def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
 
     def look(vm: Machine, turn: str, lost: tuple[str, ...] = ()) -> None:
         for name, data in files.items():
-            seen = wc(vm, f"/home/{name}")
+            seen = wc(vm, f"/home/user/{name}")
             if (seen == counts(data)) == (name in lost):
                 bad.append(f"{turn}: {name}: {seen}")
         for name in ("ls", "cat", "wc"):
-            if (seen := wc(vm, f"/home/box/{name}")) != counts((rootfs / "bin" / name).read_bytes()):
+            if (seen := wc(vm, f"/home/user/box/{name}")) != counts((rootfs / "bin" / name).read_bytes()):
                 bad.append(f"{turn}: box/{name}: {seen}")
 
     with Machine(iso, disk, bus=bus) as vm:
-        vm.boot().run("cd /home")
+        vm.boot().run("cd /home/user")
         vm.run("mkdir box")
         for name in ("ls", "cat", "wc"):
             vm.run(f"cp /bin/{name} box/{name}")
@@ -208,7 +208,7 @@ def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
         if b"the catalog was damaged" not in vm.boot().log():
             bad.append("nothing was said about the catalog")
         look(vm, "damaged catalogs")
-        if "the disk is good" not in (out := vm.run("exo disk check", 120)):
+        if "the disk is good" not in (out := vm.admin("disk check", 120)):
             bad.append(f"damaged catalogs, then: {out[-600:]!r}")
         vm.run("sync")
     # The name of a file in the last list of its directory, and one byte in the middle of another file.
@@ -223,19 +223,19 @@ def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
         with Machine(iso, disk, bus=bus) as vm:
             vm.boot()
             if turn == "damaged directory and file":
-                out = vm.run("exo disk check", 120)
-                for wanted in ("damaged directory: /home\n", "damaged file: /home/file4\n"):
+                out = vm.admin("disk check", 120)
+                for wanted in ("damaged directory: /home/user\n", "damaged file: /home/user/file4\n"):
                     if wanted not in out:
                         bad.append(f"check: {wanted!r} is not in {out[-600:]!r}")
-                if "repaired, except 1 damaged files" not in (out := vm.run("exo disk repair", 120)):
+                if "repaired, except 1 damaged files" not in (out := vm.admin("disk repair", 120)):
                     bad.append(f"repair: {out[-600:]!r}")
                 vm.run("sync")
-            out = vm.run("exo disk check", 120)
-            if "damaged file: /home/file4" not in out or "damaged directory" in out:
+            out = vm.admin("disk check", 120)
+            if "damaged file: /home/user/file4" not in out or "damaged directory" in out:
                 bad.append(f"{turn}, once repaired: {out[-600:]!r}")
             look(vm, turn, ("file4", "file7"))
             # Nothing says which letter has changed: the file keeps the name that was read.
-            if (seen := wc(vm, "/home/filew")) != counts(files["file7"]):
+            if (seen := wc(vm, "/home/user/filew")) != counts(files["file7"]):
                 bad.append(f"{turn}: file7 is lost: {seen}")
     disk.unlink()
     return bad
@@ -250,23 +250,23 @@ def full_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     with Machine(iso, disk, bus=bus) as vm:
         vm.boot()
         for turn in range(3):
-            out = vm.run(f"cp -r /bin /home/copy{turn}", 300)
+            out = vm.run(f"cp -r /bin /home/user/copy{turn}", 300)
             refused[turn] = set(re.findall(r"cp: /bin/(\S+): errno -28", out))
             if out.count("errno") != len(refused[turn]):
                 bad.append(f"copy {turn}: {out[-400:]!r}")
         kept = sorted(set(programs) - refused[0])
         if len(kept) < 5 or not refused[2]:
             return [f"files refused in each copy: {[len(names) for names in refused.values()]}"]
-        for command in (f"rm /home/copy0/{kept[0]}", "echo small > /home/small", "sync"):
+        for command in (f"rm /home/user/copy0/{kept[0]}", "echo small > /home/user/small", "sync"):
             if "errno" in (out := vm.run(command, 120)):
                 bad.append(f"{command}: {out[-300:]!r}")
     with Machine(iso, disk, bus=bus) as vm:
         vm.boot()
-        if "small" not in (out := vm.run("cat /home/small")):
+        if "small" not in (out := vm.run("cat /home/user/small")):
             bad.append(f"a small file: {out[-300:]!r}")
         for turn, names in refused.items():
             wanted = {name: count for name, count in programs.items() if name not in names and (turn, name) != (0, kept[0])}
-            out = vm.run(f"cd /home/copy{turn}; wc *", 300) if wanted else ""
+            out = vm.run(f"cd /home/user/copy{turn}; wc *", 300) if wanted else ""
             seen = dict(line.rsplit(" ", 1)[::-1] for line in out.splitlines() if line.count(" ") == 3)
             if seen != wanted:
                 bad.append(f"copy {turn}: {[(name, seen.get(name)) for name in wanted if seen.get(name) != wanted[name]][:5]}, "
@@ -300,7 +300,7 @@ def record(iso: Path, base: Path, log: Path, bus: str) -> list[int]:
     shutil.copyfile(base, disk)
     log.touch()
     with Machine(iso, disk, write_log=log, bus=bus) as vm:
-        vm.boot().run("cd /home")
+        vm.boot().run("cd /home/user")
         marks = []
         for command, _ in STEPS:
             out = vm.run(command)
@@ -371,7 +371,7 @@ def power_cuts(iso: Path, rootfs: Path, work: Path, cuts: int, seed: int, jobs: 
         rebuild(base, log, entries, cut, random.Random(seed * 1000 + number), image)
         try:
             with Machine(iso, image, bus=bus) as vm:
-                vm.boot().run("cd /home")
+                vm.boot().run("cd /home/user")
                 tree = {name: identify(seen) for name in NAMES if "errno -2" not in str(seen := wc(vm, name))}
         except GuestError as err:
             return f"cut {cut}: {err}"

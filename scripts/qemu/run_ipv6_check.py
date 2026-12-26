@@ -191,10 +191,10 @@ def main() -> int:
                 check("the prefix of a stranger is not taken", not addresses(linux, "2001:db8:bad::"), linux.ask("state")["seen"])
 
                 for _ in range(2):
-                    out = vm.run("exo phoenix switch")
+                    out = vm.admin("switch")
                     wrong = is_back(vm, linux) if "switch completed" in out else out
                     check("ExoPhoenix switch: network and policy are back", not wrong, wrong)
-                for victim in ("network_server", "net_policy_serve", "virtio_net_drive"):
+                for victim in ("network_server", "net_policy_server", "virtio_net_driver"):
                     mark = len(vm.log())
                     wrong = network.kill_and_check(vm, Services(linux), victim, ME)
                     check(f"{victim} killed: network and policy are back", not wrong, wrong)

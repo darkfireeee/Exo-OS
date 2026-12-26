@@ -28,6 +28,9 @@ KEYS = {
 }
 BLOCK = "disable-modern=on,disable-legacy=off,indirect_desc=off,event_idx=off,queue-size=16"
 PROMPT = re.compile(rb"exosh:[^\r\n]*\$")
+# The administrator of the machines of the benches, chosen at the first command that needs one.
+PASSWORD = "only for the benches"
+QUESTION = re.compile(rb"New password of the administrator[^:]*: |Again: |Password of the administrator: ")
 
 
 # `verify_base.py` looks for these words.
@@ -36,6 +39,23 @@ QEMU_CRASHED = "QEMU itself crashed"
 
 class GuestError(RuntimeError):
     pass
+
+
+def answer(vm: "Machine", start: int, timeout: float) -> bytes:
+    """Types the password each time that `admin` asks for it, until the prompt is back. Returns what came after the last
+    answer. `vm`: anything with `log` and `type`."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        seen = vm.log()[start:]
+        if question := QUESTION.search(seen):
+            start += question.end()
+            time.sleep(0.3)
+            vm.type(PASSWORD + "\n")
+        elif PROMPT.search(seen):
+            return seen
+        else:
+            time.sleep(0.05)
+    raise GuestError(f"`admin` does not end: {vm.log()[-300:].decode('utf-8', 'replace')}")
 
 
 def monitor(qmp: socket.socket, line: str) -> str:
@@ -227,6 +247,28 @@ class Machine:
                 raise GuestError(f"the machine stopped during {text!r}")
             time.sleep(0.05)
         raise GuestError(f"no answer to {text!r}: {self.log()[-300:].decode('utf-8', 'replace')}")
+
+    def admin(self, command: str, timeout: float = 90) -> str:
+        """Runs `admin command` and returns what it printed. The console alone cannot change anything of the system."""
+        for _ in range(3):
+            out = answer(self, self.start(f"admin {command}"), timeout)
+            text = "\n".join(line.strip() for line in out.decode("utf-8", "replace").replace("\r", "\n").split("\n")[:-1] if line.strip())
+            # The letters are not shown: one can be lost on a busy host.
+            if "they are not the same" not in text and "wrong password" not in text:
+                return text
+        raise GuestError(f"the password is never right: {text}")
+
+    def restart(self, server: str) -> str | None:
+        """`init` ends a server and starts another one. None once it is done: the new one has another number."""
+        def number() -> str | None:
+            # `ps` cuts names after 16 characters.
+            found = re.search(rf"^(\d+)\s+{server[:16]}", self.run("ps"), re.M)
+            return found and found[1]
+
+        before = number()
+        out = self.admin(f"restart {server}")
+        after = number()
+        return None if before and after and before != after else f"{server} was {before}, and is {after}: {out}"
 
     def close(self) -> None:
         if self.proc.poll() is None:

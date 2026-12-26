@@ -135,15 +135,15 @@ class Bench:
             self.check("text written by Linux", "from Linux" in (out := vm.run("cat /mnt/usb/README.TXT")), out)
             self.check("without capitals", "from Linux" in (out := vm.run("cat /mnt/usb/readme.txt")), out)
             begin = time.time()
-            out = vm.run("cp /mnt/usb/Photos*/A*.jpg /home/photo", 120)
+            out = vm.run("cp /mnt/usb/Photos*/A*.jpg /home/user/photo", 120)
             seconds = time.time() - begin
-            self.check(f"4 MiB copied from the stick ({4 / seconds:.1f} MiB/s)", counts(large) in (out := out + vm.run("wc /home/photo")), out)
+            self.check(f"4 MiB copied from the stick ({4 / seconds:.1f} MiB/s)", counts(large) in (out := out + vm.run("wc /home/user/photo")), out)
             vm.run("cd /mnt/usb")
             self.check("a relative path, from the stick", "/mnt/usb" in (out := vm.run("pwd")) and "A long name.jpg" in (out := out + vm.run("ls Photos*")), out)
-            for command in ("mkdir -p Work/deep", "cp /bin/exosh Work/deep/program", "cp /home/photo 'Work/copied photo.jpg'", "echo first > Work/note.txt",
+            for command in ("mkdir -p Work/deep", "cp /bin/exosh Work/deep/program", "cp /home/user/photo 'Work/copied photo.jpg'", "echo first > Work/note.txt",
                             "echo second >> Work/note.txt", "mv Work/note.txt 'Work/deep/renamed note.txt'", "mkdir gone", "touch gone/file", "rm gone/file", "rmdir gone",
-                            "cp README.TXT copy.txt", "mv copy.txt README.TXT", "mv Work/deep/program /home/program", "cp /home/program Work/deep/program",
-                            "cp -r Work /home", "mv /home/Work Moved", "mv 'Moved/copied photo.jpg' Moved/deep"):
+                            "cp README.TXT copy.txt", "mv copy.txt README.TXT", "mv Work/deep/program /home/user/program", "cp /home/user/program Work/deep/program",
+                            "cp -r Work /home/user", "mv /home/user/Work Moved", "mv 'Moved/copied photo.jpg' Moved/deep"):
                 out = vm.run(command, 120)
                 self.check(f"{command}", "errno" not in out and ": " not in out.split("$")[0], out)
             self.check("a file is not copied over itself", "are the same file" in (out := vm.run("cp README.TXT readme.txt")), out)
@@ -218,13 +218,13 @@ class Bench:
             self.check("each has its files", "first stick" in out and "second stick" in out, out)
             out = vm.run("mv /mnt/usb/one.txt /mnt/usb2/moved.txt; cat /mnt/usb2/moved.txt; ls /mnt/usb")
             self.check("a file moved from one to the other", "first stick" in out and "one.txt" not in out.split("first stick")[1], out)
-            start = vm.start("kill -9 usb_server")
+            start = len(vm.log())
+            wrong = vm.restart("usb_server")
             back = vm.wait(b"in /mnt/usb2\n", 40, start)
-            time.sleep(1)
-            self.check("the server dies: keyboard and sticks are back", back and "up " in vm.run("uptime"), vm.log()[start:])
+            self.check("the server dies: keyboard and sticks are back", not wrong and back and "up " in vm.run("uptime"), wrong or vm.log()[start:])
             out = vm.run("cat /mnt/usb/moved.txt /mnt/usb2/moved.txt /mnt/usb/two.txt /mnt/usb2/two.txt")
             self.check("and their files", "first stick" in out and "second stick" in out, out)
-            out = vm.run("exo phoenix switch")
+            out = vm.admin("switch")
             self.check("ExoPhoenix switch", "switch completed" in out, out)
             out = vm.run("cat /mnt/usb/two.txt /mnt/usb2/two.txt", 60)
             self.check("the files after the switch", "second stick" in out, out)

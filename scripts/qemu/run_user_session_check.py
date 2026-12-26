@@ -110,6 +110,10 @@ def main() -> int:
                     ("the random seed", "settings cat /var/lib/random-seed"),
                     ("the end of a server", "programs /bin/kill 64"),
                     ("the network", "settings ping 127.0.0.1"),
+                    ("the log, with the right on the settings", "settings cat /var/log/system.log"),
+                    ("a change of the log, with the right to read it", "log touch /var/log/system.log.old"),
+                    ("the end of the log", "log rm /var/log/system.log"),
+                    ("the password file, with the right on the log", "log cat /etc/exo/admin.key"),
                 ):
                     text = dialogue(vm, f"admin {command}", ask, b"exosh:")
                     check(f"refused to the administrator: {name}", "errno" in text, text)
@@ -117,6 +121,14 @@ def main() -> int:
                 allowed(vm, "a copy of a program, that belongs to the user", "cp /bin/touch /home/user/touch; chmod 755 /home/user/touch")
                 text = dialogue(vm, "admin settings /home/user/touch /etc/evil", ask, b"exosh:")
                 check("the token does not follow a program of the user", "errno" in text, text)
+                text = dialogue(vm, "admin log grep kernel /var/log/system.log", ask, b"exosh:", 90)
+                check("the log is read", "errno" not in text and "kernel" in text, text)
+                refused(vm, "the log, afterwards", "cat /var/log/system.log")
+                text = vm.run("exo phoenix switch")
+                check("refused: a switch of ExoPhoenix", "error code -1" in text and "admin switch" in text, text)
+                text = dialogue(vm, "admin switch", ask, b"exosh:", 90)
+                check("the administrator asks for one", "switch completed" in text, text)
+                allowed(vm, "and the session goes on", "cat /home/user/Notes/mine.txt", "mine")
                 text = dialogue(vm, "admin disk check", ask, b"exosh:", 90)
                 check("the disk is checked", "errno" not in text and "disk" in text, text)
                 text = dialogue(vm, "admin restart audio_server", ask, b"exosh:", 90)
