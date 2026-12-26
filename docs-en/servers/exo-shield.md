@@ -34,7 +34,7 @@ After six files, and each time that twice as much was sent, the next call of the
 
 ## 2. The Model
 
-Forty trees of three questions, whole numbers only. They were trained on commands that have really run in Exo-OS, good and bad, and not on made-up figures. `tools/ngav/README.md` says how to collect traces and to train again; the training prints what is found in families of attacks that the model has never seen.
+Forty trees of three questions, whole numbers only. They were trained on commands that have really run in Exo-OS, good and bad, and not on made-up figures. Judged on commands that it had not seen, it finds 97 % of the attacks where the rules find 75 %, and holds none of 2 041 honest commands. Rules and model together find 89 % of a family of attacks that the model has never seen. Nobody is held for less than six files harmed or 32 KiB sent. `tools/ngav/README.md` says how to collect traces and to train again.
 
 ## 3. Content
 
@@ -126,4 +126,4 @@ cargo test -p exo-shield --lib          # the rules, the model, and attacks on t
 python3 scripts/qemu/run_ngav_check.py --iso target/verify/compat.iso --disk target/verify/compat-disk.img
 ```
 
-The second one runs twenty attacks on a machine, with the only rights of whoever starts them, and checks that the files are back. `VAR-47` (`doors`) has a program try closed ports next to another one whose server is only away.
+The second one runs 27 attacks on a machine, four of them on a stick, with the only rights of whoever starts them, and checks that the files are back. `VAR-47` (`doors`) has a program try closed ports next to another one whose server is only away.

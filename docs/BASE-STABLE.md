@@ -52,7 +52,7 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |
 | Messages | Un message réveille tout de suite son destinataire, même sur un autre cœur ; celui qui attend le réseau est prévenu ; le travail du noyau pour chacun est compté et borné | `ipc-speed`, `security-audit` (VAR-39, VAR-40) |
 | Mémoire | Toute la mémoire sert, au-delà de 4 Gio aussi ; un programme peut en prendre la plus grande part et faire un `fork` ; ce qu'il rend sert tout de suite aux autres | `memory`, `security-audit` (VAR-45) |
-| Sécurité | 52 paliers d'attaque sur quatre cœurs, dont `mprotect`, droits des fichiers par toutes les portes, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Sécurité | 53 paliers d'attaque sur quatre cœurs, dont `mprotect`, droits des fichiers par toutes les portes, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
 | Attaques sur les fichiers | Une commande qui prend en otage, vide ou envoie les fichiers d'une personne est retenue, sur le disque comme sur une clé USB, et une personne récupère tous ses fichiers ; un fichier dangereux est fermé à tous | `shield` |
 | Session | Une personne à la console ne peut rien changer au système ; `admin` ouvre un seul droit à la fois, avec un mot de passe ; un programme de la personne ne profite pas du jeton | `user-session` |
 | Place du noyau | Différente à chaque démarrage, dans la moitié haute ; rien n'est à la fois modifiable et exécutable, et son code n'est modifiable par aucune adresse ; la table d'un programme n'a que l'entrée du noyau | `kernel-place`, `security-audit` (VAR-36) |
