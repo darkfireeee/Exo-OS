@@ -88,6 +88,8 @@ $ exo shield end 94
 | `exo shield end NUMBER` | the same | ends what is held, and gives the files back |
 | `admin release NUMBER` | the password of the administrator | lets it go on: it is not asked about again |
 
+At the desktop, a window says which program is held and why, with a button that ends it and gives the files back; the settings keep the list.
+
 Each verdict is also a line of the journal, that is kept on the disk (`admin log`).
 
 | `msg_type` | From | Answer (`status: i64`, `data: [u8; 56]`) |
@@ -97,7 +99,7 @@ Each verdict is also a line of the journal, that is kept on the disk (`admin log
 | `3` `SHIELD_RELEASE` | `init` | none |
 | `4` `SHIELD_RULE` | `init`, `exosh`, `exo_compositor` | the name of a rule |
 | `5` `SHIELD_LOOK` | `exosh` | whether an open file is dangerous, and for which rule |
-| `6` `SHIELD_END` | `exosh` | how many files are back, and how many could not be |
+| `6` `SHIELD_END` | `exosh`, `exo_compositor` | how many files are back, and how many could not be |
 | `7` `SHIELD_STORY` | `init`, `exosh`, `exo_compositor` | what one command has done |
 
 The kernel says who asks: there is no token to steal.

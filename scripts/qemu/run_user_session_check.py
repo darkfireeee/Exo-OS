@@ -59,6 +59,21 @@ def main() -> int:
         time.sleep(1)
         return vm.log()[at:].decode("utf-8", "replace")
 
+    def is_locked(vm: Machine) -> bool:
+        """A closed desktop keeps the keyboard: the console, behind it, hears nothing."""
+        start = len(vm.log())
+        vm.type("k")
+        time.sleep(1.5)
+        is_heard = len(vm.log()) != start
+        if is_heard:
+            vm._qmp("send-key", {"keys": [{"type": "qcode", "data": "backspace"}], "hold-time": 30})
+            time.sleep(0.5)
+        return not is_heard
+
+    def lock(vm: Machine) -> None:
+        vm._qmp("send-key", {"keys": [{"type": "qcode", "data": key} for key in ("meta_l", "l")], "hold-time": 60})
+        time.sleep(3)
+
     with tempfile.TemporaryDirectory(prefix="exo-user-") as tmp:
         disk = Path(tmp) / "root.img"
         shutil.copyfile(args.root, disk)
@@ -68,6 +83,12 @@ def main() -> int:
                 allowed(vm, "the console belongs to a user", "whoami", "user")
                 allowed(vm, "it has a number of its own", "id", "uid=1000(user) gid=1000(user)")
                 allowed(vm, "its files are its own", "echo mine > /home/user/Notes/mine.txt; cat /home/user/Notes/mine.txt", "mine")
+                check("the desktop is there", vm.wait(b"Desktop initial frame presented", 60))
+                lock(vm)
+                check("a closed desktop hides the console", is_locked(vm))
+                vm.type("\n")
+                time.sleep(3)
+                check("without a password on the machine, it opens again", not is_locked(vm))
                 allowed(vm, "/tmp is for all", "echo a > /tmp/a; cat /tmp/a; rm /tmp/a", "a")
                 for name, command in (
                     ("a setting", "echo evil > /etc/evil"), ("a setting that exists", "echo evil > /etc/passwd"),
@@ -140,6 +161,15 @@ def main() -> int:
                 time.sleep(16)
                 text = dialogue(vm, "admin settings id", ask, b"uid=")
                 check("then it is accepted again", "uid=1000" in text, text)
+                lock(vm)
+                vm.type(f"{WRONG}\n")
+                time.sleep(6)
+                check("a wrong password does not open the desktop", is_locked(vm))
+                # The letter of the question before is still there.
+                vm._qmp("send-key", {"keys": [{"type": "qcode", "data": "backspace"}], "hold-time": 30})
+                vm.type(f"{GOOD}\n")
+                time.sleep(6)
+                check("the right one opens it", not is_locked(vm))
                 vm.start("poweroff")
                 check("the user of the console switches the machine off", vm.proc.wait(30) == 0)
             with Machine(args.iso, disk) as vm:
