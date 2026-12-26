@@ -3,6 +3,7 @@
 
 use crate::cores::{call, child, wait, Shared, SIGKILL};
 use crate::raw::*;
+use crate::security_and_phoenix::in_quarantine;
 use exo_abi::errno::{EFAULT, EINVAL, ENOSYS, EPERM};
 use exo_abi::numbers::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -241,6 +242,7 @@ fn refused_and_allowed() -> Answer {
     /// Everything but the network and new programs.
     const WITHOUT_FORK: u64 = 0x1_E45F;
     const TURNS: u32 = 3000;
+    const CONFINED: i32 = 42;
     let shared = Shared::new()?;
     let ready = |own: usize| {
         shared.word(own).store(1, Ordering::Release);
@@ -262,7 +264,8 @@ fn refused_and_allowed() -> Answer {
                 _ => return 3,
             }
             if turn % 8 == 0 && call(SYS_GETPPID, 0, 0, 0) <= 0 {
-                return 4;
+                // It insists on what it has given up: `exo_shield` confines it, and then everything is refused.
+                return if in_quarantine() { CONFINED } else { 4 };
             }
         }
         0
@@ -287,7 +290,10 @@ fn refused_and_allowed() -> Answer {
         })?);
     }
     let statuses: Vec<i64> = pids.into_iter().map(wait).collect();
-    if statuses == [0; 4] { Ok(()) } else { Err(format!("{statuses:x?}")) }
+    // Nothing is taken from the others because of it.
+    let (insists, others) = (statuses[0], &statuses[1..]);
+    println!("VAR-43: the one that insists: {insists:#x}");
+    if [0, i64::from(CONFINED) << 8].contains(&insists) && others == [0; 3] { Ok(()) } else { Err(format!("{statuses:x?}")) }
 }
 
 pub fn run() -> Result<(), String> {
