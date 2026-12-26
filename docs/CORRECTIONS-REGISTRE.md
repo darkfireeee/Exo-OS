@@ -479,7 +479,7 @@ Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le dé
 
 **ExoShield**
 
-- [x] **SEC-43 · MAJOR · Lu — 27 000 lignes d'ExoShield ne recevaient aucune donnée** : antivirus, apprentissage, pare-feu, DNS, bac à sable. Les règles restantes punissaient aussi le shell pour les erreurs de ses enfants. *Corrigé :* environ 900 lignes, une règle par danger réel (`judge.rs`) : portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, programme non signé. Les points s'oublient avec le temps, les serveurs ne sont jamais punis pour autrui, et `exo shield` montre pourquoi un programme est enfermé.
+- [x] **SEC-43 · MAJOR · Lu — La plus grande partie des 27 000 lignes d'ExoShield ne recevait aucune donnée** : l'antivirus avait zéro signature et personne ne lui donnait de fichier ; personne ne consultait son pare-feu, son filtre DNS ni son bac à sable. Seuls le suivi du comportement et le modèle appris entendaient les refus du noyau ; le modèle pouvait enfermer un programme sans que rien ne dise pourquoi. Les règles restantes punissaient aussi le shell pour les erreurs de ses enfants. *Corrigé :* environ 900 lignes, une règle par danger réel (`judge.rs`) : portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, programme non signé. Les points s'oublient avec le temps, les serveurs ne sont jamais punis pour autrui, et `exo shield` montre pourquoi un programme est enfermé.
 - [x] **SEC-49 · MINOR · Exécuté — Un programme enfermé qui insistait faisait compter des milliers d'événements « perdus »**, ce qui faisait croire à une attaque cachée. *Corrigé :* le noyau ne répète plus à ExoShield ce qu'il sait déjà ; un plantage ou un acte grave est toujours dit. Test : `a_confined_program_fills_nothing_but_hides_nothing_grave`.
 
 **Serveur de chiffrement**
@@ -499,6 +499,8 @@ Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le dé
 
 **Limites connues**
 
+- ExoShield n'entend que ce qui est refusé, les plantages et les connexions sans réponse. Un programme qui abuse des droits qu'il a (chiffrer tous les fichiers de la personne, envoyer ses données vers une adresse permise) n'est pas vu. Il n'a ni signatures ni modèle appris.
+- Un programme lancé par une personne a tous ses droits sur ses fichiers : les appels POSIX regardent l'utilisateur et les niveaux, pas un jeton par fichier.
 - Les serveurs rangent encore des objets sous le numéro d'un processus. Il ne ressert qu'après 32 768 autres, et seuls les services peuvent leur écrire.
 - Une promesse de `pledge` faite après l'ouverture d'un socket ne ferme pas ce socket.
 - Un programme peut afficher une fausse question de mot de passe : rien ne la distingue de celle du shell.
