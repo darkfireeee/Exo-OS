@@ -115,6 +115,7 @@ pub fn resolve_blob_id(path_bytes: &[u8]) -> Result<BlobId, ElfLoadError> {
         match resolve_path_with_symlinks(path_bytes, true, false).and_then(|path| path_entry(&path)) {
             Ok((blob_id, _)) => return Ok(blob_id),
             Err(FsBridgeError::NotFound) => return Err(ElfLoadError::NotFound),
+            Err(FsBridgeError::PermDenied) => return Err(ElfLoadError::PermissionDenied),
             // A directory on the way cannot be read. The programs of the system image
             // still have the blob derived from their path: let the system start.
             Err(_) => {}
@@ -167,8 +168,15 @@ pub fn read_blob_from_cache(blob_id: &BlobId) -> Result<Arc<[u8]>, ElfLoadError>
     trace_blob(b"elf: cache read ", blob_id);
     load_blob_cached(blob_id).map_err(|_| {
         // The file was found before: with a signed system, its content is refused.
-        if system_files::are_checked() { ElfLoadError::PermissionDenied } else { ElfLoadError::NotFound }
+        if system_files::are_checked() { not_signed() } else { ElfLoadError::NotFound }
     })
+}
+
+/// Tells `exo_shield` who has tried to start a program that is not on the signed list.
+fn not_signed() -> ElfLoadError {
+    use crate::security::shield_feed::{file_refusal, file_refused, severity};
+    file_refused(crate::syscall::fast_path::syscall_current_pid(), file_refusal::NOT_SIGNED, severity::HIGH);
+    ElfLoadError::PermissionDenied
 }
 
 /// Bytes and identity of the program at `path`, if it may run there.
@@ -177,7 +185,7 @@ pub fn read_program(path: &[u8], blob_id: &BlobId) -> Result<(Arc<[u8]>, [u8; 32
     let identity = image_identity(blob_id, &data);
     if !system_files::may_run(path, &identity) {
         trace_blob(b"elf: not a signed program: ", blob_id);
-        return Err(ElfLoadError::PermissionDenied);
+        return Err(not_signed());
     }
     Ok((data, identity))
 }

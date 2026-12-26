@@ -52,6 +52,7 @@ pub fn map_kernel_event_type(et: u8) -> engine::EventType {
         3 => engine::EventType::Network,    // kernel NETWORK
         4 => engine::EventType::Ipc,        // kernel IPC
         5 => engine::EventType::Capability, // kernel CAPABILITY
+        7 => engine::EventType::Filesystem, // kernel FILESYSTEM
         other => engine::EventType::Custom(other),
     }
 }

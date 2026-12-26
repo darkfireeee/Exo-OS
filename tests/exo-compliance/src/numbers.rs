@@ -49,6 +49,14 @@ fn innocent() -> i32 {
     0
 }
 
+/// Without any right, tries to change two files of the system.
+fn refused_twice() -> i32 {
+    // SAFETY: only numbers.
+    unsafe { syscall1(SYS_SETUID, 1234) };
+    let refused = ["/etc/var38", "/bin/var38"].iter().filter(|path| std::fs::write(path, "x").is_err()).count();
+    if refused == 2 { 0 } else { 1 }
+}
+
 /// The memory that thousands of processes have used comes back, but for a few reserves.
 fn memory_is_back(before: u64) -> Result<(), String> {
     std::thread::sleep(Duration::from_millis(500));
@@ -72,6 +80,13 @@ pub fn run() -> Result<(), String> {
         wait(guilty[guilty.len() - 1]);
         use_a_number()?;
     }
+    // One that goes after the files of the system: it also stops just before the quarantine.
+    guilty.push(child(refused_twice)?);
+    match wait(guilty[guilty.len() - 1]) {
+        0 => {}
+        status => return Err(format!("the files of the system: status {status:#x}")),
+    }
+    use_a_number()?;
     std::thread::sleep(Duration::from_millis(300));
     let (first, last) = (guilty[0], guilty[guilty.len() - 1]);
     let mut before = 0;
@@ -87,11 +102,12 @@ pub fn run() -> Result<(), String> {
             before = free_memory();
         }
         // Just before the numbers of the guilty ones: the next programs do something.
-        while number < first && number + BEFORE >= first && seen == 0 {
+        while number < first && number + BEFORE >= first && seen < guilty.len() {
             let pid = child(innocent)?;
             let status = wait(pid);
             if guilty.contains(&pid) {
                 seen += 1;
+                println!("VAR-38: {pid} serves again");
                 if status != 0 {
                     return Err(format!("the program {pid} is punished for another one that had its number: status {status:#x}"));
                 }
