@@ -167,68 +167,40 @@ pub fn cmd_stat(rest: &[u8], state: &ShellState) {
         write_all(b"stat: path too long\n");
         return;
     };
-    let resolved_opt = resolve_exofs_path(&path, path_len);
-    let stat_opt = stat_path(&path);
-    if resolved_opt.is_none() && stat_opt.is_none() {
+    let Some(about) = stat_path(&path) else {
         print_errno(b"stat", syscall::ENOENT);
         return;
-    }
-
-    let is_dir = stat_opt.map(|s| is_dir_mode(s.st_mode)).unwrap_or(false);
-    let obj_kind = resolved_opt.map(|r| r.object_kind).unwrap_or(if is_dir { 1 } else { 0 });
-
-    write_all(b"Object   : ");
+    };
+    let kind: &[u8] = match about.st_mode & 0o170_000 {
+        S_IFDIR => b"folder",
+        0o120_000 => b"symbolic link",
+        0o140_000 => b"socket",
+        S_IFREG => b"file",
+        _ => b"device or pipe",
+    };
+    write_all(b"Name     : ");
     write_bytes(&path[..path_len]);
     write_all(b"\nType     : ");
-    match obj_kind {
-        1 => write_all(b"Directory (d)\n"),
-        2 => write_all(b"Executable Code (x)\n"),
-        3 => write_all(b"Relation (r)\n"),
-        4 => write_all(b"Secret (s)\n"),
-        5 => write_all(b"Configuration (c)\n"),
-        _ => if is_dir {
-            write_all(b"Directory (d)\n")
-        } else {
-            write_all(b"Immutable Blob (b)\n")
-        },
-    }
-
-    write_all(b"Rights   : ");
-    if is_dir {
-        write_all(b"rw-lk-d (READ | WRITE | LIST | LINK | DERIVE)\n");
-    } else if path.starts_with(b"/mnt/usb") {
-        write_all(b"rw----d (READ | WRITE | DERIVE, MS_NOEXEC enforced)\n");
-    } else {
-        write_all(b"rw---sd (READ | WRITE | SEAL | DERIVE)\n");
-    }
-
-    if let Some(res) = resolved_opt {
-        let mut hex_buf = [0u8; 64];
-        let mut hlen = 0usize;
-        push_hex_bytes(&mut hex_buf, &mut hlen, &res.object_id[..8]);
-        write_all(b"CapToken : @");
-        write_bytes(&hex_buf[..hlen]);
-        write_all(b"\nEpoch    : ");
-        write_u64(res.epoch_id.max(1));
-        write_all(b"\nSize     : ");
-        write_u64(res.size_bytes);
-        write_all(b" bytes\nBLAKE3   : ");
-        if obj_kind == 4 {
-            write_all(b"[redacted - SecretObject S-09]\n");
-        } else {
-            let mut b3_buf = [0u8; 64];
-            let mut blen = 0usize;
-            push_hex_bytes(&mut b3_buf, &mut blen, &res.blob_id);
-            write_bytes(&b3_buf[..blen]);
-            write_all(b"\n");
-        }
-    } else if let Some(st) = stat_opt {
-        write_all(b"Size     : ");
-        write_i64(st.st_size);
-        write_all(b" bytes\nEpoch    : ---- (VFS pseudo/compat)\n");
-    }
+    write_all(kind);
+    write_all(b"\nRights   : ");
+    write_all(&rights_of(about.st_mode));
+    write_all(b"\nOwner    : ");
+    write_u64(about.st_uid.into());
+    write_all(b"\nGroup    : ");
+    write_u64(about.st_gid.into());
+    write_all(b"\nSize     : ");
+    write_i64(about.st_size);
+    write_all(b" bytes\nNames    : ");
+    write_u64(about.st_nlink);
+    write_all(b"\nNumber   : ");
+    write_u64(about.st_ino);
+    write_all(b"\n");
 }
 
+/// Who may do what, as the kernel checks it: the owner, the group, the others.
+fn rights_of(mode: u32) -> [u8; 9] {
+    core::array::from_fn(|i| if mode & 0o400 >> i != 0 { b"rwx"[i % 3] } else { b'-' })
+}
 
 pub fn parse_ls_args(mut rest: &[u8]) -> (LsOptions, &[u8]) {
     let mut opts = LsOptions::default();
@@ -309,192 +281,44 @@ pub fn parse_ls_dirents(
     }
 }
 
-pub fn resolve_exofs_path(path: &[u8; PATH_MAX], path_len: usize) -> Option<syscall::ExofsPathResolveResult> {
-    if path_len == 0 {
-        return None;
-    }
-    let mut resolved = syscall::ExofsPathResolveResult::default();
-    let rc = unsafe {
-        syscall::exofs_path_resolve_raw(
-            path.as_ptr() as u64,
-            path_len as u64,
-            0,
-            &mut resolved,
-            syscall::EXOFS_RIGHT_READ_ONLY as u64,
-        )
-    };
-    if rc >= 0 {
-        Some(resolved)
-    } else {
-        None
-    }
-}
-
-pub fn push_hex_bytes(out: &mut [u8], len: &mut usize, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in bytes {
-        let pair = [
-            HEX[(b >> 4) as usize],
-            HEX[(b & 0xF) as usize],
-        ];
-        push_bytes(out, len, &pair);
-    }
-}
-
-pub fn push_u64_padded4(out: &mut [u8], len: &mut usize, val: u64) {
-    let v = (val % 10_000) as u32;
-    let digits = [
-        b'0' + ((v / 1000) % 10) as u8,
-        b'0' + ((v / 100) % 10) as u8,
-        b'0' + ((v / 10) % 10) as u8,
-        b'0' + (v % 10) as u8,
-    ];
-    push_bytes(out, len, &digits);
-}
-
-fn push_hex16(buf: &mut [u8], len: &mut usize, val: u16) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let b0 = HEX[((val >> 12) & 0xF) as usize];
-    let b1 = HEX[((val >> 8) & 0xF) as usize];
-    let b2 = HEX[((val >> 4) & 0xF) as usize];
-    let b3 = HEX[(val & 0xF) as usize];
-    push_bytes(buf, len, &[b0, b1, b2, b3]);
+/// Something at the right of a column of `width` letters.
+fn push_column(line: &mut [u8], len: &mut usize, width: usize, write: impl FnOnce(&mut [u8], &mut usize)) {
+    let mut text = [0u8; 32];
+    let mut size = 0;
+    write(&mut text, &mut size);
+    (size..width).for_each(|_| push_bytes(line, len, b" "));
+    push_bytes(line, len, &text[..size]);
 }
 
 pub fn print_long_entry(path: &[u8; PATH_MAX], path_len: usize, name: &[u8], opts: LsOptions) {
     let mut line = [0u8; PATH_MAX + 160];
     let mut len = 0usize;
 
-    let resolved_opt = resolve_exofs_path(path, path_len);
-    let stat_opt = stat_path(path);
-
-    if resolved_opt.is_none() && stat_opt.is_none() {
-        push_bytes(&mut line, &mut len, b"?  -------  .           @0000  ep:----  0         --------  ");
+    let Some(about) = stat_path(path) else {
+        push_bytes(&mut line, &mut len, b"?---------      ?        ?  ");
         push_bytes(&mut line, &mut len, name);
         push_bytes(&mut line, &mut len, b"\n");
         write_bytes(&line[..len]);
         return;
-    }
-
-    let is_usb = path.starts_with(b"/mnt/usb");
-    let is_dir = stat_opt.map(|s| is_dir_mode(s.st_mode)).unwrap_or(false);
-    let is_exec = stat_opt.map(|s| (s.st_mode & 0o111) != 0).unwrap_or(false) && !is_usb;
-
-    // 1. Type
-    let obj_type = if is_dir {
-        b'd'
-    } else if let Some(ref res) = resolved_opt {
-        match res.object_kind {
-            1 => b'd',
-            2 => b'x',
-            3 => b'r',
-            4 => b's',
-            5 => b'c',
-            _ => if is_exec { b'x' } else { b'b' },
-        }
-    } else if is_exec {
-        b'x'
-    } else {
-        b'b'
     };
-    push_bytes(&mut line, &mut len, &[obj_type, b' ', b' ']);
-
-    // 2. Rights (7 characters)
-    let rights: [u8; 7] = if is_dir {
-        *b"rw-lk-d"
-    } else if is_usb {
-        *b"rw----d"
-    } else if obj_type == b'x' {
-        *b"r-x---d"
-    } else if obj_type == b's' {
-        *b"r----sd"
-    } else {
-        *b"rw---sd"
+    let is_dir = is_dir_mode(about.st_mode);
+    let kind = match about.st_mode & 0o170_000 {
+        S_IFDIR => b'd',
+        0o120_000 => b'l',
+        0o140_000 => b's',
+        _ => b'-',
     };
-    push_bytes(&mut line, &mut len, &rights);
+    push_bytes(&mut line, &mut len, &[kind]);
+    push_bytes(&mut line, &mut len, &rights_of(about.st_mode));
+    push_column(&mut line, &mut len, 7, |line, len| push_i64(line, len, about.st_uid.into()));
+    push_column(&mut line, &mut len, 9, |line, len| if opts.human { push_human_size(line, len, about.st_size) } else { push_i64(line, len, about.st_size) });
     push_bytes(&mut line, &mut len, b"  ");
 
-    // 3. Flags (10 characters)
-    let flags_str: &[u8; 10] = if is_usb {
-        b"[usb]     "
-    } else if let Some(ref res) = resolved_opt {
-        if (res.flags & 0x01) != 0 {
-            b"[sealed]  "
-        } else if obj_type == b'x' {
-            b"[sig ok]  "
-        } else if obj_type == b's' {
-            b"[enc]     "
-        } else {
-            b".         "
-        }
-    } else {
-        b".         "
-    };
-    push_bytes(&mut line, &mut len, flags_str);
-    push_bytes(&mut line, &mut len, b"  @");
-
-    // 4. CapToken (@<token:04x>)
-    let token_u16 = if let Some(ref res) = resolved_opt {
-        u16::from_le_bytes([res.object_id[0], res.object_id[1]])
-    } else if let Some(ref st) = stat_opt {
-        (st.st_ino & 0xFFFF) as u16
-    } else {
-        0
-    };
-    push_hex16(&mut line, &mut len, token_u16);
-
-    // 5. Epoch (ep:<epoch:04>)
-    push_bytes(&mut line, &mut len, b"  ep:");
-    if let Some(ref res) = resolved_opt {
-        if !is_usb {
-            push_u64_padded4(&mut line, &mut len, res.epoch_id.max(1));
-        } else {
-            push_bytes(&mut line, &mut len, b"----");
-        }
-    } else {
-        push_bytes(&mut line, &mut len, b"----");
-    }
-    push_bytes(&mut line, &mut len, b"  ");
-
-    // 6. Size (8 columns min)
-    let size_val = resolved_opt
-        .map(|r| r.size_bytes as i64)
-        .or_else(|| stat_opt.map(|s| s.st_size))
-        .unwrap_or(0);
-    let size_start = len;
-    if opts.human {
-        push_human_size(&mut line, &mut len, size_val);
-    } else {
-        push_i64(&mut line, &mut len, size_val);
-    }
-    let size_written = len - size_start;
-    let mut pad = 0usize;
-    while size_written + pad < 8 {
-        push_bytes(&mut line, &mut len, b" ");
-        pad += 1;
-    }
-    push_bytes(&mut line, &mut len, b"  ");
-
-    // 7. BLAKE3 truncated to 8 hex chars (-------- for dirs and secrets S-09)
-    if obj_type == b'd' || obj_type == b's' {
-        push_bytes(&mut line, &mut len, b"--------");
-    } else if let Some(ref res) = resolved_opt {
-        if res.blob_id != [0u8; 32] {
-            push_hex_bytes(&mut line, &mut len, &res.blob_id[..4]);
-        } else {
-            push_bytes(&mut line, &mut len, b"00000000");
-        }
-    } else {
-        push_bytes(&mut line, &mut len, b"--------");
-    }
-    push_bytes(&mut line, &mut len, b"  ");
-
-    // 8. Name
     push_colored_name(
         &mut line,
         &mut len,
         name,
-        stat_opt.map(|s| s.st_mode).unwrap_or(if is_dir { S_IFDIR | 0o755 } else { S_IFREG | 0o644 }),
+        about.st_mode,
         is_dir && path_len > 1,
     );
     push_bytes(&mut line, &mut len, b"\n");
