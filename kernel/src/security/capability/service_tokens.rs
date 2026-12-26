@@ -99,6 +99,21 @@ fn issue(
     rights: Rights,
     type_tag: token::CapObjectType,
 ) -> Result<token::CapToken, KernelCapError> {
+    let token = issue_without_term(owner_pid, target_pid, rights, type_tag)?;
+    if owner_pid != 0 && !crate::security::exokairos::register_ttl_for_cap(token.object_id(), rights) {
+        forget(token.object_id());
+        return Err(KernelCapError::NoRoom);
+    }
+    Ok(token)
+}
+
+/// Makes a token that only ends with its owner, or with the process that it lets speak to.
+fn issue_without_term(
+    owner_pid: u32,
+    target_pid: u32,
+    rights: Rights,
+    type_tag: token::CapObjectType,
+) -> Result<token::CapToken, KernelCapError> {
     if !has_room(owner_pid) {
         return Err(KernelCapError::NoRoom);
     }
@@ -110,8 +125,8 @@ fn issue(
         let free = metas.iter_mut().find(|meta| meta.is_free());
         free.map(|slot| *slot = ServiceCapMeta { object_id, owner_pid, target_pid, type_tag }).is_some()
     };
-    // A token without a term would last for ever.
-    if !is_noted || owner_pid != 0 && !crate::security::exokairos::register_ttl_for_cap(object_id, rights) {
+    // Nothing would ever take it back.
+    if !is_noted {
         forget(object_id);
         return Err(KernelCapError::NoRoom);
     }
@@ -248,7 +263,8 @@ pub fn mint_phoenix_fault_inject_token(owner_pid: u32) -> Result<token::CapToken
         return Err(KernelCapError::InvalidArg);
     }
     let rights = Rights::IPC_SEND | Rights::IPC_MANAGE;
-    issue(owner_pid, owner_pid, rights, token::CapObjectType::IpcEndpoint)
+    // The tests of one run last for minutes, and only a kernel made for them has this.
+    issue_without_term(owner_pid, owner_pid, rights, token::CapObjectType::IpcEndpoint)
 }
 
 #[cfg(feature = "phoenix-fault-injection")]

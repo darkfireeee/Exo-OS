@@ -88,7 +88,8 @@ fn ensure_not_full_sandbox() -> Result<(), i64> {
 /// Whom a program sees: those of its own user. When a server works, and for how long, tells what others do with it. The
 /// services of the system see everybody: among them the shell of the console and the desktop, that show the list to people.
 fn sees_everybody(caller: Pid) -> bool {
-    caller.0 == 1 || crate::security::service_class_of(caller) != crate::security::ServiceClass::Unknown
+    crate::syscall::fs_bridge::caller_has_root_creds(caller.0)
+        || crate::security::service_class_of(caller) != crate::security::ServiceClass::Unknown
 }
 
 /// `exo_process_list(buf, capacity, entry_size)` — snapshot of the PCB registry.
