@@ -16,7 +16,7 @@ use super::memory_iface::UserFaultAllocator;
 use super::smp::percpu::read_current_tcb;
 use crate::memory::core::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::tlb;
-use crate::memory::virt::fault::handler::{handle_page_fault, FaultAllocator};
+use crate::memory::virt::fault::handler::{give_first_page, handle_page_fault, FaultAllocator};
 use crate::memory::virt::fault::{FaultCause, FaultContext};
 use crate::memory::virt::page_table::{PageTableEntry, PageTableWalker, WalkResult};
 use crate::memory::virt::vma::VmaBacking;
@@ -75,7 +75,13 @@ pub fn give_page(space: &UserAddressSpace, address: u64, is_write: bool) -> bool
     }
     let cause = if is_write { FaultCause::Write } else { FaultCause::Read };
     let context = FaultContext::new(page, cause, false).with_present(entry.is_present()).with_vma(area);
-    if !handle_page_fault(&context, &pages).is_handled() {
+    let result = if is_new {
+        // SAFETY: as above.
+        give_first_page(&context, unsafe { &*area }, &pages)
+    } else {
+        handle_page_fault(&context, &pages)
+    };
+    if !result.is_handled() {
         return false;
     }
     space.record_fault();

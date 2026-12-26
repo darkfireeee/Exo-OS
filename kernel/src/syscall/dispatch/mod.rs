@@ -109,7 +109,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             } else {
                 crate::process::core::registry::PROCESS_REGISTRY
                     .find_by_pid(crate::process::core::pid::Pid(pid))
-                    .map(|pcb| pcb.euid_fast() as u16)
+                    // Never 0 for somebody who is not `root`.
+                    .map(|pcb| u16::try_from(pcb.euid_fast()).unwrap_or(u16::MAX))
                     .unwrap_or(0)
             };
             (pid, tcb.tid as u32, uid)
@@ -150,6 +151,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if nr != crate::syscall::numbers::SYS_SCHED_YIELD
         && nr != crate::syscall::numbers::SYS_GETPID
         && nr != crate::syscall::numbers::SYS_CLOCK_GETTIME
+        && !crate::security::zero_trust::verify::may_call_anything(caller_pid)
     {
         let zt_ok = {
             use crate::security::zero_trust::{context_for_caller, verify_syscall};

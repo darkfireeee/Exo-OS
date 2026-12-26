@@ -104,7 +104,8 @@ fn current_audit_identity() -> (u32, u32, u16) {
             } else {
                 crate::process::core::registry::PROCESS_REGISTRY
                     .find_by_pid(crate::process::core::pid::Pid(pid))
-                    .map(|pcb| pcb.euid_fast() as u16)
+                    // Never 0 for somebody who is not `root`.
+                    .map(|pcb| u16::try_from(pcb.euid_fast()).unwrap_or(u16::MAX))
                     .unwrap_or(0)
             };
             return (pid, t.tid as u32, uid);

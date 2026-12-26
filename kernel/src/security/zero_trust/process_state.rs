@@ -113,6 +113,13 @@ pub fn set_process_trust(pid: u32, trust: Option<TrustLevel>) -> bool {
     true
 }
 
+/// True if `exo_shield`, or anybody else, has lowered the trust in `pid` below that of an ordinary program.
+#[inline(always)]
+pub fn is_distrusted(pid: u32) -> bool {
+    const ORDINARY: u8 = TrustLevel::Normal as u8 + 1;
+    PROCESS_TRUST_OVERRIDE.get(pid as usize).is_some_and(|slot| (1..ORDINARY).contains(&slot.load(Ordering::Acquire)))
+}
+
 /// Enforces kernel-side Zero-Trust quarantine for `pid` on behalf of `exo_shield`.
 pub fn quarantine_process(pid: u32) -> bool {
     if pid <= 2 || (pid as usize) >= MAX_TRACKED_PIDS {
