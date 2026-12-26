@@ -19,15 +19,10 @@ pub const CRYPTO_DECRYPT: u32 = 3;
 pub const CRYPTO_HASH: u32 = 4;
 pub const CRYPTO_SIGN: u32 = 5;
 pub const CRYPTO_VERIFY: u32 = 6;
-pub const CRYPTO_TLS_INIT: u32 = 7;
-pub const CRYPTO_TLS_HANDSHAKE: u32 = 8;
-pub const CRYPTO_TLS_CLOSE: u32 = 9;
 pub const CRYPTO_KEY_REVOKE: u32 = 10;
 pub const CRYPTO_KEY_ROTATE: u32 = 11;
 pub const CRYPTO_KEY_REVOKE_OWNER: u32 = 12;
 pub const CRYPTO_KEY_STATS: u32 = 13;
-pub const CRYPTO_TLS_ENCRYPT: u32 = 14;
-pub const CRYPTO_TLS_DECRYPT: u32 = 15;
 /// Returns the TLS server identity public key held by `crypto_server` (32 bytes).
 pub const CRYPTO_TLS_SERVER_PUBKEY: u32 = 16;
 /// Signs a TLS 1.3 server `CertificateVerify` input with that key (64-byte Ed25519 signature).

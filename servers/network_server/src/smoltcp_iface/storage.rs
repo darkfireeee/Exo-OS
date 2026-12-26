@@ -99,17 +99,13 @@ pub(super) fn smoltcp_now_ms(fallback: u64) -> Instant {
     Instant::from_millis(ms.min(i64::MAX as u64) as i64)
 }
 
-/// A random number of the kernel, mixed with the time if it has none to give.
+/// A random number of the kernel, that always has one to give.
 pub(crate) fn random_u64() -> u64 {
     let mut random = [0u8; 8];
     // SAFETY: the kernel fills these 8 bytes.
     let rc = unsafe { syscall::syscall3(syscall::SYS_GETRANDOM, random.as_mut_ptr() as u64, 8, 0) };
-    let mut now = Timespec::default();
-    if rc != 8 {
-        // SAFETY: the kernel fills `now`.
-        unsafe { syscall::syscall2(syscall::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &mut now as *mut Timespec as u64) };
-    }
-    u64::from_le_bytes(random) ^ (now.tv_nsec as u64) << 32 ^ now.tv_sec as u64
+    assert_eq!(rc, 8, "connections that anyone can guess are worse than none");
+    u64::from_le_bytes(random)
 }
 
 pub(super) fn ipv4_from_u32(ip: u32) -> Ipv4Address {

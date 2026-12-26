@@ -472,6 +472,7 @@ pub extern "C" fn _start() -> ! {
     }
 
     let mut request = DriverRequest::zeroed();
+    let mut server = syscall::OnlyFrom::new(syscall::SVC_NETWORK_SERVER);
     loop {
         let rc = recv(&mut request);
         // SAFETY: only this thread uses them.
@@ -490,6 +491,7 @@ pub extern "C" fn _start() -> ! {
         } else if rc > 0 {
             // SAFETY: each message is made of plain numbers, and fits in the payload.
             match request.msg_type {
+                kind if !server.accepts(request.sender_pid, kind == net::NET_CTRL_DRIVER_INIT) => {}
                 net::NET_CTRL_DRIVER_INIT => {
                     let init = unsafe { request.payload.as_ptr().cast::<net::DriverInitMsg>().read_unaligned() };
                     card.apply_driver_init(init, state);

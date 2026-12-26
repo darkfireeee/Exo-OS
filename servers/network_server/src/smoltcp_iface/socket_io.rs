@@ -249,7 +249,7 @@ impl SmoltcpIface {
         }
         let mut lo_dev = LoopbackIpDevice::default();
         let mut config = Config::new(HardwareAddress::Ip);
-        config.random_seed = random_u64();
+        config.random_seed = [random_u64(), random_u64()];
         let mut iface = Interface::new(config, &mut lo_dev, now);
         iface.update_ip_addrs(|addrs| {
             addrs.clear();
@@ -267,7 +267,7 @@ impl SmoltcpIface {
         let mut smol_device = ExoSmoltcpDevice::new(device, pool);
         let mut config = Config::new(EthernetAddress(self.mac).into());
         // The first sequence number of every TCP connection comes from there.
-        config.random_seed = random_u64();
+        config.random_seed = [random_u64(), random_u64()];
         self.iface = Some(Interface::new(config, &mut smol_device, now));
         self.restart_ipv6();
         self.apply_addresses();

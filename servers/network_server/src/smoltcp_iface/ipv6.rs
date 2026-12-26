@@ -32,9 +32,6 @@ fn secret() -> Secret {
         for part in secret.chunks_exact_mut(8) {
             part.copy_from_slice(&random_u64().to_le_bytes());
         }
-        for directory in [b"/var\0".as_slice(), b"/var/lib\0", b"/var/lib/network\0"] {
-            syscall::syscall2(syscall::SYS_MKDIR, directory.as_ptr() as u64, 0o755);
-        }
         let file = syscall::syscall3(syscall::SYS_OPEN, path, O_CREAT | 1, 0o600);
         if file >= 0 {
             syscall::syscall3(syscall::SYS_WRITE, file as u64, secret.as_ptr() as u64, 32);

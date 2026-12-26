@@ -37,7 +37,7 @@ use policy_gate::{PolicyGate, Verdict};
 use routing::RouteTable;
 use exo_syscall_abi::Ip;
 use smoltcp_iface::{SmoltcpIface, TcpConnectStatus};
-use socket_table::{SocketKind, SocketSnapshot, SocketState, SocketTable, MAX_SOCKETS};
+use socket_table::{report_no_answer, SocketKind, SocketSnapshot, SocketState, SocketTable, MAX_SOCKETS};
 use stats::NetStats;
 use tcp_store::TcpStateStore;
 use virtio_device::ExoNetDevice;
@@ -581,6 +581,10 @@ impl NetworkService {
             }
             Verdict::Deny => {
                 self.report_policy("netpolicy: refused", msg, ip, port, now);
+                // What others send to a program says nothing about it.
+                if kind != exo_syscall_abi::ADMIT_KIND_LISTEN {
+                    report_no_answer(msg.sender_pid, ip, port);
+                }
                 Err(exo_syscall_abi::EACCES)
             }
         }
@@ -1026,21 +1030,41 @@ impl NetworkService {
         if budget == 0 {
             return (socket_reply(0, &before), inline_out, 0);
         }
-
-        let recv_res = if use_window {
-            // SAFETY: serialized under NETWORK_SERVICE and Ring 0 `NET_DATA_LOCK`.
-            let win = unsafe {
-                core::slice::from_raw_parts_mut(NET_DATA_WINDOW.buf.get().cast::<u8>(), budget)
+        let (mut subjects, mut now) = ([msg.subject, 0], 0);
+        if before.kind == SocketKind::Udp && before.remote_port == 0 {
+            now = monotonic_ms();
+            subjects[1] = match exo_syscall_abi::peer_service_class(msg.sender_pid) {
+                exo_syscall_abi::SVC_UNKNOWN => 0,
+                class => exo_syscall_abi::subject_from_class(class),
             };
-            self.iface.recv_socket_data(&before, win, peek)
-        } else {
-            self.iface
-                .recv_socket_data(&before, &mut inline_out[..budget], peek)
-        };
+        }
 
-        let (delivered, peer_addr, peer_port) = match recv_res {
-            Ok(result) => result,
-            Err(err) => return (NetReply::error(err), inline_out, 0),
+        let mut dropped = 0;
+        let (delivered, peer_addr, peer_port) = loop {
+            let mut receive = |peek| {
+                if use_window {
+                    // SAFETY: serialized under NETWORK_SERVICE and Ring 0 `NET_DATA_LOCK`.
+                    let win = unsafe { core::slice::from_raw_parts_mut(NET_DATA_WINDOW.buf.get().cast::<u8>(), budget) };
+                    self.iface.recv_socket_data(&before, win, peek)
+                } else {
+                    self.iface.recv_socket_data(&before, &mut inline_out[..budget], peek)
+                }
+            };
+            let (size, from, from_port) = match receive(peek) {
+                Ok(result) => result,
+                Err(err) => return (NetReply::error(err), [0; NET_INLINE_DATA_MAX], 0),
+            };
+            // A connected socket was checked at `connect`, and only hears that peer.
+            if before.kind != SocketKind::Udp || before.remote_port != 0 || self.policy.may_hear(&subjects, before.local_port, from, from_port, now) {
+                break (size, from, from_port);
+            }
+            if peek {
+                let _ = receive(false);
+            }
+            dropped += 1;
+            if dropped >= PACKETS_AT_ONCE {
+                return (NetReply::error(exo_syscall_abi::EAGAIN), [0; NET_INLINE_DATA_MAX], 0);
+            }
         };
         let snapshot = if !peek {
             match self
@@ -1281,8 +1305,11 @@ fn send_policy_ack(reply_ep: u64, ack: &exo_syscall_abi::PolicyAck) {
     }
 }
 
+/// `/etc/resolv.conf` leads to it. The directory belongs to this server: see `places.rs` of `init`.
+const RESOLV_CONF: &[u8] = b"/run/network/resolv.conf\0";
+
 fn seed_default_resolv_conf(dns_ip: u32) {
-    let path = b"/etc/resolv.conf\0";
+    let path = RESOLV_CONF;
     let fd =
         unsafe { exo_syscall_abi::syscall2(exo_syscall_abi::SYS_OPEN, path.as_ptr() as u64, 0) };
     if fd >= 0 {
@@ -1293,10 +1320,7 @@ fn seed_default_resolv_conf(dns_ip: u32) {
 }
 
 fn write_resolv_conf(servers: impl IntoIterator<Item = Ip>) {
-    // Ensure /etc exists (ignore EEXIST).
-    let etc = b"/etc\0";
-    let _ = unsafe { exo_syscall_abi::syscall2(exo_syscall_abi::SYS_MKDIR, etc.as_ptr() as u64, 0o755) };
-    let path = b"/etc/resolv.conf\0";
+    let path = RESOLV_CONF;
     // O_WRONLY (1) | O_CREAT (0x40) | O_TRUNC (0x200)
     let fd = unsafe {
         exo_syscall_abi::syscall3(

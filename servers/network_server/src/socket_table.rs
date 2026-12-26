@@ -135,7 +135,19 @@ pub struct SocketSnapshot {
     pub linger_secs: i32,
 }
 
+/// Tells `exo_shield` that a program did not get what it wanted at an address: one that tries them all is confined.
+pub fn report_no_answer(pid: u32, addr: Ip, port: u16) {
+    let bytes = addr.0;
+    let half = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| bytes[at + i]));
+    let place = half(0).rotate_left(29) ^ half(8).rotate_left(7) ^ u64::from(port).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    syscall::report_to_shield(pid, place);
+}
+
 impl SocketSnapshot {
+    fn report_no_answer(&self) {
+        report_no_answer(self.owner_pid, self.remote_addr, self.remote_port);
+    }
+
     pub const fn empty() -> Self {
         Self {
             handle: 0,
@@ -285,10 +297,20 @@ impl SocketTable {
         }
     }
 
-    pub fn open(&mut self, owner_pid: u32, kind: SocketKind, is_v6: bool) -> Result<SocketSnapshot, i64> {
-        let Some(idx) = self.sockets.iter().position(|entry| !entry.active) else {
+    /// A place for one more socket of this program. One that already has many leaves some for the others: it never has
+    /// more than three times what is free. A server of the system takes the last one if it has to.
+    fn place_for(&self, owner_pid: u32) -> Result<usize, i64> {
+        let count = |is_counted: &dyn Fn(&SocketRecord) -> bool| self.sockets.iter().filter(|entry| is_counted(entry)).count();
+        let free = count(&|entry| !entry.active);
+        let own = count(&|entry| entry.active && entry.owner_pid == owner_pid);
+        if own >= 3 * free && syscall::peer_service_class(owner_pid) == syscall::SVC_UNKNOWN {
             return Err(syscall::EMFILE);
-        };
+        }
+        self.sockets.iter().position(|entry| !entry.active).ok_or(syscall::EMFILE)
+    }
+
+    pub fn open(&mut self, owner_pid: u32, kind: SocketKind, is_v6: bool) -> Result<SocketSnapshot, i64> {
+        let idx = self.place_for(owner_pid)?;
         let generation = next_generation(self.sockets[idx].generation);
         self.sockets[idx] = SocketRecord {
             active: true,
@@ -304,9 +326,7 @@ impl SocketTable {
 
     /// The socket of a connection that `listener` has received. Its addresses come with it.
     pub fn open_accepted(&mut self, listener: &SocketSnapshot) -> Result<SocketSnapshot, i64> {
-        let Some(idx) = self.sockets.iter().position(|entry| !entry.active) else {
-            return Err(syscall::EMFILE);
-        };
+        let idx = self.place_for(listener.owner_pid)?;
         let generation = next_generation(self.sockets[idx].generation);
         self.sockets[idx] = SocketRecord {
             active: true,
@@ -477,6 +497,7 @@ impl SocketTable {
             if self.sockets[idx].kind == SocketKind::Tcp
                 && self.sockets[idx].state == SocketState::Connecting
             {
+                self.snapshot(idx).report_no_answer();
                 self.sockets[idx].state = SocketState::Closed;
                 self.sockets[idx].so_error = err;
             }
@@ -802,6 +823,10 @@ impl SocketTable {
     pub fn close(&mut self, owner_pid: u32, handle: u32) -> Result<SocketSnapshot, i64> {
         let idx = self.lookup_owned(owner_pid, handle)?;
         let snapshot = self.snapshot(idx);
+        if snapshot.kind == SocketKind::Tcp && snapshot.state == SocketState::Connecting {
+            // Whoever searches does not wait for the end.
+            snapshot.report_no_answer();
+        }
         let generation = self.sockets[idx].generation;
         self.sockets[idx] = SocketRecord {
             generation,

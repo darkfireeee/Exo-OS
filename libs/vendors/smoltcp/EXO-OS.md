@@ -11,9 +11,10 @@ benches, and with these changes. `[patch.crates-io]` in the `Cargo.toml` of the 
 | Ten segments at the start (RFC 6928) | Two before. |
 | CUBIC without the standard library, and counting all that is acknowledged | It used `powi` and `mul_add`. Most acknowledgements are for two segments: counted for one, the window grew half as fast. |
 | `reset` forgets the losses, the duplicates and the congestion of the former connection | They stayed for the next one. |
+| `src/rand.rs`: SipHash-2-4 of a counter, with a key of 128 bits (`Config::random_seed`) | A small generator with a state of 64 bits before: a few sequence numbers, that every connection shows, gave all those of the others. |
 | Feature `assembler-max-segment-count-128` | A full router loses many packets, here and there. |
 
-Its own tests have not been changed, and pass:
+Its own tests have not been changed (but for the form of the seed, and the numbers drawn from it that two of them expect), and pass:
 
 ```bash
 cargo test --lib --manifest-path libs/vendors/smoltcp/Cargo.toml

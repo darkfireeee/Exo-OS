@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn trickle_timer_intervals() {
-        let mut rand = Rand::new(1234);
+        let mut rand = Rand::new([1234, 0]);
         let mut now = Instant::ZERO;
         let mut trickle = TrickleTimer::default(now, &mut rand);
 
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn trickle_timer_hear_inconsistency() {
-        let mut rand = Rand::new(1234);
+        let mut rand = Rand::new([1234, 0]);
         let mut now = Instant::ZERO;
         let mut trickle = TrickleTimer::default(now, &mut rand);
 
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn trickle_timer_hear_consistency() {
-        let mut rand = Rand::new(1234);
+        let mut rand = Rand::new([1234, 0]);
         let mut now = Instant::ZERO;
         let mut trickle = TrickleTimer::default(now, &mut rand);
 
