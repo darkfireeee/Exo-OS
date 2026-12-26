@@ -16,12 +16,12 @@ Exo-OS has **two distinct components** named ExoShield. They are complementary l
 | Classic malware / rootkit | DPL 3 execution (Stratum 1–2) | Blocked (Rust isolation + IOMMU) |
 | ROP / JOP / gadget chains | Control-flow hijacking | **Not prevented by hardware**: CET is not enabled yet (see ExoCage) |
 | Driver → kernel escalation | DMA pivoting | Default-deny on unenumerated BDFs & `edu` (`F7`); strict translated NIC domain tracked in Phase 3 (`docs/SECURITY_MODEL.md`) |
-| Credential harvesting | Kernel memory reads | Blocked (PKS domain revocation, constant-time MSR write) |
+| Credential harvesting | Kernel memory reads | KPTI hides the kernel from programs. PKS domains exist but no page belongs to one: they protect nothing yet |
 | Unauthorized NIC exfiltration | Socket / MMIO / DMA | Policy locked at boot (`exoseal`); hardware translated NIC VT-d domain tracked in Phase 3 |
 | Boot-window attack | Early boot steps | Closed (`exoseal` reverse-order boot seal) |
 | Stratum 1 lateral movement | Unauthorized IPC | Blocked (122-route static `ipc_policy` allowlist) |
 | Privilege accumulation | Persistent capabilities | Bounded (`exokairos` monotonic budgets & hidden TTLs) |
-| Post-attack trace erasure | Audit log tampering | Blocked (`exoledger` immutable P0 zone + BLAKE3 chain) |
+| Post-attack trace erasure | Audit log tampering | Critical events are never overwritten; refusals only by other refusals, 16 at most for one process. The log is lost when the machine stops |
 | Control-flow violation | Any CET fault | Not detected while CET is off; the `#CP` handler (vector 21) exists but cannot fire |
 
 Explicitly out of scope:

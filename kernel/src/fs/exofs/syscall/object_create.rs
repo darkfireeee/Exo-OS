@@ -183,9 +183,8 @@ fn create_object(
 /// Creates the object in the tree of names, or finds the existing one.
 fn create_named(path: &[u8], kind: ObjectKind, args: &CreateArgs) -> ExofsResult<BlobId> {
     use super::object_fd::open_flags::{O_EXCL, O_TRUNC};
-    named_path::check_may_change(path)?;
     let Some(blob_id) = named_path::find(path)? else {
-        return named_path::create(path, kind, args.initial_size as usize);
+        return named_path::create(path, kind, args.initial_size as usize, 0);
     };
     if args.flags & O_EXCL != 0 {
         return Err(ExofsError::ObjectAlreadyExists);
@@ -198,6 +197,7 @@ fn create_named(path: &[u8], kind: ObjectKind, args: &CreateArgs) -> ExofsResult
     if directory {
         return Ok(blob_id);
     }
+    named_path::check_may_open(path, &blob_id, true, true)?;
     let truncate = args.flags & O_TRUNC != 0;
     let blob_id = named_path::open_for_change(path, !truncate)?;
     if truncate {
@@ -216,7 +216,8 @@ fn open_created(blob_id: BlobId, args: &CreateArgs) -> ExofsResult<CreateResult>
         args.flags & 0x0003,
         size,
         args.epoch_id,
-        args.owner_uid,
+        // The program that asks: it does not open for somebody else.
+        0,
     )?;
 
     let object_id = object_id_from_blob_id(&blob_id);
@@ -308,7 +309,7 @@ pub fn sys_exofs_object_create(
     // receives a REAL capability on the new object below.
     let _ = cap_rights;
 
-    let result = match create_object(&path_buf, actual_len, &create_args) {
+    let mut result = match create_object(&path_buf, actual_len, &create_args) {
         Ok(r) => r,
         Err(e) => return exofs_err_to_errno(e),
     };
@@ -332,10 +333,14 @@ pub fn sys_exofs_object_create(
         let _ = super::captable::grant_object_cap(oid, owner);
     }
 
+    result.fd = match super::validation::give_to_caller(result.fd, create_args.flags) {
+        Ok(fd) => fd,
+        Err(e) => return e,
+    };
+
     // Write the result to userspace if requested.
     if out_ptr != 0 {
         if let Err(e) = write_user_struct(out_ptr, &result) {
-            OBJECT_TABLE.close(result.fd);
             return e;
         }
     }

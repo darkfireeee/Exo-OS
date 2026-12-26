@@ -100,6 +100,11 @@ pub unsafe fn flush_all_including_global() {
 pub unsafe fn flush_range(start: VirtAddr, end: VirtAddr) {
     let mut addr = start.as_u64() & !(PAGE_SIZE as u64 - 1);
     let end_addr = (end.as_u64() + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+    // Page by page, a large area would stop the machine for seconds. Those of programs are never global.
+    const ONE_BY_ONE: u64 = 512 * PAGE_SIZE as u64;
+    if end_addr.saturating_sub(addr) > ONE_BY_ONE && end_addr <= crate::memory::core::layout::USER_END.as_u64() {
+        return flush_all();
+    }
     while addr < end_addr {
         invlpg(VirtAddr::new(addr));
         addr += PAGE_SIZE as u64;
@@ -349,6 +354,14 @@ pub fn note_root(cpu: usize, root: u64) {
     }
 }
 
+/// True if no other CPU runs a thread of the address space whose top table is `root`. Stays true while the calling CPU
+/// is in the kernel: a CPU only changes task alone there.
+pub fn runs_only_here(root: PhysAddr) -> bool {
+    let me = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
+    let count = (crate::arch::x86_64::smp::smp_cpu_count() as usize).min(MAX_CPUS);
+    (0..count).all(|cpu| cpu == me || ROOT_IN_USE[cpu].load(Ordering::Acquire) != root.as_u64())
+}
+
 /// Invalidates user pages of the address space whose top table is `root`, on every CPU that runs one
 /// of its threads. On return, no CPU remembers them any more: their frames can be freed.
 ///
@@ -373,6 +386,8 @@ pub unsafe fn shootdown_user(root: PhysAddr, flush_type: TlbFlushType) {
 /// Has the CPUs of `mask` flush, and waits until all have done it.
 unsafe fn ask_and_wait(flush_type: TlbFlushType, base_cpu: usize, mask: u64) {
     if mask != 0 {
+        // Two that share the kernel would wait for each other, and there is room for one request.
+        crate::arch::x86_64::smp::kernel_lock::must_be_alone();
         let target_seq = TLB_QUEUE.request(flush_type, base_cpu, mask);
         wait_for_acks(base_cpu, mask, target_seq);
         TLB_QUEUE.finish();

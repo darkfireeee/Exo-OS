@@ -163,7 +163,7 @@ pub fn sys_exo_pledge(promises: u64, flags: u64, a3: u64, _a4: u64, _a5: u64, _a
     // FIX-11..FIX-15: Kernel-attested Ring 1 peer identity, zero-trust restriction,
     // and live registered service endpoint owner PID queries.
     // Strictly restricted to PID 1 (`init_server`) and kernel-attested system services.
-    if promises == 0 && (flags == 2 || flags == 3 || flags == 4) {
+    if promises == 0 && (2..=5).contains(&flags) {
         let caller_class =
             crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(caller_pid));
         if caller_pid != 1 && caller_class == crate::security::ipc_policy::ServiceClass::Unknown {
@@ -185,6 +185,13 @@ pub fn sys_exo_pledge(promises: u64, flags: u64, a3: u64, _a4: u64, _a5: u64, _a
             Ok(v) => v,
             Err(e) => return e,
         };
+        if flags == 5 {
+            // Its number will serve again, this one never does.
+            return crate::process::core::registry::PROCESS_REGISTRY
+                .find_by_pid(crate::process::core::pid::Pid(target_pid))
+                .filter(|pcb| pcb.state() != crate::process::core::pcb::ProcessState::Zombie)
+                .map_or(ENOENT, |pcb| pcb.unique_id as i64);
+        }
         if flags == 2 {
             return crate::security::ipc_policy::service_class_of(
                 crate::process::core::pid::Pid(target_pid),
@@ -232,10 +239,14 @@ pub fn sys_exo_shield_drain(
     if caller_pid == 0 {
         return EPERM;
     }
+    let class = crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(caller_pid));
+    if class == crate::security::ipc_policy::ServiceClass::CryptoServer && cmd_and_pid >> 32 == 4 {
+        use crate::security::shield_feed::{event_type, push_event, severity};
+        push_event(cmd_and_pid as u32, event_type::CAPABILITY, severity::HIGH, count as u32, caller_pid.into(), 0);
+        return 0;
+    }
     // Only exo_shield drains the feed or issues kernel containment updates.
-    if crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(caller_pid))
-        != crate::security::ipc_policy::ServiceClass::ExoShield
-    {
+    if class != crate::security::ipc_policy::ServiceClass::ExoShield {
         return EACCES;
     }
 

@@ -86,8 +86,7 @@ pub use exoveil::{
 };
 pub use exploit_mitigations::{
     cet_is_supported, cet_status, cfg_assert_indirect_call, cfg_lock, cfg_register_range,
-    cfg_register_target, cfg_validate_indirect_call, check_canary, install_canary,
-    mitigations_init, remove_canary, safe_stack_check, safe_stack_new_thread, safe_stack_remove_thread,
+    cfg_register_target, cfg_validate_indirect_call, mitigations_init, safe_stack_check, safe_stack_new_thread, safe_stack_remove_thread,
 };
 pub use integrity_check::{
     assert_kernel_integrity, check_chain_of_trust, check_kernel_integrity, integrity_init,

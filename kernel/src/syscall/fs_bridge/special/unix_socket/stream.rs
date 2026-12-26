@@ -6,12 +6,12 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::fs_bridge::*;
-use crate::syscall::validation::{copy_to_user, write_user_typed};
+use crate::syscall::validation::write_user_typed;
 
 use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
     check_and_scope_abstract_unix_addr, is_abstract_unix_addr, parse_sockaddr_un_path,
-    parse_socket_peer_bytes, process_uid_gid, register_unix_socket_meta, write_sockaddr_un,
+    process_uid_gid, register_unix_socket_meta, write_sockaddr_un,
 };
 
 /// Read up to `count` bytes from socket `blob_id` into user `buf_ptr`, consuming only after copy succeeds.
@@ -33,39 +33,24 @@ pub fn socket_read_to_user(
     }
     loop {
         let gen = io_wait_gen();
-        let _guard = SOCKET_PAYLOAD_LOCK.lock();
-        let data = snapshot_blob(&blob_id)?;
-        let peer = parse_socket_peer_bytes(&data)?;
-        if data.len() > SOCKET_HEADER_LEN {
-            let read_len = count.min(data.len() - SOCKET_HEADER_LEN);
-            let out = &data[SOCKET_HEADER_LEN..SOCKET_HEADER_LEN + read_len];
-            copy_to_user(buf_ptr as *mut u8, out.as_ptr(), read_len)
-                .map_err(|_| FsBridgeError::Fault)?;
-            if consume {
-                let mut next = data[..SOCKET_HEADER_LEN].to_vec();
-                next.extend_from_slice(&data[SOCKET_HEADER_LEN + read_len..]);
-                BLOB_CACHE
-                    .insert(blob_id, next)
-                    .map_err(exofs_to_bridge_error)?;
-                let _ = BLOB_CACHE.mark_dirty(&blob_id);
-                drop(_guard);
-                if peer != BlobId([0u8; 32]) {
-                    notify_io_event(Some(peer));
-                }
+        let guard = SOCKET_PAYLOAD_LOCK.lock();
+        let size = byte_queue::read_to_user(&blob_id, buf_ptr, count, consume)?;
+        let peer = byte_queue::peer(&blob_id)?;
+        let is_over = (peer != BlobId([0u8; 32]) && is_socket_closed(peer)) || socket_is_read_shutdown(blob_id);
+        drop(guard);
+        if size != 0 {
+            if consume && peer != BlobId([0u8; 32]) {
+                notify_io_event(Some(peer));
             }
-            return Ok(read_len as i64);
+            return Ok(size as i64);
         }
-        let peer_closed = (peer != BlobId([0u8; 32]) && is_socket_closed(peer))
-            || socket_is_read_shutdown(blob_id);
-        drop(_guard);
-
-        if peer_closed {
+        if is_over {
             return Ok(0);
         }
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        let _ = wait_for_io_event_of(blob_id, gen)?;
     }
 }
 
@@ -121,7 +106,7 @@ pub fn write_unix_socket_bytes(
                 return Err(FsBridgeError::BrokenPipe);
             }
             Err(FsBridgeError::WouldBlock) if !nonblock => {
-                let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+                let _ = wait_for_io_event_of(self_blob, gen)?;
             }
             Err(e) => return Err(e),
         }
@@ -153,15 +138,18 @@ pub fn fs_socketpair(
 
     let a_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
     let b_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
-    BLOB_CACHE
-        .insert(a_blob, socket_blob_with_peer(b_blob))
-        .map_err(exofs_to_bridge_error)?;
-    BLOB_CACHE
-        .insert(b_blob, socket_blob_with_peer(a_blob))
-        .map_err(exofs_to_bridge_error)?;
+    byte_queue::connect(&a_blob, b_blob)?;
+    byte_queue::connect(&b_blob, a_blob).inspect_err(|_| byte_queue::remove(&a_blob))?;
     register_unix_socket_meta(a_blob, clean_ty, pid);
     register_unix_socket_meta(b_blob, clean_ty, pid);
+    open_socketpair(a_blob, b_blob, ty, sv_ptr, pid).inspect_err(|_| {
+        cleanup_closed_blob(a_blob);
+        cleanup_closed_blob(b_blob);
+    })
+}
 
+/// Opens both ends of a new pair. If it fails, no end is left open.
+fn open_socketpair(a_blob: BlobId, b_blob: BlobId, ty: i32, sv_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
     let obj_flags = open_flags::O_RDWR | ((ty as u32) & O_NONBLOCK);
     let a_fd = OBJECT_TABLE
         .open(a_blob, obj_flags, 0, 0, pid as u64)
@@ -212,10 +200,12 @@ pub fn fs_unix_socket(domain: i32, ty: i32, protocol: i32, pid: u32) -> Result<i
         return Err(FsBridgeError::Invalid);
     }
     let blob_id = next_pseudo_blob(PSEUDO_SOCKET_TAG);
-    BLOB_CACHE
-        .insert(blob_id, socket_blob_with_peer(BlobId([0u8; 32])))
-        .map_err(exofs_to_bridge_error)?;
+    byte_queue::connect(&blob_id, BlobId([0u8; 32]))?;
     register_unix_socket_meta(blob_id, clean_ty, pid);
+    open_unix_socket(blob_id, ty, pid).inspect_err(|_| cleanup_closed_blob(blob_id))
+}
+
+fn open_unix_socket(blob_id: BlobId, ty: i32, pid: u32) -> Result<i64, FsBridgeError> {
     let obj_flags = open_flags::O_RDWR | ((ty as u32) & O_NONBLOCK);
     let obj_fd = OBJECT_TABLE
         .open(blob_id, obj_flags, 0, 0, pid as u64)
@@ -391,9 +381,7 @@ pub fn fs_unix_connect(
             });
         };
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
-        BLOB_CACHE
-            .insert(entry.blob_id, socket_blob_with_peer(target_blob))
-            .map_err(exofs_to_bridge_error)?;
+        byte_queue::connect(&entry.blob_id, target_blob)?;
         drop(_guard);
         let mut meta = UNIX_SOCKET_META.lock();
         if let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) {
@@ -412,9 +400,7 @@ pub fn fs_unix_connect(
     if is_socket_closed(entry.blob_id) {
         return Err(FsBridgeError::Invalid);
     }
-    let cur_data = snapshot_blob(&entry.blob_id)?;
-    let cur_peer = parse_socket_peer_bytes(&cur_data)?;
-    if cur_peer != BlobId([0u8; 32]) {
+    if byte_queue::peer(&entry.blob_id)? != BlobId([0u8; 32]) {
         return Err(FsBridgeError::IsConn);
     }
 
@@ -442,13 +428,8 @@ pub fn fs_unix_connect(
         .try_reserve(1)
         .map_err(|_| FsBridgeError::NoMemory)?;
 
-    if let Err(err) = BLOB_CACHE.insert(server_blob, socket_blob_with_peer(entry.blob_id)) {
-        return Err(exofs_to_bridge_error(err));
-    }
-    if let Err(err) = BLOB_CACHE.insert(entry.blob_id, socket_blob_with_peer(server_blob)) {
-        BLOB_CACHE.invalidate(&server_blob);
-        return Err(exofs_to_bridge_error(err));
-    }
+    byte_queue::connect(&server_blob, entry.blob_id)?;
+    byte_queue::connect(&entry.blob_id, server_blob).inspect_err(|_| byte_queue::remove(&server_blob))?;
     let listener_blob = listener.listener_blob;
     listener.pending.push(server_blob);
     drop(listeners);

@@ -44,6 +44,10 @@ pub(crate) const S_IFREG: u32 = 0o100_000;
 
 pub const READ: u32 = 4;
 pub const WRITE: u32 = 2;
+/// For a directory: go through it.
+pub const ENTER: u32 = 1;
+/// In the mode of a directory: only the owner of a file removes its name.
+pub const STICKY: u32 = 0o1000;
 
 impl Attributes {
     /// True if this user has all the `wanted` rights. The owner is judged by the rights of the

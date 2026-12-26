@@ -288,3 +288,17 @@ fn driver_memory_can_be_made_writable_again() {
         assert_eq!(change(&user_as, 0, 4, RW, ProtectBy::Process), Ok(true));
     }
 }
+
+/// `madvise` goes from area to area, over the holes, and never out of what it was asked for.
+#[test]
+fn the_next_area_of_a_range() {
+    let user_as = space_with(RW | VmaFlags::ANONYMOUS, VmaBacking::Anonymous);
+    assert_eq!(change(&user_as, 2, 4, READ, ProtectBy::Process), Ok(false));
+    let next = |from, to| user_as.next_area(at(from), at(to)).map(|(start, end, flags, _)| (start, end, flags.contains(VmaFlags::WRITE)));
+    assert_eq!(next(0, 4), Some((at(0), at(2), true)));
+    assert_eq!(next(1, 3), Some((at(1), at(2), true)));
+    assert_eq!(next(2, 3), Some((at(2), at(3), false)));
+    assert_eq!(next(3, 9), Some((at(3), at(4), false)));
+    assert_eq!(next(4, 9), None);
+    assert_eq!(user_as.next_area(VirtAddr::new(BASE - 8 * PAGE_SIZE as u64), at(1)).map(|area| (area.0, area.1)), Some((at(0), at(1))));
+}

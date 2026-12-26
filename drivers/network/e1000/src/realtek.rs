@@ -1,10 +1,10 @@
 //! The cards of Realtek, for the network server. The card itself is in the crate `exo_realtek`.
 
-use crate::{debug_write, dma_alloc, interrupt, pci, send_mac, send_tx_complete, RxPackets, ENDPOINT_ID};
+use crate::{debug_write, dma_alloc, interrupt, pci, send_mac, send_packets, ENDPOINT_ID};
 use core::ptr::NonNull;
-use exo_realtek::{Card, CardError, Family, Pool, Registers, Ring, RING_BYTES};
+use exo_realtek::{Card, CardError, Family, Pool, Registers, Ring, Sending, RING_BYTES};
 use exo_syscall_abi as syscall;
-use syscall::{DriverInitMsg, RxReleaseMsg, TxSubmitMsg};
+use syscall::{DriverInitMsg, Outbox, PacketsMsg, Waiting, NET_CTRL_TX_SUBMIT};
 
 const VENDOR: u16 = 0x10EC;
 
@@ -59,6 +59,8 @@ pub struct Realtek {
     is_ready: bool,
     pub irq_line: u8,
     pub irq_reg_id: u64,
+    outbox: Outbox,
+    waiting: Waiting,
 }
 
 /// A ring in memory of its own, that the card reaches.
@@ -92,10 +94,27 @@ impl Realtek {
             Family::Gigabit => b"realtek_driver: gigabit card ready\n",
         });
         let irq_reg_id = interrupt::register_irq(device.irq_line, ENDPOINT_ID, device.bdf_raw).unwrap_or(0);
-        Ok(Self { card, is_ready: false, irq_line: device.irq_line, irq_reg_id })
+        Ok(Self {
+            card,
+            is_ready: false,
+            irq_line: device.irq_line,
+            irq_reg_id,
+            outbox: Outbox::new(),
+            waiting: Waiting::new(),
+        })
+    }
+}
+
+impl crate::Card for Realtek {
+    fn interrupt(&self) -> Option<(u8, u64)> {
+        (self.irq_reg_id != 0).then_some((self.irq_line, self.irq_reg_id))
     }
 
-    pub fn use_pool(&mut self, init: DriverInitMsg) {
+    fn quiet(&self) {
+        self.card.causes();
+    }
+
+    fn use_pool(&mut self, init: DriverInitMsg) {
         const PAGE: u64 = 4096;
         let pool = Pool {
             received: init.rx_base_iova,
@@ -108,56 +127,62 @@ impl Realtek {
             debug_write(b"realtek_driver: wrong pool\n");
             return;
         }
+        self.outbox.forget();
+        self.waiting.forget();
         self.card.use_pool(pool);
         self.is_ready = true;
         debug_write(b"realtek_driver: pool ready\n");
         self.tell_address();
     }
 
-    pub fn tell_address(&self) {
+    fn tell_address(&self) {
         send_mac(self.card.address());
     }
 
-    /// Lets go of the interrupt line.
-    pub fn causes(&self) {
-        self.card.causes();
-    }
-
-    pub fn release(&mut self, message: RxReleaseMsg) {
-        let count = (message.count as usize).min(message.pool_idx.len());
-        for &buffer in &message.pool_idx[..count] {
+    fn serve(&mut self, message: &PacketsMsg) {
+        if message.opcode != NET_CTRL_TX_SUBMIT || !self.is_ready {
+            return;
+        }
+        for &buffer in message.free() {
             if !self.card.release(buffer) {
                 // Nothing to give back: the card keeps what it has.
                 debug_write(b"realtek_driver: not a buffer of the network server\n");
             }
         }
-    }
-
-    pub fn send(&mut self, message: TxSubmitMsg) {
-        for packet in message.packets() {
-            self.finish_sending();
-            if !self.card.send(packet.pool_idx, packet.len) {
-                // Lost: whoever sent it finds out, as with a cable.
-                send_tx_complete(packet.pool_idx);
+        for &packet in message.packets() {
+            if !self.waiting.add(packet) {
+                self.outbox.free(packet.buffer, send_packets);
             }
         }
+        self.go_on();
     }
 
-    fn finish_sending(&mut self) {
-        while let Some(buffer) = self.card.sent() {
-            send_tx_complete(buffer);
-        }
-    }
-
-    pub fn poll(&mut self) {
+    fn poll(&mut self) {
         if !self.is_ready {
             return;
         }
-        self.finish_sending();
-        let mut packets = RxPackets::new();
         while let Some((buffer, size)) = self.card.receive() {
-            packets.push(buffer, size);
+            self.outbox.packet(buffer, size, send_packets);
         }
-        packets.send();
+        self.go_on();
+    }
+
+    fn go_on(&mut self) {
+        while let Some(buffer) = self.card.sent() {
+            self.outbox.free(buffer, send_packets);
+        }
+        while let Some(packet) = self.waiting.first() {
+            match self.card.send(packet.buffer, packet.len) {
+                Sending::Started => {}
+                Sending::Full => break,
+                // Lost: whoever sent it finds out, as with a cable.
+                Sending::Refused => self.outbox.free(packet.buffer, send_packets),
+            }
+            self.waiting.pass();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.outbox.flush(send_packets);
     }
 }

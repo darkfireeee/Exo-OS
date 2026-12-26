@@ -21,7 +21,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::ipc::channel::raw as channel_raw;
 use crate::ipc::core::constants::MAX_MSG_SIZE;
 use crate::ipc::core::types::{EndpointId, IpcError};
+use crate::process::core::pid::Pid;
 use crate::scheduler::sync::spinlock::SpinLock;
+use crate::security::{service_class_of, ServiceClass};
 
 const RAW_NOWAIT: u32 = 0x0001;
 const CALL_TIMEOUT_NS: u64 = 300_000_000_000;
@@ -193,6 +195,8 @@ fn monotonic_ns() -> u64 {
 #[cfg(not(test))]
 #[inline]
 fn yield_to_peer() {
+    crate::arch::x86_64::smp::kernel_lock::be_alone();
+    // SAFETY: no lock is held here.
     unsafe {
         let _ = crate::scheduler::core::switch::cooperative_reschedule();
     }
@@ -216,11 +220,16 @@ fn send_request(
     data: &[u8],
     deadline_ns: u64,
 ) -> Result<(), IpcError> {
+    let is_server = service_class_of(Pid(server_pid)) != ServiceClass::Unknown;
+    let flags = match is_server && crate::process::has_one_thread(server_pid) {
+        true => RAW_NOWAIT | channel_raw::SENDER_SLEEPS,
+        false => RAW_NOWAIT,
+    };
     loop {
         if server_has_ended(server_pid) {
             return Err(IpcError::Closed);
         }
-        match channel_raw::send_raw(server_ep, data, RAW_NOWAIT) {
+        match channel_raw::send_raw(server_ep, data, flags) {
             Ok(_) => return Ok(()),
             Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) | Err(IpcError::Full) => {
                 if monotonic_ns() >= deadline_ns {
@@ -262,7 +271,10 @@ fn recv_reply(
                 #[cfg(not(test))]
                 unsafe {
                     let nap_ns = deadline_ns.saturating_sub(now).min(20_000_000);
-                    if !crate::scheduler::timer::sleep_ns(nap_ns) {
+                    crate::arch::x86_64::smp::kernel_lock::be_alone();
+                    // The answer may have come since.
+                    let is_still_awaited = || channel_raw::has_registered_waiter(reply_ep, current_tcb);
+                    if !crate::scheduler::timer::sleep_ns_if(nap_ns, is_still_awaited) {
                         let _ = crate::scheduler::core::switch::cooperative_reschedule();
                     }
                     channel_raw::clear_waiter(reply_ep, current_tcb);

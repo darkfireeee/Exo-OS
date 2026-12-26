@@ -134,6 +134,19 @@ impl UserAddressSpace {
         self.pt_lock.lock()
     }
 
+    /// Like [`Self::lock_pt`], for one that shares the kernel: the others give it back soon, but a task that sleeps
+    /// with it only does once it is alone.
+    #[inline]
+    pub fn lock_pt_briefly(&self) -> Option<spin::MutexGuard<'_, ()>> {
+        const TRIES: usize = 20_000;
+        self.pt_lock.try_lock().or_else(|| {
+            (0..TRIES).find_map(|_| {
+                core::hint::spin_loop();
+                self.pt_lock.try_lock()
+            })
+        })
+    }
+
     /// Like [`Self::lock_pt`], for a caller that may already hold it.
     #[inline]
     pub fn try_lock_pt(&self) -> Option<spin::MutexGuard<'_, ()>> {
@@ -260,6 +273,15 @@ impl UserAddressSpace {
         } else {
             false
         }
+    }
+
+    /// The next area in `[start, end)`, cut at both ends, with its flags and where its pages come from.
+    pub fn next_area(&self, start: VirtAddr, end: VirtAddr) -> Option<(VirtAddr, VirtAddr, VmaFlags, VmaBacking)> {
+        let inner = self.inner.lock();
+        let vma = inner.vma_tree.find_first_overlapping(start, end)?;
+        let from = VirtAddr::new(vma.start.as_u64().max(start.as_u64()));
+        let to = VirtAddr::new(vma.end.as_u64().min(end.as_u64()));
+        Some((from, to, vma.flags, vma.backing))
     }
 
     /// Marks all private writable VMAs as CoW after fork().

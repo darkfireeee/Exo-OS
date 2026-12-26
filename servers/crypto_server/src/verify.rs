@@ -139,6 +139,17 @@ pub fn clear_all_verify_contexts() -> u32 {
     cleared
 }
 
+/// Wipes the verification contexts of these owners.
+pub fn drop_owners(is_theirs: &dyn Fn(u64) -> bool) -> u32 {
+    let mut table = VERIFY_TABLE.lock();
+    let mut dropped = 0;
+    for ctx in table.iter_mut().filter(|ctx| ctx.in_use && is_theirs(ctx.owner_principal)) {
+        reset_verify_context(ctx);
+        dropped += 1;
+    }
+    dropped
+}
+
 /// Allocates a generation-tagged streaming Ed25519 verification context.
 /// Returns `0` on invalid length, per-owner quota exhaustion, or table saturation.
 pub fn alloc_verify_context(

@@ -1,8 +1,9 @@
 //! # syscall/fs_bridge/special — Special & pseudo-filesystem descriptors
 //!
-//! Segregates TTY IPC, pseudo-blob lifecycle, `eventfd`, anonymous pipes,
+//! Segregates TTY IPC, pseudo-blob lifecycle, `eventfd`, anonymous pipes and their bytes,
 //! zero-copy `splice`/`tee`/`vmsplice`, and `AF_UNIX` stream/datagram/`SCM_RIGHTS` sockets.
 
+pub mod byte_queue;
 pub mod devices;
 pub mod event_fds;
 pub mod eventfd;

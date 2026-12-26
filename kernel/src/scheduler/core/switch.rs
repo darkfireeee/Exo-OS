@@ -295,6 +295,10 @@ pub fn check_signal_pending(tcb: &ThreadControlBlock) -> bool {
 /// This function MUST NEVER call `process::signal::*`.
 /// It only reads `signal_pending` via `check_signal_pending()`.
 pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadControlBlock) {
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::smp::kernel_lock::must_be_alone();
+    // It gives its place now: asked for before it fell asleep, it would give it once more as soon as it is back.
+    let _ = prev.take_need_resched();
     let features = cpu_features_or_none();
     let has_pks = features.is_some_and(|cpu| cpu.has_pks());
     let has_cet_ss = features.is_some_and(|cpu| cpu.has_cet_ss());
@@ -519,7 +523,6 @@ pub unsafe fn schedule_yield(
     let ptr = NonNull::new_unchecked(current as *mut ThreadControlBlock);
     let selected = {
         let mut rq = crate::scheduler::core::runqueue::run_queue(cpu_id);
-        rq.drain_migrations();
 
         if current.state() != TaskState::Running {
             return false;
@@ -630,6 +633,10 @@ unsafe fn schedule_current(force: bool) -> bool {
     }
 
     let _ = current.take_need_resched();
+    if !force && !current.allowed_on(cpu_id) {
+        crate::scheduler::smp::placement::leave_forbidden_processor(current);
+        return true;
+    }
     schedule_yield(cpu_id, current)
 }
 
@@ -705,6 +712,8 @@ pub fn let_interrupts_in(harmless_locks: u32) {
 
         let interrupts_on = (crate::arch::x86_64::read_rflags() & (1 << 9)) != 0;
         if interrupts_on
+            // The handlers expect to be alone.
+            || crate::arch::x86_64::smp::kernel_lock::shares_now()
             || crate::scheduler::core::preempt::PreemptGuard::depth() != 0
             || !held::tracking_enabled()
         {
@@ -760,7 +769,6 @@ pub unsafe fn schedule_idle_cpu_once(cpu_id: CpuId) -> bool {
 
     let selected = {
         let mut rq = run_queue(cpu_id);
-        rq.drain_migrations();
         let current = &mut *current_nn.as_ptr();
 
         if rq.nr_running_usize() == 0 && !current.need_resched() {
@@ -855,7 +863,6 @@ pub unsafe fn schedule_block(
     let current_ptr = NonNull::new_unchecked(current as *mut ThreadControlBlock);
     let selected = {
         let mut rq = crate::scheduler::core::runqueue::run_queue(cpu_id);
-        rq.drain_migrations();
         match current.state() {
             TaskState::Runnable => {
                 let _ = rq.remove(current_ptr);

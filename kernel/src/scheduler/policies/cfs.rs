@@ -99,15 +99,11 @@ pub fn should_preempt_on_wakeup(
     false
 }
 
-/// Normalizes vruntime of a newly enqueued thread to prevent it
-/// from monopolizing CPU by always returning with a very low vruntime.
-///
-/// CFS rule: place new thread at `max(own_vr, min_vruntime - timeslice/2)`.
-pub fn normalize_vruntime_on_enqueue(tcb: &ThreadControlBlock, min_vruntime: u64, slice_ns: u64) {
-    let current_vr = tcb.vruntime.load(Ordering::Relaxed);
-    let floor = min_vruntime.saturating_sub(slice_ns / 2);
-    if current_vr < floor {
-        // SAFETY: we are the sole producer — run queue owns the TCB.
+/// Limits what a thread gains by sleeping to half a period, whatever the time that it has slept. Without any limit, it
+/// would have the processor alone for as long. The same for all: it does not depend on who waits already.
+pub fn normalize_vruntime_on_enqueue(tcb: &ThreadControlBlock, min_vruntime: u64) {
+    let floor = min_vruntime.saturating_sub(CFS_TARGET_PERIOD_NS / 2);
+    if tcb.vruntime.load(Ordering::Relaxed) < floor {
         tcb.vruntime.store(floor, Ordering::Relaxed);
     }
 }

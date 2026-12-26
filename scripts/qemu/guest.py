@@ -5,6 +5,7 @@ their echo is checked before Enter, because a key can be lost while the machine 
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 import shutil
@@ -49,10 +50,16 @@ def monitor(qmp: socket.socket, line: str) -> str:
                 return json.loads(answer)["return"]
 
 
+@functools.cache
+def symbols(kernel: Path) -> dict[str, int]:
+    """Where the linker has put each thing of the kernel."""
+    names = subprocess.run(["nm", "-C", kernel], capture_output=True, text=True, check=True).stdout
+    return {name: int(at, 16) for at, name in re.findall(r"^([0-9a-f]+) \w (.+)$", names, re.M)}
+
+
 def slide_of(registers: str, kernel: Path) -> int:
     """How far the kernel is from where it was linked: its interrupt table is in its image."""
-    names = subprocess.run(["nm", "-C", kernel], capture_output=True, text=True, check=True).stdout
-    linked = int(re.search(r"^([0-9a-f]+) \w \S+::idt::IDT$", names, re.M).group(1), 16)
+    linked = next(at for name, at in symbols(kernel).items() if re.fullmatch(r"\S+::idt::IDT", name))
     return int(re.search(r"IDT= *([0-9a-f]+)", registers).group(1), 16) - linked
 
 

@@ -23,6 +23,8 @@ pub mod sched_iface; // FFI bridge arch → scheduler (C ABI exports)
 pub mod smp;
 pub mod spectre;
 pub mod syscall;
+pub mod together;
+pub mod user_store;
 pub mod terminal;
 pub mod time;
 pub mod tss;
@@ -105,9 +107,10 @@ pub fn run_scheduler_idle() -> ! {
         smp::kernel_lock::kernel_lock_enter();
         // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
         unsafe {
-            while crate::scheduler::core::switch::schedule_idle_cpu_once(
-                crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id()),
-            ) {
+            let here = crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id());
+            while crate::scheduler::core::switch::schedule_idle_cpu_once(here)
+                || crate::scheduler::smp::placement::take_from_the_busiest(1)
+            {
                 interrupt_window();
             }
         }

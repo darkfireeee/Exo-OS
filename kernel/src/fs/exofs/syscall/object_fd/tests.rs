@@ -258,3 +258,32 @@ fn test_scm_rights_owner_transfer_and_close_promotion() {
     assert!(t.close(receiver_fd));
     assert_eq!(t.open_count(), 0);
 }
+
+/// Descriptors come and go in every way there is: what the short searches find is what the whole table holds.
+#[test]
+fn no_descriptor_is_out_of_sight() {
+    let mut table = alloc::boxed::Box::new(table_inner::ObjectFdTableInner::new());
+    let mut random = 0x9E37_79B9_7F4A_7C15u64;
+    let (mut most, mut least) = (0, usize::MAX);
+    for turn in 0..60_000u32 {
+        random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+        let any = |bits: u64| FD_RESERVED + (random >> bits) as u32 % (table.used().len() as u32 + 3);
+        let (fd, other) = (any(8), any(20));
+        // Mostly opens, then only closes, three times longer.
+        let closes = if turn / 200 % 4 == 0 { 3 } else { 12 };
+        match (random >> 40) % 12 {
+            n if n < closes => drop(table.close_slot(fd)),
+            9 => drop(table.dup_fd(fd)),
+            10 => drop(table.dup2_fd(fd, other)),
+            _ => drop(table.open_slot(make_blob(random as u8 % 5), open_flags::O_RDWR, 0, 0, 0, 0)),
+        }
+        let used = table.used().len();
+        assert!(table.slots[used..].iter().all(|slot| slot.is_free()));
+        assert!(used == 0 || !table.slots[used - 1].is_free());
+        assert_eq!(table.open_count() as usize, table.slots.iter().filter(|slot| !slot.is_free()).count());
+        (most, least) = (most.max(used), least.min(used));
+    }
+    assert!(most > 40 && least == 0, "{least}..{most}");
+    table.reset();
+    assert!(table.used().is_empty() && table.slots.iter().all(|slot| slot.is_free()));
+}

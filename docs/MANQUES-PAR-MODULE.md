@@ -35,7 +35,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|---|
 | Pilotes de cartes réelles (Intel récentes, Realtek) | ◐ | 1 | Voir §1 |
 | IPv6 | ✅ | — | Fait le 24 décembre 2026, essayé contre un noyau Linux. Manquent les fragments (rares : UDP de plus de 1 452 octets), DHCPv6, et l'outil de diagnostic du bureau, encore en IPv4 seulement |
-| Débit | ◐ | 2 | Mesuré à 20 ms d'un serveur Linux, dans un émulateur : 4,9 Mo/s reçus, 5 Mo/s envoyés (0,7 au départ). `smoltcp` ne sait pas renvoyer un seul paquet perdu (SACK) : 0,3 Mo/s envoyés avec 1 % de pertes |
+| Débit | ◐ | 2 | Mesuré contre Linux, dans un émulateur : 52 à 74 Mio/s de près, 24 à 41 à 20 ms, 13 à 18 à 80 ms. Manquent : plusieurs cœurs pour un même serveur réseau, le découpage par la carte (TSO), les interruptions MSI, et une mesure sur un vrai PC. Une connexion **acceptée** par la machine garde 256 Kio dans chaque sens |
 | Nombre de connexions | ◐ | 2 | 64 sockets, 8 ports en écoute, 4 connexions en attente par port |
 | Réglages : adresse fixe, état des connexions | ❌ | 2 | DHCP seulement ; ni `ip`, ni `netstat` |
 | Client HTTP courant, SSH | ❌ | 2 | `tlsget` est un outil d'essai |
@@ -85,6 +85,10 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 |---|---|---|---|
 | Protection matérielle des retours (CET) | ❌ | 2 | HW-08 |
 | Puce TPM | ❌ | 2 | Les mesures de démarrage sont simulées en mémoire |
+| Clés de protection de la mémoire (ExoVeil, PKS) | 🔌 | 2 | Les droits sont réglés, mais aucune page n'a de clé : rien n'est protégé |
+| ExoShield : pare-feu, intrusions, DNS, programmes lancés | 🔌 | 2 | Le noyau ne lui dit rien des connexions ni des programmes qui démarrent. Il entend les refus : appels, messages, mémoire, fichiers, clés (SEC-32) |
+| Contrôle des appels indirects (`cfg.rs`), `safe_stack.rs`, `isolation/` | 🔌 | 3 | Écrits, jamais appelés. À brancher ou à retirer |
+| `pledge` : promesses `id`, `shm`, `signal`, `tty`, `dns` | ❌ | 3 | Acceptées, sans effet. Fichiers, réseau, `fork` et `exec` sont appliqués |
 | Second noyau (Kernel B) | 🔌 | 2 | PHX-05 : le noyau se répare lui-même, le second ne tourne pas |
 | Reconstruction par la forge | 🔌 | 2 | PHX-08 |
 | Ménage après une tâche tuée, plafond de fautes | ❌ | 2 | PHX-09 |

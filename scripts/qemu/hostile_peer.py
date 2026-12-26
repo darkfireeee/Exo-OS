@@ -2,6 +2,7 @@
 
 It accepts a connection from the guest, then answers with segments that are right, repeated, out of
 order, outside the window, cut anywhere, with impossible flags, windows, acknowledgements and options.
+It also lies about what it has received (selective acknowledgements).
 The random numbers come from a seed: what has failed can be played again.
 """
 from __future__ import annotations
@@ -76,7 +77,7 @@ class HostilePeer:
             self.state[source] = {"seq": start + 1, "shift": shift, "edge": start + 1, "acked": start + 1, "frames": 0,
                                   "end": time.monotonic() + SECONDS, "quiet": math.inf, "again": b"",
                                   "greedy": self.connections % 2}
-            return [segment(start, seq + 1, SYN | ACK, 65535, options=b"\x02\x04\x05\xb4\x01\x03\x03" + bytes([self.random.randrange(16)]))]
+            return [segment(start, seq + 1, SYN | ACK, 65535, options=b"\x02\x04\x05\xb4\x04\x02\x01\x01\x01\x03\x03" + bytes([self.random.randrange(16)]))]
         state = self.state.get(source)
         if state is None:  # cut before, and the guest has not heard it
             return [] if flags & RST else [segment(ack, seq + size, RST | ACK, 0)]
@@ -99,7 +100,20 @@ class HostilePeer:
         state["edge"] = max(state["edge"], now + (window << state["shift"]))
         if state["greedy"] and self.random.random() < 0.8:
             return self._flood(segment, state, next_from_guest)
+        if size and self.random.random() < 0.7:  # the guest sends: most of the lies are for it
+            return [self._lie(segment, state, next_from_guest) for _ in range(self.random.randrange(1, 4))]
         return [self._one(segment, state, next_from_guest) for _ in range(self.random.randrange(1, 12))]
+
+    def _lie(self, segment, state: dict, ack: int) -> bytes:
+        """Has received other pieces than the first ones, or says so. Goes on often enough to get the rest."""
+        behind = self.random.choice([0, 0, 1460, 1460, 14600, 100_000])
+        blocks = b""
+        for _ in range(self.random.randrange(1, 4)):
+            start = ack - behind + self.random.randrange(-3000, 150_000)
+            end = start + self.random.choice([0, 1, 1460, 1460, 14600, -1460, 1 << 31])
+            blocks += struct.pack("!II", start % WRAP, end % WRAP)
+        return segment(state["seq"], ack - behind, ACK, self.random.choice([65535, 65535, 1024, 0]),
+                       options=b"\x01\x01\x05" + bytes([2 + len(blocks)]) + blocks)
 
     def _flood(self, segment, state: dict, ack: int) -> list[bytes]:
         """All that the window allows, in order, and a little more: up to the last byte, then past it."""

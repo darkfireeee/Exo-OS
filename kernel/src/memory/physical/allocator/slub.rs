@@ -13,7 +13,7 @@ use spin::Mutex;
 use crate::memory::core::constants::{SLAB_MAX_OBJ_SIZE, SLAB_MIN_OBJ_SIZE};
 use crate::memory::core::{AllocError, AllocFlags, PhysAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::slab::{
-    alloc_slab_backing_page, free_slab_backing_page, size_class_for, SizeClassInfo, N_SIZE_CLASSES,
+    alloc_slab_backing_page, free_slab_backing_page, size_class_for, SizeClassInfo, N_SIZE_CLASSES, SIZE_CLASSES,
 };
 
 const SLUB_FREE_POISON: u8 = 0xCC;
@@ -29,16 +29,22 @@ const _: () = assert!(
     SLAB_MIN_OBJ_SIZE >= SLUB_FREELIST_WORD,
     "SLUB objects must fit the encoded freelist pointer"
 );
+const _: () = {
+    let mut i = 0;
+    while i < N_SIZE_CLASSES {
+        assert!(SIZE_CLASSES[i].size.is_power_of_two() && SIZE_CLASSES[i].size % 8 == 0, "objects are counted by shifts");
+        i += 1;
+    }
+};
 const _: () = assert!(
     SLAB_MAX_OBJ_SIZE < PAGE_SIZE,
     "SLUB objects must stay inside one backing page"
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SLUB HEADER (compact, 32 bytes)
+// SLUB HEADER
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// SLUB header — more compact than SlabHeader (32 bytes vs 64).
 /// Stored at beginning of each slub page.
 ///
 /// The freelist is encoded directly: each free object prefixes an 8-byte
@@ -60,9 +66,14 @@ struct SlubHeader {
     /// Next/previous link in partial list.
     next: *mut SlubHeader,
     prev: *mut SlubHeader,
+    /// One bit for each object, set while it is free: a second `free` is seen at once, without a walk of the
+    /// freelist, that every `free` of the kernel would pay.
+    free: [u64; FREE_WORDS],
 }
 
-const _: () = assert!(mem::size_of::<SlubHeader>() <= 64, "SlubHeader trop grand");
+const FREE_WORDS: usize = 8;
+const _: () = assert!(mem::size_of::<SlubHeader>() <= 128, "SlubHeader trop grand");
+const _: () = assert!(PAGE_SIZE - mem::size_of::<SlubHeader>() <= FREE_WORDS * 64 * SLAB_MIN_OBJ_SIZE);
 
 impl SlubHeader {
     /// Encodes/decodes a freelist pointer with XOR.
@@ -75,6 +86,12 @@ impl SlubHeader {
     #[inline]
     fn key_of(page: usize) -> usize {
         page.wrapping_mul(0x9e3779b97f4a7c15)
+    }
+
+    /// Where the bit of the object number `index` is.
+    #[inline]
+    fn bit(index: usize) -> (usize, u64) {
+        (index / 64, 1 << (index % 64))
     }
 
     /// Reads next element from freelist (XOR-decodes).
@@ -247,7 +264,7 @@ impl SlubCache {
             debug_assert!(false, "SLUB free outside cache object layout: {:p}", ptr);
             return None;
         }
-        if (*header).inuse == 0 || self.freelist_contains(&*header, ptr.as_ptr()) {
+        if (*header).inuse == 0 || self.is_free(header, ptr.as_ptr()) {
             self.stats.double_frees.fetch_add(1, Ordering::Relaxed);
             debug_assert!(false, "SLUB double free detected: {:p}", ptr);
             return None;
@@ -260,6 +277,8 @@ impl SlubCache {
         // SAFETY: header points to a SlubHeader managed by this cache.
         (*header).write_next(ptr.as_ptr(), (*header).freelist);
         (*header).freelist = ptr.as_ptr();
+        let (word, bit) = SlubHeader::bit(self.index_of(header, ptr.as_ptr()));
+        (*header).free[word] |= bit;
         (*header).inuse -= 1;
 
         let inuse = (*header).inuse;
@@ -366,6 +385,8 @@ impl SlubCache {
 
             // SAFETY: header is valid, obj points to a XOR-encoded free object.
             let next = unsafe { header.read_next(obj) };
+            let (word, bit) = SlubHeader::bit(self.index_of(h, obj));
+            header.free[word] &= !bit;
             header.freelist = next;
             header.inuse += 1;
 
@@ -448,6 +469,8 @@ impl SlubCache {
                     _pad: [0; 3],
                     next: core::ptr::null_mut(),
                     prev: core::ptr::null_mut(),
+                    // Those after the last object are never looked at.
+                    free: [u64::MAX; FREE_WORDS],
                 },
             );
             slub_list_push_front(header, &mut inner.partial, &mut inner.partial_count);
@@ -486,35 +509,33 @@ impl SlubCache {
         };
         let addr = obj as usize;
 
-        addr >= first_obj && addr < obj_end && (addr - first_obj).is_multiple_of(self.info.size)
+        addr >= first_obj && addr < obj_end && (addr - first_obj) & (self.info.size - 1) == 0
     }
 
-    unsafe fn freelist_contains(&self, header: &SlubHeader, needle: *mut u8) -> bool {
-        let mut cursor = header.freelist;
-        let mut remaining = header.total as usize;
-
-        while !cursor.is_null() && remaining != 0 {
-            if cursor == needle {
-                return true;
-            }
-            if !self.object_belongs_to_slub(header as *const SlubHeader, cursor) {
-                return false;
-            }
-            cursor = header.read_next(cursor);
-            remaining -= 1;
-        }
-        false
+    /// Number of `obj` in its page: it is one of its objects ([`Self::object_belongs_to_slub`]).
+    #[inline]
+    fn index_of(&self, header: *const SlubHeader, obj: *mut u8) -> usize {
+        let first = align_up_slub(mem::size_of::<SlubHeader>(), self.info.alignment);
+        (obj as usize - header as usize - first) >> self.info.size.trailing_zeros()
     }
 
+    /// # Safety
+    /// `obj` is one of the objects of this page, that belongs to this cache.
+    #[inline]
+    unsafe fn is_free(&self, header: *const SlubHeader, obj: *mut u8) -> bool {
+        let (word, bit) = SlubHeader::bit(self.index_of(header, obj));
+        // SAFETY: contract of this function.
+        unsafe { (*header).free[word] & bit != 0 }
+    }
+
+    /// Is a free object as `put` has left it, after its first word?
+    ///
+    /// # Safety
+    /// `obj` is a free object of this cache.
     unsafe fn free_poison_is_intact(&self, obj: *const u8) -> bool {
-        let mut offset = SLUB_FREELIST_WORD.min(self.info.size);
-        while offset < self.info.size {
-            if obj.add(offset).read() != SLUB_FREE_POISON {
-                return false;
-            }
-            offset += 1;
-        }
-        true
+        const WORD: u64 = u64::from_ne_bytes([SLUB_FREE_POISON; 8]);
+        // SAFETY: whole words of the object: its size is a multiple of 8, and so is its address.
+        (1..self.info.size / 8).all(|i| unsafe { obj.cast::<u64>().add(i).read() } == WORD)
     }
 }
 
@@ -650,6 +671,69 @@ mod tests {
         // SAFETY: each object is given back once.
         let gone: Vec<_> = objects[1..].iter().filter_map(|&object| unsafe { cache.put(object) }).collect();
         assert!(gone.len() == 1 && page_of(gone[0]) != page_of(kept));
+    }
+
+    /// Whatever the order, an object is given to one owner at a time, and a second `free` is always seen.
+    #[test]
+    fn every_object_has_one_owner_at_a_time() {
+        for size in [8, 64, 1024, 2048] {
+            let mut memory = pages(3);
+            let cache = SlubCache::new(SizeClassInfo::new(size, 64.min(size)));
+            let mut taken = full(&cache, &mut memory);
+            let all = taken.len();
+            let mut given: Vec<NonNull<u8>> = Vec::new();
+            let mut random = 0x9E37_79B9_7F4A_7C15u64;
+            for _ in 0..20 * all {
+                random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+                if random & 1 == 0 && !taken.is_empty() {
+                    let object = taken.swap_remove(random as usize / 2 % taken.len());
+                    // SAFETY: it was taken, and is given back once.
+                    unsafe { cache.put(object) };
+                    given.push(object);
+                } else {
+                    let mut inner = cache.inner.lock();
+                    let next = cache.alloc_partial(&mut inner).or_else(|| cache.reactivate_empty(&mut inner));
+                    if let Some(object) = next {
+                        let at = given.iter().position(|&free| free == object);
+                        given.swap_remove(at.expect("given twice"));
+                        taken.push(object);
+                    } else {
+                        assert_eq!(taken.len(), all);
+                    }
+                }
+            }
+            assert_eq!(cache.stats.double_frees.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// The last one freed, the first one, one in the middle: the former check read the whole list to know.
+    #[test]
+    fn a_free_object_is_known_wherever_it_is() {
+        let mut memory = pages(1);
+        let cache = SlubCache::new(SizeClassInfo::new(8, 8));
+        let objects = full(&cache, &mut memory);
+        assert_eq!(objects.len(), 496);
+        let header = memory[0].0.as_ptr() as *const SlubHeader;
+        // SAFETY: the page is alive, and only this test uses it.
+        let is_free = |i: usize| unsafe { cache.is_free(header, objects[i].as_ptr()) };
+        for i in 0..objects.len() - 1 {
+            assert!(!is_free(i));
+            // SAFETY: each object is given back once.
+            unsafe { cache.put(objects[i]) };
+            assert!(is_free(i) && is_free(0) && is_free(i / 2) && !is_free(495));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "double free")]
+    fn a_second_free_is_refused() {
+        let mut memory = pages(1);
+        let cache = SlubCache::new(SizeClassInfo::new(64, 64));
+        let objects = full(&cache, &mut memory);
+        for object in [objects[3], objects[9], objects[3]] {
+            // SAFETY: the third one is the mistake that has to be seen. The page is still there.
+            unsafe { cache.put(object) };
+        }
     }
 
     #[test]

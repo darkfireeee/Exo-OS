@@ -8,7 +8,7 @@ use super::{FaultCause, FaultContext, FaultResult};
 use crate::memory::core::{AllocError, PageFlags, VirtAddr};
 use crate::memory::virt::address_space::tlb::flush_single;
 use crate::memory::virt::page_table::PageTableEntry;
-use crate::memory::virt::vma::{VmaBacking, VmaFlags};
+use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -124,6 +124,36 @@ fn handle_present_permission_fault<A: FaultAllocator>(
 // MAIN HANDLER
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Refuses what the area does not allow.
+#[inline(always)]
+fn check_rights(ctx: &FaultContext, vma: &VmaDescriptor) -> Result<(), FaultResult> {
+    let is_allowed = match ctx.cause {
+        FaultCause::Write => vma.flags.contains(VmaFlags::WRITE) || vma.flags.contains(VmaFlags::COW),
+        FaultCause::Execute => vma.flags.contains(VmaFlags::EXEC),
+        FaultCause::Read => vma.flags.contains(VmaFlags::READ),
+    };
+    if is_allowed {
+        return Ok(());
+    }
+    FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
+    Err(FaultResult::Segfault { addr: ctx.fault_addr })
+}
+
+/// What [`handle_page_fault`] does when nothing is there, for a caller that has seen, under the lock of the tables,
+/// that the entry of the page is 0, and that the area is `vma`.
+#[inline(always)]
+pub fn give_first_page<A: FaultAllocator>(ctx: &FaultContext, vma: &VmaDescriptor, alloc: &A) -> FaultResult {
+    FAULT_STATS.total.fetch_add(1, Ordering::Relaxed);
+    if let Err(refused) = check_rights(ctx, vma) {
+        return refused;
+    }
+    let result = super::demand_paging::handle_demand_paging(ctx, vma, alloc);
+    if result.is_handled() {
+        FAULT_STATS.demand_paging.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
 /// Handles a page fault.
 ///
 /// `ctx` contains the faulting address (CR2), error code, and whether it was
@@ -152,32 +182,8 @@ pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> Fa
         }
     };
 
-    // Check VMA permissions.
-    match ctx.cause {
-        FaultCause::Write => {
-            if !vma.flags.contains(VmaFlags::WRITE) && !vma.flags.contains(VmaFlags::COW) {
-                FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
-                return FaultResult::Segfault {
-                    addr: ctx.fault_addr,
-                };
-            }
-        }
-        FaultCause::Execute => {
-            if !vma.flags.contains(VmaFlags::EXEC) {
-                FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
-                return FaultResult::Segfault {
-                    addr: ctx.fault_addr,
-                };
-            }
-        }
-        FaultCause::Read => {
-            if !vma.flags.contains(VmaFlags::READ) {
-                FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
-                return FaultResult::Segfault {
-                    addr: ctx.fault_addr,
-                };
-            }
-        }
+    if let Err(refused) = check_rights(ctx, vma) {
+        return refused;
     }
 
     let page_addr =

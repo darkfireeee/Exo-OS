@@ -11,7 +11,7 @@ use super::named_path;
 use super::object_fd::OBJECT_TABLE;
 use super::object_store::{self, BlobWrite, PublishOutcome, WriteTickets};
 use super::validation::{
-    exofs_err_to_errno, read_user_buf, validate_count, validate_fd, validate_offset,
+    exofs_err_to_errno, read_user_buf, validate_count, validate_offset,
     CapabilityType, EFAULT,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
@@ -221,7 +221,7 @@ pub fn sys_exofs_object_write(
     args_ptr: u64,
     cap_rights: u64,
 ) -> i64 {
-    let fd_u32 = match validate_fd(fd) {
+    let fd_u32 = match super::validation::own_handle(fd) {
         Ok(f) => f,
         Err(e) => return e,
     };

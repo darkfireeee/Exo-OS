@@ -123,6 +123,12 @@ fn check_room(blob_id: &BlobId, size: usize, just_saved: bool) -> ExofsResult<()
     }
 }
 
+/// True if there is room for this blob with `size` bytes, without saving anything first. Never waits for the disk once
+/// [`object_store::is_ready`].
+pub(crate) fn has_much_room(blob_id: &BlobId, size: usize) -> bool {
+    check_room(blob_id, size, false).is_ok()
+}
+
 /// Runs `change`, that gives `size` bytes to a blob, if there is room for it.
 fn with_room<T>(blob_id: BlobId, size: usize, change: impl Fn() -> ExofsResult<T>) -> ExofsResult<T> {
     let attempt = |just_saved| check_room(&blob_id, size, just_saved).and_then(|()| change());

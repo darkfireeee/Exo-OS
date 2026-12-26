@@ -109,7 +109,7 @@ Objectif : 50M états simulés sans violation.
 | `VN_HandleIRQ_Burst(burst)` | `VirtioNet::handle_rx_irq()` boucle `pop_used()` |
 | `VN_HandleIRQ_Drop(idx)` | guard `Len >= RING_SIZE` → drop DDoS |
 | `NS_PollOne` | `SmoltcpIface::poll_one()` → `ExoRxToken::consume()` |
-| `NS_FlushReleased` | `driver_link::flush_released()` → `RxReleaseMsg` IPC |
+| `NS_FlushReleased` | `driver_link::flush()` → `PacketsMsg` IPC |
 | `VN_ProcessReleases` | `VirtioNet::process_rx_releases()` → refill vring |
 | `NS_SendPacket` | `ExoNetDevice::transmit()` → `ExoTxToken::consume()` |
 | `NS_TxSaturated(idx)` | `tx_alloc()` retourne `None` → `receive()` retourne `None` |
@@ -127,7 +127,7 @@ Objectif : 50M états simulés sans violation.
 
 **Ce que le modèle abstrait correctement :**
 - `ipc_rx_ring` comme `Sequence` : abstrait l'encodage binaire `[pool_idx:u16, len:u16]` du `SpscRing`
-- `ipc_tx_ring` comme `Sequence of Set` : abstrait le batchage par `RxReleaseMsg`
+- `ipc_tx_ring` comme `Sequence of Set` : abstrait le batchage par `PacketsMsg`
 - Actions atomiques : chaque action TLA correspond à une section critique du code
 - `burst` comme sous-ensemble : TLC explore toutes les combinaisons de slots possibles
 

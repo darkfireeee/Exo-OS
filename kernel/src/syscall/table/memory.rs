@@ -91,19 +91,36 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64, _a4: u64, _a5: u64, _a6: u64
 }
 
 /// `madvise(addr, len, advice)` -> 0 or errno.
+///
+/// The others are promises that this kernel does not keep, and it says so: a library that believes that its keys are
+/// wiped after a `fork` (`MADV_WIPEONFORK`), or that its stack has a guard (`MADV_GUARD_INSTALL`), does nothing else for it.
 pub fn sys_madvise(addr: u64, len: u64, advice: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    use exo_abi::posix_consts::*;
     stat_inc(SYS_MADVISE);
-    if (addr & 0xFFF) != 0 {
+    const PAGE: u64 = crate::memory::core::PAGE_SIZE as u64;
+    // An `int` for the program.
+    let forgets = match advice as u32 {
+        MADV_DONTNEED => true,
+        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_FREE | MADV_MERGEABLE | MADV_UNMERGEABLE
+        | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP | MADV_COLD | MADV_PAGEOUT => false,
+        _ => return EINVAL,
+    };
+    let size = len.checked_next_multiple_of(PAGE);
+    let Some(end) = size.and_then(|size| addr.checked_add(size)).filter(|_| addr.is_multiple_of(PAGE)) else {
         return EINVAL;
-    }
-    if len == 0 {
+    };
+    if end == addr {
         return 0;
     }
-    if addr >= crate::syscall::validation::USER_ADDR_MAX {
-        return EINVAL;
+    if end > crate::memory::core::layout::USER_END.as_u64() {
+        return ENOMEM;
     }
-    let _ = advice;
-    0
+    match crate::memory::virt::mmap::do_madvise(addr, end, forgets) {
+        Ok(()) => 0,
+        // As Linux says it.
+        Err(crate::memory::virt::mmap::MmapError::NotMapped) => ENOMEM,
+        Err(e) => e.to_kernel_errno(),
+    }
 }
 
 /// `brk(addr)` -> new boundary of data segment or errno.

@@ -9,7 +9,7 @@ Exo-OS separates shared contracts across four `#![no_std]` crates so that Ring 0
 | Crate | Path | Dependencies | Role |
 | :--- | :--- | :--- | :--- |
 | `exo_types` | `libs/exo_types/` | `subtle` (no `blake3` / `chacha20poly1305`) | Fundamental kernel types: addresses, capabilities, `IpcMessage`, `ObjectId`, `FixedString`, `FixedVec`, `PollFd`, `EpollEventAbi`, `IoVec`, `SsrHeader`. |
-| `exo-abi` | `libs/exo-abi/` | None (leaf crate) | Syscall numbers (`0..=550`), `errno` constants, `CapObjectType`, POSIX constants, and `syscall_arch` inline stubs. |
+| `exo-abi` | `libs/exo-abi/` | None (leaf crate) | Syscall numbers (`0..=551`), `errno` constants, `CapObjectType`, POSIX constants, and `syscall_arch` inline stubs. |
 | `exo-wire` | `libs/exo-wire/` | `exo-abi` | Canonical `#[repr(C)]` IPC wire protocol layouts (`audio`, `crypto`, `display`, `input`, `ipc`, `net`, `netgrant`, `storage`, `tty`). |
 | `exo-srv-rt` | `libs/exo-srv-rt/` | `exo-abi`, `exo-wire` | Shared logical Stratum 1 (DPL 3) `#![no_std]` micro-runtime (`_exo_ring1_entry`, `boot_log`, `register_endpoint`, `lookup_endpoint`, `recv_ipc_timeout`, `send_reply`, `peer_service_class`, `peer_restrictions`, panic handler macros). |
 | `syscall_abi` | `servers/syscall_abi/` | Facade over `exo-abi`, `exo-wire`, `exo-srv-rt` | Backward-compatible re-export facade preserving `cap_abi`, `display_abi`, and `netgrant_abi` namespaces. |
@@ -76,7 +76,7 @@ Data larger than 192 bytes is passed via shared memory handles allocated through
 
 ## System Call Number Space (`libs/exo-abi/src/numbers.rs`)
 
-Total dispatch table size: **`SYSCALL_TABLE_SIZE = 551`** (numbers `0..=550`).
+Total dispatch table size: **`SYSCALL_TABLE_SIZE = 552`** (numbers `0..=551`).
 
 | Range | Category | Key Syscalls |
 | :--- | :--- | :--- |
@@ -86,6 +86,7 @@ Total dispatch table size: **`SYSCALL_TABLE_SIZE = 551`** (numbers `0..=550`).
 | `500..=524` | Native ExoFS, framebuffer & ExoPhoenix | `SYS_EXOFS_PATH_RESOLVE (500)` .. `SYS_EXOFS_READDIR (520)`, `SYS_FRAMEBUFFER_INFO (521)`, `SYS_PHOENIX_FORCE (523)` (aliases: `SYS_EXO_PHOENIX_FORCE`, `SYS_EXO_RESURRECT`), `SYS_EXOPHOENIX_TEST (524)` |
 | `530..=549` | GI-03 Hardware driver syscalls | See [Driver Framework](driver-framework.md#driver-syscalls-530549) |
 | `550` | Network policy (phase 4) | `SYS_NET_RESOLVE (550)`: name resolution through the Arbiter, see [netpolicy](../networking/netpolicy.md) |
+| `551` | Network | `SYS_NET_READY (551)`: `network_server` wakes the programs that wait for a socket |
 
 Fast-path syscalls (`FAST_PATH_SYSCALLS`): `getpid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`, `getppid`, `clock_gettime`, `gettimeofday`, `getcpu`, `sched_yield`.
 

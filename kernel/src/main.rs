@@ -18,12 +18,16 @@ use kernel::arch::x86_64::debug_e9_byte;
 /// - Interrupts disabled (EFLAGS.IF = 0)
 /// - Valid BSP stack (`_exo_boot_stack_top`)
 /// - 64-bit long mode active, minimal bootloader GDT loaded
+/// - Never returns: the guard of the stacks changes in it
 #[no_mangle]
 pub unsafe extern "C" fn kernel_main(
     mb2_magic: u32,
     mb2_info: u64,
     rsdp_phys: u64,
 ) -> ! {
+    // Before any function that returns: see `draw_guard`.
+    kernel::security::exploit_mitigations::draw_guard(kernel::arch::x86_64::boot::high_half::random(mb2_magic, mb2_info));
+
     #[cfg(all(target_os = "none", not(test)))]
     kernel::arch::x86_64::boot::multiboot2_trampoline::link_boot_trampoline_anchor();
 

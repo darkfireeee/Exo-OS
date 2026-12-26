@@ -11,7 +11,7 @@
 //   • Return terminated PID + exit code.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use crate::process::core::pcb::ProcessState;
+use crate::process::core::pcb::{ProcessControlBlock, ProcessState};
 use crate::process::core::pid::{Pid, PID_ALLOCATOR};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::lifecycle::fork::AddressSpaceCloner;
@@ -250,39 +250,18 @@ fn scan_zombie_children(
     wait_pid: i32,
     _opts: WaitOptions,
 ) -> Option<ZombieCandidate> {
-    let any_child = wait_pid <= 0;
-    let mut found: Option<ZombieCandidate> = None;
-
-    PROCESS_REGISTRY.for_each(|pcb| {
-        if found.is_some() {
-            return;
-        }
-        let ppid = Pid(pcb.ppid.load(Ordering::Relaxed));
-        if ppid != parent_pid {
-            return;
-        }
-        if !any_child && pcb.pid.0 != wait_pid as u32 {
-            return;
-        }
-        if pcb.state() == ProcessState::Zombie {
-            let code = pcb.exit_code.load(Ordering::Acquire);
-            found = Some(ZombieCandidate { pid: pcb.pid, code });
-        }
-    });
-    found
+    let zombie = |pcb: &ProcessControlBlock| {
+        let is_ours = pcb.ppid.load(Ordering::Relaxed) == parent_pid.0 && pcb.state() == ProcessState::Zombie;
+        is_ours.then(|| ZombieCandidate { pid: pcb.pid, code: pcb.exit_code.load(Ordering::Acquire) })
+    };
+    if wait_pid > 0 {
+        PROCESS_REGISTRY.find_by_pid(Pid(wait_pid as u32)).and_then(zombie)
+    } else {
+        PROCESS_REGISTRY.find(zombie)
+    }
 }
 
 /// Checks if parent has at least one active child.
 fn has_children(parent_pid: Pid) -> bool {
-    let mut found = false;
-    PROCESS_REGISTRY.for_each(|pcb| {
-        if found {
-            return;
-        }
-        let ppid = Pid(pcb.ppid.load(Ordering::Relaxed));
-        if ppid == parent_pid {
-            found = true;
-        }
-    });
-    found
+    PROCESS_REGISTRY.find(|pcb| (pcb.ppid.load(Ordering::Relaxed) == parent_pid.0).then_some(())).is_some()
 }

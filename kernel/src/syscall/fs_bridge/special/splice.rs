@@ -34,39 +34,24 @@ pub fn fs_splice(
     let input_is_socket = is_pseudo_blob(&in_entry.blob_id, PSEUDO_SOCKET_TAG);
     let output_is_socket = is_pseudo_blob(&out_entry.blob_id, PSEUDO_SOCKET_TAG);
 
-    let data = if input_is_pipe {
-        read_pipe_payload(in_entry.blob_id, len, true)?
-    } else if input_is_socket {
-        read_socket_payload(in_entry.blob_id, len, true)?
+    // Nothing leaves the input before it has a place in the output.
+    let in_offset = match off_in_ptr {
+        0 => in_entry.cursor,
+        _ => read_signed_offset(off_in_ptr)?,
+    };
+    let data = if input_is_pipe || input_is_socket {
+        byte_queue::read_to_vec(&in_entry.blob_id, len, false)?
     } else {
-        let offset = if off_in_ptr == 0 {
-            in_entry.cursor
-        } else {
-            read_signed_offset(off_in_ptr)?
-        };
-        let data = read_blob_bytes_at(in_entry.blob_id, offset, len)?;
-        if off_in_ptr == 0 {
-            OBJECT_TABLE
-                .set_cursor(in_fd, offset.saturating_add(data.len() as u64))
-                .map_err(exofs_to_bridge_error)?;
-        } else {
-            write_user_typed(
-                off_in_ptr,
-                (offset.saturating_add(data.len() as u64)) as i64,
-            )
-            .map_err(|_| FsBridgeError::Fault)?;
-        }
-        data
+        read_blob_bytes_at(in_entry.blob_id, in_offset, len)?
     };
     if data.is_empty() {
         return Ok(0);
     }
 
-    if output_is_pipe {
-        append_pipe_payload(out_entry.blob_id, &data)
+    let written = if output_is_pipe {
+        append_pipe_payload(out_entry.blob_id, &data)? as usize
     } else if output_is_socket {
-        let peer = socket_peer_blob(out_entry.blob_id)?;
-        append_socket_payload(peer, &data)
+        append_socket_payload(socket_peer_blob(out_entry.blob_id)?, &data)? as usize
     } else {
         let offset = if off_out_ptr == 0 {
             out_entry.cursor
@@ -88,8 +73,21 @@ pub fn fs_splice(
                 blob_len(&out_entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
             )
             .map_err(exofs_to_bridge_error)?;
-        Ok(written as i64)
+        written as usize
+    };
+
+    let after = in_offset.saturating_add(written as u64);
+    if input_is_pipe {
+        read_pipe_payload(in_entry.blob_id, written, true)?;
+    } else if input_is_socket {
+        read_socket_payload(in_entry.blob_id, written, true)?;
+        notify_io_event(Some(socket_peer_blob(in_entry.blob_id)?));
+    } else if off_in_ptr == 0 {
+        OBJECT_TABLE.set_cursor(in_fd, after).map_err(exofs_to_bridge_error)?;
+    } else {
+        write_user_typed(off_in_ptr, after as i64).map_err(|_| FsBridgeError::Fault)?;
     }
+    Ok(written as i64)
 }
 
 /// `tee(fd_in, fd_out, len, flags)` duplicates pipe data without consuming it.

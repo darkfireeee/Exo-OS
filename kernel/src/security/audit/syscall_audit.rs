@@ -54,7 +54,7 @@ pub struct AuditedCall {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Maximum syscall number accessible to userspace.
-const MAX_USER_SYSCALL: u32 = 549;
+const MAX_USER_SYSCALL: u32 = crate::syscall::numbers::SYSCALL_TABLE_SIZE as u32 - 1;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Statistics

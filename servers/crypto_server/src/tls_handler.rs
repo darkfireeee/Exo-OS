@@ -1,5 +1,6 @@
 //! tls_handler.rs — Wire dispatcher for `ExoIPC-KX` (`CRYPTO_TLS_*`) opcodes.
 
+use crate::owners::pid_of;
 use crate::tls::{self, CipherSuite};
 use crate::wire::{
     read_u16_le, read_u32_le, wipe_bytes, CryptoReply, CRYPTO_ERR_ARGS, CRYPTO_ERR_AUTH,
@@ -13,7 +14,7 @@ pub const TLS_OP_COMPLETE_CLIENT: u8 = 1;
 const HELLO_WIRE_SIZE: usize = 67;
 
 pub fn tls_init_reply(payload: &[u8], caller_principal: u64, reply: &mut CryptoReply) {
-    let default_peer = caller_principal.min(u32::MAX as u64) as u32;
+    let default_peer = pid_of(caller_principal);
     let peer_pid = read_u32_le(payload, 0).unwrap_or(default_peer);
     let (session_handle, client_hello) = tls::tls_handshake_initiate(caller_principal, peer_pid);
     if session_handle == 0 {
@@ -38,7 +39,7 @@ pub fn tls_handshake_reply(payload: &[u8], caller_principal: u64, reply: &mut Cr
         && payload[0] == 1
         && read_u16_le(payload, 1) == Some(CipherSuite::XChaCha20Poly1305 as u16)
     {
-        let peer_pid = caller_principal.min(u32::MAX as u64) as u32;
+        let peer_pid = pid_of(caller_principal);
         let (session_handle, server_hello) =
             tls::tls_handshake_respond(payload, caller_principal, peer_pid);
         if session_handle == 0 {
@@ -53,7 +54,7 @@ pub fn tls_handshake_reply(payload: &[u8], caller_principal: u64, reply: &mut Cr
 
     match payload[0] {
         TLS_OP_RESPOND => {
-            let default_peer = caller_principal.min(u32::MAX as u64) as u32;
+            let default_peer = pid_of(caller_principal);
             let peer_pid = read_u32_le(payload, 1).unwrap_or(default_peer);
             let Some(hello_len) = read_u16_le(payload, 5) else {
                 reply.status = CRYPTO_ERR_ARGS;

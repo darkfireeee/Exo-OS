@@ -4,7 +4,7 @@
 //! Ring 3 (`libs/exo-syscall`, `loader`, `library/std`), and `tests/exo-compliance`.
 
 /// Total dispatch table size (`0..=550`).
-pub const SYSCALL_TABLE_SIZE: usize = 551;
+pub const SYSCALL_TABLE_SIZE: usize = 552;
 
 /// Invalid syscall sentinel (returns `-ENOSYS`).
 pub const SYSCALL_INVALID: u64 = u64::MAX;
@@ -425,6 +425,13 @@ pub const SYS_IOPORT_WRITE: u64 = 549;
 pub const SYS_NET_RESOLVE: u64 = 550;
 /// Flag of `net_resolve`: IPv6 addresses too, and 16 bytes for each.
 pub const NET_RESOLVE_ALL: u64 = 1;
+/// `net_ready(handles, count)`: `network_server` has something new for the programs that wait for these sockets
+/// (`u32` each, [`NET_READY_MAX`] at most).
+pub const SYS_NET_READY: u64 = 551;
+pub const NET_READY_MAX: usize = 64;
+/// The kernel refuses a number that is not in its table, whatever its handler.
+const _: () = assert!(SYS_NET_READY as usize == SYSCALL_TABLE_SIZE - 1);
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Canonical Ring 1 / Runtime Aliases
 // ─────────────────────────────────────────────────────────────────────────────

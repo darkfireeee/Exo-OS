@@ -42,6 +42,18 @@ pub mod event_type {
     pub const CAPABILITY: u8 = 5;
     /// The process has ended: its number will be given to another one.
     pub const GONE: u8 = 6;
+    /// A file was refused; the opcode says why (`file_refusal`).
+    pub const FILESYSTEM: u8 = 7;
+}
+
+/// Why a file was refused.
+pub mod file_refusal {
+    /// It is part of the system.
+    pub const SYSTEM: u32 = 1;
+    /// Its rights, or those of a directory on the way.
+    pub const PRIVATE: u32 = 2;
+    /// A program that is not on the signed list.
+    pub const NOT_SIGNED: u32 = 3;
 }
 
 /// Threat level — mirrors `engine::ThreatLevel` on exo_shield side.
@@ -147,6 +159,12 @@ pub fn forget(pid: u32) {
     }
 }
 
+/// How many events of one process may wait at the same time: 8, 16, 32 or 64. A program that makes noise on purpose
+/// must not hide what the others do, nor its own next crime.
+fn share_of_one(severity: u8) -> usize {
+    8 << severity.min(severity::CRITICAL)
+}
+
 /// Pushes a security event to the shield. **Non-blocking, best-effort**:
 /// if ring is full, the newest event is DROPPED (counted), and the answer is false. Never panics
 /// (RULE SHIELDFEED-01). Safe from any non-NMI context.
@@ -154,7 +172,10 @@ pub fn push(mut ev: ShieldEvent) -> bool {
     let mut ring = RING.lock();
     let head = HEAD.load(Ordering::Relaxed);
     let tail = TAIL.load(Ordering::Acquire);
-    if head.wrapping_sub(tail) >= RING_SIZE {
+    let waiting = head.wrapping_sub(tail).min(RING_SIZE);
+    let is_noise = ev.event_type != event_type::GONE
+        && (0..waiting).filter(|i| ring[tail.wrapping_add(*i) % RING_SIZE].pid == ev.pid).count() >= share_of_one(ev.severity);
+    if waiting >= RING_SIZE || is_noise {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -170,6 +191,13 @@ pub fn push(mut ev: ShieldEvent) -> bool {
 pub fn push_event(pid: u32, event_type: u8, severity: u8, opcode: u32, arg0: u64, arg1: u64) {
     if push(ShieldEvent::new(pid, event_type, severity, opcode, arg0, arg1)) {
         remember(pid);
+    }
+}
+
+/// Tells that `pid` was refused a file.
+pub fn file_refused(pid: u32, why: u32, severity: u8) {
+    if pid > 1 {
+        push_event(pid, event_type::FILESYSTEM, severity, why, 0, 0);
     }
 }
 
@@ -274,12 +302,28 @@ mod tests {
         assert!(ends.eq([event_type::MEMORY, event_type::GONE]));
         // With a full ring, it is told the next time.
         push_event(1235, event_type::MEMORY, severity::CRITICAL, 0, 0, 0);
-        while push(ShieldEvent::zero()) {}
+        (2000..2000 + RING_SIZE as u32).for_each(|pid| push_event(pid, event_type::MEMORY, severity::LOW, 0, 0, 0));
         forget(1235);
         reset();
         forget(1235);
         let n = drain(&mut out);
         assert!(out[..n].iter().any(|e| (e.pid, e.event_type) == (1235, event_type::GONE)));
+    }
+
+    #[test]
+    fn noise_hides_nothing() {
+        reset();
+        for _ in 0..RING_SIZE {
+            push_event(1240, event_type::MEMORY, severity::LOW, 0, 0, 0);
+            push_event(1241, event_type::FILESYSTEM, severity::MEDIUM, 0, 0, 0);
+        }
+        push_event(1240, event_type::SYSCALL, severity::CRITICAL, 9, 0, 0);
+        push_event(1242, event_type::IPC, severity::HIGH, 0, 0, 0);
+        forget(1240);
+        let mut out = [ShieldEvent::zero(); RING_SIZE];
+        let n = drain(&mut out);
+        let of = |pid: u32| out[..n].iter().filter(|e| e.pid == pid).count();
+        assert_eq!((of(1240), of(1241), of(1242)), (8 + 1 + 1, 16, 1));
     }
 
     #[test]

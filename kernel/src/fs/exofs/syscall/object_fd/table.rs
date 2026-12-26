@@ -5,7 +5,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry, FD_RESERVED, MAX_FDS};
+use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry, FD_RESERVED};
 use super::flags as open_flags;
 use super::table_inner::ObjectFdTableInner;
 use crate::fs::exofs::core::types::BlobId;
@@ -167,6 +167,15 @@ impl ObjectFdTable {
         r
     }
 
+    /// A number that the descriptors of the same opened file have in common: they share its cursor.
+    pub fn place(&self, fd: u32) -> Option<usize> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let place = unsafe { &*self.inner.get() }.canonical_slot_of_fd(fd).ok();
+        self.release();
+        place
+    }
+
     pub fn advance_cursor(&self, fd: u32, n: u64) -> ExofsResult<u64> {
         self.get(fd)?;
         self.acquire();
@@ -302,12 +311,7 @@ impl ObjectFdTable {
     pub fn reset_all(&self) {
         self.acquire();
         let inner = unsafe { &mut *self.inner.get() };
-        let mut i = 0usize;
-        while i < MAX_FDS {
-            inner.slots[i] = ObjectFdEntry::empty();
-            i = i.wrapping_add(1);
-        }
-        inner.open_count = 0;
+        inner.reset();
         self.release();
         self.opens.store(0, Ordering::Relaxed);
         self.closes.store(0, Ordering::Relaxed);
@@ -324,56 +328,34 @@ impl ObjectFdTable {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
         let inner = unsafe { &*self.inner.get() };
-        for slot in inner.slots.iter().filter(|slot| !slot.is_free()) {
+        for slot in inner.used().iter().filter(|slot| !slot.is_free()) {
             look(&slot.blob_id);
         }
         self.release();
     }
 
     pub fn open_count_for(&self, id: &BlobId) -> usize {
-        self.acquire();
-        let inner = unsafe { &*self.inner.get() };
-        let mut count = 0usize;
-        let mut i = 0usize;
-        while i < MAX_FDS {
-            if !inner.slots[i].is_free() && inner.slots[i].blob_id == *id {
-                count = count.saturating_add(1);
-            }
-            i = i.wrapping_add(1);
-        }
-        self.release();
-        count
+        self.count(|entry| entry.blob_id == *id)
     }
 
     pub fn readable_count_for(&self, id: &BlobId) -> usize {
+        self.count(|entry| entry.blob_id == *id && entry.can_read())
+    }
+
+    fn count(&self, is_counted: impl Fn(&ObjectFdEntry) -> bool) -> usize {
         self.acquire();
-        let inner = unsafe { &*self.inner.get() };
-        let mut count = 0usize;
-        let mut i = 0usize;
-        while i < MAX_FDS {
-            let entry = inner.slots[i];
-            if !entry.is_free() && entry.blob_id == *id && entry.can_read() {
-                count = count.saturating_add(1);
-            }
-            i = i.wrapping_add(1);
-        }
+        // SAFETY: nothing else uses the table until `release`.
+        let used = unsafe { (*self.inner.get()).used() };
+        let count = used.iter().filter(|entry| !entry.is_free() && is_counted(entry)).count();
         self.release();
         count
     }
 
     pub fn entry_for_blob(&self, id: &BlobId) -> Option<ObjectFdEntry> {
         self.acquire();
-        let inner = unsafe { &*self.inner.get() };
-        let mut found = None;
-        let mut i = 0usize;
-        while i < MAX_FDS {
-            let entry = inner.slots[i];
-            if !entry.is_free() && entry.blob_id == *id {
-                found = Some(entry);
-                break;
-            }
-            i = i.wrapping_add(1);
-        }
+        // SAFETY: nothing else uses the table until `release`.
+        let used = unsafe { (*self.inner.get()).used() };
+        let found = used.iter().find(|entry| !entry.is_free() && entry.blob_id == *id).copied();
         self.release();
         found
     }

@@ -348,14 +348,18 @@ pub fn sys_exofs_object_set_meta(args_ptr: u64, cap_token: u64) -> i64 {
         return EINVAL;
     }
 
-    let blob_id = match OBJECT_TABLE.blob_id_of(fd as u32) {
-        Ok(id) => id,
-        Err(e) => return exofs_err_to_errno(e),
-    };
-
-    // FIX-SEC-T0.4: fake verify_cap removed (theater); set_meta will be gated by the
-    // TIER 1 default-deny policy (SETMETA cap, consistent key via resolved blob_id).
     let _ = cap_token;
+    let entry = match super::validation::own_handle(fd).map(|fd| OBJECT_TABLE.get(fd)) {
+        Ok(Ok(entry)) => entry,
+        Ok(Err(e)) => return exofs_err_to_errno(e),
+        Err(e) => return e,
+    };
+    let blob_id = entry.blob_id;
+    // One of them (`immutable`) closes the file to everybody: this belongs to its owner.
+    let pid = crate::syscall::fast_path::syscall_current_pid();
+    if !entry.can_write() || !crate::syscall::fs_bridge::may_change_rights(&blob_id, pid) {
+        return super::validation::EACCES;
+    }
     if f & meta_flags::CLEAR_ALL != 0 {
         return match meta_clear(blob_id) {
             Ok(_) => 0,

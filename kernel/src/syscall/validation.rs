@@ -537,6 +537,10 @@ fn resolve_user_page(
     use crate::memory::core::{VirtAddr, PAGE_SIZE};
     use crate::memory::virt::fault::{handle_page_fault, FaultCause, FaultContext, FaultResult};
 
+    // With others in the kernel, the usual way could give two pages for the same place.
+    if crate::arch::x86_64::smp::kernel_lock::shares_now() {
+        return crate::arch::x86_64::together::page_of(user_as, addr, write).ok_or(SyscallError::Fault);
+    }
     if let Some((phys, entry)) = walk_user_mapping(user_as, addr) {
         if !entry.is_user() {
             record_fault();
@@ -764,6 +768,34 @@ pub fn resolve_user_page_kernel_alias(uaddr: u64, write: bool) -> Result<u64, Sy
     {
         let _ = write;
         Ok(uaddr)
+    }
+}
+
+/// Bytes of the current program at `address`: where the kernel sees them, and how many of the `len` follow in the same
+/// page. The page is there, with the right to `write` if asked. This may sleep.
+pub fn user_piece(address: u64, len: usize, write: bool) -> Result<(*mut u8, usize), SyscallError> {
+    validate_user_range(address, len, 1)?;
+    #[cfg(target_os = "none")]
+    {
+        let user_as = current_user_address_space().ok_or_else(|| {
+            record_fault();
+            SyscallError::Fault
+        })?;
+        let page = resolve_user_page(user_as, address, write).or_else(|fault| {
+            if !crate::arch::x86_64::smp::kernel_lock::shares_now() {
+                return Err(fault);
+            }
+            // Out of the ordinary: once more, alone.
+            crate::arch::x86_64::smp::kernel_lock::be_alone();
+            resolve_user_page(user_as, address, write)
+        });
+        let page = crate::memory::core::phys_to_virt(page?);
+        Ok((page.as_u64() as *mut u8, len.min(4096 - (address as usize & 4095))))
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = write;
+        Ok((address as *mut u8, len))
     }
 }
 

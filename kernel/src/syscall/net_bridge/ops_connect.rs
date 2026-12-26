@@ -10,7 +10,7 @@ use super::socket_map::{
 };
 use super::{
     check_net_permission, current_pid, dispatch, dispatch_for, make_msg_for, reply_u32, reply_u64,
-    server_run, sockaddr, wait_net_slice, NetMsg, AF_INET6, AF_UNIX, CONNECT_TIMEOUT_NS, NET_OP_ACCEPT, NET_OP_BIND,
+    server_run, sockaddr, wait_net, NetMsg, AF_INET6, AF_UNIX, CONNECT_TIMEOUT_NS, NET_OP_ACCEPT, NET_OP_BIND,
     NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME, NET_OP_LISTEN,
     NET_OP_OPEN, NET_OP_SHUTDOWN, NET_OP_SOCKETPAIR, SOCK_STREAM,
 };
@@ -72,21 +72,23 @@ pub fn net_connect(fd: i32, addr_ptr: u64, addr_len: u64) -> Result<i64, i64> {
             .map_err(|e| e.to_errno());
     }
     check_net_permission(crate::syscall::numbers::SYS_CONNECT)?;
-    let sock = resolve_net_fd(fd, pid)?;
+    let mut sock = resolve_net_fd(fd, pid)?;
     let (addr, port) = sockaddr::read(addr_ptr, addr_len, sock.is_v6)?;
     let nb_flag = u32::from(sock.nonblock);
     let deadline =
         crate::scheduler::timer::clock::monotonic_ns().saturating_add(CONNECT_TIMEOUT_NS);
     loop {
+        let seen = fs_bridge::io_wait_gen();
         let msg = make_msg_for(sock.owner_pid, NET_OP_CONNECT, sock.handle()?, 0, port.into(), 0, nb_flag);
         match dispatch(&NetMsg { addr, ..msg }) {
-            Ok(_) => {
+            Ok(reply) => {
+                sock.learn_link(&reply);
                 fs_bridge::notify_io_event(sock.blob_id);
                 return Ok(0);
             }
             Err(EINPROGRESS) if sock.nonblock => return Err(EINPROGRESS),
             Err(EAGAIN) if !sock.nonblock => {
-                if !wait_net_slice(Some(deadline))? {
+                if !wait_net(&sock, seen, Some(deadline))? {
                     return Err(ETIMEDOUT);
                 }
             }
@@ -132,10 +134,11 @@ pub fn net_accept(fd: i32, addr_ptr: u64, addr_len_ptr: u64) -> Result<i64, i64>
     check_net_permission(crate::syscall::numbers::SYS_ACCEPT)?;
     let sock = resolve_net_fd(fd, pid)?;
     let reply = loop {
+        let seen = fs_bridge::io_wait_gen();
         match dispatch_for(sock.owner_pid, NET_OP_ACCEPT, sock.handle()?, 0, 0, 0, 0) {
             Ok(r) => break r,
             Err(EAGAIN) if !sock.nonblock => {
-                let _ = wait_net_slice(None)?;
+                wait_net(&sock, seen, None)?;
             }
             Err(err) => return Err(err),
         }
@@ -168,7 +171,9 @@ pub fn net_accept(fd: i32, addr_ptr: u64, addr_len_ptr: u64) -> Result<i64, i64>
             let _ = dispatch_for(sock.owner_pid, NET_OP_CLOSE, child_handle, 0, 0, 0, 0);
             return Err(ENOMEM);
         }
-        map.push(NetSocketMeta::new(blob_id, child_handle, sock.server_run(), sock.owner_pid, SOCK_STREAM, sock.is_v6));
+        let mut child = NetSocketMeta::new(blob_id, child_handle, sock.server_run(), sock.owner_pid, SOCK_STREAM, sock.is_v6);
+        child.link = reply.link();
+        map.push(child);
     }
     if fs_bridge::process_has_fd_table(pid) {
         let fd_flags = fs_bridge::fd_table_flags(0, open_flags::O_RDWR);

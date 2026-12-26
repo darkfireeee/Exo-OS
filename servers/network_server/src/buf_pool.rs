@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use exo_syscall_abi as syscall;
 
@@ -9,6 +9,11 @@ pub const TX_POOL_SIZE: usize = 256;
 /// 12 bytes just before.
 pub const PACKET_OFFSET: usize = 16;
 
+/// Who has a transmit buffer: nobody, this server, or the driver.
+const FREE: u8 = 0;
+const OURS: u8 = 1;
+const LENT: u8 = 2;
+
 pub struct NetBufPool {
     rx_base_virt: u64,
     rx_base_iova: u64,
@@ -16,7 +21,7 @@ pub struct NetBufPool {
     tx_base_iova: u64,
     hdr_size: usize,
     ready: bool,
-    tx_alloc: [AtomicBool; TX_POOL_SIZE],
+    tx_state: [AtomicU8; TX_POOL_SIZE],
 }
 
 impl NetBufPool {
@@ -28,7 +33,7 @@ impl NetBufPool {
             tx_base_iova: 0,
             hdr_size: PACKET_OFFSET,
             ready: false,
-            tx_alloc: [const { AtomicBool::new(false) }; TX_POOL_SIZE],
+            tx_state: [const { AtomicU8::new(FREE) }; TX_POOL_SIZE],
         }
     }
 
@@ -78,7 +83,7 @@ impl NetBufPool {
             tx_base_iova: tx_iova as u64,
             hdr_size,
             ready: true,
-            tx_alloc: [const { AtomicBool::new(false) }; TX_POOL_SIZE],
+            tx_state: [const { AtomicU8::new(FREE) }; TX_POOL_SIZE],
         })
     }
 
@@ -115,27 +120,53 @@ impl NetBufPool {
     }
 
     pub fn tx_alloc(&self) -> Option<u16> {
-        for (idx, used) in self.tx_alloc.iter().enumerate() {
-            if used
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Some(idx as u16);
-            }
+        self.tx_state.iter().position(|state| {
+            state.compare_exchange(FREE, OURS, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        }).map(|buffer| buffer as u16)
+    }
+
+    /// The driver has it from now on.
+    pub fn tx_lend(&self, buffer: u16) {
+        if let Some(state) = self.tx_state.get(usize::from(buffer)) {
+            state.store(LENT, Ordering::Release);
         }
-        None
+    }
+
+    /// The driver gives it back. One that it does not have is still in use here: nothing changes.
+    pub fn tx_return(&self, buffer: u16) {
+        if let Some(state) = self.tx_state.get(usize::from(buffer)) {
+            // An error: it was not lent.
+            let _is_returned = state.compare_exchange(LENT, FREE, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+        }
     }
 
     /// Takes back every transmit buffer, those given to the driver included.
     pub fn tx_free_all(&self) {
-        for used in &self.tx_alloc {
-            used.store(false, Ordering::Release);
-        }
+        self.tx_state.iter().for_each(|state| state.store(FREE, Ordering::Release));
     }
 
-    pub fn tx_free(&self, idx: u16) {
-        if (idx as usize) < TX_POOL_SIZE {
-            self.tx_alloc[idx as usize].store(false, Ordering::Release);
+    pub fn tx_free(&self, buffer: u16) {
+        if let Some(state) = self.tx_state.get(usize::from(buffer)) {
+            state.store(FREE, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A driver that lies cannot make two packets share a buffer.
+    #[test]
+    fn a_driver_only_gives_back_what_it_has() {
+        let pool = NetBufPool::empty();
+        let (ours, lent) = (pool.tx_alloc().unwrap(), pool.tx_alloc().unwrap());
+        pool.tx_lend(lent);
+        for buffer in [ours, lent, lent, TX_POOL_SIZE as u16, u16::MAX] {
+            pool.tx_return(buffer);
+        }
+        assert_eq!((pool.tx_alloc(), pool.tx_alloc()), (Some(lent), Some(lent + 1)));
+        pool.tx_free(ours);
+        assert_eq!(pool.tx_alloc(), Some(ours));
     }
 }

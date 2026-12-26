@@ -166,13 +166,15 @@ impl<R: Registers> Card<R> {
         self.receive.give(slot, self.slots() - 1, pool.received + slot as u64 * PAGE + pool.offset, BUFFER);
     }
 
-    /// Sends `size` bytes of a buffer. False if the ring is full, or if there is no such buffer or size: the
-    /// buffer stays with the caller.
-    pub fn send(&mut self, buffer: u16, size: u16) -> bool {
-        let Some(pool) = self.pool.filter(|pool| usize::from(buffer) < pool.count) else { return false };
+    /// Sends `size` bytes of a buffer. If it does not start, the buffer stays with the caller.
+    pub fn send(&mut self, buffer: u16, size: u16) -> Sending {
+        let Some(pool) = self.pool.filter(|pool| usize::from(buffer) < pool.count) else { return Sending::Refused };
+        if !(SMALLEST..=LARGEST - CHECKSUM).contains(&usize::from(size)) {
+            return Sending::Refused;
+        }
         let next = (self.given + 1) % MAX_SLOTS;
-        if next == self.finished || !(SMALLEST..=LARGEST - CHECKSUM).contains(&usize::from(size)) {
-            return false;
+        if next == self.finished {
+            return Sending::Full;
         }
         self.sending[self.given] = buffer;
         let address = pool.sent + u64::from(buffer) * PAGE + pool.offset;
@@ -180,7 +182,7 @@ impl<R: Registers> Card<R> {
         self.given = next;
         const NORMAL_PRIORITY: u8 = 1 << 6;
         self.registers.write8(self.chip.send_now, NORMAL_PRIORITY);
-        true
+        Sending::Started
     }
 
     /// The next buffer that the card has finished to send.
@@ -193,6 +195,16 @@ impl<R: Registers> Card<R> {
         self.finished = (self.finished + 1) % MAX_SLOTS;
         Some(buffer)
     }
+}
+
+/// What becomes of a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sending {
+    Started,
+    /// The ring has no place left: later.
+    Full,
+    /// There is no such buffer, or no such size.
+    Refused,
 }
 
 /// Received, sent, errors, no buffer left, and a change of the link.

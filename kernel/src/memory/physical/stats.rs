@@ -9,14 +9,14 @@
 //
 // LAYER 0  no external dependencies.
 
-use crate::memory::physical::BUDDY;
+use crate::memory::physical::{frame::pool, BUDDY};
 
 pub use crate::memory::core::PAGE_SIZE;
 
 /// Returns the number of free physical pages.
 #[inline]
 pub fn free_pages() -> usize {
-    BUDDY.total_free_frames()
+    BUDDY.total_free_frames() + pool::count()
 }
 
 /// Returns the total number of physical pages managed by the kernel.

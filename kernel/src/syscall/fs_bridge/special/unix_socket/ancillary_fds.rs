@@ -9,8 +9,7 @@ use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{copy_to_user, read_user_typed, write_user_typed};
 
 use super::state::{
-    append_socket_payload_locked, is_socket_peer_closed_locked, parse_socket_peer_bytes,
-    read_socket_payload_locked,
+    append_socket_payload_locked, is_socket_peer_closed_locked,
 };
 
 /// S3 strict inflight ancillary FD quotas (anti-DoS / anti-FD-exhaustion).
@@ -334,7 +333,7 @@ pub fn fs_unix_sendmsg(
                 return Ok(written);
             }
             Err(FsBridgeError::WouldBlock) if !nonblock => {
-                if let Err(err) = wait_for_io_event(gen, None, 1_000_000_000) {
+                if let Err(err) = wait_for_io_event_of(entry.blob_id, gen) {
                     rollback_staged_ancillary(&staged_fds);
                     return Err(err);
                 }
@@ -396,7 +395,7 @@ pub fn fs_unix_recvmsg(
     loop {
         let gen = io_wait_gen();
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
-        let data = read_socket_payload_locked(entry.blob_id, total_cap, false)?;
+        let data = byte_queue::read_to_vec(&entry.blob_id, total_cap, false)?;
         let matching: Vec<(u32, u32)> = {
             let q = SOCKET_ANCILLARY_FDS.lock();
             q.iter()
@@ -417,7 +416,7 @@ pub fn fs_unix_recvmsg(
             if nonblock {
                 return Err(FsBridgeError::WouldBlock);
             }
-            let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+            let _ = wait_for_io_event_of(entry.blob_id, gen)?;
             continue;
         }
 
@@ -552,14 +551,11 @@ pub fn fs_unix_recvmsg(
             ));
         }
 
-        let peer = snapshot_blob(&entry.blob_id)
-            .ok()
-            .and_then(|d| parse_socket_peer_bytes(&d).ok())
-            .unwrap_or(BlobId([0u8; 32]));
+        let peer = byte_queue::peer(&entry.blob_id).unwrap_or(BlobId([0u8; 32]));
 
         if consume {
             if copied != 0 {
-                let _ = read_socket_payload_locked(entry.blob_id, copied, true)?;
+                byte_queue::read(&entry.blob_id, copied, true, |_, _| Ok(()))?;
             }
             if delivered_fd_count > 0 {
                 let mut to_close = Vec::new();

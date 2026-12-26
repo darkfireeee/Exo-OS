@@ -21,6 +21,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::preempt::{IrqGuard, MAX_CPUS};
+use crate::scheduler::policies::cfs::CFS_WAKEUP_PREEMPT_NS;
 use super::task::{CpuId, SchedPolicy, TaskState, ThreadControlBlock};
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
@@ -229,6 +230,9 @@ struct CfsRunQueue {
     weight_sum: u64,
     /// Current minimum vruntime (CFS base value).
     min_vruntime: AtomicU64,
+    /// Of those that have woken since the last choice, the one that has had the least. It may have left the queue
+    /// since: to be looked for there before anything else.
+    woken: Option<NonNull<ThreadControlBlock>>,
 }
 
 impl CfsRunQueue {
@@ -237,6 +241,7 @@ impl CfsRunQueue {
             tasks: Vec::with_capacity(capacity),
             weight_sum: 0,
             min_vruntime: AtomicU64::new(0),
+            woken: None,
         }
     }
 
@@ -250,12 +255,7 @@ impl CfsRunQueue {
         // SAFETY: tcb is a valid NonNull — same invariant as enqueue().
         let tcb_ref = unsafe { tcb.as_ref() };
         let weight = tcb_ref.priority.cfs_weight();
-        let slice_ns = self.timeslice_ns(weight);
-        crate::scheduler::policies::cfs::normalize_vruntime_on_enqueue(
-            tcb_ref,
-            self.min_vruntime.load(Ordering::Relaxed),
-            slice_ns,
-        );
+        crate::scheduler::policies::cfs::normalize_vruntime_on_enqueue(tcb_ref, self.min_vruntime.load(Ordering::Relaxed));
         let vr = tcb_ref.vruntime.load(Ordering::Acquire);
 
         let pos = self.tasks.partition_point(|task| {
@@ -267,22 +267,24 @@ impl CfsRunQueue {
         true
     }
 
-    /// Dequeues thread with smallest vruntime (head of sorted array).
+    /// Dequeues the thread that has had the least, or one that has just woken if it is close to it.
     fn dequeue_min(&mut self) -> Option<NonNull<ThreadControlBlock>> {
-        if self.tasks.is_empty() {
-            return None;
-        }
-        let tcb = self.tasks.remove(0);
+        // SAFETY: a queued thread is alive.
+        let time_of = |task: &NonNull<ThreadControlBlock>| unsafe { task.as_ref() }.vruntime.load(Ordering::Relaxed);
+        let clock = time_of(self.tasks.first()?);
+        let woken = self.woken.take().and_then(|woken| self.tasks.iter().position(|&task| task == woken));
+        let at = woken.filter(|&at| time_of(&self.tasks[at]) <= clock.saturating_add(CFS_WAKEUP_PREEMPT_NS)).unwrap_or(0);
+        let tcb = self.tasks.remove(at);
 
         // SAFETY: tcb is a valid NonNull — same invariant as enqueue().
         let weight = unsafe { tcb.as_ref() }.priority.cfs_weight() as u64;
         self.weight_sum = self.weight_sum.saturating_sub(weight);
+        // SAFETY: as above.
         unsafe { tcb.as_ref() }.clear_queued();
 
-        // It has run the least of all: the clock of this processor is its own. Also when nobody else
+        // The clock of this processor is that of the thread that has run the least. Also when nobody else
         // waits, otherwise the next one to come would have hours to catch up.
-        // SAFETY: same invariant as enqueue().
-        self.min_vruntime.fetch_max(unsafe { tcb.as_ref() }.vruntime.load(Ordering::Relaxed), Ordering::Release);
+        self.min_vruntime.fetch_max(clock, Ordering::Release);
 
         Some(tcb)
     }
@@ -293,6 +295,7 @@ impl CfsRunQueue {
             return false;
         };
         self.tasks.remove(i);
+        self.woken = self.woken.filter(|&woken| woken != target);
         // SAFETY: target is a valid NonNull — same invariant as enqueue().
         let weight = unsafe { target.as_ref() }.priority.cfs_weight() as u64;
         self.weight_sum = self.weight_sum.saturating_sub(weight);
@@ -406,22 +409,6 @@ impl PerCpuRunQueue {
         self.update_load_avg(prev.saturating_sub(1) as u64);
     }
 
-    /// Drains pending cross-CPU migrations targeting this CPU into its local run queue.
-    ///
-    /// # Safety
-    /// Caller holds this CPU's run queue lock.
-    pub unsafe fn drain_migrations(&mut self) {
-        while let Some(tcb) = crate::scheduler::smp::migration::pop_pending_migration(self.cpu) {
-            if !self.enqueue(tcb) {
-                let state = tcb.as_ref().state();
-                debug_assert!(
-                    state != TaskState::Runnable,
-                    "drain_migrations: failed to enqueue runnable migrated TCB"
-                );
-            }
-        }
-    }
-
     /// Registers this CPU's idle thread (called once at boot).
     pub fn set_idle_thread(&mut self, idle: NonNull<ThreadControlBlock>) {
         // SAFETY: idle is valid, run queue owns it.
@@ -454,6 +441,21 @@ impl PerCpuRunQueue {
         // SAFETY: a queued thread is alive.
         let first = self.cfs.tasks.first().map_or(u64::MAX, |first| unsafe { first.as_ref() }.vruntime.load(Ordering::Relaxed));
         self.cfs.min_vruntime.fetch_max(running.vruntime.load(Ordering::Relaxed).min(first), Ordering::Release);
+    }
+
+    /// For a thread that has slept. It runs next if it is not more than [`CFS_WAKEUP_PREEMPT_NS`] ahead of the others:
+    /// somebody has just answered it, or asks it something. Otherwise a few microseconds would send it behind a
+    /// program that never stops. If several wake at once, the one that has had the least comes first.
+    pub fn enqueue_woken(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
+        let is_queued = self.enqueue(tcb);
+        // SAFETY: tcb is a valid NonNull, preemption disabled (invariant).
+        if is_queued && matches!(unsafe { tcb.as_ref() }.policy, SchedPolicy::Normal | SchedPolicy::Batch) {
+            // SAFETY: a queued thread is alive, and the former one is looked for first.
+            let time_of = |task: NonNull<ThreadControlBlock>| unsafe { task.as_ref() }.vruntime.load(Ordering::Relaxed);
+            let former = self.cfs.woken.filter(|woken| self.cfs.tasks.contains(woken));
+            self.cfs.woken = Some(former.filter(|&former| time_of(former) <= time_of(tcb)).unwrap_or(tcb));
+        }
+        is_queued
     }
 
     pub fn enqueue(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
@@ -611,6 +613,11 @@ impl PerCpuRunQueue {
         self.clock_task_ns = self.clock_task_ns.wrapping_add(delta_ns);
     }
 
+    /// The time that its threads have had: a new one starts from there.
+    pub fn clock(&self) -> u64 {
+        self.cfs.min_vruntime.load(Ordering::Acquire)
+    }
+
     /// Returns number of active threads (RT + CFS) as `usize`.
     #[inline(always)]
     pub fn nr_running_usize(&self) -> usize {
@@ -638,27 +645,15 @@ impl PerCpuRunQueue {
         self.cfs.tasks.get(1).copied()
     }
 
-    /// Dequeues a CFS thread migratable to CPU `dst_cpu`.
-    /// Searches from the end (highest vruntime = lowest priority = best candidate to migrate).
-    /// NEVER moves RT threads.
-    pub fn cfs_dequeue_for_migration(
-        &mut self,
-        dst_cpu: CpuId,
-    ) -> Option<NonNull<ThreadControlBlock>> {
-        // Search from the end of CFS array (descending order of vruntime),
-        // skipping `self.current` so a switching thread is never pulled mid-switch.
-        let idx = self.cfs.tasks.iter().rposition(|&task| {
+    /// Takes out a program that waits here and may run on `cpu`: the one that would have waited the longest.
+    pub fn take_for(&mut self, cpu: CpuId) -> Option<NonNull<ThreadControlBlock>> {
+        let tcb = self.cfs.tasks.iter().rev().copied().find(|&task| {
             // SAFETY: a queued thread is alive.
-            self.current != Some(task) && unsafe { task.as_ref() }.allowed_on(dst_cpu)
+            let thread = unsafe { task.as_ref() };
+            // One that runs here may be in the queue for an instant, as it wakes.
+            self.current != Some(task) && !thread.is_kthread() && thread.allowed_on(cpu)
         })?;
-        let tcb = self.cfs.tasks.remove(idx);
-        // SAFETY: as above.
-        let task = unsafe { tcb.as_ref() };
-        let weight = u64::from(task.priority.cfs_weight());
-        self.cfs.weight_sum = self.cfs.weight_sum.saturating_sub(weight);
-        task.clear_queued();
-        self.dec_nr_running();
-        Some(tcb)
+        self.remove(tcb).then_some(tcb)
     }
 
     /// Returns highest ready RT priority (O(1) via bitmap).
@@ -776,52 +771,6 @@ impl Drop for RunQueueGuard {
     fn drop(&mut self) {
         release_rq_spinlock(self.cpu_idx);
     }
-}
-
-/// Pairwise RAII lock guard acquiring `min(a, b)` then `max(a, b)` (RULE LB-01).
-pub struct TwoRunQueuesGuard {
-    first_idx: usize,
-    second_idx: usize,
-    _irq: IrqGuard,
-}
-
-impl Drop for TwoRunQueuesGuard {
-    fn drop(&mut self) {
-        release_rq_spinlock(self.second_idx);
-        release_rq_spinlock(self.first_idx);
-    }
-}
-
-/// Executes with two run queues locked in strict increasing CPU order (`RULE LB-01`).
-///
-/// # Safety
-/// Both CPUs must be initialized and no run queue lock may already be held on this CPU.
-pub unsafe fn with_two_run_queues<R>(
-    a: CpuId,
-    b: CpuId,
-    f: impl FnOnce(&mut PerCpuRunQueue, &mut PerCpuRunQueue) -> R,
-) -> Option<R> {
-    if a == b {
-        return None;
-    }
-    let a_idx = validate_cpu_rq(a);
-    let b_idx = validate_cpu_rq(b);
-    let (first_idx, second_idx) = if a_idx < b_idx {
-        (a_idx, b_idx)
-    } else {
-        (b_idx, a_idx)
-    };
-    let irq = IrqGuard::new();
-    acquire_rq_spinlock(first_idx);
-    acquire_rq_spinlock(second_idx);
-    let _guard = TwoRunQueuesGuard {
-        first_idx,
-        second_idx,
-        _irq: irq,
-    };
-    let ptr_a = PER_CPU_RQ[a_idx].as_mut_ptr();
-    let ptr_b = PER_CPU_RQ[b_idx].as_mut_ptr();
-    Some(f(&mut *ptr_a, &mut *ptr_b))
 }
 
 /// Acquires the IRQ-safe per-CPU spinlock and returns an exclusive guard for `cpu`'s run queue.
@@ -943,5 +892,90 @@ mod tests {
         let last = thread_that_has_run(0);
         assert!(queue.enqueue(last.into()));
         assert!(time_of(last).abs_diff(time_of(old)) <= CFS_TARGET_LATENCY_MS * MS);
+    }
+
+    #[test]
+    fn one_that_wakes_runs_next_unless_it_has_had_more() {
+        let mut queue = PerCpuRunQueue::new(CpuId(1));
+        let endless = [thread_that_has_run(10 * MS), thread_that_has_run(11 * MS)];
+        assert!(endless.iter().all(|&thread| queue.enqueue(thread.into())));
+        // It has just been answered, and has had a little more than the others.
+        let answered = thread_that_has_run(10 * MS + CFS_WAKEUP_PREEMPT_NS);
+        assert!(queue.enqueue_woken(answered.into()));
+        assert_eq!(queue.cfs.dequeue_min(), Some(answered.into()));
+        // The clock is still that of those who wait.
+        assert_eq!(queue.cfs.min_vruntime.load(Ordering::Relaxed), 10 * MS);
+        // It does this again and again: no more than a millisecond ahead.
+        answered.advance_vruntime(1, answered.priority.cfs_weight());
+        assert!(queue.enqueue_woken(answered.into()));
+        for next in [endless[0], endless[1], answered] {
+            assert_eq!(queue.cfs.dequeue_min(), Some(next.into()));
+        }
+        // Two of them at once: the one that does little is not kept behind the one that never stops.
+        let (greedy, quiet) = (thread_that_has_run(11 * MS), thread_that_has_run(10 * MS + 5));
+        for order in [[quiet, greedy], [greedy, quiet]] {
+            assert!(queue.enqueue(endless[0].into()) && order.iter().all(|&thread| queue.enqueue_woken(thread.into())));
+            assert_eq!(queue.cfs.dequeue_min(), Some(quiet.into()));
+            for next in [endless[0], greedy] {
+                assert_eq!(queue.cfs.dequeue_min(), Some(next.into()));
+            }
+        }
+        // One that leaves the queue is not looked for any more.
+        let gone = thread_that_has_run(0);
+        assert!(queue.enqueue(endless[0].into()) && queue.enqueue_woken(gone.into()) && queue.remove(gone.into()));
+        assert_eq!((queue.cfs.woken, queue.cfs.dequeue_min()), (None, Some(endless[0].into())));
+        assert_eq!((queue.cfs.weight_sum, queue.cfs.dequeue_min()), (0, None));
+    }
+
+    /// Whoever wakes first must not get more than the others: they would wait behind it for nothing.
+    #[test]
+    fn those_that_have_slept_all_get_the_same_advance() {
+        let mut queue = PerCpuRunQueue::new(CpuId(1));
+        let running = thread_that_has_run(3_600_000 * MS);
+        queue.follow_running(running);
+        let sleepers = [0; 5].map(thread_that_has_run);
+        for sleeper in sleepers {
+            assert!(queue.enqueue_woken(sleeper.into()));
+        }
+        assert!(sleepers.iter().all(|sleeper| time_of(sleeper) == time_of(sleepers[0])));
+        assert_eq!(time_of(running) - time_of(sleepers[0]), CFS_TARGET_LATENCY_MS * MS / 2);
+    }
+
+    /// A program asks and is answered without end, another one only computes: both have the same time.
+    #[test]
+    fn waking_all_the_time_gives_no_more_time() {
+        const QUESTION: u64 = 10_000;
+        let mut queue = PerCpuRunQueue::new(CpuId(1));
+        let (asks, computes) = (thread_that_has_run(0), thread_that_has_run(0));
+        assert!(queue.enqueue(asks.into()) && queue.enqueue(computes.into()));
+        let (mut asked, mut computed) = (0, 0);
+        while asked + computed < 1000 * MS {
+            if queue.cfs.dequeue_min() == Some(computes.into()) {
+                computes.advance_vruntime(MS, computes.priority.cfs_weight());
+                computed += MS;
+                assert!(queue.enqueue(computes.into()));
+            } else {
+                asks.advance_vruntime(QUESTION, asks.priority.cfs_weight());
+                asked += QUESTION;
+                assert!(queue.enqueue_woken(asks.into()));
+            }
+        }
+        assert!(computed.abs_diff(asked) < 10 * MS, "{computed} ns against {asked}");
+    }
+
+    #[test]
+    fn only_a_program_that_waits_and_may_move_is_taken() {
+        let mut queue = PerCpuRunQueue::new(CpuId(1));
+        let programs = [1, 2, 3, 4].map(|ms| thread_that_has_run(ms * MS));
+        for (thread, cpus) in programs.iter().zip([0b1111, 0b1111, 0b0010, 0b1111u64]) {
+            thread.cpu_affinity.store(cpus, Ordering::Relaxed);
+            assert!(queue.enqueue((*thread).into()));
+        }
+        // As it falls asleep, and is woken before it has left.
+        queue.current = Some(programs[3].into());
+        assert_eq!(queue.take_for(CpuId(2)), Some(programs[1].into()));
+        assert_eq!(queue.take_for(CpuId(2)), Some(programs[0].into()));
+        assert_eq!((queue.take_for(CpuId(2)), queue.nr_running_usize()), (None, 2));
+        assert!(!programs[1].is_queued() && programs[2].is_queued());
     }
 }

@@ -77,11 +77,31 @@ impl fmt::Display for ObjectId {
 ///
 /// RULE HASH-01: BlobId = Blake3(data BEFORE compression and BEFORE
 /// encryption). Never computed over compressed data.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, Eq, PartialOrd, Ord)]
 #[repr(C)]
 pub struct BlobId(pub [u8; 32]);
 
+/// By words, without a call: tables of open files and sockets are searched for each read and write. The first word is
+/// nearly always enough to tell two of them apart.
+impl PartialEq for BlobId {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.words().zip(other.words()).all(|(mine, its)| mine == its)
+    }
+}
+
+impl core::hash::Hash for BlobId {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
 impl BlobId {
+    #[inline(always)]
+    fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.as_chunks::<8>().0.iter().map(|word| u64::from_ne_bytes(*word))
+    }
+
     pub const ZERO: Self = Self([0u8; 32]);
 
     #[inline]

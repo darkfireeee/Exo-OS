@@ -222,6 +222,7 @@ fn debug_e9_usize(mut n: usize) {
 /// Lets the other processors run programs. The caller goes idle next.
 pub fn start_other_cpus() {
     use crate::arch::x86_64::{apic::ipi, disable_interrupts, smp};
+    crate::memory::physical::frame::pool::start();
     let count = crate::scheduler::smp::nr_cpus();
     if count <= 1 {
         return;

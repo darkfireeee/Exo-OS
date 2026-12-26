@@ -224,6 +224,7 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
         };
         thread.sched_tcb.fs_base = params.tls_base;
         thread.sched_tcb.user_gs_base = params.parent.sched_tcb.user_gs_base;
+        thread.sched_tcb.set_cpu_affinity_mask(params.parent.sched_tcb.cpu_affinity_mask());
         thread.tls_gs_base.store(params.tls_base, Ordering::Release);
         if params.detached {
             thread.detached.store(true, Ordering::Relaxed);

@@ -204,9 +204,10 @@ pub fn sys_exofs_snapshot_create(
     _a5: u64,
     cap_rights: u64,
 ) -> i64 {
-    let blob_id = match OBJECT_TABLE.blob_id_of(fd as u32) {
-        Ok(id) => id,
-        Err(e) => return exofs_err_to_errno(e),
+    let blob_id = match super::validation::own_handle(fd).map(|fd| OBJECT_TABLE.blob_id_of(fd)) {
+        Ok(Ok(id)) => id,
+        Ok(Err(e)) => return exofs_err_to_errno(e),
+        Err(e) => return e,
     };
 
     let args = if args_ptr != 0 {

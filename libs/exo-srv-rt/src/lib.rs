@@ -168,16 +168,47 @@ pub fn peer_restrictions(pid: u32) -> u32 {
     {
         // SAFETY: `SYS_EXO_PLEDGE(0, 3, pid)` is a read-only kernel query with scalar arguments.
         let rc = unsafe { syscall3(SYS_EXO_PLEDGE, 0, 3, pid as u64) };
-        if rc >= 0 {
-            rc as u32
-        } else {
-            0
-        }
+        // Without an answer, the worst is assumed.
+        if rc >= 0 { rc as u32 } else { u32::MAX }
     }
     #[cfg(not(any(target_os = "none", target_os = "exo")))]
     {
         0
     }
+}
+
+/// A number that the process `pid` has and that no other one ever gets, unlike `pid`. `None` once it has ended, and for
+/// callers that are not services of the system.
+#[inline]
+pub fn peer_identity(pid: u32) -> Option<u64> {
+    #[cfg(any(target_os = "none", target_os = "exo"))]
+    {
+        // SAFETY: `SYS_EXO_PLEDGE(0, 5, pid)` is a read-only kernel query with scalar arguments.
+        let rc = unsafe { syscall3(SYS_EXO_PLEDGE, 0, 5, pid as u64) };
+        u64::try_from(rc).ok().filter(|&identity| identity != 0)
+    }
+    #[cfg(not(any(target_os = "none", target_os = "exo")))]
+    {
+        Some(pid as u64).filter(|&pid| pid != 0)
+    }
+}
+
+/// Order `4` of `SYS_EXO_SHIELD_DRAIN`: a service tells `exo_shield` about one of its clients.
+const SHIELD_REPORT: u64 = 4;
+/// It has used the key of another client.
+pub const SHIELD_REPORT_KEY_OF_ANOTHER: u32 = 0xC401;
+
+/// Tells `exo_shield` what the client `pid` has tried, through the kernel: it never waits, and the report cannot be
+/// forged by a program. Only the crypto server may.
+#[inline]
+pub fn report_to_shield(pid: u32, what: u32) {
+    #[cfg(any(target_os = "none", target_os = "exo"))]
+    {
+        // SAFETY: scalar arguments. A refusal changes nothing for the caller, that has already said no to its client.
+        let _ = unsafe { syscall3(SYS_EXO_SHIELD_DRAIN, 0, what as u64, SHIELD_REPORT << 32 | pid as u64) };
+    }
+    #[cfg(not(any(target_os = "none", target_os = "exo")))]
+    let _ = (pid, what);
 }
 
 /// Queries the live runtime PID owning registered IPC `endpoint` (system services / PID 1 only).

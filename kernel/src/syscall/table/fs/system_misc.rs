@@ -270,6 +270,10 @@ pub fn sys_mremap(
             let _ = crate::memory::virt::mmap::do_munmap(mapped, new_len);
             return errno;
         }
+        if let Err(err) = crate::memory::virt::mmap::mark_as(old_addr, old_len_aligned.min(new_len_aligned) as usize, mapped) {
+            let _ = crate::memory::virt::mmap::do_munmap(mapped, new_len);
+            return err.to_kernel_errno() as i64;
+        }
     }
     if flags & MREMAP_DONTUNMAP == 0 {
         let _ = crate::memory::virt::mmap::do_munmap(old_addr, old_len);

@@ -465,6 +465,34 @@ pub fn validate_fd(fd: u64) -> Result<u32, i64> {
     Ok(fd as u32)
 }
 
+/// The open object that the number `fd` of the calling program leads to. The numbers of the table of objects mean
+/// nothing to a program: another one may have opened them.
+pub fn own_handle(fd: u64) -> Result<u32, i64> {
+    let pid = crate::syscall::fast_path::syscall_current_pid();
+    if pid == 0 {
+        // The kernel, and the unit tests.
+        return validate_fd(fd);
+    }
+    let fd = u32::try_from(fd).map_err(|_| EBADF)?;
+    crate::syscall::fs_bridge::resolve_fd(pid, fd).map(|found| found.handle).map_err(|_| EBADF)
+}
+
+/// Gives an object that was just opened to the calling program, under a number of its own.
+pub fn give_to_caller(handle: u32, flags: u32) -> Result<u32, i64> {
+    use crate::syscall::fs_bridge::fd::{fd_table_flags, install_process_fd};
+    let pid = crate::syscall::fast_path::syscall_current_pid();
+    if pid == 0 {
+        return Ok(handle);
+    }
+    match install_process_fd(pid, handle.into(), fd_table_flags(flags, flags)) {
+        Some(fd) => Ok(fd as u32),
+        None => {
+            super::object_fd::OBJECT_TABLE.close(handle);
+            Err(crate::syscall::errno::EMFILE)
+        }
+    }
+}
+
 /// Validates a transfer count (1 <= count <= EXOFS_BLOB_MAX).
 #[inline]
 pub fn validate_count(count: u64) -> Result<usize, i64> {

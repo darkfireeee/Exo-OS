@@ -834,10 +834,15 @@ pub fn tls_close(session_handle: u32, caller_principal: u64) -> bool {
 
 /// Closes and shreds all active/pending `ExoIPC-KX` sessions during `PHOENIX_WAKE_ENTROPY`.
 pub fn close_all_pre_phoenix() -> u32 {
+    close_owners(&|_| true)
+}
+
+/// Closes and shreds the sessions of these owners.
+pub fn close_owners(is_theirs: &dyn Fn(u64) -> bool) -> u32 {
     let mut closed = 0u32;
     let mut pool = SESSION_POOL.lock();
     for session in pool.iter_mut() {
-        if session.state != TlsState::Closed as u8 {
+        if session.state != TlsState::Closed as u8 && is_theirs(session.owner_principal) {
             session.close_and_reset();
             closed += 1;
         }

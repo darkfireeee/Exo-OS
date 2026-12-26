@@ -120,6 +120,8 @@ pub fn can_kill_current() -> Result<(), HaltReason> {
 
 fn try_kill(cause: &str, rip: u64) -> Result<(), HaltReason> {
     can_kill_current()?;
+    // It holds no lock that the others that share the kernel could wait for.
+    crate::arch::x86_64::smp::kernel_lock::be_alone();
     let tcb = current_tcb().ok_or(HaltReason::NoUserTask)?;
     let pcb = PROCESS_REGISTRY.find_by_pid(Pid(tcb.pid.0)).ok_or(HaltReason::NoUserTask)?;
     let thread_ptr = pcb.find_thread_by_tid(Tid(tcb.tid as u32));

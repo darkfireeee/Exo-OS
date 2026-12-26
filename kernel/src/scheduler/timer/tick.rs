@@ -56,6 +56,7 @@ pub static TICK_PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 /// The `current` pointer must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControlBlock) {
+    crate::arch::x86_64::smp::kernel_lock::must_be_alone();
     // Each processor ticks, and only the first one counts.
     let tick = if cpu_id == 0 { TICK_COUNT.fetch_add(1, Ordering::Relaxed) } else { 0 };
 
@@ -69,8 +70,7 @@ pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControl
 
     // ── 2. Snapshot runqueue state & drain incoming migrations ───────────────
     let (ready_nr, tw, highest_rt_prio, has_dl_runnable) = {
-        let mut rq = runqueue::run_queue(CpuId(cpu_id));
-        rq.drain_migrations();
+        let rq = runqueue::run_queue(CpuId(cpu_id));
         (
             rq.nr_running_usize(),
             rq.total_cfs_weight(),
@@ -125,6 +125,14 @@ pub unsafe extern "C" fn scheduler_tick(cpu_id: u32, current: *mut ThreadControl
         TICK_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
     }
 
+    // Now and then, at different times: nobody is moved twice in a row.
+    const BALANCE_TICKS: u64 = 64;
+    let own_ticks = crate::scheduler::stats::per_cpu::ticks(cpu_id as usize);
+    if (own_ticks + 7 * u64::from(cpu_id)) % BALANCE_TICKS == 0 {
+        // SAFETY: an interrupt of the clock has the lock of the kernel, and no queue is locked here.
+        unsafe { crate::scheduler::smp::placement::take_from_the_busiest(2) };
+    }
+
     // ── 5. Hrtimers ───────────────────────────────────────────────────────
     hrtimer::fire_expired(cpu_id as usize);
 
@@ -160,38 +168,4 @@ pub fn reset_tick_counters(cpu_id: usize) {
     let idx = cpu_id.min(MAX_CPUS - 1);
     ELAPSED_NS[idx].store(0, Ordering::Relaxed);
     LAST_TCB_PTR[idx].store(0, Ordering::Relaxed);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// C ABI EXPORT — bridge for arch/x86_64/exceptions.rs (reschedule IPI handler)
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// Response to IPI 0xF1 (reschedule_ipi) sent by another CPU via
-// `arch_send_reschedule_ipi()` in arch/x86_64/sched_iface.rs.
-//
-// Action: set NEED_RESCHED on current TCB + EOI is handled by arch.
-// Effective reschedule will take place upon return from interrupt handler,
-// during NEED_RESCHED flags check in kernel mode (or IRET to
-// user space if kernel preemption is supported).
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// C ABI bridge for `do_ipi_reschedule` (arch/x86_64/exceptions.rs).
-///
-/// `tcb_ptr`: pointer to current `ThreadControlBlock` (read from GS:[0x20]).
-///   - If null: IPI received before scheduler init — silently ignored.
-///   - Else: sets `NEED_RESCHED` flag on this thread to
-///     trigger a reschedule upon return from interrupt.
-///
-/// # Safety
-/// Called from interrupt handler, preemption implicitly disabled.
-/// `tcb_ptr`, if non-null, MUST point to a valid TCB.
-#[no_mangle]
-pub unsafe extern "C" fn sched_ipi_reschedule(tcb_ptr: *mut u8) {
-    let tcb = match NonNull::new(tcb_ptr as *mut ThreadControlBlock) {
-        Some(p) => &mut *p.as_ptr(),
-        None => return, // boot or idle without TCB — ignore
-    };
-    tcb.sched_state
-        .fetch_or(SCHED_NEED_RESCHED_BIT, Ordering::Release);
-    TICK_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
 }

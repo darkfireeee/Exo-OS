@@ -15,7 +15,7 @@ CONSTANTS
     RING_SIZE,    \* Capacité max de chaque SpscRing IPC
     MAX_SOCKETS,  \* Nombre max de sockets TCP (MAX_SOCKETS << POOL_SIZE)
     MAX_BURST,    \* Paquets max drainés par handle_rx_irq() en un tick
-    BATCH_SIZE    \* pool_idx max par RxReleaseMsg (≤ 20 dans le code)
+    BATCH_SIZE    \* pool_idx max par PacketsMsg (≤ 28 dans le code)
 
 ASSUME POOL_SIZE > 0
 ASSUME RING_SIZE > 0
@@ -30,7 +30,7 @@ VARIABLES
 
     \* ── IPC RINGS ───────────────────────────────────────────────────────────
     ipc_rx_ring,      \* virtio_net → network_server : Sequence de pool_idx RX
-    ipc_tx_ring,      \* network_server → virtio_net : Sequence de RxReleaseMsg
+    ipc_tx_ring,      \* network_server → virtio_net : Sequence de PacketsMsg
                       \* (chaque msg = sous-ensemble de pool_idx)
     ipc_pkt_ring,     \* network_server → virtio_net : Sequence de paquets TX
                       \* (chaque msg = {pool_idx, len} abstrait comme pool_idx seul)
@@ -173,7 +173,7 @@ NS_PollOne ==
                     tx_pool_free, socket_slots,
                     phoenix_phase, boot_phase, dropped_rx, dropped_tx >>
 
-\* network_server flush_released : envoie RxReleaseMsg batchés à virtio_net
+\* network_server flush_released : envoie PacketsMsg batchés à virtio_net
 \* Modélise le découpage en messages de BATCH_SIZE pool_idx max
 NS_FlushReleased ==
     /\ boot_phase = "ready"
@@ -187,7 +187,7 @@ NS_FlushReleased ==
                     tx_pool_free, socket_slots,
                     phoenix_phase, boot_phase, dropped_rx, dropped_tx >>
 
-\* virtio_net process_rx_releases : reçoit RxReleaseMsg et refill vring
+\* virtio_net process_rx_releases : reçoit PacketsMsg et refill vring
 VN_ProcessReleases ==
     /\ boot_phase = "ready"
     /\ Len(ipc_tx_ring) > 0

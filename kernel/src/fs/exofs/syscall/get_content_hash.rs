@@ -153,16 +153,23 @@ pub fn sys_exofs_get_content_hash(
         return EINVAL;
     }
 
-    // FIX-SEC-T0.4: fake verify_cap removed; query by path, gated in TIER 1.
     let _ = cap_rights;
+    let fd = match super::validation::own_handle(fd) {
+        Ok(fd) => fd,
+        Err(e) => return e,
+    };
+    // The hash says whether a file holds what one thinks.
+    if let Err(e) = OBJECT_TABLE.check_readable(fd) {
+        return exofs_err_to_errno(e);
+    }
 
     let result = if f & hash_flags::VERIFY != 0 && expected_ptr != 0 {
-        match verify_fd_hash(fd as u32, expected_ptr) {
+        match verify_fd_hash(fd, expected_ptr) {
             Ok(r) => r,
             Err(e) => return exofs_err_to_errno(e),
         }
     } else {
-        match hash_by_fd(fd as u32, f) {
+        match hash_by_fd(fd, f) {
             Ok(r) => r,
             Err(e) => return exofs_err_to_errno(e),
         }

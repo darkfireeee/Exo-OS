@@ -296,7 +296,6 @@ pub const PSEUDO_MEMFD_TAG: u8 = 0xFD;
 /// File of a USB stick: see `removable`.
 pub const PSEUDO_REMOVABLE_TAG: u8 = 0xB5;
 
-pub const SOCKET_HEADER_LEN: usize = 32;
 
 pub const S_IFMT: u32 = 0o170000;
 
@@ -838,6 +837,18 @@ pub fn linux_stat_for_blob_meta(
     }
 }
 
+/// What `fstat` says of a pipe, a socket or an `eventfd`. `None` for a file.
+pub fn stream_stat(blob_id: BlobId) -> Option<LinuxStat> {
+    const S_IFSOCK: u32 = 0o140_000;
+    let mode = match KernelFdKind::classify(blob_id) {
+        KernelFdKind::Pipe(_) => S_IFIFO | 0o600,
+        KernelFdKind::UnixSocket(_) | KernelFdKind::NetSocket(_) => S_IFSOCK | 0o777,
+        kind if kind.is_stream() => 0o600,
+        _ => return None,
+    };
+    Some(LinuxStat { st_mode: mode, ..linux_stat_for_blob_meta(blob_id, 0, PATH_INDEX_KIND_FILE, false) })
+}
+
 #[inline]
 pub fn linux_statx_for_blob_meta(
     blob_id: BlobId,
@@ -970,7 +981,6 @@ pub fn fs_link_with_follow(
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
-    let _ = pid;
     // From here to the end, no other program changes a name.
     let _names = crate::fs::exofs::syscall::blob_names::lock_names();
     if removable::find(old_path, follow_last).or_else(|| removable::find(new_path, false)).is_some() {
@@ -992,6 +1002,11 @@ pub fn fs_link_with_follow(
 
     let (new_parent, new_leaf) = split_parent_and_leaf(&new_normalized)?;
     ensure_directory_exists(&new_parent)?;
+    check_name_change(&new_normalized, None, pid)?;
+    // A name keeps the file for ever, even once its owner has removed it.
+    if !may_change_rights(&src_blob_id, pid) {
+        check_open(&src_blob_id, true, true, pid)?;
+    }
     // Recorded first: from now on, removing one name must look for the other.
     note_hard_link(src_blob_id);
     upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;

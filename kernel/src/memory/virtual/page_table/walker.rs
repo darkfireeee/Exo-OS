@@ -108,6 +108,26 @@ impl PageTableWalker {
         }
     }
 
+    /// The first address from `virt` on that has a table of pages: nothing is mapped before it. To be asked again
+    /// every 2 MiB, by those who go through more than they know to be used.
+    pub fn next_table(&self, virt: VirtAddr) -> u64 {
+        let after = |shift: u32| (virt.as_u64() >> shift).wrapping_add(1) << shift;
+        // SAFETY: `pml4_phys` is a valid table, and so is what a present entry gives.
+        let level = |table: PhysAddr, index: usize| unsafe { phys_to_table_ref(table) }[index];
+        let entry = level(self.pml4_phys, virt.p4_index());
+        if !entry.is_present() {
+            return after(39);
+        }
+        let entry = level(entry.phys_addr(), virt.p3_index());
+        if !entry.is_present() {
+            return after(30);
+        }
+        if !entry.is_huge() && !level(entry.phys_addr(), virt.p2_index()).is_present() {
+            return after(21);
+        }
+        virt.as_u64()
+    }
+
     /// Maps `virt` → `frame` with the given flags.
     ///
     /// Creates missing intermediate levels using `alloc`.

@@ -72,6 +72,11 @@ impl KernelFdKind {
         Self::ExoFsObject(blob_id)
     }
 
+    /// True for what has no place to read or write at: its content is not that of a file.
+    pub const fn is_stream(self) -> bool {
+        !matches!(self, Self::ExoFsObject(_) | Self::MemFd(_) | Self::Device(_) | Self::Removable(_))
+    }
+
     /// Returns `true` when this descriptor refers to a genuine ExoFS storage object.
     #[inline]
     pub const fn is_exofs_storage(self) -> bool {
@@ -125,7 +130,8 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
             remove_memfd_seals(&blob_id);
             BLOB_CACHE.invalidate(&blob_id);
         }
-        KernelFdKind::Pipe(_) | KernelFdKind::EventFd(_) | KernelFdKind::Inotify(_) | KernelFdKind::Event(_) => {
+        KernelFdKind::Pipe(_) => super::byte_queue::remove(&blob_id),
+        KernelFdKind::EventFd(_) | KernelFdKind::Inotify(_) | KernelFdKind::Event(_) => {
             BLOB_CACHE.invalidate(&blob_id);
         }
         KernelFdKind::ExoFsObject(_) => {

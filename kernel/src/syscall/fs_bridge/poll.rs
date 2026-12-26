@@ -27,7 +27,8 @@ use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, 
 // ─────────────────────────────────────────────────────────────────────────────
 
 static IO_WAIT_GEN: AtomicU64 = AtomicU64::new(0);
-static IO_WAITERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Threads that wait, and what each one waits for. `None`: anything.
+static IO_WAITERS: Mutex<Vec<(u64, Option<BlobId>)>> = Mutex::new(Vec::new());
 static BLOB_EDGE_SEQ: Mutex<Vec<(BlobId, u64)>> = Mutex::new(Vec::new());
 
 /// Monotonic generation counter incremented on every kernel I/O readiness transition.
@@ -54,7 +55,7 @@ pub fn remove_blob_edge(blob_id: &BlobId) {
     }
 }
 
-/// Notifies all threads sleeping on `epoll_wait`, `poll`, `select`, pipes, or sockets.
+/// Wakes the threads that wait for `blob_id`, or for anything (`epoll_wait`, `poll`, `select`). `None` wakes all.
 /// If `blob_id` is provided, also advances its per-blob edge sequence for `EPOLLET`.
 pub fn notify_io_event(blob_id: Option<BlobId>) {
     if let Some(b) = blob_id {
@@ -66,15 +67,37 @@ pub fn notify_io_event(blob_id: Option<BlobId>) {
         }
     }
     IO_WAIT_GEN.fetch_add(1, Ordering::AcqRel);
-    let to_wake: Vec<u64> = {
-        let mut waiters = IO_WAITERS.lock();
-        let mut out = Vec::new();
-        core::mem::swap(&mut out, &mut *waiters);
-        out
-    };
-    for tcb_raw in to_wake {
-        crate::scheduler::timer::sleep::wake_sleeping_tcb(tcb_raw);
+    // A few at a time, to wake them without the lock and without memory.
+    loop {
+        let mut woken = [0u64; 16];
+        let count = take_waiters(&mut IO_WAITERS.lock(), blob_id, &mut woken);
+        woken[..count].iter().for_each(|&tcb| crate::scheduler::timer::sleep::wake_sleeping_tcb(tcb));
+        if count < woken.len() {
+            return;
+        }
     }
+}
+
+/// Moves to `woken` the threads that an event of `blob_id` concerns, and returns how many.
+fn take_waiters(waiters: &mut Vec<(u64, Option<BlobId>)>, blob_id: Option<BlobId>, woken: &mut [u64]) -> usize {
+    let (mut i, mut count) = (0, 0);
+    while i < waiters.len() && count < woken.len() {
+        let (tcb, wanted) = waiters[i];
+        if blob_id.is_none() || wanted.is_none() || wanted == blob_id {
+            waiters.swap_remove(i);
+            woken[count] = tcb;
+            count += 1;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// [`wait_for_io_event`] for a thread that only needs what [`notify_io_event`] says about `blob_id`. Without it, each
+/// byte in a pipe would wake every program that waits for something.
+pub fn wait_for_io_event_of(blob_id: BlobId, observed_gen: u64) -> Result<bool, FsBridgeError> {
+    wait_for_event(Some(blob_id), observed_gen, None, 1_000_000_000)
 }
 
 /// Event-driven wait on `IO_WAIT_HUB` until `IO_WAIT_GEN` changes from `observed_gen`,
@@ -86,6 +109,17 @@ pub fn wait_for_io_event(
     deadline_ns: Option<u64>,
     max_slice_ns: u64,
 ) -> Result<bool, FsBridgeError> {
+    wait_for_event(None, observed_gen, deadline_ns, max_slice_ns)
+}
+
+/// [`wait_for_io_event`], only for what concerns `wanted` if there is one.
+pub fn wait_for_event(
+    wanted: Option<BlobId>,
+    observed_gen: u64,
+    deadline_ns: Option<u64>,
+    max_slice_ns: u64,
+) -> Result<bool, FsBridgeError> {
+    crate::arch::x86_64::smp::kernel_lock::be_alone();
     if let Some(dl) = deadline_ns {
         if crate::scheduler::timer::clock::monotonic_ns() >= dl {
             return Ok(false);
@@ -116,9 +150,9 @@ pub fn wait_for_io_event(
         if IO_WAIT_GEN.load(Ordering::Acquire) != observed_gen {
             return Ok(true);
         }
-        if !waiters.contains(&tcb) {
+        if !waiters.iter().any(|&(waiter, _)| waiter == tcb) {
             if waiters.try_reserve(1).is_ok() {
-                waiters.push(tcb);
+                waiters.push((tcb, wanted));
             }
         }
     }
@@ -128,7 +162,7 @@ pub fn wait_for_io_event(
             let now = crate::scheduler::timer::clock::monotonic_ns();
             if now >= dl {
                 let mut waiters = IO_WAITERS.lock();
-                if let Some(pos) = waiters.iter().position(|&w| w == tcb) {
+                if let Some(pos) = waiters.iter().position(|&(waiter, _)| waiter == tcb) {
                     waiters.swap_remove(pos);
                 }
                 return Ok(false);
@@ -144,7 +178,7 @@ pub fn wait_for_io_event(
 
     {
         let mut waiters = IO_WAITERS.lock();
-        if let Some(pos) = waiters.iter().position(|&w| w == tcb) {
+        if let Some(pos) = waiters.iter().position(|&(waiter, _)| waiter == tcb) {
             waiters.swap_remove(pos);
         }
     }
@@ -180,21 +214,26 @@ pub fn fdset_bit(set: &[u8], fd: usize) -> bool {
     byte < set.len() && (set[byte] & (1u8 << bit)) != 0
 }
 
-fn fd_needs_external_poll_slice(fd: u32, pid: u32) -> bool {
+/// The longest sleep of a program that waits for a network socket. `network_server` says when something comes: this is
+/// for the day when it cannot.
+pub const LONGEST_NET_SLEEP_NS: u64 = 100_000_000;
+
+/// How long a program that waits for `fd` may sleep before it looks again. [`notify_io_event`] wakes it before.
+fn longest_sleep_ns(fd: u32, pid: u32) -> u64 {
+    const NOBODY_TELLS: u64 = 2_000_000;
+    const SOMEBODY_TELLS: u64 = 1_000_000_000;
     let Ok(res) = resolve_fd(pid, fd) else {
-        return false;
+        return SOMEBODY_TELLS;
     };
     if is_tty_handle(res.handle) {
-        return true;
+        return NOBODY_TELLS;
     }
-    OBJECT_TABLE
-        .get(res.handle)
+    match OBJECT_TABLE.get(res.handle) {
+        Ok(entry) if is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG) => LONGEST_NET_SLEEP_NS,
         // Nothing tells when a timer is due, or when a blocked signal or the end of a process comes.
-        .map(|entry| {
-            is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
-                || matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_))
-        })
-        .unwrap_or(false)
+        Ok(entry) if matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_)) => NOBODY_TELLS,
+        _ => SOMEBODY_TELLS,
+    }
 }
 
 fn fd_blob_id(fd: u32, pid: u32) -> Option<BlobId> {
@@ -469,16 +508,14 @@ pub fn fs_epoll_wait_ns(
 
         let mut ready = 0usize;
         let max_out = (maxevents as usize).min(1024);
-        let mut has_external = false;
+        let mut longest = u64::MAX;
         let mut updates: Vec<(u32, bool, u32, u64)> = Vec::new();
 
         for w in snapshot {
             if !w.armed {
                 continue;
             }
-            if fd_needs_external_poll_slice(w.fd, pid) {
-                has_external = true;
-            }
+            longest = longest.min(longest_sleep_ns(w.fd, pid));
             match fd_readiness_mask(w.fd, pid) {
                 Ok(mask) => {
                     let interest =
@@ -558,12 +595,7 @@ pub fn fs_epoll_wait_ns(
             return Ok(ready as i64);
         }
 
-        let max_slice = if has_external {
-            2_000_000 // 2 ms for Ring 1 network_server / TTY descriptors
-        } else {
-            1_000_000_000 // 1 s — purely event-driven wakeup via notify_io_event
-        };
-        if !wait_for_io_event(gen, deadline_ns, max_slice)? {
+        if !wait_for_io_event(gen, deadline_ns, longest.min(1_000_000_000))? {
             return Ok(0);
         }
     }
@@ -648,7 +680,7 @@ pub fn fs_poll_ns(
     loop {
         let gen = io_wait_gen();
         let mut ready = 0i64;
-        let mut has_external = false;
+        let mut longest = u64::MAX;
         let mut i = 0usize;
         while i < nfds {
             let addr = fds_ptr
@@ -657,9 +689,7 @@ pub fn fs_poll_ns(
             let mut pfd = read_user_typed::<LinuxPollFd>(addr).map_err(|_| FsBridgeError::Fault)?;
             pfd.revents = 0;
             if pfd.fd >= 0 {
-                if fd_needs_external_poll_slice(pfd.fd as u32, pid) {
-                    has_external = true;
-                }
+                longest = longest.min(longest_sleep_ns(pfd.fd as u32, pid));
                 match fd_readiness_mask(pfd.fd as u32, pid) {
                     Ok(mask) => {
                         if (mask & EPOLLIN) != 0 && (pfd.events & POLLIN) != 0 {
@@ -692,12 +722,7 @@ pub fn fs_poll_ns(
         if ready > 0 || timeout_ns == Some(0) {
             return Ok(ready);
         }
-        let max_slice = if has_external {
-            2_000_000
-        } else {
-            1_000_000_000
-        };
-        if !wait_for_io_event(gen, deadline_ns, max_slice)? {
+        if !wait_for_io_event(gen, deadline_ns, longest.min(1_000_000_000))? {
             return Ok(0);
         }
     }
@@ -775,16 +800,14 @@ pub fn fs_select_ns(
         out_write.fill(0);
         out_except.fill(0);
         let mut ready = 0i64;
-        let mut has_external = false;
+        let mut longest = u64::MAX;
         let mut fd = 0usize;
         while fd < nfds {
             let check_r = readfds_ptr != 0 && fdset_bit(&orig_read, fd);
             let check_w = writefds_ptr != 0 && fdset_bit(&orig_write, fd);
             let check_e = exceptfds_ptr != 0 && fdset_bit(&orig_except, fd);
             if check_r || check_w || check_e {
-                if fd_needs_external_poll_slice(fd as u32, pid) {
-                    has_external = true;
-                }
+                longest = longest.min(longest_sleep_ns(fd as u32, pid));
                 let mask = fd_readiness_mask(fd as u32, pid)?;
                 if check_r && (mask & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
                     set_fdset_bit(&mut out_read, fd, true);
@@ -804,12 +827,7 @@ pub fn fs_select_ns(
         if ready > 0 || timeout_ns == Some(0) {
             break ready;
         }
-        let max_slice = if has_external {
-            2_000_000
-        } else {
-            1_000_000_000
-        };
-        if !wait_for_io_event(gen, deadline_ns, max_slice)? {
+        if !wait_for_io_event(gen, deadline_ns, longest.min(1_000_000_000))? {
             break 0;
         }
     };
@@ -827,4 +845,32 @@ pub fn fs_select_ns(
             .map_err(|_| FsBridgeError::Fault)?;
     }
     Ok(ready)
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn an_event_wakes_those_it_concerns() {
+        let (a, b) = (BlobId([1; 32]), BlobId([2; 32]));
+        let all = || vec![(1, Some(a)), (2, None), (3, Some(b)), (4, Some(a)), (5, Some(b))];
+        let woken_by = |event| {
+            let (mut waiters, mut woken) = (all(), [0; 16]);
+            let count = take_waiters(&mut waiters, event, &mut woken);
+            let mut woken = woken[..count].to_vec();
+            woken.sort();
+            assert_eq!(waiters.len() + count, 5);
+            assert!(waiters.iter().all(|(thread, _)| !woken.contains(thread)));
+            woken
+        };
+        assert_eq!(woken_by(Some(a)), [1, 2, 4]);
+        assert_eq!(woken_by(Some(b)), [2, 3, 5]);
+        assert_eq!(woken_by(Some(BlobId([9; 32]))), [2]);
+        assert_eq!(woken_by(None), [1, 2, 3, 4, 5]);
+        // More threads than places: the others stay for the next turn.
+        let (mut waiters, mut woken) = (all(), [0; 2]);
+        assert_eq!(take_waiters(&mut waiters, None, &mut woken), 2);
+        assert_eq!(waiters.len(), 3);
+    }
 }

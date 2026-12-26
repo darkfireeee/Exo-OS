@@ -20,7 +20,8 @@ use super::pcb::{Credentials, ProcessControlBlock};
 use super::pid::Pid;
 use crate::scheduler::sync::spinlock::SpinLock;
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use crate::arch::constants::MAX_PROCESSES;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RegistrySlot
@@ -47,6 +48,53 @@ impl RegistrySlot {
     }
 }
 
+/// Which slots are taken, one bit each, and which words of these bits are not empty. To go through the processes, a
+/// few words are read, not 32,768 slots: each program that ends used to pay for it several times.
+struct Taken {
+    words: [AtomicU64; Self::WORDS],
+    summary: [AtomicU64; Self::WORDS.div_ceil(64)],
+}
+
+impl Taken {
+    const WORDS: usize = MAX_PROCESSES.div_ceil(64);
+
+    const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; Self::WORDS],
+            summary: [const { AtomicU64::new(0) }; Self::WORDS.div_ceil(64)],
+        }
+    }
+
+    /// One writer at a time.
+    fn set(&self, slot: usize) {
+        let word = slot / 64;
+        self.words[word].fetch_or(1 << (slot % 64), Ordering::Release);
+        self.summary[word / 64].fetch_or(1 << (word % 64), Ordering::Release);
+    }
+
+    /// One writer at a time.
+    fn clear(&self, slot: usize) {
+        let (word, bit) = (slot / 64, 1u64 << (slot % 64));
+        if self.words[word].fetch_and(!bit, Ordering::AcqRel) == bit {
+            self.summary[word / 64].fetch_and(!(1 << (word % 64)), Ordering::Release);
+        }
+    }
+
+    /// The slots that are taken, the first one first.
+    fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        let bits = |word: &AtomicU64| {
+            let mut left = word.load(Ordering::Acquire);
+            core::iter::from_fn(move || {
+                let bit = (left != 0).then(|| left.trailing_zeros() as usize)?;
+                left &= left - 1;
+                Some(bit)
+            })
+        };
+        let words = self.summary.iter().enumerate().flat_map(move |(i, word)| bits(word).map(move |bit| 64 * i + bit));
+        words.flat_map(move |word| bits(&self.words[word]).map(move |bit| 64 * word + bit))
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ProcessRegistry
 // ─────────────────────────────────────────────────────────────────────────────
@@ -68,6 +116,7 @@ pub struct ProcessRegistry {
     slots: *mut RegistrySlot,
     /// Table capacity (number of supported PIDs).
     capacity: usize,
+    taken: Taken,
     /// Spinlock for writes (insert/remove).
     write_lock: SpinLock<()>,
     /// Number of registered processes.
@@ -88,6 +137,7 @@ unsafe impl Send for ProcessRegistry {}
 pub static PROCESS_REGISTRY: ProcessRegistry = ProcessRegistry {
     slots: core::ptr::null_mut(),
     capacity: 0,
+    taken: Taken::new(),
     write_lock: SpinLock::new(()),
     count: AtomicUsize::new(0),
     inserts: AtomicUsize::new(0),
@@ -102,6 +152,7 @@ impl ProcessRegistry {
     /// Called once from the BSP during init.
     pub unsafe fn init(&self, capacity: usize) {
         use alloc::alloc::{alloc_zeroed, Layout};
+        assert!(capacity <= MAX_PROCESSES, "more processes than the map of the slots has bits");
         // FIX-KRN-10: layout computed after final capacity determined below.
         // Will be recalculated below with final_capacity.
         let _layout_orig =
@@ -167,6 +218,7 @@ impl ProcessRegistry {
         // Converts Box to raw pointer, stores in slot.
         let raw = Box::into_raw(pcb);
         slot.pcb_ptr.store(raw, Ordering::Release);
+        self.taken.set(slot_idx);
         slot.refcount.store(1, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Relaxed);
         self.inserts.fetch_add(1, Ordering::Relaxed);
@@ -188,6 +240,7 @@ impl ProcessRegistry {
         if raw.is_null() {
             return Err(RegistryError::NotFound);
         }
+        self.taken.clear(slot_idx);
         // Wait for any temporary pinned reader (e.g. remote memory syscall)
         // that loaded `raw` before the swap to drop its guard before freeing PCB.
         while slot.readers.load(Ordering::Acquire) != 0 {
@@ -261,15 +314,24 @@ impl ProcessRegistry {
     where
         F: FnMut(&ProcessControlBlock),
     {
-        for i in 0..self.capacity {
-            // SAFETY: i < capacity.
+        self.find(|pcb| {
+            f(pcb);
+            None::<()>
+        });
+    }
+
+    /// Goes through the active PCBs until `f` finds what it looks for.
+    pub fn find<T>(&self, mut f: impl FnMut(&ProcessControlBlock) -> Option<T>) -> Option<T> {
+        self.taken.slots().find_map(|i| {
+            // SAFETY: a slot that is taken is below the capacity: `insert` has checked it.
             let slot = unsafe { &*self.slots.add(i) };
             let raw = slot.pcb_ptr.load(Ordering::Acquire);
-            if !raw.is_null() {
-                // SAFETY: non-null raw = valid PCB in memory.
-                f(unsafe { &*raw });
+            if raw.is_null() {
+                return None;
             }
-        }
+            // SAFETY: non-null raw = valid PCB in memory.
+            f(unsafe { &*raw })
+        })
     }
 
     /// Accesses a process's credentials and applies a mutating closure.
@@ -322,4 +384,45 @@ pub struct RegistryStats {
 /// Called once from the BSP.
 pub unsafe fn init(max_pids: usize) {
     PROCESS_REGISTRY.init(max_pids);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Taken;
+    use crate::arch::constants::MAX_PROCESSES;
+    use alloc::boxed::Box;
+    use alloc::collections::BTreeSet;
+    use alloc::vec::Vec;
+
+    /// Against a set: none is forgotten, none comes back, and the order is that of the numbers.
+    #[test]
+    fn the_map_says_which_slots_are_taken() {
+        let taken = Box::new(Taken::new());
+        let mut model = BTreeSet::new();
+        let (mut random, mut most) = (0x9E37_79B9_7F4A_7C15u64, 0);
+        for turn in 0..30_000u32 {
+            random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+            // Sometimes close to each other, sometimes anywhere, the ends included.
+            let slot = (random >> 8) as usize % if random & 1 == 0 { MAX_PROCESSES } else { 200 };
+            let slot = if random & 0xF0 == 0 { MAX_PROCESSES - 1 - slot % 3 } else { slot };
+            if (random >> 40) % 8 < if turn / 3000 % 2 == 0 { 6 } else { 1 } {
+                taken.set(slot);
+                model.insert(slot);
+            } else {
+                let slot = model.range(slot..).next().copied().unwrap_or(slot);
+                taken.clear(slot);
+                model.remove(&slot);
+            }
+            most = most.max(model.len());
+            if turn % 97 == 0 {
+                assert!(taken.slots().eq(model.iter().copied()), "turn {turn}");
+            }
+        }
+        assert!(most > 300, "only {most} at once");
+        for slot in model.iter().copied().collect::<Vec<_>>() {
+            taken.clear(slot);
+            taken.clear(slot);
+        }
+        assert_eq!(taken.slots().count(), 0);
+    }
 }

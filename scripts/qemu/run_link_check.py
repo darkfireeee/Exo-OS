@@ -20,6 +20,7 @@ import struct
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import hostile_peer
@@ -54,13 +55,16 @@ class Peer:
                 conn, _ = listener.accept()
             except OSError:
                 return
-            with conn:
-                self.largest = conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
-                conn.settimeout(120)
-                try:
-                    work(conn)
-                except OSError:
-                    pass  # `tcping` hangs up at once; for the others, the size tells
+            threading.Thread(target=self._talk, args=(conn, work), daemon=True).start()
+
+    def _talk(self, conn: socket.socket, work) -> None:
+        with conn:
+            self.largest = conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+            conn.settimeout(120)
+            try:
+                work(conn)
+            except OSError:
+                pass  # `tcping` hangs up at once; for the others, the size tells
 
     @staticmethod
     def _send(conn: socket.socket) -> None:
@@ -83,6 +87,21 @@ class Peer:
         for listener in self.listeners:
             listener.shutdown(socket.SHUT_RDWR)
             listener.close()
+
+
+def crowd(vm: Machine, count: int) -> str | None:
+    """`count` connections at once, read in turn, so that their buffers are full. None if each one gives its bytes, all
+    of them, in order."""
+    out = vm.run(f"netrate {link.HOST} {SOURCE} check {count}", 180)
+    right = out.count(f"checked {SIZE} bytes, sum {zlib.adler32(DATA):08x}")
+    return None if right == count else f"{right} of {count} are right: {out}"
+
+
+def used_mib(vm: Machine) -> int:
+    found = re.search(r"MemUsed: +(\d+)M", out := vm.run("meminfo"))
+    if not found:
+        raise GuestError(f"no size of the memory: {out}")
+    return int(found[1])
 
 
 def hang_up(conn: socket.socket) -> None:
@@ -186,10 +205,12 @@ def main() -> int:
     # Name, loss, and the least that is acceptable in KiB/s, both ways. Buffers of 16 KiB gave 700. With one
     # frame lost in a hundred, the usual formula (segment / round trip x 1.22 / square root of the loss) gives
     # 870 for a sender that follows the rules.
-    for name, loss, down, up in (("20 ms", 0.0, 3000, 1500), ("20 ms, 1 % lost", 0.01, 400, 100)):
+    # Buffers of 256 and 128 KiB could not give more than 3100 and 1550 at 80 ms.
+    cases = (("20 ms", 0.010, 0.0, 3000, 1500), ("20 ms, 1 % lost", 0.010, 0.01, 400, 100), ("80 ms", 0.040, 0.0, 4500, 3000))
+    for name, delay, loss, down, up in cases:
         shutil.copyfile(root, disk)
         try:
-            with link.Link(delay=0.010, loss=loss) as wire:
+            with link.Link(delay=delay, loss=loss) as wire:
                 peer = Peer()
                 card = ("-netdev", wire.qemu, "-device", f"virtio-net-pci-non-transitional,iommu_platform=on,{network.CARD}")
                 with Machine(args.iso, disk, extra=(*network.CPU, *card)) as vm:
@@ -208,7 +229,14 @@ def main() -> int:
                     speed = int(SIZE / max(peer.seconds, 0.001) / 1024)
                     check(f"{name}: sends {SIZE // MIB} MiB", peer.received == SIZE and speed >= up,
                           f"Linux got {peer.received} bytes, {speed} KiB/s")
+                    used = used_mib(vm)
+                    wrong = crowd(vm, 3 if loss else 12)
+                    check(f"{name}: many connections at once, byte for byte", not wrong, wrong or "all the bytes, in order")
                     if not loss:
+                        # The connections wait 10 s for packets that are late. Eight of them had 4 MiB.
+                        time.sleep(12)
+                        grown = used_mib(vm) - used
+                        check(f"{name}: their memory comes back", grown < 12, f"{grown} MiB more than before")
                         for size in (1400, 4000, 8000):
                             wrong = large_ping(GUEST, size)
                             check(f"{name}: a ping of {size} bytes", not wrong, wrong or "answered")
@@ -253,7 +281,9 @@ def main() -> int:
                 vm.boot()
                 deadline = time.time() + args.hostile
                 while time.time() < deadline and b"network_server: panic" not in vm.log():
-                    vm.run(f"netrate {hostile_peer.ADDRESS} {SOURCE}")
+                    # In turn, the guest receives and sends.
+                    way = " 1" if wire.intercept.connections // 2 % 2 else ""
+                    vm.run(f"netrate {hostile_peer.ADDRESS} {SOURCE}{way}")
                 evil = wire.intercept
                 log = vm.log().decode("utf-8", "replace")
                 where = log[log.find("network_server: panic"):][:300] if "network_server: panic" in log else ""
@@ -269,7 +299,7 @@ def main() -> int:
             peer.close()
     except (GuestError, OSError) as err:
         check("a hostile peer", False, str(err))
-    first, second = opened
+    first, second, *_ = opened
     check("ports and sequence numbers change at every start", bool(first and second) and not
           {port for port, _ in first} & {port for port, _ in second} | {n for _, n in first} & {n for _, n in second},
           f"{first[:3]} then {second[:3]}")

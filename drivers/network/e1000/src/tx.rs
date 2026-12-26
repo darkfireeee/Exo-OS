@@ -32,85 +32,75 @@ impl TxDesc {
     }
 }
 
+/// Not a buffer: the packet was that of a `network_server` that is gone.
+const NONE: u16 = u16::MAX;
+
+/// The packets that the card sends. One place stays empty: when the end is where the start is, the card has nothing to
+/// do.
 pub struct TxRing {
-    pub desc: *mut TxDesc,
-    pub iova: u64,
-    pub virt: u64,
-    pub tail: usize,
+    desc: *mut TxDesc,
+    first: usize,
+    tail: usize,
+    buffers: [u16; TX_RING_SIZE],
 }
 
 impl TxRing {
     pub const fn empty() -> Self {
-        Self {
-            desc: core::ptr::null_mut(),
-            iova: 0,
-            virt: 0,
-            tail: 0,
-        }
+        Self { desc: core::ptr::null_mut(), first: 0, tail: 0, buffers: [NONE; TX_RING_SIZE] }
     }
 
-    pub fn is_ready(&self) -> bool {
-        !self.desc.is_null()
-    }
-
-    pub unsafe fn init(&mut self, virt: u64, iova: u64) {
-        self.virt = virt;
-        self.iova = iova;
-        self.desc = virt as *mut TxDesc;
-        self.tail = 0;
-        let mut idx = 0usize;
-        while idx < TX_RING_SIZE {
-            // SAFETY: caller guarantees `virt` covers TX_RING_SIZE DMA descriptors.
-            unsafe {
-                core::ptr::write_volatile(self.desc.add(idx), TxDesc::empty());
-            }
-            idx += 1;
+    /// # Safety
+    /// `virt` is valid for `TX_RING_SIZE` descriptors for ever, and only used by this ring and the card.
+    pub unsafe fn init(&mut self, virt: u64) {
+        (self.desc, self.first, self.tail) = (virt as *mut TxDesc, 0, 0);
+        for idx in 0..TX_RING_SIZE {
+            // SAFETY: inside the ring, as the caller says.
+            unsafe { self.desc.add(idx).write_volatile(TxDesc::empty()) };
         }
         fence(Ordering::Release);
     }
 
-    pub unsafe fn prepare(&mut self, addr: u64, len: u16) -> Option<usize> {
-        if self.desc.is_null() {
-            return None;
-        }
-        let idx = self.tail & (TX_RING_SIZE - 1);
-        // SAFETY: `idx < TX_RING_SIZE`; volatile read checks hardware DD completion bit.
-        let desc_ptr = unsafe { self.desc.add(idx) };
-        let status = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*desc_ptr).status)) };
-        if status & DESC_STATUS_DD == 0 {
-            return None;
-        }
-        fence(Ordering::Acquire);
-        let next_desc = TxDesc {
-            addr,
-            length: len,
-            csum_offset: 0,
-            cmd: TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS,
-            status: 0,
-            csum_start: 0,
-            special: 0,
-        };
-        // SAFETY: `desc_ptr` is valid; volatile write publishes TX descriptor prior to TDT doorbell.
-        unsafe {
-            core::ptr::write_volatile(desc_ptr, next_desc);
-        }
-        fence(Ordering::Release);
-        self.tail = (self.tail + 1) & (TX_RING_SIZE - 1);
-        Some(idx)
+    /// Where the card has to stop.
+    pub fn tail(&self) -> usize {
+        self.tail
     }
 
-    pub unsafe fn completed(&self, idx: usize) -> bool {
-        if self.desc.is_null() || idx >= TX_RING_SIZE {
+    /// `false`: the ring is full.
+    pub fn add(&mut self, buffer: u16, addr: u64, length: u16) -> bool {
+        let next = (self.tail + 1) % TX_RING_SIZE;
+        if self.desc.is_null() || next == self.first {
             return false;
         }
-        // SAFETY: `idx < TX_RING_SIZE`; volatile read prevents compiler hoisting in spin-wait loop.
-        let desc_ptr = unsafe { self.desc.add(idx) };
-        let done = (unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*desc_ptr).status)) }
-            & DESC_STATUS_DD)
-            != 0;
-        if done {
+        let desc = TxDesc { addr, length, cmd: TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS, status: 0, ..TxDesc::empty() };
+        // SAFETY: inside the ring, and the card does not have this place.
+        unsafe { self.desc.add(self.tail).write_volatile(desc) };
+        // Before the card is told.
+        fence(Ordering::Release);
+        self.buffers[self.tail] = buffer;
+        self.tail = next;
+        true
+    }
+
+    /// The next buffer whose packet has left.
+    pub fn sent(&mut self) -> Option<u16> {
+        while self.first != self.tail {
+            // SAFETY: inside the ring.
+            let status = unsafe { (&raw const (*self.desc.add(self.first)).status).read_volatile() };
+            if status & DESC_STATUS_DD == 0 {
+                return None;
+            }
             fence(Ordering::Acquire);
+            let buffer = core::mem::replace(&mut self.buffers[self.first], NONE);
+            self.first = (self.first + 1) % TX_RING_SIZE;
+            if buffer != NONE {
+                return Some(buffer);
+            }
         }
-        done
+        None
+    }
+
+    /// The buffers of the packets that the card still has go back to nobody.
+    pub fn forget(&mut self) {
+        self.buffers = [NONE; TX_RING_SIZE];
     }
 }

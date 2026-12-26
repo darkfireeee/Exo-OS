@@ -10,10 +10,10 @@ This file records the implementation mapping against:
 - `network_server` no longer depends on the removed DPDK, XDP, io_uring, `socket/`, or `stack/` modules.
 - BSD socket syscalls 41-55 are routed through `kernel/src/syscall/net_bridge.rs`.
 - The kernel bridge uses IPC raw RPC to `network_server`; userspace pointers are copied or decoded in-kernel before IPC.
-- `NetMsg`, `NetReply`, `DriverInitMsg`, and `RxReleaseMsg` use the fixed V4 sizes.
-- `RxReleaseMsg` carries exactly 20 `u16` pool indices, matching the corrected 48-byte layout.
-- `network_server` owns `released_buf[64]` and flushes releases in batches to the driver.
-- `virtio_net` owns `rx_submitted[]` and refills RX slots only after `RxReleaseMsg`.
+- `NetMsg`, `NetReply`, and `DriverInitMsg` use the fixed V4 sizes.
+- `PacketsMsg` (188 bytes) carries up to 30 packets and 28 free buffers, both ways. It replaces `RxReadyMsg`, `RxReleaseMsg`, `TxSubmitMsg` and `TxCompleteMsg`.
+- `network_server` owns `released_buf[256]` and gives the buffers back with the packets to send.
+- `virtio_net` owns `rx_submitted[]` and refills RX slots only with the buffers of a `PacketsMsg`.
 - Phoenix isolation has explicit `Normal -> Draining -> Serialized -> Normal` state transitions.
 
 ## TLA Mapping

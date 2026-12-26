@@ -91,7 +91,7 @@ Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, 
 - `chacha20poly1305` is reserved for Ring 3 userspace servers; `x86_64-unknown-none` uses stream-only `chacha20`.
 - `hashbrown` is pinned to `0.13` to avoid `rustc-std-workspace-alloc` conflicts with `-Z build-std`.
 - Interactive graphics/compositor/input packages (`exo-ui`, `exo-compositor`, `exo-fb-server`, `exo-virtio-gpu`, `exo-virtio-drivers`, `exo-input-server`, `exo-ps2-input`) are compiled at `opt-level = 3` with `debug-assertions = false` and `overflow-checks = false` even in the `dev` profile.
-- `libc` is patched globally via `[patch.crates-io]` to `libs/vendors/libc`.
+- `libc` is patched globally via `[patch.crates-io]` to `libs/vendors/libc`, and `smoltcp` 0.14 to `libs/vendors/smoltcp` (what was changed: its `EXO-OS.md`).
 
 ---
 
@@ -111,7 +111,7 @@ Excluded from `libs/Cargo.toml`: `musl-exo` (C project), `vendors`, `wayland-rs`
 
 Non-workspace directories present under `libs/`:
 - `libs/musl-exo/` — C library project
-- `libs/vendors/` — vendored crates (including `libc` patch target)
+- `libs/vendors/` — vendored crates (`libc` and `smoltcp`, both patch targets)
 - `libs/wayland-rs/` — pure-Rust Wayland ecosystem crates
 
 ---
@@ -133,7 +133,7 @@ kernel/src/
 ├── process/            # PCB, lifecycle (fork/exec/exit), signals, cgroup
 ├── scheduler/          # TCB, context switch, runqueues, policies, SMP
 ├── security/           # ExoSeal, ExoCage, Zero-Trust, CapTokens, crypto/RNG, integrity monitor
-└── syscall/            # Dispatch table (0..=550), fs_bridge, net_bridge, ipc_bridge
+└── syscall/            # Dispatch table (0..=551), fs_bridge, net_bridge, ipc_bridge
 ```
 
 ---

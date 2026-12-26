@@ -1,10 +1,7 @@
 use exo_syscall_abi as syscall;
 
 use crate::buf_pool::{NetBufPool, PACKET_OFFSET, RX_POOL_SIZE};
-use crate::protocol::{
-    DriverInitMsg, RxPacketRef, RxReleaseMsg, TxSubmitMsg, NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY,
-    NET_CTRL_RX_RELEASE, NET_CTRL_TX_SUBMIT,
-};
+use crate::protocol::{DriverInitMsg, PacketsMsg, NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY, NET_CTRL_TX_SUBMIT};
 use crate::virtio_device::ExoNetDevice;
 
 const DRIVER_RETRY_TICKS: u16 = 32;
@@ -17,12 +14,10 @@ const DRIVER_SEND_RETRIES: usize = 32;
 
 pub struct DriverLink {
     endpoint: u64,
-    secondary_endpoint: u64,
     ready: bool,
     hardware: bool,
     mac: [u8; 6],
     retry_ticks: u16,
-    active_pid: Option<u32>,
     /// Process that was given the buffers.
     driver_pid: Option<u32>,
     owner_check_ticks: u16,
@@ -32,12 +27,10 @@ impl DriverLink {
     pub const fn empty() -> Self {
         Self {
             endpoint: 0,
-            secondary_endpoint: 0,
             ready: false,
             hardware: false,
             mac: [0x02, 0x45, 0x58, 0x4f, 0x00, 0x01],
             retry_ticks: 0,
-            active_pid: None,
             driver_pid: None,
             owner_check_ticks: 0,
         }
@@ -85,12 +78,10 @@ impl DriverLink {
         }
         let mut link = Self {
             endpoint,
-            secondary_endpoint: 0,
             ready: pool.ready(),
             hardware,
             mac: [0x02, 0x45, 0x58, 0x4f, 0x00, 0x01],
             retry_ticks: 0,
-            active_pid: None,
             driver_pid: syscall::endpoint_owner_pid(endpoint),
             owner_check_ticks: 0,
         };
@@ -127,19 +118,9 @@ impl DriverLink {
         }
     }
 
-    pub fn active_pid(&self) -> Option<u32> {
-        self.active_pid
-    }
-
-    pub fn set_active_pid(&mut self, pid: u32) {
-        if pid != 0 && self.active_pid.is_none() {
-            self.active_pid = Some(pid);
-        }
-    }
-
-    pub fn is_active_sender(&self, _pid: u32) -> bool {
-        // Allow both hardware drivers (virtio_net and e1000) to deliver RX frames upstream
-        true
+    /// Whether `pid`, written by the kernel, is the process that was given the buffers.
+    pub fn is_driver(&self, pid: u32) -> bool {
+        self.driver_pid == Some(pid)
     }
 
     /// Starts again with the driver if `init` replaced it. The new process has the same
@@ -191,69 +172,38 @@ impl DriverLink {
         self.hardware_ready()
     }
 
-    pub fn flush_tx(&self, device: &mut ExoNetDevice, pool: &NetBufPool) {
-        loop {
-            // As many as possible in a message: each one is a switch to the driver and back.
-            let mut msg = TxSubmitMsg { opcode: NET_CTRL_TX_SUBMIT, count: 0, entries: [RxPacketRef::default(); 20] };
-            for (entry, tx) in msg.entries.iter_mut().zip(core::iter::from_fn(|| device.pop_tx_for_driver())) {
-                *entry = RxPacketRef { pool_idx: tx.pool_idx, len: tx.len };
-                msg.count += 1;
-            }
-            if msg.count == 0 {
-                return;
-            }
-            let forget = || msg.packets().iter().for_each(|packet| pool.tx_free(packet.pool_idx));
-            if self.ready {
-                let payload = unsafe {
-                    core::slice::from_raw_parts(
-                        &msg as *const TxSubmitMsg as *const u8,
-                        core::mem::size_of::<TxSubmitMsg>(),
-                    )
-                };
-                let rc1 = send(self.endpoint, NET_CTRL_TX_SUBMIT, payload);
-                let rc2 = if self.secondary_endpoint != 0 {
-                    send(self.secondary_endpoint, NET_CTRL_TX_SUBMIT, payload)
-                } else {
-                    -1
-                };
-                if rc1 < 0 && rc2 < 0 {
-                    forget();
-                }
-            } else {
-                device.dropped_tx = device.dropped_tx.saturating_add(msg.count.into());
-                forget();
-            }
-        }
-    }
-
-    pub fn flush_released(&self, device: &mut ExoNetDevice) {
-        if !self.ready || device.released_count == 0 {
-            device.released_count = 0;
+    /// Gives to the driver the packets to send, and the buffers that the card can fill again. These go with the
+    /// packets if there are some, and otherwise wait to be numerous: each message wakes the driver, and it has many
+    /// others. `all`: nothing else happens now, so that it gets the last ones too.
+    pub fn flush(&self, device: &mut ExoNetDevice, pool: &NetBufPool, all: bool) {
+        if !self.ready {
+            device.drop_all(pool);
             return;
         }
-        let mut sent = 0usize;
-        while sent < device.released_count {
-            let count = (device.released_count - sent).min(20);
-            let mut msg = RxReleaseMsg {
-                opcode: NET_CTRL_RX_RELEASE,
-                count: count as u32,
-                pool_idx: [0; 20],
-            };
-            msg.pool_idx[..count].copy_from_slice(&device.released_buf[sent..sent + count]);
-            let payload = unsafe {
-                core::slice::from_raw_parts(
-                    &msg as *const RxReleaseMsg as *const u8,
-                    core::mem::size_of::<RxReleaseMsg>(),
-                )
-            };
-            let _ = send(self.endpoint, NET_CTRL_RX_RELEASE, payload);
-            if self.secondary_endpoint != 0 {
-                let _ = send(self.secondary_endpoint, NET_CTRL_RX_RELEASE, payload);
+        loop {
+            let mut message = PacketsMsg::new(NET_CTRL_TX_SUBMIT);
+            while let Some(packet) = device.first_tx().filter(|packet| message.add_packet(packet.pool_idx, packet.len)) {
+                device.pass_tx();
+                pool.tx_lend(packet.pool_idx);
             }
-            sent += count;
+            let free = device.released().iter().take_while(|&&buffer| message.add_free(buffer)).count();
+            if !(message.is_urgent() || all && !message.is_empty()) {
+                return;
+            }
+            if send(self.endpoint, NET_CTRL_TX_SUBMIT, bytes_of(&message)) < 0 {
+                // Lost, as on a cable. The free buffers are offered again later.
+                message.packets().iter().for_each(|packet| pool.tx_free(packet.buffer));
+                return;
+            }
+            device.pass_released(free);
         }
-        device.released_count = 0;
     }
+}
+
+/// `message` is made of plain numbers, without a hole.
+fn bytes_of<T>(message: &T) -> &[u8] {
+    // SAFETY: the bytes of `message`, that lives as long.
+    unsafe { core::slice::from_raw_parts((message as *const T).cast(), size_of::<T>()) }
 }
 
 fn init_single_endpoint(endpoint: u64, pool: &NetBufPool) -> bool {
@@ -265,13 +215,7 @@ fn init_single_endpoint(endpoint: u64, pool: &NetBufPool) -> bool {
         hdr_size: PACKET_OFFSET as u32,
         _pad: 0,
     };
-    let payload = unsafe {
-        core::slice::from_raw_parts(
-            &init as *const DriverInitMsg as *const u8,
-            core::mem::size_of::<DriverInitMsg>(),
-        )
-    };
-    let init_rc = send(endpoint, NET_CTRL_DRIVER_INIT, payload);
+    let init_rc = send(endpoint, NET_CTRL_DRIVER_INIT, bytes_of(&init));
     if init_rc < 0 {
         debug_errno(b"network_server: driver init errno ", init_rc);
         false
@@ -347,9 +291,9 @@ fn send(endpoint: u64, msg_type: u32, payload: &[u8]) -> i64 {
         payload: [u8; syscall::IPC_INLINE_PAYLOAD_SIZE],
     }
 
-    let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) }.max(0) as u32;
     let mut request = DriverRequest {
-        sender_pid: pid,
+        // Written by the kernel.
+        sender_pid: 0,
         msg_type,
         payload: [0; syscall::IPC_INLINE_PAYLOAD_SIZE],
     };

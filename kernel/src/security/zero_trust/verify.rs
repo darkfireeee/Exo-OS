@@ -327,6 +327,14 @@ pub fn verify_dma_access(
     )
 }
 
+/// True if [`verify_syscall`] allows every call of this process: it has no restriction, and is not distrusted. Asked
+/// before each system call, and true for nearly all of them.
+#[inline(always)]
+pub fn may_call_anything(pid: u32) -> bool {
+    use super::process_state::{is_distrusted, process_restrictions};
+    process_restrictions(pid) == 0 && !is_distrusted(pid)
+}
+
 /// Verifies a syscall invocation in a sandboxed context.
 #[inline]
 pub fn verify_syscall(subject: &SecurityContext, syscall_no: u64) -> Result<(), AccessError> {
@@ -411,6 +419,22 @@ mod tests {
             verify_syscall(&restricted, SYS_READ).is_ok(),
             "un syscall bénin reste autorisé"
         );
+
+        // The short answer never allows what the long one refuses.
+        use super::super::process_state::{context_for_caller, quarantine_process, record_pledge_restrictions, release_process_quarantine, restrict_process};
+        for pid in 900..940u32 {
+            match pid % 5 {
+                0 => {}
+                1 => assert!(restrict_process(pid, 1 << (pid % 12))),
+                2 => assert!(quarantine_process(pid)),
+                3 => assert!(record_pledge_restrictions(pid, restriction_flags::NO_FORK) && quarantine_process(pid) && release_process_quarantine(pid)),
+                _ => assert!(quarantine_process(pid) && release_process_quarantine(pid)),
+            }
+            let context = context_for_caller(pid, pid);
+            let is_free = (0..600).all(|nr| verify_syscall(&context, nr).is_ok());
+            assert!(!may_call_anything(pid) || is_free, "process {pid}");
+            assert_eq!(may_call_anything(pid), pid % 5 == 0 || pid % 5 == 4, "process {pid}");
+        }
 
         // Unrestricted process: fork authorized.
         let free = SecurityContext::for_process(principal(61), TrustLevel::Normal, 0);

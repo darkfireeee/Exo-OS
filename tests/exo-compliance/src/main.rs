@@ -1,16 +1,26 @@
+mod advice;
 mod connections;
+mod balance;
 mod cores;
+mod crowd;
 mod devices;
 mod inet6;
+mod ipc_speed;
+mod links;
 mod large;
 mod numbers;
 mod phoenix_qualification;
 mod place;
 mod raw;
 mod registers;
+mod scaling;
 mod security_and_phoenix;
+mod short_calls;
+mod side_doors;
+mod streams;
 mod threads;
 mod timers;
+mod together;
 
 use raw::*;
 use std::collections::{BTreeMap, BTreeSet};

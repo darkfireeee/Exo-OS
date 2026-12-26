@@ -173,7 +173,7 @@ Removing the last name of a file frees its blocks at the next commit. The commit
 
 - Removals that must wait for a file to be closed, or for a program to end with the next restart, are recorded on disk (`waiting_list_blob`) and resumed at boot.
 - **The file of a started program never changes**, because its pages are read on demand. Opening it for writing gives its name a new blob (`fs_bridge::blob_to_change`), or fails with `ETXTBSY` if it has several names. A program not saved yet is saved before it starts.
-- Pipes, sockets, and other blobs of that kind (`BlobId::is_volatile`) exist in RAM only and are never saved.
+- `eventfd`, `memfd`, and other blobs of that kind (`BlobId::is_volatile`) exist in RAM only and are never saved. Pipes and local sockets are not blobs: their bytes are in `syscall/fs_bridge/special/byte_queue.rs`, and no file operation reaches them.
 
 ### Reserved zones at the end of the disk
 

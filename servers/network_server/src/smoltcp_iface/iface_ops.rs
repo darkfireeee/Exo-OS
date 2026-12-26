@@ -1,8 +1,10 @@
 use super::domains::{domain_for, ext_socket_set, socket_set_for, SocketDomain};
-use super::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
+use crate::links::Side;
+use crate::places::Places;
+use crate::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
 use super::phy_dev::{ExoSmoltcpDevice, LAST_EGRESS_SENT_IPV4, LAST_EGRESS_WAS_ARP};
 use super::storage::{
-    endpoint_of, make_icmp_socket, make_tcp_socket, make_udp_socket, smoltcp_now_ms,
+    endpoint_of, make_icmp_socket, make_tcp_socket, make_udp_socket, memory_of, smoltcp_now_ms,
 };
 use super::{
     ListenerPool, SmoltcpIface, EPOLLERR, EPOLLHUP, EPOLLIN,
@@ -32,6 +34,8 @@ impl SmoltcpIface {
             socket_handles: [None; SOCKET_STORAGE_LEN],
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
+            sides: [Side::new(); SOCKET_STORAGE_LEN],
+            places: Places::new(),
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
@@ -54,6 +58,8 @@ impl SmoltcpIface {
             socket_handles: [None; SOCKET_STORAGE_LEN],
             socket_domains: [SocketDomain::External; SOCKET_STORAGE_LEN],
             socket_exo_handles: [0; SOCKET_STORAGE_LEN],
+            sides: [Side::new(); SOCKET_STORAGE_LEN],
+            places: Places::new(),
             deadlines: [None; SOCKET_STORAGE_LEN],
             listener_pools: [ListenerPool::empty(); MAX_LISTENERS],
             dhcp_slot: None,
@@ -79,13 +85,29 @@ impl SmoltcpIface {
         };
         let mut to_set = socket_set_for(target);
         let new_handle = match sock {
-            Socket::Tcp(s) => to_set.add(s),
+            Socket::Tcp(mut s) => {
+                s.set_ack_delay(target.acknowledgement_delay());
+                s.set_congestion_control(target.congestion_control());
+                to_set.add(s)
+            }
             Socket::Udp(s) => to_set.add(s),
             Socket::Icmp(s) => to_set.add(s),
             Socket::Raw(s) => to_set.add(s),
         };
         self.socket_handles[slot] = Some(new_handle);
         self.socket_domains[slot] = target;
+    }
+
+    /// Gives a TCP socket that has not started its new buffers.
+    fn make_tcp_again(&mut self, slot: usize, snapshot: &SocketSnapshot) {
+        if let Some(former) = self.socket_handles[slot].take() {
+            let domain = self.socket_domains[slot];
+            let mut sockets = socket_set_for(domain);
+            sockets.remove(former);
+            self.socket_handles[slot] = Some(sockets.add(make_tcp_socket(memory_of(self.places.of(slot)), domain)));
+            drop(sockets);
+            self.apply_socket_options(snapshot);
+        }
     }
 
     pub fn register_socket(&mut self, exo_handle: u32, kind: SocketKind) -> Result<(), i64> {
@@ -96,7 +118,7 @@ impl SmoltcpIface {
 
         let mut sockets = ext_socket_set();
         let handle = match kind {
-            SocketKind::Tcp => sockets.add(make_tcp_socket(slot)),
+            SocketKind::Tcp => sockets.add(make_tcp_socket(memory_of(self.places.of(slot)), SocketDomain::External)),
             SocketKind::Udp => sockets.add(make_udp_socket(slot)),
             SocketKind::Raw => sockets.add(make_icmp_socket(slot)),
         };
@@ -227,6 +249,9 @@ impl SmoltcpIface {
                 });
                 if is_closed {
                     self.migrate_socket_domain(slot, target);
+                    if !target.is_inside() && self.enlarge(slot) {
+                        self.make_tcp_again(slot, snapshot);
+                    }
                 }
             }
             SocketKind::Udp if snapshot.only_v6 => self.migrate_socket_domain(slot, SocketDomain::ExternalV6),
@@ -387,6 +412,19 @@ impl SmoltcpIface {
     }
 
     /// Computes real Linux `poll`/`epoll` readiness mask + available RX bytes for `snapshot`.
+    /// [`Self::poll_socket`], for a program that sleeps until it changes. One that waits for room is not woken for
+    /// each packet that leaves, but once a third of its queue is empty.
+    pub fn state_worth_waking(&self, snapshot: &SocketSnapshot) -> (u32, u32) {
+        let (mask, available) = self.poll_socket(snapshot);
+        let handle = self.socket_slot_by_exo_handle(snapshot.handle).and_then(|slot| Some((slot, self.socket_handles[slot]?)));
+        let is_crowded = snapshot.kind == SocketKind::Tcp && snapshot.state == SocketState::Connected && handle.is_some_and(|(slot, handle)| {
+            let sockets = socket_set_for(self.socket_domains[slot]);
+            let socket = sockets.get::<tcp::Socket>(handle);
+            socket.may_send() && (socket.send_capacity() - socket.send_queue()) * 3 < socket.send_capacity()
+        });
+        (if is_crowded { mask & !EPOLLOUT } else { mask }, available)
+    }
+
     pub fn poll_socket(&self, snapshot: &SocketSnapshot) -> (u32, u32) {
         if snapshot.kind == SocketKind::Tcp && snapshot.state == SocketState::Listening {
             return if self.has_acceptable_connection(snapshot.handle) {

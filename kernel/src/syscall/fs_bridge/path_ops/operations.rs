@@ -68,14 +68,8 @@ fn check_fs_mutation_access_with_root(
         }
     }
     if !is_root && is_protected_system_path(normalized_path) {
-        crate::security::shield_feed::push(crate::security::shield_feed::ShieldEvent::new(
-            pid,
-            crate::security::shield_feed::event_type::CAPABILITY,
-            crate::security::shield_feed::severity::HIGH,
-            crate::syscall::numbers::SYS_OPEN as u32,
-            0,
-            0,
-        ));
+        use crate::security::shield_feed::{file_refusal, file_refused, severity};
+        file_refused(pid, file_refusal::SYSTEM, severity::HIGH);
         return Err(FsBridgeError::PermDenied);
     }
     Ok(())
@@ -148,8 +142,8 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         check_fs_mutation_access(&normalized_path, pid)?;
     }
     let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
-    if exists && !may_open(&blob_id, open_flags::can_read(fd_flags), will_write, pid) {
-        return Err(FsBridgeError::PermDenied);
+    if exists {
+        check_open(&blob_id, open_flags::can_read(fd_flags), will_write, pid)?;
     }
 
     if !exists && fd_flags & open_flags::O_CREAT == 0 {
@@ -159,6 +153,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         return Err(FsBridgeError::Exists);
     }
     if !exists {
+        check_name_change(&normalized_path, None, pid)?;
         let effective_mode = S_IFREG | apply_umask(mode, 0o666, pid);
         let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
         ensure_directory_exists(&parent_path)?;
@@ -307,7 +302,7 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     }
     let obj_fd = resolve_fd(pid, fd)?.handle;
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
-    if let Some(stat) = device_stat(entry.blob_id) {
+    if let Some(stat) = device_stat(entry.blob_id).or_else(|| stream_stat(entry.blob_id)) {
         write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
         return Ok(0);
     }
@@ -388,9 +383,9 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     if normalized_path == b"/" {
         return Err(FsBridgeError::Exists);
     }
-    check_fs_mutation_access(&normalized_path, pid)?;
     let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
     ensure_directory_exists(&parent_path)?;
+    check_name_change(&normalized_path, None, pid)?;
     if path_entry(&normalized_path).is_ok() {
         return Err(FsBridgeError::Exists);
     }
@@ -412,16 +407,15 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if let Some(place) = removable::find(path, false) {
         return removable::remove(&place, true, pid);
     }
-    let _ = pid;
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     if normalized_path == b"/" {
         return Err(FsBridgeError::PermDenied);
     }
-    check_fs_mutation_access(&normalized_path, pid)?;
     let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
+    check_name_change(&normalized_path, Some(&blob_id), pid)?;
     // Not loaded to find out: a file may be larger than one allocation.
     if kind != PATH_INDEX_KIND_DIR && !blob_is_directory_by_id(&blob_id) {
         return Err(FsBridgeError::NotDir);
@@ -451,9 +445,9 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if normalized_path == b"/" {
         return Err(FsBridgeError::PermDenied);
     }
-    check_fs_mutation_access(&normalized_path, pid)?;
     let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
+    check_name_change(&normalized_path, Some(&blob_id), pid)?;
     // The content is not needed: a file whose data is missing can still be removed.
     if kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&blob_id) {
         return Err(FsBridgeError::IsDir);
@@ -482,14 +476,13 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     if old_normalized == b"/" || new_normalized == b"/" {
         return Err(FsBridgeError::PermDenied);
     }
-    check_fs_mutation_access(&old_normalized, pid)?;
-    check_fs_mutation_access(&new_normalized, pid)?;
-
     let (old_parent, old_leaf) = split_parent_and_leaf(&old_normalized)?;
     let (new_parent, new_leaf) = split_parent_and_leaf(&new_normalized)?;
     ensure_directory_exists(&new_parent)?;
 
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
+    check_name_change(&old_normalized, Some(&src_blob_id), pid)?;
+    check_name_change(&new_normalized, path_entry(&new_normalized).ok().map(|(blob, _)| blob).as_ref(), pid)?;
     let src_is_dir = src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id);
     if src_is_dir
         && new_normalized.len() > old_normalized.len()

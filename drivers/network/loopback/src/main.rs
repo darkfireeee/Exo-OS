@@ -10,10 +10,8 @@ pub mod grant_loop;
 mod state;
 
 use syscall::{
-    DriverCtrlMsg as LoopbackRequest, DriverInitMsg, MacReplyMsg, RxPacketRef, RxReadyMsg,
-    RxReleaseMsg, TxCompleteMsg, TxSubmitMsg, NET_CTRL_DRIVER_INIT, NET_CTRL_MAC_QUERY,
-    NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_RX_RELEASE, NET_CTRL_TX_COMPLETE,
-    NET_CTRL_TX_SUBMIT,
+    DriverCtrlMsg as LoopbackRequest, DriverInitMsg, MacReplyMsg, Outbox, PacketsMsg, NET_CTRL_DRIVER_INIT,
+    NET_CTRL_MAC_QUERY, NET_CTRL_MAC_REPLY, NET_CTRL_TX_SUBMIT,
 };
 
 const SERVER_ENDPOINT_ID: u64 = 15;
@@ -38,17 +36,12 @@ impl state::LoopbackState {
             send_mac_reply();
         } else if request.msg_type == NET_CTRL_MAC_QUERY {
             send_mac_reply();
-        } else if request.msg_type == NET_CTRL_RX_RELEASE {
-            let msg = unsafe {
-                core::ptr::read_unaligned(request.payload.as_ptr() as *const RxReleaseMsg)
-            };
-            self.note_release(msg.count);
         } else if request.msg_type == NET_CTRL_TX_SUBMIT {
-            let msg = unsafe {
-                core::ptr::read_unaligned(request.payload.as_ptr() as *const TxSubmitMsg)
-            };
-            for packet in msg.packets() {
-                // Loopback echo accounting & RX ready notification before TX completion.
+            // SAFETY: plain numbers, that fit in the payload.
+            let message = unsafe { request.payload.as_ptr().cast::<PacketsMsg>().read_unaligned() };
+            self.note_release(message.free().len() as u32);
+            let mut outbox = Outbox::new();
+            for packet in message.packets() {
                 self.note_echo();
                 let rx_idx = unsafe {
                     let cur = NEXT_RX_IDX;
@@ -57,10 +50,11 @@ impl state::LoopbackState {
                     cur
                 };
                 if packet.len > 0 {
-                    send_single_rx_ready(rx_idx, packet.len);
+                    outbox.packet(rx_idx, packet.len, send_packets);
                 }
-                send_single_tx_complete(packet.pool_idx);
+                outbox.free(packet.buffer, send_packets);
             }
+            outbox.flush(send_packets);
         } else {
             self.note_echo();
         }
@@ -122,42 +116,16 @@ fn send_mac_reply() {
     send_ctrl(NETWORK_ENDPOINT_ID, NET_CTRL_MAC_REPLY, payload);
 }
 
-fn send_single_rx_ready(pool_idx: u16, len: u16) {
-    let mut ready = RxReadyMsg {
-        opcode: NET_CTRL_RX_READY,
-        count: 1,
-        entries: [RxPacketRef { pool_idx: 0, len: 0 }; 20],
-    };
-    ready.entries[0] = RxPacketRef { pool_idx, len };
-    let payload = unsafe {
-        core::slice::from_raw_parts(
-            &ready as *const RxReadyMsg as *const u8,
-            core::mem::size_of::<RxReadyMsg>(),
-        )
-    };
-    send_ctrl(NETWORK_ENDPOINT_ID, NET_CTRL_RX_READY, payload);
-}
-
-fn send_single_tx_complete(pool_idx: u16) {
-    let mut complete = TxCompleteMsg {
-        opcode: NET_CTRL_TX_COMPLETE,
-        count: 1,
-        pool_idx: [0; 20],
-    };
-    complete.pool_idx[0] = pool_idx;
-    let payload = unsafe {
-        core::slice::from_raw_parts(
-            &complete as *const TxCompleteMsg as *const u8,
-            core::mem::size_of::<TxCompleteMsg>(),
-        )
-    };
-    send_ctrl(NETWORK_ENDPOINT_ID, NET_CTRL_TX_COMPLETE, payload);
+fn send_packets(message: &PacketsMsg) {
+    // SAFETY: the bytes of `message`, made of plain numbers without a hole.
+    let bytes = unsafe { core::slice::from_raw_parts((message as *const PacketsMsg).cast(), size_of::<PacketsMsg>()) };
+    send_ctrl(NETWORK_ENDPOINT_ID, message.opcode, bytes);
 }
 
 fn send_ctrl(endpoint: u64, msg_type: u32, payload: &[u8]) {
-    let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) }.max(0) as u32;
     let mut msg = LoopbackRequest {
-        sender_pid: pid,
+        // Written by the kernel.
+        sender_pid: 0,
         msg_type,
         payload: [0; syscall::IPC_INLINE_PAYLOAD_SIZE],
     };

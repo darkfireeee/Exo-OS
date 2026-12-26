@@ -1,17 +1,17 @@
+use super::domains::SocketDomain;
 use super::SOCKET_STORAGE_LEN;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU64, Ordering};
+use crate::links::Memory;
 use exo_syscall_abi as syscall;
+use exo_syscall_abi::link::{Buffers, RX_MEMORY, TX_MEMORY};
 use exo_syscall_abi::Ip;
 use smoltcp::socket::{icmp, raw, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpProtocol, IpVersion, Ipv4Address, Ipv6Address};
 
 const CLOCK_MONOTONIC: u64 = 1;
-/// What a peer may send before it hears from us: 13 MB/s from a server 20 ms away. Pages never
-/// used take no memory.
-const TCP_RX_BUFFER_SIZE: usize = 256 * 1024;
-const TCP_TX_BUFFER_SIZE: usize = 128 * 1024;
 pub(super) const UDP_BUFFER_SIZE: usize = 16384;
 const UDP_PACKET_METADATA_LEN: usize = 8;
 const ICMP_BUFFER_SIZE: usize = 256;
@@ -24,11 +24,6 @@ struct Timespec {
     tv_nsec: i64,
 }
 
-
-struct TcpBuffers {
-    rx: UnsafeCell<[[u8; TCP_RX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
-    tx: UnsafeCell<[[u8; TCP_TX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]>,
-}
 
 struct UdpBuffers {
     rx_meta: UnsafeCell<
@@ -49,14 +44,8 @@ struct IcmpBuffers {
 }
 
 // SAFETY: buffers are only borrowed under the network service mutex.
-unsafe impl Sync for TcpBuffers {}
 unsafe impl Sync for UdpBuffers {}
 unsafe impl Sync for IcmpBuffers {}
-
-static TCP_BUFFERS: TcpBuffers = TcpBuffers {
-    rx: UnsafeCell::new([[0u8; TCP_RX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
-    tx: UnsafeCell::new([[0u8; TCP_TX_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
-};
 
 static UDP_BUFFERS: UdpBuffers = UdpBuffers {
     rx_meta: UnsafeCell::new(
@@ -80,23 +69,34 @@ static ICMP_BUFFERS: IcmpBuffers = IcmpBuffers {
     tx_payload: UnsafeCell::new([[0u8; ICMP_BUFFER_SIZE]; SOCKET_STORAGE_LEN]),
 };
 
-pub(super) fn smoltcp_now_ms(fallback: u64) -> Instant {
+/// Milliseconds since the start, when the last message arrived.
+static NOW_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads the clock, once for each message: the work that follows takes less than a millisecond, and used to read it
+/// for each packet. Gives the time in milliseconds.
+pub(crate) fn read_clock() -> u64 {
     let mut ts = Timespec::default();
-    let rc = unsafe {
-        syscall::syscall2(
-            syscall::SYS_CLOCK_GETTIME,
-            CLOCK_MONOTONIC,
-            &mut ts as *mut Timespec as u64,
-        )
-    };
+    // SAFETY: the kernel fills `ts`.
+    let rc = unsafe { syscall::syscall2(syscall::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &mut ts as *mut Timespec as u64) };
     if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        let ms = (ts.tv_sec as u64)
-            .saturating_mul(1_000)
-            .saturating_add((ts.tv_nsec as u64) / 1_000_000);
-        Instant::from_millis(ms.min(i64::MAX as u64) as i64)
-    } else {
-        Instant::from_millis(fallback.min(i64::MAX as u64) as i64)
+        let ms = (ts.tv_sec as u64).saturating_mul(1_000).saturating_add((ts.tv_nsec as u64) / 1_000_000);
+        NOW_MS.store(ms, Ordering::Relaxed);
     }
+    NOW_MS.load(Ordering::Relaxed)
+}
+
+/// The time of the last [`read_clock`].
+pub(crate) fn now_ms() -> u64 {
+    NOW_MS.load(Ordering::Relaxed)
+}
+
+/// The time of [`read_clock`], or `fallback` if there is no clock.
+pub(super) fn smoltcp_now_ms(fallback: u64) -> Instant {
+    let ms = match NOW_MS.load(Ordering::Relaxed) {
+        0 => fallback,
+        ms => ms,
+    };
+    Instant::from_millis(ms.min(i64::MAX as u64) as i64)
 }
 
 /// A random number of the kernel, mixed with the time if it has none to give.
@@ -181,19 +181,55 @@ pub(super) fn make_ndp_socket() -> raw::Socket<'static> {
     )
 }
 
-pub(super) fn make_tcp_socket(slot: usize) -> tcp::Socket<'static> {
-    // SAFETY: each slot is allocated only once while the socket is active.
-    unsafe {
-        let rx: &'static mut [u8; TCP_RX_BUFFER_SIZE] = &mut (*TCP_BUFFERS.rx.get())[slot];
-        let tx: &'static mut [u8; TCP_TX_BUFFER_SIZE] = &mut (*TCP_BUFFERS.tx.get())[slot];
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut rx[..]),
-            tcp::SocketBuffer::new(&mut tx[..]),
-        );
-        // Without it, a slow link is flooded, and loses most of what is sent.
-        socket.set_congestion_control(tcp::CongestionControl::Reno);
-        socket
+/// Makes the memory of the TCP connections, and tells the kernel where it is. Its pages come when they are used.
+pub(crate) fn make_tcp_memory() -> Result<(), i64> {
+    let bells = &super::LINKS.bells;
+    for (place, size) in [(&bells.rx_memory, RX_MEMORY), (&bells.tx_memory, TX_MEMORY)] {
+        place.store(new_memory(0, size)?, Ordering::Release);
     }
+    Ok(())
+}
+
+/// `size` bytes of 0, at `address`, in place of what was there, or anywhere if it is 0.
+fn new_memory(address: u64, size: usize) -> Result<u64, i64> {
+    const READ_WRITE: u64 = 1 | 2;
+    const PRIVATE_ANONYMOUS: u64 = 0x02 | 0x20;
+    const FIXED: u64 = 0x10;
+    let flags = PRIVATE_ANONYMOUS | if address != 0 { FIXED } else { 0 };
+    let nothing = u64::MAX;
+    // SAFETY: new memory, or that of a connection that nobody uses any more (see `give_back`).
+    let place = unsafe { syscall::syscall6(syscall::SYS_MMAP, address, size as u64, READ_WRITE, flags, nothing, 0) };
+    if place > 0 { Ok(place as u64) } else { Err(place) }
+}
+
+/// The memory of these buffers. [`make_tcp_memory`] has made it.
+pub(super) fn memory_of(buffers: Buffers) -> Memory {
+    let bells = &super::LINKS.bells;
+    let start = |place: &AtomicU64, at| (place.load(Ordering::Relaxed) + at as u64) as *mut u8;
+    Memory { buffers, rx: start(&bells.rx_memory, buffers.rx_at), tx: start(&bells.tx_memory, buffers.tx_at) }
+}
+
+/// Gives the pages of these buffers back to the machine. Neither a connection nor the kernel uses them any more.
+pub(super) fn give_back(buffers: Buffers) {
+    let memory = memory_of(buffers);
+    for (start, size) in [(memory.rx, buffers.rx_size), (memory.tx, buffers.tx_size)] {
+        if let Err(errno) = new_memory(start as u64, size) {
+            // The former pages are still there, and will do.
+            crate::log_line(format_args!("network_server: memory not given back, errno {errno}\n"));
+        }
+    }
+}
+
+pub(super) fn make_tcp_socket(memory: Memory, domain: SocketDomain) -> tcp::Socket<'static> {
+    // SAFETY: only one connection at a time has these buffers: see `crate::places`.
+    let [rx, tx] = unsafe {
+        [(memory.rx, memory.buffers.rx_size), (memory.tx, memory.buffers.tx_size)]
+            .map(|(start, size)| &mut *core::ptr::slice_from_raw_parts_mut(start, size))
+    };
+    let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
+    socket.set_congestion_control(domain.congestion_control());
+    socket.set_ack_delay(domain.acknowledgement_delay());
+    socket
 }
 
 pub(super) fn make_udp_socket(slot: usize) -> udp::Socket<'static> {

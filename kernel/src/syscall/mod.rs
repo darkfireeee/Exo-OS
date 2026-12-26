@@ -50,6 +50,7 @@ pub mod net_bridge;
 pub mod server_window;
 pub mod numbers;
 pub mod table;
+pub mod together;
 pub mod validation;
 // New modules — fixes BUG-01..BUG-09
 pub mod abi;

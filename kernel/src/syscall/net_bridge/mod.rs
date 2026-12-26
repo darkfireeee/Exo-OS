@@ -3,14 +3,16 @@
 //!
 //! Segregates the Ring 0 network bridge into:
 //! - `rpc`         : `network_server` endpoint cache, wire call & zero-trust permission check
-//! - `data_window` : 16 KiB `NET_DATA_WINDOW` sleepable lock & remote address-space copy
+//! - `data_window` : 64 KiB `NET_DATA_WINDOW` sleepable lock & remote address-space copy
 //! - `socket_map`  : `PSEUDO_NET_SOCKET_TAG` `OBJECT_TABLE` registration & poll readiness
 //! - `sockaddr`    : addresses of the programs, IPv4 and IPv6
 //! - `ops_connect` : `socket`, `bind`, `connect`, `listen`, `accept`, `shutdown`, `socketpair`
 //! - `ops_io`      : `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`, `getsockopt`
+//! - `link`        : the bytes of the TCP connections, without any message
 //! - `resolve`     : `net_resolve` through the network policy Arbiter (`net_policy_server`)
 
 pub mod data_window;
+mod link;
 pub mod ops_connect;
 pub mod ops_io;
 pub mod resolve;
@@ -18,6 +20,7 @@ mod rpc;
 mod sockaddr;
 pub mod socket_map;
 
+use crate::syscall::fs_bridge;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub use exo_wire::net::{
@@ -51,7 +54,6 @@ pub(super) const MSG_PEEK: u32 = 0x02;
 pub(super) const MSG_DONTWAIT: u32 = 0x40;
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
 pub(super) const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
-pub(super) const NET_WAIT_SLICE_NS: u64 = 2_000_000;
 
 pub(super) static NET_READY: AtomicBool = AtomicBool::new(false);
 pub(super) static NETWORK_ENDPOINT: AtomicU64 = AtomicU64::new(0);
@@ -68,6 +70,9 @@ pub fn server_started() {
     SERVER_RUN.fetch_add(1, Ordering::AcqRel);
     NETWORK_ENDPOINT.store(0, Ordering::Release);
     *data_window::NET_DATA_WINDOW_CACHE.lock() = None;
+    link::close();
+    // Those that wait for the former one learn that it is gone.
+    fs_bridge::notify_io_event(None);
 }
 
 /// Activates the network bridge after kernel base initialization.

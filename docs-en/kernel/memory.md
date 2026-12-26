@@ -76,7 +76,7 @@ All boundaries are verified at compile time with `const _: () = assert!(...)`.
 | `CACHE_LINE_SIZE` | `64` bytes | Shift: `6` |
 | `BUDDY_MAX_ORDER` / `BUDDY_ORDER_COUNT` | `12` / `13` | Max block: `4096` pages = `16 MiB` |
 | `SLAB_NR_SIZE_CLASSES` | `16` | Object sizes `8 B` .. `2048 B` |
-| `PER_CPU_POOL_SIZE` | `512` frames | Refill at 25%, drain at 75% |
+| `PER_CPU_POOL_SIZE` | `128` frames | Free pages that a CPU keeps at hand; taken and given back by blocks of `32` |
 | `EMERGENCY_POOL_SIZE` | `256` | Pre-allocated WaitNodes/frames (asserted `>= 256`) |
 | `MAX_CPUS` / `MAX_NUMA_NODES` | `256` / `8` | — |
 | `ZONE_DMA_END` / `ZONE_DMA32_END` | `16 MiB` / `4 GiB` | `ZONE_NORMAL_START == ZONE_DMA32_END` |

@@ -22,10 +22,12 @@
 //! ## UNSAFE CONTRACT RULE (regle_bonus.md)
 //! Every `unsafe {}` block is preceded by a `// SAFETY:` comment.
 
+mod finish;
 pub mod process_ops;
 pub mod signals;
 pub mod stats;
 
+pub use finish::{post_dispatch, post_dispatch_defer_resched};
 pub use process_ops::{
     copy_userspace_argv, handle_clone_inplace, handle_execve_inplace, handle_fork_like_inplace,
 };
@@ -33,47 +35,22 @@ pub use signals::{check_and_deliver_signals, handle_sigreturn_inplace};
 pub use stats::{dispatch_stats, reset_dispatch_stats, DispatchStats};
 
 use crate::arch::x86_64::cpu::tsc::read_tsc;
+use crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter;
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::scheduler::core::switch::current_thread_raw;
 use crate::security::audit::syscall_audit::{
-    audit_syscall_entry, audit_syscall_exit, AuditVerdict, AuditedCall,
+    audit_syscall_entry, audit_syscall_exit, AuditVerdict,
 };
 use crate::syscall::compat::linux::translate_linux_nr;
-use crate::syscall::fast_path::try_fast_path;
+use crate::syscall::fast_path::{try_fast_path, try_without_lock};
 use crate::syscall::numbers::{is_valid_syscall, ENOSYS};
 use crate::syscall::table::get_handler;
+use crate::syscall::together::try_together;
+use finish::{finish, finish_audited_syscall};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main dispatch entry point
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Pairs `audit_syscall_exit` with the audit of the life of processes.
-#[inline]
-fn finish_audited_syscall(effective_nr: u64, call: &AuditedCall, result: i64) {
-    audit_syscall_exit(call, result);
-    let is_critical_syscall = effective_nr == crate::syscall::numbers::SYS_EXECVE
-        || effective_nr == crate::syscall::numbers::SYS_CLONE
-        || effective_nr == crate::syscall::numbers::SYS_FORK
-        || effective_nr == crate::syscall::numbers::SYS_VFORK;
-    if is_critical_syscall {
-        use crate::security::audit::logger::{log_event, AuditCategory, AuditOutcome};
-        let outcome = if result < 0 {
-            AuditOutcome::Error
-        } else {
-            AuditOutcome::Allow
-        };
-        log_event(
-            AuditCategory::Process,
-            call.pid,
-            call.tid,
-            call.uid,
-            effective_nr as u32,
-            result as i32,
-            outcome,
-            [0u8; 8],
-        );
-    }
-}
 
 /// Dispatches the system call described by `frame`.
 ///
@@ -83,6 +60,12 @@ fn finish_audited_syscall(effective_nr: u64, call: &AuditedCall, result: i64) {
 /// - `frame` is a `SyscallFrame` validated by ASM stub `syscall_entry_asm`.
 /// - GS is the kernel GS (SWAPGS performed in stub).
 /// - Preemption is ACTIVE (not in an ISR).
+///
+/// ## The lock of the kernel
+/// The numbers, the audit and the rights are checked before it is taken: these only use counters and locks of their
+/// own. Several processors do this at the same time. So do the calls that only look at the program itself
+/// ([`try_without_lock`]). Those of `syscall/together` share the lock. From then on, and as soon as something is refused, the lock is held; it is given back
+/// before the end of the call is noted, unless a signal or another program waits.
 #[no_mangle]
 pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [0] Start instrumentation ──────────────────────────────────────────
@@ -100,6 +83,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
 
     // ── [2] Syscall number validation ─────────────────────────────────────
     if !is_valid_syscall(nr) {
+        kernel_lock_enter();
         stats::inc_enosys();
         frame.rax = ENOSYS as u64;
         post_dispatch(frame, tsc_start);
@@ -125,13 +109,17 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             } else {
                 crate::process::core::registry::PROCESS_REGISTRY
                     .find_by_pid(crate::process::core::pid::Pid(pid))
-                    .map(|pcb| pcb.euid_fast() as u16)
+                    // Never 0 for somebody who is not `root`.
+                    .map(|pcb| u16::try_from(pcb.euid_fast()).unwrap_or(u16::MAX))
                     .unwrap_or(0)
             };
             (pid, tcb.tid as u32, uid)
         }
     };
     let (verdict, call) = audit_syscall_entry(nr as u32, caller_pid, caller_tid, caller_uid);
+    if verdict != AuditVerdict::Allow {
+        kernel_lock_enter();
+    }
     match verdict {
         AuditVerdict::Allow => {}
         AuditVerdict::DenyEperm => {
@@ -163,6 +151,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if nr != crate::syscall::numbers::SYS_SCHED_YIELD
         && nr != crate::syscall::numbers::SYS_GETPID
         && nr != crate::syscall::numbers::SYS_CLOCK_GETTIME
+        && !crate::security::zero_trust::verify::may_call_anything(caller_pid)
     {
         let zt_ok = {
             use crate::security::zero_trust::{context_for_caller, verify_syscall};
@@ -170,6 +159,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             verify_syscall(&ctx, nr).is_ok()
         };
         if !zt_ok {
+            kernel_lock_enter();
             // TIER 3.1: forward syscall denial to exo_shield NGAV feed.
             crate::security::shield_feed::push_event(
                 caller_pid,
@@ -186,13 +176,25 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         }
     }
 
+    if let Some(result) = try_without_lock(nr, arg1, arg2) {
+        stats::inc_fast_path();
+        frame.rax = result as u64;
+        finish(frame, nr, &call, result, tsc_start);
+        return;
+    }
+    if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6]) {
+        frame.rax = result as u64;
+        finish(frame, nr, &call, result, tsc_start);
+        return;
+    }
+    kernel_lock_enter();
+
     // ── [3] Fast-path  ─────────────────────────────────────────────────────
     // Covers high-frequency syscalls without allocation or lock.
     if let Some(result) = try_fast_path(nr, arg1, arg2, arg3, arg4, arg5, arg6) {
         stats::inc_fast_path();
         frame.rax = result as u64;
-        audit_syscall_exit(&call, result);
-        post_dispatch(frame, tsc_start);
+        finish(frame, nr, &call, result, tsc_start);
         return;
     }
 
@@ -275,46 +277,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [8] Writing result ────────────────────────────────────────────────
     frame.rax = result as u64;
 
-    // ── [8b] + [8c] Audit syscall exit & ExoLedger critical syscall logging ─
-    finish_audited_syscall(effective_nr, &call, result);
-
-    // ── [9] Post-dispatch: signal pending + instrumentation ───────────────
-    post_dispatch(frame, tsc_start);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Post-dispatch: signal pending + latency measurement
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Actions performed after each dispatch.
-#[inline]
-pub fn post_dispatch(frame: &mut SyscallFrame, tsc_start: u64) {
-    post_dispatch_inner(frame, tsc_start, true);
-}
-
-#[inline]
-pub fn post_dispatch_defer_resched(frame: &mut SyscallFrame, tsc_start: u64) {
-    post_dispatch_inner(frame, tsc_start, false);
-}
-
-#[inline]
-fn post_dispatch_inner(frame: &mut SyscallFrame, tsc_start: u64, allow_resched: bool) {
-    if (frame.rax as i64) < 0 {
-        crate::arch::x86_64::syscall::record_syscall_error();
-    }
-
-    // ── Pending signal delivery (RULE SIGNAL-01) ─────────────────────────
-    check_and_deliver_signals(frame);
-
-    // ── Preemption requested upon syscall return ──────────────────────────
-    if allow_resched {
-        unsafe {
-            let _ = crate::scheduler::core::switch::schedule_current_if_needed();
-        }
-    }
-
-    // ── Latency instrumentation (1/256 sample) ───────────────────────────
-    stats::sample_latency(tsc_start);
+    // ── [8b] + [9] Audit, signals, preemption, instrumentation ────────────
+    finish(frame, effective_nr, &call, result, tsc_start);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

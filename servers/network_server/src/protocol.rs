@@ -9,10 +9,9 @@ pub const IPC_RECV_TIMEOUT_MS: u64 = 20;
 const _: () = assert!(RAW_MSG_SIZE == syscall::IPC_ENVELOPE_SIZE);
 
 pub use syscall::{
-    DriverCtrlMsg, DriverInitMsg, MacReplyMsg, NetMsg, NetReply, RxPacketRef, RxReadyMsg,
-    RxReleaseMsg, TxCompleteMsg, TxSubmitMsg, NET_CALL_MAGIC as CALL_MAGIC, NET_CTRL_DRIVER_INIT,
-    NET_CTRL_MAC_QUERY, NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_RX_RELEASE,
-    NET_CTRL_TX_COMPLETE, NET_CTRL_TX_SUBMIT, NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW,
+    DriverCtrlMsg, DriverInitMsg, MacReplyMsg, NetMsg, NetReply, PacketsMsg,
+    NET_CALL_MAGIC as CALL_MAGIC, NET_CTRL_DRIVER_INIT,
+    NET_CTRL_MAC_QUERY, NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_TX_SUBMIT, NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW,
     NET_OP_ACCEPT, NET_OP_BIND, NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME,
     NET_OP_GETSOCKNAME, NET_OP_GETSOCKOPT, NET_OP_HANDSHAKE, NET_OP_LISTEN, NET_OP_OPEN,
     NET_OP_POLL, NET_OP_RECVFROM, NET_OP_RECVMSG, NET_OP_SENDMSG, NET_OP_SENDTO,
@@ -70,7 +69,7 @@ pub fn parse_driver_ctrl(buf: &[u8]) -> Option<DriverCtrlMsg> {
     }
     let ctrl = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const DriverCtrlMsg) };
     match ctrl.msg_type {
-        NET_CTRL_MAC_REPLY | NET_CTRL_RX_READY | NET_CTRL_TX_COMPLETE => Some(ctrl),
+        NET_CTRL_MAC_REPLY | NET_CTRL_RX_READY => Some(ctrl),
         _ => None,
     }
 }
@@ -97,23 +96,19 @@ pub fn register_endpoint() {
     }
 }
 
-pub fn recv_raw(buf: &mut [u8; RAW_MSG_SIZE]) -> Result<usize, i64> {
-    let rc = unsafe {
-        syscall::syscall4(
-            syscall::SYS_IPC_RECV,
-            SERVER_ENDPOINT_ID,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-            syscall::IPC_FLAG_TIMEOUT | IPC_RECV_TIMEOUT_MS,
-        )
+/// The next message, or 0 if there is none. `may_sleep`: waits for it, for a while.
+pub fn recv_raw(buf: &mut [u8; RAW_MSG_SIZE], may_sleep: bool) -> Result<usize, i64> {
+    let (call, flags) = match may_sleep {
+        true => (syscall::SYS_IPC_RECV, syscall::IPC_FLAG_TIMEOUT | IPC_RECV_TIMEOUT_MS),
+        false => (syscall::SYS_EXO_IPC_RECV_NB, 0),
     };
-    if rc == syscall::ETIMEDOUT {
-        return Ok(0);
+    // SAFETY: the kernel writes at most the size of `buf`.
+    let size = unsafe { syscall::syscall4(call, SERVER_ENDPOINT_ID, buf.as_mut_ptr() as u64, buf.len() as u64, flags) };
+    match size {
+        syscall::ETIMEDOUT | syscall::EAGAIN => Ok(0),
+        size if size < 0 => Err(size),
+        size => Ok((size as usize).min(RAW_MSG_SIZE)),
     }
-    if rc < 0 {
-        return Err(rc);
-    }
-    Ok(rc as usize)
 }
 
 pub fn send_rpc_reply(reply_ep: u64, cookie: u64, reply: &NetReply) -> i64 {

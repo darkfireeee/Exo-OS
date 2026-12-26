@@ -9,11 +9,12 @@ use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, 
 use alloc::vec::Vec;
 use exo_abi::errno::{EAGAIN, EBADF, EFAULT, EINVAL, ENETDOWN, ENOMEM, EPIPE};
 
+use super::link::{self, Moved};
 use super::data_window::{ensure_net_data_window, lock_net_data_window, or_forget};
 use super::socket_map::{lookup_net_meta_by_blob, resolve_net_fd, ResolvedNetSocket, NET_SOCKET_MAP};
 use super::{
     call_network, call_network_raw, check_net_permission, current_pid, dispatch_for, make_msg_for, reply_u32, sockaddr,
-    wait_net_slice, NetMsg, NetReply, IOV_MAX, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, NET_FLAG_USE_DATA_WINDOW,
+    wait_net, NetMsg, NetReply, IOV_MAX, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, NET_FLAG_USE_DATA_WINDOW,
     NET_INLINE_DATA_MAX, NET_OP_GETSOCKOPT, NET_OP_RECVFROM, NET_OP_SENDTO, NET_OP_SETSOCKOPT, NET_REPLY_DATA_OFFSET,
     SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO,
 };
@@ -174,6 +175,7 @@ fn send_datagram(sock: &ResolvedNetSocket, parts: Parts, flags: u32, (addr, port
     let nonblock = sock.nonblock || (flags & MSG_DONTWAIT) != 0;
     let deadline = deadline_after(sock.snd_timeout_ns);
     loop {
+        let seen = fs_bridge::io_wait_gen();
         let window = ensure_net_data_window().ok_or(ENETDOWN)?;
         if size > window.size() {
             return Err(EMSGSIZE);
@@ -190,7 +192,7 @@ fn send_datagram(sock: &ResolvedNetSocket, parts: Parts, flags: u32, (addr, port
             call_network(&NetMsg { addr, ..msg })?.status
         };
         match status {
-            EAGAIN if !nonblock && wait_net_slice(deadline)? => {}
+            EAGAIN if !nonblock && wait_net(sock, seen, deadline)? => {}
             status if status < 0 => return Err(status),
             sent => {
                 fs_bridge::notify_io_event(sock.blob_id);
@@ -201,37 +203,49 @@ fn send_datagram(sock: &ResolvedNetSocket, parts: Parts, flags: u32, (addr, port
 }
 
 fn send_stream(sock: &ResolvedNetSocket, buf_ptr: u64, len: usize, flags: u32, to: (Ip, u16)) -> Result<usize, i64> {
+    let mut sock = *sock;
     let nonblock = sock.nonblock || (flags & MSG_DONTWAIT) != 0;
     let deadline = deadline_after(sock.snd_timeout_ns);
-    let window = ensure_net_data_window();
-    let max_chunk = window.as_ref().map_or(NET_INLINE_DATA_MAX, ServerWindow::size);
     let mut done = 0;
     while done < len {
-        let size = (len - done).min(max_chunk);
-        let status = buf_ptr.checked_add(done as u64).ok_or(EFAULT).and_then(|from| send_chunk(sock, window.as_ref(), from, size, flags, to));
-        match status {
-            Ok(EAGAIN) if done == 0 && !nonblock => {
-                if !wait_net_slice(deadline)? {
-                    return Err(EAGAIN);
+        let seen = fs_bridge::io_wait_gen();
+        let from = buf_ptr.checked_add(done as u64).ok_or(EFAULT);
+        let answer = match from.and_then(|from| link::write(&sock, from, len - done, !nonblock)) {
+            Ok(Moved::Some(size)) => {
+                done += size;
+                continue;
+            }
+            Ok(Moved::Nothing) => Ok(Some(EAGAIN)),
+            Ok(Moved::Ask) => from.and_then(|from| {
+                let window = ensure_net_data_window();
+                let size = (len - done).min(window.as_ref().map_or(NET_INLINE_DATA_MAX, ServerWindow::size));
+                let reply = send_chunk(&sock, window.as_ref(), from, size, flags, to)?;
+                // `None`: now that the link is known, the bytes go by it.
+                Ok(Some(reply.status).filter(|_| !(sock.learn_link(&reply) && reply.status == EAGAIN)))
+            }),
+            Err(errno) => Err(errno),
+        };
+        match answer {
+            Ok(None) => {}
+            // As everywhere: a program that may wait does so until everything has left, unless something stops it.
+            Ok(Some(EAGAIN)) if !nonblock => match wait_net(&sock, seen, deadline) {
+                Ok(true) => {}
+                Ok(false) if done == 0 => return Err(EAGAIN),
+                Err(errno) if done == 0 => return Err(errno),
+                _ => break,
+            },
+            Ok(Some(EPIPE)) if done == 0 => {
+                if flags & MSG_NOSIGNAL == 0 {
+                    use crate::process::signal::{default::Signal, delivery::send_signal_to_pid};
+                    crate::arch::x86_64::smp::kernel_lock::be_alone();
+                    // The error says it as well, to those that do not listen to signals.
+                    let _has_signal = send_signal_to_pid(Pid(current_pid()), Signal::SIGPIPE).is_ok();
                 }
+                return Err(EPIPE);
             }
-            Ok(EPIPE) if (flags & MSG_NOSIGNAL) == 0 => {
-                let _ = crate::process::signal::delivery::send_signal_to_pid(
-                    Pid(current_pid()),
-                    crate::process::signal::default::Signal::SIGPIPE,
-                );
-                return if done > 0 { Ok(done) } else { Err(EPIPE) };
-            }
-            Ok(sent) if sent >= 0 => {
-                let sent = (sent as usize).min(size);
-                done += sent;
-                fs_bridge::notify_io_event(sock.blob_id);
-                if sent < size {
-                    break;
-                }
-            }
-            Ok(_) | Err(_) if done > 0 => break,
-            Ok(errno) | Err(errno) => return Err(errno),
+            Ok(Some(sent)) if sent > 0 => done += (sent as usize).min(len - done),
+            Ok(Some(errno)) | Err(errno) if done == 0 => return Err(errno),
+            _ => break,
         }
     }
     Ok(done)
@@ -245,14 +259,14 @@ fn send_chunk(
     size: usize,
     flags: u32,
     (addr, port): (Ip, u16),
-) -> Result<i64, i64> {
+) -> Result<NetReply, i64> {
     let flags = flags & !NET_FLAG_USE_DATA_WINDOW;
     if let Some(window) = window.filter(|_| size > NET_INLINE_DATA_MAX) {
         let _lock = lock_net_data_window()?;
         or_forget(window.write_from_user(0, from, size))?;
         let flags = flags | NET_FLAG_USE_DATA_WINDOW;
         let msg = make_msg_for(sock.owner_pid, NET_OP_SENDTO, sock.handle()?, size as u64, 0, port.into(), flags);
-        return Ok(call_network(&NetMsg { addr, ..msg })?.status);
+        return call_network(&NetMsg { addr, ..msg });
     }
     let mut data = [0u8; NET_INLINE_DATA_MAX];
     copy_from_user(data.as_mut_ptr(), from as *const u8, size).map_err(|_| EFAULT)?;
@@ -260,7 +274,7 @@ fn send_chunk(
     let mut reply_raw = [0u8; core::mem::size_of::<NetReply>() + NET_INLINE_DATA_MAX];
     call_network_raw(&NetMsg { addr, ..msg }, &data[..size], &mut reply_raw)?;
     // SAFETY: `call_network_raw` succeeds with a whole `NetReply`, and any value of its bytes is good.
-    Ok(unsafe { core::ptr::read_unaligned(reply_raw.as_ptr() as *const NetReply) }.status)
+    Ok(unsafe { core::ptr::read_unaligned(reply_raw.as_ptr() as *const NetReply) })
 }
 
 pub fn net_recvfrom(
@@ -301,8 +315,11 @@ fn receive_with_address(
     addr_len_ptr: u64,
 ) -> Result<i64, i64> {
     let (size, from) = receive(&sock, &[(buf_ptr, len)], flags)?;
-    if let Some(from) = from {
-        sockaddr::give_with_size(addr_ptr, addr_len_ptr, sock.is_v6, from)?;
+    match from {
+        Some(from) => sockaddr::give_with_size(addr_ptr, addr_len_ptr, sock.is_v6, from)?,
+        // As Linux does for a connection: its other end has no address here.
+        None if addr_ptr != 0 && addr_len_ptr != 0 => write_user_typed(addr_len_ptr, 0u32).map_err(|_| EFAULT)?,
+        None => {}
     }
     Ok(size as i64)
 }
@@ -340,6 +357,7 @@ fn receive_datagram(sock: &ResolvedNetSocket, parts: Parts, flags: u32) -> Resul
     let nonblock = sock.nonblock || (flags & MSG_DONTWAIT) != 0;
     let deadline = deadline_after(sock.rcv_timeout_ns);
     loop {
+        let seen = fs_bridge::io_wait_gen();
         let window = ensure_net_data_window().ok_or(ENETDOWN)?;
         let reply = {
             let _lock = lock_net_data_window()?;
@@ -355,7 +373,7 @@ fn receive_datagram(sock: &ResolvedNetSocket, parts: Parts, flags: u32) -> Resul
             reply
         };
         match reply.status {
-            EAGAIN if !nonblock && wait_net_slice(deadline)? => {}
+            EAGAIN if !nonblock && wait_net(sock, seen, deadline)? => {}
             status if status < 0 => return Err(status),
             status => {
                 fs_bridge::notify_io_event(sock.blob_id);
@@ -366,34 +384,51 @@ fn receive_datagram(sock: &ResolvedNetSocket, parts: Parts, flags: u32) -> Resul
 }
 
 fn receive_stream(sock: &ResolvedNetSocket, buf_ptr: u64, len: usize, flags: u32) -> Result<(usize, Option<(Ip, u16)>), i64> {
+    let mut sock = *sock;
     let nonblock = sock.nonblock || (flags & MSG_DONTWAIT) != 0;
     let deadline = deadline_after(sock.rcv_timeout_ns);
-    let window = ensure_net_data_window();
-    let max_chunk = window.as_ref().map_or(NET_INLINE_DATA_MAX, ServerWindow::size);
     let (mut done, mut from) = (0, None);
     while done < len {
-        let size = (len - done).min(max_chunk);
-        let chunk_flags = if done == 0 { flags } else { flags | MSG_DONTWAIT };
-        let got = buf_ptr.checked_add(done as u64).ok_or(EFAULT).and_then(|to| receive_chunk(sock, window.as_ref(), to, size, chunk_flags));
-        match got.map(|reply| (reply.status, reply)) {
-            Ok((EAGAIN, _)) if done == 0 && !nonblock => {
-                if !wait_net_slice(deadline)? {
+        let seen = fs_bridge::io_wait_gen();
+        let to = buf_ptr.checked_add(done as u64).ok_or(EFAULT);
+        let answer = match to.and_then(|to| link::read(&sock, to, len - done, flags & MSG_PEEK != 0, done == 0 && !nonblock)) {
+            Ok(Moved::Some(size)) => {
+                done += size;
+                if flags & MSG_PEEK != 0 {
+                    break;
+                }
+                continue;
+            }
+            Ok(Moved::Nothing) => Ok(Some(EAGAIN)),
+            // The end, or an error, comes with the next call.
+            Ok(Moved::Ask) if done > 0 => break,
+            Ok(Moved::Ask) => to.and_then(|to| {
+                let window = ensure_net_data_window();
+                let size = len.min(window.as_ref().map_or(NET_INLINE_DATA_MAX, ServerWindow::size));
+                let reply = receive_chunk(&sock, window.as_ref(), to, size, flags)?;
+                if sock.learn_link(&reply) && reply.status == EAGAIN {
+                    return Ok(None);
+                }
+                from = Some(reply.endpoint());
+                Ok(Some(reply.status))
+            }),
+            Err(errno) => Err(errno),
+        };
+        match answer {
+            // Now that the link is known, the bytes come by it.
+            Ok(None) => {}
+            Ok(Some(EAGAIN)) if done == 0 && !nonblock => {
+                if !wait_net(&sock, seen, deadline)? {
                     return Err(EAGAIN);
                 }
             }
-            Ok((status, reply)) if status >= 0 => {
-                let got = (status as usize).min(size);
-                from = from.or(Some(reply.endpoint()));
-                done += got;
-                if got > 0 {
-                    fs_bridge::notify_io_event(sock.blob_id);
-                }
-                if got < size || (flags & MSG_PEEK) != 0 {
-                    break;
-                }
+            Ok(Some(got)) if got >= 0 => {
+                done += (got as usize).min(len);
+                fs_bridge::notify_io_event(sock.blob_id);
+                break;
             }
-            Ok(_) | Err(_) if done > 0 => break,
-            Ok((errno, _)) | Err(errno) => return Err(errno),
+            _ if done > 0 => break,
+            Ok(Some(errno)) | Err(errno) => return Err(errno),
         }
     }
     Ok((done, from))

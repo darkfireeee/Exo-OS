@@ -84,14 +84,12 @@ pub const SLAB_LARGE_THRESHOLD: usize = SLAB_MAX_OBJ_SIZE;
 // PER-CPU POOLS
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Number of frames in each per-CPU pool
-pub const PER_CPU_POOL_SIZE: usize = 512;
+/// Free pages that a CPU keeps at hand, at most
+pub const PER_CPU_POOL_SIZE: usize = 128;
 
-/// Refill threshold for per-CPU pool (25%)
-pub const PER_CPU_REFILL_THRESHOLD: usize = PER_CPU_POOL_SIZE / 4;
-
-/// Drain threshold for per-CPU pool (75%)
-pub const PER_CPU_DRAIN_THRESHOLD: usize = (PER_CPU_POOL_SIZE * 3) / 4;
+/// Pages that it takes, or gives back, at once: a block of the buddy allocator
+pub const PER_CPU_POOL_BATCH_ORDER: usize = 5;
+pub const PER_CPU_POOL_BATCH: usize = 1 << PER_CPU_POOL_BATCH_ORDER;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EMERGENCY POOL

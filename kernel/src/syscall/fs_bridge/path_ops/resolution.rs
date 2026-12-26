@@ -374,6 +374,10 @@ pub fn blob_is_directory(data: &[u8]) -> bool {
 
 #[inline]
 pub fn blob_is_directory_by_id(blob_id: &BlobId) -> bool {
+    // Asked for each read and write: a pipe or a socket is not even looked for on the disk.
+    if !KernelFdKind::classify(*blob_id).is_exofs_storage() {
+        return false;
+    }
     let header_len = size_of::<PathIndexHeader>();
     blob_load::read_at(blob_id, 0, header_len)
         .is_ok_and(|prefix| prefix.len() == header_len && blob_is_directory(&prefix))
@@ -417,6 +421,7 @@ pub fn resolve_path_with_symlinks(
     let mut idx = 0usize;
 
     ensure_root_directory()?;
+    let walker = Walker::new(crate::syscall::fast_path::syscall_current_pid());
 
     while idx < pending.len() {
         let comp = pending.as_slice()[idx].clone();
@@ -424,6 +429,7 @@ pub fn resolve_path_with_symlinks(
             // ExoFS knows nothing of what follows, and there are no links there.
             return path_buf_to_bytes(&pending);
         }
+        walker.enter(&directory)?;
         let (blob_id, kind) = match find_in_directory(&directory, &comp)? {
             Some(entry) => entry,
             None => {

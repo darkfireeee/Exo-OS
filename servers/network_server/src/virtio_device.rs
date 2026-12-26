@@ -64,8 +64,8 @@ impl PacketRing {
 pub struct ExoNetDevice {
     rx_ring: PacketRing,
     tx_ring: PacketRing,
-    pub released_buf: [u16; 256],
-    pub released_count: usize,
+    released_buf: [u16; 256],
+    released_count: usize,
     pub dropped_rx: u64,
     pub dropped_tx: u64,
     pub dropped_rx_tx_token: u64,
@@ -137,8 +137,33 @@ impl ExoNetDevice {
         Ok(idx)
     }
 
-    pub fn pop_tx_for_driver(&mut self) -> Option<NetBufRef> {
-        self.tx_ring.pop()
+    /// The next packet to send, that stays there until [`Self::pass_tx`].
+    pub fn first_tx(&self) -> Option<NetBufRef> {
+        self.tx_ring.first()
+    }
+
+    pub fn pass_tx(&mut self) {
+        self.tx_ring.pop();
+    }
+
+    /// Buffers that the card can fill again, in order.
+    pub fn released(&self) -> &[u16] {
+        &self.released_buf[..self.released_count]
+    }
+
+    /// The first `count` of them have been given back.
+    pub fn pass_released(&mut self, count: usize) {
+        self.released_buf.copy_within(count..self.released_count, 0);
+        self.released_count -= count;
+    }
+
+    /// There is no driver: what is for it is lost.
+    pub fn drop_all(&mut self, pool: &NetBufPool) {
+        while let Some(packet) = self.tx_ring.pop() {
+            self.dropped_tx = self.dropped_tx.saturating_add(1);
+            pool.tx_free(packet.pool_idx);
+        }
+        self.released_count = 0;
     }
 
     pub fn queue_tx_idx(&mut self, pool_idx: u16, len: usize) -> Result<(), i64> {

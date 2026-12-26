@@ -7,14 +7,15 @@
 //! authorized services over authenticated capability-gated IPC:
 //! - `wire.rs`: `CryptoRequest`/`CryptoReply` v3 layout validation & volatile wiping.
 //! - `dispatch.rs`: Zero-Trust confinement, capability validation, opcode dispatch, and ExoPhoenix wake.
+//! - `owners.rs`: Clients under a name that never serves twice; keys of those that ended or are in quarantine are destroyed.
 //! - `keystore.rs`: Opaque generation-tagged key storage with DoD 5220.22-M shredding.
 //! - `xchacha20.rs`: XChaCha20-Poly1305 AEAD (`chacha20poly1305`) with BLAKE3-conditioned reseeding.
 //! - `verify.rs`: Streaming strict Ed25519 verification (`verify_strict`) with timeout eviction.
 //! - `tls.rs` & `tls_handler.rs`: `ExoIPC-KX` internal X25519 + BLAKE3-KDF + XChaCha20-Poly1305 sessions.
 //! - `pki.rs`: Internal Ed25519 PKI chain and CRL validation anchored at `ROOT_CERTIFICATE`.
 
-use core::sync::atomic::Ordering;
-use exo_crypto_server::{dispatch, keystore, tls, verify, wire, xchacha20};
+use core::sync::atomic::{AtomicU32, Ordering};
+use exo_crypto_server::{dispatch, keystore, owners, tls, verify, wire, xchacha20};
 use exo_syscall_abi as syscall;
 
 use dispatch::{handle_request, runtime_pid, send_reply, IPC_RECV_TIMEOUTS, RUNTIME_PID};
@@ -25,6 +26,8 @@ use wire::{
 };
 
 const MAINTENANCE_REQUEST_STRIDE: u32 = 64;
+/// The kernel is asked about the owners of keys once in so many maintenances: about every second.
+const MAINTENANCES_BETWEEN_OWNERS: u32 = 20;
 
 fn halt_forever() -> ! {
     // SAFETY: `SYS_EXIT` terminates the current process with exit status `1`.
@@ -37,6 +40,10 @@ fn halt_forever() -> ! {
 }
 
 fn run_periodic_maintenance() {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) % MAINTENANCES_BETWEEN_OWNERS == 0 {
+        let _ = owners::forget_lost(&dispatch::LIVE_HOOKS);
+    }
     let _ = keystore::expire_check();
     let _ = tls::cleanup_expired_sessions();
     let _ = verify::expire_verify_contexts();

@@ -246,6 +246,8 @@ pub const SCHED_IDLE_BIT: u64 = 1 << 13;
 pub const SCHED_IN_RECLAIM_BIT: u64 = 1 << 14;
 /// Thread present in scheduler run queue (bit 15).
 pub const SCHED_QUEUED_BIT: u64 = 1 << 15;
+/// Thread of a server: what it wakes waits until it has finished (bit 16).
+pub const SCHED_SERVER_BIT: u64 = 1 << 16;
 
 /// Compat flags for legacy code using `task_flags::*`.
 /// These constants are NOT used by the canonical TCB (sched_state encoding).
@@ -654,6 +656,13 @@ impl ThreadControlBlock {
     #[inline(always)]
     pub fn need_resched(&self) -> bool {
         self.sched_state.load(Ordering::Relaxed) & SCHED_NEED_RESCHED_BIT != 0
+    }
+    #[inline(always)]
+    pub fn is_server(&self) -> bool {
+        self.sched_state.load(Ordering::Relaxed) & SCHED_SERVER_BIT != 0
+    }
+    pub fn set_server(&self) {
+        self.sched_state.fetch_or(SCHED_SERVER_BIT, Ordering::Relaxed);
     }
     #[inline(always)]
     pub fn is_exiting(&self) -> bool {

@@ -1,6 +1,6 @@
 //! # syscall/numbers.rs — Ring 0 re-export of canonical `libs/exo-abi` numbers & errno
 //!
-//! All `SYS_*` (`0..551`), `errno` constants, and range classifiers live in `libs/exo-abi`.
+//! All `SYS_*` (`0..552`), `errno` constants, and range classifiers live in `libs/exo-abi`.
 
 pub use exo_abi::errno::*;
 pub use exo_abi::numbers::*;

@@ -5,11 +5,15 @@ use spin::Mutex;
 
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::process::core::pid::Pid;
+use crate::security::{service_class_of, ServiceClass};
 use crate::syscall::fs_bridge;
-use exo_abi::errno::{EBADF, ECONNRESET, ENOMEM, ENOTSOCK};
+use crate::syscall::validation::copy_from_user;
+use exo_abi::errno::{EBADF, ECONNRESET, EFAULT, EINVAL, ENOMEM, ENOTSOCK, EPERM};
+use exo_abi::numbers::NET_READY_MAX;
 
 use super::{
-    dispatch_for, reply_u32, NET_HANDLE_TAG, NET_HANDLE_TAG_MASK, NET_OP_CLOSE, NET_OP_POLL,
+    dispatch_for, reply_u32, NetReply, NET_HANDLE_TAG, NET_HANDLE_TAG_MASK, NET_OP_CLOSE, NET_OP_POLL,
     SOCK_STREAM,
 };
 
@@ -18,6 +22,7 @@ pub(super) struct NetSocketMeta {
     pub(super) blob_id: BlobId,
     net_handle: u32,
     server_run: u32,
+    pub(super) link: Option<usize>,
     pub(super) owner_pid: u32,
     pub(super) sock_type: i32,
     pub(super) is_v6: bool,
@@ -32,6 +37,8 @@ pub(super) struct ResolvedNetSocket {
     pub(super) blob_id: Option<BlobId>,
     net_handle: u32,
     server_run: u32,
+    /// How its bytes go, once it is connected: see `link.rs`.
+    pub(super) link: Option<usize>,
     pub(super) owner_pid: u32,
     pub(super) nonblock: bool,
     pub(super) sock_type: i32,
@@ -51,7 +58,7 @@ fn current_handle(net_handle: u32, server_run: u32) -> Result<u32, i64> {
 
 impl NetSocketMeta {
     pub(super) fn new(blob_id: BlobId, net_handle: u32, server_run: u32, owner_pid: u32, sock_type: i32, is_v6: bool) -> Self {
-        Self { blob_id, net_handle, server_run, owner_pid, sock_type, is_v6, rcv_timeout_ns: 0, snd_timeout_ns: 0 }
+        Self { blob_id, net_handle, server_run, link: None, owner_pid, sock_type, is_v6, rcv_timeout_ns: 0, snd_timeout_ns: 0 }
     }
 
     /// Its number in the `network_server` that runs, or `ECONNRESET` if that one does not know it.
@@ -64,6 +71,7 @@ impl NetSocketMeta {
             blob_id: Some(self.blob_id),
             net_handle: self.net_handle,
             server_run: self.server_run,
+            link: self.link,
             owner_pid: self.owner_pid,
             nonblock,
             sock_type: self.sock_type,
@@ -83,6 +91,18 @@ impl ResolvedNetSocket {
 
     pub(super) const fn server_run(&self) -> u32 {
         self.server_run
+    }
+
+    /// Takes the link that an answer of the server gives. `true` if it was not known.
+    pub(super) fn learn_link(&mut self, reply: &NetReply) -> bool {
+        let Some(link) = reply.link().filter(|&link| self.link != Some(link)) else {
+            return false;
+        };
+        self.link = Some(link);
+        if let Some(meta) = NET_SOCKET_MAP.lock().iter_mut().find(|meta| Some(meta.blob_id) == self.blob_id) {
+            meta.link = self.link;
+        }
+        true
     }
 }
 
@@ -165,6 +185,7 @@ pub(super) fn resolve_net_fd(fd: i32, pid: u32) -> Result<ResolvedNetSocket, i64
             blob_id: None,
             net_handle: raw_handle as u32,
             server_run: super::server_run(),
+            link: None,
             owner_pid: pid,
             nonblock: false,
             sock_type: SOCK_STREAM,
@@ -199,13 +220,43 @@ pub fn on_net_socket_blob_closed(blob_id: BlobId) {
     fs_bridge::notify_io_event(Some(blob_id));
 }
 
+/// `network_server` has something new for these sockets: whoever waits for them asks again.
+pub fn sockets_ready(handles: u64, count: u64) -> Result<(), i64> {
+    if service_class_of(Pid(super::current_pid())) != ServiceClass::NetworkServer {
+        return Err(EPERM);
+    }
+    let mut taken = [0u32; NET_READY_MAX];
+    let taken = usize::try_from(count).ok().and_then(|count| taken.get_mut(..count)).ok_or(EINVAL)?;
+    copy_from_user(taken.as_mut_ptr().cast(), handles as *const u8, core::mem::size_of_val(taken)).map_err(|_| EFAULT)?;
+    let run = super::server_run();
+    for &mut handle in taken {
+        let of_this_one = |meta: &&NetSocketMeta| meta.net_handle == handle && meta.server_run == run;
+        let blob_id = NET_SOCKET_MAP.lock().iter().find(of_this_one).map(|meta| meta.blob_id);
+        if blob_id.is_some() {
+            fs_bridge::notify_io_event(blob_id);
+        }
+    }
+    Ok(())
+}
+
+/// What `poll` says, and how many bytes can be read.
+fn poll(sock: &mut ResolvedNetSocket) -> Result<(u32, usize), i64> {
+    if let Some(answer) = super::link::poll(sock) {
+        return Ok(answer);
+    }
+    let reply = dispatch_for(sock.owner_pid, NET_OP_POLL, sock.handle()?, 0, 0, 0, 0)?;
+    sock.learn_link(&reply);
+    // From now on, only the link says when something comes.
+    Ok(super::link::poll(sock).unwrap_or((reply_u32(&reply, 0), reply_u32(&reply, 4) as usize)))
+}
+
 /// Returns real Linux `poll`/`epoll` readiness bitmask from `network_server`.
 pub fn net_poll_mask_for_blob(blob_id: BlobId) -> u32 {
     let Some(meta) = lookup_net_meta_by_blob(blob_id) else {
         return fs_bridge::EPOLLHUP;
     };
-    match meta.handle().and_then(|handle| dispatch_for(meta.owner_pid, NET_OP_POLL, handle, 0, 0, 0, 0)) {
-        Ok(reply) => reply_u32(&reply, 0),
+    match poll(&mut meta.resolved(false)) {
+        Ok((mask, _)) => mask,
         Err(ECONNRESET) => {
             // Reading and writing say so at once.
             fs_bridge::EPOLLERR | fs_bridge::EPOLLHUP | fs_bridge::EPOLLIN | fs_bridge::EPOLLOUT
@@ -219,8 +270,5 @@ pub fn net_available_bytes_for_blob(blob_id: BlobId) -> usize {
     let Some(meta) = lookup_net_meta_by_blob(blob_id) else {
         return 0;
     };
-    match meta.handle().and_then(|handle| dispatch_for(meta.owner_pid, NET_OP_POLL, handle, 0, 0, 0, 0)) {
-        Ok(reply) => reply_u32(&reply, 4) as usize,
-        Err(_) => 0,
-    }
+    poll(&mut meta.resolved(false)).map_or(0, |(_, waiting)| waiting)
 }

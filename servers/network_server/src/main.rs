@@ -2,7 +2,7 @@
 #![no_main]
 #![allow(dead_code)]
 
-//! network_server V5 -- ExoNet IPC network server + 16 KiB window + 127.0.0.1 loopback + DHCP.
+//! network_server V5 -- ExoNet IPC network server + 64 KiB window + 127.0.0.1 loopback + DHCP.
 
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
@@ -10,7 +10,8 @@ use core::panic::PanicInfo;
 use spin::Mutex;
 
 pub(crate) use exo_network_server::{
-    buf_pool, dhcp, martian, mss, ndp, policy_gate, protocol, routing, socket_table, stats, tcp_store,
+    buf_pool, dhcp, links, loopback_dev, martian, mss, ndp, places, policy_gate, protocol, routing, socket_table, stats, tcp_store,
+    watched,
 };
 
 mod driver_link;
@@ -24,8 +25,8 @@ use driver_link::DriverLink;
 use transient_drain::IsolationState;
 use protocol::{
     parse_driver_ctrl, parse_net_msg, parse_policy_ctrl, parse_raw_call, recv_raw, register_endpoint, send_rpc_reply,
-    send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, RxReadyMsg,
-    TxCompleteMsg, NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY, NET_CTRL_TX_COMPLETE,
+    send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, PacketsMsg,
+    NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY,
     NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW, NET_INLINE_DATA_MAX, NET_OP_ACCEPT,
     NET_OP_BIND, NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME,
     NET_OP_GETSOCKOPT, NET_OP_HANDSHAKE, NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM,
@@ -50,10 +51,12 @@ const DEFAULT_PREFIX_LEN: u8 = 24;
 const DEFAULT_GATEWAY: u32 = 0x0a00_0202;
 const DEFAULT_DNS: u32 = 0x0a00_0203;
 const CONNECT_TIMEOUT_TICKS: u64 = 500; // ~10s at 20ms recv timeout
+/// Packets looked at before anything else is done.
+const PACKETS_AT_ONCE: usize = 64;
 /// Policy refusal reports allowed per second on the debug console.
 const POLICY_LOG_BURST: u32 = 8;
 
-/// 4 KiB-aligned 16 KiB kernel-mediated data transfer window (owned by network_server).
+/// 4 KiB-aligned 64 KiB kernel-mediated data transfer window (owned by network_server).
 /// Ring 0 `net_bridge` copies caller payload into/out of this window under a mutex,
 /// avoiding the 128-byte inline IPC cap without exposing client address spaces to Ring 1.
 #[repr(C, align(4096))]
@@ -94,6 +97,9 @@ struct NetworkService {
     driver: DriverLink,
     device: ExoNetDevice,
     iface: SmoltcpIface,
+    watched: watched::Watched,
+    /// The kernel has refused to wake the programs: it is said once.
+    is_unheard: bool,
     routes: RouteTable,
     dhcp: dhcp::DhcpClient,
     dhcp_last_tx_tick: u64,
@@ -102,6 +108,7 @@ struct NetworkService {
     isolation: IsolationState,
     bootstrapped: bool,
     ticks: u64,
+    last_tick_ms: u64,
     unsupported_msg_ops: u64,
     reported_no_hardware_route: bool,
     pending_arp: PendingArpPacket,
@@ -125,6 +132,8 @@ impl NetworkService {
             driver: DriverLink::empty(),
             device: ExoNetDevice::new(),
             iface: SmoltcpIface::empty(),
+            watched: watched::Watched::new(),
+            is_unheard: false,
             routes: RouteTable::new(),
             dhcp: dhcp::DhcpClient::new(),
             dhcp_last_tx_tick: 0,
@@ -133,6 +142,7 @@ impl NetworkService {
             isolation: IsolationState::new(),
             bootstrapped: false,
             ticks: 0,
+            last_tick_ms: 0,
             unsupported_msg_ops: 0,
             reported_no_hardware_route: false,
             pending_arp: PendingArpPacket::empty(),
@@ -149,7 +159,7 @@ impl NetworkService {
         if self.bootstrapped {
             return;
         }
-        // Demand-fault and zero every page of NET_DATA_WINDOW so all 4 PTEs are present & writable.
+        // Demand-fault and zero every page of NET_DATA_WINDOW so all its PTEs are present & writable.
         unsafe {
             let win = &mut *NET_DATA_WINDOW.buf.get();
             let mut off = 0usize;
@@ -190,8 +200,48 @@ impl NetworkService {
         self.bootstrapped = true;
     }
 
+    /// [`Self::tick`], if there has been none for a while: questions that change nothing must not stop the clocks of
+    /// the connections, whatever their number.
+    fn tick_if_late(&mut self) {
+        const LATE_MS: u64 = 5;
+        if monotonic_ms().saturating_sub(self.last_tick_ms) >= LATE_MS {
+            self.tick();
+        }
+    }
+
     fn tick(&mut self) {
-        self.ticks = self.ticks.saturating_add(1);
+        self.work();
+        self.tell_ready();
+    }
+
+    /// Wakes the programs that wait for a socket that has changed.
+    fn tell_ready(&mut self) {
+        const _: () = assert!(MAX_SOCKETS <= exo_syscall_abi::NET_READY_MAX);
+        let mut handles = [0u32; MAX_SOCKETS];
+        let mut count = 0;
+        let now = |handle| self.sockets.find(handle).map(|(_, snapshot)| self.iface.state_worth_waking(&snapshot));
+        let mut tell = |handle| {
+            if !handles[..count].contains(&handle) {
+                handles[count] = handle;
+                count += 1;
+            }
+        };
+        self.watched.take_new(now, &mut tell);
+        self.iface.publish_links(&self.sockets, &mut tell);
+        if count != 0 {
+            // SAFETY: the kernel reads `count` numbers.
+            let answer = unsafe { exo_syscall_abi::syscall2(exo_syscall_abi::SYS_NET_READY, handles.as_ptr() as u64, count as u64) };
+            if answer < 0 && !self.is_unheard {
+                self.is_unheard = true;
+                debug_errno(b"network_server: the programs wait too long, net_ready says ", answer);
+            }
+        }
+    }
+
+    fn work(&mut self) {
+        self.last_tick_ms = monotonic_ms();
+        // Of 20 ms each, whatever the number of messages.
+        self.ticks = (self.last_tick_ms / 20).max(1);
         // Always pump loopback interface first (even without hardware NIC).
         let _ = self.iface.poll_loopback();
         self.iface.end_closed();
@@ -201,14 +251,14 @@ impl NetworkService {
         self.driver.follow_driver(&mut self.device, &self.pool);
         self.driver.ensure_connected(&self.pool);
         if !self.driver.hardware_ready() {
-            self.driver.flush_released(&mut self.device);
+            self.driver.flush(&mut self.device, &self.pool, true);
             return;
         }
 
         let mut polls = 0usize;
         while self.iface.poll_one(&mut self.device, &self.pool) {
             polls += 1;
-            if polls >= 64 {
+            if polls >= PACKETS_AT_ONCE {
                 break;
             }
         }
@@ -223,8 +273,7 @@ impl NetworkService {
         self.poll_dhcp();
         self.poll_ipv6();
         let _ = self.iface.poll_egress(&mut self.device, &self.pool);
-        self.driver.flush_tx(&mut self.device, &self.pool);
-        self.driver.flush_released(&mut self.device);
+        self.driver.flush(&mut self.device, &self.pool, false);
         self.advance_connecting_sockets();
     }
 
@@ -314,12 +363,13 @@ impl NetworkService {
         write_resolv_conf(v4.into_iter().chain(self.iface.ipv6().into_iter().flat_map(ndp::Autoconf::name_servers)));
     }
 
-    fn flush_released(&mut self) {
-        self.driver.flush_released(&mut self.device);
+    /// Nothing happens now: the driver gets all that it is owed.
+    fn flush_all(&mut self) {
+        self.driver.flush(&mut self.device, &self.pool, true);
     }
 
     fn handle_driver_ctrl(&mut self, ctrl: DriverCtrlMsg) {
-        if !self.driver.is_active_sender(ctrl.sender_pid) {
+        if !self.driver.is_driver(ctrl.sender_pid) {
             return;
         }
         match ctrl.msg_type {
@@ -329,7 +379,6 @@ impl NetworkService {
                         core::ptr::read_unaligned(ctrl.payload.as_ptr() as *const MacReplyMsg)
                     };
                     if msg.opcode == NET_CTRL_MAC_REPLY {
-                        self.driver.set_active_pid(ctrl.sender_pid);
                         self.driver.set_mac(msg.mac);
                         self.dhcp.configure_mac(msg.mac);
                         self.iface.set_mac(msg.mac);
@@ -338,45 +387,29 @@ impl NetworkService {
                 }
             }
             NET_CTRL_RX_READY => {
-                self.driver.set_active_pid(ctrl.sender_pid);
-                if ctrl.payload.len() >= core::mem::size_of::<RxReadyMsg>() {
-                    let msg = unsafe {
-                        core::ptr::read_unaligned(ctrl.payload.as_ptr() as *const RxReadyMsg)
-                    };
-                    if msg.opcode == NET_CTRL_RX_READY {
-                        let count = (msg.count as usize).min(msg.entries.len());
-                        let mut idx = 0usize;
-                        while idx < count {
-                            let entry = msg.entries[idx];
-                            if self.device.push_rx_from_driver(entry.pool_idx, entry.len) {
-                                self.stats.note_rx(entry.len as u64);
-                            } else {
-                                self.stats.note_rx_drop();
-                            }
-                            idx += 1;
-                        }
+                const _: () = assert!(size_of::<PacketsMsg>() <= exo_syscall_abi::IPC_INLINE_PAYLOAD_SIZE);
+                // SAFETY: plain numbers, that fit in the payload.
+                let message = unsafe { ctrl.payload.as_ptr().cast::<PacketsMsg>().read_unaligned() };
+                if message.opcode != NET_CTRL_RX_READY {
+                    return;
+                }
+                for packet in message.packets() {
+                    if self.device.push_rx_from_driver(packet.buffer, packet.len) {
+                        self.stats.note_rx(packet.len as u64);
+                    } else {
+                        self.stats.note_rx_drop();
                     }
                 }
-            }
-            NET_CTRL_TX_COMPLETE => {
-                self.driver.set_active_pid(ctrl.sender_pid);
-                if ctrl.payload.len() >= core::mem::size_of::<TxCompleteMsg>() {
-                    let msg = unsafe {
-                        core::ptr::read_unaligned(ctrl.payload.as_ptr() as *const TxCompleteMsg)
-                    };
-                    if msg.opcode == NET_CTRL_TX_COMPLETE {
-                        let count = (msg.count as usize).min(msg.pool_idx.len());
-                        let mut idx = 0usize;
-                        while idx < count {
-                            self.pool.tx_free(msg.pool_idx[idx]);
-                            idx += 1;
-                        }
-                    }
-                }
+                message.free().iter().for_each(|&buffer| self.pool.tx_return(buffer));
             }
             _ => {}
         }
-        self.tick();
+    }
+
+    /// Whether more packets can be taken from the driver before those that have come are looked at: [`Self::work`]
+    /// looks at `PACKETS_AT_ONCE`.
+    fn has_room_for_packets(&self) -> bool {
+        self.device.rx_depth() + PacketsMsg::PACKETS <= PACKETS_AT_ONCE
     }
 
     fn dispatch(&mut self, msg: NetMsg, data: &[u8]) -> NetReply {
@@ -402,50 +435,76 @@ impl NetworkService {
         }
     }
 
-    fn dispatch_raw_call(
-        &mut self,
-        payload: &[u8],
-    ) -> (NetReply, [u8; NET_INLINE_DATA_MAX], usize) {
+    /// Does what the kernel asks for by the links, without any message.
+    fn serve_links(&mut self) {
+        let (mut inside, mut outside) = (false, false);
+        for number in smoltcp_iface::LINKS.bells.answer() {
+            match self.iface.settle(number) {
+                Some(is_inside) if is_inside => inside = true,
+                Some(_) => outside = true,
+                None => {}
+            }
+        }
+        if inside {
+            let _ = self.iface.poll_loopback();
+        }
+        if outside {
+            let _ = self.iface.poll_egress(&mut self.device, &self.pool);
+            self.driver.flush(&mut self.device, &self.pool, false);
+        }
+        if inside || outside {
+            self.tell_ready();
+        }
+    }
+
+    /// Answers a program. What it asked for goes on in [`Self::after_answer`], once it has its answer.
+    fn dispatch_raw_call(&mut self, payload: &[u8]) -> (NetReply, [u8; NET_INLINE_DATA_MAX], usize) {
         let Some(msg) = parse_net_msg(payload) else {
-            return (
-                NetReply::error(exo_syscall_abi::EINVAL),
-                [0; NET_INLINE_DATA_MAX],
-                0,
-            );
+            return (NetReply::error(exo_syscall_abi::EINVAL), [0; NET_INLINE_DATA_MAX], 0);
         };
-        let data = if payload.len() > core::mem::size_of::<NetMsg>() {
-            &payload[core::mem::size_of::<NetMsg>()..]
-        } else {
-            &[]
+        // What programs have written before asking comes first.
+        self.iface.settle_socket(msg.fd);
+        let (mut reply, data, size) = self.dispatch_with_data(msg, payload);
+        let handle = match msg.opcode {
+            NET_OP_ACCEPT if reply.status >= 0 => reply.status as u32,
+            NET_OP_CONNECT | NET_OP_SENDTO | NET_OP_RECVFROM | NET_OP_POLL => msg.fd,
+            _ => return (reply, data, size),
         };
+        if let Some(number) = self.sockets.find(handle).and_then(|(_, snapshot)| self.iface.link_of(&snapshot)) {
+            reply = reply.with_link(number);
+        }
+        (reply, data, size)
+    }
+
+    fn dispatch_with_data(&mut self, msg: NetMsg, payload: &[u8]) -> (NetReply, [u8; NET_INLINE_DATA_MAX], usize) {
+        let nothing = [0; NET_INLINE_DATA_MAX];
+        let data = payload.get(core::mem::size_of::<NetMsg>()..).unwrap_or(&[]);
         match msg.opcode {
-            NET_OP_SENDTO | NET_OP_SENDMSG => {
-                let reply = self.handle_sendto_data(msg, data);
-                self.tick();
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
-            }
             NET_OP_RECVFROM | NET_OP_RECVMSG => {
-                self.tick();
-                let result = self.handle_recvfrom_data(msg);
-                self.tick();
-                result
+                self.tick_if_late();
+                self.handle_recvfrom_data(msg)
             }
-            NET_OP_POLL => {
-                self.tick();
-                let reply = self.handle_poll(msg);
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
+            NET_OP_POLL | NET_OP_ACCEPT => {
+                self.tick_if_late();
+                (self.dispatch(msg, data), nothing, 0)
             }
-            NET_OP_ACCEPT => {
-                self.tick();
-                let reply = self.handle_accept(msg);
-                self.tick();
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
+            _ => (self.dispatch(msg, data), nothing, 0),
+        }
+    }
+
+    /// Sends, and does all that the last request needs. The program has its answer, and may already run.
+    fn after_answer(&mut self, payload: &[u8], status: i64) {
+        let msg = parse_net_msg(payload);
+        // The program may now sleep until this changes.
+        let waits = |msg: &NetMsg| msg.opcode == NET_OP_POLL || matches!(status, exo_syscall_abi::EAGAIN | exo_syscall_abi::EINPROGRESS);
+        if let Some((place, snapshot)) = msg.filter(waits).and_then(|msg| self.sockets.find(msg.fd)) {
+            self.watched.add(place, snapshot.handle, self.iface.poll_socket(&snapshot));
+        }
+        match msg.map(|msg| msg.opcode) {
+            Some(NET_OP_HANDSHAKE | NET_OP_POLL | NET_OP_GETSOCKNAME | NET_OP_GETPEERNAME | NET_OP_GETSOCKOPT) | None => {
+                self.tick_if_late();
             }
-            _ => {
-                let reply = self.dispatch(msg, data);
-                self.tick();
-                (reply, [0; NET_INLINE_DATA_MAX], 0)
-            }
+            Some(_) => self.tick(),
         }
     }
 
@@ -456,6 +515,7 @@ impl NetworkService {
             .with_u32(0, my_pid)
             .with_u64(8, window_va)
             .with_u32(16, NET_DATA_WINDOW_SIZE as u32)
+            .with_u64(24, &raw const smoltcp_iface::LINKS as u64)
     }
 
     fn handle_poll(&mut self, msg: NetMsg) -> NetReply {
@@ -741,7 +801,7 @@ impl NetworkService {
                     let _ = self.iface.poll_loopback();
                 } else {
                     let _ = self.iface.poll_egress(&mut self.device, &self.pool);
-                    self.driver.flush_tx(&mut self.device, &self.pool);
+                    self.driver.flush(&mut self.device, &self.pool, false);
                 }
 
                 match self.iface.tcp_connect_status(&snapshot) {
@@ -911,7 +971,7 @@ impl NetworkService {
             let _ = self.iface.poll_loopback();
         } else {
             let only_arp_sent = self.iface.poll_egress(&mut self.device, &self.pool);
-            self.driver.flush_tx(&mut self.device, &self.pool);
+            self.driver.flush(&mut self.device, &self.pool, false);
             if only_arp_sent
                 && snapshot.kind != SocketKind::Tcp
                 && !data.is_empty()
@@ -938,7 +998,7 @@ impl NetworkService {
         let mut polls = 0usize;
         while self.iface.poll_one(&mut self.device, &self.pool) {
             polls += 1;
-            if polls >= 64 {
+            if polls >= PACKETS_AT_ONCE {
                 break;
             }
         }
@@ -950,7 +1010,7 @@ impl NetworkService {
             self.pending_arp.active = false;
             let _ = self.iface.send_socket_data(&snap, &pbuf[..plen]);
             let _ = self.iface.poll_egress(&mut self.device, &self.pool);
-            self.driver.flush_tx(&mut self.device, &self.pool);
+            self.driver.flush(&mut self.device, &self.pool, false);
         }
 
         let before = match self.sockets.snapshot_owned(msg.sender_pid, msg.fd) {
@@ -1013,7 +1073,7 @@ impl NetworkService {
             Ok(snapshot) => {
                 self.iface
                     .shutdown_tcp(&snapshot, how, &mut self.device, &self.pool);
-                self.driver.flush_tx(&mut self.device, &self.pool);
+                self.driver.flush(&mut self.device, &self.pool, false);
                 socket_reply(0, &snapshot)
             }
             Err(err) => NetReply::error(err),
@@ -1083,7 +1143,7 @@ impl NetworkService {
             Ok(snapshot) => {
                 self.iface
                     .close_socket_graceful(&snapshot, &mut self.device, &self.pool);
-                self.driver.flush_tx(&mut self.device, &self.pool);
+                self.driver.flush(&mut self.device, &self.pool, false);
                 socket_reply(0, &snapshot)
             }
             Err(err) => NetReply::error(err),
@@ -1096,29 +1156,60 @@ static NETWORK_SERVICE: Mutex<NetworkService> = Mutex::new(NetworkService::new()
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     register_endpoint();
+    smoltcp_iface::read_clock();
+    if let Err(errno) = smoltcp_iface::make_tcp_memory() {
+        debug_errno(b"network_server: no memory for the connections, errno ", errno);
+        // `init` starts it again.
+        panic!("no memory");
+    }
     {
         let mut service = NETWORK_SERVICE.lock();
         service.sockets.set_port_secret(smoltcp_iface::random_u64());
         service.bootstrap();
     }
 
+
     let mut raw = [0u8; RAW_MSG_SIZE];
+    // The driver has said something, and what it needs is not done yet. Its next messages first: all the rest is done
+    // once for all of them.
+    let mut is_behind = false;
     loop {
-        let n = match recv_raw(&mut raw) {
-            Ok(n) => n,
-            Err(_) => {
-                let mut service = NETWORK_SERVICE.lock();
-                service.tick();
-                service.flush_released();
-                continue;
+        if !is_behind {
+            NETWORK_SERVICE.lock().serve_links();
+        }
+        // A message does not wait behind links that never stop ringing.
+        let may_sleep = !is_behind && smoltcp_iface::LINKS.bells.sleep();
+        let received = recv_raw(&mut raw, may_sleep);
+        smoltcp_iface::LINKS.bells.wake();
+        // An error of the kernel: nothing has come.
+        let n = received.unwrap_or(0);
+        if n == 0 || raw[..n] == *exo_syscall_abi::LINK_BELL {
+            smoltcp_iface::read_clock();
+            let mut service = NETWORK_SERVICE.lock();
+            let is_quiet = n == 0 && may_sleep;
+            if core::mem::take(&mut is_behind) || is_quiet { service.tick() } else { service.tick_if_late() }
+            if is_quiet {
+                service.flush_all();
             }
-        };
-        if n == 0 {
-            NETWORK_SERVICE.lock().tick();
             continue;
         }
 
-        if let Some(call) = parse_raw_call(&raw[..n]) {
+        let call = parse_raw_call(&raw[..n]);
+        if let Some(ctrl) = parse_driver_ctrl(&raw[..n]).filter(|_| call.is_none()) {
+            let mut service = NETWORK_SERVICE.lock();
+            service.handle_driver_ctrl(ctrl);
+            is_behind = service.has_room_for_packets();
+            if !is_behind {
+                smoltcp_iface::read_clock();
+                service.tick();
+            }
+            continue;
+        }
+        smoltcp_iface::read_clock();
+        if core::mem::take(&mut is_behind) {
+            NETWORK_SERVICE.lock().tick();
+        }
+        if let Some(call) = call {
             let (reply, data, data_len) = {
                 let mut service = NETWORK_SERVICE.lock();
                 service.dispatch_raw_call(call.payload)
@@ -1128,26 +1219,18 @@ pub extern "C" fn _start() -> ! {
             } else {
                 send_rpc_reply_with_data(call.reply_ep, call.cookie, &reply, &data[..data_len])
             };
+            NETWORK_SERVICE.lock().after_answer(call.payload, reply.status);
         } else if let Some(ctrl) = parse_policy_ctrl(&raw[..n]) {
             NETWORK_SERVICE.lock().handle_policy_ctrl(ctrl);
-        } else if let Some(ctrl) = parse_driver_ctrl(&raw[..n]) {
-            NETWORK_SERVICE.lock().handle_driver_ctrl(ctrl);
         } else {
             NETWORK_SERVICE.lock().tick();
         }
     }
 }
 
+/// The time when the last message arrived.
 fn monotonic_ms() -> u64 {
-    let mut ts = [0i64; 2];
-    // SAFETY: `ts` is a valid, writable 16-byte `timespec` on the stack.
-    let rc = unsafe {
-        exo_syscall_abi::syscall2(exo_syscall_abi::SYS_CLOCK_GETTIME, 1, ts.as_mut_ptr() as u64)
-    };
-    if rc != 0 || ts[0] < 0 || ts[1] < 0 {
-        return 0;
-    }
-    (ts[0] as u64).saturating_mul(1_000).saturating_add(ts[1] as u64 / 1_000_000)
+    smoltcp_iface::now_ms()
 }
 
 /// A line of the journal, cut if it is too long.

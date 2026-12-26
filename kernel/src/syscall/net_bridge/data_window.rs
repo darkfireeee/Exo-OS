@@ -1,4 +1,4 @@
-//! # syscall/net_bridge/data_window.rs — Ring 0 <-> `network_server` 16 KiB `NET_DATA_WINDOW`
+//! # syscall/net_bridge/data_window.rs — Ring 0 <-> `network_server` 64 KiB `NET_DATA_WINDOW`
 
 use spin::Mutex;
 
@@ -34,6 +34,7 @@ pub(super) fn ensure_net_data_window() -> Option<ServerWindow> {
     }
     let window = ServerWindow::new(reply_u32(&reply, 0), reply_u64(&reply, 8), len)?;
     *NET_DATA_WINDOW_CACHE.lock() = Some(window);
+    super::link::open(reply_u32(&reply, 0), reply_u64(&reply, 24));
     Some(window)
 }
 
