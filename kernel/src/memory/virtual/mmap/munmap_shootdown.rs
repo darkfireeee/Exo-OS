@@ -77,13 +77,16 @@ pub fn do_munmap_range_in_as(
     Ok(())
 }
 
-fn unmap_and_shootdown_range(
+/// Takes the pages of the range away. Those that only this program had go back to the machine.
+pub(super) fn unmap_and_shootdown_range(
     user_as: &UserAddressSpace,
     range_start: VirtAddr,
     range_end: VirtAddr,
     vma_backing: VmaBacking,
 ) {
     const BATCH: usize = 64; // 64 × 4 KiB = 256 KiB per batch
+    /// What a table of pages covers.
+    const TABLE: u64 = 1 << 21;
 
     let mut cursor = range_start.as_u64();
     while cursor < range_end.as_u64() {
@@ -101,6 +104,14 @@ fn unmap_and_shootdown_range(
 
             while cursor < range_end.as_u64() && count < BATCH {
                 let va = VirtAddr::new(cursor);
+                if cursor == first || cursor.is_multiple_of(TABLE) {
+                    // A program may reserve far more than it uses, and the whole machine waits for this.
+                    let next = walker.next_table(va).min(range_end.as_u64());
+                    if next > cursor {
+                        cursor = next;
+                        continue;
+                    }
+                }
                 let is_pinned = crate::memory::virt::page_table::PageTableEntry::from_raw(
                     walker.read_pte_raw(va),
                 )
@@ -133,7 +144,8 @@ fn unmap_and_shootdown_range(
             }
         }
 
-        if vma_backing == VmaBacking::Anonymous {
+        // Each program has its own pages of what it runs (`File`).
+        if matches!(vma_backing, VmaBacking::Anonymous | VmaBacking::File) {
             for i in 0..count {
                 if pinned[i] {
                     continue;

@@ -100,6 +100,11 @@ pub unsafe fn flush_all_including_global() {
 pub unsafe fn flush_range(start: VirtAddr, end: VirtAddr) {
     let mut addr = start.as_u64() & !(PAGE_SIZE as u64 - 1);
     let end_addr = (end.as_u64() + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+    // Page by page, a large area would stop the machine for seconds. Those of programs are never global.
+    const ONE_BY_ONE: u64 = 512 * PAGE_SIZE as u64;
+    if end_addr.saturating_sub(addr) > ONE_BY_ONE && end_addr <= crate::memory::core::layout::USER_END.as_u64() {
+        return flush_all();
+    }
     while addr < end_addr {
         invlpg(VirtAddr::new(addr));
         addr += PAGE_SIZE as u64;

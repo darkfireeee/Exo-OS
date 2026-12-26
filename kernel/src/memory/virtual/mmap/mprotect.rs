@@ -134,6 +134,14 @@ pub(super) fn do_mprotect_in_as_inner(
             let mut pt_cursor = sub_start.as_u64();
             while pt_cursor < sub_end.as_u64() {
                 let va = VirtAddr::new(pt_cursor);
+                if pt_cursor == sub_start.as_u64() || pt_cursor.is_multiple_of(1 << 21) {
+                    // Nothing there yet: the new rights are those of the area, that every fault looks at first.
+                    let next = walker.next_table(va);
+                    if next > pt_cursor {
+                        pt_cursor = next;
+                        continue;
+                    }
+                }
                 let old_raw = walker.read_pte_raw(va);
                 let old_entry =
                     crate::memory::virt::page_table::PageTableEntry::from_raw(old_raw);
