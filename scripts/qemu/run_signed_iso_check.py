@@ -90,6 +90,13 @@ def main() -> int:
                 for path, text in (("exoshield/test.conf", "promises=0x1"), ("exonet/test.conf", "good"), ("exo-desktop/test.conf", "light")):
                     out = vm.run(f"cat /etc/{path}")
                     check(f"signed disk: /etc/{path} is read", last_line(out) == text, out)
+                # `admin` answers "New password" or "Password of", whichever is asked.
+                asked = []
+                for _ in range(2):
+                    start = len(vm.log())
+                    out = vm.admin("settings id")
+                    asked.append((vm.log()[start:].count(b"New password"), "uid=" in out))
+                check("the administrator has one password, that nobody else chooses again", asked == [(1, True), (0, True)], str(asked))
             with Machine(args.iso, disk("settings", settings_changed)) as vm:
                 vm.boot()
                 for path in ("exoshield/test.conf", "exonet/added.conf"):

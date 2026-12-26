@@ -95,7 +95,7 @@ def main() -> int:
                 text = dialogue(vm, "admin settings id", [(b"New password", GOOD), (b"Again", GOOD)], b"uid=")
                 check("the first administrator chooses a password, and stays the same user", "uid=1000(user)" in text, text)
                 check("the password is not shown", GOOD not in text and "correct" not in text, text)
-                refused(vm, "the password file", "cat /etc/exo/admin.key")
+                refused(vm, "the password file", "cat /var/lib/exo/admin.key")
                 text = dialogue(vm, "admin settings touch /etc/by-admin", ask, b"exosh:")
                 allowed(vm, "a token for the settings changes them", "ls /etc", "by-admin")
                 refused(vm, "the same file for the user, afterwards", "rm /etc/by-admin")
@@ -106,14 +106,14 @@ def main() -> int:
                     ("a program with the right on the settings", "settings touch /bin/evil"),
                     ("a setting with the right on the programs", "programs touch /etc/evil"),
                     ("a program of the system, with either", "programs touch /sbin/evil"),
-                    ("the password file, with the right on the settings", "settings cat /etc/exo/admin.key"),
+                    ("the password file, with the right on the settings", "settings cat /var/lib/exo/admin.key"),
                     ("the random seed", "settings cat /var/lib/random-seed"),
                     ("the end of a server", "programs /bin/kill 64"),
                     ("the network", "settings ping 127.0.0.1"),
                     ("the log, with the right on the settings", "settings cat /var/log/system.log"),
                     ("a change of the log, with the right to read it", "log touch /var/log/system.log.old"),
                     ("the end of the log", "log rm /var/log/system.log"),
-                    ("the password file, with the right on the log", "log cat /etc/exo/admin.key"),
+                    ("the password file, with the right on the log", "log cat /var/lib/exo/admin.key"),
                 ):
                     text = dialogue(vm, f"admin {command}", ask, b"exosh:")
                     check(f"refused to the administrator: {name}", "errno" in text, text)

@@ -12,8 +12,9 @@ use argon2::Block;
 use exo_init_server::service_table::SESSION_USER;
 use exo_init_server::admin::{read_request, Record, Tries, BLOCKS, RECORD_SIZE};
 
-const FILE: &[u8] = b"/etc/exo/admin.key\0";
-const FOLDER: &[u8] = b"/etc/exo\0";
+/// Not in `/etc/exo`: with a signed system, only what was signed is read there, and the password would be forgotten.
+const FILE: &[u8] = b"/var/lib/exo/admin.key\0";
+const FOLDER: &[u8] = b"/var/lib/exo\0";
 const SHELL: &[u8] = b"/bin/exosh\0";
 const TERMINAL: &[u8] = b"/dev/tty\0";
 const TIOCSPGRP: u64 = 0x5410;
@@ -31,18 +32,24 @@ fn call(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     unsafe { syscall::syscall3(nr, a, b, c) }
 }
 
-fn record() -> Option<Record> {
+/// `Ok(None)`: this machine has no administrator yet. One whose record cannot be read has one: nobody else takes the place.
+fn record() -> Result<Option<Record>, i64> {
     const O_NOFOLLOW: u64 = 0o400_000;
-    let file = call(syscall::SYS_OPEN, FILE.as_ptr() as u64, O_NOFOLLOW, 0);
+    let file = match call(syscall::SYS_OPEN, FILE.as_ptr() as u64, O_NOFOLLOW, 0) {
+        syscall::ENOENT => return Ok(None),
+        error @ ..0 => return Err(error),
+        file => file as u64,
+    };
     let mut bytes = [0u8; RECORD_SIZE];
-    let size = call(syscall::SYS_READ, u64::try_from(file).ok()?, bytes.as_mut_ptr() as u64, RECORD_SIZE as u64);
-    call(syscall::SYS_CLOSE, file as u64, 0, 0);
-    (size == RECORD_SIZE as i64).then(|| Record::from_bytes(&bytes)).flatten()
+    let size = call(syscall::SYS_READ, file, bytes.as_mut_ptr() as u64, RECORD_SIZE as u64);
+    call(syscall::SYS_CLOSE, file, 0, 0);
+    let record = Record::from_bytes(&bytes).filter(|_| size == RECORD_SIZE as i64);
+    record.map(Some).ok_or(syscall::EIO)
 }
 
 fn keep(record: &Record) -> i64 {
     const NEW: u64 = 1 | 0o100 | 0o1000 | 0o400_000;
-    call(syscall::SYS_MKDIR, FOLDER.as_ptr() as u64, 0o755, 0);
+    call(syscall::SYS_MKDIR, FOLDER.as_ptr() as u64, 0o700, 0);
     let file = call(syscall::SYS_OPEN, FILE.as_ptr() as u64, NEW, 0o600);
     if file < 0 {
         return file;
@@ -74,7 +81,7 @@ fn with_memory<T>(work: impl FnOnce(&mut [Block]) -> T) -> Result<T, i64> {
 
 /// Checks a password. `Ok(false)`: there is none yet.
 fn check(password: &[u8]) -> Result<bool, i64> {
-    let Some(record) = record() else { return Ok(false) };
+    let Some(record) = record()? else { return Ok(false) };
     if password.is_empty() {
         // Only asks whether there is one: not a try.
         return Err(syscall::EACCES);
