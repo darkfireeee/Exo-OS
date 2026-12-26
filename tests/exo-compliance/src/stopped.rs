@@ -66,6 +66,9 @@ fn until(counters: &[AtomicU64; THREADS], expected: bool) -> Result<(), String> 
 /// Whoever waits for somebody that is not their child has an answer at once. A shell did it, and never came back.
 fn nobody_waits_for_nobody() -> Result<(), String> {
     const ECHILD: i64 = -10;
+    let shared = Shared::new()?;
+    // Where it is, for the one that finds it too long.
+    let step = |number: u64| shared.word(0).store(number, Ordering::Relaxed);
     let own = child(|| {
         let ended = match child(|| 0) {
             Ok(pid) => pid as i64,
@@ -78,9 +81,11 @@ fn nobody_waits_for_nobody() -> Result<(), String> {
         }) else {
             return 1;
         };
+        step(1);
         if wait4(ended, 0).0 != ended {
             return 2;
         }
+        step(2);
         for nobody in [ended, 1, i64::from(std::process::id()), 32_000, -ended, -32_000] {
             for options in [0, UNTRACED, NOHANG, CONTINUED] {
                 if wait4(nobody, options).0 != ECHILD {
@@ -88,7 +93,9 @@ fn nobody_waits_for_nobody() -> Result<(), String> {
                 }
             }
         }
+        step(3);
         kill(other as i64, SIGKILL);
+        step(4);
         i32::from(wait4(-1, 0).0 != other as i64 || wait4(-1, 0).0 != ECHILD) * 4
     })? as i64;
     let end = Instant::now() + Duration::from_secs(6);
@@ -98,7 +105,7 @@ fn nobody_waits_for_nobody() -> Result<(), String> {
             (0, _) => {
                 kill(own, SIGKILL);
                 wait4(own, 0);
-                return Err("it waits for ever for somebody that is not its child".into());
+                return Err(format!("it waits for ever, at step {}", shared.word(0).load(Ordering::Relaxed)));
             }
             (_, 0) => return Ok(()),
             other => return Err(format!("somebody that is not a child: {other:x?}")),
@@ -106,8 +113,34 @@ fn nobody_waits_for_nobody() -> Result<(), String> {
     }
 }
 
+/// A program that is killed just before it goes to sleep dies at once, and not when it wakes up.
+fn whoever_goes_to_sleep_still_dies() -> Result<(), String> {
+    const SLEEP: Duration = Duration::from_secs(4);
+    let shared = Shared::new()?;
+    let slowest = (0..150u32).try_fold(Duration::ZERO, |slowest, turn| {
+        let ready = shared.word(0);
+        ready.store(0, Ordering::Release);
+        let pid = child(|| {
+            ready.store(1, Ordering::Release);
+            // Each time a little later, around the moment when it falls asleep.
+            (0..turn * 40).for_each(|_| std::hint::spin_loop());
+            std::thread::sleep(SLEEP);
+            0
+        })? as i64;
+        while ready.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        let start = Instant::now();
+        kill(pid, SIGKILL);
+        wait4(pid, 0);
+        Ok::<_, String>(slowest.max(start.elapsed()))
+    })?;
+    if slowest < SLEEP / 2 { Ok(()) } else { Err(format!("killed just before it sleeps, a program lives {slowest:?} more")) }
+}
+
 pub fn run() -> Result<(), String> {
     nobody_waits_for_nobody()?;
+    whoever_goes_to_sleep_still_dies()?;
     let shared = Shared::new()?;
     // SAFETY: the first words of a page that lives as long as this program.
     let counters = unsafe { &*(&raw const *shared.word(0)).cast::<[AtomicU64; THREADS]>() };

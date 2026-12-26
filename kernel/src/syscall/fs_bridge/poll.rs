@@ -162,7 +162,7 @@ pub fn wait_for_event(
     };
 
     let ok = crate::scheduler::timer::sleep::sleep_ns_if(slice, || {
-        IO_WAIT_GEN.load(Ordering::Acquire) == observed_gen
+        IO_WAIT_GEN.load(Ordering::Acquire) == observed_gen && !crate::scheduler::timer::sleep::is_interrupted()
     });
 
     {
@@ -646,13 +646,13 @@ pub fn fs_poll_ns(
         match timeout_ns {
             Some(0) => return Ok(0),
             Some(ns) => {
-                if !crate::scheduler::timer::sleep::sleep_ns(ns) {
+                if !crate::scheduler::timer::sleep::sleep_ns_if(ns, || !crate::scheduler::timer::sleep::is_interrupted()) {
                     return Err(FsBridgeError::Interrupted);
                 }
                 return Ok(0);
             }
             None => loop {
-                if !crate::scheduler::timer::sleep::sleep_ns(1_000_000_000) {
+                if !crate::scheduler::timer::sleep::sleep_ns_if(1_000_000_000, || !crate::scheduler::timer::sleep::is_interrupted()) {
                     return Err(FsBridgeError::Interrupted);
                 }
             },

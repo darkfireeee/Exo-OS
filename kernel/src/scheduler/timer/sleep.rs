@@ -153,6 +153,21 @@ pub fn sleep_until_ns_if<F: FnOnce() -> bool>(target_ns: u64, should_sleep: F) -
     }
 }
 
+/// Same thing for a program that asks to sleep: a signal that came just before ends it as well as one that comes meanwhile.
+/// Otherwise, a program that is killed at that moment only dies at the end of its sleep.
+///
+/// The kernel itself may have to sleep whatever the signals are: it uses the others.
+pub fn sleep_until_ns_or_signal(target_ns: u64) -> bool {
+    sleep_until_ns_if(target_ns, || !is_interrupted())
+}
+
+/// Whether the current thread has a signal to look at.
+pub fn is_interrupted() -> bool {
+    let tcb = current_thread_raw();
+    // SAFETY: the thread that runs here, if there is one.
+    !tcb.is_null() && unsafe { &*tcb }.has_signal_pending()
+}
+
 /// Sleep for a relative duration in nanoseconds only while `should_sleep()` returns `true`.
 #[inline]
 pub fn sleep_ns_if<F: FnOnce() -> bool>(duration_ns: u64, should_sleep: F) -> bool {

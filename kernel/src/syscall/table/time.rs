@@ -33,7 +33,7 @@ pub fn sys_nanosleep(req_ptr: u64, rem_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u64);
     let deadline_ns = crate::scheduler::timer::monotonic_ns().saturating_add(ns);
-    if !crate::scheduler::timer::sleep_until_ns(deadline_ns) {
+    if !crate::scheduler::timer::sleep::sleep_until_ns_or_signal(deadline_ns) {
         if rem_ptr != 0 {
             let now = crate::scheduler::timer::monotonic_ns();
             let rem_ns = deadline_ns.saturating_sub(now);
@@ -98,7 +98,7 @@ pub fn sys_clock_nanosleep(
     } else {
         target_ns
     };
-    if !crate::scheduler::timer::sleep_until_ns(mono_target_ns) {
+    if !crate::scheduler::timer::sleep::sleep_until_ns_or_signal(mono_target_ns) {
         return EINTR;
     }
     let _ = rem_ptr;
