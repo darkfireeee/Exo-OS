@@ -246,7 +246,9 @@ def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
 def full_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
     """Programs are told that the disk is full while they write, and whatever they were not told about is kept."""
     disk, bad = work / "full.img", []
-    make_disk(rootfs, disk, {}, 64 << 20)
+    # Room for the system and for two copies of its programs, never for three.
+    system, copies = (sum(path.stat().st_size for path in folder.rglob("*") if path.is_file()) for folder in (rootfs, rootfs / "bin"))
+    make_disk(rootfs, disk, {}, (system * 11 // 10 + copies * 5 // 2 >> 20) + 1 << 20)
     programs = {path.name: "{} {} {}".format(*counts(path.read_bytes())) for path in (rootfs / "bin").iterdir()}
     refused: dict[int, set[str]] = {}
     with Machine(iso, disk, bus=bus) as vm:
