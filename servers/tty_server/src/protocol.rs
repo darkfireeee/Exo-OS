@@ -80,25 +80,7 @@ pub const fn is_kernel_ephemeral_reply_endpoint(endpoint: u64) -> bool {
     (endpoint & (1u64 << 63)) != 0
 }
 
-/// Validates that a direct userspace `reply_endpoint` belongs to `sender_pid` (or is `0`).
-///
-/// Prevents cross-PID reply injection into static Ring 1 endpoints (`init_server = 1`,
-/// `fb_server = 20`, etc.).
-#[inline]
-pub const fn validate_reply_endpoint(sender_pid: u32, reply_endpoint: u64) -> bool {
-    if reply_endpoint == 0 {
-        return true;
-    }
-    if sender_pid == 0 {
-        return false;
-    }
-    let hi_pid = (reply_endpoint >> 32) as u32;
-    if hi_pid != 0 {
-        hi_pid == sender_pid
-    } else {
-        reply_endpoint == sender_pid as u64
-    }
-}
+pub use syscall::validate_reply_endpoint;
 
 /// Parses a `RawCallHeader` framing a Ring 0 `call_raw` payload.
 ///

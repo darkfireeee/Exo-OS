@@ -1,4 +1,4 @@
-//! Wayland wire protocol state machine and `/run/wayland-0` socket listener.
+//! Wayland wire protocol state machine and `/run/user/wayland-0` socket listener.
 
 use crate::fb_grant_client::{submit_damage_to_fb_server, FbSurfaceGrant};
 use crate::shm_pool::{
@@ -631,9 +631,8 @@ pub fn dispatch_client_messages(
 }
 
 pub fn bind_wayland_listener() -> Option<i32> {
-    let run_dir = b"/run\0";
-    let _ = unsafe { syscall::syscall2(syscall::SYS_MKDIR, run_dir.as_ptr() as u64, 0o755) };
-    let sock_path = b"/run/wayland-0\0";
+    // The directory belongs to the user of the session: `init` makes it.
+    let sock_path = b"/run/user/wayland-0\0";
     let _ = unsafe { syscall::syscall1(syscall::SYS_UNLINK, sock_path.as_ptr() as u64) };
 
     let lfd = unsafe {

@@ -66,7 +66,6 @@ impl SettingsApp {
         if let Some(ref rep) = self.last_net_diag {
             let rows = [
                 (rep.loopback_ok, format!("IP {} • Loopback : {}", rep.local_ip, rep.loopback_ms)),
-                (rep.gateway_ok, format!("Passerelle {} : {}", rep.gateway_ip, rep.gateway_ms)),
                 (rep.dns_ok, format!("DNS {} : {}", rep.dns_ip, rep.dns_detail)),
                 (rep.external_ok, format!("Internet externe : {}", rep.external_detail)),
             ];

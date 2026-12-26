@@ -8,12 +8,9 @@ use exo_syscall_abi as syscall;
 #[derive(Clone, Debug, Default)]
 pub struct NetDiagReport {
     pub local_ip: String,
-    pub gateway_ip: String,
     pub dns_ip: String,
     pub loopback_ok: bool,
     pub loopback_ms: String,
-    pub gateway_ok: bool,
-    pub gateway_ms: String,
     pub dns_ok: bool,
     pub dns_detail: String,
     pub external_ok: bool,
@@ -483,17 +480,19 @@ pub fn run_ping_command(target: &str, count: usize) -> Vec<(String, u8)> {
     out
 }
 
+/// The address that this machine has for the others. Nothing is sent: only a route is asked for.
+pub fn own_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:53").ok()?;
+    socket.local_addr().ok().map(|address| address.ip()).filter(|address| !address.is_unspecified())
+}
+
 /// Complete live ExoNet diagnostic used by Settings ("Tester ExoNet") and Terminal (`nettest`).
 pub fn run_full_net_diagnostic() -> NetDiagReport {
     let dns = read_dns_server();
     let ident = ((now_ns() >> 3) as u16).max(1);
 
     let (loopback_ok, loopback_ms) = match icmp_echo_once([127, 0, 0, 1], ident, 1, 250) {
-        Ok((us, _)) => (true, fmt_ms(us)),
-        Err(e) => (false, format!("err {}", e)),
-    };
-
-    let (gateway_ok, gateway_ms) = match icmp_echo_once([10, 0, 2, 2], ident.wrapping_add(1), 1, 400) {
         Ok((us, _)) => (true, fmt_ms(us)),
         Err(e) => (false, format!("err {}", e)),
     };
@@ -515,23 +514,18 @@ pub fn run_full_net_diagnostic() -> NetDiagReport {
     };
 
     let summary = if external_ok && dns_ok {
-        format!("Internet OK • Passerelle {} • {}", gateway_ms, external_detail)
-    } else if gateway_ok {
-        format!("Passerelle 10.0.2.2 OK ({}) • Externe : {}", gateway_ms, external_detail)
+        format!("Internet OK • {}", external_detail)
     } else if loopback_ok {
-        format!("Loopback OK ({}) • Aucune passerelle matérielle joignable", loopback_ms)
+        format!("Loopback OK ({}) • Externe : {}", loopback_ms, external_detail)
     } else {
         String::from("Pile ExoNet hors ligne")
     };
 
     NetDiagReport {
-        local_ip: String::from("10.0.2.15/24"),
-        gateway_ip: String::from("10.0.2.2"),
+        local_ip: own_address().map_or_else(|| String::from("aucune"), |address| address.to_string()),
         dns_ip: fmt_ipv4(dns),
         loopback_ok,
         loopback_ms,
-        gateway_ok,
-        gateway_ms,
         dns_ok,
         dns_detail,
         external_ok,

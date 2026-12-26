@@ -154,35 +154,6 @@ pub fn recv_input_event_timeout(input_ep: u64, timeout_ms_even: u64) -> Option<s
     }
 }
 
-/// Request an authorized system Reboot (`reboot = true`) or PowerOff (`reboot = false`) via PID 1 `init_server`.
-pub fn request_init_power_action(pid: u32, reboot: bool) {
-    const INIT_SERVER_ENDPOINT: u64 = 1;
-    const INIT_MSG_POWER_ACTION: u32 = 10;
-    #[repr(C)]
-    struct InitPowerReq {
-        sender_pid: u32,
-        msg_type: u32,
-        payload: [u8; syscall::IPC_INLINE_PAYLOAD_SIZE],
-    }
-    let mut req = InitPowerReq {
-        sender_pid: pid,
-        msg_type: INIT_MSG_POWER_ACTION,
-        payload: [0u8; syscall::IPC_INLINE_PAYLOAD_SIZE],
-    };
-    req.payload[0] = if reboot { 1 } else { 2 };
-    unsafe {
-        let _ = syscall::syscall6(
-            syscall::SYS_IPC_SEND,
-            INIT_SERVER_ENDPOINT,
-            &req as *const InitPowerReq as u64,
-            core::mem::size_of::<InitPowerReq>() as u64,
-            syscall::IPC_FLAG_TIMEOUT | 200,
-            0,
-            0,
-        );
-    }
-}
-
 fn fb_rpc(reply_ep: u64, req: &syscall::FbRequest) -> Option<syscall::FbReply> {
     // Drain any stale reply left in our mailbox before issuing a synchronous request.
     let mut stale = syscall::FbReply::default();

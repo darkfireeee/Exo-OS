@@ -3,7 +3,7 @@
 
 //! # `fb_server` — Stratum 1 Framebuffer MMIO Guardian & Emergency Display Server (Endpoint `20`)
 //!
-//! Full Wayland wire & `/run/wayland-0` socket serving live exclusively in Stratum 2
+//! Full Wayland wire & `/run/user/wayland-0` socket serving live exclusively in Stratum 2
 //! (`servers/exo_compositor`). This binary wraps `exo_fb_server::FbService` in a
 //! single-threaded event loop with atomic shadow-buffer scanout and bounded IPC replies.
 
@@ -599,8 +599,12 @@ pub extern "C" fn _start() -> ! {
     let mut input_endpoint = register_input_stream(self_pid);
     let mut last_clock_min = desktop::current_rtc_minute();
     let mut req = syscall::FbRequest::zeroed();
+    let mut input_watch = syscall::ServerWatch::new(syscall::INPUT_SERVER_ENDPOINT);
 
     loop {
+        if input_watch.has_restarted() {
+            input_endpoint = None;
+        }
         if input_endpoint.is_none() {
             input_endpoint = register_input_stream(self_pid);
         }

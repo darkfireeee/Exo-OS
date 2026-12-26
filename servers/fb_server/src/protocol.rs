@@ -47,25 +47,7 @@ pub const fn reply_error(status: i64) -> syscall::FbReply {
     }
 }
 
-/// Validates that `reply_endpoint` belongs to `sender_pid` (or is `0` for fire-and-forget).
-///
-/// Prevents a malicious caller from spoofing another service's mailbox (e.g. `init_server`
-/// endpoint `1` or `fb_server` endpoint `20`) to inject forged `FbReply` packets.
-#[inline]
-pub const fn validate_reply_endpoint(sender_pid: u32, reply_endpoint: u64) -> bool {
-    if reply_endpoint == 0 {
-        return true;
-    }
-    if sender_pid == 0 {
-        return false;
-    }
-    let packed_pid = (reply_endpoint >> 32) as u32;
-    if packed_pid != 0 {
-        packed_pid == sender_pid
-    } else {
-        reply_endpoint == sender_pid as u64
-    }
-}
+pub use syscall::validate_reply_endpoint;
 
 /// Returns the cached runtime PID of `fb_server`, querying `SYS_GETPID` once.
 pub fn current_pid() -> u32 {

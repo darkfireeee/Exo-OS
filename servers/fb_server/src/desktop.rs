@@ -171,8 +171,8 @@ static CAT_ALL_APPS: [KickoffItem; 8] = [
         action: KickoffAction::RunCmd(b"exo doctor\n"),
     },
     KickoffItem {
-        title: b"ExoShield NGAV Audit",
-        subtitle: b"Inspect 67-edge policy & MAC rules",
+        title: b"ExoShield",
+        subtitle: b"Programs refused and confined",
         icon: 6,
         action: KickoffAction::RunCmd(b"exo shield\n"),
     },

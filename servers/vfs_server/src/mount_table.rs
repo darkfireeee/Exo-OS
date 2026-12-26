@@ -1,6 +1,5 @@
-//! Pure mount table, FNV-32 path hashing, and VFS access-control helpers for `vfs_server`.
+//! What is mounted where: a table of names, that only `init` changes.
 
-use crate::compat;
 use exo_syscall_abi as syscall;
 
 pub const MAX_MOUNTS: usize = 32;
@@ -19,10 +18,10 @@ pub enum FsType {
 impl FsType {
     pub fn from_wire(value: u8) -> Option<Self> {
         match value {
-            compat::FS_EXOFS => Some(Self::ExoFs),
-            compat::FS_PROCFS => Some(Self::ProcFs),
-            compat::FS_SYSFS => Some(Self::SysFs),
-            compat::FS_DEVFS => Some(Self::DevFs),
+            1 => Some(Self::ExoFs),
+            2 => Some(Self::ProcFs),
+            3 => Some(Self::SysFs),
+            4 => Some(Self::DevFs),
             _ => None,
         }
     }
@@ -57,53 +56,6 @@ pub fn fnv32(s: &[u8]) -> u32 {
         h = h.wrapping_mul(16777619).wrapping_add(b as u32);
     }
     h
-}
-
-/// FIX-10: Strict VFS IPC write authorization.
-/// Removes the insecure `sender_pid >= 10` and static `sender_pid == 5` wildcards:
-/// only `init_server` (PID 1) or a kernel-attested `VfsServer`/`InitServer` may
-/// issue direct VFS IPC mutations (Ring 3 apps use kernel POSIX syscalls enforced
-/// by `fs_bridge` UID/mode/Zero-Trust rules).
-#[inline]
-pub const fn check_vfs_write_access_with_class(sender_pid: u32, service_class: u8) -> bool {
-    sender_pid == 1
-        || service_class == syscall::SVC_INIT_SERVER
-        || service_class == syscall::SVC_VFS_SERVER
-}
-
-/// Pure static predicate (host-testable without syscalls): only PID 1 is authorized
-/// without a kernel-attested `ServiceClass`.
-#[inline]
-pub const fn check_vfs_write_access(sender_pid: u32) -> bool {
-    sender_pid == 1
-}
-
-/// FIX-10: Rejects relative paths, empty paths, interior NULs, and `..` traversal components.
-pub fn is_safe_vfs_path(path: &[u8]) -> bool {
-    if path.is_empty() || path[0] != b'/' {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < path.len() {
-        if path[i] == 0 {
-            return false;
-        }
-        while i < path.len() && path[i] == b'/' {
-            i += 1;
-        }
-        let start = i;
-        while i < path.len() && path[i] != b'/' {
-            if path[i] == 0 {
-                return false;
-            }
-            i += 1;
-        }
-        let seg = &path[start..i];
-        if seg == b".." {
-            return false;
-        }
-    }
-    true
 }
 
 /// Pure stateful mount table usable both in Ring 1 (`vfs_server`) and host unit tests.
@@ -172,11 +124,16 @@ impl MountTable {
     }
 
     pub fn mount_defaults(&mut self) {
-        for spec in compat::DEFAULT_PSEUDO_MOUNTS.iter() {
-            if let Some(fs_type) = FsType::from_wire(spec.fs_type) {
-                let _ = self.add_or_replace(fs_type, spec.path, spec.root_blob);
-            }
+        for (fs_type, path) in [(FsType::ProcFs, &b"/proc"[..]), (FsType::SysFs, b"/sys"), (FsType::DevFs, b"/dev")] {
+            // There is room: this is done first.
+            let _place = self.add_or_replace(fs_type, path, 0);
         }
+    }
+}
+
+impl Default for MountTable {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

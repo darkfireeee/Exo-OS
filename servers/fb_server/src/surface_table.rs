@@ -1,6 +1,6 @@
 //! Stratum 1 `SurfaceGrant` / `DamageRect` scanout table for `fb_server` (S5B).
 //!
-//! All Wayland wire protocol parsing, `/run/wayland-0` socket I/O, and client SHM pool
+//! All Wayland wire protocol parsing, `/run/user/wayland-0` socket I/O, and client SHM pool
 //! validation live exclusively in Stratum 2 (`servers/exo_compositor`). This module owns:
 //! - Bounded `SurfaceGrant` allocation, backing unmap cleanup, and damage scanout;
 //! - Z-ordered compositing of committed surface grants and emergency terminal bounds.

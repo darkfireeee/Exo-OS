@@ -106,9 +106,11 @@ impl TerminalApp {
             }
             "ip" | "ifconfig" => {
                 let dns = net_diag::fmt_ipv4(net_diag::read_dns_server());
-                tab.push_line("lo0    : 127.0.0.1/8    (UP, LOOPBACK)", FG_OK);
-                tab.push_line("eth0   : 10.0.2.15/24   (virtio-net / e1000, DHCP)", FG_ACC);
-                tab.push_line(format!("Route  : défaut via 10.0.2.2 | DNS : {}", dns), FG_MAIN);
+                match net_diag::own_address() {
+                    Some(address) => tab.push_line(format!("Address : {address}"), FG_ACC),
+                    None => tab.push_line("No address yet", FG_WARN),
+                }
+                tab.push_line(format!("DNS     : {dns}"), FG_MAIN);
             }
             "nettest" => {
                 tab.push_line("Running full ExoNet connectivity diagnostic...", FG_ACC);
@@ -116,10 +118,6 @@ impl TerminalApp {
                 tab.push_line(
                     format!("  [{}] Loopback 127.0.0.1 : {}", if r.loopback_ok { "OK" } else { "FAIL" }, r.loopback_ms),
                     if r.loopback_ok { FG_OK } else { FG_ERR },
-                );
-                tab.push_line(
-                    format!("  [{}] Gateway 10.0.2.2   : {}", if r.gateway_ok { "OK" } else { "FAIL" }, r.gateway_ms),
-                    if r.gateway_ok { FG_OK } else { FG_ERR },
                 );
                 tab.push_line(
                     format!("  [{}] DNS Resolution     : {}", if r.dns_ok { "OK" } else { "FAIL" }, r.dns_detail),
@@ -207,10 +205,11 @@ impl TerminalApp {
             },
             other => {
                 let bin = if other.starts_with('/') { String::from(other) } else { format!("/bin/{}", other) };
-                match std::process::Command::new(&bin).args(args).output() {
-                    Ok(out) => {
-                        for l in String::from_utf8_lossy(&out.stdout).lines().take(50) { tab.push_line(l, FG_MAIN); }
-                        for l in String::from_utf8_lossy(&out.stderr).lines().take(16) { tab.push_line(l, FG_ERR); }
+                match run_for_a_while(&bin, args) {
+                    Ok(run) => {
+                        for l in String::from_utf8_lossy(&run.out).lines().take(50) { tab.push_line(l, FG_MAIN); }
+                        for l in String::from_utf8_lossy(&run.err).lines().take(16) { tab.push_line(l, FG_ERR); }
+                        if run.is_stopped { tab.push_line("Stopped: it was too long", FG_WARN); }
                     }
                     Err(_) => tab.push_line(format!("Commande inconnue : '{}'", other), FG_ERR),
                 }
@@ -218,6 +217,54 @@ impl TerminalApp {
         }
         AppAction::Redraw
     }
+}
+
+struct Run {
+    out: Vec<u8>,
+    err: Vec<u8>,
+    is_stopped: bool,
+}
+
+/// Runs a program whose output is shown at its end. The windows wait meanwhile: it is stopped after a few seconds, or once it has
+/// written more than what is shown.
+fn run_for_a_while(program: &str, args: &[&str]) -> std::io::Result<Run> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    const LONGEST: Duration = Duration::from_secs(5);
+    const MOST: u64 = 64 * 1024;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut content = Vec::new();
+            // What was read before an error is shown. The pipe is closed after that: who still writes to it ends.
+            if let Some(pipe) = pipe { let _ = pipe.take(MOST).read_to_end(&mut content); }
+            content
+        })
+    };
+    let out = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+    let err = read(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    let start = Instant::now();
+    let is_stopped = loop {
+        if child.try_wait()?.is_some() { break false; }
+        if start.elapsed() > LONGEST {
+            child.kill()?;
+            child.wait()?;
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // A program that it has left behind may keep the pipes open: nobody waits for that one.
+    let content = |thread: std::thread::JoinHandle<Vec<u8>>| {
+        while !thread.is_finished() && start.elapsed() < LONGEST { std::thread::sleep(Duration::from_millis(5)); }
+        if thread.is_finished() { thread.join().unwrap_or_default() } else { Vec::new() }
+    };
+    Ok(Run { out: content(out), err: content(err), is_stopped })
 }
 
 fn resolve_rel(cwd: &str, arg: &str) -> String {

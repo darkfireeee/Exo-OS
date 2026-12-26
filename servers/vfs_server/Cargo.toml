@@ -14,5 +14,4 @@ test = false
 bench = false
 
 [dependencies]
-spin.workspace = true
 exo-syscall-abi = { path = "../syscall_abi" }

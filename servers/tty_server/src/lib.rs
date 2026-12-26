@@ -23,6 +23,8 @@ pub trait TtyOps {
     fn console_write(&mut self, bytes: &[u8]);
     fn play_bell(&mut self);
     fn send_signal(&mut self, pid: u32, sig: u32) -> i64;
+    /// To all the processes of the group in front.
+    fn send_group_signal(&mut self, group: u32, sig: u32) -> i64;
     fn send_raw_call_reply(&mut self, reply_ep: u64, cookie: u64, reply: &syscall::TtyReply) -> i64;
     fn send_tty_reply(&mut self, sender_pid: u32, reply_ep: u64, reply: &syscall::TtyReply) -> i64;
     fn peer_class(&self, pid: u32) -> u8;
@@ -264,7 +266,9 @@ impl TtyService {
                 let mut signaled_pids = [0u32; MAX_PENDING_READS + 1];
                 let mut signaled_count = 0usize;
 
-                // Wake ALL blocked readers with `-EINTR` and deliver at most one `SIGINT` per PID.
+                // Wake ALL blocked readers with `-EINTR`. The group in front gets its signal below, once; without one,
+                // each reader gets at most one.
+                let fg = self.foreground_pid;
                 while let Some(pending) = self.pop_pending_read() {
                     let _ = ops.send_raw_call_reply(
                         pending.header.reply_ep,
@@ -273,7 +277,8 @@ impl TtyService {
                     );
                     let pid = pending.sender_pid;
                     let already = signaled_pids[..signaled_count].contains(&pid);
-                    if !already
+                    if fg == 0
+                        && !already
                         && is_unprivileged_foreground_target(pid, ops.peer_class(pid))
                     {
                         let _ = ops.send_signal(pid, SIGINT);
@@ -284,10 +289,9 @@ impl TtyService {
                     }
                 }
 
-                let fg = self.foreground_pid;
-                if fg != 0 && !signaled_pids[..signaled_count].contains(&fg) {
+                if fg != 0 {
                     if is_unprivileged_foreground_target(fg, ops.peer_class(fg)) {
-                        let rc = ops.send_signal(fg, SIGINT);
+                        let rc = ops.send_group_signal(fg, SIGINT);
                         if rc == syscall::ESRCH || rc == syscall::ENOENT {
                             self.foreground_pid = 0;
                         }
@@ -425,9 +429,7 @@ impl TtyService {
             }
             syscall::TTY_MSG_READ_LINE => {
                 if let Some(header) = raw_header {
-                    if is_unprivileged_foreground_target(sender_pid, sender_class) {
-                        self.foreground_pid = sender_pid;
-                    }
+                    // The kernel only lets the programs in front ask: see `tty_bridge.rs`.
                     if let Some(response) = self.take_ready_line() {
                         return Some(response);
                     }

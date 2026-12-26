@@ -23,7 +23,7 @@ use desktop::{DesktopShell, PowerRequest};
 use exo_syscall_abi as syscall;
 use fb_grant_client::{
     attach_input_stream, recv_input_event_nb, recv_input_event_timeout, register_ipc_endpoint,
-    request_fb_surface_grant, request_init_power_action, set_keyboard_grab,
+    request_fb_surface_grant, set_keyboard_grab,
     submit_damage_to_fb_server, sync_cursor_to_fb_server,
 };
 pub use shm_pool::{
@@ -62,14 +62,14 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     let Some(listen_fd) = listen_fd else {
-        syscall::boot_log(b"exo_compositor: failed to bind /run/wayland-0\n");
+        syscall::boot_log(b"exo_compositor: failed to bind /run/user/wayland-0\n");
         std::process::exit(1);
     };
     let Some((pid, ep)) = register_ipc_endpoint() else {
         syscall::boot_log(b"exo_compositor: failed to register IPC endpoint\n");
         std::process::exit(1);
     };
-    syscall::boot_log(b"exo_compositor: /run/wayland-0 ready\n");
+    syscall::boot_log(b"exo_compositor: /run/user/wayland-0 ready\n");
 
     let epfd = unsafe { syscall::syscall1(syscall::SYS_EPOLL_CREATE1, 0) } as i32;
     if epfd >= 0 {
@@ -111,7 +111,16 @@ fn main() {
         }
     }
 
+    let mut input_watch = syscall::ServerWatch::new(syscall::INPUT_SERVER_ENDPOINT);
+    let mut fb_watch = syscall::ServerWatch::new(syscall::FB_SERVER_ENDPOINT);
     loop {
+        if input_watch.has_restarted() {
+            input_ep = None;
+            kbd_grabbed = false;
+        }
+        if fb_watch.has_restarted() {
+            fb_grant = None;
+        }
         if fb_grant.is_none() {
             fb_grant = request_fb_surface_grant(pid, ep);
             if let Some(g) = fb_grant.as_ref() {
@@ -284,7 +293,7 @@ fn main() {
                 }
             }
             if let Some(req) = desk.take_power_request() {
-                request_init_power_action(pid, matches!(req, PowerRequest::Reboot));
+                let _is_asked = syscall::request_power_action(matches!(req, PowerRequest::Reboot)) == 0;
             }
         }
 

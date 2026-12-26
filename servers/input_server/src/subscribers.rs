@@ -46,6 +46,10 @@ pub const fn subscriber_caps(sender_pid: u32, sender_class: u8) -> Option<Subscr
 pub trait InputOps {
     fn deliver_reply(&mut self, endpoint: u64, reply: &syscall::InputReply, timeout_ms: u64) -> i64;
     fn peer_restrictions(&self, pid: u32) -> u32;
+    /// `None` once the process has ended.
+    fn peer_identity(&self, pid: u32) -> Option<u64> {
+        syscall::peer_identity(pid)
+    }
 }
 
 /// Live bare-metal IPC backend for `input_server`.
@@ -78,6 +82,8 @@ pub struct SubscriberSlot {
     pub active: bool,
     pub endpoint: u64,
     pub owner_pid: u32,
+    /// Its number may serve again, this one never does.
+    pub owner_identity: Option<u64>,
     pub owner_class: u8,
     pub wants_keyboard: bool,
     pub wants_mouse: bool,
@@ -89,6 +95,7 @@ impl SubscriberSlot {
             active: false,
             endpoint: 0,
             owner_pid: 0,
+            owner_identity: None,
             owner_class: syscall::SVC_UNKNOWN,
             wants_keyboard: false,
             wants_mouse: false,
@@ -121,6 +128,7 @@ pub struct SubscriberTable {
     slots: [SubscriberSlot; MAX_SUBSCRIBERS],
     kbd_focus_endpoint: u64,
     kbd_focus_owner_pid: u32,
+    kbd_focus_identity: Option<u64>,
 }
 
 impl SubscriberTable {
@@ -129,6 +137,7 @@ impl SubscriberTable {
             slots: [SubscriberSlot::empty(); MAX_SUBSCRIBERS],
             kbd_focus_endpoint: 0,
             kbd_focus_owner_pid: 0,
+            kbd_focus_identity: None,
         }
     }
 
@@ -218,6 +227,7 @@ impl SubscriberTable {
             active: true,
             endpoint,
             owner_pid,
+            owner_identity: syscall::peer_identity(owner_pid),
             owner_class,
             wants_keyboard: caps.wants_keyboard,
             wants_mouse: caps.wants_mouse,
@@ -302,6 +312,7 @@ impl SubscriberTable {
             }
             self.kbd_focus_endpoint = endpoint;
             self.kbd_focus_owner_pid = caller_pid;
+            self.kbd_focus_identity = syscall::peer_identity(caller_pid);
             Ok(())
         } else {
             if self.kbd_focus_endpoint == 0 {
@@ -349,7 +360,10 @@ impl SubscriberTable {
                 if rc >= 0 {
                     return DeliverOutcome::Delivered;
                 }
-                if is_dead_endpoint_errno(rc) {
+                // The kernel refuses a message for a number that nobody has like any other that is not allowed: a program that
+                // has ended with the keyboard would keep it for ever.
+                let is_gone = self.kbd_focus_identity.is_some() && ops.peer_identity(focus_pid) != self.kbd_focus_identity;
+                if is_dead_endpoint_errno(rc) || is_gone {
                     self.detach_pid(focus_pid);
                 } else {
                     // Focus holder is alive and unconfined, merely experiencing temporary
@@ -384,8 +398,8 @@ impl SubscriberTable {
             let rc = ops.deliver_reply(ep, &reply, IPC_DELIVER_TIMEOUT_MS);
             if rc >= 0 {
                 delivered = true;
-            } else if is_dead_endpoint_errno(rc) {
-                // Evict only dead endpoints (`ESRCH`/`ENOENT`/`EBADF`), never on `EAGAIN`.
+            } else if is_dead_endpoint_errno(rc) || ops.peer_identity(owner_pid) != self.slots[i].owner_identity {
+                // Only those that have ended, never one that is slow (`EAGAIN`).
                 self.slots[i] = SubscriberSlot::empty();
                 if self.kbd_focus_endpoint == ep {
                     self.kbd_focus_endpoint = 0;

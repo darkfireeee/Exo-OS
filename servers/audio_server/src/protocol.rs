@@ -27,26 +27,7 @@ const _: () = assert!(AUDIO_REQ_SIZE <= syscall::IPC_KERNEL_MAX_MSG_SIZE);
 
 static CACHED_SELF_PID: AtomicU32 = AtomicU32::new(0);
 
-/// Returns `true` iff `reply_endpoint` is valid for `sender_pid` (prevents cross-PID
-/// reflector / reply-injection attacks).
-#[inline]
-pub const fn validate_reply_endpoint(sender_pid: u32, reply_endpoint: u64) -> bool {
-    if reply_endpoint == 0 {
-        return true;
-    }
-    if sender_pid == 0 {
-        return false;
-    }
-    if (reply_endpoint & (1u64 << 63)) != 0 {
-        return false;
-    }
-    let hi = (reply_endpoint >> 32) as u32;
-    if hi != 0 {
-        hi == sender_pid
-    } else {
-        reply_endpoint == sender_pid as u64
-    }
-}
+pub use syscall::validate_reply_endpoint;
 
 #[inline]
 pub const fn reply_error(status: i64) -> syscall::AudioReply {
