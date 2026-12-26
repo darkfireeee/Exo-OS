@@ -198,6 +198,21 @@ pub fn sync_shared_frames_to_blob(blob_id: &BlobId) -> Result<(), FsBridgeError>
     Ok(())
 }
 
+/// A small part of a file with what programs have changed in it through their memory, that is not in the file yet.
+pub fn read_with_memory(blob_id: &BlobId, offset: usize, count: usize) -> Result<Vec<u8>, FsBridgeError> {
+    let mut bytes = blob_load::read_at(blob_id, offset, count).map_err(exofs_to_bridge_error)?;
+    for page in SHARED_BLOB_FRAMES.lock().iter().filter(|page| page.blob_id == *blob_id) {
+        let start = (page.page_idx as usize).saturating_mul(4096);
+        let (from, to) = (start.max(offset), (start.saturating_add(4096)).min(offset + bytes.len()));
+        if from < to {
+            // SAFETY: a pinned 4 KiB physical frame, mapped in the kernel physmap; the copy stays inside of it.
+            let changed = unsafe { core::slice::from_raw_parts(page_address(page.frame).add(from - start), to - from) };
+            bytes[from - offset..to - offset].copy_from_slice(changed);
+        }
+    }
+    Ok(bytes)
+}
+
 /// Same for every file, before a save. Pseudo files are never saved. A file that cannot
 /// be brought up to date does not prevent the others: the error is returned at the end.
 pub fn sync_all_shared_frames() -> Result<(), FsBridgeError> {
@@ -386,6 +401,10 @@ pub fn fs_mmap_file(
             let frame =
                 get_or_alloc_shared_blob_frame(entry.blob_id, base_page + i as u64, pid)?;
             frames.push(frame);
+        }
+        if let Some(was) = entry.was.filter(|_| may_write) {
+            use crate::security::activity::{mapped, shape::Shape};
+            mapped(entry.blob_id, Shape::from_number(was), pid);
         }
         return do_mmap_shared_frames(addr, len, prot, flags, &frames, may_write);
     }

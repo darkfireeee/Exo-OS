@@ -134,10 +134,27 @@ pub fn resolve_program(path: &[u8]) -> Result<(Vec<u8>, BlobId), ElfLoadError> {
 ///
 /// A program not saved yet is saved first: what runs is what the disk has.
 pub fn start_program(path: &[u8]) -> Result<(Arc<StartedProgram>, Vec<u8>), ElfLoadError> {
+    use crate::security::activity::files;
+    let pid = syscall_current_pid();
+    // With a signed system, the list of programs says it all. Otherwise somebody has to look at those of people, and the
+    // other programs do not wait for it.
+    let stranger = {
+        let _names = blob_names::lock_names();
+        let found = resolve_program(path)?;
+        Some(found).filter(|(_, blob)| !system_files::are_checked() && fs_bridge::rights::is_of_people(blob))
+    };
+    if let Some((path, blob)) = &stranger {
+        if !files::may_start(path, blob, pid) {
+            return Err(ElfLoadError::PermissionDenied);
+        }
+    }
     // Nobody may replace or change the file between the search and the start.
     let _names = blob_names::lock_names();
     let (path, blob_id) = resolve_program(path)?;
-    fs_bridge::check_start(&path, &blob_id, syscall_current_pid()).map_err(|_| ElfLoadError::PermissionDenied)?;
+    if stranger.is_some_and(|(_, blob)| blob != blob_id) {
+        return Err(ElfLoadError::Busy);
+    }
+    fs_bridge::check_start(&path, &blob_id, pid).map_err(|_| ElfLoadError::PermissionDenied)?;
     if let Some(program) = RUNNING.lock().get(&blob_id).and_then(Weak::upgrade) {
         let is_allowed = system_files::may_run(&path, &program.image.identity);
         return if is_allowed { Ok((program, path)) } else { Err(not_signed(&blob_id)) };

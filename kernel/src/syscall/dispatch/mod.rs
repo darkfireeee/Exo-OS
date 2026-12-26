@@ -35,7 +35,7 @@ pub use signals::handle_sigreturn_inplace;
 pub use stats::dispatch_stats;
 
 use crate::arch::x86_64::cpu::tsc::read_tsc;
-use crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter;
+use crate::arch::x86_64::smp::kernel_lock::{kernel_lock_enter, kernel_lock_leave};
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::scheduler::core::switch::current_thread_raw;
 use crate::security::audit::syscall_audit::{
@@ -154,7 +154,12 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         && !crate::security::zero_trust::verify::may_call_anything(caller_pid)
     {
         let zt_ok = {
-            use crate::security::zero_trust::{context_for_caller, verify_syscall};
+            use crate::security::zero_trust::{context_for_caller, process_restrictions, restriction_flags::AWAITS_A_LOOK, verify_syscall};
+            if process_restrictions(caller_pid) & AWAITS_A_LOOK != 0 && !matches!(nr, crate::syscall::numbers::SYS_EXIT | crate::syscall::numbers::SYS_EXIT_GROUP) {
+                kernel_lock_enter();
+                crate::security::activity::wait_for_a_look(caller_pid);
+                kernel_lock_leave();
+            }
             let ctx = context_for_caller(caller_pid, caller_tid);
             verify_syscall(&ctx, nr).is_ok()
         };

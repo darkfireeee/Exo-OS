@@ -6,6 +6,8 @@
 //!
 //! No clock and no call to the kernel in here: `main.rs` gives the time, and carries out the verdicts.
 
+use crate::conduct::{Seen, COUNTERS};
+
 /// What the kernel tells (`kernel/src/security/shield_feed.rs`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +75,12 @@ pub enum Why {
     GuessesAddresses = 9,
     SearchesDoors = 10,
     ShellForTheNetwork = 11,
+    // What it does with the rights that it has: `conduct.rs`.
+    TakesHostages = 12,
+    SendsFilesAway = 13,
+    Destroys = 15,
+    /// A file, and not a program: `rules.rs`. The line has the name of the file, and the number of the rule.
+    DangerousFile = 14,
 }
 
 impl Why {
@@ -113,6 +121,8 @@ pub enum Verdict {
     /// It goes on without any right.
     Confine = 2,
     Stop = 3,
+    /// It is held where it is, with all that it has started. Nothing is lost, and a person decides.
+    Pause = 4,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +131,8 @@ struct Record {
     points: u32,
     since: u64,
     is_confined: bool,
+    /// It waits for a person.
+    is_paused: bool,
     /// One bit for each place that did not answer.
     doors: u64,
     doors_since: u64,
@@ -131,7 +143,7 @@ struct Record {
 
 impl Record {
     const NONE: Self =
-        Self { pid: 0, points: 0, since: 0, is_confined: false, doors: 0, doors_since: 0, crashes: 0, crashes_since: 0 };
+        Self { pid: 0, points: 0, since: 0, is_confined: false, is_paused: false, doors: 0, doors_since: 0, crashes: 0, crashes_since: 0 };
 
     /// What is left of the points by now.
     fn points_at(&self, now: u64) -> u32 {
@@ -160,24 +172,41 @@ pub struct Alert {
     pub at_ms: u64,
     pub why: u8,
     pub verdict: u8,
-    /// The process has ended.
+    /// 1: the process has ended. 2: a person has let it go on.
     pub is_over: u8,
-    pub _pad: [u8; 5],
+    pub _pad: u8,
+    /// The rule that a dangerous file is right for.
+    pub rule: u32,
     pub name: [u8; NAME],
 }
 
 const _: () = assert!(size_of::<Alert>() == 48);
 
 impl Alert {
-    pub const NONE: Self = Self { pid: 0, times: 0, at_ms: 0, why: 0, verdict: 0, is_over: 0, _pad: [0; 5], name: [0; NAME] };
+    pub const NONE: Self = Self { pid: 0, times: 0, at_ms: 0, why: 0, verdict: 0, is_over: 0, _pad: 0, rule: 0, name: [0; NAME] };
 }
 
 const RECORDS: usize = 128;
 const ALERTS: usize = 64;
+/// Commands whose work people can look at.
+pub const STORIES: usize = 64;
+
+/// What one command has done, whether anything is wrong with it or not.
+#[derive(Clone, Copy)]
+pub struct Story {
+    pub seen: Seen,
+    pub at_ms: u64,
+    pub name: [u8; NAME],
+}
+
+impl Story {
+    const NONE: Self = Self { seen: Seen { pid: 0, folders: 0, age_ms: 0, damage: 0, counts: [0; COUNTERS] }, at_ms: 0, name: [0; NAME] };
+}
 
 pub struct Judge {
     records: [Record; RECORDS],
     alerts: [Alert; ALERTS],
+    stories: [Story; STORIES],
     /// Events heard since the start.
     pub heard: u64,
 }
@@ -190,7 +219,7 @@ impl Default for Judge {
 
 impl Judge {
     pub const fn new() -> Self {
-        Self { records: [Record::NONE; RECORDS], alerts: [Alert::NONE; ALERTS], heard: 0 }
+        Self { records: [Record::NONE; RECORDS], alerts: [Alert::NONE; ALERTS], stories: [Story::NONE; STORIES], heard: 0 }
     }
 
     fn record(&mut self, pid: u32, now: u64) -> &mut Record {
@@ -198,7 +227,7 @@ impl Judge {
         // Otherwise the place of the one that there is the least to say about. One that is confined keeps its place.
         let weight = |record: &Record| match record.pid {
             0 => 0,
-            _ => 1 + u64::from(record.points_at(now)) + u64::from(record.doors.count_ones() + record.crashes) + (u64::from(record.is_confined) << 32),
+            _ => 1 + u64::from(record.points_at(now)) + u64::from(record.doors.count_ones() + record.crashes) + (u64::from(record.is_confined || record.is_paused) << 32),
         };
         let place = known.unwrap_or_else(|| {
             let lightest = (0..RECORDS).min_by_key(|&i| weight(&self.records[i])).unwrap_or(0);
@@ -268,6 +297,36 @@ impl Judge {
         self.judge(pid, Why::SearchesDoors, CONFINE_AT, now, role, name)
     }
 
+    /// What a command does with its rights: see `conduct.rs`. It is paused once: whoever lets it go on knows what it does.
+    pub fn watch(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME]) -> Verdict {
+        self.note_story(seen, now, &name);
+        let Some(why) = seen.attack().filter(|_| seen.pid > 1) else { return Verdict::Nothing };
+        let record = self.record(seen.pid, now);
+        if record.is_paused {
+            return Verdict::Nothing;
+        }
+        record.is_paused = true;
+        self.tell(seen.pid, why, Verdict::Pause, now, name);
+        Verdict::Pause
+    }
+
+    fn note_story(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME]) {
+        // The number of a process serves again: the same one that is younger is another one.
+        let is_same = |story: &Story| story.seen.pid == seen.pid && story.seen.age_ms <= seen.age_ms;
+        let known = self.stories.iter().position(is_same);
+        let oldest = || (0..STORIES).min_by_key(|&i| self.stories[i].at_ms).unwrap_or(0);
+        let place = known.unwrap_or_else(oldest);
+        let known_name = known.map(|place| self.stories[place].name).filter(|name| name[0] != 0);
+        self.stories[place] = Story { seen: *seen, at_ms: now, name: known_name.unwrap_or_else(name) };
+    }
+
+    /// The command number `rank`, the one that has done something last first.
+    pub fn story(&self, rank: usize) -> Option<Story> {
+        let mut order: [u8; STORIES] = core::array::from_fn(|i| i as u8);
+        order.sort_unstable_by_key(|&i| u64::MAX - self.stories[usize::from(i)].at_ms);
+        order.get(rank).map(|&i| self.stories[usize::from(i)]).filter(|story| story.seen.pid != 0)
+    }
+
     /// A child of `parent` has died of a bad address.
     pub fn child_crashed(&mut self, parent: u32, now: u64, role: Role, name: impl FnOnce() -> [u8; NAME]) -> Verdict {
         if parent == 0 {
@@ -297,7 +356,15 @@ impl Judge {
         // hide what was done to another one.
         let place = self.alerts.iter_mut().min_by_key(|alert| (alert.times != 0, alert.verdict > Verdict::Told as u8, alert.at_ms));
         if let Some(alert) = place {
-            *alert = Alert { pid, times: 1, at_ms: now, why: why as u8, verdict: verdict as u8, is_over: 0, _pad: [0; 5], name: name() };
+            *alert = Alert { pid, times: 1, at_ms: now, why: why as u8, verdict: verdict as u8, is_over: 0, _pad: 0, rule: 0, name: name() };
+        }
+    }
+
+    /// A file is right for a rule, and nobody opens it any more. `pid`: who has written it.
+    pub fn dangerous_file(&mut self, pid: u32, name: [u8; NAME], rule: u32, now: u64) {
+        let place = self.alerts.iter_mut().min_by_key(|alert| (alert.times != 0, alert.verdict > Verdict::Told as u8, alert.at_ms));
+        if let Some(alert) = place {
+            *alert = Alert { pid, times: 1, at_ms: now, why: Why::DangerousFile as u8, verdict: Verdict::Confine as u8, is_over: 1, _pad: 0, rule, name };
         }
     }
 
@@ -311,17 +378,21 @@ impl Judge {
         }
     }
 
-    /// Somebody who may do it gives its rights back to a program. `false`: it is not confined.
-    pub fn release(&mut self, pid: u32) -> bool {
-        let Some(record) = self.records.iter_mut().find(|record| record.pid == pid && record.is_confined) else { return false };
+    /// Somebody who may do it lets a program go on. What it was held by, `None` if it was not.
+    pub fn release(&mut self, pid: u32) -> Option<Verdict> {
+        let record = self.records.iter_mut().find(|record| record.pid == pid && (record.is_confined || record.is_paused))?;
+        let held_by = if record.is_paused { Verdict::Pause } else { Verdict::Confine };
         *record = Record::NONE;
-        true
+        for alert in self.alerts.iter_mut().filter(|alert| alert.pid == pid && alert.verdict == held_by as u8 && alert.is_over == 0) {
+            alert.is_over = 2;
+        }
+        Some(held_by)
     }
 
-    /// How many lines there are, and how many programs are confined.
+    /// How many lines there are, and how many programs are held.
     pub fn count(&self) -> (u32, u32) {
         let lines = self.alerts.iter().filter(|alert| alert.times != 0).count();
-        let confined = self.records.iter().filter(|record| record.pid != 0 && record.is_confined).count();
+        let confined = self.records.iter().filter(|record| record.pid != 0 && (record.is_confined || record.is_paused)).count();
         (lines as u32, confined as u32)
     }
 
@@ -418,7 +489,7 @@ mod tests {
         assert_eq!(hear(&mut judge, event(70, kind::IPC, HIGH, 0), 6), Verdict::Told);
         // Two lines: what the first one did is not told about the second one.
         assert_eq!(judge.count(), (2, 0));
-        assert!(!judge.release(70));
+        assert_eq!(judge.release(70), None);
         let lines = [0, 1].map(|rank| judge.line(rank).map(|alert| (alert.times, alert.verdict, alert.is_over)));
         assert_eq!(lines, [Some((1, Verdict::Told as u8, 0)), Some((3, Verdict::Confine as u8, 1))]);
     }
@@ -484,7 +555,28 @@ mod tests {
             hear(&mut judge, event(1000 + i % 30_000, kind::FILESYSTEM, 1, 2), 10 + u64::from(i));
         }
         assert!((0..ALERTS).any(|rank| judge.line(rank).is_some_and(|alert| alert.pid == 70 && alert.verdict == Verdict::Confine as u8)));
-        assert!(judge.release(70) && !judge.release(70));
+        assert_eq!([judge.release(70), judge.release(70)], [Some(Verdict::Confine), None]);
+    }
+
+    #[test]
+    fn whoever_takes_hostages_waits_for_a_person() {
+        let mut judge = Judge::new();
+        let mut seen = Seen { pid: 70, ..Seen::default() };
+        seen.counts[5] = 5;
+        assert_eq!(judge.watch(&seen, 1, nobody), Verdict::Nothing);
+        seen.counts[5] = 6;
+        assert_eq!(judge.watch(&seen, 2, nobody), Verdict::Pause);
+        assert_eq!(judge.watch(&seen, 3, nobody), Verdict::Nothing);
+        let line = judge.line(0).unwrap();
+        assert_eq!((line.pid, line.why, line.verdict, line.is_over), (70, Why::TakesHostages as u8, Verdict::Pause as u8, 0));
+        assert_eq!((judge.count(), judge.release(70), judge.count()), ((1, 1), Some(Verdict::Pause), (1, 0)));
+        assert_eq!(judge.line(0).unwrap().is_over, 2);
+        // What each command has done, the last one first.
+        for pid in 100..300 {
+            judge.watch(&Seen { pid, age_ms: 5, ..Seen::default() }, u64::from(pid), nobody);
+        }
+        judge.watch(&Seen { pid: 250, age_ms: 9, folders: 3, ..Seen::default() }, 1000, nobody);
+        assert_eq!([0, 1, 63, 64].map(|rank| judge.story(rank).map(|story| (story.seen.pid, story.seen.folders))), [Some((250, 3)), Some((299, 0)), Some((236, 0)), None]);
     }
 
     #[test]

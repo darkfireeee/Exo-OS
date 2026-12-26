@@ -486,6 +486,7 @@ pub fn do_execve(
         .store(elf_result.brk_start, Ordering::Release);
     pcb.set_name_from_path(path.as_bytes());
     pcb.set_image_id(elf_result.image_id);
+    crate::security::activity::started_a_program(pcb);
 
     pcb.flags.fetch_and(!process_flags::FORKED, Ordering::Release);
     {

@@ -9,6 +9,9 @@ use spin::Mutex;
 
 use crate::process::core::pid::PID_BITMAP_WORDS;
 
+/// Where `exo_shield` listens.
+pub const SHIELD_ENDPOINT: u64 = 10;
+
 /// Ring capacity (power of 2). 256 events awaiting drain.
 const RING_SIZE: usize = 256;
 

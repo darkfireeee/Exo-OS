@@ -114,9 +114,13 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage: u64, 
                 const SIGCHLD: i32 = 17;
                 const CLD_EXITED: i32 = 1;
                 const CLD_KILLED: i32 = 2;
+                const CLD_STOPPED: i32 = 5;
+                const CLD_CONTINUED: i32 = 6;
 
                 let (si_code, si_status) = match result.reason {
                     WaitReason::Exited => (CLD_EXITED, (result.wstatus >> 8) as i32),
+                    WaitReason::Stopped => (CLD_STOPPED, (result.wstatus >> 8) as i32),
+                    WaitReason::Continued => (CLD_CONTINUED, crate::process::signal::default::Signal::SIGCONT.number().into()),
                     _ => (CLD_KILLED, (result.wstatus & 0x7F) as i32),
                 };
 

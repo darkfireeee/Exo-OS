@@ -77,6 +77,9 @@ pub fn net_connect(fd: i32, addr_ptr: u64, addr_len: u64) -> Result<i64, i64> {
     let nb_flag = u32::from(sock.nonblock);
     let deadline =
         crate::scheduler::timer::clock::monotonic_ns().saturating_add(CONNECT_TIMEOUT_NS);
+    if !addr.is_loopback() {
+        crate::security::activity::connected(pid);
+    }
     loop {
         let seen = fs_bridge::io_wait_gen();
         let msg = make_msg_for(sock.owner_pid, NET_OP_CONNECT, sock.handle()?, 0, port.into(), 0, nb_flag);

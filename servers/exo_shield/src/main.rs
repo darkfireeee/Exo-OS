@@ -7,10 +7,12 @@
 //! the kernel, and answers to the shell of the console and to the desktop, that show the list to people.
 
 use core::mem::size_of;
+use exo_shield::conduct::Seen;
+use exo_shield::rules::{Rules, OVERLAP};
 use exo_shield::judge::{self, Alert, Event, Judge, Role, Verdict, NAME};
 use exo_syscall_abi as syscall;
 use exo_syscall_abi::{
-    monotonic_ms, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_RELEASE, SHIELD_STATUS, SVC_EXOSH, SVC_EXO_COMPOSITOR, SVC_EXO_SHIELD, SVC_INIT_SERVER,
+    monotonic_ms, SHIELD_END, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_LOOK, SHIELD_RELEASE, SHIELD_RULE, SHIELD_STATUS, SHIELD_STORY, SVC_EXOSH, SVC_EXO_COMPOSITOR, SVC_EXO_SHIELD, SVC_INIT_SERVER,
     SVC_IPC_BROKER, SVC_UNKNOWN,
 };
 
@@ -23,6 +25,15 @@ const CONFINE: u64 = 1;
 const RELEASE: u64 = 2;
 const LOST: u64 = 5;
 const NAME_OF: u64 = 6;
+const STORIES: u64 = 7;
+const LOOKED: u64 = 8;
+const PAUSE: u64 = 9;
+const ALLOW: u64 = 10;
+const NEXT_FILE: u64 = 11;
+const READ_FILE: u64 = 12;
+const JUDGED_FILE: u64 = 13;
+const FILE_OF: u64 = 14;
+const END: u64 = 15;
 
 #[repr(C)]
 struct Request {
@@ -78,6 +89,10 @@ fn carry_out(verdict: Verdict, pid: u32) {
             unsafe { syscall::syscall2(syscall::SYS_KILL, u64::from(pid), SIGKILL) };
             syscall::boot_log(b"exo_shield: a program is stopped, see `exo shield`\n");
         }
+        Verdict::Pause => {
+            order(PAUSE, pid);
+            syscall::boot_log(b"exo_shield: a program is held and waits for you, see `exo shield`\n");
+        }
         Verdict::Nothing | Verdict::Told => {}
     }
 }
@@ -102,7 +117,130 @@ fn hear(judge: &mut Judge, event: &Event) {
     }
 }
 
+/// What the commands of people have done since the last time.
+fn watch_the_stories(judge: &mut Judge) {
+    const AT_ONCE: usize = 8;
+    let mut seen = [Seen::default(); AT_ONCE];
+    // The kernel keeps 256 of them.
+    for _ in 0..32 {
+        // SAFETY: `seen` lives through the call, with its size.
+        let count = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, seen.as_mut_ptr() as u64, AT_ONCE as u64, STORIES << 32) };
+        let count = usize::try_from(count).unwrap_or(0).min(AT_ONCE);
+        for story in &seen[..count] {
+            let verdict = judge.watch(story, monotonic_ms(), || name_of(story.pid));
+            carry_out(verdict, story.pid);
+            // Only now: one that waits must find what was decided.
+            if story.damage != 0 {
+                order(LOOKED, story.pid);
+            }
+        }
+        if count < AT_ONCE {
+            break;
+        }
+    }
+}
+
+// ── Files ────────────────────────────────────────────────────────────────────
+
+/// `activity::files::Offered`, in the kernel.
+#[repr(C)]
+struct File {
+    number: u32,
+    pid: u32,
+    size: u64,
+    path: [u8; 88],
+}
+
+const PIECE: usize = 64 << 10;
+
+/// Too big for the stack.
+struct Reader {
+    rules: Rules,
+    piece: [u8; OVERLAP + PIECE],
+}
+
+static READER: spin::Mutex<Reader> = spin::Mutex::new(Reader { rules: Rules::new(), piece: [0; OVERLAP + PIECE] });
+
+/// The kernel only gives the file that was signed with the system.
+fn read_the_rules() {
+    const PATH: &[u8] = b"/etc/exoshield/rules\0";
+    let mut reader = READER.lock();
+    let Reader { rules, piece } = &mut *reader;
+    // SAFETY: a path that ends with 0, then `piece` with its size.
+    let size = unsafe {
+        let file = syscall::syscall3(syscall::SYS_OPEN, PATH.as_ptr() as u64, 0, 0);
+        let mut size = 0;
+        while let Ok(more @ 1..) = usize::try_from(syscall::syscall3(syscall::SYS_READ, file as u64, piece[size..].as_mut_ptr() as u64, (piece.len() - size) as u64)) {
+            size += more;
+        }
+        syscall::syscall1(syscall::SYS_CLOSE, file as u64);
+        size
+    };
+    let is_good = size != 0 && size < piece.len() && rules.read(&piece[..size]).is_ok();
+    syscall::boot_log(if is_good { b"exo_shield: the rules for files are read\n" } else { b"exo_shield: no rules for files, or wrong ones\n" });
+}
+
+/// Which rule a file that the kernel has offered is right for.
+fn look_into(number: u32, size: u64) -> Option<usize> {
+    let mut reader = READER.lock();
+    let Reader { rules, piece } = &mut *reader;
+    let (mut search, mut at, mut kept) = (None, 0u64, 0);
+    while at < size {
+        // SAFETY: the room after the bytes that are kept, with its size.
+        let count = unsafe {
+            syscall::syscall4(syscall::SYS_EXO_SHIELD_DRAIN, piece[kept..].as_mut_ptr() as u64, PIECE as u64, READ_FILE << 32 | u64::from(number), at)
+        };
+        let count = usize::try_from(count).unwrap_or(0).min(PIECE);
+        if count == 0 {
+            break;
+        }
+        let end = kept + count;
+        let search = search.get_or_insert_with(|| rules.begin(&piece[..end]));
+        rules.look(search, &piece[..end]);
+        at += count as u64;
+        kept = end.min(OVERLAP);
+        piece.copy_within(end - kept..end, 0);
+    }
+    search.and_then(|search| rules.end(&search))
+}
+
+/// Looks at the files that programs have written. `true`: there are more.
+fn look_at_files(judge: &mut Judge) -> bool {
+    /// Between two looks at the messages.
+    const AT_ONCE: u64 = 16 << 20;
+    let mut done = 0;
+    while done < AT_ONCE {
+        let mut file = File { number: 0, pid: 0, size: 0, path: [0; 88] };
+        // SAFETY: `file` lives through the call, with its size.
+        let found = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, &raw mut file as u64, size_of::<File>() as u64, NEXT_FILE << 32) };
+        if found != 1 {
+            return false;
+        }
+        let rule = look_into(file.number, file.size);
+        // SAFETY: only numbers.
+        unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, rule.is_some().into(), JUDGED_FILE << 32 | u64::from(file.number)) };
+        if let Some(rule) = rule {
+            judge.dangerous_file(file.pid, leaf(&file.path), rule as u32, monotonic_ms());
+            syscall::boot_log(b"exo_shield: a dangerous file is closed, see `exo shield`\n");
+        }
+        // Even an empty one takes a while.
+        done += file.size + (64 << 10);
+    }
+    true
+}
+
+/// The name of a file without its folders, as much of it as a line has room for.
+fn leaf(path: &[u8]) -> [u8; NAME] {
+    let path = &path[..path.iter().position(|&byte| byte == 0).unwrap_or(path.len())];
+    let name = &path[path.iter().rposition(|&byte| byte == b'/').map_or(0, |at| at + 1)..];
+    let name = &name[..name.len().min(NAME)];
+    let mut out = [0; NAME];
+    out[..name.len()].copy_from_slice(name);
+    out
+}
+
 fn hear_the_kernel(judge: &mut Judge) {
+    watch_the_stories(judge);
     const AT_ONCE: usize = 64;
     let mut events = [Event::default(); AT_ONCE];
     // Its list holds 256 of them.
@@ -124,7 +262,7 @@ fn answer(judge: &mut Judge, request: &Request) -> Reply {
     let class = syscall::peer_service_class(request.sender_pid);
     let mut reply = Reply::new(0);
     match request.msg_type {
-        SHIELD_STATUS | SHIELD_LINE if ![SVC_INIT_SERVER, SVC_EXOSH, SVC_EXO_COMPOSITOR].contains(&class) => Reply::new(syscall::EPERM),
+        SHIELD_STATUS | SHIELD_LINE | SHIELD_RULE | SHIELD_STORY if ![SVC_INIT_SERVER, SVC_EXOSH, SVC_EXO_COMPOSITOR].contains(&class) => Reply::new(syscall::EPERM),
         SHIELD_STATUS => {
             let (lines, confined) = judge.count();
             reply.data[..4].copy_from_slice(&lines.to_le_bytes());
@@ -143,11 +281,58 @@ fn answer(judge: &mut Judge, request: &Request) -> Reply {
             }
             None => Reply::new(syscall::ENOENT),
         },
+        SHIELD_RULE => {
+            reply.data[..NAME].copy_from_slice(&READER.lock().rules.name(number as usize));
+            reply
+        }
+        // A person asks about a file that their shell has opened: 0, or one more than the number of the rule.
+        SHIELD_LOOK if class != SVC_EXOSH => Reply::new(syscall::EPERM),
+        SHIELD_LOOK => {
+            // SAFETY: only numbers.
+            let file = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, number.into(), FILE_OF << 32 | u64::from(request.sender_pid)) };
+            let Ok(file @ 1..) = u32::try_from(file) else { return Reply::new(syscall::EINVAL) };
+            let rule = look_into(file, u64::MAX);
+            // SAFETY: only numbers.
+            unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, rule.is_some().into(), JUDGED_FILE << 32 | u64::from(file)) };
+            reply.data[..4].copy_from_slice(&rule.map_or(0, |rule| rule as u32 + 1).to_le_bytes());
+            reply
+        }
+        SHIELD_STORY => match judge.story(number as usize / 2) {
+            // It does not fit in one answer.
+            Some(story) if number % 2 == 0 => {
+                reply.data[..4].copy_from_slice(&story.seen.pid.to_le_bytes());
+                reply.data[4..8].copy_from_slice(&story.seen.folders.to_le_bytes());
+                reply.data[8..16].copy_from_slice(&story.seen.age_ms.to_le_bytes());
+                reply.data[16..24].copy_from_slice(&story.at_ms.to_le_bytes());
+                reply.data[24..24 + NAME].copy_from_slice(&story.name);
+                reply
+            }
+            Some(story) => {
+                for (bytes, count) in reply.data.chunks_exact_mut(4).zip(story.seen.counts) {
+                    bytes.copy_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
+                }
+                reply
+            }
+            None => Reply::new(syscall::ENOENT),
+        },
+        // Whoever is at the console may end what they have started, without a password.
+        SHIELD_END if class != SVC_EXOSH => Reply::new(syscall::EPERM),
+        SHIELD_END if judge.release(number) == Some(Verdict::Pause) => {
+            order(END, number);
+            reply
+        }
+        SHIELD_END => Reply::new(syscall::ESRCH),
         // `init` has asked for the password of the administrator.
         SHIELD_RELEASE if class != SVC_INIT_SERVER => Reply::new(syscall::EPERM),
         SHIELD_RELEASE => {
-            if judge.release(number) {
-                order(RELEASE, number);
+            match judge.release(number) {
+                Some(Verdict::Pause) => {
+                    order(ALLOW, number);
+                }
+                Some(_) => {
+                    order(RELEASE, number);
+                }
+                None => {}
             }
             reply
         }
@@ -169,20 +354,26 @@ pub extern "C" fn _start() -> ! {
     }
     syscall::boot_log(b"exo_shield: registered\n");
 
+    read_the_rules();
+
     let mut next = monotonic_ms();
     loop {
         let now = monotonic_ms();
         if now >= next {
             hear_the_kernel(&mut judge);
-            next = now + PERIOD_MS;
+            let has_more = look_at_files(&mut judge);
+            next = if has_more { now } else { now + PERIOD_MS };
         }
         let mut request = Request { sender_pid: 0, msg_type: 0, payload: [0; syscall::IPC_INLINE_PAYLOAD_SIZE] };
         // The time is an even number: the first bit says that there is one.
         let wait = next.saturating_sub(monotonic_ms()).clamp(2, PERIOD_MS) & !1;
         if let Ok(true) = syscall::recv_ipc_timeout(SHIELD_ENDPOINT, &mut request, wait) {
+            // The kernel asks nothing, and only says that a program waits. What people read is up to date.
+            hear_the_kernel(&mut judge);
+            if request.sender_pid == 0 && look_at_files(&mut judge) {
+                next = monotonic_ms();
+            }
             if request.sender_pid != 0 {
-                // What people read is up to date.
-                hear_the_kernel(&mut judge);
                 let reply = answer(&mut judge, &request);
                 if request.msg_type == SHIELD_RELEASE {
                     // `init` does not wait for anybody.

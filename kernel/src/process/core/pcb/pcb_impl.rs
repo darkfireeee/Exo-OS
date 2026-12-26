@@ -72,6 +72,7 @@ impl ProcessControlBlock {
             state: AtomicU32::new(ProcessState::Creating as u32),
             flags: AtomicU32::new(0),
             exit_code: AtomicU32::new(0),
+            stop_news: AtomicU32::new(0),
             umask: AtomicU32::new(DEFAULT_UMASK),
             working_directory: SpinLock::new(None),
             pdeathsig: AtomicU32::new(0),
@@ -99,6 +100,7 @@ impl ProcessControlBlock {
             main_thread_rawptr: AtomicPtr::new(core::ptr::null_mut()),
             next_service: AtomicU8::new(crate::security::ServiceClass::Unknown as u8),
             cap_table,
+            story: spin::Once::new(),
         })
     }
 

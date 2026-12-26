@@ -111,6 +111,8 @@ pub mod restriction_flags {
     pub const NO_RING1_CRITICAL_IPC: u64 = 1 << 10;
     /// Restrict: no AF_INET / AF_INET6 sockets when `INET` promise is absent — S3.
     pub const NO_INET: u64 = 1 << 11;
+    /// Its next call waits until `exo_shield` has looked at what it does (`security/activity`).
+    pub const AWAITS_A_LOOK: u64 = 1 << 12;
 }
 
 // SAFETY: SecurityContext contains only atomic primitives.

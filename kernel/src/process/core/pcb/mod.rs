@@ -46,6 +46,8 @@ pub struct ProcessControlBlock {
     pub state: AtomicU32, // ProcessState as u32
     pub flags: AtomicU32,
     pub exit_code: AtomicU32,
+    /// What `wait` has not told yet to the parent: the signal that has stopped it, or `CONTINUED`. 0: nothing.
+    pub stop_news: AtomicU32,
     pub umask: AtomicU32,
     /// Absolute path of the working directory. `None`: the root.
     pub working_directory: SpinLock<Option<Arc<Vec<u8>>>>,
@@ -91,6 +93,9 @@ pub struct ProcessControlBlock {
 
     // ── Capabilities (FIX-P2-A03) ─────────────────────────────────────────
     pub cap_table: Box<CapTable>,
+
+    /// What it does is counted there, with all that the same command has started. A server has none.
+    pub story: spin::Once<Arc<crate::security::activity::Story>>,
 }
 
 // SAFETY: ProcessControlBlock is shared among threads of the same process.

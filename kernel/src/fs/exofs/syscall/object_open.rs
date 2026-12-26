@@ -74,12 +74,17 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
 
     let path = &path_bytes[..path_len];
     let blob_id;
+    let mut was = None;
     if named_path::tree_available() {
         let create = args.flags & open_flags::O_CREAT != 0;
         let found = named_path::find(path)?;
         if let Some(found) = &found {
             let write = open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0;
             named_path::check_may_open(path, found, open_flags::can_read(args.flags), write)?;
+        }
+        let writes = open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0;
+        if (found.is_some() || create) && !found.as_ref().is_some_and(named_path::is_directory) {
+            was = named_path::opening(path, found.as_ref(), open_flags::can_read(args.flags), writes);
         }
         blob_id = match found {
             Some(found) if named_path::is_directory(&found) => {
@@ -118,6 +123,9 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
         0,
     )?;
 
+    if let Some(was) = was {
+        OBJECT_TABLE.set_was(fd, was.as_number())?;
+    }
     if args.flags & open_flags::O_TRUNC != 0 {
         if let Err(err) = super::object_write::truncate_blob(blob_id, 0) {
             OBJECT_TABLE.close(fd);

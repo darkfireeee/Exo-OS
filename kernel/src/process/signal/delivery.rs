@@ -179,6 +179,10 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
         return Ok(());
     }
 
+    if sig_n == Signal::SIGCONT.number() {
+        go_on(pcb);
+    }
+
     // Retrieve an alive thread from the target process.
     let thread_ptr = pcb.find_alive_thread();
     if thread_ptr.is_null() {
@@ -314,6 +318,9 @@ pub fn handle_pending_signals(
             return;
         }
     };
+
+    // Another thread has received the signal that stops them all.
+    stay_stopped(thread, pcb);
 
     const USER_SPACE_TOP: u64 = 0x0000_7FFF_FFFF_F000;
     let sig_tcb_vaddr = pcb.signal_tcb_vaddr.load(Ordering::Acquire);
@@ -458,36 +465,77 @@ fn deliver_one(
             }
         }
         SigActionKind::Stop => {
-            // Put process into Stopped state + notify parent.
-            pcb.set_state(crate::process::core::pcb::ProcessState::Stopped);
-            // Send SIGCHLD to parent (POSIX requirement).
-            let ppid = pcb.ppid();
-            if ppid.0 != 0 {
-                let _ = send_signal_to_pid(ppid, Signal::SIGCHLD);
-            }
-            // Block thread until SIGCONT (POSIX SIGSTOP semantics).
-            // Thread will be woken up by deliver_one(SIGCONT) via PCB::set_state(Running).
-            thread
-                .sched_tcb
-                .set_state(crate::scheduler::core::task::TaskState::Sleeping);
-            // SAFETY: sched_tcb is the current TCB; sole holder on this CPU (preemption disabled).
-            unsafe {
-                let cpu_id = thread.sched_tcb.current_cpu();
-                crate::scheduler::schedule_block(cpu_id, &mut *thread.sched_tcb);
-            }
+            stop_all(thread, pcb, sig_n);
+            stay_stopped(thread, pcb);
         }
-        SigActionKind::Cont => {
-            // Wake up process if it was stopped.
-            let state = pcb.state();
-            if state == crate::process::core::pcb::ProcessState::Stopped {
-                pcb.set_state(crate::process::core::pcb::ProcessState::Running);
-            }
-        }
+        // `go_on` has done it when the signal was sent.
+        SigActionKind::Cont => {}
         SigActionKind::Term | SigActionKind::Core => {
             let is_core = matches!(action.kind, SigActionKind::Core);
             terminate_by_signal(thread, pcb, sig_n, is_core);
         }
     }
+}
+
+/// What `stop_news` says of a process that goes on.
+pub const CONTINUED: u32 = 0xFFFF;
+
+/// Stops a process: each of its threads, the next time that it comes back to the program.
+fn stop_all(thread: &crate::process::core::tcb::ProcessThread, pcb: &ProcessControlBlock, sig_n: u8) {
+    if pcb.state() != ProcessState::Running {
+        return;
+    }
+    pcb.set_state(ProcessState::Stopped);
+    pcb.stop_news.store(sig_n.into(), Ordering::Release);
+    pcb.for_each_thread_ptr(|other| {
+        if !core::ptr::eq(other, thread) {
+            // SAFETY: a thread of the list of a live process.
+            let other = unsafe { &*other };
+            other.raise_signal_pending();
+            wake_thread_for_signal(&other.sched_tcb);
+        }
+    });
+    tell_parent(pcb);
+}
+
+fn tell_parent(pcb: &ProcessControlBlock) {
+    let parent = pcb.ppid();
+    if parent.0 != 0 {
+        // It may have ended.
+        let _was_there = send_signal_to_pid(parent, Signal::SIGCHLD).is_ok();
+        crate::process::lifecycle::wait::wake_waiting_parents(pcb.pid, parent);
+    }
+}
+
+/// Nothing of the program runs until somebody says that it may go on, or ends it.
+fn stay_stopped(thread: &crate::process::core::tcb::ProcessThread, pcb: &ProcessControlBlock) {
+    use crate::process::core::pcb::process_flags::GROUP_EXITING;
+    const KILL: u64 = 1 << (Signal::SIGKILL as u8 - 1);
+    // A wake that was missed costs this much, once.
+    const LONGEST_NS: u64 = 200_000_000;
+    loop {
+        // Other signals wait too. The caller looks again at what there is.
+        thread.sched_tcb.clear_signal_pending();
+        let is_ending = thread.sig_queue.pending.load(Ordering::Acquire) & KILL != 0 || pcb.flags.load(Ordering::Acquire) & GROUP_EXITING != 0;
+        if pcb.state() != ProcessState::Stopped || is_ending {
+            return;
+        }
+        crate::scheduler::timer::sleep::sleep_ns(LONGEST_NS);
+    }
+}
+
+/// `SIGCONT` acts when it is sent: a process that is stopped looks at nothing.
+fn go_on(pcb: &ProcessControlBlock) {
+    if pcb.state() != ProcessState::Stopped {
+        return;
+    }
+    pcb.set_state(ProcessState::Running);
+    pcb.stop_news.store(CONTINUED, Ordering::Release);
+    pcb.for_each_thread_ptr(|thread| {
+        // SAFETY: a thread of the list of a live process.
+        wake_thread_for_signal(unsafe { &(*thread).sched_tcb });
+    });
+    tell_parent(pcb);
 }
 
 /// Terminates the whole process of the current `thread` as if `sig_n` had killed it.

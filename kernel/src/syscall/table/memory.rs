@@ -65,7 +65,10 @@ pub fn sys_munmap(addr: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
         Err(e) => return e,
     };
     match crate::memory::virt::mmap::do_munmap(addr, len) {
-        Ok(_) => 0,
+        Ok(_) => {
+            crate::security::activity::unmapped(crate::syscall::fast_path::syscall_current_pid());
+            0
+        }
         Err(e) => e.to_kernel_errno() as i64,
     }
 }

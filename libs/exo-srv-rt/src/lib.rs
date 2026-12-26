@@ -223,6 +223,14 @@ pub const SHIELD_STATUS: u32 = 1;
 pub const SHIELD_LINE: u32 = 2;
 /// Gives its rights back to a program. Only for `init`, that asks for the password of the administrator.
 pub const SHIELD_RELEASE: u32 = 3;
+/// The name of a rule.
+pub const SHIELD_RULE: u32 = 4;
+/// What is in a file that the shell has open, by its number.
+pub const SHIELD_LOOK: u32 = 5;
+/// Ends a program that is held, with all that it has started.
+pub const SHIELD_END: u32 = 6;
+/// What the command of this rank has done, the last one first: twice its rank, then one more for the counts.
+pub const SHIELD_STORY: u32 = 7;
 
 /// Tells `exo_shield` what the client `pid` has tried, through the kernel: it never waits, and the report cannot be
 /// forged by a program. From the crypto server: it has used the key of another client. From the network server: nobody

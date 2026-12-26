@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::fs::exofs::core::ExofsError;
-use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
 use crate::syscall::validation::{read_user_typed, write_user_typed};
 
 #[derive(Clone, Copy)]
@@ -262,10 +262,21 @@ fn wait_for_lock_event(observed_gen: u64) -> Result<(), FsBridgeError> {
     Ok(())
 }
 
+/// The file that a process has open under this number, if it may read it.
+pub fn file_of(pid: u32, fd: u32) -> Option<crate::fs::exofs::core::types::BlobId> {
+    let entry = OBJECT_TABLE.get_for(resolve_fd(pid, fd).ok()?.handle, pid.into())?;
+    let is_file = !blob_is_directory_by_id(&entry.blob_id) && blob_len(&entry.blob_id).is_ok() && removable::opened(&entry.blob_id).is_none();
+    (is_file && entry.can_read()).then_some(entry.blob_id)
+}
+
 /// Close an `OBJECT_TABLE` handle and clean up any pseudo-blob when its last reference drops.
 #[inline]
 pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
-    if let Some(blob_id) = OBJECT_TABLE.close_for_cleanup(obj_fd) {
+    if let Some(ObjectFdEntry { blob_id, was, owner_uid, .. }) = OBJECT_TABLE.close_for_cleanup(obj_fd) {
+        if let Some(was) = was {
+            use crate::security::activity::{closed, shape::Shape};
+            closed(&blob_id, Shape::from_number(was), owner_uid as u32);
+        }
         if OBJECT_TABLE.open_count_for(&blob_id) == 0 {
             cleanup_closed_blob(blob_id);
         }

@@ -68,6 +68,13 @@ pub fn restrict_process(pid: u32, flags: u64) -> bool {
     true
 }
 
+/// Takes back one that only lasts for a while.
+pub fn lift_restriction(pid: u32, flag: u64) {
+    if let Some(restrictions) = PROCESS_RESTRICTIONS.get(pid as usize) {
+        restrictions.fetch_and(!flag, Ordering::Release);
+    }
+}
+
 /// FIX-07 (RULE PLEDGE-01): Applies irreversible `exo_pledge()` restrictions to `pid`,
 /// persisting them in `PROCESS_BASE_PLEDGE` so a subsequent quarantine/release cycle
 /// can never weaken pledged restrictions.

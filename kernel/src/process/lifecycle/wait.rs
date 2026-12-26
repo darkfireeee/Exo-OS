@@ -31,7 +31,7 @@ impl WaitOptions {
     /// Reported when a child is stopped (SIGSTOP).
     pub const WUNTRACED: u32 = 1 << 1;
     /// Reported when a child resumes (SIGCONT).
-    pub const WCONTINUED: u32 = 1 << 2;
+    pub const WCONTINUED: u32 = 1 << 3;
 
     pub fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -120,9 +120,8 @@ pub fn do_waitpid(
     opts: WaitOptions,
     caller_tcb: &crate::scheduler::core::task::ThreadControlBlock,
 ) -> Result<WaitResult, WaitError> {
-    // Fast scan: look for an already Zombie child in the registry.
-    let result = reap_zombie_child(caller_pid, wait_pid, opts);
-    if let Some(r) = result {
+    let news = || reap_zombie_child(caller_pid, wait_pid).or_else(|| stopped_child(caller_pid, wait_pid, opts));
+    if let Some(r) = news() {
         return Ok(r);
     }
     // No Zombie child found.
@@ -139,7 +138,7 @@ pub fn do_waitpid(
     // Loop: spurious wakeups are tolerated.
     loop {
         // Attempt to reap immediately before interrupting on pending signal
-        if let Some(r) = reap_zombie_child(caller_pid, wait_pid, opts) {
+        if let Some(r) = news() {
             return Ok(r);
         }
         // Check pending signal (EINTR if non-SIGCHLD signal).
@@ -152,7 +151,7 @@ pub fn do_waitpid(
             WAIT_TABLE.wait_interruptible(caller_tcb as *const _ as *mut _);
         }
         // Retry.
-        if let Some(r) = reap_zombie_child(caller_pid, wait_pid, opts) {
+        if let Some(r) = news() {
             return Ok(r);
         }
         if !has_children(caller_pid, wait_pid) {
@@ -173,8 +172,29 @@ struct ZombieCandidate {
     code: u32,
 }
 
-fn reap_zombie_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Option<WaitResult> {
-    let candidate = scan_zombie_children(parent_pid, wait_pid, opts)?;
+/// A child that was stopped or goes on, if the parent asks for it. Told once.
+fn stopped_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Option<WaitResult> {
+    use crate::process::signal::delivery::CONTINUED;
+    if !opts.has(WaitOptions::WUNTRACED) && !opts.has(WaitOptions::WCONTINUED) {
+        return None;
+    }
+    PROCESS_REGISTRY.find(|pcb| {
+        if pcb.ppid() != parent_pid || !is_asked(pcb, parent_pid, wait_pid) {
+            return None;
+        }
+        let news = pcb.stop_news.load(Ordering::Acquire);
+        let (wanted, wstatus, reason) = match news {
+            0 => return None,
+            CONTINUED => (WaitOptions::WCONTINUED, CONTINUED, WaitReason::Continued),
+            signal => (WaitOptions::WUNTRACED, signal << 8 | 0x7F, WaitReason::Stopped),
+        };
+        let is_told = opts.has(wanted) && pcb.stop_news.compare_exchange(news, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+        is_told.then_some(WaitResult { pid: pcb.pid, wstatus, reason })
+    })
+}
+
+fn reap_zombie_child(parent_pid: Pid, wait_pid: i32) -> Option<WaitResult> {
+    let candidate = scan_zombie_children(parent_pid, wait_pid)?;
     if !collect(candidate.pid, parent_pid) {
         return None;
     }
@@ -215,7 +235,6 @@ pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
 fn scan_zombie_children(
     parent_pid: Pid,
     wait_pid: i32,
-    _opts: WaitOptions,
 ) -> Option<ZombieCandidate> {
     let zombie = |pcb: &ProcessControlBlock| {
         let is_ours = pcb.ppid() == parent_pid && pcb.state() == ProcessState::Zombie && is_asked(pcb, parent_pid, wait_pid);

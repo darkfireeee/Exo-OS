@@ -314,6 +314,19 @@ fn spawn_in(state: &mut ShellState, group: i64, work: impl FnOnce(&mut ShellStat
     }
 }
 
+/// What a process says when somebody has stopped it: it waits, and is one of the jobs.
+pub const STOPPED: i32 = 0x7F;
+/// `wait4` also tells about those.
+pub const UNTRACED: u64 = 2;
+
+/// A program was stopped in front of the terminal: whoever is there goes on without it.
+pub fn note_stopped(pid: i64, text: String, state: &mut ShellState) {
+    let number = state.script.jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
+    write_all(format!("\n[{number}] {pid} is stopped: {text}\n").as_bytes());
+    state.script.jobs.push(Job { number, pid, text });
+    state.last_status = 128 + 19;
+}
+
 /// Waits for a process, and returns its status. `block`: false to only look.
 fn wait_for(pid: i64, block: bool) -> Option<i32> {
     const NOHANG: u64 = 1;
@@ -334,13 +347,20 @@ fn wait_for(pid: i64, block: bool) -> Option<i32> {
     }
 }
 
-fn wait_in_front(pid: i64, group: i64, state: &mut ShellState) {
-    if !state.script.is_child {
-        set_tty_foreground(group as u32);
+fn wait_in_front(pid: i64, group: i64, text: impl FnOnce() -> String, state: &mut ShellState) {
+    if state.script.is_child {
+        state.last_status = wait_for(pid, true).unwrap_or(0);
+        return;
     }
-    state.last_status = wait_for(pid, true).unwrap_or(0);
-    if !state.script.is_child {
-        take_back_terminal();
+    set_tty_foreground(group as u32);
+    let mut status = 0i32;
+    // SAFETY: the kernel writes the status.
+    while unsafe { syscall::syscall4(syscall::SYS_WAIT4, pid as u64, &mut status as *mut i32 as u64, UNTRACED, 0) } == syscall::EINTR {}
+    take_back_terminal();
+    match status & 0xFF {
+        STOPPED => note_stopped(pid, text(), state),
+        signal if signal & 0x7F != 0 => state.last_status = 128 + (signal & 0x7F),
+        _ => state.last_status = status >> 8 & 0xFF,
     }
 }
 
@@ -404,7 +424,7 @@ fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
     }
     // The last one tells the status. Those before it end by themselves: nobody reads them any more.
     if let Some(last) = children.pop() {
-        wait_in_front(last, children.first().copied().unwrap_or(last), state);
+        wait_in_front(last, children.first().copied().unwrap_or(last), || nodes.iter().map(describe).collect::<Vec<_>>().join(" | "), state);
         let status = state.last_status;
         if status == INTERRUPTED {
             for &pid in &children {
@@ -542,7 +562,7 @@ fn run_command(command: &Command, state: &mut ShellState) {
     }
     let child = spawn(state, |state| start_program(&words, &assignments, command, state));
     if let Some(pid) = child {
-        wait_in_front(pid, pid, state);
+        wait_in_front(pid, pid, || words.join(" "), state);
     }
 }
 
@@ -727,7 +747,7 @@ fn run_shell_command(words: &[String], state: &mut ShellState) -> bool {
         }
         "wait" => {
             for job in std::mem::take(&mut state.script.jobs) {
-                wait_in_front(job.pid, job.pid, state);
+                wait_in_front(job.pid, job.pid, || job.text, state);
             }
         }
         "read" => {

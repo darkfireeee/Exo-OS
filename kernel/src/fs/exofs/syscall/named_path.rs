@@ -86,6 +86,13 @@ pub(super) fn check_may_open(path: &[u8], blob: &BlobId, read: bool, write: bool
 
 /// Blob to change when an existing file is opened for writing, see
 /// `fs_bridge::blob_to_change`. The names must be locked.
+/// Tells what the program that asks is about to do with a file: see `security/activity`.
+pub(super) fn opening(path: &[u8], existing: Option<&BlobId>, reads: bool, writes: bool) -> Option<crate::security::activity::shape::Shape> {
+    // The name that was given may go through other places than the file.
+    let path = fs_bridge::resolve_path_with_symlinks(path, true, existing.is_none()).ok()?;
+    crate::security::activity::opening(&path, existing, reads, writes, syscall_current_pid())
+}
+
 pub(super) fn open_for_change(path: &[u8], keep_content: bool) -> ExofsResult<BlobId> {
     let path = fs_bridge::resolve_path_with_symlinks(path, true, false).map_err(from_bridge)?;
     let blob_id = fs_bridge::blob_to_change(&path, keep_content, syscall_current_pid())
@@ -119,6 +126,7 @@ pub(super) fn create(path: &[u8], kind: ObjectKind, size: usize, mode: u32) -> E
     };
     fs_bridge::set_up_new_file(blob_id, mode, pid, &path);
     fs_bridge::name_new_blob(&parent, &leaf, blob_id, entry_kind(kind)).map_err(from_bridge)?;
+    crate::security::activity::made(&path, &blob_id, pid);
     if kind != ObjectKind::Directory {
         fs_bridge::note_written_file(&path, blob_id);
     }

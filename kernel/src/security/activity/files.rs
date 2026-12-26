@@ -1,0 +1,230 @@
+//! Files that `exo_shield` looks at (`servers/exo_shield/src/rules.rs`), and what becomes of those that it finds dangerous.
+//!
+//! A file that a program has written waits here until the server has read it. A program that does not come from the system
+//! only starts once it was looked at. A dangerous file is closed to everybody by its levels, kept with it on the disk: it can
+//! still be removed, and given back by whoever has the password of the administrator.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use super::{now_ns, secret_of, size_of_file, wake_the_shield};
+use crate::fs::exofs::core::types::BlobId;
+use crate::scheduler::sync::spinlock::SpinLock;
+
+const PATH: usize = 88;
+/// More than what programs write between two looks. Beyond that, a file is only looked at if it is started, or asked for.
+const MOST: usize = 128;
+/// A larger file is only read up to there.
+const LARGEST: u64 = 64 << 20;
+
+struct Waiting {
+    number: u32,
+    blob: BlobId,
+    /// Who has written it, or wants to start it.
+    pid: u32,
+    path: [u8; PATH],
+    is_closed: bool,
+    is_given: bool,
+}
+
+static WAITING: SpinLock<Vec<Waiting>> = SpinLock::new(Vec::new());
+/// Programs that nothing was found in, until they change.
+static CLEAN: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+fn place_of(blob: &BlobId) -> (&'static AtomicU64, u64) {
+    let secret = secret_of(blob) | 1;
+    (&CLEAN[(secret >> 1) as usize % CLEAN.len()], secret)
+}
+
+/// Its content is going to change.
+pub fn forget(blob: &BlobId) {
+    let (place, secret) = place_of(blob);
+    // Another one may have the place.
+    let _was_there = place.compare_exchange(secret, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+}
+
+fn is_clean(blob: &BlobId) -> bool {
+    let (place, secret) = place_of(blob);
+    place.load(Ordering::Acquire) == secret
+}
+
+/// The end of a path: it says more than its beginning.
+fn shortened(path: &[u8]) -> [u8; PATH] {
+    let mut out = [0; PATH];
+    let end = &path[path.len().saturating_sub(PATH)..];
+    out[..end.len()].copy_from_slice(end);
+    out
+}
+
+fn add(path: &[u8], blob: &BlobId, pid: u32, is_closed: bool) -> bool {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let mut waiting = WAITING.lock();
+    if let Some(known) = waiting.iter_mut().find(|file| file.blob == *blob) {
+        (known.is_closed, known.is_given) = (is_closed, false);
+        return true;
+    }
+    if waiting.len() >= MOST {
+        // One that is still open may stay so for ever.
+        let Some(place) = waiting.iter().position(|file| !file.is_closed) else { return false };
+        waiting.remove(place);
+    }
+    if waiting.try_reserve(1).is_err() {
+        return false;
+    }
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    waiting.push(Waiting { number, blob: *blob, pid, path: shortened(path), is_closed, is_given: false });
+    true
+}
+
+/// A program is about to write in it.
+pub fn written(path: &[u8], blob: &BlobId, pid: u32) {
+    forget(blob);
+    add(path, blob, pid, false);
+}
+
+pub fn closed(blob: &BlobId) {
+    if let Some(file) = WAITING.lock().iter_mut().find(|file| file.blob == *blob) {
+        (file.is_closed, file.is_given) = (true, false);
+    }
+}
+
+pub fn removed(blob: &BlobId) {
+    WAITING.lock().retain(|file| file.blob != *blob);
+}
+
+/// Whether a program that does not come from the system may start. Waits until it was looked at.
+pub fn may_start(path: &[u8], blob: &BlobId, pid: u32) -> bool {
+    /// Enough to read the largest one.
+    const LONGEST_WAIT_MS: u64 = 3000;
+    if is_clean(blob) {
+        return true;
+    }
+    add(path, blob, pid, true);
+    if !wake_the_shield() {
+        // Nobody looks at anything: this system was made without it.
+        return true;
+    }
+    let end = now_ns() + LONGEST_WAIT_MS * 1_000_000;
+    while now_ns() < end {
+        if is_clean(blob) {
+            return true;
+        }
+        if crate::syscall::fs_bridge::rights::is_in_quarantine(blob) || !crate::scheduler::timer::sleep::sleep_ns(1_000_000) {
+            return false;
+        }
+    }
+    false
+}
+
+/// A person asks what is in the file `fd` of the process `pid`. Its number.
+pub fn ask(pid: u32, fd: u32) -> Option<u32> {
+    let blob = crate::syscall::fs_bridge::file_of(pid, fd)?;
+    let is_added = add(b"", &blob, pid, true);
+    let mut waiting = WAITING.lock();
+    let file = waiting.iter_mut().find(|file| is_added && file.blob == blob)?;
+    file.is_given = true;
+    Some(file.number)
+}
+
+// ── What `exo_shield` asks and answers ───────────────────────────────────────
+
+/// One file to look at, as the server reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offered {
+    pub number: u32,
+    pub pid: u32,
+    pub size: u64,
+    pub path: [u8; PATH],
+}
+
+/// The next file, `None` if there is none.
+pub fn next() -> Option<Offered> {
+    let mut waiting = WAITING.lock();
+    let file = waiting.iter_mut().find(|file| file.is_closed && !file.is_given)?;
+    file.is_given = true;
+    let (number, pid, path, blob) = (file.number, file.pid, file.path, file.blob);
+    drop(waiting);
+    Some(Offered { number, pid, size: (size_of_file(&blob).unwrap_or(0) as u64).min(LARGEST), path })
+}
+
+fn blob_of(number: u32) -> Option<BlobId> {
+    WAITING.lock().iter().find(|file| file.number == number).map(|file| file.blob)
+}
+
+/// A piece of a file that was offered.
+pub fn read(number: u32, at: u64, count: usize) -> Option<Vec<u8>> {
+    let blob = blob_of(number)?;
+    crate::syscall::fs_bridge::file_ops::read_with_memory(&blob, usize::try_from(at).ok()?, count).ok()
+}
+
+/// The server has read it all.
+pub fn judged(number: u32, is_dangerous: bool) -> bool {
+    let mut waiting = WAITING.lock();
+    // Written again in the meantime: it comes back.
+    let Some(place) = waiting.iter().position(|file| file.number == number && file.is_given) else { return false };
+    let file = waiting.remove(place);
+    drop(waiting);
+    if is_dangerous {
+        crate::syscall::fs_bridge::rights::put_in_quarantine(file.blob);
+    } else {
+        let (place, secret) = place_of(&file.blob);
+        place.store(secret, Ordering::Release);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blob(i: u32) -> BlobId {
+        BlobId(*blake3::hash(&[b"waiting", &i.to_le_bytes()[..]].concat()).as_bytes())
+    }
+
+    static ONE_AT_A_TIME: spin::Mutex<()> = spin::Mutex::new(());
+
+    fn started() -> spin::MutexGuard<'static, ()> {
+        let guard = ONE_AT_A_TIME.lock();
+        WAITING.lock().clear();
+        guard
+    }
+
+    #[test]
+    fn a_file_is_offered_once_it_is_closed() {
+        let _guard = started();
+        written(b"/home/a", &blob(1), 70);
+        assert_eq!(next(), None);
+        closed(&blob(1));
+        let offered = next().expect("closed");
+        assert_eq!((offered.pid, &offered.path[..8]), (70, &b"/home/a\0"[..]));
+        assert_eq!(next(), None);
+        // Written again while it is read: what was read says nothing any more.
+        written(b"/home/a", &blob(1), 70);
+        assert!(!judged(offered.number, false) && !is_clean(&blob(1)));
+        closed(&blob(1));
+        let again = next().expect("again");
+        assert!(judged(again.number, false) && is_clean(&blob(1)));
+        assert!(!judged(again.number, false));
+        forget(&blob(1));
+        assert!(!is_clean(&blob(1)));
+    }
+
+    #[test]
+    fn a_crowd_of_open_files_does_not_keep_the_others_out() {
+        let _guard = started();
+        for i in 0..1000 {
+            written(b"/home/open", &blob(i), 70);
+        }
+        assert!(add(b"/home/bad", &blob(5000), 71, true));
+        assert_eq!(next().map(|file| file.pid), Some(71));
+        assert_eq!(WAITING.lock().len(), MOST);
+        WAITING.lock().clear();
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        let path = [&b"/home/user/"[..], &[b'x'; 200], b"/evil.sh"].concat();
+        assert!(shortened(&path).ends_with(b"/evil.sh"));
+    }
+}

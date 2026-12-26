@@ -115,11 +115,12 @@ impl ObjectFdTable {
         found
     }
 
-    pub fn close_for_cleanup(&self, fd: u32) -> Option<BlobId> {
+    /// The file that was closed.
+    pub fn close_for_cleanup(&self, fd: u32) -> Option<ObjectFdEntry> {
         self.acquire();
         let inner = unsafe { &mut *self.inner.get() };
-        let blob_id = inner.get_entry(fd).ok().map(|e| e.blob_id);
-        let found = if blob_id.is_some() {
+        let entry = inner.get_entry(fd).ok();
+        let found = if entry.is_some() {
             inner.close_slot(fd)
         } else {
             false
@@ -127,7 +128,7 @@ impl ObjectFdTable {
         self.release();
         if found {
             self.closes.fetch_add(1, Ordering::Relaxed);
-            blob_id
+            entry
         } else {
             self.errors.fetch_add(1, Ordering::Relaxed);
             None
@@ -153,6 +154,15 @@ impl ObjectFdTable {
         }
     }
 
+    /// Same, for the kernel that looks at the file of another program than the one that calls.
+    pub fn get_for(&self, fd: u32, owner: u64) -> Option<ObjectFdEntry> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let entry = unsafe { &*self.inner.get() }.get_entry(fd);
+        self.release();
+        entry.ok().filter(|entry| owner != 0 && entry.owner_uid == owner)
+    }
+
     pub fn blob_id_of(&self, fd: u32) -> ExofsResult<BlobId> {
         self.get(fd).map(|e| e.blob_id)
     }
@@ -161,6 +171,15 @@ impl ObjectFdTable {
         self.get(fd)?;
         self.acquire();
         let r = unsafe { &mut *self.inner.get() }.set_cursor(fd, cursor);
+        self.release();
+        r
+    }
+
+    /// Keeps what the file looked like, until it is closed.
+    pub fn set_was(&self, fd: u32, was: u16) -> ExofsResult<()> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let r = unsafe { &mut *self.inner.get() }.set_was(fd, was);
         self.release();
         r
     }

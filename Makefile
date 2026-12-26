@@ -311,6 +311,7 @@ build-rootfs-binaries:
 	@printf "# Welcome to ExoOS 0.2.0\n\nYour personal workspace /home/user is fully writable.\nYou can create, edit, and save files in Documents, Notes, Desktop, or Projects.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Documents/Welcome.txt"
 	@printf "// ExoOS Notes\nType your text here and press Ctrl+S to save.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Notes/Notes.txt"
 	@cp config/users/passwd config/users/group "$(ROOTFS_STAGING_DIR)/etc/"
+	@cp config/exoshield/rules "$(ROOTFS_STAGING_DIR)/etc/exoshield/"
 	@printf "[compositor]\nbackend = \"virtio-gpu+vesa-shadow\"\nsocket = \"/run/user/wayland-0\"\ntheme = \"exo-strata\"\ncursor_size = 64\n" > "$(ROOTFS_STAGING_DIR)/etc/exo-desktop/wayland.conf"
 	@printf "[theme]\nname = \"Exo-Strata Aurora\"\nwallpaper_top = \"#0d2642\"\nwallpaper_mid = \"#113256\"\nwallpaper_bottom = \"#0a1e36\"\naccent = \"#00c5ff\"\nwindow_border = \"#2e77b0\"\n" > "$(ROOTFS_STAGING_DIR)/usr/share/themes/exo-strata/theme.toml"
 	@printf "cursor_pointer_64x64_argb8888\nicon_terminal_32x32\nicon_exodoctor_32x32\nicon_calendar_32x32\nicon_exofs_32x32\n" > "$(ROOTFS_STAGING_DIR)/usr/share/icons/exo-strata/icons.manifest"

@@ -158,6 +158,12 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if !exists && fd_flags & open_flags::O_CREAT == 0 {
         return Err(FsBridgeError::NotFound);
     }
+    let was = if is_dir {
+        None
+    } else {
+        let file = exists.then_some(&blob_id);
+        crate::security::activity::opening(&normalized_path, file, open_flags::can_read(fd_flags), will_write, pid)
+    };
     if exists && (fd_flags & open_flags::O_CREAT != 0) && (fd_flags & open_flags::O_EXCL != 0) {
         return Err(FsBridgeError::Exists);
     }
@@ -171,6 +177,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
             .map_err(exofs_to_bridge_error)?;
         set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
         name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
+        crate::security::activity::made(&normalized_path, &blob_id, pid);
     }
     let truncate = fd_flags & open_flags::O_TRUNC != 0;
     if exists && !is_dir && open_flags::can_write(fd_flags) {
@@ -221,6 +228,9 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     let fd = OBJECT_TABLE
         .open(blob_id, fd_flags, size, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
+    if let Some(was) = was {
+        OBJECT_TABLE.set_was(fd, was.as_number()).map_err(exofs_to_bridge_error)?;
+    }
     // The content may take long to read: the other programs do not wait for it.
     drop(names);
     let reads_a_file = exists && !is_dir && open_flags::can_read(fd_flags);
@@ -461,6 +471,7 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&blob_id) {
         return Err(FsBridgeError::IsDir);
     }
+    crate::security::activity::removing(&normalized_path, &blob_id, pid);
     remove_parent_entry(&parent_path, &leaf)?;
     name_removed(blob_id, kind, pid)?;
     Ok(0)
@@ -523,6 +534,9 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
         Err(err) => return Err(err),
     };
 
+    if !src_is_dir {
+        crate::security::activity::renaming(&old_normalized, &new_normalized, &src_blob_id, replaced.as_ref().map(|(blob, _)| blob), pid);
+    }
     // Whatever the instant at which a save freezes the directories, the file has a name,
     // and a replaced target is either still there or already the new file.
     if old_parent == new_parent {

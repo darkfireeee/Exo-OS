@@ -46,6 +46,28 @@ const SYSTEM_SECRET: SecurityLabel = SecurityLabel::new(ConfidentialityLevel::Se
 /// Everything that people do, and the places where everybody writes.
 const SESSION: SecurityLabel = SecurityLabel::user_default();
 
+/// Nobody reads so high, and nobody trusts so little: a file that `exo_shield` has found dangerous. It can still be removed.
+const QUARANTINE: SecurityLabel = SecurityLabel::new(ConfidentialityLevel::TopSecret, IntegrityLevel::Untrusted);
+
+pub fn is_in_quarantine(blob: &BlobId) -> bool {
+    attributes::get(blob).is_some_and(|rights| rights.label == QUARANTINE.encode())
+}
+
+/// Closes a file to everybody, as long as it is on the disk.
+pub fn put_in_quarantine(blob: BlobId) {
+    attributes::update(blob, |rights| {
+        if rights.mode == 0 {
+            rights.mode = S_IFREG | OF_THE_SYSTEM;
+        }
+        rights.label = QUARANTINE.encode();
+    });
+}
+
+/// Somebody who may do it opens it again: its owner says its levels, as for any file.
+pub fn take_out_of_quarantine(blob: BlobId) {
+    attributes::update(blob, |rights| rights.label = 0);
+}
+
 /// The levels of a file. Those that it was created with, or else what its owner and its mode say.
 fn label_of(rights: &Attributes) -> SecurityLabel {
     let is_for_all = rights.mode & attributes::OTHERS_WRITE != 0 && rights.mode & S_IFMT != S_IFREG;
@@ -83,6 +105,9 @@ impl Caller {
     /// that a person has written, whatever link leads it there. Servers are the ones that may write down: they tell people
     /// what people may know. `init` starts everything, and is not judged.
     fn levels_allow(&self, rights: &Attributes, wanted: u32) -> bool {
+        if rights.label == QUARANTINE.encode() {
+            return wanted == 0;
+        }
         if self.is_root {
             return true;
         }
@@ -271,9 +296,14 @@ pub fn may_change_rights(blob: &BlobId, pid: u32) -> bool {
     caller.is_root || rights_of(blob).uid == caller.uid
 }
 
+/// A program that did not come with the system.
+pub fn is_of_people(program: &BlobId) -> bool {
+    label_of(&rights_of(program)).integrity < IntegrityLevel::High
+}
+
 /// Called before the first instruction of a program: only those of the system keep the tokens of the administrator.
 pub fn check_tokens_of(program: &BlobId, pid: u32) {
-    if label_of(&rights_of(program)).integrity < IntegrityLevel::High {
+    if is_of_people(program) {
         places::drop_from(pid);
     }
 }

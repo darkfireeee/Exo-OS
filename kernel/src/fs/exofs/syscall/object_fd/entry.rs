@@ -59,6 +59,8 @@ pub struct ObjectFdEntry {
     pub epoch_id: u64,
     /// Caller uid (for subsequent permission checks).
     pub owner_uid: u64,
+    /// What the file looked like before it could be changed (`security/activity`). `None`: nobody asks.
+    pub was: Option<u16>,
 }
 
 impl ObjectFdEntry {
@@ -73,6 +75,7 @@ impl ObjectFdEntry {
             ref_count: 0,
             epoch_id: 0,
             owner_uid: 0,
+            was: None,
         }
     }
 

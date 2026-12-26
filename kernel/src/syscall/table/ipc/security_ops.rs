@@ -228,7 +228,7 @@ pub fn sys_exo_shield_drain(
     buf_ptr: u64,
     count: u64,
     cmd_and_pid: u64,
-    _a4: u64,
+    offset: u64,
     _a5: u64,
     _a6: u64,
 ) -> i64 {
@@ -266,6 +266,43 @@ pub fn sys_exo_shield_drain(
             1 => crate::security::zero_trust::quarantine_process(target_pid),
             2 => crate::security::zero_trust::release_process_quarantine(target_pid),
             5 => return crate::security::shield_feed::stats().dropped as i64,
+            7 => {
+                use crate::security::activity::{read, Seen, SEEN_SIZE};
+                let mut seen = [Seen::default(); 8];
+                let wanted = (count as usize).min(seen.len());
+                if UserBuf::validate(buf_ptr, wanted * SEEN_SIZE, seen.len() * SEEN_SIZE).is_err() {
+                    return EFAULT;
+                }
+                let found = read(&mut seen[..wanted]);
+                if copy_to_user(buf_ptr as *mut u8, seen.as_ptr().cast(), found * SEEN_SIZE).is_err() {
+                    return EFAULT;
+                }
+                return found as i64;
+            }
+            8 => crate::security::activity::looked(target_pid),
+            9 => crate::security::activity::pause(target_pid),
+            10 => crate::security::activity::allow(target_pid),
+            11 => {
+                use crate::security::activity::files::{next, Offered};
+                const SIZE: usize = size_of::<Offered>();
+                if count != SIZE as u64 || UserBuf::validate(buf_ptr, SIZE, SIZE).is_err() {
+                    return EFAULT;
+                }
+                let Some(file) = next() else { return 0 };
+                return if copy_to_user(buf_ptr as *mut u8, (&raw const file).cast(), SIZE).is_ok() { 1 } else { EFAULT };
+            }
+            12 => {
+                const LARGEST_PIECE: usize = 64 << 10;
+                let count = (count as usize).min(LARGEST_PIECE);
+                if UserBuf::validate(buf_ptr, count, LARGEST_PIECE).is_err() {
+                    return EFAULT;
+                }
+                let Some(piece) = crate::security::activity::files::read(target_pid, offset, count) else { return ESRCH };
+                return if copy_to_user(buf_ptr as *mut u8, piece.as_ptr(), piece.len()).is_ok() { piece.len() as i64 } else { EFAULT };
+            }
+            13 => crate::security::activity::files::judged(target_pid, count != 0),
+            15 => crate::security::activity::end(target_pid),
+            14 => return crate::security::activity::files::ask(target_pid, count as u32).map_or(ESRCH, i64::from),
             // The name of a process, for people.
             6 => {
                 let pid = crate::process::core::pid::Pid(target_pid);
@@ -394,6 +431,9 @@ pub fn sys_exo_service_begin(class: u64, uid: u64, gid: u64, _a4: u64, _a5: u64,
     }
     if class == ServiceClass::Exosh {
         crate::security::ipc_policy::note_console_user(uid);
+    }
+    if class == ServiceClass::Unknown {
+        crate::security::activity::begin(pcb);
     }
     pcb.next_service.store(class as u8, Ordering::Release);
     pcb.set_credentials(Credentials::new(uid, gid));

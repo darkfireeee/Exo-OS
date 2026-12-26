@@ -127,6 +127,7 @@ impl ObjectFdTableInner {
             ref_count: 1,
             epoch_id,
             owner_uid,
+            was: None,
         };
         self.fill(idx, entry);
         self.open_count = self.open_count.saturating_add(1);
@@ -213,6 +214,12 @@ impl ObjectFdTableInner {
     pub fn set_cursor(&mut self, fd: u32, cursor: u64) -> ExofsResult<()> {
         let idx = self.canonical_slot_of_fd(fd)?;
         self.slots[idx].cursor = cursor;
+        Ok(())
+    }
+
+    pub fn set_was(&mut self, fd: u32, was: u16) -> ExofsResult<()> {
+        let idx = self.canonical_slot_of_fd(fd)?;
+        self.slots[idx].was = Some(was);
         Ok(())
     }
 

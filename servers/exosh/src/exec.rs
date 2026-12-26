@@ -365,7 +365,7 @@ pub fn run_external_with_pledge(
                 syscall::SYS_WAIT4,
                 child as u64,
                 &mut status as *mut i32 as u64,
-                0,
+                if has_group { crate::shell::UNTRACED } else { 0 },
                 0,
             )
         };
@@ -378,6 +378,8 @@ pub fn run_external_with_pledge(
     }
     if wait_rc < 0 {
         print_errno(b"wait4", wait_rc);
+    } else if status & 0xFF == crate::shell::STOPPED {
+        crate::shell::note_stopped(child, String::from_utf8_lossy(line.trim_ascii()).into_owned(), state);
     } else {
         state.last_status = if (status & 0x7f) == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) };
     }
