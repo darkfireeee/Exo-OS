@@ -106,7 +106,7 @@ The kernel says who asks: there is no token to steal.
 
 - A backup program looks like a theft: it reads everything and sends it. It is held once, and `admin release` lets it go on.
 - A picture that becomes another noise, and keeps its beginning and its end, is not counted as spoiled. Its former content is kept all the same.
-- Files of a USB stick are not counted.
+- A file of a USB stick is known by its name, and only kept up to 1 MiB.
 - Copies of files are in memory: they are lost if the machine stops before a person has decided.
 - The model has learned from the commands of a test bench, not from years of use.
 - A program that relays a connection to a shell through pipes is not seen: only one that gives the connection itself.

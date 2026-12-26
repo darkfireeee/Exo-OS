@@ -35,7 +35,8 @@ def rows_of(out: str) -> dict[int, tuple[float, list[int]]]:
     """What `exo shield activity` shows: the age in seconds and the counts of each command."""
     rows = {}
     for line in out.splitlines():
-        found = re.match(r"\s*(\d+)\s+\S+\s+([0-9.]+)\s+((?:\d+\s*){14})$", line)
+        # Without a name if it has ended before anybody asked.
+        found = re.match(r"\s*(\d+)\s(?:.*\s)?(\d+\.\d)\s+((?:\d+\s+){13}\d+)$", line)
         if found:
             rows.setdefault(int(found[1]), (float(found[2]), [int(word) for word in found[3].split()]))
     return rows
