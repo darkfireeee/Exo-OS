@@ -17,7 +17,9 @@ pub(crate) use exo_init_server::{
 };
 pub(crate) use exo_syscall_abi as syscall;
 
+mod places;
 mod boot_sequence;
+mod console;
 mod log;
 mod sigchld_handler;
 
@@ -137,6 +139,7 @@ unsafe fn reap_children(service_watchdog: &mut ServiceWatchdog) {
         }
 
         let dead_pid = pid as u32;
+        console::note_child_exit(dead_pid, wstatus);
         if let Some(idx) = supervisor::note_child_exit(&SERVICES, dead_pid) {
             service_watchdog.observe_stop(idx);
             notify_ipc_router_unregister(dead_pid, SERVICES[idx].name);
@@ -446,6 +449,11 @@ fn spawn_strate2_async_after_reply(service_watchdog: &mut ServiceWatchdog) {
     }
 }
 
+/// What a client wrote, but for the token that the kernel has checked.
+fn without_token(payload: &[u8]) -> &[u8] {
+    &payload[..payload.len().min(syscall::TOKEN_MESSAGE_SIZE)]
+}
+
 fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
     let mut request = protocol::InitRequest::zeroed();
     let mut async_strate2_after_reply = false;
@@ -587,6 +595,26 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                 async_strate2_after_reply = true;
                 execute_cold_respawn_phoenix(service_watchdog)
             }
+            protocol::INIT_MSG_ADMIN_SET => match console::set_password(without_token(payload)) {
+                0 => protocol::InitReply::ok(),
+                error => protocol::InitReply::error(error),
+            },
+            protocol::INIT_MSG_ADMIN_RUN => match console::run(without_token(payload), sender_pid) {
+                console::Answer::Later => return,
+                console::Answer::Now(error) => protocol::InitReply::error(error),
+                console::Answer::Restart(name) => match supervisor::runtime_index_by_name(&SERVICES, name) {
+                    // The shell that asks would not be there for the answer.
+                    Some(idx) if SERVICES[idx].name != "exosh" => match restart_service(idx, service_watchdog) {
+                        error @ ..0 => protocol::InitReply::error(error),
+                        _ => protocol::InitReply::ok(),
+                    },
+                    _ => protocol::InitReply::error(syscall::ESRCH),
+                },
+                console::Answer::Release(pid) => match console::release(pid) {
+                    0 => protocol::InitReply::ok(),
+                    error => protocol::InitReply::error(error),
+                },
+            },
             protocol::INIT_MSG_POWER_ACTION => {
                 let stop = match payload.first() {
                     Some(1) => Some(sigchld_handler::Stop::Restart),
@@ -651,6 +679,8 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
     {
         log::line(b"init_server: warning phx03 self-seal failed");
     }
+
+    places::prepare();
 
     // ── 2. Start all services in dependency waves ─────────────────────────────
     log::line(b"init_server: starting service graph");

@@ -15,7 +15,7 @@ const BUILTINS: &[&str] = &[
     "help", "exo", "pwd", "cd", "ls", "touch", "tree",
     "stat", "history", "time", "dd", "sync", "meminfo", "syscall-stat", "ipc-stat",
     "shutdown", "poweroff", "reboot", "ping", "tcping", "netrate", "resolve", "tlsget", "tlsserve",
-    "bench", "top", "ps", "kill", "clear", "beep", "chime", "calendar", "cal", "exo-calendar",
+    "bench", "top", "ps", "kill", "clear", "beep", "chime", "calendar", "cal", "exo-calendar", "admin",
 ];
 
 pub fn is_builtin(name: &[u8]) -> bool {
@@ -26,6 +26,8 @@ pub fn is_builtin(name: &[u8]) -> bool {
 pub fn run_builtin(cmd: &[u8], rest: &[u8], state: &mut ShellState) {
     if bytes_eq(cmd, b"help") {
         cmd_help();
+    } else if bytes_eq(cmd, b"admin") {
+        cmd_admin(rest, state);
     } else if bytes_eq(cmd, b"exo") {
         cmd_exo(rest, state);
     } else if bytes_eq(cmd, b"pwd") {
@@ -235,7 +237,11 @@ pub fn run_external_with_pledge(
         print_errno(b"fork", child);
         return Ok(());
     }
+    let has_group = !state.script.is_child;
     if child == 0 {
+        if has_group {
+            crate::shell::join_group(0, 0);
+        }
         restore_signals();
         // Apply redirections
         if has_stdin {
@@ -348,7 +354,10 @@ pub fn run_external_with_pledge(
         }
     }
 
-    set_tty_foreground(child as u32);
+    if has_group {
+        crate::shell::join_group(child, 0);
+        set_tty_foreground(child as u32);
+    }
     let mut status = 0i32;
     let wait_rc = loop {
         let rc = unsafe {
@@ -364,7 +373,9 @@ pub fn run_external_with_pledge(
             break rc;
         }
     };
-    set_tty_foreground(0);
+    if has_group {
+        take_back_terminal();
+    }
     if wait_rc < 0 {
         print_errno(b"wait4", wait_rc);
     } else {

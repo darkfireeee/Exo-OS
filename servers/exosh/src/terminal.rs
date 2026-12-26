@@ -97,6 +97,19 @@ pub fn set_tty_echo(enabled: bool) {
     }
 }
 
+/// The command has ended: the keyboard is for this shell again. That of the console always has it. One that another program
+/// has started has it with its group.
+pub fn take_back_terminal() {
+    let own = std::process::id();
+    let group = if syscall::peer_service_class(own) == syscall::SVC_EXOSH {
+        0
+    } else {
+        // SAFETY: no pointer.
+        unsafe { syscall::syscall1(syscall::SYS_GETPGID, 0) }.try_into().unwrap_or(own)
+    };
+    set_tty_foreground(group);
+}
+
 pub fn set_tty_foreground(pid: u32) {
     unsafe {
         let _ = syscall::syscall3(syscall::SYS_IOCTL, STDIN, 0x5410, pid as u64);

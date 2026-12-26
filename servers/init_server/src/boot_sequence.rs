@@ -285,7 +285,7 @@ fn should_quiet_console_after_ready(service_name: &str) -> bool {
 ///
 /// The kernel implements `vfork` as a separate CoW clone and blocks the parent
 /// until the child publishes `EXEC_DONE`.
-/// Contract upheld: the child only executes `setpgid` + `execve` (or `_exit`) and
+/// Contract upheld: the child only executes `setpgid`, `exo_service_begin` and `execve` (or `_exit`) and
 /// never returns from this function.
 ///
 /// Returns the child PID, or `0` if launch fails.
@@ -302,6 +302,19 @@ pub unsafe fn spawn_service(service_name: &str, bin_path: &[u8]) -> u32 {
         // SAFETY: `SYS_SETPGID(0, 0)` takes no pointer arguments.
         unsafe {
             let _ = syscall::syscall2(syscall::SYS_SETPGID, 0, 0);
+        }
+        let begun = match service_table::metadata(service_name) {
+            // SAFETY: three numbers.
+            Some(service) => unsafe {
+                let user = u64::from(service.user);
+                syscall::syscall3(syscall::SYS_EXO_SERVICE_BEGIN, service.class.into(), user, user)
+            },
+            None => syscall::EINVAL,
+        };
+        if begun < 0 {
+            log::service_error(b"init-child: identity refused ", service_name, begun);
+            // SAFETY: ends the child, without the rights that it would have kept.
+            unsafe { syscall::syscall1(syscall::SYS_EXIT_GROUP, 126) };
         }
         // Stratum 1 services do not consume argv/envp. Passing NULL avoids reading
         // from the CoW user stack inherited from PID 1 before `execve` replaces the AS.

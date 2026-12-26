@@ -7,6 +7,7 @@ mod doctor_metrics;
 mod media_usb;
 mod phoenix_audit;
 mod pkg_compat;
+mod shield;
 mod wayland_probe;
 
 pub use calendar::cmd_calendar;
@@ -58,6 +59,8 @@ pub fn cmd_exo(rest: &[u8], state: &mut ShellState) {
         handle_exo_audit(args);
     } else if bytes_eq(subcmd, b"log") || bytes_eq(subcmd, b"logs") {
         print_exo_logs(args);
+    } else if bytes_eq(subcmd, b"shield") {
+        shield::show(state);
     } else if bytes_eq(subcmd, b"disk") {
         disk::handle_exo_disk(args);
     } else if bytes_eq(subcmd, b"mount") {
@@ -98,6 +101,7 @@ fn print_exo_help() {
     write_all(b"  search <term>         Search package registry\n");
     write_all(b"  audit [--verify-chain] Verify ExoLedger cryptographic integrity\n");
     write_all(b"  log [--filter <tag>]  Display recent system monitor logs\n");
+    write_all(b"  shield                What programs were refused, and those that are confined\n");
     write_all(b"  disk check|repair     Read the whole disk, name what is damaged, repair what can be\n");
     write_all(b"  wayland, gui, gpu     Inspect Wayland Compositor & VirtIO-GPU status\n");
     write_all(b"  help                  Show this help message\n");

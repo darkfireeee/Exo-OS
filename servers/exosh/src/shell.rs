@@ -7,11 +7,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use exo_shell::{expand, parse, Command, Error, Link, Node, Redirection, Step, Target};
+use exo_shell::{expand, parse, Command, Error, Link, Node, Piece, Redirection, Step, Target};
 use exo_syscall_abi as syscall;
 
 use crate::exec::{external_command_path, run_builtin};
-use crate::terminal::{check_ctrl_c_poll, restore_signals, set_tty_foreground};
+use crate::terminal::{check_ctrl_c_poll, restore_signals, set_tty_foreground, take_back_terminal};
 use crate::types::*;
 use crate::util::*;
 
@@ -50,7 +50,7 @@ pub struct ScriptState {
     jobs: Vec<Job>,
     leave: Option<Leave>,
     /// True in a process made for one part of a pipeline.
-    is_child: bool,
+    pub is_child: bool,
     /// This process was made for one command only, and becomes it.
     has_one_command: bool,
     /// Commands come from the keyboard.
@@ -271,11 +271,27 @@ fn move_to(descriptor: i64, wanted: u64) {
     }
 }
 
+/// Puts `child` (0: this process) in a group (0: a new one, with its number): the keyboard and Ctrl-C are for a whole
+/// group. Done on both sides of the `fork`, since nobody knows which one runs first.
+pub fn join_group(child: i64, group: i64) {
+    // SAFETY: only numbers.
+    unsafe { syscall::syscall2(syscall::SYS_SETPGID, child as u64, group as u64) };
+}
+
 /// Starts a copy of the shell that runs `work`, then ends. Returns its number.
 fn spawn(state: &mut ShellState, work: impl FnOnce(&mut ShellState)) -> Option<i64> {
+    spawn_in(state, 0, work)
+}
+
+/// `group`: that of the first command of the same line. Those of a script stay in the one of the script.
+fn spawn_in(state: &mut ShellState, group: i64, work: impl FnOnce(&mut ShellState)) -> Option<i64> {
     exo_libc::fflush_all();
+    let has_group = !state.script.is_child;
     match std::os::exo::fork() {
         Ok(0) => {
+            if has_group {
+                join_group(0, group);
+            }
             restore_signals();
             state.script.is_child = true;
             state.script.has_one_command = true;
@@ -284,7 +300,12 @@ fn spawn(state: &mut ShellState, work: impl FnOnce(&mut ShellState)) -> Option<i
             work(state);
             std::process::exit(state.last_status);
         }
-        Ok(pid) => Some(pid as i64),
+        Ok(pid) => {
+            if has_group {
+                join_group(pid as i64, group);
+            }
+            Some(pid as i64)
+        }
         Err(error) => {
             print_errno(b"fork", -(error as i64));
             state.last_status = 126;
@@ -313,19 +334,29 @@ fn wait_for(pid: i64, block: bool) -> Option<i32> {
     }
 }
 
-fn wait_in_front(pid: i64, state: &mut ShellState) {
+fn wait_in_front(pid: i64, group: i64, state: &mut ShellState) {
     if !state.script.is_child {
-        set_tty_foreground(pid as u32);
+        set_tty_foreground(group as u32);
     }
     state.last_status = wait_for(pid, true).unwrap_or(0);
     if !state.script.is_child {
-        set_tty_foreground(0);
+        take_back_terminal();
     }
+}
+
+/// `ps` or `top`, that run in the shell itself.
+fn lists_processes(node: &Node) -> bool {
+    let Node::Command(command) = node else { return false };
+    matches!(command.words.first().map(Vec::as_slice), Some([Piece::Text { text, .. }]) if text == "ps" || text == "top")
 }
 
 fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
     if let [node] = nodes {
         return run_node(node, state);
+    }
+    let shows_list = nodes.iter().any(lists_processes);
+    if shows_list {
+        crate::builtins::proc::list_for_children();
     }
     let mut children = Vec::new();
     let mut input: Option<i64> = None;
@@ -342,7 +373,8 @@ fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
         }
         let [read, write] = ends.map(i64::from);
         let before = input.take();
-        let child = spawn(state, |state| {
+        let group = children.first().copied().unwrap_or(0);
+        let child = spawn_in(state, group, |state| {
             if let Some(input) = before {
                 move_to(input, STDIN);
             }
@@ -367,9 +399,12 @@ fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
     if let Some(input) = input {
         close(input);
     }
+    if shows_list {
+        crate::builtins::proc::forget_list();
+    }
     // The last one tells the status. Those before it end by themselves: nobody reads them any more.
     if let Some(last) = children.pop() {
-        wait_in_front(last, state);
+        wait_in_front(last, children.first().copied().unwrap_or(last), state);
         let status = state.last_status;
         if status == INTERRUPTED {
             for &pid in &children {
@@ -507,7 +542,7 @@ fn run_command(command: &Command, state: &mut ShellState) {
     }
     let child = spawn(state, |state| start_program(&words, &assignments, command, state));
     if let Some(pid) = child {
-        wait_in_front(pid, state);
+        wait_in_front(pid, pid, state);
     }
 }
 
@@ -592,8 +627,11 @@ fn start_program(words: &[String], assignments: &[(String, String)], command: &C
     if rc == ENOENT {
         return complain(&format!("{}: command not found", words[0]));
     }
-    // Not a program: perhaps a script, which is only read.
-    if let Some(text) = script_at(Path::new(std::ffi::OsStr::from_bytes(&path[..length]))) {
+    // Not a program: perhaps a script. The kernel has checked that this file may be started, and that this directory may hold
+    // programs: a script does as much as one.
+    const ENOEXEC: i64 = -8;
+    let script = if rc == ENOEXEC { script_at(Path::new(std::ffi::OsStr::from_bytes(&path[..length]))) } else { None };
+    if let Some(text) = script {
         state.script.arguments = words.to_vec();
         run_text(&text, state);
         return;
@@ -689,7 +727,7 @@ fn run_shell_command(words: &[String], state: &mut ShellState) -> bool {
         }
         "wait" => {
             for job in std::mem::take(&mut state.script.jobs) {
-                wait_in_front(job.pid, state);
+                wait_in_front(job.pid, job.pid, state);
             }
         }
         "read" => {

@@ -13,8 +13,13 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# The console belongs to `root`: only for the images that hold the tests of conformity.
+root-session = []
+
 [dependencies]
 spin.workspace = true
 blake3.workspace = true
+argon2.workspace = true
 exo-syscall-abi = { path = "../syscall_abi" }
 exo-phoenix-ssr = { path = "../../libs/exo-phoenix-ssr" }

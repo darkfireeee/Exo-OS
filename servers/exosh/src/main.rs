@@ -16,8 +16,15 @@ use exec::*;
 #[allow(unused_unsafe)]
 fn seed_default_wayland_env() {
     unsafe {
+        // SAFETY: one thread. `SYS_GETUID` has no argument.
+        let (user, home) = if exo_syscall_abi::syscall0(exo_syscall_abi::SYS_GETUID) == 0 { ("root", "/root") } else { ("user", "/home/user") };
+        for (name, value) in [("USER", user), ("HOME", home)] {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, value);
+            }
+        }
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            std::env::set_var("XDG_RUNTIME_DIR", "/run");
+            std::env::set_var("XDG_RUNTIME_DIR", "/run/user");
         }
         if std::env::var_os("WAYLAND_DISPLAY").is_none() {
             std::env::set_var("WAYLAND_DISPLAY", "wayland-0");

@@ -12,7 +12,3 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("exo"))'
 
 [dependencies]
 exo_syscall_abi = { package = "exo-srv-rt", path = "../../../libs/exo-srv-rt" }
-
-[target.'cfg(target_os = "none")'.dependencies]
-exo-rt = { path = "../../../libs/exo-rt" }
-exo-alloc = { path = "../../../libs/exo-alloc", features = ["global-alloc"] }
