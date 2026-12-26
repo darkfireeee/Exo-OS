@@ -50,6 +50,13 @@ pub const P0_ZONE_ENTRIES: usize = 16;
 /// Rounded down to 96 for clean alignment.
 const RING_BUFFER_ENTRIES: usize = 96;
 
+/// The first places of the ring are for what happens all the time (`ActionTag::Custom`: programs that start and end).
+/// The others are for refusals and attacks, that thousands of programs must not push out.
+const ORDINARY_ENTRIES: usize = 32;
+
+/// Out of the places for refusals, how many one process may have. Then it only pushes its own out.
+const ENTRIES_OF_ONE: usize = 16;
+
 /// Size of a LedgerEntry = 136 bytes.
 ///   seq: u64 (8) + tsc: u64 (8) + actor_oid: [u8;32] (32) + action: ActionTag (24)
 ///   + prev_hash: [u8;32] (32) + hash: [u8;32] (32) = 136 bytes
@@ -332,8 +339,9 @@ static GLOBAL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Number of used P0 entries.
 static P0_USED: AtomicUsize = AtomicUsize::new(0);
 
-/// Ring buffer head (write position).
+/// Ring buffer head (write position), for the ordinary events and for the others.
 static RING_HEAD: AtomicUsize = AtomicUsize::new(0);
+static REFUSAL_HEAD: AtomicUsize = AtomicUsize::new(0);
 
 /// Total entries written (P0 + ring).
 static TOTAL_WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -481,6 +489,28 @@ pub fn exo_ledger_append_p0(action: ActionTag) {
 // exo_ledger_append — Append into ring buffer (circular)
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn read_ring(idx: usize) -> LedgerEntry {
+    assert!(idx < RING_BUFFER_ENTRIES);
+    // SAFETY: inside the ring, under `P0_CHAIN_LOCK` or for a reader that checks the hash.
+    unsafe { core::ptr::read_volatile(ring_buffer_ptr().add(idx) as *const LedgerEntry) }
+}
+
+/// Where the next event of this process goes in the ring. `P0_CHAIN_LOCK` is held.
+fn next_place(action: &ActionTag, actor: &[u8; 32]) -> usize {
+    if matches!(action, ActionTag::Custom { .. }) {
+        return RING_HEAD.fetch_add(1, Ordering::AcqRel) % ORDINARY_ENTRIES;
+    }
+    // The process, whatever its thread.
+    let theirs = (ORDINARY_ENTRIES..RING_BUFFER_ENTRIES)
+        .map(|place| (read_ring(place), place))
+        .filter(|(entry, _)| entry.hash != [0; 32] && entry.actor_oid[..8] == actor[..8]);
+    let (count, oldest) = theirs.fold((0, (u64::MAX, 0)), |(count, oldest), (entry, place)| (count + 1, oldest.min((entry.seq, place))));
+    if count >= ENTRIES_OF_ONE {
+        return oldest.1;
+    }
+    ORDINARY_ENTRIES + REFUSAL_HEAD.fetch_add(1, Ordering::AcqRel) % (RING_BUFFER_ENTRIES - ORDINARY_ENTRIES)
+}
+
 /// Appends an entry into ledger ring buffer.
 ///
 /// If ring buffer is full, the oldest entry is overwritten
@@ -492,12 +522,13 @@ pub fn exo_ledger_append(action: ActionTag) {
     let _guard = P0_CHAIN_LOCK.lock();
     let seq = GLOBAL_SEQ.fetch_add(1, Ordering::AcqRel);
     let prev_hash = load_last_hash();
-    let head = RING_HEAD.fetch_add(1, Ordering::AcqRel) % RING_BUFFER_ENTRIES;
+    let actor_oid = current_actor_oid();
+    let head = next_place(&action, &actor_oid);
 
     let mut entry = LedgerEntry {
         seq,
         tsc: rdtsc(),
-        actor_oid: current_actor_oid(),
+        actor_oid,
         action: action.to_bytes(),
         prev_hash,
         hash: [0u8; 32],
@@ -507,7 +538,7 @@ pub fn exo_ledger_append(action: ActionTag) {
     entry.finalize_hash();
 
     // Write into ring buffer
-    // SAFETY: head < RING_BUFFER_ENTRIES by modulo construction.
+    // SAFETY: `next_place` stays inside the ring.
     unsafe {
         core::ptr::write_volatile(ring_buffer_ptr().add(head), entry);
     }
@@ -541,6 +572,7 @@ pub fn exo_ledger_init() {
     GLOBAL_SEQ.store(0, Ordering::Release);
     P0_USED.store(0, Ordering::Release);
     RING_HEAD.store(0, Ordering::Release);
+    REFUSAL_HEAD.store(0, Ordering::Release);
     TOTAL_WRITTEN.store(0, Ordering::Release);
     P0_OVERFLOW_REPORTED.store(false, Ordering::Release);
 
@@ -591,42 +623,22 @@ pub fn verify_p0_integrity() -> Result<usize, LedgerIntegrityError> {
     Ok(p0_used.min(P0_ZONE_ENTRIES))
 }
 
-/// Verifies integrity of ring buffer chain.
+/// Verifies the hash of every entry of the ring buffer. The order between them is the business of
+/// [`verify_chain_integrity`].
 ///
 /// Returns number of valid entries in ring buffer.
 pub fn verify_ring_integrity() -> Result<usize, LedgerIntegrityError> {
-    let head = RING_HEAD.load(Ordering::Acquire);
-    let count = head.min(RING_BUFFER_ENTRIES);
-
-    // Ring buffer is circular — verify from start
-    let mut prev_hash = [0u8; 32];
     let mut valid = 0;
-
-    for i in 0..count {
-        // SAFETY: i < count <= RING_BUFFER_ENTRIES, read-only.
-        let entry =
-            unsafe { core::ptr::read_volatile(ring_buffer_ptr().add(i) as *const LedgerEntry) };
-
-        // Unwritten entries have seq=0, ignore them
-        if entry.seq == 0 && valid == 0 {
+    for entry_idx in 0..RING_BUFFER_ENTRIES {
+        let entry = read_ring(entry_idx);
+        if entry.hash == [0; 32] {
             continue;
         }
-
-        if entry.prev_hash != prev_hash && valid > 0 {
-            // Chain may be broken by circular overflow
-            // This is not an error — expected with ring buffer
-            break;
+        if entry.hash != entry.compute_hash() {
+            return Err(LedgerIntegrityError::HashMismatch { entry_idx });
         }
-
-        let computed_hash = entry.compute_hash();
-        if entry.hash == computed_hash {
-            prev_hash = entry.hash;
-            valid += 1;
-        } else {
-            break;
-        }
+        valid += 1;
     }
-
     Ok(valid)
 }
 
@@ -641,8 +653,6 @@ pub fn verify_ring_integrity() -> Result<usize, LedgerIntegrityError> {
 pub fn verify_chain_integrity() -> Result<usize, LedgerIntegrityError> {
     let _guard = P0_CHAIN_LOCK.lock();
     let p0_count = P0_USED.load(Ordering::Acquire).min(P0_ZONE_ENTRIES);
-    let ring_head = RING_HEAD.load(Ordering::Acquire);
-    let ring_count = ring_head.min(RING_BUFFER_ENTRIES);
 
     const MAX_COMBINED: usize = P0_ZONE_ENTRIES + RING_BUFFER_ENTRIES;
     let mut entries: [(u64, [u8; 32], [u8; 32]); MAX_COMBINED] =
@@ -659,10 +669,11 @@ pub fn verify_chain_integrity() -> Result<usize, LedgerIntegrityError> {
         total += 1;
     }
 
-    for i in 0..ring_count {
-        // SAFETY: i < ring_count <= RING_BUFFER_ENTRIES, read-only under P0_CHAIN_LOCK.
-        let entry =
-            unsafe { core::ptr::read_volatile(ring_buffer_ptr().add(i) as *const LedgerEntry) };
+    for i in 0..RING_BUFFER_ENTRIES {
+        let entry = read_ring(i);
+        if entry.hash == [0; 32] {
+            continue; // Never written. An entry that was erased leaves the chain without its last hash, or its neighbour.
+        }
         if entry.hash != entry.compute_hash() {
             return Err(LedgerIntegrityError::HashMismatch {
                 entry_idx: p0_count + i,
@@ -837,6 +848,7 @@ mod tests {
         GLOBAL_SEQ.store(0, Ordering::Release);
         P0_USED.store(0, Ordering::Release);
         RING_HEAD.store(0, Ordering::Release);
+        REFUSAL_HEAD.store(0, Ordering::Release);
         TOTAL_WRITTEN.store(0, Ordering::Release);
         P0_OVERFLOW_REPORTED.store(false, Ordering::Release);
         clear_ledger_storage();
@@ -853,6 +865,38 @@ mod tests {
         assert_eq!(p0_used(), P0_ZONE_ENTRIES);
         assert!(total_written() >= written_before);
         assert!(read_ring_entry(0).is_some());
+    }
+
+    /// Programs that start and end by hundreds do not erase the trace of an attack, and neither does the next attack.
+    #[test]
+    fn noise_does_not_erase_the_traces() {
+        let find = |oid: u64| (0..RING_BUFFER_ENTRIES).map(read_ring).any(|entry| entry.action == ActionTag::AccessDenied { oid, rights: 1 }.to_bytes());
+        exo_ledger_append(ActionTag::AccessDenied { oid: 0xFEED, rights: 1 });
+        for data in 0..500 {
+            exo_ledger_append(ActionTag::Custom { tag: 0x4558_4954, data });
+        }
+        assert!(find(0xFEED));
+        assert!(verify_ring_integrity().is_ok_and(|valid| valid > ORDINARY_ENTRIES));
+        // One process that is refused again and again only replaces what it did itself.
+        let mut actor = [0u8; 32];
+        actor[..8].copy_from_slice(&77u64.to_le_bytes());
+        let refusal = ActionTag::AccessDenied { oid: 1, rights: 2 };
+        let mut places = [0usize; RING_BUFFER_ENTRIES];
+        for seq in 0..200u64 {
+            let _guard = P0_CHAIN_LOCK.lock();
+            let place = next_place(&refusal, &actor);
+            let entry = LedgerEntry { seq: 10_000 + seq, tsc: 0, actor_oid: actor, action: refusal.to_bytes(), prev_hash: [0; 32], hash: [1; 32] };
+            // SAFETY: inside the ring, under the lock.
+            unsafe { core::ptr::write_volatile(ring_buffer_ptr().add(place), entry) };
+            places[place] += 1;
+        }
+        assert_eq!(places.iter().filter(|&&count| count != 0).count(), ENTRIES_OF_ONE);
+        assert!(places[..ORDINARY_ENTRIES].iter().all(|&count| count == 0));
+        // The entries written by hand are not in the chain.
+        for (place, _) in places.iter().enumerate().filter(|(_, &count)| count != 0) {
+            // SAFETY: inside the ring; only the tests of this module write there.
+            unsafe { core::ptr::write_volatile(ring_buffer_ptr().add(place), LedgerEntry::zeroed()) };
+        }
     }
 
     #[test]
