@@ -1,7 +1,7 @@
 //! # syscall/fs_bridge/removable.rs — Files of sticks: `/mnt/usb`, `/mnt/usb2`…
 //!
-//! `usb_server` reads and writes them, and the kernel never looks at what a stick contains: it passes
-//! paths, bytes and names. A file is known by its path and by the number of its volume, so that a file
+//! `usb_server` reads and writes them, and the kernel never relies on what a stick contains: it passes
+//! paths, bytes and names, and counts what programs do with them (`security/activity`). A file is known by its path and by the number of its volume, so that a file
 //! opened on a stick is never looked for on the next one.
 //!
 //! Nothing here can be executed, nor mapped in memory. The files belong to `root`; the others read them.
@@ -21,6 +21,7 @@ use super::types::{
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
 use crate::scheduler::sync::spinlock::SpinLock;
+use crate::security::activity;
 use crate::syscall::server_window::{ServerWindow, WindowLock};
 use crate::syscall::validation::{copy_to_user, write_user_typed};
 use exo_abi::errno::{EIO, ENODEV};
@@ -271,6 +272,7 @@ pub(super) fn open(place: Place, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
     if writes && about.flags & FILES_IS_READ_ONLY != 0 {
         return Err(FsBridgeError::PermDenied);
     }
+    let was = if is_directory { None } else { opening(&place, is_new, open_flags::can_read(kept), writes, pid) };
     if kept & open_flags::O_TRUNC != 0 && about.size != 0 {
         if !writes {
             return Err(FsBridgeError::Invalid);
@@ -290,6 +292,9 @@ pub(super) fn open(place: Place, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
             return Err(exofs_to_bridge_error(error));
         }
     };
+    if let Some(was) = was {
+        OBJECT_TABLE.set_was(handle, was.as_number()).map_err(exofs_to_bridge_error)?;
+    }
     match install_process_fd(pid, handle as u64, fd_table_flags(flags, kept)) {
         Some(fd) => Ok(fd as i64),
         None if process_has_fd_table(pid) => {
@@ -315,6 +320,9 @@ pub(super) fn remove(place: &Place, is_directory: bool, pid: u32) -> Result<i64,
     if place.is_root() {
         return Err(FsBridgeError::Errno(exo_abi::errno::EBUSY as i16));
     }
+    if !is_directory {
+        activity::removing(&place.full_path(), &watch(place), pid);
+    }
     ask(place, FilesRequest { offset: is_directory.into(), ..question(FILES_REMOVE) }, b"").map(|_| 0)
 }
 
@@ -326,7 +334,16 @@ pub(super) fn rename(old: &[u8], new: &[u8], pid: u32) -> Option<Result<i64, FsB
             if old.is_root() || new.is_root() {
                 return Err(FsBridgeError::Errno(exo_abi::errno::EBUSY as i16));
             }
-            ask(&old, question(FILES_RENAME), &new.path).map(|_| 0)
+            let is_file = stat(&old)?.st_mode & S_IFMT == S_IFREG;
+            let replaced = stat(&new).is_ok().then(|| watch(&new));
+            if is_file {
+                activity::renaming(&old.full_path(), &new.full_path(), &watch(&old), replaced.as_ref(), pid);
+            }
+            ask(&old, question(FILES_RENAME), &new.path)?;
+            if is_file {
+                activity::has_another_name(&watch(&old), &watch(&new), pid);
+            }
+            Ok(0)
         }),
         // Programs then copy it, and remove it.
         _ => Err(FsBridgeError::Errno(exo_abi::errno::EXDEV as i16)),
@@ -341,7 +358,12 @@ pub(super) fn keep_rights(place: &Place) -> Result<i64, FsBridgeError> {
 
 pub(super) fn set_size(place: &Place, size: u64, pid: u32) -> Result<i64, FsBridgeError> {
     check_change(pid)?;
-    ask(place, FilesRequest { offset: size, ..question(FILES_SET_SIZE) }, b"").map(|_| 0)
+    let was = opening(place, false, false, true, pid);
+    let done = ask(place, FilesRequest { offset: size, ..question(FILES_SET_SIZE) }, b"").map(|_| 0);
+    if let Some(was) = was {
+        activity::closed(&watch(place), was, pid);
+    }
+    done
 }
 
 pub(super) fn space(place: &Place) -> Result<LinuxStatFs, FsBridgeError> {
@@ -361,6 +383,103 @@ pub(super) fn sync_all() -> Result<(), FsBridgeError> {
         result = result.and(synced.map(|_| ()));
     }
     result
+}
+
+// ── What programs do with them ───────────────────────────────────────────────
+
+/// Files that `security/activity` may ask about, the last ones: it only has their number.
+static WATCHED: SpinLock<Vec<(BlobId, Place)>> = SpinLock::new(Vec::new());
+
+/// The number of a file, always the same one as long as it has this name. These volumes do not tell capital letters from others.
+fn watch(place: &Place) -> BlobId {
+    const MOST: usize = 512;
+    let name = alloc::string::String::from_utf8_lossy(&place.path).to_uppercase();
+    let hash = blake3::Hasher::new().update(&place.volume.to_le_bytes()).update(name.as_bytes()).finalize();
+    let mut bytes = *hash.as_bytes();
+    bytes[..4].copy_from_slice(&[PSEUDO_REMOVABLE_TAG, b'E', b'X', b'O']);
+    let number = BlobId(bytes);
+    let mut watched = WATCHED.lock();
+    if !watched.iter().any(|(known, _)| *known == number) {
+        if watched.len() >= MOST {
+            watched.remove(0);
+        }
+        if watched.try_reserve(1).is_ok() {
+            watched.push((number, place.clone()));
+        }
+    }
+    number
+}
+
+fn watched(number: &BlobId) -> Option<Place> {
+    WATCHED.lock().iter().find(|(known, _)| known == number).map(|(_, place)| place.clone())
+}
+
+fn opening(place: &Place, is_new: bool, reads: bool, writes: bool, pid: u32) -> Option<activity::shape::Shape> {
+    let (path, number) = (place.full_path(), watch(place));
+    let was = activity::opening(&path, (!is_new).then_some(&number), reads, writes, pid);
+    if is_new {
+        activity::made(&path, &number, pid);
+    }
+    was
+}
+
+/// True for a file of a stick, open or not.
+pub fn is_on_a_stick(blob: &BlobId) -> bool {
+    is_pseudo_blob(blob, PSEUDO_REMOVABLE_TAG)
+}
+
+/// The number that `watch` gives to an open file.
+pub fn number_of(blob: &BlobId) -> Option<BlobId> {
+    opened(blob).map(|(place, _)| watch(&place))
+}
+
+/// Whether somebody else than the descriptor that is being closed can write in it.
+pub fn is_open(number: &BlobId) -> bool {
+    let Some(place) = watched(number) else { return false };
+    OPEN.lock().iter().filter(|(_, open, _)| *open == place).count() > 1
+}
+
+pub fn size_of_watched(number: &BlobId) -> Option<usize> {
+    let stat = stat(&watched(number)?).ok()?;
+    (stat.st_mode & S_IFMT == S_IFREG).then_some(stat.st_size as usize)
+}
+
+/// Some bytes of it, for the kernel itself.
+pub fn read_watched(number: &BlobId, at: usize, count: usize) -> Option<Vec<u8>> {
+    let place = watched(number)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(count).ok()?;
+    while bytes.len() < count {
+        let part = (count - bytes.len()).min(FILES_DATA_ROOM);
+        let talk = Talk::with(place.volume).ok()?;
+        let request = FilesRequest { offset: (at + bytes.len()) as u64, size: part as u32, ..question(FILES_READ) };
+        let got = (talk.ask(request, &place.path, b"").ok()?.size as usize).min(part);
+        if got == 0 {
+            break;
+        }
+        let start = bytes.len();
+        bytes.resize(start + got, 0);
+        talk.volume.window.read(FILES_PATH_ROOM, &mut bytes[start..]).ok()?;
+    }
+    Some(bytes)
+}
+
+/// `path_ops::give_back`, on a stick: these volumes have neither owners nor levels.
+pub(super) fn give_back(place: &Place, former: &BlobId, bytes: &[u8], is_theirs: impl Fn(&BlobId) -> bool) -> Result<bool, FsBridgeError> {
+    let number = watch(place);
+    match stat(place) {
+        Ok(stat) if stat.st_mode & S_IFMT != S_IFREG || number != *former && !is_theirs(&number) => return Err(FsBridgeError::Exists),
+        Ok(stat) if stat.st_size as usize == bytes.len() && read_watched(&number, 0, bytes.len()).as_deref() == Some(bytes) => return Ok(false),
+        Ok(_) => ask(place, question(FILES_SET_SIZE), b"")?,
+        Err(FsBridgeError::NotFound) => ask(place, question(FILES_CREATE), b"")?,
+        Err(error) => return Err(error),
+    };
+    for (i, part) in bytes.chunks(FILES_DATA_ROOM).enumerate() {
+        let talk = Talk::with(place.volume)?;
+        talk.volume.window.write(FILES_PATH_ROOM, part).map_err(errno_to_fs_error)?;
+        talk.ask(FilesRequest { offset: (i * FILES_DATA_ROOM) as u64, size: part.len() as u32, ..question(FILES_WRITE) }, &place.path, b"")?;
+    }
+    Ok(true)
 }
 
 // ── Open files ───────────────────────────────────────────────────────────────

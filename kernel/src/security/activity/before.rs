@@ -8,7 +8,8 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::stories::size_of_file;
+use super::stories::{read_file, size_of_file};
+use crate::syscall::fs_bridge::removable::is_on_a_stick;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::syscall::attributes::{self, Attributes};
@@ -16,6 +17,8 @@ use crate::scheduler::sync::spinlock::SpinLock;
 
 /// A larger file is not kept.
 const LARGEST: usize = 4 << 20;
+/// A stick is slow.
+const LARGEST_ON_A_STICK: usize = 1 << 20;
 const FOR_ONE_STORY: usize = 16 << 20;
 const FOR_ALL: usize = 64 << 20;
 const FILES: usize = 512;
@@ -54,7 +57,8 @@ impl Kept {
 
     /// `path` is about to change. `reads_the_disk`: whoever removes a whole folder does not wait for its content.
     pub fn keep(&self, path: &[u8], blob: &BlobId, reads_the_disk: bool) {
-        let Some(size) = size_of_file(blob).filter(|&size| (1..=LARGEST).contains(&size)) else { return };
+        let largest = if is_on_a_stick(blob) { LARGEST_ON_A_STICK } else { LARGEST };
+        let Some(size) = size_of_file(blob).filter(|&size| (1..=largest).contains(&size)) else { return };
         let is_known = |before: &Before| before.blob == *blob || before.path == path;
         if self.0.lock().iter().any(is_known) || !reads_the_disk && !BLOB_CACHE.contains(blob) || !self.make_room(size) {
             return;
@@ -70,7 +74,7 @@ impl Kept {
         let mut own_path = Vec::new();
         own_path.try_reserve_exact(path.len()).ok()?;
         own_path.extend_from_slice(path);
-        let bytes = crate::syscall::fs_bridge::file_ops::read_with_memory(blob, 0, size).ok()?;
+        let bytes = read_file(blob, 0, size)?;
         USED.fetch_add(bytes.len(), Ordering::Relaxed);
         Some(Before { path: own_path, blob: *blob, rights: attributes::get(blob), bytes, is_lost: false })
     }
@@ -104,6 +108,10 @@ impl Kept {
 
     /// Nobody has it open any more, and nothing bad is known of it. If nobody has written in it, it leaves.
     pub fn is_well(&self, blob: &BlobId) {
+        if is_on_a_stick(blob) {
+            // Nothing exact tells whether it has changed.
+            return;
+        }
         let now = attributes::get(blob).map(|rights| rights.modified);
         let size = size_of_file(blob);
         let is_same = |before: &Before| before.rights.map(|rights| rights.modified) == now && size == Some(before.bytes.len());

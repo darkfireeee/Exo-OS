@@ -9,6 +9,7 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::process::core::{pcb::ProcessControlBlock, pid::Pid, registry::PROCESS_REGISTRY};
 use crate::scheduler::sync::spinlock::SpinLock;
 use crate::security::zero_trust::{process_state, restriction_flags::AWAITS_A_LOOK};
+use crate::syscall::fs_bridge::{file_ops, removable};
 use super::{before::{Given, Kept}, files, shape::{self, Shape}};
 
 /// What is counted. The order is that of `exo_shield`.
@@ -41,11 +42,14 @@ pub enum Did {
 }
 
 pub const COUNTERS: usize = 13;
+const NAME: usize = crate::process::core::pcb::PROCESS_NAME_LEN;
 
 /// One command and all that it has started.
 pub struct Story {
     /// The first process.
     pub pid: u32,
+    /// Of the first program: the process may be gone when somebody asks.
+    name: SpinLock<[u8; NAME]>,
     /// Never given twice.
     id: u64,
     since_ns: u64,
@@ -102,6 +106,7 @@ impl Story {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             pid,
+            name: SpinLock::new([0; NAME]),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             since_ns: now_ns(),
             counts: [const { AtomicU64::new(0) }; COUNTERS],
@@ -209,6 +214,8 @@ fn is_kept(path: &[u8]) -> bool {
 /// A few thousand files made lately, and by which story. A place taken by another file only makes the first one count as
 /// one of somebody else.
 static MADE: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+/// The same for those that a story has read.
+static READ: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 
 /// A number that no program can choose for its files.
 pub(super) fn secret_of(blob: &BlobId) -> u64 {
@@ -226,12 +233,27 @@ fn note_made(secret: u64, story: &Story) {
     MADE[secret as usize % MADE.len()].store((secret & !0xFFF) ^ story.id << 1 | 1, Ordering::Relaxed);
 }
 
+/// The file is gone. Another one may get its number: it is not theirs because of this one.
+fn forget_who_made(secret: u64, story: &Story) {
+    let (place, mark) = (&MADE[secret as usize % MADE.len()], (secret & !0xFFF) ^ story.id << 1 | 1);
+    // Another file may have the place.
+    let _was_there = place.compare_exchange(mark, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+}
+
 fn was_made_by(secret: u64, story: &Story) -> bool {
     MADE[secret as usize % MADE.len()].load(Ordering::Relaxed) == (secret & !0xFFF) ^ story.id << 1 | 1
 }
 
+fn was_read_by(secret: u64, story: &Story) -> bool {
+    READ[secret as usize % READ.len()].load(Ordering::Relaxed) == (secret & !0xFFF) ^ story.id << 1 | 1
+}
+
 pub(super) fn size_of_file(blob: &BlobId) -> Option<usize> {
-    crate::syscall::fs_bridge::file_ops::blob_len(blob).ok()
+    if removable::is_on_a_stick(blob) { removable::size_of_watched(blob) } else { file_ops::blob_len(blob).ok() }
+}
+
+pub(super) fn read_file(blob: &BlobId, at: usize, count: usize) -> Option<Vec<u8>> {
+    if removable::is_on_a_stick(blob) { removable::read_watched(blob, at, count) } else { file_ops::read_with_memory(blob, at, count).ok() }
 }
 
 /// `None`: it is not worth reading a large file from the disk for this.
@@ -241,10 +263,10 @@ fn look_at(blob: &BlobId, secret: u64) -> Option<Shape> {
     if size == 0 {
         return Some(Shape::NOTHING);
     }
-    if size > LARGE && !crate::fs::exofs::cache::BLOB_CACHE.contains(blob) {
+    if size > LARGE && !removable::is_on_a_stick(blob) && !crate::fs::exofs::cache::BLOB_CACHE.contains(blob) {
         return None;
     }
-    let read = |at: usize, count: usize| crate::syscall::fs_bridge::file_ops::read_with_memory(blob, at, count).ok();
+    let read = |at: usize, count: usize| read_file(blob, at, count);
     let [second, third] = shape::places(size, secret);
     let [first, second, third] = [read(0, shape::PIECE)?, read(second, shape::PIECE)?, read(third, shape::PIECE)?];
     Some(Shape::of([&first, &second, &third], &read(size.saturating_sub(shape::END), shape::END)?))
@@ -281,6 +303,9 @@ pub fn opening(path: &[u8], existing: Option<&BlobId>, reads: bool, writes: bool
     if reads {
         story.add(Did::Read, 1);
         story.add(Did::ReadBytes, size_of_file(blob).unwrap_or(0) as u64);
+        if let Some(secret) = secret {
+            READ[secret as usize % READ.len()].store((secret & !0xFFF) ^ story.id << 1 | 1, Ordering::Relaxed);
+        }
     }
     let secret = secret.filter(|_| writes)?;
     story.add(Did::Change, 1);
@@ -312,7 +337,7 @@ pub fn made(path: &[u8], blob: &BlobId, pid: u32) {
 pub fn closed(blob: &BlobId, was: Shape, pid: u32) {
     if let Some(story) = story_of(pid) {
         // By another number, or by one of its children: a file is only done with when nobody can write in it.
-        let is_open = OBJECT_TABLE.is_open_to_write(blob);
+        let is_open = if removable::is_on_a_stick(blob) { removable::is_open(blob) } else { OBJECT_TABLE.is_open_to_write(blob) };
         let (was_told, is_free) = {
             let mut in_hand = story.in_hand.lock();
             // One that is not there has left its place to another one.
@@ -388,7 +413,9 @@ fn look_at_those_in_hand(story: &Arc<Story>, most: usize) {
         let in_hand = story.in_hand.lock();
         let count = in_hand.len().min(most);
         let first = story.turn.fetch_add(count, Ordering::Relaxed);
-        (0..count).map(|i| in_hand[(first + i) % in_hand.len()]).filter(|file| !file.is_told).collect()
+        // The server of the sticks may be slow, or gone: `exo_shield` does not wait for it.
+        let is_near = |file: &InHand| most != usize::MAX || !removable::is_on_a_stick(&file.blob);
+        (0..count).map(|i| in_hand[(first + i) % in_hand.len()]).filter(|file| !file.is_told && is_near(file)).collect()
     };
     for file in files {
         let Some(now) = look_at(&file.blob, secret_of(&file.blob)) else { continue };
@@ -437,13 +464,28 @@ pub fn removing(path: &[u8], blob: &BlobId, pid: u32) {
     files::removed(blob);
     let Some(story) = story_of(pid).filter(|_| is_kept(path)) else { return };
     note_folder(&story, path);
-    if !was_made_by(secret_of(blob), &story) {
-        if !story.is_allowed.load(Ordering::Relaxed) {
-            story.kept.keep(path, blob, false);
-            story.kept.is_lost(blob);
-        }
-        story.add(Did::Remove, 1);
+    let secret = secret_of(blob);
+    if was_made_by(secret, &story) {
+        return forget_who_made(secret, &story);
     }
+    if !story.is_allowed.load(Ordering::Relaxed) {
+        // Whoever has read it first may have taken its content away. Whoever empties a folder has not.
+        story.kept.keep(path, blob, was_read_by(secret, &story));
+        story.kept.is_lost(blob);
+    }
+    story.add(Did::Remove, 1);
+}
+
+/// On a stick, a file is known by its name.
+pub fn has_another_name(old: &BlobId, new: &BlobId, pid: u32) {
+    let Some(story) = story_of(pid) else { return };
+    let was_theirs = was_made_by(secret_of(old), &story);
+    forget_who_made(secret_of(old), &story);
+    forget_who_made(secret_of(new), &story);
+    if was_theirs {
+        note_made(secret_of(new), &story);
+    }
+    has_moved(old, *new, pid);
 }
 
 /// A file changes its name, and takes the place of `replaced`.
@@ -475,8 +517,17 @@ pub fn renaming(old_path: &[u8], path: &[u8], blob: &BlobId, replaced: Option<&B
 
 pub fn started_a_program(pcb: &ProcessControlBlock) {
     if let Some(story) = pcb.story.get() {
-        story.counts[Did::Start as usize].fetch_add(1, Ordering::Relaxed);
+        if story.counts[Did::Start as usize].fetch_add(1, Ordering::Relaxed) == 0 {
+            *story.name.lock() = pcb.name_snapshot();
+        }
     }
+}
+
+/// The name of a story whose process has ended.
+pub fn name_of(story: u32) -> Option<[u8; NAME]> {
+    let is_it = |its: &&Arc<Story>| its.pid == story;
+    let name = CHANGED.lock().iter().find(is_it).map(|story| *story.name.lock());
+    name.or_else(|| HELD.lock().iter().find(is_it).map(|story| *story.name.lock()))
 }
 
 /// `is_packet`: without a connection, whoever sends has said to whom. Of the others, one that only answers to those who

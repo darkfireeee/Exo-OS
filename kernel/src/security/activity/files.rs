@@ -78,8 +78,11 @@ fn add(path: &[u8], blob: &BlobId, pid: u32, is_closed: bool) -> bool {
 
 /// A program is about to write in it.
 pub fn written(path: &[u8], blob: &BlobId, pid: u32) {
-    forget(blob);
-    add(path, blob, pid, false);
+    // Nothing on a stick can be executed. What is copied from it is looked at once it is here.
+    if !crate::syscall::fs_bridge::removable::is_on_a_stick(blob) {
+        forget(blob);
+        add(path, blob, pid, false);
+    }
 }
 
 pub fn closed(blob: &BlobId) {

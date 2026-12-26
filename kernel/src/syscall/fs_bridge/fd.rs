@@ -275,7 +275,8 @@ pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
     if let Some(ObjectFdEntry { blob_id, was, owner_uid, .. }) = OBJECT_TABLE.close_for_cleanup(obj_fd) {
         if let Some(was) = was {
             use crate::security::activity::{closed, shape::Shape};
-            closed(&blob_id, Shape::from_number(was), owner_uid as u32);
+            let number = removable::number_of(&blob_id).unwrap_or(blob_id);
+            closed(&number, Shape::from_number(was), owner_uid as u32);
         }
         if OBJECT_TABLE.open_count_for(&blob_id) == 0 {
             cleanup_closed_blob(blob_id);

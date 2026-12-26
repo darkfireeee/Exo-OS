@@ -307,8 +307,8 @@ pub fn sys_exo_shield_drain(
             // The name of a process, for people.
             6 => {
                 let pid = crate::process::core::pid::Pid(target_pid);
-                let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(pid) else { return ESRCH };
-                let name = pcb.name_snapshot();
+                let name = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(pid).map(|pcb| pcb.name_snapshot());
+                let Some(name) = name.or_else(|| crate::security::activity::name_of(target_pid)) else { return ESRCH };
                 let size = name.len().min(count as usize);
                 if UserBuf::validate(buf_ptr, size, name.len()).is_err() || copy_to_user(buf_ptr as *mut u8, name.as_ptr(), size).is_err() {
                     return EFAULT;

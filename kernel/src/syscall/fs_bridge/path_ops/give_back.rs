@@ -20,6 +20,9 @@ pub fn give_back(
     bytes: Vec<u8>,
     is_theirs: impl Fn(&BlobId) -> bool,
 ) -> Result<bool, FsBridgeError> {
+    if let Some(place) = removable::find(path, false) {
+        return removable::give_back(&place, former, &bytes, is_theirs);
+    }
     let _names = blob_names::lock_names();
     if resolve_path_with_symlinks(path, false, true)? != path {
         return Err(FsBridgeError::Loop);
