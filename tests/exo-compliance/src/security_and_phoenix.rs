@@ -464,7 +464,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
             let mut quarantined = false;
             while Instant::now() < deadline {
                 let mask = unsafe { syscall2(SYS_EXO_PLEDGE, 0, 1) };
-                if mask >= 0 && (mask & SANDBOX_FULL) != 0 {
+                // In quarantine, everything is refused: this question too.
+                if in_quarantine() || mask >= 0 && (mask & SANDBOX_FULL) != 0 {
                     quarantined = true;
                     break;
                 }

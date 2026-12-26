@@ -166,10 +166,19 @@ pub fn push(mut ev: ShieldEvent) -> bool {
     true
 }
 
+/// Whether `exo_shield` would only throw this away: everything is refused to a program that it has confined, thousands of
+/// times a second if the program insists. What such a program does for its parent (a crash, a door) is still told.
+fn is_known_already(pid: u32, event_type: u8, severity: u8) -> bool {
+    use crate::security::zero_trust::{process_restrictions, restriction_flags::SANDBOX_FULL};
+    severity < severity::CRITICAL
+        && matches!(event_type, event_type::SYSCALL | event_type::IPC | event_type::CAPABILITY | event_type::FILESYSTEM)
+        && process_restrictions(pid) & SANDBOX_FULL != 0
+}
+
 /// Push shortcut (avoids constructing a `ShieldEvent` at call site).
 #[inline]
 pub fn push_event(pid: u32, event_type: u8, severity: u8, opcode: u32, arg0: u64, arg1: u64) {
-    if push(ShieldEvent::new(pid, event_type, severity, opcode, arg0, arg1)) {
+    if !is_known_already(pid, event_type, severity) && push(ShieldEvent::new(pid, event_type, severity, opcode, arg0, arg1)) {
         remember(pid);
     }
 }
@@ -313,6 +322,31 @@ mod tests {
         let n = drain(&mut out);
         let of = |pid: u32| out[..n].iter().filter(|e| e.pid == pid).count();
         assert_eq!((of(1240), of(1241), of(1242)), (8 + 1 + 1, 16, 1));
+    }
+
+    #[test]
+    fn a_confined_program_fills_nothing_but_hides_nothing_grave() {
+        use crate::security::zero_trust::{quarantine_process, release_process_quarantine};
+        const PID: u32 = 1250;
+        reset();
+        assert!(quarantine_process(PID));
+        let lost = stats().dropped;
+        for _ in 0..10 * RING_SIZE {
+            push_event(PID, event_type::SYSCALL, severity::HIGH, 35, 0, 0);
+            push_event(PID, event_type::FILESYSTEM, severity::LOW, 2, 0, 0);
+        }
+        // A child that has itself confined first must not hide its crash from the count of its parent.
+        push_event(PID, event_type::MEMORY, severity::HIGH, 0xDE, 0, 7);
+        push_event(PID, event_type::SYSCALL, severity::CRITICAL, 1, 0, 0);
+        let mut out = [ShieldEvent::zero(); RING_SIZE];
+        let n = drain(&mut out);
+        let seen: Vec<_> = out[..n].iter().filter(|e| e.pid == PID).map(|e| (e.event_type, e.opcode)).collect();
+        assert_eq!(seen, [(event_type::MEMORY, 0xDE), (event_type::SYSCALL, 1)]);
+        assert_eq!(stats().dropped, lost);
+        assert!(release_process_quarantine(PID));
+        push_event(PID, event_type::SYSCALL, severity::HIGH, 35, 0, 0);
+        assert_eq!(drain(&mut out), 1);
+        forget(PID);
     }
 
     #[test]
