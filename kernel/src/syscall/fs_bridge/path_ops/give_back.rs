@@ -58,6 +58,28 @@ pub fn give_back(
     }
 }
 
+/// Same thing when somebody else has written at `path` since: under another name, `path.before`. Neither of them is lost.
+pub fn give_back_beside(path: &[u8], rights: Option<Attributes>, bytes: Vec<u8>) -> Result<bool, FsBridgeError> {
+    const MOST: u8 = 99;
+    for number in 1..=MOST {
+        let mut name = Vec::new();
+        name.try_reserve_exact(path.len() + 10).map_err(|_| FsBridgeError::NoMemory)?;
+        name.extend_from_slice(path);
+        name.extend_from_slice(b".before");
+        if number > 1 {
+            name.extend([number / 10, number % 10].iter().skip_while(|&&digit| digit == 0).map(|digit| b'0' + digit));
+        }
+        let is_free = match removable::find(&name, false) {
+            Some(place) => removable::stat(&place).is_err(),
+            None => path_entry(&name).is_err(),
+        };
+        if is_free {
+            return give_back(&name, &BlobId::ZERO, rights, bytes, |_| false);
+        }
+    }
+    Err(FsBridgeError::Exists)
+}
+
 fn put(blob: BlobId, rights: Option<Attributes>, bytes: Vec<u8>) -> Result<(), FsBridgeError> {
     BLOB_CACHE.insert_dirty(blob, bytes).map_err(exofs_to_bridge_error)?;
     update_blob_exec_policy(blob, BLOB_EXEC_WRITTEN_RUNTIME, BLOB_EXEC_TRUSTED_SYSTEM);

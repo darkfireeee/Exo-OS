@@ -334,6 +334,7 @@ pub fn shield_reason(why: u8) -> &'static str {
         13 => "was sending many files away",
         15 => "was emptying file after file",
         16 => "was doing a little of all that attacks do",
+        17 => "was changing files when the machine stopped",
         _ => "did something unknown",
     }
 }

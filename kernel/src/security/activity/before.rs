@@ -1,8 +1,8 @@
 //! What files were before a command changed them: a person gets them back when it was an attack.
 //!
 //! `exo_shield` holds a program that spoils files after a few of them. Those few are here, with their owner and their levels, as
-//! long as the command lasts. In memory only: a copy on the disk of each file that is opened would cost as much as the change.
-//! A file that was opened and not changed leaves at once. One that was changed stays, whatever it looks like now: a picture
+//! long as the command lasts. In memory: a copy on the disk of each file that is opened would cost as much as the change. Only
+//! those that are lost go there, with the save that would write down what they have become (`on_disk.rs`). A file that was opened and not changed leaves at once. One that was changed stays, whatever it looks like now: a picture
 //! that has become another noise is lost too, and nothing tells it.
 
 use alloc::vec::Vec;
@@ -25,13 +25,27 @@ const FILES: usize = 512;
 
 static USED: AtomicUsize = AtomicUsize::new(0);
 
-struct Before {
-    path: Vec<u8>,
-    blob: BlobId,
-    rights: Option<Attributes>,
-    bytes: Vec<u8>,
+pub(super) struct Before {
+    pub path: Vec<u8>,
+    pub blob: BlobId,
+    pub rights: Option<Attributes>,
+    pub bytes: Vec<u8>,
     /// Spoiled, emptied or removed: the last one to leave.
-    is_lost: bool,
+    pub is_lost: bool,
+    /// What the same command has put in its place.
+    pub theirs: Option<BlobId>,
+    /// Somebody else has written there since: that is not lost either.
+    pub is_newer: bool,
+    /// Where it is on the disk.
+    pub saved: Option<BlobId>,
+}
+
+impl Before {
+    /// Read again from the disk.
+    pub fn from_disk(path: Vec<u8>, blob: BlobId, rights: Option<Attributes>, bytes: Vec<u8>, theirs: Option<BlobId>, is_newer: bool, saved: BlobId) -> Self {
+        USED.fetch_add(bytes.len(), Ordering::Relaxed);
+        Self { path, blob, rights, bytes, is_lost: true, theirs, is_newer, saved: Some(saved) }
+    }
 }
 
 impl Drop for Before {
@@ -55,6 +69,29 @@ impl Kept {
         Self(SpinLock::new(Vec::new()))
     }
 
+    pub(super) fn from_disk(files: Vec<Before>) -> Self {
+        Self(SpinLock::new(files))
+    }
+
+    pub(super) fn with_all<T>(&self, act: impl FnOnce(&mut Vec<Before>) -> T) -> T {
+        act(&mut self.0.lock())
+    }
+
+    /// Somebody else writes at this path. `true`: one of these files was there.
+    pub fn is_written_by_another(&self, path: &[u8]) -> bool {
+        let mut is_there = false;
+        self.0.lock().iter_mut().filter(|before| before.path == path && !before.is_newer).for_each(|before| {
+            before.is_newer = true;
+            is_there = true;
+        });
+        is_there
+    }
+
+    /// The command has put `blob` at this path.
+    pub fn has_put(&self, path: &[u8], blob: &BlobId) {
+        self.0.lock().iter_mut().filter(|before| before.path == path && before.blob != *blob).for_each(|before| before.theirs = Some(*blob));
+    }
+
     /// `path` is about to change. `reads_the_disk`: whoever removes a whole folder does not wait for its content.
     pub fn keep(&self, path: &[u8], blob: &BlobId, reads_the_disk: bool) {
         let largest = if is_on_a_stick(blob) { LARGEST_ON_A_STICK } else { LARGEST };
@@ -76,7 +113,7 @@ impl Kept {
         own_path.extend_from_slice(path);
         let bytes = read_file(blob, 0, size)?;
         USED.fetch_add(bytes.len(), Ordering::Relaxed);
-        Some(Before { path: own_path, blob: *blob, rights: attributes::get(blob), bytes, is_lost: false })
+        Some(Before { path: own_path, blob: *blob, rights: attributes::get(blob), bytes, is_lost: false, theirs: None, is_newer: false, saved: None })
     }
 
     /// Files that nothing bad is known of leave first, the largest one before the others: nobody uses up the room with a few of
@@ -135,7 +172,13 @@ impl Kept {
             let size = before.bytes.len();
             let bytes = core::mem::take(&mut before.bytes);
             USED.fetch_sub(size, Ordering::Relaxed);
-            match crate::syscall::fs_bridge::path_ops::give_back(&before.path, &before.blob, before.rights, bytes, &is_theirs) {
+            let is_theirs = |blob: &BlobId| before.theirs == Some(*blob) || is_theirs(blob);
+            let result = if before.is_newer {
+                crate::syscall::fs_bridge::path_ops::give_back_beside(&before.path, before.rights, bytes)
+            } else {
+                crate::syscall::fs_bridge::path_ops::give_back(&before.path, &before.blob, before.rights, bytes, is_theirs)
+            };
+            match result {
                 Ok(is_changed) => given.back += u32::from(is_changed),
                 Err(_) => given.not += 1,
             }
@@ -150,7 +193,7 @@ mod tests {
 
     fn before(number: u8, size: usize, is_lost: bool) -> Before {
         USED.fetch_add(size, Ordering::Relaxed);
-        Before { path: alloc::vec![b'/', number], blob: BlobId([number; 32]), rights: None, bytes: alloc::vec![number; size], is_lost }
+        Before { path: alloc::vec![b'/', number], blob: BlobId([number; 32]), rights: None, bytes: alloc::vec![number; size], is_lost, theirs: None, is_newer: false, saved: None }
     }
 
     #[test]

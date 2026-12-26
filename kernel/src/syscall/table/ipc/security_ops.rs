@@ -280,7 +280,7 @@ pub fn sys_exo_shield_drain(
                 return found as i64;
             }
             8 => crate::security::activity::looked(target_pid),
-            9 => crate::security::activity::pause(target_pid),
+            9 => crate::security::activity::pause(target_pid, count as u8),
             10 => crate::security::activity::allow(target_pid),
             11 => {
                 use crate::security::activity::files::{next, Offered};
@@ -312,6 +312,16 @@ pub fn sys_exo_shield_drain(
                 return if copy_to_user(buf_ptr as *mut u8, (&raw const question).cast(), SIZE).is_ok() { 1 } else { EFAULT };
             }
             17 => crate::security::capability::questions::answer(target_pid, count),
+            // The command number `target_pid` that waits for a person, and why it was held.
+            19 => return crate::security::activity::on_disk::waiting(target_pid as usize).map_or(ESRCH, |(number, why)| i64::from(why) << 32 | i64::from(number)),
+            // What a command is: the hash of its program or of its script.
+            18 => {
+                let Some(code) = crate::security::activity::code_of(target_pid) else { return ESRCH };
+                if count != code.len() as u64 || UserBuf::validate(buf_ptr, code.len(), code.len()).is_err() || copy_to_user(buf_ptr as *mut u8, code.as_ptr(), code.len()).is_err() {
+                    return EFAULT;
+                }
+                return 0;
+            }
             // How many files it has given back, then those that it could not, in two halves.
             15 => return crate::security::activity::end(target_pid).map_or(ESRCH, |given| i64::from(given.back) << 16 | i64::from(given.not)),
             14 => return crate::security::activity::files::ask(target_pid, count as u32).map_or(ESRCH, i64::from),

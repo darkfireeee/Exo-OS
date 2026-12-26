@@ -81,6 +81,8 @@ pub enum Why {
     Destroys = 15,
     /// What the model has learned from real commands. `Alert::rule`: what weighs the most.
     LooksLikeAnAttack = 16,
+    /// It was changing files when the machine stopped, and nobody had judged it.
+    WasCut = 17,
     /// A file, and not a program: `rules.rs`. The line has the name of the file, and the number of the rule.
     DangerousFile = 14,
 }
@@ -331,6 +333,14 @@ impl Judge {
             self.alerts.iter_mut().filter(is_it).for_each(|alert| alert.rule = seen.above_all());
         }
         Verdict::Pause
+    }
+
+    /// It was held before this server started, or before the machine did. `why`: a `Why`, or 0.
+    pub fn is_held_already(&mut self, pid: u32, why: u8, now: u64, name: impl FnOnce() -> [u8; NAME]) {
+        let known = [Why::TakesHostages, Why::SendsFilesAway, Why::Destroys, Why::LooksLikeAnAttack];
+        let why = known.into_iter().find(|&known| known as u8 == why).unwrap_or(Why::WasCut);
+        self.record(pid, now).is_paused = true;
+        self.tell(pid, why, Verdict::Pause, now, name);
     }
 
     fn note_story(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME]) -> bool {
@@ -635,6 +645,11 @@ mod tests {
         assert_eq!(judge.watch(&gone, 90, nobody, never), Verdict::Pause);
         judge.forget(72);
         assert_eq!((judge.count().1, judge.line(0).unwrap().is_over, judge.end(72), judge.end(72)), (0, HAS_ENDED, true, false));
+        // What was held before a start is held after it, and a person decides once.
+        judge.is_held_already(1_000_000, Why::Destroys as u8, 90, nobody);
+        judge.is_held_already(1_000_001, 0, 90, nobody);
+        assert_eq!([1_000_000, 1_000_001].map(|pid| judge.last_about(pid).map(|alert| alert.why)), [Some(Why::Destroys as u8), Some(Why::WasCut as u8)]);
+        assert!(judge.end(1_000_000) && judge.release(1_000_001) == Some(Verdict::Pause) && judge.release(1_000_001).is_none());
         // Accepted for ever: told, and not held. For something else, it is.
         let known = Seen { pid: 73, ..hostages };
         assert_eq!(judge.watch(&known, 91, nobody, |why| why == Why::TakesHostages), Verdict::Told);

@@ -183,6 +183,7 @@ pub fn reason(why: u8, lang: Lang) -> &'static str {
         DANGEROUS_FILE => "est un fichier dangereux, fermé à tout le monde",
         15 => "vidait les fichiers un par un",
         16 => "faisait un peu de tout ce que font les attaques",
+        17 => "modifiait des fichiers quand la machine s'est arrêtée",
         _ => "a fait quelque chose d'inconnu",
     }
 }

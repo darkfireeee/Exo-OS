@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::security::capability::files::then;
 use crate::fs::exofs::core::types::BlobId;
@@ -11,7 +11,7 @@ use crate::process::core::{pcb::ProcessControlBlock, pid::Pid, registry::PROCESS
 use crate::scheduler::sync::spinlock::SpinLock;
 use crate::security::zero_trust::{process_state, restriction_flags::AWAITS_A_LOOK};
 use crate::syscall::fs_bridge::{file_ops, removable};
-use super::{before::{Given, Kept}, files, shape::{self, Shape}};
+use super::{before::{Before, Given, Kept}, files, on_disk, shape::{self, Shape}};
 
 /// What is counted. The order is that of `exo_shield`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub struct Story {
     name: SpinLock<[u8; NAME]>,
     /// The programs and scripts of people that it has started, each once.
     code: SpinLock<Codes>,
+    /// Why it is held, as `exo_shield` says it: only it knows what the number means.
+    why: AtomicU8,
     /// Who shows it questions.
     pub from: From,
     /// Never given twice.
@@ -67,7 +69,7 @@ pub struct Story {
     /// The one to look at next.
     turn: AtomicUsize,
     /// What it could make a person lose.
-    kept: Kept,
+    pub(super) kept: Kept,
     /// It is in `CHANGED`.
     is_listed: AtomicBool,
     has_changed: AtomicBool,
@@ -124,6 +126,7 @@ impl Story {
             pid,
             name: SpinLock::new([0; NAME]),
             code: SpinLock::new(Codes::default()),
+            why: AtomicU8::new(0),
             from,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             since_ns: now_ns(),
@@ -149,7 +152,12 @@ impl Story {
 
     /// How many files a person has lost. A new file full of noise only counts with one that is gone: together, they are a
     /// file that was taken hostage under another name.
-    fn damage(&self) -> u64 {
+    /// Its name, what it is, and why it is held.
+    pub(super) fn for_the_disk(&self) -> ([u8; NAME], [u8; 32], u8) {
+        (*self.name.lock(), self.code.lock().all, self.why.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn damage(&self) -> u64 {
         let [spoiled, converted, noise, removed] = [Did::Spoil, Did::Convert, Did::MakeNoise, Did::Remove].map(|what| self.count(what));
         // All of them may be in a single file.
         let in_one = removed / if noise == 0 { 32 } else { 4 };
@@ -167,6 +175,9 @@ impl Story {
 
     fn add(self: &Arc<Self>, what: Did, how_many: u64) {
         self.counts[what as usize].fetch_add(how_many, Ordering::Relaxed);
+        if matches!(what, Did::Spoil | Did::Convert | Did::Erase | Did::MakeNoise) {
+            on_disk::there_is_something_to_save();
+        }
         if !self.has_changed.swap(true, Ordering::AcqRel) && !self.is_listed.swap(true, Ordering::AcqRel) {
             self.list();
         }
@@ -298,6 +309,9 @@ fn look_at(blob: &BlobId, secret: u64) -> Option<Shape> {
 /// A program is about to open `path` (normalized, without symbolic links), before anything changes. `existing`: the file that
 /// is there. The answer goes with the open file, until it is closed.
 pub fn opening(path: &[u8], existing: Option<&BlobId>, reads: bool, writes: bool, pid: u32) -> Option<Shape> {
+    if writes {
+        written_after_an_attack(path, pid);
+    }
     let story = story_of(pid)?;
     let secret = existing.map(secret_of);
     // Its own files are not counted, but one of them may be where the content of others goes, unreadable.
@@ -344,11 +358,27 @@ fn note_folder(story: &Story, path: &[u8]) {
     story.folders.fetch_or(1 << (hash >> 58), Ordering::Relaxed);
 }
 
+/// A person goes on with a file that a command, that is held, has spoiled: what they write now is not lost when the file of
+/// before comes back.
+fn written_after_an_attack(path: &[u8], pid: u32) {
+    if !SOME_ARE_HELD.load(Ordering::Acquire) {
+        return;
+    }
+    let own = story_of(pid);
+    let others = HELD.lock();
+    for story in others.iter().filter(|story| own.as_ref().is_none_or(|own| !Arc::ptr_eq(own, story))) {
+        if story.kept.is_written_by_another(path) {
+            on_disk::there_is_something_to_save();
+        }
+    }
+}
+
 /// A new file has its number.
 pub fn made(path: &[u8], blob: &BlobId, pid: u32) {
     if let Some(story) = story_of(pid) {
         note_made(secret_of(blob), &story);
         if is_kept(path) {
+            story.kept.has_put(path, blob);
             files::written(path, blob, pid);
         }
     }
@@ -511,13 +541,15 @@ pub fn has_another_name(old: &BlobId, new: &BlobId, pid: u32) {
 
 /// A file changes its name, and takes the place of `replaced`.
 pub fn renaming(old_path: &[u8], path: &[u8], blob: &BlobId, replaced: Option<&BlobId>, pid: u32) {
+    written_after_an_attack(path, pid);
     let Some(story) = story_of(pid) else { return };
     if !is_kept(path) {
         // Where nobody looks after it any more: it is as good as removed.
         return removing(old_path, blob, pid);
     }
     note_folder(&story, path);
-    if !was_made_by(secret_of(blob), &story) {
+    let is_theirs = was_made_by(secret_of(blob), &story);
+    if !is_theirs {
         story.add(Did::Rename, 1);
     }
     // How careful programs save a file. Those that are not careful with the files of others do it too.
@@ -533,6 +565,9 @@ pub fn renaming(old_path: &[u8], path: &[u8], blob: &BlobId, replaced: Option<&B
                 story.kept.is_well(old);
             }
         }
+    }
+    if is_theirs {
+        story.kept.has_put(path, blob);
     }
 }
 
@@ -681,23 +716,40 @@ pub fn looked(story: u32) -> bool {
 
 /// Stories that wait for a person, with what they have made somebody lose: some have ended already.
 static HELD: SpinLock<Vec<Arc<Story>>> = SpinLock::new(Vec::new());
+/// Since the start.
+static SOME_ARE_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Stops all the processes of a story where they are. Nothing is lost: a person decides what comes next.
-pub fn pause(story: u32) -> bool {
+///
+/// `why`: a number that `exo_shield` gets back after a start.
+pub fn pause(story: u32, why: u8) -> bool {
     const MOST: usize = 16;
-    let is_it = |its: &&Arc<Story>| its.pid == story;
-    let held = CHANGED.lock().iter().find(is_it).cloned();
-    if let Some(held) = held {
+    if let Some(held) = last_of(&CHANGED, story) {
+        held.why.store(why, Ordering::Relaxed);
+        on_disk::there_is_something_to_save();
+        let another = no_longer_held(story).filter(|its| !Arc::ptr_eq(its, &held));
+        if let Some(another) = another {
+            // Its processes have ended long ago, and a new one has its number: a person could not tell one from the other.
+            give_back(&another);
+        }
         held.is_held.store(true, Ordering::Release);
         let mut all = HELD.lock();
-        all.retain(|its| its.pid != story);
         if all.len() >= MOST {
-            // One whose processes have ended leaves first: the others would never go on.
-            let ended = all.iter().position(|its| !is_alive(its.pid)).unwrap_or(0);
-            all.remove(ended).is_held.store(false, Ordering::Release);
+            // One that has ended and has lost nothing for anybody has nothing to wait for.
+            if let Some(ended) = all.iter().position(|its| !is_alive(its.pid) && its.kept.with_all(|files| files.is_empty())) {
+                all.remove(ended).is_held.store(false, Ordering::Release);
+            }
         }
-        if all.try_reserve(1).is_ok() {
+        let has_room = all.len() < MOST && all.try_reserve(1).is_ok();
+        SOME_ARE_HELD.store(true, Ordering::Release);
+        if has_room {
             all.push(held);
+        } else {
+            drop(all);
+            // Nobody looks at that many of them, and none of those that wait is forgotten because of others: this one ends now.
+            let given = end_it(&held, story);
+            log::warn!("activity: too many commands are held, {story} was ended: {} files back, {} not", given.back, given.not);
+            return true;
         }
     }
     signal(story, crate::process::signal::default::Signal::SIGSTOP)
@@ -718,17 +770,65 @@ pub fn is_held(pcb: &ProcessControlBlock) -> bool {
 
 /// Ends all of them, and gives back what they have spoiled.
 pub fn end(story: u32) -> Option<Given> {
+    let held = no_longer_held(story)?;
+    Some(end_it(&held, story))
+}
+
+fn end_it(held: &Arc<Story>, story: u32) -> Given {
     const LONGEST_NS: u64 = 3_000_000_000;
     const SHORT_NS: u64 = 1_000_000;
-    let held = no_longer_held(story)?;
     signal(story, crate::process::signal::default::Signal::SIGKILL);
     // None of them may write after that.
     let end = now_ns() + LONGEST_NS;
     while is_alive(story) && now_ns() < end {
         crate::scheduler::timer::sleep::sleep_ns(SHORT_NS);
     }
+    give_back(held)
+}
+
+fn give_back(held: &Arc<Story>) -> Given {
     held.is_allowed.store(true, Ordering::Release);
-    Some(held.kept.give_back(|blob| was_made_by(secret_of(blob), &held)))
+    on_disk::there_is_something_to_save();
+    held.kept.give_back(|blob| was_made_by(secret_of(blob), held))
+}
+
+/// Those whose copies go to the disk, and whether each one waits for a person.
+pub(super) fn that_have_lost_something() -> Vec<(Arc<Story>, bool)> {
+    let mut all = Vec::new();
+    let held: Vec<_> = HELD.lock().iter().cloned().collect();
+    let is_known = |story: &Arc<Story>| held.iter().any(|its| Arc::ptr_eq(its, story));
+    let has_lost = |story: &&Arc<Story>| story.damage() != 0 && !story.is_allowed.load(Ordering::Relaxed) && !is_known(story);
+    let mut others: Vec<_> = CHANGED.lock().iter().filter(has_lost).cloned().collect();
+    // One that has ended without being held has done its work.
+    others.retain(|story| is_alive(story.pid));
+    on_disk::all_of(others, false, &mut all);
+    on_disk::all_of(held, true, &mut all);
+    all
+}
+
+#[cfg(test)]
+pub(super) fn forget_those_held() {
+    HELD.lock().clear();
+}
+
+pub(super) fn held(rank: usize) -> Option<Arc<Story>> {
+    HELD.lock().get(rank).cloned()
+}
+
+/// A command of before the start, that a person has not judged. It has no process any more.
+pub(super) fn is_there_again(number: u32, name: [u8; NAME], code: [u8; 32], why: u8, files: Vec<Before>) -> bool {
+    let story = Story { kept: Kept::from_disk(files), ..Story::new(number, From::Nobody) };
+    (*story.name.lock(), story.code.lock().all) = (name, code);
+    story.why.store(why, Ordering::Relaxed);
+    story.is_held.store(true, Ordering::Release);
+    let Ok(story) = Arc::try_new(story) else { return false };
+    let mut all = HELD.lock();
+    let has_room = all.try_reserve(1).is_ok();
+    SOME_ARE_HELD.store(true, Ordering::Release);
+    if has_room {
+        all.push(story);
+    }
+    has_room
 }
 
 /// A person says that it may go on, and it is not asked again.
@@ -738,6 +838,7 @@ pub fn allow(story: u32) -> bool {
     if let Some(known) = &known {
         known.is_allowed.store(true, Ordering::Release);
         known.kept.forget();
+        on_disk::there_is_something_to_save();
     }
     signal(story, crate::process::signal::default::Signal::SIGCONT) || known.is_some()
 }

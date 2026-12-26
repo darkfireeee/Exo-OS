@@ -74,6 +74,7 @@ fn reset_ram_state() {
     reset_epoch_counter();
     crate::syscall::fs_bridge::forget_ram_state();
     crate::fs::elf_loader_impl::cache::forget_all();
+    crate::security::activity::on_disk::forget_all();
 }
 
 pub(super) fn simulate_reboot() {

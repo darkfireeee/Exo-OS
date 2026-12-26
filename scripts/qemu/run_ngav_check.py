@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from guest import GuestError, Machine
@@ -46,6 +47,42 @@ def main() -> int:
         nonlocal failed
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}{'' if ok else f': {detail[-500:]}'}", flush=True)
+
+    def cut_the_power(work: Path) -> None:
+        """The machine stops before a person has decided: the copies are on the disk with what has become of the files."""
+        disk = work / "cut.img"
+        shutil.copyfile(args.disk, disk)
+        for way, how in (("in-place", "held"), ("beside", "held"), ("replace", "running")):
+            with Machine(args.iso, disk, smp=2, extra=("-cpu", "max")) as vm:
+                vm.boot()
+                vm.run(NAME_IT)
+                vm.run(f"mkdir -p /home/p; cd /home/p; {RUN} prepare {way}; sync")
+                out = vm.run(f"{RUN} {way} {way}", 60)
+                check(f"{way}: held before the cut", HELD in out, out)
+                if how == "held":
+                    vm.run("sync")
+                else:
+                    # Nobody asks for a save: the machine does it by itself every few seconds.
+                    time.sleep(12)
+            with Machine(args.iso, disk, smp=2, extra=("-cpu", "max")) as vm:
+                vm.boot()
+                vm.run(NAME_IT)
+                vm.run("cd /home/p")
+                left = vm.run(f"{RUN} count {way}")
+                shield = vm.run("exo shield")
+                found = re.search(r"ago\s+(\d{7}) .*HELD", shield)
+                check(f"{way}: after the cut, it still waits for a person", b"was held before the start" in vm.log() and found and "intact: 60" not in left, left + shield)
+                if found:
+                    out = vm.run(f"exo shield end {found[1]}") + vm.run(f"{RUN} count {way}")
+                    check(f"{way}: after the cut, all the files are back", "intact: 60" in out, out)
+                    disk_says = vm.admin("disk check")
+                    check(f"{way}: the disk is good", "the disk is good" in disk_says, disk_says)
+                    vm.run("sync")
+        with Machine(args.iso, disk, smp=2, extra=("-cpu", "max")) as vm:
+            vm.boot()
+            vm.run(NAME_IT)
+            out = vm.run("exo shield") + vm.run(f"cd /home/p; {RUN} count in-place")
+            check("a person decides once", "HELD" not in out and b"was held before the start" not in vm.log() and "intact: 60" in out, out)
 
     with tempfile.TemporaryDirectory(prefix="exo-ngav-") as tmp:
         disk = Path(tmp) / "disk.img"
@@ -88,7 +125,7 @@ def main() -> int:
                     out = vm.run(f"{RUN} use well", 60)
                     out += vm.run("cp -r well again; rm -r again", 60)
                     check("work as usual is left alone", "use ended" in out and HELD.encode() not in vm.log()[start:], out)
-                ways = [way for way in args.only.split(",") if way not in ("files", "script")] if args.only else [*WAYS, *(f"stick/{way}" for way in ON_A_STICK if can_make_sticks())]
+                ways = [way for way in args.only.split(",") if way not in ("files", "script", "power")] if args.only else [*WAYS, *(f"stick/{way}" for way in ON_A_STICK if can_make_sticks())]
                 if any(way.startswith("stick/") for way in ways):
                     stick = Stick(Path(tmp) / "stick.img", 128 << 20, "exfat")
                     check("a stick is there", vm.wait(b"in /mnt/usb\n", 60, plug(vm, stick.path)))
@@ -122,6 +159,8 @@ def main() -> int:
                         check(f"{folder}: a person ends it, and has all the files back", "intact: 60" in intact and "HELD" not in vm.run("exo shield"), out + intact)
                 out = vm.run("uptime")
                 check("the machine goes on", "up " in out, out)
+            if args.only in ("", "power"):
+                cut_the_power(Path(tmp))
         except GuestError as err:
             check("the machine answers", False, str(err))
     print(f"ngav: {'PASS' if not failed else f'{failed} FAILED'}")

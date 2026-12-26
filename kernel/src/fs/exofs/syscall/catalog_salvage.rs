@@ -140,6 +140,7 @@ pub(super) fn salvage(
         let is_known = |blob: &BlobId| {
             *blob == blob_names::root_directory()
                 || attributes::is_record(blob)
+                || crate::security::activity::on_disk::is_record(blob)
                 || blob_names::is_record(blob)
                 || named.contains(&blob.0)
                 || named.contains(&object_id_from_blob_id(blob).0)

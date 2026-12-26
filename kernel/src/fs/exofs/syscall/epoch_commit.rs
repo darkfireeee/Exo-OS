@@ -11,6 +11,7 @@ use super::validation::{
     copy_struct_from_user, exofs_err_to_errno, kernel_struct_to_bytes,
     write_user_struct, CapabilityType, EFAULT,
 };
+use crate::security::activity::on_disk;
 use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{
@@ -250,6 +251,23 @@ struct SaveSet {
 }
 
 impl SaveSet {
+    /// What an attack has done to files is never saved without what they were before.
+    fn with_the_copies() -> ExofsResult<Self> {
+        /// A program that spoils files all the time is stopped long before.
+        const TURNS: usize = 4;
+        on_disk::before_a_save();
+        let mut set = Self::collect()?;
+        for _ in 0..TURNS {
+            if !on_disk::before_a_save() {
+                break;
+            }
+            set.removals.iter().copied().for_each(blob_names::request_removal);
+            drop(set);
+            set = Self::collect()?;
+        }
+        Ok(set)
+    }
+
     fn collect() -> ExofsResult<Self> {
         // Taken before the content is frozen: the directory that lost the name was
         // changed first, so it is part of what is frozen just below.
@@ -792,7 +810,7 @@ pub(crate) fn do_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult
     } else {
         cur
     };
-    let set = SaveSet::collect()?;
+    let set = SaveSet::with_the_copies()?;
     let entries = journal_entries(&set.blobs)?;
     if args.flags & epoch_flags::VERIFY_CHECKSUM != 0
         && args.checksum != 0

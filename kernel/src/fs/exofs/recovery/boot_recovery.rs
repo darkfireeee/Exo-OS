@@ -214,6 +214,7 @@ pub fn boot_recovery_sequence() -> ExofsResult<()> {
         super::check::lock_files_without_rights()?;
         crate::arch::x86_64::terminal::debug_write(b"exofs: the rights were damaged: files are kept for their owner, or for root\n");
     }
+    crate::security::activity::on_disk::restore();
     Ok(())
 }
 

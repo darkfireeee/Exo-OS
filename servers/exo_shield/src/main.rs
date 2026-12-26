@@ -38,6 +38,7 @@ const END: u64 = 15;
 const QUESTION: u64 = 16;
 const ANSWER: u64 = 17;
 const CODE_OF: u64 = 18;
+const HELD: u64 = 19;
 
 #[repr(C)]
 struct Request {
@@ -61,6 +62,23 @@ impl Reply {
 fn order(what: u64, pid: u32) -> i64 {
     // SAFETY: no buffer, only numbers.
     unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, 0, what << 32 | u64::from(pid)) }
+}
+
+/// The kernel gives `why` back after a start.
+fn pause(pid: u32, why: u8) -> bool {
+    // SAFETY: no buffer, only numbers.
+    unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, why.into(), PAUSE << 32 | u64::from(pid)) == 0 }
+}
+
+/// Those that were held before this server started.
+fn find_those_held(judge: &mut Judge) {
+    // The kernel keeps 16 of them.
+    let held = (0..16).map_while(|rank| u64::try_from(order(HELD, rank)).ok());
+    for answer in held {
+        let (pid, why) = (answer as u32, (answer >> 32) as u8);
+        judge.is_held_already(pid, why, monotonic_ms(), || name_of(pid));
+        note(judge, pid, "was held before the start and still waits for you, see `exo shield`");
+    }
 }
 
 fn role_of(pid: u32) -> Role {
@@ -122,7 +140,8 @@ fn carry_out(judge: &mut Judge, verdict: Verdict, pid: u32) {
             note(judge, pid, "is stopped");
         }
         Verdict::Pause => {
-            let is_there = order(PAUSE, pid) == 0;
+            let why = judge.last_about(pid).map_or(0, |alert| alert.why);
+            let is_there = pause(pid, why);
             note(judge, pid, "is held and waits for you, see `exo shield`");
             if !is_there {
                 judge.forget(pid);
@@ -560,6 +579,7 @@ pub extern "C" fn _start() -> ! {
 
     read_the_rules();
     read_the_decisions();
+    find_those_held(&mut judge);
 
     let mut next = monotonic_ms();
     loop {

@@ -11,6 +11,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use crate::security::activity::on_disk;
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::object_id_from_blob_id;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
@@ -323,7 +324,7 @@ impl Check {
 
 /// Contents that the file system keeps for itself.
 fn is_of_the_system(blob: &BlobId) -> bool {
-    attributes::is_record(blob) || blob_names::is_record(blob) || epoch_commit::is_recent_record(blob)
+    attributes::is_record(blob) || blob_names::is_record(blob) || on_disk::is_record(blob) || epoch_commit::is_recent_record(blob)
 }
 
 /// The files of the system image have no rights of their own, and everybody reads them.

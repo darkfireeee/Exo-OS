@@ -10,6 +10,7 @@
 
 pub mod before;
 pub mod files;
+pub(crate) mod on_disk;
 pub mod shape;
 mod stories;
 

@@ -74,7 +74,7 @@ static TABLE: SpinLock<Vec<(BlobId, Attributes)>> = SpinLock::new(Vec::new());
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
 const MAGIC: [u8; 8] = *b"EXOATTR1";
-const RECORD: usize = 68;
+pub(crate) const RECORD: usize = 68;
 
 /// System blob holding the list.
 pub(crate) fn list_blob() -> BlobId {
@@ -127,21 +127,25 @@ fn encode(table: &[(BlobId, Attributes)]) -> ExofsResult<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(MAGIC.len() + table.len() * RECORD).map_err(|_| ExofsError::NoMemory)?;
     out.extend_from_slice(&MAGIC);
-    for (blob, attributes) in table {
-        out.extend_from_slice(&blob.0);
-        // The high half of the mode has never been used: the kernels before labels ignore it.
-        for number in [attributes.mode | u32::from(attributes.label) << 16, attributes.uid, attributes.gid] {
-            out.extend_from_slice(&number.to_le_bytes());
-        }
-        for time in [attributes.accessed, attributes.modified] {
-            out.extend_from_slice(&time.seconds.to_le_bytes());
-            out.extend_from_slice(&time.nanoseconds.to_le_bytes());
-        }
-    }
+    table.iter().for_each(|(blob, attributes)| encode_record(&mut out, blob, attributes));
     Ok(out)
 }
 
-fn decode_record(record: &[u8]) -> (BlobId, Attributes) {
+/// Adds `RECORD` bytes.
+pub(crate) fn encode_record(out: &mut Vec<u8>, blob: &BlobId, attributes: &Attributes) {
+    out.extend_from_slice(&blob.0);
+    // The high half of the mode has never been used: the kernels before labels ignore it.
+    for number in [attributes.mode | u32::from(attributes.label) << 16, attributes.uid, attributes.gid] {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    for time in [attributes.accessed, attributes.modified] {
+        out.extend_from_slice(&time.seconds.to_le_bytes());
+        out.extend_from_slice(&time.nanoseconds.to_le_bytes());
+    }
+}
+
+/// `record`: `RECORD` bytes.
+pub(crate) fn decode_record(record: &[u8]) -> (BlobId, Attributes) {
     let mut blob = [0u8; 32];
     blob.copy_from_slice(&record[..32]);
     let word = |at: usize| u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
