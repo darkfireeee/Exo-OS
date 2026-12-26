@@ -60,10 +60,6 @@ core::arch::global_asm!(
 /// Write = request frequency/voltage change to hardware
 const MSR_IA32_PERF_CTL: u32 = 0x0000_0199;
 
-/// Intel MSR IA32_PERF_STATUS — bits [15:8] = current P-state
-#[allow(dead_code)]
-const MSR_IA32_PERF_STATUS: u32 = 0x0000_0198;
-
 /// P-state mask in PERF_CTL (bits [7:0])
 const PERF_CTL_PSTATE_MASK: u64 = 0xFF;
 
@@ -73,13 +69,6 @@ const PERF_CTL_PSTATE_MASK: u64 = 0xFF;
 
 static RESCHEDULE_IPIS_SENT: AtomicU64 = AtomicU64::new(0);
 static PSTATE_CHANGES: AtomicU64 = AtomicU64::new(0);
-
-pub fn reschedule_ipis_sent() -> u64 {
-    RESCHEDULE_IPIS_SENT.load(Ordering::Relaxed)
-}
-pub fn pstate_changes() -> u64 {
-    PSTATE_CHANGES.load(Ordering::Relaxed)
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // arch_send_reschedule_ipi — C ABI export

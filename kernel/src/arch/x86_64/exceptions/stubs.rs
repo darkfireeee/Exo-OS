@@ -1,8 +1,4 @@
 #![allow(unused_imports, dead_code)]
-use super::*;
-use super::frame::*;
-use core::sync::atomic::{AtomicU64, Ordering};
-use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
 use core::concat;
 
 // ── ASM Macros for Interrupt Stubs ───────────────────────────────────────────
@@ -322,4 +318,3 @@ define_exception_handler_no_errcode!(ipi_panic_handler, do_ipi_panic, without_ke
 define_exception_handler_no_errcode!(exophoenix_freeze_handler, do_exophoenix_freeze, without_kernel_lock);
 define_exception_handler_no_errcode!(exophoenix_pmc_handler, do_exophoenix_pmc, without_kernel_lock);
 define_exception_handler_no_errcode!(exophoenix_tlb_handler, do_exophoenix_tlb, without_kernel_lock);
-

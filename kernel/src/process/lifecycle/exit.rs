@@ -8,28 +8,13 @@
 use crate::drivers;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::core::pcb::{process_flags, ProcessControlBlock, ProcessState};
+use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::tcb::ProcessThread;
 use crate::process::signal::default::Signal;
 use crate::process::signal::delivery::send_signal_to_pid;
 use crate::scheduler::core::switch::schedule_block;
 use crate::scheduler::core::task::TaskState;
 use core::sync::atomic::Ordering;
-use spin::Once;
-
-pub type VfsCloseAllPidHook = fn(pid: u32);
-
-static VFS_CLOSE_ALL_PID_HOOK: Once<VfsCloseAllPidHook> = Once::new();
-
-pub fn register_vfs_close_all_pid_hook(hook: VfsCloseAllPidHook) {
-    let _ = VFS_CLOSE_ALL_PID_HOOK.call_once(|| hook);
-}
-
-#[inline]
-pub(crate) fn close_all_pid_vfs(pid: u32) {
-    if let Some(hook) = VFS_CLOSE_ALL_PID_HOOK.get() {
-        hook(pid);
-    }
-}
 
 #[inline(always)]
 fn halt_forever() -> ! {
@@ -42,36 +27,36 @@ fn halt_forever() -> ! {
 }
 
 /// Gives back the user pages at once: a parent that never collects its dead children must not
-/// keep their memory.
+/// keep their memory. Unless another process has the same memory: it frees it in its turn.
 fn release_memory(pcb: &ProcessControlBlock) {
-    if pcb.flags.load(Ordering::Acquire) & process_flags::VFORK_SHARED_AS != 0 {
-        return;
-    }
     let _space = pcb.as_lock.lock();
     let space = pcb.address_space.load(Ordering::Acquire) as *const crate::memory::virt::UserAddressSpace;
     if space.is_null() {
         return;
     }
-    // A `vfork` child may still run in this memory, if its parent was killed: it becomes the
-    // owner, and frees it in its turn.
-    let mut heir = None;
-    PROCESS_REGISTRY.for_each(|other| {
-        let shares = other.flags.load(Ordering::Acquire) & process_flags::VFORK_SHARED_AS != 0;
-        if shares && other.pid != pcb.pid && other.address_space.load(Ordering::Acquire) == space as usize {
-            heir = Some(other.pid);
-        }
-    });
-    if let Some(heir) = heir.and_then(|pid| PROCESS_REGISTRY.find_by_pid(pid)) {
-        pcb.address_space.store(0, Ordering::Release);
-        heir.flags.fetch_and(!process_flags::VFORK_SHARED_AS, Ordering::AcqRel);
-        return;
-    }
     // SAFETY: freed only when the parent collects this process, which is not a zombie yet. Its
     // last thread is here for good, and the lock keeps new readers of its memory away.
     unsafe {
+        if (*space).leave_to_others() {
+            pcb.address_space.store(0, Ordering::Release);
+            return;
+        }
         (*space).wait_remote_unpinned();
         crate::memory::virt::address_space::fork_impl::release_user_pages((*space).pml4_phys());
+        (*space).forget_areas();
     }
+}
+
+/// Nobody waits for the children of a dead process: the reaper collects those that are dead, or will be.
+fn disown_children(parent: Pid) {
+    PROCESS_REGISTRY.for_each(|child| {
+        if child.ppid() == parent {
+            child.ppid.store(Pid::NOBODY.0, Ordering::Release);
+            if child.state() == ProcessState::Zombie {
+                crate::process::lifecycle::reap::REAPER_QUEUE.enqueue(child.pid, Tid::INVALID);
+            }
+        }
+    });
 }
 
 fn mark_exit(
@@ -111,9 +96,11 @@ fn mark_exit(
         if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
             crate::process::core::pcb::close_all_files(&pcb.files);
         }
-        close_all_pid_vfs(pcb.pid.0);
         crate::process::alarms::forget(pcb.pid.0, true);
         drivers::driver_do_exit(pcb.pid.0);
+        crate::syscall::table::ipc::forget_process(pcb.pid.0);
+        crate::security::capability::service_tokens::forget_process(pcb.pid.0);
+        crate::security::capability::places::forget_process(pcb.pid.0);
         let _ = crate::security::unregister_service(pcb.pid);
         crate::security::zero_trust::clear_process_restrictions(pcb.pid.0);
     }
@@ -138,8 +125,9 @@ fn mark_exit(
             },
         );
         release_memory(pcb);
+        disown_children(pcb.pid);
         let ppid = pcb.ppid();
-        if ppid.0 != 0 {
+        if ppid != Pid::IDLE && ppid != Pid::NOBODY {
             let _ = send_signal_to_pid(ppid, Signal::SIGCHLD);
         }
         pcb.set_state(ProcessState::Zombie);
@@ -171,13 +159,4 @@ pub fn do_exit(
 ) {
     mark_exit(thread, pcb, exit_status, exit_status as u64);
     deschedule_exited_thread(thread);
-}
-
-pub fn do_exit_thread(
-    thread: &mut crate::process::core::ProcessThread,
-    pcb: &crate::process::core::ProcessControlBlock,
-    retval: u64,
-) -> ! {
-    mark_exit(thread, pcb, retval as u32, retval);
-    deschedule_exited_thread(thread)
 }

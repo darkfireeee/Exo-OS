@@ -61,24 +61,6 @@ pub unsafe fn init(_tsc_hz: u64) {
 // These functions remain useful for micro profiling (measuring latency
 // of a function in cycles) where ktime would add overhead.
 
-/// Reads TSC via RDTSC (non-serialized) — profiling usage only.
-///
-/// RULE ARCH-TIME-02: DO NOT use for kernel delays/timeouts.
-/// For kernel time, call `monotonic_ns()`.
-#[inline(always)]
-pub fn rdtsc() -> u64 {
-    crate::arch::x86_64::cpu::tsc::read_tsc()
-}
-
-/// Reads TSC with best available ordered read — profiling usage only.
-///
-/// RULE ARCH-TIME-02: DO NOT use for kernel delays/timeouts.
-/// Prefer `monotonic_ns()` which incorporates SMP per-CPU offset.
-#[inline(always)]
-pub fn rdtscp() -> u64 {
-    crate::arch::x86_64::time::sources::tsc::read_ordered_with_cpu().0
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Monotonic time (ns since boot) — RULE ARCH-TIME-01
 // ─────────────────────────────────────────────────────────────────────────────
@@ -93,29 +75,6 @@ pub fn rdtscp() -> u64 {
 #[inline]
 pub fn monotonic_ns() -> u64 {
     crate::arch::x86_64::time::ktime::ktime_get_ns()
-}
-
-/// Monotonic time in microseconds since boot.
-#[inline]
-pub fn monotonic_us() -> u64 {
-    monotonic_ns() / 1_000
-}
-
-/// Semantic alias used by tick handler and pick_next_task().
-///
-/// RULE ARCH-TIME-01: scheduler_now_ns() = ktime_get_ns() — one line.
-/// Does not read TSC directly — applies SMP per-CPU offset.
-#[inline(always)]
-pub fn scheduler_now_ns() -> u64 {
-    crate::arch::x86_64::time::ktime::ktime_get_ns()
-}
-
-/// Returns delta in ns between now and `start_ns`.
-///
-/// RULE ARCH-TIME-04: as ktime never regresses, result is ≥ 0.
-#[inline(always)]
-pub fn elapsed_since_ns(start_ns: u64) -> u64 {
-    monotonic_ns().wrapping_sub(start_ns)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

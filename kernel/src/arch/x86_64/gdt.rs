@@ -35,7 +35,6 @@ use super::tss;
 
 // ── GDT Selectors ────────────────────────────────────────────────────────────
 
-pub const GDT_NULL: u16 = 0x00;
 pub const GDT_KERNEL_CS: u16 = 0x08;
 pub const GDT_KERNEL_DS: u16 = 0x10;
 pub const GDT_USER_CS32: u16 = 0x18 | 3; // Ring 3
@@ -55,15 +54,6 @@ const _: () = assert!(
     GDT_USER_CS64 == GDT_USER_CS32 + 16,
     "GDT user SYSRET CS selector must stay STAR-compatible"
 );
-
-/// MSR STAR value bits [47:32] = SYSCALL CS/SS (kernel)
-/// SYSCALL: CS = STAR[47:32], SS = CS+8
-pub const STAR_KERNEL_SEG: u32 = GDT_KERNEL_CS as u32;
-
-/// MSR STAR value bits [63:48] = SYSRET CS/SS (user)
-/// SYSRET 64-bit: CS = STAR[63:48]+16, SS = STAR[63:48]+8
-/// → USER_CS32 matches here, SYSRET 64 = USER_CS32+16 = USER_CS64
-pub const STAR_USER_SEG: u32 = GDT_USER_CS32 as u32 & !3; // without RPL
 
 // ── 64-bit GDT Descriptor ────────────────────────────────────────────────────
 
@@ -301,12 +291,6 @@ pub unsafe fn init_gdt_for_cpu(cpu_id: usize, kernel_stack_top: u64) {
         "GDT: layout STAR incompatible SYSCALL/SYSRET"
     );
     GDT_INITIALIZED.store(true, Ordering::Release);
-}
-
-/// Returns `true` if the GDT has been initialized
-#[inline(always)]
-pub fn gdt_ready() -> bool {
-    GDT_INITIALIZED.load(Ordering::Relaxed)
 }
 
 /// Validates that selectors comply with SYSCALL/SYSRET requirements

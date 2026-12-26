@@ -41,12 +41,6 @@ pub mod sources;
 // ── Fundamental Re-exports ────────────────────────────────────────────────────
 
 // Universal clock primitive — the sole path for accessing time within the kernel.
-pub use ktime::{
-    ktime_contention_count, ktime_deadline_ms, ktime_deadline_ns, ktime_deadline_us,
-    ktime_elapsed_ns, ktime_elapsed_us, ktime_get_ns, ktime_get_wall_ns, ktime_initialized,
-    ktime_not_past, ktime_past, ktime_rtoffset_ns, ktime_snapshot, ktime_tsc_hz, set_wall_time,
-    tsc_offset, KtimeSnapshot,
-};
 
 // ── Initialization ────────────────────────────────────────════════════════────
 

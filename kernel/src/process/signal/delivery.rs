@@ -23,6 +23,7 @@ use core::sync::atomic::Ordering;
 /// cannot be represented without widening the mask.
 pub const MAX_SIGNAL_NUMBER: u8 = 63;
 pub const RT_SIGNAL_MIN: u8 = 32;
+#[cfg(test)]
 pub const RT_SIGNAL_MAX: u8 = MAX_SIGNAL_NUMBER;
 const RT_SIGNAL_MASK_SHIFT: u8 = RT_SIGNAL_MIN - 1;
 pub const NON_BLOCKABLE: u64 =
@@ -452,7 +453,9 @@ fn deliver_one(
         SigActionKind::User => {
             // Build a user frame to execute the handler.
             // RULE SIGNAL-01: setup_signal_frame modifies frame->user_rip / user_rsp.
-            setup_signal_frame(thread, frame, sig_n, &info, &action);
+            if !setup_signal_frame(thread, frame, sig_n, &info, &action) {
+                terminate_by_signal(thread, pcb, Signal::SIGSEGV.number(), true);
+            }
         }
         SigActionKind::Stop => {
             // Put process into Stopped state + notify parent.

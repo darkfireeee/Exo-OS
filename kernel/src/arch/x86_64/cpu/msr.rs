@@ -7,8 +7,6 @@
 //! These functions are `unsafe` — the caller guarantees that the MSR exists
 //! on the target CPU and that the written value violates no invariants.
 
-use core::sync::atomic::Ordering;
-
 // ── MSR Constants ────────────────────────────────────────────────────────────
 
 /// MSR IA32_APIC_BASE: LAPIC base address + enable/x2apic flags
@@ -22,12 +20,6 @@ pub const EFER_NXE: u64 = 1 << 11;
 
 /// SCE bit in EFER (SysCall Enable)
 pub const EFER_SCE: u64 = 1 << 0;
-
-/// LME bit in EFER (Long Mode Enable)
-pub const EFER_LME: u64 = 1 << 8;
-
-/// LMA bit in EFER (Long Mode Active)
-pub const EFER_LMA: u64 = 1 << 10;
 
 /// MSR STAR: CS/SS segments for SYSCALL/SYSRET
 pub const MSR_STAR: u32 = 0xC000_0081;
@@ -71,15 +63,6 @@ pub const MSR_IA32_PMC0: u32 = 0x0000_00C1;
 /// MSR IA32_PERFEVTSEL0: PMU event selection
 pub const MSR_IA32_PERFEVTSEL0: u32 = 0x0000_0186;
 
-/// MSR IA32_FIXED_CTR0: fixed cycle counter
-pub const MSR_IA32_FIXED_CTR0: u32 = 0x0000_0309;
-
-/// MSR IA32_FIXED_CTR_CTRL: fixed counters control
-pub const MSR_IA32_FIXED_CTR_CTRL: u32 = 0x0000_038D;
-
-/// MSR IA32_PERF_GLOBAL_CTRL: PMU global enable
-pub const MSR_IA32_PERF_GLOBAL_CTRL: u32 = 0x0000_038F;
-
 /// MSR IA32_SPEC_CTRL: IBRS/STIBP/SSBD control
 pub const MSR_IA32_SPEC_CTRL: u32 = 0x0000_0048;
 
@@ -89,20 +72,11 @@ pub const SPEC_CTRL_IBRS: u64 = 1 << 0;
 /// STIBP bit in SPEC_CTRL
 pub const SPEC_CTRL_STIBP: u64 = 1 << 1;
 
-/// SSBD bit in SPEC_CTRL
-pub const SPEC_CTRL_SSBD: u64 = 1 << 2;
-
 /// MSR IA32_PRED_CMD: prediction commands (IBPB flush)
 pub const MSR_IA32_PRED_CMD: u32 = 0x0000_0049;
 
 /// IBPB bit in PRED_CMD
 pub const PRED_CMD_IBPB: u64 = 1 << 0;
-
-/// MSR IA32_FLUSH_CMD: flush L1D cache (MDS)
-pub const MSR_IA32_FLUSH_CMD: u32 = 0x0000_010B;
-
-/// L1D_FLUSH bit in FLUSH_CMD
-pub const FLUSH_CMD_L1D: u64 = 1 << 0;
 
 /// MSR IA32_ARCH_CAP: architectural capabilities (RDCL_NO, IBRS_ALL…)
 pub const MSR_IA32_ARCH_CAP: u32 = 0x0000_010A;
@@ -113,23 +87,11 @@ pub const ARCH_CAP_RDCL_NO: u64 = 1 << 0;
 /// IBRS_ALL bit: IBRS operates in "always on" mode
 pub const ARCH_CAP_IBRS_ALL: u64 = 1 << 1;
 
-/// RSBA bit: RSB alternative prediction possible
-pub const ARCH_CAP_RSBA: u64 = 1 << 2;
-
 /// SSB_NO bit: CPU not vulnerable to Spectre v4
 pub const ARCH_CAP_SSB_NO: u64 = 1 << 4;
 
-/// MSR IA32_TSC_ADJUST: TSC adjustment (VM migration)
-pub const MSR_IA32_TSC_ADJUST: u32 = 0x0000_003B;
-
-/// MSR IA32_MTRR_DEF_TYPE: default memory type
-pub const MSR_IA32_MTRR_DEF_TYPE: u32 = 0x0000_02FF;
-
 /// MSR IA32_PAT: Page Attribute Table
 pub const MSR_IA32_PAT: u32 = 0x0000_0277;
-
-/// Default PAT value (WB, WT, UC-, UC, WB, WT, UC-, UC)
-pub const PAT_DEFAULT: u64 = 0x0007_0406_0007_0406;
 
 // ── Read/Write Functions ─────────────────────────────────────────────
 
@@ -180,16 +142,6 @@ pub unsafe fn write_msr(msr: u32, val: u64) {
     }
 }
 
-/// Reads an MSR and applies an AND mask (bit reading)
-///
-/// # SAFETY
-/// Same requirements as `read_msr`.
-#[inline(always)]
-pub unsafe fn read_msr_bits(msr: u32, mask: u64) -> u64 {
-    // SAFETY: delegated to caller
-    unsafe { read_msr(msr) & mask }
-}
-
 /// Modifies bits in an MSR (read-modify-write, atomic from CPU perspective)
 ///
 /// # SAFETY
@@ -201,34 +153,6 @@ pub unsafe fn set_msr_bits(msr: u32, bits: u64) {
     unsafe {
         let val = read_msr(msr);
         write_msr(msr, val | bits);
-    }
-}
-
-/// Clears bits in an MSR
-///
-/// # SAFETY
-/// Same requirements as `set_msr_bits`.
-#[inline(always)]
-pub unsafe fn clear_msr_bits(msr: u32, bits: u64) {
-    // SAFETY: delegated to caller
-    unsafe {
-        let val = read_msr(msr);
-        write_msr(msr, val & !bits);
-    }
-}
-
-// ── SWAPGS ────────────────────────────────────────────────────────────────────
-
-/// Swaps GS_BASE with KERNEL_GS_BASE (SYSCALL entry / exit to userspace)
-///
-/// # SAFETY
-/// Must be executed in pairs. A SWAPGS without its matching counterpart corrupts GS
-/// and causes a per-CPU access to an invalid address.
-#[inline(always)]
-pub unsafe fn swapgs() {
-    // SAFETY: delegated to caller — must be used in pairs
-    unsafe {
-        core::arch::asm!("swapgs", options(nostack, nomem));
     }
 }
 
@@ -299,9 +223,6 @@ pub fn configure_pat() {
 
 // ── MSR Statistics ─────────────────────────────────────────────────────────
 
-static MSR_READ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static MSR_WRITE_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 #[cfg(feature = "msr_stats")]
 #[inline(always)]
 fn increment_read() {
@@ -312,12 +233,4 @@ fn increment_read() {
 #[inline(always)]
 fn increment_write() {
     MSR_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Returns `(reads, writes)` since boot
-pub fn msr_stats() -> (u64, u64) {
-    (
-        MSR_READ_COUNT.load(Ordering::Relaxed),
-        MSR_WRITE_COUNT.load(Ordering::Relaxed),
-    )
 }

@@ -62,10 +62,6 @@ pub struct OpenFileTable {
 }
 
 impl OpenFileTable {
-    /// Creates an empty table with standard fds (0, 1, 2) pre-reserved (but empty).
-    pub fn new(fd_limit: usize) -> Self {
-        Self::try_new(fd_limit).expect("OpenFileTable::new: allocation échouée")
-    }
 
     /// Fallible variant used by kernel paths that must remain OOM-safe.
     pub fn try_new(fd_limit: usize) -> Option<Self> {
@@ -238,40 +234,12 @@ impl OpenFileTable {
         Ok(closed_handles)
     }
 
-    /// Closes all open descriptors of the process.
-    #[allow(clippy::result_unit_err)]
-    pub fn close_all(&mut self) -> Result<Vec<u64>, ()> {
-        let mut closed_handles = Vec::new();
-        let close_count = self
-            .descriptors
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count();
-        closed_handles
-            .try_reserve_exact(close_count)
-            .map_err(|_| ())?;
-        for slot in &mut self.descriptors {
-            if let Some(fd_entry) = slot.take() {
-                closed_handles.push(fd_entry.handle);
-                self.close_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        self.next_hint = 3;
-        Ok(closed_handles)
-    }
-
     /// Takes any descriptor out of the table.
     fn take_any(&mut self) -> Option<FileDescriptor> {
         let taken = self.descriptors.iter_mut().find_map(Option::take)?;
         self.close_count.fetch_add(1, Ordering::Relaxed);
         self.next_hint = 3;
         Some(taken)
-    }
-
-    /// Clones table for fork() (handles are duplicated).
-    pub fn clone_for_fork(&self) -> Self {
-        self.try_clone_for_fork()
-            .expect("OpenFileTable::clone_for_fork: allocation échouée")
     }
 
     /// Fallible clone of the table for fork().
@@ -283,9 +251,14 @@ impl OpenFileTable {
         while idx < self.descriptors.len() {
             let mut desc = self.descriptors[idx];
             if let (Some(h), Some(d)) = (hook, desc.as_mut()) {
-                if let Some(new_handle) = h(d.handle) {
-                    d.handle = new_handle;
-                }
+                let Some(handle) = h(d.handle) else {
+                    // Those that the child has already got.
+                    if let Some(close) = CLOSE_HANDLE_HOOK.get() {
+                        descriptors.iter().flatten().for_each(|copied: &FileDescriptor| close(copied.handle));
+                    }
+                    return None;
+                };
+                d.handle = handle;
             }
             descriptors.push(desc);
             idx += 1;
@@ -297,6 +270,11 @@ impl OpenFileTable {
             open_count: AtomicU64::new(self.open_count.load(Ordering::Relaxed)),
             close_count: AtomicU64::new(0),
         })
+    }
+
+    /// What each open fd leads to.
+    pub fn handles(&self) -> impl Iterator<Item = u64> + '_ {
+        self.descriptors.iter().flatten().map(|file| file.handle)
     }
 
     /// Number of currently open fds.

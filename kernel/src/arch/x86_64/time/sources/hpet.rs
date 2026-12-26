@@ -44,74 +44,17 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 // ── HPET register offsets ─────────────────────────────────────────────────────
 
 const HPET_REG_CAP_ID: u64 = 0x000; // Capabilities and ID (RO)
-#[allow(dead_code)]
-const HPET_REG_CONFIG: u64 = 0x010; // General Configuration (RW)
-#[allow(dead_code)]
-const HPET_REG_INT_STATUS: u64 = 0x020; // General Interrupt Status (RW)
 const HPET_REG_COUNTER: u64 = 0x0F0; // Main Counter Value (RO)
 
 // ── CAP_ID register bits ──────────────────────────────────────────────────────
 
 const CAP_COUNT_SIZE_CAP: u64 = 1 << 13; // 1 = 64-bit counter
 const CAP_CLK_PERIOD_SHIFT: u32 = 32; // bits 63:32 = clock period femtos
-const CAP_NUM_TIMERS_MASK: u64 = 0x1F00; // bits 12:8 = NUM_TIM_CAP
-const CAP_NUM_TIMERS_SHIFT: u32 = 8;
-const CAP_VENDOR_ID_MASK: u64 = 0xFFFF_0000; // bits 31:16
-const CAP_VENDOR_ID_SHIFT: u32 = 16;
-const CAP_REV_ID_MASK: u64 = 0x00FF; // bits 7:0
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-/// Legal minimum HPET period according to spec: 100 femtoseconds (10 GHz max).
-const HPET_MIN_PERIOD_FEMTOS: u64 = 100;
-/// Reasonable maximum HPET period: 100 ns = 100_000 femtos (10 MHz min).
-const HPET_MAX_PERIOD_FEMTOS: u64 = 100_000_000;
-/// Minimum delta for HPET comparators (ticks).
-const HPET_MIN_DELTA_TICKS: u32 = 100;
 /// Femtoseconds per second.
 const FEMTOS_PER_SEC: u64 = 1_000_000_000_000_000;
-
-// ── HPET capabilities ─────────────────────────────────────────────────────────
-
-/// Full HPET capabilities detected at boot.
-#[derive(Debug, Clone, Copy)]
-pub struct HpetCapabilities {
-    /// `true` if counter is 64-bit, `false` if 32-bit.
-    pub counter_64bit: bool,
-    /// Frequency in Hz (= 10^15 / period_femtos).
-    pub freq_hz: u64,
-    /// Counter period in femtoseconds (from CAP_ID register bits 63:32).
-    pub period_femtos: u64,
-    /// Number of available timers (0-based in CAP, displayed +1).
-    pub num_timers: u8,
-    /// Vendor ID from CAP register.
-    pub vendor_id: u16,
-    /// Revision ID.
-    pub rev_id: u8,
-    /// MMIO base physical address.
-    pub base_addr: u64,
-}
-
-impl HpetCapabilities {
-    pub const fn unknown() -> Self {
-        HpetCapabilities {
-            counter_64bit: false,
-            freq_hz: 0,
-            period_femtos: 0,
-            num_timers: 0,
-            vendor_id: 0,
-            rev_id: 0,
-            base_addr: 0,
-        }
-    }
-
-    /// Verifies whether capabilities are valid.
-    pub fn is_valid(&self) -> bool {
-        self.period_femtos >= HPET_MIN_PERIOD_FEMTOS
-            && self.period_femtos <= HPET_MAX_PERIOD_FEMTOS
-            && self.freq_hz > 0
-    }
-}
 
 // ── HPET globals ──────────────────────────────────────────────────────────────
 
@@ -157,57 +100,16 @@ pub fn init_hpet_source() {
     }
 }
 
-/// Returns HPET capabilities by reading globals.
-pub fn hpet_capabilities() -> HpetCapabilities {
-    let base = HPET_BASE_ADDR.load(Ordering::Relaxed);
-    if base == 0 {
-        return HpetCapabilities::unknown();
-    }
-    let cap = mmio_read64(base + HPET_REG_CAP_ID);
-    let period_femtos = cap >> CAP_CLK_PERIOD_SHIFT;
-    let num_timers = (((cap & CAP_NUM_TIMERS_MASK) >> CAP_NUM_TIMERS_SHIFT) + 1) as u8;
-    let vendor_id = ((cap & CAP_VENDOR_ID_MASK) >> CAP_VENDOR_ID_SHIFT) as u16;
-    let rev_id = (cap & CAP_REV_ID_MASK) as u8;
-    let is_64bit = (cap & CAP_COUNT_SIZE_CAP) != 0;
-    let freq_hz = HPET_FREQ_HZ.load(Ordering::Relaxed);
-
-    HpetCapabilities {
-        counter_64bit: is_64bit,
-        freq_hz,
-        period_femtos,
-        num_timers,
-        vendor_id,
-        rev_id,
-        base_addr: base,
-    }
-}
-
 // ── HPET ClockSource source ───────────────────────────────────────────────────
 
 pub struct HpetSource;
 
 impl ClockSource for HpetSource {
-    fn name(&self) -> &'static str {
-        "HPET"
-    }
     fn rating(&self) -> u32 {
         if HPET_IS_64BIT.load(Ordering::Relaxed) {
             320
         } else {
             300
-        }
-    }
-
-    fn read(&self) -> u64 {
-        read_counter_extended()
-    }
-
-    fn freq_hz(&self) -> u64 {
-        let hz = HPET_FREQ_HZ.load(Ordering::Relaxed);
-        if hz > 0 {
-            hz
-        } else {
-            hpet_acpi::hpet_freq_hz()
         }
     }
 
@@ -281,72 +183,6 @@ pub fn available() -> bool {
     hpet_acpi::hpet_available()
 }
 
-/// HPET tick delta between `start` and `now`, handling rollover.
-/// RULE TIME-08: wrapping_sub required.
-#[inline(always)]
-pub fn delta(start: u64, now: u64) -> u64 {
-    now.wrapping_sub(start)
-}
-
-/// Converts HPET ticks to nanoseconds.
-/// Uses the formula: ns = ticks × 10^6 / period_femtos.
-/// (ticks / freq_hz × 10^9 = ticks × period_femtos / 10^6)
-pub fn ticks_to_ns(ticks: u64) -> u64 {
-    let period = {
-        let base = HPET_BASE_ADDR.load(Ordering::Relaxed);
-        if base == 0 {
-            return 0;
-        }
-        let cap = mmio_read64(base + HPET_REG_CAP_ID);
-        cap >> CAP_CLK_PERIOD_SHIFT
-    };
-    if period == 0 {
-        return 0;
-    }
-    // ns = ticks × period_femtos / 10^6
-    let ns = (ticks as u128).saturating_mul(period as u128) / 1_000_000;
-    ns as u64
-}
-
-/// Converts nanoseconds to HPET ticks.
-pub fn ns_to_ticks(ns: u64) -> u64 {
-    let period = {
-        let base = HPET_BASE_ADDR.load(Ordering::Relaxed);
-        if base == 0 {
-            return 0;
-        }
-        let cap = mmio_read64(base + HPET_REG_CAP_ID);
-        cap >> CAP_CLK_PERIOD_SHIFT
-    };
-    if period == 0 {
-        return 0;
-    }
-    (ns as u128 * 1_000_000 / period as u128) as u64
-}
-
-/// Waits `ns` nanoseconds in busy-waiting on the HPET counter.
-/// RULE CAL-CLI-01: only used during calibration (CLI active <= 1ms).
-pub fn hpet_wait_ns(ns: u64) {
-    if !available() {
-        return;
-    }
-    let ticks = ns_to_ticks(ns);
-    let start = read();
-    while delta(start, read()) < ticks {
-        core::hint::spin_loop();
-    }
-}
-
-/// Returns the number of 32-bit overflows detected since boot.
-pub fn overflow_count() -> u64 {
-    HPET_OVF_COUNT.load(Ordering::Relaxed)
-}
-
-/// Checks that minimum delta is satisfied for an HPET comparator.
-pub fn check_minimum_delta(current: u64, target: u64) -> bool {
-    target.wrapping_sub(current) >= HPET_MIN_DELTA_TICKS as u64
-}
-
 // ── MMIO primitives ───────────────────────────────────────────────────────────
 
 /// 64-bit non-cacheable MMIO read (volatile read).
@@ -354,11 +190,4 @@ pub fn check_minimum_delta(current: u64, target: u64) -> bool {
 fn mmio_read64(addr: u64) -> u64 {
     // SAFETY: addr is a valid HPET MMIO address, Uncacheable.
     unsafe { (addr as *const u64).read_volatile() }
-}
-
-/// 64-bit non-cacheable MMIO write (volatile write).
-#[inline(always)]
-#[allow(dead_code)]
-fn mmio_write64(addr: u64, val: u64) {
-    unsafe { (addr as *mut u64).write_volatile(val) }
 }

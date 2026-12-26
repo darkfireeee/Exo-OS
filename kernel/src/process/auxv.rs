@@ -24,10 +24,6 @@ use alloc::vec::Vec;
 
 /// End of auxv vector.
 pub const AT_NULL: u64 = 0;
-/// Ignored.
-pub const AT_IGNORE: u64 = 1;
-/// File descriptor of executable file.
-pub const AT_EXECFD: u64 = 2;
 /// Address of ELF program headers.
 pub const AT_PHDR: u64 = 3;
 /// Size of a program header entry.
@@ -42,8 +38,6 @@ pub const AT_BASE: u64 = 7;
 pub const AT_FLAGS: u64 = 8;
 /// Program entry point.
 pub const AT_ENTRY: u64 = 9;
-/// Non-zero if the program is NOT the ELF interpreter.
-pub const AT_NOTELF: u64 = 10;
 /// Real UID.
 pub const AT_UID: u64 = 11;
 /// Effective UID.
@@ -66,8 +60,6 @@ pub const AT_RANDOM: u64 = 25;
 pub const AT_HWCAP2: u64 = 26;
 /// Filename of program being executed.
 pub const AT_EXECFN: u64 = 31;
-/// Virtual address of vDSO file.
-pub const AT_SYSINFO: u64 = 32;
 /// Address of vDSO ELF page (for fast-path clock_gettime).
 pub const AT_SYSINFO_EHDR: u64 = 33;
 
@@ -132,8 +124,9 @@ pub struct AuxvParams {
     /// Initial capability token.
     pub cap_token: u64,
     /// Process UID/GID.
-    pub uid: u32,
-    pub gid: u32,
+    /// The real one, then the one that counts.
+    pub uids: [u32; 2],
+    pub gids: [u32; 2],
     /// Pointer to 16 random bytes ALREADY on the stack.
     pub random_ptr: u64,
     /// Pointer to platform string ("x86_64\0") on the stack.
@@ -167,10 +160,10 @@ pub fn build_auxv(params: &AuxvParams) -> Result<Vec<AuxEntry>, ()> {
     v.push(AuxEntry::new(AT_BASE, params.interp_base));
     v.push(AuxEntry::new(AT_FLAGS, 0));
     v.push(AuxEntry::new(AT_ENTRY, params.entry_vaddr));
-    v.push(AuxEntry::new(AT_UID, params.uid as u64));
-    v.push(AuxEntry::new(AT_EUID, params.uid as u64));
-    v.push(AuxEntry::new(AT_GID, params.gid as u64));
-    v.push(AuxEntry::new(AT_EGID, params.gid as u64));
+    v.push(AuxEntry::new(AT_UID, params.uids[0].into()));
+    v.push(AuxEntry::new(AT_EUID, params.uids[1].into()));
+    v.push(AuxEntry::new(AT_GID, params.gids[0].into()));
+    v.push(AuxEntry::new(AT_EGID, params.gids[1].into()));
     v.push(AuxEntry::new(AT_SECURE, params.secure));
     v.push(AuxEntry::new(AT_RANDOM, params.random_ptr));
     v.push(AuxEntry::new(AT_CLKTCK, 100));
@@ -200,63 +193,4 @@ pub fn build_auxv(params: &AuxvParams) -> Result<Vec<AuxEntry>, ()> {
     // Mandatory termination
     v.push(AuxEntry::null());
     Ok(v)
-}
-
-/// Serializes the auxv vector into bytes (for copy_to_user onto the stack).
-///
-/// RECUR-01: while, no for.
-#[allow(clippy::result_unit_err)]
-pub fn serialize_auxv(entries: &[AuxEntry]) -> Result<Vec<u8>, ()> {
-    let byte_count = entries
-        .len()
-        .checked_mul(core::mem::size_of::<AuxEntry>())
-        .ok_or(())?;
-    let mut buf = Vec::new();
-    buf.try_reserve(byte_count).map_err(|_| ())?;
-    let mut i = 0usize;
-    while i < entries.len() {
-        let e = &entries[i];
-        // SAFETY: AuxEntry is #[repr(C)] — stable binary layout.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(
-                e as *const AuxEntry as *const u8,
-                core::mem::size_of::<AuxEntry>(),
-            )
-        };
-        let mut j = 0usize;
-        while j < bytes.len() {
-            buf.push(bytes[j]);
-            j = j.saturating_add(1);
-        }
-        i = i.saturating_add(1);
-    }
-    Ok(buf)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// push_auxv: entry point for do_exec()
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Writes the auxv vector onto the userspace stack and returns the resulting SP.
-///
-/// `stack_top`: pointer to top of stack BEFORE writing auxv.
-/// Returns the new SP (stack_top - auxv_size), aligned to 8 bytes.
-///
-/// ## Usage in do_exec()
-/// ```ignore
-/// let new_sp = push_auxv(user_stack_top, &params)?;
-/// // Then write environ/argv above new_sp.
-/// ```
-#[allow(clippy::result_unit_err)]
-pub fn push_auxv(stack_top: u64, params: &AuxvParams) -> Result<u64, ()> {
-    let entries = build_auxv(params)?;
-    let bytes = serialize_auxv(&entries)?;
-    let size = bytes.len() as u64;
-    // Align downwards to 8 bytes.
-    let sp = (stack_top.saturating_sub(size)) & !7u64;
-    // Write via copy_to_user (validates pointer before writing).
-    match crate::syscall::validation::copy_to_user(sp as *mut u8, bytes.as_ptr(), bytes.len()) {
-        Ok(_) => Ok(sp),
-        Err(_) => Err(()),
-    }
 }

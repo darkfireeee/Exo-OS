@@ -66,7 +66,6 @@ pub struct Priority(pub u8);
 
 impl Priority {
     pub const RT_MAX: Self = Self(0);
-    pub const RT_MIN: Self = Self(99);
     pub const NORMAL_MAX: Self = Self(100);
     pub const NORMAL_DEFAULT: Self = Self(120);
     pub const NORMAL_MIN: Self = Self(139);
@@ -76,11 +75,6 @@ impl Priority {
     #[inline(always)]
     pub fn from_nice(nice: i8) -> Self {
         Self((120i16 + nice.clamp(-20, 19) as i16) as u8)
-    }
-
-    #[inline(always)]
-    pub fn is_realtime(self) -> bool {
-        self.0 <= 99
     }
 
     /// Converts priority back to Linux `nice` (-20..+19).
@@ -182,41 +176,6 @@ impl TaskState {
     }
 }
 
-/// EDF parameters (preserved for compat; not embedded in canonical TCB).
-#[derive(Copy, Clone, Debug, Default)]
-#[repr(C)]
-pub struct DeadlineParams {
-    pub runtime_ns: u64,
-    pub deadline_ns: u64,
-    pub period_ns: u64,
-}
-
-/// CPU context (preserved for compat; not embedded in canonical TCB).
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct CpuContext {
-    pub gpr: [u64; 8],
-    pub rip: u64,
-    pub rsp_usr: u64,
-    pub rflags: u64,
-    pub cs_ss: u64,
-    pub cr2: u64,
-}
-
-impl Default for CpuContext {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            gpr: [0u64; 8],
-            rip: 0,
-            rsp_usr: 0,
-            rflags: 0,
-            cs_ss: 0,
-            cr2: 0,
-        }
-    }
-}
-
 // ─── sched_state Constants ───────────────────────────────────────────────────
 //
 // sched_state (AtomicU64, offset [24]) — compact encoding:
@@ -248,21 +207,6 @@ pub const SCHED_IN_RECLAIM_BIT: u64 = 1 << 14;
 pub const SCHED_QUEUED_BIT: u64 = 1 << 15;
 /// Thread of a server: what it wakes waits until it has finished (bit 16).
 pub const SCHED_SERVER_BIT: u64 = 1 << 16;
-
-/// Compat flags for legacy code using `task_flags::*`.
-/// These constants are NOT used by the canonical TCB (sched_state encoding).
-pub mod task_flags {
-    pub const KTHREAD: u32 = 1 << 0;
-    pub const FPU_LOADED: u32 = 1 << 1;
-    pub const EXITING: u32 = 1 << 2;
-    pub const WAKEUP_SPURIOUS: u32 = 1 << 3;
-    pub const NEED_RESCHED: u32 = 1 << 4;
-    pub const IN_RECLAIM: u32 = 1 << 5;
-    pub const MIGRATED: u32 = 1 << 6;
-    pub const PTRACE: u32 = 1 << 7;
-    pub const IN_WAIT_QUEUE: u32 = 1 << 8;
-    pub const IS_IDLE: u32 = 1 << 9;
-}
 
 // ─── ThreadControlBlock ──────────────────────────────────────────────────────
 //
@@ -588,6 +532,7 @@ impl ThreadControlBlock {
     ///
     /// In debug, the `from -> to` invariant is verified via CAS. In release, the
     /// transition proceeds while preserving `sched_state` flags.
+    #[cfg(test)]
     #[inline(always)]
     pub fn force_transition(&self, from: TaskState, to: TaskState) {
         debug_assert!(
@@ -605,28 +550,10 @@ impl ThreadControlBlock {
         }
     }
 
-    /// Reads thread PID (direct field).
-    #[inline(always)]
-    pub fn pid_val(&self) -> ProcessId {
-        self.pid
-    }
-
-    /// Backward-compat alias for callers using method syntax.
-    #[inline(always)]
-    pub fn get_pid(&self) -> ProcessId {
-        self.pid
-    }
-
     /// True if a signal is pending.
     #[inline(always)]
     pub fn has_signal_pending(&self) -> bool {
         self.sched_state.load(Ordering::Relaxed) & SCHED_SIGNAL_BIT != 0
-    }
-
-    /// Backward-compat alias.
-    #[inline(always)]
-    pub fn signal_pending(&self) -> bool {
-        self.has_signal_pending()
     }
 
     /// Sets signal_pending (called ONLY from process/signal/).
@@ -771,19 +698,6 @@ impl ThreadControlBlock {
         }
     }
 
-    /// Initializes/refreshes stable kernel stack top.
-    #[inline(always)]
-    pub fn init_kstack_top(&mut self, kernel_stack_top: u64) {
-        unsafe {
-            core::ptr::write_unaligned(
-                self._cold_reserve
-                    .as_mut_ptr()
-                    .add(Self::KSTACK_TOP_COLD_OFFSET) as *mut u64,
-                kernel_stack_top,
-            )
-        }
-    }
-
     /// Cached KPTI user CR3 for this thread's address space.
     #[inline(always)]
     pub fn kpti_user_cr3(&self) -> u64 {
@@ -813,17 +727,6 @@ impl ThreadControlBlock {
     #[inline(always)]
     pub fn creation_tsc(&self) -> u64 {
         unsafe { core::ptr::read_unaligned(self._cold_reserve.as_ptr().add(24) as *const u64) }
-    }
-
-    /// Updates thread creation TSC.
-    #[inline(always)]
-    pub fn set_creation_tsc(&mut self, creation_tsc: u64) {
-        unsafe {
-            core::ptr::write_unaligned(
-                self._cold_reserve.as_mut_ptr().add(24) as *mut u64,
-                creation_tsc,
-            )
-        }
     }
 
     /// Place of the timer of this thread, 0 if none: owned by `timer/hrtimer.rs`
@@ -966,74 +869,5 @@ mod tests {
 
         assert!(!task.try_transition(TaskState::Sleeping, TaskState::Running));
         assert_eq!(task.task_state(), TaskState::Runnable);
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-thread statistics — separate from TCB.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-thread performance counters — allocated separately from TCB (TCB = 256B).
-#[repr(C, align(64))]
-pub struct TaskStats {
-    /// Voluntary context switches (sleep, yield, mutex wait...).
-    pub voluntary_switches: AtomicU64,
-    /// Involuntary context switches (timer + IPI preemptions).
-    pub involuntary_switches: AtomicU64,
-    /// Total time in Running (ns).
-    pub run_time_ns: AtomicU64,
-    /// Total blocked time (sleep + uninterruptible, ns).
-    pub blocked_time_ns: AtomicU64,
-    /// Inter-CPU migrations.
-    pub migrations: AtomicU64,
-    /// User page faults.
-    pub page_faults: AtomicU64,
-    /// Last CPU start timestamp (monotonic ns).
-    pub last_start_ns: AtomicU64,
-    /// Priority inversions detected by kernel mutex.
-    pub priority_inversions: AtomicU64,
-}
-
-impl Default for TaskStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TaskStats {
-    pub const fn new() -> Self {
-        Self {
-            voluntary_switches: AtomicU64::new(0),
-            involuntary_switches: AtomicU64::new(0),
-            run_time_ns: AtomicU64::new(0),
-            blocked_time_ns: AtomicU64::new(0),
-            migrations: AtomicU64::new(0),
-            page_faults: AtomicU64::new(0),
-            last_start_ns: AtomicU64::new(0),
-            priority_inversions: AtomicU64::new(0),
-        }
-    }
-
-    #[inline(always)]
-    pub fn record_run_start(&self, now_ns: u64) {
-        self.last_start_ns.store(now_ns, Ordering::Relaxed);
-    }
-
-    #[inline(always)]
-    pub fn record_run_end(&self, now_ns: u64) {
-        let start = self.last_start_ns.load(Ordering::Relaxed);
-        if now_ns > start {
-            self.run_time_ns
-                .fetch_add(now_ns - start, Ordering::Relaxed);
-        }
-    }
-
-    #[inline(always)]
-    pub fn record_switch(&self, voluntary: bool) {
-        if voluntary {
-            self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.involuntary_switches.fetch_add(1, Ordering::Relaxed);
-        }
     }
 }

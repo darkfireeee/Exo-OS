@@ -9,14 +9,5 @@ pub mod runqueue;
 pub mod switch;
 pub mod task;
 
-pub use boot_idle::{bind_boot_idle_threads, ensure_boot_idle_tcb, publish_current_boot_idle};
-pub use pick_next::{account_time, pick_next_task, PickResult};
-pub use preempt::{
-    assert_preempt_disabled, assert_preempt_enabled, IrqGuard, PreemptGuard, MAX_CPUS,
-};
-pub use runqueue::{init_percpu, max_threads, run_queue, PerCpuRunQueue, RunQueueStats};
-pub use switch::{check_signal_pending, context_switch, schedule_yield};
-pub use task::{
-    task_flags, CpuId, DeadlineParams, Priority, ProcessId, SchedPolicy, TaskState, TaskStats,
-    ThreadControlBlock, ThreadId,
-};
+pub use boot_idle::{bind_boot_idle_threads, publish_current_boot_idle};
+pub use runqueue::max_threads;

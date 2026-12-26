@@ -48,40 +48,11 @@ pub enum Signal {
 }
 
 impl Signal {
-    pub const NSIG: usize = 64;
-    pub const SIGRTMIN: u8 = 32;
     pub const SIGRTMAX: u8 = 63;
-
-    #[inline(always)]
-    pub fn from_u8(n: u8) -> Option<Self> {
-        if n == 0 || n > 31 {
-            return None;
-        }
-        // SAFETY: n is in [1..31], a valid discriminant of Signal.
-        Some(unsafe { core::mem::transmute::<u8, Signal>(n) })
-    }
 
     #[inline(always)]
     pub fn number(self) -> u8 {
         self as u8
-    }
-
-    /// True if this signal is a real-time signal (SIGRT*).
-    #[inline(always)]
-    pub fn is_realtime(n: u8) -> bool {
-        (Self::SIGRTMIN..=Self::SIGRTMAX).contains(&n)
-    }
-
-    /// Can this signal be blocked?
-    #[inline(always)]
-    pub fn is_blockable(self) -> bool {
-        !matches!(self, Signal::SIGKILL | Signal::SIGSTOP)
-    }
-
-    /// Can this signal be ignored?
-    #[inline(always)]
-    pub fn is_ignorable(self) -> bool {
-        !matches!(self, Signal::SIGKILL | Signal::SIGSTOP)
     }
 }
 
@@ -191,15 +162,9 @@ impl SigAction {
         restorer: 0,
     };
 
-    pub const SA_RESTART: u32 = 1 << 28;
     pub const SA_NODEFER: u32 = 1 << 30;
-    pub const SA_SIGINFO: u32 = 1 << 2;
     pub const SA_ONSTACK: u32 = 1 << 27; // 0x0800_0000 (matches Linux x86_64 & SignalTcb)
     pub const SA_RESETHAND: u32 = 1 << 31;
-
-    pub fn is_user_handler(&self) -> bool {
-        self.kind == SigActionKind::User && self.handler != 0
-    }
 }
 
 /// Default actions table for signals 1..31.

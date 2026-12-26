@@ -36,33 +36,13 @@ pub struct Tid(pub u32);
 impl Pid {
     pub const INVALID: Self = Self(u32::MAX);
     pub const IDLE: Self = Self(0);
+    /// The parent of a process whose parent has ended. Not `INIT`, whose children may be services.
+    pub const NOBODY: Self = Self::INVALID;
     pub const INIT: Self = Self(1);
-    pub const FIRST_USABLE: Self = Self(PID_FIRST_USABLE);
-
-    #[inline(always)]
-    pub fn is_valid(self) -> bool {
-        self.0 != Self::INVALID.0 && self.0 <= PID_MAX
-    }
-
-    #[inline(always)]
-    pub fn as_u32(self) -> u32 {
-        self.0
-    }
 }
 
 impl Tid {
     pub const INVALID: Self = Self(u32::MAX);
-    pub const FIRST_USABLE: Self = Self(TID_FIRST_USABLE);
-
-    #[inline(always)]
-    pub fn is_valid(self) -> bool {
-        self.0 != Self::INVALID.0 && self.0 >= TID_FIRST_USABLE && self.0 <= TID_MAX
-    }
-
-    #[inline(always)]
-    pub fn as_u32(self) -> u32 {
-        self.0
-    }
 }
 
 impl fmt::Display for Pid {
@@ -84,7 +64,9 @@ impl fmt::Display for Tid {
 pub const PID_BITMAP_WORDS: usize = 512; // 512 × 64 = 32,768 PIDs
 pub const TID_BITMAP_WORDS: usize = 2048; // 2048 × 64 = 131,072 TIDs
 
-pub const PID_FIRST_USABLE: u32 = 2; // 0=idle, 1=init reserved
+/// 0 is the idle process and 1 `init`. Those after are the fixed numbers of the endpoints of the servers: a process with one
+/// of them would have its answers sent to a server.
+pub const PID_FIRST_USABLE: u32 = 64;
 pub const PID_MAX: u32 = (PID_BITMAP_WORDS as u32 * 64) - 1;
 pub const TID_FIRST_USABLE: u32 = 1;
 pub const TID_MAX: u32 = (TID_BITMAP_WORDS as u32 * 64) - 1;
@@ -169,13 +151,6 @@ impl<const N: usize> PidBitmap<N> {
             "PidBitmap::free: id {} était déjà libre (double free)",
             id
         );
-    }
-
-    /// Checks whether the ID is used (bit set to 0).
-    fn is_used(&self, id: u32) -> bool {
-        let w = (id / 64) as usize;
-        let bit = id % 64;
-        self.words[w].load(Ordering::Relaxed) & (1u64 << bit) == 0
     }
 }
 
@@ -314,34 +289,10 @@ impl PidAllocator {
         self.current_used.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Checks if an ID is currently in use.
-    #[inline(always)]
-    pub fn is_used(&self, id: u32) -> bool {
-        self.bitmap.is_used(id)
-    }
-
     /// Number of IDs currently in use.
     #[inline(always)]
     pub fn current_count(&self) -> u32 {
         self.current_used.load(Ordering::Relaxed)
-    }
-
-    /// Total number of allocations since boot.
-    #[inline(always)]
-    pub fn total_allocs(&self) -> u64 {
-        self.alloc_count.load(Ordering::Relaxed)
-    }
-
-    /// Number of allocation failures (exhaustion).
-    #[inline(always)]
-    pub fn exhaustion_count(&self) -> u64 {
-        self.exhausted.load(Ordering::Relaxed)
-    }
-
-    /// Concurrent usage high-water mark.
-    #[inline(always)]
-    pub fn peak_count(&self) -> u32 {
-        self.peak_used.load(Ordering::Relaxed)
     }
 }
 

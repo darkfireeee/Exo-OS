@@ -17,27 +17,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::scheduler::smp::topology::MAX_CPUS;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-
-/// Per-CPU cacheline-aligned monitor wake target for `MONITOR`/`MWAIT`.
-#[repr(C, align(64))]
-struct MonitorLine {
-    _word: AtomicU64,
-    _pad: [u8; 56],
-}
-
-static MONITOR_LINES: [MonitorLine; MAX_CPUS] = [const {
-    MonitorLine {
-        _word: AtomicU64::new(0),
-        _pad: [0u8; 56],
-    }
-}; MAX_CPUS];
-
-#[inline]
-fn cpu_supports_monitor_mwait() -> bool {
-    let (_, _, ecx, _) = crate::arch::x86_64::cpuid(1);
-    (ecx & (1 << 3)) != 0
-}
+use core::sync::atomic::{AtomicU8, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // C-state levels
@@ -50,18 +30,6 @@ pub enum CState {
     C1 = 1, // HLT
     C2 = 2, // MWAIT/light
     C3 = 3, // Deep sleep
-}
-
-impl CState {
-    /// Estimated exit latency (ns).
-    pub fn exit_latency_ns(self) -> u64 {
-        match self {
-            CState::C0 => 0,
-            CState::C1 => 1_000,   // 1µs
-            CState::C2 => 10_000,  // 10µs
-            CState::C3 => 200_000, // 200µs
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -79,101 +47,9 @@ static CSTATE_MAX: [AtomicU8; MAX_CPUS] =
 static RT_ACTIVE_COUNT: [AtomicU8; MAX_CPUS] =
     [const { AtomicU8::new(0) }; MAX_CPUS];
 
-/// Applies RT constraint: forces maximum C1 on CPU `cpu`.
-/// Uses `fetch_min` to respect RULE CSTATE-01.
-pub fn constrain_rt(cpu: usize) {
-    if cpu < MAX_CPUS {
-        RT_ACTIVE_COUNT[cpu].fetch_add(1, Ordering::Relaxed);
-        CSTATE_MAX[cpu].fetch_min(CState::C1 as u8, Ordering::AcqRel);
-    }
-}
-
-/// Releases RT constraint on CPU `cpu`.
-/// Only restores C3 when the last RT thread leaves the CPU.
-pub fn release_rt_constraint(cpu: usize) {
-    if cpu < MAX_CPUS {
-        // Decrement RT counter, saturating at 0.
-        let prev = RT_ACTIVE_COUNT[cpu]
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some(v.saturating_sub(1))
-            })
-            .unwrap_or(0);
-        // Restore C3 only if this was the last active RT thread.
-        if prev <= 1 {
-            CSTATE_MAX[cpu].store(CState::C3 as u8, Ordering::Release);
-        }
-    }
-}
-
-/// Returns the maximum allowed C-state on CPU `cpu`.
-pub fn max_allowed_cstate(cpu: usize) -> CState {
-    if cpu >= MAX_CPUS {
-        return CState::C1;
-    }
-    match CSTATE_MAX[cpu].load(Ordering::Acquire) {
-        0 => CState::C0,
-        1 => CState::C1,
-        2 => CState::C2,
-        _ => CState::C3,
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Optimal C-state selection
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Selects the optimal C-state for CPU `cpu` according to expected idle
-/// time `idle_ns`.
-///
-/// Rule: enter a C-state only if energy savings outweigh exit latency
-/// (break-even point = exit_latency × overhead_factor).
-pub fn select_cstate(cpu: usize, idle_ns: u64) -> CState {
-    let max = max_allowed_cstate(cpu);
-    let candidates = [CState::C3, CState::C2, CState::C1, CState::C0];
-    for cs in candidates {
-        if cs > max {
-            continue;
-        }
-        // Enter this C-state only if saving at least 2× the exit latency.
-        let threshold = cs.exit_latency_ns().saturating_mul(2);
-        if idle_ns >= threshold {
-            return cs;
-        }
-    }
-    CState::C0
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // C-state entry
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Enters requested C-state on current CPU.
-///
-/// # Safety
-/// IRQs must be enabled before HLT/MWAIT instruction.
-pub unsafe fn enter_cstate(cs: CState) {
-    match cs {
-        CState::C0 => {}
-        CState::C1 => {
-            crate::arch::x86_64::halt_once();
-        }
-        CState::C2 | CState::C3 => {
-            if !cpu_supports_monitor_mwait() {
-                crate::arch::x86_64::halt_once();
-                return;
-            }
-            let hint: u32 = match cs {
-                CState::C2 => 0x10, // C2 sub-state 0
-                CState::C3 => 0x20, // C3 sub-state 0
-                _ => 0x00,
-            };
-            let cpu_idx =
-                (crate::arch::x86_64::smp::percpu::current_cpu_id() as usize).min(MAX_CPUS - 1);
-            let mon_addr = (&MONITOR_LINES[cpu_idx]._word as *const AtomicU64) as u64;
-            crate::arch::x86_64::monitor_mwait(mon_addr, hint);
-        }
-    }
-}
 
 /// Initializes C-states subsystem for `nr_cpus` CPUs.
 ///

@@ -125,10 +125,6 @@ impl crate::memory::virt::page_table::FrameAllocatorForWalk for KernelStackPtAll
     ) -> Result<crate::memory::core::Frame, crate::memory::core::AllocError> {
         crate::memory::alloc_page(flags)
     }
-
-    fn free_frame(&self, frame: crate::memory::core::Frame) {
-        let _ = crate::memory::free_page(frame);
-    }
 }
 
 #[allow(dead_code)]
@@ -332,18 +328,6 @@ impl KernelStack {
     #[inline(always)]
     pub fn top_addr(&self) -> u64 {
         self.top
-    }
-
-    /// Checks the canary — returns false if overflow detected.
-    pub fn check_canary(&self) -> bool {
-        // SAFETY: base was allocated with at least 8 bytes and the canary is placed there.
-        unsafe { core::ptr::read(self.base as *const u64) == STACK_CANARY }
-    }
-
-    /// Size in bytes.
-    #[inline(always)]
-    pub fn size(&self) -> usize {
-        self.size
     }
 }
 
@@ -551,12 +535,6 @@ impl ProcessThread {
         Some(thread)
     }
 
-    /// Reference to scheduler TCB (short-lived, hot path).
-    #[inline(always)]
-    pub fn tcb(&self) -> &ThreadControlBlock {
-        &self.sched_tcb
-    }
-
     /// Mutable reference to scheduler TCB.
     #[inline(always)]
     pub fn tcb_mut(&mut self) -> &mut ThreadControlBlock {
@@ -567,12 +545,6 @@ impl ProcessThread {
     #[inline(always)]
     pub fn tcb_ptr(&self) -> *mut ThreadControlBlock {
         &*self.sched_tcb as *const ThreadControlBlock as *mut ThreadControlBlock
-    }
-
-    /// Checks kernel stack canary integrity.
-    #[inline(always)]
-    pub fn check_stack_canary(&self) -> bool {
-        self.kernel_stack.check_canary()
     }
 
     /// Raises signal_pending in the scheduler TCB (PROC-04).

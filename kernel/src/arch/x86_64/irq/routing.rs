@@ -231,44 +231,6 @@ fn sys_irq_register_common(
     Ok(reg_id)
 }
 
-pub fn ack_irq_syscall(vector: IrqVector) -> Result<(), IrqError> {
-    let table = IRQ_TABLE.read();
-    let route = match table.get(vector) {
-        Some(r) => r,
-        None => return Err(IrqError::NotRegistered),
-    };
-
-    // AUDIT-IRQ1: saturating update to avoid pending_acks wrapping to u32::MAX
-    let prev = match route.pending_acks.fetch_update(
-        Ordering::AcqRel,
-        Ordering::Acquire,
-        |val| Some(val.saturating_sub(1)),
-    ) {
-        Ok(p) => p,
-        Err(p) => p,
-    };
-
-    if prev == 0 {
-        return Ok(());
-    }
-    let remaining = prev - 1;
-
-    if remaining == 0 {
-        route.handled_count.store(0, Ordering::Release);
-        route.masked_since.store(0, Ordering::Release);
-        route.soft_alarmed.store(false, Ordering::Release);
-
-        if route.source_kind == IrqSourceKind::IoApicLevel {
-            route.masked.store(false, Ordering::Release);
-            if let Some(gsi) = route.gsi {
-                io_apic::unmask_irq(gsi);
-            }
-        }
-    }
-
-    Ok(())
-}
-
 pub fn ack_irq_canonical(
     irq_vector: IrqVector,
     reg_id: u64,

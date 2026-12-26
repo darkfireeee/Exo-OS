@@ -16,12 +16,4 @@ pub mod periodic;
 pub mod pll;
 
 // Public re-exports for time_init() and tick.rs.
-pub use periodic::{
-    drift_fail_count, drift_init, drift_last_applied_hz, drift_last_measured_hz,
-    drift_monotone_fixes, drift_recal_count, drift_snapshot, drift_tick, update_cpu_load,
-    DriftSnapshot,
-};
-pub use pll::{
-    pll_correction_count, pll_current_hz, pll_init, pll_last_adj_hz, pll_locked, pll_snapshot,
-    pll_update, PllSnapshot,
-};
+pub use periodic::drift_init;

@@ -31,7 +31,6 @@ pub const EXC_BOUND_RANGE: u8 = 5;
 pub const EXC_INVALID_OPCODE: u8 = 6;
 pub const EXC_DEVICE_NOT_AVAIL: u8 = 7; // #NM — Device Not Available (FPU)
 pub const EXC_DOUBLE_FAULT: u8 = 8;
-pub const EXC_COPROCESSOR_SEG: u8 = 9;
 pub const EXC_INVALID_TSS: u8 = 10;
 pub const EXC_SEGMENT_NOT_PRES: u8 = 11;
 pub const EXC_STACK_FAULT: u8 = 12;
@@ -43,9 +42,6 @@ pub const EXC_MACHINE_CHECK: u8 = 18;
 pub const EXC_SIMD_FP: u8 = 19;
 pub const EXC_VIRT: u8 = 20; // Virtualization exception
 pub const EXC_CTRL_PROT: u8 = 21; // Control Protection (#CP)
-pub const EXC_HYPERVISOR_INJ: u8 = 28;
-pub const EXC_VMM_COMM: u8 = 29;
-pub const EXC_SECURITY: u8 = 30;
 
 /// First hardware IRQ vector (after the 32 exceptions)
 pub const IRQ_BASE: u8 = 32;
@@ -660,21 +656,6 @@ pub fn idt_range() -> (u64, usize) {
     (idt_entries_ptr() as u64, core::mem::size_of::<InterruptDescriptorTable>())
 }
 
-#[inline(always)]
-pub fn exophoenix_freeze_handler_addr() -> u64 {
-    get_handler_addr(VEC_EXOPHOENIX_FREEZE).unwrap_or(0)
-}
-
-#[inline(always)]
-pub fn exophoenix_pmc_handler_addr() -> u64 {
-    get_handler_addr(VEC_EXOPHOENIX_PMC).unwrap_or(0)
-}
-
-#[inline(always)]
-pub fn exophoenix_tlb_handler_addr() -> u64 {
-    get_handler_addr(VEC_EXOPHOENIX_TLB).unwrap_or(0)
-}
-
 // ── IDT Instrumentation ──────────────────────────────────────────────────────
 
 /// Interrupt counters per vector (256 entries)
@@ -685,9 +666,4 @@ static IRQ_COUNTERS: [core::sync::atomic::AtomicU64; IDT_ENTRY_COUNT] =
 #[inline(always)]
 pub fn irq_counter_inc(vector: u8) {
     IRQ_COUNTERS[vector as usize].fetch_add(1, Ordering::Relaxed);
-}
-
-/// Returns interrupt counter for a given vector
-pub fn irq_counter(vector: u8) -> u64 {
-    IRQ_COUNTERS[vector as usize].load(Ordering::Relaxed)
 }

@@ -38,25 +38,3 @@ pub use self::x86_64::{
 
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::halt_cpu;
-
-/// Architecture information exported to the rest of the kernel
-#[derive(Debug, Clone, Copy)]
-pub struct ArchInfo {
-    pub cpu_count: u32,
-    pub has_apic: bool,
-    pub has_x2apic: bool,
-    pub has_acpi: bool,
-    pub page_size: usize,
-}
-
-impl Default for ArchInfo {
-    fn default() -> Self {
-        Self {
-            cpu_count: 1,
-            has_apic: false,
-            has_x2apic: false,
-            has_acpi: false,
-            page_size: 4096,
-        }
-    }
-}

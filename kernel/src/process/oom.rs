@@ -152,7 +152,7 @@ fn pages_held(pid: Pid) -> Option<u64> {
     let space = space_of(pcb)?;
     let _tables = space.try_lock_pt()?;
     // SAFETY: the tables stay as they are, thanks to the two locks.
-    Some(unsafe { fork_impl::count_own_pages(space.pml4_phys()) })
+    Some(unsafe { fork_impl::count_own_pages(space.pml4_phys()) } + space.shared_pages())
 }
 
 fn report(pid: Pid, pages: u64) {

@@ -31,18 +31,13 @@ pub mod sync;
 pub mod timer;
 
 // Main re-exports.
-pub use self::core::pick_next::pick_next_task;
-pub use self::core::preempt::{IrqGuard, PreemptGuard};
-pub use self::core::runqueue::{init_percpu as rq_init_percpu, run_queue};
+pub use self::core::preempt::IrqGuard;
 pub use self::core::switch::{
-    block_current_thread, context_switch, current_thread_raw, schedule_block, schedule_yield,
-    wake_enqueue,
+    schedule_block, schedule_yield,
 };
 pub use self::core::task::{
-    CpuId, ProcessId, SchedPolicy, TaskState, ThreadControlBlock, ThreadId,
+    ProcessId, ThreadControlBlock,
 };
-pub use self::timer::clock::monotonic_ns;
-pub use self::timer::tick::scheduler_tick;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global initialization sequence

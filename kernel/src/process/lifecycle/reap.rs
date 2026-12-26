@@ -183,6 +183,7 @@ impl ReaperQueue {
     }
 
     /// Statistics.
+    #[cfg(test)]
     pub fn stats(&self) -> (u64, u64) {
         (
             self.total_enqueued.load(Ordering::Relaxed),
@@ -277,50 +278,43 @@ fn reaper_loop(_arg: usize) -> ! {
     }
 }
 
-/// Frees resources associated with a reaper entry.
+/// Frees a thread that has ended, or a whole process that nobody waits for.
 fn reap_entry(entry: ReaperEntry) {
-    let pid = Pid(entry.pid);
-    let tid = Tid(entry.tid);
-
-    // Check if this is the last thread of the process.
-    let is_last_thread = PROCESS_REGISTRY
-        .find_by_pid(pid)
-        .map(|pcb| {
-            let last = pcb.thread_count.load(Ordering::Relaxed) == 0 && pcb.state() == ProcessState::Zombie;
-            if !last {
-                // Any terminated thread (including an exited main thread while siblings remain):
-                // free its ProcessThread, kernel stack, and TID immediately.
-                let ptr = pcb.take_thread_by_tid(tid);
-                if !ptr.is_null() {
-                    // Ensure no CPU is still running on this thread's kernel stack during switch-out.
-                    let tcb_raw = unsafe { (*ptr).tcb_ptr() as usize };
-                    for _ in 0..4096 {
-                        let still_on_cpu = crate::scheduler::core::switch::CURRENT_THREAD_PER_CPU
-                            .iter()
-                            .any(|c| c.load(Ordering::Acquire) == tcb_raw);
-                        if !still_on_cpu {
-                            break;
-                        }
-                        core::hint::spin_loop();
-                    }
-                    // SAFETY: thread allocated by Box::into_raw, state Dead, and off all CPUs.
-                    unsafe {
-                        let thread_box = alloc::boxed::Box::from_raw(ptr);
-                        drop(thread_box);
-                        crate::process::core::pid::TID_ALLOCATOR.free(tid.0);
-                    }
-                }
-            }
-            last
-        })
-        .unwrap_or(false);
-
-    if is_last_thread {
-        // WAIT-04/EXIT-03: a Zombie PCB remains observable until waitpid().
-        // The reaper therefore does not remove the final process from registry.
-    }
-
+    let (pid, tid) = (Pid(entry.pid), Tid(entry.tid));
     REAPED_COUNT.fetch_add(1, Ordering::Relaxed);
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(pid) else { return };
+    if pcb.thread_count.load(Ordering::Relaxed) == 0 && pcb.state() == ProcessState::Zombie {
+        // Otherwise its parent asks for its status with `wait4`, which collects it.
+        if pcb.ppid() == Pid::NOBODY {
+            pcb.for_each_thread_ptr(wait_until_off_cpu);
+            crate::process::lifecycle::wait::collect(pid, Pid::NOBODY);
+        }
+        return;
+    }
+    // The other threads go on, even if this one was the first.
+    let thread = pcb.take_thread_by_tid(tid);
+    if !thread.is_null() {
+        wait_until_off_cpu(thread);
+        // SAFETY: allocated by `Box::into_raw`, dead, and off all CPUs.
+        drop(unsafe { alloc::boxed::Box::from_raw(thread) });
+        crate::process::core::pid::TID_ALLOCATOR.free(tid.0);
+    }
+}
+
+/// A thread that has just ended may still be leaving its kernel stack.
+fn wait_until_off_cpu(thread: *mut crate::process::core::tcb::ProcessThread) {
+    if thread.is_null() {
+        return;
+    }
+    // SAFETY: only this function's callers free the threads of dead processes.
+    let tcb = unsafe { (*thread).tcb_ptr() as usize };
+    let is_running = || crate::scheduler::core::switch::CURRENT_THREAD_PER_CPU.iter().any(|current| current.load(Ordering::Acquire) == tcb);
+    for _ in 0..4096 {
+        if !is_running() {
+            break;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// Launches the reaper kthread. Called once from process::init().
@@ -344,11 +338,6 @@ pub fn init_reaper() {
         return;
     }
     crate::arch::x86_64::debug_e9_byte(b'r');
-}
-
-/// Number of processes/threads freed since boot.
-pub fn reaped_count() -> u64 {
-    REAPED_COUNT.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

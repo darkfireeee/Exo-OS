@@ -16,7 +16,6 @@
 //   thread/     — creation, join, detach, TLS, pthread_compat
 //   signal/     — delivery, handler, mask, queue, default  ← moved from scheduler/
 //   state/      — state machine, wakeup (DmaWakeupHandler impl)
-//   group/      — session, pgrp, job_control
 //   oom.rs      — who dies when user memory runs out
 //   resource/   — rlimit, usage, cgroup
 //
@@ -43,7 +42,6 @@
 pub mod alarms;
 pub mod auxv;
 pub mod core;
-pub mod group;
 pub mod lifecycle;
 pub mod oom;
 pub mod resource;
@@ -51,18 +49,11 @@ pub mod signal;
 pub mod state;
 pub mod thread;
 
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Main re-exports
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub use self::core::pcb::{ProcessControlBlock, ProcessFlags, ProcessState};
-pub use self::core::pid::{Pid, PidAllocator, Tid, PID_ALLOCATOR, TID_ALLOCATOR};
-pub use self::core::registry::{ProcessRegistry, PROCESS_REGISTRY};
-pub use self::core::tcb::{ProcessThread, ThreadAddress};
-pub use self::lifecycle::exec::{load_elf_for_boot, register_elf_loader, ElfLoader, ExecError};
-pub use self::signal::delivery::handle_pending_signals;
-pub use self::state::wakeup::{register_with_dma, PROCESS_WAKEUP_HANDLER};
+pub use self::core::registry::PROCESS_REGISTRY;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Initialization parameters

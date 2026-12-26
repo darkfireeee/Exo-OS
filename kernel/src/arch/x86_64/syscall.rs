@@ -381,7 +381,7 @@ fn is_canonical(addr: u64) -> bool {
 }
 
 #[inline(always)]
-fn is_user_return_addr(addr: u64) -> bool {
+pub(super) fn is_user_return_addr(addr: u64) -> bool {
     is_canonical(addr) && addr < crate::memory::core::layout::USER_END.as_u64()
 }
 
@@ -395,11 +395,6 @@ unsafe fn write_saved_user_rsp(rsp: u64) {
 }
 
 // ── Rust SYSCALL Handler ─────────────────────────────────────────────────────
-
-/// Syscall dispatch table
-/// Indexed by syscall number, returns handler or default
-#[allow(dead_code)]
-type SyscallFn = fn(u64, u64, u64, u64, u64, u64) -> i64;
 
 /// Handler called from ASM with SyscallFrame
 ///
@@ -466,9 +461,6 @@ static SYSCALL_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub fn syscall_count() -> u64 {
     SYSCALL_COUNT.load(Ordering::Relaxed)
-}
-pub fn syscall_error_count() -> u64 {
-    SYSCALL_ERROR_COUNT.load(Ordering::Relaxed)
 }
 
 pub fn record_syscall_error() {

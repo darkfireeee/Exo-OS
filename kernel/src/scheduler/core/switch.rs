@@ -75,9 +75,6 @@ pub fn account_running_vruntime(cpu_idx: usize, tcb: &ThreadControlBlock) {
 pub type ContextSwitchOutHook = fn(&ThreadControlBlock);
 
 static CONTEXT_SWITCH_OUT_HOOK: AtomicUsize = AtomicUsize::new(0);
-#[cfg(all(target_arch = "x86_64", debug_assertions))]
-#[allow(dead_code)]
-static IDLE_SCHED_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(all(target_arch = "x86_64", debug_assertions))]
 #[inline]
@@ -224,11 +221,6 @@ pub unsafe fn block_current_thread() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ASM context switch — assembled under `arch::x86_64::sched_iface`
-// (`context_switch_asm` and `switch_to_new_thread` symbols in rlib).
-// ─────────────────────────────────────────────────────────────────────────────
-
-// ─────────────────────────────────────────────────────────────────────────────
 // FFI to context switch ASM
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -245,25 +237,6 @@ extern "C" {
     /// - `new_kernel_rsp`: value of incoming thread's `TCB::kstack_ptr`
     /// - `new_cr3`: CR3 register of incoming thread (0 = no CR3 switch)
     fn context_switch_asm(old_kernel_rsp: *mut u64, new_kernel_rsp: u64, new_cr3: u64);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Signal pending check — HOT PATH, <= 5 cycles
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks if a signal is pending on this thread.
-///
-/// RULE SWITCH-01:
-///   - READS only the `signal_pending` flag of the TCB.
-///   - DOES NOT deliver signals — delivery occurs from arch/syscall.rs
-///     or arch/exceptions.rs upon return to userspace.
-///   - DOES NOT know `process::signal::*`.
-///
-/// On scheduler hot path, Ordering::Relaxed is correct: view coherence
-/// will be established by the Acquire on return to userspace in arch/.
-#[inline(always)]
-pub fn check_signal_pending(tcb: &ThreadControlBlock) -> bool {
-    tcb.has_signal_pending()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -961,31 +934,5 @@ pub unsafe fn schedule_block(
     // irq_flags is locally saved RFLAGS, Ring 0.
     unsafe {
         IrqGuard::restore_irq_flags(irq_flags);
-    }
-}
-
-/// Enqueues a TCB after wakeup from WaitQueue.
-/// To be called from `wake_one`/`wake_all` so thread gets rescheduled.
-///
-/// # Safety
-/// Preemption disabled required.
-#[inline(always)]
-pub unsafe fn wake_enqueue(
-    rq: &mut crate::scheduler::core::runqueue::PerCpuRunQueue,
-    tcb: core::ptr::NonNull<ThreadControlBlock>,
-) {
-    use crate::scheduler::core::task::TaskState;
-    let tcb_ref = &*tcb.as_ptr();
-    let should_enqueue = match tcb_ref.state() {
-        TaskState::Sleeping => tcb_ref.try_transition(TaskState::Sleeping, TaskState::Runnable),
-        TaskState::Uninterruptible => {
-            tcb_ref.try_transition(TaskState::Uninterruptible, TaskState::Runnable)
-        }
-        TaskState::Stopped => tcb_ref.try_transition(TaskState::Stopped, TaskState::Runnable),
-        TaskState::Runnable => true,
-        TaskState::Running | TaskState::Zombie | TaskState::Dead => false,
-    };
-    if should_enqueue {
-        rq.enqueue(tcb);
     }
 }

@@ -16,7 +16,7 @@
 //   the PCB cannot be freed while active references exist (refcounting).
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use super::pcb::{Credentials, ProcessControlBlock};
+use super::pcb::ProcessControlBlock;
 use super::pid::Pid;
 use crate::scheduler::sync::spinlock::SpinLock;
 use alloc::boxed::Box;
@@ -333,49 +333,6 @@ impl ProcessRegistry {
             f(unsafe { &*raw })
         })
     }
-
-    /// Accesses a process's credentials and applies a mutating closure.
-    ///
-    /// Returns `Some(R)` if process exists, `None` otherwise.
-    /// Closure receives `&mut Credentials` for atomic modification.
-    ///
-    /// # Example
-    /// ```rust
-    /// PROCESS_REGISTRY.with_creds_mut_by_pid(pid, |c| { c.euid = 0; });
-    /// ```
-    pub fn with_creds_mut_by_pid<F, R>(&self, pid: Pid, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut Credentials) -> R,
-    {
-        let pcb = self.find_by_pid(pid)?;
-        // SAFETY: SpinLock<Credentials> — short lock (few instructions),
-        // no allocation or system call inside.
-        let mut creds = pcb.creds.lock();
-        let out = f(&mut creds);
-        pcb.euid_atomic.store(creds.euid, Ordering::Release);
-        Some(out)
-    }
-
-    /// Registry statistics for monitoring system.
-    pub fn stats(&self) -> RegistryStats {
-        RegistryStats {
-            current_count: self.count.load(Ordering::Relaxed),
-            total_inserts: self.inserts.load(Ordering::Relaxed),
-            total_removes: self.removes.load(Ordering::Relaxed),
-            total_lookups: self.lookups.load(Ordering::Relaxed),
-            capacity: self.capacity,
-        }
-    }
-}
-
-/// Statistics exported by the registry.
-#[derive(Debug, Clone, Copy)]
-pub struct RegistryStats {
-    pub current_count: usize,
-    pub total_inserts: usize,
-    pub total_removes: usize,
-    pub total_lookups: usize,
-    pub capacity: usize,
 }
 
 /// Initializes the global registry.

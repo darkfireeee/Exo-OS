@@ -1,10 +1,7 @@
 #![allow(unused_imports, dead_code, clippy::missing_safety_doc)]
-use super::*;
 use super::frame::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use crate::arch::x86_64::smp::percpu::InterruptScope;
-use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
-
 
 /// # Safety
 /// `frame` must be a valid pointer to an ExceptionFrame allocated by the ASM stub.
@@ -230,4 +227,3 @@ pub unsafe extern "C" fn do_exophoenix_tlb(_frame: *mut ExceptionFrame) {
     // SAFETY: ExoPhoenix TLB flush IPI handler in Ring 0 interrupt context.
     unsafe { crate::exophoenix::interrupts::handle_tlb_flush_ipi() };
 }
-

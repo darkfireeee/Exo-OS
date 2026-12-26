@@ -11,7 +11,7 @@
 //! - 0x0F0: MAIN_CTR — 64-bit main counter
 //! - 0x100+N*0x20: Timer N comparators
 
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::read_volatile;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
@@ -21,26 +21,14 @@ use crate::memory::virt::address_space::tlb;
 
 // ── HPET register offsets ─────────────────────────────────────────────────────
 
-#[allow(dead_code)]
-const HPET_GCAP_ID: u64 = 0x000; // capabilities (64-bit)
 const HPET_GEN_CFG: u64 = 0x010; // global config (64-bit)
-#[allow(dead_code)]
-const HPET_GINTR_STA: u64 = 0x020; // interrupt status
 const HPET_MAIN_CTR: u64 = 0x0F0; // main counter (64-bit)
-#[allow(dead_code)]
-const HPET_T0_CFG: u64 = 0x100; // Timer 0 config (64-bit)
-#[allow(dead_code)]
-const HPET_T0_CMP: u64 = 0x108; // Timer 0 comparator (64-bit)
 
 // GEN_CFG bits
 const HPET_ENABLE: u64 = 1 << 0;
-#[allow(dead_code)]
-const HPET_LEG_RT: u64 = 1 << 1; // Legacy Replacement Mapping
 
 // GCAP_ID fields
 const HPET_CLK_PERIOD_SHIFT: u32 = 32; // bits 63:32 = period in femtoseconds
-#[allow(dead_code)]
-const HPET_NUM_TIMERS_SHIFT: u32 = 8; // bits 12:8 = number of timers - 1
 
 // ── HPET State ────────────────────────────────────────────────────────────────
 
@@ -58,19 +46,6 @@ static HPET_BASE: AtomicU64 = AtomicU64::new(0);
 static HPET_PERIOD_FS: AtomicU32 = AtomicU32::new(0);
 static HPET_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
 
-// ── ACPI HPET table structures ───────────────────────────────────────────────
-
-/// ACPI HPET table (after SdtHeader)
-#[repr(C, packed)]
-#[allow(dead_code)]
-struct AcpiHpetTable {
-    event_timer_block_id: u32,
-    base_address: [u8; 12], // Generic Address Structure (GAS)
-    hpet_number: u8,
-    minimum_clock_tick: u16,
-    page_protection: u8,
-}
-
 // ── HPET MMIO Read / Write ───────────────────────────────────────────────────
 
 /// Reads a 64-bit HPET register
@@ -79,17 +54,6 @@ fn hpet_read(offset: u64) -> u64 {
     let base = HPET_BASE.load(Ordering::Relaxed);
     // SAFETY: HPET base validated during init, register offset known
     unsafe { read_volatile((base + offset) as *const u64) }
-}
-
-/// Writes a 64-bit HPET register
-#[inline]
-#[allow(dead_code)]
-fn hpet_write(offset: u64, val: u64) {
-    let base = HPET_BASE.load(Ordering::Relaxed);
-    // SAFETY: HPET base validated during init
-    unsafe {
-        write_volatile((base + offset) as *mut u64, val);
-    }
 }
 
 // ── Initialization ───────────────────────────────────────────────────────────
@@ -134,26 +98,6 @@ pub fn init_hpet(hpet_table_phys: u64) -> Option<HpetInfo> {
 #[inline]
 pub fn hpet_read_counter() -> u64 {
     hpet_read(HPET_MAIN_CTR)
-}
-
-/// Converts µs to HPET ticks
-pub fn hpet_us_to_ticks(us: u64) -> u64 {
-    let freq = HPET_FREQ_HZ.load(Ordering::Relaxed);
-    if freq == 0 {
-        return 0;
-    }
-    us.saturating_mul(freq) / 1_000_000
-}
-
-/// Busy-wait delay via HPET (in µs)
-///
-/// Usage: calibration in early boot phases before TSC.
-pub fn hpet_delay_us(us: u64) {
-    let start = hpet_read_counter();
-    let ticks = hpet_us_to_ticks(us);
-    while hpet_read_counter().wrapping_sub(start) < ticks {
-        core::hint::spin_loop();
-    }
 }
 
 /// HPET frequency in Hz

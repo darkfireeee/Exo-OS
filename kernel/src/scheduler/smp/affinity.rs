@@ -6,7 +6,6 @@
 
 use super::topology::{nr_cpus, MAX_CPUS};
 use crate::scheduler::core::task::CpuId;
-use core::sync::atomic::AtomicU64;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CpuMask — CPU mask (up to 256 CPUs across 4 × u64)
@@ -56,19 +55,6 @@ impl CpuSet {
         }
     }
 
-    /// Clears bit for CPU `cpu`.
-    pub fn clear(&mut self, cpu: CpuId) {
-        let cpu = cpu.0 as usize;
-        if cpu < MAX_CPUS {
-            self.bits[cpu / 64] &= !(1u64 << (cpu % 64));
-        }
-    }
-
-    /// Returns `true` if CPU `cpu` is in mask.
-    pub fn test(&self, cpu: CpuId) -> bool {
-        self.contains(cpu)
-    }
-
     #[inline(always)]
     pub fn contains(&self, cpu: CpuId) -> bool {
         let cpu = cpu.0 as usize;
@@ -77,27 +63,6 @@ impl CpuSet {
         } else {
             false
         }
-    }
-
-    /// Returns first CPU in mask, or `None` if mask is empty.
-    pub fn first(&self) -> Option<CpuId> {
-        self.first_cpu()
-    }
-
-    pub fn first_cpu(&self) -> Option<CpuId> {
-        for (word_idx, &word) in self.bits.iter().enumerate() {
-            if word != 0 {
-                return Some(CpuId(
-                    (word_idx * 64 + word.trailing_zeros() as usize) as u32,
-                ));
-            }
-        }
-        None
-    }
-
-    /// Number of active CPUs in mask.
-    pub fn count(&self) -> usize {
-        self.bits.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// Intersection (bitwise AND) of two masks.
@@ -122,37 +87,7 @@ impl CpuSet {
     }
 }
 
-pub type CpuMask = CpuSet;
-
 const _: () = assert!(
     core::mem::size_of::<CpuSet>() == 32,
     "CpuSet doit faire 32 bytes"
 );
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Affinity verification
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Compatibility alias for progressively migrated call-sites.
-pub fn cpu_allowed(affinity: &CpuSet, cpu: CpuId) -> bool {
-    affinity.contains(cpu)
-}
-
-/// Returns stable affinity mask from a CpuMask.
-pub fn affinity_mask_from_cpu_mask(mask: &CpuMask) -> CpuSet {
-    *mask
-}
-
-/// Verifies that at least one active CPU is in thread affinity.
-/// Returns affinity unchanged if valid, or a mask with ALL CPUs
-/// if resulting mask is empty (anti-deadlock protection).
-pub fn sanitize_affinity(affinity: CpuSet) -> CpuSet {
-    if affinity.is_empty() {
-        CpuSet::full()
-    } else {
-        affinity
-    }
-}
-
-/// Metrics.
-pub static AFFINITY_VIOLATIONS: AtomicU64 = AtomicU64::new(0);

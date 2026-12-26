@@ -58,24 +58,12 @@ pub mod process_flags {
     pub const EXEC_DONE: u32 = 1 << 1;
     /// Session leader process.
     pub const SESSION_LEADER: u32 = 1 << 2;
-    /// Daemonized process (no ctty).
-    pub const DAEMON: u32 = 1 << 3;
     /// Undergoing exit — do not send new signals.
     pub const EXITING: u32 = 1 << 4;
-    /// Setuid active.
-    pub const SETUID: u32 = 1 << 5;
-    /// Setgid active.
-    pub const SETGID: u32 = 1 << 6;
     /// Core dump prohibited (prctl(PR_SET_DUMPABLE, 0)).
     pub const NO_DUMP: u32 = 1 << 7;
-    /// Process subjected to ptrace.
-    pub const TRACED: u32 = 1 << 8;
-    /// Process in a PID namespace (non-init).
-    pub const IN_PID_NS: u32 = 1 << 9;
     /// Vfork pending — release blocked parent.
     pub const VFORK_DONE: u32 = 1 << 10;
-    /// vfork() child temporarily sharing parent address space until exec/exit.
-    pub const VFORK_SHARED_AS: u32 = 1 << 11;
     /// exit_group() in progress — sibling kills preserve primary exit_code.
     pub const GROUP_EXITING: u32 = 1 << 12;
     /// execve() in progress — prevents new threads spawning during image teardown.
@@ -83,8 +71,6 @@ pub mod process_flags {
     /// FIX-25: Irreversible PR_SET_NO_NEW_PRIVS bit (cannot be cleared once set; inherited on fork/exec).
     pub const NO_NEW_PRIVS: u32 = 1 << 14;
 }
-
-pub use process_flags as ProcessFlags;
 
 pub const PROCESS_NAME_LEN: usize = 16;
 pub const DEFAULT_UMASK: u32 = 0o022;
@@ -105,10 +91,35 @@ pub struct Credentials {
     pub egid: u32,
     pub suid: u32,
     pub sgid: u32,
-    /// Filesystem UID/GID (Linux-compat).
-    pub fsuid: u32,
-    pub fsgid: u32,
+    pub groups: Groups,
 }
+
+/// The other groups of a user.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Groups {
+    count: u32,
+    ids: [u32; Self::MAX],
+}
+
+impl Groups {
+    pub const MAX: usize = 16;
+    pub const NONE: Self = Self { count: 0, ids: [0; Self::MAX] };
+
+    /// `None`: too many.
+    pub fn new(list: &[u32]) -> Option<Self> {
+        let mut ids = [0; Self::MAX];
+        ids.get_mut(..list.len())?.copy_from_slice(list);
+        Some(Self { count: list.len() as u32, ids })
+    }
+
+    pub fn list(&self) -> &[u32] {
+        &self.ids[..self.count as usize]
+    }
+}
+
+/// See `ProcessControlBlock::is_root`.
+pub const ROOT_IS_A_USER: bool = cfg!(any(test, feature = "root-session"));
 
 impl Credentials {
     pub const ROOT: Self = Self {
@@ -118,8 +129,7 @@ impl Credentials {
         egid: 0,
         suid: 0,
         sgid: 0,
-        fsuid: 0,
-        fsgid: 0,
+        groups: Groups::NONE,
     };
 
     pub fn new(uid: u32, gid: u32) -> Self {
@@ -130,13 +140,7 @@ impl Credentials {
             egid: gid,
             suid: uid,
             sgid: gid,
-            fsuid: uid,
-            fsgid: gid,
+            groups: Groups::NONE,
         }
-    }
-
-    #[inline(always)]
-    pub fn is_root(&self) -> bool {
-        self.euid == 0
     }
 }

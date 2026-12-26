@@ -8,14 +8,15 @@ mod pcb_impl;
 pub mod types;
 
 pub use file_table::{close_all_files, FileDescriptor, OpenFileTable};
-pub use types::{
-    process_flags, Credentials, ProcessFlags, ProcessState, DEFAULT_UMASK, PROCESS_NAME_LEN,
+pub use types::{ROOT_IS_A_USER,
+    Groups,
+    process_flags, Credentials, ProcessState, DEFAULT_UMASK, PROCESS_NAME_LEN,
 };
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 use crate::process::core::pid::Pid;
 use crate::process::signal::default::SigHandlerTable;
@@ -83,6 +84,10 @@ pub struct ProcessControlBlock {
     pub sig_handlers: SpinLock<SigHandlerTable>,
     pub signal_tcb_vaddr: AtomicU64,
     pub main_thread_rawptr: AtomicPtr<crate::process::core::tcb::ProcessThread>,
+
+    // ── Service ──────────────────────────────────────────────────────────
+    /// What the next program of this process will be, as announced by `init` (a `ServiceClass`).
+    pub next_service: AtomicU8,
 
     // ── Capabilities (FIX-P2-A03) ─────────────────────────────────────────
     pub cap_table: Box<CapTable>,

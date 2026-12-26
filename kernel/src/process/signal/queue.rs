@@ -46,10 +46,6 @@ pub struct SigInfo {
 impl SigInfo {
     pub const SI_USER: i32 = 0;
     pub const SI_KERNEL: i32 = 0x80;
-    pub const SI_QUEUE: i32 = -1;
-    pub const SI_TIMER: i32 = -2;
-    pub const SI_MESGQ: i32 = -3;
-    pub const SI_ASYNCIO: i32 = -4;
 
     /// Creates a SigInfo for kill(2).
     #[inline]
@@ -135,17 +131,6 @@ impl SigQueue {
             }
             // The bit was cleared by another CPU in between: retry.
         }
-    }
-
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.pending.load(Ordering::Acquire) == 0
-    }
-
-    /// Pending signals not blocked by `mask`.
-    #[inline(always)]
-    pub fn has_pending(&self, mask: u64) -> bool {
-        self.pending.load(Ordering::Acquire) & !mask != 0
     }
 
     #[inline(always)]
@@ -337,15 +322,6 @@ impl RTSigQueue {
         } else {
             None
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pending_mask.load(Ordering::Acquire) == 0
-    }
-
-    pub fn has_pending(&self, rt_mask: u32) -> bool {
-        let p = self.pending_mask.load(Ordering::Acquire) as u32;
-        p & !rt_mask != 0
     }
 
     pub fn clear(&self) {

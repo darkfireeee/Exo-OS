@@ -31,27 +31,15 @@ pub mod tss;
 pub mod vga_early;
 pub mod virt;
 
-pub use irqs_off::{irqs_off, IrqsOff};
+pub use irqs_off::irqs_off;
 pub use cpu_ops::*;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::ArchInfo;
-use crate::arch::x86_64::cpu::features::cpu_features_or_none;
-
 // ── Global Constants ─────────────────────────────────────────────────────────
-
-/// Standard page size (4 KiB)
-pub const PAGE_SIZE: usize = 4096;
 
 /// First canonical address of the kernel high-half.
 pub use crate::arch::constants::KERNEL_BASE;
-
-/// Upper limit of addressable physical memory (48 bits PA)
-pub const MAX_PHYS_ADDR: u64 = (1u64 << 48) - 1;
-
-/// Page table levels (PML4 → PDPT → PD → PT)
-pub const PAGE_TABLE_LEVELS: usize = 4;
 
 // ── Global Architecture State ───────────────────────────────────────────────
 
@@ -65,18 +53,6 @@ pub(crate) fn mark_arch_initialized() {
 #[inline]
 pub fn arch_initialized() -> bool {
     ARCH_INITIALIZED.load(Ordering::Acquire)
-}
-
-/// Collects architecture information post-init
-pub fn arch_info() -> ArchInfo {
-    let features = cpu_features_or_none();
-    ArchInfo {
-        cpu_count: smp::percpu::cpu_count(),
-        has_apic: features.is_some_and(|cpu| cpu.has_apic()),
-        has_x2apic: features.is_some_and(|cpu| cpu.has_x2apic()),
-        has_acpi: acpi::parser::acpi_available(),
-        page_size: PAGE_SIZE,
-    }
 }
 
 /// Halts the current CPU (irreversible halt)
@@ -137,15 +113,6 @@ pub fn memory_barrier() {
     // SAFETY: architectural instruction without hazardous side effects
     unsafe {
         core::arch::asm!("mfence", options(nostack, preserves_flags));
-    }
-}
-
-/// Read barrier (lfence)
-#[inline(always)]
-pub fn load_fence() {
-    // SAFETY: same as above
-    unsafe {
-        core::arch::asm!("lfence", options(nostack, preserves_flags));
     }
 }
 
@@ -228,18 +195,6 @@ pub unsafe fn write_cr4(cr4_val: u64) {
     // SAFETY: delegated to caller
     unsafe {
         core::arch::asm!("mov cr4, {val}", val = in(reg) cr4_val, options(nostack, nomem));
-    }
-}
-
-/// Enables interrupts (sti)
-///
-/// # SAFETY
-/// Caller must ensure that IDT and IST stack are properly configured.
-#[inline(always)]
-pub unsafe fn enable_interrupts() {
-    // SAFETY: delegated to caller
-    unsafe {
-        core::arch::asm!("sti", options(nostack, nomem));
     }
 }
 

@@ -1,8 +1,6 @@
 #![allow(unused_imports, dead_code, clippy::missing_safety_doc)]
-use super::*;
 use super::frame::*;
-use core::sync::atomic::{AtomicU64, Ordering};
-use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
+use core::sync::atomic::Ordering;
 
 #[no_mangle]
 pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
@@ -264,7 +262,6 @@ pub unsafe extern "C" fn do_general_protection(frame: *mut ExceptionFrame) {
     }
 }
 
-
 #[no_mangle]
 pub unsafe extern "C" fn do_x87_fp(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
@@ -346,4 +343,3 @@ pub unsafe extern "C" fn do_ctrl_protection(frame: *mut ExceptionFrame) {
         kernel_panic_exception("#CP Control Protection kernel (post ExoCage)", frame);
     }
 }
-

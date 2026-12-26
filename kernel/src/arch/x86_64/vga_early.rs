@@ -26,17 +26,10 @@ const VGA_ROWS: usize = 25;
 // ── Colors ────────────────────────────────────────────────────────────────────
 pub const BLACK: u8 = 0;
 pub const BLUE: u8 = 1;
-pub const GREEN: u8 = 2;
-pub const CYAN: u8 = 3;
-pub const RED: u8 = 4;
-pub const MAGENTA: u8 = 5;
-pub const BROWN: u8 = 6;
 pub const LIGHT_GRAY: u8 = 7;
 pub const DARK_GRAY: u8 = 8;
-pub const LIGHT_BLUE: u8 = 9;
 pub const LIGHT_GREEN: u8 = 10;
 pub const LIGHT_CYAN: u8 = 11;
-pub const LIGHT_RED: u8 = 12;
 pub const YELLOW: u8 = 14;
 pub const WHITE: u8 = 15;
 
@@ -191,102 +184,4 @@ pub fn write_hline(attribute: u8) {
 pub fn set_cursor(col: usize, row: usize) {
     VGA_COL.store(col.min(VGA_COLS - 1), Ordering::Relaxed);
     VGA_ROW.store(row.min(VGA_ROWS - 1), Ordering::Relaxed);
-}
-
-/// Writes a u32 in decimal.
-pub fn write_u32(mut n: u32, attribute: u8) {
-    if n == 0 {
-        write_char(b'0', attribute);
-        return;
-    }
-    let mut buf = [0u8; 10];
-    let mut len = 0;
-    while n > 0 {
-        buf[len] = b'0' + (n % 10) as u8;
-        len += 1;
-        n /= 10;
-    }
-    for i in (0..len).rev() {
-        write_char(buf[i], attribute);
-    }
-}
-
-// ── Phase 1 boot screen ───────────────────────────────────────────────────────
-
-/// Displays the Exo-OS startup screen at boot.
-///
-/// Called from `kernel_main` right after the port 0xE9 'K' marker.
-/// Visible on the QEMU window (std VGA) from the first instructions.
-pub fn boot_screen() {
-    clear(BLACK);
-
-    // Title line — blue background, white text
-    let title_attr = attr(WHITE, BLUE);
-    let normal_attr = attr(LIGHT_GRAY, BLACK);
-    let ok_attr = attr(LIGHT_GREEN, BLACK);
-    let warn_attr = attr(YELLOW, BLACK);
-    let cyan_attr = attr(LIGHT_CYAN, BLACK);
-
-    // ── Header ────────────────────────────────────────────────────────────────────
-    // Line 0: full screen title
-    for col in 0..VGA_COLS {
-        unsafe {
-            put_cell(col, 0, b' ', title_attr);
-        }
-    }
-    set_cursor(0, 0);
-    write_centered("  Exo-OS v0.1  --  Kernel Phase 1  ", title_attr);
-
-    // Line 1: empty
-    write_char(b'\n', normal_attr);
-
-    // ── Version ───────────────────────────────────────────────────────────────────
-    write_str(
-        "  Architecture : x86_64   Platform : QEMU Q35   RAM : 256 MiB\n",
-        cyan_attr,
-    );
-    write_char(b'\n', normal_attr);
-
-    // ── Phase 1 subsystems ────────────────────────────────────────────────────────
-    write_str("  Phase 1 — Memoire virtuelle et heap kernel\n", warn_attr);
-    write_hline(attr(DARK_GRAY, BLACK));
-
-    let item = |label: &str, status: &str, st_attr: u8| {
-        write_str("  ", normal_attr);
-        write_str(label, normal_attr);
-        write_str(" ... ", normal_attr);
-        write_str(status, st_attr);
-        write_char(b'\n', normal_attr);
-    };
-
-    item("PML4 kernel haute memoire         ", "[  OK  ]", ok_attr);
-    item("APIC MMIO (UC + NX)               ", "[  OK  ]", ok_attr);
-    item("Buddy allocator (DMA/DMA32/Normal)", "[  OK  ]", ok_attr);
-    item("SLUB allocator (#[global_alloc])  ", "[  OK  ]", ok_attr);
-    item("Hybrid heap (SLUB + vmalloc)      ", "[  OK  ]", ok_attr);
-    item("VMA tree AVL                      ", "[  OK  ]", ok_attr);
-    item("Swap compress zswap               ", "[  OK  ]", ok_attr);
-    item("Protections NX/SMEP/SMAP/PKU/KPTI", "[  OK  ]", ok_attr);
-    item("TSC calibration HPET              ", "[  --  ]", warn_attr);
-
-    write_char(b'\n', normal_attr);
-    write_hline(attr(DARK_GRAY, BLACK));
-    write_str("  Booting kernel subsystems...\n", cyan_attr);
-}
-
-/// Updates the boot display with the final status.
-///
-/// Called from `kernel_main` after `kernel_init()` has completed.
-pub fn boot_complete() {
-    let ok_attr = attr(LIGHT_GREEN, BLACK);
-    let cyan_attr = attr(LIGHT_CYAN, BLACK);
-
-    // Go to the end of the screen
-    set_cursor(0, VGA_ROWS - 3);
-    write_hline(attr(DARK_GRAY, BLACK));
-    write_centered("[ Exo-OS Phase 1 complete - scheduler running ]", ok_attr);
-    write_str(
-        "\n  Port 0xE9 debug output active. QEMU -serial stdio.\n",
-        cyan_attr,
-    );
 }

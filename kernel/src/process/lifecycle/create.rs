@@ -17,7 +17,7 @@
 //   6. Return PID.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use crate::process::core::pid::{Pid, PidAllocError, Tid, PID_ALLOCATOR, TID_ALLOCATOR};
+use crate::process::core::pid::{Pid, PidAllocError, Tid, TID_ALLOCATOR};
 use alloc::boxed::Box;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
@@ -109,41 +109,6 @@ impl From<PidAllocError> for CreateError {
 // CreateParams — process creation parameters
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// User process creation parameters.
-pub struct CreateParams {
-    /// Parent process PID (0 = init).
-    pub ppid: Pid,
-    /// Credentials of the new process.
-    pub creds: Credentials,
-    /// Initial CR3 (empty address space — filled by execve).
-    pub cr3: u64,
-    /// Opaque pointer to initial address space (can be 0).
-    pub addr_space: usize,
-    /// Main thread scheduling policy.
-    pub policy: SchedPolicy,
-    /// Initial priority.
-    pub priority: Priority,
-    /// Target CPU for initial enqueue.
-    pub target_cpu: u32,
-    /// Open FDs limit.
-    pub fd_limit: usize,
-}
-
-impl Default for CreateParams {
-    fn default() -> Self {
-        Self {
-            ppid: Pid::INIT,
-            creds: Credentials::new(1000, 1000),
-            cr3: 0,
-            addr_space: 0,
-            policy: SchedPolicy::Normal,
-            priority: Priority::NORMAL_DEFAULT,
-            target_cpu: 0,
-            fd_limit: 1024,
-        }
-    }
-}
-
 /// Creation handle — groups created objects to pass them atomically.
 pub struct ProcessHandle {
     /// Created process PID.
@@ -160,98 +125,6 @@ unsafe impl Send for ProcessHandle {}
 // ─────────────────────────────────────────────────────────────────────────────
 // create_process — full creation of a user process
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Creates a new process with a main thread.
-///
-/// Sequence:
-///   1. Allocate PID + TID.
-///   2. Create ProcessThread (kernel stack + scheduler TCB).
-///   3. Create ProcessControlBlock.
-///   4. Insert into PROCESS_REGISTRY.
-///   5. Push TCB into the run queue.
-///
-/// # Safety
-/// Called from context of a kernel thread with active preemption.
-pub fn create_process(params: &CreateParams) -> Result<ProcessHandle, CreateError> {
-    // 1. Allocate PID and TID.
-    let pid_raw = PID_ALLOCATOR.alloc()?;
-    crate::security::shield_feed::forget(pid_raw);
-    let tid_raw = TID_ALLOCATOR.alloc().map_err(|_| {
-        // Free already allocated PID before returning error.
-        PID_ALLOCATOR.free(pid_raw);
-        CreateError::TidExhausted
-    })?;
-
-    let pid = Pid(pid_raw);
-    let tid = Tid(tid_raw);
-
-    // 2. Create ProcessThread (kernel stack allocated here).
-    let thread = ProcessThread::new(tid, pid, params.cr3, params.policy, params.priority)
-        .ok_or_else(|| {
-            PID_ALLOCATOR.free(pid_raw);
-            TID_ALLOCATOR.free(tid_raw);
-            CreateError::OutOfMemory
-        })?;
-
-    // Record POSIX TID in TCB.
-    let thread_ptr = Box::into_raw(thread);
-
-    // 3. Create PCB.
-    let pcb = ProcessControlBlock::try_new(
-        pid,
-        params.ppid,
-        pid, // tgid = pid for main thread
-        ThreadId(tid_raw as u64),
-        params.creds,
-        params.fd_limit,
-        params.cr3,
-        params.addr_space,
-    )
-    .ok_or_else(|| {
-        // SAFETY: thread_ptr was created by Box::into_raw just above.
-        unsafe {
-            drop(Box::from_raw(thread_ptr));
-        }
-        PID_ALLOCATOR.free(pid_raw);
-        TID_ALLOCATOR.free(tid_raw);
-        CreateError::OutOfMemory
-    })?;
-    pcb.set_main_thread_ptr(thread_ptr);
-
-    // 4. Insert into registry.
-    // NOTE: If insert fails, drop of `pcb` calls `cleanup_all_threads()` which frees
-    // `thread_ptr` and `tid_raw`. Therefore, only `pid_raw` must be freed here.
-    PROCESS_REGISTRY.insert(pcb).map_err(|_| {
-        PID_ALLOCATOR.free(pid_raw);
-        CreateError::RegistryError
-    })?;
-    sync_process_kernel_half(params.cr3);
-
-    // 5. Register TCB into target CPU run queue.
-    {
-        let _preempt = PreemptGuard::new();
-        let cpu_id = params.target_cpu;
-        if cpu_id as usize >= MAX_CPUS {
-            // Invalid CPU — clean up and return error.
-            // Removing PCB from registry and dropping it frees thread_ptr and tid_raw.
-            let _ = PROCESS_REGISTRY.remove(pid);
-            PID_ALLOCATOR.free(pid_raw);
-            return Err(CreateError::InvalidCpu);
-        }
-        // SAFETY: cpu_id verified, thread_ptr valid, lifetime managed by lifecycle.
-        unsafe {
-            let tcb_ptr = NonNull::new_unchecked((*thread_ptr).tcb_ptr());
-            tcb_ptr.as_ref().set_cpu_affinity_single(CpuId(cpu_id));
-            run_queue(CpuId(cpu_id)).enqueue(tcb_ptr);
-        }
-    }
-
-    Ok(ProcessHandle {
-        pid,
-        tid,
-        thread: thread_ptr,
-    })
-}
 
 /// Creates real PID 1 from an already loaded ELF image.
 ///

@@ -128,12 +128,6 @@ pub fn tsc_delay_ns(ns: u64) {
     }
 }
 
-/// TSC delay in microseconds
-#[inline]
-pub fn tsc_delay_us(us: u64) {
-    tsc_delay_ns(us * 1_000);
-}
-
 /// TSC delay in milliseconds
 #[inline]
 pub fn tsc_delay_ms(ms: u64) {
@@ -150,13 +144,6 @@ pub fn tsc_cycles_to_ns(cycles: u64) -> u64 {
     }
     // ns = cycles * 1_000_000_000 / hz
     (cycles as u128 * 1_000_000_000 / hz as u128) as u64
-}
-
-/// Returns elapsed time since boot in nanoseconds (monotonic)
-pub fn tsc_ns_since_boot() -> u64 {
-    let boot = TSC_BOOT_VALUE.load(Ordering::Relaxed);
-    let now = read_tsc();
-    tsc_cycles_to_ns(now.wrapping_sub(boot))
 }
 
 // ── Calibration via PIT ───────────────────────────────────────────────────────
@@ -350,12 +337,6 @@ pub fn tsc_invariant() -> bool {
     TSC_INVARIANT.load(Ordering::Relaxed)
 }
 
-/// Returns `true` if TSC calibration is completed
-#[inline(always)]
-pub fn tsc_calibrated() -> bool {
-    TSC_CALIBRATED.load(Ordering::Relaxed)
-}
-
 /// Writes the calibrated TSC frequency (called by calibration/ module).
 /// Updates TSC_HZ, TSC_KHZ and TSC_CALIBRATED with Release ordering.
 /// `hz` MUST be in [100 MHz, 10 GHz] — no validation performed here.
@@ -364,198 +345,4 @@ pub fn set_tsc_hz(hz: u64) {
     TSC_HZ.store(hz, Ordering::Release);
     TSC_KHZ.store(hz / 1000, Ordering::Release);
     TSC_CALIBRATED.store(true, Ordering::Release);
-}
-
-// ── Instrumentation ───────────────────────────────────────────────────────────
-
-static TSC_OVERFLOW_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Counter of detected TSC overflows (monitoring)
-pub fn tsc_overflow_count() -> u64 {
-    TSC_OVERFLOW_COUNT.load(Ordering::Relaxed)
-}
-
-// ── Post-boot Recalibration ───────────────────────────────────────────────────
-
-/// Recalibrates TSC using ACPI PM Timer (3.579545 MHz) as reference.
-///
-/// Method: measures TSC delta during exactly 10ms via PM Timer.
-/// Precision: ±0.05% (PM Timer accurate to ±1 tick = ±280 ns at 3.58 MHz).
-///
-/// Called from `kernel_init()` after `hybrid::init()` and after HPET init.
-/// Does nothing if PM Timer is not available.
-///
-/// ## Anti-hang timeout
-/// Uses TSC cycles (not iterations) as safeguard:
-/// in worst case (1 GHz TSC fallback) = 500ms spin before giving up.
-/// This prevents infinite hang under QEMU/TCG where each `inl`
-/// can take ~500µs (slow virtual clock without KVM).
-///
-/// Returns `true` and updates `TSC_HZ` / `TSC_KHZ` on success.
-pub fn recalibrate_tsc_with_pm_timer() -> bool {
-    use super::super::acpi::pm_timer::{
-        pm_timer_available, pm_timer_is_32bit, pm_timer_read, PM_TIMER_FREQ_HZ,
-    };
-
-    if !pm_timer_available() {
-        return false;
-    }
-
-    const MEASURE_MS: u64 = 10;
-    // Iteration limits (not TSC): guest RDTSC in QEMU/TCG may advance
-    // 50-100× slower than real time → TSC timeouts take seconds.
-    // With iteration limits:
-    //   sync   : 200 inl max → bare-metal ~200ns, QEMU ~100ms
-    //   measure: 600 inl max → bare-metal ~6µs (too short!), but PM Timer
-    //            advances 3.58MHz×6µs=21 ticks per 6µs — not enough for 35795.
-    //   → On bare-metal the iteration count is sufficient because each inl=10ns
-    //     and timer advances ~0.036 tick/ns; in 35795/0.036=994K iterations.
-    // Solution: use 2 levels: fast for sync, for measurement allow
-    // enough iterations (10K) to cover bare-metal AND QEMU:
-    //   QEMU  : 10K × 500µs = 5s max — still too slow!
-    // Real solution: if PM Timer advances properly (delta > 0 on each read)
-    // → immediate exit; otherwise iteration counter.
-    // Keep MAX_ITERS small (500) and return false if not enough accumulated.
-    // On QEMU: 500 × 500µs = 250ms, PM timer advances ~1789 ticks/iter → 20 iter suffices.
-    // On bare-metal: inl ~10ns, PM timer ~0.036 tick/iter → need ~1M iter
-    //   → use TSC fallback for timeout, but with correct calibration.
-    // Final compromise: 1000 max iterations + exit as soon as target reached.
-    const MAX_SYNC_ITERS: u32 = 500;
-    const MAX_MEASURE_ITERS: u32 = 2_000;
-
-    let mask: u64 = if pm_timer_is_32bit() {
-        0xFFFF_FFFF
-    } else {
-        0x00FF_FFFF
-    };
-    let ticks_target = (PM_TIMER_FREQ_HZ as u64 * MEASURE_MS) / 1000; // ~35 795
-
-    // ── Synchronization: wait for PM Timer to advance by at least 1 tick ──
-    let sync_start = pm_timer_read();
-    let mut synced = false;
-    for _ in 0..MAX_SYNC_ITERS {
-        if pm_timer_read() != sync_start {
-            synced = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !synced {
-        return false;
-    }
-
-    // ── Measurement: TSC delta during ticks_target PM Timer ticks (~10ms wall-clock) ──
-    let tsc_start = read_tsc_begin();
-    let pm_start = pm_timer_read() as u64;
-    let mut done = false;
-
-    for _ in 0..MAX_MEASURE_ITERS {
-        let pm_now = pm_timer_read() as u64;
-        let elapsed = if pm_now >= pm_start {
-            pm_now - pm_start
-        } else {
-            (mask + 1).wrapping_sub(pm_start).wrapping_add(pm_now)
-        };
-        if elapsed >= ticks_target {
-            done = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !done {
-        return false;
-    }
-
-    let (tsc_end, _) = read_tsc_end();
-    let tsc_delta = tsc_end.wrapping_sub(tsc_start);
-    if tsc_delta == 0 {
-        return false;
-    }
-
-    // hz = tsc_delta * (1_000 / MEASURE_MS) = tsc_delta * 100
-    let hz_raw = tsc_delta.saturating_mul(1000 / MEASURE_MS);
-
-    // Sanity check: [10 MHz, 10 GHz]
-    if !(10_000_000..=10_000_000_000).contains(&hz_raw) {
-        return false;
-    }
-
-    let hz = (hz_raw + 50_000) / 100_000 * 100_000;
-    TSC_HZ.store(hz, Ordering::Release);
-    TSC_KHZ.store(hz / 1000, Ordering::Release);
-    TSC_CALIBRATED.store(true, Ordering::Release);
-    true
-}
-
-/// Recalibrates TSC using HPET as reference.
-///
-/// Method: measures TSC delta during 10ms via HPET.
-/// Precision: ±0.01% (HPET accurate to ±1 tick = ±10ns at 100 MHz).
-///
-/// Returns `true` and updates `TSC_HZ` / `TSC_KHZ` on success.
-pub fn recalibrate_tsc_with_hpet() -> bool {
-    use super::super::acpi::hpet::{hpet_available, hpet_read_counter, hpet_us_to_ticks};
-
-    if !hpet_available() {
-        return false;
-    }
-
-    // Iteration limits (not TSC cycles — QEMU/TCG guest RDTSC runs 50-100× slower).
-    // HPET MMIO read ≈ 50µs/QEMU or <10ns/bare-metal.
-    // 100 sync reads = 5ms QEMU, <1µs bare-metal.
-    // 500 measure reads = 25ms QEMU (HPET advances fast), <5µs bare-metal.
-    const MAX_SYNC_ITERS: u32 = 100;
-    const MAX_MEASURE_ITERS: u32 = 500;
-
-    // Synchronization: wait for HPET to advance by at least 1 tick
-    let sync = hpet_read_counter();
-    let mut synced = false;
-    for _ in 0..MAX_SYNC_ITERS {
-        if hpet_read_counter() != sync {
-            synced = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !synced {
-        return false;
-    }
-
-    // Start TSC measurement
-    let tsc_start = read_tsc_begin();
-    let hpet_start = hpet_read_counter();
-
-    let ticks_10ms = hpet_us_to_ticks(10_000);
-    if ticks_10ms == 0 {
-        return false;
-    }
-
-    let mut done = false;
-    for _ in 0..MAX_MEASURE_ITERS {
-        if hpet_read_counter().wrapping_sub(hpet_start) >= ticks_10ms {
-            done = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !done {
-        return false;
-    }
-
-    let (tsc_end, _) = read_tsc_end();
-    let tsc_delta = tsc_end.wrapping_sub(tsc_start);
-    if tsc_delta == 0 {
-        return false;
-    }
-
-    let hz_raw = (tsc_delta as u128 * 100) as u64; // ×100 because 10ms = 1/100 s
-    if !(10_000_000..=10_000_000_000).contains(&hz_raw) {
-        return false;
-    }
-
-    let hz = (hz_raw + 50_000) / 100_000 * 100_000;
-    TSC_HZ.store(hz, Ordering::Release);
-    TSC_KHZ.store(hz / 1000, Ordering::Release);
-    TSC_CALIBRATED.store(true, Ordering::Release);
-    true
 }

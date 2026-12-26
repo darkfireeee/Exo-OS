@@ -18,66 +18,18 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const XSAVE_X87: u64 = 1 << 0; // x87 FPU
 pub const XSAVE_SSE: u64 = 1 << 1; // XMM0–15
 pub const XSAVE_AVX: u64 = 1 << 2; // YMM0–15 (upper 128)
-pub const XSAVE_MPX_BNDREGS: u64 = 1 << 3; // BND0–3 (MPX)
-pub const XSAVE_MPX_BNDCSR: u64 = 1 << 4; // BNDCFGU / BNDSTATUS
 pub const XSAVE_AVX512_K: u64 = 1 << 5; // K0–7 opmask
 pub const XSAVE_AVX512_ZMM_HI: u64 = 1 << 6; // ZMM0–15 upper 256
 pub const XSAVE_AVX512_HI16: u64 = 1 << 7; // ZMM16–31
-pub const XSAVE_PT: u64 = 1 << 8; // Intel PT
 pub const XSAVE_PKRU: u64 = 1 << 9; // Protection Keys
-
-/// Minimal strict historical mask — x87 + SSE only.
-pub const XSAVE_MASK_X87_SSE_ONLY: u64 = XSAVE_X87 | XSAVE_SSE;
-
-/// Minimal Exo-OS XSAVE mask — x87 + SSE + AVX.
-///
-/// This mask describes the context contract when AVX is available. CPU
-/// init keeps the CPUID/XCR0 check prior to actually enabling AVX.
-pub const XSAVE_MASK_MINIMAL: u64 = XSAVE_X87 | XSAVE_SSE | XSAVE_AVX;
-
-/// Complete XSAVE mask — everything supported by the OS
-pub const XSAVE_MASK_ALL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
-
-/// Fixed FXSAVE area size
-pub const FXSAVE_AREA_SIZE: usize = 512;
-
-/// Maximum XSAVE area size (AVX-512 + PT + PKRU)
-pub const XSAVE_AREA_MAX: usize = 2696;
-
-/// Alignment required for FXSAVE/XSAVE area
-pub const FPU_AREA_ALIGN: usize = 64;
 
 // ── Runtime-Determined XSAVE Size ───────────────────────────────────────
 
 static XSAVE_AREA_SIZE_RUNTIME: AtomicU32 = AtomicU32::new(512);
 
-/// Returns the XSAVE area size detected at boot
-#[inline(always)]
-pub fn xsave_area_size() -> usize {
-    XSAVE_AREA_SIZE_RUNTIME.load(Ordering::Relaxed) as usize
-}
-
 /// Configures runtime XSAVE size (called from early_init)
 pub fn set_xsave_area_size(size: u32) {
     XSAVE_AREA_SIZE_RUNTIME.store(size, Ordering::Release);
-}
-
-// ── Static Alignment for FPU Area ────────────────────────────────────────
-
-/// 64-byte aligned FPU state structure (FXSAVE or XSAVE area)
-/// The `data` field is oversized to cover all cases.
-/// The kernel allocator must allocate with 64-byte alignment.
-#[repr(C, align(64))]
-pub struct FpuRawArea {
-    pub data: [u8; XSAVE_AREA_MAX],
-}
-
-impl FpuRawArea {
-    pub const fn zeroed() -> Self {
-        Self {
-            data: [0u8; XSAVE_AREA_MAX],
-        }
-    }
 }
 
 // ── FXSAVE / FXRSTOR ─────────────────────────────────────────────────────────
@@ -160,49 +112,6 @@ pub unsafe fn xrstor(src: *const u8, rfbm: u64) {
         core::arch::asm!(
             "xrstor64 [{src}]",
             src  = in(reg) src,
-            in("eax") rfbm_lo,
-            in("edx") rfbm_hi,
-            options(nostack)
-        );
-    }
-}
-
-/// Saves via XSAVEOPT (saves only modified components)
-///
-/// Faster than XSAVE if few components were modified since the last restore.
-///
-/// # SAFETY
-/// Same requirements as `xsave()`. Additionally, CPU must support XSAVEOPT
-/// (CPUID leaf 0xD subleaf 1, EAX[0]).
-#[inline(always)]
-pub unsafe fn xsaveopt(dst: *mut u8, rfbm: u64) {
-    let rfbm_lo = rfbm as u32;
-    let rfbm_hi = (rfbm >> 32) as u32;
-    // SAFETY: delegated to caller
-    unsafe {
-        core::arch::asm!(
-            "xsaveopt64 [{dst}]",
-            dst  = in(reg) dst,
-            in("eax") rfbm_lo,
-            in("edx") rfbm_hi,
-            options(nostack)
-        );
-    }
-}
-
-/// Saves via XSAVEC (compact format — saves only active components)
-///
-/// # SAFETY
-/// Same as `xsaveopt`. CPU must support XSAVEC (CPUID leaf 0xD subleaf 1, EAX[1]).
-#[inline(always)]
-pub unsafe fn xsavec(dst: *mut u8, rfbm: u64) {
-    let rfbm_lo = rfbm as u32;
-    let rfbm_hi = (rfbm >> 32) as u32;
-    // SAFETY: delegated to caller
-    unsafe {
-        core::arch::asm!(
-            "xsavec64 [{dst}]",
-            dst  = in(reg) dst,
             in("eax") rfbm_lo,
             in("edx") rfbm_hi,
             options(nostack)
@@ -354,38 +263,6 @@ pub unsafe fn clflush(addr: *const u8) {
     unsafe {
         core::arch::asm!(
             "clflush [{addr}]",
-            addr = in(reg) addr,
-            options(nostack)
-        );
-    }
-}
-
-/// Optimized flush (CLFLUSHOPT — non-serializing, faster than CLFLUSH)
-///
-/// # SAFETY
-/// Same as `clflush`. Requires CLFLUSHOPT (CPUID leaf 7, EBX[23]).
-#[inline(always)]
-pub unsafe fn clflushopt(addr: *const u8) {
-    // SAFETY: delegated to caller
-    unsafe {
-        core::arch::asm!(
-            "clflushopt [{addr}]",
-            addr = in(reg) addr,
-            options(nostack)
-        );
-    }
-}
-
-/// Cache line write-back (CLWB — writeback without invalidating)
-///
-/// # SAFETY
-/// Same as `clflush`. Requires CLWB (CPUID leaf 7, EBX[24]).
-#[inline(always)]
-pub unsafe fn clwb(addr: *const u8) {
-    // SAFETY: delegated to caller
-    unsafe {
-        core::arch::asm!(
-            "clwb [{addr}]",
             addr = in(reg) addr,
             options(nostack)
         );

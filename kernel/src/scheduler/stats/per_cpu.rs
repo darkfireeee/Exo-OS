@@ -50,33 +50,6 @@ static CPU_STATS: [CpuStats; MAX_CPUS] = [const { CpuStats::new() }; MAX_CPUS];
 // Accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn stats(cpu: usize) -> Option<&'static CpuStats> {
-    CPU_STATS.get(cpu)
-}
-
-pub fn inc_context_switches(cpu: usize, voluntary: bool) {
-    if let Some(s) = CPU_STATS.get(cpu) {
-        s.context_switches.fetch_add(1, Ordering::Relaxed);
-        if voluntary {
-            s.voluntary_sw.fetch_add(1, Ordering::Relaxed);
-        } else {
-            s.involuntary_sw.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-pub fn add_run_time(cpu: usize, ns: u64) {
-    if let Some(s) = CPU_STATS.get(cpu) {
-        s.run_time_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-}
-
-pub fn add_idle_time(cpu: usize, ns: u64) {
-    if let Some(s) = CPU_STATS.get(cpu) {
-        s.idle_time_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-}
-
 pub fn inc_ticks(cpu: usize) {
     if let Some(s) = CPU_STATS.get(cpu) {
         s.ticks.fetch_add(1, Ordering::Relaxed);
@@ -86,16 +59,4 @@ pub fn inc_ticks(cpu: usize) {
 /// How many times the clock of this processor has ticked.
 pub fn ticks(cpu: usize) -> u64 {
     CPU_STATS.get(cpu).map_or(0, |s| s.ticks.load(Ordering::Relaxed))
-}
-
-pub fn inc_migrations_sent(cpu: usize) {
-    if let Some(s) = CPU_STATS.get(cpu) {
-        s.migrations_sent.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-pub fn inc_migrations_rcvd(cpu: usize) {
-    if let Some(s) = CPU_STATS.get(cpu) {
-        s.migrations_rcvd.fetch_add(1, Ordering::Relaxed);
-    }
 }

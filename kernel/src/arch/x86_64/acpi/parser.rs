@@ -47,20 +47,6 @@ pub struct SdtHeader {
     pub creator_revision: u32,
 }
 
-impl SdtHeader {
-    pub fn signature_str(&self) -> &str {
-        core::str::from_utf8(&self.signature).unwrap_or("????")
-    }
-
-    /// Validates checksum: sum of all bytes = 0 mod 256
-    pub fn valid_checksum(&self) -> bool {
-        let len = self.length as usize;
-        // SAFETY: structure in ACPI memory, length validated by ACPI parser before any call.
-        let bytes = unsafe { core::slice::from_raw_parts(self as *const _ as *const u8, len) };
-        bytes.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)) == 0
-    }
-}
-
 // ── Global ACPI Information ───────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]

@@ -143,25 +143,3 @@ pub unsafe fn pick_next_task(
 
     PickResult::GoIdle
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Update vruntime after execution timeslice
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Accounts CPU time for thread `tcb` for `delta_ns` nanoseconds.
-/// To be called in the tick handler, with preemption disabled.
-///
-/// # Safety
-/// Preemption must be disabled on the current CPU. `tcb` must be valid.
-#[inline(always)]
-pub unsafe fn account_time(tcb: &ThreadControlBlock, delta_ns: u64) {
-    let weight = tcb.priority.cfs_weight();
-    match tcb.policy {
-        crate::scheduler::core::task::SchedPolicy::Normal
-        | crate::scheduler::core::task::SchedPolicy::Batch => {
-            tcb.advance_vruntime(delta_ns, weight);
-        }
-        // RT: no vruntime — preemption based on fixed priority.
-        _ => {}
-    }
-}

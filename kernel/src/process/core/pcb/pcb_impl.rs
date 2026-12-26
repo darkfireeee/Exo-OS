@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::process::core::pid::Pid;
 use crate::process::signal::default::SigHandlerTable;
@@ -13,12 +13,13 @@ use crate::security::capability::table::CapTable;
 
 use super::types::try_box_new;
 use super::{
-    process_flags, types, Credentials, OpenFileTable, ProcessControlBlock, ProcessState,
+    process_flags, types, types::ROOT_IS_A_USER, Credentials, OpenFileTable, ProcessControlBlock, ProcessState,
     DEFAULT_UMASK, PROCESS_NAME_LEN,
 };
 
 impl ProcessControlBlock {
     /// Creates a new PCB for `fork()` / `create_process()`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pid: Pid,
@@ -96,6 +97,7 @@ impl ProcessControlBlock {
             sig_handlers: SpinLock::new(SigHandlerTable::new()),
             signal_tcb_vaddr: AtomicU64::new(0),
             main_thread_rawptr: AtomicPtr::new(core::ptr::null_mut()),
+            next_service: AtomicU8::new(crate::security::ServiceClass::Unknown as u8),
             cap_table,
         })
     }
@@ -207,11 +209,6 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn is_zombie(&self) -> bool {
-        self.state() == ProcessState::Zombie
-    }
-
-    #[inline(always)]
     pub fn is_exiting(&self) -> bool {
         self.flags.load(Ordering::Relaxed) & process_flags::EXITING != 0
     }
@@ -289,18 +286,11 @@ impl ProcessControlBlock {
         self.thread_count.fetch_sub(1, Ordering::Relaxed) - 1
     }
 
-    #[inline(always)]
-    pub fn add_utime(&self, ns: u64) {
-        self.utime_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
-    #[inline(always)]
-    pub fn add_stime(&self, ns: u64) {
-        self.stime_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
+    /// Whether the checks let this process through: `init`, that starts the others, and nobody else. The user 0 has no right
+    /// of its own: there is no account that may do everything. But for the images that hold the tests of conformity, where
+    /// programs change users themselves.
     pub fn is_root(&self) -> bool {
-        self.creds.lock().is_root()
+        self.pid == Pid::INIT || ROOT_IS_A_USER && self.creds.lock().euid == 0
     }
 
     #[inline]
@@ -309,17 +299,19 @@ impl ProcessControlBlock {
     }
 
     #[inline]
+    pub fn set_credentials(&self, creds: Credentials) {
+        *self.creds.lock() = creds;
+        self.euid_atomic.store(creds.euid, Ordering::Release);
+    }
+
+    #[inline]
     pub fn set_uid(&self, uid: u32) {
-        let mut c = self.creds.lock();
-        c.uid = uid;
-        c.fsuid = uid;
+        self.creds.lock().uid = uid;
     }
 
     #[inline]
     pub fn set_gid(&self, gid: u32) {
-        let mut c = self.creds.lock();
-        c.gid = gid;
-        c.fsgid = gid;
+        self.creds.lock().gid = gid;
     }
 
     #[inline]
@@ -339,21 +331,10 @@ impl ProcessControlBlock {
     }
 
     #[inline]
-    pub fn set_fsuid(&self, fsuid: u32) {
-        self.creds.lock().fsuid = fsuid;
-    }
-
-    #[inline]
-    pub fn set_fsgid(&self, fsgid: u32) {
-        self.creds.lock().fsgid = fsgid;
-    }
-
-    #[inline]
     pub fn set_resuid(&self, ruid: u32, euid: u32, suid: u32) {
         let mut c = self.creds.lock();
         if ruid != u32::MAX {
             c.uid = ruid;
-            c.fsuid = ruid;
         }
         if euid != u32::MAX {
             c.euid = euid;
@@ -369,7 +350,6 @@ impl ProcessControlBlock {
         let mut c = self.creds.lock();
         if rgid != u32::MAX {
             c.gid = rgid;
-            c.fsgid = rgid;
         }
         if egid != u32::MAX {
             c.egid = egid;
@@ -385,13 +365,16 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn pid(&self) -> Pid {
-        self.pid
-    }
-
-    #[inline(always)]
     pub fn ppid(&self) -> Pid {
         Pid(self.ppid.load(Ordering::Acquire))
+    }
+
+    /// The parent that programs see: as on other systems, `init` for an orphan.
+    pub fn shown_ppid(&self) -> Pid {
+        match self.ppid() {
+            Pid::NOBODY => Pid::INIT,
+            parent => parent,
+        }
     }
 
     #[inline(always)]

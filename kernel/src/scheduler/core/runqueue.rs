@@ -41,8 +41,6 @@ pub fn max_threads() -> usize {
 
 /// Number of RT levels (priorities 0–99).
 pub const RT_LEVELS: usize = 100;
-/// RT Round-Robin timeslice (ms).
-pub const RR_TIMESLICE_MS: u64 = 10;
 /// Minimal CFS granularity (µs).
 pub const CFS_MIN_GRANULARITY_US: u64 = 750;
 /// Target CFS latency (ms).
@@ -300,16 +298,6 @@ impl CfsRunQueue {
         let weight = unsafe { target.as_ref() }.priority.cfs_weight() as u64;
         self.weight_sum = self.weight_sum.saturating_sub(weight);
         true
-    }
-
-    /// Calculates timeslice allocated to a given thread (CFS targeting).
-    fn timeslice_ns(&self, weight: u32) -> u64 {
-        if self.tasks.is_empty() || self.weight_sum == 0 {
-            return CFS_TARGET_LATENCY_MS * 1_000_000 / (self.tasks.len().max(1) as u64);
-        }
-        let target_ns = CFS_TARGET_LATENCY_MS * 1_000_000;
-        let slice = target_ns * weight as u64 / self.weight_sum;
-        slice.max(CFS_MIN_GRANULARITY_US * 1000)
     }
 }
 
@@ -587,30 +575,11 @@ impl PerCpuRunQueue {
         self.idle_thread
     }
 
-    /// Returns number of running threads (RT + CFS).
-    #[inline(always)]
-    pub fn nr_running(&self) -> u32 {
-        self.stats.nr_running.load(Ordering::Relaxed)
-    }
-
-    /// Computes timeslice for current thread (CFS).
-    pub fn timeslice_for(&self, tcb: NonNull<ThreadControlBlock>) -> u64 {
-        // SAFETY: tcb is a valid NonNull, called with preemption disabled.
-        let weight = unsafe { tcb.as_ref() }.priority.cfs_weight();
-        self.cfs.timeslice_ns(weight)
-    }
-
     /// Updates exponential load average (EMA, α = 1/8, unit * 1024).
     fn update_load_avg(&self, nr: u64) {
         let old = self.stats.load_avg.load(Ordering::Relaxed);
         let new_avg = (old * 7 + nr * 1024) >> 3;
         self.stats.load_avg.store(new_avg, Ordering::Relaxed);
-    }
-
-    /// Advances run queue clock (called by tick).
-    #[inline(always)]
-    pub fn advance_clock(&mut self, delta_ns: u64) {
-        self.clock_task_ns = self.clock_task_ns.wrapping_add(delta_ns);
     }
 
     /// The time that its threads have had: a new one starts from there.
@@ -628,21 +597,6 @@ impl PerCpuRunQueue {
     pub fn total_cfs_weight(&self) -> u64 {
         // SAFETY: a queued thread is alive.
         self.cfs.tasks.iter().map(|t| u64::from(unsafe { t.as_ref() }.priority.cfs_weight())).sum()
-    }
-
-    /// Highest RT priority currently in RT queue (0 = none).
-    /// Returns 0 if RT queue is empty.
-    pub fn rt_highest_prio(&self) -> u8 {
-        if self.rt.count == 0 {
-            return 0;
-        }
-        self.rt.bitmap.find_highest_prio().unwrap_or(0)
-    }
-
-    /// Peeks (without dequeuing) 2nd CFS thread sorted by vruntime.
-    /// Used by ai_guided::maybe_prefer() for lightweight comparison.
-    pub fn cfs_peek_second(&self) -> Option<NonNull<ThreadControlBlock>> {
-        self.cfs.tasks.get(1).copied()
     }
 
     /// Takes out a program that waits here and may run on `cpu`: the one that would have waited the longest.

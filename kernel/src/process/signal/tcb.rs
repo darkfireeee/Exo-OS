@@ -57,16 +57,6 @@ impl SigactionEntry {
             restorer: 0,
         }
     }
-    /// "SIG_IGN" entry (ignore signal).
-    pub const fn sig_ign() -> Self {
-        Self {
-            handler_vaddr: 1,
-            flags: 0,
-            _pad: 0,
-            mask: 0,
-            restorer: 0,
-        }
-    }
     /// Returns true if this handler represents SIG_DFL.
     #[inline]
     pub fn is_dfl(&self) -> bool {
@@ -85,24 +75,10 @@ impl SigactionEntry {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SA_* flags constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub const SA_NOCLDSTOP: u32 = 0x0000_0001;
-pub const SA_NOCLDWAIT: u32 = 0x0000_0002;
-pub const SA_SIGINFO: u32 = 0x0000_0004;
-pub const SA_ONSTACK: u32 = 0x0800_0000;
-pub const SA_RESTART: u32 = 0x1000_0000;
-pub const SA_NODEFER: u32 = 0x4000_0000;
-pub const SA_RESETHAND: u32 = 0x8000_0000;
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Signal constants
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const NSIG: usize = 64;
-pub const SIG_DFL: u64 = 0;
-pub const SIG_IGN: u64 = 1;
 
 /// Magic verified by rt_sigreturn (SIG-13/SIG-14).
 pub const SIGNAL_FRAME_MAGIC: u32 = 0x5349_474E; // 'SIGN'
@@ -179,53 +155,8 @@ impl SignalTcb {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // sigaction API
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// Reads the handler for signal `sig` (1-indexed).
-    #[inline]
-    pub fn get_action(&self, sig: u8) -> Option<SigactionEntry> {
-        let idx = sig.checked_sub(1)? as usize;
-        if idx < NSIG {
-            Some(self.handlers[idx])
-        } else {
-            None
-        }
-    }
-
-    /// Replaces the handler for signal `sig` (1-indexed).
-    ///
-    /// # Safety
-    /// `sig` MUST be in [1..=63] (checked by validate_signal() in handlers).
-    /// SIGKILL (9) and SIGSTOP (19) cannot be redefined (SIG-07).
-    pub fn set_action(&mut self, sig: u8, entry: SigactionEntry) -> bool {
-        if sig == 9 || sig == 19 {
-            return false;
-        } // SIG-07: SIGKILL/SIGSTOP cannot be caught or ignored
-        match sig.checked_sub(1).map(|i| i as usize) {
-            Some(idx) if idx < NSIG => {
-                self.handlers[idx] = entry;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
     // sigprocmask API
     // ─────────────────────────────────────────────────────────────────────────
-
-    /// SIG_BLOCK: adds `mask` to blocked signals.
-    #[inline]
-    pub fn block(&self, mask: u64) {
-        self.blocked.fetch_or(mask, Ordering::AcqRel);
-    }
-
-    /// SIG_UNBLOCK: removes `mask` from blocked signals.
-    #[inline]
-    pub fn unblock(&self, mask: u64) {
-        self.blocked.fetch_and(!mask, Ordering::AcqRel);
-    }
 
     /// SIG_SETMASK: replaces full signal mask.
     #[inline]
@@ -235,22 +166,9 @@ impl SignalTcb {
         self.blocked.store(safe_mask, Ordering::Release);
     }
 
-    /// Reads the current mask.
-    #[inline]
-    pub fn get_mask(&self) -> u64 {
-        self.blocked.load(Ordering::Acquire)
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // Pending signals API
     // ─────────────────────────────────────────────────────────────────────────
-
-    /// Marks signal `sig` (1-indexed) as pending.
-    #[inline]
-    pub fn raise(&self, sig: u8) {
-        let bit = 1u64.checked_shl(sig.saturating_sub(1) as u32).unwrap_or(0);
-        self.pending.fetch_or(bit, Ordering::AcqRel);
-    }
 
     /// Consumes and clears signal `sig` (1-indexed) from the pending bitmask.
     #[inline]
@@ -259,29 +177,9 @@ impl SignalTcb {
         self.pending.fetch_and(!bit, Ordering::AcqRel);
     }
 
-    /// Returns pending AND unblocked signals.
-    #[inline]
-    pub fn deliverable(&self) -> u64 {
-        let p = self.pending.load(Ordering::Acquire);
-        let b = self.blocked.load(Ordering::Acquire);
-        p & !b
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // altstack API
     // ─────────────────────────────────────────────────────────────────────────
-
-    /// Configures the sigaltstack. Returns false if size < MINSIGSTKSZ (2048).
-    pub fn set_altstack(&self, sp: u64, size: u64, flags: u32) -> bool {
-        const MINSIGSTKSZ: u64 = 2048;
-        if size > 0 && size < MINSIGSTKSZ {
-            return false;
-        }
-        self.altstack_sp.store(sp, Ordering::Release);
-        self.altstack_size.store(size, Ordering::Release);
-        self.altstack_flags.store(flags, Ordering::Release);
-        true
-    }
 
     /// Returns true if an altstack is configured and active.
     #[inline]

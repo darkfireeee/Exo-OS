@@ -17,7 +17,6 @@
 //   RT RunQueue uses levels 100–199 for RT queues.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use crate::scheduler::core::runqueue::PerCpuRunQueue;
 use crate::scheduler::core::task::{SchedPolicy, ThreadControlBlock};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,38 +37,8 @@ const _: () = assert!(
     "RT runqueue does not cover POSIX RT priorities"
 );
 
-/// Counter of RT preemptions caused by higher priority thread interruption.
-pub static RT_PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 /// RR quantum expirations.
 pub static RR_QUANTUM_EXPIRATIONS: AtomicU64 = AtomicU64::new(0);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SCHED_FIFO logic
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks if a higher-priority RT thread is waiting in the run
-/// queue, which would trigger preemption of current thread.
-///
-/// Returns `true` if preemption is required.
-///
-/// # BUG-FIX Q
-/// Old code used `rt_highest_prio()` which returns 0 (= maximum
-/// RT priority) even when the RT queue is EMPTY. Result: `highest_waiting (0)
-/// < running_prio` was true for any non-RT thread (prio > 0), triggering
-/// ghost preemption with no RT thread waiting.
-/// Fix: `rt_bitmap_highest_prio()` returns `None` if queue is empty
-/// — preemption is only triggered if a thread is genuinely waiting.
-pub fn fifo_should_preempt(rq: &PerCpuRunQueue, running: &ThreadControlBlock) -> bool {
-    let running_prio = running.priority.0;
-    // rt_bitmap_highest_prio() returns None if no RT thread is ready.
-    match rq.rt_bitmap_highest_prio() {
-        Some(highest_waiting) if highest_waiting < running_prio => {
-            RT_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        _ => false,
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SCHED_RR logic
@@ -88,9 +57,4 @@ pub fn rr_tick(tcb: &ThreadControlBlock, elapsed_since_schedule_ns: u64) -> bool
         return true;
     }
     false
-}
-
-/// Remaining quantum for a SCHED_RR thread (in nanoseconds).
-pub fn rr_remaining_slice(elapsed_since_schedule_ns: u64) -> u64 {
-    RR_TIMESLICE_NS.saturating_sub(elapsed_since_schedule_ns)
 }

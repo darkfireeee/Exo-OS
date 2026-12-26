@@ -14,6 +14,3 @@ pub mod page_fault;
 pub mod irq;
 
 pub use frame::*;
-pub use cpu_faults::*;
-pub use page_fault::*;
-pub use irq::*;

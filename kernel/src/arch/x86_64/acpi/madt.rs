@@ -14,26 +14,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 // ── MADT Structures ───────────────────────────────────────────────────────────
 
-/// MADT header (after SdtHeader)
-#[repr(C, packed)]
-#[allow(dead_code)]
-struct MadtHeader {
-    lapic_addr: u32, // LAPIC physical address (usually 0xFEE00000)
-    flags: u32,      // bit 0 = dual 8259 present
-}
-
 /// MADT entry types
 const MADT_TYPE_LAPIC: u8 = 0;
 const MADT_TYPE_IOAPIC: u8 = 1;
 const MADT_TYPE_INT_SRC_OVER: u8 = 2;
-#[allow(dead_code)]
-const MADT_TYPE_NMI_SRC: u8 = 3;
-#[allow(dead_code)]
-const MADT_TYPE_LAPIC_NMI: u8 = 4;
 const MADT_TYPE_LAPIC_ADDR_OVR: u8 = 5;
 const MADT_TYPE_X2APIC: u8 = 9;
-#[allow(dead_code)]
-const MADT_TYPE_X2APIC_NMI: u8 = 10;
 
 /// LAPIC entry (type 0) — logical CPU
 #[repr(C, packed)]
@@ -110,11 +96,6 @@ impl MadtInfo {
 }
 
 static MADT_CPU_COUNT: AtomicU32 = AtomicU32::new(0);
-
-/// Returns the number of CPUs detected in the MADT
-pub fn madt_cpu_count() -> u32 {
-    MADT_CPU_COUNT.load(Ordering::Relaxed)
-}
 
 // ── Main Parser ───────────────────────────────────────────────────────────────
 

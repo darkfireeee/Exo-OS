@@ -59,7 +59,6 @@ const _: () = assert!(
 );
 
 impl WaitNode {
-    pub const EXCLUSIVE: u32 = 1 << 0;
 
     /// Allocates a node from EmergencyPool.
     ///
@@ -223,18 +222,6 @@ impl WaitQueue {
         woken
     }
 
-    pub fn is_empty(&self) -> bool {
-        let _g = self.lock.lock();
-        // SAFETY: under lock.
-        unsafe { (*self.data.get()).head.is_null() }
-    }
-
-    pub fn count(&self) -> usize {
-        let _g = self.lock.lock();
-        // SAFETY: under lock.
-        unsafe { (*self.data.get()).count }
-    }
-
     // ─────────────────────────────────────────────────────────────────────
     // Upstream compatibility — &mut self wrappers delegating to &self
     // ─────────────────────────────────────────────────────────────────────
@@ -246,15 +233,6 @@ impl WaitQueue {
     #[inline]
     pub unsafe fn wake_one(&self) -> bool {
         self.notify_one()
-    }
-
-    /// Alias of `notify_all` for compatibility.
-    ///
-    /// # Safety
-    /// Called in valid context with thread-safe access.
-    #[inline]
-    pub unsafe fn wake_all(&self) -> usize {
-        self.notify_all()
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -306,7 +284,6 @@ impl WaitQueue {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub static WAITQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
-pub static WAITQ_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// Initializes wait_queue subsystem.
 ///

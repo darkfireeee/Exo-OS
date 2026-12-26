@@ -25,7 +25,6 @@ pub fn kpti_enabled() -> bool {
 
 const CR3_PCID_MASK: u64 = 0xFFF;
 
-
 // ── Per-CPU CR3 — FIX-KPTI-01: replaces the two global AtomicU64s ────────────
 //
 // BEFORE (BUG):

@@ -12,8 +12,3 @@ pub mod madt;
 pub mod parser;
 pub mod pm_timer;
 pub mod sleep;
-
-pub use hpet::{hpet_read_counter, init_hpet, HpetInfo};
-pub use madt::{parse_madt, MadtInfo};
-pub use parser::{init_acpi, AcpiInfo};
-pub use pm_timer::{init_pm_timer, pm_timer_read_ms};

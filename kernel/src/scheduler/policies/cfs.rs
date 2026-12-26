@@ -42,9 +42,6 @@ const _: () = assert!(
 
 /// Global CFS preemption counter (instrumentation).
 pub static CFS_PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
-/// Global wakeup-preemption counter (instrumentation).
-/// BUG-FIX I: typo fix (PREMPT → PREEMPT).
-pub static CFS_WAKEUP_PREEMPT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CFS logic
@@ -68,35 +65,6 @@ pub fn timeslice_for(tcb: &ThreadControlBlock, nr_tasks: usize, total_weight: u6
         .checked_div(total_weight)
         .unwrap_or(CFS_TARGET_PERIOD_NS / nr as u64);
     raw_slice.max(CFS_MIN_SLICE_NS)
-}
-
-/// Checks if current thread should be preempted in favor of a lighter thread
-/// (with smaller vruntime) that just woke up.
-///
-/// RULE: called in `wakeup_thread()` after reinsertion into CFS queue.
-/// Returns `true` if preemption is desirable.
-pub fn should_preempt_on_wakeup(
-    running: &ThreadControlBlock,
-    woken: &ThreadControlBlock,
-    _min_vruntime: u64,
-) -> bool {
-    // Only preempt if current thread is not RT.
-    if running.priority.is_realtime() {
-        return false;
-    }
-
-    let running_vr = running.vruntime.load(Ordering::Relaxed);
-    let woken_vr = woken.vruntime.load(Ordering::Relaxed);
-
-    // FIX-VRUNTIME-01: use wrapping_add to avoid debug panic
-    // and silent release wrap. Correct semantics: preempt if
-    // woken thread has run significantly LESS than current thread.
-    let woken_vr_bumped = woken_vr.wrapping_add(CFS_WAKEUP_PREEMPT_NS);
-    if woken_vr_bumped < running_vr {
-        CFS_WAKEUP_PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
-    false
 }
 
 /// Limits what a thread gains by sleeping to half a period, whatever the time that it has slept. Without any limit, it

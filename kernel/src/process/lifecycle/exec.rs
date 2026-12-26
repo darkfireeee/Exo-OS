@@ -75,6 +75,8 @@ pub enum ElfLoadError {
     UnsupportedArch,
     /// Interpreter (PT_INTERP) not found.
     InterpreterNotFound,
+    /// Somebody has the file open to write it.
+    Busy,
 }
 
 /// execve errors.
@@ -231,15 +233,17 @@ fn terminate_other_threads_for_exec(pcb: &ProcessControlBlock, survivor: &Proces
 
 /// FIX-17: Evaluates binary execution trust/signature policy before committing `execve`.
 ///
+/// `path` is absolute, and without links: the one that the program gave could name the same file otherwise.
+///
 /// - Never allows executing binaries from `noexec` mounts (`/tmp`, `/mnt/usb`).
 /// - Under `strict_exec_signatures`, denies unsigned binaries outside read-only system
 ///   paths (`/bin`, `/sbin`, `/lib`) and enforces `check_chain_of_trust()` when attested.
 pub fn verify_exec_path_policy(
-    path: &str,
+    path: impl AsRef<[u8]>,
     strict_signatures: bool,
     chain_verified: bool,
 ) -> Result<(), ExecError> {
-    let bytes = path.as_bytes();
+    let bytes = path.as_ref();
     if crate::syscall::fs_bridge::is_noexec_mount_path(bytes) {
         return Err(ExecError::SignatureVerificationFailed);
     }
@@ -318,8 +322,6 @@ pub fn do_execve(
     let loader = ELF_LOADER.get().ok_or(ExecError::NoLoader)?;
     let saved_signal_mask = thread.sched_tcb.signal_mask.load(Ordering::Acquire);
     let old_as_ptr = pcb.address_space.load(Ordering::Acquire);
-    let old_process_flags = pcb.flags.load(Ordering::Acquire);
-    let old_as_is_vfork_shared = old_process_flags & process_flags::VFORK_SHARED_AS != 0;
 
     // Step 3 (LAC-08 / PROC-03): block ALL signals except SIGKILL/SIGSTOP
     // BEFORE ELF loading. Prevents a signal delivered between load_elf() and
@@ -341,27 +343,6 @@ pub fn do_execve(
         }
     };
 
-    // FIX-17: Enforce binary execution trust & signature policy before replacing address space.
-    // Replaces the dead `if is_chain_verified()` branch that was skipped on multiboot2 boot.
-    let strict_exec = cfg!(feature = "strict_exec_signatures");
-    let chain_verified = crate::security::is_chain_verified();
-    if let Err(err) = verify_exec_path_policy(path, strict_exec, chain_verified) {
-        crate::security::exoledger::exo_ledger_append(
-            crate::security::exoledger::ActionTag::Custom {
-                tag: 0x4558_4543, // "EXEC"
-                data: path.len() as u64,
-            },
-        );
-        thread
-            .sched_tcb
-            .signal_mask
-            .store(saved_signal_mask, Ordering::Release);
-        if elf_result.addr_space_ptr != 0 && elf_result.addr_space_ptr != old_as_ptr {
-            crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER
-                .free_addr_space(elf_result.addr_space_ptr);
-        }
-        return Err(err);
-    }
     #[cfg(target_os = "none")]
     unsafe {
         crate::memory::virt::address_space::KERNEL_AS
@@ -398,7 +379,7 @@ pub fn do_execve(
                 .store(saved_signal_mask, Ordering::Release);
             if elf_result.addr_space_ptr != 0 && elf_result.addr_space_ptr != old_as_ptr {
                 crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER
-                    .free_addr_space(elf_result.addr_space_ptr);
+                    .leave_addr_space(elf_result.addr_space_ptr);
             }
             return Err(ExecError::OutOfMemory);
         }
@@ -406,6 +387,13 @@ pub fn do_execve(
     close_exec_handles(pcb.pid.0, &closed_handles);
 
     crate::process::alarms::forget(pcb.pid.0, false);
+    if crate::syscall::net_bridge::has_the_network_as_a_terminal(pcb.pid.0) {
+        // Nothing of the system starts a program like that: it is the usual end of a break-in.
+        use crate::security::shield_feed::{event_type, push_event, severity};
+        push_event(pcb.pid.0, event_type::PROCESS, severity::CRITICAL, 0, 0, 0);
+    }
+    // An address of the program before: at the end, the kernel would write there in this one.
+    thread.clear_child_tid.store(0, Ordering::Release);
     // Reset signals and purge signals from old image.
     reset_signals_on_exec(&thread.sched_tcb);
     thread.sig_queue.clear();
@@ -499,22 +487,16 @@ pub fn do_execve(
     pcb.set_name_from_path(path.as_bytes());
     pcb.set_image_id(elf_result.image_id);
 
-    // Remove FORKED/VFORK_SHARED_AS now, but only publish EXEC_DONE/VFORK_DONE
-    // after teardown of old address space: vfork parent must not be able to
-    // resume during `free_addr_space()`.
-    pcb.flags.fetch_and(
-        !(process_flags::FORKED | process_flags::VFORK_SHARED_AS),
-        Ordering::Release,
-    );
+    pcb.flags.fetch_and(!process_flags::FORKED, Ordering::Release);
+    {
+        use crate::security::ipc_policy::{program_started, ServiceClass};
+        let announced = pcb.next_service.swap(ServiceClass::Unknown as u8, Ordering::AcqRel);
+        program_started(pcb.pid, ServiceClass::from_number(announced.into()).unwrap_or(ServiceClass::Unknown));
+    }
 
-    if old_as_ptr != 0 && old_as_ptr != elf_result.addr_space_ptr && !old_as_is_vfork_shared {
-        // SAFETY: `old_as_ptr` has not yet been freed and no new borrower can acquire it
-        // after `pcb.address_space` was updated under `pcb.as_lock`.
-        unsafe {
-            (*(old_as_ptr as *const crate::memory::virt::UserAddressSpace))
-                .wait_remote_unpinned();
-        }
-        crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.free_addr_space(old_as_ptr);
+    // Before `EXEC_DONE`, that the parent of a `vfork` waits for.
+    if old_as_ptr != elf_result.addr_space_ptr {
+        crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(old_as_ptr);
     }
 
     pcb.flags.fetch_or(

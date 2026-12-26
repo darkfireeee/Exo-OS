@@ -267,29 +267,6 @@ pub unsafe fn clac_raw() {
     core::arch::asm!("clac", options(nostack, nomem));
 }
 
-/// Reads the PKRU register (`rdpkru`).
-///
-/// # Safety
-/// Requires `CR4.PKE = 1`.
-#[inline(always)]
-pub unsafe fn rdpkru_raw() -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let val: u32;
-        core::arch::asm!(
-            "xor ecx, ecx",
-            "rdpkru",
-            out("eax") val,
-            lateout("edx") _,
-            lateout("ecx") _,
-            options(nostack, nomem),
-        );
-        val
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    0
-}
-
 /// Writes the PKRU register (`wrpkru`).
 ///
 /// # Safety
@@ -321,65 +298,6 @@ pub unsafe fn wrssq_raw(ptr: *mut u64, val: u64) {
     );
 }
 
-/// Executes Intel CET `RSTORSSP [ptr]`.
-///
-/// # Safety
-/// `ptr` must point to a valid supervisor shadow stack restore token.
-#[inline(always)]
-pub unsafe fn rstorssp_raw(ptr: u64) {
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!(
-        ".byte 0xF3, 0x48, 0x0F, 0x01, 0x28",
-        in("rax") ptr,
-        options(nostack, preserves_flags),
-    );
-}
-
-/// Executes Intel CET `RDSSPQ` to read the current Shadow Stack Pointer.
-///
-/// # Safety
-/// Requires CET shadow stack enabled.
-#[inline(always)]
-pub unsafe fn rdsspq_raw() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let ssp: u64;
-        core::arch::asm!(
-            ".byte 0xF3, 0x48, 0x0F, 0x1E, 0xC8",
-            out("rax") ssp,
-            options(nostack, nomem, preserves_flags),
-        );
-        ssp
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    0
-}
-
-/// Reads the current IDT register (`sidt`), returning `(base, limit)`.
-#[inline(always)]
-pub fn sidt_raw() -> (u64, u16) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[repr(C, packed)]
-        struct Idtr {
-            limit: u16,
-            base: u64,
-        }
-        let mut idtr = Idtr { limit: 0, base: 0 };
-        // SAFETY: `sidt` writes 10 bytes to the stack-local `idtr`.
-        unsafe {
-            core::arch::asm!(
-                "sidt [{ptr}]",
-                ptr = in(reg) &mut idtr,
-                options(nostack, preserves_flags),
-            );
-        }
-        (idtr.base, idtr.limit)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    (0, 0)
-}
-
 /// Executes `vmxoff` in Ring 0.
 ///
 /// # Safety
@@ -388,30 +306,6 @@ pub fn sidt_raw() -> (u64, u16) {
 pub unsafe fn vmxoff_raw() {
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!("vmxoff", options(nostack));
-}
-
-/// Enters an architectural `MONITOR`/`MWAIT` sleep state.
-///
-/// # Safety
-/// Caller must verify `CPUID.01H:ECX[3]` (MONITOR/MWAIT) and keep IRQs enabled.
-#[inline(always)]
-pub unsafe fn monitor_mwait(mon_addr: u64, hint: u32) {
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!(
-        "mov rax, {addr}",
-        "xor ecx, ecx",
-        "xor edx, edx",
-        "monitor",
-        "mov eax, {hint:e}",
-        "xor ecx, ecx",
-        "mwait",
-        addr = in(reg) mon_addr,
-        hint = in(reg) hint,
-        out("rax") _,
-        out("ecx") _,
-        out("edx") _,
-        options(nomem, nostack, preserves_flags),
-    );
 }
 
 // ── Hardware Entropy & FPU Init ──────────────────────────────────────────────
@@ -535,46 +429,6 @@ pub unsafe fn cmpxchg16b_store(ptr: *mut u64, new_lo: u64, new_hi: u64) {
             break;
         }
     }
-}
-
-/// Single-block AES-256 encryption using raw-encoded AES-NI opcodes (avoids
-/// compiler SSE codegen under `-sse2` soft-float kernel target).
-///
-/// # Safety
-/// Caller must verify AES-NI support (`CPUID.01H:ECX[25]`), valid 16-byte
-/// `block`, and 15×16-byte `round_keys`.
-#[cfg(target_arch = "x86_64")]
-pub unsafe fn aes256_encrypt_block_ni(block: *mut u8, round_keys: *const u8) {
-    core::arch::asm!(
-        "sub rsp, 32",
-        ".byte 0xF3, 0x0F, 0x7F, 0x04, 0x24",
-        ".byte 0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x10",
-        ".byte 0xF3, 0x0F, 0x6F, 0x07",
-        ".byte 0xF3, 0x0F, 0x6F, 0x0E",
-        ".byte 0x66, 0x0F, 0xEF, 0xC1",
-        "lea rax, [rsi + 16]",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDC, 0xC1", "add rax, 16",
-        ".byte 0xF3, 0x0F, 0x6F, 0x08", ".byte 0x66, 0x0F, 0x38, 0xDD, 0xC1",
-        ".byte 0xF3, 0x0F, 0x7F, 0x07",
-        ".byte 0xF3, 0x0F, 0x6F, 0x04, 0x24",
-        ".byte 0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x10",
-        "add rsp, 32",
-        in("rdi") block,
-        in("rsi") round_keys,
-        out("rax") _,
-    );
 }
 
 // ── ExoPhoenix Hardware Primitives ───────────────────────────────────────────

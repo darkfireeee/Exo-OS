@@ -29,26 +29,15 @@
 //   Slower to read than HPET (I/O port vs MMIO) but always available.
 // ════════════════════════════════════════════════════════════════════════════════
 
-use super::ClockSource;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// PM Timer frequency in Hz (ACPI spec, exact value).
 pub const PM_TIMER_FREQ_HZ: u64 = 3_579_545;
-/// Frequency in thousands of Hz for intermediate calculations.
-#[allow(dead_code)]
-const PM_TIMER_FREQ_KHZ: u64 = 3_580; // rounded for guard
 
 /// 24-bit value mask.
 const PM_TIMER_MASK_24: u32 = 0x00FF_FFFF;
-/// 32-bit value mask.
-#[allow(dead_code)]
-const PM_TIMER_MASK_32: u32 = 0xFFFF_FFFF;
-
-/// Femtoseconds per PM Timer tick: 10^15 / 3_579_545 ≈ 279_365 fs/tick.
-#[allow(dead_code)]
-const PM_TIMER_FEMTOS_PER_TICK: u64 = 1_000_000_000_000_000 / PM_TIMER_FREQ_HZ;
 
 // ── PM Timer state ────────────────────────────────────────────────────────────
 
@@ -66,23 +55,6 @@ static PM_TIMER_LAST_32: AtomicU32 = AtomicU32::new(0);
 static PM_TIMER_INIT_DONE: AtomicBool = AtomicBool::new(false);
 /// Number of detected glitches (failed majority vote).
 static PM_TIMER_GLITCH_COUNT: AtomicU64 = AtomicU64::new(0);
-
-// ── FADT information ──────────────────────────────────────────────────────────
-
-/// Detected state of the PM Timer.
-#[derive(Debug, Clone, Copy)]
-pub struct PmTimerState {
-    /// Read I/O port.
-    pub port: u16,
-    /// 32-bit mode if `true`, 24-bit if `false`.
-    pub is_32bit: bool,
-    /// Number of overflows since boot.
-    pub ovf_count: u64,
-    /// Number of corrected glitches (triple read).
-    pub glitch_count: u64,
-    /// `true` if port was detected (non-zero).
-    pub available: bool,
-}
 
 // ── Initialization ────────────────────────────────────────────────────────────
 
@@ -137,31 +109,6 @@ fn probe_pm_timer(port: u16) -> bool {
     let v2 = read_raw_single(port);
     // Value must have changed (advancing counter).
     v2 != v1 && v2 != 0xFFFF_FFFF
-}
-
-// ── PM Timer ClockSource source ───────────────────────────────────────────────
-
-pub struct PmTimerSource;
-
-impl ClockSource for PmTimerSource {
-    fn name(&self) -> &'static str {
-        "PM_TIMER"
-    }
-    fn rating(&self) -> u32 {
-        200
-    }
-
-    fn read(&self) -> u64 {
-        read_extended()
-    }
-
-    fn freq_hz(&self) -> u64 {
-        PM_TIMER_FREQ_HZ
-    }
-
-    fn available(&self) -> bool {
-        PM_TIMER_PORT.load(Ordering::Relaxed) != 0
-    }
 }
 
 // ── PM Timer read ─────────────────────────────────────────────────────────────
@@ -294,63 +241,4 @@ pub fn available() -> bool {
 #[inline(always)]
 pub fn delta(start: u64, now: u64) -> u64 {
     now.wrapping_sub(start)
-}
-
-/// Converts PM Timer ticks to nanoseconds.
-/// ns = ticks × 10^9 / 3_579_545
-pub fn ticks_to_ns(ticks: u64) -> u64 {
-    // Avoid overflow: ticks × 10^9 may exceed u64 for large ticks.
-    let ns = (ticks as u128).saturating_mul(1_000_000_000) / PM_TIMER_FREQ_HZ as u128;
-    ns as u64
-}
-
-/// Converts nanoseconds to PM Timer ticks.
-pub fn ns_to_ticks(ns: u64) -> u64 {
-    let ticks = (ns as u128).saturating_mul(PM_TIMER_FREQ_HZ as u128) / 1_000_000_000;
-    ticks as u64
-}
-
-/// Waits `ns` nanoseconds in busy-waiting on the PM Timer.
-/// RULE CAL-CLI-01: use only during calibration (CLI active <= 1ms).
-pub fn pm_timer_wait_ns(ns: u64) {
-    if !available() {
-        return;
-    }
-    let ticks = ns_to_ticks(ns);
-    let start = read();
-    while delta(start, read()) < ticks {
-        core::hint::spin_loop();
-    }
-}
-
-/// Returns full PM Timer state for diagnostics.
-pub fn pm_timer_state() -> PmTimerState {
-    let port = PM_TIMER_PORT.load(Ordering::Relaxed) as u16;
-    let is_32bit = PM_TIMER_IS_32BIT.load(Ordering::Relaxed);
-    let ovf = if is_32bit {
-        PM_TIMER_OVF_32_COUNT.load(Ordering::Relaxed)
-    } else {
-        PM_TIMER_OVF_COUNT.load(Ordering::Relaxed)
-    };
-    PmTimerState {
-        port,
-        is_32bit,
-        ovf_count: ovf,
-        glitch_count: PM_TIMER_GLITCH_COUNT.load(Ordering::Relaxed),
-        available: port != 0,
-    }
-}
-
-/// Returns number of corrected glitches (anti-glitch vote).
-pub fn glitch_count() -> u64 {
-    PM_TIMER_GLITCH_COUNT.load(Ordering::Relaxed)
-}
-
-/// Returns number of detected overflows.
-pub fn overflow_count() -> u64 {
-    if PM_TIMER_IS_32BIT.load(Ordering::Relaxed) {
-        PM_TIMER_OVF_32_COUNT.load(Ordering::Relaxed)
-    } else {
-        PM_TIMER_OVF_COUNT.load(Ordering::Relaxed)
-    }
 }

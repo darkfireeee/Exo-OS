@@ -127,16 +127,6 @@ pub fn is_preempt_disabled() -> bool {
     PREEMPT_COUNT[cpu].0.load(Ordering::Relaxed) > 0
 }
 
-#[inline(always)]
-pub(crate) fn preempt_disable_for_arch_compat() {
-    preempt_disable_raw();
-}
-
-#[inline(always)]
-pub(crate) fn preempt_enable_for_arch_compat() {
-    preempt_enable_raw();
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // PreemptGuard — Mandatory RAII
 // ─────────────────────────────────────────────────────────────────────────────
@@ -235,12 +225,6 @@ impl IrqGuard {
         }
     }
 
-    /// True if IRQs were enabled before this guard (IF bit = 9 of RFLAGS).
-    #[inline(always)]
-    pub fn irqs_were_enabled(&self) -> bool {
-        self.rflags & (1 << 9) != 0
-    }
-
     /// Releases preemption depth while keeping IRQs disabled.
     ///
     /// Context switch cannot keep an RAII guard alive across the
@@ -310,14 +294,4 @@ pub fn assert_preempt_enabled() {
         !PreemptGuard::is_preempted_disabled(),
         "Assertion préemption activée : ÉCHEC — can_sleep() hors section dormable"
     );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Instrumentation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns total number of times preemption has been disabled
-/// since boot (across all CPUs, instrumentation).
-pub fn total_preempt_disable_count() -> i32 {
-    PREEMPT_DISABLE_TOTAL.load(Ordering::Relaxed)
 }

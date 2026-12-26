@@ -16,47 +16,27 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-/// Default I/O APIC MMIO address
-pub const IOAPIC_DEFAULT_BASE: u64 = 0xFEC0_0000;
-
 /// IOAPIC registers
 const IOAPIC_IOREGSEL: u32 = 0x00;
 const IOAPIC_IOWIN: u32 = 0x10;
 
-/// IOREGSEL register: internal register numbers
-const IOAPIC_ID: u8 = 0x00;
 const IOAPIC_VER: u8 = 0x01;
-#[allow(dead_code)]
-const IOAPIC_ARB: u8 = 0x02;
 const IOAPIC_REDTBL: u8 = 0x10; // Start of redirection table (24 entries × 2 registers)
 
 /// Redirection Table Entry bits
 pub const IOAPIC_RTE_MASKED: u64 = 1 << 16;
 pub const IOAPIC_RTE_LEVEL: u64 = 1 << 15;
 pub const IOAPIC_RTE_ACTIVE_LO: u64 = 1 << 13;
-pub const IOAPIC_RTE_REMOTE_IRR: u64 = 1 << 14;
 
 // Delivery mode field (bits 10:8)
 pub const IOAPIC_DM_FIXED: u64 = 0b000 << 8;
-pub const IOAPIC_DM_LOWEST: u64 = 0b001 << 8;
-pub const IOAPIC_DM_NMI: u64 = 0b100 << 8;
-pub const IOAPIC_DM_INIT: u64 = 0b101 << 8;
-pub const IOAPIC_DM_EXTINT: u64 = 0b111 << 8;
 
 // Destination mode (bit 11)
 pub const IOAPIC_DEST_PHYSICAL: u64 = 0;
-pub const IOAPIC_DEST_LOGICAL: u64 = 1 << 11;
 
 // ── IOAPIC Table (multi-APIC supported) ───────────────────────────────────────
 
 const MAX_IOAPICS: usize = crate::memory::core::FIXMAP_IOAPIC_COUNT;
-
-#[allow(dead_code)]
-struct IoApicEntry {
-    base: usize,
-    gsi_base: u32,
-    max_redir: u8,
-}
 
 // Static structure of up to 8 potential I/O APICs
 static IOAPIC_BASES: [AtomicUsize; MAX_IOAPICS] = [const { AtomicUsize::new(0) }; MAX_IOAPICS];
@@ -223,19 +203,4 @@ pub fn init_all_ioapics() {
             }
         }
     }
-}
-
-/// Reads ID of I/O APIC at index `idx`
-pub fn ioapic_id(idx: usize) -> Option<u8> {
-    if idx >= IOAPIC_COUNT.load(Ordering::Relaxed) {
-        return None;
-    }
-    let base = IOAPIC_BASES[idx].load(Ordering::Relaxed);
-    // SAFETY: base validated
-    Some(unsafe { (ioapic_read(base, IOAPIC_ID) >> 24) as u8 })
-}
-
-/// Number of registered I/O APICs
-pub fn ioapic_count() -> usize {
-    IOAPIC_COUNT.load(Ordering::Relaxed)
 }
