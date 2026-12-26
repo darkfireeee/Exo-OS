@@ -512,15 +512,34 @@ ExoShield n'entendait que les refus. Or un programme qui prend en otage les fich
 - [x] **SYS-12 · MAJOR · Exécuté — `SIGSTOP` n'arrêtait qu'un fil, et le parent n'en savait rien** : le shell restait bloqué. *Corrigé :* tous les fils s'arrêtent, `wait` le dit (`WUNTRACED`, `WCONTINUED`). Attaque : `VAR-49`.
 - [x] **SYS-13 · MINOR · Exécuté — `ls` d'un fichier répondait par une erreur.** *Corrigé.*
 
+**Zero Trust par fichier, réponses gardées, copies sur disque (26 décembre 2026)**
+
+- [x] **SEC-62 · CRITICAL · Exécuté — Un programme lancé par une personne avait tous ses fichiers.** *Corrigé :* il a ceux que la commande nomme et ceux qu'il fait. Pour un autre, il est arrêté et la personne répond : non, oui, le dossier, ou toujours. La liste est dans le noyau, fermée au démarrage du programme, et ne fait que rétrécir dans ce qu'il lance. Attaques : `VAR-50` pousse 45 portes, `run_given_files_check.py` a une personne qui répond. Voir [`docs-en/security/file-tokens.md`](../docs-en/security/file-tokens.md).
+- [x] **SEC-63 · MAJOR · Exécuté — Un programme ajouté par l'administrateur passait pour un programme du système** : il gardait le jeton de l'administrateur, et `exo_shield` ne le lisait pas avant son démarrage. *Corrigé :* seuls ceux de l'image du système ont cette confiance.
+- [x] **SEC-64 · MAJOR · Exécuté — Un travail honnête qui ressemble à une attaque était arrêté chaque fois.** *Corrigé :* `admin release N always`. La réponse vaut pour un contenu : l'empreinte du programme ou du script, et de ce qui l'a lancé. Un autre script du même nom est arrêté. `exo rights` les montre et les reprend.
+- [x] **SEC-65 · CRITICAL · Exécuté — Une coupure de courant avant la réponse faisait perdre les fichiers.** *Corrigé :* les copies partent dans le même enregistrement que les dégâts. Attaque : une coupure à chaque bloc de chaque enregistrement, dans le désordre et au milieu d'un bloc (`test_held.rs`), puis trois fois sur la machine.
+- [x] **SEC-66 · MAJOR · Exécuté — Ce qu'une personne avait réécrit après l'attaque était écrasé quand l'ancien fichier revenait.** *Corrigé :* l'ancien revient à côté, sous le nom `fichier.before`.
+- [x] **SEC-67 · MAJOR · Lu — La dix-septième commande retenue faisait oublier la première**, avec les copies de ses fichiers. *Corrigé :* c'est la nouvelle qui se termine, et ses fichiers reviennent.
+- [x] **SEC-68 · MINOR · Exécuté — Un numéro de processus qui ressert menait à l'ancienne commande** : la nouvelle n'était pas retenue. *Corrigé :* la dernière qui a ce numéro.
+- [x] **SEC-69 · MINOR · Lu — `ls -l` et `stat` montraient des droits, des jetons et des signatures inventés** à partir du genre de fichier. *Corrigé :* les vrais droits et le vrai propriétaire.
+- [x] **SYS-14 · MAJOR · Exécuté — `wait` d'un programme qui n'est pas l'enfant de celui qui attend ne répondait jamais.** *Corrigé :* `ECHILD`. Attaque : `VAR-49`.
+- [x] **SYS-15 · MAJOR · Exécuté — `kill -9` reçu juste avant de s'endormir n'arrêtait le programme qu'à la fin de son sommeil.** Rare (une fois sur douze sous charge), trouvé par `VAR-49`. *Corrigé :* un signal arrivé avant compte comme un signal arrivé pendant, pour `nanosleep`, `clock_nanosleep`, `poll` et les attentes de fichiers.
+- [x] **SEC-70 · MAJOR · Lu — Un fichier refait par une personne là où un programme avait fait le sien passait pour celui du programme** : même chemin, même numéro. *Corrigé :* quand un fichier disparaît, il n'est plus à personne. Attaque : `VAR-50`.
+- [x] **SEC-71 · CRITICAL · Lu, puis exécuté — Un programme pouvait emboîter les listes de fichiers sans fin** (`exo_files`), user la mémoire du noyau et sa pile quand elles partaient toutes. *Corrigé :* 32 au plus ; au-delà, rien du tout. Attaque : `VAR-50` en demande 200 000.
+- [x] **SEC-72 · MAJOR · Lu, puis exécuté — Une touche tapée avant la question y répondait.** Un script demandait un mot, puis ouvrait un fichier. *Corrigé :* ce qui est tapé avant la question, et dans les 0,7 s qui suivent, ne compte pas ; de même pour un clic au bureau, qui montre maintenant le chemin entier.
+- [x] **SEC-73 · MAJOR · Lu — Une réponse « toujours » coupait toute surveillance de la commande** : un programme accepté pour ses envois pouvait ensuite chiffrer des fichiers. *Corrigé :* une réponse vaut pour une raison, et les copies sont gardées.
+- [x] **SEC-74 · MAJOR · Exécuté — Un enregistrement pendant la remise des fichiers oubliait les copies** ; une coupure à ce moment les perdait. *Corrigé :* chaque copie reste jusqu'au retour de son fichier.
+- [x] **SEC-75 · MINOR · Exécuté — Un fichier qui ne pouvait pas revenir était oublié** (disque plein, dossier disparu). *Corrigé :* il revient à côté si c'est possible, sinon il attend que la personne fasse de la place et recommence.
+
 **Code retiré**
 
 - [x] **Le noyau passe de 260 000 à 149 000 lignes.** Tout ce que rien n'appelait est parti, avec 13 bibliothèques externes ; le compilateur a fait la liste, et chaque test retiré a été rapproché de la fonction disparue qu'il testait. Sont partis aussi : les pilotes NVMe, SATA et VGA jamais lancés (le noyau a les siens), `fat_server`, `ext_server`, et 186 vieux scripts de débogage.
 
 **Limites connues**
 
-- Un programme de sauvegarde ressemble à un vol de fichiers : ExoShield l'arrête une fois, et `admin release` le laisse continuer.
-- Les copies qui servent à rendre les fichiers sont en mémoire : elles sont perdues si la machine s'arrête avant la décision. Elles s'arrêtent à 4 Mio par fichier, 1 Mio sur une clé USB.
-- Un programme lancé par une personne a tous ses droits sur ses fichiers : les appels POSIX regardent l'utilisateur et les niveaux, pas un jeton par fichier.
+- Un programme qui peut lire un fichier et sortir sur le réseau peut l'envoyer : ExoShield le retient s'il en envoie beaucoup, pas pour un seul.
+- Pour lister un dossier, un programme doit pouvoir le lire en entier : il n'y a pas de droit pour les seuls noms.
+- Les copies s'arrêtent à 4 Mio par fichier, 1 Mio sur une clé USB. Celles d'une clé restent en mémoire.
 - Les serveurs rangent encore des objets sous le numéro d'un processus. Il ne ressert qu'après 32 768 autres, et seuls les services peuvent leur écrire.
 - Une promesse de `pledge` faite après l'ouverture d'un socket ne ferme pas ce socket.
 - Un programme peut afficher une fausse question de mot de passe : rien ne la distingue de celle du shell.

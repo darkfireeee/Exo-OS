@@ -11,6 +11,7 @@ Exo-OS implements a defense-in-depth security model combining verified boot, har
 > | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0 dual-kernel (A/B) | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
 
 See also:
+- [File Tokens — A Program Has What It Was Given](./file-tokens.md)
 - [ExoShield — Kernel v1.0 & Server v1](./exoshield.md)
 - [ExoPhoenix — Dual-Kernel Fault Tolerance & Resurrection](./exophoenix.md)
 

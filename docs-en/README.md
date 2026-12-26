@@ -32,6 +32,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 
 ### Security
 - [Security Overview](security/overview.md) — Capability model, Zero-Trust `pledge`/`unveil`, ExoSeal, ExoCage, and ExoKairos.
+- [File tokens](security/file-tokens.md) — A program has the files that it was given, and asks a person for the others.
 - [ExoShield](security/exoshield.md) — Kernel ExoShield v1.0 & logical Stratum 1 (DPL 3) the `exo_shield` server.
 - [ExoPhoenix](security/exophoenix.md) — Dual-kernel fault tolerance, Stage0 IOMMU blocking, SSR layout, and resurrection flow.
 

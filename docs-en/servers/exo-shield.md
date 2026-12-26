@@ -32,9 +32,13 @@ After six files, and each time that twice as much was sent, the next call of the
 
 **Files come back.** The kernel keeps what each file was before the story changed it (`activity/before.rs`), with its owner and its levels, as long as the command lasts: 4 MiB for one file, 16 MiB for one story, 64 MiB for all. `exo shield end` puts them back where they were.
 
+**The machine may stop before a person has answered.** ExoFS saves everything in one step. The copies of what is lost go in the same step (`activity/on_disk.rs`): after a power cut, either the files are good, or their copies are there. After the start, `exo shield` shows the command again, held as before, and its files come back in the same way. A command that had only spoiled a file or two, and was not held, was doing its work: its copies are dropped.
+
+A file that somebody has written again since is not lost either: the former one comes back beside it, as `name.before`. At most 16 commands wait at the same time. The next one is ended at once and its files come back, so that none of those that wait is forgotten because of others.
+
 ## 2. The Model
 
-Forty trees of three questions, whole numbers only. They were trained on commands that have really run in Exo-OS, good and bad, and not on made-up figures. Judged on commands that it had not seen, it finds 97 % of the attacks where the rules find 75 %, and holds none of 2 041 honest commands. Rules and model together find 89 % of a family of attacks that the model has never seen. Nobody is held for less than six files harmed or 32 KiB sent. `tools/ngav/README.md` says how to collect traces and to train again.
+Forty trees of three questions, whole numbers only. They were trained on commands that have really run in Exo-OS, good and bad, and not on made-up figures. Judged on commands that it had not seen, it finds 99 % of the attacks, where the rules alone found 75 %, and holds none of 4 549 honest commands. Of a kind of honest work that it has never seen, it holds 3 in 1 181; rules and model together find 76 % of a kind of attack that the model has never seen, from what had been done when it was stopped. Nobody is held for less than six files harmed or 32 KiB sent. `tools/ngav/README.md` says how to collect traces and to train again.
 
 ## 3. Content
 
@@ -87,6 +91,8 @@ $ exo shield end 94
 | `exo shield scan PATH` | the same | looks at a file, or at a whole folder, with the rights of the person |
 | `exo shield end NUMBER` | the same | ends what is held, and gives the files back |
 | `admin release NUMBER` | the password of the administrator | lets it go on: it is not asked about again |
+| `admin release NUMBER always` | the same | and it is never held for that reason again: this program or this script, by its hash, and no other. For another reason, it is |
+| `exo rights`, `exo rights forget NUMBER` | anybody at the console | what programs were given for ever, and takes it back |
 
 At the desktop, a window says which program is held and why, with a button that ends it and gives the files back; the settings keep the list.
 
@@ -101,15 +107,19 @@ Each verdict is also a line of the journal, that is kept on the disk (`admin log
 | `5` `SHIELD_LOOK` | `exosh` | whether an open file is dangerous, and for which rule |
 | `6` `SHIELD_END` | `exosh`, `exo_compositor` | how many files are back, and how many could not be |
 | `7` `SHIELD_STORY` | `init`, `exosh`, `exo_compositor` | what one command has done |
+| `8` `SHIELD_QUESTION` | `exosh`, `exo_compositor` | a program that wants a file (see [File Tokens](../security/file-tokens.md)), in pieces of 56 bytes |
+| `9` `SHIELD_ANSWER` | the same | what the person has said |
+| `10` `SHIELD_DECISION` | the same | an answer that is kept, in pieces |
+| `11` `SHIELD_FORGET` | the same | whether it was taken back |
 
 The kernel says who asks: there is no token to steal.
 
 ## 6. What It Does Not Do
 
-- A backup program looks like a theft: it reads everything and sends it. It is held once, and `admin release` lets it go on.
+- A backup program looks like a theft: it reads everything and sends it. It is held once, and `admin release NUMBER always` settles it for this program. For a command of the system, that everybody may use for anything, there is no such answer.
 - A picture that becomes another noise, and keeps its beginning and its end, is not counted as spoiled. Its former content is kept all the same.
 - A file of a USB stick is known by its name, and only kept up to 1 MiB.
-- Copies of files are in memory: they are lost if the machine stops before a person has decided.
+- Copies of the files of a stick are in memory only. On the disk of the system they take at most seven parts out of eight of the room.
 - The model has learned from the commands of a test bench, not from years of use.
 - A program that relays a connection to a shell through pipes is not seen: only one that gives the connection itself.
 - Rules find known things. A new program that is not in them is only judged by what it does.
@@ -128,4 +138,4 @@ cargo test -p exo-shield --lib          # the rules, the model, and attacks on t
 python3 scripts/qemu/run_ngav_check.py --iso target/verify/compat.iso --disk target/verify/compat-disk.img
 ```
 
-The second one runs 27 attacks on a machine, four of them on a stick, with the only rights of whoever starts them, and checks that the files are back. `VAR-47` (`doors`) has a program try closed ports next to another one whose server is only away.
+The second one runs 27 attacks on a machine, four of them on a stick, with the only rights of whoever starts them, and checks that the files are back. It also cuts the power before a person has answered, three times. `VAR-47` (`doors`) has a program try closed ports next to another one whose server is only away.
