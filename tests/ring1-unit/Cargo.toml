@@ -22,8 +22,8 @@ exo-audio-drivers    = { path = "../../drivers/audio" }
 exo-os-drivers       = { path = "../../drivers" }
 exo-vfs-server     = { path = "../../servers/vfs_server" }
 exo-network-server = { path = "../../servers/network_server" }
-exo-shield         = { path = "../../servers/exo_shield" }
 exo-syscall-abi   = { path = "../../servers/syscall_abi" }
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+argon2.workspace = true

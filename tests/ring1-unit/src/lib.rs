@@ -7,8 +7,7 @@
 //! - `exo_fb_server::{protocol, framebuffer, surface_table, vt_console, cursor, desktop}`
 //! - `exo_input_server::{protocol, queue, subscribers}`
 //! - `exo_tty_server::protocol`
-//! - `exo_vfs_server::{mount_table, compat}`
-//! - `exo_shield::ml::trained_weights`
+//! - `exo_vfs_server::mount_table`
 
 #[cfg(test)]
 mod tests_ipc_router {
@@ -904,13 +903,9 @@ mod tests_init_server {
 #[cfg(test)]
 mod tests_crypto_server {
     use core::sync::atomic::Ordering;
+    use exo_crypto_server::derive;
     use exo_crypto_server::dispatch::{self, DispatchHooks, RUNTIME_PID};
     use exo_crypto_server::keystore::{self, KeyType, KEY_SIZE};
-    use exo_crypto_server::pki::{
-        self, Capabilities, Certificate, CertificateChain, CertificateType, RevocationReason,
-    };
-    use exo_crypto_server::tls::{self, TlsState};
-    use exo_crypto_server::tls_handler::{TLS_OP_COMPLETE_CLIENT, TLS_OP_RESPOND};
     use exo_crypto_server::verify::{
         self, VERIFY_OP_ABORT, VERIFY_OP_BEGIN, VERIFY_OP_FINAL, VERIFY_OP_UPDATE,
     };
@@ -918,11 +913,9 @@ mod tests_crypto_server {
         self, CryptoRequest, CRYPTO_DECRYPT, CRYPTO_DERIVE_KEY, CRYPTO_ENCRYPT, CRYPTO_ERR_ARGS,
         CRYPTO_ERR_AUTH, CRYPTO_ERR_CAP, CRYPTO_ERR_CRYPTO_FAULT, CRYPTO_ERR_KEY_INVALID,
         CRYPTO_HASH, CRYPTO_KEY_REVOKE, CRYPTO_KEY_ROTATE, CRYPTO_OK, CRYPTO_PROTOCOL_VERSION,
-        CRYPTO_RANDOM, CRYPTO_REQUEST_PAYLOAD_SIZE, CRYPTO_SIGN, CRYPTO_TLS_CLOSE,
-        CRYPTO_TLS_DECRYPT, CRYPTO_TLS_ENCRYPT, CRYPTO_TLS_HANDSHAKE, CRYPTO_TLS_INIT,
-        CRYPTO_VERIFY, PHOENIX_WAKE_ENTROPY,
+        CRYPTO_RANDOM, CRYPTO_REQUEST_PAYLOAD_SIZE, CRYPTO_SIGN, CRYPTO_VERIFY, PHOENIX_WAKE_ENTROPY,
     };
-    use exo_crypto_server::xchacha20::{self, NONCE_SIZE, TAG_SIZE};
+    use exo_crypto_server::xchacha20::{self, NONCE_SIZE, OVERHEAD, TAG_SIZE};
     use exo_syscall_abi::{
         ExoCapTokenWire, EXO_CAP_RIGHT_IPC_MANAGE, EXO_CAP_RIGHT_IPC_SEND,
         EXO_RESTRICT_NO_RING1_CRITICAL_IPC, EXO_RESTRICT_SANDBOX_FULL,
@@ -1005,33 +998,56 @@ mod tests_crypto_server {
         get_hw_random: exo_crypto_server::secure_random,
     };
 
+    /// What a client gives is not its key: another client, another use or another start of the server make another one.
     #[test]
-    fn test_hkdf_blake3_deterministic_and_non_zero() {
-        let mut out1 = [0u8; KEY_SIZE];
-        let mut out2 = [0u8; KEY_SIZE];
-        let mut out3 = [0u8; KEY_SIZE];
-        wire::derive_key_hkdf(b"master_key_material", &mut out1);
-        wire::derive_key_hkdf(b"master_key_material", &mut out2);
-        wire::derive_key_hkdf(b"other_key_material", &mut out3);
-        assert_eq!(out1, out2);
-        assert_ne!(out1, [0u8; KEY_SIZE]);
-        assert_ne!(out1, out3);
+    fn a_derived_key_is_bound_to_the_server_the_client_and_the_use() {
+        let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
+        let make = |material: &[u8], owner, key_type| derive::derive(material, owner, key_type, exo_crypto_server::secure_random).unwrap();
+        let key = make(b"material", 1, KeyType::Encryption);
+        assert_eq!(key, make(b"material", 1, KeyType::Encryption));
+        let others = [make(b"materiaL", 1, KeyType::Encryption), make(b"material", 2, KeyType::Encryption), make(b"material", 1, KeyType::Signing)];
+        assert!(!others.contains(&key) && key != [0; KEY_SIZE]);
+        derive::renew();
+        assert_ne!(key, make(b"material", 1, KeyType::Encryption));
+        derive::renew();
+        assert_eq!(derive::derive(b"material", 1, KeyType::Encryption, mock_failing_random), None);
     }
+
+    /// The same bytes as an encryption key and as the seed of a signature would tell about each other.
+    #[test]
+    fn a_key_has_one_use() {
+        let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
+        keystore::keystore_init();
+        let ask = |kind, payload: &[u8]| dispatch::handle_request_with(&make_request(13, kind, make_token(7, EXO_CAP_RIGHT_IPC_SEND), payload), &TEST_HOOKS_OK);
+        let [signs, encrypts] = [b"\x00same words", b"\x01same words"].map(|payload| ask(CRYPTO_DERIVE_KEY, payload).key_handle);
+        let with = |key: u32| [&key.to_le_bytes()[..], &4u16.to_le_bytes(), b"data"].concat();
+        assert_eq!(ask(CRYPTO_SIGN, &with(signs)).status, CRYPTO_OK);
+        let sealed = ask(CRYPTO_ENCRYPT, &with(encrypts));
+        assert_eq!(sealed.status, CRYPTO_OK);
+        let mut changed = [&encrypts.to_le_bytes()[..], &sealed.data_len.to_le_bytes(), &sealed.data[..sealed.data_len.into()]].concat();
+        assert_eq!(ask(CRYPTO_DECRYPT, &changed).data[..4], *b"data");
+        *changed.last_mut().unwrap() ^= 1;
+        assert_eq!(ask(CRYPTO_DECRYPT, &changed).status, CRYPTO_ERR_AUTH);
+        assert_eq!(ask(CRYPTO_ENCRYPT, &with(signs)).status, CRYPTO_ERR_KEY_INVALID);
+        assert_eq!(ask(CRYPTO_SIGN, &with(encrypts)).status, CRYPTO_ERR_KEY_INVALID);
+        assert_eq!(ask(CRYPTO_DERIVE_KEY, b"\x02no such use").status, CRYPTO_ERR_ARGS);
+        keystore::keystore_init();
+    }
+
 
     #[test]
     fn test_keystore_opaque_handles_owner_isolation_rotation_and_revocation() {
         let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
         keystore::keystore_init();
 
-        let mut derived = [0u8; KEY_SIZE];
-        wire::derive_key_hkdf(b"srv04-owner-42", &mut derived);
-        let handle = keystore::insert_key(&derived, KeyType::Derived, 42);
+        let derived = [0x24u8; KEY_SIZE];
+        let handle = keystore::insert_key(&derived, KeyType::Signing, 42);
         assert_ne!(handle, 0);
 
         // Correct owner can fetch key; foreign owner is rejected (CAP-01)
         let (fetched, kt) = keystore::get_key(handle, 42).expect("owner fetch");
         assert_eq!(fetched, derived);
-        assert_eq!(kt, KeyType::Derived);
+        assert_eq!(kt, KeyType::Signing);
         assert!(keystore::get_key(handle, 99).is_none());
 
         // Rotation replaces key material in place under the same generation-tagged handle
@@ -1047,7 +1063,7 @@ mod tests_crypto_server {
         // ABA protection: re-inserting into the recycled slot issues a distinct generation handle
         let mut new_handle = 0;
         for _ in 0..64 {
-            let h = keystore::insert_key(&derived, KeyType::Derived, 42);
+            let h = keystore::insert_key(&derived, KeyType::Signing, 42);
             if (h & 0xFF) == (handle & 0xFF) {
                 new_handle = h;
                 break;
@@ -1085,7 +1101,7 @@ mod tests_crypto_server {
         keystore::keystore_init();
 
         let key = [0xA5u8; KEY_SIZE];
-        let h_zero = keystore::insert_key(&key, KeyType::Master, 0);
+        let h_zero = keystore::insert_key(&key, KeyType::Encryption, 0);
         assert_ne!(h_zero, 0);
 
         // Owner 0 must NEVER act as a wildcard readable/rotatable/revocable by arbitrary callers
@@ -1098,57 +1114,36 @@ mod tests_crypto_server {
     }
 
     #[test]
-    fn test_xchacha20_empty_plaintext_tamper_and_reseed() {
-        let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
-        xchacha20::xchacha20_init();
-
-        let key = [0x33u8; KEY_SIZE];
-        let mut nonce_empty = [0u8; NONCE_SIZE];
-        let mut sealed_empty = [0u8; TAG_SIZE];
-        let n = xchacha20::xchacha20_seal(&key, &[], b"aad", &mut nonce_empty, &mut sealed_empty);
-        assert_eq!(n, TAG_SIZE);
-
-        let mut pt = [0xFFu8; 8];
-        // Valid 0-byte plaintext MUST return Some(0), never be confused with auth error
-        assert_eq!(
-            xchacha20::xchacha20_open(&key, &nonce_empty, &sealed_empty, b"aad", &mut pt),
-            Some(0)
-        );
-        // Wrong AAD MUST fail authentication with None
-        assert_eq!(
-            xchacha20::xchacha20_open(&key, &nonce_empty, &sealed_empty, b"bad", &mut pt),
-            None
-        );
-
-        // Non-empty encrypt/decrypt + tamper rejection + post-Phoenix reseed uniqueness
-        let msg = b"Exo-OS XChaCha20-Poly1305 AEAD";
-        let mut n1 = [0u8; NONCE_SIZE];
-        let mut c1 = [0u8; 64];
-        let len1 = xchacha20::xchacha20_seal(&key, msg, b"ctx", &mut n1, &mut c1);
-        assert_eq!(len1, msg.len() + TAG_SIZE);
-
-        let mut out = [0u8; 64];
-        assert_eq!(
-            xchacha20::xchacha20_open(&key, &n1, &c1[..len1], b"ctx", &mut out),
-            Some(msg.len())
-        );
-        assert_eq!(&out[..msg.len()], msg);
-
-        let mut tampered = c1;
-        tampered[0] ^= 0x01;
-        assert_eq!(
-            xchacha20::xchacha20_open(&key, &n1, &tampered[..len1], b"ctx", &mut out),
-            None
-        );
-        assert_eq!(&out[..msg.len()], &[0u8; 30]);
-
-        xchacha20::xchacha20_reseed_with_timestamp(0xDEAD_BEEF_CAFE_BABE, 987_654_321);
-        let mut n2 = [0u8; NONCE_SIZE];
-        let mut c2 = [0u8; 64];
-        let len2 = xchacha20::xchacha20_seal(&key, msg, b"ctx", &mut n2, &mut c2);
-        assert_eq!(len2, len1);
-        assert_ne!(n1, n2);
-        assert_ne!(&c1[..len1], &c2[..len2]);
+    fn what_is_sealed_opens_only_as_it_was() {
+        const KEY: [u8; KEY_SIZE] = [0x33; KEY_SIZE];
+        let random = exo_crypto_server::secure_random;
+        let mut out = [0xFFu8; 64];
+        for message in [&b""[..], b"Exo-OS XChaCha20-Poly1305 AEAD"] {
+            let mut sealed = [0u8; 80];
+            let size = xchacha20::seal(&KEY, message, b"use", random, &mut sealed).expect("room");
+            assert_eq!(size, message.len() + OVERHEAD);
+            let sealed = &mut sealed[..size];
+            // An empty message is not an error.
+            assert_eq!(xchacha20::open(&KEY, sealed, b"use", &mut out), Some(message.len()));
+            assert_eq!(&out[..message.len()], message);
+            assert_eq!(xchacha20::open(&KEY, sealed, b"another use", &mut out), None);
+            assert!(out[..message.len()].iter().all(|&byte| byte == 0));
+            // The nonce, the text and the tag.
+            for at in 0..size {
+                sealed[at] ^= 1;
+                assert_eq!(xchacha20::open(&KEY, sealed, b"use", &mut out), None, "byte {at}");
+                sealed[at] ^= 1;
+            }
+            (0..size).for_each(|short| assert_eq!(xchacha20::open(&KEY, &sealed[..short], b"use", &mut out), None));
+        }
+        let mut nonces = std::collections::BTreeSet::new();
+        for _ in 0..1000 {
+            let mut sealed = [0u8; OVERHEAD];
+            xchacha20::seal(&KEY, b"", b"", random, &mut sealed).expect("room");
+            assert!(nonces.insert(sealed[..NONCE_SIZE].to_vec()));
+        }
+        assert_eq!(xchacha20::seal(&KEY, b"text", b"", mock_failing_random, &mut out), None);
+        assert_eq!(xchacha20::seal(&KEY, b"text", b"", random, &mut out[..OVERHEAD + 3]), None);
     }
 
     #[test]
@@ -1267,7 +1262,6 @@ mod tests_crypto_server {
         let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
         RUNTIME_PID.store(10, Ordering::Release);
         keystore::keystore_init();
-        tls::tls_init();
         tls_server_key::revoke_all();
         REPORTED.lock().unwrap().clear();
         IN_QUARANTINE.store(0, Ordering::Relaxed);
@@ -1326,7 +1320,6 @@ mod tests_crypto_server {
         let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
         RUNTIME_PID.store(10, Ordering::Release);
         keystore::keystore_init();
-        xchacha20::xchacha20_init();
 
         // Derive key with token OID 101 as PID 13
         let r_der = dispatch::handle_request_with(
@@ -1434,7 +1427,7 @@ mod tests_crypto_server {
         let key_handle = r_der.key_handle;
         let owner = exo_crypto_server::owners::of_process(13, &TEST_HOOKS_OK).expect("it runs");
         let (seed, _) = keystore::get_key(key_handle, owner).expect("key exists");
-        let pubkey = pki::public_key_from_seed(&seed);
+        let pubkey = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
 
         let message = b"ExoShield signed update payload v2";
         let mut sign_pay = [0u8; 6 + 64];
@@ -1525,144 +1518,19 @@ mod tests_crypto_server {
     }
 
     #[test]
-    fn test_exoipc_kx_complete_client_reachable_anti_replay_and_error_cleanup() {
-        let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
-        RUNTIME_PID.store(10, Ordering::Release);
-        tls::tls_init();
-
-        let tok_c = make_token(301, EXO_CAP_RIGHT_IPC_SEND);
-        let tok_s = make_token(302, EXO_CAP_RIGHT_IPC_SEND);
-
-        // 1. Client (PID 13) initiates ExoIPC-KX handshake
-        let r_init = dispatch::handle_request_with(
-            &make_request(13, CRYPTO_TLS_INIT, tok_c, &15u32.to_le_bytes()),
-            &TEST_HOOKS_OK,
-        );
-        assert_eq!(r_init.status, CRYPTO_OK);
-        assert_eq!(r_init.data_len, 67);
-        let client_handle = r_init.key_handle;
-        let client_hello = &r_init.data[..67];
-
-        // 2. Server (PID 15) responds using framed TLS_OP_RESPOND
-        let mut resp_pay = [0u8; 7 + 67];
-        resp_pay[0] = TLS_OP_RESPOND;
-        resp_pay[1..5].copy_from_slice(&13u32.to_le_bytes());
-        resp_pay[5..7].copy_from_slice(&67u16.to_le_bytes());
-        resp_pay[7..74].copy_from_slice(client_hello);
-        let r_resp = dispatch::handle_request_with(
-            &make_request(15, CRYPTO_TLS_HANDSHAKE, tok_s, &resp_pay),
-            &TEST_HOOKS_OK,
-        );
-        assert_eq!(r_resp.status, CRYPTO_OK);
-        assert_eq!(r_resp.data_len, 67);
-        let server_handle = r_resp.key_handle;
-        let server_hello = &r_resp.data[..67];
-
-        // 3. Client (PID 13) completes handshake via TLS_OP_COMPLETE_CLIENT (74 bytes;
-        //    previously intercepted by raw ClientHello check!)
-        let mut comp_pay = [0u8; 7 + 67];
-        comp_pay[0] = TLS_OP_COMPLETE_CLIENT;
-        comp_pay[1..5].copy_from_slice(&client_handle.to_le_bytes());
-        comp_pay[5..7].copy_from_slice(&67u16.to_le_bytes());
-        comp_pay[7..74].copy_from_slice(server_hello);
-        let r_comp = dispatch::handle_request_with(
-            &make_request(13, CRYPTO_TLS_HANDSHAKE, tok_c, &comp_pay),
-            &TEST_HOOKS_OK,
-        );
-        assert_eq!(r_comp.status, CRYPTO_OK);
-        assert_eq!(tls::session_state(client_handle), Some(TlsState::Verified));
-        assert_eq!(tls::session_state(server_handle), Some(TlsState::Verified));
-
-        // 4. Client encrypts record -> Server decrypts -> replay rejected!
-        let msg = b"ExoIPC-KX protected control frame";
-        let mut enc_pay = [0u8; 6 + 64];
-        enc_pay[0..4].copy_from_slice(&client_handle.to_le_bytes());
-        enc_pay[4..6].copy_from_slice(&(msg.len() as u16).to_le_bytes());
-        enc_pay[6..6 + msg.len()].copy_from_slice(msg);
-        let r_enc = dispatch::handle_request_with(
-            &make_request(13, CRYPTO_TLS_ENCRYPT, tok_c, &enc_pay[..6 + msg.len()]),
-            &TEST_HOOKS_OK,
-        );
-        assert_eq!(r_enc.status, CRYPTO_OK);
-        let wire_len = r_enc.data_len as usize;
-        assert_eq!(wire_len, NONCE_SIZE + msg.len() + TAG_SIZE);
-
-        let mut dec_pay = [0u8; 6 + 128];
-        dec_pay[0..4].copy_from_slice(&server_handle.to_le_bytes());
-        dec_pay[4..6].copy_from_slice(&(wire_len as u16).to_le_bytes());
-        dec_pay[6..6 + wire_len].copy_from_slice(&r_enc.data[..wire_len]);
-        let r_dec = dispatch::handle_request_with(
-            &make_request(15, CRYPTO_TLS_DECRYPT, tok_s, &dec_pay[..6 + wire_len]),
-            &TEST_HOOKS_OK,
-        );
-        assert_eq!(r_dec.status, CRYPTO_OK);
-        assert_eq!(&r_dec.data[..r_dec.data_len as usize], msg);
-
-        // Strict anti-replay: submitting the same record a second time MUST fail
-        let r_replay = dispatch::handle_request_with(
-            &make_request(15, CRYPTO_TLS_DECRYPT, tok_s, &dec_pay[..6 + wire_len]),
-            &TEST_HOOKS_OK,
-        );
-        assert_eq!(r_replay.status, CRYPTO_ERR_AUTH);
-
-        // Foreign PID 99 cannot close or use PID 13's session
-        let tok_other = make_token(399, EXO_CAP_RIGHT_IPC_SEND);
-        assert_eq!(
-            dispatch::handle_request_with(
-                &make_request(99, CRYPTO_TLS_CLOSE, tok_other, &client_handle.to_le_bytes()),
-                &TEST_HOOKS_OK,
-            )
-            .status,
-            CRYPTO_ERR_KEY_INVALID
-        );
-
-        // Failed handshake cleans up session slot immediately (no ACTIVE_SESSION_COUNT leak)
-        let active_before = tls::active_session_count();
-        let (bad_h, _) = tls::tls_handshake_initiate(13, 15);
-        assert_ne!(bad_h, 0);
-        assert_eq!(tls::active_session_count(), active_before + 1);
-        let mut bad_server_hello = [0u8; 67];
-        bad_server_hello[0] = 2;
-        bad_server_hello[1..3].copy_from_slice(&0xE701u16.to_le_bytes());
-        // All-zero X25519 public key -> neutral point rejected per RFC 7748 §6
-        assert!(!tls::tls_handshake_complete_client(bad_h, 13, &bad_server_hello));
-        assert_eq!(tls::active_session_count(), active_before);
-
-        assert_eq!(
-            dispatch::handle_request_with(
-                &make_request(13, CRYPTO_TLS_CLOSE, tok_c, &client_handle.to_le_bytes()),
-                &TEST_HOOKS_OK,
-            )
-            .status,
-            CRYPTO_OK
-        );
-        assert_eq!(
-            dispatch::handle_request_with(
-                &make_request(15, CRYPTO_TLS_CLOSE, tok_s, &server_handle.to_le_bytes()),
-                &TEST_HOOKS_OK,
-            )
-            .status,
-            CRYPTO_OK
-        );
-    }
-
-    #[test]
     fn test_dispatch_phoenix_wake_entropy_auth_and_full_teardown() {
         let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
         RUNTIME_PID.store(10, Ordering::Release);
         keystore::keystore_init();
-        tls::tls_init();
         verify::clear_all_verify_contexts();
 
         let user_tok = make_token(400, EXO_CAP_RIGHT_IPC_SEND);
         let kernel_tok = make_token(401, EXO_CAP_RIGHT_IPC_SEND | EXO_CAP_RIGHT_IPC_MANAGE);
 
-        // Populate pre-Phoenix keystore key, ExoIPC-KX session, and verify context
+        // Populate pre-Phoenix keystore key and verify context
         let key_h = keystore::insert_key(&[0x77u8; KEY_SIZE], KeyType::Encryption, 13);
-        let (sess_h, _) = tls::tls_handshake_initiate(13, 15);
         let ver_h = verify::alloc_verify_context(13, [0x11u8; 32], [0x22u8; 64], 32);
         assert_ne!(key_h, 0);
-        assert_ne!(sess_h, 0);
         assert_ne!(ver_h, 0);
 
         let mut wake_pay = [0u8; 16];
@@ -1701,84 +1569,7 @@ mod tests_crypto_server {
         assert_eq!(r_wake.status, CRYPTO_OK);
         assert_eq!(r_wake.data_len, 8);
         assert!(keystore::get_key(key_h, 13).is_none());
-        assert_eq!(tls::active_session_count(), 0);
         assert!(!verify::append_verify_context(ver_h, 13, b"x"));
-    }
-
-    #[test]
-    fn test_pki_root_forgery_rejected_chain_validation_and_crl_no_hole_skip() {
-        let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
-        pki::pki_init();
-        let trusted_root = pki::root_certificate().expect("PKI initialized");
-        assert!(pki::verify_certificate(&trusted_root));
-
-        // Attacker crafts a self-signed CertificateType::Root with their own keypair -> MUST FAIL
-        let attacker_priv = [0x42u8; 32];
-        let mut forged_root = Certificate::empty();
-        forged_root.cert_id = [0x99u8; pki::CERT_ID_SIZE];
-        forged_root.issuer_id = [0u8; pki::CERT_ID_SIZE];
-        forged_root.subject_id = [0x99u8; pki::CERT_ID_SIZE];
-        forged_root.public_key = pki::public_key_from_seed(&attacker_priv);
-        forged_root.not_before_tsc = trusted_root.not_before_tsc;
-        forged_root.not_after_tsc = trusted_root.not_after_tsc;
-        forged_root.cert_type = CertificateType::Root as u8;
-        forged_root.capabilities = Capabilities::SIGN_CERTIFICATES;
-        forged_root.serial = 9999;
-        let mut tbs = [0u8; 256];
-        let tbs_len = pki::certificate_message(&forged_root, &mut tbs);
-        forged_root.signature = pki::sign_data(&attacker_priv, &tbs[..tbs_len]);
-
-        assert!(!pki::verify_certificate(&forged_root));
-        assert!(!pki::register_certificate(&forged_root));
-
-        // Legitimate Root -> Intermediate -> Leaf chain validates cleanly
-        let inter_priv = [0x24u8; 32];
-        let mut inter = Certificate::empty();
-        inter.cert_id = [1u8; pki::CERT_ID_SIZE];
-        inter.issuer_id = trusted_root.subject_id;
-        inter.subject_id = [1u8; pki::CERT_ID_SIZE];
-        inter.public_key = pki::public_key_from_seed(&inter_priv);
-        inter.not_before_tsc = trusted_root.not_before_tsc;
-        inter.not_after_tsc = trusted_root.not_after_tsc;
-        inter.cert_type = CertificateType::Intermediate as u8;
-        inter.capabilities = Capabilities::SIGN_CERTIFICATES;
-        inter.serial = 100;
-        let inter_len = pki::certificate_message(&inter, &mut tbs);
-        inter.signature = pki::root_sign(&tbs[..inter_len]).expect("root sign");
-
-        let leaf_priv = [0x36u8; 32];
-        let mut leaf = Certificate::empty();
-        leaf.cert_id = [2u8; pki::CERT_ID_SIZE];
-        leaf.issuer_id = inter.subject_id;
-        leaf.subject_id = [2u8; pki::CERT_ID_SIZE];
-        leaf.public_key = pki::public_key_from_seed(&leaf_priv);
-        leaf.not_before_tsc = trusted_root.not_before_tsc;
-        leaf.not_after_tsc = trusted_root.not_after_tsc;
-        leaf.cert_type = CertificateType::Leaf as u8;
-        leaf.capabilities = Capabilities::CRYPTO_ENCRYPT;
-        leaf.serial = 200;
-        let leaf_len = pki::certificate_message(&leaf, &mut tbs);
-        leaf.signature = pki::sign_data(&inter_priv, &tbs[..leaf_len]);
-
-        let mut chain = CertificateChain::new();
-        assert!(chain.add(leaf));
-        assert!(chain.add(inter));
-        assert!(chain.add(trusted_root));
-        assert!(pki::validate_chain(&chain));
-
-        // Forged chain anchored at attacker root MUST FAIL
-        let mut forged_chain = CertificateChain::new();
-        assert!(forged_chain.add(forged_root));
-        assert!(!pki::validate_chain(&forged_chain));
-
-        // CRL hole-skipping regression: unrevoking an earlier slot must NOT hide later active revocations
-        assert!(pki::revoke_certificate(7001, RevocationReason::KeyCompromise));
-        assert!(pki::revoke_certificate(7002, RevocationReason::KeyCompromise));
-        assert!(pki::unrevoke_certificate(7001));
-        assert!(!pki::is_revoked(7001));
-        assert!(pki::is_revoked(7002));
-        assert!(pki::unrevoke_certificate(7002));
-        assert!(!pki::is_revoked(7002));
     }
 
     fn tls13_server_cv_message(hash_len: usize) -> Vec<u8> {
@@ -1912,10 +1703,90 @@ mod tests_crypto_server {
 }
 
 #[cfg(test)]
+mod tests_administrator {
+    use argon2::Block;
+    use exo_init_server::admin::{read_request, Record, Tries, BLOCKS, LONGEST};
+    use exo_init_server::protocol::{authorize_request, INIT_MSG_ADMIN_RUN, INIT_MSG_ADMIN_SET};
+    use exo_syscall_abi as syscall;
+
+    fn memory() -> Vec<Block> {
+        vec![Block::default(); BLOCKS]
+    }
+
+    #[test]
+    fn only_the_right_password_is_accepted() {
+        let mut memory = memory();
+        let record = Record::new(b"correct horse", [7; 16], &mut memory).unwrap();
+        assert!(record.accepts(b"correct horse", &mut memory));
+        for wrong in [&b""[..], b"correct hors", b"correct horse ", b"Correct horse", b"correct horse\0"] {
+            assert!(!record.accepts(wrong, &mut memory), "{wrong:?}");
+        }
+        // Two machines with the same password do not have the same file.
+        assert_ne!(record.hash, Record::new(b"correct horse", [8; 16], &mut memory).unwrap().hash);
+        assert_eq!(Record::new(b"short", [7; 16], &mut memory), None);
+        assert_eq!(Record::new(&[b'a'; LONGEST + 1], [7; 16], &mut memory), None);
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_a_password() {
+        let record = Record { salt: [1; 16], hash: [2; 32] };
+        let bytes = record.to_bytes();
+        assert_eq!(Record::from_bytes(&bytes), Some(record));
+        assert_eq!(Record::from_bytes(&bytes[..55]), None);
+        assert_eq!(Record::from_bytes(&[0; 56]), None);
+        assert_eq!(Record::from_bytes(&[]), None);
+    }
+
+    /// Someone tries one password after the other, as fast as the answers come.
+    #[test]
+    fn guesses_take_longer_and_longer() {
+        let mut tries = Tries::new();
+        let (mut now, mut done) = (1_000, 0);
+        while now < 24 * 3_600_000 {
+            match tries.may_try(now) {
+                Ok(()) => {
+                    done += 1;
+                    tries.note(false, now);
+                }
+                Err(wait) => now += wait,
+            }
+        }
+        assert!(done < 300, "{done} in a day");
+        // The right one counts at once, and forgives the others.
+        tries.note(true, now);
+        assert_eq!(tries.may_try(now), Ok(()));
+        tries.note(false, u64::MAX - 1);
+    }
+
+    #[test]
+    fn a_request_that_lies_about_its_size_is_refused() {
+        let mut payload = [0u8; 192];
+        payload[..11].copy_from_slice(b"\x04pass/bin/l");
+        payload[11] = b's';
+        assert_eq!(read_request(&payload), Some((&b"pass"[..], &b"/bin/ls"[..])));
+        payload[0] = 192;
+        assert_eq!(read_request(&payload), None);
+        payload[0] = 191;
+        assert!(read_request(&payload).is_some_and(|(password, command)| password.len() == 191 && command.is_empty()));
+        assert_eq!(read_request(&[]), None);
+    }
+
+    #[test]
+    fn only_the_shell_of_the_console_may_ask() {
+        for kind in [INIT_MSG_ADMIN_SET, INIT_MSG_ADMIN_RUN] {
+            assert_eq!(authorize_request(70, syscall::SVC_EXOSH, 0, kind), Ok(()));
+            for class in (0..=30).filter(|&class| class != syscall::SVC_EXOSH) {
+                assert_eq!(authorize_request(70, class, 0, kind), Err(syscall::EPERM), "{class}");
+            }
+            // Not even it, once it has given up rights.
+            assert_eq!(authorize_request(70, syscall::SVC_EXOSH, 1 << 5, kind), Err(syscall::EPERM));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests_vfs_server {
-    use exo_vfs_server::mount_table::{
-        check_vfs_write_access, fnv32, parse_and_mount, FsType, MountTable,
-    };
+    use exo_vfs_server::mount_table::{fnv32, parse_and_mount, FsType, MountTable};
 
     #[test]
     fn test_fnv32_distinct_pseudo_fs() {
@@ -1950,7 +1821,7 @@ mod tests_vfs_server {
     }
 
     #[test]
-    fn test_parse_and_mount_wire_payload_and_write_guard() {
+    fn test_parse_and_mount_wire_payload() {
         let mut t = MountTable::new();
         assert_eq!(parse_and_mount(&mut t, &[0u8; 5]), Err(exo_syscall_abi::EINVAL));
 
@@ -1962,25 +1833,6 @@ mod tests_vfs_server {
         let (_, out_blob) = parse_and_mount(&mut t, &payload).expect("valid mount");
         assert_eq!(out_blob, blob);
         assert_eq!(t.find_by_path(b"/").unwrap().root_blob, blob);
-
-        assert!(check_vfs_write_access(1));
-        // FIX-10: static PID 5 and Ring 3 PID >= 10 must NOT bypass VFS write access.
-        assert!(!check_vfs_write_access(5));
-        assert!(!check_vfs_write_access(10));
-        assert!(!check_vfs_write_access(25));
-        assert!(!check_vfs_write_access(3));
-        assert!(!check_vfs_write_access(7));
-        assert!(exo_vfs_server::mount_table::check_vfs_write_access_with_class(
-            14,
-            exo_syscall_abi::SVC_VFS_SERVER
-        ));
-        assert!(!exo_vfs_server::mount_table::check_vfs_write_access_with_class(
-            25,
-            exo_syscall_abi::SVC_UNKNOWN
-        ));
-        assert!(exo_vfs_server::mount_table::is_safe_vfs_path(b"/tmp/safe.txt"));
-        assert!(!exo_vfs_server::mount_table::is_safe_vfs_path(b"/tmp/../etc/shadow"));
-        assert!(!exo_vfs_server::mount_table::is_safe_vfs_path(b"relative/path"));
     }
 }
 
@@ -2023,27 +1875,8 @@ mod tests_network_server_security {
 }
 
 #[cfg(test)]
-mod tests_exo_shield_weights {
-    use exo_shield::ml::trained_weights;
-
-    #[test]
-    fn test_binary_weights_asset_decoded_faithfully() {
-        assert_eq!(trained_weights::TRAINED_MLP_VERSION, 2);
-        assert_eq!(trained_weights::TRAINED_MLP_CHECKSUM, 0x7EB2_EAD4_B180_D76D);
-        assert_eq!(trained_weights::FEATURE_MAX[0], 100);
-        assert_eq!(trained_weights::MLP_W1[0], -16311);
-        assert_eq!(trained_weights::IF_NODE_THRESHOLD[503], 1);
-    }
-}
-
-#[cfg(test)]
 mod tests_security_p0_p1 {
     use exo_ipc_router::router;
-    use exo_shield::{engine, ipc_gate, sandbox};
-    use std::sync::Mutex;
-
-    static SHIELD_SEC_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn var01_ipc_router_stamps_authenticated_sender_pid() {
         let mut forged = [0u8; 32];
@@ -2056,86 +1889,6 @@ mod tests_security_p0_p1 {
         let len = router::stamp_routed_payload(25, &forged, &mut out).expect("stamped");
         assert_eq!(len, forged.len());
         assert_eq!(u32::from_le_bytes([out[0], out[1], out[2], out[3]]), 25);
-    }
-
-    #[test]
-    fn var07_exo_shield_cap_precedence_and_no_pid_le2_bypass() {
-        let _guard = SHIELD_SEC_LOCK.lock().unwrap();
-        ipc_gate::policy_init();
-
-        const QUARANTINE_CMD: u32 = 2;
-        const POLICY_UPDATE: u32 = 4;
-        const SHIELD_ERR_CAP: u32 = 5;
-
-        // (a) Caller PID 25 WITH a valid ExoCapTokenWire at payload[172..192]
-        // MUST succeed (NOT blocked prematurely by WILDCARD_PID -> Deny).
-        let mut payload = [0u8; 192];
-        payload[172..192].fill(0xA5);
-        let ok_q = ipc_gate::authorize_ipc_request(25, QUARANTINE_CMD, &payload, |_| true);
-        assert_eq!(ok_q.err_status, None);
-        let ok_p = ipc_gate::authorize_ipc_request(25, POLICY_UPDATE, &payload, |_| true);
-        assert_eq!(ok_p.err_status, None);
-
-        // (b) Caller PID 2 (and PID 1) WITHOUT a valid ExoCapTokenWire
-        // MUST be rejected with SHIELD_ERR_CAP (5).
-        let empty_payload = [0u8; 192];
-        let deny_pid2 =
-            ipc_gate::authorize_ipc_request(2, QUARANTINE_CMD, &empty_payload, |_| false);
-        assert_eq!(deny_pid2.err_status, Some(SHIELD_ERR_CAP));
-        let deny_pid1 =
-            ipc_gate::authorize_ipc_request(1, QUARANTINE_CMD, &empty_payload, |_| false);
-        assert_eq!(deny_pid1.err_status, Some(SHIELD_ERR_CAP));
-    }
-
-    #[test]
-    fn var09_ipc_violation_burst_escalates_to_quarantine_then_kill() {
-        let _guard = SHIELD_SEC_LOCK.lock().unwrap();
-        engine::realtime_init();
-        let pid = 409u32;
-        engine::reset_violation_escalation(pid);
-
-        let (_, a1) = engine::record_violation_escalation(pid, engine::ThreatLevel::High);
-        let (_, a2) = engine::record_violation_escalation(pid, engine::ThreatLevel::High);
-        let (_, a3) = engine::record_violation_escalation(pid, engine::ThreatLevel::High);
-        let (_, a4) = engine::record_violation_escalation(pid, engine::ThreatLevel::High);
-        let (_, a5) = engine::record_violation_escalation(pid, engine::ThreatLevel::High);
-
-        assert_eq!(a1 as u8, engine::ContainmentAction::Throttle as u8);
-        assert_eq!(a2 as u8, engine::ContainmentAction::Throttle as u8);
-        assert_eq!(a3 as u8, engine::ContainmentAction::Quarantine as u8);
-        assert_eq!(a4 as u8, engine::ContainmentAction::Quarantine as u8);
-        assert_eq!(a5 as u8, engine::ContainmentAction::Kill as u8);
-
-        // Also confirm default realtime EventFilter matches EventType::Ipc at High severity.
-        let ev = engine::MonitoredEvent {
-            pid,
-            event_type: engine::EventType::Ipc,
-            opcode: 0,
-            arg0: 4,
-            arg1: 0,
-            timestamp: 100,
-            severity: engine::ThreatLevel::High,
-        };
-        let res = engine::submit_event(&ev, 100);
-        assert!(res.action as u8 >= engine::FilterAction::Alert as u8);
-        engine::reset_violation_escalation(pid);
-    }
-
-    #[test]
-    fn var10_quarantine_container_manager_handles_beyond_8_and_overflow() {
-        let _guard = SHIELD_SEC_LOCK.lock().unwrap();
-        sandbox::container::container_manager_init();
-
-        // Fill well past the old MAX_CONTAINERS=8 and even beyond new MAX_CONTAINERS=64.
-        for pid in 101u32..=170u32 {
-            assert!(
-                sandbox::quarantine_pid(pid),
-                "quarantine_pid({pid}) must never silently fail on container overflow"
-            );
-            assert!(sandbox::is_pid_quarantined(pid));
-        }
-        // Latest PID (170) is actively quarantined and denied arbitrary syscalls.
-        assert!(!sandbox::quarantine_allows_syscall(170, 59));
     }
 }
 
@@ -2580,430 +2333,6 @@ mod tests_memory_server {
         assert_eq!(hb.status, 0);
         assert_eq!(hb.handle, 5);
         assert_eq!(hb.value0, SERVER_ENDPOINT_ID);
-    }
-}
-
-#[cfg(test)]
-mod tests_exo_shield_hardening {
-    use exo_shield::{behavioral, engine, forensics, hooks, ipc_gate, ml, network, sandbox, signatures};
-    use std::sync::Mutex;
-
-    static HARDEN_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn test_ipc_gate_fail_closed_parsing_rate_limit_and_audit() {
-        let _g = HARDEN_LOCK.lock().unwrap();
-        ipc_gate::policy_init();
-        ipc_gate::audit_init();
-
-        const SCAN_REQUEST: u32 = 0;
-        const EVENT_REPORT: u32 = 1;
-        const QUARANTINE_CMD: u32 = 2;
-        const THREAT_QUERY: u32 = 3;
-        const SHIELD_ERR_ARGS: u32 = 1;
-        const SHIELD_ERR_BUSY: u32 = 2;
-
-        // Truncated payloads and target_pid == 0 must fail closed as Malformed (SHIELD_ERR_ARGS).
-        let trunc_scan = ipc_gate::authorize_ipc_request(42, SCAN_REQUEST, &[1, 2], |_| true);
-        assert_eq!(trunc_scan.err_status, Some(SHIELD_ERR_ARGS));
-        let pid0_scan = ipc_gate::authorize_ipc_request(42, SCAN_REQUEST, &[0, 0, 0, 0], |_| true);
-        assert_eq!(pid0_scan.err_status, Some(SHIELD_ERR_ARGS));
-        let pid0_event = ipc_gate::authorize_ipc_request(42, EVENT_REPORT, &[0, 0, 0, 0], |_| true);
-        assert_eq!(pid0_event.err_status, Some(SHIELD_ERR_ARGS));
-        let pid0_query = ipc_gate::authorize_ipc_request(42, THREAT_QUERY, &[1, 0, 0, 0, 0], |_| true);
-        assert_eq!(pid0_query.err_status, Some(SHIELD_ERR_ARGS));
-
-        // Privileged capability path is still rate-limited (200/window); 201st returns SHIELD_ERR_BUSY.
-        let mut cap_payload = [0u8; 192];
-        cap_payload[172..192].fill(0x77);
-        for i in 0..200 {
-            let dec = ipc_gate::authorize_ipc_request(77, QUARANTINE_CMD, &cap_payload, |_| true);
-            assert_eq!(dec.err_status, None, "privileged req {} should pass", i);
-        }
-        let limited = ipc_gate::authorize_ipc_request(77, QUARANTINE_CMD, &cap_payload, |_| true);
-        assert_eq!(limited.err_status, Some(SHIELD_ERR_BUSY));
-
-        // Audit: msg_type == 0 (SCAN_REQUEST) is filterable, self-IPC is not double-counted,
-        // rate-limited events (result == 2) are counted, and export produces exact 40-byte LE entries.
-        ipc_gate::record_audit(ipc_gate::AuditEntry {
-            src_pid: 50,
-            dst_pid: 50,
-            msg_type: 0,
-            action: 0,
-            rule_id: 1,
-            reply_nonce: 0,
-            result: 0,
-            _pad: [0; 2],
-            timestamp: 1000,
-        });
-        ipc_gate::record_audit(ipc_gate::AuditEntry {
-            src_pid: 50,
-            dst_pid: 10,
-            msg_type: 2,
-            action: 2,
-            rule_id: 2,
-            reply_nonce: 0,
-            result: 2,
-            _pad: [0; 2],
-            timestamp: 2000,
-        });
-        let mut by_pid = [ipc_gate::AuditEntry::empty(); 8];
-        assert_eq!(ipc_gate::query_audit(50, &mut by_pid).written, 2);
-        let filter_scan = ipc_gate::AuditFilter {
-            msg_type: 0, // exact SCAN_REQUEST, NOT wildcard!
-            ..ipc_gate::AuditFilter::default()
-        };
-        assert_eq!(ipc_gate::query_audit_filtered(&filter_scan, &mut by_pid).written, 1);
-        assert_eq!(by_pid[0].msg_type, 0);
-        let stats = ipc_gate::get_audit_stats();
-        assert_eq!(stats.rate_limited, 1);
-        let mut export_buf = [0u8; 128];
-        let written = ipc_gate::export_audit(&ipc_gate::AuditFilter::default(), &mut export_buf);
-        assert_eq!(written, 16 + 80); // 16-byte header + 2 entries * 40 bytes
-        assert_eq!(
-            u32::from_le_bytes([export_buf[16], export_buf[17], export_buf[18], export_buf[19]]),
-            50
-        );
-    }
-
-    #[test]
-    fn test_sandbox_non_evictable_quarantine_canonical_fs_and_net_isolation() {
-        let _g = HARDEN_LOCK.lock().unwrap();
-        sandbox::sandbox_init();
-
-        // Quarantine 70 PIDs (> MAX_CONTAINERS=64): earliest PID 201 MUST remain quarantined and fail-closed.
-        for pid in 201u32..=270u32 {
-            assert!(sandbox::quarantine_pid(pid));
-        }
-        assert!(sandbox::is_pid_quarantined(201));
-        assert!(sandbox::is_pid_quarantined(270));
-        assert!(!sandbox::quarantine_allows_syscall(201, 59));
-        assert!(!sandbox::quarantine_allows_syscall(270, 59));
-        assert!(sandbox::release_quarantine(201));
-        assert!(!sandbox::is_pid_quarantined(201));
-        assert!(sandbox::is_pid_quarantined(270));
-
-        // Path canonicalization blocks traversal and duplicate slashes; DP glob resists ReDoS.
-        let mut fs = sandbox::fs_restriction::FsRestrictionConfig::new(
-            sandbox::fs_restriction::FsPolicy::BlacklistFirst,
-            sandbox::fs_restriction::AccessMode::new(sandbox::fs_restriction::AccessMode::ALL),
-        );
-        let denied_rule = sandbox::fs_restriction::PathEntry::from_bytes(
-            b"/etc/**",
-            sandbox::fs_restriction::AccessMode::new(sandbox::fs_restriction::AccessMode::ALL),
-        )
-        .unwrap();
-        let read_mode =
-            sandbox::fs_restriction::AccessMode::new(sandbox::fs_restriction::AccessMode::READ);
-        assert!(fs.add_blacklist(denied_rule));
-        assert!(!fs.check_access(b"/tmp/../etc/shadow", read_mode));
-        assert!(!fs.check_access(b"//etc//./shadow", read_mode));
-        assert!(!fs.check_access(b"/etc/shadow\0/tmp/ok", read_mode));
-        assert!(fs.check_access(b"/tmp/safe.txt", read_mode));
-        assert!(!sandbox::fs_restriction::PathMatcher::matches(
-            b"a*a*a*a*a*a*a*a*b",
-            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"
-        ));
-
-        // NetIsolationConfig deny-all fails closed; BandwidthLimit rejection does not poison bucket.
-        let net = sandbox::net_isolation::NetIsolationConfig::new_deny_all();
-        assert!(!net.is_port_allowed(80));
-        assert!(!net.is_host_allowed(b"example.com"));
-        let bw = sandbox::net_isolation::BandwidthLimit::new(500, 1_000);
-        assert!(!bw.check_and_account(1_000, 100));
-        assert!(bw.check_and_account(400, 100));
-
-        // SyscallFilterProfile ring-buffer recency stays accurate after wraparound (> 32 entries).
-        let mut sf = sandbox::syscall_filter::SyscallFilterProfile::new(
-            300,
-            sandbox::syscall_filter::SyscallBitmap::deny_all(),
-            0, // 0 = threshold disabled
-        );
-        for i in 0u64..70 {
-            assert!(!sf.record_violation(100 + i as u16, i));
-        }
-        let latest = sf.get_violation(0).expect("latest violation");
-        assert_eq!(latest.syscall_nr(), 169);
-    }
-
-    #[test]
-    fn test_hooks_overflow_uaf_exec_net_and_native_syscalls() {
-        let _g = HARDEN_LOCK.lock().unwrap();
-        hooks::mem_hooks_init();
-        hooks::exec_hooks_init();
-        hooks::net_hooks_init();
-        hooks::syscall_hooks_init();
-
-        // Memory hooks: canary intact -> Some(false); corrupted canary -> Some(true); UAF checks PID.
-        hooks::memory_hooks::post_alloc_monitor(500, 0x1000_0000, 64, 0);
-        assert_eq!(hooks::memory_hooks::detect_buffer_overflow(500, 0x1000_0000), Some(false));
-        assert!(hooks::memory_hooks::update_allocation_canary(500, 0x1000_0000, 0x4141_4141));
-        assert_eq!(hooks::memory_hooks::detect_buffer_overflow(500, 0x1000_0000), Some(true));
-        hooks::memory_hooks::record_free(500, 0x1000_0000);
-        assert!(hooks::memory_hooks::detect_use_after_free(500, 0x1000_0010).is_some());
-        assert!(hooks::memory_hooks::detect_use_after_free(501, 0x1000_0010).is_none());
-
-        // Exec hooks: unknown action fails closed to Deny; cyclic parent does not infinite-loop.
-        assert_eq!(hooks::exec_hooks::ExecAction::from_u8(99), hooks::exec_hooks::ExecAction::Deny);
-        hooks::exec_hooks::post_exec_monitor(
-            600,
-            600,
-            b"/bin/self",
-            0,
-            0,
-            hooks::exec_hooks::ExecAction::Allow,
-        );
-        let _ = hooks::exec_hooks::pre_exec_validate(600, 600, b"/bin/self", 0, 0);
-
-        // Net hooks: single >= 10 MB burst immediately flags exfiltration and blocks pre_connect_check.
-        hooks::net_hooks::post_connect_monitor(
-            610,
-            0x0A00_0001,
-            0x0A00_0002,
-            40000,
-            443,
-            6,
-            12 * 1024 * 1024,
-        );
-        assert!(hooks::net_hooks::detect_exfiltration(610).is_some());
-        assert!(hooks::net_hooks::pre_connect_check(610, 0x0A00_0001, 0x0A00_0002, 40001, 443, 6));
-
-        // Syscall hooks: native Exo-OS dangerous syscalls recognized and blocked for userspace PIDs.
-        assert!(
-            hooks::syscall_hooks::detect_dangerous_syscall(
-                exo_syscall_abi::SYS_EXO_MEM_COPY_FROM_PID as u32
-            )
-            .is_some()
-        );
-        assert!(hooks::syscall_hooks::pre_syscall_check(
-            620,
-            exo_syscall_abi::SYS_EXO_DEBUG_ATTACH as u32,
-            [0; 3]
-        ));
-    }
-
-    #[test]
-    fn test_forensics_report_codec_dump_compaction_and_timeline() {
-        let _g = HARDEN_LOCK.lock().unwrap();
-        forensics::report_init();
-        forensics::memory_dump_init();
-        forensics::timeline_init();
-
-        // Report deterministic 900-byte LE roundtrip and tamper detection.
-        let rpt = forensics::report::generate_report(10, 5, 2, 1, 1, 0, 0, 0, 3);
-        let mut wire = [0u8; 1024];
-        let n = forensics::report::serialize_report(&rpt, &mut wire);
-        assert_eq!(n, 900);
-        let decoded = forensics::report::deserialize_report(&wire[..n]).expect("valid report");
-        assert_eq!(decoded.overall_threat_level, rpt.overall_threat_level);
-        assert_eq!(decoded.threat_count, rpt.threat_count);
-        assert_eq!(decoded.total_events_analyzed, rpt.total_events_analyzed);
-        wire[64] ^= 0x01;
-        assert!(forensics::report::deserialize_report(&wire[..n]).is_none());
-
-        // Memory dump multi-eviction + delete_dump compaction keeps surviving dumps intact.
-        let d1 = [0x11u8; 4096];
-        let d2 = [0x22u8; 4096];
-        let idx1 = forensics::memory_dump::store_dump(701, 0x1000, &d1, 1);
-        let idx2 = forensics::memory_dump::store_dump(702, 0x2000, &d2, 2);
-        assert_eq!(idx1, 0);
-        assert_eq!(idx2, 1);
-        assert!(forensics::memory_dump::delete_dump(idx1));
-        let mut readback = [0u8; 4096];
-        let surviving = forensics::memory_dump::retrieve_dump(0, &mut readback).expect("compacted dump");
-        assert_eq!(surviving.pid, 702);
-        assert!(readback.iter().all(|&b| b == 0x22));
-        assert_eq!(forensics::memory_dump::verify_dump_checksum(0).valid, 1);
-
-        // Timeline: first event does not self-correlate; second causal event creates correlation;
-        // cross-PID correlate_events orders (older -> newer).
-        let seq1 = forensics::timeline::record_timeline_event(
-            forensics::timeline::TimelineEventType::Exec,
-            703,
-            0,
-            0,
-            0,
-        );
-        assert_eq!(seq1, 1);
-        assert_eq!(forensics::timeline::get_timeline_stats().correlations_found, 0);
-        let seq2 = forensics::timeline::record_timeline_event(
-            forensics::timeline::TimelineEventType::NetConnect,
-            703,
-            0,
-            0,
-            0,
-        );
-        assert_eq!(seq2, 2);
-        assert!(forensics::timeline::get_timeline_stats().correlations_found >= 1);
-        let seq3 = forensics::timeline::record_timeline_event(
-            forensics::timeline::TimelineEventType::NetConnect,
-            704,
-            0,
-            0,
-            0,
-        );
-        let mut corrs = [forensics::timeline::TimelineCorrelation::empty(); 8];
-        let found = forensics::timeline::correlate_events(u64::MAX, &mut corrs);
-        assert!(found >= 1);
-        assert!(corrs[..found].iter().any(|c| c.seq_a == seq1 && c.seq_b == seq3));
-    }
-
-    #[test]
-    fn test_engine_signatures_behavioral_ml_and_network_hardening() {
-        let _g = HARDEN_LOCK.lock().unwrap();
-        engine::engine_init();
-        signatures::database::database_init();
-        signatures::yara::yara_init();
-        behavioral::behavioral_init();
-        ml::ensemble_init(0xA11CE);
-
-        // Engine: high-severity threat is NOT diluted by low-severity threats; release_process rejects uncontained.
-        let mut crit = engine::ThreatRecord::empty();
-        crit.pid = 800;
-        crit.level = engine::ThreatLevel::Critical;
-        crit.category = engine::ThreatCategory::PrivilegeEsc;
-        crit.score = 920;
-        crit.timestamp = 10;
-        assert!(engine::record_threat(&crit).is_some());
-        for _ in 0..3 {
-            let mut low = engine::ThreatRecord::empty();
-            low.pid = 800;
-            low.level = engine::ThreatLevel::Low;
-            low.category = engine::ThreatCategory::Anomaly;
-            low.score = 60;
-            low.timestamp = 11;
-            assert!(engine::record_threat(&low).is_some());
-        }
-        let assess = engine::assess_pid(800, 12);
-        assert!(
-            assess.composite_score >= 850,
-            "critical threat must not be diluted: score={}",
-            assess.composite_score
-        );
-        assert_eq!(assess.level, engine::ThreatLevel::Critical);
-        assert!(!engine::release_process(899));
-
-        // Scanner entropy: plain ASCII text has low/moderate entropy; uniform 256 bytes ~1000; constant = 0.
-        let plain = engine::scanner::compute_entropy(b"hello world, this is plain english text!");
-        assert!(plain < 700, "plain ASCII entropy too high: {}", plain);
-        let uniform: Vec<u8> = (0u8..=255u8).collect();
-        let high = engine::scanner::compute_entropy(&uniform);
-        assert!(high >= 950, "uniform 256-byte entropy too low: {}", high);
-        assert_eq!(engine::scanner::compute_entropy(&[0xAAu8; 128]), 0);
-
-        // Signatures: mid-buffer wildcard match + YARA non-dilution & short-buffer safety.
-        assert!(signatures::matcher::match_wildcard(b"MZ*PE", b"prefixMZ1234PEsuffix", 0).is_some());
-        let mut r_hit = signatures::yara::Rule::new(
-            b"hit_rule",
-            signatures::yara::RuleAction::Block,
-            200,
-            3,
-        );
-        r_hit.add_condition(signatures::yara::Condition::contains(
-            signatures::yara::FieldType::RawData,
-            b"SHELLCODE",
-        ));
-        assert!(signatures::yara::add_rule(&r_hit) < signatures::yara::MAX_RULES);
-        for i in 0..10u8 {
-            let nm = [b'm', b'i', b's', b's', b'0' + i];
-            let mut r_miss = signatures::yara::Rule::new(
-                &nm,
-                signatures::yara::RuleAction::Alert,
-                50,
-                1,
-            );
-            r_miss.add_condition(signatures::yara::Condition::contains(
-                signatures::yara::FieldType::RawData,
-                b"NEVER_PRESENT_XYZ",
-            ));
-            assert!(signatures::yara::add_rule(&r_miss) < signatures::yara::MAX_RULES);
-        }
-        let eval = signatures::yara::evaluate_all(b"xxxxSHELLCODExxxx");
-        assert_eq!(eval.rules_matched, 1);
-        assert!(
-            eval.threat_score >= 70,
-            "non-matching rules diluted YARA score: {}",
-            eval.threat_score
-        );
-
-        // Behavioral: sequence completion frees active slot & remove_sequence reclaims definition slots.
-        let mut seq = behavioral::sequence::SequenceDefinition::new(b"two_step", 3);
-        seq.add_step(behavioral::sequence::SequenceStep::exact(behavioral::sequence::EventType::Syscall, 1));
-        seq.add_step(behavioral::sequence::SequenceStep::exact(behavioral::sequence::EventType::Syscall, 2));
-        let idx = behavioral::sequence::add_sequence(&seq);
-        assert!(idx < behavioral::sequence::MAX_SEQUENCES);
-        let e1 = behavioral::sequence::BehaviorEvent {
-            event_type: behavioral::sequence::EventType::Syscall,
-            pid: 810,
-            event_code: 1,
-            param: 0,
-            timestamp_tsc: 100,
-        };
-        let e2 = behavioral::sequence::BehaviorEvent {
-            event_type: behavioral::sequence::EventType::Syscall,
-            pid: 810,
-            event_code: 2,
-            param: 0,
-            timestamp_tsc: 200,
-        };
-        assert_eq!(behavioral::sequence::submit_event(&e1), 1);
-        assert_eq!(behavioral::sequence::submit_event(&e2), 1);
-        assert_eq!(behavioral::sequence::get_sequence_stats().active_sequences, 0);
-        assert!(behavioral::sequence::remove_sequence(idx));
-
-        // ML: minmax clamps large malicious values to FP_ONE (65536), not 0; IF discriminates;
-        // update manager pops rollback stack cleanly without polluting on bad checksum.
-        let mut fv = ml::features::FeatureVector::from_raw([10_000_000i32; ml::features::FEATURE_COUNT]);
-        fv.normalise_minmax(&[0; ml::features::FEATURE_COUNT], &[100; ml::features::FEATURE_COUNT]);
-        assert_eq!(fv.get(0), 65_536);
-
-        let mut ben = [0i32; ml::features::FEATURE_COUNT];
-        ben[0] = 5;
-        let mut mal = [0i32; ml::features::FEATURE_COUNT];
-        mal[12] = 90;
-        mal[27] = 90;
-        mal[30] = 90;
-        let s_ben = ml::iforest::iforest_score(&ml::features::FeatureVector::from_raw(ben));
-        let s_mal = ml::iforest::iforest_score(&ml::features::FeatureVector::from_raw(mal));
-        assert!(s_mal > s_ben && s_mal > 0, "IF failed to separate mal={} ben={}", s_mal, s_ben);
-
-        let initial = ml::model::ModelWeights::new_seeded(1, ml::model::ActivationFn::Relu);
-        let mut mgr = ml::update::ModelUpdateManager::new(initial);
-        let bad = ml::update::ModelUpdate::new([1i32; 512], [0i32; 16], 2, ml::model::ActivationFn::Relu, 0xBAD);
-        assert_eq!(mgr.apply_update(&bad), ml::update::UpdateStatus::VerificationFailed);
-        assert_eq!(mgr.snapshot_count(), 0);
-        assert_eq!(mgr.total_rollbacks(), 0);
-
-        // Network: DNS hex tunneling detected, wraparound log accurate, firewall u16::MAX & pid=0,
-        // IDS Info severity & 64-byte pattern, traffic_analysis same-tick rate > 0.
-        let hex_tunnel = b"4a7f9c2e1b8d05364a7f9c2e1b8d05364a7f9c2e1b8d05364a7f9c2e1b8d.exfil.io";
-        assert!(network::dns_guard::compute_entropy_scaled(hex_tunnel) >= network::dns_guard::ENTROPY_THRESHOLD_SCALED);
-        let mut dns = network::dns_guard::DnsGuard::new();
-        assert!(!dns.is_domain_allowed(b"anything.example"));
-        for i in 0u64..70 {
-            let _ = dns.process_query(b"a.test", 1, 1, 1000 + i);
-        }
-        assert_eq!(dns.get_log_entry(0).unwrap().timestamp(), 1069);
-
-        let mut fw = network::firewall::Firewall::new_deny_default();
-        fw.add_rule(network::firewall::FirewallRule::new(0, 0, 0, 443, 6, network::firewall::FirewallAction::Allow, u16::MAX));
-        assert_eq!(fw.evaluate(1, 2, 3, 443, 6), network::firewall::FirewallAction::Allow);
-        network::firewall::firewall_init();
-        assert!(!network::firewall::is_pid_blocked(0));
-        assert!(!network::firewall::unblock_pid(0));
-
-        let mut ids = network::ids::IntrusionDetectionSystem::new();
-        assert!(network::ids::IdsSignature::new(1, b"", 0, 0, network::ids::AlertSeverity::Low, 1).is_none());
-        let sig64 = network::ids::IdsSignature::new(99, &[b'X'; 64], 0, 0, network::ids::AlertSeverity::Info, 1).expect("64-byte sig");
-        assert!(ids.add_signature(sig64));
-        assert_eq!(ids.inspect_payload(&[b'X'; 64], 1, 2, 3, 4, 6, 10), Some(99));
-
-        let mut ta = network::traffic_analysis::TrafficAnalyzer::new();
-        let fk = network::traffic_analysis::FlowKey::new(1, 2, 3, 4, 6);
-        for _ in 0..5 {
-            ta.process_packet(fk, 64, 500);
-        }
-        assert_eq!(ta.find_flow(&fk).unwrap().packets_per_tick(), 5);
     }
 }
 
@@ -4697,6 +4026,7 @@ mod tests_input_server {
         delivered: Vec<(u64, syscall::InputEventWire, u64)>,
         endpoint_rc: HashMap<u64, i64>,
         restrictions: HashMap<u32, u32>,
+        gone: Vec<u32>,
     }
 
     impl MockInputOps {
@@ -4705,11 +4035,16 @@ mod tests_input_server {
                 delivered: Vec::new(),
                 endpoint_rc: HashMap::new(),
                 restrictions: HashMap::new(),
+                gone: Vec::new(),
             }
         }
     }
 
     impl InputOps for MockInputOps {
+        fn peer_identity(&self, pid: u32) -> Option<u64> {
+            (!self.gone.contains(&pid)).then_some(pid.into())
+        }
+
         fn deliver_reply(
             &mut self,
             endpoint: u64,
@@ -4726,6 +4061,28 @@ mod tests_input_server {
         fn peer_restrictions(&self, pid: u32) -> u32 {
             self.restrictions.get(&pid).copied().unwrap_or(0)
         }
+    }
+
+    /// The desktop has the keyboard and ends. The kernel refuses what is sent to it, as it would for a program that has no
+    /// right to listen: the shell of the console never got a key again.
+    #[test]
+    fn the_keyboard_does_not_stay_with_a_program_that_has_ended() {
+        use exo_input_server::subscribers::DeliverOutcome;
+        let mut table = exo_input_server::subscribers::SubscriberTable::new();
+        let (desktop, terminal) = (70u32, 71u32);
+        let at = |pid: u32| u64::from(pid) << 32 | 1;
+        table.attach(at(desktop), desktop, syscall::SVC_EXO_COMPOSITOR).unwrap();
+        table.attach(at(terminal), terminal, syscall::SVC_TTY_SERVER).unwrap();
+        table.set_kbd_focus(at(desktop), true, desktop, false).unwrap();
+        let mut ops = MockInputOps::new();
+        ops.endpoint_rc.insert(at(desktop), syscall::EACCES);
+        // Alive, it only is late: its keys are never given to another one.
+        assert_eq!(table.deliver_event(&mut ops, kbd_event(1, b'a'), 0), DeliverOutcome::FocusedBackpressure);
+        assert!(ops.delivered.is_empty());
+        ops.gone.push(desktop);
+        assert_eq!(table.deliver_event(&mut ops, kbd_event(1, b'b'), 0), DeliverOutcome::Delivered);
+        assert_eq!(ops.delivered.iter().map(|sent| sent.0).collect::<Vec<_>>(), [at(terminal)]);
+        assert_eq!((table.active_count(), table.kbd_focus_endpoint()), (1, 0));
     }
 
     fn make_ctx(pid: u32, class: u8, restrictions: u32) -> DispatchContext {
@@ -5478,6 +4835,7 @@ mod tests_tty_server {
         console: Vec<u8>,
         bells: usize,
         signals: Vec<(u32, u32)>,
+        group_signals: Vec<(u32, u32)>,
         raw_replies: Vec<(u64, u64, syscall::TtyReply)>,
         direct_replies: Vec<(u32, u64, syscall::TtyReply)>,
         classes: HashMap<u32, u8>,
@@ -5502,6 +4860,7 @@ mod tests_tty_server {
                 console: Vec::new(),
                 bells: 0,
                 signals: Vec::new(),
+                group_signals: Vec::new(),
                 raw_replies: Vec::new(),
                 direct_replies: Vec::new(),
                 classes,
@@ -5521,6 +4880,10 @@ mod tests_tty_server {
             self.bells += 1;
         }
 
+        fn send_group_signal(&mut self, group: u32, sig: u32) -> i64 {
+            self.group_signals.push((group, sig));
+            self.fail_signal.get(&group).copied().unwrap_or(0)
+        }
         fn send_signal(&mut self, pid: u32, sig: u32) -> i64 {
             self.signals.push((pid, sig));
             self.fail_signal.get(&pid).copied().unwrap_or(0)
@@ -5873,7 +5236,8 @@ mod tests_tty_server {
                 .is_none());
         }
         assert_eq!(svc.stats_snapshot().pending_reads, 4);
-        assert_eq!(svc.stats_snapshot().foreground_pid, 51);
+        // Reading does not take the keyboard from anybody.
+        assert_eq!(svc.stats_snapshot().foreground_pid, 0);
 
         // Ctrl+C wakes ALL 4 readers with EINTR, sends SIGINT ONCE to PID 50 and ONCE to PID 51,
         // and NEVER sends SIGINT to protected Ring 1 PID 45!
@@ -5886,6 +5250,16 @@ mod tests_tty_server {
             .iter()
             .all(|(_, _, rep)| rep.status == EINTR && rep.signal == SIGINT));
         assert_eq!(ops.signals, vec![(50, SIGINT), (51, SIGINT)]);
+
+        // `cat | sort`: the whole group in front is told, once, whoever reads.
+        let in_front = make_req(1, syscall::TTY_MSG_IOCTL, 1, IOCTL_TIOCSPGRP, 51);
+        assert_eq!(svc.dispatch_request_with(&mut ops, &in_front, 0, None).unwrap().status, 0);
+        let hdr = RawCallHeader { magic: RAW_CALL_MAGIC, payload_len: TTY_REQ_FULL_SIZE as u32, cookie: 9, reply_ep: 1 << 63 | 9 };
+        let read = make_req(51, syscall::TTY_MSG_READ_LINE, 0, 0, 0);
+        assert!(svc.dispatch_request_with(&mut ops, &read, 0, Some(hdr)).is_none());
+        ops.signals.clear();
+        let _ = svc.handle_input_with(&mut ops, 0x03);
+        assert_eq!((&ops.signals[..], &ops.group_signals[..]), (&[][..], &[(51, SIGINT)][..]));
 
         // Dead foreground PID (ESRCH) is automatically cleared on Ctrl+C.
         ops.fail_signal.insert(51, syscall::ESRCH);

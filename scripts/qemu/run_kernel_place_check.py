@@ -3,6 +3,7 @@
 
 The kernel draws its place at each start. The emulator shows the page tables of each processor:
   - no page can be both written and executed, whoever it belongs to;
+  - the code and the constants of the kernel cannot be written by any address: neither by the map of the whole memory;
   - with the tables of the kernel, nothing of the kernel is in the half of the programs;
   - with those of a program, only what the processor needs to enter the kernel is there (Meltdown): a few
     pages, and nothing of the memory of the machine.
@@ -30,12 +31,19 @@ REGION, STEP = 0xFFFF_FF80_0000_0000, 2 << 20
 MAX_VISIBLE, MAX_CODE = 40, 3
 # Functions with a guard, at least: about a thousand.
 MIN_GUARDED = 500
-LINE = re.compile(r"^([0-9a-f]{16}): [0-9a-f]{16} (\S+)\s*$", re.M)
+LINE = re.compile(r"^([0-9a-f]{16}): ([0-9a-f]{16}) (\S+)\s*$", re.M)
 
 
 def pages(tlb: str) -> list[tuple[int, bool, bool, bool]]:
     """(address, a program may use it, writable, executable) of each page of the active tables."""
-    return [(int(at, 16), "U" in rights, "W" in rights, "X" not in rights) for at, rights in LINE.findall(tlb)]
+    return [(int(at, 16), "U" in rights, "W" in rights, "X" not in rights) for at, _, rights in LINE.findall(tlb)]
+
+
+def rewritable(tlb: str, start: int, end: int) -> list[str]:
+    """Addresses where this part of the memory of the machine can be written. `P`: a page of 2 MiB."""
+    size = lambda rights: STEP if "P" in rights else 4096
+    return [f"{at} writes to {memory}, code or constants of the kernel" for at, memory, rights in LINE.findall(tlb)
+            if "W" in rights and int(memory, 16) < end and int(memory, 16) + size(rights) > start]
 
 
 def faults(tables: list[tuple[int, bool, bool, bool]], of_a_program: bool) -> list[str]:
@@ -55,7 +63,7 @@ def faults(tables: list[tuple[int, bool, bool, bool]], of_a_program: bool) -> li
     return bad
 
 
-def look(vm: Machine) -> dict[bool, list[str]]:
+def look(vm: Machine, constants: tuple[int, int]) -> dict[bool, list[str]]:
     """Faults seen in the tables of the kernel (False) and of a program (True)."""
     seen: dict[bool, list[str]] = {}
     deadline = time.time() + 40
@@ -65,7 +73,11 @@ def look(vm: Machine) -> dict[bool, list[str]]:
             of_a_program = level == "3"
             if of_a_program not in seen:
                 vm.monitor(f"cpu {cpu}")
-                seen[of_a_program] = faults(pages(vm.monitor("info tlb")), of_a_program)
+                tlb = vm.monitor("info tlb")
+                tables = pages(tlb)
+                # The kernel starts and ends with the tables of the program: not the ones that are looked for.
+                if of_a_program or any(UPPER_HALF <= at < PHYSMAP_END for at, *_ in tables):
+                    seen[of_a_program] = faults(tables, of_a_program) + rewritable(tlb, *constants)
         vm.monitor("cont")
         time.sleep(0.05)
     return seen
@@ -99,7 +111,8 @@ def check(name: str, iso: Path, root: Path, kernel: Path, work: Path, model: str
             bad.append(f"the journal says where the kernel is: {leaks[:2]}")
         # A program that never waits, so that a processor is found with its tables.
         vm.start("while true; do x=1; done")
-        seen = look(vm)
+        names = symbols(kernel)
+        seen = look(vm, (names["__text_start"], names["__relro_end"]))
         for of_a_program, what in ((False, "the kernel"), (True, "a program")):
             if of_a_program not in seen:
                 bad.append(f"no processor was found with the tables of {what}")

@@ -74,6 +74,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-44", crate::together::run),
         ("VAR-45", crate::advice::run),
         ("VAR-46", crate::side_doors::run),
+        ("VAR-47", crate::standing::run),
     ];
 
     let mut pass = 0usize;
@@ -154,6 +155,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-44" => crate::together::run(),
                 "VAR-45" => crate::advice::run(),
                 "VAR-46" => crate::side_doors::run(),
+                "VAR-47" => crate::standing::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
@@ -927,13 +929,13 @@ fn connect_wayland_unix() -> Result<i32, String> {
     }
     let mut sun = [0u8; 110];
     sun[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
-    let path = b"/run/wayland-0";
+    let path = b"/run/user/wayland-0";
     sun[2..2 + path.len()].copy_from_slice(path);
     let alen = (2 + path.len() + 1) as u64;
     let crc = unsafe { syscall3(SYS_CONNECT, fd as u64, sun.as_ptr() as u64, alen) };
     if crc != 0 {
         let _ = unsafe { syscall1(SYS_CLOSE, fd as u64) };
-        return Err(format!("connect /run/wayland-0 failed: {crc}"));
+        return Err(format!("connect /run/user/wayland-0 failed: {crc}"));
     }
     Ok(fd as i32)
 }
@@ -1132,7 +1134,7 @@ fn spawn_strate2_load(stop: Arc<AtomicBool>) -> Vec<thread::JoinHandle<()>> {
         }
     }));
 
-    // Load 2: Active Wayland client roundtrips on /run/wayland-0
+    // Load 2: Active Wayland client roundtrips on /run/user/wayland-0
     let s2 = Arc::clone(&stop);
     handles.push(thread::spawn(move || {
         while !s2.load(Ordering::Relaxed) {

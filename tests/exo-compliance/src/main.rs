@@ -17,6 +17,7 @@ mod scaling;
 mod security_and_phoenix;
 mod short_calls;
 mod side_doors;
+mod standing;
 mod streams;
 mod threads;
 mod timers;
@@ -110,14 +111,18 @@ fn main() {
     if args.len() >= 2 && args[1] == "--phoenix-bench-b" {
         security_and_phoenix::run_phoenix_bench(true);
     }
-    if args.len() >= 2 && args[1] == "--pie-self-check" {
-        match run_pie_self_check() {
+    if args.len() >= 2 && args[1] == "--places" {
+        println!("{}", standing::own_places().map(|place| format!("{place:x}")).join(" "));
+        std::process::exit(0);
+    }
+    if args.len() >= 2 && args[1] == "--self-check" {
+        match run_self_check() {
             Ok(msg) => {
                 println!("{msg}");
                 std::process::exit(0);
             }
             Err(err) => {
-                eprintln!("[EXO_PIE] FAIL: {err}");
+                eprintln!("[EXO_SELF] FAIL: {err}");
                 std::process::exit(1);
             }
         }
@@ -287,7 +292,7 @@ fn t0_boot_layout() -> Result<(), String> {
         "/lib/ld-exo.so",
         "/bin/p3dyn",
         "/bin/p3musl",
-        "/run/wayland-0",
+        "/run/user/wayland-0",
         "/etc/resolv.conf",
     ];
     for p in required {
@@ -1347,13 +1352,13 @@ pub(crate) fn t4_wayland_live_ipc() -> Result<(), String> {
     }
     let mut sun = [0u8; 110];
     sun[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
-    let path = b"/run/wayland-0";
+    let path = b"/run/user/wayland-0";
     sun[2..2 + path.len()].copy_from_slice(path);
     let alen = (2 + path.len() + 1) as u64;
     let crc = unsafe { syscall3(SYS_CONNECT, fd as u64, sun.as_ptr() as u64, alen) };
     if crc != 0 {
         let _ = unsafe { syscall1(SYS_CLOSE, fd as u64) };
-        return Err(format!("connect /run/wayland-0 failed: {crc}"));
+        return Err(format!("connect /run/user/wayland-0 failed: {crc}"));
     }
 
     // Wayland wire requests:
@@ -1786,39 +1791,39 @@ fn t5_udp_large_dns_hostname() -> Result<(), String> {
 // T6: Dynamic loader (/lib/ld-exo.so) & musl-exo verification probes
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn run_pie_self_check() -> Result<String, String> {
+fn run_self_check() -> Result<String, String> {
     use std::cell::Cell;
     thread_local! {
-        static PIE_TLS: Cell<u64> = const { Cell::new(0x5049_455F_544C_5331) };
+        static OWN_TLS: Cell<u64> = const { Cell::new(0x5049_455F_544C_5331) };
     }
     let code_addr = main as *const () as usize;
     if code_addr < 0x0000_0100_0000_0000 {
-        return Err(format!("expected ASLR PIE load bias >= 0x10000000000, got {code_addr:#x}"));
+        return Err(format!("the program is at {code_addr:#x}, below 0x10000000000"));
     }
-    let main_tls = PIE_TLS.with(|c| {
+    let main_tls = OWN_TLS.with(|c| {
         let v = c.get();
         c.set(v ^ 0xFF);
         v
     });
     if main_tls != 0x5049_455F_544C_5331 {
-        return Err(format!("main PIE TLS init mismatch: {main_tls:#x}"));
+        return Err(format!("main TLS init mismatch: {main_tls:#x}"));
     }
-    let worker_tls = thread::spawn(|| PIE_TLS.with(|c| c.get()))
+    let worker_tls = thread::spawn(|| OWN_TLS.with(|c| c.get()))
         .join()
-        .map_err(|_| "PIE worker thread panic".to_string())?;
+        .map_err(|_| "worker thread panic".to_string())?;
     if worker_tls != 0x5049_455F_544C_5331 {
-        return Err(format!("worker PIE TLS init mismatch: {worker_tls:#x}"));
+        return Err(format!("worker TLS init mismatch: {worker_tls:#x}"));
     }
     let bt = std::backtrace::Backtrace::force_capture();
     let bt_text = format!("{bt:#}");
     let bt_frames = bt_text.lines().filter(|l| l.contains("0x")).count();
     if bt.status() != std::backtrace::BacktraceStatus::Captured || bt_frames < 3 {
         return Err(format!(
-            "PIE Backtrace capture failed: status={:?} frames={bt_frames} text={bt_text:?}",
+            "Backtrace capture failed: status={:?} frames={bt_frames} text={bt_text:?}",
             bt.status()
         ));
     }
-    Ok(format!("[EXO_PIE] ALL_PASS addr={code_addr:#x} bt_frames={bt_frames}"))
+    Ok(format!("[EXO_SELF] ALL_PASS addr={code_addr:#x} bt_frames={bt_frames}"))
 }
 
 fn t6_dynamic_loader_and_musl() -> Result<(), String> {
@@ -1835,20 +1840,14 @@ fn t6_dynamic_loader_and_musl() -> Result<(), String> {
         ));
     }
 
-    // 2. Live ASLR Rust std static-PIE executable (x86_64-unknown-exo-pie.json)
-    let pie_out = Command::new("/bin/exo-compliance-pie")
-        .arg("--pie-self-check")
-        .output()
-        .map_err(|e| format!("exec /bin/exo-compliance-pie: {e}"))?;
-    let pie_stdout = String::from_utf8_lossy(&pie_out.stdout);
-    let pie_stderr = String::from_utf8_lossy(&pie_out.stderr);
-    if !pie_out.status.success() || !pie_stdout.contains("[EXO_PIE] ALL_PASS") {
-        return Err(format!(
-            "exo-compliance-pie failed ({}): stdout={} stderr={}",
-            pie_out.status,
-            pie_stdout.trim(),
-            pie_stderr.trim()
-        ));
+    // 2. A program that cannot be moved (targets/x86_64-unknown-exo-fixed.json); this one can.
+    for program in ["/bin/exo-compliance-fixed", "/bin/exo-compliance-runner"] {
+        let output = Command::new(program).arg("--self-check").output().map_err(|e| format!("exec {program}: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !stdout.contains("[EXO_SELF] ALL_PASS") {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("{program} failed ({}): stdout={} stderr={}", output.status, stdout.trim(), stderr.trim()));
+        }
     }
 
     let dyn_out = Command::new("/bin/p3dyn")

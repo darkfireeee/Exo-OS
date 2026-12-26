@@ -347,7 +347,7 @@ fn test_f2_smp_freeze_and_corr33(token: &[u8; CAP_TOKEN_WIRE_SIZE]) -> Result<St
 
 // ─────────────────────────────────────────────────────────────────────────────
 // F3: Destructive Cold Respawn (`SIGKILL` + parallel `R0 -> R1 -> R2` + `PHX-03`)
-//     + Strate 2 asynchronous reconvergence (`TCP 127.0.0.1` + `/run/wayland-0`)
+//     + Strate 2 asynchronous reconvergence (`TCP 127.0.0.1` + `/run/user/wayland-0`)
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn verify_tcp_loopback_roundtrip() -> Result<(), String> {
@@ -379,7 +379,7 @@ fn verify_wayland_post_respawn() -> Result<(), String> {
     if sfd < 0 {
         return Err(format!("AF_UNIX socket failed: {sfd}"));
     }
-    let path = b"/run/wayland-0";
+    let path = b"/run/user/wayland-0";
     let mut sun = [0u8; 110];
     sun[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
     sun[2..2 + path.len()].copy_from_slice(path);
@@ -393,7 +393,7 @@ fn verify_wayland_post_respawn() -> Result<(), String> {
     };
     if crc != 0 {
         let _ = unsafe { syscall1(SYS_CLOSE, sfd as u64) };
-        return Err(format!("connect /run/wayland-0 failed: {crc}"));
+        return Err(format!("connect /run/user/wayland-0 failed: {crc}"));
     }
     // Send wl_display::sync(id=1, opcode=0, size=12, callback_id=2)
     let mut wire = [0u8; 12];
@@ -479,7 +479,7 @@ fn test_f3_cold_respawn_and_strate2_reconverge(token: &[u8; CAP_TOKEN_WIRE_SIZE]
     }
 
     // Wait for asynchronous Strate 2 reconvergence (network_server + exo_compositor with NEW PIDs)
-    // and execute live TCP loopback + Wayland `/run/wayland-0` end-to-end oracles (`t6`).
+    // and execute live TCP loopback + Wayland `/run/user/wayland-0` end-to-end oracles (`t6`).
     let mut new_comp = 0u32;
     let mut tcp_ok = false;
     let mut wl_ok = false;
@@ -505,7 +505,7 @@ fn test_f3_cold_respawn_and_strate2_reconverge(token: &[u8; CAP_TOKEN_WIRE_SIZE]
     }
     if !wl_ok {
         return Err(format!(
-            "F3 Strate 2 Wayland /run/wayland-0 oracle failed (old_comp={old_comp}, new_comp={new_comp})"
+            "F3 Strate 2 Wayland /run/user/wayland-0 oracle failed (old_comp={old_comp}, new_comp={new_comp})"
         ));
     }
 
