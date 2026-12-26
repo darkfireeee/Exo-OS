@@ -79,6 +79,8 @@ pub enum Why {
     TakesHostages = 12,
     SendsFilesAway = 13,
     Destroys = 15,
+    /// What the model has learned from real commands. `Alert::rule`: what weighs the most.
+    LooksLikeAnAttack = 16,
     /// A file, and not a program: `rules.rs`. The line has the name of the file, and the number of the rule.
     DangerousFile = 14,
 }
@@ -184,7 +186,7 @@ pub struct Alert {
     /// `WAITS`, and what follows.
     pub is_over: u8,
     pub _pad: u8,
-    /// The rule that a dangerous file is right for.
+    /// The rule that a dangerous file is right for, or what weighs the most for the model.
     pub rule: u32,
     pub name: [u8; NAME],
 }
@@ -318,6 +320,10 @@ impl Judge {
         }
         record.is_paused = true;
         self.tell(seen.pid, why, Verdict::Pause, now, name);
+        if why == Why::LooksLikeAnAttack {
+            let is_it = |alert: &&mut Alert| alert.pid == seen.pid && alert.why == why as u8 && alert.is_over == WAITS;
+            self.alerts.iter_mut().filter(is_it).for_each(|alert| alert.rule = seen.above_all());
+        }
         Verdict::Pause
     }
 
@@ -625,6 +631,20 @@ mod tests {
         }
         judge.watch(&Seen { pid: 250, age_ms: 9, folders: 3, ..Seen::default() }, 1000, nobody);
         assert_eq!([0, 1, 63, 64].map(|rank| judge.story(rank).map(|story| (story.seen.pid, story.seen.folders))), [Some((250, 3)), Some((299, 0)), Some((236, 0)), None]);
+    }
+
+    /// Every way in a small measure: no rule names it.
+    #[test]
+    fn a_little_of_everything_is_an_attack_and_says_why() {
+        let mut judge = Judge::new();
+        let mut seen = Seen { pid: 70, folders: 3, ..Seen::default() };
+        for (what, count) in [(0, 1), (1, 9), (2, 200 << 10), (4, 17), (5, 4), (6, 3), (12, 9)] {
+            seen.counts[what] = count;
+        }
+        assert_eq!(judge.watch(&seen, 1, nobody), Verdict::Pause);
+        let line = judge.line(0).unwrap();
+        assert_eq!(line.why, Why::LooksLikeAnAttack as u8);
+        assert!((1..=COUNTERS as u32).contains(&line.rule), "{}", line.rule);
     }
 
     #[test]

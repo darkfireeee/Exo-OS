@@ -232,6 +232,12 @@ pub const SHIELD_END: u32 = 6;
 /// What the command of this rank has done, the last one first: twice its rank, then one more for the counts.
 pub const SHIELD_STORY: u32 = 7;
 
+/// What weighs the most for the model of `exo_shield`: `Alert::rule` of a program that it holds.
+pub const SHIELD_COLUMNS: [&str; 14] = [
+    "folders", "programs started", "files read", "KiB read", "files made", "files opened to be changed", "files made unreadable", "files in another format",
+    "files made of noise", "files removed", "files renamed", "KiB sent", "connections", "files emptied",
+];
+
 /// What a program has done, by the number that `exo_shield` gives it (`judge::Why`). The same words for the journal and for the shell.
 pub fn shield_reason(why: u8) -> &'static str {
     match why {
@@ -249,7 +255,7 @@ pub fn shield_reason(why: u8) -> &'static str {
         12 => "was turning files into noise, as those who ask for a ransom",
         13 => "was sending many files away",
         15 => "was emptying file after file",
-        16 => "was doing what attacks do",
+        16 => "was doing a little of all that attacks do",
         _ => "did something unknown",
     }
 }

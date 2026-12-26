@@ -18,8 +18,18 @@ python3 tools/ngav/collect.py --iso target/verify/compat.iso --disk target/verif
 python3 tools/ngav/train.py tools/ngav/traces.csv servers/exo_shield/src/learned.rs
 ```
 
-Deux mesures comptent : les attaques trouvées dans une famille que le modèle n'a **jamais** vue, et les commandes honnêtes
-retenues par erreur. Le seuil est placé au-dessus du plus mauvais résultat d'une commande honnête.
+Résultat du 26 décembre 2026, sur 2 494 commandes dont 453 attaques. Chaque commande est jugée par un modèle qui ne l'a pas vue.
 
-Limite : les commandes relevées sont celles du banc d'essai (`tests/exo-compliance/src/ngav.rs`), pas des années d'usage. Quand un
+| | Attaques trouvées | Commandes honnêtes retenues à tort |
+|---|---|---|
+| Règles seules | 75 % | 0 sur 2 041 |
+| Modèle | 97 % | 0 sur 2 041 |
+| Règles et modèle, pour une famille d'attaques **jamais** vue | 89 % | 0 sur 2 041 |
+
+Le gain vient surtout de l'attaque `cautious`, qui connaît les règles et fait un peu de tout en restant sous chaque seuil : 31 %
+avec les règles, 99 % avec le modèle. Le seuil est placé au-dessus du plus mauvais résultat d'une commande honnête, et personne
+n'est retenu pour moins de six fichiers abîmés ou 32 Kio envoyés.
+
+Limite : les commandes honnêtes viennent du même banc d'essai que les attaques (`tests/exo-compliance/src/ngav.rs`), pas des années
+d'usage. Les zéros ci-dessus ne disent donc rien d'un programme d'un genre nouveau. Quand un
 programme honnête est retenu à tort, `exo shield activity` donne ses comptes : ils s'ajoutent à `traces.csv` avec `good`.

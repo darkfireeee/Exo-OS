@@ -2,6 +2,7 @@
 
 pub mod conduct;
 pub mod judge;
+pub mod learned;
 pub mod restore_sequence;
 pub mod rules;
 pub mod subscription;

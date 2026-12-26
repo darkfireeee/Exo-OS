@@ -59,6 +59,8 @@ fn since(seconds: u64) -> String {
 
 /// `judge::Why::DangerousFile`.
 const DANGEROUS_FILE: u8 = 14;
+/// `judge::Why::LooksLikeAnAttack`.
+const BY_THE_MODEL: u8 = 16;
 
 fn rule(number: u32) -> String {
     match ask(syscall::SHIELD_RULE, number) {
@@ -165,7 +167,10 @@ pub fn show(state: &mut ShellState) {
         let text = if why == DANGEROUS_FILE {
             format!("{ago:>7} ago  {pid:>5} has written {name}: it holds {}, and nobody opens it any more\n", rule(line.u32(20)))
         } else {
-            format!("{ago:>7} ago  {pid:>5} {name:<16} {} ({times}){done}\n", syscall::shield_reason(why))
+            // What the model has looked at above all.
+            let above_all = syscall::SHIELD_COLUMNS.get(line.u32(20) as usize).filter(|_| why == BY_THE_MODEL);
+            let above_all = above_all.map_or_else(String::new, |column| format!(", above all {column}"));
+            format!("{ago:>7} ago  {pid:>5} {name:<16} {}{above_all} ({times}){done}\n", syscall::shield_reason(why))
         };
         write_all(text.as_bytes());
     }

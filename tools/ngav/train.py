@@ -29,6 +29,14 @@ def load(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     return counts, np.array([row[0] == "bad" for row in rows]), np.array([row[1] for row in rows]), np.array([row[2] == "1" for row in rows])
 
 
+def is_worth_asking(rows: np.ndarray) -> np.ndarray:
+    """`Seen::has_done_harm`, in the server: whatever the model says, nobody is held for less than this."""
+    count = {name: rows[:, i] for i, name in enumerate(COLUMNS)}
+    in_one = np.where((count["noise"] > 0) & (count["read"] >= count["remove"]), count["remove"], 0)
+    lost = count["spoil"] + count["convert"] + count["erase"] + np.maximum(np.minimum(count["noise"], count["remove"]), in_one)
+    return (lost >= 6) | (count["send_kib"] >= 32) & (count["read"] >= 8)
+
+
 def model() -> GradientBoostingClassifier:
     return GradientBoostingClassifier(n_estimators=TREES, max_depth=DEPTH, learning_rate=0.25, subsample=0.8, min_samples_leaf=8, random_state=1)
 
@@ -69,13 +77,14 @@ def score(start: int, trees: list, row: np.ndarray) -> int:
 
 
 def scores(start: int, trees: list, rows: np.ndarray) -> np.ndarray:
-    return np.array([score(start, trees, row) for row in rows])
+    found = np.array([score(start, trees, row) for row in rows])
+    return np.where(is_worth_asking(rows), found, np.minimum(found, 0))
 
 
 def main() -> int:
     traces, out = Path(sys.argv[1]), Path(sys.argv[2])
     x, bad, names, ruled = load(traces)
-    print(f"{len(x)} commands, {bad.sum()} attacks: {dict(Counter(names[bad]))}")
+    print(f"{len(x)} commands, {bad.sum()} attacks: {dict(Counter(names[bad].tolist()))}")
 
     # Commands never seen.
     seen_out = np.zeros(len(x))

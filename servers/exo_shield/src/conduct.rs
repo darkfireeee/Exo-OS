@@ -6,6 +6,7 @@
 //! has to become unreadable, and what is stolen has to leave the machine.
 
 use crate::judge::Why;
+use crate::learned::{COLUMNS, DEPTH, LIMIT, START, TREES};
 
 /// The order is that of the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +64,13 @@ impl Seen {
         self.count(Did::Spoil) + noise.min(removed).max(in_one) + self.count(Did::Convert) / 2
     }
 
-    /// What an attack looks like in there, if there is one.
+    /// What an attack looks like in there, if there is one: a rule has a name that people understand, and speaks first.
     pub fn attack(&self) -> Option<Why> {
+        let by_the_model = || (self.has_done_harm() && score(&self.columns()) >= LIMIT).then_some(Why::LooksLikeAnAttack);
+        self.rule().or_else(by_the_model)
+    }
+
+    fn rule(&self) -> Option<Why> {
         if self.hostages() >= HOSTAGES {
             return Some(Why::TakesHostages);
         }
@@ -79,11 +85,65 @@ impl Seen {
         }
         None
     }
+
+    /// Whatever the model says, nobody is held for less than this. `tools/ngav/train.py` counts the same way.
+    fn has_done_harm(&self) -> bool {
+        let [read, noise, removed] = [Did::Read, Did::MakeNoise, Did::Remove].map(|what| self.count(what));
+        let in_one = if noise != 0 && read >= removed { removed } else { 0 };
+        let lost = self.count(Did::Spoil) + self.count(Did::Convert) + self.count(Did::Erase) + noise.min(removed).max(in_one);
+        lost >= HOSTAGES || self.count(Did::Send) >= STOLEN_BYTES / 2 && read >= STOLEN_FILES * 2 / 3
+    }
+
+    /// As in the traces that the model has learned from: `tools/ngav/collect.py`.
+    fn columns(&self) -> [u32; COLUMNS] {
+        let mut columns = [0; COLUMNS];
+        columns[0] = self.folders;
+        for (i, (column, &count)) in columns[1..].iter_mut().zip(&self.counts).enumerate() {
+            let is_size = i == Did::ReadBytes as usize || i == Did::Send as usize;
+            *column = u32::try_from(if is_size { count / 1024 } else { count }).unwrap_or(u32::MAX);
+        }
+        columns
+    }
+
+    /// What weighs the most in the score, for people: its place among `columns`.
+    pub fn above_all(&self) -> u32 {
+        let columns = self.columns();
+        let without = |i: usize| {
+            let mut rest = columns;
+            rest[i] = 0;
+            score(&rest)
+        };
+        (0..COLUMNS).filter(|&i| columns[i] != 0).min_by_key(|&i| without(i)).unwrap_or(0) as u32
+    }
+}
+
+/// What the model says: the trees of `learned.rs`, whole numbers and comparisons only.
+fn score(columns: &[u32; COLUMNS]) -> i32 {
+    let answer = |(questions, answers): &([(u8, u32); (1 << DEPTH) - 1], [i16; 1 << DEPTH])| {
+        let mut at = 0;
+        for _ in 0..DEPTH {
+            let (column, most) = questions[at];
+            at = 2 * at + if columns[usize::from(column)] <= most { 1 } else { 2 };
+        }
+        i32::from(answers[at + 1 - (1 << DEPTH)])
+    };
+    START + TREES.iter().map(answer).sum::<i32>()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_finds_what_the_training_has_found() {
+        for (columns, expected) in &crate::learned::EXAMPLES {
+            assert_eq!(score(columns), *expected, "{columns:?}");
+        }
+        assert!(TREES.iter().all(|(questions, _)| questions.iter().all(|&(column, _)| usize::from(column) < COLUMNS)));
+        // Nothing, or as much as there can be: an answer all the same.
+        assert!(score(&[0; COLUMNS]) < LIMIT);
+        score(&[u32::MAX; COLUMNS]);
+    }
 
     fn did(what: &[(Did, u64)]) -> Seen {
         let mut seen = Seen { pid: 70, ..Seen::default() };
@@ -107,7 +167,7 @@ mod tests {
     #[test]
     fn whoever_empties_every_file_is_seen() {
         assert_eq!(did(&[(Did::Change, 10), (Did::Erase, 10)]).attack(), Some(Why::Destroys));
-        assert_eq!(did(&[(Did::Change, 90), (Did::Erase, 9)]).attack(), None);
+        assert_eq!(did(&[(Did::Change, 90), (Did::Erase, 9)]).rule(), None);
     }
 
     #[test]
@@ -117,7 +177,7 @@ mod tests {
         for missing in 0..theft.len() {
             let mut rest = theft;
             rest[missing].1 = 0;
-            assert_eq!(did(&rest).attack(), None, "without {:?}", rest[missing].0);
+            assert_eq!(did(&rest).rule(), None, "without {:?}", rest[missing].0);
         }
     }
 
@@ -135,6 +195,11 @@ mod tests {
             &[(Did::Read, 2), (Did::Spoil, 2)],
         ] {
             assert_eq!(did(work).attack(), None, "{work:?}");
+        }
+        // Below that, no model holds anybody.
+        for (spoiled, erased, read, sent) in [(5, 0, 5, 0), (2, 3, 100, 32_000), (0, 0, 7, 1 << 30)] {
+            let work = did(&[(Did::Spoil, spoiled), (Did::Erase, erased), (Did::Read, read), (Did::Send, sent)]);
+            assert!(!work.has_done_harm() && work.attack().is_none(), "{work:?}");
         }
     }
 }
