@@ -275,7 +275,7 @@ fn read_exfat_tables<D: Disk>(room: &mut Room<D>, root: &Root, active: u8) -> Re
     const LETTERS: u8 = 0x82;
     let Root::Cluster(first) = *root else { return Err(Error::Damaged) };
     let mut letters = None;
-    'root: for cluster in room.whole(first)? {
+    'root: for cluster in room.whole_directory(first)? {
         let mut places = alloc::vec![0u8; room.layout.cluster as usize];
         let at = room.cluster_at(cluster)?;
         room.store.read_data(at, &mut places)?;

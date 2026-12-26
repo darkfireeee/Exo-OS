@@ -121,7 +121,9 @@ impl<D: Disk> Room<D> {
         self.cluster_at(next).map(|_| Some(next))
     }
 
-    /// The clusters of a chain, at most `most`. A chain in a row has no end of its own.
+    /// The clusters of a chain, at most `most`. A chain in a row has no end of its own. One that comes back on itself is
+    /// seen after a few turns of its loop, and one that does not fit in the memory is an error: someone else has made this
+    /// volume.
     pub fn list(&mut self, chain: Chain, most: u32) -> Result<Vec<u32>> {
         let mut found = Vec::new();
         if chain.first == 0 || most == 0 {
@@ -130,14 +132,23 @@ impl<D: Disk> Room<D> {
         self.cluster_at(chain.first)?;
         if chain.in_a_row {
             self.cluster_at(chain.first.checked_add(most - 1).ok_or(Error::Damaged)?)?;
+            found.try_reserve_exact(most as usize).map_err(|_| Error::NoMemory)?;
             found.extend(chain.first..chain.first + most);
             return Ok(found);
         }
         found.push(chain.first);
+        // Brent: the mark moves further and further, and a loop comes back to it.
+        let (mut mark, mut moves_at) = (chain.first, 2);
         while found.len() < most as usize {
-            match self.after(found[found.len() - 1])? {
-                Some(next) => found.push(next),
-                None => break,
+            let Some(next) = self.after(found[found.len() - 1])? else { break };
+            if next == mark {
+                return Err(Error::Damaged);
+            }
+            found.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            found.push(next);
+            if found.len() == moves_at {
+                mark = next;
+                moves_at *= 2;
             }
         }
         Ok(found)
@@ -146,6 +157,13 @@ impl<D: Disk> Room<D> {
     /// The whole chain. A chain with a loop is longer than the disk.
     pub fn whole(&mut self, first: u32) -> Result<Vec<u32>> {
         let most = self.layout.clusters + 1;
+        let found = self.list(Chain { first, in_a_row: false }, most)?;
+        if found.len() == most as usize { Err(Error::Damaged) } else { Ok(found) }
+    }
+
+    /// The whole chain of a directory. The formats say how big it can be: a longer one is there to exhaust who reads it.
+    pub fn whole_directory(&mut self, first: u32) -> Result<Vec<u32>> {
+        let most = (crate::volume::LARGEST_DIRECTORY as u32).div_ceil(self.layout.cluster) + 1;
         let found = self.list(Chain { first, in_a_row: false }, most)?;
         if found.len() == most as usize { Err(Error::Damaged) } else { Ok(found) }
     }

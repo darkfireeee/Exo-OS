@@ -11,7 +11,7 @@ use core::ops::Range;
 
 /// Longest directory that is read: 65,536 places for FAT, as the format says; the same here for exFAT,
 /// that allows more.
-const LARGEST_DIRECTORY: usize = 65_536 * PLACE;
+pub(crate) const LARGEST_DIRECTORY: usize = 65_536 * PLACE;
 const LARGEST_FAT_FILE: u64 = u32::MAX as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +110,7 @@ impl<D: Disk> Volume<D> {
     fn top(&mut self) -> Result<Directory> {
         let clusters = match self.root {
             Root::Fixed { .. } => Vec::new(),
-            Root::Cluster(first) => self.room.whole(first)?,
+            Root::Cluster(first) => self.room.whole_directory(first)?,
         };
         Ok(Directory { clusters, owner: None })
     }
@@ -122,11 +122,14 @@ impl<D: Disk> Volume<D> {
         let (clusters, is_good) = if self.room.layout.kind == Kind::ExFat {
             // The chain can be longer: cut while it grew.
             let count = self.count(entry.size)?;
+            if entry.size > LARGEST_DIRECTORY as u64 {
+                return Err(Error::Damaged);
+            }
             let clusters = self.room.list(entry.chain, count)?;
             let is_good = clusters.len() == count as usize;
             (clusters, is_good)
         } else {
-            let clusters = self.room.whole(entry.chain.first)?;
+            let clusters = self.room.whole_directory(entry.chain.first)?;
             let is_good = !clusters.is_empty();
             (clusters, is_good)
         };

@@ -18,6 +18,7 @@ struct Inner {
     is_logging: bool,
     /// Writes left before the disk refuses everything.
     left: Option<u32>,
+    reads: usize,
 }
 
 /// A disk in memory. Its copies are the same disk.
@@ -48,6 +49,7 @@ impl Disk for Memory {
 
     fn read(&mut self, block: u64, out: &mut [u8]) -> Result<()> {
         assert_eq!(out.len() % self.block, 0);
+        self.inner.borrow_mut().reads += 1;
         let at = block as usize * self.block;
         out.copy_from_slice(self.inner.borrow().bytes.get(at..at + out.len()).expect("a read past the end"));
         Ok(())
@@ -505,6 +507,37 @@ fn a_hostile_disk_is_only_an_error() {
             let _ = volume.space();
             let _ = volume.sync();
         }
+    }
+}
+
+/// A chain that comes back on itself, and a directory that never ends: each was read until all the clusters that the
+/// stick claims to have were in the memory of the server.
+#[test]
+fn chains_without_end_are_seen_at_once() {
+    const ENTRY: usize = 4;
+    let disk = make("fat32");
+    let bytes = disk.bytes();
+    let word = |at: usize, size: usize| bytes[at..at + size].iter().rev().fold(0, |all, &byte| all << 8 | usize::from(byte));
+    let (sector, reserved, copies, table) = (word(11, 2), word(14, 2), word(16, 1), word(36, 4) * word(11, 2));
+    let clusters = table / ENTRY - 2;
+    assert!(clusters > 70_000, "{clusters}");
+    // The root starts at the cluster 2: its chain is a loop of `length` clusters, or goes through the whole disk.
+    let with_chain = |next: &dyn Fn(usize) -> usize| {
+        let mut bytes = bytes.clone();
+        for copy in 0..copies {
+            for cluster in 2..clusters {
+                let at = reserved * sector + copy * table + cluster * ENTRY;
+                bytes[at..at + ENTRY].copy_from_slice(&(next(cluster) as u32).to_le_bytes());
+            }
+        }
+        Memory::new(bytes, 512)
+    };
+    for length in [1, 2, 3, 100, clusters] {
+        let disk = with_chain(&|cluster| if cluster == 1 + length { 2 } else { cluster + 1 });
+        let answer = Volume::mount(disk.clone()).map_err(|error| error.0).and_then(|mut volume| volume.list("").map(|list| list.len()));
+        let reads = disk.inner.borrow().reads;
+        assert!(matches!(answer, Err(Error::Damaged)), "{length}: {answer:?}");
+        assert!(reads < 1500, "{length}: {reads} reads");
     }
 }
 
