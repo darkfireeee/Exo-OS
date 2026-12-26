@@ -72,6 +72,24 @@ pub const MAP_PRIVATE: u64 = 0x02;
 pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
 
+/// `madvise`. The first ones are hints: a kernel that does nothing is right.
+pub const MADV_NORMAL: u32 = 0;
+pub const MADV_RANDOM: u32 = 1;
+pub const MADV_SEQUENTIAL: u32 = 2;
+pub const MADV_WILLNEED: u32 = 3;
+/// The content may go, or stay.
+pub const MADV_FREE: u32 = 8;
+pub const MADV_MERGEABLE: u32 = 12;
+pub const MADV_UNMERGEABLE: u32 = 13;
+pub const MADV_HUGEPAGE: u32 = 14;
+pub const MADV_NOHUGEPAGE: u32 = 15;
+pub const MADV_DONTDUMP: u32 = 16;
+pub const MADV_DODUMP: u32 = 17;
+pub const MADV_COLD: u32 = 20;
+pub const MADV_PAGEOUT: u32 = 21;
+/// The pages go now, and come back empty, or from the file.
+pub const MADV_DONTNEED: u32 = 4;
+
 pub const MFD_CLOEXEC: u64 = 0x0001;
 pub const MFD_ALLOW_SEALING: u64 = 0x0002;
 pub const F_ADD_SEALS: u64 = 1033;

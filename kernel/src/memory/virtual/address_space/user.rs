@@ -275,6 +275,15 @@ impl UserAddressSpace {
         }
     }
 
+    /// The next area in `[start, end)`, cut at both ends, with its flags and where its pages come from.
+    pub fn next_area(&self, start: VirtAddr, end: VirtAddr) -> Option<(VirtAddr, VirtAddr, VmaFlags, VmaBacking)> {
+        let inner = self.inner.lock();
+        let vma = inner.vma_tree.find_first_overlapping(start, end)?;
+        let from = VirtAddr::new(vma.start.as_u64().max(start.as_u64()));
+        let to = VirtAddr::new(vma.end.as_u64().min(end.as_u64()));
+        Some((from, to, vma.flags, vma.backing))
+    }
+
     /// Marks all private writable VMAs as CoW after fork().
     pub fn mark_all_writable_vmas_cow(&self) {
         let mut inner = self.inner.lock();

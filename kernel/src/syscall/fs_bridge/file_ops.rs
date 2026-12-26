@@ -343,7 +343,7 @@ pub fn fs_mmap_file(
     pid: u32,
 ) -> Result<usize, crate::memory::virt::mmap::MmapError> {
     use crate::memory::virt::mmap::{
-        do_mmap, do_mmap_shared_frames, do_mprotect, do_mprotect_verified_file_exec, do_munmap,
+        do_mmap, do_mmap_shared_frames, do_mprotect, do_mprotect_verified_file_exec, do_munmap, mark_copy_of_file,
         MmapError,
     };
 
@@ -413,6 +413,10 @@ pub fn fs_mmap_file(
             FsBridgeError::Fault => MmapError::InvalidAddress,
             _ => MmapError::AllocFailed,
         });
+    }
+    if let Err(err) = mark_copy_of_file(va as u64, prot & 0x2 != 0) {
+        let _ = do_munmap(va as u64, len);
+        return Err(err);
     }
     if prot != (temp_prot & 0x3) {
         let res = if (prot & 0x4) != 0 {

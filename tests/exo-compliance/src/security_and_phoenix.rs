@@ -72,6 +72,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-42", crate::balance::run),
         ("VAR-43", crate::short_calls::run),
         ("VAR-44", crate::together::run),
+        ("VAR-45", crate::advice::run),
     ];
 
     let mut pass = 0usize;
@@ -150,6 +151,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-42" => crate::balance::run(),
                 "VAR-43" => crate::short_calls::run(),
                 "VAR-44" => crate::together::run(),
+                "VAR-45" => crate::advice::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };

@@ -40,6 +40,10 @@ impl VmaFlags {
     pub const MAY_WRITE: VmaFlags = VmaFlags(1 << 18);
     /// Shared mapping of an object opened, granted or sealed read-only: never writable.
     pub const NEVER_WRITE: VmaFlags = VmaFlags(1 << 19);
+    /// Anonymous pages that hold what was in a file: new ones would be empty.
+    pub const COPY_OF_FILE: VmaFlags = VmaFlags(1 << 20);
+    /// That copy could be written: it may not be what is in the file any more.
+    pub const CHANGED_COPY: VmaFlags = VmaFlags(1 << 21);
 
     pub const fn contains(self, other: VmaFlags) -> bool {
         (self.0 & other.0) == other.0
@@ -253,7 +257,8 @@ impl VmaDescriptor {
         let flags = self.flags.without(all) | perm;
         let writable = perm.contains(VmaFlags::WRITE);
         let flags = if writable {
-            flags.without(VmaFlags::EXEC_VERIFIED)
+            let copy = if flags.contains(VmaFlags::COPY_OF_FILE) { VmaFlags::CHANGED_COPY } else { VmaFlags::NONE };
+            flags.without(VmaFlags::EXEC_VERIFIED) | copy
         } else {
             // The fault handler takes COW as a permission to write.
             flags.without(VmaFlags::COW)
