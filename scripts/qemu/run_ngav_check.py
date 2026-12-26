@@ -25,6 +25,7 @@ WAYS = ("in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-p
         "twice-open", "in-two-steps", "well-masked", "in-one-file", "emptied", "theft", "theft-in-part", "theft-by-children", "mixed", "cautious")
 # Those that have ended before anybody could look: all their files are lost until a person says the word.
 # `cautious` knows the rules, and does less than what makes a program wait: only the model sees it.
+SENDERS = ("theft", "theft-in-part", "theft-by-children", "cautious")
 AT_ONCE = ("in-one-file", "emptied", "cautious")
 # The same on a USB stick, where a file has neither a number nor an owner.
 ON_A_STICK = ("in-place", "beside", "replace", "cut")
@@ -55,7 +56,6 @@ def main() -> int:
                 vm.run("mkdir -p /home/n")
                 vm.run("cd /home/n")
                 vm.run(NAME_IT)
-                vm.run(f"{RUN} sink . &")
                 if args.only in ("", "files"):
                     folder = "files"
                     vm.run(f"{RUN} bring {folder}")
@@ -72,19 +72,33 @@ def main() -> int:
                     check("a program with an attack in it does not start, another one does", out.count("status 126") + out.count("errno -13") >= 1 and "status 0" in out, out)
                     out = vm.run(f"rm {folder}/test.txt; ls {folder}")
                     check("a dangerous file can be removed", "test.txt" not in out, out)
+                if args.only in ("", "script"):
+                    # Each line is a command of its own, but whoever has started the script has started one thing.
+                    vm.run(f"{RUN} prepare script")
+                    vm.run("""echo 'for i in script/letters/*; do head -c 3000 /dev/urandom > "$i"; done' > bad.sh""")
+                    out = vm.run("exosh bad.sh", 60)
+                    check("script: held", HELD in out and "is stopped" in out, out)
+                    for pid in re.findall(r"ago\s+(\d+) .*HELD", vm.run("exo shield")):
+                        vm.run(f"exo shield end {pid}")
+                    out = vm.run(f"{RUN} count script")
+                    check("script: all the files are back", "intact: 60" in out, out)
                 if not args.only:
                     vm.run(f"{RUN} prepare well")
                     start = len(vm.log())
                     out = vm.run(f"{RUN} use well", 60)
                     out += vm.run("cp -r well again; rm -r again", 60)
                     check("work as usual is left alone", "use ended" in out and HELD.encode() not in vm.log()[start:], out)
-                ways = [way for way in args.only.split(",") if way != "files"] if args.only else [*WAYS, *(f"stick/{way}" for way in ON_A_STICK if can_make_sticks())]
+                ways = [way for way in args.only.split(",") if way not in ("files", "script")] if args.only else [*WAYS, *(f"stick/{way}" for way in ON_A_STICK if can_make_sticks())]
                 if any(way.startswith("stick/") for way in ways):
                     stick = Stick(Path(tmp) / "stick.img", 128 << 20, "exfat")
                     check("a stick is there", vm.wait(b"in /mnt/usb\n", 60, plug(vm, stick.path)))
                     vm.run("ln -s /mnt/usb stick")
+                has_sink = False
                 for folder in ways:
                     way = folder.removeprefix("stick/")
+                    if way in SENDERS and not has_sink:
+                        has_sink = True
+                        vm.run(f"{RUN} sink . &")
                     vm.run(f"{RUN} prepare {folder}")
                     out = vm.run(f"{RUN} {way} {folder}", 60)
                     left = re.search(r"intact: (\d+)", vm.run(f"{RUN} count {folder}"))
@@ -99,6 +113,9 @@ def main() -> int:
                         held = HELD in out and "is stopped" in out and "ended" not in out
                         check(f"{folder}: held, {lost} files lost of 60", held and 0 <= lost <= MOST_LOST, out)
                         shield = vm.run("exo shield")
+                    if folder == "in-place" and (pid := re.search(r"ago\s+(\d+) .*HELD", shield)):
+                        out = vm.run(f"kill -18 {pid[1]}; sleep 1; wait; {RUN} count {folder}", 90)
+                        check("a signal does not let it go on, and nobody waits for it", f"intact: {60 - lost}" in out and "is stopped" in out, out)
                     for pid in re.findall(r"ago\s+(\d+) .*(?:HELD|exo shield end)", shield):
                         out = vm.run(f"exo shield end {pid}")
                         intact = vm.run(f"{RUN} count {folder}")
