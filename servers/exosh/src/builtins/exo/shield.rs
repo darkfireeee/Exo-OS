@@ -21,6 +21,10 @@ impl Reply {
 }
 
 fn ask(kind: u32, number: u32) -> Result<Reply, i64> {
+    ask_and_wait(kind, number, 1000)
+}
+
+fn ask_and_wait(kind: u32, number: u32, patience_ms: u64) -> Result<Reply, i64> {
     let own = std::process::id();
     let is_ready = syscall::wait_for_answers(own);
     if is_ready < 0 {
@@ -31,7 +35,7 @@ fn ask(kind: u32, number: u32) -> Result<Reply, i64> {
         return Err(sent);
     }
     let mut reply = Reply { status: 0, data: [0; 56] };
-    match syscall::recv_ipc_timeout(own.into(), &mut reply, 1000) {
+    match syscall::recv_ipc_timeout(own.into(), &mut reply, patience_ms) {
         Ok(true) if reply.status == 0 => Ok(reply),
         Ok(true) => Err(reply.status),
         Ok(false) => Err(syscall::ETIMEDOUT),
@@ -39,25 +43,10 @@ fn ask(kind: u32, number: u32) -> Result<Reply, i64> {
     }
 }
 
-/// `judge::Why`.
-fn reason(why: u8) -> &'static str {
-    match why {
-        1 => "wanted to change the system",
-        2 => "wanted a file that is not its own",
-        3 => "started a program that is not signed",
-        4 => "used a call that it had given up",
-        5 => "wrote to a server that does not listen to it",
-        6 => "wanted to run data as code",
-        7 => "showed a key or a token that is not its own",
-        8 => "crashed",
-        9 => "has children that crash again and again",
-        10 => "tries every door of the network",
-        11 => "gives its keyboard and its screen to the network",
-        12 => "was turning files into noise, as those who ask for a ransom",
-        13 => "was sending many files away",
-        15 => "was emptying file after file",
-        _ => "?",
-    }
+/// A name that a program has chosen: nothing in it changes the terminal.
+fn name_in(bytes: &[u8]) -> String {
+    let name = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+    String::from_utf8_lossy(name).chars().map(|letter| if letter.is_control() { '?' } else { letter }).collect()
 }
 
 fn since(seconds: u64) -> String {
@@ -73,7 +62,7 @@ const DANGEROUS_FILE: u8 = 14;
 
 fn rule(number: u32) -> String {
     match ask(syscall::SHIELD_RULE, number) {
-        Ok(reply) => String::from_utf8_lossy(reply.data[..24].split(|&byte| byte == 0).next().unwrap_or_default()).into_owned(),
+        Ok(reply) => name_in(&reply.data[..24]),
         Err(_) => "something dangerous".into(),
     }
 }
@@ -84,7 +73,7 @@ pub fn activity(state: &mut ShellState) {
     for rank in 0..64 {
         let (Ok(who), Ok(what)) = (ask(syscall::SHIELD_STORY, 2 * rank), ask(syscall::SHIELD_STORY, 2 * rank + 1)) else { break };
         let count = |i: usize| what.u32(4 * i);
-        let name = String::from_utf8_lossy(who.data[24..48].split(|&byte| byte == 0).next().unwrap_or_default()).into_owned();
+        let name = name_in(&who.data[24..48]);
         let line = format!(
             "{:>5} {name:<16} {:>7}.{:<1} {:>7} {:>6} {:>6} {:>5} {:>6} {:>7} {:>7} {:>7} {:>5} {:>7} {:>7} {:>8} {:>7} {:>6}\n",
             who.u32(0), who.u64(8) / 1000, who.u64(8) / 100 % 10, who.u32(4), count(0), count(1), count(2) / 1024, count(3), count(4), count(5),
@@ -95,18 +84,20 @@ pub fn activity(state: &mut ShellState) {
     state.last_status = 0;
 }
 
-/// `exo shield end NUMBER`: a program that is held, with all that it has started.
+/// `exo shield end NUMBER`: ends a program that is held, with all that it has started, and gives back the files that it has spoiled.
 pub fn end(number: &str, state: &mut ShellState) {
-    let error = match number.parse() {
-        Ok(number) => ask(syscall::SHIELD_END, number).err(),
-        Err(_) => Some(syscall::EINVAL),
-    };
-    match error {
-        Some(syscall::ESRCH) => write_all(b"exo shield: this program is not held\n"),
-        Some(error) => print_errno(b"exo shield", error),
-        None => {}
+    /// Large files may take long to write.
+    const PATIENCE_MS: u64 = 15_000;
+    let answer = number.parse().map_err(|_| syscall::EINVAL).and_then(|number| ask_and_wait(syscall::SHIELD_END, number, PATIENCE_MS));
+    state.last_status = i32::from(answer.is_err());
+    match answer {
+        Ok(reply) => match (reply.u32(0), reply.u32(4)) {
+            (back, 0) => write_all(format!("{back} files given back\n").as_bytes()),
+            (back, not) => write_all(format!("{back} files given back, {not} could not be: something else has their place\n").as_bytes()),
+        },
+        Err(syscall::ESRCH) => write_all(b"exo shield: this program is not held\n"),
+        Err(error) => print_errno(b"exo shield", error),
     }
-    state.last_status = i32::from(error.is_some());
 }
 
 /// `exo shield scan PATH`: what is in a file, or in all those of a folder. The shell opens them with the rights of the person.
@@ -159,27 +150,27 @@ pub fn show(state: &mut ShellState) {
         let Ok(line) = ask(syscall::SHIELD_LINE, rank) else { break };
         let (pid, times, at) = (line.u32(0), line.u32(4), line.u64(8));
         let [why, verdict, is_over] = [16, 17, 18].map(|at| line.data[at]);
-        let name = line.data[24..48].split(|&byte| byte == 0).next().unwrap_or_default();
+        let name = name_in(&line.data[24..48]);
         let done = match (verdict, is_over) {
             (3, _) => ", stopped",
             (2, 0) => ", CONFINED",
             (2, _) => ", was confined",
             (4, 0) => ", HELD",
-            (4, 1) => ", was held",
-            (4, _) => ", goes on",
+            (4, 1) => ", has ended: `exo shield end` gives the files back",
+            (4, 2) => ", goes on",
+            (4, _) => ", ended",
             _ => "",
         };
         let ago = since(now.saturating_sub(at) / 1000);
-        let name = String::from_utf8_lossy(name);
         let text = if why == DANGEROUS_FILE {
             format!("{ago:>7} ago  {pid:>5} has written {name}: it holds {}, and nobody opens it any more\n", rule(line.u32(20)))
         } else {
-            format!("{ago:>7} ago  {pid:>5} {name:<16} {} ({times}){done}\n", reason(why))
+            format!("{ago:>7} ago  {pid:>5} {name:<16} {} ({times}){done}\n", syscall::shield_reason(why))
         };
         write_all(text.as_bytes());
     }
     if confined != 0 {
-        write_all(b"admin release NUMBER lets a program go on, exo shield end NUMBER ends it\n");
+        write_all(b"admin release NUMBER lets a program go on, exo shield end NUMBER ends it and gives the files back\n");
     }
     state.last_status = 0;
 }

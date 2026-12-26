@@ -301,7 +301,8 @@ pub fn sys_exo_shield_drain(
                 return if copy_to_user(buf_ptr as *mut u8, piece.as_ptr(), piece.len()).is_ok() { piece.len() as i64 } else { EFAULT };
             }
             13 => crate::security::activity::files::judged(target_pid, count != 0),
-            15 => crate::security::activity::end(target_pid),
+            // How many files it has given back, then those that it could not, in two halves.
+            15 => return crate::security::activity::end(target_pid).map_or(ESRCH, |given| i64::from(given.back) << 16 | i64::from(given.not)),
             14 => return crate::security::activity::files::ask(target_pid, count as u32).map_or(ESRCH, i64::from),
             // The name of a process, for people.
             6 => {

@@ -57,7 +57,10 @@ impl Seen {
 
     /// Files that nobody can read any more: spoiled where they were, or written elsewhere before they were removed.
     fn hostages(&self) -> u64 {
-        self.count(Did::Spoil) + self.count(Did::MakeNoise).min(self.count(Did::Remove)) + self.count(Did::Convert) / 2
+        let [noise, removed] = [Did::MakeNoise, Did::Remove].map(|what| self.count(what));
+        // Read first, all of them may be in a single file. Compressed as everybody does, that file is no noise.
+        let in_one = if noise != 0 && self.count(Did::Read) >= removed { removed / 2 } else { 0 };
+        self.count(Did::Spoil) + noise.min(removed).max(in_one) + self.count(Did::Convert) / 2
     }
 
     /// What an attack looks like in there, if there is one.
@@ -95,6 +98,7 @@ mod tests {
             &[(Did::Read, 6), (Did::Make, 6), (Did::MakeNoise, 6), (Did::Remove, 6)],
             &[(Did::Spoil, 3), (Did::MakeNoise, 3), (Did::Remove, 9)],
             &[(Did::Convert, 12)],
+            &[(Did::Read, 12), (Did::MakeNoise, 1), (Did::Remove, 12)],
         ] {
             assert_eq!(did(way).attack(), Some(Why::TakesHostages), "{way:?}");
         }
@@ -123,6 +127,8 @@ mod tests {
             // Compresses a folder; empties one; builds a project; copies everything; updates itself; protects two letters.
             &[(Did::Read, 5000), (Did::ReadBytes, 1 << 30), (Did::Make, 1), (Did::MakeNoise, 0)][..],
             &[(Did::Remove, 20_000)],
+            // Moves a folder into an archive.
+            &[(Did::Read, 400), (Did::Make, 1), (Did::Remove, 400)],
             &[(Did::Start, 900), (Did::Read, 9000), (Did::Make, 3000), (Did::MakeNoise, 40), (Did::Remove, 2), (Did::Rename, 800)],
             &[(Did::Read, 9000), (Did::Make, 9000), (Did::MakeNoise, 3000)],
             &[(Did::Connect, 3), (Did::Send, 4000), (Did::Make, 200), (Did::Change, 200), (Did::Convert, 3)],

@@ -152,7 +152,7 @@ fn send(sock: ResolvedNetSocket, parts: Parts, flags: u32, addr_ptr: u64, addr_l
     };
     if sock.sock_type != SOCK_STREAM {
         let sent = send_datagram(&sock, parts, flags, to)?;
-        crate::security::activity::sent(current_pid(), sent as usize);
+        crate::security::activity::sent(current_pid(), sent as usize, true);
         return Ok(sent);
     }
     let mut done = 0;
@@ -168,7 +168,7 @@ fn send(sock: ResolvedNetSocket, parts: Parts, flags: u32, addr_ptr: u64, addr_l
             Err(errno) => return Err(errno),
         }
     }
-    crate::security::activity::sent(current_pid(), done);
+    crate::security::activity::sent(current_pid(), done, false);
     Ok(done as i64)
 }
 

@@ -232,6 +232,28 @@ pub const SHIELD_END: u32 = 6;
 /// What the command of this rank has done, the last one first: twice its rank, then one more for the counts.
 pub const SHIELD_STORY: u32 = 7;
 
+/// What a program has done, by the number that `exo_shield` gives it (`judge::Why`). The same words for the journal and for the shell.
+pub fn shield_reason(why: u8) -> &'static str {
+    match why {
+        1 => "wanted to change the system",
+        2 => "wanted a file that is not its own",
+        3 => "started a program that is not signed",
+        4 => "used a call that it had given up",
+        5 => "wrote to a server that does not listen to it",
+        6 => "wanted to run data as code",
+        7 => "showed a key or a token that is not its own",
+        8 => "crashed",
+        9 => "has children that crash again and again",
+        10 => "tries every door of the network",
+        11 => "gives its keyboard and its screen to the network",
+        12 => "was turning files into noise, as those who ask for a ransom",
+        13 => "was sending many files away",
+        15 => "was emptying file after file",
+        16 => "was doing what attacks do",
+        _ => "did something unknown",
+    }
+}
+
 /// Tells `exo_shield` what the client `pid` has tried, through the kernel: it never waits, and the report cannot be
 /// forged by a program. From the crypto server: it has used the key of another client. From the network server: nobody
 /// answers at the place `what`, a number made from the address and the port.

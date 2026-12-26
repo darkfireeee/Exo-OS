@@ -80,6 +80,7 @@ pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobI
     }
     note_written_file(path, new);
     name_new_blob(&parent, &leaf, new, kind)?;
+    crate::security::activity::has_moved(&blob, new, pid);
     name_removed(blob, kind, pid)?;
     Ok(new)
 }
@@ -95,7 +96,7 @@ pub fn blob_id_in_use(blob: &BlobId) -> Result<bool, FsBridgeError> {
         || is_deferred_unlink(blob)
         || BLOB_CACHE.contains(blob)
         // Pages shared by `mmap` are written back into the blob they came from.
-        || SHARED_BLOB_FRAMES.lock().iter().any(|page| page.blob_id == *blob)
+        || SHARED_BLOB_FRAMES.lock().has_any_of(blob)
         || object_store::lookup_mapping(blob)
             .map_err(exofs_to_bridge_error)?
             .is_some())

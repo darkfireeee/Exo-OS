@@ -7,7 +7,10 @@
 pub const PIECE: usize = 256;
 const LEAST: usize = 128;
 
-/// Bits 0 to 2: which pieces are noise. The others: what the file begins like.
+/// Bytes at the end of the file, where most formats say that they are complete.
+pub const END: usize = 64;
+
+/// Bits 0 to 2: which pieces are noise. Bits 3 to 8: what the file begins like. Bit 9: it ends as its format does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape(u16);
 
@@ -64,6 +67,23 @@ const FORMATS: [(usize, &[u8]); 33] = [
     (0, b"Salted__"),
 ];
 
+const IS_COMPLETE: u16 = 1 << 9;
+
+/// What is at the end of a file of these formats. Whoever turns a compressed file into noise and leaves its beginning alone does
+/// not change what it looks like, except there.
+const ENDS: [(&[u8], &[u8]); 6] = [
+    (b"\xff\xd8\xff", b"\xff\xd9"),
+    (b"\x89PNG", b"IEND\xae\x42\x60\x82"),
+    (b"GIF8", b"\0\x3b"),
+    (b"PK\x03\x04", b"PK\x05\x06"),
+    (b"%PDF-", b"%%EOF"),
+    (b"-----BEGIN PGP MESSAGE-----", b"-----END PGP MESSAGE-----"),
+];
+
+fn is_complete(first: &[u8], end: &[u8]) -> bool {
+    ENDS.iter().any(|(name, last)| first.starts_with(name) && end.windows(last.len()).any(|bytes| bytes == *last))
+}
+
 /// How far from noise: about 255 for noise, thousands for a text or a program. Compressed data without its name is as noise.
 fn unevenness(piece: &[u8]) -> u32 {
     let mut seen = [0u16; 256];
@@ -99,11 +119,13 @@ impl Shape {
     pub const NOTHING: Self = Self(0);
 
     /// `pieces`: the beginning of the file, then two others. The same one again for a small file.
-    pub fn of(pieces: [&[u8]; 3]) -> Self {
+    /// `end`: its last bytes.
+    pub fn of(pieces: [&[u8]; 3], end: &[u8]) -> Self {
         let noise = pieces.iter().enumerate().fold(0, |bits, (i, piece)| bits | u16::from(is_noise(piece)) << i);
         let first = pieces[0].first();
         let is_blank = pieces.iter().all(|piece| piece.len() >= LEAST && piece.iter().all(|byte| Some(byte) == first));
-        Self(noise | if is_blank { BLANK } else { head_of(pieces[0]) } << 3)
+        let complete = if is_complete(pieces[0], end) { IS_COMPLETE } else { 0 };
+        Self(noise | if is_blank { BLANK } else { head_of(pieces[0]) } << 3 | complete)
     }
 
     fn noise(self) -> u16 {
@@ -111,7 +133,7 @@ impl Shape {
     }
 
     fn head(self) -> u16 {
-        self.0 >> 3
+        self.0 >> 3 & 0x3F
     }
 
     fn says_its_name(self) -> bool {
@@ -125,13 +147,23 @@ impl Shape {
 
     /// A file that made sense has become one that does not.
     pub fn is_spoiled_by(self, now: Self) -> bool {
-        if now.says_its_name() || self.head() == NOTHING {
+        if self.head() == NOTHING {
             return false;
         }
         let new_noise = (now.noise() & !self.noise()).count_ones();
+        if now.says_its_name() {
+            // A format that does not compress has kept its beginning, and nothing else.
+            return now.head() == self.head() && self.noise() == 0 && new_noise >= 2;
+        }
         let has_lost_its_name = self.says_its_name() && now.noise() & 1 != 0;
         let is_coded = now.head() == CODED && self.head() != CODED;
-        new_noise >= 2 || has_lost_its_name || is_coded
+        let was_clear = self.noise() == 0 && new_noise != 0;
+        new_noise >= 2 || was_clear || has_lost_its_name || is_coded
+    }
+
+    /// It begins as before, and it is not complete any more. Only said of a file that nobody is writing.
+    pub fn is_broken_by(self, now: Self) -> bool {
+        self.0 & IS_COMPLETE != 0 && now.0 & IS_COMPLETE == 0 && now.head() == self.head()
     }
 
     /// Nothing is left of a file that made sense: it is empty, or full of zeros.
@@ -176,7 +208,7 @@ mod tests {
     fn shape(content: &[u8]) -> Shape {
         let piece = |at: usize| &content[at..content.len().min(at + PIECE)];
         let [second, third] = places(content.len(), 0x0123_4567_89AB_CDEF);
-        Shape::of([piece(0), piece(second), piece(third)])
+        Shape::of([piece(0), piece(second), piece(third)], &content[content.len().saturating_sub(END)..])
     }
 
     fn text(size: usize) -> Vec<u8> {
@@ -230,6 +262,26 @@ mod tests {
             half[start..].copy_from_slice(&noise(end - start, 7));
             assert!(shape(&text(300_000)).is_spoiled_by(shape(&half)));
         }
+        // The first quarter is left alone: whatever the places, one of them is in the rest.
+        for (i, file) in [text(9000), table(9000), [&b"BM"[..], &table(9000)].concat()].iter().enumerate() {
+            let mut part = file.clone();
+            part[2300..].copy_from_slice(&noise(file.len() - 2300, 8));
+            let seen = (0..200u64).filter(|&i| {
+                let secret = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let look = |content: &[u8]| {
+                    let [second, third] = places(content.len(), secret);
+                    Shape::of([&content[..PIECE], &content[second..second + PIECE], &content[third..third + PIECE]], &content[content.len() - END..])
+                };
+                look(file).is_spoiled_by(look(&part))
+            });
+            assert!(seen.count() >= if i < 2 { 200 } else { 80 }, "{i}");
+        }
+        // Noise that becomes another noise: only its end tells.
+        let whole = [named(b"\xff\xd8\xff\xe0", 9000, 1), b"\xff\xd9".to_vec()].concat();
+        let mut part = whole.clone();
+        part[2300..].copy_from_slice(&noise(whole.len() - 2300, 0x71));
+        assert!(!shape(&whole).is_spoiled_by(shape(&part)) && shape(&whole).is_broken_by(shape(&part)));
+        assert!(!shape(&whole).is_broken_by(shape(&whole)) && !shape(&part).is_broken_by(shape(&whole)) && !shape(&whole).is_broken_by(shape(&text(3000))));
         // Zeros, or nothing at all: it is lost too, and nobody will give it back.
         assert!(files.iter().all(|file| [&vec![0; file.len()][..], &[]].iter().all(|now| shape(file).is_erased_by(shape(now)) && !shape(file).is_spoiled_by(shape(now)))));
         assert!(!shape(&[0; 900]).is_erased_by(shape(&[])) && !shape(&[]).is_erased_by(shape(&[])) && !shape(&text(3000)).is_erased_by(shape(&text(10_000))));

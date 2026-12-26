@@ -76,22 +76,53 @@ fn name_of(pid: u32) -> [u8; NAME] {
     name
 }
 
-fn carry_out(verdict: Verdict, pid: u32) {
+/// One line of the journal, that is kept on the disk: `admin log`.
+struct Line {
+    text: [u8; 200],
+    len: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let room = &mut self.text[self.len..];
+        let count = text.len().min(room.len());
+        room[..count].copy_from_slice(&text.as_bytes()[..count]);
+        self.len += count;
+        Ok(())
+    }
+}
+
+/// Who, what is done with them, and why. The name is that of a file, that anybody may choose: only its plain letters are written.
+fn note(judge: &Judge, pid: u32, what: &str) {
+    use core::fmt::Write;
+    let Some(alert) = judge.last_about(pid) else { return };
+    let mut line = Line { text: [0; 200], len: 0 };
+    let name = alert.name.iter().take_while(|&&byte| byte != 0).map(|&byte| if byte.is_ascii_graphic() { char::from(byte) } else { '?' });
+    // A line never fails, it is cut.
+    let _is_written = line.write_str("exo_shield: ").and_then(|()| name.into_iter().try_for_each(|letter| line.write_char(letter)));
+    let _is_written = writeln!(line, " ({pid}) {what}: it {}", syscall::shield_reason(alert.why));
+    syscall::boot_log(&line.text[..line.len]);
+}
+
+fn carry_out(judge: &mut Judge, verdict: Verdict, pid: u32) {
     const SIGKILL: u64 = 9;
     match verdict {
         Verdict::Confine => {
             order(CONFINE, pid);
-            syscall::boot_log(b"exo_shield: a program is confined, see `exo shield`\n");
+            note(judge, pid, "is confined, see `exo shield`");
         }
         Verdict::Stop => {
             order(CONFINE, pid);
             // SAFETY: only numbers.
             unsafe { syscall::syscall2(syscall::SYS_KILL, u64::from(pid), SIGKILL) };
-            syscall::boot_log(b"exo_shield: a program is stopped, see `exo shield`\n");
+            note(judge, pid, "is stopped");
         }
         Verdict::Pause => {
-            order(PAUSE, pid);
-            syscall::boot_log(b"exo_shield: a program is held and waits for you, see `exo shield`\n");
+            let is_there = order(PAUSE, pid) == 0;
+            note(judge, pid, "is held and waits for you, see `exo shield`");
+            if !is_there {
+                judge.forget(pid);
+            }
         }
         Verdict::Nothing | Verdict::Told => {}
     }
@@ -100,7 +131,8 @@ fn carry_out(verdict: Verdict, pid: u32) {
 fn hear(judge: &mut Judge, event: &Event) {
     let now = monotonic_ms();
     let pid = event.pid;
-    carry_out(judge.hear(event, now, role_of(pid), || name_of(pid)), pid);
+    let verdict = judge.hear(event, now, role_of(pid), || name_of(pid));
+    carry_out(judge, verdict, pid);
     // A program that has its children do it, one try each.
     let is_shared = event.kind == judge::kind::NETWORK || (event.kind, event.opcode) == (judge::kind::MEMORY, judge::CRASH);
     if !is_shared {
@@ -113,7 +145,7 @@ fn hear(judge: &mut Judge, event: &Event) {
             judge::kind::NETWORK => judge.door_of_child(parent, event.arg0, now, role, || name_of(parent)),
             _ => judge.child_crashed(parent, now, role, || name_of(parent)),
         };
-        carry_out(verdict, parent);
+        carry_out(judge, verdict, parent);
     }
 }
 
@@ -128,11 +160,9 @@ fn watch_the_stories(judge: &mut Judge) {
         let count = usize::try_from(count).unwrap_or(0).min(AT_ONCE);
         for story in &seen[..count] {
             let verdict = judge.watch(story, monotonic_ms(), || name_of(story.pid));
-            carry_out(verdict, story.pid);
+            carry_out(judge, verdict, story.pid);
             // Only now: one that waits must find what was decided.
-            if story.damage != 0 {
-                order(LOOKED, story.pid);
-            }
+            order(LOOKED, story.pid);
         }
         if count < AT_ONCE {
             break;
@@ -317,8 +347,11 @@ fn answer(judge: &mut Judge, request: &Request) -> Reply {
         },
         // Whoever is at the console may end what they have started, without a password.
         SHIELD_END if class != SVC_EXOSH => Reply::new(syscall::EPERM),
-        SHIELD_END if judge.release(number) == Some(Verdict::Pause) => {
-            order(END, number);
+        SHIELD_END if judge.end(number) => {
+            // Two halves: how many files are back, and how many are not.
+            let given = u32::try_from(order(END, number)).unwrap_or(0);
+            reply.data[..4].copy_from_slice(&(given >> 16).to_le_bytes());
+            reply.data[4..8].copy_from_slice(&(given & 0xFFFF).to_le_bytes());
             reply
         }
         SHIELD_END => Reply::new(syscall::ESRCH),

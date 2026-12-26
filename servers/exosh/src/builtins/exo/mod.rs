@@ -108,7 +108,7 @@ fn print_exo_help() {
     write_all(b"  log [--filter <tag>]  Display recent system monitor logs\n");
     write_all(b"  shield                What ExoShield has seen, and the programs that it holds\n");
     write_all(b"  shield activity       What each command has done with files and the network\n");
-    write_all(b"  shield end NUMBER     Ends a program that is held\n");
+    write_all(b"  shield end NUMBER     Ends a program that is held, and gives back the files that it has spoiled\n");
     write_all(b"  shield scan PATH      Looks for known attacks in a file or a folder\n");
     write_all(b"  disk check|repair     Read the whole disk, name what is damaged, repair what can be\n");
     write_all(b"  wayland, gui, gpu     Inspect Wayland Compositor & VirtIO-GPU status\n");

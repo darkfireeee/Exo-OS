@@ -162,6 +162,15 @@ impl Record {
 
 pub const NAME: usize = 24;
 
+// `Alert::is_over`.
+pub const WAITS: u8 = 0;
+/// On its own, or somebody has killed it.
+pub const HAS_ENDED: u8 = 1;
+/// A person has let it go on.
+pub const GOES_ON: u8 = 2;
+/// A person has ended it, and has the files back.
+pub const WAS_ENDED: u8 = 3;
+
 /// One line of the list.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +181,7 @@ pub struct Alert {
     pub at_ms: u64,
     pub why: u8,
     pub verdict: u8,
-    /// 1: the process has ended. 2: a person has let it go on.
+    /// `WAITS`, and what follows.
     pub is_over: u8,
     pub _pad: u8,
     /// The rule that a dangerous file is right for.
@@ -197,10 +206,12 @@ pub struct Story {
     pub seen: Seen,
     pub at_ms: u64,
     pub name: [u8; NAME],
+    /// A person has decided: it is not held again.
+    is_decided: bool,
 }
 
 impl Story {
-    const NONE: Self = Self { seen: Seen { pid: 0, folders: 0, age_ms: 0, damage: 0, counts: [0; COUNTERS] }, at_ms: 0, name: [0; NAME] };
+    const NONE: Self = Self { seen: Seen { pid: 0, folders: 0, age_ms: 0, damage: 0, counts: [0; COUNTERS] }, at_ms: 0, name: [0; NAME], is_decided: false };
 }
 
 pub struct Judge {
@@ -299,8 +310,8 @@ impl Judge {
 
     /// What a command does with its rights: see `conduct.rs`. It is paused once: whoever lets it go on knows what it does.
     pub fn watch(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME]) -> Verdict {
-        self.note_story(seen, now, &name);
-        let Some(why) = seen.attack().filter(|_| seen.pid > 1) else { return Verdict::Nothing };
+        let is_decided = self.note_story(seen, now, &name);
+        let Some(why) = seen.attack().filter(|_| seen.pid > 1 && !is_decided) else { return Verdict::Nothing };
         let record = self.record(seen.pid, now);
         if record.is_paused {
             return Verdict::Nothing;
@@ -310,14 +321,16 @@ impl Judge {
         Verdict::Pause
     }
 
-    fn note_story(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME]) {
+    fn note_story(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME]) -> bool {
         // The number of a process serves again: the same one that is younger is another one.
         let is_same = |story: &Story| story.seen.pid == seen.pid && story.seen.age_ms <= seen.age_ms;
         let known = self.stories.iter().position(is_same);
         let oldest = || (0..STORIES).min_by_key(|&i| self.stories[i].at_ms).unwrap_or(0);
         let place = known.unwrap_or_else(oldest);
-        let known_name = known.map(|place| self.stories[place].name).filter(|name| name[0] != 0);
-        self.stories[place] = Story { seen: *seen, at_ms: now, name: known_name.unwrap_or_else(name) };
+        let before = known.map_or(Story::NONE, |place| self.stories[place]);
+        let name = if before.name[0] == 0 { name() } else { before.name };
+        self.stories[place] = Story { seen: *seen, at_ms: now, name, ..before };
+        before.is_decided
     }
 
     /// The command number `rank`, the one that has done something last first.
@@ -369,12 +382,12 @@ impl Judge {
     }
 
     /// The process has ended: its number will be given to another one, that has done nothing.
-    fn forget(&mut self, pid: u32) {
+    pub fn forget(&mut self, pid: u32) {
         for record in self.records.iter_mut().filter(|record| record.pid == pid) {
             *record = Record::NONE;
         }
-        for alert in self.alerts.iter_mut().filter(|alert| alert.pid == pid) {
-            alert.is_over = 1;
+        for alert in self.alerts.iter_mut().filter(|alert| alert.pid == pid && alert.is_over == WAITS) {
+            alert.is_over = HAS_ENDED;
         }
     }
 
@@ -383,10 +396,29 @@ impl Judge {
         let record = self.records.iter_mut().find(|record| record.pid == pid && (record.is_confined || record.is_paused))?;
         let held_by = if record.is_paused { Verdict::Pause } else { Verdict::Confine };
         *record = Record::NONE;
-        for alert in self.alerts.iter_mut().filter(|alert| alert.pid == pid && alert.verdict == held_by as u8 && alert.is_over == 0) {
-            alert.is_over = 2;
-        }
+        self.decide(pid, held_by, GOES_ON);
         Some(held_by)
+    }
+
+    /// A person ends a program that is held, or one that has ended on its own: its files wait to be given back.
+    pub fn end(&mut self, pid: u32) -> bool {
+        self.records.iter_mut().filter(|record| record.pid == pid && record.is_paused).for_each(|record| *record = Record::NONE);
+        self.decide(pid, Verdict::Pause, WAS_ENDED)
+    }
+
+    fn decide(&mut self, pid: u32, held_by: Verdict, is_over: u8) -> bool {
+        // The last story that has this number.
+        let story = self.stories.iter_mut().filter(|story| story.seen.pid == pid).max_by_key(|story| story.at_ms);
+        if let Some(story) = story.filter(|_| held_by == Verdict::Pause) {
+            story.is_decided = true;
+        }
+        let mut is_found = false;
+        let waits = |alert: &&mut Alert| alert.pid == pid && alert.verdict == held_by as u8 && [WAITS, HAS_ENDED].contains(&alert.is_over);
+        for alert in self.alerts.iter_mut().filter(waits) {
+            alert.is_over = is_over;
+            is_found = true;
+        }
+        is_found
     }
 
     /// How many lines there are, and how many programs are held.
@@ -394,6 +426,11 @@ impl Judge {
         let lines = self.alerts.iter().filter(|alert| alert.times != 0).count();
         let confined = self.records.iter().filter(|record| record.pid != 0 && (record.is_confined || record.is_paused)).count();
         (lines as u32, confined as u32)
+    }
+
+    /// The last line about a process.
+    pub fn last_about(&self, pid: u32) -> Option<Alert> {
+        self.alerts.iter().filter(|alert| alert.pid == pid && alert.times != 0).max_by_key(|alert| alert.at_ms).copied()
     }
 
     /// The line number `rank`, the newest first.
@@ -571,6 +608,17 @@ mod tests {
         assert_eq!((line.pid, line.why, line.verdict, line.is_over), (70, Why::TakesHostages as u8, Verdict::Pause as u8, 0));
         assert_eq!((judge.count(), judge.release(70), judge.count()), ((1, 1), Some(Verdict::Pause), (1, 0)));
         assert_eq!(judge.line(0).unwrap().is_over, 2);
+        let hostages = seen;
+        // It is judged, and is not held again: nor is one that a person has ended, whatever is left of it.
+        assert_eq!(judge.watch(&Seen { counts: hostages.counts.map(|count| 2 * count), ..hostages }, 60, nobody), Verdict::Nothing);
+        let other = Seen { pid: 71, ..hostages };
+        assert_eq!((judge.watch(&other, 70, nobody), judge.end(71), judge.watch(&other, 80, nobody), judge.end(71)), (Verdict::Pause, true, Verdict::Nothing, false));
+        assert_eq!(judge.line(0).map(|line| line.is_over), Some(WAS_ENDED));
+        // One that has ended on its own still has files to give back, once.
+        let gone = Seen { pid: 72, ..hostages };
+        assert_eq!(judge.watch(&gone, 90, nobody), Verdict::Pause);
+        judge.forget(72);
+        assert_eq!((judge.count().1, judge.line(0).unwrap().is_over, judge.end(72), judge.end(72)), (0, HAS_ENDED, true, false));
         // What each command has done, the last one first.
         for pid in 100..300 {
             judge.watch(&Seen { pid, age_ms: 5, ..Seen::default() }, u64::from(pid), nobody);

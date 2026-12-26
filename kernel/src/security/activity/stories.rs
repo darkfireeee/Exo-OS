@@ -1,0 +1,759 @@
+//! One command and all that it has started: what is counted, and who waits.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use crate::fs::exofs::core::types::BlobId;
+use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
+use crate::process::core::{pcb::ProcessControlBlock, pid::Pid, registry::PROCESS_REGISTRY};
+use crate::scheduler::sync::spinlock::SpinLock;
+use crate::security::zero_trust::{process_state, restriction_flags::AWAITS_A_LOOK};
+use super::{before::{Given, Kept}, files, shape::{self, Shape}};
+
+/// What is counted. The order is that of `exo_shield`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Did {
+    /// Programs started.
+    Start = 0,
+    /// Files opened to be read, and how large they are.
+    Read = 1,
+    ReadBytes = 2,
+    /// New files.
+    Make = 3,
+    /// Files of somebody else opened to be changed, or replaced.
+    Change = 4,
+    /// Files of somebody else that made sense, and do not any more.
+    Spoil = 5,
+    /// Files of somebody else that have another format now.
+    Convert = 6,
+    /// New files full of noise.
+    MakeNoise = 7,
+    /// Files of somebody else removed.
+    Remove = 8,
+    Rename = 9,
+    /// Bytes given to the network.
+    Send = 10,
+    Connect = 11,
+    /// Files of somebody else that are empty now, or full of zeros.
+    Erase = 12,
+}
+
+pub const COUNTERS: usize = 13;
+
+/// One command and all that it has started.
+pub struct Story {
+    /// The first process.
+    pub pid: u32,
+    /// Never given twice.
+    id: u64,
+    since_ns: u64,
+    counts: [AtomicU64; COUNTERS],
+    /// Which folders it has touched, one bit each: a bit for several of them at worst.
+    folders: AtomicU64,
+    /// Files of somebody else that it can change now.
+    in_hand: SpinLock<Vec<InHand>>,
+    has_some_in_hand: AtomicBool,
+    /// The one to look at next.
+    turn: AtomicUsize,
+    /// What it could make a person lose.
+    kept: Kept,
+    /// It is in `CHANGED`.
+    is_listed: AtomicBool,
+    has_changed: AtomicBool,
+    /// `worry` at which `exo_shield` is asked again.
+    ask_at: AtomicU64,
+    /// How many times it was asked, and has looked.
+    asked: AtomicU64,
+    looked: AtomicU64,
+    /// A person has said that this story may go on.
+    is_allowed: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct InHand {
+    blob: BlobId,
+    /// What it looked like.
+    was: Shape,
+    /// Closed or not, the program changes it through its memory.
+    is_mapped: bool,
+    /// It is spoiled, and was counted.
+    is_told: bool,
+    /// Nothing was left of it the last time.
+    was_empty: bool,
+}
+
+/// Files spoiled between two looks. A person who protects a few files of theirs never waits.
+const PATIENCE: u64 = 6;
+/// Longest wait for a look. Without `exo_shield`, a program goes on: slowly, if it is one that spoils files.
+const LONGEST_WAIT_MS: u64 = 600;
+/// Stories that wait to be read. A new one beyond that takes the place of one that has harmed nothing.
+const LISTED: usize = 256;
+
+static CHANGED: SpinLock<Vec<Arc<Story>>> = SpinLock::new(Vec::new());
+
+pub(super) fn now_ns() -> u64 {
+    crate::scheduler::timer::clock::monotonic_ns()
+}
+
+impl Story {
+    fn new(pid: u32) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            pid,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            since_ns: now_ns(),
+            counts: [const { AtomicU64::new(0) }; COUNTERS],
+            folders: AtomicU64::new(0),
+            in_hand: SpinLock::new(Vec::new()),
+            has_some_in_hand: AtomicBool::new(false),
+            turn: AtomicUsize::new(0),
+            kept: Kept::new(),
+            is_listed: AtomicBool::new(false),
+            has_changed: AtomicBool::new(false),
+            ask_at: AtomicU64::new(PATIENCE),
+            asked: AtomicU64::new(0),
+            looked: AtomicU64::new(0),
+            is_allowed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn count(&self, what: Did) -> u64 {
+        self.counts[what as usize].load(Ordering::Relaxed)
+    }
+
+    /// How many files a person has lost. A new file full of noise only counts with one that is gone: together, they are a
+    /// file that was taken hostage under another name.
+    fn damage(&self) -> u64 {
+        let [spoiled, converted, noise, removed] = [Did::Spoil, Did::Convert, Did::MakeNoise, Did::Remove].map(|what| self.count(what));
+        // All of them may be in a single file.
+        let in_one = removed / if noise == 0 { 32 } else { 4 };
+        spoiled + converted / 2 + noise.min(removed) + self.count(Did::Erase) / 2 + in_one
+    }
+
+    /// When to ask `exo_shield`: each few files that are lost, and each time that twice as much was sent by a program that
+    /// has read many files.
+    fn worry(&self) -> u64 {
+        const MANY: u64 = 12;
+        const MUCH: u64 = 64 << 10;
+        let much = if self.count(Did::Read) >= MANY && self.count(Did::Connect) != 0 { self.count(Did::Send) / MUCH } else { 0 };
+        self.damage() + much.checked_ilog2().map_or(0, |doubled| PATIENCE * (1 + u64::from(doubled)))
+    }
+
+    fn add(self: &Arc<Self>, what: Did, how_many: u64) {
+        self.counts[what as usize].fetch_add(how_many, Ordering::Relaxed);
+        if !self.has_changed.swap(true, Ordering::AcqRel) && !self.is_listed.swap(true, Ordering::AcqRel) {
+            self.list();
+        }
+        let worry = self.worry();
+        if worry >= self.ask_at.load(Ordering::Relaxed) && !self.is_allowed.load(Ordering::Relaxed) {
+            self.ask_at.store(worry + PATIENCE, Ordering::Relaxed);
+            self.asked.fetch_add(1, Ordering::AcqRel);
+            let current = crate::syscall::fast_path::syscall_current_pid();
+            if story_of(current).is_some_and(|its| Arc::ptr_eq(&its, self)) {
+                process_state::restrict_process(current, AWAITS_A_LOOK);
+            } else {
+                // Seen from outside: whichever of them calls next.
+                each_process_of(self.pid, |pcb| {
+                    process_state::restrict_process(pcb.pid.0, AWAITS_A_LOOK);
+                });
+            }
+        }
+    }
+
+    fn list(self: &Arc<Self>) {
+        let mut changed = CHANGED.lock();
+        if changed.len() >= LISTED {
+            let harmless = changed.iter().position(|story| story.damage() == 0 && story.count(Did::Send) == 0);
+            // All of them have done something: the first one was read many times already.
+            changed.swap_remove(harmless.unwrap_or(0)).is_listed.store(false, Ordering::Release);
+        }
+        if changed.try_reserve(1).is_ok() {
+            changed.push(Arc::clone(self));
+        } else {
+            self.is_listed.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// The story of a child of `parent`. What a person starts from the shell of the console or from the desktop begins a new one.
+/// `None`: a server, whose code comes with the system.
+pub fn of_child(parent: &ProcessControlBlock, child: Pid) -> Option<Arc<Story>> {
+    use crate::security::{service_class_of, ServiceClass};
+    if matches!(service_class_of(parent.pid), ServiceClass::Exosh | ServiceClass::ExoCompositor) {
+        return Arc::try_new(Story::new(child.0)).ok();
+    }
+    parent.story.get().cloned()
+}
+
+/// The child of `init` that runs a command of the administrator.
+pub fn begin(pcb: &ProcessControlBlock) {
+    if let Ok(story) = Arc::try_new(Story::new(pcb.pid.0)) {
+        pcb.story.call_once(|| story);
+    }
+}
+
+fn story_of(pid: u32) -> Option<Arc<Story>> {
+    PROCESS_REGISTRY.find_by_pid(Pid(pid))?.story.get().cloned()
+}
+
+/// Where programs put what they only need for a while. All the rest belongs to somebody.
+fn is_kept(path: &[u8]) -> bool {
+    let is_in = |folder: &[u8]| path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest[0] == b'/');
+    ![&b"/tmp"[..], b"/var/tmp", b"/run", b"/dev", b"/proc", b"/sys"].into_iter().any(is_in)
+}
+
+// ── Who has made which file ──────────────────────────────────────────────────
+
+/// A few thousand files made lately, and by which story. A place taken by another file only makes the first one count as
+/// one of somebody else.
+static MADE: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+
+/// A number that no program can choose for its files.
+pub(super) fn secret_of(blob: &BlobId) -> u64 {
+    static KEY: spin::Once<[u8; 32]> = spin::Once::new();
+    let key = KEY.call_once(|| {
+        let mut key = [0; 32];
+        crate::security::rng_fill(&mut key);
+        key
+    });
+    let hash = blake3::keyed_hash(key, &blob.0);
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap_or_default())
+}
+
+fn note_made(secret: u64, story: &Story) {
+    MADE[secret as usize % MADE.len()].store((secret & !0xFFF) ^ story.id << 1 | 1, Ordering::Relaxed);
+}
+
+fn was_made_by(secret: u64, story: &Story) -> bool {
+    MADE[secret as usize % MADE.len()].load(Ordering::Relaxed) == (secret & !0xFFF) ^ story.id << 1 | 1
+}
+
+pub(super) fn size_of_file(blob: &BlobId) -> Option<usize> {
+    crate::syscall::fs_bridge::file_ops::blob_len(blob).ok()
+}
+
+/// `None`: it is not worth reading a large file from the disk for this.
+fn look_at(blob: &BlobId, secret: u64) -> Option<Shape> {
+    const LARGE: usize = 4 << 20;
+    let size = size_of_file(blob)?;
+    if size == 0 {
+        return Some(Shape::NOTHING);
+    }
+    if size > LARGE && !crate::fs::exofs::cache::BLOB_CACHE.contains(blob) {
+        return None;
+    }
+    let read = |at: usize, count: usize| crate::syscall::fs_bridge::file_ops::read_with_memory(blob, at, count).ok();
+    let [second, third] = shape::places(size, secret);
+    let [first, second, third] = [read(0, shape::PIECE)?, read(second, shape::PIECE)?, read(third, shape::PIECE)?];
+    Some(Shape::of([&first, &second, &third], &read(size.saturating_sub(shape::END), shape::END)?))
+}
+
+// ── What the calls tell ──────────────────────────────────────────────────────
+
+/// A program is about to open `path` (normalized, without symbolic links), before anything changes. `existing`: the file that
+/// is there. The answer goes with the open file, until it is closed.
+pub fn opening(path: &[u8], existing: Option<&BlobId>, reads: bool, writes: bool, pid: u32) -> Option<Shape> {
+    let story = story_of(pid)?;
+    let secret = existing.map(secret_of);
+    // Its own files are not counted, but one of them may be where the content of others goes, unreadable.
+    if let (Some(blob), Some(secret), true) = (existing, secret, writes) {
+        if was_made_by(secret, &story) {
+            if is_kept(path) {
+                files::written(path, blob, pid);
+            }
+            return look_at(blob, secret).filter(|now| !now.is_noise()).map(|_| Shape::NOTHING);
+        }
+    }
+    // A file of somebody else is theirs wherever it was taken to.
+    if !is_kept(path) && (!writes || existing.is_none()) {
+        return existing.is_none().then_some(Shape::NOTHING);
+    }
+    note_folder(&story, path);
+    if let Some(blob) = existing.filter(|_| writes) {
+        files::written(path, blob, pid);
+    }
+    let Some(blob) = existing else {
+        story.add(Did::Make, 1);
+        return Some(Shape::NOTHING);
+    };
+    if reads {
+        story.add(Did::Read, 1);
+        story.add(Did::ReadBytes, size_of_file(blob).unwrap_or(0) as u64);
+    }
+    let secret = secret.filter(|_| writes)?;
+    story.add(Did::Change, 1);
+    let was = look_at(blob, secret)?;
+    if was != Shape::NOTHING && !story.is_allowed.load(Ordering::Relaxed) {
+        story.kept.keep(path, blob, true);
+    }
+    take_in_hand(&story, *blob, was, false);
+    Some(was)
+}
+
+fn note_folder(story: &Story, path: &[u8]) {
+    let end = path.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
+    let hash = path[..end].iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3));
+    story.folders.fetch_or(1 << (hash >> 58), Ordering::Relaxed);
+}
+
+/// A new file has its number.
+pub fn made(path: &[u8], blob: &BlobId, pid: u32) {
+    if let Some(story) = story_of(pid) {
+        note_made(secret_of(blob), &story);
+        if is_kept(path) {
+            files::written(path, blob, pid);
+        }
+    }
+}
+
+/// A file that could be changed is closed. `was`: what `opening` has answered.
+pub fn closed(blob: &BlobId, was: Shape, pid: u32) {
+    if let Some(story) = story_of(pid) {
+        // By another number, or by one of its children: a file is only done with when nobody can write in it.
+        let is_open = OBJECT_TABLE.is_open_to_write(blob);
+        let (was_told, is_free) = {
+            let mut in_hand = story.in_hand.lock();
+            // One that is not there has left its place to another one.
+            in_hand.iter().position(|file| file.blob == *blob).map_or((false, !is_open), |place| {
+                let file = &in_hand[place];
+                let (was_told, is_free) = (file.is_told, !is_open && !file.is_mapped);
+                if is_free {
+                    in_hand.swap_remove(place);
+                }
+                (was_told, is_free)
+            })
+        };
+        // The last one to close it says what has become of it.
+        if is_free && !was_told && !compare(&story, blob, was) {
+            story.kept.is_well(blob);
+        }
+        files::closed(blob);
+    }
+}
+
+/// A program maps a file in its memory, and may change it without any call. `was`: what it looked like.
+pub fn mapped(blob: BlobId, was: Shape, pid: u32) {
+    if let Some(story) = story_of(pid) {
+        take_in_hand(&story, blob, was, true);
+    }
+}
+
+pub fn unmapped(pid: u32) {
+    if let Some(story) = story_of(pid).filter(|story| story.in_hand.lock().iter().any(|file| file.is_mapped)) {
+        look_at_those_in_hand(&story, usize::MAX);
+    }
+}
+
+/// The content of `old` goes on under another number: the file of a program that runs never changes.
+pub fn has_moved(old: &BlobId, new: BlobId, pid: u32) {
+    if let Some(story) = story_of(pid) {
+        story.in_hand.lock().iter_mut().filter(|file| file.blob == *old).for_each(|file| file.blob = new);
+        story.kept.has_moved(old, &new);
+    }
+}
+
+fn take_in_hand(story: &Arc<Story>, blob: BlobId, was: Shape, is_mapped: bool) {
+    /// Nearly every program has fewer, and costs nothing more.
+    const FEW: usize = 6;
+    const MOST: usize = 512;
+    /// Each file that is opened pays for a few of the others.
+    const AT_ONCE: usize = 8;
+    if story.in_hand.lock().len() >= FEW {
+        // One that never closes anything would never be looked at.
+        look_at_those_in_hand(story, AT_ONCE);
+    }
+    let mut in_hand = story.in_hand.lock();
+    if let Some(known) = in_hand.iter_mut().find(|file| file.blob == blob) {
+        known.is_mapped |= is_mapped;
+        return;
+    }
+    if in_hand.len() >= MOST {
+        in_hand.remove(0);
+    }
+    if in_hand.try_reserve(1).is_ok() {
+        in_hand.push(InHand { blob, was, is_mapped, is_told: false, was_empty: false });
+        story.has_some_in_hand.store(true, Ordering::Release);
+    }
+}
+
+/// Looks at `most` of the files that a program has open, each one in its turn.
+fn look_at_those_in_hand(story: &Arc<Story>, most: usize) {
+    if !story.has_some_in_hand.load(Ordering::Acquire) {
+        return;
+    }
+    // Reading a file may take long: nothing is held meanwhile.
+    let files: Vec<InHand> = {
+        let in_hand = story.in_hand.lock();
+        let count = in_hand.len().min(most);
+        let first = story.turn.fetch_add(count, Ordering::Relaxed);
+        (0..count).map(|i| in_hand[(first + i) % in_hand.len()]).filter(|file| !file.is_told).collect()
+    };
+    for file in files {
+        let Some(now) = look_at(&file.blob, secret_of(&file.blob)) else { continue };
+        let happened = what_happened(file.was, now).filter(|_| file.was != Shape::NOTHING);
+        // Emptied, it may be about to be written: only one that stays so between two looks of the server.
+        let is_only_empty = happened == Some(Did::Erase) && now == Shape::NOTHING && (most != usize::MAX || !file.was_empty);
+        let is_told = happened.is_some() && !is_only_empty;
+        let mut in_hand = story.in_hand.lock();
+        let Some(known) = in_hand.iter_mut().find(|known| known.blob == file.blob && !known.is_told) else { continue };
+        known.was_empty |= is_only_empty && most == usize::MAX;
+        known.is_told = is_told;
+        drop(in_hand);
+        if let Some(what) = happened.filter(|_| is_told) {
+            story.kept.is_lost(&file.blob);
+            story.add(what, 1);
+        }
+    }
+    story.has_some_in_hand.store(!story.in_hand.lock().is_empty(), Ordering::Release);
+}
+
+/// Whether a person has lost it.
+fn compare(story: &Arc<Story>, blob: &BlobId, was: Shape) -> bool {
+    let Some(now) = look_at(blob, secret_of(blob)) else { return false };
+    let what = what_happened(was, now).or_else(|| was.is_broken_by(now).then_some(Did::Spoil));
+    let Some(what) = what else { return false };
+    // Told after that: what is told may be held at once.
+    story.kept.is_lost(blob);
+    story.add(what, 1);
+    what != Did::MakeNoise
+}
+
+fn what_happened(was: Shape, now: Shape) -> Option<Did> {
+    if was == Shape::NOTHING {
+        now.is_noise().then_some(Did::MakeNoise)
+    } else if was.is_spoiled_by(now) {
+        Some(Did::Spoil)
+    } else if was.is_converted_to(now) {
+        Some(Did::Convert)
+    } else {
+        was.is_erased_by(now).then_some(Did::Erase)
+    }
+}
+
+/// `path` loses its file.
+pub fn removing(path: &[u8], blob: &BlobId, pid: u32) {
+    files::removed(blob);
+    let Some(story) = story_of(pid).filter(|_| is_kept(path)) else { return };
+    note_folder(&story, path);
+    if !was_made_by(secret_of(blob), &story) {
+        if !story.is_allowed.load(Ordering::Relaxed) {
+            story.kept.keep(path, blob, false);
+            story.kept.is_lost(blob);
+        }
+        story.add(Did::Remove, 1);
+    }
+}
+
+/// A file changes its name, and takes the place of `replaced`.
+pub fn renaming(old_path: &[u8], path: &[u8], blob: &BlobId, replaced: Option<&BlobId>, pid: u32) {
+    let Some(story) = story_of(pid) else { return };
+    if !is_kept(path) {
+        // Where nobody looks after it any more: it is as good as removed.
+        return removing(old_path, blob, pid);
+    }
+    note_folder(&story, path);
+    if !was_made_by(secret_of(blob), &story) {
+        story.add(Did::Rename, 1);
+    }
+    // How careful programs save a file. Those that are not careful with the files of others do it too.
+    if let Some(old) = replaced.filter(|old| !was_made_by(secret_of(old), &story)) {
+        story.add(Did::Change, 1);
+        if let Some(was) = look_at(old, secret_of(old)).filter(|&was| was != Shape::NOTHING) {
+            if !story.is_allowed.load(Ordering::Relaxed) {
+                story.kept.keep(path, old, true);
+            }
+            if compare(&story, blob, was) {
+                story.kept.is_lost(old);
+            } else {
+                story.kept.is_well(old);
+            }
+        }
+    }
+}
+
+pub fn started_a_program(pcb: &ProcessControlBlock) {
+    if let Some(story) = pcb.story.get() {
+        story.counts[Did::Start as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `is_packet`: without a connection, whoever sends has said to whom. Of the others, one that only answers to those who
+/// come to it is a server, and has not chosen.
+pub fn sent(pid: u32, bytes: usize, is_packet: bool) {
+    if let Some(story) = story_of(pid) {
+        if is_packet && story.count(Did::Connect) == 0 {
+            story.add(Did::Connect, 1);
+        }
+        story.add(Did::Send, bytes as u64);
+    }
+}
+
+pub fn connected(pid: u32) {
+    if let Some(story) = story_of(pid) {
+        story.add(Did::Connect, 1);
+    }
+}
+
+// ── What `exo_shield` asks and answers ───────────────────────────────────────
+
+/// One story, as the server reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub pid: u32,
+    /// How many folders, at least.
+    pub folders: u32,
+    pub age_ms: u64,
+    /// Files lost, as `Story::damage` counts them.
+    pub damage: u64,
+    pub counts: [u64; COUNTERS],
+}
+
+pub const SEEN_SIZE: usize = size_of::<Seen>();
+
+/// Stories that have changed since the last time. Those that have ended are told a last time.
+pub fn read(out: &mut [Seen]) -> usize {
+    let with_files: Vec<_> = CHANGED.lock().iter().filter(|story| story.has_some_in_hand.load(Ordering::Acquire)).cloned().collect();
+    with_files.iter().for_each(|story| look_at_those_in_hand(story, usize::MAX));
+    drop(with_files);
+    let mut count = 0;
+    CHANGED.lock().retain(|story| {
+        if count < out.len() && story.has_changed.swap(false, Ordering::AcqRel) {
+            out[count] = Seen {
+                pid: story.pid,
+                folders: story.folders.load(Ordering::Relaxed).count_ones(),
+                age_ms: now_ns().saturating_sub(story.since_ns) / 1_000_000,
+                damage: story.damage(),
+                counts: core::array::from_fn(|i| story.counts[i].load(Ordering::Relaxed)),
+            };
+            count += 1;
+            return true;
+        }
+        // Nobody has it any more, and everything was told.
+        let is_over = Arc::strong_count(story) == 1 && !story.has_changed.load(Ordering::Acquire);
+        if is_over {
+            story.is_listed.store(false, Ordering::Release);
+        }
+        !is_over
+    });
+    count
+}
+
+fn each_process_of(story: u32, mut act: impl FnMut(&ProcessControlBlock)) -> bool {
+    let mut is_there = false;
+    PROCESS_REGISTRY.for_each(|pcb| {
+        if pcb.story.get().is_some_and(|its| its.pid == story) {
+            is_there = true;
+            act(pcb);
+        }
+    });
+    is_there
+}
+
+/// `exo_shield` has judged what it has read. Whoever waits goes on, or finds a signal that stops it.
+pub fn looked(story: u32) -> bool {
+    each_process_of(story, |pcb| {
+        if let Some(story) = pcb.story.get() {
+            story.looked.store(story.asked.load(Ordering::Acquire), Ordering::Release);
+        }
+    })
+}
+
+/// Stories that wait for a person, with what they have made somebody lose: some have ended already.
+static HELD: SpinLock<Vec<Arc<Story>>> = SpinLock::new(Vec::new());
+
+/// Stops all the processes of a story where they are. Nothing is lost: a person decides what comes next.
+pub fn pause(story: u32) -> bool {
+    const MOST: usize = 16;
+    let is_it = |its: &&Arc<Story>| its.pid == story;
+    let held = CHANGED.lock().iter().find(is_it).cloned();
+    if let Some(held) = held {
+        let mut all = HELD.lock();
+        all.retain(|its| its.pid != story);
+        if all.len() >= MOST {
+            all.remove(0);
+        }
+        if all.try_reserve(1).is_ok() {
+            all.push(held);
+        }
+    }
+    signal(story, crate::process::signal::default::Signal::SIGSTOP)
+}
+
+fn no_longer_held(story: u32) -> Option<Arc<Story>> {
+    let mut held = HELD.lock();
+    let place = held.iter().position(|its| its.pid == story)?;
+    Some(held.swap_remove(place))
+}
+
+/// Ends all of them, and gives back what they have spoiled.
+pub fn end(story: u32) -> Option<Given> {
+    const LONGEST_NS: u64 = 3_000_000_000;
+    const SHORT_NS: u64 = 1_000_000;
+    let held = no_longer_held(story)?;
+    signal(story, crate::process::signal::default::Signal::SIGKILL);
+    // None of them may write after that.
+    let end = now_ns() + LONGEST_NS;
+    while is_alive(story) && now_ns() < end {
+        crate::scheduler::timer::sleep::sleep_ns(SHORT_NS);
+    }
+    held.is_allowed.store(true, Ordering::Release);
+    Some(held.kept.give_back(|blob| was_made_by(secret_of(blob), &held)))
+}
+
+/// A person says that it may go on, and it is not asked again.
+pub fn allow(story: u32) -> bool {
+    let held = no_longer_held(story);
+    if let Some(held) = &held {
+        held.is_allowed.store(true, Ordering::Release);
+        held.kept.forget();
+    }
+    signal(story, crate::process::signal::default::Signal::SIGCONT) || held.is_some()
+}
+
+fn is_alive(story: u32) -> bool {
+    use crate::process::core::pcb::ProcessState;
+    let mut is_alive = false;
+    each_process_of(story, |pcb| is_alive |= !matches!(pcb.state(), ProcessState::Zombie | ProcessState::Dead));
+    is_alive
+}
+
+fn signal(story: u32, signal: crate::process::signal::default::Signal) -> bool {
+    let mut processes = Vec::new();
+    // The registry is not to be held while a process is woken.
+    let is_there = each_process_of(story, |pcb| {
+        if processes.try_reserve(1).is_ok() {
+            processes.push(pcb.pid);
+        }
+    });
+    for pid in processes {
+        // It may have ended in the meantime.
+        let _was_there = crate::process::signal::delivery::send_signal_to_pid(pid, signal).is_ok();
+    }
+    is_there
+}
+
+/// `false`: it is not there.
+pub(super) fn wake_the_shield() -> bool {
+    use crate::ipc::{channel::raw, core::types::{EndpointId, IpcError}};
+    const NOWAIT: u32 = 1;
+    let Some(endpoint) = EndpointId::new(crate::security::shield_feed::SHIELD_ENDPOINT) else { return false };
+    // Nobody has sent it: it asks nothing, and only says to look. With a full mailbox, the server is awake.
+    let message = [0u8; 8];
+    raw::has_mailbox(endpoint) && matches!(raw::send_raw_no_auto_open(endpoint, &message, NOWAIT), Ok(_) | Err(IpcError::WouldBlock))
+}
+
+/// Called before a system call of a process that has `AWAITS_A_LOOK`: wakes `exo_shield`, and waits until it has looked.
+pub fn wait_for_a_look(pid: u32) {
+    process_state::lift_restriction(pid, AWAITS_A_LOOK);
+    let Some(story) = story_of(pid) else { return };
+    if !wake_the_shield() {
+        return;
+    }
+    let mine = story.asked.load(Ordering::Acquire);
+    let end = now_ns() + LONGEST_WAIT_MS * 1_000_000;
+    while story.looked.load(Ordering::Acquire) < mine && now_ns() < end {
+        const SHORT_NS: u64 = 1_000_000;
+        // `false`: a signal has arrived.
+        if !crate::scheduler::timer::sleep::sleep_ns(SHORT_NS) {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn story(pid: u32) -> Arc<Story> {
+        Arc::new(Story::new(pid))
+    }
+
+    fn all_of(pid: u32) -> Option<Seen> {
+        let mut seen = [Seen::default(); LISTED];
+        let count = read(&mut seen);
+        seen[..count].iter().copied().find(|seen| seen.pid == pid)
+    }
+
+    static ONE_AT_A_TIME: spin::Mutex<()> = spin::Mutex::new(());
+
+    #[test]
+    fn a_story_is_told_when_it_changes_and_once_more_at_its_end() {
+        let _guard = ONE_AT_A_TIME.lock();
+        let own = story(61_001);
+        assert_eq!(all_of(61_001), None);
+        own.add(Did::Read, 3);
+        own.add(Did::ReadBytes, 5000);
+        let seen = all_of(61_001).expect("told");
+        assert_eq!((seen.counts[Did::Read as usize], seen.counts[Did::ReadBytes as usize]), (3, 5000));
+        assert_eq!(all_of(61_001), None);
+        own.add(Did::Send, 9);
+        drop(own);
+        assert_eq!(all_of(61_001).expect("its end").counts[Did::Send as usize], 9);
+        assert_eq!(all_of(61_001), None);
+        assert!(!CHANGED.lock().iter().any(|story| story.pid == 61_001));
+    }
+
+    #[test]
+    fn harmless_stories_do_not_push_out_the_one_that_does_harm() {
+        let _guard = ONE_AT_A_TIME.lock();
+        let bad = story(61_002);
+        bad.add(Did::Spoil, 3);
+        let crowd: Vec<_> = (0..3 * LISTED as u32).map(|i| story(62_000 + i)).collect();
+        crowd.iter().for_each(|story| story.add(Did::Read, 1));
+        assert!(CHANGED.lock().len() <= LISTED);
+        assert_eq!(all_of(61_002).map(|seen| seen.damage), Some(3));
+        drop(crowd);
+        all_of(0);
+    }
+
+    #[test]
+    fn files_lost_are_counted_whatever_the_way() {
+        let lost = |what: &[(Did, u64)]| {
+            let story = story(61_003);
+            what.iter().for_each(|&(what, count)| {
+                story.counts[what as usize].fetch_add(count, Ordering::Relaxed);
+            });
+            story.damage()
+        };
+        assert_eq!(lost(&[(Did::Spoil, 10)]), 10);
+        // Written elsewhere, then the first one removed.
+        assert_eq!(lost(&[(Did::MakeNoise, 10), (Did::Remove, 10)]), 12);
+        assert_eq!(lost(&[(Did::MakeNoise, 1), (Did::Remove, 40)]), 11);
+        // Random keys, or a cache that is emptied: nothing is lost.
+        assert_eq!(lost(&[(Did::MakeNoise, 10)]), 0);
+        assert_eq!(lost(&[(Did::Erase, 20)]), 10);
+        let sent = |bytes: u64| {
+            let story = story(61_003);
+            for (what, count) in [(Did::Read, 12), (Did::Connect, 1), (Did::Send, bytes)] {
+                story.counts[what as usize].fetch_add(count, Ordering::Relaxed);
+            }
+            story.worry()
+        };
+        assert_eq!([60_000, 1 << 16, 1 << 17, (1 << 18) - 1, 1 << 30].map(sent), [0, 6, 12, 12, 90]);
+        assert_eq!(lost(&[(Did::Remove, 31)]), 0);
+        assert_eq!(lost(&[(Did::Remove, 320)]), 10);
+    }
+
+    #[test]
+    fn a_file_belongs_to_the_story_that_has_made_it() {
+        let [one, other] = [story(61_004), story(61_005)];
+        for i in 0..200u64 {
+            let secret = secret_of(&BlobId(*blake3::hash(&i.to_le_bytes()).as_bytes()));
+            note_made(secret, &one);
+            assert!(was_made_by(secret, &one) && !was_made_by(secret, &other));
+        }
+    }
+
+    #[test]
+    fn what_is_only_for_a_while_belongs_to_nobody() {
+        for path in [&b"/tmp/a"[..], b"/tmp", b"/run/user/x", b"/dev/null", b"/var/tmp/a"] {
+            assert!(!is_kept(path));
+        }
+        for path in [&b"/home/user/a"[..], b"/tmpfile", b"/mnt/usb/a", b"/", b"/var/log/a"] {
+            assert!(is_kept(path));
+        }
+    }
+}

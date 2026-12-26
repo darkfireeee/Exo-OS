@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::{now_ns, secret_of, size_of_file, wake_the_shield};
+use super::stories::{now_ns, secret_of, size_of_file, wake_the_shield};
 use crate::fs::exofs::core::types::BlobId;
 use crate::scheduler::sync::spinlock::SpinLock;
 
