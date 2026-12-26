@@ -8,11 +8,12 @@
 
 use core::mem::size_of;
 use exo_shield::conduct::Seen;
+use exo_shield::decisions::{self, Decision, Decisions, TEXT};
 use exo_shield::rules::{Rules, OVERLAP};
 use exo_shield::judge::{self, Alert, Event, Judge, Role, Verdict, NAME};
 use exo_syscall_abi as syscall;
 use exo_syscall_abi::{
-    monotonic_ms, SHIELD_END, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_LOOK, SHIELD_RELEASE, SHIELD_RULE, SHIELD_STATUS, SHIELD_STORY, SVC_EXOSH, SVC_EXO_COMPOSITOR, SVC_EXO_SHIELD, SVC_INIT_SERVER,
+    monotonic_ms, Question, ANSWER_ALWAYS, ANSWER_FOLDER, ANSWER_NO, ANSWER_YES, SHIELD_ANSWER, SHIELD_DECISION, SHIELD_END, SHIELD_FORGET, SHIELD_QUESTION, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_LOOK, SHIELD_RELEASE, SHIELD_RULE, SHIELD_STATUS, SHIELD_STORY, SVC_EXOSH, SVC_EXO_COMPOSITOR, SVC_EXO_SHIELD, SVC_INIT_SERVER,
     SVC_IPC_BROKER, SVC_UNKNOWN,
 };
 
@@ -34,6 +35,9 @@ const READ_FILE: u64 = 12;
 const JUDGED_FILE: u64 = 13;
 const FILE_OF: u64 = 14;
 const END: u64 = 15;
+const QUESTION: u64 = 16;
+const ANSWER: u64 = 17;
+const CODE_OF: u64 = 18;
 
 #[repr(C)]
 struct Request {
@@ -149,6 +153,126 @@ fn hear(judge: &mut Judge, event: &Event) {
     }
 }
 
+// ── Answers of people ────────────────────────────────────────────────────────
+
+const DECISIONS_FILE: &[u8] = b"/var/lib/shield/decisions\0";
+
+/// Too big for the stack.
+struct Kept {
+    decisions: Decisions,
+    text: [u8; TEXT],
+}
+
+static KEPT: spin::Mutex<Kept> = spin::Mutex::new(Kept { decisions: Decisions::new(), text: [0; TEXT] });
+
+fn read_the_decisions() {
+    let mut kept = KEPT.lock();
+    let Kept { decisions, text } = &mut *kept;
+    // SAFETY: a path that ends with 0, then `text` with its size.
+    let size = unsafe {
+        const NO_FOLLOW: u64 = 0o400_000;
+        let file = syscall::syscall3(syscall::SYS_OPEN, DECISIONS_FILE.as_ptr() as u64, NO_FOLLOW, 0);
+        if file < 0 {
+            // Nobody has said anything for ever yet.
+            return;
+        }
+        let size = syscall::syscall3(syscall::SYS_READ, file as u64, text.as_mut_ptr() as u64, text.len() as u64);
+        syscall::syscall1(syscall::SYS_CLOSE, file as u64);
+        usize::try_from(size).unwrap_or(0).min(TEXT)
+    };
+    decisions.read(&text[..size]);
+}
+
+/// `false`: they are only kept until the machine stops.
+fn keep_the_decisions(kept: &mut Kept) -> bool {
+    const NEW: u64 = 1 | 0o100 | 0o1000 | 0o400_000;
+    let size = kept.decisions.write(&mut kept.text) as u64;
+    // SAFETY: a path that ends with 0, then `text` with at most its size.
+    unsafe {
+        let file = syscall::syscall3(syscall::SYS_OPEN, DECISIONS_FILE.as_ptr() as u64, NEW, 0o600);
+        if file < 0 {
+            syscall::boot_log(b"exo_shield: the answers cannot be kept\n");
+            return false;
+        }
+        let written = syscall::syscall3(syscall::SYS_WRITE, file as u64, kept.text.as_ptr() as u64, size);
+        let saved = syscall::syscall3(syscall::SYS_FSYNC, file as u64, 0, 0);
+        syscall::syscall1(syscall::SYS_CLOSE, file as u64);
+        written == size as i64 && saved == 0
+    }
+}
+
+fn question(rank: u32) -> Option<Question> {
+    let mut question = Question::NONE;
+    // SAFETY: `question` lives through the call, with its size.
+    let found = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, &raw mut question as u64, size_of::<Question>() as u64, QUESTION << 32 | u64::from(rank)) };
+    (found == 1).then_some(question)
+}
+
+/// The kernel keeps 16 of them.
+fn questions() -> impl Iterator<Item = Question> {
+    (0..16).map_while(question)
+}
+
+fn answer_question(number: u32, verdict: u64) -> bool {
+    // SAFETY: only numbers.
+    unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, verdict, ANSWER << 32 | u64::from(number)) == 0 }
+}
+
+/// A program waits for the answer: the one that was given for ever, or that of whoever has started it.
+fn look_at_questions() {
+    const FOR_A_PERSON: u64 = 3;
+    for question in questions().filter(|question| !question.is(Question::FOR_A_PERSON)) {
+        let path = decisions::text_of(&question.path);
+        let folder = &path[..path.iter().rposition(|&byte| byte == b'/').unwrap_or(0).max(1).min(path.len())];
+        let decisions = &KEPT.lock().decisions;
+        let verdict = if decisions.allows(&question.code, folder, question.wanted) {
+            ANSWER_FOLDER.into()
+        } else if decisions.allows(&question.code, path, question.wanted) {
+            ANSWER_YES.into()
+        } else {
+            FOR_A_PERSON
+        };
+        // It may have ended meanwhile.
+        let _is_there = answer_question(question.number, verdict);
+    }
+}
+
+fn code_of(story: u32) -> [u8; 32] {
+    let mut code = [0u8; 32];
+    // SAFETY: `code` lives through the call, with its size. Without an answer, it is nobody's.
+    unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, code.as_mut_ptr() as u64, 32, CODE_OF << 32 | u64::from(story)) };
+    code
+}
+
+/// A person has answered. `Err`: an error.
+fn answered(number: u32, answer: u8) -> Result<(), i64> {
+    let question = questions().find(|question| question.number == number).ok_or(syscall::ESRCH)?;
+    let verdict = match answer {
+        ANSWER_NO | ANSWER_YES | ANSWER_FOLDER => answer,
+        // What an answer for ever is about: this folder, or the one of this file.
+        ANSWER_ALWAYS if question.may_be_kept() => if question.is(Question::IS_FOLDER) { ANSWER_YES } else { ANSWER_FOLDER },
+        _ => return Err(syscall::EINVAL),
+    };
+    let mut is_kept = Ok(());
+    if answer == ANSWER_ALWAYS {
+        let mut decision = Decision { code: question.code, rights: question.wanted, why: 0, name: question.name, folder: question.path };
+        if verdict == ANSWER_FOLDER {
+            let end = decisions::text_of(&question.path).iter().rposition(|&byte| byte == b'/').unwrap_or(0).max(1);
+            decision.folder[end..].fill(0);
+        }
+        is_kept = add_decision(decision);
+    }
+    if answer_question(number, verdict.into()) { is_kept } else { Err(syscall::ESRCH) }
+}
+
+fn add_decision(decision: Decision) -> Result<(), i64> {
+    let mut kept = KEPT.lock();
+    if !kept.decisions.add(decision) {
+        return Err(syscall::ENOSPC);
+    }
+    if keep_the_decisions(&mut kept) { Ok(()) } else { Err(syscall::EIO) }
+}
+
 /// What the commands of people have done since the last time.
 fn watch_the_stories(judge: &mut Judge) {
     const AT_ONCE: usize = 8;
@@ -159,7 +283,12 @@ fn watch_the_stories(judge: &mut Judge) {
         let count = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, seen.as_mut_ptr() as u64, AT_ONCE as u64, STORIES << 32) };
         let count = usize::try_from(count).unwrap_or(0).min(AT_ONCE);
         for story in &seen[..count] {
-            let verdict = judge.watch(story, monotonic_ms(), || name_of(story.pid));
+            let accepts = |why| KEPT.lock().decisions.accepts(&code_of(story.pid), why);
+            let verdict = judge.watch(story, monotonic_ms(), || name_of(story.pid), accepts);
+            if verdict == Verdict::Told {
+                // A person has accepted it for ever.
+                order(ALLOW, story.pid);
+            }
             carry_out(judge, verdict, story.pid);
             // Only now: one that waits must find what was decided.
             order(LOOKED, story.pid);
@@ -270,6 +399,7 @@ fn leaf(path: &[u8]) -> [u8; NAME] {
 }
 
 fn hear_the_kernel(judge: &mut Judge) {
+    look_at_questions();
     watch_the_stories(judge);
     const AT_ONCE: usize = 64;
     let mut events = [Event::default(); AT_ONCE];
@@ -285,6 +415,18 @@ fn hear_the_kernel(judge: &mut Judge) {
             break;
         }
     }
+}
+
+fn piece_of(bytes: &[u8], piece: usize, number: i64) -> Reply {
+    let Some(piece) = bytes.chunks(syscall::PIECE).nth(piece) else { return Reply::new(syscall::EINVAL) };
+    let mut reply = Reply::new(number);
+    reply.data[..piece.len()].copy_from_slice(piece);
+    reply
+}
+
+fn decision_name(judge: &Judge, pid: u32) -> [u8; decisions::NAME] {
+    let name = judge.last_about(pid).map_or([0; NAME], |alert| alert.name);
+    core::array::from_fn(|i| name[i])
 }
 
 fn answer(judge: &mut Judge, request: &Request) -> Reply {
@@ -355,11 +497,40 @@ fn answer(judge: &mut Judge, request: &Request) -> Reply {
             reply
         }
         SHIELD_END => Reply::new(syscall::ESRCH),
+        SHIELD_QUESTION | SHIELD_ANSWER | SHIELD_DECISION | SHIELD_FORGET if ![SVC_EXOSH, SVC_EXO_COMPOSITOR].contains(&class) => Reply::new(syscall::EPERM),
+        SHIELD_QUESTION => {
+            let question = questions().filter(|question| question.is(Question::FOR_A_PERSON)).nth(number as usize / 8);
+            question.map_or(Reply::new(syscall::ENOENT), |question| {
+                // SAFETY: only numbers, without any hole between them.
+                let bytes = unsafe { core::slice::from_raw_parts((&raw const question).cast::<u8>(), size_of::<Question>()) };
+                piece_of(bytes, number as usize % 8, question.number.into())
+            })
+        }
+        SHIELD_ANSWER => Reply::new(answered(number, request.payload[4]).err().unwrap_or(0)),
+        SHIELD_DECISION => match KEPT.lock().decisions.get(number as usize / 8) {
+            Some(decision) => {
+                // SAFETY: only numbers, without any hole between them.
+                let bytes = unsafe { core::slice::from_raw_parts((&raw const *decision).cast::<u8>(), size_of::<Decision>()) };
+                piece_of(bytes, number as usize % 8, (number / 8).into())
+            }
+            None => Reply::new(syscall::ENOENT),
+        },
+        SHIELD_FORGET => {
+            let mut kept = KEPT.lock();
+            let is_done = kept.decisions.forget(number as usize) && keep_the_decisions(&mut kept);
+            Reply::new(if is_done { 0 } else { syscall::ENOENT })
+        }
         // `init` has asked for the password of the administrator.
         SHIELD_RELEASE if class != SVC_INIT_SERVER => Reply::new(syscall::EPERM),
         SHIELD_RELEASE => {
+            let why = judge.last_about(number).map_or(0, |alert| alert.why);
             match judge.release(number) {
                 Some(Verdict::Pause) => {
+                    let is_for_ever = request.payload[4] == 1;
+                    let decision = Decision { code: code_of(number), why: why.into(), name: decision_name(judge, number), ..Decision::NONE };
+                    if is_for_ever && add_decision(decision).is_err() {
+                        syscall::boot_log(b"exo_shield: this answer cannot be kept\n");
+                    }
                     order(ALLOW, number);
                 }
                 Some(_) => {
@@ -388,6 +559,7 @@ pub extern "C" fn _start() -> ! {
     syscall::boot_log(b"exo_shield: registered\n");
 
     read_the_rules();
+    read_the_decisions();
 
     let mut next = monotonic_ms();
     loop {

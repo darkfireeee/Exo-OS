@@ -264,7 +264,15 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     let handler = get_handler(effective_nr);
 
     // ── [7] Handler execution ─────────────────────────────────────────────
-    let result = handler(arg1, arg2, arg3, arg4, arg5, arg6);
+    let mut result = handler(arg1, arg2, arg3, arg4, arg5, arg6);
+    // It wants a file that it was not given: a person says yes or no, and the call starts again.
+    while result == crate::security::capability::questions::ASKED {
+        result = if crate::security::capability::questions::wait_for_the_answer(caller_pid) {
+            handler(arg1, arg2, arg3, arg4, arg5, arg6)
+        } else {
+            crate::syscall::numbers::EACCES
+        };
+    }
 
     // ── [7b] Accounting for an ENOSYS error ───────────────────────────────
     if result == ENOSYS {

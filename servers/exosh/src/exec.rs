@@ -322,6 +322,8 @@ pub fn run_external_with_pledge(
             }
         }
 
+        let words: std::vec::Vec<&[u8]> = arg_storage[..argc].iter().map(|word| cstr_prefix(word)).collect();
+        crate::rights::give_to_command(&exec_path[..exec_len], &words, state.cwd());
         let mut rc = unsafe {
             syscall::syscall3(
                 syscall::SYS_EXECVE,
@@ -369,6 +371,14 @@ pub fn run_external_with_pledge(
                 0,
             )
         };
+        let is_stopped = rc > 0 && status & 0xFF == crate::shell::STOPPED;
+        if is_stopped {
+            take_back_terminal();
+            if crate::rights::goes_on_after_a_question(child, status) {
+                set_tty_foreground(child as u32);
+                continue;
+            }
+        }
         if rc != -4 {
             break rc;
         }

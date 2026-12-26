@@ -6,6 +6,7 @@
 
 use super::attributes;
 use super::object_create::ObjectKind;
+use crate::security::capability::{files, questions};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::syscall::fs_bridge::{self, FsBridgeError};
@@ -28,6 +29,11 @@ fn from_bridge(err: FsBridgeError) -> ExofsError {
         FsBridgeError::NoSpace => ExofsError::NoSpace,
         FsBridgeError::NoMemory => ExofsError::NoMemory,
         FsBridgeError::PermDenied | FsBridgeError::OpNotPermitted | FsBridgeError::TextBusy => {
+            ExofsError::PermissionDenied
+        }
+        // These calls ask nobody: the program has to have a token already.
+        FsBridgeError::Errno(errno) if i64::from(errno) == questions::ASKED => {
+            questions::forget(syscall_current_pid());
             ExofsError::PermissionDenied
         }
         FsBridgeError::Invalid | FsBridgeError::BadPath => ExofsError::InvalidArgument,
@@ -78,6 +84,10 @@ pub(super) fn check_may_open(path: &[u8], blob: &BlobId, read: bool, write: bool
         fs_bridge::check_fs_mutation_access(&path, pid).map_err(from_bridge)?;
     }
     fs_bridge::check_open(blob, read, write, pid).map_err(from_bridge)?;
+    if files::is_limited(pid) {
+        let real = fs_bridge::resolve_path_with_symlinks(path, true, false).map_err(from_bridge)?;
+        files::check(pid, &real, Some(blob), files::wanted(read, write)).map_err(from_bridge)?;
+    }
     if read {
         fs_bridge::check_setting(path, path, blob).map_err(from_bridge)?;
     }
@@ -126,6 +136,7 @@ pub(super) fn create(path: &[u8], kind: ObjectKind, size: usize, mode: u32) -> E
     };
     fs_bridge::set_up_new_file(blob_id, mode, pid, &path);
     fs_bridge::name_new_blob(&parent, &leaf, blob_id, entry_kind(kind)).map_err(from_bridge)?;
+    files::made(pid, &blob_id);
     crate::security::activity::made(&path, &blob_id, pid);
     if kind != ObjectKind::Directory {
         fs_bridge::note_written_file(&path, blob_id);

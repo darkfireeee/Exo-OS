@@ -498,6 +498,31 @@ fn stop_all(thread: &crate::process::core::tcb::ProcessThread, pcb: &ProcessCont
     tell_parent(pcb);
 }
 
+/// Stops a process that waits in the middle of a call: see `security/capability/questions.rs`.
+pub fn stop_where_it_is(pcb: &ProcessControlBlock) {
+    if pcb.state() == ProcessState::Running {
+        pcb.set_state(ProcessState::Stopped);
+        pcb.stop_news.store(Signal::SIGSTOP.number().into(), Ordering::Release);
+        pcb.for_each_thread_ptr(|thread| {
+            // SAFETY: a thread of the list of a live process.
+            unsafe { &*thread }.raise_signal_pending();
+        });
+        tell_parent(pcb);
+    }
+}
+
+/// A process that somebody kills does not wait for anything.
+pub fn is_ending(pcb: &ProcessControlBlock) -> bool {
+    use crate::process::core::pcb::process_flags::GROUP_EXITING;
+    const KILL: u64 = 1 << (Signal::SIGKILL as u8 - 1);
+    let mut is_killed = pcb.flags.load(Ordering::Acquire) & GROUP_EXITING != 0;
+    pcb.for_each_thread_ptr(|thread| {
+        // SAFETY: a thread of the list of a live process.
+        is_killed |= unsafe { &*thread }.sig_queue.pending.load(Ordering::Acquire) & KILL != 0;
+    });
+    is_killed
+}
+
 fn tell_parent(pcb: &ProcessControlBlock) {
     let parent = pcb.ppid();
     if parent.0 != 0 {

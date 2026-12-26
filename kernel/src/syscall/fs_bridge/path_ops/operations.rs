@@ -8,6 +8,7 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::security::capability::files;
 use crate::syscall::validation::write_user_typed;
 
 /// FIX-10: Returns `true` for kernel/system-owned directory hierarchies that
@@ -149,14 +150,22 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         let reads_by_right = open_flags::can_read(fd_flags) && !may_read(pid, &normalized_path);
         let writes_by_right = will_write && !may_change(pid, &normalized_path);
         check_open(&blob_id, reads_by_right, writes_by_right, pid)?;
+        let is_socket = stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK);
+        let wanted = files::wanted(open_flags::can_read(fd_flags), will_write);
+        if !is_socket && !wanted.is_empty() {
+            files::check(pid, &normalized_path, Some(&blob_id), wanted)?;
+        }
         if stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK) {
             const ENXIO: i16 = -6;
             return Err(FsBridgeError::Errno(ENXIO));
         }
     }
 
-    if !exists && fd_flags & open_flags::O_CREAT == 0 {
-        return Err(FsBridgeError::NotFound);
+    if !exists {
+        if fd_flags & open_flags::O_CREAT == 0 {
+            return Err(FsBridgeError::NotFound);
+        }
+        check_name_change(&normalized_path, None, pid)?;
     }
     let was = if is_dir {
         None
@@ -168,7 +177,6 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         return Err(FsBridgeError::Exists);
     }
     if !exists {
-        check_name_change(&normalized_path, None, pid)?;
         let effective_mode = S_IFREG | apply_umask(mode, 0o666, pid);
         let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
         ensure_directory_exists(&parent_path)?;
@@ -177,6 +185,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
             .map_err(exofs_to_bridge_error)?;
         set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
         name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
+        files::made(pid, &blob_id);
         crate::security::activity::made(&normalized_path, &blob_id, pid);
     }
     let truncate = fd_flags & open_flags::O_TRUNC != 0;
@@ -413,6 +422,7 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     insert_empty_directory(blob_id, &parent_path)?;
     set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
     name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_DIR)?;
+    files::made(pid, &blob_id);
     crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &normalized_path);
     Ok(0)
 }

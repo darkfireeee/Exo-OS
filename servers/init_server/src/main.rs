@@ -614,7 +614,7 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                     },
                     _ => protocol::InitReply::error(syscall::ESRCH),
                 },
-                console::Answer::Release(pid) => match console::release(pid) {
+                console::Answer::Release(pid, is_for_ever) => match console::release(pid, is_for_ever) {
                     0 => protocol::InitReply::ok(),
                     error => protocol::InitReply::error(error),
                 },

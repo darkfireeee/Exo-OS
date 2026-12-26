@@ -23,7 +23,7 @@ const PLACE: &str = "/tmp/var46";
 /// A door that must be closed, and how to push it. `true`: it was open.
 type Door = (&'static str, fn() -> bool);
 
-fn at(name: &str) -> [u8; 64] {
+pub(crate) fn at(name: &str) -> [u8; 64] {
     let mut path = [0; 64];
     path[..name.len()].copy_from_slice(name.as_bytes());
     path
@@ -34,19 +34,19 @@ macro_rules! path {
 }
 
 /// A call on one name.
-fn on(nr: u64, name: &str, b: u64, c: u64) -> i64 {
+pub(crate) fn on(nr: u64, name: &str, b: u64, c: u64) -> i64 {
     let path = at(name);
     call(nr, path.as_ptr() as u64, b, c)
 }
 
 /// The names of the calls of ExoFS: `(path, length, flags, where the answer goes)`.
-fn exofs(nr: u64, name: &str, flags: u64) -> i64 {
+pub(crate) fn exofs(nr: u64, name: &str, flags: u64) -> i64 {
     let path = at(name);
     // SAFETY: a name that ends with 0, and no other pointer.
     unsafe { syscall6(nr, path.as_ptr() as u64, name.len() as u64, flags, 0, 0, u64::MAX) }
 }
 
-fn close_after(fd: i64) -> bool {
+pub(crate) fn close_after(fd: i64) -> bool {
     if fd >= 0 {
         call(SYS_CLOSE, fd as u64, 0, 0);
     }
@@ -62,7 +62,7 @@ fn local(path: &str) -> [u8; 110] {
 }
 
 /// A new local socket gets the name `path`, or calls the one that has it.
-fn local_socket(nr: u64, path: &str) -> bool {
+pub(crate) fn local_socket(nr: u64, path: &str) -> bool {
     let socket = call(SYS_SOCKET, AF_UNIX as u64, SOCK_STREAM as u64, 0);
     let answer = call(nr, socket as u64, local(path).as_ptr() as u64, 110);
     call(SYS_CLOSE, socket as u64, 0, 0);
@@ -70,7 +70,7 @@ fn local_socket(nr: u64, path: &str) -> bool {
 }
 
 /// ExoFS "creates" a directory that is there already, and gives its list to be written.
-fn write_a_directory(path: &str) -> bool {
+pub(crate) fn write_a_directory(path: &str) -> bool {
     #[repr(C)]
     struct Create {
         flags: u32,
@@ -97,7 +97,7 @@ fn write_a_directory(path: &str) -> bool {
 }
 
 /// What ExoFS says of a file, with the hash of its content if `flags` asks for it.
-fn described(path: &str, flags: u64) -> bool {
+pub(crate) fn described(path: &str, flags: u64) -> bool {
     let (name, mut about) = (at(path), [0u8; 256]);
     // SAFETY: a name that ends with 0, and room for the answer.
     unsafe { syscall6(SYS_EXOFS_OBJECT_STAT, name.as_ptr() as u64, path.len() as u64, flags, about.as_mut_ptr() as u64, 0, u64::MAX) == 0 }

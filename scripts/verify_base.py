@@ -162,6 +162,8 @@ def checks() -> list[Check]:
         bench("shell", "run_shell_check.py", "--iso", PURE),
         bench("stop-and-journal", "run_journal_check.py", "--iso", PURE, "--root", PURE_ROOT),
         bench("user-session", "run_user_session_check.py", "--iso", PURE, "--root", PURE_ROOT),
+        bench("given-files", "run_given_files_check.py", "--iso", PURE, "--root", PURE_ROOT, "--only", "work,script"),
+        bench("given-for-ever", "run_given_files_check.py", "--iso", PURE, "--root", PURE_ROOT, "--only", "program,backup,always"),
         bench("usb-devices", "run_usb_check.py", "--iso", PURE, "--root", PURE_ROOT),
         *([bench("usb-sticks", "run_usb_stick_check.py", "--iso", PURE, "--root", PURE_ROOT, "--rootfs", "target/rootfs-pure-staging")] if can_make_sticks() else []),
         *([bench("bochs", "run_bochs_check.py", "--smp", 2, "--iso", PURE, "--rootfs", PURE_ROOT, "--attack", COMPAT, COMPAT_DISK)] if os.environ.get("BOCHS") else []),

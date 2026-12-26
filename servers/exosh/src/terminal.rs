@@ -97,11 +97,16 @@ pub fn set_tty_echo(enabled: bool) {
     }
 }
 
+/// Whether this shell is the one that a person has at the console, and not one that a program or a script has started.
+pub fn is_the_console() -> bool {
+    syscall::peer_service_class(std::process::id()) == syscall::SVC_EXOSH
+}
+
 /// The command has ended: the keyboard is for this shell again. That of the console always has it. One that another program
 /// has started has it with its group.
 pub fn take_back_terminal() {
     let own = std::process::id();
-    let group = if syscall::peer_service_class(own) == syscall::SVC_EXOSH {
+    let group = if is_the_console() {
         0
     } else {
         // SAFETY: no pointer.

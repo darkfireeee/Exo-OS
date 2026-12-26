@@ -3,13 +3,14 @@
 use crate::assets::ICON_START_64;
 use crate::desktop::state::{DesktopShell, PowerRequest};
 use crate::desktop::window::AppInstance;
-use crate::telemetry::shield::{self, Held, Password};
+use crate::telemetry::shield::{self, Asked, Held, Password};
 use exo_ui::widgets::draw_button;
 use exo_ui::{Canvas, Color, Rect};
 
 #[derive(Clone, Debug)]
 pub enum ActiveDialog {
     Held(Held),
+    Asked(Asked),
     FilePicker {
         target_win_id: u32,
         app_name: String,
@@ -168,6 +169,29 @@ impl DesktopShell {
         self.dirty = true;
     }
 
+    /// Twice a second: a program that was started here waits for an answer.
+    pub(crate) fn look_at_the_questions(&mut self) {
+        if self.locked || self.dialog.is_some() {
+            return;
+        }
+        if let Some(asked) = shield::question() {
+            self.dialog = Some(ActiveDialog::Asked(asked));
+            self.dirty = true;
+        }
+    }
+
+    /// No, yes, the whole folder, and always. The last two are not always there.
+    fn asked_buttons(&self, asked: &Asked) -> [Option<(Rect, &'static str, u8)>; 4] {
+        let (r, lang) = (self.held_dialog(), self.cfg.lang);
+        let at = |x: i32, w: i32| Rect::new(r.x + x, r.bottom() - 48, w, 32);
+        [
+            Some((at(20, 90), lang.pick("Non", "No"), exo_syscall_abi::ANSWER_NO)),
+            Some((at(122, 110), lang.pick("Oui", "Yes"), exo_syscall_abi::ANSWER_YES)),
+            (!asked.is_folder).then_some((at(244, 180), lang.pick("Oui, tout le dossier", "Yes, all the folder"), exo_syscall_abi::ANSWER_FOLDER)),
+            asked.may_be_kept.then_some((at(436, 224), lang.pick("Toujours, pour ce dossier", "Always, for this folder"), exo_syscall_abi::ANSWER_ALWAYS)),
+        ]
+    }
+
     /// Once a second: a program that is held is told once, and stays in the settings.
     pub(crate) fn look_at_the_shield(&mut self) {
         let shield = shield::poll();
@@ -237,6 +261,17 @@ impl DesktopShell {
                 draw_button(cv, later, lang.pick("Plus tard", "Later"), false, later.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
                 draw_button(cv, end, lang.pick("Terminer et rendre les fichiers", "End it and give the files back"), true, end.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
             }
+            ActiveDialog::Asked(asked) => {
+                let r = self.held_dialog();
+                cv.draw_panel(r, 14, pal.menu_bg, pal.border_strong, false, true);
+                cv.draw_text_ellipsis(&self.fonts.lg_bold, r.x + 20, r.y + 18, &format!("« {} » {}", asked.name, asked.what(lang)), r.w - 40, pal.text_primary);
+                cv.draw_text_ellipsis(&self.fonts.md, r.x + 20, r.y + 52, &asked.path, r.w - 40, pal.warning);
+                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 86, lang.pick("Vous ne lui avez pas donné ce fichier. Il attend votre réponse.", "You have not given it this file. It waits for your answer."), r.w - 40, pal.text_secondary);
+                cv.draw_text_ellipsis(&self.fonts.sm, r.x + 20, r.y + 110, &format!("{} {}", lang.pick("Le dossier :", "The folder:"), asked.folder()), r.w - 40, pal.text_muted);
+                for (button, text, answer) in self.asked_buttons(asked).into_iter().flatten() {
+                    draw_button(cv, button, text, answer == exo_syscall_abi::ANSWER_NO, button.contains(self.mouse_x, self.mouse_y), &pal, &self.fonts.sm);
+                }
+            }
             ActiveDialog::FilePicker { app_name, cwd, entries, selected, .. } => {
                 let w = 520;
                 let h = 390;
@@ -289,6 +324,17 @@ impl DesktopShell {
                 } else if end.contains(mx, my) {
                     self.dialog = None;
                     self.end_held(held.pid);
+                }
+                self.dirty = true;
+                true
+            }
+            ActiveDialog::Asked(asked) => {
+                let chosen = self.asked_buttons(&asked).into_iter().flatten().find(|(button, ..)| button.contains(mx, my));
+                if let Some((.., answer)) = chosen {
+                    self.dialog = None;
+                    if shield::answer(asked.number, answer).is_err() {
+                        self.show_toast(self.cfg.lang.pick("Cette réponse n'a pas pu être gardée", "This answer could not be kept"));
+                    }
                 }
                 self.dirty = true;
                 true

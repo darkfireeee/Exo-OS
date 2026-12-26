@@ -141,7 +141,7 @@ pub fn start_program(path: &[u8]) -> Result<(Arc<StartedProgram>, Vec<u8>), ElfL
     let stranger = {
         let _names = blob_names::lock_names();
         let found = resolve_program(path)?;
-        Some(found).filter(|(_, blob)| !system_files::are_checked() && fs_bridge::rights::is_of_people(blob))
+        Some(found).filter(|(_, blob)| !system_files::are_checked() && !fs_bridge::rights::came_with_the_system(blob))
     };
     if let Some((path, blob)) = &stranger {
         if !files::may_start(path, blob, pid) {

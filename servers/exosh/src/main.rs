@@ -5,6 +5,7 @@ pub mod util;
 pub mod terminal;
 pub mod builtins;
 pub mod exec;
+pub mod rights;
 pub mod shell;
 
 use types::*;

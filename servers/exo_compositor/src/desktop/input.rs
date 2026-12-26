@@ -487,7 +487,7 @@ impl DesktopShell {
         if let Some(dialog) = &self.dialog {
             const ESCAPE: u16 = 0x29;
             // Nobody has asked for this one: whoever was typing goes on where they were.
-            let takes_the_keyboard = !matches!(dialog, ActiveDialog::Held(_));
+            let takes_the_keyboard = !matches!(dialog, ActiveDialog::Held(_) | ActiveDialog::Asked(_));
             if code == ESCAPE {
                 self.dialog = None;
                 self.dirty = true;

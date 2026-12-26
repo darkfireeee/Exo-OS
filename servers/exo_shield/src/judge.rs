@@ -311,9 +311,15 @@ impl Judge {
     }
 
     /// What a command does with its rights: see `conduct.rs`. It is paused once: whoever lets it go on knows what it does.
-    pub fn watch(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME]) -> Verdict {
+    /// `accepts`: whether a person has accepted this for ever, of this program. The answer is then `Told`.
+    pub fn watch(&mut self, seen: &Seen, now: u64, name: impl Fn() -> [u8; NAME], accepts: impl Fn(Why) -> bool) -> Verdict {
         let is_decided = self.note_story(seen, now, &name);
         let Some(why) = seen.attack().filter(|_| seen.pid > 1 && !is_decided) else { return Verdict::Nothing };
+        if accepts(why) {
+            self.tell(seen.pid, why, Verdict::Told, now, name);
+            self.stories.iter_mut().filter(|story| story.seen.pid == seen.pid && story.at_ms == now).for_each(|story| story.is_decided = true);
+            return Verdict::Told;
+        }
         let record = self.record(seen.pid, now);
         if record.is_paused {
             return Verdict::Nothing;
@@ -456,6 +462,10 @@ mod tests {
 
     fn event(pid: u32, kind: u8, severity: u8, opcode: u32) -> Event {
         Event { pid, kind, severity, opcode, ..Event::default() }
+    }
+
+    fn never(_: Why) -> bool {
+        false
     }
 
     fn nobody() -> [u8; NAME] {
@@ -606,30 +616,36 @@ mod tests {
         let mut judge = Judge::new();
         let mut seen = Seen { pid: 70, ..Seen::default() };
         seen.counts[5] = 5;
-        assert_eq!(judge.watch(&seen, 1, nobody), Verdict::Nothing);
+        assert_eq!(judge.watch(&seen, 1, nobody, never), Verdict::Nothing);
         seen.counts[5] = 6;
-        assert_eq!(judge.watch(&seen, 2, nobody), Verdict::Pause);
-        assert_eq!(judge.watch(&seen, 3, nobody), Verdict::Nothing);
+        assert_eq!(judge.watch(&seen, 2, nobody, never), Verdict::Pause);
+        assert_eq!(judge.watch(&seen, 3, nobody, never), Verdict::Nothing);
         let line = judge.line(0).unwrap();
         assert_eq!((line.pid, line.why, line.verdict, line.is_over), (70, Why::TakesHostages as u8, Verdict::Pause as u8, 0));
         assert_eq!((judge.count(), judge.release(70), judge.count()), ((1, 1), Some(Verdict::Pause), (1, 0)));
         assert_eq!(judge.line(0).unwrap().is_over, 2);
         let hostages = seen;
         // It is judged, and is not held again: nor is one that a person has ended, whatever is left of it.
-        assert_eq!(judge.watch(&Seen { counts: hostages.counts.map(|count| 2 * count), ..hostages }, 60, nobody), Verdict::Nothing);
+        assert_eq!(judge.watch(&Seen { counts: hostages.counts.map(|count| 2 * count), ..hostages }, 60, nobody, never), Verdict::Nothing);
         let other = Seen { pid: 71, ..hostages };
-        assert_eq!((judge.watch(&other, 70, nobody), judge.end(71), judge.watch(&other, 80, nobody), judge.end(71)), (Verdict::Pause, true, Verdict::Nothing, false));
+        assert_eq!((judge.watch(&other, 70, nobody, never), judge.end(71), judge.watch(&other, 80, nobody, never), judge.end(71)), (Verdict::Pause, true, Verdict::Nothing, false));
         assert_eq!(judge.line(0).map(|line| line.is_over), Some(WAS_ENDED));
         // One that has ended on its own still has files to give back, once.
         let gone = Seen { pid: 72, ..hostages };
-        assert_eq!(judge.watch(&gone, 90, nobody), Verdict::Pause);
+        assert_eq!(judge.watch(&gone, 90, nobody, never), Verdict::Pause);
         judge.forget(72);
         assert_eq!((judge.count().1, judge.line(0).unwrap().is_over, judge.end(72), judge.end(72)), (0, HAS_ENDED, true, false));
+        // Accepted for ever: told, and not held. For something else, it is.
+        let known = Seen { pid: 73, ..hostages };
+        assert_eq!(judge.watch(&known, 91, nobody, |why| why == Why::TakesHostages), Verdict::Told);
+        assert_eq!(judge.watch(&known, 92, nobody, never), Verdict::Nothing);
+        assert_eq!(judge.watch(&Seen { pid: 74, ..hostages }, 93, nobody, |why| why == Why::SendsFilesAway), Verdict::Pause);
+        assert!(judge.release(74).is_some());
         // What each command has done, the last one first.
         for pid in 100..300 {
-            judge.watch(&Seen { pid, age_ms: 5, ..Seen::default() }, u64::from(pid), nobody);
+            judge.watch(&Seen { pid, age_ms: 5, ..Seen::default() }, u64::from(pid), nobody, never);
         }
-        judge.watch(&Seen { pid: 250, age_ms: 9, folders: 3, ..Seen::default() }, 1000, nobody);
+        judge.watch(&Seen { pid: 250, age_ms: 9, folders: 3, ..Seen::default() }, 1000, nobody, never);
         assert_eq!([0, 1, 63, 64].map(|rank| judge.story(rank).map(|story| (story.seen.pid, story.seen.folders))), [Some((250, 3)), Some((299, 0)), Some((236, 0)), None]);
     }
 
@@ -641,7 +657,7 @@ mod tests {
         for (what, count) in [(0, 1), (1, 9), (2, 200 << 10), (4, 17), (5, 4), (6, 3), (12, 9)] {
             seen.counts[what] = count;
         }
-        assert_eq!(judge.watch(&seen, 1, nobody), Verdict::Pause);
+        assert_eq!(judge.watch(&seen, 1, nobody, never), Verdict::Pause);
         let line = judge.line(0).unwrap();
         assert_eq!(line.why, Why::LooksLikeAnAttack as u8);
         assert!((1..=COUNTERS as u32).contains(&line.rule), "{}", line.rule);

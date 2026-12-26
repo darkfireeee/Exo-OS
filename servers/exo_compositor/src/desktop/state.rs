@@ -286,7 +286,7 @@ impl DesktopShell {
         self.locked
             || self.launcher_open
             // Nobody has asked for the window of `exo_shield`: whoever was typing goes on.
-            || self.dialog.as_ref().is_some_and(|dialog| !matches!(dialog, ActiveDialog::Held(_)))
+            || self.dialog.as_ref().is_some_and(|dialog| !matches!(dialog, ActiveDialog::Held(_) | ActiveDialog::Asked(_)))
             || self.windows.iter().any(|w| !w.minimized && w.focused)
     }
 
@@ -417,6 +417,7 @@ impl DesktopShell {
         {
             return;
         }
+        self.look_at_the_questions();
         const TICKS_OF_THE_SHIELD: u8 = 2;
         self.ticks_since_the_shield += 1;
         if self.ticks_since_the_shield >= TICKS_OF_THE_SHIELD {
@@ -532,6 +533,9 @@ impl DesktopShell {
             let dr = self.dock_rect().inset(-18, -42);
             self.mark_dirty_rect(dr);
         }
+        if self.tick % 4 == 0 {
+            self.look_at_the_terminals();
+        }
         // Real monotonic 160 ms Snake cadence (independent of mouse/keyboard event rate) + occlusion check
         if now_ns.saturating_sub(self.last_game_tick_ns) >= 160_000_000 {
             self.last_game_tick_ns = now_ns;
@@ -559,6 +563,24 @@ impl DesktopShell {
                         self.mark_dirty_rect(bbox);
                     }
                 }
+            }
+        }
+    }
+
+    /// A program that was started from a terminal may have ended.
+    fn look_at_the_terminals(&mut self) {
+        let mut seen = Vec::new();
+        for window in &mut self.windows {
+            if let AppInstance::Terminal(terminal) = &mut window.app {
+                if terminal.look_at_the_programs() {
+                    window.invalidate_cache();
+                    seen.push((window.id, window.rect));
+                }
+            }
+        }
+        for (id, rect) in seen {
+            if let Some(shown) = union_rects(&self.visible_window_rects(id, rect)) {
+                self.mark_dirty_rect(shown);
             }
         }
     }

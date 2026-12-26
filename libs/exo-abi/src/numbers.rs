@@ -319,6 +319,26 @@ pub const SYS_EXO_SERVICE_BEGIN: u64 = 354;
 /// `(place, seconds)`: a token to change one part of the system. As the call before, only for a child of `init` that has not
 /// started its program yet.
 pub const SYS_EXO_PLACE_GRANT: u64 = 355;
+/// `(operation, path, length, rights)`: what a program may do with the files of people, said by the shell before it starts it.
+/// See `kernel/src/security/capability/files.rs`.
+pub const SYS_EXO_FILES: u64 = 356;
+/// Operations of `exo_files`. From then on, only what comes next.
+pub const EXO_FILES_BEGIN: u64 = 0;
+/// One more file or folder.
+pub const EXO_FILES_ADD: u64 = 1;
+/// What comes next is said by this script: its path, then its text and the size of it as the fifth and sixth arguments.
+pub const EXO_FILES_SCRIPT: u64 = 2;
+/// The list is complete. Otherwise it is once a program starts, and one that did not come with the system then only reads what is
+/// in it.
+pub const EXO_FILES_SEAL: u64 = 3;
+/// With `EXO_FILES_BEGIN`: nobody is asked for the rest.
+pub const EXO_FILES_SILENT: u64 = 1;
+/// Rights, with `EXO_FILES_ADD`.
+pub const EXO_FILES_READ: u64 = 1 << 0;
+pub const EXO_FILES_CHANGE: u64 = 1 << 1;
+pub const EXO_FILES_MAKE: u64 = 1 << 20;
+/// And all that is in this folder.
+pub const EXO_FILES_ALL: u64 = 1 << 32;
 pub const SYS_EXO_BPF: u64 = 360;
 
 // Telemetry counter IDs (`SYS_EXO_PERF_READ`)

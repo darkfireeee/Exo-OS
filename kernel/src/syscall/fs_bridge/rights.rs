@@ -8,7 +8,7 @@ use super::{caller_has_root_creds, is_pseudo_blob, remove_blob_exec_policy, FsBr
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::attributes::{self, Attributes, FileTime};
 use crate::process::core::{pcb::Groups, pid::Pid, registry::PROCESS_REGISTRY};
-use crate::security::capability::places;
+use crate::security::capability::{files, places};
 use crate::security::zero_trust::{ConfidentialityLevel, IntegrityLevel, SecurityLabel};
 
 /// Type bits of `st_mode`, without the rights.
@@ -258,6 +258,11 @@ impl Walker {
 /// Refuses a change of the name `path` (normalized, without symbolic links) to those who may not change the list of
 /// its directory. `removed`: the file or directory that loses this name.
 pub fn check_name_change(path: &[u8], removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
+    check_right_on_names(path, removed, pid)?;
+    files::check(pid, path, removed, if removed.is_some() { files::CHANGE } else { files::MAKE })
+}
+
+fn check_right_on_names(path: &[u8], removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
     check_fs_mutation_access(path, pid)?;
     let caller = Caller::of(pid);
     if caller.is_root || places::may_change(pid, path) {
@@ -287,7 +292,11 @@ pub fn share_temporary_directories() {
 /// Refuses a change of the content of the file `path` (normalized, without symbolic links).
 pub fn check_content_change(path: &[u8], blob: &BlobId, pid: u32) -> Result<(), FsBridgeError> {
     check_fs_mutation_access(path, pid)?;
-    if places::may_change(pid, path) { Ok(()) } else { check_open(blob, false, true, pid) }
+    if places::may_change(pid, path) {
+        return Ok(());
+    }
+    check_open(blob, false, true, pid)?;
+    files::check(pid, path, Some(blob), files::CHANGE)
 }
 
 /// True if `pid` may change the rights or the dates of a file: its owner, and `init`.
@@ -296,14 +305,21 @@ pub fn may_change_rights(blob: &BlobId, pid: u32) -> bool {
     caller.is_root || rights_of(blob).uid == caller.uid
 }
 
-/// A program that did not come with the system.
-pub fn is_of_people(program: &BlobId) -> bool {
-    label_of(&rights_of(program)).integrity < IntegrityLevel::High
+/// A file that programs of people may change.
+pub fn is_of_people(file: &BlobId) -> bool {
+    label_of(&rights_of(file)).integrity < IntegrityLevel::High
+}
+
+/// A program of the system image. One that the administrator has added (`set_up_new_file`) is kept from everybody like the
+/// others, and nobody has said that it is good.
+pub fn came_with_the_system(program: &BlobId) -> bool {
+    let rights = rights_of(program);
+    label_of(&rights).integrity >= IntegrityLevel::High && rights.label != SYSTEM.encode()
 }
 
 /// Called before the first instruction of a program: only those of the system keep the tokens of the administrator.
 pub fn check_tokens_of(program: &BlobId, pid: u32) {
-    if is_of_people(program) {
+    if !came_with_the_system(program) {
         places::drop_from(pid);
     }
 }

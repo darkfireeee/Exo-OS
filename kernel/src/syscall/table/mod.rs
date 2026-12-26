@@ -235,6 +235,7 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_EXO_PHOENIX_STATE_SET => sys_exo_phoenix_state_set,
         SYS_EXO_SERVICE_BEGIN => sys_exo_service_begin,
         SYS_EXO_PLACE_GRANT => sys_exo_place_grant,
+        SYS_EXO_FILES => sys_exo_files,
         SYS_EXO_PHOENIX_STATE_GET => sys_exo_phoenix_state_get,
         // ── ExoFS (500–518) ────────────────────────────────────────────────
         SYS_EXOFS_PATH_RESOLVE => sys_exofs_path_resolve,

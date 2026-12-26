@@ -4,6 +4,7 @@ use super::super::*;
 use super::operations::fs_open;
 use super::resolution::*;
 
+use crate::security::capability::files;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::path::path_index::PathIndex;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
@@ -200,6 +201,7 @@ pub fn fs_chmod(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     if !may_change_rights(&blob_id, pid) && !crate::security::capability::places::may_change(pid, &normalized_path) {
         return Err(FsBridgeError::OpNotPermitted);
     }
+    files::check(pid, &normalized_path, Some(&blob_id), files::CHANGE)?;
     let type_bits = stat_mode_for_blob(&blob_id, kind, kind == PATH_INDEX_KIND_DIR) & S_IFMT;
     upsert_mode(blob_id, type_bits | (mode & 0o7777));
     Ok(0)
@@ -216,7 +218,7 @@ pub fn fs_fchmod(fd: u32, mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
     if removable::opened(&entry.blob_id).is_some() {
         return Ok(0);
     }
-    if !may_change_rights(&entry.blob_id, pid) {
+    if !may_change_rights(&entry.blob_id, pid) || !files::may_change_opened(pid, &entry.blob_id, entry.can_write()) {
         return Err(FsBridgeError::OpNotPermitted);
     }
     let type_bits = stored_mode(&entry.blob_id)
@@ -488,6 +490,9 @@ pub fn fs_utimensat(
             if removable::opened(&entry.blob_id).is_some() {
                 return Ok(0);
             }
+            if !files::may_change_opened(pid, &entry.blob_id, entry.can_write()) {
+                return Err(FsBridgeError::OpNotPermitted);
+            }
             entry.blob_id
         }
         Some(p) => {
@@ -501,6 +506,7 @@ pub fn fs_utimensat(
             }
             let normalized = resolve_path_with_symlinks(&resolved_path, follow, false)?;
             let (bid, _) = path_entry(&normalized)?;
+            files::check(pid, &normalized, Some(&bid), files::CHANGE)?;
             bid
         }
     };

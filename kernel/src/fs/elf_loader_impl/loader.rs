@@ -318,6 +318,7 @@ impl ElfLoader for ExoFsElfLoader {
             addr_space_ptr,
             signal_tcb_vaddr,
             image_id: program.image.identity,
+            is_of_the_system: crate::syscall::fs_bridge::rights::came_with_the_system(&program.blob_id),
         })
     }
 }

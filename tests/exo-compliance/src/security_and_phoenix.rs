@@ -77,6 +77,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-47", crate::standing::run),
         ("VAR-48", crate::shared_files::run),
         ("VAR-49", crate::stopped::run),
+        ("VAR-50", crate::given_files::run),
     ];
 
     let mut pass = 0usize;
@@ -128,6 +129,13 @@ pub fn run_security_helper(args: &[String]) -> ! {
             }
             std::process::exit(0);
         }
+        Some("given-files") => match crate::given_files::helper() {
+            Ok(()) => std::process::exit(0),
+            Err(why) => {
+                eprintln!("open: {why}");
+                std::process::exit(1);
+            }
+        },
         Some("sec-tier") => {
             let tier = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let res = match tier {
@@ -168,6 +176,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-47" => crate::standing::run(),
                 "VAR-48" => crate::shared_files::run(),
                 "VAR-49" => crate::stopped::run(),
+                "VAR-50" => crate::given_files::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };

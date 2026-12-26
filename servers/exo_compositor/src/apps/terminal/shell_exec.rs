@@ -1,6 +1,7 @@
 //! Built-in shell command execution + `exo bench` / `exo doctor` / `/bin/*` dispatch.
 
 use crate::apps::files::USER_HOME;
+use crate::apps::terminal::running::Running;
 use crate::apps::terminal::TerminalApp;
 use crate::apps::AppAction;
 use crate::assets::FontSet;
@@ -40,6 +41,10 @@ impl TerminalApp {
         let prompt = format!("user@exo:{} $ {}", display_cwd(&tab.cwd), cmd);
         tab.push_line(prompt, FG_ACC);
         if cmd.is_empty() { return AppAction::Redraw; }
+        if tab.running.is_some() {
+            tab.push_line("The program before is still running: Ctrl+C stops it", FG_WARN);
+            return AppAction::Redraw;
+        }
         tab.history.push(String::from(cmd));
         tab.history_idx = None;
 
@@ -205,66 +210,14 @@ impl TerminalApp {
             },
             other => {
                 let bin = if other.starts_with('/') { String::from(other) } else { format!("/bin/{}", other) };
-                match run_for_a_while(&bin, args) {
-                    Ok(run) => {
-                        for l in String::from_utf8_lossy(&run.out).lines().take(50) { tab.push_line(l, FG_MAIN); }
-                        for l in String::from_utf8_lossy(&run.err).lines().take(16) { tab.push_line(l, FG_ERR); }
-                        if run.is_stopped { tab.push_line("Stopped: it was too long", FG_WARN); }
-                    }
+                match Running::start(&bin, args, &tab.cwd) {
+                    Ok(running) => tab.running = Some(running),
                     Err(_) => tab.push_line(format!("Commande inconnue : '{}'", other), FG_ERR),
                 }
             }
         }
         AppAction::Redraw
     }
-}
-
-struct Run {
-    out: Vec<u8>,
-    err: Vec<u8>,
-    is_stopped: bool,
-}
-
-/// Runs a program whose output is shown at its end. The windows wait meanwhile: it is stopped after a few seconds, or once it has
-/// written more than what is shown.
-fn run_for_a_while(program: &str, args: &[&str]) -> std::io::Result<Run> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-    const LONGEST: Duration = Duration::from_secs(5);
-    const MOST: u64 = 64 * 1024;
-    let mut child = std::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut content = Vec::new();
-            // What was read before an error is shown. The pipe is closed after that: who still writes to it ends.
-            if let Some(pipe) = pipe { let _ = pipe.take(MOST).read_to_end(&mut content); }
-            content
-        })
-    };
-    let out = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-    let err = read(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-    let start = Instant::now();
-    let is_stopped = loop {
-        if child.try_wait()?.is_some() { break false; }
-        if start.elapsed() > LONGEST {
-            child.kill()?;
-            child.wait()?;
-            break true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    // A program that it has left behind may keep the pipes open: nobody waits for that one.
-    let content = |thread: std::thread::JoinHandle<Vec<u8>>| {
-        while !thread.is_finished() && start.elapsed() < LONGEST { std::thread::sleep(Duration::from_millis(5)); }
-        if thread.is_finished() { thread.join().unwrap_or_default() } else { Vec::new() }
-    };
-    Ok(Run { out: content(out), err: content(err), is_stopped })
 }
 
 fn resolve_rel(cwd: &str, arg: &str) -> String {

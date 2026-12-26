@@ -291,6 +291,7 @@ impl TerminalApp {
                 Some('c') => {
                     if let Some(txt) = tab.extract_sel() { clip.set_text(&txt); }
                     else if tab.input.has_selection() { tab.input.copy(clip); }
+                    else if tab.stop_the_program() {}
                     else { tab.push_line("^C", Color::rgb(0xF5, 0x9E, 0x0B)); tab.input.set_text(""); }
                     return AppAction::Redraw;
                 }

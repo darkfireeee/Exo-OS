@@ -101,6 +101,7 @@ impl ProcessControlBlock {
             next_service: AtomicU8::new(crate::security::ServiceClass::Unknown as u8),
             cap_table,
             story: spin::Once::new(),
+            given_files: SpinLock::new(None),
         })
     }
 

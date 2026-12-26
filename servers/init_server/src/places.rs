@@ -6,6 +6,7 @@ use super::syscall;
 /// The user of the desktop and of the shell.
 pub const FIRST_USER: u32 = 1000;
 const NETWORK: u32 = 20;
+const SHIELD: u32 = 40;
 
 struct Place {
     path: &'static [u8],
@@ -13,13 +14,15 @@ struct Place {
     mode: u32,
 }
 
-const PLACES: [Place; 10] = [
+const PLACES: [Place; 11] = [
     Place { path: b"/run\0", owner: 0, mode: 0o755 },
     Place { path: b"/run/network\0", owner: NETWORK, mode: 0o755 },
     Place { path: b"/run/user\0", owner: FIRST_USER, mode: 0o700 },
     Place { path: b"/var\0", owner: 0, mode: 0o755 },
     Place { path: b"/var/lib\0", owner: 0, mode: 0o755 },
     Place { path: b"/var/lib/network\0", owner: NETWORK, mode: 0o700 },
+    // What people have answered to the questions of `exo_shield`.
+    Place { path: b"/var/lib/shield\0", owner: SHIELD, mode: 0o700 },
     Place { path: b"/tmp\0", owner: 0, mode: 0o1777 },
     Place { path: b"/root\0", owner: 0, mode: 0o700 },
     Place { path: b"/home\0", owner: 0, mode: 0o755 },

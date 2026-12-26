@@ -58,6 +58,8 @@ pub struct ElfLoadResult {
     /// BLAKE3 of the main executable's bytes (not the interpreter): the
     /// executable identity used as network policy subject. All zero if unknown.
     pub image_id: [u8; 32],
+    /// Whether it came with the system. Otherwise nobody has said that it is good.
+    pub is_of_the_system: bool,
 }
 
 /// Errors returned by ElfLoader.
@@ -487,6 +489,7 @@ pub fn do_execve(
     pcb.set_name_from_path(path.as_bytes());
     pcb.set_image_id(elf_result.image_id);
     crate::security::activity::started_a_program(pcb);
+    crate::security::capability::files::starting(pcb, path.as_bytes(), argv, elf_result.image_id, !elf_result.is_of_the_system);
 
     pcb.flags.fetch_and(!process_flags::FORKED, Ordering::Release);
     {

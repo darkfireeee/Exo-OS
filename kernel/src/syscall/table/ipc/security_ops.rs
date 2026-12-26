@@ -301,6 +301,17 @@ pub fn sys_exo_shield_drain(
                 return if copy_to_user(buf_ptr as *mut u8, piece.as_ptr(), piece.len()).is_ok() { piece.len() as i64 } else { EFAULT };
             }
             13 => crate::security::activity::files::judged(target_pid, count != 0),
+            // The question to a person number `target_pid`. 0: there is none.
+            16 => {
+                use crate::security::capability::questions::{shown, Shown};
+                const SIZE: usize = size_of::<Shown>();
+                if count != SIZE as u64 || UserBuf::validate(buf_ptr, SIZE, SIZE).is_err() {
+                    return EFAULT;
+                }
+                let Some(question) = shown(target_pid as usize) else { return 0 };
+                return if copy_to_user(buf_ptr as *mut u8, (&raw const question).cast(), SIZE).is_ok() { 1 } else { EFAULT };
+            }
+            17 => crate::security::capability::questions::answer(target_pid, count),
             // How many files it has given back, then those that it could not, in two halves.
             15 => return crate::security::activity::end(target_pid).map_or(ESRCH, |given| i64::from(given.back) << 16 | i64::from(given.not)),
             14 => return crate::security::activity::files::ask(target_pid, count as u32).map_or(ESRCH, i64::from),
@@ -401,6 +412,48 @@ pub fn sys_exo_place_grant(place: u64, seconds: u64, _a3: u64, _a4: u64, _a5: u6
         Some(_) if seconds != 0 => EAGAIN,
         _ => EINVAL,
     }
+}
+
+/// `exo_files(operation, path, length, rights)`: see `security/capability/files.rs`. A program can only take rights from itself.
+pub fn sys_exo_files(operation: u64, path: u64, length: u64, rights: u64, text: u64, text_length: u64) -> i64 {
+    use crate::process::core::{pid::Pid, registry::PROCESS_REGISTRY};
+    use crate::security::capability::{files, questions};
+    use crate::syscall::fs_bridge;
+    const LONGEST: u64 = 4096;
+    /// A longer one is no script.
+    const LONGEST_SCRIPT: u64 = 4 << 20;
+    stat_inc(SYS_EXO_FILES);
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(current_pid_u32())) else { return ESRCH };
+    let ok = match operation {
+        EXO_FILES_BEGIN => files::begin(pcb, rights == EXO_FILES_SILENT),
+        EXO_FILES_SEAL => files::seal(pcb),
+        EXO_FILES_ADD | EXO_FILES_SCRIPT => {
+            if length == 0 || length > LONGEST {
+                return EINVAL;
+            }
+            let Ok(path) = fs_bridge::read_user_bytes(path, length as usize) else { return EFAULT };
+            if operation == EXO_FILES_SCRIPT {
+                if text_length > LONGEST_SCRIPT {
+                    return EINVAL;
+                }
+                // What the shell has read, and not the file: somebody may have changed it meanwhile.
+                let Ok(text) = fs_bridge::read_user_bytes(text, text_length as usize) else { return EFAULT };
+                files::is_a_script(pcb, *blake3::hash(&text).as_bytes(), &path)
+            } else {
+                let there = files::resolved(&path);
+                let Some(wanted) = questions::rights_from(rights & !EXO_FILES_ALL) else { return EINVAL };
+                match there {
+                    Some((path, _)) => files::add(pcb, &path, rights & EXO_FILES_ALL != 0, wanted),
+                    None => match files::new_name(&path) {
+                        Some(path) => files::add(pcb, &path, false, files::MAKE),
+                        None => return ENOENT,
+                    },
+                }
+            }
+        }
+        _ => return EINVAL,
+    };
+    if ok { 0 } else { EPERM }
 }
 
 /// `exo_service_begin(class, uid, gid)` — the child of `init`, before it starts its program: which service it is going

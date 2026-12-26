@@ -136,8 +136,8 @@ pub enum Answer<'a> {
     /// When the command ends.
     Later,
     Restart(&'a [u8]),
-    /// A program that `exo_shield` has confined gets its rights back.
-    Release(u32),
+    /// A program that `exo_shield` has confined or holds goes on. `true`: and is not held for that again.
+    Release(u32, bool),
 }
 
 /// Password, then a letter for the right that is asked, then a command or the name of a server.
@@ -165,11 +165,13 @@ pub fn run(payload: &[u8], asked_by: u32) -> Answer<'_> {
         Err(error) => return Answer::Now(error),
     }
     let Some(place) = place else {
-        let number = core::str::from_utf8(request).ok().and_then(|text| text.parse().ok());
+        let text = core::str::from_utf8(request).unwrap_or_default();
+        let (text, is_for_ever) = text.strip_suffix(" always").map_or((text, false), |text| (text, true));
+        let number = text.trim().parse().ok();
         return match (right, number) {
             (b'r', _) => Answer::Restart(request),
             (b'x', _) => Answer::Now(switch()),
-            (_, Some(pid)) => Answer::Release(pid),
+            (_, Some(pid)) => Answer::Release(pid, is_for_ever),
             _ => Answer::Now(syscall::EINVAL),
         };
     };
@@ -191,10 +193,11 @@ fn switch() -> i64 {
 }
 
 /// Asks `exo_shield` to let a program go. 0, or an error.
-pub fn release(pid: u32) -> i64 {
+pub fn release(pid: u32, is_for_ever: bool) -> i64 {
     let mut request = protocol::InitRequest::zeroed();
     request.msg_type = syscall::SHIELD_RELEASE;
     request.payload[..4].copy_from_slice(&pid.to_le_bytes());
+    request.payload[4] = is_for_ever.into();
     let size = size_of::<protocol::InitRequest>() as u64;
     let flags = syscall::ipc_send_timeout_flags(200);
     // SAFETY: `request` lives through the call, with its size.

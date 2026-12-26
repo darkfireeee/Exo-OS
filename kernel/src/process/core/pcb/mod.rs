@@ -96,6 +96,8 @@ pub struct ProcessControlBlock {
 
     /// What it does is counted there, with all that the same command has started. A server has none.
     pub story: spin::Once<Arc<crate::security::activity::Story>>,
+    /// The files of people that it was given. `None`: all those of its user.
+    pub given_files: SpinLock<Option<Arc<crate::security::capability::files::Files>>>,
 }
 
 // SAFETY: ProcessControlBlock is shared among threads of the same process.

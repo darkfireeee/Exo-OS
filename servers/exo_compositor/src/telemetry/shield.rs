@@ -23,6 +23,50 @@ pub struct Shield {
     pub alerts: Vec<(String, u8)>,
 }
 
+/// A program that was started from the desktop wants a file that it was not given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub number: u32,
+    pub name: String,
+    pub path: String,
+    wanted: u32,
+    pub is_folder: bool,
+    pub may_be_kept: bool,
+}
+
+impl Asked {
+    #[cfg(any(target_os = "exo", test))]
+    fn new(question: &exo_syscall_abi::Question) -> Self {
+        Self {
+            number: question.number,
+            name: name_in(&question.name),
+            path: name_in(&question.path),
+            wanted: question.wanted,
+            is_folder: question.is(exo_syscall_abi::Question::IS_FOLDER),
+            may_be_kept: question.may_be_kept(),
+        }
+    }
+
+    pub fn what(&self, lang: Lang) -> &'static str {
+        let has = |right: u64| u64::from(self.wanted) & right != 0;
+        match (has(exo_syscall_abi::EXO_FILES_READ), has(exo_syscall_abi::EXO_FILES_CHANGE)) {
+            (true, true) => lang.pick("veut lire et modifier", "wants to read and change"),
+            (true, false) => lang.pick("veut lire", "wants to read"),
+            (false, true) => lang.pick("veut modifier ou effacer", "wants to change or remove"),
+            (false, false) => lang.pick("veut créer", "wants to make"),
+        }
+    }
+
+    /// The folder that an answer may be about.
+    pub fn folder(&self) -> &str {
+        match self.path.rfind('/') {
+            _ if self.is_folder => &self.path,
+            Some(0) | None => "/",
+            Some(at) => &self.path[..at],
+        }
+    }
+}
+
 /// Whether the screen opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Password {
@@ -190,6 +234,18 @@ mod system {
         shield
     }
 
+    /// The oldest question of a program of the desktop. The shell shows those of its own.
+    pub fn question() -> Option<super::Asked> {
+        (0..16).map_while(|rank| syscall::question_for_a_person(rank).ok()).find(|question| question.is(syscall::Question::FROM_THE_DESKTOP)).map(|question| super::Asked::new(&question))
+    }
+
+    pub fn answer(number: u32, answer: u8) -> Result<(), i64> {
+        let mut content = [0u8; 5];
+        content[..4].copy_from_slice(&number.to_le_bytes());
+        content[4] = answer;
+        syscall::ask(syscall::SHIELD_ENDPOINT, syscall::SHIELD_ANSWER, &content, 2000).map(|_| ())
+    }
+
     pub fn end(pid: u32) -> Result<(u32, u32), i64> {
         /// Large files may take long to write.
         const PATIENCE_MS: u64 = 15_000;
@@ -227,6 +283,14 @@ mod system {
         Shield::default()
     }
 
+    pub fn question() -> Option<super::Asked> {
+        None
+    }
+
+    pub fn answer(_number: u32, _answer: u8) -> Result<(), i64> {
+        Err(exo_syscall_abi::ESRCH)
+    }
+
     pub fn end(_pid: u32) -> Result<(u32, u32), i64> {
         Err(exo_syscall_abi::ESRCH)
     }
@@ -240,7 +304,7 @@ mod system {
     }
 }
 
-pub use system::{end, poll, try_password};
+pub use system::{answer, end, poll, question, try_password};
 
 #[cfg(test)]
 mod tests {
@@ -262,6 +326,20 @@ mod tests {
         }
         assert_eq!(shield.held.iter().map(|held| (held.pid, held.has_ended)).collect::<Vec<_>>(), [(70, false), (71, true)]);
         assert_eq!(shield.alerts.len(), 5);
+    }
+
+    #[test]
+    fn a_question_says_which_folder() {
+        let mut question = exo_syscall_abi::Question::NONE;
+        question.path[..12].copy_from_slice(b"/home/user/a");
+        let asked = |question: &exo_syscall_abi::Question| (Asked::new(question).folder().to_string(), Asked::new(question).may_be_kept);
+        assert_eq!(asked(&question), ("/home/user".into(), false));
+        (question.flags, question.code[0]) = (exo_syscall_abi::Question::IS_FOLDER, 1);
+        assert_eq!(asked(&question), ("/home/user/a".into(), true));
+        question.path = [0; 192];
+        question.path[..2].copy_from_slice(b"/a");
+        question.flags = 0;
+        assert_eq!(asked(&question).0, "/");
     }
 
     #[test]

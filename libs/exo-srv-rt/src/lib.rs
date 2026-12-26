@@ -231,6 +231,84 @@ pub const SHIELD_LOOK: u32 = 5;
 pub const SHIELD_END: u32 = 6;
 /// What the command of this rank has done, the last one first: twice its rank, then one more for the counts.
 pub const SHIELD_STORY: u32 = 7;
+/// A question to a person (`capability/questions.rs`): 8 times its rank, then which piece of 56 bytes.
+pub const SHIELD_QUESTION: u32 = 8;
+/// Its number, then a byte: `ANSWER_NO` and the others.
+pub const SHIELD_ANSWER: u32 = 9;
+/// An answer that is kept (`exo_shield`, `decisions.rs`): 8 times its rank, then which piece.
+pub const SHIELD_DECISION: u32 = 10;
+/// Its rank: it is asked again.
+pub const SHIELD_FORGET: u32 = 11;
+
+pub const ANSWER_NO: u8 = 0;
+/// For this file, or this folder.
+pub const ANSWER_YES: u8 = 1;
+/// For all of the folder that it is in.
+pub const ANSWER_FOLDER: u8 = 2;
+/// The same for ever, for this program.
+pub const ANSWER_ALWAYS: u8 = 3;
+
+/// `questions::Shown`, in the kernel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub number: u32,
+    /// The first process of what was started.
+    pub story: u32,
+    /// `EXO_FILES_READ`, `EXO_FILES_CHANGE` and `EXO_FILES_MAKE`.
+    pub wanted: u32,
+    pub flags: u32,
+    pub code: [u8; 32],
+    pub name: [u8; 16],
+    pub path: [u8; 192],
+}
+
+const _: () = assert!(size_of::<Question>() == 256);
+
+impl Question {
+    pub const NONE: Self = Self { number: 0, story: 0, wanted: 0, flags: 0, code: [0; 32], name: [0; 16], path: [0; 192] };
+    pub const IS_FOLDER: u32 = 1;
+    pub const FROM_THE_DESKTOP: u32 = 2;
+    pub const FOR_A_PERSON: u32 = 4;
+
+    pub fn is(&self, flag: u32) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// Whether an answer can be kept for this program: a command of the system asks each time.
+    pub fn may_be_kept(&self) -> bool {
+        self.code != [0; 32]
+    }
+}
+
+/// Something of `exo_shield` that does not fit in one answer. Each piece says the same number, that of the whole.
+pub fn read_in_pieces(kind: u32, rank: u32, out: &mut [u8]) -> Result<i64, i64> {
+    let mut number = None;
+    for (i, piece) in out.chunks_mut(PIECE).enumerate() {
+        let answer = ask(SHIELD_ENDPOINT, kind, &(8 * rank + i as u32).to_le_bytes(), 1000)?;
+        if *number.get_or_insert(answer.status) != answer.status {
+            return Err(EAGAIN);
+        }
+        piece.copy_from_slice(&answer.data[..piece.len()]);
+    }
+    number.ok_or(EINVAL)
+}
+
+/// Of an answer.
+pub const PIECE: usize = 56;
+
+/// The question number `rank` that waits for a person.
+pub fn question_for_a_person(rank: u32) -> Result<Question, i64> {
+    let mut question = Question::NONE;
+    // SAFETY: only numbers, any value of them is good, and nothing else sees these bytes meanwhile.
+    let bytes = unsafe { core::slice::from_raw_parts_mut((&raw mut question).cast::<u8>(), size_of::<Question>()) };
+    let number = read_in_pieces(SHIELD_QUESTION, rank, bytes)?;
+    // Another one may have taken its rank meanwhile.
+    if number != i64::from(question.number) {
+        return Err(EAGAIN);
+    }
+    Ok(question)
+}
 
 /// What weighs the most for the model of `exo_shield`: `Alert::rule` of a program that it holds.
 pub const SHIELD_COLUMNS: [&str; 14] = [

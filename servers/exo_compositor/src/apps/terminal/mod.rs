@@ -1,5 +1,6 @@
 //! # Terminal (exosh) — Multi-tab interactive shell on demand (ExoOS UI Spec §4.1).
 
+mod running;
 mod shell_exec;
 mod view;
 
@@ -23,6 +24,7 @@ pub(crate) struct TermTab {
     pub sel_anchor: Option<(usize, usize)>,
     pub sel_cursor: Option<(usize, usize)>,
     pub selecting_output: bool,
+    pub running: Option<running::Running>,
 }
 
 pub const USER_HOME_DIR: &str = "/home/user";
@@ -47,6 +49,7 @@ impl TermTab {
             sel_anchor: None,
             sel_cursor: None,
             selecting_output: false,
+            running: None,
         };
         t.push_line("ExoOS Terminal (exosh) — type 'help', 'ping 1.1.1.1', 'nettest' or 'exo bench'", Color::rgb(0x10, 0xB9, 0x81));
         t.push_line("", Color::rgb(0xF3, 0xF4, 0xF6));

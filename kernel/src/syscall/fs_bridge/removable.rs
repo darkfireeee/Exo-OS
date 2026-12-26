@@ -22,6 +22,7 @@ use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
 use crate::scheduler::sync::spinlock::SpinLock;
 use crate::security::activity;
+use crate::security::capability::files;
 use crate::syscall::server_window::{ServerWindow, WindowLock};
 use crate::syscall::validation::{copy_to_user, write_user_typed};
 use exo_abi::errno::{EIO, ENODEV};
@@ -254,6 +255,7 @@ pub(super) fn open(place: Place, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
     }
     let (about, is_new) = match ask(&place, question(FILES_STAT), b"") {
         Err(FsBridgeError::NotFound) if creates => {
+            files::check(pid, &place.full_path(), None, files::MAKE)?;
             ask(&place, question(FILES_CREATE), b"")?;
             (FilesReply::default(), true)
         }
@@ -271,6 +273,12 @@ pub(super) fn open(place: Place, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
     }
     if writes && about.flags & FILES_IS_READ_ONLY != 0 {
         return Err(FsBridgeError::PermDenied);
+    }
+    if is_new {
+        files::made(pid, &watch(&place));
+    } else {
+        let changes = writes || kept & open_flags::O_TRUNC != 0;
+        files::check(pid, &place.full_path(), Some(&watch(&place)), files::wanted(open_flags::can_read(kept), changes))?;
     }
     let was = if is_directory { None } else { opening(&place, is_new, open_flags::can_read(kept), writes, pid) };
     if kept & open_flags::O_TRUNC != 0 && about.size != 0 {
@@ -312,6 +320,7 @@ pub(super) fn closed(blob: &BlobId) {
 
 pub(super) fn create_directory(place: &Place, pid: u32) -> Result<i64, FsBridgeError> {
     check_change(pid)?;
+    files::check(pid, &place.full_path(), None, files::MAKE)?;
     ask(place, FilesRequest { offset: 1, ..question(FILES_CREATE) }, b"").map(|_| 0)
 }
 
@@ -320,10 +329,13 @@ pub(super) fn remove(place: &Place, is_directory: bool, pid: u32) -> Result<i64,
     if place.is_root() {
         return Err(FsBridgeError::Errno(exo_abi::errno::EBUSY as i16));
     }
+    files::check(pid, &place.full_path(), Some(&watch(place)), files::CHANGE)?;
     if !is_directory {
         activity::removing(&place.full_path(), &watch(place), pid);
     }
-    ask(place, FilesRequest { offset: is_directory.into(), ..question(FILES_REMOVE) }, b"").map(|_| 0)
+    ask(place, FilesRequest { offset: is_directory.into(), ..question(FILES_REMOVE) }, b"")?;
+    files::gone(&watch(place));
+    Ok(0)
 }
 
 /// `None`: neither path is on a volume.
@@ -336,10 +348,13 @@ pub(super) fn rename(old: &[u8], new: &[u8], pid: u32) -> Option<Result<i64, FsB
             }
             let is_file = stat(&old)?.st_mode & S_IFMT == S_IFREG;
             let replaced = stat(&new).is_ok().then(|| watch(&new));
+            files::check(pid, &old.full_path(), Some(&watch(&old)), files::CHANGE)?;
+            files::check(pid, &new.full_path(), replaced.as_ref(), if replaced.is_some() { files::CHANGE } else { files::MAKE })?;
             if is_file {
                 activity::renaming(&old.full_path(), &new.full_path(), &watch(&old), replaced.as_ref(), pid);
             }
             ask(&old, question(FILES_RENAME), &new.path)?;
+            files::has_moved(pid, &watch(&old), &watch(&new));
             if is_file {
                 activity::has_another_name(&watch(&old), &watch(&new), pid);
             }
@@ -358,6 +373,7 @@ pub(super) fn keep_rights(place: &Place) -> Result<i64, FsBridgeError> {
 
 pub(super) fn set_size(place: &Place, size: u64, pid: u32) -> Result<i64, FsBridgeError> {
     check_change(pid)?;
+    files::check(pid, &place.full_path(), Some(&watch(place)), files::CHANGE)?;
     let was = opening(place, false, false, true, pid);
     let done = ask(place, FilesRequest { offset: size, ..question(FILES_SET_SIZE) }, b"").map(|_| 0);
     if let Some(was) = was {

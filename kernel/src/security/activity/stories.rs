@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::security::capability::files::then;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::process::core::{pcb::ProcessControlBlock, pid::Pid, registry::PROCESS_REGISTRY};
@@ -50,6 +51,10 @@ pub struct Story {
     pub pid: u32,
     /// Of the first program: the process may be gone when somebody asks.
     name: SpinLock<[u8; NAME]>,
+    /// The programs and scripts of people that it has started, each once.
+    code: SpinLock<Codes>,
+    /// Who shows it questions.
+    pub from: From,
     /// Never given twice.
     id: u64,
     since_ns: u64,
@@ -75,6 +80,15 @@ pub struct Story {
     is_held: AtomicBool,
     /// A person has said that this story may go on.
     is_allowed: AtomicBool,
+}
+
+/// Where the person is that has started a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum From {
+    Console,
+    Desktop,
+    /// A command of the administrator: `init` has started it.
+    Nobody,
 }
 
 #[derive(Clone, Copy)]
@@ -104,11 +118,13 @@ pub(super) fn now_ns() -> u64 {
 }
 
 impl Story {
-    fn new(pid: u32) -> Self {
+    fn new(pid: u32, from: From) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             pid,
             name: SpinLock::new([0; NAME]),
+            code: SpinLock::new(Codes::default()),
+            from,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             since_ns: now_ns(),
             counts: [const { AtomicU64::new(0) }; COUNTERS],
@@ -189,20 +205,22 @@ impl Story {
 /// `None`: a server, whose code comes with the system.
 pub fn of_child(parent: &ProcessControlBlock, child: Pid) -> Option<Arc<Story>> {
     use crate::security::{service_class_of, ServiceClass};
-    if matches!(service_class_of(parent.pid), ServiceClass::Exosh | ServiceClass::ExoCompositor) {
-        return Arc::try_new(Story::new(child.0)).ok();
-    }
-    parent.story.get().cloned()
+    let from = match service_class_of(parent.pid) {
+        ServiceClass::Exosh => From::Console,
+        ServiceClass::ExoCompositor => From::Desktop,
+        _ => return parent.story.get().cloned(),
+    };
+    Arc::try_new(Story::new(child.0, from)).ok()
 }
 
 /// The child of `init` that runs a command of the administrator.
 pub fn begin(pcb: &ProcessControlBlock) {
-    if let Ok(story) = Arc::try_new(Story::new(pcb.pid.0)) {
+    if let Ok(story) = Arc::try_new(Story::new(pcb.pid.0, From::Nobody)) {
         pcb.story.call_once(|| story);
     }
 }
 
-fn story_of(pid: u32) -> Option<Arc<Story>> {
+pub fn story_of(pid: u32) -> Option<Arc<Story>> {
     PROCESS_REGISTRY.find_by_pid(Pid(pid))?.story.get().cloned()
 }
 
@@ -221,7 +239,7 @@ static MADE: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 static READ: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 
 /// A number that no program can choose for its files.
-pub(super) fn secret_of(blob: &BlobId) -> u64 {
+pub fn secret_of(blob: &BlobId) -> u64 {
     static KEY: spin::Once<[u8; 32]> = spin::Once::new();
     let key = KEY.call_once(|| {
         let mut key = [0; 32];
@@ -526,11 +544,57 @@ pub fn started_a_program(pcb: &ProcessControlBlock) {
     }
 }
 
+/// What a command is, for the answers that a person gives for ever: all that did not come with the system in it. Zeros: only
+/// commands of the system.
+#[derive(Default)]
+struct Codes {
+    all: [u8; 32],
+    each: Vec<[u8; 32]>,
+}
+
+impl Codes {
+    fn add(&mut self, code: [u8; 32]) {
+        /// With more of them, nothing is accepted for ever.
+        const MOST: usize = 32;
+        if self.each.contains(&code) {
+            return;
+        }
+        if self.each.len() >= MOST || self.each.try_reserve(1).is_err() {
+            self.all = [0; 32];
+            return;
+        }
+        self.each.push(code);
+        self.all = if self.each.len() == 1 { code } else { then(self.all, code) };
+    }
+}
+
+/// A process goes on as this program or this script of a person. `name`: what reads it has another one.
+pub fn now_runs(pcb: &ProcessControlBlock, code: [u8; 32], name: Option<[u8; NAME]>) {
+    if let Some(story) = pcb.story.get() {
+        story.code.lock().add(code);
+        // A script that another one starts does not change the name of the command.
+        if let Some(name) = name.filter(|_| story.pid == pcb.pid.0) {
+            *story.name.lock() = name;
+        }
+    }
+}
+
+/// The command that has this number. That of a process serves again: the last one.
+fn last_of(stories: &SpinLock<Vec<Arc<Story>>>, number: u32) -> Option<Arc<Story>> {
+    stories.lock().iter().filter(|its| its.pid == number).max_by_key(|its| its.id).cloned()
+}
+
+fn find(number: u32) -> Option<Arc<Story>> {
+    last_of(&CHANGED, number).or_else(|| last_of(&HELD, number))
+}
+
+pub fn code_of(story: u32) -> Option<[u8; 32]> {
+    find(story).map(|story| story.code.lock().all)
+}
+
 /// The name of a story whose process has ended.
 pub fn name_of(story: u32) -> Option<[u8; NAME]> {
-    let is_it = |its: &&Arc<Story>| its.pid == story;
-    let name = CHANGED.lock().iter().find(is_it).map(|story| *story.name.lock());
-    name.or_else(|| HELD.lock().iter().find(is_it).map(|story| *story.name.lock()))
+    find(story).map(|story| *story.name.lock())
 }
 
 /// `is_packet`: without a connection, whoever sends has said to whom. Of the others, one that only answers to those who
@@ -669,12 +733,55 @@ pub fn end(story: u32) -> Option<Given> {
 
 /// A person says that it may go on, and it is not asked again.
 pub fn allow(story: u32) -> bool {
-    let held = no_longer_held(story);
-    if let Some(held) = &held {
-        held.is_allowed.store(true, Ordering::Release);
-        held.kept.forget();
+    // One that a person has accepted for ever is not even held.
+    let known = no_longer_held(story).or_else(|| last_of(&CHANGED, story));
+    if let Some(known) = &known {
+        known.is_allowed.store(true, Ordering::Release);
+        known.kept.forget();
     }
-    signal(story, crate::process::signal::default::Signal::SIGCONT) || held.is_some()
+    signal(story, crate::process::signal::default::Signal::SIGCONT) || known.is_some()
+}
+
+/// `asker` has a question: all that it was started with waits for the answer of a person, and whoever has started it is told.
+pub fn wait_for_a_person(story: &Arc<Story>, asker: u32) {
+    use crate::process::signal::{default::Signal, delivery};
+    story.is_held.store(true, Ordering::Release);
+    signal_others(story, asker, Signal::SIGSTOP);
+    // This one is in the middle of a call: it does not come back to the program before the answer.
+    if let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(asker)) {
+        delivery::stop_where_it_is(pcb);
+    }
+}
+
+/// The question has its answer. A story that `exo_shield` holds for another reason stays where it is.
+pub fn go_on(story: &Arc<Story>) {
+    if HELD.lock().iter().any(|held| Arc::ptr_eq(held, story)) {
+        return;
+    }
+    story.is_held.store(false, Ordering::Release);
+    signal_others(story, 0, crate::process::signal::default::Signal::SIGCONT);
+}
+
+fn signal_others(story: &Arc<Story>, but: u32, signal: crate::process::signal::default::Signal) {
+    let mut processes = Vec::new();
+    PROCESS_REGISTRY.for_each(|pcb| {
+        if pcb.pid.0 != but && pcb.story.get().is_some_and(|its| Arc::ptr_eq(its, story)) && processes.try_reserve(1).is_ok() {
+            processes.push(pcb.pid);
+        }
+    });
+    for pid in processes {
+        // It may have ended in the meantime.
+        let _was_there = crate::process::signal::delivery::send_signal_to_pid(pid, signal).is_ok();
+    }
+}
+
+pub fn is_ending(pid: u32) -> bool {
+    PROCESS_REGISTRY.find_by_pid(Pid(pid)).is_none_or(crate::process::signal::delivery::is_ending)
+}
+
+/// Whether two processes belong to the same command.
+pub fn are_together(one: u32, other: u32) -> bool {
+    story_of(one).zip(story_of(other)).is_some_and(|(one, other)| Arc::ptr_eq(&one, &other))
 }
 
 fn is_alive(story: u32) -> bool {
@@ -700,7 +807,7 @@ fn signal(story: u32, signal: crate::process::signal::default::Signal) -> bool {
 }
 
 /// `false`: it is not there.
-pub(super) fn wake_the_shield() -> bool {
+pub fn wake_the_shield() -> bool {
     use crate::ipc::{channel::raw, core::types::{EndpointId, IpcError}};
     const NOWAIT: u32 = 1;
     let Some(endpoint) = EndpointId::new(crate::security::shield_feed::SHIELD_ENDPOINT) else { return false };
@@ -732,7 +839,7 @@ mod tests {
     use super::*;
 
     fn story(pid: u32) -> Arc<Story> {
-        Arc::new(Story::new(pid))
+        Arc::new(Story::new(pid, From::Console))
     }
 
     fn all_of(pid: u32) -> Option<Seen> {

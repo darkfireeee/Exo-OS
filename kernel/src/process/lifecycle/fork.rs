@@ -614,6 +614,8 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     if let Some(story) = crate::security::activity::of_child(parent_pcb, child_pid) {
         child_pcb.story.call_once(|| story);
     }
+    let given_files = parent_pcb.given_files.lock().clone();
+    *child_pcb.given_files.lock() = given_files;
     let working_directory = parent_pcb.working_directory.lock().clone();
     *child_pcb.working_directory.lock() = working_directory;
     child_pcb.set_main_thread_ptr(child_thread_ptr);

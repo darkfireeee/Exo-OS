@@ -15,6 +15,7 @@ use super::resolution::{
     upsert_parent_entry,
 };
 
+use crate::security::capability::files;
 use crate::fs::elf_loader_impl::cache as elf_cache;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
@@ -81,6 +82,9 @@ pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobI
     note_written_file(path, new);
     name_new_blob(&parent, &leaf, new, kind)?;
     crate::security::activity::has_moved(&blob, new, pid);
+    if files::may_change_opened(pid, &blob, false) {
+        files::made(pid, &new);
+    }
     name_removed(blob, kind, pid)?;
     Ok(new)
 }
@@ -124,6 +128,7 @@ fn drop_unnamed_blob(blob: BlobId, is_symlink: bool) {
         return;
     }
     LINKED_BLOBS.lock().remove(&blob);
+    files::gone(&blob);
     if is_symlink {
         invalidate_symlink(&blob_id_to_object_id(blob));
     }
@@ -138,7 +143,10 @@ pub fn removed_blob_closed(blob: BlobId, is_symlink: bool) {
     match blob_names::try_lock_names() {
         Some(_names) => drop_unnamed_blob(blob, is_symlink),
         // Names are changing: the next saves check them, then free the file.
-        None => blob_names::request_removal(blob),
+        None => {
+            files::gone(&blob);
+            blob_names::request_removal(blob);
+        }
     }
 }
 

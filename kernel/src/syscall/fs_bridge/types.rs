@@ -7,6 +7,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
+use crate::security::capability::files;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
@@ -989,6 +990,8 @@ pub fn fs_link_with_follow(
     if !may_change_rights(&src_blob_id, pid) {
         check_open(&src_blob_id, true, true, pid)?;
     }
+    // Its new name may be in a folder that this program was given.
+    files::check(pid, &old_normalized, Some(&src_blob_id), files::wanted(true, true))?;
     // Recorded first: from now on, removing one name must look for the other.
     note_hard_link(src_blob_id);
     upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;

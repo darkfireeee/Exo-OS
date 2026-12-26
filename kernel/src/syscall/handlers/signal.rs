@@ -299,7 +299,8 @@ fn cross_pid_signal_allowed_by_zero_trust(caller_pid: u32, target_pid: u32) -> b
     {
         return false;
     }
-    true
+    // A program that did not come with the system leaves the others alone, even those of the same person.
+    !crate::security::capability::files::is_a_stranger(caller_pid) || crate::security::activity::are_together(caller_pid, target_pid)
 }
 
 /// Whether `caller` may send this signal to `target`: itself, those of the same user, and what the work of some

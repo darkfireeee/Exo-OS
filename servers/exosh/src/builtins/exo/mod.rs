@@ -66,6 +66,8 @@ pub fn cmd_exo(rest: &[u8], state: &mut ShellState) {
             (b"activity", _) => shield::activity(state),
             _ => shield::show(state),
         }
+    } else if bytes_eq(subcmd, b"rights") {
+        crate::rights::show(args.trim_ascii(), state);
     } else if bytes_eq(subcmd, b"disk") {
         disk::handle_exo_disk(args);
     } else if bytes_eq(subcmd, b"mount") {
@@ -107,6 +109,7 @@ fn print_exo_help() {
     write_all(b"  audit [--verify-chain] Verify ExoLedger cryptographic integrity\n");
     write_all(b"  log [--filter <tag>]  Display recent system monitor logs\n");
     write_all(b"  shield                What ExoShield has seen, and the programs that it holds\n");
+    write_all(b"  rights                What programs were given for ever, and exo rights forget NUMBER\n");
     write_all(b"  shield activity       What each command has done with files and the network\n");
     write_all(b"  shield end NUMBER     Ends a program that is held, and gives back the files that it has spoiled\n");
     write_all(b"  shield scan PATH      Looks for known attacks in a file or a folder\n");

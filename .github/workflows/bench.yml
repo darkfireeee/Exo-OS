@@ -84,7 +84,7 @@ jobs:
         include:
           - { name: attacks, checks: "compliance,pure-hygiene,memory,security-audit" }
           - { name: load, checks: "ipc-speed,load,stop-and-journal,usb-devices,usb-sticks" }
-          - { name: people, checks: "shield,user-session" }
+          - { name: people, checks: "shield,user-session,given-files,given-for-ever" }
           - { name: boot, checks: "kernel-place,verified-boot,verified-boot-nvme,signed-iso" }
           - { name: storage, checks: "storage,storage-nvme,storage-sata,storage-ide" }
           - { name: network, checks: "network,time,shell" }

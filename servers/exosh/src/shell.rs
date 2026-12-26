@@ -143,7 +143,12 @@ pub fn run_arguments(state: &mut ShellState) -> Option<i32> {
     let (text, arguments) = match arguments.get(1)?.as_str() {
         "-c" => (arguments.get(2).cloned().unwrap_or_default(), arguments.get(3..).unwrap_or_default().to_vec()),
         file => match std::fs::read_to_string(file) {
-            Ok(text) => (text, arguments[1..].to_vec()),
+            Ok(text) => {
+                let given: Vec<&[u8]> = arguments[2..].iter().map(|argument| argument.as_bytes()).collect();
+                let here = std::env::current_dir().unwrap_or_default();
+                crate::rights::become_script(file.as_bytes(), &text, &given, here.as_os_str().as_bytes());
+                (text, arguments[1..].to_vec())
+            }
             Err(error) => {
                 complain(&format!("{file}: {error}"));
                 return Some(127);
@@ -364,11 +369,24 @@ fn wait_in_front(pid: i64, group: i64, text: impl FnOnce() -> String, state: &mu
         state.last_status = wait_for(pid, true).unwrap_or(0);
         return;
     }
-    set_tty_foreground(group as u32);
     let mut status = 0i32;
-    // SAFETY: the kernel writes the status.
-    while unsafe { syscall::syscall4(syscall::SYS_WAIT4, pid as u64, &mut status as *mut i32 as u64, UNTRACED, 0) } == syscall::EINTR {}
-    take_back_terminal();
+    loop {
+        set_tty_foreground(group as u32);
+        // Any of the commands of this line may have a question, and the last one tells the status.
+        // SAFETY: the kernel writes the status.
+        let who = unsafe { syscall::syscall4(syscall::SYS_WAIT4, -group as u64, &mut status as *mut i32 as u64, UNTRACED, 0) };
+        take_back_terminal();
+        match who {
+            syscall::EINTR => {}
+            who if who > 0 && status & 0xFF == STOPPED => {
+                if !crate::rights::goes_on_after_a_question(who, status) {
+                    break;
+                }
+            }
+            who if who > 0 && who != pid => {}
+            _ => break,
+        }
+    }
     match status & 0xFF {
         STOPPED => note_stopped(pid, text(), state),
         signal if signal & 0x7F != 0 => state.last_status = 128 + (signal & 0x7F),
@@ -436,6 +454,7 @@ fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
     }
     // The last one tells the status. Those before it end by themselves: nobody reads them any more.
     if let Some(last) = children.pop() {
+        // Those of them that have ended before are waited for at the same time.
         wait_in_front(last, children.first().copied().unwrap_or(last), || nodes.iter().map(describe).collect::<Vec<_>>().join(" | "), state);
         let status = state.last_status;
         if status == INTERRUPTED {
@@ -489,6 +508,9 @@ fn describe(node: &Node) -> String {
 }
 
 fn report_ended_jobs(state: &mut ShellState) {
+    if !state.script.jobs.is_empty() {
+        crate::rights::answer_questions(None);
+    }
     state.script.jobs.retain(|job| match wait_for(job.pid, false) {
         None => true,
         Some(status) => {
@@ -647,6 +669,8 @@ fn start_program(words: &[String], assignments: &[(String, String)], command: &C
     let Some(length) = external_command_path(&raw, state, &mut path, &mut fallback) else {
         return complain(&format!("{}: command not found", words[0]));
     };
+    let given: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+    crate::rights::give_to_command(&path[..length], &given, state.cwd());
     let execute = |path: &[u8; PATH_MAX]| {
         // SAFETY: strings with their ends, in lists that end with 0.
         unsafe { syscall::syscall3(syscall::SYS_EXECVE, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64) }
@@ -664,6 +688,7 @@ fn start_program(words: &[String], assignments: &[(String, String)], command: &C
     const ENOEXEC: i64 = -8;
     let script = if rc == ENOEXEC { script_at(Path::new(std::ffi::OsStr::from_bytes(&path[..length]))) } else { None };
     if let Some(text) = script {
+        crate::rights::become_script(&path[..length], &text, &given[1..], state.cwd());
         state.script.arguments = words.to_vec();
         run_text(&text, state);
         return;

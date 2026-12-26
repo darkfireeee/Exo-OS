@@ -5,7 +5,9 @@
 //! in `service_tokens.rs`.
 
 pub mod rights;
+pub mod files;
 pub mod places;
+pub mod questions;
 pub mod service_tokens;
 pub mod table;
 pub mod token;

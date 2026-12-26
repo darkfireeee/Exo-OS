@@ -159,7 +159,7 @@ pub fn cmd_admin(rest: &[u8], state: &mut ShellState) {
         write_all(b"admin log [COMMAND]      reads what the system says (/var/log)\n");
         write_all(b"admin disk check|repair  checks the disk\n");
         write_all(b"admin restart SERVER     starts a server again\n");
-        write_all(b"admin release NUMBER     gives its rights back to a program (see exo shield)\n");
+        write_all(b"admin release NUMBER     lets a program that is held go on, `always` after it: and does not hold it for that again\n");
         write_all(b"admin switch             starts the kernel again under the programs (ExoPhoenix)\n");
         write_all(b"admin --password         changes the password\n");
         state.last_status = 2;
