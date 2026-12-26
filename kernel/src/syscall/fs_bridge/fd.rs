@@ -3,24 +3,12 @@
 #![allow(unused_imports)]
 use super::*;
 use alloc::vec::Vec;
-use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
-use spin::Mutex as SpinMutex;
 
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
+use crate::fs::exofs::core::ExofsError;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
-use crate::ipc::core::types::{EndpointId, IpcError};
-use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
+use crate::syscall::validation::{read_user_typed, write_user_typed};
 
 #[derive(Clone, Copy)]
 pub struct ResolvedFd {
@@ -212,12 +200,6 @@ pub fn fd_readiness_mask(fd: u32, pid: u32) -> Result<u32, FsBridgeError> {
 }
 
 #[inline]
-pub fn fd_readiness(fd: u32, pid: u32) -> Result<(bool, bool), FsBridgeError> {
-    let mask = fd_readiness_mask(fd, pid)?;
-    Ok(((mask & EPOLLIN) != 0, (mask & EPOLLOUT) != 0))
-}
-
-#[inline]
 pub fn flock_range_from_abi(fl: LinuxFlock) -> Result<(u64, u64), FsBridgeError> {
     if fl.l_whence != SEEK_SET as i16 || fl.l_start < 0 || fl.l_len < 0 {
         return Err(FsBridgeError::Invalid);
@@ -294,6 +276,16 @@ pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
     }
 }
 
+/// Closes what a process does not have in its table any more: another file takes the place, or another program.
+pub fn close_handle_of(pid: u32, handle: u64) {
+    let Some(handle) = u32::try_from(handle).ok().filter(|_| !is_tty_handle_u64(handle)) else { return };
+    let blob = OBJECT_TABLE.blob_id_of(handle);
+    close_object_handle_with_cleanup(handle);
+    if let Ok(blob) = blob {
+        crate::fs::exofs::syscall::captable::object_closed(pid, &blob);
+    }
+}
+
 /// `close(fd)`.
 #[inline]
 pub fn fs_close(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
@@ -317,6 +309,7 @@ pub fn fs_close(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
     }
     let closed_blob = entry.blob_id;
     if close_object_handle_with_cleanup(obj_fd) {
+        crate::fs::exofs::syscall::captable::object_closed(pid, &closed_blob);
         // POSIX: closing any fd referencing an inode releases the process's fcntl/flock locks on it.
         let object_id = inode_from_blob_id(&closed_blob);
         let _ = crate::fs::exofs::posix_bridge::fcntl_lock::FCNTL_LOCK_TABLE.release(
@@ -371,9 +364,7 @@ pub fn fs_dup2(oldfd: u32, newfd: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let resolved = resolve_fd(pid, oldfd)?;
     remove_epoll_watches_for_fd(pid, newfd);
     if let Some(old_handle) = close_process_fd(pid, newfd) {
-        if !is_tty_handle_u64(old_handle) && old_handle <= u32::MAX as u64 {
-            let _ = close_object_handle_with_cleanup(old_handle as u32);
-        }
+        close_handle_of(pid, old_handle);
     }
     // POSIX specifies that FD_CLOEXEC must always be cleared on newfd during dup2
     let dup_flags = resolved.flags & !O_CLOEXEC;
@@ -540,6 +531,15 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 _ => return Err(FsBridgeError::Invalid),
             };
             let lock = make_lock(object_id, pid as u64, 0, start, length, kind);
+            // Whoever cannot write does not make the writers wait.
+            let is_allowed = match kind {
+                LockKind::Read => entry.can_read(),
+                LockKind::Write => entry.can_write(),
+                LockKind::Unlock => true,
+            };
+            if !is_allowed {
+                return Err(FsBridgeError::BadFd);
+            }
             if kind != LockKind::Unlock {
                 validate_lock(&lock).map_err(exofs_to_bridge_error)?;
             }
@@ -692,4 +692,3 @@ pub fn fs_flock(fd: u32, operation: u32, pid: u32) -> Result<i64, FsBridgeError>
         }
     }
 }
-

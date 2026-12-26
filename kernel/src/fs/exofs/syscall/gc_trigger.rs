@@ -219,64 +219,6 @@ pub fn sys_exofs_gc_trigger(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Additional helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Counts the blobs of the cache that can be deleted.
-pub fn count_orphans() -> ExofsResult<usize> {
-    Ok(list_orphans()?.len())
-}
-
-/// Estimates total reclaimable bytes.
-pub fn estimate_reclaimable() -> ExofsResult<u64> {
-    let total = list_orphans()?.iter().map(blob_size).fold(0u64, u64::saturating_add);
-    Ok(total)
-}
-
-/// Returns true if the GC is currently running.
-pub fn gc_running() -> bool {
-    GC_LOCK.is_locked()
-}
-
-/// Forces collection of a specific blob (if orphan).
-pub fn collect_one(blob_id: &BlobId) -> ExofsResult<bool> {
-    let _guard = gc_lock()?;
-    if orphans(core::slice::from_ref(blob_id))?.is_empty() {
-        return Ok(false);
-    }
-    delete_blob(blob_id)?;
-    Ok(true)
-}
-
-/// Purges all orphans whose epoch is strictly less than `min_epoch`.
-pub fn purge_old_epochs(min_epoch: u64) -> ExofsResult<u64> {
-    let _guard = gc_lock()?;
-    let mut freed = 0u64;
-    for blob in list_orphans()? {
-        let ep = blob_epoch(&blob);
-        if ep > 0 && ep < min_epoch {
-            freed = freed.saturating_add(blob_size(&blob));
-            delete_blob(&blob)?;
-        }
-    }
-    Ok(freed)
-}
-
-/// Returns the current total cache size.
-pub fn cache_total_size() -> ExofsResult<u64> {
-    let all = BLOB_CACHE
-        .list_keys()
-        .map_err(|_| ExofsError::GcQueueFull)?;
-    let mut total = 0u64;
-    let mut i = 0usize;
-    while i < all.len() {
-        total = total.saturating_add(blob_size(&all[i]));
-        i = i.wrapping_add(1);
-    }
-    Ok(total)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -342,38 +284,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_running_initial() {
-        assert!(!gc_running());
-    }
-
-    #[test]
     fn test_collect_candidates_zero_max() {
         let v = collect_candidates(0).test_unwrap();
         assert!(v.is_empty());
-    }
-
-    #[test]
-    fn test_cache_total_size() {
-        let sz = cache_total_size().unwrap_or(0);
-        let _ = sz; // may be 0 in test env
-    }
-
-    #[test]
-    fn test_purge_old_epochs_no_crash() {
-        let freed = purge_old_epochs(1).unwrap_or(0);
-        let _ = freed;
-    }
-
-    #[test]
-    fn test_estimate_reclaimable() {
-        let r = estimate_reclaimable().unwrap_or(0);
-        let _ = r;
-    }
-
-    #[test]
-    fn test_count_orphans() {
-        let n = count_orphans().unwrap_or(0);
-        let _ = n;
     }
 
     #[test]
@@ -424,66 +337,6 @@ mod tests {
 // Extended GC report
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Encodes a GcResult into bytes for userspace transfer (16 bytes).
-pub fn encode_gc_result(r: &GcResult) -> [u8; 32] {
-    let mut buf = [0u8; 32];
-    let a = r.orphans_found.to_le_bytes();
-    let b = r.bytes_freed.to_le_bytes();
-    let c = r.blobs_deleted.to_le_bytes();
-    let d = r.dry_run.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        buf[i] = a[i];
-        i = i.wrapping_add(1);
-    }
-    let mut i = 0usize;
-    while i < 8 {
-        buf[8 + i] = b[i];
-        i = i.wrapping_add(1);
-    }
-    let mut i = 0usize;
-    while i < 8 {
-        buf[16 + i] = c[i];
-        i = i.wrapping_add(1);
-    }
-    let mut i = 0usize;
-    while i < 4 {
-        buf[24 + i] = d[i];
-        i = i.wrapping_add(1);
-    }
-    buf
-}
-
-/// Decodes a GcResult from a 32-byte buffer.
-pub fn decode_gc_result(buf: &[u8]) -> Option<GcResult> {
-    if buf.len() < 32 {
-        return None;
-    }
-    Some(GcResult {
-        orphans_found: u64::from_le_bytes([
-            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-        ]),
-        bytes_freed: u64::from_le_bytes([
-            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-        ]),
-        blobs_deleted: u64::from_le_bytes([
-            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
-        ]),
-        dry_run: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
-        _pad: 0,
-    })
-}
-
-/// Returns the list of orphan BlobIds (non-dry-run).
-pub fn list_orphans() -> ExofsResult<Vec<BlobId>> {
-    let all = BLOB_CACHE
-        .list_keys()
-        .map_err(|_| ExofsError::GcQueueFull)?;
-    let mut out = orphans(&all)?;
-    out.truncate(GC_MAX_BLOBS_PER_RUN);
-    Ok(out)
-}
-
 /// Runs the GC safely (dry-run then effective).
 /// Phase 1 detects, phase 2 deletes.
 pub fn run_gc_two_phase(epoch_threshold: u64) -> ExofsResult<GcResult> {
@@ -508,45 +361,7 @@ pub fn run_gc_two_phase(epoch_threshold: u64) -> ExofsResult<GcResult> {
     run_gc(&live_args)
 }
 
-/// Computes the cache usage ratio (0..=100).
-pub fn cache_usage_percent(max_bytes: u64) -> ExofsResult<u32> {
-    if max_bytes == 0 {
-        return Ok(0);
-    }
-    let used = cache_total_size()?;
-    let pct = used
-        .saturating_mul(100)
-        .checked_div(max_bytes)
-        .unwrap_or(100);
-    Ok(pct.min(100) as u32)
-}
-
-/// Deletes up to `n` orphans, returns the deleted BlobIds.
-pub fn collect_n_orphans(n: usize) -> ExofsResult<Vec<BlobId>> {
-    let _guard = gc_lock()?;
-    let mut removed = list_orphans()?;
-    removed.truncate(n);
-    for blob in &removed {
-        delete_blob(blob)?;
-    }
-    Ok(removed)
-}
-
-/// Checks that the GC is not active before attempting a critical allocation.
-pub fn assert_gc_idle() -> ExofsResult<()> {
-    if gc_running() {
-        Err(ExofsError::GcQueueFull)
-    } else {
-        Ok(())
-    }
-}
-
 /// Marker: returns true if the blob starts like a tombstone.
 pub fn is_tombstone(blob_id: &BlobId) -> bool {
     BLOB_CACHE.starts_with(blob_id, &GC_TOMBSTONE_MAGIC.to_le_bytes())
-}
-
-/// Deletes all tombstones that no directory names (unless the TOMBSTONE_KEEP flag is set).
-pub fn purge_tombstones() -> ExofsResult<usize> {
-    Ok(collect_n_orphans(usize::MAX)?.len())
 }

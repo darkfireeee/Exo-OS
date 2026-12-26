@@ -1,7 +1,7 @@
+use crate::fs::exofs::syscall::object_fd::ObjectFdTable;
 use crate::fs::exofs::core::{BlobId, DiskOffset, EpochId, ExofsError};
-use crate::fs::exofs::storage::blob_reader::{BlobReader, BlobVerifyMode};
-use crate::fs::exofs::storage::blob_writer::{blob_total_disk_size, BlobWriter, BlobWriterConfig};
-use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdTable};
+
+use crate::fs::exofs::syscall::object_fd::{open_flags};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::vec::Vec;
@@ -31,54 +31,6 @@ fn fresh_fd_table() -> &'static ObjectFdTable {
     static TABLE: ObjectFdTable = ObjectFdTable::new_const();
     TABLE.reset_all();
     &TABLE
-}
-
-#[test]
-fn blob_roundtrip_survives_header_and_payload_verification() {
-    let disk = RefCell::new(BTreeMap::<u64, Vec<u8>>::new());
-    let next_offset = RefCell::new(4096u64);
-    let payload = make_payload(0x41, 1536);
-    let cfg = BlobWriterConfig::new(EpochId(7)).verify();
-
-    let result = ok(BlobWriter::write_blob(
-        &payload,
-        &cfg,
-        |blocks| {
-            let mut next = next_offset.borrow_mut();
-            let base = *next;
-            *next = next.saturating_add(blocks.saturating_mul(4096));
-            Ok(DiskOffset(base))
-        },
-        |offset, buf| {
-            disk.borrow_mut().insert(offset.0, buf.to_vec());
-            Ok(buf.len())
-        },
-        |_| None,
-    ));
-
-    let read_back = ok(BlobReader::read_blob(
-        result.offset,
-        |offset, len| {
-            let buf = disk
-                .borrow()
-                .get(&offset.0)
-                .cloned()
-                .ok_or(ExofsError::IoError)?;
-            if buf.len() < len {
-                return Err(ExofsError::ShortWrite);
-            }
-            Ok(buf[..len].to_vec())
-        },
-        BlobVerifyMode::Full,
-    ));
-
-    assert_eq!(read_back.data, payload);
-    assert_eq!(read_back.blob_id, result.blob_id);
-    assert_eq!(
-        result.disk_size,
-        blob_total_disk_size(result.stored_size as u32)
-    );
-    assert!(read_back.id_verified);
 }
 
 #[test]

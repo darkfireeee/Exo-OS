@@ -5,7 +5,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry, FD_RESERVED};
+use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry, FD_RESERVED, MAX_FDS};
 use super::flags as open_flags;
 use super::table_inner::ObjectFdTableInner;
 use crate::fs::exofs::core::types::BlobId;
@@ -72,6 +72,12 @@ impl ObjectFdTable {
             owner_uid
         };
         self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        if !crate::security::may_take_a_place(unsafe { (*self.inner.get()).open_count as usize }, MAX_FDS, effective_owner as u32) {
+            self.release();
+            self.errors.fetch_add(1, Ordering::Relaxed);
+            return Err(ExofsError::NoSpace);
+        }
         let r = unsafe { &mut *self.inner.get() }.open_slot(
             blob_id,
             flags,
@@ -213,6 +219,7 @@ impl ObjectFdTable {
         let owner = current_owner_pid();
         let inner = unsafe { &mut *self.inner.get() };
         let r = match inner.get_entry(fd) {
+            Ok(_) if !crate::security::may_take_a_place(inner.open_count as usize, MAX_FDS, owner as u32) => Err(ExofsError::NoSpace),
             Ok(entry) if owner_matches(entry, owner) => inner.dup_fd_with_owner(fd, target_owner),
             Ok(_) => Err(ExofsError::PermissionDenied),
             Err(err) => Err(err),
@@ -284,6 +291,7 @@ impl ObjectFdTable {
         n
     }
 
+    #[cfg(test)]
     pub fn stats(&self) -> (u64, u64, u64) {
         (
             self.opens.load(Ordering::Relaxed),
@@ -308,6 +316,7 @@ impl ObjectFdTable {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn reset_all(&self) {
         self.acquire();
         let inner = unsafe { &mut *self.inner.get() };
@@ -336,6 +345,10 @@ impl ObjectFdTable {
 
     pub fn open_count_for(&self, id: &BlobId) -> usize {
         self.count(|entry| entry.blob_id == *id)
+    }
+
+    pub fn is_open_to_write(&self, id: &BlobId) -> bool {
+        self.count(|entry| entry.blob_id == *id && entry.can_write()) != 0
     }
 
     pub fn readable_count_for(&self, id: &BlobId) -> usize {

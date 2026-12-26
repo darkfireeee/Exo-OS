@@ -27,12 +27,15 @@ pub const RELATION_NAME_MAX: usize = 64;
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod rel_kind {
+    #[cfg(test)]
     pub const HARDLINK: u8 = 0;
-    pub const SYMLINK: u8 = 1;
+    #[cfg(test)]
     pub const PARENT: u8 = 2;
+    #[cfg(test)]
     pub const CHILD: u8 = 3;
-    pub const SNAPSHOT: u8 = 4;
+    #[cfg(test)]
     pub const REFERENCE: u8 = 5;
+    #[cfg(test)]
     pub const CUSTOM: u8 = 6;
 }
 
@@ -346,6 +349,7 @@ pub fn sys_exofs_relation_create(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns the number of outgoing relations of an object.
+#[cfg(test)]
 pub fn relation_count(source: &[u8; 32]) -> usize {
     let reg_id = rel_registry_id(source);
     load_relations(reg_id).map(|v| v.len()).unwrap_or(0)
@@ -438,49 +442,6 @@ mod tests {
 // Advanced management: deletion and verification
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Deletes a relation between source and target by kind.
-/// OOM-02: try_reserve. RECUR-01: while.
-pub fn delete_relation(src: &[u8; 32], tgt: &[u8; 32], kind: u8) -> ExofsResult<()> {
-    let reg_id = rel_registry_id(src);
-    let rels = load_relations(reg_id)?;
-    let mut new_rels: Vec<Relation> = Vec::new();
-    new_rels
-        .try_reserve(rels.len())
-        .map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < rels.len() {
-        if !(rels[i].matches(src, tgt) && rels[i].kind == kind) {
-            new_rels.push(rels[i]);
-        }
-        i = i.wrapping_add(1);
-    }
-    save_relations(reg_id, &new_rels)
-}
-
-/// Returns `true` if an exact relation exists.
-pub fn relation_exists(src: &[u8; 32], tgt: &[u8; 32], kind: u8) -> bool {
-    let reg_id = rel_registry_id(src);
-    let rels = match load_relations(reg_id) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let mut i = 0usize;
-    while i < rels.len() {
-        if rels[i].matches(src, tgt) && rels[i].kind == kind {
-            return true;
-        }
-        i = i.wrapping_add(1);
-    }
-    false
-}
-
-/// Deletes all outgoing relations of an object.
-pub fn clear_relations(src: &[u8; 32]) -> ExofsResult<()> {
-    let reg_id = rel_registry_id(src);
-    BLOB_CACHE.invalidate(&reg_id);
-    Ok(())
-}
-
 /// Serializes a list of `Relation`s into bytes.
 /// OOM-02: try_reserve. RECUR-01: while.
 pub fn encode_relations(rels: &[Relation]) -> ExofsResult<Vec<u8>> {
@@ -506,40 +467,6 @@ mod advanced_tests {
 
     fn id(s: &[u8]) -> [u8; 32] {
         *BlobId::from_bytes_blake3(s).as_bytes()
-    }
-
-    #[test]
-    fn test_delete_relation() {
-        let s = id(b"/rdel/s");
-        let t = id(b"/rdel/t");
-        create_relation(&s, &t, rel_kind::CHILD, 0, b"").test_unwrap();
-        assert_eq!(relation_count(&s), 1);
-        delete_relation(&s, &t, rel_kind::CHILD).test_unwrap();
-        assert_eq!(relation_count(&s), 0);
-    }
-
-    #[test]
-    fn test_relation_exists_true() {
-        let s = id(b"/rex/s");
-        let t = id(b"/rex/t");
-        create_relation(&s, &t, rel_kind::PARENT, 0, b"").test_unwrap();
-        assert!(relation_exists(&s, &t, rel_kind::PARENT));
-    }
-
-    #[test]
-    fn test_relation_exists_false() {
-        let s = id(b"/rex2/s");
-        let t = id(b"/rex2/t");
-        assert!(!relation_exists(&s, &t, rel_kind::CHILD));
-    }
-
-    #[test]
-    fn test_clear_relations() {
-        let s = id(b"/rclear/s");
-        let t = id(b"/rclear/t");
-        create_relation(&s, &t, rel_kind::CHILD, 0, b"").test_unwrap();
-        clear_relations(&s).test_unwrap();
-        assert_eq!(relation_count(&s), 0);
     }
 
     #[test]

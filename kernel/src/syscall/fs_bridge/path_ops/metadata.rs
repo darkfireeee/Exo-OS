@@ -6,7 +6,6 @@ use super::resolution::*;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::path::path_index::PathIndex;
-use crate::fs::exofs::syscall::attributes;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::validation::{copy_to_user, write_user_typed};
 
@@ -25,6 +24,9 @@ pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, 
     }
 
     let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if !entry.can_read() {
+        return Err(FsBridgeError::BadFd);
+    }
     match removable::opened(&entry.blob_id) {
         Some((place, true)) => return removable::list(&place, obj_fd, &entry, dirp, count),
         Some(_) => return Err(FsBridgeError::NotDir),
@@ -140,31 +142,7 @@ pub fn fs_access(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError>
         return Ok(0);
     }
 
-    let is_dir = kind == PATH_INDEX_KIND_DIR;
-    let file_mode = stat_mode_for_blob(&blob_id, kind, is_dir);
-
-    let euid = if pid == 0 || pid == 1 {
-        0
-    } else {
-        crate::process::core::registry::PROCESS_REGISTRY
-            .find_by_pid(crate::process::core::pid::Pid(pid))
-            .map(|pcb| pcb.creds.lock().euid)
-            .unwrap_or(0)
-    };
-
-    if euid == 0 {
-        if (mode & 1 != 0) && !is_dir && (file_mode & 0o111 == 0) {
-            return Err(FsBridgeError::PermDenied);
-        }
-        return Ok(0);
-    }
-
-    let (uid, gid) = caller_ids(pid);
-    let rights = attributes::Attributes { mode: file_mode, ..attributes::get(&blob_id).unwrap_or_default() };
-    if !rights.permits(uid, gid, mode) {
-        return Err(FsBridgeError::PermDenied);
-    }
-    Ok(0)
+    if may_access(&blob_id, kind == PATH_INDEX_KIND_DIR, mode, pid) { Ok(0) } else { Err(FsBridgeError::PermDenied) }
 }
 
 /// `statfs(path, buf)`.
@@ -219,11 +197,10 @@ pub fn fs_chmod(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     }
     let normalized_path = resolve_path_with_symlinks(path, false, false)?;
     let (blob_id, kind) = path_entry(&normalized_path)?;
-    if !may_change_rights(&blob_id, pid) {
+    if !may_change_rights(&blob_id, pid) && !crate::security::capability::places::may_change(pid, &normalized_path) {
         return Err(FsBridgeError::OpNotPermitted);
     }
-    let is_dir = kind == PATH_INDEX_KIND_DIR;
-    let type_bits = default_stat_mode_for_kind(kind, is_dir) & S_IFMT;
+    let type_bits = stat_mode_for_blob(&blob_id, kind, kind == PATH_INDEX_KIND_DIR) & S_IFMT;
     upsert_mode(blob_id, type_bits | (mode & 0o7777));
     Ok(0)
 }
@@ -581,7 +558,7 @@ pub fn fs_memfd_create(_name: &[u8], flags: u32, pid: u32) -> Result<i64, FsBrid
     BLOB_CACHE
         .insert(blob_id, alloc::vec::Vec::new())
         .map_err(exofs_to_bridge_error)?;
-    if let Err(err) = init_memfd_seals(blob_id, (flags & MFD_ALLOW_SEALING) != 0) {
+    if let Err(err) = init_memfd_seals(blob_id, (flags & MFD_ALLOW_SEALING) != 0, pid) {
         BLOB_CACHE.invalidate(&blob_id);
         return Err(err);
     }

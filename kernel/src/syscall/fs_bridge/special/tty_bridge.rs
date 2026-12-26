@@ -1,7 +1,7 @@
 //! # syscall/fs_bridge/special/tty_bridge.rs — Ring 0 <-> Ring 1 `tty_server` IPC bridge
 
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
 use crate::ipc::core::types::{EndpointId, IpcError};
@@ -58,12 +58,6 @@ impl TtyInputBuffer {
         if self.len == 0 {
             self.head = 0;
         }
-    }
-
-    pub fn pop_into(&mut self, out: &mut [u8]) -> usize {
-        let n = self.peek_into(out);
-        self.consume(n);
-        n
     }
 }
 
@@ -143,36 +137,6 @@ pub fn tty_send(req: &TtyRequestWire) -> Result<(), FsBridgeError> {
     }
 }
 
-pub fn tty_write_bytes(pid: u32, bytes: &[u8]) -> Result<i64, FsBridgeError> {
-    #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
-    crate::arch::x86_64::terminal::debug_write_private(bytes);
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let n = (bytes.len() - written).min(TTY_LINE_MAX);
-        let mut req = TtyRequestWire::zeroed();
-        req.sender_pid = pid;
-        req.msg_type = TTY_MSG_WRITE;
-        req.a = n as u64;
-        req.data[..n].copy_from_slice(&bytes[written..written + n]);
-        match tty_send(&req) {
-            Ok(()) => {}
-            Err(FsBridgeError::NotReady) => {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    if !TTY_E9ONLY_LOGGED.swap(true, Ordering::AcqRel) {
-                        crate::arch::x86_64::terminal::debug_write(b"<TTY-E9ONLY>\n");
-                    }
-                    crate::arch::x86_64::terminal::debug_write_private(&bytes[written..]);
-                }
-                return Ok(bytes.len() as i64);
-            }
-            Err(e) => return Err(e),
-        }
-        written += n;
-    }
-    Ok(bytes.len() as i64)
-}
-
 /// TTY write without heap allocation: copies user memory slices
 /// directly into stack-allocated TTY line requests (184 bytes max).
 pub fn tty_write_from_user(pid: u32, buf_ptr: u64, count: usize) -> Result<i64, FsBridgeError> {
@@ -224,7 +188,54 @@ pub fn tty_write_from_user(pid: u32, buf_ptr: u64, count: usize) -> Result<i64, 
     Ok(count as i64)
 }
 
+/// The group of processes that the keyboard belongs to for now, as the shell says. 0: the shell itself.
+static FOREGROUND: AtomicU32 = AtomicU32::new(0);
+
+/// Whether what is typed is for this program. The others do not see it, and do not change how it is read: it may be a
+/// password.
+pub fn owns_keyboard(pid: u32) -> bool {
+    use crate::process::core::{pid::Pid, registry::PROCESS_REGISTRY};
+    use crate::security::{service_class_of, ServiceClass};
+    let group = FOREGROUND.load(Ordering::Acquire);
+    let is_in_front = || group != 0 && PROCESS_REGISTRY.find_by_pid(Pid(pid)).is_some_and(|pcb| pcb.pgroup_id() == group);
+    pid <= 1 || service_class_of(Pid(pid)) == ServiceClass::Exosh || is_in_front()
+}
+
+/// The error of a program that is not in front.
+pub const NOT_IN_FRONT: FsBridgeError = FsBridgeError::Errno(-5);
+
+/// Gives the keyboard to a group of the session of `pid`, that has it.
+pub fn set_foreground(pid: u32, group: u32) -> Result<(), FsBridgeError> {
+    use crate::process::core::{pid::Pid, registry::PROCESS_REGISTRY};
+    if !owns_keyboard(pid) {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
+    let session = PROCESS_REGISTRY.find_by_pid(Pid(pid)).map(|pcb| pcb.session_id());
+    let is_ours = || PROCESS_REGISTRY.find(|pcb| (pcb.pgroup_id() == group && Some(pcb.session_id()) == session).then_some(())).is_some();
+    if group != 0 && pid > 1 && !is_ours() {
+        return Err(FsBridgeError::OpNotPermitted);
+    }
+    FOREGROUND.store(group, Ordering::Release);
+    Ok(())
+}
+
 static TTY_REFILL_LOCK: Mutex<()> = Mutex::new(());
+
+/// One reader at a time asks the server. The others sleep: they hold the lock of the kernel, that the first one needs
+/// to come back.
+fn wait_for_our_turn() -> Result<spin::MutexGuard<'static, ()>, FsBridgeError> {
+    loop {
+        if let Some(guard) = TTY_REFILL_LOCK.try_lock() {
+            return Ok(guard);
+        }
+        let current = crate::scheduler::core::switch::current_thread_raw();
+        // SAFETY: the thread that runs here, if there is one: alive.
+        if !current.is_null() && unsafe { (*current).has_signal_pending() } {
+            return Err(FsBridgeError::Interrupted);
+        }
+        crate::scheduler::timer::sleep_ns(5_000_000);
+    }
+}
 
 fn tty_refill_stdin_locked(pid: u32) -> Result<(), FsBridgeError> {
     let mut req = TtyRequestWire::zeroed();
@@ -242,16 +253,14 @@ fn tty_refill_stdin_locked(pid: u32) -> Result<(), FsBridgeError> {
     Ok(())
 }
 
-pub fn tty_refill_stdin(pid: u32) -> Result<(), FsBridgeError> {
-    let _guard = TTY_REFILL_LOCK.lock();
-    tty_refill_stdin_locked(pid)
-}
-
 pub fn tty_read_bytes(buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsBridgeError> {
     if count == 0 {
         return Ok(0);
     }
-    let _guard = TTY_REFILL_LOCK.lock();
+    if !owns_keyboard(pid) {
+        return Err(NOT_IN_FRONT);
+    }
+    let _guard = wait_for_our_turn()?;
     let mut out = [0u8; TTY_LINE_MAX];
     let cap = count.min(TTY_LINE_MAX);
     let mut copied = TTY_STDIN.lock().peek_into(&mut out[..cap]);

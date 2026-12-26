@@ -4,22 +4,12 @@
 use super::*;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
-use spin::Mutex as SpinMutex;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
+use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
-use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
 #[inline]
@@ -266,7 +256,7 @@ pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &
 
 /// Verifies Zero-Trust execution integrity (`S2`) for a file-backed `mmap(..., PROT_EXEC)` request.
 fn verify_file_exec_mapping(blob_id: &BlobId, prot: u32, pid: u32) -> Result<(), crate::memory::virt::mmap::MmapError> {
-    use crate::fs::elf_loader_impl::cache::load_blob_cached;
+    use crate::fs::elf_loader_impl::cache::load_image;
     use crate::memory::virt::mmap::MmapError;
     use crate::security::integrity_check::system_files;
 
@@ -308,7 +298,7 @@ fn verify_file_exec_mapping(blob_id: &BlobId, prot: u32, pid: u32) -> Result<(),
     }
 
     // A signed system only has signed libraries. Reading one checks it.
-    if system_files::are_checked() && load_blob_cached(blob_id).is_err() {
+    if system_files::are_checked() && load_image(blob_id).is_none() {
         return deny(0xE005);
     }
 
@@ -683,7 +673,7 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
         return Err(FsBridgeError::IsDir);
     }
 
-    if let Some(result) = write_device(entry.blob_id, count) {
+    if let Some(result) = write_device(entry.blob_id, buf_ptr, count) {
         return result;
     }
 
@@ -1236,6 +1226,9 @@ pub fn fs_ioctl(fd: u32, request: u64, arg: u64, pid: u32) -> Result<i64, FsBrid
             return Ok(0);
         }
         if request == 0x5402 || request == 0x5403 || request == 0x5404 {
+            if !special::owns_keyboard(pid) {
+                return Err(special::NOT_IN_FRONT);
+            }
             // TCSETS/TCSETSW/TCSETSF: accept either Linux termios* (>= 0x1000) or exosh raw mode bits (<= 3).
             let mode_bits = if arg <= 3 {
                 arg
@@ -1265,6 +1258,8 @@ pub fn fs_ioctl(fd: u32, request: u64, arg: u64, pid: u32) -> Result<i64, FsBrid
             return Ok(reply.status);
         }
         if request == 0x5410 {
+            let group = u32::try_from(arg).map_err(|_| FsBridgeError::Invalid)?;
+            special::set_foreground(pid, group)?;
             let mut req = special::TtyRequestWire::zeroed();
             req.sender_pid = pid;
             req.msg_type = TTY_MSG_IOCTL;
@@ -1311,4 +1306,3 @@ pub fn fs_ioctl(fd: u32, request: u64, arg: u64, pid: u32) -> Result<i64, FsBrid
         _ => Err(FsBridgeError::NotTty),
     }
 }
-

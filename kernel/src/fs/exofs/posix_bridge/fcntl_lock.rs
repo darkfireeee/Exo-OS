@@ -16,7 +16,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_LOCKS_PER_OBJECT: usize = 256;
 pub const MAX_OBJECTS_LOCKED: usize = 1024;
-pub const LOCK_TABLE_MAGIC: u32 = 0x4C_4B_54_42; // "LKTB"
 pub const LOCK_RANGE_MAX: u64 = u64::MAX / 2;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -30,15 +29,6 @@ pub enum LockKind {
     Read = 0,
     Write = 1,
     Unlock = 2,
-}
-
-/// Supported `fcntl` command.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FcntlCmd {
-    GetLk = 0,  // F_GETLK
-    SetLk = 1,  // F_SETLK
-    SetLkW = 2, // F_SETLKW (non-blocking in this kernel — treated as SetLk)
 }
 
 /// Byte-range lock entry.
@@ -204,7 +194,7 @@ impl FcntlLockTable {
                 .map_err(|_| ExofsError::NoMemory)?;
             slots[idx].locks.push(lock);
         } else {
-            if slots.len() >= MAX_OBJECTS_LOCKED {
+            if !crate::security::may_take_a_place(slots.len(), MAX_OBJECTS_LOCKED, lock.pid as u32) {
                 return Err(ExofsError::QuotaExceeded);
             }
             slots.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -258,6 +248,7 @@ impl FcntlLockTable {
 
     /// Releases ALL locks for a pid (upon process termination).
     /// RECUR-01: while.
+    #[cfg(test)]
     pub fn release_all_pid(&self, pid: u64) {
         self.lock_acquire();
         // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
@@ -311,17 +302,8 @@ impl FcntlLockTable {
         result
     }
 
-    /// Clears all locks.
-    pub fn clear(&self) {
-        self.lock_acquire();
-        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
-        let slots = unsafe { &mut *self.slots.get() };
-        slots.clear();
-        self.count.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.lock_release();
-    }
-
     /// Returns the number of currently locked objects.
+    #[cfg(test)]
     pub fn locked_object_count(&self) -> usize {
         self.lock_acquire();
         // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
@@ -331,6 +313,7 @@ impl FcntlLockTable {
     }
 
     /// Returns the number of active locks on an object.
+    #[cfg(test)]
     pub fn lock_count_for(&self, object_id: u64) -> usize {
         self.lock_acquire();
         // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
@@ -342,21 +325,6 @@ impl FcntlLockTable {
         };
         self.lock_release();
         n
-    }
-
-    /// Returns total number of active locks across all objects.
-    pub fn total_lock_count(&self) -> usize {
-        self.lock_acquire();
-        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
-        let slots = unsafe { &*self.slots.get() };
-        let mut total = 0usize;
-        let mut i = 0usize;
-        while i < slots.len() {
-            total = total.saturating_add(slots[i].locks.len());
-            i = i.wrapping_add(1);
-        }
-        self.lock_release();
-        total
     }
 }
 
@@ -386,6 +354,7 @@ pub fn make_lock(
 
 /// Returns true if two ranges overlap.
 /// ARITH-02: saturating_add.
+#[cfg(test)]
 pub fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
     let a_end = a_start.saturating_add(a_len);
     let b_end = b_start.saturating_add(b_len);
@@ -394,6 +363,7 @@ pub fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> boo
 
 /// Returns total size of a union of two ranges (without holes).
 /// ARITH-02: saturating_add/sub.
+#[cfg(test)]
 pub fn union_range_size(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> u64 {
     let a_end = a_start.saturating_add(a_len);
     let b_end = b_start.saturating_add(b_len);

@@ -1,6 +1,7 @@
 //! image.rs — Installation of ELF segments and VMAs in the address space
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use crate::memory::virt::vma::{VmaBacking, VmaDescriptor};
 use crate::memory::virt::UserAddressSpace;
 use crate::memory::{VirtAddr, PAGE_SIZE};
@@ -10,14 +11,15 @@ use super::parser::{
     elf_page_flags, elf_u16, elf_u32, elf_u64, elf_vma_flags, phdr_at, phdr_span,
     validate_load_segment_flags, validate_user_segment_range, PT_DYNAMIC, PT_LOAD, PT_PHDR, PT_TLS,
 };
-use super::registry::{register_elf_segment, LoadedElfImage};
+use super::cache::{ProgramPart, StartedProgram};
+use super::registry::LoadedElfImage;
 
 pub fn install_elf_image(
-    elf_data: &[u8],
-    file_id: u64,
+    program: &Arc<StartedProgram>,
     child_as: &UserAddressSpace,
     load_bias: u64,
 ) -> Result<LoadedElfImage, ElfLoadError> {
+    let elf_data = &program.image.bytes[..];
     let entry_point = elf_u64(elf_data, 24).wrapping_add(load_bias);
     let phent = elf_u16(elf_data, 54) as u64;
     let (e_phoff, e_phnum, e_phentsize) = phdr_span(elf_data)?;
@@ -48,7 +50,12 @@ pub fn install_elf_image(
             dynamic_vaddr = p_vaddr;
             dynamic_count = (p_filesz / 16) as u64;
         } else if p_type == PT_TLS {
-            if p_filesz > p_memsz || p_offset.saturating_add(p_filesz) > elf_data.len() {
+            // They have a small place of their own: see `loader.rs`.
+            if p_filesz > p_memsz
+                || p_offset.saturating_add(p_filesz) > elf_data.len()
+                || p_memsz > super::loader::MAX_TLS_SIZE
+                || p_align > super::loader::MAX_TLS_ALIGN
+            {
                 return Err(ElfLoadError::InvalidElf);
             }
             tls_vaddr = p_vaddr;
@@ -71,7 +78,6 @@ pub fn install_elf_image(
             return Err(ElfLoadError::InvalidElf);
         }
         validate_user_segment_range(p_vaddr, p_memsz)?;
-        register_elf_segment(file_id, p_offset as u64, p_filesz as u64)?;
 
         if phdr_vaddr == 0 && p_offset <= e_phoff && e_phoff < p_offset.saturating_add(p_filesz) {
             phdr_vaddr = p_vaddr.saturating_add((e_phoff - p_offset) as u64);
@@ -82,8 +88,7 @@ pub fn install_elf_image(
             p_vaddr,
             p_memsz,
             p_flags,
-            p_offset as u64,
-            file_id,
+            ProgramPart { program: program.clone(), start: p_offset, end: p_offset + p_filesz },
         )?;
 
         let seg_end = p_vaddr.saturating_add(p_memsz as u64);
@@ -119,8 +124,7 @@ pub fn install_elf_vma(
     p_vaddr: u64,
     p_memsz: usize,
     p_flags: u32,
-    file_offset: u64,
-    file_id: u64,
+    part: ProgramPart,
 ) -> Result<(), ElfLoadError> {
     if p_memsz == 0 {
         return Ok(());
@@ -140,8 +144,8 @@ pub fn install_elf_vma(
         elf_page_flags(p_flags),
         VmaBacking::File,
     ));
-    vma.inode_id = file_id;
-    vma.file_offset = file_offset & !(PAGE_SIZE as u64 - 1);
+    vma.file_offset = part.start as u64 & !(PAGE_SIZE as u64 - 1);
+    vma.file = Some(Arc::new(part));
     let vma_ptr = Box::into_raw(vma);
     let inserted = unsafe { user_as.insert_vma(vma_ptr) };
     if !inserted {

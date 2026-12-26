@@ -23,9 +23,8 @@
 use core::mem::{size_of, MaybeUninit};
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
-use crate::fs::exofs::storage::layout::{
-    superblock_mirror_12k, superblock_mirror_end, superblock_mirror_offsets, superblock_primary,
-};
+use crate::fs::exofs::storage::layout::superblock_mirror_offsets;
+
 use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 use crate::fs::exofs::storage::superblock::{ExoSuperblockDisk, SUPERBLOCK_DISK_SIZE};
 
@@ -39,26 +38,6 @@ pub enum MirrorIndex {
     Primary = 0,
     Mirror12k = 1,
     MirrorEnd = 2,
-}
-
-impl MirrorIndex {
-    /// Human-readable name for logs.
-    pub fn name(self) -> &'static str {
-        match self {
-            MirrorIndex::Primary => "primary@0",
-            MirrorIndex::Mirror12k => "mirror@12KB",
-            MirrorIndex::MirrorEnd => "mirror@end-4KB",
-        }
-    }
-
-    /// All 3 mirrors as an array.
-    pub fn all() -> [MirrorIndex; 3] {
-        [
-            MirrorIndex::Primary,
-            MirrorIndex::Mirror12k,
-            MirrorIndex::MirrorEnd,
-        ]
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -156,52 +135,6 @@ pub fn write_superblock_mirrors(
         Err(ExofsError::IoError)
     } else {
         Ok(ok_count)
-    }
-}
-
-/// Writes only the primary mirror (offset 0).
-///
-/// Used during a fast commit where only the primary is updated.
-pub fn write_primary_superblock(
-    sb: &ExoSuperblockDisk,
-    write_fn: &dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
-) -> ExofsResult<()> {
-    let sb_size = size_of::<ExoSuperblockDisk>();
-    let bytes = sb.as_bytes();
-    let n = write_fn(&bytes, superblock_primary())?;
-    if n != sb_size {
-        return Err(ExofsError::PartialWrite);
-    }
-    STORAGE_STATS.inc_sb_commit();
-    Ok(())
-}
-
-/// Synchronizes only the secondary mirrors from the primary.
-///
-/// Used after a recovery or fsck.
-pub fn sync_secondary_mirrors(
-    sb: &ExoSuperblockDisk,
-    disk_size: u64,
-    write_fn: &dyn Fn(&[u8], DiskOffset) -> ExofsResult<usize>,
-) -> ExofsResult<()> {
-    let sb_size = size_of::<ExoSuperblockDisk>();
-    let bytes = sb.as_bytes();
-
-    let mirror_12k = superblock_mirror_12k();
-    let mirror_end = superblock_mirror_end(disk_size)?;
-
-    let ok1 = write_fn(&bytes, mirror_12k)
-        .map(|n| n == sb_size)
-        .unwrap_or(false);
-    let ok2 = write_fn(&bytes, mirror_end)
-        .map(|n| n == sb_size)
-        .unwrap_or(false);
-
-    if ok1 || ok2 {
-        STORAGE_STATS.inc_sb_mirror_restore();
-        Ok(())
-    } else {
-        Err(ExofsError::IoError)
     }
 }
 
@@ -383,36 +316,8 @@ pub fn recover_superblock(
 // Cross-validation of mirrors
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Checks that the 3 valid mirrors are consistent with each other.
-///
-/// Two superblocks are consistent if:
-/// - Their `uuid` is identical.
-/// - Their `disk_size_bytes` is identical.
-/// - Their `heap_start` is identical.
-pub fn cross_validate_mirrors(results: &[MirrorReadResult; 3]) -> bool {
-    let valid: alloc::vec::Vec<&MirrorReadResult> =
-        results.iter().filter(|r| r.status.is_valid()).collect();
-
-    if valid.len() < 2 {
-        return true; // Not enough mirrors to compare — accepted.
-    }
-
-    let ref0 = valid[0];
-    for other in valid.iter().skip(1) {
-        if other.data.uuid != ref0.data.uuid {
-            return false;
-        }
-        if other.data.disk_size_bytes != ref0.data.disk_size_bytes {
-            return false;
-        }
-        if other.data.heap_start != ref0.data.heap_start {
-            return false;
-        }
-    }
-    true
-}
-
 /// Returns the number of valid mirrors among the 3.
+#[cfg(test)]
 pub fn count_valid_mirrors(results: &[MirrorReadResult; 3]) -> u8 {
     results.iter().filter(|r| r.status.is_valid()).count() as u8
 }
@@ -443,12 +348,6 @@ fn zeroed_superblock_disk() -> ExoSuperblockDisk {
 mod tests {
     use super::*;
     // use crate::fs::exofs::storage::layout::HEAP_START_OFFSET;
-
-    #[test]
-    fn test_mirror_index_all() {
-        let all = MirrorIndex::all();
-        assert_eq!(all.len(), 3);
-    }
 
     #[test]
     fn test_mirror_status_is_valid() {

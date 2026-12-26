@@ -226,7 +226,8 @@ pub fn fs_unix_sendmsg(
             let hdr = unsafe {
                 core::ptr::read_unaligned(ctrl_bytes.as_ptr().add(off) as *const UnixCmsghdr)
             };
-            if hdr.cmsg_len < 16 || off + hdr.cmsg_len > ctrl_bytes.len() {
+            // The program chooses the length: no sum before it is known to be inside.
+            if !(16..=ctrl_bytes.len() - off).contains(&hdr.cmsg_len) {
                 rollback_staged_ancillary(&staged_fds);
                 return Err(FsBridgeError::Invalid);
             }
@@ -278,7 +279,7 @@ pub fn fs_unix_sendmsg(
                     staged_fds.push((peer, dup_handle, src_res.flags, pid));
                 }
             }
-            off += (hdr.cmsg_len + 7) & !7;
+            off += hdr.cmsg_len.next_multiple_of(8);
         }
     }
 

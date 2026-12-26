@@ -8,7 +8,7 @@ use super::{attributes, blob_names};
 use super::object_store::{self, BlobWrite, PublishOutcome, WriteTickets};
 use super::task_lock::{wait_for_other_task, TaskLock};
 use super::validation::{
-    copy_kernel_bytes_to_struct, copy_struct_from_user, exofs_err_to_errno, kernel_struct_to_bytes,
+    copy_struct_from_user, exofs_err_to_errno, kernel_struct_to_bytes,
     write_user_struct, CapabilityType, EFAULT,
 };
 use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
@@ -16,7 +16,6 @@ use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{
     DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, EPOCH_MAX_OBJECTS,
 };
-use crate::fs::exofs::crypto::key_storage;
 use crate::fs::exofs::epoch::epoch_commit as durable_epoch_commit;
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 use crate::fs::exofs::epoch::epoch_root::{EpochRootEntry, EpochRootInMemory};
@@ -36,7 +35,6 @@ pub const EPOCH_MAGIC: u32 = 0x45_50_4F_43; // "EPOC"
 pub const EPOCH_VERSION: u8 = 1;
 pub const EPOCH_HDR_SIZE: usize = 40;
 pub const EPOCH_MAX_ENTRIES: usize = 1024;
-pub const EPOCH_JOURNAL_KEY: &[u8] = b"EPOCH_JOURNAL";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global state of the current epoch
@@ -64,6 +62,7 @@ pub fn set_last_committed_slot(offset: u64) {
 }
 
 /// Returns true if a commit is in progress.
+#[cfg(test)]
 pub fn commit_in_progress() -> bool {
     COMMIT_LOCK.is_locked()
 }
@@ -174,37 +173,6 @@ fn compute_checksum(entries: &[EpochJournalEntry], epoch_id: u64) -> u64 {
         i = i.wrapping_add(1);
     }
     cs
-}
-
-/// Loads an epoch journal from the cache.
-/// OOM-02 / RECUR-01.
-fn load_journal(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
-    let jid = journal_blob_id(epoch_id);
-    let data = match BLOB_CACHE.get(&jid) {
-        Some(d) => d,
-        None => return Ok(Vec::new()),
-    };
-    if data.len() < EPOCH_HDR_SIZE {
-        return Err(ExofsError::CorruptedStructure);
-    }
-    let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    if magic != EPOCH_MAGIC {
-        return Err(ExofsError::InvalidMagic);
-    }
-    let count = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
-    let avail = (data.len().saturating_sub(EPOCH_HDR_SIZE)) / EPOCH_ENTRY_SIZE;
-    let n = count.min(avail).min(EPOCH_MAX_ENTRIES);
-    let mut out: Vec<EpochJournalEntry> = Vec::new();
-    out.try_reserve(n).map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < n {
-        let off = EPOCH_HDR_SIZE.saturating_add(i.saturating_mul(EPOCH_ENTRY_SIZE));
-        let mut e = EpochJournalEntry::default();
-        copy_kernel_bytes_to_struct(&mut e, &data[off..off + EPOCH_ENTRY_SIZE])?;
-        out.push(e);
-        i = i.wrapping_add(1);
-    }
-    Ok(out)
 }
 
 /// Serializes and saves the journal.
@@ -837,7 +805,6 @@ pub(crate) fn do_commit(args: &EpochCommitArgs) -> ExofsResult<EpochCommitResult
         set.save()?;
     }
     drop(set);
-    key_storage::persist_global_if_master_present()?;
 
     // The content is safe at this point. An epoch describes a limited number of
     // objects: a larger commit takes several consecutive epochs.
@@ -983,75 +950,24 @@ pub fn sys_exofs_epoch_commit(
 // Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns the sealed journal of a previous epoch (read-only).
-pub fn read_sealed_journal(epoch_id: u64) -> ExofsResult<Vec<EpochJournalEntry>> {
-    load_journal(epoch_id)
-}
-
-/// Counts the sealed blobs in an epoch.
-pub fn sealed_blob_count(epoch_id: u64) -> ExofsResult<usize> {
-    let entries = load_journal(epoch_id)?;
-    Ok(entries.len())
-}
-
-/// Returns the total sealed bytes in an epoch.
-pub fn sealed_bytes(epoch_id: u64) -> ExofsResult<u64> {
-    let entries = load_journal(epoch_id)?;
-    let mut total = 0u64;
-    let mut i = 0usize;
-    while i < entries.len() {
-        total = total.saturating_add(entries[i].size);
-        i = i.wrapping_add(1);
-    }
-    Ok(total)
-}
-
 /// Forces advancing the epoch without a full commit (unsafe admin).
+#[cfg(test)]
 pub fn force_advance_epoch() -> u64 {
     let cur = CURRENT_EPOCH.fetch_add(1, Ordering::Release);
     cur.wrapping_add(1)
 }
 
 /// Resets the epoch to 1 (useful in tests).
+#[cfg(test)]
 pub fn reset_epoch_counter() {
     CURRENT_EPOCH.store(1, Ordering::Release);
     LAST_COMMITTED_SLOT.store(0, Ordering::Release);
 }
 
 /// Returns true if an epoch journal is present in the cache.
+#[cfg(test)]
 pub fn epoch_journal_exists(epoch_id: u64) -> bool {
     BLOB_CACHE.get(&journal_blob_id(epoch_id)).is_some()
-}
-
-/// Returns the checksum recorded in an epoch journal.
-pub fn sealed_checksum(epoch_id: u64) -> ExofsResult<u64> {
-    let jid = journal_blob_id(epoch_id);
-    let data = BLOB_CACHE.get(&jid).ok_or(ExofsError::BlobNotFound)?;
-    if data.len() < EPOCH_HDR_SIZE {
-        return Err(ExofsError::CorruptedStructure);
-    }
-    Ok(u64::from_le_bytes([
-        data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
-    ]))
-}
-
-/// Verifies the consistency of an epoch journal (magic + recomputed checksum).
-pub fn verify_epoch_journal(epoch_id: u64) -> ExofsResult<bool> {
-    let jid = journal_blob_id(epoch_id);
-    let data = BLOB_CACHE.get(&jid).ok_or(ExofsError::BlobNotFound)?;
-    if data.len() < EPOCH_HDR_SIZE {
-        return Err(ExofsError::CorruptedStructure);
-    }
-    let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    if magic != EPOCH_MAGIC {
-        return Ok(false);
-    }
-    let stored_cs = u64::from_le_bytes([
-        data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
-    ]);
-    let entries = load_journal(epoch_id)?;
-    let computed = compute_checksum(&entries, epoch_id);
-    Ok(stored_cs == computed)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

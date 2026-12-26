@@ -33,8 +33,7 @@ pub fn is_protected_system_path(path: &[u8]) -> bool {
         || path.starts_with(b"/proc/")
 }
 
-/// FIX-10: Checks whether `pid` holds root effective credentials (`euid == 0`).
-/// Kernel context (`pid == 0`) or PID 1 (`init_server`) are root.
+/// Whether the checks let `pid` through: the kernel (`pid == 0`) and `init`, see `ProcessControlBlock::is_root`.
 /// In host unit tests without a registered PCB for a synthetic PID, defaults to root
 /// so standalone `fs_bridge` tests remain unaffected, while any registered non-root PCB
 /// (`euid != 0`) is strictly enforced.
@@ -46,7 +45,7 @@ pub fn caller_has_root_creds(pid: u32) -> bool {
     match crate::process::core::registry::PROCESS_REGISTRY
         .find_by_pid(crate::process::core::pid::Pid(pid))
     {
-        Some(pcb) => pcb.get_creds().euid == 0,
+        Some(pcb) => pcb.is_root(),
         None => cfg!(test),
     }
 }
@@ -67,9 +66,11 @@ fn check_fs_mutation_access_with_root(
             return Err(FsBridgeError::PermDenied);
         }
     }
-    if !is_root && is_protected_system_path(normalized_path) {
+    if !is_root && is_protected_system_path(normalized_path) && !crate::security::capability::places::may_change(pid, normalized_path) {
         use crate::security::shield_feed::{file_refusal, file_refused, severity};
-        file_refused(pid, file_refusal::SYSTEM, severity::HIGH);
+        // Anybody can be wrong about their rights. Not a program that has given some up.
+        let is_confined = crate::security::zero_trust::process_restrictions(pid) != 0;
+        file_refused(pid, file_refusal::SYSTEM, if is_confined { severity::HIGH } else { severity::MEDIUM });
         return Err(FsBridgeError::PermDenied);
     }
     Ok(())
@@ -132,7 +133,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if (flags & O_DIRECTORY != 0) && exists && !is_dir {
         return Err(FsBridgeError::NotDir);
     }
-    if is_dir && open_flags::can_write(fd_flags) {
+    if is_dir && (open_flags::can_write(fd_flags) || fd_flags & open_flags::O_TRUNC != 0) {
         return Err(FsBridgeError::IsDir);
     }
 
@@ -143,7 +144,13 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
     let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
     if exists {
-        check_open(&blob_id, open_flags::can_read(fd_flags), will_write, pid)?;
+        // A token for this place is enough to write there.
+        let writes_by_right = will_write && !crate::security::capability::places::may_change(pid, &normalized_path);
+        check_open(&blob_id, open_flags::can_read(fd_flags), writes_by_right, pid)?;
+        if stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK) {
+            const ENXIO: i16 = -6;
+            return Err(FsBridgeError::Errno(ENXIO));
+        }
     }
 
     if !exists && fd_flags & open_flags::O_CREAT == 0 {
@@ -160,7 +167,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         BLOB_CACHE
             .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        set_up_new_file(blob_id, effective_mode, pid);
+        set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
         name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
     }
     let truncate = fd_flags & open_flags::O_TRUNC != 0;
@@ -336,7 +343,7 @@ fn content_is_there(blob_id: &BlobId) -> Result<(), FsBridgeError> {
 
 /// With a signed system, the settings that say what programs may do are only read if they are the
 /// signed ones: at the path that is asked for, and at the one that the links lead to.
-fn check_setting(asked: &[u8], found: &[u8], blob_id: &BlobId) -> Result<(), FsBridgeError> {
+pub(crate) fn check_setting(asked: &[u8], found: &[u8], blob_id: &BlobId) -> Result<(), FsBridgeError> {
     // The program that asks is not guilty: the disk was changed while the machine was off.
     use crate::arch::x86_64::terminal::debug_write;
     use crate::security::integrity_check::system_files::may_read;
@@ -392,7 +399,7 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     let blob_id = allocate_fresh_file_blob(&normalized_path)?;
     let effective_mode = S_IFDIR | apply_umask(mode, 0o777, pid);
     insert_empty_directory(blob_id, &parent_path)?;
-    set_up_new_file(blob_id, effective_mode, pid);
+    set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
     name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_DIR)?;
     crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &normalized_path);
     Ok(0)

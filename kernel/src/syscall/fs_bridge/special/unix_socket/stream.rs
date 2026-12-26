@@ -10,7 +10,7 @@ use crate::syscall::validation::write_user_typed;
 
 use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
-    check_and_scope_abstract_unix_addr, is_abstract_unix_addr, parse_sockaddr_un_path,
+    check_and_scope_abstract_unix_addr, check_may_talk, note_peer, is_abstract_unix_addr, parse_sockaddr_un_path,
     process_uid_gid, register_unix_socket_meta, write_sockaddr_un,
 };
 
@@ -140,8 +140,11 @@ pub fn fs_socketpair(
     let b_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
     byte_queue::connect(&a_blob, b_blob)?;
     byte_queue::connect(&b_blob, a_blob).inspect_err(|_| byte_queue::remove(&a_blob))?;
-    register_unix_socket_meta(a_blob, clean_ty, pid);
-    register_unix_socket_meta(b_blob, clean_ty, pid);
+    let (uid, gid) = process_uid_gid(pid);
+    for blob in [a_blob, b_blob] {
+        register_unix_socket_meta(blob, clean_ty, pid);
+        note_peer(blob, (pid, uid, gid));
+    }
     open_socketpair(a_blob, b_blob, ty, sv_ptr, pid).inspect_err(|_| {
         cleanup_closed_blob(a_blob);
         cleanup_closed_blob(b_blob);
@@ -272,11 +275,12 @@ pub fn fs_unix_bind(
         }
         let (parent_path, leaf) = split_parent_and_leaf(&normalized)?;
         ensure_directory_exists(&parent_path)?;
+        check_name_change(&normalized, None, pid)?;
         let file_blob = allocate_fresh_file_blob(&normalized)?;
         BLOB_CACHE
             .insert_dirty(file_blob, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        set_up_new_file(file_blob, 0o140_000 | 0o660, pid);
+        set_up_new_file(file_blob, S_IFSOCK | apply_umask(0o777, 0o777, pid), pid, &normalized);
         name_new_blob(&parent_path, &leaf, file_blob, PATH_INDEX_KIND_FILE)?;
     }
 
@@ -365,6 +369,7 @@ pub fn fs_unix_connect(
         crate::syscall::numbers::SYS_BIND as u32,
     )?;
     let is_abstract = is_abstract_unix_addr(&normalized);
+    check_may_talk(&normalized, pid)?;
 
     if socket_is_dgram(entry.blob_id) {
         let target_blob = {
@@ -464,6 +469,8 @@ pub fn fs_unix_connect(
             sm.peer_path = client_bound_path;
         }
     }
+    note_peer(entry.blob_id, (server_cred.0, server_cred.1, server_cred.2));
+    note_peer(server_blob, (pid, client_uid, client_gid));
     notify_io_event(Some(listener_blob));
     Ok(0)
 }

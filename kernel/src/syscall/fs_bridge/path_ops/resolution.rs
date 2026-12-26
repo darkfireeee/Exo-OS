@@ -11,7 +11,7 @@ use crate::fs::exofs::path::path_index::{
     find_raw_entry, PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
 };
 use crate::fs::exofs::path::symlink::{is_valid_symlink_target, SYMLINK_MAX_DEPTH};
-use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::fs::exofs::syscall::{blob_load, object_store};
 
 #[inline]
 pub fn validate_path(path: &[u8]) -> Result<(), FsBridgeError> {
@@ -32,12 +32,6 @@ pub fn normalize_path_buf(path: &[u8]) -> Result<PathComponentBuf, FsBridgeError
 #[inline]
 pub fn path_buf_to_bytes(buf: &PathComponentBuf) -> Result<Vec<u8>, FsBridgeError> {
     buf.to_bytes().map_err(exofs_to_bridge_error)
-}
-
-#[inline]
-pub fn normalized_path_bytes(path: &[u8]) -> Result<Vec<u8>, FsBridgeError> {
-    let buf = normalize_path_buf(path)?;
-    path_buf_to_bytes(&buf)
 }
 
 #[inline]
@@ -238,48 +232,6 @@ pub fn resolve_dirfd_path(
     }
     joined.extend_from_slice(path);
     Ok(joined)
-}
-
-#[inline]
-pub fn ensure_directory_chain(path: &[u8]) -> Result<(), FsBridgeError> {
-    let _names = blob_names::lock_names();
-    let normalized_path = normalized_path_bytes(path)?;
-    ensure_root_directory()?;
-    if normalized_path == b"/" {
-        return Ok(());
-    }
-
-    let components = normalize_path_buf(&normalized_path)?;
-    let mut current = PathComponentBuf::new();
-
-    for comp in components.iter() {
-        let parent_path = path_buf_to_bytes(&current)?;
-        let next_comp = comp.clone();
-        current
-            .push(next_comp.clone())
-            .map_err(exofs_to_bridge_error)?;
-        let current_path = path_buf_to_bytes(&current)?;
-
-        match path_entry(&current_path) {
-            Ok((blob_id, kind)) => {
-                if kind == PATH_INDEX_KIND_DIR {
-                    continue;
-                }
-
-                if !blob_is_directory_by_id(&blob_id) {
-                    return Err(FsBridgeError::NotDir);
-                }
-            }
-            Err(FsBridgeError::NotFound) => {
-                let blob_id = allocate_fresh_file_blob(&current_path)?;
-                insert_empty_directory(blob_id, &parent_path)?;
-                name_new_blob(&parent_path, &next_comp, blob_id, PATH_INDEX_KIND_DIR)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    Ok(())
 }
 
 /// Puts the empty list of a new directory in the cache.

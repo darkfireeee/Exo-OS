@@ -4,23 +4,14 @@
 use super::*;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
-use spin::Mutex as SpinMutex;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
-use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
-use crate::ipc::core::types::{EndpointId, IpcError};
-use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
+use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
+use crate::ipc::core::types::IpcError;
+use crate::syscall::validation::{copy_from_user, read_user_typed};
 
 /// Errors returned by the fs bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,10 +224,9 @@ pub const STAT_BLOCK_SIZE: i64 = 4096;
 
 pub const EXOFS_STATFS_MAGIC: u64 = 0x4558_4F46;
 
-
 pub const STAT_MODE_DIR: u32 = 0o040000 | 0o755;
 
-pub const STAT_MODE_FILE: u32 = 0o100000 | 0o644;
+pub const STAT_MODE_FILE: u32 = 0o100000 | OF_THE_SYSTEM;
 
 pub const STAT_MODE_SYMLINK: u32 = 0o120000 | 0o777;
 
@@ -296,6 +286,8 @@ pub const PSEUDO_MEMFD_TAG: u8 = 0xFD;
 /// File of a USB stick: see `removable`.
 pub const PSEUDO_REMOVABLE_TAG: u8 = 0xB5;
 
+/// A local socket that has a name.
+pub const S_IFSOCK: u32 = 0o140_000;
 
 pub const S_IFMT: u32 = 0o170000;
 
@@ -442,7 +434,8 @@ pub const F_SEAL_GROW: u32 = 0x0004;
 pub const F_SEAL_WRITE: u32 = 0x0008;
 pub const F_SEAL_ALL: u32 = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
 
-pub const MAX_MEMFD_SEALS_ENTRIES: usize = 1024;
+/// As many as descriptors.
+pub const MAX_MEMFD_SEALS_ENTRIES: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub struct MemfdSealRecord {
@@ -453,14 +446,14 @@ pub struct MemfdSealRecord {
 
 pub static MEMFD_SEALS: Mutex<Vec<MemfdSealRecord>> = Mutex::new(Vec::new());
 
-pub fn init_memfd_seals(blob_id: BlobId, allow_sealing: bool) -> Result<(), FsBridgeError> {
+pub fn init_memfd_seals(blob_id: BlobId, allow_sealing: bool, pid: u32) -> Result<(), FsBridgeError> {
     let mut table = MEMFD_SEALS.lock();
     if let Some(rec) = table.iter_mut().find(|r| r.blob_id == blob_id) {
         rec.allow_sealing = allow_sealing;
         rec.seals = if allow_sealing { 0 } else { F_SEAL_SEAL };
         return Ok(());
     }
-    if table.len() >= MAX_MEMFD_SEALS_ENTRIES || table.try_reserve(1).is_err() {
+    if !crate::security::may_take_a_place(table.len(), MAX_MEMFD_SEALS_ENTRIES, pid) || table.try_reserve(1).is_err() {
         return Err(FsBridgeError::NoMemory);
     }
     table.push(MemfdSealRecord {
@@ -570,7 +563,7 @@ pub fn mark_deferred_unlink_for_pid(
     if list.iter().any(|(b, _, _)| *b == blob_id) {
         return Ok(());
     }
-    if list.len() >= MAX_DEFERRED_UNLINKS_GLOBAL {
+    if !crate::security::may_take_a_place(list.len(), MAX_DEFERRED_UNLINKS_GLOBAL, pid) {
         return Err(FsBridgeError::NoSpace);
     }
     if pid != 0 {
@@ -582,10 +575,6 @@ pub fn mark_deferred_unlink_for_pid(
     list.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
     list.push((blob_id, is_symlink, pid));
     Ok(())
-}
-
-pub fn mark_deferred_unlink(blob_id: BlobId, is_symlink: bool) {
-    let _ = mark_deferred_unlink_for_pid(blob_id, is_symlink, 0);
 }
 
 pub fn is_deferred_unlink(blob_id: &BlobId) -> bool {
@@ -839,7 +828,6 @@ pub fn linux_stat_for_blob_meta(
 
 /// What `fstat` says of a pipe, a socket or an `eventfd`. `None` for a file.
 pub fn stream_stat(blob_id: BlobId) -> Option<LinuxStat> {
-    const S_IFSOCK: u32 = 0o140_000;
     let mode = match KernelFdKind::classify(blob_id) {
         KernelFdKind::Pipe(_) => S_IFIFO | 0o600,
         KernelFdKind::UnixSocket(_) | KernelFdKind::NetSocket(_) => S_IFSOCK | 0o777,
@@ -939,17 +927,13 @@ where
     Ok(total)
 }
 
-/// Duplicate an opaque handle in OBJECT_TABLE during `fork()`.
+/// Duplicate an opaque handle in OBJECT_TABLE during `fork()`. `None`: no room. The child must not have the same
+/// handle: closing it once would close it for both.
 pub fn dup_handle_for_fork(handle: u64) -> Option<u64> {
     if is_tty_handle_u64(handle) {
         return Some(handle);
     }
-    if handle <= u32::MAX as u64 {
-        if let Ok(dup_fd) = OBJECT_TABLE.dup_checked_for_owner(handle as u32, 0) {
-            return Some(dup_fd as u64);
-        }
-    }
-    Some(handle)
+    OBJECT_TABLE.dup_checked_for_owner(u32::try_from(handle).ok()?, 0).ok().map(u64::from)
 }
 
 /// Close a single opaque handle removed on process exit or execve(O_CLOEXEC).
@@ -960,15 +944,13 @@ pub fn close_handle_on_exit(handle: u64) {
     if handle <= u32::MAX as u64 {
         let _ = close_object_handle_with_cleanup(handle as u32);
     }
-    let _ = crate::fs::exofs::posix_bridge::vfs_close(handle);
 }
 
 /// Close the opaque handles removed from a PCB by execve(O_CLOEXEC).
 pub fn close_exec_handles_for_pid(pid: u32, handles: &[u64]) {
     for &handle in handles {
-        close_handle_on_exit(handle);
+        close_handle_of(pid, handle);
     }
-    let _ = pid;
 }
 
 #[inline]
@@ -1052,4 +1034,3 @@ pub fn bridge_result(r: Result<i64, FsBridgeError>) -> i64 {
         Err(e) => e.to_errno(),
     }
 }
-

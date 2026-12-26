@@ -92,6 +92,7 @@ impl TaskLock {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_locked(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }

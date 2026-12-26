@@ -52,16 +52,6 @@ pub struct LinuxDirent64 {
 pub const HEADER_SIZE: usize = core::mem::size_of::<LinuxDirent64>();
 const _: () = assert!(HEADER_SIZE == 19);
 
-// d_type types (linux compatible)
-pub const DT_UNKNOWN: u8 = 0;
-pub const DT_FIFO: u8 = 1;
-pub const DT_CHR: u8 = 2;
-pub const DT_DIR: u8 = 4;
-pub const DT_BLK: u8 = 6;
-pub const DT_REG: u8 = 8;
-pub const DT_LNK: u8 = 10;
-pub const DT_SOCK: u8 = 12;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Result of an entry listed by the ExoFS backend
 // ─────────────────────────────────────────────────────────────────────────────
@@ -87,7 +77,11 @@ pub struct ExofsDirEntry {
 /// up to `max_entries` entries converted to ExofsDirEntry.
 fn list_dir_entries(fd: u32, max_entries: usize) -> ExofsResult<Vec<ExofsDirEntry>> {
     // Retrieve the directory's BlobId from the fd table
-    let blob_id = OBJECT_TABLE.blob_id_of(fd)?;
+    let entry = OBJECT_TABLE.get(fd)?;
+    if !entry.can_read() {
+        return Err(ExofsError::PermissionDenied);
+    }
+    let blob_id = entry.blob_id;
     let data = load_directory_blob(&blob_id)?;
     // Deserialize as PathIndex
     let idx = PathIndex::from_bytes(&data).map_err(|_| ExofsError::CorruptedStructure)?;

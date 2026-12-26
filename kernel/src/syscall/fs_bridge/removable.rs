@@ -11,7 +11,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::fd::{close_object_handle_with_cleanup, fd_table_flags, install_process_fd, process_has_fd_table};
-use super::path_ops::{caller_has_root_creds, check_fs_mutation_access, resolve_path_with_symlinks};
+use super::path_ops::{check_fs_mutation_access, resolve_path_with_symlinks};
 use super::special::{is_pseudo_blob, next_pseudo_blob};
 use super::types::{
     blocks_for_size, dirent_type_from_kind, errno_to_fs_error, exofs_to_bridge_error, inode_from_blob_id, statfs_snapshot,
@@ -191,10 +191,11 @@ fn question(operation: u32) -> FilesRequest {
     FilesRequest { operation, ..FilesRequest::default() }
 }
 
-/// Changing a stick is for `root`, and not for a program that has given up its rights.
+/// Changing a stick is for whoever sits at the console, where it is plugged in, and for `root`. Not for a program that has
+/// given up its rights.
 fn check_change(pid: u32) -> Result<(), FsBridgeError> {
     check_fs_mutation_access(b"/mnt", pid)?;
-    if caller_has_root_creds(pid) { Ok(()) } else { Err(FsBridgeError::PermDenied) }
+    if super::rights::is_user_or_root(pid, crate::security::console_user()) { Ok(()) } else { Err(FsBridgeError::PermDenied) }
 }
 
 fn stat_of(place: &Place, about: &FilesReply) -> LinuxStat {
@@ -210,6 +211,8 @@ fn stat_of(place: &Place, about: &FilesReply) -> LinuxStat {
         st_ino: about.id,
         st_nlink: 1,
         st_mode: rights,
+        st_uid: crate::security::console_user(),
+        st_gid: crate::security::console_user(),
         st_size: about.size as i64,
         st_blksize: STAT_BLOCK_SIZE,
         st_blocks: blocks_for_size(about.size),

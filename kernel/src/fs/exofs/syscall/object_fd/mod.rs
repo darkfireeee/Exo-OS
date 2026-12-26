@@ -3,10 +3,12 @@
 pub mod entry;
 pub mod flags;
 mod table;
+#[cfg(test)]
+pub use table::ObjectFdTable;
 pub mod table_inner;
 #[cfg(test)]
 mod tests;
 
-pub use entry::{ObjectFdEntry, FD_MAX, FD_RESERVED, MAX_FDS};
+pub use entry::ObjectFdEntry;
 pub use flags as open_flags;
-pub use table::{ObjectFdTable, OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
+pub use table::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};

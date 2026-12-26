@@ -25,12 +25,6 @@ pub(super) fn is_socket_peer_closed_locked(blob_id: BlobId) -> bool {
     byte_queue::peer(&blob_id).is_ok_and(|peer| peer != BlobId([0u8; 32]) && is_socket_closed(peer))
 }
 
-#[inline]
-pub fn is_socket_peer_closed(blob_id: BlobId) -> bool {
-    let _guard = SOCKET_PAYLOAD_LOCK.lock();
-    is_socket_peer_closed_locked(blob_id)
-}
-
 pub struct UnixSocketMeta {
     pub blob_id: BlobId,
     pub sock_type: i32,
@@ -42,6 +36,8 @@ pub struct UnixSocketMeta {
     pub cred_pid: u32,
     pub cred_uid: u32,
     pub cred_gid: u32,
+    /// Who was at the other end when they met: process, user, group.
+    pub peer: Option<(u32, u32, u32)>,
     pub last_error: i32,
     pub passcred: bool,
     pub reuseaddr: bool,
@@ -63,6 +59,7 @@ impl UnixSocketMeta {
             cred_pid: pid,
             cred_uid: uid,
             cred_gid: gid,
+            peer: None,
             last_error: 0,
             passcred: false,
             reuseaddr: false,
@@ -81,7 +78,24 @@ pub(super) fn process_uid_gid(pid: u32) -> (u32, u32) {
             let c = pcb.creds.lock();
             (c.euid, c.egid)
         })
-        .unwrap_or((0, 0))
+        // Nobody, rather than `root`.
+        .unwrap_or(if pid == 0 { (0, 0) } else { (u32::MAX, u32::MAX) })
+}
+
+/// Remembers who is at the other end: it may end at any time, and a service still has to know.
+pub(super) fn note_peer(blob_id: BlobId, peer: (u32, u32, u32)) {
+    if let Some(meta) = UNIX_SOCKET_META.lock().iter_mut().find(|meta| meta.blob_id == blob_id) {
+        meta.peer = Some(peer);
+    }
+}
+
+/// Refuses to talk to the socket at `path` (without links) to those who may not write to it.
+pub(super) fn check_may_talk(path: &[u8], pid: u32) -> Result<(), FsBridgeError> {
+    if is_abstract_unix_addr(path) {
+        return Ok(());
+    }
+    let (file, _) = path_entry(path)?;
+    check_open(&file, false, true, pid)
 }
 
 pub(super) fn register_unix_socket_meta(blob_id: BlobId, sock_type: i32, pid: u32) {
@@ -382,11 +396,6 @@ pub fn socket_readiness_mask(blob_id: BlobId) -> u32 {
         }
     }
     mask
-}
-
-#[inline]
-pub fn socket_is_readable(blob_id: BlobId) -> bool {
-    (socket_readiness_mask(blob_id) & EPOLLIN) != 0
 }
 
 pub(super) fn is_abstract_unix_addr(addr: &[u8]) -> bool {

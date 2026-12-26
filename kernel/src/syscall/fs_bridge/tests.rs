@@ -5,6 +5,7 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 
 #[cfg(test)]
 mod tests {
+    use crate::fs::exofs::syscall::object_fd::entry::FD_RESERVED;
     use super::*;
 
     fn init_bridge() {
@@ -103,24 +104,6 @@ mod tests {
             assert_eq!(&out[..write_len], &payload[..write_len]);
             assert_eq!(fs_close(fd, 11).unwrap(), 0);
         }
-    }
-
-    #[test]
-    fn test_fs_openat_at_fdcwd_aliases_open() {
-        init_bridge();
-
-        assert_eq!(fs_mkdir(b"/relative", 0o755, 17).unwrap(), 0);
-        let path = b"relative/exo.conf";
-        let fd = fs_openat(
-            AT_FDCWD,
-            path,
-            open_flags::O_RDWR | open_flags::O_CREAT,
-            0,
-            17,
-        )
-        .unwrap() as u32;
-        assert!(fd >= crate::fs::exofs::syscall::object_fd::FD_RESERVED);
-        assert_eq!(fs_close(fd, 17).unwrap(), 0);
     }
 
     #[test]

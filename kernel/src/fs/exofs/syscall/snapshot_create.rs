@@ -263,11 +263,13 @@ pub fn sys_exofs_snapshot_create(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Computes the SnapshotId without creating a blob.
+#[cfg(test)]
 pub fn compute_snapshot_id(source: BlobId, epoch_id: u64, name: &[u8]) -> BlobId {
     snapshot_id(source, epoch_id, name)
 }
 
 /// Returns `true` if a snapshot with this name/epoch exists.
+#[cfg(test)]
 pub fn snapshot_exists(source: BlobId, epoch_id: u64, name: &[u8]) -> bool {
     let sid = snapshot_id(source, epoch_id, name);
     BLOB_CACHE.get(&sid).is_some()
@@ -383,11 +385,6 @@ mod tests {
     }
 }
 
-/// Header size of a snapshot blob.
-pub fn snapshot_header_size(name_len: usize) -> usize {
-    4 + 1 + 1 + 2 + 8 + 8 + 2 + name_len
-}
-
 /// Extracts the epoch_id from the snapshot blob (bytes 8..16 after magic+version+flags+pad).
 pub fn snapshot_epoch_from_blob(data: &[u8]) -> ExofsResult<u64> {
     if data.len() < 16 {
@@ -427,11 +424,6 @@ mod advanced_tests {
         let id = BlobId::from_bytes_blake3(path);
         BLOB_CACHE.insert(id, b"data".to_vec()).test_unwrap();
         id
-    }
-
-    #[test]
-    fn test_snapshot_header_size() {
-        assert_eq!(snapshot_header_size(4), 4 + 1 + 1 + 2 + 8 + 8 + 2 + 4);
     }
 
     #[test]

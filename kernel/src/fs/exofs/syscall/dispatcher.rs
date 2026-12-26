@@ -2,8 +2,6 @@
 //!
 //! Extracted from `exofs/syscall/mod.rs` so `mod.rs` remains a pure wiring facade.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use super::{
     sys_exofs_epoch_commit, sys_exofs_gc_trigger, sys_exofs_get_content_hash,
     sys_exofs_object_create,
@@ -15,8 +13,8 @@ use super::{
 };
 
 pub use exo_abi::{
-    SYS_EXOFS_COUNT, SYS_EXOFS_EPOCH_COMMIT, SYS_EXOFS_FIRST, SYS_EXOFS_GC_TRIGGER,
-    SYS_EXOFS_GET_CONTENT_HASH, SYS_EXOFS_LAST,
+    SYS_EXOFS_EPOCH_COMMIT, SYS_EXOFS_GC_TRIGGER,
+    SYS_EXOFS_GET_CONTENT_HASH,
     SYS_EXOFS_OBJECT_CREATE, SYS_EXOFS_OBJECT_DELETE, SYS_EXOFS_OBJECT_OPEN, SYS_EXOFS_OBJECT_READ,
     SYS_EXOFS_OBJECT_SET_META, SYS_EXOFS_OBJECT_STAT, SYS_EXOFS_OBJECT_WRITE,
     SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_READDIR,
@@ -113,162 +111,14 @@ pub extern "C" fn exofs_syscall_handler(
     })
 }
 
-#[inline]
-pub fn is_exofs_syscall(nr: u64) -> bool {
-    nr >= SYS_EXOFS_FIRST && nr <= SYS_EXOFS_LAST
-}
-
-pub fn syscall_name(nr: u64) -> &'static str {
-    match nr {
-        SYS_EXOFS_PATH_RESOLVE => "exofs_path_resolve",
-        SYS_EXOFS_OBJECT_OPEN => "exofs_object_open",
-        SYS_EXOFS_OBJECT_READ => "exofs_object_read",
-        SYS_EXOFS_OBJECT_WRITE => "exofs_object_write",
-        SYS_EXOFS_OBJECT_CREATE => "exofs_object_create",
-        SYS_EXOFS_OBJECT_DELETE => "exofs_object_delete",
-        SYS_EXOFS_OBJECT_STAT => "exofs_object_stat",
-        SYS_EXOFS_OBJECT_SET_META => "exofs_object_set_meta",
-        SYS_EXOFS_GET_CONTENT_HASH => "exofs_get_content_hash",
-        SYS_EXOFS_SNAPSHOT_CREATE => "exofs_snapshot_create",
-        SYS_EXOFS_SNAPSHOT_MOUNT => "exofs_snapshot_mount",
-        SYS_EXOFS_RELATION_CREATE => "exofs_relation_create",
-        SYS_EXOFS_RELATION_QUERY => "exofs_relation_query",
-        SYS_EXOFS_GC_TRIGGER => "exofs_gc_trigger",
-        SYS_EXOFS_EPOCH_COMMIT => "exofs_epoch_commit",
-        SYS_EXOFS_OPEN_BY_PATH => "exofs_open_by_path",
-        SYS_EXOFS_READDIR => "exofs_readdir",
-        _ => "<unknown_exofs_syscall>",
-    }
-}
-
-pub fn syscall_number(name: &[u8]) -> Option<u64> {
-    const TABLE: &[(&[u8], u64)] = &[
-        (b"exofs_path_resolve", SYS_EXOFS_PATH_RESOLVE),
-        (b"exofs_object_open", SYS_EXOFS_OBJECT_OPEN),
-        (b"exofs_object_read", SYS_EXOFS_OBJECT_READ),
-        (b"exofs_object_write", SYS_EXOFS_OBJECT_WRITE),
-        (b"exofs_object_create", SYS_EXOFS_OBJECT_CREATE),
-        (b"exofs_object_delete", SYS_EXOFS_OBJECT_DELETE),
-        (b"exofs_object_stat", SYS_EXOFS_OBJECT_STAT),
-        (b"exofs_object_set_meta", SYS_EXOFS_OBJECT_SET_META),
-        (b"exofs_get_content_hash", SYS_EXOFS_GET_CONTENT_HASH),
-        (b"exofs_snapshot_create", SYS_EXOFS_SNAPSHOT_CREATE),
-        (b"exofs_snapshot_mount", SYS_EXOFS_SNAPSHOT_MOUNT),
-        (b"exofs_relation_create", SYS_EXOFS_RELATION_CREATE),
-        (b"exofs_relation_query", SYS_EXOFS_RELATION_QUERY),
-        (b"exofs_gc_trigger", SYS_EXOFS_GC_TRIGGER),
-        (b"exofs_epoch_commit", SYS_EXOFS_EPOCH_COMMIT),
-        (b"exofs_open_by_path", SYS_EXOFS_OPEN_BY_PATH),
-        (b"exofs_readdir", SYS_EXOFS_READDIR),
-    ];
-    let mut i = 0usize;
-    while i < TABLE.len() {
-        let (k, v) = TABLE[i];
-        if bytes_eq(k, name) {
-            return Some(v);
-        }
-        i = i.wrapping_add(1);
-    }
-    None
-}
-
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i = i.wrapping_add(1);
-    }
-    true
-}
-
-static SYSCALL_COUNTERS: [AtomicU64; 19] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-
-fn count_call(nr: u64) {
-    let idx = nr.wrapping_sub(SYS_EXOFS_FIRST) as usize;
-    if idx < SYSCALL_COUNTERS.len() {
-        SYSCALL_COUNTERS[idx].fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-pub fn dispatch_exofs_syscall_counted(args: ExofsSyscallArgs) -> i64 {
-    count_call(args.nr);
-    dispatch_exofs_syscall(args)
-}
-
-pub fn syscall_call_count(nr: u64) -> u64 {
-    let idx = nr.wrapping_sub(SYS_EXOFS_FIRST) as usize;
-    if idx < SYSCALL_COUNTERS.len() {
-        SYSCALL_COUNTERS[idx].load(Ordering::Relaxed)
-    } else {
-        0
-    }
-}
-
-pub fn reset_all_counters() {
-    let mut i = 0usize;
-    while i < SYSCALL_COUNTERS.len() {
-        SYSCALL_COUNTERS[i].store(0, Ordering::Relaxed);
-        i = i.wrapping_add(1);
-    }
-}
-
-pub fn for_each_syscall_nr<F: FnMut(u64)>(mut f: F) {
-    let mut nr = SYS_EXOFS_FIRST;
-    while nr <= SYS_EXOFS_LAST {
-        f(nr);
-        nr = nr.wrapping_add(1);
-    }
-}
-
-pub fn all_syscall_names() -> [&'static str; 15] {
-    [
-        "exofs_path_resolve",
-        "exofs_object_open",
-        "exofs_object_read",
-        "exofs_object_write",
-        "exofs_object_create",
-        "exofs_object_delete",
-        "exofs_object_stat",
-        "exofs_object_set_meta",
-        "exofs_get_content_hash",
-        "exofs_snapshot_create",
-        "exofs_snapshot_mount",
-        "exofs_relation_create",
-        "exofs_relation_query",
-        "exofs_gc_trigger",
-        "exofs_epoch_commit",
-    ]
-}
-
 #[cfg(test)]
 use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
+    use exo_abi::SYS_EXOFS_COUNT;
+    use exo_abi::SYS_EXOFS_FIRST;
+    use exo_abi::SYS_EXOFS_LAST;
+    use exo_abi::is_exofs_syscall;
     use super::*;
 
     #[test]
@@ -288,31 +138,6 @@ mod tests {
     #[test]
     fn test_syscall_count_is_19() {
         assert_eq!(SYS_EXOFS_COUNT, 21);
-    }
-
-    #[test]
-    fn test_syscall_name_known() {
-        assert_eq!(syscall_name(SYS_EXOFS_PATH_RESOLVE), "exofs_path_resolve");
-        assert_eq!(syscall_name(SYS_EXOFS_EPOCH_COMMIT), "exofs_epoch_commit");
-        assert_eq!(syscall_name(SYS_EXOFS_OPEN_BY_PATH), "exofs_open_by_path");
-        assert_eq!(syscall_name(SYS_EXOFS_READDIR), "exofs_readdir");
-    }
-
-    #[test]
-    fn test_syscall_name_unknown() {
-        assert_eq!(syscall_name(0), "<unknown_exofs_syscall>");
-    }
-
-    #[test]
-    fn test_syscall_number_roundtrip() {
-        let name = b"exofs_object_create";
-        let nr = syscall_number(name).test_unwrap();
-        assert_eq!(nr, SYS_EXOFS_OBJECT_CREATE);
-    }
-
-    #[test]
-    fn test_syscall_number_unknown() {
-        assert!(syscall_number(b"not_a_syscall").is_none());
     }
 
     #[test]
@@ -357,30 +182,5 @@ mod tests {
             assert!(ret < 0, "SYS {} doit retourner négatif sur args nuls", nr);
             nr = nr.wrapping_add(1);
         }
-    }
-
-    #[test]
-    fn test_counter_increments() {
-        reset_all_counters();
-        let args = ExofsSyscallArgs {
-            nr: SYS_EXOFS_GC_TRIGGER,
-            ..ExofsSyscallArgs::default()
-        };
-        dispatch_exofs_syscall_counted(args);
-        assert_eq!(syscall_call_count(SYS_EXOFS_GC_TRIGGER), 1);
-        reset_all_counters();
-    }
-
-    #[test]
-    fn test_counter_out_of_range() {
-        assert_eq!(syscall_call_count(0), 0);
-        assert_eq!(syscall_call_count(9999), 0);
-    }
-
-    #[test]
-    fn test_bytes_eq() {
-        assert!(bytes_eq(b"hello", b"hello"));
-        assert!(!bytes_eq(b"hello", b"world"));
-        assert!(!bytes_eq(b"a", b"ab"));
     }
 }

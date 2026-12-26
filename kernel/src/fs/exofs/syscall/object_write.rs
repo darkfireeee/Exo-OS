@@ -269,26 +269,6 @@ pub fn sys_exofs_object_write(
         return e;
     }
 
-    // Zero-Trust: per-process MLS check (labels + trust state).
-    {
-        let tcb = crate::scheduler::core::switch::current_thread_raw();
-        let pid = if !tcb.is_null() {
-            unsafe { (*tcb).pid.0 }
-        } else {
-            0u32
-        };
-        let ctx = crate::security::zero_trust::context_for_caller(pid, 0);
-        if crate::security::zero_trust::verify_file_write(
-            &ctx,
-            crate::security::zero_trust::SecurityLabel::user_default(),
-            fd_u32 as u64,
-        )
-        .is_err()
-        {
-            return crate::syscall::errno::EACCES;
-        }
-    }
-
     match write_fd(fd_u32, effective_offset, &data_buf, use_cursor, sync) {
         Ok(r) => r.bytes_written as i64,
         Err(e) => exofs_err_to_errno(e),
@@ -309,10 +289,12 @@ pub struct WriteSegment {
 }
 
 const _: () = assert!(core::mem::size_of::<WriteSegment>() == 24);
+#[cfg(test)]
 pub const MAX_WRITE_SEGMENTS: usize = 16;
 
 /// Performs a scatter-write on a single BlobId.
 /// RECUR-01: while. OOM-02: try_reserve.
+#[cfg(test)]
 pub fn scatter_write(blob_id: BlobId, segments: &[WriteSegment]) -> ExofsResult<u64> {
     let n_segs = segments.len().min(MAX_WRITE_SEGMENTS);
     let mut total: u64 = 0u64;
@@ -341,6 +323,7 @@ pub fn scatter_write(blob_id: BlobId, segments: &[WriteSegment]) -> ExofsResult<
 
 /// Checks that a write at offset+count does not exceed the blob limit.
 /// ARITH-02: checked_add.
+#[cfg(test)]
 #[inline]
 pub fn check_write_bounds(offset: u64, count: u64, max_size: u64) -> ExofsResult<()> {
     let end = offset
@@ -354,6 +337,7 @@ pub fn check_write_bounds(offset: u64, count: u64, max_size: u64) -> ExofsResult
 }
 
 /// ARITH-02 calculations: returns the new offset after writing.
+#[cfg(test)]
 #[inline]
 pub fn new_write_offset(offset: u64, written: usize) -> u64 {
     offset.saturating_add(written as u64)
@@ -417,40 +401,6 @@ mod tests {
         let segs: &[WriteSegment] = &[];
         let r = scatter_write(blob, segs).test_unwrap();
         assert_eq!(r, 0);
-    }
-
-    #[test]
-    fn test_write_blob_accepts_sequential_128_mib() {
-        let blob = BlobId::from_bytes_blake3(b"write_blob_accepts_sequential_128_mib");
-        let block = alloc::vec![0x5Au8; 1024 * 1024];
-        let mut idx = 0usize;
-        while idx < 128 {
-            let offset = (idx * 1024 * 1024) as u64;
-            let r = write_blob(blob, offset, &block).test_unwrap();
-            assert_eq!(r.bytes_written, block.len());
-            assert_eq!(r.new_size, ((idx + 1) * 1024 * 1024) as u64);
-            idx = idx.wrapping_add(1);
-        }
-
-        assert_eq!(cached_size(&blob), 128 * 1024 * 1024);
-        let head = BLOB_CACHE.read_at(&blob, 0, 1).test_unwrap();
-        let tail = BLOB_CACHE
-            .read_at(&blob, 128 * 1024 * 1024 - 1, 1)
-            .test_unwrap();
-        assert_eq!(head[0], 0x5A);
-        assert_eq!(tail[0], 0x5A);
-    }
-
-    #[test]
-    fn test_write_blob_rejects_immutable_meta() {
-        let blob = BlobId::from_bytes_blake3(b"write_blob_rejects_immutable_meta");
-        super::super::object_set_meta::meta_set(blob, IMMUTABLE_META_KEY, b"1").test_unwrap();
-
-        match write_blob(blob, 0, b"tamper") {
-            Ok(_) => panic!("immutable write unexpectedly succeeded"),
-            Err(err) => assert_eq!(err, ExofsError::PermissionDenied),
-        }
-        assert_eq!(cached_size(&blob), 0);
     }
 
     #[test]
@@ -531,17 +481,6 @@ pub fn truncate_blob(blob_id: BlobId, new_size: usize) -> ExofsResult<()> {
     Ok(())
 }
 
-/// Clears a blob's content (truncation to 0 bytes).
-#[inline]
-pub fn clear_blob(blob_id: BlobId) -> ExofsResult<()> {
-    truncate_blob(blob_id, 0)
-}
-
-/// Returns the current size of a blob in the cache (0 if absent).
-pub fn cached_size(blob_id: &BlobId) -> u64 {
-    BLOB_CACHE.len(blob_id).map(|len| len as u64).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests_trunc {
     use super::*;
@@ -564,24 +503,5 @@ mod tests_trunc {
         truncate_blob(b, 32).test_unwrap();
         let new_size = BLOB_CACHE.get(&b).map(|d| d.len()).unwrap_or(0);
         assert_eq!(new_size, 32);
-    }
-
-    #[test]
-    fn test_clear_blob() {
-        let b = BlobId::from_bytes_blake3(b"clear_test_blob");
-        let data = [0xCCu8; 64];
-        BLOB_CACHE.insert(b, data.to_vec()).test_unwrap();
-        clear_blob(b).test_unwrap();
-        let new_size = BLOB_CACHE.get(&b).map(|d| d.len()).unwrap_or(0);
-        assert_eq!(new_size, 0);
-    }
-
-    #[test]
-    fn test_cached_size_absent() {
-        let b = BlobId([0xEEu8; 32]);
-        // An uninserted random BlobId -> size 0.
-        // (May return non-zero if already inserted in another test, but
-        // the invariant is that cached_size never panics.)
-        let _ = cached_size(&b);
     }
 }

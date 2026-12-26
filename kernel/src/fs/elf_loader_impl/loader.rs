@@ -1,4 +1,4 @@
-//! `ExoFsElfLoader` (`ElfLoader` + `FileFaultProvider`) implementation.
+//! `ExoFsElfLoader` (`ElfLoader`) implementation.
 
 use alloc::boxed::Box;
 
@@ -6,34 +6,34 @@ use crate::arch::constants::USER_ELF_BASE_MIN;
 use crate::memory::core::layout::{
     USER_STACK_BOOTSTRAP_SIZE, USER_STACK_DEFAULT_SIZE, USER_STACK_TOP,
 };
-use crate::memory::core::AllocError;
-use crate::memory::phys_to_virt;
-use crate::memory::virt::fault::demand_paging::FileFaultProvider;
+use crate::memory::virt::address_space::fork_impl::{AddressSpaceCloner, KERNEL_AS_CLONER};
+use crate::memory::virt::address_space::random_slide;
 use crate::memory::virt::page_table::builder::PageTableBuilder;
 use crate::memory::virt::UserAddressSpace;
-use crate::memory::{Frame, PAGE_SIZE};
-use crate::process::lifecycle::exec::{ElfLoadError, ElfLoadResult, ElfLoader};
+use crate::memory::PAGE_SIZE;
+use crate::process::lifecycle::exec::{verify_exec_path_policy, ElfLoadError, ElfLoadResult, ElfLoader};
 
-use super::cache::{load_blob_cached, read_program, start_program};
+use super::cache::start_program;
 use super::image::{install_anon_rw_vma, install_elf_image, install_stack_vma};
 use super::parser::{
     compute_et_dyn_span, elf_type, read_interpreter_path, validate_elf_header,
     validate_user_segment_range, ET_DYN, USER_ELF_BASE_MAX,
 };
-use super::registry::{
-    clear_elf_segments, lookup_elf_blob, lookup_elf_segments, ElfWalkAllocator,
-};
+use super::registry::ElfWalkAllocator;
 use super::stack::{
-    build_initial_process_stack_with_auxv, generate_random_16, map_anon_pages, map_stack_pages,
+    build_initial_process_stack_with_auxv, map_anon_pages, map_stack_pages,
     write_anon_bytes, StackAuxvConfig,
 };
-use super::trace::{trace_blob, trace_path};
+use super::trace::trace_path;
 
 pub(super) const PIE_ASLR_BASE_PRIMARY: u64 = 0x0000_0100_0000_0000;
 pub(super) const PIE_ASLR_BASE_ALT: u64 = 0x0000_0300_0000_0000;
 pub(super) const INTERP_ASLR_BASE_PRIMARY: u64 = 0x0000_0200_0000_0000;
 pub(super) const INTERP_ASLR_BASE_ALT: u64 = 0x0000_0400_0000_0000;
-const ASLR_SLIDE_PAGE_MASK: u64 = 0x00FF_FFFF;
+/// 512 GiB: half of the way to the next base, so that the heap always has as much behind the program.
+const ASLR_SLIDE_PAGE_MASK: u64 = 0x07FF_FFFF;
+/// The variables of the first thread, and what the kernel tells it about signals. Below the stack, above what `mmap` gives.
+const THREAD_AREA_BASE: u64 = 0x0000_7D00_0000_0000;
 
 #[inline]
 pub(super) fn intervals_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
@@ -70,6 +70,33 @@ pub(super) fn choose_et_dyn_load_bias(
     Ok((load_bias, (target_base, mapped_end)))
 }
 
+/// What the variables of the first thread may take, between two other parts of the memory of the program.
+pub(super) const MAX_TLS_SIZE: usize = 512 * 1024;
+pub(super) const MAX_TLS_ALIGN: u64 = 64 * 1024;
+
+/// The memory of a program that does not run yet. It is freed if something goes wrong before that.
+struct NewSpace(*mut UserAddressSpace);
+
+impl core::ops::Deref for NewSpace {
+    type Target = UserAddressSpace;
+    fn deref(&self) -> &UserAddressSpace {
+        // SAFETY: from `Box::into_raw`, and only freed by `drop`.
+        unsafe { &*self.0 }
+    }
+}
+
+impl NewSpace {
+    fn keep(self) -> usize {
+        core::mem::ManuallyDrop::new(self).0 as usize
+    }
+}
+
+impl Drop for NewSpace {
+    fn drop(&mut self) {
+        KERNEL_AS_CLONER.leave_addr_space(self.0 as usize);
+    }
+}
+
 /// ELF loader implementation via ExoFS.
 pub struct ExoFsElfLoader;
 
@@ -85,73 +112,53 @@ impl ElfLoader for ExoFsElfLoader {
         _cr3_in: u64,
     ) -> Result<ElfLoadResult, ElfLoadError> {
         trace_path(b"elf: load ", path);
-        let (blob_id, file_id) = start_program(path.as_bytes())?;
-        trace_blob(b"elf: resolved ", &blob_id);
-        clear_elf_segments(file_id);
-
-        let (elf_data, image_id) = read_program(path.as_bytes(), &blob_id)?;
-        validate_elf_header(&elf_data)?;
-        let interp_path = read_interpreter_path(&elf_data)?;
+        let (program, real_path) = start_program(path.as_bytes())?;
+        let strict = cfg!(feature = "strict_exec_signatures");
+        verify_exec_path_policy(&real_path, strict, crate::security::is_chain_verified())
+            .map_err(|_| ElfLoadError::PermissionDenied)?;
+        crate::syscall::fs_bridge::rights::check_tokens_of(&program.blob_id, crate::syscall::fast_path::syscall_current_pid());
+        let elf_data = &program.image.bytes[..];
+        validate_elf_header(elf_data)?;
+        let interp_path = read_interpreter_path(elf_data)?;
 
         let alloc = ElfWalkAllocator;
         let mut builder = PageTableBuilder::new(&alloc).map_err(|_| ElfLoadError::OutOfMemory)?;
         // SAFETY: the active table is complete, and this one is new.
         unsafe { builder.copy_kernel_entries() };
         let pml4_phys = builder.pml4_phys();
-        let child_as = Box::new(UserAddressSpace::new(pml4_phys, 0));
+        let child_as = NewSpace(Box::into_raw(Box::new(UserAddressSpace::new(pml4_phys, 0))));
 
-        let rand_bytes = generate_random_16(file_id);
-        let rand_u64 = u64::from_le_bytes([
-            rand_bytes[0],
-            rand_bytes[1],
-            rand_bytes[2],
-            rand_bytes[3],
-            rand_bytes[4],
-            rand_bytes[5],
-            rand_bytes[6],
-            rand_bytes[7],
-        ]);
-        let rand_interp_u64 = u64::from_le_bytes([
-            rand_bytes[8],
-            rand_bytes[9],
-            rand_bytes[10],
-            rand_bytes[11],
-            rand_bytes[12],
-            rand_bytes[13],
-            rand_bytes[14],
-            rand_bytes[15],
-        ]);
+        let [rand_u64, rand_interp_u64] = [(); 2].map(|()| crate::security::crypto::rng_u64());
 
-        let (main_bias, main_span) = if elf_type(&elf_data)? == ET_DYN {
+        let (main_bias, main_span) = if elf_type(elf_data)? == ET_DYN {
             choose_et_dyn_load_bias(
-                &elf_data,
+                elf_data,
                 PIE_ASLR_BASE_PRIMARY,
                 PIE_ASLR_BASE_ALT,
                 None,
                 rand_u64,
             )?
         } else {
-            (0, compute_et_dyn_span(&elf_data)?)
+            (0, compute_et_dyn_span(elf_data)?)
         };
-        let main_image = install_elf_image(&elf_data, file_id, &child_as, main_bias)?;
+        let main_image = install_elf_image(&program, &child_as, main_bias)?;
         let mut entry_point = main_image.entry_point;
         let entry_arg0 = 0u64;
         let mut interp_image = None;
 
         if let Some(_interp) = interp_path {
-            let (interp_blob, interp_file_id) = start_program(_interp.as_bytes()).map_err(|err| {
+            let (interpreter, _) = start_program(_interp.as_bytes()).map_err(|err| {
                 if err == ElfLoadError::NotFound {
                     ElfLoadError::InterpreterNotFound
                 } else {
                     err
                 }
             })?;
-            clear_elf_segments(interp_file_id);
-            let (interp_data, _) = read_program(_interp.as_bytes(), &interp_blob)?;
-            validate_elf_header(&interp_data)?;
-            let interp_bias = if elf_type(&interp_data)? == ET_DYN {
+            let interp_data = &interpreter.image.bytes[..];
+            validate_elf_header(interp_data)?;
+            let interp_bias = if elf_type(interp_data)? == ET_DYN {
                 let (bias, _) = choose_et_dyn_load_bias(
-                    &interp_data,
+                    interp_data,
                     INTERP_ASLR_BASE_PRIMARY,
                     INTERP_ASLR_BASE_ALT,
                     Some(main_span),
@@ -161,7 +168,7 @@ impl ElfLoader for ExoFsElfLoader {
             } else {
                 0
             };
-            let image = install_elf_image(&interp_data, interp_file_id, &child_as, interp_bias)?;
+            let image = install_elf_image(&interpreter, &child_as, interp_bias)?;
             entry_point = image.entry_point;
             interp_image = Some(image);
         }
@@ -173,8 +180,10 @@ impl ElfLoader for ExoFsElfLoader {
             main_image.brk_end.saturating_add(PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
         child_as.init_heap_bounds(brk_start);
 
-        const SIGNAL_TCB_BASE: u64 = 0x0000_7FFF_FF60_0000;
-        let signal_tcb_vaddr = SIGNAL_TCB_BASE + ((rand_u64 & 0x7F) * PAGE_SIZE as u64);
+        // Each part of the memory is drawn by itself: an address that leaks says nothing about the others.
+        let thread_area = THREAD_AREA_BASE + random_slide();
+        // Free pages between the two: running out of one does not lead into the other.
+        let signal_tcb_vaddr = thread_area - ((crate::security::crypto::rng_u64() & 0xFF) + 2) * PAGE_SIZE as u64;
         let sig_frame = map_anon_pages(&mut builder, &alloc, signal_tcb_vaddr, PAGE_SIZE)?;
         install_anon_rw_vma(
             &child_as,
@@ -184,7 +193,6 @@ impl ElfLoader for ExoFsElfLoader {
         )?;
         let _ = sig_frame;
 
-        const INITIAL_TLS_BASE_REGION: u64 = 0x0000_7FFF_FF50_0000;
         let raw_align = main_image.tls_align as usize;
         let tls_align = if raw_align <= 1 {
             1
@@ -209,7 +217,7 @@ impl ElfLoader for ExoFsElfLoader {
             (tls_block_bytes + base_align - 1) & !(base_align - 1)
         };
         let tls_region_base =
-            (INITIAL_TLS_BASE_REGION + (base_align as u64 - 1)) & !(base_align as u64 - 1);
+            (thread_area + (base_align as u64 - 1)) & !(base_align as u64 - 1);
         let total_tls_pages = (aligned_block_span / PAGE_SIZE) + 1;
         let tls_alloc_len = total_tls_pages * PAGE_SIZE;
         let tls_frames = map_anon_pages(&mut builder, &alloc, tls_region_base, tls_alloc_len)?;
@@ -236,16 +244,8 @@ impl ElfLoader for ExoFsElfLoader {
             )?;
         }
 
-        let stack_canary = u64::from_le_bytes([
-            rand_bytes[8],
-            rand_bytes[9],
-            rand_bytes[10],
-            rand_bytes[11],
-            rand_bytes[12],
-            rand_bytes[13],
-            rand_bytes[14],
-            rand_bytes[15],
-        ]);
+        // Its first byte is 0: what writes a text too long stops there, or changes it.
+        let stack_canary = crate::security::crypto::rng_u64() & !0xFF;
         let dtv_vaddr = tls_base + 96;
         let dtv_cnt: u64 = if tls_memsz > 0 { 1 } else { 0 };
         let dtv_mod1: u64 = if tls_memsz > 0 { tdata_vaddr } else { 0 };
@@ -261,35 +261,27 @@ impl ElfLoader for ExoFsElfLoader {
         tcb_header[104..112].copy_from_slice(&dtv_mod1.to_le_bytes());
         write_anon_bytes(&tls_frames, tls_region_base, tls_base, &tcb_header)?;
 
-        const STACK_TOP: u64 = USER_STACK_TOP.as_u64();
+        let stack_top = USER_STACK_TOP.as_u64() - random_slide();
         const BOOT_STACK_SIZE: usize = USER_STACK_BOOTSTRAP_SIZE;
-        let boot_stack_base = STACK_TOP.saturating_sub(BOOT_STACK_SIZE as u64);
+        let boot_stack_base = stack_top.saturating_sub(BOOT_STACK_SIZE as u64);
         let stack_vma_size = USER_STACK_DEFAULT_SIZE.saturating_sub(PAGE_SIZE);
-        let stack_vma_base = STACK_TOP.saturating_sub(stack_vma_size as u64);
+        let stack_vma_base = stack_top.saturating_sub(stack_vma_size as u64);
 
         let stack_frames =
             map_stack_pages(&mut builder, &alloc, boot_stack_base, BOOT_STACK_SIZE)?;
         install_stack_vma(&child_as, stack_vma_base, stack_vma_size)?;
         let interp_base = interp_image.as_ref().map(|img| img.base).unwrap_or(0);
-        let file_mode = crate::syscall::fs_bridge::stored_mode(&blob_id).unwrap_or(0);
+        let file_mode = crate::syscall::fs_bridge::stored_mode(&program.blob_id).unwrap_or(0);
         let caller_pid = crate::syscall::fast_path::syscall_current_pid();
-        let cred_elevated = if caller_pid != 0 {
-            let restr = crate::security::zero_trust::process_restrictions(caller_pid);
-            let cred_mismatch = crate::process::core::registry::PROCESS_REGISTRY
-                .find_by_pid(crate::process::core::pid::Pid(caller_pid))
-                .map(|pcb| {
-                    let c = pcb.creds.lock();
-                    c.uid != c.euid || c.gid != c.egid
-                })
-                .unwrap_or(false);
-            cred_mismatch
-                || (restr & crate::security::zero_trust::restriction_flags::NO_RING1_CRITICAL_IPC)
-                    != 0
-        } else {
-            false
-        };
+        // The programs of the kernel itself run for `root`.
+        let caller = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(crate::process::core::pid::Pid(caller_pid));
+        let creds = caller.map_or(crate::process::core::pcb::Credentials::ROOT, |pcb| pcb.creds.lock().clone());
+        let has_no_servers = crate::security::zero_trust::restriction_flags::NO_RING1_CRITICAL_IPC;
+        let cred_elevated = creds.uid != creds.euid
+            || creds.gid != creds.egid
+            || crate::security::zero_trust::process_restrictions(caller_pid) & has_no_servers != 0;
         let at_secure = u64::from(
-            (file_mode & 0o6000) != 0 || path.starts_with("/sbin/") || cred_elevated,
+            (file_mode & 0o6000) != 0 || real_path.starts_with(b"/sbin/") || cred_elevated,
         );
         let auxv_cfg = StackAuxvConfig {
             phdr_vaddr: main_image.phdr_vaddr,
@@ -298,21 +290,22 @@ impl ElfLoader for ExoFsElfLoader {
             interp_base,
             vdso_ehdr_vaddr: 0,
             signal_tcb_vaddr,
-            seed_hint: file_id,
+            uids: [creds.uid, creds.euid],
+            gids: [creds.gid, creds.egid],
             execfn: path,
             secure: at_secure,
         };
         let executable_stack_top = build_initial_process_stack_with_auxv(
             &stack_frames,
             boot_stack_base,
-            STACK_TOP,
+            stack_top,
             argv,
             envp,
             &auxv_cfg,
         )?;
 
         let child_cr3 = pml4_phys.as_u64();
-        let addr_space_ptr = Box::into_raw(child_as) as usize;
+        let addr_space_ptr = child_as.keep();
 
         Ok(ElfLoadResult {
             entry_point,
@@ -324,68 +317,8 @@ impl ElfLoader for ExoFsElfLoader {
             cr3: child_cr3,
             addr_space_ptr,
             signal_tcb_vaddr,
-            image_id,
+            image_id: program.image.identity,
         })
-    }
-}
-
-impl FileFaultProvider for ExoFsElfLoader {
-    fn load_file_page(
-        &self,
-        file_id: u64,
-        file_offset: u64,
-        dest_frame: Frame,
-    ) -> Result<(), AllocError> {
-        let blob_id = lookup_elf_blob(file_id).ok_or(AllocError::InvalidParams)?;
-        let data_arc = load_blob_cached(&blob_id)?;
-        let data = &data_arc[..];
-        let dst_virt = phys_to_virt(dest_frame.start_address());
-        let dst =
-            unsafe { core::slice::from_raw_parts_mut(dst_virt.as_u64() as *mut u8, PAGE_SIZE) };
-
-        dst.fill(0);
-
-        let (segments, segment_count) = lookup_elf_segments(file_id);
-        if segment_count == 0 {
-            let start = file_offset as usize;
-            if start >= data.len() {
-                return Ok(());
-            }
-            let end = start.saturating_add(PAGE_SIZE).min(data.len());
-            let len = end.saturating_sub(start);
-            dst[..len].copy_from_slice(&data[start..end]);
-            return Ok(());
-        }
-
-        let page_start = file_offset;
-        let page_end = page_start.saturating_add(PAGE_SIZE as u64);
-        for segment in segments.iter().take(segment_count) {
-            if page_end <= segment.file_data_start || page_start >= segment.file_data_end {
-                continue;
-            }
-
-            let copy_start = page_start.max(segment.file_data_start);
-            let copy_end = page_end.min(segment.file_data_end);
-            if copy_start >= copy_end || copy_start > usize::MAX as u64 {
-                continue;
-            }
-
-            let src_start = copy_start as usize;
-            if src_start >= data.len() {
-                continue;
-            }
-            let src_end = (copy_end as usize).min(data.len());
-            if src_start >= src_end {
-                continue;
-            }
-
-            let dst_start = copy_start.saturating_sub(page_start) as usize;
-            let len = src_end.saturating_sub(src_start);
-            if dst_start.saturating_add(len) <= PAGE_SIZE {
-                dst[dst_start..dst_start + len].copy_from_slice(&data[src_start..src_end]);
-            }
-        }
-        Ok(())
     }
 }
 

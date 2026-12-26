@@ -265,6 +265,7 @@ pub fn sys_exofs_relation_query(
 
 /// Returns only the target IDs of outgoing relations.
 /// OOM-02: try_reserve. RECUR-01: while.
+#[cfg(test)]
 pub fn outgoing_targets(source: &[u8; 32]) -> ExofsResult<Vec<[u8; 32]>> {
     let args = RelationQueryArgs {
         source_id: *source,
@@ -288,6 +289,7 @@ pub fn outgoing_targets(source: &[u8; 32]) -> ExofsResult<Vec<[u8; 32]>> {
 }
 
 /// Returns relations of a specific kind.
+#[cfg(test)]
 pub fn relations_of_kind(source: &[u8; 32], kind: u8) -> ExofsResult<Vec<Relation>> {
     let args = RelationQueryArgs {
         source_id: *source,
@@ -439,94 +441,4 @@ mod tests {
         let rels = query_relations(&args).test_unwrap();
         assert!(rels.len() <= QUERY_MAX_RESULTS);
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Additional helpers (transitive BFS)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns true if `source` can reach `target` via CHILD edges.
-/// RECUR-01: iterative BFS with while, no recursion.
-/// OOM-02: try_reserve before push.
-pub fn can_reach(source: &[u8; 32], target: &[u8; 32], max_depth: usize) -> ExofsResult<bool> {
-    let mut frontier: Vec<[u8; 32]> = Vec::new();
-    frontier
-        .try_reserve(QUERY_MAX_RESULTS)
-        .map_err(|_| ExofsError::NoMemory)?;
-    frontier.push(*source);
-    let mut visited: Vec<[u8; 32]> = Vec::new();
-    visited
-        .try_reserve(QUERY_MAX_RESULTS)
-        .map_err(|_| ExofsError::NoMemory)?;
-    let mut depth = 0usize;
-    while !frontier.is_empty() && depth < max_depth {
-        let mut next: Vec<[u8; 32]> = Vec::new();
-        next.try_reserve(QUERY_MAX_RESULTS)
-            .map_err(|_| ExofsError::NoMemory)?;
-        let mut i = 0usize;
-        while i < frontier.len() {
-            let cur = &frontier[i];
-            let children = match outgoing_targets(cur) {
-                Ok(v) => v,
-                Err(_) => {
-                    i = i.wrapping_add(1);
-                    continue;
-                }
-            };
-            let mut j = 0usize;
-            while j < children.len() {
-                if &children[j] == target {
-                    return Ok(true);
-                }
-                let mut seen = false;
-                let mut k = 0usize;
-                while k < visited.len() {
-                    if visited[k] == children[j] {
-                        seen = true;
-                        break;
-                    }
-                    k = k.wrapping_add(1);
-                }
-                if !seen {
-                    next.push(children[j]);
-                }
-                j = j.wrapping_add(1);
-            }
-            visited.push(*cur);
-            i = i.wrapping_add(1);
-        }
-        frontier = next;
-        depth = depth.wrapping_add(1);
-    }
-    Ok(false)
-}
-
-/// Returns the number of outgoing relations for an object.
-pub fn outgoing_count(source: &[u8; 32]) -> ExofsResult<usize> {
-    let targets = outgoing_targets(source)?;
-    Ok(targets.len())
-}
-
-/// Returns the source IDs pointing to `target` (incoming links).
-/// OOM-02/RECUR-01.
-pub fn incoming_sources(target: &[u8; 32]) -> ExofsResult<Vec<[u8; 32]>> {
-    let args = RelationQueryArgs {
-        source_id: *target,
-        flags: query_flags::INCOMING,
-        kind_filter: 0,
-        _pad: [0; 3],
-        max_results: QUERY_MAX_RESULTS as u32,
-        _pad2: 0,
-        _reserved: [0; 8],
-    };
-    let rels = query_relations(&args)?;
-    let mut out: Vec<[u8; 32]> = Vec::new();
-    out.try_reserve(rels.len())
-        .map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < rels.len() {
-        out.push(rels[i].source_id);
-        i = i.wrapping_add(1);
-    }
-    Ok(out)
 }

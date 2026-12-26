@@ -5,7 +5,6 @@
 //! Rules: OOM-02, ARITH-02, RECUR-01.
 
 extern crate alloc;
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -918,6 +917,7 @@ impl BlobCache {
     }
 
     /// Returns IDs of all entries that still have to be saved.
+    #[cfg(test)]
     pub fn dirty_ids(&self) -> Vec<BlobId> {
         let inner = self.inner.lock();
         inner
@@ -1051,9 +1051,11 @@ impl BlobCache {
         Ok(keys)
     }
 
+    #[cfg(test)]
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
+    #[cfg(test)]
     pub fn misses(&self) -> u64 {
         self.misses.load(Ordering::Relaxed)
     }
@@ -1067,6 +1069,7 @@ impl BlobCache {
         self.max_bytes.fetch_min(total_bytes / 4, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub fn hit_ratio_pct(&self) -> u64 {
         let h = self.hits();
         let m = self.misses();
@@ -1079,6 +1082,7 @@ impl BlobCache {
     }
 
     /// Evicts `n` candidate entries (coldest).
+    #[cfg(test)]
     pub fn evict_n(&self, n: usize) -> u64 {
         let mut inner = self.inner.lock();
         let victims = inner.eviction.pick_eviction_candidates(n);
@@ -1104,6 +1108,7 @@ impl BlobCache {
     /// Returns `Err(ExofsError::DirtyDataLoss(n))` if `n` dirty entries
     /// would be lost. Call `flush_dirty_to_disk()` before, or use
     /// `flush_all_force()` only in panic/emergency shutdown contexts.
+    #[cfg(test)]
     pub fn evict_clean_only(&self) -> ExofsResult<()> {
         let mut inner = self.inner.lock();
         // The content of a pipe or a socket exists nowhere else.
@@ -1120,6 +1125,7 @@ impl BlobCache {
     ///
     /// The precise name is `evict_clean_only()`. New callers should
     /// use it to avoid confusing eviction and disk persistence.
+    #[cfg(test)]
     pub fn flush_all(&self) -> ExofsResult<()> {
         self.evict_clean_only()
     }
@@ -1129,6 +1135,7 @@ impl BlobCache {
     /// # Semantic Safety
     /// Dirty entries are lost without writing to disk.
     /// Do not call outside of an unrecoverable shutdown context.
+    #[cfg(test)]
     pub fn flush_all_force(&self) {
         let mut inner = self.inner.lock();
         let lost: u64 = inner
@@ -1147,6 +1154,7 @@ impl BlobCache {
     /// Returns data of all dirty entries for disk write.
     ///
     /// The caller is responsible for calling `mark_clean()` after successful write.
+    #[cfg(test)]
     pub fn collect_dirty(&self) -> Vec<(BlobId, Box<[u8]>)> {
         let inner = self.inner.lock();
         inner

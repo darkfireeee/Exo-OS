@@ -2,11 +2,7 @@ use super::support::{
     close_fd, install_mock_disk, open_path, open_rdwr, read_at, reset_state, write_at,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::posix_bridge::vfs_compat::{
-    file_mode, open_flags as vfs_open_flags, register_exofs_vfs_ops, reset_vfs_state_for_test,
-    root_inode, vfs_close, vfs_create, vfs_lookup, vfs_mkdir, vfs_open, vfs_read, vfs_readdir,
-    vfs_rename, vfs_rmdir, vfs_unlink, vfs_write,
-};
+
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use std::vec::Vec;
 
@@ -106,49 +102,5 @@ fn virtio_backed_truncate_is_visible_after_reopen() {
     assert!(read_back.is_empty());
     close_fd(reopened);
 
-    reset_state();
-}
-
-#[test]
-fn vfs_bridge_tracks_names_and_persists_file_content() {
-    reset_state();
-    reset_vfs_state_for_test();
-    let _disk = install_mock_disk(512, 16_384);
-
-    ok(register_exofs_vfs_ops());
-    let root = root_inode();
-    let docs = ok(vfs_mkdir(root, b"docs", file_mode::DEFAULT_DIR, 0));
-    let note = ok(vfs_create(docs, b"note.txt", file_mode::DEFAULT_FILE, 1000));
-    assert_eq!(ok(vfs_lookup(docs, b"note.txt")), note);
-
-    let payload = make_payload(0x52, 912);
-    let fd = ok(vfs_open(note, vfs_open_flags::O_RDWR, 77));
-    assert_eq!(ok(vfs_write(fd, &payload, payload.len())), payload.len());
-    ok(vfs_close(fd));
-
-    let reopened = ok(vfs_open(note, vfs_open_flags::O_RDONLY, 77));
-    let mut read_back = vec![0u8; payload.len()];
-    assert_eq!(
-        ok(vfs_read(reopened, &mut read_back, payload.len())),
-        payload.len()
-    );
-    assert_eq!(read_back, payload);
-    ok(vfs_close(reopened));
-
-    let dirents = ok(vfs_readdir(docs, 0));
-    assert!(dirents.iter().any(|entry| entry.get_name() == b"note.txt"));
-
-    ok(vfs_rename(docs, b"note.txt", docs, b"renamed.txt"));
-    assert_eq!(ok(vfs_lookup(docs, b"renamed.txt")), note);
-    let renamed_dirents = ok(vfs_readdir(docs, 0));
-    assert!(renamed_dirents
-        .iter()
-        .any(|entry| entry.get_name() == b"renamed.txt"));
-
-    ok(vfs_unlink(docs, b"renamed.txt"));
-    assert!(vfs_lookup(docs, b"renamed.txt").is_err());
-    ok(vfs_rmdir(root, b"docs"));
-
-    reset_vfs_state_for_test();
     reset_state();
 }

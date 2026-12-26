@@ -19,9 +19,6 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
-/// Maximum length of an ExoFS full path (in bytes, excluding null).
-/// Conforms to POSIX PATH_MAX = 4096.
-pub const PATH_MAX: usize = 4096;
 use core::fmt;
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -58,12 +55,6 @@ impl PathComponent {
         self.len as usize
     }
 
-    /// `true` if the component is empty (should never happen after validation).
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// `true` if the component is `.` (current directory).
     #[inline]
     pub fn is_dot(&self) -> bool {
@@ -76,36 +67,6 @@ impl PathComponent {
         self.as_bytes() == b".."
     }
 
-    /// `true` if the component is `.` or `..`.
-    #[inline]
-    pub fn is_special(&self) -> bool {
-        self.is_dot() || self.is_dotdot()
-    }
-
-    /// `&str` view of the component (guaranteed valid UTF-8 after validation).
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        // SAFETY: `validate_component` guarantees valid UTF-8.
-        unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
-    }
-
-    /// FNV-1a hash of the component (used by `PathIndex` for sorting).
-    pub fn fnv1a(&self) -> u64 {
-        fnv1a_hash(self.as_bytes())
-    }
-
-    /// Case-insensitive ASCII comparison (for Windows-compatible systems).
-    pub fn eq_ignore_ascii_case(&self, other: &PathComponent) -> bool {
-        let a = self.as_bytes();
-        let b = other.as_bytes();
-        if a.len() != b.len() {
-            return false;
-        }
-        a.iter()
-            .zip(b.iter())
-            .all(|(&x, &y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
-    }
-
     /// Constructs from pre-validated bytes (internal use).
     pub(crate) fn from_validated(bytes: &[u8]) -> Self {
         debug_assert!(!bytes.is_empty());
@@ -116,11 +77,6 @@ impl PathComponent {
             bytes: storage,
             len: bytes.len() as u16,
         }
-    }
-
-    /// Returns a copy in a fixed-size array (useful for BTreeMap keys).
-    pub fn to_fixed_bytes(&self) -> ([u8; NAME_MAX + 1], u16) {
-        (self.bytes, self.len)
     }
 }
 
@@ -180,17 +136,6 @@ pub fn validate_component(bytes: &[u8]) -> ExofsResult<PathComponent> {
     Ok(PathComponent::from_validated(bytes))
 }
 
-/// Validates a component without constructing the structure (fast check).
-pub fn is_valid_component(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > NAME_MAX {
-        return false;
-    }
-    if bytes.iter().any(|&b| b == b'/' || b == 0) {
-        return false;
-    }
-    core::str::from_utf8(bytes).is_ok()
-}
-
 // ── PathParser — iterative splitting (RECUR-01) ────────────────────────────────
 
 /// Iterative parser for a complete path.
@@ -238,15 +183,10 @@ impl<'a> PathParser<'a> {
     }
 
     /// `true` if the path is absolute (starts with `/`).
+    #[cfg(test)]
     #[inline]
     pub fn is_absolute(&self) -> bool {
         self.is_abs
-    }
-
-    /// `true` if all components have been produced.
-    #[inline]
-    pub fn is_finished(&self) -> bool {
-        self.done
     }
 
     /// Returns the next validated component, or `None` at the end of the path.
@@ -301,18 +241,6 @@ impl<'a> PathParser<'a> {
         }
         Ok(out)
     }
-
-    /// Returns the count of remaining slashes (estimate for depth).
-    pub fn remaining_depth(&self) -> usize {
-        if self.done {
-            return 0;
-        }
-        self.src[self.pos..]
-            .iter()
-            .filter(|&&b| b == b'/')
-            .count()
-            .saturating_add(1)
-    }
 }
 
 impl<'a> Iterator for PathParser<'a> {
@@ -344,15 +272,6 @@ impl PathComponentBuf {
         }
     }
 
-    /// Creates a pre-allocated buffer.
-    ///
-    /// # OOM-02
-    pub fn with_capacity(cap: usize) -> ExofsResult<Self> {
-        let mut v = Vec::new();
-        v.try_reserve(cap).map_err(|_| ExofsError::NoMemory)?;
-        Ok(Self { components: v })
-    }
-
     /// Parses a complete path and populates the buffer.
     pub fn from_path(path: &[u8]) -> ExofsResult<Self> {
         let mut parser = PathParser::new(path)?;
@@ -369,20 +288,10 @@ impl PathComponentBuf {
         Ok(())
     }
 
-    /// Pops the last component (semantic `..`).
-    pub fn pop(&mut self) {
-        self.components.pop();
-    }
-
     /// Number of components.
     #[inline]
     pub fn len(&self) -> usize {
         self.components.len()
-    }
-    /// `true` if no components.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
     }
     /// Slice view.
     #[inline]
@@ -470,28 +379,12 @@ impl PathComponentBuf {
 // ── Hash utilities ─────────────────────────────────────────────────────────────
 
 /// Fast FNV-1a hash (kernel-safe, zero allocation).
+#[cfg(test)]
 #[inline]
 pub fn fnv1a_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in data {
         h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Combined FNV-1a hash of two slices (e.g. namespace + component).
-#[inline]
-pub fn fnv1a_combine(a: &[u8], b: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &x in a {
-        h ^= x as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= b'/' as u64;
-    h = h.wrapping_mul(0x100000001b3);
-    for &x in b {
-        h ^= x as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
     h

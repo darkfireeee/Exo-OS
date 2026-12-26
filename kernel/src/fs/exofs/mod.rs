@@ -5,11 +5,8 @@
 
 pub mod cache;
 pub mod core;
-pub mod crypto;
 pub mod epoch;
-pub mod gc;
 mod lifecycle;
-pub mod objects;
 pub mod path;
 pub mod platform;
 pub mod posix_bridge;
@@ -23,6 +20,4 @@ pub mod test_support;
 #[cfg(test)]
 pub mod tests;
 
-pub use lifecycle::{
-    exofs_init, exofs_register_fs, exofs_shutdown, prepare_mount_device, unlock_encrypted_volume,
-};
+pub use lifecycle::exofs_init;

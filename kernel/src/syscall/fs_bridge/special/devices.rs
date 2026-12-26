@@ -6,7 +6,7 @@ use crate::syscall::fs_bridge::{
     exofs_to_bridge_error, fd_table_flags, install_process_fd, pseudo_blob_id, FsBridgeError, KernelFdKind, LinuxStat,
     PSEUDO_DEVICE_TAG,
 };
-use crate::syscall::validation::copy_to_user;
+use crate::syscall::validation::{copy_from_user, copy_to_user};
 
 /// Path, and number in the pseudo-blob: the same for everybody who opens it.
 const DEVICES: [(&[u8], u64); 5] =
@@ -69,7 +69,7 @@ pub fn read_device(blob: BlobId, buffer: u64, count: usize) -> Option<Result<i64
             let mut chunk = [0u8; 256];
             let size = chunk.len().min(count - done);
             if device == RANDOM {
-                crate::security::crypto::rng_fill(&mut chunk[..size]).map_err(|_| FsBridgeError::WouldBlock)?;
+                crate::security::crypto::rng_fill(&mut chunk[..size]);
             }
             copy_to_user((buffer + done as u64) as *mut u8, chunk.as_ptr(), size).map_err(|_| FsBridgeError::Fault)?;
             done += size;
@@ -78,6 +78,21 @@ pub fn read_device(blob: BlobId, buffer: u64, count: usize) -> Option<Result<i64
     })())
 }
 
-pub fn write_device(blob: BlobId, count: usize) -> Option<Result<i64, FsBridgeError>> {
-    device_of(blob).map(|device| if device == FULL { Err(FsBridgeError::NoSpace) } else { Ok(count as i64) })
+pub fn write_device(blob: BlobId, buffer: u64, count: usize) -> Option<Result<i64, FsBridgeError>> {
+    match device_of(blob)? {
+        FULL => Some(Err(FsBridgeError::NoSpace)),
+        // The generator takes the first bytes: enough for all that it can hold.
+        RANDOM if count != 0 => {
+            let mut input = [0u8; 256];
+            let size = input.len().min(count);
+            Some(match copy_from_user(input.as_mut_ptr(), buffer as *const u8, size) {
+                Ok(_) => {
+                    crate::security::crypto::rng_mix(&input[..size]);
+                    Ok(count as i64)
+                }
+                Err(_) => Err(FsBridgeError::Fault),
+            })
+        }
+        _ => Some(Ok(count as i64)),
+    }
 }

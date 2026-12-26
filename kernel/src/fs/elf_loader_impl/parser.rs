@@ -21,7 +21,6 @@ pub const PF_X: u32 = 0x1;
 pub const PF_W: u32 = 0x2;
 pub const PF_R: u32 = 0x4;
 pub const PHDR_SIZE: usize = 56;
-pub const DEFAULT_DYNAMIC_LOADER_PATH: &[u8] = b"/lib/ld-exo.so";
 
 const _: () = assert!(USER_ELF_BASE_MIN < USER_ELF_BASE_MAX);
 const _: () = assert!(USER_ELF_BASE_MIN == 0x0040_0000);
@@ -97,11 +96,6 @@ pub fn compute_et_dyn_span(data: &[u8]) -> Result<(u64, u64), ElfLoadError> {
         return Err(ElfLoadError::InvalidElf);
     }
     Ok((min_vaddr, max_vaddr))
-}
-
-#[inline]
-pub fn compute_et_dyn_min_vaddr(data: &[u8]) -> Result<u64, ElfLoadError> {
-    Ok(compute_et_dyn_span(data)?.0)
 }
 
 #[inline]
@@ -184,13 +178,6 @@ pub fn read_interpreter_path(data: &[u8]) -> Result<Option<InterpreterPath>, Elf
         i += 1;
     }
     Ok(None)
-}
-
-pub fn default_interpreter_path(path: &str) -> Result<Option<InterpreterPath>, ElfLoadError> {
-    if path.as_bytes() == DEFAULT_DYNAMIC_LOADER_PATH {
-        return Ok(None);
-    }
-    InterpreterPath::from_bytes(DEFAULT_DYNAMIC_LOADER_PATH).map(Some)
 }
 
 pub fn validate_user_segment_range(p_vaddr: u64, p_memsz: usize) -> Result<(), ElfLoadError> {

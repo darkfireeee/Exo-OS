@@ -2,7 +2,6 @@
 
 use core::mem::size_of;
 
-use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{read_user_typed, write_user_typed};
@@ -115,30 +114,10 @@ pub fn fs_unix_getsockopt(
             if user_len < size_of::<LinuxUcred>() {
                 return Err(FsBridgeError::Invalid);
             }
-            let peer = socket_peer_blob(entry.blob_id)?;
-            let cred = {
-                let meta = UNIX_SOCKET_META.lock();
-                if peer != BlobId([0u8; 32]) {
-                    meta.iter()
-                        .find(|m| m.blob_id == peer)
-                        .map(|m| LinuxUcred {
-                            pid: m.cred_pid as i32,
-                            uid: m.cred_uid,
-                            gid: m.cred_gid,
-                        })
-                        .unwrap_or(LinuxUcred {
-                            pid: pid as i32,
-                            uid: 0,
-                            gid: 0,
-                        })
-                } else {
-                    LinuxUcred {
-                        pid: 0,
-                        uid: u32::MAX,
-                        gid: u32::MAX,
-                    }
-                }
-            };
+            // Those of the moment when they met, even if it has gone since.
+            let known = UNIX_SOCKET_META.lock().iter().find(|meta| meta.blob_id == entry.blob_id).and_then(|meta| meta.peer);
+            let (peer, uid, gid) = known.unwrap_or((0, u32::MAX, u32::MAX));
+            let cred = LinuxUcred { pid: peer as i32, uid, gid };
             write_user_typed(optval, cred).map_err(|_| FsBridgeError::Fault)?;
             write_user_typed::<u32>(optlen_ptr, size_of::<LinuxUcred>() as u32)
                 .map_err(|_| FsBridgeError::Fault)?;

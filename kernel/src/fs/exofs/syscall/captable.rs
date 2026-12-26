@@ -70,7 +70,7 @@ pub fn object_id_of_blob(blob_id: &BlobId) -> u64 {
 }
 
 /// Grants the current process an ExoFS capability on `object_id` with `exofs_rights`
-/// (raw ExoFS bits). Idempotent: re-granting updates the rights.
+/// (raw ExoFS bits), besides those that it has for its other files on the same object.
 pub fn grant_object_cap(object_id: u64, exofs_rights: u32) -> Result<(), i64> {
     let pid = match caller_pid() {
         Some(p) => p,
@@ -78,26 +78,28 @@ pub fn grant_object_cap(object_id: u64, exofs_rights: u32) -> Result<(), i64> {
     };
     let pcb = PROCESS_REGISTRY.find_by_pid(Pid(pid)).ok_or(EPERM)?;
     pcb.cap_table
-        .grant(
+        .grant_more(
             cap_oid(object_id),
             Rights::from_bits_truncate(exofs_rights),
             CapObjectType::FileInode,
         )
-        .map(|_| ())
         .map_err(|_| EPERM)
 }
 
-/// Grants an ExoFS capability to an **explicit** PID (init bootstrap, delegation).
-pub fn grant_object_cap_to(pid: u32, object_id: u64, exofs_rights: u32) -> Result<(), i64> {
-    let pcb = PROCESS_REGISTRY.find_by_pid(Pid(pid)).ok_or(EPERM)?;
-    pcb.cap_table
-        .grant(
-            cap_oid(object_id),
-            Rights::from_bits_truncate(exofs_rights),
-            CapObjectType::FileInode,
-        )
-        .map(|_| ())
-        .map_err(|_| EPERM)
+/// A file of `pid` on this object is closed. With the last one go the rights: they came with it.
+pub fn object_closed(pid: u32, blob_id: &BlobId) {
+    let object = cap_oid(object_id_of_blob(blob_id));
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(pid)) else { return };
+    if !pcb.cap_table.check_object(object, Rights::from_bits_truncate(0), CapObjectType::FileInode) {
+        return;
+    }
+    let is_open = |handle: u64| {
+        u32::try_from(handle).is_ok_and(|handle| super::object_fd::OBJECT_TABLE.blob_id_of(handle).is_ok_and(|open| open == *blob_id))
+    };
+    if !pcb.files.lock().handles().any(is_open) {
+        // Another thread may have done it already.
+        let _ = pcb.cap_table.remove(object);
+    }
 }
 
 /// Verifies that the current process holds a `FileInode` capability on `object_id`
@@ -148,25 +150,10 @@ pub fn check_fd(fd: u32, cap: CapabilityType) -> Result<(), i64> {
     check_object_cap_fd(fd, required_right_for(cap))
 }
 
-/// Op on a resolved **blob_id** (path): checks the cap for the required right.
-#[inline]
-pub fn check_blob(blob_id: &BlobId, cap: CapabilityType) -> Result<(), i64> {
-    check_object_cap_blob(blob_id, required_right_for(cap))
-}
-
 /// **Global** op (gc/quota/snapshot/import): requires the cap on FS_ROOT.
 #[inline]
 pub fn check_root(cap: CapabilityType) -> Result<(), i64> {
     check_fs_root_cap(required_right_for(cap))
-}
-
-/// Releases an object's capability (close/delete). Best-effort.
-pub fn revoke_object_cap(object_id: u64) {
-    if let Some(pid) = caller_pid() {
-        if let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(pid)) {
-            let _ = pcb.cap_table.remove(cap_oid(object_id));
-        }
-    }
 }
 
 /// ExoFS rights granted on open, derived from POSIX open flags.

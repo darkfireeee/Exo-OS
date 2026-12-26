@@ -22,8 +22,6 @@ use alloc::vec::Vec;
 
 /// Maximum size of a single exofs_object_read() call.
 pub const READ_MAX_BYTES: usize = 8 * 1_024 * 1_024; // 8 MiB.
-/// Default heap-allocated read buffer size.
-pub const READ_BUF_DEFAULT: usize = 4_096; // 4 KiB, for small reads.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Optional extended arguments
@@ -225,26 +223,6 @@ pub fn sys_exofs_object_read(
         return e;
     }
 
-    // Zero-Trust: per-process MLS check (labels + trust state).
-    {
-        let tcb = crate::scheduler::core::switch::current_thread_raw();
-        let pid = if !tcb.is_null() {
-            unsafe { (*tcb).pid.0 }
-        } else {
-            0u32
-        };
-        let ctx = crate::security::zero_trust::context_for_caller(pid, 0);
-        if crate::security::zero_trust::verify_file_read(
-            &ctx,
-            crate::security::zero_trust::SecurityLabel::user_default(),
-            fd_u32 as u64,
-        )
-        .is_err()
-        {
-            return crate::syscall::errno::EACCES;
-        }
-    }
-
     // 3. Allocate the read buffer on the heap (RULE 10, OOM-02).
     let mut read_buf: Vec<u8> = Vec::new();
     read_buf
@@ -279,6 +257,7 @@ pub fn sys_exofs_object_read(
 
 /// Computes the number of bytes remaining in a blob from an offset.
 /// ARITH-02: saturating_sub.
+#[cfg(test)]
 #[inline]
 pub fn bytes_remaining(blob_size: u64, offset: u64) -> u64 {
     blob_size.saturating_sub(offset)
@@ -286,6 +265,7 @@ pub fn bytes_remaining(blob_size: u64, offset: u64) -> u64 {
 
 /// Computes the number of full pages contained in `bytes`.
 /// ARITH-02: checked_div.
+#[cfg(test)]
 #[inline]
 pub fn pages_in(bytes: u64, page_size: u64) -> u64 {
     if page_size == 0 {
@@ -296,6 +276,7 @@ pub fn pages_in(bytes: u64, page_size: u64) -> u64 {
 
 /// Aligns an offset up to `align` (power of 2).
 /// ARITH-02: checked_add + wrapping_sub + mask.
+#[cfg(test)]
 #[inline]
 pub fn align_up(offset: u64, align: u64) -> Option<u64> {
     if align == 0 {
@@ -420,125 +401,12 @@ pub struct ReadSegment {
 
 const _: () = assert!(core::mem::size_of::<ReadSegment>() == 24);
 
-/// Maximum number of scatter-read segments in a single call.
-pub const MAX_SCATTER_SEGMENTS: usize = 16;
-
-/// Performs a scatter-read on a single BlobId: multiple disjoint segments.
-///
-/// Returns the total number of bytes read.
-/// RECUR-01: while.
-/// OOM-02: try_reserve for the temporary buffer.
-pub fn scatter_read(blob_id: BlobId, segments: &[ReadSegment]) -> ExofsResult<u64> {
-    let n_segs = segments.len().min(MAX_SCATTER_SEGMENTS);
-    let mut total: u64 = 0u64;
-    let mut seg_idx = 0usize;
-
-    while seg_idx < n_segs {
-        let seg = &segments[seg_idx];
-        if seg.count == 0 || seg.buf_ptr == 0 {
-            seg_idx = seg_idx.wrapping_add(1);
-            continue;
-        }
-        let count = (seg.count as usize).min(READ_MAX_BYTES);
-
-        // Temporary buffer on the heap (OOM-02).
-        let mut tmp: Vec<u8> = Vec::new();
-        tmp.try_reserve(count).map_err(|_| ExofsError::NoMemory)?;
-        tmp.resize(count, 0u8);
-
-        let result = read_blob(blob_id, seg.offset, count, &mut tmp)?;
-        if result.bytes_read > 0 {
-            // Copy to userspace (RULE 9).
-            // SAFETY: security invariant verified by the calling function's preconditions.
-            unsafe {
-                super::validation::copy_to_user(
-                    seg.buf_ptr as *mut u8,
-                    tmp.as_ptr(),
-                    result.bytes_read,
-                )
-                .map_err(|_| ExofsError::IoError)?;
-            }
-            total = total.saturating_add(result.bytes_read as u64);
-        }
-        seg_idx = seg_idx.wrapping_add(1);
-    }
-    Ok(total)
-}
-
-/// Computes how many bytes can be read without exceeding the end of the blob.
-/// ARITH-02: checked_add, saturating_sub.
-#[inline]
-pub fn clamp_read_count(offset: u64, count: usize, blob_size: u64) -> usize {
-    if offset >= blob_size {
-        return 0;
-    }
-    let remaining = blob_size.saturating_sub(offset);
-    count.min(remaining as usize)
-}
-
-/// Checks whether an offset+count is valid for a blob of a given size.
-/// ARITH-02: checked_add.
-#[inline]
-pub fn is_range_valid(offset: u64, count: u64, blob_size: u64) -> bool {
-    if count == 0 {
-        return true;
-    }
-    offset
-        .checked_add(count)
-        .map(|end| end <= blob_size)
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests_extended {
     use super::*;
 
     #[test]
-    fn test_clamp_read_past_end() {
-        assert_eq!(clamp_read_count(900, 200, 1000), 100);
-    }
-
-    #[test]
-    fn test_clamp_read_at_end() {
-        assert_eq!(clamp_read_count(1000, 100, 1000), 0);
-    }
-
-    #[test]
-    fn test_clamp_read_within() {
-        assert_eq!(clamp_read_count(0, 100, 4096), 100);
-    }
-
-    #[test]
-    fn test_is_range_valid_ok() {
-        assert!(is_range_valid(0, 100, 4096));
-        assert!(is_range_valid(4090, 6, 4096));
-    }
-
-    #[test]
-    fn test_is_range_valid_overflow() {
-        assert!(!is_range_valid(u64::MAX - 10, 20, u64::MAX));
-    }
-
-    #[test]
-    fn test_is_range_valid_past_end() {
-        assert!(!is_range_valid(4090, 10, 4096));
-    }
-
-    #[test]
-    fn test_is_range_valid_zero_count() {
-        assert!(is_range_valid(9999, 0, 100)); // Zero count always valid.
-    }
-
-    #[test]
     fn test_read_segment_size() {
         assert_eq!(core::mem::size_of::<ReadSegment>(), 24);
-    }
-
-    #[test]
-    fn test_scatter_read_empty_segments() {
-        let blob = BlobId([0xCCu8; 32]);
-        let segs: &[ReadSegment] = &[];
-        let r = scatter_read(blob, segs).test_unwrap();
-        assert_eq!(r, 0);
     }
 }

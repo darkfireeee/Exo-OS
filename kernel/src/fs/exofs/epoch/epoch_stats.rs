@@ -5,7 +5,6 @@
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // =============================================================================
@@ -44,14 +43,6 @@ impl EpochRecoveryStats {
     pub fn inc_slot_magic_errors(&self) {
         self.slot_magic_errors.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-/// Non-atomic snapshot of epoch recovery statistics.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EpochRecoveryStatsSnapshot {
-    pub slot_io_errors: u64,
-    pub checksum_errors: u64,
-    pub slot_magic_errors: u64,
 }
 
 // =============================================================================
@@ -145,73 +136,6 @@ impl LatencyHistogram {
                     None
                 }
             });
-    }
-
-    /// Returns a snapshot of the histogram.
-    pub fn snapshot(&self) -> LatencyHistogramSnapshot {
-        let count = self.count.load(Ordering::Relaxed);
-        let total = self.total_cycles.load(Ordering::Relaxed);
-        let min_obs = self.min_cycles.load(Ordering::Relaxed);
-        let max_obs = self.max_cycles.load(Ordering::Relaxed);
-        let mut buckets = [0u64; LATENCY_BUCKETS];
-        for i in 0..LATENCY_BUCKETS {
-            buckets[i] = self.buckets[i].load(Ordering::Relaxed);
-        }
-        LatencyHistogramSnapshot {
-            buckets,
-            count,
-            avg_cycles: if count > 0 { total / count } else { 0 },
-            min_cycles: if min_obs == u64::MAX { 0 } else { min_obs },
-            max_cycles: max_obs,
-        }
-    }
-}
-
-/// Snapshot of a latency histogram.
-#[derive(Copy, Clone, Debug)]
-pub struct LatencyHistogramSnapshot {
-    /// Counters per bucket.
-    pub buckets: [u64; LATENCY_BUCKETS],
-    /// Total number of samples.
-    pub count: u64,
-    /// Average latency (cycles).
-    pub avg_cycles: u64,
-    /// Minimum observed latency (cycles).
-    pub min_cycles: u64,
-    /// Maximum observed latency (cycles).
-    pub max_cycles: u64,
-}
-
-impl LatencyHistogramSnapshot {
-    /// Returns the approximate P50 percentile (cycles).
-    pub fn p50_cycles(&self) -> u64 {
-        self.percentile_cycles(50)
-    }
-
-    /// Returns the approximate P99 percentile (cycles).
-    pub fn p99_cycles(&self) -> u64 {
-        self.percentile_cycles(99)
-    }
-
-    /// Computes an approximate percentile (0..100) by bucket interpolation.
-    pub fn percentile_cycles(&self, pct: u64) -> u64 {
-        if self.count == 0 {
-            return 0;
-        }
-        let target = self.count.saturating_mul(pct) / 100;
-        let mut cum = 0u64;
-        for (i, &cnt) in self.buckets.iter().enumerate() {
-            cum = cum.saturating_add(cnt);
-            if cum >= target {
-                // Return the bucket upper bound.
-                if i < LATENCY_BOUNDS_CYCLES.len() {
-                    return LATENCY_BOUNDS_CYCLES[i];
-                } else {
-                    return self.max_cycles;
-                }
-            }
-        }
-        self.max_cycles
     }
 }
 
@@ -346,10 +270,6 @@ impl EpochStats {
         self.commits_aborted.fetch_add(1, Ordering::Relaxed);
     }
     #[inline]
-    pub fn inc_forced_commits(&self) {
-        self.forced_commits.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
     pub fn inc_partial_commits(&self) {
         self.partial_commits.fetch_add(1, Ordering::Relaxed);
     }
@@ -377,25 +297,6 @@ impl EpochStats {
     pub fn add_objects_committed(&self, n: u64) {
         self.objects_committed.fetch_add(n, Ordering::Relaxed);
     }
-    #[inline]
-    pub fn add_objects_deleted(&self, n: u64) {
-        self.objects_deleted.fetch_add(n, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn add_objects_created(&self, n: u64) {
-        self.objects_created.fetch_add(n, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_objects_created(&self) {
-        self.objects_created.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_blobs_gc_eligible(&self) {
-        self.gc_objects_freed.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_objects_read(&self) { /* no dedicated counter */
-    }
 
     // ── Increments EpochRoot ───────────────────────────────────────────────
     #[inline]
@@ -405,10 +306,6 @@ impl EpochStats {
     #[inline]
     pub fn inc_roots_with_deletions(&self) {
         self.roots_with_deletions.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_root_page_errors(&self) {
-        self.root_page_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     // ── Increments recovery ────────────────────────────────────────────────
@@ -425,189 +322,10 @@ impl EpochStats {
         self.recovery.inc_slot_magic_errors();
     }
 
-    // ── Increments pins ───────────────────────────────────────────────────
-    #[inline]
-    pub fn inc_pins_acquired(&self) {
-        self.pins_acquired.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_pins_failed(&self) {
-        self.pins_failed.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn update_pin_max(&self, cur: u64) {
-        let _ = self
-            .pin_max_concurrent
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                if cur > old {
-                    Some(cur)
-                } else {
-                    None
-                }
-            });
-    }
-
-    // ── Increments snapshots ──────────────────────────────────────────────
-    #[inline]
-    pub fn inc_snapshots_created(&self) {
-        self.snapshots_created.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_snapshots_deleted(&self) {
-        self.snapshots_deleted.fetch_add(1, Ordering::Relaxed);
-    }
-
-    // ── Increments writeback ──────────────────────────────────────────────
-    #[inline]
-    pub fn inc_writeback_timer_flush(&self) {
-        self.writeback_timer_flushes.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_writeback_pressure_flush(&self) {
-        self.writeback_pressure_flushes
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn inc_writeback_full_flush(&self) {
-        self.writeback_full_flushes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    // ── Increments GC ─────────────────────────────────────────────────────
-    #[inline]
-    pub fn inc_gc_cycles(&self) {
-        self.gc_cycles.fetch_add(1, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn add_gc_epochs_collected(&self, n: u64) {
-        self.gc_epochs_collected.fetch_add(n, Ordering::Relaxed);
-    }
-    #[inline]
-    pub fn add_gc_objects_freed(&self, n: u64) {
-        self.gc_objects_freed.fetch_add(n, Ordering::Relaxed);
-    }
-
     // ── Latency ───────────────────────────────────────────────────────────
     #[inline]
     pub fn record_commit_cycles(&self, cycles: u64) {
         self.commit_latency.record(cycles);
-    }
-
-    // ── Instant snapshot ───────────────────────────────────────────────────
-    /// Takes a non-blocking snapshot of all counters.
-    pub fn snapshot(&self) -> EpochStatsSnapshot {
-        EpochStatsSnapshot {
-            commits_ok: self.commits_ok.load(Ordering::Relaxed),
-            commits_aborted: self.commits_aborted.load(Ordering::Relaxed),
-            forced_commits: self.forced_commits.load(Ordering::Relaxed),
-            partial_commits: self.partial_commits.load(Ordering::Relaxed),
-            barriers_data: self.barriers_data.load(Ordering::Relaxed),
-            barriers_root: self.barriers_root.load(Ordering::Relaxed),
-            barriers_record: self.barriers_record.load(Ordering::Relaxed),
-            barrier_failures: self.barrier_failures.load(Ordering::Relaxed),
-            objects_committed: self.objects_committed.load(Ordering::Relaxed),
-            objects_deleted: self.objects_deleted.load(Ordering::Relaxed),
-            objects_created: self.objects_created.load(Ordering::Relaxed),
-            chained_root_pages: self.chained_root_pages.load(Ordering::Relaxed),
-            roots_with_deletions: self.roots_with_deletions.load(Ordering::Relaxed),
-            root_page_errors: self.root_page_errors.load(Ordering::Relaxed),
-            recovery_slot_io_errors: self.recovery.slot_io_errors.load(Ordering::Relaxed),
-            recovery_checksum_errors: self.recovery.checksum_errors.load(Ordering::Relaxed),
-            slot_magic_errors: self.recovery.slot_magic_errors.load(Ordering::Relaxed),
-            gc_epochs_collected: self.gc_epochs_collected.load(Ordering::Relaxed),
-            gc_objects_freed: self.gc_objects_freed.load(Ordering::Relaxed),
-            gc_cycles: self.gc_cycles.load(Ordering::Relaxed),
-            snapshots_created: self.snapshots_created.load(Ordering::Relaxed),
-            pins_acquired: self.pins_acquired.load(Ordering::Relaxed),
-            commit_latency: self.commit_latency.snapshot(),
-            recovery: EpochRecoveryStatsSnapshot {
-                slot_io_errors: self.recovery.slot_io_errors.load(Ordering::Relaxed),
-                checksum_errors: self.recovery.checksum_errors.load(Ordering::Relaxed),
-                slot_magic_errors: self.recovery.slot_magic_errors.load(Ordering::Relaxed),
-            },
-        }
-    }
-
-    /// Health score of the epoch subsystem (0 = dead, 100 = perfect).
-    pub fn health_score(&self) -> u8 {
-        let snp = self.snapshot();
-        let total = snp.commits_ok.saturating_add(snp.commits_aborted);
-        if total == 0 {
-            return 100; // No commits yet.
-        }
-        let abort_pct = snp.commits_aborted.saturating_mul(100) / total;
-        let partial = snp.partial_commits;
-        if partial > 0 {
-            return 0; // Partial commits = critical.
-        }
-        if abort_pct > 50 {
-            return 20;
-        }
-        if abort_pct > 20 {
-            return 50;
-        }
-        if abort_pct > 5 {
-            return 75;
-        }
-        if snp.barrier_failures > 0 {
-            return 80;
-        }
-        100
-    }
-}
-
-/// Snapshot of epoch counters (non-atomic, for display).
-#[derive(Clone, Debug)]
-pub struct EpochStatsSnapshot {
-    pub commits_ok: u64,
-    pub commits_aborted: u64,
-    pub forced_commits: u64,
-    pub partial_commits: u64,
-    pub barriers_data: u64,
-    pub barriers_root: u64,
-    pub barriers_record: u64,
-    pub barrier_failures: u64,
-    pub objects_committed: u64,
-    pub objects_deleted: u64,
-    pub objects_created: u64,
-    pub chained_root_pages: u64,
-    pub roots_with_deletions: u64,
-    pub root_page_errors: u64,
-    pub recovery_slot_io_errors: u64,
-    pub recovery_checksum_errors: u64,
-    pub slot_magic_errors: u64,
-    pub gc_epochs_collected: u64,
-    pub gc_objects_freed: u64,
-    pub gc_cycles: u64,
-    pub snapshots_created: u64,
-    pub pins_acquired: u64,
-    pub commit_latency: LatencyHistogramSnapshot,
-    /// Recovery sub-snapshot (for access via `.recovery.xxx`).
-    pub recovery: EpochRecoveryStatsSnapshot,
-}
-
-impl fmt::Display for EpochStatsSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "EpochStats{{ ok={} abort={} partial={} bars=[{}/{}/{}] \
-             objs=[+{} ~{} -{}/gc:{}] latency=[avg={} p99={}] \
-             recovery=[io_err={} cksum={} magic={}] }}",
-            self.commits_ok,
-            self.commits_aborted,
-            self.partial_commits,
-            self.barriers_data,
-            self.barriers_root,
-            self.barriers_record,
-            self.objects_created,
-            self.objects_committed,
-            self.objects_deleted,
-            self.gc_objects_freed,
-            self.commit_latency.avg_cycles,
-            self.commit_latency.p99_cycles(),
-            self.recovery_slot_io_errors,
-            self.recovery_checksum_errors,
-            self.slot_magic_errors,
-        )
     }
 }
 

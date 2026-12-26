@@ -109,6 +109,7 @@ impl EvictionPolicy {
     }
 
     /// `true` if blob is tracked.
+    #[cfg(test)]
     pub fn contains(&self, blob: &BlobId) -> bool {
         self.entries.contains_key(blob)
     }
@@ -186,22 +187,23 @@ impl EvictionPolicy {
 
     // ── Statistics ────────────────────────────────────────────────────────────
 
+    #[cfg(test)]
     pub fn n_entries(&self) -> usize {
         self.n_entries
     }
+    #[cfg(test)]
     pub fn total_size(&self) -> u64 {
         self.total_size
     }
-    pub fn algorithm(&self) -> EvictionAlgorithm {
-        self.algorithm
-    }
 
     /// Returns the N coldest entries (lowest frequency).
+    #[cfg(test)]
     pub fn coldest_n(&self, n: usize) -> Vec<BlobId> {
         self.pick_lfu(n)
     }
 
     /// Returns the N hottest entries (highest frequency).
+    #[cfg(test)]
     pub fn hottest_n(&self, n: usize) -> Vec<BlobId> {
         let mut scored: Vec<(u64, BlobId)> =
             self.entries.iter().map(|(k, v)| (v.freq, *k)).collect();
@@ -210,13 +212,9 @@ impl EvictionPolicy {
     }
 
     /// Accesses the frequency of an entry.
+    #[cfg(test)]
     pub fn freq_of(&self, blob: &BlobId) -> Option<u64> {
         self.entries.get(blob).map(|m| m.freq)
-    }
-
-    /// Accesses the access order of an entry.
-    pub fn access_order_of(&self, blob: &BlobId) -> Option<u64> {
-        self.entries.get(blob).map(|m| m.access_order)
     }
 
     // ── Private ───────────────────────────────────────────────────────────────

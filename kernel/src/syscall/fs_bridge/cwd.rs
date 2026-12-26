@@ -6,24 +6,12 @@ use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use core::sync::atomic::Ordering;
 use spin::Mutex as SpinMutex;
 
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
-use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
-use crate::ipc::core::types::{EndpointId, IpcError};
-use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
+use crate::fs::exofs::core::BlobId;
+use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
+use crate::syscall::validation::{copy_to_user, read_user_typed, write_user_typed};
 
 static DIR_PATHS: SpinMutex<Option<alloc::collections::BTreeMap<BlobId, Vec<u8>>>> = SpinMutex::new(None);
 
@@ -240,4 +228,3 @@ pub fn fs_setrlimit(resource: u32, rlim_ptr: u64, pid: u32) -> Result<i64, FsBri
     }
     Ok(0)
 }
-

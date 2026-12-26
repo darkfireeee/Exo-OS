@@ -6,9 +6,7 @@
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::error::ExofsError;
 use crate::fs::exofs::platform::boot_trace_pair;
-use crate::fs::exofs::posix_bridge;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
-use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
 use crate::rust_core::sync::atomic::{AtomicBool, Ordering};
 use crate::scheduler::core::task::Priority;
@@ -24,31 +22,6 @@ macro_rules! log_kernel {
 /// Global ExoFS module state — initialized once at boot.
 static EXOFS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Unlocks the ExoFS volume if encrypted, installing the volume key derived
-/// from `passphrase` via shared `exo-fscrypt`.
-pub fn unlock_encrypted_volume(passphrase: &[u8]) -> Result<bool, ExofsError> {
-    use crate::fs::exofs::crypto::at_rest;
-    use crate::fs::exofs::storage::superblock::{ExoSuperblockDisk, SUPERBLOCK_DISK_SIZE};
-    use crate::fs::exofs::storage::virtio_adapter;
-
-    if !virtio_adapter::has_global_disk() {
-        return Ok(false);
-    }
-    let block_size = virtio_adapter::with_global_disk(|d| Ok(d.block_size()))? as usize;
-    let read_len = block_size.max(SUPERBLOCK_DISK_SIZE);
-    let mut block = alloc::vec![0u8; read_len];
-    virtio_adapter::with_global_disk(|d| d.read_block(0, &mut block[..block_size]))?;
-    let sb = ExoSuperblockDisk::from_bytes(&block[..SUPERBLOCK_DISK_SIZE])?;
-    if !sb.is_encrypted() {
-        return Ok(false);
-    }
-    let wrapped = sb
-        .wrapped_volume_key()
-        .ok_or(ExofsError::CorruptedStructure)?;
-    at_rest::install_volume_key_from_wrapped(&wrapped, passphrase)?;
-    Ok(true)
-}
-
 #[inline(always)]
 fn fsdbg(tag: u8) {
     boot_trace_pair(b'#', tag);
@@ -63,7 +36,10 @@ fn fsdbg(tag: u8) {
 /// `Err(ExofsError::InvalidSize)` so no subsequent ExoFS I/O can touch the
 /// raw disk (including its GPT header/table at LBA 0..33).
 pub fn prepare_mount_device() -> Result<Option<u64>, ExofsError> {
-    if let Err(err) = crate::fs::exofs::storage::partition_scan::resolve_exofs_partition() {
+    // The key is asked for between the two: the blocks of an encrypted volume are numbered from its start.
+    let found = crate::fs::exofs::storage::partition_scan::resolve_exofs_partition()
+        .and_then(|_| crate::fs::exofs_hal::encrypted_disk::unlock_root());
+    if let Err(err) = found {
         crate::fs::exofs_hal::virtio_adapter::unregister_global_disk();
         return Err(err);
     }
@@ -105,12 +81,8 @@ pub fn exofs_init() -> Result<(), ExofsError> {
     boot_recovery_sequence().map_err(|_| ExofsError::RecoveryFailed)?;
     fsdbg(b'3');
 
-    // Phase 3: POSIX compatibility layer initialization & process hooks
-    posix_bridge::posix_bridge_init()?;
+    // Phase 3: process hooks
     fsdbg(b'4');
-    crate::process::lifecycle::exit::register_vfs_close_all_pid_hook(
-        posix_bridge::vfs_close_all_pid,
-    );
     crate::process::lifecycle::exec::register_close_exec_handles_hook(
         crate::syscall::fs_bridge::close_exec_handles_for_pid,
     );
@@ -206,26 +178,4 @@ fn register_storage_flush_barrier() {
     crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn(
         crate::fs::exofs_hal::virtio_adapter::flush_global_disk,
     );
-}
-
-/// Registers ExoFS in the kernel VFS table.
-pub fn exofs_register_fs() -> Result<(), ExofsError> {
-    posix_bridge::vfs_compat::register_exofs_vfs_ops()
-}
-
-/// Clean unmount: flush epoch, await GC, sync superblock.
-pub fn exofs_shutdown() -> Result<(), ExofsError> {
-    if !EXOFS_INITIALIZED.load(Ordering::Acquire) {
-        return Ok(());
-    }
-
-    let mapped = collect_mapped_changes();
-    // A commit already running may have started before the last changes: wait for it,
-    // then save the rest.
-    let _ = commit_and_wait()?;
-    mapped?;
-
-    EXOFS_INITIALIZED.store(false, Ordering::Release);
-    log_kernel!("[exofs] arrêt propre effectué");
-    Ok(())
 }

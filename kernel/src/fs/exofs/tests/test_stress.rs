@@ -16,8 +16,7 @@ use super::support::{
 };
 use crate::fs::exofs::cache::blob_cache::BlobCache;
 use crate::fs::exofs::core::{BlobId, DiskOffset, EpochId, ExofsError};
-use crate::fs::exofs::storage::blob_reader::{BlobReader, BlobVerifyMode};
-use crate::fs::exofs::storage::blob_writer::{BlobWriter, BlobWriterConfig};
+
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -184,137 +183,6 @@ fn stress_cache_overwrite_1000_same_key() {
         1,
         "une seule entrée doit exister pour la même clé"
     );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SECTION 2 — High volume: Blob writer/reader
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn stress_256_blob_roundtrips_varied_sizes() {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-
-    let disk: RefCell<BTreeMap<u64, Vec<u8>>> = RefCell::new(BTreeMap::new());
-    let next_off = RefCell::new(8192u64);
-    let mut rng = Xorshift32::new(0x1234_5678);
-    let cfg = BlobWriterConfig::new(EpochId(1)).verify();
-
-    let mut records: Vec<(_, Vec<u8>)> = Vec::new();
-
-    for i in 0..256usize {
-        let size = rng.next_range(64, 4096);
-        let mut data = alloc::vec![0u8; size];
-        rng.fill(&mut data);
-
-        let result = ok(BlobWriter::write_blob(
-            &data,
-            &cfg,
-            |blocks| {
-                let mut n = next_off.borrow_mut();
-                let base = *n;
-                *n = n.saturating_add(blocks.saturating_mul(4096));
-                Ok(DiskOffset(base))
-            },
-            |off, buf| {
-                disk.borrow_mut().insert(off.0, buf.to_vec());
-                Ok(buf.len())
-            },
-            |_| None,
-        ));
-
-        records.push((result, data));
-
-        if i % 32 == 0 {
-            // Intermediate verification
-            for (r, expected) in &records {
-                let read = ok(BlobReader::read_blob(
-                    r.offset,
-                    |off, len| {
-                        disk.borrow()
-                            .get(&off.0)
-                            .cloned()
-                            .ok_or(ExofsError::IoError)
-                            .and_then(|b| {
-                                if b.len() >= len {
-                                    Ok(b[..len].to_vec())
-                                } else {
-                                    Err(ExofsError::IoError)
-                                }
-                            })
-                    },
-                    BlobVerifyMode::Full,
-                ));
-                assert_eq!(
-                    &read.data, expected,
-                    "intégrité intermédiaire échouée à i={i}"
-                );
-            }
-        }
-    }
-
-    // Final verification of all blobs
-    for (r, expected) in &records {
-        let read = ok(BlobReader::read_blob(
-            r.offset,
-            |off, len| {
-                disk.borrow()
-                    .get(&off.0)
-                    .cloned()
-                    .ok_or(ExofsError::IoError)
-                    .and_then(|b| {
-                        if b.len() >= len {
-                            Ok(b[..len].to_vec())
-                        } else {
-                            Err(ExofsError::IoError)
-                        }
-                    })
-            },
-            BlobVerifyMode::Full,
-        ));
-        assert_eq!(&read.data, expected);
-        assert!(read.id_verified);
-    }
-}
-
-#[test]
-fn stress_blob_ids_are_all_unique() {
-    use std::cell::RefCell;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let disk: RefCell<BTreeMap<u64, Vec<u8>>> = RefCell::new(BTreeMap::new());
-    let next_off = RefCell::new(4096u64);
-    let cfg = BlobWriterConfig::new(EpochId(99));
-    let mut seen_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut rng = Xorshift32::new(0xABCD_EF01);
-
-    for _ in 0..200 {
-        let size = rng.next_range(32, 1024);
-        let mut data = alloc::vec![0u8; size];
-        rng.fill(&mut data);
-
-        let result = ok(BlobWriter::write_blob(
-            &data,
-            &cfg,
-            |blocks| {
-                let mut n = next_off.borrow_mut();
-                let base = *n;
-                *n = n.saturating_add(blocks.saturating_mul(4096));
-                Ok(DiskOffset(base))
-            },
-            |off, buf| {
-                disk.borrow_mut().insert(off.0, buf.to_vec());
-                Ok(buf.len())
-            },
-            |_| None,
-        ));
-
-        assert!(
-            seen_ids.insert(result.blob_id.0),
-            "collision de BlobId détectée : {:?}",
-            result.blob_id
-        );
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -733,46 +601,4 @@ fn stress_write_verify_under_cache_pressure() {
     }
 
     reset_state();
-}
-
-#[test]
-fn stress_blob_id_collision_resistance() {
-    use std::cell::RefCell;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let disk: RefCell<BTreeMap<u64, Vec<u8>>> = RefCell::new(BTreeMap::new());
-    let next_off = RefCell::new(4096u64);
-    let cfg = BlobWriterConfig::new(EpochId(7));
-    let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut rng = Xorshift32::new(0xC011_1510);
-
-    // 500 blobs of varying size/content — zero collisions expected (Blake3)
-    for _ in 0..500 {
-        let size = rng.next_range(1, 2048);
-        let mut data = alloc::vec![0u8; size];
-        rng.fill(&mut data);
-
-        let result = ok(BlobWriter::write_blob(
-            &data,
-            &cfg,
-            |blocks| {
-                let mut n = next_off.borrow_mut();
-                let base = *n;
-                *n = n.saturating_add(blocks.saturating_mul(4096));
-                Ok(DiskOffset(base))
-            },
-            |off, buf| {
-                disk.borrow_mut().insert(off.0, buf.to_vec());
-                Ok(buf.len())
-            },
-            |_| None,
-        ));
-
-        assert!(
-            seen.insert(result.blob_id.0),
-            "COLLISION Blake3 détectée — impossible en usage normal"
-        );
-    }
-
-    assert_eq!(seen.len(), 500, "500 blobs doivent avoir 500 IDs uniques");
 }

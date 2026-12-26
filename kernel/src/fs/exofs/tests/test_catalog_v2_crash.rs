@@ -17,7 +17,6 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{
     BlobId, DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, ObjectId,
 };
-use crate::fs::exofs::crypto::at_rest;
 use crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn;
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
@@ -74,7 +73,7 @@ fn reset_ram_state() {
     OBJECT_STORE.reset_all();
     reset_epoch_counter();
     crate::syscall::fs_bridge::forget_ram_state();
-    crate::fs::elf_loader_impl::registry::forget_elf_blobs();
+    crate::fs::elf_loader_impl::cache::forget_all();
 }
 
 pub(super) fn simulate_reboot() {
@@ -356,32 +355,6 @@ fn write_raw_blocks(start_lba: u64, data: &[u8], block_size: usize) {
         device.flush()
     })
     .expect("write_raw_blocks failed");
-}
-
-/// Writes `plaintext` blocks directly to disk for `blob_id`, applying at-rest
-/// encryption when active in `cfg(test)` so `load_blob_data_if_available` reads
-/// back the exact `plaintext`.
-fn write_blob_blocks_plaintext(
-    blob_id: &BlobId,
-    start_lba: u64,
-    plaintext: &[u8],
-    block_size: usize,
-) {
-    assert_eq!(plaintext.len() % block_size, 0);
-    let mut on_disk = plaintext.to_vec();
-    if let Some(key) = at_rest::blob_at_rest_key(blob_id) {
-        let mut off = 0usize;
-        while off < on_disk.len() {
-            at_rest::xor_block(
-                &key,
-                blob_id,
-                off as u64,
-                &mut on_disk[off..off + block_size],
-            );
-            off += block_size;
-        }
-    }
-    write_raw_blocks(start_lba, &on_disk, block_size);
 }
 
 fn write_raw_v1_catalog(
@@ -901,7 +874,7 @@ fn test_v1_conversion_crash_matrix() {
     for i in 0..10u64 {
         let id = test_blob_id(1100 + i);
         let data = make_payload(1100 + i, 1, 1);
-        write_blob_blocks_plaintext(&id, lba, &data, BS_4K_USIZE);
+        write_raw_blocks(lba, &data, BS_4K_USIZE);
         mappings.push((
             id,
             PersistedBlobMapping { checksum: 0,
@@ -958,7 +931,7 @@ fn test_v1_conversion_pending_zeros() {
     // Part A: Legacy v1 disk WITH a zero-pending marker in slot C (resumed at boot).
     let keep_id = test_blob_id(1201);
     let keep_data = make_payload(1201, 1, 1);
-    write_blob_blocks_plaintext(&keep_id, 2048, &keep_data, BS_4K_USIZE);
+    write_raw_blocks(2048, &keep_data, BS_4K_USIZE);
     write_raw_blocks(SLOT_C_LBA_16_MIB, &vec![0xBBu8; BS_4K_USIZE], BS_4K_USIZE);
 
     let marker_id = zero_pending_marker_for_lba(SLOT_C_LBA_16_MIB);
@@ -1014,7 +987,7 @@ fn test_v1_conversion_pending_zeros() {
     let legacy_id = test_blob_id(1202);
     let legacy_old = make_payload(1202, 1, 1);
     let legacy_new = make_payload(1202, 1, 2);
-    write_blob_blocks_plaintext(&legacy_id, SLOT_C_LBA_16_MIB, &legacy_old, BS_4K_USIZE);
+    write_raw_blocks(SLOT_C_LBA_16_MIB, &legacy_old, BS_4K_USIZE);
     write_raw_v1_catalog(
         &[(
             legacy_id,
@@ -1095,8 +1068,8 @@ fn test_copy_selection_a_newer() {
     let id_b = test_blob_id(1402);
     let data_a = make_payload(1401, 1, 1);
     let data_b = make_payload(1402, 1, 1);
-    write_blob_blocks_plaintext(&id_a, 2048, &data_a, BS_4K_USIZE);
-    write_blob_blocks_plaintext(&id_b, 2049, &data_b, BS_4K_USIZE);
+    write_raw_blocks(2048, &data_a, BS_4K_USIZE);
+    write_raw_blocks(2049, &data_b, BS_4K_USIZE);
 
     let map_a = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
@@ -1147,8 +1120,8 @@ fn test_copy_selection_b_newer() {
     let id_b = test_blob_id(1502);
     let data_a = make_payload(1501, 1, 1);
     let data_b = make_payload(1502, 1, 1);
-    write_blob_blocks_plaintext(&id_a, 2048, &data_a, BS_4K_USIZE);
-    write_blob_blocks_plaintext(&id_b, 2049, &data_b, BS_4K_USIZE);
+    write_raw_blocks(2048, &data_a, BS_4K_USIZE);
+    write_raw_blocks(2049, &data_b, BS_4K_USIZE);
 
     let map_a = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,
@@ -1199,8 +1172,8 @@ fn test_copy_newest_damaged() {
     let id_b = test_blob_id(1602);
     let data_a = make_payload(1601, 1, 1);
     let data_b = make_payload(1602, 1, 1);
-    write_blob_blocks_plaintext(&id_a, 2048, &data_a, BS_4K_USIZE);
-    write_blob_blocks_plaintext(&id_b, 2049, &data_b, BS_4K_USIZE);
+    write_raw_blocks(2048, &data_a, BS_4K_USIZE);
+    write_raw_blocks(2049, &data_b, BS_4K_USIZE);
 
     let map_a = PersistedBlobMapping { checksum: 0,
         base_lba: 2048,

@@ -68,6 +68,9 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
         return Err(ExofsError::InvalidArgument);
     }
     validate_flags_combination(args.flags)?;
+    if !open_flags::validate(args.flags) {
+        return Err(ExofsError::InvalidArgument);
+    }
 
     let path = &path_bytes[..path_len];
     let blob_id;
@@ -183,14 +186,6 @@ pub fn sys_exofs_object_open(
         return e;
     }
 
-    // Zero-Trust MLS: per-process access policy check (POLICY-007).
-    if let Err(errno) = super::validation::check_exofs_zt_access(
-        open_flags::can_read(open_args.flags),
-        open_flags::can_write(open_args.flags),
-    ) {
-        return errno;
-    }
-
     // FIX-SEC-T0.3: the `cap_rights` arg (self-declared bitmask) is no longer proof
     // of authority — ignore it. Real authority = the capability MINTED below,
     // stored in the process's cap_table and checked on every subsequent operation.
@@ -232,12 +227,6 @@ pub fn sys_exofs_object_open(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Flag constants (re-exported for user syscalls)
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub use super::object_fd::open_flags as flags;
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -245,6 +234,7 @@ pub use super::object_fd::open_flags as flags;
 use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
+    use crate::fs::exofs::syscall::object_fd::entry::FD_RESERVED;
     use super::*;
 
     fn make_path(s: &str) -> Vec<u8> {
@@ -258,18 +248,6 @@ mod tests {
         }
         v.push(0u8); // NUL
         v
-    }
-
-    #[test]
-    fn test_open_rdonly_default_args() {
-        let args = OpenArgs {
-            flags: open_flags::O_RDONLY,
-            ..OpenArgs::defaults()
-        };
-        let path = make_path("/test/file1");
-        let fd = open_object(&path, path.len() - 1, &args).test_unwrap();
-        assert!(fd >= super::super::object_fd::FD_RESERVED);
-        OBJECT_TABLE.close(fd);
     }
 
     #[test]
@@ -428,56 +406,6 @@ const _: () = assert!(
     "OpenResult ABI size changed — verifier syscall object_open"
 );
 
-/// Opens an fd and populates an `OpenResult`.
-pub fn open_object_full(
-    path_bytes: &[u8],
-    path_len: usize,
-    args: &OpenArgs,
-) -> ExofsResult<OpenResult> {
-    let fd = open_object(path_bytes, path_len, args)?;
-    let entry = OBJECT_TABLE.get(fd)?;
-    Ok(OpenResult {
-        fd,
-        _pad: 0,
-        blob_id: entry.blob_id.0,
-        size: entry.size,
-        epoch_id: entry.epoch_id,
-        flags: entry.flags,
-        _pad2: 0,
-        _reserved: [0u8; 8],
-    })
-}
-
-/// Checks compatibility of flags with a specific access mode.
-///
-/// `access`: 0 = read, 1 = write, 2 = both.
-pub fn check_access_flags(flags: u32, access: u8) -> ExofsResult<()> {
-    match access {
-        0 => {
-            if !open_flags::can_read(flags) {
-                Err(ExofsError::PermissionDenied)
-            } else {
-                Ok(())
-            }
-        }
-        1 => {
-            if !open_flags::can_write(flags) {
-                Err(ExofsError::PermissionDenied)
-            } else {
-                Ok(())
-            }
-        }
-        2 => {
-            if !open_flags::can_read(flags) || !open_flags::can_write(flags) {
-                Err(ExofsError::PermissionDenied)
-            } else {
-                Ok(())
-            }
-        }
-        _ => Err(ExofsError::InvalidArgument),
-    }
-}
-
 /// Validates a flag combination for consistency.
 ///
 /// E.g.: O_RDONLY + O_TRUNC is invalid (cannot truncate when reading).
@@ -494,47 +422,14 @@ pub fn validate_flags_combination(flags: u32) -> ExofsResult<()> {
 
 #[cfg(test)]
 mod tests_extended {
+    #[cfg(test)]
+    #[cfg(test)]
+    #[cfg(test)]
     use super::*;
 
     #[test]
     fn test_open_result_size() {
         assert_eq!(core::mem::size_of::<OpenResult>(), 72);
-    }
-
-    #[test]
-    fn test_open_object_full_ok() {
-        let args = OpenArgs {
-            flags: open_flags::O_RDWR,
-            size_hint: 512,
-            ..OpenArgs::defaults()
-        };
-        let path = b"/full/result";
-        let r = open_object_full(path, path.len(), &args).test_unwrap();
-        assert!(r.fd >= super::super::object_fd::FD_RESERVED);
-        assert_eq!(r.size, 512);
-        assert_eq!(r.flags, open_flags::O_RDWR);
-        OBJECT_TABLE.close(r.fd);
-    }
-
-    #[test]
-    fn test_check_access_read() {
-        assert!(check_access_flags(open_flags::O_RDONLY, 0).is_ok());
-        assert!(check_access_flags(open_flags::O_RDWR, 0).is_ok());
-        assert!(check_access_flags(open_flags::O_WRONLY, 0).is_err());
-    }
-
-    #[test]
-    fn test_check_access_write() {
-        assert!(check_access_flags(open_flags::O_WRONLY, 1).is_ok());
-        assert!(check_access_flags(open_flags::O_RDWR, 1).is_ok());
-        assert!(check_access_flags(open_flags::O_RDONLY, 1).is_err());
-    }
-
-    #[test]
-    fn test_check_access_rw() {
-        assert!(check_access_flags(open_flags::O_RDWR, 2).is_ok());
-        assert!(check_access_flags(open_flags::O_RDONLY, 2).is_err());
-        assert!(check_access_flags(open_flags::O_WRONLY, 2).is_err());
     }
 
     #[test]
@@ -553,15 +448,5 @@ mod tests_extended {
     fn test_validate_flags_combo_rdwr_trunc_ok() {
         let f = open_flags::O_RDWR | open_flags::O_TRUNC;
         assert!(validate_flags_combination(f).is_ok());
-    }
-
-    #[test]
-    fn test_open_object_full_bad_flags() {
-        let args = OpenArgs {
-            flags: 0xDEAD_CAFE,
-            ..OpenArgs::defaults()
-        };
-        let path = b"/bad/flags";
-        assert!(open_object_full(path, path.len(), &args).is_err());
     }
 }

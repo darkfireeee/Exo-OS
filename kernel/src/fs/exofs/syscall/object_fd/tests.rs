@@ -1,5 +1,7 @@
 //! # fs/exofs/syscall/object_fd/tests.rs — Descriptor table unit tests
 
+use crate::fs::exofs::syscall::object_fd::entry::FD_RESERVED;
+use crate::fs::exofs::syscall::object_fd::table::ObjectFdTable;
 use super::*;
 use crate::fs::exofs::core::types::BlobId;
 

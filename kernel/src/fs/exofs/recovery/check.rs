@@ -315,6 +315,7 @@ impl Check {
         };
     }
 
+    #[cfg(test)]
     pub fn totals(&self) -> Totals {
         self.totals
     }
@@ -420,7 +421,6 @@ mod tests {
     use crate::fs::exofs::syscall::object_fd::open_flags;
     use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
     use crate::fs::exofs::syscall::object_store::lookup_mapping;
-    use crate::fs::exofs::test_support::TestUnwrapExt;
     use crate::fs::exofs::tests::support::{install_mock_disk, reset_state, MockBlockDevice};
     use crate::syscall::fs_bridge::path_ops::resolution::path_entry;
     use crate::syscall::fs_bridge::{fs_close, fs_mkdir, fs_open, fs_read, fs_write};
@@ -653,6 +653,31 @@ mod tests {
         assert!(path_entry(b"/d1/e0/file4").is_err());
         assert_eq!(good_files(), 23);
         drop(disk);
+        reset_state();
+    }
+
+    /// Neither copy is good as a whole, but each content has its identifier in one of them.
+    #[test]
+    fn an_identifier_that_is_damaged_in_one_copy_is_taken_from_the_other() {
+        const HEADER: usize = 72;
+        const ENTRY: usize = 64;
+        let disk = disk();
+        let bytes = disk.snapshot_storage();
+        let mut tried = 0;
+        for (bad, other) in [(COPIES[0], COPIES[1]), (COPIES[1], COPIES[0])] {
+            for entry in (bad * BLOCK + HEADER..).step_by(ENTRY).take_while(|&at| bytes[at..at + ENTRY].iter().any(|&byte| byte != 0)) {
+                let mut bytes = bytes.clone();
+                bytes[entry + 4] ^= 0x10;
+                bytes[other * BLOCK + 40] ^= 0x10;
+                assert_eq!(restart(&disk, &bytes), Ok(()));
+                assert!(object_store::contents_salvaged() > 30, "entry at {entry}, tried {tried}: {}", object_store::contents_salvaged());
+                assert_eq!(good_files(), 24, "entry at {entry}");
+                let (totals, text) = check(false);
+                assert_eq!(totals.problems(), 0, "entry at {entry}: {text}");
+                tried += 1;
+            }
+        }
+        assert!(tried > 60, "{tried}");
         reset_state();
     }
 

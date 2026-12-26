@@ -2482,10 +2482,6 @@ fn write_blob_blocks(
     mapping: &PersistedBlobMapping,
     block: &mut [u8],
 ) -> ExofsResult<u32> {
-    // FIX-F1: GATED encryption-at-rest. `None` if no encrypted volume is mounted ->
-    // plaintext path unchanged. `Some(key)` -> each block is encrypted (XChaCha20
-    // stream, length-preserving).
-    let key = crate::fs::exofs::crypto::at_rest::blob_at_rest_key(&write.blob_id);
     virtio_adapter::with_global_disk(|device| {
         if device.block_size() != mapping.block_size {
             return Err(ExofsError::InvalidState);
@@ -2496,9 +2492,6 @@ fn write_blob_blocks(
         while pos < write.data.size() {
             write.data.read_into(pos, block);
             sum.add(&block[..block.len().min(write.data.size() - pos)]);
-            if let Some(key) = key.as_ref() {
-                crate::fs::exofs::crypto::at_rest::xor_block(key, &write.blob_id, pos as u64, block);
-            }
             device.write_block(lba, block)?;
             lba = lba.saturating_add(1);
             pos = pos.saturating_add(block.len());
@@ -2673,7 +2666,7 @@ impl BlobData for SizeOnly {
 pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u8>>> {
     read_stable(blob_id, |mapping| {
         let mut out = contiguous_buffer(mapping.size_bytes as usize)?;
-        let found = read_mapped_blob(blob_id, mapping, |bytes| {
+        let found = read_mapped_blob(mapping, |bytes| {
             out.extend_from_slice(bytes);
             Ok(())
         })?;
@@ -2686,14 +2679,14 @@ pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u
 pub(crate) fn load_blob_pages_if_available(blob_id: &BlobId) -> ExofsResult<Option<BlobPageWriter>> {
     read_stable(blob_id, |mapping| {
         let mut out = BlobPageWriter::new(mapping.size_bytes as usize)?;
-        let found = read_mapped_blob(blob_id, mapping, |bytes| out.push(bytes))?;
+        let found = read_mapped_blob(mapping, |bytes| out.push(bytes))?;
         Ok(found.then_some(out))
     })
 }
 
 /// Reads a whole content for its checksum only. `Ok(false)` if the disk does not have it.
 pub(crate) fn verify_blob(blob_id: &BlobId) -> ExofsResult<bool> {
-    read_stable(blob_id, |mapping| Ok(read_mapped_blob(blob_id, mapping, |_| Ok(()))?.then_some(()))).map(|found| found.is_some())
+    read_stable(blob_id, |mapping| Ok(read_mapped_blob(mapping, |_| Ok(()))?.then_some(()))).map(|found| found.is_some())
 }
 
 /// What can be read of a content, good or not: at least its start. For repairs only.
@@ -2701,7 +2694,7 @@ pub(crate) fn load_damaged(blob_id: &BlobId) -> ExofsResult<Vec<u8>> {
     ensure_catalog_loaded()?;
     let Some((mapping, _)) = stored_state(blob_id) else { return Ok(Vec::new()) };
     let mut out = contiguous_buffer(mapping.size_bytes as usize)?;
-    match read_mapped_blob(blob_id, mapping, |bytes| {
+    match read_mapped_blob(mapping, |bytes| {
         out.extend_from_slice(bytes);
         Ok(())
     }) {
@@ -2749,7 +2742,6 @@ fn read_stable<T>(
 /// Gives the content of a blob to `sink`, block after block. `false` without a disk. The content
 /// is only good if there is no error: its checksum is known at the end.
 fn read_mapped_blob(
-    blob_id: &BlobId,
     mapping: PersistedBlobMapping,
     sink: impl FnMut(&[u8]) -> ExofsResult<()>,
 ) -> ExofsResult<bool> {
@@ -2759,40 +2751,31 @@ fn read_mapped_blob(
     if !virtio_adapter::has_global_disk() {
         return Ok(false);
     }
-    virtio_adapter::with_global_disk(|device| read_content(device, blob_id, mapping, sink)).map(|()| true)
+    virtio_adapter::with_global_disk(|device| read_content(device, mapping, sink)).map(|()| true)
 }
 
 /// Same, from a disk that is not used yet.
 pub(super) fn read_content(
     device: &dyn crate::fs::exofs::recovery::boot_recovery::BlockDevice,
-    blob_id: &BlobId,
     mapping: PersistedBlobMapping,
     mut sink: impl FnMut(&[u8]) -> ExofsResult<()>,
 ) -> ExofsResult<()> {
     if device.block_size() != mapping.block_size {
         return Err(ExofsError::InvalidState);
     }
-    // FIX-F1: GATED decryption-at-rest (symmetric with persist). None -> plaintext.
-    let at_rest_key = crate::fs::exofs::crypto::at_rest::blob_at_rest_key(blob_id);
     let block_size = mapping.block_size as usize;
     let mut remaining = mapping.size_bytes as usize;
     let mut lba = mapping.base_lba;
-    let mut logical_off = 0u64;
     let mut sum = ContentSum(0);
     let mut block = contiguous_buffer(block_size)?;
     block.resize(block_size, 0);
     while remaining > 0 {
         device.read_block(lba, &mut block)?;
-        // FIX-F1: decrypt the full block at its logical offset (same nonce as persist).
-        if let Some(k) = at_rest_key.as_ref() {
-            crate::fs::exofs::crypto::at_rest::xor_block(k, blob_id, logical_off, &mut block);
-        }
         let take = core::cmp::min(remaining, block_size);
         sum.add(&block[..take]);
         sink(&block[..take])?;
         lba = lba.saturating_add(1);
         remaining = remaining.saturating_sub(take);
-        logical_off = logical_off.saturating_add(block_size as u64);
         maybe_yield_io();
     }
     if mapping.size_bytes != 0 && mapping.checksum != 0 && sum.value() != mapping.checksum {

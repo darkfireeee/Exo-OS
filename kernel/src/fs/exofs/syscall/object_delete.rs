@@ -6,7 +6,7 @@ use super::named_path;
 use super::object_fd::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
 use super::object_store;
 use super::validation::{
-    exofs_err_to_errno, kernel_struct_to_bytes, read_user_path_heap, write_user_struct, EFAULT,
+    exofs_err_to_errno, read_user_path_heap, write_user_struct, EFAULT,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
@@ -155,20 +155,6 @@ fn delete_name(path: &[u8], flags: u32) -> ExofsResult<DeleteResult> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Deletion by fd
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Deletes the object associated with the fd, then closes the fd.
-pub fn delete_by_fd(fd: u32, flags: u32) -> ExofsResult<DeleteResult> {
-    let entry = OBJECT_TABLE.get(fd)?;
-    let blob_id = entry.blob_id;
-    // Close the fd first to avoid conflict.
-    OBJECT_TABLE.close(fd);
-    let force_flags = flags | delete_flags::FORCE;
-    delete_blob(blob_id, force_flags)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Handler SYS_EXOFS_OBJECT_DELETE (505)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -190,11 +176,6 @@ pub fn sys_exofs_object_delete(
         Ok(l) => l,
         Err(e) => return e,
     };
-
-    // Zero-Trust MLS: write check before deletion.
-    if let Err(errno) = super::validation::check_exofs_zt_access(false, true) {
-        return errno;
-    }
 
     // FIX-SEC-T0.4: the fake `verify_cap` (self-declared bitmask = theater) is removed.
     // delete-by-path will be gated by the **TIER 1 default-deny policy** (gating
@@ -229,6 +210,7 @@ pub fn blob_size(blob_id: &BlobId) -> ExofsResult<u64> {
 }
 
 /// Silent deletion (idempotent): never returns an error.
+#[cfg(test)]
 pub fn silent_delete(blob_id: BlobId) {
     if super::object_write::reject_if_immutable(blob_id).is_err() {
         return;
@@ -238,6 +220,7 @@ pub fn silent_delete(blob_id: BlobId) {
 }
 
 /// Returns `true` if the object exists in the cache or on disk.
+#[cfg(test)]
 pub fn object_exists(blob_id: &BlobId) -> ExofsResult<bool> {
     if BLOB_CACHE.contains(blob_id) {
         return Ok(true);
@@ -248,6 +231,7 @@ pub fn object_exists(blob_id: &BlobId) -> ExofsResult<bool> {
 /// Deletes a batch of BlobIds.
 /// OOM-02: the results vec is pre-reserved.
 /// RECUR-01: while.
+#[cfg(test)]
 pub fn batch_delete(ids: &[BlobId], flags: u32) -> ExofsResult<Vec<DeleteResult>> {
     let mut results: Vec<DeleteResult> = Vec::new();
     results
@@ -404,81 +388,10 @@ pub struct TombstoneEntry {
 }
 
 const _: () = assert!(core::mem::size_of::<TombstoneEntry>() == 56);
-const TOMBSTONE_ENTRY_SIZE: usize = 56;
-
-impl TombstoneEntry {
-    /// Builds an entry from a deletion result.
-    pub fn from_result(r: &DeleteResult, epoch: u64, ts: u64) -> Self {
-        Self {
-            blob_id: r.blob_id,
-            epoch_id: epoch,
-            deleted_at: ts,
-            flags: 0,
-            _pad: 0,
-        }
-    }
-}
-
-/// Encodes a block of tombstones into bytes for userspace transfer.
-/// OOM-02: try_reserve. RECUR-01: while.
-pub fn encode_tombstones(entries: &[TombstoneEntry]) -> ExofsResult<Vec<u8>> {
-    let entry_size = TOMBSTONE_ENTRY_SIZE;
-    let total = entries.len().saturating_mul(entry_size);
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve(total).map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < entries.len() {
-        let raw = kernel_struct_to_bytes::<_, TOMBSTONE_ENTRY_SIZE>(&entries[i]);
-        let mut j = 0usize;
-        while j < entry_size {
-            buf.push(raw[j]);
-            j = j.wrapping_add(1);
-        }
-        i = i.wrapping_add(1);
-    }
-    Ok(buf)
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Simulated recursion (directories) — RECUR-01: while, no recursion
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Deletion of a "directory": invalidates the directory blob as well as
-/// the entries it references (stored in a minimal header+entries format).
-///
-/// Directory format: magic[4] + count[4] + entry_blob_id[32] * count.
-/// RECUR-01: while, no recursion.
-pub fn delete_directory(dir_blob: BlobId, flags: u32) -> ExofsResult<u64> {
-    super::object_write::reject_if_immutable(dir_blob)?;
-    let data = BLOB_CACHE.get(&dir_blob).ok_or(ExofsError::BlobNotFound)?;
-
-    let mut total_freed = 0u64;
-
-    if data.len() >= 8 {
-        let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-        let max_entries = (data.len().saturating_sub(8)) / 32;
-        let n = count.min(max_entries);
-        let mut i = 0usize;
-        while i < n {
-            let off = 8usize.saturating_add(i.saturating_mul(32));
-            if off.saturating_add(32) > data.len() {
-                break;
-            }
-            let mut id_bytes = [0u8; 32];
-            let mut k = 0usize;
-            while k < 32 {
-                id_bytes[k] = data[off.saturating_add(k)];
-                k = k.wrapping_add(1);
-            }
-            let child = delete_blob(BlobId(id_bytes), flags | delete_flags::FORCE)?;
-            total_freed = total_freed.saturating_add(child.bytes_freed);
-            i = i.wrapping_add(1);
-        }
-    }
-    drop(data);
-    let dir = delete_blob(dir_blob, flags | delete_flags::FORCE)?;
-    Ok(total_freed.saturating_add(dir.bytes_freed))
-}
 
 #[cfg(test)]
 mod advanced_tests {
@@ -487,59 +400,5 @@ mod advanced_tests {
     #[test]
     fn test_tombstone_entry_size() {
         assert_eq!(core::mem::size_of::<TombstoneEntry>(), 56);
-    }
-
-    #[test]
-    fn test_tombstone_from_result() {
-        let r = DeleteResult {
-            blob_id: [0xABu8; 32],
-            bytes_freed: 100,
-            tombstoned: 1,
-            _pad: 0,
-        };
-        let t = TombstoneEntry::from_result(&r, 7, 12345);
-        assert_eq!(t.epoch_id, 7);
-        assert_eq!(t.deleted_at, 12345);
-    }
-
-    #[test]
-    fn test_encode_tombstones_empty() {
-        let buf = encode_tombstones(&[]).test_unwrap();
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn test_encode_tombstones_one() {
-        let r = DeleteResult::default();
-        let e = TombstoneEntry::from_result(&r, 1, 2);
-        let buf = encode_tombstones(&[e]).test_unwrap();
-        assert_eq!(buf.len(), 56);
-    }
-
-    #[test]
-    fn test_encode_tombstones_multiple() {
-        let entries = [TombstoneEntry::default(); 4];
-        let buf = encode_tombstones(&entries).test_unwrap();
-        assert_eq!(buf.len(), 56 * 4);
-    }
-
-    #[test]
-    fn test_delete_directory_not_found() {
-        let id = BlobId::from_bytes_blake3(b"/dir/nonex");
-        assert!(delete_directory(id, 0).is_err());
-    }
-
-    #[test]
-    fn test_delete_directory_empty() {
-        let id = BlobId::from_bytes_blake3(b"/dir/empty/del");
-        let mut hdr = [0u8; 8];
-        hdr[0] = 0xCA;
-        hdr[1] = 0xFE;
-        hdr[2] = 0xD0;
-        hdr[3] = 0xD1;
-        BLOB_CACHE.insert(id, hdr.to_vec()).test_unwrap();
-        let freed = delete_directory(id, 0).test_unwrap();
-        assert_eq!(freed, 8);
-        assert!(!object_exists(&id).test_unwrap());
     }
 }

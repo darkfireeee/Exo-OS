@@ -5,10 +5,8 @@
 
 use super::object_fd::OBJECT_TABLE;
 use super::validation::{exofs_err_to_errno, write_user_struct, EFAULT, EINVAL};
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -17,6 +15,7 @@ use alloc::vec::Vec;
 /// Size of a Blake3 hash in bytes.
 pub const HASH_SIZE: usize = 32;
 /// Processing chunk size for incremental hashing (1 MiB).
+#[cfg(test)]
 pub const HASH_CHUNK: usize = 1024 * 1024;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -56,6 +55,7 @@ const _: () = assert!(core::mem::size_of::<ContentHashResult>() == 48);
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Computes the Blake3 hash of a data slice in a single pass.
+#[cfg(test)]
 pub fn hash_data(data: &[u8]) -> [u8; HASH_SIZE] {
     let bid = BlobId::from_bytes_blake3(data);
     *bid.as_bytes()
@@ -63,6 +63,7 @@ pub fn hash_data(data: &[u8]) -> [u8; HASH_SIZE] {
 
 /// Computes the hash over a sub-range [offset, offset+count).
 /// ARITH-02: saturating_add, min.
+#[cfg(test)]
 pub fn hash_range(data: &[u8], offset: usize, count: usize) -> ExofsResult<[u8; HASH_SIZE]> {
     let end = offset.saturating_add(count).min(data.len());
     if offset > data.len() {
@@ -72,6 +73,7 @@ pub fn hash_range(data: &[u8], offset: usize, count: usize) -> ExofsResult<[u8; 
 }
 
 /// Verifies that the content matches the expected hash.
+#[cfg(test)]
 pub fn verify_hash(data: &[u8], expected: &[u8; HASH_SIZE]) -> bool {
     let got = hash_data(data);
     let mut eq = true;
@@ -186,6 +188,7 @@ pub fn sys_exofs_get_content_hash(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Compares two hashes (constant-time-like, while loop).
+#[cfg(test)]
 pub fn hashes_equal(a: &[u8; HASH_SIZE], b: &[u8; HASH_SIZE]) -> bool {
     let mut i = 0usize;
     let mut eq = true;
@@ -200,6 +203,7 @@ pub fn hashes_equal(a: &[u8; HASH_SIZE], b: &[u8; HASH_SIZE]) -> bool {
 
 /// Encodes a hash into hexadecimal (for debug/log).
 /// OOM-02: try_reserve. RECUR-01: while.
+#[cfg(test)]
 pub fn hash_to_hex(hash: &[u8; HASH_SIZE]) -> ExofsResult<Vec<u8>> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf: Vec<u8> = Vec::new();
@@ -216,6 +220,7 @@ pub fn hash_to_hex(hash: &[u8; HASH_SIZE]) -> ExofsResult<Vec<u8>> {
 }
 
 /// Decodes a hash from its hexadecimal representation (64 characters).
+#[cfg(test)]
 pub fn hash_from_hex(hex: &[u8]) -> ExofsResult<[u8; HASH_SIZE]> {
     if hex.len() != HASH_SIZE * 2 {
         return Err(ExofsError::InvalidArgument);
@@ -231,6 +236,7 @@ pub fn hash_from_hex(hex: &[u8]) -> ExofsResult<[u8; HASH_SIZE]> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn hex_char(c: u8) -> ExofsResult<u8> {
     match c {
         b'0'..=b'9' => Ok(c - b'0'),
@@ -240,14 +246,10 @@ fn hex_char(c: u8) -> ExofsResult<u8> {
     }
 }
 
-/// Hash of a path (to compare against a BlobId).
-pub fn path_hash(path: &[u8]) -> [u8; HASH_SIZE] {
-    *BlobId::from_bytes_blake3(path).as_bytes()
-}
-
 /// Incremental hash computation for large contents (1 MiB chunks).
 /// Returns the hash of the combined chunk hashes.
 /// RECUR-01: while. OOM-02: try_reserve.
+#[cfg(test)]
 pub fn hash_incremental(data: &[u8]) -> ExofsResult<[u8; HASH_SIZE]> {
     if data.len() <= HASH_CHUNK {
         return Ok(hash_data(data));
@@ -279,6 +281,7 @@ pub fn hash_incremental(data: &[u8]) -> ExofsResult<[u8; HASH_SIZE]> {
 use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
+    use crate::fs::exofs::cache::BLOB_CACHE;
     use super::*;
 
     fn insert(path: &[u8], data: &[u8]) -> BlobId {
@@ -394,174 +397,13 @@ mod tests {
 // Advanced utilities: hash chain, minimalist Merkle tree
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Combines two hashes by concatenating them and hashing the result.
-/// Used to build a Merkle tree.
-pub fn combine_hashes(left: &[u8; HASH_SIZE], right: &[u8; HASH_SIZE]) -> [u8; HASH_SIZE] {
-    let mut combined = [0u8; HASH_SIZE * 2];
-    let mut i = 0usize;
-    while i < HASH_SIZE {
-        combined[i] = left[i];
-        i = i.wrapping_add(1);
-    }
-    let mut j = 0usize;
-    while j < HASH_SIZE {
-        combined[HASH_SIZE + j] = right[j];
-        j = j.wrapping_add(1);
-    }
-    hash_data(&combined)
-}
-
-/// Computes the root of a Merkle tree over a list of leaf hashes.
-/// RECUR-01: while. OOM-02: try_reserve.
-pub fn merkle_root(leaves: &[[u8; HASH_SIZE]]) -> ExofsResult<[u8; HASH_SIZE]> {
-    if leaves.is_empty() {
-        return Ok([0u8; HASH_SIZE]);
-    }
-    if leaves.len() == 1 {
-        return Ok(leaves[0]);
-    }
-
-    let mut current: Vec<[u8; HASH_SIZE]> = Vec::new();
-    current
-        .try_reserve(leaves.len())
-        .map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < leaves.len() {
-        current.push(leaves[i]);
-        i = i.wrapping_add(1);
-    }
-
-    while current.len() > 1 {
-        let mut next: Vec<[u8; HASH_SIZE]> = Vec::new();
-        next.try_reserve(current.len().saturating_add(1) / 2)
-            .map_err(|_| ExofsError::NoMemory)?;
-        let mut j = 0usize;
-        while j < current.len() {
-            let left = current[j];
-            let right = if j.saturating_add(1) < current.len() {
-                current[j + 1]
-            } else {
-                left
-            };
-            next.push(combine_hashes(&left, &right));
-            j = j.saturating_add(2);
-        }
-        current = next;
-    }
-    Ok(current[0])
-}
-
-/// Splits data into chunks and returns the hashes of each chunk.
-/// OOM-02: try_reserve. RECUR-01: while.
-pub fn chunk_hashes(data: &[u8], chunk_size: usize) -> ExofsResult<Vec<[u8; HASH_SIZE]>> {
-    if chunk_size == 0 {
-        return Err(ExofsError::InvalidArgument);
-    }
-    let count = data.len().saturating_add(chunk_size - 1) / chunk_size;
-    let mut out: Vec<[u8; HASH_SIZE]> = Vec::new();
-    out.try_reserve(count.max(1))
-        .map_err(|_| ExofsError::NoMemory)?;
-    if data.is_empty() {
-        out.push([0u8; HASH_SIZE]);
-        return Ok(out);
-    }
-    let mut off = 0usize;
-    while off < data.len() {
-        let end = off.saturating_add(chunk_size).min(data.len());
-        out.push(hash_data(&data[off..end]));
-        off = end;
-    }
-    Ok(out)
-}
-
-/// Returns the Merkle fingerprint of a blob's content.
-pub fn blob_merkle_root(blob_id: BlobId) -> ExofsResult<[u8; HASH_SIZE]> {
-    let data = BLOB_CACHE.get(&blob_id).ok_or(ExofsError::BlobNotFound)?;
-    let chunks = chunk_hashes(&data, HASH_CHUNK)?;
-    merkle_root(&chunks)
-}
-
 #[cfg(test)]
 mod advanced_tests {
+    #[cfg(test)]
+    use crate::fs::exofs::cache::BLOB_CACHE;
+    #[cfg(test)]
+    use crate::fs::exofs::core::blob_id::merkle_root;
     use super::*;
-
-    #[test]
-    fn test_combine_hashes() {
-        let a = hash_data(b"left");
-        let b = hash_data(b"right");
-        let c = combine_hashes(&a, &b);
-        let d = combine_hashes(&a, &b);
-        assert_eq!(c, d);
-    }
-
-    #[test]
-    fn test_combine_hashes_not_commutative() {
-        let a = hash_data(b"A");
-        let b = hash_data(b"B");
-        assert_ne!(combine_hashes(&a, &b), combine_hashes(&b, &a));
-    }
-
-    #[test]
-    fn test_merkle_root_empty() {
-        let r = merkle_root(&[]).test_unwrap();
-        assert_eq!(r, [0u8; 32]);
-    }
-
-    #[test]
-    fn test_merkle_root_single() {
-        let h = hash_data(b"leaf");
-        let r = merkle_root(&[h]).test_unwrap();
-        assert_eq!(r, h);
-    }
-
-    #[test]
-    fn test_merkle_root_two_leaves() {
-        let h1 = hash_data(b"a");
-        let h2 = hash_data(b"b");
-        let r = merkle_root(&[h1, h2]).test_unwrap();
-        assert_eq!(r, combine_hashes(&h1, &h2));
-    }
-
-    #[test]
-    fn test_chunk_hashes_empty() {
-        let c = chunk_hashes(b"", 1024).test_unwrap();
-        assert_eq!(c.len(), 1);
-    }
-
-    #[test]
-    fn test_chunk_hashes_exact() {
-        let data = [0u8; 4096];
-        let c = chunk_hashes(&data, 4096).test_unwrap();
-        assert_eq!(c.len(), 1);
-    }
-
-    #[test]
-    fn test_chunk_hashes_multiple() {
-        let data = [0u8; 5000];
-        let c = chunk_hashes(&data, 4096).test_unwrap();
-        assert_eq!(c.len(), 2);
-    }
-
-    #[test]
-    fn test_chunk_hashes_zero_size_err() {
-        assert!(chunk_hashes(b"data", 0).is_err());
-    }
-
-    #[test]
-    fn test_blob_merkle_root_ok() {
-        let id = BlobId::from_bytes_blake3(b"/merkle/test");
-        BLOB_CACHE
-            .insert(id, b"blob data here".to_vec())
-            .test_unwrap();
-        let r = blob_merkle_root(id).test_unwrap();
-        assert_ne!(r, [0u8; 32]);
-    }
-
-    #[test]
-    fn test_blob_merkle_root_missing() {
-        let id = BlobId::from_bytes_blake3(b"/merkle/missing/xyz");
-        assert!(blob_merkle_root(id).is_err());
-    }
 
     #[test]
     fn test_verify_hash_kernel_addr_rejected() {

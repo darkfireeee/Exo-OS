@@ -70,6 +70,12 @@ fn write_file(path: &str, data: &[u8]) {
     fs_close(fd, PID).expect("close");
 }
 
+/// A file that can be started.
+fn write_program(path: &str, data: &[u8]) {
+    write_file(path, data);
+    crate::syscall::fs_bridge::fs_chmod(path.as_bytes(), 0o755, PID).expect("chmod");
+}
+
 /// As `write_file`, but nobody asks whether the disk has room: so do the pages that programs share.
 fn write_unasked(path: &str, data: &[u8]) {
     write_file(path, &[]);
@@ -321,7 +327,8 @@ fn a_moved_directory_reports_its_new_path() {
 
 #[test]
 fn programs_are_found_like_any_other_file() {
-    use crate::fs::elf_loader_impl::cache::resolve_blob_id;
+    use crate::fs::elf_loader_impl::cache::resolve_program;
+    let resolve_blob_id = |path: &[u8]| resolve_program(path).map(|(_, blob)| blob);
     start();
     mkdir("/bin");
     write_file("/bin/a", &bytes(1, 100));
@@ -341,10 +348,10 @@ fn programs_are_found_like_any_other_file() {
 #[test]
 fn a_running_program_keeps_its_blocks_once_removed() {
     start();
-    write_file("/prog", &bytes(1, 3 * BS));
+    write_program("/prog", &bytes(1, 3 * BS));
     commit();
     let blob = blob_of("/prog");
-    crate::fs::elf_loader_impl::registry::register_elf_blob(blob).expect("register");
+    let _running = crate::fs::elf_loader_impl::cache::start_program(b"/prog").expect("start");
     fs_unlink(b"/prog", PID).expect("unlink");
     commit();
     commit();
@@ -549,8 +556,10 @@ fn a_native_delete_removes_the_name_too() {
 // FS-26: programs changed while they run
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn program_image(blob: &BlobId) -> Vec<u8> {
-    crate::fs::elf_loader_impl::cache::load_blob_cached(blob).expect("image").to_vec()
+type Running = alloc::sync::Arc<crate::fs::elf_loader_impl::cache::StartedProgram>;
+
+fn program_image(program: &Running) -> Vec<u8> {
+    program.image.bytes.to_vec()
 }
 
 #[test]
@@ -558,11 +567,11 @@ fn a_new_version_of_a_running_program_is_the_one_started_next() {
     use crate::fs::elf_loader_impl::cache::start_program;
     start();
     mkdir("/bin");
-    write_file("/bin/p", &bytes(1, 9000));
-    let (first, id) = start_program(b"/bin/p").expect("start");
+    write_program("/bin/p", &bytes(1, 9000));
+    let (first, _) = start_program(b"/bin/p").expect("start");
     assert_eq!(program_image(&first), bytes(1, 9000));
     // Replaced, changed in part, then shortened: three new versions.
-    write_file("/bin/p", &bytes(2, 5000));
+    write_program("/bin/p", &bytes(2, 5000));
     let (second, _) = start_program(b"/bin/p").expect("start");
     assert_eq!(program_image(&second), bytes(2, 5000));
     let fd = open_rw("/bin/p");
@@ -580,11 +589,37 @@ fn a_new_version_of_a_running_program_is_the_one_started_next() {
     // Each running process still reads the version it was started with.
     commit();
     commit();
-    assert_eq!(crate::fs::elf_loader_impl::registry::lookup_elf_blob(id), Some(first));
-    for (blob, image) in [(first, bytes(1, 9000)), (second, bytes(2, 5000)), (third, expected)] {
-        let on_disk = object_store::load_blob_data_if_available(&blob).expect("disk read");
+    for (program, image) in [(first, bytes(1, 9000)), (second, bytes(2, 5000)), (third, expected)] {
+        assert_eq!(program_image(&program), image);
+        let on_disk = object_store::load_blob_data_if_available(&program.blob_id).expect("disk read");
         assert_eq!(on_disk, Some(image));
     }
+    teardown();
+}
+
+#[test]
+fn a_program_that_has_ended_leaves_nothing() {
+    use crate::fs::elf_loader_impl::cache::{is_running, start_program};
+    start();
+    mkdir("/bin");
+    // More than there were places for all the programs of a day.
+    for i in 0..1100u32 {
+        write_program("/bin/p", &i.to_le_bytes());
+        let (program, path) = start_program(b"/bin/../bin//p").expect("start");
+        assert_eq!((program_image(&program), &path[..]), (i.to_le_bytes().to_vec(), &b"/bin/p"[..]));
+        let blob = program.blob_id;
+        assert!(is_running(&blob));
+        drop(program);
+        assert!(!is_running(&blob));
+    }
+    // Its file changes in place, and the next start sees it. It does not start while somebody writes it.
+    let blob = blob_of("/bin/p");
+    let fd = open_rw("/bin/p");
+    write_fd(fd, b"next");
+    assert_eq!(start_program(b"/bin/p").map(|_| ()), Err(crate::process::lifecycle::exec::ElfLoadError::Busy));
+    fs_close(fd, PID).expect("close");
+    let (program, _) = start_program(b"/bin/p").expect("start");
+    assert_eq!((program_image(&program), program.blob_id), (b"next".to_vec(), blob));
     teardown();
 }
 
@@ -595,11 +630,11 @@ fn a_program_just_written_can_be_started_at_once() {
     mkdir("/bin");
     commit();
     // Not saved yet: neither the file nor its name.
-    write_file("/bin/p", &bytes(1, 9000));
+    write_program("/bin/p", &bytes(1, 9000));
     let (blob, _) = start_program(b"/bin/p").expect("start");
     assert_eq!(program_image(&blob), bytes(1, 9000));
     // If it cannot be saved it is refused, rather than started from something else.
-    write_file("/bin/q", &bytes(2, 9000));
+    write_program("/bin/q", &bytes(2, 9000));
     dev.set_fail_flush(true);
     assert!(start_program(b"/bin/q").is_err());
     dev.set_fail_flush(false);
@@ -612,15 +647,15 @@ fn a_running_program_with_two_names_cannot_be_changed() {
     use crate::fs::elf_loader_impl::cache::start_program;
     start();
     mkdir("/bin");
-    write_file("/bin/p", &bytes(1, 9000));
+    write_program("/bin/p", &bytes(1, 9000));
     fs_link(b"/bin/p", b"/bin/l", PID).expect("link");
-    start_program(b"/bin/p").expect("start");
+    let _running = start_program(b"/bin/p").expect("start");
     // Both names must keep leading to the same file, which cannot change.
     let flags = open_flags::O_RDWR | open_flags::O_TRUNC;
     assert_eq!(fs_open(b"/bin/l", flags, 0, PID), Err(FsBridgeError::TextBusy));
     assert_eq!(fs_truncate(b"/bin/p", 10, PID), Err(FsBridgeError::TextBusy));
     // Replacing one of the names, as installers do, works.
-    write_file("/bin/new", &bytes(2, 5000));
+    write_program("/bin/new", &bytes(2, 5000));
     rename("/bin/new", "/bin/p");
     let (blob, _) = start_program(b"/bin/p").expect("start");
     assert_eq!(program_image(&blob), bytes(2, 5000));
@@ -1349,13 +1384,13 @@ fn a_file_removed_while_in_use_is_freed_after_a_restart() {
     for cut in [false, true] {
         let dev = start();
         write_file("/open", &bytes(1, 5 * BS));
-        write_file("/prog", &bytes(2, 5 * BS));
+        write_program("/prog", &bytes(2, 5 * BS));
         write_file("/kept", &bytes(3, 5 * BS));
         commit();
         commit();
         let blobs = [blob_of("/open"), blob_of("/prog")];
         let _fd = open_rw("/open");
-        start_program(b"/prog").expect("start");
+        let running = start_program(b"/prog").expect("start");
         fs_unlink(b"/open", PID).expect("unlink");
         fs_unlink(b"/prog", PID).expect("unlink");
         commit();
@@ -1369,6 +1404,7 @@ fn a_file_removed_while_in_use_is_freed_after_a_restart() {
             commit();
             dev.restore_storage(&image);
         }
+        drop(running);
         simulate_reboot();
         assert_eq!(read("/kept"), Some(bytes(3, 5 * BS)));
         write_file("/x", b"any change");
@@ -1570,33 +1606,6 @@ fn a_save_of_1500_files_succeeds() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn the_pages_of_an_epoch_root_point_to_each_other() {
-    use crate::fs::exofs::epoch::epoch_root_chain::{
-        validate_chain_integrity, ENTRIES_PER_PAGE, EPOCH_ROOT_PAGE_SIZE,
-    };
-    use crate::fs::exofs::syscall::epoch_commit::epoch_root_blob_id;
-    start();
-    for i in 0..ENTRIES_PER_PAGE * 2 + 1 {
-        write_file(&format!("/f{i}"), &[i as u8]);
-    }
-    let epoch = current_epoch();
-    commit();
-    let root = epoch_root_blob_id(epoch);
-    let at = object_store::mapping_disk_offset(&root).unwrap().expect("root on disk").0;
-    let data = object_store::load_blob_data_if_available(&root).unwrap().expect("root");
-    let pages: Vec<Vec<u8>> = data.chunks(EPOCH_ROOT_PAGE_SIZE).map(|p| p.to_vec()).collect();
-    assert!(pages.len() >= 3);
-    assert!(validate_chain_integrity(&pages).is_ok());
-    for (i, page) in pages.iter().enumerate() {
-        let next = u64::from_le_bytes(page[24..32].try_into().unwrap());
-        let last = i + 1 == pages.len();
-        let expected = if last { 0 } else { at + ((i + 1) * EPOCH_ROOT_PAGE_SIZE) as u64 };
-        assert_eq!(next, expected, "page {i}");
-    }
-    teardown();
-}
-
-#[test]
 fn cut_while_adding_a_file() {
     // Several names, so the directory sorts before and after the file.
     for k in 0..6 {
@@ -1759,10 +1768,6 @@ fn a_second_cut_while_saving_after_the_first() {
     }
     teardown();
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Everything together, against a model
-// ─────────────────────────────────────────────────────────────────────────────
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FS-18: files leaving the cache while they are open

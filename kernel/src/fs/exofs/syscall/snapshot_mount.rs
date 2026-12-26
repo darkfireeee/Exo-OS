@@ -9,7 +9,7 @@ use super::snapshot_create::{
     check_snapshot_magic, snapshot_epoch_from_blob, snapshot_source_size_from_blob,
 };
 use super::validation::{
-    exofs_err_to_errno, kernel_struct_to_bytes, write_user_struct, CapabilityType, EFAULT,
+    exofs_err_to_errno, write_user_struct, CapabilityType, EFAULT,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
@@ -220,9 +220,13 @@ pub fn sys_exofs_snapshot_mount(
         Err(e) => return exofs_err_to_errno(e),
     };
 
+    let access = if args.flags & mount_flags::READ_ONLY != 0 { open_flags::O_RDONLY } else { open_flags::O_RDWR };
+    let result = match super::validation::give_to_caller(result.fd, access) {
+        Ok(fd) => SnapshotMountResult { fd, ..result },
+        Err(e) => return e,
+    };
     if out_ptr != 0 {
         if let Err(e) = write_user_struct(out_ptr, &result) {
-            OBJECT_TABLE.close(result.fd);
             return e;
         }
     }
@@ -234,6 +238,7 @@ pub fn sys_exofs_snapshot_mount(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Verifies that a BlobId is a valid snapshot.
+#[cfg(test)]
 pub fn is_valid_snapshot(snap_id: BlobId) -> bool {
     BLOB_CACHE
         .get(&snap_id)
@@ -242,12 +247,14 @@ pub fn is_valid_snapshot(snap_id: BlobId) -> bool {
 }
 
 /// Extracts a snapshot's epoch from the cache.
+#[cfg(test)]
 pub fn snapshot_epoch(snap_id: BlobId) -> Option<u64> {
     let data = BLOB_CACHE.get(&snap_id)?;
     snapshot_epoch_from_blob(&data).ok()
 }
 
 /// Unmounts a snapshot fd (closes the fd).
+#[cfg(test)]
 pub fn unmount_snapshot(fd: u32) {
     OBJECT_TABLE.close(fd);
 }
@@ -417,71 +424,6 @@ const _: () = assert!(
     core::mem::size_of::<MountEntry>() == 64,
     "MountEntry ABI size changed — verifier table de montage snapshot"
 );
-const MOUNT_ENTRY_SIZE: usize = 64;
-
-/// Maximum number of concurrent mounts.
-pub const MAX_MOUNTS: usize = 64;
-
-/// Serializes a list of MountEntries to userspace.
-/// OOM-02: try_reserve. RECUR-01: while.
-pub fn encode_mount_entries(entries: &[MountEntry]) -> ExofsResult<Vec<u8>> {
-    let esz = MOUNT_ENTRY_SIZE;
-    let total = entries.len().saturating_mul(esz);
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve(total).map_err(|_| ExofsError::NoMemory)?;
-    let mut i = 0usize;
-    while i < entries.len() {
-        let raw = kernel_struct_to_bytes::<_, MOUNT_ENTRY_SIZE>(&entries[i]);
-        let mut j = 0usize;
-        while j < esz {
-            buf.push(raw[j]);
-            j = j.wrapping_add(1);
-        }
-        i = i.wrapping_add(1);
-    }
-    Ok(buf)
-}
-
-/// Builds a `MountEntry` from the mount result.
-pub fn make_mount_entry(r: &SnapshotMountResult, flags: u32) -> MountEntry {
-    let mut e = MountEntry {
-        fd: r.fd,
-        epoch_id: r.epoch_id,
-        flags,
-        ..MountEntry::default()
-    };
-    let mut i = 0usize;
-    while i < 32 {
-        e.snapshot_id[i] = r.snapshot_id[i];
-        i = i.wrapping_add(1);
-    }
-    e
-}
-
-/// Returns `true` if a given fd corresponds to an active mount.
-pub fn is_snapshot_fd(fd: u32) -> bool {
-    // A snapshot fd was opened exclusively with O_RDONLY — heuristic.
-    OBJECT_TABLE.check_readable(fd).is_ok()
-}
-
-/// Computes the size of extracted data without allocating the content.
-pub fn snapshot_content_size(snap_id: BlobId) -> usize {
-    let data = match BLOB_CACHE.get(&snap_id) {
-        Some(d) => d,
-        None => return 0,
-    };
-    if !check_snapshot_magic(&data) {
-        return 0;
-    }
-    let off = content_offset(&data);
-    data.len().saturating_sub(off)
-}
-
-/// Counts the number of mounted snapshots in OBJECT_TABLE.
-/// Note: heuristic approximation because the API does not distinguish snapshot fds.
-pub fn active_mount_count() -> usize {
-    OBJECT_TABLE.open_count() as usize
-}
 
 #[cfg(test)]
 mod advanced_tests {
@@ -500,61 +442,6 @@ mod advanced_tests {
     #[test]
     fn test_mount_entry_size() {
         assert_eq!(core::mem::size_of::<MountEntry>(), 64);
-    }
-
-    #[test]
-    fn test_make_mount_entry() {
-        let r = SnapshotMountResult {
-            fd: 5,
-            epoch_id: 3,
-            ..SnapshotMountResult::default()
-        };
-        let e = make_mount_entry(&r, mount_flags::READ_ONLY);
-        assert_eq!(e.fd, 5);
-        assert_eq!(e.epoch_id, 3);
-    }
-
-    #[test]
-    fn test_encode_mount_entries_empty() {
-        assert!(encode_mount_entries(&[]).test_unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_encode_mount_entries_one() {
-        let e = MountEntry::default();
-        let buf = encode_mount_entries(&[e]).test_unwrap();
-        assert_eq!(buf.len(), 64);
-    }
-
-    #[test]
-    fn test_snapshot_content_size() {
-        let sid = make_snap(b"/mount/sz", 0);
-        let sz = snapshot_content_size(sid);
-        assert!(sz > 0);
-    }
-
-    #[test]
-    fn test_snapshot_content_size_missing() {
-        let id = BlobId::from_bytes_blake3(b"/mnt/adv/miss");
-        assert_eq!(snapshot_content_size(id), 0);
-    }
-
-    #[test]
-    fn test_is_snapshot_fd_basic() {
-        let sid = make_snap(b"/mount/isfd", 0);
-        let args = SnapshotMountArgs {
-            flags: mount_flags::READ_ONLY,
-            _pad: 0,
-            epoch_id: 0,
-        };
-        let r = mount_snapshot(sid, &args).test_unwrap();
-        assert!(is_snapshot_fd(r.fd));
-        OBJECT_TABLE.close(r.fd);
-    }
-
-    #[test]
-    fn test_active_mount_count_not_panic() {
-        let _ = active_mount_count();
     }
 
     #[test]

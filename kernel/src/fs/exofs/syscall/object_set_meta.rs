@@ -96,13 +96,6 @@ impl MetaEntry {
         Ok(e)
     }
 
-    pub fn key_bytes(&self) -> &[u8] {
-        &self.key[..self.key_len as usize]
-    }
-    pub fn value_bytes(&self) -> &[u8] {
-        &self.value[..self.value_len as usize]
-    }
-
     pub fn key_eq(&self, k: &[u8]) -> bool {
         if self.key_len as usize != k.len() {
             return false;
@@ -297,6 +290,7 @@ pub fn meta_get(blob_id: BlobId, key: &[u8], out: &mut Vec<u8>) -> ExofsResult<u
     Err(ExofsError::ObjectNotFound)
 }
 
+#[cfg(test)]
 pub fn meta_delete(blob_id: BlobId, key: &[u8]) -> ExofsResult<()> {
     let meta_id = meta_blob_id(blob_id);
     let entries = load_entries(meta_id)?;

@@ -77,7 +77,11 @@ pub(super) fn check_may_open(path: &[u8], blob: &BlobId, read: bool, write: bool
         let path = fs_bridge::resolve_path_with_symlinks(path, true, false).map_err(from_bridge)?;
         fs_bridge::check_fs_mutation_access(&path, pid).map_err(from_bridge)?;
     }
-    fs_bridge::check_open(blob, read, write, pid).map_err(from_bridge)
+    fs_bridge::check_open(blob, read, write, pid).map_err(from_bridge)?;
+    if read {
+        fs_bridge::check_setting(path, path, blob).map_err(from_bridge)?;
+    }
+    Ok(())
 }
 
 /// Blob to change when an existing file is opened for writing, see
@@ -113,7 +117,7 @@ pub(super) fn create(path: &[u8], kind: ObjectKind, size: usize, mode: u32) -> E
         ObjectKind::Directory => attributes::S_IFDIR | fs_bridge::cwd::apply_umask(mode, 0o777, pid),
         _ => attributes::S_IFREG | fs_bridge::cwd::apply_umask(mode, 0o666, pid),
     };
-    fs_bridge::set_up_new_file(blob_id, mode, pid);
+    fs_bridge::set_up_new_file(blob_id, mode, pid, &path);
     fs_bridge::name_new_blob(&parent, &leaf, blob_id, entry_kind(kind)).map_err(from_bridge)?;
     if kind != ObjectKind::Directory {
         fs_bridge::note_written_file(&path, blob_id);

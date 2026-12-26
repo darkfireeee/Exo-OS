@@ -9,14 +9,14 @@
 #![allow(clippy::let_and_return)]
 
 use crate::fs::exofs::core::rights::{
-    ALL_RIGHTS, RIGHT_CREATE, RIGHT_DELETE, RIGHT_GC_TRIGGER, RIGHT_INSPECT_CONTENT, RIGHT_LIST,
+    RIGHT_CREATE, RIGHT_DELETE, RIGHT_GC_TRIGGER, RIGHT_INSPECT_CONTENT, RIGHT_LIST,
     RIGHT_READ, RIGHT_RELATION_CREATE, RIGHT_SETMETA, RIGHT_SNAPSHOT_CREATE, RIGHT_STAT,
     RIGHT_WRITE,
 };
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::syscall::validation::{SyscallError, UserStr};
 use alloc::vec::Vec;
-use core::mem::{self, MaybeUninit};
+use core::mem::{self};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Bounds constants
@@ -27,9 +27,6 @@ pub const EXOFS_NAME_MAX: usize = 255;
 pub const EXOFS_BLOB_MAX: usize = 16 * 1_024 * 1_024;
 pub const EXOFS_META_MAX: usize = 1_024;
 pub const EXOFS_LIST_MAX: usize = 256 * 32;
-pub const EXOFS_SNAP_LIST_MAX: usize = 128;
-pub const EXOFS_SNAP_NAME_MAX: usize = 64;
-pub const EXOFS_FD_INVALID: u32 = u32::MAX;
 pub const EXOFS_FD_MIN: u32 = 4;
 pub const EXOFS_FD_MAX: u32 = 65_535;
 
@@ -49,41 +46,16 @@ pub const EEXIST: i64 = -17;
 pub const ENODIR: i64 = -20;
 pub const EINVAL: i64 = -22;
 pub const ENOSPC: i64 = -28;
-pub const ENOSYS: i64 = -38;
 pub const ERANGE: i64 = -34;
 pub const EPROTO: i64 = -71;
 pub const EBADMSG: i64 = -74;
 pub const EOVERFLOW: i64 = -75;
 pub const ENOTSUP: i64 = -95;
-pub const EKEYREV: i64 = -126;
 pub const ENOEPOCH: i64 = -130;
 pub const EGCFULL: i64 = -131;
 pub const EQUOTA: i64 = -132;
 pub const EEPOCHFULL: i64 = -133;
 pub const ECOMMIT: i64 = -134;
-
-/// Checks the Zero-Trust MLS file access policy for the current process.
-pub(crate) fn check_exofs_zt_access(check_read: bool, check_write: bool) -> Result<(), i64> {
-    let tcb = crate::scheduler::core::switch::current_thread_raw();
-    let pid = if !tcb.is_null() {
-        // SAFETY: current_thread_raw() returns the active TCB on this CPU during the syscall.
-        unsafe { (*tcb).pid.0 }
-    } else {
-        0u32
-    };
-    if pid == 0 {
-        return Ok(());
-    }
-    let ctx = crate::security::zero_trust::context_for_caller(pid, 0);
-    let label = crate::security::zero_trust::SecurityLabel::user_default();
-    if check_read && crate::security::zero_trust::verify_file_read(&ctx, label, 0).is_err() {
-        return Err(EACCES);
-    }
-    if check_write && crate::security::zero_trust::verify_file_write(&ctx, label, 0).is_err() {
-        return Err(EACCES);
-    }
-    Ok(())
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ExofsError -> POSIX errno
@@ -169,7 +141,7 @@ pub const fn required_right_for(cap: CapabilityType) -> u32 {
         CapabilityType::ExoFsObjectSetMeta => RIGHT_SETMETA,
         CapabilityType::ExoFsGetContentHash => RIGHT_INSPECT_CONTENT,
         CapabilityType::ExoFsSnapshotCreate => RIGHT_SNAPSHOT_CREATE,
-        CapabilityType::ExoFsSnapshotMount => RIGHT_READ,
+        CapabilityType::ExoFsSnapshotMount => RIGHT_SNAPSHOT_CREATE,
         CapabilityType::ExoFsRelationCreate => RIGHT_RELATION_CREATE,
         CapabilityType::ExoFsRelationQuery => RIGHT_READ,
         CapabilityType::ExoFsGcTrigger => RIGHT_GC_TRIGGER,
@@ -177,21 +149,6 @@ pub const fn required_right_for(cap: CapabilityType) -> u32 {
         CapabilityType::ExoFsOpenByPathRead => RIGHT_READ,
         CapabilityType::ExoFsOpenByPathWrite => RIGHT_WRITE,
         CapabilityType::ExoFsReaddir => RIGHT_LIST,
-    }
-}
-
-/// Checks ExoFS capability rights.
-///
-/// `cap_rights_raw` is interpreted as an ExoFS rights bitmask (u32).
-/// Returns `EPERM` if the required right is missing.
-#[inline]
-pub fn verify_cap(cap_rights_raw: u64, cap: CapabilityType) -> Result<(), i64> {
-    let effective = (cap_rights_raw as u32) & ALL_RIGHTS;
-    let required = required_right_for(cap);
-    if effective & required == required {
-        Ok(())
-    } else {
-        Err(EPERM)
     }
 }
 
@@ -292,22 +249,6 @@ pub fn write_user_struct<T: Copy>(dst: u64, val: &T) -> Result<(), i64> {
     unsafe { copy_struct_to_user::<T>(dst, val).map_err(|_| EFAULT) }
 }
 
-/// Copies a POD struct from a kernel slice.
-#[inline]
-pub fn read_kernel_struct_from_bytes<T: Copy>(src: &[u8]) -> ExofsResult<T> {
-    let size = mem::size_of::<T>();
-    if src.len() < size {
-        return Err(ExofsError::CorruptedStructure);
-    }
-    let mut out = MaybeUninit::<T>::uninit();
-    // SAFETY: `src` is bounded to at least `size_of::<T>()`; `out` points to
-    // an uninitialized region of the same size and does not overlap `src`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, size);
-        Ok(out.assume_init())
-    }
-}
-
 /// Copies a kernel slice into an existing POD struct.
 #[inline]
 pub fn copy_kernel_bytes_to_struct<T: Copy>(dst: &mut T, src: &[u8]) -> ExofsResult<()> {
@@ -362,32 +303,6 @@ pub fn read_user_path_heap(ptr: u64, out: &mut Vec<u8>) -> Result<usize, i64> {
     Ok(path.len())
 }
 
-/// Reads a short name (<= `max`, <= EXOFS_NAME_MAX) from userspace.
-pub fn read_user_name_heap(ptr: u64, max: usize, out: &mut Vec<u8>) -> Result<usize, i64> {
-    if ptr == 0 {
-        return Err(EFAULT);
-    }
-    let cap = max.min(EXOFS_NAME_MAX).saturating_add(1);
-    out.clear();
-    out.try_reserve(cap).map_err(|_| ENOMEM)?;
-    out.resize(cap, 0u8);
-    // SAFETY: security invariant verified by the calling function's preconditions.
-    unsafe {
-        copy_from_user(out.as_mut_ptr(), ptr as *const u8, cap).map_err(|_| EFAULT)?;
-    }
-    let mut i = 0usize;
-    while i < cap {
-        if out[i] == 0 {
-            break;
-        }
-        i = i.wrapping_add(1);
-    }
-    if i == 0 {
-        return Err(EINVAL);
-    }
-    Ok(i)
-}
-
 /// Reads a bounded binary buffer from userspace.
 pub fn read_user_buf(ptr: u64, len: u64, out: &mut Vec<u8>) -> Result<(), i64> {
     let len = len as usize;
@@ -426,6 +341,7 @@ pub fn write_user_buf(dst: u64, src: &[u8]) -> Result<(), i64> {
 }
 
 /// Writes an optional u64 to userspace (no-op if null pointer).
+#[cfg(test)]
 #[inline]
 pub fn write_user_u64_opt(dst: u64, val: u64) -> Result<(), i64> {
     if dst == 0 {
@@ -435,17 +351,9 @@ pub fn write_user_u64_opt(dst: u64, val: u64) -> Result<(), i64> {
 }
 
 /// Writes an optional u32 to userspace.
+#[cfg(test)]
 #[inline]
 pub fn write_user_u32_opt(dst: u64, val: u32) -> Result<(), i64> {
-    if dst == 0 {
-        return Ok(());
-    }
-    write_user_buf(dst, &val.to_le_bytes())
-}
-
-/// Writes an optional i64 to userspace.
-#[inline]
-pub fn write_user_i64_opt(dst: u64, val: i64) -> Result<(), i64> {
     if dst == 0 {
         return Ok(());
     }
@@ -539,6 +447,7 @@ pub fn validate_user_ptr(ptr: u64, align: usize) -> Result<(), i64> {
 }
 
 /// Validates that a 32-byte identifier is neither all-FF nor all-zero.
+#[cfg(test)]
 #[inline]
 pub fn validate_id32(bytes: &[u8; 32]) -> Result<(), i64> {
     let mut all_ff = true;
@@ -560,6 +469,7 @@ pub fn validate_id32(bytes: &[u8; 32]) -> Result<(), i64> {
 }
 
 /// Validates a metadata length (1 <= len <= EXOFS_META_MAX).
+#[cfg(test)]
 #[inline]
 pub fn validate_meta_len(len: u64) -> Result<usize, i64> {
     if len == 0 {
@@ -572,54 +482,11 @@ pub fn validate_meta_len(len: u64) -> Result<usize, i64> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// UserPtr<T>
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Semantic wrapper for a typed userspace pointer.
-#[derive(Copy, Clone, Debug)]
-pub struct UserPtr<T> {
-    addr: u64,
-    _phantom: core::marker::PhantomData<*mut T>,
-}
-
-impl<T: Copy> UserPtr<T> {
-    #[inline]
-    pub fn new(addr: u64) -> Self {
-        Self {
-            addr,
-            _phantom: core::marker::PhantomData,
-        }
-    }
-
-    #[inline]
-    pub fn addr(self) -> u64 {
-        self.addr
-    }
-
-    #[inline]
-    pub fn is_null(self) -> bool {
-        self.addr == 0
-    }
-
-    /// # Safety — valid userspace address of size `size_of::<T>()`.
-    pub unsafe fn read(self) -> ExofsResult<T> {
-        copy_struct_from_user::<T>(self.addr)
-    }
-
-    /// # Safety — valid userspace address of size `size_of::<T>()`.
-    pub unsafe fn write(self, val: &T) -> ExofsResult<()> {
-        copy_struct_to_user::<T>(self.addr, val)
-    }
-}
-
-unsafe impl<T> Send for UserPtr<T> {}
-unsafe impl<T> Sync for UserPtr<T> {}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Syscall return helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns the syscall value from a Result<i64, i64>.
+#[cfg(test)]
 #[inline]
 pub fn syscall_ret(r: Result<i64, i64>) -> i64 {
     match r {
@@ -629,6 +496,7 @@ pub fn syscall_ret(r: Result<i64, i64>) -> i64 {
 }
 
 /// Converts an ExofsResult<i64> into a syscall return code.
+#[cfg(test)]
 #[inline]
 pub fn exofs_ret(r: ExofsResult<i64>) -> i64 {
     match r {
@@ -791,19 +659,6 @@ mod tests {
     }
 
     #[test]
-    fn test_userptr_null() {
-        let p: UserPtr<u64> = UserPtr::new(0);
-        assert!(p.is_null());
-    }
-
-    #[test]
-    fn test_userptr_not_null() {
-        let p: UserPtr<u64> = UserPtr::new(0x8000);
-        assert!(!p.is_null());
-        assert_eq!(p.addr(), 0x8000);
-    }
-
-    #[test]
     fn test_validate_meta_len_ok() {
         assert_eq!(validate_meta_len(1).test_unwrap(), 1);
         assert_eq!(
@@ -818,19 +673,6 @@ mod tests {
         assert_eq!(
             validate_meta_len(EXOFS_META_MAX as u64 + 1).unwrap_err(),
             ERANGE
-        );
-    }
-
-    #[test]
-    fn test_verify_cap_ok() {
-        assert!(verify_cap(RIGHT_READ as u64, CapabilityType::ExoFsObjectRead).is_ok());
-    }
-
-    #[test]
-    fn test_verify_cap_denied() {
-        assert_eq!(
-            verify_cap(0, CapabilityType::ExoFsObjectRead).unwrap_err(),
-            EPERM
         );
     }
 

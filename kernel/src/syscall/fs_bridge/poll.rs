@@ -4,22 +4,11 @@
 use super::*;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
-use spin::Mutex as SpinMutex;
 
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
+use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
-use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -398,7 +387,7 @@ pub fn fs_epoll_ctl(
             if existing_pos.is_some() {
                 return Err(FsBridgeError::Exists);
             }
-            if watches.len() >= MAX_EPOLL_WATCHES_GLOBAL {
+            if !crate::security::may_take_a_place(watches.len(), MAX_EPOLL_WATCHES_GLOBAL, pid) {
                 return Err(FsBridgeError::NoSpace);
             }
             let pid_watches = watches.iter().filter(|w| w.pid == pid).count();

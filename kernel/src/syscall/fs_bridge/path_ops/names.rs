@@ -15,6 +15,7 @@ use super::resolution::{
     upsert_parent_entry,
 };
 
+use crate::fs::elf_loader_impl::cache as elf_cache;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::path::path_component::PathComponent;
@@ -56,15 +57,15 @@ fn forget_content(blob: &BlobId) {
 
 /// Blob to change when the file `path` is about to be written.
 ///
-/// The pages of a program are read from its file while it runs, so the file of a program
-/// started since the boot never changes: the name gets a new blob, which starts as a copy
+/// The file of a program that runs never changes: the name gets a new blob, which starts as a copy
 /// or empty, and the next start uses it. With several names this would split the file in
 /// two: it is refused, like a running program on other systems.
 ///
 /// `path` is normalized, without symbolic links; the names must be locked.
 pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobId, FsBridgeError> {
     let (blob, kind) = path_entry(path)?;
-    if !crate::fs::elf_loader_impl::registry::is_elf_blob_registered(&blob) {
+    if !elf_cache::is_running(&blob) {
+        elf_cache::forget_image(&blob);
         return Ok(blob);
     }
     if blob_names::has_several_names(&blob).map_err(exofs_to_bridge_error)? {

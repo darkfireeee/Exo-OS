@@ -10,9 +10,11 @@
 //! - **ARITH-02** : checked_add on all offset calculations.
 
 extern crate alloc;
-use alloc::vec::Vec;
 
-use super::path_component::{PathComponent, PathParser};
+#[cfg(test)]
+use crate::fs::exofs::path::path_component::PathComponent;
+#[cfg(test)]
+use crate::fs::exofs::path::path_component::PathParser;
 use crate::fs::exofs::core::{ExofsError, ExofsResult, ObjectId};
 use crate::scheduler::sync::spinlock::SpinLock;
 
@@ -27,66 +29,6 @@ pub const STORE_SIZE: usize = 128;
 const STORE_MASK: usize = STORE_SIZE - 1;
 
 // -- SymlinkTarget ------------------------------------------------------------
-
-/// Target of a symbolic link: raw path in bytes (max 4096).
-///
-/// Inline storage: no heap allocation per target.
-#[derive(Clone)]
-pub struct SymlinkTarget {
-    bytes: [u8; SYMLINK_TARGET_MAX],
-    len: u16,
-    /// Symlink object OID.
-    pub oid: ObjectId,
-    /// `true` if target is an absolute path.
-    pub is_absolute: bool,
-}
-
-impl SymlinkTarget {
-    /// Creates a symlink target from a byte slice.
-    pub fn new(raw: &[u8], oid: ObjectId) -> ExofsResult<Self> {
-        if raw.is_empty() {
-            return Err(ExofsError::InvalidPathComponent);
-        }
-        if raw.len() > SYMLINK_TARGET_MAX {
-            return Err(ExofsError::PathTooLong);
-        }
-        if raw.contains(&0u8) {
-            return Err(ExofsError::InvalidPathComponent);
-        }
-        let is_absolute = raw.first() == Some(&b'/');
-        let mut storage = [0u8; SYMLINK_TARGET_MAX];
-        storage[..raw.len()].copy_from_slice(raw);
-        Ok(SymlinkTarget {
-            bytes: storage,
-            len: raw.len() as u16,
-            oid,
-            is_absolute,
-        })
-    }
-
-    /// Returns target bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
-    }
-    /// Target length.
-    pub fn len(&self) -> usize {
-        self.len as usize
-    }
-    /// `true` if target is empty (should not happen).
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl core::fmt::Debug for SymlinkTarget {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "SymlinkTarget({:?})",
-            core::str::from_utf8(self.as_bytes()).unwrap_or("?")
-        )
-    }
-}
 
 // -- SymlinkStoreEntry --------------------------------------------------------
 
@@ -107,6 +49,7 @@ impl SymlinkStoreEntry {
         }
     }
 
+    #[cfg(test)]
     fn target_bytes(&self) -> &[u8] {
         &self.target[..self.len as usize]
     }
@@ -146,6 +89,7 @@ impl SymlinkStoreInner {
         Ok(())
     }
 
+    #[cfg(test)]
     fn lookup(&self, oid: &ObjectId) -> Option<&[u8]> {
         for e in &self.entries {
             if e.valid && e.oid.as_bytes() == oid.as_bytes() {
@@ -161,17 +105,6 @@ impl SymlinkStoreInner {
                 e.valid = false;
             }
         }
-    }
-
-    fn flush(&mut self) {
-        for e in &mut self.entries {
-            e.valid = false;
-        }
-        self.count = 0;
-    }
-
-    fn count(&self) -> usize {
-        self.count
     }
 }
 
@@ -195,6 +128,7 @@ impl SymlinkStore {
     }
 
     /// Looks up a symlink OID target. Returns a copy.
+    #[cfg(test)]
     pub fn lookup(&self, oid: &ObjectId) -> Option<Vec<u8>> {
         let g = self.inner.lock();
         g.lookup(oid).map(|b| {
@@ -210,14 +144,6 @@ impl SymlinkStore {
     pub fn invalidate(&self, oid: &ObjectId) {
         self.inner.lock().invalidate(oid);
     }
-    /// Flushes the store.
-    pub fn flush(&self) {
-        self.inner.lock().flush();
-    }
-    /// Number of valid entries.
-    pub fn count(&self) -> usize {
-        self.inner.lock().count()
-    }
 }
 
 /// Global symlink store.
@@ -226,6 +152,7 @@ pub static SYMLINK_STORE: SymlinkStore = SymlinkStore::new_const();
 // -- SymlinkChain : iterative chain resolution (RECUR-01) ─────────────────
 
 /// Result of resolving a chain of symlinks.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct SymlinkResolution {
     /// Resolved components.
@@ -249,6 +176,7 @@ pub struct SymlinkResolution {
 /// # Errors
 /// - `TooManySymlinks` if depth > max_depth.
 /// - `InvalidPathComponent` / `PathTooLong` if invalid path.
+#[cfg(test)]
 pub fn resolve_symlink_chain<F>(
     initial_target: &[u8],
     max_depth: usize,
@@ -335,89 +263,7 @@ pub fn invalidate_symlink(oid: &ObjectId) {
 
 // -- SymlinkResolveContext : resolution context ───────────────────────────
 
-/// Context for resolving a chain of symlinks.
-///
-/// Maintains complete state for multi-step iterative resolution.
-pub struct SymlinkResolveContext {
-    /// Current working path.
-    current_path: Vec<u8>,
-    /// Reached resolution depth.
-    pub depth: usize,
-    /// Depth limit.
-    pub limit: usize,
-}
-
-impl SymlinkResolveContext {
-    /// Creates a context for initial path.
-    pub fn new(path: &[u8], limit: usize) -> ExofsResult<Self> {
-        if path.len() > SYMLINK_TARGET_MAX {
-            return Err(ExofsError::PathTooLong);
-        }
-        let mut current_path: Vec<u8> = Vec::new();
-        current_path
-            .try_reserve(path.len())
-            .map_err(|_| ExofsError::NoMemory)?;
-        current_path.extend_from_slice(path);
-        Ok(SymlinkResolveContext {
-            current_path,
-            depth: 0,
-            limit,
-        })
-    }
-
-    /// Follows a symlink: updates current path.
-    pub fn follow(&mut self, target: &[u8]) -> ExofsResult<()> {
-        self.depth = self
-            .depth
-            .checked_add(1)
-            .ok_or(ExofsError::OffsetOverflow)?;
-        if self.depth > self.limit {
-            return Err(ExofsError::TooManySymlinks);
-        }
-        if target.len() > SYMLINK_TARGET_MAX {
-            return Err(ExofsError::PathTooLong);
-        }
-        self.current_path.clear();
-        self.current_path
-            .try_reserve(target.len())
-            .map_err(|_| ExofsError::NoMemory)?;
-        self.current_path.extend_from_slice(target);
-        Ok(())
-    }
-
-    /// Current path.
-    pub fn current(&self) -> &[u8] {
-        &self.current_path
-    }
-
-    /// `true` if depth limit is reached.
-    pub fn is_exhausted(&self) -> bool {
-        self.depth >= self.limit
-    }
-}
-
 // -- SymlinkMetadata ----------------------------------------------------------
-
-/// Metadata attached to a symbolic link.
-#[derive(Clone, Debug)]
-pub struct SymlinkMetadata {
-    pub oid: ObjectId,
-    pub target_len: usize,
-    pub is_absolute: bool,
-    pub creation_tick: u64,
-}
-
-impl SymlinkMetadata {
-    /// Creates metadata from a target.
-    pub fn from_target(oid: ObjectId, target: &[u8]) -> Self {
-        SymlinkMetadata {
-            oid,
-            target_len: target.len(),
-            is_absolute: target.first() == Some(&b'/'),
-            creation_tick: crate::arch::time::read_ticks(),
-        }
-    }
-}
 
 // -- Structural verification functions -----------------------------------
 
@@ -427,6 +273,7 @@ impl SymlinkMetadata {
 /// - Length <= SYMLINK_TARGET_MAX.
 /// - No NUL.
 /// - Valid UTF-8.
+#[cfg(test)]
 pub fn validate_symlink_target(raw: &[u8]) -> ExofsResult<()> {
     if raw.is_empty() {
         return Err(ExofsError::InvalidPathComponent);
@@ -439,12 +286,6 @@ pub fn validate_symlink_target(raw: &[u8]) -> ExofsResult<()> {
     }
     core::str::from_utf8(raw).map_err(|_| ExofsError::InvalidPathComponent)?;
     Ok(())
-}
-
-/// Verifies and returns a `SymlinkTarget`.
-pub fn checked_symlink_target(raw: &[u8], oid: ObjectId) -> ExofsResult<SymlinkTarget> {
-    validate_symlink_target(raw)?;
-    SymlinkTarget::new(raw, oid)
 }
 
 // -- Additional tests ---------------------------------------------------
@@ -461,31 +302,6 @@ mod extra_tests {
     }
 
     #[test]
-    fn test_resolve_context_follow() {
-        let mut ctx = SymlinkResolveContext::new(b"/a/b", 5).test_unwrap();
-        ctx.follow(b"/c/d").test_unwrap();
-        assert_eq!(ctx.current(), b"/c/d");
-        assert_eq!(ctx.depth, 1);
-    }
-
-    #[test]
-    fn test_resolve_context_exhaustion() {
-        let mut ctx = SymlinkResolveContext::new(b"/loop", 2).test_unwrap();
-        ctx.follow(b"/loop").test_unwrap();
-        ctx.follow(b"/loop").test_unwrap();
-        assert!(ctx.is_exhausted());
-        assert!(ctx.follow(b"/loop").is_err());
-    }
-
-    #[test]
-    fn test_metadata() {
-        let oid = fake_oid(9);
-        let m = SymlinkMetadata::from_target(oid.clone(), b"/var/run");
-        assert!(m.is_absolute);
-        assert_eq!(m.target_len, 8);
-    }
-
-    #[test]
     fn test_validate_target_ok() {
         validate_symlink_target(b"/valid").test_unwrap();
     }
@@ -496,12 +312,6 @@ mod extra_tests {
         assert!(validate_symlink_target(bad).is_err());
     }
 
-    #[test]
-    fn test_checked_target() {
-        let oid = fake_oid(10);
-        let t = checked_symlink_target(b"/usr/local", oid).test_unwrap();
-        assert_eq!(t.as_bytes(), b"/usr/local");
-    }
 }
 
 #[cfg(test)]
@@ -514,24 +324,6 @@ mod tests {
         ObjectId(a)
     }
 
-    #[test]
-    fn test_symlink_target_new() {
-        let t = SymlinkTarget::new(b"/home/user", fake_oid(1)).test_unwrap();
-        assert_eq!(t.as_bytes(), b"/home/user");
-        assert!(t.is_absolute);
-    }
-    #[test]
-    fn test_symlink_target_relative() {
-        let t = SymlinkTarget::new(b"../other", fake_oid(2)).test_unwrap();
-        assert!(!t.is_absolute);
-    }
-    #[test]
-    fn test_symlink_target_empty() {
-        assert!(matches!(
-            SymlinkTarget::new(b"", fake_oid(3)),
-            Err(ExofsError::InvalidPathComponent)
-        ));
-    }
     #[test]
     fn test_store_lookup() {
         let store = SymlinkStore::new_const();

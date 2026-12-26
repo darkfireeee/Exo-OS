@@ -20,7 +20,6 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{
     BlobId, DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, ObjectId,
 };
-use crate::fs::exofs::crypto::at_rest;
 use crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn;
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
@@ -173,10 +172,8 @@ fn write_raw_catalog(
 }
 
 /// Writes `raw_on_disk` blocks directly to disk starting at `base_lba` and
-/// returns the corresponding blob plaintext (pre-XORed with `at_rest::xor_block`
-/// when at-rest encryption is active under `cfg(test)`).
-fn write_raw_blob_blocks_and_compute_plaintext(
-    blob_id: &BlobId,
+/// returns the corresponding blob plaintext.
+fn write_raw_blob_blocks(
     base_lba: u64,
     raw_on_disk: &[u8],
     block_size: usize,
@@ -194,20 +191,7 @@ fn write_raw_blob_blocks_and_compute_plaintext(
     })
     .expect("write_raw_blob_blocks failed");
 
-    let mut plaintext = raw_on_disk.to_vec();
-    if let Some(key) = at_rest::blob_at_rest_key(blob_id) {
-        let mut off = 0usize;
-        while off < plaintext.len() {
-            at_rest::xor_block(
-                &key,
-                blob_id,
-                off as u64,
-                &mut plaintext[off..off + block_size],
-            );
-            off += block_size;
-        }
-    }
-    plaintext
+    raw_on_disk.to_vec()
 }
 
 /// Fills remaining free space on a 4 KiB-block disk using 64-block chunks
@@ -556,9 +540,7 @@ fn heap_bound_legacy_blob_in_reserved_zone() {
     for (idx, b) in raw_bytes.iter_mut().enumerate() {
         *b = ((idx * 13 + 7) & 0xFF) as u8;
     }
-    let original_plaintext = write_raw_blob_blocks_and_compute_plaintext(
-        &legacy_id,
-        HEAP_END_LBA_4K,
+    let original_plaintext = write_raw_blob_blocks(HEAP_END_LBA_4K,
         &raw_bytes,
         BLOCK_SIZE_4K as usize,
     );
@@ -693,9 +675,7 @@ fn heap_bound_fake_epoch_in_reserved_blob() {
     raw_on_disk[..104].copy_from_slice(&fake_rec.to_bytes());
 
     let legacy_id = test_blob_id(4_001);
-    let expected_plaintext = write_raw_blob_blocks_and_compute_plaintext(
-        &legacy_id,
-        HEAP_END_LBA_4K,
+    let expected_plaintext = write_raw_blob_blocks(HEAP_END_LBA_4K,
         &raw_on_disk,
         BLOCK_SIZE_4K as usize,
     );
@@ -780,9 +760,7 @@ fn heap_bound_fake_superblock_in_reserved_blob() {
     raw_on_disk[bs..bs + fake_sb_bytes.len()].copy_from_slice(&fake_sb_bytes);
 
     let legacy_id = test_blob_id(4_002);
-    let expected_plaintext = write_raw_blob_blocks_and_compute_plaintext(
-        &legacy_id,
-        HEAP_END_LBA_4K,
+    let expected_plaintext = write_raw_blob_blocks(HEAP_END_LBA_4K,
         &raw_on_disk,
         bs,
     );
@@ -891,9 +869,7 @@ fn heap_bound_cleanup_legacy_zeroes() {
     raw_on_disk[bs..bs + fake_sb_bytes.len()].copy_from_slice(&fake_sb_bytes);
 
     let stale_root_id = epoch_commit::epoch_root_blob_id(1);
-    let _plaintext = write_raw_blob_blocks_and_compute_plaintext(
-        &stale_root_id,
-        HEAP_END_LBA_4K,
+    let _plaintext = write_raw_blob_blocks(HEAP_END_LBA_4K,
         &raw_on_disk,
         bs,
     );

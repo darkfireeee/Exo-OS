@@ -47,6 +47,7 @@ static FS_READY: AtomicBool = AtomicBool::new(false);
 /// Must be called exactly once from the BSP.
 pub unsafe fn fs_bridge_init() {
     FS_READY.store(true, Ordering::Release);
+    share_temporary_directories();
 }
 
 /// Returns `true` if the fs/ subsystem is ready.

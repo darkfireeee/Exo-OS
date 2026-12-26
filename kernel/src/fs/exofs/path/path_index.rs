@@ -25,8 +25,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::path_component::{siphash_keyed, validate_component, PathComponent, NAME_MAX};
 use super::path_index_tree::PathIndexTree;
 use crate::fs::exofs::core::{ExofsError, ExofsResult, ObjectId};
-#[cfg(target_os = "none")]
-use crate::fs::exofs::crypto::ENTROPY_POOL;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -36,8 +34,6 @@ pub const PATH_INDEX_MAGIC: u32 = 0x50494458;
 pub const PATH_INDEX_VERSION: u16 = 1;
 /// Split threshold: if entry_count exceeds this value, split is recommended.
 pub const PATH_INDEX_SPLIT_THRESHOLD: u32 = 192;
-/// Merge threshold: if entry_count is lower, merge is considered.
-pub const PATH_INDEX_MERGE_THRESHOLD: u32 = 48;
 
 // Global SipHash mount key (PATH-01 / S-12)
 static MOUNT_KEY_READY: AtomicBool = AtomicBool::new(false);
@@ -67,7 +63,11 @@ pub fn ensure_mount_key_initialized() {
     }
 
     #[cfg(target_os = "none")]
-    let mut key = ENTROPY_POOL.random_16();
+    let mut key = {
+        let mut key = [0u8; 16];
+        crate::security::rng_fill(&mut key);
+        key
+    };
     #[cfg(not(target_os = "none"))]
     let mut key = [0u8; 16];
 
@@ -269,6 +269,7 @@ impl PathIndex {
     }
 
     /// Number of entries in the index.
+    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> usize {
         self.tree.len()
@@ -277,27 +278,6 @@ impl PathIndex {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.tree.is_empty()
-    }
-
-    /// Sets the mount SipHash key and rebuilds the hash table (PATH-01).
-    ///
-    /// Call after `from_bytes()` to enable HashDoS protection.
-    /// Rebuilds the tree with the new key — O(n).
-    pub fn set_mount_key(&mut self, key: [u8; 16]) -> ExofsResult<()> {
-        self.mount_key = key;
-        self.tree = PathIndexTree::new_with_key(key);
-        let mut i = 0usize;
-        while i < self.entries.len() {
-            let e = &self.entries[i];
-            let name_slice = &e.name[..e.name_len as usize];
-            let comp = super::path_component::validate_component(name_slice)
-                .map_err(|_| ExofsError::CorruptedStructure)?;
-            self.tree
-                .insert(&comp, e.oid.clone(), e.kind)
-                .map_err(|_| ExofsError::CorruptedStructure)?;
-            i = i.wrapping_add(1);
-        }
-        Ok(())
     }
 
     // ── Deserialization ───────────────────────────────────────────────────────
@@ -509,58 +489,16 @@ impl PathIndex {
         }
     }
 
-    /// Updates the OID of an existing entry.
-    pub fn update(&mut self, comp: &PathComponent, new_oid: ObjectId) -> ExofsResult<()> {
-        let mut found = false;
-
-        match self.tree.update_oid(comp, new_oid.clone()) {
-            Ok(()) => found = true,
-            Err(ExofsError::ObjectNotFound) => {}
-            Err(err) => return Err(err),
-        }
-
-        let name = comp.as_bytes();
-        for e in &mut self.entries {
-            if e.name_bytes() == name {
-                e.oid = new_oid.clone();
-                found = true;
-                break;
-            }
-        }
-
-        if !found {
-            return Err(ExofsError::ObjectNotFound);
-        }
-
-        self.dirty = true;
-        Ok(())
-    }
-
     /// `true` if index needs to be split.
+    #[cfg(test)]
     #[inline]
     pub fn needs_split(&self) -> bool {
         self.entries.len() as u32 >= self.split_threshold
     }
 
-    /// `true` if index is eligible for merge.
-    #[inline]
-    pub fn needs_merge(&self) -> bool {
-        (self.entries.len() as u32) < PATH_INDEX_MERGE_THRESHOLD
-    }
-
     /// Returns reference to in-memory entries (for split/merge).
     pub fn entries(&self) -> &[InMemoryEntry] {
         &self.entries
-    }
-
-    /// Returns mutable reference to entries (for split/merge).
-    pub fn entries_mut(&mut self) -> &mut Vec<InMemoryEntry> {
-        &mut self.entries
-    }
-
-    /// Returns reference to tree (for inspection).
-    pub fn tree(&self) -> &PathIndexTree {
-        &self.tree
     }
 
     // ── Private helpers ────────────────────────────────────────────────────────

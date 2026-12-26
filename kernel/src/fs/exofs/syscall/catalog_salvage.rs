@@ -4,14 +4,17 @@
 //! no longer be trusted, each of its entries still can: it is good if the blocks that it points to
 //! give the checksum that it announces. What cannot be proved is not taken.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use super::object_store::{
     blocks_for, data_lba_start, read_content, CatalogCopyLayout, FreeExtent, ParsedCatalog, PersistedBlobMapping,
     OBJECT_INDEX_ENTRY_SIZE, OBJECT_INDEX_HEADER_SIZE_V2,
 };
+use super::{attributes, blob_names};
+use crate::fs::exofs::core::types::object_id_from_blob_id;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
+use crate::fs::exofs::path::path_index::{for_each_raw_name, is_directory_list};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 
 fn number<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
@@ -38,7 +41,7 @@ fn entry(bytes: &[u8]) -> (BlobId, PersistedBlobMapping) {
 }
 
 /// True if the entry is possible, and its content is the one that was saved.
-fn is_proved(device: &dyn BlockDevice, blob: &BlobId, mapping: PersistedBlobMapping, first: u64, end: u64) -> ExofsResult<bool> {
+fn is_proved(device: &dyn BlockDevice, mapping: PersistedBlobMapping, first: u64, end: u64) -> ExofsResult<bool> {
     let block_size = device.block_size();
     let Some(last) = mapping.base_lba.checked_add(mapping.allocated_blocks) else { return Ok(false) };
     let fits = mapping.block_size == block_size
@@ -49,12 +52,40 @@ fn is_proved(device: &dyn BlockDevice, blob: &BlobId, mapping: PersistedBlobMapp
     if !fits || mapping.size_bytes != 0 && mapping.checksum == 0 {
         return Ok(false);
     }
-    match read_content(device, blob, mapping, |_| Ok(())) {
+    match read_content(device, mapping, |_| Ok(())) {
         Ok(()) => Ok(true),
         Err(ExofsError::NoMemory) => Err(ExofsError::NoMemory),
         // Not the right bytes, or a block that cannot be read: this content is lost, not the others.
         Err(_) => Ok(false),
     }
+}
+
+/// Identifiers that the directories among `found` give to their files.
+fn named(device: &dyn BlockDevice, found: &BTreeMap<BlobId, PersistedBlobMapping>) -> ExofsResult<BTreeSet<[u8; 32]>> {
+    let mut named = BTreeSet::new();
+    for &mapping in found.values() {
+        let mut list: Vec<u8> = Vec::new();
+        let read = read_content(device, mapping, |part| {
+            if list.is_empty() && !is_directory_list(part) {
+                // A file: nothing more of it is read.
+                return Err(ExofsError::WrongObjectKind);
+            }
+            list.try_reserve(part.len()).map_err(|_| ExofsError::NoMemory)?;
+            list.extend_from_slice(part);
+            Ok(())
+        });
+        match read {
+            Ok(()) => {
+                // A list that ends too early still has the names before its end.
+                let _ = for_each_raw_name(&list, |_, object, _| {
+                    named.insert(object.0);
+                });
+            }
+            Err(ExofsError::NoMemory) => return Err(ExofsError::NoMemory),
+            Err(_) => {}
+        }
+    }
+    Ok(named)
 }
 
 /// Builds a catalog with the entries of `copies` that are proved, `None` without any. Nothing is
@@ -73,6 +104,8 @@ pub(super) fn salvage(
     let mut found: BTreeMap<BlobId, PersistedBlobMapping> = BTreeMap::new();
     // First block and end of what is taken, by first block.
     let mut taken: BTreeMap<u64, u64> = BTreeMap::new();
+    // The two copies give the same content two identifiers, that its checksum does not cover: one of them is damaged.
+    let mut rivals: Vec<(BlobId, BlobId)> = Vec::new();
     for copy in copies {
         for bytes in copy.get(OBJECT_INDEX_HEADER_SIZE_V2..).unwrap_or_default().chunks_exact(OBJECT_INDEX_ENTRY_SIZE) {
             let (blob, mapping) = entry(bytes);
@@ -82,7 +115,14 @@ pub(super) fn salvage(
             let (base, end) = (mapping.base_lba, mapping.base_lba.saturating_add(mapping.allocated_blocks));
             let is_taken = mapping.allocated_blocks != 0
                 && taken.range(..end).next_back().is_some_and(|(_, &other_end)| other_end > base);
-            if is_taken || !is_proved(device, &blob, mapping, first, heap_end)? {
+            if is_taken {
+                if let Some((&other, _)) = found.iter().find(|(_, other)| **other == mapping) {
+                    rivals.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
+                    rivals.push((other, blob));
+                }
+                continue;
+            }
+            if !is_proved(device, mapping, first, heap_end)? {
                 continue;
             }
             if mapping.allocated_blocks != 0 {
@@ -93,6 +133,24 @@ pub(super) fn salvage(
     }
     if found.is_empty() {
         return Ok(None);
+    }
+
+    if !rivals.is_empty() {
+        let named = named(device, &found)?;
+        let is_known = |blob: &BlobId| {
+            *blob == blob_names::root_directory()
+                || attributes::is_record(blob)
+                || blob_names::is_record(blob)
+                || named.contains(&blob.0)
+                || named.contains(&object_id_from_blob_id(blob).0)
+        };
+        for (blob, other) in rivals {
+            if is_known(&other) && !is_known(&blob) && !found.contains_key(&other) {
+                if let Some(mapping) = found.remove(&blob) {
+                    found.insert(other, mapping);
+                }
+            }
+        }
     }
 
     // Everything between the contents is free.

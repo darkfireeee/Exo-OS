@@ -79,11 +79,10 @@ pub(crate) fn is_record(blob: &BlobId) -> bool {
     *blob == waiting_list_blob()
 }
 
-/// True if the content of a removed file is still needed: it is open, or it is a program
-/// started since the boot, whose pages are read from the disk when needed.
+/// True if the content of a removed file is still needed: it is open, or it is a program that runs.
 pub(crate) fn is_in_use(blob: &BlobId) -> bool {
     OBJECT_TABLE.open_count_for(blob) != 0
-        || crate::fs::elf_loader_impl::registry::is_elf_blob_registered(blob)
+        || crate::fs::elf_loader_impl::cache::is_running(blob)
 }
 
 /// Called by a save before it freezes the content: records those of `requested` that

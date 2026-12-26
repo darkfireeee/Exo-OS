@@ -43,6 +43,7 @@ impl ObjectFdTableInner {
         }
     }
 
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.slots.fill(ObjectFdEntry::empty());
         self.open_count = 0;

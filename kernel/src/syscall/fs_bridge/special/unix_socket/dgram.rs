@@ -8,7 +8,7 @@ use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::copy_to_user;
 
 use super::state::{
-    check_and_scope_abstract_unix_addr, is_abstract_unix_addr, parse_sockaddr_un_path,
+    check_and_scope_abstract_unix_addr, check_may_talk, is_abstract_unix_addr, parse_sockaddr_un_path,
     write_sockaddr_un,
 };
 
@@ -210,6 +210,7 @@ pub fn fs_unix_sendto(
                 crate::syscall::numbers::SYS_SENDTO as u32,
             )?;
             let is_abstract = is_abstract_unix_addr(&normalized);
+            check_may_talk(&normalized, pid)?;
             let found = UNIX_DGRAM_ENDPOINTS
                 .lock()
                 .iter()

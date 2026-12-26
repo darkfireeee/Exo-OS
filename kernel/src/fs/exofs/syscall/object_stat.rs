@@ -2,13 +2,17 @@
 //!
 //! RULE 9/10/RECUR-01/OOM-02/ARITH-02.
 
+#[cfg(test)]
+use crate::fs::exofs::cache::BLOB_CACHE;
+#[cfg(test)]
+use crate::fs::exofs::syscall::object_store;
+use super::named_path;
 use super::object_fd::OBJECT_TABLE;
-use super::object_store;
 use super::validation::{
-    copy_kernel_bytes_to_struct, exofs_err_to_errno, kernel_struct_to_bytes, read_user_path_heap,
+    exofs_err_to_errno, read_user_path_heap,
     write_user_struct, CapabilityType, EFAULT, EINVAL,
 };
-use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
+use crate::fs::exofs::cache::blob_cache::BlobSnapshot;
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
@@ -61,7 +65,6 @@ const _: () = assert!(
     core::mem::size_of::<ObjectStat>() == 176,
     "ObjectStat ABI size changed — verifier syscall object_stat"
 );
-const OBJECT_STAT_SIZE: usize = 176;
 
 impl Default for ObjectStat {
     fn default() -> Self {
@@ -138,7 +141,7 @@ fn stat_by_fd(fd: u32, flags: u32) -> ExofsResult<ObjectStat> {
     let mut s = ObjectStat::from_blob(blob_id, data.len(), entry.epoch_id, 0);
     s.access_flags = entry.flags;
     s.owner_uid = entry.owner_uid;
-    if flags & stat_flags::INCLUDE_HASH != 0 {
+    if flags & stat_flags::INCLUDE_HASH != 0 && entry.can_read() {
         s.fill_hash(&data);
     }
     Ok(s)
@@ -152,7 +155,16 @@ fn stat_by_path(path_bytes: &[u8], path_len: usize, flags: u32) -> ExofsResult<O
     if path_len == 0 {
         return Err(ExofsError::InvalidArgument);
     }
-    let blob_id = BlobId::from_bytes_blake3(&path_bytes[..path_len]);
+    let path = &path_bytes[..path_len];
+    if !named_path::tree_available() {
+        return stat_blob(super::path_resolve::blob_from_path_alone(path)?, flags);
+    }
+    // Only through the directories that the program may enter.
+    let _names = super::blob_names::lock_names();
+    let blob_id = named_path::find(path)?.ok_or(ExofsError::ObjectNotFound)?;
+    if flags & stat_flags::INCLUDE_HASH != 0 {
+        named_path::check_may_open(path, &blob_id, true, false)?;
+    }
     stat_blob(blob_id, flags)
 }
 
@@ -278,6 +290,7 @@ pub fn sys_exofs_object_stat(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns the logical size of an object (0 if absent).
+#[cfg(test)]
 pub fn object_size(blob_id: &BlobId) -> ExofsResult<u64> {
     if let Some(len) = BLOB_CACHE.len(blob_id) {
         return Ok(len as u64);
@@ -285,12 +298,8 @@ pub fn object_size(blob_id: &BlobId) -> ExofsResult<u64> {
     Ok(object_store::persisted_size(blob_id)?.unwrap_or(0))
 }
 
-/// Returns the simulated last modification time (provided epoch_id, 0 otherwise).
-pub fn object_epoch(blob_id: &BlobId) -> u64 {
-    BLOB_CACHE.get(blob_id).map(|_| 0u64).unwrap_or(0)
-}
-
 /// Returns true if the object is a directory (magic header).
+#[cfg(test)]
 pub fn is_directory(blob_id: &BlobId) -> bool {
     let data = match BLOB_CACHE.get(blob_id) {
         Some(d) => d,
@@ -304,6 +313,7 @@ pub fn is_directory(blob_id: &BlobId) -> bool {
 
 /// Builds a compact stats block for multiple blobs.
 /// OOM-02: try_reserve. RECUR-01: while.
+#[cfg(test)]
 pub fn stat_batch(blob_ids: &[BlobId], flags: u32) -> ExofsResult<Vec<ObjectStat>> {
     let mut out: Vec<ObjectStat> = Vec::new();
     out.try_reserve(blob_ids.len())
@@ -325,6 +335,7 @@ pub fn stat_batch(blob_ids: &[BlobId], flags: u32) -> ExofsResult<Vec<ObjectStat
 use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
+    use crate::fs::exofs::cache::BLOB_CACHE;
     use super::*;
 
     fn insert(path: &[u8], data: &[u8]) -> BlobId {
@@ -428,86 +439,6 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Advanced utilities: stats export/diff
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Size difference between two versions of the same object.
-/// ARITH-02: saturating_sub.
-pub fn size_delta(old: &ObjectStat, new_size: u64) -> i64 {
-    let diff = new_size.saturating_sub(old.size);
-    diff as i64
-}
-
-/// Returns true if both stats refer to the same object (identical blob_id).
-pub fn same_object(a: &ObjectStat, b: &ObjectStat) -> bool {
-    let mut eq = true;
-    let mut i = 0usize;
-    while i < 32 {
-        if a.blob_id[i] != b.blob_id[i] {
-            eq = false;
-            break;
-        }
-        i = i.wrapping_add(1);
-    }
-    eq
-}
-
-/// Serializes an `ObjectStat` into raw bytes.
-/// OOM-02: try_reserve. RECUR-01: while.
-pub fn serialize_stat(s: &ObjectStat) -> ExofsResult<Vec<u8>> {
-    let size = OBJECT_STAT_SIZE;
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve(size).map_err(|_| ExofsError::NoMemory)?;
-    let raw = kernel_struct_to_bytes::<_, OBJECT_STAT_SIZE>(s);
-    let mut i = 0usize;
-    while i < size {
-        buf.push(raw[i]);
-        i = i.wrapping_add(1);
-    }
-    Ok(buf)
-}
-
-/// Deserializes an `ObjectStat` from a byte slice.
-pub fn deserialize_stat(bytes: &[u8]) -> ExofsResult<ObjectStat> {
-    let size = OBJECT_STAT_SIZE;
-    if bytes.len() < size {
-        return Err(ExofsError::InvalidArgument);
-    }
-    let mut s = ObjectStat::default();
-    copy_kernel_bytes_to_struct(&mut s, bytes)?;
-    Ok(s)
-}
-
-/// Compares the content hash of two stats.
-/// Returns `true` if identical (content unchanged).
-pub fn same_content(a: &ObjectStat, b: &ObjectStat) -> bool {
-    let mut eq = true;
-    let mut i = 0usize;
-    while i < 32 {
-        if a.content_hash[i] != b.content_hash[i] {
-            eq = false;
-            break;
-        }
-        i = i.wrapping_add(1);
-    }
-    eq
-}
-
-/// Returns true if the stat indicates the object was modified (non-zero hash).
-pub fn is_content_known(s: &ObjectStat) -> bool {
-    let mut nonzero = false;
-    let mut i = 0usize;
-    while i < 32 {
-        if s.content_hash[i] != 0 {
-            nonzero = true;
-            break;
-        }
-        i = i.wrapping_add(1);
-    }
-    nonzero
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Compact stat for logging
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -524,25 +455,10 @@ pub struct CompactStat {
 
 const _: () = assert!(core::mem::size_of::<CompactStat>() == 56);
 
-impl CompactStat {
-    pub fn from_full(s: &ObjectStat) -> Self {
-        let mut c = Self {
-            size: s.size,
-            epoch_id: s.epoch_id,
-            kind: s.kind,
-            ..Self::default()
-        };
-        let mut i = 0usize;
-        while i < 32 {
-            c.blob_id[i] = s.blob_id[i];
-            i = i.wrapping_add(1);
-        }
-        c
-    }
-}
-
 #[cfg(test)]
 mod advanced_tests {
+    #[cfg(test)]
+    use crate::fs::exofs::cache::BLOB_CACHE;
     use super::*;
 
     fn insert(path: &[u8], data: &[u8]) -> BlobId {
@@ -552,94 +468,7 @@ mod advanced_tests {
     }
 
     #[test]
-    fn test_size_delta_positive() {
-        let s = ObjectStat {
-            size: 100,
-            ..ObjectStat::default()
-        };
-        assert_eq!(size_delta(&s, 150), 50);
-    }
-
-    #[test]
-    fn test_size_delta_negative_clamped() {
-        let s = ObjectStat {
-            size: 200,
-            ..ObjectStat::default()
-        };
-        // saturating_sub clamps to 0 so delta = 0
-        assert_eq!(size_delta(&s, 50), 0);
-    }
-
-    #[test]
-    fn test_same_object_true() {
-        let id = insert(b"/same/obj/a", b"x");
-        let s1 = stat_blob(id, 0).test_unwrap();
-        let s2 = stat_blob(id, 0).test_unwrap();
-        assert!(same_object(&s1, &s2));
-    }
-
-    #[test]
-    fn test_same_object_false() {
-        let id1 = insert(b"/same/obj/b1", b"x");
-        let id2 = insert(b"/same/obj/b2", b"y");
-        let s1 = stat_blob(id1, 0).test_unwrap();
-        let s2 = stat_blob(id2, 0).test_unwrap();
-        assert!(!same_object(&s1, &s2));
-    }
-
-    #[test]
-    fn test_serialize_deserialize() {
-        let id = insert(b"/serde/stat", b"test123");
-        let s = stat_blob(id, 0).test_unwrap();
-        let bytes = serialize_stat(&s).test_unwrap();
-        let s2 = deserialize_stat(&bytes).test_unwrap();
-        assert_eq!(s.size, s2.size);
-    }
-
-    #[test]
-    fn test_deserialize_too_short() {
-        assert!(deserialize_stat(&[0u8; 10]).is_err());
-    }
-
-    #[test]
-    fn test_compact_stat() {
-        let id = insert(b"/compact/stat", b"abc");
-        let s = stat_blob(id, 0).test_unwrap();
-        let c = CompactStat::from_full(&s);
-        assert_eq!(c.size, 3);
-    }
-
-    #[test]
     fn test_compact_stat_size() {
         assert_eq!(core::mem::size_of::<CompactStat>(), 56);
-    }
-
-    #[test]
-    fn test_is_content_known_false() {
-        let s = ObjectStat::default();
-        assert!(!is_content_known(&s));
-    }
-
-    #[test]
-    fn test_is_content_known_true() {
-        let id = insert(b"/hash/known", b"data for hash");
-        let s = stat_blob(id, stat_flags::INCLUDE_HASH).test_unwrap();
-        assert!(is_content_known(&s));
-    }
-
-    #[test]
-    fn test_same_content_identical() {
-        let id = insert(b"/same/content", b"payload");
-        let s = stat_blob(id, stat_flags::INCLUDE_HASH).test_unwrap();
-        assert!(same_content(&s, &s));
-    }
-
-    #[test]
-    fn test_same_content_different() {
-        let id1 = insert(b"/diff/c1", b"aaa");
-        let id2 = insert(b"/diff/c2", b"bbb");
-        let s1 = stat_blob(id1, stat_flags::INCLUDE_HASH).test_unwrap();
-        let s2 = stat_blob(id2, stat_flags::INCLUDE_HASH).test_unwrap();
-        assert!(!same_content(&s1, &s2));
     }
 }
