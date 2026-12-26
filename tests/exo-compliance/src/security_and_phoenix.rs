@@ -118,6 +118,14 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
 
 pub fn run_security_helper(args: &[String]) -> ! {
     match args.first().map(|s| s.as_str()) {
+        Some("ngav") => {
+            let word = |i: usize| args.get(i).map_or("", |word| word);
+            if let Err(why) = crate::ngav::run(word(1), word(2)) {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
         Some("sec-tier") => {
             let tier = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let res = match tier {

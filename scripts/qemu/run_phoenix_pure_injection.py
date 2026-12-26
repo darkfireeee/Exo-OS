@@ -349,10 +349,15 @@ def cpu_report(gdb: Gdb, sym: Symbols, samples: int = 4) -> list[str]:
 
 
 def voluntary_switch(guest: Guest) -> None:
-    typed: list[int] = []
-    # The prompts before the command are not the answer to it.
-    guest.command("admin switch", lambda: typed.append(len(guest.log())))
-    if b"switch completed" not in answer(guest, typed[0], 60):
+    for _ in range(3):
+        typed: list[int] = []
+        # The prompts before the command are not the answer to it.
+        guest.command("admin switch", lambda: typed.append(len(guest.log())))
+        said = answer(guest, typed[0], 60)
+        # The letters are not shown: one can be lost on a busy host.
+        if b"they are not the same" not in said and b"wrong password" not in said:
+            break
+    if b"switch completed" not in said:
         raise HarnessError("voluntary switch did not complete")
 
 
@@ -602,6 +607,8 @@ def main() -> int:
             raise HarnessError("guest never reached the shell")
         if not guest.wait(b"exosh:", 120):
             raise HarnessError("no shell prompt")
+        # The last thing that anybody says at the start: later, it would be in the middle of what is typed.
+        guest.wait(b"Desktop initial frame presented", 30)
         say(f"shell reached after {time.time() - t0:.0f} s")
         time.sleep(5)
         if not any(guest.alive(f"before{i}", 20) for i in range(3)):

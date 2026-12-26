@@ -8,6 +8,7 @@ mod inet6;
 mod ipc_speed;
 mod links;
 mod large;
+mod ngav;
 mod numbers;
 mod phoenix_qualification;
 mod place;
