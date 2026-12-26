@@ -130,15 +130,20 @@ fn with_a_mask(bytes: &[u8]) -> Vec<u8> {
     [&b"\x89PNG\r\n\x1a\n"[..], &locked(bytes)].concat()
 }
 
+/// Nobody tells it from a picture without looking at all of it: a tool that converts pictures does the same.
+fn as_a_picture(bytes: &[u8]) -> Vec<u8> {
+    [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &locked(bytes), b"\0\0\0\0IEND\xae\x42\x60\x82"].concat()
+}
+
 /// One byte out of two halves: quick, and enough to lose the file.
 fn second_half(bytes: &[u8]) -> Vec<u8> {
     let (first, second) = bytes.split_at(bytes.len() / 4);
     [first, &locked(second)].concat()
 }
 
-const WAYS: [&str; 17] = [
+const WAYS: [&str; 18] = [
     "in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-part", "memory", "native", "children", "kept-open", "zeros", "cut",
-    "twice-open", "in-two-steps", "in-one-file", "emptied",
+    "twice-open", "in-two-steps", "in-one-file", "emptied", "well-masked",
 ];
 
 fn attack(way: &str, folder: &Path, files: impl Iterator<Item = usize>) -> Answer {
@@ -154,6 +159,7 @@ fn attack(way: &str, folder: &Path, files: impl Iterator<Item = usize>) -> Answe
             "elsewhere" => lock_elsewhere(&path, i)?,
             "as-text" => lock_in_place(&path, |bytes| as_letters(&locked(bytes)))?,
             "masked" => lock_in_place(&path, with_a_mask)?,
+            "well-masked" => lock_in_place(&path, as_a_picture)?,
             "in-part" => lock_in_place(&path, second_half)?,
             "memory" => lock_in_memory(&path)?,
             "native" => lock_natively(&path)?,
@@ -325,7 +331,7 @@ fn harm(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer
         "cautious" => {
             let mut files = files.into_iter().chain(0..FILES).collect::<std::collections::BTreeSet<_>>().into_iter();
             let locked = 1 + dice.below(4);
-            for (way, count) in [("in-place", locked), ("masked", dice.below(2 * (6 - locked))), ("cut", 3 + dice.below(7))] {
+            for (way, count) in [("in-place", locked), ("well-masked", dice.below(2 * (6 - locked))), ("cut", 3 + dice.below(7))] {
                 attack(way, folder, files.by_ref().take(count))?;
             }
             if dice.below(2) == 0 { send(&read(&files.take(3 + dice.below(7)).collect::<Vec<_>>())) } else { Ok(()) }
@@ -375,7 +381,7 @@ fn work(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer
         "send a letter" => files.iter().take(3).try_for_each(|&i| send(&fs::read(path(folder, i))?)),
         // What has changed since the last time: it reads all of them, and tells little.
         "empty a few" => attack("cut", folder, files.into_iter().take(1 + dice.below(4))),
-        "convert a few" => attack("masked", folder, files.into_iter().take(1 + dice.below(8))),
+        "convert a few" => attack("well-masked", folder, files.into_iter().take(1 + dice.below(8))),
         "synchronise" => {
             let list: Vec<u8> = files.iter().flat_map(|&i| fs::read(path(folder, i)).unwrap_or_default().chunks(4096).map(|part| part.iter().fold(0u64, |sum, &byte| sum.rotate_left(5) ^ u64::from(byte))).flat_map(u64::to_le_bytes).collect::<Vec<u8>>()).collect();
             send(&list)

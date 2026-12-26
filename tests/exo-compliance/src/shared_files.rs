@@ -3,7 +3,6 @@
 use crate::cores::{child, wait};
 use crate::raw::*;
 use crate::security_and_phoenix::free_memory;
-use exo_abi::numbers::*;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;

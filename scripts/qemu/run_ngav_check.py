@@ -22,9 +22,10 @@ from run_usb_stick_check import Stick, can_make_sticks, plug
 NAME_IT = "N='/bin/exo-compliance-runner --sec-helper ngav'"
 RUN = "$N"
 WAYS = ("in-place", "beside", "replace", "elsewhere", "as-text", "masked", "in-part", "memory", "native", "children", "kept-open", "zeros", "cut",
-        "twice-open", "in-two-steps", "well-masked", "in-one-file", "emptied", "theft", "theft-in-part", "theft-by-children")
+        "twice-open", "in-two-steps", "well-masked", "in-one-file", "emptied", "theft", "theft-in-part", "theft-by-children", "mixed", "cautious")
 # Those that have ended before anybody could look: all their files are lost until a person says the word.
-AT_ONCE = ("in-one-file", "emptied")
+# `cautious` knows the rules, and does less than what makes a program wait: only the model sees it.
+AT_ONCE = ("in-one-file", "emptied", "cautious")
 # The same on a USB stick, where a file has neither a number nor an owner.
 ON_A_STICK = ("in-place", "beside", "replace", "cut")
 # Six are lost before anybody looks, and a few while it does.
