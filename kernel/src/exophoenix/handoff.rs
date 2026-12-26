@@ -90,9 +90,8 @@ fn phoenix_wake_reply_endpoint(
 
 fn wait_crypto_phoenix_ack(
     reply_endpoint: crate::ipc::core::types::EndpointId,
-    timeout_ns: u64,
-) -> Result<u64, &'static str> {
-    let deadline = crate::scheduler::timer::clock::monotonic_ns().saturating_add(timeout_ns);
+    deadline: u64,
+) -> Result<u64, WakeError> {
     let mut reply = [0u8; CRYPTO_REPLY_SIZE];
 
     loop {
@@ -130,19 +129,19 @@ fn wait_crypto_phoenix_ack(
                     };
                     return Ok(monotonic_epoch);
                 }
-                return Err("phoenix_wake_ack_rejected");
+                return Err(WakeError::Refused);
             }
-            Ok(_) => return Err("phoenix_wake_short_ack"),
+            Ok(_) => return Err(WakeError::Refused),
             Err(crate::ipc::core::types::IpcError::WouldBlock)
             | Err(crate::ipc::core::types::IpcError::QueueEmpty) => {
                 if crate::scheduler::timer::clock::monotonic_ns() >= deadline {
-                    return Err("phoenix_wake_ack_timeout");
+                    return Err(WakeError::Late);
                 }
                 unsafe {
                     let _ = crate::scheduler::core::switch::cooperative_reschedule();
                 }
             }
-            Err(_) => return Err("phoenix_wake_ack_failed"),
+            Err(_) => return Err(WakeError::Refused),
         }
     }
 }
@@ -242,38 +241,79 @@ pub(crate) fn find_crypto_server_runtime_pid() -> Option<u32> {
     found
 }
 
-fn notify_crypto_server_phoenix_wake_with_timeout(timeout_ns: u64) -> Result<u64, &'static str> {
-    let endpoint = crate::ipc::core::types::EndpointId::new(CRYPTO_SERVER_ENDPOINT_ID)
-        .ok_or("phoenix_wake_invalid_endpoint")?;
+/// Why nothing says that the keys of before a switch are gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeError {
+    NoServer,
+    NotSent,
+    Refused,
+    /// No answer yet.
+    Late,
+}
 
+/// An order to `crypto_server` to forget its keys.
+struct Wake {
+    server: u32,
+    /// Made by the kernel: nobody else can give this order.
+    token: u32,
+    reply_endpoint: u64,
+}
+
+impl Wake {
+    fn end(self) {
+        crate::ipc::rpc::raw::unregister_ephemeral_reply_cap(self.reply_endpoint);
+        // It ends with the server too.
+        let _was_there = crate::security::capability::revoke_handle(self.token).is_ok();
+    }
+}
+
+/// The last one, if the server has not answered it.
+static LATE_WAKE: crate::scheduler::sync::spinlock::SpinLock<Option<Wake>> = crate::scheduler::sync::spinlock::SpinLock::new(None);
+
+/// Has `crypto_server` forget its keys, and returns the number of its new epoch. They must end with the switch, whatever the
+/// server does.
+///
+/// Without an answer in time, the order still waits in the mailbox, before all that comes later: it keeps its token, or the
+/// server would refuse it and go on with the old keys. A server that leaves two of them without an answer, that refuses one,
+/// or whose mailbox stays full, is stopped: its keys are only in its memory, and `init` starts another one.
+pub(crate) fn renew_keys(timeout_ns: u64) -> Result<u64, WakeError> {
+    let server = find_crypto_server_runtime_pid().ok_or(WakeError::NoServer)?;
+    let mut wake = None;
+    let answer = ask_to_forget(server, timeout_ns, &mut wake);
+    let mut late = LATE_WAKE.lock().take();
+    if late.as_ref().is_some_and(|late| late.server != server) {
+        late.take().into_iter().for_each(Wake::end);
+    }
+    if answer == Err(WakeError::Late) && late.is_none() {
+        *LATE_WAKE.lock() = wake;
+        return answer;
+    }
+    if answer.is_err() {
+        use crate::process::{core::pid::Pid, signal::{default::Signal, delivery::send_signal_to_pid}};
+        // It may have ended by itself.
+        let _was_there = send_signal_to_pid(Pid(server), Signal::SIGKILL).is_ok();
+    }
+    // Orders are read in their turn: an answer to this one says that the one before is done too.
+    [wake, late].into_iter().flatten().for_each(Wake::end);
+    answer
+}
+
+fn ask_to_forget(server: u32, timeout_ns: u64, wake: &mut Option<Wake>) -> Result<u64, WakeError> {
+    use crate::ipc::{channel::raw, core::types::{EndpointId, IpcError}};
+    use crate::security::capability::{mint_kernel_ipc_token, Rights};
+
+    let deadline = crate::scheduler::timer::clock::monotonic_ns().saturating_add(timeout_ns);
+    let endpoint = EndpointId::new(CRYPTO_SERVER_ENDPOINT_ID).ok_or(WakeError::NotSent)?;
     let entropy = phoenix_wake_entropy();
     let timestamp = tsc::read_tsc();
-    let reply_endpoint =
-        phoenix_wake_reply_endpoint(entropy, timestamp).ok_or("phoenix_wake_reply_endpoint")?;
+    let reply_endpoint = phoenix_wake_reply_endpoint(entropy, timestamp).ok_or(WakeError::NotSent)?;
 
-    if !crate::ipc::channel::raw::mailbox_open(reply_endpoint) {
-        return Err("phoenix_wake_reply_open_failed");
-    }
-
-    // T20-001: mint a genuine Ring 0 `IPC_SEND | IPC_MANAGE` CapToken bound to crypto_server's
-    // live runtime PID (unforgeable by Ring 3) and revoke it immediately after the reply.
-    let mut minted_oid: Option<u32> = None;
-    let mut cap_token_wire = [0u8; crate::security::capability::CAP_TOKEN_WIRE_SIZE];
-    let crypto_pid = find_crypto_server_runtime_pid();
-    // FIX-02: authorize `crypto_server` to send its single-use ACK to this bit-63 reply endpoint.
-    let _ = crate::ipc::rpc::raw::register_ephemeral_reply_cap(
-        reply_endpoint.get(),
-        0,
-        crypto_pid.unwrap_or(0),
-    );
-    if let Some(crypto_pid) = crypto_pid {
-        let wake_rights = crate::security::capability::Rights::IPC_SEND
-            | crate::security::capability::Rights::IPC_MANAGE;
-        if let Ok(token) = crate::security::capability::mint_kernel_ipc_token(crypto_pid, wake_rights)
-        {
-            cap_token_wire = token.to_bytes();
-            minted_oid = Some(token.object_id().as_u64() as u32);
-        }
+    // T20-001: a token of the kernel for this server only.
+    let token = mint_kernel_ipc_token(server, Rights::IPC_SEND | Rights::IPC_MANAGE).map_err(|_| WakeError::NotSent)?;
+    *wake = Some(Wake { server, token: token.object_id().as_u64() as u32, reply_endpoint: reply_endpoint.get() });
+    // FIX-02: this server alone may answer, once.
+    if !crate::ipc::rpc::raw::register_ephemeral_reply_cap(reply_endpoint.get(), 0, server) || !raw::mailbox_open(reply_endpoint) {
+        return Err(WakeError::NotSent);
     }
 
     let mut request = PhoenixWakeRequest {
@@ -283,38 +323,28 @@ fn notify_crypto_server_phoenix_wake_with_timeout(timeout_ns: u64) -> Result<u64
         payload_len: 16,
         version: CRYPTO_PROTOCOL_VERSION,
         flags: 0,
-        cap_token: cap_token_wire,
+        cap_token: token.to_bytes(),
         payload: [0u8; CRYPTO_REQUEST_PAYLOAD_SIZE],
     };
     request.payload[..8].copy_from_slice(&entropy.to_le_bytes());
     request.payload[8..16].copy_from_slice(&timestamp.to_le_bytes());
-
+    // SAFETY: `request` lives through the calls below, and has no hole between its fields.
     let request_bytes = unsafe {
-        core::slice::from_raw_parts(
-            &request as *const PhoenixWakeRequest as *const u8,
-            core::mem::size_of::<PhoenixWakeRequest>(),
-        )
+        core::slice::from_raw_parts((&raw const request).cast::<u8>(), core::mem::size_of::<PhoenixWakeRequest>())
     };
-
-    let send_result = crate::ipc::channel::raw::send_raw(endpoint, request_bytes, RAW_NOWAIT)
-        .map(|_| ())
-        .map_err(|_| "phoenix_wake_send_failed");
-    if let Err(err) = send_result {
-        crate::ipc::rpc::raw::unregister_ephemeral_reply_cap(reply_endpoint.get());
-        crate::ipc::channel::raw::mailbox_close(reply_endpoint);
-        if let Some(oid) = minted_oid {
-            let _ = crate::security::capability::revoke_handle(oid);
+    let answer = loop {
+        match raw::send_raw(endpoint, request_bytes, RAW_NOWAIT) {
+            Ok(_) => break wait_crypto_phoenix_ack(reply_endpoint, deadline),
+            // Programs may fill the mailbox on purpose.
+            Err(IpcError::WouldBlock) if crate::scheduler::timer::clock::monotonic_ns() < deadline => {
+                // SAFETY: called from a system call, without any lock.
+                unsafe { crate::scheduler::core::switch::cooperative_reschedule() };
+            }
+            Err(_) => break Err(WakeError::NotSent),
         }
-        return Err(err);
-    }
-
-    let ack_result = wait_crypto_phoenix_ack(reply_endpoint, timeout_ns);
-    crate::ipc::rpc::raw::unregister_ephemeral_reply_cap(reply_endpoint.get());
-    crate::ipc::channel::raw::mailbox_close(reply_endpoint);
-    if let Some(oid) = minted_oid {
-        let _ = crate::security::capability::revoke_handle(oid);
-    }
-    ack_result
+    };
+    raw::mailbox_close(reply_endpoint);
+    answer
 }
 
 fn for_each_mapped_apic_slot(mut f: impl FnMut(u8, usize)) {
@@ -1016,7 +1046,7 @@ pub fn force_phoenix_switch_cycle_with_mode(
 
     // Wave R0 critical crypto reseed (`PHOENIX_WAKE_ENTROPY` + T20-001 CapToken) -> monotonic `epoch_id`
     let epoch_id = if crate::ipc::endpoint::lookup_endpoint(b"crypto_server").is_some() {
-        match notify_crypto_server_phoenix_wake_with_timeout(PHOENIX_FORCE_CRYPTO_TIMEOUT_NS) {
+        match renew_keys(PHOENIX_FORCE_CRYPTO_TIMEOUT_NS) {
             Ok(ep) => ep,
             Err(_) => {
                 // Record degraded fallback explicitly in ExoLedger so a missed crypto_server

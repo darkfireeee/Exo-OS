@@ -2084,7 +2084,28 @@ pub extern "C" fn phoenix_inject_crypto_aead_nonce_verify() -> i64 {
         return EIO;
     };
 
+
+    // 5. A server that answers late: the order loses nothing by it, and is read before what comes after.
+    let is_late = handoff::renew_keys(0) == Err(handoff::WakeError::Late);
+    let late_key_rejected = matches!(crypto_rpc(token_wire, CRYPTO_ENCRYPT, &enc_payload), Ok((status, ..)) if status != CRYPTO_OK);
     let _ = crate::security::capability::revoke_handle(token_oid);
+    // 6. Two of them in a row: this server is ended with its keys, and there is another one.
+    let is_late_again = handoff::renew_keys(0) == Err(handoff::WakeError::Late);
+    let deadline = crate::scheduler::timer::clock::monotonic_ns().saturating_add(10_000_000_000);
+    let is_new = loop {
+        let is_there = crate::ipc::endpoint::lookup_endpoint(b"crypto_server").is_some();
+        if is_there && handoff::find_crypto_server_runtime_pid().is_some_and(|pid| pid != crypto_pid) {
+            break true;
+        }
+        if crate::scheduler::timer::clock::monotonic_ns() >= deadline {
+            break false;
+        }
+        // SAFETY: called from a system call, without any lock.
+        unsafe { crate::scheduler::core::switch::cooperative_reschedule() };
+    };
+    if !(is_late && late_key_rejected && is_late_again && is_new) {
+        return EIO;
+    }
 
     if st4 != CRYPTO_OK || len_after < 24 + 32 + 16 || !pre_key_rejected {
         return EIO;

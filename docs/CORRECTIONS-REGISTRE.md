@@ -482,6 +482,11 @@ Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le dé
 - [x] **SEC-43 · MAJOR · Lu — 27 000 lignes d'ExoShield ne recevaient aucune donnée** : antivirus, apprentissage, pare-feu, DNS, bac à sable. Les règles restantes punissaient aussi le shell pour les erreurs de ses enfants. *Corrigé :* environ 900 lignes, une règle par danger réel (`judge.rs`) : portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, programme non signé. Les points s'oublient avec le temps, les serveurs ne sont jamais punis pour autrui, et `exo shield` montre pourquoi un programme est enfermé.
 - [x] **SEC-49 · MINOR · Exécuté — Un programme enfermé qui insistait faisait compter des milliers d'événements « perdus »**, ce qui faisait croire à une attaque cachée. *Corrigé :* le noyau ne répète plus à ExoShield ce qu'il sait déjà ; un plantage ou un acte grave est toujours dit. Test : `a_confined_program_fills_nothing_but_hides_nothing_grave`.
 
+**Serveur de chiffrement**
+
+- [x] **SEC-50 · MAJOR · Exécuté — Les clés d'avant une bascule d'ExoPhoenix pouvaient rester valables après elle.** Le noyau attendait 500 ms la réponse du serveur, puis retirait le jeton de son ordre : un serveur lent, ou une boîte de messages remplie exprès, et l'ordre d'oublier les clés était refusé.
+  *Corrigé :* l'ordre garde son jeton, et passe avant tout ce qui arrive après lui. Un serveur qui en laisse deux sans réponse, qui refuse, ou qu'on ne peut pas joindre est arrêté avec ses clés, et `init` en lance un autre (`renew_keys`, `handoff.rs`). Attaque : test F6 d'ExoPhoenix.
+
 **Réseau et pilotes**
 
 - [x] **SEC-44 · MAJOR · Test unitaire — Un programme entendait tous les inconnus du réseau** dès qu'il ouvrait un port UDP. *Corrigé :* il entend ceux à qui il a le droit d'écrire ; les autres seulement s'il a le droit d'écouter (`PolicyGate::may_hear`).
