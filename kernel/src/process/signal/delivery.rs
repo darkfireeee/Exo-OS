@@ -529,6 +529,11 @@ fn go_on(pcb: &ProcessControlBlock) {
     if pcb.state() != ProcessState::Stopped {
         return;
     }
+    if crate::security::activity::is_held(pcb) {
+        // By `exo_shield`: only a person lets it go on. Whoever has asked is told that it is still stopped.
+        pcb.stop_news.store(Signal::SIGSTOP.number().into(), Ordering::Release);
+        return tell_parent(pcb);
+    }
     pcb.set_state(ProcessState::Running);
     pcb.stop_news.store(CONTINUED, Ordering::Release);
     pcb.for_each_thread_ptr(|thread| {

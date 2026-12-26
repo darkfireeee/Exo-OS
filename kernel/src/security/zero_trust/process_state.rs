@@ -94,11 +94,22 @@ pub fn record_pledge_restrictions(pid: u32, flags: u64) -> bool {
 /// Active restrictions of process `pid` (0 = none).
 #[inline]
 pub fn process_restrictions(pid: u32) -> u64 {
+    all_restrictions(pid) & !restriction_flags::AWAITS_A_LOOK
+}
+
+/// With `AWAITS_A_LOOK`: it takes no right away, it only makes the next call wait.
+#[inline(always)]
+pub fn all_restrictions(pid: u32) -> u64 {
     let idx = pid as usize;
     if idx >= MAX_TRACKED_PIDS {
         return 0;
     }
     PROCESS_RESTRICTIONS[idx].load(Ordering::Acquire)
+}
+
+/// The next call of this process waits for `exo_shield`.
+pub fn awaits_a_look(pid: u32) -> bool {
+    all_restrictions(pid) & restriction_flags::AWAITS_A_LOOK != 0
 }
 
 /// Sets or clears an explicit trust override for `pid` (used by exo_shield quarantine).

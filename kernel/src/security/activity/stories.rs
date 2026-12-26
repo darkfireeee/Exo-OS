@@ -71,6 +71,8 @@ pub struct Story {
     /// How many times it was asked, and has looked.
     asked: AtomicU64,
     looked: AtomicU64,
+    /// It waits for a person.
+    is_held: AtomicBool,
     /// A person has said that this story may go on.
     is_allowed: AtomicBool,
 }
@@ -120,6 +122,7 @@ impl Story {
             ask_at: AtomicU64::new(PATIENCE),
             asked: AtomicU64::new(0),
             looked: AtomicU64::new(0),
+            is_held: AtomicBool::new(false),
             is_allowed: AtomicBool::new(false),
         }
     }
@@ -621,10 +624,13 @@ pub fn pause(story: u32) -> bool {
     let is_it = |its: &&Arc<Story>| its.pid == story;
     let held = CHANGED.lock().iter().find(is_it).cloned();
     if let Some(held) = held {
+        held.is_held.store(true, Ordering::Release);
         let mut all = HELD.lock();
         all.retain(|its| its.pid != story);
         if all.len() >= MOST {
-            all.remove(0);
+            // One whose processes have ended leaves first: the others would never go on.
+            let ended = all.iter().position(|its| !is_alive(its.pid)).unwrap_or(0);
+            all.remove(ended).is_held.store(false, Ordering::Release);
         }
         if all.try_reserve(1).is_ok() {
             all.push(held);
@@ -636,7 +642,14 @@ pub fn pause(story: u32) -> bool {
 fn no_longer_held(story: u32) -> Option<Arc<Story>> {
     let mut held = HELD.lock();
     let place = held.iter().position(|its| its.pid == story)?;
-    Some(held.swap_remove(place))
+    let story = held.swap_remove(place);
+    story.is_held.store(false, Ordering::Release);
+    Some(story)
+}
+
+/// A signal of another program does not decide in the place of a person.
+pub fn is_held(pcb: &ProcessControlBlock) -> bool {
+    pcb.story.get().is_some_and(|story| story.is_held.load(Ordering::Acquire))
 }
 
 /// Ends all of them, and gives back what they have spoiled.

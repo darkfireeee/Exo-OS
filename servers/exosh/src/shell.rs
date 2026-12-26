@@ -39,6 +39,8 @@ struct Job {
     number: usize,
     pid: i64,
     text: String,
+    /// Somebody has stopped it: it does not end by itself.
+    is_stopped: bool,
 }
 
 #[derive(Default)]
@@ -323,8 +325,18 @@ pub const UNTRACED: u64 = 2;
 pub fn note_stopped(pid: i64, text: String, state: &mut ShellState) {
     let number = state.script.jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
     write_all(format!("\n[{number}] {pid} is stopped: {text}\n").as_bytes());
-    state.script.jobs.push(Job { number, pid, text });
+    state.script.jobs.push(Job { number, pid, text, is_stopped: true });
     state.last_status = 128 + 19;
+}
+
+/// What has become of a process that was stopped, since the last time. `None`: nothing.
+fn news_of_stopped(pid: i64) -> Option<i32> {
+    const NOHANG: u64 = 1;
+    const CONTINUED: u64 = 8;
+    let mut status = 0i32;
+    // SAFETY: the kernel writes the status.
+    let who = unsafe { syscall::syscall4(syscall::SYS_WAIT4, pid as u64, &mut status as *mut i32 as u64, NOHANG | CONTINUED, 0) };
+    (who != 0).then_some(status)
 }
 
 /// Waits for a process, and returns its status. `block`: false to only look.
@@ -456,7 +468,7 @@ fn start_job(step: &Step, state: &mut ShellState) {
     let number = state.script.jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
     write_all(format!("[{number}] {pid}\n").as_bytes());
     let text = step.pipeline.iter().map(describe).collect::<Vec<_>>().join(" | ");
-    state.script.jobs.push(Job { number, pid, text });
+    state.script.jobs.push(Job { number, pid, text, is_stopped: false });
     state.last_status = 0;
 }
 
@@ -747,6 +759,16 @@ fn run_shell_command(words: &[String], state: &mut ShellState) -> bool {
         }
         "wait" => {
             for job in std::mem::take(&mut state.script.jobs) {
+                const GOES_ON: i32 = 0xFFFF;
+                match if job.is_stopped { news_of_stopped(job.pid) } else { Some(GOES_ON) } {
+                    Some(GOES_ON) => {}
+                    Some(_) => continue,
+                    None => {
+                        write_all(format!("[{}] {} is stopped: {}\n", job.number, job.pid, job.text).as_bytes());
+                        state.script.jobs.push(job);
+                        continue;
+                    }
+                }
                 wait_in_front(job.pid, job.pid, || job.text, state);
             }
         }

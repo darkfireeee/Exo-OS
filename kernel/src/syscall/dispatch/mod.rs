@@ -154,8 +154,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         && !crate::security::zero_trust::verify::may_call_anything(caller_pid)
     {
         let zt_ok = {
-            use crate::security::zero_trust::{context_for_caller, process_restrictions, restriction_flags::AWAITS_A_LOOK, verify_syscall};
-            if process_restrictions(caller_pid) & AWAITS_A_LOOK != 0 && !matches!(nr, crate::syscall::numbers::SYS_EXIT | crate::syscall::numbers::SYS_EXIT_GROUP) {
+            use crate::security::zero_trust::{awaits_a_look, context_for_caller, verify_syscall};
+            if awaits_a_look(caller_pid) && !matches!(nr, crate::syscall::numbers::SYS_EXIT | crate::syscall::numbers::SYS_EXIT_GROUP) {
                 kernel_lock_enter();
                 crate::security::activity::wait_for_a_look(caller_pid);
                 kernel_lock_leave();

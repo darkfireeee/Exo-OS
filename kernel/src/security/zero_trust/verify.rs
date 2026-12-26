@@ -225,8 +225,8 @@ fn verify_ipc_peer_access(
 /// before each system call, and true for nearly all of them.
 #[inline(always)]
 pub fn may_call_anything(pid: u32) -> bool {
-    use super::process_state::{is_distrusted, process_restrictions};
-    process_restrictions(pid) == 0 && !is_distrusted(pid)
+    use super::process_state::{all_restrictions, is_distrusted};
+    all_restrictions(pid) == 0 && !is_distrusted(pid)
 }
 
 /// Verifies a syscall invocation in a sandboxed context.

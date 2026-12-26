@@ -15,7 +15,7 @@ pub mod verify;
 pub use context::{restriction_flags, TrustLevel};
 pub use labels::{ConfidentialityLevel, IntegrityLevel, SecurityLabel};
 pub use process_state::{
-    clear_process_restrictions, context_for_caller, inherit_restrictions,
+    awaits_a_look, clear_process_restrictions, context_for_caller, inherit_restrictions,
     pledge_promises_to_restrictions, process_restrictions, quarantine_process,
     record_pledge_restrictions, release_process_quarantine,
     trust_for_pid,
