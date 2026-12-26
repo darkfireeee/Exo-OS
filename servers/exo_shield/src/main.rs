@@ -1,180 +1,198 @@
 #![no_std]
 #![no_main]
 
-//! # exo_shield — AI/Process Containment Security Server (ExoShield Phase 3)
+//! Watches what programs are refused, and confines those that look for a hole. The rules are in `judge.rs`.
 //!
-//! Monitors processes, detects anomalies, contains threats, and provides forensics.
-//! All other servers delegate security queries here.
-//!
-//! ## Modular architecture
-//! - `server::protocol`    — IPC envelopes, wire constants, and telemetry
-//! - `server::pipeline`    — NGAV pipeline, ML inference, and automatic containment
-//! - `server::gate`        — Access control and IPC capability verification
-//! - `server::handlers`    — Client command dispatcher
-//! - `server::feed`        — Ring 0 security feed drainage
-//! - `server::maintenance` — Scan scheduling and periodic maintenance
+//! The kernel keeps a short list of what it has refused; this server empties it five times a second, gives its verdicts back to
+//! the kernel, and answers to the shell of the console and to the desktop, that show the list to people.
 
-mod server;
-
-use core::sync::atomic::Ordering;
-use exo_shield::{
-    behavioral, engine, forensics, hooks, ipc_gate, ml, network, sandbox, signatures,
-};
+use core::mem::size_of;
+use exo_shield::judge::{self, Alert, Event, Judge, Role, Verdict, NAME};
 use exo_syscall_abi as syscall;
-use server::*;
+use exo_syscall_abi::{
+    monotonic_ms, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_RELEASE, SHIELD_STATUS, SVC_EXOSH, SVC_EXO_COMPOSITOR, SVC_EXO_SHIELD, SVC_INIT_SERVER,
+    SVC_IPC_BROKER, SVC_UNKNOWN,
+};
 
-// ── Entry Point ─────────────────────────────────────────────────────────────
+/// Between two looks at the list of the kernel, whatever the messages.
+const PERIOD_MS: u64 = 200;
+const REPLY_TIMEOUT_MS: u64 = 12;
+
+/// Orders to the kernel (`sys_exo_shield_drain`).
+const CONFINE: u64 = 1;
+const RELEASE: u64 = 2;
+const LOST: u64 = 5;
+const NAME_OF: u64 = 6;
+
+#[repr(C)]
+struct Request {
+    sender_pid: u32,
+    msg_type: u32,
+    payload: [u8; syscall::IPC_INLINE_PAYLOAD_SIZE],
+}
+
+#[repr(C)]
+struct Reply {
+    status: i64,
+    data: [u8; 56],
+}
+
+impl Reply {
+    fn new(status: i64) -> Self {
+        Self { status, data: [0; 56] }
+    }
+}
+
+fn order(what: u64, pid: u32) -> i64 {
+    // SAFETY: no buffer, only numbers.
+    unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, 0, what << 32 | u64::from(pid)) }
+}
+
+fn role_of(pid: u32) -> Role {
+    const KEPT: [u8; 5] = [SVC_INIT_SERVER, SVC_IPC_BROKER, SVC_EXO_SHIELD, SVC_EXOSH, SVC_EXO_COMPOSITOR];
+    match syscall::peer_service_class(pid) {
+        _ if pid <= 1 => Role::Kept,
+        class if KEPT.contains(&class) => Role::Kept,
+        SVC_UNKNOWN => Role::Program,
+        _ => Role::Server,
+    }
+}
+
+fn name_of(pid: u32) -> [u8; NAME] {
+    let mut name = [0u8; NAME];
+    // SAFETY: `name` lives through the call, with its size.
+    unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, name.as_mut_ptr() as u64, NAME as u64, NAME_OF << 32 | u64::from(pid)) };
+    name
+}
+
+fn carry_out(verdict: Verdict, pid: u32) {
+    const SIGKILL: u64 = 9;
+    match verdict {
+        Verdict::Confine => {
+            order(CONFINE, pid);
+            syscall::boot_log(b"exo_shield: a program is confined, see `exo shield`\n");
+        }
+        Verdict::Stop => {
+            order(CONFINE, pid);
+            // SAFETY: only numbers.
+            unsafe { syscall::syscall2(syscall::SYS_KILL, u64::from(pid), SIGKILL) };
+            syscall::boot_log(b"exo_shield: a program is stopped, see `exo shield`\n");
+        }
+        Verdict::Nothing | Verdict::Told => {}
+    }
+}
+
+fn hear(judge: &mut Judge, event: &Event) {
+    let now = monotonic_ms();
+    let pid = event.pid;
+    carry_out(judge.hear(event, now, role_of(pid), || name_of(pid)), pid);
+    // A program that has its children do it, one try each.
+    let is_shared = event.kind == judge::kind::NETWORK || (event.kind, event.opcode) == (judge::kind::MEMORY, judge::CRASH);
+    if !is_shared {
+        return;
+    }
+    let parent = event.arg1 as u32;
+    let role = role_of(parent);
+    if role == Role::Program {
+        let verdict = match event.kind {
+            judge::kind::NETWORK => judge.door_of_child(parent, event.arg0, now, role, || name_of(parent)),
+            _ => judge.child_crashed(parent, now, role, || name_of(parent)),
+        };
+        carry_out(verdict, parent);
+    }
+}
+
+fn hear_the_kernel(judge: &mut Judge) {
+    const AT_ONCE: usize = 64;
+    let mut events = [Event::default(); AT_ONCE];
+    // Its list holds 256 of them.
+    for _ in 0..4 {
+        // SAFETY: `events` lives through the call, with its size.
+        let count = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, events.as_mut_ptr() as u64, AT_ONCE as u64, 0) };
+        let count = usize::try_from(count).unwrap_or(0).min(AT_ONCE);
+        for event in &events[..count] {
+            hear(judge, event);
+        }
+        if count < AT_ONCE {
+            break;
+        }
+    }
+}
+
+fn answer(judge: &mut Judge, request: &Request) -> Reply {
+    let number = u32::from_le_bytes([request.payload[0], request.payload[1], request.payload[2], request.payload[3]]);
+    let class = syscall::peer_service_class(request.sender_pid);
+    let mut reply = Reply::new(0);
+    match request.msg_type {
+        SHIELD_STATUS | SHIELD_LINE if ![SVC_INIT_SERVER, SVC_EXOSH, SVC_EXO_COMPOSITOR].contains(&class) => Reply::new(syscall::EPERM),
+        SHIELD_STATUS => {
+            let (lines, confined) = judge.count();
+            reply.data[..4].copy_from_slice(&lines.to_le_bytes());
+            reply.data[4..8].copy_from_slice(&confined.to_le_bytes());
+            reply.data[8..16].copy_from_slice(&judge.heard.to_le_bytes());
+            reply.data[16..24].copy_from_slice(&order(LOST, 0).to_le_bytes());
+            reply.data[24..32].copy_from_slice(&monotonic_ms().to_le_bytes());
+            reply
+        }
+        SHIELD_LINE => match judge.line(number as usize) {
+            Some(line) => {
+                // SAFETY: `Alert` only has numbers, without any hole between them, and fits in the answer.
+                let bytes = unsafe { core::slice::from_raw_parts((&raw const line).cast::<u8>(), size_of::<Alert>()) };
+                reply.data[..bytes.len()].copy_from_slice(bytes);
+                reply
+            }
+            None => Reply::new(syscall::ENOENT),
+        },
+        // `init` has asked for the password of the administrator.
+        SHIELD_RELEASE if class != SVC_INIT_SERVER => Reply::new(syscall::EPERM),
+        SHIELD_RELEASE => {
+            if judge.release(number) {
+                order(RELEASE, number);
+            }
+            reply
+        }
+        _ => Reply::new(syscall::EINVAL),
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // ── 0. Initialize all engine sub-modules ────────────────────────────────
-    boot_log(b"exo_shield: boot\n");
-    // Runtime PID for exo_cap_check (the kernel requires caller == target).
-    // SAFETY: SYS_GETPID takes no pointer arguments and always returns the caller PID.
-    let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
-    if pid > 0 {
-        RUNTIME_PID.store(pid as u32, Ordering::Relaxed);
-    }
-    boot_log(b"exo_shield: policy init\n");
-    ipc_gate::policy_init();
-    boot_log(b"exo_shield: policy ready\n");
-    boot_log(b"exo_shield: ipc audit init\n");
-    ipc_gate::audit_init();
-    boot_log(b"exo_shield: ipc audit ready\n");
-    boot_log(b"exo_shield: ipc gate ready\n");
-    engine::engine_init();
-    boot_log(b"exo_shield: engine ready\n");
-    signatures::database::database_init();
-    boot_log(b"exo_shield: signature database ready\n");
-    signatures::yara::yara_init();
-    boot_log(b"exo_shield: yara ready\n");
-    signatures::update::update_init();
-    boot_log(b"exo_shield: signature update ready\n");
-    boot_log(b"exo_shield: signatures ready\n");
-    behavioral::behavioral_init();
-    boot_log(b"exo_shield: behavioral ready\n");
-    hooks::exec_hooks_init();
-    hooks::net_hooks_init();
-    hooks::mem_hooks_init();
-    hooks::syscall_hooks_init();
-    boot_log(b"exo_shield: hooks ready\n");
-    sandbox::sandbox_init();
-    network::firewall_init();
-    forensics::memory_dump_init();
-    forensics::timeline_init();
-    forensics::report_init();
-    boot_log(b"exo_shield: containment ready\n");
-    ml::ensemble_init(0xE505_C117);
-    boot_log(b"exo_shield: ml ensemble ready\n");
-
-    // ── 1. Register public exo_shield endpoint ─────────────────────────────
-    let name = b"exo_shield";
-    // SAFETY: `name` is a valid static byte slice whose pointer and length match.
-    let register_rc = unsafe {
-        syscall::syscall3(
-            syscall::SYS_IPC_REGISTER,
-            name.as_ptr() as u64,
-            name.len() as u64,
-            EXO_SHIELD_ENDPOINT,
-        )
-    };
-    if register_rc < 0 {
-        boot_log(b"exo_shield: register failed\n");
-        // SAFETY: SYS_EXIT terminates this process cleanly with status code 1.
-        unsafe {
-            let _ = syscall::syscall1(syscall::SYS_EXIT, 1);
-        }
+    // Too big for the stack.
+    static JUDGE: spin::Mutex<Judge> = spin::Mutex::new(Judge::new());
+    let mut judge = JUDGE.lock();
+    if !syscall::register_endpoint(b"exo_shield", SHIELD_ENDPOINT) {
+        syscall::boot_log(b"exo_shield: register failed\n");
         loop {
-            core::hint::spin_loop();
+            // SAFETY: ends this program.
+            unsafe { syscall::syscall1(syscall::SYS_EXIT_GROUP, 1) };
         }
     }
-    boot_log(b"exo_shield: registered\n");
+    syscall::boot_log(b"exo_shield: registered\n");
 
-    // ── 2. Main IPC receive loop (FIX-05: non-starvable monotonic maintenance) ──
-    let mut req = ShieldRequest {
-        sender_pid: 0,
-        msg_type: 0,
-        payload: [0u8; syscall::IPC_INLINE_PAYLOAD_SIZE],
-    };
-    let mut next_maint_ms = monotonic_ms().saturating_add(MAINTENANCE_INTERVAL_MS);
-    let mut msgs_since_drain: u32 = 0;
-
+    let mut next = monotonic_ms();
     loop {
-        let now_ms = monotonic_ms();
-        if now_ms >= next_maint_ms {
-            perform_maintenance();
-            msgs_since_drain = 0;
-            next_maint_ms = monotonic_ms().saturating_add(MAINTENANCE_INTERVAL_MS);
+        let now = monotonic_ms();
+        if now >= next {
+            hear_the_kernel(&mut judge);
+            next = now + PERIOD_MS;
         }
-
-        // Zero the full request buffer before every receive so a short incoming
-        // message can NEVER replay a previous caller's capability token or payload.
-        req.sender_pid = 0;
-        req.msg_type = 0;
-        req.payload.fill(0);
-
-        // Compute bounded even wait timeout (bit 0 = IPC_FLAG_TIMEOUT).
-        let remaining_ms = next_maint_ms.saturating_sub(monotonic_ms());
-        let wait_ms = ((remaining_ms.clamp(2, MAINTENANCE_INTERVAL_MS)) + 1) & !1u64;
-
-        // SAFETY: `req` is a valid aligned `#[repr(C)]` receive buffer of exact size `size_of::<ShieldRequest>()`.
-        let r = unsafe {
-            syscall::syscall4(
-                syscall::SYS_EXO_IPC_RECV,
-                EXO_SHIELD_ENDPOINT,
-                &mut req as *mut ShieldRequest as u64,
-                core::mem::size_of::<ShieldRequest>() as u64,
-                IPC_FLAG_TIMEOUT | wait_ms,
-            )
-        };
-
-        if r == ETIMEDOUT {
-            IPC_RECV_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-            perform_maintenance();
-            msgs_since_drain = 0;
-            next_maint_ms = monotonic_ms().saturating_add(MAINTENANCE_INTERVAL_MS);
-            continue;
-        }
-        if r < syscall::IPC_HEADER_SIZE as i64 {
-            continue;
-        }
-        let payload_len =
-            ((r as usize) - syscall::IPC_HEADER_SIZE).min(syscall::IPC_INLINE_PAYLOAD_SIZE);
-
-        let reply = handle_request(&req, payload_len);
-
-        // Never reply to kernel telemetry (sender_pid == 0) or fire-and-forget
-        // `EVENT_REPORT` notifications from `ipc_router` (nominal PID 2 or respawned
-        // `SVC_IPC_BROKER`), which would inject a spurious 60-byte reply into its mailbox.
-        let is_broker = req.sender_pid == 2
-            || syscall::peer_service_class(req.sender_pid) == syscall::SVC_IPC_BROKER;
-        let suppress_reply = req.sender_pid == 0 || (is_broker && req.msg_type == EVENT_REPORT);
-        if !suppress_reply {
-            let reply_flags = syscall::ipc_send_timeout_flags(IPC_REPLY_TIMEOUT_MS);
-            // SAFETY: `reply` is a valid `#[repr(C)]` buffer of exact size `size_of::<ShieldReply>()`.
-            let _ = unsafe {
-                syscall::syscall6(
-                    syscall::SYS_IPC_SEND,
-                    req.sender_pid as u64,
-                    &reply as *const ShieldReply as u64,
-                    core::mem::size_of::<ShieldReply>() as u64,
-                    reply_flags,
-                    0,
-                    0,
-                )
-            };
-        }
-
-        // FIX-05: Guarantee shield_feed drainage even under continuous IPC flood.
-        msgs_since_drain = msgs_since_drain.saturating_add(1);
-        let post_ms = monotonic_ms();
-        if post_ms >= next_maint_ms {
-            perform_maintenance();
-            msgs_since_drain = 0;
-            next_maint_ms = post_ms.saturating_add(MAINTENANCE_INTERVAL_MS);
-        } else if msgs_since_drain >= 4 {
-            drain_shield_feed();
-            msgs_since_drain = 0;
+        let mut request = Request { sender_pid: 0, msg_type: 0, payload: [0; syscall::IPC_INLINE_PAYLOAD_SIZE] };
+        // The time is an even number: the first bit says that there is one.
+        let wait = next.saturating_sub(monotonic_ms()).clamp(2, PERIOD_MS) & !1;
+        if let Ok(true) = syscall::recv_ipc_timeout(SHIELD_ENDPOINT, &mut request, wait) {
+            if request.sender_pid != 0 {
+                // What people read is up to date.
+                hear_the_kernel(&mut judge);
+                let reply = answer(&mut judge, &request);
+                if request.msg_type == SHIELD_RELEASE {
+                    // `init` does not wait for anybody.
+                    continue;
+                }
+                let flags = syscall::ipc_send_timeout_flags(REPLY_TIMEOUT_MS);
+                let (to, size) = (u64::from(request.sender_pid), size_of::<Reply>() as u64);
+                // SAFETY: `reply` lives through the call, with its size. Whoever does not listen gets no answer.
+                unsafe { syscall::syscall6(syscall::SYS_IPC_SEND, to, &raw const reply as u64, size, flags, 0, 0) };
+            }
         }
     }
 }
