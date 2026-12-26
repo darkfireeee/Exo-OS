@@ -20,7 +20,8 @@ pub mod netgrant_abi {
 pub use exo_abi::*;
 pub use exo_srv_rt::{
     boot_log, endpoint_owner_pid, ipc_send_timeout_flags, lookup_endpoint, peer_is_any_service,
-    peer_restrictions, peer_service_class, recv_ipc_timeout, register_endpoint,
+    peer_identity, peer_restrictions, peer_service_class, recv_ipc_timeout, register_endpoint, report_to_shield,
+    SHIELD_REPORT_KEY_OF_ANOTHER,
     init_panic_handler, panic_exit, report_panic, ring1_nostd_panic_handler, ring1_panic_handler, send_reply, sigreturn_trampoline, EXO_RESTRICT_NO_INET,
     EXO_RESTRICT_NO_NETWORK, EXO_RESTRICT_NO_PROCESS_CREATE, EXO_RESTRICT_NO_RING1_CRITICAL_IPC,
     EXO_RESTRICT_SANDBOX_FULL, SVC_AUDIO_SERVER, SVC_CRYPTO_SERVER, SVC_DEVICE_SERVER, SVC_EXOSH,

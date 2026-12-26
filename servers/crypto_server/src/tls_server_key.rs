@@ -5,7 +5,7 @@
 //! over TLS 1.3 *server* `CertificateVerify` inputs (`CRYPTO_TLS_SERVER_SIGN`, RFC 8446 §4.4.3).
 //! Any other message is refused, so the key cannot be used as a generic signing oracle.
 //!
-//! The key is bound to the first principal that asks for it (its kernel-stamped PID) and is
+//! The key is bound to the first principal that asks for it (its process, not its number) and is
 //! shredded on `CRYPTO_KEY_REVOKE_OWNER` for that principal, on ExoPhoenix wake, and on restart.
 //! It is a per-boot key: a certificate for it must be issued after boot (development setup).
 
@@ -104,8 +104,13 @@ pub fn sign_certificate_verify(
 
 /// Shreds the key if it belongs to `principal`. Returns true when a key was removed.
 pub fn revoke_for_owner(principal: u64) -> bool {
+    revoke_owner_if(&|owner| owner == principal)
+}
+
+/// Shreds the key if it belongs to one of these owners.
+pub fn revoke_owner_if(is_theirs: &dyn Fn(u64) -> bool) -> bool {
     let mut key = SERVER_KEY.lock();
-    if key.present && key.owner == principal {
+    if key.present && is_theirs(key.owner) {
         shred(&mut key);
         true
     } else {

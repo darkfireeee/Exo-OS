@@ -999,6 +999,8 @@ mod tests_crypto_server {
     const TEST_HOOKS_OK: DispatchHooks = DispatchHooks {
         cap_check: mock_cap_check_by_rights,
         peer_restrictions: mock_no_restrictions,
+        peer_identity: |pid| Some(1000 + pid as u64),
+        report_theft: |_| {},
         get_random: exo_crypto_server::secure_random,
         get_hw_random: exo_crypto_server::secure_random,
     };
@@ -1242,6 +1244,83 @@ mod tests_crypto_server {
         assert_eq!(r_bad_kt.status, CRYPTO_ERR_ARGS);
     }
 
+    /// The process 13 has these identities, one after the other. 0: it has ended.
+    static LIFE_OF_13: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static IN_QUARANTINE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static REPORTED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+    const HOOKS_WITH_LIVES: DispatchHooks = DispatchHooks {
+        peer_identity: |pid| match pid {
+            13 => Some(LIFE_OF_13.load(Ordering::Relaxed)).filter(|&life| life != 0),
+            pid => Some(1000 + pid as u64),
+        },
+        peer_restrictions: |pid| if IN_QUARANTINE.load(Ordering::Relaxed) == pid { exo_syscall_abi::EXO_RESTRICT_SANDBOX_FULL } else { 0 },
+        report_theft: |pid| REPORTED.lock().unwrap().push(pid),
+        ..TEST_HOOKS_OK
+    };
+
+    /// The number of a process serves again. The next one gets nothing of what the first one had.
+    #[test]
+    fn a_new_process_does_not_inherit_keys() {
+        use exo_crypto_server::wire::{CRYPTO_ERR_BUSY, CRYPTO_ERR_KEY_INVALID, CRYPTO_KEY_REVOKE, CRYPTO_TLS_SERVER_PUBKEY};
+        use exo_crypto_server::{owners, tls_server_key};
+        let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
+        RUNTIME_PID.store(10, Ordering::Release);
+        keystore::keystore_init();
+        tls::tls_init();
+        tls_server_key::revoke_all();
+        REPORTED.lock().unwrap().clear();
+        IN_QUARANTINE.store(0, Ordering::Relaxed);
+        let ask = |pid: u32, what: u32, payload: &[u8]| {
+            dispatch::handle_request_with(&make_request(pid, what, make_token(200 + pid as u64, EXO_CAP_RIGHT_IPC_SEND), payload), &HOOKS_WITH_LIVES)
+        };
+        let encrypt = |pid: u32, handle: u32| {
+            let mut payload = handle.to_le_bytes().to_vec();
+            payload.extend_from_slice(&[0, 0]);
+            ask(pid, CRYPTO_ENCRYPT, &payload).status
+        };
+
+        LIFE_OF_13.store(1, Ordering::Relaxed);
+        let key = ask(13, CRYPTO_DERIVE_KEY, b"\x01the secret of the first one").key_handle;
+        assert_eq!(encrypt(13, key), CRYPTO_OK);
+        let server = ask(13, CRYPTO_TLS_SERVER_PUBKEY, b"");
+        assert_eq!(server.status, CRYPTO_OK);
+
+        // It ends, and another one has its number. Nobody has cleaned up yet.
+        LIFE_OF_13.store(2, Ordering::Relaxed);
+        assert_eq!(encrypt(13, key), CRYPTO_ERR_KEY_INVALID);
+        assert_eq!(ask(13, CRYPTO_KEY_REVOKE, &key.to_le_bytes()).status, CRYPTO_ERR_KEY_INVALID);
+        assert_eq!(*REPORTED.lock().unwrap(), [13, 13], "it used the key of somebody else");
+        let other = ask(13, CRYPTO_TLS_SERVER_PUBKEY, b"");
+        assert_eq!(other.status, CRYPTO_OK, "the identity of a server that has ended is not kept for ever");
+        assert_ne!(other.data[..32], server.data[..32]);
+        assert_eq!(keystore::get_stats().active, 0, "the key of the first one is destroyed");
+
+        // Programs that end with all the places in hand do not close the server to the others.
+        for life in 10..10 + 64 / 8 {
+            LIFE_OF_13.store(life, Ordering::Relaxed);
+            (0..8).for_each(|_| assert_eq!(ask(13, CRYPTO_DERIVE_KEY, b"\x01x").status, CRYPTO_OK));
+        }
+        assert_eq!(keystore::get_stats().active, 64);
+        LIFE_OF_13.store(0, Ordering::Relaxed);
+        assert_eq!(ask(13, CRYPTO_DERIVE_KEY, b"\x01x").status, CRYPTO_ERR_CAP, "it has just ended");
+        assert_eq!(ask(14, CRYPTO_DERIVE_KEY, b"\x01x").status, CRYPTO_OK);
+        assert_eq!(keystore::get_stats().active, 1);
+
+        (1..8).for_each(|_| assert_eq!(ask(14, CRYPTO_DERIVE_KEY, b"\x01x").status, CRYPTO_OK));
+        assert_eq!(ask(14, CRYPTO_DERIVE_KEY, b"\x01x").status, CRYPTO_ERR_BUSY, "no more than 8 each");
+
+        // `exo_shield` puts it in quarantine: its keys go, those of the others stay.
+        let kept = ask(15, CRYPTO_DERIVE_KEY, b"\x01x").key_handle;
+        IN_QUARANTINE.store(14, Ordering::Relaxed);
+        assert_eq!(owners::forget_lost(&HOOKS_WITH_LIVES), 8);
+        assert_eq!(encrypt(15, kept), CRYPTO_OK);
+        IN_QUARANTINE.store(0, Ordering::Relaxed);
+        assert_eq!(keystore::get_stats().active, 1);
+        assert_eq!(REPORTED.lock().unwrap().len(), 2, "only the thief is reported");
+        keystore::keystore_init();
+    }
+
     #[test]
     fn test_dispatch_stable_pid_principal_across_token_refresh_and_zero_len_decrypt() {
         let _guard = CRYPTO_TEST_LOCK.lock().unwrap();
@@ -1353,7 +1432,8 @@ mod tests_crypto_server {
         );
         assert_eq!(r_der.status, CRYPTO_OK);
         let key_handle = r_der.key_handle;
-        let (seed, _) = keystore::get_key(key_handle, 13).expect("key exists");
+        let owner = exo_crypto_server::owners::of_process(13, &TEST_HOOKS_OK).expect("it runs");
+        let (seed, _) = keystore::get_key(key_handle, owner).expect("key exists");
         let pubkey = pki::public_key_from_seed(&seed);
 
         let message = b"ExoShield signed update payload v2";

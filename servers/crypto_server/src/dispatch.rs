@@ -5,6 +5,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use exo_syscall_abi as syscall;
 
 use crate::keystore::{self, KeyType, KEY_SIZE};
+use crate::owners;
 use crate::tls;
 use crate::tls_handler::{
     tls_close_reply, tls_decrypt_reply, tls_encrypt_reply, tls_handshake_reply, tls_init_reply,
@@ -39,6 +40,10 @@ pub static RUNTIME_PID: AtomicU32 = AtomicU32::new(CRYPTO_SERVER_PID);
 pub struct DispatchHooks {
     pub cap_check: fn(&syscall::ExoCapTokenWire, u32, u32, u32) -> i64,
     pub peer_restrictions: fn(u32) -> u32,
+    /// A number that this process has and that no other one ever gets. `None` once it has ended.
+    pub peer_identity: fn(u32) -> Option<u64>,
+    /// Tells `exo_shield`, through the kernel, that this process uses the keys of another one.
+    pub report_theft: fn(u32),
     pub get_random: fn(&mut [u8]) -> bool,
     /// Hardware-seeded entropy only (TLS server identity key creation).
     pub get_hw_random: fn(&mut [u8]) -> bool,
@@ -57,6 +62,8 @@ fn live_cap_check(
 pub const LIVE_HOOKS: DispatchHooks = DispatchHooks {
     cap_check: live_cap_check,
     peer_restrictions: syscall::peer_restrictions,
+    peer_identity: syscall::peer_identity,
+    report_theft: |pid| syscall::report_to_shield(pid, syscall::SHIELD_REPORT_KEY_OF_ANOTHER),
     get_random: crate::secure_random,
     get_hw_random: crate::secure_random_hw,
 };
@@ -129,16 +136,12 @@ fn authorize_request_with_hooks(
         return Err(CRYPTO_ERR_CAP);
     }
 
-    // Kernel-stamped `sender_pid` (`!= 0`) provides a stable owner principal that outlives
-    // short-lived 1s ExoKairos CapToken refreshes across 300s keystore keys and 60s ExoIPC-KX
-    // sessions. Ring 0 callers (`sender_pid == 0`, e.g., ExoPhoenix `F6` / `PHOENIX_WAKE_ENTROPY`)
-    // remain keyed by their authenticated kernel-minted `token_oid`.
-    let principal = if req.sender_pid != 0 {
-        req.sender_pid as u64
-    } else {
-        token_oid
-    };
-    Ok(principal)
+    // The process stamped by the kernel is a stable owner, that outlives the 1 s of its tokens. Ring 0 callers
+    // (`sender_pid == 0`, e.g., ExoPhoenix `F6` / `PHOENIX_WAKE_ENTROPY`) are known by their kernel-minted token.
+    if req.sender_pid == 0 {
+        return Ok(owners::of_kernel(token_oid));
+    }
+    owners::of_process(req.sender_pid, hooks).ok_or(CRYPTO_ERR_CAP)
 }
 
 /// Extracts `(entropy, timestamp)` strictly from the request payload (`>= 8` bytes).
@@ -159,6 +162,25 @@ fn server_key_status(err: ServerKeyError) -> u32 {
 
 pub fn handle_request(req: &CryptoRequest) -> CryptoReply {
     handle_request_with(req, &LIVE_HOOKS)
+}
+
+/// The keys that a client asks for: those of a program that has ended may hold all the places.
+fn with_room<T>(hooks: &DispatchHooks, is_refused: fn(&T) -> bool, mut ask: impl FnMut() -> T) -> T {
+    let answer = ask();
+    if is_refused(&answer) && owners::forget_lost(hooks) != 0 { ask() } else { answer }
+}
+
+/// The key `handle` of this client. Whoever asks for the key of another one is reported.
+fn key_of(handle: u32, principal: u64, hooks: &DispatchHooks) -> Option<([u8; KEY_SIZE], KeyType)> {
+    report_if_stolen(handle, principal, hooks);
+    keystore::get_key(handle, principal)
+}
+
+fn report_if_stolen(handle: u32, principal: u64, hooks: &DispatchHooks) {
+    let pid = owners::pid_of(principal);
+    if pid != 0 && keystore::owner_of(handle).is_some_and(|owner| owner != principal) {
+        (hooks.report_theft)(pid);
+    }
 }
 
 pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> CryptoReply {
@@ -223,7 +245,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 let mut derived_key = [0u8; KEY_SIZE];
                 crate::wire::derive_key_hkdf(&payload[1..], &mut derived_key);
 
-                let handle = keystore::insert_key(&derived_key, key_type, caller_principal);
+                let handle = with_room(hooks, |&handle| handle == 0, || keystore::insert_key(&derived_key, key_type, caller_principal));
                 wipe_bytes(&mut derived_key);
 
                 if handle != 0 {
@@ -279,7 +301,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             }
 
-            let Some((mut key, _)) = keystore::get_key(key_handle, caller_principal) else {
+            let Some((mut key, _)) = key_of(key_handle, caller_principal, hooks) else {
                 reply.status = CRYPTO_ERR_KEY_INVALID;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
@@ -334,7 +356,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             }
 
-            let Some((mut key, _)) = keystore::get_key(key_handle, caller_principal) else {
+            let Some((mut key, _)) = key_of(key_handle, caller_principal, hooks) else {
                 reply.status = CRYPTO_ERR_KEY_INVALID;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
@@ -394,7 +416,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             }
 
-            let Some((mut key_seed, _)) = keystore::get_key(key_handle, caller_principal) else {
+            let Some((mut key_seed, _)) = key_of(key_handle, caller_principal, hooks) else {
                 reply.status = CRYPTO_ERR_KEY_INVALID;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
@@ -510,7 +532,10 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
             }
         }
         CRYPTO_TLS_INIT => {
-            tls_init_reply(payload, caller_principal, &mut reply);
+            with_room(hooks, |&status| status == CRYPTO_ERR_BUSY, || {
+                tls_init_reply(payload, caller_principal, &mut reply);
+                reply.status
+            });
         }
         CRYPTO_TLS_HANDSHAKE => {
             tls_handshake_reply(payload, caller_principal, &mut reply);
@@ -525,7 +550,10 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
             tls_decrypt_reply(payload, caller_principal, &mut reply);
         }
         CRYPTO_TLS_SERVER_PUBKEY => {
-            match tls_server_key::public_key(caller_principal, hooks.get_hw_random) {
+            let key = with_room(hooks, |key| matches!(key, Err(ServerKeyError::NotOwner)), || {
+                tls_server_key::public_key(caller_principal, hooks.get_hw_random)
+            });
+            match key {
                 Ok(public_key) => {
                     reply.status = CRYPTO_OK;
                     reply.write_data(&public_key);
@@ -549,6 +577,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             };
 
+            report_if_stolen(key_handle, caller_principal, hooks);
             // Atomic ownership check + DoD 5220.22-M shredding (no secret copied to stack).
             if keystore::revoke_key_for_owner(key_handle, caller_principal) {
                 reply.status = CRYPTO_OK;
@@ -564,6 +593,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             };
 
+            report_if_stolen(key_handle, caller_principal, hooks);
             let rotated = keystore::rotate_key(key_handle, caller_principal);
             if rotated != 0 {
                 reply.status = CRYPTO_OK;

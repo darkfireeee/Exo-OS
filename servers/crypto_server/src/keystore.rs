@@ -351,6 +351,16 @@ pub fn get_key(handle: u32, caller_principal: u64) -> Option<([u8; KEY_SIZE], Ke
     Some((key_copy, kt))
 }
 
+/// The owner of an active key. A program never meets the handle of a key that is not its own by accident: the
+/// generation in the handle would have to be right.
+pub fn owner_of(handle: u32) -> Option<u64> {
+    let (idx, expected_gen) = decode_handle(handle)?;
+    let table = KEY_TABLE.lock();
+    let entry = &table[idx];
+    let is_there = entry.is_active() && entry.generation.load(Ordering::Acquire) == expected_gen;
+    is_there.then(|| entry.owner_principal.load(Ordering::Acquire))
+}
+
 /// Atomically revokes and shreds `handle` iff it is active, matches the handle generation,
 /// and belongs strictly to `caller_principal`. Never copies secret key material onto the stack.
 pub fn revoke_key_for_owner(handle: u32, caller_principal: u64) -> bool {
@@ -549,11 +559,16 @@ pub fn is_valid_handle(handle: u32) -> bool {
 
 /// Revokes all active keys owned by `owner_principal`.
 pub fn revoke_all_for_owner(owner_principal: u64) -> u32 {
+    revoke_owners(&|owner| owner == owner_principal)
+}
+
+/// Revokes all active keys of these owners.
+pub fn revoke_owners(is_theirs: &dyn Fn(u64) -> bool) -> u32 {
     let mut count = 0u32;
     let mut table = KEY_TABLE.lock();
 
     for entry in table.iter_mut() {
-        if entry.is_active() && entry.owner_principal.load(Ordering::Acquire) == owner_principal {
+        if entry.is_active() && is_theirs(entry.owner_principal.load(Ordering::Acquire)) {
             crypto_shred(&mut entry.key);
             entry
                 .flags
