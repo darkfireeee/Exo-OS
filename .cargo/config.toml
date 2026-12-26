@@ -35,6 +35,17 @@ rustflags = [
   "--cfg", "curve25519_dalek_backend=\"serial\"",
 ]
 
+# The programs have the same guard; the kernel draws its value for each of them. It is read directly: the first function of
+# a program checks it as well, when no table of addresses is good yet.
+[target.x86_64-exo-userspace]
+rustflags = ["-Z", "stack-protector=strong", "-Z", "direct-access-external-data=yes"]
+
+[target.x86_64-unknown-exo]
+rustflags = ["-Z", "stack-protector=strong", "-Z", "direct-access-external-data=yes"]
+
+[target.x86_64-unknown-exo-fixed]
+rustflags = ["-Z", "stack-protector=strong", "-Z", "direct-access-external-data=yes"]
+
 [unstable]
 # NOTE: `build-std` is intentionally not set globally here.
 # Reason: enabling it globally breaks the test matrix (duplicate core,

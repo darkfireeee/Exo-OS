@@ -7,7 +7,9 @@
   "target-c-int-width": 32,
   "os": "exo",
   "env": "",
-  "target-family": ["unix"],
+  "target-family": [
+    "unix"
+  ],
   "vendor": "unknown",
   "linker-flavor": "ld.lld",
   "linker": "rust-lld",
@@ -15,20 +17,25 @@
   "frame-pointer": "always",
   "disable-redzone": false,
   "features": "+sse,+sse2,-sha,-aes",
-  "relocation-model": "pic",
-  "code-model": "small",
-  "position-independent-executables": true,
-  "static-position-independent-executables": true,
+  "relocation-model": "static",
+  "code-model": "large",
+  "position-independent-executables": false,
+  "static-position-independent-executables": false,
   "has-thread-local": true,
   "tls-model": "initial-exec",
   "max-atomic-width": 128,
   "executables": true,
   "pre-link-args": {
     "ld.lld": [
-      "--pie",
+      "--no-pie",
       "--gc-sections",
       "-z",
-      "separate-loadable-segments"
+      "separate-loadable-segments",
+      "--image-base=0x0000010000000000"
     ]
-  }
+  },
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "relax-elf-relocations": true
 }

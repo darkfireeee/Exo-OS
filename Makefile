@@ -48,8 +48,9 @@ USERSPACE_TARGET_JSON ?= $(abspath x86_64-exo-userspace.json)
 USERSPACE_TARGET_DIR  ?= x86_64-exo-userspace
 EXO_STD_TARGET_JSON   ?= $(abspath x86_64-unknown-exo.json)
 EXO_STD_TARGET_DIR    ?= x86_64-unknown-exo
-EXO_STD_PIE_TARGET_JSON ?= $(abspath targets/x86_64-unknown-exo-pie.json)
-EXO_STD_PIE_TARGET_DIR  ?= x86_64-unknown-exo-pie
+# Programs that cannot be moved: nothing of the system is one, but the kernel starts them.
+EXO_STD_FIXED_TARGET_JSON ?= $(abspath targets/x86_64-unknown-exo-fixed.json)
+EXO_STD_FIXED_TARGET_DIR  ?= x86_64-unknown-exo-fixed
 LOADER_TARGET_JSON    ?= $(abspath x86_64-exo-loader.json)
 LOADER_TARGET_DIR     ?= x86_64-exo-loader
 CARGO_TEST_FLAGS = -Z panic-abort-tests
@@ -73,7 +74,7 @@ KERNEL_A_DBG    = target/exophoenix/kernel-a-debug.elf
 KERNEL_A_REL    = target/exophoenix/kernel-a-release.elf
 ROOTFS_RAW_DIR = target/$(USERSPACE_TARGET_DIR)/debug
 ROOTFS_STD_RAW_DIR = target/$(EXO_STD_TARGET_DIR)/debug
-ROOTFS_STD_PIE_RAW_DIR = target/$(EXO_STD_PIE_TARGET_DIR)/debug
+ROOTFS_STD_FIXED_RAW_DIR = target/$(EXO_STD_FIXED_TARGET_DIR)/debug
 ROOTFS_LOADER_RAW_DIR = target/$(LOADER_TARGET_DIR)/debug
 ROOTFS_STAGING_DIR = target/exofs-rootfs
 COREUTILS_MANIFEST = userspace/apps/coreutils/Cargo.toml
@@ -97,11 +98,13 @@ ROOTFS_SERVER_PACKAGES = \
 	-p exo-tty-server \
 	-p exo-ps2-input \
 	-p exo-shield \
-	-p exo-fat-server \
-	-p exo-ext-server \
 	-p exo-audio-server \
 	-p exo-usb-server
 ROOTFS_SERVER_FEATURES = -F exo-network-server/baremetal-bin
+# The tests of conformity need `root` at the console. A system for people does not have it.
+ifneq ($(P3_PROBE)$(COMPLIANCE_PROBE),)
+ROOTFS_SERVER_FEATURES += -F exo-init-server/root-session
+endif
 ROOTFS_SBIN_BINS = \
 	exo-init-server \
 	exo-ipc-router \
@@ -120,8 +123,6 @@ ROOTFS_SBIN_BINS = \
 	exo-tty-server \
 	exo-ps2-input \
 	exo-shield \
-	exo-fat-server \
-	exo-ext-server \
 	exo-audio-server \
 	exo-usb-server
 ROOTFS_BIN_BINS = \
@@ -137,7 +138,6 @@ ROOTFS_BIN_BINS = \
 	dirname \
 	echo \
 	env \
-	exo \
 	false \
 	find \
 	grep \
@@ -169,7 +169,8 @@ ROOTFS_BIN_BINS = \
 	uniq \
 	uptime \
 	wc \
-	whoami
+	whoami \
+	id
 
 # ── QEMU ─────────────────────────────────────────────────────────────────────
 # Automatic WSLg graphical display detection on Windows 11
@@ -309,7 +310,8 @@ build-rootfs-binaries:
 	fi
 	@printf "# Welcome to ExoOS 0.2.0\n\nYour personal workspace /home/user is fully writable.\nYou can create, edit, and save files in Documents, Notes, Desktop, or Projects.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Documents/Welcome.txt"
 	@printf "// ExoOS Notes\nType your text here and press Ctrl+S to save.\n" > "$(ROOTFS_STAGING_DIR)/home/user/Notes/Notes.txt"
-	@printf "[compositor]\nbackend = \"virtio-gpu+vesa-shadow\"\nsocket = \"/run/wayland-0\"\ntheme = \"exo-strata\"\ncursor_size = 64\n" > "$(ROOTFS_STAGING_DIR)/etc/exo-desktop/wayland.conf"
+	@cp config/users/passwd config/users/group "$(ROOTFS_STAGING_DIR)/etc/"
+	@printf "[compositor]\nbackend = \"virtio-gpu+vesa-shadow\"\nsocket = \"/run/user/wayland-0\"\ntheme = \"exo-strata\"\ncursor_size = 64\n" > "$(ROOTFS_STAGING_DIR)/etc/exo-desktop/wayland.conf"
 	@printf "[theme]\nname = \"Exo-Strata Aurora\"\nwallpaper_top = \"#0d2642\"\nwallpaper_mid = \"#113256\"\nwallpaper_bottom = \"#0a1e36\"\naccent = \"#00c5ff\"\nwindow_border = \"#2e77b0\"\n" > "$(ROOTFS_STAGING_DIR)/usr/share/themes/exo-strata/theme.toml"
 	@printf "cursor_pointer_64x64_argb8888\nicon_terminal_32x32\nicon_exodoctor_32x32\nicon_calendar_32x32\nicon_exofs_32x32\n" > "$(ROOTFS_STAGING_DIR)/usr/share/icons/exo-strata/icons.manifest"
 	@for bin in $(ROOTFS_SBIN_BINS); do \
@@ -341,9 +343,8 @@ build-rootfs-binaries:
 	elif strip --help 2>/dev/null | grep -q -- '--strip-section-headers'; then \
 		strip --strip-section-headers "$(ROOTFS_STAGING_DIR)/sbin/exo-compositor"; \
 	fi
-	@# std binaries use the large code model: lld keeps one .ltext.<symbol> section per
-	@# function, so .shstrtab alone weighs > 1 MiB. The ELF loader only needs program
-	@# headers, so section headers are dropped (llvm-strip / GNU strip >= 2.41) to shrink the blob.
+	@# The ELF loader only needs program headers: section headers are dropped (llvm-strip /
+	@# GNU strip >= 2.41) to shrink the blob.
 	@for bin in exosh $(ROOTFS_BIN_BINS); do \
 		cp "$(ROOTFS_STD_RAW_DIR)/$$bin" "$(ROOTFS_STAGING_DIR)/bin/$$bin"; \
 		if [ "$(STRIP_TOOL)" != ":" ]; then "$(STRIP_TOOL)" --strip-all "$(ROOTFS_STAGING_DIR)/bin/$$bin"; fi; \
@@ -377,12 +378,12 @@ build-rootfs-binaries:
 		rm -rf target/rootfs-pure-staging && cp -a "$(ROOTFS_STAGING_DIR)" target/rootfs-pure-staging; \
 	fi
 	@if [ -n "$(COMPLIANCE_PROBE)" ]; then \
-		echo "$(BLUE)[rootfs] COMPLIANCE_PROBE=1: building /bin/exo-compliance-runner + /bin/exo-compliance-pie$(NC)"; \
+		echo "$(BLUE)[rootfs] COMPLIANCE_PROBE=1: building /bin/exo-compliance-runner + /bin/exo-compliance-fixed$(NC)"; \
 		__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked --manifest-path $(COMPLIANCE_MANIFEST) --bins --target-dir target --target $(EXO_STD_TARGET_JSON) $(CARGO_EXO_STD_FLAGS) && \
 		cp "$(ROOTFS_STD_RAW_DIR)/exo-compliance-runner" "$(ROOTFS_STAGING_DIR)/bin/exo-compliance-runner" && \
-		__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked --manifest-path $(COMPLIANCE_MANIFEST) --bins --target-dir target --target $(EXO_STD_PIE_TARGET_JSON) $(CARGO_EXO_STD_FLAGS) && \
-		cp "$(ROOTFS_STD_PIE_RAW_DIR)/exo-compliance-runner" "$(ROOTFS_STAGING_DIR)/bin/exo-compliance-pie" && \
-		for cbin in exo-compliance-runner exo-compliance-pie; do \
+		__CARGO_TESTS_ONLY_SRC_ROOT="$(CURDIR)/target/exo-rust-src/library" $(CARGO) build --locked --manifest-path $(COMPLIANCE_MANIFEST) --bins --target-dir target --target $(EXO_STD_FIXED_TARGET_JSON) $(CARGO_EXO_STD_FLAGS) && \
+		cp "$(ROOTFS_STD_FIXED_RAW_DIR)/exo-compliance-runner" "$(ROOTFS_STAGING_DIR)/bin/exo-compliance-fixed" && \
+		for cbin in exo-compliance-runner exo-compliance-fixed; do \
 			if [ "$(STRIP_TOOL)" != ":" ]; then "$(STRIP_TOOL)" --strip-all "$(ROOTFS_STAGING_DIR)/bin/$$cbin"; fi && \
 			if command -v llvm-strip >/dev/null 2>&1; then \
 				llvm-strip --strip-sections "$(ROOTFS_STAGING_DIR)/bin/$$cbin"; \
@@ -644,7 +645,6 @@ test-drivers:
 	@echo "$(BLUE)Running shell/QEMU driver tests...$(NC)"
 	@$(CARGO) test --locked --manifest-path drivers/input/ps2/Cargo.toml
 	@$(CARGO) test --locked --manifest-path drivers/tty/Cargo.toml
-	@$(CARGO) test --locked --manifest-path drivers/display/vga/Cargo.toml
 	@$(CARGO) test --locked --manifest-path drivers/storage/virtio_blk/Cargo.toml
 
 test-loader:

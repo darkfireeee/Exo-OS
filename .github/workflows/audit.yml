@@ -132,7 +132,7 @@ jobs:
             -p exo-crypto-server -p exo-device-server -p exo-virtio-drivers -p exo-e1000-driver \
             -p exo-virtio-net-driver -p exo-loopback-driver -p exo-network-server \
             -p exo-scheduler-server -p exo-input-server -p exo-fb-server -p exo-tty-server \
-            -p exo-ps2-input -p exo-shield -p exo-fat-server -p exo-ext-server -p exo-audio-server \
+            -p exo-ps2-input -p exo-shield -p exo-audio-server \
             -p exo-usb-server \
             -F exo-network-server/baremetal-bin \
             --target x86_64-exo-userspace.json \
@@ -149,7 +149,7 @@ jobs:
             --target targets/x86_64-unknown-exo.json "${STD_FLAGS[@]}"
           cargo check --locked --manifest-path tests/exo-compliance/Cargo.toml \
             --bins --target-dir target \
-            --target targets/x86_64-unknown-exo-pie.json "${STD_FLAGS[@]}"
+            --target targets/x86_64-unknown-exo-fixed.json "${STD_FLAGS[@]}"
           cargo check --locked --manifest-path libs/wayland-rs/Cargo.toml \
             -p rustix@1.0.2 -p wayland-client -p wayland-protocols -p wayland-cursor \
             --target targets/x86_64-unknown-exo.json "${STD_FLAGS[@]}"

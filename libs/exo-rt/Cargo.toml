@@ -10,10 +10,6 @@ description = "Runtime bas-niveau Exo-OS (TLS GenericTcb, signaux 0-syscall Sign
 name = "exo_rt"
 path = "src/lib.rs"
 
-[features]
-default = []
-crt0 = []
-
 [dependencies]
 exo-syscall = { path = "../exo-syscall" }
 exo-alloc = { path = "../exo-alloc" }

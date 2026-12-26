@@ -182,7 +182,6 @@ struct Elf64Rela {
 const DT_NULL: i64 = 0;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
-const DT_RELAENT: i64 = 9;
 const R_X86_64_RELATIVE: u64 = 8;
 
 #[repr(C)]
@@ -697,110 +696,96 @@ pub unsafe fn execve(
     unsafe { syscall::execve_raw(path_cstr, argv, envp).map_err(|e| e.errno()) }
 }
 
-/// Applies `R_X86_64_RELATIVE` relocations in-place for static-PIE (`ET_DYN` without `PT_INTERP`).
+/// Puts the real addresses in the constants of the program, then closes them. The kernel has drawn the place of the
+/// program: the linker did not know it, and lists the words to change, in `.relr.dyn` or in `.rela.dyn`.
 ///
-/// Must execute before any Rust code reads relocated pointers in `.data.rel.ro`, `.data`, or `.got`.
-/// Uses only stack locals, raw pointers, and wrapping integer arithmetic (zero statics, zero panics).
+/// It runs before all the rest, when no constant that holds an address is good yet.
 #[inline(never)]
-pub unsafe fn self_relocate_static_pie(sp: *const usize) {
-    if sp.is_null() {
-        return;
-    }
+pub unsafe fn settle(sp: *const usize) {
+    const PT_GNU_RELRO: u32 = 0x6474_E552;
+    const DT_RELRSZ: i64 = 35;
+    const DT_RELR: i64 = 36;
+    // SAFETY: the kernel has written the stack, and the linker the lists, for this very image.
     unsafe {
-        let argc = sp.read_volatile();
-        let mut cursor = sp.add(argc.wrapping_add(2));
-        while cursor.read_volatile() != 0 {
+        let mut cursor = sp.add(sp.read() + 2);
+        while cursor.read() != 0 {
             cursor = cursor.add(1);
         }
-        let mut auxv_ptr = cursor.add(1);
-
-        let mut at_phdr = 0usize;
-        let mut at_phent = 0usize;
-        let mut at_phnum = 0usize;
-        let mut at_base = 0usize;
-        loop {
-            let a_type = auxv_ptr.read_volatile();
-            let a_val = auxv_ptr.add(1).read_volatile();
-            if a_type == AT_NULL {
-                break;
+        cursor = cursor.add(1);
+        let (mut headers, mut count, mut interpreter) = (0, 0, 0);
+        while cursor.read() != AT_NULL {
+            match cursor.read() {
+                AT_PHDR => headers = cursor.add(1).read(),
+                AT_PHNUM => count = cursor.add(1).read(),
+                AT_BASE => interpreter = cursor.add(1).read(),
+                _ => {}
             }
-            if a_type == AT_PHDR {
-                at_phdr = a_val;
-            } else if a_type == AT_PHENT {
-                at_phent = a_val;
-            } else if a_type == AT_PHNUM {
-                at_phnum = a_val;
-            } else if a_type == AT_BASE {
-                at_base = a_val;
-            }
-            auxv_ptr = auxv_ptr.add(2);
+            cursor = cursor.add(2);
         }
-
-        // If an ELF interpreter (`PT_INTERP` / `/lib/ld-exo.so`) ran, `AT_BASE != 0`
-        // and the dynamic loader has already applied all relocations.
-        if at_base != 0 || at_phdr == 0 || at_phent < core::mem::size_of::<Elf64Phdr>() || at_phnum == 0 {
+        // `ld-exo.so` has already done it.
+        if interpreter != 0 || headers == 0 {
             return;
         }
 
-        let mut has_pt_phdr = false;
-        let mut pt_phdr_vaddr = 0usize;
-        let mut has_pt_dyn = false;
-        let mut pt_dyn_vaddr = 0usize;
-        let mut i = 0usize;
-        while i < at_phnum {
-            let ph = (at_phdr.wrapping_add(i.wrapping_mul(at_phent)) as *const Elf64Phdr).read_unaligned();
-            if ph.p_type == PT_PHDR {
-                has_pt_phdr = true;
-                pt_phdr_vaddr = ph.p_vaddr as usize;
-            } else if ph.p_type == PT_DYNAMIC {
-                has_pt_dyn = true;
-                pt_dyn_vaddr = ph.p_vaddr as usize;
+        let (mut bias, mut dynamic, mut constants) = (0, 0, (0, 0));
+        for i in 0..count {
+            let header = (headers as *const Elf64Phdr).add(i).read_unaligned();
+            match header.p_type {
+                PT_PHDR => bias = headers.wrapping_sub(header.p_vaddr as usize),
+                PT_DYNAMIC => dynamic = header.p_vaddr as usize,
+                PT_GNU_RELRO => constants = (header.p_vaddr as usize, header.p_memsz as usize),
+                _ => {}
             }
-            i = i.wrapping_add(1);
         }
-
-        if !has_pt_phdr || !has_pt_dyn {
-            return;
-        }
-        let load_bias = at_phdr.wrapping_sub(pt_phdr_vaddr);
-        if load_bias == 0 {
-            return;
-        }
-
-        let dyn_ptr = load_bias.wrapping_add(pt_dyn_vaddr) as *const Elf64Dyn;
-        let mut rela_vaddr = 0usize;
-        let mut rela_sz = 0usize;
-        let mut rela_ent = core::mem::size_of::<Elf64Rela>();
-        let mut d_idx = 0usize;
-        while d_idx < 512 {
-            let d = dyn_ptr.add(d_idx).read_unaligned();
-            if d.d_tag == DT_NULL {
-                break;
-            } else if d.d_tag == DT_RELA {
-                rela_vaddr = d.d_val as usize;
-            } else if d.d_tag == DT_RELASZ {
-                rela_sz = d.d_val as usize;
-            } else if d.d_tag == DT_RELAENT && (d.d_val as usize) >= core::mem::size_of::<Elf64Rela>() {
-                rela_ent = d.d_val as usize;
+        let grow = |at: usize| {
+            let pointer = bias.wrapping_add(at) as *mut usize;
+            pointer.write_unaligned(pointer.read_unaligned().wrapping_add(bias));
+        };
+        if bias != 0 && dynamic != 0 {
+            let (mut rela, mut rela_size, mut relr, mut relr_size) = (0, 0, 0, 0);
+            let mut entry = bias.wrapping_add(dynamic) as *const Elf64Dyn;
+            while entry.read_unaligned().d_tag != DT_NULL {
+                let Elf64Dyn { d_tag, d_val } = entry.read_unaligned();
+                match d_tag {
+                    DT_RELA => rela = d_val as usize,
+                    DT_RELASZ => rela_size = d_val as usize,
+                    DT_RELR => relr = d_val as usize,
+                    DT_RELRSZ => relr_size = d_val as usize,
+                    _ => {}
+                }
+                entry = entry.add(1);
             }
-            d_idx = d_idx.wrapping_add(1);
-        }
-
-        if rela_vaddr == 0 || rela_sz == 0 {
-            return;
-        }
-        let rela_base = load_bias.wrapping_add(rela_vaddr);
-        let mut off = 0usize;
-        while off.wrapping_add(rela_ent) <= rela_sz {
-            let rela = (rela_base.wrapping_add(off) as *const Elf64Rela).read_unaligned();
-            if (rela.r_info & 0xFFFF_FFFF) == R_X86_64_RELATIVE {
-                let target = load_bias.wrapping_add(rela.r_offset as usize) as *mut usize;
-                let value = load_bias.wrapping_add(rela.r_addend as isize as usize);
-                target.write_volatile(value);
+            let mut next = 0usize;
+            for i in 0..relr_size / 8 {
+                let entry = (bias.wrapping_add(relr) as *const usize).add(i).read_unaligned();
+                if entry & 1 == 0 {
+                    grow(entry);
+                    next = entry + 8;
+                } else {
+                    let mut bits = entry >> 1;
+                    while bits != 0 {
+                        grow(next + bits.trailing_zeros() as usize * 8);
+                        bits &= bits - 1;
+                    }
+                    next += 63 * 8;
+                }
             }
-            off = off.wrapping_add(rela_ent);
+            for i in 0..rela_size / core::mem::size_of::<Elf64Rela>() {
+                let entry = (bias.wrapping_add(rela) as *const Elf64Rela).add(i).read_unaligned();
+                if entry.r_info & 0xFFFF_FFFF == R_X86_64_RELATIVE {
+                    let target = bias.wrapping_add(entry.r_offset as usize) as *mut usize;
+                    target.write_unaligned(bias.wrapping_add(entry.r_addend as usize));
+                }
+            }
         }
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // From now on, nobody can point a call elsewhere.
+        let length = constants.1.next_multiple_of(4096);
+        if length != 0 {
+            use super::alloc_dlmalloc::{PROT_READ, sys_mprotect};
+            if sys_mprotect(bias.wrapping_add(constants.0), length, PROT_READ).is_err() {
+                core::intrinsics::abort();
+            }
+        }
     }
 }
 
