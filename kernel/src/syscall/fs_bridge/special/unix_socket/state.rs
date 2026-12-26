@@ -414,21 +414,6 @@ pub(super) fn check_and_scope_abstract_unix_addr(
         );
         return Err(FsBridgeError::PermDenied);
     }
-    if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY
-        .find_by_pid(crate::process::core::pid::Pid(pid))
-    {
-        if pcb.pid_ns != 0 || pcb.net_ns != 0 {
-            let mut scoped = Vec::new();
-            scoped
-                .try_reserve_exact(normalized.len() + 9)
-                .map_err(|_| FsBridgeError::NoMemory)?;
-            scoped.push(0);
-            scoped.extend_from_slice(&pcb.pid_ns.to_le_bytes());
-            scoped.extend_from_slice(&pcb.net_ns.to_le_bytes());
-            scoped.extend_from_slice(&normalized[1..]);
-            *normalized = scoped;
-        }
-    }
     Ok(())
 }
 

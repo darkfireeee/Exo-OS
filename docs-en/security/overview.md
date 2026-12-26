@@ -72,9 +72,8 @@ kernel/src/security/
 ├── audit/                # Operational ring-buffer audit logger + syscall audit
 ├── capability/           # CapTable, CapToken, delegation, revocation, service_tokens
 ├── crypto/               # Pure-Rust no_std cryptographic primitives
-├── exploit_mitigations/  # CET, CFG, safe stack, stack protector
+├── stack_protector.rs    # The guard of the kernel stacks
 ├── integrity_check/      # runtime_check (.text/.rodata BLAKE3), secure_boot, code_signing
-├── isolation/            # Security domains, namespaces, pledge, sandbox policy
 ├── zero_trust/           # Per-PID lock-free restriction store + MLS policy engine
 ├── exoseal.rs            # Reverse-order boot seal + static NIC IOMMU policy
 ├── exoveil.rs            # Intel PKS (IA32_PKRS) domain revocation

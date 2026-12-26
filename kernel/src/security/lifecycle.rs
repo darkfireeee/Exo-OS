@@ -6,7 +6,7 @@
 use super::{
     access_control, assert_kernel_integrity, audit_init, blake3_hash, capability, crypto_init,
     exoargos, exocage, exokairos, exoledger, exonmi, exoseal, integrity_check, integrity_init,
-    mitigations_init, rng_fill,
+    rng_fill, stack_protector,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -86,10 +86,9 @@ fn exoargos_context_switch_snapshot(tcb: &crate::scheduler::core::task::ThreadCo
 /// 2. **capability** — Capability tables, init of revocation mechanism.
 /// 3. **zero_trust** — MLS policy tables, initial trust context.
 /// 4. **crypto** — CSPRNG via RDRAND + ChaCha20.
-/// 5. **isolation** — Domains, sandbox, namespaces, pledge.
-/// 6. **exploit_mitigations** — checks the guard of the stacks; CET if the processor and the kernel can.
-/// 7. **audit** — Ring-buffer logger, installs default rules.
-/// 8. **access_control** — ObjectKind mapping registration (v6, step 18).
+/// 5. **stack_protector** — checks that the guard of the stacks was drawn.
+/// 6. **audit** — Ring-buffer logger, installs default rules.
+/// 7. **access_control** — ObjectKind mapping registration (v6, step 18).
 ///
 /// `entropy` only counts on a machine without any random generator.
 pub fn security_init(entropy: u64) {
@@ -121,10 +120,10 @@ pub fn security_init(entropy: u64) {
     crypto_init();
     probe(b'o');
 
-    // Isolation domains/namespaces/sandbox/pledge initialize via their statics.
     probe(b'p');
 
-    mitigations_init();
+    // `kernel_main` draws it, before any other function.
+    assert!(stack_protector::is_drawn());
     probe(b'q');
 
     audit_init();

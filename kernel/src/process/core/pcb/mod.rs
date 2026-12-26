@@ -84,13 +84,6 @@ pub struct ProcessControlBlock {
     pub signal_tcb_vaddr: AtomicU64,
     pub main_thread_rawptr: AtomicPtr<crate::process::core::tcb::ProcessThread>,
 
-    // ── Namespaces ────────────────────────────────────────────────────────────
-    pub pid_ns: u32,
-    pub mnt_ns: u32,
-    pub net_ns: u32,
-    pub uts_ns: u32,
-    pub user_ns: u32,
-
     // ── Capabilities (FIX-P2-A03) ─────────────────────────────────────────
     pub cap_table: Box<CapTable>,
 }

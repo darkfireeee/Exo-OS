@@ -26,7 +26,7 @@ rustflags = [
   "-C", "link-arg=--pack-dyn-relocs=relr",
   "-C", "relro-level=off",
   "-C", "debuginfo=1",
-  # A guard in every function that has an array: kernel/src/security/exploit_mitigations/stack_protector.rs.
+  # A guard in every function that has an array: kernel/src/security/stack_protector.rs.
   "-Z", "stack-protector=strong",
   # Disable CPU extensions unavailable in bare-metal kernel context.
   # sha / aes: SHA-NI and AES-NI emit SIMD code that LLVM cannot lower

@@ -87,7 +87,6 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Puce TPM | ❌ | 2 | Les mesures de démarrage sont simulées en mémoire |
 | Clés de protection de la mémoire (ExoVeil, PKS) | 🔌 | 2 | Les droits sont réglés, mais aucune page n'a de clé : rien n'est protégé |
 | ExoShield : pare-feu, intrusions, DNS, programmes lancés | 🔌 | 2 | Le noyau ne lui dit rien des connexions ni des programmes qui démarrent. Il entend les refus : appels, messages, mémoire, fichiers, clés (SEC-32) |
-| Contrôle des appels indirects (`cfg.rs`), `safe_stack.rs`, `isolation/` | 🔌 | 3 | Écrits, jamais appelés. À brancher ou à retirer |
 | `pledge` : promesses `id`, `shm`, `signal`, `tty`, `dns` | ❌ | 3 | Acceptées, sans effet. Fichiers, réseau, `fork` et `exec` sont appliqués |
 | Second noyau (Kernel B) | 🔌 | 2 | PHX-05 : le noyau se répare lui-même, le second ne tourne pas |
 | Reconstruction par la forge | 🔌 | 2 | PHX-08 |

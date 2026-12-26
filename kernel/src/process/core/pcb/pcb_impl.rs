@@ -96,11 +96,6 @@ impl ProcessControlBlock {
             sig_handlers: SpinLock::new(SigHandlerTable::new()),
             signal_tcb_vaddr: AtomicU64::new(0),
             main_thread_rawptr: AtomicPtr::new(core::ptr::null_mut()),
-            pid_ns: 0,
-            mnt_ns: 0,
-            net_ns: 0,
-            uts_ns: 0,
-            user_ns: 0,
             cap_table,
         })
     }

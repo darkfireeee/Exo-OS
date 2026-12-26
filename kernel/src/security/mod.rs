@@ -14,12 +14,11 @@ pub mod exoledger;
 pub mod exonmi;
 pub mod exoseal;
 pub mod exoveil;
-pub mod exploit_mitigations;
 pub mod integrity_check;
 pub mod ipc_policy;
-pub mod isolation;
 mod lifecycle;
 pub mod shield_feed;
+pub mod stack_protector;
 pub mod zero_trust;
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -40,12 +39,12 @@ pub use audit::{
     AuditRecord, AuditVerdict,
 };
 pub use capability::{
-    alloc_namespace_id, can_delegate, create as cap_create, cross_namespace_verify, delegate,
+    can_delegate, create as cap_create, delegate,
     delegate_all, delegate_read_only, init_capability_subsystem, is_initialized, revoke,
     revoke_handle as cap_revoke_handle, revoke_token, token_stats, verify, verify_and_get_rights,
     verify_ipc_recv, verify_ipc_send, verify_read, verify_read_write, verify_typed, CapError,
-    CapNamespace, CapObjectType, CapTable, CapTableSnapshot, CapToken, DelegationChain,
-    DelegationEntry, KernelCapError, NamespaceId, ObjectId, Rights, TokenStats, CAP_TABLE_CAPACITY,
+    CapObjectType, CapTable, CapTableSnapshot, CapToken, DelegationChain,
+    DelegationEntry, KernelCapError, ObjectId, Rights, TokenStats, CAP_TABLE_CAPACITY,
     CAP_TOKEN_WIRE_SIZE,
 };
 pub use crypto::{blake3_hash, blake3_mac, crypto_init, rng_fill, rng_is_ready, rng_u32, rng_u64};
@@ -84,10 +83,6 @@ pub use exoveil::{
     restore_domain_with_permission, restore_pkrs_from_tcb, revoke_count, revoke_domain,
     save_pkrs_to_tcb, ExoVeilStats, PksDomain, PksPermission,
 };
-pub use exploit_mitigations::{
-    cet_is_supported, cet_status, cfg_assert_indirect_call, cfg_lock, cfg_register_range,
-    cfg_register_target, cfg_validate_indirect_call, mitigations_init, safe_stack_check, safe_stack_new_thread, safe_stack_remove_thread,
-};
 pub use integrity_check::{
     assert_kernel_integrity, check_chain_of_trust, check_kernel_integrity, integrity_init,
     is_chain_verified, security_periodic_check_observe, start_integrity_monitor,
@@ -97,7 +92,6 @@ pub use ipc_policy::{
     can_inject_src_pid, check_direct_ipc, register_service, register_service_class,
     service_class_of, unregister_service, IpcPolicyResult, ServiceClass,
 };
-pub use isolation::{DomainContext, NamespaceSet, PledgeSet, SandboxPolicy, SecurityDomain};
 pub use lifecycle::{
     production_security_status, security_init, security_periodic_check,
     warn_if_not_production_hardened, ProductionSecurityStatus,

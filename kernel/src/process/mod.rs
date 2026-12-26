@@ -18,7 +18,6 @@
 //   state/      — state machine, wakeup (DmaWakeupHandler impl)
 //   group/      — session, pgrp, job_control
 //   oom.rs      — who dies when user memory runs out
-//   namespace/  — pid_ns, mount_ns, net_ns, uts_ns, user_ns
 //   resource/   — rlimit, usage, cgroup
 //
 // INIT SEQUENCE (global step 20):
@@ -37,7 +36,6 @@
 //   • PROC-06: Signal delivery: on return to userspace ONLY
 //   • PROC-07: zombie reaper = dedicated kthread
 //   • PROC-08: fork() flushes parent TLB BEFORE return
-//   • PROC-09: namespace/ = full isolation PID/net/mount
 //   • PROC-10: dma_completion_result in scheduler TCB (AtomicU8)
 //   • unsafe → // SAFETY: mandatory (regle_bonus.md)
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -47,7 +45,6 @@ pub mod auxv;
 pub mod core;
 pub mod group;
 pub mod lifecycle;
-pub mod namespace;
 pub mod oom;
 pub mod resource;
 pub mod signal;

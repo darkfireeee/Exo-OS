@@ -342,44 +342,32 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
     }
 }
 
-/// Translates a bitmask of **pledge promises** (OpenBSD-like, `pledge_flags`) into
-/// **zero-trust restrictions**: any capacity NOT promised becomes an enforced
-/// restriction at the syscall boundary (cf. `syscall_restriction_mask`). TIER 2.10 —
-/// bridge between userspace `pledge()` API and TIER 1.1 enforcement.
-///
-/// Mapping (missing promise → restriction):
-///   - `PROC` (process creation) absent → `NO_FORK | NO_PROCESS_CREATE`
-///   - `EXEC` absent                    → `NO_EXEC`
-///   - `INET` (network) absent           → `NO_NETWORK`
-///
-/// Only actually enforced capabilities are mapped (fork/exec/network);
-/// other pledges (rpath/wpath/…) will be added when per-syscall FS/IO
-/// enforcement exists. Conservative: never restricts more than known flags.
+/// What a program gives up when it makes these `promises`: all that is not promised and that the kernel can refuse.
 pub fn pledge_promises_to_restrictions(promises: u64) -> u64 {
-    use crate::security::isolation::pledge::pledge_flags;
+    use crate::security::zero_trust::promises;
     use restriction_flags::*;
     let mut r = 0u64;
-    if promises & pledge_flags::PROC == 0 {
+    if promises & promises::PROC == 0 {
         r |= NO_FORK | NO_PROCESS_CREATE;
     }
-    if promises & pledge_flags::EXEC == 0 {
+    if promises & promises::EXEC == 0 {
         r |= NO_EXEC;
     }
-    if promises & (pledge_flags::INET | pledge_flags::UNIX) == 0 {
+    if promises & (promises::INET | promises::UNIX) == 0 {
         r |= NO_NETWORK;
     }
-    if promises & pledge_flags::INET == 0 {
+    if promises & promises::INET == 0 {
         r |= NO_INET;
     }
-    if promises & (pledge_flags::RPATH | pledge_flags::WPATH | pledge_flags::CPATH) == 0 {
+    if promises & (promises::RPATH | promises::WPATH | promises::CPATH) == 0 {
         r |= NO_FS;
-    } else if promises & (pledge_flags::WPATH | pledge_flags::CPATH) == 0 {
+    } else if promises & (promises::WPATH | promises::CPATH) == 0 {
         r |= FS_READONLY;
     }
-    if promises & pledge_flags::UNIX_ABSTRACT == 0 {
+    if promises & promises::UNIX_ABSTRACT == 0 {
         r |= NO_UNIX_ABSTRACT;
     }
-    if promises & pledge_flags::DLOPEN == 0 {
+    if promises & promises::DLOPEN == 0 {
         r |= NO_DLOPEN;
     }
     r
@@ -476,31 +464,31 @@ mod tests {
     /// all promises → nothing to restrict.
     #[test]
     fn pledge_maps_absent_promises_to_restrictions() {
-        use crate::security::isolation::pledge::pledge_flags;
+        use crate::security::zero_trust::promises;
         use restriction_flags::*;
 
         // STDIO alone (not PROC/EXEC/INET) → fork+exec+network restricted.
-        let r = pledge_promises_to_restrictions(pledge_flags::STDIO);
+        let r = pledge_promises_to_restrictions(promises::STDIO);
         assert!(r & NO_FORK != 0 && r & NO_PROCESS_CREATE != 0);
         assert!(r & NO_EXEC != 0);
         assert!(r & NO_NETWORK != 0);
 
         // PROC|EXEC|INET|RPATH|WPATH|CPATH|UNIX_ABSTRACT|DLOPEN promised → no restriction.
         let none = pledge_promises_to_restrictions(
-            pledge_flags::PROC
-                | pledge_flags::EXEC
-                | pledge_flags::INET
-                | pledge_flags::RPATH
-                | pledge_flags::WPATH
-                | pledge_flags::CPATH
-                | pledge_flags::UNIX_ABSTRACT
-                | pledge_flags::DLOPEN,
+            promises::PROC
+                | promises::EXEC
+                | promises::INET
+                | promises::RPATH
+                | promises::WPATH
+                | promises::CPATH
+                | promises::UNIX_ABSTRACT
+                | promises::DLOPEN,
         );
         assert_eq!(none, 0);
 
         // Missing UNIX_ABSTRACT / DLOPEN → restricted by default (S2/S3).
         let base_no_abs = pledge_promises_to_restrictions(
-            pledge_flags::PROC | pledge_flags::EXEC | pledge_flags::UNIX | pledge_flags::RPATH,
+            promises::PROC | promises::EXEC | promises::UNIX | promises::RPATH,
         );
         assert_eq!(base_no_abs & NO_NETWORK, 0);
         assert!(base_no_abs & NO_UNIX_ABSTRACT != 0);
@@ -508,13 +496,13 @@ mod tests {
 
         // RPATH without WPATH/CPATH → FS_READONLY only (not NO_FS).
         let ro = pledge_promises_to_restrictions(
-            pledge_flags::PROC | pledge_flags::EXEC | pledge_flags::INET | pledge_flags::RPATH,
+            promises::PROC | promises::EXEC | promises::INET | promises::RPATH,
         );
         assert_eq!(ro & NO_FS, 0);
         assert!(ro & FS_READONLY != 0);
 
         // INET alone → network allowed, fork/exec restricted.
-        let net_only = pledge_promises_to_restrictions(pledge_flags::INET);
+        let net_only = pledge_promises_to_restrictions(promises::INET);
         assert_eq!(net_only & NO_NETWORK, 0);
         assert!(net_only & NO_FORK != 0 && net_only & NO_EXEC != 0);
     }

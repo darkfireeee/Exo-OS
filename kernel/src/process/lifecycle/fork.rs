@@ -659,12 +659,6 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     *child_pcb.working_directory.lock() = working_directory;
     child_pcb.set_main_thread_ptr(child_thread_ptr);
 
-    // Copy namespaces.
-    child_pcb.pid_ns.clone_from(&parent_pcb.pid_ns);
-    child_pcb.mnt_ns.clone_from(&parent_pcb.mnt_ns);
-    child_pcb.net_ns.clone_from(&parent_pcb.net_ns);
-    child_pcb.uts_ns.clone_from(&parent_pcb.uts_ns);
-    child_pcb.user_ns.clone_from(&parent_pcb.user_ns);
     child_pcb.set_pgroup_id(parent_pcb.pgroup_id());
     child_pcb.set_session_id(parent_pcb.session_id());
 

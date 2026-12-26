@@ -144,7 +144,7 @@ pub fn sys_exo_cap_check(
 
 /// `exo_pledge(promises, flags, ...)` — **irreversibly** restricts the current
 /// process (OpenBSD pledge()-style sandbox, TIER 2.10). `promises` = bitmask of
-/// `pledge_flags`; unpromised capabilities become zero-trust restrictions
+/// `zero_trust::promises`; unpromised capabilities become zero-trust restrictions
 /// enforced at the syscall boundary (see `syscall_restriction_mask` / TIER 1.1).
 /// **Monotonic**: only hardens (RULE PLEDGE-01) — re-pledging adds
 /// restrictions, never removes any. Init (PID 1) cannot pledge (PLEDGE-03).
@@ -200,7 +200,7 @@ pub fn sys_exo_pledge(promises: u64, flags: u64, a3: u64, _a4: u64, _a5: u64, _a
         return crate::security::zero_trust::process_restrictions(target_pid) as i64;
     }
     let mut restrictions = crate::security::zero_trust::pledge_promises_to_restrictions(promises);
-    if promises != crate::security::isolation::pledge::pledge_flags::UNRESTRICTED {
+    if promises != crate::security::zero_trust::promises::UNRESTRICTED {
         restrictions |= crate::security::zero_trust::restriction_flags::PLEDGE_ACTIVE;
     }
     // `flags & 2`: compat confinement forbidding critical Ring 1 IPC endpoints (`exo compat run`).

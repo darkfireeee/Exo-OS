@@ -9,6 +9,7 @@ pub mod context;
 pub mod labels;
 pub mod policy;
 pub mod process_state;
+pub mod promises;
 pub mod verify;
 
 pub use context::{restriction_flags, ContextStats, PrincipalId, SecurityContext, TrustLevel};

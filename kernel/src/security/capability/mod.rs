@@ -5,7 +5,6 @@
 //! in `service_tokens.rs`.
 
 pub mod delegation;
-pub mod namespace;
 pub mod revocation;
 pub mod rights;
 pub mod service_tokens;
@@ -18,7 +17,6 @@ mod tests;
 pub use delegation::{
     can_delegate, delegate, delegate_all, delegate_read_only, DelegationChain, DelegationEntry,
 };
-pub use namespace::{alloc_namespace_id, cross_namespace_verify, CapNamespace, NamespaceId};
 pub use revocation::{revoke, revoke_token};
 pub use rights::Rights;
 pub use service_tokens::{

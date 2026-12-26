@@ -16,7 +16,6 @@
 | **PROC-06** | Signal delivery occurs **only** on return to user space (`handle_pending_signals`). |
 | **PROC-07** | Zombie reaping runs in a dedicated kernel thread (`lifecycle/reap.rs`). |
 | **PROC-08** | `fork()` flushes the parent TLB before returning. |
-| **PROC-09** | `namespace/` provides PID, mount, network, UTS, and user namespace isolation. |
 | **PROC-10** | `dma_completion_result` lives in the scheduler TCB as `AtomicU8`. |
 
 ---
@@ -33,7 +32,6 @@
 | `signal/` | `default.rs` (`Signal`), `handler.rs`, `mask.rs`, `queue.rs`, `delivery.rs` (`send_signal_to_pid`, `handle_pending_signals`), `tcb.rs` |
 | `state/` | `transitions.rs` (PCB state machine), `wakeup.rs` (`PROCESS_WAKEUP_HANDLER: DmaWakeupHandler`) |
 | `group/` | `session.rs`, `pgrp.rs`, `job_control.rs` |
-| `namespace/` | `pid_ns.rs`, `mount_ns.rs`, `net_ns.rs`, `uts_ns.rs`, `user_ns.rs` |
 | `resource/` | `rlimit.rs`, `usage.rs`, `cgroup.rs` |
 
 ---

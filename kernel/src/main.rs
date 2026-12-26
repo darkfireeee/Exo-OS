@@ -26,7 +26,7 @@ pub unsafe extern "C" fn kernel_main(
     rsdp_phys: u64,
 ) -> ! {
     // Before any function that returns: see `draw_guard`.
-    kernel::security::exploit_mitigations::draw_guard(kernel::arch::x86_64::boot::high_half::random(mb2_magic, mb2_info));
+    kernel::security::stack_protector::draw_guard(kernel::arch::x86_64::boot::high_half::random(mb2_magic, mb2_info));
 
     #[cfg(all(target_os = "none", not(test)))]
     kernel::arch::x86_64::boot::multiboot2_trampoline::link_boot_trampoline_anchor();
