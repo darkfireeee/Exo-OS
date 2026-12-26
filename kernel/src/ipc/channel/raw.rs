@@ -18,7 +18,6 @@ use crate::ipc::core::types::{alloc_message_id, EndpointId, IpcError, MessageId}
 use crate::ipc::stats::counters::{StatEvent, IPC_STATS};
 use crate::scheduler::core::task::ThreadControlBlock;
 use crate::scheduler::sync::spinlock::SpinLock;
-use crate::security::capability::{CapTable, CapToken, Rights};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Sizing
@@ -313,7 +312,19 @@ pub fn mailbox_close(ep_id: EndpointId) {
     wake_waiter_outside_lock(waiter);
 }
 
+/// Closes the mailboxes of a process that has ended: those whose number starts with its own, and the one that has it. Those
+/// with a fixed number wait for the next server.
+pub fn close_mailboxes_of(pid: u32) {
+    for slot in &RAW_TABLE {
+        let id = slot.endpoint_id.load(Ordering::Acquire);
+        if pid != 0 && ((id >> 32) as u32 == pid || id == pid.into()) {
+            EndpointId::new(id).map(mailbox_close);
+        }
+    }
+}
+
 /// Number of currently open mailboxes.
+#[cfg(test)]
 #[inline]
 pub fn mailbox_open_count() -> usize {
     OPEN_COUNT.load(Ordering::Relaxed)
@@ -702,80 +713,8 @@ pub fn recv_raw(ep_id: EndpointId, buf: &mut [u8], flags: u32) -> Result<usize, 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Statistics
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Statistics for an active mailbox.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct RawSlotStats {
-    pub endpoint_id: u64,
-    pub send_count: u64,
-    pub recv_count: u64,
-    pub drop_count: u64,
-}
-
-/// Statistics snapshot of all active mailboxes.
-/// Returns an array of `MAX_RAW_SLOTS` elements (`None` = free slot).
-pub fn raw_stats_snapshot() -> [Option<RawSlotStats>; MAX_RAW_SLOTS] {
-    let mut out = [None; MAX_RAW_SLOTS];
-    for i in 0..MAX_RAW_SLOTS {
-        let ep = RAW_TABLE[i].endpoint_id.load(Ordering::Relaxed);
-        if ep != 0 {
-            out[i] = Some(RawSlotStats {
-                endpoint_id: ep,
-                send_count: RAW_TABLE[i].send_count.load(Ordering::Relaxed),
-                recv_count: RAW_TABLE[i].recv_count.load(Ordering::Relaxed),
-                drop_count: RAW_TABLE[i].drop_count.load(Ordering::Relaxed),
-            });
-        }
-    }
-    out
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Capability-checked API — IPC-04 (v6): direct security/access_control/ call
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Sends to `ep_id` mailbox with capability check (RULE IPC-04 v6).
-///
-/// Identical to `send_raw()` but checks `Rights::IPC_SEND` via
-/// `security::access_control::check_access()` before any operation.
-/// Used by syscall layer (calls from userspace).
-/// Internal kernel calls can use `send_raw()` directly.
-pub fn send_raw_checked(
-    ep_id: EndpointId,
-    data: &[u8],
-    flags: u32,
-    table: &CapTable,
-    token: CapToken,
-) -> Result<MessageId, IpcError> {
-    crate::ipc::capability_bridge::check_channel_access(
-        table,
-        token,
-        ep_id.get(),
-        Rights::IPC_SEND,
-    )?;
-    send_raw(ep_id, data, flags)
-}
-
-/// Receives from `ep_id` mailbox with capability check (RULE IPC-04 v6).
-///
-/// # Required rights: `Rights::IPC_RECV`
-pub fn recv_raw_checked(
-    ep_id: EndpointId,
-    buf: &mut [u8],
-    flags: u32,
-    table: &CapTable,
-    token: CapToken,
-) -> Result<usize, IpcError> {
-    crate::ipc::capability_bridge::check_channel_access(
-        table,
-        token,
-        ep_id.get(),
-        Rights::IPC_RECV,
-    )?;
-    recv_raw(ep_id, buf, flags)
-}
 
 #[cfg(test)]
 mod tests {

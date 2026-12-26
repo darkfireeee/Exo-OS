@@ -4,16 +4,12 @@
 // Note: `fastcall_asm.s` is assembled under `arch::x86_64::ipc_asm`.
 
 pub mod constants;
-pub mod sequence;
 pub mod transfer;
 pub mod types;
 
 pub use constants::*;
-pub use sequence::{SeqCheck, SeqPair, SeqReceiver, SeqSender};
-pub use transfer::{MessageHeader, RingSlot, TransferEngine, TransferStats, ZeroCopyRef};
 pub use types::{
-    alloc_channel_id, alloc_endpoint_id, alloc_message_id, array_index_nospec, ChannelId, Cookie,
-    EndpointId, IpcCapError, IpcError, MessageFlags, MessageId, MessageType, MsgFlags, ProcessId,
+    alloc_message_id, array_index_nospec, IpcError, MessageId, MsgFlags,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -37,6 +33,7 @@ pub struct IpcFastMsg {
 }
 
 impl IpcFastMsg {
+    #[cfg(test)]
     pub const fn zeroed() -> Self {
         Self {
             msg_id: 0,
@@ -51,15 +48,6 @@ impl IpcFastMsg {
 // These functions are implemented in fastcall_asm.s and called from
 // ring/spsc.rs as low-level primitives.
 extern "C" {
-    pub fn ipc_fast_send(msg: *const IpcFastMsg, channel_id: u64) -> u64;
-    pub fn ipc_fast_recv(dst: *mut IpcFastMsg, channel_id: u64) -> u64;
-    pub fn ipc_fast_call(
-        req: *const IpcFastMsg,
-        rep: *mut IpcFastMsg,
-        channel_id: u64,
-        timeout_ns: u64,
-    ) -> u64;
-    pub fn ipc_ring_fence();
 }
 
 // Rust functions called from ASM (no_mangle for linkage).

@@ -75,16 +75,11 @@ pub use boot_seq::kernel_init;
 
 #[cfg(target_arch = "x86_64")]
 pub use arch::x86_64::{
-    arch_info,
     boot::early_init::arch_boot_init,
     halt_cpu,
     memory_barrier,
     KERNEL_BASE,
-    PAGE_SIZE,
 };
-#[cfg(target_arch = "x86_64")]
-pub use arch::ArchInfo;
-
 #[cfg(target_arch = "x86_64")]
 pub use arch::x86_64::cpu::{
     features::{CpuFeatures, CPU_FEATURES},

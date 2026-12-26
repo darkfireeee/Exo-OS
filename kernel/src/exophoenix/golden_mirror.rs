@@ -345,6 +345,7 @@ pub fn is_complete() -> bool {
 }
 
 /// Returns the number of bytes sealed in the Golden RAM Mirror.
+#[cfg(test)]
 #[inline]
 pub fn mirror_bytes_used() -> usize {
     MIRROR_BYTES_USED.load(Ordering::Acquire)
@@ -355,6 +356,7 @@ pub fn last_verified_bytes() -> usize {
     LAST_VERIFIED_BYTES.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
 #[inline]
 pub fn is_iommu_excluded() -> bool {
     MIRROR_IOMMU_EXCLUDED.load(Ordering::Acquire)
@@ -364,6 +366,7 @@ pub fn is_iommu_excluded() -> bool {
 /// mirror + all mirrored Strate 1 full ELF binaries) directly from RAM via BLAKE3.
 ///
 /// 100% `no_alloc` and zero disk I/O once initialized.
+#[cfg(test)]
 pub fn verify_strate0_and_strate1_mirror() -> Result<MirrorVerifyReport, &'static str> {
     if !MIRROR_INITIALIZED.load(Ordering::Acquire) {
         init_golden_mirror();

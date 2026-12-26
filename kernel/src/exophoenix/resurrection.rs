@@ -146,10 +146,6 @@ pub fn runtime_recovery_count() -> u64 {
     RUNTIME_RECOVERY_COUNT.load(Ordering::Acquire)
 }
 
-pub fn nmi_recovery_count() -> u64 {
-    NMI_RECOVERY_COUNT.load(Ordering::Acquire)
-}
-
 fn try_runtime_controlled_recovery(reason: &str, frame: &mut ExceptionFrame) -> bool {
     if !RUNTIME_RECOVERY_ARMED.swap(false, Ordering::AcqRel) {
         return false;
@@ -297,8 +293,4 @@ pub extern "C" fn exophoenix_resurrection_landing_pad() -> ! {
     debug_str("[ExoPhoenix] Kernel A relancé depuis image saine\n");
     debug_str("[ExoPhoenix] RESURRECTION_OK\n");
     finish_resurrection_landing_pad()
-}
-
-pub fn recovery_succeeded() -> bool {
-    RECOVERY_SUCCEEDED.load(Ordering::Acquire)
 }

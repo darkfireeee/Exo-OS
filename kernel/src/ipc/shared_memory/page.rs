@@ -24,8 +24,6 @@ impl PageFlags {
     pub const READ: Self = Self(1 << 0);
     /// Writable page
     pub const WRITE: Self = Self(1 << 1);
-    /// Executable page (normally forbidden for IPC SHM)
-    pub const EXECUTE: Self = Self(1 << 2);
     /// No Copy-on-Write — MANDATORY for IPC SHM
     pub const NO_COW: Self = Self(1 << 3);
     /// Page pinned in memory (non-swappable)
@@ -35,18 +33,6 @@ impl PageFlags {
     /// Combined read + write + no_cow + pinned (SHM default)
     pub const SHM_DEFAULT: Self =
         Self(Self::READ.0 | Self::WRITE.0 | Self::NO_COW.0 | Self::PINNED.0 | Self::SHARED.0);
-
-    pub fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    pub fn insert(&mut self, other: Self) {
-        self.0 |= other.0;
-    }
-
-    pub fn remove(&mut self, other: Self) {
-        self.0 &= !other.0;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -56,42 +42,10 @@ impl PageFlags {
 /// Standard page size (4 KiB)
 pub const PAGE_SIZE: usize = 4096;
 
-/// Huge page size (2 MiB)
-pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
-
 /// Physical address aligned to PAGE_SIZE — newtyped wrapper
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct PhysAddr(pub u64);
-
-impl PhysAddr {
-    /// Null physical address (sentinel)
-    pub const NULL: Self = Self(0);
-
-    #[inline]
-    pub fn is_null(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Checks that address is aligned to `align` (must be a power of 2)
-    #[inline]
-    pub fn is_aligned(self, align: usize) -> bool {
-        (self.0 & (align as u64 - 1)) == 0
-    }
-
-    /// Computes page index from base physical address.
-    #[inline]
-    pub fn page_index(self, base: PhysAddr) -> Option<usize> {
-        if self.0 < base.0 {
-            return None;
-        }
-        let offset = (self.0 - base.0) as usize;
-        if offset % PAGE_SIZE != 0 {
-            return None;
-        }
-        Some(offset / PAGE_SIZE)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // SHM page descriptor
@@ -154,83 +108,8 @@ impl ShmPage {
     pub fn phys(&self) -> PhysAddr {
         PhysAddr(self.phys_addr.load(Ordering::Acquire))
     }
-
-    /// Increments reference count.
-    /// Returns new count.
-    pub fn ref_acquire(&self) -> u32 {
-        self.refcount.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// Decrements reference count.
-    /// Returns `true` if page is now free (refcount == 0).
-    pub fn ref_release(&self) -> bool {
-        let mut cur = self.refcount.load(Ordering::Acquire);
-        loop {
-            if cur == 0 {
-                // Double free prevented: avoid u32 wrap (T8-026)
-                return false;
-            }
-            match self.refcount.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if cur == 1 {
-                        // Increment generation to invalidate dangling references
-                        self.generation.fetch_add(1, Ordering::Release);
-                        self.reuse_count.fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                    return false;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    pub fn refcount(&self) -> u32 {
-        self.refcount.load(Ordering::Acquire)
-    }
-
-    pub fn is_free(&self) -> bool {
-        self.refcount() == 0
-    }
-
-    pub fn flags(&self) -> PageFlags {
-        PageFlags(self.flags.load(Ordering::Relaxed))
-    }
-
-    pub fn generation(&self) -> u32 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    /// Verifies that NO_COW flag is set.
-    pub fn assert_no_cow(&self) -> bool {
-        self.flags().contains(PageFlags::NO_COW)
-    }
 }
 
 // SAFETY: phys_addr is assigned only once at init; subsequent read is safe.
 // (Rust cannot express this in the type system — UnsafeCell is normally used but
 // field is actually write-once, so direct read is acceptable here.)
-impl ShmPage {
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn set_phys_unchecked(&self, phys: PhysAddr) {
-        self.phys_addr.store(phys.0, Ordering::Release);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Free page iterator (for pool)
-// ---------------------------------------------------------------------------
-
-/// SHM page statistics
-#[derive(Debug, Clone, Copy)]
-pub struct ShmPageStats {
-    pub total_pages: usize,
-    pub free_pages: usize,
-    pub used_pages: usize,
-    pub total_reuses: u64,
-}

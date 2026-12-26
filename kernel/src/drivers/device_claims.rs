@@ -66,15 +66,9 @@ fn checked_range(base: PhysAddr, size: usize) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-fn check_sys_admin_capability(pid: Pid) -> bool {
-    if pid.0 == 0 {
-        return true;
-    }
-
-    PROCESS_REGISTRY
-        .find_by_pid(pid)
-        .map(|pcb| pcb.is_root())
-        .unwrap_or(false)
+/// Only a server of the system asks for a device: see `syscall/table/drivers.rs` for which one may ask for what.
+fn may_claim(pid: Pid) -> bool {
+    pid == Pid::IDLE || crate::security::can_inject_src_pid(pid)
 }
 
 fn md_mmio_whitelist_contains(base: PhysAddr, size: usize) -> bool {
@@ -136,7 +130,7 @@ pub fn sys_pci_claim(
     let c_pid = Pid(calling_pid);
 
     // Capability check BEFORE lock (read-only, no TOCTOU here)
-    if !check_sys_admin_capability(c_pid) {
+    if !may_claim(c_pid) {
         return Err(ClaimError::PermissionDenied);
     }
 

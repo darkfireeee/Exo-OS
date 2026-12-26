@@ -12,9 +12,9 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::ipc::core::types::{IpcError, ProcessId};
-use crate::ipc::shared_memory::page::{PhysAddr, PAGE_SIZE};
-use crate::ipc::shared_memory::pool::{shm_page_alloc, shm_page_free, shm_page_phys};
+use crate::ipc::core::types::ProcessId;
+use crate::ipc::shared_memory::page::PhysAddr;
+use crate::ipc::shared_memory::pool::{shm_page_phys};
 
 // ---------------------------------------------------------------------------
 // SHM Identifiers
@@ -26,49 +26,8 @@ use crate::ipc::shared_memory::pool::{shm_page_alloc, shm_page_free, shm_page_ph
 pub struct ShmId(u32);
 
 impl ShmId {
+    #[cfg(test)]
     pub const INVALID: Self = Self(0);
-
-    pub fn new(v: u32) -> Option<Self> {
-        if v != 0 {
-            Some(Self(v))
-        } else {
-            None
-        }
-    }
-
-    pub fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// Counter to generate unique ShmIds
-static SHM_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
-
-pub fn alloc_shm_id() -> ShmId {
-    let v = SHM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    ShmId(v)
-}
-
-// ---------------------------------------------------------------------------
-// SHM Permissions
-// ---------------------------------------------------------------------------
-
-/// Access permissions for an SHM region
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShmPermissions(pub u8);
-
-impl ShmPermissions {
-    pub const READ: Self = Self(1 << 0);
-    pub const WRITE: Self = Self(1 << 1);
-    pub const READ_WRITE: Self = Self(Self::READ.0 | Self::WRITE.0);
-
-    pub fn can_read(self) -> bool {
-        (self.0 & Self::READ.0) != 0
-    }
-
-    pub fn can_write(self) -> bool {
-        (self.0 & Self::WRITE.0) != 0
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +107,7 @@ unsafe impl Send for ShmDescriptor {}
 
 impl ShmDescriptor {
     /// Creates an uninitialized descriptor
+    #[cfg(test)]
     pub const fn new_uninit() -> Self {
         const INIT_ATOMIC: AtomicU32 = AtomicU32::new(u32::MAX);
         Self {
@@ -188,19 +148,6 @@ impl ShmDescriptor {
         shm_page_phys(idx)
     }
 
-    /// Returns the pool index of page `i`.
-    pub fn page_pool_idx(&self, i: usize) -> Option<usize> {
-        if i >= self.page_count() {
-            return None;
-        }
-        let idx = self.pages[i].load(Ordering::Relaxed);
-        if idx == u32::MAX {
-            None
-        } else {
-            Some(idx as usize)
-        }
-    }
-
     /// Increments the active mapping counter.
     pub fn add_mapping(&self) {
         self.mapping_count.fetch_add(1, Ordering::Relaxed);
@@ -227,43 +174,9 @@ impl ShmDescriptor {
         }
     }
 
+    #[cfg(test)]
     pub fn mapping_count(&self) -> u32 {
         self.mapping_count.load(Ordering::Relaxed)
-    }
-
-    /// Stop new mappings while an existing region is being revoked/destroyed.
-    pub fn begin_close(&self) -> bool {
-        let mut state = self.state.load(Ordering::Acquire);
-        loop {
-            match ShmState::from_u32(state) {
-                ShmState::Active => match self.state.compare_exchange_weak(
-                    state,
-                    ShmState::Closing as u32,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return true,
-                    Err(next) => state = next,
-                },
-                ShmState::Closing => return true,
-                ShmState::Uninitialized | ShmState::Destroyed => return false,
-            }
-        }
-    }
-
-    /// Frees all allocated pages and transitions to the Destroyed state.
-    pub fn destroy(&self) {
-        self.state
-            .store(ShmState::Destroyed as u32, Ordering::Release);
-        let n = self.page_count();
-        for i in 0..n {
-            let pool_idx = self.pages[i].load(Ordering::Relaxed) as usize;
-            if pool_idx < crate::ipc::core::constants::SHM_POOL_PAGES {
-                shm_page_free(pool_idx);
-                self.pages[i].store(u32::MAX, Ordering::Relaxed);
-            }
-        }
-        self.page_count.store(0, Ordering::Release);
     }
 }
 
@@ -307,85 +220,12 @@ impl ShmDescDirectory {
         }
     }
 
-    /// Allocates a new descriptor and returns its index.
-    pub fn alloc(
-        &mut self,
-        owner: ProcessId,
-        perms: ShmPermissions,
-        n_pages: usize,
-    ) -> Result<usize, IpcError> {
-        if n_pages == 0 || n_pages > MAX_SHM_PAGES_PER_DESC {
-            return Err(IpcError::InvalidArgument);
-        }
-
-        // Look for a free slot
-        for i in 0..MAX_SHM_REGIONS {
-            if !self.entries[i].used {
-                let mut desc = ShmDescriptor::new_uninit();
-                desc.id = alloc_shm_id();
-                desc.owner = owner;
-                desc.permissions = perms.0;
-
-                // Allocate pages from the pool
-                let mut allocated = 0usize;
-                for j in 0..n_pages {
-                    match shm_page_alloc() {
-                        Some(page_idx) => {
-                            desc.pages[j].store(page_idx as u32, Ordering::Relaxed);
-                            allocated += 1;
-                        }
-                        None => {
-                            // Roll back allocations already made
-                            for k in 0..allocated {
-                                let idx = desc.pages[k].load(Ordering::Relaxed) as usize;
-                                shm_page_free(idx);
-                            }
-                            return Err(IpcError::OutOfResources);
-                        }
-                    }
-                }
-
-                desc.page_count.store(n_pages as u32, Ordering::Relaxed);
-                desc.size_bytes = (n_pages * PAGE_SIZE) as u64;
-                desc.state.store(ShmState::Active as u32, Ordering::Release);
-
-                self.entries[i].desc.write(desc);
-                self.entries[i].used = true;
-                self.count += 1;
-                return Ok(i);
-            }
-        }
-        Err(IpcError::OutOfResources)
-    }
-
-    pub fn free(&mut self, idx: usize) -> bool {
-        if idx < MAX_SHM_REGIONS && self.entries[idx].used {
-            // SAFETY: used is true -> desc is initialized
-            let desc = unsafe { self.entries[idx].desc.assume_init_ref() };
-            if desc.mapping_count() != 0 {
-                return false;
-            }
-            desc.destroy();
-            // SAFETY: desc initialized (used is true); used -> false immediately after, prevents double-drop.
-            unsafe { self.entries[idx].desc.assume_init_drop() };
-            self.entries[idx].used = false;
-            self.count -= 1;
-            true
-        } else {
-            false
-        }
-    }
-
     pub unsafe fn get(&self, idx: usize) -> Option<&ShmDescriptor> {
         if idx < MAX_SHM_REGIONS && self.entries[idx].used {
             Some(self.entries[idx].desc.assume_init_ref())
         } else {
             None
         }
-    }
-
-    pub fn count(&self) -> usize {
-        self.count
     }
 }
 
@@ -396,55 +236,6 @@ pub static SHM_DESC_DIR: SpinLock<ShmDescDirectory> = SpinLock::new(ShmDescDirec
 // ---------------------------------------------------------------------------
 // High-level public API
 // ---------------------------------------------------------------------------
-
-/// Creates a new SHM region of `n_pages` pages.
-/// Returns the index in the directory.
-pub fn shm_create(
-    owner: ProcessId,
-    perms: ShmPermissions,
-    n_pages: usize,
-) -> Result<usize, IpcError> {
-    let mut dir = SHM_DESC_DIR.lock();
-    dir.alloc(owner, perms, n_pages)
-}
-
-/// Returns the SHM ID associated with index `idx`.
-pub fn shm_get_id(idx: usize) -> Option<ShmId> {
-    let dir = SHM_DESC_DIR.lock();
-    let desc = unsafe { dir.get(idx) }?;
-    Some(desc.id)
-}
-
-/// Returns the size in bytes of region `idx`.
-pub fn shm_get_size(idx: usize) -> Option<u64> {
-    let dir = SHM_DESC_DIR.lock();
-    let desc = unsafe { dir.get(idx) }?;
-    Some(desc.size_bytes)
-}
-
-/// Destroys SHM region `idx` (frees all its pages).
-pub fn shm_destroy(idx: usize) -> Result<(), IpcError> {
-    {
-        let dir = SHM_DESC_DIR.lock();
-        let desc = unsafe { dir.get(idx) }.ok_or(IpcError::InvalidHandle)?;
-        if !desc.begin_close() {
-            return Err(IpcError::InvalidHandle);
-        }
-    }
-
-    crate::ipc::shared_memory::mapping::shm_unmap_all_for_desc(idx);
-
-    let mut dir = SHM_DESC_DIR.lock();
-    if !dir.free(idx) {
-        return Err(IpcError::InvalidHandle);
-    }
-    Ok(())
-}
-
-/// Returns the number of active SHM regions.
-pub fn shm_region_count() -> usize {
-    SHM_DESC_DIR.lock().count()
-}
 
 #[cfg(test)]
 mod tests {

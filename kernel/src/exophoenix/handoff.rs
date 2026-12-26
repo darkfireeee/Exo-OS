@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::arch::x86_64::apic::{self, ipi, local_apic, x2apic};
 use crate::arch::x86_64::cpu::{msr, tsc};
 use crate::arch::x86_64::idt;
-use crate::exophoenix::{forge, golden_mirror, ssr, stage0, PhoenixState, PHOENIX_STATE};
+use crate::exophoenix::{golden_mirror, ssr, stage0, PhoenixState, PHOENIX_STATE};
 use crate::memory::dma::iommu::{AMD_IOMMU, INTEL_VTD};
 use exo_phoenix_ssr::metrics::{
     PhoenixTimingRecord, PHOENIX_FLAG_COLD_DISK_FALLBACK, PHOENIX_FLAG_COLD_RESPAWN,
@@ -35,7 +35,6 @@ const HANDOFF_B_ACTIVE: u64 = ssr::HANDOFF_B_ACTIVE;
 pub const FREEZE_TIMEOUT_MS: u64 = 100;
 #[cfg(not(test))]
 const TLB_SHOOTDOWN_TIMEOUT_MS: u64 = 10;
-const MAX_FORGE_ATTEMPTS: u32 = 3;
 
 const ICR_DM_INIT_X2APIC: u64 = 0b101 << 8;
 const ICR_TRIGGER_LEVEL: u64 = 1 << 15;
@@ -61,7 +60,6 @@ const CRYPTO_REPLY_SIZE: usize = 240;
 const CRYPTO_REPLY_STATUS_OFFSET: usize = 4;
 const CRYPTO_REPLY_VERSION_OFFSET: usize = 14;
 const CRYPTO_REPLY_DATA_OFFSET: usize = 16;
-const PHOENIX_WAKE_ACK_TIMEOUT_NS: u64 = 5_000_000_000;
 const PHOENIX_FORCE_CRYPTO_TIMEOUT_NS: u64 = 500_000_000;
 const RAW_NOWAIT: u32 = 0x0001;
 
@@ -195,10 +193,10 @@ fn handoff_flag_acquire() -> u64 {
 
 fn phoenix_wake_entropy() -> u64 {
     // Lock-free entropy gathering (respects invariant S1: zero spinlocks in handoff):
-    // mixes hardware RDRAND (when supported) with TSC, APIC ID, SSR handoff state,
+    // mixes the generator of the kernel (when nobody holds it) with TSC, APIC ID, SSR handoff state,
     // APIC timer ticks, and forge failure counter, then conditions via BLAKE3.
     let mut pool = [0u8; 56];
-    let _ = crate::security::crypto::rng::rdrand_fill(&mut pool[0..16]);
+    let _is_free = crate::security::crypto::rng_try_fill(&mut pool[0..16]);
     pool[16..24].copy_from_slice(&tsc::read_tsc().to_le_bytes());
     pool[24..32].copy_from_slice(&((current_apic_id() as u64) << 32).to_le_bytes());
     pool[32..40].copy_from_slice(&handoff_flag_acquire().to_le_bytes());
@@ -317,10 +315,6 @@ fn notify_crypto_server_phoenix_wake_with_timeout(timeout_ns: u64) -> Result<u64
         let _ = crate::security::capability::revoke_handle(oid);
     }
     ack_result
-}
-
-fn notify_crypto_server_phoenix_wake() -> Result<u64, &'static str> {
-    notify_crypto_server_phoenix_wake_with_timeout(PHOENIX_WAKE_ACK_TIMEOUT_NS)
 }
 
 fn for_each_mapped_apic_slot(mut f: impl FnMut(u8, usize)) {
@@ -613,12 +607,6 @@ fn send_init_ipi_to_resistant_cores(self_slot: Option<usize>) {
             send_init_ipi_to_apic(apic_id);
         }
     });
-}
-
-fn scan_and_release_spinlocks() {
-    // Placeholder phase 3.6: no global lock-owner table exported here.
-    // Kept lock-free for the critical path.
-    core::sync::atomic::fence(Ordering::SeqCst);
 }
 
 fn reset_irq_watchdogs_after_restore() {
@@ -1113,94 +1101,4 @@ mod phoenix_sla_tests {
         assert_eq!(stored.cycle_id, r2.cycle_id);
         assert_eq!(stored.crypto_epoch_id, r2.crypto_epoch_id);
     }
-}
-
-fn release_frozen_cores_after_restore() {
-    set_handoff_flag_release(HANDOFF_B_ACTIVE);
-    core::sync::atomic::fence(Ordering::SeqCst);
-    set_handoff_flag_release(HANDOFF_NORMAL);
-}
-
-fn try_forge_reconstruct_with_policy() -> Result<(), &'static str> {
-    for _ in 0..MAX_FORGE_ATTEMPTS {
-        match forge::reconstruct_kernel_a() {
-            Ok(()) => {
-                reset_irq_watchdogs_after_restore();
-                if let Err(err) = notify_crypto_server_phoenix_wake() {
-                    let failures = FORGE_FAILURE_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
-                    if failures >= MAX_FORGE_ATTEMPTS {
-                        PHOENIX_STATE.store(PhoenixState::Degraded as u8, Ordering::Release);
-                        set_handoff_flag_release(HANDOFF_NORMAL);
-                        return Err(err);
-                    }
-                    continue;
-                }
-                FORGE_FAILURE_COUNT.store(0, Ordering::Release);
-                PHOENIX_STATE.store(PhoenixState::Restore as u8, Ordering::Release);
-                release_frozen_cores_after_restore();
-                return Ok(());
-            }
-            Err(_) => {
-                let failures = FORGE_FAILURE_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
-                if failures >= MAX_FORGE_ATTEMPTS {
-                    PHOENIX_STATE.store(PhoenixState::Degraded as u8, Ordering::Release);
-                    set_handoff_flag_release(HANDOFF_NORMAL);
-                    return Err("forge_reconstruct_failed_degraded");
-                }
-            }
-        }
-    }
-
-    Err("forge_reconstruct_failed")
-}
-
-/// Cooperative isolation start (Phase 1).
-pub fn begin_isolation_soft() -> Result<(), &'static str> {
-    // FIX-AUDIT-V020-P1-2: fail-safe precondition — NEVER broadcast a freeze
-    // IPI (which freezes all other cores) if the ExoPhoenix recovery vectors
-    // are not armed. stage0_init_all_steps() (lib.rs, common BSP path)
-    // arms the vectors at the end of stage0, so the sentinel — which calls
-    // this function much later — always sees them active in normal operation.
-    // If the flag is false, this is a boot misconfiguration: freezing cores
-    // without being able to restart them would be worse than refusing.
-    if !crate::exophoenix::stage0::exophoenix_vectors_active() {
-        return Err("exophoenix_vectors_not_armed");
-    }
-    let _ = handoff_flag_acquire();
-    let self_slot = current_slot();
-
-    reset_freeze_acks_for_targets(self_slot);
-    set_handoff_flag_release(HANDOFF_FREEZE_REQ);
-
-    // G4: freeze IPI + soft revoke in the same critical window.
-    send_freeze_ipi_broadcast_except_self();
-    stage_soft_revoke_iommu();
-
-    if !wait_freeze_ack_and_drain_timeout_corr33(self_slot) {
-        return begin_isolation_hard();
-    }
-
-    // S-N1: hard revoke + IOTLB flush after ACK/drain confirmation.
-    stage_hard_revoke_iommu(true);
-
-    PHOENIX_STATE.store(PhoenixState::IsolationHard as u8, Ordering::Release);
-
-    try_forge_reconstruct_with_policy()
-}
-
-/// Forced isolation start (Phase 2).
-pub fn begin_isolation_hard() -> Result<(), &'static str> {
-    let self_slot = current_slot();
-
-    // G2: mask MSI/MSI-X before INIT IPI.
-    mask_all_msi_msix();
-    send_init_ipi_to_resistant_cores(self_slot);
-
-    // Hard revoke without drain.
-    stage_hard_revoke_iommu(false);
-    scan_and_release_spinlocks();
-
-    PHOENIX_STATE.store(PhoenixState::Certif as u8, Ordering::Release);
-    set_handoff_flag_release(HANDOFF_NORMAL);
-    Ok(())
 }

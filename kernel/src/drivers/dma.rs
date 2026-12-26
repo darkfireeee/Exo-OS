@@ -42,11 +42,6 @@ pub fn init_boot_tsc_khz() -> u64 {
     khz
 }
 
-#[inline]
-pub fn boot_tsc_khz() -> u64 {
-    BOOT_TSC_KHZ.load(Ordering::Acquire)
-}
-
 /// Physical page pinned in memory (prevents swapping).
 pub struct PinnedPage {
     pub phys: PhysAddr,
@@ -175,10 +170,6 @@ struct UserFaultAllocator<'a> {
 impl FrameAllocatorForWalk for UserFaultAllocator<'_> {
     fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, crate::memory::AllocError> {
         alloc_page(flags)
-    }
-
-    fn free_frame(&self, frame: Frame) {
-        let _ = free_page(frame);
     }
 }
 
@@ -730,10 +721,6 @@ fn order_for_size(size: usize) -> usize {
 
 pub fn revoke_all_alloc_for_pid(pid: u32) -> usize {
     DMA_ALLOC_TABLE.write().revoke_pid(pid)
-}
-
-pub fn revoke_all_for_pid(pid: u32) -> usize {
-    revoke_all_map_for_pid(pid) + revoke_all_alloc_for_pid(pid)
 }
 
 // -----------------------------------------------------------------------------------------

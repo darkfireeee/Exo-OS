@@ -92,18 +92,6 @@ impl RegistryEntry {
     fn is_empty(&self) -> bool {
         self.hash == Self::EMPTY
     }
-
-    #[inline(always)]
-    #[allow(dead_code)]
-    fn is_tombstone(&self) -> bool {
-        self.hash == Self::TOMBSTONE
-    }
-
-    #[inline(always)]
-    #[allow(dead_code)]
-    fn is_occupied(&self) -> bool {
-        self.hash != Self::EMPTY && self.hash != Self::TOMBSTONE
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -261,12 +249,6 @@ impl RegistryInner {
         }
         false
     }
-
-    /// Returns number of registered endpoints.
-    #[inline(always)]
-    fn count(&self) -> usize {
-        self.count
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -331,17 +313,6 @@ impl NamedEndpointRegistry {
     pub fn unregister_by_endpoint(&self, ep_id: EndpointId) -> bool {
         let mut inner = self.inner.lock();
         inner.remove_by_endpoint(ep_id.get())
-    }
-
-    /// Returns number of registered endpoints.
-    pub fn count(&self) -> usize {
-        let inner = self.inner.lock();
-        inner.count()
-    }
-
-    /// Lookup statistics.
-    pub fn lookup_count(&self) -> u64 {
-        self.lookup_count.load(Ordering::Relaxed)
     }
 }
 

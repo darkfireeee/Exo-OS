@@ -16,37 +16,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::ipc::core::types::{IpcError, ProcessId};
-use crate::ipc::shared_memory::descriptor::{ShmPermissions, MAX_SHM_PAGES_PER_DESC, SHM_DESC_DIR};
-use crate::ipc::shared_memory::page::{PageFlags, PhysAddr, PAGE_SIZE};
 use crate::scheduler::sync::spinlock::SpinLock;
-
-// ---------------------------------------------------------------------------
-// Virtual address
-// ---------------------------------------------------------------------------
-
-/// Virtual address in a process's space
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(transparent)]
-pub struct VirtAddr(pub u64);
-
-impl VirtAddr {
-    pub const NULL: Self = Self(0);
-
-    pub fn is_null(self) -> bool {
-        self.0 == 0
-    }
-
-    pub fn is_page_aligned(self) -> bool {
-        (self.0 & (PAGE_SIZE as u64 - 1)) == 0
-    }
-
-    pub fn is_canonical(self) -> bool {
-        let sign = (self.0 >> 47) & 1;
-        let upper = self.0 >> 48;
-        (sign == 0 && upper == 0) || (sign == 1 && upper == 0xffff)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Memory manager hook (future interface)
@@ -83,12 +53,6 @@ pub fn register_map_hook(f: MapPageFn) {
 pub fn register_unmap_hook(f: UnmapPageFn) {
     *UNMAP_PAGE_HOOK.lock() = Some(f);
     refresh_vmm_hooks_ready();
-}
-
-/// Returns true if real VMM hooks are installed.
-#[inline]
-pub fn vmm_hooks_ready() -> bool {
-    VMM_HOOKS_INSTALLED.load(Ordering::Acquire)
 }
 
 // ---------------------------------------------------------------------------
@@ -140,24 +104,13 @@ impl ShmMapping {
         }
     }
 
+    #[cfg(test)]
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire) == SHM_MAPPING_ACTIVE
     }
 
     pub(crate) fn mark_active(&self) {
         self.active.store(SHM_MAPPING_ACTIVE, Ordering::Release);
-    }
-
-    pub fn process_id(&self) -> ProcessId {
-        ProcessId(self.process_id.load(Ordering::Relaxed))
-    }
-
-    pub fn desc_idx(&self) -> usize {
-        self.desc_idx.load(Ordering::Relaxed) as usize
-    }
-
-    pub fn virt_base(&self) -> VirtAddr {
-        VirtAddr(self.virt_base.load(Ordering::Relaxed))
     }
 }
 
@@ -218,14 +171,6 @@ impl ShmMappingTable {
     pub(crate) fn entry(&self, idx: usize) -> Option<&ShmMapping> {
         self.entries.get(idx)
     }
-
-    pub(crate) fn active_mapping_for_desc(&self, desc_idx: usize) -> Option<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| entry.is_active() && entry.desc_idx() == desc_idx)
-            .map(|(idx, _)| idx)
-    }
 }
 
 pub(crate) static SHM_MAPPING_TABLE: SpinLock<ShmMappingTable> =
@@ -234,296 +179,6 @@ pub(crate) static SHM_MAPPING_TABLE: SpinLock<ShmMappingTable> =
 // ---------------------------------------------------------------------------
 // Mapping operation
 // ---------------------------------------------------------------------------
-
-/// Result of an SHM mapping operation
-#[derive(Debug, Clone, Copy)]
-pub struct ShmMapResult {
-    /// Mapping index in the table
-    pub mapping_idx: usize,
-    /// Virtual base address
-    pub virt_base: VirtAddr,
-    /// Mapped size in bytes
-    pub mapped_size: u64,
-}
-
-/// Maps SHM region `desc_idx` into the address space of process `pid`.
-///
-/// `hint_virt`: desired virtual address (0 = left to memory manager).
-/// Permissions: intersection of region rights and `requested_perms`.
-///
-/// # Errors
-/// - `IpcError::InvalidHandle` — nonexistent or destroyed region
-/// - `IpcError::PermissionDenied` — insufficient permissions
-/// - `IpcError::OutOfResources` — mapping table full
-/// - `IpcError::MappingFailed` — memory manager error
-pub fn shm_map(
-    desc_idx: usize,
-    pid: ProcessId,
-    hint_virt: VirtAddr,
-    requested_perms: ShmPermissions,
-) -> Result<ShmMapResult, IpcError> {
-    #[cfg(not(feature = "dev_no_vmm"))]
-    if !vmm_hooks_ready() {
-        return Err(IpcError::MappingFailed);
-    }
-
-    // Check that the region exists, is active, and authorizes requested permissions
-    let (n_pages, region_perms, size_bytes) = {
-        let dir = SHM_DESC_DIR.lock();
-        let desc = unsafe { dir.get(desc_idx) }.ok_or(IpcError::InvalidHandle)?;
-        if !desc.is_active() {
-            return Err(IpcError::InvalidHandle);
-        }
-        // Calculate effective permissions (intersection)
-        let rp = ShmPermissions(requested_perms.0 & desc.permissions);
-        if (requested_perms.can_read() && !rp.can_read())
-            || (requested_perms.can_write() && !rp.can_write())
-        {
-            return Err(IpcError::PermissionDenied);
-        }
-        let n = desc.page_count();
-        let sz = desc.size_bytes;
-        desc.add_mapping();
-        (n, rp, sz)
-    };
-
-    // Allocate a mapping slot
-    let mapping_idx = {
-        let mut tbl = SHM_MAPPING_TABLE.lock();
-        match tbl.alloc() {
-            Some(idx) => idx,
-            None => {
-                let dir = SHM_DESC_DIR.lock();
-                if let Some(desc) = unsafe { dir.get(desc_idx) } {
-                    desc.remove_mapping();
-                }
-                return Err(IpcError::OutOfResources);
-            }
-        }
-    };
-
-    // Calculate a free user virtual gap when hint_virt == NULL, or validate user range.
-    let virt_base = if hint_virt.is_null() {
-        let gap_addr = crate::process::core::registry::PROCESS_REGISTRY
-            .find_by_pid(crate::process::core::pid::Pid(pid.0))
-            .and_then(|pcb| {
-                let as_ptr = pcb.address_space_ptr()
-                    as *const crate::memory::virt::address_space::UserAddressSpace;
-                if as_ptr.is_null() {
-                    return None;
-                }
-                // SAFETY: `pcb` owns a live UserAddressSpace while present in PROCESS_REGISTRY.
-                let user_as = unsafe { &*as_ptr };
-                user_as
-                    .find_free_gap(size_bytes as usize, None)
-                    .map(|va| va.as_u64())
-            });
-        match gap_addr {
-            Some(va) => VirtAddr(va),
-            None => {
-                if vmm_hooks_ready() {
-                    let dir = SHM_DESC_DIR.lock();
-                    if let Some(desc) = unsafe { dir.get(desc_idx) } {
-                        desc.remove_mapping();
-                    }
-                    SHM_MAPPING_TABLE.lock().free(mapping_idx);
-                    return Err(IpcError::OutOfResources);
-                }
-                // Standalone unit tests without initialized VMM hooks.
-                VirtAddr(crate::memory::virt::address_space::USER_MMAP_BASE)
-            }
-        }
-    } else {
-        let user_end = crate::memory::core::layout::USER_END.as_u64();
-        let range_ok = hint_virt.0 >= PAGE_SIZE as u64
-            && hint_virt
-                .0
-                .checked_add(size_bytes as u64)
-                .map_or(false, |end| end <= user_end);
-        if !hint_virt.is_page_aligned() || !hint_virt.is_canonical() || !range_ok {
-            let dir = SHM_DESC_DIR.lock();
-            if let Some(desc) = unsafe { dir.get(desc_idx) } {
-                desc.remove_mapping();
-            }
-            SHM_MAPPING_TABLE.lock().free(mapping_idx);
-            return Err(IpcError::InvalidArgument);
-        }
-        hint_virt
-    };
-
-    // Extract physical addresses under lock, then release SHM_DESC_DIR
-    // before invoking VMM hooks to prevent lock inversion (T8-025).
-    let mut phys_addrs = [PhysAddr::NULL; MAX_SHM_PAGES_PER_DESC];
-    {
-        let dir = SHM_DESC_DIR.lock();
-        if let Some(desc) = unsafe { dir.get(desc_idx) } {
-            for i in 0..n_pages.min(MAX_SHM_PAGES_PER_DESC) {
-                if let Some(phys) = desc.page_phys(i) {
-                    phys_addrs[i] = phys;
-                }
-            }
-        }
-    }
-
-    // Call mapping hook for each page
-    {
-        let map_hook = *MAP_PAGE_HOOK.lock();
-        if let Some(map_fn) = map_hook {
-            let mut page_flags = PageFlags::SHM_DEFAULT;
-            // T8-001 FIX: remove WRITE if region permissions are read-only
-            if !region_perms.can_write() {
-                page_flags.remove(PageFlags::WRITE);
-            }
-            for i in 0..n_pages.min(MAX_SHM_PAGES_PER_DESC) {
-                let phys = phys_addrs[i];
-                if !phys.is_null() {
-                    let virt = virt_base.0 + (i * PAGE_SIZE) as u64;
-                    let result = unsafe { map_fn(phys.0, virt, page_flags.0, pid.0) };
-                    if result != 0 {
-                        // Roll back previous mappings
-                        if let Some(unmap_fn) = *UNMAP_PAGE_HOOK.lock() {
-                            for j in 0..i {
-                                let v = virt_base.0 + (j * PAGE_SIZE) as u64;
-                                // SAFETY: unmap_fn is a validated hook; v is in the mapped region (j < i < n_pages).
-                                unsafe { unmap_fn(v, pid.0) };
-                            }
-                        }
-                        // Release mapping count
-                        let dir2 = SHM_DESC_DIR.lock();
-                        if let Some(d) = unsafe { dir2.get(desc_idx) } {
-                            d.remove_mapping();
-                        }
-                        SHM_MAPPING_TABLE.lock().free(mapping_idx);
-                        return Err(IpcError::MappingFailed);
-                    }
-                }
-            }
-        }
-        // If no hook -> simulated mapping (dev/test mode)
-    }
-
-    // Register mapping in table after verifying descriptor is still active.
-    // Lock order matches shm_map/shm_unmap_for_process: SHM_MAPPING_TABLE -> SHM_DESC_DIR.
-    let desc_still_active = {
-        let mut tbl = SHM_MAPPING_TABLE.lock();
-        let still_active = {
-            let dir = SHM_DESC_DIR.lock();
-            if let Some(d) = unsafe { dir.get(desc_idx) } {
-                if d.is_active() {
-                    true
-                } else {
-                    d.remove_mapping();
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if still_active {
-            let m = &tbl.entries[mapping_idx];
-            m.desc_idx.store(desc_idx as u32, Ordering::Relaxed);
-            m.process_id.store(pid.0, Ordering::Relaxed);
-            m.virt_base.store(virt_base.0, Ordering::Relaxed);
-            m.permissions
-                .store(region_perms.0 as u32, Ordering::Relaxed);
-            m.mapped_pages.store(n_pages as u32, Ordering::Relaxed);
-            m.mark_active();
-        } else {
-            tbl.free(mapping_idx);
-        }
-        still_active
-    };
-
-    if !desc_still_active {
-        if let Some(unmap_fn) = *UNMAP_PAGE_HOOK.lock() {
-            for i in 0..n_pages.min(MAX_SHM_PAGES_PER_DESC) {
-                if !phys_addrs[i].is_null() {
-                    let v = virt_base.0 + (i * PAGE_SIZE) as u64;
-                    // SAFETY: unmap_fn is a validated hook; v was just mapped above.
-                    unsafe { unmap_fn(v, pid.0) };
-                }
-            }
-        }
-        return Err(IpcError::InvalidHandle);
-    }
-
-    Ok(ShmMapResult {
-        mapping_idx,
-        virt_base,
-        mapped_size: size_bytes,
-    })
-}
-
-/// Unmaps the SHM region identified by `mapping_idx`.
-pub fn shm_unmap(mapping_idx: usize) -> Result<(), IpcError> {
-    shm_unmap_for_process(mapping_idx, None)
-}
-
-/// Unmaps the SHM region identified by `mapping_idx` for the specified process (if specified).
-pub fn shm_unmap_for_process(mapping_idx: usize, expected_pid: Option<ProcessId>) -> Result<(), IpcError> {
-    let (desc_idx, pid, virt_base, n_pages) = {
-        let mut tbl = SHM_MAPPING_TABLE.lock();
-        if mapping_idx >= MAX_SHM_MAPPINGS || !tbl.entries[mapping_idx].is_active() {
-            return Err(IpcError::InvalidHandle);
-        }
-        let m = &tbl.entries[mapping_idx];
-        let actual_pid = ProcessId(m.process_id.load(Ordering::Relaxed));
-        if let Some(exp) = expected_pid {
-            if exp != actual_pid {
-                return Err(IpcError::PermissionDenied);
-            }
-        }
-        let desc = m.desc_idx() as usize;
-        let virt = VirtAddr(m.virt_base.load(Ordering::Relaxed));
-        let pages = m.mapped_pages.load(Ordering::Relaxed) as usize;
-        // Atomically free the mapping slot under table lock
-        // before calling VMM hooks to ensure no other thread
-        // can execute a concurrent double unmap (T8-010).
-        tbl.free(mapping_idx);
-        (desc, actual_pid, virt, pages)
-    };
-
-    // Call unmapping hook
-    if let Some(unmap_fn) = *UNMAP_PAGE_HOOK.lock() {
-        for i in 0..n_pages {
-            let virt = virt_base.0 + (i * PAGE_SIZE) as u64;
-            // SAFETY: virt + pid come from a valid mapping
-            unsafe { unmap_fn(virt, pid.0) };
-        }
-    }
-
-    // Decrement mapping counter on the region
-    let dir = SHM_DESC_DIR.lock();
-    if let Some(desc) = unsafe { dir.get(desc_idx) } {
-        desc.remove_mapping();
-    }
-
-    Ok(())
-}
-
-/// Revoke every active mapping of one descriptor before the descriptor pages
-/// are returned to the SHM pool.
-pub fn shm_unmap_all_for_desc(desc_idx: usize) -> usize {
-    let mut unmapped = 0usize;
-
-    loop {
-        let mapping_idx = SHM_MAPPING_TABLE.lock().active_mapping_for_desc(desc_idx);
-        let Some(mapping_idx) = mapping_idx else {
-            break;
-        };
-        if shm_unmap(mapping_idx).is_err() {
-            break;
-        }
-        unmapped += 1;
-    }
-
-    unmapped
-}
-
-/// Returns the number of active mappings.
-pub fn shm_mapping_count() -> usize {
-    SHM_MAPPING_TABLE.lock().count
-}
 
 #[cfg(test)]
 mod tests {

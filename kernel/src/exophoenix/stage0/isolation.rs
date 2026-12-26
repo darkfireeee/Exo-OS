@@ -132,11 +132,6 @@ pub fn deactivate_exophoenix_vectors() {
     EXOPHOENIX_VECTORS_ACTIVE.store(false, Ordering::Release);
 }
 
-#[inline(always)]
-pub fn exophoenix_vectors_active() -> bool {
-    EXOPHOENIX_VECTORS_ACTIVE.load(Ordering::Acquire)
-}
-
 pub fn stage0_iommu_attach_all_to_blocked_domain(blocked_domain_id: u32) {
     let _ = IOMMU_DOMAINS.with_domain(
         crate::memory::dma::core::types::IommuDomainId(blocked_domain_id),
@@ -324,10 +319,6 @@ pub fn init_pool_r3_from_stage0_size(pool_r3_size_bytes: u64) -> bool {
     true
 }
 
-pub fn pool_r3_size_bytes() -> u64 {
-    POOL_R3_SIZE_BYTES.load(Ordering::Acquire)
-}
-
 pub fn set_pool_r3_size_bytes(val: u64) {
     POOL_R3_SIZE_BYTES.store(val, Ordering::Release);
 }
@@ -338,18 +329,6 @@ pub fn pool_r3_base_phys() -> u64 {
 
 pub fn pool_r3_alloc_bytes() -> u64 {
     POOL_R3_ALLOC_BYTES.load(Ordering::Acquire)
-}
-
-pub fn facs_ro_marked() -> bool {
-    FACS_RO_MARKED.load(Ordering::Acquire)
-}
-
-pub fn iommu_policy_ready() -> bool {
-    IOMMU_POLICY_READY.load(Ordering::Acquire)
-}
-
-pub fn iommu_acs_root_ports() -> u32 {
-    IOMMU_ACS_ROOT_PORTS.load(Ordering::Acquire)
 }
 
 pub fn blocked_domain_id() -> u32 {

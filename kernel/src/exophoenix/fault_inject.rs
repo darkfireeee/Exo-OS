@@ -97,10 +97,7 @@ fn caller_is_privileged_runner(caller_pid: u32) -> bool {
     }
     PROCESS_REGISTRY
         .find_by_pid(Pid(caller_pid))
-        .map(|pcb| {
-            let creds = pcb.get_creds();
-            creds.is_root() || creds.euid == 0
-        })
+        .map(|pcb| pcb.is_root())
         .unwrap_or(false)
 }
 

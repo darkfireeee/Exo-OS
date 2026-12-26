@@ -171,7 +171,7 @@ pub mod smp_tests {
         use crate::memory::dma::core::mapping::dma_direction_to_slpt_perms;
         use crate::memory::dma::core::types::{DmaDirection, DmaMapFlags};
         use crate::memory::dma::iommu::{
-            is_phys_range_protected_from_device_dma, DomainType, PciBdf, IOMMU_DOMAINS,
+            intel_vtd::is_phys_range_protected_from_device_dma, DomainType, PciBdf, IOMMU_DOMAINS,
         };
 
         // 1. Verify strict directional SLPT permissions for NetGrant buffers.

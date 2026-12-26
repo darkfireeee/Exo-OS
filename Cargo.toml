@@ -16,7 +16,6 @@ members = [
     "drivers/input/ps2",
     "drivers/input/usb_hid",
     "drivers/tty",
-    "drivers/display/vga",
     "drivers/gpu/virtio_gpu",
     "drivers/network/common",
     "drivers/network/e1000",
@@ -24,15 +23,10 @@ members = [
     "drivers/network/realtek",
     "drivers/network/virtio_net",
     "drivers/storage/virtio_blk",
-    "drivers/storage/nvme",
-    "drivers/storage/ahci",
-    "drivers/storage/common_hal",
     "drivers/audio",
     "loader",
     "servers/crypto_server",
     "servers/device_server",
-    "servers/fat_server",
-    "servers/ext_server",
     "servers/audio_server",
     "servers/usb_server",
     "servers/exosh",
@@ -73,18 +67,9 @@ publish   = false
 # Kernel sync
 spin = { version = "0.9", default-features = false, features = ["spin_mutex", "rwlock", "once", "barrier"] }
 
-# Data structures
-bitflags              = { version = "2",    default-features = false }
-zerocopy              = { version = "0.7",  default-features = false, features = ["derive"] }
-hashbrown             = { version = "0.13", default-features = false }
-# NOTE: 0.14+ with features=["alloc"] pulls in rustc-std-workspace-alloc → E0464 conflict with -Z build-std
-intrusive-collections = { version = "0.9",  default-features = false }
-
 # Architecture
 multiboot2 = { version = "0.24",   default-features = false }
-raw-cpuid  = { version = "11",  default-features = false }
 acpi       = { version = "5",   default-features = false }
-volatile   = { version = "0.5", default-features = false }
 
 # Cryptography (shared between kernel + exofs, versioned once)
 # FIX-BLAKE3-AVX: the kernel runs with CR4.OSXSAVE=0 (AVX/YMM state disabled,
@@ -93,39 +78,22 @@ volatile   = { version = "0.5", default-features = false }
 # the kernel (hangs in blake3::avx2::hash8). Therefore we restrict blake3 to
 # SSE4.1/SSE2 (XMM, functional) via no_avx2 + no_avx512.
 blake3           = { version = "1",    default-features = false, features = ["pure", "no_avx2", "no_avx512"] }
-aes              = { version = "0.8",  default-features = false }
 subtle           = { version = "2.5",  default-features = false }
-# chacha20 (stream cipher only): compatible with x86_64-unknown-none, no poly1305/SIMD
-chacha20         = { version = "0.9",  default-features = false }
 # chacha20poly1305: INCOMPATIBLE with kernel (poly1305 → SSE2 → LLVM ERROR x86_64-unknown-none)
 # Reserved for userspace servers (Ring 3).
 chacha20poly1305 = { version = "0.10", default-features = false }
-aes-gcm          = { version = "0.10", default-features = false }
-x25519-dalek     = { version = "2",    default-features = false, features = ["static_secrets"] }
 ed25519-dalek    = { version = "2",    default-features = false }
-hkdf             = { version = "0.12", default-features = false }
-hmac             = { version = "0.12", default-features = false }
 argon2           = { version = "0.5",  default-features = false }
 siphasher        = { version = "0.3",  default-features = false }
-
-# Compression
-lz4_flex = { version = "0.11", default-features = false }
 
 # ELF
 xmas-elf = { version = "0.10", default-features = false }
 
-# IPC
-postcard = { version = "1", default-features = false, features = ["alloc"] }
+# Network
 smoltcp = { version = "0.14", default-features = false, features = ["auto-icmp-echo-reply", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "multicast", "iface-max-addr-count-8", "iface-max-route-count-4", "iface-max-multicast-group-count-8", "iface-neighbor-cache-count-64", "proto-ipv4-fragmentation", "fragmentation-buffer-size-16384", "reassembly-buffer-size-16384", "proto-dhcpv4", "assembler-max-segment-count-128", "socket-tcp-cubic", "socket-tcp-reno", "socket-icmp", "socket-raw", "socket-tcp", "socket-udp"] }
 
 # Logging
 log = { version = "0.4", default-features = false }
-
-# Tests
-proptest          = { version = "1", default-features = false, features = ["alloc"] }
-static_assertions = { version = "1" }
-# Required for proptest in no_std (float samplers via libm feature)
-num-traits        = { version = "0.2", default-features = false, features = ["libm"] }
 
 [profile.dev]
 opt-level     = 2

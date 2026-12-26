@@ -40,20 +40,6 @@ pub use crate::scheduler::ProcessId;
 pub struct MessageId(pub NonZeroU64);
 
 impl MessageId {
-    /// Creates a MessageId from a raw non-zero value.
-    #[inline(always)]
-    pub fn new(v: u64) -> Option<Self> {
-        NonZeroU64::new(v).map(Self)
-    }
-
-    /// Creates a MessageId from a raw value without checking.
-    ///
-    /// # Safety
-    /// `v` must not be zero.
-    #[inline(always)]
-    pub unsafe fn new_unchecked(v: u64) -> Self {
-        Self(NonZeroU64::new_unchecked(v))
-    }
 
     /// Returns the underlying value.
     #[inline(always)]
@@ -65,36 +51,6 @@ impl MessageId {
 impl fmt::Debug for MessageId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "MsgId({})", self.0.get())
-    }
-}
-
-/// Unique identifier of an IPC channel (bidirectional or unidirectional).
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct ChannelId(pub NonZeroU64);
-
-impl ChannelId {
-    /// "Dangling" sentinel — invalid value used as initial value
-    /// before an actual `ChannelId` is allocated.
-    pub const DANGLING: Self = Self(match NonZeroU64::new(u64::MAX) {
-        Some(v) => v,
-        None => panic!("u64::MAX is non-zero"),
-    });
-
-    #[inline(always)]
-    pub fn new(v: u64) -> Option<Self> {
-        NonZeroU64::new(v).map(Self)
-    }
-
-    #[inline(always)]
-    pub fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
-impl fmt::Debug for ChannelId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ChanId({})", self.0.get())
     }
 }
 
@@ -114,50 +70,11 @@ impl EndpointId {
     pub fn get(self) -> u64 {
         self.0.get()
     }
-
-    /// "Invalid" sentinel — sentinel value used in place of
-    /// `EndpointId(0)` which is impossible (`NonZeroU64`).
-    pub const INVALID: Self = Self(match NonZeroU64::new(u64::MAX) {
-        Some(v) => v,
-        None => panic!("u64::MAX is non-zero"),
-    });
-
-    /// Converts to ObjectId for the capability system.
-    /// High 32 bits encode the type (0x01 = IPC endpoint).
-    #[inline(always)]
-    pub fn to_object_id(self) -> u64 {
-        (0x01u64 << 32) | (self.0.get() & 0xFFFF_FFFF)
-    }
 }
 
 impl fmt::Debug for EndpointId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "EpId({})", self.0.get())
-    }
-}
-
-/// Opaque cookie — arbitrary 64-bit value attached to a message or connection.
-/// Allows correlating requests/replies statelessly on server side.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-#[repr(transparent)]
-pub struct Cookie(pub u64);
-
-impl Cookie {
-    pub const ZERO: Self = Self(0);
-
-    #[inline(always)]
-    pub fn new(v: u64) -> Self {
-        Self(v)
-    }
-
-    #[inline(always)]
-    pub fn get(self) -> u64 {
-        self.0
-    }
-
-    #[inline(always)]
-    pub fn is_zero(self) -> bool {
-        self.0 == 0
     }
 }
 
@@ -178,30 +95,6 @@ pub fn alloc_message_id() -> MessageId {
     MessageId(unsafe { NonZeroU64::new_unchecked(v) })
 }
 
-/// Monotonic identifier generator for channels.
-static CHAN_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Allocates a unique, monotonic ChannelId.
-#[inline]
-pub fn alloc_channel_id() -> ChannelId {
-    let v = CHAN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    debug_assert!(v != 0, "ChannelId counter rollover");
-    // SAFETY: v >= 1 by construction.
-    ChannelId(unsafe { NonZeroU64::new_unchecked(v) })
-}
-
-/// Monotonic identifier generator for endpoints.
-static EP_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Allocates a unique, monotonic EndpointId.
-#[inline]
-pub fn alloc_endpoint_id() -> EndpointId {
-    let v = EP_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    debug_assert!(v != 0, "EndpointId counter rollover");
-    // SAFETY: v >= 1 by construction.
-    EndpointId(unsafe { NonZeroU64::new_unchecked(v) })
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Message flags
 // ─────────────────────────────────────────────────────────────────────────────
@@ -212,42 +105,8 @@ pub fn alloc_endpoint_id() -> EndpointId {
 pub struct MsgFlags(pub u32);
 
 impl MsgFlags {
-    /// No flag set.
-    pub const EMPTY: Self = Self(0);
-    /// Real-time message (highest priority in queues).
-    pub const RT: Self = Self(1 << 0);
-    /// Reply message (correlates to an existing MessageId).
-    pub const REPLY: Self = Self(1 << 1);
     /// Zero-copy: content is a physical reference, not a copy.
     pub const ZEROCOPY: Self = Self(1 << 2);
-    /// Broadcast: deliver to all receivers.
-    pub const BROADCAST: Self = Self(1 << 3);
-    /// Error message.
-    pub const ERROR: Self = Self(1 << 4);
-    /// Synchronous: blocks sender until acknowledgement.
-    pub const SYNC: Self = Self(1 << 5);
-    /// Non-blocking: returns immediately if queue is full.
-    pub const NOWAIT: Self = Self(1 << 6);
-
-    #[inline(always)]
-    pub const fn empty() -> Self {
-        Self::EMPTY
-    }
-
-    #[inline(always)]
-    pub fn contains(self, flag: Self) -> bool {
-        (self.0 & flag.0) != 0
-    }
-
-    #[inline(always)]
-    pub fn set(self, flag: Self) -> Self {
-        Self(self.0 | flag.0)
-    }
-
-    #[inline(always)]
-    pub fn clear(self, flag: Self) -> Self {
-        Self(self.0 & !flag.0)
-    }
 
     /// Returns the raw bitmask value (bitflags compatibility).
     #[inline(always)]
@@ -259,23 +118,6 @@ impl MsgFlags {
     #[inline(always)]
     pub fn from_bits_truncate(v: u32) -> Self {
         Self(v & 0x7F)
-    }
-
-    /// Sets a flag in place (bitflags `.insert()` compatibility).
-    #[inline(always)]
-    pub fn insert(&mut self, flag: Self) {
-        self.0 |= flag.0;
-    }
-
-    /// Clears a flag in place.
-    #[inline(always)]
-    pub fn remove(&mut self, flag: Self) {
-        self.0 &= !flag.0;
-    }
-
-    #[inline(always)]
-    pub fn is_empty(self) -> bool {
-        self.0 == 0
     }
 }
 
@@ -396,34 +238,6 @@ impl fmt::Display for IpcError {
     }
 }
 
-impl IpcError {
-    /// Normalizes expressive aliases to canonical variants.
-    #[inline]
-    pub const fn normalize(self) -> Self {
-        match self {
-            Self::Closed => Self::ChannelClosed,
-            Self::Internal => Self::InternalError,
-            Self::Invalid | Self::InvalidArgument => Self::InvalidParam,
-            Self::Full | Self::QueueFull => Self::WouldBlock,
-            Self::NotFound => Self::EndpointNotFound,
-            Self::OutOfResources => Self::ResourceExhausted,
-            other => other,
-        }
-    }
-
-    /// True for all variants meaning channel/endpoint closure.
-    #[inline]
-    pub const fn is_closed(self) -> bool {
-        matches!(self.normalize(), Self::ChannelClosed)
-    }
-
-    /// True for full-queue / non-blocking operation variants.
-    #[inline]
-    pub const fn is_queue_full(self) -> bool {
-        matches!(self.normalize(), Self::WouldBlock)
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // MessageFlags — bitmask flags for messages in message/
 // ─────────────────────────────────────────────────────────────────────────────
@@ -435,28 +249,6 @@ impl IpcError {
 pub struct MessageFlags(pub u16);
 
 impl MessageFlags {
-    /// No flag set.
-    pub const NONE: Self = Self(0);
-    /// Real-time message.
-    pub const RT: Self = Self(1 << 0);
-    /// Reply message.
-    pub const REPLY: Self = Self(1 << 1);
-    /// Zero-copy.
-    pub const ZEROCOPY: Self = Self(1 << 2);
-    /// Broadcast.
-    pub const BROADCAST: Self = Self(1 << 3);
-    /// Error.
-    pub const ERROR: Self = Self(1 << 4);
-    /// Synchronous.
-    pub const SYNC: Self = Self(1 << 5);
-    /// Non-blocking.
-    pub const NOWAIT: Self = Self(1 << 6);
-
-    /// Returns raw value.
-    #[inline(always)]
-    pub const fn empty() -> Self {
-        Self::NONE
-    }
 
     #[inline(always)]
     pub fn bits(self) -> u16 {
@@ -468,62 +260,12 @@ impl MessageFlags {
     pub fn from_bits_truncate(v: u16) -> Self {
         Self(v & 0x7F)
     }
-
-    #[inline(always)]
-    pub fn contains(self, flag: Self) -> bool {
-        (self.0 & flag.0) == flag.0
-    }
-
-    #[inline(always)]
-    pub fn is_empty(self) -> bool {
-        self.0 == 0
-    }
 }
 
 impl From<MsgFlags> for MessageFlags {
     #[inline(always)]
     fn from(flags: MsgFlags) -> Self {
         MessageFlags::from_bits_truncate(flags.bits() as u16)
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// MessageType — semantic message type
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Semantic type of an IPC message.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-#[repr(u8)]
-pub enum MessageType {
-    #[default]
-    /// Raw data message.
-    Data = 0,
-    /// Channel control message.
-    Control = 1,
-    /// Signal notification.
-    Signal = 2,
-    /// RPC reply.
-    RpcReply = 3,
-}
-
-impl MessageType {
-    /// Creates a MessageType from a raw byte.
-    /// Unknown values -> `Data` (degraded policy, no panic).
-    #[inline(always)]
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Data,
-            1 => Self::Control,
-            2 => Self::Signal,
-            3 => Self::RpcReply,
-            _ => Self::Data,
-        }
-    }
-
-    /// Returns the raw value.
-    #[inline(always)]
-    pub fn as_u8(self) -> u8 {
-        self as u8
     }
 }
 

@@ -33,7 +33,6 @@
 // Submodules
 // ---------------------------------------------------------------------------
 
-pub mod capability_bridge;
 pub mod channel;
 pub mod core;
 pub mod endpoint;
@@ -52,64 +51,24 @@ use crate::rust_core::sync::atomic::{AtomicU8, Ordering};
 use exo_types::IpcEndpoint;
 
 // core/ — fundamental types
-pub use core::{
-    constants::{IPC_MAX_CHANNELS, IPC_MAX_ENDPOINTS, IPC_MAX_PROCESSES, IPC_VERSION},
-    types::{ChannelId, EndpointId, IpcError, MessageFlags, MessageType, ProcessId},
-};
+pub use core::types::{EndpointId, IpcError};
 
 // stats/ — global counters
-pub use stats::counters::{IpcStatsSnapshot, StatEvent, IPC_STATS};
+pub use stats::counters::{IpcStatsSnapshot, IPC_STATS};
 
 // endpoint/ — main endpoint API
-pub use endpoint::{
-    do_accept as endpoint_accept, do_connect as endpoint_connect, endpoint_close, endpoint_create,
-    endpoint_destroy, endpoint_listen,
-};
 
 // capability_bridge/ — compat toward security::access_control
-pub use capability_bridge::{
-    capability_to_ipc_error, check_channel_access, check_endpoint_access, check_shm_access,
-};
 
 // channel/ — channels API
-pub use channel::sync::{
-    sync_channel_create, sync_channel_destroy, sync_channel_recv, sync_channel_send,
-};
 
 // shared_memory/ — SHM API
-pub use shared_memory::{
-    allocator::{shm_alloc, shm_free},
-    mapping::{
-        register_map_hook, register_unmap_hook, shm_map, shm_unmap, shm_unmap_for_process,
-        vmm_hooks_ready,
-    },
-    numa_aware::numa_init,
-    pool::init_shm_pool,
-};
 
 // sync/ — IPC synchronization API
-pub use sync::{
-    barrier::{barrier_arrive_and_wait, barrier_create, barrier_destroy},
-    event::{event_create, event_destroy, event_set, event_wait},
-    futex::{
-        futex_cancel, futex_requeue, futex_stats, futex_wait, futex_wake, futex_wake_all,
-        FutexIpcStats, FutexKey, WaiterState,
-    },
-};
 
 // message/ — message API
-pub use message::{
-    builder::{msg_control, msg_data, msg_signal, IpcMessage, IpcMessageBuilder},
-    router::{router_add, router_dispatch, router_remove},
-};
 
 // rpc/ — RPC API
-pub use rpc::{
-    client::{rpc_call, rpc_client_create, rpc_client_destroy},
-    protocol::{MethodId, RpcStatus, RPC_MAGIC},
-    server::{rpc_server_create, rpc_server_destroy, rpc_server_dispatch, rpc_server_register},
-    timeout::{install_time_fn, RpcTimeout},
-};
 
 /// Sends a bounded, non-blocking IRQ notification to a driver endpoint.
 ///
@@ -194,21 +153,6 @@ pub fn ipc_init(shm_base_phys: u64, n_numa_nodes: u32) {
 /// Returns a snapshot of global IPC statistics.
 pub fn ipc_stats_snapshot() -> IpcStatsSnapshot {
     IPC_STATS.snapshot()
-}
-
-#[inline]
-pub fn ipc_initialized() -> bool {
-    IPC_INIT_STATE.load(Ordering::Acquire) & IPC_INIT_DONE != 0
-}
-
-#[inline]
-pub fn ipc_scheduler_hooks_ready() -> bool {
-    IPC_INIT_STATE.load(Ordering::Acquire) & IPC_SCHED_HOOKS_DONE != 0
-}
-
-#[inline]
-pub fn ipc_vmm_hooks_ready() -> bool {
-    IPC_INIT_STATE.load(Ordering::Acquire) & IPC_VMM_HOOKS_DONE != 0
 }
 
 // ---------------------------------------------------------------------------

@@ -154,36 +154,6 @@ impl SpscRing {
         Ok(id)
     }
 
-    /// Sends a zero-copy message (data already in shared buffer).
-    /// `zc_ref` is encoded in the first 8 bytes of payload.
-    #[inline]
-    pub fn push_zerocopy(
-        &self,
-        zc_ref: crate::ipc::core::transfer::ZeroCopyRef,
-        flags: MsgFlags,
-    ) -> Result<MessageId, IpcError> {
-        let pos = self.head.0.load(Ordering::Relaxed);
-        let cell = self.cell_at(pos);
-        if cell.load_seq() != pos {
-            return Err(IpcError::QueueFull);
-        }
-        let id = alloc_message_id();
-        let f = MsgFlags(flags.0 | MsgFlags::ZEROCOPY.0);
-        // SAFETY: SPSC — single active producer.
-        unsafe {
-            let slot = (*cell.slot.get()).assume_init_mut();
-            slot.header = MessageHeader::new_zerocopy(id, f);
-            core::ptr::copy_nonoverlapping(
-                &zc_ref as *const _ as *const u8,
-                slot.payload.as_mut_ptr(),
-                core::mem::size_of::<crate::ipc::core::transfer::ZeroCopyRef>(),
-            );
-        }
-        cell.store_seq(pos + 1);
-        self.head.0.store(pos + 1, Ordering::Release);
-        Ok(id)
-    }
-
     // ───────────────────────── CONSUMER ──────────────────────────────
 
     /// Receives a message into `dst`. Returns number of copied bytes.
@@ -227,44 +197,6 @@ impl SpscRing {
         cell.store_seq(pos + RING_SIZE as u64);
         self.tail.0.store(pos + 1, Ordering::Release);
         Ok((len, MsgFlags(header.flags)))
-    }
-
-    /// Inspects next message without consuming it (peek).
-    /// Returns header without copying payload.
-    #[inline]
-    pub fn peek_header(&self) -> Option<MessageHeader> {
-        let pos = self.tail.0.load(Ordering::Relaxed);
-        let cell = self.cell_at(pos);
-        if cell.load_seq() != pos + 1 {
-            return None;
-        }
-        // SAFETY: seq == pos + 1 -> data available.
-        let h = unsafe { (*cell.slot.get()).assume_init_ref().header };
-        Some(h)
-    }
-
-    /// Returns true if ring is empty.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        let pos = self.tail.0.load(Ordering::Relaxed);
-        let cell = self.cell_at(pos);
-        cell.load_seq() != pos + 1
-    }
-
-    /// Returns true if ring is full.
-    #[inline(always)]
-    pub fn is_full(&self) -> bool {
-        let pos = self.head.0.load(Ordering::Relaxed);
-        let cell = self.cell_at(pos);
-        cell.load_seq() != pos
-    }
-
-    /// Approximate number of pending messages.
-    #[inline(always)]
-    pub fn len_approx(&self) -> usize {
-        let h = self.head.0.load(Ordering::Relaxed);
-        let t = self.tail.0.load(Ordering::Relaxed);
-        h.wrapping_sub(t) as usize
     }
 }
 

@@ -7,17 +7,13 @@ use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use crate::arch::x86_64;
 use crate::arch::x86_64::acpi::madt;
 use crate::arch::x86_64::apic::local_apic;
-use crate::arch::x86_64::apic::{ipi, x2apic};
-use crate::arch::x86_64::cpu::{msr, tsc};
-use crate::arch::x86_64::smp::init::TRAMPOLINE_PAGE;
+use crate::arch::x86_64::apic::x2apic;
+use crate::arch::x86_64::cpu::msr;
 use crate::arch::x86_64::time::sources::pit;
 use super::features::{BootApicMode, B_FEATURES};
 
 pub const APIC_X2APIC_MSR_BASE: u32 = 0x800;
 pub const WATCHDOG_DEFAULT_MS: u64 = 5_000;
-pub const CORE_A_SLOT: u8 = 0;
-pub const A_ENTRY_VECTOR: u8 = TRAMPOLINE_PAGE;
-pub const SIPI_SENT_BIT: u64 = 1;
 
 /// APIC ID (0..255) -> SSR slot (0..255) table, 0xFF = unassigned.
 pub static APIC_TO_SLOT: [AtomicU8; 256] = [const { AtomicU8::new(0xFF) }; 256];
@@ -26,9 +22,6 @@ pub static APIC_TO_SLOT: [AtomicU8; 256] = [const { AtomicU8::new(0xFF) }; 256];
 pub static TICKS_PER_US: AtomicU64 = AtomicU64::new(0);
 pub static WATCHDOG_ARMED_MS: AtomicU64 = AtomicU64::new(0);
 pub static WATCHDOG_ARMED_TICKS: AtomicU64 = AtomicU64::new(0);
-
-/// Step 13: anti double SIPI guardrail (G8).
-pub static SIPI_SENT: AtomicU64 = AtomicU64::new(0);
 
 /// Step 6: build apic_to_slot[256] from real MADT.
 pub fn build_apic_to_slot_from_real_madt(madt_phys: u64) -> usize {
@@ -208,11 +201,6 @@ pub fn ticks_per_us() -> u64 {
 }
 
 #[inline(always)]
-pub fn set_apic_slot(apic_id: u8, slot_index: u8) {
-    APIC_TO_SLOT[apic_id as usize].store(slot_index, Ordering::Release);
-}
-
-#[inline(always)]
 pub fn apic_slot(apic_id: u32) -> Option<usize> {
     let slot = APIC_TO_SLOT[(apic_id & 0xFF) as usize].load(Ordering::Acquire);
     if slot == 0xFF {
@@ -220,59 +208,4 @@ pub fn apic_slot(apic_id: u32) -> Option<usize> {
     } else {
         Some(slot as usize)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SendSipiError {
-    AlreadySent,
-    TargetNotFound,
-}
-
-#[inline(always)]
-pub fn current_apic_id_low8() -> u8 {
-    match B_FEATURES.apic_mode() {
-        BootApicMode::X2Apic => (x2apic::x2apic_id() & 0xFF) as u8,
-        BootApicMode::XApic => (local_apic::lapic_id() & 0xFF) as u8,
-    }
-}
-
-pub fn resolve_apic_id_for_slot(slot_index: u8) -> Option<u8> {
-    let current = current_apic_id_low8();
-    let mut fallback = None;
-    for apic_id in 0u16..=255u16 {
-        let mapped = APIC_TO_SLOT[apic_id as usize].load(Ordering::Acquire);
-        if mapped != slot_index {
-            continue;
-        }
-        let found = apic_id as u8;
-        if found != current {
-            return Some(found);
-        }
-        fallback = Some(found);
-    }
-    fallback
-}
-
-/// Step 13: one-shot SIPI dispatch (G8) to target slot.
-pub fn send_sipi_once(core_slot: u8, entry_vector: u8) -> Result<(), SendSipiError> {
-    let prior = SIPI_SENT.fetch_or(SIPI_SENT_BIT, Ordering::AcqRel);
-    if (prior & SIPI_SENT_BIT) != 0 {
-        return Err(SendSipiError::AlreadySent);
-    }
-
-    let apic_id = resolve_apic_id_for_slot(core_slot).ok_or(SendSipiError::TargetNotFound)?;
-    ipi::send_init_ipi(apic_id);
-    tsc::tsc_delay_ms(10);
-    ipi::send_startup_ipi(apic_id, entry_vector);
-    tsc::tsc_delay_ms(1);
-    ipi::send_startup_ipi(apic_id, entry_vector);
-    Ok(())
-}
-
-pub fn watchdog_armed_ms() -> u64 {
-    WATCHDOG_ARMED_MS.load(Ordering::Acquire)
-}
-
-pub fn watchdog_armed_ticks() -> u64 {
-    WATCHDOG_ARMED_TICKS.load(Ordering::Acquire)
 }

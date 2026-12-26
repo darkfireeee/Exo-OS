@@ -27,9 +27,6 @@ pub use device_claims::ClaimError;
 pub use dma::{
     sys_dma_alloc_for_pid, sys_dma_free_for_pid, sys_mmio_map_for_pid, sys_mmio_unmap_for_pid,
 };
-pub use iommu::{
-    domain_of_pid, ensure_domain_for_pid, iommu_init, pid_of_domain, release_domain_for_pid,
-};
 pub use pci_cfg::{
     is_pci_network_bdf, open_registers, reserve_for_kernel, set_interrupt_line_for_pid, set_kernel_device_active,
     silence_all_cards, PciBarInfo, PciDeviceInfo,
@@ -80,15 +77,6 @@ struct MsiLease {
 static NEXT_MSI_HANDLE: AtomicU64 = AtomicU64::new(1);
 static MSI_LEASES: RwLock<Vec<MsiLease>> = RwLock::new(Vec::new());
 
-pub fn release_all_mmio_for_pid(pid: u32) -> usize {
-    dma::revoke_all_mmio(pid);
-    0
-}
-
-pub fn release_all_dma_for_pid(pid: u32) -> usize {
-    dma::revoke_all_for_pid(pid)
-}
-
 pub fn release_all_msi_for_pid(pid: u32) -> usize {
     let mut leases = MSI_LEASES.write();
     let before = leases.len();
@@ -134,10 +122,6 @@ pub fn sys_dma_sync_for_pid(
 
 pub fn sys_pci_cfg_read_for_pid(pid: u32, offset: u16) -> Result<u32, PciCfgError> {
     pci_cfg::sys_pci_cfg_read_for_pid(pid, offset)
-}
-
-pub fn find_virtio_blk_mmio_bar() -> Option<usize> {
-    pci_cfg::find_virtio_blk_mmio_bar()
 }
 
 pub fn find_virtio_blk_legacy_io_port() -> Option<u16> {
@@ -194,11 +178,6 @@ pub fn sys_pci_claim(
     });
 
     device_claims::sys_pci_claim(phys_base, size, pid, custom_bdf, calling_pid)
-}
-
-pub fn release_claims_for_pid(pid: u32) -> usize {
-    device_claims::revoke_claims_for_pid(pid);
-    0
 }
 
 pub fn release_claim_for_owner(pid: u32) -> usize {
@@ -333,19 +312,4 @@ pub fn sys_pci_set_topology(
     };
 
     pci_topology::register_bridge_link(custom_child, custom_parent)
-}
-pub fn sys_pci_get_topology(pid: u32, _dev: u32) -> Result<(u32, u16), TopoError> {
-    let Some(child) = device_claims::bdf_of_pid(pid) else {
-        return Err(TopoError::TopologyTableFull);
-    };
-    let Some(parent) = pci_topology::get_parent_bridge(pci_topology::PciBdf {
-        bus: child.bus,
-        dev: child.dev,
-        func: child.func,
-    }) else {
-        return Err(TopoError::TopologyTableFull);
-    };
-
-    let encoded = ((parent.bus as u32) << 8) | ((parent.dev as u32) << 3) | parent.func as u32;
-    Ok((encoded, 0))
 }

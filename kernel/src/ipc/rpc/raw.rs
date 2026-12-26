@@ -309,6 +309,7 @@ fn recv_reply(
 /// - `OutOfResources`   : unable to allocate an ephemeral mailbox
 /// - `NotFound`         : server not found (mailbox not open)
 /// - `Timeout`          : server did not reply within deadline
+#[cfg(test)]
 pub fn call_raw(
     server_ep: EndpointId,
     msg: &[u8],
@@ -423,6 +424,7 @@ pub fn call_raw_with_timeout(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Result of parsing a message received via a server's mailbox.
+#[cfg(test)]
 pub struct CallRequest<'a> {
     /// Request payload (without header).
     pub payload: &'a [u8],
@@ -435,6 +437,7 @@ pub struct CallRequest<'a> {
 /// Parses a received raw message (server side).
 ///
 /// Returns `None` if `buf` is not a valid call_raw message.
+#[cfg(test)]
 pub fn parse_call<'a>(buf: &'a [u8]) -> Option<CallRequest<'a>> {
     if buf.len() < CALL_HEADER_SIZE {
         return None;
@@ -461,6 +464,7 @@ pub fn parse_call<'a>(buf: &'a [u8]) -> Option<CallRequest<'a>> {
 }
 
 /// Constructs and sends a reply towards `reply_ep` (server side).
+#[cfg(test)]
 pub fn send_reply(reply_ep: EndpointId, cookie: u64, reply_data: &[u8]) -> Result<(), IpcError> {
     if reply_data.len() > MAX_CALL_PAYLOAD {
         return Err(IpcError::MessageTooLarge);

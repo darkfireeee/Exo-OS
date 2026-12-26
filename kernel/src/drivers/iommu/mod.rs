@@ -12,7 +12,6 @@ pub mod fault_queue;
 pub mod pid_domain_registry;
 #[cfg(all(feature = "phoenix-fault-injection", target_os = "none"))]
 pub mod rogue_device;
-pub use pid_domain_registry as domain_registry;
 
 use crate::memory::dma::core::mapping::IOVA_ALLOCATOR;
 use crate::memory::dma::core::types::IommuDomainId;
@@ -48,10 +47,6 @@ pub fn cut_devices_of_pid(pid: u32) {
 }
 
 pub fn force_disable_domain(domain: IommuDomainId) {
-    let _ = IOMMU_DOMAINS.with_domain_mut(domain, |dom| dom.deactivate());
-}
-
-pub fn disable_domain_atomic(domain: IommuDomainId) {
     let _ = IOMMU_DOMAINS.with_domain_mut(domain, |dom| dom.deactivate());
 }
 

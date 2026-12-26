@@ -96,21 +96,15 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 5: Security ──────────────────────────────────────────────────
     if !crate::security::is_security_ready() {
-        let mut entropy = crate::arch::x86_64::cpu::tsc::read_tsc();
-        let mut rdrand = [0u8; 8];
-        if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            entropy ^= u64::from_le_bytes(rdrand);
-        }
-        crate::security::security_init(entropy);
+        crate::security::security_init();
     }
     debug_e9_byte(b'7');
 
     // ERR-05 fix: Init SipHash seed of the futex table (anti-DoS hash collision).
     {
         let mut seed = [0u8; 16];
-        if crate::security::crypto::rng_fill(&mut seed).is_ok() {
-            crate::memory::utils::futex_table::init_futex_seed(seed);
-        }
+        crate::security::crypto::rng_fill(&mut seed);
+        crate::memory::utils::futex_table::init_futex_seed(seed);
     }
     debug_e9_byte(b'8');
     crate::arch::x86_64::boot_display::stage_ok("SECURITY");
@@ -146,7 +140,13 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("IPC");
 
     // ── Phase 7: FS ─────────────────────────────────────────────────────────
-    let exofs_ready = crate::fs::exofs::exofs_init().is_ok();
+    let mounted = crate::fs::exofs::exofs_init();
+    let exofs_ready = mounted.is_ok();
+    if let Err(crate::fs::exofs::core::ExofsError::PermissionDenied) = mounted {
+        crate::arch::x86_64::terminal::debug_write(
+            b"[ExoFS] the root disk is encrypted, and exo-boot has not given its key: it is left alone\n",
+        );
+    }
 
     debug_e9_byte(b'R');
     if exofs_ready {
@@ -155,20 +155,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     debug_e9_byte(b'T');
 
     // CORRECTION P0-02: register ELF loader after exofs_init
-    {
-        use crate::fs::elf_loader_impl::EXO_ELF_LOADER;
-        use crate::memory::virt::fault::demand_paging::{
-            register_file_fault_provider, FileFaultProvider,
-        };
-        use crate::process::lifecycle::exec::register_elf_loader;
-        register_elf_loader(&EXO_ELF_LOADER);
-
-        let provider: &dyn FileFaultProvider = &EXO_ELF_LOADER;
-        let (data, vtable): (*const (), *const ()) = unsafe { core::mem::transmute(provider) };
-        unsafe {
-            register_file_fault_provider(data, vtable);
-        }
-    }
+    crate::process::lifecycle::exec::register_elf_loader(&crate::fs::elf_loader_impl::EXO_ELF_LOADER);
     debug_e9_byte(b'E');
 
     unsafe {
