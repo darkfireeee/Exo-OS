@@ -96,6 +96,13 @@ def main() -> int:
         vm.run("echo 'for i in 2 3; do cat docs/$i; done; cat secret' > all.sh")
         asked, text = ask(vm, "exosh all.sh", "fn")
         check("one answer for a folder", len(asked) == 2 and "doc2" in text and "doc3" in text and "hidden" not in text, (asked, text))
+        # To see what is there is not to read it.
+        vm.run("echo 'echo docs/*; cat docs/2' > names.sh")
+        asked, text = ask(vm, "exosh names.sh", "yn")
+        wanted = ["names.sh wants to see the names in /home/user/box/docs", "names.sh wants to read /home/user/box/docs/2"]
+        check("the names of a folder are not its files", asked == wanted and "docs/3" in text and "doc2" not in text, (asked, text))
+        asked, text = ask(vm, "exosh names.sh", "f")
+        check("all of the folder is both", len(asked) == 1 and "docs/3" in text and "doc2" in text, (asked, text))
         vm.run("echo 'for i in 1 2 3 4 5 6; do cat ../f$i; done' > nag.sh; for i in 1 2 3 4 5 6; do echo x > ../f$i; done")
         asked, text = ask(vm, "exosh nag.sh", "nnnnnn")
         check("three times no, and it does not ask any more", len(asked) == 3, (asked, text))

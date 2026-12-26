@@ -100,9 +100,10 @@ fn text_in(bytes: &[u8]) -> String {
     String::from_utf8_lossy(text).chars().map(|letter| if letter.is_control() { '?' } else { letter }).collect()
 }
 
-pub fn what_is_wanted(wanted: u32, is_folder: bool) -> &'static str {
+/// `is_all`: of a folder, all that is in it.
+pub fn what_is_wanted(wanted: u32, is_all: bool) -> &'static str {
     let has = |right: u64| u64::from(wanted) & right != 0;
-    match (has(syscall::EXO_FILES_READ), has(syscall::EXO_FILES_CHANGE), is_folder) {
+    match (has(syscall::EXO_FILES_READ), has(syscall::EXO_FILES_CHANGE), is_all) {
         (true, true, false) => "read and change",
         (true, true, true) => "read and change all that is in",
         (false, true, false) => "change or remove",
@@ -127,12 +128,15 @@ fn ask(question: &Question) -> u8 {
         Some(0) | None => "/",
         Some(at) => &path[..at],
     };
-    let mut text = format!("\n{name} wants to {} {path}\n  [y] yes", what_is_wanted(question.wanted, is_folder));
-    if !is_folder {
-        text += &format!("  [f] and all of {folder}");
-    }
+    let folder = if is_folder { path.as_str() } else { folder };
+    let what = match what_is_wanted(question.wanted, false) {
+        // To read a folder is to see what is in it, and not to read that.
+        "read" if is_folder => "see the names in",
+        what => what,
+    };
+    let mut text = format!("\n{name} wants to {what} {path}\n  [y] yes  [f] and all of {folder}");
     if question.may_be_kept() {
-        text += &format!("  [a] always, all of {}", if is_folder { path.as_str() } else { folder });
+        text += &format!("  [a] always, all of {folder}");
     }
     set_tty_echo(false);
     forget_what_was_typed();
@@ -143,7 +147,7 @@ fn ask(question: &Question) -> u8 {
     let answer = loop {
         match read_shell_key_poll() {
             Some(ShellKey::Char(b'y' | b'Y')) => break syscall::ANSWER_YES,
-            Some(ShellKey::Char(b'f' | b'F')) if !is_folder => break syscall::ANSWER_FOLDER,
+            Some(ShellKey::Char(b'f' | b'F')) => break syscall::ANSWER_FOLDER,
             Some(ShellKey::Char(b'a' | b'A')) if question.may_be_kept() => break syscall::ANSWER_ALWAYS,
             Some(ShellKey::Char(b'n' | b'N') | ShellKey::Enter | ShellKey::Interrupt | ShellKey::EndOfFile) => break syscall::ANSWER_NO,
             Some(_) => {}

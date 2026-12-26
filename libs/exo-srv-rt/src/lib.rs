@@ -241,9 +241,9 @@ pub const SHIELD_DECISION: u32 = 10;
 pub const SHIELD_FORGET: u32 = 11;
 
 pub const ANSWER_NO: u8 = 0;
-/// For this file, or this folder.
+/// For this file; of a folder, the names that are in it.
 pub const ANSWER_YES: u8 = 1;
-/// For all of the folder that it is in.
+/// For all that is in this folder; of a file, in the one that it is in.
 pub const ANSWER_FOLDER: u8 = 2;
 /// The same for ever, for this program.
 pub const ANSWER_ALWAYS: u8 = 3;

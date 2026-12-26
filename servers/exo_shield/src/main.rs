@@ -237,12 +237,21 @@ fn answer_question(number: u32, verdict: u64) -> bool {
     unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, verdict, ANSWER << 32 | u64::from(number)) == 0 }
 }
 
+/// What an answer for ever is about, as the size of its path: this folder, or the one of this file.
+fn whole_folder_of(question: &Question) -> usize {
+    let path = decisions::text_of(&question.path);
+    if question.is(Question::IS_FOLDER) {
+        return path.len();
+    }
+    path.iter().rposition(|&byte| byte == b'/').unwrap_or(0).max(1).min(path.len())
+}
+
 /// A program waits for the answer: the one that was given for ever, or that of whoever has started it.
 fn look_at_questions() {
     const FOR_A_PERSON: u64 = 3;
     for question in questions().filter(|question| !question.is(Question::FOR_A_PERSON)) {
         let path = decisions::text_of(&question.path);
-        let folder = &path[..path.iter().rposition(|&byte| byte == b'/').unwrap_or(0).max(1).min(path.len())];
+        let folder = &path[..whole_folder_of(&question)];
         let decisions = &KEPT.lock().decisions;
         let verdict = if decisions.allows(&question.code, folder, question.wanted) {
             ANSWER_FOLDER.into()
@@ -268,17 +277,13 @@ fn answered(number: u32, answer: u8) -> Result<(), i64> {
     let question = questions().find(|question| question.number == number).ok_or(syscall::ESRCH)?;
     let verdict = match answer {
         ANSWER_NO | ANSWER_YES | ANSWER_FOLDER => answer,
-        // What an answer for ever is about: this folder, or the one of this file.
-        ANSWER_ALWAYS if question.may_be_kept() => if question.is(Question::IS_FOLDER) { ANSWER_YES } else { ANSWER_FOLDER },
+        ANSWER_ALWAYS if question.may_be_kept() => ANSWER_FOLDER,
         _ => return Err(syscall::EINVAL),
     };
     let mut is_kept = Ok(());
     if answer == ANSWER_ALWAYS {
         let mut decision = Decision { code: question.code, rights: question.wanted, why: 0, name: question.name, folder: question.path };
-        if verdict == ANSWER_FOLDER {
-            let end = decisions::text_of(&question.path).iter().rposition(|&byte| byte == b'/').unwrap_or(0).max(1);
-            decision.folder[end..].fill(0);
-        }
+        decision.folder[whole_folder_of(&question)..].fill(0);
         is_kept = add_decision(decision);
     }
     if answer_question(number, verdict.into()) { is_kept } else { Err(syscall::ESRCH) }

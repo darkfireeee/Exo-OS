@@ -198,14 +198,14 @@ impl DesktopShell {
         }
     }
 
-    /// No, yes, the whole folder, and always. The last two are not always there.
+    /// No, yes, the whole folder, and always. The last one is not always there.
     fn asked_buttons(&self, asked: &Asked) -> [Option<(Rect, &'static str, u8)>; 4] {
         let (r, lang) = (self.held_dialog(), self.cfg.lang);
         let at = |x: i32, w: i32| Rect::new(r.x + x, r.bottom() - 48, w, 32);
         [
             Some((at(20, 90), lang.pick("Non", "No"), exo_syscall_abi::ANSWER_NO)),
             Some((at(122, 110), lang.pick("Oui", "Yes"), exo_syscall_abi::ANSWER_YES)),
-            (!asked.is_folder).then_some((at(244, 180), lang.pick("Oui, tout le dossier", "Yes, all the folder"), exo_syscall_abi::ANSWER_FOLDER)),
+            Some((at(244, 180), lang.pick("Oui, tout le dossier", "Yes, all the folder"), exo_syscall_abi::ANSWER_FOLDER)),
             asked.may_be_kept.then_some((at(436, 224), lang.pick("Toujours, pour ce dossier", "Always, for this folder"), exo_syscall_abi::ANSWER_ALWAYS)),
         ]
     }

@@ -142,14 +142,15 @@ pub fn shown(rank: usize) -> Option<Shown> {
     Some(Shown { number: question.number, story: question.story.pid, wanted: question.wanted.bits(), flags, code, name, path })
 }
 
-/// What `exo_shield` says, for itself or for a person. 0: no. 1: yes, for this file or this folder. 2: yes, for the folder that
-/// it is in. 3: ask a person.
+/// What `exo_shield` says, for itself or for a person. 0: no. 1: yes, for this file; of a folder, the names that are in it. 2:
+/// yes, for all that is in the folder; of a file, the one that it is in. 3: ask a person.
 pub fn answer(number: u32, verdict: u64) -> bool {
     let mut questions = QUESTIONS.lock();
     let Some(question) = questions.iter_mut().find(|question| question.number == number && !matches!(question.step, Step::Answered(_))) else { return false };
     let folder = || question.path.iter().rposition(|&byte| byte == b'/').map(|at| &question.path[..at.max(1)]);
     let (path, is_folder) = match verdict {
-        0 | 1 => (Some(&question.path[..]), question.is_folder),
+        0 | 1 => (Some(&question.path[..]), false),
+        2 if question.is_folder => (Some(&question.path[..]), true),
         2 => (folder(), true),
         3 => {
             question.step = Step::ForAPerson;

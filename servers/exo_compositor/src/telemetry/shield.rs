@@ -51,6 +51,8 @@ impl Asked {
         let has = |right: u64| u64::from(self.wanted) & right != 0;
         match (has(exo_syscall_abi::EXO_FILES_READ), has(exo_syscall_abi::EXO_FILES_CHANGE)) {
             (true, true) => lang.pick("veut lire et modifier", "wants to read and change"),
+            // To read a folder is to see what is in it, and not to read that.
+            (true, false) if self.is_folder => lang.pick("veut voir les noms de", "wants to see the names in"),
             (true, false) => lang.pick("veut lire", "wants to read"),
             (false, true) => lang.pick("veut modifier ou effacer", "wants to change or remove"),
             (false, false) => lang.pick("veut créer", "wants to make"),
