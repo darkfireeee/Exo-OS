@@ -173,7 +173,7 @@ Rien n'est perdu à cause d'elles, mais elles manquent. Chacune demande une déc
 - [ ] **FS-23 · Lu — Instantanés et relations entre objets en mémoire seulement**, perdus au redémarrage.
 - [x] **FS-24 · Exécuté — Droits et dates des fichiers en mémoire seulement**, perdus au redémarrage. Aucune date à l'écriture, le numéro du processus à la place du propriétaire, et un fichier `0600` lisible par un autre utilisateur.
   *Corrigé :* `exofs/syscall/attributes.rs`, une liste enregistrée dans le même commit que les fichiers. Coupure simulée à chaque écriture : jamais le contenu d'une version avec les droits d'une autre. Attaque VAR-28.
-- [ ] **FS-25 · Lu — Compression, déduplication et arbres d'extents non branchés.**
+- [x] **FS-25 · Lu — Compression, déduplication et arbres d'extents non branchés.** *Corrigé :* ce code, que rien n'appelait, est retiré.
 
 ## 3. Limites de conception
 

@@ -63,7 +63,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | Fichier en plusieurs morceaux, défragmentation | ❌ | 2 | FS-42 : un fichier est d'un seul tenant. Sur un disque usé, un gros fichier peut être refusé alors qu'il reste de la place |
-| Chiffrement du disque | 🔌 | 2 | FS-22 : rien ne déverrouille un volume |
+| Chiffrement du disque | ✅ | — | Disque entier, mot de passe demandé par `exo-boot`, sur une image faite avec `exofs-mkroot --password-file`. Manquent le changement de mot de passe et le chiffrement d'un disque déjà installé |
 | Monter un disque (`mount`) | ❌ | 2 | Aucun appel système |
 | FAT et exFAT | ✅ | | Clés USB, dans `/mnt/usb` (HW-22) |
 | ext4, NTFS | 🔌 | 2 | Un début de lecture d'ext4 existe (`exo-fs-formats`) ; son serveur répond toujours « aucun volume » et n'est pas lancé |
@@ -86,12 +86,12 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Protection matérielle des retours (CET) | ❌ | 2 | HW-08 |
 | Puce TPM | ❌ | 2 | Les mesures de démarrage sont simulées en mémoire |
 | Clés de protection de la mémoire (ExoVeil, PKS) | 🔌 | 2 | Les droits sont réglés, mais aucune page n'a de clé : rien n'est protégé |
-| ExoShield : pare-feu, intrusions, DNS, programmes lancés | 🔌 | 2 | Le noyau ne lui dit rien des connexions ni des programmes qui démarrent. Il entend les refus : appels, messages, mémoire, fichiers, clés (SEC-32) |
+| ExoShield | ✅ | — | Portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, refus répétés, programmes non signés. Pas d'antivirus par signatures : retiré, rien ne le nourrissait |
 | `pledge` : promesses `id`, `shm`, `signal`, `tty`, `dns` | ❌ | 3 | Acceptées, sans effet. Fichiers, réseau, `fork` et `exec` sont appliqués |
 | Second noyau (Kernel B) | 🔌 | 2 | PHX-05 : le noyau se répare lui-même, le second ne tourne pas |
 | Reconstruction par la forge | 🔌 | 2 | PHX-08 |
 | Ménage après une tâche tuée, plafond de fautes | ❌ | 2 | PHX-09 |
-| Comptes utilisateurs | ❌ | 2 | Pas de connexion ni de mot de passe : tout tourne en `uid 0`. La séparation se fait par service |
+| Comptes utilisateurs | 🔌 | 2 | Un utilisateur par serveur, un pour la console, `admin` pour changer le système avec un mot de passe. Manquent plusieurs personnes et l'ouverture de session |
 | Isolement choisi par un programme (`seccomp`, `landlock`) | ❌ | 3 | |
 
 ## 7. Compatibilité Linux
