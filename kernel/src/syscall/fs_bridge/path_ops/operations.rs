@@ -144,9 +144,11 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
     let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
     if exists {
-        // A token for this place is enough to write there.
-        let writes_by_right = will_write && !crate::security::capability::places::may_change(pid, &normalized_path);
-        check_open(&blob_id, open_flags::can_read(fd_flags), writes_by_right, pid)?;
+        // A token for this place is enough to write there, or to read the log.
+        use crate::security::capability::places::{may_change, may_read};
+        let reads_by_right = open_flags::can_read(fd_flags) && !may_read(pid, &normalized_path);
+        let writes_by_right = will_write && !may_change(pid, &normalized_path);
+        check_open(&blob_id, reads_by_right, writes_by_right, pid)?;
         if stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK) {
             const ENXIO: i16 = -6;
             return Err(FsBridgeError::Errno(ENXIO));

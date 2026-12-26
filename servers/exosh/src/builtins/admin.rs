@@ -1,5 +1,5 @@
-//! `admin settings COMMAND`, `admin programs COMMAND`, `admin disk check`, `admin restart SERVER`, `admin release NUMBER`,
-//! `admin --password`.
+//! `admin settings COMMAND`, `admin programs COMMAND`, `admin log`, `admin disk check`, `admin restart SERVER`,
+//! `admin release NUMBER`, `admin switch`, `admin --password`.
 //!
 //! The session has no right on the system, and nobody has them all: the password of the administrator gives one command a
 //! token for one part of the system. `init` checks it and starts the command itself: the shell only carries both. Nobody but
@@ -128,16 +128,22 @@ fn choose(old: &Secret) -> Option<Secret> {
 
 /// What `init` understands: a letter, then the command.
 fn request_of(rest: &[u8]) -> Option<Vec<u8>> {
-    let (right, command) = rest.split_at(rest.iter().position(|&byte| byte == b' ')?);
+    let (right, command) = rest.split_at(rest.iter().position(|&byte| byte == b' ').unwrap_or(rest.len()));
+    let command = command.trim_ascii();
+    match right {
+        b"switch" => return command.is_empty().then(|| b"x".to_vec()),
+        b"log" if command.is_empty() => return Some(b"lcat /var/log/system.log".to_vec()),
+        _ => {}
+    }
     let letter = match right {
         b"settings" => b's',
         b"programs" => b'p',
         b"disk" => b'd',
+        b"log" => b'l',
         b"restart" => b'r',
         b"release" => b'f',
         _ => return None,
     };
-    let command = command.trim_ascii();
     let before: &[u8] = if letter == b'd' { b"exo disk " } else { b"" };
     (!command.is_empty()).then(|| [&[letter], before, command].concat())
 }
@@ -150,9 +156,11 @@ pub fn cmd_admin(rest: &[u8], state: &mut ShellState) {
     if request.is_none() && !changes {
         write_all(b"admin settings COMMAND   changes the settings (/etc)\n");
         write_all(b"admin programs COMMAND   changes the programs (/bin, /lib, /usr, /apps)\n");
+        write_all(b"admin log [COMMAND]      reads what the system says (/var/log)\n");
         write_all(b"admin disk check|repair  checks the disk\n");
         write_all(b"admin restart SERVER     starts a server again\n");
         write_all(b"admin release NUMBER     gives its rights back to a program (see exo shield)\n");
+        write_all(b"admin switch             starts the kernel again under the programs (ExoPhoenix)\n");
         write_all(b"admin --password         changes the password\n");
         state.last_status = 2;
         return;
@@ -198,7 +206,12 @@ pub fn cmd_admin(rest: &[u8], state: &mut ShellState) {
         write_all(b"admin: wrong password\n");
     }
     match answer {
-        Ok(status) => state.last_status = status as i32,
+        Ok(status) => {
+            state.last_status = status as i32;
+            if rest == b"switch" {
+                write_all(b"ExoPhoenix switch completed.\n");
+            }
+        }
         Err(syscall::EACCES) => {}
         Err(syscall::EAGAIN) => write_all(b"admin: too many wrong passwords, wait a little\n"),
         Err(syscall::ESRCH) => write_all(b"admin: no such server\n"),

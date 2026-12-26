@@ -132,10 +132,11 @@ pub fn run(payload: &[u8], asked_by: u32) -> Answer<'_> {
         b's' => Some(1),
         b'p' => Some(2),
         b'd' => Some(3),
-        b'r' | b'f' => None,
+        b'l' => Some(4),
+        b'r' | b'f' | b'x' => None,
         _ => return Answer::Now(syscall::EINVAL),
     };
-    if request.is_empty() {
+    if request.is_empty() != (right == b'x') {
         return Answer::Now(syscall::EINVAL);
     }
     if CONSOLE.lock().running.is_some() {
@@ -150,6 +151,7 @@ pub fn run(payload: &[u8], asked_by: u32) -> Answer<'_> {
         let number = core::str::from_utf8(request).ok().and_then(|text| text.parse().ok());
         return match (right, number) {
             (b'r', _) => Answer::Restart(request),
+            (b'x', _) => Answer::Now(switch()),
             (_, Some(pid)) => Answer::Release(pid),
             _ => Answer::Now(syscall::EINVAL),
         };
@@ -162,6 +164,13 @@ pub fn run(payload: &[u8], asked_by: u32) -> Answer<'_> {
         }
         error => Answer::Now(error),
     }
+}
+
+/// ExoPhoenix gives the machine a kernel that it has checked again. The programs go on. 0, or an error.
+fn switch() -> i64 {
+    /// `PHOENIX_REASON_FORCE_SYSCALL`, in the kernel.
+    const ASKED: u64 = 1;
+    call(syscall::SYS_EXO_PHOENIX_FORCE, ASKED, 0, 0)
 }
 
 /// Asks `exo_shield` to let a program go. 0, or an error.

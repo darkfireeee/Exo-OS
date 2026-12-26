@@ -19,19 +19,25 @@ pub enum Place {
     Programs = 2,
     /// The disk is checked and repaired. No file can be reached with it.
     Disk = 3,
+    /// `/var/log`, only to be read: what the system says about itself, and about everybody.
+    Log = 4,
+}
+
+/// Whether `path` is this folder, or something in it.
+fn is_in(path: &[u8], folder: &[u8]) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
 }
 
 impl Place {
     pub fn from_number(number: u64) -> Option<Self> {
-        [Self::Settings, Self::Programs, Self::Disk].into_iter().find(|&place| place as u64 == number)
+        [Self::Settings, Self::Programs, Self::Disk, Self::Log].into_iter().find(|&place| place as u64 == number)
     }
 
-    /// The place that a path (absolute, normalized, without symbolic links) belongs to.
+    /// The place that is opened to change what is at a path (absolute, normalized, without symbolic links).
     fn of(path: &[u8]) -> Option<Self> {
-        let is_in = |folder: &[u8]| path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest[0] == b'/');
-        if is_in(b"/etc") && !is_in(b"/etc/exo") {
+        if is_in(path, b"/etc") && !is_in(path, b"/etc/exo") {
             Some(Self::Settings)
-        } else if [&b"/bin"[..], b"/lib", b"/usr", b"/apps"].into_iter().any(is_in) {
+        } else if [&b"/bin"[..], b"/lib", b"/usr", b"/apps"].into_iter().any(|folder| is_in(path, folder)) {
             Some(Self::Programs)
         } else {
             None
@@ -91,6 +97,12 @@ pub fn may_change(pid: u32, path: &[u8]) -> bool {
     Place::of(path).is_some_and(|place| holds(pid, place))
 }
 
+/// Whether this process may read what is at `path` (absolute, normalized, without symbolic links) with its token. Those that
+/// change something open nothing to be read.
+pub fn may_read(pid: u32, path: &[u8]) -> bool {
+    is_in(path, b"/var/log") && holds(pid, Place::Log)
+}
+
 /// Takes all of them back from a process: it is about to run a program that does not come from the system.
 pub fn drop_from(pid: u32) {
     if let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(pid)) {
@@ -127,12 +139,17 @@ mod tests {
             (b"/apps", Some(Place::Programs)),
             (b"/sbin/exo-init-server", None),
             (b"/binary", None),
+            // Nobody changes the log.
+            (b"/var/log", None),
+            (b"/var/log/system.log", None),
             (b"/", None),
             (b"", None),
             (b"/home/user/etc/passwd", None),
         ] {
             assert_eq!(Place::of(path), place, "{}", core::str::from_utf8(path).unwrap());
         }
-        assert_eq!([0, 1, 2, 3, 4, u64::MAX].map(Place::from_number), [None, Some(Place::Settings), Some(Place::Programs), Some(Place::Disk), None, None]);
+        let known = [Place::Settings, Place::Programs, Place::Disk, Place::Log].map(Some);
+        assert_eq!([1, 2, 3, 4].map(Place::from_number), known);
+        assert_eq!([0, 5, u64::MAX].map(Place::from_number), [None; 3]);
     }
 }

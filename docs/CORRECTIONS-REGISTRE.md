@@ -451,10 +451,13 @@ Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le dé
 - [x] **SEC-36 · CRITICAL · Exécuté — Tous les programmes tournaient avec l'utilisateur 0**, serveurs compris : un programme pouvait remplacer un serveur, l'arrêter, ou prendre son rôle.
   *Corrigé :* chaque serveur a son utilisateur, la console celui d'une personne, et l'utilisateur 0 n'a plus aucun pouvoir dans un noyau normal. Le rôle d'un serveur est annoncé par `init` avant son lancement (`SYS_EXO_SERVICE_BEGIN`), et ne passe jamais à un autre programme.
 - [x] **SEC-37 · MAJOR · Exécuté — Changer le système demandait d'être `root`.**
-  *Corrigé :* `admin` donne un jeton à une commande, pour un seul droit (réglages, programmes ou disque) et 15 minutes au plus. Mot de passe : Argon2id, et une attente après trois erreurs. Un programme de l'utilisateur lancé avec le jeton ne l'a pas.
+  *Corrigé :* `admin` donne un jeton à une commande, pour un seul droit (réglages, programmes, disque ou lecture du journal) et 15 minutes au plus. Mot de passe : Argon2id, et une attente après trois erreurs. Un programme de l'utilisateur lancé avec le jeton ne l'a pas.
 - [x] **SEC-38 · MAJOR · Exécuté — Bell-LaPadula et Biba étaient calculés sur des niveaux inventés.**
   *Corrigé :* le niveau est enregistré avec chaque fichier, et vérifié à chaque ouverture : on ne lit pas plus secret que soi, on n'écrit pas plus sûr que soi (`fs_bridge/rights.rs`).
 - [x] **SEC-39 · MINOR · Exécuté — N'importe quel programme voyait la liste et le temps de travail de tous les autres.** *Corrigé :* un programme voit ceux de son utilisateur ; la console et le bureau montrent tout aux personnes.
+
+- [x] **SEC-48 · MAJOR · Exécuté — Sans `root`, plus personne ne pouvait lire le journal du système ni demander une bascule d'ExoPhoenix.** Trouvé par la vérification complète : 13 bancs supposaient une console toute-puissante, et certains tuaient un serveur sans remarquer que l'ordre était refusé.
+  *Corrigé :* `admin log` et `admin switch`. Les bancs demandent le mot de passe comme une personne, et exigent que le serveur redémarré ait un nouveau numéro.
 
 **Noyau**
 
@@ -477,6 +480,7 @@ Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le dé
 **ExoShield**
 
 - [x] **SEC-43 · MAJOR · Lu — 27 000 lignes d'ExoShield ne recevaient aucune donnée** : antivirus, apprentissage, pare-feu, DNS, bac à sable. Les règles restantes punissaient aussi le shell pour les erreurs de ses enfants. *Corrigé :* environ 900 lignes, une règle par danger réel (`judge.rs`) : portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, programme non signé. Les points s'oublient avec le temps, les serveurs ne sont jamais punis pour autrui, et `exo shield` montre pourquoi un programme est enfermé.
+- [x] **SEC-49 · MINOR · Exécuté — Un programme enfermé qui insistait faisait compter des milliers d'événements « perdus »**, ce qui faisait croire à une attaque cachée. *Corrigé :* le noyau ne répète plus à ExoShield ce qu'il sait déjà ; un plantage ou un acte grave est toujours dit. Test : `a_confined_program_fills_nothing_but_hides_nothing_grave`.
 
 **Réseau et pilotes**
 

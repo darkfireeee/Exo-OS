@@ -108,7 +108,7 @@ pub(super) fn handle_exo_phoenix(args: &[u8]) {
         } else {
             write_all(b"[FAIL] Failed to trigger handoff: error code ");
             write_i64(rc);
-            write_all(b"\n");
+            write_all(if rc == syscall::EPERM { b"\nOnly the administrator: admin switch\n" } else { b"\n" });
         }
         return;
     }
