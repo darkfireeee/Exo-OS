@@ -12,10 +12,13 @@ type Answer = Result<(), String>;
 const PAGE: u64 = 4096;
 const MREMAP_MAYMOVE: u64 = 1;
 
+/// The memory of the machine and what is free of it, in bytes.
 fn sizes() -> (u64, u64) {
     let mut info = [0u64; 16];
     call(SYS_SYSINFO, info.as_mut_ptr() as u64, 0, 0);
-    (info[4], info[5])
+    // `mem_unit`: the system counts in pages.
+    let unit = info[13] & 0xFFFF_FFFF;
+    (info[4] * unit, info[5] * unit)
 }
 
 fn map(length: u64, flags: u64, file: u64) -> i64 {

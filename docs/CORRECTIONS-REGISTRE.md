@@ -573,6 +573,18 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 - [x] **IPC-10 · MINOR · Exécuté (test unitaire) — `SO_RCVTIMEO`, `SO_SNDBUF`, un `eventfd` bloquant et les compteurs de `exo top` ne faisaient rien.** *Corrigé* ; `SO_PASSCRED`, qui n'existe pas, est refusé.
 - [x] **IPC-11 · MINOR — Des anneaux et une réserve de mémoire partagée que personne n'utilisait prenaient 22 Mio.** *Retirés.*
 
+**Mémoire**
+
+- [x] **MEM-25 · CRITICAL · Exécuté (test unitaire) — Un pilote pouvait donner à sa carte n'importe quelle adresse du noyau** (`dma_map`) : la carte lisait et écrivait alors le noyau. *Corrigé :* seulement la mémoire de son propre programme, 64 Mio au plus.
+- [x] **MEM-26 · CRITICAL · Exécuté (test unitaire) — La mémoire qu'une carte utilise encore pouvait être rendue, copiée par `fork` ou déplacée par `mremap`**, puis servir à un autre programme. *Corrigé :* elle attend que la carte ait fini.
+- [x] **MEM-27 · CRITICAL · Lu — Un seul `mmap` partagé d'un fichier d'un octet pouvait prendre toute la mémoire**, réserve du noyau comprise. *Corrigé :* les pages viennent quand on les touche, et la réserve est respectée.
+- [x] **MEM-28 · MAJOR · Exécuté (test unitaire) — Le serveur d'affichage et celui de mémoire pouvaient lire et modifier tous les programmes, `init` compris.** *Corrigé :* chacun ne touche que ce qu'il a lui-même donné, jamais `init` ni les serveurs de sécurité.
+- [x] **MEM-29 · MAJOR · Exécuté — `setrlimit` répondait oui et ne faisait rien.** *Corrigé :* fichiers ouverts, programmes, mémoire et tas sont tenus ; le reste est refusé. Attaque : `VAR-51 limits`.
+- [x] **MEM-30 · MAJOR · Lu — `mremap` perdait le contenu des pages fermées, et `brk` ne rendait rien.** *Corrigé.*
+- [x] **MEM-31 · MAJOR · Lu — Après un `fork`, un verrou en mémoire privée ne réveillait plus celui qui l'attendait.** *Corrigé.* Attaque : `VAR-52 word`.
+- [x] **MEM-32 · MINOR · Lu — `mprotect` sur les registres d'une carte les rendait ordinaires**, donc mis en cache. *Corrigé :* refusé.
+- [x] **MEM-33 · MINOR — Mémoire d'échange, NUMA, AMD-Vi, clés de protection : 2 000 lignes qui ne tournaient jamais.** *Retirées.* Les documents disent qu'une machine AMD n'enferme pas ses cartes.
+
 **Sécurité : ce qui était écrit et n'existait pas**
 
 - [x] **SEC-77 · MAJOR · Lu — `access_control` était vide, alors que la documentation disait que tout accès passait par lui.** Le moteur Zero Trust ne jugeait qu'une sorte de ressource sur neuf, et ExoKairos annonçait des budgets et une signature absents. *Corrigé :* le code qui décide est gardé, le reste est retiré, et les documents disent où chaque chose est vraiment jugée.

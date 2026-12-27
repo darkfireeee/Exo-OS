@@ -329,3 +329,15 @@ fn the_size_of_the_memory_of_a_program_is_counted() {
     space.forget_areas();
     assert_eq!(space.mapped_bytes(), 0);
 }
+
+/// The registers of a device are never cached: `mprotect`, there and back, made them ordinary memory.
+#[test]
+fn nobody_changes_the_rights_of_the_memory_of_a_device() {
+    let area = |backing| VmaDescriptor::new(VirtAddr::new(0x10_000), VirtAddr::new(0x20_000), VmaFlags::READ | VmaFlags::WRITE, PageFlags::USER_DATA, backing);
+    for by in [ProtectBy::Process, ProtectBy::MemoryServer] {
+        for perm in [VmaFlags::NONE, VmaFlags::READ, VmaFlags::READ | VmaFlags::WRITE] {
+            assert!(!area(VmaBacking::Device).may_get(perm, by) && !area(VmaBacking::Direct).may_get(perm, by), "{perm:?} {by:?}");
+            assert!(area(VmaBacking::Anonymous).may_get(perm, by));
+        }
+    }
+}
