@@ -83,6 +83,10 @@ The datagrams that wait are part of their socket and go with it: writing to a so
 
 Bytes of pipes, streams and datagrams that nobody has read are counted by user (`special/waiting.rs`): 64 MiB each. A server runs under a user of its own, so a program of the person cannot use up its share. Over the share, writing waits or gives `EAGAIN`; an empty channel still passes one piece of at most 4 KiB.
 
+### Questions that take long
+
+`net_resolve` may wait 15 s for `net_policy_server`, and holds one of the 64 reply places meanwhile: 4 at a time for one program and 16 for all; the others wait their turn.
+
 ### IRQ Notification Helper
 
 `send_irq_notification(endpoint: &IpcEndpoint, irq: u8, wave_gen: u64) -> Result<(), IpcError>` sends a bounded, non-blocking 9-byte payload (`[irq, wave_gen_le_bytes..]`) via `channel::raw::try_send_raw_nowait`.
