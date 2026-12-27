@@ -132,7 +132,11 @@ fn unpin_frame(frame: Frame) {
     }
 
     pinned.remove(pos);
-    FRAME_DESCRIPTORS.get(frame).clear_flag(FrameFlags::PINNED);
+    drop(pinned);
+    if FRAME_DESCRIPTORS.get(frame).unpin() {
+        // Its program has given it back while the device had it.
+        let _is_back = free_pages(frame, 0).is_ok();
+    }
 }
 
 pub struct DmaRecord {
@@ -234,6 +238,12 @@ impl DmaAllocTable {
 }
 
 pub static DMA_ALLOC_TABLE: RwLock<DmaAllocTable> = RwLock::new(DmaAllocTable::new());
+
+/// True if the kernel has mapped DMA memory or registers in `pid`.
+pub(super) fn holds_given_memory(pid: u32) -> bool {
+    DMA_ALLOC_TABLE.read().records.iter().flatten().any(|record| record.pid == pid)
+        || MMIO_MAP_TABLE.read().iter().any(|record| record.pid == pid)
+}
 
 pub fn dma_alloc_size_for_pid(pid: u32, iova: IovaAddr) -> Option<usize> {
     DMA_ALLOC_TABLE.read().size_for(pid, iova)

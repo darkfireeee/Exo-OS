@@ -79,6 +79,7 @@ impl ProcessControlBlock {
             creds: SpinLock::new(creds),
             euid_atomic: AtomicU32::new(creds.euid),
             files,
+            limits: super::limits::Limits::new(),
             address_space: AtomicUsize::new(addr_space),
             as_lock: SpinLock::new(()),
             cr3: AtomicU64::new(cr3),
@@ -286,6 +287,11 @@ impl ProcessControlBlock {
     /// programs change users themselves.
     pub fn is_root(&self) -> bool {
         self.pid == Pid::INIT || ROOT_IS_A_USER && self.creds.lock().euid == 0
+    }
+
+    /// The soft limit that holds for this program (`RLIMIT_*` of `limits`). No such limit: none.
+    pub fn limit_of(&self, resource: u32) -> u64 {
+        self.limits.get(resource).map_or(super::limits::RLIM_INFINITY, |limit| limit.soft)
     }
 
     #[inline]

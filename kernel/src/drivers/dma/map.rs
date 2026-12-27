@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use crate::memory::core::layout::USER_END;
+
 use crate::memory::dma::core::mapping::IOVA_ALLOCATOR;
 use crate::memory::dma::core::types::{
     DmaDirection, DmaError, DmaMapFlags, IommuDomainId, IovaAddr,
@@ -11,8 +13,24 @@ use super::PAGE_SIZE;
 use super::pages::page_tables;
 use super::records::{
     CowError, DMA_ALLOC_TABLE, DMA_IOVA_SERIALIZER, DMA_MAP_TABLE, DmaRecord, PageProtection,
-    PinnedPage, rollback_pinned_pages,
+    PinnedPage, align_down, rollback_pinned_pages,
 };
+
+/// Largest memory that one call gives to a device.
+pub const MAX_DMA_BYTES: usize = 64 << 20;
+
+/// The pages of `[vaddr, vaddr + size)`: the address of the first one, and how many.
+/// Only memory of a program: the upper half, that every table of pages has too, is the kernel.
+pub(super) fn user_pages(vaddr: usize, size: usize) -> Result<(usize, usize), DmaError> {
+    let end = vaddr.checked_add(size).filter(|&end| end as u64 <= USER_END.as_u64());
+    let first = align_down(vaddr);
+    match end {
+        Some(end) if size != 0 && size <= MAX_DMA_BYTES && first >= PAGE_SIZE => {
+            Ok((first, end.div_ceil(PAGE_SIZE) - first / PAGE_SIZE))
+        }
+        _ => Err(DmaError::InvalidParams),
+    }
+}
 
 /// Maps a user virtual range into DMA/IOMMU space.
 /// Mandatory FIX-68: Copy-On-Write (COW) resolution before permissions check.
@@ -23,15 +41,12 @@ pub fn sys_dma_map(
     dir: DmaDirection,
     domain_id: IommuDomainId,
 ) -> Result<IovaAddr, DmaError> {
-    if size == 0 {
-        return Err(DmaError::InvalidParams);
-    }
-
-    let page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    let mut pinned: Vec<PinnedPage> = Vec::with_capacity(page_count);
+    let (first, page_count) = user_pages(vaddr, size)?;
+    let mut pinned: Vec<PinnedPage> = Vec::new();
+    pinned.try_reserve_exact(page_count).map_err(|_| DmaError::OutOfMemory)?;
 
     for i in 0..page_count {
-        let vpage = vaddr + i * PAGE_SIZE;
+        let vpage = first + i * PAGE_SIZE;
 
         // Step 1: COW BEFORE query_perms (mandatory FIX-68)
         if matches!(dir, DmaDirection::FromDevice | DmaDirection::Bidirection) {
@@ -111,7 +126,7 @@ pub fn sys_dma_map(
         domain: domain_id,
         iova_base,
         pinned_pages: pinned,
-        size,
+        size: page_count * PAGE_SIZE,
     });
 
     Ok(iova_base)

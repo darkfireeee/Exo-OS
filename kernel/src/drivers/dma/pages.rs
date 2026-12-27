@@ -3,7 +3,7 @@
 use crate::memory::virt::page_table::{FrameAllocatorForWalk, PageTableWalker, WalkResult};
 use crate::memory::virt::{
     handle_page_fault, FaultAllocator, FaultCause, FaultContext, FaultResult, UserAddressSpace,
-    VmaFlags,
+    VmaBacking, VmaFlags,
 };
 use crate::memory::{alloc_page, free_page, AllocFlags, Frame, PageFlags, PhysAddr, VirtAddr};
 
@@ -69,6 +69,11 @@ impl FaultAllocator for UserFaultAllocator<'_> {
     }
 }
 
+/// Memory that goes away with its program only: not shared, and not already the memory or the registers of a device.
+pub(super) fn may_go_to_a_device(backing: VmaBacking) -> bool {
+    matches!(backing, VmaBacking::Anonymous | VmaBacking::File)
+}
+
 pub(super) mod page_tables {
     use super::*;
 
@@ -110,29 +115,19 @@ pub(super) mod page_tables {
         }
     }
 
+    /// The page of `vaddr`, if a device may have it: memory that only its program has (its own pages, or its copy
+    /// of a file), present and of user mode.
     pub fn query_perms_single(pid: u32, vaddr: usize) -> Option<PageProtection> {
         let user_as = user_as_for_pid(pid)?;
         let page_addr = VirtAddr::new(align_down(vaddr) as u64);
+        let is_given = user_as.with_vma(page_addr, |area| may_go_to_a_device(area.backing))?;
         let walker = PageTableWalker::new(user_as.pml4_phys());
 
         match walker.walk_read(page_addr) {
-            WalkResult::Leaf { entry, .. } | WalkResult::HugePage { entry, .. } => {
-                let flags = entry.to_page_flags();
-                Some(PageProtection {
-                    writable: flags.contains(PageFlags::WRITABLE),
-                })
-            }
-            WalkResult::NotMapped => {
-                let vma_ptr = user_as.find_vma(page_addr)?;
-                // SAFETY: vma_ptr comes from find_vma() of `user_as`; VMA alive
-                // as long as the AS borrowed here exists.
-                let vma = unsafe { &*vma_ptr };
-                Some(PageProtection {
-                    writable: vma.flags.contains(VmaFlags::WRITE)
-                        || vma.flags.contains(VmaFlags::COW),
-                })
-            }
-            WalkResult::AllocError(_) => None,
+            WalkResult::Leaf { entry, .. } if is_given && entry.is_user() => Some(PageProtection {
+                writable: entry.to_page_flags().contains(PageFlags::WRITABLE),
+            }),
+            _ => None,
         }
     }
 

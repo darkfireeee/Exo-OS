@@ -127,7 +127,6 @@ enum KernelStackBacking {
     Heap,
     GuardedVmalloc {
         frames: [crate::memory::core::Frame; KSTACK_USABLE_PAGES],
-        guard_id: Option<crate::memory::integrity::GuardRegionId>,
     },
 }
 
@@ -186,8 +185,8 @@ pub struct KernelStack {
 impl KernelStack {
     /// Allocates a new kernel stack of `size` bytes.
     /// Places an 8-byte canary at the bottom and, if possible, two real guard pages.
-    pub fn alloc(size: usize, tid: Tid) -> Option<Self> {
-        Self::alloc_guarded(size, tid).or_else(|| Self::alloc_heap_canary(size))
+    pub fn alloc(size: usize, _tid: Tid) -> Option<Self> {
+        Self::alloc_guarded(size).or_else(|| Self::alloc_heap_canary(size))
     }
 
     fn alloc_heap_canary(size: usize) -> Option<Self> {
@@ -218,7 +217,7 @@ impl KernelStack {
         })
     }
 
-    fn alloc_guarded(size: usize, tid: Tid) -> Option<Self> {
+    fn alloc_guarded(size: usize) -> Option<Self> {
         use crate::memory::core::{AllocFlags, Frame, PageFlags, VirtAddr};
 
         tcb_trace(b"kstack: guarded enter\n");
@@ -288,12 +287,6 @@ impl KernelStack {
         }
         tcb_trace(b"kstack: mapped\n");
 
-        let guard_id = crate::memory::integrity::register_guard_region(
-            stack_base_virt.as_u64(),
-            size as u64,
-            crate::memory::integrity::GuardRegionKind::KernelThreadStack { tid: tid.0 as u64 },
-        );
-        tcb_trace(b"kstack: guard\n");
 
         let base = stack_base_virt.as_u64() as *mut u8;
         tcb_trace(b"kstack: canary before\n");
@@ -308,7 +301,7 @@ impl KernelStack {
             base,
             size,
             top: top_aligned,
-            backing: KernelStackBacking::GuardedVmalloc { frames, guard_id },
+            backing: KernelStackBacking::GuardedVmalloc { frames },
         })
     }
 
@@ -356,11 +349,7 @@ impl Drop for KernelStack {
                     dealloc(self.base, layout);
                 }
             }
-            KernelStackBacking::GuardedVmalloc { frames, guard_id } => {
-                if let Some(id) = guard_id {
-                    let _ = crate::memory::integrity::unregister_guard_region(id);
-                }
-
+            KernelStackBacking::GuardedVmalloc { frames } => {
                 for i in 0..KSTACK_USABLE_PAGES {
                     let virt = crate::memory::core::VirtAddr::new(
                         self.base as u64 + (i * KSTACK_PAGE_SIZE) as u64,

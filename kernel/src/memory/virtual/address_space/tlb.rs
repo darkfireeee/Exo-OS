@@ -29,36 +29,6 @@ pub enum TlbFlushType {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TLB STATISTICS
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub struct TlbStats {
-    pub single_flushes: AtomicU64,
-    pub range_flushes: AtomicU64,
-    pub full_flushes: AtomicU64,
-    pub ipi_sent: AtomicU64,
-}
-
-impl Default for TlbStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TlbStats {
-    pub const fn new() -> Self {
-        TlbStats {
-            single_flushes: AtomicU64::new(0),
-            range_flushes: AtomicU64::new(0),
-            full_flushes: AtomicU64::new(0),
-            ipi_sent: AtomicU64::new(0),
-        }
-    }
-}
-
-pub static TLB_STATS: TlbStats = TlbStats::new();
-
-// ─────────────────────────────────────────────────────────────────────────────
 // LOCAL TLB INVALIDATION
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -69,7 +39,6 @@ pub static TLB_STATS: TlbStats = TlbStats::new();
 #[inline]
 pub unsafe fn flush_single(addr: VirtAddr) {
     invlpg(addr);
-    TLB_STATS.single_flushes.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Invalidates all non-global TLB entries (CR3 reload).
@@ -79,7 +48,6 @@ pub unsafe fn flush_single(addr: VirtAddr) {
 #[inline]
 pub unsafe fn flush_all() {
     crate::arch::x86_64::reload_cr3();
-    TLB_STATS.full_flushes.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Invalidates all TLB entries including globals (via CR4.PGE toggle).
@@ -90,7 +58,6 @@ pub unsafe fn flush_all() {
 #[inline]
 pub unsafe fn flush_all_including_global() {
     crate::arch::x86_64::flush_tlb_global_cr4();
-    TLB_STATS.full_flushes.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Invalidates a range of pages on current CPU.
@@ -109,7 +76,6 @@ pub unsafe fn flush_range(start: VirtAddr, end: VirtAddr) {
         invlpg(VirtAddr::new(addr));
         addr += PAGE_SIZE as u64;
     }
-    TLB_STATS.range_flushes.fetch_add(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -135,7 +101,6 @@ struct TlbShootdownEntry {
     flush_type: TlbFlushType,
     base_cpu: usize,
     window_mask: u64,
-    completed: u64,
 }
 
 impl TlbShootdownEntry {
@@ -145,7 +110,6 @@ impl TlbShootdownEntry {
             flush_type: TlbFlushType::All,
             base_cpu: 0,
             window_mask: 0,
-            completed: 0,
         }
     }
 }
@@ -204,7 +168,6 @@ impl TlbShootdownQueue {
                 flush_type: merged_flush,
                 base_cpu,
                 window_mask: merged_mask,
-                completed: 0,
             };
             inner.head = 0;
             inner.tail = 1;
@@ -214,7 +177,6 @@ impl TlbShootdownQueue {
             TLB_SHOOTDOWN_SEQ.fetch_add(1, Ordering::SeqCst) + 1
         };
         Self::send_tlb_ipi(base_cpu, window_mask);
-        TLB_STATS.ipi_sent.fetch_add(1, Ordering::Relaxed);
         seq
     }
 

@@ -98,16 +98,9 @@ pub(super) fn parse_pci_address(raw: u64) -> PciAddress {
 pub(super) fn dma_error_to_errno(err: DmaError) -> i64 {
     match err {
         DmaError::OutOfMemory => ENOMEM,
-        DmaError::NoChannel
-        | DmaError::Timeout
-        | DmaError::NotInitialized
-        | DmaError::AlreadySubmitted
-        | DmaError::Cancelled => EAGAIN,
-        DmaError::HardwareError | DmaError::IommuFault => EFAULT,
-        DmaError::InvalidParams
-        | DmaError::MisalignedBuffer
-        | DmaError::WrongZone
-        | DmaError::NotSupported => EINVAL,
+        DmaError::NotInitialized => EAGAIN,
+        DmaError::IommuFault => EFAULT,
+        DmaError::InvalidParams | DmaError::MisalignedBuffer | DmaError::WrongZone => EINVAL,
     }
 }
 

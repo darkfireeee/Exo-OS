@@ -10,7 +10,7 @@
 //   All MSR accesses go through inline `asm!`.
 //   No std; spin = "0.9" only for locks.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal constants
@@ -20,45 +20,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const EFER_NXE_BIT: u64 = 1 << 11;
 /// MSR EFER number.
 const MSR_EFER: u32 = 0xC000_0080;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// NX Statistics
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Operational counters for NX subsystem.
-#[repr(C)]
-pub struct NxStats {
-    /// Number of times EFER.NXE was enabled (must remain 1 after init).
-    pub efer_nxe_enable_count: AtomicU64,
-    /// Captured NX violations (#PF with I/D bit = 1, execute = 1).
-    pub violation_count: AtomicU64,
-    /// Pages marked NX during initialization.
-    pub pages_marked_nx: AtomicU64,
-    /// Pages whose NX flag was explicitly cleared (text segments).
-    pub pages_cleared_nx: AtomicU64,
-    /// Number of calls to `nx_enforce_region`.
-    pub region_enforce_calls: AtomicU64,
-    /// Attempts to toggle NX when EFER.NXE is already active.
-    pub redundant_enable: AtomicU64,
-}
-
-impl NxStats {
-    const fn new() -> Self {
-        Self {
-            efer_nxe_enable_count: AtomicU64::new(0),
-            violation_count: AtomicU64::new(0),
-            pages_marked_nx: AtomicU64::new(0),
-            pages_cleared_nx: AtomicU64::new(0),
-            region_enforce_calls: AtomicU64::new(0),
-            redundant_enable: AtomicU64::new(0),
-        }
-    }
-}
-
-// SAFETY: all fields are AtomicU64 -> safe to share across CPUs.
-unsafe impl Sync for NxStats {}
-
-pub static NX_STATS: NxStats = NxStats::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Subsystem state
@@ -104,13 +65,9 @@ unsafe fn wrmsr(msr: u32, val: u64) {
 pub unsafe fn enable_nx() {
     let efer = rdmsr(MSR_EFER);
     if efer & EFER_NXE_BIT != 0 {
-        NX_STATS.redundant_enable.fetch_add(1, Ordering::Relaxed);
         return;
     }
     wrmsr(MSR_EFER, efer | EFER_NXE_BIT);
-    NX_STATS
-        .efer_nxe_enable_count
-        .fetch_add(1, Ordering::Relaxed);
     NX_ENABLED.store(true, Ordering::Release);
 }
 

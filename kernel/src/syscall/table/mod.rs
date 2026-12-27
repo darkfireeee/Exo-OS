@@ -218,7 +218,6 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_EXO_IPC_LOOKUP => sys_exo_ipc_lookup,
         SYS_EXO_MEM_COPY_FROM_PID => sys_exo_mem_copy_from_pid,
         SYS_EXO_MEM_SHARE => sys_exo_mem_share,
-        SYS_EXO_MEM_REVOKE => sys_exo_mem_revoke,
         SYS_EXO_MEM_MAP_PID => sys_exo_mem_map_pid,
         SYS_EXO_MEM_MUNMAP_PID => sys_exo_mem_munmap_pid,
         SYS_EXO_MEM_MPROTECT_PID => sys_exo_mem_mprotect_pid,

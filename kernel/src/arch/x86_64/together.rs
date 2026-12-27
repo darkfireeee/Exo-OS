@@ -84,7 +84,6 @@ pub fn give_page(space: &UserAddressSpace, address: u64, is_write: bool) -> bool
     if !result.is_handled() {
         return false;
     }
-    space.record_fault();
     super::exceptions::page_fault::sync_kpti_user_fault_mapping(address, root.as_u64());
     true
 }

@@ -104,28 +104,16 @@ impl core::ops::BitOr for DmaMapFlags {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
 pub enum DmaError {
-    /// No DMA channel available.
-    NoChannel = 0,
     /// Out of DMA memory.
     OutOfMemory = 1,
     /// Invalid parameters (size, alignment...).
     InvalidParams = 2,
-    /// Transfer timeout.
-    Timeout = 3,
-    /// Hardware error (bus, parity...).
-    HardwareError = 4,
     /// IOMMU error (mapping denied, page fault).
     IommuFault = 5,
     /// Channel not initialized.
     NotInitialized = 6,
-    /// Transaction already submitted.
-    AlreadySubmitted = 7,
-    /// Transaction cancelled.
-    Cancelled = 8,
     /// Buffer misaligned for required granularity.
     MisalignedBuffer = 9,
     /// Address not in required DMA zone.
     WrongZone = 10,
-    /// Operation not supported by this channel.
-    NotSupported = 11,
 }

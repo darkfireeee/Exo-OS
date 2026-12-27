@@ -8,7 +8,7 @@
 // Only internal dependency: physical::allocator::buddy, core::layout, core::types.
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::memory::core::address::phys_to_virt;
 use crate::memory::core::constants::PAGE_SIZE;
@@ -74,35 +74,6 @@ fn header_of(user_addr: u64) -> Option<(NonNull<VmallocHeader>, Frame)> {
 // ─────────────────────────────────────────────────────────────────────────────
 // INTERNAL VMALLOC ALLOCATOR
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Statistics for the vmalloc allocator.
-pub struct VmallocStats {
-    pub alloc_count: AtomicU64,
-    pub free_count: AtomicU64,
-    pub bytes_inuse: AtomicU64,
-    pub pages_inuse: AtomicU64,
-    pub oom_count: AtomicU64,
-    pub double_free: AtomicU64,
-    pub corruption: AtomicU64,
-    pub large_allocs: AtomicU64, // size > 1 MiB
-}
-
-impl VmallocStats {
-    const fn new() -> Self {
-        VmallocStats {
-            alloc_count: AtomicU64::new(0),
-            free_count: AtomicU64::new(0),
-            bytes_inuse: AtomicU64::new(0),
-            pages_inuse: AtomicU64::new(0),
-            oom_count: AtomicU64::new(0),
-            double_free: AtomicU64::new(0),
-            corruption: AtomicU64::new(0),
-            large_allocs: AtomicU64::new(0),
-        }
-    }
-}
-
-pub static VMALLOC_STATS: VmallocStats = VmallocStats::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC API
@@ -186,7 +157,6 @@ pub fn kalloc_aligned(
     let pages = pages_needed(size, eff_align);
     let order = order_for_pages(pages);
     if order as usize > BUDDY_MAX_ORDER {
-        VMALLOC_STATS.oom_count.fetch_add(1, Ordering::Relaxed);
         return Err(AllocError::OutOfMemory);
     }
 
@@ -222,15 +192,7 @@ pub fn kalloc_aligned(
         .set_flag(FrameFlags::HEAP_HEADER);
 
     // Update statistics.
-    VMALLOC_STATS.alloc_count.fetch_add(1, Ordering::Relaxed);
-    VMALLOC_STATS
-        .bytes_inuse
-        .fetch_add(size as u64, Ordering::Relaxed);
-    VMALLOC_STATS
-        .pages_inuse
-        .fetch_add(pages as u64, Ordering::Relaxed);
     if size > 1024 * 1024 {
-        VMALLOC_STATS.large_allocs.fetch_add(1, Ordering::Relaxed);
     }
 
     // Zero-fill if requested.
@@ -254,14 +216,12 @@ pub unsafe fn kfree(ptr: NonNull<u8>, _hint_size: usize) {
     let user_addr = ptr.as_ptr() as u64;
     let Some((mut header, header_frame)) = header_of(user_addr) else {
         // Not an allocation, or already freed: a leak is better than a corrupt heap.
-        VMALLOC_STATS.corruption.fetch_add(1, Ordering::Relaxed);
         return;
     };
     // SAFETY: the header of a live allocation, which the caller gives back.
     let header = unsafe { header.as_mut() };
 
     let user_size = header.user_size;
-    let page_count = header.page_count;
     let buddy_order = header.buddy_order;
     let phys_base = PhysAddr::new(header.phys_base);
 
@@ -275,18 +235,10 @@ pub unsafe fn kfree(ptr: NonNull<u8>, _hint_size: usize) {
 
     // Free physical frames via buddy.
     if free_pages(Frame::from_phys_addr(phys_base), buddy_order as usize).is_err() {
-        VMALLOC_STATS.corruption.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
     // Update statistics.
-    VMALLOC_STATS.free_count.fetch_add(1, Ordering::Relaxed);
-    VMALLOC_STATS
-        .bytes_inuse
-        .fetch_sub(user_size as u64, Ordering::Relaxed);
-    VMALLOC_STATS
-        .pages_inuse
-        .fetch_sub(page_count as u64, Ordering::Relaxed);
 }
 
 /// Returns user size of allocation pointed to by `ptr`,

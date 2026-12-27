@@ -10,7 +10,6 @@
 |---|---|
 | **Layer 1.5** | Depends on `memory/` (Layer 0) and `scheduler/` (Layer 1). Never imports `fs/` or `ipc/` directly (uses injected traits). |
 | **PROC-01** | `exec()` loads executables exclusively via the abstract `ElfLoader` trait (`register_elf_loader`). |
-| **PROC-02** | `PROCESS_WAKEUP_HANDLER` (`state/wakeup.rs`) implements `memory::DmaWakeupHandler`. |
 | **PROC-03 / PROC-04** | POSIX signals live entirely in `process/signal/`. `signal_pending` is written by `process/signal/` and read by `scheduler/` (bit 8 of `TCB.sched_state`). |
 | **PROC-05** | `ProcessThread` extension is kept within `<= 256` additional bytes. |
 | **PROC-06** | Signal delivery occurs **only** on return to user space (`handle_pending_signals`). |
@@ -30,7 +29,6 @@
 | `lifecycle/` | `create.rs`, `fork.rs`, `exec.rs` (`ElfLoader`, `ExecError`, `load_elf_for_boot`), `exit.rs`, `wait.rs`, `reap.rs` (dedicated reaper kthread) |
 | `thread/` | `creation.rs`. A program joins its threads by itself, with the word that `CLONE_CHILD_CLEARTID` clears |
 | `signal/` | `default.rs` (`Signal`), `handler.rs`, `mask.rs`, `queue.rs`, `delivery.rs` (`send_signal_to_pid`, `handle_pending_signals`), `tcb.rs` |
-| `state/` | `wakeup.rs` (`PROCESS_WAKEUP_HANDLER: DmaWakeupHandler`) |
 
 ---
 
@@ -49,7 +47,6 @@ Called once from the BSP **after** `scheduler::init()` and before AP activation:
 1. `core::pid::init(params.max_pids, params.max_tids)` — initialize PID/TID bitmap allocators.
 2. `core::registry::init(params.max_pids)` — initialize `PROCESS_REGISTRY`.
 3. `lifecycle::reap::init_reaper()` — start the dedicated zombie reaper kthread.
-4. `state::wakeup::register_with_dma()` — installs `PROCESS_WAKEUP_HANDLER` as the DMA wakeup handler.
 
 ---
 
@@ -73,11 +70,13 @@ Called once from the BSP **after** `scheduler::init()` and before AP activation:
 
 A user who has 256 threads or more stops first: 512 numbers and a quarter of the memory are left to those who have few, 128 numbers to the services. A fork bomb of one user does not keep another one from starting a program.
 
+`setrlimit` only accepts what the kernel keeps (`core/pcb/limits.rs`): open files, threads of the user, size of the memory and of the heap. The others are refused unless nothing changes.
+
 ---
 
 ## Key Top-Level Re-exports & Helpers (`process/mod.rs`)
 
 - **Core types & globals:** `ProcessControlBlock`, `ProcessFlags`, `ProcessState`, `Pid`, `Tid`, `PidAllocator`, `PID_ALLOCATOR`, `TID_ALLOCATOR`, `ProcessRegistry`, `PROCESS_REGISTRY`, `ProcessThread`, `ThreadAddress`
 - **Exec:** `ElfLoader`, `ExecError`, `register_elf_loader`, `load_elf_for_boot`
-- **Signals & DMA wakeup:** `handle_pending_signals`, `PROCESS_WAKEUP_HANDLER`, `register_with_dma`
+- **Signals:** `handle_pending_signals`
 - **Utilities:** `is_alive(pid: u32) -> bool` (checks `PROCESS_REGISTRY` presence; used by IRQ handler purge logic and watchdog)

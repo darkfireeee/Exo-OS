@@ -10,12 +10,14 @@ use crate::memory::virt::{shootdown_user, TlbFlushType, VmaBacking, VmaDescripto
 use crate::memory::{alloc_pages, free_pages, AllocFlags, Frame, PageFlags, PhysAddr, VirtAddr};
 
 use super::PAGE_SIZE;
+use super::map::MAX_DMA_BYTES;
 use super::mmio::rollback_mmio_pages;
 use super::pages::UserFaultAllocator;
 use super::records::{DMA_ALLOC_TABLE, DmaAllocRecord, align_up, user_as_for_pid};
 
-fn dma_alloc_page_flags() -> PageFlags {
-    PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE
+pub(super) fn dma_alloc_page_flags() -> PageFlags {
+    // Pinned: what takes a program's pages away (`munmap`, `fork`, `exec`, its end) leaves these to the kernel.
+    PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::PINNED
 }
 
 fn dma_alloc_vma_flags() -> VmaFlags {
@@ -71,6 +73,10 @@ pub(super) fn unmap_dma_alloc_record(record: &DmaAllocRecord) {
     };
     let map_base = VirtAddr::new(record.virt);
     let map_size = align_up(record.size);
+    // The program may have unmapped it, and put something else there.
+    if user_as.with_vma(map_base, |area| area.backing != VmaBacking::Direct) != Some(false) {
+        return;
+    }
     if let Some(vma_ptr) = user_as.remove_vma(map_base) {
         // SAFETY: remove_vma removed this vma_ptr from the AS and transfers ownership
         // to us; it originated from Box::into_raw — we free it exactly once.
@@ -126,7 +132,7 @@ pub fn sys_dma_alloc_for_pid(
     flags: DmaMapFlags,
     domain: IommuDomainId,
 ) -> Result<(u64, IovaAddr), DmaError> {
-    if size == 0 {
+    if size == 0 || size > MAX_DMA_BYTES {
         return Err(DmaError::InvalidParams);
     }
 

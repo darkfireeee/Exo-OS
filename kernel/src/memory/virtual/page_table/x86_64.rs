@@ -305,8 +305,6 @@ pub enum PageTableLevel {
     L2 = 2,
     /// Page Directory Pointer Table (level 3).
     L3 = 3,
-    /// PML4 (level 4).
-    L4 = 4,
 }
 
 impl PageTableLevel {
@@ -314,7 +312,6 @@ impl PageTableLevel {
     /// Page size mapped at this level (huge page).
     pub fn page_size(self) -> usize {
         match self {
-            PageTableLevel::L4 => 512 * 1024 * 1024 * 1024, // 512 GiB (unused)
             PageTableLevel::L3 => 1024 * 1024 * 1024,       // 1 GiB
             PageTableLevel::L2 => 2 * 1024 * 1024,          // 2 MiB
             PageTableLevel::L1 => PAGE_SIZE,                // 4 KiB

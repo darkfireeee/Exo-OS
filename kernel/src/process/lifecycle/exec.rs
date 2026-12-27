@@ -436,6 +436,9 @@ pub fn do_execve(
         );
     }
 
+    // While the old memory is still that of the process.
+    crate::drivers::take_back_memory(pcb.pid.0);
+
     // Update PCB with new address space while serializing against remote AS pins.
     {
         let _as_guard = pcb.as_lock.lock();

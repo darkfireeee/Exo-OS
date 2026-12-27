@@ -268,9 +268,8 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::memory::virt::address_space::KERNEL_AS.init(
             crate::memory::core::types::PhysAddr::new(super::super::read_cr3()),
         );
-        crate::memory::virt::fault::swap_in::register_backend_swap_provider();
 
-        // ── Hardware memory protections (NX / SMEP / SMAP / PKU) ──────────────────────
+        // ── Hardware memory protections (NX / SMEP / SMAP / UMIP) ──────────────────────
         // Enabled after complete memory subsystem init (DOC2 §2.3)
         crate::memory::protection::init();
     } else if mb2_magic == super::memory_map::EXOBOOT_MAGIC_U32 && mb2_info != 0 {
@@ -328,7 +327,6 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::memory::virt::address_space::KERNEL_AS.init(
             crate::memory::core::types::PhysAddr::new(super::super::read_cr3()),
         );
-        crate::memory::virt::fault::swap_in::register_backend_swap_provider();
 
         // Hardware memory protections (NX / SMEP / SMAP)
         crate::memory::protection::init();

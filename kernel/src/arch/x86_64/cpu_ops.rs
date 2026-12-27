@@ -245,7 +245,7 @@ pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
     cpuid_ex(leaf, 0)
 }
 
-// ── SMAP / PKU / CET / VMX / IDTR / MONITOR-MWAIT ───────────────────────────
+// ── SMAP / CET / VMX / IDTR / MONITOR-MWAIT ───────────────────────────
 
 /// Executes `stac` (sets `RFLAGS.AC = 1`).
 ///
@@ -265,22 +265,6 @@ pub unsafe fn stac_raw() {
 pub unsafe fn clac_raw() {
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!("clac", options(nostack, nomem));
-}
-
-/// Writes the PKRU register (`wrpkru`).
-///
-/// # Safety
-/// Requires `CR4.PKE = 1`.
-#[inline(always)]
-pub unsafe fn wrpkru_raw(val: u32) {
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!(
-        "xor ecx, ecx",
-        "xor edx, edx",
-        "wrpkru",
-        in("eax") val,
-        options(nostack, nomem),
-    );
 }
 
 /// Executes Intel CET `WRSSQ [ptr], val`.

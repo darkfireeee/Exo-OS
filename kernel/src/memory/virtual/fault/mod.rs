@@ -6,7 +6,6 @@
 pub mod cow;
 pub mod demand_paging;
 pub mod handler;
-pub mod swap_in;
 
 use crate::memory::core::VirtAddr;
 use crate::memory::virt::vma::VmaDescriptor;

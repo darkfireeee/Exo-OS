@@ -10,6 +10,6 @@ pub mod shared;
 pub mod tree;
 
 pub use cow::{mark_vma_cow};
-pub use descriptor::{FilePages, ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags};
+pub use descriptor::{FilePage, FilePages, ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags};
 pub use operations::find_gap;
 pub use tree::{VmaTree, MAX_VMAS_PER_PROCESS};

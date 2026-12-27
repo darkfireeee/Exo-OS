@@ -34,10 +34,9 @@ use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr, ZoneType, PAG
 /// Allocation routing according to flags:
 ///   - AllocFlags::DMA    → BuddyZone DMA
 ///   - AllocFlags::DMA32  → BuddyZone DMA32
-///   - Default           → BuddyZone Normal (NUMA-preferred)
+///   - Default           → BuddyZone Normal
 pub struct GlobalBuddyAllocator {
-    // One zone per ZoneType per NUMA node
-    // Simplified: array [ZoneType::COUNT] (NUMA node 0 by default for now)
+    // One zone per ZoneType.
     zones: [BuddyZone; 4], // DMA, DMA32, Normal, Movable
     initialized: AtomicBool,
 }
@@ -99,18 +98,6 @@ impl GlobalBuddyAllocator {
         zone.is_some_and(|zone| (zone.phys_start..zone.phys_end).contains(&frame.start_address()))
     }
 
-    /// Allocates near a NUMA node if possible, else anywhere that suits the request.
-    #[cfg(test)]
-    pub fn alloc_on_node(&self, order: usize, flags: AllocFlags, numa_node: u8) -> Result<Frame, AllocError> {
-        let near = zones_for(flags).iter().map(|&zone| &self.zones[zone]).filter(|zone| zone.numa_node == numa_node);
-        for zone in near {
-            if let Ok(frame) = zone.alloc_pages(order, flags) {
-                return Ok(frame);
-            }
-        }
-        self.alloc_pages(order, flags)
-    }
-
     /// Returns total number of free frames across all zones.
     pub fn total_free_frames(&self) -> usize {
         self.zones
@@ -150,7 +137,6 @@ impl GlobalBuddyAllocator {
         let idx = (zone_type.index()).min(3);
         self.zones[idx].init(
             zone_type,
-            0, /* NUMA node 0 */
             phys_start,
             phys_end,
             bitmap_buf,

@@ -20,19 +20,14 @@ pub struct FrameFlags(u16);
 impl FrameFlags {
     /// Free frame (not allocated).
     pub const FREE: FrameFlags = FrameFlags(1 << 0);
-    /// Frame used for DMA (no-cache, no-swap, no-CoW).
-    pub const DMA: FrameFlags = FrameFlags(1 << 3);
     /// Frame locked in RAM (do not swap/migrate).
     pub const PINNED: FrameFlags = FrameFlags(1 << 4);
+    /// A pinned page that its owner has given back: it goes to the machine when it is let go.
+    pub const ORPHAN: FrameFlags = FrameFlags(1 << 5);
     /// Frame that holds the header of a large kernel allocation (`heap/large/vmalloc.rs`).
     pub const HEAP_HEADER: FrameFlags = FrameFlags(1 << 12);
     /// Frame reserved by firmware/BIOS (never allocated).
     pub const RESERVED: FrameFlags = FrameFlags(1 << 13);
-
-    /// Locked DMA frame (combination DMA + PINNED — V-05 / MEM-05).
-    /// Must be set on any frame allocated for DMA and cleared after
-    /// `wait_dma_complete()`. Protects against reclaim and swap.
-    pub const DMA_PINNED: FrameFlags = FrameFlags(Self::DMA.0 | Self::PINNED.0);
 
     #[inline(always)]
     pub const fn contains(self, f: FrameFlags) -> bool {
@@ -91,6 +86,23 @@ impl FrameDescEntry {
     #[inline(always)]
     pub fn clear_flag(&self, f: FrameFlags) {
         self.flags.fetch_and(!f.bits(), Ordering::Relaxed);
+    }
+
+    /// For who frees a page: `true` if it is pinned, and then stays where it is until [`Self::unpin`].
+    #[inline]
+    pub fn keep_if_pinned(&self) -> bool {
+        let is_pinned = self.flags().contains(FrameFlags::PINNED);
+        if is_pinned {
+            self.set_flag(FrameFlags::ORPHAN);
+        }
+        is_pinned
+    }
+
+    /// Lets a page go. `true` if nobody else has it any more: the caller frees it.
+    #[inline]
+    pub fn unpin(&self) -> bool {
+        let both = FrameFlags::PINNED.bits() | FrameFlags::ORPHAN.bits();
+        FrameFlags(self.flags.fetch_and(!both, Ordering::AcqRel)).contains(FrameFlags::ORPHAN)
     }
 
     /// Replaces flags entirely (returns old ones).

@@ -63,7 +63,7 @@ fn a_device_never_gets_memory_that_it_cannot_reach() {
     assert_eq!((low.len() as u64, refusal), (4 * MIB / PAGE, AllocError::OutOfMemory));
     assert!(low.iter().all(|&address| address < 4 * GIB));
     // There is still plenty above, for the others.
-    assert!(machine.alloc_on_node(0, AllocFlags::DMA32, 0).is_err());
+    assert!(machine.alloc_pages(0, AllocFlags::DMA32).is_err());
     assert_eq!(machine.total_free_frames() as u64, 4 * MIB / PAGE);
 }
 
@@ -90,7 +90,7 @@ fn a_small_machine_that_is_full_says_so() {
     let machine = machine(&[(192 * MIB, 193 * MIB)]);
     for flags in [AllocFlags::NONE, AllocFlags::DMA32, AllocFlags::ZEROED] {
         assert_eq!(take_all(machine, flags).1, AllocError::OutOfMemory);
-        assert_eq!(machine.alloc_on_node(0, flags, 0), Err(AllocError::OutOfMemory));
+        assert_eq!(machine.alloc_pages(0, flags), Err(AllocError::OutOfMemory));
     }
     assert_eq!(GlobalBuddyAllocator::new().alloc_pages(0, AllocFlags::NONE), Err(AllocError::NotInitialized));
 }
@@ -105,4 +105,18 @@ fn a_large_block_above_4_gib_is_aligned() {
         machine.free_pages(frame, order).unwrap();
     }
     assert_eq!(machine.total_free_frames(), machine.total_frames());
+}
+
+/// A device may still write in a page that its driver has pinned: whoever frees it, it does not go to somebody else
+/// before it is let go.
+#[test]
+fn a_pinned_page_is_not_given_back() {
+    use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
+    let frame = Frame::containing(PhysAddr::new(0x1_A000_0000));
+    FRAME_DESCRIPTORS.get(frame).set_flag(FrameFlags::PINNED);
+    // There is no allocator here: what reaches it is an error.
+    assert_eq!(super::free_page(frame), Ok(()));
+    assert!(super::free_page(frame).is_ok(), "asked twice, still kept");
+    FRAME_DESCRIPTORS.get(frame).clear_flag(FrameFlags::PINNED);
+    assert!(super::free_page(frame).is_err(), "let go, it goes to the allocator");
 }

@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 
 use crate::exophoenix::stage0;
-use crate::memory::dma::iommu::{AMD_IOMMU, INTEL_VTD};
+use crate::memory::dma::iommu::INTEL_VTD;
 #[cfg(not(test))]
 use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
 use super::IOMMU_DRAIN_CONFIRMED;
@@ -22,11 +22,6 @@ pub(super) fn stage_soft_revoke_iommu() {
             if let Some(nic_dom) = crate::security::exoseal::active_nic_domain_id() {
                 INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
             }
-        }
-    } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
-        // SAFETY: CPL0, AMD-Vi initialized (FIX-19).
-        unsafe {
-            AMD_IOMMU.flush_domain_and_devtab(blocked_domain as u16);
         }
     }
 
@@ -48,11 +43,6 @@ pub(super) fn stage_hard_revoke_iommu(with_drain: bool) {
             if let Some(nic_dom) = crate::security::exoseal::active_nic_domain_id() {
                 INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
             }
-        }
-    } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
-        // SAFETY: CPL0, AMD-Vi INVAL_IOMMU_PAGES + COMPLETION_WAIT (FIX-19).
-        unsafe {
-            AMD_IOMMU.flush_domain_and_devtab(blocked_domain as u16);
         }
     }
 }

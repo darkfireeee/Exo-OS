@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::idt;
 use crate::exophoenix::{golden_mirror, stage0};
-use crate::memory::dma::iommu::{AMD_IOMMU, INTEL_VTD};
+use crate::memory::dma::iommu::INTEL_VTD;
 use crate::syscall::errno::EIO;
 
 use super::nic::run_nic_vtd_adversarial_suite;
@@ -251,8 +251,6 @@ pub extern "C" fn phoenix_inject_dma_iommu_stress(victim_pid: u64) -> i64 {
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked as u16, 0);
         }
-    } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
-        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     if !golden_mirror::sentinel_is_intact() {

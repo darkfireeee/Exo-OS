@@ -15,18 +15,15 @@
 //   lifecycle/  — create, fork, exec, exit, wait, reap
 //   thread/     — creation
 //   signal/     — delivery, handler, mask, queue, default  ← moved from scheduler/
-//   state/      — state machine, wakeup (DmaWakeupHandler impl)
 //   oom.rs      — who dies when user memory runs out
 //
 // INIT SEQUENCE (global step 20):
 //   1. core::pid::init()
 //   2. core::registry::init()
 //   3. lifecycle::reap::init_reaper()
-//   4. state::wakeup::register_with_dma()
 //
 // ABSOLUTE RULES:
 //   • PROC-01: exec() via abstract ElfLoader trait
-//   • PROC-02: DmaWakeupHandler impl in state/wakeup.rs
 //   • PROC-03: signal/ managed entirely here
 //   • PROC-04: signal_pending WRITTEN by process/signal/, READ by scheduler
 //   • PROC-05: ProcessThread TCB ≤ 256 additional bytes
@@ -43,7 +40,6 @@ pub mod core;
 pub mod lifecycle;
 pub mod oom;
 pub mod signal;
-pub mod state;
 pub mod thread;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -83,7 +79,6 @@ pub unsafe fn init(params: &ProcessInitParams) {
     self::core::pid::init(params.max_pids, params.max_tids);
     self::core::registry::init(params.max_pids);
     self::lifecycle::reap::init_reaper();
-    self::state::wakeup::register_with_dma();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

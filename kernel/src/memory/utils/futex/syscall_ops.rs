@@ -27,7 +27,6 @@ pub enum FutexError {
     ValueMismatch,
     Interrupted,
     Timeout,
-    NoMemory,
 }
 
 impl FutexError {
@@ -38,7 +37,6 @@ impl FutexError {
             FutexError::ValueMismatch => -11, // EAGAIN
             FutexError::Interrupted => -4,    // EINTR
             FutexError::Timeout => -110,      // ETIMEDOUT
-            FutexError::NoMemory => -12,      // ENOMEM
         }
     }
 }
@@ -102,7 +100,8 @@ fn resolve_user_futex_key(uaddr: u64, is_private: bool) -> Result<(u64, u64), Fu
     }
     let (_, phys) = crate::syscall::validation::resolve_user_read_u32_and_phys(uaddr)
         .map_err(|_| FutexError::InvalidAddr)?;
-    if is_private {
+    // Private memory keeps its program, not its frame: after a `fork`, a write gives it another one.
+    if is_private || !crate::memory::virt::mmap::is_shared_here(uaddr) {
         let pid = crate::syscall::validation::current_user_pid().unwrap_or(0);
         Ok((private_space_id(pid), uaddr))
     } else {

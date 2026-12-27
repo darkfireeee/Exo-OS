@@ -15,6 +15,7 @@ use crate::memory::virt::vma::{
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
@@ -31,33 +32,6 @@ pub fn random_slide() -> u64 {
     (crate::security::crypto::rng_u64() & 0x0FFF_FFFF) * PAGE_SIZE as u64
 }
 
-/// Statistics of user address space.
-pub struct UserAsStats {
-    pub page_faults: AtomicU64,
-    pub cow_breaks: AtomicU64,
-    pub mmap_calls: AtomicU64,
-    pub munmap_calls: AtomicU64,
-    pub vma_count: AtomicU64,
-}
-
-impl Default for UserAsStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl UserAsStats {
-    pub const fn new() -> Self {
-        UserAsStats {
-            page_faults: AtomicU64::new(0),
-            cow_breaks: AtomicU64::new(0),
-            mmap_calls: AtomicU64::new(0),
-            munmap_calls: AtomicU64::new(0),
-            vma_count: AtomicU64::new(0),
-        }
-    }
-}
-
 /// Address space of a user process.
 pub struct UserAddressSpace {
     inner: Mutex<UserAsInner>,
@@ -67,7 +41,8 @@ pub struct UserAddressSpace {
     remote_refs: AtomicU32,
     /// Processes that have this memory: more than one after `clone(CLONE_VM)`. The last one frees it.
     owners: AtomicU32,
-    pub stats: UserAsStats,
+    /// Bytes of all the areas: what `RLIMIT_AS` bounds, without a walk.
+    mapped: AtomicU64,
     pml4_phys: PhysAddr,
     /// Associated process ID (for targeted TLB shootdown).
     pub pid: u64,
@@ -102,7 +77,7 @@ impl UserAddressSpace {
             pt_lock: Mutex::new(()),
             remote_refs: AtomicU32::new(0),
             owners: AtomicU32::new(1),
-            stats: UserAsStats::new(),
+            mapped: AtomicU64::new(0),
             pml4_phys,
             pid,
             heap_start: AtomicU64::new(0),
@@ -113,6 +88,10 @@ impl UserAddressSpace {
     /// Physical address of this space's PML4.
     pub fn pml4_phys(&self) -> PhysAddr {
         self.pml4_phys
+    }
+
+    pub fn mapped_bytes(&self) -> u64 {
+        self.mapped.load(Ordering::Relaxed)
     }
 
     /// One more process has this memory.
@@ -312,18 +291,24 @@ impl UserAddressSpace {
         inner.vma_tree.for_each_mut(mark_vma_cow);
     }
 
+    /// The areas that a `fork` does not give to the child.
+    pub fn uncopied_areas(&self) -> Vec<(VirtAddr, VirtAddr)> {
+        let inner = self.inner.lock();
+        let kept = inner.vma_tree.iter().filter(|vma| vma.flags.contains(VmaFlags::DONTCOPY));
+        kept.map(|vma| (vma.start, vma.end)).collect()
+    }
+
     /// Clones internal metadata from parent to fork() child.
     pub fn clone_inner_for_fork(&self, child: &UserAddressSpace) -> bool {
         let src = self.inner.lock();
         let Some(cloned_tree) = src.vma_tree.clone_for_fork() else {
             return false;
         };
-        let cloned_count = cloned_tree.len() as u64;
+        child.mapped.store(cloned_tree.iter().map(|vma| vma.size() as u64).sum(), Ordering::Relaxed);
 
         let mut dst = child.inner.lock();
         dst.vma_tree = cloned_tree;
         dst.mmap_hint = src.mmap_hint;
-        child.stats.vma_count.store(cloned_count, Ordering::Relaxed);
         true
     }
 
@@ -334,9 +319,11 @@ impl UserAddressSpace {
     /// yields ownership to the VmaTree.
     pub unsafe fn insert_vma(&self, vma: *mut VmaDescriptor) -> bool {
         let mut inner = self.inner.lock();
+        // SAFETY: a descriptor that the caller gives, not in any tree yet.
+        let size = unsafe { (*vma).size() } as u64;
         let result = inner.vma_tree.insert(vma);
         if result {
-            self.stats.vma_count.fetch_add(1, Ordering::Relaxed);
+            self.mapped.fetch_add(size, Ordering::Relaxed);
         }
         result
     }
@@ -345,8 +332,9 @@ impl UserAddressSpace {
     pub fn remove_vma(&self, start: VirtAddr) -> Option<*mut VmaDescriptor> {
         let mut inner = self.inner.lock();
         let result = inner.vma_tree.remove(start);
-        if result.is_some() {
-            self.stats.vma_count.fetch_sub(1, Ordering::Relaxed);
+        if let Some(vma) = result {
+            // SAFETY: just out of the tree, and still there.
+            self.mapped.fetch_sub(unsafe { (*vma).size() } as u64, Ordering::Relaxed);
         }
         result
     }
@@ -374,7 +362,6 @@ impl UserAddressSpace {
         match (has_left, has_right) {
             (false, false) => {
                 let ptr = inner.vma_tree.remove(v_start).ok_or(true)?;
-                self.stats.vma_count.fetch_sub(1, Ordering::Relaxed);
                 // SAFETY: `remove` transfers descriptor ownership out of the tree.
                 let _ = unsafe { Box::from_raw(ptr) };
             }
@@ -411,24 +398,28 @@ impl UserAddressSpace {
                     let _ = unsafe { Box::from_raw(right_ptr) };
                     return Err(true);
                 }
-                self.stats.vma_count.fetch_add(1, Ordering::Relaxed);
             }
         }
 
+        self.mapped.fetch_sub(removed.size() as u64, Ordering::Relaxed);
         Ok(Some(removed))
     }
 
     /// Forgets every area: the process has ended. The shared pages that nobody else has go back to the machine.
     pub fn forget_areas(&self) {
         let areas = core::mem::take(&mut self.inner.lock().vma_tree);
-        self.stats.vma_count.store(0, Ordering::Relaxed);
+        self.mapped.store(0, Ordering::Relaxed);
         drop(areas);
     }
 
     /// Pages shared with others that the end of this process would help to free.
     pub fn shared_pages(&self) -> u64 {
         let inner = self.inner.lock();
-        let share = |vma: &VmaDescriptor| vma.pages.as_ref().map_or(0, |pages| pages.used() / Arc::strong_count(pages) as u64);
+        let share = |vma: &VmaDescriptor| {
+            let anonymous = vma.pages.as_ref().map_or(0, |pages| pages.used() / Arc::strong_count(pages) as u64);
+            let of_files = vma.file.as_ref().map_or(0, |file| file.held_pages() / Arc::strong_count(file) as u64);
+            anonymous + of_files
+        };
         inner.vma_tree.iter().map(share).sum()
     }
 
@@ -556,7 +547,6 @@ impl UserAddressSpace {
         }
 
         if added > 0 {
-            self.stats.vma_count.fetch_add(added as u64, Ordering::Relaxed);
         }
 
         Ok(Some((sub_start, sub_end, effective_page_flags, is_shared)))
@@ -573,10 +563,5 @@ impl UserAddressSpace {
             USER_START,
             USER_END,
         )
-    }
-
-    /// Increments page faults counter.
-    pub fn record_fault(&self) {
-        self.stats.page_faults.fetch_add(1, Ordering::Relaxed);
     }
 }

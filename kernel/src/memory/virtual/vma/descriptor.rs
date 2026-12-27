@@ -5,9 +5,8 @@
 // Layer 0 — no external dependency except `spin`.
 
 use super::shared::SharedPages;
-use crate::memory::core::{PageFlags, VirtAddr};
+use crate::memory::core::{Frame, PageFlags, VirtAddr};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VMA FLAGS
@@ -42,6 +41,10 @@ impl VmaFlags {
     pub const COPY_OF_FILE: VmaFlags = VmaFlags(1 << 20);
     /// That copy could be written: it may not be what is in the file any more.
     pub const CHANGED_COPY: VmaFlags = VmaFlags(1 << 21);
+    /// Made by the memory server for the program.
+    pub const BY_MEMORY_SERVER: VmaFlags = VmaFlags(1 << 22);
+    /// A surface that the display server has granted to the program.
+    pub const BY_DISPLAY_SERVER: VmaFlags = VmaFlags(1 << 23);
 
     pub const fn contains(self, other: VmaFlags) -> bool {
         (self.0 & other.0) == other.0
@@ -78,10 +81,28 @@ impl core::fmt::Debug for VmaFlags {
     }
 }
 
+/// The answer for a page of a shared mapping of a file that was not there from the start.
+pub enum FilePage {
+    Here(Frame),
+    /// The file ends before: the program may not touch this.
+    PastTheEnd,
+    NoMemory,
+}
+
 /// What a file shows in memory. It is kept as long as an area shows it.
 pub trait FilePages: Send + Sync {
     /// Writes a whole page: what the file has at `offset`, and zeros after its end.
     fn fill(&self, offset: u64, page: &mut [u8; crate::memory::core::PAGE_SIZE]);
+
+    /// The page at `offset` that everybody who maps the file sees. `give` provides a page full of zeros.
+    fn shared_page(&self, _offset: u64, _give: &dyn Fn() -> Option<Frame>) -> FilePage {
+        FilePage::PastTheEnd
+    }
+
+    /// Pages that this mapping makes the machine keep.
+    fn held_pages(&self) -> u64 {
+        0
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -150,11 +171,6 @@ pub struct VmaDescriptor {
     /// Where the pages of a `Shared` area come from. `None`: from a file, which has them all.
     pub pages: Option<Arc<SharedPages>>,
 
-    // ── Statistics ──────────────────────────────────────────────────────────
-    pub pages_resident: AtomicU32,
-    pub pages_swapped: AtomicU32,
-    pub page_faults: AtomicU64,
-    pub cow_breaks: AtomicU32,
 
     // ── AVL tree (internal links) ────────────────────────────────────────────
     /// Next node (ascending address order).
@@ -188,10 +204,6 @@ impl VmaDescriptor {
             file: None,
             file_offset: 0,
             pages: None,
-            pages_resident: AtomicU32::new(0),
-            pages_swapped: AtomicU32::new(0),
-            page_faults: AtomicU64::new(0),
-            cow_breaks: AtomicU32::new(0),
             rb_left: core::ptr::null_mut(),
             rb_right: core::ptr::null_mut(),
             rb_height: 1,
@@ -217,17 +229,7 @@ impl VmaDescriptor {
         addr.as_u64() >= self.start.as_u64() && addr.as_u64() < self.end.as_u64()
     }
 
-    /// Increments the page fault counter.
-    #[inline]
-    pub fn record_fault(&self) {
-        self.page_faults.fetch_add(1, Ordering::Relaxed);
-    }
 
-    /// Increments the CoW break counter.
-    #[inline]
-    pub fn record_cow_break(&self) {
-        self.cow_breaks.fetch_add(1, Ordering::Relaxed);
-    }
 
     /// True if a write here is seen by other address spaces. The pages of a program
     /// (`File`) are not: each process loads its own.
@@ -290,16 +292,7 @@ impl VmaDescriptor {
 
     /// Clone only the VMA metadata, resetting intrusive tree links.
     pub fn clone_metadata(&self) -> Self {
-        let cloned = self.part(self.start, self.end);
-        cloned.pages_resident.store(
-            self.pages_resident.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        cloned.pages_swapped.store(
-            self.pages_swapped.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        cloned
+        self.part(self.start, self.end)
     }
 }
 

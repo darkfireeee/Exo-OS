@@ -15,11 +15,12 @@ use super::records::{
     MMIO_MAP_TABLE, MmioRecord, align_down, align_up, ranges_overlap, user_as_for_pid,
 };
 
-fn mmio_page_flags_for(phys: PhysAddr, size: usize) -> PageFlags {
+pub(super) fn mmio_page_flags_for(phys: PhysAddr, size: usize) -> PageFlags {
     let mut flags = PageFlags::PRESENT
         | PageFlags::WRITABLE
         | PageFlags::USER
-        | PageFlags::NO_EXECUTE;
+        | PageFlags::NO_EXECUTE
+        | PageFlags::PINNED;
     // For the display framebuffer, enable Write-Combining (PAT index 7)
     // to dramatically increase display throughput without saturating the QEMU MMIO bus.
     if crate::arch::x86_64::framebuffer_early::user_framebuffer_contains(phys.as_u64(), size as u64) {
@@ -48,7 +49,11 @@ fn unmap_mmio_record(record: MmioRecord) {
         return;
     };
 
-    if let Some(vma_ptr) = user_as.remove_vma(VirtAddr::new(record.map_base)) {
+    let map_base = VirtAddr::new(record.map_base);
+    if user_as.with_vma(map_base, |area| area.backing != VmaBacking::Device) != Some(false) {
+        return;
+    }
+    if let Some(vma_ptr) = user_as.remove_vma(map_base) {
         // SAFETY: remove_vma transfers ownership of vma_ptr (from Box::into_raw)
         // to us; single free.
         let _ = unsafe { Box::from_raw(vma_ptr) };

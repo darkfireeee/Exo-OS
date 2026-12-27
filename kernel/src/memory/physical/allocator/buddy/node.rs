@@ -4,7 +4,6 @@
 //! and alignment/address translation management via physmap.
 
 use core::ptr::null_mut;
-use core::sync::atomic::AtomicUsize;
 use crate::memory::core::{PAGE_SIZE, PhysAddr};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -99,8 +98,6 @@ impl FreeNode {
 pub struct BuddyOrderLevel {
     /// Sentinel head (empty node — next/prev point to itself if empty).
     pub head: FreeNode,
-    /// Number of free blocks at this order.
-    pub count: AtomicUsize,
 }
 
 impl Default for BuddyOrderLevel {
@@ -118,7 +115,6 @@ impl BuddyOrderLevel {
                 order: 0,
                 _pad: [0; 7],
             },
-            count: AtomicUsize::new(0),
         }
     }
 

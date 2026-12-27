@@ -1,6 +1,5 @@
 //! `munmap` and batched synchronous SMP TLB shootdown + frame reclaim.
 
-use core::sync::atomic::Ordering;
 
 use crate::memory::core::{VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::UserAddressSpace;
@@ -38,8 +37,6 @@ pub fn do_munmap_range_in_as(
     if end_raw > crate::memory::core::layout::USER_END.as_u64() {
         return Err(MmapError::InvalidAddress);
     }
-
-    user_as.stats.munmap_calls.fetch_add(1, Ordering::Relaxed);
 
     let range_end = VirtAddr::new(end_raw);
     let mut cursor = addr;

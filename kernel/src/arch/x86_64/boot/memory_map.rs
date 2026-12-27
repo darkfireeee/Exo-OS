@@ -14,7 +14,7 @@
 //      a. init_phase1_bitmap(total_phys_start, total_phys_end)
 //      b. For each `Usable` region in E820:
 //         init_phase2_free_region(start, end)
-//   3. init_phase3_slab_slub()         — after physmap
+//   3. init_phase3_slub()              — after physmap
 //   4. init_phase4_numa(nodes_mask)    — after ACPI topology
 //   5. KernelAddressSpace::init()      — kernel PML4
 //   6. memory_iface::init_memory_integration() — IPI TLB sender
@@ -25,7 +25,7 @@ use crate::memory::core::AllocError;
 use crate::memory::core::{AllocFlags, Frame, PageFlags, PhysAddr, ZoneType, HUGE_PAGE_SIZE, PAGE_SIZE, ZONE_DMA32_END};
 use crate::memory::physical::allocator::{
     init_phase1_bitmap, init_phase2_free_region, init_phase2b_buddy_free_region,
-    init_phase3_slab_slub, init_phase4_numa, register_slab_page_provider, SlabPageProvider, BOOTSTRAP_BITMAP, BUDDY,
+    init_phase3_slub, BOOTSTRAP_BITMAP, BUDDY,
 };
 use crate::memory::physical::frame::descriptor::{FrameDescriptorTable, FRAME_DESCRIPTORS};
 use crate::memory::virt::page_table::{
@@ -37,27 +37,6 @@ const _: () = assert!(
         >= crate::arch::constants::PHYSMAP_INITIAL_COVERAGE_BYTES,
     "physmap must cover at least CORR-76 initial memory"
 );
-
-// ─────────────────────────────────────────────────────────────────────────────
-// PHYSICAL PAGE PROVIDER FOR SLAB (bootstrap)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Implementation of SlabPageProvider using buddy as soon as ready,
-/// with bootstrap bitmap fallback only if buddy is not yet initialized.
-///
-/// This prevents SLUB and vmalloc from allocating in parallel across two
-/// independent physical pools once boot advances.
-struct KernelSlabProvider;
-
-// SAFETY: KernelSlabProvider is a ZST; the invoked physical backends are
-// each thread-safe according to their internal invariants.
-unsafe impl Sync for KernelSlabProvider {}
-
-impl SlabPageProvider for KernelSlabProvider {
-}
-
-/// Static provider instance ('static lifetime required by slab).
-static KERNEL_SLAB_PROVIDER: KernelSlabProvider = KernelSlabProvider;
 
 struct BootPageTableAllocator;
 
@@ -377,11 +356,7 @@ unsafe fn init_from_regions(regions: impl Iterator<Item = (u64, u64, MemoryRegio
     each_free(ram_end, Some(place), &mut |start, end| unsafe { init_phase2b_buddy_free_region(PhysAddr::new(start), PhysAddr::new(end)) });
     assert!(BUDDY.total_free_frames() > 0, "no free memory");
 
-    // It uses the zones, and only falls back to the bitmap of the boot before they are ready.
-    register_slab_page_provider(&KERNEL_SLAB_PROVIDER as *const dyn SlabPageProvider);
-    init_phase3_slab_slub();
-    const FIRST_NODE: u8 = 1;
-    init_phase4_numa(FIRST_NODE);
+    init_phase3_slub();
 }
 
 /// Calls `f` with each part of `start..end` that no range of `taken` touches, in whole pages.

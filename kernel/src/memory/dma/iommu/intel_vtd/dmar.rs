@@ -123,9 +123,9 @@ impl DmarRmrrRegion {
 /// Result of parsing a raw ACPI `DMAR` table slice.
 #[derive(Clone, Copy, Debug)]
 pub struct ParsedDmarTable {
-    /// Effective host address width in bits (`HAW + 1`).
+    /// Effective host address width in bits (`HAW + 1`): checked by the tests of the parser.
+    #[cfg(test)]
     pub host_address_width: u8,
-    pub flags: u8,
     pub drhds: [Option<DmarDrhdEntry>; MAX_DRHD],
     pub drhd_count: usize,
     pub rmrrs: [Option<DmarRmrrRegion>; MAX_RMRR],
@@ -134,10 +134,10 @@ pub struct ParsedDmarTable {
 }
 
 impl ParsedDmarTable {
-    const fn empty(host_address_width: u8, flags: u8) -> Self {
+    const fn empty() -> Self {
         Self {
-            host_address_width,
-            flags,
+            #[cfg(test)]
+            host_address_width: 0,
             drhds: [None; MAX_DRHD],
             drhd_count: 0,
             rmrrs: [None; MAX_RMRR],
@@ -279,9 +279,11 @@ where
         return Err(DmaError::InvalidParams);
     }
 
-    let host_address_width = slice[36].saturating_add(1);
-    let flags = slice[37];
-    let mut parsed = ParsedDmarTable::empty(host_address_width, flags);
+    let mut parsed = ParsedDmarTable::empty();
+    #[cfg(test)]
+    {
+        parsed.host_address_width = slice[36].saturating_add(1);
+    }
 
     let mut off = 48usize;
     while off < declared_len {

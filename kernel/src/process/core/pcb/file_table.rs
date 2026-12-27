@@ -82,6 +82,11 @@ impl OpenFileTable {
         })
     }
 
+    /// `RLIMIT_NOFILE`: what is open above stays, nothing new goes there.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.fd_limit = limit;
+    }
+
     /// Installs the stdin/stdout/stderr triplet.
     pub fn install_std_fds(&mut self, stdin: u64, stdout: u64, stderr: u64) {
         self.descriptors[0] = Some(FileDescriptor {
@@ -165,7 +170,7 @@ impl OpenFileTable {
             }
         }
         // Rescan from 0 in case there are gaps before start.
-        for idx in 3..start {
+        for idx in 3..start.min(limit) {
             if idx < self.descriptors.len() && self.descriptors[idx].is_none() {
                 self.descriptors[idx] = Some(FileDescriptor {
                     fd: idx as i32,

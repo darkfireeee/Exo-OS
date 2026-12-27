@@ -16,7 +16,9 @@ use super::super::{
     blob_exec_policy_flags, fd, get_memfd_seals, inode_from_blob_id, is_pseudo_blob, removable,
     resolve_fd, rights,
 };
-use super::blobs::{copy_blob_to_user, ensure_blob_exists};
+use super::blobs::{blob_len, copy_blob_to_user, ensure_blob_exists};
+use crate::memory::physical::allocator::buddy;
+use crate::memory::AllocFlags;
 use super::shared::{
     PagesInUse, get_or_alloc_shared_blob_frame, let_go_of_unused_pages, sync_shared_frames_to_blob,
 };
@@ -89,6 +91,12 @@ fn verify_file_exec_mapping(blob_id: &BlobId, prot: u32, pid: u32) -> Result<(),
     Ok(())
 }
 
+/// Refuses, before anything is done, what would take the pages of the kernel.
+fn room_for(pages: u64) -> Result<(), crate::memory::virt::mmap::MmapError> {
+    let is_there = crate::process::oom::has_room_for(pages);
+    is_there.then_some(()).ok_or(crate::memory::virt::mmap::MmapError::AllocFailed)
+}
+
 /// Maps a file or `memfd` descriptor into the current process's virtual address space.
 pub fn fs_mmap_file(
     addr: u64,
@@ -142,16 +150,25 @@ pub fn fs_mmap_file(
         return Err(MmapError::InvalidAddress);
     }
 
-    let n_pages = (len + 4095) / 4096;
+    let n_pages = len.div_ceil(4096) as u64;
+    let file_len = blob_len(&entry.blob_id).map_err(|_| MmapError::AllocFailed)? as u64;
     if flags & 0x01 != 0 {
+        let_go_of_unused_pages();
+        let at_once = PagesInUse::at_once(n_pages, off / 4096, file_len);
+        room_for(at_once)?;
         let mut frames = Vec::new();
         frames
-            .try_reserve_exact(n_pages)
+            .try_reserve_exact(at_once as usize)
             .map_err(|_| MmapError::AllocFailed)?;
-        let_go_of_unused_pages();
-        let mut in_use = PagesInUse { blob: entry.blob_id, first: off / 4096, count: 0 };
-        for i in 0..n_pages {
-            frames.push(get_or_alloc_shared_blob_frame(entry.blob_id, in_use.first + i as u64, pid)?);
+        let mut in_use = PagesInUse { blob: entry.blob_id, first: off / 4096, count: 0, later: Default::default(), mapper: pid };
+        // The last pages belong to the kernel.
+        let give = || {
+            crate::process::oom::user_page_available()
+                .then(|| buddy::alloc_pages(0, AllocFlags::ZEROED).ok())
+                .flatten()
+        };
+        for i in 0..at_once {
+            frames.push(get_or_alloc_shared_blob_frame(entry.blob_id, in_use.first + i, pid, &give)?);
             in_use.count += 1;
         }
         let in_use = alloc::sync::Arc::try_new(in_use).map_err(|_| MmapError::AllocFailed)?;
@@ -166,6 +183,8 @@ pub fn fs_mmap_file(
     // then apply strict requested protections (`PROT_NONE` / `PROT_READ` / `PROT_READ|PROT_EXEC`).
     sync_shared_frames_to_blob(&entry.blob_id).map_err(|_| MmapError::AllocFailed)?;
     ensure_blob_exists(entry.blob_id).map_err(|_| MmapError::AllocFailed)?;
+    // What the file holds is copied now.
+    room_for(n_pages.min(file_len.saturating_sub(off).div_ceil(4096)))?;
     let temp_prot = prot | 0x2; // Ensure writable during initial file copy
     let va = do_mmap(addr, len, temp_prot & 0x3, flags | 0x20, -1, 0)?;
     // An unreadable file must not look like a file full of zeros.

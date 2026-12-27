@@ -4,7 +4,7 @@
 //! The page fault handler calls [`relieve`]. While the victim dies, the program that asked runs
 //! its instruction again: it goes on as soon as there is a free page.
 
-use super::core::pcb::{ProcessControlBlock, ProcessState};
+use super::core::pcb::{limits, ProcessControlBlock, ProcessState};
 use super::core::pid::{Pid, TID_ALLOCATOR};
 use super::core::registry::PROCESS_REGISTRY;
 use super::signal::default::Signal;
@@ -41,6 +41,12 @@ pub fn user_page_available() -> bool {
     stats::free_pages() > kernel_reserve_pages()
 }
 
+/// True if a call may take `pages` pages at once: to be asked before anything is done. The tests of this computer
+/// have no memory of their own to count.
+pub fn has_room_for(pages: u64) -> bool {
+    cfg!(test) || pages == 0 || (stats::free_pages().saturating_sub(kernel_reserve_pages()) as u64) >= pages
+}
+
 /// Asks for a page to finish a system call. The call cannot wait for a victim to die: it may take
 /// half of the reserve, and memory is freed behind it.
 pub fn page_for_system_call() -> bool {
@@ -71,8 +77,14 @@ pub fn may_create_thread(parent: &ProcessControlBlock) -> bool {
     if service_class_of(parent.pid) != ServiceClass::Unknown {
         return true;
     }
+    let user = parent.get_creds().uid;
+    // `RLIMIT_NPROC`: what the program has allowed itself, and with it all that its user runs.
+    let own_limit = u32::try_from(parent.limit_of(limits::RLIMIT_NPROC)).ok();
+    if own_limit.is_some_and(|limit| threads_of_user(user, limit) >= limit) {
+        return false;
+    }
     // Usually nobody has many: nothing to count.
-    let has_many = TID_ALLOCATOR.current_count() >= MANY && threads_of_user(parent.get_creds().uid) >= MANY;
+    let has_many = TID_ALLOCATOR.current_count() >= MANY && threads_of_user(user, MANY) >= MANY;
     if has_many {
         TID_ALLOCATOR.has_room(FOR_SERVICES + FOR_THE_OTHERS) && stats::free_pages() > stats::total_pages() / 4
     } else {
@@ -83,14 +95,14 @@ pub fn may_create_thread(parent: &ProcessControlBlock) -> bool {
 /// From there on, a user has many threads.
 const MANY: u32 = 256;
 
-/// Threads of the programs of a user, up to [`MANY`]. Services count for nobody.
-fn threads_of_user(uid: u32) -> u32 {
+/// Threads of the programs of a user: it stops counting at `most`. Services count for nobody.
+fn threads_of_user(uid: u32, most: u32) -> u32 {
     let mut count = 0;
     PROCESS_REGISTRY.find(|pcb| {
         if pcb.get_creds().uid == uid && service_class_of(pcb.pid) == ServiceClass::Unknown {
             count += pcb.thread_count.load(Ordering::Relaxed).max(1);
         }
-        (count >= MANY).then_some(())
+        (count >= most).then_some(())
     });
     count
 }

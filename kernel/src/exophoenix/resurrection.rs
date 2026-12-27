@@ -11,7 +11,7 @@ use crate::arch::x86_64::exceptions::ExceptionFrame;
 #[cfg(exophoenix_resurrection_test)]
 use crate::exophoenix::forge;
 use crate::exophoenix::{ssr, stage0, PhoenixState, PHOENIX_STATE};
-use crate::memory::dma::iommu::{AMD_IOMMU, INTEL_VTD};
+use crate::memory::dma::iommu::INTEL_VTD;
 
 #[cfg(exophoenix_resurrection_test)]
 static TEST_ARMED: AtomicBool = AtomicBool::new(false);
@@ -59,8 +59,6 @@ fn lock_iommu_for_handoff() {
                 INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
             }
         }
-    } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
-        core::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 

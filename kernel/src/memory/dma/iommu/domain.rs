@@ -33,8 +33,6 @@ pub enum DomainType {
     Identity = 0,
     /// Full translation via IOMMU page tables.
     Translated = 1,
-    /// Partial translation (host + selective passthrough).
-    Hybrid = 2,
     /// Blocked domain: all DMA accesses are denied.
     Blocked = 3,
     /// IOVA == PhysAddr, but only for the memory that was given (`drivers/iommu/confine.rs`).
@@ -73,25 +71,6 @@ impl PciBdf {
 // ─────────────────────────────────────────────────────────────────────────────
 // IOMMU DOMAIN
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// IOMMU domain statistics.
-pub struct DomainStats {
-    pub mappings_created: AtomicU64,
-    pub mappings_freed: AtomicU64,
-    pub page_faults: AtomicU64,
-    pub tlb_invalidations: AtomicU64,
-}
-
-impl DomainStats {
-    const fn new() -> Self {
-        DomainStats {
-            mappings_created: AtomicU64::new(0),
-            mappings_freed: AtomicU64::new(0),
-            page_faults: AtomicU64::new(0),
-            tlb_invalidations: AtomicU64::new(0),
-        }
-    }
-}
 
 /// Maximum number of disjoint coalesced free IOVA ranges tracked per domain (no heap).
 const MAX_IOVA_FREE_RANGES: usize = 128;
@@ -229,8 +208,6 @@ pub struct IommuDomain {
     pub device_count: AtomicU32,
     /// BDF devices attached to this domain.
     devices: Mutex<[Option<PciBdf>; MAX_DEVICES_PER_DOMAIN]>,
-    /// Statistics.
-    pub stats: DomainStats,
     /// High-water mark of the IOVA bump counter in this domain.
     pub iova_counter: AtomicU64,
     /// Coalescing IOVA pool (protected against overflow & exhaustion across respawns).
@@ -251,7 +228,6 @@ impl IommuDomain {
             active: AtomicBool::new(true),
             device_count: AtomicU32::new(0),
             devices: Mutex::new([None; MAX_DEVICES_PER_DOMAIN]),
-            stats: DomainStats::new(),
             iova_counter: AtomicU64::new(0),
             iova_pool: Mutex::new(IovaPoolState::new(0)),
             iova_base: 0,
@@ -273,7 +249,6 @@ impl IommuDomain {
             active: AtomicBool::new(false),
             device_count: AtomicU32::new(0),
             devices: Mutex::new([None; MAX_DEVICES_PER_DOMAIN]),
-            stats: DomainStats::new(),
             iova_counter: AtomicU64::new(iova_base),
             iova_pool: Mutex::new(IovaPoolState::new(iova_base)),
             iova_base,

@@ -441,6 +441,19 @@ fn limits_hold() -> Answer {
         let theirs = child(|| i32::from(call(SYS_OPEN, c"/dev/null".as_ptr() as u64, O_RDONLY, 0) >= 0)).map(wait);
         if opened > 64 { 2 } else if found != limit { 3 } else if theirs != Ok(0) { 4 } else { 0 }
     })?;
+    ends_with("RLIMIT_NPROC", 0, || {
+        const NPROC: u64 = 6;
+        let limit = [1u64; 2];
+        if call(SYS_SETRLIMIT, NPROC, limit.as_ptr() as u64, 0) != 0 {
+            return 1;
+        }
+        // Its user runs this one already, and the shell.
+        let made = child(|| 0).map(wait).is_ok();
+        let raised = [2u64; 2];
+        let is_root = call(SYS_GETEUID, 0, 0, 0) == 0;
+        let may_raise = call(SYS_SETRLIMIT, NPROC, raised.as_ptr() as u64, 0) == 0;
+        if made { 2 } else if may_raise && !is_root { 3 } else { 0 }
+    })?;
     ends_with("RLIMIT_AS", 0, || {
         let limit = [256u64 << 20; 2];
         // Either it is kept, or the program is told that it is not.

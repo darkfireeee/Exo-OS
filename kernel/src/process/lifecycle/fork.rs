@@ -642,6 +642,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     // FIX-25: Inherit NO_NEW_PRIVS and NO_DUMP across fork (pdeathsig stays 0).
     let inherited_sec_flags = parent_pcb.flags.load(Ordering::Acquire)
         & (process_flags::NO_NEW_PRIVS | process_flags::NO_DUMP);
+    child_pcb.limits.copy_from(&parent_pcb.limits);
 
     // Mark FORKED + inherited security flags.
     child_pcb.flags.fetch_or(

@@ -247,6 +247,11 @@ pub fn sys_mremap(
         Err(e) => return e.to_kernel_errno() as i64,
     }
 
+    // All that is copied gets pages, here and there: one call does not take those of the kernel.
+    if !crate::process::oom::has_room_for(old_len.min(new_len).div_ceil(PAGE as usize) as u64) {
+        return ENOMEM;
+    }
+
     let (hint, mmap_flags) = if flags & MREMAP_FIXED != 0 {
         (new_addr, MAP_PRIVATE_ANON | MAP_FIXED)
     } else {
