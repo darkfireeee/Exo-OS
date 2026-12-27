@@ -12,7 +12,6 @@ pub mod blob_id;
 pub mod constants;
 pub mod error;
 pub mod flags;
-pub mod rights;
 pub mod types;
 pub mod version;
 // DAG-01: internal timestamping abstraction (replaces arch::time)

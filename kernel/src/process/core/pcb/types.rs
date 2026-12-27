@@ -37,8 +37,6 @@ pub enum ProcessState {
     Creating = 0,
     /// At least one active thread.
     Running = 1,
-    /// All threads blocked.
-    Sleeping = 2,
     /// Stopped via SIGSTOP (all threads Stopped).
     Stopped = 3,
     /// exit() called, waiting for waitpid() from parent.

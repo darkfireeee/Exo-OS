@@ -1,4 +1,4 @@
-//! Synchronized ExoFS open-object FD table (`ObjectFdTable`, `OBJECT_TABLE`, `OBJECT_LIFECYCLE_LOCK`).
+//! Synchronized ExoFS open-object FD table (`ObjectFdTable`, `OBJECT_TABLE`).
 //!
 //! Extracted from `exofs/syscall/object_fd/mod.rs` so `mod.rs` remains a pure wiring facade.
 
@@ -10,9 +10,6 @@ use super::flags as open_flags;
 use super::table_inner::ObjectFdTableInner;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use crate::scheduler::sync::spinlock::SpinLock;
-
-pub static OBJECT_LIFECYCLE_LOCK: SpinLock<()> = SpinLock::new(());
 
 pub struct ObjectFdTable {
     inner: UnsafeCell<ObjectFdTableInner>,
@@ -320,6 +317,7 @@ impl ObjectFdTable {
         r
     }
 
+    #[cfg(test)]
     pub fn open_count(&self) -> u32 {
         self.acquire();
         let n = unsafe { &*self.inner.get() }.open_count();
@@ -336,6 +334,7 @@ impl ObjectFdTable {
         )
     }
 
+    #[cfg(test)]
     pub fn check_readable(&self, fd: u32) -> ExofsResult<()> {
         let entry = self.get(fd)?;
         if !entry.can_read() {
@@ -344,6 +343,7 @@ impl ObjectFdTable {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn check_writable(&self, fd: u32) -> ExofsResult<()> {
         let entry = self.get(fd)?;
         if !entry.can_write() {
@@ -363,6 +363,7 @@ impl ObjectFdTable {
         self.errors.store(0, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn lock(&self) -> Result<&Self, ExofsError> {
         Ok(self)
@@ -400,6 +401,7 @@ impl ObjectFdTable {
         count
     }
 
+    #[cfg(test)]
     pub fn entry_for_blob(&self, id: &BlobId) -> Option<ObjectFdEntry> {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.

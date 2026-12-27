@@ -312,7 +312,6 @@ impl ElfLoader for ExoFsElfLoader {
             initial_stack_top: executable_stack_top,
             entry_arg0,
             tls_base,
-            tls_size: tls_alloc_len,
             brk_start,
             cr3: child_cr3,
             addr_space_ptr,

@@ -1,9 +1,11 @@
 //! What leaves when there is no room, and how much room there is.
 
+#[cfg(test)]
 use alloc::vec::Vec;
 
 use core::sync::atomic::Ordering;
 
+#[cfg(test)]
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -26,6 +28,7 @@ impl BlobCache {
     }
 
     /// Returns the list of all `BlobId`s present in the cache.
+    #[cfg(test)]
     pub fn list_keys(&self) -> ExofsResult<Vec<BlobId>> {
         let inner = self.inner.lock();
         let mut keys = Vec::new();

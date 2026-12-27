@@ -45,8 +45,6 @@ pub struct ElfLoadResult {
     pub entry_arg0: u64,
     /// Base of loaded static TLS (.tdata/.tbss segment).
     pub tls_base: u64,
-    /// Size of static TLS.
-    pub tls_size: usize,
     /// Start address of brk heap (just after .bss segment).
     pub brk_start: u64,
     /// Physical address (CR3) of the newly created address space.

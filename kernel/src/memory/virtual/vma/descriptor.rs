@@ -217,12 +217,6 @@ impl VmaDescriptor {
         (self.end.as_u64() - self.start.as_u64()) as usize
     }
 
-    /// Returns the number of pages in the VMA.
-    #[inline]
-    pub fn n_pages(&self) -> usize {
-        self.size() / crate::memory::core::PAGE_SIZE
-    }
-
     /// Checks whether the virtual address falls within this VMA.
     #[inline]
     pub fn contains(&self, addr: VirtAddr) -> bool {

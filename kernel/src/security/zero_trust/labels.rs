@@ -114,13 +114,6 @@ pub struct SecurityLabel {
 }
 
 impl SecurityLabel {
-    /// Kernel label: TopSecret + Critical integrity.
-    pub const fn kernel() -> Self {
-        Self {
-            confidentiality: ConfidentialityLevel::TopSecret,
-            integrity: IntegrityLevel::Critical,
-        }
-    }
 
     /// Default user label: Internal + Medium.
     pub const fn user_default() -> Self {
@@ -136,21 +129,6 @@ impl SecurityLabel {
             confidentiality: c,
             integrity: i,
         }
-    }
-
-    /// Checks if this subject (self) can READ an object with label `object`.
-    /// Combines Bell-LaPadula + Biba.
-    #[inline(always)]
-    pub fn can_read(self, object: SecurityLabel) -> bool {
-        ConfidentialityLevel::can_read(self.confidentiality, object.confidentiality)
-            && IntegrityLevel::can_read(self.integrity, object.integrity)
-    }
-
-    /// Checks if this subject can WRITE to an object with label `object`.
-    #[inline(always)]
-    pub fn can_write(self, object: SecurityLabel) -> bool {
-        ConfidentialityLevel::can_write(self.confidentiality, object.confidentiality)
-            && IntegrityLevel::can_write(self.integrity, object.integrity)
     }
 
     /// Compact encoding into u16 for storage.

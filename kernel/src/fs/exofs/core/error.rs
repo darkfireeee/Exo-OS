@@ -57,7 +57,6 @@ pub enum ExofsError {
     /// Path too long (> PATH_MAX).
     PathTooLong,
     /// Symlink depth exceeded (> SYMLINK_MAX_DEPTH).
-    TooManySymlinks,
 
     // ── Security / Capabilities ──────────────────────────────────────────────
     /// Invalid or revoked CapToken.
@@ -122,7 +121,6 @@ impl fmt::Display for ExofsError {
             Self::WrongObjectKind => write!(f, "exofs: wrong object kind"),
             Self::InvalidPathComponent => write!(f, "exofs: invalid path component"),
             Self::PathTooLong => write!(f, "exofs: path too long"),
-            Self::TooManySymlinks => write!(f, "exofs: too many symlinks"),
             Self::PermissionDenied => write!(f, "exofs: permission denied"),
             Self::QuotaExceeded => write!(f, "exofs: quota exceeded"),
             Self::EpochFull => write!(f, "exofs: epoch full"),

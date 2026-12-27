@@ -59,13 +59,12 @@ pub struct ProcessId(pub u32);
 #[repr(transparent)]
 pub struct CpuId(pub u32);
 
-/// Scheduling priority (0 = RT_MAX, 139 = NORMAL_MIN, 140 = IDLE).
+/// Scheduling priority (0 is the highest, 139 = NORMAL_MIN, 140 = IDLE).
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 #[repr(transparent)]
 pub struct Priority(pub u8);
 
 impl Priority {
-    pub const RT_MAX: Self = Self(0);
     pub const NORMAL_MAX: Self = Self(100);
     pub const NORMAL_DEFAULT: Self = Self(120);
     pub const NORMAL_MIN: Self = Self(139);

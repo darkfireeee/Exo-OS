@@ -57,6 +57,7 @@ pub(crate) struct BlobWrite<'a> {
     pub data: &'a dyn BlobData,
 }
 
+#[cfg(test)]
 pub fn free_blob_mapping(blob_id: &BlobId) -> ExofsResult<Option<PersistedBlobMapping>> {
     ensure_catalog_loaded()?;
     let freed = OBJECT_STORE.free_lba(blob_id)?;

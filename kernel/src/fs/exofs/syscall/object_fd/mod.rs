@@ -11,4 +11,4 @@ mod tests;
 
 pub use entry::ObjectFdEntry;
 pub use flags as open_flags;
-pub use table::{OBJECT_LIFECYCLE_LOCK, OBJECT_TABLE};
+pub use table::OBJECT_TABLE;

@@ -146,6 +146,7 @@ impl BlobCache {
 
     /// True if a cached blob starts with these bytes (a few, and not all zero). Does not
     /// count as an access: looking at every blob must not change which ones leave first.
+    #[cfg(test)]
     pub fn starts_with(&self, id: &BlobId, prefix: &[u8]) -> bool {
         let inner = self.inner.lock();
         let Some(entry) = inner.map.get(id).filter(|e| e.len >= prefix.len()) else {

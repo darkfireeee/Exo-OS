@@ -259,11 +259,6 @@ fn files_of(pid: u32) -> Option<Arc<Files>> {
     PROCESS_REGISTRY.find_by_pid(Pid(pid))?.given_files.lock().clone()
 }
 
-/// Whether a process only has the files that it was given.
-pub fn is_limited(pid: u32) -> bool {
-    files_of(pid).is_some()
-}
-
 /// A program that has a list and did not come with the system: it is kept away from the other programs too.
 pub fn is_a_stranger(pid: u32) -> bool {
     files_of(pid).is_some_and(|files| files.state.lock().code != [0; 32])

@@ -344,6 +344,7 @@ impl ObjectFdTableInner {
     }
 
     /// Returns the number of open fds.
+    #[cfg(test)]
     #[inline]
     pub fn open_count(&self) -> u32 {
         self.open_count

@@ -13,7 +13,6 @@ pub const USER_ELF_BASE_MAX: u64 = USER_END.as_u64();
 pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const PT_LOAD: u32 = 1;
-pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
 pub const PT_PHDR: u32 = 6;
 pub const PT_TLS: u32 = 7;

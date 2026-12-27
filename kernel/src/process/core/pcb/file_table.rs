@@ -39,8 +39,6 @@ pub fn close_all_files(pid: u32, files: &SpinLock<OpenFileTable>) {
 /// A file descriptor: opaque (managed by fs/ via integer handle).
 #[derive(Copy, Clone, Debug)]
 pub struct FileDescriptor {
-    /// File descriptor number (0=stdin, 1=stdout, 2=stderr, 3+...).
-    pub fd: i32,
     /// Opaque handle to fs/ entry (index in vfs table).
     pub handle: u64,
     /// O_CLOEXEC, O_NONBLOCK flags...
@@ -90,17 +88,14 @@ impl OpenFileTable {
     /// Installs the stdin/stdout/stderr triplet.
     pub fn install_std_fds(&mut self, stdin: u64, stdout: u64, stderr: u64) {
         self.descriptors[0] = Some(FileDescriptor {
-            fd: 0,
             handle: stdin,
             flags: 0,
         });
         self.descriptors[1] = Some(FileDescriptor {
-            fd: 1,
             handle: stdout,
             flags: 1,
         });
         self.descriptors[2] = Some(FileDescriptor {
-            fd: 2,
             handle: stderr,
             flags: 1,
         });
@@ -124,7 +119,7 @@ impl OpenFileTable {
         if self.descriptors[idx].is_none() {
             self.open_count.fetch_add(1, Ordering::Relaxed);
         }
-        self.descriptors[idx] = Some(FileDescriptor { fd, handle, flags });
+        self.descriptors[idx] = Some(FileDescriptor { handle, flags });
         if idx == self.next_hint {
             while self.next_hint < self.descriptors.len()
                 && self.descriptors[self.next_hint].is_some()
@@ -146,7 +141,6 @@ impl OpenFileTable {
             if idx < self.descriptors.len() {
                 if self.descriptors[idx].is_none() {
                     self.descriptors[idx] = Some(FileDescriptor {
-                        fd: idx as i32,
                         handle,
                         flags,
                     });
@@ -160,7 +154,6 @@ impl OpenFileTable {
                     return -1;
                 }
                 self.descriptors.push(Some(FileDescriptor {
-                    fd: idx as i32,
                     handle,
                     flags,
                 }));
@@ -173,7 +166,6 @@ impl OpenFileTable {
         for idx in 3..start.min(limit) {
             if idx < self.descriptors.len() && self.descriptors[idx].is_none() {
                 self.descriptors[idx] = Some(FileDescriptor {
-                    fd: idx as i32,
                     handle,
                     flags,
                 });
@@ -276,11 +268,6 @@ impl OpenFileTable {
             open_count: AtomicU64::new(self.open_count.load(Ordering::Relaxed)),
             close_count: AtomicU64::new(0),
         })
-    }
-
-    /// What each open fd leads to.
-    pub fn handles(&self) -> impl Iterator<Item = u64> + '_ {
-        self.descriptors.iter().flatten().map(|file| file.handle)
     }
 
     /// Number of currently open fds.

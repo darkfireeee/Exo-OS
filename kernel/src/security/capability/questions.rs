@@ -165,11 +165,6 @@ pub fn answer(number: u32, verdict: u64) -> bool {
     true
 }
 
-/// The program is dying: nobody has to answer any more.
-pub fn forget(pid: u32) {
-    QUESTIONS.lock().retain(|question| question.asker != pid);
-}
-
 /// Rights that `exo_files` may be asked for.
 pub fn rights_from(bits: u64) -> Option<Rights> {
     let all = files::READ.union(files::CHANGE).union(files::MAKE);

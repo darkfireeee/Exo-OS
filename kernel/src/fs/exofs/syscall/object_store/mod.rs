@@ -40,7 +40,9 @@ pub(crate) use room::{could_save, room_for};
 pub use store::{OBJECT_STORE, ObjectStore};
 #[cfg(test)]
 pub(crate) use store::StoreAccountingSnapshot;
-pub use write::{free_blob_mapping, persist_blob_data_if_disk};
+pub use write::persist_blob_data_if_disk;
+#[cfg(test)]
+pub use write::free_blob_mapping;
 pub(crate) use write::{
     BlobWrite, WriteTickets, persist_positioned_blob, save_blobs,
 };

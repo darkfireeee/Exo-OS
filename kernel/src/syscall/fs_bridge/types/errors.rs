@@ -184,7 +184,6 @@ pub fn exofs_to_bridge_error(err: ExofsError) -> FsBridgeError {
         ExofsError::NoMemory => FsBridgeError::NoMemory,
         ExofsError::NoSpace => FsBridgeError::NoSpace,
         ExofsError::ObjectAlreadyExists => FsBridgeError::Exists,
-        ExofsError::TooManySymlinks => FsBridgeError::Loop,
         ExofsError::IoError
         | ExofsError::NvmeFlushFailed
         | ExofsError::PartialWrite
