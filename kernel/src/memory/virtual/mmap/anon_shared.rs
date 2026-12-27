@@ -100,8 +100,12 @@ pub fn do_mmap_for_server(
     len: usize,
     prot: u32,
     flags: u32,
+    mark: VmaFlags,
 ) -> Result<usize, MmapError> {
     let start = do_mmap_in_as(user_as, addr, len, prot, flags)?;
+    if !user_as.set_vma_flags(VirtAddr::new(start as u64), mark) {
+        return Err(MmapError::NotMapped);
+    }
     if flags & MAP_SHARED != 0 {
         let end = VirtAddr::new(start as u64 + (len as u64).next_multiple_of(PAGE_SIZE as u64));
         if let Err(error) = show_shared_pages(user_as, VirtAddr::new(start as u64), end) {
@@ -266,6 +270,7 @@ pub fn do_share_range_between_as(
     dst_hint: u64,
     len: usize,
     prot: u32,
+    mark: VmaFlags,
 ) -> Result<usize, MmapError> {
     if len == 0 {
         return Err(MmapError::InvalidLength);
@@ -328,6 +333,7 @@ pub fn do_share_range_between_as(
         // Read-only for now: the memory server may change it, not the process.
         prot_to_vma_flags(prot, MAP_SHARED) | VmaFlags::SHARED
     };
+    let vma_flags = vma_flags | mark;
     show_shared_pages(src_as, src_start, src_end)?;
     // One area for each of the source: every one keeps the pages that it shows.
     let mut cursor = src_start;

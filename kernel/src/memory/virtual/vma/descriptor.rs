@@ -42,6 +42,10 @@ impl VmaFlags {
     pub const COPY_OF_FILE: VmaFlags = VmaFlags(1 << 20);
     /// That copy could be written: it may not be what is in the file any more.
     pub const CHANGED_COPY: VmaFlags = VmaFlags(1 << 21);
+    /// Made by the memory server for the program.
+    pub const BY_MEMORY_SERVER: VmaFlags = VmaFlags(1 << 22);
+    /// A surface that the display server has granted to the program.
+    pub const BY_DISPLAY_SERVER: VmaFlags = VmaFlags(1 << 23);
 
     pub const fn contains(self, other: VmaFlags) -> bool {
         (self.0 & other.0) == other.0
